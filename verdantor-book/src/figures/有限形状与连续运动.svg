@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="1370" viewBox="0 0 640 1370" role="img" aria-labelledby="title desc">
+  <title id="title">有限身体与连续运动不能由中心点或起终姿态替代</title>
+  <desc id="desc">三个二维面板。第一幅胶囊中心在墙外，但其半径超过轴线到墙面的距离，因此身体与墙重叠。第二幅球的起点和终点都不接触薄墙，沿直线路径的中途却穿墙。第三幅长方形从负四十五度转到正四十五度，中途水平姿态伸出起终姿态轴对齐包围盒的并集。查询只返回关系与接触区间，不直接写入姿态。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#222222" stroke-width="2"/>
+    </marker>
+  </defs>
+  <rect width="640" height="1370" fill="#ffffff"/>
+  <g font-family="sans-serif" font-size="24" fill="#222222" stroke-linecap="round" stroke-linejoin="round">
+    <text x="32" y="44">有限形状与连续运动</text>
+    <text x="32" y="80" font-size="22" fill="#595959">二维截面示意，查询读取形状与运动</text>
+
+    <text x="32" y="130">中心点在空气中，身体仍可能碰墙</text>
+    <!-- 胶囊轴线 x=250，半径 70，墙从 x=300 开始。 -->
+    <rect x="300" y="160" width="80" height="170" fill="#ffffff" stroke="#222222" stroke-width="2"/>
+    <path d="M 300 190 L 330 160 M 300 250 L 380 170 M 300 310 L 380 230 M 340 330 L 380 290" fill="none" stroke="#595959" stroke-width="2"/>
+    <path d="M 180 215 A 70 70 0 0 1 320 215 V 265 A 70 70 0 0 1 180 265 Z" fill="none" stroke="#222222" stroke-width="2"/>
+    <path d="M 250 215 V 265" fill="none" stroke="#595959" stroke-width="2" stroke-dasharray="7 6"/>
+    <circle cx="250" cy="240" r="5" fill="#222222"/>
+    <path d="M 150 240 H 238" fill="none" stroke="#595959" stroke-width="2"/>
+    <text x="44" y="214" font-size="22">中心 C</text>
+    <text x="44" y="248" font-size="22">在空气中</text>
+    <text x="409" y="212">墙</text>
+    <path d="M 399 226 L 380 240" fill="none" stroke="#595959" stroke-width="2"/>
+    <text x="70" y="380" font-size="22" fill="#595959">轴线到墙的距离小于半径，形状已经重叠</text>
+    <path d="M 32 420 H 608" stroke="#dddddd" stroke-width="1"/>
+
+    <text x="32" y="468">起终都分离，中途仍会首次接触</text>
+    <!-- 球半径 35，中心从 x=160 到 x=480，薄墙占 x=310..330。 -->
+    <rect x="310" y="550" width="20" height="180" fill="#ffffff" stroke="#222222" stroke-width="2"/>
+    <path d="M 310 590 L 330 570 M 310 650 L 330 630 M 310 710 L 330 690" fill="none" stroke="#595959" stroke-width="2"/>
+    <path d="M 160 640 H 480" fill="none" stroke="#222222" stroke-width="2" marker-end="url(#arrow)"/>
+    <circle cx="160" cy="640" r="35" fill="none" stroke="#222222" stroke-width="2"/>
+    <circle cx="320" cy="640" r="35" fill="none" stroke="#222222" stroke-width="2" stroke-dasharray="7 6"/>
+    <circle cx="480" cy="640" r="35" fill="none" stroke="#222222" stroke-width="2"/>
+    <circle cx="160" cy="640" r="4" fill="#222222"/>
+    <circle cx="320" cy="640" r="4" fill="#222222"/>
+    <circle cx="480" cy="640" r="4" fill="#222222"/>
+    <text x="132" y="713" font-size="22">起点</text>
+    <text x="292" y="778" font-size="22">中途</text>
+    <path d="M 320 749 V 686" fill="none" stroke="#595959" stroke-width="2"/>
+    <text x="452" y="713" font-size="22">终点</text>
+    <text x="370" y="578" font-size="22">薄墙</text>
+    <path d="M 360 586 L 332 604" fill="none" stroke="#595959" stroke-width="2"/>
+    <text x="70" y="824" font-size="22" fill="#595959">只查起点和终点，会漏掉这次穿越</text>
+    <path d="M 32 865 H 608" stroke="#dddddd" stroke-width="1"/>
+
+    <text x="32" y="912">旋转中途超出起终 AABB 并集</text>
+    <text x="193" y="958" font-size="22" fill="#595959">起终 AABB 并集</text>
+    <!-- 长方形半长 160、半宽 20，端点姿态为 ±45°，中途为 0°。 -->
+    <rect x="192.721" y="982.721" width="254.558" height="254.558" fill="none" stroke="#595959" stroke-width="2" stroke-dasharray="8 6"/>
+    <rect x="160" y="1090" width="320" height="40" transform="rotate(-45 320 1110)" fill="none" stroke="#595959" stroke-width="2"/>
+    <rect x="160" y="1090" width="320" height="40" transform="rotate(45 320 1110)" fill="none" stroke="#595959" stroke-width="2"/>
+    <rect x="160" y="1090" width="320" height="40" fill="none" stroke="#222222" stroke-width="2"/>
+    <circle cx="320" cy="1110" r="4" fill="#222222"/>
+    <text x="465" y="1015" font-size="22" fill="#595959">起点 −45°</text>
+    <text x="493" y="1118" font-size="22">中途 0°</text>
+    <text x="465" y="1220" font-size="22" fill="#595959">终点 +45°</text>
+    <text x="70" y="1285" font-size="22" fill="#595959">水平姿态左右伸出虚线范围</text>
+    <text x="32" y="1335" font-size="22" fill="#595959">查询交付接触区间，由物理组织推进与姿态</text>
+  </g>
+</svg>

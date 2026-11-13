@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="1260" viewBox="0 0 640 1260" role="img" aria-labelledby="figure-title figure-desc">
+  <title id="figure-title">角点采样、中心采样与共享逻辑位置</title>
+  <desc id="figure-desc">玩法格边长为一的二维截面。角点布局的样本落在玩法格角点，中心布局沿两轴各平移半格，两种布局间距相同但提取单元位置不同，二者仅为布局候选示意。浅灰线是玩法格，圆点是样本，虚线方框是一个提取单元的截面。下方一维例子中四段有五个角点，相邻任务读取同一个共享端点，该端点只有一个逻辑位置与对应来源修订。三维覆盖三十二的三次方个提取单元需要三十三的三次方个角点，构造和梯度邻域另计。</desc>
+  <rect width="640" height="1260" fill="#ffffff"/>
+  <g font-family="sans-serif" fill="#222222" font-size="24">
+    <text x="32" y="42">二维截面：相同间距，两种采样相位</text>
+    <text x="32" y="82" font-size="22" fill="#595959">浅线为玩法格，圆点为样本，虚线框为提取单元</text>
+
+    <text x="32" y="132">角点布局（示意候选）</text>
+    <g fill="none" stroke="#cccccc" stroke-width="2">
+      <rect x="112" y="170" width="384" height="192"/>
+      <path d="M208 170V362 M304 170V362 M400 170V362 M112 266H496"/>
+    </g>
+    <rect x="208" y="266" width="96" height="96" fill="none" stroke="#222222" stroke-width="2" stroke-dasharray="8 6"/>
+    <g fill="#222222">
+      <circle cx="112" cy="170" r="4"/>
+      <circle cx="208" cy="170" r="4"/>
+      <circle cx="304" cy="170" r="4"/>
+      <circle cx="400" cy="170" r="4"/>
+      <circle cx="496" cy="170" r="4"/>
+      <circle cx="112" cy="266" r="4"/>
+      <circle cx="208" cy="266" r="4"/>
+      <circle cx="304" cy="266" r="4"/>
+      <circle cx="400" cy="266" r="4"/>
+      <circle cx="496" cy="266" r="4"/>
+      <circle cx="112" cy="362" r="4"/>
+      <circle cx="208" cy="362" r="4"/>
+      <circle cx="304" cy="362" r="4"/>
+      <circle cx="400" cy="362" r="4"/>
+      <circle cx="496" cy="362" r="4"/>
+    </g>
+    <text x="112" y="402" font-size="22">origin = (0, 0)</text>
+    <text x="80" y="440" font-size="22" fill="#595959">spacing = (1, 1)，提取单元与玩法格对齐</text>
+
+    <text x="32" y="496">中心布局（示意候选）</text>
+    <text x="512" y="532" font-size="22" fill="#595959">邻页</text>
+    <path d="M544 542V570" fill="none" stroke="#595959" stroke-width="2"/>
+    <g fill="none" stroke="#cccccc" stroke-width="2">
+      <rect x="112" y="534" width="384" height="192"/>
+      <path d="M208 534V726 M304 534V726 M400 534V726 M112 630H496"/>
+    </g>
+    <rect x="160" y="582" width="96" height="96" fill="none" stroke="#222222" stroke-width="2" stroke-dasharray="8 6"/>
+    <g fill="#222222">
+      <circle cx="160" cy="582" r="4"/>
+      <circle cx="256" cy="582" r="4"/>
+      <circle cx="352" cy="582" r="4"/>
+      <circle cx="448" cy="582" r="4"/>
+      <circle cx="544" cy="582" r="4"/>
+      <circle cx="160" cy="678" r="4"/>
+      <circle cx="256" cy="678" r="4"/>
+      <circle cx="352" cy="678" r="4"/>
+      <circle cx="448" cy="678" r="4"/>
+      <circle cx="544" cy="678" r="4"/>
+    </g>
+    <g fill="none" stroke="#595959" stroke-width="2">
+      <path d="M112 760H160 M112 752V768 M160 752V768"/>
+      <path d="M80 678V726 M72 678H88 M72 726H88"/>
+    </g>
+    <text x="136" y="800" text-anchor="middle" font-size="22">½</text>
+    <text x="48" y="710" font-size="22">½</text>
+    <text x="240" y="800" font-size="22">origin = (0.5, 0.5)</text>
+    <text x="80" y="846" font-size="22" fill="#595959">两轴各偏移半格，间距仍为 (1, 1)</text>
+
+    <text x="32" y="908">相邻任务共享逻辑位置</text>
+    <text x="80" y="962" font-size="22">任务 A 读取窗口</text>
+    <text x="350" y="962" font-size="22">任务 B 读取窗口</text>
+    <g fill="none" stroke="#595959" stroke-width="2">
+      <path d="M80 1004V988H320V1004 M320 1004V988H560V1004"/>
+      <path d="M80 1032H560"/>
+    </g>
+    <g fill="#222222">
+      <circle cx="80" cy="1032" r="4"/>
+      <circle cx="200" cy="1032" r="4"/>
+      <circle cx="440" cy="1032" r="4"/>
+      <circle cx="560" cy="1032" r="4"/>
+    </g>
+    <circle cx="320" cy="1032" r="9" fill="#ffffff" stroke="#222222" stroke-width="2"/>
+    <circle cx="320" cy="1032" r="4" fill="#222222"/>
+    <path d="M320 1044V1064" fill="none" stroke="#595959" stroke-width="2"/>
+    <text x="320" y="1098" text-anchor="middle" font-size="22">同一共享位置，同一来源修订</text>
+    <text x="32" y="1148">每轴 N 个提取单元，需 N + 1 个角点</text>
+    <text x="32" y="1188" font-size="22" fill="#595959">图中 4 段对应 5 点，共享端点不重复计数。</text>
+    <text x="32" y="1228" font-size="22" fill="#595959">三维：32³ 提取单元需 33³ 角点，邻域另计。</text>
+  </g>
+</svg>

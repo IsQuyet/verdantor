@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="1300" viewBox="0 0 640 1300" role="img" aria-labelledby="title desc">
+  <title id="title">交点与单位法线形成平面约束，代表点由拟合和约束共同确定</title>
+  <desc id="desc">上面用二维截面表示一个切平面只固定法向位置，代表点仍可沿切向移动。下面是二维单位法线算例，能量为二分之一乘 x 加 y 减二的平方，再加 y 减四分之一的平方。在单位盒内，无约束解为一点七五、零点二五，逐轴夹紧得到一、零点二五，盒内最优却为一、零点五。三维中的两个非平行平面相交成棱线，不唯一固定顶点。残差不是到真实曲面的距离上界。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#222222" stroke-width="2"/>
+    </marker>
+  </defs>
+  <rect width="640" height="1300" fill="#ffffff"/>
+  <g font-family="sans-serif" font-size="24" fill="#222222" stroke-linecap="round" stroke-linejoin="round">
+    <text x="32" y="44">交点给出平面约束，不是顶点位置</text>
+    <text x="32" y="80" font-size="22" fill="#595959">二维截面辅助理解，直线代表切平面截线</text>
+
+    <text x="32" y="135">一个平面仍留下切向自由度</text>
+    <path d="M 80 240 H 560" fill="none" stroke="#222222" stroke-width="2"/>
+    <path d="M 190 240 V 172" fill="none" stroke="#222222" stroke-width="2" marker-end="url(#arrow)"/>
+    <circle cx="190" cy="240" r="5" fill="#222222"/>
+    <path d="M 410 232 L 418 240 L 410 248 L 402 240 Z" fill="#ffffff" stroke="#222222" stroke-width="2"/>
+    <text x="135" y="216">交点 p</text>
+    <text x="210" y="180">法线 n</text>
+    <text x="350" y="216">代表点 x</text>
+    <path d="M 320 278 H 500" fill="none" stroke="#222222" stroke-width="2" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+    <text x="358" y="314" font-size="22" fill="#595959">切向可移动</text>
+    <text x="48" y="352" font-size="22" fill="#595959">欠约束方向需用参考位置等规则确定</text>
+    <path d="M 32 390 H 608" stroke="#dddddd" stroke-width="1"/>
+
+    <text x="32" y="435">两组方向拟合，盒约束要重新求优</text>
+    <text x="32" y="472" font-size="22" fill="#595959">以下为独立二维算例，坐标单位任意</text>
+    <text x="48" y="520">E = ½(x + y − 2)² + (y − ¼)²</text>
+    <text x="48" y="560" font-size="22">n₁ = (1, 1)/√2，n₂ = (0, 1)</text>
+    <text x="48" y="596" font-size="22" fill="#595959">两法线均为单位向量，两个拟合权重均为 1</text>
+
+    <!-- 坐标映射：绘图 x = 110 + 200x，绘图 y = 930 − 200y。 -->
+    <path d="M 110 930 H 540 M 110 930 V 670" fill="none" stroke="#595959" stroke-width="2"/>
+    <path d="M 110 730 H 310 V 930" fill="none" stroke="#595959" stroke-width="2" stroke-dasharray="8 6"/>
+    <text x="128" y="775" font-size="22" fill="#595959">[0, 1]²</text>
+    <path d="M 270 690 L 510 930 M 110 880 H 510" fill="none" stroke="#222222" stroke-width="2"/>
+    <path d="M 310 730 L 350 690 M 160 880 V 820" fill="none" stroke="#222222" stroke-width="2" marker-end="url(#arrow)"/>
+    <circle cx="310" cy="730" r="5" fill="#222222"/>
+    <circle cx="160" cy="880" r="5" fill="#222222"/>
+    <text x="264" y="716" font-size="22">p₁</text>
+    <text x="362" y="694" font-size="22">n₁</text>
+    <text x="174" y="858" font-size="22">p₂</text>
+    <text x="176" y="824" font-size="22">n₂</text>
+    <text x="78" y="938" font-size="22" fill="#595959">0</text>
+    <text x="78" y="738" font-size="22" fill="#595959">1</text>
+    <text x="304" y="964" font-size="22" fill="#595959">1</text>
+    <text x="504" y="964" font-size="22" fill="#595959">2</text>
+    <text x="554" y="938" font-size="22" fill="#595959">x</text>
+    <text x="102" y="654" font-size="22" fill="#595959">y</text>
+    <circle cx="460" cy="880" r="7" fill="#ffffff" stroke="#222222" stroke-width="2"/>
+    <text x="475" y="861" font-size="22">A</text>
+    <rect x="303" y="873" width="14" height="14" fill="#ffffff" stroke="#222222" stroke-width="2"/>
+    <text x="328" y="900" font-size="22">B</text>
+    <path d="M 310 821 L 319 830 L 310 839 L 301 830 Z" fill="#ffffff" stroke="#222222" stroke-width="2"/>
+    <text x="328" y="828" font-size="22">C</text>
+
+    <circle cx="48" cy="1014" r="7" fill="#ffffff" stroke="#222222" stroke-width="2"/>
+    <text x="70" y="1022" font-size="22">A 无约束解 (1.75, 0.25)，E = 0</text>
+    <rect x="41" y="1051" width="14" height="14" fill="#ffffff" stroke="#222222" stroke-width="2"/>
+    <text x="70" y="1066" font-size="22">B 逐轴夹紧 (1, 0.25)，E = 0.28125</text>
+    <path d="M 48 1093 L 57 1102 L 48 1111 L 39 1102 Z" fill="#ffffff" stroke="#222222" stroke-width="2"/>
+    <text x="70" y="1110" font-size="22">C 盒内最优 (1, 0.5)，E = 0.1875</text>
+    <text x="48" y="1158" font-size="22" fill="#595959">固定 x = 1 后，E 对 y 在 0.5 取最小</text>
+    <path d="M 32 1190 H 608" stroke="#dddddd" stroke-width="1"/>
+    <text x="32" y="1228" font-size="22" fill="#595959">三维中两非平行平面仍只固定一条棱线</text>
+    <text x="32" y="1264" font-size="22" fill="#595959">残差是平面拟合量，不是表面距离上界</text>
+  </g>
+</svg>

@@ -1,0 +1,4 @@
+root_selector = "main"
+exclude_selectors = [".mermaid"]
+force_language = "zh"
+glob = "{[0-9][0-9]-*,附录-*}.html"
