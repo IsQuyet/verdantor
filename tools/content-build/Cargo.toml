@@ -1,0 +1,18 @@
+[package]
+name = "content-build"
+description = "Verdantor 内容包与 JSON Schema 的构建工具"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+content = { path = "../../crates/content" }
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

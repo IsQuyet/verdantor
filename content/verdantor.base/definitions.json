@@ -1,0 +1,22 @@
+[
+  {
+    "operation": "define",
+    "id": "verdantor:rock",
+    "definition": { "kind": "natural" }
+  },
+  {
+    "operation": "define",
+    "id": "verdantor:soil",
+    "definition": { "kind": "natural" }
+  },
+  {
+    "operation": "define",
+    "id": "verdantor:sand",
+    "definition": { "kind": "natural" }
+  },
+  {
+    "operation": "define",
+    "id": "verdantor:water",
+    "definition": { "kind": "liquid", "max_level": 8 }
+  }
+]
