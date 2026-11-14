@@ -19,6 +19,8 @@ pub enum SpaceError {
     InvalidChildIndex(u8),
     /// 不能将非 L5 区域转换为 Chunk 身份。
     NotChunk(u8),
+    /// 查询盒至少一轴的最小端点大于最大端点。
+    InvertedBounds,
 }
 
 impl fmt::Display for SpaceError {
@@ -32,6 +34,7 @@ impl fmt::Display for SpaceError {
             Self::NoChildren => f.write_str("L0 区域不能再细分"),
             Self::InvalidChildIndex(index) => write!(f, "子区域索引 {index} 不在 0 到 7 之间"),
             Self::NotChunk(level) => write!(f, "L{level} 区域不是 L5 Chunk"),
+            Self::InvertedBounds => f.write_str("查询盒的最小端点大于最大端点"),
         }
     }
 }

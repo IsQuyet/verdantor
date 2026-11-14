@@ -2,12 +2,14 @@
 //!
 //! 本 crate 不依赖 Bevy、wgpu 和文件 I/O。
 
+mod bounds;
 mod chunk;
 mod error;
 pub mod key_encoding;
 mod position;
 mod region;
 
+pub use bounds::{RegionCover, VoxelBox};
 pub use chunk::{CHUNK_EDGE, ChunkKey};
 pub use error::SpaceError;
 pub use position::{Coord, SpaceId, WorldPos};
