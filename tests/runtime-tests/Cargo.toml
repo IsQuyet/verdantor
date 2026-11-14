@@ -1,0 +1,27 @@
+[package]
+name = "runtime-tests"
+description = "Verdantor 服务端与客户端的跨 package 集成验证"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+autolib = false
+
+[dev-dependencies]
+bevy_app.workspace = true
+bevy_ecs.workspace = true
+content = { path = "../../crates/content" }
+host = { path = "../../server/host" }
+net = { path = "../../crates/net" }
+rayon.workspace = true
+replica = { path = "../../client/replica" }
+space = { path = "../../crates/space" }
+uuid.workspace = true
+voxel = { path = "../../crates/voxel" }
+world = { path = "../../server/world" }
+world-state = { path = "../../crates/world-state" }
+worldgen = { path = "../../server/worldgen" }
+
+[lints]
+workspace = true

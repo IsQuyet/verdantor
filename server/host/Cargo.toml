@@ -8,6 +8,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+bevy_app.workspace = true
+bevy_ecs.workspace = true
+net = { path = "../../crates/net" }
+voxel = { path = "../../crates/voxel" }
 crossbeam-channel.workspace = true
 rayon.workspace = true
 space = { path = "../../crates/space" }
@@ -19,7 +23,6 @@ world-state = { path = "../../crates/world-state" }
 uuid.workspace = true
 blake3.workspace = true
 content = { path = "../../crates/content" }
-voxel = { path = "../../crates/voxel" }
 
 [lints]
 workspace = true

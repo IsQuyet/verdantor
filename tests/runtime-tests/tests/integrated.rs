@@ -1,0 +1,768 @@
+//! 真实服务端 App、模拟线程、共享计算池、进程内传输与客户端 App 的整链证据。
+
+use std::{
+    collections::HashMap,
+    num::{NonZeroU64, NonZeroUsize},
+    sync::{
+        Arc, Condvar, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use bevy_app::{App, Update};
+use bevy_ecs::{
+    prelude::{Resource, World},
+    world::Mut,
+};
+use content::{CompiledContent, ContentChunk, ContentRuleError, PackSource, compile};
+use host::{
+    DisconnectReason, ServerConfig, ServerConnection, ServerExitReason, ServerFault, SessionLimits,
+    StartError, TickBudget, spawn_server,
+};
+use net::{
+    ChunkResult, ClientControl, ClientTransport, LocalClient, LocalLimits, LocalServer,
+    PayloadSharing, QueueLimits, ReceiveError, SendError, ServerControl, ServerTransport,
+    SessionId, SubscriptionId, local_connection,
+};
+use rayon::{ThreadPool, ThreadPoolBuilder};
+use replica::{Replica, ReplicaLimits, SyncState};
+use space::{ChunkKey, RegionId, SpaceId, VoxelBox, WorldPos};
+use voxel::{ChunkIndex, VoxelSample};
+use world::ResidencyLimits;
+use world_state::{GenerationId, RunEpoch, WorldId, WorldRun};
+use worldgen::{
+    DensityBounds, Generator, Scratch, TerrainBindings, TerrainGenerator, TerrainParameters,
+};
+
+struct Gate {
+    started: mpsc::Sender<()>,
+    open: Mutex<bool>,
+    wake: Condvar,
+}
+impl Gate {
+    fn wait(&self) {
+        let _ = self.started.send(());
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            let (guard, timeout) = self
+                .wake
+                .wait_timeout(open, Duration::from_secs(5))
+                .unwrap();
+            open = guard;
+            assert!(!timeout.timed_out() || *open, "生成任务门闩未及时释放");
+        }
+    }
+    fn release(&self) {
+        *self.open.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.wake.notify_all();
+    }
+}
+struct ReleaseGate(Arc<Gate>);
+impl Drop for ReleaseGate {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+fn gate() -> (Arc<Gate>, mpsc::Receiver<()>) {
+    let (started, receiver) = mpsc::channel();
+    (
+        Arc::new(Gate {
+            started,
+            open: Mutex::new(false),
+            wake: Condvar::new(),
+        }),
+        receiver,
+    )
+}
+
+struct PanickingTransport {
+    inner: LocalServer,
+    panic: Arc<AtomicBool>,
+    triggered: mpsc::Sender<()>,
+}
+impl ServerTransport for PanickingTransport {
+    fn payload_sharing(&self) -> PayloadSharing {
+        self.inner.payload_sharing()
+    }
+    fn try_send_control(&mut self, message: ServerControl) -> Result<(), SendError<ServerControl>> {
+        self.inner.try_send_control(message)
+    }
+    fn try_send_chunk(&mut self, message: ChunkResult) -> Result<(), SendError<ChunkResult>> {
+        self.inner.try_send_chunk(message)
+    }
+    fn try_receive(&mut self) -> Result<ClientControl, ReceiveError> {
+        if self.panic.load(Ordering::Acquire) {
+            let _ = self.triggered.send(());
+            panic!("模拟线程传输故障注入");
+        }
+        self.inner.try_receive()
+    }
+}
+
+struct CountedTerrain {
+    base: TerrainGenerator,
+    calls: Mutex<HashMap<ChunkKey, usize>>,
+    panic: bool,
+    gate: Option<Arc<Gate>>,
+}
+impl Generator for CountedTerrain {
+    type Scratch = Scratch;
+    fn content(&self) -> &Arc<CompiledContent> {
+        self.base.content()
+    }
+    fn input_id(&self, space: SpaceId) -> GenerationId {
+        self.base.input_id(space)
+    }
+    fn point(&self, pos: WorldPos) -> VoxelSample {
+        self.base.point(pos)
+    }
+    fn bounds(&self, region: RegionId) -> DensityBounds {
+        self.base.bounds(region)
+    }
+    fn chunk(
+        &self,
+        key: ChunkKey,
+        scratch: &mut Scratch,
+    ) -> Result<ContentChunk, (ChunkIndex, ContentRuleError)> {
+        *self.calls.lock().unwrap().entry(key).or_default() += 1;
+        if let Some(gate) = &self.gate {
+            gate.wait();
+        }
+        assert!(!self.panic, "整链生成故障注入");
+        self.base.chunk(key, scratch)
+    }
+}
+fn source(panic: bool) -> Arc<CountedTerrain> {
+    source_with(panic, None)
+}
+fn source_with(panic: bool, gate: Option<Arc<Gate>>) -> Arc<CountedTerrain> {
+    let pack = PackSource::parse(
+        include_str!("../../../content/verdantor.base/manifest.json"),
+        include_str!("../../../content/verdantor.base/definitions.json"),
+    )
+    .unwrap();
+    Arc::new(CountedTerrain {
+        base: TerrainGenerator::new(
+            Arc::new(compile(&[pack]).unwrap()),
+            TerrainParameters::default(),
+            &TerrainBindings::default(),
+        )
+        .unwrap(),
+        calls: Mutex::new(HashMap::new()),
+        panic,
+        gate,
+    })
+}
+fn count(value: usize) -> NonZeroUsize {
+    NonZeroUsize::new(value).unwrap()
+}
+fn run() -> WorldRun {
+    WorldRun {
+        world: WorldId::new(uuid::Uuid::from_u128(1)),
+        epoch: RunEpoch::FIRST,
+    }
+}
+fn session(value: u128) -> SessionId {
+    SessionId::new(uuid::Uuid::from_u128(value))
+}
+fn subscription(session: SessionId, serial: u64) -> SubscriptionId {
+    SubscriptionId::new(session, NonZeroU64::new(serial).unwrap())
+}
+fn key(x: i64) -> ChunkKey {
+    ChunkKey::new(SpaceId(1), [x, 32, 0]).unwrap()
+}
+fn bounds(min: i64, max: i64) -> VoxelBox {
+    VoxelBox::new(key(min).origin(), RegionId::from(key(max)).max_inclusive()).unwrap()
+}
+fn pool() -> Arc<ThreadPool> {
+    Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap())
+}
+fn config() -> ServerConfig {
+    ServerConfig {
+        run: run(),
+        residency: ResidencyLimits {
+            max_interest_work: count(32),
+            max_in_flight: count(2),
+            max_resident_chunks: count(16),
+            max_resident_bytes: count(1_000_000),
+        },
+        generation_capacity: count(2),
+        tick_interval: Duration::from_millis(1),
+        tick: TickBudget {
+            requests_per_connection: count(2),
+            generation_results: count(2),
+            generation_requests: count(2),
+            sends_per_connection: count(4),
+            evictions: count(8),
+        },
+        sessions: SessionLimits {
+            connections: count(2),
+            subscriptions_per_connection: count(4),
+            pending_payload_bytes: count(1_000_000),
+            max_wait: Duration::from_secs(5),
+        },
+    }
+}
+fn connection(messages: usize) -> (LocalClient, net::LocalServer) {
+    let queue = QueueLimits {
+        messages: count(messages),
+        bytes: count(1_000_000),
+    };
+    local_connection(LocalLimits {
+        requests: queue,
+        control: queue,
+        chunks: queue,
+    })
+}
+#[derive(Resource)]
+struct Incoming {
+    transport: LocalClient,
+    disconnected: bool,
+}
+fn receive(world: &mut World) {
+    world.resource_scope(|world, mut incoming: Mut<'_, Incoming>| {
+        let mut replica = world.resource_mut::<Replica>();
+        let now = Instant::now();
+        for _ in 0..8 {
+            match incoming.transport.try_receive_control() {
+                Ok(control) => {
+                    replica.receive_control(control, now).unwrap();
+                }
+                Err(ReceiveError::Empty) => break,
+                Err(ReceiveError::Disconnected) => {
+                    incoming.disconnected = true;
+                    replica.invalidate();
+                    break;
+                }
+            }
+        }
+        for _ in 0..8 {
+            match incoming.transport.try_receive_chunk() {
+                Ok(chunk) => {
+                    replica.receive_chunk(chunk, now).unwrap();
+                }
+                Err(ReceiveError::Empty) => break,
+                Err(ReceiveError::Disconnected) => {
+                    incoming.disconnected = true;
+                    replica.invalidate();
+                    break;
+                }
+            }
+        }
+        while let Some(ready) = replica.prepare(now).unwrap() {
+            replica.adopt(ready, now).unwrap();
+        }
+    });
+}
+fn client(transport: LocalClient, content: Arc<CompiledContent>, sub: SubscriptionId) -> App {
+    let mut app = App::new();
+    app.insert_resource(Incoming {
+        transport,
+        disconnected: false,
+    });
+    app.insert_resource(Replica::new(
+        run(),
+        content,
+        sub,
+        ReplicaLimits {
+            pending_batches: count(8),
+            chunks_per_batch: count(32),
+            staged_chunks: count(64),
+            staged_bytes: count(1_000_000),
+            confirmed_chunks: count(32),
+            confirmed_bytes: count(1_000_000),
+            max_wait: Duration::from_secs(5),
+        },
+    ));
+    app.add_systems(Update, receive);
+    app
+}
+fn subscribe(app: &mut App, sub: SubscriptionId, min: i64, max: i64) {
+    let previous = app.world().resource::<Replica>().subscription();
+    if sub != previous {
+        app.world_mut()
+            .resource_mut::<Replica>()
+            .restart(sub)
+            .unwrap();
+        app.world_mut()
+            .resource_mut::<Incoming>()
+            .transport
+            .try_send(ClientControl::Cancel(previous))
+            .unwrap();
+    }
+    app.world_mut()
+        .resource_mut::<Incoming>()
+        .transport
+        .try_send(ClientControl::Subscribe {
+            subscription: sub,
+            load: bounds(min, max),
+            retention: bounds(min, max),
+            priority: 0,
+        })
+        .unwrap();
+}
+fn await_view(app: &mut App, sub: SubscriptionId, chunks: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        app.update();
+        let replica = app.world().resource::<Replica>();
+        if replica.confirmed().subscription() == sub
+            && replica.state() == SyncState::Following
+            && replica.confirmed().len() == chunks
+        {
+            return;
+        }
+        assert!(
+            !app.world().resource::<Incoming>().disconnected,
+            "供给在完整确认前断开"
+        );
+        assert!(Instant::now() < deadline, "服务端未及时供给完整快照组");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn 两端_app跨线程完成供给移动卸载和重订阅且旧视图保持可读() {
+    let generator = source(false);
+    let (transport, server) = connection(8);
+    let sub = subscription(session(2), 1);
+    let mut app = client(transport, Arc::clone(generator.content()), sub);
+    let handle = spawn_server(
+        config(),
+        Arc::clone(&generator),
+        pool(),
+        vec![ServerConnection::new(session(2), server)],
+    )
+    .unwrap();
+    subscribe(&mut app, sub, 0, 1);
+    await_view(&mut app, sub, 2);
+    let old = Arc::clone(app.world().resource::<Replica>().confirmed());
+    let next = subscription(session(2), 2);
+    subscribe(&mut app, next, 4, 5);
+    await_view(&mut app, next, 2);
+    assert!(matches!(
+        app.world()
+            .resource::<Replica>()
+            .confirmed()
+            .snapshot(key(0)),
+        voxel::Lookup::NotResident
+    ));
+    assert!(matches!(old.snapshot(key(0)), voxel::Lookup::Known(_)));
+    let next = subscription(session(2), 3);
+    subscribe(&mut app, next, 0, 1);
+    await_view(&mut app, next, 2);
+    assert_eq!(generator.calls.lock().unwrap().get(&key(0)), Some(&2));
+    let report = handle.shutdown().wait().unwrap();
+    assert!(matches!(report.reason, ServerExitReason::Stopped));
+    assert!(report.ticks > 0);
+    assert!(report.connections[0].disconnected.is_none());
+    assert_eq!(Arc::strong_count(&generator), 1);
+}
+
+#[test]
+fn 慢连接有界退出而其他连接继续取得最新需求() {
+    let generator = source(false);
+    let (mut slow, slow_server) = connection(1);
+    let (fast, fast_server) = connection(8);
+    let slow_sub = subscription(session(2), 1);
+    slow.try_send(ClientControl::Subscribe {
+        subscription: slow_sub,
+        load: bounds(0, 3),
+        retention: bounds(0, 3),
+        priority: 1,
+    })
+    .unwrap();
+    let sub = subscription(session(3), 1);
+    let mut app = client(fast, Arc::clone(generator.content()), sub);
+    subscribe(&mut app, sub, 4, 5);
+    let mut cfg = config();
+    cfg.sessions.max_wait = Duration::from_secs(1);
+    let handle = spawn_server(
+        cfg,
+        Arc::clone(&generator),
+        pool(),
+        vec![
+            ServerConnection::new(session(2), slow_server),
+            ServerConnection::new(session(3), fast_server),
+        ],
+    )
+    .unwrap();
+    await_view(&mut app, sub, 2);
+    let before = handle.completed_ticks();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match slow.try_receive_control() {
+            Err(ReceiveError::Disconnected) => break,
+            Ok(_) | Err(ReceiveError::Empty) => {}
+        }
+        assert!(Instant::now() < deadline, "慢连接未按预算退出");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(handle.completed_ticks() > before);
+    let next = subscription(session(3), 2);
+    subscribe(&mut app, next, 8, 9);
+    await_view(&mut app, next, 2);
+    let report = handle.shutdown().wait().unwrap();
+    assert!(matches!(report.reason, ServerExitReason::Stopped));
+    assert!(matches!(
+        report.connections[0].disconnected,
+        Some(DisconnectReason::TimedOut)
+    ));
+    assert!(report.connections[1].disconnected.is_none());
+}
+
+#[test]
+fn 连接交付容量失败不使其他连接或世界运行失败() {
+    let generator = source(false);
+    let (mut large, large_server) = connection(8);
+    let (fast, fast_server) = connection(8);
+    large
+        .try_send(ClientControl::Subscribe {
+            subscription: subscription(session(2), 1),
+            load: bounds(0, 1),
+            retention: bounds(0, 1),
+            priority: 1,
+        })
+        .unwrap();
+    let sub = subscription(session(3), 1);
+    let mut app = client(fast, Arc::clone(generator.content()), sub);
+    subscribe(&mut app, sub, 4, 4);
+    let mut cfg = config();
+    cfg.sessions.pending_payload_bytes = count(
+        voxel::ChunkData::uniform(VoxelSample::AIR)
+            .memory_usage()
+            .total_bytes(),
+    );
+    let handle = spawn_server(
+        cfg,
+        generator,
+        pool(),
+        vec![
+            ServerConnection::new(session(2), large_server),
+            ServerConnection::new(session(3), fast_server),
+        ],
+    )
+    .unwrap();
+    await_view(&mut app, sub, 1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if matches!(large.try_receive_control(), Err(ReceiveError::Disconnected)) {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let report = handle.shutdown().wait().unwrap();
+    assert!(matches!(report.reason, ServerExitReason::Stopped));
+    assert!(matches!(
+        report.connections[0].disconnected,
+        Some(DisconnectReason::Capacity)
+    ));
+    assert!(report.connections[1].disconnected.is_none());
+}
+
+#[test]
+fn 生成致命故障结束运行并在返回前释放生成器() {
+    let generator = source(true);
+    let (mut client, server) = connection(8);
+    client
+        .try_send(ClientControl::Subscribe {
+            subscription: subscription(session(2), 1),
+            load: bounds(0, 1),
+            retention: bounds(0, 1),
+            priority: 0,
+        })
+        .unwrap();
+    let handle = spawn_server(
+        config(),
+        Arc::clone(&generator),
+        pool(),
+        vec![ServerConnection::new(session(2), server)],
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !matches!(
+        client.try_receive_control(),
+        Err(ReceiveError::Disconnected)
+    ) {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let report = handle.shutdown().wait().unwrap();
+    assert!(matches!(
+        report.reason,
+        ServerExitReason::Failed(ServerFault::Generation(_))
+    ));
+    assert_eq!(Arc::strong_count(&generator), 1);
+}
+
+#[test]
+fn 工作线程直接丢弃句柄不会等待正在执行的生成任务() {
+    let (gate, started) = gate();
+    let release = ReleaseGate(Arc::clone(&gate));
+    let generator = source_with(false, Some(gate));
+    let held = Arc::downgrade(&generator);
+    let shared = pool();
+    let (mut client, server) = connection(8);
+    client
+        .try_send(ClientControl::Subscribe {
+            subscription: subscription(session(2), 1),
+            load: bounds(0, 0),
+            retention: bounds(0, 0),
+            priority: 0,
+        })
+        .unwrap();
+    let handle = spawn_server(
+        config(),
+        generator,
+        Arc::clone(&shared),
+        vec![ServerConnection::new(session(2), server)],
+    )
+    .unwrap();
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (finished, receiver) = mpsc::channel();
+    shared.spawn(move || {
+        drop(handle);
+        finished.send(()).unwrap();
+    });
+    receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(held.strong_count() > 0);
+    drop(release);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while held.strong_count() != 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(held.strong_count(), 0);
+}
+
+#[test]
+fn 模拟线程故障后仍等待在途生成退出再释放世界() {
+    let (gate, started) = gate();
+    let release = ReleaseGate(Arc::clone(&gate));
+    let generator = source_with(false, Some(gate));
+    let panic = Arc::new(AtomicBool::new(false));
+    let (triggered, occurred) = mpsc::channel();
+    let (mut client, server) = connection(8);
+    client
+        .try_send(ClientControl::Subscribe {
+            subscription: subscription(session(2), 1),
+            load: bounds(0, 0),
+            retention: bounds(0, 0),
+            priority: 0,
+        })
+        .unwrap();
+    let transport = PanickingTransport {
+        inner: server,
+        panic: Arc::clone(&panic),
+        triggered,
+    };
+    let handle = spawn_server(
+        config(),
+        Arc::clone(&generator),
+        pool(),
+        vec![ServerConnection::new(session(2), transport)],
+    )
+    .unwrap();
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    panic.store(true, Ordering::Release);
+    occurred.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (finished, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        finished.send(handle.shutdown().wait().unwrap()).unwrap();
+    });
+    assert!(matches!(
+        receiver.recv_timeout(Duration::from_millis(20)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    drop(release);
+    let report = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        matches!(report.reason, ServerExitReason::Failed(ServerFault::Panic(ref message)) if message.contains("模拟线程传输故障注入"))
+    );
+    assert_eq!(Arc::strong_count(&generator), 1);
+}
+
+#[test]
+fn 负坐标与远坐标的确认载荷与服务端真实生成逐点一致() {
+    let generator = source(false);
+    let (transport, server) = connection(8);
+    let mut app = client(
+        transport,
+        Arc::clone(generator.content()),
+        subscription(session(2), 1),
+    );
+    let handle = spawn_server(
+        config(),
+        Arc::clone(&generator),
+        pool(),
+        vec![ServerConnection::new(session(2), server)],
+    )
+    .unwrap();
+    for (serial, coords) in [(1, [-1, -1, 0]), (2, [1_i64 << 50, -1, 0])] {
+        let sub = subscription(session(2), serial);
+        if serial != 1 {
+            let previous = app.world().resource::<Replica>().subscription();
+            app.world_mut()
+                .resource_mut::<Replica>()
+                .restart(sub)
+                .unwrap();
+            app.world_mut()
+                .resource_mut::<Incoming>()
+                .transport
+                .try_send(ClientControl::Cancel(previous))
+                .unwrap();
+        }
+        let key = ChunkKey::new(SpaceId(1), coords).unwrap();
+        let bounds = VoxelBox::new(key.origin(), RegionId::from(key).max_inclusive()).unwrap();
+        app.world_mut()
+            .resource_mut::<Incoming>()
+            .transport
+            .try_send(ClientControl::Subscribe {
+                subscription: sub,
+                load: bounds,
+                retention: bounds,
+                priority: 0,
+            })
+            .unwrap();
+        await_view(&mut app, sub, 1);
+        let replica = app.world().resource::<Replica>();
+        let voxel::Lookup::Known(snapshot) = replica.confirmed().snapshot(key) else {
+            panic!("完整区域");
+        };
+        assert_eq!(snapshot.generation(), generator.input_id(key.space()));
+        assert!(Arc::ptr_eq(snapshot.data().content(), generator.content()));
+        for linear in [0, 1023, 16_384, 32_767] {
+            let index = ChunkIndex::new(linear).unwrap();
+            let local = index.coords();
+            let pos = WorldPos::new(
+                key.space(),
+                std::array::from_fn(|axis| key.origin().coords[axis] + i64::from(local[axis])),
+            );
+            assert_eq!(snapshot.data().data().get(index), generator.point(pos));
+        }
+    }
+    assert!(matches!(
+        handle.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
+}
+
+#[test]
+fn 停止会唤醒长_tick等待而不是等到下一个_tick() {
+    let mut cfg = config();
+    cfg.tick_interval = Duration::from_mins(1);
+    let handle = spawn_server(cfg, source(false), pool(), vec![]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while handle.completed_ticks() == 0 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        sender.send(handle.shutdown().wait().unwrap()).unwrap();
+    });
+    let report = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(report.reason, ServerExitReason::Stopped));
+}
+
+#[test]
+fn 启动校验拒绝零间隔与重复连接身份() {
+    let mut cfg = config();
+    cfg.tick_interval = Duration::ZERO;
+    assert!(matches!(
+        spawn_server(cfg, source(false), pool(), vec![]),
+        Err(StartError::InvalidConfiguration)
+    ));
+    let (_left, left) = connection(1);
+    let (_right, right) = connection(1);
+    assert!(matches!(
+        spawn_server(
+            config(),
+            source(false),
+            pool(),
+            vec![
+                ServerConnection::new(session(2), left),
+                ServerConnection::new(session(2), right)
+            ]
+        ),
+        Err(StartError::DuplicateSession)
+    ));
+}
+
+#[test]
+fn 共享池内关闭句柄不会等待本池而能移交池外等待() {
+    const CHILD: &str = "VERDANTOR_SERVER_SHUTDOWN_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = std::any::type_name_of_val(&共享池内关闭句柄不会等待本池而能移交池外等待);
+        let name = name.rsplit("::").next().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                let output = child.wait_with_output().unwrap();
+                assert!(
+                    status.success(),
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                let output = child.wait_with_output().unwrap();
+                panic!(
+                    "服务端池内关闭死锁：{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let shared = Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap());
+    let worker_pool = Arc::clone(&shared);
+    let (mut client, server) = connection(8);
+    client
+        .try_send(ClientControl::Subscribe {
+            subscription: subscription(session(2), 1),
+            load: bounds(0, 1),
+            retention: bounds(0, 1),
+            priority: 0,
+        })
+        .unwrap();
+    let (sender, receiver) = mpsc::channel();
+    shared.spawn(move || {
+        let handle = spawn_server(
+            config(),
+            source(false),
+            worker_pool,
+            vec![ServerConnection::new(session(2), server)],
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while handle.completed_ticks() < 2 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let Err(shutdown) = handle.shutdown().wait() else {
+            panic!("不能在共享池内等待服务端任务域");
+        };
+        sender.send(shutdown).unwrap();
+    });
+    let report = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(matches!(report.reason, ServerExitReason::Stopped));
+}
