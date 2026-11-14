@@ -293,10 +293,50 @@ impl ChunkData {
         &self,
         rules: &R,
     ) -> Result<(), (ChunkIndex, R::Error)> {
-        for index in ChunkIndex::all() {
-            rules
-                .validate(self.get(index))
-                .map_err(|error| (index, error))?;
+        if let Some(value) = self.uniform_value() {
+            return rules
+                .validate(value)
+                .map_err(|error| (ChunkIndex::FIRST, error));
+        }
+        for position in BrickPosition::all() {
+            let natural = self.natural_brick(position);
+            let block = self.block_brick(position);
+            let liquid = self.liquid_brick(position);
+            if let (
+                BrickView::Uniform(natural),
+                BrickView::Uniform(block),
+                BrickView::Uniform(liquid),
+            ) = (&natural, &block, &liquid)
+            {
+                let value = VoxelSample {
+                    natural: *natural,
+                    block: *block,
+                    liquid: *liquid,
+                };
+                rules.validate(value).map_err(|error| {
+                    (ChunkIndex::from_brick(position, BrickIndex::FIRST), error)
+                })?;
+                continue;
+            }
+            for local in BrickIndex::all() {
+                let sample = VoxelSample {
+                    natural: match &natural {
+                        BrickView::Uniform(value) => *value,
+                        BrickView::Mixed(brick) => brick.get(local),
+                    },
+                    block: match &block {
+                        BrickView::Uniform(value) => *value,
+                        BrickView::Mixed(brick) => brick.get(local),
+                    },
+                    liquid: match &liquid {
+                        BrickView::Uniform(value) => *value,
+                        BrickView::Mixed(brick) => brick.get(local),
+                    },
+                };
+                rules
+                    .validate(sample)
+                    .map_err(|error| (ChunkIndex::from_brick(position, local), error))?;
+            }
         }
         Ok(())
     }
@@ -484,6 +524,34 @@ mod tests {
         let restored = edit.finish().compacted([u64::MAX; 3]);
         assert_eq!(restored.uniform_value(), Some(VoxelSample::AIR));
         assert_eq!(restored.memory_usage().heap_bytes, 0);
+    }
+
+    #[test]
+    fn 内容校验复用均匀值的证明但仍定位非法混合格() {
+        struct Rules(std::cell::Cell<usize>);
+        impl SampleRules for Rules {
+            type Error = ();
+            fn validate(&self, sample: VoxelSample) -> Result<(), ()> {
+                self.0.set(self.0.get() + 1);
+                if sample.block.0 > 1 { Err(()) } else { Ok(()) }
+            }
+        }
+        let rules = Rules(std::cell::Cell::new(0));
+        ChunkData::uniform(VoxelSample::AIR)
+            .validate_content(&rules)
+            .unwrap();
+        assert_eq!(rules.0.get(), 1);
+        rules.0.set(0);
+        let data = ChunkData::from_fn(|index| VoxelSample {
+            block: BlockId(u16::from(index.split().0.linear() == 0)),
+            ..VoxelSample::AIR
+        });
+        data.validate_content(&rules).unwrap();
+        assert_eq!(rules.0.get(), 64);
+        let index = ChunkIndex::new(32767).unwrap();
+        let mut edit = data.edit();
+        edit.set_block(index, BlockId(2));
+        assert_eq!(edit.finish().validate_content(&rules), Err((index, ())));
     }
 
     #[test]

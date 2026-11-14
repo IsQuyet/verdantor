@@ -153,6 +153,9 @@ proptest! {
             prop_assert_eq!(compact.get(index), expected[index.linear()]);
             prop_assert_eq!(retained.0.get(index), retained.1[index.linear()]);
         }
+        let valid = expected.iter().all(|sample| TestContent.validate(*sample).is_ok());
+        prop_assert_eq!(data.validate_content(&TestContent).is_ok(), valid);
+        prop_assert_eq!(compact.validate_content(&TestContent).is_ok(), valid);
         let summary = compact.summary();
         for (column, expected_count) in [
             expected.iter().filter(|sample| sample.natural.is_inside()).count(),

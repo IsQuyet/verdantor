@@ -17,6 +17,8 @@ const BRICKS_PER_AXIS: u8 = CHUNK_EDGE / BRICK_EDGE;
 pub struct BrickIndex(u16);
 
 impl BrickIndex {
+    pub(crate) const FIRST: Self = Self(0);
+
     /// 从线性索引构造。
     ///
     /// # Errors
@@ -119,6 +121,8 @@ impl BrickPosition {
 pub struct ChunkIndex(u16);
 
 impl ChunkIndex {
+    pub(crate) const FIRST: Self = Self(0);
+
     /// 从线性格索引构造。
     ///
     /// # Errors
