@@ -308,7 +308,7 @@ impl Generator for TerrainGenerator {
         ] {
             hash.update(&id.to_le_bytes());
         }
-        GenerationId(*hash.finalize().as_bytes())
+        GenerationId::from_hash(hash.finalize())
     }
 
     fn point(&self, pos: WorldPos) -> VoxelSample {

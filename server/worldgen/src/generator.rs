@@ -6,8 +6,16 @@ use voxel::{ChunkIndex, VoxelSample};
 
 /// 基础生成输入的规范身份，包含空间、种子、参数、生成版本与内容来源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GenerationId(pub(crate) [u8; 32]);
+pub struct GenerationId([u8; 32]);
 impl GenerationId {
+    /// 由生成器实现按自身版本、参数、空间和内容来源派生的规范摘要构造。
+    ///
+    /// 外部生成器实现与内置生成器使用同一身份类型，不借用其他实现的输入身份。
+    #[must_use]
+    pub fn from_hash(hash: blake3::Hash) -> Self {
+        Self(*hash.as_bytes())
+    }
+
     /// 完整的输入摘要。
     #[must_use]
     pub const fn bytes(self) -> [u8; 32] {
