@@ -10,6 +10,7 @@ mod error;
 mod index;
 mod mask;
 mod natural;
+mod neighborhood;
 mod palette;
 mod sample;
 
@@ -22,5 +23,6 @@ pub use index::{
 };
 pub use mask::ColumnMask;
 pub use natural::NaturalBrick;
+pub use neighborhood::{ExtendedSample, InterpolationCell, Lookup, MissingSample, sample_extended};
 pub use palette::{IdEncoding, PaletteBrick};
 pub use sample::{BlockId, ColumnId, LiquidId, NaturalId, NaturalSample, SampleRules, VoxelSample};
