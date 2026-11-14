@@ -6,9 +6,11 @@
 mod error;
 mod identity;
 mod snapshot;
+mod source;
 mod version;
 
 pub use error::StateError;
 pub use identity::{GenerationId, RunEpoch, WorldId, WorldRun};
 pub use snapshot::ChunkSnapshot;
+pub use source::SourceManifest;
 pub use version::{ColumnVersion, CommitPoint, CommitSeq, SavedWatermark};

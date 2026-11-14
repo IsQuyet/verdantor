@@ -11,6 +11,10 @@ pub enum StateError {
     ColumnFromFuture,
     /// 已确认的耐久前缀不能在同一次运行中后退。
     WatermarkRegression,
+    /// 派生输入不是由同一份不可变内容表解释。
+    ContentMismatch,
+    /// 同次读取混入了同一区域的不同生成来源或同列的不同版本。
+    SourceConflict,
 }
 impl fmt::Display for StateError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -19,6 +23,8 @@ impl fmt::Display for StateError {
             Self::CounterExhausted => "世界版本计数已耗尽",
             Self::ColumnFromFuture => "列内容来源晚于区域最近持久变化",
             Self::WatermarkRegression => "耐久水位不能在同一次运行中后退",
+            Self::ContentMismatch => "派生输入的内容解释上下文不一致",
+            Self::SourceConflict => "同次计算读取了冲突的区域列来源",
         })
     }
 }

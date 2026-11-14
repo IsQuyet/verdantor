@@ -5,6 +5,7 @@ members = [
     "crates/voxel",
     "crates/content",
     "crates/world-state",
+    "crates/mesh",
     "crates/net",
     "client/replica",
     "server/worldgen",

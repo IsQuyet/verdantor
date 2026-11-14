@@ -1,0 +1,64 @@
+use std::fmt;
+
+use space::{ChunkKey, SpaceError};
+use voxel::MissingSample;
+use world_state::StateError;
+
+/// 几何输入不完整或来源不一致，不能发布用空气补齐的网格。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeshError {
+    /// 所需合法区域尚未驻留。
+    MissingChunk {
+        /// 缺失的区域。
+        key: ChunkKey,
+    },
+    /// 查询返回了其他区域，不能按请求位置解释其载荷。
+    WrongChunk {
+        /// 请求的区域。
+        expected: ChunkKey,
+        /// 实际返回的区域。
+        actual: ChunkKey,
+    },
+    /// 相邻输入的运行、内容解释或列来源不符。
+    Source {
+        /// 不适用的区域。
+        key: ChunkKey,
+        /// 来源诊断。
+        error: StateError,
+    },
+    /// 虚拟几何采样所需的合法输入缺失。
+    MissingSample(MissingSample),
+    /// 请求超出已准备的算法边带，不把索引夹进范围。
+    OutsideStencil {
+        /// 相对 Chunk 的采样索引。
+        index: [i32; 3],
+    },
+    /// 受检空间运算失败。
+    Space(SpaceError),
+}
+impl fmt::Display for MeshError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingChunk { key } => write!(formatter, "几何输入区域尚未驻留：{key:?}"),
+            Self::WrongChunk { expected, actual } => {
+                write!(formatter, "几何输入请求 {expected:?}，实际返回 {actual:?}")
+            }
+            Self::Source { key, error } => write!(formatter, "几何输入 {key:?} 来源不符：{error}"),
+            Self::MissingSample(error) => write!(formatter, "几何邻域缺失：{error}"),
+            Self::OutsideStencil { index } => {
+                write!(formatter, "几何采样 {index:?} 超出已准备边带")
+            }
+            Self::Space(error) => write!(formatter, "几何输入空间运算失败：{error}"),
+        }
+    }
+}
+impl std::error::Error for MeshError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Source { error, .. } => Some(error),
+            Self::MissingSample(error) => Some(error),
+            Self::Space(error) => Some(error),
+            _ => None,
+        }
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "mesh"
+description = "Verdantor 的不可变几何邻域与 CPU 网格提取"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+space = { path = "../space" }
+voxel = { path = "../voxel" }
+world-state = { path = "../world-state" }
+
+[dev-dependencies]
+blake3.workspace = true
+content = { path = "../content" }
+uuid.workspace = true
+proptest.workspace = true
+divan.workspace = true
+
+[lints]
+workspace = true
