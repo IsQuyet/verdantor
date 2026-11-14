@@ -216,6 +216,17 @@ mod tests {
         }
 
         #[test]
+        fn 任意合法键设置保留位后都被拒绝(
+            coords in any::<[i64; 3]>(),
+            space in any::<u32>(),
+        ) {
+            let key = ChunkKey::containing(crate::WorldPos::new(SpaceId(space), coords));
+            let mut bytes = encode_chunk_key(key);
+            bytes[SECTOR_PREFIX_LEN] |= 0x80;
+            prop_assert_eq!(decode_chunk_key(bytes), Err(SpaceError::InvalidChunkKey));
+        }
+
+        #[test]
         fn 任何可接受的字节都只有一个规范表示(bytes in any::<[u8; ENCODED_CHUNK_KEY_LEN]>()) {
             if let Ok(key) = decode_chunk_key(bytes) {
                 prop_assert_eq!(encode_chunk_key(key), bytes);
@@ -228,7 +239,9 @@ mod tests {
             b in any::<[i64; 3]>(),
             space_a in any::<u32>(),
             space_b in any::<u32>(),
+            same_space in any::<bool>(),
         ) {
+            let space_b = if same_space { space_a } else { space_b };
             let a = ChunkKey::containing(crate::WorldPos::new(SpaceId(space_a), a));
             let b = ChunkKey::containing(crate::WorldPos::new(SpaceId(space_b), b));
             let sector_a = a.coords().map(|coord| coord.div_euclid(CHUNKS_PER_SECTOR));
