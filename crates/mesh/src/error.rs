@@ -33,6 +33,13 @@ pub enum MeshError {
         /// 相对 Chunk 的采样索引。
         index: [i32; 3],
     },
+    /// 跨面边对应的单元没有交点，提取状态不一致。
+    IncompleteCell {
+        /// 单元最小采样索引，相对 Chunk 原点。
+        index: [i32; 3],
+    },
+    /// 输出顶点数量超过索引格式可表示范围。
+    VertexLimit,
     /// 受检空间运算失败。
     Space(SpaceError),
 }
@@ -48,6 +55,10 @@ impl fmt::Display for MeshError {
             Self::OutsideStencil { index } => {
                 write!(formatter, "几何采样 {index:?} 超出已准备边带")
             }
+            Self::IncompleteCell { index } => {
+                write!(formatter, "跨面边缺少对应单元交点：{index:?}")
+            }
+            Self::VertexLimit => formatter.write_str("几何顶点数量超出索引范围"),
             Self::Space(error) => write!(formatter, "几何输入空间运算失败：{error}"),
         }
     }
