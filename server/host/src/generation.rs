@@ -64,6 +64,13 @@ impl<G: Generator> SubmitError<G> {
 struct State {
     accepted: AtomicUsize,
     failed: AtomicBool,
+    stopping: AtomicBool,
+}
+struct StopOnDrop(Arc<State>);
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.stopping.store(true, Ordering::Release);
+    }
 }
 struct Permit(Arc<State>);
 impl Drop for Permit {
@@ -81,18 +88,20 @@ struct Finished {
 /// 容量覆盖已接纳的排队任务、执行任务和未取走的回报。每个接纳项持有一个凭证，
 /// 工作完成不会提前归还容量。工作缓冲按该容量保守配备并复用。
 ///
-/// 丢弃执行器会排空回报并等待本执行器接纳的任务退出，用于结束关联世界运行。
-/// 单个未提交任务应通过返回的请求发送取消确认，不以丢弃执行器代替。
+/// 丢弃执行器会请求停止，未开始的任务取消，已经执行的任务持有独立输入直到退出。
+/// 需要确认任务全部退出时，宿主取得关闭凭证并在计算池外等待，析构本身不阻塞。
 pub struct GenerationExecutor<G: Generator + 'static>
 where
     G::Scratch: Send,
 {
+    // 字段按声明顺序析构，先让排队任务观察停止，再释放通道端点。
+    stop: StopOnDrop,
+    sender: Sender<Finished>,
+    receiver: Receiver<Finished>,
     pool: Arc<ThreadPool>,
     capacity: NonZeroUsize,
     state: Arc<State>,
     scratch: Arc<Mutex<Vec<G::Scratch>>>,
-    sender: Option<Sender<Finished>>,
-    receiver: Option<Receiver<Finished>>,
 }
 
 impl<G: Generator + 'static> GenerationExecutor<G>
@@ -103,18 +112,21 @@ where
     #[must_use]
     pub fn new(pool: Arc<ThreadPool>, capacity: NonZeroUsize) -> Self {
         let (sender, receiver) = bounded(capacity.get());
+        let state = Arc::new(State {
+            accepted: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+        });
         Self {
+            stop: StopOnDrop(Arc::clone(&state)),
+            sender,
+            receiver,
             pool,
             capacity,
-            state: Arc::new(State {
-                accepted: AtomicUsize::new(0),
-                failed: AtomicBool::new(false),
-            }),
+            state,
             scratch: Arc::new(Mutex::new(
                 (0..capacity.get()).map(|_| G::Scratch::default()).collect(),
             )),
-            sender: Some(sender),
-            receiver: Some(receiver),
         }
     }
 
@@ -127,9 +139,6 @@ where
         if self.is_failed() {
             return Err(SubmitError::Failed(job));
         }
-        let Some(sender) = &self.sender else {
-            return Err(SubmitError::Failed(job));
-        };
         if self
             .state
             .accepted
@@ -143,33 +152,35 @@ where
         let permit = Permit(Arc::clone(&self.state));
         let state = Arc::clone(&self.state);
         let scratch = Arc::clone(&self.scratch);
-        let sender = sender.clone();
+        let sender = self.sender.clone();
         self.pool.spawn(move || {
             let key = job.key();
-            let event = if state.failed.load(Ordering::Acquire) {
-                GenerationEvent::Completed(job.cancel())
-            } else {
-                // 捕获范围不含世界写入。异常中的工作缓冲会被丢弃，不会重新放回复用池。
-                let output = catch_unwind(AssertUnwindSafe(|| -> Result<_, &'static str> {
-                    let mut buffer = {
-                        let mut available = scratch.lock().map_err(|_| "工作缓冲池锁中毒")?;
-                        available.pop().ok_or("工作缓冲与接纳容量不一致")?
-                    };
-                    let completion = job.run(&mut buffer);
-                    scratch.lock().map_err(|_| "工作缓冲归还失败")?.push(buffer);
-                    Ok(completion)
-                }));
-                match output {
-                    Ok(Ok(completion)) => GenerationEvent::Completed(completion),
-                    Ok(Err(message)) => GenerationEvent::Failed(GenerationFault {
-                        key,
-                        message: message.to_owned(),
-                    }),
-                    Err(payload) => GenerationEvent::Failed(GenerationFault {
-                        key,
-                        message: panic_message(payload),
-                    }),
+            let work_state = Arc::clone(&state);
+            // 捕获范围不含世界写入，取消与私有工作缓冲的释放也在边界内。
+            let output = catch_unwind(AssertUnwindSafe(move || -> Result<_, &'static str> {
+                if work_state.failed.load(Ordering::Acquire)
+                    || work_state.stopping.load(Ordering::Acquire)
+                {
+                    return Ok(job.cancel());
                 }
+                let mut buffer = {
+                    let mut available = scratch.lock().map_err(|_| "工作缓冲池锁中毒")?;
+                    available.pop().ok_or("工作缓冲与接纳容量不一致")?
+                };
+                let completion = job.run(&mut buffer);
+                scratch.lock().map_err(|_| "工作缓冲归还失败")?.push(buffer);
+                Ok(completion)
+            }));
+            let event = match output {
+                Ok(Ok(completion)) => GenerationEvent::Completed(completion),
+                Ok(Err(message)) => GenerationEvent::Failed(GenerationFault {
+                    key,
+                    message: message.to_owned(),
+                }),
+                Err(payload) => GenerationEvent::Failed(GenerationFault {
+                    key,
+                    message: panic_message(payload),
+                }),
             };
             if matches!(event, GenerationEvent::Failed(_)) {
                 state.failed.store(true, Ordering::Release);
@@ -187,10 +198,26 @@ where
     ///
     /// 暂无回报时返回 Empty，回报端已关闭时返回 Disconnected。
     pub fn try_receive(&self) -> Result<GenerationEvent, TryRecvError> {
-        let receiver = self.receiver.as_ref().ok_or(TryRecvError::Disconnected)?;
-        let Finished { event, permit } = receiver.try_recv()?;
+        let Finished { event, permit } = self.receiver.try_recv()?;
         drop(permit);
         Ok(event)
+    }
+
+    /// 请求停止并取得有序关闭凭证，不在调用线程等待任务。
+    ///
+    /// 尚未开始的任务返回取消结果，执行中的任务完成后交回。
+    /// 宿主应在计算池外等待凭证，再结束关联世界运行。
+    pub fn shutdown(self) -> GenerationShutdown {
+        let Self {
+            stop,
+            sender,
+            receiver,
+            pool,
+            ..
+        } = self;
+        drop(stop);
+        drop(sender);
+        GenerationShutdown { pool, receiver }
     }
 
     /// 已接纳但尚未取走回报的任务数。
@@ -216,18 +243,41 @@ where
     }
 }
 
-impl<G: Generator + 'static> Drop for GenerationExecutor<G>
-where
-    G::Scratch: Send,
-{
-    fn drop(&mut self) {
-        // 仅工作任务继续持有发送端，回报通道断开即证明所有已接纳任务退出。
-        drop(self.sender.take());
-        if let Some(receiver) = self.receiver.take() {
-            for result in receiver {
-                drop(result);
-            }
+/// 一个已经停止接纳的任务域，等待后一次性交回全部未消费结果。
+///
+/// 凭证可以从工作线程移交给宿主线程。直接丢弃只放弃回报，不阻塞计算池。
+#[must_use = "有序关闭需要在计算池外等待该凭证，并处理交回的结果"]
+pub struct GenerationShutdown {
+    pool: Arc<ThreadPool>,
+    receiver: Receiver<Finished>,
+}
+impl fmt::Debug for GenerationShutdown {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GenerationShutdown")
+            .field("queued_results", &self.receiver.len())
+            .finish_non_exhaustive()
+    }
+}
+impl GenerationShutdown {
+    /// 等待所有工作发送端退出，并取得尚未消费的全部结果。
+    ///
+    /// # Errors
+    ///
+    /// 调用线程属于本共享计算池时归还原凭证，不在工作线程等待自身。
+    /// 调用方可将凭证移交池外的宿主线程后再次等待。
+    pub fn wait(self) -> Result<Vec<GenerationEvent>, Self> {
+        if self.pool.current_thread_index().is_some() {
+            return Err(self);
         }
+        Ok(self
+            .receiver
+            .into_iter()
+            .map(|Finished { event, permit }| {
+                drop(permit);
+                event
+            })
+            .collect())
     }
 }
 

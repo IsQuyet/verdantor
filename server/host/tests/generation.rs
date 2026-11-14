@@ -303,6 +303,103 @@ fn 生成器_panic_明确变成致命回报并停止后续执行() {
 }
 
 #[test]
+fn 共享池工作线程释放执行器时不会等待自身() {
+    const CHILD: &str = "VERDANTOR_WORKER_DROP_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = std::any::type_name_of_val(&共享池工作线程释放执行器时不会等待自身);
+        let name = name.rsplit("::").next().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                let output = child.wait_with_output().unwrap();
+                assert!(
+                    status.success(),
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                let output = child.wait_with_output().unwrap();
+                panic!(
+                    "池内关闭发生死锁：{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let (generator, _) = source(None, false);
+    let weak = Arc::downgrade(&generator);
+    let (residency, mut jobs) = requests(&generator, 1);
+    let shared = pool(1);
+    let executor = Arc::new(GenerationExecutor::new(
+        Arc::clone(&shared),
+        NonZeroUsize::new(1).unwrap(),
+    ));
+    let worker_owner = Arc::clone(&executor);
+    let (started, ready) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let (finished, done) = mpsc::channel();
+    shared.spawn(move || {
+        started.send(()).unwrap();
+        released.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(worker_owner);
+        finished.send(()).unwrap();
+    });
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    executor.try_submit(jobs.pop().unwrap()).unwrap();
+    drop(residency);
+    drop(generator);
+    drop(executor);
+    drop(shared);
+    release.send(()).unwrap();
+    done.recv_timeout(Duration::from_secs(5)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while weak.strong_count() != 0 && Instant::now() < deadline {
+        thread::yield_now();
+    }
+    assert_eq!(weak.strong_count(), 0);
+
+    let (generator, _) = source(None, false);
+    let (mut residency, mut jobs) = requests(&generator, 1);
+    let shared = pool(1);
+    let worker_pool = Arc::clone(&shared);
+    let job = jobs.pop().unwrap();
+    let (handoff, receiver) = mpsc::channel();
+    shared.spawn(move || {
+        let executor = GenerationExecutor::new(worker_pool, NonZeroUsize::new(1).unwrap());
+        executor.try_submit(job).unwrap();
+        let Err(shutdown) = executor.shutdown().wait() else {
+            panic!("池内不应同步等待本池任务");
+        };
+        handoff.send(shutdown).unwrap();
+    });
+    let shutdown = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    let events = shutdown.wait().unwrap();
+    assert_eq!(events.len(), 1);
+    for event in events {
+        match event {
+            GenerationEvent::Completed(completion) => assert_eq!(
+                residency.complete(completion).unwrap(),
+                InstallOutcome::Cancelled
+            ),
+            GenerationEvent::Failed(error) => panic!("{error}"),
+        }
+    }
+}
+
+#[test]
 fn 关闭执行器会释放未消费回报且不会因回报队列满而死锁() {
     let (generator, started) = source(None, false);
     let (residency, jobs) = requests(&generator, 2);
@@ -315,7 +412,9 @@ fn 关闭执行器会释放未消费回报且不会因回报队列满而死锁()
     }
     let (finished, receiver) = mpsc::channel();
     let dropper = thread::spawn(move || {
-        drop(executor);
+        let events = executor.shutdown().wait().unwrap();
+        assert_eq!(events.len(), 2);
+        drop(events);
         let _ = finished.send(());
     });
     receiver.recv_timeout(Duration::from_secs(5)).unwrap();
