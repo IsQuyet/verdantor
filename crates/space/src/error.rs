@@ -7,6 +7,16 @@ pub enum SpaceError {
     CoordinateOverflow,
     /// 两个位置属于不同空间，不能直接计算相对坐标。
     SpaceMismatch,
+    /// 区域层级不在 L0 到 L63 之间。
+    InvalidLevel(u8),
+    /// 区域超出可寻址世界。
+    RegionOutsideWorld,
+    /// L63 区域没有可寻址的父区域。
+    NoParent,
+    /// L0 区域不能再细分。
+    NoChildren,
+    /// 子区域索引不在 0 到 7 之间。
+    InvalidChildIndex(u8),
 }
 
 impl fmt::Display for SpaceError {
@@ -14,6 +24,11 @@ impl fmt::Display for SpaceError {
         match self {
             Self::CoordinateOverflow => f.write_str("坐标运算超出 i64 范围"),
             Self::SpaceMismatch => f.write_str("位置属于不同空间"),
+            Self::InvalidLevel(level) => write!(f, "区域层级 L{level} 不在 L0 到 L63 之间"),
+            Self::RegionOutsideWorld => f.write_str("区域超出可寻址世界"),
+            Self::NoParent => f.write_str("L63 区域没有可寻址的父区域"),
+            Self::NoChildren => f.write_str("L0 区域不能再细分"),
+            Self::InvalidChildIndex(index) => write!(f, "子区域索引 {index} 不在 0 到 7 之间"),
         }
     }
 }
