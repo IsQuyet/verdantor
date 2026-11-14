@@ -1,0 +1,593 @@
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, HashMap},
+    num::NonZeroUsize,
+    sync::{Arc, Weak},
+    time::{Duration, Instant},
+};
+
+use bevy_ecs::prelude::Resource;
+use content::CompiledContent;
+use net::{BatchChange, BatchId, BatchManifest, ChunkResult, ServerControl, SubscriptionId};
+use space::ChunkKey;
+use voxel::{ChunkIndex, ColumnKind};
+use world_state::{ChunkSnapshot, CommitPoint, WorldRun};
+
+use crate::{ConfirmedView, PreparedBatch, ReplicaError};
+
+/// 装配与确认数据各自的有界预算，旧视图的外部持有者另行负责其生命周期。
+#[derive(Debug, Clone, Copy)]
+pub struct ReplicaLimits {
+    /// 包括先到数据尚无清单的批次数。
+    pub pending_batches: NonZeroUsize,
+    /// 每批必要区域数上限，也约束清单前暂存的区域数。
+    pub chunks_per_batch: NonZeroUsize,
+    /// 所有待装配区域结果数上限。
+    pub staged_chunks: NonZeroUsize,
+    /// 装配元数据、清单与区域可达载荷之和，不跨结果扣除共享。
+    ///
+    /// 不含共享内容表、目录分配器开销、外部旧视图及外部候选引用。
+    pub staged_bytes: NonZeroUsize,
+    /// 发布视图和单个准备中候选各自允许的区域数。
+    pub confirmed_chunks: NonZeroUsize,
+    /// 发布视图和单个准备中候选各自的区域载荷计费上限。
+    pub confirmed_bytes: NonZeroUsize,
+    /// 从本批首个清单或区域到达起的等待预算，重复消息不会续期。
+    pub max_wait: Duration,
+}
+
+/// 当前订阅的同步状态，与旧确认视图是否仍可读分别表达。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncState {
+    /// 尚未采用本次订阅的首次完整快照。
+    AwaitingSnapshot,
+    /// 已建立基底，可沿完整事务链前进。
+    Following,
+    /// 当前生命周期失效，须以新订阅建立完整边界。
+    NeedsResync,
+}
+
+/// 一条入站消息的处置，不以接收成功表示已采用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiveOutcome {
+    /// 已装配或暂存，等待完整性与采用屏障。
+    Staged,
+    /// 身份、来源及内容均与仍在装配的结果一致。
+    Duplicate,
+    /// 旧订阅、已结束批次或失效生命周期，没有修改当前状态。
+    Stale,
+}
+
+/// 候选在采用屏障中的处置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdoptOutcome {
+    /// 完整视图已一次替换。
+    Applied(BatchId),
+    /// 候选的订阅、基底或所属实例已失效。
+    Stale,
+}
+
+/// 从装配事实派生的统计，不含外部持有的视图。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplicaStats {
+    /// 等待中的批次数，包括数据先到的批次。
+    pub pending_batches: usize,
+    /// 等待中的区域数。
+    pub staged_chunks: usize,
+    /// 装配区当前保守计费字节数。
+    pub staged_bytes: usize,
+    /// 当前发布视图的区域数。
+    pub confirmed_chunks: usize,
+}
+
+struct Pending {
+    manifest: Option<BatchManifest>,
+    chunks: HashMap<ChunkKey, ChunkSnapshot>,
+    started: Instant,
+}
+impl Pending {
+    fn new(started: Instant) -> Self {
+        Self {
+            manifest: None,
+            chunks: HashMap::new(),
+            started,
+        }
+    }
+
+    fn charged_bytes(&self) -> Option<usize> {
+        let metadata = self
+            .manifest
+            .as_ref()
+            .map_or(0, |manifest| size_of_val(manifest.required()));
+        self.chunks.values().try_fold(
+            size_of::<Self>().checked_add(metadata)?,
+            |used, snapshot| {
+                used.checked_add(size_of::<(ChunkKey, ChunkSnapshot)>())?
+                    .checked_add(snapshot.data().data().memory_usage().total_bytes())
+            },
+        )
+    }
+}
+
+/// 一个完整订阅组的确认副本，由客户端线程独占写入。
+///
+/// 只接收共享协议中的事实，不持有生成器或权威世界引用。跨组事务须先由
+/// 供给方建立覆盖全部参与结果的完整组，不能拆成多个独立采用的半事务。
+#[derive(Resource)]
+pub struct Replica {
+    run: WorldRun,
+    content: Arc<CompiledContent>,
+    subscription: SubscriptionId,
+    limits: ReplicaLimits,
+    state: SyncState,
+    announced: Option<(u64, CommitPoint)>,
+    pending: BTreeMap<u64, Pending>,
+    confirmed: Arc<ConfirmedView>,
+    prepared: Weak<()>,
+}
+impl Replica {
+    /// 建立尚无确认基底的副本，编号只能由提供的不可变内容上下文解释。
+    #[must_use]
+    pub fn new(
+        run: WorldRun,
+        content: Arc<CompiledContent>,
+        subscription: SubscriptionId,
+        limits: ReplicaLimits,
+    ) -> Self {
+        Self {
+            run,
+            content,
+            subscription,
+            limits,
+            state: SyncState::AwaitingSnapshot,
+            announced: None,
+            pending: BTreeMap::new(),
+            confirmed: Arc::new(ConfirmedView {
+                subscription,
+                at: None,
+                chunks: HashMap::new(),
+            }),
+            prepared: Weak::new(),
+        }
+    }
+
+    /// 本实例的运行来源。
+    #[must_use]
+    pub const fn run_id(&self) -> WorldRun {
+        self.run
+    }
+
+    /// 当前请求生命周期，旧确认视图可能仍来自此前生命周期。
+    #[must_use]
+    pub const fn subscription(&self) -> SubscriptionId {
+        self.subscription
+    }
+
+    /// 当前装配状态。
+    #[must_use]
+    pub const fn state(&self) -> SyncState {
+        self.state
+    }
+
+    /// 取得可跨任务保留的完整已发布视图。
+    #[must_use]
+    pub const fn confirmed(&self) -> &Arc<ConfirmedView> {
+        &self.confirmed
+    }
+
+    /// 同一连接内重新订阅，整体作废旧装配，保留旧确认视图直到新组准备完成。
+    ///
+    /// # Errors
+    ///
+    /// 会话改变或序号没有严格前进时不改变任何状态。重连由新会话建立新副本。
+    pub fn restart(&mut self, subscription: SubscriptionId) -> Result<(), ReplicaError> {
+        if subscription.session() != self.subscription.session()
+            || subscription.serial() <= self.subscription.serial()
+        {
+            return Err(ReplicaError::SubscriptionReuse);
+        }
+        self.pending.clear();
+        self.prepared = Weak::new();
+        self.announced = None;
+        self.subscription = subscription;
+        self.state = SyncState::AwaitingSnapshot;
+        Ok(())
+    }
+
+    fn active(&self, id: BatchId) -> bool {
+        id.subscription() == self.subscription && self.state != SyncState::NeedsResync
+    }
+
+    fn invalidate(&mut self) {
+        self.pending.clear();
+        self.prepared = Weak::new();
+        self.state = SyncState::NeedsResync;
+    }
+
+    /// 主动推进等待预算，即使连接当前无消息也可使超时装配失效。
+    pub fn expire(&mut self, now: Instant) -> bool {
+        if self
+            .pending
+            .values()
+            .any(|batch| now.saturating_duration_since(batch.started) >= self.limits.max_wait)
+        {
+            self.invalidate();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 接收可靠有序清单或取消，不发布任何区域。
+    ///
+    /// # Errors
+    ///
+    /// 来源、基底、完整性、容量或等待预算错误时使整个当前组失效，保留旧确认视图。
+    pub fn receive_control(
+        &mut self,
+        control: ServerControl,
+        now: Instant,
+    ) -> Result<ReceiveOutcome, ReplicaError> {
+        let id = match &control {
+            ServerControl::Manifest(manifest) => manifest.id(),
+            ServerControl::Cancelled(id) => *id,
+        };
+        if !self.active(id) {
+            return Ok(ReceiveOutcome::Stale);
+        }
+        if self.expire(now) {
+            return Err(ReplicaError::TimedOut);
+        }
+        let result = match control {
+            ServerControl::Manifest(manifest) => self.receive_manifest(manifest, now),
+            ServerControl::Cancelled(id) => {
+                if self.pending.contains_key(&id.serial().get())
+                    || self
+                        .announced
+                        .is_none_or(|(last, _)| id.serial().get() > last)
+                {
+                    self.invalidate();
+                    Ok(ReceiveOutcome::Staged)
+                } else {
+                    Ok(ReceiveOutcome::Stale)
+                }
+            }
+        };
+        if result.is_err() {
+            self.invalidate();
+        }
+        result
+    }
+
+    fn receive_manifest(
+        &mut self,
+        manifest: BatchManifest,
+        now: Instant,
+    ) -> Result<ReceiveOutcome, ReplicaError> {
+        let serial = manifest.id().serial().get();
+        if let Some(existing) = self
+            .pending
+            .get(&serial)
+            .and_then(|pending| pending.manifest.as_ref())
+        {
+            return if *existing == manifest {
+                Ok(ReceiveOutcome::Duplicate)
+            } else {
+                Err(ReplicaError::InvalidManifest)
+            };
+        }
+        if self.announced.is_some_and(|(last, _)| serial <= last) {
+            return Ok(ReceiveOutcome::Stale);
+        }
+        let target = manifest.change().target();
+        if target.run() != self.run
+            || manifest.required().len() > self.limits.chunks_per_batch.get()
+        {
+            return Err(if target.run() == self.run {
+                ReplicaError::Capacity
+            } else {
+                ReplicaError::InvalidManifest
+            });
+        }
+        match (self.announced, manifest.change()) {
+            (None, BatchChange::Snapshot { at }) => {
+                if let Some(previous) = self.confirmed.at
+                    && !matches!(
+                        at.compare(previous),
+                        Ok(Ordering::Equal | Ordering::Greater)
+                    )
+                {
+                    return Err(ReplicaError::InvalidManifest);
+                }
+            }
+            (Some((_, previous)), BatchChange::Delta { base, .. }) if previous == base => {}
+            (_, BatchChange::Delta { .. }) => return Err(ReplicaError::BaseMismatch),
+            (Some(_), BatchChange::Snapshot { .. }) => return Err(ReplicaError::InvalidManifest),
+        }
+        if let Some(pending) = self.pending.get(&serial) {
+            for snapshot in pending.chunks.values() {
+                validate_result(&manifest, snapshot)?;
+            }
+        }
+        // 跳过的批号不可能再有有序清单，仅丢弃其未声明暂存，不删改已声明事务。
+        self.pending
+            .retain(|&id, pending| id >= serial || pending.manifest.is_some());
+        self.pending
+            .entry(serial)
+            .or_insert_with(|| Pending::new(now))
+            .manifest = Some(manifest);
+        self.check_staging()?;
+        self.announced = Some((serial, target));
+        Ok(ReceiveOutcome::Staged)
+    }
+
+    /// 接收可先于清单到达的区域结果，只进入有界装配区。
+    ///
+    /// # Errors
+    ///
+    /// 同身份冲突、来源或必要集合不符、容量或超时错误使整个组失效。
+    pub fn receive_chunk(
+        &mut self,
+        result: ChunkResult,
+        now: Instant,
+    ) -> Result<ReceiveOutcome, ReplicaError> {
+        if !self.active(result.batch) {
+            return Ok(ReceiveOutcome::Stale);
+        }
+        if self.expire(now) {
+            return Err(ReplicaError::TimedOut);
+        }
+        let received = self.stage_chunk(result, now);
+        if received.is_err() {
+            self.invalidate();
+        }
+        received
+    }
+
+    fn stage_chunk(
+        &mut self,
+        result: ChunkResult,
+        now: Instant,
+    ) -> Result<ReceiveOutcome, ReplicaError> {
+        let serial = result.batch.serial().get();
+        if !self.pending.contains_key(&serial)
+            && self.announced.is_some_and(|(last, _)| serial <= last)
+        {
+            return Ok(ReceiveOutcome::Stale);
+        }
+        let snapshot = result.snapshot;
+        if snapshot.changed_at().run() != self.run
+            || snapshot.data().content().id() != self.content.id()
+        {
+            return Err(ReplicaError::SourceMismatch);
+        }
+        let pending = self
+            .pending
+            .entry(serial)
+            .or_insert_with(|| Pending::new(now));
+        if let Some(manifest) = &pending.manifest {
+            validate_result(manifest, &snapshot)?;
+        }
+        if let Some(previous) = pending.chunks.get(&snapshot.key()) {
+            return if same_result(previous, &snapshot) {
+                Ok(ReceiveOutcome::Duplicate)
+            } else {
+                Err(ReplicaError::ConflictingResult {
+                    key: snapshot.key(),
+                })
+            };
+        }
+        pending.chunks.insert(snapshot.key(), snapshot);
+        self.check_staging()?;
+        Ok(ReceiveOutcome::Staged)
+    }
+
+    fn usage(&self) -> Option<(usize, usize)> {
+        self.pending
+            .values()
+            .try_fold((0_usize, 0_usize), |(chunks, bytes), pending| {
+                Some((
+                    chunks.checked_add(pending.chunks.len())?,
+                    bytes.checked_add(pending.charged_bytes()?)?,
+                ))
+            })
+    }
+
+    fn check_staging(&self) -> Result<(), ReplicaError> {
+        let (chunks, bytes) = self.usage().ok_or(ReplicaError::Capacity)?;
+        if self.pending.len() > self.limits.pending_batches.get()
+            || self
+                .pending
+                .values()
+                .any(|pending| pending.chunks.len() > self.limits.chunks_per_batch.get())
+            || chunks > self.limits.staged_chunks.get()
+            || bytes > self.limits.staged_bytes.get()
+        {
+            return Err(ReplicaError::Capacity);
+        }
+        Ok(())
+    }
+
+    /// 为控制流中首个完整批次构造候选，不修改已发布视图。
+    ///
+    /// 同时最多发出一个候选凭证，丢弃凭证后可重新准备。调用方在配套交互状态
+    /// 准备完成后调用 adopt，显示网格不属于本屏障的等待条件。
+    ///
+    /// # Errors
+    ///
+    /// 区域回退、结果冲突、确认容量或等待预算不满足时使整个装配组失效。
+    pub fn prepare(&mut self, now: Instant) -> Result<Option<PreparedBatch>, ReplicaError> {
+        if self.expire(now) {
+            return Err(ReplicaError::TimedOut);
+        }
+        if self.state == SyncState::NeedsResync || self.prepared.upgrade().is_some() {
+            return Ok(None);
+        }
+        let result = self.build_candidate();
+        match result {
+            Ok(Some(candidate)) => {
+                self.prepared = Arc::downgrade(&candidate.marker);
+                Ok(Some(candidate))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => {
+                self.invalidate();
+                Err(error)
+            }
+        }
+    }
+
+    fn build_candidate(&self) -> Result<Option<PreparedBatch>, ReplicaError> {
+        let Some(pending) = self
+            .pending
+            .values()
+            .find(|pending| pending.manifest.is_some())
+        else {
+            return Ok(None);
+        };
+        let Some(manifest) = &pending.manifest else {
+            return Ok(None);
+        };
+        if pending.chunks.len() != manifest.required().len() {
+            return Ok(None);
+        }
+        let mut chunks = match manifest.change() {
+            BatchChange::Snapshot { .. } => HashMap::new(),
+            BatchChange::Delta { base, .. } => {
+                if self.confirmed.at != Some(base) {
+                    return Err(ReplicaError::BaseMismatch);
+                }
+                self.confirmed.chunks.clone()
+            }
+        };
+        for (&key, snapshot) in &pending.chunks {
+            if let Some(previous) = self.confirmed.chunks.get(&key) {
+                validate_replacement(previous, snapshot)?;
+            }
+            chunks.insert(key, snapshot.clone());
+        }
+        let bytes = chunks
+            .values()
+            .try_fold(0_usize, |used, snapshot| {
+                used.checked_add(snapshot.data().data().memory_usage().total_bytes())
+            })
+            .ok_or(ReplicaError::Capacity)?;
+        if chunks.len() > self.limits.confirmed_chunks.get()
+            || bytes > self.limits.confirmed_bytes.get()
+        {
+            return Err(ReplicaError::Capacity);
+        }
+        Ok(Some(PreparedBatch {
+            marker: Arc::new(()),
+            base: Arc::clone(&self.confirmed),
+            view: Arc::new(ConfirmedView {
+                subscription: self.subscription,
+                at: Some(manifest.change().target()),
+                chunks,
+            }),
+            batch: manifest.id(),
+        }))
+    }
+
+    /// 在调用方的独占采用屏障中一次发布完整候选，失败候选不得安装配套交互状态。
+    ///
+    /// # Errors
+    ///
+    /// 等待预算耗尽时保留旧视图并要求重新同步。失效或其他实例凭证返回 Stale。
+    pub fn adopt(
+        &mut self,
+        candidate: PreparedBatch,
+        now: Instant,
+    ) -> Result<AdoptOutcome, ReplicaError> {
+        if !self.active(candidate.batch)
+            || !Weak::ptr_eq(&self.prepared, &Arc::downgrade(&candidate.marker))
+            || !Arc::ptr_eq(&self.confirmed, &candidate.base)
+        {
+            return Ok(AdoptOutcome::Stale);
+        }
+        if self.expire(now) {
+            return Err(ReplicaError::TimedOut);
+        }
+        self.pending.remove(&candidate.batch.serial().get());
+        self.confirmed = candidate.view;
+        self.prepared = Weak::new();
+        self.state = SyncState::Following;
+        Ok(AdoptOutcome::Applied(candidate.batch))
+    }
+
+    /// 当前装配与发布目录的统计。
+    #[must_use]
+    pub fn stats(&self) -> ReplicaStats {
+        // 接纳后始终通过 checked 预算校验，此处的饱和值仅用于诊断内部不变量损坏。
+        let (staged_chunks, staged_bytes) = self.usage().unwrap_or((usize::MAX, usize::MAX));
+        ReplicaStats {
+            pending_batches: self.pending.len(),
+            staged_chunks,
+            staged_bytes,
+            confirmed_chunks: self.confirmed.len(),
+        }
+    }
+}
+
+fn validate_result(manifest: &BatchManifest, snapshot: &ChunkSnapshot) -> Result<(), ReplicaError> {
+    if !manifest.contains(snapshot.key()) {
+        return Err(ReplicaError::UnexpectedChunk {
+            key: snapshot.key(),
+        });
+    }
+    if !matches!(
+        snapshot.changed_at().compare(manifest.change().target()),
+        Ok(Ordering::Less | Ordering::Equal)
+    ) {
+        return Err(ReplicaError::SourceMismatch);
+    }
+    Ok(())
+}
+
+fn validate_replacement(
+    previous: &ChunkSnapshot,
+    next: &ChunkSnapshot,
+) -> Result<(), ReplicaError> {
+    let conflict = ReplicaError::ConflictingResult { key: next.key() };
+    match next.changed_at().compare(previous.changed_at()) {
+        Ok(Ordering::Greater) => {}
+        Ok(Ordering::Equal) if same_result(previous, next) => return Ok(()),
+        _ => return Err(conflict),
+    }
+    let unchanged = [ColumnKind::Natural, ColumnKind::Block, ColumnKind::Liquid].map(|column| {
+        previous.same_column(next, column)
+            && !previous
+                .data()
+                .data()
+                .shares_column(next.data().data(), column)
+    });
+    if unchanged.into_iter().any(|unchanged| unchanged)
+        && !ChunkIndex::all().all(|index| {
+            let left = previous.data().data().get(index);
+            let right = next.data().data().get(index);
+            (!unchanged[ColumnKind::Natural.index()] || left.natural == right.natural)
+                && (!unchanged[ColumnKind::Block.index()] || left.block == right.block)
+                && (!unchanged[ColumnKind::Liquid.index()] || left.liquid == right.liquid)
+        })
+    {
+        return Err(conflict);
+    }
+    Ok(())
+}
+
+fn same_result(left: &ChunkSnapshot, right: &ChunkSnapshot) -> bool {
+    if left.key() != right.key()
+        || left.generation() != right.generation()
+        || left.changed_at() != right.changed_at()
+        || left.column_versions() != right.column_versions()
+        || left.data().content().id() != right.data().content().id()
+    {
+        return false;
+    }
+    let left = left.data().data();
+    let right = right.data().data();
+    [ColumnKind::Natural, ColumnKind::Block, ColumnKind::Liquid]
+        .into_iter()
+        .all(|column| left.shares_column(right, column))
+        || ChunkIndex::all().all(|index| left.get(index) == right.get(index))
+}

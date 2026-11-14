@@ -86,7 +86,7 @@ impl BatchManifest {
         {
             return Err(ManifestError::InvalidProgress);
         }
-        required.sort_unstable_by_key(|key| (key.space().0, key.coords()));
+        required.sort_unstable_by_key(chunk_order);
         if required.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(ManifestError::DuplicateChunk);
         }
@@ -114,6 +114,18 @@ impl BatchManifest {
     pub fn required(&self) -> &[ChunkKey] {
         &self.required
     }
+
+    /// 按清单规范顺序查找一个必要区域，不为每个到达结果线性扫描整组。
+    #[must_use]
+    pub fn contains(&self, key: ChunkKey) -> bool {
+        self.required
+            .binary_search_by_key(&chunk_order(&key), chunk_order)
+            .is_ok()
+    }
+}
+
+fn chunk_order(key: &ChunkKey) -> (u32, [i64; 3]) {
+    (key.space().0, key.coords())
 }
 
 /// 一个批次内的区域最终结果，不因单条流完成就成为确认状态。

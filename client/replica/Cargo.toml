@@ -1,0 +1,24 @@
+[package]
+name = "replica"
+description = "Verdantor 客户端确认副本的有界装配与原子采用"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bevy_ecs.workspace = true
+content = { path = "../../crates/content" }
+net = { path = "../../crates/net" }
+space = { path = "../../crates/space" }
+voxel = { path = "../../crates/voxel" }
+world-state = { path = "../../crates/world-state" }
+
+[dev-dependencies]
+blake3.workspace = true
+proptest.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true
