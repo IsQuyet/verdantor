@@ -19,5 +19,9 @@ uuid.workspace = true
 proptest.workspace = true
 divan.workspace = true
 
+[[bench]]
+name = "surface"
+harness = false
+
 [lints]
 workspace = true
