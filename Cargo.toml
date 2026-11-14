@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/space", "crates/voxel"]
+members = ["crates/space", "crates/voxel", "crates/content"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +10,10 @@ license = "UNLICENSED"
 publish = false
 
 [workspace.dependencies]
+blake3 = "1.8.7"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+schemars = "1.0"
 divan = "0.1.21"
 proptest = "1.12"
 tracing = "0.1.44"
