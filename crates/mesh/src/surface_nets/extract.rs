@@ -24,16 +24,18 @@ pub fn surface_nets(
     neighborhood: &ChunkNeighborhood,
     scratch: &mut SurfaceScratch,
 ) -> Result<NaturalMesh, MeshError> {
-    scratch.prepare(neighborhood)?;
+    let may_cross = scratch.prepare(neighborhood)?;
     let mut extractor = Extractor {
         scratch,
         mesh: MeshBuilder::default(),
     };
-    for z in 0..CHUNK {
-        for y in 0..CHUNK {
-            for x in 0..CHUNK {
-                for axis in 0..3 {
-                    extractor.edge([x, y, z], axis)?;
+    if may_cross {
+        for z in 0..CHUNK {
+            for y in 0..CHUNK {
+                for x in 0..CHUNK {
+                    for axis in 0..3 {
+                        extractor.edge([x, y, z], axis)?;
+                    }
                 }
             }
         }

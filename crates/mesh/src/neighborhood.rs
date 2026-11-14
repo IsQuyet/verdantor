@@ -1,14 +1,24 @@
-use space::{CHUNK_EDGE, CHUNK_LEVEL, ChunkKey, SpaceError};
-use voxel::{ChunkIndex, ColumnKind, ExtendedSample, Lookup, sample_extended};
+use space::{CHUNK_EDGE, CHUNK_LEVEL, ChunkKey, SpaceError, WorldPos};
+use voxel::{
+    BrickView, ChunkIndex, ColumnKind, ExtendedSample, Lookup, MissingSample, NaturalSample,
+    sample_extended,
+};
 use world_state::{ChunkSnapshot, SourceManifest};
 
 use crate::MeshError;
 
 /// 自然单元及格心中心差分所需的两格边带，单位是 L0 采样间距。
 pub const NATURAL_HALO: u8 = 2;
+pub(crate) const NATURAL_SAMPLE_EDGE: usize = (1 << CHUNK_LEVEL) + 2 * NATURAL_HALO as usize;
 const OFFSETS: [i64; 3] = [-1, 0, 1];
 const SOURCE_COUNT: usize = OFFSETS.len().pow(3);
 const _: () = assert!(NATURAL_HALO > 0 && NATURAL_HALO as i64 <= CHUNK_EDGE);
+
+#[derive(Clone, Copy)]
+struct AxisSample {
+    world: i64,
+    chunk: usize,
+}
 
 /// 已从同一不可变输入组取得的基础 Chunk 及合法邻域，不持有运行时查询器。
 ///
@@ -121,6 +131,65 @@ impl ChunkNeighborhood {
             })
     }
 
+    pub(crate) fn decode_natural(
+        &self,
+        output: &mut Vec<NaturalSample>,
+    ) -> Result<bool, MeshError> {
+        let mut axes = [[AxisSample { world: 0, chunk: 0 }; NATURAL_SAMPLE_EDGE]; 3];
+        let min = -i32::from(NATURAL_HALO);
+        let max = (1_i32 << CHUNK_LEVEL) + i32::from(NATURAL_HALO);
+        // 边界扩展仍由同一取样规则决定，只把可分离的三轴寻址从逐格热路径移出。
+        for (axis, samples) in axes.iter_mut().enumerate() {
+            for (index, sample) in (min..max).zip(samples) {
+                let mut at = [0; 3];
+                at[axis] = index;
+                let extended = self.natural(at)?;
+                let chunk = ChunkKey::containing(extended.source);
+                let offset = chunk.coords()[axis] - self.key().coords()[axis];
+                let source = OFFSETS.iter().position(|&value| value == offset).ok_or(
+                    MeshError::MissingSample(MissingSample {
+                        source: extended.source,
+                    }),
+                )?;
+                *sample = AxisSample {
+                    world: extended.source.coords[axis],
+                    chunk: source,
+                };
+            }
+        }
+        output.clear();
+        output.reserve(NATURAL_SAMPLE_EDGE.pow(3));
+        let mut sides = [false; 2];
+        for &z in &axes[2] {
+            for &y in &axes[1] {
+                let rows: [Option<&ChunkSnapshot>; OFFSETS.len()] =
+                    std::array::from_fn(|x| self.source_slot([x, y.chunk, z.chunk]));
+                for &x in &axes[0] {
+                    let pos = WorldPos::new(self.key().space(), [x.world, y.world, z.world]);
+                    let snapshot = rows[x.chunk]
+                        .ok_or(MeshError::MissingSample(MissingSample { source: pos }))?;
+                    let (position, index) = ChunkIndex::containing(pos).split();
+                    let sample = match snapshot.data().data().natural_brick(position) {
+                        BrickView::Uniform(sample) => sample,
+                        BrickView::Mixed(brick) => brick.get(index),
+                    };
+                    sides[usize::from(sample.is_inside())] = true;
+                    output.push(sample);
+                }
+            }
+        }
+        // 只在完整边带已知且整体同侧时省去连面扫描，不用所属格的材料占用代替几何覆盖。
+        Ok(sides.into_iter().all(|seen| seen))
+    }
+
+    fn source_slot(&self, coords: [usize; 3]) -> Option<&ChunkSnapshot> {
+        if coords == [1; 3] {
+            Some(&self.root)
+        } else {
+            self.neighbors[slot(coords)].as_ref()
+        }
+    }
+
     fn snapshot(&self, key: ChunkKey) -> Option<&ChunkSnapshot> {
         if key == self.key() {
             return Some(&self.root);
@@ -156,4 +225,80 @@ fn read(
         });
     }
     Ok(snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{num::NonZeroU16, sync::Arc};
+
+    use content::{ContentChunk, PackSource, compile};
+    use space::SpaceId;
+    use voxel::{ChunkData, VoxelSample};
+    use world_state::{GenerationId, RunEpoch, WorldId, WorldRun};
+
+    use super::*;
+
+    #[test]
+    fn 批量自然边带逐点等于统一取样且覆盖世界两端和混合轴端点() {
+        let source = PackSource::parse(
+            r#"{"format_version":1,"id":"test","dependencies":[]}"#,
+            r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}}]"#,
+        )
+        .unwrap();
+        let content = Arc::new(compile(&[source]).unwrap());
+        let run = WorldRun {
+            world: WorldId::new(uuid::Uuid::from_u128(1)),
+            epoch: RunEpoch::FIRST,
+        };
+        for coords in [
+            [0; 3],
+            [i64::MIN; 3],
+            [i64::MAX; 3],
+            [i64::MIN, 0, i64::MAX],
+        ] {
+            let root = ChunkKey::containing(WorldPos::new(SpaceId(1), coords));
+            let input = ChunkNeighborhood::gather(root, |key| {
+                let data = ChunkData::from_fn(|index| {
+                    let pos = key
+                        .origin()
+                        .checked_offset(index.coords().map(i64::from))
+                        .unwrap();
+                    let [x, y, z] = pos.coords.map(|coord| coord.to_le_bytes()[0]);
+                    let density = x
+                        .wrapping_mul(13)
+                        .wrapping_add(y.wrapping_mul(37))
+                        .wrapping_add(z.wrapping_mul(71));
+                    VoxelSample {
+                        natural: NaturalSample::from_density(density, NonZeroU16::MIN),
+                        ..VoxelSample::AIR
+                    }
+                });
+                Lookup::Known(ChunkSnapshot::baseline(
+                    run,
+                    key,
+                    GenerationId::from_hash(blake3::hash(b"bulk-test")),
+                    ContentChunk::new(Arc::clone(&content), data).unwrap(),
+                ))
+            })
+            .unwrap();
+            let mut actual = Vec::new();
+            let may_cross = input.decode_natural(&mut actual).unwrap();
+            let mut expected = Vec::new();
+            let min = -i32::from(NATURAL_HALO);
+            let max = (1_i32 << CHUNK_LEVEL) + i32::from(NATURAL_HALO);
+            for z in min..max {
+                for y in min..max {
+                    for x in min..max {
+                        expected.push(input.natural([x, y, z]).unwrap().sample);
+                    }
+                }
+            }
+            assert_eq!(actual, expected);
+            assert_eq!(
+                may_cross,
+                expected.iter().any(|sample| sample.is_inside())
+                    && expected.iter().any(|sample| !sample.is_inside())
+            );
+        }
+    }
 }
