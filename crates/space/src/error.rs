@@ -25,6 +25,8 @@ pub enum SpaceError {
     UnalignedFrame,
     /// 局部格坐标或 Chunk 编号超出 `i32` 范围。
     LocalOutOfRange,
+    /// Chunk 持久键含有非规范保留位或世界外的区域身份。
+    InvalidChunkKey,
 }
 
 impl fmt::Display for SpaceError {
@@ -41,6 +43,7 @@ impl fmt::Display for SpaceError {
             Self::InvertedBounds => f.write_str("查询盒的最小端点大于最大端点"),
             Self::UnalignedFrame => f.write_str("参考系锚点没有与 Chunk 原点对齐"),
             Self::LocalOutOfRange => f.write_str("局部坐标超出 i32 范围"),
+            Self::InvalidChunkKey => f.write_str("Chunk 持久键不是可寻址的规范身份"),
         }
     }
 }
