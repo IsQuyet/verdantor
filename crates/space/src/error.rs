@@ -21,6 +21,10 @@ pub enum SpaceError {
     NotChunk(u8),
     /// 查询盒至少一轴的最小端点大于最大端点。
     InvertedBounds,
+    /// 参考系锚点没有与 Chunk 原点对齐。
+    UnalignedFrame,
+    /// 局部格坐标或 Chunk 编号超出 `i32` 范围。
+    LocalOutOfRange,
 }
 
 impl fmt::Display for SpaceError {
@@ -35,6 +39,8 @@ impl fmt::Display for SpaceError {
             Self::InvalidChildIndex(index) => write!(f, "子区域索引 {index} 不在 0 到 7 之间"),
             Self::NotChunk(level) => write!(f, "L{level} 区域不是 L5 Chunk"),
             Self::InvertedBounds => f.write_str("查询盒的最小端点大于最大端点"),
+            Self::UnalignedFrame => f.write_str("参考系锚点没有与 Chunk 原点对齐"),
+            Self::LocalOutOfRange => f.write_str("局部坐标超出 i32 范围"),
         }
     }
 }

@@ -5,6 +5,7 @@
 mod bounds;
 mod chunk;
 mod error;
+mod frame;
 pub mod key_encoding;
 mod position;
 mod region;
@@ -12,5 +13,6 @@ mod region;
 pub use bounds::{RegionCover, VoxelBox};
 pub use chunk::{CHUNK_EDGE, ChunkKey};
 pub use error::SpaceError;
+pub use frame::{Frame, LocalChunk, LocalVoxel};
 pub use position::{Coord, SpaceId, WorldPos};
 pub use region::{BRICK_LEVEL, CHUNK_LEVEL, MAX_REGION_LEVEL, RegionId, SECTOR_LEVEL, VOXEL_LEVEL};
