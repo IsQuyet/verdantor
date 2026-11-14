@@ -219,6 +219,62 @@ fn 满条目队列的失败也归还预留字节() {
 }
 
 #[test]
+fn 接收端退出立即释放排队载荷而发送端仍可存活() {
+    let (client, mut server) = local_connection(limits(1, 1_000_000));
+    let result = chunk();
+    let held = Arc::downgrade(result.snapshot.data().content());
+    server.try_send_chunk(result).unwrap();
+    assert_eq!(held.strong_count(), 1);
+    drop(client);
+    assert_eq!(held.strong_count(), 0);
+    assert!(matches!(
+        server.try_send_chunk(chunk()),
+        Err(SendError::Disconnected(_))
+    ));
+}
+
+#[test]
+fn 并发发送与接收端退出后不把无人消费的载荷留给存活发送端() {
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let worker_barrier = Arc::clone(&barrier);
+    let (jobs, requests) = std::sync::mpsc::sync_channel::<(net::LocalServer, ChunkResult)>(0);
+    let (finished, results) = std::sync::mpsc::sync_channel(0);
+    let worker = thread::spawn(move || {
+        while let Ok((mut server, result)) = requests.recv() {
+            worker_barrier.wait();
+            let _ = server.try_send_chunk(result);
+            if finished.send(server).is_err() {
+                break;
+            }
+        }
+    });
+    for round in 0..5000 {
+        let (client, server) = local_connection(limits(1, 1_000_000));
+        let payload = Arc::new(compile(&[]).unwrap());
+        let held = Arc::downgrade(&payload);
+        let result = ChunkResult {
+            batch: batch(1),
+            snapshot: ChunkSnapshot::baseline(
+                run(),
+                key(0),
+                GenerationId::from_hash(blake3::hash(b"race")),
+                ContentChunk::new(payload, ChunkData::uniform(VoxelSample::AIR)).unwrap(),
+            ),
+        };
+        jobs.send((server, result)).unwrap();
+        barrier.wait();
+        drop(client);
+        let server = results
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(held.strong_count(), 0, "round={round}");
+        drop(server);
+    }
+    drop(jobs);
+    worker.join().unwrap();
+}
+
+#[test]
 fn 发送端退出后先排空再报告断开且接收端退出归还原消息() {
     let (mut client, mut server) = local_connection(limits(1, 1_000_000));
     server.try_send_control(manifest(1)).unwrap();

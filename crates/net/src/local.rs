@@ -1,7 +1,7 @@
 use std::{
     num::NonZeroUsize,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -77,21 +77,33 @@ struct Queued<M> {
 }
 struct QueueSender<M> {
     sender: Sender<Queued<M>>,
+    receiver: Weak<ReceiveState<M>>,
     budget: Arc<Budget>,
     limit: usize,
 }
-struct QueueReceiver<M> {
+struct ReceiveState<M> {
     receiver: Receiver<Queued<M>>,
+}
+impl<M> Drop for ReceiveState<M> {
+    fn drop(&mut self) {
+        while self.receiver.try_recv().is_ok() {}
+    }
+}
+struct QueueReceiver<M> {
+    state: Arc<ReceiveState<M>>,
     budget: Arc<Budget>,
 }
 impl<M> Drop for QueueReceiver<M> {
     fn drop(&mut self) {
         self.budget.receiving.store(false, Ordering::Release);
-        while self.receiver.try_recv().is_ok() {}
     }
 }
 impl<M: Message> QueueSender<M> {
     fn try_send(&self, message: M) -> Result<(), SendError<M>> {
+        // 最后一个接收状态持有者才排空队列，端点退出不会与在途发送交错留下孤立消息。
+        let Some(receiving) = self.receiver.upgrade() else {
+            return Err(SendError::Disconnected(message));
+        };
         if !self.budget.receiving.load(Ordering::Acquire) {
             return Err(SendError::Disconnected(message));
         }
@@ -118,16 +130,18 @@ impl<M: Message> QueueSender<M> {
                 bytes,
             },
         };
-        match self.sender.try_send(queued) {
+        let result = match self.sender.try_send(queued) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(queued)) => Err(SendError::Full(queued.message)),
             Err(TrySendError::Disconnected(queued)) => Err(SendError::Disconnected(queued.message)),
-        }
+        };
+        drop(receiving);
+        result
     }
 }
 impl<M> QueueReceiver<M> {
     fn try_receive(&self) -> Result<M, ReceiveError> {
-        match self.receiver.try_recv() {
+        match self.state.receiver.try_recv() {
             Ok(Queued { message, charge }) => {
                 drop(charge);
                 Ok(message)
@@ -143,13 +157,15 @@ fn queue<M>(limits: QueueLimits) -> (QueueSender<M>, QueueReceiver<M>) {
         bytes: AtomicUsize::new(0),
         receiving: AtomicBool::new(true),
     });
+    let state = Arc::new(ReceiveState { receiver });
     (
         QueueSender {
             sender,
+            receiver: Arc::downgrade(&state),
             budget: Arc::clone(&budget),
             limit: limits.bytes.get(),
         },
-        QueueReceiver { receiver, budget },
+        QueueReceiver { state, budget },
     )
 }
 
