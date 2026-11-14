@@ -1,4 +1,4 @@
-use space::{BRICK_LEVEL, CHUNK_LEVEL};
+use space::{BRICK_LEVEL, CHUNK_LEVEL, WorldPos};
 
 use crate::VoxelError;
 
@@ -162,6 +162,17 @@ impl ChunkIndex {
             .map(|shift| (self.0 >> shift).to_le_bytes()[0] & (CHUNK_EDGE - 1))
     }
 
+    /// 取得世界格在其所属 Chunk 内的索引，负坐标同样向下取整归属。
+    ///
+    /// 返回值不携带 Chunk 身份，应与 `ChunkKey::containing(pos)` 配套使用。
+    #[must_use]
+    pub fn containing(pos: WorldPos) -> Self {
+        let [x, y, z] = pos
+            .coords
+            .map(|coord| u16::from(coord.to_le_bytes()[0] & (CHUNK_EDGE - 1)));
+        Self(x + (y << CHUNK_LEVEL) + (z << (2 * CHUNK_LEVEL)))
+    }
+
     /// 分解为 Brick 位置和 Brick 内格索引。
     #[must_use]
     pub fn split(self) -> (BrickPosition, BrickIndex) {
@@ -193,6 +204,8 @@ impl ChunkIndex {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -211,6 +224,27 @@ mod tests {
         }
         for brick in BrickPosition::all() {
             assert_eq!(BrickPosition::from_coords(brick.coords()).unwrap(), brick);
+        }
+    }
+
+    #[test]
+    fn 世界两端与跨零点的局部索引精确恢复原位置() {
+        for value in [i64::MIN, i64::MIN + 31, -33, -32, -1, 0, 31, 32, i64::MAX] {
+            let pos = WorldPos::new(space::SpaceId(1), [value; 3]);
+            let local = ChunkIndex::containing(pos).coords();
+            assert_eq!(i64::from(local[0]), value.rem_euclid(space::CHUNK_EDGE));
+            let origin = space::ChunkKey::containing(pos).origin();
+            assert_eq!(origin.checked_offset(local.map(i64::from)).unwrap(), pos);
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn 任意世界格的局部索引都与所属块原点吻合(coords in any::<[i64; 3]>(), space in any::<u32>()) {
+            let pos = WorldPos::new(space::SpaceId(space), coords);
+            let key = space::ChunkKey::containing(pos);
+            let local = ChunkIndex::containing(pos);
+            prop_assert_eq!(key.origin().checked_offset(local.coords().map(i64::from)).unwrap(), pos);
         }
     }
 
