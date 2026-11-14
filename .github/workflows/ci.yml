@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      # 版本与组件取自 rust-toolchain.toml。
+      - name: 安装固定工具链
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: 格式
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: 测试
+        run: cargo test --locked --workspace
+      - name: 基准冒烟
+        run: cargo bench --locked --workspace -- --test
+      - name: Tracy 基准冒烟
+        run: cargo bench --locked -p space --features tracy -- --test
+      # 共享 runner 的耗时有抖动，结果只留存供对照，不设回归阈值。
+      - name: 基准测量
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          {
+            echo "commit: ${GITHUB_SHA}"
+            echo "runner: ${RUNNER_OS} ${RUNNER_ARCH}"
+            rustc --version --verbose
+            cargo bench --locked --workspace
+          } 2>&1 | tee bench-report.txt
+      - name: 留存基准结果
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.os }}-${{ github.sha }}
+          path: bench-report.txt
+          retention-days: 90

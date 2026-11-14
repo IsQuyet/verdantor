@@ -1,0 +1,29 @@
+[package]
+name = "space"
+description = "Verdantor 的坐标、区域与持久键编码"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[features]
+# 基准专用：编入 Tracy 客户端，并让基准入口装配 Tracy 订阅器。
+tracy = ["tracing-tracy/enable"]
+
+[dev-dependencies]
+divan.workspace = true
+proptest.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-tracy.workspace = true
+
+[[bench]]
+name = "key_encoding"
+harness = false
+
+[lints]
+workspace = true
