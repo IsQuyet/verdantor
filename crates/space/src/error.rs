@@ -17,6 +17,8 @@ pub enum SpaceError {
     NoChildren,
     /// 子区域索引不在 0 到 7 之间。
     InvalidChildIndex(u8),
+    /// 不能将非 L5 区域转换为 Chunk 身份。
+    NotChunk(u8),
 }
 
 impl fmt::Display for SpaceError {
@@ -29,6 +31,7 @@ impl fmt::Display for SpaceError {
             Self::NoParent => f.write_str("L63 区域没有可寻址的父区域"),
             Self::NoChildren => f.write_str("L0 区域不能再细分"),
             Self::InvalidChildIndex(index) => write!(f, "子区域索引 {index} 不在 0 到 7 之间"),
+            Self::NotChunk(level) => write!(f, "L{level} 区域不是 L5 Chunk"),
         }
     }
 }

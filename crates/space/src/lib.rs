@@ -2,11 +2,13 @@
 //!
 //! 本 crate 不依赖 Bevy、wgpu 和文件 I/O。
 
+mod chunk;
 mod error;
 pub mod key_encoding;
 mod position;
 mod region;
 
+pub use chunk::{CHUNK_EDGE, ChunkKey};
 pub use error::SpaceError;
 pub use position::{Coord, SpaceId, WorldPos};
 pub use region::{BRICK_LEVEL, CHUNK_LEVEL, MAX_REGION_LEVEL, RegionId, SECTOR_LEVEL, VOXEL_LEVEL};
