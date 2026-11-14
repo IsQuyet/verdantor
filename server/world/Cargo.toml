@@ -1,0 +1,21 @@
+[package]
+name = "world"
+description = "Verdantor 的权威世界运行状态与基础 Chunk 驻留"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bevy_ecs.workspace = true
+content = { path = "../../crates/content" }
+space = { path = "../../crates/space" }
+voxel = { path = "../../crates/voxel" }
+worldgen = { path = "../worldgen" }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
