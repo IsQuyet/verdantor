@@ -2,7 +2,8 @@ use std::{
     error::Error,
     ffi::OsString,
     fmt, fs, io,
-    path::{Path, PathBuf},
+    io::Write as _,
+    path::{Component, Path, PathBuf},
 };
 
 use content::{PackSource, compile, definitions_schema, manifest_schema};
@@ -48,6 +49,16 @@ pub(super) fn run(args: &[OsString]) -> CommandResult<()> {
 }
 
 fn build(root: &Path, output: &Path) -> CommandResult<()> {
+    let source_root = at(root, fs::canonicalize(root))?;
+    let output = at(output, resolve_destination(output))?;
+    if output.starts_with(&source_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "编译产物必须位于内容源目录之外",
+        )
+        .into());
+    }
+    let output = output.as_path();
     let entries = at(root, fs::read_dir(root))?;
     let mut directories = Vec::new();
     for entry in entries {
@@ -99,12 +110,42 @@ fn write_schemas(output: &Path) -> CommandResult<()> {
     Ok(())
 }
 
-fn write(path: &Path, bytes: &[u8]) -> CommandResult<()> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        at(parent, fs::create_dir_all(parent))?;
+fn resolve_destination(path: &Path) -> io::Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Prefix(_) | Component::RootDir => resolved.push(component),
+            Component::Normal(_) => {
+                resolved.push(component);
+                match fs::symlink_metadata(&resolved) {
+                    Ok(_) => resolved = fs::canonicalize(&resolved)?,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
     }
-    at(path, fs::write(path, bytes))
+    Ok(resolved)
+}
+
+fn write(path: &Path, bytes: &[u8]) -> CommandResult<()> {
+    let absolute = at(path, std::path::absolute(path))?;
+    let parent = absolute
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "产物必须是文件路径"))?;
+    at(parent, fs::create_dir_all(parent))?;
+    let mut temporary = at(parent, tempfile::NamedTempFile::new_in(parent))?;
+    at(path, temporary.write_all(bytes))?;
+    // 替换目录项，不截断旧文件，避免通过硬链接修改另一处的输入源文件。
+    at(
+        path,
+        temporary
+            .persist(path)
+            .map(|_| ())
+            .map_err(|error| error.error),
+    )
 }

@@ -10,8 +10,6 @@ publish.workspace = true
 [dependencies]
 content = { path = "../../crates/content" }
 serde_json.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true
 
 [lints]
