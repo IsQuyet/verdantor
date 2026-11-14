@@ -5,10 +5,14 @@
 
 mod error;
 mod index;
+mod mask;
+mod palette;
 mod sample;
 
 pub use error::VoxelError;
 pub use index::{
     BRICK_EDGE, BRICK_VOLUME, BRICKS_PER_CHUNK, BrickIndex, BrickPosition, ChunkIndex,
 };
+pub use mask::ColumnMask;
+pub use palette::{IdEncoding, PaletteBrick};
 pub use sample::{BlockId, ColumnId, LiquidId, NaturalId, NaturalSample, SampleRules, VoxelSample};
