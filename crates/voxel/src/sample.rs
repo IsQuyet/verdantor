@@ -1,3 +1,5 @@
+use std::num::NonZeroU16;
+
 use crate::VoxelError;
 
 mod sealed {
@@ -79,6 +81,22 @@ impl NaturalSample {
             Ok(Self { material, density })
         } else {
             Err(VoxelError::InconsistentNaturalSample)
+        }
+    }
+
+    /// 根据密度与选定的内部材料生成合法采样。
+    ///
+    /// `inside_material` 是内部一侧的材料选择，不是待验证的实际材料值。
+    /// 外部采样按定义没有自然材料。解码既有材料/密度对仍使用 [`Self::new`]。
+    #[must_use]
+    pub const fn from_density(density: u8, inside_material: NonZeroU16) -> Self {
+        Self {
+            material: NaturalId(if density < Self::SURFACE {
+                inside_material.get()
+            } else {
+                0
+            }),
+            density,
         }
     }
 
@@ -165,6 +183,17 @@ mod tests {
                 if let Ok(sample) = sample {
                     assert_eq!((sample.material(), sample.density()), (material, density));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn 密度构造器从内部材料选择生成同一条合法关系() {
+        for material in [NonZeroU16::MIN, NonZeroU16::new(u16::MAX).unwrap()] {
+            for density in 0..=u8::MAX {
+                let sample = NaturalSample::from_density(density, material);
+                let actual = NaturalId(if density < 128 { material.get() } else { 0 });
+                assert_eq!(sample, NaturalSample::new(actual, density).unwrap());
             }
         }
     }
