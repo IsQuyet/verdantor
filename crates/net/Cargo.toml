@@ -1,0 +1,22 @@
+[package]
+name = "net"
+description = "Verdantor 两端共享的区域交接协议与有界传输"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+content = { path = "../content" }
+crossbeam-channel.workspace = true
+space = { path = "../space" }
+uuid.workspace = true
+world-state = { path = "../world-state" }
+
+[dev-dependencies]
+blake3.workspace = true
+voxel = { path = "../voxel" }
+
+[lints]
+workspace = true

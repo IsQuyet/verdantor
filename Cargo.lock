@@ -860,6 +860,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "net"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "content",
+ "crossbeam-channel",
+ "space",
+ "uuid",
+ "voxel",
+ "world-state",
+]
+
+[[package]]
 name = "nonmax"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
