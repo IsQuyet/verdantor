@@ -13,10 +13,7 @@ use std::{
 };
 
 use bevy_app::{App, Update};
-use bevy_ecs::{
-    prelude::{Resource, World},
-    world::Mut,
-};
+use bevy_ecs::{prelude::ResMut, schedule::IntoScheduleConfigs};
 use content::{CompiledContent, ContentChunk, ContentRuleError, PackSource, compile};
 use host::{
     DisconnectReason, ServerConfig, ServerConnection, ServerExitReason, ServerFault, SessionLimits,
@@ -28,7 +25,10 @@ use net::{
     SessionId, SubscriptionId, local_connection,
 };
 use rayon::{ThreadPool, ThreadPoolBuilder};
-use replica::{Replica, ReplicaLimits, SyncState};
+use replica::{
+    ClientLimits, ClientSession, ClientSet, ConfirmedView, ConnectionStatus, GroupId,
+    ReplicaLimits, SyncState, install_client,
+};
 use space::{ChunkKey, RegionId, SpaceId, VoxelBox, WorldPos};
 use voxel::{ChunkIndex, VoxelSample};
 use world::ResidencyLimits;
@@ -217,57 +217,26 @@ fn connection(messages: usize) -> (LocalClient, net::LocalServer) {
         chunks: queue,
     })
 }
-#[derive(Resource)]
-struct Incoming {
-    transport: LocalClient,
-    disconnected: bool,
-}
-fn receive(world: &mut World) {
-    world.resource_scope(|world, mut incoming: Mut<'_, Incoming>| {
-        let mut replica = world.resource_mut::<Replica>();
-        let now = Instant::now();
-        for _ in 0..8 {
-            match incoming.transport.try_receive_control() {
-                Ok(control) => {
-                    replica.receive_control(control, now).unwrap();
-                }
-                Err(ReceiveError::Empty) => break,
-                Err(ReceiveError::Disconnected) => {
-                    incoming.disconnected = true;
-                    replica.invalidate();
-                    break;
-                }
-            }
+const VIEW_GROUP: GroupId = GroupId(0);
+
+fn adopt_ready(mut client: ResMut<'_, ClientSession>) {
+    let groups: Vec<_> = client.group_ids().collect();
+    let now = Instant::now();
+    for group in groups {
+        while let Some(candidate) = client.prepare(group, now).unwrap() {
+            client.adopt(group, candidate, now).unwrap();
         }
-        for _ in 0..8 {
-            match incoming.transport.try_receive_chunk() {
-                Ok(chunk) => {
-                    replica.receive_chunk(chunk, now).unwrap();
-                }
-                Err(ReceiveError::Empty) => break,
-                Err(ReceiveError::Disconnected) => {
-                    incoming.disconnected = true;
-                    replica.invalidate();
-                    break;
-                }
-            }
-        }
-        while let Some(ready) = replica.prepare(now).unwrap() {
-            replica.adopt(ready, now).unwrap();
-        }
-    });
+    }
 }
 fn client(transport: LocalClient, content: Arc<CompiledContent>, sub: SubscriptionId) -> App {
     let mut app = App::new();
-    app.insert_resource(Incoming {
-        transport,
-        disconnected: false,
-    });
-    app.insert_resource(Replica::new(
-        run(),
-        content,
-        sub,
-        ReplicaLimits {
+    let limits = ClientLimits {
+        groups: count(4),
+        receive_control: count(8),
+        receive_chunks: count(8),
+        send_control: count(8),
+        resync_attempts: count(2),
+        replica: ReplicaLimits {
             pending_batches: count(8),
             chunks_per_batch: count(32),
             staged_chunks: count(64),
@@ -276,49 +245,47 @@ fn client(transport: LocalClient, content: Arc<CompiledContent>, sub: Subscripti
             confirmed_bytes: count(1_000_000),
             max_wait: Duration::from_secs(5),
         },
-    ));
-    app.add_systems(Update, receive);
+    };
+    install_client(
+        &mut app,
+        ClientSession::new(run(), content, sub.session(), limits, transport),
+    )
+    .unwrap();
+    app.add_systems(Update, adopt_ready.in_set(ClientSet::Adopt));
     app
 }
 fn subscribe(app: &mut App, sub: SubscriptionId, min: i64, max: i64) {
-    let previous = app.world().resource::<Replica>().subscription();
-    if sub != previous {
-        app.world_mut()
-            .resource_mut::<Replica>()
-            .restart(sub)
-            .unwrap();
-        app.world_mut()
-            .resource_mut::<Incoming>()
-            .transport
-            .try_send(ClientControl::Cancel(previous))
-            .unwrap();
-    }
-    app.world_mut()
-        .resource_mut::<Incoming>()
-        .transport
-        .try_send(ClientControl::Subscribe {
-            subscription: sub,
-            load: bounds(min, max),
-            retention: bounds(min, max),
-            priority: 0,
-        })
+    let requested = app
+        .world_mut()
+        .resource_mut::<ClientSession>()
+        .request(VIEW_GROUP, bounds(min, max), bounds(min, max), 0)
         .unwrap();
+    assert_eq!(requested, sub);
 }
-fn await_view(app: &mut App, sub: SubscriptionId, chunks: usize) {
+fn confirmed(app: &App) -> &Arc<ConfirmedView> {
+    app.world()
+        .resource::<ClientSession>()
+        .replica(VIEW_GROUP)
+        .unwrap()
+        .confirmed()
+}
+fn await_view(app: &mut App, group: GroupId, sub: SubscriptionId, chunks: usize) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         app.update();
-        let replica = app.world().resource::<Replica>();
+        let session = app.world().resource::<ClientSession>();
+        assert_eq!(
+            session.status(),
+            ConnectionStatus::Online,
+            "供给在完整确认前结束"
+        );
+        let replica = session.replica(group).unwrap();
         if replica.confirmed().subscription() == sub
             && replica.state() == SyncState::Following
             && replica.confirmed().len() == chunks
         {
             return;
         }
-        assert!(
-            !app.world().resource::<Incoming>().disconnected,
-            "供给在完整确认前断开"
-        );
         assert!(Instant::now() < deadline, "服务端未及时供给完整快照组");
         thread::sleep(Duration::from_millis(1));
     }
@@ -338,28 +305,88 @@ fn 两端_app跨线程完成供给移动卸载和重订阅且旧视图保持可�
     )
     .unwrap();
     subscribe(&mut app, sub, 0, 1);
-    await_view(&mut app, sub, 2);
-    let old = Arc::clone(app.world().resource::<Replica>().confirmed());
+    await_view(&mut app, VIEW_GROUP, sub, 2);
+    let old = Arc::clone(confirmed(&app));
     let next = subscription(session(2), 2);
     subscribe(&mut app, next, 4, 5);
-    await_view(&mut app, next, 2);
+    await_view(&mut app, VIEW_GROUP, next, 2);
     assert!(matches!(
-        app.world()
-            .resource::<Replica>()
-            .confirmed()
-            .snapshot(key(0)),
+        confirmed(&app).snapshot(key(0)),
         voxel::Lookup::NotResident
     ));
     assert!(matches!(old.snapshot(key(0)), voxel::Lookup::Known(_)));
     let next = subscription(session(2), 3);
     subscribe(&mut app, next, 0, 1);
-    await_view(&mut app, next, 2);
+    await_view(&mut app, VIEW_GROUP, next, 2);
     assert_eq!(generator.calls.lock().unwrap().get(&key(0)), Some(&2));
     let report = handle.shutdown().wait().unwrap();
     assert!(matches!(report.reason, ServerExitReason::Stopped));
     assert!(report.ticks > 0);
     assert!(report.connections[0].disconnected.is_none());
     assert_eq!(Arc::strong_count(&generator), 1);
+}
+
+#[test]
+fn 控制通知受阻后仍供给所有组的最新需求而非重放全部移动() {
+    let generator = source(false);
+    let (transport, server) = connection(1);
+    let mut app = client(
+        transport,
+        Arc::clone(generator.content()),
+        subscription(session(2), 1),
+    );
+    let moving_group = GroupId(10);
+    let first = app
+        .world_mut()
+        .resource_mut::<ClientSession>()
+        .request(moving_group, bounds(0, 0), bounds(0, 0), 0)
+        .unwrap();
+    assert_eq!(first, subscription(session(2), 1));
+    app.update();
+    let mut latest = first;
+    for x in 1..=1000 {
+        latest = app
+            .world_mut()
+            .resource_mut::<ClientSession>()
+            .request(moving_group, bounds(x, x), bounds(x, x), 0)
+            .unwrap();
+    }
+    let other_group = GroupId(1);
+    let other = app
+        .world_mut()
+        .resource_mut::<ClientSession>()
+        .request(other_group, bounds(-1, -1), bounds(-1, -1), 0)
+        .unwrap();
+    app.update();
+    assert_eq!(app.world().resource::<ClientSession>().group_count(), 2);
+    let handle = spawn_server(
+        config(),
+        Arc::clone(&generator),
+        pool(),
+        vec![ServerConnection::new(session(2), server)],
+    )
+    .unwrap();
+    await_view(&mut app, moving_group, latest, 1);
+    await_view(&mut app, other_group, other, 1);
+    assert!(matches!(
+        app.world()
+            .resource::<ClientSession>()
+            .replica(moving_group)
+            .unwrap()
+            .confirmed()
+            .snapshot(key(1000)),
+        voxel::Lookup::Known(_)
+    ));
+    let calls = generator.calls.lock().unwrap();
+    assert!(
+        calls
+            .keys()
+            .all(|observed| [key(0), key(1000), key(-1)].contains(observed))
+    );
+    drop(calls);
+    let report = handle.shutdown().wait().unwrap();
+    assert!(matches!(report.reason, ServerExitReason::Stopped));
+    assert!(report.connections[0].disconnected.is_none());
 }
 
 #[test]
@@ -390,7 +417,7 @@ fn 慢连接有界退出而其他连接继续取得最新需求() {
         ],
     )
     .unwrap();
-    await_view(&mut app, sub, 2);
+    await_view(&mut app, VIEW_GROUP, sub, 2);
     let before = handle.completed_ticks();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -404,7 +431,7 @@ fn 慢连接有界退出而其他连接继续取得最新需求() {
     assert!(handle.completed_ticks() > before);
     let next = subscription(session(3), 2);
     subscribe(&mut app, next, 8, 9);
-    await_view(&mut app, next, 2);
+    await_view(&mut app, VIEW_GROUP, next, 2);
     let report = handle.shutdown().wait().unwrap();
     assert!(matches!(report.reason, ServerExitReason::Stopped));
     assert!(matches!(
@@ -446,7 +473,7 @@ fn 连接交付容量失败不使其他连接或世界运行失败() {
         ],
     )
     .unwrap();
-    await_view(&mut app, sub, 1);
+    await_view(&mut app, VIEW_GROUP, sub, 1);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if matches!(large.try_receive_control(), Err(ReceiveError::Disconnected)) {
@@ -603,33 +630,16 @@ fn 负坐标与远坐标的确认载荷与服务端真实生成逐点一致() {
     .unwrap();
     for (serial, coords) in [(1, [-1, -1, 0]), (2, [1_i64 << 50, -1, 0])] {
         let sub = subscription(session(2), serial);
-        if serial != 1 {
-            let previous = app.world().resource::<Replica>().subscription();
-            app.world_mut()
-                .resource_mut::<Replica>()
-                .restart(sub)
-                .unwrap();
-            app.world_mut()
-                .resource_mut::<Incoming>()
-                .transport
-                .try_send(ClientControl::Cancel(previous))
-                .unwrap();
-        }
         let key = ChunkKey::new(SpaceId(1), coords).unwrap();
         let bounds = VoxelBox::new(key.origin(), RegionId::from(key).max_inclusive()).unwrap();
-        app.world_mut()
-            .resource_mut::<Incoming>()
-            .transport
-            .try_send(ClientControl::Subscribe {
-                subscription: sub,
-                load: bounds,
-                retention: bounds,
-                priority: 0,
-            })
+        let requested = app
+            .world_mut()
+            .resource_mut::<ClientSession>()
+            .request(VIEW_GROUP, bounds, bounds, 0)
             .unwrap();
-        await_view(&mut app, sub, 1);
-        let replica = app.world().resource::<Replica>();
-        let voxel::Lookup::Known(snapshot) = replica.confirmed().snapshot(key) else {
+        assert_eq!(requested, sub);
+        await_view(&mut app, VIEW_GROUP, sub, 1);
+        let voxel::Lookup::Known(snapshot) = confirmed(&app).snapshot(key) else {
             panic!("完整区域");
         };
         assert_eq!(snapshot.generation(), generator.input_id(key.space()));
