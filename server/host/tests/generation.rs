@@ -1,0 +1,326 @@
+//! 以真实 Rayon 工作线程验证非阻塞接纳、慢消费、缓冲复用与异常隔离。
+
+use std::{
+    collections::HashSet,
+    num::NonZeroUsize,
+    sync::{Arc, Condvar, Mutex, PoisonError, mpsc},
+    thread::{self, ThreadId},
+    time::{Duration, Instant},
+};
+
+use content::{CompiledContent, ContentChunk, ContentRuleError, PackSource, compile};
+use crossbeam_channel::TryRecvError;
+use host::{GenerationEvent, GenerationExecutor, SubmitError};
+use rayon::{ThreadPool, ThreadPoolBuilder};
+use space::{ChunkKey, RegionId, SpaceId, VoxelBox, WorldPos};
+use voxel::{ChunkData, ChunkIndex, VoxelSample};
+use world::{GenerationJob, InstallOutcome, InterestId, Residency, ResidencyLimits};
+use worldgen::{DensityBounds, GenerationId, Generator};
+
+#[derive(Debug, Default)]
+struct Gate {
+    open: Mutex<bool>,
+    wake: Condvar,
+}
+impl Gate {
+    fn wait(&self) {
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            let (guard, timeout) = self
+                .wake
+                .wait_timeout(open, Duration::from_secs(5))
+                .unwrap();
+            open = guard;
+            assert!(!timeout.timed_out(), "测试未及时释放生成器门闩");
+        }
+    }
+    fn release(&self) {
+        *self.open.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.wake.notify_all();
+    }
+}
+struct Release(Arc<Gate>);
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+#[derive(Debug)]
+struct AirGenerator {
+    content: Arc<CompiledContent>,
+    threads: Mutex<HashSet<ThreadId>>,
+    capacities: Mutex<Vec<usize>>,
+    started: mpsc::Sender<()>,
+    gate: Option<Arc<Gate>>,
+    panic: bool,
+}
+impl Generator for AirGenerator {
+    type Scratch = Vec<u8>;
+    fn content(&self) -> &Arc<CompiledContent> {
+        &self.content
+    }
+    fn input_id(&self, space: SpaceId) -> GenerationId {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"host-test-air-v1\0");
+        hash.update(&space.0.to_le_bytes());
+        hash.update(&self.content.id().bytes());
+        GenerationId::from_hash(hash.finalize())
+    }
+    fn point(&self, _pos: WorldPos) -> VoxelSample {
+        VoxelSample::AIR
+    }
+    fn bounds(&self, _region: RegionId) -> DensityBounds {
+        DensityBounds { min: 255, max: 255 }
+    }
+    fn chunk(
+        &self,
+        _key: ChunkKey,
+        scratch: &mut Vec<u8>,
+    ) -> Result<ContentChunk, (ChunkIndex, ContentRuleError)> {
+        self.threads.lock().unwrap().insert(thread::current().id());
+        self.capacities.lock().unwrap().push(scratch.capacity());
+        let _ = self.started.send(());
+        if let Some(gate) = &self.gate {
+            gate.wait();
+        }
+        scratch.resize(64, 1);
+        assert!(!self.panic, "生成器故障注入");
+        ContentChunk::new(
+            Arc::clone(&self.content),
+            ChunkData::uniform(VoxelSample::AIR),
+        )
+    }
+}
+
+fn source(gate: Option<Arc<Gate>>, panic: bool) -> (Arc<AirGenerator>, mpsc::Receiver<()>) {
+    let source = PackSource::parse(
+        include_str!("../../../content/verdantor.base/manifest.json"),
+        include_str!("../../../content/verdantor.base/definitions.json"),
+    )
+    .unwrap();
+    let (started, receiver) = mpsc::channel();
+    (
+        Arc::new(AirGenerator {
+            content: Arc::new(compile(&[source]).unwrap()),
+            threads: Mutex::new(HashSet::new()),
+            capacities: Mutex::new(Vec::new()),
+            started,
+            gate,
+            panic,
+        }),
+        receiver,
+    )
+}
+fn pool(threads: usize) -> Arc<ThreadPool> {
+    Arc::new(
+        ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap(),
+    )
+}
+fn requests(
+    generator: &Arc<AirGenerator>,
+    count: i64,
+) -> (Residency<AirGenerator>, Vec<GenerationJob<AirGenerator>>) {
+    let mut residency = Residency::new(
+        Arc::clone(generator),
+        ResidencyLimits {
+            max_interest_work: NonZeroUsize::new(16).unwrap(),
+            max_in_flight: NonZeroUsize::new(16).unwrap(),
+            max_resident_chunks: NonZeroUsize::new(16).unwrap(),
+            max_resident_bytes: NonZeroUsize::new(4096).unwrap(),
+        },
+    );
+    let first = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+    let last = ChunkKey::new(SpaceId(1), [count - 1, 0, 0]).unwrap();
+    let bounds = VoxelBox::new(first.origin(), RegionId::from(last).max_inclusive()).unwrap();
+    residency
+        .set_interest(InterestId(1), bounds, bounds, 0)
+        .unwrap();
+    let jobs = residency.load_requests(usize::MAX).unwrap();
+    (residency, jobs)
+}
+fn receive(executor: &GenerationExecutor<AirGenerator>) -> GenerationEvent {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match executor.try_receive() {
+            Ok(event) => return event,
+            Err(TryRecvError::Empty) if Instant::now() < deadline => thread::yield_now(),
+            error => panic!("执行器未按时产生回报：{error:?}"),
+        }
+    }
+}
+fn install(residency: &mut Residency<AirGenerator>, event: GenerationEvent) {
+    match event {
+        GenerationEvent::Completed(completion) => assert_eq!(
+            residency.complete(completion).unwrap(),
+            InstallOutcome::Installed
+        ),
+        GenerationEvent::Failed(error) => panic!("{error}"),
+    }
+}
+
+#[test]
+fn 工作线程被阻塞时提交仍然立即返回容量不足并归还原请求() {
+    let gate = Arc::new(Gate::default());
+    let (generator, started) = source(Some(Arc::clone(&gate)), false);
+    let (mut residency, mut jobs) = requests(&generator, 3);
+    let executor = GenerationExecutor::new(pool(1), NonZeroUsize::new(2).unwrap());
+    let release = Release(gate);
+    executor.try_submit(jobs.pop().unwrap()).unwrap();
+    executor.try_submit(jobs.pop().unwrap()).unwrap();
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let rejected = executor.try_submit(jobs.pop().unwrap()).unwrap_err();
+    assert!(matches!(rejected, SubmitError::Full(_)));
+    assert_eq!(
+        residency.complete(rejected.into_job().cancel()).unwrap(),
+        InstallOutcome::Cancelled
+    );
+    assert_eq!(executor.accepted(), 2);
+    assert_eq!(executor.remaining(), 0);
+    assert!(matches!(executor.try_receive(), Err(TryRecvError::Empty)));
+    assert_eq!(residency.stats().resident, 0);
+    drop(release);
+    install(&mut residency, receive(&executor));
+    install(&mut residency, receive(&executor));
+    assert_eq!(executor.accepted(), 0);
+    assert_eq!(residency.stats().resident, 2);
+    assert_eq!(residency.stats().queued, 1);
+}
+
+#[test]
+fn 工作完成但回报未消费时仍然占用接纳容量() {
+    let (generator, started) = source(None, false);
+    let (mut residency, mut jobs) = requests(&generator, 3);
+    let executor = GenerationExecutor::new(pool(2), NonZeroUsize::new(2).unwrap());
+    executor.try_submit(jobs.pop().unwrap()).unwrap();
+    executor.try_submit(jobs.pop().unwrap()).unwrap();
+    for _ in 0..2 {
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    assert_eq!(executor.accepted(), 2);
+    let job = executor
+        .try_submit(jobs.pop().unwrap())
+        .unwrap_err()
+        .into_job();
+    assert_eq!(
+        residency.complete(job.cancel()).unwrap(),
+        InstallOutcome::Cancelled
+    );
+    install(&mut residency, receive(&executor));
+    install(&mut residency, receive(&executor));
+    assert_eq!(executor.remaining(), 2);
+}
+
+#[test]
+fn 工作缓冲在接纳项间复用且生成不在模拟调用线程执行() {
+    let (generator, _) = source(None, false);
+    let (mut residency, jobs) = requests(&generator, 2);
+    let executor = GenerationExecutor::new(pool(1), NonZeroUsize::new(1).unwrap());
+    let owner = thread::current().id();
+    for job in jobs {
+        executor.try_submit(job).unwrap();
+        install(&mut residency, receive(&executor));
+    }
+    let capacities = generator.capacities.lock().unwrap();
+    assert_eq!(capacities[0], 0);
+    assert!(capacities[1] >= 64);
+    let threads = generator.threads.lock().unwrap();
+    assert_eq!(threads.len(), 1);
+    assert!(!threads.contains(&owner));
+}
+
+#[test]
+fn 多个执行器共享宿主的同一份_cpu_线程预算() {
+    let shared = pool(1);
+    let (left, _) = source(None, false);
+    let (right, _) = source(None, false);
+    let (mut left_world, left_jobs) = requests(&left, 2);
+    let (mut right_world, right_jobs) = requests(&right, 2);
+    let first = GenerationExecutor::new(Arc::clone(&shared), NonZeroUsize::new(2).unwrap());
+    let second = GenerationExecutor::new(shared, NonZeroUsize::new(2).unwrap());
+    for job in left_jobs {
+        first.try_submit(job).unwrap();
+    }
+    for job in right_jobs {
+        second.try_submit(job).unwrap();
+    }
+    for _ in 0..2 {
+        install(&mut left_world, receive(&first));
+    }
+    assert_eq!(second.accepted(), 2);
+    for _ in 0..2 {
+        install(&mut right_world, receive(&second));
+    }
+    assert_eq!(
+        *left.threads.lock().unwrap(),
+        *right.threads.lock().unwrap()
+    );
+    assert_eq!(left.threads.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn 生成器_panic_明确变成致命回报并停止后续执行() {
+    let gate = Arc::new(Gate::default());
+    let (generator, started) = source(Some(Arc::clone(&gate)), true);
+    let (mut residency, jobs) = requests(&generator, 2);
+    let executor = GenerationExecutor::new(pool(1), NonZeroUsize::new(2).unwrap());
+    let release = Release(gate);
+    for job in jobs {
+        executor.try_submit(job).unwrap();
+    }
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(release);
+    let mut faults = 0;
+    let mut cancellations = 0;
+    for _ in 0..2 {
+        match receive(&executor) {
+            GenerationEvent::Failed(fault) => {
+                assert!(fault.message.contains("生成器故障注入"));
+                faults += 1;
+            }
+            GenerationEvent::Completed(completion) => {
+                assert_eq!(
+                    residency.complete(completion).unwrap(),
+                    InstallOutcome::Cancelled
+                );
+                cancellations += 1;
+            }
+        }
+    }
+    assert_eq!((faults, cancellations), (1, 1));
+    assert!(executor.is_failed());
+    assert_eq!(executor.accepted(), 0);
+    assert_eq!(executor.remaining(), 0);
+    assert_eq!(generator.capacities.lock().unwrap().len(), 1);
+    assert_eq!(residency.stats().resident, 0);
+    let job = residency.load_requests(1).unwrap().pop().unwrap();
+    let rejected = executor.try_submit(job).unwrap_err();
+    assert!(matches!(rejected, SubmitError::Failed(_)));
+    residency.complete(rejected.into_job().cancel()).unwrap();
+}
+
+#[test]
+fn 关闭执行器会释放未消费回报且不会因回报队列满而死锁() {
+    let (generator, started) = source(None, false);
+    let (residency, jobs) = requests(&generator, 2);
+    let executor = GenerationExecutor::new(pool(2), NonZeroUsize::new(2).unwrap());
+    for job in jobs {
+        executor.try_submit(job).unwrap();
+    }
+    for _ in 0..2 {
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    let (finished, receiver) = mpsc::channel();
+    let dropper = thread::spawn(move || {
+        drop(executor);
+        let _ = finished.send(());
+    });
+    receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    dropper.join().unwrap();
+    drop(residency);
+    assert_eq!(Arc::strong_count(&generator), 1);
+    assert_eq!(Arc::strong_count(generator.content()), 1);
+}

@@ -1,0 +1,23 @@
+[package]
+name = "host"
+description = "Verdantor 的服务端装配与有界计算任务交接"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+rayon.workspace = true
+space = { path = "../../crates/space" }
+world = { path = "../world" }
+worldgen = { path = "../worldgen" }
+
+[dev-dependencies]
+blake3.workspace = true
+content = { path = "../../crates/content" }
+voxel = { path = "../../crates/voxel" }
+
+[lints]
+workspace = true
