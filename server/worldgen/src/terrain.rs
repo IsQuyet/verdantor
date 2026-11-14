@@ -9,8 +9,42 @@ use voxel::{ChunkData, ChunkIndex, LiquidId, NaturalSample, VoxelSample};
 use crate::{DensityBounds, GenerationId, Generator, noise};
 
 const GENERATOR_VERSION: u32 = 1;
-const HEIGHT_LEVELS: [u8; 3] = [9, 7, 5];
+const HEIGHT_DOMAIN: u64 = 0x4845_4947_4854;
+const HEIGHT_DENOMINATOR: u16 = 16;
+const CAVE_DOMAIN: u64 = 0x4341_5645;
 const CAVE_LEVEL: u8 = 5;
+
+#[derive(Clone, Copy)]
+struct HeightLayer {
+    level: u8,
+    numerator: u16,
+}
+
+const HEIGHT_LAYERS: [HeightLayer; 3] = [
+    HeightLayer {
+        level: 9,
+        numerator: 16,
+    },
+    HeightLayer {
+        level: 7,
+        numerator: 4,
+    },
+    HeightLayer {
+        level: 5,
+        numerator: 1,
+    },
+];
+
+const _: () = {
+    assert!(CAVE_LEVEL >= space::CHUNK_LEVEL && CAVE_LEVEL <= 63);
+    let mut index = 0;
+    while index < HEIGHT_LAYERS.len() {
+        assert!(
+            HEIGHT_LAYERS[index].level >= space::CHUNK_LEVEL && HEIGHT_LAYERS[index].level <= 63
+        );
+        index += 1;
+    }
+};
 
 /// 基础地形参数，所有值都参与生成输入身份。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,15 +182,23 @@ impl TerrainGenerator {
 
     fn height(&self, mut pos: WorldPos) -> HeightColumn {
         pos.coords[1] = 0;
+        self.combine_height((0_u64..).zip(HEIGHT_LAYERS).map(|(layer, spec)| {
+            noise::sample(self.parameters.seed, HEIGHT_DOMAIN + layer, spec.level, pos)
+        }))
+    }
+
+    fn combine_height(
+        &self,
+        samples: impl IntoIterator<Item = noise::NoiseSample>,
+    ) -> HeightColumn {
         let mut height = 0.0;
         let mut gradient = [0.0; 2];
-        let mut amplitude = f64::from(self.parameters.relief);
-        for (layer, level) in (0_u64..).zip(HEIGHT_LEVELS) {
-            let sample = noise::sample(self.parameters.seed, 0x4845_4947_4854 + layer, level, pos);
+        for (spec, sample) in HEIGHT_LAYERS.into_iter().zip(samples) {
+            let amplitude = f64::from(self.parameters.relief) * f64::from(spec.numerator)
+                / f64::from(HEIGHT_DENOMINATOR);
             height += sample.value * amplitude;
             gradient[0] += sample.gradient[0] * amplitude;
             gradient[1] += sample.gradient[2] * amplitude;
-            amplitude *= 0.25;
         }
         HeightColumn {
             height,
@@ -164,13 +206,18 @@ impl TerrainGenerator {
         }
     }
 
-    fn point_with_height(&self, pos: WorldPos, column: HeightColumn) -> VoxelSample {
+    fn point_with_height(
+        &self,
+        pos: WorldPos,
+        column: HeightColumn,
+        sample_cave: impl FnOnce() -> noise::NoiseSample,
+    ) -> VoxelSample {
         let relative =
             i128::from(pos.coords[1]) * 2 + 1 - i128::from(self.parameters.base_height) * 2;
         let terrain = (local_delta(relative) - column.height) / column.normalizer;
         let mut distance = terrain;
         if self.parameters.caves && (-260..=-12).contains(&relative) {
-            let sample = noise::sample(self.parameters.seed, 0x4341_5645, CAVE_LEVEL, pos);
+            let sample = sample_cave();
             let norm = sample
                 .gradient
                 .iter()
@@ -204,13 +251,33 @@ impl TerrainGenerator {
     }
 
     fn height_margin(&self) -> i128 {
-        // 三层振幅之和为 relief * (1 + 1/4 + 1/16)，向外取整。
-        (i128::from(self.parameters.relief) * 21 + 15) / 16
+        let numerator: i128 = HEIGHT_LAYERS
+            .iter()
+            .map(|spec| i128::from(spec.numerator))
+            .sum();
+        let denominator = i128::from(HEIGHT_DENOMINATOR);
+        (i128::from(self.parameters.relief) * numerator + denominator - 1) / denominator
     }
 
     fn max_normalizer(&self) -> i128 {
-        // 每个噪声轴导数 <= 4.25/S，三层的振幅/间距均为 relief/512。
-        let gradient = (i128::from(self.parameters.relief) * 51 + 2047) / 2048;
+        // 每个噪声轴导数 <= 4.25/S，按实际层声明求和后统一向外取整。
+        let level = HEIGHT_LAYERS
+            .iter()
+            .map(|spec| spec.level)
+            .max()
+            .unwrap_or(0);
+        let numerator: i128 = HEIGHT_LAYERS
+            .iter()
+            .map(|spec| i128::from(spec.numerator) << (level - spec.level))
+            .sum();
+        let (bound_numerator, bound_denominator) = noise::MAX_AXIS_DERIVATIVE;
+        let denominator =
+            i128::from(bound_denominator) * i128::from(HEIGHT_DENOMINATOR) * (1_i128 << level);
+        let gradient =
+            (i128::from(bound_numerator) * i128::from(self.parameters.relief) * numerator
+                + denominator
+                - 1)
+                / denominator;
         1 + 2 * gradient
     }
 }
@@ -245,7 +312,9 @@ impl Generator for TerrainGenerator {
     }
 
     fn point(&self, pos: WorldPos) -> VoxelSample {
-        self.point_with_height(pos, self.height(pos))
+        self.point_with_height(pos, self.height(pos), || {
+            noise::sample(self.parameters.seed, CAVE_DOMAIN, CAVE_LEVEL, pos)
+        })
     }
 
     fn bounds(&self, region: RegionId) -> DensityBounds {
@@ -297,14 +366,28 @@ impl Generator for TerrainGenerator {
             ChunkData::uniform(value)
         } else {
             let origin = key.origin();
+            let mut height_origin = origin;
+            height_origin.coords[1] = 0;
+            let height_windows: [_; HEIGHT_LAYERS.len()] = std::array::from_fn(|layer| {
+                noise::NoiseWindow::new(
+                    self.parameters.seed,
+                    HEIGHT_DOMAIN + layer as u64,
+                    HEIGHT_LAYERS[layer].level,
+                    height_origin,
+                )
+            });
+            let cave =
+                noise::NoiseWindow::new(self.parameters.seed, CAVE_DOMAIN, CAVE_LEVEL, origin);
             scratch.columns.clear();
-            for z in 0..space::CHUNK_EDGE {
-                for x in 0..space::CHUNK_EDGE {
-                    let pos = WorldPos::new(
-                        origin.space,
-                        [origin.coords[0] + x, origin.coords[1], origin.coords[2] + z],
+            for z in 0..(1_u8 << space::CHUNK_LEVEL) {
+                for x in 0..(1_u8 << space::CHUNK_LEVEL) {
+                    scratch.columns.push(
+                        self.combine_height(
+                            height_windows
+                                .iter()
+                                .map(|window| window.sample_offset([x, 0, z])),
+                        ),
                     );
-                    scratch.columns.push(self.height(pos));
                 }
             }
             ChunkData::from_fn(|index| {
@@ -315,6 +398,7 @@ impl Generator for TerrainGenerator {
                     WorldPos::new(origin.space, coords),
                     scratch.columns
                         [usize::from(local[0]) + (1 << space::CHUNK_LEVEL) * usize::from(local[2])],
+                    || cave.sample_offset(local),
                 )
             })
         };
