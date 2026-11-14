@@ -16,6 +16,7 @@ worldgen = { path = "../worldgen" }
 world-state = { path = "../../crates/world-state" }
 
 [dev-dependencies]
+uuid.workspace = true
 proptest.workspace = true
 
 [lints]

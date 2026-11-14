@@ -3,6 +3,7 @@ use std::fmt;
 use content::ContentRuleError;
 use space::{ChunkKey, SpaceError};
 use voxel::ChunkIndex;
+use world_state::StateError;
 
 /// 驻留请求、生成结果或容量接纳失败，不把失败转换为空区域。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +17,8 @@ pub enum ResidencyError {
     },
     /// 受检空间运算失败。
     Space(SpaceError),
+    /// 世界运行或耐久来源不匹配。
+    State(StateError),
     /// 本次实例的任务编号已耗尽，拒绝回绕或部分派发。
     TicketExhausted,
     /// 生成结果使用了不匹配的输入或内容解释上下文。
@@ -56,6 +59,7 @@ impl fmt::Display for ResidencyError {
                 write!(formatter, "兴趣请求工作量超过 {limit} 项预算")
             }
             Self::Space(error) => write!(formatter, "驻留空间计算失败：{error}"),
+            Self::State(error) => write!(formatter, "驻留来源不匹配：{error}"),
             Self::TicketExhausted => formatter.write_str("生成任务编号已耗尽"),
             Self::SourceMismatch { key } => write!(formatter, "Chunk {key:?} 的生成来源不匹配"),
             Self::Generation { key, index, error } => {
@@ -77,11 +81,18 @@ impl std::error::Error for ResidencyError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Space(error) => Some(error),
+            Self::State(error) => Some(error),
             Self::Generation { error, .. } => Some(error),
             _ => None,
         }
     }
 }
+impl From<StateError> for ResidencyError {
+    fn from(error: StateError) -> Self {
+        Self::State(error)
+    }
+}
+
 impl From<SpaceError> for ResidencyError {
     fn from(error: SpaceError) -> Self {
         Self::Space(error)

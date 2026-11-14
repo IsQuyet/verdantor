@@ -11,10 +11,20 @@ use world::{
     GenerationCompletion, GenerationJob, InstallOutcome, InterestId, Residency, ResidencyError,
     ResidencyLimits,
 };
-use world_state::GenerationId;
+use world_state::{GenerationId, RunEpoch, SavedWatermark, StateError, WorldId, WorldRun};
 use worldgen::{
     DensityBounds, Generator, Scratch, TerrainBindings, TerrainGenerator, TerrainParameters,
 };
+
+fn run() -> WorldRun {
+    WorldRun {
+        world: WorldId::new(uuid::Uuid::from_u128(1)),
+        epoch: RunEpoch::FIRST,
+    }
+}
+fn saved() -> SavedWatermark {
+    SavedWatermark::baseline(run())
+}
 
 fn content() -> Arc<CompiledContent> {
     let source = PackSource::parse(
@@ -64,6 +74,7 @@ fn 真实_ecs_resource_合并兴趣并按优先级距离派发() {
     let generator = generator();
     let mut ecs = EcsWorld::new();
     ecs.insert_resource(Residency::new(
+        run(),
         Arc::clone(&generator),
         limits(16, 4, 8, 4096),
     ));
@@ -96,6 +107,8 @@ fn 真实_ecs_resource_合并兴趣并按优先级距离派发() {
     };
     assert_eq!(sample.sample(), VoxelSample::AIR);
     assert!(Arc::ptr_eq(sample.content(), generator.content()));
+    assert_eq!(sample.source().changed_at().run(), run());
+    assert_eq!(sample.source().generation(), generator.input_id(SpaceId(1)));
     assert!(matches!(
         residency.sample(WorldPos::new(SpaceId(9), [0; 3])),
         Lookup::NotResident
@@ -104,7 +117,7 @@ fn 真实_ecs_resource_合并兴趣并按优先级距离派发() {
 
 #[test]
 fn 无效兴趣与超预算请求不改变原有需求() {
-    let mut residency = Residency::new(generator(), limits(4, 2, 4, 4096));
+    let mut residency = Residency::new(run(), generator(), limits(4, 2, 4, 4096));
     residency
         .set_interest(InterestId(1), bounds(0, 0), bounds(0, 0), 0)
         .unwrap();
@@ -137,7 +150,7 @@ fn 无效兴趣与超预算请求不改变原有需求() {
 
 #[test]
 fn 取消需求不提前释放尚未完成的物理任务容量() {
-    let mut residency = Residency::new(generator(), limits(8, 1, 4, 4096));
+    let mut residency = Residency::new(run(), generator(), limits(8, 1, 4, 4096));
     residency
         .set_interest(InterestId(1), bounds(0, 0), bounds(0, 0), 0)
         .unwrap();
@@ -166,7 +179,7 @@ fn 取消需求不提前释放尚未完成的物理任务容量() {
 
 #[test]
 fn 重新订阅同一区域与重复完成都不能覆盖新结果或归还其他任务容量() {
-    let mut residency = Residency::new(generator(), limits(8, 2, 4, 4096));
+    let mut residency = Residency::new(run(), generator(), limits(8, 2, 4, 4096));
     residency
         .set_interest(InterestId(1), bounds(0, 0), bounds(0, 0), 0)
         .unwrap();
@@ -200,7 +213,7 @@ fn 重新订阅同一区域与重复完成都不能覆盖新结果或归还其�
 fn 旧驻留实例即使编号区域与内容相同也不能安装到新实例() {
     let generator = generator();
     let completion = {
-        let mut old = Residency::new(Arc::clone(&generator), limits(8, 1, 4, 4096));
+        let mut old = Residency::new(run(), Arc::clone(&generator), limits(8, 1, 4, 4096));
         old.set_interest(InterestId(1), bounds(0, 0), bounds(0, 0), 0)
             .unwrap();
         old.load_requests(1)
@@ -209,7 +222,7 @@ fn 旧驻留实例即使编号区域与内容相同也不能安装到新实例()
             .unwrap()
             .run(&mut Scratch::default())
     };
-    let mut current = Residency::new(generator, limits(8, 1, 4, 4096));
+    let mut current = Residency::new(run(), generator, limits(8, 1, 4, 4096));
     current
         .set_interest(InterestId(1), bounds(0, 0), bounds(0, 0), 0)
         .unwrap();
@@ -223,8 +236,8 @@ fn 旧驻留实例即使编号区域与内容相同也不能安装到新实例()
 }
 
 #[test]
-fn 卸载需要离开滞回范围并明确就绪且旧快照继续可读() {
-    let mut residency = Residency::new(generator(), limits(16, 4, 8, 4096));
+fn 卸载需要离开滞回范围及同运行耐久前缀且旧快照继续可读() {
+    let mut residency = Residency::new(run(), generator(), limits(16, 4, 8, 4096));
     residency
         .set_interest(InterestId(1), bounds(0, 2), bounds(0, 3), 0)
         .unwrap();
@@ -240,24 +253,24 @@ fn 卸载需要离开滞回范围并明确就绪且旧快照继续可读() {
     residency
         .set_interest(InterestId(1), bounds(2, 2), retain, 0)
         .unwrap();
-    assert!(residency.evict_ready(8, |_| false).is_empty());
+    let other_run = WorldRun {
+        epoch: run().epoch.next().unwrap(),
+        ..run()
+    };
+    assert_eq!(
+        residency.evict_saved(8, SavedWatermark::baseline(other_run)),
+        Err(ResidencyError::State(StateError::RunMismatch))
+    );
     assert_eq!(residency.stats().resident, 3);
-    assert_eq!(residency.evict_ready(1, |_| true), [key(0)]);
+    assert_eq!(residency.evict_saved(1, saved()).unwrap(), [key(0)]);
     assert!(matches!(residency.snapshot(key(1)), Lookup::Known(_)));
     assert!(matches!(residency.snapshot(key(0)), Lookup::NotResident));
-    assert_eq!(held.data().uniform_value(), Some(VoxelSample::AIR));
+    assert_eq!(held.data().data().uniform_value(), Some(VoxelSample::AIR));
     residency.remove_interest(InterestId(1));
-    assert_eq!(
-        residency.evict_ready(1, |candidate| candidate == key(2)),
-        [key(2)]
-    );
-    assert!(matches!(residency.snapshot(key(1)), Lookup::Known(_)));
-    assert!(
-        residency
-            .evict_ready(0, |_| panic!("零预算不调用就绪检查"))
-            .is_empty()
-    );
-    assert_eq!(residency.evict_ready(8, |_| true), [key(1)]);
+    assert_eq!(residency.evict_saved(1, saved()).unwrap(), [key(1)]);
+    assert!(matches!(residency.snapshot(key(2)), Lookup::Known(_)));
+    assert!(residency.evict_saved(0, saved()).unwrap().is_empty());
+    assert_eq!(residency.evict_saved(8, saved()).unwrap(), [key(2)]);
     assert_eq!(residency.stats().resident, 0);
 }
 
@@ -266,7 +279,7 @@ fn 内存接纳失败不发布半份数据也不会无限重试() {
     let charge = ChunkData::uniform(VoxelSample::AIR)
         .memory_usage()
         .total_bytes();
-    let mut residency = Residency::new(generator(), limits(8, 2, 4, charge));
+    let mut residency = Residency::new(run(), generator(), limits(8, 2, 4, charge));
     residency
         .set_interest(InterestId(1), bounds(0, 1), bounds(0, 1), 0)
         .unwrap();
@@ -292,7 +305,7 @@ fn 内存接纳失败不发布半份数据也不会无限重试() {
     residency
         .set_interest(InterestId(1), bounds(1, 1), bounds(1, 1), 0)
         .unwrap();
-    assert_eq!(residency.evict_ready(1, |_| true), [key(0)]);
+    assert_eq!(residency.evict_saved(1, saved()).unwrap(), [key(0)]);
     drain(&mut residency);
     assert_eq!(residency.stats().resident_bytes, charge);
     assert_eq!(residency.stats().blocked, 0);
@@ -301,7 +314,7 @@ fn 内存接纳失败不发布半份数据也不会无限重试() {
 
 #[test]
 fn 任务队列未接纳时显式取消归还容量并保留加载需求() {
-    let mut residency = Residency::new(generator(), limits(8, 1, 4, 4096));
+    let mut residency = Residency::new(run(), generator(), limits(8, 1, 4, 4096));
     residency
         .set_interest(InterestId(1), bounds(0, 0), bounds(0, 0), 0)
         .unwrap();
@@ -368,7 +381,7 @@ fn 生成错误与其他内容来源均明确失败且不伪装成空气() {
             base: generator(),
             other: alternate,
         });
-        let mut residency = Residency::new(generator, limits(8, 1, 4, 4096));
+        let mut residency = Residency::new(run(), generator, limits(8, 1, 4, 4096));
         residency
             .set_interest(InterestId(1), bounds(0, 0), bounds(0, 0), 0)
             .unwrap();
@@ -402,7 +415,7 @@ proptest! {
     ) {
         let generator = generator();
         let charge = ChunkData::uniform(VoxelSample::AIR).memory_usage().total_bytes();
-        let mut residency = Residency::new(Arc::clone(&generator), limits(8, 2, 4, charge * 4));
+        let mut residency = Residency::new(run(),Arc::clone(&generator), limits(8, 2, 4, charge * 4));
         let mut jobs: Vec<GenerationJob<TerrainGenerator>> = Vec::new();
         let mut previous: Option<GenerationCompletion> = None;
         for (operation, x, selector) in operations {
@@ -417,7 +430,7 @@ proptest! {
                     residency.complete(completion).unwrap();
                 }
                 4 => { residency.remove_interest(InterestId(0)); }
-                5 => { residency.evict_ready(1, |_| true); }
+                5 => { residency.evict_saved(1, saved()).unwrap(); }
                 6 => if let Some(previous) = &previous {
                     let before = residency.stats();
                     prop_assert_eq!(residency.complete(previous.clone()).unwrap(), InstallOutcome::Stale);
@@ -432,7 +445,7 @@ proptest! {
             let mut observed = 0;
             for x in -8..=8 {
                 if let Lookup::Known(snapshot) = residency.snapshot(key(x)) {
-                    prop_assert_eq!(snapshot.data().uniform_value(), Some(VoxelSample::AIR));
+                    prop_assert_eq!(snapshot.data().data().uniform_value(), Some(VoxelSample::AIR));
                     observed += 1;
                 }
             }
@@ -440,7 +453,7 @@ proptest! {
         }
         for job in jobs { residency.complete(job.run(&mut Scratch::default())).unwrap(); }
         residency.remove_interest(InterestId(0));
-        residency.evict_ready(usize::MAX, |_| true);
+        residency.evict_saved(usize::MAX, saved()).unwrap();
         drop(previous);
         prop_assert_eq!(residency.stats().in_flight, 0);
         prop_assert_eq!(residency.stats().resident, 0);

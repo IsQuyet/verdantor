@@ -3,8 +3,13 @@ use std::sync::Arc;
 use content::{ContentChunk, ContentRuleError};
 use space::ChunkKey;
 use voxel::ChunkIndex;
-use world_state::GenerationId;
+use world_state::{GenerationId, WorldRun};
 use worldgen::Generator;
+
+#[derive(Debug)]
+pub(crate) struct RunScope {
+    pub(crate) run: WorldRun,
+}
 
 /// 从驻留所有者移交给任务池的一次生成请求，不含可变世界引用。
 ///
@@ -13,7 +18,7 @@ use worldgen::Generator;
 #[must_use = "生成请求必须执行或取消，并将完成结果交还驻留所有者"]
 pub struct GenerationJob<G: Generator> {
     pub(crate) generator: Arc<G>,
-    pub(crate) owner: Arc<()>,
+    pub(crate) owner: Arc<RunScope>,
     pub(crate) serial: u64,
     pub(crate) key: ChunkKey,
     pub(crate) input: GenerationId,
@@ -24,6 +29,12 @@ impl<G: Generator> GenerationJob<G> {
     #[must_use]
     pub const fn key(&self) -> ChunkKey {
         self.key
+    }
+
+    /// 本次任务所属的世界与启动世代。
+    #[must_use]
+    pub fn run_id(&self) -> WorldRun {
+        self.owner.run
     }
 
     /// 派发时绑定的完整生成输入身份。
@@ -70,7 +81,7 @@ pub(crate) enum JobOutput {
 #[derive(Debug, Clone)]
 #[must_use = "完成结果必须交回驻留所有者，才能归还任务容量"]
 pub struct GenerationCompletion {
-    pub(crate) owner: Arc<()>,
+    pub(crate) owner: Arc<RunScope>,
     pub(crate) serial: u64,
     pub(crate) key: ChunkKey,
     pub(crate) input: GenerationId,

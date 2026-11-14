@@ -15,7 +15,7 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 use space::{ChunkKey, RegionId, SpaceId, VoxelBox, WorldPos};
 use voxel::{ChunkData, ChunkIndex, VoxelSample};
 use world::{GenerationJob, InstallOutcome, InterestId, Residency, ResidencyLimits};
-use world_state::GenerationId;
+use world_state::{GenerationId, RunEpoch, WorldId, WorldRun};
 use worldgen::{DensityBounds, Generator};
 
 #[derive(Debug, Default)]
@@ -121,11 +121,26 @@ fn pool(threads: usize) -> Arc<ThreadPool> {
             .unwrap(),
     )
 }
+fn run() -> WorldRun {
+    WorldRun {
+        world: WorldId::new(uuid::Uuid::from_u128(1)),
+        epoch: RunEpoch::FIRST,
+    }
+}
+
 fn requests(
     generator: &Arc<AirGenerator>,
     count: i64,
 ) -> (Residency<AirGenerator>, Vec<GenerationJob<AirGenerator>>) {
+    requests_in(generator, count, run())
+}
+fn requests_in(
+    generator: &Arc<AirGenerator>,
+    count: i64,
+    run: WorldRun,
+) -> (Residency<AirGenerator>, Vec<GenerationJob<AirGenerator>>) {
     let mut residency = Residency::new(
+        run,
         Arc::clone(generator),
         ResidencyLimits {
             max_interest_work: NonZeroUsize::new(16).unwrap(),
@@ -164,11 +179,31 @@ fn install(residency: &mut Residency<AirGenerator>, event: GenerationEvent) {
 }
 
 #[test]
+fn 其他世界运行的任务不消耗执行器容量() {
+    let (generator, _) = source(None, false);
+    let other = WorldRun {
+        epoch: run().epoch.next().unwrap(),
+        ..run()
+    };
+    let (mut residency, mut jobs) = requests_in(&generator, 1, other);
+    let executor = GenerationExecutor::new(run(), pool(1), NonZeroUsize::new(1).unwrap());
+    let rejected = executor.try_submit(jobs.pop().unwrap()).unwrap_err();
+    assert!(matches!(rejected, SubmitError::WrongRun(_)));
+    assert_eq!(executor.accepted(), 0);
+    assert_eq!(executor.run_id(), run());
+    assert_eq!(
+        residency.complete(rejected.into_job().cancel()).unwrap(),
+        InstallOutcome::Cancelled
+    );
+    assert!(generator.capacities.lock().unwrap().is_empty());
+}
+
+#[test]
 fn 工作线程被阻塞时提交仍然立即返回容量不足并归还原请求() {
     let gate = Arc::new(Gate::default());
     let (generator, started) = source(Some(Arc::clone(&gate)), false);
     let (mut residency, mut jobs) = requests(&generator, 3);
-    let executor = GenerationExecutor::new(pool(1), NonZeroUsize::new(2).unwrap());
+    let executor = GenerationExecutor::new(run(), pool(1), NonZeroUsize::new(2).unwrap());
     let release = Release(gate);
     executor.try_submit(jobs.pop().unwrap()).unwrap();
     executor.try_submit(jobs.pop().unwrap()).unwrap();
@@ -195,7 +230,7 @@ fn 工作线程被阻塞时提交仍然立即返回容量不足并归还原请�
 fn 工作完成但回报未消费时仍然占用接纳容量() {
     let (generator, started) = source(None, false);
     let (mut residency, mut jobs) = requests(&generator, 3);
-    let executor = GenerationExecutor::new(pool(2), NonZeroUsize::new(2).unwrap());
+    let executor = GenerationExecutor::new(run(), pool(2), NonZeroUsize::new(2).unwrap());
     executor.try_submit(jobs.pop().unwrap()).unwrap();
     executor.try_submit(jobs.pop().unwrap()).unwrap();
     for _ in 0..2 {
@@ -219,7 +254,7 @@ fn 工作完成但回报未消费时仍然占用接纳容量() {
 fn 工作缓冲在接纳项间复用且生成不在模拟调用线程执行() {
     let (generator, _) = source(None, false);
     let (mut residency, jobs) = requests(&generator, 2);
-    let executor = GenerationExecutor::new(pool(1), NonZeroUsize::new(1).unwrap());
+    let executor = GenerationExecutor::new(run(), pool(1), NonZeroUsize::new(1).unwrap());
     let owner = thread::current().id();
     for job in jobs {
         executor.try_submit(job).unwrap();
@@ -239,9 +274,13 @@ fn 多个执行器共享宿主的同一份_cpu_线程预算() {
     let (left, _) = source(None, false);
     let (right, _) = source(None, false);
     let (mut left_world, left_jobs) = requests(&left, 2);
-    let (mut right_world, right_jobs) = requests(&right, 2);
-    let first = GenerationExecutor::new(Arc::clone(&shared), NonZeroUsize::new(2).unwrap());
-    let second = GenerationExecutor::new(shared, NonZeroUsize::new(2).unwrap());
+    let other_run = WorldRun {
+        world: WorldId::new(uuid::Uuid::from_u128(2)),
+        ..run()
+    };
+    let (mut right_world, right_jobs) = requests_in(&right, 2, other_run);
+    let first = GenerationExecutor::new(run(), Arc::clone(&shared), NonZeroUsize::new(2).unwrap());
+    let second = GenerationExecutor::new(other_run, shared, NonZeroUsize::new(2).unwrap());
     for job in left_jobs {
         first.try_submit(job).unwrap();
     }
@@ -267,7 +306,7 @@ fn 生成器_panic_明确变成致命回报并停止后续执行() {
     let gate = Arc::new(Gate::default());
     let (generator, started) = source(Some(Arc::clone(&gate)), true);
     let (mut residency, jobs) = requests(&generator, 2);
-    let executor = GenerationExecutor::new(pool(1), NonZeroUsize::new(2).unwrap());
+    let executor = GenerationExecutor::new(run(), pool(1), NonZeroUsize::new(2).unwrap());
     let release = Release(gate);
     for job in jobs {
         executor.try_submit(job).unwrap();
@@ -280,6 +319,7 @@ fn 生成器_panic_明确变成致命回报并停止后续执行() {
         match receive(&executor) {
             GenerationEvent::Failed(fault) => {
                 assert!(fault.message.contains("生成器故障注入"));
+                assert_eq!(fault.run, run());
                 faults += 1;
             }
             GenerationEvent::Completed(completion) => {
@@ -345,6 +385,7 @@ fn 共享池工作线程释放执行器时不会等待自身() {
     let (residency, mut jobs) = requests(&generator, 1);
     let shared = pool(1);
     let executor = Arc::new(GenerationExecutor::new(
+        run(),
         Arc::clone(&shared),
         NonZeroUsize::new(1).unwrap(),
     ));
@@ -379,7 +420,7 @@ fn 共享池工作线程释放执行器时不会等待自身() {
     let job = jobs.pop().unwrap();
     let (handoff, receiver) = mpsc::channel();
     shared.spawn(move || {
-        let executor = GenerationExecutor::new(worker_pool, NonZeroUsize::new(1).unwrap());
+        let executor = GenerationExecutor::new(run(), worker_pool, NonZeroUsize::new(1).unwrap());
         executor.try_submit(job).unwrap();
         let Err(shutdown) = executor.shutdown().wait() else {
             panic!("池内不应同步等待本池任务");
@@ -404,7 +445,7 @@ fn 共享池工作线程释放执行器时不会等待自身() {
 fn 关闭执行器会释放未消费回报且不会因回报队列满而死锁() {
     let (generator, started) = source(None, false);
     let (residency, jobs) = requests(&generator, 2);
-    let executor = GenerationExecutor::new(pool(2), NonZeroUsize::new(2).unwrap());
+    let executor = GenerationExecutor::new(run(), pool(2), NonZeroUsize::new(2).unwrap());
     for job in jobs {
         executor.try_submit(job).unwrap();
     }

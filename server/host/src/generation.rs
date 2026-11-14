@@ -13,11 +13,14 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use rayon::ThreadPool;
 use space::ChunkKey;
 use world::{GenerationCompletion, GenerationJob};
+use world_state::WorldRun;
 use worldgen::Generator;
 
 /// 后台生成执行器的致命故障，宿主必须结束关联世界运行而非继续发布回报。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenerationFault {
+    /// 发生故障的世界与启动世代。
+    pub run: WorldRun,
     /// 发生故障的任务区域。
     pub key: ChunkKey,
     /// 后台异常或缓冲交接失败的原因。
@@ -27,8 +30,8 @@ impl fmt::Display for GenerationFault {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "区域 {:?} 的后台生成失败：{}",
-            self.key, self.message
+            "世界运行 {:?} 中区域 {:?} 的后台生成失败：{}",
+            self.run, self.key, self.message
         )
     }
 }
@@ -51,17 +54,20 @@ pub enum SubmitError<G: Generator> {
     Full(GenerationJob<G>),
     /// 执行器发生致命故障，停止接纳。
     Failed(GenerationJob<G>),
+    /// 任务不属于此执行器绑定的世界运行。
+    WrongRun(GenerationJob<G>),
 }
 impl<G: Generator> SubmitError<G> {
     /// 取回尚未执行的请求，调用方可取消并归还其驻留容量。
     pub fn into_job(self) -> GenerationJob<G> {
         match self {
-            Self::Full(job) | Self::Failed(job) => job,
+            Self::Full(job) | Self::Failed(job) | Self::WrongRun(job) => job,
         }
     }
 }
 
 struct State {
+    run: WorldRun,
     accepted: AtomicUsize,
     failed: AtomicBool,
     stopping: AtomicBool,
@@ -110,9 +116,10 @@ where
 {
     /// 将生成任务接入现有计算池，线程数及跨用途 CPU 预算由宿主统一配置。
     #[must_use]
-    pub fn new(pool: Arc<ThreadPool>, capacity: NonZeroUsize) -> Self {
+    pub fn new(run: WorldRun, pool: Arc<ThreadPool>, capacity: NonZeroUsize) -> Self {
         let (sender, receiver) = bounded(capacity.get());
         let state = Arc::new(State {
+            run,
             accepted: AtomicUsize::new(0),
             failed: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
@@ -130,12 +137,21 @@ where
         }
     }
 
+    /// 绑定的世界与启动世代，其他运行的任务不能消耗本执行器容量。
+    #[must_use]
+    pub fn run_id(&self) -> WorldRun {
+        self.state.run
+    }
+
     /// 非阻塞接纳一次任务，不等待工作线程或回报消费者。
     ///
     /// # Errors
     ///
-    /// 容量不足或执行器已失败时归还原请求，不隐式丢弃其驻留凭证。
+    /// 运行身份不符、容量不足或执行器已失败时归还原请求，不隐式丢弃其驻留凭证。
     pub fn try_submit(&self, job: GenerationJob<G>) -> Result<(), SubmitError<G>> {
+        if job.run_id() != self.state.run {
+            return Err(SubmitError::WrongRun(job));
+        }
         if self.is_failed() {
             return Err(SubmitError::Failed(job));
         }
@@ -174,10 +190,12 @@ where
             let event = match output {
                 Ok(Ok(completion)) => GenerationEvent::Completed(completion),
                 Ok(Err(message)) => GenerationEvent::Failed(GenerationFault {
+                    run: state.run,
                     key,
                     message: message.to_owned(),
                 }),
                 Err(payload) => GenerationEvent::Failed(GenerationFault {
+                    run: state.run,
                     key,
                     message: panic_message(payload),
                 }),

@@ -13,9 +13,10 @@ rayon.workspace = true
 space = { path = "../../crates/space" }
 world = { path = "../world" }
 worldgen = { path = "../worldgen" }
+world-state = { path = "../../crates/world-state" }
 
 [dev-dependencies]
-world-state = { path = "../../crates/world-state" }
+uuid.workspace = true
 blake3.workspace = true
 content = { path = "../../crates/content" }
 voxel = { path = "../../crates/voxel" }

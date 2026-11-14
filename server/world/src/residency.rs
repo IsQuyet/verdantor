@@ -1,14 +1,16 @@
 use std::{collections::HashMap, num::NonZeroUsize, sync::Arc};
 
 use bevy_ecs::prelude::Resource;
-use content::{CompiledContent, ContentChunk};
+use content::CompiledContent;
 use space::{ChunkKey, VoxelBox, WorldPos};
 use voxel::{ChunkIndex, Lookup, VoxelSample};
+use world_state::{ChunkSnapshot, SavedWatermark, StateError, WorldRun};
 use worldgen::Generator;
 
 use crate::{
-    GenerationCompletion, GenerationJob, InterestId, ResidencyError, interest::Interest,
-    task::JobOutput,
+    GenerationCompletion, GenerationJob, InterestId, ResidencyError,
+    interest::Interest,
+    task::{JobOutput, RunScope},
 };
 
 /// 驻留与任务接纳的有界预算。
@@ -60,7 +62,7 @@ pub struct ResidencyStats {
 #[derive(Debug, Clone, Copy)]
 pub struct SampleRef<'a> {
     sample: VoxelSample,
-    content: &'a Arc<CompiledContent>,
+    source: &'a ChunkSnapshot,
 }
 impl SampleRef<'_> {
     /// 单格三列值。
@@ -71,7 +73,13 @@ impl SampleRef<'_> {
     /// 解释这份采样编号的不可变内容快照。
     #[must_use]
     pub const fn content(&self) -> &Arc<CompiledContent> {
-        self.content
+        self.source.data().content()
+    }
+
+    /// 运行、区域、生成来源和列版本均来自这份不可变事实。
+    #[must_use]
+    pub const fn source(&self) -> &ChunkSnapshot {
+        self.source
     }
 }
 
@@ -79,7 +87,7 @@ impl SampleRef<'_> {
 enum Slot {
     Queued,
     Loading(u64),
-    Resident(ContentChunk),
+    Resident(ChunkSnapshot),
     Failed,
     Blocked,
 }
@@ -87,12 +95,12 @@ enum Slot {
 /// 基础 Chunk 的兴趣、任务与驻留所有者，由模拟线程独占写入。
 ///
 /// 生成任务不持有本对象，也不能直接安装结果。当前只加载生成基线，
-/// 卸载仍要求调用方明确提供持久化就绪判断，不能凭兴趣消失直接丢弃状态。
+/// 卸载按区域最近持久变化与同运行耐久前缀判断，不能凭兴趣消失直接丢弃状态。
 #[derive(Resource)]
 pub struct Residency<G: Generator + 'static> {
     generator: Arc<G>,
     limits: ResidencyLimits,
-    owner: Arc<()>,
+    owner: Arc<RunScope>,
     next_serial: u64,
     interests: HashMap<InterestId, Interest>,
     desired: HashMap<ChunkKey, (u8, u128)>,
@@ -103,17 +111,23 @@ pub struct Residency<G: Generator + 'static> {
 impl<G: Generator + 'static> Residency<G> {
     /// 建立新的驻留实例，旧实例任务即使编号相同也不能安装到这里。
     #[must_use]
-    pub fn new(generator: Arc<G>, limits: ResidencyLimits) -> Self {
+    pub fn new(run: WorldRun, generator: Arc<G>, limits: ResidencyLimits) -> Self {
         Self {
             generator,
             limits,
-            owner: Arc::new(()),
+            owner: Arc::new(RunScope { run }),
             next_serial: 0,
             interests: HashMap::new(),
             desired: HashMap::new(),
             slots: HashMap::new(),
             in_flight: HashMap::new(),
         }
+    }
+
+    /// 本次驻留所属的世界与启动世代。
+    #[must_use]
+    pub fn run_id(&self) -> WorldRun {
+        self.owner.run
     }
 
     /// 设置一个兴趣来源的加载与滞回范围，较小的 priority 优先，随后按距离排序。
@@ -286,7 +300,10 @@ impl<G: Generator + 'static> Residency<G> {
                 remaining,
             });
         }
-        self.slots.insert(key, Slot::Resident(data));
+        self.slots.insert(
+            key,
+            Slot::Resident(ChunkSnapshot::baseline(self.run_id(), key, input, data)),
+        );
         Ok(InstallOutcome::Installed)
     }
 
@@ -300,36 +317,45 @@ impl<G: Generator + 'static> Residency<G> {
         }
     }
 
-    /// 按预算卸载已离开所有滞回范围且被调用方确认可释放的 Chunk。
+    /// 按预算卸载已离开所有滞回范围且持久变化已保存的 Chunk。
     ///
-    /// 持久化层接入后，`ready` 必须反映当前耐久水位。返回 false 时继续保留内存结果。
-    pub fn evict_ready(
+    /// # Errors
+    ///
+    /// 耐久前缀不属于本次世界运行时拒绝，不卸载任何数据。
+    pub fn evict_saved(
         &mut self,
         budget: usize,
-        mut ready: impl FnMut(ChunkKey) -> bool,
-    ) -> Vec<ChunkKey> {
+        saved: SavedWatermark,
+    ) -> Result<Vec<ChunkKey>, ResidencyError> {
+        if saved.point().run() != self.run_id() {
+            return Err(StateError::RunMismatch.into());
+        }
         let mut candidates: Vec<_> = self
             .slots
             .iter()
-            .filter(|(key, slot)| {
-                matches!(slot, Slot::Resident(_))
-                    && !self
-                        .interests
-                        .values()
-                        .any(|interest| interest.retention.contains(**key))
+            .filter_map(|(&key, slot)| {
+                let Slot::Resident(data) = slot else {
+                    return None;
+                };
+                (!self
+                    .interests
+                    .values()
+                    .any(|interest| interest.retention.contains(key)))
+                .then_some((key, data.changed_at()))
             })
-            .map(|(&key, _)| key)
             .collect();
-        candidates.sort_unstable_by_key(|key| (key.space().0, key.coords()));
+        candidates.sort_unstable_by_key(|(key, _)| (key.space().0, key.coords()));
         let mut evicted = Vec::new();
-        for key in candidates {
+        for (key, changed) in candidates {
             if evicted.len() == budget {
                 break;
             }
-            if ready(key) {
-                self.slots.remove(&key);
+            if saved.covers(changed)? {
                 evicted.push(key);
             }
+        }
+        for key in &evicted {
+            self.slots.remove(key);
         }
         if !evicted.is_empty() {
             for slot in self.slots.values_mut() {
@@ -338,12 +364,12 @@ impl<G: Generator + 'static> Residency<G> {
                 }
             }
         }
-        evicted
+        Ok(evicted)
     }
 
     /// 取得可跨任务持有的不可变驻留快照，未知或失败均不是空气。
     #[must_use]
-    pub fn snapshot(&self, key: ChunkKey) -> Lookup<ContentChunk> {
+    pub fn snapshot(&self, key: ChunkKey) -> Lookup<ChunkSnapshot> {
         match self.slots.get(&key) {
             Some(Slot::Resident(data)) => Lookup::Known(data.clone()),
             _ => Lookup::NotResident,
@@ -355,8 +381,8 @@ impl<G: Generator + 'static> Residency<G> {
     pub fn sample(&self, pos: WorldPos) -> Lookup<SampleRef<'_>> {
         match self.slots.get(&ChunkKey::containing(pos)) {
             Some(Slot::Resident(data)) => Lookup::Known(SampleRef {
-                sample: data.data().get(ChunkIndex::containing(pos)),
-                content: data.content(),
+                sample: data.data().data().get(ChunkIndex::containing(pos)),
+                source: data,
             }),
             _ => Lookup::NotResident,
         }
@@ -379,7 +405,7 @@ impl<G: Generator + 'static> Residency<G> {
                 Slot::Queued => stats.queued += 1,
                 Slot::Resident(data) => {
                     stats.resident += 1;
-                    stats.resident_bytes += data.data().memory_usage().total_bytes();
+                    stats.resident_bytes += data.data().data().memory_usage().total_bytes();
                 }
                 Slot::Failed => stats.failed += 1,
                 Slot::Blocked => stats.blocked += 1,
@@ -394,6 +420,7 @@ impl<G: Generator + 'static> Residency<G> {
 mod tests {
     use content::{PackSource, compile};
     use space::SpaceId;
+    use world_state::{ColumnVersion, CommitPoint, CommitSeq, RunEpoch, WorldId};
     use worldgen::{Scratch, TerrainBindings, TerrainGenerator, TerrainParameters};
 
     use super::*;
@@ -411,6 +438,10 @@ mod tests {
         )
         .unwrap();
         Residency::new(
+            WorldRun {
+                world: WorldId::new(uuid::Uuid::from_u128(1)),
+                epoch: RunEpoch::FIRST,
+            },
             Arc::new(generator),
             ResidencyLimits {
                 max_interest_work: NonZeroUsize::new(2).unwrap(),
@@ -430,6 +461,43 @@ mod tests {
         directory
             .set_interest(InterestId(1), bounds, bounds, 0)
             .unwrap();
+    }
+
+    #[test]
+    fn 归零的列标记不能使尚未保存的最近持久变化被卸载() {
+        let mut directory = directory();
+        request_two(&mut directory);
+        for job in directory.load_requests(2).unwrap() {
+            directory
+                .complete(job.run(&mut Scratch::default()))
+                .unwrap();
+        }
+        let key = ChunkKey::new(SpaceId(1), [0, 32, 0]).unwrap();
+        let Lookup::Known(baseline) = directory.snapshot(key) else {
+            panic!("已驻留基线");
+        };
+        let changed = CommitPoint::new(directory.run_id(), CommitSeq::new(5));
+        let restored = ChunkSnapshot::new(
+            key,
+            baseline.generation(),
+            baseline.data().clone(),
+            [ColumnVersion::BASELINE; 3],
+            changed,
+        )
+        .unwrap();
+        directory.slots.insert(key, Slot::Resident(restored));
+        directory.remove_interest(InterestId(1));
+        let saved =
+            SavedWatermark::from_confirmed(CommitPoint::new(directory.run_id(), CommitSeq::new(4)));
+        let evicted = directory.evict_saved(2, saved).unwrap();
+        assert_eq!(evicted, [ChunkKey::new(SpaceId(1), [1, 32, 0]).unwrap()]);
+        assert!(matches!(directory.snapshot(key), Lookup::Known(_)));
+        assert_eq!(
+            directory
+                .evict_saved(2, saved.advance(changed).unwrap())
+                .unwrap(),
+            [key]
+        );
     }
 
     #[test]
