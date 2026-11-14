@@ -7,5 +7,5 @@ mod generator;
 mod noise;
 mod terrain;
 
-pub use generator::{DensityBounds, GenerationId, Generator};
+pub use generator::{DensityBounds, Generator};
 pub use terrain::{MissingContent, Scratch, TerrainBindings, TerrainGenerator, TerrainParameters};

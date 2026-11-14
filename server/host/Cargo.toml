@@ -15,6 +15,7 @@ world = { path = "../world" }
 worldgen = { path = "../worldgen" }
 
 [dev-dependencies]
+world-state = { path = "../../crates/world-state" }
 blake3.workspace = true
 content = { path = "../../crates/content" }
 voxel = { path = "../../crates/voxel" }

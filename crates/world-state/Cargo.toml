@@ -1,0 +1,18 @@
+[package]
+name = "world-state"
+description = "Verdantor 两端共享的世界来源、版本与不可变区域事实"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+blake3.workspace = true
+uuid.workspace = true
+content = { path = "../content" }
+space = { path = "../space" }
+voxel = { path = "../voxel" }
+
+[lints]
+workspace = true

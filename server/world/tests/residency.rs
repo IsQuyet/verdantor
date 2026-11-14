@@ -11,9 +11,9 @@ use world::{
     GenerationCompletion, GenerationJob, InstallOutcome, InterestId, Residency, ResidencyError,
     ResidencyLimits,
 };
+use world_state::GenerationId;
 use worldgen::{
-    DensityBounds, GenerationId, Generator, Scratch, TerrainBindings, TerrainGenerator,
-    TerrainParameters,
+    DensityBounds, Generator, Scratch, TerrainBindings, TerrainGenerator, TerrainParameters,
 };
 
 fn content() -> Arc<CompiledContent> {

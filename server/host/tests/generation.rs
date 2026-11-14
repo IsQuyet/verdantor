@@ -15,7 +15,8 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 use space::{ChunkKey, RegionId, SpaceId, VoxelBox, WorldPos};
 use voxel::{ChunkData, ChunkIndex, VoxelSample};
 use world::{GenerationJob, InstallOutcome, InterestId, Residency, ResidencyLimits};
-use worldgen::{DensityBounds, GenerationId, Generator};
+use world_state::GenerationId;
+use worldgen::{DensityBounds, Generator};
 
 #[derive(Debug, Default)]
 struct Gate {

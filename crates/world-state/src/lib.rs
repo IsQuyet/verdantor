@@ -1,0 +1,14 @@
+//! 两端共享的世界来源与区域事实，不包含 ECS、传输实现或文件 I/O。
+//!
+//! 运行身份、提交位置、列内容版本和耐久水位按各自语义表达。
+//! 本 crate 保存定义，服务端运行层持有唯一可变权威状态。
+
+mod error;
+mod identity;
+mod snapshot;
+mod version;
+
+pub use error::StateError;
+pub use identity::{GenerationId, RunEpoch, WorldId, WorldRun};
+pub use snapshot::ChunkSnapshot;
+pub use version::{ColumnVersion, CommitPoint, CommitSeq, SavedWatermark};

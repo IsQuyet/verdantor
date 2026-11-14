@@ -3,7 +3,8 @@ use std::sync::Arc;
 use content::{ContentChunk, ContentRuleError};
 use space::ChunkKey;
 use voxel::ChunkIndex;
-use worldgen::{GenerationId, Generator};
+use world_state::GenerationId;
+use worldgen::Generator;
 
 /// 从驻留所有者移交给任务池的一次生成请求，不含可变世界引用。
 ///

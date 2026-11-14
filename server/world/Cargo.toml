@@ -13,6 +13,7 @@ content = { path = "../../crates/content" }
 space = { path = "../../crates/space" }
 voxel = { path = "../../crates/voxel" }
 worldgen = { path = "../worldgen" }
+world-state = { path = "../../crates/world-state" }
 
 [dev-dependencies]
 proptest.workspace = true

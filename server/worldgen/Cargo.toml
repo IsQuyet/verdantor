@@ -19,6 +19,7 @@ blake3.workspace = true
 content = { path = "../../crates/content" }
 space = { path = "../../crates/space" }
 voxel = { path = "../../crates/voxel" }
+world-state = { path = "../../crates/world-state" }
 
 [dev-dependencies]
 divan.workspace = true

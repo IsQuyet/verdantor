@@ -754,6 +754,7 @@ dependencies = [
  "space",
  "voxel",
  "world",
+ "world-state",
  "worldgen",
 ]
 
@@ -1831,7 +1832,19 @@ dependencies = [
  "proptest",
  "space",
  "voxel",
+ "world-state",
  "worldgen",
+]
+
+[[package]]
+name = "world-state"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "content",
+ "space",
+ "uuid",
+ "voxel",
 ]
 
 [[package]]
@@ -1844,6 +1857,7 @@ dependencies = [
  "proptest",
  "space",
  "voxel",
+ "world-state",
 ]
 
 [[package]]

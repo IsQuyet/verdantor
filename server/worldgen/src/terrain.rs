@@ -6,7 +6,9 @@ use content::{
 use space::{ChunkKey, RegionId, SpaceId, WorldPos};
 use voxel::{ChunkData, ChunkIndex, LiquidId, NaturalSample, VoxelSample};
 
-use crate::{DensityBounds, GenerationId, Generator, noise};
+use world_state::GenerationId;
+
+use crate::{DensityBounds, Generator, noise};
 
 const GENERATOR_VERSION: u32 = 1;
 const HEIGHT_DOMAIN: u64 = 0x4845_4947_4854;

@@ -4,6 +4,7 @@ members = [
     "crates/space",
     "crates/voxel",
     "crates/content",
+    "crates/world-state",
     "server/worldgen",
     "server/world",
     "server/host",
@@ -21,6 +22,7 @@ publish = false
 bevy_ecs = { version = "0.20.1", default-features = false, features = ["std"] }
 crossbeam-channel = "0.5"
 rayon = "1.12"
+uuid = { version = "1.29.2", default-features = false, features = ["std"] }
 blake3 = "1.8.7"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
