@@ -17,5 +17,9 @@ space = { path = "../space" }
 divan.workspace = true
 proptest.workspace = true
 
+[[bench]]
+name = "encoding"
+harness = false
+
 [lints]
 workspace = true
