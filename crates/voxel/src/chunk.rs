@@ -1,0 +1,504 @@
+use std::{mem::size_of, sync::Arc};
+
+use crate::{
+    BRICK_VOLUME, BlockId, BrickIndex, BrickPosition, BrickView, ChunkIndex, LiquidId,
+    NaturalBrick, NaturalSample, PaletteBrick, SampleRules, VoxelSample, column::Column,
+};
+
+/// 三列的身份，用于选择内容版本依赖与编辑结果，不混用编号类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnKind {
+    /// 自然材料与密度列。
+    Natural,
+    /// 方块列。
+    Block,
+    /// 液体列。
+    Liquid,
+}
+
+impl ColumnKind {
+    /// 按自然、方块、液体顺序排列的数组下标。
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Natural => 0,
+            Self::Block => 1,
+            Self::Liquid => 2,
+        }
+    }
+}
+
+/// 单列的内容汇总，不包含自然场的几何空域判断。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnSummary {
+    /// 至少有一个非零编号的 Brick 位置位。
+    pub occupied_bricks: u64,
+    /// 非零编号的格子总数。
+    pub occupied_voxels: u32,
+}
+
+/// Chunk 的三列内容汇总，顺序为自然、方块、液体。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkSummary(pub [ColumnSummary; 3]);
+
+/// 单个快照可达的内存统计，不跨快照去重。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryUsage {
+    /// 句柄自身占用的字节数。
+    pub inline_bytes: usize,
+    /// 可达对象、容器容量与 Arc 计数器的字节数。
+    ///
+    /// 共享对象在本快照内只计一次，不含分配器元数据与对齐取整。
+    pub heap_bytes: usize,
+}
+
+impl MemoryUsage {
+    /// 句柄与可达堆数据的总字节数。
+    #[must_use]
+    pub const fn total_bytes(self) -> usize {
+        self.inline_bytes + self.heap_bytes
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Chunk {
+    natural: Column<NaturalBrick>,
+    block: Column<PaletteBrick<BlockId>>,
+    liquid: Column<PaletteBrick<LiquidId>>,
+}
+
+impl Chunk {
+    fn uniform(value: VoxelSample) -> Self {
+        Self {
+            natural: Column::uniform(value.natural),
+            block: Column::uniform(value.block),
+            liquid: Column::uniform(value.liquid),
+        }
+    }
+    fn uniform_value(&self) -> Option<VoxelSample> {
+        Some(VoxelSample {
+            natural: self.natural.uniform_value()?,
+            block: self.block.uniform_value()?,
+            liquid: self.liquid.uniform_value()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Payload {
+    Uniform(VoxelSample),
+    Mixed(Arc<Chunk>),
+}
+
+/// 不可变三列 Chunk 载荷，发布版本与内容解释身份由上层记录绑定。
+///
+/// 克隆仅共享载荷。编辑器以旧快照为基础按列与 Brick 写时复制，
+/// 不变列保留相同存储身份，旧快照的读取结果不受影响。
+#[derive(Debug, Clone)]
+pub struct ChunkData {
+    payload: Payload,
+}
+
+impl ChunkData {
+    /// 构造三列都均匀的 Chunk，不分配堆内存。
+    #[must_use]
+    pub const fn uniform(value: VoxelSample) -> Self {
+        Self {
+            payload: Payload::Uniform(value),
+        }
+    }
+
+    /// 由完整单格函数构建 Chunk，按 Brick 编码，最后折叠均匀列。
+    #[must_use]
+    pub fn from_fn(mut sample: impl FnMut(ChunkIndex) -> VoxelSample) -> Self {
+        let mut chunk = Chunk::uniform(VoxelSample::AIR);
+        for position in BrickPosition::all() {
+            let mut samples = [VoxelSample::AIR; BRICK_VOLUME];
+            for (value, index) in samples.iter_mut().zip(BrickIndex::all()) {
+                *value = sample(ChunkIndex::from_brick(position, index));
+            }
+            chunk.natural.replace(
+                position,
+                NaturalBrick::from_array(&samples.map(|s| s.natural)),
+            );
+            chunk.block.replace(
+                position,
+                PaletteBrick::from_array(&samples.map(|s| s.block)),
+            );
+            chunk.liquid.replace(
+                position,
+                PaletteBrick::from_array(&samples.map(|s| s.liquid)),
+            );
+        }
+        chunk.natural.compact(u64::MAX);
+        chunk.block.compact(u64::MAX);
+        chunk.liquid.compact(u64::MAX);
+        Self::from_chunk(chunk)
+    }
+
+    fn from_chunk(chunk: Chunk) -> Self {
+        if let Some(value) = chunk.uniform_value() {
+            Self::uniform(value)
+        } else {
+            Self {
+                payload: Payload::Mixed(Arc::new(chunk)),
+            }
+        }
+    }
+
+    /// 读取单格完整结果，不将缺失驻留数据伪装成空气。
+    ///
+    /// 本类型本身已是一份完整载荷。是否驻留由外层查询决定。
+    #[must_use]
+    pub fn get(&self, index: ChunkIndex) -> VoxelSample {
+        match &self.payload {
+            Payload::Uniform(value) => *value,
+            Payload::Mixed(chunk) => {
+                let (position, local) = index.split();
+                VoxelSample {
+                    natural: chunk.natural.get(position, local),
+                    block: chunk.block.get(position, local),
+                    liquid: chunk.liquid.get(position, local),
+                }
+            }
+        }
+    }
+
+    /// 借用自然列 Brick 或均匀采样。
+    #[must_use]
+    pub fn natural_brick(
+        &self,
+        position: BrickPosition,
+    ) -> BrickView<'_, NaturalSample, NaturalBrick> {
+        match &self.payload {
+            Payload::Uniform(value) => BrickView::Uniform(value.natural),
+            Payload::Mixed(chunk) => chunk.natural.view(position),
+        }
+    }
+
+    /// 借用方块列 Brick 或均匀编号。
+    #[must_use]
+    pub fn block_brick(
+        &self,
+        position: BrickPosition,
+    ) -> BrickView<'_, BlockId, PaletteBrick<BlockId>> {
+        match &self.payload {
+            Payload::Uniform(value) => BrickView::Uniform(value.block),
+            Payload::Mixed(chunk) => chunk.block.view(position),
+        }
+    }
+
+    /// 借用液体列 Brick 或均匀编号。
+    #[must_use]
+    pub fn liquid_brick(
+        &self,
+        position: BrickPosition,
+    ) -> BrickView<'_, LiquidId, PaletteBrick<LiquidId>> {
+        match &self.payload {
+            Payload::Uniform(value) => BrickView::Uniform(value.liquid),
+            Payload::Mixed(chunk) => chunk.liquid.view(position),
+        }
+    }
+
+    /// 开始私有编辑候选，不修改当前快照。
+    #[must_use]
+    pub fn edit(&self) -> ChunkEditor {
+        ChunkEditor {
+            data: self.clone(),
+            working: None,
+            changed: [0; 3],
+        }
+    }
+
+    /// 对调用方选中的 Brick 执行延迟整理，不处理安静期或世界调度。
+    #[must_use]
+    pub fn compacted(&self, bricks: [u64; 3]) -> Self {
+        let Payload::Mixed(chunk) = &self.payload else {
+            return self.clone();
+        };
+        let mut output = (**chunk).clone();
+        if bricks[0] != 0 {
+            output.natural.compact(bricks[0]);
+        }
+        if bricks[1] != 0 {
+            output.block.compact(bricks[1]);
+        }
+        if bricks[2] != 0 {
+            output.liquid.compact(bricks[2]);
+        }
+        Self::from_chunk(output)
+    }
+
+    /// 判断该列存储来源是否相同，相同则该列的值必然未变。
+    ///
+    /// 不同不代表内容一定不同，整理可以仅改变表示。不能将此结果当作持久版本号。
+    #[must_use]
+    pub fn shares_column(&self, other: &Self, column: ColumnKind) -> bool {
+        match (&self.payload, &other.payload) {
+            (Payload::Uniform(left), Payload::Uniform(right)) => match column {
+                ColumnKind::Natural => left.natural == right.natural,
+                ColumnKind::Block => left.block == right.block,
+                ColumnKind::Liquid => left.liquid == right.liquid,
+            },
+            (Payload::Mixed(left), Payload::Mixed(right)) => match column {
+                ColumnKind::Natural => left.natural.same_storage(&right.natural),
+                ColumnKind::Block => left.block.same_storage(&right.block),
+                ColumnKind::Liquid => left.liquid.same_storage(&right.liquid),
+            },
+            (Payload::Uniform(value), Payload::Mixed(chunk))
+            | (Payload::Mixed(chunk), Payload::Uniform(value)) => match column {
+                ColumnKind::Natural => chunk.natural.uniform_value() == Some(value.natural),
+                ColumnKind::Block => chunk.block.uniform_value() == Some(value.block),
+                ColumnKind::Liquid => chunk.liquid.uniform_value() == Some(value.liquid),
+            },
+        }
+    }
+
+    /// 重新计算三列内容汇总，不以材料位推断自然几何为空。
+    #[must_use]
+    pub fn summary(&self) -> ChunkSummary {
+        let summaries = match &self.payload {
+            Payload::Uniform(value) => [
+                value.natural.is_inside(),
+                value.block.0 != 0,
+                value.liquid.0 != 0,
+            ]
+            .map(|occupied| ColumnSummary {
+                occupied_bricks: if occupied { u64::MAX } else { 0 },
+                occupied_voxels: if occupied {
+                    1 << (3 * space::CHUNK_LEVEL)
+                } else {
+                    0
+                },
+            }),
+            Payload::Mixed(chunk) => [
+                chunk.natural.summary(),
+                chunk.block.summary(),
+                chunk.liquid.summary(),
+            ]
+            .map(|(occupied_bricks, occupied_voxels)| ColumnSummary {
+                occupied_bricks,
+                occupied_voxels,
+            }),
+        };
+        ChunkSummary(summaries)
+    }
+
+    /// 按关联内容快照检查编号与共存，不执行玩家放置语义。
+    ///
+    /// # Errors
+    ///
+    /// 任一单格不满足关联内容规则时返回其位置与诊断。
+    pub fn validate_content<R: SampleRules>(
+        &self,
+        rules: &R,
+    ) -> Result<(), (ChunkIndex, R::Error)> {
+        for index in ChunkIndex::all() {
+            rules
+                .validate(self.get(index))
+                .map_err(|error| (index, error))?;
+        }
+        Ok(())
+    }
+
+    /// 当前编码已经证明三列均匀时返回单格值。
+    #[must_use]
+    pub const fn uniform_value(&self) -> Option<VoxelSample> {
+        match self.payload {
+            Payload::Uniform(value) => Some(value),
+            Payload::Mixed(_) => None,
+        }
+    }
+
+    /// 统计单个快照可达的 Rust 数据内存，不累加旧快照。
+    #[must_use]
+    pub fn memory_usage(&self) -> MemoryUsage {
+        let heap_bytes = match &self.payload {
+            Payload::Uniform(_) => 0,
+            Payload::Mixed(chunk) => {
+                2 * size_of::<usize>()
+                    + size_of::<Chunk>()
+                    + chunk.natural.heap_bytes()
+                    + chunk.block.heap_bytes()
+                    + chunk.liquid.heap_bytes()
+            }
+        };
+        MemoryUsage {
+            inline_bytes: size_of::<Self>(),
+            heap_bytes,
+        }
+    }
+}
+
+/// 尚未发布的 Chunk 编辑候选，可随时丢弃，不包含世界事务版本。
+#[derive(Debug)]
+pub struct ChunkEditor {
+    data: ChunkData,
+    working: Option<Chunk>,
+    changed: [u64; 3],
+}
+
+impl ChunkEditor {
+    fn make_mixed(&mut self) -> &mut Chunk {
+        self.working
+            .get_or_insert_with(|| match &self.data.payload {
+                Payload::Uniform(value) => Chunk::uniform(*value),
+                Payload::Mixed(chunk) => (**chunk).clone(),
+            })
+    }
+
+    /// 读取候选的当前值。
+    #[must_use]
+    pub fn get(&self, index: ChunkIndex) -> VoxelSample {
+        if let Some(chunk) = &self.working {
+            let (position, local) = index.split();
+            VoxelSample {
+                natural: chunk.natural.get(position, local),
+                block: chunk.block.get(position, local),
+                liquid: chunk.liquid.get(position, local),
+            }
+        } else {
+            self.data.get(index)
+        }
+    }
+
+    /// 修改自然采样，材料与密度必须一起更新。
+    pub fn set_natural(&mut self, index: ChunkIndex, sample: NaturalSample) {
+        if self.get(index).natural == sample {
+            return;
+        }
+        let (position, local) = index.split();
+        self.make_mixed().natural.edit(position, &[(local, sample)]);
+        self.changed[0] |= 1 << position.linear();
+    }
+
+    /// 修改方块列，保持自然列与液体列原样。
+    pub fn set_block(&mut self, index: ChunkIndex, value: BlockId) {
+        if self.get(index).block == value {
+            return;
+        }
+        let (position, local) = index.split();
+        self.make_mixed().block.edit(position, &[(local, value)]);
+        self.changed[1] |= 1 << position.linear();
+    }
+
+    /// 修改液体列，保持自然列与方块列原样。
+    pub fn set_liquid(&mut self, index: ChunkIndex, value: LiquidId) {
+        if self.get(index).liquid == value {
+            return;
+        }
+        let (position, local) = index.split();
+        self.make_mixed().liquid.edit(position, &[(local, value)]);
+        self.changed[2] |= 1 << position.linear();
+    }
+
+    /// 同一 Brick 的自然编辑只解码和重编码一次密度。
+    pub fn edit_natural_brick(
+        &mut self,
+        position: BrickPosition,
+        edits: &[(BrickIndex, NaturalSample)],
+    ) {
+        if edits.iter().all(|&(local, sample)| {
+            self.get(ChunkIndex::from_brick(position, local)).natural == sample
+        }) {
+            return;
+        }
+        self.make_mixed().natural.edit(position, edits);
+        self.changed[0] |= 1 << position.linear();
+    }
+
+    /// 用完整可信采样替换一个自然 Brick，供批量生成与编辑使用。
+    pub fn replace_natural_brick(&mut self, position: BrickPosition, brick: NaturalBrick) {
+        if BrickIndex::all().all(|local| {
+            self.get(ChunkIndex::from_brick(position, local)).natural == brick.get(local)
+        }) {
+            return;
+        }
+        self.make_mixed().natural.replace(position, brick);
+        self.changed[0] |= 1 << position.linear();
+    }
+
+    /// 此候选实际写过的三列 Brick，不代表相对起始快照的净差异。
+    ///
+    /// 运行层可用它安排整理与精确差异复核，不能直接当作已发布变更。
+    #[must_use]
+    pub const fn changed_bricks(&self) -> [u64; 3] {
+        self.changed
+    }
+
+    /// 完成私有候选。内容校验与世界发布屏障由运行层负责。
+    #[must_use]
+    pub fn finish(self) -> ChunkData {
+        match self.working {
+            Some(chunk) => ChunkData::from_chunk(chunk),
+            None => self.data,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 单列写时复制保留其余列和所有旧快照() {
+        let original = ChunkData::from_fn(|index| VoxelSample {
+            block: BlockId(u16::from(index.linear() % 7 == 0)),
+            liquid: LiquidId(u16::from(index.linear() % 13 == 0)),
+            ..VoxelSample::AIR
+        });
+        let index = ChunkIndex::new(0).unwrap();
+        let mut edit = original.edit();
+        edit.set_natural(index, NaturalSample::new(crate::NaturalId(2), 96).unwrap());
+        assert_eq!(edit.changed_bricks(), [1, 0, 0]);
+        let edited = edit.finish();
+        assert!(!edited.shares_column(&original, ColumnKind::Natural));
+        assert!(edited.shares_column(&original, ColumnKind::Block));
+        assert!(edited.shares_column(&original, ColumnKind::Liquid));
+        for pos in ChunkIndex::all() {
+            assert_eq!(original.get(pos).natural, NaturalSample::AIR);
+            assert_eq!(original.get(pos).block, edited.get(pos).block);
+            assert_eq!(original.get(pos).liquid, edited.get(pos).liquid);
+        }
+        let (Payload::Mixed(before), Payload::Mixed(after)) = (&original.payload, &edited.payload)
+        else {
+            panic!("混合载荷");
+        };
+        assert!(before.block.same_storage(&after.block));
+        assert!(before.liquid.same_storage(&after.liquid));
+    }
+
+    #[test]
+    fn 整理能恢复均匀空气但不能删除外部详细密度() {
+        let air = ChunkData::uniform(VoxelSample::AIR);
+        assert_eq!(air.memory_usage().heap_bytes, 0);
+        let mut edit = air.edit();
+        let index = ChunkIndex::new(32767).unwrap();
+        edit.set_natural(index, NaturalSample::new(crate::NaturalId(0), 144).unwrap());
+        let detailed = edit.finish().compacted([u64::MAX; 3]);
+        assert_eq!(detailed.summary().0[0].occupied_voxels, 0);
+        assert_eq!(detailed.get(index).natural.density(), 144);
+        assert!(detailed.uniform_value().is_none());
+        let mut edit = detailed.edit();
+        edit.set_natural(index, NaturalSample::AIR);
+        let restored = edit.finish().compacted([u64::MAX; 3]);
+        assert_eq!(restored.uniform_value(), Some(VoxelSample::AIR));
+        assert_eq!(restored.memory_usage().heap_bytes, 0);
+    }
+
+    #[test]
+    fn 无变化编辑不分配并保留列身份() {
+        let data = ChunkData::uniform(VoxelSample::AIR);
+        let mut edit = data.edit();
+        let index = ChunkIndex::new(5).unwrap();
+        edit.set_block(index, BlockId(0));
+        edit.set_liquid(index, LiquidId(0));
+        edit.set_natural(index, NaturalSample::AIR);
+        assert_eq!(edit.changed_bricks(), [0; 3]);
+        let output = edit.finish();
+        assert_eq!(output.memory_usage().heap_bytes, 0);
+        for column in [ColumnKind::Natural, ColumnKind::Block, ColumnKind::Liquid] {
+            assert!(output.shares_column(&data, column));
+        }
+    }
+}
