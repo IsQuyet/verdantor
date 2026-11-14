@@ -198,7 +198,10 @@ impl Replica {
         id.subscription() == self.subscription && self.state != SyncState::NeedsResync
     }
 
-    fn invalidate(&mut self) {
+    /// 在本组被取消或连接断开时作废装配及候选，保留最后的完整确认视图。
+    ///
+    /// 迟到消息不能重新激活本生命周期，恢复须以新订阅调用 restart。
+    pub fn invalidate(&mut self) {
         self.pending.clear();
         self.prepared = Weak::new();
         self.state = SyncState::NeedsResync;

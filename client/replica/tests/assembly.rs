@@ -876,6 +876,39 @@ fn 取消和重订阅后不再持有未确认载荷() {
     assert_eq!(held.strong_count(), 0);
 }
 
+#[test]
+fn 连接断开时使候选和后续结果失效但保留旧确认() {
+    let now = Instant::now();
+    let mut replica = established(now);
+    let old = Arc::clone(replica.confirmed());
+    replica
+        .receive_control(
+            manifest(
+                subscription(1),
+                2,
+                BatchChange::Delta {
+                    base: at(0),
+                    target: at(1),
+                },
+                &[0],
+            ),
+            now,
+        )
+        .unwrap();
+    let result = packet(subscription(1), 2, 0, 1, 200);
+    replica.receive_chunk(result.clone(), now).unwrap();
+    let candidate = replica.prepare(now).unwrap().unwrap();
+    replica.invalidate();
+    assert_eq!(replica.state(), SyncState::NeedsResync);
+    assert_eq!(replica.adopt(candidate, now), Ok(AdoptOutcome::Stale));
+    assert_eq!(
+        replica.receive_chunk(result, now),
+        Ok(ReceiveOutcome::Stale)
+    );
+    assert!(Arc::ptr_eq(replica.confirmed(), &old));
+    assert_eq!(replica.stats().staged_bytes, 0);
+}
+
 proptest! {
     #[test]
     fn 随机跨批乱序与重复始终按完整清单前进(
