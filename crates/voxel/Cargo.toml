@@ -1,0 +1,21 @@
+[package]
+name = "voxel"
+description = "Verdantor 的三列体素、压缩 Brick 与不可变 Chunk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+space = { path = "../space" }
+
+[dev-dependencies]
+divan.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true
