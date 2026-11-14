@@ -11,6 +11,7 @@ use bevy_ecs::{
     prelude::{Resource, World},
     world::Mut,
 };
+use compute::panic_message;
 use crossbeam_channel::TryRecvError;
 use rayon::ThreadPool;
 use world::{Residency, ResidencyError};
@@ -19,7 +20,7 @@ use worldgen::Generator;
 
 use crate::{
     GenerationEvent, GenerationExecutor, ServerConfig, ServerExit, ServerExitReason, ServerFault,
-    SubmitError, generation::panic_message, session::Session,
+    SubmitError, session::Session,
 };
 
 #[derive(Resource)]

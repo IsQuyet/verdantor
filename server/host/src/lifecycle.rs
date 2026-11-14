@@ -9,13 +9,11 @@ use std::{
     time::Instant,
 };
 
+use compute::panic_message;
 use rayon::ThreadPool;
 use worldgen::Generator;
 
-use crate::{
-    ConnectionReport, ServerConfig, ServerConnection, ServerFault, StartError,
-    generation::panic_message,
-};
+use crate::{ConnectionReport, ServerConfig, ServerConnection, ServerFault, StartError};
 
 /// 整个世界运行的结束原因，连接故障分别记录，不冒充世界故障。
 #[derive(Debug)]
