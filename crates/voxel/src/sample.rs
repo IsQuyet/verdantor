@@ -82,6 +82,12 @@ impl NaturalSample {
         }
     }
 
+    pub(crate) fn from_encoded(material: NaturalId, density: u8) -> Self {
+        // 编码只接收合法采样，默认密度由同一材料恢复，不再引入未受检输入。
+        debug_assert_eq!(material.0 == 0, density >= Self::SURFACE);
+        Self { material, density }
+    }
+
     /// 根据材料恢复其默认饱和密度。
     #[must_use]
     pub const fn saturated(material: NaturalId) -> Self {
