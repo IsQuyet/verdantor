@@ -216,7 +216,7 @@ fn 计算故障保留原标签并让排队任务取消且拒绝后续接纳() {
     for _ in 0..2 {
         match receive(&executor) {
             TaskEvent::Failed { key, message } => {
-                assert_eq!(key, 10);
+                assert_eq!(key, Some(10));
                 assert!(message.contains("通用计算故障注入"));
                 failed = true;
             }
@@ -335,8 +335,11 @@ fn 关闭后私有缓冲的最后引用在捕获边界内释放() {
     let shutdown = executor.shutdown();
     drop(release);
     let events = shutdown.wait().unwrap();
+    assert!(events.iter().any(|event| matches!(event, TaskEvent::Failed { key: None, message } if message.contains("私有工作缓冲释放故障"))));
     assert!(
-        matches!(&events[0], TaskEvent::Failed { key: 7, message } if message.contains("私有工作缓冲释放故障"))
+        events
+            .iter()
+            .any(|event| matches!(event, TaskEvent::Completed { key: 7, .. }))
     );
     let next = ComputeExecutor::new(shared, count(1));
     next.try_submit(TaskInput::new(8, job(8))).unwrap();

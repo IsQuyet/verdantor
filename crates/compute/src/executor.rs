@@ -11,12 +11,33 @@ use std::{
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use rayon::ThreadPool;
 
-use crate::{ComputeTask, SubmitError, TaskEvent, TaskInput, panic_message};
+use crate::{ComputeTask, SubmitError, TaskEvent, TaskInput, buffer::ScratchValue, panic_message};
 
-struct State {
+pub(crate) struct State {
     accepted: AtomicUsize,
     failed: AtomicBool,
     stopping: AtomicBool,
+    cleanup: Mutex<Option<String>>,
+}
+impl State {
+    pub(crate) fn cleanup_failed(&self, message: String) {
+        self.failed.store(true, Ordering::Release);
+        // 这里只保存首个诊断，不从中毒的工作缓冲恢复运行。
+        let mut cleanup = self
+            .cleanup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cleanup.is_none() {
+            *cleanup = Some(message);
+        }
+    }
+
+    fn take_cleanup(&self) -> Option<String> {
+        self.cleanup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
 }
 struct StopOnDrop(Arc<State>);
 impl Drop for StopOnDrop {
@@ -48,7 +69,7 @@ pub struct ComputeExecutor<K, T: ComputeTask> {
     pool: Arc<ThreadPool>,
     capacity: NonZeroUsize,
     state: Arc<State>,
-    scratch: Arc<Mutex<Vec<T::Scratch>>>,
+    scratch: Arc<Mutex<Vec<ScratchValue<T::Scratch>>>>,
 }
 impl<K: Copy + Send + 'static, T: ComputeTask> ComputeExecutor<K, T> {
     /// 将一种私有工作接入共享池，来源与用途由调用方的领域入口校验。
@@ -59,7 +80,13 @@ impl<K: Copy + Send + 'static, T: ComputeTask> ComputeExecutor<K, T> {
             accepted: AtomicUsize::new(0),
             failed: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            cleanup: Mutex::new(None),
         });
+        let scratch = Arc::new(Mutex::new(
+            (0..capacity.get())
+                .map(|_| ScratchValue::new(T::Scratch::default(), Arc::clone(&state)))
+                .collect(),
+        ));
         Self {
             stop: StopOnDrop(Arc::clone(&state)),
             sender,
@@ -67,9 +94,7 @@ impl<K: Copy + Send + 'static, T: ComputeTask> ComputeExecutor<K, T> {
             pool,
             capacity,
             state,
-            scratch: Arc::new(Mutex::new(
-                (0..capacity.get()).map(|_| T::Scratch::default()).collect(),
-            )),
+            scratch,
         }
     }
 
@@ -98,36 +123,20 @@ impl<K: Copy + Send + 'static, T: ComputeTask> ComputeExecutor<K, T> {
         let sender = self.sender.clone();
         self.pool.spawn(move || {
             let TaskInput { key, task } = input;
-            let work_state = Arc::clone(&state);
-            // scratch 的最后引用也随 move 闭包在捕获边界内释放，关闭时不会漏掉私有缓冲析构。
-            let output = catch_unwind(AssertUnwindSafe(move || -> Result<_, &'static str> {
-                if work_state.failed.load(Ordering::Acquire)
-                    || work_state.stopping.load(Ordering::Acquire)
-                {
-                    return Ok(task.cancel());
-                }
-                let mut buffer = {
-                    let mut available = scratch.lock().map_err(|_| "工作缓冲池锁中毒")?;
-                    available.pop().ok_or("工作缓冲与接纳容量不一致")?
-                };
-                let result = task.execute(&mut buffer);
-                scratch.lock().map_err(|_| "工作缓冲归还失败")?.push(buffer);
-                Ok(result)
-            }));
-            let event = match output {
-                Ok(Ok(output)) => TaskEvent::Completed { key, output },
-                Ok(Err(message)) => TaskEvent::Failed {
-                    key,
-                    message: message.to_owned(),
-                },
-                Err(payload) => TaskEvent::Failed {
-                    key,
-                    message: panic_message(payload),
-                },
-            };
-            if matches!(event, TaskEvent::Failed { .. }) {
+            // 回调先在借用缓冲的内层边界结束展开；缓冲所有者和缓存 Arc 留在该边界外。
+            let output = catch_unwind(AssertUnwindSafe(|| run_task(task, &scratch, &state)));
+            let output = output.unwrap_or_else(|payload| Err(panic_message(payload)));
+            if output.is_err() {
                 state.failed.store(true, Ordering::Release);
             }
+            drop(scratch);
+            let event = match output {
+                Ok(output) => TaskEvent::Completed { key, output },
+                Err(message) => TaskEvent::Failed {
+                    key: Some(key),
+                    message,
+                },
+            };
             // 所有在途回报都持有 permit，队列有足够空间容纳全部已接纳结果。
             let _ = sender.send(Finished { event, permit });
         });
@@ -152,11 +161,16 @@ impl<K: Copy + Send + 'static, T: ComputeTask> ComputeExecutor<K, T> {
             sender,
             receiver,
             pool,
+            state,
             ..
         } = self;
         drop(stop);
         drop(sender);
-        ComputeShutdown { pool, receiver }
+        ComputeShutdown {
+            pool,
+            receiver,
+            state,
+        }
     }
 
     /// 已接纳但尚未消费回报的任务数。
@@ -180,11 +194,65 @@ impl<K: Copy + Send + 'static, T: ComputeTask> ComputeExecutor<K, T> {
     }
 }
 
+fn run_task<T: ComputeTask>(
+    task: T,
+    scratch: &Mutex<Vec<ScratchValue<T::Scratch>>>,
+    state: &State,
+) -> Result<T::Output, String> {
+    if state.failed.load(Ordering::Acquire) || state.stopping.load(Ordering::Acquire) {
+        return catch_unwind(AssertUnwindSafe(|| task.cancel())).map_err(panic_message);
+    }
+    let mut buffer = scratch
+        .lock()
+        .map_err(|_| "工作缓冲池锁中毒")?
+        .pop()
+        .ok_or("工作缓冲与接纳容量不一致")?;
+    let value = buffer.get_mut().ok_or("工作缓冲已释放")?;
+    // 这里只借用缓冲，execute 的展开结束前不会触发它的析构。
+    match catch_unwind(AssertUnwindSafe(|| task.execute(value))) {
+        Ok(output) => {
+            if let Err(buffer) = recycle(scratch, buffer) {
+                state.failed.store(true, Ordering::Release);
+                return Err(with_cleanup(
+                    "工作缓冲归还失败".to_owned(),
+                    buffer.discard(),
+                ));
+            }
+            Ok(output)
+        }
+        Err(payload) => {
+            state.failed.store(true, Ordering::Release);
+            Err(with_cleanup(panic_message(payload), buffer.discard()))
+        }
+    }
+}
+
+// 锁结果先在这里销毁，调用方才析构未归还的用户缓冲。
+fn recycle<S>(
+    pool: &Mutex<Vec<ScratchValue<S>>>,
+    buffer: ScratchValue<S>,
+) -> Result<(), ScratchValue<S>> {
+    if let Ok(mut available) = pool.lock() {
+        available.push(buffer);
+        Ok(())
+    } else {
+        Err(buffer)
+    }
+}
+
+fn with_cleanup(primary: String, cleanup: Option<String>) -> String {
+    match cleanup {
+        Some(message) => format!("{primary}，随后工作缓冲清理也失败：{message}"),
+        None => primary,
+    }
+}
+
 /// 已经停止接纳的计算域，凭证可从工作线程移交到池外等待。
 #[must_use = "需要有序退出时应在共享计算池外等待并处理全部回报"]
 pub struct ComputeShutdown<K, O> {
     pool: Arc<ThreadPool>,
     receiver: Receiver<Finished<K, O>>,
+    state: Arc<State>,
 }
 impl<K, O> fmt::Debug for ComputeShutdown<K, O> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -197,6 +265,8 @@ impl<K, O> fmt::Debug for ComputeShutdown<K, O> {
 impl<K, O> ComputeShutdown<K, O> {
     /// 等待所有工作发送端退出，逐个释放 permit 后交回未消费结果。
     ///
+    /// 缓存缓冲的清理若失败，最后附加一条没有任务键的故障诊断，不占任务回报队列。
+    ///
     /// # Errors
     ///
     /// 本共享池工作线程调用时退还原凭证，不等待自身所在池的排队工作。
@@ -204,13 +274,17 @@ impl<K, O> ComputeShutdown<K, O> {
         if self.pool.current_thread_index().is_some() {
             return Err(self);
         }
-        Ok(self
+        let mut events: Vec<_> = self
             .receiver
             .into_iter()
             .map(|Finished { event, permit }| {
                 drop(permit);
                 event
             })
-            .collect())
+            .collect();
+        if let Some(message) = self.state.take_cleanup() {
+            events.push(TaskEvent::Failed { key: None, message });
+        }
+        Ok(events)
     }
 }

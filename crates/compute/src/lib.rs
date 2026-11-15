@@ -6,6 +6,7 @@
 #[cfg(not(panic = "unwind"))]
 compile_error!("计算任务故障回报要求 panic = \"unwind\"");
 
+mod buffer;
 mod executor;
 mod fault;
 mod task;

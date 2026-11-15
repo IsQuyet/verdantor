@@ -16,18 +16,26 @@ use worldgen::Generator;
 pub struct GenerationFault {
     /// 发生故障的世界与启动世代。
     pub run: WorldRun,
-    /// 发生故障的任务区域。
-    pub key: ChunkKey,
+    /// 具体任务的区域，任务域缓存清理故障没有区域键。
+    pub key: Option<ChunkKey>,
     /// 后台异常或缓冲交接失败的原因。
     pub message: String,
 }
 impl fmt::Display for GenerationFault {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "世界运行 {:?} 中区域 {:?} 的后台生成失败：{}",
-            self.run, self.key, self.message
-        )
+        if let Some(key) = self.key {
+            write!(
+                formatter,
+                "世界运行 {:?} 中区域 {key:?} 的后台生成失败：{}",
+                self.run, self.message
+            )
+        } else {
+            write!(
+                formatter,
+                "世界运行 {:?} 的生成任务域清理失败：{}",
+                self.run, self.message
+            )
+        }
     }
 }
 impl std::error::Error for GenerationFault {}
@@ -140,12 +148,15 @@ where
     ///
     /// 当前无回报或计算域已排空退出。
     pub fn try_receive(&self) -> Result<GenerationEvent, TryRecvError> {
-        self.executor.try_receive().map(generation_event)
+        self.executor
+            .try_receive()
+            .map(|event| generation_event(self.run, event))
     }
 
     /// 请求停止并移交可在池外等待的凭证，不在析构中等待计算。
     pub fn shutdown(self) -> GenerationShutdown {
         GenerationShutdown {
+            run: self.run,
             inner: self.executor.shutdown(),
         }
     }
@@ -170,6 +181,7 @@ where
 #[derive(Debug)]
 #[must_use = "有序关闭需要在计算池外等待该凭证，并处理交回的结果"]
 pub struct GenerationShutdown {
+    run: WorldRun,
     inner: ComputeShutdown<GenerationKey, GenerationCompletion>,
 }
 impl GenerationShutdown {
@@ -180,19 +192,55 @@ impl GenerationShutdown {
     /// 在本共享池工作线程调用时归还原凭证，不等待自身。
     pub fn wait(self) -> Result<Vec<GenerationEvent>, Self> {
         match self.inner.wait() {
-            Ok(events) => Ok(events.into_iter().map(generation_event).collect()),
-            Err(inner) => Err(Self { inner }),
+            Ok(events) => Ok(events
+                .into_iter()
+                .map(|event| generation_event(self.run, event))
+                .collect()),
+            Err(inner) => Err(Self {
+                run: self.run,
+                inner,
+            }),
         }
     }
 }
 
-fn generation_event(event: TaskEvent<GenerationKey, GenerationCompletion>) -> GenerationEvent {
+fn generation_event(
+    run: WorldRun,
+    event: TaskEvent<GenerationKey, GenerationCompletion>,
+) -> GenerationEvent {
     match event {
         TaskEvent::Completed { output, .. } => GenerationEvent::Completed(output),
-        TaskEvent::Failed { key, message } => GenerationEvent::Failed(GenerationFault {
-            run: key.run,
-            key: key.key,
-            message,
-        }),
+        TaskEvent::Failed { key, message } => {
+            let (run, key) = key.map_or((run, None), |source| (source.run, Some(source.key)));
+            GenerationEvent::Failed(GenerationFault { run, key, message })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use world_state::{RunEpoch, WorldId};
+
+    use super::*;
+
+    #[test]
+    fn 没有任务区域的缓存故障仍保留原世界运行而不伪造区域() {
+        let run = WorldRun {
+            world: WorldId::new(uuid::Uuid::from_u128(23)),
+            epoch: RunEpoch::FIRST,
+        };
+        let event = generation_event(
+            run,
+            TaskEvent::Failed {
+                key: None,
+                message: "缓存清理故障".to_owned(),
+            },
+        );
+        let GenerationEvent::Failed(fault) = event else {
+            panic!("任务域故障");
+        };
+        assert_eq!(fault.run, run);
+        assert_eq!(fault.key, None);
+        assert!(fault.to_string().contains("任务域清理失败"));
     }
 }
