@@ -16,7 +16,7 @@ use render::{NaturalScene, SceneLimits, SceneStats};
 use replica::{ClientSession, install_client};
 
 use crate::{
-    config::{DISPLAY_CHUNKS, Options, ThreadBudget},
+    config::{DISPLAY_CHUNKS, Options, ThreadBudget, window_title},
     runtime::{ClientRuntime, ShutdownReport},
     startup::{Integrated, start},
 };
@@ -66,9 +66,9 @@ fn build_and_run(
     session: ClientSession,
     threads: ThreadBudget,
 ) -> Result<AppExit, Box<dyn Error>> {
-    let method = runtime
+    let mode = runtime
         .display()
-        .map(render::NaturalDisplay::method)
+        .map(render::NaturalDisplay::mode)
         .ok_or("显示任务域在图形装配前已关闭")?;
     let mut app = App::new();
     app.insert_resource(runtime);
@@ -79,7 +79,7 @@ fn build_and_run(
             })
             .set(WindowPlugin {
                 primary_window: Some(Window {
-                    title: format!("Verdantor — {method:?}"),
+                    title: window_title(mode),
                     resolution: (1280, 720).into(),
                     present_mode: PresentMode::AutoVsync,
                     ..default()
@@ -116,7 +116,7 @@ fn build_and_run(
     });
     app.add_systems(Startup, lighting);
     info!(
-        "工作线程预算：共享生成与网格 {}，Bevy {}，提取器 {method:?}。WASD/QE 移动，按住右键转向，Esc 退出",
+        "工作线程预算：共享生成与网格 {}，Bevy {}，显示模式 {mode:?}。WASD/QE 移动，按住右键转向，Esc 退出",
         threads.shared, threads.bevy
     );
     Ok(app.run())

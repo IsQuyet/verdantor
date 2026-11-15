@@ -9,14 +9,13 @@ use bevy_ecs::prelude::{Commands, Component, Entity, Resource};
 use bevy_mesh::{Mesh, Mesh3d};
 use bevy_pbr::{Material, MeshMaterial3d};
 use bevy_transform::components::Transform;
-use mesh::NaturalMethod;
 use space::{ChunkKey, Frame};
 use voxel::Lookup;
 use world_state::{ContextStatus, SourceManifest};
 
 use crate::{
-    DisplayRecord, DisplayTicket, NaturalDisplay, NaturalMeshAsset, chunk_translation,
-    prepare_natural_mesh,
+    DisplayRecord, DisplayTicket, NaturalDisplay, NaturalMeshAsset, NaturalView, chunk_translation,
+    prepare_display_mesh,
 };
 
 use super::{SceneBudget, SceneError, SceneLimits, SceneProgress, SceneStats};
@@ -32,7 +31,7 @@ struct Rendered {
 }
 struct Entry {
     ticket: DisplayTicket,
-    method: NaturalMethod,
+    mode: NaturalView,
     sources: SourceManifest,
     rendered: Option<Rendered>,
 }
@@ -118,8 +117,8 @@ impl<M: Material> NaturalScene<M> {
                 let Some(record) = self.candidate(display, budget.upload_bytes) else {
                     break;
                 };
-                let key = record.mesh().geometry().key();
-                let asset = prepare_natural_mesh(record.mesh().geometry())
+                let key = record.mesh().key();
+                let asset = prepare_display_mesh(record.mesh())
                     .map_err(|error| SceneError::Build { key, error })?;
                 let bytes = asset
                     .mesh()
@@ -178,7 +177,7 @@ impl<M: Material> NaturalScene<M> {
             .entries
             .iter()
             .filter_map(|(&key, entry)| {
-                (entry.method != display.method()
+                (entry.mode != display.mode()
                     || matches!(
                         display.source_status(key, &entry.sources),
                         None | Some(ContextStatus::Changed)
@@ -198,7 +197,7 @@ impl<M: Material> NaturalScene<M> {
         });
         if self.pending.as_ref().is_some_and(|pending| {
             let key = pending.asset.key();
-            pending.record.mesh().method() != display.method()
+            pending.record.mesh().mode() != display.mode()
                 || display.source_status(key, pending.record.mesh().sources())
                     != Some(ContextStatus::Compatible)
                 || self
@@ -343,7 +342,7 @@ impl<M: Material> NaturalScene<M> {
             key,
             Entry {
                 ticket: pending.record.ticket(),
-                method: pending.record.mesh().method(),
+                mode: pending.record.mesh().mode(),
                 sources: pending.record.mesh().sources().clone(),
                 rendered,
             },

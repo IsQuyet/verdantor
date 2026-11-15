@@ -43,7 +43,7 @@ impl ChunkNeighborhood {
         key: ChunkKey,
         mut lookup: impl FnMut(ChunkKey) -> Lookup<ChunkSnapshot>,
     ) -> Result<Self, MeshError> {
-        let root = read(key, &mut lookup)?;
+        let root = read_snapshot(key, &mut lookup)?;
         let mut natural_sources = SourceManifest::new(
             root.changed_at().run(),
             std::sync::Arc::clone(root.data().content()),
@@ -63,7 +63,7 @@ impl ChunkNeighborhood {
                         Err(SpaceError::RegionOutsideWorld) => continue,
                         Err(error) => return Err(MeshError::Space(error)),
                     };
-                    let snapshot = read(neighbor, &mut lookup)?;
+                    let snapshot = read_snapshot(neighbor, &mut lookup)?;
                     natural_sources
                         .record(&snapshot, ColumnKind::Natural)
                         .map_err(|error| MeshError::Source {
@@ -211,7 +211,7 @@ const fn slot([x, y, z]: [usize; 3]) -> usize {
     x + OFFSETS.len() * (y + OFFSETS.len() * z)
 }
 
-fn read(
+pub(crate) fn read_snapshot(
     key: ChunkKey,
     lookup: &mut impl FnMut(ChunkKey) -> Lookup<ChunkSnapshot>,
 ) -> Result<ChunkSnapshot, MeshError> {

@@ -9,6 +9,7 @@ mod error;
 mod mesh_asset;
 mod scene;
 mod task;
+mod view;
 
 pub use config::{DisplayBudget, DisplayLimits};
 pub use display::{
@@ -16,7 +17,10 @@ pub use display::{
     DisplayTarget, DisplayTicket, NaturalDisplay,
 };
 pub use error::DisplayError;
-pub use mesh_asset::{NaturalMeshAsset, chunk_translation, prepare_natural_mesh};
+pub use mesh_asset::{
+    NaturalMeshAsset, chunk_translation, prepare_display_mesh, prepare_natural_mesh,
+};
 pub use scene::{
     NaturalChunk, NaturalScene, SceneBudget, SceneError, SceneLimits, SceneProgress, SceneStats,
 };
+pub use view::{DisplayMesh, NaturalView};

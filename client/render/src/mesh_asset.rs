@@ -4,6 +4,8 @@ use bevy_mesh::{Indices, Mesh, PrimitiveTopology};
 use mesh::{MeshError, SurfaceGeometry};
 use space::{CELL_EDGE_METERS, ChunkKey, Frame, SpaceError};
 
+use crate::DisplayMesh;
+
 /// 可交给 Bevy 资源系统的自然形状，位置相对 Chunk 原点，单位为米。
 ///
 /// 梯度奇点按实际三角形拆点并使用面法线。源顶点映射保留材料输入的对应关系，
@@ -26,7 +28,7 @@ impl NaturalMeshAsset {
         &self.mesh
     }
 
-    /// 每个输出顶点对应的原自然顶点，拆点后仍可取得原八角材料输入。
+    /// 每个输出顶点对应的源载荷顶点，可索引曲面的八角输入或格盒的实际材料。
     #[must_use]
     pub fn source_vertices(&self) -> &[u32] {
         &self.source_vertices
@@ -83,18 +85,34 @@ pub fn prepare_natural_mesh(geometry: &SurfaceGeometry) -> Result<NaturalMeshAss
             indices.push(output_index);
         }
     }
-    let mesh = Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::RENDER_WORLD,
-    )
-    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, output.positions)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, output.normals)
-    .with_inserted_indices(Indices::U32(indices));
-    Ok(NaturalMeshAsset {
-        key: geometry.key(),
-        mesh,
-        source_vertices: output.sources.into_boxed_slice(),
-    })
+    Ok(output.finish(geometry.key(), indices))
+}
+
+/// 将真实自然显示载荷适配为同一种标准网格，不改变各表示的材料输入语义。
+///
+/// 曲面保留梯度奇点的拆点规则，格盒直接使用整数角点及所属面的轴向法线。
+///
+/// # Errors
+///
+/// 输出顶点不能由 u32 索引表达时返回错误。
+pub fn prepare_display_mesh(mesh: &DisplayMesh) -> Result<NaturalMeshAsset, MeshError> {
+    match mesh {
+        DisplayMesh::Surface(mesh) => prepare_natural_mesh(mesh.geometry()),
+        DisplayMesh::RawCubes(mesh) => {
+            let geometry = mesh.geometry();
+            let mut output = Vertices::default();
+            for (source, vertex) in geometry.vertices().iter().enumerate() {
+                let position =
+                    DVec3::from_array(vertex.position().map(f64::from)) * CELL_EDGE_METERS;
+                output.push(
+                    position.as_vec3(),
+                    DVec3::from_array(vertex.normal()).as_vec3(),
+                    u32::try_from(source).map_err(|_| MeshError::VertexLimit)?,
+                )?;
+            }
+            Ok(output.finish(geometry.key(), geometry.indices().to_vec()))
+        }
+    }
 }
 
 /// 按当前相机参考系放置一个 Chunk，先做精确整数差，再换算为局部米坐标。
@@ -116,6 +134,21 @@ struct Vertices {
     sources: Vec<u32>,
 }
 impl Vertices {
+    fn finish(self, key: ChunkKey, indices: Vec<u32>) -> NaturalMeshAsset {
+        let mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::RENDER_WORLD,
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals)
+        .with_inserted_indices(Indices::U32(indices));
+        NaturalMeshAsset {
+            key,
+            mesh,
+            source_vertices: self.sources.into_boxed_slice(),
+        }
+    }
+
     fn push(&mut self, position: Vec3, normal: Vec3, source: u32) -> Result<u32, MeshError> {
         let index = u32::try_from(self.positions.len()).map_err(|_| MeshError::VertexLimit)?;
         self.positions.push(position.to_array());

@@ -56,6 +56,19 @@ pub struct LocalBounds {
     max: [f64; 3],
 }
 impl LocalBounds {
+    pub(crate) fn from_positions(positions: impl IntoIterator<Item = [f64; 3]>) -> Option<Self> {
+        let mut positions = positions.into_iter();
+        let mut min = positions.next()?;
+        let mut max = min;
+        for position in positions {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(position[axis]);
+                max[axis] = max[axis].max(position[axis]);
+            }
+        }
+        Some(Self { min, max })
+    }
+
     /// 每轴最小位置。
     #[must_use]
     pub const fn min(self) -> [f64; 3] {
@@ -199,18 +212,7 @@ impl MeshBuilder {
             self.vertices.clear();
             self.material_inputs.clear();
         }
-        let bounds = self.vertices.first().map(|first| {
-            let mut min = first.position();
-            let mut max = min;
-            for vertex in &self.vertices {
-                let position = vertex.position();
-                for axis in 0..3 {
-                    min[axis] = min[axis].min(position[axis]);
-                    max[axis] = max[axis].max(position[axis]);
-                }
-            }
-            LocalBounds { min, max }
-        });
+        let bounds = LocalBounds::from_positions(self.vertices.iter().map(NaturalVertex::position));
         NaturalMesh {
             method,
             geometry: Arc::new(SurfaceGeometry {

@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsString,
     num::NonZeroUsize,
     path::PathBuf,
     sync::{Arc, mpsc},
@@ -6,18 +7,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bevy::prelude::*;
+use bevy::{prelude::*, window::PrimaryWindow};
 use host::{ServerExitReason, ServerHandle};
 use mesh::NaturalMethod;
 use rayon::ThreadPoolBuilder;
-use render::{DisplayLimits, NaturalChunk, NaturalDisplay, NaturalScene, SceneLimits};
+use render::{
+    DisplayLimits, DisplayMesh, NaturalChunk, NaturalDisplay, NaturalScene, NaturalView,
+    SceneLimits, prepare_display_mesh,
+};
 use replica::{ClientSession, GroupId, install_client};
 use space::{ChunkKey, Frame, SpaceId};
 use world_state::{RunEpoch, WorldId, WorldRun};
 
 use crate::{
     camera::{CameraFrame, FlyCamera},
-    config::Options,
+    config::{Options, window_title},
     runtime::{ClientRuntime, ShutdownReport},
     startup::{Integrated, start},
 };
@@ -66,11 +70,11 @@ fn 应用展开后仍能取回关闭凭证而不在资源析构里等待() {
     assert!(report.shutdown.wait().unwrap().fault.is_none());
 }
 
-fn headless() -> (App, ServerHandle, mpsc::Receiver<ShutdownReport>) {
+fn headless(mesher: NaturalView) -> (App, ServerHandle, mpsc::Receiver<ShutdownReport>) {
     let options = Options {
         packs: vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../content/verdantor.base")],
         smoke_frames: None,
-        mesher: mesh::NaturalMethod::default(),
+        mesher,
     };
     let Integrated {
         session,
@@ -100,6 +104,13 @@ fn headless() -> (App, ServerHandle, mpsc::Receiver<ShutdownReport>) {
         ChunkKey::new(SpaceId(1), [0; 3]).unwrap(),
     )));
     app.world_mut().spawn((FlyCamera, Transform::default()));
+    app.world_mut().spawn((
+        Window {
+            title: window_title(mesher),
+            ..default()
+        },
+        PrimaryWindow,
+    ));
     install_client(&mut app, session).unwrap();
     crate::runtime::install(&mut app);
     (app, host, completed)
@@ -129,7 +140,7 @@ fn await_position(app: &mut App, serial: u64, minimum_x: i64) {
     }
 }
 
-fn await_method(app: &mut App, method: NaturalMethod) {
+fn await_mode(app: &mut App, mode: NaturalView) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         app.update();
@@ -143,30 +154,66 @@ fn await_method(app: &mut App, method: NaturalMethod) {
             .visible_meshes
             > 0
             && query.iter(world).all(|(chunk, handle)| {
-                let voxel::Lookup::Known(record) = display.displayed(chunk.0) else {
-                    return false;
-                };
-                if record.mesh().method() != method {
-                    return false;
-                }
-                let expected = render::prepare_natural_mesh(record.mesh().geometry()).unwrap();
-                assets.get(&handle.0).is_some_and(|actual| {
-                    actual.attribute(Mesh::ATTRIBUTE_POSITION)
-                        == expected.mesh().attribute(Mesh::ATTRIBUTE_POSITION)
-                })
+                matches!(
+                    display.displayed(chunk.0),
+                    voxel::Lookup::Known(record)
+                        if record.mesh().mode() == mode && assets.get(&handle.0).is_some()
+                )
             });
         if ready {
+            for (chunk, handle) in query.iter(world) {
+                let voxel::Lookup::Known(record) = display.displayed(chunk.0) else {
+                    panic!("场景实体没有对应的显示载荷");
+                };
+                let payload = record.mesh();
+                match (mode, payload.as_ref()) {
+                    (NaturalView::Surface(method), DisplayMesh::Surface(surface)) => {
+                        assert_eq!(surface.method(), method);
+                        assert!(payload.surface().is_some());
+                        assert!(payload.raw_cubes().is_none());
+                    }
+                    (NaturalView::RawCubes, DisplayMesh::RawCubes(raw)) => {
+                        assert!(payload.surface().is_none());
+                        assert!(payload.raw_cubes().is_some());
+                        assert_eq!(raw.geometry().vertices().len(), raw.materials().len());
+                    }
+                    _ => panic!("显示模式与真实载荷不符：{mode:?}，{payload:?}"),
+                }
+                let expected = prepare_display_mesh(payload).unwrap();
+                let actual = assets.get(&handle.0).unwrap();
+                assert_eq!(expected.key(), chunk.0);
+                assert_eq!(
+                    actual.primitive_topology(),
+                    expected.mesh().primitive_topology()
+                );
+                for attribute in [Mesh::ATTRIBUTE_POSITION, Mesh::ATTRIBUTE_NORMAL] {
+                    assert_eq!(
+                        actual.attribute(attribute.id),
+                        expected.mesh().attribute(attribute.id),
+                        "{mode:?} 的 {attribute:?} 与真实载荷不符"
+                    );
+                }
+                assert_eq!(
+                    actual.get_index_buffer_bytes(),
+                    expected.mesh().get_index_buffer_bytes(),
+                    "{mode:?} 的索引与真实载荷不符"
+                );
+            }
             break;
         }
-        assert!(Instant::now() < deadline, "正式系统未完成提取方式切换");
+        assert!(Instant::now() < deadline, "正式系统未完成显示模式切换");
         thread::sleep(Duration::from_millis(1));
     }
 }
 
 #[test]
-fn 正式系统按热键切换同一确认世界且立即撤下旧方式实体() {
-    let (mut app, host, completed) = headless();
+fn 正式系统按热键互切三种真实载荷且不替换确认世界() {
+    let options = Options::parse(["--mesher", "cubes"].map(OsString::from))
+        .unwrap()
+        .unwrap();
+    let (mut app, host, completed) = headless(options.mesher);
     await_position(&mut app, 1, 0);
+    await_mode(&mut app, NaturalView::RawCubes);
     let confirmed = Arc::clone(
         app.world()
             .resource::<ClientSession>()
@@ -174,9 +221,26 @@ fn 正式系统按热键切换同一确认世界且立即撤下旧方式实体()
             .unwrap()
             .confirmed(),
     );
-    for (key, method) in [
-        (KeyCode::Digit2, NaturalMethod::MarchingCubes),
-        (KeyCode::Digit1, NaturalMethod::SurfaceNets),
+    // 从 cubes 启动，覆盖三种模式之间全部六个有向切换。
+    for (key, mode) in [
+        (
+            KeyCode::Digit1,
+            NaturalView::Surface(NaturalMethod::SurfaceNets),
+        ),
+        (
+            KeyCode::Digit2,
+            NaturalView::Surface(NaturalMethod::MarchingCubes),
+        ),
+        (KeyCode::Digit3, NaturalView::RawCubes),
+        (
+            KeyCode::Digit2,
+            NaturalView::Surface(NaturalMethod::MarchingCubes),
+        ),
+        (
+            KeyCode::Digit1,
+            NaturalView::Surface(NaturalMethod::SurfaceNets),
+        ),
+        (KeyCode::Digit3, NaturalView::RawCubes),
     ] {
         let mut query = app
             .world_mut()
@@ -186,23 +250,32 @@ fn 正式系统按热键切换同一确认世界且立即撤下旧方式实体()
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(key);
         app.update();
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .clear();
+        {
+            let mut input = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            input.release(key);
+            input.clear();
+        }
         assert_eq!(
             app.world()
                 .resource::<ClientRuntime>()
                 .display()
                 .unwrap()
-                .method(),
-            method
+                .mode(),
+            mode
+        );
+        let mut windows = app
+            .world_mut()
+            .query_filtered::<&Window, With<PrimaryWindow>>();
+        assert_eq!(
+            windows.single(app.world()).unwrap().title,
+            window_title(mode)
         );
         assert!(
             old_entities
                 .into_iter()
                 .all(|entity| app.world().get_entity(entity).is_err())
         );
-        await_method(&mut app, method);
+        await_mode(&mut app, mode);
         let current = app
             .world()
             .resource::<ClientSession>()
@@ -224,7 +297,7 @@ fn 正式系统按热键切换同一确认世界且立即撤下旧方式实体()
 
 #[test]
 fn 正式客户端系统通过确认数据随相机移动供给和替换场景() {
-    let (mut app, host, completed) = headless();
+    let (mut app, host, completed) = headless(NaturalView::default());
     await_position(&mut app, 1, 0);
     let first = app
         .world()

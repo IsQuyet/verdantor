@@ -7,7 +7,7 @@ use std::{
 use bevy_ecs::prelude::Resource;
 use compute::{ComputeExecutor, ComputeShutdown, SubmitError, TaskEvent, TaskInput};
 use crossbeam_channel::TryRecvError;
-use mesh::{ChunkNeighborhood, MeshError, NaturalMesh, NaturalMethod};
+use mesh::MeshError;
 use rayon::ThreadPool;
 use replica::ConfirmedView;
 use space::ChunkKey;
@@ -15,7 +15,7 @@ use voxel::Lookup;
 use world_state::{ContextStatus, SourceManifest, WorldRun};
 
 use crate::{
-    DisplayBudget, DisplayError, DisplayLimits,
+    DisplayBudget, DisplayError, DisplayLimits, DisplayMesh, NaturalView,
     task::{MeshCompletion, MeshTask, TaskKey},
 };
 
@@ -43,7 +43,7 @@ pub struct DisplayTarget {
 #[derive(Debug, Clone)]
 pub struct DisplayRecord {
     ticket: DisplayTicket,
-    mesh: Arc<NaturalMesh>,
+    mesh: Arc<DisplayMesh>,
 }
 impl DisplayRecord {
     /// 该区域本次显示的取快照票号。
@@ -53,7 +53,7 @@ impl DisplayRecord {
     }
     /// 绑定原内容解释的不可变网格，换相机锚点不重建。
     #[must_use]
-    pub const fn mesh(&self) -> &Arc<NaturalMesh> {
+    pub const fn mesh(&self) -> &Arc<DisplayMesh> {
         &self.mesh
     }
 }
@@ -138,7 +138,7 @@ struct Entry {
 }
 struct InFlight {
     key: ChunkKey,
-    method: NaturalMethod,
+    mode: NaturalView,
     input_bytes: usize,
 }
 
@@ -150,7 +150,7 @@ struct InFlight {
 pub struct NaturalDisplay {
     identity: Arc<()>,
     run: WorldRun,
-    method: NaturalMethod,
+    mode: NaturalView,
     limits: DisplayLimits,
     center: Option<ChunkKey>,
     next_ticket: Option<NonZeroU64>,
@@ -166,7 +166,7 @@ impl NaturalDisplay {
         Self {
             identity: Arc::new(()),
             run,
-            method: NaturalMethod::default(),
+            mode: NaturalView::default(),
             limits,
             center: None,
             next_ticket: Some(NonZeroU64::MIN),
@@ -177,13 +177,13 @@ impl NaturalDisplay {
         }
     }
 
-    /// 当前显示用途采用的自然曲面提取方式。
+    /// 当前自然列显示采用的真实表示。
     #[must_use]
-    pub const fn method(&self) -> NaturalMethod {
-        self.method
+    pub const fn mode(&self) -> NaturalView {
+        self.mode
     }
 
-    /// 切换提取方式，保留确认输入并撤下旧方式的 CPU 结果。
+    /// 切换显示表示，保留确认输入并撤下旧表示的 CPU 结果。
     ///
     /// 旧在途任务仍占物理容量和输入预算，回报消费后才释放，不会作为新方式的结果采用。
     /// 相同方式不改变票号、工作状态或已安装结果。
@@ -191,12 +191,12 @@ impl NaturalDisplay {
     /// # Errors
     ///
     /// 任务域已经失败时保留原方式并返回故障。
-    pub fn set_method(&mut self, method: NaturalMethod) -> Result<(), DisplayError> {
+    pub fn set_mode(&mut self, mode: NaturalView) -> Result<(), DisplayError> {
         if let Some(fault) = &self.fault {
             return Err(fault.clone());
         }
-        if self.method != method {
-            self.method = method;
+        if self.mode != mode {
+            self.mode = mode;
             for entry in self.entries.values_mut() {
                 entry.displayed = None;
                 entry.work = WorkState::Idle;
@@ -370,10 +370,10 @@ impl NaturalDisplay {
                 progress.stale += 1;
                 continue;
             };
-            if physical.key != tag.key || physical.method != tag.method {
+            if physical.key != tag.key || physical.mode != tag.mode {
                 return Err(DisplayError::ResultSource { key: tag.key });
             }
-            if tag.method != self.method {
+            if tag.mode != self.mode {
                 progress.stale += 1;
                 continue;
             }
@@ -393,9 +393,9 @@ impl NaturalDisplay {
                 key: tag.key,
                 error,
             })?;
-            if mesh.geometry().key() != tag.key
+            if mesh.key() != tag.key
                 || mesh.sources().run_id() != self.run
-                || mesh.method() != tag.method
+                || mesh.mode() != tag.mode
             {
                 return Err(DisplayError::ResultSource { key: tag.key });
             }
@@ -416,7 +416,7 @@ impl NaturalDisplay {
         Ok(())
     }
 
-    fn install(&mut self, tag: TaskKey, mesh: NaturalMesh, progress: &mut DisplayProgress) {
+    fn install(&mut self, tag: TaskKey, mesh: DisplayMesh, progress: &mut DisplayProgress) {
         let usage = self.output_usage();
         let Some(entry) = self.entries.get_mut(&tag.key) else {
             return;
@@ -471,26 +471,22 @@ impl NaturalDisplay {
             let Some(entry) = self.entries.get_mut(&key) else {
                 continue;
             };
-            let input = match ChunkNeighborhood::gather(key, |key| match entry.view.snapshot(key) {
-                Lookup::Known(snapshot) => Lookup::Known(snapshot.clone()),
-                Lookup::NotResident => Lookup::NotResident,
-            }) {
-                Ok(input) => input,
-                Err(MeshError::MissingChunk { key }) => {
-                    entry.work = WorkState::Waiting {
-                        view: Arc::downgrade(&entry.view),
-                        key,
-                    };
-                    continue;
-                }
-                Err(error) => return Err(DisplayError::Build { key, error }),
-            };
-            let charge = input
-                .payload_bytes()
-                .and_then(|bytes| bytes.checked_add(size_of::<ChunkNeighborhood>()))
-                .and_then(|bytes| {
-                    bytes.checked_add(input.natural_sources().memory_usage().heap_bytes)
-                });
+            let input =
+                match MeshTask::gather(key, self.mode, |key| match entry.view.snapshot(key) {
+                    Lookup::Known(snapshot) => Lookup::Known(snapshot.clone()),
+                    Lookup::NotResident => Lookup::NotResident,
+                }) {
+                    Ok(input) => input,
+                    Err(MeshError::MissingChunk { key }) => {
+                        entry.work = WorkState::Waiting {
+                            view: Arc::downgrade(&entry.view),
+                            key,
+                        };
+                        continue;
+                    }
+                    Err(error) => return Err(DisplayError::Build { key, error }),
+                };
+            let charge = input.input_bytes();
             let Some(bytes) = charge.filter(|&bytes| bytes <= self.limits.max_input_bytes.get())
             else {
                 entry.work = WorkState::BlockedInput {
@@ -508,7 +504,7 @@ impl NaturalDisplay {
                 .map(|record| record.mesh.memory_usage().total_bytes());
             if let Some(issue) = output_issue(self.limits, usage, old, None) {
                 entry.work = WorkState::BlockedMesh {
-                    sources: Arc::new(input.natural_sources().clone()),
+                    sources: Arc::new(input.sources().clone()),
                     required: None,
                     issue,
                 };
@@ -520,22 +516,15 @@ impl NaturalDisplay {
             let serial = self.next_ticket.ok_or(DisplayError::TicketExhausted)?;
             self.next_ticket = serial.checked_add(1);
             let ticket = DisplayTicket(serial);
-            let method = self.method;
-            let tag = TaskKey {
-                key,
-                ticket,
-                method,
-            };
-            match self
-                .executor
-                .try_submit(TaskInput::new(tag, MeshTask { input, method }))
-            {
+            let mode = input.mode();
+            let tag = TaskKey { key, ticket, mode };
+            match self.executor.try_submit(TaskInput::new(tag, input)) {
                 Ok(()) => {
                     self.in_flight.insert(
                         ticket,
                         InFlight {
                             key,
-                            method,
+                            mode,
                             input_bytes: bytes,
                         },
                     );

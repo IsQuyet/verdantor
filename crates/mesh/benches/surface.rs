@@ -5,7 +5,8 @@ use std::{num::NonZeroU16, sync::Arc};
 use content::{ContentChunk, PackSource, compile};
 use divan::{Bencher, black_box};
 use mesh::{
-    ChunkNeighborhood, MarchingScratch, NaturalMesh, SurfaceScratch, marching_cubes, surface_nets,
+    ChunkNeighborhood, MarchingScratch, NaturalMesh, RawNeighborhood, RawScratch, SurfaceScratch,
+    marching_cubes, raw_natural_cubes, surface_nets,
 };
 use space::{ChunkKey, SpaceId};
 use voxel::{ChunkData, Lookup, NaturalId, NaturalSample, VoxelSample};
@@ -28,6 +29,18 @@ fn main() {
         let mut scratch = MarchingScratch::default();
         let mesh = marching_cubes(&input, &mut scratch).unwrap();
         report(fixture, &input, scratch.memory_usage().total_bytes(), &mesh);
+        let input = raw_neighborhood(fixture);
+        let mut scratch = RawScratch::default();
+        let mesh = raw_natural_cubes(&input, &mut scratch).unwrap();
+        println!(
+            "fixture={fixture:?} mode=RawCubes input_payload={} scratch={} mesh={} vertices={} triangles={} sources={}",
+            input.payload_bytes().unwrap(),
+            scratch.memory_usage().total_bytes(),
+            mesh.memory_usage().total_bytes(),
+            mesh.geometry().vertices().len(),
+            mesh.geometry().indices().len() / 3,
+            mesh.sources().len()
+        );
     }
     divan::main();
 }
@@ -45,6 +58,14 @@ fn report(fixture: Fixture, input: &ChunkNeighborhood, scratch_bytes: usize, mes
 }
 
 fn neighborhood(fixture: Fixture) -> ChunkNeighborhood {
+    let (root, lookup) = sources(fixture);
+    ChunkNeighborhood::gather(root, lookup).unwrap()
+}
+fn raw_neighborhood(fixture: Fixture) -> RawNeighborhood {
+    let (root, lookup) = sources(fixture);
+    RawNeighborhood::gather(root, lookup).unwrap()
+}
+fn sources(fixture: Fixture) -> (ChunkKey, impl FnMut(ChunkKey) -> Lookup<ChunkSnapshot>) {
     let source = PackSource::parse(
         r#"{"format_version":1,"id":"bench","dependencies":[]}"#,
         r#"[{"operation":"define","id":"bench:rock","definition":{"kind":"natural"}}]"#,
@@ -63,7 +84,7 @@ fn neighborhood(fixture: Fixture) -> ChunkNeighborhood {
         Fixture::Cavity => b"mesh-bench-cavity-v1",
     };
     let generation = GenerationId::from_hash(blake3::hash(label));
-    ChunkNeighborhood::gather(root, |key| {
+    (root, move |key| {
         Lookup::Known(ChunkSnapshot::baseline(
             run,
             key,
@@ -71,7 +92,6 @@ fn neighborhood(fixture: Fixture) -> ChunkNeighborhood {
             ContentChunk::new(Arc::clone(&content), data(fixture, key)).unwrap(),
         ))
     })
-    .unwrap()
 }
 fn rock() -> ChunkData {
     ChunkData::uniform(VoxelSample {
@@ -122,6 +142,29 @@ fn measure_mc(bencher: Bencher, fixture: Fixture) {
     let input = neighborhood(fixture);
     let mut scratch = MarchingScratch::default();
     bencher.bench_local(|| marching_cubes(black_box(&input), black_box(&mut scratch)).unwrap());
+}
+
+fn measure_raw(bencher: Bencher, fixture: Fixture) {
+    let input = raw_neighborhood(fixture);
+    let mut scratch = RawScratch::default();
+    bencher.bench_local(|| raw_natural_cubes(black_box(&input), black_box(&mut scratch)).unwrap());
+}
+
+#[divan::bench(sample_count = 100)]
+fn air_raw(bencher: Bencher) {
+    measure_raw(bencher, Fixture::Air);
+}
+#[divan::bench(sample_count = 100)]
+fn rock_uniform_raw(bencher: Bencher) {
+    measure_raw(bencher, Fixture::Rock);
+}
+#[divan::bench(sample_count = 100)]
+fn plane_raw(bencher: Bencher) {
+    measure_raw(bencher, Fixture::Plane);
+}
+#[divan::bench(sample_count = 100)]
+fn cavity_raw(bencher: Bencher) {
+    measure_raw(bencher, Fixture::Cavity);
 }
 
 #[divan::bench(sample_count = 100)]

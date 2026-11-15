@@ -15,6 +15,7 @@ use net::{
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use render::{
     DisplayBudget, DisplayError, DisplayIssue, DisplayLimits, DisplayTarget, NaturalDisplay,
+    NaturalView,
 };
 use replica::{ConfirmedView, Replica, ReplicaLimits};
 use space::{ChunkKey, SpaceId};
@@ -26,107 +27,187 @@ use world_state::{
     WorldId, WorldRun,
 };
 
+const MODES: [NaturalView; 3] = [
+    NaturalView::Surface(NaturalMethod::SurfaceNets),
+    NaturalView::Surface(NaturalMethod::MarchingCubes),
+    NaturalView::RawCubes,
+];
+
 #[test]
-fn 同一确认输入切换提取方式且相同方式不触发重建() {
+fn 同一确认输入可切换三种显示且相同模式不触发重建() {
     let input = view(run(), Some(8), 1, 1, true, 0);
     let mut display = NaturalDisplay::new(run(), pool(), limits());
     display
         .set_targets(key(0), &[target(key(0), &input)])
         .unwrap();
+    assert_eq!(display.mode(), NaturalView::default());
     await_mesh(&mut display, key(0));
-    let Lookup::Known(first) = display.displayed(key(0)) else {
-        panic!("首个显示");
-    };
-    let first = first.clone();
-    assert_eq!(display.method(), NaturalMethod::default());
-    display.set_method(display.method()).unwrap();
-    assert_eq!(display.advance(budget()).unwrap().submitted, 0);
-    let Lookup::Known(unchanged) = display.displayed(key(0)) else {
-        panic!("保持显示");
-    };
-    assert_eq!(unchanged.ticket(), first.ticket());
-    assert!(Arc::ptr_eq(unchanged.mesh(), first.mesh()));
-    display.set_method(NaturalMethod::MarchingCubes).unwrap();
-    assert!(matches!(display.displayed(key(0)), Lookup::NotResident));
-    await_mesh(&mut display, key(0));
-    let Lookup::Known(second) = display.displayed(key(0)) else {
-        panic!("MC 显示");
-    };
-    assert_eq!(second.mesh().method(), NaturalMethod::MarchingCubes);
-    assert!(second.ticket().value() > first.ticket().value());
+    let first = record(&display, key(0)).clone();
+    let mut previous_ticket = first.ticket();
+    for mode in [MODES[0], MODES[1], MODES[2], MODES[0]] {
+        let changed = display.mode() != mode;
+        display.set_mode(mode).unwrap();
+        if changed {
+            assert!(matches!(display.displayed(key(0)), Lookup::NotResident));
+            assert_eq!((display.stats().meshes, display.stats().mesh_bytes), (0, 0));
+            await_mesh(&mut display, key(0));
+            assert!(record(&display, key(0)).ticket().value() > previous_ticket.value());
+        }
+        let current = record(&display, key(0)).clone();
+        assert_eq!(current.mesh().mode(), mode);
+        assert_eq!(current.mesh().key(), key(0));
+        assert!(current.mesh().sources().matches(|key| input.snapshot(key)));
+        match mode {
+            NaturalView::Surface(method) => {
+                assert_eq!(current.mesh().surface().unwrap().method(), method);
+                assert!(current.mesh().raw_cubes().is_none());
+            }
+            NaturalView::RawCubes => {
+                assert!(current.mesh().surface().is_none());
+                let raw = current.mesh().raw_cubes().unwrap();
+                assert!(!raw.geometry().indices().is_empty());
+                assert_eq!(raw.sources().len(), 7);
+            }
+        }
+        display.set_mode(mode).unwrap();
+        assert_eq!(display.advance(budget()).unwrap().submitted, 0);
+        let unchanged = record(&display, key(0));
+        assert_eq!(unchanged.ticket(), current.ticket());
+        assert!(Arc::ptr_eq(unchanged.mesh(), current.mesh()));
+        previous_ticket = current.ticket();
+    }
+    assert_eq!(first.mesh().mode(), MODES[0]);
     assert!(first.mesh().sources().matches(|key| input.snapshot(key)));
-    assert!(second.mesh().sources().matches(|key| input.snapshot(key)));
-    display.set_method(NaturalMethod::SurfaceNets).unwrap();
-    await_mesh(&mut display, key(0));
-    let Lookup::Known(third) = display.displayed(key(0)) else {
-        panic!("切回 SN");
-    };
-    assert_eq!(third.mesh().method(), NaturalMethod::SurfaceNets);
-    assert!(third.ticket().value() > first.ticket().value());
-    assert_eq!(first.mesh().method(), NaturalMethod::SurfaceNets);
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
 #[test]
-fn 切换方式不提前释放在途预算且旧方式迟到结果不被采用() {
-    let shared = pool();
-    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
-    let (release_tx, release_rx) = mpsc::sync_channel(1);
-    shared.spawn(move || {
-        let _ = entered_tx.send(());
-        let _ = release_rx.recv();
-    });
-    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+fn 任意两种模式切换都保留在途预算并拒收迟到结果() {
     let input = view(run(), Some(8), 1, 1, true, 0);
-    let mut display = NaturalDisplay::new(run(), shared, limits());
-    display
-        .set_targets(key(0), &[target(key(0), &input)])
-        .unwrap();
-    let first = display
-        .advance(DisplayBudget {
-            results: 0,
-            requests: 1,
-        })
-        .unwrap();
-    assert_eq!(first.submitted, 1);
-    let bytes = display.stats().input_bytes;
-    assert!(bytes > 0);
-    display.set_method(NaturalMethod::MarchingCubes).unwrap();
-    assert_eq!(display.stats().in_flight, 1);
-    assert_eq!(display.stats().input_bytes, bytes);
-    assert_eq!(
+    for [old_mode, new_mode] in [
+        [MODES[0], MODES[1]],
+        [MODES[0], MODES[2]],
+        [MODES[1], MODES[0]],
+        [MODES[1], MODES[2]],
+        [MODES[2], MODES[0]],
+        [MODES[2], MODES[1]],
+    ] {
+        let shared = pool();
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        shared.spawn(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut display = NaturalDisplay::new(run(), shared, limits());
+        display.set_mode(old_mode).unwrap();
         display
+            .set_targets(key(0), &[target(key(0), &input)])
+            .unwrap();
+        let first = display
             .advance(DisplayBudget {
                 results: 0,
-                requests: 8
+                requests: 1,
             })
-            .unwrap()
-            .submitted,
-        0
-    );
-    release_tx.send(()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut stale = 0;
-    while display.stats().in_flight != 0 {
-        stale += display
-            .advance(DisplayBudget {
-                results: 8,
-                requests: 0,
-            })
-            .unwrap()
-            .stale;
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(1));
+            .unwrap();
+        assert_eq!(first.submitted, 1);
+        let bytes = display.stats().input_bytes;
+        assert!(bytes > 0);
+        display.set_mode(new_mode).unwrap();
+        assert_eq!(display.stats().in_flight, 1);
+        assert_eq!(display.stats().input_bytes, bytes);
+        assert_eq!(
+            display
+                .advance(DisplayBudget {
+                    results: 0,
+                    requests: 8,
+                })
+                .unwrap()
+                .submitted,
+            0
+        );
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut stale = 0;
+        while display.stats().in_flight != 0 {
+            let progress = display
+                .advance(DisplayBudget {
+                    results: 8,
+                    requests: 0,
+                })
+                .unwrap();
+            assert_eq!(progress.installed, 0);
+            stale += progress.stale;
+            assert!(Instant::now() < deadline, "{old_mode:?} 到 {new_mode:?}");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(stale, 1);
+        assert_eq!(display.stats().input_bytes, 0);
+        assert!(matches!(display.displayed(key(0)), Lookup::NotResident));
+        await_mesh(&mut display, key(0));
+        let current = record(&display, key(0));
+        assert_eq!(current.mesh().mode(), new_mode);
+        assert!(current.ticket().value() > 1);
+        assert!(display.shutdown().wait().unwrap().fault.is_none());
     }
-    assert_eq!(stale, 1);
-    assert_eq!(display.stats().input_bytes, 0);
-    assert!(matches!(display.displayed(key(0)), Lookup::NotResident));
-    await_mesh(&mut display, key(0));
-    let Lookup::Known(record) = display.displayed(key(0)) else {
-        panic!("新方式显示");
-    };
-    assert_eq!(record.mesh().method(), NaturalMethod::MarchingCubes);
-    assert!(display.shutdown().wait().unwrap().fault.is_none());
+}
+
+#[test]
+fn 切回原模式也不能接纳已经失效的旧票号() {
+    let input = view(run(), Some(8), 1, 1, true, 0);
+    for [original, intermediate] in [
+        [MODES[0], MODES[2]],
+        [MODES[1], MODES[0]],
+        [MODES[2], MODES[1]],
+    ] {
+        let shared = pool();
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        shared.spawn(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut display = NaturalDisplay::new(run(), shared, limits());
+        display.set_mode(original).unwrap();
+        display
+            .set_targets(key(0), &[target(key(0), &input)])
+            .unwrap();
+        assert_eq!(
+            display
+                .advance(DisplayBudget {
+                    results: 0,
+                    requests: 1,
+                })
+                .unwrap()
+                .submitted,
+            1
+        );
+        display.set_mode(intermediate).unwrap();
+        display.set_mode(original).unwrap();
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut stale = 0;
+        while display.stats().in_flight != 0 {
+            let progress = display
+                .advance(DisplayBudget {
+                    results: 8,
+                    requests: 0,
+                })
+                .unwrap();
+            assert_eq!(progress.installed, 0);
+            stale += progress.stale;
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert_eq!(stale, 1);
+        assert!(matches!(display.displayed(key(0)), Lookup::NotResident));
+        await_mesh(&mut display, key(0));
+        assert_eq!(record(&display, key(0)).mesh().mode(), original);
+        assert!(record(&display, key(0)).ticket().value() > 1);
+        assert!(display.shutdown().wait().unwrap().fault.is_none());
+    }
 }
 
 fn count(value: usize) -> NonZeroUsize {
@@ -167,15 +248,6 @@ fn view(
     full: bool,
     block_version: u64,
 ) -> Arc<ConfirmedView> {
-    let pack = PackSource::parse(
-        r#"{"format_version":1,"id":"test","dependencies":[]}"#,
-        r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}}]"#,
-    )
-    .unwrap();
-    let content = Arc::new(compile(&[pack]).unwrap());
-    let subscription =
-        SubscriptionId::new(SessionId::new(uuid::Uuid::from_u128(2)), NonZeroU64::MIN);
-    let batch = BatchId::new(subscription, NonZeroU64::MIN);
     let mut keys = Vec::new();
     if full {
         for z in -1..=2 {
@@ -188,6 +260,38 @@ fn view(
     } else {
         keys.push(key(0));
     }
+    view_with_keys(run, height, seq, generation, keys, block_version)
+}
+fn face_keys() -> Vec<ChunkKey> {
+    [
+        [0, 0, 0],
+        [-1, 0, 0],
+        [1, 0, 0],
+        [0, -1, 0],
+        [0, 1, 0],
+        [0, 0, -1],
+        [0, 0, 1],
+    ]
+    .map(|offset| key(0).checked_offset(offset).unwrap())
+    .to_vec()
+}
+fn view_with_keys(
+    run: WorldRun,
+    height: Option<u8>,
+    seq: u64,
+    generation: u8,
+    keys: Vec<ChunkKey>,
+    block_version: u64,
+) -> Arc<ConfirmedView> {
+    let pack = PackSource::parse(
+        r#"{"format_version":1,"id":"test","dependencies":[]}"#,
+        r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}}]"#,
+    )
+    .unwrap();
+    let content = Arc::new(compile(&[pack]).unwrap());
+    let subscription =
+        SubscriptionId::new(SessionId::new(uuid::Uuid::from_u128(2)), NonZeroU64::MIN);
+    let batch = BatchId::new(subscription, NonZeroU64::MIN);
     let mut replica = Replica::new(
         run,
         Arc::clone(&content),
@@ -336,7 +440,7 @@ fn data_view(
     replica.adopt(ready, now).unwrap();
     Arc::clone(replica.confirmed())
 }
-fn input_requirement(view: &Arc<ConfirmedView>) -> usize {
+fn input_requirement(view: &Arc<ConfirmedView>, mode: NaturalView) -> usize {
     let mut probe = NaturalDisplay::new(
         run(),
         pool(),
@@ -345,6 +449,7 @@ fn input_requirement(view: &Arc<ConfirmedView>) -> usize {
             ..limits()
         },
     );
+    probe.set_mode(mode).unwrap();
     probe.set_targets(key(0), &[target(key(0), view)]).unwrap();
     probe.advance(budget()).unwrap();
     let Some(DisplayIssue::InputBytes {
@@ -356,8 +461,9 @@ fn input_requirement(view: &Arc<ConfirmedView>) -> usize {
     };
     required
 }
-fn mesh_requirement(key: ChunkKey, view: &Arc<ConfirmedView>) -> usize {
+fn mesh_requirement(key: ChunkKey, view: &Arc<ConfirmedView>, mode: NaturalView) -> usize {
     let mut probe = NaturalDisplay::new(run(), pool(), limits());
+    probe.set_mode(mode).unwrap();
     probe.set_targets(key, &[target(key, view)]).unwrap();
     await_mesh(&mut probe, key);
     record(&probe, key).mesh().memory_usage().total_bytes()
@@ -415,8 +521,8 @@ fn 输入整理缩小但自然版本未变时也能解除字节阻塞() {
     assert!(ChunkIndex::all().all(|index| large.get(index) == compact.get(index)));
     let before = data_view(key(0), &large, &content, 0);
     let after = data_view(key(0), &compact, &content, 0);
-    let old_charge = input_requirement(&before);
-    let new_charge = input_requirement(&after);
+    let old_charge = input_requirement(&before, NaturalView::default());
+    let new_charge = input_requirement(&after, NaturalView::default());
     assert!(new_charge < old_charge - 1);
     let mut display = NaturalDisplay::new(
         run(),
@@ -510,9 +616,9 @@ fn 释放字节仍不足时不重算已经知道无法安装的网格() {
         panic!("原输入");
     };
     let other = data_view(root_b, data.data().data(), data.data().content(), 0);
-    let old_bytes = mesh_requirement(key(0), &large);
-    let small_bytes = mesh_requirement(key(0), &smaller);
-    let other_bytes = mesh_requirement(root_b, &other);
+    let old_bytes = mesh_requirement(key(0), &large, NaturalView::default());
+    let small_bytes = mesh_requirement(key(0), &smaller, NaturalView::default());
+    let other_bytes = mesh_requirement(root_b, &other, NaturalView::default());
     assert!(small_bytes < old_bytes);
     let available = small_bytes + other_bytes - 1;
     assert!(available >= old_bytes);
@@ -564,6 +670,209 @@ fn 释放字节仍不足时不重算已经知道无法安装的网格() {
 }
 
 #[test]
+fn 缺全部对角仍可从同一确认输入构建原始格盒而曲面继续等待() {
+    let keys = face_keys();
+    let input = view_with_keys(run(), Some(8), 1, 1, keys.clone(), 0);
+    let mut display = NaturalDisplay::new(run(), pool(), limits());
+    display
+        .set_targets(key(0), &[target(key(0), &input)])
+        .unwrap();
+    for mode in MODES {
+        display.set_mode(mode).unwrap();
+        match mode {
+            NaturalView::Surface(_) => {
+                assert_eq!(display.advance(budget()).unwrap().submitted, 0);
+                let Some(DisplayIssue::MissingInput { key: missing }) = display.issue(key(0))
+                else {
+                    panic!("曲面必须等待对角输入");
+                };
+                assert!(!keys.contains(&missing));
+                assert_eq!(display.stats().waiting, 1);
+                assert!(matches!(display.displayed(key(0)), Lookup::NotResident));
+            }
+            NaturalView::RawCubes => {
+                await_mesh(&mut display, key(0));
+                let current = record(&display, key(0));
+                let raw = current.mesh().raw_cubes().unwrap();
+                assert!(!raw.geometry().indices().is_empty());
+                assert_eq!(current.mesh().sources().len(), keys.len());
+                assert!(current.mesh().sources().matches(|key| input.snapshot(key)));
+                assert_eq!(display.stats().waiting, 0);
+                assert_eq!(display.issue(key(0)), None);
+            }
+        }
+    }
+    assert!(display.shutdown().wait().unwrap().fault.is_none());
+}
+
+#[test]
+fn 原始格盒缺任一合法面邻居都等待而不把缺块当空气() {
+    let complete = face_keys();
+    for &missing in &complete[1..] {
+        let keys = complete
+            .iter()
+            .copied()
+            .filter(|&key| key != missing)
+            .collect();
+        let partial = view_with_keys(run(), Some(8), 1, 1, keys, 0);
+        let mut display = NaturalDisplay::new(run(), pool(), limits());
+        display.set_mode(NaturalView::RawCubes).unwrap();
+        display
+            .set_targets(key(0), &[target(key(0), &partial)])
+            .unwrap();
+        assert_eq!(display.advance(budget()).unwrap().submitted, 0);
+        assert_eq!(
+            display.issue(key(0)),
+            Some(DisplayIssue::MissingInput { key: missing })
+        );
+        assert_eq!(display.stats().waiting, 1);
+        assert_eq!(
+            (display.stats().meshes, display.stats().input_bytes),
+            (0, 0)
+        );
+        assert!(matches!(display.displayed(key(0)), Lookup::NotResident));
+        for _ in 0..4 {
+            assert_eq!(display.advance(budget()).unwrap().submitted, 0);
+        }
+        let full = view_with_keys(run(), Some(8), 1, 1, complete.clone(), 0);
+        display
+            .set_targets(key(0), &[target(key(0), &full)])
+            .unwrap();
+        await_mesh(&mut display, key(0));
+        assert!(
+            !record(&display, key(0))
+                .mesh()
+                .raw_cubes()
+                .unwrap()
+                .geometry()
+                .indices()
+                .is_empty()
+        );
+        assert_eq!(display.issue(key(0)), None);
+        assert!(display.shutdown().wait().unwrap().fault.is_none());
+    }
+}
+
+#[test]
+fn 原始格盒输入只计费实际七块且切换模式解除曲面预算阻塞() {
+    let input = view(run(), Some(8), 1, 1, true, 0);
+    let raw_bytes = input_requirement(&input, NaturalView::RawCubes);
+    let surface_bytes = input_requirement(&input, NaturalView::default());
+    assert!(raw_bytes < surface_bytes);
+    let mut display = NaturalDisplay::new(
+        run(),
+        pool(),
+        DisplayLimits {
+            max_input_bytes: count(raw_bytes),
+            ..limits()
+        },
+    );
+    display
+        .set_targets(key(0), &[target(key(0), &input)])
+        .unwrap();
+    display.advance(budget()).unwrap();
+    assert_eq!(
+        display.issue(key(0)),
+        Some(DisplayIssue::InputBytes {
+            required: Some(surface_bytes),
+            limit: raw_bytes,
+        })
+    );
+    display.set_mode(NaturalView::RawCubes).unwrap();
+    assert_eq!(
+        display
+            .advance(DisplayBudget {
+                results: 0,
+                requests: 1,
+            })
+            .unwrap()
+            .submitted,
+        1
+    );
+    assert_eq!(display.stats().input_bytes, raw_bytes);
+    await_mesh(&mut display, key(0));
+    assert_eq!(
+        record(&display, key(0)).mesh().mode(),
+        NaturalView::RawCubes
+    );
+    assert_eq!(display.stats().input_bytes, 0);
+    assert!(display.shutdown().wait().unwrap().fault.is_none());
+}
+
+#[test]
+fn 原始格盒结果按真实载荷计费且超限不重算撤销后释放所有者预算() {
+    let input = view(run(), Some(8), 1, 1, true, 0);
+    let required = mesh_requirement(key(0), &input, NaturalView::RawCubes);
+    let mut limited = NaturalDisplay::new(
+        run(),
+        pool(),
+        DisplayLimits {
+            max_mesh_bytes: count(required - 1),
+            ..limits()
+        },
+    );
+    limited.set_mode(NaturalView::RawCubes).unwrap();
+    limited
+        .set_targets(key(0), &[target(key(0), &input)])
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while limited.stats().blocked == 0 {
+        limited.advance(budget()).unwrap();
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert_eq!(
+        limited.issue(key(0)),
+        Some(DisplayIssue::MeshBytes {
+            required,
+            available: required - 1,
+        })
+    );
+    assert_eq!((limited.stats().meshes, limited.stats().mesh_bytes), (0, 0));
+    assert!(matches!(limited.displayed(key(0)), Lookup::NotResident));
+    for _ in 0..4 {
+        assert_eq!(limited.advance(budget()).unwrap().submitted, 0);
+    }
+    assert!(limited.shutdown().wait().unwrap().fault.is_none());
+
+    let mut display = NaturalDisplay::new(
+        run(),
+        pool(),
+        DisplayLimits {
+            max_mesh_bytes: count(required),
+            ..limits()
+        },
+    );
+    display.set_mode(NaturalView::RawCubes).unwrap();
+    display
+        .set_targets(key(0), &[target(key(0), &input)])
+        .unwrap();
+    await_mesh(&mut display, key(0));
+    let held = record(&display, key(0)).clone();
+    let raw = held.mesh().raw_cubes().unwrap();
+    assert_eq!(
+        held.mesh().memory_usage().total_bytes(),
+        size_of::<render::DisplayMesh>() + raw.memory_usage().heap_bytes
+    );
+    assert_eq!(
+        (display.stats().meshes, display.stats().mesh_bytes),
+        (1, required)
+    );
+    display.set_targets(key(0), &[]).unwrap();
+    assert_eq!((display.stats().meshes, display.stats().mesh_bytes), (0, 0));
+    assert!(
+        !held
+            .mesh()
+            .raw_cubes()
+            .unwrap()
+            .geometry()
+            .indices()
+            .is_empty()
+    );
+    assert!(display.shutdown().wait().unwrap().fault.is_none());
+}
+
+#[test]
 fn 未知输入明确等待视图变化而不是输出空网格或不断重试() {
     let partial = view(run(), None, 0, 1, false, 0);
     let mut display = NaturalDisplay::new(run(), pool(), limits());
@@ -588,6 +897,8 @@ fn 未知输入明确等待视图变化而不是输出空网格或不断重试()
     assert!(
         record(&display, key(0))
             .mesh()
+            .surface()
+            .unwrap()
             .geometry()
             .indices()
             .is_empty()
@@ -605,9 +916,17 @@ fn 确认自然输入可异步产生带原解释上下文的曲面() {
         .unwrap();
     await_mesh(&mut display, key(0));
     let current = record(&display, key(0));
-    assert!(!current.mesh().geometry().indices().is_empty());
+    assert!(
+        !current
+            .mesh()
+            .surface()
+            .unwrap()
+            .geometry()
+            .indices()
+            .is_empty()
+    );
     assert!(current.mesh().sources().matches(|key| full.snapshot(key)));
-    assert_eq!(current.mesh().geometry().key(), key(0));
+    assert_eq!(current.mesh().surface().unwrap().geometry().key(), key(0));
     assert_eq!(current.mesh().sources().run_id(), run());
     let ticket = current.ticket();
     display
@@ -742,7 +1061,15 @@ fn 生成上下文变化会立即撤下旧显示并拒绝旧在途结果() {
             .sources()
             .matches(|key| redefined.snapshot(key))
     );
-    assert!(!held.mesh().geometry().indices().is_empty());
+    assert!(
+        !held
+            .mesh()
+            .surface()
+            .unwrap()
+            .geometry()
+            .indices()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -829,11 +1156,21 @@ fn 结果容量不足保留旧显示且目标卸载后恢复阻塞任务() {
     assert!(
         record(&display, key(1))
             .mesh()
+            .surface()
+            .unwrap()
             .geometry()
             .indices()
             .is_empty()
     );
-    assert!(!held.mesh().geometry().indices().is_empty());
+    assert!(
+        !held
+            .mesh()
+            .surface()
+            .unwrap()
+            .geometry()
+            .indices()
+            .is_empty()
+    );
     assert!(display.stats().mesh_bytes <= config.max_mesh_bytes.get());
 }
 
@@ -918,6 +1255,8 @@ fn 无效目标预检失败不改变已有需求或显示() {
     assert!(
         record(&display, key(0))
             .mesh()
+            .surface()
+            .unwrap()
             .geometry()
             .indices()
             .is_empty()

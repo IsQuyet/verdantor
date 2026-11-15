@@ -222,15 +222,16 @@ fn 移动后的真实自然网格只来自确认输入且两端共用计算线�
             let Lookup::Known(record) = display.displayed(root) else {
                 panic!("已安装自然显示");
             };
+            let geometry = record.mesh().surface().unwrap().geometry();
             assert!(record.mesh().sources().matches(|key| view.snapshot(key)));
             assert_eq!(record.mesh().sources().run_id(), run);
-            assert_eq!(record.mesh().geometry().key(), root);
-            triangles += record.mesh().geometry().indices().len() / 3;
-            let asset = prepare_natural_mesh(record.mesh().geometry()).unwrap();
+            assert_eq!(record.mesh().key(), root);
+            triangles += geometry.indices().len() / 3;
+            let asset = prepare_natural_mesh(geometry).unwrap();
             assert_eq!(asset.key(), root);
             assert_eq!(
                 asset.mesh().indices().unwrap().len(),
-                record.mesh().geometry().indices().len()
+                geometry.indices().len()
             );
         }
         assert!(triangles > 0);
@@ -247,7 +248,8 @@ fn 移动后的真实自然网格只来自确认输入且两端共用计算线�
         }
     }
     let held = held.unwrap();
-    assert!(!held.mesh().geometry().indices().is_empty());
+    let mesh = held.mesh().surface().unwrap();
+    assert!(!mesh.geometry().indices().is_empty());
     let display = app.world_mut().remove_resource::<NaturalDisplay>().unwrap();
     assert!(display.shutdown().wait().unwrap().fault.is_none());
     let report = host.shutdown().wait().unwrap();

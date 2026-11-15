@@ -18,7 +18,7 @@ use space::{CHUNK_EDGE, CHUNK_LEVEL, ChunkKey, RegionId, SpaceError, VoxelBox};
 
 use crate::{
     camera::{CameraFrame, FlyCamera},
-    config::{MESHERS, VISIBLE_RADIUS},
+    config::{MESHERS, VISIBLE_RADIUS, window_title},
 };
 
 const GROUP: GroupId = GroupId(0);
@@ -168,16 +168,16 @@ fn select_mesher(
     let Some(display) = runtime.display.as_mut() else {
         return;
     };
-    let changed = display.method() != choice.method;
-    if let Err(error) = display.set_method(choice.method) {
+    let changed = display.mode() != choice.mode;
+    if let Err(error) = display.set_mode(choice.mode) {
         runtime.fail(error.to_string());
         return;
     }
     if changed {
         for mut window in &mut windows {
-            window.title = format!("Verdantor — {:?}", choice.method);
+            window.title = window_title(choice.mode);
         }
-        info!("自然曲面提取器切换为 {:?}", choice.method);
+        info!("自然显示模式切换为 {:?}", choice.mode);
     }
 }
 
