@@ -1,0 +1,647 @@
+use std::{
+    collections::{HashMap, HashSet},
+    num::NonZeroU64,
+    sync::{Arc, Weak},
+};
+
+use bevy_ecs::prelude::Resource;
+use compute::{ComputeExecutor, ComputeShutdown, SubmitError, TaskEvent, TaskInput};
+use crossbeam_channel::TryRecvError;
+use mesh::{ChunkNeighborhood, MeshError, NaturalMesh, NaturalMethod};
+use rayon::ThreadPool;
+use replica::ConfirmedView;
+use space::ChunkKey;
+use voxel::Lookup;
+use world_state::{ContextStatus, SourceManifest, WorldRun};
+
+use crate::{
+    DisplayBudget, DisplayError, DisplayLimits,
+    task::{MeshCompletion, MeshTask, TaskKey},
+};
+
+/// 一次显示取快照的票号，只在所属运行、区域和用途内比较，不是世界提交号。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DisplayTicket(NonZeroU64);
+impl DisplayTicket {
+    /// 诊断和表现映射使用的数值，不为它提供跨区域的排序语义。
+    #[must_use]
+    pub const fn value(self) -> u64 {
+        self.0.get()
+    }
+}
+
+/// 一个需要显示的区域及已经绑定的不可变确认输入组。
+#[derive(Debug, Clone)]
+pub struct DisplayTarget {
+    /// 输出几何的归属区域。
+    pub key: ChunkKey,
+    /// 必须包含本区域及算法边带，尚缺数据时明确等待，不补空气。
+    pub view: Arc<ConfirmedView>,
+}
+
+/// 已采用的显示版本，不构成新的确认事实或权威交互几何。
+#[derive(Debug, Clone)]
+pub struct DisplayRecord {
+    ticket: DisplayTicket,
+    mesh: Arc<NaturalMesh>,
+}
+impl DisplayRecord {
+    /// 该区域本次显示的取快照票号。
+    #[must_use]
+    pub const fn ticket(&self) -> DisplayTicket {
+        self.ticket
+    }
+    /// 绑定原内容解释的不可变网格，换相机锚点不重建。
+    #[must_use]
+    pub const fn mesh(&self) -> &Arc<NaturalMesh> {
+        &self.mesh
+    }
+}
+
+/// 本目标当前不能准备或安装新显示的原因，不把它解释为空世界。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayIssue {
+    /// 所需合法输入不在这份不可变视图中，只在视图变化后重试。
+    MissingInput {
+        /// 缺失的区域。
+        key: ChunkKey,
+    },
+    /// 单个输入不能进入当前在途载荷预算。
+    InputBytes {
+        /// 计费溢出时为 None，不表示零字节。
+        required: Option<usize>,
+        /// 配置上限。
+        limit: usize,
+    },
+    /// 安装结果数已达上限。
+    MeshCount,
+    /// 新网格不能进入安装载荷预算，旧显示仍保留。
+    MeshBytes {
+        /// 新网格计费字节数。
+        required: usize,
+        /// 扣除被替换旧结果后可用的字节数。
+        available: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// 一次推进的完成与派发统计，不以收到回报表示已经安装。
+pub struct DisplayProgress {
+    /// 已采用的新显示数，包括确认没有三角形的自然结果。
+    pub installed: usize,
+    /// 来源、生命周期或目标不再适用的回报数。
+    pub stale: usize,
+    /// 已派发的物理任务数。
+    pub submitted: usize,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 目录、物理任务与当前安装载荷的统计，不计外部旧 Arc。
+pub struct DisplayStats {
+    /// 当前需要的区域数。
+    pub targets: usize,
+    /// 尚未消费回报的物理任务数，包括已经不再需要的区域。
+    pub in_flight: usize,
+    /// 当前安装的显示结果数。
+    pub meshes: usize,
+    /// 当前在途输入保守字节数。
+    pub input_bytes: usize,
+    /// 当前安装的显示载荷字节数。
+    pub mesh_bytes: usize,
+    /// 等待新不可变视图的区域数。
+    pub waiting: usize,
+    /// 等待容量或输入变化的区域数。
+    pub blocked: usize,
+}
+
+enum WorkState {
+    Idle,
+    Fresh,
+    Loading(DisplayTicket),
+    Waiting {
+        view: Weak<ConfirmedView>,
+        key: ChunkKey,
+    },
+    Blocked {
+        sources: Arc<SourceManifest>,
+        issue: DisplayIssue,
+    },
+}
+struct Entry {
+    view: Arc<ConfirmedView>,
+    work: WorkState,
+    displayed: Option<DisplayRecord>,
+}
+struct InFlight {
+    key: ChunkKey,
+    input_bytes: usize,
+}
+
+/// 单个世界运行中的自然显示派生所有者，不阻塞客户端线程等待工作。
+///
+/// 数据来源版本只判等，显示先后用取快照票号。上下文仍适用的新票号结果即使已落后于
+/// 最新列版本也可采用，随后补建最新结果，避免连续变化时永远显示不出来。
+#[derive(Resource)]
+pub struct NaturalDisplay {
+    run: WorldRun,
+    limits: DisplayLimits,
+    center: Option<ChunkKey>,
+    next_ticket: Option<NonZeroU64>,
+    entries: HashMap<ChunkKey, Entry>,
+    in_flight: HashMap<DisplayTicket, InFlight>,
+    executor: ComputeExecutor<TaskKey, MeshTask>,
+    fault: Option<DisplayError>,
+}
+impl NaturalDisplay {
+    /// 接入宿主共用的 CPU 池，不创建第二份线程预算。
+    #[must_use]
+    pub fn new(run: WorldRun, pool: Arc<ThreadPool>, limits: DisplayLimits) -> Self {
+        Self {
+            run,
+            limits,
+            center: None,
+            next_ticket: Some(NonZeroU64::MIN),
+            entries: HashMap::new(),
+            in_flight: HashMap::new(),
+            executor: ComputeExecutor::new(pool, limits.max_in_flight),
+            fault: None,
+        }
+    }
+
+    /// 替换有限目标集，输入预检失败时保留原需求和显示。
+    ///
+    /// 移除目标不释放其物理在途容量，重订阅同一区域也不会接纳旧票号回报。
+    ///
+    /// # Errors
+    ///
+    /// 目标超限、重复、运行不符或任务域已失败时拒绝。
+    pub fn set_targets(
+        &mut self,
+        center: ChunkKey,
+        targets: &[DisplayTarget],
+    ) -> Result<(), DisplayError> {
+        if let Some(fault) = &self.fault {
+            return Err(fault.clone());
+        }
+        if targets.len() > self.limits.max_targets.get() {
+            return Err(DisplayError::TargetLimit {
+                limit: self.limits.max_targets.get(),
+            });
+        }
+        let mut keys = HashSet::new();
+        for target in targets {
+            if !keys.insert(target.key) {
+                return Err(DisplayError::DuplicateTarget { key: target.key });
+            }
+            if let Some(point) = target.view.at()
+                && point.run() != self.run
+            {
+                return Err(DisplayError::WrongRun {
+                    expected: self.run,
+                    actual: point.run(),
+                });
+            }
+        }
+        let before = self.mesh_bytes();
+        self.entries.retain(|key, _| keys.contains(key));
+        self.center = Some(center);
+        for target in targets {
+            if let Some(entry) = self.entries.get_mut(&target.key) {
+                if Arc::ptr_eq(&entry.view, &target.view) {
+                    continue;
+                }
+                entry.view = Arc::clone(&target.view);
+                refresh(entry);
+            } else {
+                self.entries.insert(
+                    target.key,
+                    Entry {
+                        view: Arc::clone(&target.view),
+                        work: WorkState::Idle,
+                        displayed: None,
+                    },
+                );
+            }
+        }
+        if self.mesh_bytes() < before {
+            self.retry_capacity();
+        }
+        Ok(())
+    }
+
+    /// 取得已安装显示。`Known` 的零三角形结果与尚未准备好的 `NotResident` 不同。
+    #[must_use]
+    pub fn displayed(&self, key: ChunkKey) -> Lookup<&DisplayRecord> {
+        self.entries
+            .get(&key)
+            .and_then(|entry| entry.displayed.as_ref())
+            .map_or(Lookup::NotResident, Lookup::Known)
+    }
+
+    /// 当前目标的等待或容量原因，不输出伪造的空网格。
+    #[must_use]
+    pub fn issue(&self, key: ChunkKey) -> Option<DisplayIssue> {
+        match &self.entries.get(&key)?.work {
+            WorkState::Waiting { key, .. } => Some(DisplayIssue::MissingInput { key: *key }),
+            WorkState::Blocked { issue, .. } => Some(*issue),
+            _ => None,
+        }
+    }
+
+    /// 任务域已经观察到的故障，不覆盖旧已安装结果。
+    #[must_use]
+    pub const fn fault(&self) -> Option<&DisplayError> {
+        self.fault.as_ref()
+    }
+
+    /// 按当次预算消费结果并派发最新输入，不等待工作线程或消费者。
+    ///
+    /// # Errors
+    ///
+    /// 计算域故障、构建失败、回报身份不一致或票号耗尽时保留已有显示并报告。
+    pub fn advance(&mut self, budget: DisplayBudget) -> Result<DisplayProgress, DisplayError> {
+        if let Some(fault) = &self.fault {
+            return Err(fault.clone());
+        }
+        let mut progress = DisplayProgress::default();
+        let result = self
+            .receive(budget.results, &mut progress)
+            .and_then(|()| self.dispatch(budget.requests, &mut progress));
+        if let Err(error) = result {
+            self.fault = Some(error.clone());
+            return Err(error);
+        }
+        Ok(progress)
+    }
+
+    fn receive(
+        &mut self,
+        budget: usize,
+        progress: &mut DisplayProgress,
+    ) -> Result<(), DisplayError> {
+        for _ in 0..budget {
+            let event = match self.executor.try_receive() {
+                Ok(event) => event,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    return Err(DisplayError::Compute {
+                        key: None,
+                        message: "显示计算域意外退出".to_owned(),
+                    });
+                }
+            };
+            let (tag, output) = match event {
+                TaskEvent::Failed { key, message } => {
+                    if let Some(tag) = key {
+                        self.in_flight.remove(&tag.ticket);
+                    }
+                    return Err(DisplayError::Compute {
+                        key: key.map(|tag| tag.key),
+                        message,
+                    });
+                }
+                TaskEvent::Completed { key, output } => (key, output),
+            };
+            let Some(physical) = self.in_flight.remove(&tag.ticket) else {
+                progress.stale += 1;
+                continue;
+            };
+            if physical.key != tag.key {
+                return Err(DisplayError::ResultSource { key: tag.key });
+            }
+            let Some(entry) = self.entries.get_mut(&tag.key) else {
+                progress.stale += 1;
+                continue;
+            };
+            if !matches!(entry.work, WorkState::Loading(ticket) if ticket == tag.ticket) {
+                progress.stale += 1;
+                continue;
+            }
+            entry.work = WorkState::Idle;
+            let MeshCompletion::Built(result) = output else {
+                continue;
+            };
+            let mesh = result.map_err(|error| DisplayError::Build {
+                key: tag.key,
+                error,
+            })?;
+            if mesh.geometry().key() != tag.key
+                || mesh.sources().run_id() != self.run
+                || mesh.method() != NaturalMethod::SurfaceNets
+            {
+                return Err(DisplayError::ResultSource { key: tag.key });
+            }
+            if mesh
+                .sources()
+                .context_status(|key| entry.view.snapshot(key))
+                != ContextStatus::Compatible
+                || entry
+                    .displayed
+                    .as_ref()
+                    .is_some_and(|displayed| displayed.ticket.value() >= tag.ticket.value())
+            {
+                progress.stale += 1;
+                continue;
+            }
+            self.install(tag, mesh, progress);
+        }
+        Ok(())
+    }
+
+    fn install(&mut self, tag: TaskKey, mesh: NaturalMesh, progress: &mut DisplayProgress) {
+        let current_count = self
+            .entries
+            .values()
+            .filter(|entry| entry.displayed.is_some())
+            .count();
+        let current_bytes = self.mesh_bytes();
+        let Some(entry) = self.entries.get_mut(&tag.key) else {
+            return;
+        };
+        let old = entry
+            .displayed
+            .as_ref()
+            .map_or(0, |record| record.mesh.memory_usage().total_bytes());
+        let required = mesh.memory_usage().total_bytes();
+        let available = self.limits.max_mesh_bytes.get() - (current_bytes - old);
+        let issue = if entry.displayed.is_none() && current_count == self.limits.max_meshes.get() {
+            Some(DisplayIssue::MeshCount)
+        } else if required > available {
+            Some(DisplayIssue::MeshBytes {
+                required,
+                available,
+            })
+        } else {
+            None
+        };
+        if let Some(issue) = issue {
+            entry.work = WorkState::Blocked {
+                sources: Arc::new(mesh.sources().clone()),
+                issue,
+            };
+            return;
+        }
+        let fresh = mesh.sources().matches(|key| entry.view.snapshot(key));
+        entry.displayed = Some(DisplayRecord {
+            ticket: tag.ticket,
+            mesh: Arc::new(mesh),
+        });
+        entry.work = if fresh {
+            WorkState::Fresh
+        } else {
+            WorkState::Idle
+        };
+        progress.installed += 1;
+        if required < old {
+            self.retry_capacity();
+        }
+    }
+
+    fn dispatch(
+        &mut self,
+        budget: usize,
+        progress: &mut DisplayProgress,
+    ) -> Result<(), DisplayError> {
+        let Some(center) = self.center else {
+            return Ok(());
+        };
+        let mut candidates: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| matches!(entry.work, WorkState::Idle))
+            .map(|(&key, _)| key)
+            .collect();
+        candidates
+            .sort_unstable_by_key(|key| (distance(center, *key), key.space().0, key.coords()));
+        for key in candidates.into_iter().take(budget) {
+            if self.executor.remaining() == 0 {
+                break;
+            }
+            let Some(entry) = self.entries.get_mut(&key) else {
+                continue;
+            };
+            let input = match ChunkNeighborhood::gather(key, |key| match entry.view.snapshot(key) {
+                Lookup::Known(snapshot) => Lookup::Known(snapshot.clone()),
+                Lookup::NotResident => Lookup::NotResident,
+            }) {
+                Ok(input) => input,
+                Err(MeshError::MissingChunk { key }) => {
+                    entry.work = WorkState::Waiting {
+                        view: Arc::downgrade(&entry.view),
+                        key,
+                    };
+                    continue;
+                }
+                Err(error) => return Err(DisplayError::Build { key, error }),
+            };
+            let charge = input
+                .payload_bytes()
+                .and_then(|bytes| bytes.checked_add(size_of::<ChunkNeighborhood>()))
+                .and_then(|bytes| {
+                    bytes.checked_add(input.natural_sources().memory_usage().heap_bytes)
+                });
+            let Some(bytes) = charge.filter(|&bytes| bytes <= self.limits.max_input_bytes.get())
+            else {
+                entry.work = WorkState::Blocked {
+                    sources: Arc::new(input.natural_sources().clone()),
+                    issue: DisplayIssue::InputBytes {
+                        required: charge,
+                        limit: self.limits.max_input_bytes.get(),
+                    },
+                };
+                continue;
+            };
+            if bytes > self.limits.max_input_bytes.get() - self.input_bytes() {
+                continue;
+            }
+            let serial = self.next_ticket.ok_or(DisplayError::TicketExhausted)?;
+            self.next_ticket = serial.checked_add(1);
+            let ticket = DisplayTicket(serial);
+            let tag = TaskKey { key, ticket };
+            match self
+                .executor
+                .try_submit(TaskInput::new(tag, MeshTask { input }))
+            {
+                Ok(()) => {
+                    self.in_flight.insert(
+                        ticket,
+                        InFlight {
+                            key,
+                            input_bytes: bytes,
+                        },
+                    );
+                    if let Some(entry) = self.entries.get_mut(&key) {
+                        entry.work = WorkState::Loading(ticket);
+                    }
+                    progress.submitted += 1;
+                }
+                Err(SubmitError::Full(input) | SubmitError::Failed(input)) => {
+                    drop(input);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn retry_capacity(&mut self) {
+        for entry in self.entries.values_mut() {
+            if matches!(
+                entry.work,
+                WorkState::Blocked {
+                    issue: DisplayIssue::MeshCount | DisplayIssue::MeshBytes { .. },
+                    ..
+                }
+            ) {
+                entry.work = WorkState::Idle;
+            }
+        }
+    }
+    fn input_bytes(&self) -> usize {
+        self.in_flight.values().map(|task| task.input_bytes).sum()
+    }
+    fn mesh_bytes(&self) -> usize {
+        self.entries
+            .values()
+            .filter_map(|entry| entry.displayed.as_ref())
+            .map(|record| record.mesh.memory_usage().total_bytes())
+            .sum()
+    }
+
+    /// 有界目录和在途载荷统计，不把源数据缺失计为已安装空结果。
+    #[must_use]
+    pub fn stats(&self) -> DisplayStats {
+        DisplayStats {
+            targets: self.entries.len(),
+            in_flight: self.in_flight.len(),
+            meshes: self
+                .entries
+                .values()
+                .filter(|entry| entry.displayed.is_some())
+                .count(),
+            input_bytes: self.input_bytes(),
+            mesh_bytes: self.mesh_bytes(),
+            waiting: self
+                .entries
+                .values()
+                .filter(|entry| matches!(entry.work, WorkState::Waiting { .. }))
+                .count(),
+            blocked: self
+                .entries
+                .values()
+                .filter(|entry| matches!(entry.work, WorkState::Blocked { .. }))
+                .count(),
+        }
+    }
+
+    /// 结束显示所有者并移交池外等待凭证，不在客户端线程同步等待。
+    pub fn shutdown(self) -> DisplayShutdown {
+        DisplayShutdown {
+            inner: self.executor.shutdown(),
+            fault: self.fault.map(Box::new),
+        }
+    }
+}
+
+fn refresh(entry: &mut Entry) {
+    if entry.displayed.as_ref().is_some_and(|displayed| {
+        displayed
+            .mesh
+            .sources()
+            .context_status(|key| entry.view.snapshot(key))
+            == ContextStatus::Changed
+    }) {
+        entry.displayed = None;
+    }
+    match &entry.work {
+        WorkState::Loading(_) => return,
+        WorkState::Waiting { view, .. } if Weak::ptr_eq(view, &Arc::downgrade(&entry.view)) => {
+            return;
+        }
+        WorkState::Blocked { sources, .. } if sources.matches(|key| entry.view.snapshot(key)) => {
+            return;
+        }
+        _ => {}
+    }
+    entry.work = if entry.displayed.as_ref().is_some_and(|displayed| {
+        displayed
+            .mesh
+            .sources()
+            .matches(|key| entry.view.snapshot(key))
+    }) {
+        WorkState::Fresh
+    } else {
+        WorkState::Idle
+    };
+}
+fn distance(center: ChunkKey, key: ChunkKey) -> u128 {
+    if center.space() != key.space() {
+        return u128::MAX;
+    }
+    (0..3)
+        .map(|axis| {
+            let delta = i128::from(center.coords()[axis]) - i128::from(key.coords()[axis]);
+            delta.unsigned_abs().pow(2)
+        })
+        .sum()
+}
+
+/// 显示任务域结束后保留的首个故障，不带未发布的网格回报。
+#[derive(Debug)]
+pub struct DisplayEnd {
+    /// 无故障完成时为 None，已有故障不会因关闭而被抹成成功。
+    pub fault: Option<DisplayError>,
+}
+/// 已请求停止的显示任务域，直接析构不等待工作。
+#[must_use = "有序结束显示计算需要在共享计算池外等待"]
+pub struct DisplayShutdown {
+    inner: ComputeShutdown<TaskKey, MeshCompletion>,
+    fault: Option<Box<DisplayError>>,
+}
+impl std::fmt::Debug for DisplayShutdown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DisplayShutdown")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
+impl DisplayShutdown {
+    /// 池外等待并释放全部未消费几何，任务域已结束，不再安装结果。
+    ///
+    /// # Errors
+    ///
+    /// 本共享池工作线程调用时返还原凭证，允许移交池外。
+    pub fn wait(mut self) -> Result<DisplayEnd, Self> {
+        let events = match self.inner.wait() {
+            Ok(events) => events,
+            Err(inner) => {
+                return Err(Self {
+                    inner,
+                    fault: self.fault,
+                });
+            }
+        };
+        for event in events {
+            let fault = match event {
+                TaskEvent::Failed { key, message } => Some(DisplayError::Compute {
+                    key: key.map(|tag| tag.key),
+                    message,
+                }),
+                TaskEvent::Completed {
+                    key,
+                    output: MeshCompletion::Built(Err(error)),
+                } => Some(DisplayError::Build {
+                    key: key.key,
+                    error,
+                }),
+                TaskEvent::Completed { .. } => None,
+            };
+            if self.fault.is_none() {
+                self.fault = fault.map(Box::new);
+            }
+        }
+        Ok(DisplayEnd {
+            fault: self.fault.map(|fault| *fault),
+        })
+    }
+}

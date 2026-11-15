@@ -9,6 +9,7 @@ members = [
     "crates/compute",
     "crates/net",
     "client/replica",
+    "client/render",
     "server/worldgen",
     "server/world",
     "server/host",
