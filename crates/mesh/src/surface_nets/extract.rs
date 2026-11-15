@@ -7,7 +7,7 @@ use crate::{
 
 use super::{
     SurfaceScratch,
-    scratch::{CELL_EDGE, CHUNK, SAMPLE_EDGE, linear},
+    scratch::{CELL_EDGE, CHUNK, linear},
 };
 
 /// 从已绑定的格心采样提取自然曲面，所有输出坐标相对归属 Chunk，单位是格。
@@ -52,16 +52,12 @@ struct Extractor<'a> {
     mesh: MeshBuilder,
 }
 impl Extractor<'_> {
-    fn sample(&self, index: [usize; 3]) -> NaturalSample {
-        self.scratch.samples[linear(index, SAMPLE_EDGE)]
-    }
-
     fn edge(&mut self, min: [u8; 3], axis: usize) -> Result<(), MeshError> {
         let lower = min.map(|value| usize::from(value) + usize::from(NATURAL_HALO));
         let mut upper = lower;
         upper[axis] += 1;
-        let inside = self.sample(lower).is_inside();
-        if inside == self.sample(upper).is_inside() {
+        let inside = self.scratch.field.sample(lower).is_inside();
+        if inside == self.scratch.field.sample(upper).is_inside() {
             return Ok(());
         }
         let b = (axis + 1) % 3;
@@ -93,16 +89,11 @@ impl Extractor<'_> {
             return Ok(index);
         }
         let base = cell.map(|coord| usize::from(coord) + usize::from(NATURAL_HALO) - 1);
-        let samples = std::array::from_fn(|corner| self.sample(corner_index(base, corner)));
+        let samples = self.scratch.field.cell(base);
         let fraction = intersections(&samples).ok_or(MeshError::IncompleteCell {
             index: cell.map(|value| i32::from(value) - 1),
         })?;
-        let gradient = self.gradient(base, fraction);
-        let length_squared: f64 = gradient.into_iter().map(|value| value * value).sum();
-        let normal = (length_squared > 0.0).then(|| {
-            let length = length_squared.sqrt();
-            gradient.map(|value| value / length)
-        });
+        let normal = self.scratch.field.normal(base, fraction);
         let index = cell.map(|value| i32::from(value) - 1);
         let vertex = NaturalVertex {
             fraction,
@@ -113,39 +104,6 @@ impl Extractor<'_> {
         self.scratch.vertices[slot] = Some(id);
         Ok(id)
     }
-
-    fn gradient(&self, base: [usize; 3], fraction: [f64; 3]) -> [f64; 3] {
-        let mut gradient = [0.0; 3];
-        for corner in 0..8 {
-            let center = corner_index(base, corner);
-            let weight = fraction
-                .iter()
-                .enumerate()
-                .map(|(axis, &value)| {
-                    if corner & (1 << axis) == 0 {
-                        1.0 - value
-                    } else {
-                        value
-                    }
-                })
-                .product::<f64>();
-            for axis in 0..3 {
-                let mut lower = center;
-                let mut upper = center;
-                lower[axis] -= 1;
-                upper[axis] += 1;
-                gradient[axis] += weight
-                    * (f64::from(self.sample(upper).density())
-                        - f64::from(self.sample(lower).density()))
-                    * 0.5;
-            }
-        }
-        gradient
-    }
-}
-
-fn corner_index(base: [usize; 3], corner: usize) -> [usize; 3] {
-    std::array::from_fn(|axis| base[axis] + usize::from(corner & (1 << axis) != 0))
 }
 
 fn intersections(samples: &[NaturalSample; 8]) -> Option<[f64; 3]> {

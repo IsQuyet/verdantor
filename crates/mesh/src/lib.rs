@@ -2,6 +2,7 @@
 
 mod error;
 mod geometry;
+mod natural_field;
 mod neighborhood;
 mod surface_nets;
 

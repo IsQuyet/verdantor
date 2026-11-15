@@ -1,21 +1,21 @@
 use space::CHUNK_LEVEL;
-use voxel::{MemoryUsage, NaturalSample};
+use voxel::MemoryUsage;
 
-use crate::{ChunkNeighborhood, MeshError};
+use crate::{ChunkNeighborhood, MeshError, natural_field::NaturalField};
 
-pub(super) use crate::neighborhood::NATURAL_SAMPLE_EDGE as SAMPLE_EDGE;
+pub(super) use crate::natural_field::linear;
 pub(super) const CHUNK: u8 = 1 << CHUNK_LEVEL;
 pub(super) const CELL_EDGE: usize = (1 << CHUNK_LEVEL) + 1;
 
 /// 单个 Surface Nets 任务的可复用私有缓冲，不含输出网格或可变世界引用。
 #[derive(Debug, Default)]
 pub struct SurfaceScratch {
-    pub(super) samples: Vec<NaturalSample>,
+    pub(super) field: NaturalField,
     pub(super) vertices: Vec<Option<u32>>,
 }
 impl SurfaceScratch {
     pub(super) fn prepare(&mut self, neighborhood: &ChunkNeighborhood) -> Result<bool, MeshError> {
-        let may_cross = neighborhood.decode_natural(&mut self.samples)?;
+        let may_cross = self.field.prepare(neighborhood)?;
         if may_cross {
             self.vertices.resize(CELL_EDGE.pow(3), None);
             self.vertices.fill(None);
@@ -28,12 +28,8 @@ impl SurfaceScratch {
     pub fn memory_usage(&self) -> MemoryUsage {
         MemoryUsage {
             inline_bytes: size_of::<Self>(),
-            heap_bytes: self.samples.capacity() * size_of::<NaturalSample>()
+            heap_bytes: self.field.memory_usage().heap_bytes
                 + self.vertices.capacity() * size_of::<Option<u32>>(),
         }
     }
-}
-
-pub(super) const fn linear([x, y, z]: [usize; 3], edge: usize) -> usize {
-    x + edge * (y + edge * z)
 }
