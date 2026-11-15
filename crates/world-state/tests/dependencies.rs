@@ -6,8 +6,8 @@ use content::{CompiledContent, ContentChunk, PackSource, compile};
 use space::{ChunkKey, SpaceId};
 use voxel::{ChunkData, ColumnKind, Lookup, VoxelSample};
 use world_state::{
-    ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch, SourceManifest,
-    StateError, WorldId, WorldRun,
+    ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, ContextStatus, GenerationId, RunEpoch,
+    SourceManifest, StateError, WorldId, WorldRun,
 };
 
 fn run() -> WorldRun {
@@ -31,6 +31,67 @@ fn snapshot(x: i64, versions: [u64; 3], changed: u64) -> ChunkSnapshot {
         CommitPoint::new(run(), CommitSeq::new(changed)),
     )
     .unwrap()
+}
+
+#[test]
+fn 显示可解释性不要求列版本最新但输入缺失不能冒充兼容() {
+    let baseline = snapshot(0, [0; 3], 0);
+    let changed = snapshot(0, [1, 0, 0], 1);
+    let mut sources = SourceManifest::new(run(), content());
+    sources.record(&baseline, ColumnKind::Natural).unwrap();
+    assert!(!sources.matches(|_| Lookup::Known(&changed)));
+    assert_eq!(
+        sources.context_status(|_| Lookup::Known(&changed)),
+        ContextStatus::Compatible
+    );
+    assert_eq!(
+        sources.context_status(|_| Lookup::NotResident),
+        ContextStatus::Missing
+    );
+    let redefined = ChunkSnapshot::baseline(
+        run(),
+        key(0),
+        GenerationId::from_hash(blake3::hash(b"redefined")),
+        baseline.data().clone(),
+    );
+    assert_eq!(
+        sources.context_status(|_| Lookup::Known(&redefined)),
+        ContextStatus::Changed
+    );
+}
+
+#[test]
+fn 已确认上下文变化优先于其他区域暂时缺失() {
+    let first = snapshot(0, [0; 3], 0);
+    let second = snapshot(1, [0; 3], 0);
+    let foreign = ChunkSnapshot::baseline(
+        WorldRun {
+            epoch: run().epoch.next().unwrap(),
+            ..run()
+        },
+        key(1),
+        second.generation(),
+        second.data().clone(),
+    );
+    let mut sources = SourceManifest::new(run(), content());
+    sources.record(&first, ColumnKind::Natural).unwrap();
+    sources.record(&second, ColumnKind::Natural).unwrap();
+    assert_eq!(
+        sources.context_status(|key| if key == first.key() {
+            Lookup::NotResident
+        } else {
+            Lookup::Known(&second)
+        }),
+        ContextStatus::Missing
+    );
+    assert_eq!(
+        sources.context_status(|key| if key == first.key() {
+            Lookup::NotResident
+        } else {
+            Lookup::Known(&foreign)
+        }),
+        ContextStatus::Changed
+    );
 }
 
 #[test]

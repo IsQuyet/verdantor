@@ -12,5 +12,5 @@ mod version;
 pub use error::StateError;
 pub use identity::{GenerationId, RunEpoch, WorldId, WorldRun};
 pub use snapshot::ChunkSnapshot;
-pub use source::SourceManifest;
+pub use source::{ContextStatus, SourceManifest};
 pub use version::{ColumnVersion, CommitPoint, CommitSeq, SavedWatermark};

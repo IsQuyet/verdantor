@@ -13,6 +13,17 @@ struct ChunkSource {
     columns: [Option<ColumnVersion>; 3],
 }
 
+/// 已登记来源的运行与解释上下文是否仍可用于派生结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextStatus {
+    /// 已登记区域都可查询，运行、生成和内容解释仍相同，不代表列版本最新。
+    Compatible,
+    /// 至少一个来源当前不可查询，且没有已确认的上下文变化。
+    Missing,
+    /// 已确认至少一个来源的区域、运行、生成或内容解释不再匹配。
+    Changed,
+}
+
 /// 一次派生计算实际读取的区域列及其解释上下文，不把发布切点当成内容版本。
 ///
 /// 未读取的列不形成依赖。来源复核只判等，不根据列标记的数值大小猜测新旧。
@@ -84,16 +95,44 @@ impl SourceManifest {
             let Lookup::Known(current) = lookup(source.key) else {
                 return false;
             };
-            current.key() == source.key
-                && current.changed_at().run() == self.run
-                && current.data().content().id() == self.content.id()
-                && current.generation() == source.generation
+            self.same_context(source, current)
                 && source
                     .columns
                     .iter()
                     .zip(current.column_versions())
                     .all(|(expected, actual)| expected.is_none_or(|expected| expected == actual))
         })
+    }
+
+    /// 单独核对解释上下文，不因列版本已前进就把可渐进更新的显示结果判为不可解释。
+    ///
+    /// Missing 不等于 Changed，已确认变化优先于其他来源暂时缺失。
+    /// 本方法不能代替权威或交互成果所需的完整列来源复核。
+    #[must_use]
+    pub fn context_status<'a>(
+        &self,
+        mut lookup: impl FnMut(ChunkKey) -> Lookup<&'a ChunkSnapshot>,
+    ) -> ContextStatus {
+        let mut missing = false;
+        for source in &self.chunks {
+            match lookup(source.key) {
+                Lookup::Known(current) if self.same_context(source, current) => {}
+                Lookup::Known(_) => return ContextStatus::Changed,
+                Lookup::NotResident => missing = true,
+            }
+        }
+        if missing {
+            ContextStatus::Missing
+        } else {
+            ContextStatus::Compatible
+        }
+    }
+
+    fn same_context(&self, source: &ChunkSource, current: &ChunkSnapshot) -> bool {
+        current.key() == source.key
+            && current.changed_at().run() == self.run
+            && current.data().content().id() == self.content.id()
+            && current.generation() == source.generation
     }
 
     /// 整次计算绑定的世界运行。
