@@ -1,0 +1,251 @@
+//! 真实地形经服务端供给、确认副本和共享计算池成为客户端显示网格。
+
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use bevy_app::{App, Update};
+use bevy_ecs::{prelude::ResMut, schedule::IntoScheduleConfigs};
+use content::{PackSource, compile};
+use host::{
+    ServerConfig, ServerConnection, ServerExitReason, ServerHandle, SessionLimits, TickBudget,
+    spawn_server,
+};
+use net::{LocalLimits, QueueLimits, SessionId, local_connection};
+use rayon::ThreadPoolBuilder;
+use render::{DisplayBudget, DisplayLimits, DisplayTarget, NaturalDisplay};
+use replica::{
+    ClientLimits, ClientSession, ClientSet, ConnectionStatus, GroupId, ReplicaLimits, SyncState,
+    install_client,
+};
+use space::{ChunkKey, RegionId, SpaceId, VoxelBox};
+use voxel::Lookup;
+use world::ResidencyLimits;
+use world_state::{RunEpoch, WorldId, WorldRun};
+use worldgen::{TerrainBindings, TerrainGenerator, TerrainParameters};
+
+const GROUP: GroupId = GroupId(0);
+fn count(value: usize) -> NonZeroUsize {
+    NonZeroUsize::new(value).unwrap()
+}
+fn adopt(mut session: ResMut<'_, ClientSession>) {
+    let now = Instant::now();
+    while let Some(candidate) = session.prepare(GROUP, now).unwrap() {
+        session.adopt(GROUP, candidate, now).unwrap();
+    }
+}
+fn display(mut display: ResMut<'_, NaturalDisplay>) {
+    display
+        .advance(DisplayBudget {
+            results: 8,
+            requests: 8,
+        })
+        .unwrap();
+}
+fn roots(x: i64) -> [ChunkKey; 2] {
+    [-1, 0].map(|y| ChunkKey::new(SpaceId(1), [x, y, 0]).unwrap())
+}
+fn request(x: i64) -> VoxelBox {
+    let [lower, upper] = roots(x);
+    VoxelBox::new(
+        lower.checked_offset([-1; 3]).unwrap().origin(),
+        RegionId::from(upper.checked_offset([1; 3]).unwrap()).max_inclusive(),
+    )
+    .unwrap()
+}
+fn server_config(run: WorldRun) -> ServerConfig {
+    ServerConfig {
+        run,
+        residency: ResidencyLimits {
+            max_interest_work: count(64),
+            max_in_flight: count(4),
+            max_resident_chunks: count(64),
+            max_resident_bytes: count(4_000_000),
+        },
+        generation_capacity: count(4),
+        tick_interval: Duration::from_millis(1),
+        tick: TickBudget {
+            requests_per_connection: count(4),
+            generation_results: count(4),
+            generation_requests: count(4),
+            sends_per_connection: count(16),
+            evictions: count(32),
+        },
+        sessions: SessionLimits {
+            connections: count(1),
+            subscriptions_per_connection: count(1),
+            pending_payload_bytes: count(4_000_000),
+            max_wait: Duration::from_secs(15),
+        },
+    }
+}
+fn client_limits() -> ClientLimits {
+    ClientLimits {
+        groups: count(1),
+        receive_control: count(8),
+        receive_chunks: count(32),
+        send_control: count(4),
+        resync_attempts: count(2),
+        replica: ReplicaLimits {
+            pending_batches: count(4),
+            chunks_per_batch: count(64),
+            staged_chunks: count(64),
+            staged_bytes: count(4_000_000),
+            confirmed_chunks: count(64),
+            confirmed_bytes: count(4_000_000),
+            max_wait: Duration::from_secs(15),
+        },
+    }
+}
+fn setup(run: WorldRun) -> (App, ServerHandle, Arc<TerrainGenerator>) {
+    let session = SessionId::new(uuid::Uuid::from_u128(12));
+    let pack = PackSource::parse(
+        include_str!("../../../content/verdantor.base/manifest.json"),
+        include_str!("../../../content/verdantor.base/definitions.json"),
+    )
+    .unwrap();
+    let content = Arc::new(compile(&[pack]).unwrap());
+    let generator = Arc::new(
+        TerrainGenerator::new(
+            Arc::clone(&content),
+            TerrainParameters::default(),
+            &TerrainBindings::default(),
+        )
+        .unwrap(),
+    );
+    let shared = Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap());
+    let queue = QueueLimits {
+        messages: count(32),
+        bytes: count(4_000_000),
+    };
+    let (client, server) = local_connection(LocalLimits {
+        requests: queue,
+        control: queue,
+        chunks: queue,
+    });
+    let host = spawn_server(
+        server_config(run),
+        Arc::clone(&generator),
+        Arc::clone(&shared),
+        vec![ServerConnection::new(session, server)],
+    )
+    .unwrap();
+    let mut app = App::new();
+    install_client(
+        &mut app,
+        ClientSession::new(run, content, session, client_limits(), client),
+    )
+    .unwrap();
+    app.add_systems(Update, adopt.in_set(ClientSet::Adopt));
+    app.insert_resource(NaturalDisplay::new(
+        run,
+        Arc::clone(&shared),
+        DisplayLimits {
+            max_targets: count(8),
+            max_in_flight: count(4),
+            max_input_bytes: count(16_000_000),
+            max_meshes: count(8),
+            max_mesh_bytes: count(16_000_000),
+        },
+    ));
+    app.add_systems(Update, display.after(ClientSet::Adopt));
+    (app, host, generator)
+}
+
+#[test]
+fn 移动后的真实自然网格只来自确认输入且两端共用计算线程预算() {
+    let run = WorldRun {
+        world: WorldId::new(uuid::Uuid::from_u128(11)),
+        epoch: RunEpoch::FIRST,
+    };
+    let (mut app, host, generator) = setup(run);
+    let mut held = None;
+    for (cycle, x) in [0, 2].into_iter().enumerate() {
+        let bounds = request(x);
+        let subscription = app
+            .world_mut()
+            .resource_mut::<ClientSession>()
+            .request(GROUP, bounds, bounds, 0)
+            .unwrap();
+        assert_eq!(
+            subscription.serial(),
+            NonZeroU64::new(u64::try_from(cycle + 1).unwrap()).unwrap()
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            app.update();
+            let session = app.world().resource::<ClientSession>();
+            assert_eq!(session.status(), ConnectionStatus::Online);
+            let replica = session.replica(GROUP).unwrap();
+            if replica.state() == SyncState::Following
+                && replica.confirmed().subscription() == subscription
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "真实区域供给未及时完成");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let view = Arc::clone(
+            app.world()
+                .resource::<ClientSession>()
+                .replica(GROUP)
+                .unwrap()
+                .confirmed(),
+        );
+        assert_eq!(view.len(), 36);
+        let targets = roots(x).map(|key| DisplayTarget {
+            key,
+            view: Arc::clone(&view),
+        });
+        app.world_mut()
+            .resource_mut::<NaturalDisplay>()
+            .set_targets(targets[0].key, &targets)
+            .unwrap();
+        loop {
+            app.update();
+            let display = app.world().resource::<NaturalDisplay>();
+            if targets
+                .iter()
+                .all(|target| matches!(display.displayed(target.key), Lookup::Known(_)))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "真实自然曲面未及时构建");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let display = app.world().resource::<NaturalDisplay>();
+        let mut triangles = 0;
+        for root in roots(x) {
+            let Lookup::Known(record) = display.displayed(root) else {
+                panic!("已安装自然显示");
+            };
+            assert!(record.mesh().sources().matches(|key| view.snapshot(key)));
+            assert_eq!(record.mesh().sources().run_id(), run);
+            assert_eq!(record.mesh().geometry().key(), root);
+            triangles += record.mesh().geometry().indices().len() / 3;
+        }
+        assert!(triangles > 0);
+        if cycle == 0 {
+            let Lookup::Known(record) = display.displayed(roots(x)[0]) else {
+                panic!("首个结果");
+            };
+            held = Some(record.clone());
+        } else {
+            assert!(matches!(
+                display.displayed(roots(0)[0]),
+                Lookup::NotResident
+            ));
+        }
+    }
+    let held = held.unwrap();
+    assert!(!held.mesh().geometry().indices().is_empty());
+    let display = app.world_mut().remove_resource::<NaturalDisplay>().unwrap();
+    assert!(display.shutdown().wait().unwrap().fault.is_none());
+    let report = host.shutdown().wait().unwrap();
+    assert!(matches!(report.reason, ServerExitReason::Stopped));
+    assert!(report.connections[0].disconnected.is_none());
+    assert_eq!(Arc::strong_count(&generator), 1);
+}

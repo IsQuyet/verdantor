@@ -1236,6 +1236,7 @@ dependencies = [
  "host",
  "net",
  "rayon",
+ "render",
  "replica",
  "space",
  "uuid",
