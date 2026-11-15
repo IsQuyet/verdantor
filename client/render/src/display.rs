@@ -138,6 +138,7 @@ struct Entry {
 }
 struct InFlight {
     key: ChunkKey,
+    method: NaturalMethod,
     input_bytes: usize,
 }
 
@@ -149,6 +150,7 @@ struct InFlight {
 pub struct NaturalDisplay {
     identity: Arc<()>,
     run: WorldRun,
+    method: NaturalMethod,
     limits: DisplayLimits,
     center: Option<ChunkKey>,
     next_ticket: Option<NonZeroU64>,
@@ -164,6 +166,7 @@ impl NaturalDisplay {
         Self {
             identity: Arc::new(()),
             run,
+            method: NaturalMethod::default(),
             limits,
             center: None,
             next_ticket: Some(NonZeroU64::MIN),
@@ -172,6 +175,34 @@ impl NaturalDisplay {
             executor: ComputeExecutor::new(pool, limits.max_in_flight),
             fault: None,
         }
+    }
+
+    /// 当前显示用途采用的自然曲面提取方式。
+    #[must_use]
+    pub const fn method(&self) -> NaturalMethod {
+        self.method
+    }
+
+    /// 切换提取方式，保留确认输入并撤下旧方式的 CPU 结果。
+    ///
+    /// 旧在途任务仍占物理容量和输入预算，回报消费后才释放，不会作为新方式的结果采用。
+    /// 相同方式不改变票号、工作状态或已安装结果。
+    ///
+    /// # Errors
+    ///
+    /// 任务域已经失败时保留原方式并返回故障。
+    pub fn set_method(&mut self, method: NaturalMethod) -> Result<(), DisplayError> {
+        if let Some(fault) = &self.fault {
+            return Err(fault.clone());
+        }
+        if self.method != method {
+            self.method = method;
+            for entry in self.entries.values_mut() {
+                entry.displayed = None;
+                entry.work = WorkState::Idle;
+            }
+        }
+        Ok(())
     }
 
     /// 替换有限目标集，输入预检失败时保留原需求和显示。
@@ -339,8 +370,12 @@ impl NaturalDisplay {
                 progress.stale += 1;
                 continue;
             };
-            if physical.key != tag.key {
+            if physical.key != tag.key || physical.method != tag.method {
                 return Err(DisplayError::ResultSource { key: tag.key });
+            }
+            if tag.method != self.method {
+                progress.stale += 1;
+                continue;
             }
             let Some(entry) = self.entries.get_mut(&tag.key) else {
                 progress.stale += 1;
@@ -360,7 +395,7 @@ impl NaturalDisplay {
             })?;
             if mesh.geometry().key() != tag.key
                 || mesh.sources().run_id() != self.run
-                || mesh.method() != NaturalMethod::SurfaceNets
+                || mesh.method() != tag.method
             {
                 return Err(DisplayError::ResultSource { key: tag.key });
             }
@@ -485,16 +520,22 @@ impl NaturalDisplay {
             let serial = self.next_ticket.ok_or(DisplayError::TicketExhausted)?;
             self.next_ticket = serial.checked_add(1);
             let ticket = DisplayTicket(serial);
-            let tag = TaskKey { key, ticket };
+            let method = self.method;
+            let tag = TaskKey {
+                key,
+                ticket,
+                method,
+            };
             match self
                 .executor
-                .try_submit(TaskInput::new(tag, MeshTask { input }))
+                .try_submit(TaskInput::new(tag, MeshTask { input, method }))
             {
                 Ok(()) => {
                     self.in_flight.insert(
                         ticket,
                         InFlight {
                             key,
+                            method,
                             input_bytes: bytes,
                         },
                     );

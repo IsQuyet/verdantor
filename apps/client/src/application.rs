@@ -66,6 +66,10 @@ fn build_and_run(
     session: ClientSession,
     threads: ThreadBudget,
 ) -> Result<AppExit, Box<dyn Error>> {
+    let method = runtime
+        .display()
+        .map(render::NaturalDisplay::method)
+        .ok_or("显示任务域在图形装配前已关闭")?;
     let mut app = App::new();
     app.insert_resource(runtime);
     app.add_plugins(
@@ -75,7 +79,7 @@ fn build_and_run(
             })
             .set(WindowPlugin {
                 primary_window: Some(Window {
-                    title: "Verdantor — 自然曲面".to_owned(),
+                    title: format!("Verdantor — {method:?}"),
                     resolution: (1280, 720).into(),
                     present_mode: PresentMode::AutoVsync,
                     ..default()
@@ -112,7 +116,7 @@ fn build_and_run(
     });
     app.add_systems(Startup, lighting);
     info!(
-        "工作线程预算：共享生成与网格 {}，Bevy {}。WASD/QE 移动，按住右键转向，Esc 退出",
+        "工作线程预算：共享生成与网格 {}，Bevy {}，提取器 {method:?}。WASD/QE 移动，按住右键转向，Esc 退出",
         threads.shared, threads.bevy
     );
     Ok(app.run())

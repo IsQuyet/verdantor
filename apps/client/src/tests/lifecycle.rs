@@ -8,6 +8,7 @@ use std::{
 
 use bevy::prelude::*;
 use host::{ServerExitReason, ServerHandle};
+use mesh::NaturalMethod;
 use rayon::ThreadPoolBuilder;
 use render::{DisplayLimits, NaturalChunk, NaturalDisplay, NaturalScene, SceneLimits};
 use replica::{ClientSession, GroupId, install_client};
@@ -69,6 +70,7 @@ fn headless() -> (App, ServerHandle, mpsc::Receiver<ShutdownReport>) {
     let options = Options {
         packs: vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../content/verdantor.base")],
         smoke_frames: None,
+        mesher: mesh::NaturalMethod::default(),
     };
     let Integrated {
         session,
@@ -125,6 +127,99 @@ fn await_position(app: &mut App, serial: u64, minimum_x: i64) {
         );
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+fn await_method(app: &mut App, method: NaturalMethod) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        app.update();
+        let mut query = app.world_mut().query::<(&NaturalChunk, &Mesh3d)>();
+        let world = app.world();
+        let display = world.resource::<ClientRuntime>().display().unwrap();
+        let assets = world.resource::<Assets<Mesh>>();
+        let ready = world
+            .resource::<NaturalScene<StandardMaterial>>()
+            .stats()
+            .visible_meshes
+            > 0
+            && query.iter(world).all(|(chunk, handle)| {
+                let voxel::Lookup::Known(record) = display.displayed(chunk.0) else {
+                    return false;
+                };
+                if record.mesh().method() != method {
+                    return false;
+                }
+                let expected = render::prepare_natural_mesh(record.mesh().geometry()).unwrap();
+                assets.get(&handle.0).is_some_and(|actual| {
+                    actual.attribute(Mesh::ATTRIBUTE_POSITION)
+                        == expected.mesh().attribute(Mesh::ATTRIBUTE_POSITION)
+                })
+            });
+        if ready {
+            break;
+        }
+        assert!(Instant::now() < deadline, "正式系统未完成提取方式切换");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn 正式系统按热键切换同一确认世界且立即撤下旧方式实体() {
+    let (mut app, host, completed) = headless();
+    await_position(&mut app, 1, 0);
+    let confirmed = Arc::clone(
+        app.world()
+            .resource::<ClientSession>()
+            .replica(GroupId(0))
+            .unwrap()
+            .confirmed(),
+    );
+    for (key, method) in [
+        (KeyCode::Digit2, NaturalMethod::MarchingCubes),
+        (KeyCode::Digit1, NaturalMethod::SurfaceNets),
+    ] {
+        let mut query = app
+            .world_mut()
+            .query_filtered::<Entity, With<NaturalChunk>>();
+        let old_entities: Vec<_> = query.iter(app.world()).collect();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(key);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        assert_eq!(
+            app.world()
+                .resource::<ClientRuntime>()
+                .display()
+                .unwrap()
+                .method(),
+            method
+        );
+        assert!(
+            old_entities
+                .into_iter()
+                .all(|entity| app.world().get_entity(entity).is_err())
+        );
+        await_method(&mut app, method);
+        let current = app
+            .world()
+            .resource::<ClientSession>()
+            .replica(GroupId(0))
+            .unwrap()
+            .confirmed();
+        assert!(Arc::ptr_eq(&confirmed, current));
+    }
+    host.request_stop();
+    drop(app);
+    let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(report.fault.is_none(), "{:?}", report.fault);
+    assert!(report.shutdown.wait().unwrap().fault.is_none());
+    assert!(matches!(
+        host.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
 }
 
 #[test]

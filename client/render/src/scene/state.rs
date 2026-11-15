@@ -9,6 +9,7 @@ use bevy_ecs::prelude::{Commands, Component, Entity, Resource};
 use bevy_mesh::{Mesh, Mesh3d};
 use bevy_pbr::{Material, MeshMaterial3d};
 use bevy_transform::components::Transform;
+use mesh::NaturalMethod;
 use space::{ChunkKey, Frame};
 use voxel::Lookup;
 use world_state::{ContextStatus, SourceManifest};
@@ -31,6 +32,7 @@ struct Rendered {
 }
 struct Entry {
     ticket: DisplayTicket,
+    method: NaturalMethod,
     sources: SourceManifest,
     rendered: Option<Rendered>,
 }
@@ -176,10 +178,11 @@ impl<M: Material> NaturalScene<M> {
             .entries
             .iter()
             .filter_map(|(&key, entry)| {
-                matches!(
-                    display.source_status(key, &entry.sources),
-                    None | Some(ContextStatus::Changed)
-                )
+                (entry.method != display.method()
+                    || matches!(
+                        display.source_status(key, &entry.sources),
+                        None | Some(ContextStatus::Changed)
+                    ))
                 .then_some(key)
             })
             .collect();
@@ -195,8 +198,9 @@ impl<M: Material> NaturalScene<M> {
         });
         if self.pending.as_ref().is_some_and(|pending| {
             let key = pending.asset.key();
-            display.source_status(key, pending.record.mesh().sources())
-                != Some(ContextStatus::Compatible)
+            pending.record.mesh().method() != display.method()
+                || display.source_status(key, pending.record.mesh().sources())
+                    != Some(ContextStatus::Compatible)
                 || self
                     .entries
                     .get(&key)
@@ -339,6 +343,7 @@ impl<M: Material> NaturalScene<M> {
             key,
             Entry {
                 ticket: pending.record.ticket(),
+                method: pending.record.mesh().method(),
                 sources: pending.record.mesh().sources().clone(),
                 rendered,
             },

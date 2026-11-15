@@ -74,7 +74,8 @@ pub(crate) fn start(options: &Options) -> Result<Integrated, Box<dyn Error>> {
         },
     });
     let session = ClientSession::new(run, content, session_id, client_limits, client);
-    let display = NaturalDisplay::new(run, Arc::clone(&shared), display_limits);
+    let mut display = NaturalDisplay::new(run, Arc::clone(&shared), display_limits);
+    display.set_method(options.mesher)?;
     let host = spawn_server(
         server_config,
         generator,

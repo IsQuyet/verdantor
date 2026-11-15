@@ -18,6 +18,7 @@ use bevy_mesh::{Mesh, Mesh3d};
 use bevy_pbr::{MeshMaterial3d, StandardMaterial};
 use bevy_transform::components::Transform;
 use content::{CompiledContent, ContentChunk, PackSource, compile};
+use mesh::NaturalMethod;
 use net::{
     BatchChange, BatchId, BatchManifest, ChunkResult, ServerControl, SessionId, SubscriptionId,
 };
@@ -34,6 +35,67 @@ use world_state::{
     ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, ContextStatus, GenerationId, RunEpoch,
     WorldId, WorldRun,
 };
+
+#[test]
+fn 切换方式立即撤下旧实体并丢弃旧方式的准备结果() {
+    let fixture = Fixture::new();
+    let view = fixture.view(8, 1, 1);
+    let roots = [key(0), key(1)];
+    let mut display = fixture.display(&view, &roots);
+    let mut scene = SceneFixture::new(&display, 2);
+    let frame = Frame::from(key(0));
+    let required = upload_bytes(&display, key(0));
+    let first = scene
+        .advance(
+            &display,
+            frame,
+            SceneBudget {
+                upload_bytes: required,
+                ..budget()
+            },
+        )
+        .unwrap();
+    assert_eq!(first.installed, 1);
+    assert!(scene.scene.stats().pending);
+    let old_entity = scene.entity(key(0));
+    let old_handle = scene.handle(old_entity);
+    display.set_method(NaturalMethod::MarchingCubes).unwrap();
+    scene
+        .advance(&display, frame, SceneBudget::default())
+        .unwrap();
+    let stats = scene.scene.stats();
+    assert_eq!(stats.visible_meshes, 0);
+    assert_eq!(stats.retired, 1);
+    assert!(!stats.pending);
+    assert!(scene.world.get_entity(old_entity).is_err());
+    assert!(scene.assets.get(&old_handle).is_some());
+    await_meshes(&mut display, &roots);
+    let installed = scene
+        .advance(
+            &display,
+            frame,
+            SceneBudget {
+                removals: 1,
+                ..budget()
+            },
+        )
+        .unwrap();
+    assert_eq!((installed.removed, installed.installed), (1, 2));
+    assert_eq!(scene.scene.stats().visible_meshes, 2);
+    assert!(scene.assets.get(&old_handle).is_none());
+    for root in roots {
+        let current = record(&display, root);
+        assert_eq!(current.mesh().method(), NaturalMethod::MarchingCubes);
+        let vertices = current.mesh().geometry().vertices().len();
+        let entity = scene.entity(root);
+        let handle = scene.handle(entity);
+        assert_eq!(
+            scene.assets.get(&handle).unwrap().count_vertices(),
+            vertices
+        );
+    }
+    assert!(display.shutdown().wait().unwrap().fault.is_none());
+}
 
 fn count(value: usize) -> NonZeroUsize {
     NonZeroUsize::new(value).unwrap()

@@ -15,6 +15,7 @@ path = "src/main.rs"
 bevy.workspace = true
 content = { path = "../../crates/content" }
 host = { path = "../../server/host" }
+mesh = { path = "../../crates/mesh" }
 net = { path = "../../crates/net" }
 rayon.workspace = true
 render = { path = "../../client/render" }

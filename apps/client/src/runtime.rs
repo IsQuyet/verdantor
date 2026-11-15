@@ -7,6 +7,7 @@ use std::{
 use bevy::{
     prelude::*,
     render::view::screenshot::{Screenshot, ScreenshotCaptured},
+    window::PrimaryWindow,
 };
 use render::{
     DisplayBudget, DisplayShutdown, DisplayTarget, NaturalDisplay, NaturalScene, SceneBudget,
@@ -17,7 +18,7 @@ use space::{CHUNK_EDGE, CHUNK_LEVEL, ChunkKey, RegionId, SpaceError, VoxelBox};
 
 use crate::{
     camera::{CameraFrame, FlyCamera},
-    config::VISIBLE_RADIUS,
+    config::{MESHERS, VISIBLE_RADIUS},
 };
 
 const GROUP: GroupId = GroupId(0);
@@ -120,7 +121,10 @@ pub(crate) fn install(app: &mut App) {
             .chain(),
     );
     app.add_systems(Update, adopt.in_set(ClientSet::Adopt));
-    app.add_systems(Update, demand.in_set(ClientWork::Demand));
+    app.add_systems(
+        Update,
+        (select_mesher, demand).chain().in_set(ClientWork::Demand),
+    );
     app.add_systems(Update, geometry.in_set(ClientWork::Geometry));
     app.add_systems(Update, upload.in_set(ClientWork::Upload));
     app.add_systems(Update, monitor.in_set(ClientWork::Exit));
@@ -146,6 +150,34 @@ fn adopt(mut session: ResMut<'_, ClientSession>, runtime: Res<'_, ClientRuntime>
                 break;
             }
         }
+    }
+}
+
+fn select_mesher(
+    keys: Res<'_, ButtonInput<KeyCode>>,
+    mut runtime: ResMut<'_, ClientRuntime>,
+    mut windows: Query<'_, '_, &mut Window, With<PrimaryWindow>>,
+) {
+    if runtime.fault.is_some() {
+        return;
+    }
+    let keys = keys.into_inner();
+    let Some(choice) = MESHERS.iter().find(|choice| keys.just_pressed(choice.key)) else {
+        return;
+    };
+    let Some(display) = runtime.display.as_mut() else {
+        return;
+    };
+    let changed = display.method() != choice.method;
+    if let Err(error) = display.set_method(choice.method) {
+        runtime.fail(error.to_string());
+        return;
+    }
+    if changed {
+        for mut window in &mut windows {
+            window.title = format!("Verdantor — {:?}", choice.method);
+        }
+        info!("自然曲面提取器切换为 {:?}", choice.method);
     }
 }
 

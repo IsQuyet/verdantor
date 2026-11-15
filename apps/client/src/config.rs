@@ -4,15 +4,55 @@ use std::{
     path::PathBuf,
 };
 
+use bevy::input::keyboard::KeyCode;
+use mesh::NaturalMethod;
+
 pub(crate) const VISIBLE_RADIUS: usize = 2;
 pub(crate) const DISPLAY_CHUNKS: usize = (2 * VISIBLE_RADIUS + 1).pow(3);
 pub(crate) const INPUT_CHUNKS: usize = (2 * VISIBLE_RADIUS + 3).pow(3);
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MesherChoice {
+    pub name: &'static str,
+    pub key: KeyCode,
+    pub method: NaturalMethod,
+}
+
+pub(crate) const MESHERS: [MesherChoice; 2] = [
+    MesherChoice {
+        name: "sn",
+        key: KeyCode::Digit1,
+        method: NaturalMethod::SurfaceNets,
+    },
+    MesherChoice {
+        name: "mc",
+        key: KeyCode::Digit2,
+        method: NaturalMethod::MarchingCubes,
+    },
+];
+
+pub(crate) fn mesher_names() -> String {
+    MESHERS
+        .iter()
+        .map(|choice| choice.name)
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+pub(crate) fn mesher_keys() -> String {
+    MESHERS
+        .iter()
+        .map(|choice| format!("{:?}={}", choice.key, choice.name))
+        .collect::<Vec<_>>()
+        .join("，")
+}
 
 /// 客户端入口参数，内容路径始终保留操作系统的原始表示。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Options {
     pub packs: Vec<PathBuf>,
     pub smoke_frames: Option<NonZeroU32>,
+    pub mesher: NaturalMethod,
 }
 
 impl Options {
@@ -21,11 +61,31 @@ impl Options {
         let mut args = args.into_iter();
         let mut packs = Vec::new();
         let mut smoke_frames = None;
+        let mut mesher = None;
         while let Some(argument) = args.next() {
             match argument.to_str() {
                 Some("--help") => return Ok(None),
                 Some("--pack") => {
                     packs.push(PathBuf::from(option_value(&mut args, "--pack")?));
+                }
+                Some("--mesher") => {
+                    if mesher.is_some() {
+                        return Err("--mesher 不能重复指定".to_owned());
+                    }
+                    let value = option_value(&mut args, "--mesher")?;
+                    mesher = Some(
+                        MESHERS
+                            .iter()
+                            .find(|choice| value == choice.name)
+                            .map(|choice| choice.method)
+                            .ok_or_else(|| {
+                                format!(
+                                    "--mesher 必须是 {}，实际为 {}",
+                                    mesher_names(),
+                                    value.display()
+                                )
+                            })?,
+                    );
                 }
                 Some("--smoke-frames") => {
                     if smoke_frames.is_some() {
@@ -59,6 +119,7 @@ impl Options {
         Ok(Some(Self {
             packs,
             smoke_frames,
+            mesher: mesher.unwrap_or_default(),
         }))
     }
 }
@@ -98,6 +159,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn 提取器参数与热键采用同一份选择定义() {
+        for (index, choice) in MESHERS.iter().enumerate() {
+            let options = Options::parse(["--mesher", choice.name].map(OsString::from))
+                .unwrap()
+                .unwrap();
+            assert_eq!(options.mesher, choice.method);
+            assert!(mesher_names().contains(choice.name));
+            assert!(mesher_keys().contains(&format!("{:?}={}", choice.key, choice.name)));
+            for other in &MESHERS[index + 1..] {
+                assert_ne!(choice.name, other.name);
+                assert_ne!(choice.key, other.key);
+                assert_ne!(choice.method, other.method);
+            }
+        }
+    }
+
+    #[test]
+    fn 未知或重复提取器明确拒绝而不使用默认替换() {
+        for args in [
+            vec!["--mesher", "unknown"],
+            vec!["--mesher", "sn", "--mesher", "mc"],
+        ] {
+            let error = Options::parse(args.into_iter().map(OsString::from)).unwrap_err();
+            assert!(error.contains("--mesher"));
+        }
+    }
+
+    #[test]
     fn 无参数时使用基础内容包且不开启冒烟退出() {
         let options = Options::parse([]).unwrap().unwrap();
         assert_eq!(
@@ -105,6 +194,7 @@ mod tests {
             Options {
                 packs: vec![PathBuf::from("content/verdantor.base")],
                 smoke_frames: None,
+                mesher: NaturalMethod::default(),
             }
         );
     }
@@ -152,7 +242,7 @@ mod tests {
 
     #[test]
     fn 选项缺值时指出对应选项() {
-        for option in ["--pack", "--smoke-frames"] {
+        for option in ["--pack", "--smoke-frames", "--mesher"] {
             let error = Options::parse([OsString::from(option)]).unwrap_err();
             assert!(error.contains(option) && error.contains("缺少参数值"));
         }

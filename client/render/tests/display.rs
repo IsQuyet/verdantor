@@ -8,6 +8,7 @@ use std::{
 };
 
 use content::{CompiledContent, ContentChunk, PackSource, compile};
+use mesh::NaturalMethod;
 use net::{
     BatchChange, BatchId, BatchManifest, ChunkResult, ServerControl, SessionId, SubscriptionId,
 };
@@ -24,6 +25,109 @@ use world_state::{
     ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, ContextStatus, GenerationId, RunEpoch,
     WorldId, WorldRun,
 };
+
+#[test]
+fn 同一确认输入切换提取方式且相同方式不触发重建() {
+    let input = view(run(), Some(8), 1, 1, true, 0);
+    let mut display = NaturalDisplay::new(run(), pool(), limits());
+    display
+        .set_targets(key(0), &[target(key(0), &input)])
+        .unwrap();
+    await_mesh(&mut display, key(0));
+    let Lookup::Known(first) = display.displayed(key(0)) else {
+        panic!("首个显示");
+    };
+    let first = first.clone();
+    assert_eq!(display.method(), NaturalMethod::default());
+    display.set_method(display.method()).unwrap();
+    assert_eq!(display.advance(budget()).unwrap().submitted, 0);
+    let Lookup::Known(unchanged) = display.displayed(key(0)) else {
+        panic!("保持显示");
+    };
+    assert_eq!(unchanged.ticket(), first.ticket());
+    assert!(Arc::ptr_eq(unchanged.mesh(), first.mesh()));
+    display.set_method(NaturalMethod::MarchingCubes).unwrap();
+    assert!(matches!(display.displayed(key(0)), Lookup::NotResident));
+    await_mesh(&mut display, key(0));
+    let Lookup::Known(second) = display.displayed(key(0)) else {
+        panic!("MC 显示");
+    };
+    assert_eq!(second.mesh().method(), NaturalMethod::MarchingCubes);
+    assert!(second.ticket().value() > first.ticket().value());
+    assert!(first.mesh().sources().matches(|key| input.snapshot(key)));
+    assert!(second.mesh().sources().matches(|key| input.snapshot(key)));
+    display.set_method(NaturalMethod::SurfaceNets).unwrap();
+    await_mesh(&mut display, key(0));
+    let Lookup::Known(third) = display.displayed(key(0)) else {
+        panic!("切回 SN");
+    };
+    assert_eq!(third.mesh().method(), NaturalMethod::SurfaceNets);
+    assert!(third.ticket().value() > first.ticket().value());
+    assert_eq!(first.mesh().method(), NaturalMethod::SurfaceNets);
+    assert!(display.shutdown().wait().unwrap().fault.is_none());
+}
+
+#[test]
+fn 切换方式不提前释放在途预算且旧方式迟到结果不被采用() {
+    let shared = pool();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    shared.spawn(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    });
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let input = view(run(), Some(8), 1, 1, true, 0);
+    let mut display = NaturalDisplay::new(run(), shared, limits());
+    display
+        .set_targets(key(0), &[target(key(0), &input)])
+        .unwrap();
+    let first = display
+        .advance(DisplayBudget {
+            results: 0,
+            requests: 1,
+        })
+        .unwrap();
+    assert_eq!(first.submitted, 1);
+    let bytes = display.stats().input_bytes;
+    assert!(bytes > 0);
+    display.set_method(NaturalMethod::MarchingCubes).unwrap();
+    assert_eq!(display.stats().in_flight, 1);
+    assert_eq!(display.stats().input_bytes, bytes);
+    assert_eq!(
+        display
+            .advance(DisplayBudget {
+                results: 0,
+                requests: 8
+            })
+            .unwrap()
+            .submitted,
+        0
+    );
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut stale = 0;
+    while display.stats().in_flight != 0 {
+        stale += display
+            .advance(DisplayBudget {
+                results: 8,
+                requests: 0,
+            })
+            .unwrap()
+            .stale;
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(stale, 1);
+    assert_eq!(display.stats().input_bytes, 0);
+    assert!(matches!(display.displayed(key(0)), Lookup::NotResident));
+    await_mesh(&mut display, key(0));
+    let Lookup::Known(record) = display.displayed(key(0)) else {
+        panic!("新方式显示");
+    };
+    assert_eq!(record.mesh().method(), NaturalMethod::MarchingCubes);
+    assert!(display.shutdown().wait().unwrap().fault.is_none());
+}
 
 fn count(value: usize) -> NonZeroUsize {
     NonZeroUsize::new(value).unwrap()

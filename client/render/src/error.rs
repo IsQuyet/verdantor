@@ -40,7 +40,7 @@ pub enum DisplayError {
         /// 计算诊断。
         message: String,
     },
-    /// 完成结果与提交时的区域或运行不一致。
+    /// 完成结果与提交时的区域、运行或构建方式不一致。
     ResultSource {
         /// 原目标。
         key: ChunkKey,
