@@ -38,6 +38,13 @@ pub enum MeshError {
         /// 单元最小采样索引，相对 Chunk 原点。
         index: [i32; 3],
     },
+    /// MC33 拓扑判定与当前单元的密度不一致，不发布半份几何。
+    InvalidTopology {
+        /// 单元最小采样索引，相对 Chunk 原点。
+        index: [i32; 3],
+        /// 可重现输入，角序为 dx + 2dy + 4dz。
+        densities: [u8; 8],
+    },
     /// 输出顶点数量超过索引格式可表示范围。
     VertexLimit,
     /// 受检空间运算失败。
@@ -58,6 +65,10 @@ impl fmt::Display for MeshError {
             Self::IncompleteCell { index } => {
                 write!(formatter, "跨面边缺少对应单元交点：{index:?}")
             }
+            Self::InvalidTopology { index, densities } => write!(
+                formatter,
+                "MC33 单元 {index:?} 的拓扑判定与密度不一致：{densities:?}"
+            ),
             Self::VertexLimit => formatter.write_str("几何顶点数量超出索引范围"),
             Self::Space(error) => write!(formatter, "几何输入空间运算失败：{error}"),
         }

@@ -4,7 +4,9 @@ use std::{num::NonZeroU16, sync::Arc};
 
 use content::{ContentChunk, PackSource, compile};
 use divan::{Bencher, black_box};
-use mesh::{ChunkNeighborhood, SurfaceScratch, surface_nets};
+use mesh::{
+    ChunkNeighborhood, MarchingScratch, NaturalMesh, SurfaceScratch, marching_cubes, surface_nets,
+};
 use space::{ChunkKey, SpaceId};
 use voxel::{ChunkData, Lookup, NaturalId, NaturalSample, VoxelSample};
 use world_state::{ChunkSnapshot, GenerationId, RunEpoch, WorldId, WorldRun};
@@ -22,17 +24,24 @@ fn main() {
         let input = neighborhood(fixture);
         let mut scratch = SurfaceScratch::default();
         let mesh = surface_nets(&input, &mut scratch).unwrap();
-        println!(
-            "fixture={fixture:?} input_payload={} scratch={} mesh={} vertices={} triangles={} sources={}",
-            input.payload_bytes().unwrap(),
-            scratch.memory_usage().total_bytes(),
-            mesh.memory_usage().total_bytes(),
-            mesh.geometry().vertices().len(),
-            mesh.geometry().indices().len() / 3,
-            mesh.sources().len()
-        );
+        report(fixture, &input, scratch.memory_usage().total_bytes(), &mesh);
+        let mut scratch = MarchingScratch::default();
+        let mesh = marching_cubes(&input, &mut scratch).unwrap();
+        report(fixture, &input, scratch.memory_usage().total_bytes(), &mesh);
     }
     divan::main();
+}
+
+fn report(fixture: Fixture, input: &ChunkNeighborhood, scratch_bytes: usize, mesh: &NaturalMesh) {
+    println!(
+        "fixture={fixture:?} method={:?} input_payload={} scratch={scratch_bytes} mesh={} vertices={} triangles={} sources={}",
+        mesh.method(),
+        input.payload_bytes().unwrap(),
+        mesh.memory_usage().total_bytes(),
+        mesh.geometry().vertices().len(),
+        mesh.geometry().indices().len() / 3,
+        mesh.sources().len()
+    );
 }
 
 fn neighborhood(fixture: Fixture) -> ChunkNeighborhood {
@@ -107,6 +116,29 @@ fn measure(bencher: Bencher, fixture: Fixture) {
     let input = neighborhood(fixture);
     let mut scratch = SurfaceScratch::default();
     bencher.bench_local(|| surface_nets(black_box(&input), black_box(&mut scratch)).unwrap());
+}
+
+fn measure_mc(bencher: Bencher, fixture: Fixture) {
+    let input = neighborhood(fixture);
+    let mut scratch = MarchingScratch::default();
+    bencher.bench_local(|| marching_cubes(black_box(&input), black_box(&mut scratch)).unwrap());
+}
+
+#[divan::bench(sample_count = 100)]
+fn air_mc(bencher: Bencher) {
+    measure_mc(bencher, Fixture::Air);
+}
+#[divan::bench(sample_count = 100)]
+fn rock_uniform_mc(bencher: Bencher) {
+    measure_mc(bencher, Fixture::Rock);
+}
+#[divan::bench(sample_count = 100)]
+fn plane_mc(bencher: Bencher) {
+    measure_mc(bencher, Fixture::Plane);
+}
+#[divan::bench(sample_count = 100)]
+fn cavity_mc(bencher: Bencher) {
+    measure_mc(bencher, Fixture::Cavity);
 }
 
 #[divan::bench(sample_count = 100)]

@@ -2,11 +2,13 @@
 
 mod error;
 mod geometry;
+mod marching_cubes;
 mod natural_field;
 mod neighborhood;
 mod surface_nets;
 
 pub use error::MeshError;
 pub use geometry::{LocalBounds, NaturalMesh, NaturalMethod, NaturalVertex, SurfaceGeometry};
+pub use marching_cubes::{MarchingScratch, marching_cubes};
 pub use neighborhood::{ChunkNeighborhood, NATURAL_HALO};
 pub use surface_nets::{SurfaceScratch, surface_nets};

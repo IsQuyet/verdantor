@@ -7,10 +7,13 @@ use world_state::SourceManifest;
 use crate::MeshError;
 
 /// 实际执行的自然曲面提取方法，不以输入版本代替构建方式身份。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NaturalMethod {
     /// 跨面单元的边交点质心，连接由规范采样边决定。
+    #[default]
     SurfaceNets,
+    /// 跨阈值采样边定位，采用 MC33 的面与内部拓扑判定。
+    MarchingCubes,
 }
 
 /// 一个规范单元产生的 Chunk 本地顶点，单位是 L0 格。
@@ -167,7 +170,7 @@ impl MeshBuilder {
         self.triangle([a, c, d])
     }
 
-    fn triangle(&mut self, indices: [u32; 3]) -> Result<(), MeshError> {
+    pub(crate) fn triangle(&mut self, indices: [u32; 3]) -> Result<(), MeshError> {
         let [a, b, c] =
             indices.map(|index| usize::try_from(index).map_err(|_| MeshError::VertexLimit));
         let a = self.vertices[a?].position();
