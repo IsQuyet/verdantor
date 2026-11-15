@@ -8,7 +8,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+bevy_asset.workspace = true
 bevy_ecs.workspace = true
+bevy_math.workspace = true
+bevy_mesh.workspace = true
 compute = { path = "../../crates/compute" }
 crossbeam-channel.workspace = true
 mesh = { path = "../../crates/mesh" }

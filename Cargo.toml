@@ -20,13 +20,16 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.97.1"
 license = "UNLICENSED"
 publish = false
 
 [workspace.dependencies]
 bevy_app = { version = "0.20.1", default-features = false, features = ["std"] }
+bevy_asset = { version = "0.20.1", default-features = false }
 bevy_ecs = { version = "0.20.1", default-features = false, features = ["std"] }
+bevy_math = { version = "0.20.1", default-features = false, features = ["std"] }
+bevy_mesh = { version = "0.20.1", default-features = false }
 crossbeam-channel = "0.5"
 rayon = "1.12"
 uuid = { version = "1.29.2", default-features = false, features = ["std"] }

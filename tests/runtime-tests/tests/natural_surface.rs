@@ -16,7 +16,7 @@ use host::{
 };
 use net::{LocalLimits, QueueLimits, SessionId, local_connection};
 use rayon::ThreadPoolBuilder;
-use render::{DisplayBudget, DisplayLimits, DisplayTarget, NaturalDisplay};
+use render::{DisplayBudget, DisplayLimits, DisplayTarget, NaturalDisplay, prepare_natural_mesh};
 use replica::{
     ClientLimits, ClientSession, ClientSet, ConnectionStatus, GroupId, ReplicaLimits, SyncState,
     install_client,
@@ -226,6 +226,12 @@ fn 移动后的真实自然网格只来自确认输入且两端共用计算线�
             assert_eq!(record.mesh().sources().run_id(), run);
             assert_eq!(record.mesh().geometry().key(), root);
             triangles += record.mesh().geometry().indices().len() / 3;
+            let asset = prepare_natural_mesh(record.mesh().geometry()).unwrap();
+            assert_eq!(asset.key(), root);
+            assert_eq!(
+                asset.mesh().indices().unwrap().len(),
+                record.mesh().geometry().indices().len()
+            );
         }
         assert!(triangles > 0);
         if cycle == 0 {

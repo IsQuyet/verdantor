@@ -1,5 +1,8 @@
 use crate::SpaceError;
 
+/// 一个 L0 格的物理边长，渲染和物理适配器共用，核心空间仍以格为单位。
+pub const CELL_EDGE_METERS: f64 = 0.5;
+
 /// 全局格坐标，一格边长为 0.5 m，Y 轴向上。
 pub type Coord = i64;
 
