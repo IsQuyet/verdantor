@@ -121,8 +121,13 @@ enum WorkState {
         view: Weak<ConfirmedView>,
         key: ChunkKey,
     },
-    Blocked {
+    BlockedInput {
+        view: Weak<ConfirmedView>,
+        issue: DisplayIssue,
+    },
+    BlockedMesh {
         sources: Arc<SourceManifest>,
+        required: Option<usize>,
         issue: DisplayIssue,
     },
 }
@@ -201,7 +206,6 @@ impl NaturalDisplay {
                 });
             }
         }
-        let before = self.mesh_bytes();
         self.entries.retain(|key, _| keys.contains(key));
         self.center = Some(center);
         for target in targets {
@@ -222,9 +226,7 @@ impl NaturalDisplay {
                 );
             }
         }
-        if self.mesh_bytes() < before {
-            self.retry_capacity();
-        }
+        self.retry_capacity();
         Ok(())
     }
 
@@ -242,7 +244,9 @@ impl NaturalDisplay {
     pub fn issue(&self, key: ChunkKey) -> Option<DisplayIssue> {
         match &self.entries.get(&key)?.work {
             WorkState::Waiting { key, .. } => Some(DisplayIssue::MissingInput { key: *key }),
-            WorkState::Blocked { issue, .. } => Some(*issue),
+            WorkState::BlockedInput { issue, .. } | WorkState::BlockedMesh { issue, .. } => {
+                Some(*issue)
+            }
             _ => None,
         }
     }
@@ -263,9 +267,10 @@ impl NaturalDisplay {
             return Err(fault.clone());
         }
         let mut progress = DisplayProgress::default();
-        let result = self
-            .receive(budget.results, &mut progress)
-            .and_then(|()| self.dispatch(budget.requests, &mut progress));
+        let result = self.receive(budget.results, &mut progress).and_then(|()| {
+            self.retry_capacity();
+            self.dispatch(budget.requests, &mut progress)
+        });
         if let Err(error) = result {
             self.fault = Some(error.clone());
             return Err(error);
@@ -348,34 +353,19 @@ impl NaturalDisplay {
     }
 
     fn install(&mut self, tag: TaskKey, mesh: NaturalMesh, progress: &mut DisplayProgress) {
-        let current_count = self
-            .entries
-            .values()
-            .filter(|entry| entry.displayed.is_some())
-            .count();
-        let current_bytes = self.mesh_bytes();
+        let usage = self.output_usage();
         let Some(entry) = self.entries.get_mut(&tag.key) else {
             return;
         };
         let old = entry
             .displayed
             .as_ref()
-            .map_or(0, |record| record.mesh.memory_usage().total_bytes());
+            .map(|record| record.mesh.memory_usage().total_bytes());
         let required = mesh.memory_usage().total_bytes();
-        let available = self.limits.max_mesh_bytes.get() - (current_bytes - old);
-        let issue = if entry.displayed.is_none() && current_count == self.limits.max_meshes.get() {
-            Some(DisplayIssue::MeshCount)
-        } else if required > available {
-            Some(DisplayIssue::MeshBytes {
-                required,
-                available,
-            })
-        } else {
-            None
-        };
-        if let Some(issue) = issue {
-            entry.work = WorkState::Blocked {
+        if let Some(issue) = output_issue(self.limits, usage, old, Some(required)) {
+            entry.work = WorkState::BlockedMesh {
                 sources: Arc::new(mesh.sources().clone()),
+                required: Some(required),
                 issue,
             };
             return;
@@ -391,9 +381,6 @@ impl NaturalDisplay {
             WorkState::Idle
         };
         progress.installed += 1;
-        if required < old {
-            self.retry_capacity();
-        }
     }
 
     fn dispatch(
@@ -416,6 +403,8 @@ impl NaturalDisplay {
             if self.executor.remaining() == 0 {
                 break;
             }
+            let usage = self.output_usage();
+            let input_available = self.limits.max_input_bytes.get() - self.input_bytes();
             let Some(entry) = self.entries.get_mut(&key) else {
                 continue;
             };
@@ -441,8 +430,8 @@ impl NaturalDisplay {
                 });
             let Some(bytes) = charge.filter(|&bytes| bytes <= self.limits.max_input_bytes.get())
             else {
-                entry.work = WorkState::Blocked {
-                    sources: Arc::new(input.natural_sources().clone()),
+                entry.work = WorkState::BlockedInput {
+                    view: Arc::downgrade(&entry.view),
                     issue: DisplayIssue::InputBytes {
                         required: charge,
                         limit: self.limits.max_input_bytes.get(),
@@ -450,7 +439,19 @@ impl NaturalDisplay {
                 };
                 continue;
             };
-            if bytes > self.limits.max_input_bytes.get() - self.input_bytes() {
+            let old = entry
+                .displayed
+                .as_ref()
+                .map(|record| record.mesh.memory_usage().total_bytes());
+            if let Some(issue) = output_issue(self.limits, usage, old, None) {
+                entry.work = WorkState::BlockedMesh {
+                    sources: Arc::new(input.natural_sources().clone()),
+                    required: None,
+                    issue,
+                };
+                continue;
+            }
+            if bytes > input_available {
                 continue;
             }
             let serial = self.next_ticket.ok_or(DisplayError::TicketExhausted)?;
@@ -484,17 +485,34 @@ impl NaturalDisplay {
     }
 
     fn retry_capacity(&mut self) {
+        let usage = self.output_usage();
         for entry in self.entries.values_mut() {
-            if matches!(
-                entry.work,
-                WorkState::Blocked {
-                    issue: DisplayIssue::MeshCount | DisplayIssue::MeshBytes { .. },
-                    ..
+            if let WorkState::BlockedMesh {
+                required, issue, ..
+            } = &mut entry.work
+            {
+                let old = entry
+                    .displayed
+                    .as_ref()
+                    .map(|record| record.mesh.memory_usage().total_bytes());
+                if let Some(current) = output_issue(self.limits, usage, old, *required) {
+                    *issue = current;
+                } else {
+                    entry.work = WorkState::Idle;
                 }
-            ) {
-                entry.work = WorkState::Idle;
             }
         }
+    }
+
+    fn output_usage(&self) -> (usize, usize) {
+        let count = self
+            .entries
+            .values()
+            .filter(|entry| {
+                entry.displayed.is_some() || matches!(entry.work, WorkState::Loading(_))
+            })
+            .count();
+        (count, self.mesh_bytes())
     }
     fn input_bytes(&self) -> usize {
         self.in_flight.values().map(|task| task.input_bytes).sum()
@@ -528,7 +546,12 @@ impl NaturalDisplay {
             blocked: self
                 .entries
                 .values()
-                .filter(|entry| matches!(entry.work, WorkState::Blocked { .. }))
+                .filter(|entry| {
+                    matches!(
+                        entry.work,
+                        WorkState::BlockedInput { .. } | WorkState::BlockedMesh { .. }
+                    )
+                })
                 .count(),
         }
     }
@@ -540,6 +563,24 @@ impl NaturalDisplay {
             fault: self.fault.map(Box::new),
         }
     }
+}
+
+fn output_issue(
+    limits: DisplayLimits,
+    (count, bytes): (usize, usize),
+    old: Option<usize>,
+    required: Option<usize>,
+) -> Option<DisplayIssue> {
+    if count - usize::from(old.is_some()) >= limits.max_meshes.get() {
+        return Some(DisplayIssue::MeshCount);
+    }
+    let available = limits.max_mesh_bytes.get() - (bytes - old.unwrap_or(0));
+    required
+        .filter(|&required| required > available)
+        .map(|required| DisplayIssue::MeshBytes {
+            required,
+            available,
+        })
 }
 
 fn refresh(entry: &mut Entry) {
@@ -554,10 +595,14 @@ fn refresh(entry: &mut Entry) {
     }
     match &entry.work {
         WorkState::Loading(_) => return,
-        WorkState::Waiting { view, .. } if Weak::ptr_eq(view, &Arc::downgrade(&entry.view)) => {
+        WorkState::Waiting { view, .. } | WorkState::BlockedInput { view, .. }
+            if Weak::ptr_eq(view, &Arc::downgrade(&entry.view)) =>
+        {
             return;
         }
-        WorkState::Blocked { sources, .. } if sources.matches(|key| entry.view.snapshot(key)) => {
+        WorkState::BlockedMesh { sources, .. }
+            if sources.matches(|key| entry.view.snapshot(key)) =>
+        {
             return;
         }
         _ => {}

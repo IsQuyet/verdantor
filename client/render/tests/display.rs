@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use content::{ContentChunk, PackSource, compile};
+use content::{CompiledContent, ContentChunk, PackSource, compile};
 use net::{
     BatchChange, BatchId, BatchManifest, ChunkResult, ServerControl, SessionId, SubscriptionId,
 };
@@ -17,7 +17,9 @@ use render::{
 };
 use replica::{ConfirmedView, Replica, ReplicaLimits};
 use space::{ChunkKey, SpaceId};
-use voxel::{ChunkData, Lookup, NaturalSample, VoxelSample};
+use voxel::{
+    BrickIndex, BrickPosition, ChunkData, ChunkIndex, Lookup, NaturalId, NaturalSample, VoxelSample,
+};
 use world_state::{
     ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, ContextStatus, GenerationId, RunEpoch,
     WorldId, WorldRun,
@@ -151,6 +153,112 @@ fn view(
     replica.adopt(ready, now).unwrap();
     Arc::clone(replica.confirmed())
 }
+fn data_view(
+    root: ChunkKey,
+    data: &ChunkData,
+    content: &Arc<CompiledContent>,
+    seq: u64,
+) -> Arc<ConfirmedView> {
+    let subscription =
+        SubscriptionId::new(SessionId::new(uuid::Uuid::from_u128(3)), NonZeroU64::MIN);
+    let batch = BatchId::new(subscription, NonZeroU64::MIN);
+    let mut replica = Replica::new(
+        run(),
+        Arc::clone(content),
+        subscription,
+        ReplicaLimits {
+            pending_batches: count(2),
+            chunks_per_batch: count(27),
+            staged_chunks: count(27),
+            staged_bytes: count(2_000_000),
+            confirmed_chunks: count(27),
+            confirmed_bytes: count(2_000_000),
+            max_wait: Duration::from_secs(20),
+        },
+    );
+    let mut keys = Vec::new();
+    for z in -1..=1 {
+        for y in -1..=1 {
+            for x in -1..=1 {
+                keys.push(root.checked_offset([x, y, z]).unwrap());
+            }
+        }
+    }
+    let now = Instant::now();
+    let point = CommitPoint::new(run(), CommitSeq::new(seq));
+    replica
+        .receive_control(
+            ServerControl::Manifest(
+                BatchManifest::new(batch, BatchChange::Snapshot { at: point }, keys.clone())
+                    .unwrap(),
+            ),
+            now,
+        )
+        .unwrap();
+    for key in keys {
+        let snapshot = ChunkSnapshot::new(
+            key,
+            GenerationId::from_hash(blake3::hash(b"budget-view")),
+            ContentChunk::new(
+                Arc::clone(content),
+                if key == root {
+                    data.clone()
+                } else {
+                    ChunkData::uniform(VoxelSample::AIR)
+                },
+            )
+            .unwrap(),
+            if key == root {
+                [
+                    ColumnVersion::from_commit(CommitSeq::new(seq)),
+                    ColumnVersion::BASELINE,
+                    ColumnVersion::BASELINE,
+                ]
+            } else {
+                [ColumnVersion::BASELINE; 3]
+            },
+            if key == root {
+                point
+            } else {
+                CommitPoint::baseline(run())
+            },
+        )
+        .unwrap();
+        replica
+            .receive_chunk(ChunkResult { batch, snapshot }, now)
+            .unwrap();
+    }
+    let ready = replica.prepare(now).unwrap().unwrap();
+    replica.adopt(ready, now).unwrap();
+    Arc::clone(replica.confirmed())
+}
+fn input_requirement(view: &Arc<ConfirmedView>) -> usize {
+    let mut probe = NaturalDisplay::new(
+        run(),
+        pool(),
+        DisplayLimits {
+            max_input_bytes: count(1),
+            ..limits()
+        },
+    );
+    probe.set_targets(key(0), &[target(key(0), view)]).unwrap();
+    probe.advance(budget()).unwrap();
+    let Some(DisplayIssue::InputBytes {
+        required: Some(required),
+        ..
+    }) = probe.issue(key(0))
+    else {
+        panic!("输入计费诊断");
+    };
+    required
+}
+fn mesh_requirement(key: ChunkKey, view: &Arc<ConfirmedView>) -> usize {
+    let mut probe = NaturalDisplay::new(run(), pool(), limits());
+    probe.set_targets(key, &[target(key, view)]).unwrap();
+    await_mesh(&mut probe, key);
+    record(&probe, key).mesh().memory_usage().total_bytes()
+}
+
 fn budget() -> DisplayBudget {
     DisplayBudget {
         results: 8,
@@ -173,6 +281,182 @@ fn record(display: &NaturalDisplay, key: ChunkKey) -> &render::DisplayRecord {
         panic!("已安装显示");
     };
     record
+}
+
+#[test]
+fn 输入整理缩小但自然版本未变时也能解除字节阻塞() {
+    let pack = PackSource::parse(r#"{"format_version":1,"id":"test","dependencies":[]}"#, r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}},{"operation":"define","id":"test:sand","definition":{"kind":"natural"}}]"#).unwrap();
+    let content = Arc::new(compile(&[pack]).unwrap());
+    let original = ChunkData::from_fn(|index| VoxelSample {
+        natural: NaturalSample::saturated(NaturalId(u16::try_from(index.linear() % 3).unwrap())),
+        ..VoxelSample::AIR
+    });
+    let mut editor = original.edit();
+    for position in BrickPosition::all() {
+        let edits = BrickIndex::all()
+            .filter_map(|local| {
+                (original
+                    .get(ChunkIndex::from_brick(position, local))
+                    .natural
+                    .material()
+                    == NaturalId(2))
+                .then_some((local, NaturalSample::saturated(NaturalId(1))))
+            })
+            .collect::<Vec<_>>();
+        editor.edit_natural_brick(position, &edits);
+    }
+    let large = editor.finish();
+    let compact = large.compacted([u64::MAX; 3]);
+    assert!(compact.memory_usage().total_bytes() < large.memory_usage().total_bytes());
+    assert!(ChunkIndex::all().all(|index| large.get(index) == compact.get(index)));
+    let before = data_view(key(0), &large, &content, 0);
+    let after = data_view(key(0), &compact, &content, 0);
+    let old_charge = input_requirement(&before);
+    let new_charge = input_requirement(&after);
+    assert!(new_charge < old_charge - 1);
+    let mut display = NaturalDisplay::new(
+        run(),
+        pool(),
+        DisplayLimits {
+            max_input_bytes: count(old_charge - 1),
+            max_mesh_bytes: count(16_000_000),
+            ..limits()
+        },
+    );
+    display
+        .set_targets(key(0), &[target(key(0), &before)])
+        .unwrap();
+    display.advance(budget()).unwrap();
+    assert!(matches!(
+        display.issue(key(0)),
+        Some(DisplayIssue::InputBytes { .. })
+    ));
+    display
+        .set_targets(key(0), &[target(key(0), &after)])
+        .unwrap();
+    assert_eq!(
+        display
+            .advance(DisplayBudget {
+                results: 0,
+                requests: 1
+            })
+            .unwrap()
+            .submitted,
+        1
+    );
+    await_mesh(&mut display, key(0));
+}
+
+#[test]
+fn 网格变小但槽位仍满时不唤醒网格数量阻塞项() {
+    let large = view(run(), Some(24), 0, 1, true, 0);
+    let smaller = view(run(), Some(8), 1, 1, true, 0);
+    let mut display = NaturalDisplay::new(
+        run(),
+        pool(),
+        DisplayLimits {
+            max_meshes: count(1),
+            ..limits()
+        },
+    );
+    display
+        .set_targets(key(0), &[target(key(0), &large), target(key(1), &large)])
+        .unwrap();
+    await_mesh(&mut display, key(0));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while display.stats().blocked == 0 {
+        display.advance(budget()).unwrap();
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert_eq!(display.issue(key(1)), Some(DisplayIssue::MeshCount));
+    let old = record(&display, key(0)).ticket();
+    let old_bytes = record(&display, key(0)).mesh().memory_usage().total_bytes();
+    display
+        .set_targets(key(0), &[target(key(0), &smaller), target(key(1), &large)])
+        .unwrap();
+    display
+        .advance(DisplayBudget {
+            results: 0,
+            requests: 1,
+        })
+        .unwrap();
+    loop {
+        let progress = display.advance(budget()).unwrap();
+        if record(&display, key(0)).ticket() != old {
+            assert!(record(&display, key(0)).mesh().memory_usage().total_bytes() < old_bytes);
+            assert_eq!(progress.submitted, 0);
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert_eq!(display.issue(key(1)), Some(DisplayIssue::MeshCount));
+    for _ in 0..4 {
+        assert_eq!(display.advance(budget()).unwrap().submitted, 0);
+    }
+}
+
+#[test]
+fn 释放字节仍不足时不重算已经知道无法安装的网格() {
+    let large = view(run(), Some(24), 0, 1, true, 0);
+    let smaller = view(run(), Some(23), 1, 1, true, 0);
+    let root_b = ChunkKey::new(SpaceId(2), [0; 3]).unwrap();
+    let Lookup::Known(data) = large.snapshot(key(0)) else {
+        panic!("原输入");
+    };
+    let other = data_view(root_b, data.data().data(), data.data().content(), 0);
+    let old_bytes = mesh_requirement(key(0), &large);
+    let small_bytes = mesh_requirement(key(0), &smaller);
+    let other_bytes = mesh_requirement(root_b, &other);
+    assert!(small_bytes < old_bytes);
+    let available = small_bytes + other_bytes - 1;
+    assert!(available >= old_bytes);
+    let mut display = NaturalDisplay::new(
+        run(),
+        pool(),
+        DisplayLimits {
+            max_mesh_bytes: count(available),
+            ..limits()
+        },
+    );
+    display
+        .set_targets(key(0), &[target(key(0), &large), target(root_b, &other)])
+        .unwrap();
+    await_mesh(&mut display, key(0));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while display.stats().blocked == 0 {
+        display.advance(budget()).unwrap();
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert!(matches!(
+        display.issue(root_b),
+        Some(DisplayIssue::MeshBytes { .. })
+    ));
+    let old = record(&display, key(0)).ticket();
+    display
+        .set_targets(key(0), &[target(key(0), &smaller), target(root_b, &other)])
+        .unwrap();
+    display
+        .advance(DisplayBudget {
+            results: 0,
+            requests: 1,
+        })
+        .unwrap();
+    loop {
+        let progress = display.advance(budget()).unwrap();
+        if record(&display, key(0)).ticket() != old {
+            assert_eq!(progress.submitted, 0);
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert!(matches!(
+        display.issue(root_b),
+        Some(DisplayIssue::MeshBytes { .. })
+    ));
 }
 
 #[test]
