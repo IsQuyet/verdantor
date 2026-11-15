@@ -1,0 +1,142 @@
+use bevy::{
+    core_pipeline::tonemapping::Tonemapping, input::mouse::AccumulatedMouseMotion, prelude::*,
+};
+use space::{CELL_EDGE_METERS, ChunkKey, Frame, LocalVoxel, SpaceError, SpaceId, WorldPos};
+
+/// 相机 Transform 的解释参考系，与跨任务的 Chunk 世界身份分开。
+#[derive(Resource)]
+pub(crate) struct CameraFrame(pub Frame);
+
+#[derive(Component)]
+pub(crate) struct FlyCamera;
+
+pub(crate) fn install(app: &mut App) -> Result<(), SpaceError> {
+    app.insert_resource(CameraFrame(Frame::new(WorldPos::new(SpaceId(1), [0; 3]))?));
+    app.add_systems(Startup, setup);
+    app.add_systems(Update, fly.in_set(crate::runtime::ClientWork::Navigate));
+    Ok(())
+}
+
+fn setup(mut commands: Commands<'_, '_>) {
+    commands.spawn((
+        FlyCamera,
+        Camera3d::default(),
+        Tonemapping::AcesFitted,
+        Transform::from_xyz(12.0, 18.0, 26.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+}
+
+fn fly(
+    keys: Res<'_, ButtonInput<KeyCode>>,
+    buttons: Res<'_, ButtonInput<MouseButton>>,
+    motion: Res<'_, AccumulatedMouseMotion>,
+    time: Res<'_, Time>,
+    mut camera: Single<'_, '_, &mut Transform, With<FlyCamera>>,
+    mut frame: ResMut<'_, CameraFrame>,
+) {
+    let keys = keys.into_inner();
+    let buttons = buttons.into_inner();
+    let motion = motion.into_inner();
+    let time = time.into_inner();
+    if buttons.pressed(MouseButton::Right) {
+        let (yaw, pitch, _) = camera.rotation.to_euler(EulerRot::YXZ);
+        camera.rotation = Quat::from_euler(
+            EulerRot::YXZ,
+            yaw - motion.delta.x * 0.003,
+            (pitch - motion.delta.y * 0.003).clamp(-1.55, 1.55),
+            0.0,
+        );
+    }
+    let mut direction = Vec3::ZERO;
+    for (key, vector) in [
+        (KeyCode::KeyW, *camera.forward()),
+        (KeyCode::KeyS, -*camera.forward()),
+        (KeyCode::KeyD, *camera.right()),
+        (KeyCode::KeyA, -*camera.right()),
+        (KeyCode::KeyE, Vec3::Y),
+        (KeyCode::Space, Vec3::Y),
+        (KeyCode::KeyQ, Vec3::NEG_Y),
+    ] {
+        if keys.pressed(key) {
+            direction += vector;
+        }
+    }
+    let speed = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
+        48.0
+    } else {
+        12.0
+    };
+    let next =
+        camera.translation + direction.normalize_or_zero() * speed * time.delta_secs().min(0.1);
+    match rebase(frame.0, next) {
+        Ok((new_frame, translation)) => {
+            frame.0 = new_frame;
+            camera.translation = translation;
+        }
+        Err(error) => warn!("相机移动越过可寻址世界，保留原位置：{error}"),
+    }
+}
+
+pub(crate) fn world_chunk(frame: Frame, translation: Vec3) -> Result<ChunkKey, SpaceError> {
+    let cells = (translation.as_dvec3() / CELL_EDGE_METERS).floor();
+    if !cells.is_finite()
+        || cells.min_element() < f64::from(i32::MIN)
+        || cells.max_element() > f64::from(i32::MAX)
+    {
+        return Err(SpaceError::LocalOutOfRange);
+    }
+    let pos = frame.to_world_voxel(LocalVoxel(cells.as_ivec3().to_array()))?;
+    Ok(ChunkKey::containing(pos))
+}
+
+fn rebase(frame: Frame, translation: Vec3) -> Result<(Frame, Vec3), SpaceError> {
+    let key = world_chunk(frame, translation)?;
+    if translation.abs().max_element() <= 1000.0 {
+        return Ok((frame, translation));
+    }
+    let offset = render::chunk_translation(frame, key)?;
+    Ok((Frame::from(key), translation - offset))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 负方向半格附近仍按向下取整取得世界区域() {
+        let frame = Frame::new(WorldPos::new(SpaceId(1), [0; 3])).unwrap();
+        assert_eq!(
+            world_chunk(frame, Vec3::splat(-0.01)).unwrap().coords(),
+            [-1; 3]
+        );
+    }
+
+    #[test]
+    fn 极远坐标换锚点保持所属区域和局部小数() {
+        for coordinate in [i64::MIN + 4096, i64::MAX - 4096] {
+            let frame = Frame::from(ChunkKey::containing(WorldPos::new(
+                SpaceId(1),
+                [coordinate; 3],
+            )));
+            let position = Vec3::new(1008.25, 0.0, 0.0);
+            let before = world_chunk(frame, position).unwrap();
+            let (after, local) = rebase(frame, position).unwrap();
+            assert_ne!(frame, after);
+            assert_eq!(world_chunk(after, local).unwrap(), before);
+            assert_eq!(local.x.to_bits(), 0.25_f32.to_bits());
+        }
+    }
+
+    #[test]
+    fn 非有限偏移与世界外位置都明确拒绝() {
+        let frame = Frame::from(ChunkKey::containing(WorldPos::new(
+            SpaceId(1),
+            [i64::MIN; 3],
+        )));
+        assert!(world_chunk(frame, Vec3::splat(f32::NAN)).is_err());
+        assert_eq!(
+            world_chunk(frame, Vec3::new(-0.1, 0.0, 0.0)),
+            Err(SpaceError::CoordinateOverflow)
+        );
+    }
+}

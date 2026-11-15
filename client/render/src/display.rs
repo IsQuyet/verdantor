@@ -147,6 +147,7 @@ struct InFlight {
 /// 最新列版本也可采用，随后补建最新结果，避免连续变化时永远显示不出来。
 #[derive(Resource)]
 pub struct NaturalDisplay {
+    identity: Arc<()>,
     run: WorldRun,
     limits: DisplayLimits,
     center: Option<ChunkKey>,
@@ -161,6 +162,7 @@ impl NaturalDisplay {
     #[must_use]
     pub fn new(run: WorldRun, pool: Arc<ThreadPool>, limits: DisplayLimits) -> Self {
         Self {
+            identity: Arc::new(()),
             run,
             limits,
             center: None,
@@ -228,6 +230,33 @@ impl NaturalDisplay {
         }
         self.retry_capacity();
         Ok(())
+    }
+
+    pub(crate) const fn identity(&self) -> &Arc<()> {
+        &self.identity
+    }
+
+    pub(crate) fn scene_keys(&self) -> impl Iterator<Item = ChunkKey> + '_ {
+        self.entries.keys().copied()
+    }
+
+    pub(crate) fn source_status(
+        &self,
+        key: ChunkKey,
+        sources: &SourceManifest,
+    ) -> Option<ContextStatus> {
+        self.entries
+            .get(&key)
+            .map(|entry| sources.context_status(|key| entry.view.snapshot(key)))
+    }
+
+    pub(crate) fn priority(&self, key: ChunkKey) -> (u128, u32, [i64; 3]) {
+        (
+            self.center
+                .map_or(u128::MAX, |center| distance(center, key)),
+            key.space().0,
+            key.coords(),
+        )
     }
 
     /// 取得已安装显示。`Known` 的零三角形结果与尚未准备好的 `NotResident` 不同。
@@ -388,17 +417,16 @@ impl NaturalDisplay {
         budget: usize,
         progress: &mut DisplayProgress,
     ) -> Result<(), DisplayError> {
-        let Some(center) = self.center else {
+        if self.center.is_none() {
             return Ok(());
-        };
+        }
         let mut candidates: Vec<_> = self
             .entries
             .iter()
             .filter(|(_, entry)| matches!(entry.work, WorkState::Idle))
             .map(|(&key, _)| key)
             .collect();
-        candidates
-            .sort_unstable_by_key(|key| (distance(center, *key), key.space().0, key.coords()));
+        candidates.sort_unstable_by_key(|key| self.priority(*key));
         for key in candidates.into_iter().take(budget) {
             if self.executor.remaining() == 0 {
                 break;

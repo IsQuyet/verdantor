@@ -15,6 +15,7 @@ members = [
     "server/host",
     "tools/content-build",
     "tests/runtime-tests",
+    "apps/client",
 ]
 
 [workspace.package]
@@ -25,11 +26,15 @@ license = "UNLICENSED"
 publish = false
 
 [workspace.dependencies]
+bevy = { version = "0.20.1", default-features = false, features = ["async_executor", "bevy_pbr", "bevy_winit", "bevy_log", "multi_threaded", "keyboard", "mouse", "x11"] }
 bevy_app = { version = "0.20.1", default-features = false, features = ["std"] }
 bevy_asset = { version = "0.20.1", default-features = false }
 bevy_ecs = { version = "0.20.1", default-features = false, features = ["std"] }
 bevy_math = { version = "0.20.1", default-features = false, features = ["std"] }
 bevy_mesh = { version = "0.20.1", default-features = false }
+bevy_pbr = { version = "0.20.1", default-features = false }
+bevy_camera = { version = "0.20.1", default-features = false }
+bevy_transform = { version = "0.20.1", default-features = false, features = ["std"] }
 crossbeam-channel = "0.5"
 rayon = "1.12"
 uuid = { version = "1.29.2", default-features = false, features = ["std"] }

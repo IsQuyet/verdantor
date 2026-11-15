@@ -12,6 +12,9 @@ bevy_asset.workspace = true
 bevy_ecs.workspace = true
 bevy_math.workspace = true
 bevy_mesh.workspace = true
+bevy_pbr.workspace = true
+bevy_camera.workspace = true
+bevy_transform.workspace = true
 compute = { path = "../../crates/compute" }
 crossbeam-channel.workspace = true
 mesh = { path = "../../crates/mesh" }

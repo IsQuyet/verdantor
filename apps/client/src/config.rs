@@ -1,0 +1,253 @@
+use std::{
+    ffi::OsString,
+    num::{NonZeroU32, NonZeroUsize},
+    path::PathBuf,
+};
+
+pub(crate) const VISIBLE_RADIUS: usize = 2;
+pub(crate) const DISPLAY_CHUNKS: usize = (2 * VISIBLE_RADIUS + 1).pow(3);
+pub(crate) const INPUT_CHUNKS: usize = (2 * VISIBLE_RADIUS + 3).pow(3);
+
+/// 客户端入口参数，内容路径始终保留操作系统的原始表示。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Options {
+    pub packs: Vec<PathBuf>,
+    pub smoke_frames: Option<NonZeroU32>,
+}
+
+impl Options {
+    /// 解析不含程序名的参数，帮助请求由入口打印用法。
+    pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Self>, String> {
+        let mut args = args.into_iter();
+        let mut packs = Vec::new();
+        let mut smoke_frames = None;
+        while let Some(argument) = args.next() {
+            match argument.to_str() {
+                Some("--help") => return Ok(None),
+                Some("--pack") => {
+                    packs.push(PathBuf::from(option_value(&mut args, "--pack")?));
+                }
+                Some("--smoke-frames") => {
+                    if smoke_frames.is_some() {
+                        return Err("--smoke-frames 不能重复指定".to_owned());
+                    }
+                    let value = option_value(&mut args, "--smoke-frames")?;
+                    smoke_frames = Some(
+                        value
+                            .to_str()
+                            .and_then(|text| text.parse::<NonZeroU32>().ok())
+                            .ok_or_else(|| {
+                                format!(
+                                    "--smoke-frames 必须是 1..={} 的正整数，实际为 {}",
+                                    u32::MAX,
+                                    value.display()
+                                )
+                            })?,
+                    );
+                }
+                _ => {
+                    return Err(format!(
+                        "未知选项：{}，使用 --help 查看用法",
+                        argument.display()
+                    ));
+                }
+            }
+        }
+        if packs.is_empty() {
+            packs.push(PathBuf::from("content/verdantor.base"));
+        }
+        Ok(Some(Self {
+            packs,
+            smoke_frames,
+        }))
+    }
+}
+
+fn option_value(
+    args: &mut impl Iterator<Item = OsString>,
+    option: &str,
+) -> Result<OsString, String> {
+    let value = args.next().ok_or_else(|| format!("{option} 缺少参数值"))?;
+    if value.is_empty() || value.as_encoded_bytes().starts_with(b"--") {
+        return Err(format!("{option} 缺少参数值，实际为 {}", value.display()));
+    }
+    Ok(value)
+}
+
+/// 两个 CPU 工作池的预算，不是全进程线程上限。
+///
+/// 为 Bevy 的三个任务池各预留一个工作线程。低核设备因此可能超配，主线程、
+/// 模拟线程及图形驱动线程也不计入这里的预算。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ThreadBudget {
+    pub shared: usize,
+    pub bevy: usize,
+}
+
+impl ThreadBudget {
+    pub(crate) fn from_parallelism(parallelism: NonZeroUsize) -> Self {
+        let available = parallelism.get();
+        let bevy = available.saturating_sub(1).clamp(3, 4);
+        let shared = available.saturating_sub(bevy).clamp(1, 8);
+        Self { shared, bevy }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 无参数时使用基础内容包且不开启冒烟退出() {
+        let options = Options::parse([]).unwrap().unwrap();
+        assert_eq!(
+            options,
+            Options {
+                packs: vec![PathBuf::from("content/verdantor.base")],
+                smoke_frames: None,
+            }
+        );
+    }
+
+    #[test]
+    fn 多个内容包保持显式路径与次序且不追加默认包() {
+        let options = Options::parse(["--pack", "基础 包", "--pack", "patch"].map(OsString::from))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            options.packs,
+            [PathBuf::from("基础 包"), PathBuf::from("patch")]
+        );
+    }
+
+    #[test]
+    fn 帮助返回无启动配置() {
+        assert_eq!(Options::parse([OsString::from("--help")]), Ok(None));
+    }
+
+    #[test]
+    fn 接受正数冒烟帧数() {
+        let options = Options::parse(["--smoke-frames", "1"].map(OsString::from))
+            .unwrap()
+            .unwrap();
+        assert_eq!(options.smoke_frames, Some(NonZeroU32::MIN));
+    }
+
+    #[test]
+    fn 接受完整非零帧数范围() {
+        let options = Options::parse([
+            OsString::from("--smoke-frames"),
+            OsString::from(u32::MAX.to_string()),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(options.smoke_frames, NonZeroU32::new(u32::MAX));
+    }
+
+    #[test]
+    fn 未知选项包含原参数诊断() {
+        let error = Options::parse([OsString::from("--unknown")]).unwrap_err();
+        assert!(error.contains("未知选项") && error.contains("--unknown"));
+    }
+
+    #[test]
+    fn 选项缺值时指出对应选项() {
+        for option in ["--pack", "--smoke-frames"] {
+            let error = Options::parse([OsString::from(option)]).unwrap_err();
+            assert!(error.contains(option) && error.contains("缺少参数值"));
+        }
+    }
+
+    #[test]
+    fn 后续选项不被吞为路径() {
+        let error = Options::parse(["--pack", "--help"].map(OsString::from)).unwrap_err();
+        assert!(error.contains("--pack") && error.contains("缺少参数值"));
+    }
+
+    #[test]
+    fn 空路径不是有效参数值() {
+        let error = Options::parse(["--pack", ""].map(OsString::from)).unwrap_err();
+        assert!(error.contains("--pack") && error.contains("缺少参数值"));
+    }
+
+    #[test]
+    fn 拒绝零负数非整数和溢出帧数() {
+        for value in ["0", "-1", "1.5", "abc", "4294967296"] {
+            let error = Options::parse(["--smoke-frames", value].map(OsString::from)).unwrap_err();
+            assert!(error.contains("--smoke-frames") && error.contains("正整数"));
+        }
+    }
+
+    #[test]
+    fn 重复帧数配置明确拒绝() {
+        let error =
+            Options::parse(["--smoke-frames", "1", "--smoke-frames", "2"].map(OsString::from))
+                .unwrap_err();
+        assert!(error.contains("不能重复指定"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn 内容路径保留非utf8的windows原始表示() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let path = OsString::from_wide(&[0xD800, 0x0061]);
+        let options = Options::parse([OsString::from("--pack"), path.clone()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(options.packs, [PathBuf::from(path)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 内容路径保留非utf8的unix原始表示() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let path = OsString::from_vec(vec![0xFF, b'a']);
+        let options = Options::parse([OsString::from("--pack"), path.clone()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(options.packs, [PathBuf::from(path)]);
+    }
+
+    #[test]
+    fn 显示立方体和输入边带共享半径定义() {
+        assert_eq!((DISPLAY_CHUNKS, INPUT_CHUNKS), (125, 343));
+    }
+
+    #[test]
+    fn 低核机器仍保留所有任务池的有限工作线程() {
+        let budget = ThreadBudget::from_parallelism(NonZeroUsize::MIN);
+        assert_eq!(budget, ThreadBudget { shared: 1, bevy: 3 });
+    }
+
+    #[test]
+    fn 四核预算优先满足bevy再提供一个共享线程() {
+        let budget = ThreadBudget::from_parallelism(NonZeroUsize::new(4).unwrap());
+        assert_eq!(budget, ThreadBudget { shared: 1, bevy: 3 });
+    }
+
+    #[test]
+    fn 八核预算将bevy之外的并行度交给共享池() {
+        let budget = ThreadBudget::from_parallelism(NonZeroUsize::new(8).unwrap());
+        assert_eq!(budget, ThreadBudget { shared: 4, bevy: 4 });
+    }
+
+    #[test]
+    fn 高并行度仍限制两个工作池的预算() {
+        let budget = ThreadBudget::from_parallelism(NonZeroUsize::new(usize::MAX).unwrap());
+        assert_eq!(budget, ThreadBudget { shared: 8, bevy: 4 });
+    }
+
+    #[test]
+    fn 所有预算都符合工作池边界且正常核数不超配() {
+        for cores in 1..=256 {
+            let budget = ThreadBudget::from_parallelism(NonZeroUsize::new(cores).unwrap());
+            assert!((3..=4).contains(&budget.bevy));
+            assert!((1..=8).contains(&budget.shared));
+            if cores >= 4 {
+                assert!(budget.shared + budget.bevy <= cores);
+            }
+        }
+    }
+}

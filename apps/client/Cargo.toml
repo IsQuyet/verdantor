@@ -1,0 +1,30 @@
+[package]
+name = "client"
+description = "Verdantor 客户端与集成服务端的正式程序入口"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "verdantor"
+path = "src/main.rs"
+
+[dependencies]
+bevy.workspace = true
+content = { path = "../../crates/content" }
+host = { path = "../../server/host" }
+net = { path = "../../crates/net" }
+rayon.workspace = true
+render = { path = "../../client/render" }
+replica = { path = "../../client/replica" }
+space = { path = "../../crates/space" }
+uuid = { workspace = true, features = ["v4"] }
+voxel = { path = "../../crates/voxel" }
+world = { path = "../../server/world" }
+world-state = { path = "../../crates/world-state" }
+worldgen = { path = "../../server/worldgen" }
+
+[lints]
+workspace = true

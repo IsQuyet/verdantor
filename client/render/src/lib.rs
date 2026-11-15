@@ -7,6 +7,7 @@ mod config;
 mod display;
 mod error;
 mod mesh_asset;
+mod scene;
 mod task;
 
 pub use config::{DisplayBudget, DisplayLimits};
@@ -16,3 +17,6 @@ pub use display::{
 };
 pub use error::DisplayError;
 pub use mesh_asset::{NaturalMeshAsset, chunk_translation, prepare_natural_mesh};
+pub use scene::{
+    NaturalChunk, NaturalScene, SceneBudget, SceneError, SceneLimits, SceneProgress, SceneStats,
+};
