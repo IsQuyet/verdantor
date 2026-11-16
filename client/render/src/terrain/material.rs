@@ -83,6 +83,7 @@ impl MaterialExtension for TerrainExtension {
             descriptor.vertex.buffers = vec![layout.0.get_layout(&[
                 Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
                 Mesh::ATTRIBUTE_NORMAL.at_shader_location(1),
+                Mesh::ATTRIBUTE_UV_0.at_shader_location(2),
                 ATTRIBUTE_MATERIAL_SPAN.at_shader_location(8),
                 ATTRIBUTE_BARYCENTRIC.at_shader_location(9),
             ])?];

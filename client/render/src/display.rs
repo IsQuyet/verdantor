@@ -7,7 +7,7 @@ use std::{
 use bevy_ecs::prelude::Resource;
 use compute::{ComputeExecutor, ComputeShutdown, SubmitError, TaskEvent, TaskInput};
 use crossbeam_channel::TryRecvError;
-use mesh::MeshError;
+use mesh::{CubeMesh, MeshError};
 use rayon::ThreadPool;
 use replica::ConfirmedView;
 use space::ChunkKey;
@@ -45,6 +45,8 @@ pub struct DisplayRecord {
     ticket: DisplayTicket,
     mesh: Arc<DisplayMesh>,
     materials: Arc<MaterialMixtures>,
+    cubes: Arc<CubeMesh>,
+    sources: Arc<SourceManifest>,
     usage: MemoryUsage,
 }
 impl DisplayRecord {
@@ -65,18 +67,41 @@ impl DisplayRecord {
         &self.materials
     }
 
+    /// 与自然表示分离的真实 Cube 方块几何。
+    #[must_use]
+    pub fn cubes(&self) -> &CubeMesh {
+        &self.cubes
+    }
+
+    /// 本次 Chunk 显示的完整依赖，包含自然列与方块列，不含液体列。
+    #[must_use]
+    pub fn sources(&self) -> &SourceManifest {
+        &self.sources
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.mesh.is_empty() && self.cubes.quads().is_empty()
+    }
+
     /// 本条显示记录的可达 Rust 载荷，不跨外部共享扣重，不含共享内容表。
     #[must_use]
     pub const fn memory_usage(&self) -> MemoryUsage {
         self.usage
     }
 
-    pub(crate) fn layout_usage(mesh: MemoryUsage, materials: MemoryUsage) -> Option<MemoryUsage> {
-        let heap_bytes = (4 * size_of::<usize>())
+    pub(crate) fn layout_usage(
+        mesh: MemoryUsage,
+        materials: MemoryUsage,
+        cubes: MemoryUsage,
+        sources: &SourceManifest,
+    ) -> Option<MemoryUsage> {
+        let heap_bytes = size_of::<[usize; 8]>()
             .checked_add(mesh.inline_bytes)?
             .checked_add(mesh.heap_bytes)?
             .checked_add(materials.inline_bytes)?
-            .checked_add(materials.heap_bytes)?;
+            .checked_add(materials.heap_bytes)?
+            .checked_add(cubes.total_bytes())?
+            .checked_add(sources.memory_usage().total_bytes())?;
         Some(MemoryUsage {
             inline_bytes: size_of::<Self>(),
             heap_bytes,
@@ -453,13 +478,12 @@ impl NaturalDisplay {
             MeshCompletion::Built(result) => {
                 let build = result.map_err(|error| error.at(tag.key))?;
                 if build.mesh.key() != tag.key
-                    || build.mesh.sources().run_id() != self.run
+                    || build.sources.run_id() != self.run
                     || build.mesh.mode() != tag.mode
                 {
                     return Err(DisplayError::ResultSource { key: tag.key });
                 }
-                if self.source_status(tag.key, build.mesh.sources())
-                    != Some(ContextStatus::Compatible)
+                if self.source_status(tag.key, &build.sources) != Some(ContextStatus::Compatible)
                     || self
                         .entries
                         .get(&tag.key)
@@ -487,17 +511,19 @@ impl NaturalDisplay {
         let required = build.usage.total_bytes();
         if let Some(issue) = output_issue(self.limits, usage, old, Some(required)) {
             entry.work = WorkState::BlockedMesh {
-                sources: Arc::new(build.mesh.sources().clone()),
+                sources: Arc::new(build.sources.clone()),
                 required: Some(required),
                 issue,
             };
             return;
         }
-        let fresh = build.mesh.sources().matches(|key| entry.view.snapshot(key));
+        let fresh = build.sources.matches(|key| entry.view.snapshot(key));
         entry.displayed = Some(DisplayRecord {
             ticket: tag.ticket,
             mesh: Arc::new(build.mesh),
             materials: Arc::new(build.materials),
+            cubes: Arc::new(build.cubes),
+            sources: Arc::new(build.sources),
             usage: build.usage,
         });
         entry.work = if fresh {
@@ -707,7 +733,6 @@ fn output_issue(
 fn refresh(entry: &mut Entry) {
     if entry.displayed.as_ref().is_some_and(|displayed| {
         displayed
-            .mesh
             .sources()
             .context_status(|key| entry.view.snapshot(key))
             == ContextStatus::Changed
@@ -728,12 +753,11 @@ fn refresh(entry: &mut Entry) {
         }
         _ => {}
     }
-    entry.work = if entry.displayed.as_ref().is_some_and(|displayed| {
-        displayed
-            .mesh
-            .sources()
-            .matches(|key| entry.view.snapshot(key))
-    }) {
+    entry.work = if entry
+        .displayed
+        .as_ref()
+        .is_some_and(|displayed| displayed.sources().matches(|key| entry.view.snapshot(key)))
+    {
         WorkState::Fresh
     } else {
         WorkState::Idle

@@ -49,7 +49,7 @@ use render::{
 use replica::{Replica, ReplicaLimits};
 use space::{CHUNK_EDGE, ChunkKey, Frame, SpaceId};
 use uuid::Uuid;
-use voxel::{ChunkData, Lookup, NaturalId, NaturalSample, VoxelSample};
+use voxel::{BlockId, ChunkData, Lookup, NaturalId, NaturalSample, VoxelSample};
 use world_state::{
     ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch, WorldId, WorldRun,
 };
@@ -212,10 +212,14 @@ impl GpuHarness {
     }
 
     fn set_camera(&mut self, position: Vec3, target: Vec3) {
+        self.set_camera_with_up(position, target, Vec3::Z);
+    }
+
+    fn set_camera_with_up(&mut self, position: Vec3, target: Vec3, up: Vec3) {
         self.app
             .world_mut()
             .entity_mut(self.camera)
-            .insert(Transform::from_translation(position).looking_at(target, Vec3::Z));
+            .insert(Transform::from_translation(position).looking_at(target, up));
     }
 
     fn render_updates(&mut self, count: usize) {
@@ -427,6 +431,13 @@ impl InsideMaterials {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ConfirmedField<'a> {
+    plane: Plane,
+    materials: InsideMaterials,
+    cube_cells: &'a [([u8; 3], BlockId)],
+}
+
 fn nonzero(value: usize) -> NonZeroUsize {
     NonZeroUsize::new(value).unwrap()
 }
@@ -578,6 +589,7 @@ fn confirmed_view(
     sequence: u64,
     plane: Plane,
     materials: InsideMaterials,
+    cube_cells: &[([u8; 3], BlockId)],
 ) -> Arc<replica::ConfirmedView> {
     let mut keys = Vec::with_capacity(27);
     for z in -1..=1 {
@@ -618,10 +630,13 @@ fn confirmed_view(
         )
         .unwrap();
 
+    let field = ConfirmedField {
+        plane,
+        materials,
+        cube_cells,
+    };
     for chunk_key in keys.iter().copied() {
-        let snapshot = confirmed_snapshot(
-            root, chunk_key, generation, sequence, content, plane, materials,
-        );
+        let snapshot = confirmed_snapshot(root, chunk_key, generation, sequence, content, field);
         replica
             .receive_chunk(ChunkResult { batch, snapshot }, now)
             .unwrap();
@@ -644,8 +659,7 @@ fn confirmed_snapshot(
     generation: u8,
     sequence: u64,
     content: &Arc<CompiledContent>,
-    plane: Plane,
-    materials: InsideMaterials,
+    field: ConfirmedField<'_>,
 ) -> ChunkSnapshot {
     let chunk_origin: [i32; 3] = std::array::from_fn(|axis| {
         i32::try_from(chunk_key.coords()[axis] - root.coords()[axis]).unwrap()
@@ -654,19 +668,31 @@ fn confirmed_snapshot(
     let data = ChunkData::from_fn(|index| {
         let local = index.coords().map(i32::from);
         let relative = std::array::from_fn(|axis| chunk_origin[axis] + local[axis]);
-        let signed_distance = 2 * relative[plane.axis()] + 1 - 2 * 8;
-        let raw_density = if plane.positive() {
+        let signed_distance = 2 * relative[field.plane.axis()] + 1 - 2 * 8;
+        let raw_density = if field.plane.positive() {
             128 + 32 * signed_distance
         } else {
             128 - 32 * signed_distance
         };
         let density = u8::try_from(raw_density.clamp(0, 255)).unwrap();
-        let inside_material = materials.at(relative);
+        let inside_material = field.materials.at(relative);
+        let block = if chunk_key == root {
+            field
+                .cube_cells
+                .iter()
+                .find_map(|&(cell, block)| {
+                    (cell == local.map(|value| u8::try_from(value).unwrap())).then_some(block)
+                })
+                .unwrap_or(BlockId(0))
+        } else {
+            BlockId(0)
+        };
         VoxelSample {
             natural: NaturalSample::from_density(
                 density,
                 NonZeroU16::new(inside_material.0).expect("自然材料字段不能使用空气编号"),
             ),
+            block,
             ..VoxelSample::AIR
         }
     });
@@ -743,7 +769,7 @@ fn natural_definition(
 fn compile_content(definitions: &[serde_json::Value]) -> Arc<CompiledContent> {
     let definition_text = serde_json::to_string(definitions).unwrap();
     let source = PackSource::parse(
-        r#"{"format_version":2,"id":"test","dependencies":[]}"#,
+        r#"{"format_version":3,"id":"test","dependencies":[]}"#,
         &definition_text,
     )
     .unwrap();
@@ -792,6 +818,80 @@ fn face_material_content() -> Arc<CompiledContent> {
         texture_definition("test:red_texture", [3, 5], [255, 0, 0, 255]),
         surface_definition("test:green_surface", "test:green_texture"),
     ])
+}
+
+fn cube_face_content() -> (Arc<CompiledContent>, BlockId) {
+    let faces = [
+        ("nx", [210, 32, 180, 255]),
+        ("px", [240, 20, 20, 255]),
+        ("ny", [240, 180, 24, 255]),
+        ("py", [32, 64, 240, 255]),
+        ("nz", [24, 210, 72, 255]),
+        ("pz", [24, 190, 210, 255]),
+    ];
+    let mut definitions = Vec::with_capacity(13);
+    for (face, color) in faces {
+        definitions.push(texture_definition(
+            &format!("test:texture_{face}"),
+            [1, 1],
+            color,
+        ));
+        definitions.push(surface_definition(
+            &format!("test:surface_{face}"),
+            &format!("test:texture_{face}"),
+        ));
+    }
+    definitions.push(natural_definition(
+        "test:rock",
+        "test:surface_py",
+        None,
+        None,
+        32,
+    ));
+    let face_names = faces.map(|(face, _)| format!("test:surface_{face}"));
+    definitions.push(serde_json::json!({
+        "operation":"define",
+        "id":"test:cube",
+        "definition":{
+            "kind":"cube",
+            "faces":face_names,
+            "period":{"cells":7,"repeats":1}
+        }
+    }));
+    let content = compile_content(&definitions);
+    let block = content.block_id("test:cube").unwrap();
+    (content, block)
+}
+
+fn cube_checker_content() -> (Arc<CompiledContent>, BlockId) {
+    let content = compile_content(&[
+        serde_json::json!({
+            "operation":"define",
+            "id":"test:checker_texture",
+            "definition":{
+                "kind":"texture",
+                "source":{
+                    "kind":"checker",
+                    "size":[8,8],
+                    "cell_size":2,
+                    "colors":[[16,32,240,255],[250,220,8,255]]
+                }
+            }
+        }),
+        surface_definition("test:checker_surface", "test:checker_texture"),
+        natural_definition("test:rock", "test:checker_surface", None, None, 32),
+        serde_json::json!({
+            "operation":"define",
+            "id":"test:cube",
+            "definition":{
+                "kind":"cube",
+                "faces":vec!["test:checker_surface"; 6],
+                "period":{"cells":2,"repeats":1}
+            }
+        }),
+    ]);
+    let block = content.block_id("test:cube").unwrap();
+    (content, block)
 }
 
 fn checker_content() -> Arc<CompiledContent> {
@@ -911,6 +1011,7 @@ fn run_blend_acceptance(harness: &mut GpuHarness, root: ChunkKey) {
         1,
         Plane::PositiveY,
         InsideMaterials::ByWorldX(tri_materials(&smooth_content)),
+        &[],
     );
     harness.install_view(root, &smooth_view);
     harness.set_camera(Vec3::new(8.0, 10.0, 8.0), Vec3::new(8.0, 4.0, 8.0));
@@ -940,6 +1041,7 @@ fn run_blend_acceptance(harness: &mut GpuHarness, root: ChunkKey) {
         2,
         Plane::PositiveY,
         InsideMaterials::ByWorldX(tri_materials(&hard_content)),
+        &[],
     );
     harness.install_view(root, &hard_view);
     harness.set_camera(Vec3::new(8.0, 10.0, 8.0), Vec3::new(8.0, 4.0, 8.0));
@@ -997,6 +1099,7 @@ fn run_face_orientation_acceptance(harness: &mut GpuHarness, root: ChunkKey) {
             sequence,
             plane,
             InsideMaterials::One(material),
+            &[],
         );
         harness.install_view(root, &view);
         harness.set_camera(camera.0, camera.1);
@@ -1089,6 +1192,7 @@ fn run_checker_reference_acceptance(harness: &mut GpuHarness, root: ChunkKey) {
         6,
         Plane::PositiveY,
         InsideMaterials::One(material),
+        &[],
     );
     harness.install_view(root, &origin_view);
     harness.set_camera(Vec3::new(8.0, 10.0, 8.0), Vec3::new(8.0, 4.0, 8.0));
@@ -1156,6 +1260,7 @@ fn assert_far_checker(
         7,
         Plane::PositiveY,
         InsideMaterials::One(material),
+        &[],
     );
     harness.install_view(far_root, &far_view);
     assert!(
@@ -1207,12 +1312,206 @@ fn assert_far_checker(
     );
 }
 
+fn cube_pixel_matches(pixel: [u8; 4], expected: [u8; 3]) -> bool {
+    pixel[..3]
+        .iter()
+        .zip(expected)
+        .all(|(&actual, expected)| actual.abs_diff(expected) <= 8)
+}
+
+fn assert_cube_face_pixels(
+    harness: &mut GpuHarness,
+    face: &str,
+    camera: Vec3,
+    target: Vec3,
+    sample: Vec3,
+    up: Vec3,
+    expected: [u8; 3],
+) {
+    harness.set_camera_with_up(camera, target, up);
+    harness.render_updates(2);
+    let pixel = harness.projected_pixel(sample);
+    let image = harness.capture_when(face, |image| {
+        find_pixel(image, pixel, 1, |actual| {
+            cube_pixel_matches(actual, expected)
+        })
+        .is_some()
+    });
+    let actual = find_pixel(&image, pixel, 1, |actual| {
+        cube_pixel_matches(actual, expected)
+    })
+    .unwrap_or_else(|| panic!("{face} Cube 面没有使用预期逐面 Surface，期望 {expected:?}"));
+    assert!(cube_pixel_matches(actual, expected));
+}
+
+fn run_cube_face_acceptance(harness: &mut GpuHarness, root: ChunkKey) {
+    let (content, cube) = cube_face_content();
+    let natural = content.natural_id("test:rock").unwrap();
+    let cell = [8, 12, 8];
+    let view = confirmed_view(
+        root,
+        &content,
+        8,
+        8,
+        Plane::PositiveY,
+        InsideMaterials::One(natural),
+        &[(cell, cube)],
+    );
+    harness.install_view(root, &view);
+    let center = Vec3::new(4.25, 6.25, 4.25);
+    assert_cube_face_pixels(
+        harness,
+        "Cube 正Y面",
+        Vec3::new(4.25, 12.0, 4.25),
+        Vec3::new(4.25, 6.5, 4.25),
+        Vec3::new(4.25, 6.5, 4.25),
+        Vec3::Z,
+        [32, 64, 240],
+    );
+    assert_cube_face_pixels(
+        harness,
+        "Cube 正X面",
+        Vec3::new(10.0, center.y, center.z),
+        Vec3::new(4.5, center.y, center.z),
+        Vec3::new(4.5, center.y, center.z),
+        Vec3::Z,
+        [240, 20, 20],
+    );
+    assert_cube_face_pixels(
+        harness,
+        "Cube 负X面",
+        Vec3::new(-1.0, center.y, center.z),
+        Vec3::new(4.0, center.y, center.z),
+        Vec3::new(4.0, center.y, center.z),
+        Vec3::Z,
+        [210, 32, 180],
+    );
+    assert_cube_face_pixels(
+        harness,
+        "Cube 负Z面",
+        Vec3::new(center.x, center.y, -1.0),
+        Vec3::new(center.x, center.y, 4.0),
+        Vec3::new(center.x, center.y, 4.0),
+        Vec3::Y,
+        [24, 210, 72],
+    );
+    assert_cube_face_pixels(
+        harness,
+        "Cube 正Z面",
+        Vec3::new(center.x, center.y, 10.0),
+        Vec3::new(center.x, center.y, 4.5),
+        Vec3::new(center.x, center.y, 4.5),
+        Vec3::Y,
+        [24, 190, 210],
+    );
+
+    let cell = [8, 4, 8];
+    let underside = confirmed_view(
+        root,
+        &content,
+        9,
+        9,
+        Plane::NegativeY,
+        InsideMaterials::One(natural),
+        &[(cell, cube)],
+    );
+    harness.install_view(root, &underside);
+    assert_cube_face_pixels(
+        harness,
+        "Cube 负Y面",
+        Vec3::new(4.25, -1.0, 4.25),
+        Vec3::new(4.25, 2.0, 4.25),
+        Vec3::new(4.25, 2.0, 4.25),
+        Vec3::Z,
+        [240, 180, 24],
+    );
+}
+
+fn cube_checker_pixels(harness: &mut GpuHarness, frame_offset: f32) -> [Pixel; 2] {
+    [
+        harness.projected_pixel(Vec3::new(4.125 + frame_offset, 6.5, 4.125)),
+        harness.projected_pixel(Vec3::new(4.375 + frame_offset, 6.5, 4.125)),
+    ]
+}
+
+fn cube_checker_is_nonuniform(image: &CpuImage, pixels: [Pixel; 2]) -> bool {
+    let first = image.pixel(pixels[0].x, pixels[0].y);
+    let second = image.pixel(pixels[1].x, pixels[1].y);
+    (0..3)
+        .map(|channel| first[channel].abs_diff(second[channel]))
+        .max()
+        .unwrap_or(0)
+        > 60
+}
+
+fn run_cube_period_acceptance(harness: &mut GpuHarness, root: ChunkKey) {
+    let (content, cube) = cube_checker_content();
+    let natural = content.natural_id("test:rock").unwrap();
+    let cells = [
+        ([8, 12, 8], cube),
+        ([9, 12, 8], cube),
+        ([8, 12, 9], cube),
+        ([9, 12, 9], cube),
+    ];
+    let origin = confirmed_view(
+        root,
+        &content,
+        10,
+        10,
+        Plane::PositiveY,
+        InsideMaterials::One(natural),
+        &cells,
+    );
+    harness.install_view(root, &origin);
+    harness.set_camera_with_up(
+        Vec3::new(4.25, 12.0, 4.25),
+        Vec3::new(4.25, 6.5, 4.25),
+        Vec3::Z,
+    );
+    harness.render_updates(2);
+    let origin_pixels = cube_checker_pixels(harness, 0.0);
+    let origin_image = harness.capture_when("Cube 合并矩形 checker 周期", |image| {
+        cube_checker_is_nonuniform(image, origin_pixels)
+    });
+    assert!(
+        cube_checker_is_nonuniform(&origin_image, origin_pixels),
+        "Cube 面的完整纹理周期必须在合并矩形上重复显示"
+    );
+
+    // 远 root 的全局原点偏移是 32*7*2^50 格，严格为 period=2 的整数倍。
+    let far_root = key([7 * (1_i64 << 50), 0, 0]);
+    let far = confirmed_view(
+        far_root,
+        &content,
+        11,
+        11,
+        Plane::PositiveY,
+        InsideMaterials::One(natural),
+        &cells,
+    );
+    harness.install_view(far_root, &far);
+    harness.set_camera_with_up(
+        Vec3::new(4.25, 12.0, 4.25),
+        Vec3::new(4.25, 6.5, 4.25),
+        Vec3::Z,
+    );
+    harness.render_updates(2);
+    let far_pixels = cube_checker_pixels(harness, 0.0);
+    let far_image = harness.capture_when("远坐标 Cube checker 周期", |image| {
+        cube_checker_is_nonuniform(image, far_pixels) && image.pixels == origin_image.pixels
+    });
+    assert_eq!(far_image.pixels, origin_image.pixels);
+    assert!(cube_checker_is_nonuniform(&far_image, far_pixels));
+}
+
 #[test]
 #[ignore = "需要实际 GPU，显式执行材质验收"]
-fn production_natural_materials_render_expected_pixels_offscreen() {
+fn production_voxel_materials_render_expected_pixels_offscreen() {
     let mut harness = GpuHarness::new();
     let root = key([0, 0, 0]);
     run_blend_acceptance(&mut harness, root);
     run_face_orientation_acceptance(&mut harness, root);
     run_checker_reference_acceptance(&mut harness, root);
+    run_cube_face_acceptance(&mut harness, root);
+    run_cube_period_acceptance(&mut harness, root);
 }

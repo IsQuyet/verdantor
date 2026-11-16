@@ -284,7 +284,7 @@ fn view_with_keys(
     block_version: u64,
 ) -> Arc<ConfirmedView> {
     let pack = PackSource::parse(
-        r#"{"format_version":2,"id":"test","dependencies":[]}"#,
+        r#"{"format_version":3,"id":"test","dependencies":[]}"#,
         r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}}]"#,
     )
     .unwrap();
@@ -495,7 +495,7 @@ fn record(display: &NaturalDisplay, key: ChunkKey) -> &render::DisplayRecord {
 
 #[test]
 fn 输入整理缩小但自然版本未变时也能解除字节阻塞() {
-    let pack = PackSource::parse(r#"{"format_version":2,"id":"test","dependencies":[]}"#, r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}},{"operation":"define","id":"test:sand","definition":{"kind":"natural"}}]"#).unwrap();
+    let pack = PackSource::parse(r#"{"format_version":3,"id":"test","dependencies":[]}"#, r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}},{"operation":"define","id":"test:sand","definition":{"kind":"natural"}}]"#).unwrap();
     let content = Arc::new(compile(&[pack]).unwrap());
     let original = ChunkData::from_fn(|index| VoxelSample {
         natural: NaturalSample::saturated(NaturalId(u16::try_from(index.linear() % 3).unwrap())),
@@ -867,9 +867,11 @@ fn 原始格盒结果按真实载荷计费且超限不重算撤销后释放所�
     assert_eq!(
         held.memory_usage().total_bytes(),
         size_of::<render::DisplayRecord>()
-            + 4 * size_of::<usize>()
+            + size_of::<[usize; 8]>()
             + held.mesh().memory_usage().total_bytes()
             + held.materials().memory_usage().total_bytes()
+            + held.cubes().memory_usage().total_bytes()
+            + held.sources().memory_usage().total_bytes()
     );
     assert_eq!(
         (display.stats().meshes, display.stats().mesh_bytes),

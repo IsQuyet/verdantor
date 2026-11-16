@@ -9,12 +9,13 @@ import bevy_pbr::render::{
 import bevy_pbr::decal::clustered::apply_decals;
 @if(VISIBILITY_RANGE_DITHER)
 import bevy_pbr::render::pbr_functions::visibility_range_dither;
-import package::terrain::evaluation::{terrain_uniform, evaluate_terrain};
+import package::terrain::evaluation::{terrain_uniform, evaluate_terrain, surface_value, SurfaceValue};
 
 struct TerrainVertex {
     @builtin(instance_index) instance_index: u32,
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
     @location(8) material_span: vec2<u32>,
     @location(9) barycentric: vec3<f32>,
 }
@@ -23,6 +24,7 @@ struct TerrainVertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) world_position: vec4<f32>,
     @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
     @location(6) @interpolate(flat) instance_index: u32,
     @if(VISIBILITY_RANGE_DITHER)
     @location(7) @interpolate(flat) visibility_range_dither: i32,
@@ -44,6 +46,7 @@ fn vertex(in: TerrainVertex) -> TerrainVertexOutput {
     out.local_cells = in.position * 2.0;
     out.barycentric = in.barycentric;
     out.material_span = in.material_span;
+    out.uv = in.uv;
     return out;
 }
 
@@ -52,6 +55,8 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
     // 导数始终在一致控制流求取，材料循环只消费显式梯度。
     let dx = dpdx(in.local_cells);
     let dy = dpdy(in.local_cells);
+    let uv_dx = dpdx(in.uv);
+    let uv_dy = dpdy(in.uv);
     @if(VISIBILITY_RANGE_DITHER)
     visibility_range_dither(in.position, in.visibility_range_dither);
     var standard: forward_io::VertexOutput;
@@ -67,7 +72,13 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
         pbr.material.perceptual_roughness = 0.95;
         pbr.material.metallic = 0.0;
     } else {
-        let value = evaluate_terrain(in.material_span, in.barycentric, in.local_cells, pbr.world_normal, dx, dy);
+        var value: SurfaceValue;
+        if in.material_span.y == 0u {
+            // Cube 直接引用逐面表面，UV 在合并矩形上连续重复，不走自然材料混合。
+            value = surface_value(in.material_span.x, in.uv, uv_dx, uv_dy);
+        } else {
+            value = evaluate_terrain(in.material_span, in.barycentric, in.local_cells, pbr.world_normal, dx, dy);
+        }
         // 当前生产能力为 opaque，纹理 alpha 不改变几何覆盖。
         pbr.material.base_color = vec4<f32>(value.color, 1.0);
         pbr.material.perceptual_roughness = value.roughness;

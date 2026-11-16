@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, mem::size_of, sync::Arc};
 
 use bevy_asset::RenderAssetUsages;
 use bevy_material::OpaqueRendererMethod;
-use bevy_math::{I64Vec3, UVec4, Vec4};
+use bevy_math::{DVec3, I64Vec3, IVec3, UVec4, Vec4};
 use bevy_mesh::{Indices, Mesh, MeshVertexAttribute, PrimitiveTopology};
 use bevy_pbr::{StandardMaterial, StandardMaterialUniform};
 use bevy_render::{
@@ -10,7 +10,7 @@ use bevy_render::{
     storage::ShaderBuffer,
 };
 use content::TexturePeriod;
-use space::ChunkKey;
+use space::{CELL_EDGE_METERS, ChunkKey};
 use voxel::NaturalId;
 
 use crate::{DisplayRecord, prepare_display_mesh};
@@ -114,7 +114,7 @@ pub fn prepare_terrain_mesh(
     content: Arc<ContentGpuAssets>,
     max_bytes: usize,
 ) -> Result<PreparedTerrainMesh, TerrainError> {
-    if !Arc::ptr_eq(record.mesh().sources().content(), content.content()) {
+    if !Arc::ptr_eq(record.sources().content(), content.content()) {
         return Err(TerrainError::InvalidContent("显示结果与共享资源来源不同"));
     }
     let asset = prepare_display_mesh(record.mesh())?;
@@ -137,8 +137,8 @@ pub fn prepare_terrain_mesh(
     if !source_indices.len().is_multiple_of(3) {
         return Err(TerrainError::InvalidMesh("索引不是完整三角形"));
     }
-    if source_indices.is_empty() {
-        let mesh = output_mesh(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    if record.is_empty() {
+        let mesh = TerrainVertices::default().finish();
         return Ok(PreparedTerrainMesh {
             key,
             mesh,
@@ -147,10 +147,16 @@ pub fn prepare_terrain_mesh(
             bytes: 0,
         });
     }
-    let count = source_indices.len();
+    let count = record
+        .cubes()
+        .quads()
+        .len()
+        .checked_mul(6)
+        .and_then(|cubes| source_indices.len().checked_add(cubes))
+        .ok_or(TerrainError::SizeOverflow)?;
     let parameter_bytes = material_parameter_bytes()?;
     let base_bytes = count
-        .checked_mul(12 + 12 + 8 + 12 + 4)
+        .checked_mul(12 + 12 + 8 + 12 + 8 + 4)
         .and_then(|bytes| bytes.checked_add(parameter_bytes))
         .ok_or(TerrainError::SizeOverflow)?;
     check_budget(
@@ -159,11 +165,7 @@ pub fn prepare_terrain_mesh(
             .ok_or(TerrainError::SizeOverflow)?,
         max_bytes,
     )?;
-    let mut output_positions = Vec::with_capacity(count);
-    let mut output_normals = Vec::with_capacity(count);
-    let mut spans = Vec::with_capacity(count);
-    let mut barycentrics = Vec::with_capacity(count);
-    let mut indices = Vec::with_capacity(count);
+    let mut output = TerrainVertices::with_capacity(count);
     let mut influences = Vec::new();
     let mut source_triangles = source_indices.iter();
     while let Some(a) = source_triangles.next() {
@@ -207,33 +209,28 @@ pub fn prepare_terrain_mesh(
         }
         let end = u32::try_from(influences.len()).map_err(|_| TerrainError::SizeOverflow)?;
         for (corner, &index) in triangle.iter().enumerate() {
-            output_positions.push(
-                *positions
-                    .get(index)
-                    .ok_or(TerrainError::InvalidMesh("三角形位置越界"))?,
-            );
-            output_normals.push(
-                *normals
-                    .get(index)
-                    .ok_or(TerrainError::InvalidMesh("三角形法线越界"))?,
-            );
-            spans.push([begin, end - begin]);
+            let position = *positions
+                .get(index)
+                .ok_or(TerrainError::InvalidMesh("三角形位置越界"))?;
+            let normal = *normals
+                .get(index)
+                .ok_or(TerrainError::InvalidMesh("三角形法线越界"))?;
             let mut barycentric = [0.0; 3];
             barycentric[corner] = 1.0;
-            barycentrics.push(barycentric);
-            indices.push(u32::try_from(indices.len()).map_err(|_| TerrainError::SizeOverflow)?);
+            output.push(
+                position,
+                normal,
+                [begin, end - begin],
+                barycentric,
+                [0.0; 2],
+            )?;
         }
     }
     if influences.is_empty() {
         influences.push(GpuInfluence::default());
     }
-    let mesh = output_mesh(
-        output_positions,
-        output_normals,
-        spans,
-        barycentrics,
-        indices,
-    );
+    output.cubes(record.cubes(), &content)?;
+    let mesh = output.finish();
     let bytes = mesh
         .get_vertex_buffer_size()
         .checked_add(mesh.get_index_buffer_bytes().map_or(0, <[u8]>::len))
@@ -252,22 +249,101 @@ pub fn prepare_terrain_mesh(
     })
 }
 
-fn output_mesh(
+#[derive(Default)]
+struct TerrainVertices {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     spans: Vec<[u32; 2]>,
     barycentrics: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
     indices: Vec<u32>,
-) -> Mesh {
-    Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::RENDER_WORLD,
-    )
-    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-    .with_inserted_attribute(ATTRIBUTE_MATERIAL_SPAN, spans)
-    .with_inserted_attribute(ATTRIBUTE_BARYCENTRIC, barycentrics)
-    .with_inserted_indices(Indices::U32(indices))
+}
+
+impl TerrainVertices {
+    fn with_capacity(count: usize) -> Self {
+        Self {
+            positions: Vec::with_capacity(count),
+            normals: Vec::with_capacity(count),
+            spans: Vec::with_capacity(count),
+            barycentrics: Vec::with_capacity(count),
+            uvs: Vec::with_capacity(count),
+            indices: Vec::with_capacity(count),
+        }
+    }
+
+    fn push(
+        &mut self,
+        position: [f32; 3],
+        normal: [f32; 3],
+        span: [u32; 2],
+        barycentric: [f32; 3],
+        uv: [f32; 2],
+    ) -> Result<(), TerrainError> {
+        self.indices
+            .push(u32::try_from(self.positions.len()).map_err(|_| TerrainError::SizeOverflow)?);
+        self.positions.push(position);
+        self.normals.push(normal);
+        self.spans.push(span);
+        self.barycentrics.push(barycentric);
+        self.uvs.push(uv);
+        Ok(())
+    }
+
+    fn cubes(
+        &mut self,
+        cubes: &mesh::CubeMesh,
+        content: &ContentGpuAssets,
+    ) -> Result<(), TerrainError> {
+        for quad in cubes.quads() {
+            let surface = quad.surface();
+            if content.content().surface(surface).is_none() {
+                return Err(TerrainError::InvalidContent("Cube 表面引用越界"));
+            }
+            let row = u32::try_from(surface.index()).map_err(|_| TerrainError::SizeOverflow)?;
+            let [u, v] = quad.axes();
+            let [width, height] = quad.size();
+            let phase = texture_phase(cubes.key().origin().coords, quad.period());
+            let rate = super::content::texture_rate(quad.period());
+            let normal = IVec3::from_array(quad.face().normal()).as_vec3().to_array();
+            for [du, dv] in [
+                [0, 0],
+                [width, 0],
+                [width, height],
+                [0, 0],
+                [width, height],
+                [0, height],
+            ] {
+                let mut position = quad.origin().map(f32::from);
+                position[u] += f32::from(du);
+                position[v] += f32::from(dv);
+                let uv = [phase[u] + position[u] * rate, phase[v] + position[v] * rate];
+                // span 长度零明确表示逐面 SurfaceId，绝不将 BlockId 当 NaturalId 查询。
+                self.push(
+                    (DVec3::from_array(position.map(f64::from)) * CELL_EDGE_METERS)
+                        .as_vec3()
+                        .to_array(),
+                    normal,
+                    [row, 0],
+                    [0.0; 3],
+                    uv,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Mesh {
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::RENDER_WORLD,
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals)
+        .with_inserted_attribute(ATTRIBUTE_MATERIAL_SPAN, self.spans)
+        .with_inserted_attribute(ATTRIBUTE_BARYCENTRIC, self.barycentrics)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs)
+        .with_inserted_indices(Indices::U32(self.indices))
+    }
 }
 
 fn triangle_union<I>(

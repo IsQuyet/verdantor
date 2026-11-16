@@ -533,7 +533,7 @@ impl TextureLayout {
     clippy::cast_possible_truncation,
     reason = "仅将求出的有界局部周期频率量化为 GPU f32"
 )]
-fn texture_rate(period: TexturePeriod) -> f32 {
+pub(super) fn texture_rate(period: TexturePeriod) -> f32 {
     (f64::from(period.repeats.get()) / f64::from(period.cells.get())) as f32
 }
 
@@ -589,7 +589,7 @@ mod tests {
 
     fn content() -> Arc<CompiledContent> {
         let source = PackSource::parse(
-            r#"{"format_version":2,"id":"test","dependencies":[]}"#,
+            r#"{"format_version":3,"id":"test","dependencies":[]}"#,
             r#"[
                 {"operation":"define","id":"test:tex_a","definition":{"kind":"texture","source":{"kind":"solid","size":[3,5],"color":[17,67,131,255]}}},
                 {"operation":"define","id":"test:tex_b","definition":{"kind":"texture","source":{"kind":"checker","size":[7,2],"cell_size":1,"colors":[[11,31,97,255],[211,71,23,255]]}}},

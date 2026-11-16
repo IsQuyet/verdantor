@@ -136,8 +136,8 @@ impl NaturalScene {
         resources.retain_pending(|content, mode| {
             mode == self.shading && display.scene_keys().any(|key| {
                 matches!(display.displayed(key), Lookup::Known(record)
-                    if Arc::ptr_eq(record.mesh().sources().content(), content)
-                        && display.source_status(key, record.mesh().sources()) == Some(ContextStatus::Compatible))
+                    if Arc::ptr_eq(record.sources().content(), content)
+                        && display.source_status(key, record.sources()) == Some(ContextStatus::Compatible))
             })
         });
         let mut progress = SceneProgress::default();
@@ -150,7 +150,7 @@ impl NaturalScene {
                 let Some(record) = self.candidate(display, budget.upload_bytes) else {
                     break;
                 };
-                if record.mesh().is_empty() {
+                if record.is_empty() {
                     self.install_empty(&record, commands);
                     progress.prepared += 1;
                     progress.installed += 1;
@@ -159,7 +159,7 @@ impl NaturalScene {
                 let key = record.mesh().key();
                 let content = resources
                     .ensure(
-                        record.mesh().sources().content(),
+                        record.sources().content(),
                         self.shading,
                         assets.images,
                         assets.buffers,
@@ -247,7 +247,7 @@ impl NaturalScene {
             Entry {
                 ticket: record.ticket(),
                 mode: record.mesh().mode(),
-                sources: record.mesh().sources().clone(),
+                sources: record.sources().clone(),
                 rendered: None,
             },
         );
@@ -311,7 +311,7 @@ impl NaturalScene {
         if self.pending.as_ref().is_some_and(|pending| {
             let key = pending.asset.key();
             pending.record.mesh().mode() != display.mode()
-                || display.source_status(key, pending.record.mesh().sources())
+                || display.source_status(key, pending.record.sources())
                     != Some(ContextStatus::Compatible)
                 || self
                     .entries
@@ -354,8 +354,7 @@ impl NaturalScene {
                 .entries
                 .get(&key)
                 .is_some_and(|entry| entry.ticket.value() >= record.ticket().value())
-                || display.source_status(key, record.mesh().sources())
-                    != Some(ContextStatus::Compatible)
+                || display.source_status(key, record.sources()) != Some(ContextStatus::Compatible)
                 || self.blocked.get(&key).is_some_and(|blocked| {
                     blocked.ticket == record.ticket()
                         && !self.fits_without_old(key, blocked.bytes, upload_bytes)
@@ -469,7 +468,7 @@ impl NaturalScene {
             Entry {
                 ticket: pending.record.ticket(),
                 mode: pending.record.mesh().mode(),
-                sources: pending.record.mesh().sources().clone(),
+                sources: pending.record.sources().clone(),
                 rendered,
             },
         );
