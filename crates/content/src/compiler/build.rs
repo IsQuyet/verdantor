@@ -92,6 +92,17 @@ fn normalize(
                         .map(|value| appearance_definition(name, value))
                         .transpose()?,
                 },
+                DefinitionBody::Cube { faces, period } => CanonicalDefinition::Cube {
+                    faces: [
+                        reference(name, "faces", &faces[0], "surface")?,
+                        reference(name, "faces", &faces[1], "surface")?,
+                        reference(name, "faces", &faces[2], "surface")?,
+                        reference(name, "faces", &faces[3], "surface")?,
+                        reference(name, "faces", &faces[4], "surface")?,
+                        reference(name, "faces", &faces[5], "surface")?,
+                    ],
+                    period: *period,
+                },
                 DefinitionBody::Liquid { max_level } => CanonicalDefinition::Liquid {
                     max_level: *max_level,
                 },

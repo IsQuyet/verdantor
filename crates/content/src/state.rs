@@ -29,12 +29,16 @@ pub struct LiquidState {
 pub enum ContentRuleError {
     /// 自然材料编号在此快照中不存在。
     UnknownNatural(NaturalId),
-    /// 当前最小内容快照尚无该方块状态。
+    /// 方块状态编号在此快照中不存在。
     UnknownBlock(BlockId),
     /// 液体状态编号在此快照中不存在。
     UnknownLiquid(LiquidId),
     /// 自然材料与液体不允许同格。
     NaturalWithLiquid,
+    /// 完整独占一格的方块与非空自然材料不允许同格。
+    BlockWithNatural,
+    /// 完整独占一格的方块与液体不允许同格。
+    BlockWithLiquid,
 }
 impl fmt::Display for ContentRuleError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -43,6 +47,8 @@ impl fmt::Display for ContentRuleError {
             Self::UnknownBlock(id) => write!(formatter, "未知方块状态编号 {}", id.0),
             Self::UnknownLiquid(id) => write!(formatter, "未知液体状态编号 {}", id.0),
             Self::NaturalWithLiquid => formatter.write_str("自然材料与液体不能同格"),
+            Self::BlockWithNatural => formatter.write_str("完整独占一格的方块与自然材料不能同格"),
+            Self::BlockWithLiquid => formatter.write_str("完整独占一格的方块与液体不能同格"),
         }
     }
 }

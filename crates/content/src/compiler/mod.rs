@@ -17,6 +17,6 @@ pub use chunk::ContentChunk;
 pub use content::CompiledContent;
 pub use error::CompileError;
 pub use model::{
-    COMPILED_FORMAT_VERSION, CompiledSurface, CompiledTexture, CompiledTextureArray,
+    COMPILED_FORMAT_VERSION, CompiledCube, CompiledSurface, CompiledTexture, CompiledTextureArray,
     CompiledTextureLayer, ContentId, NaturalAppearance, SurfaceId, TextureArrayId, TextureId,
 };

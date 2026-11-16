@@ -3,7 +3,7 @@ use std::num::{NonZeroU16, NonZeroU32};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// 三平面投影使用的有理格周期，每 cells 个世界格重复 repeats 次。
+/// 表面纹理使用的有理格周期，每 cells 个世界格重复 repeats 次。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TexturePeriod {

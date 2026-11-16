@@ -31,6 +31,11 @@ pub(super) fn validate_definitions(
                     });
                 }
             }
+            CanonicalDefinition::Cube { faces, .. } => {
+                for face in faces {
+                    require(definitions, name, "faces", face, "surface")?;
+                }
+            }
             CanonicalDefinition::Surface { albedo, .. } => {
                 require(definitions, name, "albedo", albedo, "texture")?;
             }
@@ -124,7 +129,7 @@ pub(super) fn validate_arrays(
                 return Err(CompileError::InvalidParameter {
                     content: layer.name().clone(),
                     field: "alpha",
-                    reason: "自然表面当前只支持完全不透明纹理",
+                    reason: "当前表面只支持完全不透明纹理",
                 });
             }
             // 预算先于派生 mip 校验执行，不为越预算尺寸生成临时载荷。

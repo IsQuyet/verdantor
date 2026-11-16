@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::{StableName, SurfaceParameters, TexturePeriod, TexturePixels, TransitionMode};
 
 /// 当前完整编译产物及其像素解释版本。
-pub const COMPILED_FORMAT_VERSION: u32 = 2;
+pub const COMPILED_FORMAT_VERSION: u32 = 3;
 
 /// 由规范有效定义、纹理数组和解释版本共同派生的 256 位内容身份。
 #[derive(
@@ -98,6 +98,32 @@ impl NaturalAppearance {
     pub const fn projection_sharpness(self) -> f32 {
         self.projection_sharpness
     }
+}
+
+/// 完整独占一格的方块外观，六个面均已解析为当前快照中的可信表面。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompiledCube {
+    pub(super) faces: [SurfaceId; 6],
+    pub(super) period: TexturePeriod,
+}
+impl CompiledCube {
+    /// 按 -X、+X、-Y、+Y、-Z、+Z 顺序返回六面表面。
+    #[must_use]
+    pub const fn faces(&self) -> [SurfaceId; 6] {
+        self.faces
+    }
+
+    /// 六面共用的精确有理格周期。
+    #[must_use]
+    pub const fn period(&self) -> TexturePeriod {
+        self.period
+    }
+}
+
+// 方块状态共用同一编号表，几何种类由状态本身区分，不与 NaturalId 混用。
+#[derive(Debug)]
+pub(super) enum CompiledBlock {
+    Cube(CompiledCube),
 }
 
 /// 已校验纹理引用与 PBR 参数的表面。
@@ -212,6 +238,10 @@ pub(super) enum CanonicalDefinition {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         appearance: Option<AppearanceDefinition>,
     },
+    Cube {
+        faces: [StableName; 6],
+        period: TexturePeriod,
+    },
     Liquid {
         max_level: NonZeroU8,
     },
@@ -229,6 +259,7 @@ impl CanonicalDefinition {
     pub(super) const fn kind(&self) -> &'static str {
         match self {
             Self::Natural { .. } => "natural",
+            Self::Cube { .. } => "cube",
             Self::Liquid { .. } => "liquid",
             Self::Texture {} => "texture",
             Self::Surface { .. } => "surface",

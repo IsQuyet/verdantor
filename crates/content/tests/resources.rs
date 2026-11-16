@@ -8,12 +8,13 @@ use std::{
 };
 
 use content::{
-    CompileError, CompiledContent, ContentChunk, ContentLimits, DefinitionBody, DefinitionChange,
-    Manifest, NaturalAppearanceSource, PackSource, ResourcePath, SOURCE_FORMAT_VERSION,
-    SurfaceParameters, TextureError, TexturePeriod, TexturePixels, TextureSource, TransitionMode,
-    compile, compile_with_limits, compile_with_resources, compile_with_resources_and_limits,
+    CompileError, CompiledContent, ContentChunk, ContentLimits, ContentRuleError, DefinitionBody,
+    DefinitionChange, Manifest, NaturalAppearanceSource, PackSource, ResourcePath,
+    SOURCE_FORMAT_VERSION, SurfaceParameters, TextureError, TexturePeriod, TexturePixels,
+    TextureSource, TransitionMode, compile, compile_with_limits, compile_with_resources,
+    compile_with_resources_and_limits,
 };
-use voxel::{ChunkData, NaturalId, NaturalSample, VoxelSample};
+use voxel::{BlockId, ChunkData, LiquidId, NaturalId, NaturalSample, SampleRules, VoxelSample};
 
 fn pack(id: &str, dependencies: &[&str], definitions: Vec<DefinitionChange>) -> PackSource {
     PackSource {
@@ -92,6 +93,25 @@ fn transition(id: &str, materials: [&str; 2], mode: TransitionMode) -> Definitio
             mode,
         },
     )
+}
+fn cube(id: &str, faces: [&str; 6]) -> DefinitionChange {
+    define(
+        id,
+        DefinitionBody::Cube {
+            faces: faces.map(str::to_owned),
+            period: TexturePeriod {
+                cells: NonZeroU32::new(8).unwrap(),
+                repeats: NonZeroU16::new(3).unwrap(),
+            },
+        },
+    )
+}
+fn cubed() -> PackSource {
+    let mut source = painted([1, 1]);
+    source
+        .definitions
+        .push(cube("base:brick", ["base:surface"; 6]));
+    source
 }
 fn painted(size: [u16; 2]) -> PackSource {
     pack(
@@ -447,7 +467,7 @@ fn 完整mip覆盖奇数矩形尺寸且棋盘在线性颜色空间过滤() {
 
 #[test]
 fn 表面默认来自权威参数且可选顶底覆盖不改变自然状态编号() {
-    let source = PackSource::parse(r#"{"format_version":2,"id":"base","dependencies":[]}"#, r#"[
+    let source = PackSource::parse(r#"{"format_version":3,"id":"base","dependencies":[]}"#, r#"[
         {"operation":"define","id":"base:paint","definition":{"kind":"texture","source":{"kind":"solid","size":[1,1],"color":[1,2,3,255]}}},
         {"operation":"define","id":"base:surface","definition":{"kind":"surface","albedo":"base:paint"}},
         {"operation":"define","id":"base:top","definition":{"kind":"surface","albedo":"base:paint","tint":[0.5,0.25,1.0],"roughness":0.5,"metallic":0.25}},
@@ -660,7 +680,7 @@ fn 所有数值和纹理参数均拒绝非法原值而不clamp或缩放() {
             ..
         })
     ));
-    let manifest = r#"{"format_version":2,"id":"base","dependencies":[]}"#;
+    let manifest = r#"{"format_version":3,"id":"base","dependencies":[]}"#;
     for period in [r#"{"cells":0,"repeats":1}"#, r#"{"cells":1,"repeats":0}"#] {
         let definition = format!(
             r#"[{{"operation":"define","id":"base:rock","definition":{{"kind":"natural","appearance":{{"sides":"base:surface","period":{period},"projection_sharpness":1}}}}}}]"#
@@ -1043,6 +1063,357 @@ fn 显式顶底分别解析且缺失任一覆盖表面都会拒绝() {
             Err(CompileError::InvalidReference { .. })
         ));
     }
+}
+
+#[test]
+fn cube六面按固定方向解析且方块编号不混用自然或表面编号() {
+    let faces = [
+        "base:west",
+        "base:east",
+        "base:bottom",
+        "base:top",
+        "base:north",
+        "base:south",
+    ];
+    let mut definitions = vec![
+        solid("base:paint", [1, 1], [17, 31, 47, 255]),
+        natural("base:rock", None),
+        cube("base:z-brick", faces),
+        cube("base:a-brick", ["base:top"; 6]),
+    ];
+    definitions.extend(faces.map(|name| surface(name, "base:paint")));
+    let source = pack("base", &[], definitions);
+    let content = compile(std::slice::from_ref(&source)).unwrap();
+    let brick = content.block_id("base:z-brick").unwrap();
+    let compiled_cube = content.cube(brick).unwrap();
+    assert_eq!(brick, BlockId(2));
+    assert_eq!(
+        compiled_cube.faces(),
+        faces.map(|name| content.surface_id(name).unwrap())
+    );
+    assert_eq!(compiled_cube.period().cells.get(), 8);
+    assert_eq!(compiled_cube.period().repeats.get(), 3);
+    assert_eq!(content.block_name(brick).unwrap().as_str(), "base:z-brick");
+    assert_eq!(content.blocks().len(), 2);
+    assert_eq!(
+        content
+            .blocks()
+            .map(|(id, name)| (id, name.as_str()))
+            .collect::<Vec<_>>(),
+        [(BlockId(1), "base:a-brick"), (BlockId(2), "base:z-brick")]
+    );
+    assert_eq!(content.natural_id("base:rock"), Some(NaturalId(1)));
+    for name in ["base:paint", "base:rock", "base:top", "base:missing"] {
+        assert_eq!(content.block_id(name), None);
+    }
+    assert_eq!(content.natural_id("base:z-brick"), None);
+    for id in [BlockId(0), BlockId(3), BlockId(u16::MAX)] {
+        assert_eq!(content.block_name(id), None);
+        assert_eq!(content.cube(id), None);
+    }
+    let mut reversed = source;
+    reversed.definitions.reverse();
+    let reordered = compile(&[reversed]).unwrap();
+    assert_eq!(reordered.id(), content.id());
+    assert_eq!(
+        reordered.artifact_json().unwrap(),
+        content.artifact_json().unwrap()
+    );
+    let loaded = CompiledContent::from_artifact_json(&content.artifact_json().unwrap()).unwrap();
+    assert_eq!(loaded.cube(brick), Some(compiled_cube));
+    assert_eq!(
+        loaded.blocks().collect::<Vec<_>>(),
+        content.blocks().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn cube逐面拒绝缺失非法与错类型引用并先于png读取() {
+    for index in 0..6 {
+        for (target, actual) in [
+            ("bad name", None),
+            ("base:missing", None),
+            ("base:paint", Some("texture")),
+            ("base:rock", Some("natural")),
+            ("base:brick", Some("cube")),
+        ] {
+            let mut faces = ["base:surface"; 6];
+            faces[index] = target;
+            let mut reads = 0;
+            let error = compile_with_resources(
+                &[pack(
+                    "base",
+                    &[],
+                    vec![
+                        png("base:paint", "不应读取.png"),
+                        surface("base:surface", "base:paint"),
+                        natural("base:rock", None),
+                        cube("base:brick", faces),
+                    ],
+                )],
+                |_, _| {
+                    reads += 1;
+                    Ok::<_, io::Error>(pixels(1, 1, [255; 4]))
+                },
+            )
+            .unwrap_err();
+            assert_eq!(reads, 0);
+            assert!(matches!(error, CompileError::InvalidReference {
+                    field: "faces", expected: "surface", actual: found, value, ..
+                } if found == actual && value == target));
+        }
+    }
+}
+
+#[test]
+fn cube独占格与合法编号检查同时约束chunk载荷() {
+    let mut source = cubed();
+    source.definitions.push(define(
+        "base:water",
+        DefinitionBody::Liquid {
+            max_level: std::num::NonZeroU8::MIN,
+        },
+    ));
+    let content = Arc::new(compile(&[source]).unwrap());
+    let brick = content.block_id("base:brick").unwrap();
+    let rock = content.natural_id("base:rock").unwrap();
+    let sample = VoxelSample {
+        block: brick,
+        ..VoxelSample::AIR
+    };
+    assert_eq!(content.validate(sample), Ok(()));
+    assert!(ContentChunk::new(Arc::clone(&content), ChunkData::uniform(sample)).is_ok());
+    // 外部详细密度不携带自然材料，不能把它误判为非空自然材料。
+    assert_eq!(
+        content.validate(VoxelSample {
+            natural: NaturalSample::new(NaturalId(0), NaturalSample::SURFACE).unwrap(),
+            ..sample
+        }),
+        Ok(())
+    );
+    for (invalid, expected) in [
+        (
+            VoxelSample {
+                natural: NaturalSample::new(rock, NaturalSample::SURFACE - 1).unwrap(),
+                ..sample
+            },
+            ContentRuleError::BlockWithNatural,
+        ),
+        (
+            VoxelSample {
+                liquid: LiquidId(1),
+                ..sample
+            },
+            ContentRuleError::BlockWithLiquid,
+        ),
+        (
+            VoxelSample {
+                natural: NaturalSample::saturated(NaturalId(u16::MAX)),
+                ..sample
+            },
+            ContentRuleError::UnknownNatural(NaturalId(u16::MAX)),
+        ),
+        (
+            VoxelSample {
+                block: BlockId(u16::MAX),
+                ..sample
+            },
+            ContentRuleError::UnknownBlock(BlockId(u16::MAX)),
+        ),
+        (
+            VoxelSample {
+                liquid: LiquidId(u16::MAX),
+                ..sample
+            },
+            ContentRuleError::UnknownLiquid(LiquidId(u16::MAX)),
+        ),
+    ] {
+        assert_eq!(content.validate(invalid), Err(expected));
+        let (_, error) =
+            ContentChunk::new(Arc::clone(&content), ChunkData::uniform(invalid)).unwrap_err();
+        assert_eq!(error, expected);
+    }
+}
+
+#[test]
+fn cube表面与周期完整参与身份且覆盖只编译最终引用() {
+    let mut source = cubed();
+    source.definitions.push(surface("base:other", "base:paint"));
+    let content = compile(std::slice::from_ref(&source)).unwrap();
+    let mut switched = source.clone();
+    let DefinitionChange::Define {
+        definition: DefinitionBody::Cube { faces, .. },
+        ..
+    } = &mut switched.definitions[3]
+    else {
+        panic!("夹具应在自然材料后定义 Cube");
+    };
+    faces[5] = "base:other".into();
+    let changed = compile(&[switched]).unwrap();
+    assert_ne!(changed.id(), content.id());
+    let mut rescaled = source.clone();
+    let DefinitionChange::Define {
+        definition: DefinitionBody::Cube { period, .. },
+        ..
+    } = &mut rescaled.definitions[3]
+    else {
+        panic!("夹具应在自然材料后定义 Cube");
+    };
+    period.repeats = NonZeroU16::new(2).unwrap();
+    assert_ne!(compile(&[rescaled]).unwrap().id(), content.id());
+    let patch = pack(
+        "patch",
+        &["base"],
+        vec![DefinitionChange::Replace {
+            id: "base:brick".into(),
+            after: "base".into(),
+            definition: DefinitionBody::Cube {
+                faces: std::array::from_fn(|_| "base:other".to_owned()),
+                period: content
+                    .cube(content.block_id("base:brick").unwrap())
+                    .unwrap()
+                    .period(),
+            },
+        }],
+    );
+    let DefinitionChange::Define {
+        definition: DefinitionBody::Cube { faces, .. },
+        ..
+    } = &mut source.definitions[3]
+    else {
+        panic!("夹具应在自然材料后定义 Cube");
+    };
+    faces[0] = "base:replaced-missing".into();
+    let replaced = compile(&[patch, source]).unwrap();
+    let cube = replaced
+        .cube(replaced.block_id("base:brick").unwrap())
+        .unwrap();
+    assert_eq!(
+        cube.faces(),
+        [replaced.surface_id("base:other").unwrap(); 6]
+    );
+    assert_eq!(replaced.blocks().len(), 1);
+}
+
+#[test]
+fn cube产物重建验证每面稳定引用周期与完整数组长度() {
+    let content = compile(&[cubed()]).unwrap();
+    let original = artifact(&content);
+    for index in 0..6 {
+        let mut invalid = original.clone();
+        let cube = invalid["definitions"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["id"] == "base:brick")
+            .unwrap();
+        cube["definition"]["faces"][index] = "base:rock".into();
+        assert!(matches!(
+            load(&invalid),
+            Err(CompileError::InvalidReference {
+                field: "faces",
+                expected: "surface",
+                actual: Some("natural"),
+                ..
+            })
+        ));
+    }
+    for field in ["cells", "repeats"] {
+        let mut invalid = original.clone();
+        let cube = invalid["definitions"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["id"] == "base:brick")
+            .unwrap();
+        cube["definition"]["period"][field] = 0.into();
+        assert!(matches!(load(&invalid), Err(CompileError::Artifact(_))));
+    }
+    for count in [5, 7] {
+        let mut invalid = original.clone();
+        let cube = invalid["definitions"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["id"] == "base:brick")
+            .unwrap();
+        cube["definition"]["faces"] = serde_json::json!(vec!["base:surface"; count]);
+        assert!(matches!(load(&invalid), Err(CompileError::Artifact(_))));
+    }
+    let mut changed = original;
+    let cube = changed["definitions"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["id"] == "base:brick")
+        .unwrap();
+    cube["definition"]["period"]["repeats"] = 2.into();
+    assert!(matches!(
+        load(&changed),
+        Err(CompileError::ArtifactHashMismatch)
+    ));
+}
+
+#[test]
+fn cube编译与加载仍先应用实际资源预算() {
+    let source = cubed();
+    let content = compile(std::slice::from_ref(&source)).unwrap();
+    let bytes = content.artifact_json().unwrap();
+    for limits in [
+        ContentLimits {
+            max_definitions: 3,
+            ..ContentLimits::default()
+        },
+        ContentLimits {
+            max_compiled_bytes: 3,
+            ..ContentLimits::default()
+        },
+    ] {
+        assert!(matches!(
+            compile_with_limits(std::slice::from_ref(&source), limits),
+            Err(CompileError::LimitExceeded { .. })
+        ));
+        assert!(matches!(
+            CompiledContent::from_artifact_json_with_limits(&bytes, limits),
+            Err(CompileError::LimitExceeded { .. })
+        ));
+    }
+    let mut malformed = artifact(&content);
+    malformed["texture_arrays"][0]["layers"][0]["mips"][0]["rgba"] =
+        serde_json::json!([255, 255, 255, 255, 255]);
+    assert!(matches!(
+        CompiledContent::from_artifact_json_with_limits(
+            &serde_json::to_vec(&malformed).unwrap(),
+            ContentLimits {
+                max_compiled_bytes: 4,
+                ..ContentLimits::default()
+            },
+        ),
+        Err(CompileError::LimitExceeded {
+            limit: "编译像素总字节",
+            actual: 5,
+            maximum: 4,
+        })
+    ));
+}
+
+#[test]
+fn cube状态数量超过非空方块编号范围时拒绝而不截断() {
+    let mut definitions = vec![
+        solid("base:paint", [1, 1], [255; 4]),
+        surface("base:surface", "base:paint"),
+    ];
+    definitions.extend(
+        (0..=u16::MAX).map(|index| cube(&format!("base:cube-{index}"), ["base:surface"; 6])),
+    );
+    let limits = ContentLimits {
+        max_definitions: definitions.len(),
+        ..ContentLimits::default()
+    };
+    assert!(matches!(
+        compile_with_limits(&[pack("base", &[], definitions)], limits),
+        Err(CompileError::TooManyStates("方块"))
+    ));
 }
 
 #[test]

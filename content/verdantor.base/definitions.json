@@ -38,6 +38,19 @@
   },
   {
     "operation": "define",
+    "id": "verdantor:stone_cube",
+    "definition": {
+      "kind": "cube",
+      "faces": [
+        "verdantor:rock_surface", "verdantor:rock_surface",
+        "verdantor:rock_surface", "verdantor:rock_surface",
+        "verdantor:rock_surface", "verdantor:rock_surface"
+      ],
+      "period": { "cells": 2, "repeats": 1 }
+    }
+  },
+  {
+    "operation": "define",
     "id": "verdantor:water",
     "definition": { "kind": "liquid", "max_level": 8 }
   },

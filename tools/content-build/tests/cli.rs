@@ -20,7 +20,7 @@ fn source(root: &Path, directory: &str, id: &str, name: &str) {
     fs::create_dir_all(&path).unwrap();
     fs::write(
         path.join("manifest.json"),
-        format!(r#"{{"format_version":2,"id":"{id}","dependencies":[]}}"#),
+        format!(r#"{{"format_version":3,"id":"{id}","dependencies":[]}}"#),
     )
     .unwrap();
     fs::write(
@@ -175,8 +175,10 @@ fn 源_schema_可以由真实命令生成且基础内容包能编译() {
     let compiled = compile(&[source]).unwrap();
     assert!(compiled.natural_id("verdantor:rock").is_some());
     assert!(compiled.natural_id("verdantor:sand").is_some());
+    let cube = compiled.block_id("verdantor:stone_cube").unwrap();
+    assert!(compiled.cube(cube).is_some());
     assert_eq!(
         compiled.id().to_string(),
-        "6a277e50bfc05f0dc185e8857b9ea4b702cd785993afc8316cdb831f9b4f787f"
+        "e4cfdd5ea945b3fffdd46a121ec0c29157ecc133819a3e1d1ae60a3b0b786c30"
     );
 }

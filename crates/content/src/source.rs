@@ -3,10 +3,10 @@ use std::{fmt, num::NonZeroU8};
 use schemars::{JsonSchema, Schema, schema_for};
 use serde::{Deserialize, Serialize};
 
-use crate::{NaturalAppearanceSource, ResourcePath, TransitionMode};
+use crate::{NaturalAppearanceSource, ResourcePath, TexturePeriod, TransitionMode};
 
 /// 内容源文件当前解释版本，旧格式明确拒绝。
-pub const SOURCE_FORMAT_VERSION: u32 = 2;
+pub const SOURCE_FORMAT_VERSION: u32 = 3;
 
 /// 内容包清单，包身份与目录位置无关。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -59,6 +59,13 @@ pub enum DefinitionBody {
         /// 可选的实际显示外观。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         appearance: Option<NaturalAppearanceSource>,
+    },
+    /// 完整独占一格的方块，每种类型只有一个无属性状态。
+    Cube {
+        /// 六面表面稳定身份，顺序为 -X、+X、-Y、+Y、-Z、+Z。
+        faces: [String; 6],
+        /// 六面共用的世界格纹理周期。
+        period: TexturePeriod,
     },
     /// 自动展开水源、流动与有限液体状态。
     Liquid {

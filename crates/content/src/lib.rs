@@ -5,7 +5,7 @@
 //! ```
 //! use content::{PackSource, compile};
 //! let source = PackSource::parse(
-//!     r#"{"format_version":2,"id":"base","dependencies":[]}"#,
+//!     r#"{"format_version":3,"id":"base","dependencies":[]}"#,
 //!     r#"[{"operation":"define","id":"base:rock","definition":{"kind":"natural"}}]"#,
 //! )?;
 //! let content = compile(&[source])?;
@@ -23,10 +23,10 @@ mod state;
 
 pub use appearance::{NaturalAppearanceSource, SurfaceParameters, TexturePeriod, TransitionMode};
 pub use compiler::{
-    COMPILED_FORMAT_VERSION, CompileError, CompiledContent, CompiledSurface, CompiledTexture,
-    CompiledTextureArray, CompiledTextureLayer, ContentChunk, ContentId, NaturalAppearance,
-    SurfaceId, TextureArrayId, TextureId, compile, compile_with_limits, compile_with_resources,
-    compile_with_resources_and_limits, compiled_schema,
+    COMPILED_FORMAT_VERSION, CompileError, CompiledContent, CompiledCube, CompiledSurface,
+    CompiledTexture, CompiledTextureArray, CompiledTextureLayer, ContentChunk, ContentId,
+    NaturalAppearance, SurfaceId, TextureArrayId, TextureId, compile, compile_with_limits,
+    compile_with_resources, compile_with_resources_and_limits, compiled_schema,
 };
 pub use identity::{NameError, PackId, StableName};
 pub use limits::ContentLimits;

@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, num::NonZeroU8};
 
-use voxel::{LiquidId, NaturalId, SampleRules, VoxelSample};
+use voxel::{BlockId, LiquidId, NaturalId, SampleRules, VoxelSample};
 
 use crate::{
     ContentLimits, ContentRuleError, LiquidForm, LiquidState, StableName, TransitionMode,
@@ -11,8 +11,8 @@ use super::{
     CompileError,
     artifact::content_id,
     model::{
-        CanonicalDefinition, CompiledSurface, CompiledTexture, CompiledTextureArray, ContentId,
-        NaturalAppearance, SurfaceId, TextureArrayId, TextureId,
+        CanonicalDefinition, CompiledBlock, CompiledCube, CompiledSurface, CompiledTexture,
+        CompiledTextureArray, ContentId, NaturalAppearance, SurfaceId, TextureArrayId, TextureId,
     },
     validate::{validate_arrays, validate_definitions},
 };
@@ -27,6 +27,8 @@ pub struct CompiledContent {
     natural_ids: BTreeMap<StableName, NaturalId>,
     natural_names: Vec<StableName>,
     appearances: Vec<Option<NaturalAppearance>>,
+    block_ids: BTreeMap<StableName, BlockId>,
+    blocks: Vec<(StableName, CompiledBlock)>,
     liquid_ids: BTreeMap<LiquidState, LiquidId>,
     liquid_states: Vec<LiquidState>,
     surface_ids: BTreeMap<StableName, SurfaceId>,
@@ -52,6 +54,8 @@ impl CompiledContent {
             natural_ids: BTreeMap::new(),
             natural_names: Vec::new(),
             appearances: Vec::new(),
+            block_ids: BTreeMap::new(),
+            blocks: Vec::new(),
             liquid_ids: BTreeMap::new(),
             liquid_states: Vec::new(),
             surface_ids: BTreeMap::new(),
@@ -73,6 +77,11 @@ impl CompiledContent {
                         .map_err(|_| CompileError::TooManyStates("自然"))?;
                     self.natural_ids.insert(name.clone(), NaturalId(id));
                     self.natural_names.push(name.clone());
+                }
+                CanonicalDefinition::Cube { .. } => {
+                    let id = u16::try_from(self.block_ids.len() + 1)
+                        .map_err(|_| CompileError::TooManyStates("方块"))?;
+                    self.block_ids.insert(name.clone(), BlockId(id));
                 }
                 CanonicalDefinition::Liquid { max_level } => {
                     let forms = std::iter::once(LiquidForm::Source)
@@ -130,7 +139,7 @@ impl CompiledContent {
             .keys()
             .map(|name| get(&locations, name))
             .collect::<Result<_, _>>()?;
-        for definition in self.definitions.values() {
+        for (name, definition) in &self.definitions {
             match definition {
                 CanonicalDefinition::Surface { albedo, parameters } => {
                     self.surfaces.push(CompiledSurface {
@@ -152,6 +161,20 @@ impl CompiledContent {
                         })
                         .transpose()?;
                     self.appearances.push(appearance);
+                }
+                CanonicalDefinition::Cube { faces, period } => {
+                    let cube = CompiledCube {
+                        faces: [
+                            get(&self.surface_ids, &faces[0])?,
+                            get(&self.surface_ids, &faces[1])?,
+                            get(&self.surface_ids, &faces[2])?,
+                            get(&self.surface_ids, &faces[3])?,
+                            get(&self.surface_ids, &faces[4])?,
+                            get(&self.surface_ids, &faces[5])?,
+                        ],
+                        period: *period,
+                    };
+                    self.blocks.push((name.clone(), CompiledBlock::Cube(cube)));
                 }
                 CanonicalDefinition::Transition { materials, mode } => {
                     let pair = (
@@ -198,6 +221,42 @@ impl CompiledContent {
         self.appearances
             .get(usize::from(id.0).checked_sub(1)?)
             .and_then(Option::as_ref)
+    }
+
+    /// 按稳定名查询唯一的无属性方块状态，类别不符或不存在时为空。
+    ///
+    /// 方块状态拥有独立于自然材料与液体的编号空间，0 保留为空。
+    #[must_use]
+    pub fn block_id(&self, name: &str) -> Option<BlockId> {
+        self.block_ids.get(name).copied()
+    }
+
+    /// 按方块状态编号取得稳定名，0 与未知编号为空。
+    #[must_use]
+    pub fn block_name(&self, id: BlockId) -> Option<&StableName> {
+        self.blocks
+            .get(usize::from(id.0).checked_sub(1)?)
+            .map(|(name, _)| name)
+    }
+
+    /// 读取完整独占一格的 Cube，空编号、未知编号或其他几何种类为空。
+    #[must_use]
+    pub fn cube(&self, id: BlockId) -> Option<&CompiledCube> {
+        match self.block(id)? {
+            CompiledBlock::Cube(cube) => Some(cube),
+        }
+    }
+
+    /// 遍历全部实际方块状态，顺序与稳定身份一致。
+    #[must_use]
+    pub fn blocks(&self) -> impl ExactSizeIterator<Item = (BlockId, &StableName)> {
+        self.block_ids.iter().map(|(name, &id)| (id, name))
+    }
+
+    fn block(&self, id: BlockId) -> Option<&CompiledBlock> {
+        self.blocks
+            .get(usize::from(id.0).checked_sub(1)?)
+            .map(|(_, block)| block)
     }
 
     /// 按稳定液体状态查询编号。
@@ -295,11 +354,19 @@ impl SampleRules for CompiledContent {
         {
             return Err(ContentRuleError::UnknownNatural(sample.natural.material()));
         }
-        if sample.block.0 != 0 {
+        if sample.block.0 != 0 && self.block(sample.block).is_none() {
             return Err(ContentRuleError::UnknownBlock(sample.block));
         }
         if sample.liquid.0 != 0 && self.liquid_state(sample.liquid).is_none() {
             return Err(ContentRuleError::UnknownLiquid(sample.liquid));
+        }
+        if let Some(CompiledBlock::Cube(_)) = self.block(sample.block) {
+            if sample.natural.is_inside() {
+                return Err(ContentRuleError::BlockWithNatural);
+            }
+            if sample.liquid.0 != 0 {
+                return Err(ContentRuleError::BlockWithLiquid);
+            }
         }
         if sample.natural.is_inside() && sample.liquid.0 != 0 {
             return Err(ContentRuleError::NaturalWithLiquid);
