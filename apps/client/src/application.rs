@@ -9,14 +9,21 @@ use bevy::{
     app::{TaskPoolOptions, TaskPoolPlugin},
     light::CascadeShadowConfigBuilder,
     prelude::*,
+    render::renderer::RenderDevice,
     window::PresentMode,
 };
 use host::{ServerExitReason, ServerHandle};
-use render::{NaturalScene, SceneLimits, SceneStats};
+use render::{
+    ContentGpuLimits, NaturalScene, SceneLimits, SceneStats, ShadingMode, TerrainPlugin,
+    TerrainResources,
+};
 use replica::{ClientSession, install_client};
 
 use crate::{
-    config::{DISPLAY_CHUNKS, Options, ThreadBudget, window_title},
+    config::{
+        CONTENT_GPU_BYTES, CONTENT_GPU_VERSIONS, DISPLAY_CHUNKS, Options, SCENE_ASSET_BYTES,
+        ThreadBudget, window_title,
+    },
     runtime::{ClientRuntime, ShutdownReport},
     startup::{Integrated, start},
 };
@@ -30,7 +37,7 @@ pub(crate) fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     } = start(options)?;
     let (runtime, completed) = ClientRuntime::new(display, options.smoke_frames);
     let outcome = catch_unwind(AssertUnwindSafe(move || {
-        build_and_run(runtime, session, threads)
+        build_and_run(runtime, session, threads, options.shading)
     }));
     host.request_stop();
     let shutdown = finish_shutdown(host, &completed);
@@ -42,8 +49,8 @@ pub(crate) fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             }
             if let Some(stats) = stats {
                 println!(
-                    "运行结束：场景实体 {}，逻辑网格载荷 {} 字节，两端计算任务已退出",
-                    stats.visible_meshes, stats.mesh_bytes
+                    "运行结束：场景实体 {}，独占 GPU 资产组载荷 {} 字节，两端计算任务已退出",
+                    stats.visible_meshes, stats.asset_bytes
                 );
             }
             Ok(())
@@ -65,6 +72,7 @@ fn build_and_run(
     runtime: ClientRuntime,
     session: ClientSession,
     threads: ThreadBudget,
+    shading: ShadingMode,
 ) -> Result<AppExit, Box<dyn Error>> {
     let mode = runtime
         .display()
@@ -90,23 +98,16 @@ fn build_and_run(
     install_client(&mut app, session)?;
     crate::camera::install(&mut app)?;
     crate::runtime::install(&mut app);
-    let material = app
-        .world_mut()
-        .resource_mut::<Assets<StandardMaterial>>()
-        .add(StandardMaterial {
-            base_color: Color::srgb(0.55, 0.59, 0.53),
-            perceptual_roughness: 0.95,
-            ..default()
-        });
+    app.add_plugins(TerrainPlugin);
     let limits = SceneLimits {
         max_meshes: NonZeroUsize::try_from(DISPLAY_CHUNKS)?,
-        max_mesh_bytes: NonZeroUsize::try_from(128_usize * 1024 * 1024)?,
+        max_asset_bytes: NonZeroUsize::try_from(SCENE_ASSET_BYTES)?,
     };
     let scene = app
         .world()
         .resource::<ClientRuntime>()
         .display()
-        .map(|display| NaturalScene::new(display, material, limits))
+        .map(|display| NaturalScene::new(display, shading, limits))
         .ok_or("显示任务域在图形装配前已关闭")?;
     app.insert_resource(scene);
     app.insert_resource(ClearColor(Color::srgb(0.48, 0.68, 0.88)));
@@ -114,12 +115,38 @@ fn build_and_run(
         brightness: 250.0,
         ..default()
     });
-    app.add_systems(Startup, lighting);
+    app.add_systems(Startup, (lighting, prepare_content_gpu));
     info!(
-        "工作线程预算：共享生成与网格 {}，Bevy {}，显示模式 {mode:?}。WASD/QE 移动，按住右键转向，Esc 退出",
+        "工作线程预算：共享生成与网格 {}，Bevy {}，显示模式 {mode:?}，着色 {shading:?}。WASD/QE 移动，按住右键转向，Esc 退出",
         threads.shared, threads.bevy
     );
     Ok(app.run())
+}
+
+fn prepare_content_gpu(
+    mut commands: Commands<'_, '_>,
+    device: Res<'_, RenderDevice>,
+    mut runtime: ResMut<'_, ClientRuntime>,
+    mut exit: MessageWriter<'_, AppExit>,
+) {
+    let limits = NonZeroUsize::try_from(CONTENT_GPU_BYTES).and_then(|bytes| {
+        NonZeroUsize::try_from(CONTENT_GPU_VERSIONS).map(|versions| (bytes, versions))
+    });
+    let result = limits
+        .map_err(|error| error.to_string())
+        .and_then(|(bytes, versions)| {
+            ContentGpuLimits::new(bytes, versions, &device.into_inner().limits())
+                .map_err(|error| error.to_string())
+        });
+    match result {
+        Ok(limits) => {
+            commands.insert_resource(TerrainResources::new(limits));
+        }
+        Err(error) => {
+            runtime.fail(format!("内容 GPU 资源初始化失败：{error}"));
+            exit.write(AppExit::error());
+        }
+    }
 }
 
 fn lighting(mut commands: Commands<'_, '_>) {

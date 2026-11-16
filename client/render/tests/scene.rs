@@ -13,9 +13,11 @@ use bevy_ecs::{
     prelude::{Commands, Entity, World},
     world::CommandQueue,
 };
+use bevy_image::Image;
 use bevy_math::Vec3;
 use bevy_mesh::{Mesh, Mesh3d};
-use bevy_pbr::{MeshMaterial3d, StandardMaterial};
+use bevy_pbr::MeshMaterial3d;
+use bevy_render::{render_resource::WgpuLimits, storage::ShaderBuffer};
 use bevy_transform::components::Transform;
 use content::{CompiledContent, ContentChunk, PackSource, compile};
 use mesh::NaturalMethod;
@@ -24,9 +26,10 @@ use net::{
 };
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use render::{
-    DisplayBudget, DisplayLimits, DisplayRecord, DisplayTarget, NaturalChunk, NaturalDisplay,
-    NaturalScene, NaturalView, SceneBudget, SceneError, SceneLimits, SceneProgress, SceneStats,
-    chunk_translation, prepare_display_mesh,
+    ContentGpuAssets, ContentGpuLimits, DisplayBudget, DisplayLimits, DisplayRecord, DisplayTarget,
+    NaturalChunk, NaturalDisplay, NaturalScene, NaturalView, PreparedTerrainMesh, SceneAssets,
+    SceneBudget, SceneError, SceneLimits, SceneProgress, SceneStats, ShadingMode, TerrainMaterial,
+    TerrainResources, chunk_translation, prepare_terrain_mesh,
 };
 use replica::{ConfirmedView, Replica, ReplicaLimits};
 use space::{ChunkKey, Frame, SpaceId};
@@ -78,7 +81,7 @@ fn 三种模式切换立即撤下旧实体并丢弃旧载荷的准备结果() {
         let stats = scene.scene.stats();
         assert_eq!(stats.visible_meshes, 0);
         assert_eq!(stats.retired, 1);
-        assert_eq!((stats.meshes, stats.mesh_bytes), (1, required));
+        assert_eq!((stats.meshes, stats.asset_bytes), (1, required));
         assert!(!stats.pending);
         assert!(scene.world.get_entity(old_entity).is_err());
         assert!(scene.assets.get(&old_handle).is_some());
@@ -105,7 +108,7 @@ fn 三种模式切换立即撤下旧实体并丢弃旧载荷的准备结果() {
         for root in roots {
             let current = record(&display, root);
             assert_eq!(current.mesh().mode(), new_mode);
-            let expected = prepare_display_mesh(current.mesh()).unwrap();
+            let expected = prepared_geometry(current);
             let entity = scene.entity(root);
             let handle = scene.handle(entity);
             let actual = scene.assets.get(&handle).unwrap();
@@ -139,7 +142,7 @@ fn 三种模式都先安装仍适用的准备结果再追上更新的_cpu结果(
         let roots = [key(0), key(1)];
         let mut display = fixture.display_mode(&view, &roots, mode);
         let old = record(&display, key(1)).clone();
-        let expected_old = prepare_display_mesh(old.mesh()).unwrap();
+        let expected_old = prepared_geometry(&old);
         let required = upload_bytes(&display, key(0));
         assert_eq!(upload_bytes(&display, key(1)), required);
         let frame = Frame::from(key(0));
@@ -170,7 +173,7 @@ fn 三种模式都先安装仍适用的准备结果再追上更新的_cpu结果(
             ContextStatus::Compatible
         );
         assert!(!old.mesh().sources().matches(|key| updated.snapshot(key)));
-        let expected_new = prepare_display_mesh(current.mesh()).unwrap();
+        let expected_new = prepared_geometry(&current);
         assert_ne!(
             expected_old.mesh().attribute(Mesh::ATTRIBUTE_POSITION),
             expected_new.mesh().attribute(Mesh::ATTRIBUTE_POSITION)
@@ -196,13 +199,28 @@ fn 三种模式都先安装仍适用的准备结果再追上更新的_cpu结果(
                 expected_old.mesh().attribute(attribute)
             );
         }
-        let caught_up = scene.advance(&display, frame, budget()).unwrap();
+        let caught_up = scene
+            .advance(
+                &display,
+                frame,
+                SceneBudget {
+                    removals: 2,
+                    ..budget()
+                },
+            )
+            .unwrap();
         assert_eq!((caught_up.prepared, caught_up.installed), (2, 2));
-        assert_eq!(scene.entity(key(1)), entity);
-        assert_eq!(scene.handle(entity), handle);
+        let current_entity = scene.entity(key(1));
+        let current_handle = scene.handle(current_entity);
+        assert_ne!(current_handle, handle);
+        assert!(scene.world.get_entity(entity).is_err());
         for attribute in [Mesh::ATTRIBUTE_POSITION, Mesh::ATTRIBUTE_NORMAL] {
             assert_eq!(
-                scene.assets.get(&handle).unwrap().attribute(attribute),
+                scene
+                    .assets
+                    .get(&current_handle)
+                    .unwrap()
+                    .attribute(attribute),
                 expected_new.mesh().attribute(attribute)
             );
         }
@@ -262,7 +280,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let pack = PackSource::parse(
-            r#"{"format_version":1,"id":"test","dependencies":[]}"#,
+            r#"{"format_version":2,"id":"test","dependencies":[]}"#,
             r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}}]"#,
         )
         .unwrap();
@@ -395,15 +413,34 @@ fn record(display: &NaturalDisplay, key: ChunkKey) -> &DisplayRecord {
     record
 }
 
+fn gpu_limits() -> ContentGpuLimits {
+    ContentGpuLimits::new(count(64_000_000), count(4), &WgpuLimits::default()).unwrap()
+}
+
+fn prepared_geometry(record: &DisplayRecord) -> PreparedTerrainMesh {
+    let mut images = Assets::<Image>::default();
+    let mut buffers = Assets::<ShaderBuffer>::default();
+    let shared = ContentGpuAssets::plan(
+        Arc::clone(record.mesh().sources().content()),
+        ShadingMode::Geometry,
+        &gpu_limits(),
+    )
+    .unwrap()
+    .install(&mut images, &mut buffers);
+    prepare_terrain_mesh(record, Arc::new(shared), usize::MAX).unwrap()
+}
+
 fn upload_bytes(display: &NaturalDisplay, key: ChunkKey) -> usize {
-    let asset = prepare_display_mesh(record(display, key).mesh()).unwrap();
-    asset.mesh().get_vertex_buffer_size()
-        + asset.mesh().get_index_buffer_bytes().map_or(0, <[u8]>::len)
+    prepared_geometry(record(display, key)).asset_bytes()
 }
 
 struct SceneFixture {
-    scene: NaturalScene<StandardMaterial>,
+    scene: NaturalScene,
     assets: Assets<Mesh>,
+    materials: Assets<TerrainMaterial>,
+    buffers: Assets<ShaderBuffer>,
+    images: Assets<Image>,
+    resources: TerrainResources,
     world: World,
 }
 
@@ -412,13 +449,17 @@ impl SceneFixture {
         Self {
             scene: NaturalScene::new(
                 display,
-                Handle::<StandardMaterial>::default(),
+                ShadingMode::Geometry,
                 SceneLimits {
                     max_meshes: count(max_meshes),
-                    max_mesh_bytes: count(16_000_000),
+                    max_asset_bytes: count(256_000_000),
                 },
             ),
             assets: Assets::<Mesh>::default(),
+            materials: Assets::<TerrainMaterial>::default(),
+            buffers: Assets::<ShaderBuffer>::default(),
+            images: Assets::<Image>::default(),
+            resources: TerrainResources::new(gpu_limits()),
             world: World::new(),
         }
     }
@@ -433,7 +474,13 @@ impl SceneFixture {
         let result = self.scene.advance(
             display,
             frame,
-            &mut self.assets,
+            &mut SceneAssets {
+                meshes: &mut self.assets,
+                materials: &mut self.materials,
+                buffers: &mut self.buffers,
+                images: &mut self.images,
+            },
+            &mut self.resources,
             &mut Commands::new(&mut queue, &self.world),
             budget,
         );
@@ -467,14 +514,13 @@ fn 换参考系只更新标准实体变换而不改变票号和网格资源() {
     let handle = scene.handle(entity);
     let ticket = record(&display, key(0)).ticket();
     let before = scene.world.get::<Transform>(entity).unwrap().translation;
-    assert_eq!(
-        scene
-            .world
-            .get::<MeshMaterial3d<StandardMaterial>>(entity)
-            .unwrap()
-            .0,
-        Handle::<StandardMaterial>::default()
-    );
+    let material_handle = scene
+        .world
+        .get::<MeshMaterial3d<TerrainMaterial>>(entity)
+        .unwrap()
+        .0
+        .clone();
+    assert!(scene.materials.get(&material_handle).is_some());
 
     let shifted = Frame::from(key(2));
     let progress = scene.advance(&display, shifted, budget()).unwrap();
@@ -487,10 +533,20 @@ fn 换参考系只更新标准实体变换而不改变票号和网格资源() {
     let after = scene.world.get::<Transform>(entity).unwrap().translation;
     assert_ne!(before, after);
     assert_eq!(after, chunk_translation(shifted, key(0)).unwrap());
+    assert_eq!(
+        scene
+            .world
+            .get::<MeshMaterial3d<TerrainMaterial>>(entity)
+            .unwrap()
+            .0,
+        material_handle
+    );
+    assert_eq!(scene.materials.len(), 1);
+    assert_eq!(scene.resources.content_count(), 1);
 }
 
 #[test]
-fn 同区域新几何在三种模式都复用实体和资源句柄并移除旧包围盒() {
+fn 同区域新几何在三种模式都原子更换资产组并移除旧包围盒() {
     for mode in MODES {
         let fixture = Fixture::new();
         let view = fixture.view(8, 1, 1);
@@ -512,6 +568,12 @@ fn 同区域新几何在三种模式都复用实体和资源句柄并移除旧�
             .world
             .entity_mut(entity)
             .insert(Aabb::from_min_max(Vec3::splat(-1.0), Vec3::splat(1.0)));
+        let old_material = scene
+            .world
+            .get::<MeshMaterial3d<TerrainMaterial>>(entity)
+            .unwrap()
+            .0
+            .clone();
         let changed = fixture.view(12, 2, 1);
         display
             .set_targets(key(0), &[target(key(0), &changed)])
@@ -524,10 +586,15 @@ fn 同区域新几何在三种模式都复用实体和资源句柄并移除旧�
         assert_ne!(record(&display, key(0)).ticket(), ticket);
         assert_eq!((progress.prepared, progress.installed), (1, 1));
         assert_eq!(scene.entity(key(0)), entity);
-        assert_eq!(scene.handle(entity), handle);
-        assert_eq!(scene.assets.len(), 1);
+        let current_handle = scene.handle(entity);
+        assert_ne!(current_handle, handle);
+        assert_eq!(scene.assets.len(), 2);
+        assert_eq!(scene.materials.len(), 2);
+        assert_eq!(scene.buffers.len(), 5);
+        assert_eq!(scene.scene.stats().retired, 1);
+        assert_eq!(scene.resources.content_count(), 1);
         assert!(scene.world.get::<Aabb>(entity).is_none());
-        assert_ne!(
+        assert_eq!(
             scene
                 .assets
                 .get(&handle)
@@ -536,6 +603,39 @@ fn 同区域新几何在三种模式都复用实体和资源句柄并移除旧�
                 .unwrap(),
             &old_positions
         );
+        assert_ne!(
+            scene
+                .assets
+                .get(&current_handle)
+                .unwrap()
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+                .unwrap(),
+            &old_positions
+        );
+        let current_material = scene
+            .world
+            .get::<MeshMaterial3d<TerrainMaterial>>(entity)
+            .unwrap()
+            .0
+            .clone();
+        assert_ne!(current_material, old_material);
+        assert!(scene.materials.get(&old_material).is_some());
+        let reclaimed = scene
+            .advance(
+                &display,
+                frame,
+                SceneBudget {
+                    removals: 1,
+                    ..SceneBudget::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(reclaimed.removed, 1);
+        assert!(scene.assets.get(&handle).is_none());
+        assert!(scene.materials.get(&old_material).is_none());
+        assert!(scene.assets.get(&current_handle).is_some());
+        assert!(scene.materials.get(&current_material).is_some());
+        assert_eq!(scene.buffers.len(), 4);
         assert!(display.shutdown().wait().unwrap().fault.is_none());
     }
 }
@@ -551,7 +651,7 @@ fn 三种模式撤销目标都立即撤实体但资源计费直到显式释放()
         scene.advance(&display, frame, budget()).unwrap();
         let entity = scene.entity(key(0));
         let handle = scene.handle(entity);
-        let bytes = scene.scene.stats().mesh_bytes;
+        let bytes = scene.scene.stats().asset_bytes;
         assert!(bytes > 0);
         assert_eq!(bytes, upload_bytes(&display, key(0)));
         display.set_targets(key(0), &[]).unwrap();
@@ -568,7 +668,7 @@ fn 三种模式撤销目标都立即撤实体但资源计费直到显式释放()
             SceneStats {
                 visible_meshes: 0,
                 meshes: 1,
-                mesh_bytes: bytes,
+                asset_bytes: bytes,
                 retired: 1,
                 pending: false,
                 blocked: 0,
@@ -588,7 +688,7 @@ fn 三种模式撤销目标都立即撤实体但资源计费直到显式释放()
         assert!(scene.assets.get(&handle).is_none());
         assert_eq!(scene.assets.len(), 0);
         assert_eq!(
-            (scene.scene.stats().meshes, scene.scene.stats().mesh_bytes),
+            (scene.scene.stats().meshes, scene.scene.stats().asset_bytes),
             (0, 0)
         );
         assert_eq!(scene.scene.stats().retired, 0);
@@ -702,7 +802,7 @@ fn 三种模式上传额度不足都不逐帧重算而在额度增大后继续()
 
         assert_eq!((progress.prepared, progress.installed), (1, 1));
         assert_eq!(progress.uploaded_bytes, required);
-        assert_eq!(scene.scene.stats().mesh_bytes, required);
+        assert_eq!(scene.scene.stats().asset_bytes, required);
         assert_eq!(scene.scene.stats().blocked, 0);
         assert_eq!(scene.assets.len(), 1);
         assert!(display.shutdown().wait().unwrap().fault.is_none());
@@ -837,7 +937,7 @@ fn 原始格盒生成上下文变化会撤实体并丢弃尚未上传的准备�
     assert!(scene.assets.get(&handle).is_some());
     assert_eq!(scene.scene.stats().visible_meshes, 0);
     assert_eq!(scene.scene.stats().retired, 1);
-    assert_eq!(scene.scene.stats().mesh_bytes, required);
+    assert_eq!(scene.scene.stats().asset_bytes, required);
     await_meshes(&mut display, &roots);
     let next = scene
         .advance(
@@ -866,17 +966,17 @@ fn 原始格盒场景字节容量包含待回收资源且不足时不逐帧重�
     let mut scene = SceneFixture::new(&display, 2);
     scene.scene = NaturalScene::new(
         &display,
-        Handle::<StandardMaterial>::default(),
+        ShadingMode::Geometry,
         SceneLimits {
             max_meshes: count(2),
-            max_mesh_bytes: count(required),
+            max_asset_bytes: count(required),
         },
     );
     let frame = Frame::from(key(0));
     let first = scene.advance(&display, frame, budget()).unwrap();
     assert_eq!((first.prepared, first.installed), (2, 1));
     assert_eq!(scene.scene.stats().blocked, 1);
-    assert_eq!(scene.scene.stats().mesh_bytes, required);
+    assert_eq!(scene.scene.stats().asset_bytes, required);
     let entity = scene.entity(key(0));
     let handle = scene.handle(entity);
     display
@@ -885,7 +985,7 @@ fn 原始格盒场景字节容量包含待回收资源且不足时不逐帧重�
     scene.advance(&display, frame, budget()).unwrap();
     assert!(scene.world.get_entity(entity).is_err());
     assert!(scene.assets.get(&handle).is_some());
-    assert_eq!(scene.scene.stats().mesh_bytes, required);
+    assert_eq!(scene.scene.stats().asset_bytes, required);
     assert_eq!(scene.scene.stats().retired, 1);
     for _ in 0..4 {
         assert_eq!(
@@ -905,7 +1005,7 @@ fn 原始格盒场景字节容量包含待回收资源且不足时不逐帧重�
         .unwrap();
     assert_eq!((next.removed, next.prepared, next.installed), (1, 1, 1));
     assert!(scene.assets.get(&handle).is_none());
-    assert_eq!(scene.scene.stats().mesh_bytes, required);
+    assert_eq!(scene.scene.stats().asset_bytes, required);
     assert_eq!(scene.scene.stats().visible_meshes, 1);
     assert_eq!(scene.scene.stats().retired, 0);
     assert_eq!(scene.scene.stats().blocked, 0);
@@ -922,7 +1022,7 @@ fn 原始格盒已知空结果不分配占位资源并按预算回收此前非�
     scene.advance(&display, frame, budget()).unwrap();
     let entity = scene.entity(key(0));
     let handle = scene.handle(entity);
-    let bytes = scene.scene.stats().mesh_bytes;
+    let bytes = scene.scene.stats().asset_bytes;
     let empty = fixture.view(0, 2, 1);
     display
         .set_targets(key(0), &[target(key(0), &empty)])
@@ -951,7 +1051,7 @@ fn 原始格盒已知空结果不分配占位资源并按预算回收此前非�
     assert_eq!(scene.assets.len(), 1);
     assert_eq!(scene.scene.stats().visible_meshes, 0);
     assert_eq!(scene.scene.stats().retired, 1);
-    assert_eq!(scene.scene.stats().mesh_bytes, bytes);
+    assert_eq!(scene.scene.stats().asset_bytes, bytes);
     assert_eq!(
         scene.advance(&display, frame, budget()).unwrap(),
         SceneProgress::default()
@@ -969,7 +1069,7 @@ fn 原始格盒已知空结果不分配占位资源并按预算回收此前非�
     assert_eq!(reclaimed.removed, 1);
     assert_eq!(scene.assets.len(), 0);
     assert_eq!(
-        (scene.scene.stats().meshes, scene.scene.stats().mesh_bytes),
+        (scene.scene.stats().meshes, scene.scene.stats().asset_bytes),
         (0, 0)
     );
     assert!(display.shutdown().wait().unwrap().fault.is_none());
@@ -1052,6 +1152,175 @@ fn 同一世界运行的另一个显示实例不能复用场景票号生命周�
     assert_eq!(scene.scene.stats(), stats);
     assert!(scene.world.get_entity(entity).is_ok());
     assert_eq!(scene.assets.len(), 1);
+}
+
+#[test]
+fn 单资产槽替换先撤旧再按预算回收且不会永久等待双份容量() {
+    for mode in MODES {
+        let fixture = Fixture::new();
+        let view = fixture.view(8, 1, 1);
+        let mut display = fixture.display_mode(&view, &[key(0)], mode);
+        let frame = Frame::from(key(0));
+        let mut scene = SceneFixture::new(&display, 1);
+        scene.advance(&display, frame, budget()).unwrap();
+        let old_entity = scene.entity(key(0));
+        let old_mesh = scene.handle(old_entity);
+        let old_material = scene
+            .world
+            .get::<MeshMaterial3d<TerrainMaterial>>(old_entity)
+            .unwrap()
+            .0
+            .clone();
+        let updated = fixture.view(12, 2, 1);
+        display
+            .set_targets(key(0), &[target(key(0), &updated)])
+            .unwrap();
+        await_meshes(&mut display, &[key(0)]);
+        let new_bytes = upload_bytes(&display, key(0));
+        let waiting = scene.advance(&display, frame, budget()).unwrap();
+        assert_eq!((waiting.prepared, waiting.installed), (1, 0));
+        assert!(scene.world.get_entity(old_entity).is_err());
+        assert!(scene.scene.stats().pending);
+        assert_eq!(
+            (
+                scene.scene.stats().visible_meshes,
+                scene.scene.stats().meshes,
+                scene.scene.stats().retired
+            ),
+            (0, 1, 1)
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                scene.advance(&display, frame, budget()).unwrap(),
+                SceneProgress::default()
+            );
+        }
+        let installed = scene
+            .advance(
+                &display,
+                frame,
+                SceneBudget {
+                    removals: 1,
+                    ..budget()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            (installed.prepared, installed.removed, installed.installed),
+            (0, 1, 1)
+        );
+        assert!(!scene.scene.stats().pending);
+        assert_eq!(scene.scene.stats().asset_bytes, new_bytes);
+        assert!(scene.assets.get(&old_mesh).is_none());
+        assert!(scene.materials.get(&old_material).is_none());
+        assert_eq!(
+            (
+                scene.assets.len(),
+                scene.materials.len(),
+                scene.buffers.len(),
+                scene.images.len()
+            ),
+            (1, 1, 4, 1)
+        );
+        assert!(display.shutdown().wait().unwrap().fault.is_none());
+    }
+}
+
+#[test]
+fn 字节容量只够一组时也能回收同key旧组后安装而不要求双份字节() {
+    for mode in [MODES[0], MODES[1]] {
+        let fixture = Fixture::new();
+        let view = fixture.view(8, 1, 1);
+        let mut display = fixture.display_mode(&view, &[key(0)], mode);
+        let bytes = upload_bytes(&display, key(0));
+        let mut scene = SceneFixture::new(&display, 2);
+        scene.scene = NaturalScene::new(
+            &display,
+            ShadingMode::Geometry,
+            SceneLimits {
+                max_meshes: count(2),
+                max_asset_bytes: count(bytes),
+            },
+        );
+        let frame = Frame::from(key(0));
+        scene.advance(&display, frame, budget()).unwrap();
+        let old_entity = scene.entity(key(0));
+        let old = scene.handle(old_entity);
+        let updated = fixture.view(12, 2, 1);
+        display
+            .set_targets(key(0), &[target(key(0), &updated)])
+            .unwrap();
+        await_meshes(&mut display, &[key(0)]);
+        assert_eq!(upload_bytes(&display, key(0)), bytes);
+        let waiting = scene.advance(&display, frame, budget()).unwrap();
+        assert_eq!((waiting.prepared, waiting.installed), (1, 0));
+        assert!(scene.scene.stats().pending);
+        assert_eq!(scene.scene.stats().asset_bytes, bytes);
+        let installed = scene
+            .advance(
+                &display,
+                frame,
+                SceneBudget {
+                    removals: 1,
+                    ..budget()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            (installed.prepared, installed.removed, installed.installed),
+            (0, 1, 1)
+        );
+        assert_eq!(scene.scene.stats().asset_bytes, bytes);
+        assert!(scene.assets.get(&old).is_none());
+        assert_eq!(scene.scene.stats().meshes, 1);
+        assert!(display.shutdown().wait().unwrap().fault.is_none());
+    }
+}
+
+#[test]
+fn 已撤旧的替换pending取消后整组资源及共享来源都能回收() {
+    let fixture = Fixture::new();
+    let view = fixture.view(8, 1, 1);
+    let mut display = fixture.display(&view, &[key(0)]);
+    let frame = Frame::from(key(0));
+    let mut scene = SceneFixture::new(&display, 1);
+    scene.advance(&display, frame, budget()).unwrap();
+    let updated = fixture.view(12, 2, 1);
+    display
+        .set_targets(key(0), &[target(key(0), &updated)])
+        .unwrap();
+    await_meshes(&mut display, &[key(0)]);
+    scene.advance(&display, frame, budget()).unwrap();
+    assert!(scene.scene.stats().pending);
+    display.set_targets(key(0), &[]).unwrap();
+    scene
+        .advance(
+            &display,
+            frame,
+            SceneBudget {
+                removals: 1,
+                ..SceneBudget::default()
+            },
+        )
+        .unwrap();
+    assert!(!scene.scene.stats().pending);
+    assert_eq!(
+        (
+            scene.assets.len(),
+            scene.materials.len(),
+            scene.buffers.len(),
+            scene.images.len()
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(
+        (
+            scene.resources.content_count(),
+            scene.resources.asset_bytes()
+        ),
+        (0, 0)
+    );
+    assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
 #[test]

@@ -6,11 +6,35 @@ use std::{
 
 use bevy::input::keyboard::KeyCode;
 use mesh::NaturalMethod;
-use render::NaturalView;
+use render::{NaturalView, ShadingMode};
 
 pub(crate) const VISIBLE_RADIUS: usize = 2;
 pub(crate) const DISPLAY_CHUNKS: usize = (2 * VISIBLE_RADIUS + 1).pow(3);
 pub(crate) const INPUT_CHUNKS: usize = (2 * VISIBLE_RADIUS + 3).pow(3);
+pub(crate) const SCENE_ASSET_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const CONTENT_GPU_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const CONTENT_GPU_VERSIONS: usize = 2;
+pub(crate) const UPLOAD_BYTES: usize = 80 * 1024 * 1024;
+
+const SHADINGS: [(&str, ShadingMode); 2] = [
+    ("content", ShadingMode::Content),
+    ("geometry", ShadingMode::Geometry),
+];
+
+pub(crate) fn shading_names() -> String {
+    SHADINGS
+        .iter()
+        .map(|&(name, _)| name)
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// 已校验的内容入口，同一启动不能同时混用源包与编译产物。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ContentInput {
+    Packs(Vec<PathBuf>),
+    Compiled(PathBuf),
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MesherChoice {
@@ -60,9 +84,10 @@ pub(crate) fn mesher_keys() -> String {
 /// 客户端入口参数，内容路径始终保留操作系统的原始表示。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Options {
-    pub packs: Vec<PathBuf>,
+    pub content: ContentInput,
     pub smoke_frames: Option<NonZeroU32>,
     pub mesher: NaturalView,
+    pub shading: ShadingMode,
 }
 
 impl Options {
@@ -70,6 +95,8 @@ impl Options {
     pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Self>, String> {
         let mut args = args.into_iter();
         let mut packs = Vec::new();
+        let mut compiled = None;
+        let mut shading = None;
         let mut smoke_frames = None;
         let mut mesher = None;
         while let Some(argument) = args.next() {
@@ -77,6 +104,31 @@ impl Options {
                 Some("--help") => return Ok(None),
                 Some("--pack") => {
                     packs.push(PathBuf::from(option_value(&mut args, "--pack")?));
+                }
+                Some("--content") => {
+                    if compiled.is_some() {
+                        return Err("--content 不能重复指定".to_owned());
+                    }
+                    compiled = Some(PathBuf::from(option_value(&mut args, "--content")?));
+                }
+                Some("--shading") => {
+                    if shading.is_some() {
+                        return Err("--shading 不能重复指定".to_owned());
+                    }
+                    let value = option_value(&mut args, "--shading")?;
+                    shading = Some(
+                        SHADINGS
+                            .iter()
+                            .find(|(name, _)| value == *name)
+                            .map(|&(_, mode)| mode)
+                            .ok_or_else(|| {
+                                format!(
+                                    "--shading 必须是 {}，实际为 {}",
+                                    shading_names(),
+                                    value.display()
+                                )
+                            })?,
+                    );
                 }
                 Some("--mesher") => {
                     if mesher.is_some() {
@@ -123,13 +175,21 @@ impl Options {
                 }
             }
         }
-        if packs.is_empty() {
-            packs.push(PathBuf::from("content/verdantor.base"));
-        }
+        let content = match compiled {
+            Some(path) if packs.is_empty() => ContentInput::Compiled(path),
+            Some(_) => return Err("--content 与 --pack 不能同时指定".to_owned()),
+            None => {
+                if packs.is_empty() {
+                    packs.push(PathBuf::from("content/verdantor.base"));
+                }
+                ContentInput::Packs(packs)
+            }
+        };
         Ok(Some(Self {
-            packs,
+            content,
             smoke_frames,
             mesher: mesher.unwrap_or_default(),
+            shading: shading.unwrap_or_default(),
         }))
     }
 }
@@ -235,14 +295,58 @@ mod tests {
     }
 
     #[test]
+    fn 编译内容是独立入口且不与源包或第二份产物混用() {
+        let options = Options::parse(["--content", "target/内容.json"].map(OsString::from))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            options.content,
+            ContentInput::Compiled(PathBuf::from("target/内容.json"))
+        );
+        for args in [
+            vec!["--content", "a.json", "--pack", "base"],
+            vec!["--pack", "base", "--content", "a.json"],
+            vec!["--content", "a.json", "--content", "b.json"],
+        ] {
+            assert!(
+                Options::parse(args.into_iter().map(OsString::from))
+                    .unwrap_err()
+                    .contains("--content")
+            );
+        }
+    }
+
+    #[test]
+    fn 显式着色模式由同一表解析且拒绝未知或重复值() {
+        for (name, mode) in SHADINGS {
+            let options = Options::parse(["--shading", name].map(OsString::from))
+                .unwrap()
+                .unwrap();
+            assert_eq!(options.shading, mode);
+            assert!(shading_names().contains(name));
+        }
+        for args in [
+            vec!["--shading", "unknown"],
+            vec!["--shading", "content", "--shading", "geometry"],
+        ] {
+            assert!(
+                Options::parse(args.into_iter().map(OsString::from))
+                    .unwrap_err()
+                    .contains("--shading")
+            );
+        }
+    }
+
+    #[test]
     fn 无参数时使用基础内容包且不开启冒烟退出() {
         let options = Options::parse([]).unwrap().unwrap();
         assert_eq!(
             options,
             Options {
-                packs: vec![PathBuf::from("content/verdantor.base")],
+                content: ContentInput::Packs(vec![PathBuf::from("content/verdantor.base")]),
                 smoke_frames: None,
                 mesher: NaturalView::default(),
+                shading: ShadingMode::Content,
             }
         );
     }
@@ -253,8 +357,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            options.packs,
-            [PathBuf::from("基础 包"), PathBuf::from("patch")]
+            options.content,
+            ContentInput::Packs(vec![PathBuf::from("基础 包"), PathBuf::from("patch")])
         );
     }
 
@@ -290,7 +394,13 @@ mod tests {
 
     #[test]
     fn 选项缺值时指出对应选项() {
-        for option in ["--pack", "--smoke-frames", "--mesher"] {
+        for option in [
+            "--pack",
+            "--content",
+            "--shading",
+            "--smoke-frames",
+            "--mesher",
+        ] {
             let error = Options::parse([OsString::from(option)]).unwrap_err();
             assert!(error.contains(option) && error.contains("缺少参数值"));
         }
@@ -333,7 +443,10 @@ mod tests {
         let options = Options::parse([OsString::from("--pack"), path.clone()])
             .unwrap()
             .unwrap();
-        assert_eq!(options.packs, [PathBuf::from(path)]);
+        assert_eq!(
+            options.content,
+            ContentInput::Packs(vec![PathBuf::from(path)])
+        );
     }
 
     #[cfg(unix)]
@@ -345,7 +458,10 @@ mod tests {
         let options = Options::parse([OsString::from("--pack"), path.clone()])
             .unwrap()
             .unwrap();
-        assert_eq!(options.packs, [PathBuf::from(path)]);
+        assert_eq!(
+            options.content,
+            ContentInput::Packs(vec![PathBuf::from(path)])
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use std::fmt;
 
+use crate::AppearanceError;
 use mesh::MeshError;
 use space::ChunkKey;
 use world_state::WorldRun;
@@ -33,6 +34,13 @@ pub enum DisplayError {
         /// 提取诊断。
         error: MeshError,
     },
+    /// 冻结显示输入的材料分布构建失败。
+    Appearance {
+        /// 失败目标。
+        key: ChunkKey,
+        /// 材料诊断。
+        error: AppearanceError,
+    },
     /// 后台计算或任务域清理故障。
     Compute {
         /// 具体任务目标，任务域清理时为 None。
@@ -57,6 +65,9 @@ impl fmt::Display for DisplayError {
             ),
             Self::TicketExhausted => formatter.write_str("显示取快照票号耗尽"),
             Self::Build { key, error } => write!(formatter, "显示区域 {key:?} 构建失败：{error}"),
+            Self::Appearance { key, error } => {
+                write!(formatter, "显示区域 {key:?} 材料构建失败：{error}")
+            }
             Self::Compute { key, message } => write!(formatter, "显示计算 {key:?} 失败：{message}"),
             Self::ResultSource { key } => write!(formatter, "显示结果不属于原目标：{key:?}"),
         }
@@ -66,6 +77,7 @@ impl std::error::Error for DisplayError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Build { error, .. } => Some(error),
+            Self::Appearance { error, .. } => Some(error),
             _ => None,
         }
     }

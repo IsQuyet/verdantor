@@ -44,6 +44,13 @@ impl DisplayMesh {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Surface(mesh) => mesh.geometry().indices().is_empty(),
+            Self::RawCubes(mesh) => mesh.geometry().indices().is_empty(),
+        }
+    }
+
     /// 实际绑定的不可变输入与解释上下文，不因显示表示而伪造世界变化。
     #[must_use]
     pub fn sources(&self) -> &SourceManifest {
@@ -78,6 +85,10 @@ impl DisplayMesh {
             Self::Surface(mesh) => mesh.memory_usage(),
             Self::RawCubes(mesh) => mesh.memory_usage(),
         };
+        Self::payload_usage(inner)
+    }
+
+    pub(crate) fn payload_usage(inner: MemoryUsage) -> MemoryUsage {
         MemoryUsage {
             inline_bytes: size_of::<Self>(),
             heap_bytes: inner.heap_bytes,

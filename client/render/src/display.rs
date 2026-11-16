@@ -11,12 +11,12 @@ use mesh::MeshError;
 use rayon::ThreadPool;
 use replica::ConfirmedView;
 use space::ChunkKey;
-use voxel::Lookup;
+use voxel::{Lookup, MemoryUsage};
 use world_state::{ContextStatus, SourceManifest, WorldRun};
 
 use crate::{
-    DisplayBudget, DisplayError, DisplayLimits, DisplayMesh, NaturalView,
-    task::{MeshCompletion, MeshTask, TaskKey},
+    DisplayBudget, DisplayError, DisplayLimits, DisplayMesh, MaterialMixtures, NaturalView,
+    task::{DisplayBuild, MeshCompletion, MeshTask, TaskKey},
 };
 
 /// 一次显示取快照的票号，只在所属运行、区域和用途内比较，不是世界提交号。
@@ -44,6 +44,8 @@ pub struct DisplayTarget {
 pub struct DisplayRecord {
     ticket: DisplayTicket,
     mesh: Arc<DisplayMesh>,
+    materials: Arc<MaterialMixtures>,
+    usage: MemoryUsage,
 }
 impl DisplayRecord {
     /// 该区域本次显示的取快照票号。
@@ -55,6 +57,30 @@ impl DisplayRecord {
     #[must_use]
     pub const fn mesh(&self) -> &Arc<DisplayMesh> {
         &self.mesh
+    }
+
+    /// 从同一冻结输入构建的完整源顶点材料分布。
+    #[must_use]
+    pub fn materials(&self) -> &MaterialMixtures {
+        &self.materials
+    }
+
+    /// 本条显示记录的可达 Rust 载荷，不跨外部共享扣重，不含共享内容表。
+    #[must_use]
+    pub const fn memory_usage(&self) -> MemoryUsage {
+        self.usage
+    }
+
+    pub(crate) fn layout_usage(mesh: MemoryUsage, materials: MemoryUsage) -> Option<MemoryUsage> {
+        let heap_bytes = (4 * size_of::<usize>())
+            .checked_add(mesh.inline_bytes)?
+            .checked_add(mesh.heap_bytes)?
+            .checked_add(materials.inline_bytes)?
+            .checked_add(materials.heap_bytes)?;
+        Some(MemoryUsage {
+            inline_bytes: size_of::<Self>(),
+            heap_bytes,
+        })
     }
 }
 
@@ -386,37 +412,70 @@ impl NaturalDisplay {
                 continue;
             }
             entry.work = WorkState::Idle;
-            let MeshCompletion::Built(result) = output else {
-                continue;
-            };
-            let mesh = result.map_err(|error| DisplayError::Build {
-                key: tag.key,
-                error,
-            })?;
-            if mesh.key() != tag.key
-                || mesh.sources().run_id() != self.run
-                || mesh.mode() != tag.mode
-            {
-                return Err(DisplayError::ResultSource { key: tag.key });
-            }
-            if mesh
-                .sources()
-                .context_status(|key| entry.view.snapshot(key))
-                != ContextStatus::Compatible
-                || entry
-                    .displayed
-                    .as_ref()
-                    .is_some_and(|displayed| displayed.ticket.value() >= tag.ticket.value())
-            {
-                progress.stale += 1;
-                continue;
-            }
-            self.install(tag, mesh, progress);
+            self.complete(tag, output, progress)?;
         }
         Ok(())
     }
 
-    fn install(&mut self, tag: TaskKey, mesh: DisplayMesh, progress: &mut DisplayProgress) {
+    fn complete(
+        &mut self,
+        tag: TaskKey,
+        output: MeshCompletion,
+        progress: &mut DisplayProgress,
+    ) -> Result<(), DisplayError> {
+        match output {
+            MeshCompletion::Cancelled => {}
+            MeshCompletion::Oversize { sources, required } => {
+                if sources.run_id() != self.run {
+                    return Err(DisplayError::ResultSource { key: tag.key });
+                }
+                if self.source_status(tag.key, &sources) != Some(ContextStatus::Compatible) {
+                    progress.stale += 1;
+                    return Ok(());
+                }
+                let usage = self.output_usage();
+                let Some(entry) = self.entries.get_mut(&tag.key) else {
+                    return Ok(());
+                };
+                let old = entry
+                    .displayed
+                    .as_ref()
+                    .map(|record| record.memory_usage().total_bytes());
+                let Some(issue) = output_issue(self.limits, usage, old, Some(required)) else {
+                    return Err(DisplayError::ResultSource { key: tag.key });
+                };
+                entry.work = WorkState::BlockedMesh {
+                    sources: Arc::new(sources),
+                    required: Some(required),
+                    issue,
+                };
+            }
+            MeshCompletion::Built(result) => {
+                let build = result.map_err(|error| error.at(tag.key))?;
+                if build.mesh.key() != tag.key
+                    || build.mesh.sources().run_id() != self.run
+                    || build.mesh.mode() != tag.mode
+                {
+                    return Err(DisplayError::ResultSource { key: tag.key });
+                }
+                if self.source_status(tag.key, build.mesh.sources())
+                    != Some(ContextStatus::Compatible)
+                    || self
+                        .entries
+                        .get(&tag.key)
+                        .and_then(|entry| entry.displayed.as_ref())
+                        .is_some_and(|displayed| displayed.ticket.value() >= tag.ticket.value())
+                {
+                    progress.stale += 1;
+                    return Ok(());
+                }
+                self.install(tag, build, progress);
+            }
+        }
+        Ok(())
+    }
+
+    fn install(&mut self, tag: TaskKey, build: DisplayBuild, progress: &mut DisplayProgress) {
         let usage = self.output_usage();
         let Some(entry) = self.entries.get_mut(&tag.key) else {
             return;
@@ -424,20 +483,22 @@ impl NaturalDisplay {
         let old = entry
             .displayed
             .as_ref()
-            .map(|record| record.mesh.memory_usage().total_bytes());
-        let required = mesh.memory_usage().total_bytes();
+            .map(|record| record.memory_usage().total_bytes());
+        let required = build.usage.total_bytes();
         if let Some(issue) = output_issue(self.limits, usage, old, Some(required)) {
             entry.work = WorkState::BlockedMesh {
-                sources: Arc::new(mesh.sources().clone()),
+                sources: Arc::new(build.mesh.sources().clone()),
                 required: Some(required),
                 issue,
             };
             return;
         }
-        let fresh = mesh.sources().matches(|key| entry.view.snapshot(key));
+        let fresh = build.mesh.sources().matches(|key| entry.view.snapshot(key));
         entry.displayed = Some(DisplayRecord {
             ticket: tag.ticket,
-            mesh: Arc::new(mesh),
+            mesh: Arc::new(build.mesh),
+            materials: Arc::new(build.materials),
+            usage: build.usage,
         });
         entry.work = if fresh {
             WorkState::Fresh
@@ -472,9 +533,11 @@ impl NaturalDisplay {
                 continue;
             };
             let input =
-                match MeshTask::gather(key, self.mode, |key| match entry.view.snapshot(key) {
-                    Lookup::Known(snapshot) => Lookup::Known(snapshot.clone()),
-                    Lookup::NotResident => Lookup::NotResident,
+                match MeshTask::gather(key, self.mode, self.limits.max_mesh_bytes.get(), |key| {
+                    match entry.view.snapshot(key) {
+                        Lookup::Known(snapshot) => Lookup::Known(snapshot.clone()),
+                        Lookup::NotResident => Lookup::NotResident,
+                    }
                 }) {
                     Ok(input) => input,
                     Err(MeshError::MissingChunk { key }) => {
@@ -501,7 +564,7 @@ impl NaturalDisplay {
             let old = entry
                 .displayed
                 .as_ref()
-                .map(|record| record.mesh.memory_usage().total_bytes());
+                .map(|record| record.memory_usage().total_bytes());
             if let Some(issue) = output_issue(self.limits, usage, old, None) {
                 entry.work = WorkState::BlockedMesh {
                     sources: Arc::new(input.sources().clone()),
@@ -552,7 +615,7 @@ impl NaturalDisplay {
                 let old = entry
                     .displayed
                     .as_ref()
-                    .map(|record| record.mesh.memory_usage().total_bytes());
+                    .map(|record| record.memory_usage().total_bytes());
                 if let Some(current) = output_issue(self.limits, usage, old, *required) {
                     *issue = current;
                 } else {
@@ -579,7 +642,7 @@ impl NaturalDisplay {
         self.entries
             .values()
             .filter_map(|entry| entry.displayed.as_ref())
-            .map(|record| record.mesh.memory_usage().total_bytes())
+            .map(|record| record.memory_usage().total_bytes())
             .sum()
     }
 
@@ -733,10 +796,7 @@ impl DisplayShutdown {
                 TaskEvent::Completed {
                     key,
                     output: MeshCompletion::Built(Err(error)),
-                } => Some(DisplayError::Build {
-                    key: key.key,
-                    error,
-                }),
+                } => Some(error.at(key.key)),
                 TaskEvent::Completed { .. } => None,
             };
             if self.fault.is_none() {

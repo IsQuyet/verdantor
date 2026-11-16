@@ -6,7 +6,7 @@ use std::{
     process::{Command, Output},
 };
 
-use content::{CompiledContent, PackSource, compile};
+use content::{CompileError, CompiledContent, PackSource, compile};
 use tempfile::TempDir;
 
 fn run(args: &[&Path]) -> Output {
@@ -20,7 +20,7 @@ fn source(root: &Path, directory: &str, id: &str, name: &str) {
     fs::create_dir_all(&path).unwrap();
     fs::write(
         path.join("manifest.json"),
-        format!(r#"{{"format_version":1,"id":"{id}","dependencies":[]}}"#),
+        format!(r#"{{"format_version":2,"id":"{id}","dependencies":[]}}"#),
     )
     .unwrap();
     fs::write(
@@ -54,6 +54,13 @@ fn 目录顺序与机器路径不会进入内容身份且产物可加载() {
     let compiled = CompiledContent::from_artifact_json(&bytes).unwrap();
     assert!(compiled.natural_id("a:rock").is_some());
     assert!(compiled.natural_id("b:soil").is_some());
+
+    let mut old_artifact: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    old_artifact["format_version"] = 1.into();
+    assert!(matches!(
+        CompiledContent::from_artifact_json(&serde_json::to_vec(&old_artifact).unwrap()),
+        Err(CompileError::UnsupportedArtifactVersion(1))
+    ));
 }
 
 #[test]
@@ -151,7 +158,11 @@ fn 源_schema_可以由真实命令生成且基础内容包能编译() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    for name in ["manifest.schema.json", "definitions.schema.json"] {
+    for name in [
+        "manifest.schema.json",
+        "definitions.schema.json",
+        "compiled.schema.json",
+    ] {
         let schema: serde_json::Value =
             serde_json::from_slice(&fs::read(temp.path().join(name)).unwrap()).unwrap();
         assert!(schema["$schema"].is_string());
@@ -166,6 +177,6 @@ fn 源_schema_可以由真实命令生成且基础内容包能编译() {
     assert!(compiled.natural_id("verdantor:sand").is_some());
     assert_eq!(
         compiled.id().to_string(),
-        "0bb1235f81aeedaef1c3bded3e22aa0e146479d0580091275d6164faccba0598"
+        "6a277e50bfc05f0dc185e8857b9ea4b702cd785993afc8316cdb831f9b4f787f"
     );
 }

@@ -4,4 +4,4 @@ mod state;
 
 pub use config::{SceneBudget, SceneLimits, SceneProgress, SceneStats};
 pub use error::SceneError;
-pub use state::{NaturalChunk, NaturalScene};
+pub use state::{NaturalChunk, NaturalScene, SceneAssets};

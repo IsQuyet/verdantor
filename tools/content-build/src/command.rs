@@ -6,7 +6,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use content::{PackSource, compile, definitions_schema, manifest_schema};
+use content::{compiled_schema, definitions_schema, manifest_schema};
+use content_io::{LoadLimits, load_packs};
 
 const USAGE: &str = "content-build build <content目录> <产物路径>\ncontent-build schema <输出目录>";
 type CommandResult<T> = Result<T, Box<dyn Error>>;
@@ -71,28 +72,12 @@ fn build(root: &Path, output: &Path) -> CommandResult<()> {
     if directories.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "content 目录中没有内容包").into());
     }
-    let mut sources = Vec::new();
-    for directory in directories {
-        let manifest = directory.join("manifest.json");
-        let definitions = directory.join("definitions.json");
-        let source = PackSource::parse(
-            &at(&manifest, fs::read_to_string(&manifest))?,
-            &at(&definitions, fs::read_to_string(&definitions))?,
-        )
-        .map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{}: {error}", directory.display()),
-            )
-        })?;
-        sources.push(source);
-    }
-    // 全部解析和编译成功后才接触产物，失败不覆盖上一次可用输出。
-    let compiled = compile(&sources)?;
+    // 全部解析、有效资源读取和编译成功后才接触产物，失败保留上一次可用输出。
+    let compiled = load_packs(&directories, LoadLimits::default())?;
     write(output, &compiled.artifact_json()?)?;
     println!(
         "已编译 {} 个内容包，内容身份 {}，产物 {}",
-        sources.len(),
+        directories.len(),
         compiled.id(),
         output.display()
     );
@@ -103,6 +88,7 @@ fn write_schemas(output: &Path) -> CommandResult<()> {
     for (name, schema) in [
         ("manifest.schema.json", manifest_schema()),
         ("definitions.schema.json", definitions_schema()),
+        ("compiled.schema.json", compiled_schema()),
     ] {
         write(&output.join(name), &serde_json::to_vec_pretty(&schema)?)?;
     }

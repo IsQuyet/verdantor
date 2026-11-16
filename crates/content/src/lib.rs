@@ -1,11 +1,11 @@
-//! 内容包的纯数据解析、确定性编译与不可变编号解释上下文。
+//! 内容源的纯数据编译、确定性纹理资源与不可变解释上下文。
 //!
-//! 文件读取由工具或应用完成。本 crate 不持有文件、ECS 或图形资源。
+//! 文件读取和 PNG 解码由 I/O 适配器提供，本 crate 不持有文件、ECS 或图形资源。
 //!
 //! ```
 //! use content::{PackSource, compile};
 //! let source = PackSource::parse(
-//!     r#"{"format_version":1,"id":"base","dependencies":[]}"#,
+//!     r#"{"format_version":2,"id":"base","dependencies":[]}"#,
 //!     r#"[{"operation":"define","id":"base:rock","definition":{"kind":"natural"}}]"#,
 //! )?;
 //! let content = compile(&[source])?;
@@ -13,15 +13,26 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+mod appearance;
 mod compiler;
 mod identity;
+mod limits;
+mod resource;
 mod source;
 mod state;
 
-pub use compiler::{CompileError, CompiledContent, ContentChunk, ContentId, compile};
+pub use appearance::{NaturalAppearanceSource, SurfaceParameters, TexturePeriod, TransitionMode};
+pub use compiler::{
+    COMPILED_FORMAT_VERSION, CompileError, CompiledContent, CompiledSurface, CompiledTexture,
+    CompiledTextureArray, CompiledTextureLayer, ContentChunk, ContentId, NaturalAppearance,
+    SurfaceId, TextureArrayId, TextureId, compile, compile_with_limits, compile_with_resources,
+    compile_with_resources_and_limits, compiled_schema,
+};
 pub use identity::{NameError, PackId, StableName};
+pub use limits::ContentLimits;
+pub use resource::{ResourcePath, ResourcePathError, TextureError, TexturePixels};
 pub use source::{
     DefinitionBody, DefinitionChange, Manifest, PackSource, ParseError, SOURCE_FORMAT_VERSION,
-    definitions_schema, manifest_schema,
+    TextureSource, definitions_schema, manifest_schema,
 };
 pub use state::{ContentRuleError, LiquidForm, LiquidState};

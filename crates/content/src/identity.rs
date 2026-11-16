@@ -1,5 +1,6 @@
 use std::{borrow::Borrow, fmt};
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// 稳定身份不符合命名语法。
@@ -24,7 +25,9 @@ fn valid_part(value: &str) -> bool {
 }
 
 /// 已验证的包身份，与目录路径和加载顺序无关。
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(try_from = "String", into = "String")]
 pub struct PackId(String);
 
@@ -72,7 +75,9 @@ impl fmt::Display for PackId {
 }
 
 /// 已验证的 `namespace:name` 稳定内容身份，不是运行时编号。
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(try_from = "String", into = "String")]
 pub struct StableName(String);
 

@@ -1,0 +1,16 @@
+//! 自然地表的标准 PBR 材质、受检 GPU 投影与按内容快照隔离的共享资源。
+
+mod abi;
+mod content;
+mod error;
+mod material;
+mod mesh;
+mod resources;
+
+pub use content::{ContentGpuAssets, ContentGpuLimits, ContentGpuPlan};
+pub use error::TerrainError;
+pub use material::{ShadingMode, TerrainExtension, TerrainMaterial, TerrainPlugin};
+pub use mesh::{PreparedTerrainMesh, prepare_terrain_mesh};
+pub use resources::TerrainResources;
+
+pub(crate) use abi::{GpuInfluence, GpuNatural, GpuSurface, GpuTexture, TerrainUniform};

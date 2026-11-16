@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 content = { path = "../../crates/content" }
+content-io = { path = "../../crates/content-io" }
 serde_json.workspace = true
 tempfile.workspace = true
 

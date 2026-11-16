@@ -4,6 +4,7 @@ members = [
     "crates/space",
     "crates/voxel",
     "crates/content",
+    "crates/content-io",
     "crates/world-state",
     "crates/mesh",
     "crates/compute",
@@ -33,8 +34,16 @@ bevy_ecs = { version = "0.20.1", default-features = false, features = ["std"] }
 bevy_math = { version = "0.20.1", default-features = false, features = ["std"] }
 bevy_mesh = { version = "0.20.1", default-features = false }
 bevy_pbr = { version = "0.20.1", default-features = false }
+bevy_material = { version = "0.20.1", default-features = false }
 bevy_camera = { version = "0.20.1", default-features = false }
 bevy_transform = { version = "0.20.1", default-features = false, features = ["std"] }
+bevy_image = { version = "0.20.1", default-features = false }
+bevy_render = { version = "0.20.1", default-features = false }
+bevy_reflect = { version = "0.20.1", default-features = false, features = ["std"] }
+bevy_shader = { version = "0.20.1", default-features = false }
+bytemuck = { version = "1.25.2", features = ["derive"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+naga = { version = "30.0.2", features = ["wgsl-in"] }
 crossbeam-channel = "0.5"
 rayon = "1.12"
 uuid = { version = "1.29.2", default-features = false, features = ["std"] }

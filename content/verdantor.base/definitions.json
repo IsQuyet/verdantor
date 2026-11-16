@@ -2,21 +2,124 @@
   {
     "operation": "define",
     "id": "verdantor:rock",
-    "definition": { "kind": "natural" }
+    "definition": {
+      "kind": "natural",
+      "appearance": {
+        "sides": "verdantor:rock_surface",
+        "period": { "cells": 7, "repeats": 1 },
+        "projection_sharpness": 4.0
+      }
+    }
   },
   {
     "operation": "define",
     "id": "verdantor:soil",
-    "definition": { "kind": "natural" }
+    "definition": {
+      "kind": "natural",
+      "appearance": {
+        "sides": "verdantor:soil_surface",
+        "top": "verdantor:soil_top_surface",
+        "period": { "cells": 8, "repeats": 1 },
+        "projection_sharpness": 4.0
+      }
+    }
   },
   {
     "operation": "define",
     "id": "verdantor:sand",
-    "definition": { "kind": "natural" }
+    "definition": {
+      "kind": "natural",
+      "appearance": {
+        "sides": "verdantor:sand_surface",
+        "period": { "cells": 5, "repeats": 1 },
+        "projection_sharpness": 4.0
+      }
+    }
   },
   {
     "operation": "define",
     "id": "verdantor:water",
     "definition": { "kind": "liquid", "max_level": 8 }
+  },
+  {
+    "operation": "define",
+    "id": "verdantor:rock_albedo",
+    "definition": {
+      "kind": "texture",
+      "source": {
+        "kind": "checker",
+        "size": [16, 16],
+        "cell_size": 4,
+        "colors": [[103, 110, 119, 255], [132, 139, 147, 255]]
+      }
+    }
+  },
+  {
+    "operation": "define",
+    "id": "verdantor:soil_albedo",
+    "definition": {
+      "kind": "texture",
+      "source": {
+        "kind": "checker",
+        "size": [16, 8],
+        "cell_size": 2,
+        "colors": [[112, 73, 44, 255], [144, 98, 61, 255]]
+      }
+    }
+  },
+  {
+    "operation": "define",
+    "id": "verdantor:soil_top_albedo",
+    "definition": {
+      "kind": "texture",
+      "source": {
+        "kind": "checker",
+        "size": [8, 8],
+        "cell_size": 2,
+        "colors": [[143, 103, 62, 255], [166, 126, 79, 255]]
+      }
+    }
+  },
+  {
+    "operation": "define",
+    "id": "verdantor:sand_albedo",
+    "definition": {
+      "kind": "texture",
+      "source": {
+        "kind": "checker",
+        "size": [12, 12],
+        "cell_size": 3,
+        "colors": [[207, 181, 112, 255], [231, 208, 148, 255]]
+      }
+    }
+  },
+  {
+    "operation": "define",
+    "id": "verdantor:rock_surface",
+    "definition": { "kind": "surface", "albedo": "verdantor:rock_albedo", "roughness": 0.9 }
+  },
+  {
+    "operation": "define",
+    "id": "verdantor:soil_surface",
+    "definition": { "kind": "surface", "albedo": "verdantor:soil_albedo", "roughness": 0.98 }
+  },
+  {
+    "operation": "define",
+    "id": "verdantor:soil_top_surface",
+    "definition": { "kind": "surface", "albedo": "verdantor:soil_top_albedo", "roughness": 0.96 }
+  },
+  {
+    "operation": "define",
+    "id": "verdantor:sand_surface",
+    "definition": { "kind": "surface", "albedo": "verdantor:sand_albedo", "roughness": 1.0 }
+  },
+  {
+    "operation": "define",
+    "id": "verdantor:rock_sand_boundary",
+    "definition": {
+      "kind": "transition",
+      "materials": ["verdantor:rock", "verdantor:sand"],
+      "mode": "hard"
+    }
   }
 ]

@@ -1,8 +1,6 @@
 use std::{
     error::Error,
-    fmt, fs,
     num::{NonZeroUsize, TryFromIntError},
-    path::{Path, PathBuf},
     sync::Arc,
     thread,
     time::Duration,
@@ -11,7 +9,8 @@ use std::{
 use rayon::ThreadPoolBuilder;
 use uuid::Uuid;
 
-use content::{CompiledContent, PackSource, ParseError, compile};
+use content::CompiledContent;
+use content_io::{LoadLimits, load_artifact, load_packs};
 use host::{ServerConfig, ServerConnection, ServerHandle, SessionLimits, TickBudget, spawn_server};
 use net::{LocalLimits, QueueLimits, SessionId, local_connection};
 use render::{DisplayLimits, NaturalDisplay};
@@ -20,7 +19,7 @@ use world::ResidencyLimits;
 use world_state::{RunEpoch, WorldId, WorldRun};
 use worldgen::{TerrainBindings, TerrainGenerator, TerrainParameters};
 
-use crate::config::{DISPLAY_CHUNKS, INPUT_CHUNKS, Options, ThreadBudget};
+use crate::config::{ContentInput, DISPLAY_CHUNKS, INPUT_CHUNKS, Options, ThreadBudget};
 
 const MIB: usize = 1024 * 1024;
 const MAX_WAIT: Duration = Duration::from_secs(30);
@@ -35,7 +34,7 @@ pub(crate) struct Integrated {
 
 /// 编译一份内容快照并接通本地连接，共享池同时服务生成与显示派生。
 pub(crate) fn start(options: &Options) -> Result<Integrated, Box<dyn Error>> {
-    let content = load_content(&options.packs)?;
+    let content = load_content(&options.content)?;
     let generator = Arc::new(TerrainGenerator::new(
         Arc::clone(&content),
         TerrainParameters::default(),
@@ -150,61 +149,42 @@ fn display_limits(task_capacity: NonZeroUsize) -> Result<DisplayLimits, TryFromI
     })
 }
 
-#[derive(Debug)]
-struct ContentLoadError {
-    context: String,
-    source: Box<dyn Error>,
-}
-
-impl fmt::Display for ContentLoadError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}：{}", self.context, self.source)
-    }
-}
-
-impl Error for ContentLoadError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(self.source.as_ref())
-    }
-}
-
-fn read_source(path: &Path) -> Result<String, ContentLoadError> {
-    fs::read_to_string(path).map_err(|source| ContentLoadError {
-        context: format!("无法读取内容文件 {}", path.display()),
-        source: Box::new(source),
-    })
-}
-
-fn load_content(paths: &[PathBuf]) -> Result<Arc<CompiledContent>, Box<dyn Error>> {
-    let mut sources = Vec::with_capacity(paths.len());
-    for directory in paths {
-        let manifest_path = directory.join("manifest.json");
-        let definitions_path = directory.join("definitions.json");
-        let manifest = read_source(&manifest_path)?;
-        let definitions = read_source(&definitions_path)?;
-        let source = PackSource::parse(&manifest, &definitions).map_err(|source| {
-            let path = match &source {
-                ParseError::Manifest(_) => &manifest_path,
-                ParseError::Definitions(_) => &definitions_path,
-            };
-            ContentLoadError {
-                context: format!("无法解析内容文件 {}", path.display()),
-                source: Box::new(source),
-            }
-        })?;
-        sources.push(source);
-    }
-    let compiled = compile(&sources).map_err(|source| {
-        let locations = paths
-            .iter()
-            .zip(&sources)
-            .map(|(path, source)| format!("{} = {}", source.manifest.id, path.display()))
-            .collect::<Vec<_>>()
-            .join("，");
-        ContentLoadError {
-            context: format!("内容编译失败，输入包 [{locations}]"),
-            source: Box::new(source),
-        }
-    })?;
+fn load_content(input: &ContentInput) -> Result<Arc<CompiledContent>, Box<dyn Error>> {
+    let limits = LoadLimits::default();
+    let compiled = match input {
+        ContentInput::Packs(paths) => load_packs(paths, limits)?,
+        ContentInput::Compiled(path) => load_artifact(path, limits.content)?,
+    };
     Ok(Arc::new(compiled))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use content::{PackSource, compile};
+
+    #[test]
+    fn 正式启动加载编译产物后取得相同内容身份和纹理资源() {
+        let source = PackSource::parse(
+            include_str!("../../../content/verdantor.base/manifest.json"),
+            include_str!("../../../content/verdantor.base/definitions.json"),
+        )
+        .unwrap();
+        let compiled = compile(&[source]).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let artifact = directory.path().join("content.json");
+        std::fs::write(&artifact, compiled.artifact_json().unwrap()).unwrap();
+
+        let loaded = load_content(&ContentInput::Compiled(artifact)).unwrap();
+
+        assert_eq!(loaded.id(), compiled.id());
+        assert_eq!(
+            loaded.natural_id("verdantor:rock"),
+            compiled.natural_id("verdantor:rock")
+        );
+        assert_eq!(
+            loaded.artifact_json().unwrap(),
+            compiled.artifact_json().unwrap()
+        );
+    }
 }

@@ -447,7 +447,7 @@ fn 来源运行内容与未来结果均须适用于清单() {
         ..run()
     };
     let other_content = PackSource::parse(
-        r#"{"format_version":1,"id":"other","dependencies":[]}"#,
+        r#"{"format_version":2,"id":"other","dependencies":[]}"#,
         r#"[{"operation":"define","id":"other:rock","definition":{"kind":"natural"}}]"#,
     )
     .unwrap();

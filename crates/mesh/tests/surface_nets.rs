@@ -23,7 +23,7 @@ fn root() -> ChunkKey {
     ChunkKey::new(SpaceId(1), [0; 3]).unwrap()
 }
 fn content() -> Arc<CompiledContent> {
-    let pack = PackSource::parse(r#"{"format_version":1,"id":"test","dependencies":[]}"#, r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}},{"operation":"define","id":"test:sand","definition":{"kind":"natural"}}]"#).unwrap();
+    let pack = PackSource::parse(r#"{"format_version":2,"id":"test","dependencies":[]}"#, r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}},{"operation":"define","id":"test:sand","definition":{"kind":"natural"}}]"#).unwrap();
     Arc::new(compile(&[pack]).unwrap())
 }
 fn uniform(root: ChunkKey, natural: NaturalSample) -> ChunkNeighborhood {

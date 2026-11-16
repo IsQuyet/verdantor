@@ -1,0 +1,19 @@
+[package]
+name = "content-io"
+description = "Verdantor 内容源包与编译资源的文件输入适配"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+content = { path = "../content" }
+image.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

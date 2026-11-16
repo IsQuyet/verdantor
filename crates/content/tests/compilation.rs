@@ -26,7 +26,7 @@ fn pack(id: &str, dependencies: &[&str], definitions: Vec<DefinitionChange>) -> 
 fn natural(id: &str) -> DefinitionChange {
     DefinitionChange::Define {
         id: id.to_owned(),
-        definition: DefinitionBody::Natural {},
+        definition: DefinitionBody::Natural { appearance: None },
     }
 }
 fn water(max_level: u8) -> DefinitionBody {
@@ -172,7 +172,7 @@ fn 缺失循环重复与未声明覆盖均明确拒绝() {
         vec![DefinitionChange::Replace {
             id: "base:missing".to_owned(),
             after: "base".to_owned(),
-            definition: DefinitionBody::Natural {},
+            definition: DefinitionBody::Natural { appearance: None },
         }],
     );
     assert!(matches!(
@@ -259,7 +259,7 @@ fn 新内容表不重新解释旧快照且共存检查不允许自然材料含�
 
 #[test]
 fn 源解析与_schema_来自同一声明且未知能力不被忽略() {
-    let manifest = r#"{"format_version":1,"id":"base","dependencies":[]}"#;
+    let manifest = r#"{"format_version":2,"id":"base","dependencies":[]}"#;
     let definitions = r#"[{"operation":"define","id":"base:water","definition":{"kind":"liquid","max_level":8}}]"#;
     assert!(PackSource::parse(manifest, definitions).is_ok());
     for invalid in [

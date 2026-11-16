@@ -5,20 +5,24 @@ use std::{
 };
 
 use bevy::{
+    ecs::system::SystemParam,
     prelude::*,
-    render::view::screenshot::{Screenshot, ScreenshotCaptured},
+    render::{
+        storage::ShaderBuffer,
+        view::screenshot::{Screenshot, ScreenshotCaptured},
+    },
     window::PrimaryWindow,
 };
 use render::{
-    DisplayBudget, DisplayShutdown, DisplayTarget, NaturalDisplay, NaturalScene, SceneBudget,
-    SceneStats,
+    DisplayBudget, DisplayShutdown, DisplayTarget, NaturalDisplay, NaturalScene, SceneAssets,
+    SceneBudget, SceneStats, TerrainMaterial, TerrainResources,
 };
 use replica::{ClientSession, ClientSet, ConfirmedView, ConnectionStatus, GroupId};
 use space::{CHUNK_EDGE, CHUNK_LEVEL, ChunkKey, RegionId, SpaceError, VoxelBox};
 
 use crate::{
     camera::{CameraFrame, FlyCamera},
-    config::{MESHERS, VISIBLE_RADIUS, window_title},
+    config::{MESHERS, UPLOAD_BYTES, VISIBLE_RADIUS, window_title},
 };
 
 const GROUP: GroupId = GroupId(0);
@@ -82,7 +86,7 @@ impl ClientRuntime {
         self.display.as_ref()
     }
 
-    fn fail(&mut self, message: String) {
+    pub(crate) fn fail(&mut self, message: String) {
         if self.fault.is_none() {
             self.fault = Some(message);
         }
@@ -253,25 +257,44 @@ fn geometry(mut runtime: ResMut<'_, ClientRuntime>) {
     }
 }
 
+#[derive(SystemParam)]
+struct UploadAssets<'w> {
+    meshes: ResMut<'w, Assets<Mesh>>,
+    materials: ResMut<'w, Assets<TerrainMaterial>>,
+    buffers: ResMut<'w, Assets<ShaderBuffer>>,
+    images: ResMut<'w, Assets<Image>>,
+}
+
 fn upload(
     mut commands: Commands<'_, '_>,
     mut runtime: ResMut<'_, ClientRuntime>,
     frame: Res<'_, CameraFrame>,
-    mut scene: ResMut<'_, NaturalScene<StandardMaterial>>,
-    mut meshes: ResMut<'_, Assets<Mesh>>,
+    mut scene: ResMut<'_, NaturalScene>,
+    resources: Option<ResMut<'_, TerrainResources>>,
+    mut assets: UploadAssets<'_>,
 ) {
     if runtime.fault.is_some() {
         return;
     }
+    let Some(mut resources) = resources else {
+        runtime.fail("内容 GPU 资源没有完成初始化".to_owned());
+        return;
+    };
     if let Some(display) = runtime.display.as_ref()
         && let Err(error) = scene.advance(
             display,
             frame.into_inner().0,
-            &mut meshes,
+            &mut SceneAssets {
+                meshes: &mut assets.meshes,
+                materials: &mut assets.materials,
+                buffers: &mut assets.buffers,
+                images: &mut assets.images,
+            },
+            &mut resources,
             &mut commands,
             SceneBudget {
                 updates: 4,
-                upload_bytes: 2 * 1024 * 1024,
+                upload_bytes: UPLOAD_BYTES,
                 removals: 8,
             },
         )

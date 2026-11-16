@@ -284,7 +284,7 @@ fn view_with_keys(
     block_version: u64,
 ) -> Arc<ConfirmedView> {
     let pack = PackSource::parse(
-        r#"{"format_version":1,"id":"test","dependencies":[]}"#,
+        r#"{"format_version":2,"id":"test","dependencies":[]}"#,
         r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}}]"#,
     )
     .unwrap();
@@ -466,7 +466,7 @@ fn mesh_requirement(key: ChunkKey, view: &Arc<ConfirmedView>, mode: NaturalView)
     probe.set_mode(mode).unwrap();
     probe.set_targets(key, &[target(key, view)]).unwrap();
     await_mesh(&mut probe, key);
-    record(&probe, key).mesh().memory_usage().total_bytes()
+    record(&probe, key).memory_usage().total_bytes()
 }
 
 fn budget() -> DisplayBudget {
@@ -495,7 +495,7 @@ fn record(display: &NaturalDisplay, key: ChunkKey) -> &render::DisplayRecord {
 
 #[test]
 fn 输入整理缩小但自然版本未变时也能解除字节阻塞() {
-    let pack = PackSource::parse(r#"{"format_version":1,"id":"test","dependencies":[]}"#, r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}},{"operation":"define","id":"test:sand","definition":{"kind":"natural"}}]"#).unwrap();
+    let pack = PackSource::parse(r#"{"format_version":2,"id":"test","dependencies":[]}"#, r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}},{"operation":"define","id":"test:sand","definition":{"kind":"natural"}}]"#).unwrap();
     let content = Arc::new(compile(&[pack]).unwrap());
     let original = ChunkData::from_fn(|index| VoxelSample {
         natural: NaturalSample::saturated(NaturalId(u16::try_from(index.linear() % 3).unwrap())),
@@ -581,7 +581,7 @@ fn 网格变小但槽位仍满时不唤醒网格数量阻塞项() {
     }
     assert_eq!(display.issue(key(1)), Some(DisplayIssue::MeshCount));
     let old = record(&display, key(0)).ticket();
-    let old_bytes = record(&display, key(0)).mesh().memory_usage().total_bytes();
+    let old_bytes = record(&display, key(0)).memory_usage().total_bytes();
     display
         .set_targets(key(0), &[target(key(0), &smaller), target(key(1), &large)])
         .unwrap();
@@ -594,7 +594,7 @@ fn 网格变小但槽位仍满时不唤醒网格数量阻塞项() {
     loop {
         let progress = display.advance(budget()).unwrap();
         if record(&display, key(0)).ticket() != old {
-            assert!(record(&display, key(0)).mesh().memory_usage().total_bytes() < old_bytes);
+            assert!(record(&display, key(0)).memory_usage().total_bytes() < old_bytes);
             assert_eq!(progress.submitted, 0);
             break;
         }
@@ -853,6 +853,23 @@ fn 原始格盒结果按真实载荷计费且超限不重算撤销后释放所�
     assert_eq!(
         held.mesh().memory_usage().total_bytes(),
         size_of::<render::DisplayMesh>() + raw.memory_usage().heap_bytes
+    );
+    assert_eq!(held.materials().len(), raw.materials().len());
+    for (vertex, &material) in raw.materials().iter().enumerate() {
+        let influences = held
+            .materials()
+            .vertex(u32::try_from(vertex).unwrap())
+            .unwrap();
+        assert_eq!(influences.len(), 1);
+        assert_eq!(influences[0].material(), material);
+        assert_eq!(influences[0].weight().to_bits(), 1.0_f32.to_bits());
+    }
+    assert_eq!(
+        held.memory_usage().total_bytes(),
+        size_of::<render::DisplayRecord>()
+            + 4 * size_of::<usize>()
+            + held.mesh().memory_usage().total_bytes()
+            + held.materials().memory_usage().total_bytes()
     );
     assert_eq!(
         (display.stats().meshes, display.stats().mesh_bytes),

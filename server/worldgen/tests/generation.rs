@@ -188,7 +188,7 @@ fn 固定输入的黄金摘要覆盖自然材料密度和液体状态() {
     }
     assert_eq!(
         hash.finalize().to_hex().as_str(),
-        "121ebb306be8b457c298146f54375876060f78fdd8c89cd904a8e78fd8884de1"
+        "ca1adf26f62211f787d727ea82bc83f46ec6bc35a631b24e710127ab2f46f771"
     );
 }
 

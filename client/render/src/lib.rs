@@ -3,14 +3,17 @@
 //! CPU 计算使用宿主注入的共享池。任务只读不可变邻域，显示按作用域和取快照票号采用，
 //! 不用世界提交号、列版本大小或相机锚点决定显示先后。
 
+mod appearance;
 mod config;
 mod display;
 mod error;
 mod mesh_asset;
 mod scene;
 mod task;
+mod terrain;
 mod view;
 
+pub use appearance::{AppearanceError, MaterialInfluence, MaterialMixtures};
 pub use config::{DisplayBudget, DisplayLimits};
 pub use display::{
     DisplayEnd, DisplayIssue, DisplayProgress, DisplayRecord, DisplayShutdown, DisplayStats,
@@ -21,6 +24,12 @@ pub use mesh_asset::{
     NaturalMeshAsset, chunk_translation, prepare_display_mesh, prepare_natural_mesh,
 };
 pub use scene::{
-    NaturalChunk, NaturalScene, SceneBudget, SceneError, SceneLimits, SceneProgress, SceneStats,
+    NaturalChunk, NaturalScene, SceneAssets, SceneBudget, SceneError, SceneLimits, SceneProgress,
+    SceneStats,
+};
+pub use terrain::{
+    ContentGpuAssets, ContentGpuLimits, ContentGpuPlan, PreparedTerrainMesh, ShadingMode,
+    TerrainError, TerrainExtension, TerrainMaterial, TerrainPlugin, TerrainResources,
+    prepare_terrain_mesh,
 };
 pub use view::{DisplayMesh, NaturalView};
