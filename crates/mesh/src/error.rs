@@ -1,7 +1,7 @@
 use std::fmt;
 
 use space::{ChunkKey, SpaceError};
-use voxel::MissingSample;
+use voxel::{BlockId, MissingSample};
 use world_state::StateError;
 
 /// 几何输入不完整或来源不一致，不能发布用空气补齐的网格。
@@ -45,6 +45,11 @@ pub enum MeshError {
         /// 可重现输入，角序为 dx + 2dy + 4dz。
         densities: [u8; 8],
     },
+    /// 非零方块不能由绑定内容解释为完整 Cube，不猜测其占据或表面。
+    UnsupportedBlock {
+        /// 无法解释的方块状态编号。
+        block: BlockId,
+    },
     /// 输出顶点数量超过索引格式可表示范围。
     VertexLimit,
     /// 受检空间运算失败。
@@ -69,6 +74,9 @@ impl fmt::Display for MeshError {
                 formatter,
                 "MC33 单元 {index:?} 的拓扑判定与密度不一致：{densities:?}"
             ),
+            Self::UnsupportedBlock { block } => {
+                write!(formatter, "方块 {block:?} 不能由绑定内容解释为 Cube")
+            }
             Self::VertexLimit => formatter.write_str("几何顶点数量超出索引范围"),
             Self::Space(error) => write!(formatter, "几何输入空间运算失败：{error}"),
         }

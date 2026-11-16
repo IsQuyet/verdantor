@@ -124,7 +124,7 @@ fn 不同区域运行和内容来源均在发布邻域前拒绝() {
     let content = content();
     let wrong = key().checked_offset([-1; 3]).unwrap();
     let other = PackSource::parse(
-        r#"{"format_version":2,"id":"other","dependencies":[]}"#,
+        r#"{"format_version":3,"id":"other","dependencies":[]}"#,
         r#"[{"operation":"define","id":"other:rock","definition":{"kind":"natural"}}]"#,
     )
     .unwrap();

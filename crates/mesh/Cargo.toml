@@ -8,13 +8,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+content = { path = "../content" }
 space = { path = "../space" }
 voxel = { path = "../voxel" }
 world-state = { path = "../world-state" }
 
 [dev-dependencies]
 blake3.workspace = true
-content = { path = "../content" }
 uuid.workspace = true
 proptest.workspace = true
 divan.workspace = true

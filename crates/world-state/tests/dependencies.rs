@@ -145,7 +145,7 @@ fn 返回基线后的持久变化不冒充列变化且标记归零可正常复�
 fn 运行内容生成或区域不符不能复用来源且失败登记不改变清单() {
     let baseline = snapshot(0, [0; 3], 0);
     let other_content = PackSource::parse(
-        r#"{"format_version":2,"id":"other","dependencies":[]}"#,
+        r#"{"format_version":3,"id":"other","dependencies":[]}"#,
         r#"[{"operation":"define","id":"other:rock","definition":{"kind":"natural"}}]"#,
     )
     .unwrap();
@@ -194,6 +194,46 @@ fn 运行内容生成或区域不符不能复用来源且失败登记不改变�
         assert!(!sources.matches(|_| Lookup::Known(&other)));
         assert!(!sources.matches(|_| Lookup::Known(&wrong_key)));
     }
+}
+
+#[test]
+fn 独立派生部分合并来源后任一实读列变化都会失效() {
+    let original = snapshot(0, [1, 2, 0], 2);
+    let mut natural = SourceManifest::new(run(), content());
+    natural.record(&original, ColumnKind::Natural).unwrap();
+    let mut block = SourceManifest::new(run(), content());
+    block.record(&original, ColumnKind::Block).unwrap();
+    natural.merge(&block).unwrap();
+    assert_eq!(natural.len(), 1);
+    assert!(natural.matches(|_| Lookup::Known(&original)));
+    for versions in [[2, 2, 0], [1, 3, 0]] {
+        let changed = snapshot(0, versions, 3);
+        assert!(!natural.matches(|_| Lookup::Known(&changed)));
+    }
+    let liquid_only = snapshot(0, [1, 2, 3], 3);
+    assert!(natural.matches(|_| Lookup::Known(&liquid_only)));
+}
+
+#[test]
+fn 合并来源冲突时不会先安装另一半依赖() {
+    let original = snapshot(1, [1, 0, 0], 1);
+    let conflicting = snapshot(1, [2, 0, 0], 2);
+    let new_chunk = snapshot(0, [0; 3], 0);
+    let mut destination = SourceManifest::new(run(), content());
+    destination.record(&original, ColumnKind::Natural).unwrap();
+    let mut incoming = SourceManifest::new(run(), content());
+    incoming.record(&new_chunk, ColumnKind::Block).unwrap();
+    incoming.record(&conflicting, ColumnKind::Natural).unwrap();
+    assert_eq!(
+        destination.merge(&incoming),
+        Err(StateError::SourceConflict)
+    );
+    assert_eq!(destination.len(), 1);
+    assert!(destination.matches(|key| if key == original.key() {
+        Lookup::Known(&original)
+    } else {
+        Lookup::NotResident
+    }));
 }
 
 #[test]

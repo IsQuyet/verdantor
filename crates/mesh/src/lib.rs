@@ -1,5 +1,6 @@
 //! 纯 CPU 几何构建，输入绑定不可变区域事实，不读取 ECS、当前相机或全局内容表。
 
+mod cube;
 mod error;
 mod geometry;
 mod marching_cubes;
@@ -8,6 +9,7 @@ mod neighborhood;
 mod raw_cubes;
 mod surface_nets;
 
+pub use cube::{CubeFace, CubeMesh, CubeNeighborhood, CubeQuad, CubeScratch, greedy_cubes};
 pub use error::MeshError;
 pub use geometry::{LocalBounds, NaturalMesh, NaturalMethod, NaturalVertex, SurfaceGeometry};
 pub use marching_cubes::{MarchingScratch, marching_cubes};

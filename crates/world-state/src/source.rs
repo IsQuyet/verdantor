@@ -85,6 +85,48 @@ impl SourceManifest {
         Ok(())
     }
 
+    /// 合并同一冻结输入组中不同派生部分的实际列依赖。
+    ///
+    /// # Errors
+    ///
+    /// 运行、内容解释、生成来源或同列版本冲突时拒绝，原清单保持不变。
+    pub fn merge(&mut self, other: &Self) -> Result<(), StateError> {
+        if self.run != other.run {
+            return Err(StateError::RunMismatch);
+        }
+        if self.content.id() != other.content.id() {
+            return Err(StateError::ContentMismatch);
+        }
+        for incoming in &other.chunks {
+            if let Some(current) = self.chunks.iter().find(|entry| entry.key == incoming.key)
+                && (current.generation != incoming.generation
+                    || current
+                        .columns
+                        .iter()
+                        .zip(incoming.columns)
+                        .any(|(a, b)| matches!((a, b), (Some(a), Some(b)) if *a != b)))
+            {
+                return Err(StateError::SourceConflict);
+            }
+        }
+        for incoming in &other.chunks {
+            if let Some(current) = self
+                .chunks
+                .iter_mut()
+                .find(|entry| entry.key == incoming.key)
+            {
+                for (column, value) in current.columns.iter_mut().zip(incoming.columns) {
+                    if value.is_some() {
+                        *column = value;
+                    }
+                }
+            } else {
+                self.chunks.push(incoming.clone());
+            }
+        }
+        Ok(())
+    }
+
     /// 判断所有已读取来源在当前事实中是否仍然相同，缺失输入不是相同来源。
     #[must_use]
     pub fn matches<'a>(
