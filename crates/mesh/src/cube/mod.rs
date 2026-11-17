@@ -8,6 +8,7 @@ mod scratch;
 
 pub use conventions::CubeFace;
 pub use extract::greedy_cubes;
+pub(crate) use extract::visit_greedy_cubes;
 pub use geometry::{CubeMesh, CubeQuad};
 pub use neighborhood::CubeNeighborhood;
 pub use scratch::CubeScratch;

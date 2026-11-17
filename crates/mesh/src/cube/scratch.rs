@@ -1,4 +1,4 @@
-use content::CompiledCube;
+use content::CompiledBlock;
 use voxel::{BlockId, ChunkIndex, MemoryUsage};
 
 use crate::MeshError;
@@ -9,6 +9,9 @@ use super::{
 };
 
 const INTERIOR: u64 = ((1_u64 << CHUNK) - 1) << 1;
+const BLOCK_COUNT: usize = EDGE.pow(3);
+const OCCUPANCY_ROWS: usize = 3 * PLANE;
+const FACE_ROWS: usize = CubeFace::ALL.len() * PLANE;
 
 /// 单任务复用的根块解码、三轴位行和六向可见面缓冲。
 ///
@@ -22,15 +25,16 @@ pub struct CubeScratch {
 }
 impl CubeScratch {
     pub(super) fn prepare(&mut self, input: &CubeNeighborhood) -> Result<(), MeshError> {
+        self.reserve_storage();
         input.decode_root(&mut self.blocks);
-        self.occupancy.resize(3 * PLANE, 0);
+        self.occupancy.resize(OCCUPANCY_ROWS, 0);
         self.occupancy.fill(0);
-        self.faces.resize(CubeFace::ALL.len() * EDGE * EDGE, 0);
+        self.faces.resize(FACE_ROWS, 0);
         self.faces.fill(0);
         let content = input.sources().content();
         for index in ChunkIndex::all() {
             let block = self.blocks[index.linear()];
-            if !is_cube(content.cube(block), block)? {
+            if !is_cube(content.block(block), block)? {
                 continue;
             }
             let cell = index.coords();
@@ -52,7 +56,7 @@ impl CubeScratch {
                     index[b_axis] = i32::from(b);
                     index[c_axis] = i32::from(c);
                     if let Some(block) = input.block(index)?
-                        && is_cube(content.cube(block), block)?
+                        && is_cube(content.block(block), block)?
                     {
                         self.occupancy[axis * PLANE + usize::from(b) + EDGE * usize::from(c)] |=
                             1_u64 << bit;
@@ -98,6 +102,18 @@ impl CubeScratch {
         self.blocks[usize::from(x) + EDGE * (usize::from(y) + EDGE * usize::from(z))]
     }
 
+    pub(crate) fn planned_heap_bytes(&self) -> usize {
+        self.blocks.capacity().max(BLOCK_COUNT) * size_of::<BlockId>()
+            + (self.occupancy.capacity().max(OCCUPANCY_ROWS) + self.faces.capacity().max(FACE_ROWS))
+                * size_of::<u64>()
+    }
+
+    pub(crate) fn reserve_storage(&mut self) {
+        reserve_minimum(&mut self.blocks, BLOCK_COUNT);
+        reserve_minimum(&mut self.occupancy, OCCUPANCY_ROWS);
+        reserve_minimum(&mut self.faces, FACE_ROWS);
+    }
+
     /// 缓冲本身的 Rust 容量，不含输入、输出、内容表或分配器元数据。
     #[must_use]
     pub fn memory_usage(&self) -> MemoryUsage {
@@ -109,13 +125,20 @@ impl CubeScratch {
     }
 }
 
-fn is_cube(cube: Option<&CompiledCube>, block: BlockId) -> Result<bool, MeshError> {
+fn reserve_minimum<T>(buffer: &mut Vec<T>, count: usize) {
+    if buffer.capacity() < count {
+        buffer.reserve_exact(count - buffer.len());
+    }
+}
+
+fn is_cube(definition: Option<&CompiledBlock>, block: BlockId) -> Result<bool, MeshError> {
     if block.0 == 0 {
-        Ok(false)
-    } else if cube.is_some() {
-        Ok(true)
-    } else {
-        Err(MeshError::UnsupportedBlock { block })
+        return Ok(false);
+    }
+    match definition {
+        Some(CompiledBlock::Cube(_)) => Ok(true),
+        Some(CompiledBlock::Template(_)) => Ok(false),
+        None => Err(MeshError::UnsupportedBlock { block }),
     }
 }
 

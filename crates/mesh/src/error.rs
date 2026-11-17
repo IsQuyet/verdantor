@@ -45,10 +45,29 @@ pub enum MeshError {
         /// 可重现输入，角序为 dx + 2dy + 4dz。
         densities: [u8; 8],
     },
-    /// 非零方块不能由绑定内容解释为完整 Cube，不猜测其占据或表面。
+    /// 非零方块不能由绑定内容解释为已支持实体，不猜测其占据或表面。
     UnsupportedBlock {
         /// 无法解释的方块状态编号。
         block: BlockId,
+    },
+    /// 方块几何非有限、越界或在输出坐标下退化，不发布无效面片。
+    InvalidBlockGeometry {
+        /// 无法生成有效几何的方块状态。
+        block: BlockId,
+    },
+    /// 完整输出及来源载荷超过调用方预算，不截断交付。
+    OutputBytes {
+        /// 已确认必须容纳的字节量。
+        required: usize,
+        /// 调用方允许的最大字节量。
+        limit: usize,
+    },
+    /// 可复用工作缓冲所需容量超过预算，不把工作集错误伪装为最终输出超限。
+    ScratchBytes {
+        /// 已确认必须容纳的工作缓冲字节量。
+        required: usize,
+        /// 调用方允许的最大工作缓冲字节量。
+        limit: usize,
     },
     /// 输出顶点数量超过索引格式可表示范围。
     VertexLimit,
@@ -75,7 +94,22 @@ impl fmt::Display for MeshError {
                 "MC33 单元 {index:?} 的拓扑判定与密度不一致：{densities:?}"
             ),
             Self::UnsupportedBlock { block } => {
-                write!(formatter, "方块 {block:?} 不能由绑定内容解释为 Cube")
+                write!(formatter, "方块 {block:?} 不能由绑定内容解释为已支持实体")
+            }
+            Self::InvalidBlockGeometry { block } => {
+                write!(formatter, "方块 {block:?} 的几何非有限、越界或退化")
+            }
+            Self::OutputBytes { required, limit } => {
+                write!(
+                    formatter,
+                    "几何输出至少需要 {required} 字节，超过预算 {limit}"
+                )
+            }
+            Self::ScratchBytes { required, limit } => {
+                write!(
+                    formatter,
+                    "几何工作缓冲至少需要 {required} 字节，超过预算 {limit}"
+                )
             }
             Self::VertexLimit => formatter.write_str("几何顶点数量超出索引范围"),
             Self::Space(error) => write!(formatter, "几何输入空间运算失败：{error}"),

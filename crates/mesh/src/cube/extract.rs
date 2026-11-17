@@ -25,20 +25,32 @@ struct Draw {
 ///
 /// # Errors
 ///
-/// 合法面边带读取失败，或绑定内容不能将某个非零方块解释为 Cube 时拒绝整个结果。
-/// 不把未知几何当作空气或默认完整占据，也不发布半份网格。
+/// 合法面边带读取失败，或绑定内容不能解释某个非零方块时拒绝整个结果。
+/// Template 不属于本算法的根块输出，也不作为整格遮挡。需要完整部分面遮挡时使用 `block_mesh`。
 pub fn greedy_cubes(
     input: &CubeNeighborhood,
     scratch: &mut CubeScratch,
 ) -> Result<CubeMesh, MeshError> {
-    scratch.prepare(input)?;
     let mut quads = Vec::new();
+    visit_greedy_cubes(input, scratch, |quad| {
+        quads.push(quad);
+        Ok(())
+    })?;
+    Ok(CubeMesh::new(input.key(), quads, input.sources().clone()))
+}
+
+pub(crate) fn visit_greedy_cubes(
+    input: &CubeNeighborhood,
+    scratch: &mut CubeScratch,
+    mut visit: impl FnMut(CubeQuad) -> Result<(), MeshError>,
+) -> Result<(), MeshError> {
+    scratch.prepare(input)?;
     for face in CubeFace::ALL {
         for depth in 0..CHUNK {
-            merge_plane(input, scratch, face, depth, &mut quads)?;
+            merge_plane(input, scratch, face, depth, &mut visit)?;
         }
     }
-    Ok(CubeMesh::new(input.key(), quads, input.sources().clone()))
+    Ok(())
 }
 
 fn merge_plane(
@@ -46,7 +58,7 @@ fn merge_plane(
     scratch: &mut CubeScratch,
     face: CubeFace,
     depth: u8,
-    output: &mut Vec<CubeQuad>,
+    visit: &mut impl FnMut(CubeQuad) -> Result<(), MeshError>,
 ) -> Result<(), MeshError> {
     for v in 0..CHUNK {
         let slot = row_slot(face, depth, v);
@@ -92,13 +104,13 @@ fn merge_plane(
             }
             let mut origin = face.cell(depth, u, v);
             origin[face.axis()] += u8::from(face.positive());
-            output.push(CubeQuad {
+            visit(CubeQuad {
                 origin,
                 face,
                 size: [width, height],
                 surface: semantics.surface,
                 period: semantics.period,
-            });
+            })?;
         }
     }
     Ok(())
