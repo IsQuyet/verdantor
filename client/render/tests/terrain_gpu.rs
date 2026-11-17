@@ -180,6 +180,7 @@ impl GpuHarness {
                 max_input_bytes: nonzero(128 * 1024 * 1024),
                 max_meshes: nonzero(4),
                 max_mesh_bytes: nonzero(TEST_MESH_BUDGET),
+                max_build_bytes: nonzero(TEST_MESH_BUDGET),
             },
         );
         display
@@ -1504,6 +1505,101 @@ fn run_cube_period_acceptance(harness: &mut GpuHarness, root: ChunkKey) {
     assert!(cube_checker_is_nonuniform(&far_image, far_pixels));
 }
 
+fn template_content() -> Arc<CompiledContent> {
+    compile_content(&[
+        texture_definition("test:template_texture", [1, 1], [240, 20, 20, 255]),
+        surface_definition("test:template_surface", "test:template_texture"),
+        natural_definition("test:rock", "test:template_surface", None, None, 32),
+        serde_json::json!({
+            "operation":"define",
+            "id":"test:frame_shape",
+            "definition":{
+                "kind":"shape",
+                "boxes":[
+                    {"min":[0.0,0.0,0.4375],"max":[0.125,1.0,0.5625]},
+                    {"min":[0.875,0.0,0.4375],"max":[1.0,1.0,0.5625]},
+                    {"min":[0.0,0.0,0.4375],"max":[1.0,0.125,0.5625]},
+                    {"min":[0.0,0.875,0.4375],"max":[1.0,1.0,0.5625]}
+                ]
+            }
+        }),
+        serde_json::json!({
+            "operation":"define",
+            "id":"test:frame",
+            "definition":{
+                "kind":"template",
+                "shape":"test:frame_shape",
+                "faces":vec!["test:template_surface";6],
+                "period":{"cells":1,"repeats":1},
+                "rotations":["r0","r90","r180","r270"],
+                "coexistence":{"natural":true,"liquid":true}
+            }
+        }),
+    ])
+}
+
+fn run_template_opening_acceptance(harness: &mut GpuHarness, root: ChunkKey) {
+    let content = template_content();
+    let natural = content.natural_id("test:rock").unwrap();
+    harness
+        .app
+        .world_mut()
+        .entity_mut(harness.camera)
+        .insert(Projection::Orthographic(OrthographicProjection {
+            scaling_mode: ScalingMode::Fixed {
+                width: 4.0,
+                height: 4.0,
+            },
+            ..OrthographicProjection::default_3d()
+        }));
+    for (serial, rotation, camera, target, beam) in [
+        (
+            12,
+            content::QuarterTurn::R0,
+            Vec3::new(4.25, 6.25, 10.0),
+            Vec3::new(4.25, 6.25, 4.25),
+            Vec3::new(4.46875, 6.25, 4.28125),
+        ),
+        (
+            13,
+            content::QuarterTurn::R90,
+            Vec3::new(10.0, 6.25, 4.25),
+            Vec3::new(4.25, 6.25, 4.25),
+            Vec3::new(4.28125, 6.25, 4.46875),
+        ),
+    ] {
+        let block = content
+            .block_state_id(&content::BlockState {
+                kind: content::StableName::new("test:frame").unwrap(),
+                rotation,
+            })
+            .unwrap();
+        let view = confirmed_view(
+            root,
+            &content,
+            u8::try_from(serial).unwrap(),
+            serial,
+            Plane::PositiveY,
+            InsideMaterials::One(natural),
+            &[([8, 12, 8], block)],
+        );
+        harness.install_view(root, &view);
+        harness.set_camera_with_up(camera, target, Vec3::Y);
+        harness.render_updates(2);
+        let beam_pixel = harness.projected_pixel(beam);
+        let opening_pixel = harness.projected_pixel(target);
+        let image = harness.capture_when("Template 窗框旋转后的实体与开口", |image| {
+            cube_pixel_matches(image.pixel(beam_pixel.x, beam_pixel.y), [240, 20, 20])
+                && image.pixel(opening_pixel.x, opening_pixel.y)[..3] == [0; 3]
+        });
+        assert!(cube_pixel_matches(
+            image.pixel(beam_pixel.x, beam_pixel.y),
+            [240, 20, 20]
+        ));
+        assert_eq!(image.pixel(opening_pixel.x, opening_pixel.y)[..3], [0; 3]);
+    }
+}
+
 #[test]
 #[ignore = "需要实际 GPU，显式执行材质验收"]
 fn production_voxel_materials_render_expected_pixels_offscreen() {
@@ -1514,4 +1610,5 @@ fn production_voxel_materials_render_expected_pixels_offscreen() {
     run_checker_reference_acceptance(&mut harness, root);
     run_cube_face_acceptance(&mut harness, root);
     run_cube_period_acceptance(&mut harness, root);
+    run_template_opening_acceptance(&mut harness, root);
 }

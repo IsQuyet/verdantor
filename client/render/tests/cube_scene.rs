@@ -64,6 +64,7 @@ fn display_limits() -> DisplayLimits {
         max_input_bytes: count(128_000_000),
         max_meshes: count(2),
         max_mesh_bytes: count(MESH_BYTES),
+        max_build_bytes: count(MESH_BYTES),
     }
 }
 
@@ -390,23 +391,23 @@ fn 完整27块确认副本的cube_only结果跨自然模式保持几何并安装
         await_record(&mut display, root, &view);
         let current = record(&display, root);
         assert_natural_empty(current.mesh());
-        assert_eq!(current.cubes().quads().len(), 6);
+        assert_eq!(current.blocks().quads().len(), 6);
         let cube = fixture
             .content
             .cube(fixture.content.block_id("test:cube").unwrap())
             .unwrap();
         for (index, (face, quad)) in CubeFace::ALL
             .into_iter()
-            .zip(current.cubes().quads())
+            .zip(current.blocks().quads())
             .enumerate()
         {
             assert_eq!(quad.face(), face);
             assert_eq!(quad.surface(), cube.faces()[index]);
         }
         if let Some(reference) = &reference_quads {
-            assert_eq!(current.cubes().quads(), reference);
+            assert_eq!(current.blocks().quads(), reference);
         } else {
-            reference_quads = Some(current.cubes().quads().to_vec());
+            reference_quads = Some(current.blocks().quads().to_vec());
         }
     }
 
@@ -447,7 +448,7 @@ fn 方块列变化触发cube重建而液体列变化仍可复用同一结果() {
     );
     let mut display = fixture.display(root, &original);
     let old = record(&display, root).clone();
-    let old_quads = old.cubes().quads().to_vec();
+    let old_quads = old.blocks().quads().to_vec();
 
     let block_changed = confirmed_view(
         root,
@@ -467,7 +468,7 @@ fn 方块列变化触发cube重建而液体列变化仍可复用同一结果() {
     await_record(&mut display, root, &block_changed);
     let changed = record(&display, root);
     assert!(changed.ticket().value() > old.ticket().value());
-    assert_ne!(changed.cubes().quads(), old_quads);
+    assert_ne!(changed.blocks().quads(), old_quads);
     assert!(changed.sources().matches(|key| block_changed.snapshot(key)));
 
     let liquid_changed = confirmed_view(
@@ -483,7 +484,7 @@ fn 方块列变化触发cube重建而液体列变化仍可复用同一结果() {
         LiquidId(1),
     );
     let ticket = changed.ticket();
-    let quads = changed.cubes().quads().to_vec();
+    let quads = changed.blocks().quads().to_vec();
     display
         .set_targets(root, &[target(root, &liquid_changed)])
         .unwrap();
@@ -496,7 +497,7 @@ fn 方块列变化触发cube重建而液体列变化仍可复用同一结果() {
         .unwrap();
     assert_eq!(display.stats().in_flight, 0);
     assert_eq!(record(&display, root).ticket(), ticket);
-    assert_eq!(record(&display, root).cubes().quads(), quads);
+    assert_eq!(record(&display, root).blocks().quads(), quads);
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 

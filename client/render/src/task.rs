@@ -1,8 +1,8 @@
 use compute::ComputeTask;
 use mesh::{
-    ChunkNeighborhood, CubeMesh, CubeNeighborhood, CubeScratch, MarchingScratch, MeshError,
-    NaturalMethod, RawNeighborhood, RawScratch, SurfaceScratch, greedy_cubes, marching_cubes,
-    raw_natural_cubes, surface_nets,
+    BlockMesh, BlockNeighborhood, BlockScratch, ChunkNeighborhood, ContactScratch, MarchingScratch,
+    MeshError, NaturalMethod, RawNeighborhood, RawScratch, SurfaceScratch, block_mesh,
+    contact_surface, marching_cubes, raw_natural_cubes, surface_nets,
 };
 use space::ChunkKey;
 use voxel::{Lookup, MemoryUsage};
@@ -13,6 +13,8 @@ use crate::{
     NaturalView,
     appearance::{AppearanceScratch, MixtureResult},
 };
+
+const BLOCK_SCRATCH_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TaskKey {
@@ -31,7 +33,7 @@ enum NaturalTask {
 
 pub(crate) struct MeshTask {
     natural: NaturalTask,
-    cubes: Box<CubeNeighborhood>,
+    blocks: Box<BlockNeighborhood>,
     sources: SourceManifest,
     output_limit: usize,
 }
@@ -39,7 +41,7 @@ pub(crate) struct MeshTask {
 pub(crate) struct DisplayBuild {
     pub(crate) mesh: DisplayMesh,
     pub(crate) materials: MaterialMixtures,
-    pub(crate) cubes: CubeMesh,
+    pub(crate) blocks: BlockMesh,
     pub(crate) sources: SourceManifest,
     pub(crate) usage: MemoryUsage,
 }
@@ -63,6 +65,7 @@ pub(crate) enum MeshCompletion {
     Oversize {
         sources: SourceManifest,
         required: usize,
+        limit: usize,
     },
     Cancelled,
 }
@@ -83,17 +86,20 @@ impl MeshTask {
                 NaturalTask::RawCubes(Box::new(RawNeighborhood::gather(key, &mut lookup)?))
             }
         };
-        let cubes = Box::new(CubeNeighborhood::gather(key, lookup)?);
+        let blocks = Box::new(match mode {
+            NaturalView::Surface(_) => BlockNeighborhood::gather(key, lookup)?,
+            NaturalView::RawCubes => BlockNeighborhood::gather_faces(key, lookup)?,
+        });
         let mut sources = match &natural {
             NaturalTask::Surface { input, .. } => input.natural_sources().clone(),
             NaturalTask::RawCubes(input) => input.sources().clone(),
         };
         sources
-            .merge(cubes.sources())
+            .merge(blocks.sources())
             .map_err(|error| MeshError::Source { key, error })?;
         Ok(Self {
             natural,
-            cubes,
+            blocks,
             sources,
             output_limit,
         })
@@ -127,16 +133,31 @@ impl MeshTask {
         payload?
             .checked_add(input_size)?
             .checked_add(sources.memory_usage().heap_bytes)?
-            .checked_add(self.cubes.payload_bytes()?)?
-            .checked_add(size_of_val(self.cubes.as_ref()))?
-            .checked_add(self.cubes.sources().memory_usage().heap_bytes)?
+            .checked_add(self.blocks.payload_bytes()?)?
+            .checked_add(size_of_val(self.blocks.as_ref()))?
+            .checked_add(self.blocks.sources().memory_usage().heap_bytes)?
             .checked_add(size_of::<Self>())?
             .checked_add(self.sources.memory_usage().heap_bytes)
     }
 
     fn build(self, scratch: &mut MeshScratch) -> Result<MeshCompletion, BuildFailure> {
-        let cubes = greedy_cubes(&self.cubes, &mut scratch.cubes).map_err(BuildFailure::Mesh)?;
-        let cube_usage = cubes.memory_usage();
+        let blocks = match block_mesh(
+            &self.blocks,
+            &mut scratch.blocks,
+            self.output_limit,
+            BLOCK_SCRATCH_BYTES,
+        ) {
+            Ok(mesh) => mesh,
+            Err(MeshError::OutputBytes { required, .. }) => {
+                return Ok(MeshCompletion::Oversize {
+                    sources: self.sources,
+                    required,
+                    limit: self.output_limit,
+                });
+            }
+            Err(error) => return Err(BuildFailure::Mesh(error)),
+        };
+        let block_usage = blocks.memory_usage();
         let (mesh, materials) = match self.natural {
             NaturalTask::Surface { input, method } => {
                 let mesh = match method {
@@ -146,9 +167,26 @@ impl MeshTask {
                     }
                 }
                 .map_err(BuildFailure::Mesh)?;
+                let mesh = match contact_surface(
+                    &input,
+                    &self.blocks,
+                    &mesh,
+                    &mut scratch.contact,
+                    self.output_limit.saturating_sub(block_usage.total_bytes()),
+                ) {
+                    Ok(mesh) => mesh,
+                    Err(MeshError::OutputBytes { required, .. }) => {
+                        return Ok(MeshCompletion::Oversize {
+                            sources: self.sources,
+                            required: required.saturating_add(block_usage.total_bytes()),
+                            limit: self.output_limit,
+                        });
+                    }
+                    Err(error) => return Err(BuildFailure::Mesh(error)),
+                };
                 let budget = mixture_budget(
                     DisplayMesh::payload_usage(mesh.memory_usage()),
-                    cube_usage,
+                    block_usage,
                     &self.sources,
                     self.output_limit,
                 )?;
@@ -163,7 +201,7 @@ impl MeshTask {
                     .map_err(BuildFailure::Mesh)?;
                 let budget = mixture_budget(
                     DisplayMesh::payload_usage(mesh.memory_usage()),
-                    cube_usage,
+                    block_usage,
                     &self.sources,
                     self.output_limit,
                 )?;
@@ -179,7 +217,7 @@ impl MeshTask {
         let usage = DisplayRecord::layout_usage(
             mesh.memory_usage(),
             material_usage,
-            cube_usage,
+            block_usage,
             &self.sources,
         )
         .ok_or(BuildFailure::Appearance(AppearanceError::SizeOverflow))?;
@@ -187,6 +225,7 @@ impl MeshTask {
             return Ok(MeshCompletion::Oversize {
                 sources: self.sources,
                 required: usage.total_bytes(),
+                limit: self.output_limit,
             });
         }
         let MixtureResult::Complete(materials) = materials else {
@@ -195,7 +234,7 @@ impl MeshTask {
         Ok(MeshCompletion::Built(Ok(DisplayBuild {
             mesh,
             materials,
-            cubes,
+            blocks,
             sources: self.sources,
             usage,
         })))
@@ -204,7 +243,7 @@ impl MeshTask {
 
 fn mixture_budget(
     mesh: MemoryUsage,
-    cubes: MemoryUsage,
+    blocks: MemoryUsage,
     sources: &SourceManifest,
     output_limit: usize,
 ) -> Result<usize, BuildFailure> {
@@ -212,7 +251,7 @@ fn mixture_budget(
         inline_bytes: size_of::<MaterialMixtures>(),
         heap_bytes: 0,
     };
-    let usage = DisplayRecord::layout_usage(mesh, empty, cubes, sources)
+    let usage = DisplayRecord::layout_usage(mesh, empty, blocks, sources)
         .ok_or(BuildFailure::Appearance(AppearanceError::SizeOverflow))?;
     Ok(output_limit.saturating_sub(usage.total_bytes()))
 }
@@ -223,7 +262,8 @@ pub(crate) struct MeshScratch {
     surface_nets: SurfaceScratch,
     marching_cubes: MarchingScratch,
     raw_cubes: RawScratch,
-    cubes: CubeScratch,
+    blocks: BlockScratch,
+    contact: ContactScratch,
     appearance: AppearanceScratch,
 }
 

@@ -254,6 +254,7 @@ fn display_limits() -> DisplayLimits {
         max_input_bytes: count(8_000_000),
         max_meshes: count(4),
         max_mesh_bytes: count(16_000_000),
+        max_build_bytes: count(16_000_000),
     }
 }
 

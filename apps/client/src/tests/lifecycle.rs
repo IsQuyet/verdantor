@@ -51,6 +51,7 @@ fn empty_runtime() -> (ClientRuntime, mpsc::Receiver<ShutdownReport>) {
             max_input_bytes: NonZeroUsize::MIN,
             max_meshes: NonZeroUsize::MIN,
             max_mesh_bytes: NonZeroUsize::MIN,
+            max_build_bytes: NonZeroUsize::MIN,
         },
     );
     ClientRuntime::new(display, None)

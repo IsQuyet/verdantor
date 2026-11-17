@@ -16,6 +16,11 @@ pub struct DisplayLimits {
     pub max_meshes: NonZeroUsize,
     /// 当前安装的网格可达 Rust 载荷之和，不跨结果扣除共享，不含外部旧结果。
     pub max_mesh_bytes: NonZeroUsize,
+    /// 单任务可交回的几何载荷上限，也限制自然接触裁剪的动态工作集与结果之和。
+    ///
+    /// 与聚合安装预算分开，避免扩大视距后每个在途任务都可申请聚合容量。
+    /// 固定自然算法缓冲与独立受限的方块提取工作缓冲不含在此值内。
+    pub max_build_bytes: NonZeroUsize,
 }
 
 /// 每次客户端更新的有限推进量，零预算可只推进另一阶段。

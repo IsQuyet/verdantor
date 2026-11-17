@@ -232,6 +232,7 @@ fn limits() -> DisplayLimits {
         max_input_bytes: count(1_000_000),
         max_meshes: count(8),
         max_mesh_bytes: count(2_000_000),
+        max_build_bytes: count(2_000_000),
     }
 }
 fn target(key: ChunkKey, view: &Arc<ConfirmedView>) -> DisplayTarget {
@@ -530,6 +531,7 @@ fn 输入整理缩小但自然版本未变时也能解除字节阻塞() {
         DisplayLimits {
             max_input_bytes: count(old_charge - 1),
             max_mesh_bytes: count(16_000_000),
+            max_build_bytes: count(16_000_000),
             ..limits()
         },
     );
@@ -627,6 +629,7 @@ fn 释放字节仍不足时不重算已经知道无法安装的网格() {
         pool(),
         DisplayLimits {
             max_mesh_bytes: count(available),
+            max_build_bytes: count(available),
             ..limits()
         },
     );
@@ -808,6 +811,7 @@ fn 原始格盒结果按真实载荷计费且超限不重算撤销后释放所�
         pool(),
         DisplayLimits {
             max_mesh_bytes: count(required - 1),
+            max_build_bytes: count(required - 1),
             ..limits()
         },
     );
@@ -840,6 +844,7 @@ fn 原始格盒结果按真实载荷计费且超限不重算撤销后释放所�
         pool(),
         DisplayLimits {
             max_mesh_bytes: count(required),
+            max_build_bytes: count(required),
             ..limits()
         },
     );
@@ -870,7 +875,7 @@ fn 原始格盒结果按真实载荷计费且超限不重算撤销后释放所�
             + size_of::<[usize; 8]>()
             + held.mesh().memory_usage().total_bytes()
             + held.materials().memory_usage().total_bytes()
-            + held.cubes().memory_usage().total_bytes()
+            + held.blocks().memory_usage().total_bytes()
             + held.sources().memory_usage().total_bytes()
     );
     assert_eq!(
@@ -888,6 +893,231 @@ fn 原始格盒结果按真实载荷计费且超限不重算撤销后释放所�
             .indices()
             .is_empty()
     );
+    assert!(display.shutdown().wait().unwrap().fault.is_none());
+}
+
+#[test]
+fn 单任务超限保留旧显示且聚合容量空闲也不重算直到来源变化() {
+    let empty = view(run(), None, 0, 1, true, 0);
+    let large = view(run(), Some(8), 1, 1, true, 0);
+    let smaller = view(run(), None, 2, 1, true, 0);
+    let mode = NaturalView::RawCubes;
+    let required = mesh_requirement(key(0), &large, mode);
+    let limit = required - 1;
+    assert!(mesh_requirement(key(0), &empty, mode) < limit);
+    assert!(limits().max_mesh_bytes.get() > required);
+    let mut display = NaturalDisplay::new(
+        run(),
+        pool(),
+        DisplayLimits {
+            max_build_bytes: count(limit),
+            ..limits()
+        },
+    );
+    display.set_mode(mode).unwrap();
+    display
+        .set_targets(key(0), &[target(key(0), &empty)])
+        .unwrap();
+    await_mesh(&mut display, key(0));
+    let old = record(&display, key(0)).clone();
+    display
+        .set_targets(key(0), &[target(key(0), &large)])
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while display.stats().blocked == 0 {
+        display.advance(budget()).unwrap();
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert_eq!(
+        display.issue(key(0)),
+        Some(DisplayIssue::BuildBytes { required, limit })
+    );
+    assert_eq!(record(&display, key(0)).ticket(), old.ticket());
+    assert!(Arc::ptr_eq(record(&display, key(0)).mesh(), old.mesh()));
+    assert_eq!(display.stats().mesh_bytes, old.memory_usage().total_bytes());
+    for _ in 0..4 {
+        display
+            .set_targets(key(0), &[target(key(0), &large)])
+            .unwrap();
+        let progress = display.advance(budget()).unwrap();
+        assert_eq!((progress.submitted, progress.installed), (0, 0));
+        assert_eq!(
+            display.issue(key(0)),
+            Some(DisplayIssue::BuildBytes { required, limit })
+        );
+    }
+    display
+        .set_targets(key(0), &[target(key(0), &smaller)])
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while record(&display, key(0)).ticket() == old.ticket() {
+        display.advance(budget()).unwrap();
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert!(
+        record(&display, key(0))
+            .mesh()
+            .raw_cubes()
+            .unwrap()
+            .geometry()
+            .indices()
+            .is_empty()
+    );
+    assert_eq!(display.issue(key(0)), None);
+    assert!(display.shutdown().wait().unwrap().fault.is_none());
+}
+
+#[test]
+fn 旧任务超限回报不能把已更新且可构建的输入永久阻塞() {
+    let large = view(run(), Some(8), 1, 1, true, 0);
+    let smaller = view(run(), None, 2, 1, true, 0);
+    let required = mesh_requirement(key(0), &large, NaturalView::RawCubes);
+    for build_limited in [true, false] {
+        let shared = pool();
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        shared.spawn(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut configuration = limits();
+        if build_limited {
+            configuration.max_build_bytes = count(required - 1);
+        } else {
+            configuration.max_mesh_bytes = count(required - 1);
+        }
+        let mut display = NaturalDisplay::new(run(), shared, configuration);
+        display.set_mode(NaturalView::RawCubes).unwrap();
+        display
+            .set_targets(key(0), &[target(key(0), &large)])
+            .unwrap();
+        assert_eq!(
+            display
+                .advance(DisplayBudget {
+                    results: 0,
+                    requests: 1
+                })
+                .unwrap()
+                .submitted,
+            1
+        );
+        display
+            .set_targets(key(0), &[target(key(0), &smaller)])
+            .unwrap();
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut stale = 0;
+        while display.stats().in_flight != 0 {
+            stale += display
+                .advance(DisplayBudget {
+                    results: 1,
+                    requests: 0,
+                })
+                .unwrap()
+                .stale;
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert_eq!(display.issue(key(0)), None, "build_limited={build_limited}");
+        assert_eq!(stale, 1);
+        await_mesh(&mut display, key(0));
+        assert!(
+            record(&display, key(0))
+                .mesh()
+                .raw_cubes()
+                .unwrap()
+                .geometry()
+                .indices()
+                .is_empty()
+        );
+        assert!(
+            record(&display, key(0))
+                .sources()
+                .matches(|key| smaller.snapshot(key))
+        );
+        assert!(display.shutdown().wait().unwrap().fault.is_none());
+    }
+}
+
+#[test]
+fn 旧成功结果安装容量不足时仍须派发可安装的新输入() {
+    let large = view(run(), Some(8), 1, 1, true, 0);
+    let smaller = view(run(), None, 2, 1, true, 0);
+    let Lookup::Known(root) = large.snapshot(key(0)) else {
+        panic!("完整根块")
+    };
+    let other = data_view(
+        key(10),
+        &ChunkData::uniform(VoxelSample::AIR),
+        root.data().content(),
+        1,
+    );
+    let required = mesh_requirement(key(0), &large, NaturalView::RawCubes);
+    let other_bytes = mesh_requirement(key(10), &other, NaturalView::RawCubes);
+    let shared = pool();
+    let mut display = NaturalDisplay::new(
+        run(),
+        Arc::clone(&shared),
+        DisplayLimits {
+            max_mesh_bytes: count(required + other_bytes - 1),
+            ..limits()
+        },
+    );
+    display.set_mode(NaturalView::RawCubes).unwrap();
+    display
+        .set_targets(key(0), &[target(key(10), &other)])
+        .unwrap();
+    await_mesh(&mut display, key(10));
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    shared.spawn(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+    });
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    display
+        .set_targets(key(0), &[target(key(0), &large), target(key(10), &other)])
+        .unwrap();
+    assert_eq!(
+        display
+            .advance(DisplayBudget {
+                results: 0,
+                requests: 1
+            })
+            .unwrap()
+            .submitted,
+        1
+    );
+    display
+        .set_targets(key(0), &[target(key(0), &smaller), target(key(10), &other)])
+        .unwrap();
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut stale = 0;
+    while display.stats().in_flight != 0 {
+        stale += display
+            .advance(DisplayBudget {
+                results: 1,
+                requests: 0,
+            })
+            .unwrap()
+            .stale;
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert_eq!(stale, 1);
+    assert_eq!(display.issue(key(0)), None);
+    assert_eq!(display.stats().meshes, 1);
+    await_mesh(&mut display, key(0));
+    assert!(
+        record(&display, key(0))
+            .sources()
+            .matches(|key| smaller.snapshot(key))
+    );
+    assert_eq!(display.stats().meshes, 2);
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
@@ -1217,6 +1447,7 @@ fn 输入与输出字节超限都有明确原因且不会无限重建() {
         pool(),
         DisplayLimits {
             max_mesh_bytes: count(1),
+            max_build_bytes: count(1),
             ..limits()
         },
     );

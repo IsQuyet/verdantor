@@ -7,7 +7,7 @@ use std::{
 use bevy_ecs::prelude::Resource;
 use compute::{ComputeExecutor, ComputeShutdown, SubmitError, TaskEvent, TaskInput};
 use crossbeam_channel::TryRecvError;
-use mesh::{CubeMesh, MeshError};
+use mesh::{BlockMesh, MeshError};
 use rayon::ThreadPool;
 use replica::ConfirmedView;
 use space::ChunkKey;
@@ -45,7 +45,7 @@ pub struct DisplayRecord {
     ticket: DisplayTicket,
     mesh: Arc<DisplayMesh>,
     materials: Arc<MaterialMixtures>,
-    cubes: Arc<CubeMesh>,
+    blocks: Arc<BlockMesh>,
     sources: Arc<SourceManifest>,
     usage: MemoryUsage,
 }
@@ -67,10 +67,10 @@ impl DisplayRecord {
         &self.materials
     }
 
-    /// 与自然表示分离的真实 Cube 方块几何。
+    /// 与自然表示分离的 Cube 与 Template 硬几何，保留真实部分面覆盖。
     #[must_use]
-    pub fn cubes(&self) -> &CubeMesh {
-        &self.cubes
+    pub fn blocks(&self) -> &BlockMesh {
+        &self.blocks
     }
 
     /// 本次 Chunk 显示的完整依赖，包含自然列与方块列，不含液体列。
@@ -80,7 +80,7 @@ impl DisplayRecord {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.mesh.is_empty() && self.cubes.quads().is_empty()
+        self.mesh.is_empty() && self.blocks.quads().is_empty()
     }
 
     /// 本条显示记录的可达 Rust 载荷，不跨外部共享扣重，不含共享内容表。
@@ -92,7 +92,7 @@ impl DisplayRecord {
     pub(crate) fn layout_usage(
         mesh: MemoryUsage,
         materials: MemoryUsage,
-        cubes: MemoryUsage,
+        blocks: MemoryUsage,
         sources: &SourceManifest,
     ) -> Option<MemoryUsage> {
         let heap_bytes = size_of::<[usize; 8]>()
@@ -100,7 +100,7 @@ impl DisplayRecord {
             .checked_add(mesh.heap_bytes)?
             .checked_add(materials.inline_bytes)?
             .checked_add(materials.heap_bytes)?
-            .checked_add(cubes.total_bytes())?
+            .checked_add(blocks.total_bytes())?
             .checked_add(sources.memory_usage().total_bytes())?;
         Some(MemoryUsage {
             inline_bytes: size_of::<Self>(),
@@ -122,6 +122,13 @@ pub enum DisplayIssue {
         /// 计费溢出时为 None，不表示零字节。
         required: Option<usize>,
         /// 配置上限。
+        limit: usize,
+    },
+    /// 单任务构建的动态载荷超过自身上限，不因其他区域释放安装容量而自动重算。
+    BuildBytes {
+        /// 已确认的最低所需字节数，可能包括接触裁剪工作集。
+        required: usize,
+        /// 单任务的实际构建上限。
         limit: usize,
     },
     /// 安装结果数已达上限。
@@ -450,12 +457,32 @@ impl NaturalDisplay {
     ) -> Result<(), DisplayError> {
         match output {
             MeshCompletion::Cancelled => {}
-            MeshCompletion::Oversize { sources, required } => {
+            MeshCompletion::Oversize {
+                sources,
+                required,
+                limit,
+            } => {
                 if sources.run_id() != self.run {
                     return Err(DisplayError::ResultSource { key: tag.key });
                 }
-                if self.source_status(tag.key, &sources) != Some(ContextStatus::Compatible) {
+                if self.source_status(tag.key, &sources) != Some(ContextStatus::Compatible)
+                    || !self
+                        .entries
+                        .get(&tag.key)
+                        .is_some_and(|entry| sources.matches(|key| entry.view.snapshot(key)))
+                {
+                    // 超限只证明旧输入不能构建，不约束已经到达的较新输入。
                     progress.stale += 1;
+                    return Ok(());
+                }
+                if limit < self.limits.max_mesh_bytes.get() {
+                    if let Some(entry) = self.entries.get_mut(&tag.key) {
+                        entry.work = WorkState::BlockedMesh {
+                            sources: Arc::new(sources),
+                            required: Some(required),
+                            issue: DisplayIssue::BuildBytes { required, limit },
+                        };
+                    }
                     return Ok(());
                 }
                 let usage = self.output_usage();
@@ -509,7 +536,12 @@ impl NaturalDisplay {
             .as_ref()
             .map(|record| record.memory_usage().total_bytes());
         let required = build.usage.total_bytes();
+        let fresh = build.sources.matches(|key| entry.view.snapshot(key));
         if let Some(issue) = output_issue(self.limits, usage, old, Some(required)) {
+            if !fresh {
+                progress.stale += 1;
+                return;
+            }
             entry.work = WorkState::BlockedMesh {
                 sources: Arc::new(build.sources.clone()),
                 required: Some(required),
@@ -517,12 +549,11 @@ impl NaturalDisplay {
             };
             return;
         }
-        let fresh = build.sources.matches(|key| entry.view.snapshot(key));
         entry.displayed = Some(DisplayRecord {
             ticket: tag.ticket,
             mesh: Arc::new(build.mesh),
             materials: Arc::new(build.materials),
-            cubes: Arc::new(build.cubes),
+            blocks: Arc::new(build.blocks),
             sources: Arc::new(build.sources),
             usage: build.usage,
         });
@@ -558,23 +589,28 @@ impl NaturalDisplay {
             let Some(entry) = self.entries.get_mut(&key) else {
                 continue;
             };
-            let input =
-                match MeshTask::gather(key, self.mode, self.limits.max_mesh_bytes.get(), |key| {
-                    match entry.view.snapshot(key) {
-                        Lookup::Known(snapshot) => Lookup::Known(snapshot.clone()),
-                        Lookup::NotResident => Lookup::NotResident,
-                    }
-                }) {
-                    Ok(input) => input,
-                    Err(MeshError::MissingChunk { key }) => {
-                        entry.work = WorkState::Waiting {
-                            view: Arc::downgrade(&entry.view),
-                            key,
-                        };
-                        continue;
-                    }
-                    Err(error) => return Err(DisplayError::Build { key, error }),
-                };
+            let input = match MeshTask::gather(
+                key,
+                self.mode,
+                self.limits
+                    .max_mesh_bytes
+                    .get()
+                    .min(self.limits.max_build_bytes.get()),
+                |key| match entry.view.snapshot(key) {
+                    Lookup::Known(snapshot) => Lookup::Known(snapshot.clone()),
+                    Lookup::NotResident => Lookup::NotResident,
+                },
+            ) {
+                Ok(input) => input,
+                Err(MeshError::MissingChunk { key }) => {
+                    entry.work = WorkState::Waiting {
+                        view: Arc::downgrade(&entry.view),
+                        key,
+                    };
+                    continue;
+                }
+                Err(error) => return Err(DisplayError::Build { key, error }),
+            };
             let charge = input.input_bytes();
             let Some(bytes) = charge.filter(|&bytes| bytes <= self.limits.max_input_bytes.get())
             else {
@@ -638,6 +674,9 @@ impl NaturalDisplay {
                 required, issue, ..
             } = &mut entry.work
             {
+                if matches!(issue, DisplayIssue::BuildBytes { .. }) {
+                    continue;
+                }
                 let old = entry
                     .displayed
                     .as_ref()

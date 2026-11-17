@@ -145,7 +145,8 @@ fn display_limits(task_capacity: NonZeroUsize) -> Result<DisplayLimits, TryFromI
         max_in_flight: task_capacity,
         max_input_bytes: NonZeroUsize::try_from(64 * MIB)?,
         max_meshes: NonZeroUsize::try_from(DISPLAY_CHUNKS)?,
-        max_mesh_bytes: NonZeroUsize::try_from(128 * MIB)?,
+        max_mesh_bytes: NonZeroUsize::try_from(2 * 1024 * MIB)?,
+        max_build_bytes: NonZeroUsize::try_from(128 * MIB)?,
     })
 }
 

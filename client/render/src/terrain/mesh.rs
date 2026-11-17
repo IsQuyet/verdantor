@@ -148,7 +148,7 @@ pub fn prepare_terrain_mesh(
         });
     }
     let count = record
-        .cubes()
+        .blocks()
         .quads()
         .len()
         .checked_mul(6)
@@ -229,7 +229,7 @@ pub fn prepare_terrain_mesh(
     if influences.is_empty() {
         influences.push(GpuInfluence::default());
     }
-    output.cubes(record.cubes(), &content)?;
+    output.blocks(record.blocks(), &content)?;
     let mesh = output.finish();
     let bytes = mesh
         .get_vertex_buffer_size()
@@ -289,12 +289,12 @@ impl TerrainVertices {
         Ok(())
     }
 
-    fn cubes(
+    fn blocks(
         &mut self,
-        cubes: &mesh::CubeMesh,
+        blocks: &mesh::BlockMesh,
         content: &ContentGpuAssets,
     ) -> Result<(), TerrainError> {
-        for quad in cubes.quads() {
+        for quad in blocks.quads() {
             let surface = quad.surface();
             if content.content().surface(surface).is_none() {
                 return Err(TerrainError::InvalidContent("Cube 表面引用越界"));
@@ -302,24 +302,31 @@ impl TerrainVertices {
             let row = u32::try_from(surface.index()).map_err(|_| TerrainError::SizeOverflow)?;
             let [u, v] = quad.axes();
             let [width, height] = quad.size();
-            let phase = texture_phase(cubes.key().origin().coords, quad.period());
+            let phase = texture_phase(blocks.key().origin().coords, quad.period());
             let rate = super::content::texture_rate(quad.period());
             let normal = IVec3::from_array(quad.face().normal()).as_vec3().to_array();
+            let phase = phase.map(f64::from);
+            let rate = f64::from(rate);
             for [du, dv] in [
-                [0, 0],
-                [width, 0],
+                [0.0, 0.0],
+                [width, 0.0],
                 [width, height],
-                [0, 0],
+                [0.0, 0.0],
                 [width, height],
-                [0, height],
+                [0.0, height],
             ] {
-                let mut position = quad.origin().map(f32::from);
-                position[u] += f32::from(du);
-                position[v] += f32::from(dv);
-                let uv = [phase[u] + position[u] * rate, phase[v] + position[v] * rate];
+                let mut position = quad.origin();
+                position[u] += du;
+                position[v] += dv;
+                let uv = bevy_math::DVec2::new(
+                    phase[u] + position[u] * rate,
+                    phase[v] + position[v] * rate,
+                )
+                .as_vec2()
+                .to_array();
                 // span 长度零明确表示逐面 SurfaceId，绝不将 BlockId 当 NaturalId 查询。
                 self.push(
-                    (DVec3::from_array(position.map(f64::from)) * CELL_EDGE_METERS)
+                    (DVec3::from_array(position) * CELL_EDGE_METERS)
                         .as_vec3()
                         .to_array(),
                     normal,

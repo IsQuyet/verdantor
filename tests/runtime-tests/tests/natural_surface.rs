@@ -149,6 +149,7 @@ fn setup(run: WorldRun) -> (App, ServerHandle, Arc<TerrainGenerator>) {
             max_input_bytes: count(16_000_000),
             max_meshes: count(8),
             max_mesh_bytes: count(16_000_000),
+            max_build_bytes: count(16_000_000),
         },
     ));
     app.add_systems(Update, display.after(ClientSet::Adopt));
