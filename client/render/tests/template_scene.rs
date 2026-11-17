@@ -561,6 +561,16 @@ fn assert_template_surfaces(record: &DisplayRecord, block: BlockId, hole_interio
     assert_eq!(face_areas, [0.4375, 0.4375, 0.25, 0.25, 0.625, 0.625]);
 }
 
+fn assert_projected_positions(mesh: &Mesh, natural: &[[f32; 3]], hard: &[[f32; 3]]) {
+    let actual = positions(mesh);
+    let indices: Vec<_> = mesh.indices().unwrap().iter().collect();
+    let expanded: Vec<_> = indices.iter().map(|&index| actual[index]).collect();
+    assert_eq!(&expanded[..natural.len()], natural);
+    assert_eq!(&expanded[natural.len()..], hard);
+    assert_eq!(indices.len(), natural.len() + hard.len());
+    assert!(actual.len() < expanded.len());
+}
+
 #[test]
 fn 同格自然与template在sn和mc保留真实接触开口并以相同几何安装内容场景() {
     let fixture = Fixture::new();
@@ -638,10 +648,7 @@ fn 同格自然与template在sn和mc保留真实接触开口并以相同几何�
             let (mesh_handle, material_handle) = scene.handles(entity);
             assert!(scene.materials.get(&material_handle).is_some());
             let mesh = scene.assets.get(&mesh_handle).unwrap();
-            let actual = positions(mesh);
-            assert_eq!(&actual[..natural_positions.len()], natural_positions);
-            assert_eq!(&actual[natural_positions.len()..], hard_positions);
-            assert_eq!(mesh.indices().unwrap().len(), actual.len());
+            assert_projected_positions(mesh, &natural_positions, &hard_positions);
             if let Some((old_positions, old_normals, old_indices)) = &reference {
                 assert_eq!(
                     mesh.attribute(Mesh::ATTRIBUTE_POSITION),
@@ -900,13 +907,23 @@ fn 同一远坐标root换frame只更新transform且真实template网格uv保持�
     let VertexAttributeValues::Float32x2(uvs) = &old_uvs else {
         panic!("真实 UV 必须为 float2");
     };
-    assert_eq!(uvs.len(), record(&display, root).blocks().quads().len() * 6);
+    let expanded: Vec<_> = mesh
+        .indices()
+        .unwrap()
+        .iter()
+        .map(|index| uvs[index])
+        .collect();
+    assert_eq!(
+        expanded.len(),
+        record(&display, root).blocks().quads().len() * 6
+    );
     assert!(!uvs.is_empty());
+    assert!(uvs.len() < expanded.len());
     for (quad, actual) in record(&display, root)
         .blocks()
         .quads()
         .iter()
-        .zip(uvs.chunks_exact(6))
+        .zip(expanded.chunks_exact(6))
     {
         let texture_axes = quad.axes();
         for (point, uv) in quad_positions(quad).into_iter().zip(actual) {

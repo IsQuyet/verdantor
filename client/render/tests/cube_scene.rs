@@ -420,17 +420,51 @@ fn 完整27块确认副本的cube_only结果跨自然模式保持几何并安装
     let entity = scene.entity(root);
     let handle = scene.mesh_handle(entity);
     let gpu_mesh = scene.assets.get(&handle).unwrap();
-    assert_eq!(
-        gpu_mesh
-            .attribute(Mesh::ATTRIBUTE_POSITION)
-            .unwrap()
-            .as_float3()
-            .unwrap()
-            .len(),
-        36
-    );
-    assert_eq!(gpu_mesh.indices().unwrap().len(), 36);
+    assert_indexed_cube(gpu_mesh, record(&display, root).blocks().quads());
     assert!(display.shutdown().wait().unwrap().fault.is_none());
+}
+
+fn assert_indexed_cube(gpu_mesh: &Mesh, quads: &[mesh::BlockQuad]) {
+    let positions = gpu_mesh
+        .attribute(Mesh::ATTRIBUTE_POSITION)
+        .unwrap()
+        .as_float3()
+        .unwrap();
+    let normals = gpu_mesh
+        .attribute(Mesh::ATTRIBUTE_NORMAL)
+        .unwrap()
+        .as_float3()
+        .unwrap();
+    assert_eq!(positions.len(), 24);
+    let indices: Vec<_> = gpu_mesh.indices().unwrap().iter().collect();
+    assert_eq!(indices.len(), 36);
+    for (quad, corners) in quads.iter().zip(indices.chunks_exact(6)) {
+        let [u, v] = quad.axes();
+        let [width, height] = quad.size();
+        for (&index, [du, dv]) in corners.iter().zip([
+            [0.0, 0.0],
+            [width, 0.0],
+            [width, height],
+            [0.0, 0.0],
+            [width, height],
+            [0.0, height],
+        ]) {
+            let mut point = quad.origin();
+            point[u] += du;
+            point[v] += dv;
+            let expected = (bevy_math::DVec3::from_array(point) * 0.5)
+                .as_vec3()
+                .to_array();
+            assert_eq!(
+                positions[index].map(f32::to_bits),
+                expected.map(f32::to_bits)
+            );
+            let expected = bevy_math::IVec3::from_array(quad.face().normal())
+                .as_vec3()
+                .to_array();
+            assert_eq!(normals[index].map(f32::to_bits), expected.map(f32::to_bits));
+        }
+    }
 }
 
 #[test]
