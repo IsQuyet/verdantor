@@ -15,6 +15,7 @@ use super::{
         TextureArrayData, TextureLayerData,
     },
     resolve::{EffectiveDefinitions, resolve},
+    shape::canonicalize_shapes,
     validate::validate_definitions,
 };
 
@@ -73,8 +74,9 @@ where
     E: Error + Send + Sync + 'static,
 {
     let effective = resolve(packs, limits)?;
-    let definitions = normalize(&effective)?;
+    let mut definitions = normalize(&effective)?;
     validate_definitions(&definitions)?;
+    canonicalize_shapes(&mut definitions, limits)?;
     let arrays = textures(&effective, limits, &mut loader)?;
     CompiledContent::from_parts(definitions, arrays, limits)
 }
@@ -103,6 +105,33 @@ fn normalize(
                     ],
                     period: *period,
                 },
+                DefinitionBody::Shape { boxes } => CanonicalDefinition::Shape {
+                    boxes: boxes.clone(),
+                },
+                DefinitionBody::Template {
+                    shape,
+                    faces,
+                    period,
+                    rotations,
+                    coexistence,
+                } => {
+                    let mut rotations = rotations.clone();
+                    rotations.sort();
+                    CanonicalDefinition::Template {
+                        shape: reference(name, "shape", shape, "shape")?,
+                        faces: [
+                            reference(name, "faces", &faces[0], "surface")?,
+                            reference(name, "faces", &faces[1], "surface")?,
+                            reference(name, "faces", &faces[2], "surface")?,
+                            reference(name, "faces", &faces[3], "surface")?,
+                            reference(name, "faces", &faces[4], "surface")?,
+                            reference(name, "faces", &faces[5], "surface")?,
+                        ],
+                        period: *period,
+                        rotations,
+                        coexistence: *coexistence,
+                    }
+                }
                 DefinitionBody::Liquid { max_level } => CanonicalDefinition::Liquid {
                     max_level: *max_level,
                 },

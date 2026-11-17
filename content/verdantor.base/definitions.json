@@ -51,6 +51,88 @@
   },
   {
     "operation": "define",
+    "id": "verdantor:stair_shape",
+    "definition": {
+      "kind": "shape",
+      "boxes": [
+        { "min": [0, 0, 0], "max": [1, 0.5, 1] },
+        { "min": [0, 0.5, 0.5], "max": [1, 1, 1] }
+      ]
+    }
+  },
+  {
+    "operation": "define",
+    "id": "verdantor:thin_wall_shape",
+    "definition": {
+      "kind": "shape",
+      "boxes": [
+        { "min": [0.4375, 0, 0], "max": [0.5625, 1, 1] }
+      ]
+    }
+  },
+  {
+    "operation": "define",
+    "id": "verdantor:window_frame_shape",
+    "definition": {
+      "kind": "shape",
+      "boxes": [
+        { "min": [0, 0, 0.4375], "max": [0.125, 1, 0.5625] },
+        { "min": [0.875, 0, 0.4375], "max": [1, 1, 0.5625] },
+        { "min": [0, 0, 0.4375], "max": [1, 0.125, 0.5625] },
+        { "min": [0, 0.875, 0.4375], "max": [1, 1, 0.5625] }
+      ]
+    }
+  },
+  {
+    "operation": "define",
+    "id": "verdantor:stone_stair",
+    "definition": {
+      "kind": "template",
+      "shape": "verdantor:stair_shape",
+      "faces": [
+        "verdantor:rock_surface", "verdantor:rock_surface",
+        "verdantor:rock_surface", "verdantor:rock_surface",
+        "verdantor:rock_surface", "verdantor:rock_surface"
+      ],
+      "period": { "cells": 2, "repeats": 1 },
+      "rotations": ["r0", "r90", "r180", "r270"],
+      "coexistence": { "natural": true, "liquid": true }
+    }
+  },
+  {
+    "operation": "define",
+    "id": "verdantor:stone_thin_wall",
+    "definition": {
+      "kind": "template",
+      "shape": "verdantor:thin_wall_shape",
+      "faces": [
+        "verdantor:rock_surface", "verdantor:rock_surface",
+        "verdantor:rock_surface", "verdantor:rock_surface",
+        "verdantor:rock_surface", "verdantor:rock_surface"
+      ],
+      "period": { "cells": 2, "repeats": 1 },
+      "rotations": ["r0", "r90", "r180", "r270"],
+      "coexistence": { "natural": true, "liquid": true }
+    }
+  },
+  {
+    "operation": "define",
+    "id": "verdantor:stone_window_frame",
+    "definition": {
+      "kind": "template",
+      "shape": "verdantor:window_frame_shape",
+      "faces": [
+        "verdantor:rock_surface", "verdantor:rock_surface",
+        "verdantor:rock_surface", "verdantor:rock_surface",
+        "verdantor:rock_surface", "verdantor:rock_surface"
+      ],
+      "period": { "cells": 2, "repeats": 1 },
+      "rotations": ["r0", "r90", "r180", "r270"],
+      "coexistence": { "natural": true, "liquid": true }
+    }
+  },
+  {
+    "operation": "define",
     "id": "verdantor:water",
     "definition": { "kind": "liquid", "max_level": 8 }
   },

@@ -8,7 +8,7 @@ use content::{
 
 #[test]
 fn schema与清单产物共用明确版本且不保留旧格式() {
-    assert_eq!((SOURCE_FORMAT_VERSION, COMPILED_FORMAT_VERSION), (3, 3));
+    assert_eq!((SOURCE_FORMAT_VERSION, COMPILED_FORMAT_VERSION), (4, 4));
     let manifest = serde_json::to_value(manifest_schema()).unwrap();
     let definitions = serde_json::to_value(definitions_schema()).unwrap();
     let compiled = serde_json::to_value(compiled_schema()).unwrap();
@@ -31,7 +31,7 @@ fn schema与清单产物共用明确版本且不保留旧格式() {
     assert_eq!(compiled["additionalProperties"], false);
     assert_eq!(definitions["type"], "array");
     let current = PackSource::parse(
-        r#"{"format_version":3,"id":"base","dependencies":[]}"#,
+        r#"{"format_version":4,"id":"base","dependencies":[]}"#,
         r#"[{"operation":"define","id":"base:rock","definition":{"kind":"natural"}}]"#,
     )
     .unwrap();
@@ -43,7 +43,7 @@ fn schema与清单产物共用明确版本且不保留旧格式() {
         serde_json::from_slice::<serde_json::Value>(&artifact).unwrap()["format_version"],
         COMPILED_FORMAT_VERSION
     );
-    for version in [1, 2] {
+    for version in [1, 2, 3] {
         let manifest = format!(r#"{{"format_version":{version},"id":"base","dependencies":[]}}"#);
         let old = PackSource::parse(&manifest, "[]").unwrap();
         assert!(matches!(
@@ -60,7 +60,7 @@ fn schema与清单产物共用明确版本且不保留旧格式() {
 
 #[test]
 fn cube源必须显式给出六面与非零有理周期且不接受假状态属性() {
-    let manifest = r#"{"format_version":3,"id":"base","dependencies":[]}"#;
+    let manifest = r#"{"format_version":4,"id":"base","dependencies":[]}"#;
     let body = serde_json::json!({
         "kind": "cube",
         "faces": ["base:west", "base:east", "base:bottom", "base:top", "base:north", "base:south"],
@@ -103,34 +103,86 @@ fn cube源必须显式给出六面与非零有理周期且不接受假状态属�
 }
 
 #[test]
-fn 格式3的schema指纹固定且演进需要同步审视版本() {
+fn shape和template的schema表达有界坐标非空盒及有限唯一朝向集合() {
+    for schema in [definitions_schema(), compiled_schema()] {
+        let schema = serde_json::to_value(schema).unwrap();
+        let coordinate = &schema["$defs"]["LocalCoordinate"];
+        assert_eq!(coordinate["type"], "number");
+        assert_eq!(coordinate["minimum"], 0.0);
+        assert_eq!(coordinate["maximum"], 1.0);
+        for field in ["min", "max"] {
+            let vector = &schema["$defs"]["ShapeBox"]["properties"][field];
+            assert_eq!(vector["minItems"], 3);
+            assert_eq!(vector["maxItems"], 3);
+            assert_eq!(vector["items"]["$ref"], "#/$defs/LocalCoordinate");
+        }
+        let definitions = if schema["type"] == "array" {
+            &schema["$defs"]["DefinitionBody"]
+        } else {
+            &schema["$defs"]["CanonicalDefinition"]
+        };
+        let variants = definitions["oneOf"].as_array().unwrap();
+        let shape = variants
+            .iter()
+            .find(|value| value["properties"]["kind"]["const"] == "shape")
+            .unwrap();
+        assert_eq!(shape["properties"]["boxes"]["minItems"], 1);
+        let template = variants
+            .iter()
+            .find(|value| value["properties"]["kind"]["const"] == "template")
+            .unwrap();
+        let rotations = &template["properties"]["rotations"];
+        assert_eq!(rotations["minItems"], 1);
+        assert_eq!(rotations["maxItems"], 4);
+        assert_eq!(rotations["uniqueItems"], true);
+        let turns = schema["$defs"]["QuarterTurn"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value["const"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            turns,
+            serde_json::json!(["r0", "r90", "r180", "r270"])
+                .as_array()
+                .unwrap()
+                .as_slice()
+        );
+    }
+}
+
+#[test]
+fn 格式4的schema指纹固定且演进需要同步审视版本() {
     // 黄金值取自实际派生声明。外部字段或解释变化必须同时审视格式版本与这些证据。
+    let mut mismatches = Vec::new();
     for (name, version, schema, expected) in [
         (
             "manifest",
             SOURCE_FORMAT_VERSION,
             manifest_schema(),
-            "3c89b8624c54e606bdcc05118b5ccdc9cf3dddbf7dc868355600f8e5b424b93e",
+            "01c8aa7852c3625b75602dccb5125136a41b714740478843a344ac8718f86a84",
         ),
         (
             "definitions",
             SOURCE_FORMAT_VERSION,
             definitions_schema(),
-            "07f4ec3baf24fca7f1efd656f3a68054c520a537abcebb26878fec60c8752542",
+            "6c80c63ad4326fc32f83c73f03cbe6a1a7bec6f09e41fb4007834e4d38ab6b0d",
         ),
         (
             "compiled",
             COMPILED_FORMAT_VERSION,
             compiled_schema(),
-            "4f99b105da75460b3b151878b035a3ae857867af7209dc9bc96d018be4e17f33",
+            "4b11f60a7ae2f3a5af412019672b75ddd2e861a270eb36a35fb9bbef227ea4f9",
         ),
     ] {
-        assert_eq!(version, 3, "{name} 的黄金证据属于格式 3");
+        assert_eq!(version, 4, "{name} 的黄金证据属于格式 4");
         let fingerprint = blake3::hash(&serde_json::to_vec(&schema).unwrap()).to_hex();
-        assert_eq!(
-            fingerprint.as_str(),
-            expected,
-            "{name} Schema 已变化，需要审视版本与规范样例"
-        );
+        if fingerprint.as_str() != expected {
+            mismatches.push((name, fingerprint.to_string(), expected));
+        }
     }
+    assert!(
+        mismatches.is_empty(),
+        "Schema 已变化，需要审视版本与规范样例：{mismatches:#?}"
+    );
 }

@@ -3,10 +3,13 @@ use std::{fmt, num::NonZeroU8};
 use schemars::{JsonSchema, Schema, schema_for};
 use serde::{Deserialize, Serialize};
 
-use crate::{NaturalAppearanceSource, ResourcePath, TexturePeriod, TransitionMode};
+use crate::{
+    Coexistence, NaturalAppearanceSource, QuarterTurn, ResourcePath, ShapeBox, TexturePeriod,
+    TransitionMode,
+};
 
 /// 内容源文件当前解释版本，旧格式明确拒绝。
-pub const SOURCE_FORMAT_VERSION: u32 = 3;
+pub const SOURCE_FORMAT_VERSION: u32 = 4;
 
 /// 内容包清单，包身份与目录位置无关。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -66,6 +69,26 @@ pub enum DefinitionBody {
         faces: [String; 6],
         /// 六面共用的世界格纹理周期。
         period: TexturePeriod,
+    },
+    /// 通过盒组件并集描述单格实体，不占用任何世界列状态编号。
+    Shape {
+        /// 非空的局部正体积盒组件，允许重叠或相接。
+        #[schemars(length(min = 1))]
+        boxes: Vec<ShapeBox>,
+    },
+    /// 使用显式形状、六面表面与朝向列表的方块类型。
+    Template {
+        /// Shape 定义的稳定身份。
+        shape: String,
+        /// -X、+X、-Y、+Y、-Z、+Z 朝向的表面稳定身份，随几何一起旋转。
+        faces: [String; 6],
+        /// 六面共用的世界格纹理周期。
+        period: TexturePeriod,
+        /// 非空且不重复的朝向集合，编译时按固定朝向顺序编号。
+        #[schemars(length(min = 1, max = 4), extend("uniqueItems" = true))]
+        rotations: Vec<QuarterTurn>,
+        /// 与同格自然材料和液体的独立共存声明。
+        coexistence: Coexistence,
     },
     /// 自动展开水源、流动与有限液体状态。
     Liquid {

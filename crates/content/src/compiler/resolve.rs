@@ -97,8 +97,28 @@ fn index_packs(
     limits: ContentLimits,
 ) -> Result<IndexedPacks<'_>, CompileError> {
     let mut operations = 0_usize;
+    let mut shapes = 0_usize;
+    let mut boxes = 0_usize;
     let mut packs = BTreeMap::new();
     for source in sources {
+        for change in &source.definitions {
+            let body = match change {
+                DefinitionChange::Define { definition, .. }
+                | DefinitionChange::Replace { definition, .. } => definition,
+            };
+            match body {
+                DefinitionBody::Shape { boxes: components } => {
+                    shapes = super::shape::checked_add(shapes, 1)?;
+                    boxes = super::shape::checked_add(boxes, components.len())?;
+                    check_usize("形状数量", shapes, limits.max_shapes)?;
+                    check_usize("形状盒总数", boxes, limits.max_shape_boxes)?;
+                }
+                DefinitionBody::Template { rotations, .. } => {
+                    check_usize("Template 朝向数量", rotations.len(), 4)?;
+                }
+                _ => {}
+            }
+        }
         operations = operations
             .checked_add(source.definitions.len())
             .ok_or(CompileError::InvalidArtifact("源操作数量溢出"))?;

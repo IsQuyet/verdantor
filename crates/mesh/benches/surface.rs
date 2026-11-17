@@ -67,7 +67,7 @@ fn raw_neighborhood(fixture: Fixture) -> RawNeighborhood {
 }
 fn sources(fixture: Fixture) -> (ChunkKey, impl FnMut(ChunkKey) -> Lookup<ChunkSnapshot>) {
     let source = PackSource::parse(
-        r#"{"format_version":3,"id":"bench","dependencies":[]}"#,
+        r#"{"format_version":4,"id":"bench","dependencies":[]}"#,
         r#"[{"operation":"define","id":"bench:rock","definition":{"kind":"natural"}}]"#,
     )
     .unwrap();

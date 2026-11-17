@@ -31,7 +31,7 @@ fn root() -> ChunkKey {
 
 fn content() -> Arc<CompiledContent> {
     let pack = PackSource::parse(
-        r#"{"format_version":3,"id":"test","dependencies":[]}"#,
+        r#"{"format_version":4,"id":"test","dependencies":[]}"#,
         r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}},{"operation":"define","id":"test:sand","definition":{"kind":"natural"}}]"#,
     )
     .unwrap();

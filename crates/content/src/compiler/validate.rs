@@ -5,6 +5,7 @@ use crate::{ContentLimits, StableName, limits::TextureBudget, resource::validate
 use super::{
     CompileError,
     model::{CanonicalDefinition, CompiledTextureArray},
+    shape::validate_boxes,
 };
 
 pub(super) fn validate_definitions(
@@ -34,6 +35,25 @@ pub(super) fn validate_definitions(
             CanonicalDefinition::Cube { faces, .. } => {
                 for face in faces {
                     require(definitions, name, "faces", face, "surface")?;
+                }
+            }
+            CanonicalDefinition::Shape { boxes } => validate_boxes(name, boxes)?,
+            CanonicalDefinition::Template {
+                shape,
+                faces,
+                rotations,
+                ..
+            } => {
+                require(definitions, name, "shape", shape, "shape")?;
+                for face in faces {
+                    require(definitions, name, "faces", face, "surface")?;
+                }
+                if rotations.is_empty() || rotations.windows(2).any(|pair| pair[0] >= pair[1]) {
+                    return Err(CompileError::InvalidParameter {
+                        content: name.clone(),
+                        field: "rotations",
+                        reason: "朝向集合必须非空且按固定顺序唯一排列",
+                    });
                 }
             }
             CanonicalDefinition::Surface { albedo, .. } => {

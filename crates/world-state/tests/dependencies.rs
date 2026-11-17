@@ -145,7 +145,7 @@ fn 返回基线后的持久变化不冒充列变化且标记归零可正常复�
 fn 运行内容生成或区域不符不能复用来源且失败登记不改变清单() {
     let baseline = snapshot(0, [0; 3], 0);
     let other_content = PackSource::parse(
-        r#"{"format_version":3,"id":"other","dependencies":[]}"#,
+        r#"{"format_version":4,"id":"other","dependencies":[]}"#,
         r#"[{"operation":"define","id":"other:rock","definition":{"kind":"natural"}}]"#,
     )
     .unwrap();

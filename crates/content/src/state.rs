@@ -1,8 +1,22 @@
 use std::{fmt, num::NonZeroU8};
 
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use voxel::{BlockId, LiquidId, NaturalId};
 
-use crate::StableName;
+use crate::{QuarterTurn, StableName};
+
+/// 可持久解释的方块状态，运行时 `BlockId` 只在关联内容快照内有效。
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct BlockState {
+    /// 方块类型的稳定身份。
+    pub kind: StableName,
+    /// 该类型明确声明的绕 Y 朝向，Cube 只有 R0。
+    pub rotation: QuarterTurn,
+}
 
 /// 液体类型展开后的形态与等级，等级不能为零。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -35,9 +49,9 @@ pub enum ContentRuleError {
     UnknownLiquid(LiquidId),
     /// 自然材料与液体不允许同格。
     NaturalWithLiquid,
-    /// 完整独占一格的方块与非空自然材料不允许同格。
+    /// 方块声明禁止与内部自然材料同格。
     BlockWithNatural,
-    /// 完整独占一格的方块与液体不允许同格。
+    /// 方块声明禁止与液体同格。
     BlockWithLiquid,
 }
 impl fmt::Display for ContentRuleError {
@@ -47,8 +61,8 @@ impl fmt::Display for ContentRuleError {
             Self::UnknownBlock(id) => write!(formatter, "未知方块状态编号 {}", id.0),
             Self::UnknownLiquid(id) => write!(formatter, "未知液体状态编号 {}", id.0),
             Self::NaturalWithLiquid => formatter.write_str("自然材料与液体不能同格"),
-            Self::BlockWithNatural => formatter.write_str("完整独占一格的方块与自然材料不能同格"),
-            Self::BlockWithLiquid => formatter.write_str("完整独占一格的方块与液体不能同格"),
+            Self::BlockWithNatural => formatter.write_str("方块的声明不允许与自然材料同格"),
+            Self::BlockWithLiquid => formatter.write_str("方块的声明不允许与液体同格"),
         }
     }
 }

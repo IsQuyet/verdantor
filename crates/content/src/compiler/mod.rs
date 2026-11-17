@@ -7,6 +7,7 @@ mod content;
 mod error;
 mod model;
 mod resolve;
+mod shape;
 mod validate;
 
 pub use artifact::compiled_schema;
@@ -17,6 +18,7 @@ pub use chunk::ContentChunk;
 pub use content::CompiledContent;
 pub use error::CompileError;
 pub use model::{
-    COMPILED_FORMAT_VERSION, CompiledCube, CompiledSurface, CompiledTexture, CompiledTextureArray,
-    CompiledTextureLayer, ContentId, NaturalAppearance, SurfaceId, TextureArrayId, TextureId,
+    COMPILED_FORMAT_VERSION, CompiledBlock, CompiledCube, CompiledShape, CompiledSurface,
+    CompiledTemplate, CompiledTexture, CompiledTextureArray, CompiledTextureLayer, ContentId,
+    NaturalAppearance, ShapeId, SurfaceId, TextureArrayId, TextureId,
 };

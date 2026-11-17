@@ -3,17 +3,19 @@ use std::{collections::BTreeMap, num::NonZeroU8};
 use voxel::{BlockId, LiquidId, NaturalId, SampleRules, VoxelSample};
 
 use crate::{
-    ContentLimits, ContentRuleError, LiquidForm, LiquidState, StableName, TransitionMode,
-    limits::check_usize,
+    BlockState, ContentLimits, ContentRuleError, LiquidForm, LiquidState, QuarterTurn, ShapeBox,
+    StableName, TransitionMode, limits::check_usize,
 };
 
 use super::{
     CompileError,
     artifact::content_id,
     model::{
-        CanonicalDefinition, CompiledBlock, CompiledCube, CompiledSurface, CompiledTexture,
-        CompiledTextureArray, ContentId, NaturalAppearance, SurfaceId, TextureArrayId, TextureId,
+        CanonicalDefinition, CompiledBlock, CompiledCube, CompiledShape, CompiledSurface,
+        CompiledTemplate, CompiledTexture, CompiledTextureArray, ContentId, NaturalAppearance,
+        ShapeId, SurfaceId, TextureArrayId, TextureId,
     },
+    shape::{ShapeCompiler, canonicalize_shapes},
     validate::{validate_arrays, validate_definitions},
 };
 
@@ -27,8 +29,9 @@ pub struct CompiledContent {
     natural_ids: BTreeMap<StableName, NaturalId>,
     natural_names: Vec<StableName>,
     appearances: Vec<Option<NaturalAppearance>>,
-    block_ids: BTreeMap<StableName, BlockId>,
-    blocks: Vec<(StableName, CompiledBlock)>,
+    block_ids: BTreeMap<BlockState, BlockId>,
+    blocks: Vec<(BlockState, CompiledBlock)>,
+    shapes: Vec<CompiledShape>,
     liquid_ids: BTreeMap<LiquidState, LiquidId>,
     liquid_states: Vec<LiquidState>,
     surface_ids: BTreeMap<StableName, SurfaceId>,
@@ -39,12 +42,13 @@ pub struct CompiledContent {
 }
 impl CompiledContent {
     pub(super) fn from_parts(
-        definitions: BTreeMap<StableName, CanonicalDefinition>,
+        mut definitions: BTreeMap<StableName, CanonicalDefinition>,
         arrays: Vec<CompiledTextureArray>,
         limits: ContentLimits,
     ) -> Result<Self, CompileError> {
         check_usize("有效定义数量", definitions.len(), limits.max_definitions)?;
         validate_definitions(&definitions)?;
+        canonicalize_shapes(&mut definitions, limits)?;
         validate_arrays(&definitions, &arrays, limits)?;
         let mut content = Self {
             id: content_id(&definitions, &arrays)?,
@@ -56,6 +60,7 @@ impl CompiledContent {
             appearances: Vec::new(),
             block_ids: BTreeMap::new(),
             blocks: Vec::new(),
+            shapes: Vec::new(),
             liquid_ids: BTreeMap::new(),
             liquid_states: Vec::new(),
             surface_ids: BTreeMap::new(),
@@ -81,7 +86,26 @@ impl CompiledContent {
                 CanonicalDefinition::Cube { .. } => {
                     let id = u16::try_from(self.block_ids.len() + 1)
                         .map_err(|_| CompileError::TooManyStates("方块"))?;
-                    self.block_ids.insert(name.clone(), BlockId(id));
+                    self.block_ids.insert(
+                        BlockState {
+                            kind: name.clone(),
+                            rotation: QuarterTurn::R0,
+                        },
+                        BlockId(id),
+                    );
+                }
+                CanonicalDefinition::Template { rotations, .. } => {
+                    for &rotation in rotations {
+                        let id = u16::try_from(self.block_ids.len() + 1)
+                            .map_err(|_| CompileError::TooManyStates("方块"))?;
+                        self.block_ids.insert(
+                            BlockState {
+                                kind: name.clone(),
+                                rotation,
+                            },
+                            BlockId(id),
+                        );
+                    }
                 }
                 CanonicalDefinition::Liquid { max_level } => {
                     let forms = std::iter::once(LiquidForm::Source)
@@ -116,7 +140,7 @@ impl CompiledContent {
                         .map_err(|_| CompileError::TooManyStates("纹理"))?;
                     self.texture_ids.insert(name.clone(), TextureId(index));
                 }
-                CanonicalDefinition::Transition { .. } => {}
+                CanonicalDefinition::Shape { .. } | CanonicalDefinition::Transition { .. } => {}
             }
         }
         Ok(())
@@ -139,7 +163,7 @@ impl CompiledContent {
             .keys()
             .map(|name| get(&locations, name))
             .collect::<Result<_, _>>()?;
-        for (name, definition) in &self.definitions {
+        for definition in self.definitions.values() {
             match definition {
                 CanonicalDefinition::Surface { albedo, parameters } => {
                     self.surfaces.push(CompiledSurface {
@@ -162,20 +186,6 @@ impl CompiledContent {
                         .transpose()?;
                     self.appearances.push(appearance);
                 }
-                CanonicalDefinition::Cube { faces, period } => {
-                    let cube = CompiledCube {
-                        faces: [
-                            get(&self.surface_ids, &faces[0])?,
-                            get(&self.surface_ids, &faces[1])?,
-                            get(&self.surface_ids, &faces[2])?,
-                            get(&self.surface_ids, &faces[3])?,
-                            get(&self.surface_ids, &faces[4])?,
-                            get(&self.surface_ids, &faces[5])?,
-                        ],
-                        period: *period,
-                    };
-                    self.blocks.push((name.clone(), CompiledBlock::Cube(cube)));
-                }
                 CanonicalDefinition::Transition { materials, mode } => {
                     let pair = (
                         get(&self.natural_ids, &materials[0])?,
@@ -186,6 +196,68 @@ impl CompiledContent {
                 _ => {}
             }
         }
+        self.bind_blocks()
+    }
+
+    fn bind_blocks(&mut self) -> Result<(), CompileError> {
+        let mut shapes = ShapeCompiler::new(self.limits);
+        for (name, definition) in &self.definitions {
+            match definition {
+                CanonicalDefinition::Cube { faces, period } => {
+                    let shape = shapes.intern(
+                        name,
+                        &[ShapeBox {
+                            min: [0.0; 3],
+                            max: [1.0; 3],
+                        }],
+                        QuarterTurn::R0,
+                    )?;
+                    let cube = CompiledCube {
+                        shape,
+                        faces: bind_faces(&self.surface_ids, faces)?,
+                        period: *period,
+                    };
+                    self.blocks.push((
+                        BlockState {
+                            kind: name.clone(),
+                            rotation: QuarterTurn::R0,
+                        },
+                        CompiledBlock::Cube(cube),
+                    ));
+                }
+                CanonicalDefinition::Template {
+                    shape,
+                    faces,
+                    period,
+                    rotations,
+                    coexistence,
+                } => {
+                    let Some(CanonicalDefinition::Shape { boxes }) = self.definitions.get(shape)
+                    else {
+                        return Err(CompileError::InvalidArtifact("已验证的 Shape 引用无法找到"));
+                    };
+                    let surfaces = bind_faces(&self.surface_ids, faces)?;
+                    for &rotation in rotations {
+                        let template = CompiledTemplate {
+                            shape: shapes.intern(name, boxes, rotation)?,
+                            faces: rotation.face_sources().map(|index| surfaces[index]),
+                            period: *period,
+                            coexistence: *coexistence,
+                            rotation,
+                        };
+                        self.blocks.push((
+                            BlockState {
+                                kind: name.clone(),
+                                rotation,
+                            },
+                            CompiledBlock::Template(template),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.shapes = shapes.finish();
         Ok(())
     }
 
@@ -223,20 +295,36 @@ impl CompiledContent {
             .and_then(Option::as_ref)
     }
 
-    /// 按稳定名查询唯一的无属性方块状态，类别不符或不存在时为空。
+    /// 按稳定名查询 rotation0，Template 未声明 R0 时为空。
     ///
     /// 方块状态拥有独立于自然材料与液体的编号空间，0 保留为空。
     #[must_use]
     pub fn block_id(&self, name: &str) -> Option<BlockId> {
-        self.block_ids.get(name).copied()
+        let kind = StableName::new(name).ok()?;
+        self.block_state_id(&BlockState {
+            kind,
+            rotation: QuarterTurn::R0,
+        })
     }
 
-    /// 按方块状态编号取得稳定名，0 与未知编号为空。
+    /// 按完整稳定状态查询编号，不将未声明朝向回退到 R0。
     #[must_use]
-    pub fn block_name(&self, id: BlockId) -> Option<&StableName> {
+    pub fn block_state_id(&self, state: &BlockState) -> Option<BlockId> {
+        self.block_ids.get(state).copied()
+    }
+
+    /// 按方块状态编号取得可持久解释状态，0 与未知编号为空。
+    #[must_use]
+    pub fn block_state(&self, id: BlockId) -> Option<&BlockState> {
         self.blocks
             .get(usize::from(id.0).checked_sub(1)?)
-            .map(|(name, _)| name)
+            .map(|(state, _)| state)
+    }
+
+    /// 按方块状态编号取得类型稳定名，0 与未知编号为空。
+    #[must_use]
+    pub fn block_name(&self, id: BlockId) -> Option<&StableName> {
+        self.block_state(id).map(|state| &state.kind)
     }
 
     /// 读取完整独占一格的 Cube，空编号、未知编号或其他几何种类为空。
@@ -244,19 +332,38 @@ impl CompiledContent {
     pub fn cube(&self, id: BlockId) -> Option<&CompiledCube> {
         match self.block(id)? {
             CompiledBlock::Cube(cube) => Some(cube),
+            CompiledBlock::Template(_) => None,
         }
     }
 
     /// 遍历全部实际方块状态，顺序与稳定身份一致。
     #[must_use]
     pub fn blocks(&self) -> impl ExactSizeIterator<Item = (BlockId, &StableName)> {
-        self.block_ids.iter().map(|(name, &id)| (id, name))
+        self.block_ids.iter().map(|(state, &id)| (id, &state.kind))
     }
 
-    fn block(&self, id: BlockId) -> Option<&CompiledBlock> {
+    /// 读取已编译的具体方块状态，0 与未知编号为空。
+    #[must_use]
+    pub fn block(&self, id: BlockId) -> Option<&CompiledBlock> {
         self.blocks
             .get(usize::from(id.0).checked_sub(1)?)
             .map(|(_, block)| block)
+    }
+
+    /// 读取当前快照中的可信几何，编号必须来自同一快照。
+    #[must_use]
+    pub fn shape(&self, id: ShapeId) -> Option<&CompiledShape> {
+        self.shapes.get(id.index())
+    }
+
+    /// 统一读取 Cube 或 Template 的实际旋转后实体几何。
+    #[must_use]
+    pub fn block_shape(&self, id: BlockId) -> Option<&CompiledShape> {
+        let shape = match self.block(id)? {
+            CompiledBlock::Cube(value) => value.shape(),
+            CompiledBlock::Template(value) => value.shape(),
+        };
+        self.shape(shape)
     }
 
     /// 按稳定液体状态查询编号。
@@ -336,6 +443,20 @@ impl CompiledContent {
     }
 }
 
+fn bind_faces(
+    table: &BTreeMap<StableName, SurfaceId>,
+    faces: &[StableName; 6],
+) -> Result<[SurfaceId; 6], CompileError> {
+    Ok([
+        get(table, &faces[0])?,
+        get(table, &faces[1])?,
+        get(table, &faces[2])?,
+        get(table, &faces[3])?,
+        get(table, &faces[4])?,
+        get(table, &faces[5])?,
+    ])
+}
+
 fn get<T: Copy>(table: &BTreeMap<StableName, T>, name: &StableName) -> Result<T, CompileError> {
     table
         .get(name)
@@ -360,11 +481,18 @@ impl SampleRules for CompiledContent {
         if sample.liquid.0 != 0 && self.liquid_state(sample.liquid).is_none() {
             return Err(ContentRuleError::UnknownLiquid(sample.liquid));
         }
-        if let Some(CompiledBlock::Cube(_)) = self.block(sample.block) {
-            if sample.natural.is_inside() {
+        if let Some(block) = self.block(sample.block) {
+            let coexistence = match block {
+                CompiledBlock::Cube(_) => crate::Coexistence {
+                    natural: false,
+                    liquid: false,
+                },
+                CompiledBlock::Template(value) => value.coexistence(),
+            };
+            if sample.natural.is_inside() && !coexistence.natural {
                 return Err(ContentRuleError::BlockWithNatural);
             }
-            if sample.liquid.0 != 0 {
+            if sample.liquid.0 != 0 && !coexistence.liquid {
                 return Err(ContentRuleError::BlockWithLiquid);
             }
         }

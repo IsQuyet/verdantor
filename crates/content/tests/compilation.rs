@@ -259,7 +259,7 @@ fn 新内容表不重新解释旧快照且共存检查不允许自然材料含�
 
 #[test]
 fn 源解析与_schema_来自同一声明且未知能力不被忽略() {
-    let manifest = r#"{"format_version":3,"id":"base","dependencies":[]}"#;
+    let manifest = r#"{"format_version":4,"id":"base","dependencies":[]}"#;
     let definitions = r#"[{"operation":"define","id":"base:water","definition":{"kind":"liquid","max_level":8}}]"#;
     assert!(PackSource::parse(manifest, definitions).is_ok());
     for invalid in [

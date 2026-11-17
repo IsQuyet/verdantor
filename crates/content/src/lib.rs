@@ -5,7 +5,7 @@
 //! ```
 //! use content::{PackSource, compile};
 //! let source = PackSource::parse(
-//!     r#"{"format_version":3,"id":"base","dependencies":[]}"#,
+//!     r#"{"format_version":4,"id":"base","dependencies":[]}"#,
 //!     r#"[{"operation":"define","id":"base:rock","definition":{"kind":"natural"}}]"#,
 //! )?;
 //! let content = compile(&[source])?;
@@ -18,21 +18,24 @@ mod compiler;
 mod identity;
 mod limits;
 mod resource;
+mod shape;
 mod source;
 mod state;
 
 pub use appearance::{NaturalAppearanceSource, SurfaceParameters, TexturePeriod, TransitionMode};
 pub use compiler::{
-    COMPILED_FORMAT_VERSION, CompileError, CompiledContent, CompiledCube, CompiledSurface,
-    CompiledTexture, CompiledTextureArray, CompiledTextureLayer, ContentChunk, ContentId,
-    NaturalAppearance, SurfaceId, TextureArrayId, TextureId, compile, compile_with_limits,
-    compile_with_resources, compile_with_resources_and_limits, compiled_schema,
+    COMPILED_FORMAT_VERSION, CompileError, CompiledBlock, CompiledContent, CompiledCube,
+    CompiledShape, CompiledSurface, CompiledTemplate, CompiledTexture, CompiledTextureArray,
+    CompiledTextureLayer, ContentChunk, ContentId, NaturalAppearance, ShapeId, SurfaceId,
+    TextureArrayId, TextureId, compile, compile_with_limits, compile_with_resources,
+    compile_with_resources_and_limits, compiled_schema,
 };
 pub use identity::{NameError, PackId, StableName};
 pub use limits::ContentLimits;
 pub use resource::{ResourcePath, ResourcePathError, TextureError, TexturePixels};
+pub use shape::{Coexistence, QuarterTurn, ShapeBox, ShapePatch};
 pub use source::{
     DefinitionBody, DefinitionChange, Manifest, PackSource, ParseError, SOURCE_FORMAT_VERSION,
     TextureSource, definitions_schema, manifest_schema,
 };
-pub use state::{ContentRuleError, LiquidForm, LiquidState};
+pub use state::{BlockState, ContentRuleError, LiquidForm, LiquidState};

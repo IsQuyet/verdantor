@@ -10,7 +10,10 @@ use serde::{
     de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
 
-use crate::{ContentLimits, StableName, limits::check_usize, source::with_format_version};
+use crate::{
+    ContentLimits, QuarterTurn, ShapeBox, StableName, limits::check_usize,
+    source::with_format_version,
+};
 
 use super::{
     CompileError, CompiledContent,
@@ -55,6 +58,8 @@ struct BudgetExceeded {
 struct ArtifactBudget {
     limits: ContentLimits,
     definitions: usize,
+    shapes: usize,
+    boxes: usize,
     arrays: usize,
     layers: usize,
     rgba_bytes: usize,
@@ -67,6 +72,8 @@ impl ArtifactBudget {
         Self {
             limits,
             definitions: 0,
+            shapes: 0,
+            boxes: 0,
             arrays: 0,
             layers: 0,
             rgba_bytes: 0,
@@ -98,6 +105,16 @@ impl ArtifactBudget {
                 self.limits.max_definitions,
                 "有效定义数量",
             ),
+            BudgetCounter::Shapes => (
+                self.shapes.saturating_add(1),
+                self.limits.max_shapes,
+                "形状数量",
+            ),
+            BudgetCounter::Boxes => (
+                self.boxes.saturating_add(1),
+                self.limits.max_shape_boxes,
+                "形状盒总数",
+            ),
             BudgetCounter::Arrays => (
                 self.arrays.saturating_add(1),
                 self.limits.max_textures,
@@ -118,6 +135,8 @@ impl ArtifactBudget {
         }
         match counter {
             BudgetCounter::Definitions => self.definitions = actual,
+            BudgetCounter::Shapes => self.shapes = actual,
+            BudgetCounter::Boxes => self.boxes = actual,
             BudgetCounter::Arrays => self.arrays = actual,
             BudgetCounter::Layers => self.layers = actual,
         }
@@ -177,6 +196,8 @@ impl ArtifactBudget {
 #[derive(Clone, Copy)]
 enum BudgetCounter {
     Definitions,
+    Shapes,
+    Boxes,
     Arrays,
     Layers,
 }
@@ -204,6 +225,10 @@ fn check_artifact_budget(bytes: &[u8], limits: ContentLimits) -> Result<(), Comp
 
 enum ArtifactField {
     Definitions,
+    Definition,
+    Kind,
+    Boxes,
+    Rotations,
     TextureArrays,
     Layers,
     Mips,
@@ -231,6 +256,10 @@ impl Visitor<'_> for ArtifactFieldVisitor {
     fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
         let field = match value {
             "definitions" => ArtifactField::Definitions,
+            "definition" => ArtifactField::Definition,
+            "kind" => ArtifactField::Kind,
+            "boxes" => ArtifactField::Boxes,
+            "rotations" => ArtifactField::Rotations,
             "texture_arrays" => ArtifactField::TextureArrays,
             "layers" => ArtifactField::Layers,
             "mips" => ArtifactField::Mips,
@@ -294,8 +323,147 @@ impl<'de> Visitor<'de> for DefinitionListVisitor<'_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<(), A::Error> {
-        while sequence.next_element::<IgnoredAny>()?.is_some() {
-            self.0.count(BudgetCounter::Definitions)?;
+        while sequence
+            .next_element_seed(DefinitionSeed(self.0))?
+            .is_some()
+        {}
+        Ok(())
+    }
+}
+
+// 在 CanonicalDefinition 的 Vec 分配前逐项计数。字段顺序不影响几何或 RGBA 预算。
+struct DefinitionSeed<'a>(&'a mut ArtifactBudget);
+impl<'de> DeserializeSeed<'de> for DefinitionSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        self.0.count(BudgetCounter::Definitions)?;
+        deserializer.deserialize_map(DefinitionVisitor(self.0))
+    }
+}
+
+struct DefinitionVisitor<'a>(&'a mut ArtifactBudget);
+impl<'de> Visitor<'de> for DefinitionVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("compiled definition record")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(ArtifactFieldKey(field)) = map.next_key()? {
+            if matches!(field, ArtifactField::Definition) {
+                map.next_value_seed(DefinitionBodySeed(self.0))?;
+            } else {
+                let _: IgnoredAny = map.next_value()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct DefinitionBodySeed<'a>(&'a mut ArtifactBudget);
+impl<'de> DeserializeSeed<'de> for DefinitionBodySeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(DefinitionBodyVisitor(self.0))
+    }
+}
+
+struct DefinitionBodyVisitor<'a>(&'a mut ArtifactBudget);
+impl<'de> Visitor<'de> for DefinitionBodyVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("compiled definition body")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(ArtifactFieldKey(field)) = map.next_key()? {
+            match field {
+                ArtifactField::Kind => {
+                    let kind: String = map.next_value()?;
+                    if kind == "shape" {
+                        self.0.count(BudgetCounter::Shapes)?;
+                    }
+                }
+                ArtifactField::Boxes => map.next_value_seed(GeometryListSeed {
+                    budget: self.0,
+                    rotations: false,
+                })?,
+                ArtifactField::Rotations => map.next_value_seed(GeometryListSeed {
+                    budget: self.0,
+                    rotations: true,
+                })?,
+                _ => {
+                    let _: IgnoredAny = map.next_value()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct GeometryListSeed<'a> {
+    budget: &'a mut ArtifactBudget,
+    rotations: bool,
+}
+impl<'de> DeserializeSeed<'de> for GeometryListSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(GeometryListVisitor(self))
+    }
+}
+
+struct GeometryListVisitor<'a>(GeometryListSeed<'a>);
+impl<'de> Visitor<'de> for GeometryListVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("bounded shape boxes or rotations")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<(), A::Error> {
+        let mut rotations = 0_usize;
+        while sequence
+            .next_element_seed(GeometryItemSeed {
+                budget: self.0.budget,
+                rotation_count: if self.0.rotations {
+                    Some(&mut rotations)
+                } else {
+                    None
+                },
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+}
+
+struct GeometryItemSeed<'a> {
+    budget: &'a mut ArtifactBudget,
+    rotation_count: Option<&'a mut usize>,
+}
+impl<'de> DeserializeSeed<'de> for GeometryItemSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        if let Some(count) = self.rotation_count {
+            *count = count.saturating_add(1);
+            if *count > 4 {
+                return self.budget.exceed(
+                    "Template 朝向数量",
+                    u64::try_from(*count).unwrap_or(u64::MAX),
+                    4,
+                );
+            }
+            let _ = QuarterTurn::deserialize(deserializer)?;
+        } else {
+            self.budget.count(BudgetCounter::Boxes)?;
+            // 盒自身只含两个定长三元数组，预检不缓存任意长度的嵌套 JSON。
+            let _ = ShapeBox::deserialize(deserializer)?;
         }
         Ok(())
     }

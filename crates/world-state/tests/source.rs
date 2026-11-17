@@ -19,7 +19,7 @@ fn run(world: u128) -> WorldRun {
 }
 fn data() -> ContentChunk {
     let source = PackSource::parse(
-        r#"{"format_version":3,"id":"test","dependencies":[]}"#,
+        r#"{"format_version":4,"id":"test","dependencies":[]}"#,
         r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}}]"#,
     )
     .unwrap();

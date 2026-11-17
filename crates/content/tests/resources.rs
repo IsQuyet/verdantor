@@ -467,7 +467,7 @@ fn 完整mip覆盖奇数矩形尺寸且棋盘在线性颜色空间过滤() {
 
 #[test]
 fn 表面默认来自权威参数且可选顶底覆盖不改变自然状态编号() {
-    let source = PackSource::parse(r#"{"format_version":3,"id":"base","dependencies":[]}"#, r#"[
+    let source = PackSource::parse(r#"{"format_version":4,"id":"base","dependencies":[]}"#, r#"[
         {"operation":"define","id":"base:paint","definition":{"kind":"texture","source":{"kind":"solid","size":[1,1],"color":[1,2,3,255]}}},
         {"operation":"define","id":"base:surface","definition":{"kind":"surface","albedo":"base:paint"}},
         {"operation":"define","id":"base:top","definition":{"kind":"surface","albedo":"base:paint","tint":[0.5,0.25,1.0],"roughness":0.5,"metallic":0.25}},
@@ -680,7 +680,7 @@ fn 所有数值和纹理参数均拒绝非法原值而不clamp或缩放() {
             ..
         })
     ));
-    let manifest = r#"{"format_version":3,"id":"base","dependencies":[]}"#;
+    let manifest = r#"{"format_version":4,"id":"base","dependencies":[]}"#;
     for period in [r#"{"cells":0,"repeats":1}"#, r#"{"cells":1,"repeats":0}"#] {
         let definition = format!(
             r#"[{{"operation":"define","id":"base:rock","definition":{{"kind":"natural","appearance":{{"sides":"base:surface","period":{period},"projection_sharpness":1}}}}}}]"#

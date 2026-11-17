@@ -241,7 +241,7 @@ mod tests {
     #[test]
     fn 批量自然边带逐点等于统一取样且覆盖世界两端和混合轴端点() {
         let source = PackSource::parse(
-            r#"{"format_version":3,"id":"test","dependencies":[]}"#,
+            r#"{"format_version":4,"id":"test","dependencies":[]}"#,
             r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}}]"#,
         )
         .unwrap();

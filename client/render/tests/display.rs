@@ -284,7 +284,7 @@ fn view_with_keys(
     block_version: u64,
 ) -> Arc<ConfirmedView> {
     let pack = PackSource::parse(
-        r#"{"format_version":3,"id":"test","dependencies":[]}"#,
+        r#"{"format_version":4,"id":"test","dependencies":[]}"#,
         r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}}]"#,
     )
     .unwrap();
@@ -495,7 +495,7 @@ fn record(display: &NaturalDisplay, key: ChunkKey) -> &render::DisplayRecord {
 
 #[test]
 fn 输入整理缩小但自然版本未变时也能解除字节阻塞() {
-    let pack = PackSource::parse(r#"{"format_version":3,"id":"test","dependencies":[]}"#, r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}},{"operation":"define","id":"test:sand","definition":{"kind":"natural"}}]"#).unwrap();
+    let pack = PackSource::parse(r#"{"format_version":4,"id":"test","dependencies":[]}"#, r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}},{"operation":"define","id":"test:sand","definition":{"kind":"natural"}}]"#).unwrap();
     let content = Arc::new(compile(&[pack]).unwrap());
     let original = ChunkData::from_fn(|index| VoxelSample {
         natural: NaturalSample::saturated(NaturalId(u16::try_from(index.linear() % 3).unwrap())),

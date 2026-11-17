@@ -769,7 +769,7 @@ fn natural_definition(
 fn compile_content(definitions: &[serde_json::Value]) -> Arc<CompiledContent> {
     let definition_text = serde_json::to_string(definitions).unwrap();
     let source = PackSource::parse(
-        r#"{"format_version":3,"id":"test","dependencies":[]}"#,
+        r#"{"format_version":4,"id":"test","dependencies":[]}"#,
         &definition_text,
     )
     .unwrap();

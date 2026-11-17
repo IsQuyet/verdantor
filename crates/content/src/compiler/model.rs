@@ -3,10 +3,13 @@ use std::{fmt, num::NonZeroU8};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{StableName, SurfaceParameters, TexturePeriod, TexturePixels, TransitionMode};
+use crate::{
+    Coexistence, QuarterTurn, ShapeBox, ShapePatch, StableName, SurfaceParameters, TexturePeriod,
+    TexturePixels, TransitionMode,
+};
 
 /// 当前完整编译产物及其像素解释版本。
-pub const COMPILED_FORMAT_VERSION: u32 = 3;
+pub const COMPILED_FORMAT_VERSION: u32 = 4;
 
 /// 由规范有效定义、纹理数组和解释版本共同派生的 256 位内容身份。
 #[derive(
@@ -100,13 +103,51 @@ impl NaturalAppearance {
     }
 }
 
+/// 某份内容快照内按实际盒并集几何去重的位置，不包含表面、类型或共存规则。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ShapeId(pub(super) u32);
+impl ShapeId {
+    /// 当前快照可信形状表中的位置。
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// 同一实体的规范碰撞盒与外露表面，盒并集是唯一几何事实来源。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledShape {
+    pub(super) boxes: Vec<ShapeBox>,
+    pub(super) patches: Vec<ShapePatch>,
+}
+impl CompiledShape {
+    /// 组成同一碰撞、接触实体的无内部重叠规范盒，不能解释为独立实体。
+    #[must_use]
+    pub fn boxes(&self) -> &[ShapeBox] {
+        &self.boxes
+    }
+
+    /// 该实体全部外露矩形，可直接用于方向投影和部分面遮挡。
+    #[must_use]
+    pub fn surface_patches(&self) -> &[ShapePatch] {
+        &self.patches
+    }
+}
+
 /// 完整独占一格的方块外观，六个面均已解析为当前快照中的可信表面。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompiledCube {
+    pub(super) shape: ShapeId,
     pub(super) faces: [SurfaceId; 6],
     pub(super) period: TexturePeriod,
 }
 impl CompiledCube {
+    /// 与 Template 共用几何目录的完整单格形状。
+    #[must_use]
+    pub const fn shape(&self) -> ShapeId {
+        self.shape
+    }
+
     /// 按 -X、+X、-Y、+Y、-Z、+Z 顺序返回六面表面。
     #[must_use]
     pub const fn faces(&self) -> [SurfaceId; 6] {
@@ -120,10 +161,54 @@ impl CompiledCube {
     }
 }
 
-// 方块状态共用同一编号表，几何种类由状态本身区分，不与 NaturalId 混用。
-#[derive(Debug)]
-pub(super) enum CompiledBlock {
+/// 已旋转几何与逐面表面的一个 Template 状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompiledTemplate {
+    pub(super) shape: ShapeId,
+    pub(super) faces: [SurfaceId; 6],
+    pub(super) period: TexturePeriod,
+    pub(super) coexistence: Coexistence,
+    pub(super) rotation: QuarterTurn,
+}
+impl CompiledTemplate {
+    /// 应用本状态旋转后，按实际几何去重的形状。
+    #[must_use]
+    pub const fn shape(&self) -> ShapeId {
+        self.shape
+    }
+
+    /// 旋转后的世界六面表面，顺序为 -X、+X、-Y、+Y、-Z、+Z。
+    #[must_use]
+    pub const fn faces(&self) -> [SurfaceId; 6] {
+        self.faces
+    }
+
+    /// 六面共用的精确有理格周期。
+    #[must_use]
+    pub const fn period(&self) -> TexturePeriod {
+        self.period
+    }
+
+    /// 本类型与同格其他列的共存声明。
+    #[must_use]
+    pub const fn coexistence(&self) -> Coexistence {
+        self.coexistence
+    }
+
+    /// 此编译状态的稳定朝向。
+    #[must_use]
+    pub const fn rotation(&self) -> QuarterTurn {
+        self.rotation
+    }
+}
+
+/// 方块状态共用同一编号表，几何种类由状态区分，不与 `NaturalId` 混用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompiledBlock {
+    /// 完整独占一格的 Cube。
     Cube(CompiledCube),
+    /// 由显式盒并集和朝向编译的 Template。
+    Template(CompiledTemplate),
 }
 
 /// 已校验纹理引用与 PBR 参数的表面。
@@ -242,6 +327,18 @@ pub(super) enum CanonicalDefinition {
         faces: [StableName; 6],
         period: TexturePeriod,
     },
+    Shape {
+        #[schemars(length(min = 1))]
+        boxes: Vec<ShapeBox>,
+    },
+    Template {
+        shape: StableName,
+        faces: [StableName; 6],
+        period: TexturePeriod,
+        #[schemars(length(min = 1, max = 4), extend("uniqueItems" = true))]
+        rotations: Vec<QuarterTurn>,
+        coexistence: Coexistence,
+    },
     Liquid {
         max_level: NonZeroU8,
     },
@@ -260,6 +357,8 @@ impl CanonicalDefinition {
         match self {
             Self::Natural { .. } => "natural",
             Self::Cube { .. } => "cube",
+            Self::Shape { .. } => "shape",
+            Self::Template { .. } => "template",
             Self::Liquid { .. } => "liquid",
             Self::Texture {} => "texture",
             Self::Surface { .. } => "surface",
