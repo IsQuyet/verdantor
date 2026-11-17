@@ -79,6 +79,10 @@ impl DisplayRecord {
         &self.sources
     }
 
+    pub(crate) fn shared_sources(&self) -> Arc<SourceManifest> {
+        Arc::clone(&self.sources)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.mesh.is_empty() && self.blocks.quads().is_empty()
     }
@@ -334,9 +338,20 @@ impl NaturalDisplay {
         key: ChunkKey,
         sources: &SourceManifest,
     ) -> Option<ContextStatus> {
-        self.entries
-            .get(&key)
-            .map(|entry| sources.context_status(|key| entry.view.snapshot(key)))
+        self.entries.get(&key).map(|entry| {
+            // Fresh 已证明当前结果与整份不可变视图匹配。只复用同一来源对象的结论，
+            // 旧票号或视图变更后的结果仍走完整上下文检查。
+            if matches!(entry.work, WorkState::Fresh)
+                && entry
+                    .displayed
+                    .as_ref()
+                    .is_some_and(|record| std::ptr::eq(record.sources(), sources))
+            {
+                ContextStatus::Compatible
+            } else {
+                sources.context_status(|key| entry.view.snapshot(key))
+            }
+        })
     }
 
     pub(crate) fn priority(&self, key: ChunkKey) -> (u128, u32, [i64; 3]) {

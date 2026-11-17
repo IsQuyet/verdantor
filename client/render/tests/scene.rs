@@ -502,6 +502,99 @@ impl SceneFixture {
     }
 }
 
+// 来源暂时不完整时可以保留已经显示的旧资产，但不能继续安装先前准备的结果。
+#[test]
+fn missing_inputs_drop_pending_assets_until_the_view_is_complete() {
+    for mode in MODES {
+        let fixture = Fixture::new();
+        let full = fixture.view(8, 1, 1);
+        let roots = [key(0), key(1)];
+        let mut display = fixture.display_mode(&full, &roots, mode);
+        let mut scene = SceneFixture::new(&display, 2);
+        let required = upload_bytes(&display, key(0));
+        let first = scene
+            .advance(
+                &display,
+                Frame::from(key(0)),
+                SceneBudget {
+                    updates: 2,
+                    upload_bytes: required,
+                    removals: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!((first.prepared, first.installed), (2, 1));
+        assert!(scene.scene.stats().pending);
+        let original = scene.entity(key(0));
+        let partial = subset_view(&fixture, &full, key(2));
+        display
+            .set_targets(key(0), &roots.map(|key| target(key, &partial)))
+            .unwrap();
+        let progress = scene
+            .advance(&display, Frame::from(key(0)), budget())
+            .unwrap();
+        assert_eq!(progress, SceneProgress::default());
+        assert!(!scene.scene.stats().pending);
+        assert_eq!(scene.scene.stats().visible_meshes, 1);
+        assert_eq!(scene.entity(key(0)), original);
+        display
+            .set_targets(key(0), &roots.map(|key| target(key, &full)))
+            .unwrap();
+        let restored = scene
+            .advance(&display, Frame::from(key(0)), budget())
+            .unwrap();
+        assert_eq!((restored.prepared, restored.installed), (1, 1));
+        assert_eq!(scene.scene.stats().visible_meshes, 2);
+        assert_eq!(scene.entity(key(0)), original);
+        assert!(display.shutdown().wait().unwrap().fault.is_none());
+    }
+}
+
+fn subset_view(fixture: &Fixture, source: &ConfirmedView, omitted: ChunkKey) -> Arc<ConfirmedView> {
+    let subscription =
+        SubscriptionId::new(SessionId::new(uuid::Uuid::from_u128(81)), NonZeroU64::MIN);
+    let batch = BatchId::new(subscription, NonZeroU64::MIN);
+    let snapshots: Vec<_> = source
+        .chunks()
+        .filter(|snapshot| snapshot.key() != omitted)
+        .cloned()
+        .collect();
+    let mut replica = Replica::new(
+        run(),
+        Arc::clone(&fixture.content),
+        subscription,
+        ReplicaLimits {
+            pending_batches: count(1),
+            chunks_per_batch: count(64),
+            staged_chunks: count(64),
+            staged_bytes: count(32_000_000),
+            confirmed_chunks: count(64),
+            confirmed_bytes: count(32_000_000),
+            max_wait: Duration::from_secs(10),
+        },
+    );
+    let now = Instant::now();
+    let manifest = BatchManifest::new(
+        batch,
+        BatchChange::Snapshot {
+            at: source.at().unwrap(),
+        },
+        snapshots.iter().map(ChunkSnapshot::key).collect(),
+    )
+    .unwrap();
+    replica
+        .receive_control(ServerControl::Manifest(manifest), now)
+        .unwrap();
+    for snapshot in snapshots {
+        replica
+            .receive_chunk(ChunkResult { batch, snapshot }, now)
+            .unwrap();
+    }
+    let candidate = replica.prepare(now).unwrap().unwrap();
+    replica.adopt(candidate, now).unwrap();
+    Arc::clone(replica.confirmed())
+}
+
 #[test]
 fn 换参考系只更新标准实体变换而不改变票号和网格资源() {
     let fixture = Fixture::new();

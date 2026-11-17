@@ -62,7 +62,7 @@ struct Rendered {
 struct Entry {
     ticket: DisplayTicket,
     mode: NaturalView,
-    sources: SourceManifest,
+    sources: Arc<SourceManifest>,
     rendered: Option<Rendered>,
 }
 struct Pending {
@@ -143,11 +143,12 @@ impl NaturalScene {
         let mut progress = SceneProgress::default();
         let mut removals = budget.removals;
         self.reclaim(assets, &mut removals, &mut progress);
+        let candidates = self.candidate_keys(display);
         for _ in 0..budget.updates {
             let mut pending = if let Some(pending) = self.pending.take() {
                 pending
             } else {
-                let Some(record) = self.candidate(display, budget.upload_bytes) else {
+                let Some(record) = self.candidate(display, &candidates, budget.upload_bytes) else {
                     break;
                 };
                 if record.is_empty() {
@@ -247,7 +248,7 @@ impl NaturalScene {
             Entry {
                 ticket: record.ticket(),
                 mode: record.mesh().mode(),
-                sources: record.sources().clone(),
+                sources: record.shared_sources(),
                 rendered: None,
             },
         );
@@ -343,10 +344,36 @@ impl NaturalScene {
         Ok(())
     }
 
-    fn candidate(&self, display: &NaturalDisplay, upload_bytes: usize) -> Option<DisplayRecord> {
-        let mut keys: Vec<_> = display.scene_keys().collect();
-        keys.sort_unstable_by_key(|key| display.priority(*key));
-        keys.into_iter().find_map(|key| {
+    fn candidate_keys(&self, display: &NaturalDisplay) -> Vec<ChunkKey> {
+        // 同次 advance 独占场景、只读 display，候选优先级不会变化。
+        // 先排除已安装票号，再只计算一次距离并排序，不能每安装一个结果就重排全范围。
+        let mut keys: Vec<_> = display
+            .scene_keys()
+            .filter_map(|key| {
+                let Lookup::Known(record) = display.displayed(key) else {
+                    return None;
+                };
+                if self
+                    .entries
+                    .get(&key)
+                    .is_some_and(|entry| entry.ticket.value() >= record.ticket().value())
+                {
+                    return None;
+                }
+                Some((display.priority(key), key))
+            })
+            .collect();
+        keys.sort_unstable_by_key(|&(priority, _)| priority);
+        keys.into_iter().map(|(_, key)| key).collect()
+    }
+
+    fn candidate(
+        &self,
+        display: &NaturalDisplay,
+        keys: &[ChunkKey],
+        upload_bytes: usize,
+    ) -> Option<DisplayRecord> {
+        keys.iter().copied().find_map(|key| {
             let Lookup::Known(record) = display.displayed(key) else {
                 return None;
             };
@@ -468,7 +495,7 @@ impl NaturalScene {
             Entry {
                 ticket: pending.record.ticket(),
                 mode: pending.record.mesh().mode(),
-                sources: pending.record.sources().clone(),
+                sources: pending.record.shared_sources(),
                 rendered,
             },
         );
