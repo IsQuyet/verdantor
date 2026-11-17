@@ -83,13 +83,179 @@ impl SampleRef<'_> {
     }
 }
 
-#[derive(Debug)]
-enum Slot {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkState {
     Queued,
     Loading(u64),
-    Resident(ChunkSnapshot),
     Failed,
     Blocked,
+}
+
+#[derive(Debug)]
+struct ResidentSlot {
+    snapshot: ChunkSnapshot,
+    // 由不可变 ChunkData 一次派生，随该驻留事实替换或移除，不跨区域扣除共享。
+    payload_bytes: usize,
+}
+
+#[derive(Debug)]
+enum Slot {
+    Pending(WorkState),
+    Resident(ResidentSlot),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ResidentUsage {
+    chunks: usize,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct SlotTable {
+    entries: HashMap<ChunkKey, Slot>,
+    // entries 是唯一事实来源，只有 install/evict 可以改变 Resident 及此派生合计。
+    resident: ResidentUsage,
+}
+impl SlotTable {
+    fn pending(&self, key: &ChunkKey) -> Option<WorkState> {
+        match self.entries.get(key) {
+            Some(Slot::Pending(state)) => Some(*state),
+            _ => None,
+        }
+    }
+
+    // 可变能力只覆盖非驻留状态，调用方无法借此绕过驻留计费的增删边界。
+    fn pending_mut(&mut self, key: &ChunkKey) -> Option<&mut WorkState> {
+        match self.entries.get_mut(key) {
+            Some(Slot::Pending(state)) => Some(state),
+            _ => None,
+        }
+    }
+
+    fn retain_desired(&mut self, desired: &HashMap<ChunkKey, (u8, u128)>) {
+        self.entries
+            .retain(|key, slot| desired.contains_key(key) || matches!(slot, Slot::Resident(_)));
+        for &key in desired.keys() {
+            self.entries
+                .entry(key)
+                .or_insert(Slot::Pending(WorkState::Queued));
+        }
+    }
+
+    fn install(
+        &mut self,
+        snapshot: ChunkSnapshot,
+        limits: ResidencyLimits,
+    ) -> Result<(), ResidencyError> {
+        let key = snapshot.key();
+        let (resident, payload_bytes) = match self.plan_install(&snapshot, limits) {
+            Ok(plan) => plan,
+            Err(error) => {
+                if let Some(state) = self.pending_mut(&key) {
+                    *state = WorkState::Blocked;
+                }
+                return Err(error);
+            }
+        };
+        self.entries.insert(
+            key,
+            Slot::Resident(ResidentSlot {
+                snapshot,
+                payload_bytes,
+            }),
+        );
+        self.resident = resident;
+        Ok(())
+    }
+
+    fn plan_install(
+        &self,
+        snapshot: &ChunkSnapshot,
+        limits: ResidencyLimits,
+    ) -> Result<(ResidentUsage, usize), ResidencyError> {
+        let key = snapshot.key();
+        let previous = match self.entries.get(&key) {
+            Some(Slot::Resident(previous)) => Some(previous.payload_bytes),
+            _ => None,
+        };
+        let chunks = self
+            .resident
+            .chunks
+            .checked_sub(usize::from(previous.is_some()))
+            .and_then(|chunks| chunks.checked_add(1))
+            .filter(|&chunks| chunks <= limits.max_resident_chunks.get())
+            .ok_or(ResidencyError::ResidentLimit { key })?;
+        let required = snapshot.data().data().memory_usage().total_bytes();
+        let used = self
+            .resident
+            .bytes
+            .checked_sub(previous.unwrap_or(0))
+            .ok_or(ResidencyError::PayloadLimit {
+                key,
+                required,
+                remaining: 0,
+            })?;
+        let remaining = limits.max_resident_bytes.get().checked_sub(used).ok_or(
+            ResidencyError::PayloadLimit {
+                key,
+                required,
+                remaining: 0,
+            },
+        )?;
+        let bytes = used
+            .checked_add(required)
+            .filter(|&bytes| bytes <= limits.max_resident_bytes.get())
+            .ok_or(ResidencyError::PayloadLimit {
+                key,
+                required,
+                remaining,
+            })?;
+        Ok((ResidentUsage { chunks, bytes }, required))
+    }
+
+    fn evict(&mut self, keys: &[ChunkKey]) -> Result<(), ResidencyError> {
+        let Some(&first) = keys.first() else {
+            return Ok(());
+        };
+        // keys 来自本表一次只读收集的唯一候选，全部 checked 预检后才移除任何驻留事实。
+        let mut removed_bytes = 0_usize;
+        for key in keys {
+            let Some(Slot::Resident(resident)) = self.entries.get(key) else {
+                return Err(ResidencyError::SourceMismatch { key: *key });
+            };
+            removed_bytes = removed_bytes.checked_add(resident.payload_bytes).ok_or(
+                ResidencyError::PayloadLimit {
+                    key: *key,
+                    required: resident.payload_bytes,
+                    remaining: 0,
+                },
+            )?;
+        }
+        let chunks = self
+            .resident
+            .chunks
+            .checked_sub(keys.len())
+            .ok_or(ResidencyError::ResidentLimit { key: first })?;
+        let bytes =
+            self.resident
+                .bytes
+                .checked_sub(removed_bytes)
+                .ok_or(ResidencyError::PayloadLimit {
+                    key: first,
+                    required: removed_bytes,
+                    remaining: self.resident.bytes,
+                })?;
+        for key in keys {
+            self.entries.remove(key);
+        }
+        self.resident = ResidentUsage { chunks, bytes };
+        for slot in self.entries.values_mut() {
+            if let Slot::Pending(state @ WorkState::Blocked) = slot {
+                *state = WorkState::Queued;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// 基础 Chunk 的兴趣、任务与驻留所有者，由模拟线程独占写入。
@@ -104,7 +270,7 @@ pub struct Residency<G: Generator + 'static> {
     next_serial: u64,
     interests: HashMap<InterestId, Interest>,
     desired: HashMap<ChunkKey, (u8, u128)>,
-    slots: HashMap<ChunkKey, Slot>,
+    slots: SlotTable,
     in_flight: HashMap<u64, ChunkKey>,
 }
 
@@ -119,7 +285,7 @@ impl<G: Generator + 'static> Residency<G> {
             next_serial: 0,
             interests: HashMap::new(),
             desired: HashMap::new(),
-            slots: HashMap::new(),
+            slots: SlotTable::default(),
             in_flight: HashMap::new(),
         }
     }
@@ -179,12 +345,7 @@ impl<G: Generator + 'static> Residency<G> {
                     .or_insert(priority);
             }
         }
-        self.slots.retain(|key, slot| {
-            self.desired.contains_key(key) || matches!(slot, Slot::Resident(_))
-        });
-        for &key in self.desired.keys() {
-            self.slots.entry(key).or_insert(Slot::Queued);
-        }
+        self.slots.retain_desired(&self.desired);
     }
 
     /// 按每次预算移交生成请求，任务须执行或取消后交回完成结果。
@@ -208,13 +369,14 @@ impl<G: Generator + 'static> Residency<G> {
                 self.limits
                     .max_resident_chunks
                     .get()
-                    .saturating_sub(self.stats().resident + physical),
+                    .saturating_sub(self.slots.resident.chunks)
+                    .saturating_sub(physical),
             )
             .min(budget);
         let mut keys: Vec<_> = self
             .desired
             .iter()
-            .filter(|(key, _)| matches!(self.slots.get(key), Some(Slot::Queued)))
+            .filter(|(key, _)| self.slots.pending(key) == Some(WorkState::Queued))
             .map(|(&key, &priority)| (priority, key))
             .collect();
         keys.sort_unstable_by_key(|(priority, key)| (*priority, key.space().0, key.coords()));
@@ -226,7 +388,11 @@ impl<G: Generator + 'static> Residency<G> {
         let mut jobs = Vec::with_capacity(keys.len());
         for (_, key) in keys {
             self.next_serial += 1;
-            self.slots.insert(key, Slot::Loading(self.next_serial));
+            let state = self
+                .slots
+                .pending_mut(&key)
+                .ok_or(ResidencyError::SourceMismatch { key })?;
+            *state = WorkState::Loading(self.next_serial);
             self.in_flight.insert(self.next_serial, key);
             jobs.push(GenerationJob {
                 generator: Arc::clone(&self.generator),
@@ -260,57 +426,46 @@ impl<G: Generator + 'static> Residency<G> {
             return Ok(InstallOutcome::Stale);
         }
         self.in_flight.remove(&serial);
-        if !matches!(self.slots.get(&key), Some(Slot::Loading(current)) if *current == serial) {
+        let Some(state) = self.slots.pending_mut(&key) else {
+            return Ok(InstallOutcome::Stale);
+        };
+        if *state != WorkState::Loading(serial) {
             return Ok(InstallOutcome::Stale);
         }
         let result = match result {
             JobOutput::Cancelled => {
-                self.slots.insert(key, Slot::Queued);
+                *state = WorkState::Queued;
                 return Ok(InstallOutcome::Cancelled);
             }
             JobOutput::Generated(result) => result,
         };
         if input != self.generator.input_id(key.space()) {
-            self.slots.insert(key, Slot::Failed);
+            *state = WorkState::Failed;
             return Err(ResidencyError::SourceMismatch { key });
         }
         let data = match result {
             Ok(data) => data,
             Err((index, error)) => {
-                self.slots.insert(key, Slot::Failed);
+                *state = WorkState::Failed;
                 return Err(ResidencyError::Generation { key, index, error });
             }
         };
         if data.content().id() != self.generator.content().id() {
-            self.slots.insert(key, Slot::Failed);
+            *state = WorkState::Failed;
             return Err(ResidencyError::SourceMismatch { key });
         }
-        let stats = self.stats();
-        if stats.resident >= self.limits.max_resident_chunks.get() {
-            self.slots.insert(key, Slot::Blocked);
-            return Err(ResidencyError::ResidentLimit { key });
-        }
-        let required = data.data().memory_usage().total_bytes();
-        let remaining = self.limits.max_resident_bytes.get() - stats.resident_bytes;
-        if required > remaining {
-            self.slots.insert(key, Slot::Blocked);
-            return Err(ResidencyError::PayloadLimit {
-                key,
-                required,
-                remaining,
-            });
-        }
-        self.slots.insert(
-            key,
-            Slot::Resident(ChunkSnapshot::baseline(self.run_id(), key, input, data)),
-        );
+        self.slots.install(
+            ChunkSnapshot::baseline(self.owner.run, key, input, data),
+            self.limits,
+        )?;
         Ok(InstallOutcome::Installed)
     }
 
     /// 将仍然需要的失败或容量阻塞项重新排队，不扫描世界或丢失原需求。
     pub fn retry(&mut self, key: ChunkKey) -> bool {
-        if matches!(self.slots.get(&key), Some(Slot::Failed | Slot::Blocked)) {
-            self.slots.insert(key, Slot::Queued);
+        if let Some(state @ (WorkState::Failed | WorkState::Blocked)) = self.slots.pending_mut(&key)
+        {
+            *state = WorkState::Queued;
             true
         } else {
             false
@@ -332,6 +487,7 @@ impl<G: Generator + 'static> Residency<G> {
         }
         let mut candidates: Vec<_> = self
             .slots
+            .entries
             .iter()
             .filter_map(|(&key, slot)| {
                 let Slot::Resident(data) = slot else {
@@ -341,7 +497,7 @@ impl<G: Generator + 'static> Residency<G> {
                     .interests
                     .values()
                     .any(|interest| interest.retention.contains(key)))
-                .then_some((key, data.changed_at()))
+                .then_some((key, data.snapshot.changed_at()))
             })
             .collect();
         candidates.sort_unstable_by_key(|(key, _)| (key.space().0, key.coords()));
@@ -354,24 +510,15 @@ impl<G: Generator + 'static> Residency<G> {
                 evicted.push(key);
             }
         }
-        for key in &evicted {
-            self.slots.remove(key);
-        }
-        if !evicted.is_empty() {
-            for slot in self.slots.values_mut() {
-                if matches!(slot, Slot::Blocked) {
-                    *slot = Slot::Queued;
-                }
-            }
-        }
+        self.slots.evict(&evicted)?;
         Ok(evicted)
     }
 
     /// 取得可跨任务持有的不可变驻留快照，未知或失败均不是空气。
     #[must_use]
     pub fn snapshot(&self, key: ChunkKey) -> Lookup<ChunkSnapshot> {
-        match self.slots.get(&key) {
-            Some(Slot::Resident(data)) => Lookup::Known(data.clone()),
+        match self.slots.entries.get(&key) {
+            Some(Slot::Resident(data)) => Lookup::Known(data.snapshot.clone()),
             _ => Lookup::NotResident,
         }
     }
@@ -379,10 +526,10 @@ impl<G: Generator + 'static> Residency<G> {
     /// 查询精确世界格，并保留与编号绑定的内容上下文。
     #[must_use]
     pub fn sample(&self, pos: WorldPos) -> Lookup<SampleRef<'_>> {
-        match self.slots.get(&ChunkKey::containing(pos)) {
+        match self.slots.entries.get(&ChunkKey::containing(pos)) {
             Some(Slot::Resident(data)) => Lookup::Known(SampleRef {
-                sample: data.data().data().get(ChunkIndex::containing(pos)),
-                source: data,
+                sample: data.snapshot.data().data().get(ChunkIndex::containing(pos)),
+                source: &data.snapshot,
             }),
             _ => Lookup::NotResident,
         }
@@ -395,21 +542,17 @@ impl<G: Generator + 'static> Residency<G> {
             desired: self.desired.len(),
             queued: 0,
             in_flight: self.in_flight.len(),
-            resident: 0,
-            resident_bytes: 0,
+            resident: self.slots.resident.chunks,
+            resident_bytes: self.slots.resident.bytes,
             failed: 0,
             blocked: 0,
         };
-        for slot in self.slots.values() {
+        for slot in self.slots.entries.values() {
             match slot {
-                Slot::Queued => stats.queued += 1,
-                Slot::Resident(data) => {
-                    stats.resident += 1;
-                    stats.resident_bytes += data.data().data().memory_usage().total_bytes();
-                }
-                Slot::Failed => stats.failed += 1,
-                Slot::Blocked => stats.blocked += 1,
-                Slot::Loading(_) => {}
+                Slot::Pending(WorkState::Queued) => stats.queued += 1,
+                Slot::Pending(WorkState::Failed) => stats.failed += 1,
+                Slot::Pending(WorkState::Blocked) => stats.blocked += 1,
+                Slot::Pending(WorkState::Loading(_)) | Slot::Resident(_) => {}
             }
         }
         stats
@@ -418,10 +561,12 @@ impl<G: Generator + 'static> Residency<G> {
 
 #[cfg(test)]
 mod tests {
-    use content::{PackSource, compile};
-    use space::SpaceId;
+    use content::{ContentChunk, ContentRuleError, PackSource, compile};
+    use proptest::prelude::*;
+    use space::{RegionId, SpaceId};
+    use voxel::{ChunkData, NaturalId, NaturalSample};
     use world_state::{ColumnVersion, CommitPoint, CommitSeq, RunEpoch, WorldId};
-    use worldgen::{Scratch, TerrainBindings, TerrainGenerator, TerrainParameters};
+    use worldgen::{DensityBounds, Scratch, TerrainBindings, TerrainGenerator, TerrainParameters};
 
     use super::*;
 
@@ -485,7 +630,7 @@ mod tests {
             changed,
         )
         .unwrap();
-        directory.slots.insert(key, Slot::Resident(restored));
+        directory.slots.install(restored, directory.limits).unwrap();
         directory.remove_interest(InterestId(1));
         let saved =
             SavedWatermark::from_confirmed(CommitPoint::new(directory.run_id(), CommitSeq::new(4)));
@@ -546,5 +691,510 @@ mod tests {
         assert_eq!(directory.stats().resident, 0);
         assert_eq!(directory.stats().failed, 1);
         assert!(matches!(directory.snapshot(key), Lookup::NotResident));
+        assert_resident_accounting(&directory);
+    }
+
+    struct SharedGenerator {
+        base: Arc<TerrainGenerator>,
+        data: ContentChunk,
+    }
+    impl Generator for SharedGenerator {
+        type Scratch = ();
+
+        fn content(&self) -> &Arc<CompiledContent> {
+            self.base.content()
+        }
+
+        fn input_id(&self, space: space::SpaceId) -> world_state::GenerationId {
+            self.base.input_id(space)
+        }
+
+        fn point(&self, pos: WorldPos) -> VoxelSample {
+            self.data.data().get(ChunkIndex::containing(pos))
+        }
+
+        fn bounds(&self, _region: RegionId) -> DensityBounds {
+            DensityBounds { min: 0, max: 255 }
+        }
+
+        fn chunk(
+            &self,
+            _key: ChunkKey,
+            _scratch: &mut (),
+        ) -> Result<ContentChunk, (ChunkIndex, ContentRuleError)> {
+            Ok(self.data.clone())
+        }
+    }
+
+    fn shared_directory(chunks: usize, bytes: usize, mixed: bool) -> Residency<SharedGenerator> {
+        let original = directory();
+        let run = original.run_id();
+        let base = original.generator;
+        let data = ChunkData::from_fn(|index| {
+            if mixed && index == ChunkIndex::new(0).unwrap() {
+                VoxelSample {
+                    natural: NaturalSample::new(NaturalId(0), 200).unwrap(),
+                    ..VoxelSample::AIR
+                }
+            } else {
+                VoxelSample::AIR
+            }
+        });
+        let data = ContentChunk::new(Arc::clone(base.content()), data).unwrap();
+        Residency::new(
+            run,
+            Arc::new(SharedGenerator { base, data }),
+            ResidencyLimits {
+                max_interest_work: NonZeroUsize::new(16).unwrap(),
+                max_in_flight: NonZeroUsize::new(4).unwrap(),
+                max_resident_chunks: NonZeroUsize::new(chunks).unwrap(),
+                max_resident_bytes: NonZeroUsize::new(bytes).unwrap(),
+            },
+        )
+    }
+
+    fn accounting_key(x: i64) -> ChunkKey {
+        ChunkKey::new(SpaceId(1), [x, 32, 0]).unwrap()
+    }
+
+    fn accounting_bounds(min: i64, max: i64) -> VoxelBox {
+        VoxelBox::new(
+            accounting_key(min).origin(),
+            RegionId::from(accounting_key(max)).max_inclusive(),
+        )
+        .unwrap()
+    }
+
+    // 从权威目录完整重算，不把条目费用或合计缓存当作 oracle。
+    fn assert_resident_accounting<G: Generator + 'static>(directory: &Residency<G>) {
+        let mut expected = ResidencyStats {
+            desired: directory.desired.len(),
+            queued: 0,
+            in_flight: directory.in_flight.len(),
+            resident: 0,
+            resident_bytes: 0,
+            failed: 0,
+            blocked: 0,
+        };
+        for slot in directory.slots.entries.values() {
+            match slot {
+                Slot::Resident(resident) => {
+                    let actual = resident.snapshot.data().data().memory_usage().total_bytes();
+                    assert_eq!(resident.payload_bytes, actual);
+                    expected.resident = expected.resident.checked_add(1).unwrap();
+                    expected.resident_bytes = expected.resident_bytes.checked_add(actual).unwrap();
+                }
+                Slot::Pending(WorkState::Queued) => expected.queued += 1,
+                Slot::Pending(WorkState::Failed) => expected.failed += 1,
+                Slot::Pending(WorkState::Blocked) => expected.blocked += 1,
+                Slot::Pending(WorkState::Loading(_)) => {}
+            }
+        }
+        assert_eq!(
+            directory.slots.resident,
+            ResidentUsage {
+                chunks: expected.resident,
+                bytes: expected.resident_bytes
+            }
+        );
+        assert_eq!(directory.stats(), expected);
+    }
+
+    fn fill_residents(directory: &mut Residency<SharedGenerator>) {
+        for job in directory.load_requests(usize::MAX).unwrap() {
+            assert_resident_accounting(directory);
+            assert_eq!(
+                directory.complete(job.run(&mut ())).unwrap(),
+                InstallOutcome::Installed
+            );
+            assert_resident_accounting(directory);
+        }
+    }
+
+    #[test]
+    fn work_transitions_preserve_resident_usage() {
+        // 取消、重复回报、生成失败、来源错误和重试都不能提前增加或扣除驻留载荷。
+        let mut directory = shared_directory(4, 1_000_000, true);
+        let bounds = accounting_bounds(0, 2);
+        directory
+            .set_interest(InterestId(1), bounds, bounds, 0)
+            .unwrap();
+        let mut jobs = directory.load_requests(3).unwrap().into_iter();
+        let cancellation = jobs.next().unwrap().cancel();
+        assert_eq!(
+            directory.complete(cancellation.clone()).unwrap(),
+            InstallOutcome::Cancelled
+        );
+        assert_resident_accounting(&directory);
+        assert_eq!(
+            directory.complete(cancellation).unwrap(),
+            InstallOutcome::Stale
+        );
+        assert_resident_accounting(&directory);
+        let mut failed = jobs.next().unwrap().run(&mut ());
+        let failed_key = failed.key();
+        failed.result = JobOutput::Generated(Err((
+            ChunkIndex::new(0).unwrap(),
+            ContentRuleError::UnknownBlock(voxel::BlockId(1)),
+        )));
+        assert!(matches!(
+            directory.complete(failed),
+            Err(ResidencyError::Generation { .. })
+        ));
+        assert_resident_accounting(&directory);
+        let mut wrong_content = jobs.next().unwrap().run(&mut ());
+        let wrong_key = wrong_content.key();
+        wrong_content.result = JobOutput::Generated(Ok(ContentChunk::new(
+            Arc::new(compile(&[]).unwrap()),
+            ChunkData::uniform(VoxelSample::AIR),
+        )
+        .unwrap()));
+        assert_eq!(
+            directory.complete(wrong_content),
+            Err(ResidencyError::SourceMismatch { key: wrong_key })
+        );
+        assert_resident_accounting(&directory);
+        assert!(directory.retry(failed_key));
+        assert!(directory.retry(wrong_key));
+        assert_resident_accounting(&directory);
+        fill_residents(&mut directory);
+        let before = directory.stats();
+        assert!(!directory.retry(failed_key));
+        assert_eq!(directory.stats(), before);
+        assert_resident_accounting(&directory);
+    }
+
+    #[test]
+    fn stale_results_and_interest_changes_preserve_accounting() {
+        // 旧实例、旧订阅同一区域和未交回的物理任务都不由缓存决定身份。
+        let mut directory = shared_directory(4, 1_000_000, false);
+        let bounds = accounting_bounds(0, 0);
+        directory
+            .set_interest(InterestId(1), bounds, bounds, 0)
+            .unwrap();
+        let old = directory.load_requests(1).unwrap().pop().unwrap();
+        directory.remove_interest(InterestId(1));
+        assert_resident_accounting(&directory);
+        directory
+            .set_interest(InterestId(2), bounds, bounds, 0)
+            .unwrap();
+        let current = directory.load_requests(1).unwrap().pop().unwrap();
+        let completion = current.run(&mut ());
+        assert_eq!(
+            directory.complete(completion.clone()).unwrap(),
+            InstallOutcome::Installed
+        );
+        assert_resident_accounting(&directory);
+        assert_eq!(
+            directory.complete(completion).unwrap(),
+            InstallOutcome::Stale
+        );
+        assert_resident_accounting(&directory);
+        assert_eq!(
+            directory.complete(old.run(&mut ())).unwrap(),
+            InstallOutcome::Stale
+        );
+        assert_resident_accounting(&directory);
+        let mut other = shared_directory(4, 1_000_000, false);
+        other
+            .set_interest(InterestId(1), bounds, bounds, 0)
+            .unwrap();
+        let alien = other.load_requests(1).unwrap().pop().unwrap().run(&mut ());
+        let before = directory.stats();
+        assert_eq!(directory.complete(alien).unwrap(), InstallOutcome::Stale);
+        assert_eq!(directory.stats(), before);
+        assert_resident_accounting(&directory);
+    }
+
+    #[test]
+    fn eviction_respects_retention_saved_watermarks_and_external_snapshots() {
+        // 手工恢复“列版本归零但最近持久变化未保存”的事实，也必须经过同一安装计费边界。
+        let mut directory = shared_directory(4, 1_000_000, true);
+        let bounds = accounting_bounds(0, 2);
+        directory
+            .set_interest(InterestId(1), bounds, bounds, 0)
+            .unwrap();
+        fill_residents(&mut directory);
+        let Lookup::Known(held) = directory.snapshot(accounting_key(0)) else {
+            panic!("已驻留事实");
+        };
+        let changed = CommitPoint::new(directory.run_id(), CommitSeq::new(5));
+        let restored = ChunkSnapshot::new(
+            held.key(),
+            held.generation(),
+            held.data().clone(),
+            [ColumnVersion::BASELINE; 3],
+            changed,
+        )
+        .unwrap();
+        directory.slots.install(restored, directory.limits).unwrap();
+        assert_resident_accounting(&directory);
+        let load = accounting_bounds(2, 2);
+        directory
+            .set_interest(InterestId(1), load, accounting_bounds(1, 2), 0)
+            .unwrap();
+        assert_resident_accounting(&directory);
+        let saved =
+            SavedWatermark::from_confirmed(CommitPoint::new(directory.run_id(), CommitSeq::new(4)));
+        assert!(directory.evict_saved(4, saved).unwrap().is_empty());
+        assert_resident_accounting(&directory);
+        let other_run = WorldRun {
+            epoch: directory.run_id().epoch.next().unwrap(),
+            ..directory.run_id()
+        };
+        let before = directory.stats();
+        assert_eq!(
+            directory.evict_saved(4, SavedWatermark::baseline(other_run)),
+            Err(StateError::RunMismatch.into())
+        );
+        assert_eq!(directory.stats(), before);
+        directory.remove_interest(InterestId(1));
+        assert_resident_accounting(&directory);
+        assert_eq!(
+            directory.evict_saved(1, saved).unwrap(),
+            [accounting_key(1)]
+        );
+        assert_resident_accounting(&directory);
+        assert_eq!(
+            directory
+                .evict_saved(1, saved.advance(changed).unwrap())
+                .unwrap(),
+            [accounting_key(0)]
+        );
+        assert_resident_accounting(&directory);
+        assert!(directory.evict_saved(0, saved).unwrap().is_empty());
+        assert_eq!(
+            directory.evict_saved(4, saved).unwrap(),
+            [accounting_key(2)]
+        );
+        assert_resident_accounting(&directory);
+        assert_eq!(directory.stats().resident_bytes, 0);
+        assert!(held.data().data().memory_usage().total_bytes() > 0);
+    }
+
+    #[test]
+    fn exact_payload_capacity_counts_shared_chunks_without_metadata() {
+        // 同一非均匀底层载荷由多个区域共享时仍逐区计费，新增目录缓存元数据不能进入载荷预算。
+        let source = shared_directory(2, 1_000_000, true);
+        let charge = source.generator.data.data().memory_usage().total_bytes();
+        let exact = charge.checked_mul(2).unwrap();
+        for capacity in [exact, exact - 1] {
+            let mut directory = shared_directory(2, capacity, true);
+            let bounds = accounting_bounds(0, 1);
+            directory
+                .set_interest(InterestId(1), bounds, bounds, 0)
+                .unwrap();
+            let mut jobs = directory.load_requests(2).unwrap().into_iter();
+            assert_eq!(
+                directory
+                    .complete(jobs.next().unwrap().run(&mut ()))
+                    .unwrap(),
+                InstallOutcome::Installed
+            );
+            assert_resident_accounting(&directory);
+            let second = jobs.next().unwrap();
+            let key = second.key();
+            let result = directory.complete(second.run(&mut ()));
+            if capacity == exact {
+                assert_eq!(result, Ok(InstallOutcome::Installed));
+                assert_eq!(directory.stats().resident_bytes, exact);
+                assert!(directory.load_requests(1).unwrap().is_empty());
+            } else {
+                assert_eq!(
+                    result,
+                    Err(ResidencyError::PayloadLimit {
+                        key,
+                        required: charge,
+                        remaining: charge - 1
+                    })
+                );
+                assert_eq!(directory.stats().resident, 1);
+                assert_eq!(directory.stats().blocked, 1);
+                assert!(directory.retry(key));
+                assert_resident_accounting(&directory);
+                let retried = directory.load_requests(1).unwrap().pop().unwrap();
+                assert!(matches!(
+                    directory.complete(retried.run(&mut ())),
+                    Err(ResidencyError::PayloadLimit { .. })
+                ));
+                assert_resident_accounting(&directory);
+                directory
+                    .set_interest(
+                        InterestId(1),
+                        accounting_bounds(1, 1),
+                        accounting_bounds(1, 1),
+                        0,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    directory
+                        .evict_saved(1, SavedWatermark::baseline(directory.run_id()))
+                        .unwrap(),
+                    [accounting_key(0)]
+                );
+                assert_eq!(directory.slots.pending(&key), Some(WorkState::Queued));
+                assert_resident_accounting(&directory);
+                fill_residents(&mut directory);
+                assert_eq!(directory.stats().resident_bytes, charge);
+            }
+            assert_resident_accounting(&directory);
+        }
+    }
+
+    #[test]
+    fn count_limit_and_resident_replacement_preflight_usage() {
+        // 满计数下替换同一个驻留项不应额外占一项，失败替换保持原事实和计费。
+        let mut directory = shared_directory(1, 1_000_000, false);
+        let bounds = accounting_bounds(0, 1);
+        directory
+            .set_interest(InterestId(1), bounds, bounds, 0)
+            .unwrap();
+        fill_residents(&mut directory);
+        let Lookup::Known(first) = directory.snapshot(accounting_key(0)) else {
+            panic!("已驻留事实");
+        };
+        let second = ChunkSnapshot::baseline(
+            directory.run_id(),
+            accounting_key(1),
+            first.generation(),
+            first.data().clone(),
+        );
+        let before = directory.stats();
+        assert_eq!(
+            directory.slots.install(second, directory.limits),
+            Err(ResidencyError::ResidentLimit {
+                key: accounting_key(1)
+            })
+        );
+        assert_eq!(directory.stats().resident, before.resident);
+        assert_eq!(directory.stats().resident_bytes, before.resident_bytes);
+        assert_eq!(directory.stats().blocked, 1);
+        assert_resident_accounting(&directory);
+        let mixed = shared_directory(1, 1_000_000, true);
+        let larger = ChunkSnapshot::baseline(
+            directory.run_id(),
+            first.key(),
+            first.generation(),
+            mixed.generator.data.clone(),
+        );
+        directory.limits.max_resident_bytes = NonZeroUsize::new(before.resident_bytes).unwrap();
+        assert!(matches!(
+            directory.slots.install(larger.clone(), directory.limits),
+            Err(ResidencyError::PayloadLimit { .. })
+        ));
+        assert_resident_accounting(&directory);
+        assert_eq!(directory.stats().resident_bytes, before.resident_bytes);
+        directory.limits.max_resident_bytes = NonZeroUsize::new(1_000_000).unwrap();
+        directory.slots.install(larger, directory.limits).unwrap();
+        assert_resident_accounting(&directory);
+        assert_eq!(directory.stats().resident, 1);
+        assert!(directory.stats().resident_bytes > before.resident_bytes);
+        directory.slots.install(first, directory.limits).unwrap();
+        assert_resident_accounting(&directory);
+        assert_eq!(directory.stats().resident_bytes, before.resident_bytes);
+    }
+
+    #[test]
+    fn checked_usage_failures_precede_resident_mutation() {
+        // 用私有计数字段注入实际分配无法达到的边界，只核对算术失败不造成半次增删。
+        let mut directory = shared_directory(2, usize::MAX, false);
+        let bounds = accounting_bounds(0, 0);
+        directory
+            .set_interest(InterestId(1), bounds, bounds, 0)
+            .unwrap();
+        fill_residents(&mut directory);
+        let original = directory.slots.resident;
+        let Lookup::Known(snapshot) = directory.snapshot(accounting_key(0)) else {
+            panic!("已驻留事实");
+        };
+        let next = ChunkSnapshot::baseline(
+            directory.run_id(),
+            accounting_key(1),
+            snapshot.generation(),
+            snapshot.data().clone(),
+        );
+        directory.slots.resident.chunks = usize::MAX;
+        assert!(matches!(
+            directory.slots.install(next.clone(), directory.limits),
+            Err(ResidencyError::ResidentLimit { .. })
+        ));
+        assert!(!directory.slots.entries.contains_key(&accounting_key(1)));
+        directory.slots.resident = ResidentUsage {
+            bytes: usize::MAX,
+            ..original
+        };
+        assert!(matches!(
+            directory.slots.install(next, directory.limits),
+            Err(ResidencyError::PayloadLimit { .. })
+        ));
+        assert!(!directory.slots.entries.contains_key(&accounting_key(1)));
+        directory.slots.resident = ResidentUsage {
+            chunks: 0,
+            ..original
+        };
+        assert!(matches!(
+            directory.slots.evict(&[snapshot.key()]),
+            Err(ResidencyError::ResidentLimit { .. })
+        ));
+        assert!(directory.slots.entries.contains_key(&snapshot.key()));
+        directory.slots.resident = ResidentUsage {
+            bytes: original.bytes - 1,
+            ..original
+        };
+        assert!(matches!(
+            directory.slots.evict(&[snapshot.key()]),
+            Err(ResidencyError::PayloadLimit { .. })
+        ));
+        assert!(directory.slots.entries.contains_key(&snapshot.key()));
+        directory.slots.resident = original;
+        assert_resident_accounting(&directory);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+        #[test]
+        fn resident_usage_matches_oracle_through_random_lifecycle(
+            operations in prop::collection::vec((0_u8..9, -4_i64..=4, any::<usize>()), 0..160),
+        ) {
+            // 随机交错兴趣切换、执行、取消、失败、重复回报、容量阻塞、重试和已保存卸载。
+            let source = shared_directory(4, 1_000_000, true);
+            let charge = source.generator.data.data().memory_usage().total_bytes();
+            let mut directory = shared_directory(4, charge.checked_mul(2).unwrap(), true);
+            let mut jobs = Vec::new();
+            let mut previous: Option<GenerationCompletion> = None;
+            let saved = SavedWatermark::baseline(directory.run_id());
+            for (operation, x, selector) in operations {
+                match operation {
+                    0 => directory.set_interest(InterestId(1), accounting_bounds(x, x), accounting_bounds(x - 1, x + 1), 0).unwrap(),
+                    1 => jobs.extend(directory.load_requests(2).unwrap()),
+                    2 | 3 | 8 if !jobs.is_empty() => {
+                        let job: GenerationJob<SharedGenerator> = jobs.swap_remove(selector % jobs.len());
+                        let mut completion = if operation == 3 { job.cancel() } else { job.run(&mut ()) };
+                        if operation == 8 {
+                            completion.result = JobOutput::Generated(Err((ChunkIndex::new(0).unwrap(), ContentRuleError::UnknownBlock(voxel::BlockId(1)))));
+                        }
+                        previous = Some(completion.clone());
+                        prop_assert!(matches!(directory.complete(completion), Ok(_) | Err(ResidencyError::Generation { .. } | ResidencyError::PayloadLimit { .. })), "完成结果只允许正常处置、注入失败或载荷容量阻塞");
+                    }
+                    4 => { directory.remove_interest(InterestId(1)); }
+                    5 => { directory.evict_saved(1, saved).unwrap(); }
+                    6 => if let Some(previous) = &previous {
+                        let before = directory.stats();
+                        prop_assert_eq!(directory.complete(previous.clone()).unwrap(), InstallOutcome::Stale);
+                        prop_assert_eq!(directory.stats(), before);
+                    },
+                    7 => { directory.retry(accounting_key(x)); }
+                    _ => {}
+                }
+                assert_resident_accounting(&directory);
+                prop_assert_eq!(directory.stats().in_flight, jobs.len());
+                prop_assert!(directory.stats().resident_bytes <= charge * 2);
+            }
+            for job in jobs { directory.complete(job.cancel()).unwrap(); assert_resident_accounting(&directory); }
+            directory.remove_interest(InterestId(1));
+            directory.evict_saved(usize::MAX, saved).unwrap();
+            assert_resident_accounting(&directory);
+            prop_assert_eq!(directory.slots.resident, ResidentUsage::default());
+        }
     }
 }
