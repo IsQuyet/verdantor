@@ -142,11 +142,7 @@ impl Cell {
         mesh: &mut MeshBuilder,
     ) -> Result<u32, MeshError> {
         mesh.vertex(
-            NaturalVertex {
-                fraction,
-                normal: field.normal(self.base, fraction),
-                cell: self.index,
-            },
+            NaturalVertex::from_cell(self.index, fraction, field.normal(self.base, fraction)),
             self.samples,
         )
     }

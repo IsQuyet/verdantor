@@ -95,11 +95,7 @@ impl Extractor<'_> {
         })?;
         let normal = self.scratch.field.normal(base, fraction);
         let index = cell.map(|value| i32::from(value) - 1);
-        let vertex = NaturalVertex {
-            fraction,
-            normal,
-            cell: index,
-        };
+        let vertex = NaturalVertex::from_cell(index, fraction, normal);
         let id = self.mesh.vertex(vertex, samples)?;
         self.scratch.vertices[slot] = Some(id);
         Ok(id)

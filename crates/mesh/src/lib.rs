@@ -1,6 +1,7 @@
 //! 纯 CPU 几何构建，输入绑定不可变区域事实，不读取 ECS、当前相机或全局内容表。
 
 mod blocks;
+mod contact;
 mod cube;
 mod error;
 mod geometry;
@@ -11,6 +12,7 @@ mod raw_cubes;
 mod surface_nets;
 
 pub use blocks::{BlockMesh, BlockNeighborhood, BlockQuad, BlockScratch, block_mesh};
+pub use contact::{ContactScratch, contact_surface};
 pub use cube::{CubeFace, CubeMesh, CubeNeighborhood, CubeQuad, CubeScratch, greedy_cubes};
 pub use error::MeshError;
 pub use geometry::{LocalBounds, NaturalMesh, NaturalMethod, NaturalVertex, SurfaceGeometry};
