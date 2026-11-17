@@ -23,5 +23,9 @@ divan.workspace = true
 name = "surface"
 harness = false
 
+[[bench]]
+name = "cube"
+harness = false
+
 [lints]
 workspace = true
