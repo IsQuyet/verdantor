@@ -295,8 +295,9 @@ mod tests {
     use super::*;
     use crate::BlockId;
 
+    // 每种位宽和直接档都能逐格恢复。
     #[test]
-    fn 每种位宽和直接档都能逐格恢复() {
+    fn all_palette_widths_and_direct_encoding_round_trip() {
         for (kinds, encoding) in [
             (1_u16, IdEncoding::Uniform),
             (
@@ -367,8 +368,9 @@ mod tests {
         }
     }
 
+    // 死条目只在整理时清除且直接档降级有滞回。
     #[test]
-    fn 死条目只在整理时清除且直接档降级有滞回() {
+    fn compaction_removes_dead_entries_and_applies_direct_encoding_hysteresis() {
         let mut brick = PaletteBrick::uniform(BlockId(0));
         let index = BrickIndex::new(0).unwrap();
         for id in 1..=255 {
@@ -410,29 +412,35 @@ mod tests {
         );
     }
 
+    fn check_edits_and_compaction(edits: &[(u16, u16)]) -> proptest::test_runner::TestCaseResult {
+        let mut values = [BlockId(0); BRICK_VOLUME];
+        let mut brick = PaletteBrick::uniform(BlockId(0));
+        for (step, &(linear, id)) in edits.iter().enumerate() {
+            let index = BrickIndex::new(linear).unwrap();
+            brick.set(index, BlockId(id));
+            values[index.linear()] = BlockId(id);
+            if step % 73 == 0 {
+                brick = brick.compacted();
+            }
+            prop_assert_eq!(brick.get(index), values[index.linear()]);
+        }
+        let mut decoded = [BlockId(0); BRICK_VOLUME];
+        brick.decode_into(&mut decoded);
+        prop_assert_eq!(decoded, values);
+        let mask = brick.mask();
+        prop_assert_eq!(mask, ColumnMask::from_ids(&values));
+        brick.compacted().decode_into(&mut decoded);
+        prop_assert_eq!(decoded, values);
+        Ok(())
+    }
+
     proptest! {
+        // 随机编辑及整理与朴素数组一致。
         #[test]
-        fn 随机编辑及整理与朴素数组一致(
+        fn random_edits_and_compaction_match_a_plain_array(
             edits in prop::collection::vec((0_u16..512, any::<u16>()), 0..1200),
         ) {
-            let mut values = [BlockId(0); BRICK_VOLUME];
-            let mut brick = PaletteBrick::uniform(BlockId(0));
-            for (step, &(linear, id)) in edits.iter().enumerate() {
-                let index = BrickIndex::new(linear).unwrap();
-                brick.set(index, BlockId(id));
-                values[index.linear()] = BlockId(id);
-                if step % 73 == 0 {
-                    brick = brick.compacted();
-                }
-                prop_assert_eq!(brick.get(index), values[index.linear()]);
-            }
-            let mut decoded = [BlockId(0); BRICK_VOLUME];
-            brick.decode_into(&mut decoded);
-            prop_assert_eq!(decoded, values);
-            let mask = brick.mask();
-            prop_assert_eq!(mask, ColumnMask::from_ids(&values));
-            brick.compacted().decode_into(&mut decoded);
-            prop_assert_eq!(decoded, values);
+            check_edits_and_compaction(&edits)?;
         }
     }
 }

@@ -1,17 +1,6 @@
-use std::fmt;
-
 use space::{ChunkKey, WorldPos};
 
-use crate::{NaturalSample, VoxelError};
-
-/// 驻留查询的明确结果，未知绝不编码为空气。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Lookup<T> {
-    /// 数据已知且可用。
-    Known(T),
-    /// 合法位置的数据尚未驻留。
-    NotResident,
-}
+use crate::{Lookup, MissingSample, NaturalSample, VoxelError};
 
 /// 几何边带使用的自然采样，保留其实际读取的合法世界位置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,21 +10,6 @@ pub struct ExtendedSample {
     /// 恒定法向延拓实际依赖的合法采样身份。
     pub source: WorldPos,
 }
-
-/// 插值装配缺少合法世界位置的输入。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MissingSample {
-    /// 尚未驻留的实际依赖位置。
-    pub source: WorldPos,
-}
-
-impl fmt::Display for MissingSample {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "自然采样尚未驻留：{:?}", self.source)
-    }
-}
-
-impl std::error::Error for MissingSample {}
 
 /// 取得相对 Chunk 原点的格心采样，仅用于几何边带求值。
 ///
@@ -201,19 +175,16 @@ impl InterpolationCell {
 
 #[cfg(test)]
 mod tests {
-    use space::{SpaceId, WorldPos};
+    use space::{CHUNK_EDGE, CHUNK_EDGE_I32, SpaceId, WorldPos};
 
     use super::*;
     use crate::NaturalId;
 
+    // 解析平面在格心采样之间回到准确表面且覆盖零材料格。
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "这些解析样例均可被二进制精确表示，要求交点精确恢复"
-    )]
-    fn 解析平面在格心采样之间回到准确表面且覆盖零材料格() {
+    fn analytic_planes_recover_exact_surfaces_and_cover_zero_material_voxels() {
         let chunk = ChunkKey::containing(WorldPos::new(SpaceId(1), [0; 3]));
-        for (height, low, high, fraction) in [(0.0, 96, 160, 0.5), (0.25, 80, 144, 0.75)] {
+        for (height, low, high, fraction) in [(0.0_f64, 96, 160, 0.5), (0.25, 80, 144, 0.75)] {
             let cell = InterpolationCell::gather(chunk, [0, -1, 0], |pos| {
                 let density = if pos.coords[1] < 0 { low } else { high };
                 Lookup::Known(
@@ -221,21 +192,36 @@ mod tests {
                 )
             })
             .unwrap();
-            assert_eq!(cell.local_bounds(), [[0.5, -0.5, 0.5], [1.5, 0.5, 1.5]]);
-            assert_eq!(cell.density_at([0.5, fraction, 0.5]).unwrap(), 128.0);
-            assert_eq!(cell.local_bounds()[0][1] + fraction, height);
+            // 格心端点与解析交点均可精确表示，逐位断言保留精确恢复要求。
+            assert_eq!(
+                cell.local_bounds().map(|point| point.map(f64::to_bits)),
+                [[0.5_f64, -0.5, 0.5], [1.5_f64, 0.5, 1.5]].map(|point| point.map(f64::to_bits))
+            );
+            assert_eq!(
+                cell.density_at([0.5, fraction, 0.5]).unwrap().to_bits(),
+                128.0_f64.to_bits()
+            );
+            assert_eq!(
+                (cell.local_bounds()[0][1] + fraction).to_bits(),
+                height.to_bits()
+            );
             assert!(cell.may_cross_surface());
             assert_eq!(cell.samples()[2].material(), NaturalId(0));
             assert!(cell.candidate_voxels().any(|pos| pos.coords == [0, 0, 0]));
         }
     }
 
+    // 世界两端的多轴边带恒定延拓并保留合法依赖。
     #[test]
-    fn 世界两端的多轴边带恒定延拓并保留合法依赖() {
+    fn multi_axis_world_edges_extend_constantly_and_preserve_valid_dependencies() {
         for edge in [i64::MIN, i64::MAX] {
             let position = WorldPos::new(SpaceId(7), [edge; 3]);
             let chunk = ChunkKey::containing(position);
-            let offset = if edge == i64::MIN { [-2; 3] } else { [33; 3] };
+            let offset = if edge == i64::MIN {
+                [-2; 3]
+            } else {
+                [CHUNK_EDGE_I32 + 1; 3]
+            };
             let sample = NaturalSample::new(NaturalId(0), 144).unwrap();
             let extended = sample_extended(chunk, offset, |source| {
                 assert_eq!(source, position);
@@ -256,11 +242,12 @@ mod tests {
         }
     }
 
+    // 合法但未驻留的邻居不被边界求值替代。
     #[test]
-    fn 合法但未驻留的邻居不被边界求值替代() {
+    fn valid_nonresident_neighbors_are_not_replaced_by_boundary_extension() {
         let chunk = ChunkKey::containing(WorldPos::new(SpaceId(0), [0; 3]));
-        let missing = WorldPos::new(SpaceId(0), [32, 0, 0]);
-        let result = InterpolationCell::gather(chunk, [31, 0, 0], |pos| {
+        let missing = WorldPos::new(SpaceId(0), [CHUNK_EDGE, 0, 0]);
+        let result = InterpolationCell::gather(chunk, [CHUNK_EDGE_I32 - 1, 0, 0], |pos| {
             if pos == missing {
                 Lookup::NotResident
             } else {
@@ -269,24 +256,27 @@ mod tests {
         });
         assert_eq!(result.unwrap_err(), MissingSample { source: missing });
         let edge = ChunkKey::containing(WorldPos::new(SpaceId(0), [i64::MAX; 3]));
-        assert!(sample_extended(edge, [33; 3], |_| Lookup::NotResident).is_err());
+        assert!(sample_extended(edge, [CHUNK_EDGE_I32 + 1; 3], |_| Lookup::NotResident).is_err());
     }
 
+    // 单元覆盖跨越归属边界且插值不接受非法参数。
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "半格端点可被二进制精确表示，不使用近似比较掩盖偏移"
-    )]
-    fn 单元覆盖跨越归属边界且插值不接受非法参数() {
+    fn cells_cover_chunk_boundaries_and_reject_invalid_interpolation() {
         let chunk = ChunkKey::containing(WorldPos::new(SpaceId(0), [0; 3]));
-        let cell = InterpolationCell::gather(chunk, [31, 0, 0], |pos| {
+        let cell = InterpolationCell::gather(chunk, [CHUNK_EDGE_I32 - 1, 0, 0], |pos| {
             Lookup::Known(NaturalSample::saturated(NaturalId(u16::from(
-                pos.coords[0] == 31,
+                pos.coords[0] == CHUNK_EDGE - 1,
             ))))
         })
         .unwrap();
-        assert_eq!(cell.local_bounds()[1][0], 32.5);
-        assert!(cell.candidate_voxels().any(|pos| pos.coords[0] == 32));
+        assert_eq!(
+            cell.local_bounds()[1][0].to_bits(),
+            (f64::from(CHUNK_EDGE_I32) + 0.5).to_bits()
+        );
+        assert!(
+            cell.candidate_voxels()
+                .any(|pos| pos.coords[0] == CHUNK_EDGE)
+        );
         for value in [f64::NAN, f64::INFINITY, -0.1, 1.1] {
             assert_eq!(
                 cell.density_at([value, 0.0, 0.0]),

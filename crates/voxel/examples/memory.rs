@@ -1,4 +1,4 @@
-//! 输出 M2 固定数据集的单快照可达内存，不估计分配器元数据与跨快照总驻留。
+//! 输出固定数据集的单快照可达内存，不估计分配器元数据与跨快照总驻留。
 
 use voxel::{BlockId, ChunkData, NaturalId, NaturalSample, VoxelSample};
 

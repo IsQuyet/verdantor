@@ -1,47 +1,6 @@
 use std::num::NonZeroU16;
 
-use crate::VoxelError;
-
-mod sealed {
-    pub trait Sealed {}
-}
-
-/// 调色板可保存的三类编号，编号 0 均表示该列没有内容。
-///
-/// 此 trait 由本 crate 封闭实现，不能将任意数值当作第四种体素列。
-pub trait ColumnId: sealed::Sealed + Copy + Eq + std::fmt::Debug + Send + Sync {
-    /// 没有内容的编号。
-    const NONE: Self;
-
-    /// 编号在其列内的数值，不包含内容上下文身份。
-    fn raw(self) -> u16;
-}
-
-macro_rules! define_id {
-    ($name:ident, $description:literal) => {
-        #[doc = $description]
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-        pub struct $name(pub u16);
-
-        impl sealed::Sealed for $name {}
-        impl ColumnId for $name {
-            const NONE: Self = Self(0);
-            fn raw(self) -> u16 {
-                self.0
-            }
-        }
-    };
-}
-
-define_id!(
-    NaturalId,
-    "自然材料的运行时编号，只在绑定的内容快照中有意义。"
-);
-define_id!(BlockId, "方块状态的运行时编号，与自然材料和液体编号独立。");
-define_id!(
-    LiquidId,
-    "液体状态的运行时编号，形态与等级由内容状态表解释。"
-);
+use crate::{BlockId, LiquidId, NaturalId, VoxelError};
 
 /// 格心处的合法自然采样。
 ///
@@ -175,8 +134,9 @@ pub trait SampleRules {
 mod tests {
     use super::*;
 
+    // 所有密度与材料组合严格遵循同一关系。
     #[test]
-    fn 所有密度与材料组合严格遵循同一关系() {
+    fn all_density_material_pairs_follow_the_same_invariant() {
         for material in [NaturalId(0), NaturalId(1), NaturalId(u16::MAX)] {
             for density in 0..=u8::MAX {
                 let sample = NaturalSample::new(material, density);
@@ -188,8 +148,9 @@ mod tests {
         }
     }
 
+    // 密度构造器从内部材料选择生成同一条合法关系。
     #[test]
-    fn 密度构造器从内部材料选择生成同一条合法关系() {
+    fn density_constructor_uses_inside_material_to_preserve_the_invariant() {
         for material in [NonZeroU16::MIN, NonZeroU16::new(u16::MAX).unwrap()] {
             for density in 0..=u8::MAX {
                 let sample = NaturalSample::from_density(density, material);
@@ -199,8 +160,9 @@ mod tests {
         }
     }
 
+    // 默认密度由材料恢复但详细外部密度并非空气默认值。
     #[test]
-    fn 默认密度由材料恢复但详细外部密度并非空气默认值() {
+    fn materials_restore_default_density_without_erasing_detailed_outside_samples() {
         assert_eq!(NaturalSample::saturated(NaturalId(0)), NaturalSample::AIR);
         assert_eq!(NaturalSample::saturated(NaturalId(9)).density(), 0);
         let outside = NaturalSample::new(NaturalId(0), 144).unwrap();

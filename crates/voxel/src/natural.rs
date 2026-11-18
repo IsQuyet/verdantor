@@ -118,8 +118,9 @@ mod tests {
 
     use super::*;
 
+    // 自然材料全零仍保留详细密度且整理无损。
     #[test]
-    fn 自然材料全零仍保留详细密度且整理无损() {
+    fn zero_materials_preserve_detailed_density_through_compaction() {
         let samples = std::array::from_fn(|index| {
             NaturalSample::new(NaturalId(0), if index == 0 { 144 } else { 255 }).unwrap()
         });
@@ -133,8 +134,9 @@ mod tests {
         assert_eq!(decoded, samples);
     }
 
+    // 平面详细采样形成三百二十字节载荷。
     #[test]
-    fn 平面详细采样形成三百二十字节载荷() {
+    fn detailed_plane_samples_use_a_320_byte_density_payload() {
         let samples = std::array::from_fn(|index| {
             let y = index / 8 % 8;
             let density = [0, 0, 32, 96, 160, 224, 255, 255][y];
@@ -148,27 +150,38 @@ mod tests {
         }
     }
 
-    proptest! {
-        #[test]
-        fn 自然批量编辑与朴素采样数组一致(
-            edits in prop::collection::vec((0_u16..512, any::<u8>(), 1_u16..=u16::MAX), 0..1000),
-        ) {
-            let mut values = [NaturalSample::AIR; BRICK_VOLUME];
-            let edits: Vec<_> = edits.into_iter().map(|(index, density, material)| {
+    fn check_natural_batch_edits(
+        edits: Vec<(u16, u8, u16)>,
+    ) -> proptest::test_runner::TestCaseResult {
+        let mut values = [NaturalSample::AIR; BRICK_VOLUME];
+        let edits: Vec<_> = edits
+            .into_iter()
+            .map(|(index, density, material)| {
                 let index = BrickIndex::new(index).unwrap();
                 let material = NaturalId(if density < 128 { material } else { 0 });
                 let sample = NaturalSample::new(material, density).unwrap();
                 values[index.linear()] = sample;
                 (index, sample)
-            }).collect();
-            let original = NaturalBrick::uniform(NaturalSample::AIR);
-            let brick = original.edited(&edits);
-            let compact = brick.compacted();
-            for index in BrickIndex::all() {
-                prop_assert_eq!(original.get(index), NaturalSample::AIR);
-                prop_assert_eq!(brick.get(index), values[index.linear()]);
-                prop_assert_eq!(compact.get(index), values[index.linear()]);
-            }
+            })
+            .collect();
+        let original = NaturalBrick::uniform(NaturalSample::AIR);
+        let brick = original.edited(&edits);
+        let compact = brick.compacted();
+        for index in BrickIndex::all() {
+            prop_assert_eq!(original.get(index), NaturalSample::AIR);
+            prop_assert_eq!(brick.get(index), values[index.linear()]);
+            prop_assert_eq!(compact.get(index), values[index.linear()]);
+        }
+        Ok(())
+    }
+
+    proptest! {
+        // 自然批量编辑与朴素采样数组一致。
+        #[test]
+        fn natural_batch_edits_match_a_plain_sample_array(
+            edits in prop::collection::vec((0_u16..512, any::<u8>(), 1_u16..=u16::MAX), 0..1000),
+        ) {
+            check_natural_batch_edits(edits)?;
         }
     }
 }

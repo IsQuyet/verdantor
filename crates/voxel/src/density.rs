@@ -100,8 +100,9 @@ mod tests {
     use super::*;
     use crate::NaturalId;
 
+    // 密度档位来自实际差异字节且切换无损。
     #[test]
-    fn 密度档位来自实际差异字节且切换无损() {
+    fn density_encoding_tracks_actual_payload_bytes_without_loss() {
         for (count, encoding, bytes) in [
             (0, DensityEncoding::Default, 0),
             (1, DensityEncoding::Bitmap, 65),
@@ -134,19 +135,27 @@ mod tests {
         );
     }
 
+    fn check_sample_round_trip(values: &[u8]) -> proptest::test_runner::TestCaseResult {
+        let samples = std::array::from_fn(|index| {
+            let density = values[index];
+            NaturalSample::new(NaturalId(u16::from(density < 128)), density).unwrap()
+        });
+        let payload = DensityPayload::encode(&samples);
+        for index in BrickIndex::all() {
+            let sample = samples[index.linear()];
+            let default = NaturalSample::saturated(sample.material()).density();
+            prop_assert_eq!(payload.get(index, default), sample.density());
+        }
+        Ok(())
+    }
+
     proptest! {
+        // 任意合法采样能逐格无损读取。
         #[test]
-        fn 任意合法采样能逐格无损读取(values in prop::collection::vec(any::<u8>(), BRICK_VOLUME)) {
-            let samples = std::array::from_fn(|index| {
-                let density = values[index];
-                NaturalSample::new(NaturalId(u16::from(density < 128)), density).unwrap()
-            });
-            let payload = DensityPayload::encode(&samples);
-            for index in BrickIndex::all() {
-                let sample = samples[index.linear()];
-                let default = NaturalSample::saturated(sample.material()).density();
-                prop_assert_eq!(payload.get(index, default), sample.density());
-            }
+        fn arbitrary_valid_samples_round_trip_without_loss(
+            values in prop::collection::vec(any::<u8>(), BRICK_VOLUME),
+        ) {
+            check_sample_round_trip(&values)?;
         }
     }
 }

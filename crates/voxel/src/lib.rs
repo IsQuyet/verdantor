@@ -7,22 +7,28 @@ mod chunk;
 mod column;
 mod density;
 mod error;
+mod identity;
 mod index;
+mod lookup;
 mod mask;
+mod memory;
 mod natural;
 mod neighborhood;
 mod palette;
 mod sample;
 
-pub use chunk::{ChunkData, ChunkEditor, ChunkSummary, ColumnKind, ColumnSummary, MemoryUsage};
+pub use chunk::{ChunkData, ChunkEditor, ChunkSummary, ColumnKind, ColumnSummary};
 pub use column::BrickView;
 pub use density::DensityEncoding;
-pub use error::VoxelError;
+pub use error::{MissingSample, VoxelError};
+pub use identity::{BlockId, ColumnId, LiquidId, NaturalId};
 pub use index::{
     BRICK_EDGE, BRICK_VOLUME, BRICKS_PER_CHUNK, BrickIndex, BrickPosition, ChunkIndex,
 };
+pub use lookup::Lookup;
 pub use mask::ColumnMask;
+pub use memory::MemoryUsage;
 pub use natural::NaturalBrick;
-pub use neighborhood::{ExtendedSample, InterpolationCell, Lookup, MissingSample, sample_extended};
+pub use neighborhood::{ExtendedSample, InterpolationCell, sample_extended};
 pub use palette::{IdEncoding, PaletteBrick};
-pub use sample::{BlockId, ColumnId, LiquidId, NaturalId, NaturalSample, SampleRules, VoxelSample};
+pub use sample::{NaturalSample, SampleRules, VoxelSample};

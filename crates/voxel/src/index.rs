@@ -1,4 +1,4 @@
-use space::{BRICK_LEVEL, CHUNK_LEVEL, WorldPos};
+use space::{BRICK_LEVEL, CHUNK_EDGE_U8, CHUNK_LEVEL, WorldPos};
 
 use crate::VoxelError;
 
@@ -8,9 +8,8 @@ pub const BRICK_EDGE: u8 = 1 << BRICK_LEVEL;
 pub const BRICK_VOLUME: usize = 1 << (3 * BRICK_LEVEL);
 /// Chunk 的 Brick 槽位总数。
 pub const BRICKS_PER_CHUNK: usize = 1 << (3 * (CHUNK_LEVEL - BRICK_LEVEL));
-const CHUNK_EDGE: u8 = 1 << CHUNK_LEVEL;
 const CHUNK_VOLUME: u16 = 1 << (3 * CHUNK_LEVEL);
-const BRICKS_PER_AXIS: u8 = CHUNK_EDGE / BRICK_EDGE;
+const BRICKS_PER_AXIS: u8 = CHUNK_EDGE_U8 / BRICK_EDGE;
 
 /// Brick 内的格索引，线性顺序为 `x + 8y + 64z`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -142,7 +141,7 @@ impl ChunkIndex {
     ///
     /// 任一坐标不在 0..32 内时返回错误。
     pub fn from_coords(coords: [u8; 3]) -> Result<Self, VoxelError> {
-        if coords.iter().any(|&value| value >= CHUNK_EDGE) {
+        if coords.iter().any(|&value| value >= CHUNK_EDGE_U8) {
             return Err(VoxelError::IndexOutOfRange);
         }
         let [x, y, z] = coords.map(u16::from);
@@ -159,7 +158,7 @@ impl ChunkIndex {
     #[must_use]
     pub fn coords(self) -> [u8; 3] {
         [0, CHUNK_LEVEL, 2 * CHUNK_LEVEL]
-            .map(|shift| (self.0 >> shift).to_le_bytes()[0] & (CHUNK_EDGE - 1))
+            .map(|shift| (self.0 >> shift).to_le_bytes()[0] & (CHUNK_EDGE_U8 - 1))
     }
 
     /// 取得世界格在其所属 Chunk 内的索引，负坐标同样向下取整归属。
@@ -169,7 +168,7 @@ impl ChunkIndex {
     pub fn containing(pos: WorldPos) -> Self {
         let [x, y, z] = pos
             .coords
-            .map(|coord| u16::from(coord.to_le_bytes()[0] & (CHUNK_EDGE - 1)));
+            .map(|coord| u16::from(coord.to_le_bytes()[0] & (CHUNK_EDGE_U8 - 1)));
         Self(x + (y << CHUNK_LEVEL) + (z << (2 * CHUNK_LEVEL)))
     }
 
@@ -206,13 +205,19 @@ impl ChunkIndex {
 mod tests {
     use proptest::prelude::*;
 
+    use space::{CHUNK_EDGE, CHUNK_EDGE_USIZE};
+
     use super::*;
 
+    // 所有格索引都能分解并恢复且遵循线性顺序。
     #[test]
-    fn 所有格索引都能分解并恢复且遵循线性顺序() {
+    fn voxel_indices_split_and_round_trip_in_linear_order() {
         for index in ChunkIndex::all() {
             let [x, y, z] = index.coords().map(usize::from);
-            assert_eq!(index.linear(), x + 32 * y + 1024 * z);
+            assert_eq!(
+                index.linear(),
+                x + CHUNK_EDGE_USIZE * (y + CHUNK_EDGE_USIZE * z)
+            );
             let (brick, local) = index.split();
             assert_eq!(ChunkIndex::from_brick(brick, local), index);
             assert_eq!(ChunkIndex::from_coords(index.coords()).unwrap(), index);
@@ -227,9 +232,20 @@ mod tests {
         }
     }
 
+    // 世界两端与跨零点的局部索引精确恢复原位置。
     #[test]
-    fn 世界两端与跨零点的局部索引精确恢复原位置() {
-        for value in [i64::MIN, i64::MIN + 31, -33, -32, -1, 0, 31, 32, i64::MAX] {
+    fn local_indices_restore_positions_at_world_edges_and_across_zero() {
+        for value in [
+            i64::MIN,
+            i64::MIN + CHUNK_EDGE - 1,
+            -CHUNK_EDGE - 1,
+            -CHUNK_EDGE,
+            -1,
+            0,
+            CHUNK_EDGE - 1,
+            CHUNK_EDGE,
+            i64::MAX,
+        ] {
             let pos = WorldPos::new(space::SpaceId(1), [value; 3]);
             let local = ChunkIndex::containing(pos).coords();
             assert_eq!(i64::from(local[0]), value.rem_euclid(space::CHUNK_EDGE));
@@ -238,18 +254,36 @@ mod tests {
         }
     }
 
+    fn check_world_voxel_origin(
+        coords: [i64; 3],
+        space: u32,
+    ) -> proptest::test_runner::TestCaseResult {
+        let pos = WorldPos::new(space::SpaceId(space), coords);
+        let key = space::ChunkKey::containing(pos);
+        let local = ChunkIndex::containing(pos);
+        prop_assert_eq!(
+            key.origin()
+                .checked_offset(local.coords().map(i64::from))
+                .unwrap(),
+            pos
+        );
+        Ok(())
+    }
+
     proptest! {
+        // 任意世界格的局部索引都与所属块原点吻合。
         #[test]
-        fn 任意世界格的局部索引都与所属块原点吻合(coords in any::<[i64; 3]>(), space in any::<u32>()) {
-            let pos = WorldPos::new(space::SpaceId(space), coords);
-            let key = space::ChunkKey::containing(pos);
-            let local = ChunkIndex::containing(pos);
-            prop_assert_eq!(key.origin().checked_offset(local.coords().map(i64::from)).unwrap(), pos);
+        fn arbitrary_world_voxels_match_their_chunk_origins(
+            coords in any::<[i64; 3]>(),
+            space in any::<u32>(),
+        ) {
+            check_world_voxel_origin(coords, space)?;
         }
     }
 
+    // 越界索引不被静默截断。
     #[test]
-    fn 越界索引不被静默截断() {
+    fn out_of_range_indices_are_rejected_without_truncation() {
         assert_eq!(BrickIndex::new(512), Err(VoxelError::IndexOutOfRange));
         assert_eq!(BrickPosition::new(64), Err(VoxelError::IndexOutOfRange));
         assert_eq!(ChunkIndex::new(32768), Err(VoxelError::IndexOutOfRange));
@@ -259,7 +293,7 @@ mod tests {
             assert!(BrickIndex::from_coords(coords).is_err());
             coords[axis] = 4;
             assert!(BrickPosition::from_coords(coords).is_err());
-            coords[axis] = 32;
+            coords[axis] = CHUNK_EDGE_U8;
             assert!(ChunkIndex::from_coords(coords).is_err());
         }
     }

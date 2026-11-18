@@ -68,8 +68,9 @@ mod tests {
     use super::*;
     use crate::BlockId;
 
+    // 切片位序和计数与线性格索引一致。
     #[test]
-    fn 切片位序和计数与线性格索引一致() {
+    fn slice_bit_order_and_counts_match_linear_voxel_indices() {
         let ids = std::array::from_fn(|index| BlockId(u16::from(index % 3 == 0)));
         let mask = ColumnMask::from_ids(&ids);
         for index in BrickIndex::all() {

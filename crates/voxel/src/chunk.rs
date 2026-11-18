@@ -1,7 +1,7 @@
 use std::{mem::size_of, sync::Arc};
 
 use crate::{
-    BRICK_VOLUME, BlockId, BrickIndex, BrickPosition, BrickView, ChunkIndex, LiquidId,
+    BRICK_VOLUME, BlockId, BrickIndex, BrickPosition, BrickView, ChunkIndex, LiquidId, MemoryUsage,
     NaturalBrick, NaturalSample, PaletteBrick, SampleRules, VoxelSample, column::Column,
 };
 
@@ -40,25 +40,6 @@ pub struct ColumnSummary {
 /// Chunk 的三列内容汇总，顺序为自然、方块、液体。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkSummary(pub [ColumnSummary; 3]);
-
-/// 单个快照可达的内存统计，不跨快照去重。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MemoryUsage {
-    /// 句柄自身占用的字节数。
-    pub inline_bytes: usize,
-    /// 可达对象、容器容量与 Arc 计数器的字节数。
-    ///
-    /// 共享对象在本快照内只计一次，不含分配器元数据与对齐取整。
-    pub heap_bytes: usize,
-}
-
-impl MemoryUsage {
-    /// 句柄与可达堆数据的总字节数。
-    #[must_use]
-    pub const fn total_bytes(self) -> usize {
-        self.inline_bytes + self.heap_bytes
-    }
-}
 
 #[derive(Debug, Clone)]
 struct Chunk {
@@ -480,8 +461,9 @@ impl ChunkEditor {
 mod tests {
     use super::*;
 
+    // 单列写时复制保留其余列和所有旧快照。
     #[test]
-    fn 单列写时复制保留其余列和所有旧快照() {
+    fn column_copy_on_write_preserves_other_columns_and_snapshots() {
         let original = ChunkData::from_fn(|index| VoxelSample {
             block: BlockId(u16::from(index.linear() % 7 == 0)),
             liquid: LiquidId(u16::from(index.linear() % 13 == 0)),
@@ -508,8 +490,9 @@ mod tests {
         assert!(before.liquid.same_storage(&after.liquid));
     }
 
+    // 整理能恢复均匀空气但不能删除外部详细密度。
     #[test]
-    fn 整理能恢复均匀空气但不能删除外部详细密度() {
+    fn compaction_restores_uniform_air_without_discarding_outside_density() {
         let air = ChunkData::uniform(VoxelSample::AIR);
         assert_eq!(air.memory_usage().heap_bytes, 0);
         let mut edit = air.edit();
@@ -526,8 +509,9 @@ mod tests {
         assert_eq!(restored.memory_usage().heap_bytes, 0);
     }
 
+    // 内容校验复用均匀值的证明但仍定位非法混合格。
     #[test]
-    fn 内容校验复用均匀值的证明但仍定位非法混合格() {
+    fn content_validation_reuses_uniform_proofs_and_locates_invalid_mixed_voxels() {
         struct Rules(std::cell::Cell<usize>);
         impl SampleRules for Rules {
             type Error = ();
@@ -554,8 +538,9 @@ mod tests {
         assert_eq!(edit.finish().validate_content(&rules), Err((index, ())));
     }
 
+    // 无变化编辑不分配并保留列身份。
     #[test]
-    fn 无变化编辑不分配并保留列身份() {
+    fn unchanged_edits_preserve_column_identity_without_allocation() {
         let data = ChunkData::uniform(VoxelSample::AIR);
         let mut edit = data.edit();
         let index = ChunkIndex::new(5).unwrap();

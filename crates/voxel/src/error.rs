@@ -1,5 +1,22 @@
 use std::fmt;
 
+use space::WorldPos;
+
+/// 插值装配缺少合法世界位置的输入。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingSample {
+    /// 尚未驻留的实际依赖位置。
+    pub source: WorldPos,
+}
+
+impl fmt::Display for MissingSample {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "自然采样尚未驻留：{:?}", self.source)
+    }
+}
+
+impl std::error::Error for MissingSample {}
+
 /// 体素结构或采样参数不符合约定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VoxelError {
