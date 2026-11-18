@@ -9,13 +9,15 @@ use std::{
 
 use compute::{ComputeExecutor, ComputeTask, SubmitError, TaskEvent, TaskInput};
 use crossbeam_channel::TryRecvError;
-use rayon::{ThreadPool, ThreadPoolBuilder};
+
+use super::support::{isolated, pool};
 
 #[derive(Debug, Default)]
 struct Gate {
     open: Mutex<bool>,
     wake: Condvar,
 }
+
 impl Gate {
     fn wait(&self) {
         let mut open = self.open.lock().unwrap();
@@ -33,7 +35,9 @@ impl Gate {
         self.wake.notify_all();
     }
 }
+
 struct Release(Arc<Gate>);
+
 impl Drop for Release {
     fn drop(&mut self) {
         self.0.release();
@@ -47,6 +51,7 @@ struct Job {
     gate: Option<Arc<Gate>>,
     panic: bool,
 }
+
 #[derive(Debug)]
 struct Output {
     id: u64,
@@ -54,6 +59,7 @@ struct Output {
     thread: ThreadId,
     cancelled: bool,
 }
+
 impl ComputeTask for Job {
     type Scratch = Vec<u8>;
     type Output = Output;
@@ -83,6 +89,7 @@ impl ComputeTask for Job {
         }
     }
 }
+
 fn job(id: u64) -> Job {
     Job {
         id,
@@ -91,17 +98,11 @@ fn job(id: u64) -> Job {
         panic: false,
     }
 }
-fn pool(threads: usize) -> Arc<ThreadPool> {
-    Arc::new(
-        ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .unwrap(),
-    )
-}
+
 fn count(value: usize) -> NonZeroUsize {
     NonZeroUsize::new(value).unwrap()
 }
+
 fn receive<K: Copy + Send + 'static, T: ComputeTask>(
     executor: &ComputeExecutor<K, T>,
 ) -> TaskEvent<K, T::Output> {
@@ -115,8 +116,9 @@ fn receive<K: Copy + Send + 'static, T: ComputeTask>(
     }
 }
 
+// 执行与未消费回报都占容量且拒绝时保留标签和原输入。
 #[test]
-fn 执行与未消费回报都占容量且拒绝时保留标签和原输入() {
+fn execution_and_unconsumed_results_hold_capacity_and_rejection_preserves_input() {
     let gate = Arc::new(Gate::default());
     let release = Release(Arc::clone(&gate));
     let (started, receiver) = mpsc::channel();
@@ -157,6 +159,7 @@ fn 执行与未消费回报都占容量且拒绝时保留标签和原输入() {
 
 #[derive(Debug)]
 struct Counter;
+
 impl ComputeTask for Counter {
     type Scratch = usize;
     type Output = (usize, ThreadId);
@@ -169,8 +172,9 @@ impl ComputeTask for Counter {
     }
 }
 
+// 不同工作类型复用同一线程预算但不混用缓冲或回报容量。
 #[test]
-fn 不同工作类型复用同一线程预算但不混用缓冲或回报容量() {
+fn task_types_share_threads_without_sharing_scratch_or_result_capacity() {
     let shared = pool(1);
     let first = ComputeExecutor::new(Arc::clone(&shared), count(1));
     let second = ComputeExecutor::new(shared, count(1));
@@ -191,8 +195,9 @@ fn 不同工作类型复用同一线程预算但不混用缓冲或回报容量()
     }
 }
 
+// 计算故障保留原标签并让排队任务取消且拒绝后续接纳。
 #[test]
-fn 计算故障保留原标签并让排队任务取消且拒绝后续接纳() {
+fn task_failure_preserves_keys_cancels_queued_work_and_rejects_new_input() {
     let gate = Arc::new(Gate::default());
     let release = Release(Arc::clone(&gate));
     let (started, receiver) = mpsc::channel();
@@ -237,8 +242,9 @@ fn 计算故障保留原标签并让排队任务取消且拒绝后续接纳() {
     ));
 }
 
+// 池内关闭退还凭证并在池外交回取消结果。
 #[test]
-fn 池内关闭退还凭证并在池外交回取消结果() {
+fn shutdown_inside_the_pool_returns_a_receipt_for_waiting_outside() {
     let shared = pool(1);
     let worker_pool = Arc::clone(&shared);
     let (sender, receiver) = mpsc::channel();
@@ -260,20 +266,24 @@ fn 池内关闭退还凭证并在池外交回取消结果() {
 }
 
 struct DropFault;
+
 impl Default for DropFault {
     fn default() -> Self {
         Self
     }
 }
+
 impl Drop for DropFault {
     fn drop(&mut self) {
         panic!("私有工作缓冲释放故障");
     }
 }
+
 struct CleanupJob {
     gate: Arc<Gate>,
     started: mpsc::Sender<()>,
 }
+
 impl ComputeTask for CleanupJob {
     type Scratch = DropFault;
     type Output = ();
@@ -284,42 +294,16 @@ impl ComputeTask for CleanupJob {
     fn cancel(self) {}
 }
 
+// 关闭后私有缓冲的最后引用在捕获边界内释放。
 #[test]
-fn 关闭后私有缓冲的最后引用在捕获边界内释放() {
-    const CHILD: &str = "VERDANTOR_COMPUTE_CLEANUP_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let name = std::any::type_name_of_val(&关闭后私有缓冲的最后引用在捕获边界内释放);
-        let name = name.rsplit("::").next().unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name])
-            .env(CHILD, "1")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                let output = child.wait_with_output().unwrap();
-                assert!(
-                    status.success(),
-                    "{}{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                return;
-            }
-            if Instant::now() >= deadline {
-                child.kill().unwrap();
-                let output = child.wait_with_output().unwrap();
-                panic!(
-                    "私有缓冲关闭超时：{}{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+fn shutdown_releases_the_last_scratch_reference_inside_the_panic_boundary() {
+    if isolated(
+        std::any::type_name_of_val(
+            &shutdown_releases_the_last_scratch_reference_inside_the_panic_boundary,
+        ),
+        "VERDANTOR_COMPUTE_CLEANUP_CHILD",
+    ) {
+        return;
     }
     let shared = pool(1);
     let gate = Arc::new(Gate::default());

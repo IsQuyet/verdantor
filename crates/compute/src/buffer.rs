@@ -10,6 +10,7 @@ pub(crate) struct ScratchValue<S> {
     value: Option<S>,
     state: Arc<State>,
 }
+
 impl<S> ScratchValue<S> {
     pub(crate) fn new(value: S, state: Arc<State>) -> Self {
         Self {
@@ -25,6 +26,7 @@ impl<S> ScratchValue<S> {
         self.value.take().and_then(drop_value)
     }
 }
+
 impl<S> Drop for ScratchValue<S> {
     fn drop(&mut self) {
         if let Some(value) = self.value.take()

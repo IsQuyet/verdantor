@@ -21,6 +21,7 @@ pub struct TaskInput<K, T> {
     pub(crate) key: K,
     pub(crate) task: T,
 }
+
 impl<K: Copy, T> TaskInput<K, T> {
     /// 标签由领域所有者从输入事实派生，本层不分配世界或区域身份。
     pub const fn new(key: K, task: T) -> Self {
@@ -46,6 +47,7 @@ pub enum SubmitError<K, T> {
     /// 任务域已发生致命计算故障。
     Failed(TaskInput<K, T>),
 }
+
 impl<K, T> SubmitError<K, T> {
     /// 收回未接纳的输入，由领域入口决定重试或取消。
     pub fn into_input(self) -> TaskInput<K, T> {

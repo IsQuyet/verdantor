@@ -54,8 +54,9 @@ mod tests {
         }
     }
 
+    // 非字符串载荷清理的再次异常不会逃出诊断边界。
     #[test]
-    fn 非字符串载荷清理的再次异常不会逃出诊断边界() {
+    fn secondary_payload_cleanup_panics_stay_inside_the_diagnostic_boundary() {
         let message = panic_message(Box::new(BadPayload));
         assert!(message.contains("载荷清理时再次 panic"));
         assert_eq!(panic_message(Box::new(7_u8)), "捕获到非字符串 panic");
@@ -74,8 +75,9 @@ mod tests {
         }
     }
 
+    // 未知二级载荷明确放弃清理而不触发第三次异常。
     #[test]
-    fn 未知二级载荷明确放弃清理而不触发第三次异常() {
+    fn unknown_secondary_payloads_are_retained_without_triggering_a_third_panic() {
         let message = panic_message(Box::new(UnknownSecondary));
         assert!(message.contains("已放弃析构未知二级载荷"));
     }

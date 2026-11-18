@@ -19,6 +19,7 @@ pub(crate) struct State {
     stopping: AtomicBool,
     cleanup: Mutex<Option<String>>,
 }
+
 impl State {
     pub(crate) fn cleanup_failed(&self, message: String) {
         self.failed.store(true, Ordering::Release);
@@ -39,18 +40,23 @@ impl State {
             .take()
     }
 }
+
 struct StopOnDrop(Arc<State>);
+
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
         self.0.stopping.store(true, Ordering::Release);
     }
 }
+
 struct Permit(Arc<State>);
+
 impl Drop for Permit {
     fn drop(&mut self) {
         self.0.accepted.fetch_sub(1, Ordering::AcqRel);
     }
 }
+
 struct Finished<K, O> {
     event: TaskEvent<K, O>,
     permit: Permit,
@@ -71,6 +77,7 @@ pub struct ComputeExecutor<K, T: ComputeTask> {
     state: Arc<State>,
     scratch: Arc<Mutex<Vec<ScratchValue<T::Scratch>>>>,
 }
+
 impl<K: Copy + Send + 'static, T: ComputeTask> ComputeExecutor<K, T> {
     /// 将一种私有工作接入共享池，来源与用途由调用方的领域入口校验。
     #[must_use]
@@ -254,6 +261,7 @@ pub struct ComputeShutdown<K, O> {
     receiver: Receiver<Finished<K, O>>,
     state: Arc<State>,
 }
+
 impl<K, O> fmt::Debug for ComputeShutdown<K, O> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -262,6 +270,7 @@ impl<K, O> fmt::Debug for ComputeShutdown<K, O> {
             .finish_non_exhaustive()
     }
 }
+
 impl<K, O> ComputeShutdown<K, O> {
     /// 等待所有工作发送端退出，逐个释放 permit 后交回未消费结果。
     ///
