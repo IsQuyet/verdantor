@@ -149,12 +149,13 @@ fn local_delta(coords: [Coord; 3], origin: [Coord; 3]) -> Result<[i32; 3], Space
 mod tests {
     use proptest::prelude::*;
 
-    use crate::{CHUNK_EDGE, SpaceId};
+    use crate::{CHUNK_EDGE, CHUNK_EDGE_I32, SpaceId};
 
     use super::*;
 
+    // 只接受对齐的锚点。
     #[test]
-    fn 只接受对齐的锚点() {
+    fn frame_anchors_must_be_chunk_aligned() {
         for axis in 0..3 {
             let mut coords = [0; 3];
             coords[axis] = -1;
@@ -169,8 +170,9 @@ mod tests {
         }
     }
 
+    // 不同空间的局部换算和重定位被拒绝。
     #[test]
-    fn 不同空间的局部换算和重定位被拒绝() {
+    fn local_conversion_and_rebasing_reject_different_spaces() {
         let a = Frame::new(WorldPos::new(SpaceId(0), [0; 3])).unwrap();
         let b = Frame::new(WorldPos::new(SpaceId(1), [0; 3])).unwrap();
         assert_eq!(a.to_local_voxel(b.anchor()), Err(SpaceError::SpaceMismatch));
@@ -188,8 +190,9 @@ mod tests {
         );
     }
 
+    // 局部坐标恰好覆盖 i32 范围而不截断。
     #[test]
-    fn 局部坐标恰好覆盖_i32_范围而不截断() {
+    fn local_coordinates_preserve_the_full_i32_range() {
         let frame = Frame::new(WorldPos::new(SpaceId(0), [0; 3])).unwrap();
         for value in [i32::MIN, i32::MAX] {
             let pos = WorldPos::new(SpaceId(0), [i64::from(value); 3]);
@@ -213,8 +216,9 @@ mod tests {
         }
     }
 
+    // 跨越整个世界的差值不在减法中溢出。
     #[test]
-    fn 跨越整个世界的差值不在减法中溢出() {
+    fn world_spanning_deltas_do_not_overflow_during_subtraction() {
         let low = Frame::new(WorldPos::new(SpaceId(0), [i64::MIN; 3])).unwrap();
         let high = Frame::new(WorldPos::new(SpaceId(0), [i64::MAX - 31; 3])).unwrap();
         assert_eq!(
@@ -227,8 +231,9 @@ mod tests {
         );
     }
 
+    // 局部坐标也不能指向世界之外。
     #[test]
-    fn 局部坐标也不能指向世界之外() {
+    fn local_coordinates_cannot_point_outside_the_world() {
         let low = Frame::new(WorldPos::new(SpaceId(0), [i64::MIN; 3])).unwrap();
         let high = Frame::new(WorldPos::new(SpaceId(0), [i64::MAX - 31; 3])).unwrap();
         assert_eq!(
@@ -253,8 +258,9 @@ mod tests {
         );
     }
 
+    // 换锚点后局部结果溢出也明确报错。
     #[test]
-    fn 换锚点后局部结果溢出也明确报错() {
+    fn rebasing_rejects_out_of_range_local_results() {
         let source = Frame::new(WorldPos::new(SpaceId(0), [0; 3])).unwrap();
         let target = source.shifted(LocalChunk([-1; 3])).unwrap();
         assert_eq!(
@@ -268,61 +274,100 @@ mod tests {
     }
 
     proptest! {
+        // 任意世界位置经所属块参考系往返不丢失。
         #[test]
-        fn 任意世界位置经所属块参考系往返不丢失(
+        fn world_positions_round_trip_through_their_containing_chunk_frame(
             coords in any::<[i64; 3]>(),
             space in any::<u32>(),
         ) {
-            let pos = WorldPos::new(SpaceId(space), coords);
-            let key = ChunkKey::containing(pos);
-            let frame = Frame::from(key);
-            let local = frame.to_local_voxel(pos).unwrap();
-            prop_assert!(local.0.iter().all(|value| (0..32).contains(value)));
-            prop_assert_eq!(frame.to_world_voxel(local).unwrap(), pos);
-            prop_assert_eq!(frame.to_local_chunk(key).unwrap(), LocalChunk([0; 3]));
-            prop_assert_eq!(frame.to_world_chunk(LocalChunk([0; 3])).unwrap(), key);
+            check_world_positions_round_trip_through_their_containing_chunk_frame(coords, space)?;
         }
 
+        // 局部格恢复与宽整数计算一致。
         #[test]
-        fn 局部格恢复与宽整数计算一致(
+        fn local_voxel_recovery_matches_wide_integer_arithmetic(
             coords in any::<[i64; 3]>(),
             local in any::<[i32; 3]>(),
         ) {
-            let frame = Frame::from(ChunkKey::containing(WorldPos::new(SpaceId(0), coords)));
-            let expected: [i128; 3] = std::array::from_fn(|axis| {
-                i128::from(frame.anchor().coords[axis]) + i128::from(local[axis])
-            });
-            let fits = expected.iter().all(|&value| i64::try_from(value).is_ok());
-            let result = frame.to_world_voxel(LocalVoxel(local));
-            prop_assert_eq!(result.is_ok(), fits);
-            if let Ok(pos) = result {
-                prop_assert_eq!(pos.coords.map(i128::from), expected);
-                prop_assert_eq!(frame.to_local_voxel(pos).unwrap(), LocalVoxel(local));
-            }
+            check_local_voxel_recovery_matches_wide_integer_arithmetic(coords, local)?;
         }
 
+        // 整块换锚点保持格位置和块身份不变。
         #[test]
-        fn 整块换锚点保持格位置和块身份不变(
+        fn chunk_aligned_rebasing_preserves_voxels_and_chunk_identities(
             coords in any::<[i64; 3]>(),
             shift in prop::array::uniform3(-1024_i32..1024),
             voxel in prop::array::uniform3(-100_000_i32..100_000),
             chunk in prop::array::uniform3(-1024_i32..1024),
         ) {
-            let source = Frame::from(ChunkKey::containing(WorldPos::new(SpaceId(0), coords)));
-            if let (Ok(target), Ok(world), Ok(key)) = (
-                source.shifted(LocalChunk(shift)),
-                source.to_world_voxel(LocalVoxel(voxel)),
-                source.to_world_chunk(LocalChunk(chunk)),
-            ) {
-                let rebased_voxel = source.rebase_voxel(LocalVoxel(voxel), target).unwrap();
-                let rebased_chunk = source.rebase_chunk(LocalChunk(chunk), target).unwrap();
-                prop_assert_eq!(target.to_world_voxel(rebased_voxel).unwrap(), world);
-                prop_assert_eq!(target.to_world_chunk(rebased_chunk).unwrap(), key);
-                for axis in 0..3 {
-                    prop_assert_eq!(i64::from(rebased_voxel.0[axis]), i64::from(voxel[axis]) - i64::from(shift[axis]) * CHUNK_EDGE);
-                    prop_assert_eq!(rebased_chunk.0[axis], chunk[axis] - shift[axis]);
-                }
+            check_chunk_aligned_rebasing_preserves_voxels_and_chunk_identities(
+                coords, shift, voxel, chunk,
+            )?;
+        }
+    }
+
+    fn check_world_positions_round_trip_through_their_containing_chunk_frame(
+        coords: [i64; 3],
+        space: u32,
+    ) -> proptest::test_runner::TestCaseResult {
+        let pos = WorldPos::new(SpaceId(space), coords);
+        let key = ChunkKey::containing(pos);
+        let frame = Frame::from(key);
+        let local = frame.to_local_voxel(pos).unwrap();
+        prop_assert!(
+            local
+                .0
+                .iter()
+                .all(|value| (0..CHUNK_EDGE_I32).contains(value))
+        );
+        prop_assert_eq!(frame.to_world_voxel(local).unwrap(), pos);
+        prop_assert_eq!(frame.to_local_chunk(key).unwrap(), LocalChunk([0; 3]));
+        prop_assert_eq!(frame.to_world_chunk(LocalChunk([0; 3])).unwrap(), key);
+        Ok(())
+    }
+
+    fn check_local_voxel_recovery_matches_wide_integer_arithmetic(
+        coords: [i64; 3],
+        local: [i32; 3],
+    ) -> proptest::test_runner::TestCaseResult {
+        let frame = Frame::from(ChunkKey::containing(WorldPos::new(SpaceId(0), coords)));
+        let expected: [i128; 3] = std::array::from_fn(|axis| {
+            i128::from(frame.anchor().coords[axis]) + i128::from(local[axis])
+        });
+        let fits = expected.iter().all(|&value| i64::try_from(value).is_ok());
+        let result = frame.to_world_voxel(LocalVoxel(local));
+        prop_assert_eq!(result.is_ok(), fits);
+        if let Ok(pos) = result {
+            prop_assert_eq!(pos.coords.map(i128::from), expected);
+            prop_assert_eq!(frame.to_local_voxel(pos).unwrap(), LocalVoxel(local));
+        }
+        Ok(())
+    }
+
+    fn check_chunk_aligned_rebasing_preserves_voxels_and_chunk_identities(
+        coords: [i64; 3],
+        shift: [i32; 3],
+        voxel: [i32; 3],
+        chunk: [i32; 3],
+    ) -> proptest::test_runner::TestCaseResult {
+        let source = Frame::from(ChunkKey::containing(WorldPos::new(SpaceId(0), coords)));
+        if let (Ok(target), Ok(world), Ok(key)) = (
+            source.shifted(LocalChunk(shift)),
+            source.to_world_voxel(LocalVoxel(voxel)),
+            source.to_world_chunk(LocalChunk(chunk)),
+        ) {
+            let rebased_voxel = source.rebase_voxel(LocalVoxel(voxel), target).unwrap();
+            let rebased_chunk = source.rebase_chunk(LocalChunk(chunk), target).unwrap();
+            prop_assert_eq!(target.to_world_voxel(rebased_voxel).unwrap(), world);
+            prop_assert_eq!(target.to_world_chunk(rebased_chunk).unwrap(), key);
+            for axis in 0..3 {
+                prop_assert_eq!(
+                    i64::from(rebased_voxel.0[axis]),
+                    i64::from(voxel[axis]) - i64::from(shift[axis]) * CHUNK_EDGE
+                );
+                prop_assert_eq!(rebased_chunk.0[axis], chunk[axis] - shift[axis]);
             }
         }
+        Ok(())
     }
 }

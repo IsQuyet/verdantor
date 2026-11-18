@@ -74,16 +74,18 @@ mod tests {
 
     use super::*;
 
+    // 同坐标的不同空间不是同一位置。
     #[test]
-    fn 同坐标的不同空间不是同一位置() {
+    fn equal_coordinates_in_different_spaces_are_distinct_positions() {
         assert_ne!(
             WorldPos::new(SpaceId(0), [0; 3]),
             WorldPos::new(SpaceId(1), [0; 3])
         );
     }
 
+    // 每一轴的正负越界都被拒绝。
     #[test]
-    fn 每一轴的正负越界都被拒绝() {
+    fn coordinate_offsets_reject_overflow_on_every_axis() {
         for axis in 0..3 {
             for (edge, step) in [(i64::MIN, -1), (i64::MAX, 1)] {
                 let mut coords = [0; 3];
@@ -98,16 +100,18 @@ mod tests {
         }
     }
 
+    // 不同空间不能直接求偏移。
     #[test]
-    fn 不同空间不能直接求偏移() {
+    fn coordinate_deltas_reject_different_spaces() {
         assert_eq!(
             WorldPos::new(SpaceId(0), [0; 3]).checked_delta_from(WorldPos::new(SpaceId(1), [0; 3])),
             Err(SpaceError::SpaceMismatch)
         );
     }
 
+    // 极远两点的差值不回绕。
     #[test]
-    fn 极远两点的差值不回绕() {
+    fn world_spanning_coordinate_deltas_do_not_wrap() {
         let low = WorldPos::new(SpaceId(0), [i64::MIN; 3]);
         let high = WorldPos::new(SpaceId(0), [i64::MAX; 3]);
         assert_eq!(
@@ -121,39 +125,56 @@ mod tests {
     }
 
     proptest! {
+        // 偏移结果与宽整数计算一致。
         #[test]
-        fn 偏移结果与宽整数计算一致(
+        fn coordinate_offsets_match_wide_integer_arithmetic(
             coords in any::<[i64; 3]>(),
             offset in any::<[i64; 3]>(),
             space in any::<u32>(),
         ) {
-            let expected: [i128; 3] = std::array::from_fn(|axis| {
-                i128::from(coords[axis]) + i128::from(offset[axis])
-            });
-            let fits = expected.iter().all(|&value| i64::try_from(value).is_ok());
-            let result = WorldPos::new(SpaceId(space), coords).checked_offset(offset);
-            prop_assert_eq!(result.is_ok(), fits);
-            if let Ok(pos) = result {
-                prop_assert_eq!(pos.space, SpaceId(space));
-                prop_assert_eq!(pos.coords.map(i128::from), expected);
-            }
+            check_coordinate_offsets_match_wide_integer_arithmetic(coords, offset, space)?;
         }
 
+        // 差值结果与宽整数计算一致。
         #[test]
-        fn 差值结果与宽整数计算一致(
+        fn coordinate_deltas_match_wide_integer_arithmetic(
             coords in any::<[i64; 3]>(),
             origin in any::<[i64; 3]>(),
         ) {
-            let expected: [i128; 3] = std::array::from_fn(|axis| {
-                i128::from(coords[axis]) - i128::from(origin[axis])
-            });
-            let fits = expected.iter().all(|&value| i64::try_from(value).is_ok());
-            let result = WorldPos::new(SpaceId(0), coords)
-                .checked_delta_from(WorldPos::new(SpaceId(0), origin));
-            prop_assert_eq!(result.is_ok(), fits);
-            if let Ok(delta) = result {
-                prop_assert_eq!(delta.map(i128::from), expected);
-            }
+            check_coordinate_deltas_match_wide_integer_arithmetic(coords, origin)?;
         }
+    }
+
+    fn check_coordinate_offsets_match_wide_integer_arithmetic(
+        coords: [i64; 3],
+        offset: [i64; 3],
+        space: u32,
+    ) -> proptest::test_runner::TestCaseResult {
+        let expected: [i128; 3] =
+            std::array::from_fn(|axis| i128::from(coords[axis]) + i128::from(offset[axis]));
+        let fits = expected.iter().all(|&value| i64::try_from(value).is_ok());
+        let result = WorldPos::new(SpaceId(space), coords).checked_offset(offset);
+        prop_assert_eq!(result.is_ok(), fits);
+        if let Ok(pos) = result {
+            prop_assert_eq!(pos.space, SpaceId(space));
+            prop_assert_eq!(pos.coords.map(i128::from), expected);
+        }
+        Ok(())
+    }
+
+    fn check_coordinate_deltas_match_wide_integer_arithmetic(
+        coords: [i64; 3],
+        origin: [i64; 3],
+    ) -> proptest::test_runner::TestCaseResult {
+        let expected: [i128; 3] =
+            std::array::from_fn(|axis| i128::from(coords[axis]) - i128::from(origin[axis]));
+        let fits = expected.iter().all(|&value| i64::try_from(value).is_ok());
+        let result =
+            WorldPos::new(SpaceId(0), coords).checked_delta_from(WorldPos::new(SpaceId(0), origin));
+        prop_assert_eq!(result.is_ok(), fits);
+        if let Ok(delta) = result {
+            prop_assert_eq!(delta.map(i128::from), expected);
+        }
+        Ok(())
     }
 }

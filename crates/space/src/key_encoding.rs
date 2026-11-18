@@ -100,8 +100,9 @@ mod tests {
 
     use super::*;
 
+    // 边界值按数值序排列。
     #[test]
-    fn 边界值按数值序排列() {
+    fn boundary_coordinate_encodings_preserve_numeric_order() {
         let ordered = [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX];
         for pair in ordered.windows(2) {
             assert!(encode_coord(pair[0]) < encode_coord(pair[1]));
@@ -110,8 +111,9 @@ mod tests {
         assert_eq!(encode_coord(i64::MAX), [0xff; ENCODED_COORD_LEN]);
     }
 
+    // 空间编号和三个零坐标的字节布局固定。
     #[test]
-    fn 空间编号和三个零坐标的字节布局固定() {
+    fn zero_coordinate_keys_have_a_fixed_space_and_sector_layout() {
         let key = ChunkKey::new(SpaceId(0x0102_0304), [0; 3]).unwrap();
         let bytes = encode_chunk_key(key);
         assert_eq!(&bytes[..4], &[1, 2, 3, 4]);
@@ -125,8 +127,9 @@ mod tests {
         assert_eq!(&bytes[SECTOR_PREFIX_LEN..], &[0, 0]);
     }
 
+    // morton 码按 xyz 交错且负坐标使用正余数。
     #[test]
-    fn morton_码按_xyz_交错且负坐标使用正余数() {
+    fn morton_bits_interleave_xyz_and_negative_coordinates_use_positive_remainders() {
         for (axis, expected) in [1_u16, 2, 4].into_iter().enumerate() {
             let mut coords = [0; 3];
             coords[axis] = 1;
@@ -146,8 +149,9 @@ mod tests {
         assert_eq!(decode_chunk_key(bytes).unwrap(), key);
     }
 
+    // 同一 sector 内全部块共享前缀且无编码冲突。
     #[test]
-    fn 同一_sector_内全部块共享前缀且无编码冲突() {
+    fn chunks_in_a_sector_share_a_prefix_without_encoding_collisions() {
         let mut seen = vec![false; 1 << 15];
         let first = encode_chunk_key(ChunkKey::new(SpaceId(9), [-32, 64, -64]).unwrap());
         for x in -32..0 {
@@ -169,8 +173,9 @@ mod tests {
         assert!(seen.into_iter().all(|value| value));
     }
 
+    // 解码拒绝保留位和越界 sector。
     #[test]
-    fn 解码拒绝保留位和越界_sector() {
+    fn decoding_rejects_reserved_bits_and_out_of_range_sectors() {
         let valid = encode_chunk_key(ChunkKey::new(SpaceId(0), [0; 3]).unwrap());
         let mut padded = valid;
         padded[SECTOR_PREFIX_LEN] |= 0x80;
@@ -190,8 +195,9 @@ mod tests {
         }
     }
 
+    // 世界端点的持久键可以精确恢复。
     #[test]
-    fn 世界端点的持久键可以精确恢复() {
+    fn persistent_keys_round_trip_at_world_boundaries() {
         for space in [0, u32::MAX] {
             for x in [i64::MIN, -1, 0, i64::MAX] {
                 for y in [i64::MIN, -1, 0, i64::MAX] {
@@ -206,58 +212,120 @@ mod tests {
     }
 
     proptest! {
+        // 块身份编码往返不受距离和空间编号影响。
         #[test]
-        fn 块身份编码往返不受距离和空间编号影响(
+        fn chunk_key_round_trips_preserve_coordinates_and_space(
             coords in any::<[i64; 3]>(),
             space in any::<u32>(),
         ) {
-            let key = ChunkKey::containing(crate::WorldPos::new(SpaceId(space), coords));
-            prop_assert_eq!(decode_chunk_key(encode_chunk_key(key)).unwrap(), key);
+            check_chunk_key_round_trips_preserve_coordinates_and_space(coords, space)?;
         }
 
+        // 任意合法键设置保留位后都被拒绝。
         #[test]
-        fn 任意合法键设置保留位后都被拒绝(
+        fn valid_keys_are_rejected_after_setting_reserved_bits(
             coords in any::<[i64; 3]>(),
             space in any::<u32>(),
         ) {
-            let key = ChunkKey::containing(crate::WorldPos::new(SpaceId(space), coords));
-            let mut bytes = encode_chunk_key(key);
-            bytes[SECTOR_PREFIX_LEN] |= 0x80;
-            prop_assert_eq!(decode_chunk_key(bytes), Err(SpaceError::InvalidChunkKey));
+            check_valid_keys_are_rejected_after_setting_reserved_bits(coords, space)?;
         }
 
+        // 任何可接受的字节都只有一个规范表示。
         #[test]
-        fn 任何可接受的字节都只有一个规范表示(bytes in any::<[u8; ENCODED_CHUNK_KEY_LEN]>()) {
-            if let Ok(key) = decode_chunk_key(bytes) {
-                prop_assert_eq!(encode_chunk_key(key), bytes);
-            }
+        fn accepted_key_bytes_have_a_unique_canonical_encoding(
+            bytes in any::<[u8; ENCODED_CHUNK_KEY_LEN]>(),
+        ) {
+            check_accepted_key_bytes_have_a_unique_canonical_encoding(bytes)?;
         }
 
+        // sector 前缀的字节序与空间和区域编号序一致。
         #[test]
-        fn sector_前缀的字节序与空间和区域编号序一致(
+        fn sector_prefix_byte_order_matches_space_and_sector_order(
             a in any::<[i64; 3]>(),
             b in any::<[i64; 3]>(),
             space_a in any::<u32>(),
             space_b in any::<u32>(),
             same_space in any::<bool>(),
         ) {
-            let space_b = if same_space { space_a } else { space_b };
-            let a = ChunkKey::containing(crate::WorldPos::new(SpaceId(space_a), a));
-            let b = ChunkKey::containing(crate::WorldPos::new(SpaceId(space_b), b));
-            let sector_a = a.coords().map(|coord| coord.div_euclid(CHUNKS_PER_SECTOR));
-            let sector_b = b.coords().map(|coord| coord.div_euclid(CHUNKS_PER_SECTOR));
-            let expected = (space_a, sector_a).cmp(&(space_b, sector_b));
-            prop_assert_eq!(encode_chunk_key(a)[..SECTOR_PREFIX_LEN].cmp(&encode_chunk_key(b)[..SECTOR_PREFIX_LEN]), expected);
+            check_sector_prefix_byte_order_matches_space_and_sector_order(
+                a, b, space_a, space_b, same_space,
+            )?;
         }
 
+        // 编码往返还原坐标。
         #[test]
-        fn 编码往返还原坐标(coord: i64) {
-            prop_assert_eq!(decode_coord(encode_coord(coord)), coord);
+        fn coordinate_encoding_round_trips_without_loss(coord: i64) {
+            check_coordinate_encoding_round_trips_without_loss(coord)?;
         }
 
+        // 字节序等于数值序。
         #[test]
-        fn 字节序等于数值序(a: i64, b: i64) {
-            prop_assert_eq!(encode_coord(a).cmp(&encode_coord(b)), a.cmp(&b));
+        fn coordinate_byte_order_matches_numeric_order(a: i64, b: i64) {
+            check_coordinate_byte_order_matches_numeric_order(a, b)?;
         }
+    }
+
+    fn check_chunk_key_round_trips_preserve_coordinates_and_space(
+        coords: [i64; 3],
+        space: u32,
+    ) -> proptest::test_runner::TestCaseResult {
+        let key = ChunkKey::containing(crate::WorldPos::new(SpaceId(space), coords));
+        prop_assert_eq!(decode_chunk_key(encode_chunk_key(key)).unwrap(), key);
+        Ok(())
+    }
+
+    fn check_valid_keys_are_rejected_after_setting_reserved_bits(
+        coords: [i64; 3],
+        space: u32,
+    ) -> proptest::test_runner::TestCaseResult {
+        let key = ChunkKey::containing(crate::WorldPos::new(SpaceId(space), coords));
+        let mut bytes = encode_chunk_key(key);
+        bytes[SECTOR_PREFIX_LEN] |= 0x80;
+        prop_assert_eq!(decode_chunk_key(bytes), Err(SpaceError::InvalidChunkKey));
+        Ok(())
+    }
+
+    fn check_accepted_key_bytes_have_a_unique_canonical_encoding(
+        bytes: [u8; ENCODED_CHUNK_KEY_LEN],
+    ) -> proptest::test_runner::TestCaseResult {
+        if let Ok(key) = decode_chunk_key(bytes) {
+            prop_assert_eq!(encode_chunk_key(key), bytes);
+        }
+        Ok(())
+    }
+
+    fn check_sector_prefix_byte_order_matches_space_and_sector_order(
+        a: [i64; 3],
+        b: [i64; 3],
+        space_a: u32,
+        space_b: u32,
+        same_space: bool,
+    ) -> proptest::test_runner::TestCaseResult {
+        let space_b = if same_space { space_a } else { space_b };
+        let a = ChunkKey::containing(crate::WorldPos::new(SpaceId(space_a), a));
+        let b = ChunkKey::containing(crate::WorldPos::new(SpaceId(space_b), b));
+        let sector_a = a.coords().map(|coord| coord.div_euclid(CHUNKS_PER_SECTOR));
+        let sector_b = b.coords().map(|coord| coord.div_euclid(CHUNKS_PER_SECTOR));
+        let expected = (space_a, sector_a).cmp(&(space_b, sector_b));
+        prop_assert_eq!(
+            encode_chunk_key(a)[..SECTOR_PREFIX_LEN].cmp(&encode_chunk_key(b)[..SECTOR_PREFIX_LEN]),
+            expected
+        );
+        Ok(())
+    }
+
+    fn check_coordinate_encoding_round_trips_without_loss(
+        coord: i64,
+    ) -> proptest::test_runner::TestCaseResult {
+        prop_assert_eq!(decode_coord(encode_coord(coord)), coord);
+        Ok(())
+    }
+
+    fn check_coordinate_byte_order_matches_numeric_order(
+        a: i64,
+        b: i64,
+    ) -> proptest::test_runner::TestCaseResult {
+        prop_assert_eq!(encode_coord(a).cmp(&encode_coord(b)), a.cmp(&b));
+        Ok(())
     }
 }

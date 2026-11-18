@@ -10,8 +10,9 @@ use space::{
     key_encoding::{decode_chunk_key, encode_chunk_key},
 };
 
+// 跨零点的查询区域经过持久键往返仍是原来的覆盖。
 #[test]
-fn 跨零点的查询区域经过持久键往返仍是原来的覆盖() {
+fn cross_zero_query_cover_survives_persistent_key_round_trips() {
     let bounds = VoxelBox::new(
         WorldPos::new(SpaceId(42), [-17, -1, -33]),
         WorldPos::new(SpaceId(42), [16, 0, 0]),
@@ -34,8 +35,9 @@ fn 跨零点的查询区域经过持久键往返仍是原来的覆盖() {
     assert_eq!(restored, regions);
 }
 
+// 跨零点换锚点不改变格位置和它的持久块身份。
 #[test]
-fn 跨零点换锚点不改变格位置和它的持久块身份() {
+fn cross_zero_rebasing_preserves_voxel_positions_and_persistent_chunk_identity() {
     let source = Frame::new(WorldPos::new(SpaceId(2), [-32, 0, 32])).unwrap();
     let target = source.shifted(LocalChunk([2, -1, -2])).unwrap();
     let world = WorldPos::new(SpaceId(2), [-1, 1, 33]);
@@ -53,8 +55,9 @@ fn 跨零点换锚点不改变格位置和它的持久块身份() {
     assert_eq!(target.to_world_chunk(rebased_key).unwrap(), persisted_key);
 }
 
+// 世界边界的位置和区域可持久恢复但不能越界移动。
 #[test]
-fn 世界边界的位置和区域可持久恢复但不能越界移动() {
+fn world_boundary_positions_and_regions_round_trip_but_cannot_move_outside() {
     for coords in [[i64::MIN, 0, i64::MAX], [i64::MAX, i64::MIN, -1]] {
         let pos = WorldPos::new(SpaceId(u32::MAX), coords);
         let key = decode_chunk_key(encode_chunk_key(ChunkKey::containing(pos))).unwrap();
@@ -82,17 +85,26 @@ fn 世界边界的位置和区域可持久恢复但不能越界移动() {
 }
 
 proptest! {
+    // 任意世界位置经编码后的块身份和局部坐标完整恢复。
     #[test]
-    fn 任意世界位置经编码后的块身份和局部坐标完整恢复(
+    fn encoded_chunk_identity_and_local_coordinates_recover_world_positions(
         coords in any::<[i64; 3]>(),
         space in any::<u32>(),
     ) {
-        let world = WorldPos::new(SpaceId(space), coords);
-        let key = ChunkKey::containing(world);
-        let local = Frame::from(key).to_local_voxel(world).unwrap();
-        let restored_key = decode_chunk_key(encode_chunk_key(key)).unwrap();
-        let restored_frame = Frame::from(restored_key);
-        prop_assert_eq!(restored_frame.to_world_voxel(local).unwrap(), world);
-        prop_assert!(RegionId::from(restored_key).contains(world));
+        check_encoded_chunk_identity_and_local_coordinates_recover_world_positions(coords, space)?;
     }
+}
+
+fn check_encoded_chunk_identity_and_local_coordinates_recover_world_positions(
+    coords: [i64; 3],
+    space: u32,
+) -> proptest::test_runner::TestCaseResult {
+    let world = WorldPos::new(SpaceId(space), coords);
+    let key = ChunkKey::containing(world);
+    let local = Frame::from(key).to_local_voxel(world).unwrap();
+    let restored_key = decode_chunk_key(encode_chunk_key(key)).unwrap();
+    let restored_frame = Frame::from(restored_key);
+    prop_assert_eq!(restored_frame.to_world_voxel(local).unwrap(), world);
+    prop_assert!(RegionId::from(restored_key).contains(world));
+    Ok(())
 }

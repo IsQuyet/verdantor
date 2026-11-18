@@ -183,8 +183,9 @@ mod tests {
 
     use super::*;
 
+    // 负坐标按向下取整归属区域。
     #[test]
-    fn 负坐标按向下取整归属区域() {
+    fn negative_coordinates_use_floor_division_for_region_membership() {
         let region =
             RegionId::containing(WorldPos::new(SpaceId(3), [-1, -8, -9]), BRICK_LEVEL).unwrap();
         assert_eq!(region.coords(), [-1, -1, -2]);
@@ -192,8 +193,9 @@ mod tests {
         assert_eq!(region.max_inclusive().coords, [-1, -1, -9]);
     }
 
+    // 最高层级两侧的边界都完整可表示。
     #[test]
-    fn 最高层级两侧的边界都完整可表示() {
+    fn top_level_regions_preserve_both_world_boundaries() {
         let negative = RegionId::new(SpaceId(0), MAX_REGION_LEVEL, [-1; 3]).unwrap();
         let positive = RegionId::new(SpaceId(0), MAX_REGION_LEVEL, [0; 3]).unwrap();
         assert_eq!(negative.min().coords, [i64::MIN; 3]);
@@ -204,8 +206,9 @@ mod tests {
         assert_eq!(positive.parent(), Err(SpaceError::NoParent));
     }
 
+    // 只拒绝越界的层级和区域编号。
     #[test]
-    fn 只拒绝越界的层级和区域编号() {
+    fn region_construction_rejects_invalid_levels_and_out_of_range_coordinates() {
         for level in [64, 255] {
             assert_eq!(
                 RegionId::new(SpaceId(0), level, [0; 3]),
@@ -230,8 +233,9 @@ mod tests {
         }
     }
 
+    // 边界区域没有越过世界的邻居。
     #[test]
-    fn 边界区域没有越过世界的邻居() {
+    fn boundary_regions_reject_neighbors_outside_the_world() {
         for level in 0..=MAX_REGION_LEVEL {
             for axis in 0..3 {
                 for (edge, step) in [(i64::MIN, -1), (i64::MAX, 1)] {
@@ -248,16 +252,18 @@ mod tests {
         }
     }
 
+    // 子区域索引和最小层级有明确错误。
     #[test]
-    fn 子区域索引和最小层级有明确错误() {
+    fn child_queries_report_invalid_indices_and_leaf_regions() {
         let voxel = RegionId::new(SpaceId(0), 0, [0; 3]).unwrap();
         assert_eq!(voxel.child(0), Err(SpaceError::NoChildren));
         assert_eq!(voxel.children(), Err(SpaceError::NoChildren));
         assert_eq!(voxel.child(8), Err(SpaceError::InvalidChildIndex(8)));
     }
 
+    // 原点两侧始终没有共同父区域。
     #[test]
-    fn 原点两侧始终没有共同父区域() {
+    fn regions_on_opposite_sides_of_zero_have_no_common_parent() {
         let mut negative = RegionId::new(SpaceId(0), 0, [-1; 3]).unwrap();
         let mut positive = RegionId::new(SpaceId(0), 0, [0; 3]).unwrap();
         for _ in 0..MAX_REGION_LEVEL {
@@ -268,69 +274,107 @@ mod tests {
     }
 
     proptest! {
+        // 区域端点与宽整数的半开公式一致。
         #[test]
-        fn 区域端点与宽整数的半开公式一致(
+        fn region_endpoints_match_wide_integer_half_open_bounds(
             coords in any::<[i64; 3]>(),
             space in any::<u32>(),
             level in 0_u8..=MAX_REGION_LEVEL,
         ) {
-            let pos = WorldPos::new(SpaceId(space), coords);
-            let region = RegionId::containing(pos, level).unwrap();
-            let edge = 1_i128 << level;
-            for (axis, coord) in coords.into_iter().enumerate() {
-                let index = i128::from(coord).div_euclid(edge);
-                prop_assert_eq!(i128::from(region.coords()[axis]), index);
-                prop_assert_eq!(i128::from(region.min().coords[axis]), index * edge);
-                prop_assert_eq!(i128::from(region.max_inclusive().coords[axis]), (index + 1) * edge - 1);
-            }
-            prop_assert!(region.contains(pos));
-            prop_assert_eq!(RegionId::new(SpaceId(space), level, region.coords()).unwrap(), region);
-            prop_assert!(!region.contains(WorldPos::new(SpaceId(space.wrapping_add(1)), coords)));
+            check_region_endpoints_match_wide_integer_half_open_bounds(coords, space, level)?;
         }
 
+        // 八个子区域不重叠并完整划分父区域。
         #[test]
-        fn 八个子区域不重叠并完整划分父区域(
+        fn eight_children_partition_the_parent_without_overlap(
             coords in any::<[i64; 3]>(),
             level in 1_u8..=MAX_REGION_LEVEL,
         ) {
-            let parent = RegionId::containing(WorldPos::new(SpaceId(2), coords), level).unwrap();
-            let children = parent.children().unwrap();
-            for (index, child) in children.iter().enumerate() {
-                prop_assert_eq!(child.parent().unwrap(), parent);
-                prop_assert!(parent.contains(child.min()));
-                prop_assert!(parent.contains(child.max_inclusive()));
-                for axis in 0..3 {
-                    let half = 1_i128 << (level - 1);
-                    let offset = if index & (1 << axis) == 0 { 0 } else { half };
-                    prop_assert_eq!(i128::from(child.min().coords[axis]), i128::from(parent.min().coords[axis]) + offset);
-                }
-                for other in &children[index + 1..] {
-                    prop_assert_ne!(child, other);
-                    prop_assert!(!child.contains(other.min()));
-                }
-            }
+            check_eight_children_partition_the_parent_without_overlap(coords, level)?;
         }
 
+        // 邻接计算按真实世界边界拒绝越界。
         #[test]
-        fn 邻接计算按真实世界边界拒绝越界(
+        fn region_offsets_reject_neighbors_outside_world_bounds(
             coords in any::<[i64; 3]>(),
             offset in any::<[i64; 3]>(),
             level in 0_u8..=MAX_REGION_LEVEL,
         ) {
-            let region = RegionId::containing(WorldPos::new(SpaceId(0), coords), level).unwrap();
-            let expected: [i128; 3] = std::array::from_fn(|axis| {
-                i128::from(region.coords()[axis]) + i128::from(offset[axis])
-            });
-            let fits = expected.iter().all(|&coord| {
-                coord >= i128::from(i64::MIN >> level) && coord <= i128::from(i64::MAX >> level)
-            });
-            let result = region.checked_offset(offset);
-            prop_assert_eq!(result.is_ok(), fits);
-            if let Ok(neighbor) = result {
-                prop_assert_eq!(neighbor.coords().map(i128::from), expected);
-                prop_assert_eq!(neighbor.level(), region.level());
-                prop_assert_eq!(neighbor.space(), region.space());
+            check_region_offsets_reject_neighbors_outside_world_bounds(coords, offset, level)?;
+        }
+    }
+
+    fn check_region_endpoints_match_wide_integer_half_open_bounds(
+        coords: [i64; 3],
+        space: u32,
+        level: u8,
+    ) -> proptest::test_runner::TestCaseResult {
+        let pos = WorldPos::new(SpaceId(space), coords);
+        let region = RegionId::containing(pos, level).unwrap();
+        let edge = 1_i128 << level;
+        for (axis, coord) in coords.into_iter().enumerate() {
+            let index = i128::from(coord).div_euclid(edge);
+            prop_assert_eq!(i128::from(region.coords()[axis]), index);
+            prop_assert_eq!(i128::from(region.min().coords[axis]), index * edge);
+            prop_assert_eq!(
+                i128::from(region.max_inclusive().coords[axis]),
+                (index + 1) * edge - 1
+            );
+        }
+        prop_assert!(region.contains(pos));
+        prop_assert_eq!(
+            RegionId::new(SpaceId(space), level, region.coords()).unwrap(),
+            region
+        );
+        prop_assert!(!region.contains(WorldPos::new(SpaceId(space.wrapping_add(1)), coords)));
+        Ok(())
+    }
+
+    fn check_eight_children_partition_the_parent_without_overlap(
+        coords: [i64; 3],
+        level: u8,
+    ) -> proptest::test_runner::TestCaseResult {
+        let parent = RegionId::containing(WorldPos::new(SpaceId(2), coords), level).unwrap();
+        let children = parent.children().unwrap();
+        for (index, child) in children.iter().enumerate() {
+            prop_assert_eq!(child.parent().unwrap(), parent);
+            prop_assert!(parent.contains(child.min()));
+            prop_assert!(parent.contains(child.max_inclusive()));
+            for axis in 0..3 {
+                let half = 1_i128 << (level - 1);
+                let offset = if index & (1 << axis) == 0 { 0 } else { half };
+                prop_assert_eq!(
+                    i128::from(child.min().coords[axis]),
+                    i128::from(parent.min().coords[axis]) + offset
+                );
+            }
+            for other in &children[index + 1..] {
+                prop_assert_ne!(child, other);
+                prop_assert!(!child.contains(other.min()));
             }
         }
+        Ok(())
+    }
+
+    fn check_region_offsets_reject_neighbors_outside_world_bounds(
+        coords: [i64; 3],
+        offset: [i64; 3],
+        level: u8,
+    ) -> proptest::test_runner::TestCaseResult {
+        let region = RegionId::containing(WorldPos::new(SpaceId(0), coords), level).unwrap();
+        let expected: [i128; 3] = std::array::from_fn(|axis| {
+            i128::from(region.coords()[axis]) + i128::from(offset[axis])
+        });
+        let fits = expected.iter().all(|&coord| {
+            coord >= i128::from(i64::MIN >> level) && coord <= i128::from(i64::MAX >> level)
+        });
+        let result = region.checked_offset(offset);
+        prop_assert_eq!(result.is_ok(), fits);
+        if let Ok(neighbor) = result {
+            prop_assert_eq!(neighbor.coords().map(i128::from), expected);
+            prop_assert_eq!(neighbor.level(), region.level());
+            prop_assert_eq!(neighbor.space(), region.space());
+        }
+        Ok(())
     }
 }

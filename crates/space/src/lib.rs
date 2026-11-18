@@ -11,7 +11,7 @@ mod position;
 mod region;
 
 pub use bounds::{RegionCover, VoxelBox};
-pub use chunk::{CHUNK_EDGE, ChunkKey};
+pub use chunk::{CHUNK_EDGE, CHUNK_EDGE_I32, CHUNK_EDGE_U8, CHUNK_EDGE_USIZE, ChunkKey};
 pub use error::SpaceError;
 pub use frame::{Frame, LocalChunk, LocalVoxel};
 pub use position::{CELL_EDGE_METERS, Coord, SpaceId, WorldPos};

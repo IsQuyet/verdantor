@@ -163,8 +163,9 @@ mod tests {
 
     use super::*;
 
+    // 不同空间或反向端点不能构成盒子。
     #[test]
-    fn 不同空间或反向端点不能构成盒子() {
+    fn bounds_reject_different_spaces_and_inverted_endpoints() {
         let zero = WorldPos::new(SpaceId(0), [0; 3]);
         assert_eq!(
             VoxelBox::new(zero, WorldPos::new(SpaceId(1), [0; 3])),
@@ -177,8 +178,9 @@ mod tests {
         }
     }
 
+    // 整个世界由八个最高层级区域覆盖。
     #[test]
-    fn 整个世界由八个最高层级区域覆盖() {
+    fn eight_top_level_regions_cover_the_entire_world() {
         let bounds = VoxelBox::new(
             WorldPos::new(SpaceId(0), [i64::MIN; 3]),
             WorldPos::new(SpaceId(0), [i64::MAX; 3]),
@@ -204,8 +206,9 @@ mod tests {
         }
     }
 
+    // 已对齐的盒子不多覆盖相邻区域。
     #[test]
-    fn 已对齐的盒子不多覆盖相邻区域() {
+    fn aligned_bounds_do_not_cover_adjacent_regions() {
         for level in 0..=MAX_REGION_LEVEL {
             for coords in [[-1; 3], [0; 3]] {
                 let region = RegionId::new(SpaceId(0), level, coords).unwrap();
@@ -219,8 +222,9 @@ mod tests {
         }
     }
 
+    // 正边界的单格迭代结束不溢出。
     #[test]
-    fn 正边界的单格迭代结束不溢出() {
+    fn single_voxel_iteration_terminates_at_the_positive_world_boundary() {
         let pos = WorldPos::new(SpaceId(0), [i64::MAX; 3]);
         let bounds = VoxelBox::new(pos, pos).unwrap();
         for level in 0..=MAX_REGION_LEVEL {
@@ -238,8 +242,9 @@ mod tests {
         );
     }
 
+    // 极大覆盖可以只取前几项。
     #[test]
-    fn 极大覆盖可以只取前几项() {
+    fn large_region_covers_remain_lazy() {
         let min = WorldPos::new(SpaceId(0), [i64::MIN; 3]);
         let max = WorldPos::new(SpaceId(0), [i64::MAX; 3]);
         let bounds = VoxelBox::new(min, max).unwrap();
@@ -250,8 +255,9 @@ mod tests {
         }
     }
 
+    // 世界两端的小盒子在每个层级都不漏格。
     #[test]
-    fn 世界两端的小盒子在每个层级都不漏格() {
+    fn small_boundary_boxes_are_fully_covered_at_every_level() {
         for low in [i64::MIN, i64::MAX - 1] {
             let min = WorldPos::new(SpaceId(0), [low; 3]);
             let max = min.checked_offset([1; 3]).unwrap();
@@ -271,8 +277,9 @@ mod tests {
         }
     }
 
+    // 区域覆盖按先横行再切片的顺序迭代。
     #[test]
-    fn 区域覆盖按先横行再切片的顺序迭代() {
+    fn region_cover_iterates_x_before_y_and_z() {
         let min = WorldPos::new(SpaceId(0), [0; 3]);
         let max = WorldPos::new(SpaceId(0), [1; 3]);
         let bounds = VoxelBox::new(min, max).unwrap();
@@ -285,51 +292,81 @@ mod tests {
     }
 
     proptest! {
+        // 区域覆盖与逐格穷举一致。
         #[test]
-        fn 区域覆盖与逐格穷举一致(
+        fn region_cover_matches_exhaustive_voxel_enumeration(
             min in prop::array::uniform3(-20_i64..20),
             size in prop::array::uniform3(1_i64..10),
             level in 0_u8..6,
             space in any::<u32>(),
         ) {
-            let min = WorldPos::new(SpaceId(space), min);
-            let max = min.checked_offset(size.map(|value| value - 1)).unwrap();
-            let bounds = VoxelBox::new(min, max).unwrap();
-            let actual: Vec<_> = bounds.cover_at_level(level).unwrap().collect();
-            let bounded: Vec<_> = bounds.bounded_cover().collect();
-            prop_assert!(bounded.len() <= 8);
-            let mut expected = HashSet::new();
-            for x in min.coords[0]..=max.coords[0] {
-                for y in min.coords[1]..=max.coords[1] {
-                    for z in min.coords[2]..=max.coords[2] {
-                        let pos = WorldPos::new(min.space, [x, y, z]);
-                        expected.insert(RegionId::containing(pos, level).unwrap());
-                        prop_assert_eq!(bounded.iter().filter(|region| region.contains(pos)).count(), 1);
-                    }
-                }
-            }
-            let unique: HashSet<_> = actual.iter().copied().collect();
-            prop_assert_eq!(actual.len(), unique.len());
-            prop_assert_eq!(unique, expected);
-            prop_assert!(bounds.contains(min));
-            prop_assert!(bounds.contains(max));
-            prop_assert!(!bounds.contains(WorldPos::new(SpaceId(space.wrapping_add(1)), min.coords)));
+            check_region_cover_matches_exhaustive_voxel_enumeration(min, size, level, space)?;
         }
 
+        // 任意两端点的有界覆盖都不超过八块。
         #[test]
-        fn 任意两端点的有界覆盖都不超过八块(
+        fn bounded_cover_never_exceeds_eight_regions(
             a in any::<[i64; 3]>(),
             b in any::<[i64; 3]>(),
         ) {
-            let min = std::array::from_fn(|axis| a[axis].min(b[axis]));
-            let max = std::array::from_fn(|axis| a[axis].max(b[axis]));
-            let bounds = VoxelBox::new(WorldPos::new(SpaceId(0), min), WorldPos::new(SpaceId(0), max)).unwrap();
-            let cover: Vec<_> = bounds.bounded_cover().collect();
-            prop_assert!(cover.len() <= 8);
-            for coords in [a, b, min, max] {
-                let pos = WorldPos::new(SpaceId(0), coords);
-                prop_assert_eq!(cover.iter().filter(|region| region.contains(pos)).count(), 1);
+            check_bounded_cover_never_exceeds_eight_regions(a, b)?;
+        }
+    }
+
+    fn check_region_cover_matches_exhaustive_voxel_enumeration(
+        min: [i64; 3],
+        size: [i64; 3],
+        level: u8,
+        space: u32,
+    ) -> proptest::test_runner::TestCaseResult {
+        let min = WorldPos::new(SpaceId(space), min);
+        let max = min.checked_offset(size.map(|value| value - 1)).unwrap();
+        let bounds = VoxelBox::new(min, max).unwrap();
+        let actual: Vec<_> = bounds.cover_at_level(level).unwrap().collect();
+        let bounded: Vec<_> = bounds.bounded_cover().collect();
+        prop_assert!(bounded.len() <= 8);
+        let mut expected = HashSet::new();
+        for x in min.coords[0]..=max.coords[0] {
+            for y in min.coords[1]..=max.coords[1] {
+                for z in min.coords[2]..=max.coords[2] {
+                    let pos = WorldPos::new(min.space, [x, y, z]);
+                    expected.insert(RegionId::containing(pos, level).unwrap());
+                    prop_assert_eq!(
+                        bounded.iter().filter(|region| region.contains(pos)).count(),
+                        1
+                    );
+                }
             }
         }
+        let unique: HashSet<_> = actual.iter().copied().collect();
+        prop_assert_eq!(actual.len(), unique.len());
+        prop_assert_eq!(unique, expected);
+        prop_assert!(bounds.contains(min));
+        prop_assert!(bounds.contains(max));
+        prop_assert!(!bounds.contains(WorldPos::new(SpaceId(space.wrapping_add(1)), min.coords)));
+        Ok(())
+    }
+
+    fn check_bounded_cover_never_exceeds_eight_regions(
+        a: [i64; 3],
+        b: [i64; 3],
+    ) -> proptest::test_runner::TestCaseResult {
+        let min = std::array::from_fn(|axis| a[axis].min(b[axis]));
+        let max = std::array::from_fn(|axis| a[axis].max(b[axis]));
+        let bounds = VoxelBox::new(
+            WorldPos::new(SpaceId(0), min),
+            WorldPos::new(SpaceId(0), max),
+        )
+        .unwrap();
+        let cover: Vec<_> = bounds.bounded_cover().collect();
+        prop_assert!(cover.len() <= 8);
+        for coords in [a, b, min, max] {
+            let pos = WorldPos::new(SpaceId(0), coords);
+            prop_assert_eq!(
+                cover.iter().filter(|region| region.contains(pos)).count(),
+                1
+            );
+        }
+        Ok(())
     }
 }
