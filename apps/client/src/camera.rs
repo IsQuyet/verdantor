@@ -32,7 +32,7 @@ struct FlightInput<'w> {
     keys: Res<'w, ButtonInput<KeyCode>>,
     buttons: Res<'w, ButtonInput<MouseButton>>,
     motion: Res<'w, AccumulatedMouseMotion>,
-    policy: Res<'w, crate::developer_tools::GameInputPolicy>,
+    policy: Res<'w, crate::input::GameInputPolicy>,
 }
 
 fn fly(

@@ -17,12 +17,15 @@ use egui_plot::{Line, Plot, Points};
 use super::{
     clock::DiagnosticsControl,
     model::{
-        CpuMetric, FRAME_HISTORY, GameInputPolicy, GpuSampling, GpuScope, MemoryBasis, MemoryLine,
-        Reading, Telemetry, Unavailable,
+        CpuMetric, FRAME_HISTORY, GpuSampling, GpuScope, MemoryBasis, MemoryLine, Reading,
+        Telemetry, Unavailable,
     },
     state::{PointerOrigin, SavedGameCamera, ToolTab, UiActions, WorkspaceState},
 };
-use crate::camera::FlyCamera;
+use crate::{
+    camera::FlyCamera,
+    input::{ProjectGameInput, UiInputCapture, UiInputRouting},
+};
 
 const CHART_SURFACE: egui::Color32 = egui::Color32::from_rgb(26, 26, 25);
 const CHART_LINE: egui::Color32 = egui::Color32::from_rgb(57, 135, 229);
@@ -30,14 +33,14 @@ const CHART_LINE: egui::Color32 = egui::Color32::from_rgb(57, 135, 229);
 #[derive(Component)]
 struct DeveloperUiCamera;
 
-/// 安装独立的调试 UI 相机、可停靠工作区及游戏输入路由。默认入口应传入 `false`。
+/// 安装独立的调试 UI 相机、可停靠工作区及输入捕获事实。默认入口应传入 `false`。
 ///
 /// UI 在 `PreUpdate` 完成，以便本帧的焦点、拖动和 `Escape` 消费先于游戏 `Update`。
 /// 相机仅负责 UI 合成，Game 标签直接划定现有 `FlyCamera` 的 viewport。
 pub(crate) fn install(app: &mut App, initially_open: bool) {
     app.init_resource::<DiagnosticsControl>()
         .init_resource::<Telemetry>()
-        .init_resource::<GameInputPolicy>()
+        .init_resource::<UiInputRouting>()
         .init_resource::<UiActions>()
         .insert_resource(WorkspaceState::new(initially_open))
         .insert_resource(EguiGlobalSettings {
@@ -51,7 +54,9 @@ pub(crate) fn install(app: &mut App, initially_open: bool) {
         )
         .add_systems(
             PreUpdate,
-            update_workspace.after(EguiPreUpdateSet::BeginPass),
+            update_workspace
+                .after(EguiPreUpdateSet::BeginPass)
+                .before(ProjectGameInput),
         );
     project_collection_control(
         &mut app.world_mut().resource_mut::<DiagnosticsControl>(),
@@ -100,88 +105,159 @@ struct WorkspaceParams<'w, 's> {
             &'static mut EguiContext,
             &'static mut EguiInput,
             &'static mut EguiFullOutput,
-            &'static mut Camera,
         ),
         With<DeveloperUiCamera>,
     >,
+    ui_cameras: Query<'w, 's, &'static mut Camera, With<DeveloperUiCamera>>,
     game_cameras: Query<'w, 's, &'static mut Camera, (With<FlyCamera>, Without<DeveloperUiCamera>)>,
     state: ResMut<'w, WorkspaceState>,
     telemetry: ResMut<'w, Telemetry>,
-    policy: ResMut<'w, GameInputPolicy>,
+    routing: ResMut<'w, UiInputRouting>,
+    failure: Local<'s, Option<&'static str>>,
     actions: ResMut<'w, UiActions>,
     control: ResMut<'w, DiagnosticsControl>,
 }
 
 fn update_workspace(mut params: WorkspaceParams<'_, '_>) {
-    let WorkspaceParams {
-        keys,
-        buttons,
-        windows,
-        contexts,
-        game_cameras,
-        state,
-        telemetry,
-        policy,
-        actions,
-        control,
-    } = &mut params;
-    update_visibility(&mut state.open, keys);
-    project_collection_control(control, state.open);
-    let Ok((mut context, mut input, mut output, mut ui_camera)) = contexts.single_mut() else {
-        **policy = blocked_input();
+    params.routing.0 = None;
+    let Ok(window) = params.windows.single() else {
+        workspace_unavailable(
+            &mut params.state,
+            &mut params.failure,
+            "缺少唯一主窗口",
+            params.game_cameras.single_mut().ok(),
+        );
         return;
     };
-    let Ok(window) = windows.single() else {
-        ui_camera.is_active = false;
-        **policy = blocked_input();
+    let was_open = params.state.open;
+    if window.focused {
+        update_visibility(&mut params.state.open, &mut params.keys);
+    }
+    project_collection_control(&mut params.control, params.state.open);
+    let Ok(mut ui_camera) = params.ui_cameras.single_mut() else {
+        workspace_unavailable(
+            &mut params.state,
+            &mut params.failure,
+            "缺少唯一 UI 相机",
+            params.game_cameras.single_mut().ok(),
+        );
+        return;
+    };
+    ui_camera.is_active = false;
+    let Ok((mut context, mut input, mut output)) = params.contexts.single_mut() else {
+        workspace_unavailable(
+            &mut params.state,
+            &mut params.failure,
+            "缺少唯一 UI 上下文",
+            params.game_cameras.single_mut().ok(),
+        );
         return;
     };
     let ctx = context.get_mut();
-    let mut raw_input = input.take();
-    let zoom = ctx.zoom_factor();
-    if !zoom.is_finite() || zoom <= 0.0 {
-        ui_camera.is_active = false;
-        **policy = blocked_input();
+    let ui_owned_escape = ui_captures_keyboard(ctx);
+    let Some(raw_input) = prepare_ui_input(ctx, &mut input, window) else {
+        workspace_unavailable(
+            &mut params.state,
+            &mut params.failure,
+            "UI 缩放不是有效正数",
+            params.game_cameras.single_mut().ok(),
+        );
         return;
-    }
-    // UI 相机覆盖主窗口。直接使用本帧窗口尺寸，避免首帧或 resize 时依赖上帧相机缓存。
-    raw_input.screen_rect = Some(egui::Rect::from_min_size(
-        egui::Pos2::ZERO,
-        egui::vec2(window.width() / zoom, window.height() / zoom),
+    };
+    *params.failure = None;
+    **output = Some(render_workspace_frame(
+        ctx,
+        raw_input,
+        &mut params.state,
+        &mut params.telemetry,
+        &mut params.actions,
     ));
-    state.game_rect = None;
-    state.game_hovered = false;
-    let mut frame_actions = FrameActions::default();
-    **output = Some(ctx.run_ui(raw_input, |root| {
-        // egui 可能重跑布局，只提交最终 pass 的 Game 区域。菜单动作在 pass 外执行一次。
-        state.game_rect = None;
-        state.game_hovered = false;
-        if state.open {
-            draw_workspace(root, state, telemetry, &mut frame_actions);
-        }
-    }));
-    apply_frame_actions(state, telemetry, actions, &frame_actions);
-    project_collection_control(control, state.open);
-    ui_camera.is_active = state.open;
-
-    if !state.open {
-        state.pointer_origin = PointerOrigin::None;
+    if window.focused {
+        route_escape(
+            &mut params.state.open,
+            was_open,
+            ui_owned_escape,
+            &mut params.keys,
+        );
+    }
+    project_collection_control(&mut params.control, params.state.open);
+    ui_camera.is_active = params.state.open;
+    if !params.state.open {
+        egui::Popup::close_all(ctx);
         ctx.memory_mut(|memory| {
             if let Some(id) = memory.focused() {
                 memory.surrender_focus(id);
             }
         });
-        if let Ok(mut camera) = game_cameras.single_mut() {
-            restore_game_camera(state, &mut camera);
-        }
-        **policy = if window.focused {
-            GameInputPolicy::default()
-        } else {
-            blocked_input()
-        };
+        restore_game_output(&mut params.state, params.game_cameras.single_mut().ok());
         return;
     }
+    let game_visible = project_game_viewport(
+        &mut params.state,
+        params.game_cameras.single_mut().ok(),
+        window,
+        ctx,
+    );
+    let game_owns_press = game_visible
+        && params.state.game_press == Some(egui::PointerButton::Secondary)
+        && !ui_owned_escape
+        && !ui_captures_keyboard(ctx);
+    if window.focused {
+        update_pointer_origin(&mut params.state, &params.buttons, game_owns_press);
+    } else {
+        params.state.pointer_origin = PointerOrigin::None;
+    }
+    params.routing.0 = Some(ui_input_capture(&params.state, game_visible, ctx));
+}
 
+fn prepare_ui_input(
+    ctx: &egui::Context,
+    input: &mut EguiInput,
+    window: &Window,
+) -> Option<egui::RawInput> {
+    let mut input = input.take();
+    let zoom = ctx.zoom_factor();
+    if !zoom.is_finite() || zoom <= 0.0 {
+        return None;
+    }
+    // 使用本帧窗口尺寸，不依赖上一帧相机缓存。
+    input.screen_rect = Some(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(window.width() / zoom, window.height() / zoom),
+    ));
+    Some(input)
+}
+
+fn render_workspace_frame(
+    ctx: &egui::Context,
+    input: egui::RawInput,
+    state: &mut WorkspaceState,
+    telemetry: &mut Telemetry,
+    actions: &mut UiActions,
+) -> egui::FullOutput {
+    let mut frame_actions = FrameActions::default();
+    let output = ctx.run_ui(input, |root| {
+        // 布局可重跑，动作只在最终 pass 之后应用一次。
+        state.game_rect = None;
+        state.game_hovered = false;
+        state.game_press = None;
+        if state.open {
+            draw_workspace(root, state, telemetry, &mut frame_actions);
+        }
+    });
+    apply_frame_actions(state, telemetry, actions, &frame_actions);
+    output
+}
+
+fn project_game_viewport(
+    state: &mut WorkspaceState,
+    camera: Option<Mut<'_, Camera>>,
+    window: &Window,
+    ctx: &egui::Context,
+) -> bool {
+    let Some(mut camera) = camera else {
+        return false;
+    };
     let viewport = state.game_rect.and_then(|rect| {
         physical_viewport(
             rect,
@@ -189,39 +265,58 @@ fn update_workspace(mut params: WorkspaceParams<'_, '_>) {
             UVec2::new(window.physical_width(), window.physical_height()),
         )
     });
-    if let Ok(mut camera) = game_cameras.single_mut() {
-        if state.saved_camera.is_none() {
-            state.saved_camera = Some(SavedGameCamera {
-                viewport: camera.viewport.clone(),
-                is_active: camera.is_active,
-            });
-        }
-        camera.is_active = viewport.is_some()
-            && state
-                .saved_camera
-                .as_ref()
-                .is_some_and(|saved| saved.is_active);
-        camera.viewport = viewport;
+    if state.saved_camera.is_none() {
+        state.saved_camera = Some(SavedGameCamera {
+            viewport: camera.viewport.clone(),
+            is_active: camera.is_active,
+        });
     }
-    update_pointer_origin(state, buttons);
-    **policy = game_input_policy(state, window.focused, ctx);
+    camera.is_active = viewport.is_some()
+        && state
+            .saved_camera
+            .as_ref()
+            .is_some_and(|saved| saved.is_active);
+    camera.viewport = viewport;
+    camera.is_active
 }
 
-fn game_input_policy(
+fn restore_game_output(state: &mut WorkspaceState, camera: Option<Mut<'_, Camera>>) {
+    state.pointer_origin = PointerOrigin::None;
+    state.game_rect = None;
+    state.game_hovered = false;
+    state.game_press = None;
+    if let Some(mut camera) = camera {
+        restore_game_camera(state, &mut camera);
+    }
+}
+
+fn workspace_unavailable(
+    state: &mut WorkspaceState,
+    previous: &mut Option<&'static str>,
+    reason: &'static str,
+    camera: Option<Mut<'_, Camera>>,
+) {
+    if *previous != Some(reason) {
+        warn!("开发工作区不可用：{reason}，恢复游戏输出与窗口焦点路由");
+        *previous = Some(reason);
+    }
+    restore_game_output(state, camera);
+}
+
+fn ui_captures_keyboard(ctx: &egui::Context) -> bool {
+    ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx)
+}
+
+fn ui_input_capture(
     state: &WorkspaceState,
-    window_focused: bool,
+    game_visible: bool,
     ctx: &egui::Context,
-) -> GameInputPolicy {
-    let game_input = window_focused
-        && state.game_hovered
-        && state.pointer_origin != PointerOrigin::Tools
-        && !ctx.egui_wants_keyboard_input()
-        && !ctx.egui_is_using_pointer()
-        && !egui::Popup::is_any_open(ctx);
-    GameInputPolicy {
-        movement: game_input,
-        look: game_input,
-        shortcuts: game_input,
+) -> UiInputCapture {
+    let keyboard_captured = ui_captures_keyboard(ctx);
+    UiInputCapture {
+        game_view_visible: game_visible,
+        keyboard_captured,
+        look_allowed: state.pointer_origin == PointerOrigin::Game && !keyboard_captured,
     }
 }
 
@@ -230,34 +325,32 @@ fn project_collection_control(control: &mut DiagnosticsControl, workspace_open: 
     control.enabled = control.console || control.recording || workspace_open;
 }
 
-fn blocked_input() -> GameInputPolicy {
-    GameInputPolicy {
-        movement: false,
-        look: false,
-        shortcuts: false,
-    }
-}
-
 fn update_visibility(open: &mut bool, keys: &mut ButtonInput<KeyCode>) {
-    let was_open = *open;
     if keys.just_pressed(KeyCode::F3) {
         *open = !*open;
         keys.clear_just_pressed(KeyCode::F3);
     }
+}
+
+fn route_escape(open: &mut bool, was_open: bool, ui_owned: bool, keys: &mut ButtonInput<KeyCode>) {
     if keys.just_pressed(KeyCode::Escape) && (was_open || *open) {
-        *open = false;
-        // 只消费关闭工作区的按下沿，正常游戏的 Escape 仍交给正式退出逻辑。
+        // 当前 pass 先让弹层或键盘焦点处理，工作区仅处理未被该层拥有的 Escape。
+        if !ui_owned {
+            *open = false;
+        }
         keys.clear_just_pressed(KeyCode::Escape);
     }
 }
 
-fn update_pointer_origin(state: &mut WorkspaceState, buttons: &ButtonInput<MouseButton>) {
-    if buttons.get_pressed().next().is_none() {
+fn update_pointer_origin(
+    state: &mut WorkspaceState,
+    buttons: &ButtonInput<MouseButton>,
+    game_owns_press: bool,
+) {
+    if !buttons.pressed(MouseButton::Right) {
         state.pointer_origin = PointerOrigin::None;
-    } else if buttons.get_just_pressed().next().is_some()
-        && state.pointer_origin == PointerOrigin::None
-    {
-        state.pointer_origin = if state.game_hovered {
+    } else if buttons.just_pressed(MouseButton::Right) {
+        state.pointer_origin = if game_owns_press {
             PointerOrigin::Game
         } else {
             PointerOrigin::Tools
@@ -436,6 +529,7 @@ fn draw_workspace(
                 sample_table: &mut state.sample_table,
                 game_rect: &mut state.game_rect,
                 game_hovered: &mut state.game_hovered,
+                game_press: &mut state.game_press,
             };
             DockArea::new(&mut state.dock)
                 .show_leaf_close_all_buttons(false)
@@ -466,6 +560,7 @@ struct ToolViewer<'a> {
     sample_table: &'a mut bool,
     game_rect: &'a mut Option<egui::Rect>,
     game_hovered: &'a mut bool,
+    game_press: &'a mut Option<egui::PointerButton>,
 }
 
 impl TabViewer for ToolViewer<'_> {
@@ -498,12 +593,12 @@ impl TabViewer for ToolViewer<'_> {
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
         if *tab == ToolTab::Game {
             let rect = ui.available_rect_before_wrap();
-            let response = ui.allocate_rect(rect, egui::Sense::hover());
-            if response.hovered()
-                && ui.input(|input| input.pointer.any_pressed())
-                && !ui.ctx().egui_is_using_pointer()
-                && !egui::Popup::is_any_open(ui.ctx())
-            {
+            // 由 egui 的非焦点拖动响应捕获手势，不把“当前悬停”当作持续所有权。
+            let response = ui.allocate_rect(rect, egui::Sense::DRAG);
+            *self.game_press = response
+                .drag_started_by(egui::PointerButton::Secondary)
+                .then_some(egui::PointerButton::Secondary);
+            if response.drag_started() && !egui::Popup::is_any_open(ui.ctx()) {
                 // Game 不申请 egui 键盘焦点。点击时归还工具控件的焦点，避免恢复游戏后仍被捕获。
                 ui.memory_mut(|memory| {
                     if let Some(id) = memory.focused() {
@@ -1355,8 +1450,8 @@ mod tests {
         let output =
             render_test_workspace(&ctx, &mut state, &telemetry, rect.center(), &mut actions);
         assert!(state.game_hovered);
-        let policy = game_input_policy(&state, true, &ctx);
-        assert!(policy.movement && policy.look && policy.shortcuts);
+        let capture = ui_input_capture(&state, true, &ctx);
+        assert!(capture.game_view_visible && !capture.look_allowed && !capture.keyboard_captured);
         assert!(!output.shapes.iter().any(|shape| {
             shape.clip_rect.contains(rect.center())
                 && matches!(&shape.shape, egui::Shape::Rect(rectangle)
@@ -1372,12 +1467,12 @@ mod tests {
         state.game_hovered = true;
         let field_id = egui::Id::new("test_text_input");
         ctx.memory_mut(|memory| memory.request_focus(field_id));
-        let policy = game_input_policy(&state, true, &ctx);
-        assert!(!policy.movement && !policy.look && !policy.shortcuts);
+        let capture = ui_input_capture(&state, true, &ctx);
+        assert!(capture.keyboard_captured && !capture.look_allowed);
         ctx.memory_mut(|memory| memory.surrender_focus(field_id));
         egui::Popup::open_id(&ctx, egui::Id::new("test_menu"));
-        let policy = game_input_policy(&state, true, &ctx);
-        assert!(!policy.movement && !policy.look && !policy.shortcuts);
+        let capture = ui_input_capture(&state, true, &ctx);
+        assert!(capture.keyboard_captured && !capture.look_allowed);
     }
 
     #[test]
@@ -1428,6 +1523,7 @@ mod tests {
         ctx.run_ui(test_raw_input(pointer), |root| {
             state.game_rect = None;
             state.game_hovered = false;
+            state.game_press = None;
             draw_workspace(root, state, telemetry, actions);
         })
     }
@@ -1473,7 +1569,7 @@ mod tests {
         assert!(control.enabled);
         keys.clear();
         keys.press(KeyCode::Escape);
-        update_visibility(&mut open, &mut keys);
+        route_escape(&mut open, true, false, &mut keys);
         project_collection_control(&mut control, open);
         assert!(!control.enabled);
     }
@@ -1523,7 +1619,7 @@ mod tests {
         let mut keys = ButtonInput::default();
         keys.press(KeyCode::Escape);
         let mut open = true;
-        update_visibility(&mut open, &mut keys);
+        route_escape(&mut open, true, false, &mut keys);
         assert!(!open);
         assert!(!keys.just_pressed(KeyCode::Escape));
         assert!(keys.pressed(KeyCode::Escape));
@@ -1533,7 +1629,7 @@ mod tests {
     fn escape_in_normal_game_is_not_consumed() {
         let mut keys = ButtonInput::default();
         keys.press(KeyCode::Escape);
-        update_visibility(&mut false, &mut keys);
+        route_escape(&mut false, false, false, &mut keys);
         assert!(keys.just_pressed(KeyCode::Escape));
     }
 
@@ -1544,6 +1640,7 @@ mod tests {
         keys.press(KeyCode::Escape);
         let mut open = true;
         update_visibility(&mut open, &mut keys);
+        route_escape(&mut open, true, false, &mut keys);
         assert!(!open);
         assert!(!keys.just_pressed(KeyCode::Escape));
     }
@@ -1612,14 +1709,71 @@ mod tests {
     }
 
     #[test]
+    fn hovering_tools_does_not_capture_game_keyboard() {
+        let state = WorkspaceState::new(true);
+        let capture = ui_input_capture(&state, true, &egui::Context::default());
+        assert!(!capture.keyboard_captured);
+        assert!(!capture.look_allowed);
+    }
+
+    #[test]
+    fn game_look_gesture_continues_across_tools_until_right_release() {
+        let mut state = WorkspaceState::new(true);
+        state.game_hovered = true;
+        let mut buttons = ButtonInput::default();
+        buttons.press(MouseButton::Right);
+        update_pointer_origin(&mut state, &buttons, true);
+        buttons.clear();
+        state.game_hovered = false;
+        state.game_press = None;
+        update_pointer_origin(&mut state, &buttons, true);
+        assert_eq!(state.pointer_origin, PointerOrigin::Game);
+        assert!(ui_input_capture(&state, true, &egui::Context::default()).look_allowed);
+        buttons.release(MouseButton::Right);
+        update_pointer_origin(&mut state, &buttons, true);
+        assert!(!ui_input_capture(&state, true, &egui::Context::default()).look_allowed);
+    }
+
+    #[test]
+    fn left_game_press_cannot_authorize_a_right_gesture_started_in_tools() {
+        let mut state = WorkspaceState::new(true);
+        let mut buttons = ButtonInput::default();
+        state.game_hovered = true;
+        buttons.press(MouseButton::Left);
+        update_pointer_origin(&mut state, &buttons, true);
+        assert_eq!(state.pointer_origin, PointerOrigin::None);
+        buttons.clear();
+        state.game_hovered = false;
+        state.game_press = None;
+        buttons.press(MouseButton::Right);
+        update_pointer_origin(&mut state, &buttons, false);
+        assert_eq!(state.pointer_origin, PointerOrigin::Tools);
+    }
+
+    #[test]
+    fn ui_owned_escape_keeps_workspace_open_and_cannot_reach_game_exit() {
+        let mut keys = ButtonInput::default();
+        let mut open = true;
+        keys.press(KeyCode::Escape);
+        route_escape(&mut open, true, true, &mut keys);
+        assert!(open);
+        assert!(!keys.just_pressed(KeyCode::Escape));
+        keys.release(KeyCode::Escape);
+        keys.press(KeyCode::Escape);
+        route_escape(&mut open, true, false, &mut keys);
+        assert!(!open);
+        assert!(!keys.just_pressed(KeyCode::Escape));
+    }
+
+    #[test]
     fn pointer_gesture_started_in_tools_stays_blocked_over_game() {
         let mut state = WorkspaceState::new(true);
         let mut buttons = ButtonInput::default();
         buttons.press(MouseButton::Right);
-        update_pointer_origin(&mut state, &buttons);
+        update_pointer_origin(&mut state, &buttons, false);
         buttons.clear();
         state.game_hovered = true;
-        update_pointer_origin(&mut state, &buttons);
+        update_pointer_origin(&mut state, &buttons, true);
         assert_eq!(state.pointer_origin, PointerOrigin::Tools);
     }
 
@@ -1630,7 +1784,7 @@ mod tests {
         let mut buttons = ButtonInput::default();
         buttons.press(MouseButton::Right);
         buttons.release(MouseButton::Right);
-        update_pointer_origin(&mut state, &buttons);
+        update_pointer_origin(&mut state, &buttons, true);
         assert_eq!(state.pointer_origin, PointerOrigin::None);
     }
 

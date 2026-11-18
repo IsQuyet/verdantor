@@ -3,7 +3,7 @@ use bevy::prelude::*;
 use super::{
     clock::{DiagnosticsControl, DiagnosticsSet, FrameClock},
     collect,
-    model::{GameInputPolicy, Telemetry},
+    model::Telemetry,
 };
 use crate::runtime::ClientRuntime;
 
@@ -11,7 +11,6 @@ use crate::runtime::ClientRuntime;
 pub(crate) fn install_core(app: &mut App, console: bool) {
     app.init_resource::<FrameClock>()
         .init_resource::<Telemetry>()
-        .init_resource::<GameInputPolicy>()
         .insert_resource(DiagnosticsControl {
             enabled: console,
             console,

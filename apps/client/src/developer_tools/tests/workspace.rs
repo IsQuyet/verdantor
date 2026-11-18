@@ -25,10 +25,10 @@ use bevy_egui::{
 };
 
 use super::super::{
-    model::GameInputPolicy,
     state::{ToolTab, WorkspaceState},
     ui,
 };
+use crate::input::GameInputPolicy;
 
 const TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -37,6 +37,7 @@ struct InputStep {
     events: Vec<egui::Event>,
     keys: Vec<(KeyCode, bool)>,
     pointer: Option<bool>,
+    look: Option<bool>,
     scale: f32,
 }
 
@@ -95,6 +96,7 @@ impl WorkspaceFixture {
             PostUpdate,
             observe_output.before(EguiPostUpdateSet::EndPass),
         );
+        crate::input::install(&mut app);
         ui::install(&mut app, true);
         let target =
             app.world_mut()
@@ -194,6 +196,21 @@ impl WorkspaceFixture {
         self.step();
     }
 
+    fn look(&mut self, position: egui::Pos2, pressed: bool) {
+        let mut input = self.app.world_mut().resource_mut::<InputStep>();
+        input.events.extend([
+            egui::Event::PointerMoved(position),
+            egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        input.look = Some(pressed);
+        self.step();
+    }
+
     fn key(&mut self, key: KeyCode, egui_key: egui::Key) {
         for pressed in [true, false] {
             let mut input = self.app.world_mut().resource_mut::<InputStep>();
@@ -286,6 +303,7 @@ fn inject_input(
     mut inputs: Query<&mut EguiInput>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut buttons: ResMut<ButtonInput<MouseButton>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
 ) {
     for (key, pressed) in pending.keys.drain(..) {
         if pressed {
@@ -294,11 +312,16 @@ fn inject_input(
             keys.release(key);
         }
     }
-    if let Some(pressed) = pending.pointer.take() {
-        if pressed {
-            buttons.press(MouseButton::Left);
-        } else {
-            buttons.release(MouseButton::Left);
+    for (button, pressed) in [
+        (MouseButton::Left, pending.pointer.take()),
+        (MouseButton::Right, pending.look.take()),
+    ] {
+        if let Some(pressed) = pressed {
+            if pressed {
+                buttons.press(button);
+            } else {
+                buttons.release(button);
+            }
         }
     }
     for mut input in &mut inputs {
@@ -308,7 +331,7 @@ fn inject_input(
             .entry(egui::ViewportId::ROOT)
             .or_default()
             .native_pixels_per_point = Some(pending.scale);
-        input.focused = true;
+        input.focused = windows.single().is_ok_and(|window| window.focused);
     }
 }
 
@@ -361,6 +384,135 @@ fn assert_open_composition(fixture: &WorkspaceFixture, image: &Image) {
     assert!(
         menu_pixel[..3].iter().all(|channel| *channel < 80),
         "UI 菜单必须实际绘制到共享输出：{menu_pixel:?}"
+    );
+}
+
+fn verify_input_routing(fixture: &mut WorkspaceFixture) {
+    let game = fixture
+        .app
+        .world()
+        .resource::<WorkspaceState>()
+        .game_rect
+        .unwrap()
+        .center();
+    let tools = fixture.label("Performance").center();
+    fixture.pointer(game, None);
+    assert!(fixture.app.world().resource::<GameInputPolicy>().movement);
+    fixture.pointer(tools, None);
+    assert!(
+        fixture.app.world().resource::<GameInputPolicy>().movement,
+        "普通悬停不夺取键盘"
+    );
+    fixture.look(game, true);
+    fixture.pointer(tools, None);
+    assert!(
+        fixture.app.world().resource::<GameInputPolicy>().look,
+        "Game 起始的右键手势应越界延续"
+    );
+    fixture.look(tools, false);
+    assert!(!fixture.app.world().resource::<GameInputPolicy>().look);
+    fixture.look(tools, true);
+    fixture.pointer(game, None);
+    assert!(
+        !fixture.app.world().resource::<GameInputPolicy>().look,
+        "工具区起始的右键不能漏给 Game"
+    );
+    fixture.look(game, false);
+    fixture
+        .app
+        .world_mut()
+        .get_mut::<Window>(fixture.window)
+        .unwrap()
+        .focused = false;
+    fixture.step();
+    let policy = fixture.app.world().resource::<GameInputPolicy>();
+    assert!(!policy.window_focused() && !policy.movement && !policy.look && !policy.shortcuts);
+    fixture
+        .app
+        .world_mut()
+        .get_mut::<Window>(fixture.window)
+        .unwrap()
+        .focused = true;
+    fixture.step();
+    assert!(fixture.app.world().resource::<GameInputPolicy>().movement);
+    fixture.click_label("Panels");
+    assert!(!fixture.app.world().resource::<GameInputPolicy>().shortcuts);
+    fixture.key(KeyCode::Escape, egui::Key::Escape);
+    assert!(
+        fixture.app.world().resource::<WorkspaceState>().open,
+        "Esc 应先关闭菜单而不是工作区"
+    );
+    let mut contexts = fixture
+        .app
+        .world_mut()
+        .query_filtered::<&mut EguiContext, With<PrimaryEguiContext>>();
+    assert!(!egui::Popup::is_any_open(
+        contexts
+            .single_mut(fixture.app.world_mut())
+            .unwrap()
+            .get_mut()
+    ));
+    fixture.click_label("Panels");
+    fixture.click_label("Performance");
+}
+
+fn verify_unavailable_ui_restores_game_and_does_not_consume_exit(fixture: &mut WorkspaceFixture) {
+    fixture.key(KeyCode::F3, egui::Key::F3);
+    assert!(
+        fixture
+            .app
+            .world()
+            .get::<Camera>(fixture.game)
+            .unwrap()
+            .viewport
+            .is_some()
+    );
+    let ui = fixture
+        .app
+        .world_mut()
+        .query_filtered::<Entity, With<PrimaryEguiContext>>()
+        .single(fixture.app.world())
+        .unwrap();
+    fixture.app.world_mut().despawn(ui);
+    fixture.step();
+    assert!(
+        fixture
+            .app
+            .world()
+            .get::<Camera>(fixture.game)
+            .unwrap()
+            .viewport
+            .is_none()
+    );
+    assert!(
+        fixture
+            .app
+            .world()
+            .resource::<crate::input::UiInputRouting>()
+            .0
+            .is_none()
+    );
+    assert!(fixture.app.world().resource::<GameInputPolicy>().movement);
+    fixture
+        .app
+        .world_mut()
+        .resource_mut::<InputStep>()
+        .keys
+        .push((KeyCode::Escape, true));
+    fixture.step();
+    assert!(
+        fixture
+            .app
+            .world()
+            .resource::<ButtonInput<KeyCode>>()
+            .just_pressed(KeyCode::Escape)
+    );
+    assert!(
+        fixture
+            .app
+            .world()
+            .resource::<GameInputPolicy>()
+            .window_focused()
     );
 }
 
@@ -449,18 +601,7 @@ fn offscreen_workspace_input_resize_and_composition() {
     let mut fixture = WorkspaceFixture::new();
     let image = fixture.capture(&evidence.join("open.png"));
     assert_open_composition(&fixture, &image);
-    let game = fixture
-        .app
-        .world()
-        .resource::<WorkspaceState>()
-        .game_rect
-        .unwrap()
-        .center();
-    fixture.pointer(game, None);
-    assert!(fixture.app.world().resource::<GameInputPolicy>().movement);
-    fixture.click_label("Panels");
-    assert!(!fixture.app.world().resource::<GameInputPolicy>().shortcuts);
-    fixture.click_label("Performance");
+    verify_input_routing(&mut fixture);
     verify_tabs_and_docking(&mut fixture);
     fixture.capture(&evidence.join("docked.png"));
     fixture.click_label("Workspace");
@@ -512,6 +653,7 @@ fn offscreen_workspace_input_resize_and_composition() {
     assert_open_composition(&fixture, &image);
     fixture.key(KeyCode::Escape, egui::Key::Escape);
     assert!(!fixture.app.world().resource::<WorkspaceState>().open);
+    verify_unavailable_ui_restores_game_and_does_not_consume_exit(&mut fixture);
     println!(
         "DEVTOOLS_UI_RESULT PASS os_windows=0 foreground_requests=0 evidence={}",
         evidence.display()

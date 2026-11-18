@@ -317,24 +317,6 @@ impl WorkWindow {
     }
 }
 
-/// 游戏输入的窄路由结果，UI 不持有或修改世界状态。
-#[derive(Debug, Clone, Copy, Resource)]
-pub(crate) struct GameInputPolicy {
-    pub movement: bool,
-    pub look: bool,
-    pub shortcuts: bool,
-}
-
-impl Default for GameInputPolicy {
-    fn default() -> Self {
-        Self {
-            movement: true,
-            look: true,
-            shortcuts: true,
-        }
-    }
-}
-
 /// 仅保存数值和有限历史，不保留世界快照、Mesh、纹理或设备句柄。
 #[derive(Clone, Resource, Serialize)]
 pub(crate) struct Telemetry {

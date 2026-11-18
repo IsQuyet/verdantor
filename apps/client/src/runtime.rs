@@ -192,6 +192,7 @@ impl Drop for ClientRuntime {
 }
 
 pub(crate) fn install(app: &mut App) {
+    crate::input::install(app);
     let console = app
         .world()
         .resource::<ClientRuntime>()
@@ -351,7 +352,7 @@ fn adopt(mut session: ResMut<'_, ClientSession>, mut runtime: ResMut<'_, ClientR
 
 fn select_mesher(
     keys: Res<'_, ButtonInput<KeyCode>>,
-    policy: Res<'_, crate::developer_tools::GameInputPolicy>,
+    policy: Res<'_, crate::input::GameInputPolicy>,
     mut runtime: ResMut<'_, ClientRuntime>,
     mut windows: Query<'_, '_, &mut Window, With<PrimaryWindow>>,
 ) {
@@ -552,14 +553,14 @@ fn upload(
 fn monitor(
     mut commands: Commands<'_, '_>,
     keys: Res<'_, ButtonInput<KeyCode>>,
-    policy: Res<'_, crate::developer_tools::GameInputPolicy>,
+    policy: Res<'_, crate::input::GameInputPolicy>,
     session: Res<'_, ClientSession>,
     mut runtime: ResMut<'_, ClientRuntime>,
     mut exit: MessageWriter<'_, AppExit>,
 ) {
     let session = session.into_inner();
     let policy = policy.into_inner();
-    if policy.shortcuts && keys.into_inner().just_pressed(KeyCode::Escape) {
+    if policy.window_focused() && keys.into_inner().just_pressed(KeyCode::Escape) {
         exit.write(AppExit::Success);
         return;
     }

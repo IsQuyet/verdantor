@@ -55,6 +55,7 @@ pub(super) struct SavedGameCamera {
     pub(super) is_active: bool,
 }
 
+/// 右键转向手势的起点，不因悬停跨越面板而转移所有权。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum PointerOrigin {
     #[default]
@@ -73,6 +74,7 @@ pub(super) struct WorkspaceState {
     pub(super) sample_table: bool,
     pub(super) game_rect: Option<egui::Rect>,
     pub(super) game_hovered: bool,
+    pub(super) game_press: Option<egui::PointerButton>,
     pub(super) pointer_origin: PointerOrigin,
     pub(super) saved_camera: Option<SavedGameCamera>,
 }
@@ -87,6 +89,7 @@ impl WorkspaceState {
             sample_table: false,
             game_rect: None,
             game_hovered: false,
+            game_press: None,
             pointer_origin: PointerOrigin::None,
             saved_camera: None,
         }

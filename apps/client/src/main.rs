@@ -7,6 +7,7 @@ mod config;
 mod developer_tools;
 mod diagnostics;
 mod gpu_diagnostics;
+mod input;
 mod output;
 mod runtime;
 mod smoke;
@@ -41,7 +42,7 @@ fn launch() -> Result<(), Box<dyn Error>> {
              --view-distance 接受大于 0 且不超过 {} 的有限米数，向上覆盖整块，默认 {}m，不裁成球形。\n\
              --diagnostics 输出有界 CPU 墙钟窗口、提交逻辑字节、逻辑内存与 Bevy 命名渲染段 CPU/GPU 原始样本，缺失项为 N/A，不代表整帧 GPU 时间或 GPU 上传耗时，也不代表物理显存。\n\
              --diagnostics-report 正常退出时新建有界快照 JSON，CPU/GPU 分别保留最近 {} 帧，低频库存与流水线只保留最新观测，不是完整会话轨迹。关闭工作区仍采集，不覆盖文件或创建父目录，写入失败会使运行以错误结束。\n\
-             --debug-ui 启动时打开可停靠开发工作区，默认关闭，F3 切换，Esc 先关闭工作区，再次按下退出。Panels 菜单重开标签，Workspace 菜单重置布局。\n\
+             --debug-ui 启动时打开可停靠开发工作区，默认关闭，F3 切换。Esc 先交给弹层或键盘焦点，再关闭工作区，最后退出游戏。Panels 菜单重开标签，Workspace 菜单重置布局。\n\
              调试工作区需要 devtools feature，默认构建已启用。冒烟模式不安装工作区，不能同时使用 --debug-ui，避免 UI 像素干扰网格回读验收。\n\
              冒烟每阶段最多等待 120s，该终止边界不是性能目标，也不代表长期稳定。冒烟期间禁用手动相机与模式输入，Esc 仍可退出。\n\
              操作：WASD 移动，Q/E 或空格升降，Shift 加速，按住鼠标右键转向，Esc 退出。\n\
