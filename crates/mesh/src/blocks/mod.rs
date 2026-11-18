@@ -6,6 +6,6 @@ mod neighborhood;
 mod scratch;
 
 pub use extract::block_mesh;
-pub use geometry::{BlockMesh, BlockQuad};
+pub use geometry::{BlockMesh, BlockMeshMemoryBreakdown, BlockQuad};
 pub use neighborhood::BlockNeighborhood;
 pub use scratch::BlockScratch;

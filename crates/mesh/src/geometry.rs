@@ -137,6 +137,41 @@ impl SurfaceGeometry {
     }
 }
 
+/// 单个自然曲面结果的可达 Rust 载荷分项，所有字段均以字节计。
+///
+/// 分项互不重叠，合计与 [`NaturalMesh::memory_usage`] 一致。共享载荷按本结果完整计入，
+/// 不跨外部共享扣重，不包含共享内容表、分配器元数据、RSS 或物理 GPU 占用。
+/// 本值按需计算，不存入网格，也不改变原有布局或预算口径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NaturalMeshMemoryBreakdown {
+    /// `NaturalMesh` 句柄本身的大小。
+    pub inline_bytes: usize,
+    /// 完整自然顶点数组，包含位置、单元坐标、分数位置与可选法线。
+    pub vertices_bytes: usize,
+    /// 三角形索引数组。
+    pub indices_bytes: usize,
+    /// 每顶点八角材料与密度的原始输入数组，不是派生材料混合。
+    pub material_inputs_bytes: usize,
+    /// 来源清单自身及其容器容量，不含清单外部的共享内容表。
+    pub sources_bytes: usize,
+    /// 形状结构和三个 Arc 的计数器，不含上述数组与来源清单。
+    pub structure_bytes: usize,
+}
+impl NaturalMeshMemoryBreakdown {
+    /// 按原口径恢复句柄与堆载荷计费，单位为字节。
+    #[must_use]
+    pub const fn memory_usage(&self) -> MemoryUsage {
+        MemoryUsage {
+            inline_bytes: self.inline_bytes,
+            heap_bytes: self.vertices_bytes
+                + self.indices_bytes
+                + self.material_inputs_bytes
+                + self.sources_bytes
+                + self.structure_bytes,
+        }
+    }
+}
+
 /// 一次提取的不可变形状、材料输入和读取来源，三者不能分别错配。
 ///
 /// 材料输入与形状分开持有，后续材料更新可在来源复核后共享未变形状。
@@ -179,23 +214,38 @@ impl NaturalMesh {
         }
     }
 
+    fn fixed_memory_breakdown(sources: &SourceManifest) -> NaturalMeshMemoryBreakdown {
+        NaturalMeshMemoryBreakdown {
+            inline_bytes: size_of::<Self>(),
+            vertices_bytes: 0,
+            indices_bytes: 0,
+            material_inputs_bytes: 0,
+            sources_bytes: sources.memory_usage().total_bytes(),
+            structure_bytes: 3 * (2 * size_of::<usize>()) + size_of::<SurfaceGeometry>(),
+        }
+    }
+
     pub(crate) fn fixed_bytes(sources: &SourceManifest) -> usize {
-        size_of::<Self>()
-            + 3 * (2 * size_of::<usize>())
-            + size_of::<SurfaceGeometry>()
-            + sources.memory_usage().total_bytes()
+        Self::fixed_memory_breakdown(sources)
+            .memory_usage()
+            .total_bytes()
+    }
+
+    /// 按字节拆分本结果的可达载荷，不跨外部共享扣重，不创建载荷副本。
+    #[must_use]
+    pub fn memory_breakdown(&self) -> NaturalMeshMemoryBreakdown {
+        NaturalMeshMemoryBreakdown {
+            vertices_bytes: size_of_val(self.geometry.vertices()),
+            indices_bytes: size_of_val(self.geometry.indices()),
+            material_inputs_bytes: size_of_val(self.material_inputs()),
+            ..Self::fixed_memory_breakdown(&self.sources)
+        }
     }
 
     /// 单结果可达 Rust 载荷，不跨外部共享扣重，不含共享内容表或分配器元数据。
     #[must_use]
     pub fn memory_usage(&self) -> MemoryUsage {
-        MemoryUsage {
-            inline_bytes: size_of::<Self>(),
-            heap_bytes: Self::fixed_bytes(&self.sources) - size_of::<Self>()
-                + size_of_val(self.geometry.vertices())
-                + size_of_val(self.geometry.indices())
-                + size_of_val(self.material_inputs()),
-        }
+        self.memory_breakdown().memory_usage()
     }
 }
 
@@ -331,7 +381,93 @@ impl MeshBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::has_triangle_area;
+    use std::sync::Arc;
+
+    use space::{ChunkKey, SpaceId};
+    use voxel::{MemoryUsage, NaturalSample};
+    use world_state::{RunEpoch, SourceManifest, WorldId, WorldRun};
+
+    use super::{
+        MeshBuilder, NaturalMesh, NaturalMeshMemoryBreakdown, NaturalMethod, NaturalVertex,
+        SurfaceGeometry, has_triangle_area,
+    };
+
+    fn sources() -> SourceManifest {
+        SourceManifest::new(
+            WorldRun {
+                world: WorldId::new(uuid::Uuid::from_u128(1)),
+                epoch: RunEpoch::FIRST,
+            },
+            Arc::new(content::compile(&[]).unwrap()),
+        )
+    }
+
+    #[test]
+    fn empty_mesh_breakdown_retains_fixed_payload() {
+        let sources = sources();
+        let expected_sources = sources.memory_usage().total_bytes();
+        let expected_fixed = NaturalMesh::fixed_bytes(&sources);
+        let mesh = MeshBuilder::default().finish(
+            ChunkKey::new(SpaceId(1), [0; 3]).unwrap(),
+            NaturalMethod::SurfaceNets,
+            sources,
+        );
+        let breakdown = mesh.memory_breakdown();
+        assert_eq!(
+            breakdown,
+            NaturalMeshMemoryBreakdown {
+                inline_bytes: size_of::<NaturalMesh>(),
+                vertices_bytes: 0,
+                indices_bytes: 0,
+                material_inputs_bytes: 0,
+                sources_bytes: expected_sources,
+                structure_bytes: size_of::<SurfaceGeometry>() + 6 * size_of::<usize>(),
+            }
+        );
+        assert_eq!(breakdown.memory_usage().total_bytes(), expected_fixed);
+        assert_eq!(breakdown.memory_usage(), mesh.memory_usage());
+    }
+
+    #[test]
+    fn mesh_breakdown_separates_vertices_indices_and_eight_corner_inputs() {
+        let mut builder = MeshBuilder::default();
+        for fraction in [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            builder
+                .vertex(
+                    NaturalVertex::from_cell([0; 3], fraction, Some([0.0, 0.0, 1.0])),
+                    [NaturalSample::AIR; 8],
+                )
+                .unwrap();
+        }
+        builder.triangle([0, 1, 2]).unwrap();
+        let mesh = builder.finish(
+            ChunkKey::new(SpaceId(1), [0; 3]).unwrap(),
+            NaturalMethod::MarchingCubes,
+            sources(),
+        );
+        let breakdown = mesh.memory_breakdown();
+        assert_eq!(breakdown.vertices_bytes, 3 * size_of::<NaturalVertex>());
+        assert_eq!(breakdown.indices_bytes, 3 * size_of::<u32>());
+        assert_eq!(
+            breakdown.material_inputs_bytes,
+            3 * size_of::<[NaturalSample; 8]>()
+        );
+        assert_eq!(
+            breakdown.memory_usage(),
+            MemoryUsage {
+                inline_bytes: size_of::<NaturalMesh>(),
+                heap_bytes: size_of::<SurfaceGeometry>()
+                    + 6 * size_of::<usize>()
+                    + size_of_val(mesh.geometry().vertices())
+                    + size_of_val(mesh.geometry().indices())
+                    + size_of_val(mesh.material_inputs())
+                    + mesh.sources().memory_usage().total_bytes(),
+            }
+        );
+        let clone = mesh.clone();
+        assert!(Arc::ptr_eq(mesh.geometry(), clone.geometry()));
+        assert_eq!(clone.memory_breakdown(), breakdown);
+    }
 
     #[test]
     fn 极薄和双轴极小三角形不会因面积平方或乘积下溢消失() {

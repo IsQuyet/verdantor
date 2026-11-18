@@ -78,6 +78,32 @@ impl BlockQuad {
     }
 }
 
+/// 单个方块几何结果的可达 Rust 载荷分项，所有字段均以字节计。
+///
+/// 分项互不重叠，合计与 [`BlockMesh::memory_usage`] 一致。共享载荷按本结果完整计入，
+/// 不跨外部共享扣重，不包含共享内容表、分配器元数据、RSS 或物理 GPU 占用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockMeshMemoryBreakdown {
+    /// `BlockMesh` 句柄本身的大小。
+    pub inline_bytes: usize,
+    /// Cube 与 Template 的实际外露矩形数组，包含逐面表面与纹理周期。
+    pub quads_bytes: usize,
+    /// 来源清单自身及其容器容量，不含共享内容表。
+    pub sources_bytes: usize,
+    /// 矩形与来源两个 Arc 的计数器，不含数组与来源清单。
+    pub structure_bytes: usize,
+}
+impl BlockMeshMemoryBreakdown {
+    /// 按原口径恢复句柄与堆载荷计费，单位为字节。
+    #[must_use]
+    pub const fn memory_usage(&self) -> MemoryUsage {
+        MemoryUsage {
+            inline_bytes: self.inline_bytes,
+            heap_bytes: self.quads_bytes + self.sources_bytes + self.structure_bytes,
+        }
+    }
+}
+
 /// 一个 Chunk 所有 Cube、Template 自有面的不可变矩形及来源。
 #[derive(Debug, Clone)]
 pub struct BlockMesh {
@@ -112,22 +138,128 @@ impl BlockMesh {
         &self.sources
     }
 
-    /// 单结果可达 Rust 载荷，不跨外部共享扣重，不含内容表及分配器元数据。
-    #[must_use]
-    pub fn memory_usage(&self) -> MemoryUsage {
-        MemoryUsage {
+    fn fixed_memory_breakdown(sources: &SourceManifest) -> BlockMeshMemoryBreakdown {
+        BlockMeshMemoryBreakdown {
             inline_bytes: size_of::<Self>(),
-            heap_bytes: 4 * size_of::<usize>()
-                + size_of_val(self.quads())
-                + self.sources.memory_usage().total_bytes(),
+            quads_bytes: 0,
+            sources_bytes: sources.memory_usage().total_bytes(),
+            structure_bytes: 4 * size_of::<usize>(),
         }
     }
 
+    /// 按字节拆分本结果的可达载荷，不跨外部共享扣重，不创建载荷副本。
+    #[must_use]
+    pub fn memory_breakdown(&self) -> BlockMeshMemoryBreakdown {
+        BlockMeshMemoryBreakdown {
+            quads_bytes: size_of_val(self.quads()),
+            ..Self::fixed_memory_breakdown(&self.sources)
+        }
+    }
+
+    /// 单结果可达 Rust 载荷，不跨外部共享扣重，不含内容表及分配器元数据。
+    #[must_use]
+    pub fn memory_usage(&self) -> MemoryUsage {
+        self.memory_breakdown().memory_usage()
+    }
+
     pub(super) fn required_bytes(sources: &SourceManifest, count: usize) -> Option<usize> {
+        let fixed = Self::fixed_memory_breakdown(sources);
         count
             .checked_mul(size_of::<BlockQuad>())?
-            .checked_add(size_of::<Self>())?
-            .checked_add(4 * size_of::<usize>())?
-            .checked_add(sources.memory_usage().total_bytes())
+            .checked_add(fixed.inline_bytes)?
+            .checked_add(fixed.structure_bytes)?
+            .checked_add(fixed.sources_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        num::{NonZeroU16, NonZeroU32},
+        sync::Arc,
+    };
+
+    use content::{PackSource, TexturePeriod};
+    use space::{ChunkKey, SpaceId};
+    use voxel::MemoryUsage;
+    use world_state::{RunEpoch, SourceManifest, WorldId, WorldRun};
+
+    use super::{BlockMesh, BlockMeshMemoryBreakdown, BlockQuad, CubeFace};
+
+    fn mesh(count: usize) -> BlockMesh {
+        let pack = PackSource::parse(
+            &format!(
+                r#"{{"format_version":{},"id":"test","dependencies":[]}}"#,
+                content::SOURCE_FORMAT_VERSION,
+            ),
+            r#"[
+                {"operation":"define","id":"test:paint","definition":{"kind":"texture","source":{"kind":"solid","size":[1,1],"color":[128,128,128,255]}}},
+                {"operation":"define","id":"test:surface","definition":{"kind":"surface","albedo":"test:paint"}}
+            ]"#,
+        )
+        .unwrap();
+        let content = Arc::new(content::compile(&[pack]).unwrap());
+        let quad = BlockQuad {
+            origin: [1.0; 3],
+            face: CubeFace::PositiveY,
+            size: [1.0; 2],
+            surface: content.surface_id("test:surface").unwrap(),
+            period: TexturePeriod {
+                cells: NonZeroU32::MIN,
+                repeats: NonZeroU16::MIN,
+            },
+        };
+        let sources = SourceManifest::new(
+            WorldRun {
+                world: WorldId::new(uuid::Uuid::from_u128(1)),
+                epoch: RunEpoch::FIRST,
+            },
+            content,
+        );
+        BlockMesh::new(
+            ChunkKey::new(SpaceId(1), [0; 3]).unwrap(),
+            vec![quad; count],
+            sources,
+        )
+    }
+
+    #[test]
+    fn block_mesh_breakdown_matches_layout_and_required_bytes() {
+        for count in [0, 1, 7] {
+            let mesh = mesh(count);
+            let breakdown = mesh.memory_breakdown();
+            assert_eq!(
+                breakdown,
+                BlockMeshMemoryBreakdown {
+                    inline_bytes: size_of::<BlockMesh>(),
+                    quads_bytes: count * size_of::<BlockQuad>(),
+                    sources_bytes: mesh.sources().memory_usage().total_bytes(),
+                    structure_bytes: 4 * size_of::<usize>(),
+                }
+            );
+            assert_eq!(
+                breakdown.memory_usage(),
+                MemoryUsage {
+                    inline_bytes: size_of::<BlockMesh>(),
+                    heap_bytes: 4 * size_of::<usize>()
+                        + size_of_val(mesh.quads())
+                        + mesh.sources().memory_usage().total_bytes(),
+                }
+            );
+            assert_eq!(breakdown.memory_usage(), mesh.memory_usage());
+            assert_eq!(
+                BlockMesh::required_bytes(mesh.sources(), count),
+                Some(breakdown.memory_usage().total_bytes())
+            );
+            let clone = mesh.clone();
+            assert!(Arc::ptr_eq(&mesh.quads, &clone.quads));
+            assert_eq!(clone.memory_breakdown(), breakdown);
+        }
+    }
+
+    #[test]
+    fn required_bytes_still_rejects_overflow() {
+        let mesh = mesh(0);
+        assert_eq!(BlockMesh::required_bytes(mesh.sources(), usize::MAX), None);
     }
 }

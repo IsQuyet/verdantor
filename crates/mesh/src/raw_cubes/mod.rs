@@ -7,6 +7,6 @@ mod neighborhood;
 mod scratch;
 
 pub use extract::raw_natural_cubes;
-pub use geometry::{RawGeometry, RawNaturalMesh, RawVertex};
+pub use geometry::{RawGeometry, RawNaturalMesh, RawNaturalMeshMemoryBreakdown, RawVertex};
 pub use neighborhood::RawNeighborhood;
 pub use scratch::RawScratch;

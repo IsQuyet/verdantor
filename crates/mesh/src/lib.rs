@@ -11,14 +11,20 @@ mod neighborhood;
 mod raw_cubes;
 mod surface_nets;
 
-pub use blocks::{BlockMesh, BlockNeighborhood, BlockQuad, BlockScratch, block_mesh};
+pub use blocks::{
+    BlockMesh, BlockMeshMemoryBreakdown, BlockNeighborhood, BlockQuad, BlockScratch, block_mesh,
+};
 pub use contact::{ContactScratch, contact_surface};
 pub use cube::{CubeFace, CubeMesh, CubeNeighborhood, CubeQuad, CubeScratch, greedy_cubes};
 pub use error::MeshError;
-pub use geometry::{LocalBounds, NaturalMesh, NaturalMethod, NaturalVertex, SurfaceGeometry};
+pub use geometry::{
+    LocalBounds, NaturalMesh, NaturalMeshMemoryBreakdown, NaturalMethod, NaturalVertex,
+    SurfaceGeometry,
+};
 pub use marching_cubes::{MarchingScratch, marching_cubes};
 pub use neighborhood::{ChunkNeighborhood, NATURAL_HALO};
 pub use raw_cubes::{
-    RawGeometry, RawNaturalMesh, RawNeighborhood, RawScratch, RawVertex, raw_natural_cubes,
+    RawGeometry, RawNaturalMesh, RawNaturalMeshMemoryBreakdown, RawNeighborhood, RawScratch,
+    RawVertex, raw_natural_cubes,
 };
 pub use surface_nets::{SurfaceScratch, surface_nets};
