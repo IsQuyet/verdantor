@@ -19,10 +19,12 @@ use world::ResidencyLimits;
 use world_state::{RunEpoch, WorldId, WorldRun};
 use worldgen::{TerrainBindings, TerrainGenerator, TerrainParameters};
 
-use crate::config::{ContentInput, DISPLAY_CHUNKS, INPUT_CHUNKS, Options, ThreadBudget};
+use crate::config::{
+    ContentInput, DISPLAY_BUILD_BYTES, DISPLAY_MESH_BYTES, MAX_WAIT, Options, ThreadBudget,
+    ViewDistance,
+};
 
 const MIB: usize = 1024 * 1024;
-const MAX_WAIT: Duration = Duration::from_secs(30);
 
 /// 集成运行的装配结果，客户端仅通过会话读取确认事实。
 pub(crate) struct Integrated {
@@ -55,9 +57,9 @@ pub(crate) fn start(options: &Options) -> Result<Integrated, Box<dyn Error>> {
         epoch: RunEpoch::FIRST,
     };
     let session_id = SessionId::new(Uuid::new_v4());
-    let server_config = server_config(run, task_capacity)?;
-    let client_limits = client_limits()?;
-    let display_limits = display_limits(task_capacity)?;
+    let server_config = server_config(run, task_capacity, options.view_distance)?;
+    let client_limits = client_limits(options.view_distance)?;
+    let display_limits = display_limits(task_capacity, options.view_distance)?;
     let (client, server) = local_connection(LocalLimits {
         requests: QueueLimits {
             messages: NonZeroUsize::try_from(8_usize)?,
@@ -92,14 +94,16 @@ pub(crate) fn start(options: &Options) -> Result<Integrated, Box<dyn Error>> {
 fn server_config(
     run: WorldRun,
     task_capacity: NonZeroUsize,
+    view_distance: ViewDistance,
 ) -> Result<ServerConfig, TryFromIntError> {
+    let input_chunks = view_distance.input_chunks();
     Ok(ServerConfig {
         run,
         residency: ResidencyLimits {
-            max_interest_work: NonZeroUsize::try_from(INPUT_CHUNKS)?,
+            max_interest_work: NonZeroUsize::try_from(input_chunks)?,
             max_in_flight: task_capacity,
             // 移动后旧驻留由有限 tick 预算逐步卸载，不挤占新区域的安装名额。
-            max_resident_chunks: NonZeroUsize::try_from(2 * INPUT_CHUNKS)?,
+            max_resident_chunks: NonZeroUsize::try_from(2 * input_chunks)?,
             max_resident_bytes: NonZeroUsize::try_from(128 * MIB)?,
         },
         generation_capacity: task_capacity,
@@ -120,7 +124,8 @@ fn server_config(
     })
 }
 
-fn client_limits() -> Result<ClientLimits, TryFromIntError> {
+fn client_limits(view_distance: ViewDistance) -> Result<ClientLimits, TryFromIntError> {
+    let input_chunks = view_distance.input_chunks();
     Ok(ClientLimits {
         groups: NonZeroUsize::MIN,
         receive_control: NonZeroUsize::try_from(16_usize)?,
@@ -129,24 +134,28 @@ fn client_limits() -> Result<ClientLimits, TryFromIntError> {
         resync_attempts: NonZeroUsize::try_from(2_usize)?,
         replica: ReplicaLimits {
             pending_batches: NonZeroUsize::try_from(2_usize)?,
-            chunks_per_batch: NonZeroUsize::try_from(INPUT_CHUNKS)?,
-            staged_chunks: NonZeroUsize::try_from(2 * INPUT_CHUNKS)?,
+            chunks_per_batch: NonZeroUsize::try_from(input_chunks)?,
+            staged_chunks: NonZeroUsize::try_from(2 * input_chunks)?,
             staged_bytes: NonZeroUsize::try_from(128 * MIB)?,
-            confirmed_chunks: NonZeroUsize::try_from(INPUT_CHUNKS)?,
+            confirmed_chunks: NonZeroUsize::try_from(input_chunks)?,
             confirmed_bytes: NonZeroUsize::try_from(128 * MIB)?,
             max_wait: MAX_WAIT,
         },
     })
 }
 
-fn display_limits(task_capacity: NonZeroUsize) -> Result<DisplayLimits, TryFromIntError> {
+fn display_limits(
+    task_capacity: NonZeroUsize,
+    view_distance: ViewDistance,
+) -> Result<DisplayLimits, TryFromIntError> {
+    let display_chunks = view_distance.display_chunks();
     Ok(DisplayLimits {
-        max_targets: NonZeroUsize::try_from(DISPLAY_CHUNKS)?,
+        max_targets: NonZeroUsize::try_from(display_chunks)?,
         max_in_flight: task_capacity,
         max_input_bytes: NonZeroUsize::try_from(64 * MIB)?,
-        max_meshes: NonZeroUsize::try_from(DISPLAY_CHUNKS)?,
-        max_mesh_bytes: NonZeroUsize::try_from(2 * 1024 * MIB)?,
-        max_build_bytes: NonZeroUsize::try_from(128 * MIB)?,
+        max_meshes: NonZeroUsize::try_from(display_chunks)?,
+        max_mesh_bytes: NonZeroUsize::try_from(DISPLAY_MESH_BYTES)?,
+        max_build_bytes: NonZeroUsize::try_from(DISPLAY_BUILD_BYTES)?,
     })
 }
 
@@ -163,6 +172,37 @@ fn load_content(input: &ContentInput) -> Result<Arc<CompiledContent>, Box<dyn Er
 mod tests {
     use super::*;
     use content::{PackSource, compile};
+
+    // 128m 的数量容量贯穿各层，驻留、副本和构建字节预算保持各自边界。
+    #[test]
+    fn view_128_meters_propagates_counts_and_preserves_independent_byte_limits() {
+        let distance = ViewDistance::new(128.0).unwrap();
+        let run = WorldRun {
+            world: WorldId::new(Uuid::from_u128(1)),
+            epoch: RunEpoch::FIRST,
+        };
+        let server = server_config(run, NonZeroUsize::MIN, distance).unwrap();
+        let client = client_limits(distance).unwrap();
+        let display = display_limits(NonZeroUsize::MIN, distance).unwrap();
+        assert_eq!(server.residency.max_interest_work.get(), 6859);
+        assert_eq!(server.residency.max_resident_chunks.get(), 13718);
+        assert_eq!(client.replica.chunks_per_batch.get(), 6859);
+        assert_eq!(client.replica.confirmed_chunks.get(), 6859);
+        assert_eq!(client.replica.staged_chunks.get(), 13718);
+        assert_eq!(display.max_targets.get(), 4913);
+        assert_eq!(display.max_meshes.get(), 4913);
+        assert_eq!(server.residency.max_resident_bytes.get(), 128 * MIB);
+        assert_eq!(display.max_mesh_bytes.get(), DISPLAY_MESH_BYTES);
+        assert_eq!(DISPLAY_MESH_BYTES, 4 * 1024 * MIB);
+        assert_eq!(crate::config::SCENE_ASSET_BYTES, 2 * 1024 * MIB);
+        assert_eq!(client.replica.confirmed_bytes.get(), 128 * MIB);
+        assert_eq!(client.replica.staged_bytes.get(), 128 * MIB);
+        assert_eq!(display.max_input_bytes.get(), 64 * MIB);
+        assert_eq!(display.max_build_bytes.get(), DISPLAY_BUILD_BYTES);
+        assert_eq!(DISPLAY_BUILD_BYTES, 128 * MIB);
+        assert_eq!(server.sessions.max_wait, Duration::from_mins(2));
+        assert_eq!(client.replica.max_wait, server.sessions.max_wait);
+    }
 
     #[test]
     fn 正式启动加载编译产物后取得相同内容身份和纹理资源() {

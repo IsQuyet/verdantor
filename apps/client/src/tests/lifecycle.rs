@@ -30,8 +30,8 @@ use world_state::{RunEpoch, WorldId, WorldRun};
 use crate::{
     camera::{CameraFrame, FlyCamera},
     config::{
-        CONTENT_GPU_BYTES, CONTENT_GPU_VERSIONS, ContentInput, DISPLAY_CHUNKS, Options,
-        SCENE_ASSET_BYTES, window_title,
+        CONTENT_GPU_BYTES, CONTENT_GPU_VERSIONS, ContentInput, Options, SCENE_ASSET_BYTES,
+        window_title,
     },
     runtime::{ClientRuntime, ShutdownReport},
     startup::{Integrated, start},
@@ -54,7 +54,8 @@ fn empty_runtime() -> (ClientRuntime, mpsc::Receiver<ShutdownReport>) {
             max_build_bytes: NonZeroUsize::MIN,
         },
     );
-    ClientRuntime::new(display, None)
+    let options = Options::parse([]).unwrap().unwrap();
+    ClientRuntime::new(display, &options)
 }
 
 #[test]
@@ -98,6 +99,8 @@ fn headless(mesher: NaturalView) -> (App, ServerHandle, mpsc::Receiver<ShutdownR
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../content/verdantor.base"),
         ]),
         smoke_frames: None,
+        // 快速生命周期回归显式使用32m，不借用产品的128m默认值。
+        view_distance: crate::config::ViewDistance::new(32.0).unwrap(),
         mesher,
         shading: ShadingMode::Content,
     };
@@ -115,11 +118,11 @@ fn headless(mesher: NaturalView) -> (App, ServerHandle, mpsc::Receiver<ShutdownR
         &display,
         options.shading,
         SceneLimits {
-            max_meshes: NonZeroUsize::new(DISPLAY_CHUNKS).unwrap(),
+            max_meshes: NonZeroUsize::new(options.view_distance.display_chunks()).unwrap(),
             max_asset_bytes: NonZeroUsize::new(SCENE_ASSET_BYTES).unwrap(),
         },
     );
-    let (runtime, completed) = ClientRuntime::new(display, None);
+    let (runtime, completed) = ClientRuntime::new(display, &options);
     let mut app = App::new();
     app.insert_resource(runtime);
     app.insert_resource(scene);
@@ -152,7 +155,12 @@ fn await_position(app: &mut App, serial: u64, minimum_x: i64) {
         let session = app.world().resource::<ClientSession>();
         let replica = session.replica(GroupId(0)).unwrap();
         let confirmed = replica.confirmed().subscription().serial().get() == serial
-            && replica.confirmed().len() == crate::config::INPUT_CHUNKS;
+            && replica.confirmed().len()
+                == app
+                    .world()
+                    .resource::<ClientRuntime>()
+                    .view_distance()
+                    .input_chunks();
         let mut query = app.world_mut().query::<&NaturalChunk>();
         if confirmed
             && query
@@ -197,7 +205,11 @@ fn await_mode(app: &mut App, mode: NaturalView) {
             .count();
         let cpu = display.stats();
         let scene = world.resource::<NaturalScene>().stats();
-        let ready = cpu.meshes == DISPLAY_CHUNKS
+        let ready = cpu.meshes
+            == world
+                .resource::<ClientRuntime>()
+                .view_distance()
+                .display_chunks()
             && cpu.in_flight == 0
             && cpu.waiting == 0
             && cpu.blocked == 0

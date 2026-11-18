@@ -1,5 +1,5 @@
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     num::{NonZeroU32, NonZeroUsize},
     path::PathBuf,
 };
@@ -8,10 +8,75 @@ use bevy::input::keyboard::KeyCode;
 use mesh::NaturalMethod;
 use render::{NaturalView, ShadingMode};
 
-pub(crate) const VISIBLE_RADIUS: usize = 2;
-pub(crate) const DISPLAY_CHUNKS: usize = (2 * VISIBLE_RADIUS + 1).pow(3);
-pub(crate) const INPUT_CHUNKS: usize = (2 * VISIBLE_RADIUS + 3).pow(3);
-pub(crate) const SCENE_ASSET_BYTES: usize = 128 * 1024 * 1024;
+use space::{CELL_EDGE_METERS, CHUNK_EDGE};
+
+/// CPU 显示结果的显式逻辑载荷上限，不预先分配对应内存。
+pub(crate) const DISPLAY_MESH_BYTES: usize = 4 * 1024 * 1024 * 1024;
+/// 单个在途构建的载荷与 contact 动态工作集上限，与已安装总量分开。
+pub(crate) const DISPLAY_BUILD_BYTES: usize = 128 * 1024 * 1024;
+/// 场景独占网格资产组的显式逻辑上限，不是驱动物理显存保证。
+pub(crate) const SCENE_ASSET_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/// 大订阅的有界协议等待，不表示可接受的加载或帧时间。
+pub(crate) const MAX_WAIT: std::time::Duration = std::time::Duration::from_mins(2);
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Chunk 边长是可由 f64 精确表示的二次幂"
+)]
+const CHUNK_METERS: f64 = CHUNK_EDGE as f64 * CELL_EDGE_METERS;
+pub(crate) const MAX_VIEW_METERS: f64 = 128.0;
+
+/// 请求距离与由它派生的整块半径，只能通过受检构造建立。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ViewDistance {
+    meters: f64,
+    radius: usize,
+}
+
+impl Default for ViewDistance {
+    fn default() -> Self {
+        let radius = 8_u8;
+        Self {
+            meters: f64::from(radius) * CHUNK_METERS,
+            radius: usize::from(radius),
+        }
+    }
+}
+
+impl ViewDistance {
+    pub(crate) fn new(meters: f64) -> Result<Self, String> {
+        if !meters.is_finite() || meters <= 0.0 || meters > MAX_VIEW_METERS {
+            return Err(format!(
+                "--view-distance 必须是大于 0 且不超过 {MAX_VIEW_METERS} 的有限米数"
+            ));
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "已校验米数，按当前 Chunk 尺寸取整后的半径位于 1..=8"
+        )]
+        // 极小正有限值相除可能下溢为零，但请求仍须至少覆盖相机所在块的一层。
+        let radius = (meters / CHUNK_METERS).ceil().max(1.0) as usize;
+        Ok(Self { meters, radius })
+    }
+
+    pub(crate) const fn meters(self) -> f64 {
+        self.meters
+    }
+
+    pub(crate) const fn radius(self) -> usize {
+        self.radius
+    }
+
+    pub(crate) const fn display_chunks(self) -> usize {
+        (2 * self.radius + 1).pow(3)
+    }
+
+    pub(crate) const fn input_chunks(self) -> usize {
+        (2 * self.radius + 3).pow(3)
+    }
+}
+
 pub(crate) const CONTENT_GPU_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const CONTENT_GPU_VERSIONS: usize = 2;
 pub(crate) const UPLOAD_BYTES: usize = 80 * 1024 * 1024;
@@ -82,10 +147,11 @@ pub(crate) fn mesher_keys() -> String {
 }
 
 /// 客户端入口参数，内容路径始终保留操作系统的原始表示。
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct Options {
     pub content: ContentInput,
     pub smoke_frames: Option<NonZeroU32>,
+    pub view_distance: ViewDistance,
     pub mesher: NaturalView,
     pub shading: ShadingMode,
 }
@@ -98,6 +164,7 @@ impl Options {
         let mut compiled = None;
         let mut shading = None;
         let mut smoke_frames = None;
+        let mut view_distance = None;
         let mut mesher = None;
         while let Some(argument) = args.next() {
             match argument.to_str() {
@@ -116,38 +183,31 @@ impl Options {
                         return Err("--shading 不能重复指定".to_owned());
                     }
                     let value = option_value(&mut args, "--shading")?;
-                    shading = Some(
-                        SHADINGS
-                            .iter()
-                            .find(|(name, _)| value == *name)
-                            .map(|&(_, mode)| mode)
-                            .ok_or_else(|| {
-                                format!(
-                                    "--shading 必须是 {}，实际为 {}",
-                                    shading_names(),
-                                    value.display()
-                                )
-                            })?,
-                    );
+                    shading = Some(named_choice(SHADINGS.into_iter(), "--shading", &value)?);
                 }
                 Some("--mesher") => {
                     if mesher.is_some() {
                         return Err("--mesher 不能重复指定".to_owned());
                     }
                     let value = option_value(&mut args, "--mesher")?;
-                    mesher = Some(
-                        MESHERS
-                            .iter()
-                            .find(|choice| value == choice.name)
-                            .map(|choice| choice.mode)
-                            .ok_or_else(|| {
-                                format!(
-                                    "--mesher 必须是 {}，实际为 {}",
-                                    mesher_names(),
-                                    value.display()
-                                )
-                            })?,
-                    );
+                    mesher = Some(named_choice(
+                        MESHERS.iter().map(|choice| (choice.name, choice.mode)),
+                        "--mesher",
+                        &value,
+                    )?);
+                }
+                Some("--view-distance") => {
+                    if view_distance.is_some() {
+                        return Err("--view-distance 不能重复指定".to_owned());
+                    }
+                    let value = option_value(&mut args, "--view-distance")?;
+                    let meters = value
+                        .to_str()
+                        .and_then(|text| text.parse::<f64>().ok())
+                        .ok_or_else(|| {
+                            format!("--view-distance 不是有效米数：{}", value.display())
+                        })?;
+                    view_distance = Some(ViewDistance::new(meters)?);
                 }
                 Some("--smoke-frames") => {
                     if smoke_frames.is_some() {
@@ -188,10 +248,26 @@ impl Options {
         Ok(Some(Self {
             content,
             smoke_frames,
+            view_distance: view_distance.unwrap_or_default(),
             mesher: mesher.unwrap_or_default(),
             shading: shading.unwrap_or_default(),
         }))
     }
+}
+
+fn named_choice<T: Copy>(
+    choices: impl Iterator<Item = (&'static str, T)> + Clone,
+    option: &str,
+    value: &OsStr,
+) -> Result<T, String> {
+    choices
+        .clone()
+        .find(|(name, _)| value == *name)
+        .map(|(_, mode)| mode)
+        .ok_or_else(|| {
+            let names = choices.map(|(name, _)| name).collect::<Vec<_>>().join("|");
+            format!("{option} 必须是 {names}，实际为 {}", value.display())
+        })
 }
 
 fn option_value(
@@ -345,6 +421,7 @@ mod tests {
             Options {
                 content: ContentInput::Packs(vec![PathBuf::from("content/verdantor.base")]),
                 smoke_frames: None,
+                view_distance: ViewDistance::default(),
                 mesher: NaturalView::default(),
                 shading: ShadingMode::Content,
             }
@@ -399,6 +476,7 @@ mod tests {
             "--content",
             "--shading",
             "--smoke-frames",
+            "--view-distance",
             "--mesher",
         ] {
             let error = Options::parse([OsString::from(option)]).unwrap_err();
@@ -464,9 +542,60 @@ mod tests {
         );
     }
 
+    // 默认128m，显示范围和输入边带始终由同一个块半径推导。
     #[test]
-    fn 显示立方体和输入边带共享半径定义() {
-        assert_eq!((DISPLAY_CHUNKS, INPUT_CHUNKS), (125, 343));
+    fn default_view_requests_128_meters_and_derives_the_input_halo() {
+        let distance = Options::parse([]).unwrap().unwrap().view_distance;
+        assert_eq!(distance.meters().to_bits(), 128.0_f64.to_bits());
+        assert_eq!(distance.radius(), 8);
+        assert_eq!(
+            (distance.display_chunks(), distance.input_chunks()),
+            (4913, 6859)
+        );
+    }
+
+    // 128m 按实际 Chunk 米数推导显示块与完整输入边带。
+    #[test]
+    fn view_128_meters_derives_chunk_counts_and_halo() {
+        assert_eq!(CHUNK_METERS.to_bits(), 16.0_f64.to_bits());
+        let options = Options::parse(["--view-distance", "128"].map(OsString::from))
+            .unwrap()
+            .unwrap();
+        let distance = options.view_distance;
+        assert_eq!(distance.radius(), 8);
+        assert_eq!(
+            (distance.display_chunks(), distance.input_chunks()),
+            (4913, 6859)
+        );
+    }
+
+    // 正小数向上覆盖整块，包含浮点除法可能下溢的极小正值。
+    #[test]
+    fn positive_fractional_distance_rounds_up_to_whole_chunks() {
+        for (meters, radius) in [
+            (f64::from_bits(1), 1),
+            (0.001, 1),
+            (16.0, 1),
+            (16.001, 2),
+            (127.5, 8),
+        ] {
+            let distance = ViewDistance::new(meters).unwrap();
+            assert_eq!(distance.meters().to_bits(), meters.to_bits());
+            assert_eq!(distance.radius(), radius);
+        }
+    }
+
+    // 非法及重复视距明确拒绝，不能截断到上限或静默回退。
+    #[test]
+    fn invalid_or_repeated_view_distance_is_rejected() {
+        for value in ["0", "-1", "128.001", "NaN", "inf", "-inf", "1e999", "abc"] {
+            let error = Options::parse(["--view-distance", value].map(OsString::from)).unwrap_err();
+            assert!(error.contains("--view-distance"), "{error}");
+        }
+        assert!(
+            Options::parse(["--view-distance", "16", "--view-distance", "32"].map(OsString::from))
+                .is_err()
+        );
     }
 
     #[test]

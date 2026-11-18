@@ -21,8 +21,8 @@ use replica::{ClientSession, install_client};
 
 use crate::{
     config::{
-        CONTENT_GPU_BYTES, CONTENT_GPU_VERSIONS, DISPLAY_CHUNKS, Options, SCENE_ASSET_BYTES,
-        ThreadBudget, window_title,
+        CONTENT_GPU_BYTES, CONTENT_GPU_VERSIONS, DISPLAY_BUILD_BYTES, DISPLAY_MESH_BYTES, MAX_WAIT,
+        Options, SCENE_ASSET_BYTES, ThreadBudget, window_title,
     },
     runtime::{ClientRuntime, ShutdownReport},
     startup::{Integrated, start},
@@ -35,7 +35,7 @@ pub(crate) fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         host,
         threads,
     } = start(options)?;
-    let (runtime, completed) = ClientRuntime::new(display, options.smoke_frames);
+    let (runtime, completed) = ClientRuntime::new(display, options);
     let outcome = catch_unwind(AssertUnwindSafe(move || {
         build_and_run(runtime, session, threads, options.shading)
     }));
@@ -78,6 +78,7 @@ fn build_and_run(
         .display()
         .map(render::NaturalDisplay::mode)
         .ok_or("显示任务域在图形装配前已关闭")?;
+    let view_distance = runtime.view_distance();
     let mut app = App::new();
     app.insert_resource(runtime);
     app.add_plugins(
@@ -100,7 +101,7 @@ fn build_and_run(
     crate::runtime::install(&mut app);
     app.add_plugins(TerrainPlugin);
     let limits = SceneLimits {
-        max_meshes: NonZeroUsize::try_from(DISPLAY_CHUNKS)?,
+        max_meshes: NonZeroUsize::try_from(view_distance.display_chunks())?,
         max_asset_bytes: NonZeroUsize::try_from(SCENE_ASSET_BYTES)?,
     };
     let scene = app
@@ -116,6 +117,17 @@ fn build_and_run(
         ..default()
     });
     app.add_systems(Startup, (lighting, prepare_content_gpu));
+    info!(
+        "视距请求 {}m，整块半径 {}，显示 {} 块，输入含边带 {} 块。订阅等待上限 {}s 是协议存活边界，不是性能目标",
+        view_distance.meters(),
+        view_distance.radius(),
+        view_distance.display_chunks(),
+        view_distance.input_chunks(),
+        MAX_WAIT.as_secs(),
+    );
+    info!(
+        "显式逻辑载荷上限：CPU 显示总量 {DISPLAY_MESH_BYTES} 字节，单任务构建 {DISPLAY_BUILD_BYTES} 字节，场景独占资产 {SCENE_ASSET_BYTES} 字节，不预先分配，不表示物理内存或显存占用"
+    );
     info!(
         "工作线程预算：共享生成与网格 {}，Bevy {}，显示模式 {mode:?}，着色 {shading:?}。WASD/QE 移动，按住右键转向，Esc 退出",
         threads.shared, threads.bevy

@@ -102,6 +102,25 @@ fn rebase(frame: Frame, translation: Vec3) -> Result<(Frame, Vec3), SpaceError> 
 mod tests {
     use super::*;
 
+    // 当前透视投影覆盖 128m，阴影视距不能替代相机投影视距。
+    #[test]
+    fn default_camera_projection_covers_128_meters() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut world = World::new();
+        world.run_system_once(setup).unwrap();
+        let mut cameras = world.query_filtered::<&Projection, With<FlyCamera>>();
+        let Projection::Perspective(projection) = cameras.single(&world).unwrap() else {
+            panic!("正式相机不是预期的透视投影");
+        };
+        assert!(projection.near > 0.0 && projection.near < 128.0);
+        assert!(projection.far >= 128.0);
+        assert_eq!(
+            projection.fov.to_bits(),
+            std::f32::consts::FRAC_PI_4.to_bits()
+        );
+    }
+
     #[test]
     fn 负方向半格附近仍按向下取整取得世界区域() {
         let frame = Frame::new(WorldPos::new(SpaceId(1), [0; 3])).unwrap();

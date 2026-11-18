@@ -22,7 +22,7 @@ use space::{CHUNK_EDGE, CHUNK_LEVEL, ChunkKey, RegionId, SpaceError, VoxelBox};
 
 use crate::{
     camera::{CameraFrame, FlyCamera},
-    config::{MESHERS, UPLOAD_BYTES, VISIBLE_RADIUS, window_title},
+    config::{MESHERS, Options, UPLOAD_BYTES, ViewDistance, window_title},
 };
 
 const GROUP: GroupId = GroupId(0);
@@ -51,6 +51,7 @@ pub(crate) struct ClientRuntime {
     fault: Option<String>,
     last_center: Option<ChunkKey>,
     last_view: Option<Weak<ConfirmedView>>,
+    view_distance: ViewDistance,
     smoke_frames: Option<NonZeroU32>,
     ready_frames: u32,
     capture_requested: bool,
@@ -61,7 +62,7 @@ pub(crate) struct ClientRuntime {
 impl ClientRuntime {
     pub(crate) fn new(
         display: NaturalDisplay,
-        smoke_frames: Option<NonZeroU32>,
+        options: &Options,
     ) -> (Self, mpsc::Receiver<ShutdownReport>) {
         let (completion, receiver) = mpsc::sync_channel(1);
         (
@@ -71,7 +72,8 @@ impl ClientRuntime {
                 fault: None,
                 last_center: None,
                 last_view: None,
-                smoke_frames,
+                view_distance: options.view_distance,
+                smoke_frames: options.smoke_frames,
                 ready_frames: 0,
                 capture_requested: false,
                 capture_verified: false,
@@ -84,6 +86,10 @@ impl ClientRuntime {
 
     pub(crate) fn display(&self) -> Option<&NaturalDisplay> {
         self.display.as_ref()
+    }
+
+    pub(crate) const fn view_distance(&self) -> ViewDistance {
+        self.view_distance
     }
 
     pub(crate) fn fail(&mut self, message: String) {
@@ -213,7 +219,7 @@ fn update_targets(
     let center = crate::camera::world_chunk(frame, translation)?;
     let moved = runtime.last_center != Some(center);
     if moved {
-        let bounds = bounds(center, VISIBLE_RADIUS + 1)?;
+        let bounds = bounds(center, runtime.view_distance.radius() + 1)?;
         session.request(GROUP, bounds, bounds, 0)?;
     }
     let Some(replica) = session.replica(GROUP) else {
@@ -225,7 +231,7 @@ fn update_targets(
         .as_ref()
         .is_some_and(|old| Weak::ptr_eq(old, &Arc::downgrade(view)));
     if moved || !unchanged {
-        let targets = bounds(center, VISIBLE_RADIUS)?
+        let targets = bounds(center, runtime.view_distance.radius())?
             .cover_at_level(CHUNK_LEVEL)?
             .map(|region| {
                 ChunkKey::try_from(region).map(|key| DisplayTarget {
@@ -441,31 +447,38 @@ mod tests {
     #[test]
     fn 可见范围及边带使用同一个半径并包含整块() {
         let center = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
-        assert_eq!(
-            bounds(center, VISIBLE_RADIUS)
-                .unwrap()
-                .cover_at_level(CHUNK_LEVEL)
-                .unwrap()
-                .count(),
-            crate::config::DISPLAY_CHUNKS
-        );
-        assert_eq!(
-            bounds(center, VISIBLE_RADIUS + 1)
-                .unwrap()
-                .cover_at_level(CHUNK_LEVEL)
-                .unwrap()
-                .count(),
-            crate::config::INPUT_CHUNKS
-        );
+        for distance in [ViewDistance::new(32.0).unwrap(), ViewDistance::default()] {
+            assert_eq!(
+                bounds(center, distance.radius())
+                    .unwrap()
+                    .cover_at_level(CHUNK_LEVEL)
+                    .unwrap()
+                    .count(),
+                distance.display_chunks()
+            );
+            assert_eq!(
+                bounds(center, distance.radius() + 1)
+                    .unwrap()
+                    .cover_at_level(CHUNK_LEVEL)
+                    .unwrap()
+                    .count(),
+                distance.input_chunks()
+            );
+        }
     }
 
     #[test]
     fn 世界两端的需求只包含合法块且不构造越界上界() {
         for endpoint in [i64::MIN, i64::MAX] {
-            let center = ChunkKey::containing(WorldPos::new(SpaceId(1), [endpoint; 3]));
-            let bounds = bounds(center, VISIBLE_RADIUS).unwrap();
-            assert!(bounds.contains(center.origin()));
-            assert_eq!(bounds.cover_at_level(CHUNK_LEVEL).unwrap().count(), 27);
+            for distance in [ViewDistance::new(32.0).unwrap(), ViewDistance::default()] {
+                let center = ChunkKey::containing(WorldPos::new(SpaceId(1), [endpoint; 3]));
+                let bounds = bounds(center, distance.radius()).unwrap();
+                assert!(bounds.contains(center.origin()));
+                assert_eq!(
+                    bounds.cover_at_level(CHUNK_LEVEL).unwrap().count(),
+                    (distance.radius() + 1).pow(3)
+                );
+            }
         }
     }
 }
