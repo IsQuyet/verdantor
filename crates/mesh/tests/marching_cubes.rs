@@ -180,7 +180,6 @@ fn assert_valid(mesh: &NaturalMesh, input: &ChunkNeighborhood) {
     assert_eq!(mesh.method(), NaturalMethod::MarchingCubes);
     assert_eq!(geometry.key(), input.key());
     assert_eq!(geometry.indices().len() % 3, 0);
-    assert_eq!(mesh.material_inputs().len(), geometry.vertices().len());
     assert_eq!(mesh.sources().len(), input.natural_sources().len());
     assert_eq!(mesh.sources().run_id(), run());
     assert!(Arc::ptr_eq(
@@ -288,7 +287,6 @@ fn 均匀内外场在普通和混合世界端点都不生成封口墙() {
             assert_valid(&mesh, &input);
             assert!(mesh.geometry().vertices().is_empty());
             assert!(mesh.geometry().indices().is_empty());
-            assert!(mesh.material_inputs().is_empty());
             assert_eq!(mesh.geometry().bounds(), None);
         }
     }
@@ -559,15 +557,15 @@ fn 极远内部坐标与原点相同局部场得到完全相同的几何() {
     assert_eq!(distant.geometry().key(), far);
 }
 
+// 材料变化不改变形状的任何浮点位，工作缓冲复用不改写旧结果。
 #[test]
-fn 材料改变不影响形状且工作缓冲复用不改写旧结果() {
+fn material_changes_preserve_geometry_bits_and_scratch_reuse_preserves_old_meshes() {
     let first_input = plane(root(), root().origin(), [2, 3, 5], 448, NonZeroU16::MIN);
     let mut scratch = MarchingScratch::default();
     let first = marching_cubes(&first_input, &mut scratch).unwrap();
     assert_valid(&first, &first_input);
     let vertices = first.geometry().vertices().to_vec();
     let indices = first.geometry().indices().to_vec();
-    let materials = first.material_inputs().to_vec();
     let bounds = first.geometry().bounds();
     let cloned = first.clone();
     assert!(Arc::ptr_eq(first.geometry(), cloned.geometry()));
@@ -587,20 +585,27 @@ fn 材料改变不影响形状且工作缓冲复用不改写旧结果() {
     assert_eq!(first.geometry().vertices(), second.geometry().vertices());
     assert_eq!(first.geometry().indices(), second.geometry().indices());
     assert_eq!(first.geometry().bounds(), second.geometry().bounds());
-    assert_ne!(first.material_inputs(), second.material_inputs());
-    for (old, new) in first.material_inputs().iter().zip(second.material_inputs()) {
-        for (old, new) in old.iter().zip(new) {
-            assert_eq!(old.density(), new.density());
-            assert_eq!(old.material(), NaturalId(u16::from(old.is_inside())));
-            assert_eq!(
-                new.material(),
-                NaturalId(if new.is_inside() { 2 } else { 0 })
-            );
-        }
+    for (old, new) in first
+        .geometry()
+        .vertices()
+        .iter()
+        .zip(second.geometry().vertices())
+    {
+        assert_eq!(
+            old.position().map(f64::to_bits),
+            new.position().map(f64::to_bits)
+        );
+        assert_eq!(
+            old.fraction().map(f64::to_bits),
+            new.fraction().map(f64::to_bits)
+        );
+        assert_eq!(
+            old.normal().map(|value| value.map(f64::to_bits)),
+            new.normal().map(|value| value.map(f64::to_bits))
+        );
     }
     assert_eq!(first.geometry().vertices(), vertices.as_slice());
     assert_eq!(cloned.geometry().indices(), indices.as_slice());
-    assert_eq!(first.material_inputs(), materials.as_slice());
     assert_eq!(first.geometry().bounds(), bounds);
     assert!(first.memory_usage().total_bytes() > 0);
 }

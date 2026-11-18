@@ -624,7 +624,6 @@ struct MemoryInventory {
     parts: DisplayMemoryBreakdown,
     vertices: usize,
     indices: usize,
-    material_inputs: usize,
     records: usize,
     nonempty: usize,
     cached_bytes: usize,
@@ -653,7 +652,6 @@ fn settled_memory_inventory(app: &App) -> Option<MemoryInventory> {
         parts: DisplayMemoryBreakdown::default(),
         vertices: 0,
         indices: 0,
-        material_inputs: 0,
         records: 0,
         nonempty: 0,
         cached_bytes: cpu.mesh_bytes,
@@ -669,21 +667,18 @@ fn settled_memory_inventory(app: &App) -> Option<MemoryInventory> {
         }
         inventory.parts += record.memory_breakdown();
         inventory.records += 1;
-        let (vertices, indices, inputs) = match record.mesh().as_ref() {
+        let (vertices, indices) = match record.mesh().as_ref() {
             DisplayMesh::Surface(mesh) => (
                 mesh.geometry().vertices().len(),
                 mesh.geometry().indices().len(),
-                mesh.material_inputs().len(),
             ),
             DisplayMesh::RawCubes(mesh) => (
                 mesh.geometry().vertices().len(),
                 mesh.geometry().indices().len(),
-                0,
             ),
         };
         inventory.vertices += vertices;
         inventory.indices += indices;
-        inventory.material_inputs += inputs;
         inventory.nonempty += usize::from(indices != 0 || !record.blocks().quads().is_empty());
     }
     let scene = world.resource::<NaturalScene>().stats();
@@ -738,7 +733,6 @@ fn memory_inventory_json(inventory: &MemoryInventory, elapsed: Duration) -> serd
         "nonempty": inventory.nonempty,
         "vertices": inventory.vertices,
         "indices": inventory.indices,
-        "material_input_arrays": inventory.material_inputs,
         "cpu_display_total_bytes": inventory.cached_bytes,
         "cpu_scene_asset_plan_bytes_not_vram": inventory.cpu_asset_plan_bytes,
         "gpu_memory": null,
@@ -746,7 +740,6 @@ fn memory_inventory_json(inventory: &MemoryInventory, elapsed: Duration) -> serd
             "inline": parts.inline_bytes,
             "natural_vertices": parts.natural_vertices_bytes,
             "natural_indices": parts.natural_indices_bytes,
-            "raw_material_inputs": parts.natural_material_inputs_bytes,
             "raw_cube_materials": parts.raw_materials_bytes,
             "material_mixtures": parts.material_mixtures_bytes,
             "block_geometry": parts.block_geometry_bytes,

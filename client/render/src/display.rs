@@ -1017,32 +1017,29 @@ mod tests {
             NaturalView::RawCubes,
         ] {
             let record = record(mode, true);
-            let (vertices, indices, material_inputs, raw_materials, structure, inner) =
-                match record.mesh().as_ref() {
-                    DisplayMesh::Surface(mesh) => (
-                        size_of_val(mesh.geometry().vertices()),
-                        size_of_val(mesh.geometry().indices()),
-                        size_of_val(mesh.material_inputs()),
-                        0,
-                        size_of::<SurfaceGeometry>() + 6 * size_of::<usize>(),
-                        mesh.memory_usage(),
-                    ),
-                    DisplayMesh::RawCubes(mesh) => (
-                        size_of_val(mesh.geometry().vertices()),
-                        size_of_val(mesh.geometry().indices()),
-                        0,
-                        size_of_val(mesh.materials()),
-                        size_of::<RawGeometry>() + 6 * size_of::<usize>(),
-                        mesh.memory_usage(),
-                    ),
-                };
+            let (vertices, indices, raw_materials, structure, inner) = match record.mesh().as_ref()
+            {
+                DisplayMesh::Surface(mesh) => (
+                    size_of_val(mesh.geometry().vertices()),
+                    size_of_val(mesh.geometry().indices()),
+                    0,
+                    size_of::<SurfaceGeometry>() + 4 * size_of::<usize>(),
+                    mesh.memory_usage(),
+                ),
+                DisplayMesh::RawCubes(mesh) => (
+                    size_of_val(mesh.geometry().vertices()),
+                    size_of_val(mesh.geometry().indices()),
+                    size_of_val(mesh.materials()),
+                    size_of::<RawGeometry>() + 6 * size_of::<usize>(),
+                    mesh.memory_usage(),
+                ),
+            };
             assert!(vertices > 0);
             assert!(indices > 0);
             let expected = DisplayMemoryBreakdown {
                 inline_bytes: size_of::<DisplayMesh>(),
                 natural_vertices_bytes: vertices,
                 natural_indices_bytes: indices,
-                natural_material_inputs_bytes: material_inputs,
                 raw_materials_bytes: raw_materials,
                 material_mixtures_bytes: 0,
                 block_geometry_bytes: 0,
@@ -1070,7 +1067,6 @@ mod tests {
                 inline_bytes: size_of::<DisplayRecord>(),
                 natural_vertices_bytes: mesh.natural_vertices_bytes,
                 natural_indices_bytes: mesh.natural_indices_bytes,
-                natural_material_inputs_bytes: mesh.natural_material_inputs_bytes,
                 raw_materials_bytes: mesh.raw_materials_bytes,
                 material_mixtures_bytes: record.materials().memory_usage().total_bytes(),
                 block_geometry_bytes: size_of_val(record.blocks().quads()),
@@ -1126,7 +1122,6 @@ mod tests {
             let breakdown = record.memory_breakdown();
             assert_eq!(breakdown.natural_vertices_bytes, 0);
             assert_eq!(breakdown.natural_indices_bytes, 0);
-            assert_eq!(breakdown.natural_material_inputs_bytes, 0);
             assert_eq!(breakdown.raw_materials_bytes, 0);
             assert_eq!(breakdown.block_geometry_bytes, 0);
             assert_eq!(
@@ -1165,7 +1160,6 @@ mod tests {
                     .sum(),
             }
         );
-        assert!(breakdown.natural_material_inputs_bytes > 0);
         assert!(breakdown.raw_materials_bytes > 0);
         assert!(breakdown.material_mixtures_bytes > 0);
         assert!(breakdown.block_geometry_bytes > 0);

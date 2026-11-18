@@ -385,7 +385,6 @@ fn covers(triangle: Triangle, point: [f64; 3]) -> bool {
 }
 
 fn assert_surface_contract(
-    natural: &ChunkNeighborhood,
     before: &NaturalMesh,
     after: &NaturalMesh,
     boxes: &[ShapeBox],
@@ -393,10 +392,6 @@ fn assert_surface_contract(
 ) {
     assert_eq!(before.method(), after.method());
     assert_eq!(before.geometry().key(), after.geometry().key());
-    assert_eq!(
-        after.geometry().vertices().len(),
-        after.material_inputs().len()
-    );
     let before_triangles = triangles(before);
     let after_triangles = triangles(after);
     let exact_output: BTreeSet<TriangleBits> = after_triangles
@@ -452,11 +447,10 @@ fn assert_surface_contract(
             }
         }
     }
-    assert_vertex_inputs(natural, before, after, boxes, normal);
+    assert_vertex_geometry(before, after, boxes, normal);
 }
 
-fn assert_vertex_inputs(
-    natural: &ChunkNeighborhood,
+fn assert_vertex_geometry(
     before: &NaturalMesh,
     after: &NaturalMesh,
     boxes: &[ShapeBox],
@@ -468,20 +462,9 @@ fn assert_vertex_inputs(
         .iter()
         .map(|vertex| vertex.position().map(f64::to_bits))
         .collect();
-    for (vertex, samples) in after
-        .geometry()
-        .vertices()
-        .iter()
-        .zip(after.material_inputs())
-    {
+    for vertex in after.geometry().vertices() {
         let position = vertex.position();
         assert!(position.into_iter().all(f64::is_finite));
-        for (corner, &sample) in samples.iter().enumerate() {
-            let index = std::array::from_fn(|axis| {
-                vertex.cell()[axis] + i32::from(corner & (1 << axis) != 0)
-            });
-            assert_eq!(sample, natural.natural(index).unwrap().sample);
-        }
         if !old_positions.contains(&position.map(f64::to_bits)) {
             assert!(
                 boxes
@@ -554,7 +537,7 @@ fn 平面墙脚半阶薄墙与多盒并集都只移除实际覆盖() {
                 usize::MAX,
             )
             .unwrap();
-            assert_surface_contract(&natural, &before, &after, &boxes, [0.0, 1.0, 0.0]);
+            assert_surface_contract(&before, &after, &boxes, [0.0, 1.0, 0.0]);
             let removed = triangles(&before).into_iter().map(area).sum::<f64>()
                 - triangles(&after).into_iter().map(area).sum::<f64>();
             assert!(
@@ -596,7 +579,7 @@ fn 斜面内外角不改原坡面且不生成封口() {
                 usize::MAX,
             )
             .unwrap();
-            assert_surface_contract(&natural, &before, &after, &scene.boxes(), [4.0, 8.0, 2.0]);
+            assert_surface_contract(&before, &after, &scene.boxes(), [4.0, 8.0, 2.0]);
             for vertex in after.geometry().vertices() {
                 assert!(
                     (dot(vertex.position(), [4.0, 8.0, 2.0]) - 217.0).abs() < 1e-11,
@@ -633,7 +616,7 @@ fn 窗框开口与四种旋转始终保留自然面() {
                 usize::MAX,
             )
             .unwrap();
-            assert_surface_contract(&natural, &before, &after, &boxes, [0.0, 1.0, 0.0]);
+            assert_surface_contract(&before, &after, &boxes, [0.0, 1.0, 0.0]);
             assert!(
                 triangles(&after)
                     .into_iter()
@@ -697,7 +680,6 @@ fn 无实体与仅盒包围范围相交时复用原geometry同时绑定方块来
             )
             .unwrap();
             assert!(Arc::ptr_eq(before.geometry(), after.geometry()));
-            assert_eq!(after.material_inputs(), before.material_inputs());
             assert!(
                 after
                     .sources()
@@ -855,11 +837,11 @@ fn 输入冻结且合并来源识别两列变化而忽略液体列() {
     let again = contact_surface(&natural, &blocks, &before, &mut scratch, usize::MAX).unwrap();
     assert_eq!(again.geometry().vertices(), old.geometry().vertices());
     assert_eq!(again.geometry().indices(), old.geometry().indices());
-    assert_eq!(again.material_inputs(), old.material_inputs());
 }
 
+// 根块平移到负坐标或极远坐标不改变局部几何。
 #[test]
-fn 根块负远坐标平移不改变局部几何或材质() {
+fn translating_the_root_to_negative_or_distant_coordinates_preserves_local_geometry() {
     for method in METHODS {
         let mut reference = None;
         for key in [
@@ -890,7 +872,6 @@ fn 根块负远坐标平移不改变局部几何或材质() {
             let geometry = (
                 after.geometry().vertices().to_vec(),
                 after.geometry().indices().to_vec(),
-                after.material_inputs().to_vec(),
             );
             if let Some(expected) = &reference {
                 assert_eq!(&geometry, expected);
@@ -1137,7 +1118,6 @@ fn 历史大窗框缓存不改变小实体实际裁剪在同一预算下的结�
             let after = contact_surface(&input, &blocks, &before, &mut reused, limit).unwrap();
             assert_eq!(after.geometry().vertices(), fresh.geometry().vertices());
             assert_eq!(after.geometry().indices(), fresh.geometry().indices());
-            assert_eq!(after.material_inputs(), fresh.material_inputs());
             assert_eq!(after.method(), method);
             assert_eq!(after.geometry().key(), root());
             assert!(
@@ -1260,7 +1240,7 @@ fn 世界两端的裁剪不伪造外侧方块且保留真实范围() {
                 usize::MAX,
             )
             .unwrap();
-            assert_surface_contract(&natural, &before, &after, &scene.boxes(), [0.0, 1.0, 0.0]);
+            assert_surface_contract(&before, &after, &scene.boxes(), [0.0, 1.0, 0.0]);
             for vertex in after.geometry().vertices() {
                 for (axis, coordinate) in coords.into_iter().enumerate() {
                     if coordinate == i64::MIN {
@@ -1362,7 +1342,6 @@ fn 候选碎片和输出共同受预算限制且失败不污染下次完整结�
     let exact = contact_surface(&natural, &blocks, &before, &mut scratch, required).unwrap();
     assert_eq!(exact.geometry().vertices(), complete.geometry().vertices());
     assert_eq!(exact.geometry().indices(), complete.geometry().indices());
-    assert_eq!(exact.material_inputs(), complete.material_inputs());
     assert!(exact.memory_usage().total_bytes() + scratch.memory_usage().total_bytes() <= required);
     assert_eq!(
         before.geometry().vertices(),

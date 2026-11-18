@@ -211,10 +211,6 @@ fn display_lines(parts: DisplayMemoryBreakdown) -> Vec<MemoryLine> {
     [
         ("Display: natural vertices", parts.natural_vertices_bytes),
         ("Display: natural indices", parts.natural_indices_bytes),
-        (
-            "Display: raw eight-corner inputs",
-            parts.natural_material_inputs_bytes,
-        ),
         ("Display: RawCubes material IDs", parts.raw_materials_bytes),
         (
             "Display: derived material mixtures",
@@ -417,14 +413,13 @@ mod tests {
         assert_eq!(cpu_mesh_payload(&mesh), Some(48));
     }
 
-    // 分解后的九行与原 DisplayRecord 载荷一致，不把各行再叠加进 RSS。
+    // 分解后的八行与 DisplayRecord 载荷一致，不把各行再叠加进 RSS。
     #[test]
     fn display_rows_preserve_each_category_and_its_total() {
         let parts = DisplayMemoryBreakdown {
             inline_bytes: 1,
             natural_vertices_bytes: 2,
             natural_indices_bytes: 4,
-            natural_material_inputs_bytes: 8,
             raw_materials_bytes: 16,
             material_mixtures_bytes: 32,
             block_geometry_bytes: 64,
@@ -436,7 +431,11 @@ mod tests {
             .iter()
             .map(|row| *row.bytes.value().unwrap())
             .sum::<u64>();
-        assert_eq!(total, 511);
+        assert_eq!(rows.len(), 8);
+        assert_eq!(
+            total,
+            u64::try_from(parts.memory_usage().total_bytes()).unwrap()
+        );
         assert!(
             rows.iter()
                 .all(|row| row.basis == MemoryBasis::ReachablePayload)

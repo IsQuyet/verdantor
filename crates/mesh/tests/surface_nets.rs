@@ -142,7 +142,6 @@ fn sparse(root: ChunkKey, start: u8, densities: &[u8; 64]) -> ChunkNeighborhood 
 fn assert_valid(mesh: &NaturalMesh) {
     let geometry = mesh.geometry();
     assert_eq!(geometry.indices().len() % 3, 0);
-    assert_eq!(mesh.material_inputs().len(), geometry.vertices().len());
     for vertex in geometry.vertices() {
         assert!(vertex.position().into_iter().all(f64::is_finite));
         assert!(
@@ -201,7 +200,6 @@ fn 完整均匀邻域没有自然曲面也不生成边界墙() {
             assert_eq!(mesh.method(), NaturalMethod::SurfaceNets);
             assert!(mesh.geometry().vertices().is_empty());
             assert!(mesh.geometry().indices().is_empty());
-            assert!(mesh.material_inputs().is_empty());
             assert_eq!(mesh.geometry().bounds(), None);
             assert_eq!(mesh.geometry().key(), root);
         }
@@ -386,8 +384,9 @@ fn 极远世界坐标的相同局部平面得到完全相同的几何() {
     assert_eq!(far_mesh.geometry().key(), far);
 }
 
+// 工作缓冲复用不改写旧网格，材料变化不改变形状的任何浮点位。
 #[test]
-fn 工作缓冲复用不改写旧网格且材料不参与形状计算() {
+fn scratch_reuse_preserves_old_meshes_and_material_changes_preserve_geometry_bits() {
     let mut scratch = SurfaceScratch::default();
     let first = surface_nets(
         &plane(root(), root().origin(), [0, 32, 0], 1024, NonZeroU16::MIN),
@@ -413,7 +412,25 @@ fn 工作缓冲复用不改写旧网格且材料不参与形状计算() {
     assert_eq!(scratch.memory_usage(), memory);
     assert_eq!(first.geometry().vertices(), second.geometry().vertices());
     assert_eq!(first.geometry().indices(), second.geometry().indices());
-    assert_ne!(first.material_inputs(), second.material_inputs());
+    for (old, new) in first
+        .geometry()
+        .vertices()
+        .iter()
+        .zip(second.geometry().vertices())
+    {
+        assert_eq!(
+            old.position().map(f64::to_bits),
+            new.position().map(f64::to_bits)
+        );
+        assert_eq!(
+            old.fraction().map(f64::to_bits),
+            new.fraction().map(f64::to_bits)
+        );
+        assert_eq!(
+            old.normal().map(|value| value.map(f64::to_bits)),
+            new.normal().map(|value| value.map(f64::to_bits))
+        );
+    }
     assert_eq!(copied.geometry().indices().len(), 32 * 32 * 6);
     assert!(first.memory_usage().total_bytes() > 0);
     assert_eq!(first.sources().run_id(), run());

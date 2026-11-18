@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use space::ChunkKey;
-use voxel::{MemoryUsage, NaturalSample};
+use voxel::MemoryUsage;
 use world_state::SourceManifest;
 
 use crate::MeshError;
@@ -150,11 +150,9 @@ pub struct NaturalMeshMemoryBreakdown {
     pub vertices_bytes: usize,
     /// 三角形索引数组。
     pub indices_bytes: usize,
-    /// 每顶点八角材料与密度的原始输入数组，不是派生材料混合。
-    pub material_inputs_bytes: usize,
     /// 来源清单自身及其容器容量，不含清单外部的共享内容表。
     pub sources_bytes: usize,
-    /// 形状结构和三个 Arc 的计数器，不含上述数组与来源清单。
+    /// 形状结构和两个 Arc 的计数器，不含上述数组与来源清单。
     pub structure_bytes: usize,
 }
 impl NaturalMeshMemoryBreakdown {
@@ -165,22 +163,20 @@ impl NaturalMeshMemoryBreakdown {
             inline_bytes: self.inline_bytes,
             heap_bytes: self.vertices_bytes
                 + self.indices_bytes
-                + self.material_inputs_bytes
                 + self.sources_bytes
                 + self.structure_bytes,
         }
     }
 }
 
-/// 一次提取的不可变形状、材料输入和读取来源，三者不能分别错配。
+/// 一次提取的不可变形状与读取来源，两者不能分别错配。
 ///
-/// 材料输入与形状分开持有，后续材料更新可在来源复核后共享未变形状。
-/// 当前保留每个顶点所属单元的八个自然采样，不在提取器内决定内容的材质混合规则。
+/// 顶点保留所属单元和单元内坐标，材料解释由外观阶段从绑定的冻结邻域派生。
+/// 后续来源复核可共享未变形状，不在提取器内决定内容的材质混合规则。
 #[derive(Debug, Clone)]
 pub struct NaturalMesh {
     method: NaturalMethod,
     geometry: Arc<SurfaceGeometry>,
-    material_inputs: Arc<[[NaturalSample; 8]]>,
     sources: Arc<SourceManifest>,
 }
 impl NaturalMesh {
@@ -194,11 +190,6 @@ impl NaturalMesh {
     pub const fn geometry(&self) -> &Arc<SurfaceGeometry> {
         &self.geometry
     }
-    /// 与顶点一一对应的八角材料与密度，角点顺序为 dx + 2dy + 4dz。
-    #[must_use]
-    pub fn material_inputs(&self) -> &[[NaturalSample; 8]] {
-        &self.material_inputs
-    }
     /// 构建时绑定的区域列与不可变内容解释上下文。
     #[must_use]
     pub fn sources(&self) -> &SourceManifest {
@@ -209,7 +200,6 @@ impl NaturalMesh {
         Self {
             method: self.method,
             geometry: Arc::clone(&self.geometry),
-            material_inputs: Arc::clone(&self.material_inputs),
             sources: Arc::new(sources),
         }
     }
@@ -219,9 +209,8 @@ impl NaturalMesh {
             inline_bytes: size_of::<Self>(),
             vertices_bytes: 0,
             indices_bytes: 0,
-            material_inputs_bytes: 0,
             sources_bytes: sources.memory_usage().total_bytes(),
-            structure_bytes: 3 * (2 * size_of::<usize>()) + size_of::<SurfaceGeometry>(),
+            structure_bytes: 2 * (2 * size_of::<usize>()) + size_of::<SurfaceGeometry>(),
         }
     }
 
@@ -237,7 +226,6 @@ impl NaturalMesh {
         NaturalMeshMemoryBreakdown {
             vertices_bytes: size_of_val(self.geometry.vertices()),
             indices_bytes: size_of_val(self.geometry.indices()),
-            material_inputs_bytes: size_of_val(self.material_inputs()),
             ..Self::fixed_memory_breakdown(&self.sources)
         }
     }
@@ -298,41 +286,30 @@ fn exact_product(a: f64, b: f64) -> (i128, i32) {
 #[derive(Default)]
 pub(crate) struct MeshBuilder {
     vertices: Vec<NaturalVertex>,
-    material_inputs: Vec<[NaturalSample; 8]>,
     indices: Vec<u32>,
 }
 impl MeshBuilder {
     /// 接触裁剪先合并核算工作集，再精确预留，后续 push 不触发几何倍增分配。
     pub(crate) fn reserve_exact(&mut self, vertices: usize, indices: usize) {
         self.vertices.reserve_exact(vertices);
-        self.material_inputs.reserve_exact(vertices);
         self.indices.reserve_exact(indices);
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
         self.vertices.capacity() * size_of::<NaturalVertex>()
-            + self.material_inputs.capacity() * size_of::<[NaturalSample; 8]>()
             + self.indices.capacity() * size_of::<u32>()
     }
 
     pub(crate) fn additional_bytes(&self, vertices: usize, indices: usize) -> usize {
         (self.vertices.len() + vertices).saturating_sub(self.vertices.capacity())
             * size_of::<NaturalVertex>()
-            + (self.material_inputs.len() + vertices)
-                .saturating_sub(self.material_inputs.capacity())
-                * size_of::<[NaturalSample; 8]>()
             + (self.indices.len() + indices).saturating_sub(self.indices.capacity())
                 * size_of::<u32>()
     }
 
-    pub(crate) fn vertex(
-        &mut self,
-        vertex: NaturalVertex,
-        samples: [NaturalSample; 8],
-    ) -> Result<u32, MeshError> {
+    pub(crate) fn vertex(&mut self, vertex: NaturalVertex) -> Result<u32, MeshError> {
         let id = u32::try_from(self.vertices.len()).map_err(|_| MeshError::VertexLimit)?;
         self.vertices.push(vertex);
-        self.material_inputs.push(samples);
         Ok(id)
     }
 
@@ -362,7 +339,6 @@ impl MeshBuilder {
     ) -> NaturalMesh {
         if self.indices.is_empty() {
             self.vertices.clear();
-            self.material_inputs.clear();
         }
         let bounds = LocalBounds::from_positions(self.vertices.iter().map(NaturalVertex::position));
         NaturalMesh {
@@ -373,7 +349,6 @@ impl MeshBuilder {
                 indices: self.indices.into_boxed_slice(),
                 bounds,
             }),
-            material_inputs: Arc::from(self.material_inputs.into_boxed_slice()),
             sources: Arc::new(sources),
         }
     }
@@ -384,7 +359,7 @@ mod tests {
     use std::sync::Arc;
 
     use space::{ChunkKey, SpaceId};
-    use voxel::{MemoryUsage, NaturalSample};
+    use voxel::MemoryUsage;
     use world_state::{RunEpoch, SourceManifest, WorldId, WorldRun};
 
     use super::{
@@ -419,9 +394,8 @@ mod tests {
                 inline_bytes: size_of::<NaturalMesh>(),
                 vertices_bytes: 0,
                 indices_bytes: 0,
-                material_inputs_bytes: 0,
                 sources_bytes: expected_sources,
-                structure_bytes: size_of::<SurfaceGeometry>() + 6 * size_of::<usize>(),
+                structure_bytes: size_of::<SurfaceGeometry>() + 4 * size_of::<usize>(),
             }
         );
         assert_eq!(breakdown.memory_usage().total_bytes(), expected_fixed);
@@ -429,14 +403,15 @@ mod tests {
     }
 
     #[test]
-    fn mesh_breakdown_separates_vertices_indices_and_eight_corner_inputs() {
+    fn mesh_breakdown_separates_vertices_and_indices() {
         let mut builder = MeshBuilder::default();
         for fraction in [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
             builder
-                .vertex(
-                    NaturalVertex::from_cell([0; 3], fraction, Some([0.0, 0.0, 1.0])),
-                    [NaturalSample::AIR; 8],
-                )
+                .vertex(NaturalVertex::from_cell(
+                    [0; 3],
+                    fraction,
+                    Some([0.0, 0.0, 1.0]),
+                ))
                 .unwrap();
         }
         builder.triangle([0, 1, 2]).unwrap();
@@ -449,18 +424,13 @@ mod tests {
         assert_eq!(breakdown.vertices_bytes, 3 * size_of::<NaturalVertex>());
         assert_eq!(breakdown.indices_bytes, 3 * size_of::<u32>());
         assert_eq!(
-            breakdown.material_inputs_bytes,
-            3 * size_of::<[NaturalSample; 8]>()
-        );
-        assert_eq!(
             breakdown.memory_usage(),
             MemoryUsage {
                 inline_bytes: size_of::<NaturalMesh>(),
                 heap_bytes: size_of::<SurfaceGeometry>()
-                    + 6 * size_of::<usize>()
+                    + 4 * size_of::<usize>()
                     + size_of_val(mesh.geometry().vertices())
                     + size_of_val(mesh.geometry().indices())
-                    + size_of_val(mesh.material_inputs())
                     + mesh.sources().memory_usage().total_bytes(),
             }
         );

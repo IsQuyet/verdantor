@@ -66,7 +66,7 @@ impl RawGeometry {
 ///
 /// 分项互不重叠，合计与 [`RawNaturalMesh::memory_usage`] 一致。共享载荷按本结果完整计入，
 /// 不跨外部共享扣重，不包含共享内容表、分配器元数据、RSS 或物理 GPU 占用。
-/// 原始格盒只有逐顶点材料编号，不携带自然曲面的八角输入。
+/// 原始格盒保留逐顶点材料编号，不采用自然曲面的插值材料分布。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RawNaturalMeshMemoryBreakdown {
     /// `RawNaturalMesh` 句柄本身的大小。

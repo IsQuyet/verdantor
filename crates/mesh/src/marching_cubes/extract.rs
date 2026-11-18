@@ -19,7 +19,7 @@ const CHUNK: i32 = 1 << CHUNK_LEVEL;
 ///
 /// 插值单元按最小采样索引归属 Chunk，普通顶点落在跨阈值采样边上。
 /// 世界低端补齐外侧半格的虚拟单元，三角形按恒定延拓后的实际交线裁剪，
-/// 不逐顶点夹紧，也不把世界外补成空气。不同单元不合并顶点，以保留八角材料输入。
+/// 不逐顶点夹紧，也不把世界外补成空气。当前顶点索引仍在各插值单元内复用。
 ///
 /// # Errors
 ///
@@ -141,10 +141,11 @@ impl Cell {
         field: &NaturalField,
         mesh: &mut MeshBuilder,
     ) -> Result<u32, MeshError> {
-        mesh.vertex(
-            NaturalVertex::from_cell(self.index, fraction, field.normal(self.base, fraction)),
-            self.samples,
-        )
+        mesh.vertex(NaturalVertex::from_cell(
+            self.index,
+            fraction,
+            field.normal(self.base, fraction),
+        ))
     }
 
     fn vertex(

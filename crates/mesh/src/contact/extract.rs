@@ -1,5 +1,3 @@
-use voxel::NaturalSample;
-
 use crate::{
     BlockNeighborhood, ChunkNeighborhood, LocalBounds, MeshError, NaturalMesh, NaturalVertex,
     geometry::MeshBuilder,
@@ -15,7 +13,7 @@ use super::{
 ///
 /// 不改密度、不扩张 Template，也不制造硬表面或封口。共面正面积重叠由硬几何获胜，
 /// 交线保留为剩余自然三角面的边界。结果仍是同一种 `NaturalMesh`，显示与碰撞可共用。
-/// 无正面积裁剪时复用原几何和材料 Arc，但即使没有硬实体也合并 Block 列来源。
+/// 无正面积裁剪时复用原几何 Arc，但即使没有硬实体也合并 Block 列来源。
 ///
 /// `max_output_bytes` 共同限制结果可达 Rust 载荷和 `scratch` 保留的动态工作缓冲，
 /// 不计已冻结输入、共享内容表、分配器元数据和固定大小的半空间裁剪栈缓冲。
@@ -126,15 +124,7 @@ fn contact_attempt(
         }
         for index in 0..scratch.fragments.len() {
             let fragment = scratch.fragments[index];
-            emit_triangle(
-                natural,
-                mesh,
-                triangle,
-                fragment,
-                scratch,
-                budget,
-                &mut output,
-            )?;
+            emit_triangle(mesh, triangle, fragment, scratch, budget, &mut output)?;
         }
     }
     Ok(output.finish(key, mesh.method(), sources))
@@ -229,7 +219,6 @@ fn collect_boxes(
 }
 
 fn emit_triangle(
-    natural: &ChunkNeighborhood,
     mesh: &NaturalMesh,
     original: Triangle,
     fragment: Triangle,
@@ -256,10 +245,7 @@ fn emit_triangle(
             if let Some(vertex) = scratch.vertices[index] {
                 vertex
             } else {
-                let vertex = output.vertex(
-                    mesh.geometry().vertices()[index],
-                    mesh.material_inputs()[index],
-                )?;
+                let vertex = output.vertex(mesh.geometry().vertices()[index])?;
                 scratch.vertices[index] = Some(vertex);
                 vertex
             }
@@ -268,23 +254,10 @@ fn emit_triangle(
                 point.position,
                 interpolated_normal(mesh, original, point)?,
             );
-            let samples = cell_samples(natural, vertex.cell())?;
-            output.vertex(vertex, samples)?
+            output.vertex(vertex)?
         };
     }
     output.triangle(indices)
-}
-
-fn cell_samples(
-    natural: &ChunkNeighborhood,
-    cell: [i32; 3],
-) -> Result<[NaturalSample; 8], MeshError> {
-    let mut samples = [NaturalSample::AIR; 8];
-    for (corner, sample) in samples.iter_mut().enumerate() {
-        let index = std::array::from_fn(|axis| cell[axis] + i32::from(corner & (1 << axis) != 0));
-        *sample = natural.natural(index)?.sample;
-    }
-    Ok(samples)
 }
 
 fn interpolated_normal(

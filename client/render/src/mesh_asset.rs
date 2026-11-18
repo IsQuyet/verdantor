@@ -8,7 +8,7 @@ use crate::DisplayMesh;
 
 /// 可交给 Bevy 资源系统的自然形状，位置相对 Chunk 原点，单位为米。
 ///
-/// 梯度奇点按实际三角形拆点并使用面法线。源顶点映射保留材料输入的对应关系，
+/// 梯度奇点按实际三角形拆点并使用面法线。源顶点映射保留派生材料分布的对应关系，
 /// 不在形状适配时选择材料，也不把当前相机参考系烘焙到顶点中。
 pub struct NaturalMeshAsset {
     key: ChunkKey,
@@ -28,13 +28,13 @@ impl NaturalMeshAsset {
         &self.mesh
     }
 
-    /// 每个输出顶点对应的源载荷顶点，可索引曲面的八角输入或格盒的实际材料。
+    /// 每个输出顶点对应的源几何顶点索引，用于关联显示记录的派生材料分布。
     #[must_use]
     pub fn source_vertices(&self) -> &[u32] {
         &self.source_vertices
     }
 
-    /// 交出形状资源及材料输入映射，不保留另一份网格载荷。
+    /// 交出形状资源及源顶点映射，不保留另一份网格载荷。
     #[must_use]
     pub fn into_parts(self) -> (Mesh, Box<[u32]>) {
         (self.mesh, self.source_vertices)
