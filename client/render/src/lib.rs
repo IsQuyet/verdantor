@@ -32,4 +32,4 @@ pub use terrain::{
     TerrainError, TerrainExtension, TerrainMaterial, TerrainPlugin, TerrainResources,
     prepare_terrain_mesh,
 };
-pub use view::{DisplayMesh, NaturalView};
+pub use view::{DisplayMemoryBreakdown, DisplayMesh, NaturalView};

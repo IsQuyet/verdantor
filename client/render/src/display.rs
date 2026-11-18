@@ -15,9 +15,12 @@ use voxel::{Lookup, MemoryUsage};
 use world_state::{ContextStatus, SourceManifest, WorldRun};
 
 use crate::{
-    DisplayBudget, DisplayError, DisplayLimits, DisplayMesh, MaterialMixtures, NaturalView,
+    DisplayBudget, DisplayError, DisplayLimits, DisplayMemoryBreakdown, DisplayMesh,
+    MaterialMixtures, NaturalView,
     task::{DisplayBuild, MeshCompletion, MeshTask, TaskKey},
 };
+
+const DISPLAY_RECORD_ARC_BYTES: usize = size_of::<[usize; 8]>();
 
 /// 一次显示取快照的票号，只在所属运行、区域和用途内比较，不是世界提交号。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -87,6 +90,29 @@ impl DisplayRecord {
         self.mesh.is_empty() && self.blocks.quads().is_empty()
     }
 
+    /// 按字节拆分本条记录的全部可达载荷，分项合计与缓存的内存计费一致。
+    ///
+    /// 逐层保留原有来源清单计费，不跨外部共享扣重，不改变缓存、布局或预算。
+    #[must_use]
+    pub fn memory_breakdown(&self) -> DisplayMemoryBreakdown {
+        let mesh = self.mesh.memory_breakdown();
+        let blocks = self.blocks.memory_breakdown();
+        DisplayMemoryBreakdown {
+            inline_bytes: size_of::<Self>(),
+            material_mixtures_bytes: self.materials.memory_usage().total_bytes(),
+            block_geometry_bytes: blocks.quads_bytes,
+            sources_bytes: mesh.sources_bytes
+                + blocks.sources_bytes
+                + self.sources.memory_usage().total_bytes(),
+            structure_bytes: DISPLAY_RECORD_ARC_BYTES
+                + mesh.inline_bytes
+                + mesh.structure_bytes
+                + blocks.inline_bytes
+                + blocks.structure_bytes,
+            ..mesh
+        }
+    }
+
     /// 本条显示记录的可达 Rust 载荷，不跨外部共享扣重，不含共享内容表。
     #[must_use]
     pub const fn memory_usage(&self) -> MemoryUsage {
@@ -99,7 +125,7 @@ impl DisplayRecord {
         blocks: MemoryUsage,
         sources: &SourceManifest,
     ) -> Option<MemoryUsage> {
-        let heap_bytes = size_of::<[usize; 8]>()
+        let heap_bytes = DISPLAY_RECORD_ARC_BYTES
             .checked_add(mesh.inline_bytes)?
             .checked_add(mesh.heap_bytes)?
             .checked_add(materials.inline_bytes)?
@@ -726,6 +752,22 @@ impl NaturalDisplay {
             .sum()
     }
 
+    /// 汇总所有仍被本所有者持有的显示结果，包含暂未展示的旧模式缓存。
+    ///
+    /// 与 `stats().mesh_bytes` 使用同一组记录，不通过当前可见性或确认范围筛选。
+    /// 保持逐结果可达载荷口径，不跨外部共享扣重，不含在途输入及工作线程 scratch。
+    #[must_use]
+    pub fn memory_breakdown(&self) -> DisplayMemoryBreakdown {
+        self.entries
+            .values()
+            .filter_map(|entry| entry.displayed.as_ref())
+            .map(DisplayRecord::memory_breakdown)
+            .fold(DisplayMemoryBreakdown::default(), |mut total, part| {
+                total += part;
+                total
+            })
+    }
+
     /// 有界目录和在途载荷统计，不把源数据缺失计为已安装空结果。
     #[must_use]
     pub fn stats(&self) -> DisplayStats {
@@ -884,5 +926,265 @@ impl DisplayShutdown {
         Ok(DisplayEnd {
             fault: self.fault.map(|fault| *fault),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{num::NonZeroU64, sync::Arc};
+
+    use compute::ComputeTask;
+    use content::{ContentChunk, PackSource};
+    use mesh::{BlockMesh, NaturalMethod, RawGeometry, SurfaceGeometry};
+    use space::{ChunkKey, SpaceId};
+    use voxel::{ChunkData, ChunkIndex, Lookup, MemoryUsage, NaturalSample, VoxelSample};
+    use world_state::{ChunkSnapshot, GenerationId, RunEpoch, WorldId, WorldRun};
+
+    use crate::{
+        DisplayMemoryBreakdown, DisplayMesh, MaterialMixtures, NaturalView,
+        task::{MeshCompletion, MeshScratch, MeshTask},
+    };
+
+    use super::{DISPLAY_RECORD_ARC_BYTES, DisplayRecord, DisplayTicket};
+
+    fn record(mode: NaturalView, occupied: bool) -> DisplayRecord {
+        let pack = PackSource::parse(
+            &format!(
+                r#"{{"format_version":{},"id":"test","dependencies":[]}}"#,
+                content::SOURCE_FORMAT_VERSION,
+            ),
+            r#"[
+                {"operation":"define","id":"test:paint","definition":{"kind":"texture","source":{"kind":"solid","size":[1,1],"color":[128,128,128,255]}}},
+                {"operation":"define","id":"test:surface","definition":{"kind":"surface","albedo":"test:paint"}},
+                {"operation":"define","id":"test:rock","definition":{"kind":"natural"}},
+                {"operation":"define","id":"test:cube","definition":{"kind":"cube","faces":["test:surface","test:surface","test:surface","test:surface","test:surface","test:surface"],"period":{"cells":1,"repeats":1}}}
+            ]"#,
+        )
+        .unwrap();
+        let content = Arc::new(content::compile(&[pack]).unwrap());
+        let root = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        let run = WorldRun {
+            world: WorldId::new(uuid::Uuid::from_u128(1)),
+            epoch: RunEpoch::FIRST,
+        };
+        let mut data = ChunkData::uniform(VoxelSample::AIR).edit();
+        if occupied {
+            data.set_natural(
+                ChunkIndex::from_coords([8; 3]).unwrap(),
+                NaturalSample::saturated(content.natural_id("test:rock").unwrap()),
+            );
+            data.set_block(
+                ChunkIndex::from_coords([24; 3]).unwrap(),
+                content.block_id("test:cube").unwrap(),
+            );
+        }
+        let data = data.finish();
+        let task = MeshTask::gather(root, mode, usize::MAX, |key| {
+            Lookup::Known(ChunkSnapshot::baseline(
+                run,
+                key,
+                GenerationId::from_hash(blake3::hash(b"memory-breakdown")),
+                ContentChunk::new(
+                    Arc::clone(&content),
+                    if key == root {
+                        data.clone()
+                    } else {
+                        ChunkData::uniform(VoxelSample::AIR)
+                    },
+                )
+                .unwrap(),
+            ))
+        })
+        .unwrap();
+        let MeshCompletion::Built(Ok(build)) = task.execute(&mut MeshScratch::default()) else {
+            panic!("内存分项测试应构建完整显示结果");
+        };
+        DisplayRecord {
+            ticket: DisplayTicket(NonZeroU64::MIN),
+            mesh: Arc::new(build.mesh),
+            materials: Arc::new(build.materials),
+            blocks: Arc::new(build.blocks),
+            sources: Arc::new(build.sources),
+            usage: build.usage,
+        }
+    }
+
+    #[test]
+    fn mesh_breakdown_matches_original_payload_for_all_representations() {
+        for mode in [
+            NaturalView::Surface(NaturalMethod::SurfaceNets),
+            NaturalView::Surface(NaturalMethod::MarchingCubes),
+            NaturalView::RawCubes,
+        ] {
+            let record = record(mode, true);
+            let (vertices, indices, material_inputs, raw_materials, structure, inner) =
+                match record.mesh().as_ref() {
+                    DisplayMesh::Surface(mesh) => (
+                        size_of_val(mesh.geometry().vertices()),
+                        size_of_val(mesh.geometry().indices()),
+                        size_of_val(mesh.material_inputs()),
+                        0,
+                        size_of::<SurfaceGeometry>() + 6 * size_of::<usize>(),
+                        mesh.memory_usage(),
+                    ),
+                    DisplayMesh::RawCubes(mesh) => (
+                        size_of_val(mesh.geometry().vertices()),
+                        size_of_val(mesh.geometry().indices()),
+                        0,
+                        size_of_val(mesh.materials()),
+                        size_of::<RawGeometry>() + 6 * size_of::<usize>(),
+                        mesh.memory_usage(),
+                    ),
+                };
+            assert!(vertices > 0);
+            assert!(indices > 0);
+            let expected = DisplayMemoryBreakdown {
+                inline_bytes: size_of::<DisplayMesh>(),
+                natural_vertices_bytes: vertices,
+                natural_indices_bytes: indices,
+                natural_material_inputs_bytes: material_inputs,
+                raw_materials_bytes: raw_materials,
+                material_mixtures_bytes: 0,
+                block_geometry_bytes: 0,
+                sources_bytes: record.mesh().sources().memory_usage().total_bytes(),
+                structure_bytes: structure,
+            };
+            assert_eq!(record.mesh().memory_breakdown(), expected);
+            assert_eq!(expected.memory_usage(), record.mesh().memory_usage());
+            assert_eq!(expected.memory_usage(), DisplayMesh::payload_usage(inner));
+        }
+    }
+
+    #[test]
+    fn record_breakdown_maps_components_without_changing_cached_charge() {
+        for mode in [
+            NaturalView::Surface(NaturalMethod::SurfaceNets),
+            NaturalView::Surface(NaturalMethod::MarchingCubes),
+            NaturalView::RawCubes,
+        ] {
+            let record = record(mode, true);
+            let mesh = record.mesh().memory_breakdown();
+            let blocks = record.blocks().memory_breakdown();
+            assert!(!record.blocks().quads().is_empty());
+            let expected = DisplayMemoryBreakdown {
+                inline_bytes: size_of::<DisplayRecord>(),
+                natural_vertices_bytes: mesh.natural_vertices_bytes,
+                natural_indices_bytes: mesh.natural_indices_bytes,
+                natural_material_inputs_bytes: mesh.natural_material_inputs_bytes,
+                raw_materials_bytes: mesh.raw_materials_bytes,
+                material_mixtures_bytes: record.materials().memory_usage().total_bytes(),
+                block_geometry_bytes: size_of_val(record.blocks().quads()),
+                sources_bytes: mesh.sources_bytes
+                    + record.blocks().sources().memory_usage().total_bytes()
+                    + record.sources().memory_usage().total_bytes(),
+                structure_bytes: size_of::<[usize; 8]>()
+                    + size_of::<DisplayMesh>()
+                    + mesh.structure_bytes
+                    + size_of::<BlockMesh>()
+                    + blocks.structure_bytes,
+            };
+            let refs_before = (
+                Arc::strong_count(&record.mesh),
+                Arc::strong_count(&record.materials),
+                Arc::strong_count(&record.blocks),
+                Arc::strong_count(&record.sources),
+            );
+            assert_eq!(record.memory_breakdown(), expected);
+            assert_eq!(expected.memory_usage(), record.memory_usage());
+            assert_eq!(
+                refs_before,
+                (
+                    Arc::strong_count(&record.mesh),
+                    Arc::strong_count(&record.materials),
+                    Arc::strong_count(&record.blocks),
+                    Arc::strong_count(&record.sources),
+                )
+            );
+            assert_eq!(
+                record.memory_usage(),
+                MemoryUsage {
+                    inline_bytes: size_of::<DisplayRecord>(),
+                    heap_bytes: DISPLAY_RECORD_ARC_BYTES
+                        + record.mesh().memory_usage().total_bytes()
+                        + record.materials().memory_usage().total_bytes()
+                        + record.blocks().memory_usage().total_bytes()
+                        + record.sources().memory_usage().total_bytes(),
+                }
+            );
+            assert_eq!(record.clone().memory_breakdown(), expected);
+        }
+    }
+
+    #[test]
+    fn empty_record_breakdown_keeps_sources_and_structure() {
+        for mode in [
+            NaturalView::Surface(NaturalMethod::SurfaceNets),
+            NaturalView::Surface(NaturalMethod::MarchingCubes),
+            NaturalView::RawCubes,
+        ] {
+            let record = record(mode, false);
+            let breakdown = record.memory_breakdown();
+            assert_eq!(breakdown.natural_vertices_bytes, 0);
+            assert_eq!(breakdown.natural_indices_bytes, 0);
+            assert_eq!(breakdown.natural_material_inputs_bytes, 0);
+            assert_eq!(breakdown.raw_materials_bytes, 0);
+            assert_eq!(breakdown.block_geometry_bytes, 0);
+            assert_eq!(
+                breakdown.material_mixtures_bytes,
+                size_of::<MaterialMixtures>()
+            );
+            assert!(breakdown.sources_bytes > 0);
+            assert!(breakdown.structure_bytes > 0);
+            assert_eq!(breakdown.memory_usage(), record.memory_usage());
+            assert_eq!(
+                record.mesh().memory_breakdown().memory_usage(),
+                record.mesh().memory_usage()
+            );
+        }
+    }
+
+    #[test]
+    fn accumulated_breakdown_matches_charges_without_cross_record_deduplication() {
+        let surface = record(NaturalView::Surface(NaturalMethod::MarchingCubes), true);
+        let raw = record(NaturalView::RawCubes, true);
+        let records = [surface.clone(), surface, raw];
+        let mut breakdown = DisplayMemoryBreakdown::default();
+        for record in &records {
+            breakdown += record.memory_breakdown();
+        }
+        assert_eq!(
+            breakdown.memory_usage(),
+            MemoryUsage {
+                inline_bytes: records
+                    .iter()
+                    .map(|record| record.memory_usage().inline_bytes)
+                    .sum(),
+                heap_bytes: records
+                    .iter()
+                    .map(|record| record.memory_usage().heap_bytes)
+                    .sum(),
+            }
+        );
+        assert!(breakdown.natural_material_inputs_bytes > 0);
+        assert!(breakdown.raw_materials_bytes > 0);
+        assert!(breakdown.material_mixtures_bytes > 0);
+        assert!(breakdown.block_geometry_bytes > 0);
+    }
+
+    #[test]
+    fn layout_usage_still_rejects_heap_overflow() {
+        let record = record(NaturalView::RawCubes, false);
+        assert_eq!(
+            DisplayRecord::layout_usage(
+                MemoryUsage {
+                    inline_bytes: 0,
+                    heap_bytes: usize::MAX,
+                },
+                record.materials().memory_usage(),
+                record.blocks().memory_usage(),
+                record.sources(),
+            ),
+            None
+        );
     }
 }
