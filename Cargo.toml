@@ -41,6 +41,11 @@ bevy_image = { version = "0.20.1", default-features = false }
 bevy_render = { version = "0.20.1", default-features = false }
 bevy_reflect = { version = "0.20.1", default-features = false, features = ["std"] }
 bevy_shader = { version = "0.20.1", default-features = false }
+bevy_egui = { version = "0.43.1", default-features = false, features = ["render", "default_fonts"] }
+egui_dock = { version = "0.21.1", default-features = false }
+egui_plot = { version = "0.37.0", default-features = false }
+wgpu = { version = "30.0.2", features = ["counters"] }
+wmi = "0.18.4"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 naga = { version = "30.0.2", features = ["wgsl-in"] }

@@ -145,6 +145,7 @@ impl LogicalMemory {
 /// 固定容量的 CPU 墙钟样本及逻辑载荷计数，不持有或推断 GPU timestamp。
 pub(crate) struct RunDiagnostics {
     samples: [Samples; CpuStage::ALL.len()],
+    current_spans: [Option<Duration>; CpuStage::ALL.len()],
     console: bool,
     last_frame: Option<Instant>,
     frame_started: Option<Instant>,
@@ -172,6 +173,7 @@ impl RunDiagnostics {
         }
         Self {
             samples: std::array::from_fn(|_| Samples::default()),
+            current_spans: [None; CpuStage::ALL.len()],
             console,
             last_frame: None,
             frame_started: None,
@@ -190,13 +192,47 @@ impl RunDiagnostics {
         self.console
     }
 
+    pub(crate) fn cpu_frame(
+        &self,
+        stamp: crate::developer_tools::FrameStamp,
+    ) -> crate::developer_tools::CpuFrame {
+        use crate::developer_tools::{CpuFrame, CpuMetric};
+        let mut frame = CpuFrame::empty(stamp.id, stamp.at);
+        frame.interval = self.current_spans[CpuStage::FrameInterval as usize];
+        for (stage, metric) in [
+            (CpuStage::MainApp, CpuMetric::MainSchedule),
+            (CpuStage::Receive, CpuMetric::Receive),
+            (CpuStage::Adopt, CpuMetric::Adopt),
+            (CpuStage::MeshAdvance, CpuMetric::MeshAdvance),
+            (CpuStage::SceneAdvance, CpuMetric::ScenePrepare),
+        ] {
+            frame.spans[metric.index()] = self.current_spans[stage as usize];
+        }
+        frame
+    }
+
+    pub(crate) fn work_totals(&self) -> crate::developer_tools::WorkTotals {
+        crate::developer_tools::WorkTotals {
+            adopted: self.work.adopted_batches as u64,
+            mesh_submitted: self.work.mesh_submitted as u64,
+            mesh_installed: self.work.mesh_installed as u64,
+            mesh_stale: self.work.mesh_stale as u64,
+            scene_prepared: self.work.scene_prepared as u64,
+            scene_installed: self.work.scene_installed as u64,
+            scene_removed: self.work.scene_removed as u64,
+            scene_submitted_bytes: self.work.scene_asset_submit_logical_bytes as u64,
+        }
+    }
+
     pub(crate) fn record(&mut self, stage: CpuStage, elapsed: Duration) {
+        self.current_spans[stage as usize] = Some(elapsed);
         if self.console {
             self.samples[stage as usize].record(elapsed);
         }
     }
 
     pub(crate) fn begin_frame(&mut self) {
+        self.current_spans.fill(None);
         let now = Instant::now();
         if let Some(previous) = self.last_frame.replace(now) {
             self.record(CpuStage::FrameInterval, now.duration_since(previous));
@@ -316,6 +352,34 @@ impl RunDiagnostics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_collection_publishes_current_frame_without_stale_spans_or_logs() {
+        use crate::developer_tools::{CpuMetric, FrameStamp};
+        let mut diagnostics = RunDiagnostics::with_console(false);
+        diagnostics.begin_frame();
+        diagnostics.record(CpuStage::SceneAdvance, Duration::from_millis(7));
+        diagnostics.end_frame(true).unwrap();
+        let stamp = FrameStamp {
+            id: crate::developer_tools::FrameId(17),
+            at: Duration::from_secs(1),
+        };
+        let frame = diagnostics.cpu_frame(stamp);
+        assert_eq!(frame.id, stamp.id);
+        assert_eq!(
+            frame.spans[CpuMetric::ScenePrepare.index()],
+            Some(Duration::from_millis(7))
+        );
+        assert!(frame.interval.is_none());
+        assert_eq!(
+            diagnostics.samples[CpuStage::MainApp as usize].total_count,
+            0
+        );
+        diagnostics.begin_frame();
+        let next = diagnostics.cpu_frame(stamp);
+        assert!(next.spans[CpuMetric::ScenePrepare.index()].is_none());
+        assert!(next.interval.is_some());
+    }
 
     // 输出失败保留窗口并返回错误，不能在关闭路径触发二次异常。
     #[test]

@@ -1,5 +1,6 @@
 use bevy::{
-    core_pipeline::tonemapping::Tonemapping, input::mouse::AccumulatedMouseMotion, prelude::*,
+    core_pipeline::tonemapping::Tonemapping, ecs::system::SystemParam,
+    input::mouse::AccumulatedMouseMotion, prelude::*,
 };
 use space::{CELL_EDGE_METERS, ChunkKey, Frame, LocalVoxel, SpaceError, SpaceId, WorldPos};
 
@@ -26,10 +27,16 @@ fn setup(mut commands: Commands<'_, '_>) {
     ));
 }
 
+#[derive(SystemParam)]
+struct FlightInput<'w> {
+    keys: Res<'w, ButtonInput<KeyCode>>,
+    buttons: Res<'w, ButtonInput<MouseButton>>,
+    motion: Res<'w, AccumulatedMouseMotion>,
+    policy: Res<'w, crate::developer_tools::GameInputPolicy>,
+}
+
 fn fly(
-    keys: Res<'_, ButtonInput<KeyCode>>,
-    buttons: Res<'_, ButtonInput<MouseButton>>,
-    motion: Res<'_, AccumulatedMouseMotion>,
+    input: FlightInput<'_>,
     time: Res<'_, Time>,
     mut camera: Single<'_, '_, &mut Transform, With<FlyCamera>>,
     mut frame: ResMut<'_, CameraFrame>,
@@ -38,11 +45,18 @@ fn fly(
     if runtime.into_inner().smoke_active() {
         return;
     }
+    let FlightInput {
+        keys,
+        buttons,
+        motion,
+        policy,
+    } = input;
+    let policy = policy.into_inner();
     let keys = keys.into_inner();
     let buttons = buttons.into_inner();
     let motion = motion.into_inner();
     let time = time.into_inner();
-    if buttons.pressed(MouseButton::Right) {
+    if policy.look && buttons.pressed(MouseButton::Right) {
         let (yaw, pitch, _) = camera.rotation.to_euler(EulerRot::YXZ);
         camera.rotation = Quat::from_euler(
             EulerRot::YXZ,
@@ -50,6 +64,9 @@ fn fly(
             (pitch - motion.delta.y * 0.003).clamp(-1.55, 1.55),
             0.0,
         );
+    }
+    if !policy.movement {
+        return;
     }
     let mut direction = Vec3::ZERO;
     for (key, vector) in [

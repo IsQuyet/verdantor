@@ -4,8 +4,10 @@ mod application;
 mod camera;
 mod capture;
 mod config;
+mod developer_tools;
 mod diagnostics;
 mod gpu_diagnostics;
+mod output;
 mod runtime;
 mod smoke;
 mod startup;
@@ -29,7 +31,7 @@ fn launch() -> Result<(), Box<dyn Error>> {
     let Some(options) = config::Options::parse(std::env::args_os().skip(1))? else {
         println!(
             "Verdantor\n\
-             用法：verdantor [--pack <内容包目录>]... [--content <编译产物>] [--mesher <{}>] [--shading <{}>] [--smoke-frames <正整数>] [--smoke-image <输出.png>] [--smoke-scenario <stationary|fly-switch>] [--view-distance <米数>] [--diagnostics]\n\
+             用法：verdantor [--pack <内容包目录>]... [--content <编译产物>] [--mesher <{}>] [--shading <{}>] [--smoke-frames <正整数>] [--smoke-image <输出.png>] [--smoke-scenario <stationary|fly-switch>] [--view-distance <米数>] [--diagnostics] [--diagnostics-report <输出.json>] [--debug-ui]\n\
              --pack 与 --content 互斥，未指定时读取 content/verdantor.base。\n\
              默认显示模式：{:?}，默认着色：{:?}。\n\
              切换显示模式：{}。geometry 着色仅检查形状，content 着色读取冻结内容材料。\n\
@@ -38,9 +40,12 @@ fn launch() -> Result<(), Box<dyn Error>> {
              --smoke-scenario 需要 --smoke-frames，默认 stationary。fly-switch 在三种模式各按固定步飞行 96m，追平后切换，最后返回初始模式。\n\
              --view-distance 接受大于 0 且不超过 {} 的有限米数，向上覆盖整块，默认 {}m，不裁成球形。\n\
              --diagnostics 输出有界 CPU 墙钟窗口、提交逻辑字节、逻辑内存与 Bevy 命名渲染段 CPU/GPU 原始样本，缺失项为 N/A，不代表整帧 GPU 时间或 GPU 上传耗时，也不代表物理显存。\n\
+             --diagnostics-report 正常退出时新建有界快照 JSON，CPU/GPU 分别保留最近 {} 帧，低频库存与流水线只保留最新观测，不是完整会话轨迹。关闭工作区仍采集，不覆盖文件或创建父目录，写入失败会使运行以错误结束。\n\
+             --debug-ui 启动时打开可停靠开发工作区，默认关闭，F3 切换，Esc 先关闭工作区，再次按下退出。Panels 菜单重开标签，Workspace 菜单重置布局。\n\
+             调试工作区需要 devtools feature，默认构建已启用。冒烟模式不安装工作区，不能同时使用 --debug-ui，避免 UI 像素干扰网格回读验收。\n\
              冒烟每阶段最多等待 120s，该终止边界不是性能目标，也不代表长期稳定。冒烟期间禁用手动相机与模式输入，Esc 仍可退出。\n\
              操作：WASD 移动，Q/E 或空格升降，Shift 加速，按住鼠标右键转向，Esc 退出。\n\
-             当前绘制不透明自然材料，尚未接入编辑、保存或角色碰撞。",
+             当前绘制不透明自然材料，尚未接入世界编辑、存档或角色碰撞。",
             config::mesher_names(),
             config::shading_names(),
             render::NaturalView::default(),
@@ -48,6 +53,7 @@ fn launch() -> Result<(), Box<dyn Error>> {
             config::mesher_keys(),
             config::MAX_VIEW_METERS,
             config::ViewDistance::default().meters(),
+            developer_tools::FRAME_HISTORY,
         );
         return Ok(());
     };

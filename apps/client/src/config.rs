@@ -161,6 +161,8 @@ pub(crate) struct Options {
     pub smoke_image: Option<PathBuf>,
     pub smoke_scenario: SmokeScenario,
     pub diagnostics: bool,
+    pub diagnostics_report: Option<PathBuf>,
+    pub debug_ui: bool,
     pub view_distance: ViewDistance,
     pub mesher: NaturalView,
     pub shading: ShadingMode,
@@ -174,11 +176,13 @@ impl Options {
         let mut compiled = None;
         let mut shading = None;
         let mut smoke = SmokeArguments::default();
-        let mut diagnostics = false;
+        let mut diagnostics = DiagnosticsArguments::default();
         let mut view_distance = None;
         let mut mesher = None;
         while let Some(argument) = args.next() {
-            if smoke.parse_option(&argument, &mut args)? {
+            if smoke.parse_option(&argument, &mut args)?
+                || diagnostics.parse_option(&argument, &mut args)?
+            {
                 continue;
             }
             match argument.to_str() {
@@ -210,12 +214,6 @@ impl Options {
                         &value,
                     )?);
                 }
-                Some("--diagnostics") => {
-                    if diagnostics {
-                        return Err("--diagnostics 不能重复指定".to_owned());
-                    }
-                    diagnostics = true;
-                }
                 Some("--view-distance") => {
                     if view_distance.is_some() {
                         return Err("--view-distance 不能重复指定".to_owned());
@@ -238,26 +236,83 @@ impl Options {
             }
         }
         smoke.validate()?;
-        let content = match compiled {
-            Some(path) if packs.is_empty() => ContentInput::Compiled(path),
-            Some(_) => return Err("--content 与 --pack 不能同时指定".to_owned()),
-            None => {
-                if packs.is_empty() {
-                    packs.push(PathBuf::from("content/verdantor.base"));
-                }
-                ContentInput::Packs(packs)
-            }
-        };
+        if diagnostics.workspace && smoke.frames.is_some() {
+            return Err(
+                "--debug-ui 不能与 --smoke-frames 同时使用，网格回读验收不包含调试 UI 像素"
+                    .to_owned(),
+            );
+        }
+        let content = resolve_content(packs, compiled)?;
         Ok(Some(Self {
             content,
             smoke_frames: smoke.frames,
             smoke_image: smoke.image,
             smoke_scenario: smoke.scenario.unwrap_or_default(),
-            diagnostics,
+            diagnostics: diagnostics.console,
+            diagnostics_report: diagnostics.report,
+            debug_ui: diagnostics.workspace,
             view_distance: view_distance.unwrap_or_default(),
             mesher: mesher.unwrap_or_default(),
             shading: shading.unwrap_or_default(),
         }))
+    }
+}
+
+/// 诊断启动控制独立解析，不让工作区 feature 限制渗入游戏与内容参数。
+#[derive(Default)]
+struct DiagnosticsArguments {
+    console: bool,
+    report: Option<PathBuf>,
+    workspace: bool,
+}
+
+impl DiagnosticsArguments {
+    fn parse_option(
+        &mut self,
+        argument: &OsStr,
+        args: &mut impl Iterator<Item = OsString>,
+    ) -> Result<bool, String> {
+        match argument.to_str() {
+            Some("--debug-ui") => {
+                if !cfg!(feature = "devtools") {
+                    return Err("--debug-ui 需要启用 devtools feature".to_owned());
+                }
+                if self.workspace {
+                    return Err("--debug-ui 不能重复指定".to_owned());
+                }
+                self.workspace = true;
+            }
+            Some("--diagnostics-report") => {
+                if self.report.is_some() {
+                    return Err("--diagnostics-report 不能重复指定".to_owned());
+                }
+                self.report = Some(PathBuf::from(option_value(args, "--diagnostics-report")?));
+            }
+            Some("--diagnostics") => {
+                if self.console {
+                    return Err("--diagnostics 不能重复指定".to_owned());
+                }
+                self.console = true;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+fn resolve_content(
+    mut packs: Vec<PathBuf>,
+    compiled: Option<PathBuf>,
+) -> Result<ContentInput, String> {
+    match compiled {
+        Some(path) if packs.is_empty() => Ok(ContentInput::Compiled(path)),
+        Some(_) => Err("--content 与 --pack 不能同时指定".to_owned()),
+        None => {
+            if packs.is_empty() {
+                packs.push(PathBuf::from("content/verdantor.base"));
+            }
+            Ok(ContentInput::Packs(packs))
+        }
     }
 }
 
@@ -504,6 +559,44 @@ mod tests {
     }
 
     #[test]
+    fn diagnostics_report_does_not_require_the_ui_or_console() {
+        let options = Options::parse(["--diagnostics-report", "report.json"].map(OsString::from))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            options.diagnostics_report,
+            Some(PathBuf::from("report.json"))
+        );
+        assert!(!options.debug_ui);
+        assert!(!options.diagnostics);
+        for arguments in [
+            vec!["--diagnostics-report"],
+            vec!["--diagnostics-report", ""],
+            vec![
+                "--diagnostics-report",
+                "a.json",
+                "--diagnostics-report",
+                "b.json",
+            ],
+        ] {
+            assert!(Options::parse(arguments.into_iter().map(OsString::from)).is_err());
+        }
+    }
+
+    #[test]
+    fn debug_ui_is_opt_in_and_excluded_from_mesh_smoke() {
+        assert!(!Options::parse([]).unwrap().unwrap().debug_ui);
+        let parsed = Options::parse([OsString::from("--debug-ui")]);
+        if cfg!(feature = "devtools") {
+            assert!(parsed.unwrap().unwrap().debug_ui);
+        } else {
+            assert!(parsed.unwrap_err().contains("devtools"));
+        }
+        assert!(Options::parse(["--debug-ui", "--smoke-frames", "1"].map(OsString::from)).is_err());
+        assert!(Options::parse(["--debug-ui", "--debug-ui"].map(OsString::from)).is_err());
+    }
+
+    #[test]
     fn 无参数时使用基础内容包且不开启冒烟退出() {
         let options = Options::parse([]).unwrap().unwrap();
         assert_eq!(
@@ -514,6 +607,8 @@ mod tests {
                 smoke_image: None,
                 smoke_scenario: SmokeScenario::Stationary,
                 diagnostics: false,
+                diagnostics_report: None,
+                debug_ui: false,
                 view_distance: ViewDistance::default(),
                 mesher: NaturalView::default(),
                 shading: ShadingMode::Content,
@@ -569,7 +664,6 @@ mod tests {
             "--content",
             "--shading",
             "--smoke-frames",
-            "--smoke-image",
             "--smoke-scenario",
             "--view-distance",
             "--mesher",

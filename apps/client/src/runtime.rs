@@ -27,7 +27,7 @@ use crate::{
     smoke::SmokeRun,
 };
 
-const GROUP: GroupId = GroupId(0);
+pub(crate) const GROUP: GroupId = GroupId(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub(crate) enum ClientWork {
@@ -82,9 +82,7 @@ impl ClientRuntime {
                     .smoke_frames
                     .map(|frames| SmokeRun::new(options.smoke_scenario, frames, options.mesher)),
                 smoke_image: options.smoke_image.clone(),
-                diagnostics: options
-                    .diagnostics
-                    .then(|| RunDiagnostics::with_console(true)),
+                diagnostics: Some(RunDiagnostics::with_console(options.diagnostics)),
                 ready_nonempty: None,
                 capture_verified: false,
                 stats: None,
@@ -101,10 +99,51 @@ impl ClientRuntime {
         self.view_distance
     }
 
+    pub(crate) fn diagnostics(&self) -> Option<&RunDiagnostics> {
+        self.diagnostics.as_ref()
+    }
+
     fn console_diagnostics(&self) -> bool {
         self.diagnostics
             .as_ref()
             .is_some_and(RunDiagnostics::console_enabled)
+    }
+
+    pub(crate) fn flow_snapshot(
+        &self,
+        session: &ClientSession,
+        scene: Option<&NaturalScene>,
+    ) -> Option<crate::developer_tools::FlowSnapshot> {
+        let stats = self.display.as_ref()?.stats();
+        let replica = session.replica(GROUP);
+        let scene = scene.map(NaturalScene::stats);
+        Some(crate::developer_tools::FlowSnapshot {
+            requested_subscription: replica.map(|replica| replica.subscription().serial().get()),
+            adopted_subscription: replica.and_then(|replica| {
+                replica
+                    .confirmed()
+                    .at()
+                    .map(|_| replica.confirmed().subscription().serial().get())
+            }),
+            center: self.last_center.map(ChunkKey::coords),
+            requested_meters: self.view_distance.meters(),
+            mesher: format!("{:?}", self.display.as_ref()?.mode()),
+            display_targets: stats.targets,
+            confirmed_chunks: replica.map_or(0, |replica| replica.confirmed().len()),
+            staged_chunks: replica.map_or(0, |replica| replica.stats().staged_chunks),
+            cpu_meshes: stats.meshes,
+            scene_nonempty_groups: scene.map_or(0, |stats| stats.visible_meshes),
+            in_flight: stats.in_flight,
+            waiting: stats.waiting,
+            blocked: stats.blocked,
+            retired_groups: scene.map_or(0, |stats| stats.retired),
+            pending_scene: scene.is_some_and(|stats| stats.pending),
+            scene_blocked: scene.map_or(0, |stats| stats.blocked),
+            totals: self
+                .diagnostics
+                .as_ref()
+                .map_or_else(Default::default, RunDiagnostics::work_totals),
+        })
     }
 
     pub(crate) fn smoke_active(&self) -> bool {
@@ -153,8 +192,19 @@ impl Drop for ClientRuntime {
 }
 
 pub(crate) fn install(app: &mut App) {
-    app.add_systems(First, begin_frame);
-    app.add_systems(Last, end_frame);
+    let console = app
+        .world()
+        .resource::<ClientRuntime>()
+        .console_diagnostics();
+    crate::developer_tools::install_core(app, console);
+    app.add_systems(
+        First,
+        begin_frame.after(crate::developer_tools::DiagnosticsSet::BeginFrame),
+    );
+    app.add_systems(
+        Last,
+        end_frame.in_set(crate::developer_tools::DiagnosticsSet::EndFrame),
+    );
     app.add_systems(Update, scripted_navigation.in_set(ClientWork::Navigate));
     app.add_systems(
         Update,
@@ -301,6 +351,7 @@ fn adopt(mut session: ResMut<'_, ClientSession>, mut runtime: ResMut<'_, ClientR
 
 fn select_mesher(
     keys: Res<'_, ButtonInput<KeyCode>>,
+    policy: Res<'_, crate::developer_tools::GameInputPolicy>,
     mut runtime: ResMut<'_, ClientRuntime>,
     mut windows: Query<'_, '_, &mut Window, With<PrimaryWindow>>,
 ) {
@@ -308,7 +359,11 @@ fn select_mesher(
         return;
     }
     let keys = keys.into_inner();
+    let policy = policy.into_inner();
     let mode = runtime.smoke.as_ref().map(SmokeRun::mode).or_else(|| {
+        if !policy.shortcuts {
+            return None;
+        }
         MESHERS
             .iter()
             .find(|choice| keys.just_pressed(choice.key))
@@ -497,12 +552,14 @@ fn upload(
 fn monitor(
     mut commands: Commands<'_, '_>,
     keys: Res<'_, ButtonInput<KeyCode>>,
+    policy: Res<'_, crate::developer_tools::GameInputPolicy>,
     session: Res<'_, ClientSession>,
     mut runtime: ResMut<'_, ClientRuntime>,
     mut exit: MessageWriter<'_, AppExit>,
 ) {
     let session = session.into_inner();
-    if keys.into_inner().just_pressed(KeyCode::Escape) {
+    let policy = policy.into_inner();
+    if policy.shortcuts && keys.into_inner().just_pressed(KeyCode::Escape) {
         exit.write(AppExit::Success);
         return;
     }

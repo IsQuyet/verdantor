@@ -11,8 +11,19 @@ publish.workspace = true
 name = "verdantor"
 path = "src/main.rs"
 
+[features]
+default = ["devtools"]
+devtools = ["telemetry", "dep:bevy_egui", "dep:egui_dock", "dep:egui_plot"]
+telemetry = ["dep:wgpu", "dep:wmi"]
+
 [dependencies]
 bevy.workspace = true
+bevy_egui = { workspace = true, optional = true }
+egui_dock = { workspace = true, optional = true }
+egui_plot = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 content = { path = "../../crates/content" }
 content-io = { path = "../../crates/content-io" }
 host = { path = "../../server/host" }
@@ -28,6 +39,9 @@ voxel = { path = "../../crates/voxel" }
 world = { path = "../../server/world" }
 world-state = { path = "../../crates/world-state" }
 worldgen = { path = "../../server/worldgen" }
+
+[target.'cfg(windows)'.dependencies]
+wmi = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
