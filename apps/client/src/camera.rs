@@ -33,7 +33,11 @@ fn fly(
     time: Res<'_, Time>,
     mut camera: Single<'_, '_, &mut Transform, With<FlyCamera>>,
     mut frame: ResMut<'_, CameraFrame>,
+    runtime: Res<'_, crate::runtime::ClientRuntime>,
 ) {
+    if runtime.into_inner().smoke_active() {
+        return;
+    }
     let keys = keys.into_inner();
     let buttons = buttons.into_inner();
     let motion = motion.into_inner();
@@ -89,7 +93,7 @@ pub(crate) fn world_chunk(frame: Frame, translation: Vec3) -> Result<ChunkKey, S
     Ok(ChunkKey::containing(pos))
 }
 
-fn rebase(frame: Frame, translation: Vec3) -> Result<(Frame, Vec3), SpaceError> {
+pub(crate) fn rebase(frame: Frame, translation: Vec3) -> Result<(Frame, Vec3), SpaceError> {
     let key = world_chunk(frame, translation)?;
     if translation.abs().max_element() <= 1000.0 {
         return Ok((frame, translation));

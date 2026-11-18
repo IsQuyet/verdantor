@@ -16,6 +16,7 @@ bevy.workspace = true
 content = { path = "../../crates/content" }
 content-io = { path = "../../crates/content-io" }
 host = { path = "../../server/host" }
+image.workspace = true
 mesh = { path = "../../crates/mesh" }
 net = { path = "../../crates/net" }
 rayon.workspace = true

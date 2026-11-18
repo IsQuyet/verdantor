@@ -1585,6 +1585,7 @@ dependencies = [
  "content",
  "content-io",
  "host",
+ "image",
  "mesh",
  "net",
  "rayon",

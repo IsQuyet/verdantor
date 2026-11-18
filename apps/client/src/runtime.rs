@@ -1,7 +1,7 @@
 use std::{
-    num::NonZeroU32,
+    path::PathBuf,
     sync::{Arc, Weak, mpsc},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use bevy::{
@@ -17,12 +17,14 @@ use render::{
     DisplayBudget, DisplayShutdown, DisplayTarget, NaturalDisplay, NaturalScene, SceneAssets,
     SceneBudget, SceneStats, TerrainMaterial, TerrainResources,
 };
-use replica::{ClientSession, ClientSet, ConfirmedView, ConnectionStatus, GroupId};
+use replica::{AdoptOutcome, ClientSession, ClientSet, ConfirmedView, ConnectionStatus, GroupId};
 use space::{CHUNK_EDGE, CHUNK_LEVEL, ChunkKey, RegionId, SpaceError, VoxelBox};
 
 use crate::{
     camera::{CameraFrame, FlyCamera},
     config::{MESHERS, Options, UPLOAD_BYTES, ViewDistance, window_title},
+    diagnostics::{CpuStage, RunDiagnostics},
+    smoke::SmokeRun,
 };
 
 const GROUP: GroupId = GroupId(0);
@@ -52,11 +54,11 @@ pub(crate) struct ClientRuntime {
     last_center: Option<ChunkKey>,
     last_view: Option<Weak<ConfirmedView>>,
     view_distance: ViewDistance,
-    smoke_frames: Option<NonZeroU32>,
-    ready_frames: u32,
-    capture_requested: bool,
+    smoke: Option<SmokeRun>,
+    smoke_image: Option<PathBuf>,
+    diagnostics: Option<RunDiagnostics>,
+    ready_nonempty: Option<usize>,
     capture_verified: bool,
-    started: Option<Instant>,
     stats: Option<SceneStats>,
 }
 impl ClientRuntime {
@@ -64,6 +66,9 @@ impl ClientRuntime {
         display: NaturalDisplay,
         options: &Options,
     ) -> (Self, mpsc::Receiver<ShutdownReport>) {
+        if options.diagnostics {
+            println!("M5_DIAG options={options:?}");
+        }
         let (completion, receiver) = mpsc::sync_channel(1);
         (
             Self {
@@ -73,11 +78,15 @@ impl ClientRuntime {
                 last_center: None,
                 last_view: None,
                 view_distance: options.view_distance,
-                smoke_frames: options.smoke_frames,
-                ready_frames: 0,
-                capture_requested: false,
+                smoke: options
+                    .smoke_frames
+                    .map(|frames| SmokeRun::new(options.smoke_scenario, frames, options.mesher)),
+                smoke_image: options.smoke_image.clone(),
+                diagnostics: options
+                    .diagnostics
+                    .then(|| RunDiagnostics::with_console(true)),
+                ready_nonempty: None,
                 capture_verified: false,
-                started: None,
                 stats: None,
             },
             receiver,
@@ -92,6 +101,28 @@ impl ClientRuntime {
         self.view_distance
     }
 
+    fn console_diagnostics(&self) -> bool {
+        self.diagnostics
+            .as_ref()
+            .is_some_and(RunDiagnostics::console_enabled)
+    }
+
+    pub(crate) fn smoke_active(&self) -> bool {
+        self.smoke.is_some()
+    }
+
+    fn diagnostic_clock(&self) -> Option<Instant> {
+        self.diagnostics.as_ref().map(|_| Instant::now())
+    }
+
+    fn record_cpu(&mut self, stage: CpuStage, started: Option<Instant>) {
+        if let Some(started) = started
+            && let Some(diagnostics) = &mut self.diagnostics
+        {
+            diagnostics.record(stage, started.elapsed());
+        }
+    }
+
     pub(crate) fn fail(&mut self, message: String) {
         if self.fault.is_none() {
             self.fault = Some(message);
@@ -100,13 +131,19 @@ impl ClientRuntime {
 }
 impl Drop for ClientRuntime {
     fn drop(&mut self) {
+        if let Some(diagnostics) = &mut self.diagnostics
+            && let Err(error) = diagnostics.flush("shutdown")
+        {
+            self.fail(format!("运行诊断输出失败：{error}"));
+        }
         if let Some(display) = self.display.take() {
             let report = ShutdownReport {
                 shutdown: display.shutdown(),
                 fault: self.fault.take(),
-                smoke_complete: self.smoke_frames.is_none_or(|frames| {
-                    self.ready_frames >= frames.get() && self.capture_verified
-                }),
+                smoke_complete: self
+                    .smoke
+                    .as_ref()
+                    .is_none_or(|smoke| smoke.completed_frames() && self.capture_verified),
                 stats: self.stats,
             };
             // 只移交一次，容量为一。等待方已放弃时只停止任务域，不在析构里等待。
@@ -116,6 +153,21 @@ impl Drop for ClientRuntime {
 }
 
 pub(crate) fn install(app: &mut App) {
+    app.add_systems(First, begin_frame);
+    app.add_systems(Last, end_frame);
+    app.add_systems(Update, scripted_navigation.in_set(ClientWork::Navigate));
+    app.add_systems(
+        Update,
+        begin_receive
+            .after(ClientWork::Navigate)
+            .before(ClientSet::Receive),
+    );
+    app.add_systems(
+        Update,
+        end_receive
+            .after(ClientSet::Receive)
+            .before(ClientSet::Adopt),
+    );
     app.configure_sets(
         Update,
         (
@@ -140,10 +192,69 @@ pub(crate) fn install(app: &mut App) {
     app.add_systems(Update, monitor.in_set(ClientWork::Exit));
 }
 
-fn adopt(mut session: ResMut<'_, ClientSession>, runtime: Res<'_, ClientRuntime>) {
-    if runtime.into_inner().fault.is_some() {
+fn begin_frame(mut runtime: ResMut<'_, ClientRuntime>) {
+    if let Some(diagnostics) = &mut runtime.diagnostics {
+        diagnostics.begin_frame();
+    }
+}
+
+fn end_frame(mut runtime: ResMut<'_, ClientRuntime>) {
+    let changed = runtime
+        .smoke
+        .as_mut()
+        .is_some_and(SmokeRun::take_phase_changed);
+    if let Some(diagnostics) = &mut runtime.diagnostics
+        && let Err(error) = diagnostics.end_frame(changed)
+    {
+        runtime.fail(format!("运行诊断输出失败：{error}"));
+    }
+}
+
+fn begin_receive(mut runtime: ResMut<'_, ClientRuntime>) {
+    if let Some(diagnostics) = &mut runtime.diagnostics {
+        diagnostics.begin_receive();
+    }
+}
+
+fn end_receive(session: Res<'_, ClientSession>, mut runtime: ResMut<'_, ClientRuntime>) {
+    if let Some(diagnostics) = &mut runtime.diagnostics {
+        diagnostics.end_receive();
+        if let Some(replica) = session.into_inner().replica(GROUP) {
+            diagnostics.replica_stats(replica.stats());
+        }
+    }
+}
+
+fn scripted_navigation(
+    mut runtime: ResMut<'_, ClientRuntime>,
+    mut frame: ResMut<'_, CameraFrame>,
+    mut camera: Single<'_, '_, &mut Transform, With<FlyCamera>>,
+) {
+    if runtime.fault.is_some() {
         return;
     }
+    let offset = runtime
+        .smoke
+        .as_mut()
+        .and_then(|smoke| smoke.navigation_step(Instant::now()));
+    if let Some(offset) = offset {
+        let next = camera.translation + Vec3::from_array(offset);
+        match crate::camera::rebase(frame.0, next) {
+            Ok((new_frame, translation)) => {
+                frame.0 = new_frame;
+                camera.translation = translation;
+            }
+            Err(error) => runtime.fail(format!("冒烟飞行失败：{error}")),
+        }
+    }
+}
+
+fn adopt(mut session: ResMut<'_, ClientSession>, mut runtime: ResMut<'_, ClientRuntime>) {
+    if runtime.fault.is_some() {
+        return;
+    }
+    let started = runtime.diagnostic_clock();
+    let mut adopted = 0_usize;
     let now = Instant::now();
     loop {
         let result = session.prepare(GROUP, now).and_then(|candidate| {
@@ -152,7 +263,16 @@ fn adopt(mut session: ResMut<'_, ClientSession>, runtime: Res<'_, ClientRuntime>
                 .transpose()
         });
         match result {
-            Ok(Some(_)) => {}
+            Ok(Some(AdoptOutcome::Applied(batch))) => {
+                adopted = adopted.saturating_add(1);
+                if runtime.console_diagnostics() {
+                    info!(
+                        "M5_TRACE confirmed_adopt subscription_serial={}",
+                        batch.subscription().serial().get()
+                    );
+                }
+            }
+            Ok(Some(AdoptOutcome::Stale)) => {}
             Ok(None) => break,
             Err(error) => {
                 // 连接层已经按故障性质重新同步或结束连接，终态由 monitor 统一处理。
@@ -160,6 +280,22 @@ fn adopt(mut session: ResMut<'_, ClientSession>, runtime: Res<'_, ClientRuntime>
                 break;
             }
         }
+    }
+    runtime.record_cpu(CpuStage::Adopt, started);
+    if let Some(diagnostics) = &mut runtime.diagnostics {
+        let bytes = if adopted > 0 && diagnostics.console_enabled() {
+            session.replica(GROUP).map(|replica| {
+                replica
+                    .confirmed()
+                    .chunks()
+                    .fold(0_usize, |total, snapshot| {
+                        total.saturating_add(snapshot.data().data().memory_usage().total_bytes())
+                    })
+            })
+        } else {
+            None
+        };
+        diagnostics.adopted(adopted, bytes);
     }
 }
 
@@ -172,22 +308,29 @@ fn select_mesher(
         return;
     }
     let keys = keys.into_inner();
-    let Some(choice) = MESHERS.iter().find(|choice| keys.just_pressed(choice.key)) else {
+    let mode = runtime.smoke.as_ref().map(SmokeRun::mode).or_else(|| {
+        MESHERS
+            .iter()
+            .find(|choice| keys.just_pressed(choice.key))
+            .map(|choice| choice.mode)
+    });
+    let Some(mode) = mode else {
         return;
     };
     let Some(display) = runtime.display.as_mut() else {
         return;
     };
-    let changed = display.mode() != choice.mode;
-    if let Err(error) = display.set_mode(choice.mode) {
+    let changed = display.mode() != mode;
+    if let Err(error) = display.set_mode(mode) {
         runtime.fail(error.to_string());
         return;
     }
     if changed {
+        runtime.ready_nonempty = None;
         for mut window in &mut windows {
-            window.title = window_title(choice.mode);
+            window.title = window_title(mode);
         }
-        info!("自然显示模式切换为 {:?}", choice.mode);
+        info!("自然显示模式切换为 {mode:?}");
     }
 }
 
@@ -220,7 +363,14 @@ fn update_targets(
     let moved = runtime.last_center != Some(center);
     if moved {
         let bounds = bounds(center, runtime.view_distance.radius() + 1)?;
-        session.request(GROUP, bounds, bounds, 0)?;
+        let subscription = session.request(GROUP, bounds, bounds, 0)?;
+        if runtime.console_diagnostics() {
+            info!(
+                "M5_TRACE interest_requested subscription_serial={} center={:?}",
+                subscription.serial().get(),
+                center.coords(),
+            );
+        }
     }
     let Some(replica) = session.replica(GROUP) else {
         return Ok(());
@@ -245,6 +395,7 @@ fn update_targets(
         }
         runtime.last_center = Some(center);
         runtime.last_view = Some(Arc::downgrade(view));
+        runtime.ready_nonempty = None;
     }
     Ok(())
 }
@@ -253,13 +404,31 @@ fn geometry(mut runtime: ResMut<'_, ClientRuntime>) {
     if runtime.fault.is_some() {
         return;
     }
-    if let Some(display) = runtime.display.as_mut()
-        && let Err(error) = display.advance(DisplayBudget {
+    let started = runtime.diagnostic_clock();
+    let result = runtime.display.as_mut().map(|display| {
+        display.advance(DisplayBudget {
             results: 8,
             requests: 4,
         })
-    {
-        runtime.fail(error.to_string());
+    });
+    runtime.record_cpu(CpuStage::MeshAdvance, started);
+    match result {
+        Some(Ok(progress)) => {
+            let stats = runtime
+                .console_diagnostics()
+                .then(|| runtime.display.as_ref().map(NaturalDisplay::stats))
+                .flatten();
+            if let Some(diagnostics) = &mut runtime.diagnostics {
+                diagnostics.mesh_progress(progress, stats);
+            }
+        }
+        Some(Err(error)) => {
+            if runtime.console_diagnostics() {
+                println!("M5_DIAG failed_mesh_advance_partial_progress=unavailable");
+            }
+            runtime.fail(error.to_string());
+        }
+        None => {}
     }
 }
 
@@ -286,8 +455,9 @@ fn upload(
         runtime.fail("内容 GPU 资源没有完成初始化".to_owned());
         return;
     };
-    if let Some(display) = runtime.display.as_ref()
-        && let Err(error) = scene.advance(
+    let started = runtime.diagnostic_clock();
+    let result = runtime.display.as_ref().map(|display| {
+        scene.advance(
             display,
             frame.into_inner().0,
             &mut SceneAssets {
@@ -304,10 +474,24 @@ fn upload(
                 removals: 8,
             },
         )
-    {
-        runtime.fail(error.to_string());
+    });
+    runtime.record_cpu(CpuStage::SceneAdvance, started);
+    let stats = scene.stats();
+    runtime.stats = Some(stats);
+    match result {
+        Some(Ok(progress)) => {
+            if let Some(diagnostics) = &mut runtime.diagnostics {
+                diagnostics.scene_progress(progress, stats, resources.asset_bytes());
+            }
+        }
+        Some(Err(error)) => {
+            if runtime.console_diagnostics() {
+                println!("M5_DIAG failed_scene_advance_partial_progress=unavailable");
+            }
+            runtime.fail(error.to_string());
+        }
+        None => {}
     }
-    runtime.stats = Some(scene.stats());
 }
 
 fn monitor(
@@ -325,24 +509,99 @@ fn monitor(
     if session.status() != ConnectionStatus::Online {
         runtime.fail(format!("客户端连接结束：{:?}", session.status()));
     }
-    if let Some(frames) = runtime.smoke_frames {
-        let started = *runtime.started.get_or_insert_with(Instant::now);
-        if runtime.stats.is_some_and(|stats| stats.visible_meshes > 0) {
-            runtime.ready_frames = runtime.ready_frames.saturating_add(1);
-        }
-        if runtime.ready_frames >= frames.get() && !runtime.capture_requested {
-            commands
-                .spawn(Screenshot::primary_window())
-                .observe(verify_capture);
-            runtime.capture_requested = true;
-        }
-        if started.elapsed() > Duration::from_secs(45) && !runtime.capture_verified {
-            runtime.fail("图形冒烟未在 45 秒内完成场景绘制和 GPU 截图回读".to_owned());
+    if runtime.smoke.is_some() && runtime.fault.is_none() {
+        let ready = match smoke_ready(&mut runtime, session) {
+            Ok(ready) => ready,
+            Err(error) => {
+                runtime.fail(error.to_string());
+                false
+            }
+        };
+        let result = runtime
+            .smoke
+            .as_mut()
+            .map(|smoke| smoke.advance(ready, Instant::now()));
+        match result {
+            Some(Ok(true)) => {
+                println!(
+                    "M5_SMOKE full_range_ready=true requested_meters={} display_chunks={} input_chunks={} scene={:?}",
+                    runtime.view_distance.meters(),
+                    runtime.view_distance.display_chunks(),
+                    runtime.view_distance.input_chunks(),
+                    runtime.stats,
+                );
+                commands
+                    .spawn(Screenshot::primary_window())
+                    .observe(verify_capture);
+            }
+            Some(Err(error)) => {
+                let display = runtime.display.as_ref().map(NaturalDisplay::stats);
+                let message = format!("{error}，display={display:?}，scene={:?}", runtime.stats);
+                runtime.fail(message);
+            }
+            _ => {}
         }
     }
     if runtime.fault.is_some() {
         exit.write(AppExit::error());
     }
+}
+
+fn smoke_ready(runtime: &mut ClientRuntime, session: &ClientSession) -> Result<bool, SpaceError> {
+    let Some(replica) = session.replica(GROUP) else {
+        return Ok(false);
+    };
+    if replica.confirmed().len() != runtime.view_distance.input_chunks() {
+        return Ok(false);
+    }
+    let Some(display) = &runtime.display else {
+        return Ok(false);
+    };
+    let cpu = display.stats();
+    if cpu.targets != runtime.view_distance.display_chunks()
+        || cpu.meshes != cpu.targets
+        || cpu.in_flight != 0
+        || cpu.waiting != 0
+        || cpu.blocked != 0
+    {
+        return Ok(false);
+    }
+    let expected = if let Some(count) = runtime.ready_nonempty {
+        count
+    } else {
+        let Some(center) = runtime.last_center else {
+            return Ok(false);
+        };
+        let mut count = 0;
+        for region in bounds(center, runtime.view_distance.radius())?.cover_at_level(CHUNK_LEVEL)? {
+            let key = ChunkKey::try_from(region)?;
+            let voxel::Lookup::Known(record) = display.displayed(key) else {
+                return Ok(false);
+            };
+            if !record
+                .sources()
+                .matches(|key| replica.confirmed().snapshot(key))
+            {
+                return Ok(false);
+            }
+            let natural_empty = match record.mesh().as_ref() {
+                render::DisplayMesh::Surface(surface) => surface.geometry().indices().is_empty(),
+                render::DisplayMesh::RawCubes(raw) => raw.geometry().indices().is_empty(),
+            };
+            if !natural_empty || !record.blocks().quads().is_empty() {
+                count += 1;
+            }
+        }
+        runtime.ready_nonempty = Some(count);
+        count
+    };
+    Ok(runtime.stats.is_some_and(|scene| {
+        scene.visible_meshes == expected
+            && scene.meshes == expected
+            && scene.retired == 0
+            && !scene.pending
+            && scene.blocked == 0
+    }))
 }
 
 #[expect(clippy::needless_pass_by_value, reason = "Bevy 观察者按值注入 On 参数")]
@@ -351,16 +610,29 @@ fn verify_capture(
     mut runtime: ResMut<'_, ClientRuntime>,
     mut exit: MessageWriter<'_, AppExit>,
 ) {
+    if runtime.fault.is_some() {
+        exit.write(AppExit::error());
+        return;
+    }
     match capture_contrast(&captured.image) {
         Ok(contrast) if contrast > 96 => {
-            runtime.capture_verified = true;
-            info!(
-                "图形冒烟 GPU 回读通过：{}×{}，RGB 和跨度 {contrast}，不是单色空窗口",
-                captured.image.width(),
-                captured.image.height()
-            );
-            if runtime.fault.is_none() {
-                exit.write(AppExit::Success);
+            let saved = runtime
+                .smoke_image
+                .as_ref()
+                .map(|path| crate::capture::save_png(&captured.image, path))
+                .transpose();
+            match saved {
+                Ok(_) => {
+                    runtime.capture_verified = true;
+                    info!(
+                        "图形冒烟 GPU 回读通过：{}×{}，RGB 和跨度 {contrast}，不是单色空窗口，PNG 输出 {:?}",
+                        captured.image.width(),
+                        captured.image.height(),
+                        runtime.smoke_image,
+                    );
+                    exit.write(AppExit::Success);
+                }
+                Err(error) => runtime.fail(error.to_string()),
             }
         }
         Ok(contrast) => runtime.fail(format!(
@@ -429,6 +701,125 @@ mod tests {
             TextureFormat::Rgba8UnormSrgb,
             RenderAssetUsages::MAIN_WORLD,
         )
+    }
+
+    // 只装配真实结果观察者与关闭所有权，不启动 Winit 或创建 GPU 设备。
+    fn capture_app(path: Option<PathBuf>) -> (App, Entity, mpsc::Receiver<ShutdownReport>) {
+        use render::DisplayLimits;
+        use std::num::NonZeroUsize;
+        use world_state::{RunEpoch, WorldId, WorldRun};
+
+        let display = NaturalDisplay::new(
+            WorldRun {
+                world: WorldId::new(uuid::Uuid::from_u128(1)),
+                epoch: RunEpoch::FIRST,
+            },
+            Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .unwrap(),
+            ),
+            DisplayLimits {
+                max_targets: NonZeroUsize::MIN,
+                max_in_flight: NonZeroUsize::MIN,
+                max_input_bytes: NonZeroUsize::MIN,
+                max_build_bytes: NonZeroUsize::MIN,
+                max_meshes: NonZeroUsize::MIN,
+                max_mesh_bytes: NonZeroUsize::MIN,
+            },
+        );
+        let mut options = Options::parse(["--smoke-frames", "1"].map(std::ffi::OsString::from))
+            .unwrap()
+            .unwrap();
+        options.smoke_image = path;
+        let (mut runtime, completed) = ClientRuntime::new(display, &options);
+        let smoke = runtime.smoke.as_mut().unwrap();
+        let now = Instant::now();
+        smoke.advance(true, now).unwrap();
+        smoke.advance(true, now).unwrap();
+        let mut app = App::new();
+        app.insert_resource(runtime);
+        let capture = app
+            .world_mut()
+            .spawn(Screenshot::primary_window())
+            .observe(verify_capture)
+            .id();
+        (app, capture, completed)
+    }
+
+    // 结果通过对比且可选 PNG 写入完成后才确认，默认无输出路径也可完成。
+    #[test]
+    fn capture_success_verifies_after_optional_png_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("capture.png");
+        for output in [None, Some(path.clone())] {
+            let requested_file = output.is_some();
+            let (mut app, entity, completed) = capture_app(output);
+            app.world_mut().trigger(ScreenshotCaptured {
+                entity,
+                image: image([[0, 0, 0, 255], [255; 4]]),
+            });
+            let runtime = app.world().resource::<ClientRuntime>();
+            assert!(runtime.capture_verified);
+            assert!(runtime.fault.is_none());
+            assert_eq!(path.exists(), requested_file);
+            drop(app);
+            let report = completed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert!(report.fault.is_none());
+            assert!(report.smoke_complete);
+            assert!(report.shutdown.wait().unwrap().fault.is_none());
+        }
+    }
+
+    // 文件冲突不能被当作冒烟成功，失败后仍交回正常的任务域关闭凭证。
+    #[test]
+    fn capture_write_failure_faults_and_preserves_shutdown_handoff() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("existing.png");
+        let original = b"keep existing evidence";
+        std::fs::write(&path, original).unwrap();
+        let (mut app, entity, completed) = capture_app(Some(path.clone()));
+        app.world_mut().trigger(ScreenshotCaptured {
+            entity,
+            image: image([[0, 0, 0, 255], [255; 4]]),
+        });
+        let runtime = app.world().resource::<ClientRuntime>();
+        assert!(!runtime.capture_verified);
+        assert!(runtime.fault.as_ref().unwrap().contains("不能新建诊断 PNG"));
+        assert_eq!(std::fs::read(path).unwrap(), original);
+        drop(app);
+        let report = completed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(report.fault.is_some());
+        assert!(!report.smoke_complete);
+        assert!(report.shutdown.wait().unwrap().fault.is_none());
+    }
+
+    // 未通过现有画面对比检查时不能创建文件，也不能标记回读验证成功。
+    #[test]
+    fn failed_capture_contrast_does_not_create_png() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("uniform.png");
+        let (mut app, entity, completed) = capture_app(Some(path.clone()));
+        app.world_mut().trigger(ScreenshotCaptured {
+            entity,
+            image: image([[64, 64, 64, 255]; 2]),
+        });
+        let runtime = app.world().resource::<ClientRuntime>();
+        assert!(!runtime.capture_verified);
+        assert!(runtime.fault.is_some());
+        assert!(!path.exists());
+        drop(app);
+        let report = completed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(report.fault.is_some());
+        assert!(!report.smoke_complete);
+        assert!(report.shutdown.wait().unwrap().fault.is_none());
     }
 
     #[test]

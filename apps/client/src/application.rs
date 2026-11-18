@@ -37,7 +37,13 @@ pub(crate) fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     } = start(options)?;
     let (runtime, completed) = ClientRuntime::new(display, options);
     let outcome = catch_unwind(AssertUnwindSafe(move || {
-        build_and_run(runtime, session, threads, options.shading)
+        build_and_run(
+            runtime,
+            session,
+            threads,
+            options.shading,
+            options.diagnostics,
+        )
     }));
     host.request_stop();
     let shutdown = finish_shutdown(host, &completed);
@@ -73,6 +79,7 @@ fn build_and_run(
     session: ClientSession,
     threads: ThreadBudget,
     shading: ShadingMode,
+    diagnostics: bool,
 ) -> Result<AppExit, Box<dyn Error>> {
     let mode = runtime
         .display()
@@ -96,6 +103,9 @@ fn build_and_run(
                 ..default()
             }),
     );
+    if diagnostics {
+        crate::gpu_diagnostics::install(&mut app);
+    }
     install_client(&mut app, session)?;
     crate::camera::install(&mut app)?;
     crate::runtime::install(&mut app);
@@ -191,7 +201,7 @@ fn finish_shutdown(
                 failures.push(fault);
             }
             if !report.smoke_complete {
-                failures.push("图形冒烟在目标帧数完成之前结束".to_owned());
+                failures.push("图形冒烟未完成目标帧、GPU 回读及请求的 PNG 输出验证".to_owned());
             }
             match report.shutdown.wait() {
                 Ok(end) => {

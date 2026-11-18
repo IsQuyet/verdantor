@@ -3,7 +3,7 @@ use std::{
     ffi::OsString,
     num::NonZeroUsize,
     path::PathBuf,
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -37,7 +37,11 @@ use crate::{
     startup::{Integrated, start},
 };
 
-fn empty_runtime() -> (ClientRuntime, mpsc::Receiver<ShutdownReport>) {
+// 正式客户端共用进程级 Bevy 工作池。重型集成用例逐个占用这份环境，
+// 避免同时装配多个完整客户端争抢同一池而误触单阶段等待上限。
+static APPLICATION_RUN: Mutex<()> = Mutex::new(());
+
+fn empty_runtime(diagnostics: bool) -> (ClientRuntime, mpsc::Receiver<ShutdownReport>) {
     let run = WorldRun {
         world: WorldId::new(uuid::Uuid::from_u128(1)),
         epoch: RunEpoch::FIRST,
@@ -49,18 +53,19 @@ fn empty_runtime() -> (ClientRuntime, mpsc::Receiver<ShutdownReport>) {
             max_targets: NonZeroUsize::MIN,
             max_in_flight: NonZeroUsize::MIN,
             max_input_bytes: NonZeroUsize::MIN,
+            max_build_bytes: NonZeroUsize::MIN,
             max_meshes: NonZeroUsize::MIN,
             max_mesh_bytes: NonZeroUsize::MIN,
-            max_build_bytes: NonZeroUsize::MIN,
         },
     );
-    let options = Options::parse([]).unwrap().unwrap();
+    let mut options = Options::parse([]).unwrap().unwrap();
+    options.diagnostics = diagnostics;
     ClientRuntime::new(display, &options)
 }
 
 #[test]
 fn 正常_app结束将任务域关闭凭证移交池外等待() {
-    let (runtime, completed) = empty_runtime();
+    let (runtime, completed) = empty_runtime(false);
     let mut app = App::new();
     app.insert_resource(runtime);
     drop(app);
@@ -72,7 +77,7 @@ fn 正常_app结束将任务域关闭凭证移交池外等待() {
 
 #[test]
 fn 应用展开后仍能取回关闭凭证而不在资源析构里等待() {
-    let (runtime, completed) = empty_runtime();
+    let (runtime, completed) = empty_runtime(true);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut app = App::new();
         app.insert_resource(runtime);
@@ -103,13 +108,18 @@ fn headless(mesher: NaturalView) -> (App, ServerHandle, mpsc::Receiver<ShutdownR
         view_distance: crate::config::ViewDistance::new(32.0).unwrap(),
         mesher,
         shading: ShadingMode::Content,
+        ..Options::parse([]).unwrap().unwrap()
     };
+    headless_options(&options)
+}
+
+fn headless_options(options: &Options) -> (App, ServerHandle, mpsc::Receiver<ShutdownReport>) {
     let Integrated {
         session,
         display,
         host,
         threads,
-    } = start(&options).unwrap();
+    } = start(options).unwrap();
     let bevy_workers = bevy::tasks::IoTaskPool::get().thread_num()
         + bevy::tasks::AsyncComputeTaskPool::get().thread_num()
         + bevy::tasks::ComputeTaskPool::get().thread_num();
@@ -122,7 +132,7 @@ fn headless(mesher: NaturalView) -> (App, ServerHandle, mpsc::Receiver<ShutdownR
             max_asset_bytes: NonZeroUsize::new(SCENE_ASSET_BYTES).unwrap(),
         },
     );
-    let (runtime, completed) = ClientRuntime::new(display, &options);
+    let (runtime, completed) = ClientRuntime::new(display, options);
     let mut app = App::new();
     app.insert_resource(runtime);
     app.insert_resource(scene);
@@ -138,7 +148,7 @@ fn headless(mesher: NaturalView) -> (App, ServerHandle, mpsc::Receiver<ShutdownR
     app.world_mut().spawn((FlyCamera, Transform::default()));
     app.world_mut().spawn((
         Window {
-            title: window_title(mesher),
+            title: window_title(options.mesher),
             ..default()
         },
         PrimaryWindow,
@@ -446,6 +456,9 @@ fn assert_reclaimed_group(world: &World, group: &SceneAssetGroup) {
 
 #[test]
 fn 正式系统按热键互切三种真实载荷且不替换确认世界() {
+    let _application = APPLICATION_RUN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let options = Options::parse(["--mesher", "cubes"].map(OsString::from))
         .unwrap()
         .unwrap();
@@ -539,8 +552,78 @@ fn 正式系统按热键互切三种真实载荷且不替换确认世界() {
     assert!(released_content.upgrade().is_none());
 }
 
+// 已知空范围允许计帧，无窗口测试不能伪造 GPU 回读成功。
+#[test]
+fn known_empty_range_reaches_capture_without_faking_gpu_readback() {
+    let _application = APPLICATION_RUN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut options = Options::parse(
+        [
+            "--smoke-frames",
+            "1",
+            "--diagnostics",
+            "--view-distance",
+            "16",
+        ]
+        .map(OsString::from),
+    )
+    .unwrap()
+    .unwrap();
+    options.content = ContentInput::Packs(vec![
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../content/verdantor.base"),
+    ]);
+    let (mut app, host, completed) = headless_options(&options);
+    let mut cameras = app
+        .world_mut()
+        .query_filtered::<&mut Transform, With<FlyCamera>>();
+    cameras.single_mut(app.world_mut()).unwrap().translation = Vec3::new(0.0, 256.0, 0.0);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        app.update();
+        let mut captures = app
+            .world_mut()
+            .query::<&bevy::render::view::screenshot::Screenshot>();
+        if captures.iter(app.world()).count() == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "完整空范围未能进入独立的截图验收阶段"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    let display = app
+        .world()
+        .resource::<ClientRuntime>()
+        .display()
+        .unwrap()
+        .stats();
+    assert_eq!(display.meshes, options.view_distance.display_chunks());
+    assert_eq!(
+        (display.in_flight, display.waiting, display.blocked),
+        (0, 0, 0)
+    );
+    let scene = app.world().resource::<NaturalScene>().stats();
+    assert_eq!(scene.visible_meshes, 0);
+    assert_eq!(scene.asset_bytes, 0);
+    host.request_stop();
+    drop(app);
+    let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(report.fault.is_none(), "{:?}", report.fault);
+    assert!(!report.smoke_complete, "没有 GPU 回读不能宣称图形冒烟通过");
+    assert!(report.shutdown.wait().unwrap().fault.is_none());
+    assert!(matches!(
+        host.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
+}
+
 #[test]
 fn 正式客户端系统通过确认数据随相机移动供给和替换场景() {
+    let _application = APPLICATION_RUN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (mut app, host, completed) = headless(NaturalView::default());
     await_position(&mut app, 1, 0);
     await_mode(&mut app, NaturalView::default());
