@@ -34,6 +34,7 @@ pub struct SourceManifest {
     content: Arc<CompiledContent>,
     chunks: Vec<ChunkSource>,
 }
+
 impl SourceManifest {
     /// 建立已绑定运行与不可变内容解释的空读取清单。
     #[must_use]

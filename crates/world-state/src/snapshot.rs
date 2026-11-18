@@ -16,6 +16,7 @@ pub struct ChunkSnapshot {
     columns: [ColumnVersion; 3],
     changed: CommitPoint,
 }
+
 impl ChunkSnapshot {
     /// 构造尚未发生持久变化的生成基线。
     #[must_use]

@@ -1,25 +1,18 @@
-//! 核对版本来源、耐久前缀和区域快照的不同语义。
+//! 区域快照的列来源与内容解释合同。
 
-use std::{cmp::Ordering, num::NonZeroU64, sync::Arc};
+use std::sync::Arc;
 
-use content::{ContentChunk, PackSource, compile};
-use space::{ChunkKey, SpaceId};
-use uuid::Uuid;
+use content::{ContentChunk, PackSource, SOURCE_FORMAT_VERSION, compile};
 use voxel::{ChunkData, ChunkIndex, ColumnKind, NaturalId, NaturalSample, VoxelSample};
 use world_state::{
-    ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch, SavedWatermark,
-    StateError, WorldId, WorldRun,
+    ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, SavedWatermark, StateError,
 };
 
-fn run(world: u128) -> WorldRun {
-    WorldRun {
-        world: WorldId::new(Uuid::from_u128(world)),
-        epoch: RunEpoch::FIRST,
-    }
-}
+use super::support::{input, key, run};
+
 fn data() -> ContentChunk {
     let source = PackSource::parse(
-        r#"{"format_version":4,"id":"test","dependencies":[]}"#,
+        &format!(r#"{{"format_version":{SOURCE_FORMAT_VERSION},"id":"test","dependencies":[]}}"#),
         r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}}]"#,
     )
     .unwrap();
@@ -29,74 +22,10 @@ fn data() -> ContentChunk {
     )
     .unwrap()
 }
-fn input(tag: &[u8]) -> GenerationId {
-    GenerationId::from_hash(blake3::hash(tag))
-}
-fn key(x: i64) -> ChunkKey {
-    ChunkKey::new(SpaceId(1), [x, 0, 0]).unwrap()
-}
 
+// 恢复基线的列标记可以归零但持久变化仍然需要保存
 #[test]
-fn 提交只能在同一世界运行内比较且所有计数都不回绕() {
-    let first = CommitPoint::baseline(run(1));
-    let next = first.next().unwrap();
-    assert_eq!(next.seq(), CommitSeq::new(1));
-    assert_eq!(first.compare(next), Ok(Ordering::Less));
-    assert_eq!(next.compare(first), Ok(Ordering::Greater));
-    assert_eq!(next.compare(next), Ok(Ordering::Equal));
-    assert_eq!(
-        first.compare(CommitPoint::baseline(run(2))),
-        Err(StateError::RunMismatch)
-    );
-    let mut restarted = run(1);
-    restarted.epoch = restarted.epoch.next().unwrap();
-    assert_eq!(
-        first.compare(CommitPoint::baseline(restarted)),
-        Err(StateError::RunMismatch)
-    );
-    assert_eq!(
-        CommitSeq::new(u64::MAX).next(),
-        Err(StateError::CounterExhausted)
-    );
-    assert_eq!(
-        RunEpoch::new(NonZeroU64::MAX).next(),
-        Err(StateError::CounterExhausted)
-    );
-}
-
-#[test]
-fn 耐久前缀拒绝回退与旧运行确认并按完整前缀覆盖() {
-    let baseline = SavedWatermark::baseline(run(1));
-    let saved = baseline
-        .advance(CommitPoint::new(run(1), CommitSeq::new(3)))
-        .unwrap();
-    assert!(
-        saved
-            .covers(CommitPoint::new(run(1), CommitSeq::new(2)))
-            .unwrap()
-    );
-    assert!(
-        !saved
-            .covers(CommitPoint::new(run(1), CommitSeq::new(4)))
-            .unwrap()
-    );
-    assert_eq!(
-        saved.advance(CommitPoint::new(run(1), CommitSeq::new(2))),
-        Err(StateError::WatermarkRegression)
-    );
-    assert_eq!(
-        saved.covers(CommitPoint::baseline(run(2))),
-        Err(StateError::RunMismatch)
-    );
-    assert_eq!(
-        saved.advance(CommitPoint::baseline(run(2))),
-        Err(StateError::RunMismatch)
-    );
-    assert_eq!(saved.point().seq(), CommitSeq::new(3));
-}
-
-#[test]
-fn 恢复基线的列标记可以归零但持久变化仍然需要保存() {
+fn restored_column_versions_can_reset_while_durable_changes_still_need_saving() {
     let original = ChunkSnapshot::baseline(run(1), key(0), input(b"base"), data());
     let restored = ChunkSnapshot::new(
         key(0),
@@ -120,8 +49,9 @@ fn 恢复基线的列标记可以归零但持久变化仍然需要保存() {
     );
 }
 
+// 区域元数据不能包含晚于最近持久变化的列来源
 #[test]
-fn 区域元数据不能包含晚于最近持久变化的列来源() {
+fn snapshot_rejects_column_versions_newer_than_its_last_durable_change() {
     let result = ChunkSnapshot::new(
         key(0),
         input(b"base"),
@@ -136,8 +66,9 @@ fn 区域元数据不能包含晚于最近持久变化的列来源() {
     assert!(matches!(result, Err(StateError::ColumnFromFuture)));
 }
 
+// 相同数值标记不能跨区域运行生成或内容上下文复用
 #[test]
-fn 相同数值标记不能跨区域运行生成或内容上下文复用() {
+fn equal_version_values_do_not_match_across_different_source_contexts() {
     let payload = data();
     let original = ChunkSnapshot::baseline(run(1), key(0), input(b"base"), payload.clone());
     for other in [
@@ -161,8 +92,9 @@ fn 相同数值标记不能跨区域运行生成或内容上下文复用() {
     }
 }
 
+// 另一列变化不改变本列来源且内容解释随快照保留
 #[test]
-fn 另一列变化不改变本列来源且内容解释随快照保留() {
+fn unrelated_columns_keep_their_sources_and_snapshots_retain_content_context() {
     let original = ChunkSnapshot::baseline(run(1), key(0), input(b"base"), data());
     let mut edit = original.data().data().edit();
     edit.set_natural(

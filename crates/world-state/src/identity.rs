@@ -7,6 +7,7 @@ use crate::StateError;
 /// 世界存档的稳定 UUID，不包含空间或运行时实体编号。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WorldId(Uuid);
+
 impl WorldId {
     /// 由存档或宿主已经取得的 UUID 构造，本层不产生随机数或访问文件。
     #[must_use]
@@ -20,6 +21,7 @@ impl WorldId {
         self.0
     }
 }
+
 impl fmt::Display for WorldId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(formatter)
@@ -29,6 +31,7 @@ impl fmt::Display for WorldId {
 /// 一次有效启动的非零世代，不与世界提交号混用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RunEpoch(NonZeroU64);
+
 impl RunEpoch {
     /// 新世界第一次启动的世代。
     pub const FIRST: Self = Self(NonZeroU64::MIN);
@@ -70,6 +73,7 @@ pub struct WorldRun {
 /// 完整程序化生成输入的规范身份，不要求消费方依赖生成算法 crate。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GenerationId([u8; 32]);
+
 impl GenerationId {
     /// 由生成器按自身版本、参数、空间和内容来源派生的摘要构造。
     #[must_use]
@@ -83,6 +87,7 @@ impl GenerationId {
         self.0
     }
 }
+
 impl fmt::Display for GenerationId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         for byte in self.0 {

@@ -2,42 +2,36 @@
 
 use std::sync::Arc;
 
-use content::{CompiledContent, ContentChunk, PackSource, compile};
-use space::{ChunkKey, SpaceId};
+use content::{CompiledContent, ContentChunk, PackSource, SOURCE_FORMAT_VERSION, compile};
 use voxel::{ChunkData, ColumnKind, Lookup, VoxelSample};
 use world_state::{
-    ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, ContextStatus, GenerationId, RunEpoch,
-    SourceManifest, StateError, WorldId, WorldRun,
+    ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, ContextStatus, SourceManifest,
+    StateError, WorldRun,
 };
 
-fn run() -> WorldRun {
-    WorldRun {
-        world: WorldId::new(uuid::Uuid::from_u128(1)),
-        epoch: RunEpoch::FIRST,
-    }
-}
+use super::support::{input, key, run};
+
 fn content() -> Arc<CompiledContent> {
     Arc::new(compile(&[]).unwrap())
 }
-fn key(x: i64) -> ChunkKey {
-    ChunkKey::new(SpaceId(1), [x, 0, 0]).unwrap()
-}
+
 fn snapshot(x: i64, versions: [u64; 3], changed: u64) -> ChunkSnapshot {
     ChunkSnapshot::new(
         key(x),
-        GenerationId::from_hash(blake3::hash(b"base")),
+        input(b"base"),
         ContentChunk::new(content(), ChunkData::uniform(VoxelSample::AIR)).unwrap(),
         versions.map(|seq| ColumnVersion::from_commit(CommitSeq::new(seq))),
-        CommitPoint::new(run(), CommitSeq::new(changed)),
+        CommitPoint::new(run(1), CommitSeq::new(changed)),
     )
     .unwrap()
 }
 
+// 显示可解释性不要求列版本最新但输入缺失不能冒充兼容
 #[test]
-fn 显示可解释性不要求列版本最新但输入缺失不能冒充兼容() {
+fn compatible_context_allows_older_columns_but_not_missing_inputs() {
     let baseline = snapshot(0, [0; 3], 0);
     let changed = snapshot(0, [1, 0, 0], 1);
-    let mut sources = SourceManifest::new(run(), content());
+    let mut sources = SourceManifest::new(run(1), content());
     sources.record(&baseline, ColumnKind::Natural).unwrap();
     assert!(!sources.matches(|_| Lookup::Known(&changed)));
     assert_eq!(
@@ -48,32 +42,29 @@ fn 显示可解释性不要求列版本最新但输入缺失不能冒充兼容()
         sources.context_status(|_| Lookup::NotResident),
         ContextStatus::Missing
     );
-    let redefined = ChunkSnapshot::baseline(
-        run(),
-        key(0),
-        GenerationId::from_hash(blake3::hash(b"redefined")),
-        baseline.data().clone(),
-    );
+    let redefined =
+        ChunkSnapshot::baseline(run(1), key(0), input(b"redefined"), baseline.data().clone());
     assert_eq!(
         sources.context_status(|_| Lookup::Known(&redefined)),
         ContextStatus::Changed
     );
 }
 
+// 已确认上下文变化优先于其他区域暂时缺失
 #[test]
-fn 已确认上下文变化优先于其他区域暂时缺失() {
+fn confirmed_context_changes_take_precedence_over_missing_chunks() {
     let first = snapshot(0, [0; 3], 0);
     let second = snapshot(1, [0; 3], 0);
     let foreign = ChunkSnapshot::baseline(
         WorldRun {
-            epoch: run().epoch.next().unwrap(),
-            ..run()
+            epoch: run(1).epoch.next().unwrap(),
+            ..run(1)
         },
         key(1),
         second.generation(),
         second.data().clone(),
     );
-    let mut sources = SourceManifest::new(run(), content());
+    let mut sources = SourceManifest::new(run(1), content());
     sources.record(&first, ColumnKind::Natural).unwrap();
     sources.record(&second, ColumnKind::Natural).unwrap();
     assert_eq!(
@@ -94,11 +85,12 @@ fn 已确认上下文变化优先于其他区域暂时缺失() {
     );
 }
 
+// 未读取的列变化不使来源失效而缺失实际依赖会失效
 #[test]
-fn 未读取的列变化不使来源失效而缺失实际依赖会失效() {
+fn unread_column_changes_preserve_sources_but_missing_dependencies_invalidate_them() {
     let baseline = snapshot(0, [0; 3], 0);
     let block_changed = snapshot(0, [0, 1, 0], 1);
-    let mut sources = SourceManifest::new(run(), Arc::clone(baseline.data().content()));
+    let mut sources = SourceManifest::new(run(1), Arc::clone(baseline.data().content()));
     sources.record(&baseline, ColumnKind::Natural).unwrap();
     sources.record(&baseline, ColumnKind::Natural).unwrap();
     assert_eq!(sources.len(), 1);
@@ -108,16 +100,17 @@ fn 未读取的列变化不使来源失效而缺失实际依赖会失效() {
         Lookup::NotResident
     }));
     assert!(!sources.matches(|_| Lookup::NotResident));
-    assert_eq!(sources.run_id(), run());
+    assert_eq!(sources.run_id(), run(1));
     assert!(Arc::ptr_eq(sources.content(), baseline.data().content()));
     assert!(sources.memory_usage().heap_bytes > 0);
 }
 
+// 不同读取列合并为一个区域且每列来源都必须匹配
 #[test]
-fn 不同读取列合并为一个区域且每列来源都必须匹配() {
+fn recorded_columns_share_one_chunk_entry_and_must_all_match() {
     let original = snapshot(0, [1, 2, 0], 2);
     let updated = snapshot(0, [1, 3, 0], 3);
-    let mut sources = SourceManifest::new(run(), content());
+    let mut sources = SourceManifest::new(run(1), content());
     sources.record(&original, ColumnKind::Natural).unwrap();
     sources.record(&original, ColumnKind::Block).unwrap();
     assert_eq!(sources.len(), 1);
@@ -130,22 +123,24 @@ fn 不同读取列合并为一个区域且每列来源都必须匹配() {
     assert!(sources.matches(|_| Lookup::Known(&original)));
 }
 
+// 返回基线后的持久变化不冒充列变化且标记归零可正常复核
 #[test]
-fn 返回基线后的持久变化不冒充列变化且标记归零可正常复核() {
+fn restoring_baseline_keeps_column_sources_valid_despite_later_durable_changes() {
     let baseline = snapshot(0, [0; 3], 0);
     let restored = snapshot(0, [0; 3], 9);
-    let mut sources = SourceManifest::new(run(), content());
+    let mut sources = SourceManifest::new(run(1), content());
     sources.record(&baseline, ColumnKind::Natural).unwrap();
     assert!(sources.matches(|_| Lookup::Known(&restored)));
     sources.record(&restored, ColumnKind::Natural).unwrap();
     assert_eq!(sources.len(), 1);
 }
 
+// 运行内容生成或区域不符不能复用来源且失败登记不改变清单
 #[test]
-fn 运行内容生成或区域不符不能复用来源且失败登记不改变清单() {
+fn mismatched_source_contexts_are_rejected_without_changing_the_manifest() {
     let baseline = snapshot(0, [0; 3], 0);
     let other_content = PackSource::parse(
-        r#"{"format_version":4,"id":"other","dependencies":[]}"#,
+        &format!(r#"{{"format_version":{SOURCE_FORMAT_VERSION},"id":"other","dependencies":[]}}"#),
         r#"[{"operation":"define","id":"other:rock","definition":{"kind":"natural"}}]"#,
     )
     .unwrap();
@@ -153,8 +148,8 @@ fn 运行内容生成或区域不符不能复用来源且失败登记不改变�
         (
             ChunkSnapshot::baseline(
                 WorldRun {
-                    epoch: run().epoch.next().unwrap(),
-                    ..run()
+                    epoch: run(1).epoch.next().unwrap(),
+                    ..run(1)
                 },
                 key(0),
                 baseline.generation(),
@@ -164,7 +159,7 @@ fn 运行内容生成或区域不符不能复用来源且失败登记不改变�
         ),
         (
             ChunkSnapshot::baseline(
-                run(),
+                run(1),
                 key(0),
                 baseline.generation(),
                 ContentChunk::new(
@@ -176,18 +171,13 @@ fn 运行内容生成或区域不符不能复用来源且失败登记不改变�
             StateError::ContentMismatch,
         ),
         (
-            ChunkSnapshot::baseline(
-                run(),
-                key(0),
-                GenerationId::from_hash(blake3::hash(b"other")),
-                baseline.data().clone(),
-            ),
+            ChunkSnapshot::baseline(run(1), key(0), input(b"other"), baseline.data().clone()),
             StateError::SourceConflict,
         ),
     ];
     let wrong_key = snapshot(1, [0; 3], 0);
     for (other, expected) in others {
-        let mut sources = SourceManifest::new(run(), content());
+        let mut sources = SourceManifest::new(run(1), content());
         sources.record(&baseline, ColumnKind::Natural).unwrap();
         assert_eq!(sources.record(&other, ColumnKind::Natural), Err(expected));
         assert!(sources.matches(|_| Lookup::Known(&baseline)));
@@ -196,12 +186,13 @@ fn 运行内容生成或区域不符不能复用来源且失败登记不改变�
     }
 }
 
+// 独立派生部分合并来源后任一实读列变化都会失效
 #[test]
-fn 独立派生部分合并来源后任一实读列变化都会失效() {
+fn merged_sources_are_invalidated_by_changes_to_any_recorded_column() {
     let original = snapshot(0, [1, 2, 0], 2);
-    let mut natural = SourceManifest::new(run(), content());
+    let mut natural = SourceManifest::new(run(1), content());
     natural.record(&original, ColumnKind::Natural).unwrap();
-    let mut block = SourceManifest::new(run(), content());
+    let mut block = SourceManifest::new(run(1), content());
     block.record(&original, ColumnKind::Block).unwrap();
     natural.merge(&block).unwrap();
     assert_eq!(natural.len(), 1);
@@ -214,14 +205,15 @@ fn 独立派生部分合并来源后任一实读列变化都会失效() {
     assert!(natural.matches(|_| Lookup::Known(&liquid_only)));
 }
 
+// 合并来源冲突时不会先安装另一半依赖
 #[test]
-fn 合并来源冲突时不会先安装另一半依赖() {
+fn conflicting_source_merge_does_not_install_partial_dependencies() {
     let original = snapshot(1, [1, 0, 0], 1);
     let conflicting = snapshot(1, [2, 0, 0], 2);
     let new_chunk = snapshot(0, [0; 3], 0);
-    let mut destination = SourceManifest::new(run(), content());
+    let mut destination = SourceManifest::new(run(1), content());
     destination.record(&original, ColumnKind::Natural).unwrap();
-    let mut incoming = SourceManifest::new(run(), content());
+    let mut incoming = SourceManifest::new(run(1), content());
     incoming.record(&new_chunk, ColumnKind::Block).unwrap();
     incoming.record(&conflicting, ColumnKind::Natural).unwrap();
     assert_eq!(
@@ -236,11 +228,12 @@ fn 合并来源冲突时不会先安装另一半依赖() {
     }));
 }
 
+// 多区域依赖必须全部匹配而清单不持有区域载荷
 #[test]
-fn 多区域依赖必须全部匹配而清单不持有区域载荷() {
+fn all_chunk_dependencies_must_match_and_manifests_do_not_own_payloads() {
     let first = snapshot(0, [0; 3], 0);
     let second = snapshot(1, [0; 3], 0);
-    let mut sources = SourceManifest::new(run(), content());
+    let mut sources = SourceManifest::new(run(1), content());
     assert!(sources.is_empty());
     sources.record(&first, ColumnKind::Natural).unwrap();
     sources.record(&second, ColumnKind::Liquid).unwrap();

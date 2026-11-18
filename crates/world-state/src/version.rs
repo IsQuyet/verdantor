@@ -12,6 +12,7 @@ use crate::{StateError, WorldRun};
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CommitSeq(u64);
+
 impl CommitSeq {
     /// 生成基线与初始耐久前缀。
     pub const BASELINE: Self = Self(0);
@@ -47,6 +48,7 @@ pub struct CommitPoint {
     run: WorldRun,
     seq: CommitSeq,
 }
+
 impl CommitPoint {
     /// 绑定运行身份与序号。
     #[must_use]
@@ -105,6 +107,7 @@ impl CommitPoint {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ColumnVersion(u64);
+
 impl ColumnVersion {
     /// 该列由生成基线恢复。
     pub const BASELINE: Self = Self(0);
@@ -125,6 +128,7 @@ impl ColumnVersion {
 /// 存储方已确认耐久的完整提交前缀，与内容来源标记分别表达。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SavedWatermark(CommitPoint);
+
 impl SavedWatermark {
     /// 新世界尚无持久变化时的耐久前缀。
     #[must_use]

@@ -16,6 +16,7 @@ pub enum StateError {
     /// 同次读取混入了同一区域的不同生成来源或同列的不同版本。
     SourceConflict,
 }
+
 impl fmt::Display for StateError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
@@ -28,4 +29,5 @@ impl fmt::Display for StateError {
         })
     }
 }
+
 impl std::error::Error for StateError {}

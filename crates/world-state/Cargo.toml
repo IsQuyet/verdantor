@@ -9,10 +9,14 @@ publish.workspace = true
 
 [dependencies]
 blake3.workspace = true
-uuid.workspace = true
 content = { path = "../content" }
 space = { path = "../space" }
+uuid.workspace = true
 voxel = { path = "../voxel" }
+
+[[test]]
+name = "contracts"
+path = "tests/contracts/mod.rs"
 
 [lints]
 workspace = true
