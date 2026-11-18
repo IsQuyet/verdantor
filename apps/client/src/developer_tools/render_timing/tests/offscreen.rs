@@ -28,6 +28,7 @@ use super::super::{
 use crate::developer_tools::{
     clock::{DiagnosticsControl, DiagnosticsSet, FrameClock},
     model::{CpuFrame, CpuMetric, FrameId, Reading, Telemetry, Unavailable},
+    observation::{FrameObservations, collect_source_frame},
 };
 
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(45);
@@ -59,11 +60,12 @@ impl Fixture {
     fn with_pipelined(pipelined: bool) -> Self {
         let mut app = App::new();
         app.init_resource::<FrameClock>()
+            .init_resource::<FrameObservations>()
             .init_resource::<Telemetry>()
             .init_resource::<MainEnvelope>()
             .init_resource::<CapturedImage>()
             .insert_resource(DiagnosticsControl {
-                enabled: true,
+                workspace_requested: true,
                 console: false,
                 recording: false,
             })
@@ -95,6 +97,7 @@ impl Fixture {
             })
             .insert_resource(ClearColor(Color::BLACK))
             .add_systems(First, begin_main_frame.in_set(DiagnosticsSet::BeginFrame))
+            .add_systems(Last, collect_source_frame.before(DiagnosticsSet::Publish))
             .add_systems(Last, publish_main_frame.in_set(DiagnosticsSet::Publish));
         install(&mut app);
 
@@ -248,7 +251,7 @@ fn spawn_camera(app: &mut App, order: isize) -> Handle<Image> {
             TextureFormat::Rgba8UnormSrgb,
             None,
         ));
-    app.world_mut().spawn((
+    let mut camera = app.world_mut().spawn((
         Camera3d::default(),
         Camera { order, ..default() },
         RenderTarget::Image(target.clone().into()),
@@ -257,6 +260,9 @@ fn spawn_camera(app: &mut App, order: isize) -> Handle<Image> {
         Msaa::Off,
         Transform::from_xyz(3.0, 2.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
+    if order == 0 {
+        camera.insert(crate::camera::FlyCamera);
+    }
     target
 }
 
@@ -267,11 +273,18 @@ fn begin_main_frame(mut clock: ResMut<FrameClock>, mut envelope: ResMut<MainEnve
 
 fn publish_main_frame(
     clock: Res<FrameClock>,
+    observations: Res<FrameObservations>,
     mut envelope: ResMut<MainEnvelope>,
     mut telemetry: ResMut<Telemetry>,
 ) {
     let stamp = clock.into_inner().current().unwrap();
     let mut frame = CpuFrame::empty(stamp.id, stamp.at);
+    frame.context = observations
+        .into_inner()
+        .current(stamp)
+        .unwrap()
+        .source
+        .context;
     frame.interval = envelope
         .previous_at
         .replace(stamp.at)
@@ -337,6 +350,7 @@ fn assert_measured_sources(app: &App) {
             .find(|cpu| cpu.id == gpu.id)
             .unwrap_or_else(|| panic!("GPU 源帧 {:?} 未找到同身份 CPU 行", gpu.id));
         assert_eq!(cpu.at, gpu.at);
+        assert_eq!(cpu.context, gpu.context);
         for metric in [
             CpuMetric::MainSchedule,
             CpuMetric::RenderExtract,
@@ -466,7 +480,7 @@ fn suspend_sampling_and_verify_sources(fixture: &mut Fixture) -> (FrameId, Vec<F
         .app
         .world_mut()
         .resource_mut::<DiagnosticsControl>()
-        .enabled = false;
+        .workspace_requested = false;
     let mut disabled_ids = Vec::new();
     for _ in 0..6 {
         fixture.step();
@@ -502,7 +516,7 @@ fn resume_sampling_and_verify_sources(
         .app
         .world_mut()
         .resource_mut::<DiagnosticsControl>()
-        .enabled = true;
+        .workspace_requested = true;
     fixture.until("重新开启后的新源帧 timestamp", |app| {
         measured_after(app, Some(after_disabled)) >= REQUIRED_SAMPLES
     });
@@ -650,6 +664,7 @@ fn validate_pipelined_report_frames(document: &serde_json::Value) -> usize {
             .unwrap_or_else(|| panic!("报告中的 GPU 源帧 {source} 必须关联同身份 CPU 行"));
         let source_at = json_duration(&gpu["at"]);
         assert_eq!(source_at, json_duration(&cpu["at"]));
+        assert_eq!(gpu["context"], cpu["context"]);
         assert!(source_at <= captured_at);
         let spans: Vec<Option<Duration>> = serde_json::from_value(cpu["spans"].clone()).unwrap();
         assert_eq!(spans.len(), CpuMetric::ALL.len());

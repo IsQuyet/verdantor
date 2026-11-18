@@ -17,8 +17,9 @@ use bevy::{
 };
 
 use super::super::{
-    clock::{DiagnosticsControl, FrameClock, FrameStamp},
+    clock::{DiagnosticsControl, FrameClock},
     model::{CpuMetric, Unavailable},
+    observation::{FrameObservations, SourceFrame},
 };
 use super::{
     bridge::{RenderBridge, RenderFrame},
@@ -28,7 +29,7 @@ use super::{
 /// 即使没有源帧也覆盖旧值，不能将先前的 `FrameStamp` 挪给本轮提取。
 #[derive(Clone, Copy, Default, Resource)]
 pub(super) struct ExtractedFrame {
-    pub stamp: Option<FrameStamp>,
+    pub source: Option<SourceFrame>,
     pub enabled: bool,
 }
 
@@ -64,11 +65,12 @@ impl RenderTimingState {
         self.graph_seen = false;
         self.window_started = None;
         self.submit_started = None;
-        if let (Some(stamp), Some(render_frame)) = (extracted.stamp, self.next_render_frame) {
+        if let (Some(source), Some(render_frame)) = (extracted.source, self.next_render_frame) {
             self.next_render_frame = render_frame.checked_add(1);
             self.active = Some(RenderFrame {
-                stamp,
-                render_frame,
+                stamp: source.stamp,
+                context: source.context,
+                sequence: render_frame,
             });
         }
     }
@@ -85,12 +87,14 @@ struct TimedRenderUpdate;
 
 fn extracted_frame(main: &World) -> ExtractedFrame {
     ExtractedFrame {
-        stamp: main
+        source: main
             .get_resource::<FrameClock>()
-            .and_then(FrameClock::current),
+            .and_then(FrameClock::current)
+            .and_then(|stamp| main.get_resource::<FrameObservations>()?.current(stamp))
+            .map(|observation| observation.source),
         enabled: main
             .get_resource::<DiagnosticsControl>()
-            .is_some_and(|control| control.enabled),
+            .is_some_and(DiagnosticsControl::enabled),
     }
 }
 
@@ -103,8 +107,8 @@ pub(super) fn install_render_wrappers(render_app: &mut SubApp, bridge: &RenderBr
             let started = Instant::now();
             original(main, render);
             let elapsed = started.elapsed();
-            if let Some(stamp) = extracted.stamp.filter(|_| extracted.enabled) {
-                bridge.cpu(stamp, CpuMetric::RenderExtract, elapsed);
+            if let Some(source) = extracted.source.filter(|_| extracted.enabled) {
+                bridge.cpu(source.stamp, CpuMetric::RenderExtract, elapsed);
             }
         });
     } else {
@@ -124,10 +128,12 @@ pub(super) fn install_render_wrappers(render_app: &mut SubApp, bridge: &RenderBr
             // 保留原恢复状态机、调度顺序与调用次数，不复制其内部运行逻辑。
             world.run_schedule(original_label);
             let elapsed = started.elapsed();
-            if let Some(stamp) = extracted.stamp.filter(|_| extracted.enabled) {
-                world
-                    .resource::<RenderBridge>()
-                    .cpu(stamp, CpuMetric::RenderSchedule, elapsed);
+            if let Some(source) = extracted.source.filter(|_| extracted.enabled) {
+                world.resource::<RenderBridge>().cpu(
+                    source.stamp,
+                    CpuMetric::RenderSchedule,
+                    elapsed,
+                );
             }
             gpu::finish_without_graph(world);
         });
@@ -171,13 +177,13 @@ pub(super) fn install_sync_wrapper(app: &mut App, bridge: &RenderBridge) {
     };
     let bridge = bridge.clone();
     extract_app.set_extract(move |main, extract| {
-        let source = extracted_frame(main);
+        let extracted = extracted_frame(main);
         let started = Instant::now();
         original(main, extract);
         let elapsed = started.elapsed();
-        if let Some(stamp) = source.stamp.filter(|_| source.enabled) {
+        if let Some(source) = extracted.source.filter(|_| extracted.enabled) {
             // 包括等 render world 返回、实际提取与发送，不命名为纯等待或 GPU wait。
-            bridge.cpu(stamp, CpuMetric::RenderSyncDispatch, elapsed);
+            bridge.cpu(source.stamp, CpuMetric::RenderSyncDispatch, elapsed);
         }
     });
 }
@@ -209,21 +215,31 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::developer_tools::model::FrameId;
+    use crate::developer_tools::{
+        clock::FrameStamp,
+        model::{FrameContext, FrameId},
+    };
+
+    fn source(id: u64) -> SourceFrame {
+        SourceFrame {
+            stamp: FrameStamp {
+                id: FrameId(id),
+                at: Duration::ZERO,
+            },
+            context: FrameContext::unobserved(),
+        }
+    }
 
     #[test]
     fn missing_source_frame_clears_the_previous_render_identity() {
         let mut state = RenderTimingState::default();
         state.begin_update(ExtractedFrame {
-            stamp: Some(FrameStamp {
-                id: FrameId(5),
-                at: Duration::ZERO,
-            }),
+            source: Some(source(5)),
             enabled: true,
         });
         assert_eq!(state.active.unwrap().stamp.id, FrameId(5));
         state.begin_update(ExtractedFrame {
-            stamp: None,
+            source: None,
             enabled: true,
         });
         assert!(state.active.is_none());
@@ -237,14 +253,11 @@ mod tests {
             ..RenderTimingState::default()
         };
         let extracted = ExtractedFrame {
-            stamp: Some(FrameStamp {
-                id: FrameId(1),
-                at: Duration::ZERO,
-            }),
+            source: Some(source(1)),
             enabled: true,
         };
         state.begin_update(extracted);
-        assert_eq!(state.active.unwrap().render_frame, u64::MAX);
+        assert_eq!(state.active.unwrap().sequence, u64::MAX);
         state.begin_update(extracted);
         assert!(state.active.is_none());
         assert_eq!(state.take_device_epoch(), Some(u64::MAX));
@@ -265,10 +278,7 @@ mod tests {
         render.init_resource::<Calls>();
         render.init_resource::<RenderTimingState>();
         render.insert_resource(ExtractedFrame {
-            stamp: Some(FrameStamp {
-                id: FrameId(8),
-                at: Duration::ZERO,
-            }),
+            source: Some(source(8)),
             enabled: true,
         });
         let mut original = Schedule::new(OriginalUpdate);
@@ -289,6 +299,8 @@ mod tests {
 
     #[test]
     fn extraction_wrapper_calls_the_original_once_and_copies_no_stale_frame() {
+        use bevy::ecs::system::RunSystemOnce;
+
         #[derive(Default, Resource)]
         struct Calls(usize);
         let bridge = RenderBridge::default();
@@ -297,26 +309,29 @@ mod tests {
         render.set_extract(|_, render| render.resource_mut::<Calls>().0 += 1);
         install_render_wrappers(&mut render, &bridge);
         let mut main = World::new();
-        main.insert_resource(FrameClock::default());
+        main.init_resource::<FrameClock>();
+        main.init_resource::<FrameObservations>();
         main.insert_resource(DiagnosticsControl {
-            enabled: true,
+            workspace_requested: true,
             console: false,
             recording: false,
         });
         render.extract(&mut main);
         assert_eq!(render.world().resource::<Calls>().0, 1);
-        assert!(render.world().resource::<ExtractedFrame>().stamp.is_none());
+        assert!(render.world().resource::<ExtractedFrame>().source.is_none());
         let stamp = main.resource_mut::<FrameClock>().begin_frame().unwrap();
+        main.run_system_once(crate::developer_tools::observation::collect_source_frame)
+            .unwrap();
         render.extract(&mut main);
         assert_eq!(render.world().resource::<Calls>().0, 2);
-        assert_eq!(
-            render
-                .world()
-                .resource::<ExtractedFrame>()
-                .stamp
-                .unwrap()
-                .id,
-            stamp.id
-        );
+        let extracted = render.world().resource::<ExtractedFrame>().source.unwrap();
+        let observed = main.resource::<FrameObservations>().current(stamp).unwrap();
+        assert_eq!(extracted.stamp, stamp);
+        assert_eq!(extracted.context, observed.source.context);
+        // 身份已推进而上下文尚未固定时，旧上下文不能挪给新帧。
+        main.resource_mut::<FrameClock>().begin_frame().unwrap();
+        render.extract(&mut main);
+        assert_eq!(render.world().resource::<Calls>().0, 3);
+        assert!(render.world().resource::<ExtractedFrame>().source.is_none());
     }
 }

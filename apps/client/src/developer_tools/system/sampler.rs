@@ -62,7 +62,7 @@ fn collect(
     if sampler.0.is_closing() {
         return;
     }
-    let mode = if !control.enabled {
+    let mode = if !control.enabled() {
         SampleMode::Paused
     } else if device.is_none() {
         SampleMode::ProcessOnly

@@ -3,16 +3,18 @@ use bevy::prelude::*;
 use super::{
     clock::{DiagnosticsControl, DiagnosticsSet, FrameClock},
     collect,
-    model::Telemetry,
+    model::{CpuMetric, Telemetry},
+    observation::{self, FrameObservations},
 };
 use crate::runtime::ClientRuntime;
 
 /// 无窗口客户端与图形客户端共用同一个时钟、CPU 帧和低频库存采集器。
 pub(crate) fn install_core(app: &mut App, console: bool) {
     app.init_resource::<FrameClock>()
+        .init_resource::<FrameObservations>()
         .init_resource::<Telemetry>()
         .insert_resource(DiagnosticsControl {
-            enabled: console,
+            workspace_requested: false,
             console,
             recording: false,
         })
@@ -28,7 +30,12 @@ pub(crate) fn install_core(app: &mut App, console: bool) {
         .add_systems(First, begin_frame.in_set(DiagnosticsSet::BeginFrame))
         .add_systems(
             Last,
-            collect::collect_snapshots.in_set(DiagnosticsSet::Collect),
+            (
+                collect::collect_snapshots,
+                observation::collect_source_frame,
+            )
+                .chain()
+                .in_set(DiagnosticsSet::Collect),
         )
         .add_systems(Last, publish_cpu.in_set(DiagnosticsSet::Publish));
     #[cfg(feature = "devtools")]
@@ -57,14 +64,20 @@ fn begin_frame(mut clock: ResMut<'_, FrameClock>) {
 fn publish_cpu(
     clock: Res<'_, FrameClock>,
     runtime: Res<'_, ClientRuntime>,
+    observations: Res<'_, FrameObservations>,
     mut telemetry: ResMut<'_, Telemetry>,
 ) {
     let clock = clock.into_inner();
     let runtime = runtime.into_inner();
     telemetry.at = clock.elapsed();
     if let Some(stamp) = clock.current()
+        && let Some(observation) = observations.into_inner().current(stamp)
         && let Some(diagnostics) = runtime.diagnostics()
     {
-        telemetry.push_cpu(diagnostics.cpu_frame(stamp));
+        let mut frame = diagnostics.cpu_frame(stamp);
+        frame.context = observation.source.context;
+        frame.spans[CpuMetric::DeveloperUi.index()] = observation.ui_work;
+        frame.spans[CpuMetric::InventoryCollection.index()] = observation.inventory_work;
+        telemetry.push_cpu(frame);
     }
 }

@@ -14,6 +14,7 @@ struct CpuMetricDefinition {
     index: usize,
     metric: CpuMetric,
     label: &'static str,
+    instrumented: bool,
 }
 
 /// 本地诊断报告的版本与单位只在此定义，UI 和无头验证消费同型的采集结果。
@@ -21,6 +22,8 @@ struct CpuMetricDefinition {
 struct Report<'a> {
     schema_version: u32,
     application_version: &'static str,
+    telemetry_feature: bool,
+    devtools_feature: bool,
     captured_at: Duration,
     capture_scope: &'static str,
     retention: &'static str,
@@ -37,6 +40,8 @@ pub(super) fn write_report(path: &Path, telemetry: &Telemetry, at: Duration) -> 
     let report = Report {
         schema_version: 1,
         application_version: env!("CARGO_PKG_VERSION"),
+        telemetry_feature: cfg!(feature = "telemetry"),
+        devtools_feature: cfg!(feature = "devtools"),
         captured_at: at,
         capture_scope: "bounded_snapshot",
         retention: "CPU and GPU independently retain bounded tails, which may start at different source frames; low-frequency inventories and flow retain only their latest observation; this is not a complete session trace",
@@ -50,9 +55,10 @@ pub(super) fn write_report(path: &Path, telemetry: &Telemetry, at: Duration) -> 
                 index: metric.index(),
                 metric,
                 label: metric.label(),
+                instrumented: metric.instrumented(),
             })
             .collect(),
-        accounting: "CPU wall spans may overlap. GPU draw and graph intervals exclude out-of-graph upload/present and are not GPU busy. Reachable payload, process working set/private commit, WDDM per-instance memory and GPU allocator allocations are distinct, non-additive accounting scopes. Untracked CPU owners/allocator overhead are not inferred as zero.",
+        accounting: "CPU wall spans may overlap. MainSchedule retains observation work inside its existing First-to-Last envelope. DeveloperUi measures only the workspace update, excluding other egui systems and GPU composition. InventoryCollection measures only the one-second main-world inventory collection, excluding flow sampling and background OS sampling. These two spans are partial observation costs, not total diagnostic overhead, and subtracting them cannot reconstruct unobserved performance. CPU and GPU contexts are copied from the same source-frame observation, never from readback-time state. GPU draw and graph intervals exclude out-of-graph upload/present and are not GPU busy. Reachable payload, process working set/private commit, WDDM per-instance memory and GPU allocator allocations are distinct, non-additive accounting scopes. Untracked CPU owners/allocator overhead are not inferred as zero.",
         telemetry,
     };
     // 失败时保留部分报告以便诊断，不覆盖历史文件，也不触碰世界持久数据。
@@ -110,7 +116,6 @@ pub(crate) fn install_exit_report(
         .world_mut()
         .resource_mut::<super::clock::DiagnosticsControl>();
     control.recording = true;
-    control.enabled = true;
     Ok(ExitReportReceipt(receipt))
 }
 
@@ -176,7 +181,9 @@ pub(super) fn export_requested(
 
 #[cfg(test)]
 mod tests {
-    use super::super::model::{CpuFrame, FrameId, GpuFrame, GpuScope, Reading, Unavailable};
+    use super::super::model::{
+        CpuFrame, FrameContext, FrameId, GpuFrame, GpuScope, Reading, Unavailable,
+    };
     use super::*;
 
     fn report_app() -> bevy::prelude::App {
@@ -199,7 +206,7 @@ mod tests {
         assert!(
             app.world()
                 .resource::<super::super::clock::DiagnosticsControl>()
-                .enabled
+                .enabled()
         );
         assert!(
             app.world()
@@ -260,6 +267,7 @@ mod tests {
             render_frame: 5,
             device_epoch: 2,
             at: Duration::from_millis(9),
+            context: FrameContext::unobserved(),
             scope: GpuScope::RenderGraphQueueElapsed,
             draw_commands: Reading::Value(Duration::ZERO),
             render_graph: Reading::Unavailable(Unavailable::MapFailed),
@@ -286,6 +294,71 @@ mod tests {
             json["telemetry"]["gpu"][0]["render_graph"]["Unavailable"],
             "MapFailed"
         );
+    }
+
+    #[test]
+    fn report_preserves_context_and_names_partial_observation_costs() {
+        use super::super::model::{ContextFact, GameCameraContext, UiState, WindowContext};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.json");
+        let context = FrameContext {
+            window: ContextFact::Value(WindowContext {
+                physical_size: [1600, 900],
+                scale_factor: 1.5,
+                focused: false,
+            }),
+            game_camera: ContextFact::Value(GameCameraContext {
+                is_active: false,
+                viewport: None,
+            }),
+            ui: UiState::Unavailable,
+        };
+        let mut cpu = CpuFrame::empty(FrameId(9), Duration::from_secs(1));
+        cpu.context = context;
+        cpu.spans[CpuMetric::MainSchedule.index()] = Some(Duration::from_millis(10));
+        cpu.spans[CpuMetric::DeveloperUi.index()] = Some(Duration::from_millis(2));
+        cpu.spans[CpuMetric::InventoryCollection.index()] = Some(Duration::from_millis(3));
+        let mut telemetry = Telemetry::default();
+        telemetry.push_gpu(GpuFrame {
+            id: cpu.id,
+            render_frame: 7,
+            device_epoch: 1,
+            at: cpu.at,
+            context,
+            scope: GpuScope::RenderGraphQueueElapsed,
+            draw_commands: Reading::Unavailable(Unavailable::PendingAtShutdown),
+            render_graph: Reading::Unavailable(Unavailable::PendingAtShutdown),
+        });
+        telemetry.push_cpu(cpu);
+        write_report(&path, &telemetry, Duration::from_secs(2)).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let cpu = &json["telemetry"]["cpu"][0];
+        let gpu = &json["telemetry"]["gpu"][0];
+        assert_eq!(cpu["context"], serde_json::to_value(context).unwrap());
+        assert_eq!(gpu["context"], cpu["context"]);
+        assert_eq!(json["telemetry_feature"], cfg!(feature = "telemetry"));
+        assert_eq!(json["devtools_feature"], cfg!(feature = "devtools"));
+        assert_eq!(
+            json["cpu_metrics"][CpuMetric::Present.index()]["instrumented"],
+            false
+        );
+        assert_eq!(
+            json["telemetry"]["gpu_passes"]["Unavailable"],
+            "NotInstrumented"
+        );
+        for (metric, nanos) in [
+            (CpuMetric::MainSchedule, 10_000_000),
+            (CpuMetric::DeveloperUi, 2_000_000),
+            (CpuMetric::InventoryCollection, 3_000_000),
+        ] {
+            assert_eq!(cpu["spans"][metric.index()]["nanos"], nanos);
+            assert_eq!(json["cpu_metrics"][metric.index()]["label"], metric.label());
+        }
+        let accounting = json["accounting"].as_str().unwrap();
+        assert!(accounting.contains("partial observation costs"));
+        assert!(accounting.contains("cannot reconstruct unobserved performance"));
     }
 
     #[test]

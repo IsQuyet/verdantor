@@ -14,23 +14,34 @@ pub(crate) enum Unavailable {
     NotSampled,
     Disabled,
     NoRenderDevice,
+    NotInstrumented,
+    #[cfg(feature = "telemetry")]
     NotRendered,
+    #[cfg(feature = "telemetry")]
     Pending,
+    #[cfg(feature = "telemetry")]
     PoolBusy,
+    #[cfg(any(feature = "telemetry", test))]
     MapFailed,
+    #[cfg(feature = "telemetry")]
     InvalidTimestampOrder,
+    #[cfg(feature = "telemetry")]
     DeviceRecreated,
+    #[cfg(any(feature = "telemetry", test))]
     PendingAtShutdown,
+    #[cfg(feature = "telemetry")]
     Unsupported(String),
     Failed(String),
 }
 
 impl Unavailable {
+    #[cfg(feature = "devtools")]
     pub(crate) fn description(&self) -> &str {
         match self {
             Self::NotSampled => "Waiting for a sample",
             Self::Disabled => "Collection disabled",
             Self::NoRenderDevice => "No render device",
+            Self::NotInstrumented => "Not instrumented",
             Self::NotRendered => "No render graph for this frame",
             Self::Pending => "GPU result pending",
             Self::PoolBusy => "Skipped: all GPU query slots are busy",
@@ -57,6 +68,7 @@ impl<T> Default for Reading<T> {
 }
 
 impl<T> Reading<T> {
+    #[cfg(any(feature = "devtools", test))]
     pub(crate) fn value(&self) -> Option<&T> {
         match self {
             Self::Value(value) => Some(value),
@@ -72,6 +84,62 @@ pub(crate) struct Observed<T> {
     pub value: T,
 }
 
+/// 单一观测对象的基数状态。尚未观测、对象缺失与对象不唯一都不是默认事实。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub(crate) enum ContextFact<T> {
+    NotObserved,
+    Missing,
+    Multiple,
+    Value(T),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub(crate) struct WindowContext {
+    pub physical_size: [u32; 2],
+    pub scale_factor: f32,
+    pub focused: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub(crate) struct ViewportContext {
+    pub physical_position: [u32; 2],
+    pub physical_size: [u32; 2],
+    pub depth: [f32; 2],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub(crate) struct GameCameraContext {
+    pub is_active: bool,
+    /// None 保留 Camera 的全目标 viewport 语义，不猜测为零面积或沿用 UI 布局。
+    pub viewport: Option<ViewportContext>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) enum UiState {
+    NotInstalled,
+    Closed,
+    Open,
+    Unavailable,
+}
+
+/// 在源帧主调度末尾固定，只复制数值，不把窗口、相机或 UI 对象带入渲染线程。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub(crate) struct FrameContext {
+    pub window: ContextFact<WindowContext>,
+    pub game_camera: ContextFact<GameCameraContext>,
+    pub ui: UiState,
+}
+
+impl FrameContext {
+    pub(crate) const fn unobserved() -> Self {
+        Self {
+            window: ContextFact::NotObserved,
+            game_camera: ContextFact::NotObserved,
+            ui: UiState::Unavailable,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) enum CpuMetric {
     MainSchedule,
@@ -79,6 +147,10 @@ pub(crate) enum CpuMetric {
     Adopt,
     MeshAdvance,
     ScenePrepare,
+    /// UI 系统自身的墙钟段，不包括 egui 插件其余系统和 GPU 合成。
+    DeveloperUi,
+    /// 仅在一秒库存采样实际执行时存在，不代表全部诊断自耗。
+    InventoryCollection,
     RenderExtract,
     RenderSyncDispatch,
     RenderSchedule,
@@ -88,12 +160,14 @@ pub(crate) enum CpuMetric {
 }
 
 impl CpuMetric {
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 13] = [
         Self::MainSchedule,
         Self::Receive,
         Self::Adopt,
         Self::MeshAdvance,
         Self::ScenePrepare,
+        Self::DeveloperUi,
+        Self::InventoryCollection,
         Self::RenderExtract,
         Self::RenderSyncDispatch,
         Self::RenderSchedule,
@@ -109,13 +183,45 @@ impl CpuMetric {
             Self::Adopt => "Adopt confirmed data (wall)",
             Self::MeshAdvance => "Mesh results / requests (wall)",
             Self::ScenePrepare => "Scene prepare / install (wall)",
+            Self::DeveloperUi => "Developer UI work (wall, partial observation cost)",
+            Self::InventoryCollection => "Inventory collection (wall, 1 s cadence)",
             Self::RenderExtract => "Render extraction (wall)",
             Self::RenderSyncDispatch => "Render sync / dispatch (wall)",
             Self::RenderSchedule => "Render default schedule (wall)",
             Self::WindowPreparation => "Window preparation (system envelope)",
             Self::SubmitPhase => "Render graph submit phase (envelope)",
-            Self::Present => "Present scheduling (wall)",
+            Self::Present => "Present scheduling (not instrumented)",
         }
+    }
+
+    /// 当前构建是否包含此指标的生产记录点，与本帧是否已取得样本分开。
+    pub(crate) const fn instrumented(self) -> bool {
+        matches!(
+            (
+                self,
+                cfg!(feature = "devtools"),
+                cfg!(feature = "telemetry")
+            ),
+            (
+                Self::MainSchedule
+                    | Self::Receive
+                    | Self::Adopt
+                    | Self::MeshAdvance
+                    | Self::ScenePrepare
+                    | Self::InventoryCollection,
+                _,
+                _
+            ) | (Self::DeveloperUi, true, _)
+                | (
+                    Self::RenderExtract
+                        | Self::RenderSyncDispatch
+                        | Self::RenderSchedule
+                        | Self::WindowPreparation
+                        | Self::SubmitPhase,
+                    _,
+                    true
+                )
+        )
     }
 
     pub(crate) const fn index(self) -> usize {
@@ -128,6 +234,7 @@ impl CpuMetric {
 pub(crate) struct CpuFrame {
     pub id: FrameId,
     pub at: Duration,
+    pub context: FrameContext,
     pub interval: Option<Duration>,
     pub spans: [Option<Duration>; CpuMetric::ALL.len()],
 }
@@ -137,6 +244,7 @@ impl CpuFrame {
         Self {
             id,
             at,
+            context: FrameContext::unobserved(),
             interval: None,
             spans: [None; CpuMetric::ALL.len()],
         }
@@ -146,9 +254,11 @@ impl CpuFrame {
 #[derive(Debug, Clone, Copy, Serialize)]
 pub(crate) enum GpuScope {
     /// 根渲染图的队列时间区间，不含图外上传与呈现，也不等于纯 GPU busy。
+    #[cfg(any(feature = "telemetry", test))]
     RenderGraphQueueElapsed,
 }
 
+#[cfg(feature = "devtools")]
 impl GpuScope {
     pub(crate) const fn label(self) -> &'static str {
         match self {
@@ -163,6 +273,7 @@ pub(crate) struct GpuFrame {
     pub render_frame: u64,
     pub device_epoch: u64,
     pub at: Duration,
+    pub context: FrameContext,
     pub scope: GpuScope,
     /// 同次标准 Pending 提交中的绘制命令区间，不含独立清屏、图外上传和呈现。
     pub draw_commands: Reading<Duration>,
@@ -211,6 +322,7 @@ pub(crate) enum MemoryBasis {
     GpuLogicalPayload,
 }
 
+#[cfg(feature = "devtools")]
 impl MemoryBasis {
     pub(crate) const fn label(self) -> &'static str {
         match self {
@@ -323,7 +435,7 @@ pub(crate) struct Telemetry {
     pub at: Duration,
     pub cpu: VecDeque<CpuFrame>,
     pub gpu: VecDeque<GpuFrame>,
-    pub gpu_passes: Vec<GpuPass>,
+    pub gpu_passes: Reading<Vec<GpuPass>>,
     pub process: Reading<Observed<ProcessMemory>>,
     pub gpu_process: Reading<Observed<Vec<GpuAdapterMemory>>>,
     pub payload: Reading<Observed<PayloadMemory>>,
@@ -342,7 +454,7 @@ impl Default for Telemetry {
             at: Duration::ZERO,
             cpu: VecDeque::with_capacity(FRAME_HISTORY),
             gpu: VecDeque::with_capacity(FRAME_HISTORY),
-            gpu_passes: Vec::new(),
+            gpu_passes: Reading::Unavailable(Unavailable::NotInstrumented),
             process: Reading::default(),
             gpu_process: Reading::default(),
             payload: Reading::default(),
@@ -368,6 +480,7 @@ impl Telemetry {
         self.cpu.push_back(frame);
     }
 
+    #[cfg(any(feature = "telemetry", test))]
     pub(crate) fn push_gpu(&mut self, frame: GpuFrame) {
         if let Some(index) = self.gpu.iter().position(|old| old.id == frame.id) {
             self.gpu[index] = frame;
@@ -379,10 +492,10 @@ impl Telemetry {
         self.gpu.push_back(frame);
     }
 
+    #[cfg(feature = "devtools")]
     pub(crate) fn clear_history(&mut self) {
         self.cpu.clear();
         self.gpu.clear();
-        self.gpu_passes.clear();
     }
 }
 
@@ -413,6 +526,7 @@ mod tests {
                 render_frame: id,
                 device_epoch: 1,
                 at: Duration::ZERO,
+                context: FrameContext::unobserved(),
                 scope: GpuScope::RenderGraphQueueElapsed,
                 draw_commands: Reading::Value(Duration::from_millis(1)),
                 render_graph: Reading::Value(Duration::from_millis(2)),

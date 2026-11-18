@@ -3,6 +3,7 @@
 mod clock;
 mod collect;
 mod model;
+mod observation;
 mod plugin;
 #[cfg(feature = "telemetry")]
 mod render_timing;

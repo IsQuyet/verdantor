@@ -16,7 +16,8 @@ use bevy::{
 use super::super::{
     clock::{DiagnosticsControl, FrameStamp},
     model::{
-        CpuMetric, FRAME_HISTORY, GpuFrame, GpuSampling, GpuScope, Reading, Telemetry, Unavailable,
+        CpuMetric, FRAME_HISTORY, FrameContext, GpuFrame, GpuSampling, GpuScope, Reading,
+        Telemetry, Unavailable,
     },
 };
 
@@ -26,16 +27,32 @@ const CPU_BRIDGE_CAPACITY: usize = FRAME_HISTORY * CpuMetric::ALL.len();
 #[derive(Clone, Copy)]
 pub(super) struct RenderFrame {
     pub stamp: FrameStamp,
-    pub render_frame: u64,
+    pub context: FrameContext,
+    pub sequence: u64,
 }
 
 impl RenderFrame {
+    pub fn gpu_source(self, device_epoch: u64, slot: usize, generation: u64) -> GpuSource {
+        GpuSource {
+            token: FrameToken {
+                source: self.stamp.id,
+                at: self.stamp.at,
+                render_frame: self.sequence,
+                device_epoch,
+                slot,
+                generation,
+            },
+            context: self.context,
+        }
+    }
+
     pub fn gpu(self, device_epoch: u64, reason: Unavailable) -> GpuFrame {
         GpuFrame {
             id: self.stamp.id,
-            render_frame: self.render_frame,
+            render_frame: self.sequence,
             device_epoch,
             at: self.stamp.at,
+            context: self.context,
             scope: GpuScope::RenderGraphQueueElapsed,
             draw_commands: Reading::Unavailable(reason.clone()),
             render_graph: Reading::Unavailable(reason),
@@ -54,13 +71,21 @@ pub(super) struct FrameToken {
     pub generation: u64,
 }
 
-impl FrameToken {
+/// 查询身份保持 Eq，上下文独立随槽位存活，不参与代际匹配。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct GpuSource {
+    pub token: FrameToken,
+    pub context: FrameContext,
+}
+
+impl GpuSource {
     pub fn gpu(self, reason: Unavailable) -> GpuFrame {
         GpuFrame {
-            id: self.source,
-            render_frame: self.render_frame,
-            device_epoch: self.device_epoch,
-            at: self.at,
+            id: self.token.source,
+            render_frame: self.token.render_frame,
+            device_epoch: self.token.device_epoch,
+            at: self.token.at,
+            context: self.context,
             scope: GpuScope::RenderGraphQueueElapsed,
             draw_commands: Reading::Unavailable(reason.clone()),
             render_graph: Reading::Unavailable(reason),
@@ -79,7 +104,7 @@ struct BridgeState {
     closed: bool,
     cpu: VecDeque<CpuObservation>,
     gpu: VecDeque<GpuFrame>,
-    active: [Option<FrameToken>; SLOT_COUNT],
+    active: [Option<GpuSource>; SLOT_COUNT],
     status: Reading<()>,
     sampling: GpuSampling,
 }
@@ -119,10 +144,18 @@ impl BridgeState {
         self.sampling.pending = self.active.iter().filter(|token| token.is_some()).count();
     }
 
-    fn finish_gpu(&mut self, token: FrameToken, frame: GpuFrame) {
-        if self.active.get(token.slot).copied().flatten() != Some(token) {
+    fn finish_gpu(&mut self, token: FrameToken, mut frame: GpuFrame) {
+        let Some(source) = self
+            .active
+            .get(token.slot)
+            .copied()
+            .flatten()
+            .filter(|source| source.token == token)
+        else {
             return;
-        }
+        };
+        // 槽位持有录制开始时的权威上下文，结果到达时不引入另一帧的环境。
+        frame.context = source.context;
         self.active[token.slot] = None;
         self.update_pending();
         // measured 表示两个约定区间均成功，缺少任一边界的样本不混入成功计数。
@@ -145,8 +178,8 @@ impl BridgeState {
         }
         self.closed = true;
         for slot in 0..SLOT_COUNT {
-            if let Some(token) = self.active[slot] {
-                self.finish_gpu(token, token.gpu(Unavailable::PendingAtShutdown));
+            if let Some(source) = self.active[slot] {
+                self.finish_gpu(source.token, source.gpu(Unavailable::PendingAtShutdown));
             }
         }
     }
@@ -222,16 +255,17 @@ impl RenderBridge {
         state.enqueue_gpu(frame.gpu(epoch, reason));
     }
 
-    pub fn begin_gpu(&self, token: FrameToken) -> bool {
+    pub fn begin_gpu(&self, source: GpuSource) -> bool {
         let mut state = self.lock();
-        if state.closed || state.active[token.slot].is_some() {
+        let slot = source.token.slot;
+        if state.closed || state.active[slot].is_some() {
             return false;
         }
-        state.active[token.slot] = Some(token);
+        state.active[slot] = Some(source);
         state.update_pending();
         state.sampling.attempted = state.sampling.attempted.saturating_add(1);
         state.status = Reading::Unavailable(Unavailable::Pending);
-        state.enqueue_gpu(token.gpu(Unavailable::Pending));
+        state.enqueue_gpu(source.gpu(Unavailable::Pending));
         true
     }
 
@@ -291,7 +325,7 @@ pub(super) fn drain_main_world(
     let bridge = bridge.into_inner();
     bridge.drain(
         &mut telemetry,
-        control.is_some_and(|control| control.enabled),
+        control.is_some_and(|control| control.enabled()),
     );
 }
 
@@ -307,39 +341,113 @@ pub(super) fn drain_at_exit(
     }
     bridge.drain(
         &mut telemetry,
-        control.is_some_and(|control| control.enabled),
+        control.is_some_and(|control| control.enabled()),
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::developer_tools::model::{CpuFrame, FrameId};
+    use crate::developer_tools::model::{
+        ContextFact, CpuFrame, FrameId, GameCameraContext, UiState, WindowContext,
+    };
 
-    fn token(source: u64, generation: u64) -> FrameToken {
-        FrameToken {
-            source: FrameId(source),
-            at: Duration::from_millis(source),
-            render_frame: source,
-            device_epoch: 1,
-            slot: 0,
-            generation,
+    fn source(frame: u64, generation: u64) -> GpuSource {
+        RenderFrame {
+            stamp: FrameStamp {
+                id: FrameId(frame),
+                at: Duration::from_millis(frame),
+            },
+            context: FrameContext {
+                window: ContextFact::Value(WindowContext {
+                    physical_size: [1280, 720],
+                    scale_factor: 1.5,
+                    focused: true,
+                }),
+                game_camera: ContextFact::Value(GameCameraContext {
+                    is_active: true,
+                    viewport: None,
+                }),
+                ui: UiState::Open,
+            },
+            sequence: frame,
         }
+        .gpu_source(1, 0, generation)
     }
 
     #[test]
     fn completion_keeps_its_source_frame_and_rejects_old_generation() {
         let bridge = RenderBridge::default();
-        let first = token(2, 0);
+        let first = source(2, 0);
         assert!(bridge.begin_gpu(first));
-        bridge.finish_gpu(first, first.gpu(Unavailable::MapFailed));
-        let second = token(7, 1);
+        bridge.finish_gpu(first.token, first.gpu(Unavailable::MapFailed));
+        let mut second = source(7, 1);
+        second.context.ui = UiState::Closed;
         assert!(bridge.begin_gpu(second));
-        bridge.finish_gpu(first, first.gpu(Unavailable::MapFailed));
+        bridge.finish_gpu(first.token, first.gpu(Unavailable::MapFailed));
         let state = bridge.lock();
-        assert_eq!(state.active[0], Some(second));
+        assert_eq!(
+            state.active[0].map(|source| source.token),
+            Some(second.token)
+        );
         assert_eq!(state.sampling.pending, 1);
         assert_eq!(state.gpu.back().unwrap().id, FrameId(7));
+        assert_eq!(state.gpu.front().unwrap().context, first.context);
+        assert_eq!(state.gpu.back().unwrap().context, second.context);
+    }
+
+    #[test]
+    fn pending_completion_and_shutdown_retain_the_slot_source_context() {
+        let bridge = RenderBridge::default();
+        let first = source(3, 0);
+        assert!(bridge.begin_gpu(first));
+        assert_eq!(bridge.lock().gpu.back().unwrap().context, first.context);
+        let mut completed = first.gpu(Unavailable::MapFailed);
+        completed.context.ui = UiState::Closed;
+        bridge.finish_gpu(first.token, completed);
+        assert_eq!(bridge.lock().gpu.back().unwrap().context, first.context);
+        let mut second = source(4, 1);
+        second.context.ui = UiState::Unavailable;
+        assert!(bridge.begin_gpu(second));
+        bridge.lock().close();
+        let state = bridge.lock();
+        assert_eq!(state.gpu.back().unwrap().context, second.context);
+        assert!(matches!(
+            state.gpu.back().unwrap().render_graph,
+            Reading::Unavailable(Unavailable::PendingAtShutdown)
+        ));
+    }
+
+    #[test]
+    fn every_missing_gpu_record_carries_the_render_source_context() {
+        let bridge = RenderBridge::default();
+        let sample = source(9, 0);
+        let frame = RenderFrame {
+            stamp: FrameStamp {
+                id: sample.token.source,
+                at: sample.token.at,
+            },
+            context: sample.context,
+            sequence: sample.token.render_frame,
+        };
+        for reason in [
+            Unavailable::Disabled,
+            Unavailable::NoRenderDevice,
+            Unavailable::NotRendered,
+            Unavailable::PoolBusy,
+            Unavailable::MapFailed,
+            Unavailable::InvalidTimestampOrder,
+            Unavailable::DeviceRecreated,
+            Unavailable::Unsupported("test device".to_owned()),
+            Unavailable::Failed("test failure".to_owned()),
+        ] {
+            bridge.missing(frame, sample.token.device_epoch, reason, true);
+            let state = bridge.lock();
+            let gpu = state.gpu.back().unwrap();
+            assert_eq!(gpu.id, sample.token.source);
+            assert_eq!(gpu.at, sample.token.at);
+            assert_eq!(gpu.context, sample.context);
+        }
     }
 
     #[test]
@@ -370,15 +478,16 @@ mod tests {
     #[test]
     fn bridges_keep_fixed_capacity_and_close_pending_once() {
         let bridge = RenderBridge::default();
-        for source in 0..1_000 {
-            let token = token(source, 0);
+        for frame in 0..1_000 {
+            let sample = source(frame, 0);
             bridge.missing(
                 RenderFrame {
                     stamp: FrameStamp {
-                        id: token.source,
-                        at: token.at,
+                        id: sample.token.source,
+                        at: sample.token.at,
                     },
-                    render_frame: source,
+                    context: sample.context,
+                    sequence: frame,
                 },
                 1,
                 Unavailable::PoolBusy,
@@ -387,7 +496,8 @@ mod tests {
         }
         assert_eq!(bridge.lock().gpu.len(), FRAME_HISTORY);
         assert_eq!(bridge.lock().sampling.dropped, 400);
-        assert!(bridge.begin_gpu(token(1_001, 1)));
+        let pending = source(1_001, 1);
+        assert!(bridge.begin_gpu(pending));
         bridge.lock().close();
         bridge.lock().close();
         let state = bridge.lock();
@@ -397,7 +507,8 @@ mod tests {
             state.gpu.back().unwrap().render_graph,
             Reading::Unavailable(Unavailable::PendingAtShutdown)
         ));
+        assert_eq!(state.gpu.back().unwrap().context, pending.context);
         drop(state);
-        assert!(!bridge.begin_gpu(token(1_002, 2)));
+        assert!(!bridge.begin_gpu(source(1_002, 2)));
     }
 }

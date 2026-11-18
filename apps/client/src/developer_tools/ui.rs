@@ -15,11 +15,12 @@ use egui_dock::{DockArea, TabViewer};
 use egui_plot::{Line, Plot, Points};
 
 use super::{
-    clock::DiagnosticsControl,
+    clock::{DiagnosticsControl, FrameClock},
     model::{
         CpuMetric, FRAME_HISTORY, GpuSampling, GpuScope, MemoryBasis, MemoryLine, Reading,
         Telemetry, Unavailable,
     },
+    observation::UiObservation,
     state::{PointerOrigin, SavedGameCamera, ToolTab, UiActions, WorkspaceState},
 };
 use crate::{
@@ -41,6 +42,7 @@ pub(crate) fn install(app: &mut App, initially_open: bool) {
     app.init_resource::<DiagnosticsControl>()
         .init_resource::<Telemetry>()
         .init_resource::<UiInputRouting>()
+        .init_resource::<UiObservation>()
         .init_resource::<UiActions>()
         .insert_resource(WorkspaceState::new(initially_open))
         .insert_resource(EguiGlobalSettings {
@@ -118,8 +120,23 @@ struct WorkspaceParams<'w, 's> {
     control: ResMut<'w, DiagnosticsControl>,
 }
 
-fn update_workspace(mut params: WorkspaceParams<'_, '_>) {
+fn update_workspace(
+    mut params: WorkspaceParams<'_, '_>,
+    clock: Option<Res<'_, FrameClock>>,
+    mut observation: ResMut<'_, UiObservation>,
+) {
+    let stamp = clock.map(Res::into_inner).and_then(FrameClock::current);
+    let mut work = observation.begin(stamp);
+    if let Some(open) = update_workspace_inner(&mut params) {
+        work.set_open(open);
+    }
+}
+
+fn update_workspace_inner(params: &mut WorkspaceParams<'_, '_>) -> Option<bool> {
     params.routing.0 = None;
+    for mut camera in &mut params.ui_cameras {
+        camera.is_active = false;
+    }
     let Ok(window) = params.windows.single() else {
         workspace_unavailable(
             &mut params.state,
@@ -127,7 +144,7 @@ fn update_workspace(mut params: WorkspaceParams<'_, '_>) {
             "缺少唯一主窗口",
             params.game_cameras.single_mut().ok(),
         );
-        return;
+        return None;
     };
     let was_open = params.state.open;
     if window.focused {
@@ -141,9 +158,8 @@ fn update_workspace(mut params: WorkspaceParams<'_, '_>) {
             "缺少唯一 UI 相机",
             params.game_cameras.single_mut().ok(),
         );
-        return;
+        return None;
     };
-    ui_camera.is_active = false;
     let Ok((mut context, mut input, mut output)) = params.contexts.single_mut() else {
         workspace_unavailable(
             &mut params.state,
@@ -151,7 +167,7 @@ fn update_workspace(mut params: WorkspaceParams<'_, '_>) {
             "缺少唯一 UI 上下文",
             params.game_cameras.single_mut().ok(),
         );
-        return;
+        return None;
     };
     let ctx = context.get_mut();
     let ui_owned_escape = ui_captures_keyboard(ctx);
@@ -162,7 +178,7 @@ fn update_workspace(mut params: WorkspaceParams<'_, '_>) {
             "UI 缩放不是有效正数",
             params.game_cameras.single_mut().ok(),
         );
-        return;
+        return None;
     };
     *params.failure = None;
     **output = Some(render_workspace_frame(
@@ -190,7 +206,7 @@ fn update_workspace(mut params: WorkspaceParams<'_, '_>) {
             }
         });
         restore_game_output(&mut params.state, params.game_cameras.single_mut().ok());
-        return;
+        return Some(false);
     }
     let game_visible = project_game_viewport(
         &mut params.state,
@@ -208,6 +224,7 @@ fn update_workspace(mut params: WorkspaceParams<'_, '_>) {
         params.state.pointer_origin = PointerOrigin::None;
     }
     params.routing.0 = Some(ui_input_capture(&params.state, game_visible, ctx));
+    Some(true)
 }
 
 fn prepare_ui_input(
@@ -239,7 +256,6 @@ fn render_workspace_frame(
     let output = ctx.run_ui(input, |root| {
         // 布局可重跑，动作只在最终 pass 之后应用一次。
         state.game_rect = None;
-        state.game_hovered = false;
         state.game_press = None;
         if state.open {
             draw_workspace(root, state, telemetry, &mut frame_actions);
@@ -283,7 +299,6 @@ fn project_game_viewport(
 fn restore_game_output(state: &mut WorkspaceState, camera: Option<Mut<'_, Camera>>) {
     state.pointer_origin = PointerOrigin::None;
     state.game_rect = None;
-    state.game_hovered = false;
     state.game_press = None;
     if let Some(mut camera) = camera {
         restore_game_camera(state, &mut camera);
@@ -322,7 +337,7 @@ fn ui_input_capture(
 
 fn project_collection_control(control: &mut DiagnosticsControl, workspace_open: bool) {
     // 采集层只读取诊断控制，不依赖布局状态。命令行诊断不受 UI 关闭影响。
-    control.enabled = control.console || control.recording || workspace_open;
+    control.workspace_requested = workspace_open;
 }
 
 fn update_visibility(open: &mut bool, keys: &mut ButtonInput<KeyCode>) {
@@ -528,7 +543,6 @@ fn draw_workspace(
                 cpu_metric: &mut state.cpu_metric,
                 sample_table: &mut state.sample_table,
                 game_rect: &mut state.game_rect,
-                game_hovered: &mut state.game_hovered,
                 game_press: &mut state.game_press,
             };
             DockArea::new(&mut state.dock)
@@ -559,7 +573,6 @@ struct ToolViewer<'a> {
     cpu_metric: &'a mut CpuMetric,
     sample_table: &'a mut bool,
     game_rect: &'a mut Option<egui::Rect>,
-    game_hovered: &'a mut bool,
     game_press: &'a mut Option<egui::PointerButton>,
 }
 
@@ -607,7 +620,6 @@ impl TabViewer for ToolViewer<'_> {
                 });
             }
             *self.game_rect = Some(rect.intersect(ui.clip_rect()));
-            *self.game_hovered = response.hovered();
             return;
         }
         egui::ScrollArea::vertical()
@@ -802,26 +814,34 @@ fn gpu_performance_panel(ui: &mut egui::Ui, telemetry: &Telemetry) {
             .iter()
             .map(|frame| (frame.at, frame.render_graph.value().copied())),
     );
-    if !telemetry.gpu_passes.is_empty() {
-        ui.collapsing("Latest GPU passes", |ui| {
-            egui::Grid::new("gpu_pass_values")
-                .striped(true)
-                .show(ui, |ui| {
-                    ui.strong("Pass");
-                    ui.strong("Source frame");
-                    ui.strong("GPU duration");
-                    ui.end_row();
-                    for pass in &telemetry.gpu_passes {
-                        ui.label(&pass.name);
-                        ui.label(
-                            pass.frame
-                                .map_or_else(|| "Unassociated".to_owned(), |id| id.0.to_string()),
-                        );
-                        ui.monospace(format_duration(pass.elapsed));
+    match &telemetry.gpu_passes {
+        Reading::Value(passes) if !passes.is_empty() => {
+            ui.collapsing("Latest GPU passes", |ui| {
+                egui::Grid::new("gpu_pass_values")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.strong("Pass");
+                        ui.strong("Source frame");
+                        ui.strong("GPU duration");
                         ui.end_row();
-                    }
-                });
-        });
+                        for pass in passes {
+                            ui.label(&pass.name);
+                            ui.label(
+                                pass.frame.map_or_else(
+                                    || "Unassociated".to_owned(),
+                                    |id| id.0.to_string(),
+                                ),
+                            );
+                            ui.monospace(format_duration(pass.elapsed));
+                            ui.end_row();
+                        }
+                    });
+            });
+        }
+        Reading::Value(_) => {}
+        Reading::Unavailable(reason) => {
+            ui.weak(format!("Named GPU passes: {}", reason.description()));
+        }
     }
 }
 
@@ -1366,7 +1386,7 @@ mod tests {
             ..DiagnosticsControl::default()
         };
         project_collection_control(&mut control, false);
-        assert!(control.enabled);
+        assert!(control.enabled());
         assert!(!control.console);
     }
 
@@ -1390,7 +1410,7 @@ mod tests {
 
     #[test]
     fn pending_latest_attempt_does_not_hide_a_completed_gpu_measurement() {
-        use super::super::model::{FrameId, GpuFrame};
+        use super::super::model::{FrameContext, FrameId, GpuFrame};
         let mut telemetry = Telemetry::default();
         for (id, reading) in [
             (4, Reading::Value(Duration::from_millis(2))),
@@ -1401,6 +1421,7 @@ mod tests {
                 at: Duration::from_secs(id),
                 render_frame: id,
                 device_epoch: 1,
+                context: FrameContext::unobserved(),
                 scope: GpuScope::RenderGraphQueueElapsed,
                 draw_commands: reading.clone(),
                 render_graph: reading,
@@ -1435,7 +1456,7 @@ mod tests {
     }
 
     #[test]
-    fn dock_layout_exposes_a_hoverable_transparent_game_region() {
+    fn dock_layout_exposes_a_transparent_game_region() {
         let ctx = egui::Context::default();
         let mut state = WorkspaceState::new(true);
         let telemetry = Telemetry::default();
@@ -1449,7 +1470,6 @@ mod tests {
         assert!(rect.min.y > 0.0);
         let output =
             render_test_workspace(&ctx, &mut state, &telemetry, rect.center(), &mut actions);
-        assert!(state.game_hovered);
         let capture = ui_input_capture(&state, true, &ctx);
         assert!(capture.game_view_visible && !capture.look_allowed && !capture.keyboard_captured);
         assert!(!output.shapes.iter().any(|shape| {
@@ -1461,10 +1481,10 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_focus_and_popups_block_the_hovered_game_region() {
+    fn keyboard_focus_and_popups_block_a_captured_game_gesture() {
         let ctx = egui::Context::default();
         let mut state = WorkspaceState::new(true);
-        state.game_hovered = true;
+        state.pointer_origin = PointerOrigin::Game;
         let field_id = egui::Id::new("test_text_input");
         ctx.memory_mut(|memory| memory.request_focus(field_id));
         let capture = ui_input_capture(&state, true, &ctx);
@@ -1522,7 +1542,6 @@ mod tests {
     ) -> egui::FullOutput {
         ctx.run_ui(test_raw_input(pointer), |root| {
             state.game_rect = None;
-            state.game_hovered = false;
             state.game_press = None;
             draw_workspace(root, state, telemetry, actions);
         })
@@ -1531,30 +1550,30 @@ mod tests {
     #[test]
     fn closed_workspace_disables_expensive_sampling_without_console() {
         let mut control = DiagnosticsControl {
-            enabled: true,
+            workspace_requested: true,
             console: false,
             recording: false,
         };
         project_collection_control(&mut control, false);
-        assert!(!control.enabled);
+        assert!(!control.enabled());
     }
 
     #[test]
     fn open_workspace_enables_expensive_sampling() {
         let mut control = DiagnosticsControl::default();
         project_collection_control(&mut control, true);
-        assert!(control.enabled);
+        assert!(control.enabled());
     }
 
     #[test]
     fn console_sampling_stays_enabled_when_workspace_closes() {
         let mut control = DiagnosticsControl {
-            enabled: false,
+            workspace_requested: false,
             console: true,
             recording: false,
         };
         project_collection_control(&mut control, false);
-        assert!(control.enabled);
+        assert!(control.enabled());
         assert!(control.console);
     }
 
@@ -1566,12 +1585,12 @@ mod tests {
         keys.press(KeyCode::F3);
         update_visibility(&mut open, &mut keys);
         project_collection_control(&mut control, open);
-        assert!(control.enabled);
+        assert!(control.enabled());
         keys.clear();
         keys.press(KeyCode::Escape);
         route_escape(&mut open, true, false, &mut keys);
         project_collection_control(&mut control, open);
-        assert!(!control.enabled);
+        assert!(!control.enabled());
     }
 
     #[test]
@@ -1579,7 +1598,7 @@ mod tests {
         use crate::developer_tools::model::{CpuFrame, FrameId};
 
         let mut control = DiagnosticsControl {
-            enabled: true,
+            workspace_requested: true,
             console: false,
             recording: false,
         };
@@ -1596,7 +1615,7 @@ mod tests {
             },
         );
         project_collection_control(&mut control, state.open);
-        assert!(!control.enabled);
+        assert!(!control.enabled());
         assert_eq!(telemetry.cpu.back().unwrap().id, FrameId(3));
     }
 
@@ -1719,12 +1738,10 @@ mod tests {
     #[test]
     fn game_look_gesture_continues_across_tools_until_right_release() {
         let mut state = WorkspaceState::new(true);
-        state.game_hovered = true;
         let mut buttons = ButtonInput::default();
         buttons.press(MouseButton::Right);
         update_pointer_origin(&mut state, &buttons, true);
         buttons.clear();
-        state.game_hovered = false;
         state.game_press = None;
         update_pointer_origin(&mut state, &buttons, true);
         assert_eq!(state.pointer_origin, PointerOrigin::Game);
@@ -1738,12 +1755,10 @@ mod tests {
     fn left_game_press_cannot_authorize_a_right_gesture_started_in_tools() {
         let mut state = WorkspaceState::new(true);
         let mut buttons = ButtonInput::default();
-        state.game_hovered = true;
         buttons.press(MouseButton::Left);
         update_pointer_origin(&mut state, &buttons, true);
         assert_eq!(state.pointer_origin, PointerOrigin::None);
         buttons.clear();
-        state.game_hovered = false;
         state.game_press = None;
         buttons.press(MouseButton::Right);
         update_pointer_origin(&mut state, &buttons, false);
@@ -1772,7 +1787,6 @@ mod tests {
         buttons.press(MouseButton::Right);
         update_pointer_origin(&mut state, &buttons, false);
         buttons.clear();
-        state.game_hovered = true;
         update_pointer_origin(&mut state, &buttons, true);
         assert_eq!(state.pointer_origin, PointerOrigin::Tools);
     }
@@ -1815,13 +1829,14 @@ mod tests {
 
     #[test]
     fn gpu_draw_and_root_graph_keep_independent_availability() {
-        use crate::developer_tools::model::{FrameId, GpuFrame};
+        use crate::developer_tools::model::{FrameContext, FrameId, GpuFrame};
 
         let frame = GpuFrame {
             id: FrameId(7),
             render_frame: 5,
             device_epoch: 2,
             at: Duration::from_secs(1),
+            context: FrameContext::unobserved(),
             scope: GpuScope::RenderGraphQueueElapsed,
             draw_commands: Reading::Value(Duration::ZERO),
             render_graph: Reading::Unavailable(Unavailable::Pending),

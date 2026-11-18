@@ -1,4 +1,6 @@
-use std::{collections::BTreeMap, time::Duration};
+#[cfg(feature = "telemetry")]
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use bevy::{
     ecs::system::SystemParam,
@@ -8,12 +10,15 @@ use bevy::{
 use render::{DisplayMemoryBreakdown, NaturalScene, TerrainMaterial, TerrainResources};
 use replica::ClientSession;
 
+#[cfg(feature = "telemetry")]
+use super::model::GpuAllocationGroup;
 use super::{
     clock::{DiagnosticsControl, FrameClock},
     model::{
-        GpuAllocationGroup, GpuAllocatorMemory, MemoryBasis, MemoryLine, Observed, PayloadMemory,
-        Reading, Telemetry, Unavailable,
+        GpuAllocatorMemory, MemoryBasis, MemoryLine, Observed, PayloadMemory, Reading, Telemetry,
+        Unavailable,
     },
+    observation::FrameObservations,
 };
 use crate::runtime::ClientRuntime;
 
@@ -48,6 +53,7 @@ pub(super) fn collect_snapshots(
     clock: Res<'_, FrameClock>,
     sources: InventorySources<'_>,
     mut telemetry: ResMut<'_, Telemetry>,
+    mut observations: ResMut<'_, FrameObservations>,
     mut times: Local<'_, CollectionTimes>,
 ) {
     let control = control.into_inner();
@@ -65,7 +71,7 @@ pub(super) fn collect_snapshots(
     let scene = scene.map(Res::into_inner);
     let content = content.map(Res::into_inner);
     let device = device.map(Res::into_inner);
-    if !control.enabled {
+    if !control.enabled() {
         times.flow = None;
         times.memory = None;
         return;
@@ -104,6 +110,7 @@ pub(super) fn collect_snapshots(
     if !due(times.memory, at, Duration::from_secs(1)) {
         return;
     }
+    let started = Instant::now();
     times.memory = Some(at);
     telemetry.payload = match payload_snapshot(runtime, session, &assets) {
         Ok(value) => Reading::Value(Observed { at, value }),
@@ -128,6 +135,10 @@ pub(super) fn collect_snapshots(
         telemetry.gpu_allocator = allocator_snapshot(device, at);
     } else {
         telemetry.gpu_allocator = Reading::Unavailable(Unavailable::NoRenderDevice);
+    }
+    // 仅包住本次一秒库存工作。flow 观测、后台 OS 采样和其他诊断系统不在此段内。
+    if let Some(stamp) = clock.current() {
+        observations.record_inventory(stamp, started.elapsed());
     }
 }
 

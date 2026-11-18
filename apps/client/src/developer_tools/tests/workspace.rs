@@ -25,6 +25,9 @@ use bevy_egui::{
 };
 
 use super::super::{
+    clock::FrameClock,
+    model::{ContextFact, UiState},
+    observation::{FrameObservations, collect_source_frame},
     state::{ToolTab, WorkspaceState},
     ui,
 };
@@ -86,6 +89,12 @@ impl WorkspaceFixture {
             ..default()
         })
         .init_resource::<UiObservation>()
+        .init_resource::<FrameClock>()
+        .init_resource::<FrameObservations>()
+        .add_systems(First, |mut clock: ResMut<FrameClock>| {
+            clock.begin_frame();
+        })
+        .add_systems(Last, collect_source_frame)
         .add_systems(
             PreUpdate,
             inject_input
@@ -372,7 +381,49 @@ fn pixel(image: &Image, at: UVec2) -> &[u8] {
     &image.data.as_ref().unwrap()[index..index + 4]
 }
 
+fn assert_source_presentation(fixture: &WorkspaceFixture, expected_ui: UiState) {
+    let world = fixture.app.world();
+    let stamp = world.resource::<FrameClock>().current().unwrap();
+    let observation = world
+        .resource::<FrameObservations>()
+        .current(stamp)
+        .unwrap();
+    assert_eq!(observation.source.context.ui, expected_ui);
+    assert!(
+        observation.ui_work.is_some(),
+        "工作区正常与提前返回都必须记录实际工作"
+    );
+    let ContextFact::Value(window_context) = observation.source.context.window else {
+        panic!("测试主窗口没有被正式采集器观测");
+    };
+    let window = world.get::<Window>(fixture.window).unwrap();
+    assert_eq!(
+        window_context.physical_size,
+        [window.physical_width(), window.physical_height()]
+    );
+    assert_eq!(
+        window_context.scale_factor.to_bits(),
+        window.scale_factor().to_bits()
+    );
+    assert_eq!(window_context.focused, window.focused);
+    let ContextFact::Value(camera_context) = observation.source.context.game_camera else {
+        panic!("Game 相机没有被正式采集器观测");
+    };
+    let camera = world.get::<Camera>(fixture.game).unwrap();
+    assert_eq!(camera_context.is_active, camera.is_active);
+    assert_eq!(
+        camera_context
+            .viewport
+            .map(|viewport| (viewport.physical_position, viewport.physical_size)),
+        camera.viewport.as_ref().map(|viewport| (
+            viewport.physical_position.to_array(),
+            viewport.physical_size.to_array()
+        ))
+    );
+}
+
 fn assert_open_composition(fixture: &WorkspaceFixture, image: &Image) {
+    assert_source_presentation(fixture, UiState::Open);
     let camera = fixture.app.world().get::<Camera>(fixture.game).unwrap();
     let viewport = camera.viewport.as_ref().unwrap();
     let game_pixel = pixel(image, viewport.physical_position + UVec2::splat(12));
@@ -475,6 +526,7 @@ fn verify_unavailable_ui_restores_game_and_does_not_consume_exit(fixture: &mut W
         .unwrap();
     fixture.app.world_mut().despawn(ui);
     fixture.step();
+    assert_source_presentation(fixture, UiState::Unavailable);
     assert!(
         fixture
             .app
@@ -628,6 +680,7 @@ fn offscreen_workspace_input_resize_and_composition() {
             .is_none()
     );
     let image = fixture.capture(&evidence.join("closed.png"));
+    assert_source_presentation(&fixture, UiState::Closed);
     assert!(
         pixel(&image, UVec2::new(image.width() - 12, 8))[2] > 100,
         "关闭 UI 后应恢复整张 Game 输出"

@@ -4,7 +4,8 @@ use bevy::prelude::{Resource, SystemSet};
 
 use super::model::FrameId;
 
-#[derive(Debug, Clone, Copy)]
+/// 仅承载源帧身份与单调时间，上下文单独保存在观测记录中。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FrameStamp {
     pub id: FrameId,
     pub at: Duration,
@@ -48,6 +49,7 @@ impl FrameClock {
         self.current
     }
 
+    #[cfg(feature = "telemetry")]
     pub(crate) const fn origin(&self) -> Instant {
         self.origin
     }
@@ -60,9 +62,16 @@ impl FrameClock {
 /// 常量开销的主帧计时可以保留，设备查询和操作系统 I/O 由此开关控制。
 #[derive(Debug, Default, Resource)]
 pub(crate) struct DiagnosticsControl {
-    pub enabled: bool,
     pub console: bool,
     pub recording: bool,
+    pub workspace_requested: bool,
+}
+
+impl DiagnosticsControl {
+    /// 采集开关只从实际消费者推导，不另存一份需要同步的 enabled 状态。
+    pub(crate) const fn enabled(&self) -> bool {
+        self.console || self.recording || self.workspace_requested
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]

@@ -97,7 +97,9 @@ fn real_windows_process_memory_round_trip_without_a_render_device() {
     let mut app = test_app();
     let mut shutdown = install(&mut app).unwrap();
     assert!(!app.world().contains_resource::<RenderDevice>());
-    app.world_mut().resource_mut::<DiagnosticsControl>().enabled = true;
+    app.world_mut()
+        .resource_mut::<DiagnosticsControl>()
+        .recording = true;
     let started = Instant::now();
     let process = loop {
         app.update();
@@ -122,8 +124,10 @@ fn real_windows_process_memory_round_trip_without_a_render_device() {
     let uses_session_clock = process
         .as_ref()
         .is_ok_and(|observed| observed.at <= app.world().resource::<FrameClock>().elapsed());
-    // 复用 UI 的同一开关，关闭仅暂停采集，World 和外部句柄仍保持原应用身份。
-    app.world_mut().resource_mut::<DiagnosticsControl>().enabled = false;
+    // 撤销记录请求只暂停采集，World 和外部句柄仍保持原应用身份。
+    app.world_mut()
+        .resource_mut::<DiagnosticsControl>()
+        .recording = false;
     app.update();
     let paused = matches!(
         app.world().resource::<Telemetry>().process,

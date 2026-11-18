@@ -25,7 +25,7 @@ use bevy::{
 
 use super::super::model::{GpuFrame, Reading, Unavailable};
 use super::{
-    bridge::{FrameToken, RenderBridge, SLOT_COUNT},
+    bridge::{GpuSource, RenderBridge, SLOT_COUNT},
     cpu::RenderTimingState,
 };
 
@@ -45,7 +45,7 @@ pub(super) struct DrawTimestampEnd;
 
 #[derive(Clone, Copy)]
 struct Sample {
-    token: FrameToken,
+    source: GpuSource,
     draw_recorded: bool,
     pending_intact: bool,
 }
@@ -113,13 +113,13 @@ impl QueryPool {
             match state {
                 SlotState::Recording(sample) => {
                     self.bridge
-                        .finish_gpu(sample.token, sample.token.gpu(reason.clone()));
+                        .finish_gpu(sample.source.token, sample.source.gpu(reason.clone()));
                 }
                 SlotState::MapPending(sample) => {
                     // unmap 会取消仍在途的 map，不把其缓冲重新分给另一个帧。
                     slot.readback.unmap();
                     self.bridge
-                        .finish_gpu(sample.token, sample.token.gpu(reason.clone()));
+                        .finish_gpu(sample.source.token, sample.source.gpu(reason.clone()));
                 }
                 SlotState::Free => {}
             }
@@ -273,20 +273,13 @@ fn begin_graph(
         return;
     };
     let slot = &mut pool.slots[index];
-    let token = FrameToken {
-        source: frame.stamp.id,
-        at: frame.stamp.at,
-        render_frame: frame.render_frame,
-        device_epoch: epoch,
-        slot: index,
-        generation,
-    };
-    if !bridge.begin_gpu(token) {
+    let source = frame.gpu_source(epoch, index, generation);
+    if !bridge.begin_gpu(source) {
         return;
     }
     slot.next_generation = generation.checked_add(1);
     slot.state = SlotState::Recording(Sample {
-        token,
+        source,
         draw_recorded: false,
         pending_intact: true,
     });
@@ -346,8 +339,10 @@ fn end_graph_and_submit(
     };
     let (Some(device), Some(queue), Some(pending)) = (device, queue, pending.as_mut()) else {
         slot.state = SlotState::Free;
-        pool.bridge
-            .finish_gpu(sample.token, sample.token.gpu(Unavailable::NoRenderDevice));
+        pool.bridge.finish_gpu(
+            sample.source.token,
+            sample.source.gpu(Unavailable::NoRenderDevice),
+        );
         return;
     };
     let mut resolve = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -411,15 +406,18 @@ fn poll_completed(mut pool: Option<ResMut<QueryPool>>, device: Option<Res<Render
             MAP_READY => {
                 let frame = match read_ticks(&slot.readback) {
                     Ok(ticks) => measured_frame(sample, ticks, period_ns),
-                    Err(reason) => sample.token.gpu(reason),
+                    Err(reason) => sample.source.gpu(reason),
                 };
                 // 所有 BufferView 已在 read_ticks 返回时释放。
                 slot.readback.unmap();
-                bridge.finish_gpu(sample.token, frame);
+                bridge.finish_gpu(sample.source.token, frame);
             }
             _ => {
                 slot.readback.unmap();
-                bridge.finish_gpu(sample.token, sample.token.gpu(Unavailable::MapFailed));
+                bridge.finish_gpu(
+                    sample.source.token,
+                    sample.source.gpu(Unavailable::MapFailed),
+                );
             }
         }
         slot.state = SlotState::Free;
@@ -446,7 +444,7 @@ fn read_ticks(buffer: &wgpu::Buffer) -> Result<[u64; 3], Unavailable> {
 }
 
 fn measured_frame(sample: Sample, ticks: [u64; 3], period_ns: f64) -> GpuFrame {
-    let mut frame = sample.token.gpu(Unavailable::Pending);
+    let mut frame = sample.source.gpu(Unavailable::Pending);
     if !sample.pending_intact {
         let reason = Unavailable::Failed(
             "Pending was flushed before the draw boundary; scope cannot be verified".to_owned(),
@@ -456,7 +454,7 @@ fn measured_frame(sample: Sample, ticks: [u64; 3], period_ns: f64) -> GpuFrame {
         return frame;
     }
     if sample.draw_recorded && !(ticks[0] <= ticks[1] && ticks[1] <= ticks[2]) {
-        return sample.token.gpu(Unavailable::InvalidTimestampOrder);
+        return sample.source.gpu(Unavailable::InvalidTimestampOrder);
     }
     frame.draw_commands = if sample.draw_recorded {
         elapsed(ticks[0], ticks[1], period_ns).map_or_else(Reading::Unavailable, Reading::Value)
@@ -510,7 +508,11 @@ pub(super) fn finish_without_graph(world: &World) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::developer_tools::model::FrameId;
+    use crate::developer_tools::{
+        clock::FrameStamp,
+        model::{ContextFact, FrameContext, FrameId, UiState, WindowContext},
+        render_timing::bridge::RenderFrame,
+    };
 
     #[test]
     fn encoder_queries_require_enabled_device_features_and_valid_period() {
@@ -541,22 +543,32 @@ mod tests {
 
     #[test]
     fn scopes_decode_independently_without_filling_a_missing_draw_boundary() {
-        let token = FrameToken {
-            source: FrameId(12),
-            at: Duration::from_secs(2),
-            render_frame: 10,
-            device_epoch: 3,
-            slot: 1,
-            generation: 7,
-        };
+        let source = RenderFrame {
+            stamp: FrameStamp {
+                id: FrameId(12),
+                at: Duration::from_secs(2),
+            },
+            context: FrameContext {
+                window: ContextFact::Value(WindowContext {
+                    physical_size: [800, 600],
+                    scale_factor: 2.0,
+                    focused: false,
+                }),
+                ui: UiState::Closed,
+                ..FrameContext::unobserved()
+            },
+            sequence: 10,
+        }
+        .gpu_source(3, 1, 7);
         let sample = Sample {
-            token,
+            source,
             draw_recorded: true,
             pending_intact: true,
         };
         let frame = measured_frame(sample, [100, 150, 250], 2.0);
         assert_eq!(frame.id, FrameId(12));
         assert_eq!(frame.device_epoch, 3);
+        assert_eq!(frame.context, source.context);
         assert_eq!(
             frame.draw_commands.value(),
             Some(&Duration::from_nanos(100))
