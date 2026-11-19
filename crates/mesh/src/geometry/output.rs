@@ -1,10 +1,10 @@
+//! 自然曲面的不可变输出、来源绑定与可达载荷计费。
+
 use std::sync::Arc;
 
 use space::ChunkKey;
 use voxel::MemoryUsage;
 use world_state::SourceManifest;
-
-use crate::MeshError;
 
 /// 实际执行的自然曲面提取方法，不以输入版本代替构建方式身份。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -24,6 +24,7 @@ pub struct NaturalVertex {
     pub(crate) normal: Option<[f64; 3]>,
     pub(crate) cell: [i32; 3],
 }
+
 impl NaturalVertex {
     pub(crate) fn from_cell(cell: [i32; 3], fraction: [f64; 3], normal: Option<[f64; 3]>) -> Self {
         Self {
@@ -49,6 +50,7 @@ impl NaturalVertex {
             cell,
         }
     }
+
     /// 相对归属 Chunk 原点的位置，可因边带复算而超出该 Chunk 的格盒。
     #[must_use]
     pub const fn position(&self) -> [f64; 3] {
@@ -80,6 +82,7 @@ pub struct LocalBounds {
     min: [f64; 3],
     max: [f64; 3],
 }
+
 impl LocalBounds {
     pub(crate) fn from_positions(positions: impl IntoIterator<Item = [f64; 3]>) -> Option<Self> {
         let mut positions = positions.into_iter();
@@ -99,6 +102,7 @@ impl LocalBounds {
     pub const fn min(self) -> [f64; 3] {
         self.min
     }
+
     /// 每轴最大位置。
     #[must_use]
     pub const fn max(self) -> [f64; 3] {
@@ -114,22 +118,26 @@ pub struct SurfaceGeometry {
     indices: Box<[u32]>,
     bounds: Option<LocalBounds>,
 }
+
 impl SurfaceGeometry {
     /// 顶点所使用的 Chunk 本地参考原点。
     #[must_use]
     pub const fn key(&self) -> ChunkKey {
         self.key
     }
+
     /// 本地顶点，索引缓冲只引用这里的合法元素。
     #[must_use]
     pub fn vertices(&self) -> &[NaturalVertex] {
         &self.vertices
     }
+
     /// 每三个索引构成一个从自然内部朝外部看为逆时针的三角形。
     #[must_use]
     pub fn indices(&self) -> &[u32] {
         &self.indices
     }
+
     /// 没有非零面积三角形时为 None，不以零大小包围盒冒充几何。
     #[must_use]
     pub const fn bounds(&self) -> Option<LocalBounds> {
@@ -155,6 +163,7 @@ pub struct NaturalMeshMemoryBreakdown {
     /// 形状结构和两个 Arc 的计数器，不含上述数组与来源清单。
     pub structure_bytes: usize,
 }
+
 impl NaturalMeshMemoryBreakdown {
     /// 按原口径恢复句柄与堆载荷计费，单位为字节。
     #[must_use]
@@ -179,17 +188,40 @@ pub struct NaturalMesh {
     geometry: Arc<SurfaceGeometry>,
     sources: Arc<SourceManifest>,
 }
+
 impl NaturalMesh {
+    pub(super) fn from_parts(
+        key: ChunkKey,
+        method: NaturalMethod,
+        vertices: Vec<NaturalVertex>,
+        indices: Vec<u32>,
+        sources: SourceManifest,
+    ) -> Self {
+        let bounds = LocalBounds::from_positions(vertices.iter().map(NaturalVertex::position));
+        Self {
+            method,
+            geometry: Arc::new(SurfaceGeometry {
+                key,
+                vertices: vertices.into_boxed_slice(),
+                indices: indices.into_boxed_slice(),
+                bounds,
+            }),
+            sources: Arc::new(sources),
+        }
+    }
+
     /// 产生本结果的提取方式。
     #[must_use]
     pub const fn method(&self) -> NaturalMethod {
         self.method
     }
+
     /// Chunk 本地形状及其归属身份，换锚点不改变这份载荷。
     #[must_use]
     pub const fn geometry(&self) -> &Arc<SurfaceGeometry> {
         &self.geometry
     }
+
     /// 构建时绑定的区域列与不可变内容解释上下文。
     #[must_use]
     pub fn sources(&self) -> &SourceManifest {
@@ -234,228 +266,5 @@ impl NaturalMesh {
     #[must_use]
     pub fn memory_usage(&self) -> MemoryUsage {
         self.memory_breakdown().memory_usage()
-    }
-}
-
-/// 自然提取和接触裁剪共用非退化判据，不通过面积平方把可表示的薄片下溢成零。
-pub(crate) fn has_triangle_area([a, b, c]: [[f64; 3]; 3]) -> bool {
-    let ab: [f64; 3] = std::array::from_fn(|axis| b[axis] - a[axis]);
-    let ac: [f64; 3] = std::array::from_fn(|axis| c[axis] - a[axis]);
-    let area = [
-        ab[1] * ac[2] - ab[2] * ac[1],
-        ab[2] * ac[0] - ab[0] * ac[2],
-        ab[0] * ac[1] - ab[1] * ac[0],
-    ];
-    if area.into_iter().any(|value| value != 0.0) {
-        return true;
-    }
-    // cross 为零可能是精确共线，也可能是乘积下溢或相减抵消。有限 f64 的两个
-    // 53 位尾数相乘可由 i128 精确保存，指数分开后不需要 epsilon 或缩放舍入。
-    (0..3).any(|axis| {
-        let axis_u = (axis + 1) % 3;
-        let axis_v = (axis + 2) % 3;
-        exact_product(ab[axis_u], ac[axis_v]) != exact_product(ab[axis_v], ac[axis_u])
-    })
-}
-
-fn exact_product(a: f64, b: f64) -> (i128, i32) {
-    fn parts(value: f64) -> (i128, i32) {
-        debug_assert!(value.is_finite());
-        let bits = value.to_bits();
-        let exponent = ((bits >> 52) & 0x7ff) as i32;
-        let mut mantissa = bits & ((1_u64 << 52) - 1);
-        let exponent = if exponent == 0 {
-            -1074
-        } else {
-            mantissa |= 1_u64 << 52;
-            exponent - 1075
-        };
-        let sign = if bits >> 63 == 0 { 1 } else { -1 };
-        (sign * i128::from(mantissa), exponent)
-    }
-    let (a, exponent_a) = parts(a);
-    let (b, exponent_b) = parts(b);
-    let product = a * b;
-    if product == 0 {
-        return (0, 0);
-    }
-    let shift = product.trailing_zeros().cast_signed();
-    (product >> shift, exponent_a + exponent_b + shift)
-}
-
-#[derive(Default)]
-pub(crate) struct MeshBuilder {
-    vertices: Vec<NaturalVertex>,
-    indices: Vec<u32>,
-}
-impl MeshBuilder {
-    /// 接触裁剪先合并核算工作集，再精确预留，后续 push 不触发几何倍增分配。
-    pub(crate) fn reserve_exact(&mut self, vertices: usize, indices: usize) {
-        self.vertices.reserve_exact(vertices);
-        self.indices.reserve_exact(indices);
-    }
-
-    pub(crate) fn heap_bytes(&self) -> usize {
-        self.vertices.capacity() * size_of::<NaturalVertex>()
-            + self.indices.capacity() * size_of::<u32>()
-    }
-
-    pub(crate) fn additional_bytes(&self, vertices: usize, indices: usize) -> usize {
-        (self.vertices.len() + vertices).saturating_sub(self.vertices.capacity())
-            * size_of::<NaturalVertex>()
-            + (self.indices.len() + indices).saturating_sub(self.indices.capacity())
-                * size_of::<u32>()
-    }
-
-    pub(crate) fn vertex(&mut self, vertex: NaturalVertex) -> Result<u32, MeshError> {
-        let id = u32::try_from(self.vertices.len()).map_err(|_| MeshError::VertexLimit)?;
-        self.vertices.push(vertex);
-        Ok(id)
-    }
-
-    pub(crate) fn quad(&mut self, [a, b, c, d]: [u32; 4]) -> Result<(), MeshError> {
-        self.triangle([a, b, c])?;
-        self.triangle([a, c, d])
-    }
-
-    pub(crate) fn triangle(&mut self, indices: [u32; 3]) -> Result<(), MeshError> {
-        let positions = indices.map(|index| {
-            usize::try_from(index)
-                .map(|index| self.vertices[index].position())
-                .map_err(|_| MeshError::VertexLimit)
-        });
-        let [a, b, c] = positions;
-        if has_triangle_area([a?, b?, c?]) {
-            self.indices.extend_from_slice(&indices);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn finish(
-        mut self,
-        key: ChunkKey,
-        method: NaturalMethod,
-        sources: SourceManifest,
-    ) -> NaturalMesh {
-        if self.indices.is_empty() {
-            self.vertices.clear();
-        }
-        let bounds = LocalBounds::from_positions(self.vertices.iter().map(NaturalVertex::position));
-        NaturalMesh {
-            method,
-            geometry: Arc::new(SurfaceGeometry {
-                key,
-                vertices: self.vertices.into_boxed_slice(),
-                indices: self.indices.into_boxed_slice(),
-                bounds,
-            }),
-            sources: Arc::new(sources),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use space::{ChunkKey, SpaceId};
-    use voxel::MemoryUsage;
-    use world_state::{RunEpoch, SourceManifest, WorldId, WorldRun};
-
-    use super::{
-        MeshBuilder, NaturalMesh, NaturalMeshMemoryBreakdown, NaturalMethod, NaturalVertex,
-        SurfaceGeometry, has_triangle_area,
-    };
-
-    fn sources() -> SourceManifest {
-        SourceManifest::new(
-            WorldRun {
-                world: WorldId::new(uuid::Uuid::from_u128(1)),
-                epoch: RunEpoch::FIRST,
-            },
-            Arc::new(content::compile(&[]).unwrap()),
-        )
-    }
-
-    #[test]
-    fn empty_mesh_breakdown_retains_fixed_payload() {
-        let sources = sources();
-        let expected_sources = sources.memory_usage().total_bytes();
-        let expected_fixed = NaturalMesh::fixed_bytes(&sources);
-        let mesh = MeshBuilder::default().finish(
-            ChunkKey::new(SpaceId(1), [0; 3]).unwrap(),
-            NaturalMethod::SurfaceNets,
-            sources,
-        );
-        let breakdown = mesh.memory_breakdown();
-        assert_eq!(
-            breakdown,
-            NaturalMeshMemoryBreakdown {
-                inline_bytes: size_of::<NaturalMesh>(),
-                vertices_bytes: 0,
-                indices_bytes: 0,
-                sources_bytes: expected_sources,
-                structure_bytes: size_of::<SurfaceGeometry>() + 4 * size_of::<usize>(),
-            }
-        );
-        assert_eq!(breakdown.memory_usage().total_bytes(), expected_fixed);
-        assert_eq!(breakdown.memory_usage(), mesh.memory_usage());
-    }
-
-    #[test]
-    fn mesh_breakdown_separates_vertices_and_indices() {
-        let mut builder = MeshBuilder::default();
-        for fraction in [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
-            builder
-                .vertex(NaturalVertex::from_cell(
-                    [0; 3],
-                    fraction,
-                    Some([0.0, 0.0, 1.0]),
-                ))
-                .unwrap();
-        }
-        builder.triangle([0, 1, 2]).unwrap();
-        let mesh = builder.finish(
-            ChunkKey::new(SpaceId(1), [0; 3]).unwrap(),
-            NaturalMethod::MarchingCubes,
-            sources(),
-        );
-        let breakdown = mesh.memory_breakdown();
-        assert_eq!(breakdown.vertices_bytes, 3 * size_of::<NaturalVertex>());
-        assert_eq!(breakdown.indices_bytes, 3 * size_of::<u32>());
-        assert_eq!(
-            breakdown.memory_usage(),
-            MemoryUsage {
-                inline_bytes: size_of::<NaturalMesh>(),
-                heap_bytes: size_of::<SurfaceGeometry>()
-                    + 4 * size_of::<usize>()
-                    + size_of_val(mesh.geometry().vertices())
-                    + size_of_val(mesh.geometry().indices())
-                    + mesh.sources().memory_usage().total_bytes(),
-            }
-        );
-        let clone = mesh.clone();
-        assert!(Arc::ptr_eq(mesh.geometry(), clone.geometry()));
-        assert_eq!(clone.memory_breakdown(), breakdown);
-    }
-
-    #[test]
-    fn 极薄和双轴极小三角形不会因面积平方或乘积下溢消失() {
-        let tiny = f64::MIN_POSITIVE;
-        assert!(has_triangle_area([
-            [0.0; 3],
-            [tiny, 0.0, 0.0],
-            [0.0, 1.0, 0.0]
-        ]));
-        assert!(has_triangle_area([
-            [0.0; 3],
-            [tiny, 0.0, 0.0],
-            [0.0, tiny, 0.0]
-        ]));
-        assert!(!has_triangle_area([
-            [0.0; 3],
-            [tiny, tiny, 0.0],
-            [2.0 * tiny, 2.0 * tiny, 0.0]
-        ]));
     }
 }

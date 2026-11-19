@@ -13,13 +13,15 @@ use std::{
 
 use content::{
     BlockState, Coexistence, CompiledContent, ContentChunk, DefinitionBody, DefinitionChange,
-    Manifest, PackSource, QuarterTurn, ShapeBox, StableName, SurfaceParameters, TexturePeriod,
-    TextureSource, compile,
+    Manifest, PackSource, QuarterTurn, SOURCE_FORMAT_VERSION, ShapeBox, StableName,
+    SurfaceParameters, TexturePeriod, TextureSource, compile,
 };
+
 use mesh::{
     BlockNeighborhood, ChunkNeighborhood, ContactScratch, MarchingScratch, MeshError, NaturalMesh,
     NaturalMethod, NaturalVertex, SurfaceScratch, contact_surface, marching_cubes, surface_nets,
 };
+
 use space::{ChunkKey, SpaceId, WorldPos};
 use voxel::{BlockId, ChunkData, Lookup, NaturalSample, VoxelSample};
 use world_state::{
@@ -27,45 +29,19 @@ use world_state::{
     WorldId, WorldRun,
 };
 
-const METHODS: [NaturalMethod; 2] = [NaturalMethod::SurfaceNets, NaturalMethod::MarchingCubes];
-const TURNS: [QuarterTurn; 4] = [
-    QuarterTurn::R0,
-    QuarterTurn::R90,
-    QuarterTurn::R180,
-    QuarterTurn::R270,
-];
-type Triangle = [[f64; 3]; 3];
-type TriangleBits = [[u64; 3]; 3];
+use super::fixtures::{Placed, TURNS, part, root};
 
-#[derive(Clone, Copy)]
-struct Placed {
-    cell: [i32; 3],
-    kind: &'static str,
-    turn: QuarterTurn,
-}
-impl Placed {
-    fn new(cell: [i32; 3], kind: &'static str) -> Self {
-        Self {
-            cell,
-            kind,
-            turn: QuarterTurn::R0,
-        }
-    }
-}
+const METHODS: [NaturalMethod; 2] = [NaturalMethod::SurfaceNets, NaturalMethod::MarchingCubes];
+
+type Triangle = [[f64; 3]; 3];
+
+type TriangleBits = [[u64; 3]; 3];
 
 fn run() -> WorldRun {
     WorldRun {
         world: WorldId::new(uuid::Uuid::from_u128(61)),
         epoch: RunEpoch::FIRST,
     }
-}
-
-fn root() -> ChunkKey {
-    ChunkKey::new(SpaceId(1), [0; 3]).unwrap()
-}
-
-fn part(min: [f64; 3], max: [f64; 3]) -> ShapeBox {
-    ShapeBox { min, max }
 }
 
 fn content() -> Arc<CompiledContent> {
@@ -157,7 +133,7 @@ fn content() -> Arc<CompiledContent> {
     Arc::new(
         compile(&[PackSource {
             manifest: Manifest {
-                format_version: 4,
+                format_version: SOURCE_FORMAT_VERSION,
                 id: "test".into(),
                 dependencies: vec![],
             },
@@ -182,6 +158,7 @@ struct Scene {
     snapshots: HashMap<ChunkKey, ChunkSnapshot>,
     placed: Vec<Placed>,
 }
+
 impl Scene {
     fn new(root: ChunkKey, weights: [i64; 3], offset: i64, placed: Vec<Placed>) -> Self {
         let content = content();
@@ -312,9 +289,11 @@ fn triangles(mesh: &NaturalMesh) -> Vec<Triangle> {
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|axis| a[axis] - b[axis])
 }
+
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a.into_iter().zip(b).map(|(a, b)| a * b).sum()
 }
+
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
@@ -322,6 +301,7 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
         a[0] * b[1] - a[1] * b[0],
     ]
 }
+
 fn area(triangle: Triangle) -> f64 {
     dot(
         cross(sub(triangle[1], triangle[0]), sub(triangle[2], triangle[0])),
@@ -330,6 +310,7 @@ fn area(triangle: Triangle) -> f64 {
     .sqrt()
         * 0.5
 }
+
 fn inside(point: [f64; 3], solid: &ShapeBox) -> bool {
     (0..3).all(|axis| (solid.min[axis]..=solid.max[axis]).contains(&point[axis]))
 }
@@ -520,8 +501,9 @@ fn horizontal_removed_area(boxes: &[ShapeBox], height: f64) -> f64 {
     total
 }
 
+// 平面墙脚半阶薄墙与多盒并集都只移除实际覆盖。
 #[test]
-fn 平面墙脚半阶薄墙与多盒并集都只移除实际覆盖() {
+fn flat_contacts_remove_only_actual_box_union_coverage() {
     for kind in ["solid", "half", "step", "wall", "overlap"] {
         let scene = Scene::new(root(), [0, 8, 0], 248, vec![Placed::new([15; 3], kind)]);
         let natural = scene.natural(root());
@@ -548,8 +530,9 @@ fn 平面墙脚半阶薄墙与多盒并集都只移除实际覆盖() {
     }
 }
 
+// 斜面内外角不改原坡面且不生成封口。
 #[test]
-fn 斜面内外角不改原坡面且不生成封口() {
+fn sloped_inner_and_outer_corners_preserve_the_original_surface_without_caps() {
     for placed in [
         vec![Placed::new([15; 3], "solid")],
         vec![
@@ -590,8 +573,9 @@ fn 斜面内外角不改原坡面且不生成封口() {
     }
 }
 
+// 窗框开口与四种旋转始终保留自然面。
 #[test]
-fn 窗框开口与四种旋转始终保留自然面() {
+fn window_openings_preserve_natural_surfaces_in_every_rotation() {
     for turn in TURNS {
         let scene = Scene::new(
             root(),
@@ -629,8 +613,9 @@ fn 窗框开口与四种旋转始终保留自然面() {
     }
 }
 
+// 非二进制盒交线保留真实position而不从fraction回算。
 #[test]
-fn 非二进制盒交线保留真实position而不从fraction回算() {
+fn non_binary_box_intersections_preserve_positions_without_reconstructing_from_fractions() {
     let scene = Scene::new(
         root(),
         [0, 8, 0],
@@ -663,8 +648,9 @@ fn 非二进制盒交线保留真实position而不从fraction回算() {
     assert_eq!(size_of::<NaturalVertex>(), 96);
 }
 
+// 无实体与仅盒包围范围相交时复用原geometry同时绑定方块来源。
 #[test]
-fn 无实体与仅盒包围范围相交时复用原geometry同时绑定方块来源() {
+fn absent_or_disjoint_solids_reuse_geometry_and_bind_block_sources() {
     for placed in [vec![], vec![Placed::new([15, 0, 15], "wall")]] {
         let scene = Scene::new(root(), [0, 8, 0], 248, placed);
         let natural = scene.natural(root());
@@ -721,8 +707,9 @@ fn 无实体与仅盒包围范围相交时复用原geometry同时绑定方块来
     }
 }
 
+// 候选盒只交三角包围盒但不交实际面时仍共享几何。
 #[test]
-fn 候选盒只交三角包围盒但不交实际面时仍共享几何() {
+fn boxes_overlapping_only_triangle_bounds_reuse_geometry() {
     let scene = Scene::new(root(), [8, 8, 8], 760, vec![Placed::new([15; 3], "wall")]);
     let natural = scene.natural(root());
     let blocks = scene.blocks(root());
@@ -761,8 +748,9 @@ fn 候选盒只交三角包围盒但不交实际面时仍共享几何() {
     }
 }
 
+// 空自然输出仍受完整来源载荷预算限制。
 #[test]
-fn 空自然输出仍受完整来源载荷预算限制() {
+fn empty_natural_output_still_obeys_full_source_payload_budget() {
     let scene = Scene::new(root(), [0; 3], 0, vec![Placed::new([15; 3], "window")]);
     let natural = scene.natural(root());
     let blocks = scene.blocks(root());
@@ -790,8 +778,9 @@ fn 空自然输出仍受完整来源载荷预算限制() {
     }
 }
 
+// 输入冻结且合并来源识别两列变化而忽略液体列。
 #[test]
-fn 输入冻结且合并来源识别两列变化而忽略液体列() {
+fn frozen_input_and_combined_sources_detect_natural_and_block_changes_but_ignore_liquids() {
     let mut scene = Scene::new(root(), [0, 8, 0], 248, vec![Placed::new([15; 3], "window")]);
     let natural = scene.natural(root());
     let blocks = scene.blocks(root());
@@ -883,7 +872,9 @@ fn translating_the_root_to_negative_or_distant_coordinates_preserves_local_geome
 }
 
 type PointKey = ([i128; 3], [u64; 3]);
+
 type EdgeKey = [PointKey; 2];
+
 fn edges(
     mesh: &NaturalMesh,
     anchor: ChunkKey,
@@ -922,8 +913,9 @@ fn edges(
     result
 }
 
+// 相邻块共享原始边的裁剪交点在负远坐标保持一致。
 #[test]
-fn 相邻块共享原始边的裁剪交点在负远坐标保持一致() {
+fn shared_edge_clipping_intersections_match_at_negative_distant_coordinates() {
     let key = ChunkKey::new(SpaceId(1), [-(1_i64 << 48), -93, 1_i64 << 47]).unwrap();
     let neighbor = key.checked_offset([1, 0, 0]).unwrap();
     let scene = Scene::new(
@@ -1019,8 +1011,9 @@ fn 相邻块共享原始边的裁剪交点在负远坐标保持一致() {
     }
 }
 
+// 复用历史工作容量不应把全新缓冲可完成的未裁输入判为超限。
 #[test]
-fn 复用历史工作容量不应把全新缓冲可完成的未裁输入判为超限() {
+fn retained_scratch_capacity_does_not_reject_unclipped_input_that_fresh_scratch_accepts() {
     let clipped_scene = Scene::new(root(), [0, 8, 0], 248, vec![Placed::new([15; 3], "window")]);
     let plain_scene = Scene::new(root(), [0, 8, 0], 248, vec![]);
     for method in METHODS {
@@ -1064,8 +1057,9 @@ fn 复用历史工作容量不应把全新缓冲可完成的未裁输入判为�
     }
 }
 
+// 历史大窗框缓存不改变小实体实际裁剪在同一预算下的结果。
 #[test]
-fn 历史大窗框缓存不改变小实体实际裁剪在同一预算下的结果() {
+fn large_historical_window_scratch_preserves_small_solid_clipping_under_the_same_budget() {
     let history = Scene::new(
         root(),
         [4, 8, 2],
@@ -1156,8 +1150,9 @@ fn 历史大窗框缓存不改变小实体实际裁剪在同一预算下的结�
     }
 }
 
+// 缺失邻居错误归属和自然版本混用均拒绝。
 #[test]
-fn 缺失邻居错误归属和自然版本混用均拒绝() {
+fn missing_neighbors_wrong_owners_and_mixed_natural_versions_are_rejected() {
     let scene = Scene::new(root(), [0, 8, 0], 248, vec![]);
     let missing = root().checked_offset([1; 3]).unwrap();
     assert!(matches!(BlockNeighborhood::gather(root(), |key| {
@@ -1215,8 +1210,9 @@ fn 缺失邻居错误归属和自然版本混用均拒绝() {
     ));
 }
 
+// 世界两端的裁剪不伪造外侧方块且保留真实范围。
 #[test]
-fn 世界两端的裁剪不伪造外侧方块且保留真实范围() {
+fn world_edge_clipping_preserves_real_bounds_without_fabricating_outside_blocks() {
     for coords in [[i64::MIN; 3], [i64::MAX; 3], [i64::MIN, 0, i64::MAX]] {
         let key = ChunkKey::containing(WorldPos::new(SpaceId(1), coords));
         let scene = Scene::new(
@@ -1255,8 +1251,9 @@ fn 世界两端的裁剪不伪造外侧方块且保留真实范围() {
     }
 }
 
+// 极薄但可表示的剩余自然片不能因面积平方下溢被吞掉。
 #[test]
-fn 极薄但可表示的剩余自然片不能因面积平方下溢被吞掉() {
+fn representable_thin_natural_fragments_survive_squared_area_underflow() {
     let scene = Scene::new(
         root(),
         [0, 8, 0],
@@ -1289,8 +1286,9 @@ fn 极薄但可表示的剩余自然片不能因面积平方下溢被吞掉() {
     );
 }
 
+// 有效局部薄片在根坐标退化时明确拒绝而不是伪造零厚切面。
 #[test]
-fn 有效局部薄片在根坐标退化时明确拒绝而不是伪造零厚切面() {
+fn locally_valid_fragments_degenerate_at_root_coordinates_are_rejected() {
     let scene = Scene::new(
         root(),
         [0, 8, 0],
@@ -1317,8 +1315,9 @@ fn 有效局部薄片在根坐标退化时明确拒绝而不是伪造零厚切�
     }
 }
 
+// 候选碎片和输出共同受预算限制且失败不污染下次完整结果。
 #[test]
-fn 候选碎片和输出共同受预算限制且失败不污染下次完整结果() {
+fn candidate_fragments_and_output_share_the_budget_and_failure_preserves_retry_results() {
     let scene = Scene::new(
         root(),
         [4, 8, 2],

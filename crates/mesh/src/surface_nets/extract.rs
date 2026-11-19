@@ -51,6 +51,7 @@ struct Extractor<'a> {
     scratch: &'a mut SurfaceScratch,
     mesh: MeshBuilder,
 }
+
 impl Extractor<'_> {
     fn edge(&mut self, min: [u8; 3], axis: usize) -> Result<(), MeshError> {
         let lower = min.map(|value| usize::from(value) + usize::from(NATURAL_HALO));

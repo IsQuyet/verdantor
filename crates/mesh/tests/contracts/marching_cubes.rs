@@ -6,35 +6,18 @@ use std::{
     sync::Arc,
 };
 
-use content::{CompiledContent, ContentChunk, PackSource, compile};
+use content::ContentChunk;
 use mesh::{
     ChunkNeighborhood, MarchingScratch, NaturalMesh, NaturalMethod, SurfaceScratch, marching_cubes,
     surface_nets,
 };
+
 use proptest::prelude::*;
 use space::{ChunkKey, SpaceId, WorldPos};
 use voxel::{ChunkData, ChunkIndex, Lookup, NaturalId, NaturalSample, VoxelSample};
-use world_state::{ChunkSnapshot, GenerationId, RunEpoch, WorldId, WorldRun};
+use world_state::{ChunkSnapshot, GenerationId};
 
-fn run() -> WorldRun {
-    WorldRun {
-        world: WorldId::new(uuid::Uuid::from_u128(1)),
-        epoch: RunEpoch::FIRST,
-    }
-}
-
-fn root() -> ChunkKey {
-    ChunkKey::new(SpaceId(1), [0; 3]).unwrap()
-}
-
-fn content() -> Arc<CompiledContent> {
-    let pack = PackSource::parse(
-        r#"{"format_version":4,"id":"test","dependencies":[]}"#,
-        r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}},{"operation":"define","id":"test:sand","definition":{"kind":"natural"}}]"#,
-    )
-    .unwrap();
-    Arc::new(compile(&[pack]).unwrap())
-}
+use super::fixtures::{natural_content as content, root, run};
 
 fn neighborhood(
     root: ChunkKey,
@@ -235,6 +218,7 @@ fn assert_valid(mesh: &NaturalMesh, input: &ChunkNeighborhood) {
 }
 
 type PositionBits = [u64; 3];
+
 type NormalBits = Option<[u64; 3]>;
 
 fn seam_vertices(
@@ -271,8 +255,9 @@ fn triangles(mesh: &NaturalMesh, shift: [f64; 3]) -> BTreeSet<[PositionBits; 3]>
         .collect()
 }
 
+// 均匀内外场在普通和混合世界端点都不生成封口墙。
 #[test]
-fn 均匀内外场在普通和混合世界端点都不生成封口墙() {
+fn uniform_inside_and_outside_fields_do_not_cap_regular_or_mixed_world_endpoints() {
     let mut scratch = MarchingScratch::default();
     for coords in [
         [0; 3],
@@ -292,8 +277,9 @@ fn 均匀内外场在普通和混合世界端点都不生成封口墙() {
     }
 }
 
+// 三轴正反解析平面与_surface_nets_定位及朝外绕序一致。
 #[test]
-fn 三轴正反解析平面与_surface_nets_定位及朝外绕序一致() {
+fn axis_aligned_planes_match_surface_nets_positions_and_outward_winding() {
     let mut mc_scratch = MarchingScratch::default();
     let mut sn_scratch = SurfaceScratch::default();
     for axis in 0..3 {
@@ -334,8 +320,9 @@ fn 三轴正反解析平面与_surface_nets_定位及朝外绕序一致() {
     }
 }
 
+// 密度恰为128属于外部且端点交点保留格心半格偏移。
 #[test]
-fn 密度恰为128属于外部且端点交点保留格心半格偏移() {
+fn density_128_is_outside_and_endpoint_intersections_keep_the_half_cell_offset() {
     let mut scratch = MarchingScratch::default();
     for axis in 0..3 {
         for sign in [-1_i32, 1] {
@@ -367,8 +354,9 @@ fn 密度恰为128属于外部且端点交点保留格心半格偏移() {
     }
 }
 
+// 内部单元按最小采样索引归属而不按物理块面裁剪或重复发布。
 #[test]
-fn 内部单元按最小采样索引归属而不按物理块面裁剪或重复发布() {
+fn interior_cells_belong_to_minimum_sample_indices_without_physical_chunk_clipping_or_duplicates() {
     let mut scratch = MarchingScratch::default();
     for axis in 0..3 {
         let mut neighbor_offset = [0; 3];
@@ -404,8 +392,9 @@ fn 内部单元按最小采样索引归属而不按物理块面裁剪或重复�
     }
 }
 
+// 三轴邻接共享面交点与法线逐位一致且三角形不重复。
 #[test]
-fn 三轴邻接共享面交点与法线逐位一致且三角形不重复() {
+fn shared_face_intersections_and_normals_match_bits_without_duplicate_triangles() {
     let mut scratch = MarchingScratch::default();
     let left_input = plane(root(), root().origin(), [2, 3, 5], 448, NonZeroU16::MIN);
     let left = marching_cubes(&left_input, &mut scratch).unwrap();
@@ -431,8 +420,9 @@ fn 三轴邻接共享面交点与法线逐位一致且三角形不重复() {
     }
 }
 
+// 内部斜面在未饱和线性区与_surface_nets_保持同一解析平面和法线。
 #[test]
-fn 内部斜面在未饱和线性区与_surface_nets_保持同一解析平面和法线() {
+fn interior_slopes_match_surface_nets_planes_and_normals_in_unsaturated_linear_regions() {
     let input = plane(root(), root().origin(), [2, 3, 5], 448, NonZeroU16::MIN);
     let mc = marching_cubes(&input, &mut MarchingScratch::default()).unwrap();
     let sn = surface_nets(&input, &mut SurfaceScratch::default()).unwrap();
@@ -454,8 +444,9 @@ fn 内部斜面在未饱和线性区与_surface_nets_保持同一解析平面和
     }
 }
 
+// 世界两端和混合轴只裁可寻址端点并保持平面覆盖而不添加墙。
 #[test]
-fn 世界两端和混合轴只裁可寻址端点并保持平面覆盖而不添加墙() {
+fn world_and_mixed_axis_endpoints_clip_only_addressable_limits_without_adding_walls() {
     let mut scratch = MarchingScratch::default();
     for (coords, source_count) in [
         ([i64::MIN; 3], 8),
@@ -514,8 +505,9 @@ fn 世界两端和混合轴只裁可寻址端点并保持平面覆盖而不添�
     }
 }
 
+// 世界外侧半格恒定延拓不生成无限平面方程的伪表面。
 #[test]
-fn 世界外侧半格恒定延拓不生成无限平面方程的伪表面() {
+fn constant_extension_of_world_edge_half_cells_does_not_create_infinite_plane_artifacts() {
     let mut scratch = MarchingScratch::default();
     for (coord, offset) in [(i64::MIN, 16), (i64::MAX, 2032)] {
         let key = ChunkKey::containing(WorldPos::new(SpaceId(1), [coord; 3]));
@@ -541,8 +533,9 @@ fn 世界外侧半格恒定延拓不生成无限平面方程的伪表面() {
     }
 }
 
+// 极远内部坐标与原点相同局部场得到完全相同的几何。
 #[test]
-fn 极远内部坐标与原点相同局部场得到完全相同的几何() {
+fn distant_interior_coordinates_preserve_local_field_geometry() {
     let far = ChunkKey::containing(WorldPos::new(SpaceId(1), [i64::MAX - 64, 0, i64::MIN + 64]));
     let near_input = plane(root(), root().origin(), [2, 3, 5], 448, NonZeroU16::MIN);
     let far_input = plane(far, far.origin(), [2, 3, 5], 448, NonZeroU16::MIN);
@@ -610,26 +603,47 @@ fn material_changes_preserve_geometry_bits_and_scratch_reuse_preserves_old_meshe
     assert!(first.memory_usage().total_bytes() > 0);
 }
 
+fn check_sparse_legal_densities_produce_finite_valid_nondegenerate_meshes_at_interior_and_world_endpoints(
+    densities: [u8; 64],
+    boundary: u8,
+) -> proptest::test_runner::TestCaseResult {
+    let (key, start) = match boundary {
+        1 => (
+            ChunkKey::containing(WorldPos::new(SpaceId(1), [i64::MIN; 3])),
+            [0; 3],
+        ),
+        2 => (
+            ChunkKey::containing(WorldPos::new(SpaceId(1), [i64::MAX; 3])),
+            [28; 3],
+        ),
+        3 => (
+            ChunkKey::containing(WorldPos::new(SpaceId(1), [i64::MIN, 0, i64::MAX])),
+            [0, 14, 28],
+        ),
+        _ => (root(), [14; 3]),
+    };
+    let input = sparse(key, start, &densities);
+    let mesh = marching_cubes(&input, &mut MarchingScratch::default()).unwrap();
+    assert_valid(&mesh, &input);
+    if densities
+        .into_iter()
+        .any(|density| density < NaturalSample::SURFACE)
+    {
+        prop_assert!(!mesh.geometry().indices().is_empty());
+    } else {
+        prop_assert!(mesh.geometry().vertices().is_empty());
+        prop_assert!(mesh.geometry().indices().is_empty());
+    }
+    Ok(())
+}
+
 proptest! {
+    // 稀疏任意合法密度在内部及世界端点产生有限合法且非退化的网格。
     #[test]
-    fn 稀疏任意合法密度在内部及世界端点产生有限合法且非退化的网格(
+    fn sparse_legal_densities_produce_finite_valid_nondegenerate_meshes_at_interior_and_world_endpoints(
         densities in prop::array::uniform::<_, 64>(any::<u8>()),
         boundary in 0_u8..4,
     ) {
-        let (key, start) = match boundary {
-            1 => (ChunkKey::containing(WorldPos::new(SpaceId(1), [i64::MIN; 3])), [0; 3]),
-            2 => (ChunkKey::containing(WorldPos::new(SpaceId(1), [i64::MAX; 3])), [28; 3]),
-            3 => (ChunkKey::containing(WorldPos::new(SpaceId(1), [i64::MIN, 0, i64::MAX])), [0, 14, 28]),
-            _ => (root(), [14; 3]),
-        };
-        let input = sparse(key, start, &densities);
-        let mesh = marching_cubes(&input, &mut MarchingScratch::default()).unwrap();
-        assert_valid(&mesh, &input);
-        if densities.into_iter().any(|density| density < NaturalSample::SURFACE) {
-            prop_assert!(!mesh.geometry().indices().is_empty());
-        } else {
-            prop_assert!(mesh.geometry().vertices().is_empty());
-            prop_assert!(mesh.geometry().indices().is_empty());
-        }
+        check_sparse_legal_densities_produce_finite_valid_nondegenerate_meshes_at_interior_and_world_endpoints(densities, boundary)?;
     }
 }

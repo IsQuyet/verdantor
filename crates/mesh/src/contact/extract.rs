@@ -135,6 +135,7 @@ struct Budget {
     fixed: usize,
     limit: usize,
 }
+
 impl Budget {
     fn used(self, scratch: &ContactScratch, output: &MeshBuilder) -> usize {
         self.fixed

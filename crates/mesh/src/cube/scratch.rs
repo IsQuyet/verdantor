@@ -23,6 +23,7 @@ pub struct CubeScratch {
     occupancy: Vec<u64>,
     pub(super) faces: Vec<u64>,
 }
+
 impl CubeScratch {
     pub(super) fn prepare(&mut self, input: &CubeNeighborhood) -> Result<(), MeshError> {
         self.reserve_storage();

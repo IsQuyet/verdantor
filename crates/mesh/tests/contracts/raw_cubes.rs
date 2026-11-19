@@ -5,38 +5,20 @@ use std::{
     sync::Arc,
 };
 
-use content::{CompiledContent, ContentChunk, PackSource, compile};
+use content::{CompiledContent, ContentChunk, compile};
 use mesh::{
     MeshError, RawGeometry, RawNaturalMesh, RawNeighborhood, RawScratch, RawVertex,
     raw_natural_cubes,
 };
+
 use proptest::prelude::*;
 use space::{ChunkKey, SpaceId, WorldPos};
 use voxel::{ChunkData, ChunkIndex, Lookup, NaturalId, NaturalSample, VoxelSample};
 use world_state::{
-    ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch, StateError,
-    WorldId, WorldRun,
+    ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, StateError, WorldRun,
 };
 
-fn run() -> WorldRun {
-    WorldRun {
-        world: WorldId::new(uuid::Uuid::from_u128(1)),
-        epoch: RunEpoch::FIRST,
-    }
-}
-
-fn root() -> ChunkKey {
-    ChunkKey::new(SpaceId(1), [0; 3]).unwrap()
-}
-
-fn content() -> Arc<CompiledContent> {
-    let pack = PackSource::parse(
-        r#"{"format_version":4,"id":"test","dependencies":[]}"#,
-        r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}},{"operation":"define","id":"test:sand","definition":{"kind":"natural"}}]"#,
-    )
-    .unwrap();
-    Arc::new(compile(&[pack]).unwrap())
-}
+use super::fixtures::{natural_content as content, root, run};
 
 fn snapshot(key: ChunkKey, content: &Arc<CompiledContent>, data: ChunkData) -> ChunkSnapshot {
     ChunkSnapshot::baseline(
@@ -76,8 +58,9 @@ fn neighborhood(
     .unwrap()
 }
 
+// 单格保留六面整数角点且所有三角形绕序匹配朝外法线。
 #[test]
-fn 单格保留六面整数角点且所有三角形绕序匹配朝外法线() {
+fn single_cells_keep_integer_face_corners_and_outward_triangle_winding() {
     let content = content();
     let chunks = HashMap::from([(root(), cells(&[([8; 3], NaturalId(1))]))]);
     let input = neighborhood(root(), &content, &chunks);
@@ -141,8 +124,9 @@ fn 单格保留六面整数角点且所有三角形绕序匹配朝外法线() {
     }
 }
 
+// 相邻异材两格剔除共享内面但不贪心合并外面。
 #[test]
-fn 相邻异材两格剔除共享内面但不贪心合并外面() {
+fn adjacent_cells_with_distinct_materials_cull_internal_faces_without_greedy_merging() {
     let content = content();
     let chunks = HashMap::from([(
         root(),
@@ -177,8 +161,9 @@ fn 相邻异材两格剔除共享内面但不贪心合并外面() {
     }
 }
 
+// 跨块相邻格各自只输出五个归属面。
 #[test]
-fn 跨块相邻格各自只输出五个归属面() {
+fn adjacent_chunks_each_publish_only_their_five_owned_faces() {
     let content = content();
     let right = root().checked_offset([1, 0, 0]).unwrap();
     let chunks = HashMap::from([
@@ -206,8 +191,9 @@ fn 跨块相邻格各自只输出五个归属面() {
     }
 }
 
+// 只查询一次七个面依赖并明确拒绝对角和过宽边带。
 #[test]
-fn 只查询一次七个面依赖并明确拒绝对角和过宽边带() {
+fn seven_face_dependencies_are_queried_once_and_diagonal_or_wide_stencils_are_rejected() {
     let content = content();
     let mut calls = HashMap::new();
     let input = RawNeighborhood::gather(root(), |key| {
@@ -264,8 +250,9 @@ fn 只查询一次七个面依赖并明确拒绝对角和过宽边带() {
     assert_eq!(calls.len(), 7);
 }
 
+// 空气根块也不能将缺失的合法面邻块补为空气。
 #[test]
-fn 空气根块也不能将缺失的合法面邻块补为空气() {
+fn air_roots_do_not_replace_missing_legal_face_neighbors_with_air() {
     let content = content();
     for offset in [
         [-1, 0, 0],
@@ -291,8 +278,9 @@ fn 空气根块也不能将缺失的合法面邻块补为空气() {
     }
 }
 
+// 错误区域空间运行及内容解释均在装配阶段拒绝。
 #[test]
-fn 错误区域空间运行及内容解释均在装配阶段拒绝() {
+fn wrong_chunks_spaces_runs_and_content_are_rejected_during_gathering() {
     let content = content();
     let requested = root().checked_offset([-1, 0, 0]).unwrap();
     let wrong_space = ChunkKey::new(SpaceId(2), requested.coords()).unwrap();
@@ -351,8 +339,9 @@ fn 错误区域空间运行及内容解释均在装配阶段拒绝() {
     }
 }
 
+// 世界两端仅登记合法面邻块并露出真实世界格盒边面。
 #[test]
-fn 世界两端仅登记合法面邻块并露出真实世界格盒边面() {
+fn world_endpoints_register_only_legal_face_neighbors_and_expose_real_cell_boundaries() {
     let content = content();
     let mut scratch = RawScratch::default();
     for (coordinate, outside_index, boundary, sign) in
@@ -406,8 +395,9 @@ fn 世界两端仅登记合法面邻块并露出真实世界格盒边面() {
     }
 }
 
+// 同形材料替换保留几何并只使自然列来源失效。
 #[test]
-fn 同形材料替换保留几何并只使自然列来源失效() {
+fn shape_preserving_material_changes_keep_geometry_and_invalidate_only_natural_sources() {
     let content = content();
     let mut current = HashMap::new();
     let input = RawNeighborhood::gather(root(), |key| {
@@ -468,8 +458,9 @@ fn 同形材料替换保留几何并只使自然列来源失效() {
     assert!(new.sources().matches(|key| Lookup::Known(&current[&key])));
 }
 
+// 输入完整计费输出真实载荷计费且缓冲复用不改旧结果。
 #[test]
-fn 输入完整计费输出真实载荷计费且缓冲复用不改旧结果() {
+fn input_and_output_payloads_are_fully_accounted_and_scratch_reuse_preserves_old_results() {
     let content = content();
     let data = cells(&[([8; 3], NaturalId(1))]);
     let input = RawNeighborhood::gather(root(), |key| {
@@ -524,8 +515,9 @@ fn 输入完整计费输出真实载荷计费且缓冲复用不改旧结果() {
     assert_eq!(mesh.materials(), &[NaturalId(1); 24]);
 }
 
+// 全空气或全遮挡均返回带来源的已知空几何。
 #[test]
-fn 全空气或全遮挡均返回带来源的已知空几何() {
+fn all_air_and_fully_occluded_inputs_return_known_empty_geometry_with_sources() {
     let content = content();
     let mut scratch = RawScratch::default();
     for material in [NaturalId(0), NaturalId(1)] {
@@ -552,55 +544,92 @@ fn 全空气或全遮挡均返回带来源的已知空几何() {
     }
 }
 
+fn check_sparse_occupancy_matches_the_root_owned_oriented_cell_boundary(
+    base: [i64; 3],
+    entries: Vec<([u8; 3], u16)>,
+) -> proptest::test_runner::TestCaseResult {
+    let content = content();
+    let occupied: HashMap<[i64; 3], NaturalId> = entries
+        .into_iter()
+        .map(|(local, material)| {
+            (
+                std::array::from_fn(|axis| base[axis] + i64::from(local[axis])),
+                NaturalId(material),
+            )
+        })
+        .collect();
+    let input = RawNeighborhood::gather(root(), |key| {
+        let mut data = ChunkData::uniform(VoxelSample::AIR).edit();
+        for (&coords, &material) in &occupied {
+            let position = WorldPos::new(root().space(), coords);
+            if ChunkKey::containing(position) == key {
+                data.set_natural(
+                    ChunkIndex::containing(position),
+                    NaturalSample::saturated(material),
+                );
+            }
+        }
+        Lookup::Known(snapshot(key, &content, data.finish()))
+    })
+    .unwrap();
+    let mesh = raw_natural_cubes(&input, &mut RawScratch::default()).unwrap();
+    // 正确对象是占据单位盒并集的有向边界，而不是提取器逐面分支的复写。
+    let mut expected = BTreeSet::new();
+    for (&cell, &material) in &occupied {
+        if material.0 == 0 || cell.into_iter().any(|value| !(0..32).contains(&value)) {
+            continue;
+        }
+        for normal in [
+            [-1, 0, 0],
+            [1, 0, 0],
+            [0, -1, 0],
+            [0, 1, 0],
+            [0, 0, -1],
+            [0, 0, 1],
+        ] {
+            let neighbor = std::array::from_fn(|axis| cell[axis] + normal[axis]);
+            if occupied.get(&neighbor).is_none_or(|id| id.0 == 0) {
+                expected.insert((cell, normal, material.0));
+            }
+        }
+    }
+    let mut actual = BTreeSet::new();
+    for (face, quad) in mesh.geometry().vertices().chunks_exact(4).enumerate() {
+        let normal = quad[0]
+            .normal()
+            .map(|value| i64::from(value > 0.0) - i64::from(value < 0.0));
+        let cell = std::array::from_fn(|axis| {
+            i64::from(
+                quad.iter()
+                    .map(|vertex| vertex.position()[axis])
+                    .min()
+                    .unwrap(),
+            ) - i64::from(normal[axis] > 0)
+        });
+        let material = mesh.materials()[face * 4];
+        prop_assert!(
+            mesh.materials()[face * 4..face * 4 + 4]
+                .iter()
+                .all(|&id| id == material)
+        );
+        prop_assert!(actual.insert((cell, normal, material.0)), "重复格面");
+    }
+    prop_assert_eq!(actual, expected);
+    prop_assert_eq!(
+        mesh.geometry().indices().len(),
+        mesh.geometry().vertices().len() / 4 * 6
+    );
+    prop_assert_eq!(mesh.materials().len(), mesh.geometry().vertices().len());
+    Ok(())
+}
+
 proptest! {
+    // 任意稀疏占据的输出恰为归属本块的有向格盒边界。
     #[test]
-    fn 任意稀疏占据的输出恰为归属本块的有向格盒边界(
+    fn sparse_occupancy_matches_the_root_owned_oriented_cell_boundary(
         base in prop::array::uniform3(prop::sample::select(vec![-1_i64, 14, 29])),
         entries in prop::collection::vec((prop::array::uniform3(0_u8..5), 0_u16..3), 0..128),
     ) {
-        let content = content();
-        let occupied: HashMap<[i64; 3], NaturalId> = entries.into_iter()
-            .map(|(local, material)| {
-                (std::array::from_fn(|axis| base[axis] + i64::from(local[axis])), NaturalId(material))
-            })
-            .collect();
-        let input = RawNeighborhood::gather(root(), |key| {
-            let mut data = ChunkData::uniform(VoxelSample::AIR).edit();
-            for (&coords, &material) in &occupied {
-                let position = WorldPos::new(root().space(), coords);
-                if ChunkKey::containing(position) == key {
-                    data.set_natural(ChunkIndex::containing(position), NaturalSample::saturated(material));
-                }
-            }
-            Lookup::Known(snapshot(key, &content, data.finish()))
-        }).unwrap();
-        let mesh = raw_natural_cubes(&input, &mut RawScratch::default()).unwrap();
-        // 正确对象是占据单位盒并集的有向边界，而不是提取器逐面分支的复写。
-        let mut expected = BTreeSet::new();
-        for (&cell, &material) in &occupied {
-            if material.0 == 0 || cell.into_iter().any(|value| !(0..32).contains(&value)) {
-                continue;
-            }
-            for normal in [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]] {
-                let neighbor = std::array::from_fn(|axis| cell[axis] + normal[axis]);
-                if occupied.get(&neighbor).is_none_or(|id| id.0 == 0) {
-                    expected.insert((cell, normal, material.0));
-                }
-            }
-        }
-        let mut actual = BTreeSet::new();
-        for (face, quad) in mesh.geometry().vertices().chunks_exact(4).enumerate() {
-            let normal = quad[0].normal().map(|value| i64::from(value > 0.0) - i64::from(value < 0.0));
-            let cell = std::array::from_fn(|axis| {
-                i64::from(quad.iter().map(|vertex| vertex.position()[axis]).min().unwrap())
-                    - i64::from(normal[axis] > 0)
-            });
-            let material = mesh.materials()[face * 4];
-            prop_assert!(mesh.materials()[face * 4..face * 4 + 4].iter().all(|&id| id == material));
-            prop_assert!(actual.insert((cell, normal, material.0)), "重复格面");
-        }
-        prop_assert_eq!(actual, expected);
-        prop_assert_eq!(mesh.geometry().indices().len(), mesh.geometry().vertices().len() / 4 * 6);
-        prop_assert_eq!(mesh.materials().len(), mesh.geometry().vertices().len());
+        check_sparse_occupancy_matches_the_root_owned_oriented_cell_boundary(base, entries)?;
     }
 }

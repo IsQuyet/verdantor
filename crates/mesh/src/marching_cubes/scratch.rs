@@ -8,6 +8,7 @@ pub struct MarchingScratch {
     pub(super) field: NaturalField,
     pub(super) triangles: Vec<[u8; 3]>,
 }
+
 impl MarchingScratch {
     /// 缓冲自身的 Rust 容量，不包含输入快照、输出或分配器元数据。
     #[must_use]

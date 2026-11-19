@@ -7,6 +7,7 @@ use super::RawNeighborhood;
 pub struct RawScratch {
     materials: Vec<NaturalId>,
 }
+
 impl RawScratch {
     pub(super) fn prepare(&mut self, input: &RawNeighborhood) {
         input.decode_root(&mut self.materials);

@@ -1,4 +1,4 @@
-use space::{CHUNK_EDGE, CHUNK_LEVEL, ChunkKey, SpaceError, WorldPos};
+use space::{CHUNK_EDGE, CHUNK_EDGE_I32, CHUNK_EDGE_USIZE, ChunkKey, SpaceError, WorldPos};
 use voxel::{
     BrickView, ChunkIndex, ColumnKind, ExtendedSample, Lookup, MissingSample, NaturalSample,
     sample_extended,
@@ -9,7 +9,7 @@ use crate::MeshError;
 
 /// 自然单元及格心中心差分所需的两格边带，单位是 L0 采样间距。
 pub const NATURAL_HALO: u8 = 2;
-pub(crate) const NATURAL_SAMPLE_EDGE: usize = (1 << CHUNK_LEVEL) + 2 * NATURAL_HALO as usize;
+pub(crate) const NATURAL_SAMPLE_EDGE: usize = CHUNK_EDGE_USIZE + 2 * NATURAL_HALO as usize;
 const OFFSETS: [i64; 3] = [-1, 0, 1];
 const SOURCE_COUNT: usize = OFFSETS.len().pow(3);
 const _: () = assert!(NATURAL_HALO > 0 && NATURAL_HALO as i64 <= CHUNK_EDGE);
@@ -30,6 +30,7 @@ pub struct ChunkNeighborhood {
     neighbors: [Option<ChunkSnapshot>; SOURCE_COUNT],
     natural_sources: SourceManifest,
 }
+
 impl ChunkNeighborhood {
     /// 从调用方已绑定的不可变区域组收集输入，每个合法区域只取得一次。
     ///
@@ -100,7 +101,7 @@ impl ChunkNeighborhood {
     /// 采样索引超出 [-2, 33] 的当前算法边带，或实际依赖不在已绑定输入中时拒绝。
     pub fn natural(&self, index: [i32; 3]) -> Result<ExtendedSample, MeshError> {
         let min = -i32::from(NATURAL_HALO);
-        let max = (1_i32 << CHUNK_LEVEL) + i32::from(NATURAL_HALO) - 1;
+        let max = CHUNK_EDGE_I32 + i32::from(NATURAL_HALO) - 1;
         if index.into_iter().any(|value| !(min..=max).contains(&value)) {
             return Err(MeshError::OutsideStencil { index });
         }
@@ -137,7 +138,7 @@ impl ChunkNeighborhood {
     ) -> Result<bool, MeshError> {
         let mut axes = [[AxisSample { world: 0, chunk: 0 }; NATURAL_SAMPLE_EDGE]; 3];
         let min = -i32::from(NATURAL_HALO);
-        let max = (1_i32 << CHUNK_LEVEL) + i32::from(NATURAL_HALO);
+        let max = CHUNK_EDGE_I32 + i32::from(NATURAL_HALO);
         // 边界扩展仍由同一取样规则决定，只把可分离的三轴寻址从逐格热路径移出。
         for (axis, samples) in axes.iter_mut().enumerate() {
             for (index, sample) in (min..max).zip(samples) {
@@ -238,10 +239,15 @@ mod tests {
 
     use super::*;
 
+    // 批量自然边带逐点等于统一取样且覆盖世界两端和混合轴端点。
     #[test]
-    fn 批量自然边带逐点等于统一取样且覆盖世界两端和混合轴端点() {
+    fn bulk_natural_halo_matches_sampling_at_world_and_mixed_axis_boundaries() {
+        let manifest = format!(
+            r#"{{"format_version":{},"id":"test","dependencies":[]}}"#,
+            content::SOURCE_FORMAT_VERSION,
+        );
         let source = PackSource::parse(
-            r#"{"format_version":4,"id":"test","dependencies":[]}"#,
+            &manifest,
             r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}}]"#,
         )
         .unwrap();
@@ -285,7 +291,7 @@ mod tests {
             let may_cross = input.decode_natural(&mut actual).unwrap();
             let mut expected = Vec::new();
             let min = -i32::from(NATURAL_HALO);
-            let max = (1_i32 << CHUNK_LEVEL) + i32::from(NATURAL_HALO);
+            let max = CHUNK_EDGE_I32 + i32::from(NATURAL_HALO);
             for z in min..max {
                 for y in min..max {
                     for x in min..max {

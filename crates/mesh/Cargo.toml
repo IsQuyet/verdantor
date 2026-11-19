@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+bench = false
+
 [dependencies]
 content = { path = "../content" }
 space = { path = "../space" }
@@ -15,9 +18,13 @@ world-state = { path = "../world-state" }
 
 [dev-dependencies]
 blake3.workspace = true
-uuid.workspace = true
-proptest.workspace = true
 divan.workspace = true
+proptest.workspace = true
+uuid.workspace = true
+
+[[test]]
+name = "contracts"
+path = "tests/contracts/mod.rs"
 
 [[bench]]
 name = "surface"

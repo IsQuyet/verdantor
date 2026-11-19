@@ -1,7 +1,4 @@
-use space::CHUNK_LEVEL;
-
-pub(super) const CHUNK: u8 = 1 << CHUNK_LEVEL;
-pub(super) const EDGE: usize = CHUNK as usize;
+pub(super) use space::{CHUNK_EDGE_U8 as CHUNK, CHUNK_EDGE_USIZE as EDGE};
 pub(super) const PLANE: usize = EDGE * EDGE;
 const _: () = assert!(CHUNK == 32 && 34 <= u64::BITS);
 
@@ -22,6 +19,7 @@ pub enum CubeFace {
     /// 正 Z 面。
     PositiveZ,
 }
+
 impl CubeFace {
     /// 按 -X、+X、-Y、+Y、-Z、+Z 排列的六面。
     pub const ALL: [Self; 6] = [

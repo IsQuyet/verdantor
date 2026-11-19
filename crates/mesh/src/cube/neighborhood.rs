@@ -17,6 +17,7 @@ pub struct CubeNeighborhood {
     neighbors: [Option<ChunkSnapshot>; CubeFace::ALL.len()],
     sources: SourceManifest,
 }
+
 impl CubeNeighborhood {
     /// 从调用方绑定的同一不可变输入组取得本块与面邻块，每块只查询一次。
     ///

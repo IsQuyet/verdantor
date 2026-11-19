@@ -20,6 +20,7 @@ pub struct BlockNeighborhood {
     neighbors: [Option<ChunkSnapshot>; SOURCE_COUNT],
     sources: SourceManifest,
 }
+
 impl BlockNeighborhood {
     /// 从同一不可变输入组冻结根块和全部合法邻居，每块只查询一次。
     ///

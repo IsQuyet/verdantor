@@ -9,6 +9,7 @@ pub(super) struct Point {
     pub(super) weights: [f64; 3],
     pub(super) original: Option<u32>,
 }
+
 impl Point {
     const ZERO: Self = Self {
         position: [0.0; 3],
@@ -24,6 +25,7 @@ pub(super) struct SolidBox {
     pub(super) min: [f64; 3],
     pub(super) max: [f64; 3],
 }
+
 impl SolidBox {
     pub(super) fn overlaps(self, bounds: LocalBounds) -> bool {
         (0..3).all(|axis| {
@@ -89,6 +91,7 @@ struct Plane {
     coordinate: f64,
     positive: bool,
 }
+
 impl Plane {
     fn signed_distance(self, point: Point) -> f64 {
         let distance = point.position[self.axis] - self.coordinate;
@@ -132,6 +135,7 @@ pub(super) struct Polygon {
     points: [Point; MAX_POLYGON_VERTICES],
     len: usize,
 }
+
 impl Polygon {
     fn triangle(triangle: Triangle) -> Self {
         let mut points = [Point::ZERO; MAX_POLYGON_VERTICES];
@@ -225,8 +229,9 @@ mod tests {
         }
     }
 
+    // 反向端点的交点逐位相同且准确落在非二进制盒面。
     #[test]
-    fn 反向端点的交点逐位相同且准确落在非二进制盒面() {
+    fn reversed_edge_intersections_match_bits_on_nonbinary_box_plane() {
         let plane = Plane {
             axis: 0,
             coordinate: 0.1,
@@ -243,8 +248,9 @@ mod tests {
         assert_eq!(forward.position[0].to_bits(), 0.1_f64.to_bits());
     }
 
+    // 共面重叠片属于硬闭体但只有边接触不改写三角形。
     #[test]
-    fn 共面重叠片属于硬闭体但只有边接触不改写三角形() {
+    fn coplanar_overlap_belongs_to_solid_but_edge_contact_preserves_triangle() {
         let solid = SolidBox {
             min: [0.0; 3],
             max: [1.0; 3],

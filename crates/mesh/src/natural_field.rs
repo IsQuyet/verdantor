@@ -7,6 +7,7 @@ use crate::{ChunkNeighborhood, MeshError, neighborhood::NATURAL_SAMPLE_EDGE};
 pub(crate) struct NaturalField {
     samples: Vec<NaturalSample>,
 }
+
 impl NaturalField {
     pub(crate) fn prepare(&mut self, neighborhood: &ChunkNeighborhood) -> Result<bool, MeshError> {
         neighborhood.decode_natural(&mut self.samples)
@@ -76,8 +77,9 @@ mod tests {
 
     use super::*;
 
+    // 常量场没有唯一梯度方向。
     #[test]
-    fn 常量场没有唯一梯度方向() {
+    fn constant_field_has_no_unique_gradient_direction() {
         let field = NaturalField {
             samples: vec![
                 NaturalSample::from_density(64, NonZeroU16::MIN);
@@ -87,8 +89,9 @@ mod tests {
         assert_eq!(field.normal([2; 3], [0.5; 3]), None);
     }
 
+    // 解析线性场在单元各处都沿同一外部方向。
     #[test]
-    fn 解析线性场在单元各处都沿同一外部方向() {
+    fn linear_field_preserves_outward_gradient_throughout_cell() {
         let edge = NATURAL_SAMPLE_EDGE;
         let field = NaturalField {
             samples: (0..edge.pow(3))

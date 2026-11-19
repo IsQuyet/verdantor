@@ -10,14 +10,16 @@ use content::{
     CompiledContent, ContentChunk, DefinitionBody, DefinitionChange, Manifest, PackSource,
     SOURCE_FORMAT_VERSION, SurfaceParameters, TexturePeriod, TextureSource, compile,
 };
+
 use mesh::{CubeFace, CubeMesh, CubeNeighborhood, CubeScratch, MeshError, greedy_cubes};
 use proptest::prelude::*;
 use space::{ChunkKey, SpaceId, WorldPos};
 use voxel::{BlockId, ChunkData, ChunkIndex, Lookup, NaturalSample, VoxelSample};
 use world_state::{
-    ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch, StateError,
-    WorldId, WorldRun,
+    ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, StateError, WorldRun,
 };
+
+use super::fixtures::{root, run};
 
 const NORMALS: [[i32; 3]; 6] = [
     [-1, 0, 0],
@@ -27,18 +29,8 @@ const NORMALS: [[i32; 3]; 6] = [
     [0, 0, -1],
     [0, 0, 1],
 ];
+
 type UnitFace = ([u8; 3], [i32; 3], usize, u32, u16);
-
-fn run() -> WorldRun {
-    WorldRun {
-        world: WorldId::new(uuid::Uuid::from_u128(1)),
-        epoch: RunEpoch::FIRST,
-    }
-}
-
-fn root() -> ChunkKey {
-    ChunkKey::new(SpaceId(1), [0; 3]).unwrap()
-}
 
 fn period(cells: u32, repeats: u16) -> TexturePeriod {
     TexturePeriod {
@@ -239,8 +231,9 @@ fn expand(mesh: &CubeMesh) -> BTreeSet<UnitFace> {
     actual
 }
 
+// 单格六面表面方向与两个三角形绕序逐面匹配。
 #[test]
-fn 单格六面表面方向与两个三角形绕序逐面匹配() {
+fn single_cell_faces_match_surface_directions_and_both_triangle_windings() {
     let content = content();
     let input = neighborhood(
         root(),
@@ -260,8 +253,9 @@ fn 单格六面表面方向与两个三角形绕序逐面匹配() {
     }
 }
 
+// 整块开放边界合并为六个完整平面且单位面不漏不重。
 #[test]
-fn 整块开放边界合并为六个完整平面且单位面不漏不重() {
+fn open_uniform_chunk_merges_into_six_complete_planes_without_missing_or_duplicate_unit_faces() {
     let content = content();
     let input = neighborhood(
         root(),
@@ -274,8 +268,9 @@ fn 整块开放边界合并为六个完整平面且单位面不漏不重() {
     assert!(mesh.quads().iter().all(|quad| quad.size() == [32, 32]));
 }
 
+// 按逐面绘制语义合并而不是按方块编号或相似纹理参数合并。
 #[test]
-fn 按逐面绘制语义合并而不是按方块编号或相似纹理参数合并() {
+fn merging_uses_per_face_draw_semantics_not_block_ids_or_similar_texture_parameters() {
     let content = content();
     for (other, may_merge) in [("b", true), ("c", false), ("d", false), ("f", false)] {
         let input = neighborhood(
@@ -309,8 +304,9 @@ fn 按逐面绘制语义合并而不是按方块编号或相似纹理参数合�
     }
 }
 
+// 同一方块六面可有不同表面且不同方块只在相同面语义上合并。
 #[test]
-fn 同一方块六面可有不同表面且不同方块只在相同面语义上合并() {
+fn blocks_merge_only_on_matching_face_semantics_while_allowing_distinct_surfaces_per_face() {
     let content = content();
     let input = neighborhood(
         root(),
@@ -338,8 +334,9 @@ fn 同一方块六面可有不同表面且不同方块只在相同面语义上�
     );
 }
 
+// 六个跨块方向只输出本块所有者的非接触单位面。
 #[test]
-fn 六个跨块方向只输出本块所有者的非接触单位面() {
+fn cross_chunk_faces_are_owned_only_by_the_root_in_all_six_directions() {
     let content = content();
     for normal in NORMALS {
         let axis = normal.iter().position(|&value| value != 0).unwrap();
@@ -364,8 +361,9 @@ fn 六个跨块方向只输出本块所有者的非接触单位面() {
     }
 }
 
+// 只冻结七个面依赖并且对角与过宽采样明确拒绝。
 #[test]
-fn 只冻结七个面依赖并且对角与过宽采样明确拒绝() {
+fn only_seven_face_dependencies_are_frozen_and_diagonal_or_wide_samples_are_rejected() {
     let content = content();
     let block = id(&content, "a");
     let mut calls = HashMap::new();
@@ -407,8 +405,9 @@ fn 只冻结七个面依赖并且对角与过宽采样明确拒绝() {
     }
 }
 
+// 空气根块同样拒绝未知根块和每个合法面依赖。
 #[test]
-fn 空气根块同样拒绝未知根块和每个合法面依赖() {
+fn air_roots_reject_missing_roots_and_every_legal_face_dependency() {
     let content = content();
     for missing in std::iter::once(root())
         .chain(NORMALS.map(|normal| root().checked_offset(normal.map(i64::from)).unwrap()))
@@ -424,8 +423,9 @@ fn 空气根块同样拒绝未知根块和每个合法面依赖() {
     }
 }
 
+// 错区域错空间错运行与错内容来源均在装配时拒绝。
 #[test]
-fn 错区域错空间错运行与错内容来源均在装配时拒绝() {
+fn wrong_chunks_spaces_runs_and_content_are_rejected_during_gathering() {
     let content = content();
     let requested = root().checked_offset([-1, 0, 0]).unwrap();
     let wrong_space = ChunkKey::new(SpaceId(2), requested.coords()).unwrap();
@@ -483,8 +483,9 @@ fn 错区域错空间错运行与错内容来源均在装配时拒绝() {
     }
 }
 
+// 世界两端与混合轴端点只依赖合法面邻块并按开放边界输出。
 #[test]
-fn 世界两端与混合轴端点只依赖合法面邻块并按开放边界输出() {
+fn world_and_mixed_axis_endpoints_use_only_legal_face_neighbors_and_remain_open() {
     let content = content();
     for coords in [[i64::MIN; 3], [i64::MAX; 3], [i64::MIN, 0, i64::MAX]] {
         let key = ChunkKey::containing(WorldPos::new(SpaceId(1), coords));
@@ -511,8 +512,9 @@ fn 世界两端与混合轴端点只依赖合法面邻块并按开放边界输�
     }
 }
 
+// 来源只随方块列失效且冻结输入不会读取后来的状态。
 #[test]
-fn 来源只随方块列失效且冻结输入不会读取后来的状态() {
+fn sources_depend_only_on_block_columns_and_frozen_input_ignores_later_state() {
     let content = content();
     let mut current = HashMap::new();
     let input = CubeNeighborhood::gather(root(), |key| {
@@ -574,8 +576,9 @@ fn 来源只随方块列失效且冻结输入不会读取后来的状态() {
     assert!(new.sources().matches(|key| Lookup::Known(&current[&key])));
 }
 
+// 根块自然材料完全不参与真实方块的占据或绘制语义。
 #[test]
-fn 根块自然材料完全不参与真实方块的占据或绘制语义() {
+fn natural_materials_do_not_affect_real_block_occupancy_or_draw_semantics() {
     let content = content();
     let natural = content.natural_id("test:natural").unwrap();
     let input = CubeNeighborhood::gather(root(), |key| {
@@ -594,8 +597,9 @@ fn 根块自然材料完全不参与真实方块的占据或绘制语义() {
     assert_eq!(expand(&mesh), oracle(&input));
 }
 
+// 计费覆盖完整持有载荷且复用缓冲不污染旧结果或已知空结果。
 #[test]
-fn 计费覆盖完整持有载荷且复用缓冲不污染旧结果或已知空结果() {
+fn accounting_covers_all_payloads_and_scratch_reuse_preserves_old_and_empty_results() {
     let content = content();
     let data = cells(&[([8; 3], id(&content, "a"))]);
     let input = CubeNeighborhood::gather(root(), |key| {
@@ -634,33 +638,60 @@ fn 计费覆盖完整持有载荷且复用缓冲不污染旧结果或已知空�
     assert_eq!(expand(&mesh), old);
 }
 
+fn check_sparse_mixed_material_occupancy_matches_the_naive_unit_face_boundary(
+    base: [i32; 3],
+    entries: Vec<([u8; 3], usize)>,
+) -> proptest::test_runner::TestCaseResult {
+    let content = content();
+    let blocks = [
+        BlockId(0),
+        id(&content, "a"),
+        id(&content, "b"),
+        id(&content, "c"),
+        id(&content, "d"),
+        id(&content, "e"),
+        id(&content, "f"),
+    ];
+    let occupied: HashMap<[i32; 3], BlockId> = entries
+        .into_iter()
+        .map(|(offset, material)| {
+            (
+                std::array::from_fn(|axis| base[axis] + i32::from(offset[axis])),
+                blocks[material],
+            )
+        })
+        .collect();
+    let input = CubeNeighborhood::gather(root(), |key| {
+        let mut data = uniform(BlockId(0)).edit();
+        for (&coords, &block) in &occupied {
+            let pos = WorldPos::new(root().space(), coords.map(i64::from));
+            if ChunkKey::containing(pos) == key {
+                data.set_block(ChunkIndex::containing(pos), block);
+            }
+        }
+        Lookup::Known(snapshot(key, &content, data.finish()))
+    })
+    .unwrap();
+    let mesh = greedy_cubes(&input, &mut CubeScratch::default()).unwrap();
+    prop_assert_eq!(expand(&mesh), oracle(&input));
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
+    // 任意稀疏异材占据展开后严格等于朴素单位面边界。
     #[test]
-    fn 任意稀疏异材占据展开后严格等于朴素单位面边界(
+    fn sparse_mixed_material_occupancy_matches_the_naive_unit_face_boundary(
         base in prop::array::uniform3(prop::sample::select(vec![-1_i32, 6, 28])),
         entries in prop::collection::vec((prop::array::uniform3(0_u8..5), 0_usize..7), 0..192),
     ) {
-        let content = content();
-        let blocks = [BlockId(0), id(&content, "a"), id(&content, "b"), id(&content, "c"), id(&content, "d"), id(&content, "e"), id(&content, "f")];
-        let occupied: HashMap<[i32; 3], BlockId> = entries.into_iter().map(|(offset, material)| {
-            (std::array::from_fn(|axis| base[axis] + i32::from(offset[axis])), blocks[material])
-        }).collect();
-        let input = CubeNeighborhood::gather(root(), |key| {
-            let mut data = uniform(BlockId(0)).edit();
-            for (&coords, &block) in &occupied {
-                let pos = WorldPos::new(root().space(), coords.map(i64::from));
-                if ChunkKey::containing(pos) == key { data.set_block(ChunkIndex::containing(pos), block); }
-            }
-            Lookup::Known(snapshot(key, &content, data.finish()))
-        }).unwrap();
-        let mesh = greedy_cubes(&input, &mut CubeScratch::default()).unwrap();
-        prop_assert_eq!(expand(&mesh), oracle(&input));
+        check_sparse_mixed_material_occupancy_matches_the_naive_unit_face_boundary(base, entries)?;
     }
 }
 
+// 棋盘满空间与多材料平面洞穴不产生遗漏重复或跨语义矩形。
 #[test]
-fn 棋盘满空间与多材料平面洞穴不产生遗漏重复或跨语义矩形() {
+fn dense_checkerboards_and_mixed_material_planes_and_caves_preserve_every_face_semantic() {
     let content = content();
     let mut scratch = CubeScratch::default();
     for fixture in 0..3 {

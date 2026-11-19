@@ -438,8 +438,9 @@ mod tests {
         }
     }
 
+    // 五值密度的全部八角组合均有合法边输出。
     #[test]
-    fn 五值密度的全部八角组合均有合法边输出() {
+    fn all_eight_corner_combinations_of_five_densities_emit_valid_edges() {
         let mut output = vec![[255; 3]];
         let mut with_iso = 0usize;
         for mut index in 0..5usize.pow(8) {
@@ -459,8 +460,9 @@ mod tests {
         );
     }
 
+    // 固定种子的一百万全范围密度输入均有合法边输出。
     #[test]
-    fn 固定种子的一百万全范围密度输入均有合法边输出() {
+    fn one_million_seeded_full_range_density_inputs_emit_valid_edges() {
         let mut rng = Rng(0x4d43_3333_5f75_3838);
         let mut output = Vec::new();
         let mut with_iso = 0usize;
@@ -472,8 +474,9 @@ mod tests {
         eprintln!("全范围随机：总数=1000000，seed=0x4d43_3333_5f75_3838，含 f=0={with_iso}");
     }
 
+    // 空单元与非空单元每次调用均先清空输出。
     #[test]
-    fn 空单元与非空单元每次调用均先清空输出() {
+    fn every_empty_or_nonempty_cell_clears_previous_output() {
         let mut output = vec![[255; 3]; 99];
         triangulate([NaturalSample::SURFACE; 8], &mut output).unwrap();
         assert!(output.is_empty());
@@ -579,8 +582,9 @@ mod tests {
         }
     }
 
+    // 三轴非零歧义面在小基值与全部外侧符号下保持连接一致。
     #[test]
-    fn 三轴非零歧义面在小基值与全部外侧符号下保持连接一致() {
+    fn ambiguous_faces_match_across_axes_for_small_basis_and_all_outer_signs() {
         let mut left_output = Vec::new();
         let mut right_output = Vec::new();
         let magnitudes = [0u8, 127, 129, 255];
@@ -632,8 +636,9 @@ mod tests {
         eprintln!("三轴小基值与全部外侧符号：Q!=0 对数={nonsingular}，Q=0 对数={tied_q}");
     }
 
+    // 三轴固定种子的非零歧义面保持连接一致。
     #[test]
-    fn 三轴固定种子的非零歧义面保持连接一致() {
+    fn seeded_nonzero_ambiguous_faces_match_across_axes() {
         let mut rng = Rng(0x6661_6365_5859_5a33);
         let mut left_output = Vec::new();
         let mut right_output = Vec::new();
@@ -673,8 +678,9 @@ mod tests {
         );
     }
 
+    // 面判定保留零判别式约定与正负面方向。
     #[test]
-    fn 面判定保留零判别式约定与正负面方向() {
+    fn face_decisions_preserve_zero_discriminant_and_signed_orientation() {
         for face in 1i8..=6 {
             assert!(test_face(&[1; 8], face).unwrap());
             assert!(!test_face(&[1; 8], -face).unwrap());
@@ -684,8 +690,9 @@ mod tests {
         assert!(!test_face(&f, -1).unwrap());
     }
 
+    // 内部测试五和十保留等号及明确假分支。
     #[test]
-    fn 内部测试五和十保留等号及明确假分支() {
+    fn internal_cases_five_and_ten_preserve_equality_and_false_branches() {
         assert!(internal_result([1, -2, 1, -2], 1));
         assert!(!internal_result([1, -2, 1, -2], -1));
         assert!(internal_result([1, -1, 1, -1], 1));
@@ -700,8 +707,9 @@ mod tests {
         assert!(!internal_result([-2, 1, -2, 1], -1));
     }
 
+    // 驻点测试区分无驻点与区间外参数。
     #[test]
-    fn 驻点测试区分无驻点与区间外参数() {
+    fn stationary_point_test_distinguishes_missing_and_out_of_range_points() {
         for case in [4, 10] {
             assert!(test_internal(&[1; 8], case, 0, 0, -1).unwrap());
             assert!(!test_internal(&[1; 8], case, 0, 0, 1).unwrap());
@@ -715,8 +723,9 @@ mod tests {
         }
     }
 
+    // 有理数分子保留端点且分母归正。
     #[test]
-    fn 有理数分子保留端点且分母归正() {
+    fn rational_numerators_preserve_endpoints_with_positive_denominators() {
         for (n, d, expected) in [
             (0, 255, (0, 255)),
             (-255, -255, (255, 255)),
@@ -733,8 +742,9 @@ mod tests {
         }
     }
 
+    // 非法配置与不跨严格内外的参考边明确报错。
     #[test]
-    fn 非法配置与不跨严格内外的参考边明确报错() {
+    fn invalid_configurations_and_noncrossing_reference_edges_return_errors() {
         for case in [6, 7, 12, 13] {
             for f in [[1; 8], [0; 8], [-1; 8]] {
                 assert!(

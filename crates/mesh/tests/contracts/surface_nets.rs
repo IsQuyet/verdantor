@@ -6,26 +6,15 @@ use std::{
     sync::Arc,
 };
 
-use content::{CompiledContent, ContentChunk, PackSource, compile};
+use content::ContentChunk;
 use mesh::{ChunkNeighborhood, NaturalMesh, NaturalMethod, SurfaceScratch, surface_nets};
 use proptest::prelude::*;
 use space::{ChunkKey, SpaceId, WorldPos};
 use voxel::{ChunkData, ChunkIndex, Lookup, NaturalId, NaturalSample, VoxelSample};
-use world_state::{ChunkSnapshot, GenerationId, RunEpoch, WorldId, WorldRun};
+use world_state::{ChunkSnapshot, GenerationId};
 
-fn run() -> WorldRun {
-    WorldRun {
-        world: WorldId::new(uuid::Uuid::from_u128(1)),
-        epoch: RunEpoch::FIRST,
-    }
-}
-fn root() -> ChunkKey {
-    ChunkKey::new(SpaceId(1), [0; 3]).unwrap()
-}
-fn content() -> Arc<CompiledContent> {
-    let pack = PackSource::parse(r#"{"format_version":4,"id":"test","dependencies":[]}"#, r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}},{"operation":"define","id":"test:sand","definition":{"kind":"natural"}}]"#).unwrap();
-    Arc::new(compile(&[pack]).unwrap())
-}
+use super::fixtures::{natural_content as content, root, run};
+
 fn uniform(root: ChunkKey, natural: NaturalSample) -> ChunkNeighborhood {
     let content = content();
     ChunkNeighborhood::gather(root, |key| {
@@ -45,6 +34,7 @@ fn uniform(root: ChunkKey, natural: NaturalSample) -> ChunkNeighborhood {
     })
     .unwrap()
 }
+
 fn plane(
     root: ChunkKey,
     anchor: WorldPos,
@@ -108,6 +98,7 @@ fn plane(
     })
     .unwrap()
 }
+
 fn sparse(root: ChunkKey, start: u8, densities: &[u8; 64]) -> ChunkNeighborhood {
     let content = content();
     let mut editor = ChunkData::uniform(VoxelSample::AIR).edit();
@@ -139,6 +130,7 @@ fn sparse(root: ChunkKey, start: u8, densities: &[u8; 64]) -> ChunkNeighborhood 
     })
     .unwrap()
 }
+
 fn assert_valid(mesh: &NaturalMesh) {
     let geometry = mesh.geometry();
     assert_eq!(geometry.indices().len() % 3, 0);
@@ -176,9 +168,11 @@ fn assert_valid(mesh: &NaturalMesh) {
         assert!(geometry.indices().is_empty());
     }
 }
+
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|axis| a[axis] - b[axis])
 }
+
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
@@ -187,8 +181,9 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+// 完整均匀邻域没有自然曲面也不生成边界墙。
 #[test]
-fn 完整均匀邻域没有自然曲面也不生成边界墙() {
+fn complete_uniform_neighborhoods_produce_no_natural_surfaces_or_boundary_walls() {
     let mut scratch = SurfaceScratch::default();
     for sample in [NaturalSample::AIR, NaturalSample::saturated(NaturalId(1))] {
         for root in [
@@ -206,8 +201,9 @@ fn 完整均匀邻域没有自然曲面也不生成边界墙() {
     }
 }
 
+// 三轴正反平面定位与绕序一致且不产生半格偏移。
 #[test]
-fn 三轴正反平面定位与绕序一致且不产生半格偏移() {
+fn axis_aligned_planes_have_matching_positions_and_winding_without_half_cell_offsets() {
     let mut scratch = SurfaceScratch::default();
     for axis in 0..3 {
         for sign in [-1_i32, 1] {
@@ -238,8 +234,9 @@ fn 三轴正反平面定位与绕序一致且不产生半格偏移() {
     }
 }
 
+// 阈值等于外部采样时交点仍精确且面只归采样边最小端点。
 #[test]
-fn 阈值等于外部采样时交点仍精确且面只归采样边最小端点() {
+fn threshold_endpoints_are_exact_and_faces_belong_only_to_minimum_sample_edge_endpoints() {
     let mut scratch = SurfaceScratch::default();
     let exact = surface_nets(
         &plane(root(), root().origin(), [0, 32, 0], 1056, NonZeroU16::MIN),
@@ -280,6 +277,7 @@ fn cells(mesh: &NaturalMesh) -> BTreeMap<[i128; 3], &mesh::NaturalVertex> {
         })
         .collect()
 }
+
 fn triangle_cells(mesh: &NaturalMesh) -> BTreeSet<[[i128; 3]; 3]> {
     mesh.geometry()
         .indices()
@@ -298,8 +296,9 @@ fn triangle_cells(mesh: &NaturalMesh) -> BTreeSet<[[i128; 3]; 3]> {
         .collect()
 }
 
+// 跨块斜面复算相同单元的小数与法线但不重复输出三角形。
 #[test]
-fn 跨块斜面复算相同单元的小数与法线但不重复输出三角形() {
+fn adjacent_slopes_recompute_matching_cell_fractions_and_normals_without_duplicate_triangles() {
     let mut scratch = SurfaceScratch::default();
     let right = root().checked_offset([1, 0, 0]).unwrap();
     let left_mesh = surface_nets(
@@ -334,8 +333,9 @@ fn 跨块斜面复算相同单元的小数与法线但不重复输出三角形()
     assert!(triangle_cells(&left_mesh).is_disjoint(&triangle_cells(&right_mesh)));
 }
 
+// 世界两端的延拓顶点落在合法物理范围而非添加外部空气封口。
 #[test]
-fn 世界两端的延拓顶点落在合法物理范围而非添加外部空气封口() {
+fn world_edge_extension_stays_within_physical_bounds_without_air_caps() {
     let mut scratch = SurfaceScratch::default();
     for coord in [i64::MIN, i64::MAX] {
         let root = ChunkKey::containing(WorldPos::new(SpaceId(1), [coord; 3]));
@@ -358,8 +358,9 @@ fn 世界两端的延拓顶点落在合法物理范围而非添加外部空气�
     }
 }
 
+// 极远世界坐标的相同局部平面得到完全相同的几何。
 #[test]
-fn 极远世界坐标的相同局部平面得到完全相同的几何() {
+fn distant_world_coordinates_preserve_local_plane_geometry() {
     let far = ChunkKey::containing(WorldPos::new(SpaceId(1), [i64::MAX - 64, 0, i64::MIN + 64]));
     let mut scratch = SurfaceScratch::default();
     let near_mesh = surface_nets(
@@ -436,8 +437,9 @@ fn scratch_reuse_preserves_old_meshes_and_material_changes_preserve_geometry_bit
     assert_eq!(first.sources().run_id(), run());
 }
 
+// 零梯度奇点明确保留无唯一法线而不是制造默认朝向。
 #[test]
-fn 零梯度奇点明确保留无唯一法线而不是制造默认朝向() {
+fn zero_gradient_singularities_keep_normals_undefined_instead_of_inventing_a_direction() {
     let densities = std::array::from_fn(|index| {
         if (index % 4 + index / 4 % 4 + index / 16) % 2 == 0 {
             0
@@ -460,22 +462,53 @@ fn 零梯度奇点明确保留无唯一法线而不是制造默认朝向() {
     assert_eq!(vertex.normal(), None);
 }
 
+fn check_legal_densities_and_world_endpoints_produce_finite_valid_indices_and_nondegenerate_triangles(
+    densities: [u8; 64],
+    boundary: u8,
+) -> proptest::test_runner::TestCaseResult {
+    let (root, start) = match boundary {
+        1 => (
+            ChunkKey::containing(WorldPos::new(SpaceId(1), [i64::MIN; 3])),
+            0,
+        ),
+        2 => (
+            ChunkKey::containing(WorldPos::new(SpaceId(1), [i64::MAX; 3])),
+            28,
+        ),
+        _ => (root(), 14),
+    };
+    let mesh = surface_nets(
+        &sparse(root, start, &densities),
+        &mut SurfaceScratch::default(),
+    )
+    .unwrap();
+    assert_valid(&mesh);
+    if boundary != 0 {
+        for vertex in mesh.geometry().vertices() {
+            prop_assert!(
+                vertex
+                    .position()
+                    .into_iter()
+                    .all(|value| (0.0..=32.0).contains(&value))
+            );
+        }
+    }
+    if densities
+        .into_iter()
+        .any(|density| density < NaturalSample::SURFACE)
+    {
+        prop_assert!(!mesh.geometry().indices().is_empty());
+    }
+    Ok(())
+}
+
 proptest! {
+    // 任意合法密度及世界端点都产生有限合法索引与非退化三角形。
     #[test]
-    fn 任意合法密度及世界端点都产生有限合法索引与非退化三角形(
+    fn legal_densities_and_world_endpoints_produce_finite_valid_indices_and_nondegenerate_triangles(
         densities in prop::array::uniform::<_, 64>(any::<u8>()),
         boundary in 0_u8..3,
     ) {
-        let (root, start) = match boundary {
-            1 => (ChunkKey::containing(WorldPos::new(SpaceId(1), [i64::MIN; 3])), 0),
-            2 => (ChunkKey::containing(WorldPos::new(SpaceId(1), [i64::MAX; 3])), 28),
-            _ => (root(), 14),
-        };
-        let mesh = surface_nets(&sparse(root, start, &densities), &mut SurfaceScratch::default()).unwrap();
-        assert_valid(&mesh);
-        if boundary != 0 {
-            for vertex in mesh.geometry().vertices() { prop_assert!(vertex.position().into_iter().all(|value| (0.0..=32.0).contains(&value))); }
-        }
-        if densities.into_iter().any(|density| density < NaturalSample::SURFACE) { prop_assert!(!mesh.geometry().indices().is_empty()); }
+        check_legal_densities_and_world_endpoints_produce_finite_valid_indices_and_nondegenerate_triangles(densities, boundary)?;
     }
 }

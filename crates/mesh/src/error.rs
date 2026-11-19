@@ -74,6 +74,7 @@ pub enum MeshError {
     /// 受检空间运算失败。
     Space(SpaceError),
 }
+
 impl fmt::Display for MeshError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -116,6 +117,7 @@ impl fmt::Display for MeshError {
         }
     }
 }
+
 impl std::error::Error for MeshError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {

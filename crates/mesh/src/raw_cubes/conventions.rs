@@ -1,7 +1,5 @@
-use space::CHUNK_LEVEL;
+pub(super) use space::CHUNK_EDGE_U8 as CHUNK;
 use voxel::ChunkIndex;
-
-pub(super) const CHUNK: u8 = 1 << CHUNK_LEVEL;
 
 // 每轴先负后正，轴、邻接偏移、法线与四角绕序都由这个面身份派生。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -14,6 +12,7 @@ pub(super) enum Face {
     NegativeZ,
     PositiveZ,
 }
+
 impl Face {
     pub(super) const ALL: [Self; 6] = [
         Self::NegativeX,

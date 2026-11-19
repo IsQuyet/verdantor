@@ -5,6 +5,7 @@ pub(super) struct Domain {
     lower: [bool; 3],
     upper: [bool; 3],
 }
+
 impl Domain {
     pub(super) fn new(key: ChunkKey) -> Self {
         let min = key.origin().coords;
@@ -113,8 +114,9 @@ mod tests {
             .sum()
     }
 
+    // 内部区域不裁剪本地几何也不增加虚拟单元。
     #[test]
-    fn 内部区域不裁剪本地几何也不增加虚拟单元() {
+    fn interior_regions_preserve_geometry_without_virtual_cells() {
         let domain = Domain::new(key(0));
         let triangle = [[0.0; 3], [1.0, 0.0, 0.0], [1.0; 3]];
         assert_eq!(domain.starts(), [0; 3]);
@@ -122,8 +124,9 @@ mod tests {
         assert_eq!(domain.triangle([-1; 3], triangle), triangle);
     }
 
+    // 世界低端裁剪实际交线而不是逐顶点夹紧。
     #[test]
-    fn 世界低端裁剪实际交线而不是逐顶点夹紧() {
+    fn lower_world_boundary_clips_intersections_instead_of_clamping_vertices() {
         let domain = Domain::new(key(i64::MIN));
         assert_eq!(domain.starts(), [-1; 3]);
         let cell = [-1, 0, 0];
@@ -134,8 +137,9 @@ mod tests {
         assert!(polygon.iter().all(|point| point[0] >= 0.5));
     }
 
+    // 世界高端只保留物理范围内的三角形部分。
     #[test]
-    fn 世界高端只保留物理范围内的三角形部分() {
+    fn upper_world_boundary_retains_only_triangles_inside_physical_domain() {
         let domain = Domain::new(key(i64::MAX));
         assert_eq!(domain.starts(), [0; 3]);
         let polygon = domain.triangle([31, 0, 0], [[0.0; 3], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]);
@@ -144,8 +148,9 @@ mod tests {
         assert!(polygon.iter().all(|point| point[0] <= 0.5));
     }
 
+    // 三轴世界角裁剪保持原三角形平面且不留重复端点。
     #[test]
-    fn 三轴世界角裁剪保持原三角形平面且不留重复端点() {
+    fn world_corner_clipping_preserves_triangle_plane_without_duplicate_endpoints() {
         let domain = Domain::new(key(i64::MIN));
         let polygon = domain.triangle([-1; 3], [[0.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 0.0]]);
         assert_eq!(polygon.len(), 3);
@@ -155,8 +160,9 @@ mod tests {
         }
     }
 
+    // 同一裁剪边反向遍历得到逐位相同的交点。
     #[test]
-    fn 同一裁剪边反向遍历得到逐位相同的交点() {
+    fn reversed_clip_edges_produce_bit_identical_intersections() {
         let a = [0.13, 0.19, 0.51];
         let b = [0.91, 0.77, 0.32];
         assert_eq!(

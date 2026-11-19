@@ -1,4 +1,4 @@
-use space::CHUNK_LEVEL;
+use space::CHUNK_EDGE_I32 as CHUNK;
 use voxel::NaturalSample;
 
 use crate::{
@@ -12,8 +12,6 @@ use super::{
     conventions::{CORE_CORNERS, EDGES},
     decision::triangulate,
 };
-
-const CHUNK: i32 = 1 << CHUNK_LEVEL;
 
 /// 从同一份固定格心邻域提取 MC33 自然曲面，坐标相对归属 Chunk，单位为格。
 ///
@@ -63,6 +61,7 @@ struct Cell {
     fractions: [Option<[f64; 3]>; 13],
     vertices: [Option<u32>; 13],
 }
+
 impl Cell {
     fn new(
         index: [i32; 3],
@@ -220,8 +219,9 @@ mod tests {
 
     use super::*;
 
+    // 辅助点采用逆距离权重且等值角点使用精确极限。
     #[test]
-    fn 辅助点采用逆距离权重且等值角点使用精确极限() {
+    fn auxiliary_points_use_inverse_distance_weights_and_exact_isovalue_limits() {
         let samples = [NaturalSample::from_density(0, NonZeroU16::MIN); 8];
         assert_eq!(
             center(&samples).map(f64::to_bits),

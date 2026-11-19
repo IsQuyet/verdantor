@@ -7,6 +7,7 @@ pub(super) struct Rect {
     pub min: [f64; 2],
     pub max: [f64; 2],
 }
+
 impl Rect {
     pub fn intersection(self, other: Self) -> Option<Self> {
         let min = std::array::from_fn(|axis| self.min[axis].max(other.min[axis]));
@@ -26,6 +27,7 @@ pub struct BlockScratch {
     pub(super) cubes: CubeScratch,
     pub(super) difference: DifferenceScratch,
 }
+
 impl BlockScratch {
     /// 创建空缓冲，按实际输入和显式工作预算扩容并可跨任务复用。
     #[must_use]
@@ -85,6 +87,7 @@ pub(super) struct DifferenceScratch {
     pub cuts: Vec<f64>,
     pub intervals: Vec<[f64; 2]>,
 }
+
 impl DifferenceScratch {
     fn heap_bytes(&self) -> usize {
         self.occluders.capacity() * size_of::<Rect>()
@@ -174,8 +177,9 @@ mod tests {
     use super::{DifferenceScratch, Rect, ScratchBudget};
     use crate::MeshError;
 
+    // 三种覆盖缓冲共同计费并在扩容前拒绝。
     #[test]
-    fn 三种覆盖缓冲共同计费并在扩容前拒绝() {
+    fn coverage_buffers_share_budget_and_reject_before_growing() {
         let budget = ScratchBudget {
             fixed_bytes: 0,
             limit: 64,
@@ -219,8 +223,9 @@ mod tests {
         }
     }
 
+    // 倍增超过剩余预算时只预留预算内实际可用容量。
     #[test]
-    fn 倍增超过剩余预算时只预留预算内实际可用容量() {
+    fn buffer_growth_reserves_only_capacity_available_within_budget() {
         let budget = ScratchBudget {
             fixed_bytes: 0,
             limit: 3 * size_of::<f64>(),

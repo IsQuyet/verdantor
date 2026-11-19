@@ -16,6 +16,7 @@ pub struct ContactScratch {
     pub(super) next: Vec<Triangle>,
     pub(super) vertices: Vec<Option<u32>>,
 }
+
 impl ContactScratch {
     /// 当前保留的 Rust 缓冲载荷，不含输入与输出，也不含分配器元数据。
     #[must_use]
@@ -106,8 +107,9 @@ mod tests {
         }
     }
 
+    // 历史超限至多重试一次且先析构失败输出和释放全部容量。
     #[test]
-    fn 历史超限至多重试一次且先析构失败输出和释放全部容量() {
+    fn historical_budget_overflow_retries_once_after_dropping_output_and_capacity() {
         struct PrivateOutput<'a>(&'a Cell<usize>);
         impl Drop for PrivateOutput<'_> {
             fn drop(&mut self) {
@@ -140,8 +142,9 @@ mod tests {
         );
     }
 
+    // 空缓存的本次增长超限不因新建工作集反复重试。
     #[test]
-    fn 空缓存的本次增长超限不因新建工作集反复重试() {
+    fn fresh_scratch_budget_overflow_does_not_retry() {
         let mut scratch = ContactScratch::default();
         let mut calls = 0;
         let result = scratch.reclaim_on_budget::<()>(|scratch| {
@@ -165,8 +168,9 @@ mod tests {
         );
     }
 
+    // 正常成功保留历史容量且不重复计算。
     #[test]
-    fn 正常成功保留历史容量且不重复计算() {
+    fn successful_attempt_preserves_capacity_without_recomputing() {
         let mut scratch = historical_scratch();
         let heap_bytes = scratch.memory_usage().heap_bytes;
         let mut calls = 0;
@@ -179,8 +183,9 @@ mod tests {
         assert_eq!(scratch.memory_usage().heap_bytes, heap_bytes);
     }
 
+    // 非预算错误不重试也不清空历史容量。
     #[test]
-    fn 非预算错误不重试也不清空历史容量() {
+    fn non_budget_failure_preserves_capacity_without_retrying() {
         let mut scratch = historical_scratch();
         let heap_bytes = scratch.memory_usage().heap_bytes;
         let mut calls = 0;
@@ -193,8 +198,9 @@ mod tests {
         assert_eq!(scratch.memory_usage().heap_bytes, heap_bytes);
     }
 
+    // 候选盒在超预算时不增长缓冲。
     #[test]
-    fn 候选盒在超预算时不增长缓冲() {
+    fn candidate_box_rejection_does_not_grow_buffer() {
         let mut boxes = Vec::new();
         let required = size_of::<SolidBox>();
         let limit = required - 1;
@@ -214,8 +220,9 @@ mod tests {
         assert!(boxes.is_empty());
     }
 
+    // 碎片和已用输出共同核算且拒绝前不分配。
     #[test]
-    fn 碎片和已用输出共同核算且拒绝前不分配() {
+    fn fragment_budget_includes_output_and_rejects_before_allocating() {
         let mut fragments = Vec::new();
         let used = 1024;
         let required = used + size_of::<Triangle>();

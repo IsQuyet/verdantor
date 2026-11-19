@@ -13,13 +13,15 @@ use std::{
 
 use content::{
     BlockState, Coexistence, CompiledContent, ContentChunk, DefinitionBody, DefinitionChange,
-    Manifest, PackSource, QuarterTurn, ShapeBox, StableName, SurfaceParameters, TexturePeriod,
-    TextureSource, compile,
+    Manifest, PackSource, QuarterTurn, SOURCE_FORMAT_VERSION, ShapeBox, StableName,
+    SurfaceParameters, TexturePeriod, TextureSource, compile,
 };
+
 use mesh::{
     BlockMesh, BlockNeighborhood, BlockScratch, CubeFace, CubeNeighborhood, CubeScratch, MeshError,
     block_mesh, greedy_cubes,
 };
+
 use proptest::prelude::*;
 use space::{ChunkKey, SpaceId, WorldPos};
 use voxel::{BlockId, ChunkData, ChunkIndex, Lookup, VoxelSample};
@@ -27,6 +29,8 @@ use world_state::{
     ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch, StateError,
     WorldId, WorldRun,
 };
+
+use super::fixtures::{Placed, TURNS, part, root};
 
 const NORMALS: [[i32; 3]; 6] = [
     [-1, 0, 0],
@@ -36,33 +40,8 @@ const NORMALS: [[i32; 3]; 6] = [
     [0, 0, -1],
     [0, 0, 1],
 ];
-const TURNS: [QuarterTurn; 4] = [
-    QuarterTurn::R0,
-    QuarterTurn::R90,
-    QuarterTurn::R180,
-    QuarterTurn::R270,
-];
+
 type TinyFace = ([i32; 3], [i32; 3], usize, u32, u16);
-
-#[derive(Clone, Copy)]
-struct Placed {
-    cell: [i32; 3],
-    kind: &'static str,
-    turn: QuarterTurn,
-}
-impl Placed {
-    fn new(cell: [i32; 3], kind: &'static str) -> Self {
-        Self {
-            cell,
-            kind,
-            turn: QuarterTurn::R0,
-        }
-    }
-}
-
-fn root() -> ChunkKey {
-    ChunkKey::new(SpaceId(1), [0; 3]).unwrap()
-}
 
 fn run() -> WorldRun {
     WorldRun {
@@ -76,10 +55,6 @@ fn period() -> TexturePeriod {
         cells: NonZeroU32::new(3).unwrap(),
         repeats: NonZeroU16::new(2).unwrap(),
     }
-}
-
-fn part(min: [f64; 3], max: [f64; 3]) -> ShapeBox {
-    ShapeBox { min, max }
 }
 
 fn raw_boxes(kind: &str) -> Vec<ShapeBox> {
@@ -165,7 +140,7 @@ fn content() -> Arc<CompiledContent> {
     Arc::new(
         compile(&[PackSource {
             manifest: Manifest {
-                format_version: 4,
+                format_version: SOURCE_FORMAT_VERSION,
                 id: "test".into(),
                 dependencies: vec![],
             },
@@ -197,7 +172,7 @@ fn content_with_complex_contact_cover() -> Arc<CompiledContent> {
     Arc::new(
         compile(&[PackSource {
             manifest: Manifest {
-                format_version: 4,
+                format_version: SOURCE_FORMAT_VERSION,
                 id: "test".into(),
                 dependencies: vec![],
             },
@@ -412,8 +387,9 @@ fn area(mesh: &BlockMesh, face: CubeFace, plane: f64) -> f64 {
         .sum()
 }
 
+// 四种旋转台阶的实体边界表面与绕序符合独立oracle。
 #[test]
-fn 四种旋转台阶的实体边界表面与绕序符合独立oracle() {
+fn rotated_steps_match_the_independent_solid_boundary_surface_and_winding_oracle() {
     let content = content();
     for turn in TURNS {
         let placed = [Placed {
@@ -427,8 +403,9 @@ fn 四种旋转台阶的实体边界表面与绕序符合独立oracle() {
     }
 }
 
+// cube与台阶和薄墙只减去实际接触覆盖。
 #[test]
-fn cube与台阶和薄墙只减去实际接触覆盖() {
+fn cubes_steps_and_thin_walls_remove_only_actual_contact_coverage() {
     let content = content();
     for (kind, cell, turn) in [
         ("step", [9, 8, 8], QuarterTurn::R0),
@@ -448,8 +425,9 @@ fn cube与台阶和薄墙只减去实际接触覆盖() {
     }
 }
 
+// 窗框不会把cube接触面开口填满或错误整面剔除。
 #[test]
-fn 窗框不会把cube接触面开口填满或错误整面剔除() {
+fn window_openings_do_not_fill_or_cull_entire_cube_contact_faces() {
     let content = content();
     let placed = [
         Placed::new([8; 3], "cube"),
@@ -462,8 +440,9 @@ fn 窗框不会把cube接触面开口填满或错误整面剔除() {
     assert_eq!(area(&mesh, CubeFace::NegativeX, 9.0), 0.0);
 }
 
+// template之间保留未覆盖面和格内台阶面。
 #[test]
-fn template之间保留未覆盖面和格内台阶面() {
+fn template_contacts_preserve_uncovered_faces_and_internal_step_surfaces() {
     let content = content();
     for other in ["step", "window", "wall", "slab", "cube"] {
         let placed = [Placed::new([8; 3], "step"), Placed::new([9, 8, 8], other)];
@@ -492,8 +471,9 @@ fn template之间保留未覆盖面和格内台阶面() {
     assert_eq!(expand(&mesh), oracle(&content, &placed));
 }
 
+// 重叠组件的并集不输出盒内相接或重叠面。
 #[test]
-fn 重叠组件的并集不输出盒内相接或重叠面() {
+fn overlapping_parts_do_not_emit_internal_contact_or_overlap_faces() {
     let content = content();
     let placed = [Placed::new([8; 3], "overlap")];
     let mesh = block_mesh(
@@ -513,8 +493,9 @@ fn 重叠组件的并集不输出盒内相接或重叠面() {
     );
 }
 
+// 合并cube大面跨多个部分遮挡仍精确且不重复。
 #[test]
-fn 合并cube大面跨多个部分遮挡仍精确且不重复() {
+fn merged_cube_faces_preserve_exact_nonduplicated_partial_occlusion() {
     let content = content();
     let mut placed = Vec::new();
     for z in 7..11 {
@@ -537,8 +518,9 @@ fn 合并cube大面跨多个部分遮挡仍精确且不重复() {
     assert_eq!(expand(&mesh), oracle(&content, &placed));
 }
 
+// 六向跨chunk部分遮挡只输出根块所有者。
 #[test]
-fn 六向跨chunk部分遮挡只输出根块所有者() {
+fn partial_occlusion_across_all_chunk_faces_publishes_only_root_owned_geometry() {
     let content = content();
     for normal in NORMALS {
         let axis = normal.iter().position(|&value| value != 0).unwrap();
@@ -558,8 +540,9 @@ fn 六向跨chunk部分遮挡只输出根块所有者() {
     }
 }
 
+// 完整邻域只查询一次并冻结全部27块且支持corner实际形状。
 #[test]
-fn 完整邻域只查询一次并冻结全部27块且支持corner实际形状() {
+fn full_neighborhoods_freeze_all_27_chunks_once_and_expose_real_corner_shapes() {
     let content = content();
     let placed = Placed::new([0; 3], "step");
     let mut calls = HashMap::new();
@@ -590,8 +573,9 @@ fn 完整邻域只查询一次并冻结全部27块且支持corner实际形状() 
     }
 }
 
+// 面邻域保持七块合同且未绑定corner不是空气。
 #[test]
-fn 面邻域保持七块合同且未绑定corner不是空气() {
+fn face_neighborhoods_keep_seven_dependencies_and_do_not_treat_unbound_corners_as_air() {
     let content = content();
     let placed = [Placed::new([8; 3], "window")];
     let mut calls = 0;
@@ -616,8 +600,9 @@ fn 面邻域保持七块合同且未绑定corner不是空气() {
     assert_eq!(mesh.sources().len(), 7);
 }
 
+// 合法根块及全部26邻居缺失都拒绝即使根块是空气。
 #[test]
-fn 合法根块及全部26邻居缺失都拒绝即使根块是空气() {
+fn air_roots_still_reject_missing_roots_and_every_legal_neighbor() {
     let content = content();
     for dz in -1..=1 {
         for dy in -1..=1 {
@@ -640,8 +625,9 @@ fn 合法根块及全部26邻居缺失都拒绝即使根块是空气() {
     }
 }
 
+// 对角来源的错区域运行和内容都拒绝。
 #[test]
-fn 对角来源的错区域运行和内容都拒绝() {
+fn wrong_chunks_runs_and_content_in_corner_sources_are_rejected() {
     let content = content();
     let corner = root().checked_offset([-1; 3]).unwrap();
     let baseline = snapshot(corner, &content, ChunkData::uniform(VoxelSample::AIR));
@@ -691,8 +677,9 @@ fn 对角来源的错区域运行和内容都拒绝() {
     }
 }
 
+// 世界边界不伪造邻居且template边界保持开放。
 #[test]
-fn 世界边界不伪造邻居且template边界保持开放() {
+fn world_boundaries_do_not_fabricate_neighbors_and_keep_template_faces_open() {
     let content = content();
     for coords in [[i64::MIN; 3], [i64::MAX; 3], [i64::MIN, 0, i64::MAX]] {
         let key = ChunkKey::containing(WorldPos::new(SpaceId(1), coords));
@@ -725,8 +712,9 @@ fn 世界边界不伪造邻居且template边界保持开放() {
     }
 }
 
+// 冻结来源仅依赖方块列并识别对角方块变更。
 #[test]
-fn 冻结来源仅依赖方块列并识别对角方块变更() {
+fn frozen_sources_depend_only_on_blocks_and_detect_diagonal_block_changes() {
     let content = content();
     let placed = [Placed::new([8; 3], "step")];
     let mut current = HashMap::new();
@@ -777,8 +765,9 @@ fn 冻结来源仅依赖方块列并识别对角方块变更() {
     assert_eq!(expand(&again), oracle(&content, &placed));
 }
 
+// 输出预算包含完整共享载荷和来源且精确边界可交付。
 #[test]
-fn 输出预算包含完整共享载荷和来源且精确边界可交付() {
+fn output_budgets_include_all_shared_payloads_and_sources_and_accept_exact_limits() {
     let content = content();
     let placed = [
         Placed::new([8; 3], "cube"),
@@ -805,8 +794,9 @@ fn 输出预算包含完整共享载荷和来源且精确边界可交付() {
     assert_eq!(expand(&mesh), oracle(&content, &placed));
 }
 
+// 空结果保留来源并且固定载荷同样受预算约束。
 #[test]
-fn 空结果保留来源并且固定载荷同样受预算约束() {
+fn empty_results_keep_sources_and_fixed_payloads_still_obey_output_budgets() {
     let content = content();
     let input = neighborhood(root(), &content, &[]);
     let mut scratch = BlockScratch::default();
@@ -830,8 +820,9 @@ fn 空结果保留来源并且固定载荷同样受预算约束() {
     );
 }
 
+// 工作预算在分配固定cube缓冲前检查。
 #[test]
-fn 工作预算在分配固定cube缓冲前检查() {
+fn scratch_budgets_are_checked_before_allocating_fixed_cube_buffers() {
     let content = content();
     let input = neighborhood(root(), &content, &[]);
     let mut scratch = BlockScratch::default();
@@ -844,8 +835,9 @@ fn 工作预算在分配固定cube缓冲前检查() {
     assert_eq!(scratch.memory_usage().total_bytes(), limit);
 }
 
+// 零输出复杂接触覆盖不能绕过独立工作预算且可完整重试。
 #[test]
-fn 零输出复杂接触覆盖不能绕过独立工作预算且可完整重试() {
+fn zero_output_complex_contacts_obey_scratch_budgets_and_can_retry_completely() {
     let content = content_with_complex_contact_cover();
     let cube = content.block_id("test:cube").unwrap();
     let complex = content.block_id("test:complex").unwrap();
@@ -903,8 +895,9 @@ fn 零输出复杂接触覆盖不能绕过独立工作预算且可完整重试()
     assert_eq!(scratch.memory_usage().total_bytes(), retained);
 }
 
+// 格内合法但根块坐标下退化的薄片明确拒绝。
 #[test]
-fn 格内合法但根块坐标下退化的薄片明确拒绝() {
+fn locally_valid_thin_fragments_degenerate_at_root_coordinates_are_rejected() {
     let content = content();
     let placed = [Placed::new([8; 3], "precision")];
     let input = neighborhood(root(), &content, &placed);
@@ -916,33 +909,49 @@ fn 格内合法但根块坐标下退化的薄片明确拒绝() {
     );
 }
 
+fn check_random_shapes_rotations_and_neighbor_combinations_match_the_independent_solid_boundary_oracle(
+    blocks: &[(u8, usize)],
+) -> proptest::test_runner::TestCaseResult {
+    let content = content();
+    let mut placed = Vec::new();
+    for (index, &(kind, turn)) in blocks.iter().enumerate() {
+        if kind == 0 {
+            continue;
+        }
+        let kind = ["cube", "step", "wall", "window", "overlap", "slab"][usize::from(kind - 1)];
+        let x = i32::try_from(index % 3).unwrap();
+        let y = i32::try_from((index / 3) % 3).unwrap();
+        let z = i32::try_from(index / 9).unwrap();
+        placed.push(Placed {
+            cell: [30 + x, 30 + y, 30 + z],
+            kind,
+            turn: if kind == "cube" {
+                QuarterTurn::R0
+            } else {
+                TURNS[turn]
+            },
+        });
+    }
+    let input = neighborhood(root(), &content, &placed);
+    let mesh = block_mesh(&input, &mut BlockScratch::default(), usize::MAX, usize::MAX).unwrap();
+    prop_assert_eq!(expand(&mesh), oracle(&content, &placed));
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
+    // 随机形状朝向与邻格组合符合独立实体边界oracle。
     #[test]
-    fn 随机形状朝向与邻格组合符合独立实体边界oracle(
+    fn random_shapes_rotations_and_neighbor_combinations_match_the_independent_solid_boundary_oracle(
         blocks in prop::collection::vec((0_u8..7, 0_usize..4), 27),
     ) {
-        let content = content();
-        let mut placed = Vec::new();
-        for (index, &(kind, turn)) in blocks.iter().enumerate() {
-            if kind == 0 { continue; }
-            let kind = ["cube", "step", "wall", "window", "overlap", "slab"][usize::from(kind - 1)];
-            let x = i32::try_from(index % 3).unwrap();
-            let y = i32::try_from((index / 3) % 3).unwrap();
-            let z = i32::try_from(index / 9).unwrap();
-            placed.push(Placed {
-                cell: [30 + x, 30 + y, 30 + z], kind,
-                turn: if kind == "cube" { QuarterTurn::R0 } else { TURNS[turn] },
-            });
-        }
-        let input = neighborhood(root(), &content, &placed);
-        let mesh = block_mesh(&input, &mut BlockScratch::default(), usize::MAX, usize::MAX).unwrap();
-        prop_assert_eq!(expand(&mesh), oracle(&content, &placed));
+        check_random_shapes_rotations_and_neighbor_combinations_match_the_independent_solid_boundary_oracle(&blocks)?;
     }
 }
 
+// 独立cube接口跳过template且不把它当整格遮挡。
 #[test]
-fn 独立cube接口跳过template且不把它当整格遮挡() {
+fn standalone_cube_extraction_skips_templates_without_treating_them_as_full_cell_occluders() {
     let content = content();
     let placed = [Placed::new([8; 3], "cube"), Placed::new([9, 8, 8], "step")];
     let input = CubeNeighborhood::gather(root(), |key| {
