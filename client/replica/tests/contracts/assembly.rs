@@ -757,6 +757,143 @@ fn advancing_observation_cannot_regress_regions_or_change_payload_for_the_same_c
     assert_eq!(density(replica.confirmed(), 0), Some(255));
 }
 
+// 重复结果必须携带相同的 Brick 历史，不能只核对载荷与列来源。
+#[test]
+fn duplicate_results_reject_conflicting_brick_history() {
+    let now = Instant::now();
+    let mut replica = replica();
+    let original = snapshot(0, 1, 200);
+    replica
+        .receive_chunk(
+            ChunkResult {
+                batch: batch(subscription(1), 1),
+                snapshot: original.clone(),
+            },
+            now,
+        )
+        .unwrap();
+    let conflicting = ChunkSnapshot::new(
+        original.key(),
+        original.generation(),
+        original.data().clone(),
+        original.column_versions(),
+        original.changed_at(),
+        world_state::BrickChanges::BASELINE,
+    )
+    .unwrap();
+    assert!(matches!(
+        replica.receive_chunk(
+            ChunkResult {
+                batch: batch(subscription(1), 1),
+                snapshot: conflicting,
+            },
+            now,
+        ),
+        Err(ReplicaError::ConflictingResult { .. })
+    ));
+}
+
+// 替换不能回退任一槽位历史，净载荷变化必须有晚于旧区域状态的记录。
+#[test]
+fn replacements_validate_brick_history_and_allow_equal_payload_with_newer_history() {
+    let now = Instant::now();
+    for (sequence, density, changes, accepted) in [
+        (
+            2,
+            200,
+            world_state::BrickChanges::uniform(CommitSeq::new(2)),
+            true,
+        ),
+        (2, 200, world_state::BrickChanges::BASELINE, false),
+        (
+            2,
+            180,
+            world_state::BrickChanges::uniform(CommitSeq::new(1)),
+            false,
+        ),
+        (
+            2,
+            180,
+            world_state::BrickChanges::uniform(CommitSeq::new(2)),
+            true,
+        ),
+        (
+            2,
+            200,
+            world_state::BrickChanges::BASELINE
+                .advanced(
+                    CommitSeq::new(1),
+                    [u64::MAX, u64::MAX, u64::MAX ^ (1 << 63)],
+                )
+                .unwrap(),
+            false,
+        ),
+        (1, 200, world_state::BrickChanges::BASELINE, false),
+    ] {
+        let mut replica = replica();
+        replica
+            .receive_control(
+                manifest(
+                    subscription(1),
+                    1,
+                    BatchChange::Snapshot { at: at(1) },
+                    &[0],
+                ),
+                now,
+            )
+            .unwrap();
+        replica
+            .receive_chunk(packet(subscription(1), 1, 0, 1, 200), now)
+            .unwrap();
+        let candidate = replica.prepare(now).unwrap().unwrap();
+        replica.adopt(candidate, now).unwrap();
+        replica
+            .receive_control(
+                manifest(
+                    subscription(1),
+                    2,
+                    BatchChange::Delta {
+                        base: at(1),
+                        target: at(2),
+                    },
+                    &[0],
+                ),
+                now,
+            )
+            .unwrap();
+        let next = snapshot(0, sequence, density);
+        let next = ChunkSnapshot::new(
+            next.key(),
+            next.generation(),
+            next.data().clone(),
+            next.column_versions(),
+            next.changed_at(),
+            changes,
+        )
+        .unwrap();
+        replica
+            .receive_chunk(
+                ChunkResult {
+                    batch: batch(subscription(1), 2),
+                    snapshot: next,
+                },
+                now,
+            )
+            .unwrap();
+        if accepted {
+            let candidate = replica.prepare(now).unwrap().unwrap();
+            replica.adopt(candidate, now).unwrap();
+            assert_eq!(replica.confirmed().at(), Some(at(2)));
+        } else {
+            assert!(matches!(
+                replica.prepare(now),
+                Err(ReplicaError::ConflictingResult { .. })
+            ));
+            assert_eq!(replica.confirmed().at(), Some(at(1)));
+        }
+    }
+}
+
 // 进程内传输与副本使用同一套跨流装配规则。
 #[test]
 fn local_transport_and_replica_share_cross_stream_assembly_rules() {

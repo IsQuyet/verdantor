@@ -9,7 +9,7 @@ use bevy_ecs::prelude::Resource;
 use content::CompiledContent;
 use net::{BatchChange, BatchId, BatchManifest, ChunkResult, ServerControl, SubscriptionId};
 use space::ChunkKey;
-use voxel::{ChunkIndex, ColumnKind};
+use voxel::{BrickPosition, ChunkIndex, ColumnKind};
 use world_state::{ChunkSnapshot, CommitPoint, WorldRun};
 
 use crate::{ConfirmedView, PreparedBatch, ReplicaError, ReplicaLimits};
@@ -553,21 +553,20 @@ fn validate_replacement(
         Ok(Ordering::Equal) if same_result(previous, next) => return Ok(()),
         _ => return Err(conflict),
     }
-    let unchanged = [ColumnKind::Natural, ColumnKind::Block, ColumnKind::Liquid].map(|column| {
-        previous.same_column(next, column)
-            && !previous
-                .data()
-                .data()
-                .shares_column(next.data().data(), column)
-    });
-    if unchanged.into_iter().any(|unchanged| unchanged)
-        && !ChunkIndex::all().all(|index| {
-            let left = previous.data().data().get(index);
-            let right = next.data().data().get(index);
-            (!unchanged[ColumnKind::Natural.index()] || left.natural == right.natural)
-                && (!unchanged[ColumnKind::Block.index()] || left.block == right.block)
-                && (!unchanged[ColumnKind::Liquid.index()] || left.liquid == right.liquid)
-        })
+    let differences = previous.data().data().differing_bricks(next.data().data());
+    for column in [ColumnKind::Natural, ColumnKind::Block, ColumnKind::Liquid] {
+        for position in BrickPosition::all() {
+            let before = previous.brick_changes().at(column, position).value();
+            let after = next.brick_changes().at(column, position).value();
+            let differs = differences[column.index()] & (1 << position.linear()) != 0;
+            if after < before || (differs && after <= previous.changed_at().seq().value()) {
+                return Err(conflict);
+            }
+        }
+    }
+    if [ColumnKind::Natural, ColumnKind::Block, ColumnKind::Liquid]
+        .into_iter()
+        .any(|column| previous.same_column(next, column) && differences[column.index()] != 0)
     {
         return Err(conflict);
     }
@@ -579,6 +578,7 @@ fn same_result(left: &ChunkSnapshot, right: &ChunkSnapshot) -> bool {
         || left.generation() != right.generation()
         || left.changed_at() != right.changed_at()
         || left.column_versions() != right.column_versions()
+        || left.brick_changes() != right.brick_changes()
         || left.data().content().id() != right.data().content().id()
     {
         return false;
