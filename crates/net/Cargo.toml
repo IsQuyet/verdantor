@@ -18,5 +18,9 @@ world-state = { path = "../world-state" }
 blake3.workspace = true
 voxel = { path = "../voxel" }
 
+[[test]]
+name = "contracts"
+path = "tests/contracts/mod.rs"
+
 [lints]
 workspace = true

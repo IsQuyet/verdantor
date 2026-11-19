@@ -1,6 +1,4 @@
-use std::fmt;
-
-use crate::{ChunkResult, ClientControl, ServerControl};
+use crate::{ChunkResult, ClientControl, ReceiveError, ServerControl};
 
 /// 连接是否可以直接共享进程内不可变载荷。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,7 +11,7 @@ pub enum PayloadSharing {
 
 /// 发送失败始终归还未接纳的原消息，调用方决定重试或使相应交付失效。
 #[derive(Debug)]
-pub enum SendError<M> {
+pub enum SendRejected<M> {
     /// 当前条目或字节容量不足，不等待消费者。
     Full(M),
     /// 单条消息已超过字节上限，等待不会使其可发送。
@@ -21,7 +19,8 @@ pub enum SendError<M> {
     /// 接收端已退出。
     Disconnected(M),
 }
-impl<M> SendError<M> {
+
+impl<M> SendRejected<M> {
     /// 收回尚未交付的消息。
     #[must_use]
     pub fn into_message(self) -> M {
@@ -30,24 +29,6 @@ impl<M> SendError<M> {
         }
     }
 }
-
-/// 非阻塞接收状态，不把空队列与断开混为一谈。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReceiveError {
-    /// 当前没有可交付消息。
-    Empty,
-    /// 发送端退出且队列已经排空。
-    Disconnected,
-}
-impl fmt::Display for ReceiveError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Empty => "传输当前没有消息",
-            Self::Disconnected => "传输已经断开",
-        })
-    }
-}
-impl std::error::Error for ReceiveError {}
 
 /// 客户端使用的窄传输能力，不提供权威世界查询旁路。
 ///
@@ -66,7 +47,7 @@ pub trait ClientTransport {
         clippy::result_large_err,
         reason = "背压按值退还原消息，不在容量不足时额外分配错误载荷"
     )]
-    fn try_send(&mut self, message: ClientControl) -> Result<(), SendError<ClientControl>>;
+    fn try_send(&mut self, message: ClientControl) -> Result<(), SendRejected<ClientControl>>;
 
     /// 取得下一条可靠有序控制消息。
     ///
@@ -93,7 +74,10 @@ pub trait ServerTransport {
     /// # Errors
     ///
     /// 满队列、单条超限或断开时归还原消息。
-    fn try_send_control(&mut self, message: ServerControl) -> Result<(), SendError<ServerControl>>;
+    fn try_send_control(
+        &mut self,
+        message: ServerControl,
+    ) -> Result<(), SendRejected<ServerControl>>;
 
     /// 接纳一份区域结果，不承诺其与控制流的相对到达顺序。
     ///
@@ -104,7 +88,7 @@ pub trait ServerTransport {
         clippy::result_large_err,
         reason = "背压按值退还原消息，不在容量不足时额外分配错误载荷"
     )]
-    fn try_send_chunk(&mut self, message: ChunkResult) -> Result<(), SendError<ChunkResult>>;
+    fn try_send_chunk(&mut self, message: ChunkResult) -> Result<(), SendRejected<ChunkResult>>;
 
     /// 取得下一条客户端控制消息。
     ///

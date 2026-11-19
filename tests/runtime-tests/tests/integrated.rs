@@ -21,7 +21,7 @@ use host::{
 };
 use net::{
     ChunkResult, ClientControl, ClientTransport, LocalClient, LocalLimits, LocalServer,
-    PayloadSharing, QueueLimits, ReceiveError, SendError, ServerControl, ServerTransport,
+    PayloadSharing, QueueLimits, ReceiveError, SendRejected, ServerControl, ServerTransport,
     SessionId, SubscriptionId, local_connection,
 };
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -87,10 +87,13 @@ impl ServerTransport for PanickingTransport {
     fn payload_sharing(&self) -> PayloadSharing {
         self.inner.payload_sharing()
     }
-    fn try_send_control(&mut self, message: ServerControl) -> Result<(), SendError<ServerControl>> {
+    fn try_send_control(
+        &mut self,
+        message: ServerControl,
+    ) -> Result<(), SendRejected<ServerControl>> {
         self.inner.try_send_control(message)
     }
-    fn try_send_chunk(&mut self, message: ChunkResult) -> Result<(), SendError<ChunkResult>> {
+    fn try_send_chunk(&mut self, message: ChunkResult) -> Result<(), SendRejected<ChunkResult>> {
         self.inner.try_send_chunk(message)
     }
     fn try_receive(&mut self) -> Result<ClientControl, ReceiveError> {

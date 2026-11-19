@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc, time::Instant};
 use bevy_ecs::prelude::Resource;
 use content::CompiledContent;
 use net::{
-    ClientControl, ClientTransport, ReceiveError, SendError, ServerControl, SessionId,
+    ClientControl, ClientTransport, ReceiveError, SendRejected, ServerControl, SessionId,
     SubscriptionId,
 };
 use space::VoxelBox;
@@ -431,9 +431,9 @@ fn send_one(link: &mut Link, message: ClientControl) -> Result<bool, ClientFault
     match transport.try_send(message) {
         Ok(()) => Ok(true),
         // 需求事实仍由组持有，下次按最新事实重建控制消息，不另建无界重试队列。
-        Err(SendError::Full(_)) => Ok(false),
-        Err(SendError::TooLarge(_)) => Err(ClientFault::MessageTooLarge),
-        Err(SendError::Disconnected(_)) => {
+        Err(SendRejected::Full(_)) => Ok(false),
+        Err(SendRejected::TooLarge(_)) => Err(ClientFault::MessageTooLarge),
+        Err(SendRejected::Disconnected(_)) => {
             *link = Link::Disconnected;
             Ok(false)
         }

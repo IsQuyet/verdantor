@@ -1,0 +1,7 @@
+//! 公共协议构造及进程内通道的顺序、容量、共享和关闭语义。
+
+mod capacity;
+mod fixtures;
+mod lifecycle;
+mod manifest;
+mod transport;

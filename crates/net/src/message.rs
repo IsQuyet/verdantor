@@ -1,9 +1,9 @@
-use std::{cmp::Ordering, fmt};
+use std::cmp::Ordering;
 
 use space::{ChunkKey, VoxelBox};
-use world_state::{ChunkSnapshot, CommitPoint, StateError};
+use world_state::{ChunkSnapshot, CommitPoint};
 
-use crate::{BatchId, SubscriptionId};
+use crate::{BatchId, ManifestError, SubscriptionId};
 
 /// 一个批次的适用基底与目标观察切点，不以区域最近变化充当整组切点。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +21,7 @@ pub enum BatchChange {
         target: CommitPoint,
     },
 }
+
 impl BatchChange {
     /// 本批完成后的组观察切点。
     #[must_use]
@@ -28,34 +29,6 @@ impl BatchChange {
         match self {
             Self::Snapshot { at } => at,
             Self::Delta { target, .. } => target,
-        }
-    }
-}
-
-/// 清单不满足完整性模型，不能进入传输或装配。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ManifestError {
-    /// 同一结果不能在必要集合中出现两次。
-    DuplicateChunk,
-    /// 增量目标必须严格晚于同运行基底。
-    InvalidProgress,
-    /// 基底与目标不属于同一世界运行。
-    State(StateError),
-}
-impl fmt::Display for ManifestError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DuplicateChunk => formatter.write_str("事务清单包含重复区域"),
-            Self::InvalidProgress => formatter.write_str("增量目标必须晚于基底"),
-            Self::State(error) => write!(formatter, "事务清单来源错误：{error}"),
-        }
-    }
-}
-impl std::error::Error for ManifestError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::State(error) => Some(error),
-            _ => None,
         }
     }
 }
@@ -70,6 +43,7 @@ pub struct BatchManifest {
     change: BatchChange,
     required: Box<[ChunkKey]>,
 }
+
 impl BatchManifest {
     /// 构造唯一、按空间身份排序的必要集合。
     ///

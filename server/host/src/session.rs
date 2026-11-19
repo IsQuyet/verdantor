@@ -4,7 +4,7 @@ use std::{
 };
 
 use net::{
-    BatchChange, BatchId, BatchManifest, ChunkResult, ClientControl, ReceiveError, SendError,
+    BatchChange, BatchId, BatchManifest, ChunkResult, ClientControl, ReceiveError, SendRejected,
     ServerControl, ServerTransport, SessionId, SubscriptionId,
 };
 use space::{CHUNK_LEVEL, ChunkKey, VoxelBox};
@@ -113,12 +113,12 @@ impl Delivery {
         if let Some(control) = self.control.take() {
             match transport.try_send_control(control) {
                 Ok(()) => *budget -= 1,
-                Err(SendError::Full(control)) => {
+                Err(SendRejected::Full(control)) => {
                     self.control = Some(control);
                     return Ok(false);
                 }
-                Err(SendError::TooLarge(_)) => return Err(DisconnectReason::MessageTooLarge),
-                Err(SendError::Disconnected(_)) => return Err(DisconnectReason::PeerClosed),
+                Err(SendRejected::TooLarge(_)) => return Err(DisconnectReason::MessageTooLarge),
+                Err(SendRejected::Disconnected(_)) => return Err(DisconnectReason::PeerClosed),
             }
         }
         while *budget != 0 {
@@ -131,15 +131,15 @@ impl Delivery {
             };
             match transport.try_send_chunk(result) {
                 Ok(()) => *budget -= 1,
-                Err(SendError::Full(result)) => {
+                Err(SendRejected::Full(result)) => {
                     self.return_front(DeliveryChunk {
                         result,
                         payload_bytes,
                     })?;
                     return Ok(false);
                 }
-                Err(SendError::TooLarge(_)) => return Err(DisconnectReason::MessageTooLarge),
-                Err(SendError::Disconnected(_)) => return Err(DisconnectReason::PeerClosed),
+                Err(SendRejected::TooLarge(_)) => return Err(DisconnectReason::MessageTooLarge),
+                Err(SendRejected::Disconnected(_)) => return Err(DisconnectReason::PeerClosed),
             }
         }
         Ok(self.control.is_none() && self.chunks.is_empty())
@@ -414,15 +414,15 @@ mod tests {
         Disconnected,
     }
     impl Attempt {
-        fn apply<M>(self, message: M, accepted: &mut Vec<M>) -> Result<(), SendError<M>> {
+        fn apply<M>(self, message: M, accepted: &mut Vec<M>) -> Result<(), SendRejected<M>> {
             match self {
                 Self::Accept => {
                     accepted.push(message);
                     Ok(())
                 }
-                Self::Full => Err(SendError::Full(message)),
-                Self::TooLarge => Err(SendError::TooLarge(message)),
-                Self::Disconnected => Err(SendError::Disconnected(message)),
+                Self::Full => Err(SendRejected::Full(message)),
+                Self::TooLarge => Err(SendRejected::TooLarge(message)),
+                Self::Disconnected => Err(SendRejected::Disconnected(message)),
             }
         }
     }
@@ -442,14 +442,17 @@ mod tests {
         fn try_send_control(
             &mut self,
             message: ServerControl,
-        ) -> Result<(), SendError<ServerControl>> {
+        ) -> Result<(), SendRejected<ServerControl>> {
             self.control_attempts
                 .pop_front()
                 .unwrap_or_default()
                 .apply(message, &mut self.controls)
         }
 
-        fn try_send_chunk(&mut self, message: ChunkResult) -> Result<(), SendError<ChunkResult>> {
+        fn try_send_chunk(
+            &mut self,
+            message: ChunkResult,
+        ) -> Result<(), SendRejected<ChunkResult>> {
             self.chunk_attempts
                 .pop_front()
                 .unwrap_or_default()

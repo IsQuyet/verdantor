@@ -12,8 +12,8 @@ use bevy_app::App;
 use content::ContentChunk;
 use net::{
     BatchChange, BatchManifest, ChunkResult, ClientControl, ClientTransport, LocalClient,
-    LocalLimits, LocalServer, PayloadSharing, QueueLimits, ReceiveError, SendError, ServerControl,
-    ServerTransport, SessionId, SubscriptionId, local_connection,
+    LocalLimits, LocalServer, PayloadSharing, QueueLimits, ReceiveError, SendRejected,
+    ServerControl, ServerTransport, SessionId, SubscriptionId, local_connection,
 };
 use replica::{
     AdoptOutcome, ClientError, ClientFault, ClientLimits, ClientSession, ConnectionStatus, GroupId,
@@ -447,9 +447,9 @@ impl ClientTransport for DisconnectOnSend {
     fn payload_sharing(&self) -> PayloadSharing {
         self.inner.payload_sharing()
     }
-    fn try_send(&mut self, message: ClientControl) -> Result<(), SendError<ClientControl>> {
+    fn try_send(&mut self, message: ClientControl) -> Result<(), SendRejected<ClientControl>> {
         if self.failed.load(Ordering::Acquire) {
-            Err(SendError::Disconnected(message))
+            Err(SendRejected::Disconnected(message))
         } else {
             self.inner.try_send(message)
         }
