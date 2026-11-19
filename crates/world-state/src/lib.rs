@@ -5,6 +5,7 @@
 
 mod brick;
 mod error;
+mod fingerprint;
 mod identity;
 mod snapshot;
 mod source;
@@ -12,7 +13,7 @@ mod version;
 
 pub use brick::BrickChanges;
 pub use error::StateError;
-pub use identity::{GenerationId, RunEpoch, WorldId, WorldRun};
+pub use identity::{ChunkContentId, GenerationId, RunEpoch, WorldId, WorldRun};
 pub use snapshot::ChunkSnapshot;
 pub use source::{ContextStatus, SourceManifest};
 pub use version::{ColumnVersion, CommitPoint, CommitSeq, SavedWatermark};

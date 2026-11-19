@@ -70,6 +70,29 @@ pub struct WorldRun {
     pub epoch: RunEpoch,
 }
 
+/// 绑定内容解释上下文的三列逻辑载荷摘要，可跨运行核对区域内容。
+///
+/// 不包含区域键、世界、生成来源、提交号或编辑历史，不能独自充当缓存键。
+/// 由 [`crate::ChunkSnapshot::content_id`] 按版本化规范计算，不代表压缩编码身份。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ChunkContentId([u8; 32]);
+
+impl ChunkContentId {
+    /// 显式映射已取得的完整摘要，不验证外部摘要与载荷是否相符。
+    ///
+    /// 接收缓存或协议记录后仍须用快照计算结果核对，不能据此绕过内容验证。
+    #[must_use]
+    pub fn from_hash(hash: blake3::Hash) -> Self {
+        Self(*hash.as_bytes())
+    }
+
+    /// 完整的 256 位内容摘要。
+    #[must_use]
+    pub const fn bytes(self) -> [u8; 32] {
+        self.0
+    }
+}
+
 /// 完整程序化生成输入的规范身份，不要求消费方依赖生成算法 crate。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GenerationId([u8; 32]);

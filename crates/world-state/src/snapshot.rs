@@ -2,7 +2,10 @@ use content::ContentChunk;
 use space::ChunkKey;
 use voxel::ColumnKind;
 
-use crate::{BrickChanges, ColumnVersion, CommitPoint, GenerationId, StateError, WorldRun};
+use crate::{
+    BrickChanges, ChunkContentId, ColumnVersion, CommitPoint, GenerationId, StateError, WorldRun,
+    fingerprint::chunk_content_id,
+};
 
 /// 一个基础区域的不可变事实与来源，不把整次世界快照切点混入列内容版本。
 ///
@@ -86,6 +89,25 @@ impl ChunkSnapshot {
     #[must_use]
     pub const fn data(&self) -> &ContentChunk {
         &self.data
+    }
+
+    /// 计算绑定内容解释上下文的规范三列内容身份。
+    ///
+    /// BLAKE3 输入依次为域 `Verdantor.ChunkContentId\0`、算法版本 `u32 LE`、
+    /// 完整编译内容身份的 32 字节，以及空间层级 `CHUNK_LEVEL`、`BRICK_LEVEL`
+    /// 各一个 `u8`。随后按自然、方块、液体顺序写入列标记 `0`、`1`、`2` 各一个
+    /// `u8` 及该列完整采样。每列按空间 Brick 的 X 最快、其次 Y、最后 Z 顺序，
+    /// 每个 Brick 内也按 X、Y、Z 顺序遍历。自然采样为材料 `u16 LE` 后接密度
+    /// `u8`，包括材料 0 的详细外部密度。方块与液体采样各为编号 `u16 LE`。
+    ///
+    /// 裸编号只在已绑定的编译内容身份下解释。区域键、世界、运行、生成输入与
+    /// 全部历史元数据均不参与摘要，由上层缓存键另行核对空间与世界身份。
+    /// 这是哈希输入规范，不是磁盘或传输格式。
+    ///
+    /// 每次调用均完整扫描三列并解码采样，不保存重复缓存身份，也不分配堆内存。
+    #[must_use]
+    pub fn content_id(&self) -> ChunkContentId {
+        chunk_content_id(&self.data)
     }
 
     /// 区域载荷及 Brick 历史的保守计费字节，不跨快照扣除共享。
