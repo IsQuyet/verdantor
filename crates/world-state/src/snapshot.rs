@@ -3,8 +3,9 @@ use space::ChunkKey;
 use voxel::ColumnKind;
 
 use crate::{
-    BrickChanges, ChunkContentId, ColumnVersion, CommitPoint, GenerationId, StateError, WorldRun,
-    fingerprint::chunk_content_id,
+    BrickChanges, ChunkContentId, ChunkRevisionId, ColumnVersion, CommitPoint, GenerationId,
+    StateError, WorldRun,
+    fingerprint::{chunk_content_id, chunk_revision_id},
 };
 
 /// 一个基础区域的不可变事实与来源，不把整次世界快照切点混入列内容版本。
@@ -91,6 +92,10 @@ impl ChunkSnapshot {
         &self.data
     }
 
+    pub(crate) fn into_data(self) -> ContentChunk {
+        self.data
+    }
+
     /// 计算绑定内容解释上下文的规范三列内容身份。
     ///
     /// BLAKE3 输入依次为域 `Verdantor.ChunkContentId\0`、算法版本 `u32 LE`、
@@ -108,6 +113,34 @@ impl ChunkSnapshot {
     #[must_use]
     pub fn content_id(&self) -> ChunkContentId {
         chunk_content_id(&self.data)
+    }
+
+    /// 计算绑定区域来源、逻辑内容及完整历史的规范版本身份。
+    ///
+    /// BLAKE3 输入依次为域 `Verdantor.ChunkRevisionId\0`、算法版本 `u32 LE`、
+    /// 空间编号 `u32 LE`、X/Y/Z 区域坐标各 `i64 LE`、世界 UUID 的原始 16 字节、
+    /// 启动世代 `u64 LE`、生成身份的 32 字节、最近变化序号 `u64 LE`，随后为
+    /// 自然、方块、液体的列来源各 `u64 LE`，以及相同列顺序中每个空间 Brick
+    /// 的最后变化序号各 `u64 LE`。Brick 按 X 最快、其次 Y、最后 Z 顺序。
+    /// 最后写入 [`Self::content_id`] 的完整 32 字节。
+    ///
+    /// 观察切点属于快照组，不参与本区域身份。所有历史按逻辑值编码，不依赖
+    /// 均匀或详细存储表示。这是版本化哈希规范，不是磁盘或传输格式。
+    /// 每次调用扫描逻辑内容，不在快照中缓存重复身份。
+    #[must_use]
+    pub fn revision_id(&self) -> ChunkRevisionId {
+        self.revision_with_content_id(self.content_id())
+    }
+
+    pub(crate) fn revision_with_content_id(&self, content_id: ChunkContentId) -> ChunkRevisionId {
+        chunk_revision_id(
+            self.key,
+            self.generation,
+            self.changed,
+            self.columns,
+            &self.bricks,
+            content_id,
+        )
     }
 
     /// 区域载荷及 Brick 历史的保守计费字节，不跨快照扣除共享。

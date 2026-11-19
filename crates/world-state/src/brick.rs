@@ -152,5 +152,22 @@ mod tests {
         assert_eq!(uniform, detailed);
         assert_eq!(detailed, uniform);
         assert_ne!(detailed, BrickChanges::BASELINE);
+        let key = space::ChunkKey::new(space::SpaceId(1), [-1, 2, -3]).unwrap();
+        let generation = crate::GenerationId::from_hash(blake3::hash(b"generation"));
+        let run = crate::WorldRun {
+            world: crate::WorldId::new(uuid::Uuid::from_u128(1)),
+            epoch: crate::RunEpoch::FIRST,
+        };
+        let changed = crate::CommitPoint::new(run, sequence);
+        let columns = [crate::ColumnVersion::from_commit(sequence); 3];
+        let content_id = crate::ChunkContentId::from_hash(blake3::hash(b"logical content"));
+        assert_eq!(
+            crate::fingerprint::chunk_revision_id(
+                key, generation, changed, columns, &uniform, content_id
+            ),
+            crate::fingerprint::chunk_revision_id(
+                key, generation, changed, columns, &detailed, content_id
+            ),
+        );
     }
 }

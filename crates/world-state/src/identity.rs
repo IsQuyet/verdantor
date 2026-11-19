@@ -93,6 +93,27 @@ impl ChunkContentId {
     }
 }
 
+/// 一个区域的完整不可变版本身份，绑定来源、逻辑内容及全部历史元数据。
+///
+/// 与可跨运行复用的 [`ChunkContentId`] 分开，不包含快照组的观察切点。
+/// 由 [`crate::ChunkSnapshot::revision_id`] 按版本化规范计算，不代表压缩编码身份。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ChunkRevisionId([u8; 32]);
+
+impl ChunkRevisionId {
+    /// 显式映射已取得的完整摘要，不验证外部摘要与区域事实是否相符。
+    #[must_use]
+    pub fn from_hash(hash: blake3::Hash) -> Self {
+        Self(*hash.as_bytes())
+    }
+
+    /// 完整的 256 位版本摘要。
+    #[must_use]
+    pub const fn bytes(self) -> [u8; 32] {
+        self.0
+    }
+}
+
 /// 完整程序化生成输入的规范身份，不要求消费方依赖生成算法 crate。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GenerationId([u8; 32]);

@@ -9,11 +9,13 @@ mod fingerprint;
 mod identity;
 mod snapshot;
 mod source;
+mod update;
 mod version;
 
 pub use brick::BrickChanges;
-pub use error::StateError;
-pub use identity::{ChunkContentId, GenerationId, RunEpoch, WorldId, WorldRun};
+pub use error::{StateError, UpdateError};
+pub use identity::{ChunkContentId, ChunkRevisionId, GenerationId, RunEpoch, WorldId, WorldRun};
 pub use snapshot::ChunkSnapshot;
 pub use source::{ContextStatus, SourceManifest, SourceReadSession};
+pub use update::{ChunkBase, ChunkTarget, ChunkUpdate, ChunkUpdateKind, UpdateResolution};
 pub use version::{ColumnVersion, CommitPoint, CommitSeq, SavedWatermark};

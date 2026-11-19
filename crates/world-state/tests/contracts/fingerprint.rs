@@ -8,28 +8,11 @@ use voxel::{
     NaturalSample, VoxelSample,
 };
 use world_state::{
-    BrickChanges, ChunkContentId, ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, RunEpoch,
-    WorldRun,
+    BrickChanges, ChunkBase, ChunkContentId, ChunkRevisionId, ChunkSnapshot, ColumnVersion,
+    CommitPoint, CommitSeq, RunEpoch, WorldRun,
 };
 
-use super::support::{input, key, run};
-
-fn context() -> Arc<CompiledContent> {
-    let source = PackSource::parse(
-        &format!(r#"{{"format_version":{SOURCE_FORMAT_VERSION},"id":"test","dependencies":[]}}"#),
-        r#"[
-            {"operation":"define","id":"test:rock","definition":{"kind":"natural"}},
-            {"operation":"define","id":"test:soil","definition":{"kind":"natural"}},
-            {"operation":"define","id":"test:paint","definition":{"kind":"texture","source":{"kind":"solid","size":[1,1],"color":[1,2,3,255]}}},
-            {"operation":"define","id":"test:surface","definition":{"kind":"surface","albedo":"test:paint"}},
-            {"operation":"define","id":"test:cube_a","definition":{"kind":"cube","faces":["test:surface","test:surface","test:surface","test:surface","test:surface","test:surface"],"period":{"cells":1,"repeats":1}}},
-            {"operation":"define","id":"test:cube_b","definition":{"kind":"cube","faces":["test:surface","test:surface","test:surface","test:surface","test:surface","test:surface"],"period":{"cells":1,"repeats":1}}},
-            {"operation":"define","id":"test:water","definition":{"kind":"liquid","max_level":2}}
-        ]"#,
-    )
-    .unwrap();
-    Arc::new(compile(&[source]).unwrap())
-}
+use super::support::{context, input, key, run};
 
 fn snapshot(content: Arc<CompiledContent>, data: ChunkData) -> ChunkSnapshot {
     ChunkSnapshot::baseline(
@@ -46,6 +29,7 @@ fn explicit_hash_mapping_preserves_all_digest_bytes() {
     let hash = blake3::hash(b"external cache manifest digest");
     let id = ChunkContentId::from_hash(hash);
     assert_eq!(id.bytes(), *hash.as_bytes());
+    assert_eq!(ChunkRevisionId::from_hash(hash).bytes(), *hash.as_bytes());
 }
 
 // 不共享 Arc 的相同解释上下文及载荷得到相同身份。
@@ -99,6 +83,8 @@ fn logical_equality_ignores_dead_palettes_and_compaction_in_all_columns() {
     let compact = snapshot(content, compact);
     assert_eq!(original.content_id(), mixed.content_id());
     assert_eq!(mixed.content_id(), compact.content_id());
+    assert_eq!(original.revision_id(), mixed.revision_id());
+    assert_eq!(mixed.revision_id(), compact.revision_id());
 }
 
 // 自然材料、内部密度、方块编号与液体完整状态分别参与身份，包括最后一个空间槽位。
@@ -332,4 +318,127 @@ fn computing_content_ids_does_not_change_payload_memory_accounting() {
     assert_eq!(first, snapshot.content_id());
     assert_eq!(snapshot.payload_bytes(), bytes);
     assert_eq!(snapshot.data().data().memory_usage(), usage);
+    assert_eq!(snapshot.revision_id(), snapshot.revision_id());
+    assert_eq!(snapshot.payload_bytes(), bytes);
+}
+
+// 版本身份绑定每一个来源字段和历史槽位，内容恢复不抹除来源差异。
+#[test]
+fn revision_identity_binds_source_metadata_and_history() {
+    let original = snapshot(context(), ChunkData::uniform(VoxelSample::AIR));
+    let seq = CommitSeq::new(9);
+    let columns = [ColumnVersion::from_commit(CommitSeq::new(3)); 3];
+    let changes = BrickChanges::BASELINE
+        .advanced(CommitSeq::new(7), [1, 1 << 17, 1 << 63])
+        .unwrap();
+    let reference = ChunkSnapshot::new(
+        original.key(),
+        original.generation(),
+        original.data().clone(),
+        columns,
+        CommitPoint::new(run(1), seq),
+        changes.clone(),
+    )
+    .unwrap();
+    let build = |key, generation, data, columns, changed, bricks| {
+        ChunkSnapshot::new(key, generation, data, columns, changed, bricks).unwrap()
+    };
+    let reference_id = reference.revision_id();
+    for other in [
+        build(
+            key(1),
+            reference.generation(),
+            reference.data().clone(),
+            columns,
+            reference.changed_at(),
+            changes.clone(),
+        ),
+        build(
+            space::ChunkKey::new(space::SpaceId(2), key(0).coords()).unwrap(),
+            reference.generation(),
+            reference.data().clone(),
+            columns,
+            reference.changed_at(),
+            changes.clone(),
+        ),
+        build(
+            key(0),
+            input(b"different generator"),
+            reference.data().clone(),
+            columns,
+            reference.changed_at(),
+            changes.clone(),
+        ),
+        build(
+            key(0),
+            reference.generation(),
+            reference.data().clone(),
+            columns,
+            CommitPoint::new(run(2), seq),
+            changes.clone(),
+        ),
+        build(
+            key(0),
+            reference.generation(),
+            reference.data().clone(),
+            columns,
+            CommitPoint::new(
+                WorldRun {
+                    epoch: RunEpoch::FIRST.next().unwrap(),
+                    ..run(1)
+                },
+                seq,
+            ),
+            changes.clone(),
+        ),
+        build(
+            key(0),
+            reference.generation(),
+            reference.data().clone(),
+            columns,
+            CommitPoint::new(run(1), CommitSeq::new(10)),
+            changes.clone(),
+        ),
+        build(
+            key(0),
+            reference.generation(),
+            reference.data().clone(),
+            [ColumnVersion::BASELINE; 3],
+            reference.changed_at(),
+            changes.clone(),
+        ),
+        build(
+            key(0),
+            reference.generation(),
+            reference.data().clone(),
+            columns,
+            reference.changed_at(),
+            BrickChanges::BASELINE,
+        ),
+    ] {
+        assert_eq!(other.content_id(), reference.content_id());
+        assert_ne!(other.revision_id(), reference_id);
+    }
+}
+
+// 内容变化参与版本身份，批次观察切点则不会重写未变化区域的身份。
+#[test]
+fn revision_identity_binds_content_but_not_observed() {
+    let original = snapshot(context(), ChunkData::uniform(VoxelSample::AIR));
+    let observed = [0, 19].map(|value| {
+        ChunkBase::new(&original, CommitPoint::new(run(1), CommitSeq::new(value))).unwrap()
+    });
+    assert_ne!(observed[0].observed, observed[1].observed);
+    assert_eq!(observed[0].revision, observed[1].revision);
+    let mut editor = original.data().data().edit();
+    editor.set_block(ChunkIndex::new(0).unwrap(), BlockId(1));
+    let different_content = snapshot(Arc::clone(original.data().content()), editor.finish());
+    assert_eq!(different_content.changed_at(), original.changed_at());
+    assert_eq!(
+        different_content.column_versions(),
+        original.column_versions()
+    );
+    assert_eq!(different_content.brick_changes(), original.brick_changes());
+    assert_ne!(different_content.content_id(), original.content_id());
+    assert_ne!(different_content.revision_id(), original.revision_id());
 }

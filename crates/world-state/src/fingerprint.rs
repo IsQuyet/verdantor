@@ -1,11 +1,14 @@
 use content::ContentChunk;
+use space::ChunkKey;
 use space::{BRICK_LEVEL, CHUNK_LEVEL};
 use voxel::{
-    BRICK_VOLUME, BrickIndex, BrickPosition, BrickView, ColumnId, NaturalBrick, NaturalSample,
-    PaletteBrick,
+    BRICK_VOLUME, BrickIndex, BrickPosition, BrickView, ColumnId, ColumnKind, NaturalBrick,
+    NaturalSample, PaletteBrick,
 };
 
-use crate::ChunkContentId;
+use crate::{
+    BrickChanges, ChunkContentId, ChunkRevisionId, ColumnVersion, CommitPoint, GenerationId,
+};
 
 const DOMAIN: &[u8] = b"Verdantor.ChunkContentId\0";
 // 规范字段、解释绑定或遍历规则变化时提升此版本，不受内存编码调整影响。
@@ -32,6 +35,41 @@ pub(crate) fn chunk_content_id(chunk: &ContentChunk) -> ChunkContentId {
         hash_ids(&mut hasher, &data.liquid_brick(position));
     }
     ChunkContentId::from_hash(hasher.finalize())
+}
+
+const REVISION_DOMAIN: &[u8] = b"Verdantor.ChunkRevisionId\0";
+// 元数据字段、历史遍历或内容身份绑定规则变化时提升此版本。
+const REVISION_VERSION: u32 = 1;
+
+pub(crate) fn chunk_revision_id(
+    key: ChunkKey,
+    generation: GenerationId,
+    changed: CommitPoint,
+    columns: [ColumnVersion; 3],
+    bricks: &BrickChanges,
+    content_id: ChunkContentId,
+) -> ChunkRevisionId {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(REVISION_DOMAIN);
+    hasher.update(&REVISION_VERSION.to_le_bytes());
+    hasher.update(&key.space().0.to_le_bytes());
+    for coordinate in key.coords() {
+        hasher.update(&coordinate.to_le_bytes());
+    }
+    hasher.update(changed.run().world.uuid().as_bytes());
+    hasher.update(&changed.run().epoch.value().to_le_bytes());
+    hasher.update(&generation.bytes());
+    hasher.update(&changed.seq().value().to_le_bytes());
+    for column in columns {
+        hasher.update(&column.value().to_le_bytes());
+    }
+    for column in [ColumnKind::Natural, ColumnKind::Block, ColumnKind::Liquid] {
+        for position in BrickPosition::all() {
+            hasher.update(&bricks.at(column, position).value().to_le_bytes());
+        }
+    }
+    hasher.update(&content_id.bytes());
+    ChunkRevisionId::from_hash(hasher.finalize())
 }
 
 fn hash_natural(hasher: &mut blake3::Hasher, brick: &BrickView<'_, NaturalSample, NaturalBrick>) {
@@ -71,6 +109,10 @@ mod tests {
     use voxel::{BlockId, ChunkData, LiquidId, NaturalId, NaturalSample, VoxelSample};
 
     use super::{DOMAIN, VERSION, chunk_content_id};
+    use crate::{
+        BrickChanges, ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch,
+        WorldId, WorldRun,
+    };
 
     fn sample_at(coords: [u8; 3]) -> VoxelSample {
         let [x, y, z] = coords.map(u16::from);
@@ -154,6 +196,73 @@ mod tests {
         }
         assert_eq!(
             chunk_content_id(&chunk).bytes(),
+            *blake3::hash(&stream).as_bytes()
+        );
+    }
+
+    // 独立字节流固定版本域、字段宽度与顺序，并用坐标公式验证完整历史遍历。
+    #[test]
+    fn revision_stream_matches_an_independent_metadata_and_coordinate_oracle() {
+        let run = WorldRun {
+            world: WorldId::new(uuid::Uuid::from_u128(0x1234_5678_90ab_cdef)),
+            epoch: RunEpoch::new(std::num::NonZeroU64::new(0x0807_0605_0403_0201).unwrap()),
+        };
+        let key = space::ChunkKey::new(space::SpaceId(0x1234_5678), [-23, 41, -59]).unwrap();
+        let generation = GenerationId::from_hash(blake3::hash(b"revision generator"));
+        let columns = [3, 7, 11].map(|value| ColumnVersion::from_commit(CommitSeq::new(value)));
+        let bricks = BrickChanges::BASELINE
+            .advanced(CommitSeq::new(2), [1, 1 << 17, 1 << 63])
+            .unwrap()
+            .advanced(CommitSeq::new(5), [1 << 37, 1 << 17, 1 << 49])
+            .unwrap();
+        let snapshot = ChunkSnapshot::new(
+            key,
+            generation,
+            ContentChunk::new(
+                Arc::new(compile(&[]).unwrap()),
+                ChunkData::uniform(VoxelSample::AIR),
+            )
+            .unwrap(),
+            columns,
+            CommitPoint::new(run, CommitSeq::new(13)),
+            bricks,
+        )
+        .unwrap();
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"Verdantor.ChunkRevisionId\0");
+        stream.extend_from_slice(&1_u32.to_le_bytes());
+        stream.extend_from_slice(&0x1234_5678_u32.to_le_bytes());
+        for coordinate in [-23_i64, 41, -59] {
+            stream.extend_from_slice(&coordinate.to_le_bytes());
+        }
+        stream.extend_from_slice(uuid::Uuid::from_u128(0x1234_5678_90ab_cdef).as_bytes());
+        stream.extend_from_slice(&0x0807_0605_0403_0201_u64.to_le_bytes());
+        stream.extend_from_slice(&generation.bytes());
+        stream.extend_from_slice(&13_u64.to_le_bytes());
+        for version in [3_u64, 7, 11] {
+            stream.extend_from_slice(&version.to_le_bytes());
+        }
+        let edge = 1_u8 << (CHUNK_LEVEL - BRICK_LEVEL);
+        for column in 0..3 {
+            for z in 0..edge {
+                for y in 0..edge {
+                    for x in 0..edge {
+                        let position = usize::from(x)
+                            + usize::from(edge)
+                                * (usize::from(y) + usize::from(edge) * usize::from(z));
+                        let sequence: u64 = match (column, position) {
+                            (0, 37) | (1, 17) | (2, 49) => 5,
+                            (0, 0) | (2, 63) => 2,
+                            _ => 0,
+                        };
+                        stream.extend_from_slice(&sequence.to_le_bytes());
+                    }
+                }
+            }
+        }
+        stream.extend_from_slice(&snapshot.content_id().bytes());
+        assert_eq!(
+            snapshot.revision_id().bytes(),
             *blake3::hash(&stream).as_bytes()
         );
     }

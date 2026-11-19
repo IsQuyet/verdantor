@@ -5,4 +5,5 @@ mod fingerprint;
 mod snapshot;
 mod source;
 mod support;
+mod update;
 mod version;
