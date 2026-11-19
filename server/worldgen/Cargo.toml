@@ -10,10 +10,6 @@ publish.workspace = true
 [lib]
 bench = false
 
-[[bench]]
-name = "generation"
-harness = false
-
 [dependencies]
 blake3.workspace = true
 content = { path = "../../crates/content" }
@@ -24,6 +20,14 @@ world-state = { path = "../../crates/world-state" }
 [dev-dependencies]
 divan.workspace = true
 proptest.workspace = true
+
+[[test]]
+name = "contracts"
+path = "tests/contracts/mod.rs"
+
+[[bench]]
+name = "generation"
+harness = false
 
 [lints]
 workspace = true

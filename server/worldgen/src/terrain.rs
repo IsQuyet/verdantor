@@ -1,4 +1,4 @@
-use std::{fmt, num::NonZeroU16, sync::Arc};
+use std::{num::NonZeroU16, sync::Arc};
 
 use content::{
     CompiledContent, ContentChunk, ContentRuleError, LiquidForm, LiquidState, StableName,
@@ -8,12 +8,16 @@ use voxel::{ChunkData, ChunkIndex, LiquidId, NaturalSample, VoxelSample};
 
 use world_state::GenerationId;
 
-use crate::{DensityBounds, Generator, noise};
+use crate::{DensityBounds, Generator, MissingContent, noise};
 
 const GENERATOR_VERSION: u32 = 1;
+
 const HEIGHT_DOMAIN: u64 = 0x4845_4947_4854;
+
 const HEIGHT_DENOMINATOR: u16 = 16;
+
 const CAVE_DOMAIN: u64 = 0x4341_5645;
+
 const CAVE_LEVEL: u8 = 5;
 
 #[derive(Clone, Copy)]
@@ -62,6 +66,7 @@ pub struct TerrainParameters {
     /// 是否在基准面下的有限地层生成洞穴。
     pub caves: bool,
 }
+
 impl Default for TerrainParameters {
     fn default() -> Self {
         Self {
@@ -86,6 +91,7 @@ pub struct TerrainBindings {
     /// 水体类型，使用其中的无限源形态。
     pub water: String,
 }
+
 impl Default for TerrainBindings {
     fn default() -> Self {
         Self {
@@ -96,16 +102,6 @@ impl Default for TerrainBindings {
         }
     }
 }
-
-/// 生成器要求的内容未在该快照中提供。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MissingContent(pub String);
-impl fmt::Display for MissingContent {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "地形生成器缺少内容：{}", self.0)
-    }
-}
-impl std::error::Error for MissingContent {}
 
 #[derive(Debug, Clone, Copy)]
 struct HeightColumn {
@@ -118,6 +114,7 @@ struct HeightColumn {
 pub struct Scratch {
     columns: Vec<HeightColumn>,
 }
+
 impl Scratch {
     /// 当前已分配的工作缓冲字节数，不包括返回的 Chunk。
     #[must_use]
@@ -381,8 +378,8 @@ impl Generator for TerrainGenerator {
             let cave =
                 noise::NoiseWindow::new(self.parameters.seed, CAVE_DOMAIN, CAVE_LEVEL, origin);
             scratch.columns.clear();
-            for z in 0..(1_u8 << space::CHUNK_LEVEL) {
-                for x in 0..(1_u8 << space::CHUNK_LEVEL) {
+            for z in 0..space::CHUNK_EDGE_U8 {
+                for x in 0..space::CHUNK_EDGE_U8 {
                     scratch.columns.push(
                         self.combine_height(
                             height_windows
@@ -399,7 +396,7 @@ impl Generator for TerrainGenerator {
                 self.point_with_height(
                     WorldPos::new(origin.space, coords),
                     scratch.columns
-                        [usize::from(local[0]) + (1 << space::CHUNK_LEVEL) * usize::from(local[2])],
+                        [usize::from(local[0]) + space::CHUNK_EDGE_USIZE * usize::from(local[2])],
                     || cave.sample_offset(local),
                 )
             })

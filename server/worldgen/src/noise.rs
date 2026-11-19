@@ -176,8 +176,9 @@ mod tests {
 
     use super::*;
 
+    // 格点分解保留远处坐标低位与格心的半格偏移。
     #[test]
-    fn 格点分解保留远处低位与格心半格() {
+    fn lattice_split_preserves_distant_low_bits_and_half_cell_centers() {
         for coord in [
             i64::MIN,
             i64::MIN + 1,
@@ -197,8 +198,9 @@ mod tests {
         }
     }
 
+    // 相同格点和局部小数的求值不依赖完整世界坐标的浮点表示。
     #[test]
-    fn 相同格点和局部小数不依赖完整世界坐标的浮点表示() {
+    fn local_fractions_do_not_depend_on_full_world_float_coordinates() {
         let near = split(17, 5);
         let far = split(i64::MAX - 14, 5);
         assert_eq!(near.1.to_bits(), far.1.to_bits());
@@ -261,33 +263,63 @@ mod tests {
     }
 
     proptest! {
+        // 整块角点缓存与直接采样均和优化前逐点求值保持值及导数逐位一致。
         #[test]
-        fn 整块角点缓存与优化前逐点求值逐位一致(
+        fn cached_and_direct_noise_match_reference_bitwise(
             coords in any::<[i64; 3]>(), seed in any::<u64>(), level in space::CHUNK_LEVEL..64_u8,
         ) {
-            let pos = WorldPos::new(SpaceId(3), coords);
-            let origin = space::ChunkKey::containing(pos).origin();
-            let offset = coords.map(|coord| u8::try_from(coord.rem_euclid(space::CHUNK_EDGE)).unwrap());
-            let window = NoiseWindow::new(seed, 11, level, origin);
-            let cached = window.sample_offset(offset);
-            let expected = reference(seed, 11, level, pos);
-            prop_assert_eq!(cached.value.to_bits(), expected.value.to_bits());
-            prop_assert_eq!(cached.gradient.map(f64::to_bits), expected.gradient.map(f64::to_bits));
-            let direct = sample(seed, 11, level, pos);
-            prop_assert_eq!(direct.value.to_bits(), expected.value.to_bits());
-            prop_assert_eq!(direct.gradient.map(f64::to_bits), expected.gradient.map(f64::to_bits));
+            check_cached_and_direct_noise(coords, seed, level)?;
         }
 
+        // 噪声值与解析导数有限，且位于理论保守界内。
         #[test]
-        fn 值和解析导数在理论保守界内(coords in any::<[i64; 3]>(), seed in any::<u64>(), level in 0_u8..64) {
-            let value = sample(seed, 1, level, WorldPos::new(SpaceId(0), coords));
-            prop_assert!(value.value.is_finite());
-            prop_assert!((-1.0..=1.0).contains(&value.value));
-            let spacing = f64::from_bits((1023 + u64::from(level)) << 52);
-            for gradient in value.gradient {
-                prop_assert!(gradient.is_finite());
-                prop_assert!(gradient.abs() <= f64::from(MAX_AXIS_DERIVATIVE.0) / f64::from(MAX_AXIS_DERIVATIVE.1) / spacing + f64::EPSILON);
-            }
+        fn values_and_analytic_gradients_stay_within_conservative_bounds(
+            coords in any::<[i64; 3]>(), seed in any::<u64>(), level in 0_u8..64,
+        ) {
+            check_noise_bounds(coords, seed, level)?;
         }
+    }
+
+    fn check_cached_and_direct_noise(
+        coords: [i64; 3],
+        seed: u64,
+        level: u8,
+    ) -> Result<(), TestCaseError> {
+        let pos = WorldPos::new(SpaceId(3), coords);
+        let origin = space::ChunkKey::containing(pos).origin();
+        let offset = coords.map(|coord| u8::try_from(coord.rem_euclid(space::CHUNK_EDGE)).unwrap());
+        let window = NoiseWindow::new(seed, 11, level, origin);
+        let cached = window.sample_offset(offset);
+        let expected = reference(seed, 11, level, pos);
+        prop_assert_eq!(cached.value.to_bits(), expected.value.to_bits());
+        prop_assert_eq!(
+            cached.gradient.map(f64::to_bits),
+            expected.gradient.map(f64::to_bits)
+        );
+        let direct = sample(seed, 11, level, pos);
+        prop_assert_eq!(direct.value.to_bits(), expected.value.to_bits());
+        prop_assert_eq!(
+            direct.gradient.map(f64::to_bits),
+            expected.gradient.map(f64::to_bits)
+        );
+        Ok(())
+    }
+
+    fn check_noise_bounds(coords: [i64; 3], seed: u64, level: u8) -> Result<(), TestCaseError> {
+        let value = sample(seed, 1, level, WorldPos::new(SpaceId(0), coords));
+        prop_assert!(value.value.is_finite());
+        prop_assert!((-1.0..=1.0).contains(&value.value));
+        let spacing = f64::from_bits((1023 + u64::from(level)) << 52);
+        for gradient in value.gradient {
+            prop_assert!(gradient.is_finite());
+            prop_assert!(
+                gradient.abs()
+                    <= f64::from(MAX_AXIS_DERIVATIVE.0)
+                        / f64::from(MAX_AXIS_DERIVATIVE.1)
+                        / spacing
+                        + f64::EPSILON
+            );
+        }
+        Ok(())
     }
 }
