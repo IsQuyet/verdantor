@@ -12,8 +12,12 @@ content = { path = "../content" }
 image.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
+
+[[test]]
+name = "contracts"
+path = "tests/contracts/mod.rs"
 
 [lints]
 workspace = true
