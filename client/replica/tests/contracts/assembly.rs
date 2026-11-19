@@ -894,6 +894,83 @@ fn replacements_validate_brick_history_and_allow_equal_payload_with_newer_histor
     }
 }
 
+// 槽位历史只能保持原值或晚于已确认观察切点，不能追改此前完整区间。
+#[test]
+fn replacement_history_respects_confirmed_observation_not_region_change() {
+    let now = Instant::now();
+    for (last, next_density, accepted) in [
+        (9, 200, true),
+        (9, 180, false),
+        (15, 200, false),
+        (15, 180, false),
+        (20, 200, false),
+        (21, 200, true),
+        (21, 180, true),
+    ] {
+        let mut replica = replica();
+        replica
+            .receive_control(
+                manifest(
+                    subscription(1),
+                    1,
+                    BatchChange::Snapshot { at: at(20) },
+                    &[0],
+                ),
+                now,
+            )
+            .unwrap();
+        replica
+            .receive_chunk(packet(subscription(1), 1, 0, 9, 200), now)
+            .unwrap();
+        let candidate = replica.prepare(now).unwrap().unwrap();
+        replica.adopt(candidate, now).unwrap();
+        replica
+            .receive_control(
+                manifest(
+                    subscription(1),
+                    2,
+                    BatchChange::Delta {
+                        base: at(20),
+                        target: at(21),
+                    },
+                    &[0],
+                ),
+                now,
+            )
+            .unwrap();
+        let payload = snapshot(0, 21, next_density);
+        let next = ChunkSnapshot::new(
+            payload.key(),
+            payload.generation(),
+            payload.data().clone(),
+            payload.column_versions(),
+            payload.changed_at(),
+            world_state::BrickChanges::uniform(CommitSeq::new(last)),
+        )
+        .unwrap();
+        replica
+            .receive_chunk(
+                ChunkResult {
+                    batch: batch(subscription(1), 2),
+                    snapshot: next,
+                },
+                now,
+            )
+            .unwrap();
+        if accepted {
+            let candidate = replica.prepare(now).unwrap().unwrap();
+            replica.adopt(candidate, now).unwrap();
+            assert_eq!(replica.confirmed().at(), Some(at(21)));
+        } else {
+            assert!(matches!(
+                replica.prepare(now),
+                Err(ReplicaError::ConflictingResult { .. })
+            ));
+            assert_eq!(replica.confirmed().at(), Some(at(20)));
+        }
+    }
+}
+
 // 进程内传输与副本使用同一套跨流装配规则。
 #[test]
 fn local_transport_and_replica_share_cross_stream_assembly_rules() {

@@ -461,7 +461,15 @@ impl Replica {
         };
         for (&key, snapshot) in &pending.chunks {
             if let Some(previous) = self.confirmed.chunks.get(&key) {
-                validate_replacement(previous, snapshot)?;
+                // Delta 使用连续维护的旧切点，重订阅 Snapshot 只使用冻结旧视图的观察证据。
+                // 不将新批次的目标切点赋给此前保留的条目。
+                let observed = match manifest.change() {
+                    BatchChange::Delta { base, .. } => base,
+                    BatchChange::Snapshot { .. } => {
+                        self.confirmed.at.ok_or(ReplicaError::BaseMismatch)?
+                    }
+                };
+                validate_replacement(previous, snapshot, observed)?;
             }
             chunks.insert(key, snapshot.clone());
         }
@@ -546,8 +554,15 @@ fn validate_result(manifest: &BatchManifest, snapshot: &ChunkSnapshot) -> Result
 fn validate_replacement(
     previous: &ChunkSnapshot,
     next: &ChunkSnapshot,
+    observed: CommitPoint,
 ) -> Result<(), ReplicaError> {
     let conflict = ReplicaError::ConflictingResult { key: next.key() };
+    if previous.changed_at().run() != observed.run()
+        || next.changed_at().run() != observed.run()
+        || previous.generation() != next.generation()
+    {
+        return Err(conflict);
+    }
     match next.changed_at().compare(previous.changed_at()) {
         Ok(Ordering::Greater) => {}
         Ok(Ordering::Equal) if same_result(previous, next) => return Ok(()),
@@ -559,7 +574,10 @@ fn validate_replacement(
             let before = previous.brick_changes().at(column, position).value();
             let after = next.brick_changes().at(column, position).value();
             let differs = differences[column.index()] & (1 << position.linear()) != 0;
-            if after < before || (differs && after <= previous.changed_at().seq().value()) {
+            // 已确认区间中的事实不可追改，只有切点之后的新变化才能替换槽位历史。
+            let unchanged = after == before && !differs;
+            let advanced = after > observed.seq().value();
+            if !unchanged && !advanced {
                 return Err(conflict);
             }
         }
