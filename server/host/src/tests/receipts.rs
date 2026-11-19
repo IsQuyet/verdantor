@@ -14,7 +14,7 @@ use crate::DisconnectReason;
 fn receipt_unblocks_delta_from_confirmed_cut_and_duplicate_is_idempotent() {
     let (mut residency, mut session, mut client, limits) = publication_fixture();
     let now = Instant::now();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
         panic!("快照清单")
     };
@@ -40,7 +40,7 @@ fn receipt_unblocks_delta_from_confirmed_cut_and_duplicate_is_idempotent() {
         }])
         .unwrap()
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
     let installed = ClientControl::Installed {
         fact: NonZeroU64::MIN,
@@ -52,7 +52,7 @@ fn receipt_unblocks_delta_from_confirmed_cut_and_duplicate_is_idempotent() {
     session
         .requests(&mut residency, &mut 1, limits, 2, 8, now)
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(delta) = client.try_receive_control().unwrap() else {
         panic!("补差清单")
     };
@@ -108,7 +108,7 @@ fn receipt_unblocks_delta_from_confirmed_cut_and_duplicate_is_idempotent() {
     session
         .requests(&mut residency, &mut 1, limits, 2, 8, now)
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
 }
 
@@ -118,7 +118,7 @@ fn delta_manifest_keeps_all_changed_regions_under_single_send_budget() {
     let (mut residency, mut session, mut client, limits) =
         super::publication::publication_fixture_for_chunks(2);
     let now = Instant::now();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
         panic!("快照清单")
     };
@@ -162,7 +162,7 @@ fn delta_manifest_keeps_all_changed_regions_under_single_send_budget() {
         })
         .collect();
     let at = residency.publish(updates).unwrap().unwrap();
-    session.supply(&residency, limits, 1, now).unwrap();
+    session.supply(&mut residency, limits, 1, now).unwrap();
     let ServerControl::Manifest(delta) = client.try_receive_control().unwrap() else {
         panic!("补差清单")
     };
@@ -174,7 +174,7 @@ fn delta_manifest_keeps_all_changed_regions_under_single_send_budget() {
     ));
     let mut received = Vec::new();
     for _ in 0..2 {
-        session.supply(&residency, limits, 1, now).unwrap();
+        session.supply(&mut residency, limits, 1, now).unwrap();
         let result = client.try_receive_chunk().unwrap();
         assert_eq!(result.batch, delta.id());
         assert!(delta.contains(result.update.key()));
@@ -190,7 +190,7 @@ fn delta_manifest_keeps_all_changed_regions_under_single_send_budget() {
 fn pending_delivery_budget_includes_detailed_brick_history() {
     let (mut residency, mut session, mut client, mut limits) = publication_fixture();
     let now = Instant::now();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
         panic!("快照清单")
     };
@@ -232,7 +232,7 @@ fn pending_delivery_budget_includes_detailed_brick_history() {
     assert!(current.payload_bytes() > old_charge);
     limits.pending_payload_bytes = std::num::NonZeroUsize::new(old_charge).unwrap();
     assert!(matches!(
-        session.supply(&residency, limits, 8, now),
+        session.supply(&mut residency, limits, 8, now),
         Err(DisconnectReason::Capacity)
     ));
     assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
@@ -249,7 +249,7 @@ fn missing_base_repairs_frozen_target_before_next_publication_can_advance() {
         .publish(vec![super::publication::edited_update(original, 200)])
         .unwrap()
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
         panic!("C 清单")
     };
@@ -276,7 +276,7 @@ fn missing_base_repairs_frozen_target_before_next_publication_can_advance() {
     session
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let repair = client.try_receive_chunk().unwrap();
     assert_eq!(repair.batch, manifest.id());
     assert_eq!(repair.update.kind(), world_state::ChunkUpdateKind::Full);
@@ -292,7 +292,7 @@ fn missing_base_repairs_frozen_target_before_next_publication_can_advance() {
     session
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     assert!(matches!(
         client.try_receive_chunk(),
         Err(ReceiveError::Empty)
@@ -308,7 +308,7 @@ fn missing_base_repairs_frozen_target_before_next_publication_can_advance() {
     session
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(next) = client.try_receive_control().unwrap() else {
         panic!("D 清单")
     };
@@ -338,7 +338,7 @@ fn repair_shares_ordered_delivery_and_ack_barrier_with_remaining_initial_results
         .map(|snapshot| super::publication::edited_update(snapshot, 200))
         .collect();
     residency.publish(updates).unwrap().unwrap();
-    session.supply(&residency, limits, 2, now).unwrap();
+    session.supply(&mut residency, limits, 2, now).unwrap();
     let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
         panic!("双 key 清单")
     };
@@ -353,7 +353,7 @@ fn repair_shares_ordered_delivery_and_ack_barrier_with_remaining_initial_results
     session
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
-    session.supply(&residency, limits, 1, now).unwrap();
+    session.supply(&mut residency, limits, 1, now).unwrap();
     let second = client.try_receive_chunk().unwrap();
     assert_ne!(second.update.key(), first.update.key());
     assert_eq!(second.update.kind(), world_state::ChunkUpdateKind::Patch);
@@ -371,7 +371,7 @@ fn repair_shares_ordered_delivery_and_ack_barrier_with_remaining_initial_results
         session.requests(&mut residency, &mut 1, limits, 4, 8, now),
         Err(DisconnectReason::InvalidRequest)
     ));
-    session.supply(&residency, limits, 1, now).unwrap();
+    session.supply(&mut residency, limits, 1, now).unwrap();
     let repair = client.try_receive_chunk().unwrap();
     assert_eq!(repair.update.kind(), world_state::ChunkUpdateKind::Full);
     assert!(repair.update.same_target(&first.update));
@@ -379,7 +379,7 @@ fn repair_shares_ordered_delivery_and_ack_barrier_with_remaining_initial_results
     session
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
 }
 
@@ -388,7 +388,7 @@ fn repair_shares_ordered_delivery_and_ack_barrier_with_remaining_initial_results
 fn missing_base_rejects_full_initial_wrong_batch_key_and_target() {
     let (mut residency, mut session, mut client, limits) = publication_fixture();
     let now = Instant::now();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
         panic!("初始清单")
     };
@@ -409,7 +409,7 @@ fn missing_base_rejects_full_initial_wrong_batch_key_and_target() {
     residency
         .publish(vec![super::publication::edited_update(&originals[0], 200)])
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
         panic!("补丁清单")
     };
@@ -442,7 +442,7 @@ fn repeated_missing_base_requests_do_not_extend_pending_deadline() {
     residency
         .publish(vec![super::publication::edited_update(&originals[0], 200)])
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
         panic!("补丁清单")
     };
@@ -458,7 +458,7 @@ fn repeated_missing_base_requests_do_not_extend_pending_deadline() {
         session
             .requests(&mut residency, &mut 1, limits, 4, 8, at)
             .unwrap();
-        session.supply(&residency, limits, 8, at).unwrap();
+        session.supply(&mut residency, limits, 8, at).unwrap();
         if step == 1 {
             client.try_receive_chunk().unwrap();
         } else {
@@ -469,7 +469,7 @@ fn repeated_missing_base_requests_do_not_extend_pending_deadline() {
         }
     }
     assert!(matches!(
-        session.supply(&residency, limits, 8, now + limits.max_wait),
+        session.supply(&mut residency, limits, 8, now + limits.max_wait),
         Err(DisconnectReason::TimedOut)
     ));
 }
@@ -493,7 +493,7 @@ fn changing_then_restoring_before_supply_still_sends_historical_patch() {
         }])
         .unwrap()
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
         panic!("恢复补丁")
     };
@@ -522,11 +522,11 @@ fn changing_then_restoring_before_supply_still_sends_historical_patch() {
 // 队列接纳后仍未安装的批次继续受等待预算约束，不能被视作供给完成。
 #[test]
 fn sent_batches_without_installation_receipts_expire() {
-    let (residency, mut session, _client, limits) = publication_fixture();
+    let (mut residency, mut session, _client, limits) = publication_fixture();
     let now = Instant::now();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     assert!(matches!(
-        session.supply(&residency, limits, 8, now + limits.max_wait),
+        session.supply(&mut residency, limits, 8, now + limits.max_wait),
         Err(DisconnectReason::TimedOut)
     ));
 }
@@ -538,7 +538,7 @@ fn invalid_receipts_do_not_acknowledge_uninstalled_batches() {
         let (mut residency, mut session, mut client, limits) = publication_fixture();
         let now = Instant::now();
         session
-            .supply(&residency, limits, send_budget, now)
+            .supply(&mut residency, limits, send_budget, now)
             .unwrap();
         let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
             panic!("快照清单")

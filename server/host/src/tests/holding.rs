@@ -16,7 +16,7 @@ fn key() -> ChunkKey {
 fn discarded_maintained_region_is_refilled_without_a_new_world_commit() {
     let (mut residency, mut session, mut client, limits) = publication_fixture();
     let now = Instant::now();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
         panic!("清单")
     };
@@ -38,7 +38,7 @@ fn discarded_maintained_region_is_refilled_without_a_new_world_commit() {
     session
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(refill) = client.try_receive_control().unwrap() else {
         panic!("补齐清单")
     };
@@ -57,7 +57,7 @@ fn discarded_maintained_region_is_refilled_without_a_new_world_commit() {
     session
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
 }
 
@@ -69,7 +69,7 @@ fn empty_batch_acknowledgement_does_not_resurrect_a_later_discard() {
         panic!("驻留区域")
     };
     let now = Instant::now();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
         panic!("清单")
     };
@@ -128,7 +128,7 @@ fn empty_batch_acknowledgement_does_not_resurrect_a_later_discard() {
             .unwrap(),
         }])
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(delta) = client.try_receive_control().unwrap() else {
         panic!("空增量")
     };
@@ -150,7 +150,7 @@ fn empty_batch_acknowledgement_does_not_resurrect_a_later_discard() {
     session
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(refill) = client.try_receive_control().unwrap() else {
         panic!("丢弃后补齐")
     };
@@ -163,7 +163,7 @@ fn empty_batch_acknowledgement_does_not_resurrect_a_later_discard() {
 fn old_installation_with_new_fact_sequence_cannot_override_discard() {
     let (mut residency, mut session, mut client, limits) = publication_fixture();
     let now = Instant::now();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
         panic!("清单")
     };

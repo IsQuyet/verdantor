@@ -198,6 +198,11 @@ fn invalid_and_over_budget_interests_preserve_existing_demand() {
         Err(ResidencyError::InterestBudget { limit: 4 })
     );
     assert_eq!(residency.stats(), before);
+    assert_eq!(
+        residency.take_interest_changes(InterestId(1)),
+        Some(std::collections::HashSet::from([key(0)]))
+    );
+    assert_eq!(residency.take_interest_changes(InterestId(2)), None);
     residency
         .set_interest(InterestId(1), bounds(0, 3), bounds(0, 3), 0)
         .unwrap();
@@ -345,11 +350,16 @@ fn capacity_rejection_preserves_complete_snapshots_and_supports_explicit_retry()
         .set_interest(InterestId(1), bounds(0, 1), bounds(0, 1), 0)
         .unwrap();
     let mut jobs = residency.load_requests(2).unwrap().into_iter();
+    residency.take_interest_changes(InterestId(1)).unwrap();
     assert_eq!(
         residency
             .complete(jobs.next().unwrap().run(&mut Scratch::default()))
             .unwrap(),
         InstallOutcome::Installed
+    );
+    assert_eq!(
+        residency.take_interest_changes(InterestId(1)),
+        Some(std::collections::HashSet::from([key(0)]))
     );
     assert_eq!(
         residency.complete(jobs.next().unwrap().run(&mut Scratch::default())),
@@ -358,6 +368,12 @@ fn capacity_rejection_preserves_complete_snapshots_and_supports_explicit_retry()
             required: charge,
             remaining: 0
         })
+    );
+    assert!(
+        residency
+            .take_interest_changes(InterestId(1))
+            .unwrap()
+            .is_empty()
     );
     assert_eq!(residency.stats().resident, 1);
     assert_eq!(residency.stats().blocked, 1);
@@ -455,7 +471,14 @@ fn generation_and_content_failures_remain_explicit_and_retryable() {
             .pop()
             .unwrap()
             .run(&mut Scratch::default());
+        residency.take_interest_changes(InterestId(1)).unwrap();
         let error = residency.complete(result).unwrap_err();
+        assert!(
+            residency
+                .take_interest_changes(InterestId(1))
+                .unwrap()
+                .is_empty()
+        );
         if source_mismatch {
             assert!(matches!(error, ResidencyError::SourceMismatch { .. }));
         } else {

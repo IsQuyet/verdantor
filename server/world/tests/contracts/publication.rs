@@ -174,6 +174,7 @@ fn failed_publication_preserves_all_authoritative_facts() {
         .set_interest(InterestId(1), bounds, bounds, 0)
         .unwrap();
     fill_residents(&mut directory);
+    directory.take_interest_changes(InterestId(1)).unwrap();
     let before = directory.stats();
     let mixed = payload(&directory, true);
     let baseline = directory.published_at();
@@ -195,10 +196,22 @@ fn failed_publication_preserves_all_authoritative_facts() {
         directory.publish(updates(baseline.next().unwrap())),
         Err(ResidencyError::PublicationConflict { .. })
     ));
+    assert!(
+        directory
+            .take_interest_changes(InterestId(1))
+            .unwrap()
+            .is_empty()
+    );
     assert!(matches!(
         directory.publish(updates(baseline)),
         Err(ResidencyError::PayloadLimit { .. })
     ));
+    assert!(
+        directory
+            .take_interest_changes(InterestId(1))
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(directory.published_at(), baseline);
     assert_eq!(directory.stats(), before);
     for x in [0, 1] {

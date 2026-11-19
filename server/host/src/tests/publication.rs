@@ -126,7 +126,7 @@ pub(crate) fn acknowledged_fixture(
 ) {
     let (mut residency, mut session, mut client, limits) = publication_fixture_for_chunks(chunks);
     let now = Instant::now();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
         panic!("初始清单")
     };
@@ -189,7 +189,7 @@ fn supply_binds_published_cut_and_keeps_in_flight_snapshot_frozen() {
         .unwrap()
         .unwrap();
     let now = Instant::now();
-    session.supply(&residency, limits, 1, now).unwrap();
+    session.supply(&mut residency, limits, 1, now).unwrap();
     let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
         panic!("首个发送结果必须是快照清单");
     };
@@ -203,7 +203,7 @@ fn supply_binds_published_cut_and_keeps_in_flight_snapshot_frozen() {
         }])
         .unwrap()
         .unwrap();
-    session.supply(&residency, limits, 1, now).unwrap();
+    session.supply(&mut residency, limits, 1, now).unwrap();
     let update = client.try_receive_chunk().unwrap().update;
     let world_state::UpdateResolution::Ready(frozen) = update.resolve(None).unwrap() else {
         panic!("初始完整载荷")

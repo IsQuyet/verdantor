@@ -7,8 +7,8 @@ use net::{
     ChunkResult, ClientControl, ReceiveError, SendRejected, ServerControl, ServerTransport,
     SessionId, SubscriptionId,
 };
-use space::{CHUNK_LEVEL, ChunkKey, VoxelBox};
-use world::{InterestId, Residency, ResidencyError};
+use space::{ChunkKey, ChunkRange, VoxelBox};
+use world::{InterestId, Residency};
 use worldgen::Generator;
 
 use crate::{DisconnectReason, SessionLimits, reconciliation::Reconciliation};
@@ -190,7 +190,7 @@ struct Subscription {
     load: VoxelBox,
     retention: VoxelBox,
     priority: u8,
-    keys: Vec<ChunkKey>,
+    range: ChunkRange,
     reconciliation: Reconciliation,
     delivery: Option<Delivery>,
 }
@@ -371,20 +371,13 @@ impl Session {
         residency
             .set_interest(interest, load, retention, priority)
             .map_err(DisconnectReason::Request)?;
-        if residency.stats().desired > resident_limit {
+        if residency.desired_len() > resident_limit {
             residency.remove_interest(interest);
             return Err(DisconnectReason::Capacity);
         }
-        let keys = load
-            .cover_at_level(CHUNK_LEVEL)
-            .and_then(|cover| cover.map(ChunkKey::try_from).collect::<Result<Vec<_>, _>>());
-        let keys = match keys {
-            Ok(keys) => keys,
-            Err(error) => {
-                residency.remove_interest(interest);
-                return Err(DisconnectReason::Request(ResidencyError::Space(error)));
-            }
-        };
+        let range = ChunkRange::from_box(load);
+        let mut reconciliation = Reconciliation::new();
+        reconciliation.change_range(None, &range, now);
         self.subscriptions.insert(
             serial,
             Subscription {
@@ -393,8 +386,8 @@ impl Session {
                 load,
                 retention,
                 priority,
-                keys,
-                reconciliation: Reconciliation::new(now),
+                range,
+                reconciliation,
                 delivery: None,
             },
         );
@@ -424,18 +417,17 @@ impl Session {
         residency
             .set_interest(subscription.interest, load, retention, priority)
             .map_err(DisconnectReason::Request)?;
-        let keys = load
-            .cover_at_level(CHUNK_LEVEL)
-            .and_then(|cover| cover.map(ChunkKey::try_from).collect::<Result<Vec<_>, _>>())
-            .map_err(|error| DisconnectReason::Request(ResidencyError::Space(error)))?;
-        if residency.stats().desired > resident_limit {
+        if residency.desired_len() > resident_limit {
             return Err(DisconnectReason::Capacity);
         }
-        subscription.reconciliation.update_demand(&keys, now);
+        let range = ChunkRange::from_box(load);
+        subscription
+            .reconciliation
+            .change_range(Some(&subscription.range), &range, now);
         subscription.load = load;
         subscription.retention = retention;
         subscription.priority = priority;
-        subscription.keys = keys;
+        subscription.range = range;
         Ok(())
     }
 
@@ -539,8 +531,8 @@ impl Session {
             .ok_or(DisconnectReason::InvalidRequest)?;
         if keys.len()
             > subscription
-                .keys
-                .len()
+                .reconciliation
+                .desired_len()
                 .max(subscription.reconciliation.held_len())
             || keys.windows(2).any(|pair| {
                 (pair[0].space().0, pair[0].coords()) >= (pair[1].space().0, pair[1].coords())
@@ -556,13 +548,11 @@ impl Session {
                 subscription.delivery.is_some(),
                 discarded,
                 held_limit,
+                now,
             )?,
-            ClientControl::Discarded { keys, .. } => subscription.reconciliation.discard(keys),
+            ClientControl::Discarded { keys, .. } => subscription.reconciliation.discard(keys, now),
             _ => return Err(DisconnectReason::InvalidRequest),
         }
-        subscription
-            .reconciliation
-            .update_demand(&subscription.keys, now);
         self.last_fact = Some((fact, control));
         Ok(())
     }
@@ -570,12 +560,12 @@ impl Session {
     pub(crate) fn wants(&self, key: ChunkKey) -> bool {
         self.subscriptions
             .values()
-            .any(|subscription| subscription.keys.contains(&key))
+            .any(|subscription| subscription.range.contains(key))
     }
 
     pub(crate) fn supply<G: Generator + 'static>(
         &mut self,
-        residency: &Residency<G>,
+        residency: &mut Residency<G>,
         limits: SessionLimits,
         mut budget: usize,
         now: Instant,
@@ -596,12 +586,18 @@ impl Session {
         }
         for subscription in self.subscriptions.values_mut() {
             if subscription.delivery.is_none() {
-                let Some((manifest, updates)) = subscription.reconciliation.prepare(
-                    subscription.id,
-                    &subscription.keys,
-                    residency,
-                    now,
-                )?
+                // pending 的后继变化仍由 world 持有；ACK 只结算冻结批，不清理这些通知。
+                // take、目标切点、快照读取与冻结在同一个 world owner 阶段内完成。
+                if !subscription.reconciliation.has_pending() {
+                    let changes = residency
+                        .take_interest_changes(subscription.interest)
+                        .ok_or(DisconnectReason::InvalidRequest)?;
+                    subscription.reconciliation.changes(changes);
+                }
+                let Some((manifest, updates)) =
+                    subscription
+                        .reconciliation
+                        .prepare(subscription.id, residency, now)?
                 else {
                     continue;
                 };
@@ -640,6 +636,27 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_supply_work(&mut self, id: SubscriptionId) -> (usize, usize, [usize; 7]) {
+        let reconciliation = &mut self
+            .subscriptions
+            .get_mut(&id.serial().get())
+            .unwrap()
+            .reconciliation;
+        (
+            reconciliation.take_snapshot_checks(),
+            reconciliation.take_range_changes(),
+            reconciliation.work_sizes(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn supply_key_capacities(&self, id: SubscriptionId) -> [usize; 5] {
+        self.subscriptions[&id.serial().get()]
+            .reconciliation
+            .key_capacities()
     }
 
     pub(crate) fn finish(self) -> ConnectionReport {
@@ -990,7 +1007,7 @@ mod tests {
             limits.pending_payload_bytes =
                 std::num::NonZeroUsize::new(2 * charge - usize::from(short)).unwrap();
             let now = Instant::now();
-            let supplied = session.supply(&residency, limits, 0, now);
+            let supplied = session.supply(&mut residency, limits, 0, now);
             if short {
                 assert!(matches!(supplied, Err(DisconnectReason::Capacity)));
                 assert_eq!(session.pending_payload_bytes().unwrap(), charge);
@@ -1007,7 +1024,7 @@ mod tests {
             } else {
                 supplied.unwrap();
                 assert_eq!(session.pending_payload_bytes().unwrap(), 2 * charge);
-                session.supply(&residency, limits, 8, now).unwrap();
+                session.supply(&mut residency, limits, 8, now).unwrap();
                 assert_eq!(session.pending_payload_bytes().unwrap(), charge);
                 session
                     .fact(
@@ -1048,7 +1065,7 @@ mod tests {
             let exact = full + patch;
             limits.pending_payload_bytes =
                 std::num::NonZeroUsize::new(exact - usize::from(short)).unwrap();
-            let supplied = session.supply(&residency, limits, 0, Instant::now());
+            let supplied = session.supply(&mut residency, limits, 0, Instant::now());
             if short {
                 assert!(matches!(supplied, Err(DisconnectReason::Capacity)));
                 assert_eq!(session.pending_payload_bytes().unwrap(), full);
@@ -1085,7 +1102,7 @@ mod tests {
         residency
             .publish(vec![edited_update(&originals[0], 200)])
             .unwrap();
-        session.supply(&residency, limits, 8, now).unwrap();
+        session.supply(&mut residency, limits, 8, now).unwrap();
         let ServerControl::Manifest(manifest) =
             net::ClientTransport::try_receive_control(&mut client).unwrap()
         else {
@@ -1138,7 +1155,7 @@ mod tests {
             session
                 .missing_base(manifest.id(), key, revision, 2 * charge)
                 .unwrap();
-            session.supply(&residency, limits, 8, now).unwrap();
+            session.supply(&mut residency, limits, 8, now).unwrap();
             assert_eq!(session.pending_payload_bytes().unwrap(), 2 * charge);
             let delivery = session
                 .subscriptions
@@ -1152,7 +1169,7 @@ mod tests {
             assert_eq!(delivery.chunks.front().unwrap().result.update, original);
             assert_accounting(delivery);
         }
-        session.supply(&residency, limits, 8, now).unwrap();
+        session.supply(&mut residency, limits, 8, now).unwrap();
         assert_eq!(session.pending_payload_bytes().unwrap(), charge);
         session
             .missing_base(manifest.id(), key, revision, 2 * charge)
@@ -1185,7 +1202,7 @@ mod tests {
             residency
                 .publish(vec![edited_update(&originals[0], 200)])
                 .unwrap();
-            session.supply(&residency, limits, 8, now).unwrap();
+            session.supply(&mut residency, limits, 8, now).unwrap();
             let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
                 panic!("补丁清单")
             };
@@ -1214,7 +1231,7 @@ mod tests {
                 }
                 2 => {
                     let reason = session
-                        .supply(&residency, limits, 8, now + limits.max_wait)
+                        .supply(&mut residency, limits, 8, now + limits.max_wait)
                         .unwrap_err();
                     assert!(matches!(reason, DisconnectReason::TimedOut));
                     session.disconnect(reason, &mut residency);
@@ -1224,6 +1241,48 @@ mod tests {
             assert_eq!(session.pending_payload_bytes().unwrap(), 0);
             assert!(session.subscriptions.is_empty());
         }
+    }
+
+    // 订阅登记丢失时明确拒绝供给，即使世界切点前进也不冻结空批或改变确认位置。
+    #[test]
+    fn missing_world_interest_registration_rejects_supply_without_advancing_confirmed() {
+        use crate::tests::publication::{acknowledged_fixture, edited_update};
+        use net::{ClientTransport, ReceiveError};
+
+        let (mut residency, mut session, mut client, limits, initial, originals) =
+            acknowledged_fixture(1);
+        let now = Instant::now();
+        let id = initial.id().subscription();
+        let interest = session.subscriptions[&id.serial().get()].interest;
+        let confirmed = session.subscriptions[&id.serial().get()]
+            .reconciliation
+            .confirmed_position();
+        assert_eq!(confirmed, Some((initial.id(), initial.change().target())));
+        assert!(residency.remove_interest(interest));
+        let key = originals[0].key();
+        let bounds =
+            space::VoxelBox::new(key.origin(), space::RegionId::from(key).max_inclusive()).unwrap();
+        residency
+            .set_interest(world::InterestId(99), bounds, bounds, 0)
+            .unwrap();
+        let at = residency
+            .publish(vec![edited_update(&originals[0], 200)])
+            .unwrap()
+            .unwrap();
+        assert_ne!(at, initial.change().target());
+        assert!(matches!(
+            session.supply(&mut residency, limits, 8, now),
+            Err(DisconnectReason::InvalidRequest)
+        ));
+        assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+        assert!(matches!(
+            client.try_receive_chunk(),
+            Err(ReceiveError::Empty)
+        ));
+        let subscription = &session.subscriptions[&id.serial().get()];
+        assert_eq!(subscription.reconciliation.confirmed_position(), confirmed);
+        assert!(!subscription.reconciliation.has_pending());
+        assert!(subscription.delivery.is_none());
     }
 
     // 算术失败必须先于队列修改，避免缓存与对象所有权分离。

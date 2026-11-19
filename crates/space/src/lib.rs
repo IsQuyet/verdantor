@@ -4,6 +4,7 @@
 
 mod bounds;
 mod chunk;
+mod chunk_range;
 mod error;
 mod frame;
 pub mod key_encoding;
@@ -12,6 +13,7 @@ mod region;
 
 pub use bounds::{RegionCover, VoxelBox};
 pub use chunk::{CHUNK_EDGE, CHUNK_EDGE_I32, CHUNK_EDGE_U8, CHUNK_EDGE_USIZE, ChunkKey};
+pub use chunk_range::ChunkRange;
 pub use error::SpaceError;
 pub use frame::{Frame, LocalChunk, LocalVoxel};
 pub use position::{CELL_EDGE_METERS, Coord, SpaceId, WorldPos};

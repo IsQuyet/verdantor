@@ -75,7 +75,7 @@ fn acknowledged_client_fixture() -> (
     server
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
-    server.supply(&residency, limits, 8, now).unwrap();
+    server.supply(&mut residency, limits, 8, now).unwrap();
     app.update();
     {
         let mut client = app.world_mut().resource_mut::<ClientSession>();
@@ -115,7 +115,7 @@ fn multi_key_patch_batch_installs_atomically_and_single_ack_unblocks_successor()
     }
     let c = residency.publish(updates).unwrap().unwrap();
     // 先发清单与一个 Patch，客户端不能从部分结果准备或安装。
-    server.supply(&residency, limits, 2, now).unwrap();
+    server.supply(&mut residency, limits, 2, now).unwrap();
     app.update();
     {
         let mut client = app.world_mut().resource_mut::<ClientSession>();
@@ -132,7 +132,7 @@ fn multi_key_patch_batch_installs_atomically_and_single_ack_unblocks_successor()
         .publish(vec![edited_update(&current, 201)])
         .unwrap()
         .unwrap();
-    server.supply(&residency, limits, 1, now).unwrap();
+    server.supply(&mut residency, limits, 1, now).unwrap();
     app.update();
     let prepared = app
         .world_mut()
@@ -157,7 +157,7 @@ fn multi_key_patch_batch_installs_atomically_and_single_ack_unblocks_successor()
         );
     }
     // 未采用时服务端仍不能发送 D，旧确认对象也不能被候选准备改写。
-    server.supply(&residency, limits, 8, now).unwrap();
+    server.supply(&mut residency, limits, 8, now).unwrap();
     app.update();
     assert!(Arc::ptr_eq(
         app.world()
@@ -175,7 +175,7 @@ fn multi_key_patch_batch_installs_atomically_and_single_ack_unblocks_successor()
     server
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
-    server.supply(&residency, limits, 8, now).unwrap();
+    server.supply(&mut residency, limits, 8, now).unwrap();
     app.update();
     let mut client = app.world_mut().resource_mut::<ClientSession>();
     let successor = client.prepare(GroupId(0), now).unwrap().unwrap();
@@ -209,7 +209,7 @@ fn actual_client_repairs_discarded_base_and_atomically_adopts_frozen_batch() {
     }
     let c = residency.publish(updates).unwrap().unwrap();
     // 初发已从服务端 H 冻结成 Patch，但客户端尚未接收。
-    server.supply(&residency, limits, 8, now).unwrap();
+    server.supply(&mut residency, limits, 8, now).unwrap();
     let old = {
         let mut client = app.world_mut().resource_mut::<ClientSession>();
         assert_eq!(client.discard(GroupId(0), vec![keys[0]]).unwrap(), 1);
@@ -240,7 +240,7 @@ fn actual_client_repairs_discarded_base_and_atomically_adopts_frozen_batch() {
     server
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
-    server.supply(&residency, limits, 8, now).unwrap();
+    server.supply(&mut residency, limits, 8, now).unwrap();
     app.update();
     let prepared = app
         .world_mut()
@@ -282,7 +282,7 @@ fn actual_client_repairs_discarded_base_and_atomically_adopts_frozen_batch() {
     server
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
-    server.supply(&residency, limits, 8, now).unwrap();
+    server.supply(&mut residency, limits, 8, now).unwrap();
     app.update();
     let mut client = app.world_mut().resource_mut::<ClientSession>();
     let successor = client.prepare(GroupId(0), now).unwrap().unwrap();
@@ -309,7 +309,7 @@ fn actual_adoption_receipts_drive_successive_authoritative_deltas() {
     server
         .requests(&mut residency, &mut 1, limits, 2, 8, now)
         .unwrap();
-    server.supply(&residency, limits, 8, now).unwrap();
+    server.supply(&mut residency, limits, 8, now).unwrap();
     app.update();
     for sequence in 0..=2 {
         let candidate = app
@@ -360,7 +360,7 @@ fn actual_adoption_receipts_drive_successive_authoritative_deltas() {
             }])
             .unwrap()
             .unwrap();
-        server.supply(&residency, limits, 8, now).unwrap();
+        server.supply(&mut residency, limits, 8, now).unwrap();
         app.update();
         assert_eq!(
             app.world()

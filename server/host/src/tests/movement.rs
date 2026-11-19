@@ -20,7 +20,7 @@ fn bounds(min: i64, max: i64) -> VoxelBox {
 fn moving_interest_keeps_overlap_and_supplies_only_ready_entrants_at_equal_cut() {
     let (mut residency, mut session, mut client, limits) = publication_fixture_for_chunks(2);
     let now = Instant::now();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
         panic!("初始清单")
     };
@@ -48,7 +48,7 @@ fn moving_interest_keeps_overlap_and_supplies_only_ready_entrants_at_equal_cut()
     session
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(exit) = client.try_receive_control().unwrap() else {
         panic!("退出清单")
     };
@@ -81,7 +81,7 @@ fn moving_interest_keeps_overlap_and_supplies_only_ready_entrants_at_equal_cut()
             .complete(job.run(&mut worldgen::Scratch::default()))
             .unwrap();
     }
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(enter) = client.try_receive_control().unwrap() else {
         panic!("进入清单")
     };
@@ -107,7 +107,7 @@ fn actual_client_moves_and_reenters_without_restarting_confirmed_overlap() {
     session
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     app.update();
     let first = {
         let mut client = app.world_mut().resource_mut::<replica::ClientSession>();
@@ -143,7 +143,7 @@ fn actual_client_moves_and_reenters_without_restarting_confirmed_overlap() {
                 .complete(job.run(&mut worldgen::Scratch::default()))
                 .unwrap();
         }
-        session.supply(&residency, limits, 8, now).unwrap();
+        session.supply(&mut residency, limits, 8, now).unwrap();
         app.update();
         let mut client = app.world_mut().resource_mut::<replica::ClientSession>();
         let ready = client.prepare(replica::GroupId(0), now).unwrap().unwrap();
@@ -172,7 +172,7 @@ fn actual_client_moves_and_reenters_without_restarting_confirmed_overlap() {
 fn moving_handoff_covers_retained_changes_and_ready_entrant_in_one_batch() {
     let (mut residency, mut session, mut client, limits) = publication_fixture_for_chunks(2);
     let now = Instant::now();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
         panic!("清单")
     };
@@ -221,7 +221,7 @@ fn moving_handoff_covers_retained_changes_and_ready_entrant_in_one_batch() {
         }])
         .unwrap()
         .unwrap();
-    session.supply(&residency, limits, 1, now).unwrap();
+    session.supply(&mut residency, limits, 1, now).unwrap();
     let ServerControl::Manifest(handoff) = client.try_receive_control().unwrap() else {
         panic!("交接清单")
     };
@@ -230,7 +230,7 @@ fn moving_handoff_covers_retained_changes_and_ready_entrant_in_one_batch() {
     assert_eq!(handoff.change().target(), at);
     let mut received = Vec::new();
     for _ in 0..2 {
-        session.supply(&residency, limits, 1, now).unwrap();
+        session.supply(&mut residency, limits, 1, now).unwrap();
         let result = client.try_receive_chunk().unwrap();
         assert_eq!(result.batch, handoff.id());
         received.push(result.update.key());
@@ -244,7 +244,7 @@ fn moving_handoff_covers_retained_changes_and_ready_entrant_in_one_batch() {
 fn partially_ready_interest_keeps_timeout_for_missing_entrants() {
     let (mut residency, mut session, mut client, limits) = publication_fixture_for_chunks(1);
     let now = Instant::now();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
         panic!("清单")
     };
@@ -268,7 +268,7 @@ fn partially_ready_interest_keeps_timeout_for_missing_entrants() {
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
     assert!(matches!(
-        session.supply(&residency, limits, 8, now + limits.max_wait),
+        session.supply(&mut residency, limits, 8, now + limits.max_wait),
         Err(crate::DisconnectReason::TimedOut)
     ));
 }
@@ -278,7 +278,7 @@ fn partially_ready_interest_keeps_timeout_for_missing_entrants() {
 fn empty_delta_acknowledgements_do_not_extend_missing_interest_deadline() {
     let (mut residency, mut session, mut client, limits) = publication_fixture_for_chunks(2);
     let now = Instant::now();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
         panic!("初始清单")
     };
@@ -302,7 +302,7 @@ fn empty_delta_acknowledgements_do_not_extend_missing_interest_deadline() {
     session
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(handoff) = client.try_receive_control().unwrap() else {
         panic!("退出清单")
     };
@@ -340,7 +340,7 @@ fn empty_delta_acknowledgements_do_not_extend_missing_interest_deadline() {
             }])
             .unwrap()
             .unwrap();
-        let result = session.supply(&residency, limits, 8, at);
+        let result = session.supply(&mut residency, limits, 8, at);
         if step == 4 {
             assert!(matches!(result, Err(crate::DisconnectReason::TimedOut)));
             break;
@@ -369,7 +369,7 @@ fn empty_delta_acknowledgements_do_not_extend_missing_interest_deadline() {
 fn priority_and_retention_updates_do_not_extend_missing_interest_deadline() {
     let (mut residency, mut session, mut client, limits) = publication_fixture_for_chunks(1);
     let now = Instant::now();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
         panic!("初始清单")
     };
@@ -394,7 +394,7 @@ fn priority_and_retention_updates_do_not_extend_missing_interest_deadline() {
         session
             .requests(&mut residency, &mut 1, limits, 4, 8, at)
             .unwrap();
-        let result = session.supply(&residency, limits, 8, at);
+        let result = session.supply(&mut residency, limits, 8, at);
         if step == 4 {
             assert!(matches!(result, Err(crate::DisconnectReason::TimedOut)));
         } else {
@@ -418,7 +418,7 @@ fn maintained_observation_advances_without_revision_change() {
         .publish(vec![edited_update(&originals[1], 200)])
         .unwrap()
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(delta) = client.try_receive_control().unwrap() else {
         panic!("另一区域变化")
     };
@@ -438,7 +438,7 @@ fn maintained_observation_advances_without_revision_change() {
         .publish(vec![edited_update(original, 200)])
         .unwrap()
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     client.try_receive_control().unwrap();
     let patch = client.try_receive_chunk().unwrap().update;
     let base = ChunkBase::new(original, at).unwrap();
@@ -473,7 +473,7 @@ fn cache_observation_freezes_and_reentry_uses_verifiable_empty_patch() {
     session
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(exit) = client.try_receive_control().unwrap() else {
         panic!("缓存退出")
     };
@@ -492,7 +492,7 @@ fn cache_observation_freezes_and_reentry_uses_verifiable_empty_patch() {
         .publish(vec![edited_update(&originals[1], 200)])
         .unwrap()
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(delta) = client.try_receive_control().unwrap() else {
         panic!("缓存期间变化")
     };
@@ -518,7 +518,7 @@ fn cache_observation_freezes_and_reentry_uses_verifiable_empty_patch() {
     session
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(enter) = client.try_receive_control().unwrap() else {
         panic!("缓存重入")
     };
@@ -544,7 +544,7 @@ fn cache_observation_freezes_and_reentry_uses_verifiable_empty_patch() {
 fn movements_during_inflight_delivery_preserve_old_batch_and_coalesce_latest_range() {
     let (mut residency, mut session, mut client, limits) = publication_fixture_for_chunks(2);
     let now = Instant::now();
-    session.supply(&residency, limits, 1, now).unwrap();
+    session.supply(&mut residency, limits, 1, now).unwrap();
     let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
         panic!("初始清单")
     };
@@ -561,7 +561,7 @@ fn movements_during_inflight_delivery_preserve_old_batch_and_coalesce_latest_ran
     session
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let mut received = [
         client.try_receive_chunk().unwrap(),
         client.try_receive_chunk().unwrap(),
@@ -586,7 +586,7 @@ fn movements_during_inflight_delivery_preserve_old_batch_and_coalesce_latest_ran
     session
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
-    session.supply(&residency, limits, 8, now).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(latest) = client.try_receive_control().unwrap() else {
         panic!("最新范围")
     };

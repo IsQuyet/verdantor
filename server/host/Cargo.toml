@@ -12,6 +12,7 @@ bevy_app.workspace = true
 bevy_ecs.workspace = true
 compute = { path = "../../crates/compute" }
 crossbeam-channel.workspace = true
+imbl.workspace = true
 net = { path = "../../crates/net" }
 rayon.workspace = true
 space = { path = "../../crates/space" }

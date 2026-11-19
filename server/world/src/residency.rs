@@ -6,14 +6,14 @@ use std::{
 
 use bevy_ecs::prelude::Resource;
 use content::CompiledContent;
-use space::{ChunkKey, VoxelBox, WorldPos};
+use space::{ChunkKey, ChunkRange, VoxelBox, WorldPos};
 use voxel::{ChunkIndex, Lookup, VoxelSample};
 use world_state::{ChunkSnapshot, CommitPoint, SavedWatermark, StateError, WorldRun};
 use worldgen::Generator;
 
 use crate::{
     ChunkUpdate, GenerationCompletion, GenerationJob, InterestId, ResidencyError,
-    interest::{ChunkRange, Interest},
+    interest::Interest,
     publication,
     task::{JobOutput, RunScope},
 };
@@ -21,7 +21,10 @@ use crate::{
 /// 驻留与任务接纳的有界预算。
 #[derive(Debug, Clone, Copy)]
 pub struct ResidencyLimits {
-    /// 所有兴趣的请求工作项总数，重叠兴趣按各自工作量保守计费。
+    /// 所有兴趣的加载成员数量上限，重叠兴趣按各自工作量保守计费。
+    ///
+    /// 每个兴趣的待检查集合是当前加载成员的子集，其条目数量也由此预算约束。
+    /// 此预算约束工作项数量，`HashSet` 的容量与分配器开销由容器管理。
     pub max_interest_work: NonZeroUsize,
     /// 尚未交回结果的物理任务上限，取消需求不会提前释放此容量。
     pub max_in_flight: NonZeroUsize,
@@ -234,7 +237,7 @@ impl SlotTable {
         &mut self,
         snapshots: Vec<ChunkSnapshot>,
         limits: ResidencyLimits,
-    ) -> Result<(), ResidencyError> {
+    ) -> Result<HashSet<ChunkKey>, ResidencyError> {
         let mut bytes = self.resident.bytes;
         let mut replacements = Vec::with_capacity(snapshots.len());
         let mut keys = HashSet::with_capacity(snapshots.len());
@@ -277,7 +280,7 @@ impl SlotTable {
                 .insert(replacement.snapshot.key(), Slot::Resident(replacement));
         }
         self.resident.bytes = bytes;
-        Ok(())
+        Ok(keys)
     }
 
     fn evict(&mut self, keys: &[ChunkKey]) -> Result<(), ResidencyError> {
@@ -343,6 +346,15 @@ pub struct Residency<G: Generator + 'static> {
     interest_work: usize,
     slots: SlotTable,
     in_flight: HashMap<u64, ChunkKey>,
+    #[cfg(test)]
+    check_work: CheckWork,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CheckWork {
+    membership_keys: usize,
+    changed_interest_pairs: usize,
 }
 
 impl<G: Generator + 'static> Residency<G> {
@@ -360,6 +372,8 @@ impl<G: Generator + 'static> Residency<G> {
             interest_work: 0,
             slots: SlotTable::default(),
             in_flight: HashMap::new(),
+            #[cfg(test)]
+            check_work: CheckWork::default(),
         }
     }
 
@@ -373,6 +387,12 @@ impl<G: Generator + 'static> Residency<G> {
     #[must_use]
     pub const fn published_at(&self) -> CommitPoint {
         self.published
+    }
+
+    /// 去重后期望载入的 Chunk 数，供加载容量接纳直接读取。
+    #[must_use]
+    pub fn desired_len(&self) -> usize {
+        self.desired.len()
     }
 
     /// 将已驻留区域的条件替换作为同一次内容提交发布。
@@ -414,8 +434,9 @@ impl<G: Generator + 'static> Residency<G> {
             .into_iter()
             .map(|change| change.finish(at))
             .collect::<Result<Vec<_>, _>>()?;
-        self.slots.replace_batch(snapshots, self.limits)?;
+        let published_keys = self.slots.replace_batch(snapshots, self.limits)?;
         self.published = at;
+        self.register_interest_changes(published_keys);
         Ok(Some(at))
     }
 
@@ -436,7 +457,7 @@ impl<G: Generator + 'static> Residency<G> {
         priority: u8,
     ) -> Result<(), ResidencyError> {
         let limit = self.limits.max_interest_work.get();
-        let replacement = Interest::prepare(load, retention, priority, limit)?;
+        let mut replacement = Interest::prepare(load, retention, priority, limit)?;
         let previous = self.interests.get(&id);
         let existing = self.interest_work - previous.map_or(0, |interest| interest.count);
         if replacement.count > limit - existing {
@@ -446,17 +467,65 @@ impl<G: Generator + 'static> Residency<G> {
             .load
             .difference(previous.map(|interest| &interest.load));
         let leaving = previous.map(|interest| interest.load.difference(Some(&replacement.load)));
-        self.interest_work = existing + replacement.count;
-        self.interests.insert(id, replacement);
+        if let Some(previous) = self.interests.remove(&id) {
+            replacement.pending_checks = previous.pending_checks;
+        }
         if let Some(leaving) = leaving {
             for key in leaving.iter().flatten().flat_map(ChunkRange::keys) {
+                #[cfg(test)]
+                {
+                    self.check_work.membership_keys += 1;
+                }
+                replacement.pending_checks.remove(&key);
                 self.remove_desired(key);
             }
         }
         for key in entering.iter().flatten().flat_map(ChunkRange::keys) {
+            #[cfg(test)]
+            {
+                self.check_work.membership_keys += 1;
+            }
+            replacement.pending_checks.insert(key);
             self.add_desired(key);
         }
+        // 大量退出后回收历史容量，重建成本由累计退出摊销；稳定范围只检查容量和长度。
+        if replacement.pending_checks.capacity()
+            > replacement.pending_checks.len().saturating_mul(4)
+        {
+            replacement.pending_checks.shrink_to_fit();
+        }
+        self.interest_work = existing + replacement.count;
+        self.interests.insert(id, replacement);
         Ok(())
+    }
+
+    /// 移交一个兴趣当前合并的待检查键，由唯一逻辑消费者重读当前世界事实。
+    ///
+    /// 世界所有者线程串行登记与消费，调用方接管集合所有权后须保留至处理完成。
+    /// 集合中的键只表达重读义务，重复变化合并，本对象不保留事件历史。
+    /// 每次返回的集合至多包含当前加载成员数，受 `interest_work` 数量预算约束。
+    ///
+    /// 通过 `mem::take` 移交集合；已注册但没有待检查键时返回 `Some(empty)`，
+    /// 未注册时返回 `None`。删除后重建同一身份会建立新的初始检查集合，旧注册的待检查项随之释放。
+    #[must_use]
+    pub fn take_interest_changes(&mut self, id: InterestId) -> Option<HashSet<ChunkKey>> {
+        self.interests
+            .get_mut(&id)
+            .map(|interest| std::mem::take(&mut interest.pending_checks))
+    }
+
+    fn register_interest_changes(&mut self, changed: impl IntoIterator<Item = ChunkKey>) {
+        for key in changed {
+            for interest in self.interests.values_mut() {
+                #[cfg(test)]
+                {
+                    self.check_work.changed_interest_pairs += 1;
+                }
+                if interest.load.contains(key) {
+                    interest.pending_checks.insert(key);
+                }
+            }
+        }
     }
 
     /// 移除一个来源，仅取消不再需要的任务，不绕过卸载就绪判断。
@@ -609,6 +678,7 @@ impl<G: Generator + 'static> Residency<G> {
             ChunkSnapshot::baseline(self.owner.run, key, input, data),
             self.limits,
         )?;
+        self.register_interest_changes([key]);
         Ok(InstallOutcome::Installed)
     }
 
@@ -667,6 +737,7 @@ impl<G: Generator + 'static> Residency<G> {
             }
         }
         self.slots.evict(&evicted)?;
+        self.register_interest_changes(evicted.iter().copied());
         Ok(evicted)
     }
 
@@ -762,6 +833,241 @@ mod tests {
         directory
             .set_interest(InterestId(1), bounds, bounds, 0)
             .unwrap();
+    }
+
+    // 生产路径的成员登记工作量只等于进出差量，未消费集合连续移动后仍受当前加载体积约束。
+    #[test]
+    fn pending_membership_work_visits_only_entering_and_leaving_keys() {
+        let mut directory = shared_directory(1, 1_000_000, false);
+        directory.limits.max_interest_work = NonZeroUsize::new(2048).unwrap();
+        let id = InterestId(1);
+        directory
+            .set_interest(
+                id,
+                accounting_bounds(0, 1023),
+                accounting_bounds(0, 1025),
+                0,
+            )
+            .unwrap();
+        assert_eq!(directory.check_work.membership_keys, 1024);
+        for min in [1, 2] {
+            directory
+                .set_interest(
+                    id,
+                    accounting_bounds(min, min + 1023),
+                    accounting_bounds(0, 1025),
+                    0,
+                )
+                .unwrap();
+            let interest = &directory.interests[&id];
+            assert_eq!(interest.pending_checks.len(), interest.count);
+            assert!(
+                interest
+                    .pending_checks
+                    .iter()
+                    .all(|key| interest.load.contains(*key))
+            );
+        }
+        assert_eq!(directory.check_work.membership_keys, 1028);
+        let checks = directory.take_interest_changes(id).unwrap();
+        assert_eq!(
+            checks,
+            (2..=1025).map(accounting_key).collect::<HashSet<_>>()
+        );
+        directory
+            .set_interest(
+                id,
+                accounting_bounds(2, 1025),
+                accounting_bounds(-5, 1030),
+                3,
+            )
+            .unwrap();
+        assert_eq!(directory.check_work.membership_keys, 1028);
+        assert_eq!(directory.check_work.changed_interest_pairs, 0);
+        assert_eq!(directory.take_interest_changes(id), Some(HashSet::new()));
+        assert_eq!(directory.desired_len(), 1024);
+        assert_eq!(directory.interest_work, 1024);
+    }
+
+    // 未消费集合从大范围缩成单成员时回收历史容量，交集义务和新进入义务均完整保留。
+    #[test]
+    fn shrinking_load_reclaims_pending_capacity_without_losing_checks() {
+        for target in [512, 2048] {
+            let mut directory = shared_directory(1, 1_000_000, false);
+            directory.limits.max_interest_work = NonZeroUsize::new(1024).unwrap();
+            let id = InterestId(1);
+            directory
+                .set_interest(
+                    id,
+                    accounting_bounds(0, 1023),
+                    accounting_bounds(0, 1023),
+                    0,
+                )
+                .unwrap();
+            let original_capacity = directory.interests[&id].pending_checks.capacity();
+            assert!(original_capacity >= 1024);
+            directory
+                .set_interest(
+                    id,
+                    accounting_bounds(target, target),
+                    accounting_bounds(target, target),
+                    0,
+                )
+                .unwrap();
+            let interest = &directory.interests[&id];
+            assert_eq!(
+                interest.pending_checks,
+                HashSet::from([accounting_key(target)])
+            );
+            assert!(interest.pending_checks.capacity() <= 4 * interest.pending_checks.len());
+            assert!(interest.pending_checks.capacity() < original_capacity);
+            let delta_work = if target < 1024 { 1023 } else { 1025 };
+            assert_eq!(directory.check_work.membership_keys, 1024 + delta_work);
+            assert_eq!(directory.interest_work, 1);
+            assert_eq!(
+                directory.take_interest_changes(id),
+                Some(HashSet::from([accounting_key(target)]))
+            );
+        }
+    }
+
+    // 离开全部未消费键且没有新进入键时，空集合也释放旧分配。
+    #[test]
+    fn shrinking_load_releases_empty_pending_capacity() {
+        let mut directory = shared_directory(1, 1_000_000, false);
+        directory.limits.max_interest_work = NonZeroUsize::new(1024).unwrap();
+        let id = InterestId(1);
+        directory
+            .set_interest(id, accounting_bounds(0, 0), accounting_bounds(0, 0), 0)
+            .unwrap();
+        directory.take_interest_changes(id).unwrap();
+        directory
+            .set_interest(
+                id,
+                accounting_bounds(0, 1023),
+                accounting_bounds(0, 1023),
+                0,
+            )
+            .unwrap();
+        assert_eq!(directory.interests[&id].pending_checks.len(), 1023);
+        directory
+            .set_interest(id, accounting_bounds(0, 0), accounting_bounds(0, 0), 0)
+            .unwrap();
+        assert_eq!(directory.interests[&id].pending_checks.capacity(), 0);
+        assert_eq!(directory.take_interest_changes(id), Some(HashSet::new()));
+        assert_eq!(directory.check_work.membership_keys, 1 + 1023 + 1023);
+    }
+
+    // 生产登记按变化键与来源的笛卡尔积检查包含关系，无净变化和失败发布均不登记。
+    #[test]
+    fn changed_fact_registration_visits_interests_without_enumerating_load_members() {
+        let mut directory = shared_directory(1, 1_000_000, false);
+        directory.limits.max_interest_work = NonZeroUsize::new(2048).unwrap();
+        directory
+            .set_interest(
+                InterestId(1),
+                accounting_bounds(0, 1023),
+                accounting_bounds(0, 1023),
+                2,
+            )
+            .unwrap();
+        directory
+            .set_interest(
+                InterestId(2),
+                accounting_bounds(0, 0),
+                accounting_bounds(0, 0),
+                0,
+            )
+            .unwrap();
+        let job = directory.load_requests(1).unwrap().pop().unwrap();
+        assert_eq!(job.key(), accounting_key(0));
+        assert_eq!(
+            directory.complete(job.run(&mut ())).unwrap(),
+            InstallOutcome::Installed
+        );
+        assert_eq!(directory.check_work.changed_interest_pairs, 2);
+        let base = directory.published_at();
+        let original = directory.generator.data.clone();
+        assert_eq!(
+            directory.publish(vec![ChunkUpdate {
+                key: accounting_key(0),
+                base,
+                data: original.clone(),
+            }]),
+            Ok(None)
+        );
+        assert_eq!(directory.check_work.changed_interest_pairs, 2);
+        let mut edit = original.data().edit();
+        edit.set_natural(
+            ChunkIndex::new(0).unwrap(),
+            NaturalSample::new(NaturalId(0), 200).unwrap(),
+        );
+        let changed = ContentChunk::new(Arc::clone(original.content()), edit.finish()).unwrap();
+        let at = directory
+            .publish(vec![ChunkUpdate {
+                key: accounting_key(0),
+                base,
+                data: changed,
+            }])
+            .unwrap()
+            .unwrap();
+        assert_eq!(directory.check_work.changed_interest_pairs, 4);
+        for id in [InterestId(1), InterestId(2)] {
+            directory.take_interest_changes(id).unwrap();
+        }
+        assert!(
+            directory
+                .publish(vec![ChunkUpdate {
+                    key: accounting_key(0),
+                    base,
+                    data: original.clone(),
+                }])
+                .is_err()
+        );
+        assert_eq!(directory.check_work.changed_interest_pairs, 4);
+        directory
+            .publish(vec![ChunkUpdate {
+                key: accounting_key(0),
+                base: at,
+                data: original,
+            }])
+            .unwrap()
+            .unwrap();
+        assert_eq!(directory.check_work.changed_interest_pairs, 6);
+        for id in [InterestId(1), InterestId(2)] {
+            assert_eq!(
+                directory.take_interest_changes(id),
+                Some(HashSet::from([accounting_key(0)]))
+            );
+        }
+        assert_eq!(directory.check_work.membership_keys, 1025);
+    }
+
+    // 卸载只在成功后按实际键检查当前来源，范围外键不会进入待检查集合。
+    #[test]
+    fn eviction_registration_counts_only_successful_actual_keys() {
+        let mut directory = shared_directory(2, 1_000_000, false);
+        let id = InterestId(1);
+        directory
+            .set_interest(id, accounting_bounds(0, 1), accounting_bounds(0, 1), 0)
+            .unwrap();
+        fill_residents(&mut directory);
+        directory.take_interest_changes(id).unwrap();
+        directory
+            .set_interest(id, accounting_bounds(1, 1), accounting_bounds(1, 1), 0)
+            .unwrap();
+        let before = directory.check_work.changed_interest_pairs;
+        let saved = SavedWatermark::baseline(directory.run_id());
+        assert!(directory.evict_saved(0, saved).unwrap().is_empty());
+        assert_eq!(directory.check_work.changed_interest_pairs, before);
+        assert_eq!(
+            directory.evict_saved(2, saved).unwrap(),
+            [accounting_key(0)]
+        );
+        assert_eq!(directory.check_work.changed_interest_pairs, before + 1);
+        assert_eq!(directory.take_interest_changes(id), Some(HashSet::new()));
+        assert!(directory.evict_saved(2, saved).unwrap().is_empty());
+        assert_eq!(directory.check_work.changed_interest_pairs, before + 1);
     }
 
     // 量化范围不变时保留全部状态，加载表面退出也不能重置交集内的失败或阻塞项。
@@ -1004,6 +1310,14 @@ mod tests {
             let InterestOracle { counts, mut ranked } = rebuild_interest_oracle(&sources);
             prop_assert_eq!(&directory.desired, &counts);
             prop_assert_eq!(directory.interest_work, counts.values().sum::<usize>());
+            for (id, (bounds, _)) in &sources {
+                let expected_checks: HashSet<_> = bounds
+                    .cover_at_level(space::CHUNK_LEVEL)
+                    .unwrap()
+                    .map(|region| ChunkKey::try_from(region).unwrap())
+                    .collect();
+                prop_assert_eq!(&directory.interests[id].pending_checks, &expected_checks);
+            }
             prop_assert_eq!(directory.slots.entries.len(), counts.len());
             prop_assert_eq!(
                 &directory.slots.queued,
@@ -1283,6 +1597,8 @@ mod tests {
             .unwrap();
         fill_residents(&mut directory);
         let base = directory.published_at();
+        directory.take_interest_changes(InterestId(1)).unwrap();
+        let check_work = directory.check_work.changed_interest_pairs;
         directory.published = CommitPoint::new(directory.run_id(), CommitSeq::new(u64::MAX));
         let before = directory.stats();
         assert_eq!(
@@ -1303,6 +1619,11 @@ mod tests {
             Err(ResidencyError::State(StateError::CounterExhausted))
         );
         assert_eq!(directory.stats(), before);
+        assert_eq!(directory.check_work.changed_interest_pairs, check_work);
+        assert_eq!(
+            directory.take_interest_changes(InterestId(1)),
+            Some(HashSet::new())
+        );
         assert_eq!(directory.published_at().seq(), CommitSeq::new(u64::MAX));
         let Lookup::Known(snapshot) = directory.snapshot(accounting_key(0)) else {
             panic!("已驻留事实")
