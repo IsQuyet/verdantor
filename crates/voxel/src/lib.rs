@@ -15,6 +15,7 @@ mod memory;
 mod natural;
 mod neighborhood;
 mod palette;
+mod patch;
 mod sample;
 
 pub use chunk::{ChunkData, ChunkEditor, ChunkSummary, ColumnKind, ColumnSummary};
@@ -31,4 +32,5 @@ pub use memory::MemoryUsage;
 pub use natural::NaturalBrick;
 pub use neighborhood::{ExtendedSample, InterpolationCell, sample_extended};
 pub use palette::{IdEncoding, PaletteBrick};
+pub use patch::ChunkPatch;
 pub use sample::{NaturalSample, SampleRules, VoxelSample};

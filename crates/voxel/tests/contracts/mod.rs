@@ -2,5 +2,6 @@
 
 mod content;
 mod editing;
+mod patch;
 mod properties;
 mod support;
