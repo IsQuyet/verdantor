@@ -2,7 +2,8 @@ use std::{mem::size_of, sync::Arc};
 
 use crate::{
     BRICK_VOLUME, BlockId, BrickIndex, BrickPosition, BrickView, ChunkIndex, LiquidId, MemoryUsage,
-    NaturalBrick, NaturalSample, PaletteBrick, SampleRules, VoxelSample, column::Column,
+    NaturalBrick, NaturalSample, PaletteBrick, SampleRules, VoxelSample,
+    column::{Brick, Column},
 };
 
 /// 三列的身份，用于选择内容版本依赖与编辑结果，不混用编号类型。
@@ -235,6 +236,37 @@ impl ChunkData {
         }
     }
 
+    /// 比较三列最终逻辑采样，返回各列内容不同的空间 Brick 位。
+    ///
+    /// 顺序为自然、方块、液体，与编辑器的触碰集合不同。共享存储仅用于证明
+    /// 内容相同，存储不同仍逐样本核对，因此整理和改后改回不会产生净差异。
+    #[must_use]
+    pub fn differing_bricks(&self, other: &Self) -> [u64; 3] {
+        let mut differences = [0; 3];
+        for column in [ColumnKind::Natural, ColumnKind::Block, ColumnKind::Liquid] {
+            if self.shares_column(other, column) {
+                continue;
+            }
+            for position in BrickPosition::all() {
+                let equal = match column {
+                    ColumnKind::Natural => {
+                        equal_bricks(self.natural_brick(position), other.natural_brick(position))
+                    }
+                    ColumnKind::Block => {
+                        equal_bricks(self.block_brick(position), other.block_brick(position))
+                    }
+                    ColumnKind::Liquid => {
+                        equal_bricks(self.liquid_brick(position), other.liquid_brick(position))
+                    }
+                };
+                if !equal {
+                    differences[column.index()] |= 1 << position.linear();
+                }
+            }
+        }
+        differences
+    }
+
     /// 重新计算三列内容汇总，不以材料位推断自然几何为空。
     #[must_use]
     pub fn summary(&self) -> ChunkSummary {
@@ -347,6 +379,23 @@ impl ChunkData {
         MemoryUsage {
             inline_bytes: size_of::<Self>(),
             heap_bytes,
+        }
+    }
+}
+
+fn equal_bricks<B: Brick>(
+    left: BrickView<'_, B::Value, B>,
+    right: BrickView<'_, B::Value, B>,
+) -> bool {
+    match (left, right) {
+        (BrickView::Uniform(left), BrickView::Uniform(right)) => left == right,
+        (BrickView::Mixed(left), BrickView::Mixed(right)) => {
+            std::ptr::eq(left, right)
+                || BrickIndex::all().all(|index| left.get(index) == right.get(index))
+        }
+        (BrickView::Uniform(value), BrickView::Mixed(brick))
+        | (BrickView::Mixed(brick), BrickView::Uniform(value)) => {
+            BrickIndex::all().all(|index| brick.get(index) == value)
         }
     }
 }

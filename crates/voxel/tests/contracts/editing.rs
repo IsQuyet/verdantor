@@ -94,6 +94,35 @@ fn unchanged_batches_preserve_storage_and_touch_masks_do_not_claim_net_changes()
     }
 }
 
+// 净差异按空间槽位与逻辑采样计算，改回和整理不会制造变化。
+#[test]
+fn logical_brick_differences_ignore_touch_history_and_compaction() {
+    let original = ChunkData::uniform(VoxelSample::AIR);
+    let position = BrickPosition::new(63).unwrap();
+    let index = ChunkIndex::from_brick(position, BrickIndex::new(7).unwrap());
+    let mut editor = original.edit();
+    editor.set_natural(index, NaturalSample::new(NaturalId(0), 144).unwrap());
+    editor.set_block(index, BlockId(2));
+    editor.set_liquid(index, LiquidId(3));
+    let changed = editor.finish();
+    let expected = [1_u64 << position.linear(); 3];
+    assert_eq!(original.differing_bricks(&changed), expected);
+    assert_eq!(changed.differing_bricks(&original), expected);
+    assert_eq!(
+        changed.differing_bricks(&changed.compacted([u64::MAX; 3])),
+        [0; 3]
+    );
+    let mut editor = changed.edit();
+    editor.set_natural(index, NaturalSample::AIR);
+    editor.set_block(index, BlockId(0));
+    editor.set_liquid(index, LiquidId(0));
+    let restored = editor.finish();
+    assert_eq!(original.differing_bricks(&restored), [0; 3]);
+    assert_eq!(restored.differing_bricks(&original), [0; 3]);
+    let rebuilt = ChunkData::from_fn(|at| changed.get(at));
+    assert_eq!(rebuilt.differing_bricks(&changed), [0; 3]);
+}
+
 // 整列均匀与自然批量替换都保留详细密度。
 #[test]
 fn uniform_columns_and_natural_batch_replacement_preserve_detailed_density() {
