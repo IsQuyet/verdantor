@@ -628,6 +628,7 @@ mod tests {
             baseline.data().clone(),
             [ColumnVersion::BASELINE; 3],
             changed,
+            world_state::BrickChanges::uniform((changed).seq()),
         )
         .unwrap();
         directory.slots.install(restored, directory.limits).unwrap();
@@ -925,6 +926,7 @@ mod tests {
             held.data().clone(),
             [ColumnVersion::BASELINE; 3],
             changed,
+            world_state::BrickChanges::uniform((changed).seq()),
         )
         .unwrap();
         directory.slots.install(restored, directory.limits).unwrap();

@@ -22,6 +22,9 @@ fn snapshot(x: i64, versions: [u64; 3], changed: u64) -> ChunkSnapshot {
         ContentChunk::new(content(), ChunkData::uniform(VoxelSample::AIR)).unwrap(),
         versions.map(|seq| ColumnVersion::from_commit(CommitSeq::new(seq))),
         CommitPoint::new(run(1), CommitSeq::new(changed)),
+        world_state::BrickChanges::uniform(
+            (CommitPoint::new(run(1), CommitSeq::new(changed))).seq(),
+        ),
     )
     .unwrap()
 }

@@ -546,6 +546,7 @@ fn sources_depend_only_on_block_columns_and_frozen_input_ignores_later_state() {
                 ColumnVersion::from_commit(CommitSeq::new(1)),
             ],
             CommitPoint::new(run(), CommitSeq::new(1)),
+            world_state::BrickChanges::uniform((CommitPoint::new(run(), CommitSeq::new(1))).seq()),
         )
         .unwrap(),
     );
@@ -562,6 +563,7 @@ fn sources_depend_only_on_block_columns_and_frozen_input_ignores_later_state() {
                 ColumnVersion::from_commit(CommitSeq::new(1)),
             ],
             CommitPoint::new(run(), CommitSeq::new(2)),
+            world_state::BrickChanges::uniform((CommitPoint::new(run(), CommitSeq::new(2))).seq()),
         )
         .unwrap(),
     );

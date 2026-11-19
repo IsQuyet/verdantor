@@ -719,6 +719,14 @@ fn confirmed_snapshot(
         } else {
             CommitPoint::baseline(test_run())
         },
+        world_state::BrickChanges::uniform(
+            (if chunk_key == root {
+                CommitPoint::new(test_run(), CommitSeq::new(sequence))
+            } else {
+                CommitPoint::baseline(test_run())
+            })
+            .seq(),
+        ),
     )
     .unwrap()
 }

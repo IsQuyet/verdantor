@@ -33,6 +33,7 @@ fn restored_column_versions_can_reset_while_durable_changes_still_need_saving() 
         original.data().clone(),
         [ColumnVersion::BASELINE; 3],
         CommitPoint::new(run(1), CommitSeq::new(9)),
+        world_state::BrickChanges::uniform((CommitPoint::new(run(1), CommitSeq::new(9))).seq()),
     )
     .unwrap();
     assert!(restored.same_column(&original, ColumnKind::Natural));
@@ -62,8 +63,31 @@ fn snapshot_rejects_column_versions_newer_than_its_last_durable_change() {
             ColumnVersion::BASELINE,
         ],
         CommitPoint::new(run(1), CommitSeq::new(4)),
+        world_state::BrickChanges::uniform((CommitPoint::new(run(1), CommitSeq::new(4))).seq()),
     );
     assert!(matches!(result, Err(StateError::ColumnFromFuture)));
+}
+
+// 基线不分配变化号，恢复元数据不能把未来 Brick 变化带入较旧区域。
+#[test]
+fn snapshot_baseline_has_no_brick_changes_and_rejects_future_metadata() {
+    let baseline = ChunkSnapshot::baseline(run(1), key(0), input(b"base"), data());
+    assert_eq!(
+        baseline.brick_changes(),
+        &world_state::BrickChanges::BASELINE
+    );
+    assert_eq!(baseline.changed_at(), CommitPoint::baseline(run(1)));
+    let result = ChunkSnapshot::new(
+        key(0),
+        input(b"base"),
+        baseline.data().clone(),
+        [ColumnVersion::BASELINE; 3],
+        CommitPoint::new(run(1), CommitSeq::new(4)),
+        world_state::BrickChanges::BASELINE
+            .advanced(CommitSeq::new(5), [0, 0, 1 << 63])
+            .unwrap(),
+    );
+    assert!(matches!(result, Err(StateError::BrickFromFuture)));
 }
 
 // 相同数值标记不能跨区域运行生成或内容上下文复用
@@ -113,6 +137,7 @@ fn unrelated_columns_keep_their_sources_and_snapshots_retain_content_context() {
             ColumnVersion::BASELINE,
         ],
         CommitPoint::new(run(1), CommitSeq::new(1)),
+        world_state::BrickChanges::uniform((CommitPoint::new(run(1), CommitSeq::new(1))).seq()),
     )
     .unwrap();
     assert!(!updated.same_column(&original, ColumnKind::Natural));

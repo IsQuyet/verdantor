@@ -683,6 +683,9 @@ fn absent_or_disjoint_solids_reuse_geometry_and_bind_block_sources() {
                     ColumnVersion::BASELINE,
                 ],
                 CommitPoint::new(run(), CommitSeq::new(1)),
+                world_state::BrickChanges::uniform(
+                    (CommitPoint::new(run(), CommitSeq::new(1))).seq(),
+                ),
             )
             .unwrap();
             assert!(
@@ -800,6 +803,9 @@ fn frozen_input_and_combined_sources_detect_natural_and_block_changes_but_ignore
                 baseline.data().clone(),
                 versions,
                 CommitPoint::new(run(), CommitSeq::new(1)),
+                world_state::BrickChanges::uniform(
+                    (CommitPoint::new(run(), CommitSeq::new(1))).seq(),
+                ),
             )
             .unwrap(),
         );
@@ -1174,6 +1180,9 @@ fn missing_neighbors_wrong_owners_and_mixed_natural_versions_are_rejected() {
                     ColumnVersion::BASELINE,
                 ],
                 CommitPoint::new(run(), CommitSeq::new(1)),
+                world_state::BrickChanges::uniform(
+                    (CommitPoint::new(run(), CommitSeq::new(1))).seq(),
+                ),
             )
             .unwrap(),
         )

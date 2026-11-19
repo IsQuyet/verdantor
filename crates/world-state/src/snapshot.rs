@@ -2,7 +2,7 @@ use content::ContentChunk;
 use space::ChunkKey;
 use voxel::ColumnKind;
 
-use crate::{ColumnVersion, CommitPoint, GenerationId, StateError, WorldRun};
+use crate::{BrickChanges, ColumnVersion, CommitPoint, GenerationId, StateError, WorldRun};
 
 /// 一个基础区域的不可变事实与来源，不把整次世界快照切点混入列内容版本。
 ///
@@ -14,6 +14,7 @@ pub struct ChunkSnapshot {
     generation: GenerationId,
     data: ContentChunk,
     columns: [ColumnVersion; 3],
+    bricks: BrickChanges,
     changed: CommitPoint,
 }
 
@@ -31,6 +32,7 @@ impl ChunkSnapshot {
             generation,
             data,
             columns: [ColumnVersion::BASELINE; 3],
+            bricks: BrickChanges::BASELINE,
             changed: CommitPoint::baseline(run),
         }
     }
@@ -39,13 +41,15 @@ impl ChunkSnapshot {
     ///
     /// # Errors
     ///
-    /// 任一列的内容来源晚于区域最近持久变化时拒绝，不截断版本号。
+    /// 任一列的内容来源或 Brick 的最后变化晚于区域最近持久变化时拒绝，
+    /// 不截断版本号。调用方负责保证载荷及历史变化记录来自同一次不可变发布。
     pub fn new(
         key: ChunkKey,
         generation: GenerationId,
         data: ContentChunk,
         columns: [ColumnVersion; 3],
         changed: CommitPoint,
+        bricks: BrickChanges,
     ) -> Result<Self, StateError> {
         if columns
             .iter()
@@ -53,11 +57,15 @@ impl ChunkSnapshot {
         {
             return Err(StateError::ColumnFromFuture);
         }
+        if bricks.latest().value() > changed.seq().value() {
+            return Err(StateError::BrickFromFuture);
+        }
         Ok(Self {
             key,
             generation,
             data,
             columns,
+            bricks,
             changed,
         })
     }
@@ -84,6 +92,12 @@ impl ChunkSnapshot {
     #[must_use]
     pub const fn column_versions(&self) -> [ColumnVersion; 3] {
         self.columns
+    }
+
+    /// 各列空间 Brick 的最后逻辑变化，不由列来源版本推导。
+    #[must_use]
+    pub const fn brick_changes(&self) -> &BrickChanges {
+        &self.bricks
     }
 
     /// 最近持久状态变化，用于耐久性和卸载判定，不从现存列版本求最大值。

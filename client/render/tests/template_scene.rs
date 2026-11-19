@@ -489,6 +489,11 @@ impl Fixture {
                     },
                 }
             });
+            let changed = if chunk == root {
+                at
+            } else {
+                CommitPoint::baseline(run())
+            };
             let snapshot = ChunkSnapshot::new(
                 chunk,
                 GenerationId::from_hash(blake3::hash(b"template-scene-generation")),
@@ -498,11 +503,8 @@ impl Fixture {
                 } else {
                     [ColumnVersion::BASELINE; 3]
                 },
-                if chunk == root {
-                    at
-                } else {
-                    CommitPoint::baseline(run())
-                },
+                changed,
+                world_state::BrickChanges::uniform(changed.seq()),
             )
             .unwrap();
             replica

@@ -356,6 +356,7 @@ impl Fixture {
                     ColumnVersion::BASELINE,
                 ],
                 at,
+                world_state::BrickChanges::uniform((at).seq()),
             )
             .unwrap();
             replica

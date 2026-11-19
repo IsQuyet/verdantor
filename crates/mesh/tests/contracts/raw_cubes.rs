@@ -426,6 +426,7 @@ fn shape_preserving_material_changes_keep_geometry_and_invalidate_only_natural_s
                 ColumnVersion::from_commit(CommitSeq::new(1)),
             ],
             CommitPoint::new(run(), CommitSeq::new(1)),
+            world_state::BrickChanges::uniform((CommitPoint::new(run(), CommitSeq::new(1))).seq()),
         )
         .unwrap(),
     );
@@ -442,6 +443,7 @@ fn shape_preserving_material_changes_keep_geometry_and_invalidate_only_natural_s
                 ColumnVersion::from_commit(CommitSeq::new(1)),
             ],
             CommitPoint::new(run(), CommitSeq::new(2)),
+            world_state::BrickChanges::uniform((CommitPoint::new(run(), CommitSeq::new(2))).seq()),
         )
         .unwrap(),
     );

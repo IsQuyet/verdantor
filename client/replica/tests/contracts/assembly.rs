@@ -74,6 +74,7 @@ fn snapshot(x: i64, seq: u64, density: u8) -> ChunkSnapshot {
             ColumnVersion::BASELINE,
         ],
         at(seq),
+        world_state::BrickChanges::uniform((at(seq)).seq()),
     )
     .unwrap()
 }
@@ -737,6 +738,7 @@ fn advancing_observation_cannot_regress_regions_or_change_payload_for_the_same_c
         .unwrap(),
         [ColumnVersion::BASELINE; 3],
         at(1),
+        world_state::BrickChanges::uniform((at(1)).seq()),
     )
     .unwrap();
     replica

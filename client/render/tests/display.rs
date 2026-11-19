@@ -352,6 +352,14 @@ fn view_with_keys(
             } else {
                 CommitPoint::baseline(run)
             },
+            world_state::BrickChanges::uniform(
+                (if key == crate::key(0) {
+                    at
+                } else {
+                    CommitPoint::baseline(run)
+                })
+                .seq(),
+            ),
         )
         .unwrap();
         replica
@@ -431,6 +439,14 @@ fn data_view(
             } else {
                 CommitPoint::baseline(run())
             },
+            world_state::BrickChanges::uniform(
+                (if key == root {
+                    point
+                } else {
+                    CommitPoint::baseline(run())
+                })
+                .seq(),
+            ),
         )
         .unwrap();
         replica

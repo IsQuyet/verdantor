@@ -735,6 +735,7 @@ fn frozen_sources_depend_only_on_blocks_and_detect_diagonal_block_changes() {
             baseline.data().clone(),
             versions,
             CommitPoint::new(run(), CommitSeq::new(1)),
+            world_state::BrickChanges::uniform((CommitPoint::new(run(), CommitSeq::new(1))).seq()),
         )
         .unwrap()
     };

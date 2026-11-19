@@ -208,6 +208,14 @@ fn confirmed_view(
             } else {
                 CommitPoint::baseline(run())
             },
+            world_state::BrickChanges::uniform(
+                (if chunk_key == root {
+                    commit
+                } else {
+                    CommitPoint::baseline(run())
+                })
+                .seq(),
+            ),
         )
         .unwrap();
         replica

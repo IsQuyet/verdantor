@@ -3,12 +3,14 @@
 //! 运行身份、提交位置、列内容版本和耐久水位按各自语义表达。
 //! 本 crate 保存定义，服务端运行层持有唯一可变权威状态。
 
+mod brick;
 mod error;
 mod identity;
 mod snapshot;
 mod source;
 mod version;
 
+pub use brick::BrickChanges;
 pub use error::StateError;
 pub use identity::{GenerationId, RunEpoch, WorldId, WorldRun};
 pub use snapshot::ChunkSnapshot;

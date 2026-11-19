@@ -194,6 +194,7 @@ fn frozen_samples_ignore_later_state_and_natural_sources_ignore_block_versions()
                 ColumnVersion::BASELINE,
             ],
             CommitPoint::new(run(), CommitSeq::new(1)),
+            world_state::BrickChanges::uniform((CommitPoint::new(run(), CommitSeq::new(1))).seq()),
         )
         .unwrap(),
     );
@@ -214,6 +215,7 @@ fn frozen_samples_ignore_later_state_and_natural_sources_ignore_block_versions()
                 ColumnVersion::BASELINE,
             ],
             CommitPoint::new(run(), CommitSeq::new(2)),
+            world_state::BrickChanges::uniform((CommitPoint::new(run(), CommitSeq::new(2))).seq()),
         )
         .unwrap(),
     );
