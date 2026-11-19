@@ -13,5 +13,9 @@ content-io = { path = "../../crates/content-io" }
 serde_json.workspace = true
 tempfile.workspace = true
 
+[[test]]
+name = "contracts"
+path = "tests/contracts/mod.rs"
+
 [lints]
 workspace = true

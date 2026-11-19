@@ -1,7 +1,6 @@
 use std::{
-    error::Error,
     ffi::OsString,
-    fmt, fs, io,
+    fs, io,
     io::Write as _,
     path::{Component, Path, PathBuf},
 };
@@ -9,31 +8,15 @@ use std::{
 use content::{compiled_schema, definitions_schema, manifest_schema};
 use content_io::{LoadLimits, load_packs};
 
-const USAGE: &str = "content-build build <content目录> <产物路径>\ncontent-build schema <输出目录>";
-type CommandResult<T> = Result<T, Box<dyn Error>>;
+use crate::error::CommandError;
 
-#[derive(Debug)]
-struct FileError {
-    path: PathBuf,
-    error: io::Error,
-}
-impl fmt::Display for FileError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}: {}", self.path.display(), self.error)
-    }
-}
-impl Error for FileError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.error)
-    }
-}
+const USAGE: &str = "content-build build <content目录> <产物路径>\ncontent-build schema <输出目录>";
+type CommandResult<T> = Result<T, CommandError>;
 
 fn at<T>(path: &Path, result: io::Result<T>) -> CommandResult<T> {
-    result.map_err(|error| {
-        Box::new(FileError {
-            path: path.to_owned(),
-            error,
-        }) as Box<dyn Error>
+    result.map_err(|source| CommandError::File {
+        path: path.to_owned(),
+        source,
     })
 }
 
@@ -45,7 +28,7 @@ pub(super) fn run(args: &[OsString]) -> CommandResult<()> {
         }
         [command, root, output] if command == "build" => build(Path::new(root), Path::new(output)),
         [command, output] if command == "schema" => write_schemas(Path::new(output)),
-        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE).into()),
+        _ => Err(CommandError::InvalidInput(USAGE)),
     }
 }
 
@@ -53,11 +36,7 @@ fn build(root: &Path, output: &Path) -> CommandResult<()> {
     let source_root = at(root, fs::canonicalize(root))?;
     let output = at(output, resolve_destination(output))?;
     if output.starts_with(&source_root) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "编译产物必须位于内容源目录之外",
-        )
-        .into());
+        return Err(CommandError::InvalidInput("编译产物必须位于内容源目录之外"));
     }
     let output = output.as_path();
     let entries = at(root, fs::read_dir(root))?;
@@ -70,11 +49,14 @@ fn build(root: &Path, output: &Path) -> CommandResult<()> {
     }
     directories.sort();
     if directories.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "content 目录中没有内容包").into());
+        return Err(CommandError::InvalidInput("content 目录中没有内容包"));
     }
     // 全部解析、有效资源读取和编译成功后才接触产物，失败保留上一次可用输出。
-    let compiled = load_packs(&directories, LoadLimits::default())?;
-    write(output, &compiled.artifact_json()?)?;
+    let compiled = load_packs(&directories, LoadLimits::default()).map_err(CommandError::Load)?;
+    write(
+        output,
+        &compiled.artifact_json().map_err(CommandError::Compile)?,
+    )?;
     println!(
         "已编译 {} 个内容包，内容身份 {}，产物 {}",
         directories.len(),
@@ -90,7 +72,10 @@ fn write_schemas(output: &Path) -> CommandResult<()> {
         ("definitions.schema.json", definitions_schema()),
         ("compiled.schema.json", compiled_schema()),
     ] {
-        write(&output.join(name), &serde_json::to_vec_pretty(&schema)?)?;
+        write(
+            &output.join(name),
+            &serde_json::to_vec_pretty(&schema).map_err(CommandError::Json)?,
+        )?;
     }
     println!("已生成内容源 Schema：{}", output.display());
     Ok(())
@@ -122,7 +107,7 @@ fn write(path: &Path, bytes: &[u8]) -> CommandResult<()> {
     let absolute = at(path, std::path::absolute(path))?;
     let parent = absolute
         .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "产物必须是文件路径"))?;
+        .ok_or(CommandError::InvalidInput("产物必须是文件路径"))?;
     at(parent, fs::create_dir_all(parent))?;
     let mut temporary = at(parent, tempfile::NamedTempFile::new_in(parent))?;
     at(path, temporary.write_all(bytes))?;

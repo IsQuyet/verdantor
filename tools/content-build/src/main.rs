@@ -1,6 +1,7 @@
 //! 内容编译命令行入口，文件系统职责不进入 content 核心。
 
 mod command;
+mod error;
 
 fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
