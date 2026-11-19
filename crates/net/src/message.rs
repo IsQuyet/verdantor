@@ -20,6 +20,13 @@ pub enum BatchChange {
         /// 完整采用本批后到达的观察切点。
         target: CommitPoint,
     },
+    /// 维护范围交接，退出项在基底切点结束维护，保留项共同推进目标切点。
+    Range {
+        /// 已确认维护集合的观察切点。
+        base: CommitPoint,
+        /// 交接后的观察切点，可以与基底相同。
+        target: CommitPoint,
+    },
 }
 
 impl BatchChange {
@@ -28,7 +35,7 @@ impl BatchChange {
     pub const fn target(self) -> CommitPoint {
         match self {
             Self::Snapshot { at } => at,
-            Self::Delta { target, .. } => target,
+            Self::Delta { target, .. } | Self::Range { target, .. } => target,
         }
     }
 }
@@ -41,7 +48,13 @@ impl BatchChange {
 pub struct BatchManifest {
     id: BatchId,
     change: BatchChange,
+    membership: Box<Membership>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Membership {
     required: Box<[ChunkKey]>,
+    unmaintained: Box<[ChunkKey]>,
 }
 
 impl BatchManifest {
@@ -49,16 +62,24 @@ impl BatchManifest {
     ///
     /// # Errors
     ///
-    /// 重复区域、增量不前进或跨运行时拒绝，不静默去重或修正切点。
+    /// 重复区域、内容增量不前进、范围交接后退或跨运行时拒绝，不静默修正。
     pub fn new(
         id: BatchId,
         change: BatchChange,
         mut required: Vec<ChunkKey>,
     ) -> Result<Self, ManifestError> {
-        if let BatchChange::Delta { base, target } = change
-            && target.compare(base).map_err(ManifestError::State)? != Ordering::Greater
-        {
-            return Err(ManifestError::InvalidProgress);
+        match change {
+            BatchChange::Snapshot { .. } => {}
+            BatchChange::Delta { base, target } => {
+                if target.compare(base).map_err(ManifestError::State)? != Ordering::Greater {
+                    return Err(ManifestError::InvalidProgress);
+                }
+            }
+            BatchChange::Range { base, target } => {
+                if target.compare(base).map_err(ManifestError::State)? == Ordering::Less {
+                    return Err(ManifestError::InvalidProgress);
+                }
+            }
         }
         required.sort_unstable_by_key(chunk_order);
         if required.windows(2).any(|pair| pair[0] == pair[1]) {
@@ -67,8 +88,47 @@ impl BatchManifest {
         Ok(Self {
             id,
             change,
-            required: required.into_boxed_slice(),
+            membership: Box::new(Membership {
+                required: required.into_boxed_slice(),
+                unmaintained: Box::new([]),
+            }),
         })
+    }
+
+    /// 构造维护范围交接，退出集合与必要结果必须各自唯一且不相交。
+    ///
+    /// # Errors
+    ///
+    /// 切点后退、跨运行、重复区域或同时声明退出和更新时拒绝。
+    pub fn range(
+        id: BatchId,
+        base: CommitPoint,
+        target: CommitPoint,
+        required: Vec<ChunkKey>,
+        mut unmaintained: Vec<ChunkKey>,
+    ) -> Result<Self, ManifestError> {
+        let mut manifest = Self::new(id, BatchChange::Range { base, target }, required)?;
+        unmaintained.sort_unstable_by_key(chunk_order);
+        if unmaintained.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(ManifestError::DuplicateChunk);
+        }
+        if unmaintained.iter().any(|&key| manifest.contains(key)) {
+            return Err(ManifestError::ConflictingMembership);
+        }
+        manifest.membership.unmaintained = unmaintained.into_boxed_slice();
+        Ok(manifest)
+    }
+
+    /// 本批在基底切点结束维护的区域，通知本身不等于客户端已经丢弃。
+    #[must_use]
+    pub fn unmaintained(&self) -> &[ChunkKey] {
+        &self.membership.unmaintained
+    }
+
+    /// 清单自身拥有的目录对象和列表字节，不含清单内联字段或分配器开销。
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        size_of::<Membership>() + size_of_val(self.required()) + size_of_val(self.unmaintained())
     }
 
     /// 本批身份。
@@ -86,13 +146,14 @@ impl BatchManifest {
     /// 当前投影中必须共同采用的基础 Chunk。
     #[must_use]
     pub fn required(&self) -> &[ChunkKey] {
-        &self.required
+        &self.membership.required
     }
 
     /// 按清单规范顺序查找一个必要区域，不为每个到达结果线性扫描整组。
     #[must_use]
     pub fn contains(&self, key: ChunkKey) -> bool {
-        self.required
+        self.membership
+            .required
             .binary_search_by_key(&chunk_order(&key), chunk_order)
             .is_ok()
     }
@@ -124,6 +185,17 @@ pub enum ClientControl {
         /// 希望载入的范围。
         load: VoxelBox,
         /// 保留已载入区域的范围。
+        retention: VoxelBox,
+        /// 较小值优先。
+        priority: u8,
+    },
+    /// 更新现有订阅的最新需求，不撤销已经发出的批次或改变其必要集合。
+    UpdateInterest {
+        /// 保持不变的订阅身份。
+        subscription: SubscriptionId,
+        /// 最新加载范围。
+        load: VoxelBox,
+        /// 最新驻留滞回范围。
         retention: VoxelBox,
         /// 较小值优先。
         priority: u8,

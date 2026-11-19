@@ -115,6 +115,42 @@ fn detailed_brick_history_counts_toward_queue_bytes_without_shared_deductions() 
     }
 }
 
+// 范围清单的目录对象和退出列表都进入队列字节预算，拒绝后不占用容量。
+#[test]
+fn range_membership_heap_is_charged_at_exact_queue_boundary() {
+    let at = world_state::CommitPoint::baseline(super::fixtures::run());
+    let manifest = net::BatchManifest::range(
+        batch(2),
+        at,
+        at,
+        vec![super::fixtures::key(2)],
+        vec![super::fixtures::key(0), super::fixtures::key(1)],
+    )
+    .unwrap();
+    assert_eq!(
+        manifest.heap_bytes(),
+        2 * size_of::<Box<[space::ChunkKey]>>() + 3 * size_of::<space::ChunkKey>()
+    );
+    let exact = size_of::<ServerControl>() + manifest.heap_bytes();
+    for capacity in [exact - 1, exact] {
+        let (mut client, mut server) = local_connection(limits(2, capacity));
+        let result = server.try_send_control(ServerControl::Manifest(manifest.clone()));
+        if capacity == exact {
+            result.unwrap();
+            assert_eq!(
+                client.try_receive_control().unwrap(),
+                ServerControl::Manifest(manifest.clone())
+            );
+        } else {
+            assert!(matches!(result, Err(SendRejected::TooLarge(_))));
+            server
+                .try_send_control(ServerControl::Cancelled(batch(2)))
+                .unwrap();
+            client.try_receive_control().unwrap();
+        }
+    }
+}
+
 // 条目队列已满时失败发送反复返还预留的字节预算
 #[test]
 fn full_entry_queue_returns_reserved_bytes_on_each_failed_send() {

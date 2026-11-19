@@ -14,7 +14,11 @@ use world_state::CommitSeq;
 
 use super::publication::publication_fixture;
 
-fn client_app(original: &world_state::ChunkSnapshot, transport: net::LocalClient) -> App {
+pub(super) fn client_app(
+    original: &world_state::ChunkSnapshot,
+    transport: net::LocalClient,
+    bounds: space::VoxelBox,
+) -> App {
     let count = |value| NonZeroUsize::new(value).unwrap();
     let client_limits = ClientLimits {
         groups: count(1),
@@ -39,9 +43,6 @@ fn client_app(original: &world_state::ChunkSnapshot, transport: net::LocalClient
         client_limits,
         transport,
     );
-    let key = original.key();
-    let bounds =
-        space::VoxelBox::new(key.origin(), space::RegionId::from(key).max_inclusive()).unwrap();
     client.request(GroupId(0), bounds, bounds, 0).unwrap();
     let mut app = App::new();
     install_client(&mut app, client).unwrap();
@@ -57,7 +58,9 @@ fn actual_adoption_receipts_drive_successive_authoritative_deltas() {
     let Lookup::Known(original) = residency.snapshot(key) else {
         panic!("已驻留事实")
     };
-    let mut app = client_app(&original, transport);
+    let bounds =
+        space::VoxelBox::new(key.origin(), space::RegionId::from(key).max_inclusive()).unwrap();
+    let mut app = client_app(&original, transport, bounds);
     let now = Instant::now();
     server
         .requests(&mut residency, &mut 1, limits, 2, 8, now)

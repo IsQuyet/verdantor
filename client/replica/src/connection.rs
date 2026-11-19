@@ -42,6 +42,7 @@ struct Group {
     replica: Replica,
     desired: Option<Interest>,
     sent: Option<SubscriptionId>,
+    sent_interest: Option<Interest>,
     resync_retirement: bool,
     installed: Option<net::BatchId>,
     attempts: usize,
@@ -49,8 +50,8 @@ struct Group {
 
 /// 客户端连接与完整组的所有者，合并尚未发送的最新需求，不积累逐次移动命令。
 ///
-/// 每组最多保留一个服务端仍可能持有的订阅和一个最新期望订阅。变更或取消
-/// 一个组不会重启无关组。跨组事务必须由服务端先建立完整共同边界，不能拆开确认。
+/// 普通需求更新保持订阅和在途装配，每组只保留最新需求及已发送需求。
+/// 显式取消和故障恢复才退役生命周期。跨组事务由服务端先建立共同边界，不能拆开确认。
 #[derive(Resource)]
 pub struct ClientSession {
     run: WorldRun,
@@ -101,7 +102,7 @@ impl ClientSession {
         Some(SubscriptionId::new(self.session, serial))
     }
 
-    /// 设置本组最新需求，相同需求不换生命周期。返回当前期望订阅，尚不表示已供给。
+    /// 设置本组最新需求，移动和优先级更新保持生命周期，返回订阅身份而非就绪凭证。
     ///
     /// 控制队列满时保留期望事实。反复移动只替换该组最新需求，不丢失其他组的需求。
     ///
@@ -126,8 +127,9 @@ impl ClientSession {
             retention,
             priority,
         };
-        if let Some(group) = self.groups.get(&id) {
-            if group.desired == Some(desired) {
+        if let Some(group) = self.groups.get_mut(&id) {
+            if group.desired.is_some() {
+                group.desired = Some(desired);
                 return Ok(group.replica.subscription());
             }
         } else if self.groups.len() == self.limits.groups.get() {
@@ -153,6 +155,7 @@ impl ClientSession {
                     ),
                     desired: Some(desired),
                     sent: None,
+                    sent_interest: None,
                     resync_retirement: false,
                     installed: None,
                     attempts: 0,
@@ -420,27 +423,36 @@ impl ClientSession {
                     break;
                 }
                 group.sent = None;
+                group.sent_interest = None;
                 group.resync_retirement = false;
                 budget -= 1;
             }
             if let Some(interest) = group.desired {
-                if group.sent.is_none() {
+                if group.sent.is_none() || group.sent_interest != Some(interest) {
                     if budget == 0 {
                         break;
                     }
                     let subscription = group.replica.subscription();
-                    if !send_one(
-                        &mut self.link,
+                    let control = if group.sent.is_some() {
+                        ClientControl::UpdateInterest {
+                            subscription,
+                            load: interest.load,
+                            retention: interest.retention,
+                            priority: interest.priority,
+                        }
+                    } else {
                         ClientControl::Subscribe {
                             subscription,
                             load: interest.load,
                             retention: interest.retention,
                             priority: interest.priority,
-                        },
-                    )? {
+                        }
+                    };
+                    if !send_one(&mut self.link, control)? {
                         break;
                     }
                     group.sent = Some(subscription);
+                    group.sent_interest = Some(interest);
                     budget -= 1;
                 }
             } else if group.sent.is_none() {
@@ -522,17 +534,13 @@ mod tests {
         let bounds = VoxelBox::new(pos, pos).unwrap();
         let last = client.request(GroupId(0), bounds, bounds, 0).unwrap();
         assert_eq!(last.serial(), NonZeroU64::MAX);
+        assert_eq!(client.request(GroupId(0), bounds, bounds, 1), Ok(last));
+        assert!(client.cancel(GroupId(0)));
         assert_eq!(
-            client.request(GroupId(0), bounds, bounds, 1),
+            client.request(GroupId(0), bounds, bounds, 0),
             Err(ClientError::CounterExhausted)
         );
-        assert_eq!(client.replica(GroupId(0)).unwrap().subscription(), last);
-        assert_eq!(
-            client.groups[&GroupId(0)]
-                .desired
-                .map(|interest| interest.priority),
-            Some(0)
-        );
+        assert_eq!(client.group_count(), 0);
         assert_eq!(client.status(), ConnectionStatus::Online);
     }
 }

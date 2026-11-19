@@ -23,8 +23,8 @@ use render::{
     NaturalChunk, NaturalDisplay, NaturalScene, NaturalView, SceneLimits, ShadingMode,
     TerrainMaterial, TerrainResources, prepare_terrain_mesh,
 };
-use replica::{ClientSession, GroupId, install_client};
-use space::{ChunkKey, Frame, SpaceId};
+use replica::{ClientSession, GroupId, SyncState, install_client};
+use space::{CHUNK_LEVEL, ChunkKey, Frame, RegionId, SpaceId, VoxelBox};
 use world_state::{RunEpoch, WorldId, WorldRun};
 
 use crate::{
@@ -158,24 +158,41 @@ fn headless_options(options: &Options) -> (App, ServerHandle, mpsc::Receiver<Shu
     (app, host, completed)
 }
 
-fn await_position(app: &mut App, serial: u64, minimum_x: i64) {
+fn await_position(app: &mut App, center: [i64; 3]) {
+    let radius = i64::try_from(
+        app.world()
+            .resource::<ClientRuntime>()
+            .view_distance()
+            .radius()
+            + 1,
+    )
+    .unwrap();
+    let min = ChunkKey::new(SpaceId(1), center.map(|coord| coord - radius)).unwrap();
+    let max = ChunkKey::new(SpaceId(1), center.map(|coord| coord + radius)).unwrap();
+    let keys: Vec<_> = VoxelBox::new(min.origin(), RegionId::from(max).max_inclusive())
+        .unwrap()
+        .cover_at_level(CHUNK_LEVEL)
+        .unwrap()
+        .map(|region| ChunkKey::try_from(region).unwrap())
+        .collect();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         app.update();
         let session = app.world().resource::<ClientSession>();
         let replica = session.replica(GroupId(0)).unwrap();
-        let confirmed = replica.confirmed().subscription().serial().get() == serial
-            && replica.confirmed().len()
-                == app
-                    .world()
-                    .resource::<ClientRuntime>()
-                    .view_distance()
-                    .input_chunks();
+        let view = replica.confirmed();
+        // 同一订阅允许分批进入，必须等待目标三轴目录完整，不能将旧视图同数量误判为移动完成。
+        let confirmed = view.subscription() == replica.subscription()
+            && replica.state() == SyncState::Following
+            && view.len() == keys.len()
+            && keys
+                .iter()
+                .all(|&key| matches!(view.snapshot(key), voxel::Lookup::Known(_)));
         let mut query = app.world_mut().query::<&NaturalChunk>();
         if confirmed
             && query
                 .iter(app.world())
-                .any(|chunk| chunk.0.coords()[0] >= minimum_x)
+                .any(|chunk| chunk.0.coords()[0] >= center[0])
         {
             break;
         }
@@ -464,7 +481,7 @@ fn 正式系统按热键互切三种真实载荷且不替换确认世界() {
         .unwrap();
     assert_eq!(options.shading, ShadingMode::Content);
     let (mut app, host, completed) = headless(options.mesher);
-    await_position(&mut app, 1, 0);
+    await_position(&mut app, [0; 3]);
     await_mode(&mut app, NaturalView::RawCubes);
     let confirmed = Arc::clone(
         app.world()
@@ -982,7 +999,7 @@ fn 正式客户端系统通过确认数据随相机移动供给和替换场景()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (mut app, host, completed) = headless(NaturalView::default());
-    await_position(&mut app, 1, 0);
+    await_position(&mut app, [0; 3]);
     await_mode(&mut app, NaturalView::default());
     let (first, released_content) = {
         let session = app.world().resource::<ClientSession>();
@@ -997,7 +1014,7 @@ fn 正式客户端系统通过确认数据随相机移动供给和替换场景()
         .world_mut()
         .query_filtered::<&mut Transform, With<FlyCamera>>();
     cameras.single_mut(app.world_mut()).unwrap().translation.x = 64.0;
-    await_position(&mut app, 2, 4);
+    await_position(&mut app, [4, 0, 0]);
     await_mode(&mut app, NaturalView::default());
     let second = app
         .world()
@@ -1006,7 +1023,7 @@ fn 正式客户端系统通过确认数据随相机移动供给和替换场景()
         .unwrap()
         .confirmed()
         .subscription();
-    assert_ne!(first, second);
+    assert_eq!(first, second);
     let mut chunks = app.world_mut().query::<&NaturalChunk>();
     assert!(
         chunks

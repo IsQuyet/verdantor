@@ -7,7 +7,9 @@ use world_state::StateError;
 pub enum ManifestError {
     /// 同一结果不能在必要集合中出现两次。
     DuplicateChunk,
-    /// 增量目标必须严格晚于同运行基底。
+    /// 同一区域不能同时退出维护和提供更新结果。
+    ConflictingMembership,
+    /// 内容增量必须严格前进，范围交接不能后退。
     InvalidProgress,
     /// 基底与目标不属于同一世界运行。
     State(StateError),
@@ -17,7 +19,8 @@ impl fmt::Display for ManifestError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DuplicateChunk => formatter.write_str("事务清单包含重复区域"),
-            Self::InvalidProgress => formatter.write_str("增量目标必须晚于基底"),
+            Self::InvalidProgress => formatter.write_str("事务目标不满足切点前进合同"),
+            Self::ConflictingMembership => formatter.write_str("事务清单同时更新与退出同一区域"),
             Self::State(error) => write!(formatter, "事务清单来源错误：{error}"),
         }
     }

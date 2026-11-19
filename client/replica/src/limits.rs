@@ -13,7 +13,7 @@ pub struct ReplicaLimits {
     ///
     /// 不含共享内容表、目录分配器开销、外部旧视图及外部候选引用。
     pub staged_bytes: NonZeroUsize,
-    /// 发布视图和单个准备中候选各自允许的区域数。
+    /// 发布视图和单个准备中候选各自允许的区域数，也约束范围交接的退出条目数。
     pub confirmed_chunks: NonZeroUsize,
     /// 发布视图和单个准备中候选各自的区域载荷计费上限。
     pub confirmed_bytes: NonZeroUsize,

@@ -272,7 +272,7 @@ fn confirmed(app: &App) -> &Arc<ConfirmedView> {
         .unwrap()
         .confirmed()
 }
-fn await_view(app: &mut App, group: GroupId, sub: SubscriptionId, chunks: usize) {
+fn await_view(app: &mut App, group: GroupId, sub: SubscriptionId, keys: &[ChunkKey]) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         app.update();
@@ -283,19 +283,32 @@ fn await_view(app: &mut App, group: GroupId, sub: SubscriptionId, chunks: usize)
             "供给在完整确认前结束"
         );
         let replica = session.replica(group).unwrap();
+        // 移动保留订阅身份，旧目录即使同数量且处于 Following 也不代表新范围已经到齐。
         if replica.confirmed().subscription() == sub
             && replica.state() == SyncState::Following
-            && replica.confirmed().len() == chunks
+            && replica.confirmed().len() == keys.len()
+            && keys
+                .iter()
+                .all(|&key| matches!(replica.confirmed().snapshot(key), voxel::Lookup::Known(_)))
         {
             return;
         }
-        assert!(Instant::now() < deadline, "服务端未及时供给完整快照组");
+        assert!(
+            Instant::now() < deadline,
+            "服务端未及时供给目标目录：expected={keys:?} actual={:?}",
+            replica
+                .confirmed()
+                .chunks()
+                .map(world_state::ChunkSnapshot::key)
+                .collect::<Vec<_>>()
+        );
         thread::sleep(Duration::from_millis(1));
     }
 }
 
+// 往返移动在同一订阅内替换真实目录，已离开区域卸载，持有的旧视图仍可读。
 #[test]
-fn 两端_app跨线程完成供给移动卸载和重订阅且旧视图保持可读() {
+fn moving_interest_reuses_subscription_and_preserves_old_view() {
     let generator = source(false);
     let (transport, server) = connection(8);
     let sub = subscription(session(2), 1);
@@ -308,19 +321,17 @@ fn 两端_app跨线程完成供给移动卸载和重订阅且旧视图保持可�
     )
     .unwrap();
     subscribe(&mut app, sub, 0, 1);
-    await_view(&mut app, VIEW_GROUP, sub, 2);
+    await_view(&mut app, VIEW_GROUP, sub, &[key(0), key(1)]);
     let old = Arc::clone(confirmed(&app));
-    let next = subscription(session(2), 2);
-    subscribe(&mut app, next, 4, 5);
-    await_view(&mut app, VIEW_GROUP, next, 2);
+    subscribe(&mut app, sub, 4, 5);
+    await_view(&mut app, VIEW_GROUP, sub, &[key(4), key(5)]);
     assert!(matches!(
         confirmed(&app).snapshot(key(0)),
         voxel::Lookup::NotResident
     ));
     assert!(matches!(old.snapshot(key(0)), voxel::Lookup::Known(_)));
-    let next = subscription(session(2), 3);
-    subscribe(&mut app, next, 0, 1);
-    await_view(&mut app, VIEW_GROUP, next, 2);
+    subscribe(&mut app, sub, 0, 1);
+    await_view(&mut app, VIEW_GROUP, sub, &[key(0), key(1)]);
     assert_eq!(generator.calls.lock().unwrap().get(&key(0)), Some(&2));
     let report = handle.shutdown().wait().unwrap();
     assert!(matches!(report.reason, ServerExitReason::Stopped));
@@ -369,8 +380,9 @@ fn 控制通知受阻后仍供给所有组的最新需求而非重放全部移�
         vec![ServerConnection::new(session(2), server)],
     )
     .unwrap();
-    await_view(&mut app, moving_group, latest, 1);
-    await_view(&mut app, other_group, other, 1);
+    assert_eq!(latest, first);
+    await_view(&mut app, moving_group, latest, &[key(1000)]);
+    await_view(&mut app, other_group, other, &[key(-1)]);
     assert!(matches!(
         app.world()
             .resource::<ClientSession>()
@@ -420,7 +432,7 @@ fn 慢连接有界退出而其他连接继续取得最新需求() {
         ],
     )
     .unwrap();
-    await_view(&mut app, VIEW_GROUP, sub, 2);
+    await_view(&mut app, VIEW_GROUP, sub, &[key(4), key(5)]);
     let before = handle.completed_ticks();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -432,9 +444,8 @@ fn 慢连接有界退出而其他连接继续取得最新需求() {
         thread::sleep(Duration::from_millis(1));
     }
     assert!(handle.completed_ticks() > before);
-    let next = subscription(session(3), 2);
-    subscribe(&mut app, next, 8, 9);
-    await_view(&mut app, VIEW_GROUP, next, 2);
+    subscribe(&mut app, sub, 8, 9);
+    await_view(&mut app, VIEW_GROUP, sub, &[key(8), key(9)]);
     let report = handle.shutdown().wait().unwrap();
     assert!(matches!(report.reason, ServerExitReason::Stopped));
     assert!(matches!(
@@ -446,14 +457,42 @@ fn 慢连接有界退出而其他连接继续取得最新需求() {
 
 #[test]
 fn 连接交付容量失败不使其他连接或世界运行失败() {
-    let generator = source(false);
+    let mut generator = source(false);
+    let terrain = Arc::get_mut(&mut generator).unwrap();
+    terrain.base = TerrainGenerator::new(
+        Arc::clone(terrain.content()),
+        TerrainParameters {
+            base_height: 16,
+            relief: 0,
+            caves: false,
+            ..TerrainParameters::default()
+        },
+        &TerrainBindings::default(),
+    )
+    .unwrap();
+    let surface = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+    let surface_bounds =
+        VoxelBox::new(surface.origin(), RegionId::from(surface).max_inclusive()).unwrap();
+    let mut scratch = Scratch::default();
+    let mut payload_bytes = |key: ChunkKey| {
+        world_state::ChunkSnapshot::baseline(
+            run(),
+            key,
+            generator.input_id(key.space()),
+            generator.base.chunk(key, &mut scratch).unwrap(),
+        )
+        .payload_bytes()
+    };
+    let budget = payload_bytes(key(4));
+    // 单个地表载荷就超过实际预算，不能依赖多个区域同时就绪才触发容量故障。
+    assert!(payload_bytes(surface) > budget);
     let (mut large, large_server) = connection(8);
     let (fast, fast_server) = connection(8);
     large
         .try_send(ClientControl::Subscribe {
             subscription: subscription(session(2), 1),
-            load: bounds(0, 1),
-            retention: bounds(0, 1),
+            load: surface_bounds,
+            retention: surface_bounds,
             priority: 1,
         })
         .unwrap();
@@ -461,11 +500,7 @@ fn 连接交付容量失败不使其他连接或世界运行失败() {
     let mut app = client(fast, Arc::clone(generator.content()), sub);
     subscribe(&mut app, sub, 4, 4);
     let mut cfg = config();
-    cfg.sessions.pending_payload_bytes = count(
-        voxel::ChunkData::uniform(VoxelSample::AIR)
-            .memory_usage()
-            .total_bytes(),
-    );
+    cfg.sessions.pending_payload_bytes = count(budget);
     let handle = spawn_server(
         cfg,
         generator,
@@ -476,7 +511,7 @@ fn 连接交付容量失败不使其他连接或世界运行失败() {
         ],
     )
     .unwrap();
-    await_view(&mut app, VIEW_GROUP, sub, 1);
+    await_view(&mut app, VIEW_GROUP, sub, &[key(4)]);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if matches!(large.try_receive_control(), Err(ReceiveError::Disconnected)) {
@@ -631,8 +666,8 @@ fn 负坐标与远坐标的确认载荷与服务端真实生成逐点一致() {
         vec![ServerConnection::new(session(2), server)],
     )
     .unwrap();
-    for (serial, coords) in [(1, [-1, -1, 0]), (2, [1_i64 << 50, -1, 0])] {
-        let sub = subscription(session(2), serial);
+    let sub = subscription(session(2), 1);
+    for coords in [[-1, -1, 0], [1_i64 << 50, -1, 0]] {
         let key = ChunkKey::new(SpaceId(1), coords).unwrap();
         let bounds = VoxelBox::new(key.origin(), RegionId::from(key).max_inclusive()).unwrap();
         let requested = app
@@ -641,7 +676,7 @@ fn 负坐标与远坐标的确认载荷与服务端真实生成逐点一致() {
             .request(VIEW_GROUP, bounds, bounds, 0)
             .unwrap();
         assert_eq!(requested, sub);
-        await_view(&mut app, VIEW_GROUP, sub, 1);
+        await_view(&mut app, VIEW_GROUP, sub, &[key]);
         let voxel::Lookup::Known(snapshot) = confirmed(&app).snapshot(key) else {
             panic!("完整区域");
         };

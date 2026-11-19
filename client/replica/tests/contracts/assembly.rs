@@ -1094,6 +1094,63 @@ fn staging_charges_each_shared_history_array_relative_to_uniform_history() {
     assert_eq!(original.brick_changes().memory_usage().heap_bytes, 0);
 }
 
+// 同切点范围交接保留重叠事实、原子移除退出项，缺少进入项时不发布。
+#[test]
+fn equal_cut_range_handoff_preserves_overlap_and_publishes_membership_atomically() {
+    let now = Instant::now();
+    let mut replica = established(now);
+    let old = Arc::clone(replica.confirmed());
+    let change = BatchManifest::range(
+        batch(subscription(1), 2),
+        at(0),
+        at(0),
+        vec![key(2)],
+        vec![key(0)],
+    )
+    .unwrap();
+    replica
+        .receive_control(ServerControl::Manifest(change), now)
+        .unwrap();
+    assert!(replica.prepare(now).unwrap().is_none());
+    assert!(Arc::ptr_eq(replica.confirmed(), &old));
+    replica
+        .receive_chunk(packet(subscription(1), 2, 2, 0, 255), now)
+        .unwrap();
+    let ready = replica.prepare(now).unwrap().unwrap();
+    assert_eq!(ready.view().at(), Some(at(0)));
+    assert!(matches!(ready.view().snapshot(key(0)), Lookup::NotResident));
+    assert_eq!(density(replica.confirmed(), 0), Some(255));
+    replica.adopt(ready, now).unwrap();
+    assert_eq!(replica.confirmed().subscription(), subscription(1));
+    assert!(matches!(
+        replica.confirmed().snapshot(key(0)),
+        Lookup::NotResident
+    ));
+    assert_eq!(density(replica.confirmed(), 1), Some(255));
+    assert_eq!(density(replica.confirmed(), 2), Some(255));
+    assert_eq!(density(&old, 0), Some(255));
+    replica
+        .receive_control(
+            manifest(
+                subscription(1),
+                3,
+                BatchChange::Delta {
+                    base: at(0),
+                    target: at(1),
+                },
+                &[1],
+            ),
+            now,
+        )
+        .unwrap();
+    replica
+        .receive_chunk(packet(subscription(1), 3, 1, 1, 200), now)
+        .unwrap();
+    let ready = replica.prepare(now).unwrap().unwrap();
+    replica.adopt(ready, now).unwrap();
+    assert_eq!(density(replica.confirmed(), 1), Some(200));
+}
+
 // 进程内传输与副本使用同一套跨流装配规则。
 #[test]
 fn local_transport_and_replica_share_cross_stream_assembly_rules() {

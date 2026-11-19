@@ -67,7 +67,7 @@ pub(super) fn publication_fixture_for_chunks(
         world::ResidencyLimits {
             max_interest_work: count(2),
             max_in_flight: count(2),
-            max_resident_chunks: count(2),
+            max_resident_chunks: count(4),
             max_resident_bytes: count(1_000_000),
         },
     );

@@ -19,6 +19,28 @@ fn manifest_rejects_duplicate_chunks_and_sorts_required_chunks() {
     assert_eq!(manifest.required(), [key(-1), key(0), key(1)]);
 }
 
+// 范围交接允许相同世界切点，退出集合唯一且不能与必要结果冲突。
+#[test]
+fn range_handoffs_preserve_equal_cuts_and_reject_conflicting_membership() {
+    let at = CommitPoint::new(run(), CommitSeq::new(2));
+    let manifest =
+        BatchManifest::range(batch(2), at, at, vec![key(2)], vec![key(1), key(0)]).unwrap();
+    assert_eq!(manifest.unmaintained(), [key(0), key(1)]);
+    assert_eq!(manifest.required(), [key(2)]);
+    assert_eq!(
+        BatchManifest::range(batch(2), at, at, vec![key(0)], vec![key(0)]),
+        Err(ManifestError::ConflictingMembership)
+    );
+    assert_eq!(
+        BatchManifest::range(batch(2), at, at, vec![], vec![key(0), key(0)]),
+        Err(ManifestError::DuplicateChunk)
+    );
+    assert_eq!(
+        BatchManifest::range(batch(2), at, CommitPoint::baseline(run()), vec![], vec![]),
+        Err(ManifestError::InvalidProgress)
+    );
+}
+
 // 增量只允许同运行且严格前进
 #[test]
 fn delta_requires_same_run_and_strict_forward_progress() {

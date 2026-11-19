@@ -23,7 +23,7 @@ impl Message for ClientControl {
 impl Message for ServerControl {
     fn retained_bytes(&self) -> Option<usize> {
         let extra = match self {
-            Self::Manifest(manifest) => size_of_val(manifest.required()),
+            Self::Manifest(manifest) => manifest.heap_bytes(),
             Self::Cancelled(_) => 0,
         };
         size_of::<Self>().checked_add(extra)

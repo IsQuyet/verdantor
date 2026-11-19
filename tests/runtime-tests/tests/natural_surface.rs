@@ -21,7 +21,7 @@ use replica::{
     ClientLimits, ClientSession, ClientSet, ConnectionStatus, GroupId, ReplicaLimits, SyncState,
     install_client,
 };
-use space::{ChunkKey, RegionId, SpaceId, VoxelBox};
+use space::{CHUNK_LEVEL, ChunkKey, RegionId, SpaceId, VoxelBox};
 use voxel::Lookup;
 use world::ResidencyLimits;
 use world_state::{RunEpoch, WorldId, WorldRun};
@@ -156,8 +156,17 @@ fn setup(run: WorldRun) -> (App, ServerHandle, Arc<TerrainGenerator>) {
     (app, host, generator)
 }
 
+fn confirmed(app: &App) -> &Arc<replica::ConfirmedView> {
+    app.world()
+        .resource::<ClientSession>()
+        .replica(GROUP)
+        .unwrap()
+        .confirmed()
+}
+
+// 同一订阅移动后，完整确认邻域供给真实网格，生成与显示共用计算线程预算。
 #[test]
-fn 移动后的真实自然网格只来自确认输入且两端共用计算线程预算() {
+fn moving_confirmed_neighborhoods_supply_real_meshes_on_shared_compute_pool() {
     let run = WorldRun {
         world: WorldId::new(uuid::Uuid::from_u128(11)),
         epoch: RunEpoch::FIRST,
@@ -166,15 +175,17 @@ fn 移动后的真实自然网格只来自确认输入且两端共用计算线�
     let mut held = None;
     for (cycle, x) in [0, 2].into_iter().enumerate() {
         let bounds = request(x);
+        let keys: Vec<_> = bounds
+            .cover_at_level(CHUNK_LEVEL)
+            .unwrap()
+            .map(|region| ChunkKey::try_from(region).unwrap())
+            .collect();
         let subscription = app
             .world_mut()
             .resource_mut::<ClientSession>()
             .request(GROUP, bounds, bounds, 0)
             .unwrap();
-        assert_eq!(
-            subscription.serial(),
-            NonZeroU64::new(u64::try_from(cycle + 1).unwrap()).unwrap()
-        );
+        assert_eq!(subscription.serial(), NonZeroU64::MIN);
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             app.update();
@@ -183,19 +194,17 @@ fn 移动后的真实自然网格只来自确认输入且两端共用计算线�
             let replica = session.replica(GROUP).unwrap();
             if replica.state() == SyncState::Following
                 && replica.confirmed().subscription() == subscription
+                && replica.confirmed().len() == keys.len()
+                && keys
+                    .iter()
+                    .all(|&key| matches!(replica.confirmed().snapshot(key), Lookup::Known(_)))
             {
                 break;
             }
             assert!(Instant::now() < deadline, "真实区域供给未及时完成");
             thread::sleep(Duration::from_millis(1));
         }
-        let view = Arc::clone(
-            app.world()
-                .resource::<ClientSession>()
-                .replica(GROUP)
-                .unwrap()
-                .confirmed(),
-        );
+        let view = Arc::clone(confirmed(&app));
         assert_eq!(view.len(), 36);
         let targets = roots(x).map(|key| DisplayTarget {
             key,

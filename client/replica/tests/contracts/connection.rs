@@ -151,9 +151,9 @@ fn receive_system_does_not_replace_application_adoption_barrier() {
     );
 }
 
-// 接收与候选准备不生成回执，采用后的事实在背压和同帧移动下先于退役发送。
+// 接收与候选准备不生成回执，采用事实在背压和同帧移动下先于需求更新发送。
 #[test]
-fn install_receipt_survives_backpressure_and_precedes_subscription_retirement() {
+fn install_receipt_survives_backpressure_and_precedes_interest_update() {
     let (mut app, mut server) = app(limits(), 1);
     let sub = request(&mut app, GroupId(0), 0);
     app.update();
@@ -193,10 +193,10 @@ fn install_receipt_survives_backpressure_and_precedes_subscription_retirement() 
         }
     );
     app.update();
-    assert_eq!(server.try_receive().unwrap(), ClientControl::Cancel(sub));
-    app.update();
+    assert_eq!(next, sub);
     assert!(
-        matches!(server.try_receive().unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == next)
+        matches!(server.try_receive().unwrap(), ClientControl::UpdateInterest { subscription, load, .. }
+        if subscription == sub && load == bounds(2))
     );
     app.update();
     assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
@@ -221,10 +221,9 @@ fn control_backpressure_coalesces_moves_and_sends_latest_group_requests_in_alloc
         matches!(server.try_receive().unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == first)
     );
     app.update();
-    assert_eq!(server.try_receive().unwrap(), ClientControl::Cancel(first));
-    app.update();
+    assert_eq!(latest, first);
     assert!(
-        matches!(server.try_receive().unwrap(), ClientControl::Subscribe { subscription, load, .. } if subscription == latest && load == bounds(1000))
+        matches!(server.try_receive().unwrap(), ClientControl::UpdateInterest { subscription, load, .. } if subscription == first && load == bounds(1000))
     );
     app.update();
     assert!(
@@ -238,7 +237,7 @@ fn control_backpressure_coalesces_moves_and_sends_latest_group_requests_in_alloc
     assert_eq!(client.replica(GroupId(10)).unwrap().subscription(), latest);
     assert_eq!(
         client.replica(GroupId(10)).unwrap().stats().pending_batches,
-        0
+        1
     );
 }
 
@@ -261,7 +260,7 @@ fn identical_requests_reuse_identity_and_local_changes_preserve_other_group_cand
         .unwrap();
     assert_eq!(request(&mut app, GroupId(0), 0), left);
     let next = request(&mut app, GroupId(0), 2);
-    assert_ne!(next, left);
+    assert_eq!(next, left);
     let mut client = app.world_mut().resource_mut::<ClientSession>();
     assert!(matches!(
         client.adopt(GroupId(1), candidate, now),
@@ -548,7 +547,7 @@ fn disconnect_on_send_invalidates_inflight_candidates_not_only_connection_status
             .confirmed(),
     );
     let next = request(&mut app, GroupId(0), 1);
-    assert_ne!(next, sub);
+    assert_eq!(next, sub);
     failed.store(true, Ordering::Release);
     app.update();
     let client = app.world().resource::<ClientSession>();

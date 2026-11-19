@@ -92,7 +92,7 @@ impl Pending {
         }
         let charged_bytes = self
             .charged_bytes
-            .checked_add(size_of_val(manifest.required()))
+            .checked_add(manifest.heap_bytes())
             .ok_or(ReplicaError::Capacity)?;
         self.manifest = Some(manifest);
         self.charged_bytes = charged_bytes;
@@ -298,6 +298,7 @@ impl Replica {
         let target = manifest.change().target();
         if target.run() != self.run
             || manifest.required().len() > self.limits.chunks_per_batch.get()
+            || manifest.unmaintained().len() > self.limits.confirmed_chunks.get()
         {
             return Err(if target.run() == self.run {
                 ReplicaError::Capacity
@@ -316,8 +317,13 @@ impl Replica {
                     return Err(ReplicaError::InvalidManifest);
                 }
             }
-            (Some((_, previous)), BatchChange::Delta { base, .. }) if previous == base => {}
-            (_, BatchChange::Delta { .. }) => return Err(ReplicaError::BaseMismatch),
+            (
+                Some((_, previous)),
+                BatchChange::Delta { base, .. } | BatchChange::Range { base, .. },
+            ) if previous == base => {}
+            (_, BatchChange::Delta { .. } | BatchChange::Range { .. }) => {
+                return Err(ReplicaError::BaseMismatch);
+            }
             (Some(_), BatchChange::Snapshot { .. }) => return Err(ReplicaError::InvalidManifest),
         }
         // 跳过的批号不可能再有有序清单，仅丢弃其未声明暂存，不删改已声明事务。
@@ -452,19 +458,25 @@ impl Replica {
         }
         let mut chunks = match manifest.change() {
             BatchChange::Snapshot { .. } => HashMap::new(),
-            BatchChange::Delta { base, .. } => {
+            BatchChange::Delta { base, .. } | BatchChange::Range { base, .. } => {
                 if self.confirmed.at != Some(base) {
                     return Err(ReplicaError::BaseMismatch);
                 }
                 self.confirmed.chunks.clone()
             }
         };
+        // 当前客户端在采用屏障选择丢弃退出条目，协议通知本身不强制其他客户端采用此策略。
+        for key in manifest.unmaintained() {
+            if chunks.remove(key).is_none() {
+                return Err(ReplicaError::BaseMismatch);
+            }
+        }
         for (&key, snapshot) in &pending.chunks {
             if let Some(previous) = self.confirmed.chunks.get(&key) {
                 // Delta 使用连续维护的旧切点，重订阅 Snapshot 只使用冻结旧视图的观察证据。
                 // 不将新批次的目标切点赋给此前保留的条目。
                 let observed = match manifest.change() {
-                    BatchChange::Delta { base, .. } => base,
+                    BatchChange::Delta { base, .. } | BatchChange::Range { base, .. } => base,
                     BatchChange::Snapshot { .. } => {
                         self.confirmed.at.ok_or(ReplicaError::BaseMismatch)?
                     }
@@ -681,7 +693,7 @@ mod tests {
         let metadata = pending
             .manifest
             .as_ref()
-            .map_or(0, |value| size_of_val(value.required()));
+            .map_or(0, BatchManifest::heap_bytes);
         pending
             .chunks
             .values()
@@ -805,6 +817,31 @@ mod tests {
         assert_eq!(pending.charged_bytes(), usize::MAX);
     }
 
+    // 范围退出列表与目录对象都进入暂存计费，重复清单不重复计费。
+    #[test]
+    fn range_manifest_charges_membership_and_exit_list_once() {
+        let now = Instant::now();
+        let at = CommitPoint::baseline(run());
+        let control = BatchManifest::range(
+            batch(subscription(1), 2),
+            at,
+            at,
+            vec![key(2)],
+            vec![key(0), key(1)],
+        )
+        .unwrap();
+        let mut pending = Pending::new(now);
+        pending.install_manifest(control.clone()).unwrap();
+        let exact =
+            size_of::<Pending>() + 2 * size_of::<Box<[ChunkKey]>>() + 3 * size_of::<ChunkKey>();
+        assert_eq!(pending.charged_bytes(), exact);
+        assert_eq!(
+            pending.install_manifest(control),
+            Ok(ReceiveOutcome::Duplicate)
+        );
+        assert_eq!(pending.charged_bytes(), exact);
+    }
+
     // 跳号清理原子采用取消重订阅与失效同步销毁派生账目。
     #[test]
     fn skipped_batches_adoption_cancellation_restart_and_invalidation_clear_derived_charges() {
@@ -876,7 +913,7 @@ mod tests {
         assert_eq!(
             exact,
             size_of::<Pending>()
-                + size_of_val(control.required())
+                + control.heap_bytes()
                 + 2 * (size_of::<(ChunkKey, ChunkSnapshot)>()
                     + first.data().data().memory_usage().total_bytes())
         );

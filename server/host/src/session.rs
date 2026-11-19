@@ -145,6 +145,19 @@ impl Delivery {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Demand {
+    load: VoxelBox,
+    retention: VoxelBox,
+    priority: u8,
+}
+
+#[derive(Clone, Copy)]
+struct Admission {
+    sessions: SessionLimits,
+    resident_chunks: usize,
+}
+
 struct Subscription {
     id: SubscriptionId,
     interest: InterestId,
@@ -211,11 +224,12 @@ impl Session {
                 Some(Err(ReceiveError::Disconnected)) => return Err(DisconnectReason::PeerClosed),
             };
             if let ClientControl::Installed { fact, batch } = control {
-                self.installed(fact, batch)?;
+                self.installed(fact, batch, now)?;
                 continue;
             }
             let subscription = match &control {
-                ClientControl::Subscribe { subscription, .. }
+                ClientControl::UpdateInterest { subscription, .. }
+                | ClientControl::Subscribe { subscription, .. }
                 | ClientControl::Cancel(subscription)
                 | ClientControl::Resync(subscription) => *subscription,
                 ClientControl::Installed { .. } => return Err(DisconnectReason::InvalidRequest),
@@ -231,58 +245,44 @@ impl Session {
                     retention,
                     priority,
                 } => {
-                    if serial <= self.latest_serial {
-                        if let Some(previous) = self.subscriptions.get(&serial)
-                            && (previous.load != load
-                                || previous.retention != retention
-                                || previous.priority != priority)
-                        {
-                            return Err(DisconnectReason::InvalidRequest);
-                        }
-                        continue;
-                    }
-                    if self.subscriptions.len() == limits.subscriptions_per_connection.get() {
-                        return Err(DisconnectReason::Capacity);
-                    }
-                    *next_interest = next_interest
-                        .checked_add(1)
-                        .ok_or(DisconnectReason::InvalidRequest)?;
-                    let interest = InterestId(*next_interest);
-                    residency
-                        .set_interest(interest, load, retention, priority)
-                        .map_err(DisconnectReason::Request)?;
-                    if residency.stats().desired > resident_limit {
-                        residency.remove_interest(interest);
-                        return Err(DisconnectReason::Capacity);
-                    }
-                    let keys = load.cover_at_level(CHUNK_LEVEL).and_then(|cover| {
-                        cover.map(ChunkKey::try_from).collect::<Result<Vec<_>, _>>()
-                    });
-                    let keys = match keys {
-                        Ok(keys) => keys,
-                        Err(error) => {
-                            residency.remove_interest(interest);
-                            return Err(DisconnectReason::Request(ResidencyError::Space(error)));
-                        }
-                    };
-                    self.subscriptions.insert(
-                        serial,
-                        Subscription {
-                            id: subscription,
-                            interest,
+                    self.subscribe(
+                        residency,
+                        next_interest,
+                        Admission {
+                            sessions: limits,
+                            resident_chunks: resident_limit,
+                        },
+                        subscription,
+                        Demand {
                             load,
                             retention,
                             priority,
-                            keys,
-                            reconciliation: Reconciliation::new(now),
-                            delivery: None,
                         },
-                    );
+                        now,
+                    )?;
                 }
                 ClientControl::Cancel(_) | ClientControl::Resync(_) => {
                     if let Some(previous) = self.subscriptions.remove(&serial) {
                         residency.remove_interest(previous.interest);
                     }
+                }
+                ClientControl::UpdateInterest {
+                    subscription,
+                    load,
+                    retention,
+                    priority,
+                } => {
+                    self.update_interest(
+                        residency,
+                        subscription,
+                        Demand {
+                            load,
+                            retention,
+                            priority,
+                        },
+                        resident_limit,
+                        now,
+                    )?;
                 }
                 ClientControl::Installed { .. } => return Err(DisconnectReason::InvalidRequest),
             }
@@ -291,10 +291,118 @@ impl Session {
         Ok(())
     }
 
+    fn subscribe<G: Generator + 'static>(
+        &mut self,
+        residency: &mut Residency<G>,
+        next_interest: &mut u64,
+        admission: Admission,
+        subscription: SubscriptionId,
+        demand: Demand,
+        now: Instant,
+    ) -> Result<(), DisconnectReason> {
+        let Admission {
+            sessions: limits,
+            resident_chunks: resident_limit,
+        } = admission;
+        let Demand {
+            load,
+            retention,
+            priority,
+        } = demand;
+        let serial = subscription.serial().get();
+        if serial <= self.latest_serial {
+            if let Some(previous) = self.subscriptions.get(&serial)
+                && (previous.load != load
+                    || previous.retention != retention
+                    || previous.priority != priority)
+            {
+                return Err(DisconnectReason::InvalidRequest);
+            }
+            return Ok(());
+        }
+        if self.subscriptions.len() == limits.subscriptions_per_connection.get() {
+            return Err(DisconnectReason::Capacity);
+        }
+        *next_interest = next_interest
+            .checked_add(1)
+            .ok_or(DisconnectReason::InvalidRequest)?;
+        let interest = InterestId(*next_interest);
+        residency
+            .set_interest(interest, load, retention, priority)
+            .map_err(DisconnectReason::Request)?;
+        if residency.stats().desired > resident_limit {
+            residency.remove_interest(interest);
+            return Err(DisconnectReason::Capacity);
+        }
+        let keys = load
+            .cover_at_level(CHUNK_LEVEL)
+            .and_then(|cover| cover.map(ChunkKey::try_from).collect::<Result<Vec<_>, _>>());
+        let keys = match keys {
+            Ok(keys) => keys,
+            Err(error) => {
+                residency.remove_interest(interest);
+                return Err(DisconnectReason::Request(ResidencyError::Space(error)));
+            }
+        };
+        self.subscriptions.insert(
+            serial,
+            Subscription {
+                id: subscription,
+                interest,
+                load,
+                retention,
+                priority,
+                keys,
+                reconciliation: Reconciliation::new(now),
+                delivery: None,
+            },
+        );
+        Ok(())
+    }
+
+    fn update_interest<G: Generator + 'static>(
+        &mut self,
+        residency: &mut Residency<G>,
+        id: SubscriptionId,
+        demand: Demand,
+        resident_limit: usize,
+        now: Instant,
+    ) -> Result<(), DisconnectReason> {
+        let Demand {
+            load,
+            retention,
+            priority,
+        } = demand;
+        if id.session() != self.id {
+            return Err(DisconnectReason::InvalidRequest);
+        }
+        let subscription = self
+            .subscriptions
+            .get_mut(&id.serial().get())
+            .ok_or(DisconnectReason::InvalidRequest)?;
+        residency
+            .set_interest(subscription.interest, load, retention, priority)
+            .map_err(DisconnectReason::Request)?;
+        let keys = load
+            .cover_at_level(CHUNK_LEVEL)
+            .and_then(|cover| cover.map(ChunkKey::try_from).collect::<Result<Vec<_>, _>>())
+            .map_err(|error| DisconnectReason::Request(ResidencyError::Space(error)))?;
+        if residency.stats().desired > resident_limit {
+            return Err(DisconnectReason::Capacity);
+        }
+        subscription.reconciliation.update_demand(&keys, now);
+        subscription.load = load;
+        subscription.retention = retention;
+        subscription.priority = priority;
+        subscription.keys = keys;
+        Ok(())
+    }
+
     fn installed(
         &mut self,
         fact: std::num::NonZeroU64,
         batch: BatchId,
+        now: Instant,
     ) -> Result<(), DisconnectReason> {
         if batch.subscription().session() != self.id {
             return Err(DisconnectReason::InvalidRequest);
@@ -315,6 +423,9 @@ impl Session {
         subscription
             .reconciliation
             .acknowledge(batch, subscription.delivery.is_some())?;
+        subscription
+            .reconciliation
+            .update_demand(&subscription.keys, now);
         self.last_fact = Some((fact, batch));
         Ok(())
     }
@@ -335,11 +446,11 @@ impl Session {
         let Some(connection) = &mut self.connection else {
             return Ok(());
         };
-        if self.subscriptions.values().any(|subscription| {
-            subscription.reconciliation.waiting()
-                && now.saturating_duration_since(subscription.reconciliation.started)
-                    >= limits.max_wait
-        }) {
+        if self
+            .subscriptions
+            .values()
+            .any(|subscription| subscription.reconciliation.timed_out(now, limits.max_wait))
+        {
             return Err(DisconnectReason::TimedOut);
         }
         let mut bytes = self
