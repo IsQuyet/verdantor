@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use voxel::{BRICKS_PER_CHUNK, BrickPosition, ColumnKind};
+use voxel::{BRICKS_PER_CHUNK, BrickPosition, ColumnKind, MemoryUsage};
 
 use crate::{CommitSeq, StateError};
 
@@ -96,6 +96,18 @@ impl BrickChanges {
             }
         }
         masks
+    }
+
+    /// 本记录的内联与可达堆内存，不跨记录扣除共享，不含分配器开销。
+    #[must_use]
+    pub fn memory_usage(&self) -> MemoryUsage {
+        MemoryUsage {
+            inline_bytes: size_of::<Self>(),
+            heap_bytes: match &self.0 {
+                Storage::Uniform(_) => 0,
+                Storage::Detailed(values) => size_of_val(values.as_ref()) + 2 * size_of::<usize>(),
+            },
+        }
     }
 
     /// 本记录包含的最大变化号，不是世界观察切点。

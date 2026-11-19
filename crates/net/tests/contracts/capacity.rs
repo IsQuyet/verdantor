@@ -66,6 +66,55 @@ fn oversized_message_fails_immediately_without_consuming_capacity() {
     );
 }
 
+// 详细历史的共享数组按每条消息计费，拒绝发送与出队都会保全字节预算。
+#[test]
+fn detailed_brick_history_counts_toward_queue_bytes_without_shared_deductions() {
+    let original = chunk();
+    let snapshot = &original.snapshot;
+    let detailed = net::ChunkResult {
+        batch: original.batch,
+        snapshot: world_state::ChunkSnapshot::new(
+            snapshot.key(),
+            snapshot.generation(),
+            snapshot.data().clone(),
+            snapshot.column_versions(),
+            world_state::CommitPoint::new(
+                snapshot.changed_at().run(),
+                world_state::CommitSeq::new(1),
+            ),
+            world_state::BrickChanges::BASELINE
+                .advanced(world_state::CommitSeq::new(1), [1, 0, 0])
+                .unwrap(),
+        )
+        .unwrap(),
+    };
+    let old_charge =
+        size_of::<net::ChunkResult>() + snapshot.data().data().memory_usage().total_bytes();
+    let exact = old_charge + detailed.snapshot.brick_changes().memory_usage().heap_bytes;
+    assert!(exact > old_charge);
+    let (_client, mut server) = local_connection(limits(4, old_charge));
+    assert!(matches!(
+        server.try_send_chunk(detailed.clone()),
+        Err(SendRejected::TooLarge(_))
+    ));
+    for capacity in [2 * exact - 1, 2 * exact] {
+        let (mut client, mut server) = local_connection(limits(4, capacity));
+        server.try_send_chunk(detailed.clone()).unwrap();
+        if capacity == 2 * exact {
+            server.try_send_chunk(detailed.clone()).unwrap();
+            client.try_receive_chunk().unwrap();
+        } else {
+            assert!(matches!(
+                server.try_send_chunk(detailed.clone()),
+                Err(SendRejected::Full(_))
+            ));
+        }
+        client.try_receive_chunk().unwrap();
+        server.try_send_chunk(detailed.clone()).unwrap();
+        client.try_receive_chunk().unwrap();
+    }
+}
+
 // 条目队列已满时失败发送反复返还预留的字节预算
 #[test]
 fn full_entry_queue_returns_reserved_bytes_on_each_failed_send() {

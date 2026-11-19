@@ -971,6 +971,129 @@ fn replacement_history_respects_confirmed_observation_not_region_change() {
     }
 }
 
+// 详细历史计入装配与确认预算，恰好不足时保持旧确认且不安装半份快照。
+#[test]
+fn detailed_brick_history_counts_toward_staged_and_confirmed_budgets() {
+    let original = snapshot(0, 1, 200);
+    let detailed = ChunkSnapshot::new(
+        original.key(),
+        original.generation(),
+        original.data().clone(),
+        original.column_versions(),
+        original.changed_at(),
+        world_state::BrickChanges::BASELINE
+            .advanced(CommitSeq::new(1), [1, 0, 0])
+            .unwrap(),
+    )
+    .unwrap();
+    let now = Instant::now();
+    let control = manifest(
+        subscription(1),
+        1,
+        BatchChange::Snapshot { at: at(1) },
+        &[0],
+    );
+    let mut probe = replica();
+    probe.receive_control(control.clone(), now).unwrap();
+    probe
+        .receive_chunk(
+            ChunkResult {
+                batch: batch(subscription(1), 1),
+                snapshot: detailed.clone(),
+            },
+            now,
+        )
+        .unwrap();
+    let staged = probe.stats().staged_bytes;
+    let payload = detailed.data().data().memory_usage().total_bytes()
+        + detailed.brick_changes().memory_usage().heap_bytes;
+    for (staged_limit, confirmed_limit, accepted) in [
+        (staged, payload, true),
+        (staged - 1, payload, false),
+        (staged, payload - 1, false),
+    ] {
+        let mut replica = Replica::new(
+            run(),
+            content(),
+            subscription(1),
+            ReplicaLimits {
+                staged_bytes: count(staged_limit),
+                confirmed_bytes: count(confirmed_limit),
+                ..limits()
+            },
+        );
+        replica.receive_control(control.clone(), now).unwrap();
+        let received = replica.receive_chunk(
+            ChunkResult {
+                batch: batch(subscription(1), 1),
+                snapshot: detailed.clone(),
+            },
+            now,
+        );
+        if accepted {
+            received.unwrap();
+            let candidate = replica.prepare(now).unwrap().unwrap();
+            replica.adopt(candidate, now).unwrap();
+            assert_eq!(replica.confirmed().at(), Some(at(1)));
+        } else {
+            if received.is_ok() {
+                assert!(matches!(replica.prepare(now), Err(ReplicaError::Capacity)));
+            } else {
+                assert_eq!(received, Err(ReplicaError::Capacity));
+            }
+            assert!(replica.confirmed().is_empty());
+            assert_eq!(replica.stats().staged_bytes, 0);
+        }
+    }
+}
+
+// 装配增费独立于自身统计推导，共享详细历史仍按每个区域结果完整收费。
+#[test]
+fn staging_charges_each_shared_history_array_relative_to_uniform_history() {
+    let original = snapshot(0, 1, 200);
+    let history = world_state::BrickChanges::BASELINE
+        .advanced(CommitSeq::new(1), [1, 0, 0])
+        .unwrap();
+    let mut uniform = replica();
+    let mut detailed = replica();
+    let now = Instant::now();
+    for x in [0, 1] {
+        let source = snapshot(x, 1, 200);
+        let shared = ChunkSnapshot::new(
+            source.key(),
+            source.generation(),
+            source.data().clone(),
+            source.column_versions(),
+            source.changed_at(),
+            history.clone(),
+        )
+        .unwrap();
+        uniform
+            .receive_chunk(
+                ChunkResult {
+                    batch: batch(subscription(1), 1),
+                    snapshot: source,
+                },
+                now,
+            )
+            .unwrap();
+        detailed
+            .receive_chunk(
+                ChunkResult {
+                    batch: batch(subscription(1), 1),
+                    snapshot: shared,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            detailed.stats().staged_bytes - uniform.stats().staged_bytes,
+            usize::try_from(x + 1).unwrap() * history.memory_usage().heap_bytes
+        );
+    }
+    assert_eq!(original.brick_changes().memory_usage().heap_bytes, 0);
+}
+
 // 进程内传输与副本使用同一套跨流装配规则。
 #[test]
 fn local_transport_and_replica_share_cross_stream_assembly_rules() {

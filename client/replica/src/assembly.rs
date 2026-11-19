@@ -115,7 +115,7 @@ impl Pending {
         let charged_bytes = self
             .charged_bytes
             .checked_add(size_of::<(ChunkKey, ChunkSnapshot)>())
-            .and_then(|used| used.checked_add(snapshot.data().data().memory_usage().total_bytes()))
+            .and_then(|used| used.checked_add(snapshot.payload_bytes()))
             .ok_or(ReplicaError::Capacity)?;
         self.chunks.insert(snapshot.key(), snapshot);
         self.charged_bytes = charged_bytes;
@@ -476,7 +476,7 @@ impl Replica {
         let bytes = chunks
             .values()
             .try_fold(0_usize, |used, snapshot| {
-                used.checked_add(snapshot.data().data().memory_usage().total_bytes())
+                used.checked_add(snapshot.payload_bytes())
             })
             .ok_or(ReplicaError::Capacity)?;
         if chunks.len() > self.limits.confirmed_chunks.get()
@@ -689,6 +689,7 @@ mod tests {
                 bytes
                     + size_of::<(ChunkKey, ChunkSnapshot)>()
                     + snapshot.data().data().memory_usage().total_bytes()
+                    + snapshot.brick_changes().memory_usage().heap_bytes
             })
     }
 

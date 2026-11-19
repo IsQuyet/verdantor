@@ -88,6 +88,15 @@ impl ChunkSnapshot {
         &self.data
     }
 
+    /// 区域载荷及 Brick 历史的保守计费字节，不跨快照扣除共享。
+    ///
+    /// 包含 `ChunkData` 句柄与可达编码、历史堆数组及其 Arc 计数器。
+    /// 不含快照其他内联元数据、共享内容表和分配器开销。
+    #[must_use]
+    pub fn payload_bytes(&self) -> usize {
+        self.data.data().memory_usage().total_bytes() + self.bricks.memory_usage().heap_bytes
+    }
+
     /// 自然、方块、液体三列各自的内容来源。
     #[must_use]
     pub const fn column_versions(&self) -> [ColumnVersion; 3] {

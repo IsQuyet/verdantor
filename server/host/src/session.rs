@@ -60,7 +60,7 @@ impl Delivery {
             payload_bytes: 0,
         };
         for result in chunks {
-            let payload_bytes = result.snapshot.data().data().memory_usage().total_bytes();
+            let payload_bytes = result.snapshot.payload_bytes();
             let total = delivery
                 .payload_bytes
                 .checked_add(payload_bytes)
@@ -547,7 +547,13 @@ mod tests {
                 .data()
                 .data()
                 .memory_usage()
-                .total_bytes();
+                .total_bytes()
+                + chunk
+                    .result
+                    .snapshot
+                    .brick_changes()
+                    .memory_usage()
+                    .heap_bytes;
             assert_eq!(chunk.payload_bytes, actual);
             bytes = bytes.checked_add(actual).unwrap();
         }

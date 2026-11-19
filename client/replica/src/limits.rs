@@ -9,7 +9,7 @@ pub struct ReplicaLimits {
     pub chunks_per_batch: NonZeroUsize,
     /// 所有待装配区域结果数上限。
     pub staged_chunks: NonZeroUsize,
-    /// 装配元数据、清单与区域可达载荷之和，不跨结果扣除共享。
+    /// 装配元数据、清单与区域可达载荷（含 Brick 历史）之和，不跨结果扣除共享。
     ///
     /// 不含共享内容表、目录分配器开销、外部旧视图及外部候选引用。
     pub staged_bytes: NonZeroUsize,

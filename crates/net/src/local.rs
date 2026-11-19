@@ -32,7 +32,7 @@ impl Message for ServerControl {
 
 impl Message for ChunkResult {
     fn retained_bytes(&self) -> Option<usize> {
-        size_of::<Self>().checked_add(self.snapshot.data().data().memory_usage().total_bytes())
+        size_of::<Self>().checked_add(self.snapshot.payload_bytes())
     }
 }
 

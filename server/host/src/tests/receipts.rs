@@ -161,6 +161,55 @@ fn delta_manifest_keeps_all_changed_regions_under_single_send_budget() {
     assert_eq!(received, delta.required());
 }
 
+// 待发队列包含新分配的详细历史，旧载荷预算不能静默接纳更大的权威结果。
+#[test]
+fn pending_delivery_budget_includes_detailed_brick_history() {
+    let (mut residency, mut session, mut client, mut limits) = publication_fixture();
+    let now = Instant::now();
+    session.supply(&residency, limits, 8, now).unwrap();
+    let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
+        panic!("快照清单")
+    };
+    let original = client.try_receive_chunk().unwrap().snapshot;
+    client
+        .try_send(ClientControl::Installed {
+            fact: NonZeroU64::MIN,
+            batch: initial.id(),
+        })
+        .unwrap();
+    session
+        .requests(&mut residency, &mut 1, limits, 2, 8, now)
+        .unwrap();
+    let mut edit = original.data().data().edit();
+    edit.set_natural(
+        voxel::ChunkIndex::new(0).unwrap(),
+        voxel::NaturalSample::new(voxel::NaturalId(0), 200).unwrap(),
+    );
+    residency
+        .publish(vec![ChunkUpdate {
+            key: original.key(),
+            base: original.changed_at(),
+            data: content::ContentChunk::new(
+                std::sync::Arc::clone(original.data().content()),
+                edit.finish(),
+            )
+            .unwrap(),
+        }])
+        .unwrap()
+        .unwrap();
+    let Lookup::Known(current) = residency.snapshot(original.key()) else {
+        panic!("驻留事实")
+    };
+    let old_charge = current.data().data().memory_usage().total_bytes();
+    assert!(current.payload_bytes() > old_charge);
+    limits.pending_payload_bytes = std::num::NonZeroUsize::new(old_charge).unwrap();
+    assert!(matches!(
+        session.supply(&residency, limits, 8, now),
+        Err(DisconnectReason::Capacity)
+    ));
+    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+}
+
 // 队列接纳后仍未安装的批次继续受等待预算约束，不能被视作供给完成。
 #[test]
 fn sent_batches_without_installation_receipts_expire() {

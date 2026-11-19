@@ -30,6 +30,23 @@ fn brick_changes_preserve_untouched_slots_and_filter_any_confirmed_base() {
     assert_eq!(second.latest(), CommitSeq::new(7));
 }
 
+// 均匀历史内联，详细历史按真实数组和 Arc 计数器计费，克隆不扣除共享。
+#[test]
+fn memory_usage_counts_detailed_storage_and_preserves_per_snapshot_charge() {
+    let baseline = BrickChanges::BASELINE;
+    assert_eq!(baseline.memory_usage().heap_bytes, 0);
+    assert_eq!(
+        baseline.memory_usage().inline_bytes,
+        size_of::<BrickChanges>()
+    );
+    let detailed = baseline.advanced(CommitSeq::new(1), [1, 0, 0]).unwrap();
+    assert_eq!(
+        detailed.memory_usage().heap_bytes,
+        size_of::<[[CommitSeq; voxel::BRICKS_PER_CHUNK]; 3]>() + 2 * size_of::<usize>()
+    );
+    assert_eq!(detailed.clone().memory_usage(), detailed.memory_usage());
+}
+
 // 恢复相同内容仍可记录新变化，空净差异不重写版本，相同或旧提交被拒绝。
 #[test]
 fn later_restoration_advances_changes_but_noop_and_regression_do_not() {
