@@ -83,6 +83,27 @@ fn check_column_edit_trajectory(
             expected_count
         );
     }
+    let mut differences = [0_u64; 3];
+    for index in ChunkIndex::all() {
+        let previous = retained.1[index.linear()];
+        let current = expected[index.linear()];
+        let bit = 1 << index.split().0.linear();
+        for (column, differs) in [
+            previous.natural != current.natural,
+            previous.block != current.block,
+            previous.liquid != current.liquid,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if differs {
+                differences[column] |= bit;
+            }
+        }
+    }
+    prop_assert_eq!(data.differing_bricks(&retained.0), differences);
+    prop_assert_eq!(retained.0.differing_bricks(&compact), differences);
+    prop_assert_eq!(data.differing_bricks(&compact), [0; 3]);
     Ok(())
 }
 
