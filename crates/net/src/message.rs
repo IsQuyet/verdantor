@@ -1,4 +1,4 @@
-use std::cmp::Ordering;
+use std::{cmp::Ordering, num::NonZeroU64};
 
 use space::{ChunkKey, VoxelBox};
 use world_state::{ChunkSnapshot, CommitPoint};
@@ -127,6 +127,13 @@ pub enum ClientControl {
         retention: VoxelBox,
         /// 较小值优先。
         priority: u8,
+    },
+    /// 客户端已原子采用完整批次，接收和候选准备不能产生此事实。
+    Installed {
+        /// 连接内连续递增的客户端事实顺序，不是世界提交号。
+        fact: NonZeroU64,
+        /// 已实际采用的批次。
+        batch: BatchId,
     },
     /// 取消整个订阅生命周期，不删改在途事务的必要集合。
     Cancel(SubscriptionId),

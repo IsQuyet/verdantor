@@ -4,6 +4,7 @@ mod config;
 mod error;
 mod generation;
 mod lifecycle;
+mod reconciliation;
 mod runtime;
 mod session;
 

@@ -43,6 +43,7 @@ struct Group {
     desired: Option<Interest>,
     sent: Option<SubscriptionId>,
     resync_retirement: bool,
+    installed: Option<net::BatchId>,
     attempts: usize,
 }
 
@@ -56,6 +57,7 @@ pub struct ClientSession {
     content: Arc<CompiledContent>,
     session: SessionId,
     next_serial: Option<NonZeroU64>,
+    next_fact: Option<NonZeroU64>,
     limits: ClientLimits,
     link: Link,
     groups: BTreeMap<GroupId, Group>,
@@ -76,6 +78,7 @@ impl ClientSession {
             content,
             session,
             next_serial: Some(NonZeroU64::MIN),
+            next_fact: Some(NonZeroU64::MIN),
             limits,
             link: Link::Online(Box::new(transport)),
             groups: BTreeMap::new(),
@@ -151,6 +154,7 @@ impl ClientSession {
                     desired: Some(desired),
                     sent: None,
                     resync_retirement: false,
+                    installed: None,
                     attempts: 0,
                 },
             );
@@ -191,6 +195,8 @@ impl ClientSession {
 
     /// 应用层在采用阶段为本组准备候选，不在接收阶段自动发布。
     ///
+    /// 上次采用回执尚未交给传输时暂不准备下一批，每组最多保留一条待发事实。
+    ///
     /// # Errors
     ///
     /// 完整性、容量或时间错误时保留旧视图，连接层按故障性质恢复或结束连接。
@@ -199,10 +205,13 @@ impl ClientSession {
         id: GroupId,
         now: Instant,
     ) -> Result<Option<PreparedBatch>, ReplicaError> {
-        let result = self
-            .groups
-            .get_mut(&id)
-            .map_or(Ok(None), |group| group.replica.prepare(now));
+        let result = self.groups.get_mut(&id).map_or(Ok(None), |group| {
+            if group.installed.is_some() {
+                Ok(None)
+            } else {
+                group.replica.prepare(now)
+            }
+        });
         if let Err(error) = result {
             self.handle_error(id, error);
         }
@@ -210,6 +219,8 @@ impl ClientSession {
     }
 
     /// 应用层配套交互状态准备完成后，在独占采用阶段发布整组候选。
+    ///
+    /// 仅成功采用登记安装回执，待发送事实保留到传输接纳，先于该订阅的退役消息发送。
     ///
     /// # Errors
     ///
@@ -226,8 +237,9 @@ impl ClientSession {
             Ok(AdoptOutcome::Stale)
         };
         match result {
-            Ok(AdoptOutcome::Applied(_)) => {
+            Ok(AdoptOutcome::Applied(batch)) => {
                 if let Some(group) = self.groups.get_mut(&id) {
+                    group.installed = Some(batch);
                     group.attempts = 0;
                 }
             }
@@ -373,6 +385,21 @@ impl ClientSession {
             .collect();
         order.sort_unstable();
         let mut budget = self.limits.send_control.get();
+        // 已采用事实先于任何订阅退役，采用后同帧移动也不会丢失旧生命周期的回执。
+        for group in self.groups.values_mut() {
+            if let Some(batch) = group.installed {
+                if budget == 0 {
+                    return Ok(());
+                }
+                let fact = self.next_fact.ok_or(ClientFault::CounterExhausted)?;
+                if !send_one(&mut self.link, ClientControl::Installed { fact, batch })? {
+                    return Ok(());
+                }
+                group.installed = None;
+                self.next_fact = fact.checked_add(1);
+                budget -= 1;
+            }
+        }
         for (_, id) in order {
             let Some(group) = self.groups.get_mut(&id) else {
                 continue;

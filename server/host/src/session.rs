@@ -4,14 +4,14 @@ use std::{
 };
 
 use net::{
-    BatchChange, BatchId, BatchManifest, ChunkResult, ClientControl, ReceiveError, SendRejected,
-    ServerControl, ServerTransport, SessionId, SubscriptionId,
+    BatchId, ChunkResult, ClientControl, ReceiveError, SendRejected, ServerControl,
+    ServerTransport, SessionId, SubscriptionId,
 };
 use space::{CHUNK_LEVEL, ChunkKey, VoxelBox};
 use world::{InterestId, Residency, ResidencyError};
 use worldgen::Generator;
 
-use crate::{DisconnectReason, SessionLimits};
+use crate::{DisconnectReason, SessionLimits, reconciliation::Reconciliation};
 
 /// 已建立的窄传输连接。宿主只装配能力，不读取传输实现的内部状态。
 ///
@@ -152,15 +152,15 @@ struct Subscription {
     retention: VoxelBox,
     priority: u8,
     keys: Vec<ChunkKey>,
-    started: Instant,
+    reconciliation: Reconciliation,
     delivery: Option<Delivery>,
-    delivered: bool,
 }
 
 pub(crate) struct Session {
     id: SessionId,
     connection: Option<ServerConnection>,
     latest_serial: u64,
+    last_fact: Option<(std::num::NonZeroU64, BatchId)>,
     subscriptions: HashMap<u64, Subscription>,
     reason: Option<DisconnectReason>,
 }
@@ -170,6 +170,7 @@ impl Session {
             id: connection.id,
             connection: Some(connection),
             latest_serial: 0,
+            last_fact: None,
             subscriptions: HashMap::new(),
             reason: None,
         }
@@ -209,10 +210,15 @@ impl Session {
                 Some(Err(ReceiveError::Empty)) | None => break,
                 Some(Err(ReceiveError::Disconnected)) => return Err(DisconnectReason::PeerClosed),
             };
+            if let ClientControl::Installed { fact, batch } = control {
+                self.installed(fact, batch)?;
+                continue;
+            }
             let subscription = match &control {
                 ClientControl::Subscribe { subscription, .. }
                 | ClientControl::Cancel(subscription)
                 | ClientControl::Resync(subscription) => *subscription,
+                ClientControl::Installed { .. } => return Err(DisconnectReason::InvalidRequest),
             };
             if subscription.session() != self.id {
                 return Err(DisconnectReason::InvalidRequest);
@@ -268,9 +274,8 @@ impl Session {
                             retention,
                             priority,
                             keys,
-                            started: now,
+                            reconciliation: Reconciliation::new(now),
                             delivery: None,
-                            delivered: false,
                         },
                     );
                 }
@@ -279,9 +284,38 @@ impl Session {
                         residency.remove_interest(previous.interest);
                     }
                 }
+                ClientControl::Installed { .. } => return Err(DisconnectReason::InvalidRequest),
             }
             self.latest_serial = self.latest_serial.max(serial);
         }
+        Ok(())
+    }
+
+    fn installed(
+        &mut self,
+        fact: std::num::NonZeroU64,
+        batch: BatchId,
+    ) -> Result<(), DisconnectReason> {
+        if batch.subscription().session() != self.id {
+            return Err(DisconnectReason::InvalidRequest);
+        }
+        if self.last_fact == Some((fact, batch)) {
+            return Ok(());
+        }
+        let expected = self
+            .last_fact
+            .map_or(Some(1), |(last, _)| last.get().checked_add(1));
+        if expected != Some(fact.get()) {
+            return Err(DisconnectReason::InvalidRequest);
+        }
+        let subscription = self
+            .subscriptions
+            .get_mut(&batch.subscription().serial().get())
+            .ok_or(DisconnectReason::InvalidRequest)?;
+        subscription
+            .reconciliation
+            .acknowledge(batch, subscription.delivery.is_some())?;
+        self.last_fact = Some((fact, batch));
         Ok(())
     }
 
@@ -302,8 +336,9 @@ impl Session {
             return Ok(());
         };
         if self.subscriptions.values().any(|subscription| {
-            !subscription.delivered
-                && now.saturating_duration_since(subscription.started) >= limits.max_wait
+            subscription.reconciliation.waiting()
+                && now.saturating_duration_since(subscription.reconciliation.started)
+                    >= limits.max_wait
         }) {
             return Err(DisconnectReason::TimedOut);
         }
@@ -316,30 +351,17 @@ impl Session {
             })
             .ok_or(DisconnectReason::Capacity)?;
         for subscription in self.subscriptions.values_mut() {
-            if subscription.delivered {
-                continue;
-            }
             if subscription.delivery.is_none() {
-                let snapshots: Option<Vec<_>> = subscription
-                    .keys
-                    .iter()
-                    .map(|&key| match residency.snapshot(key) {
-                        voxel::Lookup::Known(snapshot) => Some(snapshot),
-                        voxel::Lookup::NotResident => None,
-                    })
-                    .collect();
-                let Some(snapshots) = snapshots else {
+                let Some((manifest, snapshots)) = subscription.reconciliation.prepare(
+                    subscription.id,
+                    &subscription.keys,
+                    residency,
+                    now,
+                )?
+                else {
                     continue;
                 };
-                let batch = BatchId::new(subscription.id, std::num::NonZeroU64::MIN);
-                let manifest = BatchManifest::new(
-                    batch,
-                    BatchChange::Snapshot {
-                        at: residency.published_at(),
-                    },
-                    subscription.keys.clone(),
-                )
-                .map_err(|_| DisconnectReason::InvalidRequest)?;
+                let batch = manifest.id();
                 let delivery = Delivery::new(
                     ServerControl::Manifest(manifest),
                     snapshots
@@ -356,15 +378,14 @@ impl Session {
             }
             if let Some(delivery) = &mut subscription.delivery {
                 let before = delivery.payload_bytes();
-                subscription.delivered =
-                    delivery.send(connection.transport.as_mut(), &mut budget)?;
+                let sent = delivery.send(connection.transport.as_mut(), &mut budget)?;
                 let released = before
                     .checked_sub(delivery.payload_bytes())
                     .ok_or(DisconnectReason::Capacity)?;
                 bytes = bytes
                     .checked_sub(released)
                     .ok_or(DisconnectReason::Capacity)?;
-                if subscription.delivered {
+                if sent {
                     subscription.delivery = None;
                 } else {
                     break;
@@ -396,7 +417,7 @@ mod tests {
     use std::{num::NonZeroU64, sync::Arc};
 
     use content::{ContentChunk, compile};
-    use net::PayloadSharing;
+    use net::{BatchChange, BatchManifest, PayloadSharing};
     use space::SpaceId;
     use voxel::{ChunkData, ChunkIndex, NaturalId, NaturalSample, VoxelSample};
     use world_state::{ChunkSnapshot, CommitPoint, GenerationId, RunEpoch, WorldId, WorldRun};

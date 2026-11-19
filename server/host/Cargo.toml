@@ -21,9 +21,10 @@ worldgen = { path = "../worldgen" }
 world-state = { path = "../../crates/world-state" }
 
 [dev-dependencies]
-uuid.workspace = true
 blake3.workspace = true
 content = { path = "../../crates/content" }
+replica = { path = "../../client/replica" }
+uuid.workspace = true
 
 [lints]
 workspace = true

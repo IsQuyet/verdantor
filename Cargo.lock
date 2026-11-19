@@ -2688,6 +2688,7 @@ dependencies = [
  "crossbeam-channel",
  "net",
  "rayon",
+ "replica",
  "space",
  "uuid",
  "voxel",

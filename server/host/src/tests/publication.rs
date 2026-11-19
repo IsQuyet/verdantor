@@ -32,7 +32,18 @@ fn batch() -> BatchId {
     )
 }
 
-fn publication_fixture() -> (
+pub(super) fn publication_fixture() -> (
+    Residency<worldgen::TerrainGenerator>,
+    Session,
+    net::LocalClient,
+    SessionLimits,
+) {
+    publication_fixture_for_chunks(1)
+}
+
+pub(super) fn publication_fixture_for_chunks(
+    chunks: i64,
+) -> (
     Residency<worldgen::TerrainGenerator>,
     Session,
     net::LocalClient,
@@ -75,7 +86,7 @@ fn publication_fixture() -> (
     ));
     let bounds = VoxelBox::new(
         space::WorldPos::new(SpaceId(1), [0, 1024, 0]),
-        space::WorldPos::new(SpaceId(1), [31, 1055, 31]),
+        space::WorldPos::new(SpaceId(1), [32 * chunks - 1, 1055, 31]),
     )
     .unwrap();
     client

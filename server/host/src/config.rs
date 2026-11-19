@@ -29,7 +29,7 @@ pub struct SessionLimits {
     ///
     /// 清单与目录另由订阅数和世界兴趣工作上限约束，不包含内容表、传输队列或旧客户端视图。
     pub pending_payload_bytes: NonZeroUsize,
-    /// 从订阅请求开始到完整交付的等待预算。
+    /// 初次供给从订阅请求开始、后续批次从准备开始，到收到完整安装回执的等待预算。
     pub max_wait: Duration,
 }
 

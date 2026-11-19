@@ -115,12 +115,18 @@ fn establish(app: &mut App, server: &mut LocalServer, group: GroupId, x: i64) ->
     deliver(server, sub, x);
     app.update();
     let now = Instant::now();
-    let mut client = app.world_mut().resource_mut::<ClientSession>();
-    let candidate = client.prepare(group, now).unwrap().unwrap();
-    assert!(matches!(
-        client.adopt(group, candidate, now).unwrap(),
-        AdoptOutcome::Applied(_)
-    ));
+    {
+        let mut client = app.world_mut().resource_mut::<ClientSession>();
+        let candidate = client.prepare(group, now).unwrap().unwrap();
+        assert!(matches!(
+            client.adopt(group, candidate, now).unwrap(),
+            AdoptOutcome::Applied(_)
+        ));
+    }
+    app.update();
+    assert!(
+        matches!(server.try_receive().unwrap(), ClientControl::Installed { batch: installed, .. } if installed == batch(sub, 1))
+    );
     sub
 }
 
@@ -143,6 +149,57 @@ fn receive_system_does_not_replace_application_adoption_barrier() {
         client.replica(GroupId(0)).unwrap().confirmed().at(),
         Some(at(0))
     );
+}
+
+// 接收与候选准备不生成回执，采用后的事实在背压和同帧移动下先于退役发送。
+#[test]
+fn install_receipt_survives_backpressure_and_precedes_subscription_retirement() {
+    let (mut app, mut server) = app(limits(), 1);
+    let sub = request(&mut app, GroupId(0), 0);
+    app.update();
+    server.try_receive().unwrap();
+    deliver(&mut server, sub, 0);
+    app.update();
+    assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+    let now = Instant::now();
+    let candidate = app
+        .world_mut()
+        .resource_mut::<ClientSession>()
+        .prepare(GroupId(0), now)
+        .unwrap()
+        .unwrap();
+    app.update();
+    assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+    // 先用另一个需求占满发送队列，再产生真实采用事实。
+    let other = request(&mut app, GroupId(1), 1);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ClientSession>()
+        .adopt(GroupId(0), candidate, now)
+        .unwrap();
+    let next = request(&mut app, GroupId(0), 2);
+    for _ in 0..3 {
+        app.update();
+    }
+    assert!(
+        matches!(server.try_receive().unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == other)
+    );
+    app.update();
+    assert_eq!(
+        server.try_receive().unwrap(),
+        ClientControl::Installed {
+            fact: std::num::NonZeroU64::MIN,
+            batch: batch(sub, 1),
+        }
+    );
+    app.update();
+    assert_eq!(server.try_receive().unwrap(), ClientControl::Cancel(sub));
+    app.update();
+    assert!(
+        matches!(server.try_receive().unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == next)
+    );
+    app.update();
+    assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
 }
 
 // 控制背压下合并千次移动且按全局分配顺序发送各组最新需求。
