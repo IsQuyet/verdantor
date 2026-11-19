@@ -106,7 +106,6 @@ where
         for session in &mut self.sessions {
             if let Err(reason) = session.supply(
                 residency,
-                self.config.run,
                 self.config.sessions,
                 self.config.tick.sends_per_connection.get(),
                 now,

@@ -1,15 +1,20 @@
-use std::{collections::HashMap, num::NonZeroUsize, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    num::NonZeroUsize,
+    sync::Arc,
+};
 
 use bevy_ecs::prelude::Resource;
 use content::CompiledContent;
 use space::{ChunkKey, VoxelBox, WorldPos};
 use voxel::{ChunkIndex, Lookup, VoxelSample};
-use world_state::{ChunkSnapshot, SavedWatermark, StateError, WorldRun};
+use world_state::{ChunkSnapshot, CommitPoint, SavedWatermark, StateError, WorldRun};
 use worldgen::Generator;
 
 use crate::{
-    GenerationCompletion, GenerationJob, InterestId, ResidencyError,
+    ChunkUpdate, GenerationCompletion, GenerationJob, InterestId, ResidencyError,
     interest::Interest,
+    publication,
     task::{JobOutput, RunScope},
 };
 
@@ -213,6 +218,57 @@ impl SlotTable {
         Ok((ResidentUsage { chunks, bytes }, required))
     }
 
+    // 调用方持有唯一可变借用，所有可能失败的容量检查先于任何替换。
+    fn replace_batch(
+        &mut self,
+        snapshots: Vec<ChunkSnapshot>,
+        limits: ResidencyLimits,
+    ) -> Result<(), ResidencyError> {
+        let mut bytes = self.resident.bytes;
+        let mut replacements = Vec::with_capacity(snapshots.len());
+        let mut keys = HashSet::with_capacity(snapshots.len());
+        for snapshot in snapshots {
+            let key = snapshot.key();
+            if !keys.insert(key) {
+                return Err(ResidencyError::DuplicateUpdate { key });
+            }
+            let Some(Slot::Resident(previous)) = self.entries.get(&key) else {
+                return Err(ResidencyError::NotResident { key });
+            };
+            bytes =
+                bytes
+                    .checked_sub(previous.payload_bytes)
+                    .ok_or(ResidencyError::PayloadLimit {
+                        key,
+                        required: 0,
+                        remaining: 0,
+                    })?;
+            let payload_bytes = snapshot.data().data().memory_usage().total_bytes();
+            replacements.push(ResidentSlot {
+                snapshot,
+                payload_bytes,
+            });
+        }
+        for replacement in &replacements {
+            let key = replacement.snapshot.key();
+            let remaining = limits.max_resident_bytes.get().saturating_sub(bytes);
+            bytes = bytes
+                .checked_add(replacement.payload_bytes)
+                .filter(|&total| total <= limits.max_resident_bytes.get())
+                .ok_or(ResidencyError::PayloadLimit {
+                    key,
+                    required: replacement.payload_bytes,
+                    remaining,
+                })?;
+        }
+        for replacement in replacements {
+            self.entries
+                .insert(replacement.snapshot.key(), Slot::Resident(replacement));
+        }
+        self.resident.bytes = bytes;
+        Ok(())
+    }
+
     fn evict(&mut self, keys: &[ChunkKey]) -> Result<(), ResidencyError> {
         let Some(&first) = keys.first() else {
             return Ok(());
@@ -260,13 +316,14 @@ impl SlotTable {
 
 /// 基础 Chunk 的兴趣、任务与驻留所有者，由模拟线程独占写入。
 ///
-/// 生成任务不持有本对象，也不能直接安装结果。当前只加载生成基线，
+/// 生成任务不持有本对象，也不能直接安装结果。生成完成安装基线，内容转换另经整批发布。
 /// 卸载按区域最近持久变化与同运行耐久前缀判断，不能凭兴趣消失直接丢弃状态。
 #[derive(Resource)]
 pub struct Residency<G: Generator + 'static> {
     generator: Arc<G>,
     limits: ResidencyLimits,
     owner: Arc<RunScope>,
+    published: CommitPoint,
     next_serial: u64,
     interests: HashMap<InterestId, Interest>,
     desired: HashMap<ChunkKey, (u8, u128)>,
@@ -282,6 +339,7 @@ impl<G: Generator + 'static> Residency<G> {
             generator,
             limits,
             owner: Arc::new(RunScope { run }),
+            published: CommitPoint::baseline(run),
             next_serial: 0,
             interests: HashMap::new(),
             desired: HashMap::new(),
@@ -294,6 +352,56 @@ impl<G: Generator + 'static> Residency<G> {
     #[must_use]
     pub fn run_id(&self) -> WorldRun {
         self.owner.run
+    }
+
+    /// 当前完整发布的世界观察切点，生成任务与驻留迁移不会推进它。
+    #[must_use]
+    pub const fn published_at(&self) -> CommitPoint {
+        self.published
+    }
+
+    /// 将已驻留区域的条件替换作为同一次内容提交发布。
+    ///
+    /// 全部前置状态、来源与最终容量检查通过后，才替换任一区域并推进切点。
+    /// 返回 `None` 表示全部载荷没有逻辑净变化，不分配提交号。
+    /// 此入口不执行玩家操作、不校验跨区域读依赖，也不承担持久化。
+    ///
+    /// # Errors
+    ///
+    /// 重复目标、目标未驻留、前置状态或内容上下文失配、提交号耗尽、容量不足时
+    /// 保留全部原快照、计费与发布切点。
+    pub fn publish(
+        &mut self,
+        updates: Vec<ChunkUpdate>,
+    ) -> Result<Option<CommitPoint>, ResidencyError> {
+        let mut keys = HashSet::with_capacity(updates.len());
+        let mut changes = Vec::with_capacity(updates.len());
+        for update in updates {
+            let key = update.key;
+            if !keys.insert(key) {
+                return Err(ResidencyError::DuplicateUpdate { key });
+            }
+            let Some(Slot::Resident(previous)) = self.slots.entries.get(&key) else {
+                return Err(ResidencyError::NotResident { key });
+            };
+            if update.base.run() != self.run_id() {
+                return Err(StateError::RunMismatch.into());
+            }
+            if let Some(change) = publication::prepare(&previous.snapshot, update)? {
+                changes.push(change);
+            }
+        }
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        let at = self.published.next()?;
+        let snapshots = changes
+            .into_iter()
+            .map(|change| change.finish(at))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.slots.replace_batch(snapshots, self.limits)?;
+        self.published = at;
+        Ok(Some(at))
     }
 
     /// 设置一个兴趣来源的加载与滞回范围，较小的 priority 优先，随后按距离排序。
@@ -799,6 +907,43 @@ mod tests {
             }
         );
         assert_eq!(directory.stats(), expected);
+    }
+
+    // 计数耗尽不影响无净变化提交，也不能让失败发布留下新快照。
+    #[test]
+    fn publication_exhaustion_preserves_state_and_accepts_noops() {
+        let mut directory = shared_directory(1, 1_000_000, false);
+        let bounds = accounting_bounds(0, 0);
+        directory
+            .set_interest(InterestId(1), bounds, bounds, 0)
+            .unwrap();
+        fill_residents(&mut directory);
+        let base = directory.published_at();
+        directory.published = CommitPoint::new(directory.run_id(), CommitSeq::new(u64::MAX));
+        let before = directory.stats();
+        assert_eq!(
+            directory.publish(vec![ChunkUpdate {
+                key: accounting_key(0),
+                base,
+                data: directory.generator.data.clone(),
+            }]),
+            Ok(None)
+        );
+        let data = shared_directory(1, 1_000_000, true).generator.data.clone();
+        assert_eq!(
+            directory.publish(vec![ChunkUpdate {
+                key: accounting_key(0),
+                base,
+                data
+            }]),
+            Err(ResidencyError::State(StateError::CounterExhausted))
+        );
+        assert_eq!(directory.stats(), before);
+        assert_eq!(directory.published_at().seq(), CommitSeq::new(u64::MAX));
+        let Lookup::Known(snapshot) = directory.snapshot(accounting_key(0)) else {
+            panic!("已驻留事实")
+        };
+        assert_eq!(snapshot.changed_at(), base);
     }
 
     fn fill_residents(directory: &mut Residency<SharedGenerator>) {

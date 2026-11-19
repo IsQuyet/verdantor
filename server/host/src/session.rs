@@ -9,7 +9,6 @@ use net::{
 };
 use space::{CHUNK_LEVEL, ChunkKey, VoxelBox};
 use world::{InterestId, Residency, ResidencyError};
-use world_state::{CommitPoint, WorldRun};
 use worldgen::Generator;
 
 use crate::{DisconnectReason, SessionLimits};
@@ -295,7 +294,6 @@ impl Session {
     pub(crate) fn supply<G: Generator + 'static>(
         &mut self,
         residency: &Residency<G>,
-        run: WorldRun,
         limits: SessionLimits,
         mut budget: usize,
         now: Instant,
@@ -337,7 +335,7 @@ impl Session {
                 let manifest = BatchManifest::new(
                     batch,
                     BatchChange::Snapshot {
-                        at: CommitPoint::baseline(run),
+                        at: residency.published_at(),
                     },
                     subscription.keys.clone(),
                 )
@@ -401,7 +399,7 @@ mod tests {
     use net::PayloadSharing;
     use space::SpaceId;
     use voxel::{ChunkData, ChunkIndex, NaturalId, NaturalSample, VoxelSample};
-    use world_state::{ChunkSnapshot, GenerationId, RunEpoch, WorldId};
+    use world_state::{ChunkSnapshot, CommitPoint, GenerationId, RunEpoch, WorldId, WorldRun};
 
     use super::*;
 

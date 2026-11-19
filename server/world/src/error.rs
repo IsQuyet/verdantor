@@ -35,6 +35,21 @@ pub enum ResidencyError {
         /// 内容诊断。
         error: ContentRuleError,
     },
+    /// 发布批次重复声明同一个写目标。
+    DuplicateUpdate {
+        /// 重复的区域。
+        key: ChunkKey,
+    },
+    /// 发布目标当前未驻留，不能将未知区域当作生成基线。
+    NotResident {
+        /// 缺失的区域。
+        key: ChunkKey,
+    },
+    /// 发布目标已经不再是计算最终载荷时读取的状态。
+    PublicationConflict {
+        /// 前置状态失配的区域。
+        key: ChunkKey,
+    },
     /// 已达到驻留 Chunk 数量上限。
     ResidentLimit {
         /// 本次未被安装的 Chunk。
@@ -64,6 +79,11 @@ impl fmt::Display for ResidencyError {
             Self::SourceMismatch { key } => write!(formatter, "Chunk {key:?} 的生成来源不匹配"),
             Self::Generation { key, index, error } => {
                 write!(formatter, "Chunk {key:?} 的格 {index:?} 生成失败：{error}")
+            }
+            Self::DuplicateUpdate { key } => write!(formatter, "发布批次重复包含 {key:?}"),
+            Self::NotResident { key } => write!(formatter, "发布目标 {key:?} 未驻留"),
+            Self::PublicationConflict { key } => {
+                write!(formatter, "发布目标 {key:?} 的前置状态已变化")
             }
             Self::ResidentLimit { key } => write!(formatter, "驻留数量预算不足，未安装 {key:?}"),
             Self::PayloadLimit {

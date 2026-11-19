@@ -7,6 +7,9 @@ mod lifecycle;
 mod runtime;
 mod session;
 
+#[cfg(test)]
+mod tests;
+
 pub use config::{ServerConfig, SessionLimits, TickBudget};
 pub use error::{DisconnectReason, ServerFault, StartError};
 pub use lifecycle::{ServerExit, ServerExitReason, ServerHandle, ServerShutdown, spawn_server};
