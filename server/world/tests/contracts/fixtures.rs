@@ -5,7 +5,56 @@ use space::{ChunkKey, RegionId, SpaceId, VoxelBox, WorldPos};
 use voxel::{ChunkData, ChunkIndex, Lookup, NaturalId, NaturalSample, VoxelSample};
 use world::{InstallOutcome, Residency, ResidencyLimits};
 use world_state::{GenerationId, RunEpoch, WorldId, WorldRun};
-use worldgen::{DensityBounds, Generator};
+use worldgen::{
+    DensityBounds, Generator, Scratch, TerrainBindings, TerrainGenerator, TerrainParameters,
+};
+
+pub fn run() -> WorldRun {
+    WorldRun {
+        world: WorldId::new(uuid::Uuid::from_u128(1)),
+        epoch: RunEpoch::FIRST,
+    }
+}
+
+pub fn content() -> Arc<CompiledContent> {
+    let source = PackSource::parse(
+        include_str!("../../../../content/verdantor.base/manifest.json"),
+        include_str!("../../../../content/verdantor.base/definitions.json"),
+    )
+    .unwrap();
+    Arc::new(compile(&[source]).unwrap())
+}
+
+pub fn generator() -> Arc<TerrainGenerator> {
+    Arc::new(
+        TerrainGenerator::new(
+            content(),
+            TerrainParameters::default(),
+            &TerrainBindings::default(),
+        )
+        .unwrap(),
+    )
+}
+
+pub fn limits(work: usize, flight: usize, chunks: usize, bytes: usize) -> ResidencyLimits {
+    ResidencyLimits {
+        max_interest_work: NonZeroUsize::new(work).unwrap(),
+        max_in_flight: NonZeroUsize::new(flight).unwrap(),
+        max_resident_chunks: NonZeroUsize::new(chunks).unwrap(),
+        max_resident_bytes: NonZeroUsize::new(bytes).unwrap(),
+    }
+}
+
+pub fn drain(residency: &mut Residency<TerrainGenerator>) {
+    for job in residency.load_requests(usize::MAX).unwrap() {
+        assert_eq!(
+            residency
+                .complete(job.run(&mut Scratch::default()))
+                .unwrap(),
+            InstallOutcome::Installed
+        );
+    }
+}
 
 pub struct SharedGenerator {
     data: ContentChunk,
@@ -40,17 +89,9 @@ impl Generator for SharedGenerator {
 }
 
 pub fn shared_directory(chunks: usize, bytes: usize, mixed: bool) -> Residency<SharedGenerator> {
-    let source = PackSource::parse(
-        include_str!("../../../../content/verdantor.base/manifest.json"),
-        include_str!("../../../../content/verdantor.base/definitions.json"),
-    )
-    .unwrap();
-    let data = data(Arc::new(compile(&[source]).unwrap()), mixed);
+    let data = data(content(), mixed);
     Residency::new(
-        WorldRun {
-            world: WorldId::new(uuid::Uuid::from_u128(1)),
-            epoch: RunEpoch::FIRST,
-        },
+        run(),
         Arc::new(SharedGenerator { data }),
         ResidencyLimits {
             max_interest_work: NonZeroUsize::new(16).unwrap(),

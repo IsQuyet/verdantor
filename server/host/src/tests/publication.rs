@@ -84,11 +84,10 @@ pub(super) fn publication_fixture_for_chunks(
         batch().subscription().session(),
         server,
     ));
-    let bounds = VoxelBox::new(
-        space::WorldPos::new(SpaceId(1), [0, 1024, 0]),
-        space::WorldPos::new(SpaceId(1), [32 * chunks - 1, 1055, 31]),
-    )
-    .unwrap();
+    let first = ChunkKey::new(SpaceId(1), [0, 32, 0]).unwrap();
+    let last = ChunkKey::new(SpaceId(1), [chunks - 1, 32, 0]).unwrap();
+    let bounds =
+        VoxelBox::new(first.origin(), space::RegionId::from(last).max_inclusive()).unwrap();
     client
         .try_send(ClientControl::Subscribe {
             subscription: batch().subscription(),

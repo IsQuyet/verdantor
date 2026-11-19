@@ -1,76 +1,29 @@
 //! 仅通过公共接口验证兴趣、物理任务容量、失效结果与驻留预算。
 
-use std::{num::NonZeroUsize, sync::Arc};
+use std::sync::Arc;
 
 use bevy_ecs::world::World as EcsWorld;
-use content::{CompiledContent, ContentChunk, ContentRuleError, PackSource, compile};
+use content::{CompiledContent, ContentChunk, ContentRuleError, compile};
 use proptest::prelude::*;
 use space::{ChunkKey, RegionId, SpaceId, VoxelBox, WorldPos};
 use voxel::{ChunkData, ChunkIndex, Lookup, VoxelSample};
 use world::{
     GenerationCompletion, GenerationJob, InstallOutcome, InterestId, Residency, ResidencyError,
-    ResidencyLimits,
 };
-use world_state::{GenerationId, RunEpoch, SavedWatermark, StateError, WorldId, WorldRun};
-use worldgen::{
-    DensityBounds, Generator, Scratch, TerrainBindings, TerrainGenerator, TerrainParameters,
+use world_state::{GenerationId, SavedWatermark, StateError, WorldRun};
+use worldgen::{DensityBounds, Generator, Scratch, TerrainGenerator};
+
+use super::fixtures::{
+    accounting_bounds as bounds, accounting_key as key, drain, generator, limits, run,
 };
 
-fn run() -> WorldRun {
-    WorldRun {
-        world: WorldId::new(uuid::Uuid::from_u128(1)),
-        epoch: RunEpoch::FIRST,
-    }
-}
 fn saved() -> SavedWatermark {
     SavedWatermark::baseline(run())
 }
 
-fn content() -> Arc<CompiledContent> {
-    let source = PackSource::parse(
-        include_str!("../../../content/verdantor.base/manifest.json"),
-        include_str!("../../../content/verdantor.base/definitions.json"),
-    )
-    .unwrap();
-    Arc::new(compile(&[source]).unwrap())
-}
-fn generator() -> Arc<TerrainGenerator> {
-    Arc::new(
-        TerrainGenerator::new(
-            content(),
-            TerrainParameters::default(),
-            &TerrainBindings::default(),
-        )
-        .unwrap(),
-    )
-}
-fn limits(work: usize, flight: usize, chunks: usize, bytes: usize) -> ResidencyLimits {
-    ResidencyLimits {
-        max_interest_work: NonZeroUsize::new(work).unwrap(),
-        max_in_flight: NonZeroUsize::new(flight).unwrap(),
-        max_resident_chunks: NonZeroUsize::new(chunks).unwrap(),
-        max_resident_bytes: NonZeroUsize::new(bytes).unwrap(),
-    }
-}
-fn key(x: i64) -> ChunkKey {
-    ChunkKey::new(SpaceId(1), [x, 32, 0]).unwrap()
-}
-fn bounds(min: i64, max: i64) -> VoxelBox {
-    VoxelBox::new(key(min).origin(), RegionId::from(key(max)).max_inclusive()).unwrap()
-}
-fn drain(residency: &mut Residency<TerrainGenerator>) {
-    for job in residency.load_requests(usize::MAX).unwrap() {
-        assert_eq!(
-            residency
-                .complete(job.run(&mut Scratch::default()))
-                .unwrap(),
-            InstallOutcome::Installed
-        );
-    }
-}
-
+// 真实 ECS Resource 合并兴趣，并按优先级和距离派发。
 #[test]
-fn 真实_ecs_resource_合并兴趣并按优先级距离派发() {
+fn ecs_resource_merges_interests_and_dispatches_by_priority_and_distance() {
     let generator = generator();
     let mut ecs = EcsWorld::new();
     ecs.insert_resource(Residency::new(
@@ -115,8 +68,9 @@ fn 真实_ecs_resource_合并兴趣并按优先级距离派发() {
     ));
 }
 
+// 无效兴趣与超预算请求不改变原有需求。
 #[test]
-fn 无效兴趣与超预算请求不改变原有需求() {
+fn invalid_and_over_budget_interests_preserve_existing_demand() {
     let mut residency = Residency::new(run(), generator(), limits(4, 2, 4, 4096));
     residency
         .set_interest(InterestId(1), bounds(0, 0), bounds(0, 0), 0)
@@ -148,8 +102,9 @@ fn 无效兴趣与超预算请求不改变原有需求() {
     assert_eq!(residency.stats().desired, 4);
 }
 
+// 取消需求不提前释放尚未完成的物理任务容量。
 #[test]
-fn 取消需求不提前释放尚未完成的物理任务容量() {
+fn cancelling_demand_preserves_capacity_until_physical_jobs_complete() {
     let mut residency = Residency::new(run(), generator(), limits(8, 1, 4, 4096));
     residency
         .set_interest(InterestId(1), bounds(0, 0), bounds(0, 0), 0)
@@ -177,8 +132,9 @@ fn 取消需求不提前释放尚未完成的物理任务容量() {
     assert!(matches!(residency.snapshot(key(0)), Lookup::NotResident));
 }
 
+// 重新订阅同一区域与重复完成都不能覆盖新结果或归还其他任务容量。
 #[test]
-fn 重新订阅同一区域与重复完成都不能覆盖新结果或归还其他任务容量() {
+fn resubscription_and_duplicate_completions_preserve_current_results_and_capacity() {
     let mut residency = Residency::new(run(), generator(), limits(8, 2, 4, 4096));
     residency
         .set_interest(InterestId(1), bounds(0, 0), bounds(0, 0), 0)
@@ -209,8 +165,9 @@ fn 重新订阅同一区域与重复完成都不能覆盖新结果或归还其�
     assert_eq!(residency.stats().resident, 1);
 }
 
+// 旧驻留实例即使编号区域与内容相同也不能安装到新实例。
 #[test]
-fn 旧驻留实例即使编号区域与内容相同也不能安装到新实例() {
+fn old_owner_completions_cannot_install_into_a_new_residency() {
     let generator = generator();
     let completion = {
         let mut old = Residency::new(run(), Arc::clone(&generator), limits(8, 1, 4, 4096));
@@ -235,8 +192,9 @@ fn 旧驻留实例即使编号区域与内容相同也不能安装到新实例()
     );
 }
 
+// 卸载需要离开滞回范围及同运行耐久前缀且旧快照继续可读。
 #[test]
-fn 卸载需要离开滞回范围及同运行耐久前缀且旧快照继续可读() {
+fn eviction_requires_retention_exit_and_matching_run_and_preserves_held_snapshots() {
     let mut residency = Residency::new(run(), generator(), limits(16, 4, 8, 4096));
     residency
         .set_interest(InterestId(1), bounds(0, 2), bounds(0, 3), 0)
@@ -274,8 +232,9 @@ fn 卸载需要离开滞回范围及同运行耐久前缀且旧快照继续可�
     assert_eq!(residency.stats().resident, 0);
 }
 
+// 内存接纳失败不发布半份数据也不会无限重试。
 #[test]
-fn 内存接纳失败不发布半份数据也不会无限重试() {
+fn capacity_rejection_preserves_complete_snapshots_and_supports_explicit_retry() {
     let charge = ChunkData::uniform(VoxelSample::AIR)
         .memory_usage()
         .total_bytes();
@@ -312,8 +271,9 @@ fn 内存接纳失败不发布半份数据也不会无限重试() {
     assert!(matches!(residency.snapshot(key(1)), Lookup::Known(_)));
 }
 
+// 任务队列未接纳时显式取消归还容量并保留加载需求。
 #[test]
-fn 任务队列未接纳时显式取消归还容量并保留加载需求() {
+fn cancelled_undispatched_jobs_return_capacity_and_preserve_demand() {
     let mut residency = Residency::new(run(), generator(), limits(8, 1, 4, 4096));
     residency
         .set_interest(InterestId(1), bounds(0, 0), bounds(0, 0), 0)
@@ -342,6 +302,7 @@ struct InvalidGenerator {
     base: Arc<TerrainGenerator>,
     other: Option<Arc<CompiledContent>>,
 }
+
 impl Generator for InvalidGenerator {
     type Scratch = Scratch;
     fn content(&self) -> &Arc<CompiledContent> {
@@ -372,8 +333,9 @@ impl Generator for InvalidGenerator {
     }
 }
 
+// 生成错误与其他内容来源均明确失败且不伪装成空气。
 #[test]
-fn 生成错误与其他内容来源均明确失败且不伪装成空气() {
+fn generation_and_content_failures_remain_explicit_and_retryable() {
     let other = Arc::new(compile(&[]).unwrap());
     for alternate in [None, Some(other)] {
         let source_mismatch = alternate.is_some();
@@ -409,57 +371,89 @@ fn 生成错误与其他内容来源均明确失败且不伪装成空气() {
 }
 
 proptest! {
+    // 随机兴趣切换与乱序完成始终有界，结束后释放所有快照。
     #[test]
-    fn 随机兴趣切换与乱序完成始终有界且最终释放快照(
+    fn random_interest_changes_and_completions_remain_bounded_and_release_snapshots(
         operations in prop::collection::vec((0_u8..7, -8_i64..=8, any::<usize>()), 0..300),
     ) {
-        let generator = generator();
-        let charge = ChunkData::uniform(VoxelSample::AIR).memory_usage().total_bytes();
-        let mut residency = Residency::new(run(),Arc::clone(&generator), limits(8, 2, 4, charge * 4));
-        let mut jobs: Vec<GenerationJob<TerrainGenerator>> = Vec::new();
-        let mut previous: Option<GenerationCompletion> = None;
-        for (operation, x, selector) in operations {
-            match operation {
-                0 => residency.set_interest(InterestId(0), bounds(x, x), bounds(x - 1, x + 1), 0).unwrap(),
-                1 => jobs.extend(residency.load_requests(2).unwrap()),
-                2 | 3 if !jobs.is_empty() => {
-                    let index = selector % jobs.len();
-                    let job = jobs.swap_remove(index);
-                    let completion = if operation == 2 { job.run(&mut Scratch::default()) } else { job.cancel() };
-                    previous = Some(completion.clone());
-                    residency.complete(completion).unwrap();
-                }
-                4 => { residency.remove_interest(InterestId(0)); }
-                5 => { residency.evict_saved(1, saved()).unwrap(); }
-                6 => if let Some(previous) = &previous {
-                    let before = residency.stats();
-                    prop_assert_eq!(residency.complete(previous.clone()).unwrap(), InstallOutcome::Stale);
-                    prop_assert_eq!(residency.stats(), before);
-                },
-                _ => {}
-            }
-            let stats = residency.stats();
-            prop_assert_eq!(stats.in_flight, jobs.len());
-            prop_assert!(stats.in_flight <= 2 && stats.resident <= 4);
-            prop_assert!(stats.resident_bytes <= charge * 4 && stats.desired <= 1);
-            let mut observed = 0;
-            for x in -8..=8 {
-                if let Lookup::Known(snapshot) = residency.snapshot(key(x)) {
-                    prop_assert_eq!(snapshot.data().data().uniform_value(), Some(VoxelSample::AIR));
-                    observed += 1;
-                }
-            }
-            prop_assert_eq!(stats.resident, observed);
-        }
-        for job in jobs { residency.complete(job.run(&mut Scratch::default())).unwrap(); }
-        residency.remove_interest(InterestId(0));
-        residency.evict_saved(usize::MAX, saved()).unwrap();
-        drop(previous);
-        prop_assert_eq!(residency.stats().in_flight, 0);
-        prop_assert_eq!(residency.stats().resident, 0);
-        prop_assert_eq!(Arc::strong_count(generator.content()), 1);
-        prop_assert_eq!(Arc::strong_count(&generator), 2);
-        drop(residency);
-        prop_assert_eq!(Arc::strong_count(&generator), 1);
+        check_random_trajectory(operations)?;
     }
+}
+
+fn check_random_trajectory(
+    operations: Vec<(u8, i64, usize)>,
+) -> proptest::test_runner::TestCaseResult {
+    let generator = generator();
+    let charge = ChunkData::uniform(VoxelSample::AIR)
+        .memory_usage()
+        .total_bytes();
+    let mut residency = Residency::new(run(), Arc::clone(&generator), limits(8, 2, 4, charge * 4));
+    let mut jobs: Vec<GenerationJob<TerrainGenerator>> = Vec::new();
+    let mut previous: Option<GenerationCompletion> = None;
+    for (operation, x, selector) in operations {
+        match operation {
+            0 => residency
+                .set_interest(InterestId(0), bounds(x, x), bounds(x - 1, x + 1), 0)
+                .unwrap(),
+            1 => jobs.extend(residency.load_requests(2).unwrap()),
+            2 | 3 if !jobs.is_empty() => {
+                let index = selector % jobs.len();
+                let job = jobs.swap_remove(index);
+                let completion = if operation == 2 {
+                    job.run(&mut Scratch::default())
+                } else {
+                    job.cancel()
+                };
+                previous = Some(completion.clone());
+                residency.complete(completion).unwrap();
+            }
+            4 => {
+                residency.remove_interest(InterestId(0));
+            }
+            5 => {
+                residency.evict_saved(1, saved()).unwrap();
+            }
+            6 => {
+                if let Some(previous) = &previous {
+                    let before = residency.stats();
+                    prop_assert_eq!(
+                        residency.complete(previous.clone()).unwrap(),
+                        InstallOutcome::Stale
+                    );
+                    prop_assert_eq!(residency.stats(), before);
+                }
+            }
+            _ => {}
+        }
+        let stats = residency.stats();
+        prop_assert_eq!(stats.in_flight, jobs.len());
+        prop_assert!(stats.in_flight <= 2 && stats.resident <= 4);
+        prop_assert!(stats.resident_bytes <= charge * 4 && stats.desired <= 1);
+        let mut observed = 0;
+        for x in -8..=8 {
+            if let Lookup::Known(snapshot) = residency.snapshot(key(x)) {
+                prop_assert_eq!(
+                    snapshot.data().data().uniform_value(),
+                    Some(VoxelSample::AIR)
+                );
+                observed += 1;
+            }
+        }
+        prop_assert_eq!(stats.resident, observed);
+    }
+    for job in jobs {
+        residency
+            .complete(job.run(&mut Scratch::default()))
+            .unwrap();
+    }
+    residency.remove_interest(InterestId(0));
+    residency.evict_saved(usize::MAX, saved()).unwrap();
+    drop(previous);
+    prop_assert_eq!(residency.stats().in_flight, 0);
+    prop_assert_eq!(residency.stats().resident, 0);
+    prop_assert_eq!(Arc::strong_count(generator.content()), 1);
+    prop_assert_eq!(Arc::strong_count(&generator), 2);
+    drop(residency);
+    prop_assert_eq!(Arc::strong_count(&generator), 1);
+    Ok(())
 }
