@@ -100,6 +100,62 @@ fn publication_tracks_net_changes_and_restoration_atomically() {
     assert_resident_accounting(&directory);
 }
 
+// 没有恢复加载器时，足够保存水位也不能使非基线内容或恢复后的历史被重新生成覆盖。
+#[test]
+fn saved_publications_remain_recoverable_after_leaving_and_reentering_interest() {
+    for restore in [false, true] {
+        let mut directory = shared_directory(1, 1_000_000, false);
+        let bounds = accounting_bounds(0, 0);
+        directory
+            .set_interest(InterestId(1), bounds, bounds, 0)
+            .unwrap();
+        fill_residents(&mut directory);
+        let data = payload(&directory, true);
+        let first = directory
+            .publish(vec![ChunkUpdate {
+                key: accounting_key(0),
+                base: directory.published_at(),
+                data,
+            }])
+            .unwrap()
+            .unwrap();
+        if restore {
+            let data = payload(&directory, false);
+            directory
+                .publish(vec![ChunkUpdate {
+                    key: accounting_key(0),
+                    base: first,
+                    data,
+                }])
+                .unwrap()
+                .unwrap();
+        }
+        let Lookup::Known(expected) = directory.snapshot(accounting_key(0)) else {
+            panic!("已发布事实")
+        };
+        directory.remove_interest(InterestId(1));
+        let saved = world_state::SavedWatermark::from_confirmed(directory.published_at());
+        assert!(directory.evict_saved(1, saved).unwrap().is_empty());
+        directory
+            .set_interest(InterestId(2), bounds, bounds, 0)
+            .unwrap();
+        fill_residents(&mut directory);
+        let Lookup::Known(actual) = directory.snapshot(accounting_key(0)) else {
+            panic!("可恢复事实")
+        };
+        assert_eq!(actual.changed_at(), expected.changed_at());
+        assert_eq!(actual.brick_changes(), expected.brick_changes());
+        assert_eq!(
+            actual
+                .data()
+                .data()
+                .differing_bricks(expected.data().data()),
+            [0; 3]
+        );
+        assert_resident_accounting(&directory);
+    }
+}
+
 // 后续目标前置状态失配或容量不足，不能改变先前目标、计费和世界切点。
 #[test]
 fn failed_publication_preserves_all_authoritative_facts() {

@@ -580,7 +580,10 @@ impl<G: Generator + 'static> Residency<G> {
         }
     }
 
-    /// 按预算卸载已离开所有滞回范围且持久变化已保存的 Chunk。
+    /// 按预算卸载已离开所有滞回范围、耐久且可由当前加载器恢复的 Chunk。
+    ///
+    /// 当前加载器只能重建生成基线。非零变化历史即使已经保存或载荷恢复原值，
+    /// 仍保留权威快照，直到恢复加载路径能够恢复内容与历史，不能仅凭水位卸载。
     ///
     /// # Errors
     ///
@@ -601,10 +604,11 @@ impl<G: Generator + 'static> Residency<G> {
                 let Slot::Resident(data) = slot else {
                     return None;
                 };
-                (!self
-                    .interests
-                    .values()
-                    .any(|interest| interest.retention.contains(key)))
+                (data.snapshot.changed_at().seq() == world_state::CommitSeq::BASELINE
+                    && !self
+                        .interests
+                        .values()
+                        .any(|interest| interest.retention.contains(key)))
                 .then_some((key, data.snapshot.changed_at()))
             })
             .collect();
@@ -716,8 +720,9 @@ mod tests {
             .unwrap();
     }
 
+    // 列来源归零与水位推进均不代表当前加载器能恢复非零变化历史。
     #[test]
-    fn 归零的列标记不能使尚未保存的最近持久变化被卸载() {
+    fn restored_columns_and_saved_watermarks_do_not_make_history_regenerable() {
         let mut directory = directory();
         request_two(&mut directory);
         for job in directory.load_requests(2).unwrap() {
@@ -746,11 +751,11 @@ mod tests {
         let evicted = directory.evict_saved(2, saved).unwrap();
         assert_eq!(evicted, [ChunkKey::new(SpaceId(1), [1, 32, 0]).unwrap()]);
         assert!(matches!(directory.snapshot(key), Lookup::Known(_)));
-        assert_eq!(
+        assert!(
             directory
                 .evict_saved(2, saved.advance(changed).unwrap())
-                .unwrap(),
-            [key]
+                .unwrap()
+                .is_empty()
         );
     }
 
@@ -1106,16 +1111,13 @@ mod tests {
             directory
                 .evict_saved(1, saved.advance(changed).unwrap())
                 .unwrap(),
-            [accounting_key(0)]
-        );
-        assert_resident_accounting(&directory);
-        assert!(directory.evict_saved(0, saved).unwrap().is_empty());
-        assert_eq!(
-            directory.evict_saved(4, saved).unwrap(),
             [accounting_key(2)]
         );
         assert_resident_accounting(&directory);
-        assert_eq!(directory.stats().resident_bytes, 0);
+        assert!(directory.evict_saved(0, saved).unwrap().is_empty());
+        assert!(directory.evict_saved(4, saved).unwrap().is_empty());
+        assert_resident_accounting(&directory);
+        assert_eq!(directory.stats().resident, 1);
         assert!(held.data().data().memory_usage().total_bytes() > 0);
     }
 
