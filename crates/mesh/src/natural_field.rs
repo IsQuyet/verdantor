@@ -1,4 +1,5 @@
 use voxel::{MemoryUsage, NaturalSample};
+use world_state::SourceManifest;
 
 use crate::{ChunkNeighborhood, MeshError, neighborhood::NATURAL_SAMPLE_EDGE};
 
@@ -9,8 +10,12 @@ pub(crate) struct NaturalField {
 }
 
 impl NaturalField {
-    pub(crate) fn prepare(&mut self, neighborhood: &ChunkNeighborhood) -> Result<bool, MeshError> {
-        neighborhood.decode_natural(&mut self.samples)
+    pub(crate) fn prepare(
+        &mut self,
+        neighborhood: &ChunkNeighborhood,
+        sources: &mut SourceManifest,
+    ) -> Result<bool, MeshError> {
+        neighborhood.decode_natural(&mut self.samples, sources)
     }
 
     pub(crate) fn sample(&self, index: [usize; 3]) -> NaturalSample {

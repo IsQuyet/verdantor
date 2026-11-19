@@ -1,6 +1,6 @@
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Weak},
     time::Instant,
 };
@@ -12,7 +12,17 @@ use space::ChunkKey;
 use voxel::{BrickPosition, ChunkIndex, ColumnKind};
 use world_state::{ChunkSnapshot, CommitPoint, WorldRun};
 
-use crate::{ConfirmedView, PreparedBatch, ReplicaError, ReplicaLimits};
+use crate::{ConfirmedView, PreparedBatch, ReplicaError, ReplicaLimits, view::HeldChunk};
+
+/// 范围退出后的本地载荷策略，不改变服务端维护合同。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExitPolicy {
+    /// 退出时实际丢弃载荷，并随采用事实报告。
+    #[default]
+    Discard,
+    /// 保留为不再维护的缓存，不能作为当前维护视图读取。
+    Cache,
+}
 
 /// 当前订阅的同步状态，与旧确认视图是否仍可读分别表达。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +152,7 @@ pub struct Replica {
     pending: BTreeMap<u64, Pending>,
     confirmed: Arc<ConfirmedView>,
     prepared: Weak<()>,
+    exit_policy: ExitPolicy,
 }
 
 impl Replica {
@@ -165,8 +176,10 @@ impl Replica {
                 subscription,
                 at: None,
                 chunks: HashMap::new(),
+                maintained: HashSet::new(),
             }),
             prepared: Weak::new(),
+            exit_policy: ExitPolicy::default(),
         }
     }
 
@@ -192,6 +205,25 @@ impl Replica {
     #[must_use]
     pub const fn confirmed(&self) -> &Arc<ConfirmedView> {
         &self.confirmed
+    }
+
+    /// 设置后续范围退出时的载荷策略，不追溯改变已准备候选。
+    pub fn set_exit_policy(&mut self, policy: ExitPolicy) {
+        self.exit_policy = policy;
+    }
+
+    pub(crate) fn discard(&mut self, keys: &[ChunkKey]) {
+        let mut chunks = self.confirmed.chunks.clone();
+        for key in keys {
+            chunks.remove(key);
+        }
+        self.confirmed = Arc::new(ConfirmedView {
+            subscription: self.confirmed.subscription,
+            at: self.confirmed.at,
+            chunks,
+            maintained: self.confirmed.maintained.clone(),
+        });
+        self.prepared = Weak::new();
     }
 
     /// 同一连接内重新订阅，整体作废旧装配，保留旧确认视图直到新组准备完成。
@@ -465,33 +497,46 @@ impl Replica {
                 self.confirmed.chunks.clone()
             }
         };
-        // 当前客户端在采用屏障选择丢弃退出条目，协议通知本身不强制其他客户端采用此策略。
+        let mut maintained = match manifest.change() {
+            BatchChange::Snapshot { .. } => HashSet::new(),
+            _ => self.confirmed.maintained.clone(),
+        };
+        let mut discarded = Vec::new();
         for key in manifest.unmaintained() {
-            if chunks.remove(key).is_none() {
+            if !maintained.remove(key) {
                 return Err(ReplicaError::BaseMismatch);
+            }
+            if self.exit_policy == ExitPolicy::Discard && chunks.remove(key).is_some() {
+                discarded.push(*key);
             }
         }
         for (&key, snapshot) in &pending.chunks {
             if let Some(previous) = self.confirmed.chunks.get(&key) {
-                // Delta 使用连续维护的旧切点，重订阅 Snapshot 只使用冻结旧视图的观察证据。
-                // 不将新批次的目标切点赋给此前保留的条目。
-                let observed = match manifest.change() {
-                    BatchChange::Delta { base, .. } | BatchChange::Range { base, .. } => base,
-                    BatchChange::Snapshot { .. } => {
-                        self.confirmed.at.ok_or(ReplicaError::BaseMismatch)?
-                    }
-                };
-                validate_replacement(previous, snapshot, observed)?;
+                // 缓存与维护项都使用自身真正观察过的切点，不借用当前组切点追改历史。
+                validate_replacement(&previous.snapshot, snapshot, previous.observed)?;
             }
-            chunks.insert(key, snapshot.clone());
+            maintained.insert(key);
+            chunks.insert(
+                key,
+                HeldChunk {
+                    snapshot: snapshot.clone(),
+                    observed: manifest.change().target(),
+                },
+            );
+        }
+        for key in &maintained {
+            if let Some(held) = chunks.get_mut(key) {
+                held.observed = manifest.change().target();
+            }
         }
         let bytes = chunks
             .values()
             .try_fold(0_usize, |used, snapshot| {
-                used.checked_add(snapshot.payload_bytes())
+                used.checked_add(snapshot.snapshot.payload_bytes())
             })
             .ok_or(ReplicaError::Capacity)?;
         if chunks.len() > self.limits.confirmed_chunks.get()
+            || maintained.len() > self.limits.confirmed_chunks.get()
             || bytes > self.limits.confirmed_bytes.get()
         {
             return Err(ReplicaError::Capacity);
@@ -503,8 +548,10 @@ impl Replica {
                 subscription: self.subscription,
                 at: Some(manifest.change().target()),
                 chunks,
+                maintained,
             }),
             batch: manifest.id(),
+            discarded: discarded.into_boxed_slice(),
         }))
     }
 

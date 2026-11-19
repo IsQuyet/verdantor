@@ -1,3 +1,5 @@
+use world_state::SourceReadSession;
+
 use crate::{
     BlockNeighborhood, ChunkNeighborhood, LocalBounds, MeshError, NaturalMesh, NaturalVertex,
     geometry::MeshBuilder,
@@ -13,7 +15,7 @@ use super::{
 ///
 /// 不改密度、不扩张 Template，也不制造硬表面或封口。共面正面积重叠由硬几何获胜，
 /// 交线保留为剩余自然三角面的边界。结果仍是同一种 `NaturalMesh`，显示与碰撞可共用。
-/// 无正面积裁剪时复用原几何 Arc，但即使没有硬实体也合并 Block 列来源。
+/// 无正面积裁剪时复用原几何 Arc，已查询为空气的候选 Brick 仍是依赖。
 ///
 /// `max_output_bytes` 共同限制结果可达 Rust 载荷和 `scratch` 保留的动态工作缓冲，
 /// 不计已冻结输入、共享内容表、分配器元数据和固定大小的半空间裁剪栈缓冲。
@@ -54,29 +56,47 @@ fn contact_attempt(
         }
     }
     let mut sources = mesh.sources().clone();
+    natural.validate_sources(&sources)?;
     sources
-        .merge(natural.natural_sources())
-        .and_then(|()| sources.merge(blocks.sources()))
+        .merge(&blocks.new_sources())
         .map_err(|error| MeshError::Source { key, error })?;
-    let budget = Budget {
-        fixed: NaturalMesh::fixed_bytes(&sources),
+    let input_count = if mesh.geometry().indices().is_empty() {
+        0
+    } else {
+        blocks.snapshot_count()
+    };
+    let planned = SourceReadSession::reserved_memory_usage(input_count).total_bytes();
+    let mut budget = Budget {
+        fixed: NaturalMesh::fixed_bytes(&sources).saturating_add(planned),
+        reads: planned,
         limit: max_output_bytes,
     };
     scratch.reset(max_output_bytes.saturating_sub(budget.fixed));
     budget.check(scratch, &MeshBuilder::default(), 0)?;
+    let mut reads = sources.read_session();
+    reads.reserve_inputs(input_count);
+    budget.reads = reads.memory_usage().total_bytes();
+    budget.fixed = NaturalMesh::fixed_bytes(reads.manifest()).saturating_add(budget.reads);
+    budget.check(scratch, &MeshBuilder::default(), 0)?;
 
-    // 先证实存在正面积裁剪。只接触盒边或包围盒相交但实际三角形不相交时仍共享原几何。
+    // 先完整读取候选形状并形成固定来源预算，再判断是否需要改变几何。
     let mut changes = false;
     for indices in mesh.geometry().indices().chunks_exact(3) {
         let triangle = original_triangle(mesh, indices)?;
-        collect_boxes(blocks, triangle, scratch, budget, &MeshBuilder::default())?;
+        collect_boxes(
+            blocks,
+            triangle,
+            scratch,
+            &mut budget,
+            &MeshBuilder::default(),
+            &mut reads,
+        )?;
         if scratch
             .boxes
             .iter()
             .any(|solid| solid.intersection(triangle).has_area())
         {
             changes = true;
-            break;
         }
     }
     if !changes {
@@ -85,7 +105,8 @@ fn contact_attempt(
             result
                 .memory_usage()
                 .total_bytes()
-                .saturating_add(scratch.memory_usage().total_bytes()),
+                .saturating_add(scratch.memory_usage().total_bytes())
+                .saturating_add(budget.reads),
             max_output_bytes,
         )?;
         return Ok(result);
@@ -103,7 +124,7 @@ fn contact_attempt(
 
     for indices in mesh.geometry().indices().chunks_exact(3) {
         let triangle = original_triangle(mesh, indices)?;
-        collect_boxes(blocks, triangle, scratch, budget, &output)?;
+        collect_boxes(blocks, triangle, scratch, &mut budget, &output, &mut reads)?;
         scratch.fragments.clear();
         scratch.next.clear();
         let used = budget.used(scratch, &output);
@@ -133,6 +154,7 @@ fn contact_attempt(
 #[derive(Clone, Copy)]
 struct Budget {
     fixed: usize,
+    reads: usize,
     limit: usize,
 }
 
@@ -177,12 +199,13 @@ fn original_triangle(mesh: &NaturalMesh, indices: &[u32]) -> Result<Triangle, Me
     clippy::cast_possible_truncation,
     reason = "原始自然三角形范围在固定的 [-0.5, 32.5] 局部边带内，floor/ceil 为有界整数"
 )]
-fn collect_boxes(
-    blocks: &BlockNeighborhood,
+fn collect_boxes<'input>(
+    blocks: &'input BlockNeighborhood,
     triangle: Triangle,
     scratch: &mut ContactScratch,
-    budget: Budget,
+    budget: &mut Budget,
     output: &MeshBuilder,
+    sources: &mut SourceReadSession<'_, 'input>,
 ) -> Result<(), MeshError> {
     scratch.boxes.clear();
     let Some(bounds) = LocalBounds::from_positions(triangle.map(|point| point.position)) else {
@@ -195,7 +218,15 @@ fn collect_boxes(
         for y in lower[1]..=upper[1] {
             for x in lower[0]..=upper[0] {
                 let index = [x, y, z];
-                let Some(boxes) = blocks.shape_boxes(index)? else {
+                let recorded = sources.recorded_bricks();
+                let boxes = blocks.shape_boxes_with(index, sources)?;
+                // 只在首次读取冻结 Brick 后更新来源计费，重复格查询不遍历载荷。
+                if sources.recorded_bricks() != recorded {
+                    budget.fixed =
+                        NaturalMesh::fixed_bytes(sources.manifest()).saturating_add(budget.reads);
+                    budget.check(scratch, output, 0)?;
+                }
+                let Some(boxes) = boxes else {
                     continue;
                 };
                 for shape in boxes {
@@ -205,7 +236,7 @@ fn collect_boxes(
                     };
                     if solid.overlaps(bounds) {
                         if (0..3).any(|axis| solid.min[axis] >= solid.max[axis])
-                            && let Some(block) = blocks.block(index)?
+                            && let Some(block) = blocks.block_with(index, sources)?
                         {
                             return Err(MeshError::InvalidBlockGeometry { block });
                         }

@@ -151,6 +151,47 @@ fn range_membership_heap_is_charged_at_exact_queue_boundary() {
     }
 }
 
+// 安装和丢弃事实的区域列表都进入真实控制队列计费，出队后归还全部容量。
+#[test]
+fn held_fact_lists_count_toward_control_queue_budget() {
+    let keys = vec![super::fixtures::key(0), super::fixtures::key(1)].into_boxed_slice();
+    let controls = [
+        ClientControl::Installed {
+            fact: std::num::NonZeroU64::MIN,
+            batch: batch(1),
+            discarded: keys.clone(),
+        },
+        ClientControl::Discarded {
+            fact: std::num::NonZeroU64::MIN,
+            subscription: subscription(),
+            keys,
+        },
+    ];
+    let exact = size_of::<ClientControl>() + 2 * size_of::<space::ChunkKey>();
+    for control in controls {
+        for capacity in [exact - 1, exact] {
+            let (mut client, mut server) = local_connection(limits(2, capacity));
+            let sent = client.try_send(control.clone());
+            if capacity == exact {
+                sent.unwrap();
+                assert!(matches!(
+                    client.try_send(control.clone()),
+                    Err(SendRejected::Full(_))
+                ));
+                assert_eq!(server.try_receive().unwrap(), control);
+                client.try_send(control.clone()).unwrap();
+                assert_eq!(server.try_receive().unwrap(), control);
+            } else {
+                assert!(matches!(sent, Err(SendRejected::TooLarge(_))));
+                client
+                    .try_send(ClientControl::Cancel(subscription()))
+                    .unwrap();
+                server.try_receive().unwrap();
+            }
+        }
+    }
+}
+
 // 条目队列已满时失败发送反复返还预留的字节预算
 #[test]
 fn full_entry_queue_returns_reserved_bytes_on_each_failed_send() {

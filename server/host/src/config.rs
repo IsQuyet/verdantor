@@ -25,6 +25,8 @@ pub struct SessionLimits {
     pub connections: NonZeroUsize,
     /// 每连接的活跃订阅数上限。
     pub subscriptions_per_connection: NonZeroUsize,
+    /// 每订阅持有账条目上限，包含未维护缓存，不与权威世界驻留容量混用。
+    pub held_chunks_per_subscription: NonZeroUsize,
     /// 每连接等待传输接纳的区域载荷与 Brick 历史字节总量，不跨区域扣除共享。
     ///
     /// 清单与目录另由订阅数和世界兴趣工作上限约束，不包含内容表、传输队列或旧客户端视图。

@@ -27,7 +27,8 @@ pub fn marching_cubes(
     scratch: &mut MarchingScratch,
 ) -> Result<NaturalMesh, MeshError> {
     let mut mesh = MeshBuilder::default();
-    if scratch.field.prepare(neighborhood)? {
+    let mut sources = neighborhood.new_sources();
+    if scratch.field.prepare(neighborhood, &mut sources)? {
         let domain = Domain::new(neighborhood.key());
         let starts = domain.starts();
         for z in starts[2]..CHUNK {
@@ -47,11 +48,7 @@ pub fn marching_cubes(
             }
         }
     }
-    Ok(mesh.finish(
-        neighborhood.key(),
-        NaturalMethod::MarchingCubes,
-        neighborhood.natural_sources().clone(),
-    ))
+    Ok(mesh.finish(neighborhood.key(), NaturalMethod::MarchingCubes, sources))
 }
 
 struct Cell {

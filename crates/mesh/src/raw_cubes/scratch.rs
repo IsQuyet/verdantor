@@ -1,6 +1,8 @@
 use voxel::{ChunkIndex, MemoryUsage, NaturalId};
 
 use super::RawNeighborhood;
+use crate::MeshError;
+use world_state::SourceReadSession;
 
 /// 单个原始格盒任务复用的根块材料解码缓冲，不持有输出或可变世界引用。
 #[derive(Debug, Default)]
@@ -9,8 +11,12 @@ pub struct RawScratch {
 }
 
 impl RawScratch {
-    pub(super) fn prepare(&mut self, input: &RawNeighborhood) {
-        input.decode_root(&mut self.materials);
+    pub(super) fn prepare<'input>(
+        &mut self,
+        input: &'input RawNeighborhood,
+        sources: &mut SourceReadSession<'_, 'input>,
+    ) -> Result<(), MeshError> {
+        input.decode_root(&mut self.materials, sources)
     }
 
     pub(super) fn material(&self, index: ChunkIndex) -> NaturalId {

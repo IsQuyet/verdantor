@@ -163,12 +163,13 @@ fn assert_valid(mesh: &NaturalMesh, input: &ChunkNeighborhood) {
     assert_eq!(mesh.method(), NaturalMethod::MarchingCubes);
     assert_eq!(geometry.key(), input.key());
     assert_eq!(geometry.indices().len() % 3, 0);
-    assert_eq!(mesh.sources().len(), input.natural_sources().len());
+    let source_count = (-1..=1)
+        .flat_map(|z| (-1..=1).flat_map(move |y| (-1..=1).map(move |x| [x, y, z])))
+        .filter(|&offset| input.key().checked_offset(offset).is_ok())
+        .count();
+    assert_eq!(mesh.sources().len(), source_count);
     assert_eq!(mesh.sources().run_id(), run());
-    assert!(Arc::ptr_eq(
-        mesh.sources().content(),
-        input.natural_sources().content(),
-    ));
+    assert!(Arc::ptr_eq(mesh.sources().content(), input.content(),));
     let (min, max) = coverage(input.key());
     for vertex in geometry.vertices() {
         let position = vertex.position();
@@ -335,13 +336,22 @@ fn density_128_is_outside_and_endpoint_intersections_keep_the_half_cell_offset()
                 i64::from(sign) * 1056,
                 NonZeroU16::MIN,
             );
-            let endpoint = input.natural([16; 3]).unwrap().sample;
+            let endpoint = input
+                .natural([16; 3], &mut input.new_sources())
+                .unwrap()
+                .sample;
             assert_eq!(endpoint.density(), 128);
             assert_eq!(endpoint.material(), NaturalId(0));
             assert!(!endpoint.is_inside());
             let mut inside = [16; 3];
             inside[axis] -= sign;
-            assert!(input.natural(inside).unwrap().sample.is_inside());
+            assert!(
+                input
+                    .natural(inside, &mut input.new_sources())
+                    .unwrap()
+                    .sample
+                    .is_inside()
+            );
             let mesh = marching_cubes(&input, &mut scratch).unwrap();
             assert_valid(&mesh, &input);
             assert_eq!(mesh.geometry().indices().len(), 32 * 32 * 6);

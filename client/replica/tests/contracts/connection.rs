@@ -36,6 +36,8 @@ fn bounds(x: i64) -> VoxelBox {
 fn limits() -> ClientLimits {
     ClientLimits {
         groups: count(4),
+        pending_facts: count(16),
+        pending_fact_bytes: count(1_000_000),
         receive_control: count(8),
         receive_chunks: count(8),
         send_control: count(8),
@@ -190,6 +192,7 @@ fn install_receipt_survives_backpressure_and_precedes_interest_update() {
         ClientControl::Installed {
             fact: std::num::NonZeroU64::MIN,
             batch: batch(sub, 1),
+            discarded: Box::new([]),
         }
     );
     app.update();

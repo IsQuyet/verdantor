@@ -1,5 +1,6 @@
 use space::CHUNK_EDGE_USIZE;
 use voxel::MemoryUsage;
+use world_state::SourceManifest;
 
 use crate::{ChunkNeighborhood, MeshError, natural_field::NaturalField};
 
@@ -15,8 +16,12 @@ pub struct SurfaceScratch {
 }
 
 impl SurfaceScratch {
-    pub(super) fn prepare(&mut self, neighborhood: &ChunkNeighborhood) -> Result<bool, MeshError> {
-        let may_cross = self.field.prepare(neighborhood)?;
+    pub(super) fn prepare(
+        &mut self,
+        neighborhood: &ChunkNeighborhood,
+        sources: &mut SourceManifest,
+    ) -> Result<bool, MeshError> {
+        let may_cross = self.field.prepare(neighborhood, sources)?;
         if may_cross {
             self.vertices.resize(CELL_EDGE.pow(3), None);
             self.vertices.fill(None);

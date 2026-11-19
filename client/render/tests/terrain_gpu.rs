@@ -1,5 +1,7 @@
 //! 通过真实确认邻域、正式自然场景与离屏 GPU 回读验收内容材质像素。
 
+mod support;
+
 use std::{
     collections::HashMap,
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
@@ -53,6 +55,8 @@ use voxel::{BlockId, ChunkData, Lookup, NaturalId, NaturalSample, VoxelSample};
 use world_state::{
     ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch, WorldId, WorldRun,
 };
+
+use support::column_changes;
 
 const WIDTH: u32 = 128;
 const HEIGHT: u32 = 128;
@@ -719,14 +723,15 @@ fn confirmed_snapshot(
         } else {
             CommitPoint::baseline(test_run())
         },
-        world_state::BrickChanges::uniform(
-            (if chunk_key == root {
-                CommitPoint::new(test_run(), CommitSeq::new(sequence))
-            } else {
-                CommitPoint::baseline(test_run())
-            })
-            .seq(),
-        ),
+        column_changes(if chunk_key == root {
+            [
+                ColumnVersion::from_commit(CommitSeq::new(sequence)),
+                ColumnVersion::BASELINE,
+                ColumnVersion::BASELINE,
+            ]
+        } else {
+            [ColumnVersion::BASELINE; 3]
+        }),
     )
     .unwrap()
 }

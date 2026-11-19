@@ -1,5 +1,7 @@
 //! 通过真实 27 Chunk 确认副本验收 Template 接触、显示来源和场景资产生命周期。
 
+mod support;
+
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
@@ -48,6 +50,8 @@ use voxel::{
 use world_state::{
     ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch, WorldId, WorldRun,
 };
+
+use support::column_changes;
 
 const WAIT: Duration = Duration::from_secs(10);
 const BYTES: usize = 128_000_000;
@@ -343,6 +347,16 @@ struct Fixture {
     materials: Vec<NonZeroU16>,
 }
 
+/// 单个场景的既定事实：根区域变化与外观锚点，逐 Chunk 构造快照时原样应用。
+struct SceneRules {
+    root: ChunkKey,
+    columns: [ColumnVersion; 3],
+    plane: bool,
+    block: BlockId,
+    liquid: LiquidId,
+    at: CommitPoint,
+}
+
 impl Fixture {
     fn new() -> Self {
         Self::with_materials(&["test:rock"])
@@ -412,6 +426,61 @@ impl Fixture {
         }
     }
 
+    /// 构造单个 Chunk 的场景快照：平地密度只落在根 Chunk，旋转方块与液体也只锚定根。
+    fn scene_snapshot(&self, chunk: ChunkKey, rules: &SceneRules) -> ChunkSnapshot {
+        let offset = std::array::from_fn::<_, 3, _>(|axis| {
+            (chunk.coords()[axis] - rules.root.coords()[axis]) * CHUNK_EDGE
+        });
+        let data = ChunkData::from_fn(|index| {
+            let coords = index.coords();
+            // 密度取样于格心，完整边带共享 y=8.625 的真实平面，不把格索引当角点。
+            let y = offset[1] + i64::from(coords[1]);
+            let x = offset[0] + i64::from(coords[0]);
+            let material = match x.rem_euclid(8) {
+                0 => 0,
+                1 => 1,
+                _ => 2,
+            } % self.materials.len();
+            let density = u8::try_from((128 + 32 * (2 * y + 1) - 552).clamp(0, 255)).unwrap();
+            VoxelSample {
+                natural: if rules.plane {
+                    NaturalSample::from_density(density, self.materials[material])
+                } else {
+                    NaturalSample::AIR
+                },
+                block: if chunk == rules.root && coords == CELL {
+                    rules.block
+                } else {
+                    BlockId(0)
+                },
+                liquid: if chunk == rules.root && coords == [2, 20, 2] {
+                    rules.liquid
+                } else {
+                    LiquidId(0)
+                },
+            }
+        });
+        let is_root = chunk == rules.root;
+        let versions = if is_root {
+            rules.columns
+        } else {
+            [ColumnVersion::BASELINE; 3]
+        };
+        ChunkSnapshot::new(
+            chunk,
+            GenerationId::from_hash(blake3::hash(b"template-scene-generation")),
+            ContentChunk::new(Arc::clone(&self.content), data).unwrap(),
+            versions,
+            if is_root {
+                rules.at
+            } else {
+                CommitPoint::baseline(run())
+            },
+            column_changes(versions),
+        )
+        .unwrap()
+    }
+
     fn view(
         &self,
         root: ChunkKey,
@@ -456,57 +525,16 @@ impl Fixture {
         let block = rotation.map_or(BlockId(0), |turn| {
             self.content.block_state_id(&state(turn)).unwrap()
         });
+        let rules = SceneRules {
+            root,
+            columns,
+            plane,
+            block,
+            liquid,
+            at,
+        };
         for &chunk in &keys {
-            let offset = std::array::from_fn::<_, 3, _>(|axis| {
-                (chunk.coords()[axis] - root.coords()[axis]) * CHUNK_EDGE
-            });
-            let data = ChunkData::from_fn(|index| {
-                let coords = index.coords();
-                // 密度取样于格心，完整边带共享 y=8.625 的真实平面，不把格索引当角点。
-                let y = offset[1] + i64::from(coords[1]);
-                let x = offset[0] + i64::from(coords[0]);
-                let material = match x.rem_euclid(8) {
-                    0 => 0,
-                    1 => 1,
-                    _ => 2,
-                } % self.materials.len();
-                let density = u8::try_from((128 + 32 * (2 * y + 1) - 552).clamp(0, 255)).unwrap();
-                VoxelSample {
-                    natural: if plane {
-                        NaturalSample::from_density(density, self.materials[material])
-                    } else {
-                        NaturalSample::AIR
-                    },
-                    block: if chunk == root && coords == CELL {
-                        block
-                    } else {
-                        BlockId(0)
-                    },
-                    liquid: if chunk == root && coords == [2, 20, 2] {
-                        liquid
-                    } else {
-                        LiquidId(0)
-                    },
-                }
-            });
-            let changed = if chunk == root {
-                at
-            } else {
-                CommitPoint::baseline(run())
-            };
-            let snapshot = ChunkSnapshot::new(
-                chunk,
-                GenerationId::from_hash(blake3::hash(b"template-scene-generation")),
-                ContentChunk::new(Arc::clone(&self.content), data).unwrap(),
-                if chunk == root {
-                    columns
-                } else {
-                    [ColumnVersion::BASELINE; 3]
-                },
-                changed,
-                world_state::BrickChanges::uniform(changed.seq()),
-            )
-            .unwrap();
+            let snapshot = self.scene_snapshot(chunk, &rules);
             replica
                 .receive_chunk(ChunkResult { batch, snapshot }, now)
                 .unwrap();
@@ -1025,7 +1053,20 @@ fn 旋转按方块来源换票保留外部旧arc而液体不重建且移除后�
     assert!(!initial_chunk.same_column(rotated_chunk, ColumnKind::Block));
     assert!(!old.sources().matches(|chunk| rotated.snapshot(chunk)));
     assert!(
-        !old.mesh()
+        old.mesh()
+            .surface()
+            .unwrap()
+            .geometry()
+            .indices()
+            .is_empty()
+    );
+    assert!(
+        old.mesh()
+            .sources()
+            .matches(|chunk| rotated.snapshot(chunk))
+    );
+    assert!(
+        !old.blocks()
             .sources()
             .matches(|chunk| rotated.snapshot(chunk))
     );

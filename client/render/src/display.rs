@@ -670,7 +670,7 @@ impl NaturalDisplay {
                 .map(|record| record.memory_usage().total_bytes());
             if let Some(issue) = output_issue(self.limits, usage, old, None) {
                 entry.work = WorkState::BlockedMesh {
-                    sources: Arc::new(input.sources().clone()),
+                    sources: Arc::new(input.wake_sources().clone()),
                     required: None,
                     issue,
                 };

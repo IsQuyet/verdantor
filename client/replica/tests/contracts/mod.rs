@@ -3,3 +3,4 @@
 mod assembly;
 mod connection;
 mod fixtures;
+mod holding;

@@ -1,21 +1,26 @@
 use std::sync::Arc;
 
+use content::CompiledContent;
 use space::{ChunkKey, SpaceError};
-use voxel::{BlockId, BrickView, ChunkIndex, ColumnKind, Lookup};
-use world_state::{ChunkSnapshot, SourceManifest};
+use voxel::{
+    BRICK_VOLUME, BlockId, BrickIndex, BrickPosition, BrickView, ChunkIndex, ColumnKind, Lookup,
+};
+use world_state::{ChunkSnapshot, SourceManifest, SourceReadSession};
 
-use crate::{MeshError, neighborhood::read_snapshot};
+use crate::{
+    MeshError,
+    neighborhood::{check_snapshot_context, read_snapshot},
+};
 
 use super::{CubeFace, conventions::CHUNK};
 
-/// 冻结本块与六个合法面邻块，仅把方块列登记为网格依赖。
+/// 冻结本块与六个合法面邻块，实际采样才登记方块 Brick 依赖。
 ///
 /// 合法未知拒绝装配，世界外没有方块，不借用自然场的世界边界延拓。
 #[derive(Debug, Clone)]
 pub struct CubeNeighborhood {
     root: ChunkSnapshot,
     neighbors: [Option<ChunkSnapshot>; CubeFace::ALL.len()],
-    sources: SourceManifest,
 }
 
 impl CubeNeighborhood {
@@ -31,11 +36,6 @@ impl CubeNeighborhood {
         mut lookup: impl FnMut(ChunkKey) -> Lookup<ChunkSnapshot>,
     ) -> Result<Self, MeshError> {
         let root = read_snapshot(key, &mut lookup)?;
-        let mut sources =
-            SourceManifest::new(root.changed_at().run(), Arc::clone(root.data().content()));
-        sources
-            .record(&root, ColumnKind::Block)
-            .map_err(|error| MeshError::Source { key, error })?;
         let mut neighbors = std::array::from_fn(|_| None);
         for face in CubeFace::ALL {
             let neighbor = match key.checked_offset(face.normal().map(i64::from)) {
@@ -44,19 +44,10 @@ impl CubeNeighborhood {
                 Err(error) => return Err(MeshError::Space(error)),
             };
             let snapshot = read_snapshot(neighbor, &mut lookup)?;
-            sources
-                .record(&snapshot, ColumnKind::Block)
-                .map_err(|error| MeshError::Source {
-                    key: neighbor,
-                    error,
-                })?;
+            check_snapshot_context(&root, &snapshot)?;
             neighbors[face.slot()] = Some(snapshot);
         }
-        Ok(Self {
-            root,
-            neighbors,
-            sources,
-        })
+        Ok(Self { root, neighbors })
     }
 
     /// 本次输出及占据格所属的 Chunk。
@@ -65,13 +56,22 @@ impl CubeNeighborhood {
         self.root.key()
     }
 
-    /// 所有合法输入的方块列及唯一内容解释，不登记其他列或世界外区域。
+    /// 建立绑定本次解释上下文的空清单，采样时显式登记实际读取。
     #[must_use]
-    pub const fn sources(&self) -> &SourceManifest {
-        &self.sources
+    pub fn new_sources(&self) -> SourceManifest {
+        SourceManifest::new(
+            self.root.changed_at().run(),
+            Arc::clone(self.root.data().content()),
+        )
     }
 
-    /// 完整持有的 `ChunkData` 载荷之和，不跨快照共享扣重，不含内容表与对象元数据。
+    /// 本次冻结输入的唯一内容解释上下文。
+    #[must_use]
+    pub const fn content(&self) -> &Arc<CompiledContent> {
+        self.root.data().content()
+    }
+
+    /// 完整持有的区域数据与 Brick 历史载荷之和，不跨快照共享扣重，不含内容表与对象元数据。
     ///
     /// None 表示计费溢出，不能当作零字节接纳。
     #[must_use]
@@ -79,7 +79,7 @@ impl CubeNeighborhood {
         std::iter::once(&self.root)
             .chain(self.neighbors.iter().flatten())
             .try_fold(0_usize, |used, snapshot| {
-                used.checked_add(snapshot.data().data().memory_usage().total_bytes())
+                used.checked_add(snapshot.payload_bytes())
             })
     }
 
@@ -91,7 +91,19 @@ impl CubeNeighborhood {
     ///
     /// 对角位置与超过一格的边带返回 OutsideStencil，不夹回合法范围。
     /// 合法依赖未绑定或其他空间运算失败时拒绝。
-    pub fn block(&self, index: [i32; 3]) -> Result<Option<BlockId>, MeshError> {
+    pub fn block(
+        &self,
+        index: [i32; 3],
+        sources: &mut SourceManifest,
+    ) -> Result<Option<BlockId>, MeshError> {
+        self.block_with(index, &mut sources.read_session())
+    }
+
+    pub(crate) fn block_with<'input>(
+        &'input self,
+        index: [i32; 3],
+        sources: &mut SourceReadSession<'_, 'input>,
+    ) -> Result<Option<BlockId>, MeshError> {
         let inside = |value| (0..i32::from(CHUNK)).contains(&value);
         let face = if index.into_iter().all(inside) {
             None
@@ -121,12 +133,40 @@ impl CubeNeighborhood {
                     key: ChunkKey::containing(pos),
                 })?,
         };
-        Ok(Some(read_block(snapshot, ChunkIndex::containing(pos))))
+        let index = ChunkIndex::containing(pos);
+        sources
+            .record_brick(snapshot, ColumnKind::Block, index.split().0)
+            .map_err(|error| MeshError::Source {
+                key: snapshot.key(),
+                error,
+            })?;
+        Ok(Some(read_block(snapshot, index)))
     }
 
-    pub(super) fn decode_root(&self, output: &mut Vec<BlockId>) {
+    pub(super) fn decode_root<'input>(
+        &'input self,
+        output: &mut Vec<BlockId>,
+        sources: &mut SourceReadSession<'_, 'input>,
+    ) -> Result<(), MeshError> {
         output.clear();
-        output.extend(ChunkIndex::all().map(|index| read_block(&self.root, index)));
+        output.resize(space::CHUNK_EDGE_USIZE.pow(3), BlockId(0));
+        let mut decoded = [BlockId(0); BRICK_VOLUME];
+        for position in BrickPosition::all() {
+            sources
+                .record_brick(&self.root, ColumnKind::Block, position)
+                .map_err(|error| MeshError::Source {
+                    key: self.key(),
+                    error,
+                })?;
+            match self.root.data().data().block_brick(position) {
+                BrickView::Uniform(block) => decoded.fill(block),
+                BrickView::Mixed(brick) => brick.decode_into(&mut decoded),
+            }
+            for index in BrickIndex::all() {
+                output[ChunkIndex::from_brick(position, index).linear()] = decoded[index.linear()];
+            }
+        }
+        Ok(())
     }
 }
 

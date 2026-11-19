@@ -4,8 +4,8 @@ use std::{
 };
 
 use net::{
-    BatchId, ChunkResult, ClientControl, ReceiveError, SendRejected, ServerControl,
-    ServerTransport, SessionId, SubscriptionId,
+    ChunkResult, ClientControl, ReceiveError, SendRejected, ServerControl, ServerTransport,
+    SessionId, SubscriptionId,
 };
 use space::{CHUNK_LEVEL, ChunkKey, VoxelBox};
 use world::{InterestId, Residency, ResidencyError};
@@ -173,7 +173,7 @@ pub(crate) struct Session {
     id: SessionId,
     connection: Option<ServerConnection>,
     latest_serial: u64,
-    last_fact: Option<(std::num::NonZeroU64, BatchId)>,
+    last_fact: Option<(std::num::NonZeroU64, ClientControl)>,
     subscriptions: HashMap<u64, Subscription>,
     reason: Option<DisconnectReason>,
 }
@@ -223,8 +223,11 @@ impl Session {
                 Some(Err(ReceiveError::Empty)) | None => break,
                 Some(Err(ReceiveError::Disconnected)) => return Err(DisconnectReason::PeerClosed),
             };
-            if let ClientControl::Installed { fact, batch } = control {
-                self.installed(fact, batch, now)?;
+            if matches!(
+                control,
+                ClientControl::Installed { .. } | ClientControl::Discarded { .. }
+            ) {
+                self.fact(control, limits.held_chunks_per_subscription.get(), now)?;
                 continue;
             }
             let subscription = match &control {
@@ -232,7 +235,9 @@ impl Session {
                 | ClientControl::Subscribe { subscription, .. }
                 | ClientControl::Cancel(subscription)
                 | ClientControl::Resync(subscription) => *subscription,
-                ClientControl::Installed { .. } => return Err(DisconnectReason::InvalidRequest),
+                ClientControl::Installed { .. } | ClientControl::Discarded { .. } => {
+                    return Err(DisconnectReason::InvalidRequest);
+                }
             };
             if subscription.session() != self.id {
                 return Err(DisconnectReason::InvalidRequest);
@@ -284,7 +289,9 @@ impl Session {
                         now,
                     )?;
                 }
-                ClientControl::Installed { .. } => return Err(DisconnectReason::InvalidRequest),
+                ClientControl::Installed { .. } | ClientControl::Discarded { .. } => {
+                    return Err(DisconnectReason::InvalidRequest);
+                }
             }
             self.latest_serial = self.latest_serial.max(serial);
         }
@@ -398,35 +405,73 @@ impl Session {
         Ok(())
     }
 
-    fn installed(
+    fn fact(
         &mut self,
-        fact: std::num::NonZeroU64,
-        batch: BatchId,
+        control: ClientControl,
+        held_limit: usize,
         now: Instant,
     ) -> Result<(), DisconnectReason> {
-        if batch.subscription().session() != self.id {
+        let (fact, id, keys) = match &control {
+            ClientControl::Installed {
+                fact,
+                batch,
+                discarded,
+            } => (*fact, batch.subscription(), discarded.as_ref()),
+            ClientControl::Discarded {
+                fact,
+                subscription,
+                keys,
+            } => (*fact, *subscription, keys.as_ref()),
+            _ => return Err(DisconnectReason::InvalidRequest),
+        };
+        if id.session() != self.id {
             return Err(DisconnectReason::InvalidRequest);
         }
-        if self.last_fact == Some((fact, batch)) {
+        if self
+            .last_fact
+            .as_ref()
+            .is_some_and(|(last, previous)| *last == fact && *previous == control)
+        {
             return Ok(());
         }
         let expected = self
             .last_fact
+            .as_ref()
             .map_or(Some(1), |(last, _)| last.get().checked_add(1));
         if expected != Some(fact.get()) {
             return Err(DisconnectReason::InvalidRequest);
         }
         let subscription = self
             .subscriptions
-            .get_mut(&batch.subscription().serial().get())
+            .get_mut(&id.serial().get())
             .ok_or(DisconnectReason::InvalidRequest)?;
-        subscription
-            .reconciliation
-            .acknowledge(batch, subscription.delivery.is_some())?;
+        if keys.len()
+            > subscription
+                .keys
+                .len()
+                .max(subscription.reconciliation.held_len())
+            || keys.windows(2).any(|pair| {
+                (pair[0].space().0, pair[0].coords()) >= (pair[1].space().0, pair[1].coords())
+            })
+        {
+            return Err(DisconnectReason::InvalidRequest);
+        }
+        match &control {
+            ClientControl::Installed {
+                batch, discarded, ..
+            } => subscription.reconciliation.acknowledge(
+                *batch,
+                subscription.delivery.is_some(),
+                discarded,
+                held_limit,
+            )?,
+            ClientControl::Discarded { keys, .. } => subscription.reconciliation.discard(keys),
+            _ => return Err(DisconnectReason::InvalidRequest),
+        }
         subscription
             .reconciliation
             .update_demand(&subscription.keys, now);
-        self.last_fact = Some((fact, batch));
+        self.last_fact = Some((fact, control));
         Ok(())
     }
 
@@ -528,7 +573,7 @@ mod tests {
     use std::{num::NonZeroU64, sync::Arc};
 
     use content::{ContentChunk, compile};
-    use net::{BatchChange, BatchManifest, PayloadSharing};
+    use net::{BatchChange, BatchId, BatchManifest, PayloadSharing};
     use space::SpaceId;
     use voxel::{ChunkData, ChunkIndex, NaturalId, NaturalSample, VoxelSample};
     use world_state::{ChunkSnapshot, CommitPoint, GenerationId, RunEpoch, WorldId, WorldRun};

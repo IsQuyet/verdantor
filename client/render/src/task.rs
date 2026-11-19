@@ -34,7 +34,7 @@ enum NaturalTask {
 pub(crate) struct MeshTask {
     natural: NaturalTask,
     blocks: Box<BlockNeighborhood>,
-    sources: SourceManifest,
+    wake_sources: SourceManifest,
     output_limit: usize,
 }
 
@@ -90,17 +90,17 @@ impl MeshTask {
             NaturalView::Surface(_) => BlockNeighborhood::gather(key, lookup)?,
             NaturalView::RawCubes => BlockNeighborhood::gather_faces(key, lookup)?,
         });
-        let mut sources = match &natural {
-            NaturalTask::Surface { input, .. } => input.natural_sources().clone(),
-            NaturalTask::RawCubes(input) => input.sources().clone(),
+        let mut wake_sources = match &natural {
+            NaturalTask::Surface { input, .. } => input.wake_sources()?,
+            NaturalTask::RawCubes(input) => input.wake_sources()?,
         };
-        sources
-            .merge(blocks.sources())
+        wake_sources
+            .merge(&blocks.wake_sources()?)
             .map_err(|error| MeshError::Source { key, error })?;
         Ok(Self {
             natural,
             blocks,
-            sources,
+            wake_sources,
             output_limit,
         })
     }
@@ -112,32 +112,24 @@ impl MeshTask {
         }
     }
 
-    pub(crate) const fn sources(&self) -> &SourceManifest {
-        &self.sources
+    pub(crate) const fn wake_sources(&self) -> &SourceManifest {
+        &self.wake_sources
     }
 
     pub(crate) fn input_bytes(&self) -> Option<usize> {
-        let (payload, input_size, sources) = match &self.natural {
-            NaturalTask::Surface { input, .. } => (
-                input.payload_bytes(),
-                size_of_val(input.as_ref()),
-                input.natural_sources(),
-            ),
-            NaturalTask::RawCubes(input) => (
-                input.payload_bytes(),
-                size_of_val(input.as_ref()),
-                input.sources(),
-            ),
+        let (payload, input_size) = match &self.natural {
+            NaturalTask::Surface { input, .. } => {
+                (input.payload_bytes(), size_of_val(input.as_ref()))
+            }
+            NaturalTask::RawCubes(input) => (input.payload_bytes(), size_of_val(input.as_ref())),
         };
-        // 两组邻域的快照可共享载荷，接纳计费仍保守逐组计入，不依赖 Arc 外部引用数。
+        // 邻域与唤醒订阅分别强持有来源，保守逐项计入，不依赖外部 Arc 引用数。
         payload?
             .checked_add(input_size)?
-            .checked_add(sources.memory_usage().heap_bytes)?
             .checked_add(self.blocks.payload_bytes()?)?
             .checked_add(size_of_val(self.blocks.as_ref()))?
-            .checked_add(self.blocks.sources().memory_usage().heap_bytes)?
             .checked_add(size_of::<Self>())?
-            .checked_add(self.sources.memory_usage().heap_bytes)
+            .checked_add(self.wake_sources.memory_usage().heap_bytes)
     }
 
     fn build(self, scratch: &mut MeshScratch) -> Result<MeshCompletion, BuildFailure> {
@@ -150,7 +142,7 @@ impl MeshTask {
             Ok(mesh) => mesh,
             Err(MeshError::OutputBytes { required, .. }) => {
                 return Ok(MeshCompletion::Oversize {
-                    sources: self.sources,
+                    sources: self.wake_sources,
                     required,
                     limit: self.output_limit,
                 });
@@ -158,6 +150,7 @@ impl MeshTask {
             Err(error) => return Err(BuildFailure::Mesh(error)),
         };
         let block_usage = blocks.memory_usage();
+        let mut sources = blocks.sources().clone();
         let (mesh, materials) = match self.natural {
             NaturalTask::Surface { input, method } => {
                 let mesh = match method {
@@ -177,32 +170,48 @@ impl MeshTask {
                     Ok(mesh) => mesh,
                     Err(MeshError::OutputBytes { required, .. }) => {
                         return Ok(MeshCompletion::Oversize {
-                            sources: self.sources,
+                            sources: self.wake_sources,
                             required: required.saturating_add(block_usage.total_bytes()),
                             limit: self.output_limit,
                         });
                     }
                     Err(error) => return Err(BuildFailure::Mesh(error)),
                 };
+                sources.merge(mesh.sources()).map_err(|error| {
+                    BuildFailure::Mesh(MeshError::Source {
+                        key: input.key(),
+                        error,
+                    })
+                })?;
+                scratch
+                    .appearance
+                    .prepare_surface(&input, &mesh, &mut sources)
+                    .map_err(BuildFailure::Appearance)?;
                 let budget = mixture_budget(
                     DisplayMesh::payload_usage(mesh.memory_usage()),
                     block_usage,
-                    &self.sources,
+                    &sources,
                     self.output_limit,
                 )?;
                 let materials = scratch
                     .appearance
-                    .surface(&input, &mesh, budget)
+                    .surface(&mesh, budget)
                     .map_err(BuildFailure::Appearance)?;
                 (DisplayMesh::Surface(mesh), materials)
             }
             NaturalTask::RawCubes(input) => {
                 let mesh = raw_natural_cubes(&input, &mut scratch.raw_cubes)
                     .map_err(BuildFailure::Mesh)?;
+                sources.merge(mesh.sources()).map_err(|error| {
+                    BuildFailure::Mesh(MeshError::Source {
+                        key: input.key(),
+                        error,
+                    })
+                })?;
                 let budget = mixture_budget(
                     DisplayMesh::payload_usage(mesh.memory_usage()),
                     block_usage,
-                    &self.sources,
+                    &sources,
                     self.output_limit,
                 )?;
                 let materials =
@@ -210,35 +219,53 @@ impl MeshTask {
                 (DisplayMesh::RawCubes(mesh), materials)
             }
         };
-        let material_usage = match &materials {
-            MixtureResult::Complete(materials) => materials.memory_usage(),
-            MixtureResult::Oversize { usage } => *usage,
-        };
-        let usage = DisplayRecord::layout_usage(
-            mesh.memory_usage(),
-            material_usage,
-            block_usage,
-            &self.sources,
-        )
-        .ok_or(BuildFailure::Appearance(AppearanceError::SizeOverflow))?;
-        if usage.total_bytes() > self.output_limit {
-            return Ok(MeshCompletion::Oversize {
-                sources: self.sources,
-                required: usage.total_bytes(),
-                limit: self.output_limit,
-            });
-        }
-        let MixtureResult::Complete(materials) = materials else {
-            return Err(BuildFailure::Appearance(AppearanceError::SizeOverflow));
-        };
-        Ok(MeshCompletion::Built(Ok(DisplayBuild {
+        finish_build(
             mesh,
             materials,
             blocks,
-            sources: self.sources,
-            usage,
-        })))
+            sources,
+            self.wake_sources,
+            self.output_limit,
+        )
     }
+}
+
+fn finish_build(
+    mesh: DisplayMesh,
+    materials: MixtureResult,
+    blocks: BlockMesh,
+    sources: SourceManifest,
+    wake_sources: SourceManifest,
+    output_limit: usize,
+) -> Result<MeshCompletion, BuildFailure> {
+    let material_usage = match &materials {
+        MixtureResult::Complete(materials) => materials.memory_usage(),
+        MixtureResult::Oversize { usage } => *usage,
+    };
+    let usage = DisplayRecord::layout_usage(
+        mesh.memory_usage(),
+        material_usage,
+        blocks.memory_usage(),
+        &sources,
+    )
+    .ok_or(BuildFailure::Appearance(AppearanceError::SizeOverflow))?;
+    if usage.total_bytes() > output_limit {
+        return Ok(MeshCompletion::Oversize {
+            sources: wake_sources,
+            required: usage.total_bytes(),
+            limit: output_limit,
+        });
+    }
+    let MixtureResult::Complete(materials) = materials else {
+        return Err(BuildFailure::Appearance(AppearanceError::SizeOverflow));
+    };
+    Ok(MeshCompletion::Built(Ok(DisplayBuild {
+        mesh,
+        materials,
+        blocks,
+        sources,
+        usage,
+    })))
 }
 
 fn mixture_budget(

@@ -42,6 +42,7 @@ fn receipt_unblocks_delta_from_confirmed_cut_and_duplicate_is_idempotent() {
     let installed = ClientControl::Installed {
         fact: NonZeroU64::MIN,
         batch: initial.id(),
+        discarded: Box::new([]),
     };
     client.try_send(installed.clone()).unwrap();
     client.try_send(installed).unwrap();
@@ -86,6 +87,7 @@ fn receipt_unblocks_delta_from_confirmed_cut_and_duplicate_is_idempotent() {
         .try_send(ClientControl::Installed {
             fact: NonZeroU64::MIN,
             batch: initial.id(),
+            discarded: Box::new([]),
         })
         .unwrap();
     session
@@ -113,6 +115,7 @@ fn delta_manifest_keeps_all_changed_regions_under_single_send_budget() {
         .try_send(ClientControl::Installed {
             fact: NonZeroU64::MIN,
             batch: initial.id(),
+            discarded: Box::new([]),
         })
         .unwrap();
     session
@@ -175,6 +178,7 @@ fn pending_delivery_budget_includes_detailed_brick_history() {
         .try_send(ClientControl::Installed {
             fact: NonZeroU64::MIN,
             batch: initial.id(),
+            discarded: Box::new([]),
         })
         .unwrap();
     session
@@ -241,6 +245,7 @@ fn invalid_receipts_do_not_acknowledge_uninstalled_batches() {
                     manifest.id().subscription(),
                     NonZeroU64::new(batch_serial).unwrap(),
                 ),
+                discarded: Box::new([]),
             })
             .unwrap();
         assert!(matches!(

@@ -149,15 +149,18 @@ fn oracle(input: &CubeNeighborhood) -> BTreeSet<UnitFace> {
     let mut expected = BTreeSet::new();
     for index in ChunkIndex::all() {
         let cell = index.coords();
-        let block = input.block(cell.map(i32::from)).unwrap().unwrap();
+        let block = input
+            .block(cell.map(i32::from), &mut input.new_sources())
+            .unwrap()
+            .unwrap();
         if block.0 == 0 {
             continue;
         }
-        let cube = input.sources().content().cube(block).unwrap();
+        let cube = input.content().cube(block).unwrap();
         for (slot, normal) in NORMALS.into_iter().enumerate() {
             let neighbor = std::array::from_fn(|axis| i32::from(cell[axis]) + normal[axis]);
             if input
-                .block(neighbor)
+                .block(neighbor, &mut input.new_sources())
                 .unwrap()
                 .is_none_or(|block| block.0 == 0)
             {
@@ -379,10 +382,13 @@ fn only_seven_face_dependencies_are_frozen_and_diagonal_or_wide_samples_are_reje
     .unwrap();
     assert_eq!(calls.len(), 7);
     assert!(calls.values().all(|&count| count == 1));
-    assert_eq!(input.sources().len(), 7);
-    assert_eq!(input.sources().run_id(), run());
-    assert!(Arc::ptr_eq(input.sources().content(), &content));
-    assert_eq!(input.block([0; 3]), Ok(Some(BlockId(0))));
+    assert!(input.new_sources().is_empty());
+    assert_eq!(input.new_sources().run_id(), run());
+    assert!(Arc::ptr_eq(input.content(), &content));
+    assert_eq!(
+        input.block([0; 3], &mut input.new_sources()),
+        Ok(Some(BlockId(0)))
+    );
     for index in [
         [-1, 0, 31],
         [32, 31, 0],
@@ -391,7 +397,10 @@ fn only_seven_face_dependencies_are_frozen_and_diagonal_or_wide_samples_are_reje
         [0, 31, -1],
         [31, 0, 32],
     ] {
-        assert_eq!(input.block(index), Ok(Some(block)));
+        assert_eq!(
+            input.block(index, &mut input.new_sources()),
+            Ok(Some(block))
+        );
     }
     for index in [
         [-1, -1, 0],
@@ -401,7 +410,10 @@ fn only_seven_face_dependencies_are_frozen_and_diagonal_or_wide_samples_are_reje
         [i32::MIN, 0, 0],
         [i32::MAX, 0, 0],
     ] {
-        assert_eq!(input.block(index), Err(MeshError::OutsideStencil { index }));
+        assert_eq!(
+            input.block(index, &mut input.new_sources()),
+            Err(MeshError::OutsideStencil { index })
+        );
     }
 }
 
@@ -498,7 +510,7 @@ fn world_and_mixed_axis_endpoints_use_only_legal_face_neighbors_and_remain_open(
             .into_iter()
             .filter(|&coord| coord == i64::MIN || coord == i64::MAX)
             .count();
-        assert_eq!(input.sources().len(), 7 - outside_faces);
+        assert_eq!(mesh.sources().len(), 7 - outside_faces);
         assert_eq!(mesh.quads().len(), outside_faces);
         assert_eq!(expand(&mesh), oracle(&input));
         for axis in 0..3 {
@@ -507,7 +519,7 @@ fn world_and_mixed_axis_endpoints_use_only_legal_face_neighbors_and_remain_open(
             }
             let mut index = [15; 3];
             index[axis] = if coords[axis] == i64::MIN { -1 } else { 32 };
-            assert_eq!(input.block(index), Ok(None));
+            assert_eq!(input.block(index, &mut input.new_sources()), Ok(None));
         }
     }
 }
@@ -546,7 +558,11 @@ fn sources_depend_only_on_block_columns_and_frozen_input_ignores_later_state() {
                 ColumnVersion::from_commit(CommitSeq::new(1)),
             ],
             CommitPoint::new(run(), CommitSeq::new(1)),
-            world_state::BrickChanges::uniform((CommitPoint::new(run(), CommitSeq::new(1))).seq()),
+            super::fixtures::column_changes([
+                ColumnVersion::from_commit(CommitSeq::new(1)),
+                ColumnVersion::BASELINE,
+                ColumnVersion::from_commit(CommitSeq::new(1)),
+            ]),
         )
         .unwrap(),
     );
@@ -563,7 +579,11 @@ fn sources_depend_only_on_block_columns_and_frozen_input_ignores_later_state() {
                 ColumnVersion::from_commit(CommitSeq::new(1)),
             ],
             CommitPoint::new(run(), CommitSeq::new(2)),
-            world_state::BrickChanges::uniform((CommitPoint::new(run(), CommitSeq::new(2))).seq()),
+            super::fixtures::column_changes([
+                ColumnVersion::from_commit(CommitSeq::new(1)),
+                ColumnVersion::from_commit(CommitSeq::new(2)),
+                ColumnVersion::from_commit(CommitSeq::new(1)),
+            ]),
         )
         .unwrap(),
     );
@@ -574,7 +594,10 @@ fn sources_depend_only_on_block_columns_and_frozen_input_ignores_later_state() {
     assert_eq!(expand(&old), oracle(&input));
     assert_eq!(expand(&new), oracle(&updated));
     assert_ne!(expand(&old), expand(&new));
-    assert_eq!(input.block([8; 3]), Ok(Some(id(&content, "a"))));
+    assert_eq!(
+        input.block([8; 3], &mut input.new_sources()),
+        Ok(Some(id(&content, "a")))
+    );
     assert!(new.sources().matches(|key| Lookup::Known(&current[&key])));
 }
 

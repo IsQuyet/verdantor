@@ -60,18 +60,17 @@ fn gathering_freezes_every_legal_input_once_and_binds_sources_per_column() {
     assert_eq!(calls.len(), 27);
     assert!(calls.values().all(|&count| count == 1));
     assert_eq!(neighborhood.key(), key());
-    assert_eq!(neighborhood.natural_sources().len(), 27);
-    assert!(Arc::ptr_eq(
-        neighborhood.natural_sources().content(),
-        &content
-    ));
-    assert_eq!(neighborhood.natural_sources().run_id(), run());
+    assert!(neighborhood.new_sources().is_empty());
+    assert!(Arc::ptr_eq(neighborhood.content(), &content));
+    assert_eq!(neighborhood.new_sources().run_id(), run());
     let charge = ChunkData::uniform(VoxelSample::AIR)
         .memory_usage()
         .total_bytes();
     assert_eq!(neighborhood.payload_bytes(), Some(charge * 27));
     for index in [[-2; 3], [0; 3], [31; 3], [33; 3], [-1, 32, 15]] {
-        let sampled = neighborhood.natural(index).unwrap();
+        let sampled = neighborhood
+            .natural(index, &mut neighborhood.new_sources())
+            .unwrap();
         let source = expected_source(key(), index);
         assert_eq!(sampled.source, source);
         assert_eq!(sampled.sample, marker(ChunkKey::containing(source)));
@@ -107,9 +106,11 @@ fn world_edge_extension_freezes_only_legal_dependencies_without_outside_chunks()
         })
         .unwrap();
         assert_eq!(calls.len(), 8);
-        assert_eq!(neighborhood.natural_sources().len(), 8);
+        assert!(neighborhood.new_sources().is_empty());
         for index in [[-2; 3], [0; 3], [31; 3], [33; 3]] {
-            let actual = neighborhood.natural(index).unwrap();
+            let actual = neighborhood
+                .natural(index, &mut neighborhood.new_sources())
+                .unwrap();
             let expected = expected_source(root, index);
             assert_eq!(actual.source, expected);
             assert_eq!(actual.sample, marker(ChunkKey::containing(expected)));
@@ -181,6 +182,8 @@ fn frozen_samples_ignore_later_state_and_natural_sources_ignore_block_versions()
         Lookup::Known(data)
     })
     .unwrap();
+    let mut sources = neighborhood.new_sources();
+    neighborhood.natural([0; 3], &mut sources).unwrap();
     let baseline = current[&key()].clone();
     current.insert(
         key(),
@@ -194,15 +197,15 @@ fn frozen_samples_ignore_later_state_and_natural_sources_ignore_block_versions()
                 ColumnVersion::BASELINE,
             ],
             CommitPoint::new(run(), CommitSeq::new(1)),
-            world_state::BrickChanges::uniform((CommitPoint::new(run(), CommitSeq::new(1))).seq()),
+            super::fixtures::column_changes([
+                ColumnVersion::BASELINE,
+                ColumnVersion::from_commit(CommitSeq::new(1)),
+                ColumnVersion::BASELINE,
+            ]),
         )
         .unwrap(),
     );
-    assert!(
-        neighborhood
-            .natural_sources()
-            .matches(|key| current.get(&key).map_or(Lookup::NotResident, Lookup::Known))
-    );
+    assert!(sources.matches(|key| current.get(&key).map_or(Lookup::NotResident, Lookup::Known)));
     current.insert(
         key(),
         ChunkSnapshot::new(
@@ -215,16 +218,22 @@ fn frozen_samples_ignore_later_state_and_natural_sources_ignore_block_versions()
                 ColumnVersion::BASELINE,
             ],
             CommitPoint::new(run(), CommitSeq::new(2)),
-            world_state::BrickChanges::uniform((CommitPoint::new(run(), CommitSeq::new(2))).seq()),
+            super::fixtures::column_changes([
+                ColumnVersion::from_commit(CommitSeq::new(2)),
+                ColumnVersion::BASELINE,
+                ColumnVersion::BASELINE,
+            ]),
         )
         .unwrap(),
     );
-    assert!(
-        !neighborhood
-            .natural_sources()
-            .matches(|key| current.get(&key).map_or(Lookup::NotResident, Lookup::Known))
+    assert!(!sources.matches(|key| current.get(&key).map_or(Lookup::NotResident, Lookup::Known)));
+    assert_eq!(
+        neighborhood
+            .natural([0; 3], &mut neighborhood.new_sources())
+            .unwrap()
+            .sample,
+        marker(key())
     );
-    assert_eq!(neighborhood.natural([0; 3]).unwrap().sample, marker(key()));
     assert!(baseline.same_column(&current[&key()], ColumnKind::Liquid));
 }
 
@@ -236,7 +245,7 @@ fn indices_outside_the_prepared_stencil_are_rejected_without_clamping() {
         ChunkNeighborhood::gather(key(), |key| Lookup::Known(snapshot(key, &content))).unwrap();
     for index in [[-3, 0, 0], [34, 0, 0], [i32::MIN, 0, 0], [i32::MAX, 0, 0]] {
         assert_eq!(
-            neighborhood.natural(index),
+            neighborhood.natural(index, &mut neighborhood.new_sources()),
             Err(MeshError::OutsideStencil { index })
         );
     }
@@ -269,7 +278,12 @@ fn mixed_payloads_read_each_local_index_instead_of_a_representative_sample() {
     })
     .unwrap();
     for index in ChunkIndex::all() {
-        let actual = neighborhood.natural(index.coords().map(i32::from)).unwrap();
+        let actual = neighborhood
+            .natural(
+                index.coords().map(i32::from),
+                &mut neighborhood.new_sources(),
+            )
+            .unwrap();
         assert_eq!(actual.sample, data.get(index).natural);
     }
 }
@@ -282,11 +296,13 @@ fn check_distant_coordinates_and_arbitrary_stencil_indices_preserve_exact_legal_
     let content = content();
     let neighborhood =
         ChunkNeighborhood::gather(root, |key| Lookup::Known(snapshot(key, &content))).unwrap();
-    let actual = neighborhood.natural(index).unwrap();
+    let actual = neighborhood
+        .natural(index, &mut neighborhood.new_sources())
+        .unwrap();
     let expected = expected_source(root, index);
     prop_assert_eq!(actual.source, expected);
     prop_assert_eq!(actual.sample, marker(ChunkKey::containing(expected)));
-    prop_assert!(neighborhood.natural_sources().len() <= 27);
+    prop_assert!(neighborhood.new_sources().len() <= 27);
     Ok(())
 }
 
@@ -298,5 +314,153 @@ proptest! {
         index in prop::array::uniform3(-2_i32..=33),
     ) {
         check_distant_coordinates_and_arbitrary_stencil_indices_preserve_exact_legal_sources(coords, index)?;
+    }
+}
+
+fn changed_brick(
+    baseline: &ChunkSnapshot,
+    column: ColumnKind,
+    position: voxel::BrickPosition,
+) -> ChunkSnapshot {
+    let mut masks = [0; 3];
+    masks[column.index()] = 1 << position.linear();
+    let sequence = CommitSeq::new(1);
+    let mut columns = baseline.column_versions();
+    columns[column.index()] = ColumnVersion::from_commit(sequence);
+    ChunkSnapshot::new(
+        baseline.key(),
+        baseline.generation(),
+        baseline.data().clone(),
+        columns,
+        CommitPoint::new(run(), sequence),
+        baseline.brick_changes().advanced(sequence, masks).unwrap(),
+    )
+    .unwrap()
+}
+
+fn extract_both(input: &ChunkNeighborhood) -> [mesh::NaturalMesh; 2] {
+    [
+        mesh::surface_nets(input, &mut mesh::SurfaceScratch::default()).unwrap(),
+        mesh::marching_cubes(input, &mut mesh::MarchingScratch::default()).unwrap(),
+    ]
+}
+
+// 完整自然解码读取根块和两格边带，不读取邻块内部，也不依赖液体。
+#[test]
+fn natural_meshes_track_actual_halo_and_root_bricks_but_not_neighbor_interiors_or_liquids() {
+    let content = super::fixtures::natural_content();
+    let mut frozen = HashMap::new();
+    let input = ChunkNeighborhood::gather(key(), |requested| {
+        let data = ChunkData::from_fn(|index| {
+            let y = requested.coords()[1] * space::CHUNK_EDGE + i64::from(index.coords()[1]);
+            VoxelSample {
+                natural: if y < 16 {
+                    NaturalSample::saturated(NaturalId(1))
+                } else {
+                    NaturalSample::AIR
+                },
+                ..VoxelSample::AIR
+            }
+        });
+        let snapshot = ChunkSnapshot::baseline(
+            run(),
+            requested,
+            GenerationId::from_hash(blake3::hash(b"read-set")),
+            ContentChunk::new(Arc::clone(&content), data).unwrap(),
+        );
+        frozen.insert(requested, snapshot.clone());
+        Lookup::Known(snapshot)
+    })
+    .unwrap();
+    let neighbor = key().checked_offset([1, 0, 0]).unwrap();
+    for mesh in extract_both(&input) {
+        assert!(!mesh.geometry().indices().is_empty());
+        for (chunk, column, position, matches) in [
+            (neighbor, ColumnKind::Natural, [1, 1, 1], true),
+            (neighbor, ColumnKind::Natural, [0, 1, 1], false),
+            (key(), ColumnKind::Natural, [1, 1, 1], false),
+            (key(), ColumnKind::Liquid, [1, 1, 1], true),
+        ] {
+            let changed = changed_brick(
+                &frozen[&chunk],
+                column,
+                voxel::BrickPosition::from_coords(position).unwrap(),
+            );
+            assert_eq!(
+                mesh.sources()
+                    .matches(|requested| Lookup::Known(if requested == chunk {
+                        &changed
+                    } else {
+                        &frozen[&requested]
+                    })),
+                matches,
+                "{:?} {chunk:?} {column:?} {position:?}",
+                mesh.method()
+            );
+        }
+        let original = &frozen[&key()];
+        let reinterpreted = ChunkSnapshot::baseline(
+            run(),
+            key(),
+            original.generation(),
+            ContentChunk::new(
+                Arc::new(compile(&[]).unwrap()),
+                ChunkData::uniform(VoxelSample::AIR),
+            )
+            .unwrap(),
+        );
+        assert!(
+            !mesh
+                .sources()
+                .matches(|requested| Lookup::Known(if requested == key() {
+                    &reinterpreted
+                } else {
+                    &frozen[&requested]
+                }))
+        );
+        assert!(!mesh.sources().matches(|_| Lookup::NotResident));
+    }
+}
+
+// 空几何仍依赖解码过的空气和世界端点实际延拓到的合法 Brick。
+#[test]
+fn empty_natural_results_keep_air_and_world_endpoint_dependencies() {
+    let content = content();
+    for root in [
+        key(),
+        ChunkKey::containing(WorldPos::new(SpaceId(1), [i64::MIN; 3])),
+        ChunkKey::containing(WorldPos::new(SpaceId(1), [i64::MAX; 3])),
+    ] {
+        let mut frozen = HashMap::new();
+        let input = ChunkNeighborhood::gather(root, |requested| {
+            let snapshot = ChunkSnapshot::baseline(
+                run(),
+                requested,
+                GenerationId::from_hash(blake3::hash(b"air-read-set")),
+                ContentChunk::new(Arc::clone(&content), ChunkData::uniform(VoxelSample::AIR))
+                    .unwrap(),
+            );
+            frozen.insert(requested, snapshot.clone());
+            Lookup::Known(snapshot)
+        })
+        .unwrap();
+        for mesh in extract_both(&input) {
+            assert!(mesh.geometry().indices().is_empty());
+            assert_eq!(mesh.sources().len(), frozen.len());
+            let changed = changed_brick(
+                &frozen[&root],
+                ColumnKind::Natural,
+                voxel::BrickPosition::from_coords([1; 3]).unwrap(),
+            );
+            assert!(
+                !mesh
+                    .sources()
+                    .matches(|requested| Lookup::Known(if requested == root {
+                        &changed
+                    } else {
+                        &frozen[&requested]
+                    }))
+            );
+        }
     }
 }

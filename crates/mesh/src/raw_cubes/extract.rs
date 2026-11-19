@@ -18,7 +18,9 @@ pub fn raw_natural_cubes(
     input: &RawNeighborhood,
     scratch: &mut RawScratch,
 ) -> Result<RawNaturalMesh, MeshError> {
-    scratch.prepare(input);
+    let mut sources = input.new_sources();
+    let mut reads = sources.read_session();
+    scratch.prepare(input, &mut reads)?;
     let mut mesh = RawBuilder::default();
     for index in ChunkIndex::all() {
         let material = scratch.material(index);
@@ -29,7 +31,7 @@ pub fn raw_natural_cubes(
         for face in Face::ALL {
             let neighbor = match face.inside_neighbor(cell) {
                 Some(index) => Some(scratch.material(index)),
-                None => input.material(face.neighbor_index(cell))?,
+                None => input.material_with(face.neighbor_index(cell), &mut reads)?,
             };
             if neighbor.is_some_and(|material| material.0 != 0) {
                 continue;
@@ -37,5 +39,5 @@ pub fn raw_natural_cubes(
             mesh.quad(cell, face, material)?;
         }
     }
-    Ok(mesh.finish(input.key(), input.sources().clone()))
+    Ok(mesh.finish(input.key(), sources))
 }

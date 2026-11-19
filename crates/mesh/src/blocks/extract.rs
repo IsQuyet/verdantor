@@ -5,6 +5,7 @@
 
 use content::{CompiledBlock, ShapeBox, ShapePatch};
 use voxel::{BlockId, ChunkIndex};
+use world_state::{SourceManifest, SourceReadSession};
 
 use crate::{CubeFace, CubeNeighborhood, CubeQuad, MeshError, cube::visit_greedy_cubes};
 
@@ -38,7 +39,7 @@ pub fn block_mesh(
     max_output_bytes: usize,
     max_scratch_bytes: usize,
 ) -> Result<BlockMesh, MeshError> {
-    let sources = input.sources().clone();
+    let mut sources = input.new_sources();
     let empty_bytes = BlockMesh::required_bytes(&sources, 0).ok_or(MeshError::OutputBytes {
         required: usize::MAX,
         limit: max_output_bytes,
@@ -52,13 +53,20 @@ pub fn block_mesh(
     let work_budget = scratch.prepare(max_scratch_bytes)?;
     let cubes = input.cubes()?;
     let mut count = 0_usize;
-    visit_blocks(input, &cubes, scratch, work_budget, &mut |_| {
-        count = count.checked_add(1).ok_or(MeshError::OutputBytes {
-            required: usize::MAX,
-            limit: max_output_bytes,
-        })?;
-        Ok(())
-    })?;
+    visit_blocks(
+        input,
+        &cubes,
+        scratch,
+        work_budget,
+        &mut sources,
+        &mut |_| {
+            count = count.checked_add(1).ok_or(MeshError::OutputBytes {
+                required: usize::MAX,
+                limit: max_output_bytes,
+            })?;
+            Ok(())
+        },
+    )?;
     let required = BlockMesh::required_bytes(&sources, count).ok_or(MeshError::OutputBytes {
         required: usize::MAX,
         limit: max_output_bytes,
@@ -70,10 +78,17 @@ pub fn block_mesh(
         });
     }
     let mut quads = Vec::with_capacity(count);
-    visit_blocks(input, &cubes, scratch, work_budget, &mut |quad| {
-        quads.push(quad);
-        Ok(())
-    })?;
+    visit_blocks(
+        input,
+        &cubes,
+        scratch,
+        work_budget,
+        &mut sources,
+        &mut |quad| {
+            quads.push(quad);
+            Ok(())
+        },
+    )?;
     Ok(BlockMesh::new(input.key(), quads, sources))
 }
 
@@ -82,22 +97,27 @@ fn visit_blocks(
     cubes: &CubeNeighborhood,
     scratch: &mut BlockScratch,
     budget: ScratchBudget,
+    sources: &mut SourceManifest,
     visit: &mut impl FnMut(BlockQuad) -> Result<(), MeshError>,
 ) -> Result<(), MeshError> {
     let BlockScratch {
         cubes: cube_scratch,
         difference,
     } = scratch;
-    visit_greedy_cubes(cubes, cube_scratch, |quad| {
-        visit_cube(input, difference, budget, quad, visit)
+    let mut cube_sources = cubes.new_sources();
+    let mut reads = sources.read_session();
+    visit_greedy_cubes(cubes, cube_scratch, &mut cube_sources, |quad| {
+        visit_cube(input, difference, budget, quad, &mut reads, visit)
     })?;
     for index in ChunkIndex::all() {
         let cell = index.coords().map(i32::from);
-        let Some(block) = input.block(cell)?.filter(|block| block.0 != 0) else {
+        let Some(block) = input
+            .block_with(cell, &mut reads)?
+            .filter(|block| block.0 != 0)
+        else {
             continue;
         };
         let definition = input
-            .sources()
             .content()
             .block(block)
             .ok_or(MeshError::UnsupportedBlock { block })?;
@@ -105,7 +125,7 @@ fn visit_blocks(
             continue;
         };
         let shape = input
-            .shape(cell)?
+            .shape_with(cell, &mut reads)?
             .ok_or(MeshError::UnsupportedBlock { block })?;
         for patch in shape.surface_patches() {
             validate_patch(patch, block)?;
@@ -127,19 +147,34 @@ fn visit_blocks(
             if patch.min[patch.axis] == boundary {
                 let normal = face.normal();
                 let neighbor = std::array::from_fn(|axis| cell[axis] + normal[axis]);
-                collect_occlusion(input, neighbor, face, rect(quad), difference, budget)?;
+                collect_occlusion(
+                    input,
+                    neighbor,
+                    face,
+                    rect(quad),
+                    difference,
+                    budget,
+                    &mut reads,
+                )?;
             }
             visit_difference(quad, block, difference, budget, visit)?;
         }
     }
+    sources
+        .merge(&cube_sources)
+        .map_err(|error| MeshError::Source {
+            key: input.key(),
+            error,
+        })?;
     Ok(())
 }
 
-fn visit_cube(
-    input: &BlockNeighborhood,
+fn visit_cube<'input>(
+    input: &'input BlockNeighborhood,
     scratch: &mut DifferenceScratch,
     budget: ScratchBudget,
     cube: CubeQuad,
+    sources: &mut SourceReadSession<'_, 'input>,
     visit: &mut impl FnMut(BlockQuad) -> Result<(), MeshError>,
 ) -> Result<(), MeshError> {
     let quad = BlockQuad {
@@ -155,7 +190,7 @@ fn visit_cube(
     let mut cell = cube.origin().map(i32::from);
     cell[axis] -= i32::from(normal[axis] > 0);
     let block = input
-        .block(cell)?
+        .block_with(cell, sources)?
         .ok_or(MeshError::OutsideStencil { index: cell })?;
     scratch.occluders.clear();
     let [width, height] = cube.size();
@@ -164,25 +199,36 @@ fn visit_cube(
             let mut neighbor = std::array::from_fn(|axis| cell[axis] + normal[axis]);
             neighbor[u_axis] += i32::from(u);
             neighbor[v_axis] += i32::from(v);
-            collect_occlusion(input, neighbor, quad.face, rect(quad), scratch, budget)?;
+            collect_occlusion(
+                input,
+                neighbor,
+                quad.face,
+                rect(quad),
+                scratch,
+                budget,
+                sources,
+            )?;
         }
     }
     visit_difference(quad, block, scratch, budget, visit)
 }
 
-fn collect_occlusion(
-    input: &BlockNeighborhood,
+fn collect_occlusion<'input>(
+    input: &'input BlockNeighborhood,
     cell: [i32; 3],
     face: CubeFace,
     subject: Rect,
     scratch: &mut DifferenceScratch,
     budget: ScratchBudget,
+    sources: &mut SourceReadSession<'_, 'input>,
 ) -> Result<(), MeshError> {
-    let Some(block) = input.block(cell)?.filter(|block| block.0 != 0) else {
+    let Some(block) = input
+        .block_with(cell, sources)?
+        .filter(|block| block.0 != 0)
+    else {
         return Ok(());
     };
     let shape = input
-        .sources()
         .content()
         .block_shape(block)
         .ok_or(MeshError::UnsupportedBlock { block })?;

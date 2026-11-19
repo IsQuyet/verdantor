@@ -1,5 +1,6 @@
 use content::CompiledBlock;
 use voxel::{BlockId, ChunkIndex, MemoryUsage};
+use world_state::SourceManifest;
 
 use crate::MeshError;
 
@@ -25,14 +26,19 @@ pub struct CubeScratch {
 }
 
 impl CubeScratch {
-    pub(super) fn prepare(&mut self, input: &CubeNeighborhood) -> Result<(), MeshError> {
+    pub(super) fn prepare(
+        &mut self,
+        input: &CubeNeighborhood,
+        sources: &mut SourceManifest,
+    ) -> Result<(), MeshError> {
         self.reserve_storage();
-        input.decode_root(&mut self.blocks);
+        let mut sources = sources.read_session();
+        input.decode_root(&mut self.blocks, &mut sources)?;
         self.occupancy.resize(OCCUPANCY_ROWS, 0);
         self.occupancy.fill(0);
         self.faces.resize(FACE_ROWS, 0);
         self.faces.fill(0);
-        let content = input.sources().content();
+        let content = input.content();
         for index in ChunkIndex::all() {
             let block = self.blocks[index.linear()];
             if !is_cube(content.block(block), block)? {
@@ -56,7 +62,7 @@ impl CubeScratch {
                     index[axis] = face.boundary_index();
                     index[b_axis] = i32::from(b);
                     index[c_axis] = i32::from(c);
-                    if let Some(block) = input.block(index)?
+                    if let Some(block) = input.block_with(index, &mut sources)?
                         && is_cube(content.block(block), block)?
                     {
                         self.occupancy[axis * PLANE + usize::from(b) + EDGE * usize::from(c)] |=

@@ -99,6 +99,7 @@ pub(super) fn publication_fixture_for_chunks(
     let limits = SessionLimits {
         connections: count(1),
         subscriptions_per_connection: count(1),
+        held_chunks_per_subscription: count(4),
         pending_payload_bytes: count(1_000_000),
         max_wait: Duration::from_secs(5),
     };

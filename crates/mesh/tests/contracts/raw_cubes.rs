@@ -219,10 +219,13 @@ fn seven_face_dependencies_are_queried_once_and_diagonal_or_wide_stencils_are_re
     assert_eq!(calls.len(), 7);
     assert!(calls.values().all(|&count| count == 1));
     assert_eq!(input.key(), root());
-    assert_eq!(input.sources().len(), 7);
-    assert_eq!(input.sources().run_id(), run());
-    assert!(Arc::ptr_eq(input.sources().content(), &content));
-    assert_eq!(input.material([0; 3]), Ok(Some(NaturalId(0))));
+    assert!(input.new_sources().is_empty());
+    assert_eq!(input.new_sources().run_id(), run());
+    assert!(Arc::ptr_eq(input.content(), &content));
+    assert_eq!(
+        input.material([0; 3], &mut input.new_sources()),
+        Ok(Some(NaturalId(0)))
+    );
     for index in [
         [-1, 0, 31],
         [32, 31, 0],
@@ -231,7 +234,10 @@ fn seven_face_dependencies_are_queried_once_and_diagonal_or_wide_stencils_are_re
         [0, 31, -1],
         [31, 0, 32],
     ] {
-        assert_eq!(input.material(index), Ok(Some(NaturalId(1))));
+        assert_eq!(
+            input.material(index, &mut input.new_sources()),
+            Ok(Some(NaturalId(1)))
+        );
     }
     for index in [
         [-1, -1, 0],
@@ -243,7 +249,7 @@ fn seven_face_dependencies_are_queried_once_and_diagonal_or_wide_stencils_are_re
         [i32::MAX, 0, 0],
     ] {
         assert_eq!(
-            input.material(index),
+            input.material(index, &mut input.new_sources()),
             Err(MeshError::OutsideStencil { index })
         );
     }
@@ -362,18 +368,24 @@ fn world_endpoints_register_only_legal_face_neighbors_and_expose_real_cell_bound
         })
         .unwrap();
         assert_eq!(calls.len(), 4);
-        assert_eq!(input.sources().len(), 4);
-        assert_eq!(input.material([0; 3]), Ok(Some(NaturalId(1))));
+        assert!(input.new_sources().is_empty());
+        assert_eq!(
+            input.material([0; 3], &mut input.new_sources()),
+            Ok(Some(NaturalId(1)))
+        );
         for axis in 0..3 {
             let mut index = [15; 3];
             index[axis] = outside_index;
-            assert_eq!(input.material(index), Ok(None));
+            assert_eq!(input.material(index, &mut input.new_sources()), Ok(None));
             index[axis] = if outside_index == -1 { 32 } else { -1 };
-            assert_eq!(input.material(index), Ok(Some(NaturalId(1))));
+            assert_eq!(
+                input.material(index, &mut input.new_sources()),
+                Ok(Some(NaturalId(1)))
+            );
         }
         let invalid = [outside_index, outside_index, 0];
         assert_eq!(
-            input.material(invalid),
+            input.material(invalid, &mut input.new_sources()),
             Err(MeshError::OutsideStencil { index: invalid })
         );
         let mesh = raw_natural_cubes(&input, &mut scratch).unwrap();
@@ -426,7 +438,11 @@ fn shape_preserving_material_changes_keep_geometry_and_invalidate_only_natural_s
                 ColumnVersion::from_commit(CommitSeq::new(1)),
             ],
             CommitPoint::new(run(), CommitSeq::new(1)),
-            world_state::BrickChanges::uniform((CommitPoint::new(run(), CommitSeq::new(1))).seq()),
+            super::fixtures::column_changes([
+                ColumnVersion::BASELINE,
+                ColumnVersion::from_commit(CommitSeq::new(1)),
+                ColumnVersion::from_commit(CommitSeq::new(1)),
+            ]),
         )
         .unwrap(),
     );
@@ -443,7 +459,11 @@ fn shape_preserving_material_changes_keep_geometry_and_invalidate_only_natural_s
                 ColumnVersion::from_commit(CommitSeq::new(1)),
             ],
             CommitPoint::new(run(), CommitSeq::new(2)),
-            world_state::BrickChanges::uniform((CommitPoint::new(run(), CommitSeq::new(2))).seq()),
+            super::fixtures::column_changes([
+                ColumnVersion::from_commit(CommitSeq::new(2)),
+                ColumnVersion::from_commit(CommitSeq::new(1)),
+                ColumnVersion::from_commit(CommitSeq::new(1)),
+            ]),
         )
         .unwrap(),
     );
@@ -456,7 +476,10 @@ fn shape_preserving_material_changes_keep_geometry_and_invalidate_only_natural_s
     assert_eq!(old.geometry().bounds(), new.geometry().bounds());
     assert_eq!(old.materials(), &[NaturalId(1); 24]);
     assert_eq!(new.materials(), &[NaturalId(2); 24]);
-    assert_eq!(input.material([8; 3]), Ok(Some(NaturalId(1))));
+    assert_eq!(
+        input.material([8; 3], &mut input.new_sources()),
+        Ok(Some(NaturalId(1)))
+    );
     assert!(new.sources().matches(|key| Lookup::Known(&current[&key])));
 }
 
@@ -534,15 +557,21 @@ fn all_air_and_fully_occluded_inputs_return_known_empty_geometry_with_sources() 
             ))
         })
         .unwrap();
-        assert_eq!(input.material([0; 3]), Ok(Some(material)));
-        assert_eq!(input.material([-1, 0, 0]), Ok(Some(material)));
+        assert_eq!(
+            input.material([0; 3], &mut input.new_sources()),
+            Ok(Some(material))
+        );
+        assert_eq!(
+            input.material([-1, 0, 0], &mut input.new_sources()),
+            Ok(Some(material))
+        );
         let mesh = raw_natural_cubes(&input, &mut scratch).unwrap();
         assert_eq!(mesh.geometry().key(), root());
         assert!(mesh.geometry().vertices().is_empty());
         assert!(mesh.geometry().indices().is_empty());
         assert!(mesh.materials().is_empty());
         assert_eq!(mesh.geometry().bounds(), None);
-        assert_eq!(mesh.sources().len(), 7);
+        assert_eq!(mesh.sources().len(), if material.0 == 0 { 1 } else { 7 });
     }
 }
 

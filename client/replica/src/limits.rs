@@ -13,9 +13,11 @@ pub struct ReplicaLimits {
     ///
     /// 不含共享内容表、目录分配器开销、外部旧视图及外部候选引用。
     pub staged_bytes: NonZeroUsize,
-    /// 发布视图和单个准备中候选各自允许的区域数，也约束范围交接的退出条目数。
+    /// 发布视图和单个候选各自的持有区域数（含缓存）与维护合同区域数上限。
+    ///
+    /// 同时约束范围交接的退出条目数，丢弃载荷不能使维护合同无界增长。
     pub confirmed_chunks: NonZeroUsize,
-    /// 发布视图和单个准备中候选各自的区域载荷计费上限。
+    /// 发布视图和单个候选各自的全部持有载荷计费上限，包含未维护缓存。
     pub confirmed_bytes: NonZeroUsize,
     /// 从本批首个清单或区域到达起的等待预算，重复消息不会续期。
     pub max_wait: Duration,
@@ -26,6 +28,10 @@ pub struct ReplicaLimits {
 pub struct ClientLimits {
     /// 包括尚待取消完成的组数，控制背压不能使取消目录无界增长。
     pub groups: NonZeroUsize,
+    /// 等待可靠控制流接纳的实际客户端事实条目上限。
+    pub pending_facts: NonZeroUsize,
+    /// 待发事实的内联条目与区域列表总字节上限，不含队列分配器开销。
+    pub pending_fact_bytes: NonZeroUsize,
     /// 每次更新最多接收的控制消息数。
     pub receive_control: NonZeroUsize,
     /// 每次更新最多接收的区域结果数。

@@ -7,11 +7,12 @@ mod assembly;
 mod connection;
 mod driver;
 mod error;
+mod facts;
 mod identity;
 mod limits;
 mod view;
 
-pub use assembly::{AdoptOutcome, ReceiveOutcome, Replica, ReplicaStats, SyncState};
+pub use assembly::{AdoptOutcome, ExitPolicy, ReceiveOutcome, Replica, ReplicaStats, SyncState};
 pub use connection::{ClientSession, ConnectionStatus};
 pub use driver::{ClientSet, install_client};
 pub use error::{ClientError, ClientFault, ReplicaError};

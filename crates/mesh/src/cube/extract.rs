@@ -1,4 +1,5 @@
 use content::{SurfaceId, TexturePeriod};
+use world_state::SourceManifest;
 
 use crate::MeshError;
 
@@ -32,19 +33,21 @@ pub fn greedy_cubes(
     scratch: &mut CubeScratch,
 ) -> Result<CubeMesh, MeshError> {
     let mut quads = Vec::new();
-    visit_greedy_cubes(input, scratch, |quad| {
+    let mut sources = input.new_sources();
+    visit_greedy_cubes(input, scratch, &mut sources, |quad| {
         quads.push(quad);
         Ok(())
     })?;
-    Ok(CubeMesh::new(input.key(), quads, input.sources().clone()))
+    Ok(CubeMesh::new(input.key(), quads, sources))
 }
 
 pub(crate) fn visit_greedy_cubes(
     input: &CubeNeighborhood,
     scratch: &mut CubeScratch,
+    sources: &mut SourceManifest,
     mut visit: impl FnMut(CubeQuad) -> Result<(), MeshError>,
 ) -> Result<(), MeshError> {
-    scratch.prepare(input)?;
+    scratch.prepare(input, sources)?;
     for face in CubeFace::ALL {
         for depth in 0..CHUNK {
             merge_plane(input, scratch, face, depth, &mut visit)?;
@@ -124,7 +127,6 @@ fn draw(
 ) -> Result<Draw, MeshError> {
     let block = scratch.block(cell);
     let cube = input
-        .sources()
         .content()
         .cube(block)
         .ok_or(MeshError::UnsupportedBlock { block })?;

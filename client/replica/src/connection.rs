@@ -6,12 +6,13 @@ use net::{
     ClientControl, ClientTransport, ReceiveError, SendRejected, ServerControl, SessionId,
     SubscriptionId,
 };
-use space::VoxelBox;
+use space::{ChunkKey, VoxelBox};
 use world_state::WorldRun;
 
 use crate::{
-    AdoptOutcome, ClientError, ClientFault, ClientLimits, GroupId, PreparedBatch, Replica,
-    ReplicaError, SyncState,
+    AdoptOutcome, ClientError, ClientFault, ClientLimits, ExitPolicy, GroupId, PreparedBatch,
+    Replica, ReplicaError, SyncState,
+    facts::{Fact, Facts},
 };
 
 /// 连接生命周期状态，数据完整性仍由各组副本表达。
@@ -44,7 +45,6 @@ struct Group {
     sent: Option<SubscriptionId>,
     sent_interest: Option<Interest>,
     resync_retirement: bool,
-    installed: Option<net::BatchId>,
     attempts: usize,
 }
 
@@ -62,6 +62,7 @@ pub struct ClientSession {
     limits: ClientLimits,
     link: Link,
     groups: BTreeMap<GroupId, Group>,
+    facts: Facts,
 }
 
 impl ClientSession {
@@ -83,6 +84,7 @@ impl ClientSession {
             limits,
             link: Link::Online(Box::new(transport)),
             groups: BTreeMap::new(),
+            facts: Facts::default(),
         }
     }
 
@@ -157,7 +159,6 @@ impl ClientSession {
                     sent: None,
                     sent_interest: None,
                     resync_retirement: false,
-                    installed: None,
                     attempts: 0,
                 },
             );
@@ -179,6 +180,60 @@ impl ClientSession {
         true
     }
 
+    /// 设置后续采用的范围退出载荷策略，缓存仍计入本组持有预算。
+    pub fn set_exit_policy(&mut self, id: GroupId, policy: ExitPolicy) -> bool {
+        let Some(group) = self.groups.get_mut(&id) else {
+            return false;
+        };
+        group.replica.set_exit_policy(policy);
+        true
+    }
+
+    /// 实际丢弃本组持有的载荷，不改变维护合同或世界观察切点。
+    ///
+    /// # Errors
+    ///
+    /// 连接结束、事实身份耗尽或待发事实容量不足时不丢弃任何载荷。
+    pub fn discard(&mut self, id: GroupId, mut keys: Vec<ChunkKey>) -> Result<usize, ClientError> {
+        if self.status() != ConnectionStatus::Online {
+            return Err(ClientError::ConnectionClosed);
+        }
+        let Some(group) = self.groups.get(&id) else {
+            return Ok(0);
+        };
+        if group.desired.is_none()
+            || group.sent != Some(group.replica.subscription())
+            || group.replica.confirmed().subscription() != group.replica.subscription()
+        {
+            return Err(ClientError::InactiveGroup);
+        }
+        keys.sort_unstable_by_key(|key| (key.space().0, key.coords()));
+        keys.dedup();
+        keys.retain(|&key| {
+            matches!(
+                group.replica.confirmed().held_snapshot(key),
+                voxel::Lookup::Known(_)
+            )
+        });
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        if !self.facts.reserves(self.next_fact) {
+            return Err(ClientError::CounterExhausted);
+        }
+        let count = keys.len();
+        let fact = Fact::Discarded {
+            subscription: group.replica.subscription(),
+            keys: keys.clone().into_boxed_slice(),
+        };
+        self.facts.check(&fact, self.limits)?;
+        if let Some(group) = self.groups.get_mut(&id) {
+            group.replica.discard(&keys);
+        }
+        self.facts.push(fact);
+        Ok(count)
+    }
+
     /// 取得本组只读副本，重订阅等待时仍可读到此前完整确认状态。
     #[must_use]
     pub fn replica(&self, id: GroupId) -> Option<&Replica> {
@@ -198,7 +253,7 @@ impl ClientSession {
 
     /// 应用层在采用阶段为本组准备候选，不在接收阶段自动发布。
     ///
-    /// 上次采用回执尚未交给传输时暂不准备下一批，每组最多保留一条待发事实。
+    /// 上次采用回执尚未交给传输时暂不准备下一批，其他丢弃事实由连接有界排队。
     ///
     /// # Errors
     ///
@@ -209,7 +264,7 @@ impl ClientSession {
         now: Instant,
     ) -> Result<Option<PreparedBatch>, ReplicaError> {
         let result = self.groups.get_mut(&id).map_or(Ok(None), |group| {
-            if group.installed.is_some() {
+            if self.facts.installed(group.replica.subscription()) {
                 Ok(None)
             } else {
                 group.replica.prepare(now)
@@ -227,22 +282,30 @@ impl ClientSession {
     ///
     /// # Errors
     ///
-    /// 候选等待超时则不发布，连接层安排重新同步。失效凭证返回 Stale。
+    /// 事实容量或身份不足时返回 FactCapacity，不发布且可重新准备候选。
+    /// 事实预检通过后，失效凭证返回 Stale。候选超时则安排重新同步。
     pub fn adopt(
         &mut self,
         id: GroupId,
         candidate: PreparedBatch,
         now: Instant,
     ) -> Result<AdoptOutcome, ReplicaError> {
+        let fact = Fact::Installed {
+            batch: candidate.id(),
+            discarded: candidate.discarded.clone(),
+        };
+        if !self.facts.reserves(self.next_fact) || self.facts.check(&fact, self.limits).is_err() {
+            return Err(ReplicaError::FactCapacity);
+        }
         let result = if let Some(group) = self.groups.get_mut(&id) {
             group.replica.adopt(candidate, now)
         } else {
             Ok(AdoptOutcome::Stale)
         };
         match result {
-            Ok(AdoptOutcome::Applied(batch)) => {
+            Ok(AdoptOutcome::Applied(_)) => {
+                self.facts.push(fact);
                 if let Some(group) = self.groups.get_mut(&id) {
-                    group.installed = Some(batch);
                     group.attempts = 0;
                 }
             }
@@ -272,7 +335,10 @@ impl ClientSession {
     fn handle_error(&mut self, id: GroupId, error: ReplicaError) {
         if !matches!(
             error,
-            ReplicaError::BaseMismatch | ReplicaError::Capacity | ReplicaError::TimedOut
+            ReplicaError::BaseMismatch
+                | ReplicaError::Capacity
+                | ReplicaError::TimedOut
+                | ReplicaError::FactCapacity
         ) {
             self.fail(ClientFault::Replica { group: id, error });
         }
@@ -389,19 +455,17 @@ impl ClientSession {
         order.sort_unstable();
         let mut budget = self.limits.send_control.get();
         // 已采用事实先于任何订阅退役，采用后同帧移动也不会丢失旧生命周期的回执。
-        for group in self.groups.values_mut() {
-            if let Some(batch) = group.installed {
-                if budget == 0 {
-                    return Ok(());
-                }
-                let fact = self.next_fact.ok_or(ClientFault::CounterExhausted)?;
-                if !send_one(&mut self.link, ClientControl::Installed { fact, batch })? {
-                    return Ok(());
-                }
-                group.installed = None;
-                self.next_fact = fact.checked_add(1);
-                budget -= 1;
+        while let Some(pending) = self.facts.front() {
+            if budget == 0 {
+                return Ok(());
             }
+            let fact = self.next_fact.ok_or(ClientFault::CounterExhausted)?;
+            if !send_one(&mut self.link, pending.control(fact))? {
+                return Ok(());
+            }
+            self.facts.pop();
+            self.next_fact = fact.checked_add(1);
+            budget -= 1;
         }
         for (_, id) in order {
             let Some(group) = self.groups.get_mut(&id) else {
@@ -483,11 +547,158 @@ fn send_one(link: &mut Link, message: ClientControl) -> Result<bool, ClientFault
 mod tests {
     use std::num::NonZeroUsize;
 
+    use net::ServerTransport;
     use space::{SpaceId, WorldPos};
     use world_state::{RunEpoch, WorldId};
 
     use super::*;
     use crate::ReplicaLimits;
+
+    fn established_client() -> (ClientSession, net::LocalServer, SubscriptionId, ChunkKey) {
+        let min = NonZeroUsize::MIN;
+        let count = NonZeroUsize::new(8).unwrap();
+        let queue = net::QueueLimits {
+            messages: count,
+            bytes: NonZeroUsize::new(1_000_000).unwrap(),
+        };
+        let (transport, mut server) = net::local_connection(net::LocalLimits {
+            requests: queue,
+            control: queue,
+            chunks: queue,
+        });
+        let run = WorldRun {
+            world: WorldId::new(uuid::Uuid::from_u128(1)),
+            epoch: RunEpoch::FIRST,
+        };
+        let content = Arc::new(content::compile(&[]).unwrap());
+        let limits = ClientLimits {
+            groups: min,
+            pending_facts: count,
+            pending_fact_bytes: queue.bytes,
+            receive_control: count,
+            receive_chunks: count,
+            send_control: count,
+            resync_attempts: min,
+            replica: ReplicaLimits {
+                pending_batches: count,
+                chunks_per_batch: count,
+                staged_chunks: count,
+                staged_bytes: queue.bytes,
+                confirmed_chunks: count,
+                confirmed_bytes: queue.bytes,
+                max_wait: std::time::Duration::from_secs(5),
+            },
+        };
+        let mut client = ClientSession::new(
+            run,
+            Arc::clone(&content),
+            SessionId::new(uuid::Uuid::from_u128(2)),
+            limits,
+            transport,
+        );
+        let key = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        let bounds = VoxelBox::new(key.origin(), key.origin()).unwrap();
+        let subscription = client.request(GroupId(0), bounds, bounds, 0).unwrap();
+        client.send();
+        server.try_receive().unwrap();
+        let batch = net::BatchId::new(subscription, NonZeroU64::MIN);
+        server
+            .try_send_control(ServerControl::Manifest(
+                net::BatchManifest::new(
+                    batch,
+                    net::BatchChange::Snapshot {
+                        at: world_state::CommitPoint::baseline(run),
+                    },
+                    vec![key],
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        server
+            .try_send_chunk(net::ChunkResult {
+                batch,
+                snapshot: world_state::ChunkSnapshot::baseline(
+                    run,
+                    key,
+                    world_state::GenerationId::from_hash(blake3::hash(b"fact-exhaustion")),
+                    content::ContentChunk::new(
+                        content,
+                        voxel::ChunkData::uniform(voxel::VoxelSample::AIR),
+                    )
+                    .unwrap(),
+                ),
+            })
+            .unwrap();
+        let now = Instant::now();
+        client.receive(now);
+        let ready = client.prepare(GroupId(0), now).unwrap().unwrap();
+        client.adopt(GroupId(0), ready, now).unwrap();
+        client.send();
+        server.try_receive().unwrap();
+        (client, server, subscription, key)
+    }
+
+    // 最后事实号可分配给已发生的丢弃，待发槽占用此号后不能再采用新事实。
+    #[test]
+    fn final_fact_sequence_is_reserved_before_mutating_held_state() {
+        let (mut client, mut server, subscription, key) = established_client();
+        client.next_fact = Some(NonZeroU64::MAX);
+        assert_eq!(client.discard(GroupId(0), vec![key]), Ok(1));
+        let batch = net::BatchId::new(subscription, NonZeroU64::new(2).unwrap());
+        let run = client.run;
+        server
+            .try_send_control(ServerControl::Manifest(
+                net::BatchManifest::new(
+                    batch,
+                    net::BatchChange::Delta {
+                        base: world_state::CommitPoint::baseline(run),
+                        target: world_state::CommitPoint::new(run, world_state::CommitSeq::new(1)),
+                    },
+                    vec![],
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        let now = Instant::now();
+        client.receive(now);
+        let old = Arc::clone(client.replica(GroupId(0)).unwrap().confirmed());
+        let ready = client.prepare(GroupId(0), now).unwrap().unwrap();
+        assert_eq!(
+            client.adopt(GroupId(0), ready, now),
+            Err(ReplicaError::FactCapacity)
+        );
+        assert!(Arc::ptr_eq(
+            client.replica(GroupId(0)).unwrap().confirmed(),
+            &old
+        ));
+        client.send();
+        assert_eq!(
+            server.try_receive().unwrap(),
+            ClientControl::Discarded {
+                fact: NonZeroU64::MAX,
+                subscription,
+                keys: vec![key].into_boxed_slice()
+            }
+        );
+        assert!(client.next_fact.is_none());
+    }
+
+    // 耗尽事实号时拒绝丢弃并保持当前确认视图，不复用过去的事实身份。
+    #[test]
+    fn exhausted_fact_sequence_rejects_discard_without_changing_confirmation() {
+        let (mut client, _server, _, key) = established_client();
+        client.next_fact = None;
+        let old = Arc::clone(client.replica(GroupId(0)).unwrap().confirmed());
+        assert_eq!(
+            client.discard(GroupId(0), vec![key]),
+            Err(ClientError::CounterExhausted)
+        );
+        assert!(Arc::ptr_eq(
+            client.replica(GroupId(0)).unwrap().confirmed(),
+            &old
+        ));
+        assert!(matches!(old.snapshot(key), voxel::Lookup::Known(_)));
+    }
 
     // 最后一个订阅号可使用且耗尽后保留原需求而不回绕。
     #[test]
@@ -504,6 +715,8 @@ mod tests {
         });
         let limits = ClientLimits {
             groups: min,
+            pending_facts: min,
+            pending_fact_bytes: NonZeroUsize::new(1_000_000).unwrap(),
             receive_control: min,
             receive_chunks: min,
             send_control: min,

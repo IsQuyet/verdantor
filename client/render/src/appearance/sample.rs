@@ -1,6 +1,7 @@
 use mesh::{ChunkNeighborhood, NATURAL_HALO, NaturalMesh, RawNaturalMesh};
 use space::CHUNK_LEVEL;
-use voxel::NaturalId;
+use voxel::{NaturalId, NaturalSample};
+use world_state::SourceManifest;
 
 use super::{
     AppearanceError, MaterialInfluence,
@@ -21,13 +22,13 @@ const _: () = assert!(NATURAL_HALO as usize >= KERNEL_WIDTH / 2);
 #[derive(Default)]
 pub(crate) struct AppearanceScratch {
     grid: Vec<NaturalId>,
+    decoded: Vec<NaturalSample>,
     combined: Vec<(NaturalId, f64)>,
 }
 
 impl AppearanceScratch {
     pub(crate) fn surface(
         &mut self,
-        input: &ChunkNeighborhood,
         mesh: &NaturalMesh,
         max_heap_bytes: usize,
     ) -> Result<MixtureResult, AppearanceError> {
@@ -35,7 +36,6 @@ impl AppearanceScratch {
         if mesh.geometry().vertices().is_empty() {
             return result.finish();
         }
-        self.prepare(input)?;
         for (index, vertex) in mesh.geometry().vertices().iter().enumerate() {
             self.vertex(
                 vertex.cell(),
@@ -66,23 +66,21 @@ impl AppearanceScratch {
         result.finish()
     }
 
-    fn prepare(&mut self, input: &ChunkNeighborhood) -> Result<(), AppearanceError> {
-        self.grid.clear();
-        self.grid.reserve(EDGE.pow(3));
-        let end = (1_i32 << CHUNK_LEVEL) + RADIUS;
-        for z in -RADIUS..end {
-            for y in -RADIUS..end {
-                for x in -RADIUS..end {
-                    self.grid.push(
-                        input
-                            .natural([x, y, z])
-                            .map_err(AppearanceError::Sample)?
-                            .sample
-                            .material(),
-                    );
-                }
-            }
+    pub(crate) fn prepare_surface(
+        &mut self,
+        input: &ChunkNeighborhood,
+        mesh: &NaturalMesh,
+        sources: &mut SourceManifest,
+    ) -> Result<(), AppearanceError> {
+        if mesh.geometry().vertices().is_empty() {
+            return Ok(());
         }
+        input
+            .decode_natural(&mut self.decoded, sources)
+            .map_err(AppearanceError::Sample)?;
+        self.grid.clear();
+        self.grid
+            .extend(self.decoded.iter().map(|sample| sample.material()));
         Ok(())
     }
 
@@ -197,6 +195,7 @@ mod tests {
         }
         AppearanceScratch {
             grid,
+            decoded: Vec::new(),
             combined: Vec::new(),
         }
     }

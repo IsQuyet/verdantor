@@ -20,7 +20,9 @@ pub enum BatchChange {
         /// 完整采用本批后到达的观察切点。
         target: CommitPoint,
     },
-    /// 维护范围交接，退出项在基底切点结束维护，保留项共同推进目标切点。
+    /// 维护与持有交接，退出项在基底切点结束维护，保留项共同推进目标切点。
+    ///
+    /// 允许维护集合和切点都不变、仅重新交付已丢弃载荷，不要求伪造范围变化。
     Range {
         /// 已确认维护集合的观察切点。
         base: CommitPoint,
@@ -206,6 +208,17 @@ pub enum ClientControl {
         fact: NonZeroU64,
         /// 已实际采用的批次。
         batch: BatchId,
+        /// 本次采用屏障同时实际丢弃的退出区域，不含仍保留的缓存。
+        discarded: Box<[ChunkKey]>,
+    },
+    /// 客户端实际丢弃载荷，维护合同保持不变，仍需要的区域由服务端补齐。
+    Discarded {
+        /// 与安装共用的连接内连续事实顺序。
+        fact: NonZeroU64,
+        /// 持有账所属订阅。
+        subscription: SubscriptionId,
+        /// 已实际丢弃的唯一区域集合。
+        keys: Box<[ChunkKey]>,
     },
     /// 取消整个订阅生命周期，不删改在途事务的必要集合。
     Cancel(SubscriptionId),

@@ -77,6 +77,7 @@ fn server_config(run: WorldRun) -> ServerConfig {
         sessions: SessionLimits {
             connections: count(1),
             subscriptions_per_connection: count(1),
+            held_chunks_per_subscription: count(64),
             pending_payload_bytes: count(4_000_000),
             max_wait: Duration::from_secs(15),
         },
@@ -85,6 +86,8 @@ fn server_config(run: WorldRun) -> ServerConfig {
 fn client_limits() -> ClientLimits {
     ClientLimits {
         groups: count(1),
+        pending_facts: count(64),
+        pending_fact_bytes: count(1_000_000),
         receive_control: count(8),
         receive_chunks: count(32),
         send_control: count(4),

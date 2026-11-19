@@ -1,11 +1,14 @@
 use std::sync::Arc;
 
-use content::{CompiledShape, ShapeBox};
+use content::{CompiledContent, CompiledShape, ShapeBox};
 use space::{ChunkKey, SpaceError};
 use voxel::{BlockId, BrickView, ChunkIndex, ColumnKind, Lookup};
-use world_state::{ChunkSnapshot, SourceManifest};
+use world_state::{ChunkSnapshot, SourceManifest, SourceReadSession};
 
-use crate::{CubeNeighborhood, MeshError, neighborhood::read_snapshot};
+use crate::{
+    CubeNeighborhood, MeshError,
+    neighborhood::{check_snapshot_context, read_snapshot},
+};
 
 const OFFSETS: [i64; 3] = [-1, 0, 1];
 const SOURCE_COUNT: usize = 27;
@@ -18,7 +21,6 @@ const SOURCE_COUNT: usize = 27;
 pub struct BlockNeighborhood {
     root: ChunkSnapshot,
     neighbors: [Option<ChunkSnapshot>; SOURCE_COUNT],
-    sources: SourceManifest,
 }
 
 impl BlockNeighborhood {
@@ -54,11 +56,6 @@ impl BlockNeighborhood {
         faces_only: bool,
     ) -> Result<Self, MeshError> {
         let root = read_snapshot(key, &mut lookup)?;
-        let mut sources =
-            SourceManifest::new(root.changed_at().run(), Arc::clone(root.data().content()));
-        sources
-            .record(&root, ColumnKind::Block)
-            .map_err(|error| MeshError::Source { key, error })?;
         let mut neighbors = std::array::from_fn(|_| None);
         for dz in OFFSETS {
             for dy in OFFSETS {
@@ -74,21 +71,12 @@ impl BlockNeighborhood {
                         Err(error) => return Err(MeshError::Space(error)),
                     };
                     let snapshot = read_snapshot(neighbor, &mut lookup)?;
-                    sources
-                        .record(&snapshot, ColumnKind::Block)
-                        .map_err(|error| MeshError::Source {
-                            key: neighbor,
-                            error,
-                        })?;
+                    check_snapshot_context(&root, &snapshot)?;
                     neighbors[slot(offset)] = Some(snapshot);
                 }
             }
         }
-        Ok(Self {
-            root,
-            neighbors,
-            sources,
-        })
+        Ok(Self { root, neighbors })
     }
 
     /// 本次面片的所有者与局部坐标原点。
@@ -97,13 +85,40 @@ impl BlockNeighborhood {
         self.root.key()
     }
 
-    /// 已冻结的合法方块列与唯一内容解释，不登记其他列或世界外区域。
+    /// 建立绑定本次解释上下文的空清单，采样时显式登记实际读取。
     #[must_use]
-    pub const fn sources(&self) -> &SourceManifest {
-        &self.sources
+    pub fn new_sources(&self) -> SourceManifest {
+        SourceManifest::new(
+            self.root.changed_at().run(),
+            Arc::clone(self.root.data().content()),
+        )
     }
 
-    /// 完整持有的 `ChunkData` 载荷之和，不跨快照共享扣重，不含内容表和对象元数据。
+    /// 为尚未开始读取的阻塞任务建立保守唤醒订阅，不作为成功结果的实际读集。
+    ///
+    /// # Errors
+    ///
+    /// 运行或内容解释冲突时拒绝。
+    pub fn wake_sources(&self) -> Result<SourceManifest, MeshError> {
+        let mut sources = self.new_sources();
+        for snapshot in std::iter::once(&self.root).chain(self.neighbors.iter().flatten()) {
+            sources
+                .record(snapshot, ColumnKind::Block)
+                .map_err(|error| MeshError::Source {
+                    key: snapshot.key(),
+                    error,
+                })?;
+        }
+        Ok(sources)
+    }
+
+    /// 本次冻结输入的唯一内容解释上下文。
+    #[must_use]
+    pub const fn content(&self) -> &Arc<CompiledContent> {
+        self.root.data().content()
+    }
+
+    /// 完整持有的区域数据与 Brick 历史载荷之和，不跨快照共享扣重，不含内容表和对象元数据。
     ///
     /// None 表示计费溢出，不能按零字节接纳。
     #[must_use]
@@ -111,7 +126,7 @@ impl BlockNeighborhood {
         std::iter::once(&self.root)
             .chain(self.neighbors.iter().flatten())
             .try_fold(0_usize, |used, snapshot| {
-                used.checked_add(snapshot.data().data().memory_usage().total_bytes())
+                used.checked_add(snapshot.payload_bytes())
             })
     }
 
@@ -122,10 +137,22 @@ impl BlockNeighborhood {
     /// # Errors
     ///
     /// 超出一格边带返回 `OutsideStencil`，合法但未冻结的区域返回 `MissingChunk`。
-    pub fn block(&self, index: [i32; 3]) -> Result<Option<BlockId>, MeshError> {
+    pub fn block(
+        &self,
+        index: [i32; 3],
+        sources: &mut SourceManifest,
+    ) -> Result<Option<BlockId>, MeshError> {
         if index.into_iter().any(|value| !(-1..=32).contains(&value)) {
             return Err(MeshError::OutsideStencil { index });
         }
+        self.block_with(index, &mut sources.read_session())
+    }
+
+    pub(crate) fn block_with<'input>(
+        &'input self,
+        index: [i32; 3],
+        sources: &mut SourceReadSession<'_, 'input>,
+    ) -> Result<Option<BlockId>, MeshError> {
         let pos = match self.key().origin().checked_offset(index.map(i64::from)) {
             Ok(pos) => pos,
             Err(SpaceError::CoordinateOverflow) => return Ok(None),
@@ -134,6 +161,9 @@ impl BlockNeighborhood {
         let key = ChunkKey::containing(pos);
         let snapshot = self.snapshot(key).ok_or(MeshError::MissingChunk { key })?;
         let (position, local) = ChunkIndex::containing(pos).split();
+        sources
+            .record_brick(snapshot, ColumnKind::Block, position)
+            .map_err(|error| MeshError::Source { key, error })?;
         let block = match snapshot.data().data().block_brick(position) {
             BrickView::Uniform(block) => block,
             BrickView::Mixed(brick) => brick.get(local),
@@ -148,12 +178,26 @@ impl BlockNeighborhood {
     /// # Errors
     ///
     /// 采样失败，或非零方块不能由冻结内容解释时拒绝。
-    pub fn shape(&self, index: [i32; 3]) -> Result<Option<&CompiledShape>, MeshError> {
-        let Some(block) = self.block(index)?.filter(|block| block.0 != 0) else {
+    pub fn shape(
+        &self,
+        index: [i32; 3],
+        sources: &mut SourceManifest,
+    ) -> Result<Option<&CompiledShape>, MeshError> {
+        self.shape_with(index, &mut sources.read_session())
+    }
+
+    pub(crate) fn shape_with<'input>(
+        &'input self,
+        index: [i32; 3],
+        sources: &mut SourceReadSession<'_, 'input>,
+    ) -> Result<Option<&'input CompiledShape>, MeshError> {
+        let Some(block) = self
+            .block_with(index, sources)?
+            .filter(|block| block.0 != 0)
+        else {
             return Ok(None);
         };
-        self.sources
-            .content()
+        self.content()
             .block_shape(block)
             .map(Some)
             .ok_or(MeshError::UnsupportedBlock { block })
@@ -166,8 +210,24 @@ impl BlockNeighborhood {
     /// # Errors
     ///
     /// 与 `shape` 相同，不绕过冻结边带和内容校验。
-    pub fn shape_boxes(&self, index: [i32; 3]) -> Result<Option<&[ShapeBox]>, MeshError> {
-        Ok(self.shape(index)?.map(CompiledShape::boxes))
+    pub fn shape_boxes(
+        &self,
+        index: [i32; 3],
+        sources: &mut SourceManifest,
+    ) -> Result<Option<&[ShapeBox]>, MeshError> {
+        Ok(self.shape(index, sources)?.map(CompiledShape::boxes))
+    }
+
+    pub(crate) fn shape_boxes_with<'input>(
+        &'input self,
+        index: [i32; 3],
+        sources: &mut SourceReadSession<'_, 'input>,
+    ) -> Result<Option<&'input [ShapeBox]>, MeshError> {
+        Ok(self.shape_with(index, sources)?.map(CompiledShape::boxes))
+    }
+
+    pub(crate) fn snapshot_count(&self) -> usize {
+        1 + self.neighbors.iter().flatten().count()
     }
 
     pub(super) fn cubes(&self) -> Result<CubeNeighborhood, MeshError> {

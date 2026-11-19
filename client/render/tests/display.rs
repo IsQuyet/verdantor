@@ -1,5 +1,7 @@
 //! 使用公开确认副本构造真实输入，核对显示票号、渐进采用、容量与取消。
 
+mod support;
+
 use std::{
     num::{NonZeroU64, NonZeroUsize},
     sync::{Arc, mpsc},
@@ -26,6 +28,8 @@ use world_state::{
     ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, ContextStatus, GenerationId, RunEpoch,
     WorldId, WorldRun,
 };
+
+use support::column_changes;
 
 const MODES: [NaturalView; 3] = [
     NaturalView::Surface(NaturalMethod::SurfaceNets),
@@ -66,7 +70,20 @@ fn 同一确认输入可切换三种显示且相同模式不触发重建() {
                 assert!(current.mesh().surface().is_none());
                 let raw = current.mesh().raw_cubes().unwrap();
                 assert!(!raw.geometry().indices().is_empty());
-                assert_eq!(raw.sources().len(), 7);
+                // y<8 的根块占据仅触及 -Y，不读取 +Y，其余四个面和根块都有实读。
+                let unread = key(0).checked_offset([0, 1, 0]).unwrap();
+                assert!(raw.sources().matches(|source| if source == unread {
+                    Lookup::NotResident
+                } else {
+                    input.snapshot(source)
+                }));
+                for required in face_keys().into_iter().filter(|&source| source != unread) {
+                    assert!(!raw.sources().matches(|source| if source == required {
+                        Lookup::NotResident
+                    } else {
+                        input.snapshot(source)
+                    }));
+                }
             }
         }
         display.set_mode(mode).unwrap();
@@ -352,14 +369,7 @@ fn view_with_keys(
             } else {
                 CommitPoint::baseline(run)
             },
-            world_state::BrickChanges::uniform(
-                (if key == crate::key(0) {
-                    at
-                } else {
-                    CommitPoint::baseline(run)
-                })
-                .seq(),
-            ),
+            column_changes(versions),
         )
         .unwrap();
         replica
@@ -439,14 +449,15 @@ fn data_view(
             } else {
                 CommitPoint::baseline(run())
             },
-            world_state::BrickChanges::uniform(
-                (if key == root {
-                    point
-                } else {
-                    CommitPoint::baseline(run())
-                })
-                .seq(),
-            ),
+            column_changes(if key == root {
+                [
+                    ColumnVersion::from_commit(CommitSeq::new(seq)),
+                    ColumnVersion::BASELINE,
+                    ColumnVersion::BASELINE,
+                ]
+            } else {
+                [ColumnVersion::BASELINE; 3]
+            }),
         )
         .unwrap();
         replica
@@ -714,7 +725,19 @@ fn 缺全部对角仍可从同一确认输入构建原始格盒而曲面继续�
                 let current = record(&display, key(0));
                 let raw = current.mesh().raw_cubes().unwrap();
                 assert!(!raw.geometry().indices().is_empty());
-                assert_eq!(current.mesh().sources().len(), keys.len());
+                let unread = key(0).checked_offset([0, 1, 0]).unwrap();
+                assert!(raw.sources().matches(|source| if source == unread {
+                    Lookup::NotResident
+                } else {
+                    input.snapshot(source)
+                }));
+                for &required in keys.iter().filter(|&&source| source != unread) {
+                    assert!(!raw.sources().matches(|source| if source == required {
+                        Lookup::NotResident
+                    } else {
+                        input.snapshot(source)
+                    }));
+                }
                 assert!(current.mesh().sources().matches(|key| input.snapshot(key)));
                 assert_eq!(display.stats().waiting, 0);
                 assert_eq!(display.issue(key(0)), None);
@@ -1527,4 +1550,123 @@ fn 无效目标预检失败不改变已有需求或显示() {
             .indices()
             .is_empty()
     );
+}
+
+fn view_with_brick_change(
+    baseline: &Arc<ConfirmedView>,
+    changed_key: ChunkKey,
+    column: voxel::ColumnKind,
+    position: BrickPosition,
+) -> Arc<ConfirmedView> {
+    let keys = (-1..=1)
+        .flat_map(|z| (-1..=1).flat_map(move |y| (-1..=1).map(move |x| [x, y, z])))
+        .map(|offset| key(0).checked_offset(offset).unwrap())
+        .collect::<Vec<_>>();
+    let Lookup::Known(root) = baseline.snapshot(key(0)) else {
+        panic!("根块已知")
+    };
+    let subscription =
+        SubscriptionId::new(SessionId::new(uuid::Uuid::from_u128(909)), NonZeroU64::MIN);
+    let batch = BatchId::new(subscription, NonZeroU64::MIN);
+    let mut replica = Replica::new(
+        run(),
+        Arc::clone(root.data().content()),
+        subscription,
+        ReplicaLimits {
+            pending_batches: count(2),
+            chunks_per_batch: count(27),
+            staged_chunks: count(27),
+            staged_bytes: count(8_000_000),
+            confirmed_chunks: count(27),
+            confirmed_bytes: count(8_000_000),
+            max_wait: Duration::from_secs(20),
+        },
+    );
+    let now = Instant::now();
+    let sequence = CommitSeq::new(2);
+    let at = CommitPoint::new(run(), sequence);
+    replica
+        .receive_control(
+            ServerControl::Manifest(
+                BatchManifest::new(batch, BatchChange::Snapshot { at }, keys.clone()).unwrap(),
+            ),
+            now,
+        )
+        .unwrap();
+    for requested in keys {
+        let Lookup::Known(original) = baseline.snapshot(requested) else {
+            panic!("完整输入")
+        };
+        let snapshot = if requested == changed_key {
+            let mut masks = [0; 3];
+            masks[column.index()] = 1 << position.linear();
+            let mut columns = original.column_versions();
+            columns[column.index()] = ColumnVersion::from_commit(sequence);
+            ChunkSnapshot::new(
+                requested,
+                original.generation(),
+                original.data().clone(),
+                columns,
+                at,
+                original.brick_changes().advanced(sequence, masks).unwrap(),
+            )
+            .unwrap()
+        } else {
+            original.clone()
+        };
+        replica
+            .receive_chunk(ChunkResult { batch, snapshot }, now)
+            .unwrap();
+    }
+    let ready = replica.prepare(now).unwrap().unwrap();
+    replica.adopt(ready, now).unwrap();
+    Arc::clone(replica.confirmed())
+}
+
+// 显示直接复用同一实际读集：邻块内部变化不重建，边带或根块变化会补建。
+#[test]
+fn display_rebuilds_only_when_actual_brick_dependencies_change() {
+    let baseline = view(run(), Some(8), 1, 1, true, 0);
+    let neighbor = key(0).checked_offset([1, 0, 0]).unwrap();
+    for method in [NaturalMethod::SurfaceNets, NaturalMethod::MarchingCubes] {
+        for (changed_key, column, position, rebuild) in [
+            (neighbor, voxel::ColumnKind::Natural, [1; 3], false),
+            (neighbor, voxel::ColumnKind::Natural, [0, 1, 1], true),
+            (key(0), voxel::ColumnKind::Natural, [1; 3], true),
+            (key(0), voxel::ColumnKind::Liquid, [1; 3], false),
+        ] {
+            let mut display = NaturalDisplay::new(run(), pool(), limits());
+            display.set_mode(NaturalView::Surface(method)).unwrap();
+            display
+                .set_targets(key(0), &[target(key(0), &baseline)])
+                .unwrap();
+            await_mesh(&mut display, key(0));
+            let first = record(&display, key(0)).clone();
+            let changed = view_with_brick_change(
+                &baseline,
+                changed_key,
+                column,
+                BrickPosition::from_coords(position).unwrap(),
+            );
+            assert_eq!(
+                first
+                    .sources()
+                    .matches(|requested| changed.snapshot(requested)),
+                !rebuild
+            );
+            display
+                .set_targets(key(0), &[target(key(0), &changed)])
+                .unwrap();
+            assert_eq!(
+                display.advance(budget()).unwrap().submitted,
+                usize::from(rebuild),
+                "{method:?} {changed_key:?} {column:?} {position:?}"
+            );
+            if !rebuild {
+                assert_eq!(record(&display, key(0)).ticket(), first.ticket());
+                assert!(Arc::ptr_eq(record(&display, key(0)).mesh(), first.mesh()));
+            }
+            assert!(display.shutdown().wait().unwrap().fault.is_none());
+        }
+    }
 }

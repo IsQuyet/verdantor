@@ -204,6 +204,7 @@ fn config() -> ServerConfig {
         sessions: SessionLimits {
             connections: count(2),
             subscriptions_per_connection: count(4),
+            held_chunks_per_subscription: count(32),
             pending_payload_bytes: count(1_000_000),
             max_wait: Duration::from_secs(5),
         },
@@ -235,6 +236,8 @@ fn client(transport: LocalClient, content: Arc<CompiledContent>, sub: Subscripti
     let mut app = App::new();
     let limits = ClientLimits {
         groups: count(4),
+        pending_facts: count(64),
+        pending_fact_bytes: count(1_000_000),
         receive_control: count(8),
         receive_chunks: count(8),
         send_control: count(8),

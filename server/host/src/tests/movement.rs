@@ -34,6 +34,7 @@ fn moving_interest_keeps_overlap_and_supplies_only_ready_entrants_at_equal_cut()
         .try_send(ClientControl::Installed {
             fact: NonZeroU64::MIN,
             batch: initial.id(),
+            discarded: Box::new([]),
         })
         .unwrap();
     client
@@ -69,6 +70,7 @@ fn moving_interest_keeps_overlap_and_supplies_only_ready_entrants_at_equal_cut()
         .try_send(ClientControl::Installed {
             fact: NonZeroU64::new(2).unwrap(),
             batch: exit.id(),
+            discarded: exit.unmaintained().into(),
         })
         .unwrap();
     session
@@ -180,6 +182,7 @@ fn moving_handoff_covers_retained_changes_and_ready_entrant_in_one_batch() {
         .try_send(ClientControl::Installed {
             fact: NonZeroU64::MIN,
             batch: initial.id(),
+            discarded: Box::new([]),
         })
         .unwrap();
     client
@@ -250,6 +253,7 @@ fn partially_ready_interest_keeps_timeout_for_missing_entrants() {
         .try_send(ClientControl::Installed {
             fact: NonZeroU64::MIN,
             batch: initial.id(),
+            discarded: Box::new([]),
         })
         .unwrap();
     client
@@ -284,6 +288,7 @@ fn empty_delta_acknowledgements_do_not_extend_missing_interest_deadline() {
         .try_send(ClientControl::Installed {
             fact: NonZeroU64::MIN,
             batch: initial.id(),
+            discarded: Box::new([]),
         })
         .unwrap();
     client
@@ -306,6 +311,7 @@ fn empty_delta_acknowledgements_do_not_extend_missing_interest_deadline() {
         .try_send(ClientControl::Installed {
             fact: NonZeroU64::new(2).unwrap(),
             batch: handoff.id(),
+            discarded: handoff.unmaintained().into(),
         })
         .unwrap();
     session
@@ -349,6 +355,7 @@ fn empty_delta_acknowledgements_do_not_extend_missing_interest_deadline() {
             .try_send(ClientControl::Installed {
                 fact: NonZeroU64::new(u64::from(step) + 2).unwrap(),
                 batch: delta.id(),
+                discarded: Box::new([]),
             })
             .unwrap();
         session
@@ -371,6 +378,7 @@ fn priority_and_retention_updates_do_not_extend_missing_interest_deadline() {
         .try_send(ClientControl::Installed {
             fact: NonZeroU64::MIN,
             batch: initial.id(),
+            discarded: Box::new([]),
         })
         .unwrap();
     for step in 0..=4 {
@@ -437,6 +445,7 @@ fn movements_during_inflight_delivery_preserve_old_batch_and_coalesce_latest_ran
         .try_send(ClientControl::Installed {
             fact: NonZeroU64::MIN,
             batch: initial.id(),
+            discarded: Box::new([]),
         })
         .unwrap();
     session

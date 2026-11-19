@@ -1,5 +1,7 @@
 //! 通过完整确认副本验证 Cube 显示依赖、自然模式隔离与场景网格装配。
 
+mod support;
+
 use std::{
     num::{NonZeroU64, NonZeroUsize},
     sync::Arc,
@@ -33,6 +35,8 @@ use voxel::{BlockId, ChunkData, LiquidId, Lookup, VoxelSample};
 use world_state::{
     ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch, WorldId, WorldRun,
 };
+
+use support::column_changes;
 
 const WAIT: Duration = Duration::from_secs(10);
 const MODES: [NaturalView; 3] = [
@@ -208,14 +212,11 @@ fn confirmed_view(
             } else {
                 CommitPoint::baseline(run())
             },
-            world_state::BrickChanges::uniform(
-                (if chunk_key == root {
-                    commit
-                } else {
-                    CommitPoint::baseline(run())
-                })
-                .seq(),
-            ),
+            column_changes(if chunk_key == root {
+                columns
+            } else {
+                [ColumnVersion::BASELINE; 3]
+            }),
         )
         .unwrap();
         replica

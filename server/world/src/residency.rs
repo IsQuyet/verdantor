@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     num::NonZeroUsize,
     sync::Arc,
 };
@@ -13,7 +13,7 @@ use worldgen::Generator;
 
 use crate::{
     ChunkUpdate, GenerationCompletion, GenerationJob, InterestId, ResidencyError,
-    interest::Interest,
+    interest::{ChunkRange, Interest},
     publication,
     task::{JobOutput, RunScope},
 };
@@ -120,6 +120,8 @@ struct SlotTable {
     entries: HashMap<ChunkKey, Slot>,
     // entries 是唯一事实来源，只有 install/evict 可以改变 Resident 及此派生合计。
     resident: ResidentUsage,
+    // 仅索引 entries 中的 Queued，状态转换在本所有者内同步维护。
+    queued: HashSet<ChunkKey>,
 }
 impl SlotTable {
     fn pending(&self, key: &ChunkKey) -> Option<WorkState> {
@@ -129,21 +131,31 @@ impl SlotTable {
         }
     }
 
-    // 可变能力只覆盖非驻留状态，调用方无法借此绕过驻留计费的增删边界。
-    fn pending_mut(&mut self, key: &ChunkKey) -> Option<&mut WorkState> {
-        match self.entries.get_mut(key) {
-            Some(Slot::Pending(state)) => Some(state),
-            _ => None,
+    // 不暴露可变状态引用，所有非驻留转换都同步更新派发索引。
+    fn set_pending(&mut self, key: ChunkKey, state: WorkState) -> bool {
+        let Some(Slot::Pending(previous)) = self.entries.get_mut(&key) else {
+            return false;
+        };
+        *previous = state;
+        if state == WorkState::Queued {
+            self.queued.insert(key);
+        } else {
+            self.queued.remove(&key);
+        }
+        true
+    }
+
+    fn add_desired(&mut self, key: ChunkKey) {
+        if let Entry::Vacant(entry) = self.entries.entry(key) {
+            entry.insert(Slot::Pending(WorkState::Queued));
+            self.queued.insert(key);
         }
     }
 
-    fn retain_desired(&mut self, desired: &HashMap<ChunkKey, (u8, u128)>) {
-        self.entries
-            .retain(|key, slot| desired.contains_key(key) || matches!(slot, Slot::Resident(_)));
-        for &key in desired.keys() {
-            self.entries
-                .entry(key)
-                .or_insert(Slot::Pending(WorkState::Queued));
+    fn remove_desired(&mut self, key: ChunkKey) {
+        if matches!(self.entries.get(&key), Some(Slot::Pending(_))) {
+            self.entries.remove(&key);
+            self.queued.remove(&key);
         }
     }
 
@@ -156,9 +168,7 @@ impl SlotTable {
         let (resident, payload_bytes) = match self.plan_install(&snapshot, limits) {
             Ok(plan) => plan,
             Err(error) => {
-                if let Some(state) = self.pending_mut(&key) {
-                    *state = WorkState::Blocked;
-                }
+                self.set_pending(key, WorkState::Blocked);
                 return Err(error);
             }
         };
@@ -169,6 +179,7 @@ impl SlotTable {
                 payload_bytes,
             }),
         );
+        self.queued.remove(&key);
         self.resident = resident;
         Ok(())
     }
@@ -305,9 +316,10 @@ impl SlotTable {
             self.entries.remove(key);
         }
         self.resident = ResidentUsage { chunks, bytes };
-        for slot in self.entries.values_mut() {
+        for (&key, slot) in &mut self.entries {
             if let Slot::Pending(state @ WorkState::Blocked) = slot {
                 *state = WorkState::Queued;
+                self.queued.insert(key);
             }
         }
         Ok(())
@@ -326,7 +338,9 @@ pub struct Residency<G: Generator + 'static> {
     published: CommitPoint,
     next_serial: u64,
     interests: HashMap<InterestId, Interest>,
-    desired: HashMap<ChunkKey, (u8, u128)>,
+    // 每个来源对 load 范围内的 key 恰好贡献一次，只有零边界会改变 Slot。
+    desired: HashMap<ChunkKey, usize>,
+    interest_work: usize,
     slots: SlotTable,
     in_flight: HashMap<u64, ChunkKey>,
 }
@@ -343,6 +357,7 @@ impl<G: Generator + 'static> Residency<G> {
             next_serial: 0,
             interests: HashMap::new(),
             desired: HashMap::new(),
+            interest_work: 0,
             slots: SlotTable::default(),
             in_flight: HashMap::new(),
         }
@@ -406,7 +421,9 @@ impl<G: Generator + 'static> Residency<G> {
 
     /// 设置一个兴趣来源的加载与滞回范围，较小的 priority 优先，随后按距离排序。
     ///
-    /// 加载范围覆盖的 Chunk 形成并集，重叠来源不会重复生成。
+    /// 加载范围覆盖的 Chunk 以来源引用计数形成并集，重叠来源不会重复生成。
+    /// 替换只访问量化后范围的进出成员，交集保留当前任务与失败状态。
+    /// 每个来源的完整加载工作量仍独立计费，派发按最新范围与优先级评分。
     ///
     /// # Errors
     ///
@@ -420,40 +437,60 @@ impl<G: Generator + 'static> Residency<G> {
     ) -> Result<(), ResidencyError> {
         let limit = self.limits.max_interest_work.get();
         let replacement = Interest::prepare(load, retention, priority, limit)?;
-        let existing: usize = self
-            .interests
-            .iter()
-            .filter(|(key, _)| **key != id)
-            .map(|(_, interest)| interest.requested.len())
-            .sum();
-        if replacement.requested.len() > limit - existing {
+        let previous = self.interests.get(&id);
+        let existing = self.interest_work - previous.map_or(0, |interest| interest.count);
+        if replacement.count > limit - existing {
             return Err(ResidencyError::InterestBudget { limit });
         }
+        let entering = replacement
+            .load
+            .difference(previous.map(|interest| &interest.load));
+        let leaving = previous.map(|interest| interest.load.difference(Some(&replacement.load)));
+        self.interest_work = existing + replacement.count;
         self.interests.insert(id, replacement);
-        self.rebuild_desired();
+        if let Some(leaving) = leaving {
+            for key in leaving.iter().flatten().flat_map(ChunkRange::keys) {
+                self.remove_desired(key);
+            }
+        }
+        for key in entering.iter().flatten().flat_map(ChunkRange::keys) {
+            self.add_desired(key);
+        }
         Ok(())
     }
 
     /// 移除一个来源，仅取消不再需要的任务，不绕过卸载就绪判断。
     pub fn remove_interest(&mut self, id: InterestId) -> bool {
-        let removed = self.interests.remove(&id).is_some();
-        if removed {
-            self.rebuild_desired();
+        let Some(removed) = self.interests.remove(&id) else {
+            return false;
+        };
+        self.interest_work -= removed.count;
+        for key in removed.load.keys() {
+            self.remove_desired(key);
         }
-        removed
+        true
     }
 
-    fn rebuild_desired(&mut self) {
-        self.desired.clear();
-        for interest in self.interests.values() {
-            for &(key, priority) in &interest.requested {
-                self.desired
-                    .entry(key)
-                    .and_modify(|previous| *previous = (*previous).min(priority))
-                    .or_insert(priority);
+    fn add_desired(&mut self, key: ChunkKey) {
+        match self.desired.entry(key) {
+            Entry::Occupied(mut entry) => *entry.get_mut() += 1,
+            Entry::Vacant(entry) => {
+                entry.insert(1);
+                self.slots.add_desired(key);
             }
         }
-        self.slots.retain_desired(&self.desired);
+    }
+
+    fn remove_desired(&mut self, key: ChunkKey) {
+        if let Entry::Occupied(mut entry) = self.desired.entry(key) {
+            if *entry.get() == 1 {
+                entry.remove();
+                // Loading 的物理任务仍留在 in_flight，完成时凭 serial 判为过期。
+                self.slots.remove_desired(key);
+            } else {
+                *entry.get_mut() -= 1;
+            }
+        }
     }
 
     /// 按每次预算移交生成请求，任务须执行或取消后交回完成结果。
@@ -481,14 +518,26 @@ impl<G: Generator + 'static> Residency<G> {
                     .saturating_sub(physical),
             )
             .min(budget);
-        let mut keys: Vec<_> = self
-            .desired
-            .iter()
-            .filter(|(key, _)| self.slots.pending(key) == Some(WorkState::Queued))
-            .map(|(&key, &priority)| (priority, key))
-            .collect();
-        keys.sort_unstable_by_key(|(priority, key)| (*priority, key.space().0, key.coords()));
-        keys.truncate(available);
+        if available == 0 {
+            return Ok(Vec::new());
+        }
+        // 只扫描可派发索引，以最新来源评分，不缓存中心或优先级变化前的距离。
+        let mut keys = Vec::with_capacity(self.slots.queued.len());
+        for &key in &self.slots.queued {
+            let rank = self
+                .interests
+                .values()
+                .filter_map(|interest| interest.rank(key))
+                .min()
+                .ok_or(ResidencyError::SourceMismatch { key })?;
+            keys.push((rank, key));
+        }
+        let order = |(rank, key): &((u8, u128), ChunkKey)| (*rank, key.space().0, key.coords());
+        if available < keys.len() {
+            keys.select_nth_unstable_by_key(available, order);
+            keys.truncate(available);
+        }
+        keys.sort_unstable_by_key(order);
         let count = u64::try_from(keys.len()).map_err(|_| ResidencyError::TicketExhausted)?;
         self.next_serial
             .checked_add(count)
@@ -496,11 +545,8 @@ impl<G: Generator + 'static> Residency<G> {
         let mut jobs = Vec::with_capacity(keys.len());
         for (_, key) in keys {
             self.next_serial += 1;
-            let state = self
-                .slots
-                .pending_mut(&key)
-                .ok_or(ResidencyError::SourceMismatch { key })?;
-            *state = WorkState::Loading(self.next_serial);
+            self.slots
+                .set_pending(key, WorkState::Loading(self.next_serial));
             self.in_flight.insert(self.next_serial, key);
             jobs.push(GenerationJob {
                 generator: Arc::clone(&self.generator),
@@ -534,32 +580,29 @@ impl<G: Generator + 'static> Residency<G> {
             return Ok(InstallOutcome::Stale);
         }
         self.in_flight.remove(&serial);
-        let Some(state) = self.slots.pending_mut(&key) else {
-            return Ok(InstallOutcome::Stale);
-        };
-        if *state != WorkState::Loading(serial) {
+        if self.slots.pending(&key) != Some(WorkState::Loading(serial)) {
             return Ok(InstallOutcome::Stale);
         }
         let result = match result {
             JobOutput::Cancelled => {
-                *state = WorkState::Queued;
+                self.slots.set_pending(key, WorkState::Queued);
                 return Ok(InstallOutcome::Cancelled);
             }
             JobOutput::Generated(result) => result,
         };
         if input != self.generator.input_id(key.space()) {
-            *state = WorkState::Failed;
+            self.slots.set_pending(key, WorkState::Failed);
             return Err(ResidencyError::SourceMismatch { key });
         }
         let data = match result {
             Ok(data) => data,
             Err((index, error)) => {
-                *state = WorkState::Failed;
+                self.slots.set_pending(key, WorkState::Failed);
                 return Err(ResidencyError::Generation { key, index, error });
             }
         };
         if data.content().id() != self.generator.content().id() {
-            *state = WorkState::Failed;
+            self.slots.set_pending(key, WorkState::Failed);
             return Err(ResidencyError::SourceMismatch { key });
         }
         self.slots.install(
@@ -571,10 +614,11 @@ impl<G: Generator + 'static> Residency<G> {
 
     /// 将仍然需要的失败或容量阻塞项重新排队，不扫描世界或丢失原需求。
     pub fn retry(&mut self, key: ChunkKey) -> bool {
-        if let Some(state @ (WorkState::Failed | WorkState::Blocked)) = self.slots.pending_mut(&key)
-        {
-            *state = WorkState::Queued;
-            true
+        if matches!(
+            self.slots.pending(&key),
+            Some(WorkState::Failed | WorkState::Blocked)
+        ) {
+            self.slots.set_pending(key, WorkState::Queued)
         } else {
             false
         }
@@ -720,6 +764,310 @@ mod tests {
             .unwrap();
     }
 
+    // 量化范围不变时保留全部状态，加载表面退出也不能重置交集内的失败或阻塞项。
+    #[test]
+    fn quantized_motion_and_overlap_preserve_pending_states() {
+        let mut directory = shared_directory(4, 1_000_000, false);
+        let initial = accounting_bounds(0, 2);
+        directory
+            .set_interest(InterestId(1), initial, initial, 2)
+            .unwrap();
+        directory
+            .slots
+            .set_pending(accounting_key(0), WorkState::Failed);
+        directory
+            .slots
+            .set_pending(accounting_key(1), WorkState::Blocked);
+        let loading = directory.load_requests(1).unwrap().pop().unwrap();
+        assert_eq!(loading.key(), accounting_key(2));
+        let same_chunks = VoxelBox::new(
+            initial.min().checked_offset([1, 1, 1]).unwrap(),
+            initial
+                .max_inclusive()
+                .checked_offset([-1, -1, -1])
+                .unwrap(),
+        )
+        .unwrap();
+        let before = directory.stats();
+        directory
+            .set_interest(InterestId(1), same_chunks, initial, 0)
+            .unwrap();
+        assert_eq!(directory.stats(), before);
+        assert_eq!(
+            directory.slots.pending(&accounting_key(0)),
+            Some(WorkState::Failed)
+        );
+        assert_eq!(
+            directory.slots.pending(&accounting_key(1)),
+            Some(WorkState::Blocked)
+        );
+        assert_eq!(
+            directory.slots.pending(&accounting_key(2)),
+            Some(WorkState::Loading(loading.serial))
+        );
+        let shifted = accounting_bounds(1, 3);
+        directory
+            .set_interest(InterestId(1), shifted, shifted, 0)
+            .unwrap();
+        assert_eq!(directory.slots.pending(&accounting_key(0)), None);
+        assert_eq!(
+            directory.slots.pending(&accounting_key(1)),
+            Some(WorkState::Blocked)
+        );
+        assert_eq!(
+            directory.slots.pending(&accounting_key(2)),
+            Some(WorkState::Loading(loading.serial))
+        );
+        assert_eq!(
+            directory.slots.pending(&accounting_key(3)),
+            Some(WorkState::Queued)
+        );
+        assert_eq!(
+            directory.complete(loading.cancel()).unwrap(),
+            InstallOutcome::Cancelled
+        );
+        assert_resident_accounting(&directory);
+    }
+
+    // 最后退出后重入的排队或加载状态不会被旧 serial 完成覆盖，物理容量只归还一次。
+    #[test]
+    fn stale_serial_after_reentry_preserves_queued_or_loading_replacement() {
+        for dispatch_new in [false, true] {
+            let mut directory = shared_directory(4, 1_000_000, false);
+            let bounds = accounting_bounds(0, 0);
+            directory
+                .set_interest(InterestId(1), bounds, bounds, 0)
+                .unwrap();
+            let old = directory.load_requests(1).unwrap().pop().unwrap();
+            assert!(directory.remove_interest(InterestId(1)));
+            directory
+                .set_interest(InterestId(1), bounds, bounds, 0)
+                .unwrap();
+            let new = dispatch_new.then(|| directory.load_requests(1).unwrap().pop().unwrap());
+            let expected = new
+                .as_ref()
+                .map_or(WorkState::Queued, |job| WorkState::Loading(job.serial));
+            let stale = old.cancel();
+            assert_eq!(
+                directory.complete(stale.clone()).unwrap(),
+                InstallOutcome::Stale
+            );
+            assert_eq!(directory.slots.pending(&accounting_key(0)), Some(expected));
+            assert_eq!(directory.stats().in_flight, usize::from(dispatch_new));
+            let before = directory.stats();
+            assert_eq!(directory.complete(stale).unwrap(), InstallOutcome::Stale);
+            assert_eq!(directory.stats(), before);
+            if let Some(new) = new {
+                assert_eq!(
+                    directory.complete(new.cancel()).unwrap(),
+                    InstallOutcome::Cancelled
+                );
+            }
+            assert_resident_accounting(&directory);
+        }
+    }
+
+    // 实际成员更新支持世界两端、负坐标和跨空间，旧成员每次都完整退出。
+    #[test]
+    fn singleton_interest_motion_handles_world_edges_and_space_changes() {
+        let mut directory = shared_directory(4, 1_000_000, false);
+        for pos in [
+            WorldPos::new(SpaceId(1), [i64::MIN; 3]),
+            WorldPos::new(SpaceId(1), [i64::MAX; 3]),
+            WorldPos::new(SpaceId(2), [i64::MAX; 3]),
+            WorldPos::new(SpaceId(2), [-1; 3]),
+        ] {
+            let bounds = VoxelBox::new(pos, pos).unwrap();
+            let key = ChunkKey::containing(pos);
+            directory
+                .set_interest(InterestId(1), bounds, bounds, 0)
+                .unwrap();
+            assert_eq!(directory.desired, HashMap::from([(key, 1)]));
+            assert_eq!(directory.slots.queued, HashSet::from([key]));
+            assert_eq!(directory.slots.entries.len(), 1);
+            let job = directory.load_requests(1).unwrap().pop().unwrap();
+            assert_eq!(job.key(), key);
+            directory.complete(job.cancel()).unwrap();
+        }
+        assert!(directory.remove_interest(InterestId(1)));
+        assert!(directory.desired.is_empty());
+        assert!(directory.slots.entries.is_empty());
+        assert_resident_accounting(&directory);
+    }
+
+    // 超预算替换在改变成员、来源排序、工作量和在途凭证之前整体拒绝。
+    #[test]
+    fn rejected_replacement_preserves_membership_priority_and_loading_ticket() {
+        let mut directory = shared_directory(8, 1_000_000, false);
+        directory.limits.max_interest_work = NonZeroUsize::new(4).unwrap();
+        directory
+            .set_interest(
+                InterestId(1),
+                accounting_bounds(0, 1),
+                accounting_bounds(0, 1),
+                0,
+            )
+            .unwrap();
+        directory
+            .set_interest(
+                InterestId(2),
+                accounting_bounds(1, 2),
+                accounting_bounds(1, 2),
+                2,
+            )
+            .unwrap();
+        let loading = directory.load_requests(1).unwrap().pop().unwrap();
+        let before = directory.stats();
+        let desired = directory.desired.clone();
+        assert_eq!(
+            directory.set_interest(
+                InterestId(1),
+                accounting_bounds(0, 2),
+                accounting_bounds(0, 2),
+                3
+            ),
+            Err(ResidencyError::InterestBudget { limit: 4 })
+        );
+        assert_eq!(directory.stats(), before);
+        assert_eq!(directory.desired, desired);
+        assert_eq!(directory.interest_work, 4);
+        assert_eq!(directory.interests[&InterestId(1)].priority, 0);
+        assert_eq!(
+            directory.complete(loading.cancel()).unwrap(),
+            InstallOutcome::Cancelled
+        );
+        let jobs = directory.load_requests(4).unwrap();
+        assert_eq!(
+            jobs.iter().map(GenerationJob::key).collect::<Vec<_>>(),
+            [accounting_key(0), accounting_key(1), accounting_key(2)]
+        );
+        for job in jobs {
+            directory.complete(job.cancel()).unwrap();
+        }
+        assert_resident_accounting(&directory);
+    }
+
+    proptest! {
+        // 多来源移动、跨空间、优先级变更和退出与朴素全重建保持同一引用计数和派发次序。
+        #[test]
+        fn incremental_interests_match_full_rebuild_oracle(
+            operations in prop::collection::vec(
+                (0_u8..4, any::<bool>(), 0_u32..2,
+                 prop::array::uniform3(-2_i64..=2),
+                 prop::array::uniform3(0_i64..=2), 0_u8..4, 0_usize..=8),
+                0..100,
+            ),
+        ) {
+            check_interest_trajectory(operations)?;
+        }
+    }
+
+    type InterestOperation = (u8, bool, u32, [i64; 3], [i64; 3], u8, usize);
+
+    fn check_interest_trajectory(
+        operations: Vec<InterestOperation>,
+    ) -> proptest::test_runner::TestCaseResult {
+        let mut directory = shared_directory(16, 1_000_000, false);
+        directory.limits.max_interest_work = NonZeroUsize::new(32).unwrap();
+        let mut sources: HashMap<InterestId, (VoxelBox, u8)> = HashMap::new();
+        for (source, remove, space, min, size, priority, budget) in operations {
+            let id = InterestId(u64::from(source));
+            if remove {
+                prop_assert_eq!(directory.remove_interest(id), sources.remove(&id).is_some());
+            } else {
+                let lower = ChunkKey::new(SpaceId(space), min).unwrap();
+                let upper = ChunkKey::new(
+                    SpaceId(space),
+                    std::array::from_fn(|axis| min[axis] + size[axis]),
+                )
+                .unwrap();
+                let load =
+                    VoxelBox::new(lower.origin(), RegionId::from(upper).max_inclusive()).unwrap();
+                let other_work: usize = sources
+                    .iter()
+                    .filter(|(key, _)| **key != id)
+                    .map(|(_, (bounds, _))| {
+                        bounds.cover_at_level(space::CHUNK_LEVEL).unwrap().count()
+                    })
+                    .sum();
+                let count = load.cover_at_level(space::CHUNK_LEVEL).unwrap().count();
+                let before = directory.stats();
+                let result = directory.set_interest(id, load, load, priority);
+                if other_work + count > 32 {
+                    prop_assert_eq!(result, Err(ResidencyError::InterestBudget { limit: 32 }));
+                    prop_assert_eq!(directory.stats(), before);
+                } else {
+                    prop_assert_eq!(result, Ok(()));
+                    sources.insert(id, (load, priority));
+                }
+            }
+            let InterestOracle { counts, mut ranked } = rebuild_interest_oracle(&sources);
+            prop_assert_eq!(&directory.desired, &counts);
+            prop_assert_eq!(directory.interest_work, counts.values().sum::<usize>());
+            prop_assert_eq!(directory.slots.entries.len(), counts.len());
+            prop_assert_eq!(
+                &directory.slots.queued,
+                &counts.keys().copied().collect::<HashSet<_>>()
+            );
+            ranked.sort_unstable_by_key(|(rank, key)| (*rank, key.space().0, key.coords()));
+            let expected: Vec<_> = ranked
+                .into_iter()
+                .take(budget.min(4))
+                .map(|(_, key)| key)
+                .collect();
+            let jobs = directory.load_requests(budget).unwrap();
+            prop_assert_eq!(
+                jobs.iter().map(GenerationJob::key).collect::<Vec<_>>(),
+                expected
+            );
+            for job in jobs {
+                prop_assert_eq!(
+                    directory.complete(job.cancel()).unwrap(),
+                    InstallOutcome::Cancelled
+                );
+            }
+            assert_resident_accounting(&directory);
+        }
+        Ok(())
+    }
+
+    struct InterestOracle {
+        counts: HashMap<ChunkKey, usize>,
+        ranked: Vec<((u8, u128), ChunkKey)>,
+    }
+
+    fn rebuild_interest_oracle(sources: &HashMap<InterestId, (VoxelBox, u8)>) -> InterestOracle {
+        let mut counts = HashMap::new();
+        let mut ranks = HashMap::new();
+        for &(bounds, priority) in sources.values() {
+            let min = ChunkKey::containing(bounds.min()).coords();
+            let max = ChunkKey::containing(bounds.max_inclusive()).coords();
+            for region in bounds.cover_at_level(space::CHUNK_LEVEL).unwrap() {
+                let key = ChunkKey::try_from(region).unwrap();
+                *counts.entry(key).or_default() += 1;
+                let distance = key
+                    .coords()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(axis, value)| {
+                        let offset =
+                            2 * i128::from(value) - i128::from(min[axis]) - i128::from(max[axis]);
+                        offset.unsigned_abs().pow(2)
+                    })
+                    .sum::<u128>();
+                let rank = (priority, distance);
+                ranks
+                    .entry(key)
+                    .and_modify(|previous: &mut (u8, u128)| *previous = (*previous).min(rank))
+                    .or_insert(rank);
+            }
+        }
+        InterestOracle {
+            counts,
+            ranked: ranks.into_iter().map(|(key, rank)| (rank, key)).collect(),
+        }
+    }
+
     // 列来源归零与水位推进均不代表当前加载器能恢复非零变化历史。
     #[test]
     fn restored_columns_and_saved_watermarks_do_not_make_history_regenerable() {
@@ -759,8 +1107,9 @@ mod tests {
         );
     }
 
+    // 请求编号必须足以容纳整批，否则保持排队状态与容量。
     #[test]
-    fn 请求编号不足时整批拒绝且不会回绕() {
+    fn insufficient_serials_reject_the_whole_batch_without_wrapping() {
         let mut directory = directory();
         request_two(&mut directory);
         directory.next_serial = u64::MAX - 1;
@@ -781,8 +1130,9 @@ mod tests {
         assert_eq!(directory.stats().in_flight, 0);
     }
 
+    // 相同任务凭证不能绕过生成输入来源校验。
     #[test]
-    fn 相同任务凭证但输入来源不符仍然拒绝安装() {
+    fn matching_ticket_with_wrong_generation_input_cannot_install() {
         let mut directory = directory();
         request_two(&mut directory);
         let job = directory.load_requests(1).unwrap().pop().unwrap();
@@ -912,6 +1262,15 @@ mod tests {
             }
         );
         assert_eq!(directory.stats(), expected);
+        let queued = directory
+            .slots
+            .entries
+            .iter()
+            .filter_map(|(&key, slot)| {
+                matches!(slot, Slot::Pending(WorkState::Queued)).then_some(key)
+            })
+            .collect::<HashSet<_>>();
+        assert_eq!(directory.slots.queued, queued);
     }
 
     // 计数耗尽不影响无净变化提交，也不能让失败发布留下新快照。
@@ -1301,49 +1660,93 @@ mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(48))]
+        // 随机交错兴趣切换、执行、取消、失败、重复回报、容量阻塞、重试和已保存卸载。
         #[test]
         fn resident_usage_matches_oracle_through_random_lifecycle(
             operations in prop::collection::vec((0_u8..9, -4_i64..=4, any::<usize>()), 0..160),
         ) {
-            // 随机交错兴趣切换、执行、取消、失败、重复回报、容量阻塞、重试和已保存卸载。
-            let source = shared_directory(4, 1_000_000, true);
-            let charge = source.generator.data.data().memory_usage().total_bytes();
-            let mut directory = shared_directory(4, charge.checked_mul(2).unwrap(), true);
-            let mut jobs = Vec::new();
-            let mut previous: Option<GenerationCompletion> = None;
-            let saved = SavedWatermark::baseline(directory.run_id());
-            for (operation, x, selector) in operations {
-                match operation {
-                    0 => directory.set_interest(InterestId(1), accounting_bounds(x, x), accounting_bounds(x - 1, x + 1), 0).unwrap(),
-                    1 => jobs.extend(directory.load_requests(2).unwrap()),
-                    2 | 3 | 8 if !jobs.is_empty() => {
-                        let job: GenerationJob<SharedGenerator> = jobs.swap_remove(selector % jobs.len());
-                        let mut completion = if operation == 3 { job.cancel() } else { job.run(&mut ()) };
-                        if operation == 8 {
-                            completion.result = JobOutput::Generated(Err((ChunkIndex::new(0).unwrap(), ContentRuleError::UnknownBlock(voxel::BlockId(1)))));
-                        }
-                        previous = Some(completion.clone());
-                        prop_assert!(matches!(directory.complete(completion), Ok(_) | Err(ResidencyError::Generation { .. } | ResidencyError::PayloadLimit { .. })), "完成结果只允许正常处置、注入失败或载荷容量阻塞");
-                    }
-                    4 => { directory.remove_interest(InterestId(1)); }
-                    5 => { directory.evict_saved(1, saved).unwrap(); }
-                    6 => if let Some(previous) = &previous {
-                        let before = directory.stats();
-                        prop_assert_eq!(directory.complete(previous.clone()).unwrap(), InstallOutcome::Stale);
-                        prop_assert_eq!(directory.stats(), before);
-                    },
-                    7 => { directory.retry(accounting_key(x)); }
-                    _ => {}
-                }
-                assert_resident_accounting(&directory);
-                prop_assert_eq!(directory.stats().in_flight, jobs.len());
-                prop_assert!(directory.stats().resident_bytes <= charge * 2);
-            }
-            for job in jobs { directory.complete(job.cancel()).unwrap(); assert_resident_accounting(&directory); }
-            directory.remove_interest(InterestId(1));
-            directory.evict_saved(usize::MAX, saved).unwrap();
-            assert_resident_accounting(&directory);
-            prop_assert_eq!(directory.slots.resident, ResidentUsage::default());
+            check_resident_lifecycle(operations)?;
         }
+    }
+
+    fn check_resident_lifecycle(
+        operations: Vec<(u8, i64, usize)>,
+    ) -> proptest::test_runner::TestCaseResult {
+        let source = shared_directory(4, 1_000_000, true);
+        let charge = source.generator.data.data().memory_usage().total_bytes();
+        let mut directory = shared_directory(4, charge.checked_mul(2).unwrap(), true);
+        let mut jobs = Vec::new();
+        let mut previous: Option<GenerationCompletion> = None;
+        let saved = SavedWatermark::baseline(directory.run_id());
+        for (operation, x, selector) in operations {
+            match operation {
+                0 => directory
+                    .set_interest(
+                        InterestId(1),
+                        accounting_bounds(x, x),
+                        accounting_bounds(x - 1, x + 1),
+                        0,
+                    )
+                    .unwrap(),
+                1 => jobs.extend(directory.load_requests(2).unwrap()),
+                2 | 3 | 8 if !jobs.is_empty() => {
+                    let job: GenerationJob<SharedGenerator> =
+                        jobs.swap_remove(selector % jobs.len());
+                    let mut completion = if operation == 3 {
+                        job.cancel()
+                    } else {
+                        job.run(&mut ())
+                    };
+                    if operation == 8 {
+                        completion.result = JobOutput::Generated(Err((
+                            ChunkIndex::new(0).unwrap(),
+                            ContentRuleError::UnknownBlock(voxel::BlockId(1)),
+                        )));
+                    }
+                    previous = Some(completion.clone());
+                    prop_assert!(
+                        matches!(
+                            directory.complete(completion),
+                            Ok(_)
+                                | Err(ResidencyError::Generation { .. }
+                                    | ResidencyError::PayloadLimit { .. })
+                        ),
+                        "完成结果只允许正常处置、注入失败或载荷容量阻塞"
+                    );
+                }
+                4 => {
+                    directory.remove_interest(InterestId(1));
+                }
+                5 => {
+                    directory.evict_saved(1, saved).unwrap();
+                }
+                6 => {
+                    if let Some(previous) = &previous {
+                        let before = directory.stats();
+                        prop_assert_eq!(
+                            directory.complete(previous.clone()).unwrap(),
+                            InstallOutcome::Stale
+                        );
+                        prop_assert_eq!(directory.stats(), before);
+                    }
+                }
+                7 => {
+                    directory.retry(accounting_key(x));
+                }
+                _ => {}
+            }
+            assert_resident_accounting(&directory);
+            prop_assert_eq!(directory.stats().in_flight, jobs.len());
+            prop_assert!(directory.stats().resident_bytes <= charge * 2);
+        }
+        for job in jobs {
+            directory.complete(job.cancel()).unwrap();
+            assert_resident_accounting(&directory);
+        }
+        directory.remove_interest(InterestId(1));
+        directory.evict_saved(usize::MAX, saved).unwrap();
+        assert_resident_accounting(&directory);
+        prop_assert_eq!(directory.slots.resident, ResidentUsage::default());
+        Ok(())
     }
 }

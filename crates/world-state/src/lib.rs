@@ -15,5 +15,5 @@ pub use brick::BrickChanges;
 pub use error::StateError;
 pub use identity::{ChunkContentId, GenerationId, RunEpoch, WorldId, WorldRun};
 pub use snapshot::ChunkSnapshot;
-pub use source::{ContextStatus, SourceManifest};
+pub use source::{ContextStatus, SourceManifest, SourceReadSession};
 pub use version::{ColumnVersion, CommitPoint, CommitSeq, SavedWatermark};

@@ -27,6 +27,8 @@ pub enum ReplicaError {
     },
     /// 装配条目、字节或确认副本容量不足，须重新同步而不是部分采用。
     Capacity,
+    /// 安装事实尚无有界待发容量，候选未采用且装配保持有效。
+    FactCapacity,
     /// 等待完整结果或候选准备超过预算。
     TimedOut,
 }
@@ -41,6 +43,7 @@ impl fmt::Display for ReplicaError {
             Self::UnexpectedChunk { key } => write!(formatter, "区域 {key:?} 不在必要集合中"),
             Self::ConflictingResult { key } => write!(formatter, "区域 {key:?} 的同身份结果冲突"),
             Self::Capacity => formatter.write_str("确认副本或装配区容量不足"),
+            Self::FactCapacity => formatter.write_str("安装事实暂时没有待发容量"),
             Self::TimedOut => formatter.write_str("订阅组装配超时"),
         }
     }
@@ -59,6 +62,10 @@ pub enum ClientError {
     InvalidRetention,
     /// 新组会超过预算，已有组的最新需求仍可合并更新。
     GroupLimit,
+    /// 当前组尚未建立或正在退役，不能报告其旧视图的持有事实。
+    InactiveGroup,
+    /// 待发实际事实预算不足，尚未改变持有状态。
+    FactCapacity,
     /// 本会话的订阅序号耗尽。
     CounterExhausted,
     /// 局部订阅生命周期操作失败。
@@ -72,6 +79,8 @@ impl fmt::Display for ClientError {
             Self::ConnectionClosed => formatter.write_str("客户端连接已经结束"),
             Self::InvalidRetention => formatter.write_str("滞回范围必须包含同空间加载范围"),
             Self::GroupLimit => formatter.write_str("客户端订阅组数超出预算"),
+            Self::InactiveGroup => formatter.write_str("当前组没有可报告事实的有效确认生命周期"),
+            Self::FactCapacity => formatter.write_str("客户端事实队列容量不足"),
             Self::CounterExhausted => formatter.write_str("客户端订阅序号耗尽"),
             Self::Replica(error) => write!(formatter, "客户端订阅操作失败：{error}"),
         }

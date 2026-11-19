@@ -25,8 +25,8 @@ use mesh::{
 use space::{ChunkKey, SpaceId, WorldPos};
 use voxel::{BlockId, ChunkData, Lookup, NaturalSample, VoxelSample};
 use world_state::{
-    ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch, StateError,
-    WorldId, WorldRun,
+    ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch,
+    SourceReadSession, StateError, WorldId, WorldRun,
 };
 
 use super::fixtures::{Placed, TURNS, part, root};
@@ -683,13 +683,15 @@ fn absent_or_disjoint_solids_reuse_geometry_and_bind_block_sources() {
                     ColumnVersion::BASELINE,
                 ],
                 CommitPoint::new(run(), CommitSeq::new(1)),
-                world_state::BrickChanges::uniform(
-                    (CommitPoint::new(run(), CommitSeq::new(1))).seq(),
-                ),
+                super::fixtures::column_changes([
+                    ColumnVersion::BASELINE,
+                    ColumnVersion::from_commit(CommitSeq::new(1)),
+                    ColumnVersion::BASELINE,
+                ]),
             )
             .unwrap();
             assert!(
-                !after
+                after
                     .sources()
                     .matches(|key| Lookup::Known(if key == corner {
                         &changed
@@ -769,7 +771,9 @@ fn empty_natural_output_still_obeys_full_source_payload_budget() {
                 .sources()
                 .matches(|key| Lookup::Known(&scene.snapshots[&key]))
         );
-        let required = after.memory_usage().total_bytes() + scratch.memory_usage().total_bytes();
+        let required = after.memory_usage().total_bytes()
+            + scratch.memory_usage().total_bytes()
+            + SourceReadSession::reserved_memory_usage(0).total_bytes();
         assert_eq!(
             contact_surface(&natural, &blocks, &before, &mut scratch, required - 1).unwrap_err(),
             MeshError::OutputBytes {
@@ -790,7 +794,7 @@ fn frozen_input_and_combined_sources_detect_natural_and_block_changes_but_ignore
     let before = extract(&natural, NaturalMethod::SurfaceNets);
     let mut scratch = ContactScratch::default();
     let old = contact_surface(&natural, &blocks, &before, &mut scratch, usize::MAX).unwrap();
-    let key = root().checked_offset([1; 3]).unwrap();
+    let key = root();
     let baseline = scene.snapshots[&key].clone();
     for column in 0..3 {
         let mut versions = [ColumnVersion::BASELINE; 3];
@@ -803,9 +807,7 @@ fn frozen_input_and_combined_sources_detect_natural_and_block_changes_but_ignore
                 baseline.data().clone(),
                 versions,
                 CommitPoint::new(run(), CommitSeq::new(1)),
-                world_state::BrickChanges::uniform(
-                    (CommitPoint::new(run(), CommitSeq::new(1))).seq(),
-                ),
+                super::fixtures::column_changes(versions),
             )
             .unwrap(),
         );
@@ -1046,7 +1048,9 @@ fn retained_scratch_capacity_does_not_reject_unclipped_input_that_fresh_scratch_
             usize::MAX,
         )
         .unwrap();
-        let limit = baseline.memory_usage().total_bytes() + size_of::<ContactScratch>();
+        let limit = baseline.memory_usage().total_bytes()
+            + size_of::<ContactScratch>()
+            + SourceReadSession::reserved_memory_usage(27).total_bytes();
         let fresh = contact_surface(
             &input,
             &blocks,
@@ -1087,8 +1091,9 @@ fn large_historical_window_scratch_preserves_small_solid_clipping_under_the_same
             let mut fresh_scratch = ContactScratch::default();
             let baseline =
                 contact_surface(&input, &blocks, &before, &mut fresh_scratch, usize::MAX).unwrap();
-            let limit =
-                baseline.memory_usage().total_bytes() + fresh_scratch.memory_usage().total_bytes();
+            let limit = baseline.memory_usage().total_bytes()
+                + fresh_scratch.memory_usage().total_bytes()
+                + SourceReadSession::reserved_memory_usage(27).total_bytes();
             let fresh = contact_surface(
                 &input,
                 &blocks,
@@ -1180,9 +1185,11 @@ fn missing_neighbors_wrong_owners_and_mixed_natural_versions_are_rejected() {
                     ColumnVersion::BASELINE,
                 ],
                 CommitPoint::new(run(), CommitSeq::new(1)),
-                world_state::BrickChanges::uniform(
-                    (CommitPoint::new(run(), CommitSeq::new(1))).seq(),
-                ),
+                super::fixtures::column_changes([
+                    ColumnVersion::from_commit(CommitSeq::new(1)),
+                    ColumnVersion::BASELINE,
+                    ColumnVersion::BASELINE,
+                ]),
             )
             .unwrap(),
         )
@@ -1341,7 +1348,9 @@ fn candidate_fragments_and_output_share_the_budget_and_failure_preserves_retry_r
     let before = extract(&natural, NaturalMethod::SurfaceNets);
     let mut scratch = ContactScratch::default();
     let complete = contact_surface(&natural, &blocks, &before, &mut scratch, usize::MAX).unwrap();
-    let required = complete.memory_usage().total_bytes() + scratch.memory_usage().total_bytes();
+    let required = complete.memory_usage().total_bytes()
+        + scratch.memory_usage().total_bytes()
+        + SourceReadSession::reserved_memory_usage(27).total_bytes();
     for limit in [0, 1024, required / 4, required / 2, required - 1] {
         assert!(
             matches!(contact_surface(&natural, &blocks, &before, &mut scratch, limit), Err(MeshError::OutputBytes { required, limit: actual }) if required > limit && actual == limit)
@@ -1357,4 +1366,57 @@ fn candidate_fragments_and_output_share_the_budget_and_failure_preserves_retry_r
             .geometry()
             .vertices()
     );
+}
+
+// 无裁剪仍记录候选空气 Brick，邻块内部未查询 Brick 不成为方块依赖。
+#[test]
+fn contact_records_sampled_air_bricks_without_whole_neighbor_block_dependencies() {
+    let scene = Scene::new(root(), [0, 8, 0], 248, vec![]);
+    let natural = scene.natural(root());
+    let blocks = scene.blocks(root());
+    let neighbor = root().checked_offset([1, 0, 0]).unwrap();
+    let baseline = &scene.snapshots[&neighbor];
+    for method in METHODS {
+        let before = extract(&natural, method);
+        let after = contact_surface(
+            &natural,
+            &blocks,
+            &before,
+            &mut ContactScratch::default(),
+            usize::MAX,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(before.geometry(), after.geometry()));
+        for (position, expected) in [([0, 1, 1], false), ([1, 1, 1], true)] {
+            let position = voxel::BrickPosition::from_coords(position).unwrap();
+            let history = baseline
+                .brick_changes()
+                .advanced(CommitSeq::new(1), [0, 1 << position.linear(), 0])
+                .unwrap();
+            let replacement = ChunkSnapshot::new(
+                neighbor,
+                baseline.generation(),
+                baseline.data().clone(),
+                [
+                    ColumnVersion::BASELINE,
+                    ColumnVersion::from_commit(CommitSeq::new(1)),
+                    ColumnVersion::BASELINE,
+                ],
+                CommitPoint::new(run(), CommitSeq::new(1)),
+                history,
+            )
+            .unwrap();
+            assert_eq!(
+                after
+                    .sources()
+                    .matches(|requested| Lookup::Known(if requested == neighbor {
+                        &replacement
+                    } else {
+                        &scene.snapshots[&requested]
+                    })),
+                expected,
+                "{method:?} {position:?}"
+            );
+        }
+    }
 }

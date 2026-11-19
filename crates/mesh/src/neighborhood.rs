@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use content::CompiledContent;
 use space::{CHUNK_EDGE, CHUNK_EDGE_I32, CHUNK_EDGE_USIZE, ChunkKey, SpaceError, WorldPos};
 use voxel::{
     BrickView, ChunkIndex, ColumnKind, ExtendedSample, Lookup, MissingSample, NaturalSample,
@@ -28,7 +31,6 @@ struct AxisSample {
 pub struct ChunkNeighborhood {
     root: ChunkSnapshot,
     neighbors: [Option<ChunkSnapshot>; SOURCE_COUNT],
-    natural_sources: SourceManifest,
 }
 
 impl ChunkNeighborhood {
@@ -45,13 +47,6 @@ impl ChunkNeighborhood {
         mut lookup: impl FnMut(ChunkKey) -> Lookup<ChunkSnapshot>,
     ) -> Result<Self, MeshError> {
         let root = read_snapshot(key, &mut lookup)?;
-        let mut natural_sources = SourceManifest::new(
-            root.changed_at().run(),
-            std::sync::Arc::clone(root.data().content()),
-        );
-        natural_sources
-            .record(&root, ColumnKind::Natural)
-            .map_err(|error| MeshError::Source { key, error })?;
         let mut neighbors = std::array::from_fn(|_| None);
         for (z, &dz) in OFFSETS.iter().enumerate() {
             for (y, &dy) in OFFSETS.iter().enumerate() {
@@ -65,21 +60,12 @@ impl ChunkNeighborhood {
                         Err(error) => return Err(MeshError::Space(error)),
                     };
                     let snapshot = read_snapshot(neighbor, &mut lookup)?;
-                    natural_sources
-                        .record(&snapshot, ColumnKind::Natural)
-                        .map_err(|error| MeshError::Source {
-                            key: neighbor,
-                            error,
-                        })?;
+                    check_snapshot_context(&root, &snapshot)?;
                     neighbors[slot([x, y, z])] = Some(snapshot);
                 }
             }
         }
-        Ok(Self {
-            root,
-            neighbors,
-            natural_sources,
-        })
+        Ok(Self { root, neighbors })
     }
 
     /// 本次提取的归属区域，输出顶点将使用其局部坐标。
@@ -88,36 +74,103 @@ impl ChunkNeighborhood {
         self.root.key()
     }
 
-    /// 自然边带实际绑定的区域列来源，方块和液体列不属于自然提取的依赖。
+    /// 已绑定解释上下文的空清单，用作本次实际读取登记的起点。
     #[must_use]
-    pub const fn natural_sources(&self) -> &SourceManifest {
-        &self.natural_sources
+    pub fn new_sources(&self) -> SourceManifest {
+        SourceManifest::new(
+            self.root.changed_at().run(),
+            Arc::clone(self.root.data().content()),
+        )
+    }
+
+    /// 本次冻结输入的唯一内容解释上下文。
+    #[must_use]
+    pub const fn content(&self) -> &Arc<CompiledContent> {
+        self.root.data().content()
     }
 
     /// 取得相对 Chunk 的格心采样，保留延拓后的实际合法来源。
     ///
     /// # Errors
     ///
-    /// 采样索引超出 [-2, 33] 的当前算法边带，或实际依赖不在已绑定输入中时拒绝。
-    pub fn natural(&self, index: [i32; 3]) -> Result<ExtendedSample, MeshError> {
+    /// 采样索引超出 [-2, 33] 的当前算法边带、实际依赖不在冻结输入中，
+    /// 或读取清单与冻结来源不一致时拒绝。
+    pub fn natural(
+        &self,
+        index: [i32; 3],
+        sources: &mut SourceManifest,
+    ) -> Result<ExtendedSample, MeshError> {
+        let source = self.natural_source(index)?;
+        let key = ChunkKey::containing(source);
+        let snapshot = self
+            .snapshot(key)
+            .ok_or(MeshError::MissingSample(MissingSample { source }))?;
+        let (position, local) = ChunkIndex::containing(source).split();
+        sources
+            .record_brick(snapshot, ColumnKind::Natural, position)
+            .map_err(|error| MeshError::Source { key, error })?;
+        let sample = match snapshot.data().data().natural_brick(position) {
+            BrickView::Uniform(sample) => sample,
+            BrickView::Mixed(brick) => brick.get(local),
+        };
+        Ok(ExtendedSample { sample, source })
+    }
+
+    fn natural_source(&self, index: [i32; 3]) -> Result<WorldPos, MeshError> {
         let min = -i32::from(NATURAL_HALO);
         let max = CHUNK_EDGE_I32 + i32::from(NATURAL_HALO) - 1;
         if index.into_iter().any(|value| !(min..=max).contains(&value)) {
             return Err(MeshError::OutsideStencil { index });
         }
-        sample_extended(self.key(), index, |pos| {
-            self.snapshot(ChunkKey::containing(pos))
-                .map_or(Lookup::NotResident, |snapshot| {
-                    Lookup::Known(
-                        snapshot
-                            .data()
-                            .data()
-                            .get(ChunkIndex::containing(pos))
-                            .natural,
-                    )
-                })
-        })
-        .map_err(MeshError::MissingSample)
+        // 只复用统一延拓的寻址规则，寻址本身不读取体素或扩大实际读集。
+        sample_extended(self.key(), index, |_| Lookup::Known(NaturalSample::AIR))
+            .map(|extended| extended.source)
+            .map_err(MeshError::MissingSample)
+    }
+
+    /// 为尚未开始读取的阻塞任务建立保守唤醒订阅，不作为成功结果的实际读集。
+    ///
+    /// # Errors
+    ///
+    /// 运行或内容解释冲突时拒绝。
+    pub fn wake_sources(&self) -> Result<SourceManifest, MeshError> {
+        let mut sources = self.new_sources();
+        for snapshot in std::iter::once(&self.root).chain(self.neighbors.iter().flatten()) {
+            sources
+                .record(snapshot, ColumnKind::Natural)
+                .map_err(|error| MeshError::Source {
+                    key: snapshot.key(),
+                    error,
+                })?;
+        }
+        Ok(sources)
+    }
+
+    pub(crate) fn validate_sources(&self, sources: &SourceManifest) -> Result<(), MeshError> {
+        let error = if sources.run_id() != self.root.changed_at().run() {
+            Some(world_state::StateError::RunMismatch)
+        } else if sources.content().id() != self.content().id() {
+            Some(world_state::StateError::ContentMismatch)
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            return Err(MeshError::Source {
+                key: self.key(),
+                error,
+            });
+        }
+        if sources.matches(|key| {
+            self.snapshot(key)
+                .map_or(Lookup::NotResident, Lookup::Known)
+        }) {
+            Ok(())
+        } else {
+            Err(MeshError::Source {
+                key: self.key(),
+                error: world_state::StateError::SourceConflict,
+            })
+        }
     }
 
     /// 保守统计本输入固定住的区域载荷，不扣除跨快照共享，不含内容表与本对象元数据。
@@ -128,13 +181,21 @@ impl ChunkNeighborhood {
         std::iter::once(&self.root)
             .chain(self.neighbors.iter().flatten())
             .try_fold(0_usize, |used, snapshot| {
-                used.checked_add(snapshot.data().data().memory_usage().total_bytes())
+                used.checked_add(snapshot.payload_bytes())
             })
     }
 
-    pub(crate) fn decode_natural(
+    /// 批量读取完整自然边带并登记实际 Brick，复用三轴延拓寻址。
+    ///
+    /// 返回边带是否同时包含阈值两侧，空结果仍完成全部读取登记。
+    ///
+    /// # Errors
+    ///
+    /// 边带输入缺失或读取清单与冻结来源不一致时拒绝。
+    pub fn decode_natural(
         &self,
         output: &mut Vec<NaturalSample>,
+        sources: &mut SourceManifest,
     ) -> Result<bool, MeshError> {
         let mut axes = [[AxisSample { world: 0, chunk: 0 }; NATURAL_SAMPLE_EDGE]; 3];
         let min = -i32::from(NATURAL_HALO);
@@ -144,16 +205,14 @@ impl ChunkNeighborhood {
             for (index, sample) in (min..max).zip(samples) {
                 let mut at = [0; 3];
                 at[axis] = index;
-                let extended = self.natural(at)?;
-                let chunk = ChunkKey::containing(extended.source);
+                let source_pos = self.natural_source(at)?;
+                let chunk = ChunkKey::containing(source_pos);
                 let offset = chunk.coords()[axis] - self.key().coords()[axis];
                 let source = OFFSETS.iter().position(|&value| value == offset).ok_or(
-                    MeshError::MissingSample(MissingSample {
-                        source: extended.source,
-                    }),
+                    MeshError::MissingSample(MissingSample { source: source_pos }),
                 )?;
                 *sample = AxisSample {
-                    world: extended.source.coords[axis],
+                    world: source_pos.coords[axis],
                     chunk: source,
                 };
             }
@@ -161,6 +220,7 @@ impl ChunkNeighborhood {
         output.clear();
         output.reserve(NATURAL_SAMPLE_EDGE.pow(3));
         let mut sides = [false; 2];
+        let mut recorded = [0_u64; SOURCE_COUNT];
         for &z in &axes[2] {
             for &y in &axes[1] {
                 let rows: [Option<&ChunkSnapshot>; OFFSETS.len()] =
@@ -170,6 +230,17 @@ impl ChunkNeighborhood {
                     let snapshot = rows[x.chunk]
                         .ok_or(MeshError::MissingSample(MissingSample { source: pos }))?;
                     let (position, index) = ChunkIndex::containing(pos).split();
+                    let mask = 1 << position.linear();
+                    let source_slot = slot([x.chunk, y.chunk, z.chunk]);
+                    if recorded[source_slot] & mask == 0 {
+                        sources
+                            .record_brick(snapshot, ColumnKind::Natural, position)
+                            .map_err(|error| MeshError::Source {
+                                key: snapshot.key(),
+                                error,
+                            })?;
+                        recorded[source_slot] |= mask;
+                    }
                     let sample = match snapshot.data().data().natural_brick(position) {
                         BrickView::Uniform(sample) => sample,
                         BrickView::Mixed(brick) => brick.get(index),
@@ -226,6 +297,23 @@ pub(crate) fn read_snapshot(
         });
     }
     Ok(snapshot)
+}
+
+pub(crate) fn check_snapshot_context(
+    root: &ChunkSnapshot,
+    snapshot: &ChunkSnapshot,
+) -> Result<(), MeshError> {
+    let error = if snapshot.changed_at().run() != root.changed_at().run() {
+        world_state::StateError::RunMismatch
+    } else if snapshot.data().content().id() != root.data().content().id() {
+        world_state::StateError::ContentMismatch
+    } else {
+        return Ok(());
+    };
+    Err(MeshError::Source {
+        key: snapshot.key(),
+        error,
+    })
 }
 
 #[cfg(test)]
@@ -288,14 +376,20 @@ mod tests {
             })
             .unwrap();
             let mut actual = Vec::new();
-            let may_cross = input.decode_natural(&mut actual).unwrap();
+            let mut sources = input.new_sources();
+            let may_cross = input.decode_natural(&mut actual, &mut sources).unwrap();
             let mut expected = Vec::new();
             let min = -i32::from(NATURAL_HALO);
             let max = CHUNK_EDGE_I32 + i32::from(NATURAL_HALO);
             for z in min..max {
                 for y in min..max {
                     for x in min..max {
-                        expected.push(input.natural([x, y, z]).unwrap().sample);
+                        expected.push(
+                            input
+                                .natural([x, y, z], &mut input.new_sources())
+                                .unwrap()
+                                .sample,
+                        );
                     }
                 }
             }

@@ -1,5 +1,7 @@
 //! 通过真实确认副本与后台自然网格，验证标准场景实体和资源的有界生命周期。
 
+mod support;
+
 use std::{
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     sync::Arc,
@@ -38,6 +40,8 @@ use world_state::{
     ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, ContextStatus, GenerationId, RunEpoch,
     WorldId, WorldRun,
 };
+
+use support::column_changes;
 
 const MODES: [NaturalView; 3] = [
     NaturalView::Surface(NaturalMethod::SurfaceNets),
@@ -356,7 +360,11 @@ impl Fixture {
                     ColumnVersion::BASELINE,
                 ],
                 at,
-                world_state::BrickChanges::uniform((at).seq()),
+                column_changes([
+                    ColumnVersion::from_commit(CommitSeq::new(seq)),
+                    ColumnVersion::BASELINE,
+                    ColumnVersion::BASELINE,
+                ]),
             )
             .unwrap();
             replica

@@ -118,6 +118,7 @@ fn server_config(
         sessions: SessionLimits {
             connections: NonZeroUsize::MIN,
             subscriptions_per_connection: NonZeroUsize::MIN,
+            held_chunks_per_subscription: NonZeroUsize::try_from(input_chunks)?,
             pending_payload_bytes: NonZeroUsize::try_from(128 * MIB)?,
             max_wait: MAX_WAIT,
         },
@@ -126,14 +127,23 @@ fn server_config(
 
 fn client_limits(view_distance: ViewDistance) -> Result<ClientLimits, TryFromIntError> {
     let input_chunks = view_distance.input_chunks();
+    let groups = NonZeroUsize::MIN;
+    let pending_batches = NonZeroUsize::try_from(2_usize)?;
+    let pending_facts = NonZeroUsize::try_from(groups.get() * pending_batches.get())?;
+    let pending_fact_bytes = NonZeroUsize::try_from(
+        pending_facts.get()
+            * (size_of::<net::ClientControl>() + input_chunks * size_of::<space::ChunkKey>()),
+    )?;
     Ok(ClientLimits {
-        groups: NonZeroUsize::MIN,
+        groups,
+        pending_facts,
+        pending_fact_bytes,
         receive_control: NonZeroUsize::try_from(16_usize)?,
         receive_chunks: NonZeroUsize::try_from(32_usize)?,
         send_control: NonZeroUsize::try_from(4_usize)?,
         resync_attempts: NonZeroUsize::try_from(2_usize)?,
         replica: ReplicaLimits {
-            pending_batches: NonZeroUsize::try_from(2_usize)?,
+            pending_batches,
             chunks_per_batch: NonZeroUsize::try_from(input_chunks)?,
             staged_chunks: NonZeroUsize::try_from(2 * input_chunks)?,
             staged_bytes: NonZeroUsize::try_from(128 * MIB)?,

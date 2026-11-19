@@ -559,17 +559,26 @@ fn full_neighborhoods_freeze_all_27_chunks_once_and_expose_real_corner_shapes() 
     .unwrap();
     assert_eq!(calls.len(), 27);
     assert!(calls.values().all(|&count| count == 1));
-    assert_eq!(input.sources().len(), 27);
+    assert!(input.new_sources().is_empty());
     assert_eq!(input.payload_bytes(), Some(expected_payload));
     for index in [[-1; 3], [32; 3], [-1, 32, 0], [0, -1, 32], [32, 0, -1]] {
-        assert_eq!(input.block(index), Ok(Some(id(&content, placed))));
         assert_eq!(
-            input.shape_boxes(index).unwrap().unwrap(),
+            input.block(index, &mut input.new_sources()),
+            Ok(Some(id(&content, placed)))
+        );
+        assert_eq!(
+            input
+                .shape_boxes(index, &mut input.new_sources())
+                .unwrap()
+                .unwrap(),
             content.block_shape(id(&content, placed)).unwrap().boxes()
         );
     }
     for index in [[-2, 0, 0], [0, 33, 0], [i32::MAX; 3]] {
-        assert_eq!(input.block(index), Err(MeshError::OutsideStencil { index }));
+        assert_eq!(
+            input.block(index, &mut input.new_sources()),
+            Err(MeshError::OutsideStencil { index })
+        );
     }
 }
 
@@ -590,9 +599,9 @@ fn face_neighborhoods_keep_seven_dependencies_and_do_not_treat_unbound_corners_a
     })
     .unwrap();
     assert_eq!(calls, 7);
-    assert_eq!(input.sources().len(), 7);
+    assert!(input.new_sources().is_empty());
     assert!(matches!(
-        input.block([-1; 3]),
+        input.block([-1; 3], &mut input.new_sources()),
         Err(MeshError::MissingChunk { .. })
     ));
     let mesh = block_mesh(&input, &mut BlockScratch::default(), usize::MAX, usize::MAX).unwrap();
@@ -684,27 +693,28 @@ fn world_boundaries_do_not_fabricate_neighbors_and_keep_template_faces_open() {
     for coords in [[i64::MIN; 3], [i64::MAX; 3], [i64::MIN, 0, i64::MAX]] {
         let key = ChunkKey::containing(WorldPos::new(SpaceId(1), coords));
         let mut cell = [8; 3];
-        let mut outside = 0;
+
         for axis in 0..3 {
             if coords[axis] != 0 {
-                outside += 1;
                 cell[axis] = if coords[axis] == i64::MIN { 0 } else { 31 };
             }
         }
         let placed = [Placed::new(cell, "window")];
         let input = neighborhood(key, &content, &placed);
-        assert_eq!(
-            input.sources().len(),
-            2_usize.pow(outside) * 3_usize.pow(3 - outside)
-        );
+        assert!(input.new_sources().is_empty());
         for axis in 0..3 {
             if coords[axis] == 0 {
                 continue;
             }
             let mut index = [8; 3];
             index[axis] = if coords[axis] == i64::MIN { -1 } else { 32 };
-            assert_eq!(input.block(index), Ok(None));
-            assert!(input.shape_boxes(index).unwrap().is_none());
+            assert_eq!(input.block(index, &mut input.new_sources()), Ok(None));
+            assert!(
+                input
+                    .shape_boxes(index, &mut input.new_sources())
+                    .unwrap()
+                    .is_none()
+            );
         }
         let mesh =
             block_mesh(&input, &mut BlockScratch::default(), usize::MAX, usize::MAX).unwrap();
@@ -712,9 +722,9 @@ fn world_boundaries_do_not_fabricate_neighbors_and_keep_template_faces_open() {
     }
 }
 
-// 冻结来源仅依赖方块列并识别对角方块变更。
+// 完整邻域冻结不等于实读，对角未读方块变化不使结果失效。
 #[test]
-fn frozen_sources_depend_only_on_blocks_and_detect_diagonal_block_changes() {
+fn frozen_sources_ignore_unread_diagonal_block_changes() {
     let content = content();
     let placed = [Placed::new([8; 3], "step")];
     let mut current = HashMap::new();
@@ -735,7 +745,7 @@ fn frozen_sources_depend_only_on_blocks_and_detect_diagonal_block_changes() {
             baseline.data().clone(),
             versions,
             CommitPoint::new(run(), CommitSeq::new(1)),
-            world_state::BrickChanges::uniform((CommitPoint::new(run(), CommitSeq::new(1))).seq()),
+            super::fixtures::column_changes(versions),
         )
         .unwrap()
     };
@@ -756,7 +766,7 @@ fn frozen_sources_depend_only_on_blocks_and_detect_diagonal_block_changes() {
             ColumnVersion::BASELINE,
         ]),
     );
-    assert!(!old.sources().matches(|key| Lookup::Known(&current[&key])));
+    assert!(old.sources().matches(|key| Lookup::Known(&current[&key])));
     current.insert(
         root(),
         snapshot(root(), &content, ChunkData::uniform(VoxelSample::AIR)),
@@ -803,7 +813,7 @@ fn empty_results_keep_sources_and_fixed_payloads_still_obey_output_budgets() {
     let mut scratch = BlockScratch::default();
     let mesh = block_mesh(&input, &mut scratch, usize::MAX, usize::MAX).unwrap();
     assert!(mesh.quads().is_empty());
-    assert_eq!(mesh.sources().len(), 27);
+    assert_eq!(mesh.sources().len(), 7);
     let required = mesh.memory_usage().total_bytes();
     assert_eq!(
         block_mesh(&input, &mut scratch, required - 1, usize::MAX).unwrap_err(),
@@ -865,8 +875,11 @@ fn zero_output_complex_contacts_obey_scratch_budgets_and_can_retry_completely() 
     })
     .unwrap();
     let mut baseline = BlockScratch::default();
-    let empty_mesh = block_mesh(&empty, &mut baseline, usize::MAX, usize::MAX).unwrap();
-    let output_limit = empty_mesh.memory_usage().total_bytes();
+    block_mesh(&empty, &mut baseline, usize::MAX, usize::MAX).unwrap();
+    let output_limit = block_mesh(&input, &mut BlockScratch::default(), usize::MAX, usize::MAX)
+        .unwrap()
+        .memory_usage()
+        .total_bytes();
     let scratch_limit = baseline.memory_usage().total_bytes() + 1024;
     let mut scratch = BlockScratch::default();
     let result = block_mesh(&input, &mut scratch, output_limit, scratch_limit);

@@ -22,6 +22,8 @@ pub(super) fn client_app(
     let count = |value| NonZeroUsize::new(value).unwrap();
     let client_limits = ClientLimits {
         groups: count(1),
+        pending_facts: count(16),
+        pending_fact_bytes: count(1_000_000),
         receive_control: count(8),
         receive_chunks: count(8),
         send_control: count(8),

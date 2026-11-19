@@ -55,3 +55,32 @@ pub(super) fn natural_content() -> Arc<CompiledContent> {
 pub(super) fn part(min: [f64; 3], max: [f64; 3]) -> ShapeBox {
     ShapeBox { min, max }
 }
+
+/// 仅供旧列来源夹具构造各列独立的完整 Brick 历史，不用于断言实际读集。
+pub(super) fn column_changes(
+    versions: [world_state::ColumnVersion; 3],
+) -> world_state::BrickChanges {
+    let mut sequences = versions
+        .map(world_state::ColumnVersion::value)
+        .into_iter()
+        .filter(|&sequence| sequence != 0)
+        .collect::<Vec<_>>();
+    sequences.sort_unstable();
+    sequences.dedup();
+    let mut changes = world_state::BrickChanges::BASELINE;
+    for sequence in sequences {
+        changes = changes
+            .advanced(
+                world_state::CommitSeq::new(sequence),
+                versions.map(|version| {
+                    if version.value() == sequence {
+                        u64::MAX
+                    } else {
+                        0
+                    }
+                }),
+            )
+            .unwrap();
+    }
+    changes
+}

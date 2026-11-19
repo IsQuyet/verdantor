@@ -16,7 +16,12 @@ trait Message {
 
 impl Message for ClientControl {
     fn retained_bytes(&self) -> Option<usize> {
-        Some(size_of::<Self>())
+        let keys = match self {
+            Self::Installed { discarded, .. } => discarded.as_ref(),
+            Self::Discarded { keys, .. } => keys.as_ref(),
+            _ => &[],
+        };
+        size_of::<Self>().checked_add(size_of_val(keys))
     }
 }
 

@@ -24,7 +24,8 @@ pub fn surface_nets(
     neighborhood: &ChunkNeighborhood,
     scratch: &mut SurfaceScratch,
 ) -> Result<NaturalMesh, MeshError> {
-    let may_cross = scratch.prepare(neighborhood)?;
+    let mut sources = neighborhood.new_sources();
+    let may_cross = scratch.prepare(neighborhood, &mut sources)?;
     let mut extractor = Extractor {
         scratch,
         mesh: MeshBuilder::default(),
@@ -40,11 +41,9 @@ pub fn surface_nets(
             }
         }
     }
-    Ok(extractor.mesh.finish(
-        neighborhood.key(),
-        NaturalMethod::SurfaceNets,
-        neighborhood.natural_sources().clone(),
-    ))
+    Ok(extractor
+        .mesh
+        .finish(neighborhood.key(), NaturalMethod::SurfaceNets, sources))
 }
 
 struct Extractor<'a> {
