@@ -536,7 +536,13 @@ impl Fixture {
         for &chunk in &keys {
             let snapshot = self.scene_snapshot(chunk, &rules);
             replica
-                .receive_chunk(ChunkResult { batch, snapshot }, now)
+                .receive_chunk(
+                    ChunkResult {
+                        batch,
+                        update: world_state::ChunkUpdate::full(snapshot),
+                    },
+                    now,
+                )
                 .unwrap();
         }
         let candidate = replica

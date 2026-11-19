@@ -39,6 +39,7 @@ impl ServerConnection {
 
 struct DeliveryChunk {
     result: ChunkResult,
+    repair: bool,
     // 随不可变结果一同移动，Full 归还原消息时复用，不重新遍历区域载荷。
     payload_bytes: usize,
 }
@@ -60,13 +61,14 @@ impl Delivery {
             payload_bytes: 0,
         };
         for result in chunks {
-            let payload_bytes = result.snapshot.payload_bytes();
+            let payload_bytes = result.update.memory_usage().total_bytes();
             let total = delivery
                 .payload_bytes
                 .checked_add(payload_bytes)
                 .ok_or(DisconnectReason::Capacity)?;
             delivery.chunks.push_back(DeliveryChunk {
                 result,
+                repair: false,
                 payload_bytes,
             });
             delivery.payload_bytes = total;
@@ -76,6 +78,21 @@ impl Delivery {
 
     const fn payload_bytes(&self) -> usize {
         self.payload_bytes
+    }
+
+    fn queue_repair(&mut self, result: ChunkResult) -> Result<(), DisconnectReason> {
+        let payload_bytes = result.update.memory_usage().total_bytes();
+        let total = self
+            .payload_bytes
+            .checked_add(payload_bytes)
+            .ok_or(DisconnectReason::Capacity)?;
+        self.chunks.push_back(DeliveryChunk {
+            result,
+            repair: true,
+            payload_bytes,
+        });
+        self.payload_bytes = total;
+        Ok(())
     }
 
     fn take_front(&mut self) -> Result<Option<DeliveryChunk>, DisconnectReason> {
@@ -105,6 +122,7 @@ impl Delivery {
         &mut self,
         transport: &mut dyn ServerTransport,
         budget: &mut usize,
+        mut repair_sent: impl FnMut(ChunkKey) -> Result<(), DisconnectReason>,
     ) -> Result<bool, DisconnectReason> {
         if *budget == 0 {
             return Ok(false);
@@ -123,16 +141,24 @@ impl Delivery {
         while *budget != 0 {
             let Some(DeliveryChunk {
                 result,
+                repair,
                 payload_bytes,
             }) = self.take_front()?
             else {
                 break;
             };
+            let key = result.update.key();
             match transport.try_send_chunk(result) {
-                Ok(()) => *budget -= 1,
+                Ok(()) => {
+                    *budget -= 1;
+                    if repair {
+                        repair_sent(key)?;
+                    }
+                }
                 Err(SendRejected::Full(result)) => {
                     self.return_front(DeliveryChunk {
                         result,
+                        repair,
                         payload_bytes,
                     })?;
                     return Ok(false);
@@ -230,12 +256,18 @@ impl Session {
                 self.fact(control, limits.held_chunks_per_subscription.get(), now)?;
                 continue;
             }
+            if let ClientControl::MissingBase { batch, key, target } = control {
+                self.missing_base(batch, key, target, limits.pending_payload_bytes.get())?;
+                continue;
+            }
             let subscription = match &control {
                 ClientControl::UpdateInterest { subscription, .. }
                 | ClientControl::Subscribe { subscription, .. }
                 | ClientControl::Cancel(subscription)
                 | ClientControl::Resync(subscription) => *subscription,
-                ClientControl::Installed { .. } | ClientControl::Discarded { .. } => {
+                ClientControl::Installed { .. }
+                | ClientControl::Discarded { .. }
+                | ClientControl::MissingBase { .. } => {
                     return Err(DisconnectReason::InvalidRequest);
                 }
             };
@@ -289,7 +321,9 @@ impl Session {
                         now,
                     )?;
                 }
-                ClientControl::Installed { .. } | ClientControl::Discarded { .. } => {
+                ClientControl::Installed { .. }
+                | ClientControl::Discarded { .. }
+                | ClientControl::MissingBase { .. } => {
                     return Err(DisconnectReason::InvalidRequest);
                 }
             }
@@ -405,6 +439,64 @@ impl Session {
         Ok(())
     }
 
+    fn pending_payload_bytes(&self) -> Result<usize, DisconnectReason> {
+        self.subscriptions
+            .values()
+            .try_fold(0_usize, |bytes, subscription| {
+                bytes
+                    .checked_add(subscription.reconciliation.payload_bytes())
+                    .and_then(|bytes| {
+                        bytes.checked_add(
+                            subscription
+                                .delivery
+                                .as_ref()
+                                .map_or(0, Delivery::payload_bytes),
+                        )
+                    })
+                    .ok_or(DisconnectReason::Capacity)
+            })
+    }
+
+    fn missing_base(
+        &mut self,
+        batch: net::BatchId,
+        key: ChunkKey,
+        target: world_state::ChunkRevisionId,
+        limit: usize,
+    ) -> Result<(), DisconnectReason> {
+        if batch.subscription().session() != self.id {
+            return Err(DisconnectReason::InvalidRequest);
+        }
+        let bytes = self.pending_payload_bytes()?;
+        let subscription = self
+            .subscriptions
+            .get_mut(&batch.subscription().serial().get())
+            .ok_or(DisconnectReason::InvalidRequest)?;
+        let Some(full) = subscription
+            .reconciliation
+            .repair_target(batch, key, target)?
+        else {
+            return Ok(());
+        };
+        if bytes
+            .checked_add(full.memory_usage().total_bytes())
+            .is_none_or(|bytes| bytes > limit)
+        {
+            return Err(DisconnectReason::Capacity);
+        }
+        let result = ChunkResult {
+            batch,
+            update: full.clone(),
+        };
+        let delivery = subscription.delivery.get_or_insert_with(|| Delivery {
+            control: None,
+            chunks: VecDeque::new(),
+            payload_bytes: 0,
+        });
+        delivery.queue_repair(result)?;
+        subscription.reconciliation.queue_repair(key)
+    }
+
     fn fact(
         &mut self,
         control: ClientControl,
@@ -488,6 +580,10 @@ impl Session {
         mut budget: usize,
         now: Instant,
     ) -> Result<(), DisconnectReason> {
+        let mut bytes = self.pending_payload_bytes()?;
+        if bytes > limits.pending_payload_bytes.get() {
+            return Err(DisconnectReason::Capacity);
+        }
         let Some(connection) = &mut self.connection else {
             return Ok(());
         };
@@ -498,17 +594,9 @@ impl Session {
         {
             return Err(DisconnectReason::TimedOut);
         }
-        let mut bytes = self
-            .subscriptions
-            .values()
-            .filter_map(|subscription| subscription.delivery.as_ref())
-            .try_fold(0_usize, |used, delivery| {
-                used.checked_add(delivery.payload_bytes())
-            })
-            .ok_or(DisconnectReason::Capacity)?;
         for subscription in self.subscriptions.values_mut() {
             if subscription.delivery.is_none() {
-                let Some((manifest, snapshots)) = subscription.reconciliation.prepare(
+                let Some((manifest, updates)) = subscription.reconciliation.prepare(
                     subscription.id,
                     &subscription.keys,
                     residency,
@@ -520,12 +608,13 @@ impl Session {
                 let batch = manifest.id();
                 let delivery = Delivery::new(
                     ServerControl::Manifest(manifest),
-                    snapshots
+                    updates
                         .into_iter()
-                        .map(|snapshot| ChunkResult { batch, snapshot }),
+                        .map(|update| ChunkResult { batch, update }),
                 )?;
                 bytes = bytes
-                    .checked_add(delivery.payload_bytes())
+                    .checked_add(subscription.reconciliation.payload_bytes())
+                    .and_then(|bytes| bytes.checked_add(delivery.payload_bytes()))
                     .ok_or(DisconnectReason::Capacity)?;
                 if bytes > limits.pending_payload_bytes.get() {
                     return Err(DisconnectReason::Capacity);
@@ -534,7 +623,9 @@ impl Session {
             }
             if let Some(delivery) = &mut subscription.delivery {
                 let before = delivery.payload_bytes();
-                let sent = delivery.send(connection.transport.as_mut(), &mut budget)?;
+                let sent = delivery.send(connection.transport.as_mut(), &mut budget, |key| {
+                    subscription.reconciliation.repair_sent(key)
+                })?;
                 let released = before
                     .checked_sub(delivery.payload_bytes())
                     .ok_or(DisconnectReason::Capacity)?;
@@ -576,7 +667,10 @@ mod tests {
     use net::{BatchChange, BatchId, BatchManifest, PayloadSharing};
     use space::SpaceId;
     use voxel::{ChunkData, ChunkIndex, NaturalId, NaturalSample, VoxelSample};
-    use world_state::{ChunkSnapshot, CommitPoint, GenerationId, RunEpoch, WorldId, WorldRun};
+    use world_state::{
+        ChunkSnapshot, ChunkUpdate, CommitPoint, GenerationId, RunEpoch, UpdateResolution, WorldId,
+        WorldRun,
+    };
 
     use super::*;
 
@@ -666,12 +760,12 @@ mod tests {
         });
         ChunkResult {
             batch: batch(),
-            snapshot: ChunkSnapshot::baseline(
+            update: ChunkUpdate::full(ChunkSnapshot::baseline(
                 run(),
                 ChunkKey::new(SpaceId(1), [x, 0, 0]).unwrap(),
                 GenerationId::from_hash(blake3::hash(b"delivery-accounting")),
                 ContentChunk::new(Arc::new(compile(&[]).unwrap()), data).unwrap(),
-            ),
+            )),
         }
     }
 
@@ -682,7 +776,7 @@ mod tests {
                 BatchChange::Snapshot {
                     at: CommitPoint::baseline(run()),
                 },
-                chunks.iter().map(|result| result.snapshot.key()).collect(),
+                chunks.iter().map(|result| result.update.key()).collect(),
             )
             .unwrap(),
         )
@@ -693,47 +787,44 @@ mod tests {
         Delivery::new(control(&chunks), chunks).unwrap()
     }
 
-    // 从当前队列中的不可变 snapshot 独立重算，不使用条目费或合计缓存作为 oracle。
+    fn full_snapshot(update: &ChunkUpdate) -> ChunkSnapshot {
+        let UpdateResolution::Ready(snapshot) = update.resolve(None).unwrap() else {
+            panic!("完整结果")
+        };
+        snapshot
+    }
+
+    // 从实际快照与对象布局独立重算，不使用条目费或合计缓存作为 oracle。
     fn assert_accounting(delivery: &Delivery) {
         let mut bytes = 0_usize;
         for chunk in &delivery.chunks {
-            let actual = chunk
-                .result
-                .snapshot
-                .data()
-                .data()
-                .memory_usage()
-                .total_bytes()
-                + chunk
-                    .result
-                    .snapshot
-                    .brick_changes()
-                    .memory_usage()
-                    .heap_bytes;
+            let snapshot = full_snapshot(&chunk.result.update);
+            let actual = size_of::<ChunkUpdate>()
+                + snapshot.data().data().memory_usage().heap_bytes
+                + snapshot.brick_changes().memory_usage().heap_bytes;
             assert_eq!(chunk.payload_bytes, actual);
             bytes = bytes.checked_add(actual).unwrap();
         }
         assert_eq!(delivery.payload_bytes(), bytes);
     }
 
+    // 完整更新内联对象和每份可达载荷均计费，不跨区域抵扣共享 Arc。
     #[test]
-    fn 构造计费保留原payload口径且不跨区域扣除共享() {
+    fn delivery_accounts_for_complete_update_objects_without_shared_payload_discounts() {
         let first = result(0, true);
+        let original = full_snapshot(&first.update);
         let second = ChunkResult {
             batch: batch(),
-            snapshot: ChunkSnapshot::baseline(
+            update: ChunkUpdate::full(ChunkSnapshot::baseline(
                 run(),
                 ChunkKey::new(SpaceId(1), [1, 0, 0]).unwrap(),
-                first.snapshot.generation(),
-                first.snapshot.data().clone(),
-            ),
+                original.generation(),
+                original.data().clone(),
+            )),
         };
-        let expected = first
-            .snapshot
-            .data()
-            .data()
-            .memory_usage()
-            .total_bytes()
+        let expected = (size_of::<ChunkUpdate>()
+            + original.data().data().memory_usage().heap_bytes
+            + original.brick_changes().memory_usage().heap_bytes)
             .checked_mul(2)
             .unwrap();
         let chunks = [first, second];
@@ -742,71 +833,99 @@ mod tests {
         assert_eq!(delivery.payload_bytes(), expected);
     }
 
+    // 部分成功和反复 Full 只释放实际移交项，保留原结果与队列顺序。
     #[test]
-    fn 部分成功和反复full只对实际移交结果释放计费并保持队列顺序() {
+    fn partial_delivery_and_repeated_full_preserve_payload_accounting_and_order() {
         let mut delivery = delivery();
         let mut transport = Transport::default();
         let original = delivery.payload_bytes();
         let keys = delivery
             .chunks
             .iter()
-            .map(|chunk| chunk.result.snapshot.key())
+            .map(|chunk| chunk.result.update.key())
             .collect::<Vec<_>>();
         let mut budget = 0;
-        assert!(!delivery.send(&mut transport, &mut budget).unwrap());
+        assert!(
+            !delivery
+                .send(&mut transport, &mut budget, |_| Ok(()))
+                .unwrap()
+        );
         assert_eq!(delivery.payload_bytes(), original);
         assert_accounting(&delivery);
         transport.control_attempts.push_back(Attempt::Full);
         budget = 8;
-        assert!(!delivery.send(&mut transport, &mut budget).unwrap());
+        assert!(
+            !delivery
+                .send(&mut transport, &mut budget, |_| Ok(()))
+                .unwrap()
+        );
         assert_eq!(budget, 8);
         assert!(delivery.control.is_some());
         assert_accounting(&delivery);
         transport
             .chunk_attempts
             .extend([Attempt::Accept, Attempt::Full]);
-        assert!(!delivery.send(&mut transport, &mut budget).unwrap());
+        assert!(
+            !delivery
+                .send(&mut transport, &mut budget, |_| Ok(()))
+                .unwrap()
+        );
         assert_eq!(budget, 6);
         assert_eq!(delivery.chunks.len(), 2);
-        assert_eq!(transport.chunks[0].snapshot.key(), keys[0]);
+        assert_eq!(transport.chunks[0].update.key(), keys[0]);
         assert_accounting(&delivery);
         let remaining = delivery.payload_bytes();
         for _ in 0..4 {
             transport.chunk_attempts.push_back(Attempt::Full);
-            assert!(!delivery.send(&mut transport, &mut budget).unwrap());
+            assert!(
+                !delivery
+                    .send(&mut transport, &mut budget, |_| Ok(()))
+                    .unwrap()
+            );
             assert_eq!(delivery.payload_bytes(), remaining);
             assert_eq!(
-                delivery.chunks.front().unwrap().result.snapshot.key(),
+                delivery.chunks.front().unwrap().result.update.key(),
                 keys[1]
             );
             assert_accounting(&delivery);
         }
         budget = 1;
-        assert!(!delivery.send(&mut transport, &mut budget).unwrap());
+        assert!(
+            !delivery
+                .send(&mut transport, &mut budget, |_| Ok(()))
+                .unwrap()
+        );
         assert_eq!(budget, 0);
         assert_accounting(&delivery);
         budget = 1;
-        assert!(delivery.send(&mut transport, &mut budget).unwrap());
+        assert!(
+            delivery
+                .send(&mut transport, &mut budget, |_| Ok(()))
+                .unwrap()
+        );
         assert_eq!(delivery.payload_bytes(), 0);
         assert_accounting(&delivery);
         assert_eq!(
             transport
                 .chunks
                 .iter()
-                .map(|chunk| chunk.snapshot.key())
+                .map(|chunk| chunk.update.key())
                 .collect::<Vec<_>>(),
             keys
         );
     }
 
+    // 致命发送错误也保持剩余队列的派生费用精确。
     #[test]
-    fn 致命发送错误后缓存仍精确对应实际剩余队列() {
+    fn fatal_send_failure_keeps_remaining_queue_accounting_exact() {
         for attempt in [Attempt::TooLarge, Attempt::Disconnected] {
             let mut delivery = delivery();
             let mut transport = Transport::default();
             transport.chunk_attempts.extend([Attempt::Accept, attempt]);
             let mut budget = 8;
-            let error = delivery.send(&mut transport, &mut budget).unwrap_err();
+            let error = delivery
+                .send(&mut transport, &mut budget, |_| Ok(()))
+                .unwrap_err();
             assert!(matches!(
                 (attempt, error),
                 (Attempt::TooLarge, DisconnectReason::MessageTooLarge)
@@ -819,23 +938,32 @@ mod tests {
             let before = delivery.payload_bytes();
             let mut transport = Transport::default();
             transport.control_attempts.push_back(attempt);
-            assert!(delivery.send(&mut transport, &mut budget).is_err());
+            assert!(
+                delivery
+                    .send(&mut transport, &mut budget, |_| Ok(()))
+                    .is_err()
+            );
             assert_eq!(delivery.payload_bytes(), before);
             assert_eq!(delivery.chunks.len(), 3);
             assert_accounting(&delivery);
         }
     }
 
+    // 空队列不计载荷，整体取消释放队列持有的完整目标。
     #[test]
-    fn 空载荷和整体取消不遗留计费或快照所有权() {
+    fn empty_delivery_and_cancellation_release_payload_ownership() {
         let mut delivery = Delivery::new(control(&[]), []).unwrap();
         assert_eq!(delivery.payload_bytes(), 0);
         let mut transport = Transport::default();
         let mut budget = 1;
-        assert!(delivery.send(&mut transport, &mut budget).unwrap());
+        assert!(
+            delivery
+                .send(&mut transport, &mut budget, |_| Ok(()))
+                .unwrap()
+        );
         assert_accounting(&delivery);
         let chunk = result(0, true);
-        let held = Arc::downgrade(chunk.snapshot.data().content());
+        let held = Arc::downgrade(chunk.update.content());
         let mut delivery =
             Some(Delivery::new(control(std::slice::from_ref(&chunk)), [chunk]).unwrap());
         assert_eq!(held.strong_count(), 1);
@@ -844,8 +972,263 @@ mod tests {
         assert_eq!(held.strong_count(), 0);
     }
 
+    // 冻结目标和初发对象分别计费，exact 可接纳，少一字节失败后断连释放。
     #[test]
-    fn 减费和full恢复的checked失败都先于队列修改() {
+    fn initial_capacity_exact_boundary_and_failure_disconnect_release_all_retention() {
+        use crate::tests::publication::publication_fixture;
+
+        for short in [false, true] {
+            let (mut residency, mut session, _client, mut limits) = publication_fixture();
+            let key = ChunkKey::new(SpaceId(1), [0, 32, 0]).unwrap();
+            let voxel::Lookup::Known(snapshot) = residency.snapshot(key) else {
+                panic!("驻留事实")
+            };
+            let charge = size_of::<ChunkUpdate>()
+                + snapshot.data().data().memory_usage().heap_bytes
+                + snapshot.brick_changes().memory_usage().heap_bytes;
+            let strong = Arc::strong_count(snapshot.data().content());
+            limits.pending_payload_bytes =
+                std::num::NonZeroUsize::new(2 * charge - usize::from(short)).unwrap();
+            let now = Instant::now();
+            let supplied = session.supply(&residency, limits, 0, now);
+            if short {
+                assert!(matches!(supplied, Err(DisconnectReason::Capacity)));
+                assert_eq!(session.pending_payload_bytes().unwrap(), charge);
+                assert!(
+                    session
+                        .subscriptions
+                        .values()
+                        .all(|subscription| subscription.delivery.is_none())
+                );
+                // prepare 已冻结，接纳失败是连接终止路径，断连必须释放该冻结对象。
+                session.disconnect(DisconnectReason::Capacity, &mut residency);
+                assert_eq!(session.pending_payload_bytes().unwrap(), 0);
+                assert_eq!(Arc::strong_count(snapshot.data().content()), strong);
+            } else {
+                supplied.unwrap();
+                assert_eq!(session.pending_payload_bytes().unwrap(), 2 * charge);
+                session.supply(&residency, limits, 8, now).unwrap();
+                assert_eq!(session.pending_payload_bytes().unwrap(), charge);
+                session
+                    .fact(
+                        ClientControl::Installed {
+                            fact: NonZeroU64::MIN,
+                            batch: batch(),
+                            discarded: Box::new([]),
+                        },
+                        4,
+                        now,
+                    )
+                    .unwrap();
+                assert_eq!(session.pending_payload_bytes().unwrap(), 0);
+            }
+        }
+    }
+
+    // Patch 初发的独立 oracle 同时包含冻结 Full 与只选一 Brick 的自有载荷。
+    #[test]
+    fn initial_patch_capacity_charges_frozen_full_and_owned_patch_at_exact_boundary() {
+        use crate::tests::publication::{acknowledged_fixture, edited_update};
+
+        for short in [false, true] {
+            let (mut residency, mut session, _client, mut limits, _, originals) =
+                acknowledged_fixture(1);
+            residency
+                .publish(vec![edited_update(&originals[0], 200)])
+                .unwrap();
+            let voxel::Lookup::Known(snapshot) = residency.snapshot(originals[0].key()) else {
+                panic!("真实 Patch 目标")
+            };
+            let history = snapshot.brick_changes().memory_usage().heap_bytes;
+            let full = size_of::<ChunkUpdate>()
+                + snapshot.data().data().memory_usage().heap_bytes
+                + history;
+            let owned = voxel::ChunkPatch::from_chunk(snapshot.data().data(), [1, 0, 0]);
+            let patch = size_of::<ChunkUpdate>() + owned.memory_usage().heap_bytes + history;
+            let exact = full + patch;
+            limits.pending_payload_bytes =
+                std::num::NonZeroUsize::new(exact - usize::from(short)).unwrap();
+            let supplied = session.supply(&residency, limits, 0, Instant::now());
+            if short {
+                assert!(matches!(supplied, Err(DisconnectReason::Capacity)));
+                assert_eq!(session.pending_payload_bytes().unwrap(), full);
+                session.disconnect(DisconnectReason::Capacity, &mut residency);
+                assert_eq!(session.pending_payload_bytes().unwrap(), 0);
+            } else {
+                supplied.unwrap();
+                assert_eq!(session.pending_payload_bytes().unwrap(), exact);
+                let delivery = session
+                    .subscriptions
+                    .values()
+                    .next()
+                    .unwrap()
+                    .delivery
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(
+                    delivery.chunks[0].result.update.kind(),
+                    world_state::ChunkUpdateKind::Patch
+                );
+                assert_eq!(delivery.payload_bytes(), patch);
+            }
+        }
+    }
+
+    // 修复追加先做总预算校验，失败不动状态，重复和 Full 背压不增加费用。
+    #[test]
+    fn repair_capacity_is_atomic_and_repeated_requests_and_full_keep_original_retention() {
+        use crate::tests::publication::{acknowledged_fixture, edited_update};
+
+        let (mut residency, mut session, mut client, mut limits, _, originals) =
+            acknowledged_fixture(1);
+        let now = Instant::now();
+        residency
+            .publish(vec![edited_update(&originals[0], 200)])
+            .unwrap();
+        session.supply(&residency, limits, 8, now).unwrap();
+        let ServerControl::Manifest(manifest) =
+            net::ClientTransport::try_receive_control(&mut client).unwrap()
+        else {
+            panic!("补丁清单")
+        };
+        let patch = net::ClientTransport::try_receive_chunk(&mut client).unwrap();
+        let key = patch.update.key();
+        let revision = patch.update.revision();
+        let voxel::Lookup::Known(snapshot) = residency.snapshot(key) else {
+            panic!("冻结事实")
+        };
+        let charge = size_of::<ChunkUpdate>()
+            + snapshot.data().data().memory_usage().heap_bytes
+            + snapshot.brick_changes().memory_usage().heap_bytes;
+        assert_eq!(session.pending_payload_bytes().unwrap(), charge);
+        assert!(matches!(
+            session.missing_base(manifest.id(), key, revision, 2 * charge - 1),
+            Err(DisconnectReason::Capacity)
+        ));
+        assert_eq!(session.pending_payload_bytes().unwrap(), charge);
+        assert!(
+            session
+                .subscriptions
+                .values()
+                .all(|subscription| subscription.delivery.is_none())
+        );
+        session
+            .missing_base(manifest.id(), key, revision, 2 * charge)
+            .unwrap();
+        let original = session
+            .subscriptions
+            .values()
+            .next()
+            .unwrap()
+            .delivery
+            .as_ref()
+            .unwrap()
+            .chunks[0]
+            .result
+            .update
+            .clone();
+        assert_eq!(session.pending_payload_bytes().unwrap(), 2 * charge);
+        limits.pending_payload_bytes = std::num::NonZeroUsize::new(2 * charge).unwrap();
+        let transport = Transport {
+            chunk_attempts: [Attempt::Full; 4].into(),
+            ..Transport::default()
+        };
+        session.connection = Some(ServerConnection::new(session.id, transport));
+        for _ in 0..4 {
+            session
+                .missing_base(manifest.id(), key, revision, 2 * charge)
+                .unwrap();
+            session.supply(&residency, limits, 8, now).unwrap();
+            assert_eq!(session.pending_payload_bytes().unwrap(), 2 * charge);
+            let delivery = session
+                .subscriptions
+                .values()
+                .next()
+                .unwrap()
+                .delivery
+                .as_ref()
+                .unwrap();
+            assert_eq!(delivery.chunks.len(), 1);
+            assert_eq!(delivery.chunks.front().unwrap().result.update, original);
+            assert_accounting(delivery);
+        }
+        session.supply(&residency, limits, 8, now).unwrap();
+        assert_eq!(session.pending_payload_bytes().unwrap(), charge);
+        session
+            .missing_base(manifest.id(), key, revision, 2 * charge)
+            .unwrap();
+        assert_eq!(session.pending_payload_bytes().unwrap(), charge);
+        session
+            .fact(
+                ClientControl::Installed {
+                    fact: NonZeroU64::new(2).unwrap(),
+                    batch: manifest.id(),
+                    discarded: Box::new([]),
+                },
+                4,
+                now,
+            )
+            .unwrap();
+        assert_eq!(session.pending_payload_bytes().unwrap(), 0);
+    }
+
+    // 取消、重同步、超时后的断连和普通断连都释放冻结目标及待发修复。
+    #[test]
+    fn subscription_and_connection_endings_release_frozen_and_queued_repair_payloads() {
+        use crate::tests::publication::{acknowledged_fixture, edited_update};
+        use net::ClientTransport;
+
+        for ending in 0..4 {
+            let (mut residency, mut session, mut client, limits, _, originals) =
+                acknowledged_fixture(1);
+            let now = Instant::now();
+            residency
+                .publish(vec![edited_update(&originals[0], 200)])
+                .unwrap();
+            session.supply(&residency, limits, 8, now).unwrap();
+            let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
+                panic!("补丁清单")
+            };
+            let patch = client.try_receive_chunk().unwrap();
+            session
+                .missing_base(
+                    manifest.id(),
+                    patch.update.key(),
+                    patch.update.revision(),
+                    limits.pending_payload_bytes.get(),
+                )
+                .unwrap();
+            assert!(session.pending_payload_bytes().unwrap() > 0);
+            match ending {
+                0 | 1 => {
+                    client
+                        .try_send(if ending == 0 {
+                            ClientControl::Cancel(manifest.id().subscription())
+                        } else {
+                            ClientControl::Resync(manifest.id().subscription())
+                        })
+                        .unwrap();
+                    session
+                        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+                        .unwrap();
+                }
+                2 => {
+                    let reason = session
+                        .supply(&residency, limits, 8, now + limits.max_wait)
+                        .unwrap_err();
+                    assert!(matches!(reason, DisconnectReason::TimedOut));
+                    session.disconnect(reason, &mut residency);
+                }
+                _ => session.disconnect(DisconnectReason::PeerClosed, &mut residency),
+            }
+            assert_eq!(session.pending_payload_bytes().unwrap(), 0);
+            assert!(session.subscriptions.is_empty());
+        }
+    }
+
+    // 算术失败必须先于队列修改，避免缓存与对象所有权分离。
+    #[test]
+    fn checked_accounting_failure_precedes_queue_mutation() {
         let mut delivery = delivery();
         let original = delivery.payload_bytes();
         let len = delivery.chunks.len();

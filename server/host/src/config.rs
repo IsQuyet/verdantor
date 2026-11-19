@@ -27,9 +27,12 @@ pub struct SessionLimits {
     pub subscriptions_per_connection: NonZeroUsize,
     /// 每订阅持有账条目上限，包含未维护缓存，不与权威世界驻留容量混用。
     pub held_chunks_per_subscription: NonZeroUsize,
-    /// 每连接等待传输接纳的区域载荷与 Brick 历史字节总量，不跨区域扣除共享。
+    /// 每连接冻结完整目标与待传输初发、修复载荷的总字节，不跨对象扣除共享。
     ///
-    /// 清单与目录另由订阅数和世界兴趣工作上限约束，不包含内容表、传输队列或旧客户端视图。
+    /// 每个 `ChunkUpdate` 计完整内联对象、可达编码与 Brick 历史堆分配。
+    /// 传输接纳只释放待发对象，冻结目标保留至安装回执或订阅结束。
+    /// 清单、目标目录和队列容器另由订阅数、持有账与世界兴趣工作上限约束，
+    /// 不包含内容表、传输队列或旧客户端视图。
     pub pending_payload_bytes: NonZeroUsize,
     /// 连续未满足区域需求的就绪预算，以及每批从准备到完整安装回执的等待预算。
     ///

@@ -519,6 +519,18 @@ impl ClientSession {
                     group.sent_interest = Some(interest);
                     budget -= 1;
                 }
+                if group.sent == Some(group.replica.subscription()) {
+                    while let Some(control) = group.replica.next_repair() {
+                        if budget == 0 {
+                            return Ok(());
+                        }
+                        if !send_one(&mut self.link, control.clone())? {
+                            return Ok(());
+                        }
+                        group.replica.repair_sent(&control);
+                        budget -= 1;
+                    }
+                }
             } else if group.sent.is_none() {
                 self.groups.remove(&id);
             }
@@ -617,7 +629,7 @@ mod tests {
         server
             .try_send_chunk(net::ChunkResult {
                 batch,
-                snapshot: world_state::ChunkSnapshot::baseline(
+                update: world_state::ChunkUpdate::full(world_state::ChunkSnapshot::baseline(
                     run,
                     key,
                     world_state::GenerationId::from_hash(blake3::hash(b"fact-exhaustion")),
@@ -626,7 +638,7 @@ mod tests {
                         voxel::ChunkData::uniform(voxel::VoxelSample::AIR),
                     )
                     .unwrap(),
-                ),
+                )),
             })
             .unwrap();
         let now = Instant::now();

@@ -98,12 +98,12 @@ fn deliver(server: &mut LocalServer, sub: SubscriptionId, x: i64) {
     server
         .try_send_chunk(ChunkResult {
             batch: batch(sub, 1),
-            snapshot: ChunkSnapshot::baseline(
+            update: world_state::ChunkUpdate::full(ChunkSnapshot::baseline(
                 run(),
                 key(x),
                 GenerationId::from_hash(blake3::hash(b"client")),
                 ContentChunk::new(content(), ChunkData::uniform(VoxelSample::AIR)).unwrap(),
-            ),
+            )),
         })
         .unwrap();
 }
@@ -434,7 +434,7 @@ fn invalid_sources_fail_connection_and_preserve_last_complete_confirmation() {
     server
         .try_send_chunk(ChunkResult {
             batch: batch(sub, 2),
-            snapshot: ChunkSnapshot::baseline(
+            update: world_state::ChunkUpdate::full(ChunkSnapshot::baseline(
                 WorldRun {
                     epoch: run().epoch.next().unwrap(),
                     ..run()
@@ -442,7 +442,7 @@ fn invalid_sources_fail_connection_and_preserve_last_complete_confirmation() {
                 key(0),
                 GenerationId::from_hash(blake3::hash(b"other")),
                 ContentChunk::new(content(), ChunkData::uniform(VoxelSample::AIR)).unwrap(),
-            ),
+            )),
         })
         .unwrap();
     app.update();

@@ -25,8 +25,8 @@ fn moving_interest_keeps_overlap_and_supplies_only_ready_entrants_at_equal_cut()
         panic!("初始清单")
     };
     let mut originals = vec![
-        client.try_receive_chunk().unwrap().snapshot.key(),
-        client.try_receive_chunk().unwrap().snapshot.key(),
+        client.try_receive_chunk().unwrap().update.key(),
+        client.try_receive_chunk().unwrap().update.key(),
     ];
     originals.sort_unstable_by_key(|key| key.coords());
     assert_eq!(originals, [key(0), key(1)]);
@@ -88,7 +88,7 @@ fn moving_interest_keeps_overlap_and_supplies_only_ready_entrants_at_equal_cut()
     assert_eq!(enter.required(), [key(2)]);
     assert!(enter.unmaintained().is_empty());
     assert_eq!(enter.change().target(), initial.change().target());
-    assert_eq!(client.try_receive_chunk().unwrap().snapshot.key(), key(2));
+    assert_eq!(client.try_receive_chunk().unwrap().update.key(), key(2));
     assert!(matches!(
         client.try_receive_chunk(),
         Err(ReceiveError::Empty)
@@ -233,7 +233,7 @@ fn moving_handoff_covers_retained_changes_and_ready_entrant_in_one_batch() {
         session.supply(&residency, limits, 1, now).unwrap();
         let result = client.try_receive_chunk().unwrap();
         assert_eq!(result.batch, handoff.id());
-        received.push(result.snapshot.key());
+        received.push(result.update.key());
     }
     received.sort_unstable_by_key(|key| key.coords());
     assert_eq!(received, handoff.required());
@@ -404,6 +404,141 @@ fn priority_and_retention_updates_do_not_extend_missing_interest_deadline() {
     }
 }
 
+// 非 required 维护项只推进 observed，后续 Patch 仍引用原 revision。
+#[test]
+fn maintained_observation_advances_without_revision_change() {
+    use super::publication::{acknowledged_fixture, edited_update};
+    use world_state::{ChunkBase, UpdateResolution};
+
+    let (mut residency, mut session, mut client, limits, initial, originals) =
+        acknowledged_fixture(2);
+    let now = Instant::now();
+    let original = &originals[0];
+    let at = residency
+        .publish(vec![edited_update(&originals[1], 200)])
+        .unwrap()
+        .unwrap();
+    session.supply(&residency, limits, 8, now).unwrap();
+    let ServerControl::Manifest(delta) = client.try_receive_control().unwrap() else {
+        panic!("另一区域变化")
+    };
+    assert_eq!(delta.required(), [key(1)]);
+    client.try_receive_chunk().unwrap();
+    client
+        .try_send(ClientControl::Installed {
+            fact: NonZeroU64::new(2).unwrap(),
+            batch: delta.id(),
+            discarded: Box::new([]),
+        })
+        .unwrap();
+    session
+        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .unwrap();
+    residency
+        .publish(vec![edited_update(original, 200)])
+        .unwrap()
+        .unwrap();
+    session.supply(&residency, limits, 8, now).unwrap();
+    client.try_receive_control().unwrap();
+    let patch = client.try_receive_chunk().unwrap().update;
+    let base = ChunkBase::new(original, at).unwrap();
+    assert_eq!(patch.base(), Some(base));
+    assert_eq!(base.revision, original.revision_id());
+    assert_ne!(base.observed, initial.change().target());
+    assert!(matches!(
+        patch.resolve(Some((original, at))).unwrap(),
+        UpdateResolution::Ready(_)
+    ));
+}
+
+// 退出缓存冻结观察点，重入用相同切点的可验证空 Patch 交接。
+#[test]
+fn cache_observation_freezes_and_reentry_uses_verifiable_empty_patch() {
+    use super::publication::{acknowledged_fixture, edited_update};
+    use world_state::{ChunkBase, ChunkUpdateKind, UpdateResolution};
+
+    let (mut residency, mut session, mut client, limits, initial, originals) =
+        acknowledged_fixture(2);
+    let now = Instant::now();
+    let original = &originals[0];
+    let at = initial.change().target();
+    client
+        .try_send(ClientControl::UpdateInterest {
+            subscription: initial.id().subscription(),
+            load: bounds(1, 1),
+            retention: bounds(0, 1),
+            priority: 0,
+        })
+        .unwrap();
+    session
+        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .unwrap();
+    session.supply(&residency, limits, 8, now).unwrap();
+    let ServerControl::Manifest(exit) = client.try_receive_control().unwrap() else {
+        panic!("缓存退出")
+    };
+    assert_eq!(exit.unmaintained(), [key(0)]);
+    client
+        .try_send(ClientControl::Installed {
+            fact: NonZeroU64::new(2).unwrap(),
+            batch: exit.id(),
+            discarded: Box::new([]),
+        })
+        .unwrap();
+    session
+        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .unwrap();
+    let later = residency
+        .publish(vec![edited_update(&originals[1], 200)])
+        .unwrap()
+        .unwrap();
+    session.supply(&residency, limits, 8, now).unwrap();
+    let ServerControl::Manifest(delta) = client.try_receive_control().unwrap() else {
+        panic!("缓存期间变化")
+    };
+    client.try_receive_chunk().unwrap();
+    client
+        .try_send(ClientControl::Installed {
+            fact: NonZeroU64::new(3).unwrap(),
+            batch: delta.id(),
+            discarded: Box::new([]),
+        })
+        .unwrap();
+    session
+        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .unwrap();
+    client
+        .try_send(ClientControl::UpdateInterest {
+            subscription: initial.id().subscription(),
+            load: bounds(0, 1),
+            retention: bounds(0, 1),
+            priority: 0,
+        })
+        .unwrap();
+    session
+        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .unwrap();
+    session.supply(&residency, limits, 8, now).unwrap();
+    let ServerControl::Manifest(enter) = client.try_receive_control().unwrap() else {
+        panic!("缓存重入")
+    };
+    assert_eq!(enter.required(), [key(0)]);
+    assert_eq!(enter.change().target(), later);
+    let patch = client.try_receive_chunk().unwrap().update;
+    assert_eq!(patch.kind(), ChunkUpdateKind::Patch);
+    assert_eq!(patch.masks(), [0; 3]);
+    assert_eq!(patch.base(), Some(ChunkBase::new(original, at).unwrap()));
+    assert_ne!(patch.base().unwrap().observed, later);
+    let UpdateResolution::Ready(reentered) = patch.resolve(Some((original, at))).unwrap() else {
+        panic!("缓存观察切点上的空补丁可验证")
+    };
+    assert_eq!(reentered.revision_id(), original.revision_id());
+    assert!(matches!(
+        patch.resolve(Some((original, later))).unwrap(),
+        UpdateResolution::MissingBase
+    ));
+}
+
 // 连续移动不能改写旧批次，旧批回执后才按最新范围交接，不回放中间需求。
 #[test]
 fn movements_during_inflight_delivery_preserve_old_batch_and_coalesce_latest_range() {
@@ -431,11 +566,11 @@ fn movements_during_inflight_delivery_preserve_old_batch_and_coalesce_latest_ran
         client.try_receive_chunk().unwrap(),
         client.try_receive_chunk().unwrap(),
     ];
-    received.sort_unstable_by_key(|result| result.snapshot.key().coords());
+    received.sort_unstable_by_key(|result| result.update.key().coords());
     assert_eq!(
         received
             .iter()
-            .map(|result| result.snapshot.key())
+            .map(|result| result.update.key())
             .collect::<Vec<_>>(),
         initial.required()
     );

@@ -368,7 +368,13 @@ impl Fixture {
             )
             .unwrap();
             replica
-                .receive_chunk(ChunkResult { batch, snapshot }, now)
+                .receive_chunk(
+                    ChunkResult {
+                        batch,
+                        update: world_state::ChunkUpdate::full(snapshot),
+                    },
+                    now,
+                )
                 .unwrap();
         }
         let candidate = replica.prepare(now).unwrap().unwrap();
@@ -596,7 +602,13 @@ fn subset_view(fixture: &Fixture, source: &ConfirmedView, omitted: ChunkKey) -> 
         .unwrap();
     for snapshot in snapshots {
         replica
-            .receive_chunk(ChunkResult { batch, snapshot }, now)
+            .receive_chunk(
+                ChunkResult {
+                    batch,
+                    update: world_state::ChunkUpdate::full(snapshot),
+                },
+                now,
+            )
             .unwrap();
     }
     let candidate = replica.prepare(now).unwrap().unwrap();

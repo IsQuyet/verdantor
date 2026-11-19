@@ -37,7 +37,8 @@ impl Message for ServerControl {
 
 impl Message for ChunkResult {
     fn retained_bytes(&self) -> Option<usize> {
-        size_of::<Self>().checked_add(self.snapshot.payload_bytes())
+        // update 内联对象已含于消息，只追加其自有载荷与历史堆内存。
+        size_of::<Self>().checked_add(self.update.memory_usage().heap_bytes)
     }
 }
 

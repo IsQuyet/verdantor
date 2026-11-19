@@ -6,7 +6,7 @@ use std::{
 use net::{BatchId, SubscriptionId};
 use space::ChunkKey;
 use voxel::Lookup;
-use world_state::{ChunkSnapshot, CommitPoint};
+use world_state::{ChunkRevisionId, ChunkSnapshot, CommitPoint};
 
 /// 一次采用屏障发布的完整不可变确认视图，旧视图可供在途任务继续读取。
 #[derive(Debug)]
@@ -21,6 +21,8 @@ pub struct ConfirmedView {
 pub(crate) struct HeldChunk {
     pub(crate) snapshot: ChunkSnapshot,
     pub(crate) observed: CommitPoint,
+    // 安装时已验证的版本凭据，不以失配载荷重新计算的值覆盖。
+    pub(crate) revision: ChunkRevisionId,
 }
 
 impl ConfirmedView {

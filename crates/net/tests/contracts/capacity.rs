@@ -70,27 +70,32 @@ fn oversized_message_fails_immediately_without_consuming_capacity() {
 #[test]
 fn detailed_brick_history_counts_toward_queue_bytes_without_shared_deductions() {
     let original = chunk();
-    let snapshot = &original.snapshot;
+    let world_state::UpdateResolution::Ready(snapshot) = original.update.resolve(None).unwrap()
+    else {
+        panic!("完整载荷不依赖基底");
+    };
+    let history = world_state::BrickChanges::BASELINE
+        .advanced(world_state::CommitSeq::new(1), [1, 0, 0])
+        .unwrap();
     let detailed = net::ChunkResult {
         batch: original.batch,
-        snapshot: world_state::ChunkSnapshot::new(
-            snapshot.key(),
-            snapshot.generation(),
-            snapshot.data().clone(),
-            snapshot.column_versions(),
-            world_state::CommitPoint::new(
-                snapshot.changed_at().run(),
-                world_state::CommitSeq::new(1),
-            ),
-            world_state::BrickChanges::BASELINE
-                .advanced(world_state::CommitSeq::new(1), [1, 0, 0])
-                .unwrap(),
-        )
-        .unwrap(),
+        update: world_state::ChunkUpdate::full(
+            world_state::ChunkSnapshot::new(
+                snapshot.key(),
+                snapshot.generation(),
+                snapshot.data().clone(),
+                snapshot.column_versions(),
+                world_state::CommitPoint::new(
+                    snapshot.changed_at().run(),
+                    world_state::CommitSeq::new(1),
+                ),
+                history.clone(),
+            )
+            .unwrap(),
+        ),
     };
-    let old_charge =
-        size_of::<net::ChunkResult>() + snapshot.data().data().memory_usage().total_bytes();
-    let exact = old_charge + detailed.snapshot.brick_changes().memory_usage().heap_bytes;
+    let old_charge = size_of::<net::ChunkResult>() + original.update.memory_usage().heap_bytes;
+    let exact = old_charge + history.memory_usage().heap_bytes;
     assert!(exact > old_charge);
     let (_client, mut server) = local_connection(limits(4, old_charge));
     assert!(matches!(

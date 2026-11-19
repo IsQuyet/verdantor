@@ -764,7 +764,13 @@ mod tests {
         for key in keys {
             let snapshot = packing_snapshot(key, run, &content, mixed);
             replica
-                .receive_chunk(ChunkResult { batch, snapshot }, now)
+                .receive_chunk(
+                    ChunkResult {
+                        batch,
+                        update: world_state::ChunkUpdate::full(snapshot),
+                    },
+                    now,
+                )
                 .unwrap();
         }
         let candidate = replica.prepare(now).unwrap().unwrap();

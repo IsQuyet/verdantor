@@ -5,3 +5,4 @@ mod fixtures;
 mod lifecycle;
 mod manifest;
 mod transport;
+mod updates;

@@ -7,7 +7,7 @@ use net::{
     ChunkResult, ClientTransport, PayloadSharing, ReceiveError, ServerTransport, local_connection,
 };
 use voxel::{ChunkData, ColumnKind, VoxelSample};
-use world_state::{ChunkSnapshot, GenerationId};
+use world_state::{ChunkSnapshot, ChunkUpdate, GenerationId, UpdateResolution};
 
 use super::fixtures::{batch, chunk, key, limits, manifest, run};
 
@@ -21,15 +21,20 @@ fn control_is_ordered_chunks_may_arrive_first_and_payloads_remain_shared() {
     server.try_send_chunk(original.clone()).unwrap();
     let received = client.try_receive_chunk().unwrap();
     assert!(Arc::ptr_eq(
-        original.snapshot.data().content(),
-        received.snapshot.data().content()
+        original.update.content(),
+        received.update.content()
     ));
+    let UpdateResolution::Ready(before) = original.update.resolve(None).unwrap() else {
+        panic!("完整载荷不依赖基底");
+    };
+    let UpdateResolution::Ready(after) = received.update.resolve(None).unwrap() else {
+        panic!("完整载荷不依赖基底");
+    };
     assert!(
-        original
-            .snapshot
+        before
             .data()
             .data()
-            .shares_column(received.snapshot.data().data(), ColumnKind::Natural,)
+            .shares_column(after.data().data(), ColumnKind::Natural)
     );
     assert!(matches!(
         client.try_receive_control(),
@@ -65,12 +70,12 @@ fn queued_payload_is_recovered_when_the_receiver_disconnects_during_send() {
         let held = Arc::downgrade(&payload);
         let result = ChunkResult {
             batch: batch(1),
-            snapshot: ChunkSnapshot::baseline(
+            update: ChunkUpdate::full(ChunkSnapshot::baseline(
                 run(),
                 key(0),
                 GenerationId::from_hash(blake3::hash(b"race")),
                 ContentChunk::new(payload, ChunkData::uniform(VoxelSample::AIR)).unwrap(),
-            ),
+            )),
         };
         jobs.send((server, result)).unwrap();
         barrier.wait();

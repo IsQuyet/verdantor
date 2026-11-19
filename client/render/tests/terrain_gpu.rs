@@ -643,7 +643,13 @@ fn confirmed_view(
     for chunk_key in keys.iter().copied() {
         let snapshot = confirmed_snapshot(root, chunk_key, generation, sequence, content, field);
         replica
-            .receive_chunk(ChunkResult { batch, snapshot }, now)
+            .receive_chunk(
+                ChunkResult {
+                    batch,
+                    update: world_state::ChunkUpdate::full(snapshot),
+                },
+                now,
+            )
             .unwrap();
     }
 

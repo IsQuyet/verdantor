@@ -9,7 +9,10 @@ pub struct ReplicaLimits {
     pub chunks_per_batch: NonZeroUsize,
     /// 所有待装配区域结果数上限。
     pub staged_chunks: NonZeroUsize,
-    /// 装配元数据、清单与区域可达载荷（含 Brick 历史）之和，不跨结果扣除共享。
+    /// 装配元数据、清单、冻结目标与实际保留载荷（含 Brick 历史）之和。
+    ///
+    /// 完整更新验证后只保留一份载荷，补丁原始载荷与重建缓存分别计费。
+    /// 不跨对象扣除共享编码或历史，不额外分配修复队列。
     ///
     /// 不含共享内容表、目录分配器开销、外部旧视图及外部候选引用。
     pub staged_bytes: NonZeroUsize,
@@ -17,7 +20,7 @@ pub struct ReplicaLimits {
     ///
     /// 同时约束范围交接的退出条目数，丢弃载荷不能使维护合同无界增长。
     pub confirmed_chunks: NonZeroUsize,
-    /// 发布视图和单个候选各自的全部持有载荷计费上限，包含未维护缓存。
+    /// 发布视图和单个候选各自的全部持有载荷与安装版本凭据计费上限，包含未维护缓存。
     pub confirmed_bytes: NonZeroUsize,
     /// 从本批首个清单或区域到达起的等待预算，重复消息不会续期。
     pub max_wait: Duration,

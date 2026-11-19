@@ -10,7 +10,9 @@ use net::{
 };
 use space::{ChunkKey, SpaceId};
 use voxel::{ChunkData, NaturalId, NaturalSample, VoxelSample};
-use world_state::{ChunkSnapshot, CommitPoint, GenerationId, RunEpoch, WorldId, WorldRun};
+use world_state::{
+    ChunkSnapshot, ChunkUpdate, CommitPoint, GenerationId, RunEpoch, WorldId, WorldRun,
+};
 
 pub(super) fn run() -> WorldRun {
     WorldRun {
@@ -72,11 +74,11 @@ pub(super) fn chunk() -> ChunkResult {
     });
     ChunkResult {
         batch: batch(1),
-        snapshot: ChunkSnapshot::baseline(
+        update: ChunkUpdate::full(ChunkSnapshot::baseline(
             run(),
             key(0),
             GenerationId::from_hash(blake3::hash(b"test")),
             ContentChunk::new(content, data).unwrap(),
-        ),
+        )),
     }
 }

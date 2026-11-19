@@ -1,7 +1,7 @@
 use std::{cmp::Ordering, num::NonZeroU64};
 
 use space::{ChunkKey, VoxelBox};
-use world_state::{ChunkSnapshot, CommitPoint};
+use world_state::{ChunkRevisionId, ChunkUpdate, CommitPoint};
 
 use crate::{BatchId, ManifestError, SubscriptionId};
 
@@ -165,16 +165,16 @@ fn chunk_order(key: &ChunkKey) -> (u32, [i64; 3]) {
     (key.space().0, key.coords())
 }
 
-/// 一个批次内的区域最终结果，不因单条流完成就成为确认状态。
+/// 一个批次内的冻结区域目标，以完整载荷或已确认基底上的 Brick 补丁交付。
 ///
-/// 事务增量当前交付变化区域的完整结果，不是编辑命令重放或 Brick 差量编码。
-/// 快照与事务增量由对应清单明确区分，区域最近变化不得晚于清单目标切点。
+/// 两种编码共用同一目标验证与原子采用屏障，不因单条流完成就成为确认状态。
+/// 区域最近变化不得晚于清单目标切点，补丁缺失基底时仅补齐本批冻结目标。
 #[derive(Debug, Clone)]
 pub struct ChunkResult {
     /// 对应的订阅与批次。
     pub batch: BatchId,
-    /// 不可变载荷及完整来源，装配器仍须检查其适用关系。
-    pub snapshot: ChunkSnapshot,
+    /// 自有载荷及完整目标描述，装配器仍须检查批次适用关系。
+    pub update: ChunkUpdate,
 }
 
 /// 客户端通过可靠控制流提出的基础区域需求。
@@ -219,6 +219,18 @@ pub enum ClientControl {
         subscription: SubscriptionId,
         /// 已实际丢弃的唯一区域集合。
         keys: Box<[ChunkKey]>,
+    },
+    /// 本批某区域没有匹配的实际基底，请补发同一冻结目标的完整载荷。
+    ///
+    /// 不是安装或丢弃事实，不推进连续事实号。每个批次、区域和目标至多提出一次，
+    /// 背压时保留请求，重复请求不创建多个修复结果，也不延长等待期限。
+    MissingBase {
+        /// 仍在等待完整采用的批次。
+        batch: BatchId,
+        /// 缺少基底的必要区域。
+        key: ChunkKey,
+        /// 请求修复的精确冻结目标，不接受不同目标的全量覆盖。
+        target: ChunkRevisionId,
     },
     /// 取消整个订阅生命周期，不删改在途事务的必要集合。
     Cancel(SubscriptionId),

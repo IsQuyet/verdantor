@@ -8,7 +8,7 @@ use net::{BatchChange, BatchId, BatchManifest, SubscriptionId};
 use space::ChunkKey;
 use voxel::Lookup;
 use world::Residency;
-use world_state::{ChunkSnapshot, CommitPoint};
+use world_state::{ChunkBase, ChunkRevisionId, ChunkUpdate, CommitPoint};
 use worldgen::Generator;
 
 use crate::DisconnectReason;
@@ -19,9 +19,26 @@ struct Confirmed {
     maintained: HashSet<ChunkKey>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RepairState {
+    Unrequested,
+    Queued,
+    Sent,
+}
+
+struct FrozenTarget {
+    full: ChunkUpdate,
+    // 有基底表示原初发的是 Patch，Full 初发不接受 MissingBase。
+    base: Option<ChunkBase>,
+    repair: RepairState,
+}
+
 struct Pending {
     manifest: BatchManifest,
     maintained: HashSet<ChunkKey>,
+    targets: HashMap<ChunkKey, FrozenTarget>,
+    // 只在冻结目标集合构造时累加，传输接纳不能释放修复所需的完整目标。
+    payload_bytes: usize,
     started: Instant,
 }
 
@@ -31,7 +48,7 @@ pub(crate) struct Reconciliation {
     pending: Option<Pending>,
     // 连续未满足需求的起点独立于批次，空增量和部分采用不能续期。
     missing_since: Option<Instant>,
-    held: HashMap<ChunkKey, CommitPoint>,
+    held: HashMap<ChunkKey, ChunkBase>,
 }
 
 impl Reconciliation {
@@ -76,7 +93,13 @@ impl Reconciliation {
         let Some(pending) = &self.pending else {
             return Err(DisconnectReason::InvalidRequest);
         };
-        if pending.manifest.id() != batch || sending {
+        if pending.manifest.id() != batch
+            || sending
+            || pending
+                .targets
+                .values()
+                .any(|target| target.repair == RepairState::Queued)
+        {
             return Err(DisconnectReason::InvalidRequest);
         }
         if discarded
@@ -108,19 +131,25 @@ impl Reconciliation {
             .pending
             .take()
             .ok_or(DisconnectReason::InvalidRequest)?;
-        let target = pending.manifest.change().target();
-        for &key in pending.manifest.required() {
-            self.held.insert(key, target);
+        let observed = pending.manifest.change().target();
+        for (key, target) in pending.targets {
+            self.held.insert(
+                key,
+                ChunkBase {
+                    observed,
+                    revision: target.full.revision(),
+                },
+            );
         }
         for key in &pending.maintained {
-            if let Some(observed) = self.held.get_mut(key) {
-                *observed = target;
+            if let Some(base) = self.held.get_mut(key) {
+                base.observed = observed;
             }
         }
         self.discard(discarded);
         self.confirmed = Some(Confirmed {
             batch,
-            at: pending.manifest.change().target(),
+            at: observed,
             maintained: pending.maintained,
         });
         Ok(())
@@ -136,26 +165,80 @@ impl Reconciliation {
         }
     }
 
+    pub(crate) fn payload_bytes(&self) -> usize {
+        self.pending
+            .as_ref()
+            .map_or(0, |pending| pending.payload_bytes)
+    }
+
+    pub(crate) fn repair_target(
+        &self,
+        batch: BatchId,
+        key: ChunkKey,
+        revision: ChunkRevisionId,
+    ) -> Result<Option<&ChunkUpdate>, DisconnectReason> {
+        let pending = self
+            .pending
+            .as_ref()
+            .filter(|pending| pending.manifest.id() == batch)
+            .ok_or(DisconnectReason::InvalidRequest)?;
+        let target = pending
+            .targets
+            .get(&key)
+            .filter(|target| target.base.is_some() && target.full.revision() == revision)
+            .ok_or(DisconnectReason::InvalidRequest)?;
+        Ok((target.repair == RepairState::Unrequested).then_some(&target.full))
+    }
+
+    pub(crate) fn queue_repair(&mut self, key: ChunkKey) -> Result<(), DisconnectReason> {
+        let target = self
+            .pending
+            .as_mut()
+            .and_then(|pending| pending.targets.get_mut(&key))
+            .filter(|target| target.base.is_some() && target.repair == RepairState::Unrequested)
+            .ok_or(DisconnectReason::InvalidRequest)?;
+        target.repair = RepairState::Queued;
+        Ok(())
+    }
+
+    pub(crate) fn repair_sent(&mut self, key: ChunkKey) -> Result<(), DisconnectReason> {
+        let target = self
+            .pending
+            .as_mut()
+            .and_then(|pending| pending.targets.get_mut(&key))
+            .filter(|target| target.repair == RepairState::Queued)
+            .ok_or(DisconnectReason::InvalidRequest)?;
+        target.repair = RepairState::Sent;
+        Ok(())
+    }
+
     pub(crate) fn prepare<G: Generator + 'static>(
         &mut self,
         id: SubscriptionId,
         keys: &[ChunkKey],
         residency: &Residency<G>,
         now: Instant,
-    ) -> Result<Option<(BatchManifest, Vec<ChunkSnapshot>)>, DisconnectReason> {
+    ) -> Result<Option<(BatchManifest, Vec<ChunkUpdate>)>, DisconnectReason> {
         if self.pending.is_some() {
             return Ok(None);
         }
         let target = residency.published_at();
         let desired: HashSet<_> = keys.iter().copied().collect();
         let mut maintained = HashSet::with_capacity(keys.len());
-        let mut snapshots = Vec::new();
+        let mut updates = Vec::new();
+        let mut targets = HashMap::new();
+        let mut payload_bytes = 0_usize;
         for &key in keys {
             let maintained_before = self
                 .confirmed
                 .as_ref()
                 .is_some_and(|confirmed| confirmed.maintained.contains(&key));
-            let held = self.held.get(&key).copied();
+            // 首次 Snapshot 是新的生命周期边界，不能借用其他生命周期的持有账。
+            let base = self
+                .confirmed
+                .as_ref()
+                .and_then(|_| self.held.get(&key))
+                .copied();
             let Lookup::Known(snapshot) = residency.snapshot(key) else {
                 if maintained_before {
                     return Ok(None);
@@ -163,23 +246,61 @@ impl Reconciliation {
                 continue;
             };
             maintained.insert(key);
-            if !maintained_before
-                || held.is_none()
-                || held.is_some_and(|observed| {
-                    snapshot.brick_changes().since(observed.seq()) != [0; 3]
+            if maintained_before
+                && base.is_some_and(|base| {
+                    snapshot.brick_changes().since(base.observed.seq()) == [0; 3]
                 })
             {
-                snapshots.push(snapshot);
+                continue;
             }
+            let full = ChunkUpdate::full(snapshot);
+            let update = match base {
+                Some(base) => full
+                    .as_patch(base)
+                    .map_err(|_| DisconnectReason::InvalidRequest)?,
+                None => full.clone(),
+            };
+            payload_bytes = payload_bytes
+                .checked_add(full.memory_usage().total_bytes())
+                .ok_or(DisconnectReason::Capacity)?;
+            targets.insert(
+                key,
+                FrozenTarget {
+                    full,
+                    base,
+                    repair: RepairState::Unrequested,
+                },
+            );
+            updates.push(update);
         }
+        let required = updates.iter().map(ChunkUpdate::key).collect();
+        let Some(manifest) = self.manifest(id, &desired, &maintained, target, required)? else {
+            return Ok(None);
+        };
+        self.pending = Some(Pending {
+            manifest: manifest.clone(),
+            maintained,
+            targets,
+            payload_bytes,
+            started: now,
+        });
+        Ok(Some((manifest, updates)))
+    }
+    fn manifest(
+        &self,
+        id: SubscriptionId,
+        desired: &HashSet<ChunkKey>,
+        maintained: &HashSet<ChunkKey>,
+        target: CommitPoint,
+        required: Vec<ChunkKey>,
+    ) -> Result<Option<BatchManifest>, DisconnectReason> {
         let mut removed: Vec<_> = self.confirmed.as_ref().map_or_else(Vec::new, |confirmed| {
-            confirmed.maintained.difference(&desired).copied().collect()
+            confirmed.maintained.difference(desired).copied().collect()
         });
         removed.sort_unstable_by_key(|key| (key.space().0, key.coords()));
-        let required = snapshots.iter().map(ChunkSnapshot::key).collect();
         let manifest = match &self.confirmed {
             None => {
-                if maintained.is_empty() && !keys.is_empty() {
+                if maintained.is_empty() && !desired.is_empty() {
                     return Ok(None);
                 }
                 BatchManifest::new(
@@ -189,8 +310,8 @@ impl Reconciliation {
                 )
             }
             Some(previous) => {
-                let membership_changed = maintained != previous.maintained;
-                if !membership_changed && previous.at == target && snapshots.is_empty() {
+                let membership_changed = *maintained != previous.maintained;
+                if !membership_changed && previous.at == target && required.is_empty() {
                     return Ok(None);
                 }
                 let serial = previous
@@ -216,20 +337,19 @@ impl Reconciliation {
             }
         }
         .map_err(|_| DisconnectReason::InvalidRequest)?;
-        self.pending = Some(Pending {
-            manifest: manifest.clone(),
-            maintained,
-            started: now,
-        });
-        Ok(Some((manifest, snapshots)))
+        Ok(Some(manifest))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use content::{ContentChunk, compile};
     use net::SessionId;
     use space::SpaceId;
-    use world_state::{RunEpoch, WorldId, WorldRun};
+    use voxel::{ChunkData, VoxelSample};
+    use world_state::{ChunkSnapshot, GenerationId, RunEpoch, WorldId, WorldRun};
 
     use super::*;
 
@@ -242,6 +362,29 @@ mod tests {
             world: WorldId::new(uuid::Uuid::from_u128(1)),
             epoch: RunEpoch::FIRST,
         };
+        let targets: HashMap<_, _> = keys
+            .iter()
+            .map(|&key| {
+                let full = ChunkUpdate::full(ChunkSnapshot::baseline(
+                    run,
+                    key,
+                    GenerationId::from_hash(blake3::hash(b"reconciliation-test")),
+                    ContentChunk::new(
+                        Arc::new(compile(&[]).unwrap()),
+                        ChunkData::uniform(VoxelSample::AIR),
+                    )
+                    .unwrap(),
+                ));
+                (
+                    key,
+                    FrozenTarget {
+                        full,
+                        base: None,
+                        repair: RepairState::Unrequested,
+                    },
+                )
+            })
+            .collect();
         Pending {
             manifest: BatchManifest::new(
                 BatchId::new(
@@ -255,6 +398,11 @@ mod tests {
             )
             .unwrap(),
             maintained: keys.iter().copied().collect(),
+            payload_bytes: targets
+                .values()
+                .map(|target| target.full.memory_usage().total_bytes())
+                .sum(),
+            targets,
             started,
         }
     }

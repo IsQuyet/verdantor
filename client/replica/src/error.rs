@@ -25,6 +25,13 @@ pub enum ReplicaError {
         /// 冲突的区域。
         key: ChunkKey,
     },
+    /// 更新载荷、历史或冻结目标身份校验失败，不是缺少本地基底。
+    InvalidUpdate {
+        /// 无效更新的区域。
+        key: ChunkKey,
+        /// 领域校验的具体原因。
+        error: world_state::UpdateError,
+    },
     /// 装配条目、字节或确认副本容量不足，须重新同步而不是部分采用。
     Capacity,
     /// 安装事实尚无有界待发容量，候选未采用且装配保持有效。
@@ -42,6 +49,9 @@ impl fmt::Display for ReplicaError {
             Self::SourceMismatch => formatter.write_str("区域结果的运行、内容或切点不符"),
             Self::UnexpectedChunk { key } => write!(formatter, "区域 {key:?} 不在必要集合中"),
             Self::ConflictingResult { key } => write!(formatter, "区域 {key:?} 的同身份结果冲突"),
+            Self::InvalidUpdate { key, error } => {
+                write!(formatter, "区域 {key:?} 更新无效：{error}")
+            }
             Self::Capacity => formatter.write_str("确认副本或装配区容量不足"),
             Self::FactCapacity => formatter.write_str("安装事实暂时没有待发容量"),
             Self::TimedOut => formatter.write_str("订阅组装配超时"),
@@ -49,7 +59,14 @@ impl fmt::Display for ReplicaError {
     }
 }
 
-impl std::error::Error for ReplicaError {}
+impl std::error::Error for ReplicaError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidUpdate { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// 本地需求尚未接纳，现有连接与其他组不受影响。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

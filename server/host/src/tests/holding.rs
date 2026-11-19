@@ -46,7 +46,7 @@ fn discarded_maintained_region_is_refilled_without_a_new_world_commit() {
     assert_eq!(refill.change().target(), initial.change().target());
     assert_eq!(refill.required(), [key()]);
     assert!(refill.unmaintained().is_empty());
-    assert_eq!(client.try_receive_chunk().unwrap().snapshot.key(), key());
+    assert_eq!(client.try_receive_chunk().unwrap().update.key(), key());
     client
         .try_send(ClientControl::Installed {
             fact: NonZeroU64::new(3).unwrap(),

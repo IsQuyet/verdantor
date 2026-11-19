@@ -7,10 +7,15 @@ use std::{
 
 use bevy_ecs::prelude::Resource;
 use content::CompiledContent;
-use net::{BatchChange, BatchId, BatchManifest, ChunkResult, ServerControl, SubscriptionId};
+use net::{
+    BatchChange, BatchId, BatchManifest, ChunkResult, ClientControl, ServerControl, SubscriptionId,
+};
 use space::ChunkKey;
 use voxel::{BrickPosition, ChunkIndex, ColumnKind};
-use world_state::{ChunkSnapshot, CommitPoint, WorldRun};
+use world_state::{
+    ChunkSnapshot, ChunkTarget, ChunkUpdate, ChunkUpdateKind, CommitPoint, UpdateResolution,
+    WorldRun,
+};
 
 use crate::{ConfirmedView, PreparedBatch, ReplicaError, ReplicaLimits, view::HeldChunk};
 
@@ -68,9 +73,113 @@ pub struct ReplicaStats {
     pub confirmed_chunks: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RepairStatus {
+    None,
+    Queued,
+    Sent,
+}
+
+enum PendingPayload {
+    Full {
+        target: ChunkTarget,
+        snapshot: ChunkSnapshot,
+    },
+    Patch {
+        update: ChunkUpdate,
+        ready: Option<ChunkSnapshot>,
+    },
+}
+
+struct PendingChunk {
+    payload: PendingPayload,
+    repair: RepairStatus,
+    checked_against: Weak<ConfirmedView>,
+}
+
+impl PendingChunk {
+    fn new(update: ChunkUpdate) -> Result<Self, ReplicaError> {
+        let payload = if update.kind() == ChunkUpdateKind::Full {
+            match resolve_update(&update, None)? {
+                UpdateResolution::Ready(snapshot) => PendingPayload::Full {
+                    target: update.target().clone(),
+                    snapshot,
+                },
+                UpdateResolution::MissingBase => return Err(ReplicaError::SourceMismatch),
+            }
+        } else {
+            PendingPayload::Patch {
+                update,
+                ready: None,
+            }
+        };
+        Ok(Self {
+            payload,
+            repair: RepairStatus::None,
+            checked_against: Weak::new(),
+        })
+    }
+
+    fn target(&self) -> &ChunkTarget {
+        match &self.payload {
+            PendingPayload::Full { target, .. } => target,
+            PendingPayload::Patch { update, .. } => update.target(),
+        }
+    }
+
+    fn ready(&self) -> Option<&ChunkSnapshot> {
+        match &self.payload {
+            PendingPayload::Full { snapshot, .. } => Some(snapshot),
+            PendingPayload::Patch { ready, .. } => ready.as_ref(),
+        }
+    }
+
+    fn heap_bytes(&self) -> Option<usize> {
+        match &self.payload {
+            PendingPayload::Full { target, snapshot } => target
+                .memory_usage()
+                .heap_bytes
+                .checked_add(snapshot_heap_bytes(snapshot)),
+            PendingPayload::Patch { update, ready } => update
+                .memory_usage()
+                .heap_bytes
+                .checked_add(ready.as_ref().map_or(0, snapshot_heap_bytes)),
+        }
+    }
+
+    fn resolve(&mut self, confirmed: &Arc<ConfirmedView>) -> Result<usize, ReplicaError> {
+        if Weak::ptr_eq(&self.checked_against, &Arc::downgrade(confirmed)) {
+            return Ok(0);
+        }
+        let intact = confirmed
+            .chunks
+            .get(&self.target().key())
+            .filter(|held| held.snapshot.revision_id() == held.revision);
+        let mut added = 0;
+        if let PendingPayload::Patch { update, ready } = &mut self.payload
+            && ready.is_none()
+            && self.repair == RepairStatus::None
+        {
+            match resolve_update(update, intact.map(|held| (&held.snapshot, held.observed)))? {
+                UpdateResolution::Ready(snapshot) => {
+                    added = snapshot_heap_bytes(&snapshot);
+                    *ready = Some(snapshot);
+                }
+                UpdateResolution::MissingBase => self.repair = RepairStatus::Queued,
+            }
+        }
+        if let (Some(previous), Some(snapshot)) = (intact, self.ready()) {
+            // 只有旧安装凭据失效才失去继承证明，发送过修复请求本身不放宽历史。
+            validate_replacement(&previous.snapshot, snapshot, previous.observed)?;
+        }
+        self.checked_against = Arc::downgrade(confirmed);
+        Ok(added)
+    }
+}
+
 struct Pending {
     manifest: Option<BatchManifest>,
-    chunks: HashMap<ChunkKey, ChunkSnapshot>,
+    chunks: HashMap<ChunkKey, PendingChunk>,
     started: Instant,
     // 仅由本所有者的接纳方法维护，完整重算模型见测试，不参与事实或身份判断。
     charged_bytes: usize,
@@ -97,8 +206,11 @@ impl Pending {
                 Err(ReplicaError::InvalidManifest)
             };
         }
-        for snapshot in self.chunks.values() {
-            validate_result(&manifest, snapshot)?;
+        for chunk in self.chunks.values() {
+            validate_target(&manifest, chunk.target())?;
+            if let PendingPayload::Patch { update, .. } = &chunk.payload {
+                validate_base(&manifest, update)?;
+            }
         }
         let charged_bytes = self
             .charged_bytes
@@ -109,27 +221,68 @@ impl Pending {
         Ok(ReceiveOutcome::Staged)
     }
 
-    fn insert_chunk(&mut self, snapshot: ChunkSnapshot) -> Result<ReceiveOutcome, ReplicaError> {
+    fn insert_chunk(&mut self, update: ChunkUpdate) -> Result<ReceiveOutcome, ReplicaError> {
         if let Some(manifest) = &self.manifest {
-            validate_result(manifest, &snapshot)?;
+            validate_result(manifest, &update)?;
         }
-        if let Some(previous) = self.chunks.get(&snapshot.key()) {
-            return if same_result(previous, &snapshot) {
-                Ok(ReceiveOutcome::Duplicate)
-            } else {
-                Err(ReplicaError::ConflictingResult {
-                    key: snapshot.key(),
-                })
-            };
+        let key = update.key();
+        if let Some(previous) = self.chunks.get(&key) {
+            if previous.target() != update.target() {
+                return Err(ReplicaError::ConflictingResult { key });
+            }
+            match (&previous.payload, update.kind()) {
+                (PendingPayload::Full { .. }, ChunkUpdateKind::Patch) => {
+                    // 仅验证目标描述，不声称验证了不再需要的补丁载荷。
+                    return Ok(ReceiveOutcome::Stale);
+                }
+                (PendingPayload::Patch { update: stored, .. }, ChunkUpdateKind::Patch) => {
+                    return if *stored == update {
+                        Ok(ReceiveOutcome::Duplicate)
+                    } else {
+                        Err(ReplicaError::ConflictingResult { key })
+                    };
+                }
+                (_, ChunkUpdateKind::Full) => {}
+            }
         }
-        let charged_bytes = self
-            .charged_bytes
-            .checked_add(size_of::<(ChunkKey, ChunkSnapshot)>())
-            .and_then(|used| used.checked_add(snapshot.payload_bytes()))
+        let next = PendingChunk::new(update)?;
+        let mut charged_bytes = self.charged_bytes;
+        if let Some(previous) = self.chunks.get(&key) {
+            if let (Some(previous), Some(next)) = (previous.ready(), next.ready())
+                && !same_result(previous, next)
+            {
+                return Err(ReplicaError::ConflictingResult { key });
+            }
+            if matches!(previous.payload, PendingPayload::Full { .. }) {
+                return Ok(ReceiveOutcome::Duplicate);
+            }
+            charged_bytes = charged_bytes
+                .checked_sub(previous.heap_bytes().ok_or(ReplicaError::Capacity)?)
+                .ok_or(ReplicaError::Capacity)?;
+        } else {
+            charged_bytes = charged_bytes
+                .checked_add(size_of::<(ChunkKey, PendingChunk)>())
+                .ok_or(ReplicaError::Capacity)?;
+        }
+        charged_bytes = charged_bytes
+            .checked_add(next.heap_bytes().ok_or(ReplicaError::Capacity)?)
             .ok_or(ReplicaError::Capacity)?;
-        self.chunks.insert(snapshot.key(), snapshot);
+        self.chunks.insert(key, next);
         self.charged_bytes = charged_bytes;
         Ok(ReceiveOutcome::Staged)
+    }
+
+    fn resolve_chunks(&mut self, confirmed: &Arc<ConfirmedView>) -> Result<bool, ReplicaError> {
+        let mut complete = true;
+        for chunk in self.chunks.values_mut() {
+            let added = chunk.resolve(confirmed)?;
+            self.charged_bytes = self
+                .charged_bytes
+                .checked_add(added)
+                .ok_or(ReplicaError::Capacity)?;
+            complete &= chunk.ready().is_some();
+        }
+        Ok(complete)
     }
 
     const fn charged_bytes(&self) -> usize {
@@ -404,17 +557,15 @@ impl Replica {
         {
             return Ok(ReceiveOutcome::Stale);
         }
-        let snapshot = result.snapshot;
-        if snapshot.changed_at().run() != self.run
-            || snapshot.data().content().id() != self.content.id()
-        {
+        let update = result.update;
+        if update.changed_at().run() != self.run || update.content().id() != self.content.id() {
             return Err(ReplicaError::SourceMismatch);
         }
         let outcome = self
             .pending
             .entry(serial)
             .or_insert_with(|| Pending::new(now))
-            .insert_chunk(snapshot)?;
+            .insert_chunk(update)?;
         self.check_staging()?;
         Ok(outcome)
     }
@@ -474,18 +625,29 @@ impl Replica {
         }
     }
 
-    fn build_candidate(&self) -> Result<Option<PreparedBatch>, ReplicaError> {
-        let Some(pending) = self
+    fn build_candidate(&mut self) -> Result<Option<PreparedBatch>, ReplicaError> {
+        let Some((&serial, pending)) = self
             .pending
-            .values()
-            .find(|pending| pending.manifest.is_some())
+            .iter_mut()
+            .find(|(_, pending)| pending.manifest.is_some())
         else {
             return Ok(None);
         };
+        if let Some(manifest) = &pending.manifest
+            && let BatchChange::Delta { base, .. } | BatchChange::Range { base, .. } =
+                manifest.change()
+            && self.confirmed.at != Some(base)
+        {
+            return Err(ReplicaError::BaseMismatch);
+        }
+        // 后批的基底可能来自尚未采用的前批，只能解析当前链首。
+        let resolved = pending.resolve_chunks(&self.confirmed)?;
+        self.check_staging()?;
+        let pending = &self.pending[&serial];
         let Some(manifest) = &pending.manifest else {
             return Ok(None);
         };
-        if pending.chunks.len() != manifest.required().len() {
+        if !resolved || pending.chunks.len() != manifest.required().len() {
             return Ok(None);
         }
         let mut chunks = match manifest.change() {
@@ -510,17 +672,17 @@ impl Replica {
                 discarded.push(*key);
             }
         }
-        for (&key, snapshot) in &pending.chunks {
-            if let Some(previous) = self.confirmed.chunks.get(&key) {
-                // 缓存与维护项都使用自身真正观察过的切点，不借用当前组切点追改历史。
-                validate_replacement(&previous.snapshot, snapshot, previous.observed)?;
-            }
+        for (&key, chunk) in &pending.chunks {
+            let Some(snapshot) = chunk.ready() else {
+                return Ok(None);
+            };
             maintained.insert(key);
             chunks.insert(
                 key,
                 HeldChunk {
                     snapshot: snapshot.clone(),
                     observed: manifest.change().target(),
+                    revision: chunk.target().revision(),
                 },
             );
         }
@@ -533,6 +695,7 @@ impl Replica {
             .values()
             .try_fold(0_usize, |used, snapshot| {
                 used.checked_add(snapshot.snapshot.payload_bytes())
+                    .and_then(|used| used.checked_add(size_of::<world_state::ChunkRevisionId>()))
             })
             .ok_or(ReplicaError::Capacity)?;
         if chunks.len() > self.limits.confirmed_chunks.get()
@@ -581,6 +744,36 @@ impl Replica {
         Ok(AdoptOutcome::Applied(candidate.batch))
     }
 
+    pub(crate) fn next_repair(&self) -> Option<ClientControl> {
+        // 只有 prepare 的链首解析能登记 Queued，后批不会提前请求尚未采用的基底。
+        self.pending.values().find_map(|pending| {
+            let manifest = pending.manifest.as_ref()?;
+            pending.chunks.values().find_map(|chunk| {
+                (chunk.repair == RepairStatus::Queued).then_some(ClientControl::MissingBase {
+                    batch: manifest.id(),
+                    key: chunk.target().key(),
+                    target: chunk.target().revision(),
+                })
+            })
+        })
+    }
+
+    pub(crate) fn repair_sent(&mut self, control: &ClientControl) {
+        let ClientControl::MissingBase { batch, key, target } = control else {
+            return;
+        };
+        if !self.active(*batch) {
+            return;
+        }
+        if let Some(pending) = self.pending.get_mut(&batch.serial().get())
+            && let Some(chunk) = pending.chunks.get_mut(key)
+            && chunk.target().revision() == *target
+            && chunk.repair == RepairStatus::Queued
+        {
+            chunk.repair = RepairStatus::Sent;
+        }
+    }
+
     /// 当前装配与发布目录的统计。
     #[must_use]
     pub fn stats(&self) -> ReplicaStats {
@@ -595,16 +788,48 @@ impl Replica {
     }
 }
 
-fn validate_result(manifest: &BatchManifest, snapshot: &ChunkSnapshot) -> Result<(), ReplicaError> {
-    if !manifest.contains(snapshot.key()) {
-        return Err(ReplicaError::UnexpectedChunk {
-            key: snapshot.key(),
-        });
+fn resolve_update(
+    update: &ChunkUpdate,
+    base: Option<(&ChunkSnapshot, CommitPoint)>,
+) -> Result<UpdateResolution, ReplicaError> {
+    update
+        .resolve(base)
+        .map_err(|error| ReplicaError::InvalidUpdate {
+            key: update.key(),
+            error,
+        })
+}
+
+fn snapshot_heap_bytes(snapshot: &ChunkSnapshot) -> usize {
+    snapshot.data().data().memory_usage().heap_bytes
+        + snapshot.brick_changes().memory_usage().heap_bytes
+}
+
+fn validate_result(manifest: &BatchManifest, update: &ChunkUpdate) -> Result<(), ReplicaError> {
+    validate_target(manifest, update.target())?;
+    validate_base(manifest, update)
+}
+
+fn validate_target(manifest: &BatchManifest, target: &ChunkTarget) -> Result<(), ReplicaError> {
+    if !manifest.contains(target.key()) {
+        return Err(ReplicaError::UnexpectedChunk { key: target.key() });
     }
     if !matches!(
-        snapshot.changed_at().compare(manifest.change().target()),
+        target.changed_at().compare(manifest.change().target()),
         Ok(Ordering::Less | Ordering::Equal)
     ) {
+        return Err(ReplicaError::SourceMismatch);
+    }
+    Ok(())
+}
+
+fn validate_base(manifest: &BatchManifest, update: &ChunkUpdate) -> Result<(), ReplicaError> {
+    if update.base().is_some_and(|base| {
+        !matches!(
+            base.observed.compare(manifest.change().target()),
+            Ok(Ordering::Less | Ordering::Equal)
+        )
+    }) {
         return Err(ReplicaError::SourceMismatch);
     }
     Ok(())
@@ -744,11 +969,23 @@ mod tests {
         pending
             .chunks
             .values()
-            .fold(size_of::<Pending>() + metadata, |bytes, snapshot| {
+            .fold(size_of::<Pending>() + metadata, |bytes, chunk| {
                 bytes
-                    + size_of::<(ChunkKey, ChunkSnapshot)>()
-                    + snapshot.data().data().memory_usage().total_bytes()
-                    + snapshot.brick_changes().memory_usage().heap_bytes
+                    + size_of::<(ChunkKey, PendingChunk)>()
+                    + match &chunk.payload {
+                        PendingPayload::Full { target, snapshot } => {
+                            target.memory_usage().heap_bytes
+                                + snapshot.data().data().memory_usage().heap_bytes
+                                + snapshot.brick_changes().memory_usage().heap_bytes
+                        }
+                        PendingPayload::Patch { update, ready } => {
+                            update.memory_usage().heap_bytes
+                                + ready.as_ref().map_or(0, |snapshot| {
+                                    snapshot.data().data().memory_usage().heap_bytes
+                                        + snapshot.brick_changes().memory_usage().heap_bytes
+                                })
+                        }
+                    }
             })
     }
 
@@ -791,10 +1028,15 @@ mod tests {
         let mut pending = Pending::new(now);
         assert_eq!(pending.charged_bytes(), recomputed_bytes(&pending));
         let first = snapshot(0, true);
-        pending.insert_chunk(first.clone()).unwrap();
+        pending
+            .insert_chunk(ChunkUpdate::full(first.clone()))
+            .unwrap();
         assert_eq!(pending.charged_bytes(), recomputed_bytes(&pending));
         let before = pending.charged_bytes();
-        assert_eq!(pending.insert_chunk(first), Ok(ReceiveOutcome::Duplicate));
+        assert_eq!(
+            pending.insert_chunk(ChunkUpdate::full(first)),
+            Ok(ReceiveOutcome::Duplicate)
+        );
         assert_eq!(pending.charged_bytes(), before);
         let manifest = manifest(subscription(1), 1, &[0, 1]);
         pending.install_manifest(manifest.clone()).unwrap();
@@ -805,7 +1047,9 @@ mod tests {
             Ok(ReceiveOutcome::Duplicate)
         );
         assert_eq!(pending.charged_bytes(), before);
-        pending.insert_chunk(snapshot(1, false)).unwrap();
+        pending
+            .insert_chunk(ChunkUpdate::full(snapshot(1, false)))
+            .unwrap();
         assert_eq!(pending.charged_bytes(), recomputed_bytes(&pending));
         assert_eq!(pending.started, now);
     }
@@ -814,10 +1058,12 @@ mod tests {
     #[test]
     fn conflicting_results_and_invalid_manifests_preserve_containers_and_charges() {
         let mut pending = Pending::new(Instant::now());
-        pending.insert_chunk(snapshot(0, false)).unwrap();
+        pending
+            .insert_chunk(ChunkUpdate::full(snapshot(0, false)))
+            .unwrap();
         let before = pending.charged_bytes();
         assert_eq!(
-            pending.insert_chunk(snapshot(0, true)),
+            pending.insert_chunk(ChunkUpdate::full(snapshot(0, true))),
             Err(ReplicaError::ConflictingResult { key: key(0) })
         );
         assert_eq!(pending.chunks.len(), 1);
@@ -837,7 +1083,7 @@ mod tests {
             Err(ReplicaError::InvalidManifest)
         );
         assert_eq!(
-            pending.insert_chunk(snapshot(1, true)),
+            pending.insert_chunk(ChunkUpdate::full(snapshot(1, true))),
             Err(ReplicaError::UnexpectedChunk { key: key(1) })
         );
         assert_eq!(pending.charged_bytes(), before);
@@ -851,7 +1097,7 @@ mod tests {
         // 无法靠实际分配逼近 usize 上限，故只向私有派生字段注入算术边界。
         pending.charged_bytes = usize::MAX;
         assert_eq!(
-            pending.insert_chunk(snapshot(0, false)),
+            pending.insert_chunk(ChunkUpdate::full(snapshot(0, false))),
             Err(ReplicaError::Capacity)
         );
         assert!(pending.chunks.is_empty());
@@ -904,7 +1150,7 @@ mod tests {
                 .receive_chunk(
                     ChunkResult {
                         batch: batch(replica.subscription(), serial),
-                        snapshot: snapshot(x, true),
+                        update: world_state::ChunkUpdate::full(snapshot(x, true)),
                     },
                     now,
                 )
@@ -944,6 +1190,306 @@ mod tests {
         assert_accounting(&replica);
     }
 
+    fn at(sequence: u64) -> CommitPoint {
+        CommitPoint::new(run(), world_state::CommitSeq::new(sequence))
+    }
+
+    fn changed(previous: &ChunkSnapshot, sequence: u64, index: u16, density: u8) -> ChunkSnapshot {
+        let changed = ChunkIndex::new(index).unwrap();
+        let data = ChunkData::from_fn(|index| {
+            if index == changed {
+                VoxelSample {
+                    natural: NaturalSample::new(NaturalId(0), density).unwrap(),
+                    ..VoxelSample::AIR
+                }
+            } else {
+                previous.data().data().get(index)
+            }
+        });
+        let differences = previous.data().data().differing_bricks(&data);
+        ChunkSnapshot::new(
+            previous.key(),
+            previous.generation(),
+            ContentChunk::new(Arc::clone(previous.data().content()), data).unwrap(),
+            [
+                world_state::ColumnVersion::from_commit(at(sequence).seq()),
+                world_state::ColumnVersion::BASELINE,
+                world_state::ColumnVersion::BASELINE,
+            ],
+            at(sequence),
+            previous
+                .brick_changes()
+                .advanced(at(sequence).seq(), differences)
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn confirmed_replica(now: Instant, snapshot: ChunkSnapshot) -> Replica {
+        let mut replica = Replica::new(
+            run(),
+            Arc::new(compile(&[]).unwrap()),
+            subscription(1),
+            limits(),
+        );
+        replica
+            .receive_control(
+                ServerControl::Manifest(manifest(subscription(1), 1, &[0])),
+                now,
+            )
+            .unwrap();
+        replica
+            .receive_chunk(
+                ChunkResult {
+                    batch: batch(subscription(1), 1),
+                    update: ChunkUpdate::full(snapshot),
+                },
+                now,
+            )
+            .unwrap();
+        let candidate = replica.prepare(now).unwrap().unwrap();
+        replica.adopt(candidate, now).unwrap();
+        replica
+    }
+
+    fn corrupted_unselected_brick(base: &ChunkSnapshot) -> ChunkSnapshot {
+        let changed = ChunkIndex::from_coords([voxel::BRICK_EDGE, 0, 0]).unwrap();
+        let data = ChunkData::from_fn(|index| {
+            if index == changed {
+                VoxelSample {
+                    natural: NaturalSample::new(NaturalId(0), 180).unwrap(),
+                    ..VoxelSample::AIR
+                }
+            } else {
+                base.data().data().get(index)
+            }
+        });
+        ChunkSnapshot::baseline(
+            run(),
+            base.key(),
+            base.generation(),
+            ContentChunk::new(Arc::clone(base.data().content()), data).unwrap(),
+        )
+    }
+
+    fn delta_manifest() -> ServerControl {
+        ServerControl::Manifest(
+            BatchManifest::new(
+                batch(subscription(1), 2),
+                BatchChange::Delta {
+                    base: at(0),
+                    target: at(1),
+                },
+                vec![key(0)],
+            )
+            .unwrap(),
+        )
+    }
+
+    // 安装凭据不随损坏载荷改写，缺失证明只修复该冻结目标而不是追认坏版本。
+    #[test]
+    fn corrupt_held_payload_requires_full_repair_against_installed_revision() {
+        let now = Instant::now();
+        let base = snapshot(0, false);
+        let target = changed(&base, 1, 0, 200);
+        let mut replica = confirmed_replica(now, base.clone());
+        let installed = replica.confirmed.chunks[&key(0)].revision;
+        let mut chunks = replica.confirmed.chunks.clone();
+        // 仅注入载荷失配，刻意保留原安装 revision 以核对恢复模型。
+        chunks.get_mut(&key(0)).unwrap().snapshot = corrupted_unselected_brick(&base);
+        replica.confirmed = Arc::new(ConfirmedView {
+            subscription: subscription(1),
+            at: Some(at(0)),
+            chunks,
+            maintained: replica.confirmed.maintained.clone(),
+        });
+        let old = Arc::clone(&replica.confirmed);
+        replica.receive_control(delta_manifest(), now).unwrap();
+        replica
+            .receive_chunk(
+                ChunkResult {
+                    batch: batch(subscription(1), 2),
+                    update: ChunkUpdate::patch(
+                        &target,
+                        world_state::ChunkBase::new(&base, at(0)).unwrap(),
+                    )
+                    .unwrap(),
+                },
+                now,
+            )
+            .unwrap();
+        assert!(replica.prepare(now).unwrap().is_none());
+        assert!(Arc::ptr_eq(&replica.confirmed, &old));
+        assert_eq!(replica.confirmed.chunks[&key(0)].revision, installed);
+        let repair = replica.next_repair().unwrap();
+        assert_eq!(
+            repair,
+            ClientControl::MissingBase {
+                batch: batch(subscription(1), 2),
+                key: key(0),
+                target: target.revision_id()
+            }
+        );
+        replica.repair_sent(&repair);
+        assert!(replica.next_repair().is_none());
+        replica
+            .receive_chunk(
+                ChunkResult {
+                    batch: batch(subscription(1), 2),
+                    update: ChunkUpdate::full(target.clone()),
+                },
+                now,
+            )
+            .unwrap();
+        let candidate = replica.prepare(now).unwrap().unwrap();
+        assert_eq!(
+            candidate.view.chunks[&key(0)].revision,
+            target.revision_id()
+        );
+        replica.adopt(candidate, now).unwrap();
+        assert_eq!(
+            replica.confirmed.chunks[&key(0)].snapshot.revision_id(),
+            target.revision_id()
+        );
+        assert_accounting(&replica);
+    }
+
+    // 旧 H 完整时错误 expected 不能授权追改已确认历史，即使先收到 MissingBase。
+    #[test]
+    fn wrong_server_base_does_not_authorize_rewriting_intact_confirmed_history() {
+        let now = Instant::now();
+        let base = snapshot(0, false);
+        let mut replica = confirmed_replica(now, base.clone());
+        let target = ChunkSnapshot::new(
+            base.key(),
+            base.generation(),
+            snapshot(0, true).data().clone(),
+            [
+                world_state::ColumnVersion::from_commit(at(1).seq()),
+                world_state::ColumnVersion::BASELINE,
+                world_state::ColumnVersion::BASELINE,
+            ],
+            at(1),
+            world_state::BrickChanges::BASELINE,
+        )
+        .unwrap();
+        let wrong = world_state::ChunkBase {
+            observed: at(0),
+            revision: snapshot(0, true).revision_id(),
+        };
+        replica.receive_control(delta_manifest(), now).unwrap();
+        replica
+            .receive_chunk(
+                ChunkResult {
+                    batch: batch(subscription(1), 2),
+                    update: ChunkUpdate::patch(&target, wrong).unwrap(),
+                },
+                now,
+            )
+            .unwrap();
+        assert!(replica.prepare(now).unwrap().is_none());
+        let repair = replica.next_repair().unwrap();
+        replica.repair_sent(&repair);
+        replica
+            .receive_chunk(
+                ChunkResult {
+                    batch: batch(subscription(1), 2),
+                    update: ChunkUpdate::full(target),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            replica.prepare(now).unwrap_err(),
+            ReplicaError::ConflictingResult { key: key(0) }
+        );
+        assert_eq!(
+            replica.confirmed.chunks[&key(0)].revision,
+            base.revision_id()
+        );
+        assert_eq!(
+            replica.confirmed.chunks[&key(0)].snapshot.revision_id(),
+            base.revision_id()
+        );
+    }
+
+    // 全量先到也须按旧安装凭据判断完整性，不要求先产生修复控制消息。
+    #[test]
+    fn independently_verified_full_can_replace_corrupt_payload_without_prior_feedback() {
+        let now = Instant::now();
+        let base = snapshot(0, false);
+        let target = changed(&base, 1, 0, 200);
+        let corrupt = corrupted_unselected_brick(&base);
+        let mut replica = confirmed_replica(now, base);
+        Arc::get_mut(&mut replica.confirmed)
+            .unwrap()
+            .chunks
+            .get_mut(&key(0))
+            .unwrap()
+            .snapshot = corrupt;
+        replica.receive_control(delta_manifest(), now).unwrap();
+        replica
+            .receive_chunk(
+                ChunkResult {
+                    batch: batch(subscription(1), 2),
+                    update: ChunkUpdate::full(target.clone()),
+                },
+                now,
+            )
+            .unwrap();
+        let candidate = replica.prepare(now).unwrap().unwrap();
+        assert!(replica.next_repair().is_none());
+        replica.adopt(candidate, now).unwrap();
+        assert_eq!(
+            replica.confirmed.chunks[&key(0)].revision,
+            target.revision_id()
+        );
+    }
+
+    // 修复状态跟随唯一 entry，不重复计费且失效与重订阅自然清理。
+    #[test]
+    fn repair_status_is_bounded_idempotent_and_cleared_with_pending_lifecycle() {
+        let now = Instant::now();
+        let base = snapshot(0, false);
+        let target = changed(&base, 1, 0, 200);
+        let mut replica = confirmed_replica(now, base.clone());
+        replica.discard(&[key(0)]);
+        replica.receive_control(delta_manifest(), now).unwrap();
+        replica
+            .receive_chunk(
+                ChunkResult {
+                    batch: batch(subscription(1), 2),
+                    update: ChunkUpdate::patch(
+                        &target,
+                        world_state::ChunkBase::new(&base, at(0)).unwrap(),
+                    )
+                    .unwrap(),
+                },
+                now,
+            )
+            .unwrap();
+        assert!(replica.prepare(now).unwrap().is_none());
+        let queued = replica.next_repair().unwrap();
+        let stats = replica.stats();
+        assert_eq!(stats.staged_chunks, 1);
+        for _ in 0..3 {
+            assert!(replica.prepare(now).unwrap().is_none());
+            assert_eq!(replica.next_repair(), Some(queued.clone()));
+            assert_eq!(replica.stats(), stats);
+            assert_accounting(&replica);
+        }
+        replica.repair_sent(&queued);
+        for _ in 0..3 {
+            assert!(replica.prepare(now).unwrap().is_none());
+            assert!(replica.next_repair().is_none());
+            assert_eq!(replica.stats(), stats);
+        }
+        replica.restart(subscription(2)).unwrap();
+        assert!(replica.next_repair().is_none());
+        replica.repair_sent(&queued);
+        assert_eq!(replica.stats().staged_bytes, 0);
+    }
+
     // 真实容器大小计入精确容量且共享载荷不跨结果扣减。
     #[test]
     fn exact_capacity_includes_real_container_sizes_without_deducting_shared_payloads() {
@@ -954,15 +1500,24 @@ mod tests {
         let control = manifest(subscription(1), 1, &[0, 1]);
         let mut pending = Pending::new(now);
         pending.install_manifest(control.clone()).unwrap();
-        pending.insert_chunk(first.clone()).unwrap();
-        pending.insert_chunk(second.clone()).unwrap();
+        pending
+            .insert_chunk(ChunkUpdate::full(first.clone()))
+            .unwrap();
+        pending
+            .insert_chunk(ChunkUpdate::full(second.clone()))
+            .unwrap();
         let exact = recomputed_bytes(&pending);
         assert_eq!(
             exact,
             size_of::<Pending>()
                 + control.heap_bytes()
-                + 2 * (size_of::<(ChunkKey, ChunkSnapshot)>()
-                    + first.data().data().memory_usage().total_bytes())
+                + 2 * (size_of::<(ChunkKey, PendingChunk)>()
+                    + ChunkUpdate::full(first.clone())
+                        .target()
+                        .memory_usage()
+                        .heap_bytes
+                    + first.data().data().memory_usage().heap_bytes
+                    + first.brick_changes().memory_usage().heap_bytes)
         );
         for capacity in [exact, exact - 1] {
             let mut limits = limits();
@@ -980,7 +1535,7 @@ mod tests {
                 .receive_chunk(
                     ChunkResult {
                         batch: control.id(),
-                        snapshot: first.clone(),
+                        update: world_state::ChunkUpdate::full(first.clone()),
                     },
                     now,
                 )
@@ -988,7 +1543,7 @@ mod tests {
             let result = replica.receive_chunk(
                 ChunkResult {
                     batch: control.id(),
-                    snapshot: second.clone(),
+                    update: world_state::ChunkUpdate::full(second.clone()),
                 },
                 now,
             );

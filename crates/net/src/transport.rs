@@ -56,7 +56,7 @@ pub trait ClientTransport {
     /// 当前无消息或连接已排空断开。
     fn try_receive_control(&mut self) -> Result<ServerControl, ReceiveError>;
 
-    /// 取得一份完整区域结果。
+    /// 取得一份区域完整载荷或 Brick 补丁，尚不表示已完成目标重建。
     ///
     /// # Errors
     ///

@@ -32,7 +32,7 @@ fn batch() -> BatchId {
     )
 }
 
-pub(super) fn publication_fixture() -> (
+pub(crate) fn publication_fixture() -> (
     Residency<worldgen::TerrainGenerator>,
     Session,
     net::LocalClient,
@@ -114,6 +114,58 @@ pub(super) fn publication_fixture_for_chunks(
     (residency, session, client, limits)
 }
 
+pub(crate) fn acknowledged_fixture(
+    chunks: i64,
+) -> (
+    Residency<worldgen::TerrainGenerator>,
+    Session,
+    net::LocalClient,
+    SessionLimits,
+    net::BatchManifest,
+    Vec<world_state::ChunkSnapshot>,
+) {
+    let (mut residency, mut session, mut client, limits) = publication_fixture_for_chunks(chunks);
+    let now = Instant::now();
+    session.supply(&residency, limits, 8, now).unwrap();
+    let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
+        panic!("初始清单")
+    };
+    let snapshots = (0..chunks)
+        .map(|_| {
+            let update = client.try_receive_chunk().unwrap().update;
+            let world_state::UpdateResolution::Ready(snapshot) = update.resolve(None).unwrap()
+            else {
+                panic!("初始完整目标")
+            };
+            snapshot
+        })
+        .collect();
+    client
+        .try_send(ClientControl::Installed {
+            fact: NonZeroU64::MIN,
+            batch: manifest.id(),
+            discarded: Box::new([]),
+        })
+        .unwrap();
+    session
+        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .unwrap();
+    (residency, session, client, limits, manifest, snapshots)
+}
+
+pub(crate) fn edited_update(snapshot: &world_state::ChunkSnapshot, density: u8) -> ChunkUpdate {
+    let mut edit = snapshot.data().data().edit();
+    edit.set_natural(
+        ChunkIndex::new(0).unwrap(),
+        NaturalSample::new(NaturalId(0), density).unwrap(),
+    );
+    ChunkUpdate {
+        key: snapshot.key(),
+        base: snapshot.changed_at(),
+        data: ContentChunk::new(Arc::clone(snapshot.data().content()), edit.finish()).unwrap(),
+    }
+}
+
 // 发送清单绑定真实发布切点，跨 tick 发送时仍保持该切点的冻结载荷与历史。
 #[test]
 fn supply_binds_published_cut_and_keeps_in_flight_snapshot_frozen() {
@@ -152,7 +204,10 @@ fn supply_binds_published_cut_and_keeps_in_flight_snapshot_frozen() {
         .unwrap()
         .unwrap();
     session.supply(&residency, limits, 1, now).unwrap();
-    let frozen = client.try_receive_chunk().unwrap().snapshot;
+    let update = client.try_receive_chunk().unwrap().update;
+    let world_state::UpdateResolution::Ready(frozen) = update.resolve(None).unwrap() else {
+        panic!("初始完整载荷")
+    };
     assert_eq!(frozen.changed_at(), first);
     assert_eq!(frozen.brick_changes().since(CommitSeq::BASELINE), [1, 0, 0]);
     assert_eq!(

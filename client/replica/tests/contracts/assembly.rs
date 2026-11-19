@@ -82,7 +82,7 @@ fn snapshot(x: i64, seq: u64, density: u8) -> ChunkSnapshot {
 fn packet(sub: SubscriptionId, serial: u64, x: i64, seq: u64, density: u8) -> ChunkResult {
     ChunkResult {
         batch: batch(sub, serial),
-        snapshot: snapshot(x, seq, density),
+        update: world_state::ChunkUpdate::full(snapshot(x, seq, density)),
     }
 }
 
@@ -480,7 +480,7 @@ fn run_content_and_future_results_must_match_the_manifest() {
             replica.receive_chunk(
                 ChunkResult {
                     batch: batch(subscription(1), 1),
-                    snapshot
+                    update: world_state::ChunkUpdate::full(snapshot)
                 },
                 now
             ),
@@ -745,7 +745,7 @@ fn advancing_observation_cannot_regress_regions_or_change_payload_for_the_same_c
         .receive_chunk(
             ChunkResult {
                 batch: batch(subscription(1), 2),
-                snapshot: forged,
+                update: world_state::ChunkUpdate::full(forged),
             },
             now,
         )
@@ -767,7 +767,7 @@ fn duplicate_results_reject_conflicting_brick_history() {
         .receive_chunk(
             ChunkResult {
                 batch: batch(subscription(1), 1),
-                snapshot: original.clone(),
+                update: world_state::ChunkUpdate::full(original.clone()),
             },
             now,
         )
@@ -785,7 +785,7 @@ fn duplicate_results_reject_conflicting_brick_history() {
         replica.receive_chunk(
             ChunkResult {
                 batch: batch(subscription(1), 1),
-                snapshot: conflicting,
+                update: world_state::ChunkUpdate::full(conflicting),
             },
             now,
         ),
@@ -875,7 +875,7 @@ fn replacements_validate_brick_history_and_allow_equal_payload_with_newer_histor
             .receive_chunk(
                 ChunkResult {
                     batch: batch(subscription(1), 2),
-                    snapshot: next,
+                    update: world_state::ChunkUpdate::full(next),
                 },
                 now,
             )
@@ -952,7 +952,7 @@ fn replacement_history_respects_confirmed_observation_not_region_change() {
             .receive_chunk(
                 ChunkResult {
                     batch: batch(subscription(1), 2),
-                    snapshot: next,
+                    update: world_state::ChunkUpdate::full(next),
                 },
                 now,
             )
@@ -999,14 +999,15 @@ fn detailed_brick_history_counts_toward_staged_and_confirmed_budgets() {
         .receive_chunk(
             ChunkResult {
                 batch: batch(subscription(1), 1),
-                snapshot: detailed.clone(),
+                update: world_state::ChunkUpdate::full(detailed.clone()),
             },
             now,
         )
         .unwrap();
     let staged = probe.stats().staged_bytes;
     let payload = detailed.data().data().memory_usage().total_bytes()
-        + detailed.brick_changes().memory_usage().heap_bytes;
+        + detailed.brick_changes().memory_usage().heap_bytes
+        + size_of::<world_state::ChunkRevisionId>();
     for (staged_limit, confirmed_limit, accepted) in [
         (staged, payload, true),
         (staged - 1, payload, false),
@@ -1026,7 +1027,7 @@ fn detailed_brick_history_counts_toward_staged_and_confirmed_budgets() {
         let received = replica.receive_chunk(
             ChunkResult {
                 batch: batch(subscription(1), 1),
-                snapshot: detailed.clone(),
+                update: world_state::ChunkUpdate::full(detailed.clone()),
             },
             now,
         );
@@ -1072,7 +1073,7 @@ fn staging_charges_each_shared_history_array_relative_to_uniform_history() {
             .receive_chunk(
                 ChunkResult {
                     batch: batch(subscription(1), 1),
-                    snapshot: source,
+                    update: world_state::ChunkUpdate::full(source),
                 },
                 now,
             )
@@ -1081,14 +1082,14 @@ fn staging_charges_each_shared_history_array_relative_to_uniform_history() {
             .receive_chunk(
                 ChunkResult {
                     batch: batch(subscription(1), 1),
-                    snapshot: shared,
+                    update: world_state::ChunkUpdate::full(shared),
                 },
                 now,
             )
             .unwrap();
         assert_eq!(
             detailed.stats().staged_bytes - uniform.stats().staged_bytes,
-            usize::try_from(x + 1).unwrap() * history.memory_usage().heap_bytes
+            2 * usize::try_from(x + 1).unwrap() * history.memory_usage().heap_bytes
         );
     }
     assert_eq!(original.brick_changes().memory_usage().heap_bytes, 0);
@@ -1263,16 +1264,16 @@ fn cancellation_and_resubscription_release_unconfirmed_payloads() {
     let now = Instant::now();
     let mut replica = replica();
     let result = packet(subscription(1), 1, 0, 0, 255);
-    let held = Arc::downgrade(result.snapshot.data().content());
+    let held = Arc::downgrade(result.update.content());
     replica.receive_chunk(result, now).unwrap();
-    assert_eq!(held.strong_count(), 1);
+    assert_eq!(held.strong_count(), 2);
     replica
         .receive_control(ServerControl::Cancelled(batch(subscription(1), 1)), now)
         .unwrap();
     assert_eq!(held.strong_count(), 0);
     replica.restart(subscription(2)).unwrap();
     let result = packet(subscription(2), 1, 0, 0, 255);
-    let held = Arc::downgrade(result.snapshot.data().content());
+    let held = Arc::downgrade(result.update.content());
     replica.receive_chunk(result, now).unwrap();
     replica.restart(subscription(3)).unwrap();
     assert_eq!(held.strong_count(), 0);
@@ -1378,8 +1379,8 @@ fn check_random_cross_batch_reordering_and_duplicates(
     while !results.is_empty() {
         let (selector, duplicate) = selectors.next().unwrap();
         let result = results.swap_remove(selector % results.len());
-        let seq = usize::try_from(result.snapshot.changed_at().seq().value()).unwrap();
-        let x = usize::try_from(result.snapshot.key().coords()[0]).unwrap();
+        let seq = usize::try_from(result.update.changed_at().seq().value()).unwrap();
+        let x = usize::try_from(result.update.key().coords()[0]).unwrap();
         received[seq][x] = true;
         replica.receive_chunk(result.clone(), now).unwrap();
         if duplicate {

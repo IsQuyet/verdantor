@@ -477,18 +477,22 @@ fn 连接交付容量失败不使其他连接或世界运行失败() {
     let surface_bounds =
         VoxelBox::new(surface.origin(), RegionId::from(surface).max_inclusive()).unwrap();
     let mut scratch = Scratch::default();
-    let mut payload_bytes = |key: ChunkKey| {
-        world_state::ChunkSnapshot::baseline(
+    let mut initial_delivery_bytes = |key: ChunkKey| {
+        let snapshot = world_state::ChunkSnapshot::baseline(
             run(),
             key,
             generator.input_id(key.space()),
             generator.base.chunk(key, &mut scratch).unwrap(),
-        )
-        .payload_bytes()
+        );
+        let full = size_of::<world_state::ChunkUpdate>()
+            + snapshot.data().data().memory_usage().heap_bytes
+            + snapshot.brick_changes().memory_usage().heap_bytes;
+        // 首次交付同时持有冻结目标与待发 Full，传输接纳只释放后者。
+        2 * full
     };
-    let budget = payload_bytes(key(4));
-    // 单个地表载荷就超过实际预算，不能依赖多个区域同时就绪才触发容量故障。
-    assert!(payload_bytes(surface) > budget);
+    let budget = initial_delivery_bytes(key(4));
+    // 单个地表目标的完整交付成本超过预算，空气目标则恰好能接纳。
+    assert!(initial_delivery_bytes(surface) > budget);
     let (mut large, large_server) = connection(8);
     let (fast, fast_server) = connection(8);
     large

@@ -13,7 +13,7 @@ use super::fixtures::{chunk, limits, manifest, subscription};
 fn dropping_receiver_releases_queued_payload_and_sender_remains_alive() {
     let (client, mut server) = local_connection(limits(1, 1_000_000));
     let result = chunk();
-    let held = Arc::downgrade(result.snapshot.data().content());
+    let held = Arc::downgrade(result.update.content());
     server.try_send_chunk(result).unwrap();
     assert_eq!(held.strong_count(), 1);
     drop(client);

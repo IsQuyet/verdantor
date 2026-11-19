@@ -373,7 +373,13 @@ fn view_with_keys(
         )
         .unwrap();
         replica
-            .receive_chunk(ChunkResult { batch, snapshot }, now)
+            .receive_chunk(
+                ChunkResult {
+                    batch,
+                    update: world_state::ChunkUpdate::full(snapshot),
+                },
+                now,
+            )
             .unwrap();
     }
     let ready = replica.prepare(now).unwrap().unwrap();
@@ -461,7 +467,13 @@ fn data_view(
         )
         .unwrap();
         replica
-            .receive_chunk(ChunkResult { batch, snapshot }, now)
+            .receive_chunk(
+                ChunkResult {
+                    batch,
+                    update: world_state::ChunkUpdate::full(snapshot),
+                },
+                now,
+            )
             .unwrap();
     }
     let ready = replica.prepare(now).unwrap().unwrap();
@@ -1615,7 +1627,13 @@ fn view_with_brick_change(
             original.clone()
         };
         replica
-            .receive_chunk(ChunkResult { batch, snapshot }, now)
+            .receive_chunk(
+                ChunkResult {
+                    batch,
+                    update: world_state::ChunkUpdate::full(snapshot),
+                },
+                now,
+            )
             .unwrap();
     }
     let ready = replica.prepare(now).unwrap().unwrap();

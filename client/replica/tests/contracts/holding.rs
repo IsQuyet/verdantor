@@ -123,7 +123,7 @@ fn deliver_snapshot(server: &mut LocalServer, sub: SubscriptionId, keys: &[i64])
         server
             .try_send_chunk(ChunkResult {
                 batch: batch(sub, 1),
-                snapshot: snapshot(x, 0, 255),
+                update: world_state::ChunkUpdate::full(snapshot(x, 0, 255)),
             })
             .unwrap();
     }
@@ -610,7 +610,7 @@ fn cached_exit_freezes_observation_until_full_reentry_is_atomically_adopted() {
     server
         .try_send_chunk(ChunkResult {
             batch: batch(sub, 4),
-            snapshot: snapshot(0, 2, 200),
+            update: world_state::ChunkUpdate::full(snapshot(0, 2, 200)),
         })
         .unwrap();
     app.update();

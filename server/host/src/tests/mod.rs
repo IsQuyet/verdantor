@@ -2,6 +2,6 @@
 
 mod holding;
 mod movement;
-mod publication;
+pub(crate) mod publication;
 mod receipts;
 mod round_trip;
