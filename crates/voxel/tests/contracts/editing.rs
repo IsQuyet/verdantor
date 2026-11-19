@@ -2,7 +2,7 @@
 
 use voxel::{
     BRICK_VOLUME, BlockId, BrickIndex, BrickPosition, BrickView, ChunkData, ChunkIndex, ColumnKind,
-    NaturalBrick, NaturalId, NaturalSample, VoxelSample,
+    LiquidId, NaturalBrick, NaturalId, NaturalSample, PaletteBrick, VoxelSample,
 };
 
 // 修改一个混合 Brick 不复制同列的其余 Brick。
@@ -32,6 +32,66 @@ fn editing_one_mixed_brick_preserves_other_bricks_in_the_column() {
     assert!(!std::ptr::eq(before, after));
     assert!(original.shares_column(&edited, ColumnKind::Natural));
     assert!(original.shares_column(&edited, ColumnKind::Liquid));
+}
+
+// 两列批量写入按顺序生效，整 Brick 替换不影响旧快照或其他列。
+#[test]
+fn block_and_liquid_batch_edits_and_replacements_preserve_other_columns() {
+    let original = ChunkData::uniform(VoxelSample::AIR);
+    let position = BrickPosition::new(17).unwrap();
+    let local = BrickIndex::new(9).unwrap();
+    let index = ChunkIndex::from_brick(position, local);
+    let mut editor = original.edit();
+    editor.edit_block_brick(position, &[(local, BlockId(1)), (local, BlockId(2))]);
+    editor.edit_liquid_brick(position, &[(local, LiquidId(3)), (local, LiquidId(4))]);
+    assert_eq!(editor.get(index).block, BlockId(2));
+    assert_eq!(editor.get(index).liquid, LiquidId(4));
+    assert_eq!(
+        editor.changed_bricks(),
+        [0, 1 << position.linear(), 1 << position.linear()]
+    );
+    let edited = editor.finish();
+    assert_eq!(original.get(index), VoxelSample::AIR);
+    assert!(edited.shares_column(&original, ColumnKind::Natural));
+    let mut editor = edited.edit();
+    editor.replace_block_brick(position, PaletteBrick::uniform(BlockId(7)));
+    editor.replace_liquid_brick(position, PaletteBrick::uniform(LiquidId(8)));
+    let replaced = editor.finish();
+    for at in BrickIndex::all() {
+        let sample = replaced.get(ChunkIndex::from_brick(position, at));
+        assert_eq!(sample.block, BlockId(7));
+        assert_eq!(sample.liquid, LiquidId(8));
+        assert_eq!(sample.natural, NaturalSample::AIR);
+    }
+    assert_eq!(edited.get(index).block, BlockId(2));
+    assert_eq!(edited.get(index).liquid, LiquidId(4));
+    assert_eq!(replaced.get(ChunkIndex::new(0).unwrap()), VoxelSample::AIR);
+}
+
+// 同值和空批量写入不标记触碰，改回原值仍保留触碰事实。
+#[test]
+fn unchanged_batches_preserve_storage_and_touch_masks_do_not_claim_net_changes() {
+    let original = ChunkData::uniform(VoxelSample::AIR);
+    let position = BrickPosition::new(0).unwrap();
+    let local = BrickIndex::new(0).unwrap();
+    let mut editor = original.edit();
+    editor.edit_block_brick(position, &[]);
+    editor.edit_liquid_brick(position, &[(local, LiquidId(0))]);
+    editor.replace_block_brick(position, PaletteBrick::uniform(BlockId(0)));
+    editor.replace_liquid_brick(position, PaletteBrick::uniform(LiquidId(0)));
+    assert_eq!(editor.changed_bricks(), [0; 3]);
+    let unchanged = editor.finish();
+    for column in [ColumnKind::Natural, ColumnKind::Block, ColumnKind::Liquid] {
+        assert!(unchanged.shares_column(&original, column));
+    }
+    let mut editor = original.edit();
+    editor.edit_block_brick(position, &[(local, BlockId(1)), (local, BlockId(0))]);
+    editor.edit_liquid_brick(position, &[(local, LiquidId(1)), (local, LiquidId(0))]);
+    assert_eq!(editor.changed_bricks(), [0, 1, 1]);
+    let restored = editor.finish();
+    for index in ChunkIndex::all() {
+        assert_eq!(restored.get(index), original.get(index));
+    }
 }
 
 // 整列均匀与自然批量替换都保留详细密度。

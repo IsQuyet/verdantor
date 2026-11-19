@@ -439,6 +439,51 @@ impl ChunkEditor {
         self.changed[0] |= 1 << position.linear();
     }
 
+    /// 同一 Brick 的方块编辑一次完成，重复位置以最后一次写入为准。
+    pub fn edit_block_brick(&mut self, position: BrickPosition, edits: &[(BrickIndex, BlockId)]) {
+        if edits
+            .iter()
+            .all(|&(local, value)| self.get(ChunkIndex::from_brick(position, local)).block == value)
+        {
+            return;
+        }
+        self.make_mixed().block.edit(position, edits);
+        self.changed[1] |= 1 << position.linear();
+    }
+
+    /// 用完整方块 Brick 替换一个空间槽位，不修改其他列。
+    pub fn replace_block_brick(&mut self, position: BrickPosition, brick: PaletteBrick<BlockId>) {
+        if BrickIndex::all().all(|local| {
+            self.get(ChunkIndex::from_brick(position, local)).block == brick.get(local)
+        }) {
+            return;
+        }
+        self.make_mixed().block.replace(position, brick);
+        self.changed[1] |= 1 << position.linear();
+    }
+
+    /// 同一 Brick 的液体编辑一次完成，重复位置以最后一次写入为准。
+    pub fn edit_liquid_brick(&mut self, position: BrickPosition, edits: &[(BrickIndex, LiquidId)]) {
+        if edits.iter().all(|&(local, value)| {
+            self.get(ChunkIndex::from_brick(position, local)).liquid == value
+        }) {
+            return;
+        }
+        self.make_mixed().liquid.edit(position, edits);
+        self.changed[2] |= 1 << position.linear();
+    }
+
+    /// 用完整液体 Brick 替换一个空间槽位，不修改其他列。
+    pub fn replace_liquid_brick(&mut self, position: BrickPosition, brick: PaletteBrick<LiquidId>) {
+        if BrickIndex::all().all(|local| {
+            self.get(ChunkIndex::from_brick(position, local)).liquid == brick.get(local)
+        }) {
+            return;
+        }
+        self.make_mixed().liquid.replace(position, brick);
+        self.changed[2] |= 1 << position.linear();
+    }
+
     /// 此候选实际写过的三列 Brick，不代表相对起始快照的净差异。
     ///
     /// 运行层可用它安排整理与精确差异复核，不能直接当作已发布变更。
