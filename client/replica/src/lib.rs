@@ -7,12 +7,14 @@ mod assembly;
 mod connection;
 mod driver;
 mod error;
+mod identity;
+mod limits;
 mod view;
 
-pub use assembly::{AdoptOutcome, ReceiveOutcome, Replica, ReplicaLimits, ReplicaStats, SyncState};
-pub use connection::{
-    ClientError, ClientFault, ClientLimits, ClientSession, ConnectionStatus, GroupId,
-};
+pub use assembly::{AdoptOutcome, ReceiveOutcome, Replica, ReplicaStats, SyncState};
+pub use connection::{ClientSession, ConnectionStatus};
 pub use driver::{ClientSet, install_client};
-pub use error::ReplicaError;
+pub use error::{ClientError, ClientFault, ReplicaError};
+pub use identity::GroupId;
+pub use limits::{ClientLimits, ReplicaLimits};
 pub use view::{ConfirmedView, PreparedBatch};

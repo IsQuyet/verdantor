@@ -1,54 +1,33 @@
 //! 通过公开接口核对事务完整性、乱序、生命周期、预算与采用屏障。
 
 use std::{
-    num::{NonZeroU64, NonZeroUsize},
+    num::NonZeroU64,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use bevy_ecs::world::World;
-use content::{CompiledContent, ContentChunk, PackSource, compile};
+use content::{ContentChunk, PackSource, compile};
 use net::{
-    BatchChange, BatchId, BatchManifest, ChunkResult, ClientTransport, LocalLimits, QueueLimits,
+    BatchChange, BatchManifest, ChunkResult, ClientTransport, LocalLimits, QueueLimits,
     ServerControl, ServerTransport, SessionId, SubscriptionId, local_connection,
 };
-use proptest::prelude::*;
+use proptest::{prelude::*, test_runner::TestCaseResult};
 use replica::{
     AdoptOutcome, ConfirmedView, ReceiveOutcome, Replica, ReplicaError, ReplicaLimits, SyncState,
 };
-use space::{ChunkKey, SpaceId};
 use voxel::{ChunkData, ChunkIndex, Lookup, NaturalId, NaturalSample, VoxelSample};
-use world_state::{
-    ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch, WorldId, WorldRun,
-};
+use world_state::{ChunkSnapshot, ColumnVersion, CommitSeq, GenerationId, WorldRun};
 
-fn run() -> WorldRun {
-    WorldRun {
-        world: WorldId::new(uuid::Uuid::from_u128(1)),
-        epoch: RunEpoch::FIRST,
-    }
-}
-fn content() -> Arc<CompiledContent> {
-    Arc::new(compile(&[]).unwrap())
-}
+use super::fixtures::{at, batch, content, count, key, run};
+
 fn subscription(serial: u64) -> SubscriptionId {
     SubscriptionId::new(
         SessionId::new(uuid::Uuid::from_u128(2)),
         NonZeroU64::new(serial).unwrap(),
     )
 }
-fn id(subscription: SubscriptionId, serial: u64) -> BatchId {
-    BatchId::new(subscription, NonZeroU64::new(serial).unwrap())
-}
-fn key(x: i64) -> ChunkKey {
-    ChunkKey::new(SpaceId(1), [x, 0, 0]).unwrap()
-}
-fn at(seq: u64) -> CommitPoint {
-    CommitPoint::new(run(), CommitSeq::new(seq))
-}
-fn count(value: usize) -> NonZeroUsize {
-    NonZeroUsize::new(value).unwrap()
-}
+
 fn limits() -> ReplicaLimits {
     ReplicaLimits {
         pending_batches: count(16),
@@ -60,19 +39,22 @@ fn limits() -> ReplicaLimits {
         max_wait: Duration::from_secs(5),
     }
 }
+
 fn replica() -> Replica {
     Replica::new(run(), content(), subscription(1), limits())
 }
+
 fn manifest(sub: SubscriptionId, serial: u64, change: BatchChange, keys: &[i64]) -> ServerControl {
     ServerControl::Manifest(
         BatchManifest::new(
-            id(sub, serial),
+            batch(sub, serial),
             change,
             keys.iter().map(|&x| key(x)).collect(),
         )
         .unwrap(),
     )
 }
+
 fn snapshot(x: i64, seq: u64, density: u8) -> ChunkSnapshot {
     let data = ChunkData::uniform(VoxelSample {
         natural: NaturalSample::new(NaturalId(0), density).unwrap(),
@@ -95,12 +77,14 @@ fn snapshot(x: i64, seq: u64, density: u8) -> ChunkSnapshot {
     )
     .unwrap()
 }
+
 fn packet(sub: SubscriptionId, serial: u64, x: i64, seq: u64, density: u8) -> ChunkResult {
     ChunkResult {
-        batch: id(sub, serial),
+        batch: batch(sub, serial),
         snapshot: snapshot(x, seq, density),
     }
 }
+
 fn density(view: &ConfirmedView, x: i64) -> Option<u8> {
     match view.snapshot(key(x)) {
         Lookup::Known(snapshot) => Some(
@@ -114,6 +98,7 @@ fn density(view: &ConfirmedView, x: i64) -> Option<u8> {
         Lookup::NotResident => None,
     }
 }
+
 fn established(now: Instant) -> Replica {
     let mut replica = replica();
     replica
@@ -137,8 +122,9 @@ fn established(now: Instant) -> Replica {
     replica
 }
 
+// 副本是真实 ECS Resource 且未知区域不是空气。
 #[test]
-fn 副本是真实_ecs_resource且未知区域不是空气() {
+fn replica_is_an_ecs_resource_and_unknown_regions_are_not_air() {
     let mut ecs = World::new();
     ecs.insert_resource(replica());
     let replica = ecs.resource::<Replica>();
@@ -148,8 +134,9 @@ fn 副本是真实_ecs_resource且未知区域不是空气() {
     assert_eq!(density(replica.confirmed(), 0), None);
 }
 
+// 数据可先于清单到达但完整候选仍须经过采用屏障。
 #[test]
-fn 数据可先于清单到达但完整候选仍须经过采用屏障() {
+fn chunks_may_precede_manifest_but_complete_candidates_require_adoption() {
     let now = Instant::now();
     let mut replica = replica();
     let old = Arc::clone(replica.confirmed());
@@ -179,7 +166,7 @@ fn 数据可先于清单到达但完整候选仍须经过采用屏障() {
     assert!(replica.prepare(now).unwrap().is_none());
     assert_eq!(
         replica.adopt(ready, now),
-        Ok(AdoptOutcome::Applied(id(subscription(1), 1)))
+        Ok(AdoptOutcome::Applied(batch(subscription(1), 1)))
     );
     assert_eq!(replica.confirmed().len(), 2);
     assert_eq!(replica.state(), SyncState::Following);
@@ -187,8 +174,9 @@ fn 数据可先于清单到达但完整候选仍须经过采用屏障() {
     assert_eq!(old.at(), None);
 }
 
+// 重复结果核对逻辑内容而不是只比较标记或 Arc 地址。
 #[test]
-fn 重复结果核对逻辑内容而不是只比较标记或_arc地址() {
+fn duplicate_results_compare_logical_content_not_markers_or_arc_addresses() {
     let now = Instant::now();
     let mut replica = replica();
     let control = manifest(
@@ -218,8 +206,9 @@ fn 重复结果核对逻辑内容而不是只比较标记或_arc地址() {
     assert!(replica.confirmed().is_empty());
 }
 
+// 后一事务先到齐也不能越过前一事务或只发布其中一个区域。
 #[test]
-fn 后一事务先到齐也不能越过前一事务或只发布其中一个区域() {
+fn complete_later_transactions_cannot_skip_prior_transactions_or_publish_partial_regions() {
     let now = Instant::now();
     let mut replica = established(now);
     let old = Arc::clone(replica.confirmed());
@@ -263,7 +252,7 @@ fn 后一事务先到齐也不能越过前一事务或只发布其中一个区�
         .receive_chunk(packet(subscription(1), 2, 1, 1, 210), now)
         .unwrap();
     let ready = replica.prepare(now).unwrap().unwrap();
-    assert_eq!(ready.id(), id(subscription(1), 2));
+    assert_eq!(ready.id(), batch(subscription(1), 2));
     replica.adopt(ready, now).unwrap();
     assert_eq!(replica.confirmed().at(), Some(at(1)));
     assert_eq!(density(replica.confirmed(), 0), Some(200));
@@ -280,8 +269,9 @@ fn 后一事务先到齐也不能越过前一事务或只发布其中一个区�
     );
 }
 
+// 错误基底保留旧确认且必须建立新生命周期。
 #[test]
-fn 错误基底保留旧确认且必须建立新生命周期() {
+fn base_mismatch_preserves_confirmation_and_requires_a_new_lifecycle() {
     let now = Instant::now();
     let mut replica = established(now);
     let old = Arc::clone(replica.confirmed());
@@ -312,8 +302,9 @@ fn 错误基底保留旧确认且必须建立新生命周期() {
     assert!(Arc::ptr_eq(replica.confirmed(), &old));
 }
 
+// 重新订阅使旧数据与旧候选失效但不提前删除旧确认。
 #[test]
-fn 重新订阅使旧数据与旧候选失效但不提前删除旧确认() {
+fn resubscription_invalidates_old_data_and_candidates_without_removing_confirmation() {
     let now = Instant::now();
     let mut replica = established(now);
     replica
@@ -374,8 +365,9 @@ fn 重新订阅使旧数据与旧候选失效但不提前删除旧确认() {
     assert_eq!(replica.subscription(), subscription(2));
 }
 
+// 取消必要批次作废整组而不是删掉缺失项。
 #[test]
-fn 取消必要批次作废整组而不是删掉缺失项() {
+fn cancelling_a_required_batch_invalidates_the_group_instead_of_dropping_missing_items() {
     let now = Instant::now();
     let mut replica = established(now);
     replica
@@ -396,7 +388,7 @@ fn 取消必要批次作废整组而不是删掉缺失项() {
         .receive_chunk(packet(subscription(1), 2, 0, 1, 200), now)
         .unwrap();
     replica
-        .receive_control(ServerControl::Cancelled(id(subscription(1), 2)), now)
+        .receive_control(ServerControl::Cancelled(batch(subscription(1), 2)), now)
         .unwrap();
     assert_eq!(replica.state(), SyncState::NeedsResync);
     assert_eq!(replica.stats().pending_batches, 0);
@@ -404,8 +396,9 @@ fn 取消必要批次作废整组而不是删掉缺失项() {
     assert_eq!(density(replica.confirmed(), 0), Some(255));
 }
 
+// 晚于待处理事务的单区快照不能跳过其他参与区域。
 #[test]
-fn 晚于待处理事务的单区快照不能跳过其他参与区域() {
+fn later_single_region_snapshots_cannot_skip_other_pending_participants() {
     let now = Instant::now();
     let mut replica = established(now);
     replica
@@ -438,8 +431,9 @@ fn 晚于待处理事务的单区快照不能跳过其他参与区域() {
     assert_eq!(replica.confirmed().len(), 2);
 }
 
+// 来源运行内容与未来结果均须适用于清单。
 #[test]
-fn 来源运行内容与未来结果均须适用于清单() {
+fn run_content_and_future_results_must_match_the_manifest() {
     let now = Instant::now();
     let base = snapshot(0, 0, 255);
     let other_run = WorldRun {
@@ -447,7 +441,10 @@ fn 来源运行内容与未来结果均须适用于清单() {
         ..run()
     };
     let other_content = PackSource::parse(
-        r#"{"format_version":4,"id":"other","dependencies":[]}"#,
+        &format!(
+            r#"{{"format_version":{},"id":"other","dependencies":[]}}"#,
+            content::SOURCE_FORMAT_VERSION
+        ),
         r#"[{"operation":"define","id":"other:rock","definition":{"kind":"natural"}}]"#,
     )
     .unwrap();
@@ -481,7 +478,7 @@ fn 来源运行内容与未来结果均须适用于清单() {
         assert_eq!(
             replica.receive_chunk(
                 ChunkResult {
-                    batch: id(subscription(1), 1),
+                    batch: batch(subscription(1), 1),
                     snapshot
                 },
                 now
@@ -493,8 +490,9 @@ fn 来源运行内容与未来结果均须适用于清单() {
     }
 }
 
+// 清单前的结果也必须随后满足必要集合和目标切点。
 #[test]
-fn 清单前的结果也必须随后满足必要集合和目标切点() {
+fn results_before_manifest_must_match_required_keys_and_target() {
     let now = Instant::now();
     for (result, expected) in [
         (
@@ -524,8 +522,9 @@ fn 清单前的结果也必须随后满足必要集合和目标切点() {
     }
 }
 
+// 装配批次区域与字节超限都清理暂存而不发布。
 #[test]
-fn 装配批次区域与字节超限都清理暂存而不发布() {
+fn assembly_batch_chunk_and_byte_limits_clear_staging_without_publication() {
     let now = Instant::now();
     let variants = [
         ReplicaLimits {
@@ -566,8 +565,9 @@ fn 装配批次区域与字节超限都清理暂存而不发布() {
     }
 }
 
+// 清单元数据和发布视图也计入各自预算。
 #[test]
-fn 清单元数据和发布视图也计入各自预算() {
+fn manifest_metadata_and_published_views_count_toward_their_budgets() {
     let now = Instant::now();
     let mut replica = Replica::new(
         run(),
@@ -623,8 +623,9 @@ fn 清单元数据和发布视图也计入各自预算() {
     }
 }
 
+// 重复消息不会延长预算且候选准备也受超时约束。
 #[test]
-fn 重复消息不会延长预算且候选准备也受超时约束() {
+fn duplicate_messages_do_not_extend_deadlines_and_candidates_can_expire() {
     let now = Instant::now();
     let late = now + limits().max_wait;
     let before_deadline = late.checked_sub(Duration::from_millis(1)).unwrap();
@@ -661,8 +662,9 @@ fn 重复消息不会延长预算且候选准备也受超时约束() {
     assert!(!replica.expire(late));
 }
 
+// 丢弃候选可以重试且其他实例不能采用该凭证。
 #[test]
-fn 丢弃候选可以重试且其他实例不能采用该凭证() {
+fn dropped_candidates_can_be_retried_but_other_instances_cannot_adopt_them() {
     let now = Instant::now();
     let mut left = replica();
     let mut right = replica();
@@ -702,8 +704,9 @@ fn 丢弃候选可以重试且其他实例不能采用该凭证() {
     assert_eq!(left.confirmed().at(), Some(at(1)));
 }
 
+// 观察切点前进不允许区域回退或相同列来源对应不同载荷。
 #[test]
-fn 观察切点前进不允许区域回退或相同列来源对应不同载荷() {
+fn advancing_observation_cannot_regress_regions_or_change_payload_for_the_same_column_source() {
     let now = Instant::now();
     let mut replica = established(now);
     replica
@@ -739,7 +742,7 @@ fn 观察切点前进不允许区域回退或相同列来源对应不同载荷()
     replica
         .receive_chunk(
             ChunkResult {
-                batch: id(subscription(1), 2),
+                batch: batch(subscription(1), 2),
                 snapshot: forged,
             },
             now,
@@ -752,8 +755,9 @@ fn 观察切点前进不允许区域回退或相同列来源对应不同载荷()
     assert_eq!(density(replica.confirmed(), 0), Some(255));
 }
 
+// 进程内传输与副本使用同一套跨流装配规则。
 #[test]
-fn 进程内传输与副本使用同一套跨流装配规则() {
+fn local_transport_and_replica_share_cross_stream_assembly_rules() {
     let now = Instant::now();
     let queue = QueueLimits {
         messages: count(4),
@@ -792,8 +796,9 @@ fn 进程内传输与副本使用同一套跨流装配规则() {
     assert_eq!(replica.confirmed().len(), 2);
 }
 
+// 恢复生成基线可以归零列版本但区域历史不能回退。
 #[test]
-fn 恢复生成基线可以归零列版本但区域历史不能回退() {
+fn restoring_generation_baseline_can_reset_columns_but_not_region_history() {
     let now = Instant::now();
     for restore in [true, false] {
         let mut replica = established(now);
@@ -856,8 +861,9 @@ fn 恢复生成基线可以归零列版本但区域历史不能回退() {
     }
 }
 
+// 取消和重订阅后不再持有未确认载荷。
 #[test]
-fn 取消和重订阅后不再持有未确认载荷() {
+fn cancellation_and_resubscription_release_unconfirmed_payloads() {
     let now = Instant::now();
     let mut replica = replica();
     let result = packet(subscription(1), 1, 0, 0, 255);
@@ -865,7 +871,7 @@ fn 取消和重订阅后不再持有未确认载荷() {
     replica.receive_chunk(result, now).unwrap();
     assert_eq!(held.strong_count(), 1);
     replica
-        .receive_control(ServerControl::Cancelled(id(subscription(1), 1)), now)
+        .receive_control(ServerControl::Cancelled(batch(subscription(1), 1)), now)
         .unwrap();
     assert_eq!(held.strong_count(), 0);
     replica.restart(subscription(2)).unwrap();
@@ -876,8 +882,9 @@ fn 取消和重订阅后不再持有未确认载荷() {
     assert_eq!(held.strong_count(), 0);
 }
 
+// 连接断开时使候选和后续结果失效但保留旧确认。
 #[test]
-fn 连接断开时使候选和后续结果失效但保留旧确认() {
+fn disconnect_invalidates_candidates_and_later_results_but_preserves_confirmation() {
     let now = Instant::now();
     let mut replica = established(now);
     let old = Arc::clone(replica.confirmed());
@@ -910,51 +917,102 @@ fn 连接断开时使候选和后续结果失效但保留旧确认() {
 }
 
 proptest! {
+    // 随机跨批乱序与重复只能沿完整事务清单前进。
     #[test]
-    fn 随机跨批乱序与重复始终按完整清单前进(
+    fn random_cross_batch_reordering_and_duplicates_advance_only_complete_manifests(
         transactions in 1_u8..=8,
         selectors in prop::collection::vec((any::<usize>(), any::<bool>()), 1..100),
     ) {
-        let now = Instant::now();
-        let mut replica = replica();
-        replica.receive_control(manifest(subscription(1), 1, BatchChange::Snapshot { at: at(0) }, &[0, 1]), now).unwrap();
-        for seq in 1..=u64::from(transactions) {
-            replica.receive_control(manifest(subscription(1), seq + 1, BatchChange::Delta { base: at(seq - 1), target: at(seq) }, &[0, 1]), now).unwrap();
-        }
-        let mut results = Vec::new();
-        for seq in 0..=u64::from(transactions) {
-            for x in [0, 1] {
-                results.push(packet(subscription(1), seq + 1, x, seq, if seq == 0 { 255 } else { 200 + u8::try_from(seq).unwrap() }));
-            }
-        }
-        let mut received = vec![[false; 2]; usize::from(transactions) + 1];
-        let mut expected: Option<usize> = None;
-        let mut selectors = selectors.into_iter().cycle();
-        while !results.is_empty() {
-            let (selector, duplicate) = selectors.next().unwrap();
-            let result = results.swap_remove(selector % results.len());
-            let seq = usize::try_from(result.snapshot.changed_at().seq().value()).unwrap();
-            let x = usize::try_from(result.snapshot.key().coords()[0]).unwrap();
-            received[seq][x] = true;
-            replica.receive_chunk(result.clone(), now).unwrap();
-            if duplicate { replica.receive_chunk(result, now).unwrap(); }
-            while let Some(ready) = replica.prepare(now).unwrap() {
-                let next = expected.map_or(0, |previous| previous + 1);
-                prop_assert!(received[next].into_iter().all(|received| received));
-                prop_assert_eq!(ready.view().at(), Some(at(u64::try_from(next).unwrap())));
-                replica.adopt(ready, now).unwrap();
-                expected = Some(next);
-            }
-            prop_assert_eq!(replica.confirmed().at().map(|point| point.seq().value()), expected.map(|seq| u64::try_from(seq).unwrap()));
-            if let Some(seq) = expected {
-                let expected_density = if seq == 0 { 255 } else { 200 + u8::try_from(seq).unwrap() };
-                prop_assert_eq!(density(replica.confirmed(), 0), Some(expected_density));
-                prop_assert_eq!(density(replica.confirmed(), 1), Some(expected_density));
-            }
-            prop_assert!(replica.stats().staged_chunks <= 18);
-        }
-        prop_assert_eq!(expected, Some(usize::from(transactions)));
-        prop_assert_eq!(replica.stats().pending_batches, 0);
-        prop_assert_eq!(replica.stats().staged_bytes, 0);
+        check_random_cross_batch_reordering_and_duplicates(transactions, selectors)?;
     }
+}
+
+fn check_random_cross_batch_reordering_and_duplicates(
+    transactions: u8,
+    selectors: Vec<(usize, bool)>,
+) -> TestCaseResult {
+    let now = Instant::now();
+    let mut replica = replica();
+    replica
+        .receive_control(
+            manifest(
+                subscription(1),
+                1,
+                BatchChange::Snapshot { at: at(0) },
+                &[0, 1],
+            ),
+            now,
+        )
+        .unwrap();
+    for seq in 1..=u64::from(transactions) {
+        replica
+            .receive_control(
+                manifest(
+                    subscription(1),
+                    seq + 1,
+                    BatchChange::Delta {
+                        base: at(seq - 1),
+                        target: at(seq),
+                    },
+                    &[0, 1],
+                ),
+                now,
+            )
+            .unwrap();
+    }
+    let mut results = Vec::new();
+    for seq in 0..=u64::from(transactions) {
+        for x in [0, 1] {
+            results.push(packet(
+                subscription(1),
+                seq + 1,
+                x,
+                seq,
+                if seq == 0 {
+                    255
+                } else {
+                    200 + u8::try_from(seq).unwrap()
+                },
+            ));
+        }
+    }
+    let mut received = vec![[false; 2]; usize::from(transactions) + 1];
+    let mut expected: Option<usize> = None;
+    let mut selectors = selectors.into_iter().cycle();
+    while !results.is_empty() {
+        let (selector, duplicate) = selectors.next().unwrap();
+        let result = results.swap_remove(selector % results.len());
+        let seq = usize::try_from(result.snapshot.changed_at().seq().value()).unwrap();
+        let x = usize::try_from(result.snapshot.key().coords()[0]).unwrap();
+        received[seq][x] = true;
+        replica.receive_chunk(result.clone(), now).unwrap();
+        if duplicate {
+            replica.receive_chunk(result, now).unwrap();
+        }
+        while let Some(ready) = replica.prepare(now).unwrap() {
+            let next = expected.map_or(0, |previous| previous + 1);
+            prop_assert!(received[next].into_iter().all(|received| received));
+            prop_assert_eq!(ready.view().at(), Some(at(u64::try_from(next).unwrap())));
+            replica.adopt(ready, now).unwrap();
+            expected = Some(next);
+        }
+        prop_assert_eq!(
+            replica.confirmed().at().map(|point| point.seq().value()),
+            expected.map(|seq| u64::try_from(seq).unwrap())
+        );
+        if let Some(seq) = expected {
+            let expected_density = if seq == 0 {
+                255
+            } else {
+                200 + u8::try_from(seq).unwrap()
+            };
+            prop_assert_eq!(density(replica.confirmed(), 0), Some(expected_density));
+            prop_assert_eq!(density(replica.confirmed(), 1), Some(expected_density));
+        }
+        prop_assert!(replica.stats().staged_chunks <= 18);
+    }
+    prop_assert_eq!(expected, Some(usize::from(transactions)));
+    prop_assert_eq!(replica.stats().pending_batches, 0);
+    prop_assert_eq!(replica.stats().staged_bytes, 0);
+    Ok(())
 }

@@ -41,6 +41,7 @@ pub fn install_client(app: &mut App, session: ClientSession) -> Result<(), Clien
 fn receive(mut session: ResMut<'_, ClientSession>) {
     session.receive(Instant::now());
 }
+
 fn send(mut session: ResMut<'_, ClientSession>) {
     session.send();
 }

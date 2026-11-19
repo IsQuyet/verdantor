@@ -12,6 +12,7 @@ pub struct ConfirmedView {
     pub(crate) at: Option<CommitPoint>,
     pub(crate) chunks: HashMap<ChunkKey, ChunkSnapshot>,
 }
+
 impl ConfirmedView {
     /// 建立该视图的订阅生命周期，重订阅完成前旧视图仍保留旧来源。
     #[must_use]
@@ -63,6 +64,7 @@ pub struct PreparedBatch {
     pub(crate) view: Arc<ConfirmedView>,
     pub(crate) batch: BatchId,
 }
+
 impl PreparedBatch {
     /// 本候选对应的完整批次。
     #[must_use]

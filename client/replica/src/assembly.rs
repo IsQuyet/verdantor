@@ -1,9 +1,8 @@
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashMap},
-    num::NonZeroUsize,
     sync::{Arc, Weak},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use bevy_ecs::prelude::Resource;
@@ -13,28 +12,7 @@ use space::ChunkKey;
 use voxel::{ChunkIndex, ColumnKind};
 use world_state::{ChunkSnapshot, CommitPoint, WorldRun};
 
-use crate::{ConfirmedView, PreparedBatch, ReplicaError};
-
-/// 装配与确认数据各自的有界预算，旧视图的外部持有者另行负责其生命周期。
-#[derive(Debug, Clone, Copy)]
-pub struct ReplicaLimits {
-    /// 包括先到数据尚无清单的批次数。
-    pub pending_batches: NonZeroUsize,
-    /// 每批必要区域数上限，也约束清单前暂存的区域数。
-    pub chunks_per_batch: NonZeroUsize,
-    /// 所有待装配区域结果数上限。
-    pub staged_chunks: NonZeroUsize,
-    /// 装配元数据、清单与区域可达载荷之和，不跨结果扣除共享。
-    ///
-    /// 不含共享内容表、目录分配器开销、外部旧视图及外部候选引用。
-    pub staged_bytes: NonZeroUsize,
-    /// 发布视图和单个准备中候选各自允许的区域数。
-    pub confirmed_chunks: NonZeroUsize,
-    /// 发布视图和单个准备中候选各自的区域载荷计费上限。
-    pub confirmed_bytes: NonZeroUsize,
-    /// 从本批首个清单或区域到达起的等待预算，重复消息不会续期。
-    pub max_wait: Duration,
-}
+use crate::{ConfirmedView, PreparedBatch, ReplicaError, ReplicaLimits};
 
 /// 当前订阅的同步状态，与旧确认视图是否仍可读分别表达。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +65,7 @@ struct Pending {
     // 仅由本所有者的接纳方法维护，完整重算模型见测试，不参与事实或身份判断。
     charged_bytes: usize,
 }
+
 impl Pending {
     fn new(started: Instant) -> Self {
         Self {
@@ -164,6 +143,7 @@ pub struct Replica {
     confirmed: Arc<ConfirmedView>,
     prepared: Weak<()>,
 }
+
 impl Replica {
     /// 建立尚无确认基底的副本，编号只能由提供的不可变内容上下文解释。
     #[must_use]
@@ -613,7 +593,10 @@ fn same_result(left: &ChunkSnapshot, right: &ChunkSnapshot) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU64;
+    use std::{
+        num::{NonZeroU64, NonZeroUsize},
+        time::Duration,
+    };
 
     use content::{ContentChunk, compile};
     use net::SessionId;
@@ -723,8 +706,9 @@ mod tests {
         }
     }
 
+    // 清单及唯一结果每次接纳都与完整重算一致而重复不重复收费。
     #[test]
-    fn 清单及唯一结果每次接纳都与完整重算一致而重复不重复收费() {
+    fn manifest_and_unique_results_match_recomputed_charges_without_double_counting_duplicates() {
         let now = Instant::now();
         let mut pending = Pending::new(now);
         assert_eq!(pending.charged_bytes(), recomputed_bytes(&pending));
@@ -748,8 +732,9 @@ mod tests {
         assert_eq!(pending.started, now);
     }
 
+    // 拒绝冲突结果与错误清单不修改容器和缓存。
     #[test]
-    fn 拒绝冲突结果与错误清单不修改容器和缓存() {
+    fn conflicting_results_and_invalid_manifests_preserve_containers_and_charges() {
         let mut pending = Pending::new(Instant::now());
         pending.insert_chunk(snapshot(0, false)).unwrap();
         let before = pending.charged_bytes();
@@ -781,8 +766,9 @@ mod tests {
         assert_eq!(pending.charged_bytes(), recomputed_bytes(&pending));
     }
 
+    // 计费加法失败先于所有者事实修改。
     #[test]
-    fn 计费加法失败先于所有者事实修改() {
+    fn accounting_overflow_precedes_owner_state_changes() {
         let mut pending = Pending::new(Instant::now());
         // 无法靠实际分配逼近 usize 上限，故只向私有派生字段注入算术边界。
         pending.charged_bytes = usize::MAX;
@@ -800,8 +786,9 @@ mod tests {
         assert_eq!(pending.charged_bytes(), usize::MAX);
     }
 
+    // 跳号清理原子采用取消重订阅与失效同步销毁派生账目。
     #[test]
-    fn 跳号清理原子采用取消重订阅与失效同步销毁派生账目() {
+    fn skipped_batches_adoption_cancellation_restart_and_invalidation_clear_derived_charges() {
         let now = Instant::now();
         let mut replica = Replica::new(
             run(),
@@ -854,8 +841,9 @@ mod tests {
         assert_accounting(&replica);
     }
 
+    // 真实容器大小计入精确容量且共享载荷不跨结果扣减。
     #[test]
-    fn 真实容器大小计入精确容量且共享载荷不跨结果扣减() {
+    fn exact_capacity_includes_real_container_sizes_without_deducting_shared_payloads() {
         let now = Instant::now();
         let first = snapshot(0, true);
         let second =

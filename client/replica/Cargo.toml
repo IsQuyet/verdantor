@@ -21,5 +21,9 @@ blake3.workspace = true
 proptest.workspace = true
 uuid.workspace = true
 
+[[test]]
+name = "contracts"
+path = "tests/contracts/mod.rs"
+
 [lints]
 workspace = true

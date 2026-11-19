@@ -1,7 +1,6 @@
 //! 客户端 App 驱动中的最新需求合并、组路由、恢复和连接失效。
 
 use std::{
-    num::{NonZeroU64, NonZeroUsize},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -10,9 +9,9 @@ use std::{
 };
 
 use bevy_app::App;
-use content::{CompiledContent, ContentChunk, compile};
+use content::ContentChunk;
 use net::{
-    BatchChange, BatchId, BatchManifest, ChunkResult, ClientControl, ClientTransport, LocalClient,
+    BatchChange, BatchManifest, ChunkResult, ClientControl, ClientTransport, LocalClient,
     LocalLimits, LocalServer, PayloadSharing, QueueLimits, ReceiveError, SendError, ServerControl,
     ServerTransport, SessionId, SubscriptionId, local_connection,
 };
@@ -20,39 +19,20 @@ use replica::{
     AdoptOutcome, ClientError, ClientFault, ClientLimits, ClientSession, ConnectionStatus, GroupId,
     ReplicaError, ReplicaLimits, SyncState, install_client,
 };
-use space::{ChunkKey, RegionId, SpaceId, VoxelBox};
+use space::{RegionId, VoxelBox};
 use voxel::{ChunkData, Lookup, VoxelSample};
-use world_state::{
-    ChunkSnapshot, CommitPoint, CommitSeq, GenerationId, RunEpoch, WorldId, WorldRun,
-};
+use world_state::{ChunkSnapshot, GenerationId, WorldRun};
 
-fn count(value: usize) -> NonZeroUsize {
-    NonZeroUsize::new(value).unwrap()
-}
-fn run() -> WorldRun {
-    WorldRun {
-        world: WorldId::new(uuid::Uuid::from_u128(1)),
-        epoch: RunEpoch::FIRST,
-    }
-}
+use super::fixtures::{at, batch, content, count, key, run};
+
 fn session() -> SessionId {
     SessionId::new(uuid::Uuid::from_u128(2))
 }
-fn content() -> Arc<CompiledContent> {
-    Arc::new(compile(&[]).unwrap())
-}
-fn key(x: i64) -> ChunkKey {
-    ChunkKey::new(SpaceId(1), [x, 0, 0]).unwrap()
-}
+
 fn bounds(x: i64) -> VoxelBox {
     VoxelBox::new(key(x).origin(), RegionId::from(key(x)).max_inclusive()).unwrap()
 }
-fn at(seq: u64) -> CommitPoint {
-    CommitPoint::new(run(), CommitSeq::new(seq))
-}
-fn batch(sub: SubscriptionId, serial: u64) -> BatchId {
-    BatchId::new(sub, NonZeroU64::new(serial).unwrap())
-}
+
 fn limits() -> ClientLimits {
     ClientLimits {
         groups: count(4),
@@ -71,6 +51,7 @@ fn limits() -> ClientLimits {
         },
     }
 }
+
 fn connection(requests: usize) -> (LocalClient, LocalServer) {
     let queue = QueueLimits {
         messages: count(8),
@@ -85,6 +66,7 @@ fn connection(requests: usize) -> (LocalClient, LocalServer) {
         chunks: queue,
     })
 }
+
 fn app(limits: ClientLimits, requests: usize) -> (App, LocalServer) {
     let (client, server) = connection(requests);
     let mut app = App::new();
@@ -95,15 +77,18 @@ fn app(limits: ClientLimits, requests: usize) -> (App, LocalServer) {
     .unwrap();
     (app, server)
 }
+
 fn request(app: &mut App, group: GroupId, x: i64) -> SubscriptionId {
     app.world_mut()
         .resource_mut::<ClientSession>()
         .request(group, bounds(x), bounds(x), 0)
         .unwrap()
 }
+
 fn manifest(sub: SubscriptionId, serial: u64, change: BatchChange, x: i64) -> ServerControl {
     ServerControl::Manifest(BatchManifest::new(batch(sub, serial), change, vec![key(x)]).unwrap())
 }
+
 fn deliver(server: &mut LocalServer, sub: SubscriptionId, x: i64) {
     server
         .try_send_control(manifest(sub, 1, BatchChange::Snapshot { at: at(0) }, x))
@@ -120,6 +105,7 @@ fn deliver(server: &mut LocalServer, sub: SubscriptionId, x: i64) {
         })
         .unwrap();
 }
+
 fn establish(app: &mut App, server: &mut LocalServer, group: GroupId, x: i64) -> SubscriptionId {
     let sub = request(app, group, x);
     app.update();
@@ -138,8 +124,9 @@ fn establish(app: &mut App, server: &mut LocalServer, group: GroupId, x: i64) ->
     sub
 }
 
+// 接收系统不替代应用的完整候选采用屏障。
 #[test]
-fn 接收系统不替代应用的完整候选采用屏障() {
+fn receive_system_does_not_replace_application_adoption_barrier() {
     let (mut app, mut server) = app(limits(), 8);
     let sub = request(&mut app, GroupId(0), 0);
     app.update();
@@ -158,8 +145,9 @@ fn 接收系统不替代应用的完整候选采用屏障() {
     );
 }
 
+// 控制背压下合并千次移动且按全局分配顺序发送各组最新需求。
 #[test]
-fn 控制背压下合并千次移动且按全局分配顺序发送各组最新需求() {
+fn control_backpressure_coalesces_moves_and_sends_latest_group_requests_in_allocation_order() {
     let (mut app, mut server) = app(limits(), 1);
     let first = request(&mut app, GroupId(10), 0);
     app.update();
@@ -197,8 +185,9 @@ fn 控制背压下合并千次移动且按全局分配顺序发送各组最新�
     );
 }
 
+// 相同需求不分配新身份且局部变更不作废其他组候选。
 #[test]
-fn 相同需求不分配新身份且局部变更不作废其他组候选() {
+fn identical_requests_reuse_identity_and_local_changes_preserve_other_group_candidates() {
     let (mut app, mut server) = app(limits(), 8);
     let left = establish(&mut app, &mut server, GroupId(0), 0);
     let right = request(&mut app, GroupId(1), 1);
@@ -236,8 +225,9 @@ fn 相同需求不分配新身份且局部变更不作废其他组候选() {
     );
 }
 
+// 取消目录受组数预算约束且取消接纳后可接收新组。
 #[test]
-fn 取消目录受组数预算约束且取消接纳后可接收新组() {
+fn cancellation_directory_obeys_group_limit_and_admitted_cancellation_allows_new_groups() {
     let cfg = ClientLimits {
         groups: count(1),
         ..limits()
@@ -274,8 +264,9 @@ fn 取消目录受组数预算约束且取消接纳后可接收新组() {
     );
 }
 
+// 错误基底只为相关组重建快照且采用前保留旧视图。
 #[test]
-fn 错误基底只为相关组重建快照且采用前保留旧视图() {
+fn base_mismatch_resnapshots_only_the_affected_group_and_preserves_view_until_adoption() {
     let (mut app, mut server) = app(limits(), 8);
     let left = establish(&mut app, &mut server, GroupId(0), 0);
     let right = establish(&mut app, &mut server, GroupId(1), 1);
@@ -318,8 +309,9 @@ fn 错误基底只为相关组重建快照且采用前保留旧视图() {
     );
 }
 
+// 连续恢复失败按预算结束连接而不无限创建订阅。
 #[test]
-fn 连续恢复失败按预算结束连接而不无限创建订阅() {
+fn repeated_recovery_failures_end_connection_at_budget_without_unbounded_subscriptions() {
     let cfg = limits();
     let (mut app, mut server) = app(cfg, 8);
     let mut sub = request(&mut app, GroupId(0), 0);
@@ -357,8 +349,9 @@ fn 连续恢复失败按预算结束连接而不无限创建订阅() {
     assert_eq!(server.try_receive(), Err(ReceiveError::Disconnected));
 }
 
+// 非法来源明确结束连接并保留最后完整确认。
 #[test]
-fn 非法来源明确结束连接并保留最后完整确认() {
+fn invalid_sources_fail_connection_and_preserve_last_complete_confirmation() {
     let (mut app, mut server) = app(limits(), 8);
     let sub = establish(&mut app, &mut server, GroupId(0), 0);
     let old = Arc::clone(
@@ -408,8 +401,9 @@ fn 非法来源明确结束连接并保留最后完整确认() {
     ));
 }
 
+// 安装与范围校验不会覆盖现有连接或需求。
 #[test]
-fn 安装与范围校验不会覆盖现有连接或需求() {
+fn installation_and_bounds_validation_preserve_existing_connection_and_requests() {
     let (mut app, mut server) = app(limits(), 8);
     let first = request(&mut app, GroupId(0), 0);
     assert_eq!(
@@ -448,6 +442,7 @@ struct DisconnectOnSend {
     inner: LocalClient,
     failed: Arc<AtomicBool>,
 }
+
 impl ClientTransport for DisconnectOnSend {
     fn payload_sharing(&self) -> PayloadSharing {
         self.inner.payload_sharing()
@@ -467,8 +462,9 @@ impl ClientTransport for DisconnectOnSend {
     }
 }
 
+// 发送时发现断开也会作废全部在途候选而非只改连接标志。
 #[test]
-fn 发送时发现断开也会作废全部在途候选而非只改连接标志() {
+fn disconnect_on_send_invalidates_inflight_candidates_not_only_connection_status() {
     let (transport, mut server) = connection(8);
     let failed = Arc::new(AtomicBool::new(false));
     let mut app = App::new();

@@ -1,10 +1,4 @@
-use std::{
-    collections::BTreeMap,
-    fmt,
-    num::{NonZeroU64, NonZeroUsize},
-    sync::Arc,
-    time::Instant,
-};
+use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc, time::Instant};
 
 use bevy_ecs::prelude::Resource;
 use content::CompiledContent;
@@ -15,86 +9,10 @@ use net::{
 use space::VoxelBox;
 use world_state::WorldRun;
 
-use crate::{AdoptOutcome, PreparedBatch, Replica, ReplicaError, ReplicaLimits, SyncState};
-
-/// 客户端观察来源的本地组身份，不充当会话、世界或持久身份。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GroupId(pub u64);
-
-/// 连接收发与需求合并预算，区域装配预算逐完整组计算。
-#[derive(Debug, Clone, Copy)]
-pub struct ClientLimits {
-    /// 包括尚待取消完成的组数，控制背压不能使取消目录无界增长。
-    pub groups: NonZeroUsize,
-    /// 每次更新最多接收的控制消息数。
-    pub receive_control: NonZeroUsize,
-    /// 每次更新最多接收的区域结果数。
-    pub receive_chunks: NonZeroUsize,
-    /// 每次更新最多成功发送的控制消息数。
-    pub send_control: NonZeroUsize,
-    /// 每组连续失败后允许重新建立完整快照的次数，采用成功后归零。
-    pub resync_attempts: NonZeroUsize,
-    /// 每组各自的装配与确认预算，总组数另由 groups 约束。
-    pub replica: ReplicaLimits,
-}
-
-/// 本地需求尚未接纳，现有连接与其他组不受影响。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClientError {
-    /// 已安装连接，不能覆盖状态或重复登记系统。
-    AlreadyInstalled,
-    /// 连接已经结束，须建立新的会话。
-    ConnectionClosed,
-    /// 滞回范围没有包含同空间加载范围。
-    InvalidRetention,
-    /// 新组会超过预算，已有组的最新需求仍可合并更新。
-    GroupLimit,
-    /// 本会话的订阅序号耗尽。
-    CounterExhausted,
-    /// 局部订阅生命周期操作失败。
-    Replica(ReplicaError),
-}
-impl fmt::Display for ClientError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::AlreadyInstalled => formatter.write_str("客户端 App 已安装连接"),
-            Self::ConnectionClosed => formatter.write_str("客户端连接已经结束"),
-            Self::InvalidRetention => formatter.write_str("滞回范围必须包含同空间加载范围"),
-            Self::GroupLimit => formatter.write_str("客户端订阅组数超出预算"),
-            Self::CounterExhausted => formatter.write_str("客户端订阅序号耗尽"),
-            Self::Replica(error) => write!(formatter, "客户端订阅操作失败：{error}"),
-        }
-    }
-}
-impl std::error::Error for ClientError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Replica(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-/// 连接不能继续可靠同步的明确原因，最后完整确认状态仍可读取。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClientFault {
-    /// 单条控制消息超过传输上限。
-    MessageTooLarge,
-    /// 本会话订阅号耗尽，不能复用旧身份。
-    CounterExhausted,
-    /// 结果不满足来源或逻辑一致性合同。
-    Replica {
-        /// 失败的完整组。
-        group: GroupId,
-        /// 领域诊断。
-        error: ReplicaError,
-    },
-    /// 同一组无法在预算内恢复，结束慢连接而不是无限重试。
-    ResyncLimit {
-        /// 连续失败的组。
-        group: GroupId,
-    },
-}
+use crate::{
+    AdoptOutcome, ClientError, ClientFault, ClientLimits, GroupId, PreparedBatch, Replica,
+    ReplicaError, SyncState,
+};
 
 /// 连接生命周期状态，数据完整性仍由各组副本表达。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,12 +30,14 @@ enum Link {
     Disconnected,
     Failed(ClientFault),
 }
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Interest {
     load: VoxelBox,
     retention: VoxelBox,
     priority: u8,
 }
+
 struct Group {
     replica: Replica,
     desired: Option<Interest>,
@@ -140,6 +60,7 @@ pub struct ClientSession {
     link: Link,
     groups: BTreeMap<GroupId, Group>,
 }
+
 impl ClientSession {
     /// 接入已建立的连接，不创建权威世界、生成器或隐藏的 I/O 线程。
     #[must_use]
@@ -521,12 +442,17 @@ fn send_one(link: &mut Link, message: ClientControl) -> Result<bool, ClientFault
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::num::NonZeroUsize;
+
     use space::{SpaceId, WorldPos};
     use world_state::{RunEpoch, WorldId};
 
+    use super::*;
+    use crate::ReplicaLimits;
+
+    // 最后一个订阅号可使用且耗尽后保留原需求而不回绕。
     #[test]
-    fn 最后一个订阅号可使用且耗尽后保留原需求而不回绕() {
+    fn final_subscription_id_is_usable_and_exhaustion_preserves_interest_without_wrapping() {
         let min = NonZeroUsize::MIN;
         let queue = net::QueueLimits {
             messages: min,

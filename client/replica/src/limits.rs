@@ -1,0 +1,39 @@
+use std::{num::NonZeroUsize, time::Duration};
+
+/// 装配与确认数据各自的有界预算，旧视图的外部持有者另行负责其生命周期。
+#[derive(Debug, Clone, Copy)]
+pub struct ReplicaLimits {
+    /// 包括先到数据尚无清单的批次数。
+    pub pending_batches: NonZeroUsize,
+    /// 每批必要区域数上限，也约束清单前暂存的区域数。
+    pub chunks_per_batch: NonZeroUsize,
+    /// 所有待装配区域结果数上限。
+    pub staged_chunks: NonZeroUsize,
+    /// 装配元数据、清单与区域可达载荷之和，不跨结果扣除共享。
+    ///
+    /// 不含共享内容表、目录分配器开销、外部旧视图及外部候选引用。
+    pub staged_bytes: NonZeroUsize,
+    /// 发布视图和单个准备中候选各自允许的区域数。
+    pub confirmed_chunks: NonZeroUsize,
+    /// 发布视图和单个准备中候选各自的区域载荷计费上限。
+    pub confirmed_bytes: NonZeroUsize,
+    /// 从本批首个清单或区域到达起的等待预算，重复消息不会续期。
+    pub max_wait: Duration,
+}
+
+/// 连接收发与需求合并预算，区域装配预算逐完整组计算。
+#[derive(Debug, Clone, Copy)]
+pub struct ClientLimits {
+    /// 包括尚待取消完成的组数，控制背压不能使取消目录无界增长。
+    pub groups: NonZeroUsize,
+    /// 每次更新最多接收的控制消息数。
+    pub receive_control: NonZeroUsize,
+    /// 每次更新最多接收的区域结果数。
+    pub receive_chunks: NonZeroUsize,
+    /// 每次更新最多成功发送的控制消息数。
+    pub send_control: NonZeroUsize,
+    /// 每组连续失败后允许重新建立完整快照的次数，采用成功后归零。
+    pub resync_attempts: NonZeroUsize,
+    /// 每组各自的装配与确认预算，总组数另由 groups 约束。
+    pub replica: ReplicaLimits,
+}
