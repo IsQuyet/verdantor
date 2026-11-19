@@ -228,7 +228,7 @@ impl ClientSession {
         };
         self.facts.check(&fact, self.limits)?;
         if let Some(group) = self.groups.get_mut(&id) {
-            group.replica.discard(&keys);
+            group.replica.discard(&keys).map_err(ClientError::Replica)?;
         }
         self.facts.push(fact);
         Ok(count)

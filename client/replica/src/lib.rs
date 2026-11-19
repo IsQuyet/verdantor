@@ -5,6 +5,7 @@
 
 mod assembly;
 mod connection;
+mod directory;
 mod driver;
 mod error;
 mod facts;

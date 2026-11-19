@@ -19,6 +19,13 @@ struct Confirmed {
     maintained: HashSet<ChunkKey>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Held {
+    revision: ChunkRevisionId,
+    // 活跃项的观察点由 Confirmed 持有，此槽只在退出缓存后作为观察事实。
+    cached_observed: CommitPoint,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RepairState {
     Unrequested,
@@ -48,7 +55,7 @@ pub(crate) struct Reconciliation {
     pending: Option<Pending>,
     // 连续未满足需求的起点独立于批次，空增量和部分采用不能续期。
     missing_since: Option<Instant>,
-    held: HashMap<ChunkKey, ChunkBase>,
+    held: HashMap<ChunkKey, Held>,
 }
 
 impl Reconciliation {
@@ -135,15 +142,17 @@ impl Reconciliation {
         for (key, target) in pending.targets {
             self.held.insert(
                 key,
-                ChunkBase {
-                    observed,
+                Held {
                     revision: target.full.revision(),
+                    cached_observed: observed,
                 },
             );
         }
-        for key in &pending.maintained {
-            if let Some(base) = self.held.get_mut(key) {
-                base.observed = observed;
+        if let Some(previous) = &self.confirmed {
+            for key in pending.manifest.unmaintained() {
+                if let Some(held) = self.held.get_mut(key) {
+                    held.cached_observed = previous.at;
+                }
             }
         }
         self.discard(discarded);
@@ -163,6 +172,21 @@ impl Reconciliation {
         for key in keys {
             self.held.remove(key);
         }
+    }
+
+    fn effective_base(&self, key: ChunkKey) -> Option<ChunkBase> {
+        // 首次 Snapshot 是新的生命周期边界，不能借用其他生命周期的持有账。
+        let confirmed = self.confirmed.as_ref()?;
+        let held = self.held.get(&key)?;
+        let observed = if confirmed.maintained.contains(&key) {
+            confirmed.at
+        } else {
+            held.cached_observed
+        };
+        Some(ChunkBase {
+            observed,
+            revision: held.revision,
+        })
     }
 
     pub(crate) fn payload_bytes(&self) -> usize {
@@ -233,12 +257,7 @@ impl Reconciliation {
                 .confirmed
                 .as_ref()
                 .is_some_and(|confirmed| confirmed.maintained.contains(&key));
-            // 首次 Snapshot 是新的生命周期边界，不能借用其他生命周期的持有账。
-            let base = self
-                .confirmed
-                .as_ref()
-                .and_then(|_| self.held.get(&key))
-                .copied();
+            let base = self.effective_base(key);
             let Lookup::Known(snapshot) = residency.snapshot(key) else {
                 if maintained_before {
                     return Ok(None);
@@ -349,7 +368,7 @@ mod tests {
     use net::SessionId;
     use space::SpaceId;
     use voxel::{ChunkData, VoxelSample};
-    use world_state::{ChunkSnapshot, GenerationId, RunEpoch, WorldId, WorldRun};
+    use world_state::{ChunkSnapshot, CommitSeq, GenerationId, RunEpoch, WorldId, WorldRun};
 
     use super::*;
 
@@ -405,6 +424,172 @@ mod tests {
             targets,
             started,
         }
+    }
+
+    // 空 Delta 只替换确认切点，不改写任何 H 槽，活跃观察点仍随确认切点推进。
+    #[test]
+    fn empty_delta_acknowledgement_advances_effective_observation_without_rewriting_held() {
+        let now = Instant::now();
+        let keys = [key(0), key(1)];
+        let mut reconciliation = Reconciliation::new(now);
+        let first = pending(1, &keys, now);
+        let initial = first.manifest.id();
+        let base = first.manifest.change().target();
+        reconciliation.pending = Some(first);
+        reconciliation.acknowledge(initial, false, &[], 2).unwrap();
+        let held = reconciliation.held.clone();
+        let at = CommitPoint::new(base.run(), CommitSeq::new(1));
+        let mut next = pending(2, &[], now);
+        let batch = next.manifest.id();
+        next.manifest =
+            BatchManifest::new(batch, BatchChange::Delta { base, target: at }, Vec::new()).unwrap();
+        next.maintained = keys.into_iter().collect();
+        assert!(next.targets.is_empty());
+        reconciliation.pending = Some(next);
+        reconciliation.acknowledge(batch, false, &[], 2).unwrap();
+        assert_eq!(reconciliation.held, held);
+        for key in keys {
+            let effective = reconciliation.effective_base(key).unwrap();
+            assert_eq!(effective.observed, at);
+            assert_eq!(effective.revision, held[&key].revision);
+            assert_eq!(reconciliation.held[&key].cached_observed, base);
+        }
+    }
+
+    // 空 Delta 推进后退出时冻结退出前的确认切点，不使用陈旧缓存槽或退出批目标。
+    #[test]
+    fn cache_exit_freezes_previous_cut_and_later_empty_delta_preserves_it() {
+        let now = Instant::now();
+        let keys = [key(0), key(1)];
+        let mut reconciliation = Reconciliation::new(now);
+        let first = pending(1, &keys, now);
+        let initial = first.manifest.id();
+        let base = first.manifest.change().target();
+        reconciliation.pending = Some(first);
+        reconciliation.acknowledge(initial, false, &[], 2).unwrap();
+        let revision = reconciliation.held[&key(0)].revision;
+        let previous = CommitPoint::new(base.run(), CommitSeq::new(1));
+        let mut advance = pending(2, &[], now);
+        let batch = advance.manifest.id();
+        advance.manifest = BatchManifest::new(
+            batch,
+            BatchChange::Delta {
+                base,
+                target: previous,
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        advance.maintained = keys.into_iter().collect();
+        reconciliation.pending = Some(advance);
+        reconciliation.acknowledge(batch, false, &[], 2).unwrap();
+        assert_eq!(reconciliation.held[&key(0)].cached_observed, base);
+        let exited = CommitPoint::new(base.run(), CommitSeq::new(2));
+        let mut exit = pending(3, &[], now);
+        let batch = exit.manifest.id();
+        exit.manifest =
+            BatchManifest::range(batch, previous, exited, Vec::new(), vec![key(0)]).unwrap();
+        exit.maintained.insert(key(1));
+        reconciliation.pending = Some(exit);
+        reconciliation.acknowledge(batch, false, &[], 2).unwrap();
+        let cached = ChunkBase {
+            observed: previous,
+            revision,
+        };
+        assert_eq!(reconciliation.held[&key(0)].cached_observed, previous);
+        assert_eq!(reconciliation.effective_base(key(0)), Some(cached));
+        let held = reconciliation.held.clone();
+        let later = CommitPoint::new(base.run(), CommitSeq::new(3));
+        let mut advance = pending(4, &[], now);
+        let batch = advance.manifest.id();
+        advance.manifest = BatchManifest::new(
+            batch,
+            BatchChange::Delta {
+                base: exited,
+                target: later,
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        advance.maintained.insert(key(1));
+        reconciliation.pending = Some(advance);
+        reconciliation.acknowledge(batch, false, &[], 2).unwrap();
+        assert_eq!(reconciliation.held, held);
+        assert_eq!(reconciliation.effective_base(key(0)), Some(cached));
+        assert_eq!(
+            reconciliation.effective_base(key(1)).unwrap().observed,
+            later
+        );
+    }
+
+    // 缓存重入的 required 采用冻结 revision，新的活跃观察点由新确认切点统一决定。
+    #[test]
+    fn required_cache_reentry_uses_frozen_revision_and_new_confirmed_observation() {
+        let now = Instant::now();
+        let mut reconciliation = Reconciliation::new(now);
+        let first = pending(1, &[key(0)], now);
+        let initial = first.manifest.id();
+        let base = first.manifest.change().target();
+        reconciliation.pending = Some(first);
+        reconciliation.acknowledge(initial, false, &[], 1).unwrap();
+        let exited = CommitPoint::new(base.run(), CommitSeq::new(1));
+        let mut exit = pending(2, &[], now);
+        let batch = exit.manifest.id();
+        exit.manifest =
+            BatchManifest::range(batch, base, exited, Vec::new(), vec![key(0)]).unwrap();
+        reconciliation.pending = Some(exit);
+        reconciliation.acknowledge(batch, false, &[], 1).unwrap();
+        assert_eq!(
+            reconciliation.effective_base(key(0)).unwrap().observed,
+            base
+        );
+        let at = CommitPoint::new(base.run(), CommitSeq::new(2));
+        let mut enter = pending(3, &[key(0)], now);
+        let batch = enter.manifest.id();
+        let revision = enter.targets[&key(0)].full.revision();
+        enter.manifest = BatchManifest::range(batch, exited, at, vec![key(0)], Vec::new()).unwrap();
+        reconciliation.pending = Some(enter);
+        reconciliation.acknowledge(batch, false, &[], 1).unwrap();
+        assert_eq!(
+            reconciliation.effective_base(key(0)),
+            Some(ChunkBase {
+                observed: at,
+                revision,
+            })
+        );
+    }
+
+    // 在途时丢弃的非 required 项既不被空 ACK 恢复，也不被后续退出缓存复活。
+    #[test]
+    fn empty_delta_and_cache_exit_acknowledgements_do_not_resurrect_discarded_held() {
+        let now = Instant::now();
+        let keys = [key(0), key(1)];
+        let mut reconciliation = Reconciliation::new(now);
+        let first = pending(1, &keys, now);
+        let initial = first.manifest.id();
+        let base = first.manifest.change().target();
+        reconciliation.pending = Some(first);
+        reconciliation.acknowledge(initial, false, &[], 2).unwrap();
+        let at = CommitPoint::new(base.run(), CommitSeq::new(1));
+        let mut advance = pending(2, &[], now);
+        let batch = advance.manifest.id();
+        advance.manifest =
+            BatchManifest::new(batch, BatchChange::Delta { base, target: at }, Vec::new()).unwrap();
+        advance.maintained = keys.into_iter().collect();
+        reconciliation.pending = Some(advance);
+        reconciliation.discard(&[key(0)]);
+        reconciliation.acknowledge(batch, false, &[], 2).unwrap();
+        assert!(!reconciliation.held.contains_key(&key(0)));
+        assert!(reconciliation.effective_base(key(0)).is_none());
+        let mut exit = pending(3, &[], now);
+        let batch = exit.manifest.id();
+        exit.manifest = BatchManifest::range(batch, at, at, Vec::new(), vec![key(0)]).unwrap();
+        exit.maintained.insert(key(1));
+        reconciliation.pending = Some(exit);
+        reconciliation.acknowledge(batch, false, &[], 2).unwrap();
+        assert!(!reconciliation.held.contains_key(&key(0)));
+        assert!(reconciliation.effective_base(key(0)).is_none());
+        assert_eq!(reconciliation.held.len(), 1);
     }
 
     // 初始部分采用保留原需求期限，旧在途回执也不能把最新缺失需求视为完成。

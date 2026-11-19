@@ -822,6 +822,149 @@ fn patch_base_observation_must_fit_manifest_target_even_when_data_arrives_first(
     assert_eq!(replica.confirmed().at(), Some(at(0)));
 }
 
+// 活 M 经空增量前进后，空补丁必须使用组切点而非旧安装时刻解析。
+#[test]
+fn empty_patch_uses_derived_active_observation_after_empty_delta() {
+    let now = Instant::now();
+    let base = baseline(0);
+    let mut replica = established(now, limits(), std::slice::from_ref(&base));
+    replica
+        .receive_control(delta(subscription(), 2, 0, 4, &[]), now)
+        .unwrap();
+    let candidate = replica.prepare(now).unwrap().unwrap();
+    replica.adopt(candidate, now).unwrap();
+    let patch = ChunkUpdate::patch(&base, ChunkBase::new(&base, at(4)).unwrap()).unwrap();
+    assert_eq!(patch.masks(), [0; 3]);
+    replica
+        .receive_control(delta(subscription(), 3, 4, 5, &[key(0)]), now)
+        .unwrap();
+    replica
+        .receive_chunk(
+            ChunkResult {
+                batch: batch(subscription(), 3),
+                update: patch,
+            },
+            now,
+        )
+        .unwrap();
+    let candidate = replica.prepare(now).unwrap().unwrap();
+    assert_eq!(candidate.view().observed_at(key(0)), Some(at(5)));
+    assert_eq!(
+        snapshot(candidate.view(), key(0)).revision_id(),
+        base.revision_id()
+    );
+    replica.adopt(candidate, now).unwrap();
+    assert_eq!(replica.confirmed().observed_at(key(0)), Some(at(5)));
+}
+
+// 退出缓存冻结空增量推进后的真实 base，空补丁重入仍按该冻结切点验证。
+#[test]
+fn cached_reentry_empty_patch_uses_frozen_derived_observation() {
+    let now = Instant::now();
+    let base = baseline(0);
+    let mut replica = established(now, limits(), std::slice::from_ref(&base));
+    replica
+        .receive_control(delta(subscription(), 2, 0, 4, &[]), now)
+        .unwrap();
+    let candidate = replica.prepare(now).unwrap().unwrap();
+    replica.adopt(candidate, now).unwrap();
+    replica.set_exit_policy(replica::ExitPolicy::Cache);
+    replica
+        .receive_control(
+            ServerControl::Manifest(
+                BatchManifest::range(
+                    batch(subscription(), 3),
+                    at(4),
+                    at(5),
+                    Vec::new(),
+                    vec![key(0)],
+                )
+                .unwrap(),
+            ),
+            now,
+        )
+        .unwrap();
+    let candidate = replica.prepare(now).unwrap().unwrap();
+    assert_eq!(candidate.view().observed_at(key(0)), Some(at(4)));
+    replica.adopt(candidate, now).unwrap();
+    replica
+        .receive_control(delta(subscription(), 4, 5, 8, &[]), now)
+        .unwrap();
+    let candidate = replica.prepare(now).unwrap().unwrap();
+    replica.adopt(candidate, now).unwrap();
+    let cached = Arc::clone(replica.confirmed());
+    assert_eq!(cached.observed_at(key(0)), Some(at(4)));
+    assert!(cached.is_empty());
+    assert_eq!(cached.held_len(), 1);
+    let patch = ChunkUpdate::patch(&base, ChunkBase::new(&base, at(4)).unwrap()).unwrap();
+    assert_eq!(patch.masks(), [0; 3]);
+    replica
+        .receive_control(
+            ServerControl::Manifest(
+                BatchManifest::range(
+                    batch(subscription(), 5),
+                    at(8),
+                    at(9),
+                    vec![key(0)],
+                    Vec::new(),
+                )
+                .unwrap(),
+            ),
+            now,
+        )
+        .unwrap();
+    replica
+        .receive_chunk(
+            ChunkResult {
+                batch: batch(subscription(), 5),
+                update: patch,
+            },
+            now,
+        )
+        .unwrap();
+    let candidate = replica.prepare(now).unwrap().unwrap();
+    assert_eq!(candidate.view().observed_at(key(0)), Some(at(9)));
+    assert_eq!(candidate.view().len(), 1);
+    assert!(Arc::ptr_eq(replica.confirmed(), &cached));
+    replica.adopt(candidate, now).unwrap();
+    assert_eq!(replica.confirmed().observed_at(key(0)), Some(at(9)));
+    assert_eq!(cached.observed_at(key(0)), Some(at(4)));
+    assert!(!cached.maintains(key(0)));
+}
+
+// 活 M 的历史不可追改边界随空增量前进，不能沿旧安装时刻放宽。
+#[test]
+fn full_replacement_validates_history_against_derived_active_observation() {
+    let now = Instant::now();
+    let base = baseline(0);
+    let target = changed(&base, 2, 200);
+    let mut replica = established(now, limits(), &[base]);
+    replica
+        .receive_control(delta(subscription(), 2, 0, 4, &[]), now)
+        .unwrap();
+    let candidate = replica.prepare(now).unwrap().unwrap();
+    replica.adopt(candidate, now).unwrap();
+    let previous = Arc::clone(replica.confirmed());
+    replica
+        .receive_control(delta(subscription(), 3, 4, 5, &[key(0)]), now)
+        .unwrap();
+    replica
+        .receive_chunk(
+            ChunkResult {
+                batch: batch(subscription(), 3),
+                update: ChunkUpdate::full(target),
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        replica.prepare(now).unwrap_err(),
+        ReplicaError::ConflictingResult { key: key(0) }
+    );
+    assert!(Arc::ptr_eq(replica.confirmed(), &previous));
+    assert_eq!(replica.confirmed().observed_at(key(0)), Some(at(4)));
+}
+
 // 缺基底等待中的修复目标不能被另一个全量目标替换。
 #[test]
 fn missing_base_repair_rejects_full_for_a_different_frozen_target() {

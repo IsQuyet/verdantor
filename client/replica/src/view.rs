@@ -1,28 +1,18 @@
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::sync::Arc;
 
 use net::{BatchId, SubscriptionId};
 use space::ChunkKey;
 use voxel::Lookup;
-use world_state::{ChunkRevisionId, ChunkSnapshot, CommitPoint};
+use world_state::{ChunkSnapshot, CommitPoint};
+
+use crate::directory::ConfirmedDirectory;
 
 /// 一次采用屏障发布的完整不可变确认视图，旧视图可供在途任务继续读取。
 #[derive(Debug)]
 pub struct ConfirmedView {
     pub(crate) subscription: SubscriptionId,
     pub(crate) at: Option<CommitPoint>,
-    pub(crate) chunks: HashMap<ChunkKey, HeldChunk>,
-    pub(crate) maintained: HashSet<ChunkKey>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct HeldChunk {
-    pub(crate) snapshot: ChunkSnapshot,
-    pub(crate) observed: CommitPoint,
-    // 安装时已验证的版本凭据，不以失配载荷重新计算的值覆盖。
-    pub(crate) revision: ChunkRevisionId,
+    pub(crate) directory: ConfirmedDirectory,
 }
 
 impl ConfirmedView {
@@ -41,7 +31,7 @@ impl ConfirmedView {
     /// 取得确认区域，未建立基底或不在本组中均不是空气。
     #[must_use]
     pub fn snapshot(&self, key: ChunkKey) -> Lookup<&ChunkSnapshot> {
-        if !self.maintained.contains(&key) {
+        if !self.directory.maintains(key) {
             return Lookup::NotResident;
         }
         self.held_snapshot(key)
@@ -50,10 +40,7 @@ impl ConfirmedView {
     /// 当前组的确认区域数。
     #[must_use]
     pub fn len(&self) -> usize {
-        self.chunks
-            .keys()
-            .filter(|key| self.maintained.contains(key))
-            .count()
+        self.directory.len()
     }
 
     /// 当前组是否没有确认区域，空组仍可有有效观察切点。
@@ -64,36 +51,33 @@ impl ConfirmedView {
 
     /// 遍历本组所有确认事实，不保证目录遍历顺序。
     pub fn chunks(&self) -> impl Iterator<Item = &ChunkSnapshot> {
-        self.chunks
-            .iter()
-            .filter(|(key, _)| self.maintained.contains(key))
-            .map(|(_, held)| &held.snapshot)
+        self.directory.visible()
     }
 
     /// 实际持有的区域，包含不再维护的缓存，不代表当前维护切点的数据。
     #[must_use]
     pub fn held_snapshot(&self, key: ChunkKey) -> Lookup<&ChunkSnapshot> {
-        self.chunks
-            .get(&key)
+        self.directory
+            .held(key)
             .map_or(Lookup::NotResident, |held| Lookup::Known(&held.snapshot))
     }
 
     /// 此区域最后被完整确认覆盖的观察切点，缓存不随维护组切点自动前进。
     #[must_use]
     pub fn observed_at(&self, key: ChunkKey) -> Option<CommitPoint> {
-        self.chunks.get(&key).map(|held| held.observed)
+        self.directory.observed_at(key, self.at)
     }
 
     /// 包含缓存的实际持有区域数，丢弃不改变维护合同。
     #[must_use]
     pub fn held_len(&self) -> usize {
-        self.chunks.len()
+        self.directory.held_len()
     }
 
     /// 服务端批准且已采用的维护合同，区域仍可能因主动丢弃而暂缺载荷。
     #[must_use]
     pub fn maintains(&self, key: ChunkKey) -> bool {
-        self.maintained.contains(&key)
+        self.directory.maintains(key)
     }
 }
 

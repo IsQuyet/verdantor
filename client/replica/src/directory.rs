@@ -1,0 +1,546 @@
+use imbl::{HashMap, HashSet};
+use space::ChunkKey;
+use world_state::{ChunkRevisionId, ChunkSnapshot, CommitPoint};
+
+use crate::{ExitPolicy, ReplicaError, ReplicaLimits};
+
+/// 同时持有 H、M 及其派生账目，所有修改只经过领域操作。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ConfirmedDirectory {
+    chunks: HashMap<ChunkKey, HeldChunk>,
+    maintained: HashSet<ChunkKey>,
+    held_bytes: usize,
+    visible_count: usize,
+}
+
+#[derive(Debug)]
+#[cfg_attr(not(test), derive(Clone))]
+pub(crate) struct HeldChunk {
+    pub(crate) snapshot: ChunkSnapshot,
+    // 安装时已验证的版本凭据，不以失配载荷重新计算的值覆盖。
+    pub(crate) revision: ChunkRevisionId,
+    // 仅缓存状态读取，活 M 的观察切点由 ConfirmedView.at 唯一表达。
+    frozen_observed: CommitPoint,
+    #[cfg(test)]
+    clone_count: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+impl ConfirmedDirectory {
+    pub(crate) fn held(&self, key: ChunkKey) -> Option<&HeldChunk> {
+        self.chunks.get(&key)
+    }
+
+    pub(crate) fn maintains(&self, key: ChunkKey) -> bool {
+        self.maintained.contains(&key)
+    }
+
+    pub(crate) fn observed_at(
+        &self,
+        key: ChunkKey,
+        at: Option<CommitPoint>,
+    ) -> Option<CommitPoint> {
+        let held = self.held(key)?;
+        if self.maintains(key) {
+            at
+        } else {
+            Some(held.frozen_observed)
+        }
+    }
+
+    pub(crate) fn visible(&self) -> impl Iterator<Item = &ChunkSnapshot> {
+        self.chunks
+            .iter()
+            .filter(|(key, _)| self.maintained.contains(*key))
+            .map(|(_, held)| &held.snapshot)
+    }
+
+    pub(crate) const fn len(&self) -> usize {
+        self.visible_count
+    }
+
+    pub(crate) fn held_len(&self) -> usize {
+        self.chunks.len()
+    }
+
+    pub(crate) fn check_capacity(&self, limits: ReplicaLimits) -> Result<(), ReplicaError> {
+        if self.chunks.len() > limits.confirmed_chunks.get()
+            || self.maintained.len() > limits.confirmed_chunks.get()
+            || self.held_bytes > limits.confirmed_bytes.get()
+        {
+            return Err(ReplicaError::Capacity);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn install(
+        &mut self,
+        snapshot: ChunkSnapshot,
+        revision: ChunkRevisionId,
+        at: CommitPoint,
+    ) -> Result<(), ReplicaError> {
+        let key = snapshot.key();
+        let previous = self.held(key);
+        let previous_bytes = previous.map_or(Some(0), |held| held_charge(&held.snapshot));
+        let held_bytes = previous_bytes
+            .and_then(|bytes| self.held_bytes.checked_sub(bytes))
+            .and_then(|bytes| bytes.checked_add(held_charge(&snapshot)?))
+            .ok_or(ReplicaError::Capacity)?;
+        let maintained = self.maintains(key);
+        let visible_count = self
+            .visible_count
+            .checked_add(usize::from(previous.is_none() || !maintained))
+            .ok_or(ReplicaError::Capacity)?;
+        self.chunks.insert(
+            key,
+            HeldChunk {
+                snapshot,
+                revision,
+                frozen_observed: at,
+                #[cfg(test)]
+                clone_count: None,
+            },
+        );
+        if !maintained {
+            self.maintained.insert(key);
+        }
+        self.held_bytes = held_bytes;
+        self.visible_count = visible_count;
+        Ok(())
+    }
+
+    /// 退出只冻结对应缓存，其他活 M 条目不随组切点逐项改写。
+    pub(crate) fn exit(
+        &mut self,
+        key: ChunkKey,
+        base: CommitPoint,
+        policy: ExitPolicy,
+    ) -> Result<bool, ReplicaError> {
+        if !self.maintains(key) {
+            return Err(ReplicaError::BaseMismatch);
+        }
+        let present = self.held(key).is_some();
+        let visible_count = self
+            .visible_count
+            .checked_sub(usize::from(present))
+            .ok_or(ReplicaError::Capacity)?;
+        let discarded = if policy == ExitPolicy::Discard {
+            self.discard(key)?
+        } else {
+            if let Some(held) = self.chunks.get_mut(&key) {
+                held.frozen_observed = base;
+            }
+            false
+        };
+        self.maintained.remove(&key);
+        self.visible_count = visible_count;
+        Ok(discarded)
+    }
+
+    /// 实际丢弃只删除 H，不改变 M 与当前组切点。
+    pub(crate) fn discard(&mut self, key: ChunkKey) -> Result<bool, ReplicaError> {
+        let Some(held) = self.held(key) else {
+            return Ok(false);
+        };
+        let held_bytes = held_charge(&held.snapshot)
+            .and_then(|bytes| self.held_bytes.checked_sub(bytes))
+            .ok_or(ReplicaError::Capacity)?;
+        let visible_count = self
+            .visible_count
+            .checked_sub(usize::from(self.maintains(key)))
+            .ok_or(ReplicaError::Capacity)?;
+        self.chunks.remove(&key);
+        self.held_bytes = held_bytes;
+        self.visible_count = visible_count;
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_held_root(&self, other: &Self) -> bool {
+        self.chunks.ptr_eq(&other.chunks)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_maintained_root(&self, other: &Self) -> bool {
+        self.maintained.ptr_eq(&other.maintained)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_payload(&mut self, snapshot: ChunkSnapshot) {
+        let held = self.chunks.get_mut(&snapshot.key()).unwrap();
+        self.held_bytes = self.held_bytes - held_charge(&held.snapshot).unwrap()
+            + held_charge(&snapshot).unwrap();
+        held.snapshot = snapshot;
+    }
+}
+
+fn held_charge(snapshot: &ChunkSnapshot) -> Option<usize> {
+    snapshot
+        .payload_bytes()
+        .checked_add(size_of::<ChunkRevisionId>())
+}
+
+#[cfg(test)]
+impl Clone for HeldChunk {
+    fn clone(&self) -> Self {
+        if let Some(counter) = &self.clone_count {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Self {
+            snapshot: self.snapshot.clone(),
+            revision: self.revision,
+            frozen_observed: self.frozen_observed,
+            clone_count: self.clone_count.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::{HashMap as ModelMap, HashSet as ModelSet},
+        num::NonZeroUsize,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use content::{ContentChunk, compile};
+    use proptest::prelude::*;
+    use space::SpaceId;
+    use voxel::{ChunkData, ChunkIndex, NaturalId, NaturalSample, VoxelSample};
+    use world_state::{GenerationId, RunEpoch, WorldId, WorldRun};
+
+    use super::*;
+
+    fn at(sequence: u64) -> CommitPoint {
+        CommitPoint::new(
+            WorldRun {
+                world: WorldId::new(uuid::Uuid::from_u128(1)),
+                epoch: RunEpoch::FIRST,
+            },
+            world_state::CommitSeq::new(sequence),
+        )
+    }
+
+    fn key(x: i64) -> ChunkKey {
+        ChunkKey::new(SpaceId(1), [x, 0, 0]).unwrap()
+    }
+
+    fn snapshots(count: i64) -> Vec<ChunkSnapshot> {
+        let content = Arc::new(compile(&[]).unwrap());
+        let data = ChunkData::from_fn(|index| {
+            if index == ChunkIndex::new(0).unwrap() {
+                VoxelSample {
+                    natural: NaturalSample::new(NaturalId(0), 200).unwrap(),
+                    ..VoxelSample::AIR
+                }
+            } else {
+                VoxelSample::AIR
+            }
+        });
+        let mixed = ContentChunk::new(Arc::clone(&content), data).unwrap();
+        let uniform = ContentChunk::new(content, ChunkData::uniform(VoxelSample::AIR)).unwrap();
+        (0..count)
+            .map(|x| {
+                ChunkSnapshot::baseline(
+                    at(0).run(),
+                    key(x),
+                    GenerationId::from_hash(blake3::hash(b"directory-accounting")),
+                    if x % 2 == 0 {
+                        mixed.clone()
+                    } else {
+                        uniform.clone()
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn limits(chunks: usize, bytes: usize) -> ReplicaLimits {
+        ReplicaLimits {
+            pending_batches: NonZeroUsize::MIN,
+            chunks_per_batch: NonZeroUsize::new(chunks).unwrap(),
+            staged_chunks: NonZeroUsize::new(chunks).unwrap(),
+            staged_bytes: NonZeroUsize::new(bytes).unwrap(),
+            confirmed_chunks: NonZeroUsize::new(chunks).unwrap(),
+            confirmed_bytes: NonZeroUsize::new(bytes).unwrap(),
+            max_wait: Duration::from_secs(5),
+        }
+    }
+
+    #[derive(Clone)]
+    struct ModelHeld {
+        snapshot: ChunkSnapshot,
+        revision: ChunkRevisionId,
+        observed: CommitPoint,
+    }
+
+    // oracle 独立遍历事实，不调用生产计费函数，也不复用冻结切点的派生算法。
+    fn check_model(
+        directory: &ConfirmedDirectory,
+        held: &ModelMap<ChunkKey, ModelHeld>,
+        maintained: &ModelSet<ChunkKey>,
+        cut: CommitPoint,
+    ) {
+        let bytes = held
+            .values()
+            .map(|held| held.snapshot.payload_bytes() + size_of::<ChunkRevisionId>())
+            .sum::<usize>();
+        let visible = held.keys().filter(|key| maintained.contains(key)).count();
+        assert_eq!(directory.held_bytes, bytes);
+        assert_eq!(directory.len(), visible);
+        assert_eq!(directory.held_len(), held.len());
+        assert_eq!(directory.visible().count(), visible);
+        assert_eq!(directory.maintained.len(), maintained.len());
+        for x in 0..12 {
+            let key = key(x);
+            assert_eq!(directory.maintains(key), maintained.contains(&key));
+            assert_eq!(
+                directory.observed_at(key, Some(cut)),
+                held.get(&key).map(|held| held.observed)
+            );
+            assert_eq!(
+                directory.held(key).map(|held| held.revision),
+                held.get(&key).map(|held| held.revision),
+            );
+            if let Some(expected) = held.get(&key) {
+                let actual = &directory.held(key).unwrap().snapshot;
+                assert_eq!(actual.key(), expected.snapshot.key());
+                assert_eq!(actual.generation(), expected.snapshot.generation());
+                assert_eq!(actual.changed_at(), expected.snapshot.changed_at());
+                assert_eq!(
+                    actual.column_versions(),
+                    expected.snapshot.column_versions()
+                );
+                assert_eq!(actual.brick_changes(), expected.snapshot.brick_changes());
+                assert_eq!(
+                    actual.data().content().id(),
+                    expected.snapshot.data().content().id()
+                );
+                for column in [
+                    voxel::ColumnKind::Natural,
+                    voxel::ColumnKind::Block,
+                    voxel::ColumnKind::Liquid,
+                ] {
+                    assert!(
+                        actual
+                            .data()
+                            .data()
+                            .shares_column(expected.snapshot.data().data(), column)
+                    );
+                }
+            }
+        }
+    }
+
+    fn check_sequences(operations: &[(u8, u8, bool)]) {
+        // 每个键、每种载荷只在构造时计算一次身份，序列检查不重复验证域哈希。
+        let sources = snapshots(2);
+        let snapshots = (0..12)
+            .map(|x| {
+                std::array::from_fn::<_, 2, _>(|variant| {
+                    let source = &sources[variant];
+                    let snapshot = ChunkSnapshot::baseline(
+                        at(0).run(),
+                        key(x),
+                        source.generation(),
+                        source.data().clone(),
+                    );
+                    let revision = snapshot.revision_id();
+                    (snapshot, revision)
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut directory = ConfirmedDirectory::default();
+        let mut held = ModelMap::new();
+        let mut maintained = ModelSet::new();
+        let mut sequence = 0;
+        for &(operation, x, mixed) in operations {
+            let previous = directory.clone();
+            let previous_held = held.clone();
+            let previous_maintained = maintained.clone();
+            let previous_cut = at(sequence);
+            let key = key(i64::from(x));
+            match operation {
+                0 => {
+                    let (snapshot, revision) = &snapshots[usize::from(x)][usize::from(mixed)];
+                    directory
+                        .install(snapshot.clone(), *revision, at(sequence))
+                        .unwrap();
+                    held.insert(
+                        key,
+                        ModelHeld {
+                            snapshot: snapshot.clone(),
+                            revision: *revision,
+                            observed: at(sequence),
+                        },
+                    );
+                    maintained.insert(key);
+                }
+                1 | 2 => {
+                    let policy = if operation == 1 {
+                        ExitPolicy::Cache
+                    } else {
+                        ExitPolicy::Discard
+                    };
+                    let result = directory.exit(key, at(sequence), policy);
+                    if maintained.remove(&key) {
+                        let discarded = operation == 2 && held.remove(&key).is_some();
+                        assert_eq!(result, Ok(discarded));
+                    } else {
+                        assert_eq!(result, Err(ReplicaError::BaseMismatch));
+                        assert!(directory.shares_held_root(&previous));
+                        assert!(directory.shares_maintained_root(&previous));
+                    }
+                }
+                3 => {
+                    let expected = held.remove(&key).is_some();
+                    assert_eq!(directory.discard(key), Ok(expected));
+                    assert!(directory.shares_maintained_root(&previous));
+                }
+                _ => {
+                    sequence += 1;
+                    for (key, held) in &mut held {
+                        if maintained.contains(key) {
+                            held.observed = at(sequence);
+                        }
+                    }
+                    assert!(directory.shares_held_root(&previous));
+                    assert!(directory.shares_maintained_root(&previous));
+                }
+            }
+            check_model(&directory, &held, &maintained, at(sequence));
+            check_model(
+                &previous,
+                &previous_held,
+                &previous_maintained,
+                previous_cut,
+            );
+        }
+    }
+
+    proptest! {
+        // 安装、替换、缓存退出、实际丢弃和组切点前进始终符合独立全重算模型。
+        #[test]
+        fn directory_sequences_match_full_recomputation(
+            operations in prop::collection::vec((0_u8..5, 0_u8..12, any::<bool>()), 1..160),
+        ) {
+            check_sequences(&operations);
+        }
+    }
+
+    // 大目录克隆不克隆 HeldChunk，小写入仅触发共享路径上的值克隆。
+    #[test]
+    fn large_shared_directory_clones_only_changed_paths() {
+        let snapshots = snapshots(4096);
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut directory = ConfirmedDirectory::default();
+        for snapshot in &snapshots {
+            directory
+                .install(snapshot.clone(), snapshot.revision_id(), at(0))
+                .unwrap();
+            directory
+                .chunks
+                .get_mut(&snapshot.key())
+                .unwrap()
+                .clone_count = Some(Arc::clone(&counter));
+        }
+        counter.store(0, Ordering::Relaxed);
+        let mut updated = directory.clone();
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        assert!(updated.shares_held_root(&directory));
+        assert!(updated.shares_maintained_root(&directory));
+        updated
+            .install(snapshots[0].clone(), snapshots[0].revision_id(), at(1))
+            .unwrap();
+        let cloned = counter.load(Ordering::Relaxed);
+        assert!(
+            cloned > 0 && cloned < snapshots.len() / 8,
+            "克隆值数 {cloned}"
+        );
+        assert!(!updated.shares_held_root(&directory));
+        assert!(updated.shares_maintained_root(&directory));
+        assert_eq!(directory.observed_at(key(0), Some(at(0))), Some(at(0)));
+        counter.store(0, Ordering::Relaxed);
+        let mut discarded = directory.clone();
+        assert_eq!(discarded.discard(key(1)), Ok(true));
+        let cloned = counter.load(Ordering::Relaxed);
+        assert!(
+            cloned > 0 && cloned < snapshots.len() / 8,
+            "克隆值数 {cloned}"
+        );
+        assert!(!discarded.shares_held_root(&directory));
+        assert!(discarded.shares_maintained_root(&directory));
+        assert_eq!(discarded.held_len(), snapshots.len() - 1);
+        assert_eq!(discarded.len(), snapshots.len() - 1);
+        assert!(discarded.maintains(key(1)));
+        assert!(directory.held(key(1)).is_some());
+        assert_eq!(discarded.discard(key(1)), Ok(false));
+        assert_eq!(discarded.len(), snapshots.len() - 1);
+    }
+
+    // 替换费用按减旧加新增量更新，checked 失败前目录事实与共享根均不变。
+    #[test]
+    fn checked_accounting_failure_preserves_directory_and_roots() {
+        let snapshots = snapshots(2);
+        let mut directory = ConfirmedDirectory::default();
+        directory
+            .install(snapshots[0].clone(), snapshots[0].revision_id(), at(0))
+            .unwrap();
+        directory.held_bytes = usize::MAX;
+        let previous = directory.clone();
+        assert_eq!(
+            directory.install(snapshots[1].clone(), snapshots[1].revision_id(), at(1)),
+            Err(ReplicaError::Capacity),
+        );
+        assert_eq!(directory.held_bytes, usize::MAX);
+        assert_eq!(directory.len(), 1);
+        assert!(directory.shares_held_root(&previous));
+        assert!(directory.shares_maintained_root(&previous));
+        directory.held_bytes = 0;
+        let previous = directory.clone();
+        assert_eq!(directory.discard(key(0)), Err(ReplicaError::Capacity));
+        assert_eq!(
+            directory.exit(key(0), at(1), ExitPolicy::Discard),
+            Err(ReplicaError::Capacity)
+        );
+        assert!(directory.shares_held_root(&previous));
+        assert!(directory.shares_maintained_root(&previous));
+        assert_eq!(directory.len(), 1);
+    }
+
+    // 缓存消耗 H 的字节预算，丢弃载荷后仍保留 M 的数量预算。
+    #[test]
+    fn capacity_bounds_held_payloads_and_maintained_membership_independently() {
+        let snapshots = snapshots(2);
+        let mut directory = ConfirmedDirectory::default();
+        for snapshot in &snapshots {
+            directory
+                .install(snapshot.clone(), snapshot.revision_id(), at(0))
+                .unwrap();
+        }
+        let bytes = snapshots
+            .iter()
+            .map(|snapshot| snapshot.payload_bytes() + size_of::<ChunkRevisionId>())
+            .sum::<usize>();
+        assert_eq!(directory.check_capacity(limits(2, bytes)), Ok(()));
+        directory.exit(key(0), at(3), ExitPolicy::Cache).unwrap();
+        assert_eq!(
+            directory.check_capacity(limits(2, bytes - 1)),
+            Err(ReplicaError::Capacity)
+        );
+        directory.discard(key(1)).unwrap();
+        assert_eq!(directory.len(), 0);
+        assert_eq!(directory.held_len(), 1);
+        assert_eq!(directory.observed_at(key(0), Some(at(9))), Some(at(3)));
+        directory
+            .install(snapshots[0].clone(), snapshots[0].revision_id(), at(9))
+            .unwrap();
+        assert_eq!(
+            directory.check_capacity(limits(1, bytes)),
+            Err(ReplicaError::Capacity)
+        );
+    }
+}

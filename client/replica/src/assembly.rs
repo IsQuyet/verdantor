@@ -1,6 +1,6 @@
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Weak},
     time::Instant,
 };
@@ -17,7 +17,9 @@ use world_state::{
     WorldRun,
 };
 
-use crate::{ConfirmedView, PreparedBatch, ReplicaError, ReplicaLimits, view::HeldChunk};
+use crate::{
+    ConfirmedView, PreparedBatch, ReplicaError, ReplicaLimits, directory::ConfirmedDirectory,
+};
 
 /// 范围退出后的本地载荷策略，不改变服务端维护合同。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -151,16 +153,21 @@ impl PendingChunk {
         if Weak::ptr_eq(&self.checked_against, &Arc::downgrade(confirmed)) {
             return Ok(0);
         }
+        let key = self.target().key();
         let intact = confirmed
-            .chunks
-            .get(&self.target().key())
-            .filter(|held| held.snapshot.revision_id() == held.revision);
+            .directory
+            .held(key)
+            .filter(|held| held.snapshot.revision_id() == held.revision)
+            .zip(confirmed.observed_at(key));
         let mut added = 0;
         if let PendingPayload::Patch { update, ready } = &mut self.payload
             && ready.is_none()
             && self.repair == RepairStatus::None
         {
-            match resolve_update(update, intact.map(|held| (&held.snapshot, held.observed)))? {
+            match resolve_update(
+                update,
+                intact.map(|(held, observed)| (&held.snapshot, observed)),
+            )? {
                 UpdateResolution::Ready(snapshot) => {
                     added = snapshot_heap_bytes(&snapshot);
                     *ready = Some(snapshot);
@@ -168,9 +175,9 @@ impl PendingChunk {
                 UpdateResolution::MissingBase => self.repair = RepairStatus::Queued,
             }
         }
-        if let (Some(previous), Some(snapshot)) = (intact, self.ready()) {
+        if let (Some((previous, observed)), Some(snapshot)) = (intact, self.ready()) {
             // 只有旧安装凭据失效才失去继承证明，发送过修复请求本身不放宽历史。
-            validate_replacement(&previous.snapshot, snapshot, previous.observed)?;
+            validate_replacement(&previous.snapshot, snapshot, observed)?;
         }
         self.checked_against = Arc::downgrade(confirmed);
         Ok(added)
@@ -328,8 +335,7 @@ impl Replica {
             confirmed: Arc::new(ConfirmedView {
                 subscription,
                 at: None,
-                chunks: HashMap::new(),
-                maintained: HashSet::new(),
+                directory: ConfirmedDirectory::default(),
             }),
             prepared: Weak::new(),
             exit_policy: ExitPolicy::default(),
@@ -365,18 +371,18 @@ impl Replica {
         self.exit_policy = policy;
     }
 
-    pub(crate) fn discard(&mut self, keys: &[ChunkKey]) {
-        let mut chunks = self.confirmed.chunks.clone();
-        for key in keys {
-            chunks.remove(key);
+    pub(crate) fn discard(&mut self, keys: &[ChunkKey]) -> Result<(), ReplicaError> {
+        let mut directory = self.confirmed.directory.clone();
+        for &key in keys {
+            directory.discard(key)?;
         }
         self.confirmed = Arc::new(ConfirmedView {
             subscription: self.confirmed.subscription,
             at: self.confirmed.at,
-            chunks,
-            maintained: self.confirmed.maintained.clone(),
+            directory,
         });
         self.prepared = Weak::new();
+        Ok(())
     }
 
     /// 同一连接内重新订阅，整体作废旧装配，保留旧确认视图直到新组准备完成。
@@ -650,68 +656,37 @@ impl Replica {
         if !resolved || pending.chunks.len() != manifest.required().len() {
             return Ok(None);
         }
-        let mut chunks = match manifest.change() {
-            BatchChange::Snapshot { .. } => HashMap::new(),
-            BatchChange::Delta { base, .. } | BatchChange::Range { base, .. } => {
-                if self.confirmed.at != Some(base) {
-                    return Err(ReplicaError::BaseMismatch);
-                }
-                self.confirmed.chunks.clone()
+        let mut directory = match manifest.change() {
+            BatchChange::Snapshot { .. } => ConfirmedDirectory::default(),
+            BatchChange::Delta { .. } | BatchChange::Range { .. } => {
+                self.confirmed.directory.clone()
             }
-        };
-        let mut maintained = match manifest.change() {
-            BatchChange::Snapshot { .. } => HashSet::new(),
-            _ => self.confirmed.maintained.clone(),
         };
         let mut discarded = Vec::new();
-        for key in manifest.unmaintained() {
-            if !maintained.remove(key) {
-                return Err(ReplicaError::BaseMismatch);
-            }
-            if self.exit_policy == ExitPolicy::Discard && chunks.remove(key).is_some() {
-                discarded.push(*key);
+        for &key in manifest.unmaintained() {
+            let base = self.confirmed.at.ok_or(ReplicaError::BaseMismatch)?;
+            if directory.exit(key, base, self.exit_policy)? {
+                discarded.push(key);
             }
         }
-        for (&key, chunk) in &pending.chunks {
+        for chunk in pending.chunks.values() {
             let Some(snapshot) = chunk.ready() else {
                 return Ok(None);
             };
-            maintained.insert(key);
-            chunks.insert(
-                key,
-                HeldChunk {
-                    snapshot: snapshot.clone(),
-                    observed: manifest.change().target(),
-                    revision: chunk.target().revision(),
-                },
-            );
+            directory.install(
+                snapshot.clone(),
+                chunk.target().revision(),
+                manifest.change().target(),
+            )?;
         }
-        for key in &maintained {
-            if let Some(held) = chunks.get_mut(key) {
-                held.observed = manifest.change().target();
-            }
-        }
-        let bytes = chunks
-            .values()
-            .try_fold(0_usize, |used, snapshot| {
-                used.checked_add(snapshot.snapshot.payload_bytes())
-                    .and_then(|used| used.checked_add(size_of::<world_state::ChunkRevisionId>()))
-            })
-            .ok_or(ReplicaError::Capacity)?;
-        if chunks.len() > self.limits.confirmed_chunks.get()
-            || maintained.len() > self.limits.confirmed_chunks.get()
-            || bytes > self.limits.confirmed_bytes.get()
-        {
-            return Err(ReplicaError::Capacity);
-        }
+        directory.check_capacity(self.limits)?;
         Ok(Some(PreparedBatch {
             marker: Arc::new(()),
             base: Arc::clone(&self.confirmed),
             view: Arc::new(ConfirmedView {
                 subscription: self.subscription,
                 at: Some(manifest.change().target()),
-                chunks,
-                maintained,
+                directory,
             }),
             batch: manifest.id(),
             discarded: discarded.into_boxed_slice(),
@@ -1293,16 +1268,12 @@ mod tests {
         let base = snapshot(0, false);
         let target = changed(&base, 1, 0, 200);
         let mut replica = confirmed_replica(now, base.clone());
-        let installed = replica.confirmed.chunks[&key(0)].revision;
-        let mut chunks = replica.confirmed.chunks.clone();
+        let installed = replica.confirmed.directory.held(key(0)).unwrap().revision;
         // 仅注入载荷失配，刻意保留原安装 revision 以核对恢复模型。
-        chunks.get_mut(&key(0)).unwrap().snapshot = corrupted_unselected_brick(&base);
-        replica.confirmed = Arc::new(ConfirmedView {
-            subscription: subscription(1),
-            at: Some(at(0)),
-            chunks,
-            maintained: replica.confirmed.maintained.clone(),
-        });
+        Arc::get_mut(&mut replica.confirmed)
+            .unwrap()
+            .directory
+            .corrupt_payload(corrupted_unselected_brick(&base));
         let old = Arc::clone(&replica.confirmed);
         replica.receive_control(delta_manifest(), now).unwrap();
         replica
@@ -1320,7 +1291,10 @@ mod tests {
             .unwrap();
         assert!(replica.prepare(now).unwrap().is_none());
         assert!(Arc::ptr_eq(&replica.confirmed, &old));
-        assert_eq!(replica.confirmed.chunks[&key(0)].revision, installed);
+        assert_eq!(
+            replica.confirmed.directory.held(key(0)).unwrap().revision,
+            installed
+        );
         let repair = replica.next_repair().unwrap();
         assert_eq!(
             repair,
@@ -1343,12 +1317,18 @@ mod tests {
             .unwrap();
         let candidate = replica.prepare(now).unwrap().unwrap();
         assert_eq!(
-            candidate.view.chunks[&key(0)].revision,
+            candidate.view.directory.held(key(0)).unwrap().revision,
             target.revision_id()
         );
         replica.adopt(candidate, now).unwrap();
         assert_eq!(
-            replica.confirmed.chunks[&key(0)].snapshot.revision_id(),
+            replica
+                .confirmed
+                .directory
+                .held(key(0))
+                .unwrap()
+                .snapshot
+                .revision_id(),
             target.revision_id()
         );
         assert_accounting(&replica);
@@ -1404,11 +1384,17 @@ mod tests {
             ReplicaError::ConflictingResult { key: key(0) }
         );
         assert_eq!(
-            replica.confirmed.chunks[&key(0)].revision,
+            replica.confirmed.directory.held(key(0)).unwrap().revision,
             base.revision_id()
         );
         assert_eq!(
-            replica.confirmed.chunks[&key(0)].snapshot.revision_id(),
+            replica
+                .confirmed
+                .directory
+                .held(key(0))
+                .unwrap()
+                .snapshot
+                .revision_id(),
             base.revision_id()
         );
     }
@@ -1423,10 +1409,8 @@ mod tests {
         let mut replica = confirmed_replica(now, base);
         Arc::get_mut(&mut replica.confirmed)
             .unwrap()
-            .chunks
-            .get_mut(&key(0))
-            .unwrap()
-            .snapshot = corrupt;
+            .directory
+            .corrupt_payload(corrupt);
         replica.receive_control(delta_manifest(), now).unwrap();
         replica
             .receive_chunk(
@@ -1441,7 +1425,7 @@ mod tests {
         assert!(replica.next_repair().is_none());
         replica.adopt(candidate, now).unwrap();
         assert_eq!(
-            replica.confirmed.chunks[&key(0)].revision,
+            replica.confirmed.directory.held(key(0)).unwrap().revision,
             target.revision_id()
         );
     }
@@ -1453,7 +1437,7 @@ mod tests {
         let base = snapshot(0, false);
         let target = changed(&base, 1, 0, 200);
         let mut replica = confirmed_replica(now, base.clone());
-        replica.discard(&[key(0)]);
+        replica.discard(&[key(0)]).unwrap();
         replica.receive_control(delta_manifest(), now).unwrap();
         replica
             .receive_chunk(
@@ -1488,6 +1472,108 @@ mod tests {
         assert!(replica.next_repair().is_none());
         replica.repair_sent(&queued);
         assert_eq!(replica.stats().staged_bytes, 0);
+    }
+
+    // 空增量只替换组切点，H/M 根及旧视图均保持共享且观察值由各自切点派生。
+    #[test]
+    fn empty_delta_advances_group_cut_without_copying_directory_roots() {
+        let now = Instant::now();
+        let mut replica = confirmed_replica(now, snapshot(0, false));
+        let previous = Arc::clone(replica.confirmed());
+        replica
+            .receive_control(
+                ServerControl::Manifest(
+                    BatchManifest::new(
+                        batch(subscription(1), 2),
+                        BatchChange::Delta {
+                            base: at(0),
+                            target: at(7),
+                        },
+                        Vec::new(),
+                    )
+                    .unwrap(),
+                ),
+                now,
+            )
+            .unwrap();
+        let candidate = replica.prepare(now).unwrap().unwrap();
+        assert!(
+            candidate
+                .view
+                .directory
+                .shares_held_root(&previous.directory)
+        );
+        assert!(
+            candidate
+                .view
+                .directory
+                .shares_maintained_root(&previous.directory)
+        );
+        assert_eq!(candidate.view.observed_at(key(0)), Some(at(7)));
+        assert_eq!(candidate.view.len(), 1);
+        assert!(!candidate.view.is_empty());
+        assert_eq!(previous.observed_at(key(0)), Some(at(0)));
+        assert!(Arc::ptr_eq(replica.confirmed(), &previous));
+        replica.adopt(candidate, now).unwrap();
+        assert_eq!(replica.confirmed().at(), Some(at(7)));
+        assert!(
+            replica
+                .confirmed
+                .directory
+                .shares_held_root(&previous.directory)
+        );
+        assert!(
+            replica
+                .confirmed
+                .directory
+                .shares_maintained_root(&previous.directory)
+        );
+    }
+
+    // 小丢弃仅修改 H 路径，M、切点与旧视图保留，原候选仍被作废。
+    #[test]
+    fn discard_changes_only_held_root_and_invalidates_candidate() {
+        let now = Instant::now();
+        let mut replica = confirmed_replica(now, snapshot(0, false));
+        replica
+            .receive_control(
+                ServerControl::Manifest(
+                    BatchManifest::new(
+                        batch(subscription(1), 2),
+                        BatchChange::Delta {
+                            base: at(0),
+                            target: at(1),
+                        },
+                        Vec::new(),
+                    )
+                    .unwrap(),
+                ),
+                now,
+            )
+            .unwrap();
+        let candidate = replica.prepare(now).unwrap().unwrap();
+        let previous = Arc::clone(replica.confirmed());
+        replica.discard(&[key(0), key(0), key(99)]).unwrap();
+        assert!(
+            !replica
+                .confirmed
+                .directory
+                .shares_held_root(&previous.directory)
+        );
+        assert!(
+            replica
+                .confirmed
+                .directory
+                .shares_maintained_root(&previous.directory)
+        );
+        assert_eq!(replica.confirmed().at(), Some(at(0)));
+        assert!(replica.confirmed().maintains(key(0)));
+        assert!(replica.confirmed().is_empty());
+        assert_eq!(replica.confirmed().held_len(), 0);
+        assert_eq!(replica.confirmed().observed_at(key(0)), None);
+        assert_eq!(previous.len(), 1);
+        assert_eq!(previous.observed_at(key(0)), Some(at(0)));
+        assert_eq!(replica.adopt(candidate, now), Ok(AdoptOutcome::Stale));
     }
 
     // 真实容器大小计入精确容量且共享载荷不跨结果扣减。
