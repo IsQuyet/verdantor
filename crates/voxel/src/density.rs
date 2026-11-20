@@ -25,6 +25,14 @@ pub(crate) enum DensityPayload {
 }
 
 impl DensityPayload {
+    pub(crate) fn uniform(sample: NaturalSample) -> Self {
+        if sample.density() == NaturalSample::saturated(sample.material()).density() {
+            Self::Default
+        } else {
+            Self::Constant(sample.density())
+        }
+    }
+
     pub(crate) fn encode(samples: &[NaturalSample; BRICK_VOLUME]) -> Self {
         let mut present = [0_u64; BRICK_VOLUME / 64];
         let mut values = Vec::new();
@@ -91,6 +99,11 @@ impl DensityPayload {
             Self::Dense(_) => BRICK_VOLUME,
         }
     }
+
+    pub(crate) fn clone_heap_bytes(&self) -> usize {
+        // 所有详细密度分配均为定长 Box，Clone 保留与源相同的载荷长度。
+        self.heap_bytes()
+    }
 }
 
 #[cfg(test)]
@@ -133,6 +146,35 @@ mod tests {
             DensityPayload::encode(&constant).encoding(),
             DensityEncoding::Constant
         );
+    }
+
+    // 均匀快路径对每个合法密度都与数组编码具有相同表示及逐格结果。
+    #[test]
+    fn uniform_density_encoding_matches_array_encoding_for_all_valid_densities() {
+        for density in u8::MIN..=u8::MAX {
+            let material = NaturalId(u16::from(density < NaturalSample::SURFACE));
+            let sample = NaturalSample::new(material, density).unwrap();
+            let uniform = DensityPayload::uniform(sample);
+            let encoded = DensityPayload::encode(&[sample; BRICK_VOLUME]);
+            assert_eq!(uniform.encoding(), encoded.encoding(), "density={density}");
+            assert_eq!(
+                uniform.heap_bytes(),
+                encoded.heap_bytes(),
+                "density={density}"
+            );
+            assert_eq!(
+                uniform.clone_heap_bytes(),
+                uniform.heap_bytes(),
+                "density={density}",
+            );
+            for index in BrickIndex::all() {
+                assert_eq!(
+                    uniform.get(index, NaturalSample::saturated(material).density()),
+                    encoded.get(index, NaturalSample::saturated(material).density()),
+                    "density={density}, index={index:?}",
+                );
+            }
+        }
     }
 
     fn check_sample_round_trip(values: &[u8]) -> proptest::test_runner::TestCaseResult {

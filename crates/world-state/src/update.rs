@@ -216,6 +216,46 @@ impl ChunkUpdate {
         self.target == other.target
     }
 
+    /// 预测从快照构造完整更新的内存，不计算内容身份或构造更新。
+    ///
+    /// 快照必须是已验证的现有状态。只追加数据载荷与目标历史的堆内存，更新、
+    /// 载荷句柄及目标描述符的内联布局统一由 `ChunkUpdate` 自身计费。返回值表示
+    /// Full 最终保留的内存，不含构造期间的临时峰值；峰值预算由调用层另行安排。
+    #[must_use]
+    pub fn full_memory_usage(snapshot: &ChunkSnapshot) -> MemoryUsage {
+        MemoryUsage {
+            inline_bytes: size_of::<Self>(),
+            heap_bytes: snapshot.data().data().memory_usage().heap_bytes
+                + snapshot.brick_changes().memory_usage().heap_bytes,
+        }
+    }
+
+    /// 预测从快照提取相对基底补丁的内存，不创建 Full 或补丁载荷。
+    ///
+    /// 掩码严格来自快照中晚于观察切点的真实 Brick 历史，允许观察切点晚于目标
+    /// 最近变化。运行不匹配时拒绝，避免跨运行比较裸提交序号。返回值表示 Patch
+    /// 最终保留的内存，不含构造期间的临时峰值；峰值预算由调用层另行安排。
+    ///
+    /// # Errors
+    ///
+    /// 基底观察切点与快照不属于同一运行时返回 [`StateError::RunMismatch`]。
+    pub fn patch_memory_usage(
+        snapshot: &ChunkSnapshot,
+        base: ChunkBase,
+    ) -> Result<MemoryUsage, UpdateError> {
+        if snapshot.changed_at().run() != base.observed.run() {
+            return Err(StateError::RunMismatch.into());
+        }
+        let payload = ChunkPatch::from_chunk_memory_usage(
+            snapshot.data().data(),
+            snapshot.brick_changes().since(base.observed.seq()),
+        );
+        Ok(MemoryUsage {
+            inline_bytes: size_of::<Self>(),
+            heap_bytes: payload.heap_bytes + snapshot.brick_changes().memory_usage().heap_bytes,
+        })
+    }
+
     /// 内联对象、实际可达载荷编码与详细 Brick 历史的保守内存计费。
     ///
     /// 不含共享内容表与分配器开销，不跨更新扣除 Arc 共享。嵌套对象已经在内联
@@ -351,15 +391,29 @@ impl ChunkTarget {
         self.rebuild(cached.data().data().clone())
     }
 
+    /// 预测从快照构造此目标描述符的内存，不构造描述符或重新计算内容身份。
+    ///
+    /// 快照必须是已验证的现有状态。描述符内联布局与历史堆内存使用和
+    /// [`Self::memory_usage`] 相同的公式。返回值表示目标描述符最终保留的内存，不含
+    /// 构造期间的临时峰值；峰值预算由调用层另行安排。
+    #[must_use]
+    pub fn snapshot_memory_usage(snapshot: &ChunkSnapshot) -> MemoryUsage {
+        Self::memory_usage_for(snapshot.brick_changes())
+    }
+
     /// 描述符内联对象及详细 Brick 历史堆内存，不含载荷与共享内容表。
     ///
     /// 不跨描述符扣除 Arc 共享，不含分配器开销。作为其他内联对象的字段计费时，
     /// 只追加本对象的堆内存，避免重复计算内联大小。
     #[must_use]
     pub fn memory_usage(&self) -> MemoryUsage {
+        Self::memory_usage_for(&self.bricks)
+    }
+
+    fn memory_usage_for(bricks: &BrickChanges) -> MemoryUsage {
         MemoryUsage {
             inline_bytes: size_of::<Self>(),
-            heap_bytes: self.bricks.memory_usage().heap_bytes,
+            heap_bytes: bricks.memory_usage().heap_bytes,
         }
     }
 
@@ -377,7 +431,15 @@ impl ChunkTarget {
         }
     }
 
-    fn validate(&self) -> Result<(), UpdateError> {
+    /// 核对描述符的列版本、Brick 历史与声明版本身份。
+    ///
+    /// 接收方即使尚无缓存载荷，也可先检查冻结目标再决定是否请求 Full。
+    /// 逻辑载荷仍由更新解析或缓存重绑定验证后，才能成为可采用候选。
+    ///
+    /// # Errors
+    ///
+    /// 列版本或 Brick 历史来自目标变化之后，或元数据与声明版本身份不符时拒绝。
+    pub fn validate(&self) -> Result<(), UpdateError> {
         if self
             .columns
             .iter()

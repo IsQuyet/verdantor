@@ -36,6 +36,18 @@ enum Storage<Id> {
     },
 }
 
+impl<Id> Storage<Id> {
+    fn heap_bytes(&self, entries_allocation_len: impl FnOnce(&Vec<Id>) -> usize) -> usize {
+        match self {
+            Self::Uniform(_) => 0,
+            Self::Palette {
+                entries, indices, ..
+            } => entries_allocation_len(entries) * size_of::<Id>() + size_of_val(indices.as_ref()),
+            Self::Direct { .. } => size_of::<[Id; BRICK_VOLUME]>(),
+        }
+    }
+}
+
 /// 不可变的单列编号 Brick，三种编号类型使用同一份编码实现。
 ///
 /// 编辑保留调色板死条目，不维护引用计数。整理时才清理、降档。
@@ -256,13 +268,12 @@ impl<Id: ColumnId> PaletteBrick<Id> {
     /// 此对象拥有的堆分配字节数，不含对象本身与分配器元数据。
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
-        match &self.storage {
-            Storage::Uniform(_) => 0,
-            Storage::Palette {
-                entries, indices, ..
-            } => entries.capacity() * size_of::<Id>() + size_of_val(indices.as_ref()),
-            Storage::Direct { .. } => size_of::<[Id; BRICK_VOLUME]>(),
-        }
+        self.storage.heap_bytes(Vec::capacity)
+    }
+
+    /// 克隆后实际保留的堆分配字节数，不含对象本身与分配器元数据。
+    pub(crate) fn clone_heap_bytes(&self) -> usize {
+        self.storage.heap_bytes(Vec::len)
     }
 }
 

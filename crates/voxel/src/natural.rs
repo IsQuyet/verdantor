@@ -18,7 +18,7 @@ impl NaturalBrick {
     pub fn uniform(value: NaturalSample) -> Self {
         Self {
             ids: PaletteBrick::uniform(value.material()),
-            density: DensityPayload::encode(&[value; BRICK_VOLUME]),
+            density: DensityPayload::uniform(value),
         }
     }
 
@@ -109,6 +109,11 @@ impl NaturalBrick {
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
         self.ids.heap_bytes() + self.density.heap_bytes()
+    }
+
+    /// 克隆后实际保留的堆分配字节数，不含对象本身。
+    pub(crate) fn clone_heap_bytes(&self) -> usize {
+        self.ids.clone_heap_bytes() + self.density.clone_heap_bytes()
     }
 }
 

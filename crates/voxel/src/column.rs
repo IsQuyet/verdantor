@@ -15,6 +15,8 @@ pub(crate) trait Brick: Clone + std::fmt::Debug {
     fn uniform_value(&self) -> Option<Self::Value>;
     fn occupied(&self) -> u16;
     fn heap_bytes(&self) -> usize;
+    fn clone_heap_bytes(&self) -> usize;
+    fn uniform_heap_bytes(value: Self::Value) -> usize;
     fn value_occupied(value: Self::Value) -> bool;
 }
 
@@ -40,6 +42,12 @@ impl<Id: ColumnId> Brick for PaletteBrick<Id> {
     }
     fn heap_bytes(&self) -> usize {
         self.heap_bytes()
+    }
+    fn clone_heap_bytes(&self) -> usize {
+        self.clone_heap_bytes()
+    }
+    fn uniform_heap_bytes(_: Id) -> usize {
+        0
     }
     fn value_occupied(value: Id) -> bool {
         value != Id::NONE
@@ -68,6 +76,12 @@ impl Brick for NaturalBrick {
     }
     fn heap_bytes(&self) -> usize {
         self.heap_bytes()
+    }
+    fn clone_heap_bytes(&self) -> usize {
+        self.clone_heap_bytes()
+    }
+    fn uniform_heap_bytes(_: NaturalSample) -> usize {
+        0
     }
     fn value_occupied(value: NaturalSample) -> bool {
         value.is_inside()

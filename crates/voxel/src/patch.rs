@@ -31,6 +31,21 @@ impl ChunkPatch {
         }
     }
 
+    /// 预测提取所需的内存，不构造补丁或分配选中列表。
+    ///
+    /// 均匀槽位按 Brick 类型的均匀编码计费，混合槽位按克隆后保留的编码计费；
+    /// 每列列表按其精确元素数计费，与 [`Self::memory_usage`] 使用同一布局规则。
+    /// 返回值表示最终补丁保留的内存，不含构造期间的临时峰值；峰值预算由调用层另行安排。
+    #[must_use]
+    pub fn from_chunk_memory_usage(source: &ChunkData, masks: [u64; 3]) -> MemoryUsage {
+        MemoryUsage {
+            inline_bytes: size_of::<Self>(),
+            heap_bytes: selected_heap_bytes(masks[0], |position| source.natural_brick(position))
+                + selected_heap_bytes(masks[1], |position| source.block_brick(position))
+                + selected_heap_bytes(masks[2], |position| source.liquid_brick(position)),
+        }
+    }
+
     /// 自然、方块、液体三列的空间 Brick 掩码，不是内容占用或紧凑数组下标。
     #[must_use]
     pub const fn masks(&self) -> [u64; 3] {
@@ -108,7 +123,10 @@ impl<B: Brick> SelectedBricks<B> {
     }
 
     fn heap_bytes(&self) -> usize {
-        size_of_val(self.bricks.as_ref()) + self.bricks.iter().map(Brick::heap_bytes).sum::<usize>()
+        selected_bricks_heap_bytes::<B>(
+            self.bricks.len(),
+            self.bricks.iter().map(Brick::heap_bytes),
+        )
     }
 }
 
@@ -126,6 +144,26 @@ impl<B: Brick> PartialEq for SelectedBricks<B> {
                     },
                 )
     }
+}
+
+fn selected_heap_bytes<'a, B: Brick + 'a>(
+    mask: u64,
+    mut view: impl FnMut(BrickPosition) -> BrickView<'a, B::Value, B>,
+) -> usize {
+    selected_bricks_heap_bytes::<B>(
+        mask.count_ones() as usize,
+        selected_positions(mask).map(|position| match view(position) {
+            BrickView::Uniform(value) => B::uniform_heap_bytes(value),
+            BrickView::Mixed(brick) => brick.clone_heap_bytes(),
+        }),
+    )
+}
+
+fn selected_bricks_heap_bytes<B: Brick>(
+    len: usize,
+    brick_heap_bytes: impl Iterator<Item = usize>,
+) -> usize {
+    len * size_of::<B>() + brick_heap_bytes.sum::<usize>()
 }
 
 fn selected_positions(mask: u64) -> impl Iterator<Item = BrickPosition> {

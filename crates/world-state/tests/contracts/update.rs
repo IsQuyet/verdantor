@@ -787,3 +787,73 @@ fn patch_memory_counts_only_owned_selected_payload_and_detailed_history() {
         .unwrap();
     assert_eq!(empty.memory_usage().heap_bytes, 0);
 }
+
+// 费用预检与 Full、Patch、目标描述符的实际布局一致，且遵循快照历史观察语义。
+#[test]
+fn snapshot_memory_quotes_match_full_patch_and_target_descriptors() {
+    let original = baseline(context(), ChunkData::uniform(VoxelSample::AIR));
+    let data = ChunkData::from_fn(|index| {
+        let (position, local) = index.split();
+        match position.linear() {
+            0 => VoxelSample {
+                natural: NaturalSample::new(
+                    NaturalId(0),
+                    if local.linear() % 2 == 0 { 144 } else { 255 },
+                )
+                .unwrap(),
+                ..VoxelSample::AIR
+            },
+            31 => VoxelSample {
+                block: BlockId(1 + u16::from(local.linear() % 2 == 0)),
+                ..VoxelSample::AIR
+            },
+            63 => VoxelSample {
+                liquid: LiquidId(1 + u16::try_from(local.linear() % 3).unwrap()),
+                ..VoxelSample::AIR
+            },
+            _ => VoxelSample::AIR,
+        }
+    });
+    let sequence = CommitSeq::new(5);
+    let target = published(
+        &original,
+        data,
+        sequence.value(),
+        [ColumnVersion::from_commit(sequence); 3],
+    );
+    let full = ChunkUpdate::full(target.clone());
+    assert_eq!(ChunkUpdate::full_memory_usage(&target), full.memory_usage(),);
+    assert_eq!(
+        ChunkTarget::snapshot_memory_usage(&target),
+        full.target().memory_usage(),
+    );
+    assert_eq!(
+        ChunkUpdate::full_memory_usage(&target).inline_bytes,
+        size_of::<ChunkUpdate>(),
+    );
+
+    let earlier_base = ChunkBase::new(&original, point(2)).unwrap();
+    let patch = full.as_patch(earlier_base).unwrap();
+    assert_eq!(patch.masks(), [1, 1 << 31, 1 << 63]);
+    assert_eq!(
+        ChunkUpdate::patch_memory_usage(&target, earlier_base).unwrap(),
+        patch.memory_usage(),
+    );
+
+    let later_base = ChunkBase::new(&target, point(9)).unwrap();
+    let empty_patch = full.as_patch(later_base).unwrap();
+    assert_eq!(empty_patch.masks(), [0; 3]);
+    assert_eq!(
+        ChunkUpdate::patch_memory_usage(&target, later_base).unwrap(),
+        empty_patch.memory_usage(),
+    );
+
+    let other_run = ChunkBase {
+        observed: CommitPoint::baseline(run(2)),
+        revision: earlier_base.revision,
+    };
+    assert_eq!(
+        ChunkUpdate::patch_memory_usage(&target, other_run),
+        Err(UpdateError::State(StateError::RunMismatch)),
+    );
+}

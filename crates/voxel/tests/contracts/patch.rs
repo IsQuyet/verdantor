@@ -424,3 +424,67 @@ fn mixed_patch_memory_counts_lists_and_each_selected_encoding_exactly_once() {
         );
     }
 }
+
+// 克隆调色板释放源编码的备用容量，预测按补丁实际保留的编码计费。
+#[test]
+fn patch_memory_quote_tracks_cloned_palette_capacity() {
+    let first = BrickIndex::new(0).unwrap();
+    let second = BrickIndex::new(1).unwrap();
+    let position = BrickPosition::new(0).unwrap();
+    let mut editor = ChunkData::uniform(VoxelSample::AIR).edit();
+    editor.replace_natural_brick(
+        position,
+        NaturalBrick::uniform(NaturalSample::AIR).edited(&[
+            (first, NaturalSample::saturated(NaturalId(1))),
+            (second, NaturalSample::saturated(NaturalId(2))),
+        ]),
+    );
+    editor.replace_block_brick(
+        position,
+        PaletteBrick::uniform(BlockId(0)).edited(&[(first, BlockId(1)), (second, BlockId(2))]),
+    );
+    editor.replace_liquid_brick(
+        position,
+        PaletteBrick::uniform(LiquidId(0)).edited(&[(first, LiquidId(1)), (second, LiquidId(2))]),
+    );
+    let source = editor.finish();
+    assert_eq!(
+        ChunkPatch::from_chunk_memory_usage(&source, [1; 3]),
+        ChunkPatch::from_chunk(&source, [1; 3]).memory_usage(),
+    );
+}
+
+// 无分配预测与真实补丁在均匀、混合编码及各类空间掩码下逐项一致。
+#[test]
+fn patch_memory_quote_matches_air_uniform_and_mixed_payloads() {
+    let air = ChunkData::uniform(VoxelSample::AIR);
+    let uniform = ChunkData::uniform(VoxelSample {
+        natural: NaturalSample::new(NaturalId(0), 144).unwrap(),
+        block: BlockId(7),
+        liquid: LiquidId(9),
+    });
+    let mixed = ChunkData::from_fn(|index| {
+        let linear = index.linear();
+        VoxelSample {
+            natural: NaturalSample::new(NaturalId(0), if linear % 3 == 0 { 144 } else { 255 })
+                .unwrap(),
+            block: BlockId(u16::try_from(linear % 5).unwrap()),
+            liquid: LiquidId(u16::try_from(linear % 7).unwrap()),
+        }
+    });
+    let masks = [
+        [0; 3],
+        [1 | (1 << 63), 1 << 31, (1 << 7) | (1 << 63)],
+        [u64::MAX; 3],
+    ];
+
+    for source in [&air, &uniform, &mixed] {
+        for masks in masks {
+            assert_eq!(
+                ChunkPatch::from_chunk_memory_usage(source, masks),
+                ChunkPatch::from_chunk(source, masks).memory_usage(),
+                "masks={masks:?}",
+            );
+        }
+    }
+}
