@@ -1,11 +1,12 @@
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU64,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use imbl::HashSet as PersistentSet;
-use net::{BatchChange, BatchId, BatchManifest, SubscriptionId};
+use imbl::{HashMap as PersistentMap, HashSet as PersistentSet};
+use net::{BatchChange, BatchId, BatchManifest, HoldingBoundary, HoldingEntry, SubscriptionId};
 use space::{ChunkKey, ChunkRange};
 use voxel::Lookup;
 use world::Residency;
@@ -21,13 +22,209 @@ struct Confirmed {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldQualification {
+    Acknowledged,
+    ClaimOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Held {
     revision: ChunkRevisionId,
     // 活跃项的观察点由 Confirmed 持有，此槽只在退出缓存后作为观察事实。
     cached_observed: CommitPoint,
+    qualification: HeldQualification,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+impl Held {
+    fn entry(
+        &self,
+        key: ChunkKey,
+        maintained: &PersistentSet<ChunkKey>,
+        at: CommitPoint,
+    ) -> HoldingEntry {
+        HoldingEntry {
+            key,
+            revision: self.revision,
+            observed: if maintained.contains(&key) {
+                at
+            } else {
+                self.cached_observed
+            },
+        }
+    }
+}
+
+/// 固定同一确认边界的完整 H 和 M，只共享持久集合根，逐项投影观察事实。
+pub(crate) struct HoldingEntries {
+    held: <PersistentMap<ChunkKey, Held> as IntoIterator>::IntoIter,
+    maintained: PersistentSet<ChunkKey>,
+    at: CommitPoint,
+    retirement: Option<<PersistentSet<ChunkKey> as IntoIterator>::IntoIter>,
+}
+
+impl HoldingEntries {
+    pub(crate) fn retire_step(&mut self, work: usize) -> bool {
+        for _ in 0..work {
+            if self.held.next().is_some() {
+                continue;
+            }
+            let maintained = self
+                .retirement
+                .get_or_insert_with(|| std::mem::take(&mut self.maintained).into_iter());
+            if maintained.next().is_none() {
+                break;
+            }
+        }
+        self.held.len() == 0
+            && self.retirement.as_ref().map_or_else(
+                || self.maintained.is_empty(),
+                |maintained| maintained.len() == 0,
+            )
+    }
+}
+
+impl Iterator for HoldingEntries {
+    type Item = HoldingEntry;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.held
+            .next()
+            .map(|(key, held)| held.entry(key, &self.maintained, self.at))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.held.size_hint()
+    }
+}
+
+impl ExactSizeIterator for HoldingEntries {}
+
+/// 分预算接收 H 并构造派生工作，安装前始终保留旧权威事实。
+pub(crate) struct HoldingReplacement {
+    boundary: HoldingBoundary,
+    work_revision: Arc<()>,
+    held_limit: usize,
+    previous: Option<ChunkKey>,
+    original: PersistentMap<ChunkKey, Held>,
+    maintained: PersistentSet<ChunkKey>,
+    desired: <PersistentSet<ChunkKey> as IntoIterator>::IntoIter,
+    held: PersistentMap<ChunkKey, Held>,
+    dirty: HashSet<ChunkKey>,
+    missing: HashSet<ChunkKey>,
+    processing: bool,
+    ready: bool,
+    retirement: Option<HoldingRetirement>,
+}
+
+impl HoldingReplacement {
+    pub(crate) fn push(&mut self, entry: HoldingEntry) -> Result<(), DisconnectReason> {
+        if self.processing {
+            return Err(DisconnectReason::InvalidRequest);
+        }
+        if self.held.len() >= self.held_limit {
+            return Err(DisconnectReason::Capacity);
+        }
+        if self.previous.is_some_and(|key| {
+            (key.space().0, key.coords()) >= (entry.key.space().0, entry.key.coords())
+        }) || entry.observed.run() != self.boundary.at().run()
+            || entry.observed.seq().value() > self.boundary.at().seq().value()
+            || (self.maintained.contains(&entry.key) && entry.observed != self.boundary.at())
+        {
+            return Err(DisconnectReason::InvalidRequest);
+        }
+        let acknowledged = self.original.get(&entry.key).is_some_and(|held| {
+            held.qualification == HeldQualification::Acknowledged
+                && held.entry(entry.key, &self.maintained, self.boundary.at()) == entry
+        });
+        self.held.insert(
+            entry.key,
+            Held {
+                revision: entry.revision,
+                cached_observed: entry.observed,
+                qualification: if acknowledged {
+                    HeldQualification::Acknowledged
+                } else {
+                    HeldQualification::ClaimOnly
+                },
+            },
+        );
+        self.previous = Some(entry.key);
+        Ok(())
+    }
+
+    pub(crate) fn retire_step(&mut self, work: usize) -> bool {
+        self.processing = true;
+        if self.retirement.is_none() {
+            let held = std::mem::take(&mut self.held);
+            let dirty = std::mem::take(&mut self.dirty);
+            let missing = std::mem::take(&mut self.missing);
+            self.retirement = Some(HoldingRetirement {
+                held: held.into_iter(),
+                original: std::mem::take(&mut self.original).into_iter(),
+                maintained: std::mem::take(&mut self.maintained).into_iter(),
+                desired: std::mem::replace(&mut self.desired, PersistentSet::new().into_iter()),
+                dirty: dirty.into_iter(),
+                missing: missing.into_iter(),
+            });
+        }
+        self.retirement
+            .as_mut()
+            .is_some_and(|retirement| retirement.advance(work))
+    }
+}
+
+/// 持有被替换的旧集合，逐预算释放最后一个共享根下的节点与工作项。
+pub(crate) struct HoldingRetirement {
+    held: <PersistentMap<ChunkKey, Held> as IntoIterator>::IntoIter,
+    original: <PersistentMap<ChunkKey, Held> as IntoIterator>::IntoIter,
+    maintained: <PersistentSet<ChunkKey> as IntoIterator>::IntoIter,
+    desired: <PersistentSet<ChunkKey> as IntoIterator>::IntoIter,
+    dirty: std::collections::hash_set::IntoIter<ChunkKey>,
+    missing: std::collections::hash_set::IntoIter<ChunkKey>,
+}
+
+impl HoldingRetirement {
+    pub(crate) fn advance(&mut self, work: usize) -> bool {
+        for _ in 0..work {
+            if self.held.next().is_none()
+                && self.original.next().is_none()
+                && self.maintained.next().is_none()
+                && self.desired.next().is_none()
+                && self.dirty.next().is_none()
+                && self.missing.next().is_none()
+            {
+                break;
+            }
+        }
+        self.held.len() == 0
+            && self.original.len() == 0
+            && self.maintained.len() == 0
+            && self.desired.len() == 0
+            && self.dirty.len() == 0
+            && self.missing.len() == 0
+    }
+}
+
+/// 审计冻结、候选构造和旧集合退休的保守逻辑字节峰值。
+///
+/// H 按运行账、导出快照、原账凭据、候选或退休账四份 `(ChunkKey, Held)` 计费。
+/// 工作键按运行 M/desired/dirty/missing 四份、导出快照 M 一份，以及候选
+/// M/desired/dirty/missing 四份计费。退休结构接管旧集合，不新增逻辑条目。
+/// 共享根仍按各逻辑持有方全额计费；树节点、容器空槽及分配器管理开销排除。
+/// 外层排序表、消息及其暂存由审计所有者另行计费。
+pub(crate) fn holding_audit_bytes(entries: usize) -> Option<usize> {
+    let held_bytes = size_of::<(ChunkKey, Held)>().checked_mul(4)?;
+    let work_bytes = size_of::<ChunkKey>().checked_mul(9)?;
+    let fixed = size_of::<Reconciliation>()
+        .checked_add(size_of::<HoldingEntries>())?
+        .checked_add(size_of::<HoldingReplacement>())?
+        .checked_add(size_of::<HoldingRetirement>())?;
+    entries
+        .checked_mul(held_bytes.checked_add(work_bytes)?)?
+        .checked_add(fixed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RepairState {
     Unrequested,
     Queued,
@@ -56,14 +253,16 @@ pub(crate) struct Reconciliation {
     pending: Option<Pending>,
     // 以下键集均由成员事件维护。desired、dirty、missing、blocked 均不超过当前 load；
     // exits 不超过下一次确认将安装的 maintained。移动时立即清理退出的本地检查工作。
-    desired: HashSet<ChunkKey>,
+    desired: PersistentSet<ChunkKey>,
     dirty: HashSet<ChunkKey>,
     missing: HashSet<ChunkKey>,
     blocked: HashSet<ChunkKey>,
     exits: HashSet<ChunkKey>,
     // 连续未满足需求的起点独立于批次，空增量和部分采用不能续期。
     missing_since: Option<Instant>,
-    held: HashMap<ChunkKey, Held>,
+    held: PersistentMap<ChunkKey, Held>,
+    // 独占工作阶段的代际身份，用于拒绝冻结后发生变动的候选安装。
+    work_revision: Arc<()>,
     #[cfg(test)]
     snapshot_checks: usize,
     #[cfg(test)]
@@ -75,13 +274,14 @@ impl Reconciliation {
         Self {
             confirmed: None,
             pending: None,
-            desired: HashSet::new(),
+            desired: PersistentSet::new(),
             dirty: HashSet::new(),
             missing: HashSet::new(),
             blocked: HashSet::new(),
             exits: HashSet::new(),
             missing_since: None,
-            held: HashMap::new(),
+            held: PersistentMap::new(),
+            work_revision: Arc::new(()),
             #[cfg(test)]
             snapshot_checks: 0,
             #[cfg(test)]
@@ -95,6 +295,7 @@ impl Reconciliation {
         next: &ChunkRange,
         now: Instant,
     ) {
+        self.invalidate_holdings();
         if let Some(previous) = previous {
             for key in previous
                 .difference(Some(next))
@@ -132,7 +333,6 @@ impl Reconciliation {
         }
         // 收缩费用由实际成员删除摊销，稳定 tick 仅访问当前工作表。
         for set in [
-            &mut self.desired,
             &mut self.dirty,
             &mut self.missing,
             &mut self.blocked,
@@ -141,6 +341,12 @@ impl Reconciliation {
             compact_keys(set);
         }
         self.refresh_deadline(now);
+    }
+
+    fn invalidate_holdings(&mut self) {
+        if Arc::strong_count(&self.work_revision) > 1 {
+            self.work_revision = Arc::new(());
+        }
     }
 
     fn next_maintains(&self, key: ChunkKey) -> bool {
@@ -156,11 +362,9 @@ impl Reconciliation {
 
     fn refresh_missing(&mut self, key: ChunkKey) {
         if self.desired.contains(&key)
-            && !(self.held.contains_key(&key)
-                && self
-                    .confirmed
-                    .as_ref()
-                    .is_some_and(|confirmed| confirmed.maintained.contains(&key)))
+            && !self.confirmed.as_ref().is_some_and(|confirmed| {
+                acknowledged_member(&self.held, &confirmed.maintained, key)
+            })
         {
             self.missing.insert(key);
         } else {
@@ -185,6 +389,7 @@ impl Reconciliation {
     }
 
     pub(crate) fn changes(&mut self, keys: HashSet<ChunkKey>) {
+        self.invalidate_holdings();
         for key in keys {
             if self.desired.contains(&key) {
                 self.blocked.remove(&key);
@@ -214,7 +419,7 @@ impl Reconciliation {
     #[cfg(test)]
     pub(crate) fn key_capacities(&self) -> [usize; 5] {
         [
-            self.desired.capacity(),
+            self.desired.len(),
             self.dirty.capacity(),
             self.missing.capacity(),
             self.blocked.capacity(),
@@ -279,11 +484,11 @@ impl Reconciliation {
             .manifest
             .required()
             .iter()
-            .filter(|key| !self.held.contains_key(key))
+            .filter(|key| !self.held.contains_key(*key))
             .count();
         let removed = discarded
             .iter()
-            .filter(|key| self.held.contains_key(key))
+            .filter(|key| self.held.contains_key(*key))
             .count();
         if self
             .held
@@ -294,6 +499,7 @@ impl Reconciliation {
         {
             return Err(DisconnectReason::Capacity);
         }
+        self.invalidate_holdings();
         let pending = self
             .pending
             .take()
@@ -305,6 +511,7 @@ impl Reconciliation {
                 Held {
                     revision: target.full.revision(),
                     cached_observed: observed,
+                    qualification: HeldQualification::Acknowledged,
                 },
             );
         }
@@ -338,7 +545,156 @@ impl Reconciliation {
         self.held.len()
     }
 
+    /// 本轮冻结与派生工作的最大键集基数，供审计在建立候选前接纳工作预算。
+    pub(crate) fn holding_work_len(&self) -> usize {
+        self.held
+            .len()
+            .max(
+                self.confirmed
+                    .as_ref()
+                    .map_or(0, |confirmed| confirmed.maintained.len()),
+            )
+            .max(self.desired.len())
+            .max(self.dirty.len())
+            .max(self.missing.len())
+    }
+
+    pub(crate) fn holding_boundary(&self) -> Option<HoldingBoundary> {
+        self.confirmed
+            .as_ref()
+            .map(|confirmed| HoldingBoundary::new(confirmed.batch, confirmed.at))
+    }
+
+    /// 冻结当前完整持有账，迭代顺序由持久 `HashMap` 决定，规范排序由审计工作负责。
+    pub(crate) fn holding_entries(&self) -> Option<HoldingEntries> {
+        let confirmed = self.confirmed.as_ref()?;
+        let held = self.held.clone();
+        let maintained = confirmed.maintained.clone();
+        #[cfg(test)]
+        {
+            assert!(held.ptr_eq(&self.held));
+            assert!(maintained.ptr_eq(&confirmed.maintained));
+        }
+        Some(HoldingEntries {
+            held: held.into_iter(),
+            maintained,
+            at: confirmed.at,
+            retirement: None,
+        })
+    }
+
+    pub(crate) fn begin_holdings(
+        &self,
+        boundary: HoldingBoundary,
+        held_limit: usize,
+    ) -> Result<HoldingReplacement, DisconnectReason> {
+        let confirmed = self
+            .confirmed
+            .as_ref()
+            .filter(|confirmed| {
+                self.pending.is_none()
+                    && HoldingBoundary::new(confirmed.batch, confirmed.at) == boundary
+            })
+            .ok_or(DisconnectReason::InvalidRequest)?;
+        Ok(HoldingReplacement {
+            boundary,
+            work_revision: Arc::clone(&self.work_revision),
+            held_limit,
+            previous: None,
+            original: self.held.clone(),
+            maintained: confirmed.maintained.clone(),
+            desired: self.desired.clone().into_iter(),
+            held: PersistentMap::new(),
+            dirty: HashSet::new(),
+            missing: HashSet::new(),
+            processing: false,
+            ready: false,
+            retirement: None,
+        })
+    }
+
+    fn validate_holdings(&self, replacement: &HoldingReplacement) -> Result<(), DisconnectReason> {
+        if self.pending.is_some()
+            || replacement.retirement.is_some()
+            || self.holding_boundary() != Some(replacement.boundary)
+            || !Arc::ptr_eq(&self.work_revision, &replacement.work_revision)
+        {
+            return Err(DisconnectReason::InvalidRequest);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn advance_holdings(
+        &self,
+        replacement: &mut HoldingReplacement,
+        work: usize,
+    ) -> Result<bool, DisconnectReason> {
+        self.validate_holdings(replacement)?;
+        replacement.processing = true;
+        for _ in 0..work {
+            let Some(key) = replacement.desired.next() else {
+                break;
+            };
+            let missing = !acknowledged_member(&replacement.held, &replacement.maintained, key);
+            if missing {
+                replacement.missing.insert(key);
+            }
+            if missing || self.dirty.contains(&key) {
+                replacement.dirty.insert(key);
+            }
+        }
+        replacement.ready = replacement.desired.len() == 0;
+        Ok(replacement.ready)
+    }
+
+    /// 候选 H 和派生工作就绪后原子发布，旧集合交回调用者按预算释放。
+    pub(crate) fn install_holdings(
+        &mut self,
+        replacement: HoldingReplacement,
+        now: Instant,
+    ) -> Result<HoldingRetirement, DisconnectReason> {
+        self.validate_holdings(&replacement)?;
+        if !replacement.ready {
+            return Err(DisconnectReason::InvalidRequest);
+        }
+        self.invalidate_holdings();
+        let held = std::mem::replace(&mut self.held, replacement.held);
+        let dirty = std::mem::replace(&mut self.dirty, replacement.dirty);
+        let missing = std::mem::replace(&mut self.missing, replacement.missing);
+        self.refresh_deadline(now);
+        Ok(HoldingRetirement {
+            held: held.into_iter(),
+            original: replacement.original.into_iter(),
+            maintained: replacement.maintained.into_iter(),
+            desired: replacement.desired,
+            dirty: dirty.into_iter(),
+            missing: missing.into_iter(),
+        })
+    }
+
+    #[cfg(test)]
+    fn replace_holdings(
+        &mut self,
+        boundary: HoldingBoundary,
+        entries: &[HoldingEntry],
+        held_limit: usize,
+        now: Instant,
+    ) -> Result<(), DisconnectReason> {
+        let mut replacement = self.begin_holdings(boundary, held_limit)?;
+        if entries.len() > held_limit {
+            return Err(DisconnectReason::Capacity);
+        }
+        for &entry in entries {
+            replacement.push(entry)?;
+        }
+        self.advance_holdings(&mut replacement, usize::MAX)?;
+        let mut retirement = self.install_holdings(replacement, now)?;
+        retirement.advance(usize::MAX);
+        Ok(())
+    }
+
     pub(crate) fn discard(&mut self, keys: &[ChunkKey], now: Instant) {
+        self.invalidate_holdings();
         for &key in keys {
             self.held.remove(&key);
             if self.desired.contains(&key) {
@@ -353,15 +709,14 @@ impl Reconciliation {
     fn effective_base(&self, key: ChunkKey) -> Option<ChunkBase> {
         // 首次 Snapshot 是新的生命周期边界，不能借用其他生命周期的持有账。
         let confirmed = self.confirmed.as_ref()?;
-        let held = self.held.get(&key)?;
-        let observed = if confirmed.maintained.contains(&key) {
-            confirmed.at
-        } else {
-            held.cached_observed
-        };
+        let held = self
+            .held
+            .get(&key)
+            .filter(|held| held.qualification == HeldQualification::Acknowledged)?;
+        let entry = held.entry(key, &confirmed.maintained, confirmed.at);
         Some(ChunkBase {
-            observed,
-            revision: held.revision,
+            observed: entry.observed,
+            revision: entry.revision,
         })
     }
 
@@ -421,6 +776,7 @@ impl Reconciliation {
         if self.pending.is_some() || !self.blocked.is_empty() {
             return Ok(None);
         }
+        self.invalidate_holdings();
         let target = residency.published_at();
         let mut maintained = self
             .confirmed
@@ -566,6 +922,17 @@ impl Reconciliation {
     }
 }
 
+fn acknowledged_member(
+    held: &PersistentMap<ChunkKey, Held>,
+    maintained: &PersistentSet<ChunkKey>,
+    key: ChunkKey,
+) -> bool {
+    maintained.contains(&key)
+        && held
+            .get(&key)
+            .is_some_and(|held| held.qualification == HeldQualification::Acknowledged)
+}
+
 fn compact_keys(keys: &mut HashSet<ChunkKey>) {
     if keys.capacity() > keys.len().saturating_mul(4) {
         keys.shrink_to_fit();
@@ -574,13 +941,17 @@ fn compact_keys(keys: &mut HashSet<ChunkKey>) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{num::NonZeroUsize, sync::Arc};
 
-    use content::{ContentChunk, compile};
+    use content::{CompiledContent, ContentChunk, ContentRuleError, compile};
     use net::SessionId;
-    use space::SpaceId;
-    use voxel::{ChunkData, VoxelSample};
-    use world_state::{ChunkSnapshot, CommitSeq, GenerationId, RunEpoch, WorldId, WorldRun};
+    use space::{RegionId, SpaceId, VoxelBox, WorldPos};
+    use voxel::{ChunkData, ChunkIndex, VoxelSample};
+    use world::{InstallOutcome, InterestId, ResidencyLimits};
+    use world_state::{
+        ChunkSnapshot, ChunkUpdateKind, CommitSeq, GenerationId, RunEpoch, WorldId, WorldRun,
+    };
+    use worldgen::DensityBounds;
 
     use super::*;
 
@@ -655,6 +1026,159 @@ mod tests {
                 .sum(),
             targets,
             started,
+        }
+    }
+
+    fn confirmed(last: i64, now: Instant) -> Reconciliation {
+        let mut reconciliation = demanded(last, now);
+        let first = pending(1, &range(last).keys().collect::<Vec<_>>(), now);
+        let batch = first.manifest.id();
+        reconciliation.dirty.clear();
+        reconciliation.exits.clear();
+        reconciliation.pending = Some(first);
+        reconciliation
+            .acknowledge(batch, false, &[], usize::MAX, now)
+            .unwrap();
+        reconciliation
+    }
+
+    fn entries(reconciliation: &Reconciliation) -> Vec<HoldingEntry> {
+        let mut entries: Vec<_> = reconciliation.holding_entries().unwrap().collect();
+        entries.sort_unstable_by_key(|entry| (entry.key.space().0, entry.key.coords()));
+        entries
+    }
+
+    struct UniformGenerator {
+        chunk: ContentChunk,
+    }
+
+    impl Generator for UniformGenerator {
+        type Scratch = ();
+
+        fn content(&self) -> &Arc<CompiledContent> {
+            self.chunk.content()
+        }
+
+        fn input_id(&self, _space: SpaceId) -> GenerationId {
+            GenerationId::from_hash(blake3::hash(b"reconciliation-test"))
+        }
+
+        fn point(&self, _pos: WorldPos) -> VoxelSample {
+            VoxelSample::AIR
+        }
+
+        fn bounds(&self, _region: RegionId) -> DensityBounds {
+            DensityBounds { min: 255, max: 255 }
+        }
+
+        fn chunk(
+            &self,
+            _key: ChunkKey,
+            _scratch: &mut (),
+        ) -> Result<ContentChunk, (ChunkIndex, ContentRuleError)> {
+            Ok(self.chunk.clone())
+        }
+    }
+
+    fn residency(last: i64) -> Residency<UniformGenerator> {
+        let run = pending(1, &[], Instant::now())
+            .manifest
+            .change()
+            .target()
+            .run();
+        let count = |n| NonZeroUsize::new(n).unwrap();
+        let mut residency = Residency::new(
+            run,
+            Arc::new(UniformGenerator {
+                chunk: ContentChunk::new(
+                    Arc::new(compile(&[]).unwrap()),
+                    ChunkData::uniform(VoxelSample::AIR),
+                )
+                .unwrap(),
+            }),
+            ResidencyLimits {
+                max_interest_work: count(32),
+                max_in_flight: count(32),
+                max_resident_chunks: count(32),
+                max_resident_bytes: count(1_000_000),
+            },
+        );
+        let bounds =
+            VoxelBox::new(key(0).origin(), RegionId::from(key(last)).max_inclusive()).unwrap();
+        residency
+            .set_interest(InterestId(1), bounds, bounds, 0)
+            .unwrap();
+        for job in residency.load_requests(32).unwrap() {
+            assert_eq!(
+                residency.complete(job.run(&mut ())).unwrap(),
+                InstallOutcome::Installed
+            );
+        }
+        residency
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct PendingTargetState {
+        key: ChunkKey,
+        revision: ChunkRevisionId,
+        base: Option<ChunkBase>,
+        repair: RepairState,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ReconciliationState {
+        boundary: Option<HoldingBoundary>,
+        held: PersistentMap<ChunkKey, Held>,
+        maintained: Option<PersistentSet<ChunkKey>>,
+        pending: Option<(BatchManifest, PersistentSet<ChunkKey>, usize, Instant)>,
+        targets: Vec<PendingTargetState>,
+        work: [HashSet<ChunkKey>; 5],
+        capacities: [usize; 5],
+        missing_since: Option<Instant>,
+        snapshot_checks: usize,
+        range_changes: usize,
+    }
+
+    fn state(reconciliation: &Reconciliation) -> ReconciliationState {
+        let mut targets: Vec<_> = reconciliation
+            .pending
+            .iter()
+            .flat_map(|pending| &pending.targets)
+            .map(|(&key, target)| PendingTargetState {
+                key,
+                revision: target.full.revision(),
+                base: target.base,
+                repair: target.repair,
+            })
+            .collect();
+        targets.sort_unstable_by_key(|target| (target.key.space().0, target.key.coords()));
+        ReconciliationState {
+            boundary: reconciliation.holding_boundary(),
+            held: reconciliation.held.clone(),
+            maintained: reconciliation
+                .confirmed
+                .as_ref()
+                .map(|confirmed| confirmed.maintained.clone()),
+            pending: reconciliation.pending.as_ref().map(|pending| {
+                (
+                    pending.manifest.clone(),
+                    pending.maintained.clone(),
+                    pending.payload_bytes,
+                    pending.started,
+                )
+            }),
+            targets,
+            work: [
+                reconciliation.desired.iter().copied().collect(),
+                reconciliation.dirty.clone(),
+                reconciliation.missing.clone(),
+                reconciliation.blocked.clone(),
+                reconciliation.exits.clone(),
+            ],
+            capacities: reconciliation.key_capacities(),
+            missing_since: reconciliation.missing_since,
+            snapshot_checks: reconciliation.snapshot_checks,
+            range_changes: reconciliation.range_changes,
         }
     }
 
@@ -952,6 +1476,632 @@ mod tests {
             .unwrap();
         assert_eq!(reconciliation.held.len(), 1);
         assert!(reconciliation.held.contains_key(&key(1)));
+    }
+
+    // ClaimOnly 即使版本和零变化历史吻合，也必须通过 Full 采用才取得基底资格。
+    #[test]
+    fn claim_only_maintained_entry_requires_full_even_without_brick_changes() {
+        let now = Instant::now();
+        let residency = residency(0);
+        let mut reconciliation = confirmed(0, now);
+        let boundary = reconciliation.holding_boundary().unwrap();
+        let uploaded = entries(&reconciliation);
+        reconciliation.discard(&[key(0)], now);
+        reconciliation
+            .replace_holdings(boundary, &uploaded, 1, now)
+            .unwrap();
+        assert_eq!(
+            reconciliation.held[&key(0)].qualification,
+            HeldQualification::ClaimOnly
+        );
+        assert_eq!(reconciliation.effective_base(key(0)), None);
+        assert!(reconciliation.missing.contains(&key(0)));
+        assert!(reconciliation.dirty.contains(&key(0)));
+        let Lookup::Known(snapshot) = residency.snapshot(key(0)) else {
+            panic!("已驻留测试区域");
+        };
+        assert_eq!(snapshot.revision_id(), uploaded[0].revision);
+        assert_eq!(snapshot.brick_changes().since(boundary.at().seq()), [0; 3]);
+        let (manifest, updates) = reconciliation
+            .prepare(boundary.batch().subscription(), &residency, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.required(), &[key(0)]);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].kind(), ChunkUpdateKind::Full);
+        assert_eq!(updates[0].base(), None);
+        assert!(reconciliation.missing.contains(&key(0)));
+        reconciliation
+            .acknowledge(manifest.id(), false, &[], 1, now)
+            .unwrap();
+        assert_eq!(
+            reconciliation.held[&key(0)].qualification,
+            HeldQualification::Acknowledged
+        );
+        assert!(reconciliation.effective_base(key(0)).is_some());
+        assert!(reconciliation.missing.is_empty());
+    }
+
+    // 未维护缓存可携带原观察槽；重入时未知声明仍需 Full，不能借其 revision 生成 Patch。
+    #[test]
+    fn claim_only_cached_entry_reenters_with_full_and_preserves_uploaded_observation() {
+        let now = Instant::now();
+        let residency = residency(1);
+        let mut reconciliation = confirmed(0, now);
+        let boundary = reconciliation.holding_boundary().unwrap();
+        let Lookup::Known(snapshot) = residency.snapshot(key(1)) else {
+            panic!("已驻留测试区域");
+        };
+        let mut uploaded = entries(&reconciliation);
+        let cached = HoldingEntry {
+            key: key(1),
+            revision: snapshot.revision_id(),
+            observed: boundary.at(),
+        };
+        uploaded.push(cached);
+        reconciliation
+            .replace_holdings(boundary, &uploaded, 2, now)
+            .unwrap();
+        assert_eq!(
+            reconciliation.held[&key(1)].cached_observed,
+            cached.observed
+        );
+        assert_eq!(entries(&reconciliation), uploaded);
+        assert_eq!(reconciliation.effective_base(key(1)), None);
+        reconciliation.change_range(Some(&range(0)), &range(1), now);
+        let (manifest, updates) = reconciliation
+            .prepare(boundary.batch().subscription(), &residency, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.required(), &[key(1)]);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].kind(), ChunkUpdateKind::Full);
+        assert_eq!(updates[0].base(), None);
+    }
+
+    // 空 Delta 只推进 M 的观察事实，保留 ClaimOnly 资格和补全工作及原缺失期限。
+    #[test]
+    fn empty_delta_does_not_upgrade_claim_only_or_renew_missing_deadline() {
+        let now = Instant::now();
+        let wait = Duration::from_secs(5);
+        let mut reconciliation = confirmed(0, now);
+        let boundary = reconciliation.holding_boundary().unwrap();
+        let uploaded = entries(&reconciliation);
+        reconciliation.discard(&[key(0)], now);
+        reconciliation
+            .replace_holdings(boundary, &uploaded, 1, now + wait / 2)
+            .unwrap();
+        let later = CommitPoint::new(boundary.at().run(), CommitSeq::new(1));
+        let mut advance = pending(2, &[], now + wait / 2);
+        let batch = advance.manifest.id();
+        advance.manifest = BatchManifest::new(
+            batch,
+            BatchChange::Delta {
+                base: boundary.at(),
+                target: later,
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        advance.maintained.insert(key(0));
+        reconciliation.pending = Some(advance);
+        reconciliation
+            .acknowledge(batch, false, &[], 1, now + wait / 2)
+            .unwrap();
+        assert_eq!(
+            reconciliation.held[&key(0)].qualification,
+            HeldQualification::ClaimOnly
+        );
+        assert_eq!(reconciliation.effective_base(key(0)), None);
+        assert_eq!(entries(&reconciliation)[0].observed, later);
+        assert_eq!(reconciliation.held[&key(0)].cached_observed, boundary.at());
+        assert!(reconciliation.dirty.contains(&key(0)));
+        assert!(reconciliation.missing.contains(&key(0)));
+        assert!(reconciliation.timed_out(now + wait, wait));
+        let uploaded = entries(&reconciliation);
+        reconciliation
+            .replace_holdings(
+                HoldingBoundary::new(batch, later),
+                &uploaded,
+                1,
+                now + wait * 3 / 4,
+            )
+            .unwrap();
+        assert_eq!(reconciliation.effective_base(key(0)), None);
+        assert!(reconciliation.timed_out(now + wait, wait));
+    }
+
+    // 精确凭据比较采用有效观察点，活跃项的陈旧缓存槽不会使已确认资格丢失。
+    #[test]
+    fn exact_acknowledged_entries_keep_qualification_at_effective_observation() {
+        let now = Instant::now();
+        let mut reconciliation = confirmed(1, now);
+        let boundary = reconciliation.holding_boundary().unwrap();
+        let at = CommitPoint::new(boundary.at().run(), CommitSeq::new(2));
+        reconciliation.confirmed.as_mut().unwrap().at = at;
+        reconciliation
+            .confirmed
+            .as_mut()
+            .unwrap()
+            .maintained
+            .remove(&key(1));
+        let uploaded = entries(&reconciliation);
+        assert_eq!(uploaded[0].observed, at);
+        assert_eq!(uploaded[1].observed, boundary.at());
+        assert_eq!(reconciliation.held[&key(0)].cached_observed, boundary.at());
+        let boundary = HoldingBoundary::new(boundary.batch(), at);
+        reconciliation
+            .replace_holdings(boundary, &uploaded, 2, now)
+            .unwrap();
+        for entry in uploaded {
+            assert_eq!(
+                reconciliation.held[&entry.key].qualification,
+                HeldQualification::Acknowledged
+            );
+            assert_eq!(
+                reconciliation.effective_base(entry.key),
+                Some(ChunkBase {
+                    observed: entry.observed,
+                    revision: entry.revision,
+                })
+            );
+        }
+    }
+
+    // 改变版本、缓存观察点及新增键均只留下声明资格，精确凭据也不会自发授信旧声明。
+    #[test]
+    fn changed_or_unknown_holdings_remain_claim_only_across_replacement() {
+        let now = Instant::now();
+        let mut reconciliation = confirmed(2, now);
+        let boundary = reconciliation.holding_boundary().unwrap();
+        let at = CommitPoint::new(boundary.at().run(), CommitSeq::new(3));
+        let confirmed = reconciliation.confirmed.as_mut().unwrap();
+        confirmed.at = at;
+        confirmed.maintained.remove(&key(1));
+        confirmed.maintained.remove(&key(2));
+        let mut uploaded = entries(&reconciliation);
+        uploaded[0].revision = ChunkRevisionId::from_hash(blake3::hash(b"unknown-revision"));
+        uploaded[1].observed = CommitPoint::new(at.run(), CommitSeq::new(1));
+        uploaded[2].key = key(3);
+        let boundary = HoldingBoundary::new(boundary.batch(), at);
+        for _ in 0..2 {
+            reconciliation
+                .replace_holdings(boundary, &uploaded, 3, now)
+                .unwrap();
+            for entry in &uploaded {
+                assert_eq!(
+                    reconciliation.held[&entry.key].qualification,
+                    HeldQualification::ClaimOnly
+                );
+                assert_eq!(reconciliation.effective_base(entry.key), None);
+            }
+            assert_eq!(entries(&reconciliation), uploaded);
+        }
+        assert!(!reconciliation.held.contains_key(&key(2)));
+        assert_eq!(
+            reconciliation.missing,
+            HashSet::from([key(0), key(1), key(2)])
+        );
+        assert_eq!(reconciliation.dirty, reconciliation.missing);
+    }
+
+    // 替换只发布 H 和派生检查，保持 M 根、批次与切点及已有阻塞和退出责任。
+    #[test]
+    fn replacing_holdings_preserves_confirmed_boundary_membership_and_existing_work() {
+        let now = Instant::now();
+        let wait = Duration::from_secs(5);
+        let mut reconciliation = confirmed(2, now);
+        let boundary = reconciliation.holding_boundary().unwrap();
+        reconciliation.change_range(Some(&range(2)), &range(1), now);
+        reconciliation.discard(&[key(1)], now);
+        reconciliation.blocked.insert(key(0));
+        reconciliation.dirty.insert(key(0));
+        let previous = state(&reconciliation);
+        let uploaded = entries(&reconciliation);
+        reconciliation
+            .replace_holdings(boundary, &uploaded, 3, now + wait / 2)
+            .unwrap();
+        assert_eq!(reconciliation.holding_boundary(), previous.boundary);
+        let maintained = &reconciliation.confirmed.as_ref().unwrap().maintained;
+        assert!(maintained.ptr_eq(previous.maintained.as_ref().unwrap()));
+        assert!(reconciliation.pending.is_none());
+        assert_eq!(
+            reconciliation.desired,
+            previous.work[0]
+                .iter()
+                .copied()
+                .collect::<PersistentSet<_>>()
+        );
+        assert_eq!(reconciliation.dirty, previous.work[1]);
+        assert_eq!(reconciliation.missing, previous.work[2]);
+        assert_eq!(reconciliation.blocked, previous.work[3]);
+        assert_eq!(reconciliation.exits, previous.work[4]);
+        assert_eq!(reconciliation.missing_since, previous.missing_since);
+        assert!(reconciliation.timed_out(now + wait, wait));
+    }
+
+    // 空 H 替换保留维护责任，遗漏的仍需成员重新进入检查并发送完整载荷。
+    #[test]
+    fn empty_replacement_keeps_maintenance_and_schedules_full_for_every_missing_member() {
+        let now = Instant::now();
+        let residency = residency(1);
+        let mut reconciliation = confirmed(1, now);
+        let boundary = reconciliation.holding_boundary().unwrap();
+        let maintained = reconciliation
+            .confirmed
+            .as_ref()
+            .unwrap()
+            .maintained
+            .clone();
+        reconciliation
+            .replace_holdings(boundary, &[], 0, now)
+            .unwrap();
+        assert!(reconciliation.held.is_empty());
+        assert_eq!(reconciliation.holding_boundary(), Some(boundary));
+        assert!(
+            reconciliation
+                .confirmed
+                .as_ref()
+                .unwrap()
+                .maintained
+                .ptr_eq(&maintained)
+        );
+        assert_eq!(reconciliation.missing, HashSet::from([key(0), key(1)]));
+        assert_eq!(reconciliation.dirty, reconciliation.missing);
+        let (manifest, updates) = reconciliation
+            .prepare(boundary.batch().subscription(), &residency, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.required(), &[key(0), key(1)]);
+        assert!(
+            updates
+                .iter()
+                .all(|update| update.kind() == ChunkUpdateKind::Full)
+        );
+    }
+
+    // 多帧候选构造不会提前发布任何 H 或工作，安装才交换且旧集合按预算退休。
+    #[test]
+    fn staged_replacement_advances_under_budget_and_installs_atomically() {
+        let now = Instant::now();
+        let mut reconciliation = confirmed(2, now);
+        let boundary = reconciliation.holding_boundary().unwrap();
+        let mut uploaded = entries(&reconciliation);
+        uploaded[1].revision = ChunkRevisionId::from_hash(blake3::hash(b"untrusted"));
+        let previous = state(&reconciliation);
+        let mut replacement = reconciliation.begin_holdings(boundary, 3).unwrap();
+        assert!(replacement.original.ptr_eq(&reconciliation.held));
+        assert!(
+            replacement
+                .maintained
+                .ptr_eq(&reconciliation.confirmed.as_ref().unwrap().maintained)
+        );
+        for entry in uploaded {
+            replacement.push(entry).unwrap();
+        }
+        assert_eq!(state(&reconciliation), previous);
+        assert!(
+            !reconciliation
+                .advance_holdings(&mut replacement, 0)
+                .unwrap()
+        );
+        assert_eq!(replacement.desired.len(), 3);
+        assert!(
+            !reconciliation
+                .advance_holdings(&mut replacement, 1)
+                .unwrap()
+        );
+        assert_eq!(replacement.desired.len(), 2);
+        assert!(
+            !reconciliation
+                .advance_holdings(&mut replacement, 1)
+                .unwrap()
+        );
+        assert_eq!(replacement.desired.len(), 1);
+        assert!(
+            reconciliation
+                .advance_holdings(&mut replacement, 1)
+                .unwrap()
+        );
+        assert_eq!(state(&reconciliation), previous);
+        assert!(matches!(
+            replacement.push(entries(&reconciliation)[0]),
+            Err(DisconnectReason::InvalidRequest)
+        ));
+        let mut retirement = reconciliation.install_holdings(replacement, now).unwrap();
+        assert_eq!(reconciliation.holding_boundary(), Some(boundary));
+        assert_eq!(reconciliation.missing, HashSet::from([key(1)]));
+        assert_eq!(reconciliation.dirty, reconciliation.missing);
+        assert_eq!(reconciliation.effective_base(key(1)), None);
+        assert!(!retirement.advance(0));
+        assert!(!retirement.advance(1));
+        assert!(retirement.advance(32));
+        assert!(retirement.advance(0));
+    }
+
+    // 冻结后的需求或检查变化会使候选失效，同边界也无法覆盖新工作。
+    #[test]
+    fn stale_staging_cannot_overwrite_work_added_after_freezing() {
+        let now = Instant::now();
+        let mut reconciliation = confirmed(1, now);
+        let boundary = reconciliation.holding_boundary().unwrap();
+        let mut replacement = reconciliation.begin_holdings(boundary, 2).unwrap();
+        for entry in entries(&reconciliation) {
+            replacement.push(entry).unwrap();
+        }
+        reconciliation
+            .advance_holdings(&mut replacement, usize::MAX)
+            .unwrap();
+        reconciliation.changes(HashSet::from([key(0)]));
+        let previous = state(&reconciliation);
+        assert!(matches!(
+            reconciliation.advance_holdings(&mut replacement, 1),
+            Err(DisconnectReason::InvalidRequest)
+        ));
+        assert!(matches!(
+            reconciliation.install_holdings(replacement, now),
+            Err(DisconnectReason::InvalidRequest)
+        ));
+        assert_eq!(state(&reconciliation), previous);
+    }
+
+    // 未就绪的候选不发布半份派生工作，取消同样逐项回收且保持旧权威状态。
+    #[test]
+    fn incomplete_and_cancelled_staging_preserve_authoritative_state() {
+        let now = Instant::now();
+        let mut reconciliation = confirmed(1, now);
+        let boundary = reconciliation.holding_boundary().unwrap();
+        let previous = state(&reconciliation);
+        let replacement = reconciliation.begin_holdings(boundary, 2).unwrap();
+        assert!(matches!(
+            reconciliation.install_holdings(replacement, now),
+            Err(DisconnectReason::InvalidRequest)
+        ));
+        assert_eq!(state(&reconciliation), previous);
+        let mut replacement = reconciliation.begin_holdings(boundary, 2).unwrap();
+        for entry in entries(&reconciliation) {
+            replacement.push(entry).unwrap();
+        }
+        reconciliation
+            .advance_holdings(&mut replacement, 1)
+            .unwrap();
+        assert!(!replacement.retire_step(0));
+        assert!(!replacement.retire_step(1));
+        assert!(replacement.retire_step(32));
+        assert!(matches!(
+            reconciliation.advance_holdings(&mut replacement, 1),
+            Err(DisconnectReason::InvalidRequest)
+        ));
+        assert_eq!(state(&reconciliation), previous);
+    }
+
+    // 正常精确缓存重入仍采用 Patch，Installed 保持已确认资格并消除缺失责任。
+    #[test]
+    fn acknowledged_cache_reentry_keeps_patch_and_installed_qualification() {
+        let now = Instant::now();
+        let residency = residency(0);
+        let mut reconciliation = confirmed(0, now);
+        let boundary = reconciliation.holding_boundary().unwrap();
+        reconciliation
+            .confirmed
+            .as_mut()
+            .unwrap()
+            .maintained
+            .remove(&key(0));
+        reconciliation.dirty.insert(key(0));
+        reconciliation.refresh_missing(key(0));
+        let (manifest, updates) = reconciliation
+            .prepare(boundary.batch().subscription(), &residency, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].kind(), ChunkUpdateKind::Patch);
+        reconciliation
+            .acknowledge(manifest.id(), false, &[], 1, now)
+            .unwrap();
+        assert_eq!(
+            reconciliation.held[&key(0)].qualification,
+            HeldQualification::Acknowledged
+        );
+        assert!(reconciliation.effective_base(key(0)).is_some());
+        assert!(reconciliation.missing.is_empty());
+    }
+
+    // 无确认边界不开放持有账替换，H、M、切点、批次与工作均保持原状。
+    #[test]
+    fn replacement_requires_an_existing_confirmed_boundary() {
+        let now = Instant::now();
+        let mut reconciliation = demanded(0, now);
+        let first = pending(1, &[], now);
+        let boundary = HoldingBoundary::new(first.manifest.id(), first.manifest.change().target());
+        let previous = state(&reconciliation);
+        assert!(reconciliation.holding_boundary().is_none());
+        assert!(reconciliation.holding_entries().is_none());
+        assert!(matches!(
+            reconciliation.replace_holdings(boundary, &[], 1, now),
+            Err(DisconnectReason::InvalidRequest)
+        ));
+        assert_eq!(state(&reconciliation), previous);
+    }
+
+    // 边界逐字段严格匹配且必须无在途批次，拒绝时不消费任何权威事实或本地工作。
+    #[test]
+    fn mismatched_boundaries_and_pending_batch_reject_replacement_atomically() {
+        let now = Instant::now();
+        let mut reconciliation = confirmed(0, now);
+        let boundary = reconciliation.holding_boundary().unwrap();
+        let uploaded = entries(&reconciliation);
+        let subscription = boundary.batch().subscription();
+        let different_subscription =
+            SubscriptionId::new(subscription.session(), NonZeroU64::new(2).unwrap());
+        let another_run = WorldRun {
+            world: WorldId::new(uuid::Uuid::from_u128(99)),
+            epoch: RunEpoch::FIRST,
+        };
+        for boundary in [
+            HoldingBoundary::new(
+                BatchId::new(subscription, NonZeroU64::new(2).unwrap()),
+                boundary.at(),
+            ),
+            HoldingBoundary::new(
+                BatchId::new(different_subscription, NonZeroU64::MIN),
+                boundary.at(),
+            ),
+            HoldingBoundary::new(
+                boundary.batch(),
+                CommitPoint::new(boundary.at().run(), CommitSeq::new(1)),
+            ),
+            HoldingBoundary::new(boundary.batch(), CommitPoint::baseline(another_run)),
+        ] {
+            let previous = state(&reconciliation);
+            assert!(matches!(
+                reconciliation.replace_holdings(boundary, &uploaded, 1, now),
+                Err(DisconnectReason::InvalidRequest)
+            ));
+            assert_eq!(state(&reconciliation), previous);
+        }
+        reconciliation.pending = Some(pending(2, &[key(0)], now));
+        let previous = state(&reconciliation);
+        assert!(matches!(
+            reconciliation.replace_holdings(boundary, &uploaded, 1, now),
+            Err(DisconnectReason::InvalidRequest)
+        ));
+        assert_eq!(state(&reconciliation), previous);
+    }
+
+    // 数量、严格键序、运行与观察约束全部校验后才发布，拒绝不留下部分新 H。
+    #[test]
+    fn malformed_entries_and_capacity_reject_replacement_atomically() {
+        let now = Instant::now();
+        let mut reconciliation = confirmed(1, now);
+        let at = reconciliation.holding_boundary().unwrap().at();
+        reconciliation.confirmed.as_mut().unwrap().at =
+            CommitPoint::new(at.run(), CommitSeq::new(2));
+        let boundary = reconciliation.holding_boundary().unwrap();
+        reconciliation.dirty.insert(key(0));
+        reconciliation.blocked.insert(key(0));
+        let uploaded = entries(&reconciliation);
+        let mut old_observed = uploaded.clone();
+        old_observed[1].observed = at;
+        let mut future = uploaded.clone();
+        future[1].observed = CommitPoint::new(at.run(), CommitSeq::new(3));
+        let mut different_run = uploaded.clone();
+        different_run[1].observed = CommitPoint::baseline(WorldRun {
+            world: WorldId::new(uuid::Uuid::from_u128(100)),
+            epoch: RunEpoch::FIRST,
+        });
+        for entries in [
+            vec![uploaded[0], uploaded[0]],
+            vec![uploaded[1], uploaded[0]],
+            old_observed,
+            future,
+            different_run,
+        ] {
+            let previous = state(&reconciliation);
+            assert!(matches!(
+                reconciliation.replace_holdings(boundary, &entries, 2, now),
+                Err(DisconnectReason::InvalidRequest)
+            ));
+            assert_eq!(state(&reconciliation), previous);
+        }
+        let previous = state(&reconciliation);
+        assert!(matches!(
+            reconciliation.replace_holdings(boundary, &uploaded, 1, now),
+            Err(DisconnectReason::Capacity)
+        ));
+        assert_eq!(state(&reconciliation), previous);
+    }
+
+    // O(1) 冻结共享 H/M 根；跨线程与后续丢弃、切点和维护变化不影响旧迭代快照。
+    #[test]
+    fn owned_holding_snapshot_shares_roots_and_survives_later_mutations() {
+        fn assert_send_static<T: Send + 'static>(_: &T) {}
+
+        let now = Instant::now();
+        let mut reconciliation = confirmed(127, now);
+        let base = reconciliation.holding_boundary().unwrap().at();
+        let at = CommitPoint::new(base.run(), CommitSeq::new(2));
+        let confirmed = reconciliation.confirmed.as_mut().unwrap();
+        confirmed.at = at;
+        confirmed.maintained.remove(&key(127));
+        let held = reconciliation.held.clone();
+        let maintained = reconciliation
+            .confirmed
+            .as_ref()
+            .unwrap()
+            .maintained
+            .clone();
+        assert!(held.ptr_eq(&reconciliation.held));
+        assert!(maintained.ptr_eq(&reconciliation.confirmed.as_ref().unwrap().maintained));
+        let expected = entries(&reconciliation);
+        assert_eq!(expected[0].observed, at);
+        assert_eq!(expected[127].observed, base);
+        let snapshot = reconciliation.holding_entries().unwrap();
+        assert_send_static(&snapshot);
+        assert_eq!(snapshot.len(), 128);
+        assert!(held.ptr_eq(&reconciliation.held));
+        reconciliation.discard(&[key(0), key(127)], now);
+        let confirmed = reconciliation.confirmed.as_mut().unwrap();
+        confirmed.at = CommitPoint::new(base.run(), CommitSeq::new(4));
+        confirmed.maintained.remove(&key(1));
+        drop(reconciliation);
+        let actual = std::thread::spawn(move || {
+            let mut actual: Vec<_> = snapshot.collect();
+            actual.sort_unstable_by_key(|entry| (entry.key.space().0, entry.key.coords()));
+            actual
+        })
+        .join()
+        .unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    // 快照取消时也按预算回收 H/M，旧 owner 已释放时不会将整棵根留给一次 drop。
+    #[test]
+    fn frozen_holding_snapshot_retires_both_owned_roots_under_budget() {
+        let now = Instant::now();
+        let reconciliation = confirmed(2, now);
+        let mut snapshot = reconciliation.holding_entries().unwrap();
+        drop(reconciliation);
+        assert!(!snapshot.retire_step(0));
+        assert!(!snapshot.retire_step(1));
+        assert_eq!(snapshot.len(), 2);
+        assert!(!snapshot.retire_step(2));
+        assert_eq!(snapshot.len(), 0);
+        assert!(!snapshot.retire_step(1));
+        assert!(snapshot.retire_step(2));
+        assert!(snapshot.retire_step(0));
+    }
+
+    // 审计预算覆盖 H 之外仍存在的维护与需求工作，丢弃或新加载需求均不会被低估。
+    #[test]
+    fn holding_work_budget_includes_maintenance_and_demand_without_held_entries() {
+        let now = Instant::now();
+        let mut reconciliation = confirmed(2, now);
+        reconciliation.discard(&[key(0), key(1), key(2)], now);
+        assert_eq!(reconciliation.held_len(), 0);
+        assert_eq!(reconciliation.holding_work_len(), 3);
+        reconciliation.change_range(Some(&range(2)), &range(0), now);
+        assert_eq!(reconciliation.desired_len(), 1);
+        assert_eq!(reconciliation.holding_work_len(), 3);
+        reconciliation.change_range(Some(&range(0)), &range(4), now);
+        assert_eq!(reconciliation.holding_work_len(), 5);
+        assert_eq!(reconciliation.missing.len(), 5);
+    }
+
+    // 逻辑计费跟随真实领域类型布局，空集合仍覆盖固定对象并拒绝乘加溢出。
+    #[test]
+    fn holding_audit_bytes_uses_owned_layout_and_checked_arithmetic() {
+        let fixed = size_of::<Reconciliation>()
+            + size_of::<HoldingEntries>()
+            + size_of::<HoldingReplacement>()
+            + size_of::<HoldingRetirement>();
+        let per_entry = size_of::<(ChunkKey, Held)>() * 4 + size_of::<ChunkKey>() * 9;
+        assert_eq!(holding_audit_bytes(0), Some(fixed));
+        assert_eq!(holding_audit_bytes(3), Some(fixed + per_entry * 3));
+        assert_eq!(holding_audit_bytes(usize::MAX), None);
+        let last = (usize::MAX - fixed) / per_entry;
+        assert!(holding_audit_bytes(last).is_some());
+        assert_eq!(holding_audit_bytes(last + 1), None);
     }
 
     // 最新需求已满足也不能取消旧冻结批次的回执期限。

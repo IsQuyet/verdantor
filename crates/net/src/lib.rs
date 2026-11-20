@@ -2,19 +2,23 @@
 //!
 //! 控制消息可靠有序，区域结果允许跨流乱序。传输接纳不代表副本已经采用。
 
+mod audit;
 mod error;
 mod holding;
 mod identity;
+mod inventory;
 mod limits;
 mod local;
 mod message;
 mod transport;
 
+pub use audit::{AuditEnd, AuditOutcome, AuditStop};
 pub use error::{HoldingError, ManifestError, ReceiveError};
 pub use holding::{
     HOLDING_DIGEST_VERSION, HoldingBoundary, HoldingDigest, HoldingDigestBuilder, HoldingEntry,
 };
-pub use identity::{BatchId, SessionId, SubscriptionId};
+pub use identity::{AuditId, BatchId, SessionId, SubscriptionId};
+pub use inventory::{HoldingInventory, HoldingInventoryBuilder};
 pub use limits::{LocalLimits, QueueLimits};
 pub use local::{LocalClient, LocalServer, local_connection};
 pub use message::{BatchChange, BatchManifest, ChunkResult, ClientControl, ServerControl};

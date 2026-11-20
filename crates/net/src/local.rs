@@ -16,12 +16,13 @@ trait Message {
 
 impl Message for ClientControl {
     fn retained_bytes(&self) -> Option<usize> {
-        let keys = match self {
-            Self::Installed { discarded, .. } => discarded.as_ref(),
-            Self::Discarded { keys, .. } => keys.as_ref(),
-            _ => &[],
+        let extra = match self {
+            Self::Installed { discarded, .. } => size_of_val(discarded.as_ref()),
+            Self::Discarded { keys, .. } => size_of_val(keys.as_ref()),
+            Self::AuditPage { entries, .. } => size_of_val(entries.as_ref()),
+            _ => 0,
         };
-        size_of::<Self>().checked_add(size_of_val(keys))
+        size_of::<Self>().checked_add(extra)
     }
 }
 
@@ -29,7 +30,11 @@ impl Message for ServerControl {
     fn retained_bytes(&self) -> Option<usize> {
         let extra = match self {
             Self::Manifest(manifest) => manifest.heap_bytes(),
-            Self::Cancelled(_) => 0,
+            Self::Cancelled(_)
+            | Self::AuditBegin { .. }
+            | Self::AuditRead { .. }
+            | Self::AuditFinish { .. }
+            | Self::AuditClosed { .. } => 0,
         };
         size_of::<Self>().checked_add(extra)
     }

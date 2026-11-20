@@ -83,6 +83,12 @@ pub enum ClientError {
     InactiveGroup,
     /// 待发实际事实预算不足，尚未改变持有状态。
     FactCapacity,
+    /// 当前订阅正在冻结持有账，实际丢弃尚未发生。
+    AuditFrozen,
+    /// 审计中的旧订阅正在退役，新需求尚未接纳，调用方须稍后重试。
+    AuditRetiring,
+    /// 审计限额无法表示所需的有界元数据空间。
+    AuditCapacity,
     /// 本会话的订阅序号耗尽。
     CounterExhausted,
     /// 局部订阅生命周期操作失败。
@@ -98,6 +104,9 @@ impl fmt::Display for ClientError {
             Self::GroupLimit => formatter.write_str("客户端订阅组数超出预算"),
             Self::InactiveGroup => formatter.write_str("当前组没有可报告事实的有效确认生命周期"),
             Self::FactCapacity => formatter.write_str("客户端事实队列容量不足"),
+            Self::AuditFrozen => formatter.write_str("当前订阅正在冻结持有账"),
+            Self::AuditRetiring => formatter.write_str("旧审计订阅正在退役，请稍后重试需求"),
+            Self::AuditCapacity => formatter.write_str("审计元数据预算无法容纳本轮状态"),
             Self::CounterExhausted => formatter.write_str("客户端订阅序号耗尽"),
             Self::Replica(error) => write!(formatter, "客户端订阅操作失败：{error}"),
         }
@@ -116,6 +125,10 @@ impl std::error::Error for ClientError {
 /// 连接不能继续可靠同步的明确原因，最后完整确认状态仍可读取。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientFault {
+    /// 审计身份、状态、分页或有序屏障违反协议。
+    AuditProtocol,
+    /// 审计结束握手未能在固定期限内完成。
+    AuditTimedOut,
     /// 单条控制消息超过传输上限。
     MessageTooLarge,
     /// 本会话订阅号耗尽，不能复用旧身份。

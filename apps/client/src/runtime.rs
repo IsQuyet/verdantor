@@ -18,7 +18,7 @@ use render::{
     SceneBudget, SceneStats, TerrainMaterial, TerrainResources,
 };
 use replica::{
-    AdoptOutcome, ClientSession, ClientSet, ConfirmedView, ConnectionStatus, GroupId,
+    AdoptOutcome, ClientError, ClientSession, ClientSet, ConfirmedView, ConnectionStatus, GroupId,
     ViewChangeScope,
 };
 use space::{CHUNK_EDGE, CHUNK_LEVEL, ChunkKey, RegionId, SpaceError, VoxelBox};
@@ -57,6 +57,7 @@ pub(crate) struct ClientRuntime {
     completion: mpsc::SyncSender<ShutdownReport>,
     fault: Option<String>,
     last_center: Option<ChunkKey>,
+    interest_retry_pending: bool,
     pending_view: Option<(Arc<ConfirmedView>, ViewChangeScope)>,
     view_distance: ViewDistance,
     smoke: Option<SmokeRun>,
@@ -81,6 +82,7 @@ impl ClientRuntime {
                 completion,
                 fault: None,
                 last_center: None,
+                interest_retry_pending: false,
                 pending_view: None,
                 view_distance: options.view_distance,
                 smoke: options
@@ -422,15 +424,21 @@ fn update_targets(
 ) -> Result<(), DemandError> {
     let center = crate::camera::world_chunk(frame, translation)?;
     let moved = runtime.last_center != Some(center);
-    if moved {
+    if moved || runtime.interest_retry_pending {
         let bounds = bounds(center, runtime.view_distance.radius() + 1)?;
-        let subscription = session.request(GROUP, bounds, bounds, 0)?;
-        if runtime.console_diagnostics() {
-            info!(
-                "M5_TRACE interest_requested subscription_serial={} center={:?}",
-                subscription.serial().get(),
-                center.coords(),
-            );
+        match session.request(GROUP, bounds, bounds, 0) {
+            Ok(subscription) => {
+                runtime.interest_retry_pending = false;
+                if runtime.console_diagnostics() {
+                    info!(
+                        "M5_TRACE interest_requested subscription_serial={} center={:?}",
+                        subscription.serial().get(),
+                        center.coords(),
+                    );
+                }
+            }
+            Err(ClientError::AuditRetiring) => runtime.interest_retry_pending = true,
+            Err(error) => return Err(error.into()),
         }
     }
     if let Some(changes) = session.take_changes(GROUP) {
@@ -792,11 +800,21 @@ mod tests {
             control: queues,
             chunks: queues,
         });
+        let replica = ReplicaLimits {
+            pending_batches: count(8),
+            chunks_per_batch: count(128),
+            staged_chunks: count(128),
+            staged_bytes: count(1_000_000),
+            confirmed_chunks: count(128),
+            confirmed_bytes: count(1_000_000),
+            max_wait: Duration::from_secs(5),
+        };
         let session = ClientSession::new(
             run,
             Arc::new(content::compile(&[]).unwrap()),
             net::SessionId::new(uuid::Uuid::from_u128(2)),
             ClientLimits {
+                audit: replica::ClientAuditLimits::for_replica(replica).unwrap(),
                 groups: count(1),
                 pending_facts: count(8),
                 pending_fact_bytes: count(1_000_000),
@@ -804,15 +822,7 @@ mod tests {
                 receive_chunks: count(8),
                 send_control: count(8),
                 resync_attempts: count(2),
-                replica: ReplicaLimits {
-                    pending_batches: count(8),
-                    chunks_per_batch: count(128),
-                    staged_chunks: count(128),
-                    staged_bytes: count(1_000_000),
-                    confirmed_chunks: count(128),
-                    confirmed_bytes: count(1_000_000),
-                    max_wait: Duration::from_secs(5),
-                },
+                replica,
             },
             transport,
         );
@@ -954,6 +964,136 @@ mod tests {
         update_targets(&mut session, &mut runtime, frame, moved).unwrap();
         assert!(runtime.pending_view.is_none());
         assert_eq!(runtime.last_center, Some(next_center));
+    }
+
+    fn confirmed_demand_state() -> (
+        App,
+        ClientRuntime,
+        net::LocalServer,
+        space::Frame,
+        net::HoldingBoundary,
+    ) {
+        use net::{BatchChange, BatchId, BatchManifest, ServerControl, ServerTransport};
+        use std::num::NonZeroU64;
+
+        let (mut session, mut runtime, mut server) = demand_state(128);
+        let center = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        let frame = space::Frame::from(center);
+        update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).unwrap();
+        let subscription = session.replica(GROUP).unwrap().subscription();
+        let at = world_state::CommitPoint::baseline(session.replica(GROUP).unwrap().run_id());
+        let mut app = App::new();
+        replica::install_client(&mut app, session).unwrap();
+        app.update();
+        server.try_receive().unwrap();
+        let batch = BatchId::new(subscription, NonZeroU64::MIN);
+        server
+            .try_send_control(ServerControl::Manifest(
+                BatchManifest::new(batch, BatchChange::Snapshot { at }, Vec::new()).unwrap(),
+            ))
+            .unwrap();
+        app.update();
+        {
+            let mut session = app.world_mut().resource_mut::<ClientSession>();
+            let candidate = session.prepare(GROUP, Instant::now()).unwrap().unwrap();
+            session.adopt(GROUP, candidate, Instant::now()).unwrap();
+            update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).unwrap();
+        }
+        app.update();
+        server.try_receive().unwrap();
+        (
+            app,
+            runtime,
+            server,
+            frame,
+            net::HoldingBoundary::new(batch, at),
+        )
+    }
+
+    // 正式需求系统在审计退役时暂缓且继续发送，回到原中心仍保留新生命周期重试。
+    #[test]
+    fn demand_retries_audit_retirement_after_returning_to_the_old_center() {
+        use net::{
+            AuditEnd, AuditId, AuditOutcome, AuditStop, ClientControl, ServerControl,
+            ServerTransport,
+        };
+        use std::num::NonZeroU64;
+
+        let (mut app, runtime, mut server, frame, boundary) = confirmed_demand_state();
+        let subscription = boundary.batch().subscription();
+        let center = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        let round = AuditId::new(subscription, NonZeroU64::MIN);
+        server
+            .try_send_control(ServerControl::AuditBegin { round, boundary })
+            .unwrap();
+        app.update();
+        server.try_receive().unwrap();
+        app.world_mut()
+            .resource_mut::<ClientSession>()
+            .cancel(GROUP);
+        app.insert_resource(runtime);
+        app.insert_resource(CameraFrame(frame));
+        let camera = app
+            .world_mut()
+            .spawn((
+                FlyCamera,
+                Transform::from_translation(Vec3::new(32.0, 0.0, 0.0)),
+            ))
+            .id();
+        app.add_systems(
+            Update,
+            demand.after(ClientSet::Adopt).before(ClientSet::Send),
+        );
+        app.update();
+        assert!(app.world().resource::<ClientRuntime>().fault.is_none());
+        assert!(
+            app.world()
+                .resource::<ClientRuntime>()
+                .interest_retry_pending
+        );
+        assert_eq!(
+            server.try_receive().unwrap(),
+            ClientControl::AuditEnded {
+                round,
+                end: AuditEnd::Stopped(AuditStop::Cancelled)
+            }
+        );
+        app.world_mut()
+            .get_mut::<Transform>(camera)
+            .unwrap()
+            .translation = Vec3::ZERO;
+        app.update();
+        assert_eq!(
+            app.world().resource::<ClientRuntime>().last_center,
+            Some(center)
+        );
+        assert!(
+            app.world()
+                .resource::<ClientRuntime>()
+                .interest_retry_pending
+        );
+        server
+            .try_send_control(ServerControl::AuditClosed {
+                round,
+                outcome: AuditOutcome::Aborted(AuditStop::Cancelled),
+            })
+            .unwrap();
+        app.update();
+        assert_eq!(
+            server.try_receive().unwrap(),
+            ClientControl::Cancel(subscription)
+        );
+        app.update();
+        let ClientControl::Subscribe {
+            subscription: next, ..
+        } = server.try_receive().unwrap()
+        else {
+            panic!("重试的新订阅");
+        };
+        assert_ne!(next, subscription);
+        let runtime = app.world().resource::<ClientRuntime>();
+        assert!(!runtime.interest_retry_pending);
+        assert!(runtime.fault.is_none());
     }
 
     fn image(pixels: [[u8; 4]; 2]) -> Image {

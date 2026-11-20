@@ -5,7 +5,7 @@ use std::{
     num::{NonZeroU64, NonZeroUsize},
     sync::{
         Arc, Condvar, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -102,6 +102,86 @@ impl ServerTransport for PanickingTransport {
             panic!("模拟线程传输故障注入");
         }
         self.inner.try_receive()
+    }
+}
+
+#[derive(Default)]
+struct AuditEvidence {
+    pages: AtomicUsize,
+    dropped: AtomicBool,
+    reconciled: AtomicBool,
+    closed: AtomicBool,
+    full_after_close: AtomicBool,
+}
+
+struct LedgerDriftTransport {
+    inner: LocalServer,
+    evidence: Arc<AuditEvidence>,
+}
+
+impl ServerTransport for LedgerDriftTransport {
+    fn payload_sharing(&self) -> PayloadSharing {
+        self.inner.payload_sharing()
+    }
+
+    fn try_send_control(
+        &mut self,
+        message: ServerControl,
+    ) -> Result<(), SendRejected<ServerControl>> {
+        let reconciled = matches!(
+            &message,
+            ServerControl::AuditFinish {
+                outcome: net::AuditOutcome::Reconciled,
+                ..
+            }
+        );
+        let closed = matches!(
+            &message,
+            ServerControl::AuditClosed {
+                outcome: net::AuditOutcome::Reconciled,
+                ..
+            }
+        );
+        self.inner.try_send_control(message)?;
+        if reconciled {
+            self.evidence.reconciled.store(true, Ordering::Release);
+        }
+        if closed {
+            self.evidence.closed.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn try_send_chunk(&mut self, message: ChunkResult) -> Result<(), SendRejected<ChunkResult>> {
+        let refill = self.evidence.closed.load(Ordering::Acquire)
+            && message.update.kind() == world_state::ChunkUpdateKind::Full;
+        self.inner.try_send_chunk(message)?;
+        if refill {
+            self.evidence
+                .full_after_close
+                .store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn try_receive(&mut self) -> Result<ClientControl, ReceiveError> {
+        let message = self.inner.try_receive()?;
+        if matches!(message, ClientControl::AuditPage { .. }) {
+            self.evidence.pages.fetch_add(1, Ordering::AcqRel);
+        }
+        if let ClientControl::Discarded {
+            fact, subscription, ..
+        } = &message
+            && !self.evidence.dropped.swap(true, Ordering::AcqRel)
+        {
+            // 模拟持有账漏删，保持连续事实号，使单条协议校验无法暴露漂移。
+            return Ok(ClientControl::Discarded {
+                fact: *fact,
+                subscription: *subscription,
+                keys: Box::new([]),
+            });
+        }
+        Ok(message)
     }
 }
 
@@ -205,6 +285,7 @@ fn config() -> ServerConfig {
             connections: count(2),
             subscriptions_per_connection: count(4),
             held_chunks_per_subscription: count(32),
+            audit: host::HostAuditLimits::for_capacity(count(32), Duration::from_secs(5)).unwrap(),
             pending_payload_bytes: count(1_000_000),
             max_wait: Duration::from_secs(5),
         },
@@ -234,7 +315,17 @@ fn adopt_ready(mut client: ResMut<'_, ClientSession>) {
 }
 fn client(transport: LocalClient, content: Arc<CompiledContent>, sub: SubscriptionId) -> App {
     let mut app = App::new();
+    let replica = ReplicaLimits {
+        pending_batches: count(8),
+        chunks_per_batch: count(32),
+        staged_chunks: count(64),
+        staged_bytes: count(1_000_000),
+        confirmed_chunks: count(32),
+        confirmed_bytes: count(1_000_000),
+        max_wait: Duration::from_secs(5),
+    };
     let limits = ClientLimits {
+        audit: replica::ClientAuditLimits::for_replica(replica).unwrap(),
         groups: count(4),
         pending_facts: count(64),
         pending_fact_bytes: count(1_000_000),
@@ -242,15 +333,7 @@ fn client(transport: LocalClient, content: Arc<CompiledContent>, sub: Subscripti
         receive_chunks: count(8),
         send_control: count(8),
         resync_attempts: count(2),
-        replica: ReplicaLimits {
-            pending_batches: count(8),
-            chunks_per_batch: count(32),
-            staged_chunks: count(64),
-            staged_bytes: count(1_000_000),
-            confirmed_chunks: count(32),
-            confirmed_bytes: count(1_000_000),
-            max_wait: Duration::from_secs(5),
-        },
+        replica,
     };
     install_client(
         &mut app,
@@ -307,6 +390,81 @@ fn await_view(app: &mut App, group: GroupId, sub: SubscriptionId, keys: &[ChunkK
         );
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+// 真实两端周期审计发现逐条事实未暴露的漏删，重建持有账后仅用 Full 补齐缺口并正常采用。
+#[test]
+fn periodic_audit_repairs_a_silent_held_ledger_drift_between_real_apps() {
+    let generator = source(false);
+    let (transport, server) = connection(8);
+    let evidence = Arc::new(AuditEvidence::default());
+    let sub = subscription(session(2), 1);
+    let mut app = client(transport, Arc::clone(generator.content()), sub);
+    let mut cfg = config();
+    cfg.sessions.audit.interval = Duration::from_millis(10);
+    cfg.sessions.audit.entries_per_tick_per_connection = count(1);
+    cfg.sessions.audit.page_entries = std::num::NonZeroU32::MIN;
+    let handle = spawn_server(
+        cfg,
+        Arc::clone(&generator),
+        pool(),
+        vec![ServerConnection::new(
+            session(2),
+            LedgerDriftTransport {
+                inner: server,
+                evidence: Arc::clone(&evidence),
+            },
+        )],
+    )
+    .unwrap();
+    subscribe(&mut app, sub, 0, 2);
+    await_view(&mut app, VIEW_GROUP, sub, &[key(0), key(1), key(2)]);
+    let before = confirmed(&app).holding_boundary().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let result = app
+            .world_mut()
+            .resource_mut::<ClientSession>()
+            .discard(VIEW_GROUP, vec![key(0)]);
+        match result {
+            Ok(1) => break,
+            Err(replica::ClientError::AuditFrozen) => app.update(),
+            result => panic!("实际丢弃失败：{result:?}"),
+        }
+        assert!(Instant::now() < deadline, "审计未在预算内释放丢弃门控");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(confirmed(&app).held_len(), 2);
+    assert_eq!(confirmed(&app).holding_boundary(), Some(before));
+    loop {
+        app.update();
+        let session = app.world().resource::<ClientSession>();
+        assert_eq!(session.status(), ConnectionStatus::Online);
+        if evidence.full_after_close.load(Ordering::Acquire)
+            && confirmed(&app).held_len() == 3
+            && confirmed(&app)
+                .holding_boundary()
+                .is_some_and(|boundary| boundary.batch().serial() > before.batch().serial())
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "持有账漂移未通过完整审计补齐");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(evidence.pages.load(Ordering::Acquire) >= 2);
+    assert!(evidence.dropped.load(Ordering::Acquire));
+    assert!(evidence.reconciled.load(Ordering::Acquire));
+    assert!(evidence.closed.load(Ordering::Acquire));
+    assert_eq!(confirmed(&app).subscription(), sub);
+    assert_eq!(confirmed(&app).at(), Some(before.at()));
+    let report = handle.shutdown().wait().unwrap();
+    assert!(matches!(report.reason, ServerExitReason::Stopped));
+    assert!(
+        report
+            .connections
+            .iter()
+            .all(|connection| connection.disconnected.is_none())
+    );
 }
 
 // 往返移动在同一订阅内替换真实目录，已离开区域卸载，持有的旧视图仍可读。

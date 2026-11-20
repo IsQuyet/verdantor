@@ -26,7 +26,50 @@ pub(crate) struct HeldChunk {
     clone_count: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
+pub(crate) struct HoldingEntries {
+    chunks: <HashMap<ChunkKey, HeldChunk> as IntoIterator>::IntoIter,
+    maintained: HashSet<ChunkKey>,
+    at: CommitPoint,
+}
+
+impl Iterator for HoldingEntries {
+    type Item = HoldingEntry;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (key, held) = self.chunks.next()?;
+        Some(HoldingEntry {
+            key,
+            revision: held.revision,
+            observed: if self.maintained.contains(&key) {
+                self.at
+            } else {
+                held.frozen_observed
+            },
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.chunks.size_hint()
+    }
+}
+
+impl ExactSizeIterator for HoldingEntries {}
+
 impl ConfirmedDirectory {
+    pub(crate) fn holding_entries(&self, at: CommitPoint) -> HoldingEntries {
+        HoldingEntries {
+            chunks: self.chunks.clone().into_iter(),
+            maintained: self.maintained.clone(),
+            at,
+        }
+    }
+
+    pub(crate) fn retained_metadata_bytes(chunks: usize, maintained: usize) -> Option<usize> {
+        size_of::<HoldingEntries>()
+            .checked_add(chunks.checked_mul(size_of::<(ChunkKey, HeldChunk)>())?)?
+            .checked_add(maintained.checked_mul(size_of::<ChunkKey>())?)
+    }
+
     pub(crate) fn held(&self, key: ChunkKey) -> Option<&HeldChunk> {
         self.chunks.get(&key)
     }
@@ -518,6 +561,31 @@ mod tests {
         assert!(directory.shares_held_root(&previous));
         assert!(directory.shares_maintained_root(&previous));
         assert_eq!(directory.len(), 1);
+    }
+
+    // 拥有迭代器创建只共享H/M根，预算逐项消费时才克隆叶，原确认目录继续持有M。
+    #[test]
+    fn owned_holding_iterator_shares_roots_before_incremental_projection() {
+        let snapshots = snapshots(3);
+        let mut directory = ConfirmedDirectory::default();
+        for snapshot in snapshots {
+            let revision = snapshot.revision_id();
+            directory.install(snapshot, revision, at(0)).unwrap();
+        }
+        let counter = Arc::new(AtomicUsize::new(0));
+        for (_, held) in directory.chunks.iter_mut() {
+            held.clone_count = Some(Arc::clone(&counter));
+        }
+        let mut entries = directory.holding_entries(at(4));
+        assert!(entries.maintained.ptr_eq(&directory.maintained));
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.next().unwrap().observed, at(4));
+        assert!(counter.load(Ordering::Relaxed) > 0);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(directory.held_len(), 3);
+        drop(entries);
+        assert_eq!(directory.len(), 3);
     }
 
     // 持有元数据沿用安装时凭据，载荷故障不会把重新计算的版本写回事实账。

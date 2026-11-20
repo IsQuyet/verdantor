@@ -197,6 +197,43 @@ fn held_fact_lists_count_toward_control_queue_budget() {
     }
 }
 
+// 审计页逐项计费，精确字节边界与背压重试完整保留同一页内容。
+#[test]
+fn audit_page_entries_are_charged_at_the_exact_queue_boundary() {
+    let entry = net::HoldingEntry {
+        key: super::fixtures::key(0),
+        revision: world_state::ChunkRevisionId::from_hash(blake3::hash(b"page revision")),
+        observed: world_state::CommitPoint::baseline(super::fixtures::run()),
+    };
+    let page = ClientControl::AuditPage {
+        round: net::AuditId::new(subscription(), std::num::NonZeroU64::MIN),
+        offset: 0,
+        entries: vec![entry].into_boxed_slice(),
+    };
+    let exact = size_of::<ClientControl>() + size_of::<net::HoldingEntry>();
+    for capacity in [exact - 1, exact] {
+        let (mut client, mut server) = local_connection(limits(2, capacity));
+        let result = client.try_send(page.clone());
+        if capacity == exact {
+            result.unwrap();
+            let rejected = client.try_send(page.clone()).unwrap_err();
+            assert!(matches!(rejected, SendRejected::Full(_)));
+            assert_eq!(server.try_receive().unwrap(), page);
+            client.try_send(rejected.into_message()).unwrap();
+            assert_eq!(server.try_receive().unwrap(), page);
+        } else {
+            assert!(matches!(result, Err(SendRejected::TooLarge(_))));
+            client
+                .try_send(ClientControl::Cancel(subscription()))
+                .unwrap();
+            assert_eq!(
+                server.try_receive().unwrap(),
+                ClientControl::Cancel(subscription())
+            );
+        }
+    }
+}
+
 // 条目队列已满时失败发送反复返还预留的字节预算
 #[test]
 fn full_entry_queue_returns_reserved_bytes_on_each_failed_send() {

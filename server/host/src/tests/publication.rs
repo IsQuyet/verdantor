@@ -102,6 +102,7 @@ pub(super) fn publication_fixture_for_chunks(
         held_chunks_per_subscription: count(4),
         pending_payload_bytes: count(1_000_000),
         max_wait: Duration::from_secs(5),
+        audit: crate::HostAuditLimits::for_capacity(count(4), Duration::from_secs(5)).unwrap(),
     };
     session
         .requests(&mut residency, &mut 0, limits, 2, 1, Instant::now())

@@ -73,6 +73,7 @@ impl HoldingDigest {
 /// 顺序为 `(space, x, y, z)` 的数值序，分页边界不参与摘要。
 /// 摘要绑定格式版本、内容解释身份、世界运行、订阅、最后采用批次及切点。
 /// 此构造器只验证元数据结构，持有声明的可信基底资格由服务端另行裁定。
+#[derive(Debug)]
 pub struct HoldingDigestBuilder {
     boundary: HoldingBoundary,
     hasher: blake3::Hasher,

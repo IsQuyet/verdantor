@@ -57,6 +57,10 @@ impl ConfirmedView {
             .flat_map(|boundary| self.directory.holdings(boundary.at()))
     }
 
+    pub(crate) fn holding_entries(&self) -> Option<crate::directory::HoldingEntries> {
+        self.at().map(|at| self.directory.holding_entries(at))
+    }
+
     /// 取得确认区域，未建立基底或不在本组中均不是空气。
     #[must_use]
     pub fn snapshot(&self, key: ChunkKey) -> Lookup<&ChunkSnapshot> {

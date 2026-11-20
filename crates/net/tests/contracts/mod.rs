@@ -3,6 +3,7 @@
 mod capacity;
 mod fixtures;
 mod holding;
+mod inventory;
 mod lifecycle;
 mod manifest;
 mod transport;

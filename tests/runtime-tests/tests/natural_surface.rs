@@ -78,13 +78,24 @@ fn server_config(run: WorldRun) -> ServerConfig {
             connections: count(1),
             subscriptions_per_connection: count(1),
             held_chunks_per_subscription: count(64),
+            audit: host::HostAuditLimits::for_capacity(count(64), Duration::from_secs(15)).unwrap(),
             pending_payload_bytes: count(4_000_000),
             max_wait: Duration::from_secs(15),
         },
     }
 }
 fn client_limits() -> ClientLimits {
+    let replica = ReplicaLimits {
+        pending_batches: count(4),
+        chunks_per_batch: count(64),
+        staged_chunks: count(64),
+        staged_bytes: count(4_000_000),
+        confirmed_chunks: count(64),
+        confirmed_bytes: count(4_000_000),
+        max_wait: Duration::from_secs(15),
+    };
     ClientLimits {
+        audit: replica::ClientAuditLimits::for_replica(replica).unwrap(),
         groups: count(1),
         pending_facts: count(64),
         pending_fact_bytes: count(1_000_000),
@@ -92,15 +103,7 @@ fn client_limits() -> ClientLimits {
         receive_chunks: count(32),
         send_control: count(4),
         resync_attempts: count(2),
-        replica: ReplicaLimits {
-            pending_batches: count(4),
-            chunks_per_batch: count(64),
-            staged_chunks: count(64),
-            staged_bytes: count(4_000_000),
-            confirmed_chunks: count(64),
-            confirmed_bytes: count(4_000_000),
-            max_wait: Duration::from_secs(15),
-        },
+        replica,
     }
 }
 fn setup(run: WorldRun) -> (App, ServerHandle, Arc<TerrainGenerator>) {

@@ -24,7 +24,17 @@ use world_state::{BrickChanges, ChunkSnapshot, ColumnVersion, GenerationId};
 use super::fixtures::{at, batch, content, count, key, run};
 
 fn limits() -> ClientLimits {
+    let replica = ReplicaLimits {
+        pending_batches: count(8),
+        chunks_per_batch: count(128),
+        staged_chunks: count(128),
+        staged_bytes: count(1_000_000),
+        confirmed_chunks: count(128),
+        confirmed_bytes: count(1_000_000),
+        max_wait: Duration::from_secs(5),
+    };
     ClientLimits {
+        audit: replica::ClientAuditLimits::for_replica(replica).unwrap(),
         groups: count(4),
         pending_facts: count(16),
         pending_fact_bytes: count(1_000_000),
@@ -32,15 +42,7 @@ fn limits() -> ClientLimits {
         receive_chunks: count(128),
         send_control: count(8),
         resync_attempts: count(2),
-        replica: ReplicaLimits {
-            pending_batches: count(8),
-            chunks_per_batch: count(128),
-            staged_chunks: count(128),
-            staged_bytes: count(1_000_000),
-            confirmed_chunks: count(128),
-            confirmed_bytes: count(1_000_000),
-            max_wait: Duration::from_secs(5),
-        },
+        replica,
     }
 }
 

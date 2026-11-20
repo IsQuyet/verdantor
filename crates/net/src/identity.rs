@@ -45,6 +45,36 @@ impl SubscriptionId {
     }
 }
 
+/// 服务端分配的一次持有账审计身份，轮次在连接内单调递增且不复用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AuditId {
+    subscription: SubscriptionId,
+    serial: NonZeroU64,
+}
+
+impl AuditId {
+    /// 绑定目标订阅与服务端已分配的轮次。
+    #[must_use]
+    pub const fn new(subscription: SubscriptionId, serial: NonZeroU64) -> Self {
+        Self {
+            subscription,
+            serial,
+        }
+    }
+
+    /// 本轮冻结的订阅生命周期。
+    #[must_use]
+    pub const fn subscription(self) -> SubscriptionId {
+        self.subscription
+    }
+
+    /// 连接内单调前进的审计轮次。
+    #[must_use]
+    pub const fn serial(self) -> NonZeroU64 {
+        self.serial
+    }
+}
+
 /// 订阅内一个完整采用批次的身份，序号按可靠控制流递增，不是世界提交号。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BatchId {

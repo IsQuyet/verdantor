@@ -86,6 +86,7 @@ fn empty_fixture() -> (
         held_chunks_per_subscription: count(128),
         pending_payload_bytes: count(16_000_000),
         max_wait: Duration::from_secs(5),
+        audit: crate::HostAuditLimits::for_capacity(count(128), Duration::from_secs(5)).unwrap(),
     };
     (residency, session, client, limits)
 }
@@ -171,6 +172,7 @@ fn cube_fixture() -> (
         held_chunks_per_subscription: count(8000),
         pending_payload_bytes: count(64_000_000),
         max_wait: Duration::from_secs(5),
+        audit: crate::HostAuditLimits::for_capacity(count(8000), Duration::from_secs(5)).unwrap(),
     };
     (residency, session, client, limits)
 }

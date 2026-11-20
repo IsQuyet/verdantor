@@ -435,6 +435,10 @@ impl Replica {
         self.state = SyncState::NeedsResync;
     }
 
+    pub(crate) fn freeze_candidates(&mut self) {
+        self.prepared = Weak::new();
+    }
+
     /// 主动推进等待预算，即使连接当前无消息也可使超时装配失效。
     pub fn expire(&mut self, now: Instant) -> bool {
         if self
@@ -462,6 +466,10 @@ impl Replica {
         let id = match &control {
             ServerControl::Manifest(manifest) => manifest.id(),
             ServerControl::Cancelled(id) => *id,
+            ServerControl::AuditBegin { .. }
+            | ServerControl::AuditRead { .. }
+            | ServerControl::AuditFinish { .. }
+            | ServerControl::AuditClosed { .. } => return Err(ReplicaError::InvalidManifest),
         };
         if !self.active(id) {
             return Ok(ReceiveOutcome::Stale);
@@ -483,6 +491,10 @@ impl Replica {
                     Ok(ReceiveOutcome::Stale)
                 }
             }
+            ServerControl::AuditBegin { .. }
+            | ServerControl::AuditRead { .. }
+            | ServerControl::AuditFinish { .. }
+            | ServerControl::AuditClosed { .. } => Err(ReplicaError::InvalidManifest),
         };
         if result.is_err() {
             self.invalidate();

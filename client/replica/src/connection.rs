@@ -3,8 +3,8 @@ use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc, time::Instant};
 use bevy_ecs::prelude::Resource;
 use content::CompiledContent;
 use net::{
-    ClientControl, ClientTransport, ReceiveError, SendRejected, ServerControl, SessionId,
-    SubscriptionId,
+    AuditId, AuditOutcome, AuditStop, ClientControl, ClientTransport, ReceiveError, SendRejected,
+    ServerControl, SessionId, SubscriptionId,
 };
 use space::{ChunkKey, VoxelBox};
 use world_state::WorldRun;
@@ -12,6 +12,7 @@ use world_state::WorldRun;
 use crate::{
     AdoptOutcome, ClientError, ClientFault, ClientLimits, ExitPolicy, GroupId, PreparedBatch,
     Replica, ReplicaError, SyncState, ViewChanges,
+    audit::ClientAudit,
     facts::{Fact, Facts},
 };
 
@@ -39,13 +40,23 @@ struct Interest {
     priority: u8,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retirement {
+    None,
+    Cancel,
+    Resync,
+    DeferredRestart,
+    DeferredRecovery,
+}
+
 struct Group {
     replica: Replica,
     desired: Option<Interest>,
     sent: Option<SubscriptionId>,
     sent_interest: Option<Interest>,
-    resync_retirement: bool,
+    retirement: Retirement,
     attempts: usize,
+    audit_retiring: bool,
 }
 
 /// 客户端连接与完整组的所有者，合并尚未发送的最新需求，不积累逐次移动命令。
@@ -63,6 +74,11 @@ pub struct ClientSession {
     link: Link,
     groups: BTreeMap<GroupId, Group>,
     facts: Facts,
+    audit: Option<ClientAudit>,
+    latest_audit: u64,
+    last_closed_audit: Option<(AuditId, AuditOutcome)>,
+    send_class: u8,
+    group_cursor: usize,
 }
 
 impl ClientSession {
@@ -85,6 +101,11 @@ impl ClientSession {
             link: Link::Online(Box::new(transport)),
             groups: BTreeMap::new(),
             facts: Facts::default(),
+            audit: None,
+            latest_audit: 0,
+            last_closed_audit: None,
+            send_class: 0,
+            group_cursor: 0,
         }
     }
 
@@ -98,6 +119,13 @@ impl ClientSession {
         }
     }
 
+    fn fact_prefix(&self) -> Option<NonZeroU64> {
+        match self.next_fact {
+            Some(next) => NonZeroU64::new(next.get() - 1),
+            None => Some(NonZeroU64::MAX),
+        }
+    }
+
     fn allocate(&mut self) -> Option<SubscriptionId> {
         let serial = self.next_serial?;
         self.next_serial = serial.checked_add(1);
@@ -107,6 +135,8 @@ impl ClientSession {
     /// 设置本组最新需求，移动和优先级更新保持生命周期，返回订阅身份而非就绪凭证。
     ///
     /// 控制队列满时保留期望事实。反复移动只替换该组最新需求，不丢失其他组的需求。
+    /// 返回身份表示本次接纳的生命周期；后续恢复可分配新身份，可从 replica 查询最新请求身份。
+    /// 审计退役期间的新生命周期需求返回 `AuditRetiring`，调用方须保留重试义务。
     ///
     /// # Errors
     ///
@@ -130,6 +160,9 @@ impl ClientSession {
             priority,
         };
         if let Some(group) = self.groups.get_mut(&id) {
+            if group.audit_retiring {
+                return Err(ClientError::AuditRetiring);
+            }
             if group.desired.is_some() {
                 group.desired = Some(desired);
                 return Ok(group.replica.subscription());
@@ -144,7 +177,7 @@ impl ClientSession {
                 .restart(subscription)
                 .map_err(ClientError::Replica)?;
             group.desired = Some(desired);
-            group.resync_retirement = false;
+            group.retirement = Retirement::None;
         } else {
             self.groups.insert(
                 id,
@@ -158,8 +191,9 @@ impl ClientSession {
                     desired: Some(desired),
                     sent: None,
                     sent_interest: None,
-                    resync_retirement: false,
+                    retirement: Retirement::None,
                     attempts: 0,
+                    audit_retiring: false,
                 },
             );
         }
@@ -173,8 +207,14 @@ impl ClientSession {
         };
         group.replica.invalidate();
         group.desired = None;
-        group.resync_retirement = false;
-        if group.sent.is_none() {
+        group.retirement = Retirement::Cancel;
+        if let Some(audit) = &mut self.audit
+            && audit.group == Some(id)
+        {
+            audit.stop(AuditStop::Cancelled);
+            group.audit_retiring = true;
+        }
+        if group.sent.is_none() && !group.audit_retiring {
             self.groups.remove(&id);
         }
         true
@@ -197,6 +237,13 @@ impl ClientSession {
     pub fn discard(&mut self, id: GroupId, mut keys: Vec<ChunkKey>) -> Result<usize, ClientError> {
         if self.status() != ConnectionStatus::Online {
             return Err(ClientError::ConnectionClosed);
+        }
+        if self
+            .audit
+            .as_ref()
+            .is_some_and(|audit| audit.group == Some(id))
+        {
+            return Err(ClientError::AuditFrozen);
         }
         let Some(group) = self.groups.get(&id) else {
             return Ok(0);
@@ -267,6 +314,13 @@ impl ClientSession {
         id: GroupId,
         now: Instant,
     ) -> Result<Option<PreparedBatch>, ReplicaError> {
+        if self
+            .audit
+            .as_ref()
+            .is_some_and(|audit| audit.group == Some(id))
+        {
+            return Ok(None);
+        }
         let result = self.groups.get_mut(&id).map_or(Ok(None), |group| {
             if self.facts.installed(group.replica.subscription()) {
                 Ok(None)
@@ -294,6 +348,13 @@ impl ClientSession {
         candidate: PreparedBatch,
         now: Instant,
     ) -> Result<AdoptOutcome, ReplicaError> {
+        if self
+            .audit
+            .as_ref()
+            .is_some_and(|audit| audit.group == Some(id))
+        {
+            return Ok(AdoptOutcome::Stale);
+        }
         let fact = Fact::Installed {
             batch: candidate.id(),
             discarded: candidate.discarded.clone(),
@@ -359,6 +420,125 @@ impl ClientSession {
         })
     }
 
+    fn receive_control(&mut self, control: ServerControl, now: Instant) -> Result<(), ClientFault> {
+        match control {
+            ServerControl::AuditBegin { round, boundary } => self.begin_audit(round, boundary, now),
+            ServerControl::AuditRead {
+                round,
+                offset,
+                credit,
+            } => {
+                if self
+                    .last_closed_audit
+                    .is_some_and(|(closed, _)| closed == round)
+                {
+                    return Ok(());
+                }
+                let audit = self
+                    .audit
+                    .as_mut()
+                    .filter(|audit| audit.round == round)
+                    .ok_or(ClientFault::AuditProtocol)?;
+                audit.read(offset, credit, self.limits.audit)
+            }
+            ServerControl::AuditFinish { round, outcome } => {
+                if self.last_closed_audit == Some((round, outcome)) {
+                    return Ok(());
+                }
+                let audit = self
+                    .audit
+                    .as_mut()
+                    .filter(|audit| audit.round == round)
+                    .ok_or(ClientFault::AuditProtocol)?;
+                audit.finish(outcome)
+            }
+            ServerControl::AuditClosed { round, outcome } => {
+                if self.last_closed_audit == Some((round, outcome)) {
+                    return Ok(());
+                }
+                let audit = self
+                    .audit
+                    .as_ref()
+                    .filter(|audit| audit.round == round)
+                    .ok_or(ClientFault::AuditProtocol)?;
+                audit.closed(outcome)?;
+                self.last_closed_audit = Some((round, outcome));
+                self.audit = None;
+                Ok(())
+            }
+            control => {
+                let subscription = match &control {
+                    ServerControl::Manifest(manifest) => manifest.id().subscription(),
+                    ServerControl::Cancelled(batch) => batch.subscription(),
+                    _ => return Err(ClientFault::AuditProtocol),
+                };
+                if let Some(id) = self.group_for(subscription)
+                    && let Some(group) = self.groups.get_mut(&id)
+                    && let Err(error) = group.replica.receive_control(control, now)
+                {
+                    self.handle_error(id, error);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn begin_audit(
+        &mut self,
+        round: AuditId,
+        boundary: net::HoldingBoundary,
+        now: Instant,
+    ) -> Result<(), ClientFault> {
+        if round.subscription().session() != self.session
+            || boundary.batch().subscription() != round.subscription()
+        {
+            return Err(ClientFault::AuditProtocol);
+        }
+        if let Some(audit) = &self.audit {
+            return if audit.round == round && audit.boundary() == boundary {
+                Ok(())
+            } else {
+                Err(ClientFault::AuditProtocol)
+            };
+        }
+        if round.serial().get() <= self.latest_audit {
+            return Err(ClientFault::AuditProtocol);
+        }
+        self.latest_audit = round.serial().get();
+        let group_id = self
+            .groups
+            .iter()
+            .find_map(|(&id, group)| (group.sent == Some(round.subscription())).then_some(id));
+        let mut audit = ClientAudit::new(round, group_id, boundary, now);
+        if let Some(id) = group_id {
+            let group = self.groups.get_mut(&id).ok_or(ClientFault::AuditProtocol)?;
+            group.replica.freeze_candidates();
+            if group.desired.is_none() {
+                group.audit_retiring = true;
+                audit.stop(AuditStop::Cancelled);
+            } else if group.replica.subscription() != round.subscription() {
+                group.audit_retiring = true;
+                group.retirement = Retirement::DeferredRestart;
+                audit.stop(AuditStop::Cancelled);
+            } else if group.replica.state() == SyncState::NeedsResync {
+                group.audit_retiring = true;
+                group.retirement = Retirement::DeferredRecovery;
+                audit.stop(AuditStop::Recovering);
+            } else {
+                audit.begin(
+                    self.content.id(),
+                    group.replica.confirmed(),
+                    self.limits.replica,
+                    self.limits.audit,
+                );
+            }
+        } else {
+            audit.stop(AuditStop::Cancelled);
+        }
+        self.audit = Some(audit);
+        Ok(())
+    }
+
     pub(crate) fn receive(&mut self, now: Instant) {
         for _ in 0..self.limits.receive_control.get() {
             let incoming = match &mut self.link {
@@ -367,15 +547,9 @@ impl ClientSession {
             };
             match incoming {
                 Ok(control) => {
-                    let subscription = match &control {
-                        ServerControl::Manifest(manifest) => manifest.id().subscription(),
-                        ServerControl::Cancelled(batch) => batch.subscription(),
-                    };
-                    if let Some(id) = self.group_for(subscription)
-                        && let Some(group) = self.groups.get_mut(&id)
-                        && let Err(error) = group.replica.receive_control(control, now)
-                    {
-                        self.handle_error(id, error);
+                    if let Err(fault) = self.receive_control(control, now) {
+                        self.fail(fault);
+                        return;
                     }
                 }
                 Err(ReceiveError::Empty) => break,
@@ -416,11 +590,23 @@ impl ClientSession {
             .groups
             .iter()
             .filter_map(|(&id, group)| {
-                (group.desired.is_some() && group.replica.state() == SyncState::NeedsResync)
+                (group.desired.is_some()
+                    && group.replica.state() == SyncState::NeedsResync
+                    && group.retirement != Retirement::DeferredRecovery)
                     .then_some(id)
             })
             .collect();
         for id in failed {
+            if let Some(audit) = &mut self.audit
+                && audit.group == Some(id)
+            {
+                audit.stop(AuditStop::Recovering);
+                if let Some(group) = self.groups.get_mut(&id) {
+                    group.audit_retiring = true;
+                    group.retirement = Retirement::DeferredRecovery;
+                }
+                continue;
+            }
             if self
                 .groups
                 .get(&id)
@@ -435,7 +621,7 @@ impl ClientSession {
                     .restart(subscription)
                     .map_err(|error| ClientFault::Replica { group: id, error })?;
                 group.attempts += 1;
-                group.resync_retirement = true;
+                group.retirement = Retirement::Resync;
             }
         }
         Ok(())
@@ -443,9 +629,21 @@ impl ClientSession {
 
     pub(crate) fn send(&mut self) {
         if self.status() != ConnectionStatus::Online {
+            if self.audit.as_mut().is_some_and(|audit| {
+                audit.retire_disconnected(self.limits.audit.entries_per_tick.get())
+            }) {
+                self.audit = None;
+            }
             return;
         }
-        match self.recover().and_then(|()| self.send_latest()) {
+        let result = self.recover().and_then(|()| {
+            let through = self.fact_prefix();
+            if let Some(audit) = &mut self.audit {
+                audit.advance(Instant::now(), self.limits.audit, through, &mut self.facts)?;
+            }
+            self.send_latest()
+        });
+        match result {
             Err(fault) => self.fail(fault),
             Ok(()) if self.status() == ConnectionStatus::Disconnected => self.disconnect(),
             Ok(()) => {}
@@ -453,94 +651,275 @@ impl ClientSession {
     }
 
     fn send_latest(&mut self) -> Result<(), ClientFault> {
+        let mut sent = 0;
+        let mut idle = 0;
+        while sent < self.limits.send_control.get() && idle < 3 {
+            let class = self.send_class;
+            let progress = match class {
+                0 => self.send_fact()?,
+                1 => self.send_page()?,
+                _ => self.send_group_control()?,
+            };
+            match progress {
+                SendProgress::Sent => {
+                    self.send_class = (class + 1) % 3;
+                    sent += 1;
+                    idle = 0;
+                }
+                SendProgress::Idle => {
+                    self.send_class = (class + 1) % 3;
+                    idle += 1;
+                }
+                // 字节背压保留本类的服务责任，后到小消息不能抢走正在积累的空间。
+                SendProgress::Blocked => break,
+            }
+        }
+        Ok(())
+    }
+
+    fn send_fact(&mut self) -> Result<SendProgress, ClientFault> {
+        let Some(pending) = self.facts.front() else {
+            return Ok(SendProgress::Idle);
+        };
+        let control = pending.control();
+        let barrier = matches!(
+            control,
+            ClientControl::AuditFrozen { .. } | ClientControl::AuditEnded { .. }
+        );
+        let notification = barrier.then(|| control.clone());
+        if !send_one(&mut self.link, control)? {
+            return Ok(SendProgress::Blocked);
+        }
+        self.facts.pop();
+        if let Some(control) = notification {
+            self.audit
+                .as_mut()
+                .ok_or(ClientFault::AuditProtocol)?
+                .sent(&control)?;
+        }
+        Ok(SendProgress::Sent)
+    }
+
+    fn send_page(&mut self) -> Result<SendProgress, ClientFault> {
+        let Some(audit) = &mut self.audit else {
+            return Ok(SendProgress::Idle);
+        };
+        let Some(control) = audit.take_page() else {
+            return Ok(SendProgress::Idle);
+        };
+        let (offset, len) = match &control {
+            ClientControl::AuditPage {
+                offset, entries, ..
+            } => (*offset, entries.len()),
+            _ => return Err(ClientFault::AuditProtocol),
+        };
+        let Link::Online(transport) = &mut self.link else {
+            audit.return_page(control);
+            return Ok(SendProgress::Blocked);
+        };
+        match transport.try_send(control) {
+            Ok(()) => {
+                audit.page_sent(offset, len)?;
+                Ok(SendProgress::Sent)
+            }
+            Err(SendRejected::Full(control)) => {
+                audit.return_page(control);
+                Ok(SendProgress::Blocked)
+            }
+            Err(SendRejected::TooLarge(_)) => Err(ClientFault::MessageTooLarge),
+            Err(SendRejected::Disconnected(_)) => {
+                self.link = Link::Disconnected;
+                Ok(SendProgress::Blocked)
+            }
+        }
+    }
+
+    fn send_group_control(&mut self) -> Result<SendProgress, ClientFault> {
         let mut order: Vec<_> = self
             .groups
             .iter()
             .map(|(&id, group)| (group.replica.subscription().serial(), id))
             .collect();
         order.sort_unstable();
-        let mut budget = self.limits.send_control.get();
-        // 已采用事实先于任何订阅退役，采用后同帧移动也不会丢失旧生命周期的回执。
-        while let Some(pending) = self.facts.front() {
-            if budget == 0 {
-                return Ok(());
-            }
-            if !send_one(&mut self.link, pending.control())? {
-                return Ok(());
-            }
-            self.facts.pop();
-            budget -= 1;
+        if order.is_empty() {
+            return Ok(SendProgress::Idle);
         }
-        for (_, id) in order {
-            let Some(group) = self.groups.get_mut(&id) else {
-                continue;
-            };
-            let desired = group.desired.map(|_| group.replica.subscription());
-            if group.sent != desired
-                && let Some(sent) = group.sent
+        let start = self.group_cursor % order.len();
+        for offset in 0..order.len() {
+            let index = (start + offset) % order.len();
+            let id = order[index].1;
+            if self
+                .audit
+                .as_ref()
+                .is_some_and(|audit| audit.group == Some(id))
             {
-                if budget == 0 {
-                    break;
+                continue;
+            }
+            if let Some(control) = self.group_control(id) {
+                if !send_one(&mut self.link, control.clone())? {
+                    return Ok(SendProgress::Blocked);
                 }
-                let control = if group.resync_retirement {
+                self.group_cursor = if matches!(control, ClientControl::Subscribe { .. }) {
+                    0
+                } else {
+                    index + 1
+                };
+                self.group_control_sent(id, &control)?;
+                return Ok(SendProgress::Sent);
+            }
+        }
+        Ok(SendProgress::Idle)
+    }
+
+    fn group_control(&mut self, id: GroupId) -> Option<ClientControl> {
+        let group = self.groups.get(&id)?;
+        let desired = group.desired.map(|_| group.replica.subscription());
+        if (group.sent != desired
+            || matches!(
+                group.retirement,
+                Retirement::DeferredRecovery | Retirement::DeferredRestart
+            ))
+            && let Some(sent) = group.sent
+        {
+            if self.facts.contains_subscription(sent) {
+                return None;
+            }
+            return Some(
+                if matches!(
+                    group.retirement,
+                    Retirement::Resync | Retirement::DeferredRecovery
+                ) {
                     ClientControl::Resync(sent)
                 } else {
                     ClientControl::Cancel(sent)
-                };
-                if !send_one(&mut self.link, control)? {
-                    break;
-                }
-                group.sent = None;
-                group.sent_interest = None;
-                group.resync_retirement = false;
-                budget -= 1;
+                },
+            );
+        }
+        if let Some(interest) = group.desired {
+            if group
+                .sent
+                .is_some_and(|sent| self.facts.contains_subscription(sent))
+            {
+                return None;
             }
-            if let Some(interest) = group.desired {
-                if group.sent.is_none() || group.sent_interest != Some(interest) {
-                    if budget == 0 {
-                        break;
+            if group.sent.is_none() || group.sent_interest != Some(interest) {
+                let subscription = group.replica.subscription();
+                if group.sent.is_none() {
+                    // 新订阅仍按已分配序号发送，避免其他组先发更高身份使本组被服务端过滤。
+                    if self.groups.iter().any(|(&other_id, other)| {
+                        let auditing = self
+                            .audit
+                            .as_ref()
+                            .is_some_and(|audit| audit.group == Some(other_id));
+                        other.desired.is_some()
+                            && other.sent != Some(other.replica.subscription())
+                            && !matches!(
+                                other.retirement,
+                                Retirement::DeferredRestart | Retirement::DeferredRecovery
+                            )
+                            && !auditing
+                            && other.replica.subscription().serial() < subscription.serial()
+                    }) {
+                        return None;
                     }
-                    let subscription = group.replica.subscription();
-                    let control = if group.sent.is_some() {
-                        ClientControl::UpdateInterest {
-                            subscription,
-                            load: interest.load,
-                            retention: interest.retention,
-                            priority: interest.priority,
-                        }
-                    } else {
-                        ClientControl::Subscribe {
-                            subscription,
-                            load: interest.load,
-                            retention: interest.retention,
-                            priority: interest.priority,
-                        }
-                    };
-                    if !send_one(&mut self.link, control)? {
-                        break;
-                    }
-                    group.sent = Some(subscription);
-                    group.sent_interest = Some(interest);
-                    budget -= 1;
+                    return Some(ClientControl::Subscribe {
+                        subscription,
+                        load: interest.load,
+                        retention: interest.retention,
+                        priority: interest.priority,
+                    });
                 }
-                if group.sent == Some(group.replica.subscription()) {
-                    while let Some(control) = group.replica.next_repair() {
-                        if budget == 0 {
-                            return Ok(());
-                        }
-                        if !send_one(&mut self.link, control.clone())? {
-                            return Ok(());
-                        }
-                        group.replica.repair_sent(&control);
-                        budget -= 1;
-                    }
-                }
-            } else if group.sent.is_none() {
-                self.groups.remove(&id);
+                return Some(ClientControl::UpdateInterest {
+                    subscription,
+                    load: interest.load,
+                    retention: interest.retention,
+                    priority: interest.priority,
+                });
             }
+            return group.replica.next_repair();
+        }
+        if group.sent.is_none() {
+            self.groups.remove(&id);
+        }
+        None
+    }
+
+    fn group_control_sent(
+        &mut self,
+        id: GroupId,
+        control: &ClientControl,
+    ) -> Result<(), ClientFault> {
+        match control {
+            ClientControl::Cancel(_) | ClientControl::Resync(_) => {
+                let recovery = self
+                    .groups
+                    .get(&id)
+                    .is_some_and(|group| group.retirement == Retirement::DeferredRecovery);
+                let restart = self
+                    .groups
+                    .get(&id)
+                    .is_some_and(|group| group.retirement == Retirement::DeferredRestart);
+                if recovery || restart {
+                    if recovery
+                        && self.groups.get(&id).is_some_and(|group| {
+                            group.attempts >= self.limits.resync_attempts.get()
+                        })
+                    {
+                        return Err(ClientFault::ResyncLimit { group: id });
+                    }
+                    let subscription = self.allocate().ok_or(ClientFault::CounterExhausted)?;
+                    let group = self.groups.get_mut(&id).ok_or(ClientFault::AuditProtocol)?;
+                    group
+                        .replica
+                        .restart(subscription)
+                        .map_err(|error| ClientFault::Replica { group: id, error })?;
+                    group.attempts += usize::from(recovery);
+                }
+                if let Some(group) = self.groups.get_mut(&id) {
+                    group.sent = None;
+                    group.sent_interest = None;
+                    group.retirement = Retirement::None;
+                    group.audit_retiring = false;
+                    if group.desired.is_none() {
+                        self.groups.remove(&id);
+                    }
+                }
+            }
+            ClientControl::Subscribe {
+                subscription,
+                load,
+                retention,
+                priority,
+            }
+            | ClientControl::UpdateInterest {
+                subscription,
+                load,
+                retention,
+                priority,
+            } => {
+                let group = self.groups.get_mut(&id).ok_or(ClientFault::AuditProtocol)?;
+                group.sent = Some(*subscription);
+                group.sent_interest = Some(Interest {
+                    load: *load,
+                    retention: *retention,
+                    priority: *priority,
+                });
+            }
+            ClientControl::MissingBase { .. } => {
+                if let Some(group) = self.groups.get_mut(&id) {
+                    group.replica.repair_sent(control);
+                }
+            }
+            _ => return Err(ClientFault::AuditProtocol),
         }
         Ok(())
     }
+}
+
+enum SendProgress {
+    Sent,
+    Idle,
+    Blocked,
 }
 
 fn send_one(link: &mut Link, message: ClientControl) -> Result<bool, ClientFault> {
@@ -587,7 +966,17 @@ mod tests {
             epoch: RunEpoch::FIRST,
         };
         let content = Arc::new(content::compile(&[]).unwrap());
+        let replica = ReplicaLimits {
+            pending_batches: count,
+            chunks_per_batch: count,
+            staged_chunks: count,
+            staged_bytes: queue.bytes,
+            confirmed_chunks: count,
+            confirmed_bytes: queue.bytes,
+            max_wait: std::time::Duration::from_secs(5),
+        };
         let limits = ClientLimits {
+            audit: crate::ClientAuditLimits::for_replica(replica).unwrap(),
             groups: min,
             pending_facts: count,
             pending_fact_bytes: queue.bytes,
@@ -595,15 +984,7 @@ mod tests {
             receive_chunks: count,
             send_control: count,
             resync_attempts: min,
-            replica: ReplicaLimits {
-                pending_batches: count,
-                chunks_per_batch: count,
-                staged_chunks: count,
-                staged_bytes: queue.bytes,
-                confirmed_chunks: count,
-                confirmed_bytes: queue.bytes,
-                max_wait: std::time::Duration::from_secs(5),
-            },
+            replica,
         };
         let mut client = ClientSession::new(
             run,
@@ -654,6 +1035,21 @@ mod tests {
         (client, server, subscription, key)
     }
 
+    // 已发生前缀由下一事实号唯一派生，初始、常规和耗尽边界均不另存水位。
+    #[test]
+    fn produced_fact_prefix_is_derived_from_the_next_number() {
+        let (mut client, _server, _, _) = established_client();
+        for (next, expected) in [
+            (Some(NonZeroU64::MIN), None),
+            (NonZeroU64::new(2), Some(NonZeroU64::MIN)),
+            (Some(NonZeroU64::MAX), NonZeroU64::new(u64::MAX - 1)),
+            (None, Some(NonZeroU64::MAX)),
+        ] {
+            client.next_fact = next;
+            assert_eq!(client.fact_prefix(), expected);
+        }
+    }
+
     // 最后事实号可分配给已发生的丢弃，待发槽占用此号后不能再采用新事实。
     #[test]
     fn final_fact_sequence_is_reserved_before_mutating_held_state() {
@@ -661,6 +1057,7 @@ mod tests {
         client.next_fact = Some(NonZeroU64::MAX);
         assert_eq!(client.discard(GroupId(0), vec![key]), Ok(1));
         assert!(client.next_fact.is_none());
+        assert_eq!(client.fact_prefix(), Some(NonZeroU64::MAX));
         assert!(matches!(
             client.facts.front().unwrap().control(),
             ClientControl::Discarded {
@@ -749,6 +1146,7 @@ mod tests {
     fn only_successful_adoption_advances_the_produced_fact_prefix() {
         let (mut client, mut server, subscription, _) = established_client();
         let expected = client.next_fact;
+        let prefix = client.fact_prefix();
         let batch = net::BatchId::new(subscription, NonZeroU64::new(2).unwrap());
         let run = client.run;
         server
@@ -773,6 +1171,7 @@ mod tests {
             Ok(AdoptOutcome::Stale)
         );
         assert_eq!(client.next_fact, expected);
+        assert_eq!(client.fact_prefix(), prefix);
         assert!(client.facts.front().is_none());
         let candidate = client.prepare(GroupId(0), now).unwrap().unwrap();
         assert!(matches!(
@@ -794,12 +1193,14 @@ mod tests {
         let bytes = size_of::<crate::facts::QueuedFact>() + size_of::<ChunkKey>();
         client.limits.pending_fact_bytes = NonZeroUsize::new(bytes - 1).unwrap();
         let expected = client.next_fact;
+        let prefix = client.fact_prefix();
         let old = Arc::clone(client.replica(GroupId(0)).unwrap().confirmed());
         assert_eq!(
             client.discard(GroupId(0), vec![key]),
             Err(ClientError::FactCapacity)
         );
         assert_eq!(client.next_fact, expected);
+        assert_eq!(client.fact_prefix(), prefix);
         assert!(client.facts.front().is_none());
         assert!(Arc::ptr_eq(
             client.replica(GroupId(0)).unwrap().confirmed(),
@@ -831,6 +1232,569 @@ mod tests {
         assert!(matches!(old.snapshot(key), voxel::Lookup::Known(_)));
     }
 
+    // 单组冻结暂停采用与丢弃，其他组新事实可越过未完成的摘要构建继续发送。
+    #[test]
+    fn audit_freezes_one_group_without_blocking_other_facts() {
+        let (mut client, mut server, subscription, key) = established_client();
+        client.limits.groups = NonZeroUsize::new(2).unwrap();
+        client.limits.audit.entries_per_tick = NonZeroUsize::MIN;
+        let bounds = VoxelBox::new(key.origin(), key.origin()).unwrap();
+        let other = client.request(GroupId(1), bounds, bounds, 0).unwrap();
+        client.send();
+        assert!(
+            matches!(server.try_receive().unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == other)
+        );
+        let batch = net::BatchId::new(other, NonZeroU64::MIN);
+        server
+            .try_send_control(ServerControl::Manifest(
+                net::BatchManifest::new(
+                    batch,
+                    net::BatchChange::Snapshot {
+                        at: world_state::CommitPoint::baseline(client.run),
+                    },
+                    Vec::new(),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        client.receive(Instant::now());
+        let other_candidate = client.prepare(GroupId(1), Instant::now()).unwrap().unwrap();
+        let boundary = client
+            .replica(GroupId(0))
+            .unwrap()
+            .confirmed()
+            .holding_boundary()
+            .unwrap();
+        let round = AuditId::new(subscription, NonZeroU64::MIN);
+        server
+            .try_send_control(ServerControl::AuditBegin { round, boundary })
+            .unwrap();
+        client.receive(Instant::now());
+        assert!(
+            client
+                .prepare(GroupId(0), Instant::now())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            client.discard(GroupId(0), vec![key]),
+            Err(ClientError::AuditFrozen)
+        );
+        assert_eq!(
+            client.adopt(GroupId(1), other_candidate, Instant::now()),
+            Ok(AdoptOutcome::Applied(batch))
+        );
+        client.send();
+        assert!(
+            matches!(server.try_receive().unwrap(), ClientControl::Installed { fact, batch: actual, .. } if fact.get() == 2 && actual == batch)
+        );
+        assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+        client.send();
+        assert!(
+            matches!(server.try_receive().unwrap(), ClientControl::AuditFrozen { round: actual, through, .. } if actual == round && through.map(NonZeroU64::get) == Some(2))
+        );
+        assert_eq!(client.next_fact.map(NonZeroU64::get), Some(3));
+    }
+
+    // 冻结屏障在真实背压下保留原F，分页按credit复制并保持原事实前缀。
+    #[test]
+    fn audit_barrier_and_page_survive_transport_backpressure() {
+        let (mut client, mut server, subscription, _) = established_client();
+        let boundary = client
+            .replica(GroupId(0))
+            .unwrap()
+            .confirmed()
+            .holding_boundary()
+            .unwrap();
+        let round = AuditId::new(subscription, NonZeroU64::MIN);
+        server
+            .try_send_control(ServerControl::AuditBegin { round, boundary })
+            .unwrap();
+        client.receive(Instant::now());
+        let blocker = ClientControl::Cancel(subscription);
+        let Link::Online(transport) = &mut client.link else {
+            panic!("在线连接");
+        };
+        for _ in 0..8 {
+            transport.try_send(blocker.clone()).unwrap();
+        }
+        client.send();
+        client.send();
+        assert!(
+            matches!(client.facts.front().unwrap().control(), ClientControl::AuditFrozen { through: Some(value), .. } if value == NonZeroU64::MIN)
+        );
+        for _ in 0..8 {
+            assert_eq!(server.try_receive().unwrap(), blocker);
+        }
+        client.send();
+        let ClientControl::AuditFrozen {
+            digest, through, ..
+        } = server.try_receive().unwrap()
+        else {
+            panic!("摘要屏障");
+        };
+        assert_eq!(through, Some(NonZeroU64::MIN));
+        assert_eq!(digest.count(), 1);
+        server
+            .try_send_control(ServerControl::AuditRead {
+                round,
+                offset: 0,
+                credit: std::num::NonZeroU32::MIN,
+            })
+            .unwrap();
+        client.receive(Instant::now());
+        client.send();
+        let ClientControl::AuditPage {
+            round: actual,
+            offset,
+            entries,
+        } = server.try_receive().unwrap()
+        else {
+            panic!("持有页");
+        };
+        assert_eq!(actual, round);
+        assert_eq!(offset, 0);
+        assert_eq!(entries.len(), 1);
+        let mut builder = net::HoldingDigestBuilder::new(client.content.id(), boundary);
+        builder.push(entries[0]).unwrap();
+        assert_eq!(builder.finish(), digest);
+        server
+            .try_send_control(ServerControl::AuditFinish {
+                round,
+                outcome: AuditOutcome::Reconciled,
+            })
+            .unwrap();
+        client.receive(Instant::now());
+        client.send();
+        assert_eq!(
+            server.try_receive().unwrap(),
+            ClientControl::AuditEnded {
+                round,
+                end: net::AuditEnd::Finished
+            }
+        );
+        server
+            .try_send_control(ServerControl::AuditClosed {
+                round,
+                outcome: AuditOutcome::Reconciled,
+            })
+            .unwrap();
+        client.receive(Instant::now());
+        assert!(client.audit.is_none());
+        assert_eq!(client.next_fact.map(NonZeroU64::get), Some(2));
+    }
+
+    fn establish_other_empty_group(
+        client: &mut ClientSession,
+        server: &mut net::LocalServer,
+        key: ChunkKey,
+    ) -> SubscriptionId {
+        client.limits.groups = NonZeroUsize::new(2).unwrap();
+        let bounds = VoxelBox::new(key.origin(), key.origin()).unwrap();
+        let other = client.request(GroupId(1), bounds, bounds, 0).unwrap();
+        client.send();
+        server.try_receive().unwrap();
+        server
+            .try_send_control(ServerControl::Manifest(
+                net::BatchManifest::new(
+                    net::BatchId::new(other, NonZeroU64::MIN),
+                    net::BatchChange::Snapshot {
+                        at: world_state::CommitPoint::baseline(client.run),
+                    },
+                    Vec::new(),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        client.receive(Instant::now());
+        let candidate = client.prepare(GroupId(1), Instant::now()).unwrap().unwrap();
+        client.adopt(GroupId(1), candidate, Instant::now()).unwrap();
+        client.send();
+        server.try_receive().unwrap();
+        other
+    }
+
+    // 持续小事实只能使用轮到自己的服务机会，大页遇字节背压后仍须等到足够发送空间。
+    #[test]
+    fn audit_page_makes_progress_while_other_groups_produce_small_facts() {
+        let (mut client, mut server, subscription, key) = established_client();
+        let other = establish_other_empty_group(&mut client, &mut server, key);
+        let boundary = client
+            .replica(GroupId(0))
+            .unwrap()
+            .confirmed()
+            .holding_boundary()
+            .unwrap();
+        let round = AuditId::new(subscription, NonZeroU64::MIN);
+        server
+            .try_send_control(ServerControl::AuditBegin { round, boundary })
+            .unwrap();
+        client.receive(Instant::now());
+        client.send();
+        assert!(matches!(
+            server.try_receive().unwrap(),
+            ClientControl::AuditFrozen { .. }
+        ));
+        let bytes = size_of::<ClientControl>() + size_of::<net::HoldingEntry>();
+        let queue = net::QueueLimits {
+            messages: NonZeroUsize::new(16).unwrap(),
+            bytes: NonZeroUsize::new(bytes).unwrap(),
+        };
+        let (transport, next_server) = net::local_connection(net::LocalLimits {
+            requests: queue,
+            control: queue,
+            chunks: queue,
+        });
+        client.link = Link::Online(Box::new(transport));
+        server = next_server;
+        server
+            .try_send_control(ServerControl::AuditRead {
+                round,
+                offset: 0,
+                credit: std::num::NonZeroU32::MIN,
+            })
+            .unwrap();
+        client.receive(Instant::now());
+        let Link::Online(transport) = &mut client.link else {
+            panic!("在线连接");
+        };
+        let queued = bytes / size_of::<ClientControl>();
+        for _ in 0..queued {
+            transport
+                .try_send(ClientControl::Cancel(subscription))
+                .unwrap();
+        }
+        client.send_class = 1;
+        client.send();
+        let mut delivered = false;
+        for seq in 1..=16 {
+            if matches!(
+                server.try_receive().unwrap(),
+                ClientControl::AuditPage { .. }
+            ) {
+                delivered = true;
+                break;
+            }
+            server
+                .try_send_control(ServerControl::Manifest(
+                    net::BatchManifest::new(
+                        net::BatchId::new(other, NonZeroU64::new(seq + 1).unwrap()),
+                        net::BatchChange::Delta {
+                            base: world_state::CommitPoint::new(
+                                client.run,
+                                world_state::CommitSeq::new(seq - 1),
+                            ),
+                            target: world_state::CommitPoint::new(
+                                client.run,
+                                world_state::CommitSeq::new(seq),
+                            ),
+                        },
+                        Vec::new(),
+                    )
+                    .unwrap(),
+                ))
+                .unwrap();
+            client.receive(Instant::now());
+            if let Some(candidate) = client.prepare(GroupId(1), Instant::now()).unwrap() {
+                client.adopt(GroupId(1), candidate, Instant::now()).unwrap();
+            }
+            client.send();
+        }
+        assert!(delivered, "持续小事实不应耗尽大页积累字节空间的机会");
+    }
+
+    // 审计取消的重请求不预分配身份，结束屏障与旧Cancel完成后才接受新生命周期。
+    #[test]
+    fn cancelled_audit_retires_before_accepting_a_new_subscription() {
+        let (mut client, mut server, subscription, key) = established_client();
+        let boundary = client
+            .replica(GroupId(0))
+            .unwrap()
+            .confirmed()
+            .holding_boundary()
+            .unwrap();
+        let round = AuditId::new(subscription, NonZeroU64::MIN);
+        server
+            .try_send_control(ServerControl::AuditBegin { round, boundary })
+            .unwrap();
+        client.receive(Instant::now());
+        assert!(client.cancel(GroupId(0)));
+        let bounds = VoxelBox::new(key.origin(), key.origin()).unwrap();
+        let next = client.next_serial;
+        assert_eq!(
+            client.request(GroupId(0), bounds, bounds, 0),
+            Err(ClientError::AuditRetiring)
+        );
+        assert_eq!(client.next_serial, next);
+        client.send();
+        assert_eq!(
+            server.try_receive().unwrap(),
+            ClientControl::AuditEnded {
+                round,
+                end: net::AuditEnd::Stopped(AuditStop::Cancelled)
+            }
+        );
+        server
+            .try_send_control(ServerControl::AuditClosed {
+                round,
+                outcome: AuditOutcome::Aborted(AuditStop::Cancelled),
+            })
+            .unwrap();
+        client.receive(Instant::now());
+        assert_eq!(
+            client.request(GroupId(0), bounds, bounds, 0),
+            Err(ClientError::AuditRetiring)
+        );
+        client.send();
+        assert_eq!(
+            server.try_receive().unwrap(),
+            ClientControl::Cancel(subscription)
+        );
+        let new = client.request(GroupId(0), bounds, bounds, 0).unwrap();
+        assert_ne!(new, subscription);
+        client.send();
+        assert!(
+            matches!(server.try_receive().unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == new)
+        );
+    }
+
+    // 已预分配的新订阅遇到旧Begin后放弃旧号，其他组可先发更高号，退役后重分配更高身份。
+    #[test]
+    fn late_old_audit_rebinds_a_preallocated_subscription_after_other_groups() {
+        let (mut client, mut server, old, key) = established_client();
+        client.limits.groups = NonZeroUsize::new(2).unwrap();
+        let boundary = client
+            .replica(GroupId(0))
+            .unwrap()
+            .confirmed()
+            .holding_boundary()
+            .unwrap();
+        let bounds = VoxelBox::new(key.origin(), key.origin()).unwrap();
+        client.cancel(GroupId(0));
+        let abandoned = client.request(GroupId(0), bounds, bounds, 0).unwrap();
+        let other = client.request(GroupId(1), bounds, bounds, 0).unwrap();
+        assert!(abandoned.serial() < other.serial());
+        let round = AuditId::new(old, NonZeroU64::MIN);
+        server
+            .try_send_control(ServerControl::AuditBegin { round, boundary })
+            .unwrap();
+        client.receive(Instant::now());
+        client.send();
+        let controls: Vec<_> = std::iter::from_fn(|| server.try_receive().ok()).collect();
+        assert!(controls.contains(&ClientControl::AuditEnded {
+            round,
+            end: net::AuditEnd::Stopped(AuditStop::Cancelled)
+        }));
+        assert!(controls.iter().any(|control| matches!(control, ClientControl::Subscribe { subscription, .. } if *subscription == other)));
+        assert!(!controls.iter().any(|control| matches!(control, ClientControl::Subscribe { subscription, .. } if *subscription == abandoned)));
+        server
+            .try_send_control(ServerControl::AuditClosed {
+                round,
+                outcome: AuditOutcome::Aborted(AuditStop::Cancelled),
+            })
+            .unwrap();
+        client.receive(Instant::now());
+        client.send();
+        assert_eq!(server.try_receive().unwrap(), ClientControl::Cancel(old));
+        let ClientControl::Subscribe {
+            subscription: rebound,
+            ..
+        } = server.try_receive().unwrap()
+        else {
+            panic!("退役后的新订阅");
+        };
+        assert!(rebound.serial() > other.serial());
+        assert_eq!(client.replica(GroupId(0)).unwrap().subscription(), rebound);
+        assert_eq!(client.groups[&GroupId(0)].attempts, 0);
+    }
+
+    // 旧Cancel已经发出且组已移除后，迟到Begin仍按旧身份完成有界结束握手。
+    #[test]
+    fn late_audit_begin_after_cancel_uses_an_orphan_round() {
+        let (mut client, mut server, subscription, _) = established_client();
+        let boundary = client
+            .replica(GroupId(0))
+            .unwrap()
+            .confirmed()
+            .holding_boundary()
+            .unwrap();
+        let round = AuditId::new(subscription, NonZeroU64::MIN);
+        client.cancel(GroupId(0));
+        client.send();
+        assert_eq!(
+            server.try_receive().unwrap(),
+            ClientControl::Cancel(subscription)
+        );
+        assert_eq!(client.group_count(), 0);
+        server
+            .try_send_control(ServerControl::AuditBegin { round, boundary })
+            .unwrap();
+        client.receive(Instant::now());
+        client.send();
+        assert_eq!(
+            server.try_receive().unwrap(),
+            ClientControl::AuditEnded {
+                round,
+                end: net::AuditEnd::Stopped(AuditStop::Cancelled)
+            }
+        );
+        server
+            .try_send_control(ServerControl::AuditClosed {
+                round,
+                outcome: AuditOutcome::Aborted(AuditStop::Cancelled),
+            })
+            .unwrap();
+        client.receive(Instant::now());
+        assert!(client.audit.is_none());
+        assert_eq!(client.status(), ConnectionStatus::Online);
+    }
+
+    // 审计实际布局峰值恰好足够时可冻结，少一字节只结束本轮且保留确认状态。
+    #[test]
+    fn audit_metadata_budget_accepts_exact_charge_and_rejects_one_byte_less() {
+        for short in [false, true] {
+            let (mut client, mut server, subscription, _) = established_client();
+            let boundary = client
+                .replica(GroupId(0))
+                .unwrap()
+                .confirmed()
+                .holding_boundary()
+                .unwrap();
+            let required = crate::ClientAuditLimits::required_bytes(
+                client.limits.replica,
+                1,
+                client.limits.audit.page_entries.get() as usize,
+            )
+            .unwrap();
+            client.limits.audit.metadata_bytes =
+                NonZeroUsize::new(required - usize::from(short)).unwrap();
+            let round = AuditId::new(subscription, NonZeroU64::MIN);
+            client.begin_audit(round, boundary, Instant::now()).unwrap();
+            client.send();
+            let control = server.try_receive().unwrap();
+            if short {
+                assert_eq!(
+                    control,
+                    ClientControl::AuditEnded {
+                        round,
+                        end: net::AuditEnd::Stopped(AuditStop::Capacity)
+                    }
+                );
+            } else {
+                assert!(
+                    matches!(control, ClientControl::AuditFrozen { round: actual, .. } if actual == round)
+                );
+            }
+            assert_eq!(
+                client
+                    .replica(GroupId(0))
+                    .unwrap()
+                    .confirmed()
+                    .holding_boundary(),
+                Some(boundary)
+            );
+            assert_eq!(client.fact_prefix(), Some(NonZeroU64::MIN));
+        }
+    }
+
+    // 精确预算以下只停止审计，目标确认与其他生命周期保留，结束握手无法推进则有固定超时。
+    #[test]
+    fn audit_capacity_and_absolute_timeout_end_without_producing_facts() {
+        let (mut client, mut server, subscription, _) = established_client();
+        let boundary = client
+            .replica(GroupId(0))
+            .unwrap()
+            .confirmed()
+            .holding_boundary()
+            .unwrap();
+        let round = AuditId::new(subscription, NonZeroU64::MIN);
+        client.limits.audit.metadata_bytes = NonZeroUsize::MIN;
+        let before = Arc::clone(client.replica(GroupId(0)).unwrap().confirmed());
+        let now = Instant::now();
+        client.begin_audit(round, boundary, now).unwrap();
+        client.send();
+        assert_eq!(
+            server.try_receive().unwrap(),
+            ClientControl::AuditEnded {
+                round,
+                end: net::AuditEnd::Stopped(AuditStop::Capacity)
+            }
+        );
+        assert!(Arc::ptr_eq(
+            client.replica(GroupId(0)).unwrap().confirmed(),
+            &before
+        ));
+        assert_eq!(client.next_fact.map(NonZeroU64::get), Some(2));
+        let mut audit = client.audit.take().unwrap();
+        assert_eq!(
+            audit.advance(
+                now + client.limits.audit.max_duration * 2,
+                client.limits.audit,
+                client.fact_prefix(),
+                &mut client.facts
+            ),
+            Err(ClientFault::AuditTimedOut)
+        );
+    }
+
+    // 断连后仍按原发送更新预算清理审计输入和树，失败状态与最后确认视图保持不变。
+    #[test]
+    fn disconnected_audit_retires_without_reactivating_the_connection() {
+        let (mut client, _server, subscription, _) = established_client();
+        client.limits.audit.entries_per_tick = NonZeroUsize::MIN;
+        let old = Arc::clone(client.replica(GroupId(0)).unwrap().confirmed());
+        let round = AuditId::new(subscription, NonZeroU64::MIN);
+        client
+            .begin_audit(round, old.holding_boundary().unwrap(), Instant::now())
+            .unwrap();
+        client.send();
+        assert!(client.audit.is_some());
+        client.disconnect();
+        for _ in 0..8 {
+            client.send();
+        }
+        assert!(client.audit.is_none());
+        assert_eq!(client.status(), ConnectionStatus::Disconnected);
+        assert!(Arc::ptr_eq(
+            client.replica(GroupId(0)).unwrap().confirmed(),
+            &old
+        ));
+    }
+
+    // 不匹配的credit和offset不进入复制状态，正式连接在协议错误时结束。
+    #[test]
+    fn audit_rejects_out_of_order_page_credit() {
+        let (mut client, mut server, subscription, _) = established_client();
+        let boundary = client
+            .replica(GroupId(0))
+            .unwrap()
+            .confirmed()
+            .holding_boundary()
+            .unwrap();
+        let round = AuditId::new(subscription, NonZeroU64::MIN);
+        server
+            .try_send_control(ServerControl::AuditBegin { round, boundary })
+            .unwrap();
+        client.receive(Instant::now());
+        client.send();
+        assert!(matches!(
+            server.try_receive().unwrap(),
+            ClientControl::AuditFrozen { .. }
+        ));
+        server
+            .try_send_control(ServerControl::AuditRead {
+                round,
+                offset: 1,
+                credit: std::num::NonZeroU32::MIN,
+            })
+            .unwrap();
+        client.receive(Instant::now());
+        assert_eq!(
+            client.status(),
+            ConnectionStatus::Failed(ClientFault::AuditProtocol)
+        );
+    }
+
     // 最后一个订阅号可使用且耗尽后保留原需求而不回绕。
     #[test]
     fn final_subscription_id_is_usable_and_exhaustion_preserves_interest_without_wrapping() {
@@ -844,7 +1808,17 @@ mod tests {
             control: queue,
             chunks: queue,
         });
+        let replica = ReplicaLimits {
+            pending_batches: min,
+            chunks_per_batch: min,
+            staged_chunks: min,
+            staged_bytes: min,
+            confirmed_chunks: min,
+            confirmed_bytes: min,
+            max_wait: std::time::Duration::from_secs(1),
+        };
         let limits = ClientLimits {
+            audit: crate::ClientAuditLimits::for_replica(replica).unwrap(),
             groups: min,
             pending_facts: min,
             pending_fact_bytes: NonZeroUsize::new(1_000_000).unwrap(),
@@ -852,15 +1826,7 @@ mod tests {
             receive_chunks: min,
             send_control: min,
             resync_attempts: min,
-            replica: ReplicaLimits {
-                pending_batches: min,
-                chunks_per_batch: min,
-                staged_chunks: min,
-                staged_bytes: min,
-                confirmed_chunks: min,
-                confirmed_bytes: min,
-                max_wait: std::time::Duration::from_secs(1),
-            },
+            replica,
         };
         let run = WorldRun {
             world: WorldId::new(uuid::Uuid::from_u128(1)),

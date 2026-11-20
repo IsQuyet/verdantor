@@ -95,7 +95,7 @@ fn server_config(
     run: WorldRun,
     task_capacity: NonZeroUsize,
     view_distance: ViewDistance,
-) -> Result<ServerConfig, TryFromIntError> {
+) -> Result<ServerConfig, crate::error::ServerConfigError> {
     let input_chunks = view_distance.input_chunks();
     Ok(ServerConfig {
         run,
@@ -119,13 +119,19 @@ fn server_config(
             connections: NonZeroUsize::MIN,
             subscriptions_per_connection: NonZeroUsize::MIN,
             held_chunks_per_subscription: NonZeroUsize::try_from(input_chunks)?,
+            audit: host::HostAuditLimits::for_capacity(
+                NonZeroUsize::try_from(input_chunks)?,
+                MAX_WAIT,
+            )?,
             pending_payload_bytes: NonZeroUsize::try_from(128 * MIB)?,
             max_wait: MAX_WAIT,
         },
     })
 }
 
-fn client_limits(view_distance: ViewDistance) -> Result<ClientLimits, TryFromIntError> {
+fn client_limits(
+    view_distance: ViewDistance,
+) -> Result<ClientLimits, crate::error::ClientConfigError> {
     let input_chunks = view_distance.input_chunks();
     let groups = NonZeroUsize::MIN;
     let pending_batches = NonZeroUsize::try_from(2_usize)?;
@@ -134,7 +140,17 @@ fn client_limits(view_distance: ViewDistance) -> Result<ClientLimits, TryFromInt
         pending_facts.get()
             * (size_of::<net::ClientControl>() + input_chunks * size_of::<space::ChunkKey>()),
     )?;
+    let replica = ReplicaLimits {
+        pending_batches,
+        chunks_per_batch: NonZeroUsize::try_from(input_chunks)?,
+        staged_chunks: NonZeroUsize::try_from(2 * input_chunks)?,
+        staged_bytes: NonZeroUsize::try_from(128 * MIB)?,
+        confirmed_chunks: NonZeroUsize::try_from(input_chunks)?,
+        confirmed_bytes: NonZeroUsize::try_from(128 * MIB)?,
+        max_wait: MAX_WAIT,
+    };
     Ok(ClientLimits {
+        audit: replica::ClientAuditLimits::for_replica(replica)?,
         groups,
         pending_facts,
         pending_fact_bytes,
@@ -142,15 +158,7 @@ fn client_limits(view_distance: ViewDistance) -> Result<ClientLimits, TryFromInt
         receive_chunks: NonZeroUsize::try_from(32_usize)?,
         send_control: NonZeroUsize::try_from(4_usize)?,
         resync_attempts: NonZeroUsize::try_from(2_usize)?,
-        replica: ReplicaLimits {
-            pending_batches,
-            chunks_per_batch: NonZeroUsize::try_from(input_chunks)?,
-            staged_chunks: NonZeroUsize::try_from(2 * input_chunks)?,
-            staged_bytes: NonZeroUsize::try_from(128 * MIB)?,
-            confirmed_chunks: NonZeroUsize::try_from(input_chunks)?,
-            confirmed_bytes: NonZeroUsize::try_from(128 * MIB)?,
-            max_wait: MAX_WAIT,
-        },
+        replica,
     })
 }
 

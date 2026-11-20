@@ -3,6 +3,8 @@ use std::{num::NonZeroUsize, time::Duration};
 use world::ResidencyLimits;
 use world_state::WorldRun;
 
+use crate::HostAuditLimits;
+
 /// 每次模拟 tick 的有限工作量，连接工作预算逐连接公平分配。
 #[derive(Debug, Clone, Copy)]
 pub struct TickBudget {
@@ -38,6 +40,8 @@ pub struct SessionLimits {
     ///
     /// 部分采用、无关世界提交和优先级或滞回更新不为持续缺失的需求续期。
     pub max_wait: Duration,
+    /// 持有账审计逐连接隔离的工作、内存和等待预算。
+    pub audit: HostAuditLimits,
 }
 
 /// 服务端 App 的装配参数，两种进程部署方式共用，不含集成模式开关。

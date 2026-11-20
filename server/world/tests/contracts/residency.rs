@@ -21,6 +21,22 @@ fn saved() -> SavedWatermark {
     SavedWatermark::baseline(run())
 }
 
+// 内容解释身份由生成器提供，空驻留和实际载入使用同一上下文。
+#[test]
+fn content_identity_is_available_before_any_chunk_becomes_resident() {
+    let generator = generator();
+    let expected = generator.content().id();
+    let mut residency = Residency::new(run(), generator, limits(16, 4, 8, 4096));
+    assert_eq!(residency.stats().resident, 0);
+    assert_eq!(residency.content_id(), expected);
+    residency
+        .set_interest(InterestId(1), bounds(0, 0), bounds(0, 0), 0)
+        .unwrap();
+    drain(&mut residency);
+    assert_eq!(residency.stats().resident, 1);
+    assert_eq!(residency.content_id(), expected);
+}
+
 // 真实 ECS Resource 合并兴趣，并按优先级和距离派发。
 #[test]
 fn ecs_resource_merges_interests_and_dispatches_by_priority_and_distance() {

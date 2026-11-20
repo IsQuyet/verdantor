@@ -1,9 +1,14 @@
-use std::{collections::VecDeque, num::NonZeroU64};
+use std::{
+    collections::VecDeque,
+    num::{NonZeroU32, NonZeroU64},
+};
 
-use net::{BatchId, ClientControl, SubscriptionId};
+use net::{
+    AuditEnd, AuditId, BatchId, ClientControl, HoldingBoundary, HoldingDigest, SubscriptionId,
+};
 use space::ChunkKey;
 
-use crate::{ClientError, ClientLimits};
+use crate::{ClientError, ClientFault, ClientLimits};
 
 pub(crate) enum Fact {
     Installed {
@@ -25,6 +30,13 @@ impl Fact {
             }
     }
 
+    fn subscription(&self) -> SubscriptionId {
+        match self {
+            Self::Installed { batch, .. } => batch.subscription(),
+            Self::Discarded { subscription, .. } => *subscription,
+        }
+    }
+
     fn control(&self, fact: NonZeroU64) -> ClientControl {
         match self {
             Self::Installed { batch, discarded } => ClientControl::Installed {
@@ -41,14 +53,66 @@ impl Fact {
     }
 }
 
-pub(crate) struct QueuedFact {
-    serial: NonZeroU64,
-    fact: Fact,
+#[derive(Clone, Copy)]
+pub(crate) enum AuditBarrier {
+    Frozen {
+        round: AuditId,
+        boundary: HoldingBoundary,
+        through: Option<NonZeroU64>,
+        digest: HoldingDigest,
+        page_entries: NonZeroU32,
+    },
+    Ended {
+        round: AuditId,
+        end: AuditEnd,
+    },
+}
+
+impl AuditBarrier {
+    fn round(self) -> AuditId {
+        match self {
+            Self::Frozen { round, .. } | Self::Ended { round, .. } => round,
+        }
+    }
+
+    fn control(self) -> ClientControl {
+        match self {
+            Self::Frozen {
+                round,
+                boundary,
+                through,
+                digest,
+                page_entries,
+            } => ClientControl::AuditFrozen {
+                round,
+                boundary,
+                through,
+                digest,
+                page_entries,
+            },
+            Self::Ended { round, end } => ClientControl::AuditEnded { round, end },
+        }
+    }
+}
+
+pub(crate) enum QueuedFact {
+    Numbered { serial: NonZeroU64, fact: Fact },
+    Barrier(AuditBarrier),
 }
 
 impl QueuedFact {
     pub(crate) fn control(&self) -> ClientControl {
-        self.fact.control(self.serial)
+        match self {
+            Self::Numbered { serial, fact } => fact.control(*serial),
+            Self::Barrier(barrier) => barrier.control(),
+        }
+    }
+
+    fn subscription(&self) -> SubscriptionId {
+        match self {
+            Self::Numbered { fact, .. } => fact.subscription(),
+            Self::Barrier(barrier) => barrier.round().subscription(),
+        }
     }
 }
 
@@ -56,11 +120,13 @@ impl QueuedFact {
 pub(crate) struct Facts {
     queue: VecDeque<QueuedFact>,
     bytes: usize,
+    count: usize,
+    barriers: usize,
 }
 
 impl Facts {
     pub(crate) fn check(&self, fact: &Fact, limits: ClientLimits) -> Result<(), ClientError> {
-        if self.queue.len() >= limits.pending_facts.get()
+        if self.count >= limits.pending_facts.get()
             || self
                 .bytes
                 .checked_add(fact.bytes())
@@ -71,10 +137,20 @@ impl Facts {
         Ok(())
     }
 
-    // 调用者在改变实际持有状态前已预检同一事实，不在此处吞掉已发生的变化。
+    // 实际事实与审计屏障分别占额，满载事实仍保留本轮两个预留屏障槽。
     pub(crate) fn push(&mut self, serial: NonZeroU64, fact: Fact) {
         self.bytes += fact.bytes();
-        self.queue.push_back(QueuedFact { serial, fact });
+        self.count += 1;
+        self.queue.push_back(QueuedFact::Numbered { serial, fact });
+    }
+
+    pub(crate) fn push_barrier(&mut self, barrier: AuditBarrier) -> Result<(), ClientFault> {
+        if self.barriers == 2 {
+            return Err(ClientFault::AuditProtocol);
+        }
+        self.barriers += 1;
+        self.queue.push_back(QueuedFact::Barrier(barrier));
+        Ok(())
     }
 
     pub(crate) fn front(&self) -> Option<&QueuedFact> {
@@ -82,12 +158,23 @@ impl Facts {
     }
 
     pub(crate) fn pop(&mut self) {
-        if let Some(fact) = self.queue.pop_front() {
-            self.bytes -= fact.fact.bytes();
+        match self.queue.pop_front() {
+            Some(QueuedFact::Numbered { fact, .. }) => {
+                self.bytes -= fact.bytes();
+                self.count -= 1;
+            }
+            Some(QueuedFact::Barrier(_)) => self.barriers -= 1,
+            None => {}
         }
     }
 
     pub(crate) fn installed(&self, subscription: SubscriptionId) -> bool {
-        self.queue.iter().any(|entry| matches!(entry.fact, Fact::Installed { batch, .. } if batch.subscription() == subscription))
+        self.queue.iter().any(|entry| matches!(entry, QueuedFact::Numbered { fact: Fact::Installed { batch, .. }, .. } if batch.subscription() == subscription))
+    }
+
+    pub(crate) fn contains_subscription(&self, subscription: SubscriptionId) -> bool {
+        self.queue
+            .iter()
+            .any(|entry| entry.subscription() == subscription)
     }
 }

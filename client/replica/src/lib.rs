@@ -4,6 +4,7 @@
 //! 跨区域事务由清单定义共同采用的结果，未完成的组不能删除缺失项或提前安装单个区域。
 
 mod assembly;
+mod audit;
 mod changes;
 mod connection;
 mod directory;
@@ -20,5 +21,5 @@ pub use connection::{ClientSession, ConnectionStatus};
 pub use driver::{ClientSet, install_client};
 pub use error::{ClientError, ClientFault, ReplicaError};
 pub use identity::GroupId;
-pub use limits::{ClientLimits, ReplicaLimits};
+pub use limits::{ClientAuditLimits, ClientLimits, ReplicaLimits};
 pub use view::{ConfirmedView, PreparedBatch};

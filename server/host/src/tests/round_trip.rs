@@ -20,7 +20,17 @@ pub(super) fn client_app(
     bounds: space::VoxelBox,
 ) -> App {
     let count = |value| NonZeroUsize::new(value).unwrap();
+    let replica = ReplicaLimits {
+        pending_batches: count(4),
+        chunks_per_batch: count(2),
+        staged_chunks: count(4),
+        staged_bytes: count(1_000_000),
+        confirmed_chunks: count(2),
+        confirmed_bytes: count(1_000_000),
+        max_wait: Duration::from_secs(5),
+    };
     let client_limits = ClientLimits {
+        audit: replica::ClientAuditLimits::for_replica(replica).unwrap(),
         groups: count(1),
         pending_facts: count(16),
         pending_fact_bytes: count(1_000_000),
@@ -28,15 +38,7 @@ pub(super) fn client_app(
         receive_chunks: count(8),
         send_control: count(8),
         resync_attempts: count(2),
-        replica: ReplicaLimits {
-            pending_batches: count(4),
-            chunks_per_batch: count(2),
-            staged_chunks: count(4),
-            staged_bytes: count(1_000_000),
-            confirmed_chunks: count(2),
-            confirmed_bytes: count(1_000_000),
-            max_wait: Duration::from_secs(5),
-        },
+        replica,
     };
     let mut client = ClientSession::new(
         original.changed_at().run(),

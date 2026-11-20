@@ -383,6 +383,12 @@ impl<G: Generator + 'static> Residency<G> {
         self.owner.run
     }
 
+    /// 本次世界运行使用的内容解释身份，空驻留状态同样可用于协议上下文校验。
+    #[must_use]
+    pub fn content_id(&self) -> content::ContentId {
+        self.generator.content().id()
+    }
+
     /// 当前完整发布的世界观察切点，生成任务与驻留迁移不会推进它。
     #[must_use]
     pub const fn published_at(&self) -> CommitPoint {

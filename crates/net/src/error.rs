@@ -46,6 +46,12 @@ pub enum HoldingError {
     FutureObservation,
     /// 条目总数超出协议可表达范围。
     CountExhausted,
+    /// 收集的元数据已达到条目预算。
+    Capacity,
+    /// 排序输出已经开始，输入阶段已结束。
+    InputFinished,
+    /// 分页偏移未指向完整清单内的有效条目。
+    InvalidPage,
 }
 
 impl fmt::Display for HoldingError {
@@ -55,6 +61,9 @@ impl fmt::Display for HoldingError {
             Self::RunMismatch => "持有条目的观察事实属于其他世界运行",
             Self::FutureObservation => "持有条目的观察事实晚于采用边界",
             Self::CountExhausted => "持有条目总数耗尽",
+            Self::Capacity => "持有元数据超出条目预算",
+            Self::InputFinished => "持有元数据输入阶段已经结束",
+            Self::InvalidPage => "持有清单分页偏移超出范围",
         })
     }
 }

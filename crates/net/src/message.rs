@@ -1,9 +1,15 @@
-use std::{cmp::Ordering, num::NonZeroU64};
+use std::{
+    cmp::Ordering,
+    num::{NonZeroU32, NonZeroU64},
+};
 
 use space::{ChunkKey, VoxelBox};
 use world_state::{ChunkRevisionId, ChunkUpdate, CommitPoint};
 
-use crate::{BatchId, ManifestError, SubscriptionId};
+use crate::{
+    AuditEnd, AuditId, AuditOutcome, BatchId, HoldingBoundary, HoldingDigest, HoldingEntry,
+    ManifestError, SubscriptionId,
+};
 
 /// 一个批次的适用基底与目标观察切点，不以区域最近变化充当整组切点。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,6 +238,35 @@ pub enum ClientControl {
         /// 请求修复的精确冻结目标，不接受不同目标的全量覆盖。
         target: ChunkRevisionId,
     },
+    /// 本订阅冻结持有账的摘要屏障，排在此前全部实际事实之后，不消耗事实号。
+    AuditFrozen {
+        /// 服务端分配的审计身份。
+        round: AuditId,
+        /// 本轮冻结的实际采用边界。
+        boundary: HoldingBoundary,
+        /// 屏障入队时已实际发生的连接级事实前缀，None 表示尚无事实。
+        through: Option<NonZeroU64>,
+        /// 同一冻结根的完整持有摘要。
+        digest: HoldingDigest,
+        /// 客户端可响应的单页最大条目数。
+        page_entries: NonZeroU32,
+    },
+    /// 对唯一未结清分页 credit 的精确响应，不推进事实前缀。
+    AuditPage {
+        /// 当前审计身份。
+        round: AuditId,
+        /// 规范有序清单中的首项偏移。
+        offset: u64,
+        /// 长度精确等于 credit 与剩余条目数的较小值。
+        entries: Box<[HoldingEntry]>,
+    },
+    /// 本轮客户端结束屏障，恢复或退役消息必须位于该屏障之后。
+    AuditEnded {
+        /// 仍保留旧订阅路由的审计身份。
+        round: AuditId,
+        /// 正常确认结束或客户端请求停止。
+        end: AuditEnd,
+    },
     /// 取消整个订阅生命周期，不删改在途事务的必要集合。
     Cancel(SubscriptionId),
     /// 当前组无法继续装配，需要为该组建立新的完整快照边界。
@@ -245,4 +280,34 @@ pub enum ServerControl {
     Manifest(BatchManifest),
     /// 取消本批，本订阅须重新同步，不能把缺失项视为空区域。
     Cancelled(BatchId),
+    /// 在已完成供给和采用回执的边界冻结一个订阅，其他订阅继续推进。
+    AuditBegin {
+        /// 本连接内唯一活跃审计身份。
+        round: AuditId,
+        /// 服务端期望的实际采用边界。
+        boundary: HoldingBoundary,
+    },
+    /// 从同一冻结持有目录读取下一页，任一时刻只有一个未结清 credit。
+    AuditRead {
+        /// 当前审计身份。
+        round: AuditId,
+        /// 规范有序目录中的下一项偏移。
+        offset: u64,
+        /// 本页最大条目数。
+        credit: NonZeroU32,
+    },
+    /// 本轮已有最终结果，客户端须追加结束屏障，服务端继续保持供给门控。
+    AuditFinish {
+        /// 当前审计身份。
+        round: AuditId,
+        /// 已发生的最终结果。
+        outcome: AuditOutcome,
+    },
+    /// 服务端已收到结束屏障并释放供给门控，客户端可结束冻结或继续退役。
+    AuditClosed {
+        /// 已完成的审计身份。
+        round: AuditId,
+        /// 最终结果，已经重建的持有账不会因后到停止请求回滚。
+        outcome: AuditOutcome,
+    },
 }

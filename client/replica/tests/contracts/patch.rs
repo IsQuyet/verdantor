@@ -142,6 +142,7 @@ fn snapshot(view: &ConfirmedView, key: ChunkKey) -> &ChunkSnapshot {
 
 fn client_limits() -> ClientLimits {
     ClientLimits {
+        audit: replica::ClientAuditLimits::for_replica(limits()).unwrap(),
         groups: count(4),
         pending_facts: count(1),
         pending_fact_bytes: count(1_000_000),

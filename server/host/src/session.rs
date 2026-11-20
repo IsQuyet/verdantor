@@ -1,17 +1,22 @@
 use std::{
     collections::{HashMap, VecDeque},
+    num::NonZeroU64,
     time::Instant,
 };
 
 use net::{
-    ChunkResult, ClientControl, ReceiveError, SendRejected, ServerControl, ServerTransport,
-    SessionId, SubscriptionId,
+    AuditId, ChunkResult, ClientControl, ReceiveError, SendRejected, ServerControl,
+    ServerTransport, SessionId, SubscriptionId,
 };
 use space::{ChunkKey, ChunkRange, VoxelBox};
 use world::{InterestId, Residency};
 use worldgen::Generator;
 
-use crate::{DisconnectReason, SessionLimits, reconciliation::Reconciliation};
+use crate::{
+    DisconnectReason, SessionLimits,
+    audit::{AuditRound, FrozenClaim},
+    reconciliation::Reconciliation,
+};
 
 /// 已建立的窄传输连接。宿主只装配能力，不读取传输实现的内部状态。
 ///
@@ -193,6 +198,8 @@ struct Subscription {
     range: ChunkRange,
     reconciliation: Reconciliation,
     delivery: Option<Delivery>,
+    audit_at: Option<Instant>,
+    retiring: bool,
 }
 
 pub(crate) struct Session {
@@ -202,6 +209,10 @@ pub(crate) struct Session {
     last_fact: Option<(std::num::NonZeroU64, ClientControl)>,
     subscriptions: HashMap<u64, Subscription>,
     reason: Option<DisconnectReason>,
+    audit: Option<AuditRound>,
+    next_audit: Option<NonZeroU64>,
+    retired_audit: Option<AuditId>,
+    draining_audit: Option<SubscriptionId>,
 }
 impl Session {
     pub(crate) fn new(connection: ServerConnection) -> Self {
@@ -212,6 +223,10 @@ impl Session {
             last_fact: None,
             subscriptions: HashMap::new(),
             reason: None,
+            audit: None,
+            next_audit: Some(NonZeroU64::MIN),
+            retired_audit: None,
+            draining_audit: None,
         }
     }
 
@@ -224,6 +239,10 @@ impl Session {
         for (_, subscription) in self.subscriptions.drain() {
             residency.remove_interest(subscription.interest);
         }
+        if let Some(audit) = &mut self.audit {
+            audit.retire_disconnected(0);
+        }
+        self.draining_audit = None;
         self.reason = Some(reason);
     }
 
@@ -249,6 +268,10 @@ impl Session {
                 Some(Err(ReceiveError::Empty)) | None => break,
                 Some(Err(ReceiveError::Disconnected)) => return Err(DisconnectReason::PeerClosed),
             };
+            let Some(control) = self.audit_control(control, residency.content_id(), limits, now)?
+            else {
+                continue;
+            };
             if matches!(
                 control,
                 ClientControl::Installed { .. } | ClientControl::Discarded { .. }
@@ -260,76 +283,281 @@ impl Session {
                 self.missing_base(batch, key, target, limits.pending_payload_bytes.get())?;
                 continue;
             }
-            let subscription = match &control {
-                ClientControl::UpdateInterest { subscription, .. }
-                | ClientControl::Subscribe { subscription, .. }
-                | ClientControl::Cancel(subscription)
-                | ClientControl::Resync(subscription) => *subscription,
-                ClientControl::Installed { .. }
-                | ClientControl::Discarded { .. }
-                | ClientControl::MissingBase { .. } => {
-                    return Err(DisconnectReason::InvalidRequest);
-                }
-            };
-            if subscription.session() != self.id {
-                return Err(DisconnectReason::InvalidRequest);
-            }
-            let serial = subscription.serial().get();
-            match control {
-                ClientControl::Subscribe {
-                    subscription,
-                    load,
-                    retention,
-                    priority,
-                } => {
-                    self.subscribe(
-                        residency,
-                        next_interest,
-                        Admission {
-                            sessions: limits,
-                            resident_chunks: resident_limit,
-                        },
-                        subscription,
-                        Demand {
-                            load,
-                            retention,
-                            priority,
-                        },
-                        now,
-                    )?;
-                }
-                ClientControl::Cancel(_) | ClientControl::Resync(_) => {
-                    if let Some(previous) = self.subscriptions.remove(&serial) {
-                        residency.remove_interest(previous.interest);
-                    }
-                }
-                ClientControl::UpdateInterest {
-                    subscription,
-                    load,
-                    retention,
-                    priority,
-                } => {
-                    self.update_interest(
-                        residency,
-                        subscription,
-                        Demand {
-                            load,
-                            retention,
-                            priority,
-                        },
-                        resident_limit,
-                        now,
-                    )?;
-                }
-                ClientControl::Installed { .. }
-                | ClientControl::Discarded { .. }
-                | ClientControl::MissingBase { .. } => {
-                    return Err(DisconnectReason::InvalidRequest);
-                }
-            }
-            self.latest_serial = self.latest_serial.max(serial);
+            self.interest_control(
+                &control,
+                residency,
+                next_interest,
+                Admission {
+                    sessions: limits,
+                    resident_chunks: resident_limit,
+                },
+                now,
+            )?;
         }
         Ok(())
+    }
+
+    fn interest_control<G: Generator + 'static>(
+        &mut self,
+        control: &ClientControl,
+        residency: &mut Residency<G>,
+        next_interest: &mut u64,
+        admission: Admission,
+        now: Instant,
+    ) -> Result<(), DisconnectReason> {
+        let subscription = match control {
+            ClientControl::UpdateInterest { subscription, .. }
+            | ClientControl::Subscribe { subscription, .. }
+            | ClientControl::Cancel(subscription)
+            | ClientControl::Resync(subscription) => *subscription,
+            ClientControl::Installed { .. }
+            | ClientControl::Discarded { .. }
+            | ClientControl::MissingBase { .. }
+            | ClientControl::AuditFrozen { .. }
+            | ClientControl::AuditPage { .. }
+            | ClientControl::AuditEnded { .. } => {
+                return Err(DisconnectReason::InvalidRequest);
+            }
+        };
+        if subscription.session() != self.id {
+            return Err(DisconnectReason::InvalidRequest);
+        }
+        let serial = subscription.serial().get();
+        match *control {
+            ClientControl::Subscribe {
+                subscription,
+                load,
+                retention,
+                priority,
+            } => {
+                self.subscribe(
+                    residency,
+                    next_interest,
+                    admission,
+                    subscription,
+                    Demand {
+                        load,
+                        retention,
+                        priority,
+                    },
+                    now,
+                )?;
+            }
+            ClientControl::Cancel(_) | ClientControl::Resync(_) => {
+                if self.draining_audit == Some(subscription) {
+                    self.draining_audit = None;
+                }
+                if let Some(previous) = self.subscriptions.remove(&serial) {
+                    residency.remove_interest(previous.interest);
+                }
+                if self.audit.as_ref().is_some_and(|audit| {
+                    audit.id().subscription() == subscription && !audit.announced()
+                }) {
+                    self.audit = None;
+                } else if let Some(audit) = &mut self.audit
+                    && audit.id().subscription() == subscription
+                {
+                    audit.removed(now);
+                }
+            }
+            ClientControl::UpdateInterest {
+                subscription,
+                load,
+                retention,
+                priority,
+            } => {
+                self.update_interest(
+                    residency,
+                    subscription,
+                    Demand {
+                        load,
+                        retention,
+                        priority,
+                    },
+                    admission.resident_chunks,
+                    now,
+                )?;
+            }
+            ClientControl::Installed { .. }
+            | ClientControl::Discarded { .. }
+            | ClientControl::MissingBase { .. }
+            | ClientControl::AuditFrozen { .. }
+            | ClientControl::AuditPage { .. }
+            | ClientControl::AuditEnded { .. } => {
+                return Err(DisconnectReason::InvalidRequest);
+            }
+        }
+        self.latest_serial = self.latest_serial.max(serial);
+        Ok(())
+    }
+
+    fn audit_control(
+        &mut self,
+        control: ClientControl,
+        content: content::ContentId,
+        limits: SessionLimits,
+        now: Instant,
+    ) -> Result<Option<ClientControl>, DisconnectReason> {
+        let round = match &control {
+            ClientControl::AuditFrozen { round, .. }
+            | ClientControl::AuditPage { round, .. }
+            | ClientControl::AuditEnded { round, .. } => *round,
+            _ => return Ok(Some(control)),
+        };
+        if round.subscription().session() != self.id {
+            return Err(DisconnectReason::InvalidRequest);
+        }
+        let Some(audit) = &mut self.audit else {
+            return if self.retired_audit == Some(round) {
+                Ok(None)
+            } else {
+                Err(DisconnectReason::InvalidRequest)
+            };
+        };
+        if audit.id() != round {
+            return Err(DisconnectReason::InvalidRequest);
+        }
+        match control {
+            ClientControl::AuditFrozen {
+                boundary,
+                through,
+                digest,
+                page_entries,
+                ..
+            } => {
+                if audit.accepts_facts()
+                    && self.last_fact.as_ref().map(|(fact, _)| *fact) != through
+                {
+                    return Err(DisconnectReason::InvalidRequest);
+                }
+                if audit.ending() {
+                    return Ok(None);
+                }
+                let reconciliation = &self
+                    .subscriptions
+                    .get(&round.subscription().serial().get())
+                    .ok_or(DisconnectReason::InvalidRequest)?
+                    .reconciliation;
+                audit.frozen(
+                    FrozenClaim {
+                        at: now,
+                        boundary,
+                        digest,
+                        page_entries,
+                    },
+                    content,
+                    reconciliation,
+                    limits.held_chunks_per_subscription.get(),
+                    limits.audit,
+                )?;
+            }
+            ClientControl::AuditPage {
+                offset, entries, ..
+            } => audit.page(offset, entries)?,
+            ClientControl::AuditEnded { end, .. } => audit.ended(end, now)?,
+            _ => return Err(DisconnectReason::InvalidRequest),
+        }
+        Ok(None)
+    }
+
+    fn start_audit(&mut self, limits: SessionLimits, now: Instant) -> Result<(), DisconnectReason> {
+        for subscription in self.subscriptions.values_mut() {
+            if subscription.audit_at.is_none()
+                && subscription.reconciliation.holding_boundary().is_some()
+            {
+                subscription.audit_at = now.checked_add(limits.audit.interval);
+                if subscription.audit_at.is_none() {
+                    return Err(DisconnectReason::TimedOut);
+                }
+            }
+        }
+        if self.audit.is_some() {
+            return Ok(());
+        }
+        if self.draining_audit.is_none() {
+            self.draining_audit = self
+                .subscriptions
+                .values()
+                .filter(|subscription| {
+                    !subscription.retiring && subscription.audit_at.is_some_and(|at| at <= now)
+                })
+                .min_by_key(|subscription| (subscription.audit_at, subscription.id.serial()))
+                .map(|subscription| subscription.id);
+        }
+        let Some(id) = self.draining_audit else {
+            return Ok(());
+        };
+        let subscription = &self.subscriptions[&id.serial().get()];
+        if subscription.delivery.is_some() || subscription.reconciliation.has_pending() {
+            return Ok(());
+        }
+        let boundary = subscription
+            .reconciliation
+            .holding_boundary()
+            .ok_or(DisconnectReason::InvalidRequest)?;
+        let serial = self.next_audit.ok_or(DisconnectReason::InvalidRequest)?;
+        self.next_audit = serial.checked_add(1);
+        self.audit = Some(AuditRound::new(AuditId::new(id, serial), boundary, now));
+        self.draining_audit = None;
+        Ok(())
+    }
+
+    fn advance_audit<G: Generator + 'static>(
+        &mut self,
+        residency: &Residency<G>,
+        limits: SessionLimits,
+        now: Instant,
+    ) -> Result<(), DisconnectReason> {
+        let Some(audit) = &mut self.audit else {
+            return Ok(());
+        };
+        let reconciliation = self
+            .subscriptions
+            .get_mut(&audit.id().subscription().serial().get())
+            .map(|subscription| &mut subscription.reconciliation);
+        audit.advance(
+            reconciliation,
+            residency.content_id(),
+            limits.held_chunks_per_subscription.get(),
+            limits.audit,
+            now,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn audit_due(&mut self, id: SubscriptionId, now: Instant) {
+        self.subscriptions
+            .get_mut(&id.serial().get())
+            .unwrap()
+            .audit_at = Some(now);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn audit_work(&self) -> usize {
+        self.audit.as_ref().map_or(0, AuditRound::work_done)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_audit(&self) -> bool {
+        self.audit.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replacement_retirement_pending(&self) -> bool {
+        self.audit
+            .as_ref()
+            .is_some_and(AuditRound::replacement_retirement_pending)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holding_entries(&self, id: SubscriptionId) -> Vec<net::HoldingEntry> {
+        let mut entries: Vec<_> = self.subscriptions[&id.serial().get()]
+            .reconciliation
+            .holding_entries()
+            .unwrap()
+            .collect();
+        entries.sort_unstable_by_key(|entry| (entry.key.space().0, entry.key.coords()));
+        entries
     }
 
     fn subscribe<G: Generator + 'static>(
@@ -389,6 +617,8 @@ impl Session {
                 range,
                 reconciliation,
                 delivery: None,
+                audit_at: None,
+                retiring: false,
             },
         );
         Ok(())
@@ -408,6 +638,13 @@ impl Session {
             priority,
         } = demand;
         if id.session() != self.id {
+            return Err(DisconnectReason::InvalidRequest);
+        }
+        if self
+            .audit
+            .as_ref()
+            .is_some_and(|audit| audit.id().subscription() == id && !audit.accepts_facts())
+        {
             return Err(DisconnectReason::InvalidRequest);
         }
         let subscription = self
@@ -512,6 +749,13 @@ impl Session {
             return Err(DisconnectReason::InvalidRequest);
         }
         if self
+            .audit
+            .as_ref()
+            .is_some_and(|audit| audit.id().subscription() == id && !audit.accepts_facts())
+        {
+            return Err(DisconnectReason::InvalidRequest);
+        }
+        if self
             .last_fact
             .as_ref()
             .is_some_and(|(last, previous)| *last == fact && *previous == control)
@@ -574,9 +818,35 @@ impl Session {
         if bytes > limits.pending_payload_bytes.get() {
             return Err(DisconnectReason::Capacity);
         }
+        if self.connection.is_none() {
+            if let Some(audit) = &mut self.audit
+                && audit.retire_disconnected(limits.audit.entries_per_tick_per_connection.get())
+            {
+                self.audit = None;
+            }
+            return Ok(());
+        }
+        self.start_audit(limits, now)?;
+        self.advance_audit(residency, limits, now)?;
         let Some(connection) = &mut self.connection else {
             return Ok(());
         };
+        if let Some(audit) = &mut self.audit
+            && let Some(retiring) = audit.send(connection.transport.as_mut(), &mut budget)?
+        {
+            let id = audit.id();
+            self.retired_audit = Some(id);
+            self.audit = None;
+            if let Some(subscription) = self
+                .subscriptions
+                .get_mut(&id.subscription().serial().get())
+            {
+                subscription.retiring = retiring;
+                subscription.audit_at = now.checked_add(limits.audit.interval);
+            }
+        }
+        let audit_target = self.audit.as_ref().map(|audit| audit.id().subscription());
+        let draining_audit = self.draining_audit;
         if self
             .subscriptions
             .values()
@@ -585,10 +855,16 @@ impl Session {
             return Err(DisconnectReason::TimedOut);
         }
         for subscription in self.subscriptions.values_mut() {
+            if subscription.retiring || audit_target == Some(subscription.id) {
+                continue;
+            }
             if subscription.delivery.is_none() {
                 // pending 的后继变化仍由 world 持有；ACK 只结算冻结批，不清理这些通知。
                 // take、目标切点、快照读取与冻结在同一个 world owner 阶段内完成。
                 if !subscription.reconciliation.has_pending() {
+                    if draining_audit == Some(subscription.id) {
+                        continue;
+                    }
                     let changes = residency
                         .take_interest_changes(subscription.interest)
                         .ok_or(DisconnectReason::InvalidRequest)?;

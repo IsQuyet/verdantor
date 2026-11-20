@@ -145,6 +145,16 @@ where
         || config.sessions.max_wait.is_zero()
         || Instant::now().checked_add(config.tick_interval).is_none()
         || connections.len() > config.sessions.connections.get()
+        || !config.sessions.audit.valid(
+            config.sessions.held_chunks_per_subscription.get(),
+            config.sessions.connections.get(),
+        )
+        || Instant::now()
+            .checked_add(config.sessions.audit.max_duration)
+            .is_none()
+        || Instant::now()
+            .checked_add(config.sessions.audit.interval)
+            .is_none()
     {
         return Err(StartError::InvalidConfiguration);
     }
