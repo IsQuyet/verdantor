@@ -18,6 +18,7 @@ pub use identity::{ChunkContentId, ChunkRevisionId, GenerationId, RunEpoch, Worl
 pub use snapshot::ChunkSnapshot;
 pub use source::{ContextStatus, SourceManifest, SourceReadSession};
 pub use update::{
-    ChunkBase, ChunkTarget, ChunkUpdate, ChunkUpdateKind, ChunkUpdatePlan, UpdateResolution,
+    ChunkBase, ChunkResolvePlan, ChunkTarget, ChunkUpdate, ChunkUpdateKind, ChunkUpdatePlan,
+    PreparedChunkResolve, UpdateResolution,
 };
 pub use version::{ColumnVersion, CommitPoint, CommitSeq, SavedWatermark};

@@ -1,6 +1,6 @@
 use content::ContentChunk;
 use space::ChunkKey;
-use voxel::ColumnKind;
+use voxel::{ChunkData, ColumnKind};
 
 use crate::{
     BrickChanges, ChunkContentId, ChunkRevisionId, ColumnVersion, CommitPoint, GenerationId,
@@ -143,13 +143,34 @@ impl ChunkSnapshot {
         )
     }
 
+    /// 本快照完整内联对象与可达载荷、历史堆内存，不跨快照扣除共享。
+    ///
+    /// 内联 `ContentChunk` 与 `ChunkData` 已包含在快照布局中，仅额外计入其可达堆；
+    /// Brick 历史堆计费包含其 Arc owner。费用不含共享内容表与分配器开销。
+    #[must_use]
+    pub fn memory_usage(&self) -> voxel::MemoryUsage {
+        let payload = self.payload_memory_usage();
+        voxel::MemoryUsage {
+            inline_bytes: std::mem::size_of::<Self>(),
+            heap_bytes: payload.heap_bytes,
+        }
+    }
+
+    fn payload_memory_usage(&self) -> voxel::MemoryUsage {
+        voxel::MemoryUsage {
+            inline_bytes: std::mem::size_of::<ChunkData>(),
+            heap_bytes: self.data.data().memory_usage().heap_bytes
+                + self.bricks.memory_usage().heap_bytes,
+        }
+    }
+
     /// 区域载荷及 Brick 历史的保守计费字节，不跨快照扣除共享。
     ///
     /// 包含 `ChunkData` 句柄与可达编码、历史堆数组及其 Arc 计数器。
     /// 不含快照其他内联元数据、共享内容表和分配器开销。
     #[must_use]
     pub fn payload_bytes(&self) -> usize {
-        self.data.data().memory_usage().total_bytes() + self.bricks.memory_usage().heap_bytes
+        self.payload_memory_usage().total_bytes()
     }
 
     /// 自然、方块、液体三列各自的内容来源。

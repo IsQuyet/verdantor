@@ -1,6 +1,7 @@
-use content::ContentChunk;
+use content::{CompiledContent, ContentChunk};
 use space::ChunkKey;
 use space::{BRICK_LEVEL, CHUNK_LEVEL};
+use std::mem::size_of;
 use voxel::{
     BRICK_VOLUME, BrickIndex, BrickPosition, BrickView, ColumnId, ColumnKind, NaturalBrick,
     NaturalSample, PaletteBrick,
@@ -13,6 +14,16 @@ use crate::{
 const DOMAIN: &[u8] = b"Verdantor.ChunkContentId\0";
 // 规范字段、解释绑定或遍历规则变化时提升此版本，不受内存编码调整影响。
 const VERSION: u32 = 1;
+const NATURAL_BUFFER_BYTES: usize = 3 * BRICK_VOLUME;
+const ID_BUFFER_BYTES: usize = 2 * BRICK_VOLUME;
+
+pub(crate) fn planning_extra_bytes() -> usize {
+    size_of::<blake3::Hasher>() + NATURAL_BUFFER_BYTES
+}
+
+pub(crate) fn validation_work_bytes() -> usize {
+    planning_extra_bytes()
+}
 
 #[cfg(test)]
 thread_local! {
@@ -30,16 +41,22 @@ pub(crate) fn content_fingerprint_calls() -> usize {
 }
 
 pub(crate) fn chunk_content_id(chunk: &ContentChunk) -> ChunkContentId {
+    chunk_content_id_parts(chunk.content(), chunk.data())
+}
+
+pub(crate) fn chunk_content_id_parts(
+    content: &CompiledContent,
+    data: &voxel::ChunkData,
+) -> ChunkContentId {
     #[cfg(test)]
     CONTENT_FINGERPRINT_CALLS.with(|calls| calls.set(calls.get() + 1));
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(DOMAIN);
     hasher.update(&VERSION.to_le_bytes());
-    hasher.update(&chunk.content().id().bytes());
+    hasher.update(&content.id().bytes());
     hasher.update(&[CHUNK_LEVEL, BRICK_LEVEL]);
 
-    let data = chunk.data();
     hasher.update(&[0]);
     for position in BrickPosition::all() {
         hash_natural(&mut hasher, &data.natural_brick(position));
@@ -91,7 +108,7 @@ pub(crate) fn chunk_revision_id(
 }
 
 fn hash_natural(hasher: &mut blake3::Hasher, brick: &BrickView<'_, NaturalSample, NaturalBrick>) {
-    let mut bytes = [0; 3 * BRICK_VOLUME];
+    let mut bytes = [0; NATURAL_BUFFER_BYTES];
     for (encoded, index) in bytes.chunks_exact_mut(3).zip(BrickIndex::all()) {
         let sample = match brick {
             BrickView::Uniform(value) => *value,
@@ -107,7 +124,7 @@ fn hash_ids<Id: ColumnId>(
     hasher: &mut blake3::Hasher,
     brick: &BrickView<'_, Id, PaletteBrick<Id>>,
 ) {
-    let mut bytes = [0; 2 * BRICK_VOLUME];
+    let mut bytes = [0; ID_BUFFER_BYTES];
     for (encoded, index) in bytes.chunks_exact_mut(2).zip(BrickIndex::all()) {
         let id = match brick {
             BrickView::Uniform(value) => *value,

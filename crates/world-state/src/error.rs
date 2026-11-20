@@ -1,7 +1,7 @@
 use std::fmt;
 
 use content::ContentRuleError;
-use voxel::{ChunkIndex, ColumnKind};
+use voxel::{ChunkIndex, ColumnKind, PatchApplyError};
 
 /// 世界来源、版本关系或区域元数据不符合合同。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,11 +82,19 @@ pub enum UpdateError {
     ContentMismatch,
     /// 目标元数据与重建版本不符合声明的版本身份。
     RevisionMismatch,
+    /// 受检重建的费用无法表示或超过本阶段许可。
+    Rebuild(PatchApplyError),
 }
 
 impl From<StateError> for UpdateError {
     fn from(error: StateError) -> Self {
         Self::State(error)
+    }
+}
+
+impl From<PatchApplyError> for UpdateError {
+    fn from(error: PatchApplyError) -> Self {
+        Self::Rebuild(error)
     }
 }
 
@@ -112,6 +120,7 @@ impl fmt::Display for UpdateError {
             }
             Self::ContentMismatch => formatter.write_str("重建载荷与目标内容身份不一致"),
             Self::RevisionMismatch => formatter.write_str("重建事实与目标版本身份不一致"),
+            Self::Rebuild(error) => error.fmt(formatter),
         }
     }
 }
@@ -121,6 +130,7 @@ impl std::error::Error for UpdateError {
         match self {
             Self::State(error) => Some(error),
             Self::InvalidContent { source, .. } => Some(source),
+            Self::Rebuild(error) => Some(error),
             _ => None,
         }
     }
