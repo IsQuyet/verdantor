@@ -35,6 +35,32 @@ impl std::error::Error for ManifestError {
     }
 }
 
+/// 持有账元数据未满足规范摘要的输入合同。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldingError {
+    /// 区域键重复或未按规范数值顺序递增。
+    InvalidOrder,
+    /// 条目的观察事实来自其他世界运行。
+    RunMismatch,
+    /// 条目的观察切点晚于本次采用边界。
+    FutureObservation,
+    /// 条目总数超出协议可表达范围。
+    CountExhausted,
+}
+
+impl fmt::Display for HoldingError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidOrder => "持有条目未按唯一区域键严格递增",
+            Self::RunMismatch => "持有条目的观察事实属于其他世界运行",
+            Self::FutureObservation => "持有条目的观察事实晚于采用边界",
+            Self::CountExhausted => "持有条目总数耗尽",
+        })
+    }
+}
+
+impl std::error::Error for HoldingError {}
+
 /// 非阻塞接收状态，不把空队列与断开混为一谈。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiveError {

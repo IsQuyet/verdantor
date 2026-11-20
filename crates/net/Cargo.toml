@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+blake3.workspace = true
 content = { path = "../content" }
 crossbeam-channel.workspace = true
 space = { path = "../space" }
@@ -15,7 +16,6 @@ uuid.workspace = true
 world-state = { path = "../world-state" }
 
 [dev-dependencies]
-blake3.workspace = true
 voxel = { path = "../voxel" }
 
 [[test]]

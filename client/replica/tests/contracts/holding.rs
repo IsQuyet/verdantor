@@ -208,6 +208,112 @@ fn establish(app: &mut App, server: &mut LocalServer, keys: &[i64]) -> Subscript
     sub
 }
 
+// 已采用边界独立于接收、准备、失效采用和丢弃，旧 Arc 保留原完整持有元数据。
+#[test]
+fn holding_boundary_tracks_only_successful_adoption() {
+    let (mut app, mut server) = app(limits(), 8);
+    let sub = request(&mut app, GroupId(0), 0, 0);
+    assert!(view(&app).holding_boundary().is_none());
+    assert_eq!(view(&app).holdings().count(), 0);
+    app.update();
+    server.try_receive().unwrap();
+    deliver_snapshot(&mut server, sub, &[0]);
+    app.update();
+    assert!(view(&app).holding_boundary().is_none());
+    let now = Instant::now();
+    let candidate = session_mut(&mut app)
+        .prepare(GroupId(0), now)
+        .unwrap()
+        .unwrap();
+    let first = net::HoldingBoundary::new(batch(sub, 1), at(0));
+    assert_eq!(candidate.view().holding_boundary(), Some(first));
+    assert!(view(&app).holding_boundary().is_none());
+    session_mut(&mut app)
+        .adopt(GroupId(0), candidate, now)
+        .unwrap();
+    assert_eq!(view(&app).holding_boundary(), Some(first));
+    let old = Arc::clone(view(&app));
+    let entries: Vec<_> = old.holdings().collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].key, key(0));
+    assert_eq!(entries[0].revision, snapshot(0, 0, 255).revision_id());
+    assert_eq!(entries[0].observed, at(0));
+    app.update();
+    server.try_receive().unwrap();
+    server.try_send_control(empty_delta(sub, 2, 0, 1)).unwrap();
+    app.update();
+    let candidate = session_mut(&mut app)
+        .prepare(GroupId(0), now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        candidate.view().holding_boundary(),
+        Some(net::HoldingBoundary::new(batch(sub, 2), at(1)))
+    );
+    assert_eq!(view(&app).holding_boundary(), Some(first));
+    assert_eq!(
+        session_mut(&mut app).discard(GroupId(0), vec![key(0)]),
+        Ok(1)
+    );
+    assert_eq!(
+        session_mut(&mut app).adopt(GroupId(0), candidate, now),
+        Ok(AdoptOutcome::Stale)
+    );
+    assert_eq!(view(&app).holding_boundary(), Some(first));
+    assert_eq!(view(&app).holdings().count(), 0);
+    assert_eq!(old.holdings().collect::<Vec<_>>(), entries);
+}
+
+// 完整持有账包含缓存，维护项由最新组切点派生，缓存仍使用退出时冻结切点。
+#[test]
+fn holdings_include_cached_payloads_with_their_frozen_observation() {
+    let (mut app, mut server) = app(limits(), 8);
+    let sub = establish(&mut app, &mut server, &[0, 1]);
+    session_mut(&mut app).set_exit_policy(GroupId(0), ExitPolicy::Cache);
+    server
+        .try_send_control(range(sub, 2, 0, 1, Vec::new(), vec![key(0)]))
+        .unwrap();
+    app.update();
+    let now = Instant::now();
+    let candidate = session_mut(&mut app)
+        .prepare(GroupId(0), now)
+        .unwrap()
+        .unwrap();
+    session_mut(&mut app)
+        .adopt(GroupId(0), candidate, now)
+        .unwrap();
+    app.update();
+    server.try_receive().unwrap();
+    server.try_send_control(empty_delta(sub, 3, 1, 2)).unwrap();
+    app.update();
+    let candidate = session_mut(&mut app)
+        .prepare(GroupId(0), now)
+        .unwrap()
+        .unwrap();
+    session_mut(&mut app)
+        .adopt(GroupId(0), candidate, now)
+        .unwrap();
+    let current = Arc::clone(view(&app));
+    let mut holdings: Vec<_> = current.holdings().collect();
+    holdings.sort_unstable_by_key(|entry| (entry.key.space().0, entry.key.coords()));
+    assert_eq!(holdings.len(), 2);
+    assert_eq!(holdings[0].key, key(0));
+    assert_eq!(holdings[0].observed, at(0));
+    assert_eq!(holdings[1].observed, at(2));
+    assert_eq!(holdings[0].revision, snapshot(0, 0, 255).revision_id());
+    let boundary = current.holding_boundary().unwrap();
+    assert_eq!(boundary, net::HoldingBoundary::new(batch(sub, 3), at(2)));
+    let mut builder = net::HoldingDigestBuilder::new(content().id(), boundary);
+    for entry in holdings {
+        builder.push(entry).unwrap();
+    }
+    assert_eq!(builder.finish().count(), 2);
+    session_mut(&mut app).cancel(GroupId(0));
+    assert!(Arc::ptr_eq(view(&app), &current));
+    assert_eq!(view(&app).holding_boundary(), Some(boundary));
+    assert_eq!(view(&app).holdings().count(), 2);
+}
+
 // 丢弃交接保留暂缺载荷的维护键，补齐后交接同一键和最新确认事实。
 #[test]
 fn discarded_and_restored_payloads_hand_off_the_same_key_with_latest_view() {

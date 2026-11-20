@@ -1,4 +1,5 @@
 use imbl::{HashMap, HashSet};
+use net::HoldingEntry;
 use space::ChunkKey;
 use world_state::{ChunkRevisionId, ChunkSnapshot, CommitPoint};
 
@@ -34,17 +35,25 @@ impl ConfirmedDirectory {
         self.maintained.contains(&key)
     }
 
-    pub(crate) fn observed_at(
-        &self,
-        key: ChunkKey,
-        at: Option<CommitPoint>,
-    ) -> Option<CommitPoint> {
-        let held = self.held(key)?;
+    pub(crate) fn observed_at(&self, key: ChunkKey, at: CommitPoint) -> Option<CommitPoint> {
+        self.held(key)
+            .map(|held| self.effective_observed(key, held, at))
+    }
+
+    fn effective_observed(&self, key: ChunkKey, held: &HeldChunk, at: CommitPoint) -> CommitPoint {
         if self.maintains(key) {
             at
         } else {
-            Some(held.frozen_observed)
+            held.frozen_observed
         }
+    }
+
+    pub(crate) fn holdings(&self, at: CommitPoint) -> impl Iterator<Item = HoldingEntry> + '_ {
+        self.chunks.iter().map(move |(&key, held)| HoldingEntry {
+            key,
+            revision: held.revision,
+            observed: self.effective_observed(key, held, at),
+        })
     }
 
     pub(crate) fn visible(&self) -> impl Iterator<Item = &ChunkSnapshot> {
@@ -298,7 +307,7 @@ mod tests {
             let key = key(x);
             assert_eq!(directory.maintains(key), maintained.contains(&key));
             assert_eq!(
-                directory.observed_at(key, Some(cut)),
+                directory.observed_at(key, cut),
                 held.get(&key).map(|held| held.observed)
             );
             assert_eq!(
@@ -462,7 +471,7 @@ mod tests {
         );
         assert!(!updated.shares_held_root(&directory));
         assert!(updated.shares_maintained_root(&directory));
-        assert_eq!(directory.observed_at(key(0), Some(at(0))), Some(at(0)));
+        assert_eq!(directory.observed_at(key(0), at(0)), Some(at(0)));
         counter.store(0, Ordering::Relaxed);
         let mut discarded = directory.clone();
         assert_eq!(discarded.discard(key(1)), Ok(true));
@@ -511,6 +520,39 @@ mod tests {
         assert_eq!(directory.len(), 1);
     }
 
+    // 持有元数据沿用安装时凭据，载荷故障不会把重新计算的版本写回事实账。
+    #[test]
+    fn holding_metadata_uses_the_installed_revision_after_payload_corruption() {
+        let original = snapshots(1).pop().unwrap();
+        let revision = original.revision_id();
+        let mut directory = ConfirmedDirectory::default();
+        directory
+            .install(original.clone(), revision, at(0))
+            .unwrap();
+        let corrupted = ChunkSnapshot::baseline(
+            at(0).run(),
+            key(0),
+            original.generation(),
+            ContentChunk::new(
+                Arc::new(compile(&[]).unwrap()),
+                ChunkData::uniform(VoxelSample::AIR),
+            )
+            .unwrap(),
+        );
+        assert_ne!(corrupted.revision_id(), revision);
+        directory.corrupt_payload(corrupted);
+        assert_eq!(
+            directory.holdings(at(3)).collect::<Vec<_>>(),
+            vec![HoldingEntry {
+                key: key(0),
+                revision,
+                observed: at(3)
+            }]
+        );
+        directory.exit(key(0), at(3), ExitPolicy::Cache).unwrap();
+        assert_eq!(directory.holdings(at(9)).next().unwrap().observed, at(3));
+    }
+
     // 缓存消耗 H 的字节预算，丢弃载荷后仍保留 M 的数量预算。
     #[test]
     fn capacity_bounds_held_payloads_and_maintained_membership_independently() {
@@ -534,7 +576,7 @@ mod tests {
         directory.discard(key(1)).unwrap();
         assert_eq!(directory.len(), 0);
         assert_eq!(directory.held_len(), 1);
-        assert_eq!(directory.observed_at(key(0), Some(at(9))), Some(at(3)));
+        assert_eq!(directory.observed_at(key(0), at(9)), Some(at(3)));
         directory
             .install(snapshots[0].clone(), snapshots[0].revision_id(), at(9))
             .unwrap();

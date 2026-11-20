@@ -8,7 +8,8 @@ use std::{
 use bevy_ecs::prelude::Resource;
 use content::CompiledContent;
 use net::{
-    BatchChange, BatchId, BatchManifest, ChunkResult, ClientControl, ServerControl, SubscriptionId,
+    BatchChange, BatchId, BatchManifest, ChunkResult, ClientControl, HoldingBoundary,
+    ServerControl, SubscriptionId,
 };
 use space::ChunkKey;
 use voxel::{BrickPosition, ChunkIndex, ColumnKind};
@@ -19,7 +20,7 @@ use world_state::{
 
 use crate::{
     ConfirmedView, PreparedBatch, ReplicaError, ReplicaLimits, ViewChanges,
-    changes::PendingChanges, directory::ConfirmedDirectory,
+    changes::PendingChanges, directory::ConfirmedDirectory, view::ViewPosition,
 };
 
 /// 范围退出后的本地载荷策略，不改变服务端维护合同。
@@ -335,8 +336,7 @@ impl Replica {
             announced: None,
             pending: BTreeMap::new(),
             confirmed: Arc::new(ConfirmedView {
-                subscription,
-                at: None,
+                position: ViewPosition::Awaiting(subscription),
                 directory: ConfirmedDirectory::default(),
             }),
             changes: PendingChanges::new(),
@@ -394,8 +394,7 @@ impl Replica {
             return Ok(());
         }
         self.confirmed = Arc::new(ConfirmedView {
-            subscription: self.confirmed.subscription,
-            at: self.confirmed.at,
+            position: self.confirmed.position,
             directory,
         });
         self.changes
@@ -518,7 +517,7 @@ impl Replica {
         }
         match (self.announced, manifest.change()) {
             (None, BatchChange::Snapshot { at }) => {
-                if let Some(previous) = self.confirmed.at
+                if let Some(previous) = self.confirmed.at()
                     && !matches!(
                         at.compare(previous),
                         Ok(Ordering::Equal | Ordering::Greater)
@@ -661,7 +660,7 @@ impl Replica {
         if let Some(manifest) = &pending.manifest
             && let BatchChange::Delta { base, .. } | BatchChange::Range { base, .. } =
                 manifest.change()
-            && self.confirmed.at != Some(base)
+            && self.confirmed.at() != Some(base)
         {
             return Err(ReplicaError::BaseMismatch);
         }
@@ -683,7 +682,7 @@ impl Replica {
         };
         let mut discarded = Vec::new();
         for &key in manifest.unmaintained() {
-            let base = self.confirmed.at.ok_or(ReplicaError::BaseMismatch)?;
+            let base = self.confirmed.at().ok_or(ReplicaError::BaseMismatch)?;
             if directory.exit(key, base, self.exit_policy)? {
                 discarded.push(key);
             }
@@ -703,8 +702,10 @@ impl Replica {
             marker: Arc::new(()),
             base: Arc::clone(&self.confirmed),
             view: Arc::new(ConfirmedView {
-                subscription: self.subscription,
-                at: Some(manifest.change().target()),
+                position: ViewPosition::Adopted(HoldingBoundary::new(
+                    manifest.id(),
+                    manifest.change().target(),
+                )),
                 directory,
             }),
             batch: manifest.id(),

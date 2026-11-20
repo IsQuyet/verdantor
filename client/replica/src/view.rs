@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use net::{BatchId, SubscriptionId};
+use net::{BatchId, HoldingBoundary, HoldingEntry, SubscriptionId};
 use space::ChunkKey;
 use voxel::Lookup;
 use world_state::{ChunkSnapshot, CommitPoint};
@@ -10,22 +10,51 @@ use crate::directory::ConfirmedDirectory;
 /// 一次采用屏障发布的完整不可变确认视图，旧视图可供在途任务继续读取。
 #[derive(Debug)]
 pub struct ConfirmedView {
-    pub(crate) subscription: SubscriptionId,
-    pub(crate) at: Option<CommitPoint>,
+    pub(crate) position: ViewPosition,
     pub(crate) directory: ConfirmedDirectory,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ViewPosition {
+    Awaiting(SubscriptionId),
+    Adopted(HoldingBoundary),
 }
 
 impl ConfirmedView {
     /// 建立该视图的订阅生命周期，重订阅完成前旧视图仍保留旧来源。
     #[must_use]
     pub const fn subscription(&self) -> SubscriptionId {
-        self.subscription
+        match self.position {
+            ViewPosition::Awaiting(subscription) => subscription,
+            ViewPosition::Adopted(boundary) => boundary.batch().subscription(),
+        }
     }
 
     /// 整组观察切点，尚未建立首次完整快照时为 None。
     #[must_use]
     pub const fn at(&self) -> Option<CommitPoint> {
-        self.at
+        match self.holding_boundary() {
+            Some(boundary) => Some(boundary.at()),
+            None => None,
+        }
+    }
+
+    /// 最后实际采用的批次及观察切点；接收、准备和丢弃均不推进此边界。
+    #[must_use]
+    pub const fn holding_boundary(&self) -> Option<HoldingBoundary> {
+        match self.position {
+            ViewPosition::Awaiting(_) => None,
+            ViewPosition::Adopted(boundary) => Some(boundary),
+        }
+    }
+
+    /// 完整实际持有账的元数据，包含未维护缓存，不保证遍历顺序。
+    ///
+    /// 版本读取安装时验证并保存的凭据，不扫描体素或重新计算载荷摘要。
+    pub fn holdings(&self) -> impl Iterator<Item = HoldingEntry> + '_ {
+        self.holding_boundary()
+            .into_iter()
+            .flat_map(|boundary| self.directory.holdings(boundary.at()))
     }
 
     /// 取得确认区域，未建立基底或不在本组中均不是空气。
@@ -65,7 +94,7 @@ impl ConfirmedView {
     /// 此区域最后被完整确认覆盖的观察切点，缓存不随维护组切点自动前进。
     #[must_use]
     pub fn observed_at(&self, key: ChunkKey) -> Option<CommitPoint> {
-        self.directory.observed_at(key, self.at)
+        self.at().and_then(|at| self.directory.observed_at(key, at))
     }
 
     /// 包含缓存的实际持有区域数，丢弃不改变维护合同。
