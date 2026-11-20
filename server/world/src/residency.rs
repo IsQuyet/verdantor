@@ -750,8 +750,19 @@ impl<G: Generator + 'static> Residency<G> {
     /// 取得可跨任务持有的不可变驻留快照，未知或失败均不是空气。
     #[must_use]
     pub fn snapshot(&self, key: ChunkKey) -> Lookup<ChunkSnapshot> {
+        match self.snapshot_ref(key) {
+            Lookup::Known(snapshot) => Lookup::Known(snapshot.clone()),
+            Lookup::NotResident => Lookup::NotResident,
+        }
+    }
+
+    /// 借用当前驻留快照供同步预检使用；借用期间驻留状态保持不可变。
+    ///
+    /// 需要跨越当前调用阶段持有快照时使用 [`Self::snapshot`] 取得拥有值。
+    #[must_use]
+    pub fn snapshot_ref(&self, key: ChunkKey) -> Lookup<&ChunkSnapshot> {
         match self.slots.entries.get(&key) {
-            Some(Slot::Resident(data)) => Lookup::Known(data.snapshot.clone()),
+            Some(Slot::Resident(data)) => Lookup::Known(&data.snapshot),
             _ => Lookup::NotResident,
         }
     }

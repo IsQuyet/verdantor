@@ -60,6 +60,16 @@ pub struct ChunkUpdate {
     storage: Storage,
 }
 
+/// 借用已有快照的更新预检结果，可在同步准备阶段复用已计算的目标身份。
+///
+/// Plan 不拥有载荷，也不应跨越借用快照的调用阶段存入待处理状态。
+#[derive(Debug)]
+pub struct ChunkUpdatePlan<'a> {
+    snapshot: &'a ChunkSnapshot,
+    content_id: ChunkContentId,
+    revision: ChunkRevisionId,
+}
+
 /// 一个冻结区域目标的完整描述符，不持有逻辑载荷。
 ///
 /// 字段由更新构造入口统一取得。相等性核对全部来源、内容身份与历史，
@@ -96,14 +106,31 @@ pub enum UpdateResolution {
 }
 
 impl ChunkUpdate {
+    /// 从真实快照建立轻量预检，内容身份只计算一次，版本身份复用该结果。
+    #[must_use]
+    pub fn plan(snapshot: &ChunkSnapshot) -> ChunkUpdatePlan<'_> {
+        let content_id = snapshot.content_id();
+        let revision = snapshot.revision_with_content_id(content_id);
+        ChunkUpdatePlan {
+            snapshot,
+            content_id,
+            revision,
+        }
+    }
+
     /// 冻结完整目标，内容身份只计算一次，版本身份复用该结果。
     #[must_use]
     pub fn full(snapshot: ChunkSnapshot) -> Self {
-        let target = ChunkTarget::new(&snapshot);
-        let data = snapshot.into_data();
+        let plan = Self::plan(&snapshot);
+        let target = ChunkTarget::from_snapshot_ids(&snapshot, plan.content_id, plan.revision);
+        let data = snapshot.into_data().data().clone();
+        Self::from_target_and_data(target, data)
+    }
+
+    fn from_target_and_data(target: ChunkTarget, data: ChunkData) -> Self {
         Self {
             target,
-            storage: Storage::Full(data.data().clone()),
+            storage: Storage::Full(data),
         }
     }
 
@@ -339,6 +366,34 @@ impl PartialEq for ChunkUpdate {
 
 impl Eq for ChunkUpdate {}
 
+impl<'a> ChunkUpdatePlan<'a> {
+    /// 借用用于预检的真实快照。
+    #[must_use]
+    pub const fn snapshot(&self) -> &'a ChunkSnapshot {
+        self.snapshot
+    }
+
+    /// 此快照逻辑载荷的规范内容身份。
+    #[must_use]
+    pub const fn content_id(&self) -> ChunkContentId {
+        self.content_id
+    }
+
+    /// 此快照来源、内容及完整历史的规范版本身份。
+    #[must_use]
+    pub const fn revision(&self) -> ChunkRevisionId {
+        self.revision
+    }
+
+    /// 材化完整更新并复用预检阶段计算的身份。
+    #[must_use]
+    pub fn into_full(self) -> ChunkUpdate {
+        let target = ChunkTarget::from_snapshot_ids(self.snapshot, self.content_id, self.revision);
+        let data = self.snapshot.data().data().clone();
+        ChunkUpdate::from_target_and_data(target, data)
+    }
+}
+
 impl ChunkTarget {
     /// 目标区域的精确空间身份。
     #[must_use]
@@ -417,8 +472,11 @@ impl ChunkTarget {
         }
     }
 
-    fn new(snapshot: &ChunkSnapshot) -> Self {
-        let content_id = snapshot.content_id();
+    fn from_snapshot_ids(
+        snapshot: &ChunkSnapshot,
+        content_id: ChunkContentId,
+        revision: ChunkRevisionId,
+    ) -> Self {
         Self {
             content: Arc::clone(snapshot.data().content()),
             key: snapshot.key(),
@@ -427,7 +485,7 @@ impl ChunkTarget {
             bricks: snapshot.brick_changes().clone(),
             changed: snapshot.changed_at(),
             content_id,
-            revision: snapshot.revision_with_content_id(content_id),
+            revision,
         }
     }
 
@@ -557,7 +615,7 @@ mod tests {
     use content::{ContentChunk, ContentRuleError, compile};
     use voxel::{BlockId, ChunkData, ChunkIndex, ChunkPatch, VoxelSample};
 
-    use super::{ChunkBase, ChunkUpdate, Storage, UpdateResolution};
+    use super::{ChunkBase, ChunkTarget, ChunkUpdate, Storage, UpdateResolution};
     use crate::{
         ChunkContentId, ChunkRevisionId, ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq,
         GenerationId, RunEpoch, StateError, UpdateError, WorldId, WorldRun,
@@ -775,5 +833,39 @@ mod tests {
             ChunkUpdate::full(snapshot).resolve(None).unwrap(),
             UpdateResolution::Ready(_)
         ));
+    }
+
+    // Plan 在实际内容指纹入口扫描一次，Full 与 Patch 材化及费用报价不重算内容身份。
+    #[test]
+    fn plan_reuses_single_content_fingerprint_through_full_and_patch_materialization() {
+        let snapshot = baseline();
+        let expected_content = snapshot.content_id();
+        let expected_revision = snapshot.revision_id();
+        let base = ChunkBase::new(&snapshot, snapshot.changed_at()).unwrap();
+
+        crate::fingerprint::reset_content_fingerprint_calls();
+        let plan = ChunkUpdate::plan(&snapshot);
+        assert!(std::ptr::eq(plan.snapshot(), &raw const snapshot));
+        assert_eq!(plan.content_id(), expected_content);
+        assert_eq!(plan.revision(), expected_revision);
+        let full = plan.into_full();
+        assert_eq!(full.content_id(), expected_content);
+        assert_eq!(full.revision(), expected_revision);
+        let patch = full.as_patch(base).unwrap();
+        assert_eq!(patch.content_id(), expected_content);
+        assert_eq!(patch.revision(), expected_revision);
+        assert_eq!(crate::fingerprint::content_fingerprint_calls(), 1);
+
+        crate::fingerprint::reset_content_fingerprint_calls();
+        let full = ChunkUpdate::full(snapshot.clone());
+        assert_eq!(full.content_id(), expected_content);
+        assert_eq!(full.revision(), expected_revision);
+        assert_eq!(crate::fingerprint::content_fingerprint_calls(), 1);
+
+        crate::fingerprint::reset_content_fingerprint_calls();
+        let _full = ChunkUpdate::full_memory_usage(&snapshot);
+        let _patch = ChunkUpdate::patch_memory_usage(&snapshot, base).unwrap();
+        let _target = ChunkTarget::snapshot_memory_usage(&snapshot);
+        assert_eq!(crate::fingerprint::content_fingerprint_calls(), 0);
     }
 }

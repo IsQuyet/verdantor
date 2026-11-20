@@ -14,7 +14,25 @@ const DOMAIN: &[u8] = b"Verdantor.ChunkContentId\0";
 // 规范字段、解释绑定或遍历规则变化时提升此版本，不受内存编码调整影响。
 const VERSION: u32 = 1;
 
+#[cfg(test)]
+thread_local! {
+    static CONTENT_FINGERPRINT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_content_fingerprint_calls() {
+    CONTENT_FINGERPRINT_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn content_fingerprint_calls() -> usize {
+    CONTENT_FINGERPRINT_CALLS.with(std::cell::Cell::get)
+}
+
 pub(crate) fn chunk_content_id(chunk: &ContentChunk) -> ChunkContentId {
+    #[cfg(test)]
+    CONTENT_FINGERPRINT_CALLS.with(|calls| calls.set(calls.get() + 1));
+
     let mut hasher = blake3::Hasher::new();
     hasher.update(DOMAIN);
     hasher.update(&VERSION.to_le_bytes());

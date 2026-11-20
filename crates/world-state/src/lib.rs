@@ -17,5 +17,7 @@ pub use error::{StateError, UpdateError};
 pub use identity::{ChunkContentId, ChunkRevisionId, GenerationId, RunEpoch, WorldId, WorldRun};
 pub use snapshot::ChunkSnapshot;
 pub use source::{ContextStatus, SourceManifest, SourceReadSession};
-pub use update::{ChunkBase, ChunkTarget, ChunkUpdate, ChunkUpdateKind, UpdateResolution};
+pub use update::{
+    ChunkBase, ChunkTarget, ChunkUpdate, ChunkUpdateKind, ChunkUpdatePlan, UpdateResolution,
+};
 pub use version::{ColumnVersion, CommitPoint, CommitSeq, SavedWatermark};
