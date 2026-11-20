@@ -330,6 +330,27 @@ impl ChunkTarget {
         &self.content
     }
 
+    /// 校验缓存的逻辑载荷，并绑定到本冻结目标的来源与历史。
+    ///
+    /// 缓存须属于同一世界、区域和内容解释上下文，可以来自其他启动世代。
+    /// 新快照的生成来源、列版本、Brick 历史与最近变化全部取自本目标，
+    /// 载荷经内容规则和完整目标身份验证后仅成为候选，由上层按完整批次采用。
+    ///
+    /// # Errors
+    ///
+    /// 目标元数据无效、缓存定位或内容解释不符、载荷违反内容规则，或重建后的
+    /// 内容与版本身份不符时返回对应更新错误，保留原缓存及目标不变。
+    pub fn rebind_cached(&self, cached: &ChunkSnapshot) -> Result<ChunkSnapshot, UpdateError> {
+        self.validate()?;
+        if self.changed.run().world != cached.changed_at().run().world
+            || self.key != cached.key()
+            || self.content.id() != cached.data().content().id()
+        {
+            return Err(UpdateError::SourceMismatch);
+        }
+        self.rebuild(cached.data().data().clone())
+    }
+
     /// 描述符内联对象及详细 Brick 历史堆内存，不含载荷与共享内容表。
     ///
     /// 不跨描述符扣除 Arc 共享，不含分配器开销。作为其他内联对象的字段计费时，
@@ -516,15 +537,27 @@ mod tests {
             update.resolve(None),
             Err(UpdateError::State(StateError::ColumnFromFuture))
         ));
+        assert!(matches!(
+            update.target().rebind_cached(&snapshot),
+            Err(UpdateError::State(StateError::ColumnFromFuture))
+        ));
         let mut update = valid.clone();
         update.target.bricks = crate::BrickChanges::uniform(CommitSeq::new(1));
         assert!(matches!(
             update.resolve(None),
             Err(UpdateError::State(StateError::BrickFromFuture))
         ));
+        assert!(matches!(
+            update.target().rebind_cached(&snapshot),
+            Err(UpdateError::State(StateError::BrickFromFuture))
+        ));
         let mut update = valid.clone();
         update.target.revision = ChunkRevisionId::from_hash(blake3::hash(b"wrong revision"));
         assert_revision_rejected(&update);
+        assert!(matches!(
+            update.target().rebind_cached(&snapshot),
+            Err(UpdateError::RevisionMismatch)
+        ));
         let mut update = valid.clone();
         let Storage::Patch { base, .. } = &mut update.storage else {
             unreachable!()

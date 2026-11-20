@@ -55,7 +55,7 @@ pub enum UpdateError {
     ExpectedFull,
     /// 补丁选择范围与目标在声明观察切点之后的 Brick 历史不一致。
     MasksMismatch,
-    /// 匹配基底与目标不属于相同区域、生成来源或内容解释上下文。
+    /// 基底或缓存与目标不满足相应更新路径要求的定位、来源或内容解释关系。
     SourceMismatch,
     /// 目标区域的最近变化后退，或同一变化位置出现不同事实。
     ChangeConflict,
@@ -97,7 +97,9 @@ impl fmt::Display for UpdateError {
             Self::ObservationBeforeChange => formatter.write_str("观察切点早于区域最近变化"),
             Self::ExpectedFull => formatter.write_str("只有完整更新可以提取新的基底补丁"),
             Self::MasksMismatch => formatter.write_str("补丁掩码与目标 Brick 历史不一致"),
-            Self::SourceMismatch => formatter.write_str("目标与基底的区域来源不一致"),
+            Self::SourceMismatch => {
+                formatter.write_str("区域输入与目标的来源或内容解释上下文不一致")
+            }
             Self::ChangeConflict => formatter.write_str("目标最近变化后退或对应了冲突事实"),
             Self::HistoryConflict { column, position } => {
                 write!(formatter, "目标追改已观察历史：{column:?} {position:?}")
