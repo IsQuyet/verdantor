@@ -43,10 +43,10 @@ pub struct ColumnSummary {
 pub struct ChunkSummary(pub [ColumnSummary; 3]);
 
 #[derive(Debug, Clone)]
-struct Chunk {
-    natural: Column<NaturalBrick>,
-    block: Column<PaletteBrick<BlockId>>,
-    liquid: Column<PaletteBrick<LiquidId>>,
+pub(crate) struct Chunk {
+    pub(crate) natural: Column<NaturalBrick>,
+    pub(crate) block: Column<PaletteBrick<BlockId>>,
+    pub(crate) liquid: Column<PaletteBrick<LiquidId>>,
 }
 
 impl Chunk {
@@ -67,7 +67,7 @@ impl Chunk {
 }
 
 #[derive(Debug, Clone)]
-enum Payload {
+pub(crate) enum Payload {
     Uniform(VoxelSample),
     Mixed(Arc<Chunk>),
 }
@@ -78,7 +78,7 @@ enum Payload {
 /// 不变列保留相同存储身份，旧快照的读取结果不受影响。
 #[derive(Debug, Clone)]
 pub struct ChunkData {
-    payload: Payload,
+    pub(crate) payload: Payload,
 }
 
 impl ChunkData {
@@ -118,7 +118,9 @@ impl ChunkData {
         Self::from_chunk(chunk)
     }
 
-    fn from_chunk(chunk: Chunk) -> Self {
+    pub(crate) const MIXED_OWNER_BYTES: usize = 2 * size_of::<usize>() + size_of::<Chunk>();
+
+    pub(crate) fn from_chunk(chunk: Chunk) -> Self {
         if let Some(value) = chunk.uniform_value() {
             Self::uniform(value)
         } else {
@@ -369,8 +371,7 @@ impl ChunkData {
         let heap_bytes = match &self.payload {
             Payload::Uniform(_) => 0,
             Payload::Mixed(chunk) => {
-                2 * size_of::<usize>()
-                    + size_of::<Chunk>()
+                Self::MIXED_OWNER_BYTES
                     + chunk.natural.heap_bytes()
                     + chunk.block.heap_bytes()
                     + chunk.liquid.heap_bytes()

@@ -12,9 +12,9 @@ use crate::{
 /// 相等性比较选择范围和解码值，不依赖编码档位或编辑历史。
 #[derive(Debug, Clone)]
 pub struct ChunkPatch {
-    natural: SelectedBricks<NaturalBrick>,
-    block: SelectedBricks<PaletteBrick<BlockId>>,
-    liquid: SelectedBricks<PaletteBrick<LiquidId>>,
+    pub(super) natural: SelectedBricks<NaturalBrick>,
+    pub(super) block: SelectedBricks<PaletteBrick<BlockId>>,
+    pub(super) liquid: SelectedBricks<PaletteBrick<LiquidId>>,
 }
 
 impl ChunkPatch {
@@ -52,25 +52,6 @@ impl ChunkPatch {
         [self.natural.mask, self.block.mask, self.liquid.mask]
     }
 
-    /// 仅替换选中列的 Brick，返回新快照，基底与补丁均不变。
-    ///
-    /// 未改变的列与 Brick 保留基底存储共享。空补丁直接保留整个基底载荷。
-    /// 完整补丁的逻辑结果不依赖基底，其余补丁要求调用方提供正确基底。
-    #[must_use]
-    pub fn apply(&self, base: &ChunkData) -> ChunkData {
-        let mut editor = base.edit();
-        for (position, brick) in self.natural.iter() {
-            editor.replace_natural_brick(position, brick.clone());
-        }
-        for (position, brick) in self.block.iter() {
-            editor.replace_block_brick(position, brick.clone());
-        }
-        for (position, brick) in self.liquid.iter() {
-            editor.replace_liquid_brick(position, brick.clone());
-        }
-        editor.finish()
-    }
-
     /// 统计本补丁的实际内联对象、三列载荷列表及其编码堆内存。
     ///
     /// 列表元素已包含 Brick 的内联对象，不重复计算。补丁不共享源 Chunk，
@@ -96,7 +77,7 @@ impl Eq for ChunkPatch {}
 
 /// 构造时按空间位置提取，私有字段保证每个置位恰有一个按序载荷。
 #[derive(Debug, Clone)]
-struct SelectedBricks<B: Brick> {
+pub(super) struct SelectedBricks<B: Brick> {
     mask: u64,
     bricks: Box<[B]>,
 }
@@ -118,8 +99,14 @@ impl<B: Brick> SelectedBricks<B> {
         Self { mask, bricks }
     }
 
-    fn iter(&self) -> impl Iterator<Item = (BrickPosition, &B)> {
+    pub(super) fn iter(&self) -> impl Iterator<Item = (BrickPosition, &B)> {
         selected_positions(self.mask).zip(self.bricks.iter())
+    }
+
+    pub(super) fn get(&self, position: BrickPosition) -> &B {
+        debug_assert_ne!(self.mask & (1 << position.linear()), 0);
+        let rank = (self.mask & ((1_u64 << position.linear()) - 1)).count_ones() as usize;
+        &self.bricks[rank]
     }
 
     fn heap_bytes(&self) -> usize {

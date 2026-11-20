@@ -98,7 +98,7 @@ pub enum BrickView<'a, Value, B> {
 }
 
 #[derive(Debug, Clone)]
-enum Slot<B: Brick> {
+pub(crate) enum Slot<B: Brick> {
     Uniform(B::Value),
     Shared(Arc<B>),
 }
@@ -116,6 +116,16 @@ impl<B: Brick> Slot<B> {
             Self::Shared(brick) => brick.get(index),
         }
     }
+
+    pub(crate) const SHARED_OWNER_BYTES: usize = 2 * size_of::<usize>() + size_of::<B>();
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Uniform(_) => 0,
+            Self::Shared(brick) => Self::SHARED_OWNER_BYTES + brick.heap_bytes(),
+        }
+    }
+
     fn from_brick(brick: B) -> Self {
         if let Some(value) = brick.uniform_value() {
             Self::Uniform(value)
@@ -128,9 +138,9 @@ impl<B: Brick> Slot<B> {
 /// 仅存不同于默认采样的槽位，bitmap 的 rank 给出紧凑数组下标。
 #[derive(Debug, Clone)]
 pub(crate) struct Column<B: Brick> {
-    default: B::Value,
-    present: u64,
-    slots: Arc<Vec<Slot<B>>>,
+    pub(crate) default: B::Value,
+    pub(crate) present: u64,
+    pub(crate) slots: Arc<Vec<Slot<B>>>,
 }
 
 impl<B: Brick> Column<B> {
@@ -146,7 +156,7 @@ impl<B: Brick> Column<B> {
         (self.present == 0).then_some(self.default)
     }
 
-    fn rank(&self, position: BrickPosition) -> usize {
+    pub(crate) fn rank(&self, position: BrickPosition) -> usize {
         (self.present & ((1_u64 << position.linear()) - 1)).count_ones() as usize
     }
 
@@ -268,17 +278,14 @@ impl<B: Brick> Column<B> {
         (bricks, count)
     }
 
+    // std::sync::Arc 的两个计数器另计，不估计分配器头与对齐取整。
+    pub(crate) const DIRECTORY_OWNER_BYTES: usize =
+        2 * size_of::<usize>() + size_of::<Vec<Slot<B>>>();
+
     pub(crate) fn heap_bytes(&self) -> usize {
-        // std::sync::Arc 的两个计数器另计，不估计分配器头与对齐取整。
-        let mut bytes = 2 * size_of::<usize>()
-            + size_of::<Vec<Slot<B>>>()
-            + self.slots.capacity() * size_of::<Slot<B>>();
-        for slot in self.slots.iter() {
-            if let Slot::Shared(brick) = slot {
-                bytes += 2 * size_of::<usize>() + size_of::<B>() + brick.heap_bytes();
-            }
-        }
-        bytes
+        Self::DIRECTORY_OWNER_BYTES
+            + self.slots.capacity() * size_of::<Slot<B>>()
+            + self.slots.iter().map(Slot::heap_bytes).sum::<usize>()
     }
 }
 

@@ -21,7 +21,7 @@ mod sample;
 pub use chunk::{ChunkData, ChunkEditor, ChunkSummary, ColumnKind, ColumnSummary};
 pub use column::BrickView;
 pub use density::DensityEncoding;
-pub use error::{MissingSample, VoxelError};
+pub use error::{MissingSample, PatchApplyError, VoxelError};
 pub use identity::{BlockId, ColumnId, LiquidId, NaturalId};
 pub use index::{
     BRICK_EDGE, BRICK_VOLUME, BRICKS_PER_CHUNK, BrickIndex, BrickPosition, ChunkIndex,
@@ -32,5 +32,5 @@ pub use memory::MemoryUsage;
 pub use natural::NaturalBrick;
 pub use neighborhood::{ExtendedSample, InterpolationCell, sample_extended};
 pub use palette::{IdEncoding, PaletteBrick};
-pub use patch::ChunkPatch;
+pub use patch::{ChunkPatch, PatchApplyPlan, PreparedPatchApply};
 pub use sample::{NaturalSample, SampleRules, VoxelSample};

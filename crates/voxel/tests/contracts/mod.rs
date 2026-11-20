@@ -3,5 +3,6 @@
 mod content;
 mod editing;
 mod patch;
+mod patch_apply;
 mod properties;
 mod support;

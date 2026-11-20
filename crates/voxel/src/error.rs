@@ -39,3 +39,34 @@ impl fmt::Display for VoxelError {
 }
 
 impl std::error::Error for VoxelError {}
+
+/// 补丁应用的费用无法表示，或本阶段许可不足。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchApplyError {
+    /// 容量、载荷或峰值费用的受检算术溢出。
+    ArithmeticOverflow,
+    /// 在分配轻目录或克隆重载荷前发现许可不足。
+    CapacityExceeded {
+        /// 完成本阶段所需的许可字节数。
+        required_bytes: usize,
+        /// 调用方提供的许可字节数。
+        max_bytes: usize,
+    },
+}
+
+impl fmt::Display for PatchApplyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ArithmeticOverflow => formatter.write_str("补丁应用费用算术溢出"),
+            Self::CapacityExceeded {
+                required_bytes,
+                max_bytes,
+            } => write!(
+                formatter,
+                "补丁应用许可不足：需要 {required_bytes} 字节，许可 {max_bytes} 字节"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PatchApplyError {}
