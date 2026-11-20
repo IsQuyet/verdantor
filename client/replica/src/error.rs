@@ -4,6 +4,38 @@ use space::ChunkKey;
 
 use crate::GroupId;
 
+/// 候选缓存尚未接纳的明确原因，失败时原载荷由调用方保留。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheError {
+    /// 条目、字节或平台计数范围不足。
+    Capacity,
+    /// 时间预算为零或无法表示绝对期限。
+    InvalidLimits,
+    /// 候选不属于本目录或连接的世界与内容解释上下文。
+    SourceMismatch,
+    /// 同一个区域已存在候选。
+    DuplicateChunk,
+    /// 本连接已经接纳缓存或请求，无法再安装连接初始报价。
+    AlreadyActive,
+    /// 连接已经结束。
+    ConnectionClosed,
+}
+
+impl fmt::Display for CacheError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Capacity => formatter.write_str("候选缓存容量不足"),
+            Self::InvalidLimits => formatter.write_str("候选缓存时间预算不合法"),
+            Self::SourceMismatch => formatter.write_str("候选缓存的世界或内容解释上下文不符"),
+            Self::DuplicateChunk => formatter.write_str("候选缓存中已经存在该区域"),
+            Self::AlreadyActive => formatter.write_str("连接已开始请求或缓存报价"),
+            Self::ConnectionClosed => formatter.write_str("缓存接收连接已经结束"),
+        }
+    }
+}
+
+impl std::error::Error for CacheError {}
+
 /// 当前订阅不能继续可靠装配，旧确认状态仍然有效。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplicaError {
@@ -75,6 +107,8 @@ pub enum ClientError {
     AlreadyInstalled,
     /// 连接已经结束，须建立新的会话。
     ConnectionClosed,
+    /// 单连接接收对象与构造暂态的额度总和溢出。
+    InvalidReceiveLimits,
     /// 滞回范围没有包含同空间加载范围。
     InvalidRetention,
     /// 新组会超过预算，已有组的最新需求仍可合并更新。
@@ -100,6 +134,7 @@ impl fmt::Display for ClientError {
         match self {
             Self::AlreadyInstalled => formatter.write_str("客户端 App 已安装连接"),
             Self::ConnectionClosed => formatter.write_str("客户端连接已经结束"),
+            Self::InvalidReceiveLimits => formatter.write_str("单连接接收额度总和溢出"),
             Self::InvalidRetention => formatter.write_str("滞回范围必须包含同空间加载范围"),
             Self::GroupLimit => formatter.write_str("客户端订阅组数超出预算"),
             Self::InactiveGroup => formatter.write_str("当前组没有可报告事实的有效确认生命周期"),
@@ -125,11 +160,17 @@ impl std::error::Error for ClientError {
 /// 连接不能继续可靠同步的明确原因，最后完整确认状态仍可读取。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientFault {
+    /// 连接缓存报价状态、分页或确认违反协议。
+    CacheProtocol,
+    /// 缓存报价超过固定等待期限。
+    CacheTimedOut,
+    /// 报价页无法在已声明的有界容量中分配。
+    CacheCapacity,
     /// 审计身份、状态、分页或有序屏障违反协议。
     AuditProtocol,
     /// 审计结束握手未能在固定期限内完成。
     AuditTimedOut,
-    /// 单条控制消息超过传输上限。
+    /// 接收消息或发送消息超过传输上限，可靠流必须终止。
     MessageTooLarge,
     /// 本会话订阅号耗尽，不能复用旧身份。
     CounterExhausted,

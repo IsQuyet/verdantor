@@ -39,15 +39,15 @@ where
     G::Scratch: Send,
 {
     fn advance(&mut self, residency: &mut Residency<G>) -> Result<(), ServerFault> {
-        let now = Instant::now();
+        let mut clock = Instant::now;
         for session in &mut self.sessions {
-            if let Err(reason) = session.requests(
+            if let Err(reason) = session.requests_with_clock(
                 residency,
                 &mut self.next_interest,
                 self.config.sessions,
                 self.config.residency.max_resident_chunks.get(),
                 self.config.tick.requests_per_connection.get(),
-                now,
+                &mut clock,
             ) {
                 session.disconnect(reason, residency);
             }
@@ -104,11 +104,11 @@ where
             }
         }
         for session in &mut self.sessions {
-            if let Err(reason) = session.supply(
+            if let Err(reason) = session.supply_with_clock(
                 residency,
                 self.config.sessions,
                 self.config.tick.sends_per_connection.get(),
-                now,
+                &mut clock,
             ) {
                 session.disconnect(reason, residency);
             }
@@ -138,7 +138,7 @@ where
 }
 
 pub(crate) fn run<G: Generator + 'static>(
-    config: ServerConfig,
+    config: &ServerConfig,
     generator: Arc<G>,
     pool: Arc<ThreadPool>,
     connections: Vec<crate::ServerConnection>,
@@ -151,7 +151,7 @@ where
     let mut app = App::new();
     app.insert_resource(Residency::new(config.run, generator, config.residency));
     app.insert_resource(Runtime {
-        config,
+        config: *config,
         executor: Some(GenerationExecutor::<G>::new(
             config.run,
             pool,

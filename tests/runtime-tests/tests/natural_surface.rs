@@ -78,9 +78,14 @@ fn server_config(run: WorldRun) -> ServerConfig {
             connections: count(1),
             subscriptions_per_connection: count(1),
             held_chunks_per_subscription: count(64),
+            receive: net::ReceiveLimits {
+                owned_bytes: count(4_000_000),
+                construction_extra_bytes: 0,
+            },
             audit: host::HostAuditLimits::for_capacity(count(64), Duration::from_secs(15)).unwrap(),
+            cache: host::HostCacheLimits::for_capacity(count(64), Duration::from_secs(15)).unwrap(),
             pending_payload_bytes: count(4_000_000),
-            max_wait: Duration::from_secs(15),
+            batch_max_age: Duration::from_secs(15),
         },
     }
 }
@@ -90,6 +95,7 @@ fn client_limits() -> ClientLimits {
         chunks_per_batch: count(64),
         staged_chunks: count(64),
         staged_bytes: count(4_000_000),
+        rebuild_bytes: count(4_000_000),
         confirmed_chunks: count(64),
         confirmed_bytes: count(4_000_000),
         max_wait: Duration::from_secs(15),
@@ -99,6 +105,10 @@ fn client_limits() -> ClientLimits {
         groups: count(1),
         pending_facts: count(64),
         pending_fact_bytes: count(1_000_000),
+        receive: net::ReceiveLimits {
+            owned_bytes: count(128 * 1024 * 1024),
+            construction_extra_bytes: 0,
+        },
         receive_control: count(8),
         receive_chunks: count(32),
         send_control: count(4),
@@ -142,7 +152,7 @@ fn setup(run: WorldRun) -> (App, ServerHandle, Arc<TerrainGenerator>) {
     let mut app = App::new();
     install_client(
         &mut app,
-        ClientSession::new(run, content, session, client_limits(), client),
+        ClientSession::new(run, content, session, client_limits(), client).unwrap(),
     )
     .unwrap();
     app.add_systems(Update, adopt.in_set(ClientSet::Adopt));

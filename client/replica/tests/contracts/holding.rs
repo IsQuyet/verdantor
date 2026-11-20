@@ -29,6 +29,7 @@ fn limits() -> ClientLimits {
         chunks_per_batch: count(128),
         staged_chunks: count(128),
         staged_bytes: count(1_000_000),
+        rebuild_bytes: count(1_000_000),
         confirmed_chunks: count(128),
         confirmed_bytes: count(1_000_000),
         max_wait: Duration::from_secs(5),
@@ -38,6 +39,10 @@ fn limits() -> ClientLimits {
         groups: count(4),
         pending_facts: count(16),
         pending_fact_bytes: count(1_000_000),
+        receive: net::ReceiveLimits {
+            owned_bytes: count(128 * 1024 * 1024),
+            construction_extra_bytes: 0,
+        },
         receive_control: count(8),
         receive_chunks: count(128),
         send_control: count(8),
@@ -68,7 +73,8 @@ fn app(limits: ClientLimits, requests: usize) -> (App, LocalServer) {
             SessionId::new(uuid::Uuid::from_u128(2)),
             limits,
             transport,
-        ),
+        )
+        .unwrap(),
     )
     .unwrap();
     (app, server)
@@ -185,7 +191,7 @@ fn establish(app: &mut App, server: &mut LocalServer, keys: &[i64]) -> Subscript
     let sub = request(app, GroupId(0), keys[0], *keys.last().unwrap());
     app.update();
     assert!(
-        matches!(server.try_receive().unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == sub)
+        matches!(server.try_receive(super::fixtures::receive_limits()).unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == sub)
     );
     deliver_snapshot(server, sub, keys);
     app.update();
@@ -200,7 +206,9 @@ fn establish(app: &mut App, server: &mut LocalServer, keys: &[i64]) -> Subscript
     }
     app.update();
     assert_eq!(
-        server.try_receive().unwrap(),
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
         ClientControl::Installed {
             fact: NonZeroU64::MIN,
             batch: batch(sub, 1),
@@ -218,7 +226,9 @@ fn holding_boundary_tracks_only_successful_adoption() {
     assert!(view(&app).holding_boundary().is_none());
     assert_eq!(view(&app).holdings().count(), 0);
     app.update();
-    server.try_receive().unwrap();
+    server
+        .try_receive(super::fixtures::receive_limits())
+        .unwrap();
     deliver_snapshot(&mut server, sub, &[0]);
     app.update();
     assert!(view(&app).holding_boundary().is_none());
@@ -241,7 +251,9 @@ fn holding_boundary_tracks_only_successful_adoption() {
     assert_eq!(entries[0].revision, snapshot(0, 0, 255).revision_id());
     assert_eq!(entries[0].observed, at(0));
     app.update();
-    server.try_receive().unwrap();
+    server
+        .try_receive(super::fixtures::receive_limits())
+        .unwrap();
     server.try_send_control(empty_delta(sub, 2, 0, 1)).unwrap();
     app.update();
     let candidate = session_mut(&mut app)
@@ -285,7 +297,9 @@ fn holdings_include_cached_payloads_with_their_frozen_observation() {
         .adopt(GroupId(0), candidate, now)
         .unwrap();
     app.update();
-    server.try_receive().unwrap();
+    server
+        .try_receive(super::fixtures::receive_limits())
+        .unwrap();
     server.try_send_control(empty_delta(sub, 3, 1, 2)).unwrap();
     app.update();
     let candidate = session_mut(&mut app)
@@ -367,7 +381,7 @@ fn installed_and_discarded_facts_preserve_order_under_control_backpressure() {
     let sub = request(&mut app, GroupId(0), 0, 0);
     app.update();
     assert!(
-        matches!(server.try_receive().unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == sub)
+        matches!(server.try_receive(super::fixtures::receive_limits()).unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == sub)
     );
     deliver_snapshot(&mut server, sub, &[0]);
     app.update();
@@ -402,11 +416,13 @@ fn installed_and_discarded_facts_preserve_order_under_control_backpressure() {
     assert_eq!(view(&app).held_len(), 0);
     assert_eq!(view(&app).at(), Some(at(0)));
     assert!(
-        matches!(server.try_receive().unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == blocker)
+        matches!(server.try_receive(super::fixtures::receive_limits()).unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == blocker)
     );
     app.update();
     assert_eq!(
-        server.try_receive().unwrap(),
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
         ClientControl::Installed {
             fact: NonZeroU64::MIN,
             batch: batch(sub, 1),
@@ -415,7 +431,9 @@ fn installed_and_discarded_facts_preserve_order_under_control_backpressure() {
     );
     app.update();
     assert_eq!(
-        server.try_receive().unwrap(),
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
         ClientControl::Discarded {
             fact: NonZeroU64::new(2).unwrap(),
             subscription: sub,
@@ -423,7 +441,10 @@ fn installed_and_discarded_facts_preserve_order_under_control_backpressure() {
         }
     );
     app.update();
-    assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+    assert_eq!(
+        server.try_receive(super::fixtures::receive_limits()),
+        Err(ReceiveError::Empty)
+    );
 }
 
 // 取消后的旧确认载荷仍可读取，但不能再为退役生命周期报告实际丢弃。
@@ -453,8 +474,16 @@ fn cancelled_group_rejects_discard_and_preserves_held_view() {
         VoxelSample::AIR
     );
     app.update();
-    assert_eq!(server.try_receive().unwrap(), ClientControl::Cancel(sub));
-    assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+    assert_eq!(
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
+        ClientControl::Cancel(sub)
+    );
+    assert_eq!(
+        server.try_receive(super::fixtures::receive_limits()),
+        Err(ReceiveError::Empty)
+    );
     assert!(matches!(old.held_snapshot(key(0)), Lookup::Known(_)));
 }
 
@@ -490,14 +519,19 @@ fn discard_invalidates_prepared_candidate_without_mutating_old_views() {
     );
     app.update();
     assert_eq!(
-        server.try_receive().unwrap(),
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
         ClientControl::Discarded {
             fact: NonZeroU64::new(2).unwrap(),
             subscription: sub,
             keys: vec![key(0)].into_boxed_slice(),
         }
     );
-    assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+    assert_eq!(
+        server.try_receive(super::fixtures::receive_limits()),
+        Err(ReceiveError::Empty)
+    );
 }
 
 // 事实条数耗尽时拒绝丢弃，不发布新视图，也不作废已经准备的候选。
@@ -543,7 +577,9 @@ fn fact_count_limit_rejects_discard_without_changing_view_or_candidate() {
     );
     app.update();
     assert_eq!(
-        server.try_receive().unwrap(),
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
         ClientControl::Discarded {
             fact: NonZeroU64::new(2).unwrap(),
             subscription: sub,
@@ -556,14 +592,19 @@ fn fact_count_limit_rejects_discard_without_changing_view_or_candidate() {
     );
     app.update();
     assert_eq!(
-        server.try_receive().unwrap(),
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
         ClientControl::Installed {
             fact: NonZeroU64::new(3).unwrap(),
             batch: batch(sub, 2),
             discarded: Box::new([]),
         }
     );
-    assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+    assert_eq!(
+        server.try_receive(super::fixtures::receive_limits()),
+        Err(ReceiveError::Empty)
+    );
 }
 
 // 安装事实目录已满时不能发布候选，事实排空后同一批次可重新准备并完整采用。
@@ -612,14 +653,19 @@ fn full_fact_queue_rejects_adoption_without_publishing_and_allows_repreparation(
     );
     app.update();
     assert_eq!(
-        server.try_receive().unwrap(),
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
         ClientControl::Discarded {
             fact: NonZeroU64::new(2).unwrap(),
             subscription: sub,
             keys: vec![key(1)].into_boxed_slice(),
         }
     );
-    assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+    assert_eq!(
+        server.try_receive(super::fixtures::receive_limits()),
+        Err(ReceiveError::Empty)
+    );
     {
         let mut client = session_mut(&mut app);
         let candidate = client.prepare(GroupId(0), now).unwrap().unwrap();
@@ -632,8 +678,16 @@ fn full_fact_queue_rejects_adoption_without_publishing_and_allows_repreparation(
     assert_eq!(view(&app).at(), Some(at(1)));
     assert_eq!(view(&app).observed_at(key(0)), Some(at(1)));
     app.update();
-    assert_eq!(server.try_receive().unwrap(), installed(sub, 2, 3));
-    assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+    assert_eq!(
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
+        installed(sub, 2, 3)
+    );
+    assert_eq!(
+        server.try_receive(super::fixtures::receive_limits()),
+        Err(ReceiveError::Empty)
+    );
 }
 
 // 即使事实目录尚空，区域列表超过字节预算也不能先丢载荷或破坏候选。
@@ -688,14 +742,38 @@ fn fact_byte_limit_rejects_discard_without_changing_view_or_candidate() {
     );
     app.update();
     assert_eq!(
-        server.try_receive().unwrap(),
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
         ClientControl::Installed {
             fact: NonZeroU64::new(2).unwrap(),
             batch: batch(sub, 2),
             discarded: Box::new([]),
         }
     );
-    assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+    assert_eq!(
+        server.try_receive(super::fixtures::receive_limits()),
+        Err(ReceiveError::Empty)
+    );
+}
+
+fn adopt_and_confirm(app: &mut App, server: &mut LocalServer, sub: SubscriptionId, serial: u64) {
+    let now = Instant::now();
+    {
+        let mut client = session_mut(app);
+        let candidate = client.prepare(GroupId(0), now).unwrap().unwrap();
+        assert_eq!(
+            client.adopt(GroupId(0), candidate, now),
+            Ok(AdoptOutcome::Applied(batch(sub, serial)))
+        );
+    }
+    app.update();
+    assert_eq!(
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
+        installed(sub, serial, serial)
+    );
 }
 
 // 缓存退出停在基底切点，不冒充当前维护数据，完整重入只在采用屏障统一发布。
@@ -709,14 +787,7 @@ fn cached_exit_freezes_observation_until_full_reentry_is_atomically_adopted() {
         .unwrap();
     app.update();
     let now = Instant::now();
-    {
-        let mut client = session_mut(&mut app);
-        let candidate = client.prepare(GroupId(0), now).unwrap().unwrap();
-        assert_eq!(
-            client.adopt(GroupId(0), candidate, now),
-            Ok(AdoptOutcome::Applied(batch(sub, 2)))
-        );
-    }
+    adopt_and_confirm(&mut app, &mut server, sub, 2);
     assert_eq!(view(&app).at(), Some(at(1)));
     assert_eq!(view(&app).len(), 1);
     assert_eq!(view(&app).held_len(), 2);
@@ -724,18 +795,9 @@ fn cached_exit_freezes_observation_until_full_reentry_is_atomically_adopted() {
     assert!(matches!(view(&app).snapshot(key(0)), Lookup::NotResident));
     assert!(matches!(view(&app).held_snapshot(key(0)), Lookup::Known(_)));
     assert_eq!(view(&app).observed_at(key(0)), Some(at(0)));
-    app.update();
-    assert_eq!(server.try_receive().unwrap(), installed(sub, 2, 2));
     server.try_send_control(empty_delta(sub, 3, 1, 2)).unwrap();
     app.update();
-    {
-        let mut client = session_mut(&mut app);
-        let candidate = client.prepare(GroupId(0), now).unwrap().unwrap();
-        assert_eq!(
-            client.adopt(GroupId(0), candidate, now),
-            Ok(AdoptOutcome::Applied(batch(sub, 3)))
-        );
-    }
+    adopt_and_confirm(&mut app, &mut server, sub, 3);
     assert_eq!(view(&app).at(), Some(at(2)));
     assert_eq!(view(&app).observed_at(key(0)), Some(at(0)));
     assert_eq!(view(&app).observed_at(key(1)), Some(at(2)));
@@ -746,8 +808,6 @@ fn cached_exit_freezes_observation_until_full_reentry_is_atomically_adopted() {
     };
     let index = ChunkIndex::new(0).unwrap();
     assert_eq!(previous.data().data().get(index).natural.density(), 255);
-    app.update();
-    assert_eq!(server.try_receive().unwrap(), installed(sub, 3, 3));
     server
         .try_send_control(range(sub, 4, 2, 3, vec![key(0)], Vec::new()))
         .unwrap();
@@ -791,7 +851,12 @@ fn cached_exit_freezes_observation_until_full_reentry_is_atomically_adopted() {
     assert!(matches!(cached.snapshot(key(0)), Lookup::NotResident));
     assert_eq!(previous.data().data().get(index).natural.density(), 255);
     app.update();
-    assert_eq!(server.try_receive().unwrap(), installed(sub, 4, 4));
+    assert_eq!(
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
+        installed(sub, 4, 4)
+    );
 }
 
 // 默认退出只报告实际丢弃的键，先前已主动丢弃的维护项不能再次计入安装回执。
@@ -805,7 +870,9 @@ fn default_exit_reports_only_actually_discarded_keys_in_installation_fact() {
     );
     app.update();
     assert_eq!(
-        server.try_receive().unwrap(),
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
         ClientControl::Discarded {
             fact: NonZeroU64::new(2).unwrap(),
             subscription: sub,
@@ -853,12 +920,17 @@ fn default_exit_reports_only_actually_discarded_keys_in_installation_fact() {
     assert!(matches!(view(&app).snapshot(key(2)), Lookup::Known(_)));
     app.update();
     assert_eq!(
-        server.try_receive().unwrap(),
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
         ClientControl::Installed {
             fact: NonZeroU64::new(3).unwrap(),
             batch: batch(sub, 2),
             discarded: vec![key(1)].into_boxed_slice(),
         }
     );
-    assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+    assert_eq!(
+        server.try_receive(super::fixtures::receive_limits()),
+        Err(ReceiveError::Empty)
+    );
 }

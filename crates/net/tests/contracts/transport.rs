@@ -19,7 +19,9 @@ fn control_is_ordered_chunks_may_arrive_first_and_payloads_remain_shared() {
     assert_eq!(server.payload_sharing(), PayloadSharing::Shared);
     let original = chunk();
     server.try_send_chunk(original.clone()).unwrap();
-    let received = client.try_receive_chunk().unwrap();
+    let received = client
+        .try_receive_chunk(super::fixtures::receive_limits())
+        .unwrap();
     assert!(Arc::ptr_eq(
         original.update.content(),
         received.update.content()
@@ -37,14 +39,19 @@ fn control_is_ordered_chunks_may_arrive_first_and_payloads_remain_shared() {
             .shares_column(after.data().data(), ColumnKind::Natural)
     );
     assert!(matches!(
-        client.try_receive_control(),
+        client.try_receive_control(super::fixtures::receive_limits()),
         Err(ReceiveError::Empty)
     ));
     for serial in 1..=4 {
         server.try_send_control(manifest(serial)).unwrap();
     }
     for serial in 1..=4 {
-        assert_eq!(client.try_receive_control().unwrap(), manifest(serial));
+        assert_eq!(
+            client
+                .try_receive_control(super::fixtures::receive_limits())
+                .unwrap(),
+            manifest(serial)
+        );
     }
 }
 

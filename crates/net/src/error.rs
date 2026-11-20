@@ -70,13 +70,15 @@ impl fmt::Display for HoldingError {
 
 impl std::error::Error for HoldingError {}
 
-/// 非阻塞接收状态，不把空队列与断开混为一谈。
+/// 非阻塞接收状态，不把空队列、断开与额度故障混为一谈。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiveError {
     /// 当前没有可交付消息。
     Empty,
     /// 发送端退出且队列已经排空。
     Disconnected,
+    /// 消息的 Rust 留存费用超过单连接额度，可靠流必须终止。
+    TooLarge,
 }
 
 impl fmt::Display for ReceiveError {
@@ -84,6 +86,7 @@ impl fmt::Display for ReceiveError {
         formatter.write_str(match self {
             Self::Empty => "传输当前没有消息",
             Self::Disconnected => "传输已经断开",
+            Self::TooLarge => "接收消息超过单连接额度",
         })
     }
 }

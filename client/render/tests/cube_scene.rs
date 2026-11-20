@@ -160,6 +160,7 @@ fn confirmed_view(
             chunks_per_batch: count(27),
             staged_chunks: count(27),
             staged_bytes: count(128_000_000),
+            rebuild_bytes: count(128_000_000),
             confirmed_chunks: count(27),
             confirmed_bytes: count(128_000_000),
             max_wait: WAIT,

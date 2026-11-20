@@ -46,6 +46,10 @@ pub enum DisconnectReason {
     TimedOut,
     /// 单条消息超过传输允许的大小。
     MessageTooLarge,
+    /// 已接纳的精确分配无法完成。
+    AllocationFailed,
+    /// 冻结、交付布局或所有权合同发生内部不一致。
+    DeliveryInvariant(&'static str),
 }
 
 /// 关联世界运行必须终止的故障，不以空区域或继续提交掩盖。

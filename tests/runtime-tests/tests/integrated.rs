@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    num::{NonZeroU64, NonZeroUsize},
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     sync::{
         Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -26,13 +26,13 @@ use net::{
 };
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use replica::{
-    ClientLimits, ClientSession, ClientSet, ConfirmedView, ConnectionStatus, GroupId,
-    ReplicaLimits, SyncState, install_client,
+    AdoptOutcome, CachedChunks, ClientCacheLimits, ClientLimits, ClientSession, ClientSet,
+    ConfirmedView, ConnectionStatus, GroupId, ReplicaLimits, SyncState, install_client,
 };
 use space::{ChunkKey, RegionId, SpaceId, VoxelBox, WorldPos};
-use voxel::{ChunkIndex, VoxelSample};
+use voxel::{ChunkIndex, Lookup, VoxelSample};
 use world::ResidencyLimits;
-use world_state::{GenerationId, RunEpoch, WorldId, WorldRun};
+use world_state::{ChunkSnapshot, ChunkUpdate, GenerationId, RunEpoch, WorldId, WorldRun};
 use worldgen::{
     DensityBounds, Generator, Scratch, TerrainBindings, TerrainGenerator, TerrainParameters,
 };
@@ -96,12 +96,12 @@ impl ServerTransport for PanickingTransport {
     fn try_send_chunk(&mut self, message: ChunkResult) -> Result<(), SendRejected<ChunkResult>> {
         self.inner.try_send_chunk(message)
     }
-    fn try_receive(&mut self) -> Result<ClientControl, ReceiveError> {
+    fn try_receive(&mut self, limits: net::ReceiveLimits) -> Result<ClientControl, ReceiveError> {
         if self.panic.load(Ordering::Acquire) {
             let _ = self.triggered.send(());
             panic!("模拟线程传输故障注入");
         }
-        self.inner.try_receive()
+        self.inner.try_receive(limits)
     }
 }
 
@@ -164,8 +164,8 @@ impl ServerTransport for LedgerDriftTransport {
         Ok(())
     }
 
-    fn try_receive(&mut self) -> Result<ClientControl, ReceiveError> {
-        let message = self.inner.try_receive()?;
+    fn try_receive(&mut self, limits: net::ReceiveLimits) -> Result<ClientControl, ReceiveError> {
+        let message = self.inner.try_receive(limits)?;
         if matches!(message, ClientControl::AuditPage { .. }) {
             self.evidence.pages.fetch_add(1, Ordering::AcqRel);
         }
@@ -180,6 +180,85 @@ impl ServerTransport for LedgerDriftTransport {
                 subscription: *subscription,
                 keys: Box::new([]),
             });
+        }
+        Ok(message)
+    }
+}
+
+#[derive(Default)]
+struct CacheEvidence {
+    targets: Mutex<Vec<(net::BatchId, world_state::ChunkTarget)>>,
+    transfers: Mutex<Vec<(net::BatchId, ChunkKey, world_state::ChunkRevisionId)>>,
+    repairs: Mutex<Vec<(net::BatchId, ChunkKey, world_state::ChunkRevisionId)>>,
+    installed: Mutex<Vec<net::BatchId>>,
+    replace_claim: Mutex<Option<(ChunkKey, world_state::ChunkContentId)>>,
+    pages: AtomicUsize,
+}
+
+struct CacheTransport {
+    inner: LocalServer,
+    evidence: Arc<CacheEvidence>,
+}
+
+impl ServerTransport for CacheTransport {
+    fn payload_sharing(&self) -> PayloadSharing {
+        self.inner.payload_sharing()
+    }
+
+    fn try_send_control(
+        &mut self,
+        message: ServerControl,
+    ) -> Result<(), SendRejected<ServerControl>> {
+        let target = match &message {
+            ServerControl::CachedTarget { batch, target } => {
+                Some((*batch, target.as_ref().clone()))
+            }
+            _ => None,
+        };
+        self.inner.try_send_control(message)?;
+        if let Some(target) = target {
+            self.evidence.targets.lock().unwrap().push(target);
+        }
+        Ok(())
+    }
+
+    fn try_send_chunk(&mut self, message: ChunkResult) -> Result<(), SendRejected<ChunkResult>> {
+        let transfer = (
+            message.batch,
+            message.update.key(),
+            message.update.revision(),
+        );
+        assert_eq!(message.update.kind(), world_state::ChunkUpdateKind::Full);
+        self.inner.try_send_chunk(message)?;
+        self.evidence.transfers.lock().unwrap().push(transfer);
+        Ok(())
+    }
+
+    fn try_receive(&mut self, limits: net::ReceiveLimits) -> Result<ClientControl, ReceiveError> {
+        let mut message = self.inner.try_receive(limits)?;
+        match &mut message {
+            ClientControl::CachePage { entries, .. } => {
+                self.evidence.pages.fetch_add(1, Ordering::AcqRel);
+                if let Some((key, content)) = *self.evidence.replace_claim.lock().unwrap() {
+                    for entry in entries.iter_mut() {
+                        if entry.key == key {
+                            // 模拟缓存索引仍报价原哈希，实际缓存载荷已经损坏。
+                            entry.content = content;
+                        }
+                    }
+                }
+            }
+            ClientControl::MissingBase { batch, key, target } => {
+                self.evidence
+                    .repairs
+                    .lock()
+                    .unwrap()
+                    .push((*batch, *key, *target));
+            }
+            ClientControl::Installed { batch, .. } => {
+                self.evidence.installed.lock().unwrap().push(*batch);
+            }
+            _ => {}
         }
         Ok(message)
     }
@@ -242,6 +321,12 @@ fn source_with(panic: bool, gate: Option<Arc<Gate>>) -> Arc<CountedTerrain> {
 fn count(value: usize) -> NonZeroUsize {
     NonZeroUsize::new(value).unwrap()
 }
+fn receive_limits() -> net::ReceiveLimits {
+    net::ReceiveLimits {
+        owned_bytes: count(128 * 1024 * 1024),
+        construction_extra_bytes: 0,
+    }
+}
 fn run() -> WorldRun {
     WorldRun {
         world: WorldId::new(uuid::Uuid::from_u128(1)),
@@ -285,16 +370,21 @@ fn config() -> ServerConfig {
             connections: count(2),
             subscriptions_per_connection: count(4),
             held_chunks_per_subscription: count(32),
+            receive: net::ReceiveLimits {
+                owned_bytes: count(1_000_000),
+                construction_extra_bytes: 0,
+            },
             audit: host::HostAuditLimits::for_capacity(count(32), Duration::from_secs(5)).unwrap(),
+            cache: host::HostCacheLimits::for_capacity(count(32), Duration::from_secs(5)).unwrap(),
             pending_payload_bytes: count(1_000_000),
-            max_wait: Duration::from_secs(5),
+            batch_max_age: Duration::from_secs(5),
         },
     }
 }
 fn connection(messages: usize) -> (LocalClient, net::LocalServer) {
     let queue = QueueLimits {
         messages: count(messages),
-        bytes: count(1_000_000),
+        bytes: count(128 * 1024 * 1024),
     };
     local_connection(LocalLimits {
         requests: queue,
@@ -313,31 +403,38 @@ fn adopt_ready(mut client: ResMut<'_, ClientSession>) {
         }
     }
 }
-fn client(transport: LocalClient, content: Arc<CompiledContent>, sub: SubscriptionId) -> App {
-    let mut app = App::new();
+fn client_limits() -> ClientLimits {
     let replica = ReplicaLimits {
         pending_batches: count(8),
         chunks_per_batch: count(32),
         staged_chunks: count(64),
-        staged_bytes: count(1_000_000),
+        staged_bytes: count(128 * 1024 * 1024),
+        rebuild_bytes: count(128 * 1024 * 1024),
         confirmed_chunks: count(32),
-        confirmed_bytes: count(1_000_000),
+        confirmed_bytes: count(128 * 1024 * 1024),
         max_wait: Duration::from_secs(5),
     };
-    let limits = ClientLimits {
+    ClientLimits {
         audit: replica::ClientAuditLimits::for_replica(replica).unwrap(),
         groups: count(4),
         pending_facts: count(64),
         pending_fact_bytes: count(1_000_000),
+        receive: net::ReceiveLimits {
+            owned_bytes: count(128 * 1024 * 1024),
+            construction_extra_bytes: 0,
+        },
         receive_control: count(8),
         receive_chunks: count(8),
         send_control: count(8),
         resync_attempts: count(2),
         replica,
-    };
+    }
+}
+fn client(transport: LocalClient, content: Arc<CompiledContent>, sub: SubscriptionId) -> App {
+    let mut app = App::new();
     install_client(
         &mut app,
-        ClientSession::new(run(), content, sub.session(), limits, transport),
+        ClientSession::new(run(), content, sub.session(), client_limits(), transport).unwrap(),
     )
     .unwrap();
     app.add_systems(Update, adopt_ready.in_set(ClientSet::Adopt));
@@ -390,6 +487,405 @@ fn await_view(app: &mut App, group: GroupId, sub: SubscriptionId, keys: &[ChunkK
         );
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+fn cache_keys() -> [ChunkKey; 3] {
+    [0, 1, 2].map(|x| ChunkKey::new(SpaceId(1), [x, 0, 0]).unwrap())
+}
+
+fn cache_bounds() -> VoxelBox {
+    let keys = cache_keys();
+    VoxelBox::new(keys[0].origin(), RegionId::from(keys[2]).max_inclusive()).unwrap()
+}
+
+fn cache_limits() -> ClientCacheLimits {
+    let mut limits = ClientCacheLimits::for_replica(client_limits().replica).unwrap();
+    limits.entries_per_tick = count(1);
+    limits.page_entries = NonZeroU32::MIN;
+    limits
+}
+
+fn cache_config(world_run: WorldRun) -> ServerConfig {
+    let mut config = config();
+    config.run = world_run;
+    config.sessions.cache.entries_per_tick_per_connection = count(1);
+    config.sessions.cache.page_entries = NonZeroU32::MIN;
+    config
+}
+
+fn cache_client(
+    transport: LocalClient,
+    content: Arc<CompiledContent>,
+    world_run: WorldRun,
+    id: SessionId,
+) -> App {
+    let mut app = App::new();
+    install_client(
+        &mut app,
+        ClientSession::new(world_run, content, id, client_limits(), transport).unwrap(),
+    )
+    .unwrap();
+    app
+}
+
+struct CachePair {
+    generator: Arc<CountedTerrain>,
+    previous: App,
+    current: App,
+    handle: host::ServerHandle,
+    evidence: Arc<CacheEvidence>,
+}
+
+fn cache_pair() -> CachePair {
+    let mut generator = source(false);
+    let terrain = Arc::get_mut(&mut generator).unwrap();
+    terrain.base = TerrainGenerator::new(
+        Arc::clone(terrain.content()),
+        TerrainParameters {
+            base_height: 16,
+            relief: 0,
+            caves: false,
+            ..TerrainParameters::default()
+        },
+        &TerrainBindings::default(),
+    )
+    .unwrap();
+    let (old_transport, old_server) = connection(8);
+    let (new_transport, new_server) = connection(8);
+    let evidence = Arc::new(CacheEvidence::default());
+    let mut previous = client(
+        old_transport,
+        Arc::clone(generator.content()),
+        subscription(session(2), 1),
+    );
+    let current = cache_client(
+        new_transport,
+        Arc::clone(generator.content()),
+        run(),
+        session(3),
+    );
+    let handle = spawn_server(
+        cache_config(run()),
+        Arc::clone(&generator),
+        pool(),
+        vec![
+            ServerConnection::new(session(2), old_server),
+            ServerConnection::new(
+                session(3),
+                CacheTransport {
+                    inner: new_server,
+                    evidence: Arc::clone(&evidence),
+                },
+            ),
+        ],
+    )
+    .unwrap();
+    let sub = previous
+        .world_mut()
+        .resource_mut::<ClientSession>()
+        .request(VIEW_GROUP, cache_bounds(), cache_bounds(), 0)
+        .unwrap();
+    await_view(&mut previous, VIEW_GROUP, sub, &cache_keys());
+    CachePair {
+        generator,
+        previous,
+        current,
+        handle,
+        evidence,
+    }
+}
+
+fn previous_run_cache() -> (Arc<CountedTerrain>, Arc<ConfirmedView>) {
+    let CachePair {
+        generator,
+        previous,
+        current,
+        handle,
+        ..
+    } = cache_pair();
+    let view = Arc::clone(confirmed(&previous));
+    let report = handle.shutdown().wait().unwrap();
+    assert!(matches!(report.reason, ServerExitReason::Stopped));
+    drop(current);
+    drop(previous);
+    (generator, view)
+}
+
+struct CacheConnection {
+    app: App,
+    handle: host::ServerHandle,
+    evidence: Arc<CacheEvidence>,
+    subscription: SubscriptionId,
+}
+
+fn cache_connection(generator: Arc<CountedTerrain>, world_run: WorldRun) -> CacheConnection {
+    let (transport, server) = connection(8);
+    let evidence = Arc::new(CacheEvidence::default());
+    let subscription = subscription(session(4), 1);
+    let app = cache_client(
+        transport,
+        Arc::clone(generator.content()),
+        world_run,
+        subscription.session(),
+    );
+    let handle = spawn_server(
+        cache_config(world_run),
+        generator,
+        pool(),
+        vec![ServerConnection::new(
+            subscription.session(),
+            CacheTransport {
+                inner: server,
+                evidence: Arc::clone(&evidence),
+            },
+        )],
+    )
+    .unwrap();
+    CacheConnection {
+        app,
+        handle,
+        evidence,
+        subscription,
+    }
+}
+
+fn corrupted_cache(snapshot: &ChunkSnapshot) -> Arc<ChunkSnapshot> {
+    let mut editor = snapshot.data().data().edit();
+    editor.set_block(
+        ChunkIndex::from_coords([0, 31, 0]).unwrap(),
+        voxel::BlockId(1),
+    );
+    Arc::new(
+        world_state::ChunkSnapshot::new(
+            snapshot.key(),
+            snapshot.generation(),
+            ContentChunk::new(Arc::clone(snapshot.data().content()), editor.finish()).unwrap(),
+            snapshot.column_versions(),
+            snapshot.changed_at(),
+            snapshot.brick_changes().clone(),
+        )
+        .unwrap(),
+    )
+}
+
+fn await_cache_install(app: &mut App, evidence: &CacheEvidence, batch: net::BatchId) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !evidence.installed.lock().unwrap().contains(&batch) {
+        app.update();
+        assert_eq!(
+            app.world().resource::<ClientSession>().status(),
+            ConnectionStatus::Online
+        );
+        assert!(Instant::now() < deadline, "缓存采用回执未送达服务端");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+// 重启后仅用缓存载荷重建当前世代目标，每批候选在显式采用前保持原确认视图。
+#[test]
+fn restarted_server_rebinds_cached_payloads_before_atomic_adoption() {
+    let (generator, previous) = previous_run_cache();
+    let original = previous
+        .chunks()
+        .map(|chunk| (chunk.key(), chunk.revision_id()))
+        .collect::<Vec<_>>();
+    let world_run = WorldRun {
+        epoch: run().epoch.next().unwrap(),
+        ..run()
+    };
+    let mut cache =
+        CachedChunks::new(world_run.world, generator.content().id(), cache_limits()).unwrap();
+    for snapshot in previous.chunks() {
+        cache.try_insert(Arc::new(snapshot.clone())).unwrap();
+    }
+    let first = previous.chunks().next().unwrap();
+    let sample = first.data().data().get(ChunkIndex::new(0).unwrap());
+    assert_ne!(sample.natural.material(), voxel::NaturalId(0));
+    let CacheConnection {
+        mut app,
+        handle,
+        evidence,
+        subscription: sub,
+    } = cache_connection(generator, world_run);
+    app.world_mut()
+        .resource_mut::<ClientSession>()
+        .import_cache(cache)
+        .unwrap();
+    assert_eq!(
+        app.world_mut()
+            .resource_mut::<ClientSession>()
+            .request(VIEW_GROUP, cache_bounds(), cache_bounds(), 0)
+            .unwrap(),
+        sub
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut batches = Vec::new();
+    while confirmed(&app).len() != cache_keys().len() {
+        let before = Arc::clone(confirmed(&app));
+        app.update();
+        assert!(Arc::ptr_eq(&before, confirmed(&app)));
+        let mut client = app.world_mut().resource_mut::<ClientSession>();
+        assert_eq!(client.status(), ConnectionStatus::Online);
+        if let Some(candidate) = client.prepare(VIEW_GROUP, Instant::now()).unwrap() {
+            let batch = candidate.id();
+            assert!(Arc::ptr_eq(
+                &before,
+                client.replica(VIEW_GROUP).unwrap().confirmed()
+            ));
+            assert!(candidate.view().len() > before.len());
+            assert!(candidate.view().len() <= cache_keys().len());
+            assert!(!evidence.installed.lock().unwrap().contains(&batch));
+            assert!(evidence.transfers.lock().unwrap().is_empty());
+            assert_eq!(
+                client.adopt(VIEW_GROUP, candidate, Instant::now()).unwrap(),
+                AdoptOutcome::Applied(batch)
+            );
+            batches.push(batch);
+        }
+        assert!(Instant::now() < deadline, "缓存目标未形成完整候选");
+        thread::sleep(Duration::from_millis(1));
+    }
+    await_cache_install(&mut app, &evidence, *batches.last().unwrap());
+    let report = handle.shutdown().wait().unwrap();
+    assert!(matches!(report.reason, ServerExitReason::Stopped));
+    assert!(
+        report
+            .connections
+            .iter()
+            .all(|connection| connection.disconnected.is_none())
+    );
+    assert_eq!(
+        evidence.installed.lock().unwrap().as_slice(),
+        batches.as_slice()
+    );
+    assert_eq!(evidence.pages.load(Ordering::Acquire), 3);
+    let targets = evidence.targets.lock().unwrap();
+    assert_eq!(targets.len(), cache_keys().len());
+    for (target_batch, target) in targets.iter() {
+        assert!(batches.contains(target_batch));
+        let Lookup::Known(snapshot) = confirmed(&app).snapshot(target.key()) else {
+            panic!("缓存目标未采用")
+        };
+        assert_eq!(snapshot.changed_at().run(), world_run);
+        assert_eq!(ChunkUpdate::full(snapshot.clone()).target(), target);
+        let voxel::Lookup::Known(old) = previous.snapshot(target.key()) else {
+            panic!("原缓存")
+        };
+        assert_eq!(old.changed_at().run(), run());
+        assert_ne!(old.revision_id(), snapshot.revision_id());
+        assert_eq!(old.content_id(), snapshot.content_id());
+    }
+    drop(targets);
+    for (key, revision) in original {
+        let voxel::Lookup::Known(snapshot) = previous.snapshot(key) else {
+            panic!("原缓存")
+        };
+        assert_eq!(snapshot.revision_id(), revision);
+    }
+    assert!(evidence.transfers.lock().unwrap().is_empty());
+    assert!(evidence.repairs.lock().unwrap().is_empty());
+}
+
+// 同宿主新会话保留已验证命中，坏缓存只为该冻结目标回退一次 Full，整批统一采用。
+#[test]
+fn a_new_session_repairs_only_the_corrupted_cache_entry_in_the_frozen_batch() {
+    let CachePair {
+        previous,
+        mut current,
+        handle,
+        evidence,
+        ..
+    } = cache_pair();
+    let old = Arc::clone(confirmed(&previous));
+    let damaged = cache_keys()[0];
+    let voxel::Lookup::Known(original) = old.snapshot(damaged) else {
+        panic!("原缓存")
+    };
+    let corrupt = corrupted_cache(original);
+    assert_ne!(corrupt.content_id(), original.content_id());
+    *evidence.replace_claim.lock().unwrap() = Some((damaged, original.content_id()));
+    let mut cache =
+        CachedChunks::new(run().world, original.data().content().id(), cache_limits()).unwrap();
+    for snapshot in old.chunks() {
+        let cached = if snapshot.key() == damaged {
+            Arc::clone(&corrupt)
+        } else {
+            Arc::new(snapshot.clone())
+        };
+        cache.try_insert(cached).unwrap();
+    }
+    let sub = subscription(session(3), 1);
+    {
+        let mut client = current.world_mut().resource_mut::<ClientSession>();
+        client.import_cache(cache).unwrap();
+        assert_eq!(
+            client
+                .request(VIEW_GROUP, cache_bounds(), cache_bounds(), 0)
+                .unwrap(),
+            sub
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let candidate = loop {
+        current.update();
+        let mut client = current.world_mut().resource_mut::<ClientSession>();
+        assert_eq!(client.status(), ConnectionStatus::Online);
+        assert_eq!(client.replica(VIEW_GROUP).unwrap().confirmed().at(), None);
+        if let Some(candidate) = client.prepare(VIEW_GROUP, Instant::now()).unwrap() {
+            break candidate;
+        }
+        assert!(Instant::now() < deadline, "单项缓存回退未形成完整候选");
+        thread::sleep(Duration::from_millis(1));
+    };
+    let batch = candidate.id();
+    assert_eq!(candidate.view().len(), cache_keys().len());
+    assert!(evidence.installed.lock().unwrap().is_empty());
+    assert_eq!(
+        current
+            .world_mut()
+            .resource_mut::<ClientSession>()
+            .adopt(VIEW_GROUP, candidate, Instant::now())
+            .unwrap(),
+        AdoptOutcome::Applied(batch)
+    );
+    await_cache_install(&mut current, &evidence, batch);
+    let report = handle.shutdown().wait().unwrap();
+    assert!(matches!(report.reason, ServerExitReason::Stopped));
+    assert!(
+        report
+            .connections
+            .iter()
+            .all(|connection| connection.disconnected.is_none())
+    );
+    let repaired = (batch, damaged, original.revision_id());
+    assert_eq!(evidence.repairs.lock().unwrap().as_slice(), [repaired]);
+    assert_eq!(evidence.transfers.lock().unwrap().as_slice(), [repaired]);
+    assert_eq!(evidence.installed.lock().unwrap().as_slice(), [batch]);
+    assert_eq!(evidence.pages.load(Ordering::Acquire), 3);
+    let targets = evidence.targets.lock().unwrap();
+    assert_eq!(targets.len(), cache_keys().len());
+    for (target_batch, target) in targets.iter() {
+        assert_eq!(*target_batch, batch);
+        assert_eq!(target_batch.subscription(), sub);
+        let voxel::Lookup::Known(snapshot) = confirmed(&current).snapshot(target.key()) else {
+            panic!("新确认区域")
+        };
+        assert_eq!(ChunkUpdate::full(snapshot.clone()).target(), target);
+        let voxel::Lookup::Known(previous) = old.snapshot(target.key()) else {
+            panic!("旧确认区域")
+        };
+        assert_eq!(snapshot.revision_id(), previous.revision_id());
+    }
+    drop(targets);
+    let corrupted_index = ChunkIndex::from_coords([0, 31, 0]).unwrap();
+    assert_eq!(
+        original.data().data().get(corrupted_index),
+        VoxelSample::AIR
+    );
+    assert_eq!(
+        confirmed(&previous).subscription(),
+        subscription(session(2), 1)
+    );
 }
 
 // 真实两端周期审计发现逐条事实未暴露的漏删，重建持有账后仅用 Full 补齐缺口并正常采用。
@@ -582,7 +1078,7 @@ fn 慢连接有界退出而其他连接继续取得最新需求() {
     let mut app = client(fast, Arc::clone(generator.content()), sub);
     subscribe(&mut app, sub, 4, 5);
     let mut cfg = config();
-    cfg.sessions.max_wait = Duration::from_secs(1);
+    cfg.sessions.batch_max_age = Duration::from_secs(1);
     let handle = spawn_server(
         cfg,
         Arc::clone(&generator),
@@ -597,8 +1093,9 @@ fn 慢连接有界退出而其他连接继续取得最新需求() {
     let before = handle.completed_ticks();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        match slow.try_receive_control() {
+        match slow.try_receive_control(receive_limits()) {
             Err(ReceiveError::Disconnected) => break,
+            Err(ReceiveError::TooLarge) => panic!("模拟传输意外超出接收额度"),
             Ok(_) | Err(ReceiveError::Empty) => {}
         }
         assert!(Instant::now() < deadline, "慢连接未按预算退出");
@@ -648,8 +1145,8 @@ fn 连接交付容量失败不使其他连接或世界运行失败() {
         // 首次交付同时持有冻结目标与待发 Full，传输接纳只释放后者。
         2 * full
     };
-    let budget = initial_delivery_bytes(key(4));
-    // 单个地表目标的完整交付成本超过预算，空气目标则恰好能接纳。
+    let budget = initial_delivery_bytes(key(4)) + 8 * 1024;
+    // 预算另含批次元数据与构造峰值余量；完整地表载荷仍超过该额度。
     assert!(initial_delivery_bytes(surface) > budget);
     let (mut large, large_server) = connection(8);
     let (fast, fast_server) = connection(8);
@@ -679,7 +1176,10 @@ fn 连接交付容量失败不使其他连接或世界运行失败() {
     await_view(&mut app, VIEW_GROUP, sub, &[key(4)]);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if matches!(large.try_receive_control(), Err(ReceiveError::Disconnected)) {
+        if matches!(
+            large.try_receive_control(receive_limits()),
+            Err(ReceiveError::Disconnected)
+        ) {
             break;
         }
         assert!(Instant::now() < deadline);
@@ -715,7 +1215,7 @@ fn 生成致命故障结束运行并在返回前释放生成器() {
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !matches!(
-        client.try_receive_control(),
+        client.try_receive_control(receive_limits()),
         Err(ReceiveError::Disconnected)
     ) {
         assert!(Instant::now() < deadline);

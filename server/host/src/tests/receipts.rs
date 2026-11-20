@@ -1,12 +1,14 @@
 //! 安装回执驱动的持续供给与非法事实拒绝。
 
+use crate::tests::support::RECEIVE_LIMITS;
+
 use std::{num::NonZeroU64, time::Instant};
 
 use net::{BatchChange, BatchId, ClientControl, ClientTransport, ReceiveError, ServerControl};
 use voxel::Lookup;
 use world::ChunkUpdate;
 
-use super::publication::publication_fixture;
+use super::publication::{edited_update, publication_fixture};
 use crate::DisconnectReason;
 
 // 传输接纳不等于安装，收到回执后才以该批为基底补齐等待期间的变化。
@@ -15,33 +17,23 @@ fn receipt_unblocks_delta_from_confirmed_cut_and_duplicate_is_idempotent() {
     let (mut residency, mut session, mut client, limits) = publication_fixture();
     let now = Instant::now();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(initial) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("快照清单")
     };
-    let update = client.try_receive_chunk().unwrap().update;
+    let update = client.try_receive_chunk(RECEIVE_LIMITS).unwrap().update;
     let world_state::UpdateResolution::Ready(original) = update.resolve(None).unwrap() else {
         panic!("初始完整载荷")
     };
-    let mut edit = original.data().data().edit();
-    edit.set_natural(
-        voxel::ChunkIndex::new(0).unwrap(),
-        voxel::NaturalSample::new(voxel::NaturalId(0), 200).unwrap(),
-    );
-    let data = content::ContentChunk::new(
-        std::sync::Arc::clone(original.data().content()),
-        edit.finish(),
-    )
-    .unwrap();
     let at = residency
-        .publish(vec![ChunkUpdate {
-            key: original.key(),
-            base: original.changed_at(),
-            data,
-        }])
+        .publish(vec![edited_update(&original, 200)])
         .unwrap()
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
     let installed = ClientControl::Installed {
         fact: NonZeroU64::MIN,
         batch: initial.id(),
@@ -53,7 +45,7 @@ fn receipt_unblocks_delta_from_confirmed_cut_and_duplicate_is_idempotent() {
         .requests(&mut residency, &mut 1, limits, 2, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(delta) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(delta) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
         panic!("补差清单")
     };
     assert_eq!(
@@ -64,7 +56,7 @@ fn receipt_unblocks_delta_from_confirmed_cut_and_duplicate_is_idempotent() {
         }
     );
     assert_eq!(delta.required(), [original.key()]);
-    let result = client.try_receive_chunk().unwrap();
+    let result = client.try_receive_chunk(RECEIVE_LIMITS).unwrap();
     assert_eq!(result.batch, delta.id());
     assert_eq!(result.update.changed_at(), at);
     assert_eq!(result.update.kind(), world_state::ChunkUpdateKind::Patch);
@@ -109,7 +101,10 @@ fn receipt_unblocks_delta_from_confirmed_cut_and_duplicate_is_idempotent() {
         .requests(&mut residency, &mut 1, limits, 2, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
 }
 
 // 预算只拆开发送过程，不能把同次世界提交的多个变化区域拆成独立采用。
@@ -119,12 +114,13 @@ fn delta_manifest_keeps_all_changed_regions_under_single_send_budget() {
         super::publication::publication_fixture_for_chunks(2);
     let now = Instant::now();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(initial) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("快照清单")
     };
     let originals = [
-        client.try_receive_chunk().unwrap().update,
-        client.try_receive_chunk().unwrap().update,
+        client.try_receive_chunk(RECEIVE_LIMITS).unwrap().update,
+        client.try_receive_chunk(RECEIVE_LIMITS).unwrap().update,
     ];
     client
         .try_send(ClientControl::Installed {
@@ -163,19 +159,19 @@ fn delta_manifest_keeps_all_changed_regions_under_single_send_budget() {
         .collect();
     let at = residency.publish(updates).unwrap().unwrap();
     session.supply(&mut residency, limits, 1, now).unwrap();
-    let ServerControl::Manifest(delta) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(delta) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
         panic!("补差清单")
     };
     assert_eq!(delta.required().len(), 2);
     assert_eq!(delta.change().target(), at);
     assert!(matches!(
-        client.try_receive_chunk(),
+        client.try_receive_chunk(RECEIVE_LIMITS),
         Err(ReceiveError::Empty)
     ));
     let mut received = Vec::new();
     for _ in 0..2 {
         session.supply(&mut residency, limits, 1, now).unwrap();
-        let result = client.try_receive_chunk().unwrap();
+        let result = client.try_receive_chunk(RECEIVE_LIMITS).unwrap();
         assert_eq!(result.batch, delta.id());
         assert!(delta.contains(result.update.key()));
         assert_eq!(result.update.changed_at(), at);
@@ -191,10 +187,11 @@ fn pending_delivery_budget_includes_detailed_brick_history() {
     let (mut residency, mut session, mut client, mut limits) = publication_fixture();
     let now = Instant::now();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(initial) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("快照清单")
     };
-    let update = client.try_receive_chunk().unwrap().update;
+    let update = client.try_receive_chunk(RECEIVE_LIMITS).unwrap().update;
     let world_state::UpdateResolution::Ready(original) = update.resolve(None).unwrap() else {
         panic!("初始完整载荷")
     };
@@ -235,7 +232,29 @@ fn pending_delivery_budget_includes_detailed_brick_history() {
         session.supply(&mut residency, limits, 8, now),
         Err(DisconnectReason::Capacity)
     ));
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
+    assert!(matches!(
+        client.try_receive_chunk(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    ));
+    limits.pending_payload_bytes = std::num::NonZeroUsize::new(1_000_000).unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
+    let ServerControl::Manifest(refill) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
+        panic!("足额后继续原变化责任");
+    };
+    assert_eq!(refill.required(), &[original.key()]);
+    assert_eq!(
+        client
+            .try_receive_chunk(RECEIVE_LIMITS)
+            .unwrap()
+            .update
+            .revision(),
+        current.revision_id()
+    );
 }
 
 // 缺基底只补齐原批冻结 C，后续发布 D 不能替换修复目标或提前解锁批次。
@@ -250,10 +269,11 @@ fn missing_base_repairs_frozen_target_before_next_publication_can_advance() {
         .unwrap()
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(manifest) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("C 清单")
     };
-    let patch = client.try_receive_chunk().unwrap();
+    let patch = client.try_receive_chunk(RECEIVE_LIMITS).unwrap();
     assert_eq!(patch.update.kind(), world_state::ChunkUpdateKind::Patch);
     assert!(matches!(
         patch.update.resolve(None).unwrap(),
@@ -277,7 +297,7 @@ fn missing_base_repairs_frozen_target_before_next_publication_can_advance() {
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let repair = client.try_receive_chunk().unwrap();
+    let repair = client.try_receive_chunk(RECEIVE_LIMITS).unwrap();
     assert_eq!(repair.batch, manifest.id());
     assert_eq!(repair.update.kind(), world_state::ChunkUpdateKind::Full);
     assert!(repair.update.same_target(&patch.update));
@@ -294,10 +314,13 @@ fn missing_base_repairs_frozen_target_before_next_publication_can_advance() {
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     assert!(matches!(
-        client.try_receive_chunk(),
+        client.try_receive_chunk(RECEIVE_LIMITS),
         Err(ReceiveError::Empty)
     ));
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
     client
         .try_send(ClientControl::Installed {
             fact: NonZeroU64::new(2).unwrap(),
@@ -309,11 +332,11 @@ fn missing_base_repairs_frozen_target_before_next_publication_can_advance() {
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(next) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(next) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
         panic!("D 清单")
     };
     assert_eq!(next.change(), BatchChange::Delta { base: c, target: d });
-    let next = client.try_receive_chunk().unwrap().update;
+    let next = client.try_receive_chunk(RECEIVE_LIMITS).unwrap().update;
     assert_eq!(
         next.base(),
         Some(world_state::ChunkBase::new(&repaired, c).unwrap())
@@ -339,10 +362,11 @@ fn repair_shares_ordered_delivery_and_ack_barrier_with_remaining_initial_results
         .collect();
     residency.publish(updates).unwrap().unwrap();
     session.supply(&mut residency, limits, 2, now).unwrap();
-    let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(manifest) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("双 key 清单")
     };
-    let first = client.try_receive_chunk().unwrap();
+    let first = client.try_receive_chunk(RECEIVE_LIMITS).unwrap();
     client
         .try_send(ClientControl::MissingBase {
             batch: manifest.id(),
@@ -354,11 +378,11 @@ fn repair_shares_ordered_delivery_and_ack_barrier_with_remaining_initial_results
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 1, now).unwrap();
-    let second = client.try_receive_chunk().unwrap();
+    let second = client.try_receive_chunk(RECEIVE_LIMITS).unwrap();
     assert_ne!(second.update.key(), first.update.key());
     assert_eq!(second.update.kind(), world_state::ChunkUpdateKind::Patch);
     assert!(matches!(
-        client.try_receive_chunk(),
+        client.try_receive_chunk(RECEIVE_LIMITS),
         Err(ReceiveError::Empty)
     ));
     let ack = ClientControl::Installed {
@@ -372,7 +396,7 @@ fn repair_shares_ordered_delivery_and_ack_barrier_with_remaining_initial_results
         Err(DisconnectReason::InvalidRequest)
     ));
     session.supply(&mut residency, limits, 1, now).unwrap();
-    let repair = client.try_receive_chunk().unwrap();
+    let repair = client.try_receive_chunk(RECEIVE_LIMITS).unwrap();
     assert_eq!(repair.update.kind(), world_state::ChunkUpdateKind::Full);
     assert!(repair.update.same_target(&first.update));
     client.try_send(ack).unwrap();
@@ -380,7 +404,10 @@ fn repair_shares_ordered_delivery_and_ack_barrier_with_remaining_initial_results
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
 }
 
 // 修复只接受当前批次原初 Patch 的精确 key 与目标，错误请求不改变在途目标。
@@ -389,10 +416,11 @@ fn missing_base_rejects_full_initial_wrong_batch_key_and_target() {
     let (mut residency, mut session, mut client, limits) = publication_fixture();
     let now = Instant::now();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(initial) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("初始清单")
     };
-    let full = client.try_receive_chunk().unwrap().update;
+    let full = client.try_receive_chunk(RECEIVE_LIMITS).unwrap().update;
     client
         .try_send(ClientControl::MissingBase {
             batch: initial.id(),
@@ -410,10 +438,11 @@ fn missing_base_rejects_full_initial_wrong_batch_key_and_target() {
         .publish(vec![super::publication::edited_update(&originals[0], 200)])
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(manifest) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("补丁清单")
     };
-    let patch = client.try_receive_chunk().unwrap().update;
+    let patch = client.try_receive_chunk(RECEIVE_LIMITS).unwrap().update;
     for (batch, key, target) in [
         (initial.id(), patch.key(), patch.revision()),
         (
@@ -443,33 +472,34 @@ fn repeated_missing_base_requests_do_not_extend_pending_deadline() {
         .publish(vec![super::publication::edited_update(&originals[0], 200)])
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(manifest) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("补丁清单")
     };
-    let patch = client.try_receive_chunk().unwrap().update;
+    let patch = client.try_receive_chunk(RECEIVE_LIMITS).unwrap().update;
     let request = ClientControl::MissingBase {
         batch: manifest.id(),
         key: patch.key(),
         target: patch.revision(),
     };
     for step in 1..=3 {
-        let at = now + limits.max_wait / 4 * step;
+        let at = now + limits.batch_max_age / 4 * step;
         client.try_send(request.clone()).unwrap();
         session
             .requests(&mut residency, &mut 1, limits, 4, 8, at)
             .unwrap();
         session.supply(&mut residency, limits, 8, at).unwrap();
         if step == 1 {
-            client.try_receive_chunk().unwrap();
+            client.try_receive_chunk(RECEIVE_LIMITS).unwrap();
         } else {
             assert!(matches!(
-                client.try_receive_chunk(),
+                client.try_receive_chunk(RECEIVE_LIMITS),
                 Err(ReceiveError::Empty)
             ));
         }
     }
     assert!(matches!(
-        session.supply(&mut residency, limits, 8, now + limits.max_wait),
+        session.supply(&mut residency, limits, 8, now + limits.batch_max_age),
         Err(DisconnectReason::TimedOut)
     ));
 }
@@ -494,12 +524,13 @@ fn changing_then_restoring_before_supply_still_sends_historical_patch() {
         .unwrap()
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(manifest) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("恢复补丁")
     };
     assert_eq!(manifest.required(), [original.key()]);
     assert_eq!(manifest.change().target(), restored);
-    let update = client.try_receive_chunk().unwrap().update;
+    let update = client.try_receive_chunk(RECEIVE_LIMITS).unwrap().update;
     assert_eq!(update.kind(), world_state::ChunkUpdateKind::Patch);
     assert_eq!(update.masks(), [1, 0, 0]);
     let world_state::UpdateResolution::Ready(snapshot) = update
@@ -526,7 +557,7 @@ fn sent_batches_without_installation_receipts_expire() {
     let now = Instant::now();
     session.supply(&mut residency, limits, 8, now).unwrap();
     assert!(matches!(
-        session.supply(&mut residency, limits, 8, now + limits.max_wait),
+        session.supply(&mut residency, limits, 8, now + limits.batch_max_age),
         Err(DisconnectReason::TimedOut)
     ));
 }
@@ -540,7 +571,8 @@ fn invalid_receipts_do_not_acknowledge_uninstalled_batches() {
         session
             .supply(&mut residency, limits, send_budget, now)
             .unwrap();
-        let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
+        let ServerControl::Manifest(manifest) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+        else {
             panic!("快照清单")
         };
         client

@@ -805,6 +805,7 @@ mod tests {
             chunks_per_batch: count(128),
             staged_chunks: count(128),
             staged_bytes: count(1_000_000),
+            rebuild_bytes: count(1_000_000),
             confirmed_chunks: count(128),
             confirmed_bytes: count(1_000_000),
             max_wait: Duration::from_secs(5),
@@ -818,6 +819,10 @@ mod tests {
                 groups: count(1),
                 pending_facts: count(8),
                 pending_fact_bytes: count(1_000_000),
+                receive: net::ReceiveLimits {
+                    owned_bytes: count(128 * 1024 * 1024),
+                    construction_extra_bytes: 0,
+                },
                 receive_control: count(8),
                 receive_chunks: count(8),
                 send_control: count(8),
@@ -825,7 +830,8 @@ mod tests {
                 replica,
             },
             transport,
-        );
+        )
+        .unwrap();
         let display = NaturalDisplay::new(
             run,
             Arc::new(
@@ -966,6 +972,13 @@ mod tests {
         assert_eq!(runtime.last_center, Some(next_center));
     }
 
+    fn receive_limits() -> net::ReceiveLimits {
+        net::ReceiveLimits {
+            owned_bytes: std::num::NonZeroUsize::new(128 * 1024 * 1024).unwrap(),
+            construction_extra_bytes: 0,
+        }
+    }
+
     fn confirmed_demand_state() -> (
         App,
         ClientRuntime,
@@ -985,7 +998,7 @@ mod tests {
         let mut app = App::new();
         replica::install_client(&mut app, session).unwrap();
         app.update();
-        server.try_receive().unwrap();
+        server.try_receive(receive_limits()).unwrap();
         let batch = BatchId::new(subscription, NonZeroU64::MIN);
         server
             .try_send_control(ServerControl::Manifest(
@@ -1000,7 +1013,7 @@ mod tests {
             update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).unwrap();
         }
         app.update();
-        server.try_receive().unwrap();
+        server.try_receive(receive_limits()).unwrap();
         (
             app,
             runtime,
@@ -1027,7 +1040,7 @@ mod tests {
             .try_send_control(ServerControl::AuditBegin { round, boundary })
             .unwrap();
         app.update();
-        server.try_receive().unwrap();
+        server.try_receive(receive_limits()).unwrap();
         app.world_mut()
             .resource_mut::<ClientSession>()
             .cancel(GROUP);
@@ -1052,7 +1065,7 @@ mod tests {
                 .interest_retry_pending
         );
         assert_eq!(
-            server.try_receive().unwrap(),
+            server.try_receive(receive_limits()).unwrap(),
             ClientControl::AuditEnded {
                 round,
                 end: AuditEnd::Stopped(AuditStop::Cancelled)
@@ -1080,13 +1093,13 @@ mod tests {
             .unwrap();
         app.update();
         assert_eq!(
-            server.try_receive().unwrap(),
+            server.try_receive(receive_limits()).unwrap(),
             ClientControl::Cancel(subscription)
         );
         app.update();
         let ClientControl::Subscribe {
             subscription: next, ..
-        } = server.try_receive().unwrap()
+        } = server.try_receive(receive_limits()).unwrap()
         else {
             panic!("重试的新订阅");
         };

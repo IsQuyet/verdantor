@@ -142,9 +142,21 @@ where
     G::Scratch: Send,
 {
     if config.tick_interval.is_zero()
-        || config.sessions.max_wait.is_zero()
+        || config.sessions.batch_max_age.is_zero()
         || Instant::now().checked_add(config.tick_interval).is_none()
         || connections.len() > config.sessions.connections.get()
+        || config
+            .sessions
+            .receive_combined_bytes()
+            .and_then(|bytes| bytes.checked_mul(config.sessions.connections.get()))
+            .is_none()
+        || !config
+            .sessions
+            .cache
+            .valid(config.sessions.connections.get())
+        || Instant::now()
+            .checked_add(config.sessions.cache.max_duration)
+            .is_none()
         || !config.sessions.audit.valid(
             config.sessions.held_chunks_per_subscription.get(),
             config.sessions.connections.get(),
@@ -175,7 +187,7 @@ where
         .spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::runtime::run(
-                    config,
+                    &config,
                     generator,
                     worker_pool,
                     connections,

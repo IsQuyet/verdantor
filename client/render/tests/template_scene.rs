@@ -507,6 +507,7 @@ impl Fixture {
                 chunks_per_batch: count(27),
                 staged_chunks: count(27),
                 staged_bytes: count(BYTES),
+                rebuild_bytes: count(BYTES),
                 confirmed_chunks: count(27),
                 confirmed_bytes: count(BYTES),
                 max_wait: WAIT,

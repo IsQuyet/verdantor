@@ -49,6 +49,13 @@ pub(super) fn limits(messages: usize, bytes: usize) -> LocalLimits {
     }
 }
 
+pub(super) fn receive_limits() -> net::ReceiveLimits {
+    net::ReceiveLimits {
+        owned_bytes: NonZeroUsize::new(usize::MAX).unwrap(),
+        construction_extra_bytes: 0,
+    }
+}
+
 pub(super) fn manifest(serial: u64) -> ServerControl {
     ServerControl::Manifest(
         BatchManifest::new(

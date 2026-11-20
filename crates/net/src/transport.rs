@@ -1,4 +1,4 @@
-use crate::{ChunkResult, ClientControl, ReceiveError, ServerControl};
+use crate::{ChunkResult, ClientControl, ReceiveError, ReceiveLimits, ServerControl};
 
 /// 连接是否可以直接共享进程内不可变载荷。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,19 +49,26 @@ pub trait ClientTransport {
     )]
     fn try_send(&mut self, message: ClientControl) -> Result<(), SendRejected<ClientControl>>;
 
-    /// 取得下一条可靠有序控制消息。
+    /// 按单连接额度取得下一条可靠有序控制消息。
+    ///
+    /// 后端须在构造拥有对象前证明其 Rust 留存费用不超过 `owned_bytes` (E)，并将控制与区域
+    /// 通道合计持久解码暂态约束在 `construction_extra_bytes` (D) 内，包括跨 `Empty` 保留的
+    /// 部分帧。线上长度可用于提前拒绝，不能替代 Rust 对象费用。额度的 E+D 上界须可检查表示。
     ///
     /// # Errors
     ///
-    /// 当前无消息或连接已排空断开。
-    fn try_receive_control(&mut self) -> Result<ServerControl, ReceiveError>;
+    /// 当前无消息、连接已排空断开，或消息超过 E 时返回错误。`TooLarge` 表示可靠流的
+    /// 终止性故障；超限消息不得交付，调用方停止该连接的所有接收。
+    fn try_receive_control(&mut self, limits: ReceiveLimits)
+    -> Result<ServerControl, ReceiveError>;
 
-    /// 取得一份区域完整载荷或 Brick 补丁，尚不表示已完成目标重建。
+    /// 按单连接额度取得一份区域完整载荷或 Brick 补丁，尚不表示已完成目标重建。
     ///
     /// # Errors
     ///
-    /// 当前无消息或连接已排空断开。
-    fn try_receive_chunk(&mut self) -> Result<ChunkResult, ReceiveError>;
+    /// 当前无消息、连接已排空断开，或消息超过 E 时返回错误。`TooLarge` 表示可靠流的
+    /// 终止性故障；超限消息不得交付，调用方停止该连接的所有接收。
+    fn try_receive_chunk(&mut self, limits: ReceiveLimits) -> Result<ChunkResult, ReceiveError>;
 }
 
 /// 服务端使用的非阻塞传输能力，慢连接不能阻塞模拟线程。
@@ -90,10 +97,15 @@ pub trait ServerTransport {
     )]
     fn try_send_chunk(&mut self, message: ChunkResult) -> Result<(), SendRejected<ChunkResult>>;
 
-    /// 取得下一条客户端控制消息。
+    /// 按单连接额度取得下一条客户端控制消息。
+    ///
+    /// 后端须在构造拥有对象前证明其 Rust 留存费用不超过 `owned_bytes` (E)，并将控制与区域
+    /// 通道合计持久解码暂态约束在 `construction_extra_bytes` (D) 内，包括跨 `Empty` 保留的
+    /// 部分帧。线上长度可用于提前拒绝，不能替代 Rust 对象费用。额度的 E+D 上界须可检查表示。
     ///
     /// # Errors
     ///
-    /// 当前无消息或连接已排空断开。
-    fn try_receive(&mut self) -> Result<ClientControl, ReceiveError>;
+    /// 当前无消息、连接已排空断开，或消息超过 E 时返回错误。`TooLarge` 表示可靠流的
+    /// 终止性故障；超限消息不得交付，调用方停止该连接的所有接收。
+    fn try_receive(&mut self, limits: ReceiveLimits) -> Result<ClientControl, ReceiveError>;
 }

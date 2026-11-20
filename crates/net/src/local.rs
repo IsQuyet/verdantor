@@ -7,7 +7,7 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
 
 use crate::{
     ChunkResult, ClientControl, ClientTransport, LocalLimits, PayloadSharing, QueueLimits,
-    ReceiveError, SendRejected, ServerControl, ServerTransport,
+    ReceiveError, ReceiveLimits, SendRejected, ServerControl, ServerTransport,
 };
 
 trait Message {
@@ -20,7 +20,15 @@ impl Message for ClientControl {
             Self::Installed { discarded, .. } => size_of_val(discarded.as_ref()),
             Self::Discarded { keys, .. } => size_of_val(keys.as_ref()),
             Self::AuditPage { entries, .. } => size_of_val(entries.as_ref()),
-            _ => 0,
+            Self::CachePage { entries, .. } => size_of_val(entries.as_ref()),
+            Self::CacheOffer { .. }
+            | Self::Subscribe { .. }
+            | Self::UpdateInterest { .. }
+            | Self::MissingBase { .. }
+            | Self::AuditFrozen { .. }
+            | Self::AuditEnded { .. }
+            | Self::Cancel(_)
+            | Self::Resync(_) => 0,
         };
         size_of::<Self>().checked_add(extra)
     }
@@ -30,7 +38,13 @@ impl Message for ServerControl {
     fn retained_bytes(&self) -> Option<usize> {
         let extra = match self {
             Self::Manifest(manifest) => manifest.heap_bytes(),
-            Self::Cancelled(_)
+            Self::CachedTarget { target, .. } => {
+                let usage = target.memory_usage();
+                usage.inline_bytes.checked_add(usage.heap_bytes)?
+            }
+            Self::CacheRead { .. }
+            | Self::CacheReady { .. }
+            | Self::Cancelled(_)
             | Self::AuditBegin { .. }
             | Self::AuditRead { .. }
             | Self::AuditFinish { .. }
@@ -141,11 +155,16 @@ impl<M: Message> QueueSender<M> {
 }
 
 impl<M> QueueReceiver<M> {
-    fn try_receive(&self) -> Result<M, ReceiveError> {
+    fn try_receive(&self, limits: ReceiveLimits) -> Result<M, ReceiveError> {
         match self.state.receiver.try_recv() {
-            Ok(Queued { message, charge }) => {
+            Ok(Queued { message, charge }) if charge.bytes <= limits.owned_bytes.get() => {
                 drop(charge);
                 Ok(message)
+            }
+            Ok(Queued { message, charge }) => {
+                drop(message);
+                drop(charge);
+                Err(ReceiveError::TooLarge)
             }
             Err(TryRecvError::Empty) => Err(ReceiveError::Empty),
             Err(TryRecvError::Disconnected) => Err(ReceiveError::Disconnected),
@@ -212,11 +231,14 @@ impl ClientTransport for LocalClient {
     fn try_send(&mut self, message: ClientControl) -> Result<(), SendRejected<ClientControl>> {
         self.requests.try_send(message)
     }
-    fn try_receive_control(&mut self) -> Result<ServerControl, ReceiveError> {
-        self.control.try_receive()
+    fn try_receive_control(
+        &mut self,
+        limits: ReceiveLimits,
+    ) -> Result<ServerControl, ReceiveError> {
+        self.control.try_receive(limits)
     }
-    fn try_receive_chunk(&mut self) -> Result<ChunkResult, ReceiveError> {
-        self.chunks.try_receive()
+    fn try_receive_chunk(&mut self, limits: ReceiveLimits) -> Result<ChunkResult, ReceiveError> {
+        self.chunks.try_receive(limits)
     }
 }
 
@@ -233,7 +255,99 @@ impl ServerTransport for LocalServer {
     fn try_send_chunk(&mut self, message: ChunkResult) -> Result<(), SendRejected<ChunkResult>> {
         self.chunks.try_send(message)
     }
-    fn try_receive(&mut self) -> Result<ClientControl, ReceiveError> {
-        self.requests.try_receive()
+    fn try_receive(&mut self, limits: ReceiveLimits) -> Result<ClientControl, ReceiveError> {
+        self.requests.try_receive(limits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        num::NonZeroUsize,
+        sync::{
+            Arc,
+            mpsc::{Receiver, SyncSender, sync_channel},
+        },
+        thread,
+    };
+
+    use super::*;
+
+    struct DropMessage {
+        started: Option<SyncSender<()>>,
+        release: Option<Receiver<()>>,
+    }
+
+    impl Message for DropMessage {
+        fn retained_bytes(&self) -> Option<usize> {
+            Some(8)
+        }
+    }
+
+    impl Drop for DropMessage {
+        fn drop(&mut self) {
+            if let Some(started) = &self.started {
+                started.send(()).unwrap();
+                self.release.take().unwrap().recv().unwrap();
+            }
+        }
+    }
+
+    fn message() -> DropMessage {
+        DropMessage {
+            started: None,
+            release: None,
+        }
+    }
+
+    // 超限消息析构结束前仍持有发送额度，并在析构完成后才允许新发送。
+    #[test]
+    fn oversized_message_keeps_its_charge_until_drop_finishes() {
+        let queue_limits = QueueLimits {
+            messages: NonZeroUsize::MIN,
+            bytes: NonZeroUsize::new(8).unwrap(),
+        };
+        let (sender, receiver) = queue(queue_limits);
+        let receiver = Arc::new(std::sync::Mutex::new(receiver));
+        let (started, wait_for_drop) = sync_channel(0);
+        let (continue_drop, release) = sync_channel(0);
+        assert!(
+            sender
+                .try_send(DropMessage {
+                    started: Some(started),
+                    release: Some(release),
+                })
+                .is_ok()
+        );
+
+        let worker_receiver = Arc::clone(&receiver);
+        let worker = thread::spawn(move || {
+            worker_receiver.lock().unwrap().try_receive(ReceiveLimits {
+                owned_bytes: NonZeroUsize::new(7).unwrap(),
+                construction_extra_bytes: 0,
+            })
+        });
+        wait_for_drop.recv().unwrap();
+        assert!(matches!(
+            sender.try_send(message()),
+            Err(SendRejected::Full(_))
+        ));
+
+        continue_drop.send(()).unwrap();
+        assert!(matches!(
+            worker.join().unwrap(),
+            Err(ReceiveError::TooLarge)
+        ));
+        assert!(sender.try_send(message()).is_ok());
+        assert!(
+            receiver
+                .lock()
+                .unwrap()
+                .try_receive(ReceiveLimits {
+                    owned_bytes: NonZeroUsize::new(8).unwrap(),
+                    construction_extra_bytes: 0,
+                })
+                .is_ok()
+        );
     }
 }

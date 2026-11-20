@@ -60,7 +60,7 @@ fn patch_payload_has_its_own_exact_queue_budget_and_releases_it_on_receive() {
         if capacity < exact {
             assert!(matches!(sent, Err(SendRejected::TooLarge(_))));
             assert!(matches!(
-                client.try_receive_chunk(),
+                client.try_receive_chunk(super::fixtures::receive_limits()),
                 Err(ReceiveError::Empty)
             ));
         } else {
@@ -69,10 +69,18 @@ fn patch_payload_has_its_own_exact_queue_budget_and_releases_it_on_receive() {
                 server.try_send_chunk(message.clone()),
                 Err(SendRejected::Full(_))
             ));
-            let received = client.try_receive_chunk().unwrap();
+            let received = client
+                .try_receive_chunk(super::fixtures::receive_limits())
+                .unwrap();
             assert_eq!(received.update, message.update);
             server.try_send_chunk(message.clone()).unwrap();
-            assert_eq!(client.try_receive_chunk().unwrap().update, message.update);
+            assert_eq!(
+                client
+                    .try_receive_chunk(super::fixtures::receive_limits())
+                    .unwrap()
+                    .update,
+                message.update
+            );
         }
     }
 }
@@ -92,14 +100,27 @@ fn missing_base_request_obeys_fixed_control_budget_without_consuming_capacity_on
         let sent = client.try_send(request.clone());
         if capacity < exact {
             assert!(matches!(sent, Err(SendRejected::TooLarge(_))));
-            assert!(matches!(server.try_receive(), Err(ReceiveError::Empty)));
+            assert!(matches!(
+                server.try_receive(super::fixtures::receive_limits()),
+                Err(ReceiveError::Empty)
+            ));
         } else {
             sent.unwrap();
             let returned = client.try_send(request.clone()).unwrap_err();
             assert!(matches!(returned, SendRejected::Full(_)));
-            assert_eq!(server.try_receive().unwrap(), request);
+            assert_eq!(
+                server
+                    .try_receive(super::fixtures::receive_limits())
+                    .unwrap(),
+                request
+            );
             client.try_send(returned.into_message()).unwrap();
-            assert_eq!(server.try_receive().unwrap(), request);
+            assert_eq!(
+                server
+                    .try_receive(super::fixtures::receive_limits())
+                    .unwrap(),
+                request
+            );
         }
     }
 }

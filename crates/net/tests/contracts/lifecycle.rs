@@ -30,13 +30,18 @@ fn dropping_sender_drains_queued_messages_then_reports_disconnect_and_returns_re
     let (mut client, mut server) = local_connection(limits(1, 1_000_000));
     server.try_send_control(manifest(1)).unwrap();
     drop(server);
-    assert_eq!(client.try_receive_control().unwrap(), manifest(1));
     assert_eq!(
-        client.try_receive_control(),
+        client
+            .try_receive_control(super::fixtures::receive_limits())
+            .unwrap(),
+        manifest(1)
+    );
+    assert_eq!(
+        client.try_receive_control(super::fixtures::receive_limits()),
         Err(ReceiveError::Disconnected)
     );
     assert!(matches!(
-        client.try_receive_chunk(),
+        client.try_receive_chunk(super::fixtures::receive_limits()),
         Err(ReceiveError::Disconnected)
     ));
     let rejected = client

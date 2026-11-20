@@ -1,5 +1,7 @@
 //! 真实客户端采用回执与权威补差的纵向交接。
 
+use crate::tests::support::RECEIVE_LIMITS;
+
 use std::{
     num::NonZeroUsize,
     sync::Arc,
@@ -25,6 +27,7 @@ pub(super) fn client_app(
         chunks_per_batch: count(2),
         staged_chunks: count(4),
         staged_bytes: count(1_000_000),
+        rebuild_bytes: count(1_000_000),
         confirmed_chunks: count(2),
         confirmed_bytes: count(1_000_000),
         max_wait: Duration::from_secs(5),
@@ -34,6 +37,7 @@ pub(super) fn client_app(
         groups: count(1),
         pending_facts: count(16),
         pending_fact_bytes: count(1_000_000),
+        receive: RECEIVE_LIMITS,
         receive_control: count(8),
         receive_chunks: count(8),
         send_control: count(8),
@@ -46,7 +50,8 @@ pub(super) fn client_app(
         net::SessionId::new(uuid::Uuid::from_u128(2)),
         client_limits,
         transport,
-    );
+    )
+    .unwrap();
     client.request(GroupId(0), bounds, bounds, 0).unwrap();
     let mut app = App::new();
     install_client(&mut app, client).unwrap();

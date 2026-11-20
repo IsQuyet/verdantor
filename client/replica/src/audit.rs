@@ -82,10 +82,11 @@ impl ClientAudit {
         view: &Arc<ConfirmedView>,
         replica: ReplicaLimits,
         limits: ClientAuditLimits,
+        now: Instant,
     ) {
         let entries = view.held_len();
         if view.holding_boundary() != Some(self.boundary) {
-            self.stop(AuditStop::BoundaryChanged);
+            self.stop(AuditStop::BoundaryChanged, now);
             return;
         }
         if limits.max_duration.is_zero()
@@ -96,11 +97,11 @@ impl ClientAudit {
             )
             .is_none_or(|bytes| bytes > limits.metadata_bytes.get())
         {
-            self.stop(AuditStop::Capacity);
+            self.stop(AuditStop::Capacity, now);
             return;
         }
         let Some(input) = view.holding_entries() else {
-            self.stop(AuditStop::BoundaryChanged);
+            self.stop(AuditStop::BoundaryChanged, now);
             return;
         };
         match HoldingInventoryBuilder::new(content, self.boundary, entries) {
@@ -110,7 +111,7 @@ impl ClientAudit {
                     builder,
                 });
             }
-            Err(_) => self.stop(AuditStop::Capacity),
+            Err(_) => self.stop(AuditStop::Capacity, now),
         }
     }
 
@@ -118,15 +119,26 @@ impl ClientAudit {
         self.boundary
     }
 
-    pub(crate) fn stop(&mut self, reason: AuditStop) {
+    pub(crate) fn can_send_frozen(&self) -> bool {
+        self.phase == BarrierPhase::FrozenQueued && self.stop.is_none() && self.outcome.is_none()
+    }
+
+    pub(crate) fn stop(&mut self, reason: AuditStop, now: Instant) {
         if self.stop.is_none() || matches!(reason, AuditStop::Cancelled | AuditStop::Recovering) {
             self.stop = Some(reason);
         }
+        self.ending_at.get_or_insert(now);
         self.page = None;
         self.outgoing_page = None;
     }
 
-    pub(crate) fn finish(&mut self, outcome: AuditOutcome) -> Result<(), ClientFault> {
+    pub(crate) fn finish(
+        &mut self,
+        outcome: AuditOutcome,
+        now: Instant,
+        limits: ClientAuditLimits,
+    ) -> Result<(), ClientFault> {
+        self.check_deadline(now, limits)?;
         if self.outcome.is_some_and(|previous| previous != outcome) {
             return Err(ClientFault::AuditProtocol);
         }
@@ -137,16 +149,38 @@ impl ClientAudit {
             return Err(ClientFault::AuditProtocol);
         }
         self.outcome = Some(outcome);
+        self.ending_at.get_or_insert(now);
         self.page = None;
         self.outgoing_page = None;
         Ok(())
     }
 
-    pub(crate) fn closed(&self, outcome: AuditOutcome) -> Result<(), ClientFault> {
+    pub(crate) fn closed(
+        &mut self,
+        outcome: AuditOutcome,
+        now: Instant,
+        limits: ClientAuditLimits,
+    ) -> Result<(), ClientFault> {
+        self.check_deadline(now, limits)?;
         if self.phase != BarrierPhase::EndedSent
             || self.outcome.is_some_and(|previous| previous != outcome)
         {
             return Err(ClientFault::AuditProtocol);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_deadline(
+        &mut self,
+        now: Instant,
+        limits: ClientAuditLimits,
+    ) -> Result<(), ClientFault> {
+        if let Some(ending) = self.ending_at {
+            if now.saturating_duration_since(ending) >= limits.max_duration {
+                return Err(ClientFault::AuditTimedOut);
+            }
+        } else if now.saturating_duration_since(self.started) >= limits.max_duration {
+            self.stop(AuditStop::TimedOut, now);
         }
         Ok(())
     }
@@ -156,7 +190,9 @@ impl ClientAudit {
         offset: u64,
         credit: NonZeroU32,
         limits: ClientAuditLimits,
+        now: Instant,
     ) -> Result<(), ClientFault> {
+        self.check_deadline(now, limits)?;
         if self.stop.is_some()
             || matches!(
                 self.phase,
@@ -181,7 +217,7 @@ impl ClientAudit {
         let start = usize::try_from(offset).map_err(|_| ClientFault::AuditProtocol)?;
         let mut entries = Vec::new();
         if entries.try_reserve_exact(slice.len()).is_err() {
-            self.stop(AuditStop::Capacity);
+            self.stop(AuditStop::Capacity, now);
             return Ok(());
         }
         self.page = Some(Page {
@@ -199,13 +235,7 @@ impl ClientAudit {
         through: Option<NonZeroU64>,
         facts: &mut Facts,
     ) -> Result<(), ClientFault> {
-        if let Some(ending) = self.ending_at {
-            if now.saturating_duration_since(ending) >= limits.max_duration {
-                return Err(ClientFault::AuditTimedOut);
-            }
-        } else if now.saturating_duration_since(self.started) >= limits.max_duration {
-            self.stop(AuditStop::TimedOut);
-        }
+        self.check_deadline(now, limits)?;
         let mut work = limits.entries_per_tick.get();
         if self.stop.is_some() || self.outcome.is_some() {
             self.ending_at.get_or_insert(now);
@@ -226,7 +256,7 @@ impl ClientAudit {
             }
             return Ok(());
         }
-        self.construct(&mut work)?;
+        self.construct(&mut work, now)?;
         if self.inventory.is_some() && self.phase == BarrierPhase::Building {
             let digest = self
                 .inventory
@@ -245,7 +275,7 @@ impl ClientAudit {
         self.copy_page(&mut work)
     }
 
-    fn construct(&mut self, work: &mut usize) -> Result<(), ClientFault> {
+    fn construct(&mut self, work: &mut usize, now: Instant) -> Result<(), ClientFault> {
         let Some(construction) = &mut self.construction else {
             return Ok(());
         };
@@ -259,7 +289,7 @@ impl ClientAudit {
             };
             *work -= 1;
             if construction.builder.insert(entry).is_err() {
-                self.stop(AuditStop::Capacity);
+                self.stop(AuditStop::Capacity, now);
                 return Ok(());
             }
         }
@@ -324,6 +354,33 @@ impl ClientAudit {
             self.construction = None;
         }
         *work = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_frozen_for_test(&mut self) {
+        self.phase = BarrierPhase::FrozenSent;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_page_for_test(&mut self, control: ClientControl) {
+        self.outgoing_page = Some(control);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_frozen_for_test(&mut self) {
+        self.phase = BarrierPhase::FrozenQueued;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_ended_for_test(&mut self) {
+        self.phase = BarrierPhase::EndedQueued;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_ended_for_test(&mut self, outcome: AuditOutcome, now: Instant) {
+        self.phase = BarrierPhase::EndedSent;
+        self.ending_at = Some(now);
+        self.outcome = Some(outcome);
     }
 
     pub(crate) fn retire_disconnected(&mut self, work: usize) -> bool {

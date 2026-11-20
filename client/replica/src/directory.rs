@@ -1,5 +1,5 @@
 use imbl::{HashMap, HashSet};
-use net::HoldingEntry;
+use net::{BatchChange, BatchManifest, HoldingEntry};
 use space::ChunkKey;
 use world_state::{ChunkRevisionId, ChunkSnapshot, CommitPoint};
 
@@ -115,13 +115,65 @@ impl ConfirmedDirectory {
     }
 
     pub(crate) fn check_capacity(&self, limits: ReplicaLimits) -> Result<(), ReplicaError> {
-        if self.chunks.len() > limits.confirmed_chunks.get()
-            || self.maintained.len() > limits.confirmed_chunks.get()
-            || self.held_bytes > limits.confirmed_bytes.get()
-        {
-            return Err(ReplicaError::Capacity);
+        validate_directory_capacity(
+            self.chunks.len(),
+            self.maintained.len(),
+            self.held_bytes,
+            limits,
+        )
+    }
+
+    /// 完整清单和已就绪结果来自同一批；先收缩再增长，无分配核准最终候选。
+    pub(crate) fn check_candidate_capacity<'a>(
+        &self,
+        manifest: &BatchManifest,
+        replacements: impl Iterator<Item = &'a ChunkSnapshot> + Clone,
+        policy: ExitPolicy,
+        limits: ReplicaLimits,
+    ) -> Result<(), ReplicaError> {
+        let uses_confirmed = !matches!(manifest.change(), BatchChange::Snapshot { .. });
+        let (mut held, mut maintained, mut bytes) = if uses_confirmed {
+            (self.chunks.len(), self.maintained.len(), self.held_bytes)
+        } else {
+            (0, 0, 0)
+        };
+        for &key in manifest.unmaintained() {
+            if !uses_confirmed || !self.maintains(key) {
+                return Err(ReplicaError::BaseMismatch);
+            }
+            maintained = maintained.checked_sub(1).ok_or(ReplicaError::Capacity)?;
+            if policy == ExitPolicy::Discard
+                && let Some(previous) = self.held(key)
+            {
+                held = held.checked_sub(1).ok_or(ReplicaError::Capacity)?;
+                bytes = held_charge(&previous.snapshot)
+                    .and_then(|charge| bytes.checked_sub(charge))
+                    .ok_or(ReplicaError::Capacity)?;
+            }
         }
-        Ok(())
+        // 清单保证 required 与退出集合不相交；先扣完所有旧 H，避免顺序影响峰值。
+        if uses_confirmed {
+            for snapshot in replacements.clone() {
+                if let Some(previous) = self.held(snapshot.key()) {
+                    held = held.checked_sub(1).ok_or(ReplicaError::Capacity)?;
+                    bytes = held_charge(&previous.snapshot)
+                        .and_then(|charge| bytes.checked_sub(charge))
+                        .ok_or(ReplicaError::Capacity)?;
+                }
+            }
+        }
+        for snapshot in replacements {
+            held = held.checked_add(1).ok_or(ReplicaError::Capacity)?;
+            maintained = maintained
+                .checked_add(usize::from(
+                    !uses_confirmed || !self.maintains(snapshot.key()),
+                ))
+                .ok_or(ReplicaError::Capacity)?;
+            bytes = held_charge(snapshot)
+                .and_then(|charge| bytes.checked_add(charge))
+                .ok_or(ReplicaError::Capacity)?;
+        }
+        validate_directory_capacity(held, maintained, bytes, limits)
     }
 
     pub(crate) fn install(
@@ -225,6 +277,21 @@ impl ConfirmedDirectory {
     }
 }
 
+fn validate_directory_capacity(
+    held: usize,
+    maintained: usize,
+    bytes: usize,
+    limits: ReplicaLimits,
+) -> Result<(), ReplicaError> {
+    if held > limits.confirmed_chunks.get()
+        || maintained > limits.confirmed_chunks.get()
+        || bytes > limits.confirmed_bytes.get()
+    {
+        return Err(ReplicaError::Capacity);
+    }
+    Ok(())
+}
+
 fn held_charge(snapshot: &ChunkSnapshot) -> Option<usize> {
     snapshot
         .payload_bytes()
@@ -316,6 +383,7 @@ mod tests {
             chunks_per_batch: NonZeroUsize::new(chunks).unwrap(),
             staged_chunks: NonZeroUsize::new(chunks).unwrap(),
             staged_bytes: NonZeroUsize::new(bytes).unwrap(),
+            rebuild_bytes: NonZeroUsize::new(1_000_000).unwrap(),
             confirmed_chunks: NonZeroUsize::new(chunks).unwrap(),
             confirmed_bytes: NonZeroUsize::new(bytes).unwrap(),
             max_wait: Duration::from_secs(5),
@@ -619,6 +687,211 @@ mod tests {
         );
         directory.exit(key(0), at(3), ExitPolicy::Cache).unwrap();
         assert_eq!(directory.holdings(at(9)).next().unwrap().observed, at(3));
+    }
+
+    fn candidate_batch() -> net::BatchId {
+        let id = net::SubscriptionId::new(
+            net::SessionId::new(uuid::Uuid::from_u128(2)),
+            std::num::NonZeroU64::MIN,
+        );
+        net::BatchId::new(id, std::num::NonZeroU64::MIN)
+    }
+
+    // 投影在 COW 前拒绝，扩大和缩小项的迭代顺序不影响整批精确容量接纳。
+    #[test]
+    fn candidate_projection_is_read_only_and_order_independent_at_exact_capacity() {
+        let originals = snapshots(2);
+        let replacements: [_; 2] = std::array::from_fn(|index| {
+            ChunkSnapshot::baseline(
+                at(0).run(),
+                key(i64::try_from(index).unwrap()),
+                originals[index].generation(),
+                originals[1 - index].data().clone(),
+            )
+        });
+        let mut directory = ConfirmedDirectory::default();
+        for snapshot in &originals {
+            directory
+                .install(snapshot.clone(), snapshot.revision_id(), at(0))
+                .unwrap();
+        }
+        let counter = Arc::new(AtomicUsize::new(0));
+        for (_, held) in directory.chunks.iter_mut() {
+            held.clone_count = Some(Arc::clone(&counter));
+        }
+        let before = directory.clone();
+        let exact = originals
+            .iter()
+            .map(|snapshot| snapshot.payload_bytes() + size_of::<ChunkRevisionId>())
+            .sum::<usize>();
+        let manifest = BatchManifest::new(
+            candidate_batch(),
+            BatchChange::Delta {
+                base: at(0),
+                target: at(1),
+            },
+            vec![key(0), key(1)],
+        )
+        .unwrap();
+        for order in [
+            [&replacements[0], &replacements[1]],
+            [&replacements[1], &replacements[0]],
+        ] {
+            counter.store(0, Ordering::Relaxed);
+            assert_eq!(
+                directory.check_candidate_capacity(
+                    &manifest,
+                    order.into_iter(),
+                    ExitPolicy::Cache,
+                    limits(2, exact),
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                directory.check_candidate_capacity(
+                    &manifest,
+                    order.into_iter(),
+                    ExitPolicy::Cache,
+                    limits(2, exact - 1),
+                ),
+                Err(ReplicaError::Capacity)
+            );
+            assert_eq!(counter.load(Ordering::Relaxed), 0);
+            assert!(directory.shares_held_root(&before));
+            assert!(directory.shares_maintained_root(&before));
+            let mut candidate = directory.clone();
+            for &key in manifest.required() {
+                candidate.discard(key).unwrap();
+                assert_eq!(candidate.check_capacity(limits(2, exact)), Ok(()));
+            }
+            for snapshot in order {
+                candidate
+                    .install(snapshot.clone(), snapshot.revision_id(), at(1))
+                    .unwrap();
+                assert_eq!(candidate.check_capacity(limits(2, exact)), Ok(()));
+            }
+            assert!(counter.load(Ordering::Relaxed) > 0);
+            assert_eq!(candidate.held_bytes, exact);
+            assert_eq!(candidate.held_len(), 2);
+            assert_eq!(candidate.len(), 2);
+            for snapshot in &replacements {
+                assert_eq!(
+                    candidate.held(snapshot.key()).unwrap().revision,
+                    snapshot.revision_id()
+                );
+            }
+        }
+        assert_eq!(directory.observed_at(key(0), at(0)), Some(at(0)));
+    }
+
+    // 退出缓存、真实丢弃、缺失 H 的 M 与缓存重入共用同一最终投影。
+    #[test]
+    fn candidate_projection_preserves_exit_policy_reentry_and_missing_held_members() {
+        let snapshots = snapshots(3);
+        let mut directory = ConfirmedDirectory::default();
+        for snapshot in &snapshots {
+            directory
+                .install(snapshot.clone(), snapshot.revision_id(), at(0))
+                .unwrap();
+        }
+        directory.exit(key(0), at(1), ExitPolicy::Cache).unwrap();
+        directory.discard(key(1)).unwrap();
+        let manifest = BatchManifest::range(
+            candidate_batch(),
+            at(1),
+            at(2),
+            vec![key(0), key(1)],
+            vec![key(2)],
+        )
+        .unwrap();
+        for policy in [ExitPolicy::Cache, ExitPolicy::Discard] {
+            let count = if policy == ExitPolicy::Cache { 3 } else { 2 };
+            let exact = snapshots[..count]
+                .iter()
+                .map(|snapshot| snapshot.payload_bytes() + size_of::<ChunkRevisionId>())
+                .sum::<usize>();
+            assert_eq!(
+                directory.check_candidate_capacity(
+                    &manifest,
+                    snapshots[..2].iter(),
+                    policy,
+                    limits(count, exact),
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                directory.check_candidate_capacity(
+                    &manifest,
+                    snapshots[..2].iter(),
+                    policy,
+                    limits(count, exact - 1),
+                ),
+                Err(ReplicaError::Capacity)
+            );
+            assert_eq!(
+                directory.check_candidate_capacity(
+                    &manifest,
+                    snapshots[..2].iter(),
+                    policy,
+                    limits(1, exact),
+                ),
+                Err(ReplicaError::Capacity)
+            );
+            let mut candidate = directory.clone();
+            let actual_exit = candidate.exit(key(2), at(1), policy).unwrap();
+            assert_eq!(actual_exit, policy == ExitPolicy::Discard);
+            for &key in manifest.required() {
+                candidate.discard(key).unwrap();
+            }
+            for snapshot in &snapshots[..2] {
+                candidate
+                    .install(snapshot.clone(), snapshot.revision_id(), at(2))
+                    .unwrap();
+            }
+            assert_eq!(candidate.check_capacity(limits(count, exact)), Ok(()));
+            assert_eq!(candidate.held_len(), count);
+            assert_eq!(candidate.maintained.len(), 2);
+            assert_eq!(candidate.len(), 2);
+            assert_eq!(candidate.held_bytes, exact);
+            for x in [0, 1] {
+                assert_eq!(candidate.observed_at(key(x), at(2)), Some(at(2)));
+            }
+            assert_eq!(
+                candidate.observed_at(key(2), at(2)),
+                if policy == ExitPolicy::Cache {
+                    Some(at(1))
+                } else {
+                    None
+                }
+            );
+        }
+        assert_eq!(directory.observed_at(key(0), at(9)), Some(at(1)));
+        assert_eq!(directory.held_len(), 2);
+        assert_eq!(directory.len(), 1);
+    }
+
+    // 退出缺少维护资格的缓存仍在任何候选复制之前报告原有基底错误。
+    #[test]
+    fn candidate_projection_rejects_exits_without_maintained_membership() {
+        let snapshot = snapshots(1).pop().unwrap();
+        let mut directory = ConfirmedDirectory::default();
+        directory
+            .install(snapshot.clone(), snapshot.revision_id(), at(0))
+            .unwrap();
+        directory.exit(key(0), at(1), ExitPolicy::Cache).unwrap();
+        let manifest =
+            BatchManifest::range(candidate_batch(), at(1), at(2), vec![], vec![key(0)]).unwrap();
+        assert_eq!(
+            directory.check_candidate_capacity(
+                &manifest,
+                std::iter::empty(),
+                ExitPolicy::Cache,
+                limits(1, 1_000_000),
+            ),
+            Err(ReplicaError::BaseMismatch)
+        );
+        assert_eq!(directory.held_len(), 1);
+        assert_eq!(directory.len(), 0);
     }
 
     // 缓存消耗 H 的字节预算，丢弃载荷后仍保留 M 的数量预算。

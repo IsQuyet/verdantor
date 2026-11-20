@@ -612,6 +612,7 @@ fn confirmed_view(
             chunks_per_batch: nonzero(27),
             staged_chunks: nonzero(27),
             staged_bytes: nonzero(128 * 1024 * 1024),
+            rebuild_bytes: nonzero(128 * 1024 * 1024),
             confirmed_chunks: nonzero(27),
             confirmed_bytes: nonzero(128 * 1024 * 1024),
             max_wait: GPU_WAIT,

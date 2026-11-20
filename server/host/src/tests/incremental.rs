@@ -1,5 +1,7 @@
 //! 真实 Session/world 路径上的增量工作量、通知所有权与冻结义务。
 
+use crate::tests::support::RECEIVE_LIMITS;
+
 use std::{
     num::{NonZeroU64, NonZeroUsize},
     sync::Arc,
@@ -84,9 +86,11 @@ fn empty_fixture() -> (
         connections: count(1),
         subscriptions_per_connection: count(4),
         held_chunks_per_subscription: count(128),
+        receive: RECEIVE_LIMITS,
         pending_payload_bytes: count(16_000_000),
-        max_wait: Duration::from_secs(5),
+        batch_max_age: Duration::from_secs(5),
         audit: crate::HostAuditLimits::for_capacity(count(128), Duration::from_secs(5)).unwrap(),
+        cache: crate::HostCacheLimits::for_capacity(count(128), Duration::from_secs(5)).unwrap(),
     };
     (residency, session, client, limits)
 }
@@ -170,9 +174,11 @@ fn cube_fixture() -> (
         connections: count(1),
         subscriptions_per_connection: count(1),
         held_chunks_per_subscription: count(8000),
+        receive: RECEIVE_LIMITS,
         pending_payload_bytes: count(64_000_000),
-        max_wait: Duration::from_secs(5),
+        batch_max_age: Duration::from_secs(5),
         audit: crate::HostAuditLimits::for_capacity(count(8000), Duration::from_secs(5)).unwrap(),
+        cache: crate::HostCacheLimits::for_capacity(count(8000), Duration::from_secs(5)).unwrap(),
     };
     (residency, session, client, limits)
 }
@@ -188,19 +194,26 @@ fn stable_ticks_check_zero_snapshots_and_single_publication_checks_one() {
         session.supply(&mut residency, limits, 8, now).unwrap();
     }
     assert_eq!(session.take_supply_work(initial.id().subscription()).0, 0);
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
     let at = residency
         .publish(vec![edited_update(&originals[0], 200)])
         .unwrap()
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(delta) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(delta) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
         panic!("单键增量")
     };
     assert_eq!(delta.required(), [originals[0].key()]);
     assert_eq!(delta.change().target(), at);
     assert_eq!(
-        client.try_receive_chunk().unwrap().update.key(),
+        client
+            .try_receive_chunk(RECEIVE_LIMITS)
+            .unwrap()
+            .update
+            .key(),
         originals[0].key()
     );
     let (checks, changes, sizes) = session.take_supply_work(initial.id().subscription());
@@ -239,12 +252,13 @@ fn moving_large_range_touches_only_boundary_and_checks_resident_entrant() {
             .unwrap();
     }
     session.supply(&mut residency, limits, 128, now).unwrap();
-    let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(initial) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("初始范围")
     };
     assert_eq!(initial.required().len(), 32);
     for _ in 0..32 {
-        client.try_receive_chunk().unwrap();
+        client.try_receive_chunk(RECEIVE_LIMITS).unwrap();
     }
     client
         .try_send(ClientControl::Installed {
@@ -269,12 +283,19 @@ fn moving_large_range_touches_only_boundary_and_checks_resident_entrant() {
         .requests(&mut residency, &mut 1, limits, 128, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 128, now).unwrap();
-    let ServerControl::Manifest(moved) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(moved) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
         panic!("面交接")
     };
     assert_eq!(moved.unmaintained(), [key(0)]);
     assert_eq!(moved.required(), [key(32)]);
-    assert_eq!(client.try_receive_chunk().unwrap().update.key(), key(32));
+    assert_eq!(
+        client
+            .try_receive_chunk(RECEIVE_LIMITS)
+            .unwrap()
+            .update
+            .key(),
+        key(32)
+    );
     let (checks, changes, sizes) = session.take_supply_work(subscription(1));
     assert_eq!(checks, 1);
     assert_eq!(changes, 2);
@@ -282,9 +303,9 @@ fn moving_large_range_touches_only_boundary_and_checks_resident_entrant() {
     assert!(residency.load_requests(128).unwrap().is_empty());
 }
 
-// take 后未知进入项进入通知等待，稳定 tick 与无关 cut 不重复轮询，并保留固定期限。
+// take 后未知进入项交给通知等待，稳定 tick 与无关 cut 不重复扫描，也不启动整需求期限。
 #[test]
-fn unavailable_entrant_waits_for_generation_without_polling_or_extending_deadline() {
+fn unavailable_entrant_waits_for_generation_without_polling_or_a_loading_deadline() {
     let (mut residency, mut session, mut client, limits, initial, originals) =
         acknowledged_fixture(2);
     let now = Instant::now();
@@ -301,7 +322,7 @@ fn unavailable_entrant_waits_for_generation_without_polling_or_extending_deadlin
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(exit) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(exit) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
         panic!("未就绪前先退出")
     };
     assert_eq!(exit.unmaintained(), [key(0)]);
@@ -318,7 +339,7 @@ fn unavailable_entrant_waits_for_generation_without_polling_or_extending_deadlin
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
     session
-        .supply(&mut residency, limits, 8, now + limits.max_wait / 4)
+        .supply(&mut residency, limits, 8, now + limits.batch_max_age / 4)
         .unwrap();
     assert_eq!(session.take_supply_work(subscription(1)).0, 0);
     let at = residency
@@ -326,9 +347,9 @@ fn unavailable_entrant_waits_for_generation_without_polling_or_extending_deadlin
         .unwrap()
         .unwrap();
     session
-        .supply(&mut residency, limits, 8, now + limits.max_wait / 2)
+        .supply(&mut residency, limits, 8, now + limits.batch_max_age / 2)
         .unwrap();
-    let ServerControl::Manifest(delta) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(delta) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
         panic!("无关空 Delta")
     };
     assert!(delta.required().is_empty());
@@ -354,13 +375,16 @@ fn unavailable_entrant_waits_for_generation_without_polling_or_extending_deadlin
             limits,
             4,
             8,
-            now + limits.max_wait / 2,
+            now + limits.batch_max_age / 2,
         )
         .unwrap();
-    assert!(matches!(
-        session.supply(&mut residency, limits, 8, now + limits.max_wait),
-        Err(crate::DisconnectReason::TimedOut)
-    ));
+    session
+        .supply(&mut residency, limits, 8, now + limits.batch_max_age * 3)
+        .unwrap();
+    let (checks, _, sizes) = session.take_supply_work(subscription(1));
+    assert_eq!(checks, 0);
+    assert_eq!(sizes[0], 0);
+    assert_eq!(sizes[2], 1);
 }
 
 // 已维护区域在 take 后缺快照时阻塞 cut，其他 ready 变化保留到 Installed 通知重试。
@@ -404,10 +428,14 @@ fn blocked_build_keeps_taken_ready_changes_until_generation_notification() {
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let (checks, _, sizes) = session.take_supply_work(subscription(1));
-    assert_eq!(checks, 2);
+    // 无分配的资格预检已发现必要成员未驻留，本轮保留两项工作且不进入指纹规划。
+    assert_eq!(checks, 0);
     assert_eq!(sizes[0], 2);
-    assert_eq!(sizes[3], 1);
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(sizes[3], 0);
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
     session.supply(&mut residency, limits, 8, now).unwrap();
     assert_eq!(session.take_supply_work(subscription(1)).0, 0);
     for job in residency.load_requests(2).unwrap() {
@@ -416,7 +444,7 @@ fn blocked_build_keeps_taken_ready_changes_until_generation_notification() {
             .unwrap();
     }
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(delta) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(delta) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
         panic!("重试保留变化")
     };
     assert_eq!(
@@ -427,7 +455,14 @@ fn blocked_build_keeps_taken_ready_changes_until_generation_notification() {
         }
     );
     assert_eq!(delta.required(), [key(1)]);
-    assert_eq!(client.try_receive_chunk().unwrap().update.key(), key(1));
+    assert_eq!(
+        client
+            .try_receive_chunk(RECEIVE_LIMITS)
+            .unwrap()
+            .update
+            .key(),
+        key(1)
+    );
     assert_eq!(session.take_supply_work(subscription(1)).0, 2);
 }
 
@@ -466,7 +501,10 @@ fn leaving_blocked_member_releases_cut_and_preserves_other_taken_change() {
         .unwrap()
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
     client
         .try_send(ClientControl::UpdateInterest {
             subscription: subscription(1),
@@ -479,13 +517,21 @@ fn leaving_blocked_member_releases_cut_and_preserves_other_taken_change() {
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(handoff) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(handoff) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("解除阻塞后交接")
     };
     assert_eq!(handoff.change().target(), at);
     assert_eq!(handoff.unmaintained(), [key(0)]);
     assert_eq!(handoff.required(), [key(1)]);
-    assert_eq!(client.try_receive_chunk().unwrap().update.key(), key(1));
+    assert_eq!(
+        client
+            .try_receive_chunk(RECEIVE_LIMITS)
+            .unwrap()
+            .update
+            .key(),
+        key(1)
+    );
 }
 
 // pending 保持 C，D 的通知留在 world，ACK 后下一批仍检查 D；Drop 无新 cut 直接触发补齐。
@@ -499,7 +545,8 @@ fn frozen_batch_preserves_later_notification_and_drop_refills_without_new_cut() 
         .unwrap()
         .unwrap();
     session.supply(&mut residency, limits, 1, now).unwrap();
-    let ServerControl::Manifest(frozen) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(frozen) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("C 清单")
     };
     let Lookup::Known(snapshot) = residency.snapshot(key(0)) else {
@@ -510,7 +557,7 @@ fn frozen_batch_preserves_later_notification_and_drop_refills_without_new_cut() 
         .unwrap()
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let patch = client.try_receive_chunk().unwrap().update;
+    let patch = client.try_receive_chunk(RECEIVE_LIMITS).unwrap().update;
     assert_eq!(patch.changed_at(), c);
     assert_eq!(session.take_supply_work(subscription(1)).0, 1);
     client
@@ -524,11 +571,18 @@ fn frozen_batch_preserves_later_notification_and_drop_refills_without_new_cut() 
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(next) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(next) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
         panic!("D 清单")
     };
     assert_eq!(next.change(), BatchChange::Delta { base: c, target: d });
-    assert_eq!(client.try_receive_chunk().unwrap().update.changed_at(), d);
+    assert_eq!(
+        client
+            .try_receive_chunk(RECEIVE_LIMITS)
+            .unwrap()
+            .update
+            .changed_at(),
+        d
+    );
     assert_eq!(session.take_supply_work(subscription(1)).0, 1);
     client
         .try_send(ClientControl::Installed {
@@ -548,13 +602,18 @@ fn frozen_batch_preserves_later_notification_and_drop_refills_without_new_cut() 
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(refill) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(refill) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("Drop 补齐")
     };
     assert_eq!(refill.change().target(), d);
     assert_eq!(refill.required(), [key(0)]);
     assert_eq!(
-        client.try_receive_chunk().unwrap().update.kind(),
+        client
+            .try_receive_chunk(RECEIVE_LIMITS)
+            .unwrap()
+            .update
+            .kind(),
         world_state::ChunkUpdateKind::Full
     );
     assert_eq!(session.take_supply_work(subscription(1)).0, 1);
@@ -566,7 +625,8 @@ fn consecutive_pending_movements_keep_installation_exit_obligations() {
     let (mut residency, mut session, mut client, limits) = publication_fixture_for_chunks(2);
     let now = Instant::now();
     session.supply(&mut residency, limits, 1, now).unwrap();
-    let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(initial) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("旧冻结范围")
     };
     for (first, last) in [(2, 2), (0, 1), (1, 1)] {
@@ -584,12 +644,23 @@ fn consecutive_pending_movements_keep_installation_exit_obligations() {
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let mut delivered = [
-        client.try_receive_chunk().unwrap().update.key(),
-        client.try_receive_chunk().unwrap().update.key(),
+        client
+            .try_receive_chunk(RECEIVE_LIMITS)
+            .unwrap()
+            .update
+            .key(),
+        client
+            .try_receive_chunk(RECEIVE_LIMITS)
+            .unwrap()
+            .update
+            .key(),
     ];
     delivered.sort_unstable_by_key(|key| key.coords());
     assert_eq!(delivered, [key(0), key(1)]);
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
     client
         .try_send(ClientControl::Installed {
             fact: NonZeroU64::MIN,
@@ -601,7 +672,8 @@ fn consecutive_pending_movements_keep_installation_exit_obligations() {
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(latest) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(latest) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("最终退出")
     };
     assert_eq!(latest.unmaintained(), [key(0)]);
@@ -639,13 +711,14 @@ fn independent_subscriptions_keep_separate_notification_and_work_sets() {
     session.supply(&mut residency, limits, 128, now).unwrap();
     let mut manifests = Vec::new();
     for _ in 0..2 {
-        let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
+        let ServerControl::Manifest(manifest) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+        else {
             panic!("独立初始清单")
         };
         manifests.push(manifest);
     }
     for _ in 0..2 {
-        client.try_receive_chunk().unwrap();
+        client.try_receive_chunk(RECEIVE_LIMITS).unwrap();
     }
     for (index, manifest) in manifests.iter().enumerate() {
         client
@@ -671,7 +744,8 @@ fn independent_subscriptions_keep_separate_notification_and_work_sets() {
         .unwrap();
     session.supply(&mut residency, limits, 128, now).unwrap();
     for index in 0..2 {
-        let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
+        let ServerControl::Manifest(manifest) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+        else {
             panic!("独立切点")
         };
         assert_eq!(manifest.change().target(), at);
@@ -688,7 +762,14 @@ fn independent_subscriptions_keep_separate_notification_and_work_sets() {
             })
             .unwrap();
     }
-    assert_eq!(client.try_receive_chunk().unwrap().update.key(), key(0));
+    assert_eq!(
+        client
+            .try_receive_chunk(RECEIVE_LIMITS)
+            .unwrap()
+            .update
+            .key(),
+        key(0)
+    );
     assert_eq!(session.take_supply_work(subscription(1)).0, 1);
     assert_eq!(session.take_supply_work(subscription(2)).0, 0);
     session
@@ -697,9 +778,12 @@ fn independent_subscriptions_keep_separate_notification_and_work_sets() {
     session.supply(&mut residency, limits, 128, now).unwrap();
     assert_eq!(session.take_supply_work(subscription(1)).0, 0);
     assert_eq!(session.take_supply_work(subscription(2)).0, 0);
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
     assert!(matches!(
-        client.try_receive_chunk(),
+        client.try_receive_chunk(RECEIVE_LIMITS),
         Err(ReceiveError::Empty)
     ));
 }
@@ -722,7 +806,7 @@ fn reentry_before_exit_acknowledgement_keeps_dirty_and_refills_after_installatio
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(exit) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(exit) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
         panic!("冻结退出")
     };
     assert_eq!(exit.unmaintained(), [key(0)]);
@@ -742,7 +826,10 @@ fn reentry_before_exit_acknowledgement_keeps_dirty_and_refills_after_installatio
     assert_eq!(checks, 0);
     assert_eq!(sizes[0], 1);
     assert_eq!(sizes[2], 0);
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
     client
         .try_send(ClientControl::Installed {
             fact: NonZeroU64::new(2).unwrap(),
@@ -757,13 +844,21 @@ fn reentry_before_exit_acknowledgement_keeps_dirty_and_refills_after_installatio
     assert_eq!(sizes[0], 1);
     assert_eq!(sizes[2], 1);
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(reentry) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(reentry) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("重入补齐")
     };
     assert_eq!(reentry.required(), [key(0)]);
     assert!(reentry.unmaintained().is_empty());
     assert_eq!(reentry.change().target(), exit.change().target());
-    assert_eq!(client.try_receive_chunk().unwrap().update.key(), key(0));
+    assert_eq!(
+        client
+            .try_receive_chunk(RECEIVE_LIMITS)
+            .unwrap()
+            .update
+            .key(),
+        key(0)
+    );
     assert_eq!(session.take_supply_work(subscription(1)).0, 1);
 }
 
@@ -789,12 +884,13 @@ fn moving_nineteen_cubed_interest_checks_only_entering_face() {
         residency.complete(job.run(&mut ())).unwrap();
     }
     session.supply(&mut residency, limits, 8000, now).unwrap();
-    let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(initial) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("19³ 初始清单")
     };
     assert_eq!(initial.required().len(), 6859);
     for _ in 0..6859 {
-        client.try_receive_chunk().unwrap();
+        client.try_receive_chunk(RECEIVE_LIMITS).unwrap();
     }
     client
         .try_send(ClientControl::Installed {
@@ -827,7 +923,7 @@ fn moving_nineteen_cubed_interest_checks_only_entering_face() {
         residency.complete(job.run(&mut ())).unwrap();
     }
     session.supply(&mut residency, limits, 8000, now).unwrap();
-    let ServerControl::Manifest(moved) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(moved) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
         panic!("361 面交接")
     };
     assert_eq!(moved.required().len(), 361);
@@ -836,7 +932,12 @@ fn moving_nineteen_cubed_interest_checks_only_entering_face() {
     assert!(moved.unmaintained().iter().all(|key| key.coords()[0] == 0));
     for _ in 0..361 {
         assert_eq!(
-            client.try_receive_chunk().unwrap().update.key().coords()[0],
+            client
+                .try_receive_chunk(RECEIVE_LIMITS)
+                .unwrap()
+                .update
+                .key()
+                .coords()[0],
             19
         );
     }
@@ -857,7 +958,10 @@ fn moving_nineteen_cubed_interest_checks_only_entering_face() {
         .unwrap();
     session.supply(&mut residency, limits, 8000, now).unwrap();
     assert_eq!(session.take_supply_work(subscription(1)).0, 0);
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
 }
 
 // 1024→1 的真实需求收缩释放 current-load 表的高水位容量，初始 ACK 也释放 missing 表。
@@ -900,11 +1004,12 @@ fn shrinking_interest_compacts_current_load_key_tables() {
         residency.complete(job.run(&mut ())).unwrap();
     }
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(initial) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("收缩后初始采用")
     };
     assert_eq!(initial.required(), [key(0)]);
-    client.try_receive_chunk().unwrap();
+    client.try_receive_chunk(RECEIVE_LIMITS).unwrap();
     client
         .try_send(ClientControl::Installed {
             fact: NonZeroU64::MIN,
@@ -919,5 +1024,8 @@ fn shrinking_interest_compacts_current_load_key_tables() {
     assert!(capacities[0] <= 4);
     assert_eq!(&capacities[1..], &[0, 0, 0, 0]);
     session.supply(&mut residency, limits, 8, now).unwrap();
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
 }

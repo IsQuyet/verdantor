@@ -5,6 +5,7 @@
 
 mod assembly;
 mod audit;
+mod cache;
 mod changes;
 mod connection;
 mod directory;
@@ -16,10 +17,11 @@ mod limits;
 mod view;
 
 pub use assembly::{AdoptOutcome, ExitPolicy, ReceiveOutcome, Replica, ReplicaStats, SyncState};
+pub use cache::CachedChunks;
 pub use changes::{ViewChangeScope, ViewChanges};
 pub use connection::{ClientSession, ConnectionStatus};
 pub use driver::{ClientSet, install_client};
-pub use error::{ClientError, ClientFault, ReplicaError};
+pub use error::{CacheError, ClientError, ClientFault, ReplicaError};
 pub use identity::GroupId;
-pub use limits::{ClientAuditLimits, ClientLimits, ReplicaLimits};
+pub use limits::{ClientAuditLimits, ClientCacheLimits, ClientLimits, ReplicaLimits};
 pub use view::{ConfirmedView, PreparedBatch};

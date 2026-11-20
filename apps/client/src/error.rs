@@ -41,6 +41,7 @@ impl From<host::StartError> for ServerConfigError {
 #[derive(Debug)]
 pub(crate) enum ClientConfigError {
     Capacity(std::num::TryFromIntError),
+    ReceiveLimitOverflow,
     Replica(replica::ClientError),
 }
 
@@ -48,6 +49,7 @@ impl fmt::Display for ClientConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Capacity(error) => write!(formatter, "客户端容量无法表示：{error}"),
+            Self::ReceiveLimitOverflow => formatter.write_str("客户端接收额度总量溢出"),
             Self::Replica(error) => write!(formatter, "客户端审计预算不适用：{error}"),
         }
     }
@@ -57,6 +59,7 @@ impl std::error::Error for ClientConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Capacity(error) => Some(error),
+            Self::ReceiveLimitOverflow => None,
             Self::Replica(error) => Some(error),
         }
     }

@@ -15,8 +15,8 @@ content = { path = "../../crates/content" }
 host = { path = "../../server/host" }
 net = { path = "../../crates/net" }
 rayon.workspace = true
-replica = { path = "../../client/replica" }
 render = { path = "../../client/render" }
+replica = { path = "../../client/replica" }
 space = { path = "../../crates/space" }
 uuid.workspace = true
 voxel = { path = "../../crates/voxel" }

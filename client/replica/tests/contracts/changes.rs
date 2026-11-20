@@ -32,6 +32,7 @@ fn replica(limit: usize) -> Replica {
             chunks_per_batch: count(8),
             staged_chunks: count(64),
             staged_bytes: count(1_000_000),
+            rebuild_bytes: count(1_000_000),
             confirmed_chunks: count(limit),
             confirmed_bytes: count(1_000_000),
             max_wait: Duration::from_secs(5),

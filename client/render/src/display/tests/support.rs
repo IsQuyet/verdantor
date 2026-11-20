@@ -61,6 +61,7 @@ pub(in crate::display) fn confirmed_snapshots(
             chunks_per_batch: count(keys.len()),
             staged_chunks: count(keys.len()),
             staged_bytes: count(8_000_000),
+            rebuild_bytes: count(8_000_000),
             confirmed_chunks: count(keys.len()),
             confirmed_bytes: count(8_000_000),
             max_wait: Duration::from_secs(20),

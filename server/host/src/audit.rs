@@ -98,6 +98,14 @@ impl Garbage {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AuditControlId {
+    Begin,
+    Read { offset: u64, credit: NonZeroU32 },
+    Finish(AuditOutcome),
+    Closed(AuditOutcome),
+}
+
 /// 一个连接只保留一轮，目标订阅的 gate 随整轮持有，其他订阅独立供给。
 pub(crate) struct AuditRound {
     id: AuditId,
@@ -169,6 +177,7 @@ impl AuditRound {
         held_limit: usize,
         limits: HostAuditLimits,
     ) -> Result<(), DisconnectReason> {
+        self.check_deadline(claim.at, limits)?;
         if matches!(self.stage, Stage::Ending(_) | Stage::Closing { .. }) {
             return Ok(());
         }
@@ -212,7 +221,10 @@ impl AuditRound {
         &mut self,
         offset: u64,
         entries: Box<[HoldingEntry]>,
+        now: Instant,
+        limits: HostAuditLimits,
     ) -> Result<(), DisconnectReason> {
+        self.check_deadline(now, limits)?;
         if matches!(self.stage, Stage::Ending(_) | Stage::Closing { .. }) {
             return Ok(());
         }
@@ -263,7 +275,13 @@ impl AuditRound {
         self.ending_started.get_or_insert(now);
     }
 
-    pub(crate) fn ended(&mut self, end: AuditEnd, now: Instant) -> Result<(), DisconnectReason> {
+    pub(crate) fn ended(
+        &mut self,
+        end: AuditEnd,
+        now: Instant,
+        limits: HostAuditLimits,
+    ) -> Result<(), DisconnectReason> {
+        self.check_deadline(now, limits)?;
         if let Stage::Closing { .. } = self.stage {
             return Ok(());
         }
@@ -300,13 +318,10 @@ impl AuditRound {
         }
     }
 
-    pub(crate) fn advance(
+    pub(crate) fn check_deadline(
         &mut self,
-        reconciliation: Option<&mut Reconciliation>,
-        content: ContentId,
-        held_limit: usize,
-        limits: HostAuditLimits,
         now: Instant,
+        limits: HostAuditLimits,
     ) -> Result<(), DisconnectReason> {
         if let Some(ending) = self.ending_started {
             if now.saturating_duration_since(ending) >= limits.max_duration {
@@ -318,6 +333,18 @@ impl AuditRound {
             }
             self.finish(AuditOutcome::Aborted(AuditStop::TimedOut), now);
         }
+        Ok(())
+    }
+
+    pub(crate) fn advance(
+        &mut self,
+        reconciliation: Option<&mut Reconciliation>,
+        content: ContentId,
+        held_limit: usize,
+        limits: HostAuditLimits,
+        now: Instant,
+    ) -> Result<(), DisconnectReason> {
+        self.check_deadline(now, limits)?;
         let mut work = limits.entries_per_tick_per_connection.get();
         let initial = work;
         self.garbage.advance(&mut work);
@@ -405,8 +432,7 @@ impl AuditRound {
                     let Stage::Deriving(replacement) = previous else {
                         return Err(DisconnectReason::InvalidRequest);
                     };
-                    self.garbage.retirement =
-                        Some(reconciliation.install_holdings(*replacement, now)?);
+                    self.garbage.retirement = Some(reconciliation.install_holdings(*replacement)?);
                     self.finish(AuditOutcome::Reconciled, now);
                 }
                 Ok(true)
@@ -475,11 +501,35 @@ impl AuditRound {
         Ok(())
     }
 
+    pub(crate) fn control_id(&self) -> Option<AuditControlId> {
+        if matches!(self.stage, Stage::Closing { .. })
+            && (self.garbage.input.is_some()
+                || self.garbage.builder.is_some()
+                || self.garbage.replacement.is_some()
+                || self.garbage.retirement.is_some())
+        {
+            return None;
+        }
+        match self.control.as_ref()? {
+            ServerControl::AuditBegin { .. } => Some(AuditControlId::Begin),
+            ServerControl::AuditRead { offset, credit, .. } => Some(AuditControlId::Read {
+                offset: *offset,
+                credit: *credit,
+            }),
+            ServerControl::AuditFinish { outcome, .. } => Some(AuditControlId::Finish(*outcome)),
+            ServerControl::AuditClosed { outcome, .. } => Some(AuditControlId::Closed(*outcome)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn send(
         &mut self,
         transport: &mut dyn ServerTransport,
         budget: &mut usize,
+        limits: HostAuditLimits,
+        now: Instant,
     ) -> Result<Option<bool>, DisconnectReason> {
+        self.check_deadline(now, limits)?;
         if *budget == 0 {
             return Ok(None);
         }

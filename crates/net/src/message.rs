@@ -3,12 +3,13 @@ use std::{
     num::{NonZeroU32, NonZeroU64},
 };
 
+use content::ContentId;
 use space::{ChunkKey, VoxelBox};
-use world_state::{ChunkRevisionId, ChunkUpdate, CommitPoint};
+use world_state::{ChunkRevisionId, ChunkTarget, ChunkUpdate, CommitPoint, WorldId};
 
 use crate::{
-    AuditEnd, AuditId, AuditOutcome, BatchId, HoldingBoundary, HoldingDigest, HoldingEntry,
-    ManifestError, SubscriptionId,
+    AuditEnd, AuditId, AuditOutcome, BatchId, CacheEntry, HoldingBoundary, HoldingDigest,
+    HoldingEntry, ManifestError, SubscriptionId,
 };
 
 /// 一个批次的适用基底与目标观察切点，不以区域最近变化充当整组切点。
@@ -74,33 +75,59 @@ impl BatchManifest {
     pub fn new(
         id: BatchId,
         change: BatchChange,
-        mut required: Vec<ChunkKey>,
+        required: Vec<ChunkKey>,
     ) -> Result<Self, ManifestError> {
-        match change {
-            BatchChange::Snapshot { .. } => {}
-            BatchChange::Delta { base, target } => {
-                if target.compare(base).map_err(ManifestError::State)? != Ordering::Greater {
-                    return Err(ManifestError::InvalidProgress);
-                }
-            }
-            BatchChange::Range { base, target } => {
-                if target.compare(base).map_err(ManifestError::State)? == Ordering::Less {
-                    return Err(ManifestError::InvalidProgress);
-                }
+        Self::from_boxed(id, change, required.into_boxed_slice(), Box::new([]))
+    }
+
+    /// 从调用者已经接纳费用的自有列表构造清单，原地规范排序，不复制列表。
+    ///
+    /// 分配仅包含固定大小的目录对象，列表由调用者原样移交；费用可以通过
+    /// [`Self::heap_bytes_for_counts`] 在构造之前核准。
+    ///
+    /// # Errors
+    ///
+    /// 与普通构造共用切点、唯一性和成员冲突校验；退出列表只适用于范围交接。
+    pub fn from_boxed(
+        id: BatchId,
+        change: BatchChange,
+        mut required: Box<[ChunkKey]>,
+        mut unmaintained: Box<[ChunkKey]>,
+    ) -> Result<Self, ManifestError> {
+        validate_change(change)?;
+        if !matches!(change, BatchChange::Range { .. }) && !unmaintained.is_empty() {
+            return Err(ManifestError::ConflictingMembership);
+        }
+        for keys in [&mut required, &mut unmaintained] {
+            keys.sort_unstable_by_key(chunk_order);
+            if keys.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err(ManifestError::DuplicateChunk);
             }
         }
-        required.sort_unstable_by_key(chunk_order);
-        if required.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(ManifestError::DuplicateChunk);
+        if unmaintained.iter().any(|key| {
+            required
+                .binary_search_by_key(&chunk_order(key), chunk_order)
+                .is_ok()
+        }) {
+            return Err(ManifestError::ConflictingMembership);
         }
         Ok(Self {
             id,
             change,
             membership: Box::new(Membership {
-                required: required.into_boxed_slice(),
-                unmaintained: Box::new([]),
+                required,
+                unmaintained,
             }),
         })
+    }
+
+    /// 按两份列表的精确元素数预测目录堆费用，不分配或构造清单。
+    #[must_use]
+    pub fn heap_bytes_for_counts(required: usize, unmaintained: usize) -> Option<usize> {
+        required
+            .checked_add(unmaintained)?
+            .checked_mul(size_of::<ChunkKey>())?
+            .checked_add(size_of::<Membership>())
     }
 
     /// 构造维护范围交接，退出集合与必要结果必须各自唯一且不相交。
@@ -113,18 +140,14 @@ impl BatchManifest {
         base: CommitPoint,
         target: CommitPoint,
         required: Vec<ChunkKey>,
-        mut unmaintained: Vec<ChunkKey>,
+        unmaintained: Vec<ChunkKey>,
     ) -> Result<Self, ManifestError> {
-        let mut manifest = Self::new(id, BatchChange::Range { base, target }, required)?;
-        unmaintained.sort_unstable_by_key(chunk_order);
-        if unmaintained.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(ManifestError::DuplicateChunk);
-        }
-        if unmaintained.iter().any(|&key| manifest.contains(key)) {
-            return Err(ManifestError::ConflictingMembership);
-        }
-        manifest.membership.unmaintained = unmaintained.into_boxed_slice();
-        Ok(manifest)
+        Self::from_boxed(
+            id,
+            BatchChange::Range { base, target },
+            required.into_boxed_slice(),
+            unmaintained.into_boxed_slice(),
+        )
     }
 
     /// 本批在基底切点结束维护的区域，通知本身不等于客户端已经丢弃。
@@ -167,6 +190,24 @@ impl BatchManifest {
     }
 }
 
+fn validate_change(change: BatchChange) -> Result<(), ManifestError> {
+    match change {
+        BatchChange::Snapshot { .. } => Ok(()),
+        BatchChange::Delta { base, target } => {
+            if target.compare(base).map_err(ManifestError::State)? != Ordering::Greater {
+                return Err(ManifestError::InvalidProgress);
+            }
+            Ok(())
+        }
+        BatchChange::Range { base, target } => {
+            if target.compare(base).map_err(ManifestError::State)? == Ordering::Less {
+                return Err(ManifestError::InvalidProgress);
+            }
+            Ok(())
+        }
+    }
+}
+
 fn chunk_order(key: &ChunkKey) -> (u32, [i64; 3]) {
     (key.space().0, key.coords())
 }
@@ -186,6 +227,30 @@ pub struct ChunkResult {
 /// 客户端通过可靠控制流提出的基础区域需求。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientControl {
+    /// 在首条订阅之前声明本连接唯一一次可选缓存报价，无候选时可省略。
+    ///
+    /// 完整清单只提供交付提示，不更新持有账。服务端接纳全部条目后才启用，
+    /// 连接的会话身份隔离旧报价；重复报价或订阅开始后重新报价属于协议错误。
+    CacheOffer {
+        /// 候选所属的稳定世界身份。
+        world: WorldId,
+        /// 缓存编号所依据的编译内容解释上下文。
+        content: ContentId,
+        /// 完整清单的条目总数，不含旧运行的观察切点与版本资格。
+        entries: u64,
+        /// 客户端能够响应的最大分页 credit。
+        page_entries: NonZeroU32,
+    },
+    /// 对缓存报价唯一未结清分页 credit 的精确响应，不消耗事实号。
+    ///
+    /// 偏移严格连续，长度等于 credit 与剩余条目数的较小值。完整清单每个键
+    /// 只出现一次，条目顺序不参与内容身份，接收方仍须检查重复和容量。
+    CachePage {
+        /// 完整清单中的首项偏移。
+        offset: u64,
+        /// 本页拥有的区域定位与逻辑载荷身份。
+        entries: Box<[CacheEntry]>,
+    },
     /// 新订阅生命周期，加载范围与滞回范围由服务端校验和接纳。
     Subscribe {
         /// 客户端本次分配的订阅身份。
@@ -226,14 +291,14 @@ pub enum ClientControl {
         /// 已实际丢弃的唯一区域集合。
         keys: Box<[ChunkKey]>,
     },
-    /// 本批某区域没有匹配的实际基底，请补发同一冻结目标的完整载荷。
+    /// 本批某区域缺少补丁基底或缓存载荷验证失败，请补发同一冻结目标的完整载荷。
     ///
-    /// 不是安装或丢弃事实，不推进连续事实号。每个批次、区域和目标至多提出一次，
-    /// 背压时保留请求，重复请求不创建多个修复结果，也不延长等待期限。
+    /// 本请求不推进连续事实号。每个批次、区域和目标至多提出一次，背压时保留请求，
+    /// 重复请求不创建多个修复结果，也不延长等待期限。单项回退保留本批其他已验证结果。
     MissingBase {
         /// 仍在等待完整采用的批次。
         batch: BatchId,
-        /// 缺少基底的必要区域。
+        /// 缺少匹配基底或可用缓存载荷的必要区域。
         key: ChunkKey,
         /// 请求修复的精确冻结目标，不接受不同目标的全量覆盖。
         target: ChunkRevisionId,
@@ -276,6 +341,28 @@ pub enum ClientControl {
 /// 服务端可靠有序的完整性控制消息，区域载荷走独立通道。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerControl {
+    /// 请求缓存完整清单的下一页，任一时刻只有一个未结清 credit。
+    CacheRead {
+        /// 完整清单中的下一项偏移。
+        offset: u64,
+        /// 本页条目上限，不超过客户端声明及服务端分页与逐 tick 工作预算。
+        credit: NonZeroU32,
+    },
+    /// 本连接的缓存报价阶段完成，此后客户端可以发送普通订阅。
+    CacheReady {
+        /// 全部报价已接纳时为 true；容量不足放弃本轮报价时为 false，仍正常供给 Full。
+        accepted: bool,
+    },
+    /// 缓存命中时交付本批必要区域的当前冻结目标，省略重复逻辑载荷。
+    ///
+    /// 该消息只提供候选目标。客户端须验证实际缓存载荷，失败时请求同一冻结目标的
+    /// Full，保留其他已验证命中。所有必要结果仍随完整清单共同采用。
+    CachedTarget {
+        /// 对应的订阅与批次。
+        batch: BatchId,
+        /// 拥有完整来源与历史的冻结描述符，不含逻辑载荷或旧运行的确认资格。
+        target: Box<ChunkTarget>,
+    },
     /// 完整批次清单。
     Manifest(BatchManifest),
     /// 取消本批，本订阅须重新同步，不能把缺失项视为空区域。

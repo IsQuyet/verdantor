@@ -34,6 +34,7 @@ fn limits() -> ReplicaLimits {
         chunks_per_batch: count(8),
         staged_chunks: count(64),
         staged_bytes: count(1_000_000),
+        rebuild_bytes: count(1_000_000),
         confirmed_chunks: count(8),
         confirmed_bytes: count(1_000_000),
         max_wait: Duration::from_secs(5),
@@ -542,6 +543,7 @@ fn assembly_batch_chunk_and_byte_limits_clear_staging_without_publication() {
         },
         ReplicaLimits {
             staged_bytes: count(1),
+            rebuild_bytes: count(1_000_000),
             ..limits()
         },
     ];
@@ -1019,6 +1021,7 @@ fn detailed_brick_history_counts_toward_staged_and_confirmed_budgets() {
             subscription(1),
             ReplicaLimits {
                 staged_bytes: count(staged_limit),
+                rebuild_bytes: count(1_000_000),
                 confirmed_bytes: count(confirmed_limit),
                 ..limits()
             },
@@ -1173,7 +1176,12 @@ fn local_transport_and_replica_share_cross_stream_assembly_rules() {
     }
     for _ in 0..2 {
         replica
-            .receive_chunk(client.try_receive_chunk().unwrap(), now)
+            .receive_chunk(
+                client
+                    .try_receive_chunk(super::fixtures::receive_limits())
+                    .unwrap(),
+                now,
+            )
             .unwrap();
     }
     assert!(replica.prepare(now).unwrap().is_none());
@@ -1186,7 +1194,12 @@ fn local_transport_and_replica_share_cross_stream_assembly_rules() {
         ))
         .unwrap();
     replica
-        .receive_control(client.try_receive_control().unwrap(), now)
+        .receive_control(
+            client
+                .try_receive_control(super::fixtures::receive_limits())
+                .unwrap(),
+            now,
+        )
         .unwrap();
     let ready = replica.prepare(now).unwrap().unwrap();
     replica.adopt(ready, now).unwrap();

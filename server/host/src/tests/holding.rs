@@ -1,5 +1,7 @@
 //! 客户端丢弃事实与服务端维护、持有账的交错。
 
+use crate::tests::support::RECEIVE_LIMITS;
+
 use std::{num::NonZeroU64, time::Instant};
 
 use net::{ClientControl, ClientTransport, ReceiveError, ServerControl};
@@ -17,10 +19,11 @@ fn discarded_maintained_region_is_refilled_without_a_new_world_commit() {
     let (mut residency, mut session, mut client, limits) = publication_fixture();
     let now = Instant::now();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(initial) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("清单")
     };
-    client.try_receive_chunk().unwrap();
+    client.try_receive_chunk(RECEIVE_LIMITS).unwrap();
     client
         .try_send(ClientControl::Installed {
             fact: NonZeroU64::MIN,
@@ -39,14 +42,22 @@ fn discarded_maintained_region_is_refilled_without_a_new_world_commit() {
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(refill) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(refill) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("补齐清单")
     };
     assert_eq!(refill.id().subscription(), initial.id().subscription());
     assert_eq!(refill.change().target(), initial.change().target());
     assert_eq!(refill.required(), [key()]);
     assert!(refill.unmaintained().is_empty());
-    assert_eq!(client.try_receive_chunk().unwrap().update.key(), key());
+    assert_eq!(
+        client
+            .try_receive_chunk(RECEIVE_LIMITS)
+            .unwrap()
+            .update
+            .key(),
+        key()
+    );
     client
         .try_send(ClientControl::Installed {
             fact: NonZeroU64::new(3).unwrap(),
@@ -58,7 +69,10 @@ fn discarded_maintained_region_is_refilled_without_a_new_world_commit() {
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
 }
 
 // 冻结批次没有安装该区域时，后到回执不能从维护集合重新创造已丢弃的持有事实。
@@ -70,10 +84,11 @@ fn empty_batch_acknowledgement_does_not_resurrect_a_later_discard() {
     };
     let now = Instant::now();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(initial) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("清单")
     };
-    client.try_receive_chunk().unwrap();
+    client.try_receive_chunk(RECEIVE_LIMITS).unwrap();
     client
         .try_send(ClientControl::Installed {
             fact: NonZeroU64::MIN,
@@ -129,7 +144,7 @@ fn empty_batch_acknowledgement_does_not_resurrect_a_later_discard() {
         }])
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(delta) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(delta) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
         panic!("空增量")
     };
     assert_eq!(delta, empty);
@@ -151,7 +166,8 @@ fn empty_batch_acknowledgement_does_not_resurrect_a_later_discard() {
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(refill) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(refill) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("丢弃后补齐")
     };
     assert_eq!(refill.required(), [key()]);
@@ -164,10 +180,11 @@ fn old_installation_with_new_fact_sequence_cannot_override_discard() {
     let (mut residency, mut session, mut client, limits) = publication_fixture();
     let now = Instant::now();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(initial) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(initial) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("清单")
     };
-    client.try_receive_chunk().unwrap();
+    client.try_receive_chunk(RECEIVE_LIMITS).unwrap();
     for control in [
         ClientControl::Installed {
             fact: NonZeroU64::MIN,

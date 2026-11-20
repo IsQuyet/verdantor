@@ -1011,6 +1011,7 @@ mod tests {
                 chunks_per_batch: NonZeroUsize::new(total).unwrap(),
                 staged_chunks: NonZeroUsize::new(total).unwrap(),
                 staged_bytes: NonZeroUsize::new(8_000_000).unwrap(),
+                rebuild_bytes: NonZeroUsize::new(8_000_000).unwrap(),
                 confirmed_chunks: NonZeroUsize::new(total).unwrap(),
                 confirmed_bytes: NonZeroUsize::new(8_000_000).unwrap(),
                 max_wait: std::time::Duration::from_secs(20),

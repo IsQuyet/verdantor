@@ -178,6 +178,40 @@ fn install(residency: &mut Residency<AirGenerator>, event: GenerationEvent) {
     }
 }
 
+// 兴趣退出与执行器逻辑关闭都等待真实执行返回，compute 和 world 分别归还自身物理占额。
+#[test]
+fn cancelled_interest_keeps_physical_slots_until_execution_and_completion_return() {
+    let gate = Arc::new(Gate::default());
+    let (generator, started) = source(Some(Arc::clone(&gate)), false);
+    let (mut residency, mut jobs) = requests(&generator, 1);
+    let executor = GenerationExecutor::new(run(), pool(1), NonZeroUsize::MIN);
+    let release = Release(gate);
+    executor.try_submit(jobs.pop().unwrap()).unwrap();
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    residency.remove_interest(InterestId(1));
+    assert_eq!(executor.accepted(), 1);
+    assert_eq!(executor.remaining(), 0);
+    assert_eq!(residency.stats().in_flight, 1);
+    assert!(matches!(executor.try_receive(), Err(TryRecvError::Empty)));
+    let shutdown = executor.shutdown();
+    assert_eq!(residency.stats().in_flight, 1);
+    drop(release);
+    let events = shutdown.wait().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(residency.stats().in_flight, 1);
+    for event in events {
+        let GenerationEvent::Completed(completion) = event else {
+            panic!("正常取消的真实完成回报");
+        };
+        assert_eq!(
+            residency.complete(completion).unwrap(),
+            InstallOutcome::Stale
+        );
+    }
+    assert_eq!(residency.stats().in_flight, 0);
+    assert_eq!(residency.stats().resident, 0);
+}
+
 #[test]
 fn 其他世界运行的任务不消耗执行器容量() {
     let (generator, _) = source(None, false);

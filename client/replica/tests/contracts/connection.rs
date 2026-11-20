@@ -39,6 +39,7 @@ fn limits() -> ClientLimits {
         chunks_per_batch: count(8),
         staged_chunks: count(16),
         staged_bytes: count(1_000_000),
+        rebuild_bytes: count(1_000_000),
         confirmed_chunks: count(8),
         confirmed_bytes: count(1_000_000),
         max_wait: Duration::from_secs(5),
@@ -48,6 +49,10 @@ fn limits() -> ClientLimits {
         groups: count(4),
         pending_facts: count(16),
         pending_fact_bytes: count(1_000_000),
+        receive: net::ReceiveLimits {
+            owned_bytes: count(128 * 1024 * 1024),
+            construction_extra_bytes: 0,
+        },
         receive_control: count(8),
         receive_chunks: count(8),
         send_control: count(8),
@@ -76,7 +81,7 @@ fn app(limits: ClientLimits, requests: usize) -> (App, LocalServer) {
     let mut app = App::new();
     install_client(
         &mut app,
-        ClientSession::new(run(), content(), session(), limits, client),
+        ClientSession::new(run(), content(), session(), limits, client).unwrap(),
     )
     .unwrap();
     (app, server)
@@ -114,7 +119,7 @@ fn establish(app: &mut App, server: &mut LocalServer, group: GroupId, x: i64) ->
     let sub = request(app, group, x);
     app.update();
     assert!(
-        matches!(server.try_receive().unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == sub)
+        matches!(server.try_receive(super::fixtures::receive_limits()).unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == sub)
     );
     deliver(server, sub, x);
     app.update();
@@ -129,7 +134,7 @@ fn establish(app: &mut App, server: &mut LocalServer, group: GroupId, x: i64) ->
     }
     app.update();
     assert!(
-        matches!(server.try_receive().unwrap(), ClientControl::Installed { batch: installed, .. } if installed == batch(sub, 1))
+        matches!(server.try_receive(super::fixtures::receive_limits()).unwrap(), ClientControl::Installed { batch: installed, .. } if installed == batch(sub, 1))
     );
     sub
 }
@@ -140,7 +145,9 @@ fn receive_system_does_not_replace_application_adoption_barrier() {
     let (mut app, mut server) = app(limits(), 8);
     let sub = request(&mut app, GroupId(0), 0);
     app.update();
-    server.try_receive().unwrap();
+    server
+        .try_receive(super::fixtures::receive_limits())
+        .unwrap();
     deliver(&mut server, sub, 0);
     app.update();
     let now = Instant::now();
@@ -161,10 +168,15 @@ fn install_receipt_survives_backpressure_and_precedes_interest_update() {
     let (mut app, mut server) = app(limits(), 1);
     let sub = request(&mut app, GroupId(0), 0);
     app.update();
-    server.try_receive().unwrap();
+    server
+        .try_receive(super::fixtures::receive_limits())
+        .unwrap();
     deliver(&mut server, sub, 0);
     app.update();
-    assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+    assert_eq!(
+        server.try_receive(super::fixtures::receive_limits()),
+        Err(ReceiveError::Empty)
+    );
     let now = Instant::now();
     let candidate = app
         .world_mut()
@@ -173,7 +185,10 @@ fn install_receipt_survives_backpressure_and_precedes_interest_update() {
         .unwrap()
         .unwrap();
     app.update();
-    assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+    assert_eq!(
+        server.try_receive(super::fixtures::receive_limits()),
+        Err(ReceiveError::Empty)
+    );
     // 先用另一个需求占满发送队列，再产生真实采用事实。
     let other = request(&mut app, GroupId(1), 1);
     app.update();
@@ -186,11 +201,13 @@ fn install_receipt_survives_backpressure_and_precedes_interest_update() {
         app.update();
     }
     assert!(
-        matches!(server.try_receive().unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == other)
+        matches!(server.try_receive(super::fixtures::receive_limits()).unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == other)
     );
     app.update();
     assert_eq!(
-        server.try_receive().unwrap(),
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
         ClientControl::Installed {
             fact: std::num::NonZeroU64::MIN,
             batch: batch(sub, 1),
@@ -200,11 +217,14 @@ fn install_receipt_survives_backpressure_and_precedes_interest_update() {
     app.update();
     assert_eq!(next, sub);
     assert!(
-        matches!(server.try_receive().unwrap(), ClientControl::UpdateInterest { subscription, load, .. }
+        matches!(server.try_receive(super::fixtures::receive_limits()).unwrap(), ClientControl::UpdateInterest { subscription, load, .. }
         if subscription == sub && load == bounds(2))
     );
     app.update();
-    assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+    assert_eq!(
+        server.try_receive(super::fixtures::receive_limits()),
+        Err(ReceiveError::Empty)
+    );
 }
 
 // 控制背压下合并千次移动且按全局分配顺序发送各组最新需求。
@@ -223,19 +243,22 @@ fn control_backpressure_coalesces_moves_and_sends_latest_group_requests_in_alloc
     }
     assert_eq!(app.world().resource::<ClientSession>().group_count(), 2);
     assert!(
-        matches!(server.try_receive().unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == first)
+        matches!(server.try_receive(super::fixtures::receive_limits()).unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == first)
     );
     app.update();
     assert_eq!(latest, first);
     assert!(
-        matches!(server.try_receive().unwrap(), ClientControl::UpdateInterest { subscription, load, .. } if subscription == first && load == bounds(1000))
+        matches!(server.try_receive(super::fixtures::receive_limits()).unwrap(), ClientControl::UpdateInterest { subscription, load, .. } if subscription == first && load == bounds(1000))
     );
     app.update();
     assert!(
-        matches!(server.try_receive().unwrap(), ClientControl::Subscribe { subscription, load, .. } if subscription == other && load == bounds(-1))
+        matches!(server.try_receive(super::fixtures::receive_limits()).unwrap(), ClientControl::Subscribe { subscription, load, .. } if subscription == other && load == bounds(-1))
     );
     app.update();
-    assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+    assert_eq!(
+        server.try_receive(super::fixtures::receive_limits()),
+        Err(ReceiveError::Empty)
+    );
     deliver(&mut server, first, 0);
     app.update();
     let client = app.world().resource::<ClientSession>();
@@ -253,7 +276,9 @@ fn identical_requests_reuse_identity_and_local_changes_preserve_other_group_cand
     let left = establish(&mut app, &mut server, GroupId(0), 0);
     let right = request(&mut app, GroupId(1), 1);
     app.update();
-    server.try_receive().unwrap();
+    server
+        .try_receive(super::fixtures::receive_limits())
+        .unwrap();
     deliver(&mut server, right, 1);
     app.update();
     let now = Instant::now();
@@ -313,15 +338,22 @@ fn cancellation_directory_obeys_group_limit_and_admitted_cancellation_allows_new
         );
     }
     assert_eq!(app.world().resource::<ClientSession>().group_count(), 1);
-    server.try_receive().unwrap();
+    server
+        .try_receive(super::fixtures::receive_limits())
+        .unwrap();
     app.update();
     assert_eq!(app.world().resource::<ClientSession>().group_count(), 0);
     let next = request(&mut app, GroupId(1), 1);
     app.update();
-    assert_eq!(server.try_receive().unwrap(), ClientControl::Cancel(first));
+    assert_eq!(
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
+        ClientControl::Cancel(first)
+    );
     app.update();
     assert!(
-        matches!(server.try_receive().unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == next)
+        matches!(server.try_receive(super::fixtures::receive_limits()).unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == next)
     );
 }
 
@@ -350,10 +382,17 @@ fn base_mismatch_resnapshots_only_the_affected_group_and_preserves_view_until_ad
         ))
         .unwrap();
     app.update();
-    assert_eq!(server.try_receive().unwrap(), ClientControl::Resync(left));
+    assert_eq!(
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
+        ClientControl::Resync(left)
+    );
     let ClientControl::Subscribe {
         subscription: next, ..
-    } = server.try_receive().unwrap()
+    } = server
+        .try_receive(super::fixtures::receive_limits())
+        .unwrap()
     else {
         panic!("新完整快照需求");
     };
@@ -377,7 +416,9 @@ fn repeated_recovery_failures_end_connection_at_budget_without_unbounded_subscri
     let (mut app, mut server) = app(cfg, 8);
     let mut sub = request(&mut app, GroupId(0), 0);
     app.update();
-    server.try_receive().unwrap();
+    server
+        .try_receive(super::fixtures::receive_limits())
+        .unwrap();
     for attempt in 0..=cfg.resync_attempts.get() {
         server
             .try_send_control(manifest(sub, 1, BatchChange::Snapshot { at: at(0) }, 0))
@@ -392,8 +433,15 @@ fn repeated_recovery_failures_end_connection_at_budget_without_unbounded_subscri
         ));
         app.update();
         if attempt < cfg.resync_attempts.get() {
-            assert_eq!(server.try_receive().unwrap(), ClientControl::Resync(sub));
-            let ClientControl::Subscribe { subscription, .. } = server.try_receive().unwrap()
+            assert_eq!(
+                server
+                    .try_receive(super::fixtures::receive_limits())
+                    .unwrap(),
+                ClientControl::Resync(sub)
+            );
+            let ClientControl::Subscribe { subscription, .. } = server
+                .try_receive(super::fixtures::receive_limits())
+                .unwrap()
             else {
                 panic!("恢复请求");
             };
@@ -407,7 +455,10 @@ fn repeated_recovery_failures_end_connection_at_budget_without_unbounded_subscri
     );
     assert_eq!(client.group_count(), 1);
     assert!(client.replica(GroupId(0)).unwrap().confirmed().is_empty());
-    assert_eq!(server.try_receive(), Err(ReceiveError::Disconnected));
+    assert_eq!(
+        server.try_receive(super::fixtures::receive_limits()),
+        Err(ReceiveError::Disconnected)
+    );
 }
 
 // 非法来源明确结束连接并保留最后完整确认。
@@ -488,15 +539,18 @@ fn installation_and_bounds_validation_preserve_existing_connection_and_requests(
     assert_eq!(
         install_client(
             &mut app,
-            ClientSession::new(run(), content(), session(), limits(), transport)
+            ClientSession::new(run(), content(), session(), limits(), transport).unwrap()
         ),
         Err(ClientError::AlreadyInstalled)
     );
     app.update();
     assert!(
-        matches!(server.try_receive().unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == first)
+        matches!(server.try_receive(super::fixtures::receive_limits()).unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == first)
     );
-    assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+    assert_eq!(
+        server.try_receive(super::fixtures::receive_limits()),
+        Err(ReceiveError::Empty)
+    );
 }
 
 struct DisconnectOnSend {
@@ -515,11 +569,17 @@ impl ClientTransport for DisconnectOnSend {
             self.inner.try_send(message)
         }
     }
-    fn try_receive_control(&mut self) -> Result<ServerControl, ReceiveError> {
-        self.inner.try_receive_control()
+    fn try_receive_control(
+        &mut self,
+        limits: net::ReceiveLimits,
+    ) -> Result<ServerControl, ReceiveError> {
+        self.inner.try_receive_control(limits)
     }
-    fn try_receive_chunk(&mut self) -> Result<ChunkResult, ReceiveError> {
-        self.inner.try_receive_chunk()
+    fn try_receive_chunk(
+        &mut self,
+        limits: net::ReceiveLimits,
+    ) -> Result<ChunkResult, ReceiveError> {
+        self.inner.try_receive_chunk(limits)
     }
 }
 
@@ -540,7 +600,8 @@ fn disconnect_on_send_invalidates_inflight_candidates_not_only_connection_status
                 inner: transport,
                 failed: Arc::clone(&failed),
             },
-        ),
+        )
+        .unwrap(),
     )
     .unwrap();
     let sub = establish(&mut app, &mut server, GroupId(0), 0);

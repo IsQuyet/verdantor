@@ -9,21 +9,21 @@ publish.workspace = true
 
 [dependencies]
 bevy_app.workspace = true
-bevy_image.workspace = true
-bevy_render.workspace = true
-bevy_reflect.workspace = true
-bevy_shader.workspace = true
-bytemuck.workspace = true
-content = { path = "../../crates/content" }
 bevy_asset.workspace = true
+bevy_camera.workspace = true
 bevy_ecs.workspace = true
+bevy_image.workspace = true
+bevy_material.workspace = true
 bevy_math.workspace = true
 bevy_mesh.workspace = true
 bevy_pbr.workspace = true
-bevy_material.workspace = true
-bevy_camera.workspace = true
+bevy_reflect.workspace = true
+bevy_render.workspace = true
+bevy_shader.workspace = true
 bevy_transform.workspace = true
+bytemuck.workspace = true
 compute = { path = "../../crates/compute" }
+content = { path = "../../crates/content" }
 crossbeam-channel.workspace = true
 mesh = { path = "../../crates/mesh" }
 rayon.workspace = true
@@ -34,10 +34,10 @@ world-state = { path = "../../crates/world-state" }
 
 [dev-dependencies]
 bevy.workspace = true
-serde_json.workspace = true
-naga.workspace = true
 blake3.workspace = true
+naga.workspace = true
 net = { path = "../../crates/net" }
+serde_json.workspace = true
 uuid.workspace = true
 
 [lints]

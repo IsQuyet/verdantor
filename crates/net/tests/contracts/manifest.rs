@@ -41,6 +41,51 @@ fn range_handoffs_preserve_equal_cuts_and_reject_conflicting_membership() {
     );
 }
 
+// 预建目录原样移交且共用规范校验，费用预测跟随真实目录布局。
+#[test]
+fn boxed_manifest_reuses_allocations_and_shares_membership_validation() {
+    let at = CommitPoint::baseline(run());
+    let required = vec![key(2), key(1)].into_boxed_slice();
+    let unmaintained = vec![key(0)].into_boxed_slice();
+    let required_ptr = required.as_ptr();
+    let exits_ptr = unmaintained.as_ptr();
+    let manifest = BatchManifest::from_boxed(
+        batch(1),
+        BatchChange::Range {
+            base: at,
+            target: at,
+        },
+        required,
+        unmaintained,
+    )
+    .unwrap();
+    assert_eq!(manifest.required(), &[key(1), key(2)]);
+    assert_eq!(manifest.required().as_ptr(), required_ptr);
+    assert_eq!(manifest.unmaintained().as_ptr(), exits_ptr);
+    assert_eq!(
+        BatchManifest::heap_bytes_for_counts(2, 1),
+        Some(manifest.heap_bytes())
+    );
+    let duplicate = BatchManifest::from_boxed(
+        batch(1),
+        BatchChange::Snapshot { at },
+        vec![key(0), key(0)].into_boxed_slice(),
+        Box::new([]),
+    );
+    assert_eq!(duplicate, Err(ManifestError::DuplicateChunk));
+    let conflicting = BatchManifest::from_boxed(
+        batch(1),
+        BatchChange::Range {
+            base: at,
+            target: at,
+        },
+        vec![key(0)].into_boxed_slice(),
+        vec![key(0)].into_boxed_slice(),
+    );
+    assert_eq!(conflicting, Err(ManifestError::ConflictingMembership));
+    assert_eq!(BatchManifest::heap_bytes_for_counts(usize::MAX, 1), None);
+}
+
 // 增量只允许同运行且严格前进
 #[test]
 fn delta_requires_same_run_and_strict_forward_progress() {

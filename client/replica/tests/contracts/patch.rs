@@ -32,6 +32,7 @@ fn limits() -> ReplicaLimits {
         chunks_per_batch: count(8),
         staged_chunks: count(16),
         staged_bytes: count(1_000_000),
+        rebuild_bytes: count(1_000_000),
         confirmed_chunks: count(8),
         confirmed_bytes: count(1_000_000),
         max_wait: Duration::from_secs(5),
@@ -146,6 +147,10 @@ fn client_limits() -> ClientLimits {
         groups: count(4),
         pending_facts: count(1),
         pending_fact_bytes: count(1_000_000),
+        receive: net::ReceiveLimits {
+            owned_bytes: count(128 * 1024 * 1024),
+            construction_extra_bytes: 0,
+        },
         receive_control: count(16),
         receive_chunks: count(16),
         send_control: count(16),
@@ -176,7 +181,8 @@ fn app(requests: usize) -> (App, LocalServer, SubscriptionId, ChunkSnapshot) {
             subscription().session(),
             client_limits(),
             transport,
-        ),
+        )
+        .unwrap(),
     )
     .unwrap();
     let bounds = VoxelBox::new(key(0).origin(), key(0).origin()).unwrap();
@@ -186,7 +192,9 @@ fn app(requests: usize) -> (App, LocalServer, SubscriptionId, ChunkSnapshot) {
         .request(GroupId(0), bounds, bounds, 0)
         .unwrap();
     app.update();
-    server.try_receive().unwrap();
+    server
+        .try_receive(super::fixtures::receive_limits())
+        .unwrap();
     let base = baseline(0);
     server
         .try_send_control(control(
@@ -210,7 +218,9 @@ fn app(requests: usize) -> (App, LocalServer, SubscriptionId, ChunkSnapshot) {
         client.adopt(GroupId(0), candidate, now).unwrap();
     }
     app.update();
-    server.try_receive().unwrap();
+    server
+        .try_receive(super::fixtures::receive_limits())
+        .unwrap();
     (app, server, sub, base)
 }
 
@@ -325,7 +335,9 @@ fn wrong_base_keeps_old_view_and_other_results_until_same_batch_full_repair() {
     );
     app.update();
     assert_eq!(
-        server.try_receive().unwrap(),
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
         ClientControl::MissingBase {
             batch: batch(sub, 2),
             key: key(0),
@@ -333,7 +345,10 @@ fn wrong_base_keeps_old_view_and_other_results_until_same_batch_full_repair() {
         }
     );
     app.update();
-    assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+    assert_eq!(
+        server.try_receive(super::fixtures::receive_limits()),
+        Err(ReceiveError::Empty)
+    );
     server
         .try_send_chunk(ChunkResult {
             batch: batch(sub, 2),
@@ -362,7 +377,9 @@ fn wrong_base_keeps_old_view_and_other_results_until_same_batch_full_repair() {
     );
     app.update();
     assert_eq!(
-        server.try_receive().unwrap(),
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
         ClientControl::Installed {
             fact: NonZeroU64::new(2).unwrap(),
             batch: batch(sub, 2),
@@ -394,7 +411,10 @@ fn later_patch_waits_for_prior_adoption_without_spurious_repair() {
             .is_none()
     );
     app.update();
-    assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+    assert_eq!(
+        server.try_receive(super::fixtures::receive_limits()),
+        Err(ReceiveError::Empty)
+    );
     server
         .try_send_control(delta(sub, 2, 0, 1, &[key(0)]))
         .unwrap();
@@ -410,7 +430,10 @@ fn later_patch_waits_for_prior_adoption_without_spurious_repair() {
             .is_none()
     );
     app.update();
-    assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+    assert_eq!(
+        server.try_receive(super::fixtures::receive_limits()),
+        Err(ReceiveError::Empty)
+    );
     server
         .try_send_chunk(ChunkResult {
             batch: batch(sub, 2),
@@ -427,7 +450,7 @@ fn later_patch_waits_for_prior_adoption_without_spurious_repair() {
     }
     app.update();
     assert!(
-        matches!(server.try_receive().unwrap(), ClientControl::Installed { batch: id, .. } if id == batch(sub, 2))
+        matches!(server.try_receive(super::fixtures::receive_limits()).unwrap(), ClientControl::Installed { batch: id, .. } if id == batch(sub, 2))
     );
     {
         let mut client = app.world_mut().resource_mut::<ClientSession>();
@@ -437,9 +460,12 @@ fn later_patch_waits_for_prior_adoption_without_spurious_repair() {
     }
     app.update();
     assert!(
-        matches!(server.try_receive().unwrap(), ClientControl::Installed { batch: id, .. } if id == batch(sub, 3))
+        matches!(server.try_receive(super::fixtures::receive_limits()).unwrap(), ClientControl::Installed { batch: id, .. } if id == batch(sub, 3))
     );
-    assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+    assert_eq!(
+        server.try_receive(super::fixtures::receive_limits()),
+        Err(ReceiveError::Empty)
+    );
     assert_eq!(
         snapshot(view(&app), key(0)).revision_id(),
         second.revision_id()
@@ -539,7 +565,9 @@ fn reconstructed_patch_survives_candidate_drop_and_actual_base_discard() {
     }
     app.update();
     assert!(matches!(
-        server.try_receive().unwrap(),
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
         ClientControl::Discarded { .. }
     ));
     {
@@ -562,10 +590,15 @@ fn reconstructed_patch_survives_candidate_drop_and_actual_base_discard() {
     }
     app.update();
     assert!(matches!(
-        server.try_receive().unwrap(),
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
         ClientControl::Installed { .. }
     ));
-    assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+    assert_eq!(
+        server.try_receive(super::fixtures::receive_limits()),
+        Err(ReceiveError::Empty)
+    );
 }
 
 // 缺载荷产生的修复与真实丢弃事实分开，背压保留请求且连续事实号不跳号。
@@ -605,12 +638,16 @@ fn repair_survives_backpressure_without_consuming_fact_capacity_or_sequence() {
         app.update();
     }
     assert!(matches!(
-        server.try_receive().unwrap(),
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
         ClientControl::Subscribe { .. }
     ));
     app.update();
     assert_eq!(
-        server.try_receive().unwrap(),
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
         ClientControl::Discarded {
             fact: NonZeroU64::new(2).unwrap(),
             subscription: sub,
@@ -623,7 +660,12 @@ fn repair_survives_backpressure_without_consuming_fact_capacity_or_sequence() {
         key: key(0),
         target: target.revision_id(),
     };
-    assert_eq!(server.try_receive().unwrap(), repair);
+    assert_eq!(
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
+        repair
+    );
     for _ in 0..3 {
         assert!(
             app.world_mut()
@@ -633,7 +675,10 @@ fn repair_survives_backpressure_without_consuming_fact_capacity_or_sequence() {
                 .is_none()
         );
         app.update();
-        assert_eq!(server.try_receive(), Err(ReceiveError::Empty));
+        assert_eq!(
+            server.try_receive(super::fixtures::receive_limits()),
+            Err(ReceiveError::Empty)
+        );
     }
     server
         .try_send_chunk(ChunkResult {
@@ -649,7 +694,9 @@ fn repair_survives_backpressure_without_consuming_fact_capacity_or_sequence() {
     }
     app.update();
     assert_eq!(
-        server.try_receive().unwrap(),
+        server
+            .try_receive(super::fixtures::receive_limits())
+            .unwrap(),
         ClientControl::Installed {
             fact: NonZeroU64::new(3).unwrap(),
             batch: batch(sub, 2),
@@ -759,14 +806,25 @@ fn reconstructed_payload_counts_toward_staged_and_confirmed_budgets() {
     let unresolved = probe.stats().staged_bytes;
     let candidate = probe.prepare(now).unwrap().unwrap();
     let resolved = probe.stats().staged_bytes;
+    let Lookup::Known(rebuilt) = candidate.view().snapshot(key(0)) else {
+        panic!("完整候选包含补丁重建结果");
+    };
+    assert_eq!(rebuilt.content_id(), target.content_id());
+    assert_eq!(rebuilt.revision_id(), target.revision_id());
+    // 重建目录按最终槽位收紧，费用取实际产物，不继承源对象的备用 capacity。
+    let reconstructed_heap = rebuilt.data().data().memory_usage().heap_bytes
+        + rebuilt.brick_changes().memory_usage().heap_bytes;
+    let reconstructed_delta = update
+        .target()
+        .memory_usage()
+        .heap_bytes
+        .checked_add(reconstructed_heap)
+        .unwrap()
+        - update.memory_usage().heap_bytes;
+    let confirmed = rebuilt.payload_bytes() + size_of::<world_state::ChunkRevisionId>();
     drop(candidate);
-    assert_eq!(
-        resolved - unresolved,
-        target.data().data().memory_usage().heap_bytes
-            + target.brick_changes().memory_usage().heap_bytes
-    );
+    assert_eq!(resolved - unresolved, reconstructed_delta);
     assert!(resolved > baseline_staged);
-    let confirmed = target.payload_bytes() + size_of::<world_state::ChunkRevisionId>();
     for (staged_bytes, confirmed_bytes) in [
         (resolved - 1, limits().confirmed_bytes.get()),
         (limits().staged_bytes.get(), confirmed - 1),
@@ -775,6 +833,7 @@ fn reconstructed_payload_counts_toward_staged_and_confirmed_budgets() {
             now,
             ReplicaLimits {
                 staged_bytes: count(staged_bytes),
+                rebuild_bytes: count(1_000_000),
                 confirmed_bytes: count(confirmed_bytes),
                 ..limits()
             },

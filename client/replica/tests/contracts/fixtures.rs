@@ -33,6 +33,13 @@ pub(super) fn count(value: usize) -> NonZeroUsize {
     NonZeroUsize::new(value).unwrap()
 }
 
+pub(super) fn receive_limits() -> net::ReceiveLimits {
+    net::ReceiveLimits {
+        owned_bytes: count(128 * 1024 * 1024),
+        construction_extra_bytes: 0,
+    }
+}
+
 pub(super) fn batch(sub: SubscriptionId, serial: u64) -> BatchId {
     BatchId::new(sub, NonZeroU64::new(serial).unwrap())
 }

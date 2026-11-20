@@ -1,24 +1,22 @@
 use std::{
-    collections::{HashMap, HashSet},
-    num::NonZeroU64,
+    collections::HashSet,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use imbl::{HashMap as PersistentMap, HashSet as PersistentSet};
-use net::{BatchChange, BatchId, BatchManifest, HoldingBoundary, HoldingEntry, SubscriptionId};
+use net::{BatchId, BatchManifest, HoldingBoundary, HoldingEntry};
 use space::{ChunkKey, ChunkRange};
-use voxel::Lookup;
-use world::Residency;
 use world_state::{ChunkBase, ChunkRevisionId, ChunkUpdate, CommitPoint};
-use worldgen::Generator;
 
 use crate::DisconnectReason;
 
-struct Confirmed {
-    batch: BatchId,
-    at: CommitPoint,
-    maintained: PersistentSet<ChunkKey>,
+use super::prepare::BatchReservation;
+
+pub(super) struct Confirmed {
+    pub(super) batch: BatchId,
+    pub(super) at: CommitPoint,
+    pub(super) maintained: PersistentSet<ChunkKey>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,48 +223,120 @@ pub(crate) fn holding_audit_bytes(entries: usize) -> Option<usize> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RepairState {
+pub(super) enum RepairState {
     Unrequested,
     Queued,
     Sent,
 }
 
-struct FrozenTarget {
-    full: ChunkUpdate,
-    // 有基底表示原初发的是 Patch，Full 初发不接受 MissingBase。
-    base: Option<ChunkBase>,
-    repair: RepairState,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InitialSource {
+    Full,
+    Patch(ChunkBase),
+    Cache,
 }
 
-struct Pending {
-    manifest: BatchManifest,
-    maintained: PersistentSet<ChunkKey>,
-    targets: HashMap<ChunkKey, FrozenTarget>,
-    // 只在冻结目标集合构造时累加，传输接纳不能释放修复所需的完整目标。
-    payload_bytes: usize,
-    started: Instant,
+pub(super) enum FrozenTarget {
+    InitialFull(Box<world_state::ChunkTarget>),
+    Repairable(Box<FrozenRepair>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RepairSource {
+    Patch(ChunkBase),
+    Cache,
+}
+
+pub(super) struct FrozenRepair {
+    pub(super) full: ChunkUpdate,
+    pub(super) initial: RepairSource,
+    pub(super) repair: RepairState,
+}
+
+impl FrozenTarget {
+    pub(super) fn target(&self) -> &world_state::ChunkTarget {
+        match self {
+            Self::InitialFull(target) => target,
+            Self::Repairable(repair) => repair.full.target(),
+        }
+    }
+
+    pub(super) fn initial(&self) -> InitialSource {
+        match self {
+            Self::InitialFull(_) => InitialSource::Full,
+            Self::Repairable(repair) => match repair.initial {
+                RepairSource::Patch(base) => InitialSource::Patch(base),
+                RepairSource::Cache => InitialSource::Cache,
+            },
+        }
+    }
+
+    pub(super) fn memory_usage(&self) -> voxel::MemoryUsage {
+        match self {
+            Self::InitialFull(target) => target.memory_usage(),
+            Self::Repairable(repair) => repair.full.memory_usage(),
+        }
+    }
+
+    fn queued(&self) -> bool {
+        matches!(self, Self::Repairable(repair) if repair.repair == RepairState::Queued)
+    }
+
+    #[cfg(test)]
+    fn repair_state(&self) -> RepairState {
+        match self {
+            Self::InitialFull(_) => RepairState::Unrequested,
+            Self::Repairable(repair) => repair.repair,
+        }
+    }
+}
+
+pub(super) struct Pending {
+    pub(super) manifest: BatchManifest,
+    pub(super) maintained: Box<[ChunkKey]>,
+    pub(super) targets: Box<[FrozenTarget]>,
+    // 额度保守保留至 Installed 或退役，发送接纳不借出修复阶段资格。
+    pub(super) reservation: BatchReservation,
+    pub(super) started: Instant,
+}
+
+impl Pending {
+    pub(super) fn timed_out(&self, now: Instant, max_age: Duration) -> bool {
+        now.saturating_duration_since(self.started) >= max_age
+    }
+
+    fn target_index(&self, key: ChunkKey) -> Option<usize> {
+        self.targets
+            .binary_search_by_key(&(key.space().0, key.coords()), |target| {
+                (
+                    target.target().key().space().0,
+                    target.target().key().coords(),
+                )
+            })
+            .ok()
+    }
 }
 
 /// 仅由采用回执推进维护集合和切点，范围更新不追溯改写在途批次。
 pub(crate) struct Reconciliation {
-    confirmed: Option<Confirmed>,
-    pending: Option<Pending>,
+    pub(super) confirmed: Option<Confirmed>,
+    pub(super) pending: Option<Pending>,
     // 以下键集均由成员事件维护。desired、dirty、missing、blocked 均不超过当前 load；
     // exits 不超过下一次确认将安装的 maintained。移动时立即清理退出的本地检查工作。
-    desired: PersistentSet<ChunkKey>,
-    dirty: HashSet<ChunkKey>,
-    missing: HashSet<ChunkKey>,
-    blocked: HashSet<ChunkKey>,
-    exits: HashSet<ChunkKey>,
-    // 连续未满足需求的起点独立于批次，空增量和部分采用不能续期。
-    missing_since: Option<Instant>,
+    pub(super) desired: PersistentSet<ChunkKey>,
+    pub(super) dirty: HashSet<ChunkKey>,
+    pub(super) missing: HashSet<ChunkKey>,
+    pub(super) blocked: HashSet<ChunkKey>,
+    pub(super) exits: HashSet<ChunkKey>,
     held: PersistentMap<ChunkKey, Held>,
     // 独占工作阶段的代际身份，用于拒绝冻结后发生变动的候选安装。
-    work_revision: Arc<()>,
+    pub(super) work_revision: Arc<()>,
     #[cfg(test)]
-    snapshot_checks: usize,
+    pub(super) snapshot_checks: usize,
     #[cfg(test)]
     range_changes: usize,
+    #[cfg(test)]
+    pub(super) full_builds: usize,
 }
 
 impl Reconciliation {
@@ -279,22 +349,21 @@ impl Reconciliation {
             missing: HashSet::new(),
             blocked: HashSet::new(),
             exits: HashSet::new(),
-            missing_since: None,
             held: PersistentMap::new(),
             work_revision: Arc::new(()),
             #[cfg(test)]
             snapshot_checks: 0,
             #[cfg(test)]
             range_changes: 0,
+            #[cfg(test)]
+            full_builds: 0,
         }
     }
 
-    pub(crate) fn change_range(
-        &mut self,
-        previous: Option<&ChunkRange>,
-        next: &ChunkRange,
-        now: Instant,
-    ) {
+    pub(crate) fn change_range(&mut self, previous: Option<&ChunkRange>, next: &ChunkRange) {
+        if previous == Some(next) {
+            return;
+        }
         self.invalidate_holdings();
         if let Some(previous) = previous {
             for key in previous
@@ -340,10 +409,9 @@ impl Reconciliation {
         ] {
             compact_keys(set);
         }
-        self.refresh_deadline(now);
     }
 
-    fn invalidate_holdings(&mut self) {
+    pub(super) fn invalidate_holdings(&mut self) {
         if Arc::strong_count(&self.work_revision) > 1 {
             self.work_revision = Arc::new(());
         }
@@ -356,7 +424,14 @@ impl Reconciliation {
                     .as_ref()
                     .is_some_and(|confirmed| confirmed.maintained.contains(&key))
             },
-            |pending| pending.maintained.contains(&key),
+            |pending| {
+                pending
+                    .maintained
+                    .binary_search_by_key(&(key.space().0, key.coords()), |key| {
+                        (key.space().0, key.coords())
+                    })
+                    .is_ok()
+            },
         )
     }
 
@@ -372,14 +447,6 @@ impl Reconciliation {
         }
     }
 
-    fn refresh_deadline(&mut self, now: Instant) {
-        if self.missing.is_empty() {
-            self.missing_since = None;
-        } else {
-            self.missing_since.get_or_insert(now);
-        }
-    }
-
     pub(crate) fn desired_len(&self) -> usize {
         self.desired.len()
     }
@@ -389,9 +456,9 @@ impl Reconciliation {
     }
 
     pub(crate) fn changes(&mut self, keys: HashSet<ChunkKey>) {
-        self.invalidate_holdings();
         for key in keys {
             if self.desired.contains(&key) {
+                self.invalidate_holdings();
                 self.blocked.remove(&key);
                 self.dirty.insert(key);
             }
@@ -440,13 +507,10 @@ impl Reconciliation {
         ]
     }
 
-    pub(crate) fn timed_out(&self, now: Instant, max_wait: Duration) -> bool {
-        self.missing_since
-            .is_some_and(|started| now.saturating_duration_since(started) >= max_wait)
-            || self
-                .pending
-                .as_ref()
-                .is_some_and(|pending| now.saturating_duration_since(pending.started) >= max_wait)
+    pub(crate) fn batch_timed_out(&self, now: Instant, max_age: Duration) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.timed_out(now, max_age))
     }
 
     pub(crate) fn acknowledge(
@@ -455,17 +519,15 @@ impl Reconciliation {
         sending: bool,
         discarded: &[ChunkKey],
         held_limit: usize,
-        now: Instant,
+        max_age: Duration,
+        clock: &mut impl FnMut() -> Instant,
     ) -> Result<(), DisconnectReason> {
         let Some(pending) = &self.pending else {
             return Err(DisconnectReason::InvalidRequest);
         };
         if pending.manifest.id() != batch
             || sending
-            || pending
-                .targets
-                .values()
-                .any(|target| target.repair == RepairState::Queued)
+            || pending.targets.iter().any(FrozenTarget::queued)
         {
             return Err(DisconnectReason::InvalidRequest);
         }
@@ -499,17 +561,20 @@ impl Reconciliation {
         {
             return Err(DisconnectReason::Capacity);
         }
+        if pending.timed_out(clock(), max_age) {
+            return Err(DisconnectReason::TimedOut);
+        }
         self.invalidate_holdings();
         let pending = self
             .pending
             .take()
             .ok_or(DisconnectReason::InvalidRequest)?;
         let observed = pending.manifest.change().target();
-        for (key, target) in pending.targets {
+        for target in pending.targets {
             self.held.insert(
-                key,
+                target.target().key(),
                 Held {
-                    revision: target.full.revision(),
+                    revision: target.target().revision(),
                     cached_observed: observed,
                     qualification: HeldQualification::Acknowledged,
                 },
@@ -525,7 +590,7 @@ impl Reconciliation {
         self.confirmed = Some(Confirmed {
             batch,
             at: observed,
-            maintained: pending.maintained,
+            maintained: pending.maintained.iter().copied().collect(),
         });
         for &key in pending.manifest.required() {
             self.refresh_missing(key);
@@ -537,8 +602,27 @@ impl Reconciliation {
         for &key in pending.manifest.unmaintained() {
             self.refresh_missing(key);
         }
-        self.discard(discarded, now);
+        self.discard(discarded);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn acknowledge_at(
+        &mut self,
+        batch: BatchId,
+        sending: bool,
+        discarded: &[ChunkKey],
+        held_limit: usize,
+        now: Instant,
+    ) -> Result<(), DisconnectReason> {
+        self.acknowledge(
+            batch,
+            sending,
+            discarded,
+            held_limit,
+            Duration::from_secs(5),
+            &mut || now,
+        )
     }
 
     pub(crate) fn held_len(&self) -> usize {
@@ -651,7 +735,6 @@ impl Reconciliation {
     pub(crate) fn install_holdings(
         &mut self,
         replacement: HoldingReplacement,
-        now: Instant,
     ) -> Result<HoldingRetirement, DisconnectReason> {
         self.validate_holdings(&replacement)?;
         if !replacement.ready {
@@ -661,7 +744,6 @@ impl Reconciliation {
         let held = std::mem::replace(&mut self.held, replacement.held);
         let dirty = std::mem::replace(&mut self.dirty, replacement.dirty);
         let missing = std::mem::replace(&mut self.missing, replacement.missing);
-        self.refresh_deadline(now);
         Ok(HoldingRetirement {
             held: held.into_iter(),
             original: replacement.original.into_iter(),
@@ -678,7 +760,6 @@ impl Reconciliation {
         boundary: HoldingBoundary,
         entries: &[HoldingEntry],
         held_limit: usize,
-        now: Instant,
     ) -> Result<(), DisconnectReason> {
         let mut replacement = self.begin_holdings(boundary, held_limit)?;
         if entries.len() > held_limit {
@@ -688,12 +769,12 @@ impl Reconciliation {
             replacement.push(entry)?;
         }
         self.advance_holdings(&mut replacement, usize::MAX)?;
-        let mut retirement = self.install_holdings(replacement, now)?;
+        let mut retirement = self.install_holdings(replacement)?;
         retirement.advance(usize::MAX);
         Ok(())
     }
 
-    pub(crate) fn discard(&mut self, keys: &[ChunkKey], now: Instant) {
+    pub(crate) fn discard(&mut self, keys: &[ChunkKey]) {
         self.invalidate_holdings();
         for &key in keys {
             self.held.remove(&key);
@@ -703,10 +784,9 @@ impl Reconciliation {
             self.refresh_missing(key);
         }
         compact_keys(&mut self.missing);
-        self.refresh_deadline(now);
     }
 
-    fn effective_base(&self, key: ChunkKey) -> Option<ChunkBase> {
+    pub(super) fn effective_base(&self, key: ChunkKey) -> Option<ChunkBase> {
         // 首次 Snapshot 是新的生命周期边界，不能借用其他生命周期的持有账。
         let confirmed = self.confirmed.as_ref()?;
         let held = self
@@ -723,202 +803,93 @@ impl Reconciliation {
     pub(crate) fn payload_bytes(&self) -> usize {
         self.pending
             .as_ref()
-            .map_or(0, |pending| pending.payload_bytes)
+            .map_or(0, |pending| pending.reservation.total)
     }
 
-    pub(crate) fn repair_target(
-        &self,
+    pub(crate) fn request_repair(
+        &mut self,
         batch: BatchId,
         key: ChunkKey,
         revision: ChunkRevisionId,
-    ) -> Result<Option<&ChunkUpdate>, DisconnectReason> {
+        max_age: Duration,
+        clock: &mut impl FnMut() -> Instant,
+    ) -> Result<(), DisconnectReason> {
         let pending = self
             .pending
-            .as_ref()
+            .as_mut()
             .filter(|pending| pending.manifest.id() == batch)
             .ok_or(DisconnectReason::InvalidRequest)?;
-        let target = pending
-            .targets
-            .get(&key)
-            .filter(|target| target.base.is_some() && target.full.revision() == revision)
+        let index = pending
+            .target_index(key)
             .ok_or(DisconnectReason::InvalidRequest)?;
-        Ok((target.repair == RepairState::Unrequested).then_some(&target.full))
+        let target = &pending.targets[index];
+        if target.initial() == InitialSource::Full || target.target().revision() != revision {
+            return Err(DisconnectReason::InvalidRequest);
+        }
+        if pending.timed_out(clock(), max_age) {
+            return Err(DisconnectReason::TimedOut);
+        }
+        let FrozenTarget::Repairable(repair) = &mut pending.targets[index] else {
+            return Err(DisconnectReason::DeliveryInvariant(
+                "修复资格与冻结 owner 不一致",
+            ));
+        };
+        if repair.repair == RepairState::Unrequested {
+            repair.repair = RepairState::Queued;
+        }
+        Ok(())
     }
 
-    pub(crate) fn queue_repair(&mut self, key: ChunkKey) -> Result<(), DisconnectReason> {
-        let target = self
+    // 调用方保证初发 owner 及其全部容量已释放，才可取得唯一的物化修复。
+    pub(crate) fn next_repair(&self) -> Option<net::ChunkResult> {
+        let pending = self.pending.as_ref()?;
+        let repair = pending.targets.iter().find_map(|target| match target {
+            FrozenTarget::Repairable(repair) if repair.repair == RepairState::Queued => {
+                Some(repair)
+            }
+            _ => None,
+        })?;
+        Some(net::ChunkResult {
+            batch: pending.manifest.id(),
+            update: repair.full.clone(),
+        })
+    }
+
+    pub(crate) fn check_repair_bytes(&self, bytes: usize) -> Result<(), DisconnectReason> {
+        if self
             .pending
-            .as_mut()
-            .and_then(|pending| pending.targets.get_mut(&key))
-            .filter(|target| target.base.is_some() && target.repair == RepairState::Unrequested)
-            .ok_or(DisconnectReason::InvalidRequest)?;
-        target.repair = RepairState::Queued;
+            .as_ref()
+            .is_none_or(|pending| bytes > pending.reservation.repair)
+        {
+            return Err(DisconnectReason::DeliveryInvariant(
+                "物化修复超出预留阶段费用",
+            ));
+        }
         Ok(())
     }
 
     pub(crate) fn repair_sent(&mut self, key: ChunkKey) -> Result<(), DisconnectReason> {
-        let target = self
+        let pending = self
             .pending
             .as_mut()
-            .and_then(|pending| pending.targets.get_mut(&key))
-            .filter(|target| target.repair == RepairState::Queued)
-            .ok_or(DisconnectReason::InvalidRequest)?;
-        target.repair = RepairState::Sent;
-        Ok(())
-    }
-
-    pub(crate) fn prepare<G: Generator + 'static>(
-        &mut self,
-        id: SubscriptionId,
-        residency: &Residency<G>,
-        now: Instant,
-    ) -> Result<Option<(BatchManifest, Vec<ChunkUpdate>)>, DisconnectReason> {
-        if self.pending.is_some() || !self.blocked.is_empty() {
-            return Ok(None);
-        }
-        self.invalidate_holdings();
-        let target = residency.published_at();
-        let mut maintained = self
-            .confirmed
-            .as_ref()
-            .map_or_else(PersistentSet::new, |confirmed| confirmed.maintained.clone());
-        for key in &self.exits {
-            maintained.remove(key);
-        }
-        let mut membership_changed = !self.exits.is_empty();
-        let mut updates = Vec::new();
-        let mut targets = HashMap::new();
-        let mut payload_bytes = 0_usize;
-        let mut awaiting = Vec::new();
-        for &key in &self.dirty {
-            let maintained_before = self
-                .confirmed
-                .as_ref()
-                .is_some_and(|confirmed| confirmed.maintained.contains(&key));
-            let base = self.effective_base(key);
-            #[cfg(test)]
-            {
-                self.snapshot_checks += 1;
-            }
-            let Lookup::Known(snapshot) = residency.snapshot(key) else {
-                if maintained_before {
-                    self.blocked.insert(key);
-                } else {
-                    awaiting.push(key);
-                }
-                continue;
-            };
-            if !maintained_before {
-                maintained.insert(key);
-                membership_changed = true;
-            }
-            if maintained_before
-                && base.is_some_and(|base| {
-                    snapshot.brick_changes().since(base.observed.seq()) == [0; 3]
-                })
-            {
-                continue;
-            }
-            let full = ChunkUpdate::full(snapshot);
-            let update = match base {
-                Some(base) => full
-                    .as_patch(base)
-                    .map_err(|_| DisconnectReason::InvalidRequest)?,
-                None => full.clone(),
-            };
-            payload_bytes = payload_bytes
-                .checked_add(full.memory_usage().total_bytes())
-                .ok_or(DisconnectReason::Capacity)?;
-            targets.insert(
-                key,
-                FrozenTarget {
-                    full,
-                    base,
-                    repair: RepairState::Unrequested,
-                },
-            );
-            updates.push(update);
-        }
-        // 首次进入的未知项由后续 Installed 通知重新唤醒；已有维护责任的缺口阻塞切点。
-        for key in awaiting {
-            self.dirty.remove(&key);
-        }
-        compact_keys(&mut self.dirty);
-        if !self.blocked.is_empty() {
-            return Ok(None);
-        }
-        updates.sort_unstable_by_key(|update| (update.key().space().0, update.key().coords()));
-        let required = updates.iter().map(ChunkUpdate::key).collect();
-        let manifest = self.manifest(id, &maintained, membership_changed, target, required)?;
-        // 到这里已完整检查目标切点；成功冻结或确证无需新批时才消费本地检查工作。
-        self.dirty = HashSet::new();
-        let Some(manifest) = manifest else {
-            return Ok(None);
+            .ok_or(DisconnectReason::DeliveryInvariant(
+                "修复接纳时缺少冻结批次",
+            ))?;
+        let index = pending
+            .target_index(key)
+            .ok_or(DisconnectReason::DeliveryInvariant(
+                "修复接纳时缺少冻结成员",
+            ))?;
+        let FrozenTarget::Repairable(repair) = &mut pending.targets[index] else {
+            return Err(DisconnectReason::DeliveryInvariant("Full 初发不持有修复槽"));
         };
-        self.exits = HashSet::new();
-        self.pending = Some(Pending {
-            manifest: manifest.clone(),
-            maintained,
-            targets,
-            payload_bytes,
-            started: now,
-        });
-        Ok(Some((manifest, updates)))
-    }
-
-    fn manifest(
-        &self,
-        id: SubscriptionId,
-        maintained: &PersistentSet<ChunkKey>,
-        membership_changed: bool,
-        target: CommitPoint,
-        required: Vec<ChunkKey>,
-    ) -> Result<Option<BatchManifest>, DisconnectReason> {
-        let manifest = match &self.confirmed {
-            None => {
-                if maintained.is_empty() && !self.desired.is_empty() {
-                    return Ok(None);
-                }
-                BatchManifest::new(
-                    BatchId::new(id, NonZeroU64::MIN),
-                    BatchChange::Snapshot { at: target },
-                    required,
-                )
-            }
-            Some(previous) => {
-                if !membership_changed && previous.at == target && required.is_empty() {
-                    return Ok(None);
-                }
-                let serial = previous
-                    .batch
-                    .serial()
-                    .get()
-                    .checked_add(1)
-                    .and_then(NonZeroU64::new)
-                    .ok_or(DisconnectReason::InvalidRequest)?;
-                let batch = BatchId::new(id, serial);
-                if membership_changed || previous.at == target {
-                    BatchManifest::range(
-                        batch,
-                        previous.at,
-                        target,
-                        required,
-                        self.exits.iter().copied().collect(),
-                    )
-                } else {
-                    BatchManifest::new(
-                        batch,
-                        BatchChange::Delta {
-                            base: previous.at,
-                            target,
-                        },
-                        required,
-                    )
-                }
-            }
+        if repair.repair != RepairState::Queued {
+            return Err(DisconnectReason::DeliveryInvariant(
+                "修复接纳时意图状态不匹配",
+            ));
         }
-        .map_err(|_| DisconnectReason::InvalidRequest)?;
-        Ok(Some(manifest))
+        repair.repair = RepairState::Sent;
+        Ok(())
     }
 }
 
@@ -933,7 +904,7 @@ fn acknowledged_member(
             .is_some_and(|held| held.qualification == HeldQualification::Acknowledged)
 }
 
-fn compact_keys(keys: &mut HashSet<ChunkKey>) {
+pub(super) fn compact_keys(keys: &mut HashSet<ChunkKey>) {
     if keys.capacity() > keys.len().saturating_mul(4) {
         keys.shrink_to_fit();
     }
@@ -941,19 +912,50 @@ fn compact_keys(keys: &mut HashSet<ChunkKey>) {
 
 #[cfg(test)]
 mod tests {
-    use std::{num::NonZeroUsize, sync::Arc};
+    use std::{
+        num::{NonZeroU64, NonZeroUsize},
+        sync::Arc,
+    };
 
     use content::{CompiledContent, ContentChunk, ContentRuleError, compile};
-    use net::SessionId;
+    use net::{BatchChange, SessionId, SubscriptionId};
     use space::{RegionId, SpaceId, VoxelBox, WorldPos};
+    use voxel::Lookup;
     use voxel::{ChunkData, ChunkIndex, VoxelSample};
+    use world::Residency;
     use world::{InstallOutcome, InterestId, ResidencyLimits};
     use world_state::{
         ChunkSnapshot, ChunkUpdateKind, CommitSeq, GenerationId, RunEpoch, WorldId, WorldRun,
     };
     use worldgen::DensityBounds;
+    use worldgen::Generator;
 
     use super::*;
+
+    impl Reconciliation {
+        fn prepare_parts<G: Generator + 'static>(
+            &mut self,
+            id: SubscriptionId,
+            residency: &Residency<G>,
+            now: Instant,
+            cached: impl FnMut(ChunkKey, world_state::ChunkContentId) -> bool,
+        ) -> Result<Option<(BatchManifest, Vec<ChunkUpdate>)>, DisconnectReason> {
+            let Some(delivery) = self.prepare_at(id, residency, now, usize::MAX.into(), cached)?
+            else {
+                return Ok(None);
+            };
+            let manifest = self.pending.as_ref().unwrap().manifest.clone();
+            let updates = delivery
+                .initial_items()
+                .filter_map(|item| match &item.message {
+                    crate::session::InitialMessage::Payload(result) => Some(result.update.clone()),
+                    crate::session::InitialMessage::Manifest(_) => None,
+                    crate::session::InitialMessage::Cached(_) => panic!("此夹具未报价缓存"),
+                })
+                .collect();
+            Ok(Some((manifest, updates)))
+        }
+    }
 
     fn key(x: i64) -> ChunkKey {
         ChunkKey::new(SpaceId(1), [x, 0, 0]).unwrap()
@@ -973,9 +975,9 @@ mod tests {
         )
     }
 
-    fn demanded(last: i64, now: Instant) -> Reconciliation {
+    fn demanded(last: i64) -> Reconciliation {
         let mut reconciliation = Reconciliation::new();
-        reconciliation.change_range(None, &range(last), now);
+        reconciliation.change_range(None, &range(last));
         reconciliation
     }
 
@@ -984,7 +986,7 @@ mod tests {
             world: WorldId::new(uuid::Uuid::from_u128(1)),
             epoch: RunEpoch::FIRST,
         };
-        let targets: HashMap<_, _> = keys
+        let targets: Vec<_> = keys
             .iter()
             .map(|&key| {
                 let full = ChunkUpdate::full(ChunkSnapshot::baseline(
@@ -997,14 +999,7 @@ mod tests {
                     )
                     .unwrap(),
                 ));
-                (
-                    key,
-                    FrozenTarget {
-                        full,
-                        base: None,
-                        repair: RepairState::Unrequested,
-                    },
-                )
+                FrozenTarget::InitialFull(Box::new(full.target().clone()))
             })
             .collect();
         Pending {
@@ -1020,24 +1015,31 @@ mod tests {
             )
             .unwrap(),
             maintained: keys.iter().copied().collect(),
-            payload_bytes: targets
-                .values()
-                .map(|target| target.full.memory_usage().total_bytes())
-                .sum(),
-            targets,
+            reservation: BatchReservation {
+                frozen: targets
+                    .iter()
+                    .map(|target| target.memory_usage().total_bytes())
+                    .sum(),
+                total: targets
+                    .iter()
+                    .map(|target| target.memory_usage().total_bytes())
+                    .sum(),
+                ..BatchReservation::default()
+            },
+            targets: targets.into_boxed_slice(),
             started,
         }
     }
 
     fn confirmed(last: i64, now: Instant) -> Reconciliation {
-        let mut reconciliation = demanded(last, now);
+        let mut reconciliation = demanded(last);
         let first = pending(1, &range(last).keys().collect::<Vec<_>>(), now);
         let batch = first.manifest.id();
         reconciliation.dirty.clear();
         reconciliation.exits.clear();
         reconciliation.pending = Some(first);
         reconciliation
-            .acknowledge(batch, false, &[], usize::MAX, now)
+            .acknowledge_at(batch, false, &[], usize::MAX, now)
             .unwrap();
         reconciliation
     }
@@ -1121,7 +1123,7 @@ mod tests {
     struct PendingTargetState {
         key: ChunkKey,
         revision: ChunkRevisionId,
-        base: Option<ChunkBase>,
+        initial: InitialSource,
         repair: RepairState,
     }
 
@@ -1130,11 +1132,10 @@ mod tests {
         boundary: Option<HoldingBoundary>,
         held: PersistentMap<ChunkKey, Held>,
         maintained: Option<PersistentSet<ChunkKey>>,
-        pending: Option<(BatchManifest, PersistentSet<ChunkKey>, usize, Instant)>,
+        pending: Option<(BatchManifest, Box<[ChunkKey]>, usize, Instant)>,
         targets: Vec<PendingTargetState>,
         work: [HashSet<ChunkKey>; 5],
         capacities: [usize; 5],
-        missing_since: Option<Instant>,
         snapshot_checks: usize,
         range_changes: usize,
     }
@@ -1144,11 +1145,11 @@ mod tests {
             .pending
             .iter()
             .flat_map(|pending| &pending.targets)
-            .map(|(&key, target)| PendingTargetState {
-                key,
-                revision: target.full.revision(),
-                base: target.base,
-                repair: target.repair,
+            .map(|target| PendingTargetState {
+                key: target.target().key(),
+                revision: target.target().revision(),
+                initial: target.initial(),
+                repair: target.repair_state(),
             })
             .collect();
         targets.sort_unstable_by_key(|target| (target.key.space().0, target.key.coords()));
@@ -1163,7 +1164,7 @@ mod tests {
                 (
                     pending.manifest.clone(),
                     pending.maintained.clone(),
-                    pending.payload_bytes,
+                    pending.reservation.total,
                     pending.started,
                 )
             }),
@@ -1176,7 +1177,6 @@ mod tests {
                 reconciliation.exits.clone(),
             ],
             capacities: reconciliation.key_capacities(),
-            missing_since: reconciliation.missing_since,
             snapshot_checks: reconciliation.snapshot_checks,
             range_changes: reconciliation.range_changes,
         }
@@ -1187,7 +1187,7 @@ mod tests {
     fn empty_delta_acknowledgement_advances_effective_observation_without_rewriting_held() {
         let now = Instant::now();
         let keys = [key(0), key(1)];
-        let mut reconciliation = demanded(1, now);
+        let mut reconciliation = demanded(1);
         let first = pending(1, &keys, now);
         let initial = first.manifest.id();
         let base = first.manifest.change().target();
@@ -1195,7 +1195,7 @@ mod tests {
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(first);
         reconciliation
-            .acknowledge(initial, false, &[], 2, now)
+            .acknowledge_at(initial, false, &[], 2, now)
             .unwrap();
         let held = reconciliation.held.clone();
         let at = CommitPoint::new(base.run(), CommitSeq::new(1));
@@ -1209,7 +1209,7 @@ mod tests {
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(next);
         reconciliation
-            .acknowledge(batch, false, &[], 2, now)
+            .acknowledge_at(batch, false, &[], 2, now)
             .unwrap();
         assert_eq!(reconciliation.held, held);
         for key in keys {
@@ -1225,7 +1225,7 @@ mod tests {
     fn cache_exit_freezes_previous_cut_and_later_empty_delta_preserves_it() {
         let now = Instant::now();
         let keys = [key(0), key(1)];
-        let mut reconciliation = demanded(1, now);
+        let mut reconciliation = demanded(1);
         let first = pending(1, &keys, now);
         let initial = first.manifest.id();
         let base = first.manifest.change().target();
@@ -1233,7 +1233,7 @@ mod tests {
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(first);
         reconciliation
-            .acknowledge(initial, false, &[], 2, now)
+            .acknowledge_at(initial, false, &[], 2, now)
             .unwrap();
         let revision = reconciliation.held[&key(0)].revision;
         let previous = CommitPoint::new(base.run(), CommitSeq::new(1));
@@ -1253,21 +1253,21 @@ mod tests {
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(advance);
         reconciliation
-            .acknowledge(batch, false, &[], 2, now)
+            .acknowledge_at(batch, false, &[], 2, now)
             .unwrap();
         assert_eq!(reconciliation.held[&key(0)].cached_observed, base);
-        reconciliation.change_range(Some(&range(1)), &span(1, 1), now);
+        reconciliation.change_range(Some(&range(1)), &span(1, 1));
         let exited = CommitPoint::new(base.run(), CommitSeq::new(2));
         let mut exit = pending(3, &[], now);
         let batch = exit.manifest.id();
         exit.manifest =
             BatchManifest::range(batch, previous, exited, Vec::new(), vec![key(0)]).unwrap();
-        exit.maintained.insert(key(1));
+        exit.maintained = vec![key(1)].into_boxed_slice();
         reconciliation.dirty = HashSet::new();
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(exit);
         reconciliation
-            .acknowledge(batch, false, &[], 2, now)
+            .acknowledge_at(batch, false, &[], 2, now)
             .unwrap();
         let cached = ChunkBase {
             observed: previous,
@@ -1288,12 +1288,12 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
-        advance.maintained.insert(key(1));
+        advance.maintained = vec![key(1)].into_boxed_slice();
         reconciliation.dirty = HashSet::new();
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(advance);
         reconciliation
-            .acknowledge(batch, false, &[], 2, now)
+            .acknowledge_at(batch, false, &[], 2, now)
             .unwrap();
         assert_eq!(reconciliation.held, held);
         assert_eq!(reconciliation.effective_base(key(0)), Some(cached));
@@ -1307,7 +1307,7 @@ mod tests {
     #[test]
     fn required_cache_reentry_uses_frozen_revision_and_new_confirmed_observation() {
         let now = Instant::now();
-        let mut reconciliation = demanded(0, now);
+        let mut reconciliation = demanded(0);
         let first = pending(1, &[key(0)], now);
         let initial = first.manifest.id();
         let base = first.manifest.change().target();
@@ -1315,9 +1315,9 @@ mod tests {
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(first);
         reconciliation
-            .acknowledge(initial, false, &[], 1, now)
+            .acknowledge_at(initial, false, &[], 1, now)
             .unwrap();
-        reconciliation.change_range(Some(&range(0)), &span(1, 1), now);
+        reconciliation.change_range(Some(&range(0)), &span(1, 1));
         let exited = CommitPoint::new(base.run(), CommitSeq::new(1));
         let mut exit = pending(2, &[], now);
         let batch = exit.manifest.id();
@@ -1327,23 +1327,23 @@ mod tests {
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(exit);
         reconciliation
-            .acknowledge(batch, false, &[], 1, now)
+            .acknowledge_at(batch, false, &[], 1, now)
             .unwrap();
         assert_eq!(
             reconciliation.effective_base(key(0)).unwrap().observed,
             base
         );
-        reconciliation.change_range(Some(&span(1, 1)), &range(0), now);
+        reconciliation.change_range(Some(&span(1, 1)), &range(0));
         let at = CommitPoint::new(base.run(), CommitSeq::new(2));
         let mut enter = pending(3, &[key(0)], now);
         let batch = enter.manifest.id();
-        let revision = enter.targets[&key(0)].full.revision();
+        let revision = enter.targets[0].target().revision();
         enter.manifest = BatchManifest::range(batch, exited, at, vec![key(0)], Vec::new()).unwrap();
         reconciliation.dirty = HashSet::new();
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(enter);
         reconciliation
-            .acknowledge(batch, false, &[], 1, now)
+            .acknowledge_at(batch, false, &[], 1, now)
             .unwrap();
         assert_eq!(
             reconciliation.effective_base(key(0)),
@@ -1359,7 +1359,7 @@ mod tests {
     fn empty_delta_and_cache_exit_acknowledgements_do_not_resurrect_discarded_held() {
         let now = Instant::now();
         let keys = [key(0), key(1)];
-        let mut reconciliation = demanded(1, now);
+        let mut reconciliation = demanded(1);
         let first = pending(1, &keys, now);
         let initial = first.manifest.id();
         let base = first.manifest.change().target();
@@ -1367,7 +1367,7 @@ mod tests {
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(first);
         reconciliation
-            .acknowledge(initial, false, &[], 2, now)
+            .acknowledge_at(initial, false, &[], 2, now)
             .unwrap();
         let at = CommitPoint::new(base.run(), CommitSeq::new(1));
         let mut advance = pending(2, &[], now);
@@ -1378,81 +1378,82 @@ mod tests {
         reconciliation.dirty = HashSet::new();
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(advance);
-        reconciliation.discard(&[key(0)], now);
+        reconciliation.discard(&[key(0)]);
         reconciliation
-            .acknowledge(batch, false, &[], 2, now)
+            .acknowledge_at(batch, false, &[], 2, now)
             .unwrap();
         assert!(!reconciliation.held.contains_key(&key(0)));
         assert!(reconciliation.effective_base(key(0)).is_none());
-        reconciliation.change_range(Some(&range(1)), &span(1, 1), now);
+        reconciliation.change_range(Some(&range(1)), &span(1, 1));
         let mut exit = pending(3, &[], now);
         let batch = exit.manifest.id();
         exit.manifest = BatchManifest::range(batch, at, at, Vec::new(), vec![key(0)]).unwrap();
-        exit.maintained.insert(key(1));
+        exit.maintained = vec![key(1)].into_boxed_slice();
         reconciliation.dirty = HashSet::new();
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(exit);
         reconciliation
-            .acknowledge(batch, false, &[], 2, now)
+            .acknowledge_at(batch, false, &[], 2, now)
             .unwrap();
         assert!(!reconciliation.held.contains_key(&key(0)));
         assert!(reconciliation.effective_base(key(0)).is_none());
         assert_eq!(reconciliation.held.len(), 1);
     }
 
-    // 初始部分采用保留原需求期限，旧在途回执也不能把最新缺失需求视为完成。
+    // 部分采用保留最新缺失工作，持续差额不建立覆盖整个加载过程的期限。
     #[test]
-    fn partial_adoption_preserves_missing_deadline_across_inflight_demand_updates() {
+    fn partial_adoption_keeps_missing_work_without_a_loading_deadline() {
         let now = Instant::now();
         let wait = Duration::from_secs(5);
-        let mut reconciliation = demanded(0, now);
+        let mut reconciliation = demanded(0);
         let first = pending(1, &[key(0)], now);
         let batch = first.manifest.id();
         reconciliation.dirty = HashSet::new();
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(first);
-        reconciliation.change_range(Some(&range(0)), &range(1), now + wait / 2);
+        reconciliation.change_range(Some(&range(0)), &range(1));
         reconciliation
-            .acknowledge(batch, false, &[], 16, now + wait / 2)
+            .acknowledge_at(batch, false, &[], 16, now + wait / 2)
             .unwrap();
-        assert!(reconciliation.timed_out(now + wait, wait));
+        assert!(!reconciliation.batch_timed_out(now + wait * 10, wait));
     }
 
-    // 需求全部确认后停止就绪计时，后续移动从新缺失开始而不继承旧期限。
+    // 已满足需求后的新移动保留缺失与检查工作，只有冻结批次持有绝对期限。
     #[test]
-    fn satisfied_demand_ends_wait_and_later_movement_starts_a_fresh_deadline() {
+    fn movement_after_satisfied_demand_keeps_work_without_a_loading_deadline() {
         let now = Instant::now();
         let wait = Duration::from_secs(5);
-        let mut reconciliation = demanded(0, now);
+        let mut reconciliation = demanded(0);
         let first = pending(1, &[key(0)], now);
         let batch = first.manifest.id();
         reconciliation.dirty = HashSet::new();
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(first);
         reconciliation
-            .acknowledge(batch, false, &[], 16, now)
+            .acknowledge_at(batch, false, &[], 16, now)
             .unwrap();
         let later = now + wait * 10;
-        assert!(!reconciliation.timed_out(later, wait));
-        reconciliation.change_range(Some(&range(0)), &range(1), later);
-        assert!(!reconciliation.timed_out(later + wait / 2, wait));
-        assert!(reconciliation.timed_out(later + wait, wait));
+        assert!(!reconciliation.batch_timed_out(later, wait));
+        reconciliation.change_range(Some(&range(0)), &range(1));
+        assert!(reconciliation.missing.contains(&key(1)));
+        assert!(reconciliation.dirty.contains(&key(1)));
+        assert!(!reconciliation.batch_timed_out(later + wait * 10, wait));
     }
 
     // 缓存累积超过持有账容量时，拒绝整次回执且不截断旧事实或吞掉待确认批。
     #[test]
     fn held_capacity_failure_preserves_confirmed_facts_and_pending_batch() {
         let now = Instant::now();
-        let mut reconciliation = demanded(0, now);
+        let mut reconciliation = demanded(0);
         let first = pending(1, &[key(0)], now);
         let initial = first.manifest.id();
         reconciliation.dirty = HashSet::new();
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(first);
         reconciliation
-            .acknowledge(initial, false, &[], 1, now)
+            .acknowledge_at(initial, false, &[], 1, now)
             .unwrap();
-        reconciliation.change_range(Some(&range(0)), &span(1, 1), now);
+        reconciliation.change_range(Some(&range(0)), &span(1, 1));
         let mut next = pending(2, &[key(1)], now);
         let batch = next.manifest.id();
         let at = next.manifest.change().target();
@@ -1461,7 +1462,7 @@ mod tests {
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(next);
         assert!(matches!(
-            reconciliation.acknowledge(batch, false, &[], 1, now),
+            reconciliation.acknowledge_at(batch, false, &[], 1, now),
             Err(DisconnectReason::Capacity)
         ));
         assert_eq!(reconciliation.held.len(), 1);
@@ -1472,7 +1473,7 @@ mod tests {
             batch
         );
         reconciliation
-            .acknowledge(batch, false, &[key(0)], 1, now)
+            .acknowledge_at(batch, false, &[key(0)], 1, now)
             .unwrap();
         assert_eq!(reconciliation.held.len(), 1);
         assert!(reconciliation.held.contains_key(&key(1)));
@@ -1486,9 +1487,9 @@ mod tests {
         let mut reconciliation = confirmed(0, now);
         let boundary = reconciliation.holding_boundary().unwrap();
         let uploaded = entries(&reconciliation);
-        reconciliation.discard(&[key(0)], now);
+        reconciliation.discard(&[key(0)]);
         reconciliation
-            .replace_holdings(boundary, &uploaded, 1, now)
+            .replace_holdings(boundary, &uploaded, 1)
             .unwrap();
         assert_eq!(
             reconciliation.held[&key(0)].qualification,
@@ -1503,16 +1504,19 @@ mod tests {
         assert_eq!(snapshot.revision_id(), uploaded[0].revision);
         assert_eq!(snapshot.brick_changes().since(boundary.at().seq()), [0; 3]);
         let (manifest, updates) = reconciliation
-            .prepare(boundary.batch().subscription(), &residency, now)
+            .prepare_parts(boundary.batch().subscription(), &residency, now, |_, _| {
+                false
+            })
             .unwrap()
             .unwrap();
         assert_eq!(manifest.required(), &[key(0)]);
         assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].kind(), ChunkUpdateKind::Full);
-        assert_eq!(updates[0].base(), None);
+        let update = &updates[0];
+        assert_eq!(update.kind(), ChunkUpdateKind::Full);
+        assert_eq!(update.base(), None);
         assert!(reconciliation.missing.contains(&key(0)));
         reconciliation
-            .acknowledge(manifest.id(), false, &[], 1, now)
+            .acknowledge_at(manifest.id(), false, &[], 1, now)
             .unwrap();
         assert_eq!(
             reconciliation.held[&key(0)].qualification,
@@ -1540,7 +1544,7 @@ mod tests {
         };
         uploaded.push(cached);
         reconciliation
-            .replace_holdings(boundary, &uploaded, 2, now)
+            .replace_holdings(boundary, &uploaded, 2)
             .unwrap();
         assert_eq!(
             reconciliation.held[&key(1)].cached_observed,
@@ -1548,28 +1552,31 @@ mod tests {
         );
         assert_eq!(entries(&reconciliation), uploaded);
         assert_eq!(reconciliation.effective_base(key(1)), None);
-        reconciliation.change_range(Some(&range(0)), &range(1), now);
+        reconciliation.change_range(Some(&range(0)), &range(1));
         let (manifest, updates) = reconciliation
-            .prepare(boundary.batch().subscription(), &residency, now)
+            .prepare_parts(boundary.batch().subscription(), &residency, now, |_, _| {
+                false
+            })
             .unwrap()
             .unwrap();
         assert_eq!(manifest.required(), &[key(1)]);
         assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].kind(), ChunkUpdateKind::Full);
-        assert_eq!(updates[0].base(), None);
+        let update = &updates[0];
+        assert_eq!(update.kind(), ChunkUpdateKind::Full);
+        assert_eq!(update.base(), None);
     }
 
-    // 空 Delta 只推进 M 的观察事实，保留 ClaimOnly 资格和补全工作及原缺失期限。
+    // 空 Delta 只推进 M 的观察事实，保留 ClaimOnly 资格与补全工作，持续缺失保持无加载总钟。
     #[test]
-    fn empty_delta_does_not_upgrade_claim_only_or_renew_missing_deadline() {
+    fn empty_delta_preserves_claim_only_and_missing_work_without_a_loading_deadline() {
         let now = Instant::now();
         let wait = Duration::from_secs(5);
         let mut reconciliation = confirmed(0, now);
         let boundary = reconciliation.holding_boundary().unwrap();
         let uploaded = entries(&reconciliation);
-        reconciliation.discard(&[key(0)], now);
+        reconciliation.discard(&[key(0)]);
         reconciliation
-            .replace_holdings(boundary, &uploaded, 1, now + wait / 2)
+            .replace_holdings(boundary, &uploaded, 1)
             .unwrap();
         let later = CommitPoint::new(boundary.at().run(), CommitSeq::new(1));
         let mut advance = pending(2, &[], now + wait / 2);
@@ -1583,10 +1590,10 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
-        advance.maintained.insert(key(0));
+        advance.maintained = vec![key(0)].into_boxed_slice();
         reconciliation.pending = Some(advance);
         reconciliation
-            .acknowledge(batch, false, &[], 1, now + wait / 2)
+            .acknowledge_at(batch, false, &[], 1, now + wait / 2)
             .unwrap();
         assert_eq!(
             reconciliation.held[&key(0)].qualification,
@@ -1597,18 +1604,13 @@ mod tests {
         assert_eq!(reconciliation.held[&key(0)].cached_observed, boundary.at());
         assert!(reconciliation.dirty.contains(&key(0)));
         assert!(reconciliation.missing.contains(&key(0)));
-        assert!(reconciliation.timed_out(now + wait, wait));
+        assert!(!reconciliation.batch_timed_out(now + wait * 10, wait));
         let uploaded = entries(&reconciliation);
         reconciliation
-            .replace_holdings(
-                HoldingBoundary::new(batch, later),
-                &uploaded,
-                1,
-                now + wait * 3 / 4,
-            )
+            .replace_holdings(HoldingBoundary::new(batch, later), &uploaded, 1)
             .unwrap();
         assert_eq!(reconciliation.effective_base(key(0)), None);
-        assert!(reconciliation.timed_out(now + wait, wait));
+        assert!(!reconciliation.batch_timed_out(now + wait * 10, wait));
     }
 
     // 精确凭据比较采用有效观察点，活跃项的陈旧缓存槽不会使已确认资格丢失。
@@ -1631,7 +1633,7 @@ mod tests {
         assert_eq!(reconciliation.held[&key(0)].cached_observed, boundary.at());
         let boundary = HoldingBoundary::new(boundary.batch(), at);
         reconciliation
-            .replace_holdings(boundary, &uploaded, 2, now)
+            .replace_holdings(boundary, &uploaded, 2)
             .unwrap();
         for entry in uploaded {
             assert_eq!(
@@ -1666,7 +1668,7 @@ mod tests {
         let boundary = HoldingBoundary::new(boundary.batch(), at);
         for _ in 0..2 {
             reconciliation
-                .replace_holdings(boundary, &uploaded, 3, now)
+                .replace_holdings(boundary, &uploaded, 3)
                 .unwrap();
             for entry in &uploaded {
                 assert_eq!(
@@ -1692,14 +1694,14 @@ mod tests {
         let wait = Duration::from_secs(5);
         let mut reconciliation = confirmed(2, now);
         let boundary = reconciliation.holding_boundary().unwrap();
-        reconciliation.change_range(Some(&range(2)), &range(1), now);
-        reconciliation.discard(&[key(1)], now);
+        reconciliation.change_range(Some(&range(2)), &range(1));
+        reconciliation.discard(&[key(1)]);
         reconciliation.blocked.insert(key(0));
         reconciliation.dirty.insert(key(0));
         let previous = state(&reconciliation);
         let uploaded = entries(&reconciliation);
         reconciliation
-            .replace_holdings(boundary, &uploaded, 3, now + wait / 2)
+            .replace_holdings(boundary, &uploaded, 3)
             .unwrap();
         assert_eq!(reconciliation.holding_boundary(), previous.boundary);
         let maintained = &reconciliation.confirmed.as_ref().unwrap().maintained;
@@ -1716,8 +1718,7 @@ mod tests {
         assert_eq!(reconciliation.missing, previous.work[2]);
         assert_eq!(reconciliation.blocked, previous.work[3]);
         assert_eq!(reconciliation.exits, previous.work[4]);
-        assert_eq!(reconciliation.missing_since, previous.missing_since);
-        assert!(reconciliation.timed_out(now + wait, wait));
+        assert!(!reconciliation.batch_timed_out(now + wait, wait));
     }
 
     // 空 H 替换保留维护责任，遗漏的仍需成员重新进入检查并发送完整载荷。
@@ -1733,9 +1734,7 @@ mod tests {
             .unwrap()
             .maintained
             .clone();
-        reconciliation
-            .replace_holdings(boundary, &[], 0, now)
-            .unwrap();
+        reconciliation.replace_holdings(boundary, &[], 0).unwrap();
         assert!(reconciliation.held.is_empty());
         assert_eq!(reconciliation.holding_boundary(), Some(boundary));
         assert!(
@@ -1749,7 +1748,9 @@ mod tests {
         assert_eq!(reconciliation.missing, HashSet::from([key(0), key(1)]));
         assert_eq!(reconciliation.dirty, reconciliation.missing);
         let (manifest, updates) = reconciliation
-            .prepare(boundary.batch().subscription(), &residency, now)
+            .prepare_parts(boundary.batch().subscription(), &residency, now, |_, _| {
+                false
+            })
             .unwrap()
             .unwrap();
         assert_eq!(manifest.required(), &[key(0), key(1)]);
@@ -1808,7 +1809,7 @@ mod tests {
             replacement.push(entries(&reconciliation)[0]),
             Err(DisconnectReason::InvalidRequest)
         ));
-        let mut retirement = reconciliation.install_holdings(replacement, now).unwrap();
+        let mut retirement = reconciliation.install_holdings(replacement).unwrap();
         assert_eq!(reconciliation.holding_boundary(), Some(boundary));
         assert_eq!(reconciliation.missing, HashSet::from([key(1)]));
         assert_eq!(reconciliation.dirty, reconciliation.missing);
@@ -1839,7 +1840,7 @@ mod tests {
             Err(DisconnectReason::InvalidRequest)
         ));
         assert!(matches!(
-            reconciliation.install_holdings(replacement, now),
+            reconciliation.install_holdings(replacement),
             Err(DisconnectReason::InvalidRequest)
         ));
         assert_eq!(state(&reconciliation), previous);
@@ -1854,7 +1855,7 @@ mod tests {
         let previous = state(&reconciliation);
         let replacement = reconciliation.begin_holdings(boundary, 2).unwrap();
         assert!(matches!(
-            reconciliation.install_holdings(replacement, now),
+            reconciliation.install_holdings(replacement),
             Err(DisconnectReason::InvalidRequest)
         ));
         assert_eq!(state(&reconciliation), previous);
@@ -1891,13 +1892,16 @@ mod tests {
         reconciliation.dirty.insert(key(0));
         reconciliation.refresh_missing(key(0));
         let (manifest, updates) = reconciliation
-            .prepare(boundary.batch().subscription(), &residency, now)
+            .prepare_parts(boundary.batch().subscription(), &residency, now, |_, _| {
+                false
+            })
             .unwrap()
             .unwrap();
         assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].kind(), ChunkUpdateKind::Patch);
+        let update = &updates[0];
+        assert_eq!(update.kind(), ChunkUpdateKind::Patch);
         reconciliation
-            .acknowledge(manifest.id(), false, &[], 1, now)
+            .acknowledge_at(manifest.id(), false, &[], 1, now)
             .unwrap();
         assert_eq!(
             reconciliation.held[&key(0)].qualification,
@@ -1911,14 +1915,14 @@ mod tests {
     #[test]
     fn replacement_requires_an_existing_confirmed_boundary() {
         let now = Instant::now();
-        let mut reconciliation = demanded(0, now);
+        let mut reconciliation = demanded(0);
         let first = pending(1, &[], now);
         let boundary = HoldingBoundary::new(first.manifest.id(), first.manifest.change().target());
         let previous = state(&reconciliation);
         assert!(reconciliation.holding_boundary().is_none());
         assert!(reconciliation.holding_entries().is_none());
         assert!(matches!(
-            reconciliation.replace_holdings(boundary, &[], 1, now),
+            reconciliation.replace_holdings(boundary, &[], 1),
             Err(DisconnectReason::InvalidRequest)
         ));
         assert_eq!(state(&reconciliation), previous);
@@ -1955,7 +1959,7 @@ mod tests {
         ] {
             let previous = state(&reconciliation);
             assert!(matches!(
-                reconciliation.replace_holdings(boundary, &uploaded, 1, now),
+                reconciliation.replace_holdings(boundary, &uploaded, 1),
                 Err(DisconnectReason::InvalidRequest)
             ));
             assert_eq!(state(&reconciliation), previous);
@@ -1963,7 +1967,7 @@ mod tests {
         reconciliation.pending = Some(pending(2, &[key(0)], now));
         let previous = state(&reconciliation);
         assert!(matches!(
-            reconciliation.replace_holdings(boundary, &uploaded, 1, now),
+            reconciliation.replace_holdings(boundary, &uploaded, 1),
             Err(DisconnectReason::InvalidRequest)
         ));
         assert_eq!(state(&reconciliation), previous);
@@ -1999,14 +2003,14 @@ mod tests {
         ] {
             let previous = state(&reconciliation);
             assert!(matches!(
-                reconciliation.replace_holdings(boundary, &entries, 2, now),
+                reconciliation.replace_holdings(boundary, &entries, 2),
                 Err(DisconnectReason::InvalidRequest)
             ));
             assert_eq!(state(&reconciliation), previous);
         }
         let previous = state(&reconciliation);
         assert!(matches!(
-            reconciliation.replace_holdings(boundary, &uploaded, 1, now),
+            reconciliation.replace_holdings(boundary, &uploaded, 1),
             Err(DisconnectReason::Capacity)
         ));
         assert_eq!(state(&reconciliation), previous);
@@ -2040,7 +2044,7 @@ mod tests {
         assert_send_static(&snapshot);
         assert_eq!(snapshot.len(), 128);
         assert!(held.ptr_eq(&reconciliation.held));
-        reconciliation.discard(&[key(0), key(127)], now);
+        reconciliation.discard(&[key(0), key(127)]);
         let confirmed = reconciliation.confirmed.as_mut().unwrap();
         confirmed.at = CommitPoint::new(base.run(), CommitSeq::new(4));
         confirmed.maintained.remove(&key(1));
@@ -2077,13 +2081,13 @@ mod tests {
     fn holding_work_budget_includes_maintenance_and_demand_without_held_entries() {
         let now = Instant::now();
         let mut reconciliation = confirmed(2, now);
-        reconciliation.discard(&[key(0), key(1), key(2)], now);
+        reconciliation.discard(&[key(0), key(1), key(2)]);
         assert_eq!(reconciliation.held_len(), 0);
         assert_eq!(reconciliation.holding_work_len(), 3);
-        reconciliation.change_range(Some(&range(2)), &range(0), now);
+        reconciliation.change_range(Some(&range(2)), &range(0));
         assert_eq!(reconciliation.desired_len(), 1);
         assert_eq!(reconciliation.holding_work_len(), 3);
-        reconciliation.change_range(Some(&range(0)), &range(4), now);
+        reconciliation.change_range(Some(&range(0)), &range(4));
         assert_eq!(reconciliation.holding_work_len(), 5);
         assert_eq!(reconciliation.missing.len(), 5);
     }
@@ -2109,21 +2113,21 @@ mod tests {
     fn satisfied_demand_does_not_cancel_pending_batch_deadline() {
         let now = Instant::now();
         let wait = Duration::from_secs(5);
-        let mut reconciliation = demanded(0, now);
+        let mut reconciliation = demanded(0);
         let first = pending(1, &[key(0)], now);
         let batch = first.manifest.id();
         reconciliation.dirty = HashSet::new();
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(first);
         reconciliation
-            .acknowledge(batch, false, &[], 16, now)
+            .acknowledge_at(batch, false, &[], 16, now)
             .unwrap();
         let later = now + wait * 10;
         reconciliation.dirty = HashSet::new();
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(pending(2, &[key(0)], later));
-        reconciliation.change_range(Some(&range(0)), &range(0), later + wait / 2);
-        assert!(!reconciliation.timed_out(later + wait / 2, wait));
-        assert!(reconciliation.timed_out(later + wait, wait));
+        reconciliation.change_range(Some(&range(0)), &range(0));
+        assert!(!reconciliation.batch_timed_out(later + wait / 2, wait));
+        assert!(reconciliation.batch_timed_out(later + wait, wait));
     }
 }

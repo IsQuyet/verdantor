@@ -1,5 +1,7 @@
 //! 权威发布与跨 tick 传输的一致切点。
 
+use crate::tests::support::RECEIVE_LIMITS;
+
 use std::{
     num::{NonZeroU64, NonZeroUsize},
     sync::Arc,
@@ -49,6 +51,18 @@ pub(super) fn publication_fixture_for_chunks(
     net::LocalClient,
     SessionLimits,
 ) {
+    publication_fixture_for_chunks_with_control_capacity(chunks, 8)
+}
+
+pub(super) fn publication_fixture_for_chunks_with_control_capacity(
+    chunks: i64,
+    control_messages: usize,
+) -> (
+    Residency<worldgen::TerrainGenerator>,
+    Session,
+    net::LocalClient,
+    SessionLimits,
+) {
     let source = PackSource::parse(
         include_str!("../../../../content/verdantor.base/manifest.json"),
         include_str!("../../../../content/verdantor.base/definitions.json"),
@@ -75,9 +89,13 @@ pub(super) fn publication_fixture_for_chunks(
         messages: count(8),
         bytes: count(1_000_000),
     };
+    let control = QueueLimits {
+        messages: count(control_messages),
+        bytes: queue.bytes,
+    };
     let (mut client, server) = local_connection(LocalLimits {
         requests: queue,
-        control: queue,
+        control,
         chunks: queue,
     });
     let mut session = Session::new(ServerConnection::new(
@@ -100,9 +118,11 @@ pub(super) fn publication_fixture_for_chunks(
         connections: count(1),
         subscriptions_per_connection: count(1),
         held_chunks_per_subscription: count(4),
+        receive: RECEIVE_LIMITS,
         pending_payload_bytes: count(1_000_000),
-        max_wait: Duration::from_secs(5),
+        batch_max_age: Duration::from_secs(5),
         audit: crate::HostAuditLimits::for_capacity(count(4), Duration::from_secs(5)).unwrap(),
+        cache: crate::HostCacheLimits::for_capacity(count(4), Duration::from_secs(5)).unwrap(),
     };
     session
         .requests(&mut residency, &mut 0, limits, 2, 1, Instant::now())
@@ -125,15 +145,31 @@ pub(crate) fn acknowledged_fixture(
     net::BatchManifest,
     Vec<world_state::ChunkSnapshot>,
 ) {
-    let (mut residency, mut session, mut client, limits) = publication_fixture_for_chunks(chunks);
+    acknowledged_fixture_with_control_capacity(chunks, 8)
+}
+
+pub(crate) fn acknowledged_fixture_with_control_capacity(
+    chunks: i64,
+    control_messages: usize,
+) -> (
+    Residency<worldgen::TerrainGenerator>,
+    Session,
+    net::LocalClient,
+    SessionLimits,
+    net::BatchManifest,
+    Vec<world_state::ChunkSnapshot>,
+) {
+    let (mut residency, mut session, mut client, limits) =
+        publication_fixture_for_chunks_with_control_capacity(chunks, control_messages);
     let now = Instant::now();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(manifest) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("初始清单")
     };
     let snapshots = (0..chunks)
         .map(|_| {
-            let update = client.try_receive_chunk().unwrap().update;
+            let update = client.try_receive_chunk(RECEIVE_LIMITS).unwrap().update;
             let world_state::UpdateResolution::Ready(snapshot) = update.resolve(None).unwrap()
             else {
                 panic!("初始完整目标")
@@ -191,7 +227,8 @@ fn supply_binds_published_cut_and_keeps_in_flight_snapshot_frozen() {
         .unwrap();
     let now = Instant::now();
     session.supply(&mut residency, limits, 1, now).unwrap();
-    let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(manifest) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("首个发送结果必须是快照清单");
     };
     assert_eq!(manifest.change().target(), first);
@@ -205,7 +242,7 @@ fn supply_binds_published_cut_and_keeps_in_flight_snapshot_frozen() {
         .unwrap()
         .unwrap();
     session.supply(&mut residency, limits, 1, now).unwrap();
-    let update = client.try_receive_chunk().unwrap().update;
+    let update = client.try_receive_chunk(RECEIVE_LIMITS).unwrap().update;
     let world_state::UpdateResolution::Ready(frozen) = update.resolve(None).unwrap() else {
         panic!("初始完整载荷")
     };

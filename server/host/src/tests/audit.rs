@@ -1,5 +1,7 @@
 //! 持有账审计的冻结前缀、分页原子性、供给门控与有界推进。
 
+use crate::tests::support::RECEIVE_LIMITS;
+
 use std::{
     num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     time::{Duration, Instant},
@@ -10,7 +12,9 @@ use net::{
     HoldingDigest, HoldingDigestBuilder, HoldingEntry, ReceiveError, ServerControl,
 };
 
-use super::publication::{acknowledged_fixture, publication_fixture};
+use super::publication::{
+    acknowledged_fixture, acknowledged_fixture_with_control_capacity, publication_fixture,
+};
 
 fn digest(
     snapshot: &world_state::ChunkSnapshot,
@@ -53,8 +57,12 @@ struct MultipageAudit {
 }
 
 fn multipage_audit() -> MultipageAudit {
+    multipage_audit_with_control_capacity(8)
+}
+
+fn multipage_audit_with_control_capacity(control_messages: usize) -> MultipageAudit {
     let (mut residency, mut session, mut client, mut limits, manifest, snapshots) =
-        acknowledged_fixture(2);
+        acknowledged_fixture_with_control_capacity(2, control_messages);
     limits.audit.page_entries = NonZeroU32::MIN;
     let now = Instant::now();
     let original = session.holding_entries(manifest.id().subscription());
@@ -62,7 +70,8 @@ fn multipage_audit() -> MultipageAudit {
     claims[0].revision = world_state::ChunkRevisionId::from_hash(blake3::hash(b"unknown revision"));
     session.audit_due(manifest.id().subscription(), now);
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::AuditBegin { round, boundary } = client.try_receive_control().unwrap()
+    let ServerControl::AuditBegin { round, boundary } =
+        client.try_receive_control(RECEIVE_LIMITS).unwrap()
     else {
         panic!("审计开始");
     };
@@ -105,7 +114,8 @@ fn in_flight_discard_is_settled_before_the_frozen_prefix() {
     let subscription = manifest.id().subscription();
     session.audit_due(subscription, now);
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::AuditBegin { round, boundary } = client.try_receive_control().unwrap()
+    let ServerControl::AuditBegin { round, boundary } =
+        client.try_receive_control(RECEIVE_LIMITS).unwrap()
     else {
         panic!("审计开始");
     };
@@ -130,18 +140,21 @@ fn in_flight_discard_is_settled_before_the_frozen_prefix() {
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     assert_eq!(
-        client.try_receive_control().unwrap(),
+        client.try_receive_control(RECEIVE_LIMITS).unwrap(),
         ServerControl::AuditFinish {
             round,
             outcome: AuditOutcome::Matched
         }
     );
     assert!(matches!(
-        client.try_receive_chunk(),
+        client.try_receive_chunk(RECEIVE_LIMITS),
         Err(ReceiveError::Empty)
     ));
     session.supply(&mut residency, limits, 8, now).unwrap();
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
     client
         .try_send(ClientControl::AuditEnded {
             round,
@@ -152,16 +165,20 @@ fn in_flight_discard_is_settled_before_the_frozen_prefix() {
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 0, now).unwrap();
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
     session.supply(&mut residency, limits, 8, now).unwrap();
     assert_eq!(
-        client.try_receive_control().unwrap(),
+        client.try_receive_control(RECEIVE_LIMITS).unwrap(),
         ServerControl::AuditClosed {
             round,
             outcome: AuditOutcome::Matched
         }
     );
-    let ServerControl::Manifest(refill) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(refill) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("结束后补齐");
     };
     assert_eq!(refill.required(), [snapshots[0].key()]);
@@ -179,11 +196,15 @@ fn pending_batch_drains_before_audit_and_no_successor_steals_the_boundary() {
     );
     session.audit_due(subscription, now);
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(manifest) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(manifest) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("先交付原批");
     };
-    client.try_receive_chunk().unwrap();
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    client.try_receive_chunk(RECEIVE_LIMITS).unwrap();
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
     client
         .try_send(ClientControl::Installed {
             fact: NonZeroU64::MIN,
@@ -196,7 +217,7 @@ fn pending_batch_drains_before_audit_and_no_successor_steals_the_boundary() {
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     assert!(
-        matches!(client.try_receive_control().unwrap(), ServerControl::AuditBegin { boundary, .. } if boundary.batch() == manifest.id())
+        matches!(client.try_receive_control(RECEIVE_LIMITS).unwrap(), ServerControl::AuditBegin { boundary, .. } if boundary.batch() == manifest.id())
     );
 }
 
@@ -209,7 +230,8 @@ fn empty_inventory_atomically_removes_held_entries_and_refills_after_close() {
     let now = Instant::now();
     session.audit_due(manifest.id().subscription(), now);
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::AuditBegin { round, boundary } = client.try_receive_control().unwrap()
+    let ServerControl::AuditBegin { round, boundary } =
+        client.try_receive_control(RECEIVE_LIMITS).unwrap()
     else {
         panic!("审计开始");
     };
@@ -231,7 +253,7 @@ fn empty_inventory_atomically_removes_held_entries_and_refills_after_close() {
         assert!(session.audit_work() <= 1);
         if let Ok(ServerControl::AuditFinish {
             outcome: finished, ..
-        }) = client.try_receive_control()
+        }) = client.try_receive_control(RECEIVE_LIMITS)
         {
             outcome = Some(finished);
             break;
@@ -249,12 +271,15 @@ fn empty_inventory_atomically_removes_held_entries_and_refills_after_close() {
         .unwrap();
     for _ in 0..32 {
         session.supply(&mut residency, limits, 8, now).unwrap();
-        if let Ok(ServerControl::AuditClosed { outcome, .. }) = client.try_receive_control() {
+        if let Ok(ServerControl::AuditClosed { outcome, .. }) =
+            client.try_receive_control(RECEIVE_LIMITS)
+        {
             assert_eq!(outcome, AuditOutcome::Reconciled);
             break;
         }
     }
-    let ServerControl::Manifest(refill) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(refill) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("缺口补齐");
     };
     assert_eq!(refill.change().target(), boundary.at());
@@ -264,7 +289,11 @@ fn empty_inventory_atomically_removes_held_entries_and_refills_after_close() {
     );
     assert_eq!(refill.required(), [snapshots[0].key()]);
     assert_eq!(
-        client.try_receive_chunk().unwrap().update.kind(),
+        client
+            .try_receive_chunk(RECEIVE_LIMITS)
+            .unwrap()
+            .update
+            .kind(),
         world_state::ChunkUpdateKind::Full
     );
 }
@@ -277,7 +306,8 @@ fn invalid_page_order_is_rejected_before_replacing_the_online_ledger() {
     let now = Instant::now();
     session.audit_due(manifest.id().subscription(), now);
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::AuditBegin { round, boundary } = client.try_receive_control().unwrap()
+    let ServerControl::AuditBegin { round, boundary } =
+        client.try_receive_control(RECEIVE_LIMITS).unwrap()
     else {
         panic!("审计开始");
     };
@@ -300,7 +330,8 @@ fn invalid_page_order_is_rejected_before_replacing_the_online_ledger() {
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::AuditRead { offset, credit, .. } = client.try_receive_control().unwrap()
+    let ServerControl::AuditRead { offset, credit, .. } =
+        client.try_receive_control(RECEIVE_LIMITS).unwrap()
     else {
         panic!("拉页");
     };
@@ -326,7 +357,7 @@ fn invalid_page_order_is_rejected_before_replacing_the_online_ledger() {
         original
     );
     assert!(matches!(
-        client.try_receive_chunk(),
+        client.try_receive_chunk(RECEIVE_LIMITS),
         Err(ReceiveError::Empty)
     ));
 }
@@ -346,7 +377,10 @@ fn complete_multipage_inventory_preserves_the_boundary_and_refills_only_unknown_
         boundary,
         now,
     } = &mut audit;
-    assert_eq!(client.try_receive_control().unwrap(), audit_read(*round, 0));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS).unwrap(),
+        audit_read(*round, 0)
+    );
     client
         .try_send(ClientControl::AuditPage {
             round: *round,
@@ -359,7 +393,10 @@ fn complete_multipage_inventory_preserves_the_boundary_and_refills_only_unknown_
         .unwrap();
     session.supply(residency, *limits, 8, *now).unwrap();
     assert_eq!(session.holding_entries(round.subscription()), *original);
-    assert_eq!(client.try_receive_control().unwrap(), audit_read(*round, 1));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS).unwrap(),
+        audit_read(*round, 1)
+    );
     client
         .try_send(ClientControl::AuditPage {
             round: *round,
@@ -373,14 +410,14 @@ fn complete_multipage_inventory_preserves_the_boundary_and_refills_only_unknown_
     session.supply(residency, *limits, 8, *now).unwrap();
     assert_eq!(session.holding_entries(round.subscription()), *claims);
     assert_eq!(
-        client.try_receive_control().unwrap(),
+        client.try_receive_control(RECEIVE_LIMITS).unwrap(),
         ServerControl::AuditFinish {
             round: *round,
             outcome: AuditOutcome::Reconciled,
         }
     );
     assert!(matches!(
-        client.try_receive_chunk(),
+        client.try_receive_chunk(RECEIVE_LIMITS),
         Err(ReceiveError::Empty)
     ));
     client
@@ -394,13 +431,14 @@ fn complete_multipage_inventory_preserves_the_boundary_and_refills_only_unknown_
         .unwrap();
     session.supply(residency, *limits, 8, *now).unwrap();
     assert_eq!(
-        client.try_receive_control().unwrap(),
+        client.try_receive_control(RECEIVE_LIMITS).unwrap(),
         ServerControl::AuditClosed {
             round: *round,
             outcome: AuditOutcome::Reconciled,
         }
     );
-    let ServerControl::Manifest(refill) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(refill) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("未知声明补齐");
     };
     assert_eq!(refill.id().subscription(), boundary.batch().subscription());
@@ -408,25 +446,25 @@ fn complete_multipage_inventory_preserves_the_boundary_and_refills_only_unknown_
         refill.id().serial().get(),
         boundary.batch().serial().get() + 1
     );
-    assert_eq!(
-        refill.change(),
-        net::BatchChange::Range {
-            base: boundary.at(),
-            target: boundary.at()
-        }
+    assert!(
+        matches!(refill.change(), net::BatchChange::Range { base, target }
+        if base == boundary.at() && target == base)
     );
     assert!(refill.unmaintained().is_empty());
     assert_eq!(refill.required(), [claims[0].key]);
-    let update = client.try_receive_chunk().unwrap().update;
+    let update = client.try_receive_chunk(RECEIVE_LIMITS).unwrap().update;
     assert_eq!(
         (update.key(), update.kind()),
         (claims[0].key, world_state::ChunkUpdateKind::Full)
     );
     assert!(matches!(
-        client.try_receive_chunk(),
+        client.try_receive_chunk(RECEIVE_LIMITS),
         Err(ReceiveError::Empty)
     ));
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
 }
 
 // 坏末页保持原账，失败候选交给断线后的有限预算退休，避免失败 tick 同步释放整账。
@@ -445,7 +483,10 @@ fn a_validly_ordered_last_page_with_wrong_digest_keeps_the_entire_original_ledge
         now,
         ..
     } = &mut audit;
-    assert_eq!(client.try_receive_control().unwrap(), audit_read(*round, 0));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS).unwrap(),
+        audit_read(*round, 0)
+    );
     client
         .try_send(ClientControl::AuditPage {
             round: *round,
@@ -461,7 +502,7 @@ fn a_validly_ordered_last_page_with_wrong_digest_keeps_the_entire_original_ledge
         session.supply(residency, *limits, 8, *now).unwrap();
         assert!(session.audit_work() <= 1);
         assert_eq!(session.holding_entries(round.subscription()), *original);
-        if let Ok(control) = client.try_receive_control() {
+        if let Ok(control) = client.try_receive_control(RECEIVE_LIMITS) {
             next_read = Some(control);
             break;
         }
@@ -489,9 +530,12 @@ fn a_validly_ordered_last_page_with_wrong_digest_keeps_the_entire_original_ledge
     ));
     assert_eq!(session.holding_entries(round.subscription()), *original);
     assert!(session.replacement_retirement_pending());
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
     assert!(matches!(
-        client.try_receive_chunk(),
+        client.try_receive_chunk(RECEIVE_LIMITS),
         Err(ReceiveError::Empty)
     ));
     session.disconnect(crate::DisconnectReason::InvalidRequest, residency);
@@ -535,10 +579,10 @@ fn later_facts_from_another_subscription_do_not_move_the_audit_cut() {
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::Manifest(other) = client.try_receive_control().unwrap() else {
+    let ServerControl::Manifest(other) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
         panic!("第二订阅快照");
     };
-    client.try_receive_chunk().unwrap();
+    client.try_receive_chunk(RECEIVE_LIMITS).unwrap();
     client
         .try_send(ClientControl::Installed {
             fact: NonZeroU64::new(2).unwrap(),
@@ -552,7 +596,8 @@ fn later_facts_from_another_subscription_do_not_move_the_audit_cut() {
     session.audit_due(first, now);
     session.audit_due(second, now);
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::AuditBegin { round, boundary } = client.try_receive_control().unwrap()
+    let ServerControl::AuditBegin { round, boundary } =
+        client.try_receive_control(RECEIVE_LIMITS).unwrap()
     else {
         panic!("首订阅审计");
     };
@@ -585,7 +630,7 @@ fn later_facts_from_another_subscription_do_not_move_the_audit_cut() {
     for _ in 0..12 {
         session.supply(&mut residency, limits, 8, now).unwrap();
         assert!(session.audit_work() <= 1);
-        while let Ok(control) = client.try_receive_control() {
+        while let Ok(control) = client.try_receive_control(RECEIVE_LIMITS) {
             match control {
                 ServerControl::AuditFinish {
                     outcome: AuditOutcome::Matched,
@@ -610,7 +655,9 @@ fn stopped_round_keeps_the_old_subscription_gated_until_cancel() {
     let now = Instant::now();
     session.audit_due(manifest.id().subscription(), now);
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::AuditBegin { round, .. } = client.try_receive_control().unwrap() else {
+    let ServerControl::AuditBegin { round, .. } =
+        client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("审计开始");
     };
     client
@@ -624,14 +671,17 @@ fn stopped_round_keeps_the_old_subscription_gated_until_cancel() {
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     assert_eq!(
-        client.try_receive_control().unwrap(),
+        client.try_receive_control(RECEIVE_LIMITS).unwrap(),
         ServerControl::AuditClosed {
             round,
             outcome: AuditOutcome::Aborted(AuditStop::Cancelled)
         }
     );
     session.supply(&mut residency, limits, 8, now).unwrap();
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
     client
         .try_send(ClientControl::Cancel(manifest.id().subscription()))
         .unwrap();
@@ -654,7 +704,9 @@ fn cancellation_crossing_a_queued_begin_closes_without_an_active_subscription() 
     session
         .requests(&mut residency, &mut 1, limits, 4, 8, now)
         .unwrap();
-    let ServerControl::AuditBegin { round, .. } = client.try_receive_control().unwrap() else {
+    let ServerControl::AuditBegin { round, .. } =
+        client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("迟到开始");
     };
     client
@@ -668,14 +720,317 @@ fn cancellation_crossing_a_queued_begin_closes_without_an_active_subscription() 
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     assert_eq!(
-        client.try_receive_control().unwrap(),
+        client.try_receive_control(RECEIVE_LIMITS).unwrap(),
         ServerControl::AuditClosed {
             round,
             outcome: AuditOutcome::Aborted(AuditStop::Cancelled)
         }
     );
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
     assert!(!session.wants(manifest.required()[0]));
+}
+
+// 正常期限到达时先兑现超时并拒绝迟到页推进，再发送有序 Finish。
+#[test]
+fn late_audit_page_is_ignored_before_any_inventory_work() {
+    let mut fixture = multipage_audit();
+    let MultipageAudit {
+        residency,
+        session,
+        client,
+        limits,
+        claims,
+        round,
+        now,
+        ..
+    } = &mut fixture;
+    let expired = *now + limits.audit.max_duration;
+    assert!(matches!(
+        client.try_receive_control(RECEIVE_LIMITS).unwrap(),
+        ServerControl::AuditRead { round: actual, offset: 0, .. } if actual == *round
+    ));
+    client
+        .try_send(ClientControl::AuditPage {
+            round: *round,
+            offset: 0,
+            entries: vec![claims[0]].into_boxed_slice(),
+        })
+        .unwrap();
+    session
+        .requests(residency, &mut 1, *limits, 4, 8, expired)
+        .unwrap();
+    session.supply(residency, *limits, 8, expired).unwrap();
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS).unwrap(),
+        ServerControl::AuditFinish {
+            round: *round,
+            outcome: AuditOutcome::Aborted(AuditStop::TimedOut),
+        }
+    );
+}
+
+// Reconciled 安装后的迟到 Ended 终止连接，已提交持有账和边界保持不变。
+#[test]
+fn late_ended_after_reconciliation_preserves_the_committed_host_ledger() {
+    let mut fixture = multipage_audit();
+    let MultipageAudit {
+        residency,
+        session,
+        client,
+        limits,
+        claims,
+        round,
+        boundary,
+        now,
+        ..
+    } = &mut fixture;
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS).unwrap(),
+        audit_read(*round, 0)
+    );
+    client
+        .try_send(ClientControl::AuditPage {
+            round: *round,
+            offset: 0,
+            entries: vec![claims[0]].into_boxed_slice(),
+        })
+        .unwrap();
+    session
+        .requests(residency, &mut 1, *limits, 4, 8, *now)
+        .unwrap();
+    session.supply(residency, *limits, 8, *now).unwrap();
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS).unwrap(),
+        audit_read(*round, 1)
+    );
+    client
+        .try_send(ClientControl::AuditPage {
+            round: *round,
+            offset: 1,
+            entries: vec![claims[1]].into_boxed_slice(),
+        })
+        .unwrap();
+    session
+        .requests(residency, &mut 1, *limits, 4, 8, *now)
+        .unwrap();
+    session.supply(residency, *limits, 8, *now).unwrap();
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS).unwrap(),
+        ServerControl::AuditFinish {
+            round: *round,
+            outcome: AuditOutcome::Reconciled,
+        }
+    );
+    assert_eq!(session.holding_entries(round.subscription()), *claims);
+    let ended = ClientControl::AuditEnded {
+        round: *round,
+        end: AuditEnd::Finished,
+    };
+    client.try_send(ended).unwrap();
+    let expired = *now + limits.audit.max_duration;
+    assert!(matches!(
+        session.requests(residency, &mut 1, *limits, 4, 8, expired),
+        Err(crate::DisconnectReason::TimedOut)
+    ));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
+    assert!(session.has_audit());
+    assert_eq!(session.holding_entries(round.subscription()), *claims);
+    assert_eq!(
+        session.holding_boundary(round.subscription()),
+        Some(*boundary)
+    );
+}
+
+// 控制队列满时真实阻塞 AuditClosed；到原期限超时后，清空队列也不会迟发 Close。
+#[test]
+fn full_control_queue_keeps_reconciled_close_pending_until_the_original_deadline() {
+    let mut fixture = multipage_audit_with_control_capacity(1);
+    fixture.limits.audit.entries_per_tick_per_connection = NonZeroUsize::new(100).unwrap();
+    let MultipageAudit {
+        residency,
+        session,
+        client,
+        limits,
+        claims,
+        round,
+        boundary,
+        now,
+        ..
+    } = &mut fixture;
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS).unwrap(),
+        audit_read(*round, 0)
+    );
+    client
+        .try_send(ClientControl::AuditPage {
+            round: *round,
+            offset: 0,
+            entries: vec![claims[0]].into_boxed_slice(),
+        })
+        .unwrap();
+    session
+        .requests(residency, &mut 1, *limits, 4, 8, *now)
+        .unwrap();
+    session.supply(residency, *limits, 8, *now).unwrap();
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS).unwrap(),
+        audit_read(*round, 1)
+    );
+    client
+        .try_send(ClientControl::AuditPage {
+            round: *round,
+            offset: 1,
+            entries: vec![claims[1]].into_boxed_slice(),
+        })
+        .unwrap();
+    session
+        .requests(residency, &mut 1, *limits, 4, 8, *now)
+        .unwrap();
+    session.supply(residency, *limits, 8, *now).unwrap();
+    assert_eq!(session.holding_entries(round.subscription()), *claims);
+
+    // 保留 Finish 占据容量为一的服务端控制队列。
+    client
+        .try_send(ClientControl::AuditEnded {
+            round: *round,
+            end: AuditEnd::Finished,
+        })
+        .unwrap();
+    session
+        .requests(residency, &mut 1, *limits, 4, 8, *now)
+        .unwrap();
+    for second in 1..=4 {
+        let retry_at = *now + Duration::from_secs(second);
+        session.supply(residency, *limits, 8, retry_at).unwrap();
+        assert!(session.has_audit());
+        assert_eq!(session.holding_entries(round.subscription()), *claims);
+        assert_eq!(
+            session.holding_boundary(round.subscription()),
+            Some(*boundary)
+        );
+    }
+
+    let expired = *now + limits.audit.max_duration;
+    assert!(matches!(
+        session.supply(residency, *limits, 8, expired),
+        Err(crate::DisconnectReason::TimedOut)
+    ));
+    assert!(session.has_audit());
+    assert_eq!(session.holding_entries(round.subscription()), *claims);
+    assert_eq!(
+        session.holding_boundary(round.subscription()),
+        Some(*boundary)
+    );
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS).unwrap(),
+        ServerControl::AuditFinish {
+            round: *round,
+            outcome: AuditOutcome::Reconciled,
+        }
+    );
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
+    assert!(matches!(
+        session.supply(residency, *limits, 8, expired),
+        Err(crate::DisconnectReason::TimedOut)
+    ));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
+}
+
+// Closing 中重复 Stopped 不重置结束期限，恰到原期限时 owner 仍向宿主报告 TimedOut。
+#[test]
+fn repeated_stopped_ended_does_not_restart_the_closing_deadline() {
+    let mut fixture = multipage_audit();
+    let MultipageAudit {
+        residency,
+        session,
+        client,
+        limits,
+        round,
+        now,
+        ..
+    } = &mut fixture;
+    let first_stop = *now + Duration::from_secs(1);
+    client
+        .try_send(ClientControl::AuditEnded {
+            round: *round,
+            end: AuditEnd::Stopped(AuditStop::Cancelled),
+        })
+        .unwrap();
+    session
+        .requests(residency, &mut 1, *limits, 4, 8, first_stop)
+        .unwrap();
+    let repeated_stop = (first_stop + limits.audit.max_duration)
+        .checked_sub(Duration::from_nanos(1))
+        .unwrap();
+    client
+        .try_send(ClientControl::AuditEnded {
+            round: *round,
+            end: AuditEnd::Stopped(AuditStop::Recovering),
+        })
+        .unwrap();
+    session
+        .requests(residency, &mut 1, *limits, 4, 8, repeated_stop)
+        .unwrap();
+    let expired = first_stop + limits.audit.max_duration;
+    client
+        .try_send(ClientControl::AuditEnded {
+            round: *round,
+            end: AuditEnd::Stopped(AuditStop::Recovering),
+        })
+        .unwrap();
+    assert!(matches!(
+        session.requests(residency, &mut 1, *limits, 4, 8, expired),
+        Err(crate::DisconnectReason::TimedOut)
+    ));
+    assert!(session.has_audit());
+}
+
+// Cancel 与 Resync 恰在正常期限到达时先兑现 TimedOut，再按同一轮 Finish 有序结束。
+#[test]
+fn cancel_and_resync_at_the_round_deadline_preserve_the_timeout_outcome() {
+    for resync in [false, true] {
+        let (mut residency, mut session, mut client, limits, manifest, _) = acknowledged_fixture(1);
+        let now = Instant::now();
+        let subscription = manifest.id().subscription();
+        session.audit_due(subscription, now);
+        session.supply(&mut residency, limits, 8, now).unwrap();
+        let ServerControl::AuditBegin { round, .. } =
+            client.try_receive_control(RECEIVE_LIMITS).unwrap()
+        else {
+            panic!("审计开始");
+        };
+        let expired = now + limits.audit.max_duration;
+        client
+            .try_send(if resync {
+                ClientControl::Resync(subscription)
+            } else {
+                ClientControl::Cancel(subscription)
+            })
+            .unwrap();
+        session
+            .requests(&mut residency, &mut 1, limits, 4, 8, expired)
+            .unwrap();
+        session.supply(&mut residency, limits, 8, expired).unwrap();
+        assert_eq!(
+            client.try_receive_control(RECEIVE_LIMITS).unwrap(),
+            ServerControl::AuditFinish {
+                round,
+                outcome: AuditOutcome::Aborted(AuditStop::TimedOut),
+            }
+        );
+    }
 }
 
 // 正常期限和结束期限各自固定，重复或迟到控制不会续期。
@@ -685,27 +1040,38 @@ fn audit_timeout_enters_ordered_finish_then_disconnects_an_unresponsive_peer() {
     let now = Instant::now();
     session.audit_due(manifest.id().subscription(), now);
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::AuditBegin { round, .. } = client.try_receive_control().unwrap() else {
+    let ServerControl::AuditBegin { round, .. } =
+        client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
         panic!("审计开始");
     };
     let expired = now + limits.audit.max_duration;
     session.supply(&mut residency, limits, 8, expired).unwrap();
     assert_eq!(
-        client.try_receive_control().unwrap(),
+        client.try_receive_control(RECEIVE_LIMITS).unwrap(),
         ServerControl::AuditFinish {
             round,
             outcome: AuditOutcome::Aborted(AuditStop::TimedOut)
         }
     );
+    client
+        .try_send(ClientControl::AuditEnded {
+            round,
+            end: AuditEnd::Stopped(AuditStop::TimedOut),
+        })
+        .unwrap();
     assert!(matches!(
-        session.supply(
+        session.requests(
             &mut residency,
+            &mut 1,
             limits,
+            4,
             8,
-            expired + limits.audit.max_duration
+            expired + limits.audit.max_duration,
         ),
         Err(crate::DisconnectReason::TimedOut)
     ));
+    assert!(session.has_audit());
 }
 
 // 首次确认后的周期期限由宿主实际触发，无关稳定 tick 不为期限续期。
@@ -715,16 +1081,22 @@ fn periodic_audit_begins_at_the_configured_interval() {
     limits.audit.interval = Duration::from_millis(10);
     let now = Instant::now();
     session.supply(&mut residency, limits, 8, now).unwrap();
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
     session
         .supply(&mut residency, limits, 8, now + Duration::from_millis(9))
         .unwrap();
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
     session
         .supply(&mut residency, limits, 8, now + limits.audit.interval)
         .unwrap();
     assert!(
-        matches!(client.try_receive_control().unwrap(), ServerControl::AuditBegin { round, boundary } if round.subscription() == manifest.id().subscription() && boundary.batch() == manifest.id())
+        matches!(client.try_receive_control(RECEIVE_LIMITS).unwrap(), ServerControl::AuditBegin { round, boundary } if round.subscription() == manifest.id().subscription() && boundary.batch() == manifest.id())
     );
 }
 
@@ -737,7 +1109,8 @@ fn completed_audit_retires_snapshot_roots_before_releasing_the_round() {
     let now = Instant::now();
     session.audit_due(manifest.id().subscription(), now);
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::AuditBegin { round, boundary } = client.try_receive_control().unwrap()
+    let ServerControl::AuditBegin { round, boundary } =
+        client.try_receive_control(RECEIVE_LIMITS).unwrap()
     else {
         panic!("审计开始");
     };
@@ -761,7 +1134,9 @@ fn completed_audit_retires_snapshot_roots_before_releasing_the_round() {
     for _ in 0..32 {
         session.supply(&mut residency, limits, 8, now).unwrap();
         assert!(session.audit_work() <= 1);
-        if let Ok(ServerControl::AuditFinish { outcome, .. }) = client.try_receive_control() {
+        if let Ok(ServerControl::AuditFinish { outcome, .. }) =
+            client.try_receive_control(RECEIVE_LIMITS)
+        {
             assert_eq!(outcome, AuditOutcome::Matched);
             finished = true;
             break;
@@ -781,7 +1156,9 @@ fn completed_audit_retires_snapshot_roots_before_releasing_the_round() {
     for _ in 0..32 {
         session.supply(&mut residency, limits, 8, now).unwrap();
         assert!(session.audit_work() <= 1);
-        if let Ok(ServerControl::AuditClosed { outcome, .. }) = client.try_receive_control() {
+        if let Ok(ServerControl::AuditClosed { outcome, .. }) =
+            client.try_receive_control(RECEIVE_LIMITS)
+        {
             assert_eq!(outcome, AuditOutcome::Matched);
             closed = true;
             break;
@@ -810,7 +1187,10 @@ fn cancelling_before_begin_is_sent_silently_retires_the_unannounced_round() {
         .unwrap();
     assert!(!session.has_audit());
     session.supply(&mut residency, limits, 8, now).unwrap();
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
 }
 
 // 容量拒绝固定最终结果，原开轮期限到达后不改写为另一项终止结果。
@@ -820,11 +1200,12 @@ fn capacity_abort_keeps_its_outcome_until_the_ending_deadline() {
         acknowledged_fixture(2);
     limits.held_chunks_per_subscription = NonZeroUsize::MIN;
     limits.audit =
-        crate::HostAuditLimits::for_capacity(NonZeroUsize::MIN, limits.max_wait).unwrap();
+        crate::HostAuditLimits::for_capacity(NonZeroUsize::MIN, limits.batch_max_age).unwrap();
     let now = Instant::now();
     session.audit_due(manifest.id().subscription(), now);
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::AuditBegin { round, boundary } = client.try_receive_control().unwrap()
+    let ServerControl::AuditBegin { round, boundary } =
+        client.try_receive_control(RECEIVE_LIMITS).unwrap()
     else {
         panic!("审计开始");
     };
@@ -845,7 +1226,7 @@ fn capacity_abort_keeps_its_outcome_until_the_ending_deadline() {
         .supply(&mut residency, limits, 8, frozen_at)
         .unwrap();
     assert_eq!(
-        client.try_receive_control().unwrap(),
+        client.try_receive_control(RECEIVE_LIMITS).unwrap(),
         ServerControl::AuditFinish {
             round,
             outcome: AuditOutcome::Aborted(AuditStop::Capacity)
@@ -854,7 +1235,10 @@ fn capacity_abort_keeps_its_outcome_until_the_ending_deadline() {
     session
         .supply(&mut residency, limits, 8, now + limits.audit.max_duration)
         .unwrap();
-    assert_eq!(client.try_receive_control(), Err(ReceiveError::Empty));
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(ReceiveError::Empty)
+    );
     assert!(matches!(
         session.supply(
             &mut residency,
@@ -875,7 +1259,8 @@ fn disconnected_sessions_release_frozen_audit_roots_across_bounded_cleanup_ticks
     let now = Instant::now();
     session.audit_due(manifest.id().subscription(), now);
     session.supply(&mut residency, limits, 8, now).unwrap();
-    let ServerControl::AuditBegin { round, boundary } = client.try_receive_control().unwrap()
+    let ServerControl::AuditBegin { round, boundary } =
+        client.try_receive_control(RECEIVE_LIMITS).unwrap()
     else {
         panic!("审计开始");
     };

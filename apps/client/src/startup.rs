@@ -12,7 +12,7 @@ use uuid::Uuid;
 use content::CompiledContent;
 use content_io::{LoadLimits, load_artifact, load_packs};
 use host::{ServerConfig, ServerConnection, ServerHandle, SessionLimits, TickBudget, spawn_server};
-use net::{LocalLimits, QueueLimits, SessionId, local_connection};
+use net::{LocalLimits, QueueLimits, ReceiveLimits, SessionId, local_connection};
 use render::{DisplayLimits, NaturalDisplay};
 use replica::{ClientLimits, ClientSession, ReplicaLimits};
 use world::ResidencyLimits;
@@ -74,7 +74,7 @@ pub(crate) fn start(options: &Options) -> Result<Integrated, Box<dyn Error>> {
             bytes: NonZeroUsize::try_from(16 * MIB)?,
         },
     });
-    let session = ClientSession::new(run, content, session_id, client_limits, client);
+    let session = ClientSession::new(run, content, session_id, client_limits, client)?;
     let mut display = NaturalDisplay::new(run, Arc::clone(&shared), display_limits);
     display.set_mode(options.mesher)?;
     let host = spawn_server(
@@ -119,12 +119,20 @@ fn server_config(
             connections: NonZeroUsize::MIN,
             subscriptions_per_connection: NonZeroUsize::MIN,
             held_chunks_per_subscription: NonZeroUsize::try_from(input_chunks)?,
+            receive: ReceiveLimits {
+                owned_bytes: NonZeroUsize::try_from(128 * MIB)?,
+                construction_extra_bytes: 0,
+            },
             audit: host::HostAuditLimits::for_capacity(
                 NonZeroUsize::try_from(input_chunks)?,
                 MAX_WAIT,
             )?,
+            cache: host::HostCacheLimits::for_capacity(
+                NonZeroUsize::try_from(input_chunks)?,
+                MAX_WAIT,
+            )?,
             pending_payload_bytes: NonZeroUsize::try_from(128 * MIB)?,
-            max_wait: MAX_WAIT,
+            batch_max_age: MAX_WAIT,
         },
     })
 }
@@ -145,15 +153,24 @@ fn client_limits(
         chunks_per_batch: NonZeroUsize::try_from(input_chunks)?,
         staged_chunks: NonZeroUsize::try_from(2 * input_chunks)?,
         staged_bytes: NonZeroUsize::try_from(128 * MIB)?,
+        rebuild_bytes: NonZeroUsize::try_from(128 * MIB)?,
         confirmed_chunks: NonZeroUsize::try_from(input_chunks)?,
         confirmed_bytes: NonZeroUsize::try_from(128 * MIB)?,
         max_wait: MAX_WAIT,
     };
+    let receive = ReceiveLimits {
+        owned_bytes: NonZeroUsize::try_from(128 * MIB)?,
+        construction_extra_bytes: 0,
+    };
+    receive
+        .checked_max_bytes()
+        .ok_or(crate::error::ClientConfigError::ReceiveLimitOverflow)?;
     Ok(ClientLimits {
         audit: replica::ClientAuditLimits::for_replica(replica)?,
         groups,
         pending_facts,
         pending_fact_bytes,
+        receive,
         receive_control: NonZeroUsize::try_from(16_usize)?,
         receive_chunks: NonZeroUsize::try_from(32_usize)?,
         send_control: NonZeroUsize::try_from(4_usize)?,
@@ -218,8 +235,8 @@ mod tests {
         assert_eq!(display.max_input_bytes.get(), 64 * MIB);
         assert_eq!(display.max_build_bytes.get(), DISPLAY_BUILD_BYTES);
         assert_eq!(DISPLAY_BUILD_BYTES, 128 * MIB);
-        assert_eq!(server.sessions.max_wait, Duration::from_mins(2));
-        assert_eq!(client.replica.max_wait, server.sessions.max_wait);
+        assert_eq!(server.sessions.batch_max_age, Duration::from_mins(2));
+        assert_eq!(client.replica.max_wait, Duration::from_mins(2));
     }
 
     #[test]
