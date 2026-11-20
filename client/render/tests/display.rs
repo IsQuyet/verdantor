@@ -16,10 +16,10 @@ use net::{
 };
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use render::{
-    DisplayBudget, DisplayError, DisplayIssue, DisplayLimits, DisplayTarget, NaturalDisplay,
+    DisplayBudget, DisplayError, DisplayGroupId, DisplayIssue, DisplayLimits, NaturalDisplay,
     NaturalView,
 };
-use replica::{ConfirmedView, Replica, ReplicaLimits};
+use replica::{ConfirmedView, Replica, ReplicaLimits, ViewChangeScope};
 use space::{ChunkKey, SpaceId};
 use voxel::{
     BrickIndex, BrickPosition, ChunkData, ChunkIndex, Lookup, NaturalId, NaturalSample, VoxelSample,
@@ -42,7 +42,7 @@ fn 同一确认输入可切换三种显示且相同模式不触发重建() {
     let input = view(run(), Some(8), 1, 1, true, 0);
     let mut display = NaturalDisplay::new(run(), pool(), limits());
     display
-        .set_targets(key(0), &[target(key(0), &input)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&input))
         .unwrap();
     assert_eq!(display.mode(), NaturalView::default());
     await_mesh(&mut display, key(0));
@@ -120,7 +120,7 @@ fn 任意两种模式切换都保留在途预算并拒收迟到结果() {
         let mut display = NaturalDisplay::new(run(), shared, limits());
         display.set_mode(old_mode).unwrap();
         display
-            .set_targets(key(0), &[target(key(0), &input)])
+            .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&input))
             .unwrap();
         let first = display
             .advance(DisplayBudget {
@@ -189,7 +189,7 @@ fn 切回原模式也不能接纳已经失效的旧票号() {
         let mut display = NaturalDisplay::new(run(), shared, limits());
         display.set_mode(original).unwrap();
         display
-            .set_targets(key(0), &[target(key(0), &input)])
+            .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&input))
             .unwrap();
         assert_eq!(
             display
@@ -250,12 +250,6 @@ fn limits() -> DisplayLimits {
         max_meshes: count(8),
         max_mesh_bytes: count(2_000_000),
         max_build_bytes: count(2_000_000),
-    }
-}
-fn target(key: ChunkKey, view: &Arc<ConfirmedView>) -> DisplayTarget {
-    DisplayTarget {
-        key,
-        view: Arc::clone(view),
     }
 }
 fn view(
@@ -490,7 +484,9 @@ fn input_requirement(view: &Arc<ConfirmedView>, mode: NaturalView) -> usize {
         },
     );
     probe.set_mode(mode).unwrap();
-    probe.set_targets(key(0), &[target(key(0), view)]).unwrap();
+    probe
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(view))
+        .unwrap();
     probe.advance(budget()).unwrap();
     let Some(DisplayIssue::InputBytes {
         required: Some(required),
@@ -504,7 +500,9 @@ fn input_requirement(view: &Arc<ConfirmedView>, mode: NaturalView) -> usize {
 fn mesh_requirement(key: ChunkKey, view: &Arc<ConfirmedView>, mode: NaturalView) -> usize {
     let mut probe = NaturalDisplay::new(run(), pool(), limits());
     probe.set_mode(mode).unwrap();
-    probe.set_targets(key, &[target(key, view)]).unwrap();
+    probe
+        .set_targets(DisplayGroupId(0), key, &[key], Arc::clone(view))
+        .unwrap();
     await_mesh(&mut probe, key);
     record(&probe, key).memory_usage().total_bytes()
 }
@@ -575,7 +573,7 @@ fn 输入整理缩小但自然版本未变时也能解除字节阻塞() {
         },
     );
     display
-        .set_targets(key(0), &[target(key(0), &before)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&before))
         .unwrap();
     display.advance(budget()).unwrap();
     assert!(matches!(
@@ -583,7 +581,11 @@ fn 输入整理缩小但自然版本未变时也能解除字节阻塞() {
         Some(DisplayIssue::InputBytes { .. })
     ));
     display
-        .set_targets(key(0), &[target(key(0), &after)])
+        .apply_view_changes(
+            DisplayGroupId(0),
+            &after,
+            &ViewChangeScope::Keys([key(0)].into()),
+        )
         .unwrap();
     assert_eq!(
         display
@@ -611,7 +613,10 @@ fn 网格变小但槽位仍满时不唤醒网格数量阻塞项() {
         },
     );
     display
-        .set_targets(key(0), &[target(key(0), &large), target(key(1), &large)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&large))
+        .unwrap();
+    display
+        .set_targets(DisplayGroupId(1), key(0), &[key(1)], Arc::clone(&large))
         .unwrap();
     await_mesh(&mut display, key(0));
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -624,7 +629,7 @@ fn 网格变小但槽位仍满时不唤醒网格数量阻塞项() {
     let old = record(&display, key(0)).ticket();
     let old_bytes = record(&display, key(0)).memory_usage().total_bytes();
     display
-        .set_targets(key(0), &[target(key(0), &smaller), target(key(1), &large)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&smaller))
         .unwrap();
     display
         .advance(DisplayBudget {
@@ -673,7 +678,10 @@ fn 释放字节仍不足时不重算已经知道无法安装的网格() {
         },
     );
     display
-        .set_targets(key(0), &[target(key(0), &large), target(root_b, &other)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&large))
+        .unwrap();
+    display
+        .set_targets(DisplayGroupId(1), key(0), &[root_b], Arc::clone(&other))
         .unwrap();
     await_mesh(&mut display, key(0));
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -688,7 +696,7 @@ fn 释放字节仍不足时不重算已经知道无法安装的网格() {
     ));
     let old = record(&display, key(0)).ticket();
     display
-        .set_targets(key(0), &[target(key(0), &smaller), target(root_b, &other)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&smaller))
         .unwrap();
     display
         .advance(DisplayBudget {
@@ -717,7 +725,7 @@ fn 缺全部对角仍可从同一确认输入构建原始格盒而曲面继续�
     let input = view_with_keys(run(), Some(8), 1, 1, keys.clone(), 0);
     let mut display = NaturalDisplay::new(run(), pool(), limits());
     display
-        .set_targets(key(0), &[target(key(0), &input)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&input))
         .unwrap();
     for mode in MODES {
         display.set_mode(mode).unwrap();
@@ -772,7 +780,7 @@ fn 原始格盒缺任一合法面邻居都等待而不把缺块当空气() {
         let mut display = NaturalDisplay::new(run(), pool(), limits());
         display.set_mode(NaturalView::RawCubes).unwrap();
         display
-            .set_targets(key(0), &[target(key(0), &partial)])
+            .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&partial))
             .unwrap();
         assert_eq!(display.advance(budget()).unwrap().submitted, 0);
         assert_eq!(
@@ -790,7 +798,7 @@ fn 原始格盒缺任一合法面邻居都等待而不把缺块当空气() {
         }
         let full = view_with_keys(run(), Some(8), 1, 1, complete.clone(), 0);
         display
-            .set_targets(key(0), &[target(key(0), &full)])
+            .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&full))
             .unwrap();
         await_mesh(&mut display, key(0));
         assert!(
@@ -822,7 +830,7 @@ fn 原始格盒输入只计费实际七块且切换模式解除曲面预算阻�
         },
     );
     display
-        .set_targets(key(0), &[target(key(0), &input)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&input))
         .unwrap();
     display.advance(budget()).unwrap();
     assert_eq!(
@@ -868,7 +876,7 @@ fn 原始格盒结果按真实载荷计费且超限不重算撤销后释放所�
     );
     limited.set_mode(NaturalView::RawCubes).unwrap();
     limited
-        .set_targets(key(0), &[target(key(0), &input)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&input))
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while limited.stats().blocked == 0 {
@@ -901,7 +909,7 @@ fn 原始格盒结果按真实载荷计费且超限不重算撤销后释放所�
     );
     display.set_mode(NaturalView::RawCubes).unwrap();
     display
-        .set_targets(key(0), &[target(key(0), &input)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&input))
         .unwrap();
     await_mesh(&mut display, key(0));
     let held = record(&display, key(0)).clone();
@@ -933,7 +941,7 @@ fn 原始格盒结果按真实载荷计费且超限不重算撤销后释放所�
         (display.stats().meshes, display.stats().mesh_bytes),
         (1, required)
     );
-    display.set_targets(key(0), &[]).unwrap();
+    display.remove_group(DisplayGroupId(0)).unwrap();
     assert_eq!((display.stats().meshes, display.stats().mesh_bytes), (0, 0));
     assert!(
         !held
@@ -967,12 +975,12 @@ fn 单任务超限保留旧显示且聚合容量空闲也不重算直到来源�
     );
     display.set_mode(mode).unwrap();
     display
-        .set_targets(key(0), &[target(key(0), &empty)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&empty))
         .unwrap();
     await_mesh(&mut display, key(0));
     let old = record(&display, key(0)).clone();
     display
-        .set_targets(key(0), &[target(key(0), &large)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&large))
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while display.stats().blocked == 0 {
@@ -989,7 +997,7 @@ fn 单任务超限保留旧显示且聚合容量空闲也不重算直到来源�
     assert_eq!(display.stats().mesh_bytes, old.memory_usage().total_bytes());
     for _ in 0..4 {
         display
-            .set_targets(key(0), &[target(key(0), &large)])
+            .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&large))
             .unwrap();
         let progress = display.advance(budget()).unwrap();
         assert_eq!((progress.submitted, progress.installed), (0, 0));
@@ -999,7 +1007,7 @@ fn 单任务超限保留旧显示且聚合容量空闲也不重算直到来源�
         );
     }
     display
-        .set_targets(key(0), &[target(key(0), &smaller)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&smaller))
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while record(&display, key(0)).ticket() == old.ticket() {
@@ -1043,7 +1051,7 @@ fn 旧任务超限回报不能把已更新且可构建的输入永久阻塞() {
         let mut display = NaturalDisplay::new(run(), shared, configuration);
         display.set_mode(NaturalView::RawCubes).unwrap();
         display
-            .set_targets(key(0), &[target(key(0), &large)])
+            .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&large))
             .unwrap();
         assert_eq!(
             display
@@ -1056,7 +1064,11 @@ fn 旧任务超限回报不能把已更新且可构建的输入永久阻塞() {
             1
         );
         display
-            .set_targets(key(0), &[target(key(0), &smaller)])
+            .apply_view_changes(
+                DisplayGroupId(0),
+                &smaller,
+                &ViewChangeScope::Keys([key(0)].into()),
+            )
             .unwrap();
         release_tx.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1119,7 +1131,7 @@ fn 旧成功结果安装容量不足时仍须派发可安装的新输入() {
     );
     display.set_mode(NaturalView::RawCubes).unwrap();
     display
-        .set_targets(key(0), &[target(key(10), &other)])
+        .set_targets(DisplayGroupId(1), key(0), &[key(10)], Arc::clone(&other))
         .unwrap();
     await_mesh(&mut display, key(10));
     let (entered_tx, entered_rx) = mpsc::sync_channel(1);
@@ -1130,7 +1142,7 @@ fn 旧成功结果安装容量不足时仍须派发可安装的新输入() {
     });
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     display
-        .set_targets(key(0), &[target(key(0), &large), target(key(10), &other)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&large))
         .unwrap();
     assert_eq!(
         display
@@ -1143,7 +1155,7 @@ fn 旧成功结果安装容量不足时仍须派发可安装的新输入() {
         1
     );
     display
-        .set_targets(key(0), &[target(key(0), &smaller), target(key(10), &other)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&smaller))
         .unwrap();
     release_tx.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1177,7 +1189,7 @@ fn 未知输入明确等待视图变化而不是输出空网格或不断重试()
     let partial = view(run(), None, 0, 1, false, 0);
     let mut display = NaturalDisplay::new(run(), pool(), limits());
     display
-        .set_targets(key(0), &[target(key(0), &partial)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&partial))
         .unwrap();
     assert_eq!(display.advance(budget()).unwrap().submitted, 0);
     assert!(matches!(display.displayed(key(0)), Lookup::NotResident));
@@ -1191,7 +1203,7 @@ fn 未知输入明确等待视图变化而不是输出空网格或不断重试()
     }
     let full = view(run(), None, 0, 1, true, 0);
     display
-        .set_targets(key(0), &[target(key(0), &full)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&full))
         .unwrap();
     await_mesh(&mut display, key(0));
     assert!(
@@ -1212,7 +1224,7 @@ fn 确认自然输入可异步产生带原解释上下文的曲面() {
     let full = view(run(), Some(16), 0, 1, true, 0);
     let mut display = NaturalDisplay::new(run(), pool(), limits());
     display
-        .set_targets(key(0), &[target(key(0), &full)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&full))
         .unwrap();
     await_mesh(&mut display, key(0));
     let current = record(&display, key(0));
@@ -1230,7 +1242,7 @@ fn 确认自然输入可异步产生带原解释上下文的曲面() {
     assert_eq!(current.mesh().sources().run_id(), run());
     let ticket = current.ticket();
     display
-        .set_targets(key(1), &[target(key(0), &full)])
+        .set_targets(DisplayGroupId(0), key(1), &[key(0)], Arc::clone(&full))
         .unwrap();
     assert_eq!(display.advance(budget()).unwrap().submitted, 0);
     assert_eq!(record(&display, key(0)).ticket(), ticket);
@@ -1242,7 +1254,7 @@ fn 落后最新列版本但更新于当前显示的结果先采用再补建最�
     let latest = view(run(), Some(20), 1, 1, true, 0);
     let mut display = NaturalDisplay::new(run(), pool(), limits());
     display
-        .set_targets(key(0), &[target(key(0), &old)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&old))
         .unwrap();
     assert_eq!(
         display
@@ -1255,7 +1267,11 @@ fn 落后最新列版本但更新于当前显示的结果先采用再补建最�
         1
     );
     display
-        .set_targets(key(0), &[target(key(0), &latest)])
+        .apply_view_changes(
+            DisplayGroupId(0),
+            &latest,
+            &ViewChangeScope::Keys([key(0)].into()),
+        )
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -1321,12 +1337,12 @@ fn 生成上下文变化会立即撤下旧显示并拒绝旧在途结果() {
     let redefined = view(run(), Some(20), 2, 2, true, 0);
     let mut display = NaturalDisplay::new(run(), pool(), limits());
     display
-        .set_targets(key(0), &[target(key(0), &first)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&first))
         .unwrap();
     await_mesh(&mut display, key(0));
     let held = record(&display, key(0)).clone();
     display
-        .set_targets(key(0), &[target(key(0), &next)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&next))
         .unwrap();
     assert_eq!(
         display
@@ -1339,7 +1355,7 @@ fn 生成上下文变化会立即撤下旧显示并拒绝旧在途结果() {
         1
     );
     display
-        .set_targets(key(0), &[target(key(0), &redefined)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&redefined))
         .unwrap();
     assert!(matches!(display.displayed(key(0)), Lookup::NotResident));
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1385,7 +1401,7 @@ fn 取消不提前释放物理容量且重订阅同区不接纳旧票号() {
     let full = view(run(), Some(16), 0, 1, true, 0);
     let mut display = NaturalDisplay::new(run(), shared, limits());
     display
-        .set_targets(key(0), &[target(key(0), &full)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&full))
         .unwrap();
     display
         .advance(DisplayBudget {
@@ -1393,9 +1409,9 @@ fn 取消不提前释放物理容量且重订阅同区不接纳旧票号() {
             requests: 1,
         })
         .unwrap();
-    display.set_targets(key(0), &[]).unwrap();
+    display.remove_group(DisplayGroupId(0)).unwrap();
     display
-        .set_targets(key(0), &[target(key(0), &full)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&full))
         .unwrap();
     assert_eq!(display.stats().in_flight, 1);
     assert_eq!(
@@ -1437,7 +1453,12 @@ fn 结果容量不足保留旧显示且目标卸载后恢复阻塞任务() {
     };
     let mut display = NaturalDisplay::new(run(), pool(), config);
     display
-        .set_targets(key(0), &[target(key(0), &full), target(key(1), &full)])
+        .set_targets(
+            DisplayGroupId(0),
+            key(0),
+            &[key(0), key(1)],
+            Arc::clone(&full),
+        )
         .unwrap();
     await_mesh(&mut display, key(0));
     let held = record(&display, key(0)).clone();
@@ -1450,7 +1471,7 @@ fn 结果容量不足保留旧显示且目标卸载后恢复阻塞任务() {
     assert_eq!(display.issue(key(1)), Some(DisplayIssue::MeshCount));
     assert_eq!(display.stats().meshes, 1);
     display
-        .set_targets(key(1), &[target(key(1), &full)])
+        .set_targets(DisplayGroupId(0), key(1), &[key(1)], Arc::clone(&full))
         .unwrap();
     await_mesh(&mut display, key(1));
     assert!(
@@ -1486,7 +1507,7 @@ fn 输入与输出字节超限都有明确原因且不会无限重建() {
         },
     );
     input_limited
-        .set_targets(key(0), &[target(key(0), &full)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&full))
         .unwrap();
     input_limited.advance(budget()).unwrap();
     assert!(
@@ -1503,7 +1524,7 @@ fn 输入与输出字节超限都有明确原因且不会无限重建() {
         },
     );
     output_limited
-        .set_targets(key(0), &[target(key(0), &full)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&full))
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while output_limited.stats().blocked == 0 {
@@ -1533,23 +1554,28 @@ fn 无效目标预检失败不改变已有需求或显示() {
     let foreign = view(foreign_run, None, 0, 1, true, 0);
     let mut display = NaturalDisplay::new(run(), pool(), limits());
     display
-        .set_targets(key(0), &[target(key(0), &full)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&full))
         .unwrap();
     await_mesh(&mut display, key(0));
     let before = display.stats();
     assert!(matches!(
-        display.set_targets(key(1), &[target(key(1), &foreign)]),
+        display.set_targets(DisplayGroupId(0), key(1), &[key(1)], Arc::clone(&foreign)),
         Err(DisplayError::WrongRun { .. })
     ));
     assert_eq!(display.stats(), before);
     assert!(matches!(
-        display.set_targets(key(0), &[target(key(0), &full), target(key(0), &full)]),
+        display.set_targets(
+            DisplayGroupId(0),
+            key(0),
+            &[key(0), key(0)],
+            Arc::clone(&full)
+        ),
         Err(DisplayError::DuplicateTarget { .. })
     ));
     assert_eq!(display.stats(), before);
-    let targets = (0..9).map(|x| target(key(x), &full)).collect::<Vec<_>>();
+    let targets = (0..9).map(key).collect::<Vec<_>>();
     assert!(matches!(
-        display.set_targets(key(0), &targets),
+        display.set_targets(DisplayGroupId(0), key(0), &targets, Arc::clone(&full)),
         Err(DisplayError::TargetLimit { limit: 8 })
     ));
     assert_eq!(display.stats(), before);
@@ -1641,6 +1667,198 @@ fn view_with_brick_change(
     Arc::clone(replica.confirmed())
 }
 
+// 连续缺失通过 gather 前缀和首次缺失键逐次唤醒，每次重试发现后续缺失。
+#[test]
+fn incremental_waiting_recovers_each_successive_missing_input() {
+    let mut keys = vec![key(0)];
+    let mut current = view_with_keys(run(), Some(8), 1, 1, keys.clone(), 0);
+    let mut display = NaturalDisplay::new(run(), pool(), limits());
+    display
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&current))
+        .unwrap();
+    let mut missing_count = 0;
+    loop {
+        let progress = display
+            .advance(DisplayBudget {
+                results: 0,
+                requests: 1,
+            })
+            .unwrap();
+        if progress.submitted == 1 {
+            break;
+        }
+        let Some(DisplayIssue::MissingInput { key: missing }) = display.issue(key(0)) else {
+            panic!("每次停下都必须指出当前首次缺失");
+        };
+        assert!(!keys.contains(&missing));
+        keys.push(missing);
+        missing_count += 1;
+        assert!(missing_count <= 26);
+        current = view_with_keys(run(), Some(8), 1, 1, keys.clone(), 0);
+        display
+            .apply_view_changes(
+                DisplayGroupId(0),
+                &current,
+                &ViewChangeScope::Keys([missing].into()),
+            )
+            .unwrap();
+    }
+    assert!(missing_count > 1);
+    await_mesh(&mut display, key(0));
+    assert!(
+        record(&display, key(0))
+            .sources()
+            .matches(|key| current.snapshot(key))
+    );
+    assert_eq!(display.issue(key(0)), None);
+}
+
+// 多组各自重绑定和更新来源，重复、归属冲突、总预算及运行错误均保留全部原状态。
+#[test]
+fn groups_isolate_changes_and_reject_invalid_rebinds_atomically() {
+    let original = view(run(), Some(8), 1, 1, true, 0);
+    let changed = view(run(), Some(12), 2, 1, true, 0);
+    let mut display = NaturalDisplay::new(run(), pool(), limits());
+    for (group, root) in [(DisplayGroupId(0), key(0)), (DisplayGroupId(1), key(1))] {
+        display
+            .set_targets(group, key(0), &[root], Arc::clone(&original))
+            .unwrap();
+        await_mesh(&mut display, root);
+    }
+    let second = record(&display, key(1)).clone();
+    let before = display.stats();
+    for result in [
+        display.set_targets(
+            DisplayGroupId(0),
+            key(7),
+            &[key(2), key(2)],
+            Arc::clone(&changed),
+        ),
+        display.set_targets(
+            DisplayGroupId(0),
+            key(7),
+            &[key(2), key(1)],
+            Arc::clone(&changed),
+        ),
+        display.set_targets(
+            DisplayGroupId(2),
+            key(7),
+            &(2..9).map(key).collect::<Vec<_>>(),
+            Arc::clone(&changed),
+        ),
+    ] {
+        assert!(result.is_err());
+    }
+    assert_eq!(display.stats(), before);
+    assert_eq!(record(&display, key(1)).ticket(), second.ticket());
+    assert!(matches!(
+        display.apply_view_changes(DisplayGroupId(9), &changed, &ViewChangeScope::Reset),
+        Err(DisplayError::UnknownGroup {
+            group: DisplayGroupId(9)
+        })
+    ));
+    display
+        .apply_view_changes(
+            DisplayGroupId(0),
+            &changed,
+            &ViewChangeScope::Keys([key(0)].into()),
+        )
+        .unwrap();
+    assert_eq!(
+        display
+            .advance(DisplayBudget {
+                results: 0,
+                requests: 8
+            })
+            .unwrap()
+            .submitted,
+        1
+    );
+    assert_eq!(record(&display, key(1)).ticket(), second.ticket());
+    assert!(Arc::ptr_eq(record(&display, key(1)).mesh(), second.mesh()));
+    display
+        .set_targets(DisplayGroupId(0), key(0), &[], Arc::clone(&original))
+        .unwrap();
+    assert!(matches!(
+        display.apply_view_changes(DisplayGroupId(0), &changed, &ViewChangeScope::Reset),
+        Err(DisplayError::UnknownGroup { .. })
+    ));
+    display.remove_group(DisplayGroupId(0)).unwrap();
+    assert_eq!(display.stats().targets, 1);
+}
+
+// 纯切点只替换组视图；随后扩大模式依赖必须从最新图读取新出现的对角输入。
+#[test]
+fn mode_expansion_gathers_from_latest_view_after_empty_change() {
+    let partial = view_with_keys(run(), Some(8), 1, 1, face_keys(), 0);
+    let full = view(run(), Some(8), 1, 1, true, 0);
+    let mut display = NaturalDisplay::new(run(), pool(), limits());
+    display.set_mode(NaturalView::RawCubes).unwrap();
+    display
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], partial)
+        .unwrap();
+    await_mesh(&mut display, key(0));
+    display
+        .apply_view_changes(
+            DisplayGroupId(0),
+            &full,
+            &ViewChangeScope::Keys(std::collections::HashSet::new()),
+        )
+        .unwrap();
+    display.set_mode(NaturalView::default()).unwrap();
+    assert_eq!(
+        display
+            .advance(DisplayBudget {
+                results: 0,
+                requests: 1
+            })
+            .unwrap()
+            .submitted,
+        1
+    );
+    await_mesh(&mut display, key(0));
+    assert!(
+        record(&display, key(0))
+            .sources()
+            .matches(|key| full.snapshot(key))
+    );
+}
+
+// 已安装来源暂缺后按同一来源补齐，可直接恢复 Fresh，票号与旧显示均保持原样。
+#[test]
+fn waiting_reuses_display_when_identical_sources_return() {
+    let full = view(run(), Some(8), 1, 1, true, 0);
+    let partial = view(run(), Some(8), 1, 1, false, 0);
+    let mut display = NaturalDisplay::new(run(), pool(), limits());
+    display
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&full))
+        .unwrap();
+    await_mesh(&mut display, key(0));
+    let original = record(&display, key(0)).clone();
+    display
+        .apply_view_changes(DisplayGroupId(0), &partial, &ViewChangeScope::Reset)
+        .unwrap();
+    assert_eq!(display.advance(budget()).unwrap().submitted, 0);
+    assert_eq!(display.stats().waiting, 1);
+    let Some(DisplayIssue::MissingInput { key: missing }) = display.issue(key(0)) else {
+        panic!("已移除边带应等待");
+    };
+    display
+        .apply_view_changes(
+            DisplayGroupId(0),
+            &full,
+            &ViewChangeScope::Keys([missing].into()),
+        )
+        .unwrap();
+    assert_eq!(display.advance(budget()).unwrap().submitted, 0);
+    assert_eq!(display.issue(key(0)), None);
+    assert_eq!(record(&display, key(0)).ticket(), original.ticket());
+    assert!(Arc::ptr_eq(
+        record(&display, key(0)).mesh(),
+        original.mesh()
+    ));
+}
+
 // 显示直接复用同一实际读集：邻块内部变化不重建，边带或根块变化会补建。
 #[test]
 fn display_rebuilds_only_when_actual_brick_dependencies_change() {
@@ -1656,7 +1874,7 @@ fn display_rebuilds_only_when_actual_brick_dependencies_change() {
             let mut display = NaturalDisplay::new(run(), pool(), limits());
             display.set_mode(NaturalView::Surface(method)).unwrap();
             display
-                .set_targets(key(0), &[target(key(0), &baseline)])
+                .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&baseline))
                 .unwrap();
             await_mesh(&mut display, key(0));
             let first = record(&display, key(0)).clone();
@@ -1673,7 +1891,11 @@ fn display_rebuilds_only_when_actual_brick_dependencies_change() {
                 !rebuild
             );
             display
-                .set_targets(key(0), &[target(key(0), &changed)])
+                .apply_view_changes(
+                    DisplayGroupId(0),
+                    &changed,
+                    &ViewChangeScope::Keys([changed_key].into()),
+                )
                 .unwrap();
             assert_eq!(
                 display.advance(budget()).unwrap().submitted,

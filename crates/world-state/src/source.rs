@@ -232,6 +232,13 @@ impl SourceManifest {
         &self.content
     }
 
+    /// 遍历具有实际 Brick 依赖的区域键，每个区域恰好返回一次。
+    ///
+    /// 用于建立派生结果的反向依赖索引，遍历本身不扩大实际读取清单。
+    pub fn chunk_keys(&self) -> impl Iterator<Item = ChunkKey> + '_ {
+        self.chunks.iter().map(|source| source.snapshot.key())
+    }
+
     /// 具有实际 Brick 依赖的区域数。
     #[must_use]
     pub fn len(&self) -> usize {

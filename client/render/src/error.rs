@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::AppearanceError;
+use crate::{AppearanceError, DisplayGroupId};
 use mesh::MeshError;
 use space::ChunkKey;
 use world_state::WorldRun;
@@ -13,10 +13,22 @@ pub enum DisplayError {
         /// 配置的目标上限。
         limit: usize,
     },
-    /// 一次目标集合给同一 Chunk 指定了两个输入组，不能自行选择其中之一。
+    /// 一次目标集合重复指定同一 Chunk。
     DuplicateTarget {
         /// 重复目标。
         key: ChunkKey,
+    },
+    /// 目标已经由另一个输入组持有，整个重绑定保持原状。
+    TargetConflict {
+        /// 冲突目标。
+        key: ChunkKey,
+        /// 当前持有该目标的组。
+        owner: DisplayGroupId,
+    },
+    /// 增量更新指定了尚未登记或已删除的输入组。
+    UnknownGroup {
+        /// 未知输入组。
+        group: DisplayGroupId,
     },
     /// 已有观察切点不属于本次世界运行。
     WrongRun {
@@ -59,6 +71,10 @@ impl fmt::Display for DisplayError {
         match self {
             Self::TargetLimit { limit } => write!(formatter, "显示目标超过 {limit} 项预算"),
             Self::DuplicateTarget { key } => write!(formatter, "显示目标重复：{key:?}"),
+            Self::TargetConflict { key, owner } => {
+                write!(formatter, "显示目标 {key:?} 已属于输入组 {owner:?}")
+            }
+            Self::UnknownGroup { group } => write!(formatter, "显示输入组未登记：{group:?}"),
             Self::WrongRun { expected, actual } => write!(
                 formatter,
                 "显示目标运行不符，期望 {expected:?}，实际 {actual:?}"

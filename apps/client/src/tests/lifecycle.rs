@@ -1049,3 +1049,71 @@ fn 正式客户端系统通过确认数据随相机移动供给和替换场景()
     ));
     assert!(released_content.upgrade().is_none());
 }
+
+// 静止客户端实际丢弃后进入缺失等待，相同来源补齐保留显示票号并完成交接。
+#[test]
+fn stationary_discard_and_refill_reuse_the_confirmed_display() {
+    let _application = APPLICATION_RUN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (mut app, host, completed) = headless(NaturalView::default());
+    await_position(&mut app, [0; 3]);
+    await_mode(&mut app, NaturalView::default());
+    let (discarded, ticket) = {
+        let display = app.world().resource::<ClientRuntime>().display().unwrap();
+        let key = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        let voxel::Lookup::Known(record) = display.displayed(key) else {
+            panic!("已完成的中心目标必须有 CPU 来源");
+        };
+        (key, record.ticket())
+    };
+    assert_eq!(
+        app.world_mut()
+            .resource_mut::<ClientSession>()
+            .discard(GroupId(0), vec![discarded]),
+        Ok(1),
+    );
+    app.update();
+    {
+        let session = app.world().resource::<ClientSession>();
+        let view = session.replica(GroupId(0)).unwrap().confirmed();
+        assert!(matches!(
+            view.snapshot(discarded),
+            voxel::Lookup::NotResident
+        ));
+        let display = app.world().resource::<ClientRuntime>().display().unwrap();
+        let voxel::Lookup::Known(record) = display.displayed(discarded) else {
+            panic!("来源暂缺时保留可解释的旧显示");
+        };
+        assert_eq!(record.ticket(), ticket);
+        assert_eq!(
+            display.issue(discarded),
+            Some(render::DisplayIssue::MissingInput { key: discarded })
+        );
+    }
+    await_position(&mut app, [0; 3]);
+    await_mode(&mut app, NaturalView::default());
+    {
+        let view = app
+            .world()
+            .resource::<ClientSession>()
+            .replica(GroupId(0))
+            .unwrap()
+            .confirmed();
+        let display = app.world().resource::<ClientRuntime>().display().unwrap();
+        let voxel::Lookup::Known(record) = display.displayed(discarded) else {
+            panic!("补齐后保留非空显示");
+        };
+        assert!(record.sources().matches(|key| view.snapshot(key)));
+        assert_eq!(record.ticket(), ticket);
+    }
+    host.request_stop();
+    drop(app);
+    let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(report.fault.is_none(), "{:?}", report.fault);
+    assert!(report.shutdown.wait().unwrap().fault.is_none());
+    assert!(matches!(
+        host.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
+}

@@ -44,7 +44,7 @@ use net::{
 };
 use rayon::ThreadPoolBuilder;
 use render::{
-    ContentGpuLimits, DisplayBudget, DisplayLimits, DisplayRecord, DisplayTarget, NaturalChunk,
+    ContentGpuLimits, DisplayBudget, DisplayGroupId, DisplayLimits, DisplayRecord, NaturalChunk,
     NaturalDisplay, NaturalScene, NaturalView, SceneAssets, SceneBudget, SceneLimits, ShadingMode,
     TerrainMaterial, TerrainResources, chunk_translation,
 };
@@ -344,13 +344,7 @@ impl GpuHarness {
         {
             let mut display = self.app.world_mut().resource_mut::<NaturalDisplay>();
             display
-                .set_targets(
-                    root,
-                    &[DisplayTarget {
-                        key: root,
-                        view: Arc::clone(view),
-                    }],
-                )
+                .set_targets(DisplayGroupId(0), root, &[root], Arc::clone(view))
                 .unwrap_or_else(|error| panic!("设置真实确认显示目标失败：{error}"));
         }
         await_display(&mut self.app, root, view);

@@ -28,12 +28,12 @@ use net::{
 };
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use render::{
-    ContentGpuAssets, ContentGpuLimits, DisplayBudget, DisplayLimits, DisplayRecord, DisplayTarget,
-    NaturalChunk, NaturalDisplay, NaturalScene, NaturalView, PreparedTerrainMesh, SceneAssets,
-    SceneBudget, SceneError, SceneLimits, SceneProgress, SceneStats, ShadingMode, TerrainMaterial,
-    TerrainResources, chunk_translation, prepare_terrain_mesh,
+    ContentGpuAssets, ContentGpuLimits, DisplayBudget, DisplayGroupId, DisplayLimits,
+    DisplayRecord, NaturalChunk, NaturalDisplay, NaturalScene, NaturalView, PreparedTerrainMesh,
+    SceneAssets, SceneBudget, SceneError, SceneLimits, SceneProgress, SceneStats, ShadingMode,
+    TerrainMaterial, TerrainResources, chunk_translation, prepare_terrain_mesh,
 };
-use replica::{ConfirmedView, Replica, ReplicaLimits};
+use replica::{ConfirmedView, Replica, ReplicaLimits, ViewChangeScope};
 use space::{ChunkKey, Frame, SpaceId};
 use voxel::{ChunkData, Lookup, NaturalSample, VoxelSample};
 use world_state::{
@@ -165,7 +165,7 @@ fn 三种模式都先安装仍适用的准备结果再追上更新的_cpu结果(
         assert!(scene.scene.stats().pending);
         let updated = fixture.view(12, 2, 1);
         display
-            .set_targets(key(0), &roots.map(|key| target(key, &updated)))
+            .set_targets(DisplayGroupId(0), key(0), &roots, Arc::clone(&updated))
             .unwrap();
         await_meshes(&mut display, &roots);
         let current = record(&display, key(1)).clone();
@@ -259,13 +259,6 @@ fn display_limits() -> DisplayLimits {
         max_meshes: count(4),
         max_mesh_bytes: count(16_000_000),
         max_build_bytes: count(16_000_000),
-    }
-}
-
-fn target(key: ChunkKey, view: &Arc<ConfirmedView>) -> DisplayTarget {
-    DisplayTarget {
-        key,
-        view: Arc::clone(view),
     }
 }
 
@@ -394,8 +387,9 @@ impl Fixture {
     ) -> NaturalDisplay {
         let mut display = NaturalDisplay::new(run(), Arc::clone(&self.pool), display_limits());
         display.set_mode(mode).unwrap();
-        let targets: Vec<_> = roots.iter().map(|&key| target(key, view)).collect();
-        display.set_targets(roots[0], &targets).unwrap();
+        display
+            .set_targets(DisplayGroupId(0), roots[0], roots, Arc::clone(view))
+            .unwrap();
         await_meshes(&mut display, roots);
         display
     }
@@ -543,7 +537,7 @@ fn missing_inputs_drop_pending_assets_until_the_view_is_complete() {
         let original = scene.entity(key(0));
         let partial = subset_view(&fixture, &full, key(2));
         display
-            .set_targets(key(0), &roots.map(|key| target(key, &partial)))
+            .set_targets(DisplayGroupId(0), key(0), &roots, Arc::clone(&partial))
             .unwrap();
         let progress = scene
             .advance(&display, Frame::from(key(0)), budget())
@@ -553,7 +547,7 @@ fn missing_inputs_drop_pending_assets_until_the_view_is_complete() {
         assert_eq!(scene.scene.stats().visible_meshes, 1);
         assert_eq!(scene.entity(key(0)), original);
         display
-            .set_targets(key(0), &roots.map(|key| target(key, &full)))
+            .set_targets(DisplayGroupId(0), key(0), &roots, Arc::clone(&full))
             .unwrap();
         let restored = scene
             .advance(&display, Frame::from(key(0)), budget())
@@ -691,7 +685,7 @@ fn 同区域新几何在三种模式都原子更换资产组并移除旧包围�
             .clone();
         let changed = fixture.view(12, 2, 1);
         display
-            .set_targets(key(0), &[target(key(0), &changed)])
+            .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&changed))
             .unwrap();
         await_meshes(&mut display, &[key(0)]);
 
@@ -769,7 +763,7 @@ fn 三种模式撤销目标都立即撤实体但资源计费直到显式释放()
         let bytes = scene.scene.stats().asset_bytes;
         assert!(bytes > 0);
         assert_eq!(bytes, upload_bytes(&display, key(0)));
-        display.set_targets(key(0), &[]).unwrap();
+        display.remove_group(DisplayGroupId(0)).unwrap();
 
         let progress = scene
             .advance(&display, frame, SceneBudget::default())
@@ -832,7 +826,7 @@ fn 三种模式的单资源槽都只准备一次且须回收旧资源才能继�
         }
 
         display
-            .set_targets(key(1), &[target(key(1), &view)])
+            .set_targets(DisplayGroupId(0), key(1), &[key(1)], Arc::clone(&view))
             .unwrap();
         let retired = scene.advance(&display, frame, budget()).unwrap();
         assert_eq!(retired, SceneProgress::default());
@@ -987,7 +981,7 @@ fn 原始格盒撤销目标会丢弃其准备结果且重订阅必须重新准�
     let entity = scene.entity(key(0));
     let handle = scene.handle(entity);
     display
-        .set_targets(key(0), &[target(key(0), &view)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&view))
         .unwrap();
 
     assert_eq!(
@@ -1002,7 +996,12 @@ fn 原始格盒撤销目标会丢弃其准备结果且重订阅必须重新准�
     assert_eq!(scene.assets.len(), 1);
     assert_eq!(scene.handle(entity), handle);
     display
-        .set_targets(key(0), &[target(key(0), &view), target(key(1), &view)])
+        .set_targets(
+            DisplayGroupId(0),
+            key(0),
+            &[key(0), key(1)],
+            Arc::clone(&view),
+        )
         .unwrap();
     await_meshes(&mut display, &roots);
     let next = scene.advance(&display, frame, budget()).unwrap();
@@ -1038,8 +1037,10 @@ fn 原始格盒生成上下文变化会撤实体并丢弃尚未上传的准备�
     let redefined = fixture.view(12, 2, 2);
     display
         .set_targets(
+            DisplayGroupId(0),
             key(0),
-            &[target(key(0), &redefined), target(key(1), &redefined)],
+            &[key(0), key(1)],
+            Arc::clone(&redefined),
         )
         .unwrap();
 
@@ -1095,7 +1096,7 @@ fn 原始格盒场景字节容量包含待回收资源且不足时不逐帧重�
     let entity = scene.entity(key(0));
     let handle = scene.handle(entity);
     display
-        .set_targets(key(1), &[target(key(1), &view)])
+        .set_targets(DisplayGroupId(0), key(1), &[key(1)], Arc::clone(&view))
         .unwrap();
     scene.advance(&display, frame, budget()).unwrap();
     assert!(scene.world.get_entity(entity).is_err());
@@ -1140,7 +1141,7 @@ fn 原始格盒已知空结果不分配占位资源并按预算回收此前非�
     let bytes = scene.scene.stats().asset_bytes;
     let empty = fixture.view(0, 2, 1);
     display
-        .set_targets(key(0), &[target(key(0), &empty)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&empty))
         .unwrap();
     await_meshes(&mut display, &[key(0)]);
     assert!(
@@ -1216,7 +1217,12 @@ fn 列版本前进保留旧实体而生成上下文变化立即撤下旧实体()
         ContextStatus::Compatible
     );
     display
-        .set_targets(key(0), &[target(key(0), &newer_columns)])
+        .set_targets(
+            DisplayGroupId(0),
+            key(0),
+            &[key(0)],
+            Arc::clone(&newer_columns),
+        )
         .unwrap();
 
     scene
@@ -1235,7 +1241,12 @@ fn 列版本前进保留旧实体而生成上下文变化立即撤下旧实体()
         ContextStatus::Changed
     );
     display
-        .set_targets(key(0), &[target(key(0), &new_generation)])
+        .set_targets(
+            DisplayGroupId(0),
+            key(0),
+            &[key(0)],
+            Arc::clone(&new_generation),
+        )
         .unwrap();
 
     let progress = scene
@@ -1245,6 +1256,49 @@ fn 列版本前进保留旧实体而生成上下文变化立即撤下旧实体()
     assert_eq!(progress, SceneProgress::default());
     assert!(scene.world.get_entity(entity).is_err());
     assert!(scene.assets.get(&handle).is_some());
+    assert_eq!(scene.scene.stats().visible_meshes, 0);
+    assert_eq!(scene.scene.stats().retired, 1);
+}
+
+// scene 全扫复核自己仍持有的旧 manifest，CPU 已安装新结果后旧实体仍须及时失效。
+#[test]
+fn scene_rechecks_retained_sources_after_cpu_record_has_advanced() {
+    let fixture = Fixture::new();
+    let first = fixture.view(8, 1, 1);
+    let mut display = fixture.display(&first, &[key(0)]);
+    let mut scene = SceneFixture::new(&display, 1);
+    let frame = Frame::from(key(0));
+    scene.advance(&display, frame, budget()).unwrap();
+    let entity = scene.entity(key(0));
+    let first_ticket = record(&display, key(0)).ticket();
+    let next = fixture.view(12, 2, 1);
+    display
+        .apply_view_changes(
+            DisplayGroupId(0),
+            &next,
+            &ViewChangeScope::Keys([key(0)].into()),
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while record(&display, key(0)).ticket() == first_ticket {
+        display
+            .advance(DisplayBudget {
+                results: 8,
+                requests: 8,
+            })
+            .unwrap();
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let redefined = fixture.view(12, 3, 2);
+    display
+        .apply_view_changes(DisplayGroupId(0), &redefined, &ViewChangeScope::Reset)
+        .unwrap();
+    assert!(matches!(display.displayed(key(0)), Lookup::NotResident));
+    scene
+        .advance(&display, frame, SceneBudget::default())
+        .unwrap();
+    assert!(scene.world.get_entity(entity).is_err());
     assert_eq!(scene.scene.stats().visible_meshes, 0);
     assert_eq!(scene.scene.stats().retired, 1);
 }
@@ -1288,7 +1342,7 @@ fn 单资产槽替换先撤旧再按预算回收且不会永久等待双份容�
             .clone();
         let updated = fixture.view(12, 2, 1);
         display
-            .set_targets(key(0), &[target(key(0), &updated)])
+            .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&updated))
             .unwrap();
         await_meshes(&mut display, &[key(0)]);
         let new_bytes = upload_bytes(&display, key(0));
@@ -1363,7 +1417,7 @@ fn 字节容量只够一组时也能回收同key旧组后安装而不要求双�
         let old = scene.handle(old_entity);
         let updated = fixture.view(12, 2, 1);
         display
-            .set_targets(key(0), &[target(key(0), &updated)])
+            .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&updated))
             .unwrap();
         await_meshes(&mut display, &[key(0)]);
         assert_eq!(upload_bytes(&display, key(0)), bytes);
@@ -1402,12 +1456,12 @@ fn 已撤旧的替换pending取消后整组资源及共享来源都能回收() {
     scene.advance(&display, frame, budget()).unwrap();
     let updated = fixture.view(12, 2, 1);
     display
-        .set_targets(key(0), &[target(key(0), &updated)])
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], Arc::clone(&updated))
         .unwrap();
     await_meshes(&mut display, &[key(0)]);
     scene.advance(&display, frame, budget()).unwrap();
     assert!(scene.scene.stats().pending);
-    display.set_targets(key(0), &[]).unwrap();
+    display.remove_group(DisplayGroupId(0)).unwrap();
     scene
         .advance(
             &display,

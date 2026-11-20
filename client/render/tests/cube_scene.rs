@@ -24,7 +24,7 @@ use net::{
 };
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use render::{
-    ContentGpuLimits, DisplayBudget, DisplayLimits, DisplayMesh, DisplayRecord, DisplayTarget,
+    ContentGpuLimits, DisplayBudget, DisplayGroupId, DisplayLimits, DisplayMesh, DisplayRecord,
     NaturalChunk, NaturalDisplay, NaturalScene, NaturalView, SceneAssets, SceneBudget, SceneError,
     SceneLimits, SceneProgress, ShadingMode, TerrainMaterial, TerrainResources,
 };
@@ -239,13 +239,6 @@ fn confirmed_view(
     confirmed
 }
 
-fn target(key: ChunkKey, view: &Arc<ConfirmedView>) -> DisplayTarget {
-    DisplayTarget {
-        key,
-        view: Arc::clone(view),
-    }
-}
-
 struct Fixture {
     content: Arc<CompiledContent>,
     pool: Arc<ThreadPool>,
@@ -261,7 +254,9 @@ impl Fixture {
 
     fn display(&self, root: ChunkKey, view: &Arc<ConfirmedView>) -> NaturalDisplay {
         let mut display = NaturalDisplay::new(run(), Arc::clone(&self.pool), display_limits());
-        display.set_targets(root, &[target(root, view)]).unwrap();
+        display
+            .set_targets(DisplayGroupId(0), root, &[root], Arc::clone(view))
+            .unwrap();
         await_record(&mut display, root, view);
         display
     }
@@ -512,7 +507,7 @@ fn 方块列变化触发cube重建而液体列变化仍可复用同一结果() {
         LiquidId(0),
     );
     display
-        .set_targets(root, &[target(root, &block_changed)])
+        .set_targets(DisplayGroupId(0), root, &[root], Arc::clone(&block_changed))
         .unwrap();
     await_record(&mut display, root, &block_changed);
     let changed = record(&display, root);
@@ -535,7 +530,12 @@ fn 方块列变化触发cube重建而液体列变化仍可复用同一结果() {
     let ticket = changed.ticket();
     let quads = changed.blocks().quads().to_vec();
     display
-        .set_targets(root, &[target(root, &liquid_changed)])
+        .set_targets(
+            DisplayGroupId(0),
+            root,
+            &[root],
+            Arc::clone(&liquid_changed),
+        )
         .unwrap();
     assert_eq!(record(&display, root).ticket(), ticket);
     display
@@ -584,7 +584,7 @@ fn 移除方块后撤销实体并按移除预算回收cube网格资产() {
         LiquidId(0),
     );
     display
-        .set_targets(root, &[target(root, &removed)])
+        .set_targets(DisplayGroupId(0), root, &[root], Arc::clone(&removed))
         .unwrap();
     await_record(&mut display, root, &removed);
     let progress = scene

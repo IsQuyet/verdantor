@@ -16,7 +16,7 @@ use host::{
 };
 use net::{LocalLimits, QueueLimits, SessionId, local_connection};
 use rayon::ThreadPoolBuilder;
-use render::{DisplayBudget, DisplayLimits, DisplayTarget, NaturalDisplay, prepare_natural_mesh};
+use render::{DisplayBudget, DisplayGroupId, DisplayLimits, NaturalDisplay, prepare_natural_mesh};
 use replica::{
     ClientLimits, ClientSession, ClientSet, ConnectionStatus, GroupId, ReplicaLimits, SyncState,
     install_client,
@@ -209,20 +209,17 @@ fn moving_confirmed_neighborhoods_supply_real_meshes_on_shared_compute_pool() {
         }
         let view = Arc::clone(confirmed(&app));
         assert_eq!(view.len(), 36);
-        let targets = roots(x).map(|key| DisplayTarget {
-            key,
-            view: Arc::clone(&view),
-        });
+        let targets = roots(x);
         app.world_mut()
             .resource_mut::<NaturalDisplay>()
-            .set_targets(targets[0].key, &targets)
+            .set_targets(DisplayGroupId(0), targets[0], &targets, Arc::clone(&view))
             .unwrap();
         loop {
             app.update();
             let display = app.world().resource::<NaturalDisplay>();
             if targets
                 .iter()
-                .all(|target| matches!(display.displayed(target.key), Lookup::Known(_)))
+                .all(|&target| matches!(display.displayed(target), Lookup::Known(_)))
             {
                 break;
             }

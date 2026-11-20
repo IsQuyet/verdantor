@@ -63,6 +63,35 @@ fn change_brick(
     .unwrap()
 }
 
+// 区域遍历精确覆盖实际登记清单，多列、多 Brick 和合并都只贡献一个区域键。
+#[test]
+fn chunk_keys_iterate_unique_recorded_regions_without_growing_the_manifest() {
+    let first = snapshot(0, [0; 3], 0);
+    let second = snapshot(1, [0; 3], 0);
+    let mut sources = SourceManifest::new(run(1), content());
+    assert_eq!(sources.chunk_keys().count(), 0);
+    sources.record(&first, ColumnKind::Natural).unwrap();
+    sources.record(&first, ColumnKind::Block).unwrap();
+    let mut other = SourceManifest::new(run(1), content());
+    other
+        .record_brick(
+            &first,
+            ColumnKind::Natural,
+            BrickPosition::from_coords([0; 3]).unwrap(),
+        )
+        .unwrap();
+    other.record(&second, ColumnKind::Liquid).unwrap();
+    sources.merge(&other).unwrap();
+    let before = sources.memory_usage();
+    let keys: std::collections::HashSet<_> = sources.chunk_keys().collect();
+    assert_eq!(
+        keys,
+        std::collections::HashSet::from([first.key(), second.key()])
+    );
+    assert_eq!(sources.chunk_keys().count(), sources.len());
+    assert_eq!(sources.memory_usage(), before);
+}
+
 // 显示可解释性不要求 Brick 最新但输入缺失不能冒充兼容。
 #[test]
 fn compatible_context_allows_older_bricks_but_not_missing_inputs() {

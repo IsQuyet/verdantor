@@ -795,11 +795,10 @@ mod tests {
         );
         display
             .set_targets(
+                crate::DisplayGroupId(0),
                 root,
-                &[crate::DisplayTarget {
-                    key: root,
-                    view: Arc::clone(replica.confirmed()),
-                }],
+                &[root],
+                Arc::clone(replica.confirmed()),
             )
             .unwrap();
         await_projection(&mut display, root);

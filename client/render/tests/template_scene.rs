@@ -37,7 +37,7 @@ use net::{
 };
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use render::{
-    ContentGpuLimits, DisplayBudget, DisplayLimits, DisplayRecord, DisplayTarget, NaturalChunk,
+    ContentGpuLimits, DisplayBudget, DisplayGroupId, DisplayLimits, DisplayRecord, NaturalChunk,
     NaturalDisplay, NaturalScene, NaturalView, SceneAssets, SceneBudget, SceneLimits,
     SceneProgress, ShadingMode, TerrainMaterial, TerrainResources, chunk_translation,
 };
@@ -577,16 +577,11 @@ impl Fixture {
             },
         );
         display.set_mode(NaturalView::Surface(method)).unwrap();
-        display.set_targets(root, &[target(root, view)]).unwrap();
+        display
+            .set_targets(DisplayGroupId(0), root, &[root], Arc::clone(view))
+            .unwrap();
         await_record(&mut display, root, view);
         display
-    }
-}
-
-fn target(key: ChunkKey, view: &Arc<ConfirmedView>) -> DisplayTarget {
-    DisplayTarget {
-        key,
-        view: Arc::clone(view),
     }
 }
 
@@ -1077,7 +1072,7 @@ fn 旋转按方块来源换票保留外部旧arc而液体不重建且移除后�
             .matches(|chunk| rotated.snapshot(chunk))
     );
     display
-        .set_targets(root, &[target(root, &rotated)])
+        .set_targets(DisplayGroupId(0), root, &[root], Arc::clone(&rotated))
         .unwrap();
     await_record(&mut display, root, &rotated);
     let current = record(&display, root);
@@ -1138,7 +1133,9 @@ fn 旋转按方块来源换票保留外部旧arc而液体不重建且移除后�
             .sources()
             .matches(|chunk| wet.snapshot(chunk))
     );
-    display.set_targets(root, &[target(root, &wet)]).unwrap();
+    display
+        .set_targets(DisplayGroupId(0), root, &[root], Arc::clone(&wet))
+        .unwrap();
     let progress = display
         .advance(DisplayBudget {
             results: 8,
@@ -1171,7 +1168,7 @@ fn 旋转按方块来源换票保留外部旧arc而液体不重建且移除后�
         LiquidId(1),
     );
     display
-        .set_targets(root, &[target(root, &removed)])
+        .set_targets(DisplayGroupId(0), root, &[root], Arc::clone(&removed))
         .unwrap();
     await_record(&mut display, root, &removed);
     assert!(record(&display, root).blocks().quads().is_empty());

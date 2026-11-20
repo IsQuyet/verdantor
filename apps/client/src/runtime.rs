@@ -1,6 +1,6 @@
 use std::{
     path::PathBuf,
-    sync::{Arc, Weak, mpsc},
+    sync::{Arc, mpsc},
     time::Instant,
 };
 
@@ -14,20 +14,25 @@ use bevy::{
     window::PrimaryWindow,
 };
 use render::{
-    DisplayBudget, DisplayShutdown, DisplayTarget, NaturalDisplay, NaturalScene, SceneAssets,
+    DisplayBudget, DisplayGroupId, DisplayShutdown, NaturalDisplay, NaturalScene, SceneAssets,
     SceneBudget, SceneStats, TerrainMaterial, TerrainResources,
 };
-use replica::{AdoptOutcome, ClientSession, ClientSet, ConfirmedView, ConnectionStatus, GroupId};
+use replica::{
+    AdoptOutcome, ClientSession, ClientSet, ConfirmedView, ConnectionStatus, GroupId,
+    ViewChangeScope,
+};
 use space::{CHUNK_EDGE, CHUNK_LEVEL, ChunkKey, RegionId, SpaceError, VoxelBox};
 
 use crate::{
     camera::{CameraFrame, FlyCamera},
     config::{MESHERS, Options, UPLOAD_BYTES, ViewDistance, window_title},
     diagnostics::{CpuStage, RunDiagnostics},
+    error::DemandError,
     smoke::SmokeRun,
 };
 
 pub(crate) const GROUP: GroupId = GroupId(0);
+const DISPLAY_GROUP: DisplayGroupId = DisplayGroupId(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub(crate) enum ClientWork {
@@ -52,7 +57,7 @@ pub(crate) struct ClientRuntime {
     completion: mpsc::SyncSender<ShutdownReport>,
     fault: Option<String>,
     last_center: Option<ChunkKey>,
-    last_view: Option<Weak<ConfirmedView>>,
+    pending_view: Option<(Arc<ConfirmedView>, ViewChangeScope)>,
     view_distance: ViewDistance,
     smoke: Option<SmokeRun>,
     smoke_image: Option<PathBuf>,
@@ -76,7 +81,7 @@ impl ClientRuntime {
                 completion,
                 fault: None,
                 last_center: None,
-                last_view: None,
+                pending_view: None,
                 view_distance: options.view_distance,
                 smoke: options
                     .smoke_frames
@@ -414,7 +419,7 @@ fn update_targets(
     runtime: &mut ClientRuntime,
     frame: space::Frame,
     translation: Vec3,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), DemandError> {
     let center = crate::camera::world_chunk(frame, translation)?;
     let moved = runtime.last_center != Some(center);
     if moved {
@@ -428,30 +433,47 @@ fn update_targets(
             );
         }
     }
-    let Some(replica) = session.replica(GROUP) else {
-        return Ok(());
-    };
-    let view = replica.confirmed();
-    let unchanged = runtime
-        .last_view
-        .as_ref()
-        .is_some_and(|old| Weak::ptr_eq(old, &Arc::downgrade(view)));
-    if moved || !unchanged {
+    if let Some(changes) = session.take_changes(GROUP) {
+        let (view, scope) = changes.into_parts();
+        // 失败重试期间又到达新视图时，完整重查统一覆盖两轮尚未完成的义务。
+        let scope = if runtime.pending_view.is_some() {
+            ViewChangeScope::Reset
+        } else {
+            scope
+        };
+        runtime.pending_view = Some((view, scope));
+        runtime.ready_nonempty = None;
+    }
+    if moved {
+        let view = runtime
+            .pending_view
+            .as_ref()
+            .map(|(view, _)| Arc::clone(view))
+            .or_else(|| {
+                session
+                    .replica(GROUP)
+                    .map(|replica| Arc::clone(replica.confirmed()))
+            });
+        let Some(view) = view else {
+            return Ok(());
+        };
         let targets = bounds(center, runtime.view_distance.radius())?
             .cover_at_level(CHUNK_LEVEL)?
-            .map(|region| {
-                ChunkKey::try_from(region).map(|key| DisplayTarget {
-                    key,
-                    view: Arc::clone(view),
-                })
-            })
+            .map(ChunkKey::try_from)
             .collect::<Result<Vec<_>, _>>()?;
-        if let Some(display) = runtime.display.as_mut() {
-            display.set_targets(center, &targets)?;
-        }
+        let Some(display) = runtime.display.as_mut() else {
+            return Ok(());
+        };
+        display.set_targets(DISPLAY_GROUP, center, &targets, view)?;
         runtime.last_center = Some(center);
-        runtime.last_view = Some(Arc::downgrade(view));
+        runtime.pending_view = None;
         runtime.ready_nonempty = None;
+    } else if let Some((view, scope)) = &runtime.pending_view {
+        let Some(display) = runtime.display.as_mut() else {
+            return Ok(());
+        };
+        display.apply_view_changes(DISPLAY_GROUP, view, scope)?;
+        runtime.pending_view = None;
     }
     Ok(())
 }
@@ -746,6 +768,193 @@ mod tests {
         render::render_resource::{Extent3d, TextureDimension, TextureFormat},
     };
     use space::{SpaceId, WorldPos};
+
+    fn demand_state(max_targets: usize) -> (ClientSession, ClientRuntime, net::LocalServer) {
+        use replica::{ClientLimits, ReplicaLimits};
+        use std::{num::NonZeroUsize, time::Duration};
+        use world_state::{RunEpoch, WorldId, WorldRun};
+
+        let count = |value| NonZeroUsize::new(value).unwrap();
+        let threads = crate::config::ThreadBudget::from_parallelism(
+            std::thread::available_parallelism().unwrap(),
+        );
+        bevy::app::TaskPoolOptions::with_num_threads(threads.bevy).create_default_pools();
+        let run = WorldRun {
+            world: WorldId::new(uuid::Uuid::from_u128(1)),
+            epoch: RunEpoch::FIRST,
+        };
+        let queues = net::QueueLimits {
+            messages: count(16),
+            bytes: count(1_000_000),
+        };
+        let (transport, server) = net::local_connection(net::LocalLimits {
+            requests: queues,
+            control: queues,
+            chunks: queues,
+        });
+        let session = ClientSession::new(
+            run,
+            Arc::new(content::compile(&[]).unwrap()),
+            net::SessionId::new(uuid::Uuid::from_u128(2)),
+            ClientLimits {
+                groups: count(1),
+                pending_facts: count(8),
+                pending_fact_bytes: count(1_000_000),
+                receive_control: count(8),
+                receive_chunks: count(8),
+                send_control: count(8),
+                resync_attempts: count(2),
+                replica: ReplicaLimits {
+                    pending_batches: count(8),
+                    chunks_per_batch: count(128),
+                    staged_chunks: count(128),
+                    staged_bytes: count(1_000_000),
+                    confirmed_chunks: count(128),
+                    confirmed_bytes: count(1_000_000),
+                    max_wait: Duration::from_secs(5),
+                },
+            },
+            transport,
+        );
+        let display = NaturalDisplay::new(
+            run,
+            Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .unwrap(),
+            ),
+            render::DisplayLimits {
+                max_targets: count(max_targets),
+                max_in_flight: count(1),
+                max_input_bytes: count(1_000_000),
+                max_build_bytes: count(1_000_000),
+                max_meshes: count(128),
+                max_mesh_bytes: count(1_000_000),
+            },
+        );
+        let mut options = Options::parse([]).unwrap().unwrap();
+        options.view_distance = ViewDistance::new(16.0).unwrap();
+        let (runtime, _completed) = ClientRuntime::new(display, &options);
+        (session, runtime, server)
+    }
+
+    // 显示更新拒绝后已取走的 Reset 保存在应用层，成功重试才完成交接。
+    #[test]
+    fn rejected_display_update_preserves_handoff_until_successful_retry() {
+        let (mut session, mut runtime, _server) = demand_state(1);
+        let center = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        let frame = space::Frame::from(center);
+        assert!(update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).is_err());
+        assert!(session.take_changes(GROUP).is_none());
+        assert!(matches!(
+            runtime.pending_view,
+            Some((_, ViewChangeScope::Reset))
+        ));
+        assert_eq!(runtime.last_center, None);
+        let (_, mut replacement, _replacement_server) = demand_state(128);
+        runtime.display = replacement.display.take();
+        update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).unwrap();
+        assert!(runtime.pending_view.is_none());
+        assert_eq!(runtime.last_center, Some(center));
+        assert_eq!(runtime.display().unwrap().stats().targets, 27);
+        update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).unwrap();
+        assert!(runtime.pending_view.is_none());
+    }
+
+    // 已建立组的增量交接失败后保留义务；移动与空通知也继续使用当前确认图。
+    #[test]
+    fn incremental_failure_retries_and_movement_without_changes_rebinds_current_view() {
+        let (mut session, mut runtime, _server) = demand_state(128);
+        let center = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        let frame = space::Frame::from(center);
+        update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).unwrap();
+        let view = Arc::clone(session.replica(GROUP).unwrap().confirmed());
+        runtime.pending_view = Some((
+            Arc::clone(&view),
+            ViewChangeScope::Keys(std::collections::HashSet::new()),
+        ));
+        runtime
+            .display
+            .as_mut()
+            .unwrap()
+            .remove_group(DISPLAY_GROUP)
+            .unwrap();
+        assert!(update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).is_err());
+        assert!(runtime.pending_view.is_some());
+        let keys = bounds(center, runtime.view_distance.radius())
+            .unwrap()
+            .cover_at_level(CHUNK_LEVEL)
+            .unwrap()
+            .map(|region| ChunkKey::try_from(region).unwrap())
+            .collect::<Vec<_>>();
+        runtime
+            .display
+            .as_mut()
+            .unwrap()
+            .set_targets(DISPLAY_GROUP, center, &keys, Arc::clone(&view))
+            .unwrap();
+        update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).unwrap();
+        assert!(runtime.pending_view.is_none());
+        assert!(session.take_changes(GROUP).is_none());
+        let moved = Vec3::new(16.0, 0.0, 0.0);
+        let next_center = crate::camera::world_chunk(frame, moved).unwrap();
+        update_targets(&mut session, &mut runtime, frame, moved).unwrap();
+        assert_eq!(runtime.last_center, Some(next_center));
+        assert!(runtime.pending_view.is_none());
+        assert_eq!(runtime.display().unwrap().stats().targets, 27);
+    }
+
+    // 显示所有者暂缺时保留交接，期间的新变化统一升级为对最新视图的 Reset。
+    #[test]
+    fn absent_display_and_new_adoption_preserve_latest_reset_obligation() {
+        use net::{BatchChange, BatchId, BatchManifest, ServerControl, ServerTransport};
+        use std::num::NonZeroU64;
+        use world_state::CommitPoint;
+
+        let (mut session, mut runtime, mut server) = demand_state(128);
+        let display = runtime.display.take();
+        let center = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        let frame = space::Frame::from(center);
+        update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).unwrap();
+        assert!(runtime.pending_view.is_some());
+        let subscription = session.replica(GROUP).unwrap().subscription();
+        let old = Arc::clone(session.replica(GROUP).unwrap().confirmed());
+        let at = CommitPoint::baseline(session.replica(GROUP).unwrap().run_id());
+        let mut app = App::new();
+        replica::install_client(&mut app, session).unwrap();
+        app.update();
+        server
+            .try_send_control(ServerControl::Manifest(
+                BatchManifest::new(
+                    BatchId::new(subscription, NonZeroU64::MIN),
+                    BatchChange::Snapshot { at },
+                    Vec::new(),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        app.update();
+        let mut session = app.world_mut().resource_mut::<ClientSession>();
+        let now = Instant::now();
+        let candidate = session.prepare(GROUP, now).unwrap().unwrap();
+        session.adopt(GROUP, candidate, now).unwrap();
+        update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).unwrap();
+        let (latest, scope) = runtime.pending_view.as_ref().unwrap();
+        assert!(matches!(scope, ViewChangeScope::Reset));
+        assert_eq!(latest.at(), Some(at));
+        assert!(!Arc::ptr_eq(latest, &old));
+        assert!(Arc::ptr_eq(
+            latest,
+            session.replica(GROUP).unwrap().confirmed()
+        ));
+        runtime.display = display;
+        let moved = Vec3::new(16.0, 0.0, 0.0);
+        let next_center = crate::camera::world_chunk(frame, moved).unwrap();
+        update_targets(&mut session, &mut runtime, frame, moved).unwrap();
+        assert!(runtime.pending_view.is_none());
+        assert_eq!(runtime.last_center, Some(next_center));
+    }
 
     fn image(pixels: [[u8; 4]; 2]) -> Image {
         Image::new(

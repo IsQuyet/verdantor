@@ -7,6 +7,7 @@ mod appearance;
 mod config;
 mod display;
 mod error;
+mod identity;
 mod mesh_asset;
 mod scene;
 mod task;
@@ -17,9 +18,10 @@ pub use appearance::{AppearanceError, MaterialInfluence, MaterialMixtures};
 pub use config::{DisplayBudget, DisplayLimits};
 pub use display::{
     DisplayEnd, DisplayIssue, DisplayProgress, DisplayRecord, DisplayShutdown, DisplayStats,
-    DisplayTarget, DisplayTicket, NaturalDisplay,
+    DisplayTicket, NaturalDisplay,
 };
 pub use error::DisplayError;
+pub use identity::DisplayGroupId;
 pub use mesh_asset::{
     NaturalMeshAsset, chunk_translation, prepare_display_mesh, prepare_natural_mesh,
 };

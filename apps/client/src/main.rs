@@ -6,6 +6,7 @@ mod capture;
 mod config;
 mod developer_tools;
 mod diagnostics;
+mod error;
 mod gpu_diagnostics;
 mod input;
 mod output;
