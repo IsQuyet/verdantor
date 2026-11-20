@@ -13,6 +13,8 @@ pub enum ManifestError {
     InvalidProgress,
     /// 基底与目标不属于同一世界运行。
     State(StateError),
+    /// 清单所属订阅与冻结批准的订阅不一致。
+    ApprovalSubscriptionMismatch,
 }
 
 impl fmt::Display for ManifestError {
@@ -22,6 +24,9 @@ impl fmt::Display for ManifestError {
             Self::InvalidProgress => formatter.write_str("事务目标不满足切点前进合同"),
             Self::ConflictingMembership => formatter.write_str("事务清单同时更新与退出同一区域"),
             Self::State(error) => write!(formatter, "事务清单来源错误：{error}"),
+            Self::ApprovalSubscriptionMismatch => {
+                formatter.write_str("事务清单与批准上下文属于不同订阅")
+            }
         }
     }
 }
@@ -34,6 +39,61 @@ impl std::error::Error for ManifestError {
         }
     }
 }
+
+/// 有效批准违反了原始兴趣请求所允许的范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterestApprovalError {
+    /// 有效显示半径大于请求半径。
+    DisplayRadiusExceedsRequest,
+    /// 有效额外保留半径大于请求半径。
+    RetentionExtraExceedsRequest,
+}
+
+impl fmt::Display for InterestApprovalError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::DisplayRadiusExceedsRequest => "有效显示半径超过原始请求",
+            Self::RetentionExtraExceedsRequest => "有效保留半径超过原始请求",
+        })
+    }
+}
+
+impl std::error::Error for InterestApprovalError {}
+
+/// 服务端兴趣处理结果与当前批准版本不满足协议合同。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterestResponseError {
+    /// 结果携带了其他订阅的批准。
+    SubscriptionMismatch,
+    /// 接纳结果未携带批准。
+    AcceptedWithoutApproval,
+    /// 接纳结果的批准版本与已处理版本不一致。
+    AcceptedVersionMismatch,
+    /// 接纳结果的批准中心、输入边带、优先级或裁剪半径不符合原始请求。
+    AcceptedApprovalMismatch,
+    /// 非版本冲突拒绝结果携带的批准并非更早版本。
+    RejectedApprovalNotOlder,
+    /// `VersionConflict` 结果携带了晚于处理版本的批准。
+    ConflictApprovalAfterProcessedVersion,
+    /// `VersionConflict` 的同版本批准正文与冲突请求正文相同。
+    ConflictApprovalMatchesRequest,
+}
+
+impl fmt::Display for InterestResponseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::SubscriptionMismatch => "兴趣处理结果与批准上下文属于不同订阅",
+            Self::AcceptedWithoutApproval => "接纳结果缺少当前有效批准",
+            Self::AcceptedVersionMismatch => "接纳结果的批准版本与处理版本不一致",
+            Self::AcceptedApprovalMismatch => "接纳结果的批准上下文与原始请求不一致",
+            Self::RejectedApprovalNotOlder => "拒绝结果的有效批准未早于处理版本",
+            Self::ConflictApprovalAfterProcessedVersion => "版本冲突结果的有效批准晚于处理版本",
+            Self::ConflictApprovalMatchesRequest => "版本冲突结果的有效批准与冲突正文相同",
+        })
+    }
+}
+
+impl std::error::Error for InterestResponseError {}
 
 /// 持有账元数据未满足规范摘要的输入合同。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

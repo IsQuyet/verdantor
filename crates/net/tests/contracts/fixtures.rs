@@ -5,8 +5,9 @@ use std::{
 
 use content::{CompiledContent, ContentChunk, compile};
 use net::{
-    BatchChange, BatchId, BatchManifest, ChunkResult, LocalLimits, QueueLimits, ServerControl,
-    SessionId, SubscriptionId,
+    BatchChange, BatchId, BatchManifest, ChunkResult, InterestApproval, InterestCapacity,
+    InterestRequest, InterestVersion, LocalLimits, QueueLimits, ServerControl, SessionId,
+    SubscriptionId,
 };
 use space::{ChunkKey, SpaceId};
 use voxel::{ChunkData, NaturalId, NaturalSample, VoxelSample};
@@ -31,6 +32,26 @@ pub(super) fn batch(serial: u64) -> BatchId {
 
 pub(super) fn key(x: i64) -> ChunkKey {
     ChunkKey::new(SpaceId(1), [x, 0, 0]).unwrap()
+}
+
+pub(super) fn interest_request(version: u64) -> InterestRequest {
+    InterestRequest::new(
+        InterestVersion::new(NonZeroU64::new(version).unwrap()),
+        key(0),
+        8,
+        2,
+        4,
+        3,
+        InterestCapacity::new(128, 64, 256),
+    )
+}
+
+pub(super) fn approval(version: u64) -> InterestApproval {
+    approval_for(subscription(), version)
+}
+
+pub(super) fn approval_for(subscription: SubscriptionId, version: u64) -> InterestApproval {
+    InterestApproval::from_request(subscription, interest_request(version), 8, 4).unwrap()
 }
 
 pub(super) fn queue(messages: usize, bytes: usize) -> QueueLimits {
@@ -63,6 +84,7 @@ pub(super) fn manifest(serial: u64) -> ServerControl {
             BatchChange::Snapshot {
                 at: CommitPoint::baseline(run()),
             },
+            approval(1),
             vec![key(0)],
         )
         .unwrap(),

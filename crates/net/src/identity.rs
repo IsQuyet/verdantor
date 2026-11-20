@@ -19,6 +19,36 @@ impl SessionId {
     }
 }
 
+/// 一次订阅需求的版本，同一订阅内严格递增、不得使用零或回绕；耗尽后须结束该订阅的版本序列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InterestVersion(NonZeroU64);
+
+impl InterestVersion {
+    /// 由调用者分配的非零版本构造。
+    #[must_use]
+    pub const fn new(value: NonZeroU64) -> Self {
+        Self(value)
+    }
+
+    /// 版本数值。
+    #[must_use]
+    pub const fn get(self) -> NonZeroU64 {
+        self.0
+    }
+
+    /// 取得下一个不回绕的订阅需求版本。
+    #[must_use]
+    pub const fn checked_next(self) -> Option<Self> {
+        match self.0.get().checked_add(1) {
+            Some(value) => match NonZeroU64::new(value) {
+                Some(value) => Some(Self(value)),
+                None => None,
+            },
+            None => None,
+        }
+    }
+}
+
 /// 一次订阅生命周期，同会话内序号不得重用，局部重订阅不使其他订阅失效。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SubscriptionId {

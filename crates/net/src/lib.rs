@@ -15,13 +15,18 @@ mod transport;
 
 pub use audit::{AuditEnd, AuditOutcome, AuditStop};
 pub use cache::CacheEntry;
-pub use error::{HoldingError, ManifestError, ReceiveError};
+pub use error::{
+    HoldingError, InterestApprovalError, InterestResponseError, ManifestError, ReceiveError,
+};
 pub use holding::{
     HOLDING_DIGEST_VERSION, HoldingBoundary, HoldingDigest, HoldingDigestBuilder, HoldingEntry,
 };
-pub use identity::{AuditId, BatchId, SessionId, SubscriptionId};
+pub use identity::{AuditId, BatchId, InterestVersion, SessionId, SubscriptionId};
 pub use inventory::{HoldingInventory, HoldingInventoryBuilder};
 pub use limits::{LocalLimits, QueueLimits, ReceiveLimits};
 pub use local::{LocalClient, LocalServer, local_connection};
-pub use message::{BatchChange, BatchManifest, ChunkResult, ClientControl, ServerControl};
+pub use message::{
+    BatchChange, BatchManifest, ChunkResult, ClientControl, InterestApproval, InterestCapacity,
+    InterestOutcome, InterestRejection, InterestRequest, InterestResponse, ServerControl,
+};
 pub use transport::{ClientTransport, PayloadSharing, SendRejected, ServerTransport};

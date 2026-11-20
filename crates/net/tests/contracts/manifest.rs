@@ -12,10 +12,21 @@ fn manifest_rejects_duplicate_chunks_and_sorts_required_chunks() {
         at: CommitPoint::baseline(run()),
     };
     assert_eq!(
-        BatchManifest::new(batch(1), change, vec![key(0), key(0)]),
+        BatchManifest::new(
+            batch(1),
+            change,
+            super::fixtures::approval(1),
+            vec![key(0), key(0)]
+        ),
         Err(ManifestError::DuplicateChunk)
     );
-    let manifest = BatchManifest::new(batch(1), change, vec![key(1), key(-1), key(0)]).unwrap();
+    let manifest = BatchManifest::new(
+        batch(1),
+        change,
+        super::fixtures::approval(1),
+        vec![key(1), key(-1), key(0)],
+    )
+    .unwrap();
     assert_eq!(manifest.required(), [key(-1), key(0), key(1)]);
 }
 
@@ -23,20 +34,48 @@ fn manifest_rejects_duplicate_chunks_and_sorts_required_chunks() {
 #[test]
 fn range_handoffs_preserve_equal_cuts_and_reject_conflicting_membership() {
     let at = CommitPoint::new(run(), CommitSeq::new(2));
-    let manifest =
-        BatchManifest::range(batch(2), at, at, vec![key(2)], vec![key(1), key(0)]).unwrap();
+    let manifest = BatchManifest::range(
+        batch(2),
+        at,
+        at,
+        super::fixtures::approval(1),
+        vec![key(2)],
+        vec![key(1), key(0)],
+    )
+    .unwrap();
     assert_eq!(manifest.unmaintained(), [key(0), key(1)]);
     assert_eq!(manifest.required(), [key(2)]);
     assert_eq!(
-        BatchManifest::range(batch(2), at, at, vec![key(0)], vec![key(0)]),
+        BatchManifest::range(
+            batch(2),
+            at,
+            at,
+            super::fixtures::approval(1),
+            vec![key(0)],
+            vec![key(0)],
+        ),
         Err(ManifestError::ConflictingMembership)
     );
     assert_eq!(
-        BatchManifest::range(batch(2), at, at, vec![], vec![key(0), key(0)]),
+        BatchManifest::range(
+            batch(2),
+            at,
+            at,
+            super::fixtures::approval(1),
+            vec![],
+            vec![key(0), key(0)],
+        ),
         Err(ManifestError::DuplicateChunk)
     );
     assert_eq!(
-        BatchManifest::range(batch(2), at, CommitPoint::baseline(run()), vec![], vec![]),
+        BatchManifest::range(
+            batch(2),
+            at,
+            CommitPoint::baseline(run()),
+            super::fixtures::approval(1),
+            vec![],
+            vec![],
+        ),
         Err(ManifestError::InvalidProgress)
     );
 }
@@ -55,6 +94,7 @@ fn boxed_manifest_reuses_allocations_and_shares_membership_validation() {
             base: at,
             target: at,
         },
+        super::fixtures::approval(1),
         required,
         unmaintained,
     )
@@ -69,6 +109,7 @@ fn boxed_manifest_reuses_allocations_and_shares_membership_validation() {
     let duplicate = BatchManifest::from_boxed(
         batch(1),
         BatchChange::Snapshot { at },
+        super::fixtures::approval(1),
         vec![key(0), key(0)].into_boxed_slice(),
         Box::new([]),
     );
@@ -79,6 +120,7 @@ fn boxed_manifest_reuses_allocations_and_shares_membership_validation() {
             base: at,
             target: at,
         },
+        super::fixtures::approval(1),
         vec![key(0)].into_boxed_slice(),
         vec![key(0)].into_boxed_slice(),
     );
@@ -86,12 +128,41 @@ fn boxed_manifest_reuses_allocations_and_shares_membership_validation() {
     assert_eq!(BatchManifest::heap_bytes_for_counts(usize::MAX, 1), None);
 }
 
+// 每个冻结清单保留同订阅的有效批准快照，不能借用其他订阅的批准。
+#[test]
+fn manifest_freezes_approval_and_rejects_another_subscription() {
+    let at = CommitPoint::baseline(run());
+    let approval = super::fixtures::approval(3);
+    let manifest =
+        BatchManifest::new(batch(1), BatchChange::Snapshot { at }, approval, vec![]).unwrap();
+    assert_eq!(manifest.approval(), approval);
+
+    let other = net::SubscriptionId::new(
+        net::SessionId::new(uuid::Uuid::from_u128(99)),
+        std::num::NonZeroU64::MIN,
+    );
+    assert_eq!(
+        BatchManifest::new(
+            batch(2),
+            BatchChange::Snapshot { at },
+            super::fixtures::approval_for(other, 3),
+            vec![],
+        ),
+        Err(ManifestError::ApprovalSubscriptionMismatch)
+    );
+}
+
 // 增量只允许同运行且严格前进
 #[test]
 fn delta_requires_same_run_and_strict_forward_progress() {
     let base = CommitPoint::baseline(run());
     for target in [base, CommitPoint::new(run(), CommitSeq::new(1))] {
-        let result = BatchManifest::new(batch(1), BatchChange::Delta { base, target }, vec![]);
+        let result = BatchManifest::new(
+            batch(1),
+            BatchChange::Delta { base, target },
+            super::fixtures::approval(1),
+            vec![],
+        );
         assert_eq!(result.is_ok(), target != base);
     }
     let target = CommitPoint::baseline(WorldRun {
@@ -99,7 +170,12 @@ fn delta_requires_same_run_and_strict_forward_progress() {
         ..run()
     });
     assert_eq!(
-        BatchManifest::new(batch(1), BatchChange::Delta { base, target }, vec![]),
+        BatchManifest::new(
+            batch(1),
+            BatchChange::Delta { base, target },
+            super::fixtures::approval(1),
+            vec![],
+        ),
         Err(ManifestError::State(StateError::RunMismatch)),
     );
 }

@@ -198,13 +198,16 @@ fn range_membership_heap_is_charged_at_exact_queue_boundary() {
         batch(2),
         at,
         at,
+        super::fixtures::approval(1),
         vec![super::fixtures::key(2)],
         vec![super::fixtures::key(0), super::fixtures::key(1)],
     )
     .unwrap();
     assert_eq!(
         manifest.heap_bytes(),
-        2 * size_of::<Box<[space::ChunkKey]>>() + 3 * size_of::<space::ChunkKey>()
+        2 * size_of::<Box<[space::ChunkKey]>>()
+            + 3 * size_of::<space::ChunkKey>()
+            + size_of::<net::InterestApproval>()
     );
     let exact = size_of::<ServerControl>() + manifest.heap_bytes();
     for capacity in [exact - 1, exact] {
@@ -626,4 +629,66 @@ fn full_entry_queue_returns_reserved_bytes_on_each_failed_send() {
     client
         .try_send(ClientControl::Cancel(subscription()))
         .unwrap();
+}
+
+// 版本化需求按内联消息尺寸计费，兴趣结果另计其固定 Box 对象的 Rust 留存尺寸。
+#[test]
+fn interest_messages_count_inline_values_at_exact_queue_boundaries() {
+    let request = super::fixtures::interest_request(1);
+    let requests = [
+        ClientControl::Subscribe {
+            subscription: subscription(),
+            request,
+        },
+        ClientControl::UpdateInterest {
+            subscription: subscription(),
+            request,
+        },
+    ];
+    let request_bytes = size_of::<ClientControl>();
+    for request in requests {
+        assert_client_control_receive_boundary(&request, request_bytes);
+        for capacity in [request_bytes - 1, request_bytes] {
+            let (mut client, mut server) = local_connection(limits(2, capacity));
+            let sent = client.try_send(request.clone());
+            if capacity == request_bytes {
+                sent.unwrap();
+                assert_eq!(
+                    server
+                        .try_receive(super::fixtures::receive_limits())
+                        .unwrap(),
+                    request
+                );
+            } else {
+                assert!(matches!(sent, Err(SendRejected::TooLarge(_))));
+            }
+        }
+    }
+
+    let approval = super::fixtures::approval(1);
+    let response = net::InterestResponse::new(
+        subscription(),
+        super::fixtures::interest_request(1),
+        net::InterestOutcome::Accepted,
+        Some(approval),
+    )
+    .unwrap();
+    let control = ServerControl::InterestResult(Box::new(response));
+    let response_bytes = size_of::<ServerControl>() + size_of::<net::InterestResponse>();
+    assert_server_control_receive_boundary(&control, response_bytes);
+    for capacity in [response_bytes - 1, response_bytes] {
+        let (mut client, mut server) = local_connection(limits(2, capacity));
+        let sent = server.try_send_control(control.clone());
+        if capacity == response_bytes {
+            sent.unwrap();
+            assert_eq!(
+                client
+                    .try_receive_control(super::fixtures::receive_limits())
+                    .unwrap(),
+                control
+            );
+        } else {
+            assert!(matches!(sent, Err(SendRejected::TooLarge(_))));
+        }
+    }
 }

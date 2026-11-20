@@ -38,6 +38,7 @@ impl Message for ServerControl {
     fn retained_bytes(&self) -> Option<usize> {
         let extra = match self {
             Self::Manifest(manifest) => manifest.heap_bytes(),
+            Self::InterestResult(response) => size_of_val(response.as_ref()),
             Self::CachedTarget { target, .. } => {
                 let usage = target.memory_usage();
                 usage.inline_bytes.checked_add(usage.heap_bytes)?
