@@ -20,7 +20,96 @@ const _: () = assert!(NATURAL_HALO > 0 && NATURAL_HALO as i64 <= CHUNK_EDGE);
 #[derive(Clone, Copy)]
 struct AxisSample {
     world: i64,
-    chunk: usize,
+    chunk: u8,
+    brick: u8,
+    local: u8,
+}
+
+#[derive(Clone, Copy)]
+struct AxisSpan {
+    start: usize,
+    end: usize,
+    chunk: u8,
+}
+
+struct AxisSpans<'a> {
+    samples: &'a [AxisSample; NATURAL_SAMPLE_EDGE],
+    start: usize,
+}
+
+struct NaturalDecodeOutput<'a> {
+    axes: &'a [[AxisSample; NATURAL_SAMPLE_EDGE]; 3],
+    space_id: space::SpaceId,
+    samples: &'a mut [NaturalSample],
+    sides: [bool; 2],
+}
+
+impl NaturalDecodeOutput<'_> {
+    fn copy_uniform(&mut self, sample: NaturalSample, [x, y, z]: [AxisSpan; 3]) {
+        self.sides[usize::from(sample.is_inside())] = true;
+        for z_index in z.start..z.end {
+            for y_index in y.start..y.end {
+                let output_start =
+                    x.start + NATURAL_SAMPLE_EDGE * (y_index + NATURAL_SAMPLE_EDGE * z_index);
+                self.samples[output_start..output_start + (x.end - x.start)].fill(sample);
+            }
+        }
+    }
+
+    fn copy_mixed(
+        &mut self,
+        brick: &voxel::NaturalBrick,
+        [x, y, z]: [AxisSpan; 3],
+    ) -> Result<(), MeshError> {
+        for z_index in z.start..z.end {
+            for y_index in y.start..y.end {
+                for x_index in x.start..x.end {
+                    let source = WorldPos::new(
+                        self.space_id,
+                        [
+                            self.axes[0][x_index].world,
+                            self.axes[1][y_index].world,
+                            self.axes[2][z_index].world,
+                        ],
+                    );
+                    let Ok(index) = voxel::BrickIndex::from_coords([
+                        self.axes[0][x_index].local,
+                        self.axes[1][y_index].local,
+                        self.axes[2][z_index].local,
+                    ]) else {
+                        return Err(MeshError::MissingSample(MissingSample { source }));
+                    };
+                    let sample = brick.get(index);
+                    self.sides[usize::from(sample.is_inside())] = true;
+                    let output_index =
+                        x_index + NATURAL_SAMPLE_EDGE * (y_index + NATURAL_SAMPLE_EDGE * z_index);
+                    self.samples[output_index] = sample;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Iterator for AxisSpans<'_> {
+    type Item = AxisSpan;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let first = *self.samples.get(self.start)?;
+        let start = self.start;
+        self.start += 1;
+        while let Some(sample) = self.samples.get(self.start) {
+            if sample.chunk != first.chunk || sample.brick != first.brick {
+                break;
+            }
+            self.start += 1;
+        }
+        Some(AxisSpan {
+            start,
+            end: self.start,
+            chunk: first.chunk,
+        })
+    }
 }
 
 /// 已从同一不可变输入组取得的基础 Chunk 及合法邻域，不持有运行时查询器。
@@ -185,7 +274,7 @@ impl ChunkNeighborhood {
             })
     }
 
-    /// 批量读取完整自然边带并登记实际 Brick，复用三轴延拓寻址。
+    /// 按 x-major 顺序批量读取完整自然边带并登记实际 Brick，复用三轴延拓寻址。
     ///
     /// 返回边带是否同时包含阈值两侧，空结果仍完成全部读取登记。
     ///
@@ -197,7 +286,54 @@ impl ChunkNeighborhood {
         output: &mut Vec<NaturalSample>,
         sources: &mut SourceManifest,
     ) -> Result<bool, MeshError> {
-        let mut axes = [[AxisSample { world: 0, chunk: 0 }; NATURAL_SAMPLE_EDGE]; 3];
+        let result = self.decode_natural_inner(output, sources);
+        if result.is_err() {
+            output.clear();
+        }
+        result
+    }
+
+    fn decode_natural_inner(
+        &self,
+        output: &mut Vec<NaturalSample>,
+        sources: &mut SourceManifest,
+    ) -> Result<bool, MeshError> {
+        let axes = self.natural_axes()?;
+        output.clear();
+        output.resize(NATURAL_SAMPLE_EDGE.pow(3), NaturalSample::AIR);
+        let mut decoded = NaturalDecodeOutput {
+            axes: &axes,
+            space_id: self.key().space(),
+            samples: output,
+            sides: [false; 2],
+        };
+        for z in (AxisSpans {
+            samples: &axes[2],
+            start: 0,
+        }) {
+            for y in (AxisSpans {
+                samples: &axes[1],
+                start: 0,
+            }) {
+                for x in (AxisSpans {
+                    samples: &axes[0],
+                    start: 0,
+                }) {
+                    self.copy_brick_span([x, y, z], sources, &mut decoded)?;
+                }
+            }
+        }
+        // 只在完整边带已知且整体同侧时省去连面扫描，不用所属格的材料占用代替几何覆盖。
+        Ok(decoded.sides.into_iter().all(|seen| seen))
+    }
+
+    fn natural_axes(&self) -> Result<[[AxisSample; NATURAL_SAMPLE_EDGE]; 3], MeshError> {
+        let mut axes = [[AxisSample {
+            world: 0,
+            chunk: 0,
+            brick: 0,
+            local: 0,
+        }; NATURAL_SAMPLE_EDGE]; 3];
         let min = -i32::from(NATURAL_HALO);
         let max = CHUNK_EDGE_I32 + i32::from(NATURAL_HALO);
         // 边界扩展仍由同一取样规则决定，只把可分离的三轴寻址从逐格热路径移出。
@@ -208,50 +344,58 @@ impl ChunkNeighborhood {
                 let source_pos = self.natural_source(at)?;
                 let chunk = ChunkKey::containing(source_pos);
                 let offset = chunk.coords()[axis] - self.key().coords()[axis];
-                let source = OFFSETS.iter().position(|&value| value == offset).ok_or(
-                    MeshError::MissingSample(MissingSample { source: source_pos }),
-                )?;
+                let source = OFFSETS
+                    .iter()
+                    .position(|&value| value == offset)
+                    .and_then(|source| u8::try_from(source).ok())
+                    .ok_or(MeshError::MissingSample(MissingSample {
+                        source: source_pos,
+                    }))?;
+                let (position, local) = ChunkIndex::containing(source_pos).split();
                 *sample = AxisSample {
                     world: source_pos.coords[axis],
                     chunk: source,
+                    brick: position.coords()[axis],
+                    local: local.coords()[axis],
                 };
             }
         }
-        output.clear();
-        output.reserve(NATURAL_SAMPLE_EDGE.pow(3));
-        let mut sides = [false; 2];
-        let mut recorded = [0_u64; SOURCE_COUNT];
-        for &z in &axes[2] {
-            for &y in &axes[1] {
-                let rows: [Option<&ChunkSnapshot>; OFFSETS.len()] =
-                    std::array::from_fn(|x| self.source_slot([x, y.chunk, z.chunk]));
-                for &x in &axes[0] {
-                    let pos = WorldPos::new(self.key().space(), [x.world, y.world, z.world]);
-                    let snapshot = rows[x.chunk]
-                        .ok_or(MeshError::MissingSample(MissingSample { source: pos }))?;
-                    let (position, index) = ChunkIndex::containing(pos).split();
-                    let mask = 1 << position.linear();
-                    let source_slot = slot([x.chunk, y.chunk, z.chunk]);
-                    if recorded[source_slot] & mask == 0 {
-                        sources
-                            .record_brick(snapshot, ColumnKind::Natural, position)
-                            .map_err(|error| MeshError::Source {
-                                key: snapshot.key(),
-                                error,
-                            })?;
-                        recorded[source_slot] |= mask;
-                    }
-                    let sample = match snapshot.data().data().natural_brick(position) {
-                        BrickView::Uniform(sample) => sample,
-                        BrickView::Mixed(brick) => brick.get(index),
-                    };
-                    sides[usize::from(sample.is_inside())] = true;
-                    output.push(sample);
-                }
-            }
+        Ok(axes)
+    }
+
+    fn copy_brick_span(
+        &self,
+        [x, y, z]: [AxisSpan; 3],
+        sources: &mut SourceManifest,
+        decoded: &mut NaturalDecodeOutput<'_>,
+    ) -> Result<(), MeshError> {
+        let start = WorldPos::new(
+            self.key().space(),
+            [
+                decoded.axes[0][x.start].world,
+                decoded.axes[1][y.start].world,
+                decoded.axes[2][z.start].world,
+            ],
+        );
+        let Some(snapshot) = self.source_slot([
+            usize::from(x.chunk),
+            usize::from(y.chunk),
+            usize::from(z.chunk),
+        ]) else {
+            return Err(MeshError::MissingSample(MissingSample { source: start }));
+        };
+        let (position, _) = ChunkIndex::containing(start).split();
+        sources
+            .record_brick(snapshot, ColumnKind::Natural, position)
+            .map_err(|error| MeshError::Source {
+                key: snapshot.key(),
+                error,
+            })?;
+        match snapshot.data().data().natural_brick(position) {
+            BrickView::Uniform(sample) => decoded.copy_uniform(sample, [x, y, z]),
+            BrickView::Mixed(brick) => decoded.copy_mixed(brick, [x, y, z])?,
         }
-        // 只在完整边带已知且整体同侧时省去连面扫描，不用所属格的材料占用代替几何覆盖。
-        Ok(sides.into_iter().all(|seen| seen))
+        Ok(())
     }
 
     fn source_slot(&self, coords: [usize; 3]) -> Option<&ChunkSnapshot> {
@@ -323,9 +467,52 @@ mod tests {
     use content::{ContentChunk, PackSource, compile};
     use space::SpaceId;
     use voxel::{ChunkData, VoxelSample};
-    use world_state::{GenerationId, RunEpoch, WorldId, WorldRun};
+    use world_state::{
+        ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch, WorldId, WorldRun,
+    };
 
     use super::*;
+
+    fn changed_brick(snapshot: &ChunkSnapshot, position: voxel::BrickPosition) -> ChunkSnapshot {
+        let sequence = CommitSeq::new(1);
+        let mut masks = [0; 3];
+        masks[ColumnKind::Natural.index()] = 1 << position.linear();
+        let mut columns = snapshot.column_versions();
+        columns[ColumnKind::Natural.index()] = ColumnVersion::from_commit(sequence);
+        ChunkSnapshot::new(
+            snapshot.key(),
+            snapshot.generation(),
+            snapshot.data().clone(),
+            columns,
+            CommitPoint::new(snapshot.changed_at().run(), sequence),
+            snapshot.brick_changes().advanced(sequence, masks).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn assert_sources_equal(
+        input: &ChunkNeighborhood,
+        actual: &SourceManifest,
+        expected: &SourceManifest,
+    ) {
+        for snapshot in std::iter::once(&input.root).chain(input.neighbors.iter().flatten()) {
+            for position in voxel::BrickPosition::all() {
+                let changed = changed_brick(snapshot, position);
+                let matches = |sources: &SourceManifest| {
+                    sources.matches(|key| {
+                        if key == changed.key() {
+                            Lookup::Known(&changed)
+                        } else {
+                            input
+                                .snapshot(key)
+                                .map_or(Lookup::NotResident, Lookup::Known)
+                        }
+                    })
+                };
+                assert_eq!(matches(actual), matches(expected));
+            }
+        }
+    }
 
     // 批量自然边带逐点等于统一取样且覆盖世界两端和混合轴端点。
     #[test]
@@ -346,9 +533,15 @@ mod tests {
         };
         for coords in [
             [0; 3],
+            [13, -29, 77],
             [i64::MIN; 3],
             [i64::MAX; 3],
             [i64::MIN, 0, i64::MAX],
+            [i64::MIN, 0, 0],
+            [i64::MAX, 0, 0],
+            [i64::MIN, i64::MAX, 0],
+            [i64::MAX, i64::MIN, 0],
+            [0, i64::MAX, i64::MIN],
         ] {
             let root = ChunkKey::containing(WorldPos::new(SpaceId(1), coords));
             let input = ChunkNeighborhood::gather(root, |key| {
@@ -379,6 +572,7 @@ mod tests {
             let mut sources = input.new_sources();
             let may_cross = input.decode_natural(&mut actual, &mut sources).unwrap();
             let mut expected = Vec::new();
+            let mut expected_sources = input.new_sources();
             let min = -i32::from(NATURAL_HALO);
             let max = CHUNK_EDGE_I32 + i32::from(NATURAL_HALO);
             for z in min..max {
@@ -386,7 +580,7 @@ mod tests {
                     for x in min..max {
                         expected.push(
                             input
-                                .natural([x, y, z], &mut input.new_sources())
+                                .natural([x, y, z], &mut expected_sources)
                                 .unwrap()
                                 .sample,
                         );
@@ -394,6 +588,7 @@ mod tests {
                 }
             }
             assert_eq!(actual, expected);
+            assert_sources_equal(&input, &sources, &expected_sources);
             assert_eq!(
                 may_cross,
                 expected.iter().any(|sample| sample.is_inside())

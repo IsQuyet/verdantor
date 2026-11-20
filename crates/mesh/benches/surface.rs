@@ -2,7 +2,7 @@
 
 use std::{num::NonZeroU16, sync::Arc};
 
-use content::{ContentChunk, PackSource, compile};
+use content::{ContentChunk, PackSource, SOURCE_FORMAT_VERSION, compile};
 use divan::{Bencher, black_box};
 use mesh::{
     ChunkNeighborhood, MarchingScratch, NaturalMesh, RawNeighborhood, RawScratch, SurfaceScratch,
@@ -67,7 +67,7 @@ fn raw_neighborhood(fixture: Fixture) -> RawNeighborhood {
 }
 fn sources(fixture: Fixture) -> (ChunkKey, impl FnMut(ChunkKey) -> Lookup<ChunkSnapshot>) {
     let source = PackSource::parse(
-        r#"{"format_version":4,"id":"bench","dependencies":[]}"#,
+        &format!(r#"{{"format_version":{SOURCE_FORMAT_VERSION},"id":"bench","dependencies":[]}}"#),
         r#"[{"operation":"define","id":"bench:rock","definition":{"kind":"natural"}}]"#,
     )
     .unwrap();
@@ -150,6 +150,17 @@ fn measure_raw(bencher: Bencher, fixture: Fixture) {
     bencher.bench_local(|| raw_natural_cubes(black_box(&input), black_box(&mut scratch)).unwrap());
 }
 
+fn measure_decode(bencher: Bencher, fixture: Fixture) {
+    let input = neighborhood(fixture);
+    let mut output = Vec::new();
+    bencher.bench_local(|| {
+        let mut sources = input.new_sources();
+        input
+            .decode_natural(black_box(&mut output), &mut sources)
+            .unwrap()
+    });
+}
+
 #[divan::bench(sample_count = 100)]
 fn air_raw(bencher: Bencher) {
     measure_raw(bencher, Fixture::Air);
@@ -199,4 +210,21 @@ fn plane(bencher: Bencher) {
 #[divan::bench(sample_count = 100)]
 fn cavity(bencher: Bencher) {
     measure(bencher, Fixture::Cavity);
+}
+
+#[divan::bench(sample_count = 100)]
+fn air_decode(bencher: Bencher) {
+    measure_decode(bencher, Fixture::Air);
+}
+#[divan::bench(sample_count = 100)]
+fn rock_uniform_decode(bencher: Bencher) {
+    measure_decode(bencher, Fixture::Rock);
+}
+#[divan::bench(sample_count = 100)]
+fn plane_decode(bencher: Bencher) {
+    measure_decode(bencher, Fixture::Plane);
+}
+#[divan::bench(sample_count = 100)]
+fn cavity_decode(bencher: Bencher) {
+    measure_decode(bencher, Fixture::Cavity);
 }
