@@ -15,6 +15,13 @@ pub enum ResidencyError {
         /// 配置的最大工作项数。
         limit: usize,
     },
+    /// 加载并集、滞回保护驻留与当前加载器无法恢复驻留的去重并集超过驻留数预算。
+    ///
+    /// 兴趣替换和发布均在修改任何事实前拒绝；可恢复基线的实际退休继续按预算推进。
+    ResidencyBudget {
+        /// 配置的最大驻留 Chunk 数。
+        limit: usize,
+    },
     /// 受检空间运算失败。
     Space(SpaceError),
     /// 世界运行或耐久来源不匹配。
@@ -72,6 +79,12 @@ impl fmt::Display for ResidencyError {
             Self::InvalidRetention => formatter.write_str("滞回范围必须完整包含同空间的加载范围"),
             Self::InterestBudget { limit } => {
                 write!(formatter, "兴趣请求工作量超过 {limit} 项预算")
+            }
+            Self::ResidencyBudget { limit } => {
+                write!(
+                    formatter,
+                    "必须保留或加载的 Chunk 并集超过 {limit} 项驻留预算"
+                )
             }
             Self::Space(error) => write!(formatter, "驻留空间计算失败：{error}"),
             Self::State(error) => write!(formatter, "驻留来源不匹配：{error}"),

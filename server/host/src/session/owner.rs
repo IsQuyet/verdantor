@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, num::NonZeroU64, time::Instant};
 
 use net::{AuditId, ClientControl, ReceiveError, ServerTransport, SessionId, SubscriptionId};
 use space::{ChunkKey, ChunkRange, VoxelBox};
-use world::{InterestId, Residency};
+use world::{InterestId, InterestOrder, Residency};
 use worldgen::Generator;
 
 use super::{delivery::Delivery, preparation::PreparationTicket, scheduling::SendScheduler};
@@ -589,7 +589,13 @@ impl Session {
             .ok_or(DisconnectReason::InvalidRequest)?;
         let interest = InterestId(*next_interest);
         residency
-            .set_interest(interest, load, retention, priority)
+            .set_interest(
+                interest,
+                load,
+                retention,
+                priority,
+                InterestOrder::RangeMidpoint,
+            )
             .map_err(DisconnectReason::Request)?;
         if residency.desired_len() > resident_limit {
             residency.remove_interest(interest);

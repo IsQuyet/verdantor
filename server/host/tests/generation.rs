@@ -14,7 +14,7 @@ use host::{GenerationEvent, GenerationExecutor, SubmitError};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use space::{ChunkKey, RegionId, SpaceId, VoxelBox, WorldPos};
 use voxel::{ChunkData, ChunkIndex, VoxelSample};
-use world::{GenerationJob, InstallOutcome, InterestId, Residency, ResidencyLimits};
+use world::{GenerationJob, InstallOutcome, InterestId, InterestOrder, Residency, ResidencyLimits};
 use world_state::{GenerationId, RunEpoch, WorldId, WorldRun};
 use worldgen::{DensityBounds, Generator};
 
@@ -153,7 +153,13 @@ fn requests_in(
     let last = ChunkKey::new(SpaceId(1), [count - 1, 0, 0]).unwrap();
     let bounds = VoxelBox::new(first.origin(), RegionId::from(last).max_inclusive()).unwrap();
     residency
-        .set_interest(InterestId(1), bounds, bounds, 0)
+        .set_interest(
+            InterestId(1),
+            bounds,
+            bounds,
+            0,
+            InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     let jobs = residency.load_requests(usize::MAX).unwrap();
     (residency, jobs)

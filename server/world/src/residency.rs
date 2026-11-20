@@ -12,7 +12,7 @@ use world_state::{ChunkSnapshot, CommitPoint, SavedWatermark, StateError, WorldR
 use worldgen::Generator;
 
 use crate::{
-    ChunkUpdate, GenerationCompletion, GenerationJob, InterestId, ResidencyError,
+    ChunkUpdate, GenerationCompletion, GenerationJob, InterestId, InterestOrder, ResidencyError,
     interest::Interest,
     publication,
     task::{JobOutput, RunScope},
@@ -28,7 +28,10 @@ pub struct ResidencyLimits {
     pub max_interest_work: NonZeroUsize,
     /// 尚未交回结果的物理任务上限，取消需求不会提前释放此容量。
     pub max_in_flight: NonZeroUsize,
-    /// 最多同时保留的驻留 Chunk 数。
+    /// 必须加载或保留的去重 Chunk 并集上限，同时约束实际驻留与物理在途任务总数。
+    ///
+    /// 接纳并集包含全部活动加载成员、任一滞回内的现有驻留，以及当前加载器无法恢复的
+    /// 现有驻留；实际退休前的额外基线驻留继续占用调度槽位。
     pub max_resident_chunks: NonZeroUsize,
     /// 按每个 `ChunkData` 可达内存之和计费的载荷预算。
     ///
@@ -440,35 +443,53 @@ impl<G: Generator + 'static> Residency<G> {
             .into_iter()
             .map(|change| change.finish(at))
             .collect::<Result<Vec<_>, _>>()?;
+        self.check_residency_budget(self.interests.values(), &snapshots)?;
         let published_keys = self.slots.replace_batch(snapshots, self.limits)?;
         self.published = at;
         self.register_interest_changes(published_keys);
         Ok(Some(at))
     }
 
-    /// 设置一个兴趣来源的加载与滞回范围，较小的 priority 优先，随后按距离排序。
+    /// 原子替换一个兴趣的加载、滞回与排序事实，较小的 `priority` 优先。
     ///
-    /// 加载范围覆盖的 Chunk 以来源引用计数形成并集，重叠来源不会重复生成。
-    /// 替换只访问量化后范围的进出成员，交集保留当前任务与失败状态。
-    /// 每个来源的完整加载工作量仍独立计费，派发按最新范围与优先级评分。
+    /// 加载成员以来源引用计数形成并集，重叠来源不会重复生成。`order` 独立于范围：
+    /// 一般范围工作可用盒中点，观察需求传入批准的 Chunk 中心，范围裁剪后仍按该中心评分。
+    /// 成员更新只访问量化后范围的进出差量，交集保留当前任务、失败状态及检查义务。
+    /// 每个来源的完整加载工作量独立计费。
+    ///
+    /// 接纳先检查候选全部加载成员、任一候选滞回范围内的现有驻留以及加载器无法恢复的
+    /// 现有驻留的去重并集。只枚举受工作预算约束的加载范围与有界驻留表，滞回只做包含查询。
+    /// 成功后实际退休和生成仍分步推进，驻留与物理在途任务继续共同占用实际槽位。
     ///
     /// # Errors
     ///
-    /// 滞回范围不包含加载范围、空间错误或总请求工作量超预算时，保留原状态。
+    /// 滞回范围未包含加载范围、显式中心跨空间、总工作量或候选驻留并集超预算时，
+    /// 完整保留原兴趣、检查义务、引用计数、快照及任务事实。
     pub fn set_interest(
         &mut self,
         id: InterestId,
         load: VoxelBox,
         retention: VoxelBox,
         priority: u8,
+        order: InterestOrder,
     ) -> Result<(), ResidencyError> {
         let limit = self.limits.max_interest_work.get();
-        let mut replacement = Interest::prepare(load, retention, priority, limit)?;
+        let mut replacement = Interest::prepare(load, retention, priority, order, limit)?;
         let previous = self.interests.get(&id);
-        let existing = self.interest_work - previous.map_or(0, |interest| interest.count);
-        if replacement.count > limit - existing {
-            return Err(ResidencyError::InterestBudget { limit });
-        }
+        let existing = self
+            .interest_work
+            .checked_sub(previous.map_or(0, |interest| interest.count))
+            .ok_or(ResidencyError::InterestBudget { limit })?;
+        let interest_work = existing
+            .checked_add(replacement.count)
+            .filter(|&work| work <= limit)
+            .ok_or(ResidencyError::InterestBudget { limit })?;
+        let candidate_interests = self
+            .interests
+            .iter()
+            .filter_map(|(&other_id, interest)| (other_id != id).then_some(interest))
+            .chain(std::iter::once(&replacement));
+        self.check_residency_budget(candidate_interests, &[])?;
         let entering = replacement
             .load
             .difference(previous.map(|interest| &interest.load));
@@ -500,8 +521,56 @@ impl<G: Generator + 'static> Residency<G> {
         {
             replacement.pending_checks.shrink_to_fit();
         }
-        self.interest_work = existing + replacement.count;
+        self.interest_work = interest_work;
         self.interests.insert(id, replacement);
+        Ok(())
+    }
+
+    // 当前恢复路径只有同一生成输入的基线；持久水位和载荷外观均不提供历史恢复能力。
+    // 兴趣接纳、候选发布与实际卸载共同消费这个加载器能力判断。
+    fn can_reload(&self, snapshot: &ChunkSnapshot) -> bool {
+        snapshot.changed_at() == CommitPoint::baseline(self.run_id())
+            && snapshot.generation() == self.generator.input_id(snapshot.key().space())
+            && snapshot.data().content().id() == self.generator.content().id()
+    }
+
+    fn check_residency_budget<'a>(
+        &self,
+        interests: impl Iterator<Item = &'a Interest> + Clone,
+        replacements: &[ChunkSnapshot],
+    ) -> Result<(), ResidencyError> {
+        // 替换来自已经校验的唯一驻留目标，映射与候选集合均受驻留数上限约束。
+        let replacements: HashMap<_, _> = replacements
+            .iter()
+            .map(|snapshot| (snapshot.key(), snapshot))
+            .collect();
+        let retention_interests = interests.clone();
+        let protected_residents = self.slots.entries.iter().filter_map(|(&key, slot)| {
+            let Slot::Resident(resident) = slot else {
+                return None;
+            };
+            let snapshot = replacements
+                .get(&key)
+                .copied()
+                .unwrap_or(&resident.snapshot);
+            (!self.can_reload(snapshot)
+                || retention_interests
+                    .clone()
+                    .any(|interest| interest.retention.contains(key)))
+            .then_some(key)
+        });
+        let loads = interests.flat_map(|interest| interest.load.keys());
+        let limit = self.limits.max_resident_chunks.get();
+        let mut required = HashSet::new();
+        for key in loads.chain(protected_residents) {
+            if !required.contains(&key) {
+                // 在插入下一成员前拒绝，集合长度始终 <= limit，也无需计算可能溢出的总和。
+                if required.len() == limit {
+                    return Err(ResidencyError::ResidencyBudget { limit });
+                }
+                required.insert(key);
+            }
+        }
         Ok(())
     }
 
@@ -724,7 +793,7 @@ impl<G: Generator + 'static> Residency<G> {
                 let Slot::Resident(data) = slot else {
                     return None;
                 };
-                (data.snapshot.changed_at().seq() == world_state::CommitSeq::BASELINE
+                (self.can_reload(&data.snapshot)
                     && !self
                         .interests
                         .values()
@@ -848,14 +917,20 @@ mod tests {
         )
         .unwrap();
         directory
-            .set_interest(InterestId(1), bounds, bounds, 0)
+            .set_interest(
+                InterestId(1),
+                bounds,
+                bounds,
+                0,
+                InterestOrder::RangeMidpoint,
+            )
             .unwrap();
     }
 
     // 生产路径的成员登记工作量只等于进出差量，未消费集合连续移动后仍受当前加载体积约束。
     #[test]
     fn pending_membership_work_visits_only_entering_and_leaving_keys() {
-        let mut directory = shared_directory(1, 1_000_000, false);
+        let mut directory = shared_directory(1024, 1_000_000, false);
         directory.limits.max_interest_work = NonZeroUsize::new(2048).unwrap();
         let id = InterestId(1);
         directory
@@ -864,6 +939,7 @@ mod tests {
                 accounting_bounds(0, 1023),
                 accounting_bounds(0, 1025),
                 0,
+                InterestOrder::RangeMidpoint,
             )
             .unwrap();
         assert_eq!(directory.check_work.membership_keys, 1024);
@@ -874,6 +950,7 @@ mod tests {
                     accounting_bounds(min, min + 1023),
                     accounting_bounds(0, 1025),
                     0,
+                    InterestOrder::RangeMidpoint,
                 )
                 .unwrap();
             let interest = &directory.interests[&id];
@@ -897,6 +974,7 @@ mod tests {
                 accounting_bounds(2, 1025),
                 accounting_bounds(-5, 1030),
                 3,
+                InterestOrder::RangeMidpoint,
             )
             .unwrap();
         assert_eq!(directory.check_work.membership_keys, 1028);
@@ -910,7 +988,7 @@ mod tests {
     #[test]
     fn shrinking_load_reclaims_pending_capacity_without_losing_checks() {
         for target in [512, 2048] {
-            let mut directory = shared_directory(1, 1_000_000, false);
+            let mut directory = shared_directory(1024, 1_000_000, false);
             directory.limits.max_interest_work = NonZeroUsize::new(1024).unwrap();
             let id = InterestId(1);
             directory
@@ -919,6 +997,7 @@ mod tests {
                     accounting_bounds(0, 1023),
                     accounting_bounds(0, 1023),
                     0,
+                    InterestOrder::RangeMidpoint,
                 )
                 .unwrap();
             let original_capacity = directory.interests[&id].pending_checks.capacity();
@@ -929,6 +1008,7 @@ mod tests {
                     accounting_bounds(target, target),
                     accounting_bounds(target, target),
                     0,
+                    InterestOrder::RangeMidpoint,
                 )
                 .unwrap();
             let interest = &directory.interests[&id];
@@ -951,11 +1031,17 @@ mod tests {
     // 离开全部未消费键且没有新进入键时，空集合也释放旧分配。
     #[test]
     fn shrinking_load_releases_empty_pending_capacity() {
-        let mut directory = shared_directory(1, 1_000_000, false);
+        let mut directory = shared_directory(1024, 1_000_000, false);
         directory.limits.max_interest_work = NonZeroUsize::new(1024).unwrap();
         let id = InterestId(1);
         directory
-            .set_interest(id, accounting_bounds(0, 0), accounting_bounds(0, 0), 0)
+            .set_interest(
+                id,
+                accounting_bounds(0, 0),
+                accounting_bounds(0, 0),
+                0,
+                InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         directory.take_interest_changes(id).unwrap();
         directory
@@ -964,11 +1050,18 @@ mod tests {
                 accounting_bounds(0, 1023),
                 accounting_bounds(0, 1023),
                 0,
+                InterestOrder::RangeMidpoint,
             )
             .unwrap();
         assert_eq!(directory.interests[&id].pending_checks.len(), 1023);
         directory
-            .set_interest(id, accounting_bounds(0, 0), accounting_bounds(0, 0), 0)
+            .set_interest(
+                id,
+                accounting_bounds(0, 0),
+                accounting_bounds(0, 0),
+                0,
+                InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         assert_eq!(directory.interests[&id].pending_checks.capacity(), 0);
         assert_eq!(directory.take_interest_changes(id), Some(HashSet::new()));
@@ -978,7 +1071,7 @@ mod tests {
     // 生产登记按变化键与来源的笛卡尔积检查包含关系，无净变化和失败发布均不登记。
     #[test]
     fn changed_fact_registration_visits_interests_without_enumerating_load_members() {
-        let mut directory = shared_directory(1, 1_000_000, false);
+        let mut directory = shared_directory(1024, 1_000_000, false);
         directory.limits.max_interest_work = NonZeroUsize::new(2048).unwrap();
         directory
             .set_interest(
@@ -986,6 +1079,7 @@ mod tests {
                 accounting_bounds(0, 1023),
                 accounting_bounds(0, 1023),
                 2,
+                InterestOrder::RangeMidpoint,
             )
             .unwrap();
         directory
@@ -994,6 +1088,7 @@ mod tests {
                 accounting_bounds(0, 0),
                 accounting_bounds(0, 0),
                 0,
+                InterestOrder::RangeMidpoint,
             )
             .unwrap();
         let job = directory.load_requests(1).unwrap().pop().unwrap();
@@ -1066,12 +1161,24 @@ mod tests {
         let mut directory = shared_directory(2, 1_000_000, false);
         let id = InterestId(1);
         directory
-            .set_interest(id, accounting_bounds(0, 1), accounting_bounds(0, 1), 0)
+            .set_interest(
+                id,
+                accounting_bounds(0, 1),
+                accounting_bounds(0, 1),
+                0,
+                InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         fill_residents(&mut directory);
         directory.take_interest_changes(id).unwrap();
         directory
-            .set_interest(id, accounting_bounds(1, 1), accounting_bounds(1, 1), 0)
+            .set_interest(
+                id,
+                accounting_bounds(1, 1),
+                accounting_bounds(1, 1),
+                0,
+                InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         let before = directory.check_work.changed_interest_pairs;
         let saved = SavedWatermark::baseline(directory.run_id());
@@ -1093,7 +1200,13 @@ mod tests {
         let mut directory = shared_directory(4, 1_000_000, false);
         let initial = accounting_bounds(0, 2);
         directory
-            .set_interest(InterestId(1), initial, initial, 2)
+            .set_interest(
+                InterestId(1),
+                initial,
+                initial,
+                2,
+                InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         directory
             .slots
@@ -1113,7 +1226,13 @@ mod tests {
         .unwrap();
         let before = directory.stats();
         directory
-            .set_interest(InterestId(1), same_chunks, initial, 0)
+            .set_interest(
+                InterestId(1),
+                same_chunks,
+                initial,
+                0,
+                InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         assert_eq!(directory.stats(), before);
         assert_eq!(
@@ -1130,7 +1249,13 @@ mod tests {
         );
         let shifted = accounting_bounds(1, 3);
         directory
-            .set_interest(InterestId(1), shifted, shifted, 0)
+            .set_interest(
+                InterestId(1),
+                shifted,
+                shifted,
+                0,
+                InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         assert_eq!(directory.slots.pending(&accounting_key(0)), None);
         assert_eq!(
@@ -1159,12 +1284,24 @@ mod tests {
             let mut directory = shared_directory(4, 1_000_000, false);
             let bounds = accounting_bounds(0, 0);
             directory
-                .set_interest(InterestId(1), bounds, bounds, 0)
+                .set_interest(
+                    InterestId(1),
+                    bounds,
+                    bounds,
+                    0,
+                    InterestOrder::RangeMidpoint,
+                )
                 .unwrap();
             let old = directory.load_requests(1).unwrap().pop().unwrap();
             assert!(directory.remove_interest(InterestId(1)));
             directory
-                .set_interest(InterestId(1), bounds, bounds, 0)
+                .set_interest(
+                    InterestId(1),
+                    bounds,
+                    bounds,
+                    0,
+                    InterestOrder::RangeMidpoint,
+                )
                 .unwrap();
             let new = dispatch_new.then(|| directory.load_requests(1).unwrap().pop().unwrap());
             let expected = new
@@ -1203,7 +1340,13 @@ mod tests {
             let bounds = VoxelBox::new(pos, pos).unwrap();
             let key = ChunkKey::containing(pos);
             directory
-                .set_interest(InterestId(1), bounds, bounds, 0)
+                .set_interest(
+                    InterestId(1),
+                    bounds,
+                    bounds,
+                    0,
+                    InterestOrder::RangeMidpoint,
+                )
                 .unwrap();
             assert_eq!(directory.desired, HashMap::from([(key, 1)]));
             assert_eq!(directory.slots.queued, HashSet::from([key]));
@@ -1229,6 +1372,7 @@ mod tests {
                 accounting_bounds(0, 1),
                 accounting_bounds(0, 1),
                 0,
+                InterestOrder::RangeMidpoint,
             )
             .unwrap();
         directory
@@ -1237,6 +1381,7 @@ mod tests {
                 accounting_bounds(1, 2),
                 accounting_bounds(1, 2),
                 2,
+                InterestOrder::RangeMidpoint,
             )
             .unwrap();
         let loading = directory.load_requests(1).unwrap().pop().unwrap();
@@ -1247,7 +1392,8 @@ mod tests {
                 InterestId(1),
                 accounting_bounds(0, 2),
                 accounting_bounds(0, 2),
-                3
+                3,
+                InterestOrder::RangeMidpoint
             ),
             Err(ResidencyError::InterestBudget { limit: 4 })
         );
@@ -1290,7 +1436,7 @@ mod tests {
     fn check_interest_trajectory(
         operations: Vec<InterestOperation>,
     ) -> proptest::test_runner::TestCaseResult {
-        let mut directory = shared_directory(16, 1_000_000, false);
+        let mut directory = shared_directory(32, 1_000_000, false);
         directory.limits.max_interest_work = NonZeroUsize::new(32).unwrap();
         let mut sources: HashMap<InterestId, (VoxelBox, u8)> = HashMap::new();
         for (source, remove, space, min, size, priority, budget) in operations {
@@ -1315,7 +1461,8 @@ mod tests {
                     .sum();
                 let count = load.cover_at_level(space::CHUNK_LEVEL).unwrap().count();
                 let before = directory.stats();
-                let result = directory.set_interest(id, load, load, priority);
+                let result =
+                    directory.set_interest(id, load, load, priority, InterestOrder::RangeMidpoint);
                 if other_work + count > 32 {
                     prop_assert_eq!(result, Err(ResidencyError::InterestBudget { limit: 32 }));
                     prop_assert_eq!(directory.stats(), before);
@@ -1436,6 +1583,17 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        assert_eq!(
+            directory.set_interest(
+                InterestId(2),
+                accounting_bounds(1, 2),
+                accounting_bounds(1, 2),
+                0,
+                InterestOrder::RangeMidpoint,
+            ),
+            Err(ResidencyError::ResidencyBudget { limit: 2 })
+        );
+        assert_eq!(directory.take_interest_changes(InterestId(2)), None);
     }
 
     // 请求编号必须足以容纳整批，否则保持排队状态与容量。
@@ -1610,7 +1768,13 @@ mod tests {
         let mut directory = shared_directory(1, 1_000_000, false);
         let bounds = accounting_bounds(0, 0);
         directory
-            .set_interest(InterestId(1), bounds, bounds, 0)
+            .set_interest(
+                InterestId(1),
+                bounds,
+                bounds,
+                0,
+                InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         fill_residents(&mut directory);
         let base = directory.published_at();
@@ -1665,7 +1829,13 @@ mod tests {
         let mut directory = shared_directory(4, 1_000_000, true);
         let bounds = accounting_bounds(0, 2);
         directory
-            .set_interest(InterestId(1), bounds, bounds, 0)
+            .set_interest(
+                InterestId(1),
+                bounds,
+                bounds,
+                0,
+                InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         let mut jobs = directory.load_requests(3).unwrap().into_iter();
         let cancellation = jobs.next().unwrap().cancel();
@@ -1718,13 +1888,25 @@ mod tests {
         let mut directory = shared_directory(4, 1_000_000, false);
         let bounds = accounting_bounds(0, 0);
         directory
-            .set_interest(InterestId(1), bounds, bounds, 0)
+            .set_interest(
+                InterestId(1),
+                bounds,
+                bounds,
+                0,
+                InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         let old = directory.load_requests(1).unwrap().pop().unwrap();
         directory.remove_interest(InterestId(1));
         assert_resident_accounting(&directory);
         directory
-            .set_interest(InterestId(2), bounds, bounds, 0)
+            .set_interest(
+                InterestId(2),
+                bounds,
+                bounds,
+                0,
+                InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         let current = directory.load_requests(1).unwrap().pop().unwrap();
         let completion = current.run(&mut ());
@@ -1745,7 +1927,13 @@ mod tests {
         assert_resident_accounting(&directory);
         let mut other = shared_directory(4, 1_000_000, false);
         other
-            .set_interest(InterestId(1), bounds, bounds, 0)
+            .set_interest(
+                InterestId(1),
+                bounds,
+                bounds,
+                0,
+                InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         let alien = other.load_requests(1).unwrap().pop().unwrap().run(&mut ());
         let before = directory.stats();
@@ -1760,7 +1948,13 @@ mod tests {
         let mut directory = shared_directory(4, 1_000_000, true);
         let bounds = accounting_bounds(0, 2);
         directory
-            .set_interest(InterestId(1), bounds, bounds, 0)
+            .set_interest(
+                InterestId(1),
+                bounds,
+                bounds,
+                0,
+                InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         fill_residents(&mut directory);
         let Lookup::Known(held) = directory.snapshot(accounting_key(0)) else {
@@ -1780,7 +1974,13 @@ mod tests {
         assert_resident_accounting(&directory);
         let load = accounting_bounds(2, 2);
         directory
-            .set_interest(InterestId(1), load, accounting_bounds(1, 2), 0)
+            .set_interest(
+                InterestId(1),
+                load,
+                accounting_bounds(1, 2),
+                0,
+                InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         assert_resident_accounting(&directory);
         let saved =
@@ -1828,7 +2028,13 @@ mod tests {
             let mut directory = shared_directory(2, capacity, true);
             let bounds = accounting_bounds(0, 1);
             directory
-                .set_interest(InterestId(1), bounds, bounds, 0)
+                .set_interest(
+                    InterestId(1),
+                    bounds,
+                    bounds,
+                    0,
+                    InterestOrder::RangeMidpoint,
+                )
                 .unwrap();
             let mut jobs = directory.load_requests(2).unwrap().into_iter();
             assert_eq!(
@@ -1870,6 +2076,7 @@ mod tests {
                         accounting_bounds(1, 1),
                         accounting_bounds(1, 1),
                         0,
+                        InterestOrder::RangeMidpoint,
                     )
                     .unwrap();
                 assert_eq!(
@@ -1891,9 +2098,15 @@ mod tests {
     fn count_limit_and_resident_replacement_preflight_usage() {
         // 满计数下替换同一个驻留项不应额外占一项，失败替换保持原事实和计费。
         let mut directory = shared_directory(1, 1_000_000, false);
-        let bounds = accounting_bounds(0, 1);
+        let bounds = accounting_bounds(0, 0);
         directory
-            .set_interest(InterestId(1), bounds, bounds, 0)
+            .set_interest(
+                InterestId(1),
+                bounds,
+                bounds,
+                0,
+                InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         fill_residents(&mut directory);
         let Lookup::Known(first) = directory.snapshot(accounting_key(0)) else {
@@ -1905,6 +2118,7 @@ mod tests {
             first.generation(),
             first.data().clone(),
         );
+        directory.slots.add_desired(accounting_key(1));
         let before = directory.stats();
         assert_eq!(
             directory.slots.install(second, directory.limits),
@@ -1946,7 +2160,13 @@ mod tests {
         let mut directory = shared_directory(2, usize::MAX, false);
         let bounds = accounting_bounds(0, 0);
         directory
-            .set_interest(InterestId(1), bounds, bounds, 0)
+            .set_interest(
+                InterestId(1),
+                bounds,
+                bounds,
+                0,
+                InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         fill_residents(&mut directory);
         let original = directory.slots.resident;
@@ -2024,6 +2244,7 @@ mod tests {
                         accounting_bounds(x, x),
                         accounting_bounds(x - 1, x + 1),
                         0,
+                        InterestOrder::RangeMidpoint,
                     )
                     .unwrap(),
                 1 => jobs.extend(directory.load_requests(2).unwrap()),

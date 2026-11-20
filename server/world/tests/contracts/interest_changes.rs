@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use voxel::Lookup;
-use world::{ChunkUpdate, InstallOutcome, InterestId};
+use world::{ChunkUpdate, InstallOutcome, InterestId, InterestOrder};
 use world_state::SavedWatermark;
 
 use super::fixtures::{
@@ -18,10 +18,22 @@ fn initial_and_installed_checks_are_independent_for_each_interest() {
     let b = InterestId(2);
     assert_eq!(directory.take_interest_changes(a), None);
     directory
-        .set_interest(a, bounds(0, 1), bounds(0, 1), 0)
+        .set_interest(
+            a,
+            bounds(0, 1),
+            bounds(0, 1),
+            0,
+            InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     directory
-        .set_interest(b, bounds(1, 2), bounds(1, 2), 0)
+        .set_interest(
+            b,
+            bounds(1, 2),
+            bounds(1, 2),
+            0,
+            InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     assert_eq!(
         directory.take_interest_changes(a),
@@ -43,7 +55,13 @@ fn initial_and_installed_checks_are_independent_for_each_interest() {
         Some(HashSet::from([key(1), key(2)]))
     );
     directory
-        .set_interest(InterestId(3), bounds(0, 0), bounds(0, 0), 0)
+        .set_interest(
+            InterestId(3),
+            bounds(0, 0),
+            bounds(0, 0),
+            0,
+            InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     assert!(directory.load_requests(1).unwrap().is_empty());
     assert_eq!(
@@ -63,16 +81,34 @@ fn entering_resident_members_and_publishing_outside_load_follow_current_membersh
     let a = InterestId(1);
     let b = InterestId(2);
     directory
-        .set_interest(a, bounds(0, 1), bounds(0, 1), 0)
+        .set_interest(
+            a,
+            bounds(0, 1),
+            bounds(0, 1),
+            0,
+            InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     fill_residents(&mut directory);
     directory
-        .set_interest(b, bounds(0, 0), bounds(0, 1), 0)
+        .set_interest(
+            b,
+            bounds(0, 0),
+            bounds(0, 1),
+            0,
+            InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     directory.take_interest_changes(a).unwrap();
     directory.take_interest_changes(b).unwrap();
     directory
-        .set_interest(b, bounds(1, 1), bounds(0, 1), 0)
+        .set_interest(
+            b,
+            bounds(1, 1),
+            bounds(0, 1),
+            0,
+            InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     assert_eq!(
         directory.take_interest_changes(b),
@@ -102,10 +138,22 @@ fn publication_merges_actual_changes_and_registers_again_after_consumption() {
     let a = InterestId(1);
     let b = InterestId(2);
     directory
-        .set_interest(a, bounds(0, 1), bounds(0, 1), 0)
+        .set_interest(
+            a,
+            bounds(0, 1),
+            bounds(0, 1),
+            0,
+            InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     directory
-        .set_interest(b, bounds(1, 1), bounds(1, 1), 0)
+        .set_interest(
+            b,
+            bounds(1, 1),
+            bounds(1, 1),
+            0,
+            InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     fill_residents(&mut directory);
     directory.take_interest_changes(a).unwrap();
@@ -189,13 +237,25 @@ fn registration_recreation_and_stale_completions_do_not_inherit_old_checks() {
     let mut directory = shared_directory(2, 1_000_000, false);
     let id = InterestId(1);
     directory
-        .set_interest(id, bounds(0, 0), bounds(0, 0), 0)
+        .set_interest(
+            id,
+            bounds(0, 0),
+            bounds(0, 0),
+            0,
+            InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     let old = directory.load_requests(1).unwrap().pop().unwrap();
     assert!(directory.remove_interest(id));
     assert_eq!(directory.take_interest_changes(id), None);
     directory
-        .set_interest(id, bounds(1, 1), bounds(1, 1), 0)
+        .set_interest(
+            id,
+            bounds(1, 1),
+            bounds(1, 1),
+            0,
+            InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     assert_eq!(
         directory.take_interest_changes(id),
@@ -240,7 +300,13 @@ fn consecutive_moves_bound_checks_to_current_load_and_preserve_intersection_stat
     let id = InterestId(1);
     for (min, max) in [(0, 2), (1, 3), (2, 4)] {
         directory
-            .set_interest(id, bounds(min, max), bounds(0, 8), 0)
+            .set_interest(
+                id,
+                bounds(min, max),
+                bounds(0, 8),
+                0,
+                InterestOrder::RangeMidpoint,
+            )
             .unwrap();
     }
     assert_eq!(
@@ -248,10 +314,22 @@ fn consecutive_moves_bound_checks_to_current_load_and_preserve_intersection_stat
         Some(HashSet::from([key(2), key(3), key(4)]))
     );
     directory
-        .set_interest(id, bounds(3, 5), bounds(0, 8), 0)
+        .set_interest(
+            id,
+            bounds(3, 5),
+            bounds(0, 8),
+            0,
+            InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     directory
-        .set_interest(id, bounds(4, 6), bounds(0, 8), 0)
+        .set_interest(
+            id,
+            bounds(4, 6),
+            bounds(0, 8),
+            0,
+            InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     assert_eq!(
         directory.take_interest_changes(id),
@@ -266,12 +344,16 @@ fn priority_retention_and_subchunk_motion_do_not_add_checks() {
     let mut directory = shared_directory(2, 1_000_000, false);
     let id = InterestId(1);
     let load = bounds(0, 1);
-    directory.set_interest(id, load, load, 0).unwrap();
+    directory
+        .set_interest(id, load, load, 0, InterestOrder::RangeMidpoint)
+        .unwrap();
     directory.take_interest_changes(id).unwrap();
-    directory.set_interest(id, load, load, 3).unwrap();
+    directory
+        .set_interest(id, load, load, 3, InterestOrder::RangeMidpoint)
+        .unwrap();
     assert_eq!(directory.take_interest_changes(id), Some(HashSet::new()));
     directory
-        .set_interest(id, load, bounds(-10, 10), 3)
+        .set_interest(id, load, bounds(-10, 10), 3, InterestOrder::RangeMidpoint)
         .unwrap();
     assert_eq!(directory.take_interest_changes(id), Some(HashSet::new()));
     let inner = space::VoxelBox::new(
@@ -280,7 +362,7 @@ fn priority_retention_and_subchunk_motion_do_not_add_checks() {
     )
     .unwrap();
     directory
-        .set_interest(id, inner, bounds(-10, 10), 3)
+        .set_interest(id, inner, bounds(-10, 10), 3, InterestOrder::RangeMidpoint)
         .unwrap();
     assert_eq!(directory.take_interest_changes(id), Some(HashSet::new()));
 }
@@ -291,12 +373,24 @@ fn eviction_registers_only_actual_changes_inside_current_load() {
     let mut directory = shared_directory(2, 1_000_000, false);
     let id = InterestId(1);
     directory
-        .set_interest(id, bounds(0, 1), bounds(0, 1), 0)
+        .set_interest(
+            id,
+            bounds(0, 1),
+            bounds(0, 1),
+            0,
+            InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     fill_residents(&mut directory);
     directory.take_interest_changes(id).unwrap();
     directory
-        .set_interest(id, bounds(1, 1), bounds(1, 1), 0)
+        .set_interest(
+            id,
+            bounds(1, 1),
+            bounds(1, 1),
+            0,
+            InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     let other_run = world_state::WorldRun {
         epoch: directory.run_id().epoch.next().unwrap(),

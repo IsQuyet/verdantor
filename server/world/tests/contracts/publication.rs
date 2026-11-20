@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use content::{ContentChunk, compile};
 use voxel::{ChunkData, ChunkIndex, Lookup, NaturalId, NaturalSample, VoxelSample};
-use world::{ChunkUpdate, InterestId, ResidencyError};
+use world::{ChunkUpdate, InterestId, InterestOrder, ResidencyError};
 use world_state::{ColumnVersion, CommitPoint, CommitSeq, RunEpoch, StateError, WorldId, WorldRun};
 
 use super::fixtures::{
@@ -18,7 +18,13 @@ fn publication_tracks_net_changes_and_restoration_atomically() {
     let mut directory = shared_directory(2, 1_000_000, false);
     let bounds = accounting_bounds(0, 1);
     directory
-        .set_interest(InterestId(1), bounds, bounds, 0)
+        .set_interest(
+            InterestId(1),
+            bounds,
+            bounds,
+            0,
+            InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     fill_residents(&mut directory);
     let originals: Vec<_> = [0, 1]
@@ -102,12 +108,18 @@ fn publication_tracks_net_changes_and_restoration_atomically() {
 
 // 没有恢复加载器时，足够保存水位也不能使非基线内容或恢复后的历史被重新生成覆盖。
 #[test]
-fn saved_publications_remain_recoverable_after_leaving_and_reentering_interest() {
+fn saved_history_remains_resident_and_charges_future_admission() {
     for restore in [false, true] {
         let mut directory = shared_directory(1, 1_000_000, false);
         let bounds = accounting_bounds(0, 0);
         directory
-            .set_interest(InterestId(1), bounds, bounds, 0)
+            .set_interest(
+                InterestId(1),
+                bounds,
+                bounds,
+                0,
+                InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         fill_residents(&mut directory);
         let data = payload(&directory, true);
@@ -136,8 +148,27 @@ fn saved_publications_remain_recoverable_after_leaving_and_reentering_interest()
         directory.remove_interest(InterestId(1));
         let saved = world_state::SavedWatermark::from_confirmed(directory.published_at());
         assert!(directory.evict_saved(1, saved).unwrap().is_empty());
+        let before = directory.stats();
+        assert_eq!(
+            directory.set_interest(
+                InterestId(2),
+                accounting_bounds(1, 1),
+                accounting_bounds(1, 1),
+                0,
+                InterestOrder::RangeMidpoint,
+            ),
+            Err(ResidencyError::ResidencyBudget { limit: 1 })
+        );
+        assert_eq!(directory.stats(), before);
+        assert_eq!(directory.take_interest_changes(InterestId(2)), None);
         directory
-            .set_interest(InterestId(2), bounds, bounds, 0)
+            .set_interest(
+                InterestId(2),
+                bounds,
+                bounds,
+                0,
+                InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         fill_residents(&mut directory);
         let Lookup::Known(actual) = directory.snapshot(accounting_key(0)) else {
@@ -171,7 +202,13 @@ fn failed_publication_preserves_all_authoritative_facts() {
     let mut directory = shared_directory(2, capacity, false);
     let bounds = accounting_bounds(0, 1);
     directory
-        .set_interest(InterestId(1), bounds, bounds, 0)
+        .set_interest(
+            InterestId(1),
+            bounds,
+            bounds,
+            0,
+            InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     fill_residents(&mut directory);
     directory.take_interest_changes(InterestId(1)).unwrap();
@@ -233,7 +270,13 @@ fn publication_rejects_duplicate_missing_and_foreign_targets() {
     let mut directory = shared_directory(2, 1_000_000, false);
     let bounds = accounting_bounds(0, 0);
     directory
-        .set_interest(InterestId(1), bounds, bounds, 0)
+        .set_interest(
+            InterestId(1),
+            bounds,
+            bounds,
+            0,
+            InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     fill_residents(&mut directory);
     let base = directory.published_at();
@@ -301,7 +344,13 @@ fn publication_capacity_uses_final_batch_usage() {
     let mut directory = shared_directory(2, capacity, false);
     let bounds = accounting_bounds(0, 1);
     directory
-        .set_interest(InterestId(1), bounds, bounds, 0)
+        .set_interest(
+            InterestId(1),
+            bounds,
+            bounds,
+            0,
+            InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     fill_residents(&mut directory);
     let small = payload(&directory, false);
