@@ -19,6 +19,7 @@ pub struct ReplicaLimits {
     /// 发布视图和单个候选各自的持有区域数（含缓存）与维护合同区域数上限。
     ///
     /// 同时约束范围交接的退出条目数，丢弃载荷不能使维护合同无界增长。
+    /// 未消费的视图变化最多保留同样数量的不同区域键，超限提升为完整重查。
     pub confirmed_chunks: NonZeroUsize,
     /// 发布视图和单个候选各自的全部持有载荷与安装版本凭据计费上限，包含未维护缓存。
     pub confirmed_bytes: NonZeroUsize,

@@ -18,7 +18,8 @@ use world_state::{
 };
 
 use crate::{
-    ConfirmedView, PreparedBatch, ReplicaError, ReplicaLimits, directory::ConfirmedDirectory,
+    ConfirmedView, PreparedBatch, ReplicaError, ReplicaLimits, ViewChanges,
+    changes::PendingChanges, directory::ConfirmedDirectory,
 };
 
 /// 范围退出后的本地载荷策略，不改变服务端维护合同。
@@ -311,6 +312,7 @@ pub struct Replica {
     announced: Option<(u64, CommitPoint)>,
     pending: BTreeMap<u64, Pending>,
     confirmed: Arc<ConfirmedView>,
+    changes: PendingChanges,
     prepared: Weak<()>,
     exit_policy: ExitPolicy,
 }
@@ -337,6 +339,7 @@ impl Replica {
                 at: None,
                 directory: ConfirmedDirectory::default(),
             }),
+            changes: PendingChanges::new(),
             prepared: Weak::new(),
             exit_policy: ExitPolicy::default(),
         }
@@ -366,6 +369,14 @@ impl Replica {
         &self.confirmed
     }
 
+    /// 向唯一消费方交接合并变化，同时绑定当前最新确认视图。
+    ///
+    /// 首次交接和完整快照替换要求完整重查。取走后，未完成义务由消费方保留。
+    /// 没有待交接变化时返回 None，纯观察切点推进以空键集合交接。
+    pub fn take_changes(&mut self) -> Option<ViewChanges> {
+        self.changes.take(&self.confirmed)
+    }
+
     /// 设置后续范围退出时的载荷策略，不追溯改变已准备候选。
     pub fn set_exit_policy(&mut self, policy: ExitPolicy) {
         self.exit_policy = policy;
@@ -373,14 +384,22 @@ impl Replica {
 
     pub(crate) fn discard(&mut self, keys: &[ChunkKey]) -> Result<(), ReplicaError> {
         let mut directory = self.confirmed.directory.clone();
+        let mut discarded = Vec::new();
         for &key in keys {
-            directory.discard(key)?;
+            if directory.discard(key)? {
+                discarded.push(key);
+            }
+        }
+        if discarded.is_empty() {
+            return Ok(());
         }
         self.confirmed = Arc::new(ConfirmedView {
             subscription: self.confirmed.subscription,
             at: self.confirmed.at,
             directory,
         });
+        self.changes
+            .record(discarded, self.limits.confirmed_chunks.get());
         self.prepared = Weak::new();
         Ok(())
     }
@@ -712,7 +731,23 @@ impl Replica {
         if self.expire(now) {
             return Err(ReplicaError::TimedOut);
         }
-        self.pending.remove(&candidate.batch.serial().get());
+        let Some(pending) = self.pending.remove(&candidate.batch.serial().get()) else {
+            return Ok(AdoptOutcome::Stale);
+        };
+        let Some(manifest) = pending.manifest else {
+            return Ok(AdoptOutcome::Stale);
+        };
+        match manifest.change() {
+            BatchChange::Snapshot { .. } => self.changes.reset(),
+            BatchChange::Delta { .. } | BatchChange::Range { .. } => self.changes.record(
+                manifest
+                    .required()
+                    .iter()
+                    .chain(manifest.unmaintained())
+                    .copied(),
+                self.limits.confirmed_chunks.get(),
+            ),
+        }
         self.confirmed = candidate.view;
         self.prepared = Weak::new();
         self.state = SyncState::Following;

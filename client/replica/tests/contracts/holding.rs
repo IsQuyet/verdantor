@@ -208,6 +208,50 @@ fn establish(app: &mut App, server: &mut LocalServer, keys: &[i64]) -> Subscript
     sub
 }
 
+// 丢弃交接保留暂缺载荷的维护键，补齐后交接同一键和最新确认事实。
+#[test]
+fn discarded_and_restored_payloads_hand_off_the_same_key_with_latest_view() {
+    let (mut app, mut server) = app(limits(), 8);
+    let sub = establish(&mut app, &mut server, &[0]);
+    {
+        let mut client = session_mut(&mut app);
+        let (_, scope) = client.take_changes(GroupId(0)).unwrap().into_parts();
+        assert!(matches!(scope, replica::ViewChangeScope::Reset));
+        assert_eq!(client.discard(GroupId(0), vec![key(0), key(0)]), Ok(1));
+        let (current, scope) = client.take_changes(GroupId(0)).unwrap().into_parts();
+        assert!(
+            matches!(scope, replica::ViewChangeScope::Keys(keys) if keys == std::collections::HashSet::from([key(0)]))
+        );
+        assert!(current.maintains(key(0)));
+        assert!(matches!(current.snapshot(key(0)), Lookup::NotResident));
+        assert_eq!(client.discard(GroupId(0), vec![key(0)]), Ok(0));
+        assert!(client.take_changes(GroupId(0)).is_none());
+    }
+    server
+        .try_send_control(range(sub, 2, 0, 0, vec![key(0)], Vec::new()))
+        .unwrap();
+    server
+        .try_send_chunk(ChunkResult {
+            batch: batch(sub, 2),
+            update: world_state::ChunkUpdate::full(snapshot(0, 0, 255)),
+        })
+        .unwrap();
+    app.update();
+    let now = Instant::now();
+    let mut client = session_mut(&mut app);
+    let candidate = client.prepare(GroupId(0), now).unwrap().unwrap();
+    client.adopt(GroupId(0), candidate, now).unwrap();
+    let (current, scope) = client.take_changes(GroupId(0)).unwrap().into_parts();
+    assert!(
+        matches!(scope, replica::ViewChangeScope::Keys(keys) if keys == std::collections::HashSet::from([key(0)]))
+    );
+    assert!(matches!(current.snapshot(key(0)), Lookup::Known(_)));
+    assert!(Arc::ptr_eq(
+        &current,
+        client.replica(GroupId(0)).unwrap().confirmed()
+    ));
+}
+
 // 实际采用与丢弃在真实控制背压下仍按发生顺序报告，丢弃不结束维护。
 #[test]
 fn installed_and_discarded_facts_preserve_order_under_control_backpressure() {

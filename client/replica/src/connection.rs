@@ -11,7 +11,7 @@ use world_state::WorldRun;
 
 use crate::{
     AdoptOutcome, ClientError, ClientFault, ClientLimits, ExitPolicy, GroupId, PreparedBatch,
-    Replica, ReplicaError, SyncState,
+    Replica, ReplicaError, SyncState, ViewChanges,
     facts::{Fact, Facts},
 };
 
@@ -238,6 +238,11 @@ impl ClientSession {
     #[must_use]
     pub fn replica(&self, id: GroupId) -> Option<&Replica> {
         self.groups.get(&id).map(|group| &group.replica)
+    }
+
+    /// 向本组的唯一消费方交接确认视图变化，取走后由消费方保留未完成义务。
+    pub fn take_changes(&mut self, id: GroupId) -> Option<ViewChanges> {
+        self.groups.get_mut(&id)?.replica.take_changes()
     }
 
     /// 当前仍占目录容量的组，包含等待服务端取消的组。
