@@ -34,7 +34,7 @@ pub struct ClientLimits {
     pub groups: NonZeroUsize,
     /// 等待可靠控制流接纳的实际客户端事实条目上限。
     pub pending_facts: NonZeroUsize,
-    /// 待发事实的内联条目与区域列表总字节上限，不含队列分配器开销。
+    /// 待发事实的固定事实号、内联条目与区域列表总字节上限，不含队列分配器开销。
     pub pending_fact_bytes: NonZeroUsize,
     /// 每次更新最多接收的控制消息数。
     pub receive_control: NonZeroUsize,

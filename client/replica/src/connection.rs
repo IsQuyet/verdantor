@@ -218,9 +218,7 @@ impl ClientSession {
         if keys.is_empty() {
             return Ok(0);
         }
-        if !self.facts.reserves(self.next_fact) {
-            return Err(ClientError::CounterExhausted);
-        }
+        let serial = self.next_fact.ok_or(ClientError::CounterExhausted)?;
         let count = keys.len();
         let fact = Fact::Discarded {
             subscription: group.replica.subscription(),
@@ -230,7 +228,8 @@ impl ClientSession {
         if let Some(group) = self.groups.get_mut(&id) {
             group.replica.discard(&keys).map_err(ClientError::Replica)?;
         }
-        self.facts.push(fact);
+        self.facts.push(serial, fact);
+        self.next_fact = serial.checked_add(1);
         Ok(count)
     }
 
@@ -299,7 +298,8 @@ impl ClientSession {
             batch: candidate.id(),
             discarded: candidate.discarded.clone(),
         };
-        if !self.facts.reserves(self.next_fact) || self.facts.check(&fact, self.limits).is_err() {
+        let serial = self.next_fact.ok_or(ReplicaError::FactCapacity)?;
+        if self.facts.check(&fact, self.limits).is_err() {
             return Err(ReplicaError::FactCapacity);
         }
         let result = if let Some(group) = self.groups.get_mut(&id) {
@@ -309,7 +309,8 @@ impl ClientSession {
         };
         match result {
             Ok(AdoptOutcome::Applied(_)) => {
-                self.facts.push(fact);
+                self.facts.push(serial, fact);
+                self.next_fact = serial.checked_add(1);
                 if let Some(group) = self.groups.get_mut(&id) {
                     group.attempts = 0;
                 }
@@ -464,12 +465,10 @@ impl ClientSession {
             if budget == 0 {
                 return Ok(());
             }
-            let fact = self.next_fact.ok_or(ClientFault::CounterExhausted)?;
-            if !send_one(&mut self.link, pending.control(fact))? {
+            if !send_one(&mut self.link, pending.control())? {
                 return Ok(());
             }
             self.facts.pop();
-            self.next_fact = fact.checked_add(1);
             budget -= 1;
         }
         for (_, id) in order {
@@ -661,6 +660,14 @@ mod tests {
         let (mut client, mut server, subscription, key) = established_client();
         client.next_fact = Some(NonZeroU64::MAX);
         assert_eq!(client.discard(GroupId(0), vec![key]), Ok(1));
+        assert!(client.next_fact.is_none());
+        assert!(matches!(
+            client.facts.front().unwrap().control(),
+            ClientControl::Discarded {
+                fact: NonZeroU64::MAX,
+                ..
+            }
+        ));
         let batch = net::BatchId::new(subscription, NonZeroU64::new(2).unwrap());
         let run = client.run;
         server
@@ -698,6 +705,113 @@ mod tests {
             }
         );
         assert!(client.next_fact.is_none());
+    }
+
+    // 实际丢弃即固定事实号，多轮发送背压沿用同一号且不重复推进已发生前缀。
+    #[test]
+    fn backpressure_keeps_the_fact_number_assigned_at_discard() {
+        let (mut client, mut server, subscription, key) = established_client();
+        let blocker = ClientControl::Cancel(subscription);
+        let Link::Online(transport) = &mut client.link else {
+            panic!("测试连接应在线");
+        };
+        for _ in 0..client.limits.send_control.get() {
+            transport.try_send(blocker.clone()).unwrap();
+        }
+        let serial = client.next_fact.unwrap();
+        assert_eq!(client.discard(GroupId(0), vec![key]), Ok(1));
+        assert_eq!(client.next_fact, serial.checked_add(1));
+        for _ in 0..3 {
+            client.send();
+            assert_eq!(client.next_fact, serial.checked_add(1));
+            assert!(
+                matches!(client.facts.front().unwrap().control(), ClientControl::Discarded { fact, .. } if fact == serial)
+            );
+        }
+        for _ in 0..client.limits.send_control.get() {
+            assert_eq!(server.try_receive().unwrap(), blocker);
+        }
+        client.send();
+        assert_eq!(
+            server.try_receive().unwrap(),
+            ClientControl::Discarded {
+                fact: serial,
+                subscription,
+                keys: vec![key].into_boxed_slice(),
+            }
+        );
+        assert!(client.facts.front().is_none());
+        assert_eq!(client.next_fact, serial.checked_add(1));
+    }
+
+    // 准备和失效采用保留事实前缀，成功采用在发送前即固定下一事实号。
+    #[test]
+    fn only_successful_adoption_advances_the_produced_fact_prefix() {
+        let (mut client, mut server, subscription, _) = established_client();
+        let expected = client.next_fact;
+        let batch = net::BatchId::new(subscription, NonZeroU64::new(2).unwrap());
+        let run = client.run;
+        server
+            .try_send_control(ServerControl::Manifest(
+                net::BatchManifest::new(
+                    batch,
+                    net::BatchChange::Delta {
+                        base: world_state::CommitPoint::baseline(run),
+                        target: world_state::CommitPoint::new(run, world_state::CommitSeq::new(1)),
+                    },
+                    vec![],
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        let now = Instant::now();
+        client.receive(now);
+        let candidate = client.prepare(GroupId(0), now).unwrap().unwrap();
+        assert_eq!(client.next_fact, expected);
+        assert_eq!(
+            client.adopt(GroupId(99), candidate, now),
+            Ok(AdoptOutcome::Stale)
+        );
+        assert_eq!(client.next_fact, expected);
+        assert!(client.facts.front().is_none());
+        let candidate = client.prepare(GroupId(0), now).unwrap().unwrap();
+        assert!(matches!(
+            client.adopt(GroupId(0), candidate, now),
+            Ok(AdoptOutcome::Applied(_))
+        ));
+        assert_eq!(client.next_fact, expected.unwrap().checked_add(1));
+        assert!(matches!(
+            client.facts.front().unwrap().control(),
+            ClientControl::Installed { fact, batch: installed, .. }
+                if Some(fact) == expected && installed == batch
+        ));
+    }
+
+    // 固定编号与载荷一起计费，少一字节时拒绝丢弃且保持事实前缀和确认图。
+    #[test]
+    fn numbered_fact_budget_is_checked_before_discard() {
+        let (mut client, _server, _, key) = established_client();
+        let bytes = size_of::<crate::facts::QueuedFact>() + size_of::<ChunkKey>();
+        client.limits.pending_fact_bytes = NonZeroUsize::new(bytes - 1).unwrap();
+        let expected = client.next_fact;
+        let old = Arc::clone(client.replica(GroupId(0)).unwrap().confirmed());
+        assert_eq!(
+            client.discard(GroupId(0), vec![key]),
+            Err(ClientError::FactCapacity)
+        );
+        assert_eq!(client.next_fact, expected);
+        assert!(client.facts.front().is_none());
+        assert!(Arc::ptr_eq(
+            client.replica(GroupId(0)).unwrap().confirmed(),
+            &old
+        ));
+        client.limits.pending_fact_bytes = NonZeroUsize::new(bytes).unwrap();
+        assert_eq!(client.discard(GroupId(0), vec![key]), Ok(1));
+        assert_eq!(client.next_fact, expected.unwrap().checked_add(1));
+        assert!(matches!(
+            client.facts.front().unwrap().control(),
+            ClientControl::Discarded { fact, .. } if Some(fact) == expected
+        ));
     }
 
     // 耗尽事实号时拒绝丢弃并保持当前确认视图，不复用过去的事实身份。

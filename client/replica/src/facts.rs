@@ -18,14 +18,14 @@ pub(crate) enum Fact {
 
 impl Fact {
     fn bytes(&self) -> usize {
-        size_of::<Self>()
+        size_of::<QueuedFact>()
             + match self {
                 Self::Installed { discarded, .. } => size_of_val(discarded.as_ref()),
                 Self::Discarded { keys, .. } => size_of_val(keys.as_ref()),
             }
     }
 
-    pub(crate) fn control(&self, fact: NonZeroU64) -> ClientControl {
+    fn control(&self, fact: NonZeroU64) -> ClientControl {
         match self {
             Self::Installed { batch, discarded } => ClientControl::Installed {
                 fact,
@@ -41,9 +41,20 @@ impl Fact {
     }
 }
 
+pub(crate) struct QueuedFact {
+    serial: NonZeroU64,
+    fact: Fact,
+}
+
+impl QueuedFact {
+    pub(crate) fn control(&self) -> ClientControl {
+        self.fact.control(self.serial)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Facts {
-    queue: VecDeque<Fact>,
+    queue: VecDeque<QueuedFact>,
     bytes: usize,
 }
 
@@ -61,31 +72,22 @@ impl Facts {
     }
 
     // 调用者在改变实际持有状态前已预检同一事实，不在此处吞掉已发生的变化。
-    pub(crate) fn push(&mut self, fact: Fact) {
+    pub(crate) fn push(&mut self, serial: NonZeroU64, fact: Fact) {
         self.bytes += fact.bytes();
-        self.queue.push_back(fact);
+        self.queue.push_back(QueuedFact { serial, fact });
     }
 
-    pub(crate) fn reserves(&self, next: Option<NonZeroU64>) -> bool {
-        next.is_some_and(|next| {
-            u64::try_from(self.queue.len())
-                .ok()
-                .and_then(|offset| next.get().checked_add(offset))
-                .is_some()
-        })
-    }
-
-    pub(crate) fn front(&self) -> Option<&Fact> {
+    pub(crate) fn front(&self) -> Option<&QueuedFact> {
         self.queue.front()
     }
 
     pub(crate) fn pop(&mut self) {
         if let Some(fact) = self.queue.pop_front() {
-            self.bytes -= fact.bytes();
+            self.bytes -= fact.fact.bytes();
         }
     }
 
     pub(crate) fn installed(&self, subscription: SubscriptionId) -> bool {
-        self.queue.iter().any(|fact| matches!(fact, Fact::Installed { batch, .. } if batch.subscription() == subscription))
+        self.queue.iter().any(|entry| matches!(entry.fact, Fact::Installed { batch, .. } if batch.subscription() == subscription))
     }
 }
