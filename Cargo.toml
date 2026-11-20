@@ -1,22 +1,22 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/space",
-    "crates/voxel",
+    "apps/client",
+    "client/render",
+    "client/replica",
+    "crates/compute",
     "crates/content",
     "crates/content-io",
-    "crates/world-state",
     "crates/mesh",
-    "crates/compute",
     "crates/net",
-    "client/replica",
-    "client/render",
-    "server/worldgen",
-    "server/world",
+    "crates/space",
+    "crates/voxel",
+    "crates/world-state",
     "server/host",
-    "tools/content-build",
+    "server/world",
+    "server/worldgen",
     "tests/runtime-tests",
-    "apps/client",
+    "tools/content-build",
 ]
 
 [workspace.package]
