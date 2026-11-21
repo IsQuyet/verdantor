@@ -266,6 +266,12 @@ impl ClientSession {
         Ok(())
     }
 
+    /// 本连接的会话身份，连接结束后保持不变。
+    #[must_use]
+    pub const fn id(&self) -> SessionId {
+        self.session
+    }
+
     /// 当前连接状态。
     #[must_use]
     pub const fn status(&self) -> ConnectionStatus {

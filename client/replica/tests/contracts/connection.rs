@@ -142,6 +142,21 @@ fn establish(app: &mut App, server: &mut LocalServer, group: GroupId, x: i64) ->
     sub
 }
 
+// 会话身份与构造时一致，并在断开后保持，可用于区分显示投影的来源。
+#[test]
+fn session_identity_remains_available_after_disconnect() {
+    let (mut app, _server) = app(limits(), 8);
+    let mut client = app.world_mut().resource_mut::<ClientSession>();
+    assert_eq!(client.id(), session());
+    let subscription = client.request(GroupId(1), key(0), 0, 0, 0, 0).unwrap();
+    assert_eq!(subscription.session(), client.id());
+
+    client.disconnect();
+
+    assert_eq!(client.status(), ConnectionStatus::Disconnected);
+    assert_eq!(client.id(), session());
+}
+
 // 接收系统不替代应用的完整候选采用屏障。
 #[test]
 fn receive_system_does_not_replace_application_adoption_barrier() {
