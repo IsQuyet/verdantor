@@ -1,3 +1,5 @@
+//! 自然场景的状态、配置与错误定义。
+
 mod config;
 mod error;
 mod state;
