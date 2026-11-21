@@ -1,0 +1,9 @@
+id: module-entry-inline-module
+valid:
+  - |
+    mod child;
+invalid:
+  - |
+    mod child {
+        fn implementation() {}
+    }

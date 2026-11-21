@@ -1,0 +1,12 @@
+id: module-entry-inline-module
+language: Rust
+severity: error
+message: Module entry files must declare external modules.
+files:
+  - "**/lib.rs"
+  - "**/mod.rs"
+rule:
+  all:
+    - kind: mod_item
+    - has:
+        kind: declaration_list

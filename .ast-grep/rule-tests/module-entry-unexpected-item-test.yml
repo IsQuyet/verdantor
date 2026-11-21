@@ -1,0 +1,40 @@
+id: module-entry-unexpected-item
+valid:
+  - |
+    //! 模块入口说明。
+
+    #[cfg(feature = "optional")]
+    mod optional;
+    mod child;
+    pub use child::PublicType;
+  - |
+    //! 测试装配入口说明。
+
+    mod fixtures;
+    mod lifecycle;
+  - |
+    //! crate 入口说明。
+
+    #[cfg(not(panic = "unwind"))]
+    compile_error!("panic unwind is required");
+invalid:
+  - |
+    //! 模块入口说明。
+
+    fn helper() {}
+  - |
+    //! 模块入口说明。
+
+    struct LocalType;
+  - |
+    //! 模块入口说明。
+
+    impl LocalType {
+        fn build() {}
+    }
+  - |
+    //! 模块入口说明。
+
+    macro_rules! local_item {
+        () => {};
+    }

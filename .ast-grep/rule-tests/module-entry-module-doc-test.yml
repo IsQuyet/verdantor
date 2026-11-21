@@ -1,0 +1,19 @@
+id: module-entry-module-doc
+valid:
+  - |
+    //! 模块职责说明。
+
+    mod child;
+  - |
+    //! 模块职责说明。
+
+    pub use child::PublicType;
+invalid:
+  - |
+    // 普通注释不能代替模块文档。
+
+    mod child;
+  - |
+    mod child {
+        //! 嵌套文档不能代替入口模块文档。
+    }

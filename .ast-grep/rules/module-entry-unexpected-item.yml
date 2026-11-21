@@ -1,0 +1,23 @@
+id: module-entry-unexpected-item
+language: Rust
+severity: error
+message: Module entry files may only contain declarations and re-exports.
+files:
+  - "**/lib.rs"
+  - "**/mod.rs"
+rule:
+  all:
+    - kind: source_file
+    - has:
+        not:
+          any:
+            - kind: line_comment
+            - kind: block_comment
+            - kind: attribute_item
+            - kind: inner_attribute_item
+            - kind: mod_item
+            - kind: use_declaration
+            - kind: extern_crate_declaration
+            - all:
+                - kind: expression_statement
+                - regex: ^compile_error!

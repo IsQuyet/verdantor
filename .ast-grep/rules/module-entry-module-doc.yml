@@ -1,0 +1,13 @@
+id: module-entry-module-doc
+language: Rust
+severity: error
+message: mod.rs files must have a top-level inner module comment.
+files:
+  - "**/mod.rs"
+rule:
+  all:
+    - kind: source_file
+    - not:
+        has:
+          kind: line_comment
+          regex: "^//!"
