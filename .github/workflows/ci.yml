@@ -27,12 +27,14 @@ jobs:
       - name: 安装固定工具链
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: 安装 Cargo 清单检查工具
+      - name: 安装 cargo-sort
         if: matrix.os == 'ubuntu-latest'
         run: cargo install cargo-sort --version 2.1.5 --locked
       - name: 检查 Cargo 清单排序
         if: matrix.os == 'ubuntu-latest'
         run: cargo sort --workspace --check --check-format
+      - name: 检查 Cargo 清单规则
+        run: cargo run --locked -p manifest-check
       - name: 格式
         run: cargo fmt --all --check
       - name: Clippy
