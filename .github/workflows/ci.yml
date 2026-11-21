@@ -41,6 +41,8 @@ jobs:
         run: cargo xtask ast-grep
       - name: 检查 Cargo 清单规则
         run: cargo run --locked -p manifest-check
+      - name: 检查无默认 feature 构建
+        run: cargo check --locked --workspace --no-default-features --all-targets
       - name: 格式
         run: cargo fmt --all --check
       - name: Clippy
