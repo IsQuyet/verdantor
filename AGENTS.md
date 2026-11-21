@@ -89,7 +89,7 @@ Chunk 尺寸等空间派生常量由 space 提供实际需要的类型版本。�
 cargo xtask verify-package -p <package> --path <workspace-relative-path>...
 ```
 
-该入口依次执行所选 package 的标准 `cargo test`（含文档测试）、严格 Clippy、格式检查及指定路径的差异检查。无默认 feature 构建按本批影响另行验证：
+该入口依次执行所选 package 的标准 `cargo test`（含文档测试）、无默认 feature 的 `cargo check --all-targets`、严格 Clippy、格式检查及指定路径的差异检查。无默认 feature 检查执行：
 
 ```sh
 cargo check --locked -p <package> --all-targets --no-default-features
