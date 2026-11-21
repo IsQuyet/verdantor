@@ -1770,6 +1770,107 @@ fn 停止会唤醒长_tick等待而不是等到下一个_tick() {
     assert!(matches!(report.reason, ServerExitReason::Stopped));
 }
 
+// 已运行宿主回收旧连接后分配新身份；旧订阅与旧批回执只终止错误连接，后续会话仍能采用。
+#[test]
+fn runtime_reentry_rejects_old_subscription_and_batch_messages() {
+    let generator = source(false);
+    let mut cfg = config();
+    cfg.sessions.connections = count(1);
+    let handle = spawn_server(cfg, Arc::clone(&generator), pool()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while handle.completed_ticks() < 2 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let (transport, server) = connection(8);
+    let original = handle.acceptor().accept(server).unwrap();
+    let old_sub = subscription(original.session(), 1);
+    let mut previous = client(transport, Arc::clone(generator.content()), old_sub);
+    subscribe(&mut previous, old_sub, 0, 0);
+    await_view(&mut previous, VIEW_GROUP, old_sub, &[key(0)]);
+    let old_view = Arc::clone(confirmed(&previous));
+    let old_batch = old_view.holding_boundary().unwrap().batch();
+    previous
+        .world_mut()
+        .resource_mut::<ClientSession>()
+        .disconnect();
+
+    let stale = [
+        ClientControl::Cancel(old_sub),
+        ClientControl::Installed {
+            fact: NonZeroU64::MIN,
+            batch: old_batch,
+            discarded: Box::new([]),
+        },
+    ];
+    let mut last_session = original.session();
+    for message in stale {
+        let (mut client, server) = connection(8);
+        let receipt = accept_after_retirement(&handle, server);
+        assert_ne!(receipt.session(), original.session());
+        assert_ne!(receipt.session(), last_session);
+        last_session = receipt.session();
+        let sub = subscription(receipt.session(), 1);
+        client
+            .try_send(ClientControl::Subscribe {
+                subscription: sub,
+                request: interest_request(key(4), 0, 0),
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut manifest = None;
+        let mut chunk = None;
+        while manifest.is_none() || chunk.is_none() {
+            match client.try_receive_control(receive_limits()) {
+                Ok(ServerControl::Manifest(value)) => manifest = Some(value),
+                Ok(ServerControl::InterestResult(_)) | Err(ReceiveError::Empty) => {}
+                other => panic!("新会话清单供给失败：{other:?}"),
+            }
+            match client.try_receive_chunk(receive_limits()) {
+                Ok(value) => chunk = Some(value),
+                Err(ReceiveError::Empty) => {}
+                other => panic!("新会话区块供给失败：{other:?}"),
+            }
+            assert!(Instant::now() < deadline, "新会话未供给完整冻结目标");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let manifest = manifest.unwrap();
+        assert_eq!(manifest.id().subscription(), sub);
+        assert_eq!(chunk.unwrap().batch, manifest.id());
+        assert_eq!(sub.serial(), old_sub.serial());
+        client.try_send(message).unwrap();
+        while receipt.end().is_none() {
+            assert!(Instant::now() < deadline, "旧会话消息未被新会话拒绝");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(
+            receipt.end(),
+            Some(ConnectionEnd::Disconnected(
+                DisconnectReason::InvalidRequest
+            ))
+        ));
+        assert!(Arc::ptr_eq(&old_view, confirmed(&previous)));
+        assert!(matches!(old_view.snapshot(key(0)), Lookup::Known(_)));
+    }
+    assert!(matches!(
+        original.end(),
+        Some(ConnectionEnd::Disconnected(DisconnectReason::PeerClosed))
+    ));
+    let (transport, server) = connection(8);
+    let receipt = accept_after_retirement(&handle, server);
+    assert_ne!(receipt.session(), last_session);
+    let sub = subscription(receipt.session(), 1);
+    let mut current = client(transport, Arc::clone(generator.content()), sub);
+    subscribe(&mut current, sub, 8, 0);
+    await_view(&mut current, VIEW_GROUP, sub, &[key(8)]);
+    assert!(handle.completed_ticks() > 2);
+    assert!(matches!(
+        handle.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
+    assert!(matches!(receipt.end(), Some(ConnectionEnd::HostEnded)));
+}
+
 // 启动校验在创建宿主前拒绝零 tick 间隔。
 #[test]
 fn startup_rejects_a_zero_tick_interval() {
