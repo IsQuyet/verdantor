@@ -96,6 +96,11 @@ impl Session {
         reason: DisconnectReason,
         residency: &mut Residency<G>,
     ) {
+        self.retire(residency);
+        self.reason = Some(reason);
+    }
+
+    fn retire<G: Generator + 'static>(&mut self, residency: &mut Residency<G>) {
         self.connection = None;
         self.last_fact = None;
         self.cache.disconnect();
@@ -108,7 +113,6 @@ impl Session {
             audit.retire_disconnected(0);
         }
         self.draining_audit = None;
-        self.reason = Some(reason);
     }
 
     pub(crate) fn requests_with_clock<G: Generator + 'static>(
@@ -569,7 +573,11 @@ impl Session {
             .key_capacities()
     }
 
-    pub(crate) fn finish(self) -> ConnectionReport {
+    pub(crate) fn finish<G: Generator + 'static>(
+        mut self,
+        residency: &mut Residency<G>,
+    ) -> ConnectionReport {
+        self.retire(residency);
         ConnectionReport {
             session: self.id,
             disconnected: self.reason,
@@ -961,6 +969,78 @@ mod tests {
         );
         limits.receive.owned_bytes = std::num::NonZeroUsize::MAX;
         assert_eq!(limits.receive_combined_bytes(), None);
+    }
+
+    // 共同退役释放连接及冻结同步责任，正常结束报告保留无连接故障的含义。
+    #[test]
+    fn retirement_releases_synchronization_owners_without_recording_a_connection_fault() {
+        let (mut residency, mut session, mut client, limits, manifest, _, now) =
+            initial_patch_fixture();
+        let interest = session.subscriptions[&manifest.id().subscription().serial().get()].interest;
+        assert!(session.last_fact.is_some());
+        assert!(!session.interests.is_empty());
+        assert!(session.pending_payload_bytes().unwrap() > 0);
+        assert!(residency.stats().desired > 0);
+
+        session.retire(&mut residency);
+
+        assert!(session.connection.is_none());
+        assert!(session.last_fact.is_none());
+        assert!(session.subscriptions.is_empty());
+        assert!(session.interests.is_empty());
+        assert_eq!(session.cached_entries(), 0);
+        assert_eq!(session.pending_payload_bytes().unwrap(), 0);
+        assert!(!residency.remove_interest(interest));
+        assert_eq!(residency.stats().desired, 0);
+        assert_eq!(
+            client.try_receive_control(RECEIVE_LIMITS),
+            Err(ReceiveError::Disconnected)
+        );
+        assert!(matches!(
+            client.try_receive_chunk(RECEIVE_LIMITS),
+            Err(ReceiveError::Disconnected)
+        ));
+        session.supply(&mut residency, limits, 0, now).unwrap();
+        let report = session.finish(&mut residency);
+        assert_eq!(report.session, manifest.id().subscription().session());
+        assert!(report.disconnected.is_none());
+    }
+
+    // 正常消费会话只撤销逻辑兴趣；真实在途凭证到完成确认时归还，原有故障原因完整保留。
+    #[test]
+    fn finishing_a_session_preserves_report_reasons_and_physical_inflight_work() {
+        for disconnected in [false, true] {
+            let (mut residency, mut session, _client, _, manifest, _) = acknowledged_fixture(1);
+            let id = manifest.id().subscription();
+            let first = ChunkKey::new(SpaceId(1), [0, 32, 0]).unwrap();
+            let last = ChunkKey::new(SpaceId(1), [1, 32, 0]).unwrap();
+            let bounds =
+                VoxelBox::new(first.origin(), space::RegionId::from(last).max_inclusive()).unwrap();
+            session.fixture_range(&mut residency, id, bounds, bounds, 0);
+            let job = residency.load_requests(1).unwrap().pop().unwrap();
+            assert_eq!(residency.stats().in_flight, 1);
+            if disconnected {
+                session.disconnect(DisconnectReason::TimedOut, &mut residency);
+            }
+
+            let report = session.finish(&mut residency);
+
+            assert_eq!(report.session, id.session());
+            assert_eq!(report.disconnected.is_some(), disconnected);
+            if disconnected {
+                assert!(matches!(
+                    report.disconnected,
+                    Some(DisconnectReason::TimedOut)
+                ));
+            }
+            assert_eq!(residency.stats().desired, 0);
+            assert_eq!(residency.stats().in_flight, 1);
+            assert_eq!(
+                residency.complete(job.cancel()).unwrap(),
+                world::InstallOutcome::Stale
+            );
+            assert_eq!(residency.stats().in_flight, 0);
+        }
     }
 
     // 错误目标不登记修复意图，原批与冻结费用完整保留。

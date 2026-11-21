@@ -1325,7 +1325,7 @@ fn disconnected_sessions_release_frozen_audit_roots_across_bounded_cleanup_ticks
     }
     assert!(!session.has_audit());
     assert!(matches!(
-        session.finish().disconnected,
+        session.finish(&mut residency).disconnected,
         Some(crate::DisconnectReason::PeerClosed)
     ));
 }

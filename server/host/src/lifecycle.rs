@@ -86,6 +86,8 @@ impl ServerHandle {
 }
 
 /// 已请求停止的模拟线程，直接丢弃不会阻塞。
+///
+/// 模拟循环退出后先结束连接服务，再完整等待生成任务域；连接断开后本凭证仍可能等待真实计算。
 #[must_use = "有序退出需要在共享计算池外等待服务端关闭凭证"]
 pub struct ServerShutdown {
     join: JoinHandle<ServerExit>,

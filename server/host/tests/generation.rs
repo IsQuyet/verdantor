@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashSet,
-    num::NonZeroUsize,
+    num::{NonZeroU64, NonZeroUsize},
     sync::{Arc, Condvar, Mutex, PoisonError, mpsc},
     thread::{self, ThreadId},
     time::{Duration, Instant},
@@ -11,6 +11,7 @@ use std::{
 use content::{CompiledContent, ContentChunk, ContentRuleError, PackSource, compile};
 use crossbeam_channel::TryRecvError;
 use host::{GenerationEvent, GenerationExecutor, SubmitError};
+use net::{ClientControl, ClientTransport, ReceiveError, SessionId, SubscriptionId};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use space::{ChunkKey, RegionId, SpaceId, VoxelBox, WorldPos};
 use voxel::{ChunkData, ChunkIndex, VoxelSample};
@@ -181,6 +182,132 @@ fn install(residency: &mut Residency<AirGenerator>, event: GenerationEvent) {
             InstallOutcome::Installed
         ),
         GenerationEvent::Failed(error) => panic!("{error}"),
+    }
+}
+
+fn server_config() -> host::ServerConfig {
+    let count = |value| NonZeroUsize::new(value).unwrap();
+    let max_age = Duration::from_secs(5);
+    host::ServerConfig {
+        run: run(),
+        residency: ResidencyLimits {
+            max_interest_work: count(16),
+            max_in_flight: NonZeroUsize::MIN,
+            max_resident_chunks: count(16),
+            max_resident_bytes: count(1_000_000),
+        },
+        generation_capacity: NonZeroUsize::MIN,
+        tick_interval: Duration::from_millis(1),
+        tick: host::TickBudget {
+            requests_per_connection: count(4),
+            generation_results: NonZeroUsize::MIN,
+            generation_requests: NonZeroUsize::MIN,
+            sends_per_connection: count(4),
+            evictions: NonZeroUsize::MIN,
+        },
+        sessions: host::SessionLimits {
+            connections: NonZeroUsize::MIN,
+            subscriptions_per_connection: NonZeroUsize::MIN,
+            interest: host::HostInterestLimits {
+                max_display_radius: 0,
+                max_retention_extra: 0,
+                max_input_halo: 0,
+            },
+            held_chunks_per_subscription: NonZeroUsize::MIN,
+            receive: net::ReceiveLimits {
+                owned_bytes: count(1_000_000),
+                construction_extra_bytes: 0,
+            },
+            pending_payload_bytes: count(1_000_000),
+            batch_max_age: max_age,
+            audit: host::HostAuditLimits::for_capacity(NonZeroUsize::MIN, max_age).unwrap(),
+            cache: host::HostCacheLimits::for_capacity(NonZeroUsize::MIN, max_age).unwrap(),
+        },
+    }
+}
+
+// 停止服务先断开真实连接；关闭凭证继续等待门闩内的物理任务，并保留迟到的生成故障。
+#[test]
+fn server_shutdown_disconnects_before_gated_work_finishes_and_collects_late_faults() {
+    for panic in [false, true] {
+        let gate = Arc::new(Gate::default());
+        let release = Release(Arc::clone(&gate));
+        let (generator, started) = source(Some(Arc::clone(&gate)), panic);
+        let config = server_config();
+        let queue = net::QueueLimits {
+            messages: NonZeroUsize::new(8).unwrap(),
+            bytes: NonZeroUsize::new(1_000_000).unwrap(),
+        };
+        let (mut client, server) = net::local_connection(net::LocalLimits {
+            requests: queue,
+            control: queue,
+            chunks: queue,
+        });
+        let session = SessionId::new(uuid::Uuid::from_u128(2));
+        let key = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        client
+            .try_send(ClientControl::Subscribe {
+                subscription: SubscriptionId::new(session, NonZeroU64::MIN),
+                request: net::InterestRequest::new(
+                    net::InterestVersion::new(NonZeroU64::MIN),
+                    key,
+                    0,
+                    0,
+                    0,
+                    0,
+                    net::InterestCapacity::new(1, 1, 1),
+                ),
+            })
+            .unwrap();
+        let handle = host::spawn_server(
+            config,
+            Arc::clone(&generator),
+            pool(1),
+            vec![host::ServerConnection::new(session, server)],
+        )
+        .unwrap();
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (finished, receiver) = mpsc::channel();
+        let waiter =
+            thread::spawn(move || finished.send(handle.shutdown().wait().unwrap()).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match client.try_receive_control(config.sessions.receive) {
+                Err(ReceiveError::Disconnected) => break,
+                Ok(_) | Err(ReceiveError::Empty) => {
+                    assert!(Instant::now() < deadline, "停止服务仍等待生成才关闭连接");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(ReceiveError::TooLarge) => panic!("关闭回归的控制消息超限"),
+            }
+        }
+        assert!(matches!(
+            client.try_receive_chunk(config.sessions.receive),
+            Err(ReceiveError::Disconnected)
+        ));
+        assert!(!*gate.open.lock().unwrap());
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert!(Arc::strong_count(&generator) > 1);
+
+        drop(release);
+        let report = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        waiter.join().unwrap();
+        if panic {
+            assert!(matches!(
+                report.reason,
+                host::ServerExitReason::Failed(host::ServerFault::Generation(ref fault))
+                    if fault.key == Some(key) && fault.message.contains("生成器故障注入")
+            ));
+        } else {
+            assert!(matches!(report.reason, host::ServerExitReason::Stopped));
+        }
+        assert_eq!(report.connections.len(), 1);
+        assert_eq!(report.connections[0].session, session);
+        assert!(report.connections[0].disconnected.is_none());
+        assert_eq!(Arc::strong_count(&generator), 1);
     }
 }
 

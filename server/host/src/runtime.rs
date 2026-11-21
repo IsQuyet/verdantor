@@ -200,6 +200,15 @@ where
     });
     let mut reports = Vec::new();
     if let Some(mut runtime) = app.world_mut().remove_resource::<Runtime<G>>() {
+        {
+            let mut residency = app.world_mut().resource_mut::<Residency<G>>();
+            reports = runtime
+                .sessions
+                .into_iter()
+                .map(|session| session.finish(&mut residency))
+                .collect();
+        }
+        // 会话已经结束服务；真实任务及其物理占额继续由 world/compute 持有至完成。
         if let Some(executor) = runtime.executor.take() {
             match executor.shutdown().wait() {
                 Ok(events) => {
@@ -222,7 +231,6 @@ where
                 Err(_) => reason = ServerExitReason::Failed(ServerFault::ExecutorState),
             }
         }
-        reports = runtime.sessions.into_iter().map(Session::finish).collect();
     }
     ServerExit {
         reason,
