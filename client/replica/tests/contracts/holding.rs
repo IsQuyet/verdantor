@@ -17,11 +17,11 @@ use replica::{
     AdoptOutcome, ClientError, ClientLimits, ClientSession, ConfirmedView, ExitPolicy, GroupId,
     ReplicaError, ReplicaLimits, install_client,
 };
-use space::{ChunkKey, RegionId, VoxelBox};
+use space::ChunkKey;
 use voxel::{ChunkData, ChunkIndex, Lookup, NaturalId, NaturalSample, VoxelSample};
 use world_state::{BrickChanges, ChunkSnapshot, ColumnVersion, GenerationId};
 
-use super::fixtures::{at, batch, content, count, key, run};
+use super::fixtures::{approval_with_capacity, at, batch, content, count, key, run};
 
 fn limits() -> ClientLimits {
     let replica = ReplicaLimits {
@@ -84,13 +84,17 @@ fn session_mut(app: &mut App) -> Mut<'_, ClientSession> {
     app.world_mut().resource_mut::<ClientSession>()
 }
 
-fn request(app: &mut App, group: GroupId, first: i64, last: i64) -> SubscriptionId {
-    let bounds = VoxelBox::new(
-        key(first).origin(),
-        RegionId::from(key(last)).max_inclusive(),
-    )
-    .unwrap();
-    session_mut(app).request(group, bounds, bounds, 0).unwrap()
+fn request(
+    app: &mut App,
+    group: GroupId,
+    center: space::ChunkKey,
+    display_radius: u32,
+) -> (SubscriptionId, net::InterestApproval) {
+    let subscription = session_mut(app)
+        .request(group, center, display_radius, 0, 0, 0)
+        .unwrap();
+    let approval = approval_with_capacity(subscription, center, display_radius, 128, 128, 128);
+    (subscription, approval)
 }
 
 fn snapshot(x: i64, seq: u64, density: u8) -> ChunkSnapshot {
@@ -116,12 +120,18 @@ fn snapshot(x: i64, seq: u64, density: u8) -> ChunkSnapshot {
     .unwrap()
 }
 
-fn deliver_snapshot(server: &mut LocalServer, sub: SubscriptionId, keys: &[i64]) {
+fn deliver_snapshot(
+    server: &mut LocalServer,
+    sub: SubscriptionId,
+    approval: net::InterestApproval,
+    keys: &[i64],
+) {
     server
         .try_send_control(ServerControl::Manifest(
             BatchManifest::new(
                 batch(sub, 1),
                 BatchChange::Snapshot { at: at(0) },
+                approval,
                 keys.iter().map(|&x| key(x)).collect(),
             )
             .unwrap(),
@@ -137,7 +147,13 @@ fn deliver_snapshot(server: &mut LocalServer, sub: SubscriptionId, keys: &[i64])
     }
 }
 
-fn empty_delta(sub: SubscriptionId, serial: u64, base: u64, target: u64) -> ServerControl {
+fn empty_delta(
+    sub: SubscriptionId,
+    approval: net::InterestApproval,
+    serial: u64,
+    base: u64,
+    target: u64,
+) -> ServerControl {
     ServerControl::Manifest(
         BatchManifest::new(
             batch(sub, serial),
@@ -145,6 +161,7 @@ fn empty_delta(sub: SubscriptionId, serial: u64, base: u64, target: u64) -> Serv
                 base: at(base),
                 target: at(target),
             },
+            approval,
             Vec::new(),
         )
         .unwrap(),
@@ -161,6 +178,7 @@ fn view(app: &App) -> &Arc<ConfirmedView> {
 
 fn range(
     sub: SubscriptionId,
+    approval: net::InterestApproval,
     serial: u64,
     base: u64,
     target: u64,
@@ -172,6 +190,7 @@ fn range(
             batch(sub, serial),
             at(base),
             at(target),
+            approval,
             required,
             unmaintained,
         )
@@ -187,13 +206,19 @@ fn installed(sub: SubscriptionId, serial: u64, fact: u64) -> ClientControl {
     }
 }
 
-fn establish(app: &mut App, server: &mut LocalServer, keys: &[i64]) -> SubscriptionId {
-    let sub = request(app, GroupId(0), keys[0], *keys.last().unwrap());
+fn establish(
+    app: &mut App,
+    server: &mut LocalServer,
+    keys: &[i64],
+    center: space::ChunkKey,
+    display_radius: u32,
+) -> (SubscriptionId, net::InterestApproval) {
+    let (sub, approval) = request(app, GroupId(0), center, display_radius);
     app.update();
     assert!(
         matches!(server.try_receive(super::fixtures::receive_limits()).unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == sub)
     );
-    deliver_snapshot(server, sub, keys);
+    deliver_snapshot(server, sub, approval, keys);
     app.update();
     let now = Instant::now();
     {
@@ -215,21 +240,21 @@ fn establish(app: &mut App, server: &mut LocalServer, keys: &[i64]) -> Subscript
             discarded: Box::new([]),
         }
     );
-    sub
+    (sub, approval)
 }
 
 // 已采用边界独立于接收、准备、失效采用和丢弃，旧 Arc 保留原完整持有元数据。
 #[test]
 fn holding_boundary_tracks_only_successful_adoption() {
     let (mut app, mut server) = app(limits(), 8);
-    let sub = request(&mut app, GroupId(0), 0, 0);
+    let (sub, approval) = request(&mut app, GroupId(0), key(0), 0);
     assert!(view(&app).holding_boundary().is_none());
     assert_eq!(view(&app).holdings().count(), 0);
     app.update();
     server
         .try_receive(super::fixtures::receive_limits())
         .unwrap();
-    deliver_snapshot(&mut server, sub, &[0]);
+    deliver_snapshot(&mut server, sub, approval, &[0]);
     app.update();
     assert!(view(&app).holding_boundary().is_none());
     let now = Instant::now();
@@ -254,7 +279,9 @@ fn holding_boundary_tracks_only_successful_adoption() {
     server
         .try_receive(super::fixtures::receive_limits())
         .unwrap();
-    server.try_send_control(empty_delta(sub, 2, 0, 1)).unwrap();
+    server
+        .try_send_control(empty_delta(sub, approval, 2, 0, 1))
+        .unwrap();
     app.update();
     let candidate = session_mut(&mut app)
         .prepare(GroupId(0), now)
@@ -282,10 +309,10 @@ fn holding_boundary_tracks_only_successful_adoption() {
 #[test]
 fn holdings_include_cached_payloads_with_their_frozen_observation() {
     let (mut app, mut server) = app(limits(), 8);
-    let sub = establish(&mut app, &mut server, &[0, 1]);
+    let (sub, approval) = establish(&mut app, &mut server, &[0, 1], key(0), 1);
     session_mut(&mut app).set_exit_policy(GroupId(0), ExitPolicy::Cache);
     server
-        .try_send_control(range(sub, 2, 0, 1, Vec::new(), vec![key(0)]))
+        .try_send_control(range(sub, approval, 2, 0, 1, Vec::new(), vec![key(0)]))
         .unwrap();
     app.update();
     let now = Instant::now();
@@ -300,7 +327,9 @@ fn holdings_include_cached_payloads_with_their_frozen_observation() {
     server
         .try_receive(super::fixtures::receive_limits())
         .unwrap();
-    server.try_send_control(empty_delta(sub, 3, 1, 2)).unwrap();
+    server
+        .try_send_control(empty_delta(sub, approval, 3, 1, 2))
+        .unwrap();
     app.update();
     let candidate = session_mut(&mut app)
         .prepare(GroupId(0), now)
@@ -334,7 +363,7 @@ fn holdings_include_cached_payloads_with_their_frozen_observation() {
 #[test]
 fn discarded_and_restored_payloads_hand_off_the_same_key_with_latest_view() {
     let (mut app, mut server) = app(limits(), 8);
-    let sub = establish(&mut app, &mut server, &[0]);
+    let (sub, approval) = establish(&mut app, &mut server, &[0], key(0), 0);
     {
         let mut client = session_mut(&mut app);
         let (_, scope) = client.take_changes(GroupId(0)).unwrap().into_parts();
@@ -350,7 +379,7 @@ fn discarded_and_restored_payloads_hand_off_the_same_key_with_latest_view() {
         assert!(client.take_changes(GroupId(0)).is_none());
     }
     server
-        .try_send_control(range(sub, 2, 0, 0, vec![key(0)], Vec::new()))
+        .try_send_control(range(sub, approval, 2, 0, 0, vec![key(0)], Vec::new()))
         .unwrap();
     server
         .try_send_chunk(ChunkResult {
@@ -378,19 +407,19 @@ fn discarded_and_restored_payloads_hand_off_the_same_key_with_latest_view() {
 #[test]
 fn installed_and_discarded_facts_preserve_order_under_control_backpressure() {
     let (mut app, mut server) = app(limits(), 1);
-    let sub = request(&mut app, GroupId(0), 0, 0);
+    let (sub, approval) = request(&mut app, GroupId(0), key(0), 0);
     app.update();
     assert!(
         matches!(server.try_receive(super::fixtures::receive_limits()).unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == sub)
     );
-    deliver_snapshot(&mut server, sub, &[0]);
+    deliver_snapshot(&mut server, sub, approval, &[0]);
     app.update();
     let now = Instant::now();
     let candidate = session_mut(&mut app)
         .prepare(GroupId(0), now)
         .unwrap()
         .unwrap();
-    let blocker = request(&mut app, GroupId(1), 1, 1);
+    let (blocker, _) = request(&mut app, GroupId(1), key(1), 0);
     app.update();
     {
         let mut client = session_mut(&mut app);
@@ -451,7 +480,7 @@ fn installed_and_discarded_facts_preserve_order_under_control_backpressure() {
 #[test]
 fn cancelled_group_rejects_discard_and_preserves_held_view() {
     let (mut app, mut server) = app(limits(), 8);
-    let sub = establish(&mut app, &mut server, &[0]);
+    let (sub, _approval) = establish(&mut app, &mut server, &[0], key(0), 0);
     let old = Arc::clone(view(&app));
     assert!(session_mut(&mut app).cancel(GroupId(0)));
     assert_eq!(
@@ -491,8 +520,10 @@ fn cancelled_group_rejects_discard_and_preserves_held_view() {
 #[test]
 fn discard_invalidates_prepared_candidate_without_mutating_old_views() {
     let (mut app, mut server) = app(limits(), 8);
-    let sub = establish(&mut app, &mut server, &[0]);
-    server.try_send_control(empty_delta(sub, 2, 0, 1)).unwrap();
+    let (sub, approval) = establish(&mut app, &mut server, &[0], key(0), 0);
+    server
+        .try_send_control(empty_delta(sub, approval, 2, 0, 1))
+        .unwrap();
     app.update();
     let old = Arc::clone(view(&app));
     let now = Instant::now();
@@ -542,8 +573,10 @@ fn fact_count_limit_rejects_discard_without_changing_view_or_candidate() {
         ..limits()
     };
     let (mut app, mut server) = app(cfg, 8);
-    let sub = establish(&mut app, &mut server, &[0, 1]);
-    server.try_send_control(empty_delta(sub, 2, 0, 1)).unwrap();
+    let (sub, approval) = establish(&mut app, &mut server, &[0, 1], key(0), 1);
+    server
+        .try_send_control(empty_delta(sub, approval, 2, 0, 1))
+        .unwrap();
     app.update();
     let now = Instant::now();
     let candidate = {
@@ -615,8 +648,10 @@ fn full_fact_queue_rejects_adoption_without_publishing_and_allows_repreparation(
         ..limits()
     };
     let (mut app, mut server) = app(cfg, 8);
-    let sub = establish(&mut app, &mut server, &[0, 1]);
-    server.try_send_control(empty_delta(sub, 2, 0, 1)).unwrap();
+    let (sub, approval) = establish(&mut app, &mut server, &[0, 1], key(0), 1);
+    server
+        .try_send_control(empty_delta(sub, approval, 2, 0, 1))
+        .unwrap();
     app.update();
     let now = Instant::now();
     let candidate = {
@@ -701,8 +736,11 @@ fn fact_byte_limit_rejects_discard_without_changing_view_or_candidate() {
     let keys: Vec<_> = positions.iter().map(|&x| key(x)).collect();
     assert!(size_of_val(keys.as_slice()) > cfg.pending_fact_bytes.get());
     let (mut app, mut server) = app(cfg, 8);
-    let sub = establish(&mut app, &mut server, &positions);
-    server.try_send_control(empty_delta(sub, 2, 0, 1)).unwrap();
+    // 本场景验证客户端本地事实队列；服务端测试输入独立注入多区域清单。
+    let (sub, approval) = establish(&mut app, &mut server, &positions, key(0), 0);
+    server
+        .try_send_control(empty_delta(sub, approval, 2, 0, 1))
+        .unwrap();
     app.update();
     let now = Instant::now();
     let candidate = session_mut(&mut app)
@@ -780,10 +818,10 @@ fn adopt_and_confirm(app: &mut App, server: &mut LocalServer, sub: SubscriptionI
 #[test]
 fn cached_exit_freezes_observation_until_full_reentry_is_atomically_adopted() {
     let (mut app, mut server) = app(limits(), 8);
-    let sub = establish(&mut app, &mut server, &[0, 1]);
+    let (sub, approval) = establish(&mut app, &mut server, &[0, 1], key(0), 1);
     assert!(session_mut(&mut app).set_exit_policy(GroupId(0), ExitPolicy::Cache));
     server
-        .try_send_control(range(sub, 2, 0, 1, Vec::new(), vec![key(0)]))
+        .try_send_control(range(sub, approval, 2, 0, 1, Vec::new(), vec![key(0)]))
         .unwrap();
     app.update();
     let now = Instant::now();
@@ -795,7 +833,9 @@ fn cached_exit_freezes_observation_until_full_reentry_is_atomically_adopted() {
     assert!(matches!(view(&app).snapshot(key(0)), Lookup::NotResident));
     assert!(matches!(view(&app).held_snapshot(key(0)), Lookup::Known(_)));
     assert_eq!(view(&app).observed_at(key(0)), Some(at(0)));
-    server.try_send_control(empty_delta(sub, 3, 1, 2)).unwrap();
+    server
+        .try_send_control(empty_delta(sub, approval, 3, 1, 2))
+        .unwrap();
     app.update();
     adopt_and_confirm(&mut app, &mut server, sub, 3);
     assert_eq!(view(&app).at(), Some(at(2)));
@@ -809,7 +849,7 @@ fn cached_exit_freezes_observation_until_full_reentry_is_atomically_adopted() {
     let index = ChunkIndex::new(0).unwrap();
     assert_eq!(previous.data().data().get(index).natural.density(), 255);
     server
-        .try_send_control(range(sub, 4, 2, 3, vec![key(0)], Vec::new()))
+        .try_send_control(range(sub, approval, 4, 2, 3, vec![key(0)], Vec::new()))
         .unwrap();
     app.update();
     assert!(
@@ -863,7 +903,7 @@ fn cached_exit_freezes_observation_until_full_reentry_is_atomically_adopted() {
 #[test]
 fn default_exit_reports_only_actually_discarded_keys_in_installation_fact() {
     let (mut app, mut server) = app(limits(), 8);
-    let sub = establish(&mut app, &mut server, &[0, 1, 2]);
+    let (sub, approval) = establish(&mut app, &mut server, &[0, 1, 2], key(1), 1);
     assert_eq!(
         session_mut(&mut app).discard(GroupId(0), vec![key(0)]),
         Ok(1)
@@ -886,6 +926,7 @@ fn default_exit_reports_only_actually_discarded_keys_in_installation_fact() {
                 batch(sub, 2),
                 at(0),
                 at(1),
+                approval,
                 Vec::new(),
                 vec![key(0), key(1)],
             )

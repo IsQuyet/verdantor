@@ -731,6 +731,7 @@ impl Replica {
             ServerControl::CacheRead { .. }
             | ServerControl::CacheReady { .. }
             | ServerControl::CachedTarget { .. }
+            | ServerControl::InterestResult(_)
             | ServerControl::AuditBegin { .. }
             | ServerControl::AuditRead { .. }
             | ServerControl::AuditFinish { .. }
@@ -759,6 +760,7 @@ impl Replica {
             ServerControl::CacheRead { .. }
             | ServerControl::CacheReady { .. }
             | ServerControl::CachedTarget { .. }
+            | ServerControl::InterestResult(_)
             | ServerControl::AuditBegin { .. }
             | ServerControl::AuditRead { .. }
             | ServerControl::AuditFinish { .. }
@@ -1067,6 +1069,7 @@ impl Replica {
                 directory,
             }),
             batch: manifest.id(),
+            approval: manifest.approval(),
             discarded: discarded.into_boxed_slice(),
         }))
     }
@@ -1345,7 +1348,7 @@ mod tests {
     };
 
     use content::{ContentChunk, compile};
-    use net::SessionId;
+    use net::{InterestApproval, InterestCapacity, InterestRequest, InterestVersion, SessionId};
     use space::SpaceId;
     use voxel::{ChunkData, NaturalId, NaturalSample, VoxelSample};
     use world_state::{GenerationId, RunEpoch, WorldId};
@@ -1372,6 +1375,19 @@ mod tests {
 
     fn batch(subscription: SubscriptionId, serial: u64) -> BatchId {
         BatchId::new(subscription, NonZeroU64::new(serial).unwrap())
+    }
+
+    fn approval(subscription: SubscriptionId) -> InterestApproval {
+        let request = InterestRequest::new(
+            InterestVersion::new(NonZeroU64::MIN),
+            key(0),
+            0,
+            0,
+            0,
+            0,
+            InterestCapacity::new(8, 8, 16),
+        );
+        InterestApproval::from_request(subscription, request, 0, 0).unwrap()
     }
 
     fn key(x: i64) -> ChunkKey {
@@ -1403,6 +1419,7 @@ mod tests {
             BatchChange::Snapshot {
                 at: CommitPoint::baseline(run()),
             },
+            approval(subscription),
             keys.iter().map(|&x| key(x)).collect(),
         )
         .unwrap()
@@ -1619,8 +1636,13 @@ mod tests {
             let mut replica = confirmed_replica(now, original);
             replica.limits.confirmed_bytes = NonZeroUsize::new(capacity).unwrap();
             let previous = Arc::clone(replica.confirmed());
-            let manifest =
-                BatchManifest::new(batch(subscription(1), 2), change, vec![key(0)]).unwrap();
+            let manifest = BatchManifest::new(
+                batch(subscription(1), 2),
+                change,
+                approval(subscription(1)),
+                vec![key(0)],
+            )
+            .unwrap();
             replica
                 .receive_control(ServerControl::Manifest(manifest), now)
                 .unwrap();
@@ -1681,6 +1703,7 @@ mod tests {
             batch(subscription(1), 2),
             at(0),
             at(1),
+            approval(subscription(1)),
             vec![key(0)],
             vec![key(1)],
         )
@@ -1758,6 +1781,7 @@ mod tests {
                 base: at(0),
                 target: at(1),
             },
+            approval(subscription(1)),
             vec![key(0)],
         )
         .unwrap();
@@ -1917,14 +1941,17 @@ mod tests {
             batch(subscription(1), 2),
             at,
             at,
+            approval(subscription(1)),
             vec![key(2)],
             vec![key(0), key(1)],
         )
         .unwrap();
         let mut pending = Pending::new(now);
         pending.install_manifest(control.clone()).unwrap();
-        let exact =
-            size_of::<Pending>() + 2 * size_of::<Box<[ChunkKey]>>() + 3 * size_of::<ChunkKey>();
+        let exact = size_of::<Pending>()
+            + size_of::<InterestApproval>()
+            + 2 * size_of::<Box<[ChunkKey]>>()
+            + 3 * size_of::<ChunkKey>();
         assert_eq!(pending.charged_bytes(), exact);
         assert_eq!(
             pending.install_manifest(control),
@@ -2078,6 +2105,7 @@ mod tests {
                     base: at(0),
                     target: at(1),
                 },
+                approval(subscription(1)),
                 vec![key(0)],
             )
             .unwrap(),
@@ -2312,6 +2340,7 @@ mod tests {
                             base: at(0),
                             target: at(7),
                         },
+                        approval(subscription(1)),
                         Vec::new(),
                     )
                     .unwrap(),
@@ -2367,6 +2396,7 @@ mod tests {
                             base: at(0),
                             target: at(1),
                         },
+                        approval(subscription(1)),
                         Vec::new(),
                     )
                     .unwrap(),

@@ -3,10 +3,11 @@ use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc, time::Instant};
 use bevy_ecs::prelude::Resource;
 use content::CompiledContent;
 use net::{
-    AuditId, AuditOutcome, AuditStop, ClientControl, ClientTransport, ReceiveError, SendRejected,
-    ServerControl, SessionId, SubscriptionId,
+    AuditId, AuditOutcome, AuditStop, ClientControl, ClientTransport, InterestApproval,
+    InterestCapacity, InterestRequest, InterestResponse, InterestVersion, ReceiveError,
+    SendRejected, ServerControl, SessionId, SubscriptionId,
 };
-use space::{ChunkKey, VoxelBox};
+use space::ChunkKey;
 use world_state::WorldRun;
 
 use crate::{
@@ -34,11 +35,115 @@ enum Link {
     Failed(ClientFault),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Interest {
-    load: VoxelBox,
-    retention: VoxelBox,
+    center: ChunkKey,
+    display_radius: u32,
+    required_input_halo: u32,
+    retention_extra: u32,
     priority: u8,
+}
+
+impl Interest {
+    fn request(self, version: InterestVersion, capacity: InterestCapacity) -> InterestRequest {
+        InterestRequest::new(
+            version,
+            self.center,
+            self.display_radius,
+            self.required_input_halo,
+            self.retention_extra,
+            self.priority,
+            capacity,
+        )
+    }
+
+    fn matches_request(self, request: InterestRequest) -> bool {
+        self.center == request.center()
+            && self.display_radius == request.display_radius()
+            && self.required_input_halo == request.required_input_halo()
+            && self.retention_extra == request.retention_extra()
+            && self.priority == request.priority()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InterestState {
+    next_version: Option<InterestVersion>,
+    last_request: Option<InterestRequest>,
+    processed_version: Option<InterestVersion>,
+    approval: Option<InterestApproval>,
+    retry_pending: bool,
+}
+
+impl InterestState {
+    const fn new() -> Self {
+        Self {
+            next_version: Some(InterestVersion::new(NonZeroU64::MIN)),
+            last_request: None,
+            processed_version: None,
+            approval: None,
+            retry_pending: false,
+        }
+    }
+
+    fn restart(&mut self) {
+        *self = Self::new();
+    }
+
+    fn validate_approval(
+        &self,
+        subscription: SubscriptionId,
+        incoming: InterestApproval,
+        capacity: InterestCapacity,
+    ) -> Result<(), ClientFault> {
+        let Some(request) = self.last_request else {
+            return Err(ClientFault::InterestProtocol);
+        };
+        if incoming.subscription() != subscription
+            || incoming.capacity() != capacity
+            || incoming.request_version() > request.version()
+            || (incoming.request_version() == request.version() && incoming.request() != request)
+            || self.approval.is_some_and(|current| {
+                current.request_version() == incoming.request_version() && current != incoming
+            })
+        {
+            return Err(ClientFault::InterestProtocol);
+        }
+        Ok(())
+    }
+
+    fn receive(
+        &mut self,
+        response: InterestResponse,
+        capacity: InterestCapacity,
+    ) -> Result<(), ClientFault> {
+        let Some(request) = self.last_request else {
+            return Err(ClientFault::InterestProtocol);
+        };
+        let processed = response.processed_version();
+        if processed > request.version() {
+            return Err(ClientFault::InterestProtocol);
+        }
+        if let Some(approval) = response.approved() {
+            self.validate_approval(response.subscription(), approval, capacity)?;
+        }
+        if self
+            .processed_version
+            .is_some_and(|previous| processed <= previous)
+        {
+            return Ok(());
+        }
+        if let (Some(current), Some(incoming)) = (self.approval, response.approved())
+            && incoming.request_version() < current.request_version()
+        {
+            return Err(ClientFault::InterestProtocol);
+        }
+        self.processed_version = Some(processed);
+        if let Some(approved) = response.approved() {
+            self.approval = Some(approved);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,7 +159,7 @@ struct Group {
     replica: Replica,
     desired: Option<Interest>,
     sent: Option<SubscriptionId>,
-    sent_interest: Option<Interest>,
+    interest: InterestState,
     retirement: Retirement,
     attempts: usize,
     audit_retiring: bool,
@@ -72,6 +177,7 @@ pub struct ClientSession {
     next_serial: Option<NonZeroU64>,
     next_fact: Option<NonZeroU64>,
     limits: ClientLimits,
+    interest_capacity: InterestCapacity,
     link: Link,
     groups: BTreeMap<GroupId, Group>,
     facts: Facts,
@@ -101,6 +207,14 @@ impl ClientSession {
             .receive
             .checked_max_bytes()
             .ok_or(ClientError::InvalidReceiveLimits)?;
+        let interest_capacity = InterestCapacity::new(
+            u64::try_from(limits.replica.confirmed_chunks.get())
+                .map_err(|_| ClientError::InterestRangeOverflow)?,
+            u64::try_from(limits.replica.chunks_per_batch.get())
+                .map_err(|_| ClientError::InterestRangeOverflow)?,
+            u64::try_from(limits.replica.staged_chunks.get())
+                .map_err(|_| ClientError::InterestRangeOverflow)?,
+        );
         Ok(Self {
             run,
             content,
@@ -108,6 +222,7 @@ impl ClientSession {
             next_serial: Some(NonZeroU64::MIN),
             next_fact: Some(NonZeroU64::MIN),
             limits,
+            interest_capacity,
             link: Link::Online(Box::new(transport)),
             groups: BTreeMap::new(),
             facts: Facts::default(),
@@ -174,38 +289,57 @@ impl ClientSession {
         Some(SubscriptionId::new(self.session, serial))
     }
 
-    /// 设置本组最新需求，移动和优先级更新保持生命周期，返回订阅身份而非就绪凭证。
+    /// 设置本组最新的中心、显示半径、必需输入边带、额外保留半径与优先级。
     ///
-    /// 控制队列满时保留期望事实。反复移动只替换该组最新需求，不丢失其他组的需求。
-    /// 返回身份表示本次接纳的生命周期；后续恢复可分配新身份，可从 replica 查询最新请求身份。
-    /// 审计退役期间的新生命周期需求返回 `AuditRetiring`，调用方须保留重试义务。
+    /// 三项半径均以 Chunk 为单位；较小优先级值先调度。控制队列满时保留期望事实，反复移动
+    /// 只替换该组最新需求，不丢失其他组的需求；
+    /// 实际发送时才分配订阅内递增版本，并从会话的 `ReplicaLimits` 声明客户端能力。
+    /// 返回身份表示本次接纳的生命周期，而非就绪凭证。审计退役期间返回 `AuditRetiring`，
+    /// 调用方须保留重试义务。
     ///
     /// # Errors
     ///
-    /// 连接结束、范围无效、新组超预算或身份耗尽时拒绝，不改变已接纳需求。
+    /// 连接结束、新组超预算、订阅身份或需求版本耗尽时拒绝，不改变已接纳需求与批准。
     pub fn request(
         &mut self,
         id: GroupId,
-        load: VoxelBox,
-        retention: VoxelBox,
+        center: ChunkKey,
+        display_radius: u32,
+        required_input_halo: u32,
+        retention_extra: u32,
         priority: u8,
+    ) -> Result<SubscriptionId, ClientError> {
+        self.request_with_interest(
+            id,
+            Interest {
+                center,
+                display_radius,
+                required_input_halo,
+                retention_extra,
+                priority,
+            },
+        )
+    }
+
+    fn request_with_interest(
+        &mut self,
+        id: GroupId,
+        desired: Interest,
     ) -> Result<SubscriptionId, ClientError> {
         if self.status() != ConnectionStatus::Online {
             return Err(ClientError::ConnectionClosed);
         }
-        if !retention.contains(load.min()) || !retention.contains(load.max_inclusive()) {
-            return Err(ClientError::InvalidRetention);
-        }
-        let desired = Interest {
-            load,
-            retention,
-            priority,
-        };
         if let Some(group) = self.groups.get_mut(&id) {
             if group.audit_retiring {
                 return Err(ClientError::AuditRetiring);
             }
             if group.desired.is_some() {
+                if group.desired == Some(desired) {
+                    return Ok(group.replica.subscription());
+                }
+                if group.interest.last_request.is_some() && group.interest.next_version.is_none() {
+                    return Err(ClientError::InterestVersionExhausted);
+                }
                 group.desired = Some(desired);
                 return Ok(group.replica.subscription());
             }
@@ -219,6 +353,7 @@ impl ClientSession {
                 .restart(subscription)
                 .map_err(ClientError::Replica)?;
             group.desired = Some(desired);
+            group.interest.restart();
             group.retirement = Retirement::None;
         } else {
             self.groups.insert(
@@ -232,7 +367,7 @@ impl ClientSession {
                     ),
                     desired: Some(desired),
                     sent: None,
-                    sent_interest: None,
+                    interest: InterestState::new(),
                     retirement: Retirement::None,
                     attempts: 0,
                     audit_retiring: false,
@@ -240,6 +375,45 @@ impl ClientSession {
             );
         }
         Ok(subscription)
+    }
+
+    /// 明确重试本组最近发送的相同偏好，以新的尝试版本表达。
+    ///
+    /// 重复调用在控制背压期间合并为一个待发送义务；版本仅在传输接纳新请求后消耗。
+    /// 尚未发送首个请求时无需额外义务，首发仍会按版本一执行。普通 `request` 对同偏好持续合并，
+    /// 不会隐式触发重试。
+    ///
+    /// # Errors
+    ///
+    /// 连接已关闭、本组没有当前需求或订阅内需求版本耗尽时拒绝，保留现有批准和重试状态。
+    pub fn retry_interest(&mut self, id: GroupId) -> Result<(), ClientError> {
+        if self.status() != ConnectionStatus::Online {
+            return Err(ClientError::ConnectionClosed);
+        }
+        let Some(group) = self.groups.get_mut(&id) else {
+            return Err(ClientError::InterestInactive);
+        };
+        if group.desired.is_none() {
+            return Err(ClientError::InterestInactive);
+        }
+        if group.interest.last_request.is_none() || group.sent != Some(group.replica.subscription())
+        {
+            return Ok(());
+        }
+        if group.interest.retry_pending {
+            return Ok(());
+        }
+        if group.interest.next_version.is_none() {
+            return Err(ClientError::InterestVersionExhausted);
+        }
+        group.interest.retry_pending = true;
+        Ok(())
+    }
+
+    /// 当前订阅的有效服务端批准；拒绝结果继续沿用已知成功批准。
+    #[must_use]
+    pub fn interest_approval(&self, id: GroupId) -> Option<InterestApproval> {
+        self.groups.get(&id)?.interest.approval
     }
 
     /// 取消本组并作废候选，必要取消消息在控制背压下仍保持待发送。
@@ -470,8 +644,31 @@ impl ClientSession {
         })
     }
 
+    fn validate_manifest_approval(
+        &self,
+        subscription: SubscriptionId,
+        approval: InterestApproval,
+    ) -> Result<(), ClientFault> {
+        let Some(id) = self.group_for(subscription) else {
+            return Ok(());
+        };
+        let group = self.groups.get(&id).ok_or(ClientFault::InterestProtocol)?;
+        group
+            .interest
+            .validate_approval(subscription, approval, self.interest_capacity)
+    }
+
     fn receive_control(&mut self, control: ServerControl, now: Instant) -> Result<(), ClientFault> {
         match control {
+            ServerControl::InterestResult(response) => {
+                let response = *response;
+                if let Some(id) = self.group_for(response.subscription())
+                    && let Some(group) = self.groups.get_mut(&id)
+                {
+                    group.interest.receive(response, self.interest_capacity)?;
+                }
+                Ok(())
+            }
             ServerControl::CacheRead { offset, credit } => self
                 .cache
                 .as_mut()
@@ -503,20 +700,7 @@ impl ClientSession {
                 round,
                 offset,
                 credit,
-            } => {
-                if self
-                    .last_closed_audit
-                    .is_some_and(|(closed, _)| closed == round)
-                {
-                    return Ok(());
-                }
-                let audit = self
-                    .audit
-                    .as_mut()
-                    .filter(|audit| audit.round == round)
-                    .ok_or(ClientFault::AuditProtocol)?;
-                audit.read(offset, credit, self.limits.audit, now)
-            }
+            } => self.receive_audit_read(round, offset, credit, now),
             ServerControl::AuditFinish { round, outcome } => {
                 if self.last_closed_audit == Some((round, outcome)) {
                     return Ok(());
@@ -548,15 +732,42 @@ impl ClientSession {
                     ServerControl::Cancelled(batch) => batch.subscription(),
                     _ => return Err(ClientFault::AuditProtocol),
                 };
-                if let Some(id) = self.group_for(subscription)
-                    && let Some(group) = self.groups.get_mut(&id)
-                    && let Err(error) = group.replica.receive_control(control, now)
-                {
-                    self.handle_error(id, error);
+                if let Some(id) = self.group_for(subscription) {
+                    if let ServerControl::Manifest(manifest) = &control {
+                        self.validate_manifest_approval(subscription, manifest.approval())?;
+                    }
+                    let result = self
+                        .groups
+                        .get_mut(&id)
+                        .map(|group| group.replica.receive_control(control, now));
+                    if let Some(Err(error)) = result {
+                        self.handle_error(id, error);
+                    }
                 }
                 Ok(())
             }
         }
+    }
+
+    fn receive_audit_read(
+        &mut self,
+        round: AuditId,
+        offset: u64,
+        credit: std::num::NonZeroU32,
+        now: Instant,
+    ) -> Result<(), ClientFault> {
+        if self
+            .last_closed_audit
+            .is_some_and(|(closed, _)| closed == round)
+        {
+            return Ok(());
+        }
+        let audit = self
+            .audit
+            .as_mut()
+            .filter(|audit| audit.round == round)
+            .ok_or(ClientFault::AuditProtocol)?;
+        audit.read(offset, credit, self.limits.audit, now)
     }
 
     fn begin_audit(
@@ -706,6 +917,7 @@ impl ClientSession {
                     .replica
                     .restart(subscription)
                     .map_err(|error| ClientFault::Replica { group: id, error })?;
+                group.interest.restart();
                 group.attempts += 1;
                 group.retirement = Retirement::Resync;
             }
@@ -904,7 +1116,7 @@ impl ClientSession {
             {
                 continue;
             }
-            if let Some(control) = self.group_control(id) {
+            if let Some(control) = self.group_control(id)? {
                 if !send_one(&mut self.link, control.clone())? {
                     return Ok(SendProgress::Blocked);
                 }
@@ -920,8 +1132,10 @@ impl ClientSession {
         Ok(SendProgress::Idle)
     }
 
-    fn group_control(&mut self, id: GroupId) -> Option<ClientControl> {
-        let group = self.groups.get(&id)?;
+    fn group_control(&mut self, id: GroupId) -> Result<Option<ClientControl>, ClientFault> {
+        let Some(group) = self.groups.get(&id) else {
+            return Ok(None);
+        };
         let desired = group.desired.map(|_| group.replica.subscription());
         if (group.sent != desired
             || matches!(
@@ -931,9 +1145,9 @@ impl ClientSession {
             && let Some(sent) = group.sent
         {
             if self.facts.contains_subscription(sent) {
-                return None;
+                return Ok(None);
             }
-            return Some(
+            return Ok(Some(
                 if matches!(
                     group.retirement,
                     Retirement::Resync | Retirement::DeferredRecovery
@@ -942,20 +1156,23 @@ impl ClientSession {
                 } else {
                     ClientControl::Cancel(sent)
                 },
-            );
+            ));
         }
         if let Some(interest) = group.desired {
             if group
                 .sent
                 .is_some_and(|sent| self.facts.contains_subscription(sent))
             {
-                return None;
+                return Ok(None);
             }
-            if group.sent.is_none() || group.sent_interest != Some(interest) {
+            let changed = group
+                .interest
+                .last_request
+                .is_none_or(|request| !interest.matches_request(request));
+            if group.sent.is_none() || changed || group.interest.retry_pending {
                 let subscription = group.replica.subscription();
-                if group.sent.is_none() {
-                    // 新订阅仍按已分配序号发送，避免其他组先发更高身份使本组被服务端过滤。
-                    if self.groups.iter().any(|(&other_id, other)| {
+                if group.sent.is_none()
+                    && self.groups.iter().any(|(&other_id, other)| {
                         let auditing = self
                             .audit
                             .as_ref()
@@ -968,29 +1185,35 @@ impl ClientSession {
                             )
                             && !auditing
                             && other.replica.subscription().serial() < subscription.serial()
-                    }) {
-                        return None;
-                    }
-                    return Some(ClientControl::Subscribe {
-                        subscription,
-                        load: interest.load,
-                        retention: interest.retention,
-                        priority: interest.priority,
-                    });
+                    })
+                {
+                    // 新订阅仍按已分配序号发送，避免其他组先发更高身份使本组被服务端过滤。
+                    return Ok(None);
                 }
-                return Some(ClientControl::UpdateInterest {
-                    subscription,
-                    load: interest.load,
-                    retention: interest.retention,
-                    priority: interest.priority,
-                });
+                let version = group
+                    .interest
+                    .next_version
+                    .ok_or(ClientFault::InterestProtocol)?;
+                let request = interest.request(version, self.interest_capacity);
+                let control = if group.sent.is_none() {
+                    ClientControl::Subscribe {
+                        subscription,
+                        request,
+                    }
+                } else {
+                    ClientControl::UpdateInterest {
+                        subscription,
+                        request,
+                    }
+                };
+                return Ok(Some(control));
             }
-            return group.replica.next_repair();
+            return Ok(group.replica.next_repair());
         }
         if group.sent.is_none() {
             self.groups.remove(&id);
         }
-        None
+        Ok(None)
     }
 
     fn group_control_sent(
@@ -1022,11 +1245,11 @@ impl ClientSession {
                         .replica
                         .restart(subscription)
                         .map_err(|error| ClientFault::Replica { group: id, error })?;
+                    group.interest.restart();
                     group.attempts += usize::from(recovery);
                 }
                 if let Some(group) = self.groups.get_mut(&id) {
                     group.sent = None;
-                    group.sent_interest = None;
                     group.retirement = Retirement::None;
                     group.audit_retiring = false;
                     if group.desired.is_none() {
@@ -1036,23 +1259,17 @@ impl ClientSession {
             }
             ClientControl::Subscribe {
                 subscription,
-                load,
-                retention,
-                priority,
+                request,
             }
             | ClientControl::UpdateInterest {
                 subscription,
-                load,
-                retention,
-                priority,
+                request,
             } => {
                 let group = self.groups.get_mut(&id).ok_or(ClientFault::AuditProtocol)?;
                 group.sent = Some(*subscription);
-                group.sent_interest = Some(Interest {
-                    load: *load,
-                    retention: *retention,
-                    priority: *priority,
-                });
+                group.interest.last_request = Some(*request);
+                group.interest.next_version = request.version().checked_next();
+                group.interest.retry_pending = false;
             }
             ClientControl::MissingBase { .. } => {
                 if let Some(group) = self.groups.get_mut(&id) {
@@ -1094,7 +1311,7 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
-    use net::ServerTransport;
+    use net::{InterestOutcome, ServerTransport};
     use space::{SpaceId, WorldPos};
     use world_state::{RunEpoch, WorldId};
 
@@ -1107,6 +1324,192 @@ mod tests {
             owned_bytes: NonZeroUsize::new(128 * 1024 * 1024).unwrap(),
             construction_extra_bytes: 0,
         }
+    }
+
+    fn test_key(x: i64) -> ChunkKey {
+        ChunkKey::new(SpaceId(1), [x, 0, 0]).unwrap()
+    }
+
+    fn test_approval(client: &ClientSession, id: GroupId) -> InterestApproval {
+        let group = &client.groups[&id];
+        let request = group.interest.last_request.unwrap();
+        approval_for_request(
+            group.replica.subscription(),
+            request,
+            request.display_radius(),
+            request.retention_extra(),
+        )
+    }
+
+    fn approval_for_request(
+        subscription: SubscriptionId,
+        request: InterestRequest,
+        display_radius: u32,
+        retention_extra: u32,
+    ) -> InterestApproval {
+        InterestApproval::from_request(subscription, request, display_radius, retention_extra)
+            .unwrap()
+    }
+
+    fn altered_interest_response(
+        subscription: SubscriptionId,
+        previous: InterestRequest,
+        current: InterestRequest,
+        mutation: usize,
+    ) -> InterestResponse {
+        let alter = |request: InterestRequest, version, center, halo, capacity| {
+            InterestRequest::new(
+                version,
+                center,
+                request.display_radius(),
+                halo,
+                request.retention_extra(),
+                request.priority(),
+                capacity,
+            )
+        };
+        let (processed, outcome, approved) = match mutation {
+            0 => {
+                let request = alter(
+                    current,
+                    current.version(),
+                    test_key(2),
+                    current.required_input_halo(),
+                    current.capacity(),
+                );
+                let approval = approval_for_request(subscription, request, 2, 3);
+                (request, InterestOutcome::Accepted, Some(approval))
+            }
+            1 => {
+                let request = alter(
+                    current,
+                    current.version(),
+                    current.center(),
+                    current.required_input_halo() + 1,
+                    current.capacity(),
+                );
+                let approval = approval_for_request(subscription, request, 2, 3);
+                (request, InterestOutcome::Accepted, Some(approval))
+            }
+            2 => {
+                let capacity = current.capacity();
+                let altered_capacity = InterestCapacity::new(
+                    capacity.maintenance_chunks() + 1,
+                    capacity.required_per_batch(),
+                    capacity.staged_chunks(),
+                );
+                let request = alter(
+                    current,
+                    current.version(),
+                    current.center(),
+                    current.required_input_halo(),
+                    altered_capacity,
+                );
+                let approval = approval_for_request(subscription, request, 2, 3);
+                (request, InterestOutcome::Accepted, Some(approval))
+            }
+            3 => {
+                let request = alter(
+                    current,
+                    current.version().checked_next().unwrap(),
+                    current.center(),
+                    current.required_input_halo(),
+                    current.capacity(),
+                );
+                let approval = approval_for_request(subscription, request, 2, 3);
+                (request, InterestOutcome::Accepted, Some(approval))
+            }
+            _ => {
+                let request = alter(
+                    previous,
+                    previous.version(),
+                    test_key(3),
+                    previous.required_input_halo(),
+                    previous.capacity(),
+                );
+                let approval = approval_for_request(subscription, request, 0, 0);
+                (
+                    current,
+                    InterestOutcome::Rejected(net::InterestRejection::Capacity),
+                    Some(approval),
+                )
+            }
+        };
+        InterestResponse::new(subscription, processed, outcome, approved).unwrap()
+    }
+
+    fn altered_manifest_approval(
+        subscription: SubscriptionId,
+        request: InterestRequest,
+        mutation: usize,
+    ) -> (InterestApproval, ChunkKey) {
+        match mutation {
+            0 => {
+                let future = InterestRequest::new(
+                    request.version().checked_next().unwrap(),
+                    request.center(),
+                    request.display_radius(),
+                    request.required_input_halo(),
+                    request.retention_extra(),
+                    request.priority(),
+                    request.capacity(),
+                );
+                (
+                    approval_for_request(subscription, future, 1, 1),
+                    test_key(0),
+                )
+            }
+            1 => {
+                let capacity = request.capacity();
+                let altered = InterestRequest::new(
+                    request.version(),
+                    request.center(),
+                    request.display_radius(),
+                    request.required_input_halo(),
+                    request.retention_extra(),
+                    request.priority(),
+                    InterestCapacity::new(
+                        capacity.maintenance_chunks() + 1,
+                        capacity.required_per_batch(),
+                        capacity.staged_chunks(),
+                    ),
+                );
+                (
+                    approval_for_request(subscription, altered, 1, 1),
+                    test_key(0),
+                )
+            }
+            2 => {
+                let altered = InterestRequest::new(
+                    request.version(),
+                    test_key(1),
+                    request.display_radius(),
+                    request.required_input_halo(),
+                    request.retention_extra(),
+                    request.priority(),
+                    request.capacity(),
+                );
+                (
+                    approval_for_request(subscription, altered, 1, 1),
+                    test_key(1),
+                )
+            }
+            _ => (
+                approval_for_request(subscription, request, 0, 1),
+                test_key(0),
+            ),
+        }
+    }
+
+    fn interest_result(
+        subscription: SubscriptionId,
+        request: InterestRequest,
+        outcome: InterestOutcome,
+        approved: Option<InterestApproval>,
+    ) -> ServerControl {
+        ServerControl::InterestResult(Box::new(
+            InterestResponse::new(subscription, request, outcome, approved).unwrap(),
+        ))
     }
 
     struct SharedLocalClient(Arc<std::sync::Mutex<net::LocalClient>>);
@@ -1185,11 +1588,11 @@ mod tests {
         let content = Arc::new(content::compile(&[]).unwrap());
         let replica = ReplicaLimits {
             pending_batches: count,
-            chunks_per_batch: count,
-            staged_chunks: count,
+            chunks_per_batch: NonZeroUsize::new(7).unwrap(),
+            staged_chunks: NonZeroUsize::new(11).unwrap(),
             staged_bytes: queue.bytes,
             rebuild_bytes: queue.bytes,
-            confirmed_chunks: count,
+            confirmed_chunks: NonZeroUsize::new(5).unwrap(),
             confirmed_bytes: queue.bytes,
             max_wait: std::time::Duration::from_secs(5),
         };
@@ -1217,8 +1620,7 @@ mod tests {
         )
         .unwrap();
         let key = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
-        let bounds = VoxelBox::new(key.origin(), key.origin()).unwrap();
-        let subscription = client.request(GroupId(0), bounds, bounds, 0).unwrap();
+        let subscription = client.request(GroupId(0), key, 0, 0, 0, 0).unwrap();
         client.send();
         server.try_receive(receive_limits()).unwrap();
         let batch = net::BatchId::new(subscription, NonZeroU64::MIN);
@@ -1229,6 +1631,7 @@ mod tests {
                     net::BatchChange::Snapshot {
                         at: world_state::CommitPoint::baseline(run),
                     },
+                    test_approval(&client, GroupId(0)),
                     vec![key],
                 )
                 .unwrap(),
@@ -1256,6 +1659,506 @@ mod tests {
         client.send();
         server.try_receive(receive_limits()).unwrap();
         (client, server, subscription, key)
+    }
+
+    // 三项外发能力分别来自确认维护、单批必要项和全局暂存限额。
+    #[test]
+    fn interest_capacity_uses_the_three_replica_limits() {
+        let (client, _server, _, _) = established_client();
+        let request = client.groups[&GroupId(0)].interest.last_request.unwrap();
+
+        assert_eq!(request.capacity(), InterestCapacity::new(5, 7, 11));
+    }
+
+    // 重复观察相同偏好不分配新需求版本，也不产生重复控制消息。
+    #[test]
+    fn unchanged_interest_preferences_do_not_advance_the_version() {
+        let (mut client, mut server, subscription, _) = established_client();
+        let request = client.groups[&GroupId(0)].interest.last_request.unwrap();
+
+        assert_eq!(
+            client.request(
+                GroupId(0),
+                request.center(),
+                request.display_radius(),
+                request.required_input_halo(),
+                request.retention_extra(),
+                request.priority(),
+            ),
+            Ok(subscription)
+        );
+        client.send();
+
+        assert_eq!(
+            client.groups[&GroupId(0)].interest.last_request.unwrap(),
+            request
+        );
+        assert_eq!(
+            server.try_receive(receive_limits()),
+            Err(ReceiveError::Empty)
+        );
+    }
+
+    // 明确重试只创建一个义务，背压期间保留版本，成功发送后才推进。
+    #[test]
+    fn explicit_interest_retry_coalesces_and_waits_for_transport_acceptance() {
+        let (mut client, mut server, subscription, _) = established_client();
+        let request1 = client.groups[&GroupId(0)].interest.last_request.unwrap();
+        let approval1 = approval_for_request(subscription, request1, 0, 0);
+        server
+            .try_send_control(interest_result(
+                subscription,
+                request1,
+                InterestOutcome::Accepted,
+                Some(approval1),
+            ))
+            .unwrap();
+        client.receive(Instant::now());
+
+        client.request(GroupId(0), test_key(1), 2, 1, 3, 0).unwrap();
+        client.send();
+        let ClientControl::UpdateInterest {
+            request: request2, ..
+        } = server.try_receive(receive_limits()).unwrap()
+        else {
+            panic!("第二版兴趣需求");
+        };
+        server
+            .try_send_control(interest_result(
+                subscription,
+                request2,
+                InterestOutcome::Rejected(net::InterestRejection::Capacity),
+                Some(approval1),
+            ))
+            .unwrap();
+        client.receive(Instant::now());
+        assert_eq!(client.interest_approval(GroupId(0)), Some(approval1));
+
+        assert_eq!(
+            client.request(
+                GroupId(0),
+                request2.center(),
+                request2.display_radius(),
+                request2.required_input_halo(),
+                request2.retention_extra(),
+                request2.priority(),
+            ),
+            Ok(subscription)
+        );
+        client.send();
+        assert_eq!(
+            server.try_receive(receive_limits()),
+            Err(ReceiveError::Empty)
+        );
+
+        let Link::Online(transport) = &mut client.link else {
+            panic!("在线连接");
+        };
+        for _ in 0..client.limits.send_control.get() {
+            transport
+                .try_send(ClientControl::Cancel(subscription))
+                .unwrap();
+        }
+        client.retry_interest(GroupId(0)).unwrap();
+        client.retry_interest(GroupId(0)).unwrap();
+        client.send();
+        let group = &client.groups[&GroupId(0)];
+        assert!(group.interest.retry_pending);
+        assert_eq!(group.interest.last_request, Some(request2));
+        assert_eq!(group.interest.next_version.unwrap().get().get(), 3);
+
+        for _ in 0..client.limits.send_control.get() {
+            assert_eq!(
+                server.try_receive(receive_limits()).unwrap(),
+                ClientControl::Cancel(subscription)
+            );
+        }
+        client.send();
+        let ClientControl::UpdateInterest {
+            subscription: retried_subscription,
+            request: request3,
+        } = server.try_receive(receive_limits()).unwrap()
+        else {
+            panic!("显式重试");
+        };
+        assert_eq!(retried_subscription, subscription);
+        assert_eq!(request3.version().get().get(), 3);
+        assert_eq!(request3.center(), request2.center());
+        assert_eq!(request3.display_radius(), request2.display_radius());
+        assert_eq!(
+            request3.required_input_halo(),
+            request2.required_input_halo()
+        );
+        assert_eq!(request3.retention_extra(), request2.retention_extra());
+        assert_eq!(request3.priority(), request2.priority());
+        assert!(!client.groups[&GroupId(0)].interest.retry_pending);
+        assert_eq!(
+            client.groups[&GroupId(0)]
+                .interest
+                .next_version
+                .unwrap()
+                .get()
+                .get(),
+            4
+        );
+        assert_eq!(client.interest_approval(GroupId(0)), Some(approval1));
+    }
+
+    // 未知批准正文、固定能力或版本超出已发送事实时终止连接并保留旧确认状态。
+    #[test]
+    fn altered_interest_approvals_fail_against_known_requests_and_capabilities() {
+        for mutation in 0..5 {
+            let (mut client, mut server, subscription, _) = established_client();
+            let request1 = client.groups[&GroupId(0)].interest.last_request.unwrap();
+            let approval1 = approval_for_request(subscription, request1, 0, 0);
+            server
+                .try_send_control(interest_result(
+                    subscription,
+                    request1,
+                    InterestOutcome::Accepted,
+                    Some(approval1),
+                ))
+                .unwrap();
+            client.receive(Instant::now());
+
+            client.request(GroupId(0), test_key(1), 2, 1, 3, 4).unwrap();
+            client.send();
+            let ClientControl::UpdateInterest {
+                request: request2, ..
+            } = server.try_receive(receive_limits()).unwrap()
+            else {
+                panic!("第二版兴趣需求");
+            };
+            let response = altered_interest_response(subscription, request1, request2, mutation);
+            server
+                .try_send_control(ServerControl::InterestResult(Box::new(response)))
+                .unwrap();
+            let previous_view = Arc::clone(client.replica(GroupId(0)).unwrap().confirmed());
+            client.receive(Instant::now());
+
+            assert_eq!(
+                client.status(),
+                ConnectionStatus::Failed(ClientFault::InterestProtocol)
+            );
+            assert_eq!(client.interest_approval(GroupId(0)), Some(approval1));
+            assert!(Arc::ptr_eq(
+                client.replica(GroupId(0)).unwrap().confirmed(),
+                &previous_view
+            ));
+        }
+    }
+
+    // 批次批准必须符合已知请求、能力和同版批准事实。
+    #[test]
+    fn altered_manifest_approvals_fail_against_known_requests_and_capabilities() {
+        for mutation in 0..4 {
+            let (mut client, mut server, subscription, _) = established_client();
+            client.request(GroupId(0), test_key(0), 2, 0, 2, 0).unwrap();
+            client.send();
+            let ClientControl::UpdateInterest { request, .. } =
+                server.try_receive(receive_limits()).unwrap()
+            else {
+                panic!("扩展兴趣需求");
+            };
+            let current_approval = approval_for_request(subscription, request, 1, 1);
+            server
+                .try_send_control(interest_result(
+                    subscription,
+                    request,
+                    InterestOutcome::Accepted,
+                    Some(current_approval),
+                ))
+                .unwrap();
+            client.receive(Instant::now());
+
+            let (approval, member) = altered_manifest_approval(subscription, request, mutation);
+            let batch = net::BatchId::new(subscription, NonZeroU64::new(2).unwrap());
+            server
+                .try_send_control(ServerControl::Manifest(
+                    net::BatchManifest::new(
+                        batch,
+                        net::BatchChange::Delta {
+                            base: world_state::CommitPoint::baseline(client.run),
+                            target: world_state::CommitPoint::new(
+                                client.run,
+                                world_state::CommitSeq::new(1),
+                            ),
+                        },
+                        approval,
+                        vec![member],
+                    )
+                    .unwrap(),
+                ))
+                .unwrap();
+            let previous_view = Arc::clone(client.replica(GroupId(0)).unwrap().confirmed());
+            client.receive(Instant::now());
+
+            assert_eq!(
+                client.status(),
+                ConnectionStatus::Failed(ClientFault::InterestProtocol)
+            );
+            assert_eq!(client.interest_approval(GroupId(0)), Some(current_approval));
+            assert!(Arc::ptr_eq(
+                client.replica(GroupId(0)).unwrap().confirmed(),
+                &previous_view
+            ));
+        }
+    }
+
+    // 迟到旧接受结果不能覆盖新批准，后续容量拒绝继续保留此前有效批准。
+    #[test]
+    fn interest_results_ignore_old_versions_and_rejections_preserve_approval() {
+        let (mut client, mut server, subscription, _) = established_client();
+        let request1 = client.groups[&GroupId(0)].interest.last_request.unwrap();
+        let approval1 = approval_for_request(subscription, request1, 0, 0);
+
+        client.request(GroupId(0), test_key(1), 2, 1, 3, 0).unwrap();
+        client.send();
+        let ClientControl::UpdateInterest {
+            subscription: sent_subscription,
+            request: request2,
+        } = server.try_receive(receive_limits()).unwrap()
+        else {
+            panic!("第二版兴趣需求");
+        };
+        assert_eq!(sent_subscription, subscription);
+        assert_eq!(request2.version().get().get(), 2);
+        let approval2 = approval_for_request(subscription, request2, 1, 2);
+        server
+            .try_send_control(interest_result(
+                subscription,
+                request2,
+                InterestOutcome::Accepted,
+                Some(approval2),
+            ))
+            .unwrap();
+        client.receive(Instant::now());
+        assert_eq!(client.interest_approval(GroupId(0)), Some(approval2));
+
+        server
+            .try_send_control(interest_result(
+                subscription,
+                request1,
+                InterestOutcome::Accepted,
+                Some(approval1),
+            ))
+            .unwrap();
+        client.receive(Instant::now());
+        assert_eq!(
+            client.groups[&GroupId(0)].interest.processed_version,
+            Some(request2.version())
+        );
+        assert_eq!(client.interest_approval(GroupId(0)), Some(approval2));
+
+        client.request(GroupId(0), test_key(1), 2, 1, 3, 1).unwrap();
+        client.send();
+        let ClientControl::UpdateInterest {
+            request: request3, ..
+        } = server.try_receive(receive_limits()).unwrap()
+        else {
+            panic!("第三版兴趣需求");
+        };
+        assert_eq!(request3.version().get().get(), 3);
+        server
+            .try_send_control(interest_result(
+                subscription,
+                request3,
+                InterestOutcome::Rejected(net::InterestRejection::Capacity),
+                Some(approval2),
+            ))
+            .unwrap();
+        client.receive(Instant::now());
+
+        assert_eq!(
+            client.groups[&GroupId(0)].interest.processed_version,
+            Some(request3.version())
+        );
+        assert_eq!(client.interest_approval(GroupId(0)), Some(approval2));
+    }
+
+    // 旧冻结批准的必要项即使超出当前目标也整体采用，回执不回写当前批准。
+    #[test]
+    fn old_manifest_context_adopts_required_members_outside_the_current_target() {
+        let (mut client, mut server, subscription, _) = established_client();
+        let current_center = test_key(10);
+        client.request(GroupId(0), test_key(0), 1, 0, 0, 0).unwrap();
+        client.send();
+        let ClientControl::UpdateInterest {
+            request: request2, ..
+        } = server.try_receive(receive_limits()).unwrap()
+        else {
+            panic!("第二版兴趣需求");
+        };
+        let approval2 = approval_for_request(subscription, request2, 1, 0);
+        server
+            .try_send_control(interest_result(
+                subscription,
+                request2,
+                InterestOutcome::Accepted,
+                Some(approval2),
+            ))
+            .unwrap();
+        client.receive(Instant::now());
+
+        client
+            .request(GroupId(0), current_center, 0, 0, 0, 0)
+            .unwrap();
+        client.send();
+        let ClientControl::UpdateInterest {
+            request: request3, ..
+        } = server.try_receive(receive_limits()).unwrap()
+        else {
+            panic!("第三版兴趣需求");
+        };
+        let approval3 = approval_for_request(subscription, request3, 0, 0);
+        server
+            .try_send_control(interest_result(
+                subscription,
+                request3,
+                InterestOutcome::Accepted,
+                Some(approval3),
+            ))
+            .unwrap();
+        client.receive(Instant::now());
+
+        let run = client.run;
+        let old_required = test_key(1);
+        let batch = net::BatchId::new(subscription, NonZeroU64::new(2).unwrap());
+        server
+            .try_send_control(ServerControl::Manifest(
+                net::BatchManifest::new(
+                    batch,
+                    net::BatchChange::Delta {
+                        base: world_state::CommitPoint::baseline(run),
+                        target: world_state::CommitPoint::new(run, world_state::CommitSeq::new(1)),
+                    },
+                    approval2,
+                    vec![old_required],
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        server
+            .try_send_chunk(net::ChunkResult {
+                batch,
+                update: world_state::ChunkUpdate::full(world_state::ChunkSnapshot::baseline(
+                    run,
+                    old_required,
+                    world_state::GenerationId::from_hash(blake3::hash(b"frozen approval batch")),
+                    content::ContentChunk::new(
+                        Arc::clone(&client.content),
+                        voxel::ChunkData::uniform(voxel::VoxelSample::AIR),
+                    )
+                    .unwrap(),
+                )),
+            })
+            .unwrap();
+        client.receive(Instant::now());
+        let candidate = client.prepare(GroupId(0), Instant::now()).unwrap().unwrap();
+
+        assert_eq!(candidate.approval(), approval2);
+        assert!(candidate.view().maintains(old_required));
+        assert!(!candidate.view().maintains(current_center));
+        client.adopt(GroupId(0), candidate, Instant::now()).unwrap();
+        client.send();
+
+        assert_eq!(
+            server.try_receive(receive_limits()).unwrap(),
+            ClientControl::Installed {
+                fact: NonZeroU64::new(2).unwrap(),
+                batch,
+                discarded: Box::new([]),
+            }
+        );
+        assert_eq!(client.interest_approval(GroupId(0)), Some(approval3));
+    }
+
+    // 新订阅重新从版本一开始，旧订阅结果不迁入新的批准状态。
+    #[test]
+    fn new_subscription_restarts_interest_versions_and_approval_state() {
+        let (mut client, mut server, old_subscription, _) = established_client();
+        let old_request = client.groups[&GroupId(0)].interest.last_request.unwrap();
+        let old_approval = approval_for_request(old_subscription, old_request, 0, 0);
+        server
+            .try_send_control(interest_result(
+                old_subscription,
+                old_request,
+                InterestOutcome::Accepted,
+                Some(old_approval),
+            ))
+            .unwrap();
+        client.receive(Instant::now());
+        assert_eq!(client.interest_approval(GroupId(0)), Some(old_approval));
+
+        client.cancel(GroupId(0));
+        client.send();
+        assert_eq!(
+            server.try_receive(receive_limits()).unwrap(),
+            ClientControl::Cancel(old_subscription)
+        );
+        let new_subscription = client.request(GroupId(0), test_key(2), 1, 1, 0, 0).unwrap();
+        client.send();
+        let ClientControl::Subscribe {
+            subscription,
+            request,
+        } = server.try_receive(receive_limits()).unwrap()
+        else {
+            panic!("新订阅");
+        };
+        assert_eq!(subscription, new_subscription);
+        assert_eq!(request.version().get().get(), 1);
+        assert_eq!(client.groups[&GroupId(0)].interest.processed_version, None);
+        assert_eq!(client.interest_approval(GroupId(0)), None);
+
+        server
+            .try_send_control(interest_result(
+                old_subscription,
+                old_request,
+                InterestOutcome::Accepted,
+                Some(old_approval),
+            ))
+            .unwrap();
+        client.receive(Instant::now());
+        assert_eq!(client.groups[&GroupId(0)].interest.processed_version, None);
+        assert_eq!(client.interest_approval(GroupId(0)), None);
+    }
+
+    // 需求版本耗尽时拒绝偏好变化并保留当前批准与已发送请求。
+    #[test]
+    fn exhausted_interest_version_rejects_changes_without_losing_approval() {
+        let (mut client, mut server, subscription, _) = established_client();
+        let request = client.groups[&GroupId(0)].interest.last_request.unwrap();
+        let approval = approval_for_request(subscription, request, 0, 0);
+        server
+            .try_send_control(interest_result(
+                subscription,
+                request,
+                InterestOutcome::Accepted,
+                Some(approval),
+            ))
+            .unwrap();
+        client.receive(Instant::now());
+        client
+            .groups
+            .get_mut(&GroupId(0))
+            .unwrap()
+            .interest
+            .next_version = None;
+
+        assert_eq!(
+            client.request(GroupId(0), test_key(1), 1, 0, 0, 0),
+            Err(ClientError::InterestVersionExhausted)
+        );
+        assert_eq!(
+            client.groups[&GroupId(0)].interest.last_request,
+            Some(request)
+        );
+        assert_eq!(
+            client.retry_interest(GroupId(0)),
+            Err(ClientError::InterestVersionExhausted)
+        );
+        assert!(!client.groups[&GroupId(0)].interest.retry_pending);
+        assert_eq!(client.interest_approval(GroupId(0)), Some(approval));
     }
 
     fn receive_session_limits(receive: net::ReceiveLimits) -> ClientLimits {
@@ -1412,8 +2315,7 @@ mod tests {
         )
         .unwrap();
         let key = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
-        let bounds = VoxelBox::new(key.origin(), key.origin()).unwrap();
-        let subscription = client.request(GroupId(0), bounds, bounds, 0).unwrap();
+        let subscription = client.request(GroupId(0), key, 0, 0, 0, 0).unwrap();
         client.send();
         server.try_receive(receive_limits()).unwrap();
         let first_batch = net::BatchId::new(subscription, NonZeroU64::MIN);
@@ -1424,6 +2326,7 @@ mod tests {
                     net::BatchChange::Snapshot {
                         at: world_state::CommitPoint::baseline(run),
                     },
+                    test_approval(&client, GroupId(0)),
                     vec![key],
                 )
                 .unwrap(),
@@ -1474,6 +2377,7 @@ mod tests {
                     net::BatchChange::Snapshot {
                         at: world_state::CommitPoint::baseline(run),
                     },
+                    test_approval(&client, GroupId(0)),
                     vec![ChunkKey::new(SpaceId(1), [1, 0, 0]).unwrap()],
                 )
                 .unwrap(),
@@ -1602,6 +2506,7 @@ mod tests {
                         base: world_state::CommitPoint::baseline(run),
                         target: world_state::CommitPoint::new(run, world_state::CommitSeq::new(1)),
                     },
+                    test_approval(&client, GroupId(0)),
                     vec![],
                 )
                 .unwrap(),
@@ -1684,6 +2589,7 @@ mod tests {
                         base: world_state::CommitPoint::baseline(run),
                         target: world_state::CommitPoint::new(run, world_state::CommitSeq::new(1)),
                     },
+                    test_approval(&client, GroupId(0)),
                     vec![],
                 )
                 .unwrap(),
@@ -1765,8 +2671,7 @@ mod tests {
         let (mut client, mut server, subscription, key) = established_client();
         client.limits.groups = NonZeroUsize::new(2).unwrap();
         client.limits.audit.entries_per_tick = NonZeroUsize::MIN;
-        let bounds = VoxelBox::new(key.origin(), key.origin()).unwrap();
-        let other = client.request(GroupId(1), bounds, bounds, 0).unwrap();
+        let other = client.request(GroupId(1), key, 0, 0, 0, 0).unwrap();
         client.send();
         assert!(
             matches!(server.try_receive(receive_limits()).unwrap(), ClientControl::Subscribe { subscription, .. } if subscription == other)
@@ -1779,6 +2684,7 @@ mod tests {
                     net::BatchChange::Snapshot {
                         at: world_state::CommitPoint::baseline(client.run),
                     },
+                    test_approval(&client, GroupId(1)),
                     Vec::new(),
                 )
                 .unwrap(),
@@ -1920,8 +2826,7 @@ mod tests {
         key: ChunkKey,
     ) -> SubscriptionId {
         client.limits.groups = NonZeroUsize::new(2).unwrap();
-        let bounds = VoxelBox::new(key.origin(), key.origin()).unwrap();
-        let other = client.request(GroupId(1), bounds, bounds, 0).unwrap();
+        let other = client.request(GroupId(1), key, 0, 0, 0, 0).unwrap();
         client.send();
         server.try_receive(receive_limits()).unwrap();
         server
@@ -1931,6 +2836,7 @@ mod tests {
                     net::BatchChange::Snapshot {
                         at: world_state::CommitPoint::baseline(client.run),
                     },
+                    test_approval(client, GroupId(1)),
                     Vec::new(),
                 )
                 .unwrap(),
@@ -1965,7 +2871,18 @@ mod tests {
             server.try_receive(receive_limits()).unwrap(),
             ClientControl::AuditFrozen { .. }
         ));
-        let bytes = size_of::<ClientControl>() + size_of::<net::HoldingEntry>();
+        let probe_manifest = net::BatchManifest::new(
+            net::BatchId::new(other, NonZeroU64::new(2).unwrap()),
+            net::BatchChange::Delta {
+                base: world_state::CommitPoint::baseline(client.run),
+                target: world_state::CommitPoint::new(client.run, world_state::CommitSeq::new(1)),
+            },
+            test_approval(&client, GroupId(1)),
+            Vec::new(),
+        )
+        .unwrap();
+        let bytes = (size_of::<ClientControl>() + size_of::<net::HoldingEntry>())
+            .max(size_of::<ServerControl>() + probe_manifest.heap_bytes());
         let queue = net::QueueLimits {
             messages: NonZeroUsize::new(16).unwrap(),
             bytes: NonZeroUsize::new(bytes).unwrap(),
@@ -2019,6 +2936,7 @@ mod tests {
                                 world_state::CommitSeq::new(seq),
                             ),
                         },
+                        test_approval(&client, GroupId(1)),
                         Vec::new(),
                     )
                     .unwrap(),
@@ -2049,10 +2967,9 @@ mod tests {
             .unwrap();
         client.receive(Instant::now());
         assert!(client.cancel(GroupId(0)));
-        let bounds = VoxelBox::new(key.origin(), key.origin()).unwrap();
         let next = client.next_serial;
         assert_eq!(
-            client.request(GroupId(0), bounds, bounds, 0),
+            client.request(GroupId(0), key, 0, 0, 0, 0),
             Err(ClientError::AuditRetiring)
         );
         assert_eq!(client.next_serial, next);
@@ -2072,7 +2989,7 @@ mod tests {
             .unwrap();
         client.receive(Instant::now());
         assert_eq!(
-            client.request(GroupId(0), bounds, bounds, 0),
+            client.request(GroupId(0), key, 0, 0, 0, 0),
             Err(ClientError::AuditRetiring)
         );
         client.send();
@@ -2080,7 +2997,7 @@ mod tests {
             server.try_receive(receive_limits()).unwrap(),
             ClientControl::Cancel(subscription)
         );
-        let new = client.request(GroupId(0), bounds, bounds, 0).unwrap();
+        let new = client.request(GroupId(0), key, 0, 0, 0, 0).unwrap();
         assert_ne!(new, subscription);
         client.send();
         assert!(
@@ -2099,10 +3016,9 @@ mod tests {
             .confirmed()
             .holding_boundary()
             .unwrap();
-        let bounds = VoxelBox::new(key.origin(), key.origin()).unwrap();
         client.cancel(GroupId(0));
-        let abandoned = client.request(GroupId(0), bounds, bounds, 0).unwrap();
-        let other = client.request(GroupId(1), bounds, bounds, 0).unwrap();
+        let abandoned = client.request(GroupId(0), key, 0, 0, 0, 0).unwrap();
+        let other = client.request(GroupId(1), key, 0, 0, 0, 0).unwrap();
         assert!(abandoned.serial() < other.serial());
         let round = AuditId::new(old, NonZeroU64::MIN);
         server
@@ -2381,13 +3297,13 @@ mod tests {
         .unwrap();
         client.next_serial = Some(NonZeroU64::MAX);
         let pos = WorldPos::new(SpaceId(1), [0; 3]);
-        let bounds = VoxelBox::new(pos, pos).unwrap();
-        let last = client.request(GroupId(0), bounds, bounds, 0).unwrap();
+        let center = ChunkKey::containing(pos);
+        let last = client.request(GroupId(0), center, 0, 0, 0, 0).unwrap();
         assert_eq!(last.serial(), NonZeroU64::MAX);
-        assert_eq!(client.request(GroupId(0), bounds, bounds, 1), Ok(last));
+        assert_eq!(client.request(GroupId(0), center, 0, 0, 0, 1), Ok(last));
         assert!(client.cancel(GroupId(0)));
         assert_eq!(
-            client.request(GroupId(0), bounds, bounds, 0),
+            client.request(GroupId(0), center, 0, 0, 0, 0),
             Err(ClientError::CounterExhausted)
         );
         assert_eq!(client.group_count(), 0);

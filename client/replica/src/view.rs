@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use net::{BatchId, HoldingBoundary, HoldingEntry, SubscriptionId};
+use net::{BatchId, HoldingBoundary, HoldingEntry, InterestApproval, SubscriptionId};
 use space::ChunkKey;
 use voxel::Lookup;
 use world_state::{ChunkSnapshot, CommitPoint};
@@ -114,7 +114,7 @@ impl ConfirmedView {
     }
 }
 
-/// 已完整装配但尚未发布的候选，可用于异步准备配套交互几何。
+/// 已完整装配但尚未发布的候选，保留清单冻结批准，可用于准备配套交互状态。
 ///
 /// 不可伪造或克隆，丢弃后允许重新准备。采用时仍检查订阅、基底和等待预算。
 /// 调用方应在同一个独占屏障内采用本凭证及由其视图准备的交互状态。
@@ -125,6 +125,7 @@ pub struct PreparedBatch {
     pub(crate) base: Arc<ConfirmedView>,
     pub(crate) view: Arc<ConfirmedView>,
     pub(crate) batch: BatchId,
+    pub(crate) approval: InterestApproval,
     pub(crate) discarded: Box<[ChunkKey]>,
 }
 
@@ -133,6 +134,12 @@ impl PreparedBatch {
     #[must_use]
     pub const fn id(&self) -> BatchId {
         self.batch
+    }
+
+    /// 清单冻结的服务端批准，供调用方准备本批配套交互状态。
+    #[must_use]
+    pub const fn approval(&self) -> InterestApproval {
+        self.approval
     }
 
     /// 尚未发布的完整视图，供配套派生任务读取。

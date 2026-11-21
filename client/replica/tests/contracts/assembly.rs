@@ -19,7 +19,7 @@ use replica::{
 use voxel::{ChunkData, ChunkIndex, Lookup, NaturalId, NaturalSample, VoxelSample};
 use world_state::{ChunkSnapshot, ColumnVersion, CommitSeq, GenerationId, WorldRun};
 
-use super::fixtures::{at, batch, content, count, key, run};
+use super::fixtures::{approval, at, batch, content, count, key, run};
 
 fn subscription(serial: u64) -> SubscriptionId {
     SubscriptionId::new(
@@ -50,6 +50,7 @@ fn manifest(sub: SubscriptionId, serial: u64, change: BatchChange, keys: &[i64])
         BatchManifest::new(
             batch(sub, serial),
             change,
+            approval(sub),
             keys.iter().map(|&x| key(x)).collect(),
         )
         .unwrap(),
@@ -1108,6 +1109,7 @@ fn equal_cut_range_handoff_preserves_overlap_and_publishes_membership_atomically
         batch(subscription(1), 2),
         at(0),
         at(0),
+        approval(subscription(1)),
         vec![key(2)],
         vec![key(0)],
     )

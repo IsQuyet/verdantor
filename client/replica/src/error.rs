@@ -109,8 +109,12 @@ pub enum ClientError {
     ConnectionClosed,
     /// 单连接接收对象与构造暂态的额度总和溢出。
     InvalidReceiveLimits,
-    /// 滞回范围没有包含同空间加载范围。
-    InvalidRetention,
+    /// 客户端 Replica 限额无法表示为协议容量。
+    InterestRangeOverflow,
+    /// 当前订阅的需求版本耗尽，旧批准保持有效。
+    InterestVersionExhausted,
+    /// 本组没有可显式重试的当前兴趣需求。
+    InterestInactive,
     /// 新组会超过预算，已有组的最新需求仍可合并更新。
     GroupLimit,
     /// 当前组尚未建立或正在退役，不能报告其旧视图的持有事实。
@@ -135,7 +139,11 @@ impl fmt::Display for ClientError {
             Self::AlreadyInstalled => formatter.write_str("客户端 App 已安装连接"),
             Self::ConnectionClosed => formatter.write_str("客户端连接已经结束"),
             Self::InvalidReceiveLimits => formatter.write_str("单连接接收额度总和溢出"),
-            Self::InvalidRetention => formatter.write_str("滞回范围必须包含同空间加载范围"),
+            Self::InterestRangeOverflow => formatter.write_str("副本计数限额无法表示为协议容量"),
+            Self::InterestVersionExhausted => {
+                formatter.write_str("当前订阅需求版本已耗尽，旧批准继续有效")
+            }
+            Self::InterestInactive => formatter.write_str("当前组没有可重试的兴趣需求"),
             Self::GroupLimit => formatter.write_str("客户端订阅组数超出预算"),
             Self::InactiveGroup => formatter.write_str("当前组没有可报告事实的有效确认生命周期"),
             Self::FactCapacity => formatter.write_str("客户端事实队列容量不足"),
@@ -168,6 +176,8 @@ pub enum ClientFault {
     CacheCapacity,
     /// 审计身份、状态、分页或有序屏障违反协议。
     AuditProtocol,
+    /// 兴趣结果超出已发送版本，或违反当前订阅上下文。
+    InterestProtocol,
     /// 审计结束握手未能在固定期限内完成。
     AuditTimedOut,
     /// 接收消息或发送消息超过传输上限，可靠流必须终止。

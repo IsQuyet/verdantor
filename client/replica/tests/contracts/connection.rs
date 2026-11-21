@@ -19,18 +19,13 @@ use replica::{
     AdoptOutcome, ClientError, ClientFault, ClientLimits, ClientSession, ConnectionStatus, GroupId,
     ReplicaError, ReplicaLimits, SyncState, install_client,
 };
-use space::{RegionId, VoxelBox};
 use voxel::{ChunkData, Lookup, VoxelSample};
 use world_state::{ChunkSnapshot, GenerationId, WorldRun};
 
-use super::fixtures::{at, batch, content, count, key, run};
+use super::fixtures::{approval_with_capacity, at, batch, content, count, key, run};
 
 fn session() -> SessionId {
     SessionId::new(uuid::Uuid::from_u128(2))
-}
-
-fn bounds(x: i64) -> VoxelBox {
-    VoxelBox::new(key(x).origin(), RegionId::from(key(x)).max_inclusive()).unwrap()
 }
 
 fn limits() -> ClientLimits {
@@ -90,12 +85,20 @@ fn app(limits: ClientLimits, requests: usize) -> (App, LocalServer) {
 fn request(app: &mut App, group: GroupId, x: i64) -> SubscriptionId {
     app.world_mut()
         .resource_mut::<ClientSession>()
-        .request(group, bounds(x), bounds(x), 0)
+        .request(group, key(x), 0, 0, 0, 0)
         .unwrap()
 }
 
 fn manifest(sub: SubscriptionId, serial: u64, change: BatchChange, x: i64) -> ServerControl {
-    ServerControl::Manifest(BatchManifest::new(batch(sub, serial), change, vec![key(x)]).unwrap())
+    ServerControl::Manifest(
+        BatchManifest::new(
+            batch(sub, serial),
+            change,
+            approval_with_capacity(sub, key(x), 0, 8, 8, 16),
+            vec![key(x)],
+        )
+        .unwrap(),
+    )
 }
 
 fn deliver(server: &mut LocalServer, sub: SubscriptionId, x: i64) {
@@ -216,10 +219,13 @@ fn install_receipt_survives_backpressure_and_precedes_interest_update() {
     );
     app.update();
     assert_eq!(next, sub);
-    assert!(
-        matches!(server.try_receive(super::fixtures::receive_limits()).unwrap(), ClientControl::UpdateInterest { subscription, load, .. }
-        if subscription == sub && load == bounds(2))
-    );
+    assert!(matches!(
+        server.try_receive(super::fixtures::receive_limits()).unwrap(),
+        ClientControl::UpdateInterest { subscription, request }
+            if subscription == sub
+                && request.version().get().get() == 2
+                && request.center() == key(2)
+    ));
     app.update();
     assert_eq!(
         server.try_receive(super::fixtures::receive_limits()),
@@ -247,13 +253,21 @@ fn control_backpressure_coalesces_moves_and_sends_latest_group_requests_in_alloc
     );
     app.update();
     assert_eq!(latest, first);
-    assert!(
-        matches!(server.try_receive(super::fixtures::receive_limits()).unwrap(), ClientControl::UpdateInterest { subscription, load, .. } if subscription == first && load == bounds(1000))
-    );
+    assert!(matches!(
+        server.try_receive(super::fixtures::receive_limits()).unwrap(),
+        ClientControl::UpdateInterest { subscription, request }
+            if subscription == first
+                && request.version().get().get() == 2
+                && request.center() == key(1000)
+    ));
     app.update();
-    assert!(
-        matches!(server.try_receive(super::fixtures::receive_limits()).unwrap(), ClientControl::Subscribe { subscription, load, .. } if subscription == other && load == bounds(-1))
-    );
+    assert!(matches!(
+        server.try_receive(super::fixtures::receive_limits()).unwrap(),
+        ClientControl::Subscribe { subscription, request }
+            if subscription == other
+                && request.version().get().get() == 1
+                && request.center() == key(-1)
+    ));
     app.update();
     assert_eq!(
         server.try_receive(super::fixtures::receive_limits()),
@@ -328,12 +342,9 @@ fn cancellation_directory_obeys_group_limit_and_admitted_cancellation_allows_new
     );
     for _ in 0..1000 {
         assert_eq!(
-            app.world_mut().resource_mut::<ClientSession>().request(
-                GroupId(1),
-                bounds(1),
-                bounds(1),
-                0
-            ),
+            app.world_mut()
+                .resource_mut::<ClientSession>()
+                .request(GroupId(1), key(1), 0, 0, 0, 0),
             Err(ClientError::GroupLimit)
         );
     }
@@ -513,20 +524,11 @@ fn invalid_sources_fail_connection_and_preserve_last_complete_confirmation() {
     ));
 }
 
-// 安装与范围校验不会覆盖现有连接或需求。
+// 重复安装不会覆盖现有连接或已接纳需求。
 #[test]
-fn installation_and_bounds_validation_preserve_existing_connection_and_requests() {
+fn repeated_installation_preserves_existing_connection_and_requests() {
     let (mut app, mut server) = app(limits(), 8);
     let first = request(&mut app, GroupId(0), 0);
-    assert_eq!(
-        app.world_mut().resource_mut::<ClientSession>().request(
-            GroupId(0),
-            bounds(0),
-            bounds(1),
-            0
-        ),
-        Err(ClientError::InvalidRetention)
-    );
     assert_eq!(
         app.world()
             .resource::<ClientSession>()

@@ -6,7 +6,9 @@ use std::{
 };
 
 use content::{CompiledContent, compile};
-use net::{BatchId, SubscriptionId};
+use net::{
+    BatchId, InterestApproval, InterestCapacity, InterestRequest, InterestVersion, SubscriptionId,
+};
 use space::{ChunkKey, SpaceId};
 use world_state::{CommitPoint, CommitSeq, RunEpoch, WorldId, WorldRun};
 
@@ -42,4 +44,28 @@ pub(super) fn receive_limits() -> net::ReceiveLimits {
 
 pub(super) fn batch(sub: SubscriptionId, serial: u64) -> BatchId {
     BatchId::new(sub, NonZeroU64::new(serial).unwrap())
+}
+
+pub(super) fn approval(subscription: SubscriptionId) -> InterestApproval {
+    approval_with_capacity(subscription, key(0), 0, 8, 8, 16)
+}
+
+pub(super) fn approval_with_capacity(
+    subscription: SubscriptionId,
+    center: ChunkKey,
+    display_radius: u32,
+    maintenance_chunks: u64,
+    required_per_batch: u64,
+    staged_chunks: u64,
+) -> InterestApproval {
+    let request = InterestRequest::new(
+        InterestVersion::new(NonZeroU64::MIN),
+        center,
+        display_radius,
+        0,
+        0,
+        0,
+        InterestCapacity::new(maintenance_chunks, required_per_batch, staged_chunks),
+    );
+    InterestApproval::from_request(subscription, request, display_radius, 0).unwrap()
 }

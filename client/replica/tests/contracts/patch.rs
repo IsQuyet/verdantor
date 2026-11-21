@@ -16,11 +16,11 @@ use replica::{
     AdoptOutcome, ClientLimits, ClientSession, ConfirmedView, GroupId, ReceiveOutcome, Replica,
     ReplicaError, ReplicaLimits, SyncState, install_client,
 };
-use space::{ChunkKey, VoxelBox};
+use space::ChunkKey;
 use voxel::{ChunkData, ChunkIndex, Lookup, NaturalId, NaturalSample, VoxelSample};
 use world_state::{ChunkBase, ChunkSnapshot, ChunkUpdate, ColumnVersion};
 
-use super::fixtures::{at, batch, content, count, key, run};
+use super::fixtures::{approval, at, batch, content, count, key, run};
 
 fn subscription() -> SubscriptionId {
     SubscriptionId::new(SessionId::new(uuid::Uuid::from_u128(2)), NonZeroU64::MIN)
@@ -84,7 +84,9 @@ fn control(
     change: BatchChange,
     keys: &[ChunkKey],
 ) -> ServerControl {
-    ServerControl::Manifest(BatchManifest::new(batch(sub, serial), change, keys.to_vec()).unwrap())
+    ServerControl::Manifest(
+        BatchManifest::new(batch(sub, serial), change, approval(sub), keys.to_vec()).unwrap(),
+    )
 }
 
 fn delta(
@@ -185,11 +187,10 @@ fn app(requests: usize) -> (App, LocalServer, SubscriptionId, ChunkSnapshot) {
         .unwrap(),
     )
     .unwrap();
-    let bounds = VoxelBox::new(key(0).origin(), key(0).origin()).unwrap();
     let sub = app
         .world_mut()
         .resource_mut::<ClientSession>()
-        .request(GroupId(0), bounds, bounds, 0)
+        .request(GroupId(0), key(0), 0, 0, 0, 0)
         .unwrap();
     app.update();
     server
@@ -606,10 +607,9 @@ fn reconstructed_patch_survives_candidate_drop_and_actual_base_discard() {
 fn repair_survives_backpressure_without_consuming_fact_capacity_or_sequence() {
     let (mut app, mut server, sub, base) = app(1);
     let target = changed(&base, 1, 200);
-    let bounds = VoxelBox::new(key(1).origin(), key(1).origin()).unwrap();
     app.world_mut()
         .resource_mut::<ClientSession>()
-        .request(GroupId(1), bounds, bounds, 0)
+        .request(GroupId(1), key(1), 0, 0, 0, 0)
         .unwrap();
     app.update();
     app.world_mut()
@@ -936,6 +936,7 @@ fn cached_reentry_empty_patch_uses_frozen_derived_observation() {
                     batch(subscription(), 3),
                     at(4),
                     at(5),
+                    approval(subscription()),
                     Vec::new(),
                     vec![key(0)],
                 )
@@ -965,6 +966,7 @@ fn cached_reentry_empty_patch_uses_frozen_derived_observation() {
                     batch(subscription(), 5),
                     at(8),
                     at(9),
+                    approval(subscription()),
                     vec![key(0)],
                     Vec::new(),
                 )

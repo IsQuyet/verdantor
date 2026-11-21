@@ -13,7 +13,7 @@ use replica::{AdoptOutcome, Replica, ReplicaError, ReplicaLimits, ViewChangeScop
 use voxel::{ChunkData, Lookup, VoxelSample};
 use world_state::{BrickChanges, ChunkSnapshot, ChunkUpdate, ColumnVersion, GenerationId};
 
-use super::fixtures::{at, batch, content, count, key, run};
+use super::fixtures::{approval, at, batch, content, count, key, run};
 
 fn subscription(serial: u64) -> SubscriptionId {
     SubscriptionId::new(
@@ -72,6 +72,7 @@ fn establish(replica: &mut Replica, now: Instant) {
         BatchManifest::new(
             batch(subscription(1), 1),
             BatchChange::Snapshot { at: at(0) },
+            approval(subscription(1)),
             vec![key(0)],
         )
         .unwrap(),
@@ -109,6 +110,7 @@ fn delayed_handoff_keeps_exits_and_merges_reentry_against_latest_view() {
                 batch(subscription(1), serial),
                 at(0),
                 at(0),
+                approval(subscription(1)),
                 vec![key(entering)],
                 vec![key(exiting)],
             )
@@ -153,6 +155,7 @@ fn empty_delta_hands_off_latest_cut_and_starts_a_fresh_accumulator() {
                     base: at(serial - 2),
                     target: at(serial - 1),
                 },
+                approval(subscription(1)),
                 vec![],
             )
             .unwrap(),
@@ -183,6 +186,7 @@ fn replacement_snapshot_resets_including_old_directory_exits() {
         BatchManifest::new(
             batch(subscription(2), 1),
             BatchChange::Snapshot { at: at(1) },
+            approval(subscription(2)),
             vec![key(7)],
         )
         .unwrap(),
@@ -211,6 +215,7 @@ fn accumulated_changes_overflow_even_when_each_view_fits_capacity() {
                 batch(subscription(1), serial),
                 at(0),
                 at(0),
+                approval(subscription(1)),
                 vec![key(entering)],
                 vec![key(exiting)],
             )
@@ -240,6 +245,7 @@ fn abandoned_stale_and_timed_out_candidates_do_not_notify() {
                 base: at(0),
                 target: at(1),
             },
+            approval(subscription(1)),
             vec![],
         )
         .unwrap(),
@@ -257,6 +263,7 @@ fn abandoned_stale_and_timed_out_candidates_do_not_notify() {
         BatchManifest::new(
             batch(subscription(2), 1),
             BatchChange::Snapshot { at: at(2) },
+            approval(subscription(2)),
             vec![],
         )
         .unwrap(),

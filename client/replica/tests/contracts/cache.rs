@@ -17,14 +17,13 @@ use replica::{
     AdoptOutcome, CacheError, CachedChunks, ClientCacheLimits, ClientLimits, ClientSession,
     ConnectionStatus, GroupId, ReplicaLimits, install_client,
 };
-use space::{RegionId, VoxelBox};
 use voxel::{ChunkData, Lookup, NaturalId, NaturalSample, VoxelSample};
 use world_state::{
     BrickChanges, ChunkSnapshot, ChunkUpdate, ColumnVersion, CommitPoint, CommitSeq, GenerationId,
     WorldRun,
 };
 
-use super::fixtures::{batch, count, key, run};
+use super::fixtures::{approval, batch, count, key, run};
 
 fn context() -> Arc<CompiledContent> {
     let source = PackSource::parse(
@@ -140,17 +139,16 @@ fn app(cache: CachedChunks) -> (App, LocalServer) {
     (app, server)
 }
 
-fn request(app: &mut App) -> SubscriptionId {
-    let bounds = VoxelBox::new(key(0).origin(), RegionId::from(key(1)).max_inclusive()).unwrap();
+fn request_single_chunk(app: &mut App, center: space::ChunkKey) -> SubscriptionId {
     app.world_mut()
         .resource_mut::<ClientSession>()
-        .request(GroupId(0), bounds, bounds, 0)
+        .request(GroupId(0), center, 0, 0, 0, 0)
         .unwrap()
 }
 
 fn quoted_app(snapshots: &[Arc<ChunkSnapshot>]) -> (App, LocalServer, SubscriptionId) {
     let (mut app, mut server) = app(candidates(snapshots));
-    let sub = request(&mut app);
+    let sub = request_single_chunk(&mut app, key(0));
     app.update();
     let ClientControl::CacheOffer { entries, .. } = server
         .try_receive(super::fixtures::receive_limits())
@@ -200,6 +198,7 @@ fn manifest(sub: SubscriptionId) -> ServerControl {
             BatchChange::Snapshot {
                 at: CommitPoint::new(current_run(), CommitSeq::new(3)),
             },
+            approval(sub),
             vec![key(0), key(1)],
         )
         .unwrap(),
@@ -214,7 +213,7 @@ fn cache_quote_finishes_before_the_first_subscription_is_sent() {
         snapshot(1, 1),
         snapshot(2, 1),
     ]));
-    let sub = request(&mut app);
+    let sub = request_single_chunk(&mut app, key(0));
     app.update();
     let ClientControl::CacheOffer {
         world,
@@ -300,7 +299,7 @@ fn cache_quote_finishes_before_the_first_subscription_is_sent() {
 #[test]
 fn declined_cache_quote_unblocks_the_original_subscription() {
     let (mut app, mut server) = app(candidates(&[snapshot(0, 1), snapshot(1, 1)]));
-    let sub = request(&mut app);
+    let sub = request_single_chunk(&mut app, key(0));
     app.update();
     assert!(matches!(
         server
@@ -481,8 +480,7 @@ fn a_target_without_any_local_cache_waits_for_its_frozen_full() {
         transport,
     )
     .unwrap();
-    let bounds = VoxelBox::new(key(0).origin(), RegionId::from(key(0)).max_inclusive()).unwrap();
-    let sub = client.request(GroupId(0), bounds, bounds, 0).unwrap();
+    let sub = client.request(GroupId(0), key(0), 0, 0, 0, 0).unwrap();
     let mut app = App::new();
     install_client(&mut app, client).unwrap();
     app.update();
@@ -497,6 +495,7 @@ fn a_target_without_any_local_cache_waits_for_its_frozen_full() {
                 BatchChange::Snapshot {
                     at: target.changed_at(),
                 },
+                approval(sub),
                 vec![key(0)],
             )
             .unwrap(),
@@ -586,8 +585,7 @@ fn rejected_cache_import_returns_the_complete_candidate_directory() {
         transport,
     )
     .unwrap();
-    let bounds = VoxelBox::new(key(0).origin(), RegionId::from(key(0)).max_inclusive()).unwrap();
-    let sub = client.request(GroupId(0), bounds, bounds, 0).unwrap();
+    let sub = client.request(GroupId(0), key(0), 0, 0, 0, 0).unwrap();
     let cache = candidates(&[snapshot(0, 1), snapshot(1, 1)]);
     let bytes = cache.retained_bytes();
     let (error, returned) = client.import_cache(cache).unwrap_err();
@@ -662,7 +660,7 @@ fn quote_page_survives_real_transport_backpressure() {
         .unwrap();
     let mut app = App::new();
     install_client(&mut app, client).unwrap();
-    let sub = request(&mut app);
+    let sub = request_single_chunk(&mut app, key(0));
     app.update();
     server
         .try_send_control(ServerControl::CacheRead {
@@ -723,7 +721,7 @@ fn cached_targets_from_a_cancelled_subscription_are_stale() {
             .unwrap(),
         ClientControl::Cancel(old)
     );
-    let next = request(&mut app);
+    let next = request_single_chunk(&mut app, key(0));
     assert!(next.serial() > old.serial());
     app.update();
     assert!(

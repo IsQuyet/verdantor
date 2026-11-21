@@ -326,6 +326,7 @@ mod tests {
     };
 
     use content::{ContentChunk, compile};
+    use net::{InterestApproval, InterestCapacity, InterestRequest, InterestVersion};
     use proptest::prelude::*;
     use space::SpaceId;
     use voxel::{ChunkData, ChunkIndex, NaturalId, NaturalSample, VoxelSample};
@@ -697,6 +698,19 @@ mod tests {
         net::BatchId::new(id, std::num::NonZeroU64::MIN)
     }
 
+    fn approval() -> InterestApproval {
+        let request = InterestRequest::new(
+            InterestVersion::new(std::num::NonZeroU64::MIN),
+            key(0),
+            0,
+            0,
+            0,
+            0,
+            InterestCapacity::new(8, 8, 16),
+        );
+        InterestApproval::from_request(candidate_batch().subscription(), request, 0, 0).unwrap()
+    }
+
     // 投影在 COW 前拒绝，扩大和缩小项的迭代顺序不影响整批精确容量接纳。
     #[test]
     fn candidate_projection_is_read_only_and_order_independent_at_exact_capacity() {
@@ -730,6 +744,7 @@ mod tests {
                 base: at(0),
                 target: at(1),
             },
+            approval(),
             vec![key(0), key(1)],
         )
         .unwrap();
@@ -800,6 +815,7 @@ mod tests {
             candidate_batch(),
             at(1),
             at(2),
+            approval(),
             vec![key(0), key(1)],
             vec![key(2)],
         )
@@ -879,8 +895,15 @@ mod tests {
             .install(snapshot.clone(), snapshot.revision_id(), at(0))
             .unwrap();
         directory.exit(key(0), at(1), ExitPolicy::Cache).unwrap();
-        let manifest =
-            BatchManifest::range(candidate_batch(), at(1), at(2), vec![], vec![key(0)]).unwrap();
+        let manifest = BatchManifest::range(
+            candidate_batch(),
+            at(1),
+            at(2),
+            approval(),
+            vec![],
+            vec![key(0)],
+        )
+        .unwrap();
         assert_eq!(
             directory.check_candidate_capacity(
                 &manifest,
