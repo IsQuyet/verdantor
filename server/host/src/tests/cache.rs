@@ -15,7 +15,7 @@ use space::{ChunkKey, RegionId, SpaceId, VoxelBox};
 use voxel::{ChunkIndex, Lookup, NaturalId, NaturalSample};
 use world_state::{ChunkSnapshot, ChunkUpdateKind};
 
-use crate::{DisconnectReason, ServerConnection, SessionLimits, session::Session};
+use crate::{DisconnectReason, SessionLimits, session::Session};
 
 use super::publication::{edited_update, publication_fixture_for_chunks};
 
@@ -87,7 +87,7 @@ fn cache_fixture(chunks: i64) -> CacheFixture {
         control: queue,
         chunks: queue,
     });
-    let session = Session::new(ServerConnection::new(subscription().session(), server));
+    let session = Session::fixture(subscription().session(), server);
     (residency, session, client, limits, snapshots)
 }
 
@@ -410,7 +410,7 @@ fn an_incomplete_offer_gates_only_its_own_connection() {
         chunks: queue,
     });
     let other_id = SubscriptionId::new(SessionId::new(uuid::Uuid::from_u128(4)), NonZeroU64::MIN);
-    let mut other = Session::new(ServerConnection::new(other_id.session(), other_server));
+    let mut other = Session::fixture(other_id.session(), other_server);
     let bounds = bounds(&snapshots);
     other_client
         .try_send(ClientControl::Subscribe {

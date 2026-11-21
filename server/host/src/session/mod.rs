@@ -14,4 +14,3 @@ pub(crate) use owner::Session;
 
 #[cfg(test)]
 pub(crate) use delivery::InitialMessage;
-pub use owner::{ConnectionReport, ServerConnection};

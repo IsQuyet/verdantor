@@ -1,0 +1,5 @@
+//! 真实计算执行、运行期接纳与宿主关闭的黑盒回归。
+
+mod connections;
+mod executor;
+mod support;

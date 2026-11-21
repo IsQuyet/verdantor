@@ -17,6 +17,7 @@ imbl.workspace = true
 net = { path = "../../crates/net" }
 rayon.workspace = true
 space = { path = "../../crates/space" }
+uuid.workspace = true
 voxel = { path = "../../crates/voxel" }
 world = { path = "../world" }
 world-state = { path = "../../crates/world-state" }
@@ -25,7 +26,10 @@ worldgen = { path = "../worldgen" }
 [dev-dependencies]
 blake3.workspace = true
 replica = { path = "../../client/replica" }
-uuid.workspace = true
+
+[[test]]
+name = "generation"
+path = "tests/generation/mod.rs"
 
 [lints]
 workspace = true

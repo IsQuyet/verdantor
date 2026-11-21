@@ -1,11 +1,10 @@
 use std::{
-    collections::HashSet,
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
-    thread::{self, JoinHandle, Thread},
+    thread::{self, JoinHandle},
     time::Instant,
 };
 
@@ -13,9 +12,9 @@ use compute::panic_message;
 use rayon::ThreadPool;
 use worldgen::Generator;
 
-use crate::{ConnectionReport, ServerConfig, ServerConnection, ServerFault, StartError};
+use crate::{ServerAcceptor, ServerConfig, ServerFault, StartError, admission::AdmissionGuard};
 
-/// 整个世界运行的结束原因，连接故障分别记录，不冒充世界故障。
+/// 整个世界运行的结束原因，连接故障通过各自回执发布。
 #[derive(Debug)]
 pub enum ServerExitReason {
     /// 调用方请求有序停止。
@@ -24,27 +23,25 @@ pub enum ServerExitReason {
     Failed(ServerFault),
 }
 
-/// 等待模拟线程与生成任务域退出后的元数据，不携带可查询世界状态。
+/// 等待模拟线程与生成任务域退出后的元数据，不保留已结束连接的历史集合。
 #[derive(Debug)]
 pub struct ServerExit {
     /// 世界运行的结束原因。
     pub reason: ServerExitReason,
     /// 完成的模拟 tick 数。
     pub ticks: u64,
-    /// 初始连接的结束情况，数量受启动预算约束。
-    pub connections: Vec<ConnectionReport>,
 }
 
 struct StopOnDrop {
-    requested: Arc<AtomicBool>,
-    thread: Thread,
+    acceptor: ServerAcceptor,
 }
+
 impl StopOnDrop {
     fn request(&self) {
-        self.requested.store(true, Ordering::Release);
-        self.thread.unpark();
+        self.acceptor.stop();
     }
 }
+
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
         self.request();
@@ -60,8 +57,15 @@ pub struct ServerHandle {
     pool: Arc<ThreadPool>,
     ticks: Arc<AtomicU64>,
 }
+
 impl ServerHandle {
-    /// 请求停止并唤醒 tick 等待，多次调用合并为同一个停止事实。
+    /// 取得可克隆的运行期接纳能力，身份由该宿主统一分配。
+    #[must_use]
+    pub fn acceptor(&self) -> ServerAcceptor {
+        self.stop.acceptor.clone()
+    }
+
+    /// 与接纳在同一临界区内关闭服务入口，并唤醒模拟线程。
     pub fn request_stop(&self) {
         self.stop.request();
     }
@@ -94,6 +98,7 @@ pub struct ServerShutdown {
     pool: Arc<ThreadPool>,
     ticks: Arc<AtomicU64>,
 }
+
 impl fmt::Debug for ServerShutdown {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -102,6 +107,7 @@ impl fmt::Debug for ServerShutdown {
             .finish_non_exhaustive()
     }
 }
+
 impl ServerShutdown {
     /// 等待模拟线程完成生成任务域的有序退出。
     ///
@@ -120,7 +126,6 @@ impl ServerShutdown {
             Err(payload) => ServerExit {
                 reason: ServerExitReason::Failed(ServerFault::Panic(panic_message(payload))),
                 ticks: self.ticks.load(Ordering::Acquire),
-                connections: Vec::new(),
             },
         })
     }
@@ -128,17 +133,16 @@ impl ServerShutdown {
 
 /// 在独立模拟线程内构建并运行服务端 Bevy App，计算使用宿主传入的共享池。
 ///
-/// 连接通过同一窄接口接入，当前接纳启动时给定的连接集合，不创建网络监听器。
+/// 启动和运行期间的连接均通过返回句柄的接纳能力移交，不创建网络监听器。
 /// 客户端只能从这些连接取得区域事实，控制句柄没有读取世界的旁路。
 ///
 /// # Errors
 ///
-/// 配置无效、连接身份重复或操作系统无法创建线程时拒绝启动。
+/// 配置无效、宿主身份耗尽、无法预留接纳队列或操作系统无法创建线程时拒绝启动。
 pub fn spawn_server<G: Generator + 'static>(
     config: ServerConfig,
     generator: Arc<G>,
     pool: Arc<ThreadPool>,
-    connections: Vec<ServerConnection>,
 ) -> Result<ServerHandle, StartError>
 where
     G::Scratch: Send,
@@ -146,7 +150,6 @@ where
     if config.tick_interval.is_zero()
         || config.sessions.batch_max_age.is_zero()
         || Instant::now().checked_add(config.tick_interval).is_none()
-        || connections.len() > config.sessions.connections.get()
         || config
             .sessions
             .receive_combined_bytes()
@@ -172,43 +175,28 @@ where
     {
         return Err(StartError::InvalidConfiguration);
     }
-    let mut sessions = HashSet::new();
-    if connections
-        .iter()
-        .any(|connection| !sessions.insert(connection.id()))
-    {
-        return Err(StartError::DuplicateSession);
-    }
-    let stop = Arc::new(AtomicBool::new(false));
+    // 关闭所有权先于 App、Residency 和 Runtime 建立，构造或运行展开也能终结排队项。
+    let admission = AdmissionGuard::new(config.sessions.connections)?;
+    let acceptor = admission.acceptor();
     let ticks = Arc::new(AtomicU64::new(0));
-    let worker_stop = Arc::clone(&stop);
     let worker_ticks = Arc::clone(&ticks);
     let worker_pool = Arc::clone(&pool);
     let join = thread::Builder::new()
         .name("verdantor-simulation".to_owned())
         .spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::runtime::run(
-                    &config,
-                    generator,
-                    worker_pool,
-                    connections,
-                    &worker_stop,
-                    &worker_ticks,
-                )
+                crate::runtime::run(&config, generator, worker_pool, &admission, &worker_ticks)
             }));
+            admission.close();
             outcome.unwrap_or_else(|payload| ServerExit {
                 reason: ServerExitReason::Failed(ServerFault::Panic(panic_message(payload))),
                 ticks: worker_ticks.load(Ordering::Acquire),
-                connections: Vec::new(),
             })
         })
         .map_err(StartError::Thread)?;
+    acceptor.bind_thread(join.thread().clone());
     Ok(ServerHandle {
-        stop: StopOnDrop {
-            requested: stop,
-            thread: join.thread().clone(),
-        },
+        stop: StopOnDrop { acceptor },
         join,
         pool,
         ticks,

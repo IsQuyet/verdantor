@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -19,8 +19,8 @@ use world_state::SavedWatermark;
 use worldgen::Generator;
 
 use crate::{
-    GenerationEvent, GenerationExecutor, ServerConfig, ServerExit, ServerExitReason, ServerFault,
-    SubmitError, session::Session,
+    GenerationEvent, GenerationExecutor, ServerAcceptor, ServerConfig, ServerExit,
+    ServerExitReason, ServerFault, SubmitError, admission::AdmissionGuard, session::Session,
 };
 
 #[derive(Resource)]
@@ -31,6 +31,7 @@ where
     config: ServerConfig,
     executor: Option<GenerationExecutor<G>>,
     sessions: Vec<Session>,
+    acceptor: ServerAcceptor,
     next_interest: u64,
     failure: Option<ServerFault>,
 }
@@ -40,6 +41,12 @@ where
 {
     fn advance(&mut self, residency: &mut Residency<G>) -> Result<(), ServerFault> {
         let mut clock = Instant::now;
+        for _ in 0..self.config.sessions.connections.get() {
+            let Some(connection) = self.acceptor.take_connection() else {
+                break;
+            };
+            self.sessions.push(Session::new(connection));
+        }
         for session in &mut self.sessions {
             if let Err(reason) = session.requests_with_clock(
                 residency,
@@ -112,6 +119,9 @@ where
                 session.disconnect(reason, residency);
             }
         }
+        // supply 已按每连接预算推进退役，这里只读取完成事实，不再次消费清理预算。
+        self.sessions
+            .retain(|session| !session.retirement_complete());
         Ok(())
     }
 }
@@ -140,13 +150,13 @@ pub(crate) fn run<G: Generator + 'static>(
     config: &ServerConfig,
     generator: Arc<G>,
     pool: Arc<ThreadPool>,
-    connections: Vec<crate::ServerConnection>,
-    stop: &AtomicBool,
+    admission: &AdmissionGuard,
     ticks: &AtomicU64,
 ) -> ServerExit
 where
     G::Scratch: Send,
 {
+    let acceptor = admission.acceptor();
     let mut app = App::new();
     app.insert_resource(Residency::new(config.run, generator, config.residency));
     app.insert_resource(Runtime {
@@ -156,7 +166,8 @@ where
             pool,
             config.generation_capacity,
         )),
-        sessions: connections.into_iter().map(Session::new).collect(),
+        sessions: Vec::with_capacity(config.sessions.connections.get()),
+        acceptor: acceptor.clone(),
         next_interest: 0,
         failure: None,
     });
@@ -164,8 +175,12 @@ where
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut deadline = Instant::now();
         loop {
-            if stop.load(Ordering::Acquire) {
-                return ServerExitReason::Stopped;
+            if acceptor.stopped() {
+                return if acceptor.identity_exhausted() {
+                    ServerExitReason::Failed(ServerFault::SessionIdsExhausted)
+                } else {
+                    ServerExitReason::Stopped
+                };
             }
             app.update();
             if let Some(error) = app.world_mut().resource_mut::<Runtime<G>>().failure.take() {
@@ -186,7 +201,7 @@ where
             } else {
                 return ServerExitReason::Failed(ServerFault::ClockExhausted);
             };
-            while !stop.load(Ordering::Acquire) {
+            while !acceptor.stopped() {
                 let now = Instant::now();
                 if now >= deadline {
                     break;
@@ -195,20 +210,44 @@ where
             }
         }
     }));
-    let mut reason = outcome.unwrap_or_else(|payload| {
+    let reason = outcome.unwrap_or_else(|payload| {
         ServerExitReason::Failed(ServerFault::Panic(panic_message(payload)))
     });
-    let mut reports = Vec::new();
-    if let Some(mut runtime) = app.world_mut().remove_resource::<Runtime<G>>() {
-        {
-            let mut residency = app.world_mut().resource_mut::<Residency<G>>();
-            reports = runtime
-                .sessions
-                .into_iter()
-                .map(|session| session.finish(&mut residency))
-                .collect();
+    let reason = finish_runtime::<G>(app.world_mut(), admission, reason);
+    ServerExit {
+        reason,
+        ticks: ticks.load(Ordering::Acquire),
+    }
+}
+
+fn finish_runtime<G: Generator + 'static>(
+    world: &mut World,
+    admission: &AdmissionGuard,
+    mut reason: ServerExitReason,
+) -> ServerExitReason
+where
+    G::Scratch: Send,
+{
+    let pending_cleanup =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| admission.close()));
+    if let Err(payload) = pending_cleanup
+        && matches!(reason, ServerExitReason::Stopped)
+    {
+        reason = ServerExitReason::Failed(ServerFault::Panic(panic_message(payload)));
+    }
+    if let Some(mut runtime) = world.remove_resource::<Runtime<G>>() {
+        for session in runtime.sessions {
+            let session_cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut residency = world.resource_mut::<Residency<G>>();
+                session.finish(&mut residency);
+            }));
+            if let Err(payload) = session_cleanup
+                && matches!(reason, ServerExitReason::Stopped)
+            {
+                reason = ServerExitReason::Failed(ServerFault::Panic(panic_message(payload)));
+            }
         }
-        // 会话已经结束服务；真实任务及其物理占额继续由 world/compute 持有至完成。
+        // 外部端点清理即使展开，真实任务及其物理占额仍完整等待，而不随退出提前释放。
         if let Some(executor) = runtime.executor.take() {
             match executor.shutdown().wait() {
                 Ok(events) => {
@@ -232,9 +271,5 @@ where
             }
         }
     }
-    ServerExit {
-        reason,
-        ticks: ticks.load(Ordering::Acquire),
-        connections: reports,
-    }
+    reason
 }

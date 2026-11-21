@@ -16,7 +16,7 @@ use world::{Residency, ResidencyLimits};
 use world_state::{GenerationId, RunEpoch, WorldId, WorldRun};
 use worldgen::{DensityBounds, Generator};
 
-use super::super::{ServerConnection, Session};
+use super::super::Session;
 use crate::{DisconnectReason, HostInterestLimits, SessionLimits, tests::support::RECEIVE_LIMITS};
 
 struct AirGenerator {
@@ -130,10 +130,7 @@ impl Fixture {
                     max_resident_bytes: count(4_000_000),
                 },
             ),
-            session: Session::new(ServerConnection::new(
-                SessionId::new(uuid::Uuid::from_u128(92)),
-                server,
-            )),
+            session: Session::fixture(SessionId::new(uuid::Uuid::from_u128(92)), server),
             client,
             limits,
             next_interest: 0,
@@ -493,7 +490,6 @@ fn backpressure_and_merging_keep_one_reliable_latest_result_slot() {
         .connection
         .as_mut()
         .unwrap()
-        .transport
         .try_send_control(filler.clone())
         .unwrap();
     for v in 1..=100 {

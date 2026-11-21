@@ -10,7 +10,7 @@ use net::{
 
 use super::super::Session;
 use crate::{
-    DisconnectReason, ServerConnection, SessionLimits,
+    DisconnectReason, SessionLimits,
     tests::{
         publication::{acknowledged_fixture, edited_update, publication_fixture},
         support::RECEIVE_LIMITS,
@@ -382,7 +382,7 @@ fn cache_controls_keep_their_deadline_at_the_actual_send_point() {
             control: queue,
             chunks: queue,
         });
-        let mut session = Session::new(ServerConnection::new(session.id, server));
+        let mut session = Session::fixture(session.id, server);
         let now = Instant::now();
         client
             .try_send(ClientControl::CacheOffer {

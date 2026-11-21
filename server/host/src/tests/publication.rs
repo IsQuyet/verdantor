@@ -18,7 +18,7 @@ use voxel::{ChunkIndex, NaturalId, NaturalSample};
 use world::{ChunkUpdate, Residency};
 use world_state::{CommitSeq, RunEpoch, WorldId, WorldRun};
 
-use crate::{ServerConnection, SessionLimits, session::Session};
+use crate::{SessionLimits, session::Session};
 
 fn run() -> WorldRun {
     WorldRun {
@@ -98,10 +98,7 @@ pub(super) fn publication_fixture_for_chunks_with_control_capacity(
         control,
         chunks: queue,
     });
-    let mut session = Session::new(ServerConnection::new(
-        batch().subscription().session(),
-        server,
-    ));
+    let mut session = Session::fixture(batch().subscription().session(), server);
     let first = ChunkKey::new(SpaceId(1), [0, 32, 0]).unwrap();
     let last = ChunkKey::new(SpaceId(1), [chunks - 1, 32, 0]).unwrap();
     let bounds =

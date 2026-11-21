@@ -305,6 +305,10 @@ impl CacheExchange {
         self.started = None;
     }
 
+    pub(crate) const fn retired(&self) -> bool {
+        matches!(self.stage, Stage::Retired)
+    }
+
     pub(crate) fn retire_step(&mut self, work: usize) -> bool {
         #[cfg(test)]
         {

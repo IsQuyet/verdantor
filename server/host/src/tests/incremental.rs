@@ -20,7 +20,7 @@ use world_state::{GenerationId, RunEpoch, SavedWatermark, WorldId, WorldRun};
 use worldgen::{DensityBounds, Generator};
 
 use super::publication::{acknowledged_fixture, edited_update, publication_fixture_for_chunks};
-use crate::{ServerConnection, SessionLimits, session::Session};
+use crate::{SessionLimits, session::Session};
 
 fn key(x: i64) -> ChunkKey {
     ChunkKey::new(SpaceId(1), [x, 32, 0]).unwrap()
@@ -81,7 +81,7 @@ fn empty_fixture() -> (
         control: queue,
         chunks: queue,
     });
-    let session = Session::new(ServerConnection::new(subscription(1).session(), server));
+    let session = Session::fixture(subscription(1).session(), server);
     let limits = SessionLimits {
         interest: crate::tests::support::INTEREST_LIMITS,
         connections: count(1),
@@ -170,7 +170,7 @@ fn cube_fixture() -> (
         control: queue,
         chunks: queue,
     });
-    let session = Session::new(ServerConnection::new(subscription(1).session(), server));
+    let session = Session::fixture(subscription(1).session(), server);
     let limits = SessionLimits {
         interest: crate::tests::support::INTEREST_LIMITS,
         connections: count(1),

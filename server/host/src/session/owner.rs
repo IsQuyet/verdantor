@@ -11,35 +11,12 @@ use super::{
 };
 
 use crate::{
-    DisconnectReason, SessionLimits,
+    ConnectionEnd, DisconnectReason, SessionLimits,
+    admission::{AcceptedConnection, ConnectionResponsibility},
     audit::{AuditRound, FrozenClaim},
     cache::{CacheClaim, CacheExchange},
     reconciliation::Reconciliation,
 };
-
-/// 已建立的窄传输连接。宿主只装配能力，不读取传输实现的内部状态。
-///
-/// 不同实现可以同时接入同一次运行，连接身份由建立会话的调用方分配。
-pub struct ServerConnection {
-    pub(crate) id: SessionId,
-    pub(super) transport: Box<dyn ServerTransport + Send + Sync>,
-}
-impl ServerConnection {
-    /// 移交一条已建立的连接，不通过控制句柄暴露世界查询。
-    #[must_use]
-    pub fn new(id: SessionId, transport: impl ServerTransport + Send + Sync + 'static) -> Self {
-        Self {
-            id,
-            transport: Box::new(transport),
-        }
-    }
-
-    /// 本连接身份。
-    #[must_use]
-    pub const fn id(&self) -> SessionId {
-        self.id
-    }
-}
 
 pub(super) struct Subscription {
     pub(super) id: SubscriptionId,
@@ -57,12 +34,11 @@ pub(super) struct Subscription {
 
 pub(crate) struct Session {
     pub(super) id: SessionId,
-    pub(super) connection: Option<ServerConnection>,
+    pub(super) connection: Option<Box<dyn ServerTransport + Send + Sync>>,
     pub(super) latest_serial: u64,
     pub(super) last_fact: Option<(std::num::NonZeroU64, ClientControl)>,
     pub(super) subscriptions: BTreeMap<u64, Subscription>,
     pub(super) interests: BTreeMap<u64, InterestState>,
-    pub(super) reason: Option<DisconnectReason>,
     pub(super) audit: Option<AuditRound>,
     pub(super) next_audit: Option<NonZeroU64>,
     pub(super) retired_audit: Option<AuditId>,
@@ -70,17 +46,22 @@ pub(crate) struct Session {
     pub(super) cache: CacheExchange,
     pub(super) scheduler: SendScheduler,
     pub(super) prepare_serial: Option<NonZeroU64>,
+    // 唯一终态写入方及槽位最后析构，早先字段的自有资源清完后才归还接纳容量。
+    responsibility: ConnectionResponsibility,
 }
 impl Session {
-    pub(crate) fn new(connection: ServerConnection) -> Self {
+    pub(crate) fn new(connection: AcceptedConnection) -> Self {
+        let AcceptedConnection {
+            transport,
+            responsibility,
+        } = connection;
         Self {
-            id: connection.id,
-            connection: Some(connection),
+            id: responsibility.session(),
+            connection: Some(transport),
             latest_serial: 0,
             last_fact: None,
             subscriptions: BTreeMap::new(),
             interests: BTreeMap::new(),
-            reason: None,
             audit: None,
             next_audit: Some(NonZeroU64::MIN),
             retired_audit: None,
@@ -88,7 +69,21 @@ impl Session {
             cache: CacheExchange::new(),
             scheduler: SendScheduler::new(),
             prepare_serial: Some(NonZeroU64::MIN),
+            responsibility,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        id: SessionId,
+        transport: impl ServerTransport + Send + Sync + 'static,
+    ) -> Self {
+        Self::new(AcceptedConnection::fixture(id, transport))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn receipt(&self) -> crate::ConnectionReceipt {
+        self.responsibility.receipt()
     }
 
     pub(crate) fn disconnect<G: Generator + 'static>(
@@ -97,7 +92,8 @@ impl Session {
         residency: &mut Residency<G>,
     ) {
         self.retire(residency);
-        self.reason = Some(reason);
+        self.responsibility
+            .publish(ConnectionEnd::Disconnected(reason));
     }
 
     fn retire<G: Generator + 'static>(&mut self, residency: &mut Residency<G>) {
@@ -131,7 +127,7 @@ impl Session {
             let control = match self
                 .connection
                 .as_mut()
-                .map(|connection| connection.transport.try_receive(limits.receive))
+                .map(|connection| connection.try_receive(limits.receive))
             {
                 Some(Ok(control)) => control,
                 Some(Err(ReceiveError::Empty)) | None => break,
@@ -573,25 +569,29 @@ impl Session {
             .key_capacities()
     }
 
-    pub(crate) fn finish<G: Generator + 'static>(
-        mut self,
-        residency: &mut Residency<G>,
-    ) -> ConnectionReport {
-        self.retire(residency);
-        ConnectionReport {
-            session: self.id,
-            disconnected: self.reason,
-        }
+    pub(crate) fn retirement_complete(&self) -> bool {
+        self.connection.is_none() && self.cache.retired() && self.audit.is_none()
     }
-}
 
-/// 一条初始连接的结束原因，不携带权威数据或客户端副本。
-#[derive(Debug)]
-pub struct ConnectionReport {
-    /// 连接身份。
-    pub session: SessionId,
-    /// 因连接故障提前退出时的原因，正常随世界停止时为 None。
-    pub disconnected: Option<DisconnectReason>,
+    pub(super) fn advance_retirement(&mut self, limits: SessionLimits) -> bool {
+        if self.connection.is_some() {
+            return false;
+        }
+        let cache_done = self
+            .cache
+            .retire_step(limits.cache.entries_per_tick_per_connection.get());
+        if let Some(audit) = &mut self.audit
+            && audit.retire_disconnected(limits.audit.entries_per_tick_per_connection.get())
+        {
+            self.audit = None;
+        }
+        cache_done && self.audit.is_none()
+    }
+
+    pub(crate) fn finish<G: Generator + 'static>(mut self, residency: &mut Residency<G>) {
+        self.retire(residency);
+        self.responsibility.publish(ConnectionEnd::HostEnded);
+    }
 }
 
 #[cfg(test)]
@@ -745,13 +745,10 @@ mod tests {
             .unwrap();
         let full = Arc::new(AtomicUsize::new(1));
         let accepted = Arc::new(Mutex::new(Vec::new()));
-        session.connection = Some(ServerConnection::new(
-            session.id,
-            RepairTransport {
-                full,
-                accepted: Arc::clone(&accepted),
-            },
-        ));
+        session.connection = Some(Box::new(RepairTransport {
+            full,
+            accepted: Arc::clone(&accepted),
+        }));
         session.supply(&mut residency, limits, 8, now).unwrap();
         assert_eq!(session.pending_payload_bytes().unwrap(), retained);
         let blocked = session.subscriptions[&serial].delivery.as_ref().unwrap();
@@ -932,13 +929,10 @@ mod tests {
         };
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = Arc::new(Mutex::new(Vec::new()));
-        session.connection = Some(ServerConnection::new(
-            session.id,
-            OversizedReceiver {
-                calls: Arc::clone(&calls),
-                seen: Arc::clone(&seen),
-            },
-        ));
+        session.connection = Some(Box::new(OversizedReceiver {
+            calls: Arc::clone(&calls),
+            seen: Arc::clone(&seen),
+        }));
         let now = Instant::now();
         assert!(matches!(
             session.requests(&mut residency, &mut 1, limits, 8, now),
@@ -965,13 +959,16 @@ mod tests {
         };
         assert_eq!(
             limits.receive_combined_bytes(),
-            Some(2 * 1024 + 13 + size_of::<Session>() - size_of::<ClientControl>())
+            Some(
+                2 * 1024 + 13 + size_of::<Session>() - size_of::<ClientControl>()
+                    + ConnectionResponsibility::terminal_bytes()
+            )
         );
         limits.receive.owned_bytes = std::num::NonZeroUsize::MAX;
         assert_eq!(limits.receive_combined_bytes(), None);
     }
 
-    // 共同退役释放连接及冻结同步责任，正常结束报告保留无连接故障的含义。
+    // 共同退役释放连接及冻结同步责任，宿主结束通过独立终态表达。
     #[test]
     fn retirement_releases_synchronization_owners_without_recording_a_connection_fault() {
         let (mut residency, mut session, mut client, limits, manifest, _, now) =
@@ -1001,12 +998,13 @@ mod tests {
             Err(ReceiveError::Disconnected)
         ));
         session.supply(&mut residency, limits, 0, now).unwrap();
-        let report = session.finish(&mut residency);
-        assert_eq!(report.session, manifest.id().subscription().session());
-        assert!(report.disconnected.is_none());
+        let receipt = session.receipt();
+        session.finish(&mut residency);
+        assert_eq!(receipt.session(), manifest.id().subscription().session());
+        assert!(matches!(receipt.end(), Some(ConnectionEnd::HostEnded)));
     }
 
-    // 正常消费会话只撤销逻辑兴趣；真实在途凭证到完成确认时归还，原有故障原因完整保留。
+    // 宿主结束只撤销逻辑兴趣；真实在途凭证到完成确认时归还，原有连接终态完整保留。
     #[test]
     fn finishing_a_session_preserves_report_reasons_and_physical_inflight_work() {
         for disconnected in [false, true] {
@@ -1023,15 +1021,17 @@ mod tests {
                 session.disconnect(DisconnectReason::TimedOut, &mut residency);
             }
 
-            let report = session.finish(&mut residency);
+            let receipt = session.receipt();
+            session.finish(&mut residency);
 
-            assert_eq!(report.session, id.session());
-            assert_eq!(report.disconnected.is_some(), disconnected);
+            assert_eq!(receipt.session(), id.session());
             if disconnected {
                 assert!(matches!(
-                    report.disconnected,
-                    Some(DisconnectReason::TimedOut)
+                    receipt.end(),
+                    Some(ConnectionEnd::Disconnected(DisconnectReason::TimedOut))
                 ));
+            } else {
+                assert!(matches!(receipt.end(), Some(ConnectionEnd::HostEnded)));
             }
             assert_eq!(residency.stats().desired, 0);
             assert_eq!(residency.stats().in_flight, 1);

@@ -23,7 +23,7 @@ pub struct TickBudget {
 /// 单次宿主运行的连接与交付预算。
 #[derive(Debug, Clone, Copy)]
 pub struct SessionLimits {
-    /// 初始连接数上限，退出连接只保留不含世界数据的结束原因。
+    /// 同时承担责任的连接上限，覆盖排队、服务与退役清理中的连接。
     pub connections: NonZeroUsize,
     /// 每连接尚未取消的订阅生命周期数上限，包含首次请求已拒绝的结果责任。
     pub subscriptions_per_connection: NonZeroUsize,
@@ -34,7 +34,7 @@ pub struct SessionLimits {
     /// 单条接收消息的自有对象 E 和解码额外构造 D，开始接收前交给传输强制执行。
     ///
     /// 本连接一次接收一项。旧 `last_fact` 在事实原子替换或连接退役前继续持有。
-    /// 输入组合上界为 2E + D 加 Session 固定元数据，独立于冻结/交付预算 L。
+    /// 输入组合上界为 2E + D 加会话固定元数据及独立终态槽，独立于冻结/交付预算 L。
     pub receive: net::ReceiveLimits,
     /// 每连接冻结、交付与构造的总预留 L，各订阅批次的 B 相加受此限制。
     ///
@@ -64,9 +64,10 @@ pub struct SessionLimits {
 
 impl SessionLimits {
     pub(crate) fn receive_combined_bytes(self) -> Option<usize> {
-        // LastFact 的消息内联已包含在 E，固定 Session 只追加该字段之外的布局。
-        let fixed =
-            size_of::<crate::session::Session>().checked_sub(size_of::<net::ClientControl>())?;
+        // LastFact 的内联已包含在 E；会话布局之外的一次性终态由其所有者给出实际费用。
+        let fixed = size_of::<crate::session::Session>()
+            .checked_sub(size_of::<net::ClientControl>())?
+            .checked_add(crate::admission::ConnectionResponsibility::terminal_bytes())?;
         self.receive
             .checked_max_bytes()?
             .checked_add(self.receive.owned_bytes.get())?

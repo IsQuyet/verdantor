@@ -87,13 +87,7 @@ impl Session {
             return Err(DisconnectReason::DeliveryInvariant("连接冻结预留超出限额"));
         }
         if self.connection.is_none() {
-            self.cache
-                .retire_step(limits.cache.entries_per_tick_per_connection.get());
-            if let Some(audit) = &mut self.audit
-                && audit.retire_disconnected(limits.audit.entries_per_tick_per_connection.get())
-            {
-                self.audit = None;
-            }
+            self.advance_retirement(limits);
             return Ok(());
         }
         // 各 owner 在自身生效点采样；准备和生成等待不建立批次期限。
@@ -249,16 +243,14 @@ impl Session {
             .ok_or(DisconnectReason::DeliveryInvariant("发送仲裁时连接缺失"))?;
         let before = *budget;
         match owner {
-            OwnerSlot::Cache => self
-                .cache
-                .send(connection.transport.as_mut(), budget, now)?,
+            OwnerSlot::Cache => self.cache.send(connection.as_mut(), budget, now)?,
             OwnerSlot::Audit => {
                 let audit = self
                     .audit
                     .as_mut()
                     .ok_or(DisconnectReason::DeliveryInvariant("发送审计所有者缺失"))?;
                 if let Some(retiring) =
-                    audit.send(connection.transport.as_mut(), budget, limits.audit, now)?
+                    audit.send(connection.as_mut(), budget, limits.audit, now)?
                 {
                     let id = audit.id();
                     self.retired_audit = Some(id);
@@ -279,7 +271,7 @@ impl Session {
                         .ok_or(DisconnectReason::DeliveryInvariant(
                             "发送兴趣结果所有者缺失",
                         ))?;
-                if state.send(connection.transport.as_mut())? {
+                if state.send(connection.as_mut())? {
                     *budget -= 1;
                 }
             }
@@ -292,7 +284,7 @@ impl Session {
                     .delivery
                     .as_mut()
                     .ok_or(DisconnectReason::DeliveryInvariant("发送交付所有者缺失"))?;
-                match delivery.send_one(connection.transport.as_mut())? {
+                match delivery.send_one(connection.as_mut())? {
                     SendOutcome::Full => return Ok(false),
                     SendOutcome::Accepted { repair, finished } => {
                         *budget -= 1;
@@ -348,10 +340,7 @@ mod tests {
     use voxel::{ChunkData, Lookup, NaturalId, NaturalSample, VoxelSample};
 
     use super::*;
-    use crate::{
-        ServerConnection,
-        tests::publication::{edited_update, publication_fixture},
-    };
+    use crate::tests::publication::{edited_update, publication_fixture};
 
     #[derive(Clone, Copy, Debug)]
     struct Accepted {
@@ -487,10 +476,7 @@ mod tests {
             .requests(&mut world, &mut 1, limits, 8, now)
             .unwrap();
         let state = Arc::new(Mutex::new(QueueState::default()));
-        session.connection = Some(ServerConnection::new(
-            session.id,
-            QueuedTransport(Arc::clone(&state)),
-        ));
+        session.connection = Some(Box::new(QueuedTransport(Arc::clone(&state))));
         (world, session, limits, state, now)
     }
 
@@ -1119,10 +1105,10 @@ mod tests {
         previous.disconnect(DisconnectReason::PeerClosed, &mut world);
         limits.held_chunks_per_subscription = NonZeroUsize::new(128).unwrap();
         let state = Arc::new(Mutex::new(QueueState::default()));
-        let mut session = Session::new(ServerConnection::new(
+        let mut session = Session::fixture(
             net::SessionId::new(uuid::Uuid::from_u128(45)),
             QueuedTransport(Arc::clone(&state)),
-        ));
+        );
         let id = SubscriptionId::new(session.id, NonZeroU64::MIN);
         let now = Instant::now();
         state
