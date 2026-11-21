@@ -16,8 +16,8 @@ use bevy_app::{App, Update};
 use bevy_ecs::{prelude::ResMut, schedule::IntoScheduleConfigs};
 use content::{CompiledContent, ContentChunk, ContentRuleError, PackSource, compile};
 use host::{
-    ConnectionEnd, ConnectionReceipt, DisconnectReason, ServerConfig, ServerExitReason,
-    ServerFault, SessionLimits, StartError, TickBudget, spawn_server,
+    AcceptRejected, ConnectionEnd, ConnectionReceipt, DisconnectReason, ServerConfig,
+    ServerExitReason, ServerFault, SessionLimits, StartError, TickBudget, spawn_server,
 };
 use net::{
     ChunkResult, ClientControl, ClientTransport, LocalClient, LocalLimits, LocalServer,
@@ -513,6 +513,23 @@ fn connection(messages: usize) -> (LocalClient, net::LocalServer) {
         chunks: queue,
     })
 }
+
+fn accept_after_retirement(
+    handle: &host::ServerHandle,
+    mut transport: LocalServer,
+) -> ConnectionReceipt {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match handle.acceptor().accept(transport) {
+            Ok(receipt) => return receipt,
+            Err(AcceptRejected::Full(returned)) => transport = returned,
+            Err(AcceptRejected::Closed(_)) => panic!("仍在运行的宿主应接纳新会话"),
+        }
+        assert!(Instant::now() < deadline, "退役连接的责任槽未归还");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 const VIEW_GROUP: GroupId = GroupId(0);
 
 fn adopt_ready(mut client: ResMut<'_, ClientSession>) {
@@ -1372,6 +1389,7 @@ fn 控制通知受阻后仍供给所有组的最新需求而非重放全部移�
     assert!(matches!(receipt.end(), Some(ConnectionEnd::HostEnded)));
 }
 
+// 慢连接超期后归还责任槽，新会话能重新采用，另一连接持续服务。
 #[test]
 fn 慢连接有界退出而其他连接继续取得最新需求() {
     let generator = source(false);
@@ -1406,6 +1424,14 @@ fn 慢连接有界退出而其他连接继续取得最新需求() {
     assert!(handle.completed_ticks() > before);
     subscribe(&mut app, sub, 8, 1);
     await_view(&mut app, VIEW_GROUP, sub, &interest_keys(key(8), 1));
+    let (transport, server) = connection(8);
+    let reconnected_receipt = accept_after_retirement(&handle, server);
+    assert_ne!(reconnected_receipt.session(), slow_receipt.session());
+    let new_sub = subscription(reconnected_receipt.session(), 1);
+    let mut reconnected = client(transport, Arc::clone(generator.content()), new_sub);
+    subscribe(&mut reconnected, new_sub, 12, 0);
+    await_view(&mut reconnected, VIEW_GROUP, new_sub, &[key(12)]);
+    assert!(handle.completed_ticks() > before);
     let report = handle.shutdown().wait().unwrap();
     assert!(matches!(report.reason, ServerExitReason::Stopped));
     assert!(matches!(
@@ -1413,8 +1439,13 @@ fn 慢连接有界退出而其他连接继续取得最新需求() {
         Some(ConnectionEnd::Disconnected(DisconnectReason::TimedOut))
     ));
     assert!(matches!(fast_receipt.end(), Some(ConnectionEnd::HostEnded)));
+    assert!(matches!(
+        reconnected_receipt.end(),
+        Some(ConnectionEnd::HostEnded)
+    ));
 }
 
+// 单连接容量故障保持世界服务，新会话复用清理后的槽位取得当前事实。
 #[test]
 fn 连接交付容量失败不使其他连接或世界运行失败() {
     let mut generator = source(false);
@@ -1476,6 +1507,15 @@ fn 连接交付容量失败不使其他连接或世界运行失败() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(1));
     }
+    let (transport, server) = connection(8);
+    let reconnected_receipt = accept_after_retirement(&handle, server);
+    assert_ne!(reconnected_receipt.session(), large_receipt.session());
+    let new_sub = subscription(reconnected_receipt.session(), 1);
+    let mut reconnected = client(transport, Arc::clone(generator.content()), new_sub);
+    subscribe(&mut reconnected, new_sub, 8, 0);
+    await_view(&mut reconnected, VIEW_GROUP, new_sub, &[key(8)]);
+    subscribe(&mut app, sub, 12, 0);
+    await_view(&mut app, VIEW_GROUP, sub, &[key(12)]);
     let report = handle.shutdown().wait().unwrap();
     assert!(matches!(report.reason, ServerExitReason::Stopped));
     assert!(matches!(
@@ -1483,6 +1523,10 @@ fn 连接交付容量失败不使其他连接或世界运行失败() {
         Some(ConnectionEnd::Disconnected(DisconnectReason::Capacity))
     ));
     assert!(matches!(fast_receipt.end(), Some(ConnectionEnd::HostEnded)));
+    assert!(matches!(
+        reconnected_receipt.end(),
+        Some(ConnectionEnd::HostEnded)
+    ));
 }
 
 #[test]
