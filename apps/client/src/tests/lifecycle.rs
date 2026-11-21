@@ -830,6 +830,77 @@ fn a_stopped_host_ends_the_client_with_an_explicit_fault() {
     assert!(report.shutdown.wait().unwrap().fault.is_none());
 }
 
+// 诊断跟随真实恢复阶段，当前新会话与等待交接的旧投影在同一快照中清晰区分。
+#[test]
+fn reconnection_flow_reports_current_and_projected_sessions_through_the_handoff() {
+    use crate::developer_tools::RecoveryStage;
+
+    let _application = APPLICATION_RUN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut options = Options::parse([]).unwrap().unwrap();
+    options.content = ContentInput::Packs(vec![
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../content/verdantor.base"),
+    ]);
+    options.view_distance = ViewDistance::new(16.0).unwrap();
+    options.mesher = NaturalView::RawCubes;
+    let (mut app, host, completed) = headless_options(&options);
+    let sample = |app: &App| {
+        app.world()
+            .resource::<ClientRuntime>()
+            .flow_snapshot(
+                app.world().resource::<ClientSession>(),
+                Some(app.world().resource::<NaturalScene>()),
+            )
+            .unwrap()
+    };
+    await_position(&mut app, [0; 3]);
+    let original = sample(&app);
+    assert_eq!(original.recovery_stage, RecoveryStage::Online);
+    assert_eq!(
+        original.applied_projection_session.as_ref(),
+        Some(&original.current_session)
+    );
+    app.world_mut().resource_mut::<ClientSession>().disconnect();
+    let waiting = sample(&app);
+    assert_eq!(waiting.recovery_stage, RecoveryStage::WaitingForSlot);
+    assert_eq!(waiting.current_session, original.current_session);
+    app.update();
+    let accepted = sample(&app);
+    assert_eq!(
+        accepted.recovery_stage,
+        RecoveryStage::WaitingForConfirmation
+    );
+    assert_ne!(accepted.current_session, original.current_session);
+    assert_eq!(
+        accepted.applied_projection_session.as_ref(),
+        Some(&original.current_session)
+    );
+    assert_eq!(accepted.requested_subscription, Some(1));
+    assert_eq!(accepted.adopted_subscription, None);
+    let json = serde_json::to_value(&accepted).unwrap();
+    assert_eq!(json["current_session"], accepted.current_session);
+    assert_eq!(json["recovery_stage"], "WaitingForConfirmation");
+    await_position(&mut app, [0; 3]);
+    let complete = sample(&app);
+    assert_eq!(complete.recovery_stage, RecoveryStage::Online);
+    assert_eq!(complete.current_session, accepted.current_session);
+    assert_eq!(
+        complete.applied_projection_session.as_ref(),
+        Some(&complete.current_session)
+    );
+    assert_eq!(complete.adopted_subscription, Some(1));
+    host.request_stop();
+    drop(app);
+    let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(report.fault.is_none(), "{:?}", report.fault);
+    assert!(report.shutdown.wait().unwrap().fault.is_none());
+    assert!(matches!(
+        host.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
+}
+
 // 正式冒烟装配发生断开即失败，保留原会话身份并完整移交关闭凭证。
 #[test]
 fn smoke_disconnect_exits_before_accepting_a_replacement_session() {

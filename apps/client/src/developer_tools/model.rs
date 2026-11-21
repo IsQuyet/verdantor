@@ -372,8 +372,32 @@ pub(crate) struct WorkTotals {
     pub scene_submitted_bytes: u64,
 }
 
+/// 连接恢复的只读采样阶段，结束状态同时保留在应用的具体故障诊断中。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) enum RecoveryStage {
+    Online,
+    WaitingForSlot,
+    WaitingForConfirmation,
+    Ended,
+}
+
+#[cfg(feature = "devtools")]
+impl RecoveryStage {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Online => "Online",
+            Self::WaitingForSlot => "Waiting for admission",
+            Self::WaitingForConfirmation => "Waiting for confirmed display",
+            Self::Ended => "Ended",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct FlowSnapshot {
+    pub current_session: String,
+    pub recovery_stage: RecoveryStage,
+    pub applied_projection_session: Option<String>,
     pub requested_subscription: Option<u64>,
     pub adopted_subscription: Option<u64>,
     pub center: Option<[i64; 3]>,

@@ -1175,6 +1175,13 @@ fn streaming_panel(ui: &mut egui::Ui, telemetry: &Telemetry) {
             sample_time(ui, sample.at, telemetry.at);
             let flow = &sample.value;
             value_grid(ui, "streaming_values").show(ui, |ui| {
+                value_row(ui, "Current session", &flow.current_session);
+                value_row(ui, "Recovery stage", flow.recovery_stage.label());
+                value_row(
+                    ui,
+                    "Projected session",
+                    flow.applied_projection_session.as_deref().unwrap_or("N/A"),
+                );
                 value_row(
                     ui,
                     "Requested subscription",

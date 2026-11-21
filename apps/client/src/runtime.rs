@@ -174,6 +174,11 @@ impl ClientRuntime {
         let replica = session.replica(GROUP);
         let scene = scene.map(NaturalScene::stats);
         Some(crate::developer_tools::FlowSnapshot {
+            current_session: session.id().uuid().to_string(),
+            recovery_stage: self.recovery_stage(session.status()),
+            applied_projection_session: self
+                .applied_approval
+                .map(|approval| approval.subscription().session().uuid().to_string()),
             requested_subscription: replica.map(|replica| replica.subscription().serial().get()),
             adopted_subscription: replica.and_then(|replica| {
                 replica
@@ -200,6 +205,29 @@ impl ClientRuntime {
                 .as_ref()
                 .map_or_else(Default::default, RunDiagnostics::work_totals),
         })
+    }
+
+    fn recovery_stage(&self, status: ConnectionStatus) -> crate::developer_tools::RecoveryStage {
+        use crate::developer_tools::RecoveryStage;
+
+        if self.fault.is_some() {
+            return RecoveryStage::Ended;
+        }
+        match status {
+            ConnectionStatus::Disconnected if self.connection.is_some() => {
+                RecoveryStage::WaitingForSlot
+            }
+            ConnectionStatus::Failed(_) | ConnectionStatus::Disconnected => RecoveryStage::Ended,
+            ConnectionStatus::Online
+                if self
+                    .connection
+                    .as_ref()
+                    .is_some_and(ConnectionLifecycle::is_recovering) =>
+            {
+                RecoveryStage::WaitingForConfirmation
+            }
+            ConnectionStatus::Online => RecoveryStage::Online,
+        }
     }
 
     pub(crate) fn smoke_active(&self) -> bool {
@@ -1985,6 +2013,67 @@ mod tests {
         assert!(runtime.fault.is_none());
         assert!(runtime.last_center.is_none());
         assert!(runtime.pending_view.is_none());
+    }
+
+    // 完整 UUID 以文本进入 JSON，当前会话与仍显示的旧投影身份保持独立。
+    #[test]
+    fn flow_snapshot_preserves_full_session_and_projection_identities_in_json() {
+        let (mut app, mut runtime, _server, frame, _) = confirmed_demand_state();
+        let previous = app.world().resource::<ClientSession>().id();
+        let identity = net::SessionId::new(uuid::Uuid::from_u128(u128::MAX));
+        let (next, _unused, _next_server) = demand_state_for_session(128, identity);
+        *app.world_mut().resource_mut::<ClientSession>() = next;
+        runtime.last_center = None;
+        runtime.pending_view = None;
+        app.insert_resource(runtime);
+        run_demand(&mut app, frame, Vec3::ZERO).unwrap();
+        let session = app.world().resource::<ClientSession>();
+        let snapshot = app
+            .world()
+            .resource::<ClientRuntime>()
+            .flow_snapshot(session, None)
+            .unwrap();
+        assert_eq!(snapshot.current_session, identity.uuid().to_string());
+        assert_eq!(
+            snapshot.applied_projection_session,
+            Some(previous.uuid().to_string())
+        );
+        assert_eq!(snapshot.requested_subscription, Some(1));
+        assert_eq!(snapshot.adopted_subscription, None);
+        let json = serde_json::to_value(snapshot).unwrap();
+        assert_eq!(
+            json["current_session"],
+            "ffffffff-ffff-ffff-ffff-ffffffffffff"
+        );
+        assert_eq!(
+            json["applied_projection_session"],
+            previous.uuid().to_string()
+        );
+        assert!(json["current_session"].is_string());
+        assert!(json["adopted_subscription"].is_null());
+    }
+
+    // 尚未投影时保留缺失身份，失败或退出阶段按真实终态呈现。
+    #[test]
+    fn flow_snapshot_distinguishes_absent_projection_and_terminal_states() {
+        use crate::developer_tools::RecoveryStage;
+
+        let (session, mut runtime, _server) = demand_state(128);
+        let initial = runtime.flow_snapshot(&session, None).unwrap();
+        assert!(initial.applied_projection_session.is_none());
+        assert_eq!(initial.recovery_stage, RecoveryStage::Online);
+        assert_eq!(
+            runtime.recovery_stage(ConnectionStatus::Failed(
+                replica::ClientFault::CacheProtocol
+            )),
+            RecoveryStage::Ended
+        );
+        runtime.fail("显示域终止".to_owned());
+        let ended = runtime.flow_snapshot(&session, None).unwrap();
+        assert_eq!(ended.recovery_stage, RecoveryStage::Ended);
+        let json = serde_json::to_value(ended).unwrap();
+        assert_eq!(json["recovery_stage"], "Ended");
+        assert!(json["applied_projection_session"].is_null());
     }
 
     // Receive 的真实协议故障保持 Failed，应用报出具体同步故障且不尝试换会话。

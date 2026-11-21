@@ -18,7 +18,9 @@ mod tests;
 mod ui;
 
 pub(crate) use clock::{DiagnosticsSet, FrameStamp};
-pub(crate) use model::{CpuFrame, CpuMetric, FRAME_HISTORY, FlowSnapshot, WorkTotals};
+pub(crate) use model::{
+    CpuFrame, CpuMetric, FRAME_HISTORY, FlowSnapshot, RecoveryStage, WorkTotals,
+};
 #[cfg(test)]
 pub(crate) use model::{FrameId, Telemetry, WorkWindow};
 pub(crate) use plugin::{install_core, install_graphics};
