@@ -18,6 +18,7 @@ members = [
     "tests/runtime-tests",
     "tools/content-build",
     "tools/manifest-check",
+    "tools/xtask",
 ]
 
 [workspace.package]

@@ -1,0 +1,280 @@
+use std::{
+    ffi::{OsStr, OsString},
+    path::{Component, Path, PathBuf},
+    process::Command,
+};
+
+use crate::error::TaskError;
+
+const USAGE: &str = "cargo xtask verify-package -p <package> --path <workspace-relative-path>...\ncargo xtask ast-grep";
+
+#[derive(Debug, Eq, PartialEq)]
+struct CommandSpec {
+    program: OsString,
+    args: Vec<OsString>,
+}
+
+enum Task {
+    Help,
+    VerifyPackage {
+        package: OsString,
+        paths: Vec<OsString>,
+    },
+    AstGrep,
+}
+
+pub(super) fn run(args: &[OsString]) -> Result<(), TaskError> {
+    match parse(args)? {
+        Task::Help => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Task::VerifyPackage { package, paths } => {
+            run_commands(&workspace_root(), package_commands(&package, &paths))
+        }
+        Task::AstGrep => run_commands(&workspace_root(), ast_grep_commands()),
+    }
+}
+
+fn parse(args: &[OsString]) -> Result<Task, TaskError> {
+    match args.first().and_then(|arg| arg.to_str()) {
+        Some("--help" | "-h") if args.len() == 1 => Ok(Task::Help),
+        Some("verify-package") if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") => {
+            Ok(Task::Help)
+        }
+        Some("verify-package") => parse_verify_package(&args[1..]),
+        Some("ast-grep") if args.len() == 1 => Ok(Task::AstGrep),
+        Some("ast-grep") if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") => {
+            Ok(Task::Help)
+        }
+        _ => Err(TaskError::InvalidInput(USAGE)),
+    }
+}
+
+fn parse_verify_package(args: &[OsString]) -> Result<Task, TaskError> {
+    let mut package = None;
+    let mut paths = Vec::new();
+    let mut index = 0;
+
+    while index < args.len() {
+        match args[index].to_str() {
+            Some("-p" | "--package") => {
+                if package.is_some() {
+                    return Err(TaskError::InvalidInput(USAGE));
+                }
+                let value = args
+                    .get(index + 1)
+                    .filter(|value| !value.is_empty())
+                    .ok_or(TaskError::InvalidInput(USAGE))?;
+                package = Some(value.clone());
+                index += 2;
+            }
+            Some("--path") => {
+                let value = args
+                    .get(index + 1)
+                    .filter(|value| is_workspace_relative(value))
+                    .ok_or(TaskError::InvalidInput(USAGE))?;
+                paths.push(value.clone());
+                index += 2;
+            }
+            _ => return Err(TaskError::InvalidInput(USAGE)),
+        }
+    }
+
+    let package = package.ok_or(TaskError::InvalidInput(USAGE))?;
+    if paths.is_empty() {
+        return Err(TaskError::InvalidInput(USAGE));
+    }
+    Ok(Task::VerifyPackage { package, paths })
+}
+
+fn is_workspace_relative(path: &OsStr) -> bool {
+    !path.is_empty()
+        && Path::new(path)
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+}
+
+fn package_commands(package: &OsStr, paths: &[OsString]) -> Vec<CommandSpec> {
+    let mut cargo_test = vec!["test".into(), "--locked".into(), "-p".into()];
+    cargo_test.push(package.to_owned());
+
+    let cargo_clippy = vec![
+        "clippy".into(),
+        "--locked".into(),
+        "-p".into(),
+        package.to_owned(),
+        "--all-targets".into(),
+        "--all-features".into(),
+        "--no-deps".into(),
+        "--".into(),
+        "-D".into(),
+        "warnings".into(),
+    ];
+    let mut git_diff = vec!["diff".into(), "--check".into(), "--".into()];
+    git_diff.extend(paths.iter().cloned());
+
+    vec![
+        CommandSpec {
+            program: "cargo".into(),
+            args: cargo_test,
+        },
+        CommandSpec {
+            program: "cargo".into(),
+            args: cargo_clippy,
+        },
+        CommandSpec {
+            program: "cargo".into(),
+            args: vec![
+                "fmt".into(),
+                "-p".into(),
+                package.to_owned(),
+                "--check".into(),
+            ],
+        },
+        CommandSpec {
+            program: "git".into(),
+            args: git_diff,
+        },
+    ]
+}
+
+fn ast_grep_commands() -> Vec<CommandSpec> {
+    vec![
+        CommandSpec {
+            program: "ast-grep".into(),
+            args: vec!["test".into(), "--config".into(), "sgconfig.yml".into()],
+        },
+        CommandSpec {
+            program: "ast-grep".into(),
+            args: vec![
+                "scan".into(),
+                "--config".into(),
+                "sgconfig.yml".into(),
+                ".".into(),
+            ],
+        },
+    ]
+}
+
+fn run_commands(workspace_root: &Path, commands: Vec<CommandSpec>) -> Result<(), TaskError> {
+    for command in commands {
+        println!("运行 {}", command.display());
+        let status = Command::new(&command.program)
+            .args(&command.args)
+            .current_dir(workspace_root)
+            .status()
+            .map_err(|source| TaskError::StartCommand {
+                program: command.program.clone(),
+                source,
+            })?;
+        if !status.success() {
+            return Err(TaskError::CommandFailed {
+                command: command.display(),
+                status,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+impl CommandSpec {
+    fn display(&self) -> String {
+        let args = self
+            .args
+            .iter()
+            .map(|arg| format!("\"{}\"", arg.to_string_lossy().escape_default()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "\"{}\" {args}",
+            self.program.to_string_lossy().escape_default()
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // package 验收只运行指定 package，并按规定顺序保留各工具参数。
+    #[test]
+    fn package_commands_keep_the_required_scope_and_order() {
+        let paths = [OsString::from("tools/xtask/src/main.rs")];
+        let commands = package_commands(OsStr::new("xtask"), &paths);
+
+        assert_eq!(commands.len(), 4);
+        assert_eq!(commands[0].program, "cargo");
+        assert_eq!(commands[0].args, ["test", "--locked", "-p", "xtask"]);
+        assert_eq!(
+            commands[1].args,
+            [
+                "clippy",
+                "--locked",
+                "-p",
+                "xtask",
+                "--all-targets",
+                "--all-features",
+                "--no-deps",
+                "--",
+                "-D",
+                "warnings"
+            ]
+        );
+        assert_eq!(commands[2].args, ["fmt", "-p", "xtask", "--check"]);
+        assert_eq!(
+            commands[3].args,
+            ["diff", "--check", "--", "tools/xtask/src/main.rs"]
+        );
+    }
+
+    // ast-grep 规则测试先于仓库扫描，两个步骤固定使用根配置。
+    #[test]
+    fn ast_grep_commands_test_rules_before_scanning() {
+        let commands = ast_grep_commands();
+
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0].args, ["test", "--config", "sgconfig.yml"]);
+        assert_eq!(commands[1].args, ["scan", "--config", "sgconfig.yml", "."]);
+    }
+
+    // 子命令非零退出时任务入口必须保留失败状态。
+    #[test]
+    fn run_commands_reports_non_success_status() {
+        let command = CommandSpec {
+            program: "cargo".into(),
+            args: vec!["--xtask-test-invalid-option".into()],
+        };
+        let error = run_commands(&workspace_root(), vec![command]).unwrap_err();
+
+        assert!(matches!(error, TaskError::CommandFailed { .. }));
+    }
+
+    // package 验收要求实际路径参数，拒绝缺失参数和越出 workspace 的路径。
+    #[test]
+    fn verify_package_requires_package_and_workspace_paths() {
+        let missing_paths = [OsString::from("-p"), OsString::from("xtask")];
+        assert!(
+            parse(
+                &[OsString::from("verify-package")]
+                    .into_iter()
+                    .chain(missing_paths)
+                    .collect::<Vec<_>>()
+            )
+            .is_err()
+        );
+
+        let parent_path = [
+            OsString::from("verify-package"),
+            OsString::from("-p"),
+            OsString::from("xtask"),
+            OsString::from("--path"),
+            OsString::from("../Cargo.toml"),
+        ];
+        assert!(parse(&parent_path).is_err());
+    }
+}
