@@ -1871,6 +1871,38 @@ fn runtime_reentry_rejects_old_subscription_and_batch_messages() {
     assert!(matches!(receipt.end(), Some(ConnectionEnd::HostEnded)));
 }
 
+// 宿主完成退出后永久拒绝接纳，返还原 Local 端点且由调用方决定关闭时刻。
+#[test]
+fn a_stopped_runtime_returns_the_live_offered_endpoint() {
+    let handle = spawn_server(config(), source(false), pool()).unwrap();
+    let acceptor = handle.acceptor();
+    let (mut first, server) = connection(8);
+    let receipt = acceptor.accept(server).unwrap();
+    assert!(matches!(
+        handle.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
+    assert!(matches!(receipt.end(), Some(ConnectionEnd::HostEnded)));
+    assert!(matches!(
+        first.try_receive_control(receive_limits()),
+        Err(ReceiveError::Disconnected)
+    ));
+    let (mut client, server) = connection(8);
+    let Err(AcceptRejected::Closed(mut returned)) = acceptor.accept(server) else {
+        panic!("退出后的宿主必须返还原端点");
+    };
+    let sub = subscription(receipt.session(), 1);
+    client.try_send(ClientControl::Cancel(sub)).unwrap();
+    assert!(
+        matches!(returned.try_receive(receive_limits()), Ok(ClientControl::Cancel(id)) if id == sub)
+    );
+    drop(returned);
+    assert!(matches!(
+        client.try_send(ClientControl::Cancel(sub)),
+        Err(SendRejected::Disconnected(_))
+    ));
+}
+
 // 启动校验在创建宿主前拒绝零 tick 间隔。
 #[test]
 fn startup_rejects_a_zero_tick_interval() {
