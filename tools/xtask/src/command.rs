@@ -99,6 +99,14 @@ fn package_commands(package: &OsStr, paths: &[OsString]) -> Vec<CommandSpec> {
     let mut cargo_test = vec!["test".into(), "--locked".into(), "-p".into()];
     cargo_test.push(package.to_owned());
 
+    let cargo_check = vec![
+        "check".into(),
+        "--locked".into(),
+        "-p".into(),
+        package.to_owned(),
+        "--no-default-features".into(),
+        "--all-targets".into(),
+    ];
     let cargo_clippy = vec![
         "clippy".into(),
         "--locked".into(),
@@ -118,6 +126,10 @@ fn package_commands(package: &OsStr, paths: &[OsString]) -> Vec<CommandSpec> {
         CommandSpec {
             program: "cargo".into(),
             args: cargo_test,
+        },
+        CommandSpec {
+            program: "cargo".into(),
+            args: cargo_check,
         },
         CommandSpec {
             program: "cargo".into(),
@@ -207,11 +219,22 @@ mod tests {
         let paths = [OsString::from("tools/xtask/src/main.rs")];
         let commands = package_commands(OsStr::new("xtask"), &paths);
 
-        assert_eq!(commands.len(), 4);
+        assert_eq!(commands.len(), 5);
         assert_eq!(commands[0].program, "cargo");
         assert_eq!(commands[0].args, ["test", "--locked", "-p", "xtask"]);
         assert_eq!(
             commands[1].args,
+            [
+                "check",
+                "--locked",
+                "-p",
+                "xtask",
+                "--no-default-features",
+                "--all-targets"
+            ]
+        );
+        assert_eq!(
+            commands[2].args,
             [
                 "clippy",
                 "--locked",
@@ -225,9 +248,9 @@ mod tests {
                 "warnings"
             ]
         );
-        assert_eq!(commands[2].args, ["fmt", "-p", "xtask", "--check"]);
+        assert_eq!(commands[3].args, ["fmt", "-p", "xtask", "--check"]);
         assert_eq!(
-            commands[3].args,
+            commands[4].args,
             ["diff", "--check", "--", "tools/xtask/src/main.rs"]
         );
     }
