@@ -21,7 +21,7 @@ use replica::{
     ClientLimits, ClientSession, ClientSet, ConnectionStatus, GroupId, ReplicaLimits, SyncState,
     install_client,
 };
-use space::{CHUNK_LEVEL, ChunkKey, RegionId, SpaceId, VoxelBox};
+use space::{CHUNK_EDGE_U8, ChunkKey, ChunkRange, SpaceId};
 use voxel::Lookup;
 use world::ResidencyLimits;
 use world_state::{RunEpoch, WorldId, WorldRun};
@@ -48,21 +48,16 @@ fn display(mut display: ResMut<'_, NaturalDisplay>) {
 fn roots(x: i64) -> [ChunkKey; 2] {
     [-1, 0].map(|y| ChunkKey::new(SpaceId(1), [x, y, 0]).unwrap())
 }
-fn request(x: i64) -> VoxelBox {
-    let [lower, upper] = roots(x);
-    VoxelBox::new(
-        lower.checked_offset([-1; 3]).unwrap().origin(),
-        RegionId::from(upper.checked_offset([1; 3]).unwrap()).max_inclusive(),
-    )
-    .unwrap()
+fn input_halo() -> u32 {
+    u32::from(mesh::NATURAL_HALO).div_ceil(u32::from(CHUNK_EDGE_U8))
 }
 fn server_config(run: WorldRun) -> ServerConfig {
     ServerConfig {
         run,
         residency: ResidencyLimits {
-            max_interest_work: count(64),
+            max_interest_work: count(256),
             max_in_flight: count(4),
-            max_resident_chunks: count(64),
+            max_resident_chunks: count(256),
             max_resident_bytes: count(4_000_000),
         },
         generation_capacity: count(4),
@@ -75,15 +70,22 @@ fn server_config(run: WorldRun) -> ServerConfig {
             evictions: count(32),
         },
         sessions: SessionLimits {
+            interest: host::HostInterestLimits {
+                max_display_radius: 1,
+                max_retention_extra: 0,
+                max_input_halo: input_halo(),
+            },
             connections: count(1),
             subscriptions_per_connection: count(1),
-            held_chunks_per_subscription: count(64),
+            held_chunks_per_subscription: count(256),
             receive: net::ReceiveLimits {
                 owned_bytes: count(4_000_000),
                 construction_extra_bytes: 0,
             },
-            audit: host::HostAuditLimits::for_capacity(count(64), Duration::from_secs(15)).unwrap(),
-            cache: host::HostCacheLimits::for_capacity(count(64), Duration::from_secs(15)).unwrap(),
+            audit: host::HostAuditLimits::for_capacity(count(256), Duration::from_secs(15))
+                .unwrap(),
+            cache: host::HostCacheLimits::for_capacity(count(256), Duration::from_secs(15))
+                .unwrap(),
             pending_payload_bytes: count(4_000_000),
             batch_max_age: Duration::from_secs(15),
         },
@@ -92,11 +94,11 @@ fn server_config(run: WorldRun) -> ServerConfig {
 fn client_limits() -> ClientLimits {
     let replica = ReplicaLimits {
         pending_batches: count(4),
-        chunks_per_batch: count(64),
-        staged_chunks: count(64),
+        chunks_per_batch: count(256),
+        staged_chunks: count(256),
         staged_bytes: count(4_000_000),
         rebuild_bytes: count(4_000_000),
-        confirmed_chunks: count(64),
+        confirmed_chunks: count(256),
         confirmed_bytes: count(4_000_000),
         max_wait: Duration::from_secs(15),
     };
@@ -190,16 +192,13 @@ fn moving_confirmed_neighborhoods_supply_real_meshes_on_shared_compute_pool() {
     let (mut app, host, generator) = setup(run);
     let mut held = None;
     for (cycle, x) in [0, 2].into_iter().enumerate() {
-        let bounds = request(x);
-        let keys: Vec<_> = bounds
-            .cover_at_level(CHUNK_LEVEL)
-            .unwrap()
-            .map(|region| ChunkKey::try_from(region).unwrap())
-            .collect();
+        let center = roots(x)[1];
+        let load = ChunkRange::around(center, u64::from(1 + input_halo()));
+        let keys: Vec<_> = load.keys().collect();
         let subscription = app
             .world_mut()
             .resource_mut::<ClientSession>()
-            .request(GROUP, bounds, bounds, 0)
+            .request(GROUP, center, 1, input_halo(), 0, 0)
             .unwrap();
         assert_eq!(subscription.serial(), NonZeroU64::MIN);
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -221,7 +220,12 @@ fn moving_confirmed_neighborhoods_supply_real_meshes_on_shared_compute_pool() {
             thread::sleep(Duration::from_millis(1));
         }
         let view = Arc::clone(confirmed(&app));
-        assert_eq!(view.len(), 36);
+        assert_eq!(view.len(), keys.len());
+        let session = app.world().resource::<ClientSession>();
+        let approval = session.interest_approval(GROUP).unwrap();
+        assert_eq!(approval.center(), center);
+        assert_eq!(approval.required_input_halo(), input_halo());
+        assert_eq!(approval.display_radius(), 1);
         let targets = roots(x);
         app.world_mut()
             .resource_mut::<NaturalDisplay>()

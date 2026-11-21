@@ -4171,6 +4171,7 @@ dependencies = [
  "bevy_ecs",
  "content",
  "host",
+ "mesh",
  "net",
  "rayon",
  "render",

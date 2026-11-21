@@ -29,7 +29,7 @@ use replica::{
     AdoptOutcome, CachedChunks, ClientCacheLimits, ClientLimits, ClientSession, ClientSet,
     ConfirmedView, ConnectionStatus, GroupId, ReplicaLimits, SyncState, install_client,
 };
-use space::{ChunkKey, RegionId, SpaceId, VoxelBox, WorldPos};
+use space::{ChunkKey, ChunkRange, RegionId, SpaceId, WorldPos};
 use voxel::{ChunkIndex, Lookup, VoxelSample};
 use world::ResidencyLimits;
 use world_state::{ChunkSnapshot, ChunkUpdate, GenerationId, RunEpoch, WorldId, WorldRun};
@@ -342,8 +342,26 @@ fn subscription(session: SessionId, serial: u64) -> SubscriptionId {
 fn key(x: i64) -> ChunkKey {
     ChunkKey::new(SpaceId(1), [x, 32, 0]).unwrap()
 }
-fn bounds(min: i64, max: i64) -> VoxelBox {
-    VoxelBox::new(key(min).origin(), RegionId::from(key(max)).max_inclusive()).unwrap()
+fn interest_keys(center: ChunkKey, radius: u32) -> Vec<ChunkKey> {
+    ChunkRange::around(center, u64::from(radius))
+        .keys()
+        .collect()
+}
+fn interest_request(center: ChunkKey, radius: u32, priority: u8) -> net::InterestRequest {
+    let limits = client_limits().replica;
+    net::InterestRequest::new(
+        net::InterestVersion::new(NonZeroU64::MIN),
+        center,
+        radius,
+        0,
+        0,
+        priority,
+        net::InterestCapacity::new(
+            u64::try_from(limits.confirmed_chunks.get()).unwrap(),
+            u64::try_from(limits.chunks_per_batch.get()).unwrap(),
+            u64::try_from(limits.staged_chunks.get()).unwrap(),
+        ),
+    )
 }
 fn pool() -> Arc<ThreadPool> {
     Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap())
@@ -352,9 +370,9 @@ fn config() -> ServerConfig {
     ServerConfig {
         run: run(),
         residency: ResidencyLimits {
-            max_interest_work: count(32),
+            max_interest_work: count(128),
             max_in_flight: count(2),
-            max_resident_chunks: count(16),
+            max_resident_chunks: count(64),
             max_resident_bytes: count(1_000_000),
         },
         generation_capacity: count(2),
@@ -367,6 +385,11 @@ fn config() -> ServerConfig {
             evictions: count(8),
         },
         sessions: SessionLimits {
+            interest: host::HostInterestLimits {
+                max_display_radius: 1,
+                max_retention_extra: 1,
+                max_input_halo: 1,
+            },
             connections: count(2),
             subscriptions_per_connection: count(4),
             held_chunks_per_subscription: count(32),
@@ -440,11 +463,11 @@ fn client(transport: LocalClient, content: Arc<CompiledContent>, sub: Subscripti
     app.add_systems(Update, adopt_ready.in_set(ClientSet::Adopt));
     app
 }
-fn subscribe(app: &mut App, sub: SubscriptionId, min: i64, max: i64) {
+fn subscribe(app: &mut App, sub: SubscriptionId, center: i64, radius: u32) {
     let requested = app
         .world_mut()
         .resource_mut::<ClientSession>()
-        .request(VIEW_GROUP, bounds(min, max), bounds(min, max), 0)
+        .request(VIEW_GROUP, key(center), radius, 0, 0, 0)
         .unwrap();
     assert_eq!(requested, sub);
 }
@@ -489,13 +512,12 @@ fn await_view(app: &mut App, group: GroupId, sub: SubscriptionId, keys: &[ChunkK
     }
 }
 
-fn cache_keys() -> [ChunkKey; 3] {
-    [0, 1, 2].map(|x| ChunkKey::new(SpaceId(1), [x, 0, 0]).unwrap())
+fn cache_center() -> ChunkKey {
+    ChunkKey::new(SpaceId(1), [0; 3]).unwrap()
 }
 
-fn cache_bounds() -> VoxelBox {
-    let keys = cache_keys();
-    VoxelBox::new(keys[0].origin(), RegionId::from(keys[2]).max_inclusive()).unwrap()
+fn cache_keys() -> Vec<ChunkKey> {
+    interest_keys(cache_center(), 1)
 }
 
 fn cache_limits() -> ClientCacheLimits {
@@ -508,6 +530,8 @@ fn cache_limits() -> ClientCacheLimits {
 fn cache_config(world_run: WorldRun) -> ServerConfig {
     let mut config = config();
     config.run = world_run;
+    config.residency.max_resident_bytes = count(4_000_000);
+    config.sessions.pending_payload_bytes = count(4_000_000);
     config.sessions.cache.entries_per_tick_per_connection = count(1);
     config.sessions.cache.page_entries = NonZeroU32::MIN;
     config
@@ -583,7 +607,7 @@ fn cache_pair() -> CachePair {
     let sub = previous
         .world_mut()
         .resource_mut::<ClientSession>()
-        .request(VIEW_GROUP, cache_bounds(), cache_bounds(), 0)
+        .request(VIEW_GROUP, cache_center(), 1, 0, 0, 0)
         .unwrap();
     await_view(&mut previous, VIEW_GROUP, sub, &cache_keys());
     CachePair {
@@ -714,7 +738,7 @@ fn restarted_server_rebinds_cached_payloads_before_atomic_adoption() {
     assert_eq!(
         app.world_mut()
             .resource_mut::<ClientSession>()
-            .request(VIEW_GROUP, cache_bounds(), cache_bounds(), 0)
+            .request(VIEW_GROUP, cache_center(), 1, 0, 0, 0)
             .unwrap(),
         sub
     );
@@ -758,7 +782,7 @@ fn restarted_server_rebinds_cached_payloads_before_atomic_adoption() {
         evidence.installed.lock().unwrap().as_slice(),
         batches.as_slice()
     );
-    assert_eq!(evidence.pages.load(Ordering::Acquire), 3);
+    assert_eq!(evidence.pages.load(Ordering::Acquire), cache_keys().len());
     let targets = evidence.targets.lock().unwrap();
     assert_eq!(targets.len(), cache_keys().len());
     for (target_batch, target) in targets.iter() {
@@ -797,7 +821,7 @@ fn a_new_session_repairs_only_the_corrupted_cache_entry_in_the_frozen_batch() {
         ..
     } = cache_pair();
     let old = Arc::clone(confirmed(&previous));
-    let damaged = cache_keys()[0];
+    let damaged = cache_center();
     let voxel::Lookup::Known(original) = old.snapshot(damaged) else {
         panic!("原缓存")
     };
@@ -820,7 +844,7 @@ fn a_new_session_repairs_only_the_corrupted_cache_entry_in_the_frozen_batch() {
         client.import_cache(cache).unwrap();
         assert_eq!(
             client
-                .request(VIEW_GROUP, cache_bounds(), cache_bounds(), 0)
+                .request(VIEW_GROUP, cache_center(), 1, 0, 0, 0)
                 .unwrap(),
             sub
         );
@@ -861,7 +885,7 @@ fn a_new_session_repairs_only_the_corrupted_cache_entry_in_the_frozen_batch() {
     assert_eq!(evidence.repairs.lock().unwrap().as_slice(), [repaired]);
     assert_eq!(evidence.transfers.lock().unwrap().as_slice(), [repaired]);
     assert_eq!(evidence.installed.lock().unwrap().as_slice(), [batch]);
-    assert_eq!(evidence.pages.load(Ordering::Acquire), 3);
+    assert_eq!(evidence.pages.load(Ordering::Acquire), cache_keys().len());
     let targets = evidence.targets.lock().unwrap();
     assert_eq!(targets.len(), cache_keys().len());
     for (target_batch, target) in targets.iter() {
@@ -913,8 +937,9 @@ fn periodic_audit_repairs_a_silent_held_ledger_drift_between_real_apps() {
         )],
     )
     .unwrap();
-    subscribe(&mut app, sub, 0, 2);
-    await_view(&mut app, VIEW_GROUP, sub, &[key(0), key(1), key(2)]);
+    let keys = interest_keys(key(0), 1);
+    subscribe(&mut app, sub, 0, 1);
+    await_view(&mut app, VIEW_GROUP, sub, &keys);
     let before = confirmed(&app).holding_boundary().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -930,14 +955,14 @@ fn periodic_audit_repairs_a_silent_held_ledger_drift_between_real_apps() {
         assert!(Instant::now() < deadline, "审计未在预算内释放丢弃门控");
         thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(confirmed(&app).held_len(), 2);
+    assert_eq!(confirmed(&app).held_len(), keys.len() - 1);
     assert_eq!(confirmed(&app).holding_boundary(), Some(before));
     loop {
         app.update();
         let session = app.world().resource::<ClientSession>();
         assert_eq!(session.status(), ConnectionStatus::Online);
         if evidence.full_after_close.load(Ordering::Acquire)
-            && confirmed(&app).held_len() == 3
+            && confirmed(&app).held_len() == keys.len()
             && confirmed(&app)
                 .holding_boundary()
                 .is_some_and(|boundary| boundary.batch().serial() > before.batch().serial())
@@ -978,17 +1003,17 @@ fn moving_interest_reuses_subscription_and_preserves_old_view() {
     )
     .unwrap();
     subscribe(&mut app, sub, 0, 1);
-    await_view(&mut app, VIEW_GROUP, sub, &[key(0), key(1)]);
+    await_view(&mut app, VIEW_GROUP, sub, &interest_keys(key(0), 1));
     let old = Arc::clone(confirmed(&app));
-    subscribe(&mut app, sub, 4, 5);
-    await_view(&mut app, VIEW_GROUP, sub, &[key(4), key(5)]);
+    subscribe(&mut app, sub, 4, 1);
+    await_view(&mut app, VIEW_GROUP, sub, &interest_keys(key(4), 1));
     assert!(matches!(
         confirmed(&app).snapshot(key(0)),
         voxel::Lookup::NotResident
     ));
     assert!(matches!(old.snapshot(key(0)), voxel::Lookup::Known(_)));
     subscribe(&mut app, sub, 0, 1);
-    await_view(&mut app, VIEW_GROUP, sub, &[key(0), key(1)]);
+    await_view(&mut app, VIEW_GROUP, sub, &interest_keys(key(0), 1));
     assert_eq!(generator.calls.lock().unwrap().get(&key(0)), Some(&2));
     let report = handle.shutdown().wait().unwrap();
     assert!(matches!(report.reason, ServerExitReason::Stopped));
@@ -1010,7 +1035,7 @@ fn 控制通知受阻后仍供给所有组的最新需求而非重放全部移�
     let first = app
         .world_mut()
         .resource_mut::<ClientSession>()
-        .request(moving_group, bounds(0, 0), bounds(0, 0), 0)
+        .request(moving_group, key(0), 0, 0, 0, 0)
         .unwrap();
     assert_eq!(first, subscription(session(2), 1));
     app.update();
@@ -1019,14 +1044,14 @@ fn 控制通知受阻后仍供给所有组的最新需求而非重放全部移�
         latest = app
             .world_mut()
             .resource_mut::<ClientSession>()
-            .request(moving_group, bounds(x, x), bounds(x, x), 0)
+            .request(moving_group, key(x), 0, 0, 0, 0)
             .unwrap();
     }
     let other_group = GroupId(1);
     let other = app
         .world_mut()
         .resource_mut::<ClientSession>()
-        .request(other_group, bounds(-1, -1), bounds(-1, -1), 0)
+        .request(other_group, key(-1), 0, 0, 0, 0)
         .unwrap();
     app.update();
     assert_eq!(app.world().resource::<ClientSession>().group_count(), 2);
@@ -1069,14 +1094,12 @@ fn 慢连接有界退出而其他连接继续取得最新需求() {
     let slow_sub = subscription(session(2), 1);
     slow.try_send(ClientControl::Subscribe {
         subscription: slow_sub,
-        load: bounds(0, 3),
-        retention: bounds(0, 3),
-        priority: 1,
+        request: interest_request(key(0), 1, 1),
     })
     .unwrap();
     let sub = subscription(session(3), 1);
     let mut app = client(fast, Arc::clone(generator.content()), sub);
-    subscribe(&mut app, sub, 4, 5);
+    subscribe(&mut app, sub, 4, 1);
     let mut cfg = config();
     cfg.sessions.batch_max_age = Duration::from_secs(1);
     let handle = spawn_server(
@@ -1089,7 +1112,7 @@ fn 慢连接有界退出而其他连接继续取得最新需求() {
         ],
     )
     .unwrap();
-    await_view(&mut app, VIEW_GROUP, sub, &[key(4), key(5)]);
+    await_view(&mut app, VIEW_GROUP, sub, &interest_keys(key(4), 1));
     let before = handle.completed_ticks();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -1102,8 +1125,8 @@ fn 慢连接有界退出而其他连接继续取得最新需求() {
         thread::sleep(Duration::from_millis(1));
     }
     assert!(handle.completed_ticks() > before);
-    subscribe(&mut app, sub, 8, 9);
-    await_view(&mut app, VIEW_GROUP, sub, &[key(8), key(9)]);
+    subscribe(&mut app, sub, 8, 1);
+    await_view(&mut app, VIEW_GROUP, sub, &interest_keys(key(8), 1));
     let report = handle.shutdown().wait().unwrap();
     assert!(matches!(report.reason, ServerExitReason::Stopped));
     assert!(matches!(
@@ -1129,8 +1152,6 @@ fn 连接交付容量失败不使其他连接或世界运行失败() {
     )
     .unwrap();
     let surface = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
-    let surface_bounds =
-        VoxelBox::new(surface.origin(), RegionId::from(surface).max_inclusive()).unwrap();
     let mut scratch = Scratch::default();
     let mut initial_delivery_bytes = |key: ChunkKey| {
         let snapshot = world_state::ChunkSnapshot::baseline(
@@ -1153,14 +1174,12 @@ fn 连接交付容量失败不使其他连接或世界运行失败() {
     large
         .try_send(ClientControl::Subscribe {
             subscription: subscription(session(2), 1),
-            load: surface_bounds,
-            retention: surface_bounds,
-            priority: 1,
+            request: interest_request(surface, 0, 1),
         })
         .unwrap();
     let sub = subscription(session(3), 1);
     let mut app = client(fast, Arc::clone(generator.content()), sub);
-    subscribe(&mut app, sub, 4, 4);
+    subscribe(&mut app, sub, 4, 0);
     let mut cfg = config();
     cfg.sessions.pending_payload_bytes = count(budget);
     let handle = spawn_server(
@@ -1201,9 +1220,7 @@ fn 生成致命故障结束运行并在返回前释放生成器() {
     client
         .try_send(ClientControl::Subscribe {
             subscription: subscription(session(2), 1),
-            load: bounds(0, 1),
-            retention: bounds(0, 1),
-            priority: 0,
+            request: interest_request(key(0), 1, 0),
         })
         .unwrap();
     let handle = spawn_server(
@@ -1240,9 +1257,7 @@ fn 工作线程直接丢弃句柄不会等待正在执行的生成任务() {
     client
         .try_send(ClientControl::Subscribe {
             subscription: subscription(session(2), 1),
-            load: bounds(0, 0),
-            retention: bounds(0, 0),
-            priority: 0,
+            request: interest_request(key(0), 0, 0),
         })
         .unwrap();
     let handle = spawn_server(
@@ -1279,9 +1294,7 @@ fn 模拟线程故障后仍等待在途生成退出再释放世界() {
     client
         .try_send(ClientControl::Subscribe {
             subscription: subscription(session(2), 1),
-            load: bounds(0, 0),
-            retention: bounds(0, 0),
-            priority: 0,
+            request: interest_request(key(0), 0, 0),
         })
         .unwrap();
     let transport = PanickingTransport {
@@ -1334,11 +1347,10 @@ fn 负坐标与远坐标的确认载荷与服务端真实生成逐点一致() {
     let sub = subscription(session(2), 1);
     for coords in [[-1, -1, 0], [1_i64 << 50, -1, 0]] {
         let key = ChunkKey::new(SpaceId(1), coords).unwrap();
-        let bounds = VoxelBox::new(key.origin(), RegionId::from(key).max_inclusive()).unwrap();
         let requested = app
             .world_mut()
             .resource_mut::<ClientSession>()
-            .request(VIEW_GROUP, bounds, bounds, 0)
+            .request(VIEW_GROUP, key, 0, 0, 0, 0)
             .unwrap();
         assert_eq!(requested, sub);
         await_view(&mut app, VIEW_GROUP, sub, &[key]);
@@ -1448,9 +1460,7 @@ fn 共享池内关闭句柄不会等待本池而能移交池外等待() {
     client
         .try_send(ClientControl::Subscribe {
             subscription: subscription(session(2), 1),
-            load: bounds(0, 1),
-            retention: bounds(0, 1),
-            priority: 0,
+            request: interest_request(key(0), 1, 0),
         })
         .unwrap();
     let (sender, receiver) = mpsc::channel();
