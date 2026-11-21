@@ -26,7 +26,7 @@ Verdantor 是一款通过 Rust 实现的体素沙盒游戏，围绕探索、改�
 
 ### 清单与共享定义
 
-Cargo 清单按 package、lib 或 bin、features、dependencies、target 依赖、dev-dependencies、test、bench、lints 排列，缺省的节不补空节。依赖不分内外，按名字字母序排列，根共享依赖同样处理。版本约束写完整三段，不因此改为精确版本锁定。有独立 bench 的库显式设置 lib 的 `bench = false`。
+Cargo 清单节顺序采用固定版本 cargo-sort 的默认输出，缺省的节不补空节。依赖项及 `workspace.members`、`workspace.exclude` 按名称字母序排列。版本约束写完整三段，不因此改为精确版本锁定。有独立 bench 的库显式设置 lib 的 `bench = false`。
 
 Chunk 尺寸等空间派生常量由 space 提供实际需要的类型版本。格式版本从对应格式的权威常量取得，不在测试中独立手写。着色器与 Rust 的结构布局、绑定号和顶点位置通过自动检查保持一致。
 
