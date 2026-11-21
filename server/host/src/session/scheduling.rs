@@ -422,15 +422,15 @@ mod tests {
             if state.block_control || state.control_bytes + bytes > state.control_limit {
                 return Err(SendRejected::Full(message));
             }
-            let batch = match &message {
-                ServerControl::Manifest(manifest) => Some(manifest.id()),
-                ServerControl::CachedTarget { batch, .. } => Some(*batch),
-                _ => None,
+            let (batch, key) = match &message {
+                ServerControl::Manifest(manifest) => (Some(manifest.id()), None),
+                ServerControl::CachedTarget { batch, target } => (Some(*batch), Some(target.key())),
+                _ => (None, None),
             };
             state.log.push(Accepted {
                 channel: Channel::Control,
                 batch,
-                key: None,
+                key,
             });
             state.control_bytes += bytes;
             state.controls.push_back(message);
@@ -1097,5 +1097,246 @@ mod tests {
         assert_eq!(queue.log.len(), before + 1);
         assert_eq!(queue.chunks.front().unwrap().batch, old);
         assert_eq!(session.scheduler.after, Some(OwnerSlot::Subscription(1)));
+    }
+
+    fn line_key(x: i64) -> ChunkKey {
+        ChunkKey::new(SpaceId(1), [x, 32, 0]).unwrap()
+    }
+
+    fn quoted_three_members(cached_x: i64) -> Fixture {
+        let (mut world, mut previous, _client, mut limits) = publication_fixture();
+        let load = VoxelBox::new(
+            line_key(0).origin(),
+            RegionId::from(line_key(2)).max_inclusive(),
+        )
+        .unwrap();
+        previous.fixture_range(&mut world, previous.subscriptions[&1].id, load, load, 0);
+        for job in world.load_requests(2).unwrap() {
+            world
+                .complete(job.run(&mut worldgen::Scratch::default()))
+                .unwrap();
+        }
+        previous.disconnect(DisconnectReason::PeerClosed, &mut world);
+        limits.held_chunks_per_subscription = NonZeroUsize::new(128).unwrap();
+        let state = Arc::new(Mutex::new(QueueState::default()));
+        let mut session = Session::new(ServerConnection::new(
+            net::SessionId::new(uuid::Uuid::from_u128(45)),
+            QueuedTransport(Arc::clone(&state)),
+        ));
+        let id = SubscriptionId::new(session.id, NonZeroU64::MIN);
+        let now = Instant::now();
+        state
+            .lock()
+            .unwrap()
+            .requests
+            .push_back(ClientControl::CacheOffer {
+                world: world.run_id().world,
+                content: world.content_id(),
+                entries: 1,
+                page_entries: std::num::NonZeroU32::MIN,
+            });
+        session
+            .requests(&mut world, &mut 1, limits, 8, now)
+            .unwrap();
+        session.supply(&mut world, limits, 8, now).unwrap();
+        let (controls, chunks) = drain(&mut state.lock().unwrap());
+        assert!(chunks.is_empty());
+        assert!(matches!(
+            controls.as_slice(),
+            [ServerControl::CacheRead { offset: 0, .. }]
+        ));
+        let Lookup::Known(snapshot) = world.snapshot(line_key(cached_x)) else {
+            panic!("报价来源");
+        };
+        state
+            .lock()
+            .unwrap()
+            .requests
+            .push_back(ClientControl::CachePage {
+                offset: 0,
+                entries: vec![net::CacheEntry {
+                    key: snapshot.key(),
+                    content: snapshot.content_id(),
+                }]
+                .into_boxed_slice(),
+            });
+        session
+            .requests(&mut world, &mut 1, limits, 8, now)
+            .unwrap();
+        session.supply(&mut world, limits, 8, now).unwrap();
+        let (controls, chunks) = drain(&mut state.lock().unwrap());
+        assert!(chunks.is_empty());
+        assert_eq!(controls, [ServerControl::CacheReady { accepted: true }]);
+        state.lock().unwrap().log.clear();
+        state
+            .lock()
+            .unwrap()
+            .requests
+            .push_back(ClientControl::Subscribe {
+                subscription: id,
+                request: crate::tests::support::request(load, 0, 1),
+            });
+        session
+            .requests(&mut world, &mut 1, limits, 8, now)
+            .unwrap();
+        (world, session, limits, state, now)
+    }
+
+    // 真实 Cache/Full 共同按冻结中心距离接纳，近处队首背压不会被另一通道或更新中心越过。
+    #[test]
+    fn mixed_cache_and_full_transport_acceptance_keeps_frozen_distance_order_under_backpressure() {
+        for cached_x in [0, 1] {
+            let (mut world, mut session, limits, state, now) = quoted_three_members(cached_x);
+            session.supply(&mut world, limits, 2, now).unwrap();
+            let (controls, chunks) = drain(&mut state.lock().unwrap());
+            assert!(chunks.is_empty());
+            let [
+                ServerControl::InterestResult(response),
+                ServerControl::Manifest(manifest),
+            ] = controls.as_slice()
+            else {
+                panic!("批准结果与先决清单");
+            };
+            assert_eq!(response.approved(), Some(manifest.approval()));
+            assert_eq!(manifest.required(), [line_key(0), line_key(1), line_key(2)]);
+            let original = manifest.clone();
+            let reserved = session.pending_payload_bytes().unwrap();
+            let before = state.lock().unwrap().log.len();
+            {
+                let mut queue = state.lock().unwrap();
+                queue.block_chunk = cached_x == 0;
+                queue.block_control = cached_x == 1;
+            }
+            session.supply(&mut world, limits, 8, now).unwrap();
+            assert_eq!(state.lock().unwrap().log.len(), before);
+            let changed = net::InterestRequest::new(
+                net::InterestVersion::new(NonZeroU64::new(2).unwrap()),
+                line_key(2),
+                1,
+                0,
+                0,
+                0,
+                original.approval().capacity(),
+            );
+            state
+                .lock()
+                .unwrap()
+                .requests
+                .push_back(ClientControl::UpdateInterest {
+                    subscription: original.id().subscription(),
+                    request: changed,
+                });
+            session
+                .requests(&mut world, &mut 2, limits, 8, now)
+                .unwrap();
+            assert_eq!(session.pending_payload_bytes().unwrap(), reserved);
+            {
+                let mut queue = state.lock().unwrap();
+                queue.block_control = false;
+                queue.block_chunk = false;
+            }
+            session.supply(&mut world, limits, 8, now).unwrap();
+            let queue = state.lock().unwrap();
+            let accepted = queue
+                .log
+                .iter()
+                .filter(|item| item.batch == Some(original.id()))
+                .map(|item| (item.channel, item.key))
+                .collect::<Vec<_>>();
+            let channel = |x| {
+                if x == cached_x {
+                    Channel::Control
+                } else {
+                    Channel::Chunk
+                }
+            };
+            assert_eq!(
+                accepted,
+                [
+                    (Channel::Control, None),
+                    (channel(1), Some(line_key(1))),
+                    (channel(0), Some(line_key(0))),
+                    (channel(2), Some(line_key(2)))
+                ]
+            );
+            assert_eq!(original.approval().center(), line_key(1));
+            assert_eq!(
+                session.interests[&1].result.approved().unwrap().center(),
+                line_key(2)
+            );
+        }
+    }
+
+    // 下一批使用新批准中心，旧批按原上下文 Installed 后，规范清单和实际距离顺序分别正确。
+    #[test]
+    fn the_next_batch_uses_the_new_approved_center_without_changing_manifest_order() {
+        let (mut world, mut session, limits, state, now) = quoted_three_members(0);
+        session.supply(&mut world, limits, 8, now).unwrap();
+        let (controls, _) = drain(&mut state.lock().unwrap());
+        let ServerControl::Manifest(initial) = &controls[1] else {
+            panic!("旧批清单");
+        };
+        let demand = net::InterestRequest::new(
+            net::InterestVersion::new(NonZeroU64::new(2).unwrap()),
+            line_key(2),
+            1,
+            0,
+            0,
+            0,
+            initial.approval().capacity(),
+        );
+        {
+            let mut queue = state.lock().unwrap();
+            queue.log.clear();
+            queue.requests.push_back(ClientControl::UpdateInterest {
+                subscription: initial.id().subscription(),
+                request: demand,
+            });
+            queue.requests.push_back(ClientControl::Installed {
+                fact: NonZeroU64::MIN,
+                batch: initial.id(),
+                discarded: Box::new([]),
+            });
+        }
+        session
+            .requests(&mut world, &mut 2, limits, 8, now)
+            .unwrap();
+        let updates = [line_key(1), line_key(2)]
+            .into_iter()
+            .map(|key| {
+                let Lookup::Known(snapshot) = world.snapshot(key) else {
+                    panic!("下一批来源");
+                };
+                edited_update(&snapshot, 200)
+            })
+            .collect();
+        world.publish(updates).unwrap();
+        session.supply(&mut world, limits, 8, now).unwrap();
+        let queue = state.lock().unwrap();
+        let manifest = queue
+            .controls
+            .iter()
+            .find_map(|control| match control {
+                ServerControl::Manifest(manifest) => Some(manifest),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(manifest.approval().center(), line_key(2));
+        assert_eq!(manifest.required(), [line_key(1), line_key(2)]);
+        assert_eq!(manifest.unmaintained(), [line_key(0)]);
+        let sent = queue
+            .log
+            .iter()
+            .filter(|item| item.batch == Some(manifest.id()))
+            .map(|item| item.key)
+            .collect::<Vec<_>>();
+        assert_eq!(sent, [None, Some(line_key(2)), Some(line_key(1))]);
+        assert_eq!(
+            session
+                .holding_boundary(initial.id().subscription())
+                .unwrap()
+                .batch(),
+            initial.id()
+        );
     }
 }

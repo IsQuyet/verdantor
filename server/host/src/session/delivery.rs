@@ -31,7 +31,7 @@ pub(crate) enum InitialMessage {
     Payload(Box<ChunkResult>),
 }
 
-/// 同一规范序列只有一个队首，缓存控制与区域载荷沿同一顺序交付。
+/// 同一冻结距离序列只有一个队首，缓存控制与区域载荷沿同一顺序交付。
 pub(crate) struct DeliveryItem {
     pub(crate) message: InitialMessage,
     heap_bytes: usize,
@@ -57,6 +57,26 @@ impl DeliveryItem {
             heap_bytes: size_of::<ChunkResult>() + result.update.memory_usage().heap_bytes,
             message: InitialMessage::Payload(Box::new(result)),
         }
+    }
+
+    fn distance_order(&self, center: ChunkKey) -> Option<(u128, u32, [i64; 3])> {
+        let key = match &self.message {
+            InitialMessage::Manifest(_) => return None,
+            InitialMessage::Cached(target) => target.key(),
+            InitialMessage::Payload(result) => result.update.key(),
+        };
+        // 合法 Chunk 编号最多 59 位，三个轴的完整距离平方和由 u128 精确容纳。
+        let distance = key
+            .coords()
+            .into_iter()
+            .zip(center.coords())
+            .map(|(value, center)| {
+                (i128::from(value) - i128::from(center))
+                    .unsigned_abs()
+                    .pow(2)
+            })
+            .sum();
+        Some((distance, key.space().0, key.coords()))
     }
 
     const fn channel(&self) -> Channel {
@@ -92,8 +112,11 @@ pub(super) enum SendOutcome {
 impl Delivery {
     pub(crate) fn initial(
         batch: BatchId,
-        items: ExactVec<DeliveryItem>,
+        mut items: ExactVec<DeliveryItem>,
+        center: ChunkKey,
     ) -> Result<Self, DisconnectReason> {
+        // 只在冻结构造中原地排序；manifest 的 None 排在成员之前，之后的中心变化不触碰此队列。
+        items.sort_unstable_by_key(|item| item.distance_order(center));
         let heap_bytes = items.iter().try_fold(0_usize, |sum, item| {
             sum.checked_add(item.heap_bytes)
                 .ok_or(DisconnectReason::DeliveryInvariant("初发堆费用溢出"))
@@ -386,6 +409,10 @@ mod tests {
     }
 
     fn result(x: i64, mixed: bool) -> ChunkResult {
+        result_at(ChunkKey::new(SpaceId(1), [x, 0, 0]).unwrap(), mixed)
+    }
+
+    fn result_at(key: ChunkKey, mixed: bool) -> ChunkResult {
         let run = WorldRun {
             world: WorldId::new(uuid::Uuid::from_u128(1)),
             epoch: RunEpoch::FIRST,
@@ -404,7 +431,7 @@ mod tests {
             batch: batch(),
             update: ChunkUpdate::full(ChunkSnapshot::baseline(
                 run,
-                ChunkKey::new(SpaceId(1), [x, 0, 0]).unwrap(),
+                key,
                 GenerationId::from_hash(blake3::hash(b"delivery-accounting")),
                 ContentChunk::new(Arc::new(compile(&[]).unwrap()), data).unwrap(),
             )),
@@ -433,7 +460,7 @@ mod tests {
         items
             .push(DeliveryItem::payload(chunks[2].clone()))
             .unwrap();
-        Delivery::initial(batch(), items).unwrap()
+        Delivery::initial(batch(), items, ChunkKey::new(SpaceId(1), [0; 3]).unwrap()).unwrap()
     }
 
     fn update_heap(update: &ChunkUpdate) -> usize {
@@ -523,7 +550,8 @@ mod tests {
         items
             .push(DeliveryItem::cached(result.update.target().clone()))
             .unwrap();
-        let mut delivery = Delivery::initial(batch(), items).unwrap();
+        let mut delivery =
+            Delivery::initial(batch(), items, ChunkKey::new(SpaceId(1), [0; 3]).unwrap()).unwrap();
         let InitialMessage::Cached(target) = &delivery.initial[0].message else {
             panic!("缓存项");
         };
@@ -604,7 +632,12 @@ mod tests {
     // 空列表与纯退出所需的单个 manifest 槽均保持精确转换，末项接纳释放全部容量。
     #[test]
     fn zero_and_single_manifest_queues_keep_exact_capacities() {
-        let empty = Delivery::initial(batch(), ExactVec::new(0).unwrap()).unwrap();
+        let empty = Delivery::initial(
+            batch(),
+            ExactVec::new(0).unwrap(),
+            ChunkKey::new(SpaceId(1), [0; 3]).unwrap(),
+        )
+        .unwrap();
         assert_eq!(empty.initial.capacity(), 0);
         let at = CommitPoint::baseline(WorldRun {
             world: WorldId::new(uuid::Uuid::from_u128(1)),
@@ -621,7 +654,8 @@ mod tests {
         .unwrap();
         let mut items = ExactVec::new(1).unwrap();
         items.push(DeliveryItem::manifest(manifest)).unwrap();
-        let mut delivery = Delivery::initial(batch(), items).unwrap();
+        let mut delivery =
+            Delivery::initial(batch(), items, ChunkKey::new(SpaceId(1), [0; 3]).unwrap()).unwrap();
         assert_eq!(delivery.initial.capacity(), 1);
         assert_eq!(
             delivery.send_one(&mut Transport::default()).unwrap(),
@@ -631,6 +665,71 @@ mod tests {
             }
         );
         assert_eq!(delivery.initial.capacity(), 0);
+        assert_accounting(&delivery);
+    }
+
+    // 世界相反角的三轴距离平方和保持完整整数精度，Full 与缓存目标共用同一评分。
+    #[test]
+    fn distance_order_covers_opposite_extreme_world_corners_for_every_encoding() {
+        let low = ChunkKey::containing(space::WorldPos::new(SpaceId(1), [i64::MIN; 3]));
+        let high = ChunkKey::containing(space::WorldPos::new(SpaceId(1), [i64::MAX; 3]));
+        let span = u128::from(high.coords()[0].abs_diff(low.coords()[0]));
+        for (center, target) in [(low, high), (high, low)] {
+            let result = result_at(target, false);
+            let cached = DeliveryItem::cached(result.update.target().clone());
+            let full = DeliveryItem::payload(result);
+            let expected = Some((3 * span.pow(2), target.space().0, target.coords()));
+            assert_eq!(cached.distance_order(center), expected);
+            assert_eq!(full.distance_order(center), expected);
+        }
+    }
+
+    // 相同距离按区域键打破平局；manifest 在任何成员前，规范 required 顺序独立保持。
+    #[test]
+    fn equal_distances_use_region_identity_and_keep_the_manifest_prerequisite() {
+        let center = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        let targets = [[1, 0, 0], [-1, 0, 0], [0, 1, 0]]
+            .map(|coords| result_at(ChunkKey::new(SpaceId(1), coords).unwrap(), false));
+        let manifest = BatchManifest::new(
+            batch(),
+            BatchChange::Snapshot {
+                at: targets[0].update.changed_at(),
+            },
+            crate::tests::support::approval(batch().subscription()),
+            targets.iter().map(|result| result.update.key()).collect(),
+        )
+        .unwrap();
+        let canonical = manifest.required().to_vec();
+        let mut items = ExactVec::new(4).unwrap();
+        items
+            .push(DeliveryItem::payload(targets[0].clone()))
+            .unwrap();
+        items
+            .push(DeliveryItem::cached(targets[1].update.target().clone()))
+            .unwrap();
+        items.push(DeliveryItem::manifest(manifest)).unwrap();
+        items
+            .push(DeliveryItem::payload(targets[2].clone()))
+            .unwrap();
+        let mut delivery = Delivery::initial(batch(), items, center).unwrap();
+        assert_accounting(&delivery);
+        let mut transport = Transport::default();
+        for _ in 0..4 {
+            delivery.send_one(&mut transport).unwrap();
+        }
+        assert_eq!(
+            transport.order,
+            [
+                ('M', None),
+                ('C', Some(targets[1].update.key())),
+                ('P', Some(targets[2].update.key())),
+                ('P', Some(targets[0].update.key()))
+            ]
+        );
+        let ServerControl::Manifest(sent) = &transport.controls[0] else {
+            panic!("先决 manifest");
+        };
+        assert_eq!(sent.required(), canonical);
         assert_accounting(&delivery);
     }
 }

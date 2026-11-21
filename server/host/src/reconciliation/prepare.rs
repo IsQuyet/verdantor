@@ -662,7 +662,7 @@ fn materialize(
         reservation: quote,
         started,
     };
-    let delivery = Delivery::initial(shape.id, output.initial)?;
+    let delivery = Delivery::initial(shape.id, output.initial, shape.approval.center())?;
     verify_materialized(&pending, &delivery)?;
     Ok((pending, delivery))
 }
@@ -1415,9 +1415,9 @@ mod tests {
         );
     }
 
-    // Full、Patch 和 Cache 在同一规范初发序列中排列，不按通道或编码重新分桶。
+    // Full、Patch 和 Cache 使用同一批准距离序列，manifest 的规范键序和冻结目标索引独立保持。
     #[test]
-    fn full_patch_and_cache_members_share_one_canonical_initial_sequence() {
+    fn full_patch_and_cache_members_share_the_frozen_distance_sequence() {
         let mut fixture = fixture(4, 2);
         acknowledge_initial(&mut fixture);
         edit(&mut fixture.world, key(0), 200);
@@ -1425,18 +1425,37 @@ mod tests {
         fixture
             .reconciliation
             .change_range(Some(&range(0, 1)), &range(0, 3));
-        let delivery = fixture
+        let approval = net::InterestApproval::from_request(
+            id(),
+            net::InterestRequest::new(
+                net::InterestVersion::new(NonZeroU64::new(2).unwrap()),
+                key(3),
+                3,
+                0,
+                0,
+                0,
+                net::InterestCapacity::new(128, 128, 128),
+            ),
+            3,
+            0,
+        )
+        .unwrap();
+        let PreparationOutcome::Admitted(delivery) = fixture
             .reconciliation
-            .prepare_at(
-                id(),
+            .prepare(
+                approval,
                 &fixture.world,
-                fixture.now,
                 usize::MAX.into(),
+                Duration::from_secs(5),
+                &mut || fixture.now,
                 |key, _| key == self::key(2),
             )
             .unwrap()
-            .unwrap();
+        else {
+            panic!("混合编码冻结批次");
+        };
         let pending = fixture.reconciliation.pending.as_ref().unwrap();
+        assert_eq!(pending.manifest.approval(), approval);
         assert_eq!(pending.manifest.required(), &[key(0), key(2), key(3)]);
         let messages = delivery
             .initial_items()
@@ -1444,11 +1463,11 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(matches!(messages[0], InitialMessage::Manifest(_)));
         assert!(
-            matches!(messages[1], InitialMessage::Payload(result) if result.update.key() == key(0) && result.update.base().is_some())
+            matches!(messages[1], InitialMessage::Payload(result) if result.update.key() == key(3) && result.update.base().is_none())
         );
         assert!(matches!(messages[2], InitialMessage::Cached(target) if target.key() == key(2)));
         assert!(
-            matches!(messages[3], InitialMessage::Payload(result) if result.update.key() == key(3) && result.update.base().is_none())
+            matches!(messages[3], InitialMessage::Payload(result) if result.update.key() == key(0) && result.update.base().is_some())
         );
     }
 
