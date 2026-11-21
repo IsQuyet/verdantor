@@ -11,7 +11,10 @@ use uuid::Uuid;
 
 use content::CompiledContent;
 use content_io::{LoadLimits, load_artifact, load_packs};
-use host::{ServerConfig, ServerConnection, ServerHandle, SessionLimits, TickBudget, spawn_server};
+use host::{
+    HostInterestLimits, ServerConfig, ServerConnection, ServerHandle, SessionLimits, TickBudget,
+    spawn_server,
+};
 use net::{LocalLimits, QueueLimits, ReceiveLimits, SessionId, local_connection};
 use render::{DisplayLimits, NaturalDisplay};
 use replica::{ClientLimits, ClientSession, ReplicaLimits};
@@ -20,8 +23,8 @@ use world_state::{RunEpoch, WorldId, WorldRun};
 use worldgen::{TerrainBindings, TerrainGenerator, TerrainParameters};
 
 use crate::config::{
-    ContentInput, DISPLAY_BUILD_BYTES, DISPLAY_MESH_BYTES, MAX_WAIT, Options, ThreadBudget,
-    ViewDistance,
+    ContentInput, DEFAULT_RETENTION_EXTRA, DISPLAY_BUILD_BYTES, DISPLAY_MESH_BYTES, MAX_WAIT,
+    Options, ThreadBudget, ViewDistance, required_input_halo_chunks,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -97,6 +100,7 @@ fn server_config(
     view_distance: ViewDistance,
 ) -> Result<ServerConfig, crate::error::ServerConfigError> {
     let input_chunks = view_distance.input_chunks();
+    let max_display_radius = u32::try_from(view_distance.radius())?;
     Ok(ServerConfig {
         run,
         residency: ResidencyLimits {
@@ -118,6 +122,11 @@ fn server_config(
         sessions: SessionLimits {
             connections: NonZeroUsize::MIN,
             subscriptions_per_connection: NonZeroUsize::MIN,
+            interest: HostInterestLimits {
+                max_display_radius,
+                max_retention_extra: DEFAULT_RETENTION_EXTRA,
+                max_input_halo: u32::from(required_input_halo_chunks()),
+            },
             held_chunks_per_subscription: NonZeroUsize::try_from(input_chunks)?,
             receive: ReceiveLimits {
                 owned_bytes: NonZeroUsize::try_from(128 * MIB)?,

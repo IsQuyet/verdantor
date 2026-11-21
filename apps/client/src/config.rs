@@ -5,10 +5,10 @@ use std::{
 };
 
 use bevy::input::keyboard::KeyCode;
-use mesh::NaturalMethod;
+use mesh::{NATURAL_HALO, NaturalMethod};
 use render::{NaturalView, ShadingMode};
 
-use space::{CELL_EDGE_METERS, CHUNK_EDGE};
+use space::{CELL_EDGE_METERS, CHUNK_EDGE, CHUNK_EDGE_U8};
 
 /// CPU 显示结果的显式逻辑载荷上限，不预先分配对应内存。
 pub(crate) const DISPLAY_MESH_BYTES: usize = 4 * 1024 * 1024 * 1024;
@@ -18,6 +18,8 @@ pub(crate) const DISPLAY_BUILD_BYTES: usize = 128 * 1024 * 1024;
 pub(crate) const SCENE_ASSET_BYTES: usize = 2 * 1024 * 1024 * 1024;
 /// 大订阅的有界协议等待，不表示可接受的加载或帧时间。
 pub(crate) const MAX_WAIT: std::time::Duration = std::time::Duration::from_mins(2);
+/// 当前自由相机不要求保留输入范围外的额外区域。
+pub(crate) const DEFAULT_RETENTION_EXTRA: u32 = 0;
 
 #[expect(
     clippy::cast_precision_loss,
@@ -25,6 +27,13 @@ pub(crate) const MAX_WAIT: std::time::Duration = std::time::Duration::from_mins(
 )]
 const CHUNK_METERS: f64 = CHUNK_EDGE as f64 * CELL_EDGE_METERS;
 pub(crate) const MAX_VIEW_METERS: f64 = 128.0;
+
+/// 自然网格所需采样边带换算为完整 Chunk 数，向上覆盖跨块输入。
+pub(crate) const fn required_input_halo_chunks() -> u8 {
+    let whole_chunks = NATURAL_HALO / CHUNK_EDGE_U8;
+    let remaining = NATURAL_HALO % CHUNK_EDGE_U8;
+    whole_chunks + if remaining == 0 { 0 } else { 1 }
+}
 
 /// 请求距离与由它派生的整块半径，只能通过受检构造建立。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -72,8 +81,9 @@ impl ViewDistance {
         (2 * self.radius + 1).pow(3)
     }
 
-    pub(crate) const fn input_chunks(self) -> usize {
-        (2 * self.radius + 3).pow(3)
+    pub(crate) fn input_chunks(self) -> usize {
+        let input_radius = self.radius + usize::from(required_input_halo_chunks());
+        (2 * input_radius + 1).pow(3)
     }
 }
 
@@ -731,12 +741,13 @@ mod tests {
         );
     }
 
-    // 默认128m，显示范围和输入边带始终由同一个块半径推导。
+    // 默认128m，输入半径由网格边带和Chunk尺寸共同推导。
     #[test]
     fn default_view_requests_128_meters_and_derives_the_input_halo() {
         let distance = Options::parse([]).unwrap().unwrap().view_distance;
         assert_eq!(distance.meters().to_bits(), 128.0_f64.to_bits());
         assert_eq!(distance.radius(), 8);
+        assert_eq!(required_input_halo_chunks(), 1);
         assert_eq!(
             (distance.display_chunks(), distance.input_chunks()),
             (4913, 6859)

@@ -44,6 +44,7 @@ world-state = { path = "../../crates/world-state" }
 worldgen = { path = "../../server/worldgen" }
 
 [dev-dependencies]
+blake3.workspace = true
 tempfile.workspace = true
 
 [lints]

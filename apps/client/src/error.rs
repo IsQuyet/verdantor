@@ -80,6 +80,8 @@ impl From<replica::ClientError> for ClientConfigError {
 /// 应用层将相机需求与确认输入交接给显示所有者时的失败。
 #[derive(Debug)]
 pub(crate) enum DemandError {
+    Capacity(std::num::TryFromIntError),
+    TargetRangeExceedsLimit { limit: usize },
     Space(space::SpaceError),
     Session(replica::ClientError),
     Display(render::DisplayError),
@@ -88,6 +90,13 @@ pub(crate) enum DemandError {
 impl fmt::Display for DemandError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Capacity(error) => write!(formatter, "显示需求半径无法表示：{error}"),
+            Self::TargetRangeExceedsLimit { limit } => {
+                write!(
+                    formatter,
+                    "显示批准范围超过客户端工作区上限：最多 {limit} 个目标"
+                )
+            }
             Self::Space(error) => write!(formatter, "显示需求空间寻址失败：{error}"),
             Self::Session(error) => write!(formatter, "显示需求提交失败：{error}"),
             Self::Display(error) => write!(formatter, "确认输入交接失败：{error}"),
@@ -98,10 +107,18 @@ impl fmt::Display for DemandError {
 impl std::error::Error for DemandError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Capacity(error) => Some(error),
+            Self::TargetRangeExceedsLimit { .. } => None,
             Self::Space(error) => Some(error),
             Self::Session(error) => Some(error),
             Self::Display(error) => Some(error),
         }
+    }
+}
+
+impl From<std::num::TryFromIntError> for DemandError {
+    fn from(error: std::num::TryFromIntError) -> Self {
+        Self::Capacity(error)
     }
 }
 

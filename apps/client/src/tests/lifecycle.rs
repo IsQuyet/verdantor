@@ -24,14 +24,14 @@ use render::{
     TerrainMaterial, TerrainResources, prepare_terrain_mesh,
 };
 use replica::{ClientSession, GroupId, SyncState, install_client};
-use space::{CHUNK_LEVEL, ChunkKey, Frame, RegionId, SpaceId, VoxelBox};
+use space::{ChunkKey, ChunkRange, Frame, SpaceId};
 use world_state::{RunEpoch, WorldId, WorldRun};
 
 use crate::{
     camera::{CameraFrame, FlyCamera},
     config::{
         CONTENT_GPU_BYTES, CONTENT_GPU_VERSIONS, ContentInput, Options, SCENE_ASSET_BYTES,
-        window_title,
+        required_input_halo_chunks, window_title,
     },
     runtime::{ClientRuntime, ShutdownReport},
     startup::{Integrated, start},
@@ -159,22 +159,17 @@ fn headless_options(options: &Options) -> (App, ServerHandle, mpsc::Receiver<Shu
 }
 
 fn await_position(app: &mut App, center: [i64; 3]) {
-    let radius = i64::try_from(
+    let radius = u64::try_from(
         app.world()
             .resource::<ClientRuntime>()
             .view_distance()
-            .radius()
-            + 1,
+            .radius(),
     )
+    .unwrap()
+    .checked_add(u64::from(required_input_halo_chunks()))
     .unwrap();
-    let min = ChunkKey::new(SpaceId(1), center.map(|coord| coord - radius)).unwrap();
-    let max = ChunkKey::new(SpaceId(1), center.map(|coord| coord + radius)).unwrap();
-    let keys: Vec<_> = VoxelBox::new(min.origin(), RegionId::from(max).max_inclusive())
-        .unwrap()
-        .cover_at_level(CHUNK_LEVEL)
-        .unwrap()
-        .map(|region| ChunkKey::try_from(region).unwrap())
-        .collect();
+    let center_key = ChunkKey::new(SpaceId(1), center).unwrap();
+    let keys: Vec<_> = ChunkRange::around(center_key, radius).keys().collect();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         app.update();

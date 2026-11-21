@@ -13,6 +13,7 @@ use bevy::{
     },
     window::PrimaryWindow,
 };
+use net::InterestApproval;
 use render::{
     DisplayBudget, DisplayGroupId, DisplayShutdown, NaturalDisplay, NaturalScene, SceneAssets,
     SceneBudget, SceneStats, TerrainMaterial, TerrainResources,
@@ -21,11 +22,14 @@ use replica::{
     AdoptOutcome, ClientError, ClientSession, ClientSet, ConfirmedView, ConnectionStatus, GroupId,
     ViewChangeScope,
 };
-use space::{CHUNK_EDGE, CHUNK_LEVEL, ChunkKey, RegionId, SpaceError, VoxelBox};
+use space::{ChunkKey, ChunkRange, SpaceError};
 
 use crate::{
     camera::{CameraFrame, FlyCamera},
-    config::{MESHERS, Options, UPLOAD_BYTES, ViewDistance, window_title},
+    config::{
+        DEFAULT_RETENTION_EXTRA, MESHERS, Options, UPLOAD_BYTES, ViewDistance,
+        required_input_halo_chunks, window_title,
+    },
     diagnostics::{CpuStage, RunDiagnostics},
     error::DemandError,
     smoke::SmokeRun,
@@ -50,6 +54,12 @@ pub(crate) struct ShutdownReport {
     pub stats: Option<SceneStats>,
 }
 
+#[derive(Debug)]
+struct PendingView {
+    view: Arc<ConfirmedView>,
+    scope: ViewChangeScope,
+}
+
 /// 运行时所有权随 App 结束移交池外等待方，Drop 不等待后台任务。
 #[derive(Resource)]
 pub(crate) struct ClientRuntime {
@@ -58,7 +68,8 @@ pub(crate) struct ClientRuntime {
     fault: Option<String>,
     last_center: Option<ChunkKey>,
     interest_retry_pending: bool,
-    pending_view: Option<(Arc<ConfirmedView>, ViewChangeScope)>,
+    applied_approval: Option<InterestApproval>,
+    pending_view: Option<PendingView>,
     view_distance: ViewDistance,
     smoke: Option<SmokeRun>,
     smoke_image: Option<PathBuf>,
@@ -83,6 +94,7 @@ impl ClientRuntime {
                 fault: None,
                 last_center: None,
                 interest_retry_pending: false,
+                applied_approval: None,
                 pending_view: None,
                 view_distance: options.view_distance,
                 smoke: options
@@ -339,6 +351,7 @@ fn adopt(mut session: ResMut<'_, ClientSession>, mut runtime: ResMut<'_, ClientR
             }
         }
     }
+    capture_view_changes(&mut session, &mut runtime);
     runtime.record_cpu(CpuStage::Adopt, started);
     if let Some(diagnostics) = &mut runtime.diagnostics {
         let bytes = if adopted > 0 && diagnostics.console_enabled() {
@@ -423,40 +436,89 @@ fn update_targets(
     translation: Vec3,
 ) -> Result<(), DemandError> {
     let center = crate::camera::world_chunk(frame, translation)?;
-    let moved = runtime.last_center != Some(center);
-    if moved || runtime.interest_retry_pending {
-        let bounds = bounds(center, runtime.view_distance.radius() + 1)?;
-        match session.request(GROUP, bounds, bounds, 0) {
-            Ok(subscription) => {
-                runtime.interest_retry_pending = false;
-                if runtime.console_diagnostics() {
-                    info!(
-                        "M5_TRACE interest_requested subscription_serial={} center={:?}",
-                        subscription.serial().get(),
-                        center.coords(),
-                    );
-                }
-            }
-            Err(ClientError::AuditRetiring) => runtime.interest_retry_pending = true,
-            Err(error) => return Err(error.into()),
-        }
+    request_interest(session, runtime, center)?;
+    capture_view_changes(session, runtime);
+    apply_approved_targets(session, runtime)
+}
+
+fn request_interest(
+    session: &mut ClientSession,
+    runtime: &mut ClientRuntime,
+    center: ChunkKey,
+) -> Result<(), DemandError> {
+    if runtime.last_center == Some(center) && !runtime.interest_retry_pending {
+        return Ok(());
     }
+    let display_radius =
+        u32::try_from(runtime.view_distance.radius()).map_err(DemandError::Capacity)?;
+    match session.request(
+        GROUP,
+        center,
+        display_radius,
+        u32::from(required_input_halo_chunks()),
+        DEFAULT_RETENTION_EXTRA,
+        0,
+    ) {
+        Ok(subscription) => {
+            runtime.interest_retry_pending = false;
+            runtime.last_center = Some(center);
+            if runtime.console_diagnostics() {
+                info!(
+                    "M5_TRACE interest_requested subscription_serial={} center={:?}",
+                    subscription.serial().get(),
+                    center.coords(),
+                );
+            }
+        }
+        Err(ClientError::AuditRetiring) => runtime.interest_retry_pending = true,
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn capture_view_changes(session: &mut ClientSession, runtime: &mut ClientRuntime) {
     if let Some(changes) = session.take_changes(GROUP) {
         let (view, scope) = changes.into_parts();
-        // 失败重试期间又到达新视图时，完整重查统一覆盖两轮尚未完成的义务。
         let scope = if runtime.pending_view.is_some() {
             ViewChangeScope::Reset
         } else {
             scope
         };
-        runtime.pending_view = Some((view, scope));
+        runtime.pending_view = Some(PendingView { view, scope });
         runtime.ready_nonempty = None;
     }
-    if moved {
+}
+
+fn apply_approved_targets(
+    session: &mut ClientSession,
+    runtime: &mut ClientRuntime,
+) -> Result<(), DemandError> {
+    let Some(approval) = session.interest_approval(GROUP) else {
+        if runtime.applied_approval.is_some() {
+            let Some(display) = runtime.display.as_mut() else {
+                return Ok(());
+            };
+            display.remove_group(DISPLAY_GROUP)?;
+            runtime.applied_approval = None;
+            runtime.ready_nonempty = None;
+        }
+        return Ok(());
+    };
+    let target_changed = runtime
+        .applied_approval
+        .is_none_or(|previous| !same_display_range(previous, approval));
+    let Some(display) = runtime.display.as_mut() else {
+        return Ok(());
+    };
+    if target_changed {
+        let targets = collect_range_targets(
+            &approved_range(approval),
+            runtime.view_distance.display_chunks(),
+        )?;
         let view = runtime
             .pending_view
             .as_ref()
-            .map(|(view, _)| Arc::clone(view))
+            .map(|pending| Arc::clone(&pending.view))
             .or_else(|| {
                 session
                     .replica(GROUP)
@@ -465,25 +527,36 @@ fn update_targets(
         let Some(view) = view else {
             return Ok(());
         };
-        let targets = bounds(center, runtime.view_distance.radius())?
-            .cover_at_level(CHUNK_LEVEL)?
-            .map(ChunkKey::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
-        let Some(display) = runtime.display.as_mut() else {
-            return Ok(());
-        };
-        display.set_targets(DISPLAY_GROUP, center, &targets, view)?;
-        runtime.last_center = Some(center);
-        runtime.pending_view = None;
+        display.set_targets(DISPLAY_GROUP, approval.center(), &targets, view)?;
         runtime.ready_nonempty = None;
-    } else if let Some((view, scope)) = &runtime.pending_view {
-        let Some(display) = runtime.display.as_mut() else {
-            return Ok(());
-        };
-        display.apply_view_changes(DISPLAY_GROUP, view, scope)?;
-        runtime.pending_view = None;
+    } else if let Some(pending) = &runtime.pending_view {
+        display.apply_view_changes(DISPLAY_GROUP, &pending.view, &pending.scope)?;
+        runtime.ready_nonempty = None;
     }
+    runtime.applied_approval = Some(approval);
+    runtime.pending_view = None;
     Ok(())
+}
+
+fn same_display_range(left: InterestApproval, right: InterestApproval) -> bool {
+    left.center() == right.center() && left.display_radius() == right.display_radius()
+}
+
+fn approved_range(approval: InterestApproval) -> ChunkRange {
+    ChunkRange::around(approval.center(), u64::from(approval.display_radius()))
+}
+
+fn collect_range_targets(range: &ChunkRange, limit: usize) -> Result<Vec<ChunkKey>, DemandError> {
+    let Some(target_count) = range.bounded_len(limit) else {
+        return Err(DemandError::TargetRangeExceedsLimit { limit });
+    };
+    let targets: Vec<_> = range.keys().collect();
+    debug_assert_eq!(targets.len(), target_count);
+    Ok(targets)
+}
+
+fn range_matches_count(range: &ChunkRange, observed: usize) -> bool {
+    range.bounded_len(observed) == Some(observed)
 }
 
 fn geometry(mut runtime: ResMut<'_, ClientRuntime>) {
@@ -639,14 +712,22 @@ fn smoke_ready(runtime: &mut ClientRuntime, session: &ClientSession) -> Result<b
     let Some(replica) = session.replica(GROUP) else {
         return Ok(false);
     };
-    if replica.confirmed().len() != runtime.view_distance.input_chunks() {
+    let Some(approval) = session.interest_approval(GROUP) else {
+        return Ok(false);
+    };
+    let load_radius = u64::from(approval.display_radius())
+        .checked_add(u64::from(approval.required_input_halo()))
+        .ok_or(SpaceError::CoordinateOverflow)?;
+    let input_range = ChunkRange::around(approval.center(), load_radius);
+    if !range_matches_count(&input_range, replica.confirmed().len()) {
         return Ok(false);
     }
     let Some(display) = &runtime.display else {
         return Ok(false);
     };
+    let targets = approved_range(approval);
     let cpu = display.stats();
-    if cpu.targets != runtime.view_distance.display_chunks()
+    if !range_matches_count(&targets, cpu.targets)
         || cpu.meshes != cpu.targets
         || cpu.in_flight != 0
         || cpu.waiting != 0
@@ -657,12 +738,8 @@ fn smoke_ready(runtime: &mut ClientRuntime, session: &ClientSession) -> Result<b
     let expected = if let Some(count) = runtime.ready_nonempty {
         count
     } else {
-        let Some(center) = runtime.last_center else {
-            return Ok(false);
-        };
         let mut count = 0;
-        for region in bounds(center, runtime.view_distance.radius())?.cover_at_level(CHUNK_LEVEL)? {
-            let key = ChunkKey::try_from(region)?;
+        for key in targets.keys() {
             let voxel::Lookup::Known(record) = display.displayed(key) else {
                 return Ok(false);
             };
@@ -749,23 +826,10 @@ fn capture_contrast(image: &Image) -> Result<u16, String> {
         .ok_or_else(|| "GPU 截图没有像素".to_owned())
 }
 
-fn bounds(center: ChunkKey, radius: usize) -> Result<VoxelBox, SpaceError> {
-    let radius = i64::try_from(radius).map_err(|_| SpaceError::CoordinateOverflow)?;
-    let low = i64::MIN.div_euclid(CHUNK_EDGE);
-    let high = i64::MAX.div_euclid(CHUNK_EDGE);
-    let min = ChunkKey::new(
-        center.space(),
-        center
-            .coords()
-            .map(|coord| coord.saturating_sub(radius).max(low)),
-    )?;
-    let max = ChunkKey::new(
-        center.space(),
-        center
-            .coords()
-            .map(|coord| coord.saturating_add(radius).min(high)),
-    )?;
-    VoxelBox::new(min.origin(), RegionId::from(max).max_inclusive())
+#[cfg(test)]
+fn chunk_range(center: ChunkKey, radius: usize) -> Result<ChunkRange, SpaceError> {
+    let radius = u64::try_from(radius).map_err(|_| SpaceError::CoordinateOverflow)?;
+    Ok(ChunkRange::around(center, radius))
 }
 
 #[cfg(test)]
@@ -775,7 +839,12 @@ mod tests {
         asset::RenderAssetUsages,
         render::render_resource::{Extent3d, TextureDimension, TextureFormat},
     };
+    use net::ServerTransport;
     use space::{SpaceId, WorldPos};
+
+    fn empty_content() -> Arc<content::CompiledContent> {
+        Arc::new(content::compile(&[]).unwrap())
+    }
 
     fn demand_state(max_targets: usize) -> (ClientSession, ClientRuntime, net::LocalServer) {
         use replica::{ClientLimits, ReplicaLimits};
@@ -812,7 +881,7 @@ mod tests {
         };
         let session = ClientSession::new(
             run,
-            Arc::new(content::compile(&[]).unwrap()),
+            empty_content(),
             net::SessionId::new(uuid::Uuid::from_u128(2)),
             ClientLimits {
                 audit: replica::ClientAuditLimits::for_replica(replica).unwrap(),
@@ -855,78 +924,572 @@ mod tests {
         (session, runtime, server)
     }
 
+    fn demand_app(max_targets: usize) -> (App, net::LocalServer, space::Frame) {
+        let (session, runtime, server) = demand_state(max_targets);
+        let center = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        let frame = space::Frame::from(center);
+        let mut app = App::new();
+        replica::install_client(&mut app, session).unwrap();
+        app.insert_resource(runtime);
+        app.add_systems(Update, adopt.in_set(ClientSet::Adopt));
+        (app, server, frame)
+    }
+
+    fn run_demand(
+        app: &mut App,
+        frame: space::Frame,
+        translation: Vec3,
+    ) -> Result<(), DemandError> {
+        use bevy::ecs::system::SystemState;
+
+        let mut state = SystemState::<(ResMut<'_, ClientSession>, ResMut<'_, ClientRuntime>)>::new(
+            app.world_mut(),
+        );
+        let (mut session, mut runtime) = state.get_mut(app.world_mut()).unwrap();
+        let result = update_targets(&mut session, &mut runtime, frame, translation);
+        state.apply(app.world_mut());
+        result
+    }
+
+    fn accepted_interest_result(
+        subscription: net::SubscriptionId,
+        request: net::InterestRequest,
+        display_radius: u32,
+    ) -> net::ServerControl {
+        let approval = InterestApproval::from_request(
+            subscription,
+            request,
+            display_radius,
+            request.retention_extra(),
+        )
+        .unwrap();
+        net::ServerControl::InterestResult(Box::new(
+            net::InterestResponse::new(
+                subscription,
+                request,
+                net::InterestOutcome::Accepted,
+                Some(approval),
+            )
+            .unwrap(),
+        ))
+    }
+
+    fn receive_interest_request(
+        server: &mut net::LocalServer,
+    ) -> (net::SubscriptionId, net::InterestRequest) {
+        match server.try_receive(receive_limits()).unwrap() {
+            net::ClientControl::Subscribe {
+                subscription,
+                request,
+            }
+            | net::ClientControl::UpdateInterest {
+                subscription,
+                request,
+            } => (subscription, request),
+            other => panic!("观察需求控制消息无效：{other:?}"),
+        }
+    }
+
+    fn accept_interest(
+        app: &mut App,
+        server: &mut net::LocalServer,
+        frame: space::Frame,
+        translation: Vec3,
+        subscription: net::SubscriptionId,
+        request: net::InterestRequest,
+        display_radius: u32,
+    ) -> InterestApproval {
+        let approval = InterestApproval::from_request(
+            subscription,
+            request,
+            display_radius,
+            request.retention_extra(),
+        )
+        .unwrap();
+        server
+            .try_send_control(accepted_interest_result(
+                subscription,
+                request,
+                display_radius,
+            ))
+            .unwrap();
+        app.update();
+        run_demand(app, frame, translation).unwrap();
+        assert_eq!(
+            app.world()
+                .resource::<ClientSession>()
+                .interest_approval(GROUP),
+            Some(approval)
+        );
+        approval
+    }
+
+    fn send_empty_chunk_update(
+        server: &mut net::LocalServer,
+        batch: net::BatchId,
+        run: world_state::WorldRun,
+        key: ChunkKey,
+    ) {
+        use net::ServerTransport;
+        use world_state::{ChunkSnapshot, GenerationId};
+
+        server
+            .try_send_chunk(net::ChunkResult {
+                batch,
+                update: world_state::ChunkUpdate::full(ChunkSnapshot::baseline(
+                    run,
+                    key,
+                    GenerationId::from_hash(blake3::hash(b"frozen client approval")),
+                    content::ContentChunk::new(
+                        empty_content(),
+                        voxel::ChunkData::uniform(voxel::VoxelSample::AIR),
+                    )
+                    .unwrap(),
+                )),
+            })
+            .unwrap();
+    }
+
+    // 客户端只声明兴趣偏好；首个服务端批准前不建立表现目标。
+    #[test]
+    fn initial_interest_has_no_display_targets_before_approval() {
+        let (mut app, mut server, frame) = demand_app(128);
+        let center = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        run_demand(&mut app, frame, Vec3::ZERO).unwrap();
+        app.update();
+        let net::ClientControl::Subscribe {
+            subscription,
+            request,
+        } = server.try_receive(receive_limits()).unwrap()
+        else {
+            panic!("首个观察需求");
+        };
+
+        assert_eq!(request.center(), center);
+        assert_eq!(request.display_radius(), 1);
+        assert_eq!(
+            request.required_input_halo(),
+            u32::from(required_input_halo_chunks())
+        );
+        assert_eq!(request.retention_extra(), DEFAULT_RETENTION_EXTRA);
+        assert_eq!(
+            app.world()
+                .resource::<ClientSession>()
+                .interest_approval(GROUP),
+            None
+        );
+        assert_eq!(
+            app.world()
+                .resource::<ClientRuntime>()
+                .display()
+                .unwrap()
+                .stats()
+                .targets,
+            0
+        );
+        assert_eq!(
+            app.world()
+                .resource::<ClientSession>()
+                .replica(GROUP)
+                .unwrap()
+                .subscription(),
+            subscription
+        );
+    }
+
+    // 静止相机收到只有InterestResult的批准更新时，表现范围即时按新批准重配置。
+    #[test]
+    fn stationary_camera_reconfigures_targets_without_a_manifest() {
+        let (mut app, mut server, frame) = demand_app(128);
+        run_demand(&mut app, frame, Vec3::ZERO).unwrap();
+        app.update();
+        let (subscription, request1) = receive_interest_request(&mut server);
+        let approval1 = accept_interest(
+            &mut app,
+            &mut server,
+            frame,
+            Vec3::ZERO,
+            subscription,
+            request1,
+            request1.display_radius(),
+        );
+        assert_eq!(
+            app.world()
+                .resource::<ClientRuntime>()
+                .display()
+                .unwrap()
+                .stats()
+                .targets,
+            27
+        );
+
+        let moved = Vec3::new(16.0, 0.0, 0.0);
+        let current_center = crate::camera::world_chunk(frame, moved).unwrap();
+        run_demand(&mut app, frame, moved).unwrap();
+        app.update();
+        let (updated_subscription, request2) = receive_interest_request(&mut server);
+        assert_eq!(updated_subscription, subscription);
+        assert_eq!(request2.version().get().get(), 2);
+        // 相机保持在 current_center，期间服务端只回了批准结果，没有 Manifest。
+        let approval2 = accept_interest(
+            &mut app,
+            &mut server,
+            frame,
+            moved,
+            subscription,
+            request2,
+            0,
+        );
+        let session = app.world().resource::<ClientSession>();
+        let runtime = app.world().resource::<ClientRuntime>();
+        assert_eq!(session.interest_approval(GROUP), Some(approval2));
+        assert_ne!(approval1, approval2);
+        assert_eq!(runtime.applied_approval, Some(approval2));
+        assert_eq!(runtime.last_center, Some(current_center));
+        assert_eq!(runtime.display().unwrap().stats().targets, 1);
+        assert_eq!(
+            server.try_receive(receive_limits()),
+            Err(net::ReceiveError::Empty)
+        );
+    }
+
+    // 旧Manifest的已批准数据仍可采用，表现目标继续由最新批准驱动。
+    #[test]
+    fn adopted_old_manifest_does_not_revert_the_current_display_targets() {
+        use net::{BatchChange, BatchId, BatchManifest, ServerControl, ServerTransport};
+        use std::num::NonZeroU64;
+        use world_state::CommitPoint;
+
+        let (mut app, mut server, frame) = demand_app(128);
+        run_demand(&mut app, frame, Vec3::ZERO).unwrap();
+        app.update();
+        let (subscription, request1) = receive_interest_request(&mut server);
+        let approval1 = accept_interest(
+            &mut app,
+            &mut server,
+            frame,
+            Vec3::ZERO,
+            subscription,
+            request1,
+            request1.display_radius(),
+        );
+
+        let moved = Vec3::new(16.0, 0.0, 0.0);
+        let current_center = crate::camera::world_chunk(frame, moved).unwrap();
+        run_demand(&mut app, frame, moved).unwrap();
+        app.update();
+        let (updated_subscription, request2) = receive_interest_request(&mut server);
+        assert_eq!(updated_subscription, subscription);
+        let approval2 = accept_interest(
+            &mut app,
+            &mut server,
+            frame,
+            moved,
+            subscription,
+            request2,
+            0,
+        );
+
+        let run = app
+            .world()
+            .resource::<ClientSession>()
+            .replica(GROUP)
+            .unwrap()
+            .run_id();
+        let batch = BatchId::new(subscription, NonZeroU64::MIN);
+        let old_required = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        assert!(approved_range(approval1).contains(old_required));
+        assert!(!approved_range(approval2).contains(old_required));
+        server
+            .try_send_control(ServerControl::Manifest(
+                BatchManifest::new(
+                    batch,
+                    BatchChange::Snapshot {
+                        at: CommitPoint::baseline(run),
+                    },
+                    approval1,
+                    vec![old_required],
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        send_empty_chunk_update(&mut server, batch, run, old_required);
+        app.update();
+
+        assert_eq!(
+            server.try_receive(receive_limits()).unwrap(),
+            net::ClientControl::Installed {
+                fact: NonZeroU64::MIN,
+                batch,
+                discarded: Box::new([]),
+            }
+        );
+        assert!(matches!(
+            app.world()
+                .resource::<ClientSession>()
+                .replica(GROUP)
+                .unwrap()
+                .confirmed()
+                .snapshot(old_required),
+            voxel::Lookup::Known(_)
+        ));
+        assert_eq!(
+            app.world()
+                .resource::<ClientSession>()
+                .interest_approval(GROUP),
+            Some(approval2)
+        );
+
+        run_demand(&mut app, frame, moved).unwrap();
+        let runtime = app.world().resource::<ClientRuntime>();
+        assert!(runtime.pending_view.is_none());
+        assert_eq!(runtime.applied_approval, Some(approval2));
+        assert_eq!(runtime.last_center, Some(current_center));
+        assert_eq!(runtime.display().unwrap().stats().targets, 1);
+        assert_eq!(runtime.display().unwrap().issue(old_required), None);
+    }
+
+    // 外部旧版错误批准可由replica接纳，但客户端先按本地目标限额拒绝，保留已有交接义务。
+    #[test]
+    fn oversized_old_approval_is_rejected_before_display_allocation() {
+        let (mut app, mut server, frame) = demand_app(128);
+        run_demand(&mut app, frame, Vec3::ZERO).unwrap();
+        app.update();
+        let (subscription, request1) = receive_interest_request(&mut server);
+
+        let moved = Vec3::new(16.0, 0.0, 0.0);
+        run_demand(&mut app, frame, moved).unwrap();
+        app.update();
+        let (updated_subscription, request2) = receive_interest_request(&mut server);
+        assert_eq!(updated_subscription, subscription);
+        assert_eq!(request1.version().get().get(), 1);
+        assert_eq!(request2.version().get().get(), 2);
+
+        let malformed_request = net::InterestRequest::new(
+            request1.version(),
+            request1.center(),
+            u32::MAX,
+            request1.required_input_halo(),
+            request1.retention_extra(),
+            request1.priority(),
+            request1.capacity(),
+        );
+        let approval = InterestApproval::from_request(
+            subscription,
+            malformed_request,
+            u32::MAX,
+            malformed_request.retention_extra(),
+        )
+        .unwrap();
+        server
+            .try_send_control(net::ServerControl::InterestResult(Box::new(
+                net::InterestResponse::new(
+                    subscription,
+                    malformed_request,
+                    net::InterestOutcome::Accepted,
+                    Some(approval),
+                )
+                .unwrap(),
+            )))
+            .unwrap();
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<ClientSession>()
+                .interest_approval(GROUP),
+            Some(approval)
+        );
+
+        let view = Arc::clone(
+            app.world()
+                .resource::<ClientSession>()
+                .replica(GROUP)
+                .unwrap()
+                .confirmed(),
+        );
+        app.world_mut().resource_mut::<ClientRuntime>().pending_view = Some(PendingView {
+            view: Arc::clone(&view),
+            scope: ViewChangeScope::Reset,
+        });
+
+        let error = run_demand(&mut app, frame, moved).unwrap_err();
+        assert!(matches!(
+            error,
+            DemandError::TargetRangeExceedsLimit { limit: 27 }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "显示批准范围超过客户端工作区上限：最多 27 个目标"
+        );
+        assert!(std::error::Error::source(&error).is_none());
+        let runtime = app.world().resource::<ClientRuntime>();
+        assert!(runtime.applied_approval.is_none());
+        let pending = runtime.pending_view.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&pending.view, &view));
+        assert!(matches!(pending.scope, ViewChangeScope::Reset));
+        assert_eq!(runtime.display().unwrap().stats().targets, 0);
+    }
+
     // 显示更新拒绝后已取走的 Reset 保存在应用层，成功重试才完成交接。
     #[test]
     fn rejected_display_update_preserves_handoff_until_successful_retry() {
-        let (mut session, mut runtime, _server) = demand_state(1);
+        let (mut app, mut server, frame) = demand_app(1);
         let center = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
-        let frame = space::Frame::from(center);
-        assert!(update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).is_err());
-        assert!(session.take_changes(GROUP).is_none());
+        run_demand(&mut app, frame, Vec3::ZERO).unwrap();
+        app.update();
+        let net::ClientControl::Subscribe {
+            subscription,
+            request,
+        } = server.try_receive(receive_limits()).unwrap()
+        else {
+            panic!("首个观察需求");
+        };
+        server
+            .try_send_control(accepted_interest_result(
+                subscription,
+                request,
+                request.display_radius(),
+            ))
+            .unwrap();
+        app.update();
+
+        assert!(run_demand(&mut app, frame, Vec3::ZERO).is_err());
+        assert!(
+            app.world_mut()
+                .resource_mut::<ClientSession>()
+                .take_changes(GROUP)
+                .is_none()
+        );
         assert!(matches!(
-            runtime.pending_view,
-            Some((_, ViewChangeScope::Reset))
+            app.world().resource::<ClientRuntime>().pending_view,
+            Some(PendingView {
+                scope: ViewChangeScope::Reset,
+                ..
+            })
         ));
-        assert_eq!(runtime.last_center, None);
+        assert_eq!(
+            app.world().resource::<ClientRuntime>().last_center,
+            Some(center)
+        );
+
         let (_, mut replacement, _replacement_server) = demand_state(128);
-        runtime.display = replacement.display.take();
-        update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).unwrap();
-        assert!(runtime.pending_view.is_none());
-        assert_eq!(runtime.last_center, Some(center));
-        assert_eq!(runtime.display().unwrap().stats().targets, 27);
-        update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).unwrap();
-        assert!(runtime.pending_view.is_none());
+        app.world_mut().resource_mut::<ClientRuntime>().display = replacement.display.take();
+        run_demand(&mut app, frame, Vec3::ZERO).unwrap();
+        assert!(
+            app.world()
+                .resource::<ClientRuntime>()
+                .pending_view
+                .is_none()
+        );
+        assert_eq!(
+            app.world()
+                .resource::<ClientRuntime>()
+                .display()
+                .unwrap()
+                .stats()
+                .targets,
+            27
+        );
+        run_demand(&mut app, frame, Vec3::ZERO).unwrap();
+        assert!(
+            app.world()
+                .resource::<ClientRuntime>()
+                .pending_view
+                .is_none()
+        );
     }
 
     // 已建立组的增量交接失败后保留义务；移动与空通知也继续使用当前确认图。
     #[test]
     fn incremental_failure_retries_and_movement_without_changes_rebinds_current_view() {
-        let (mut session, mut runtime, _server) = demand_state(128);
+        let (mut app, mut server, frame) = demand_app(128);
         let center = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
-        let frame = space::Frame::from(center);
-        update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).unwrap();
-        let view = Arc::clone(session.replica(GROUP).unwrap().confirmed());
-        runtime.pending_view = Some((
-            Arc::clone(&view),
-            ViewChangeScope::Keys(std::collections::HashSet::new()),
-        ));
-        runtime
+        run_demand(&mut app, frame, Vec3::ZERO).unwrap();
+        app.update();
+        let net::ClientControl::Subscribe {
+            subscription,
+            request,
+        } = server.try_receive(receive_limits()).unwrap()
+        else {
+            panic!("首个观察需求");
+        };
+        let approval = InterestApproval::from_request(
+            subscription,
+            request,
+            request.display_radius(),
+            request.retention_extra(),
+        )
+        .unwrap();
+        server
+            .try_send_control(accepted_interest_result(
+                subscription,
+                request,
+                request.display_radius(),
+            ))
+            .unwrap();
+        app.update();
+        run_demand(&mut app, frame, Vec3::ZERO).unwrap();
+        let view = Arc::clone(
+            app.world()
+                .resource::<ClientSession>()
+                .replica(GROUP)
+                .unwrap()
+                .confirmed(),
+        );
+        app.world_mut().resource_mut::<ClientRuntime>().pending_view = Some(PendingView {
+            view: Arc::clone(&view),
+            scope: ViewChangeScope::Keys(std::collections::HashSet::new()),
+        });
+        app.world_mut()
+            .resource_mut::<ClientRuntime>()
             .display
             .as_mut()
             .unwrap()
             .remove_group(DISPLAY_GROUP)
             .unwrap();
-        assert!(update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).is_err());
-        assert!(runtime.pending_view.is_some());
-        let keys = bounds(center, runtime.view_distance.radius())
-            .unwrap()
-            .cover_at_level(CHUNK_LEVEL)
-            .unwrap()
-            .map(|region| ChunkKey::try_from(region).unwrap())
-            .collect::<Vec<_>>();
-        runtime
+        assert!(run_demand(&mut app, frame, Vec3::ZERO).is_err());
+        assert!(
+            app.world()
+                .resource::<ClientRuntime>()
+                .pending_view
+                .is_some()
+        );
+        let keys: Vec<_> = approved_range(approval).keys().collect();
+        app.world_mut()
+            .resource_mut::<ClientRuntime>()
             .display
             .as_mut()
             .unwrap()
             .set_targets(DISPLAY_GROUP, center, &keys, Arc::clone(&view))
             .unwrap();
-        update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).unwrap();
-        assert!(runtime.pending_view.is_none());
-        assert!(session.take_changes(GROUP).is_none());
+        run_demand(&mut app, frame, Vec3::ZERO).unwrap();
+        assert!(
+            app.world()
+                .resource::<ClientRuntime>()
+                .pending_view
+                .is_none()
+        );
+        assert!(
+            app.world_mut()
+                .resource_mut::<ClientSession>()
+                .take_changes(GROUP)
+                .is_none()
+        );
         let moved = Vec3::new(16.0, 0.0, 0.0);
         let next_center = crate::camera::world_chunk(frame, moved).unwrap();
-        update_targets(&mut session, &mut runtime, frame, moved).unwrap();
+        run_demand(&mut app, frame, moved).unwrap();
+        let runtime = app.world().resource::<ClientRuntime>();
         assert_eq!(runtime.last_center, Some(next_center));
+        assert_eq!(runtime.applied_approval, Some(approval));
         assert!(runtime.pending_view.is_none());
         assert_eq!(runtime.display().unwrap().stats().targets, 27);
     }
 
-    // 显示所有者暂缺时保留交接，期间的新变化统一升级为对最新视图的 Reset。
+    // 显示所有者暂缺时保留确认视图交接义务，新变化以最新视图 Reset 交付。
     #[test]
     fn absent_display_and_new_adoption_preserve_latest_reset_obligation() {
         use net::{BatchChange, BatchId, BatchManifest, ServerControl, ServerTransport};
         use std::num::NonZeroU64;
-        use world_state::CommitPoint;
 
         let (mut session, mut runtime, mut server) = demand_state(128);
         let display = runtime.display.take();
@@ -934,42 +1497,80 @@ mod tests {
         let frame = space::Frame::from(center);
         update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).unwrap();
         assert!(runtime.pending_view.is_some());
-        let subscription = session.replica(GROUP).unwrap().subscription();
-        let old = Arc::clone(session.replica(GROUP).unwrap().confirmed());
-        let at = CommitPoint::baseline(session.replica(GROUP).unwrap().run_id());
         let mut app = App::new();
         replica::install_client(&mut app, session).unwrap();
+        app.insert_resource(runtime);
+        app.add_systems(Update, adopt.in_set(ClientSet::Adopt));
         app.update();
+
+        let (subscription, request) = receive_interest_request(&mut server);
+        let old = Arc::clone(
+            app.world()
+                .resource::<ClientSession>()
+                .replica(GROUP)
+                .unwrap()
+                .confirmed(),
+        );
+        let at = world_state::CommitPoint::baseline(
+            app.world()
+                .resource::<ClientSession>()
+                .replica(GROUP)
+                .unwrap()
+                .run_id(),
+        );
+        let approval = accept_interest(
+            &mut app,
+            &mut server,
+            frame,
+            Vec3::ZERO,
+            subscription,
+            request,
+            request.display_radius(),
+        );
+        let batch = BatchId::new(subscription, NonZeroU64::MIN);
         server
             .try_send_control(ServerControl::Manifest(
-                BatchManifest::new(
-                    BatchId::new(subscription, NonZeroU64::MIN),
-                    BatchChange::Snapshot { at },
-                    Vec::new(),
-                )
-                .unwrap(),
+                BatchManifest::new(batch, BatchChange::Snapshot { at }, approval, Vec::new())
+                    .unwrap(),
             ))
             .unwrap();
         app.update();
-        let mut session = app.world_mut().resource_mut::<ClientSession>();
-        let now = Instant::now();
-        let candidate = session.prepare(GROUP, now).unwrap().unwrap();
-        session.adopt(GROUP, candidate, now).unwrap();
-        update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).unwrap();
-        let (latest, scope) = runtime.pending_view.as_ref().unwrap();
-        assert!(matches!(scope, ViewChangeScope::Reset));
-        assert_eq!(latest.at(), Some(at));
-        assert!(!Arc::ptr_eq(latest, &old));
+
+        let runtime = app.world().resource::<ClientRuntime>();
+        let pending = runtime.pending_view.as_ref().unwrap();
+        assert!(matches!(pending.scope, ViewChangeScope::Reset));
+        assert_eq!(pending.view.at(), Some(at));
+        assert!(!Arc::ptr_eq(&pending.view, &old));
         assert!(Arc::ptr_eq(
-            latest,
-            session.replica(GROUP).unwrap().confirmed()
+            &pending.view,
+            app.world()
+                .resource::<ClientSession>()
+                .replica(GROUP)
+                .unwrap()
+                .confirmed()
         ));
-        runtime.display = display;
+        assert_eq!(
+            app.world()
+                .resource::<ClientSession>()
+                .interest_approval(GROUP),
+            Some(approval)
+        );
+        assert!(matches!(
+            server.try_receive(receive_limits()).unwrap(),
+            net::ClientControl::Installed { batch: installed, .. } if installed == batch
+        ));
+
         let moved = Vec3::new(16.0, 0.0, 0.0);
         let next_center = crate::camera::world_chunk(frame, moved).unwrap();
-        update_targets(&mut session, &mut runtime, frame, moved).unwrap();
+        {
+            let mut runtime = app.world_mut().resource_mut::<ClientRuntime>();
+            runtime.display = display;
+        }
+        run_demand(&mut app, frame, moved).unwrap();
+        let runtime = app.world().resource::<ClientRuntime>();
         assert!(runtime.pending_view.is_none());
         assert_eq!(runtime.last_center, Some(next_center));
+        assert_eq!(runtime.applied_approval, Some(approval));
     }
 
     fn receive_limits() -> net::ReceiveLimits {
@@ -986,34 +1587,49 @@ mod tests {
         space::Frame,
         net::HoldingBoundary,
     ) {
-        use net::{BatchChange, BatchId, BatchManifest, ServerControl, ServerTransport};
+        use net::{BatchChange, BatchId, BatchManifest, ClientControl, ServerControl};
         use std::num::NonZeroU64;
 
         let (mut session, mut runtime, mut server) = demand_state(128);
         let center = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
         let frame = space::Frame::from(center);
         update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).unwrap();
-        let subscription = session.replica(GROUP).unwrap().subscription();
         let at = world_state::CommitPoint::baseline(session.replica(GROUP).unwrap().run_id());
         let mut app = App::new();
         replica::install_client(&mut app, session).unwrap();
+        app.insert_resource(runtime);
+        app.add_systems(Update, adopt.in_set(ClientSet::Adopt));
         app.update();
-        server.try_receive(receive_limits()).unwrap();
+        let (subscription, request) = receive_interest_request(&mut server);
+        let approval = InterestApproval::from_request(
+            subscription,
+            request,
+            request.display_radius(),
+            request.retention_extra(),
+        )
+        .unwrap();
         let batch = BatchId::new(subscription, NonZeroU64::MIN);
         server
+            .try_send_control(accepted_interest_result(
+                subscription,
+                request,
+                request.display_radius(),
+            ))
+            .unwrap();
+        server
             .try_send_control(ServerControl::Manifest(
-                BatchManifest::new(batch, BatchChange::Snapshot { at }, Vec::new()).unwrap(),
+                BatchManifest::new(batch, BatchChange::Snapshot { at }, approval, Vec::new())
+                    .unwrap(),
             ))
             .unwrap();
         app.update();
-        {
-            let mut session = app.world_mut().resource_mut::<ClientSession>();
-            let candidate = session.prepare(GROUP, Instant::now()).unwrap().unwrap();
-            session.adopt(GROUP, candidate, Instant::now()).unwrap();
-            update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).unwrap();
-        }
+        run_demand(&mut app, frame, Vec3::ZERO).unwrap();
         app.update();
-        server.try_receive(receive_limits()).unwrap();
+        assert!(matches!(
+            server.try_receive(receive_limits()).unwrap(),
+            ClientControl::Installed { batch: installed, .. } if installed == batch
+        ));
+        let runtime = app.world_mut().remove_resource::<ClientRuntime>().unwrap();
         (
             app,
             runtime,
@@ -1036,6 +1652,7 @@ mod tests {
         let subscription = boundary.batch().subscription();
         let center = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
         let round = AuditId::new(subscription, NonZeroU64::MIN);
+        app.insert_resource(runtime);
         server
             .try_send_control(ServerControl::AuditBegin { round, boundary })
             .unwrap();
@@ -1044,7 +1661,6 @@ mod tests {
         app.world_mut()
             .resource_mut::<ClientSession>()
             .cancel(GROUP);
-        app.insert_resource(runtime);
         app.insert_resource(CameraFrame(frame));
         let camera = app
             .world_mut()
@@ -1255,41 +1871,74 @@ mod tests {
         assert!(capture_contrast(&missing).is_err());
     }
 
+    // 表现与输入范围共用 ChunkRange，输入扩展只来自网格算法边带常量。
     #[test]
-    fn 可见范围及边带使用同一个半径并包含整块() {
+    fn display_and_input_ranges_share_chunk_geometry_and_derived_halo() {
         let center = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        let halo = usize::from(required_input_halo_chunks());
         for distance in [ViewDistance::new(32.0).unwrap(), ViewDistance::default()] {
             assert_eq!(
-                bounds(center, distance.radius())
+                chunk_range(center, distance.radius())
                     .unwrap()
-                    .cover_at_level(CHUNK_LEVEL)
-                    .unwrap()
+                    .keys()
                     .count(),
                 distance.display_chunks()
             );
             assert_eq!(
-                bounds(center, distance.radius() + 1)
+                chunk_range(center, distance.radius() + halo)
                     .unwrap()
-                    .cover_at_level(CHUNK_LEVEL)
-                    .unwrap()
+                    .keys()
                     .count(),
                 distance.input_chunks()
             );
         }
     }
 
+    // 世界两端范围由同一 ChunkRange 裁剪，只包含合法 Chunk 身份。
     #[test]
-    fn 世界两端的需求只包含合法块且不构造越界上界() {
+    fn world_edge_ranges_contain_only_addressable_chunks() {
         for endpoint in [i64::MIN, i64::MAX] {
             for distance in [ViewDistance::new(32.0).unwrap(), ViewDistance::default()] {
                 let center = ChunkKey::containing(WorldPos::new(SpaceId(1), [endpoint; 3]));
-                let bounds = bounds(center, distance.radius()).unwrap();
-                assert!(bounds.contains(center.origin()));
-                assert_eq!(
-                    bounds.cover_at_level(CHUNK_LEVEL).unwrap().count(),
-                    (distance.radius() + 1).pow(3)
-                );
+                let range = chunk_range(center, distance.radius()).unwrap();
+                assert!(range.contains(center));
+                assert_eq!(range.keys().count(), (distance.radius() + 1).pow(3));
             }
+        }
+    }
+
+    // 已观察成员数必须与整个Chunk范围精确相等，少于或多于范围都未就绪。
+    #[test]
+    fn range_readiness_requires_the_exact_observed_count() {
+        let center = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        let range = ChunkRange::around(center, 1);
+
+        assert!(range_matches_count(&range, 27));
+        assert!(!range_matches_count(&range, 26));
+        assert!(!range_matches_count(&range, 28));
+    }
+
+    // 世界端点裁剪后的成员数仍按实际几何范围精确匹配。
+    #[test]
+    fn range_readiness_uses_the_clipped_world_edge_count() {
+        for endpoint in [i64::MIN, i64::MAX] {
+            let center = ChunkKey::containing(WorldPos::new(SpaceId(1), [endpoint; 3]));
+            let range = ChunkRange::around(center, 1);
+
+            assert!(range_matches_count(&range, 8));
+            assert!(!range_matches_count(&range, 27));
+        }
+    }
+
+    // 资源护栏按世界裁边后的实际目标数放行，不因名义半径裁小集合。
+    #[test]
+    fn target_collection_accepts_a_world_clipped_range_within_the_limit() {
+        for endpoint in [i64::MIN, i64::MAX] {
+            let center = ChunkKey::containing(WorldPos::new(SpaceId(1), [endpoint; 3]));
+            let range = ChunkRange::around(center, 2);
+            let targets = collect_range_targets(&range, 27).unwrap();
+
+            assert_eq!(targets.len(), 27);
         }
     }
 }
