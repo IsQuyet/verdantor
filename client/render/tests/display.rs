@@ -527,13 +527,23 @@ fn budget() -> DisplayBudget {
     }
 }
 fn await_mesh(display: &mut NaturalDisplay, key: ChunkKey) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    await_mesh_with_timeout(display, key, Duration::from_secs(10));
+}
+
+fn await_mesh_with_timeout(display: &mut NaturalDisplay, key: ChunkKey, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
     loop {
         display.advance(budget()).unwrap();
         if matches!(display.displayed(key), Lookup::Known(_)) {
             return;
         }
-        assert!(Instant::now() < deadline, "显示结果未及时准备");
+        assert!(
+            Instant::now() < deadline,
+            "显示结果未及时准备：timeout={timeout:?}, stats={:?}, issue={:?}, fault={:?}",
+            display.stats(),
+            display.issue(key),
+            display.fault(),
+        );
         thread::sleep(Duration::from_millis(1));
     }
 }
@@ -610,7 +620,8 @@ fn 输入整理缩小但自然版本未变时也能解除字节阻塞() {
             .submitted,
         1
     );
-    await_mesh(&mut display, key(0));
+    // 完整混材区块重建在并行负载下实测约需10.8秒，使用有界护栏容纳机器调度差异。
+    await_mesh_with_timeout(&mut display, key(0), Duration::from_mins(1));
 }
 
 #[test]
