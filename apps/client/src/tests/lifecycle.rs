@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     ffi::OsString,
     num::NonZeroUsize,
     path::PathBuf,
@@ -24,14 +24,14 @@ use render::{
     TerrainMaterial, TerrainResources, prepare_terrain_mesh,
 };
 use replica::{ClientSession, GroupId, SyncState, install_client};
-use space::{ChunkKey, ChunkRange, Frame, SpaceId};
+use space::{CELL_EDGE_METERS, CHUNK_EDGE_U8, ChunkKey, ChunkRange, Frame, SpaceId};
 use world_state::{RunEpoch, WorldId, WorldRun};
 
 use crate::{
     camera::{CameraFrame, FlyCamera},
     config::{
         CONTENT_GPU_BYTES, CONTENT_GPU_VERSIONS, ContentInput, Options, SCENE_ASSET_BYTES,
-        required_input_halo_chunks, window_title,
+        ViewDistance, required_input_halo_chunks, window_title,
     },
     runtime::{ClientRuntime, ShutdownReport},
     startup::{Integrated, start},
@@ -200,7 +200,13 @@ fn await_position(app: &mut App, center: [i64; 3]) {
 }
 
 fn await_mode(app: &mut App, mode: NaturalView) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    const FLOW_SAMPLE_CAPACITY: usize = 16;
+    const FLOW_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(30);
+    let mut sampled_at = Duration::ZERO;
+    let mut flow_history = VecDeque::with_capacity(FLOW_SAMPLE_CAPACITY);
     loop {
         app.update();
         let mut query = app
@@ -227,6 +233,19 @@ fn await_mode(app: &mut App, mode: NaturalView) {
             .count();
         let cpu = display.stats();
         let scene = world.resource::<NaturalScene>().stats();
+        let elapsed = started.elapsed();
+        if elapsed.saturating_sub(sampled_at) >= FLOW_SAMPLE_INTERVAL {
+            if let Some(snapshot) = world.resource::<ClientRuntime>().flow_snapshot(
+                world.resource::<ClientSession>(),
+                Some(world.resource::<NaturalScene>()),
+            ) {
+                if flow_history.len() == FLOW_SAMPLE_CAPACITY {
+                    flow_history.pop_front();
+                }
+                flow_history.push_back((elapsed, snapshot));
+            }
+            sampled_at = elapsed;
+        }
         let ready = cpu.meshes
             == world
                 .resource::<ClientRuntime>()
@@ -255,7 +274,11 @@ fn await_mode(app: &mut App, mode: NaturalView) {
         }
         assert!(
             Instant::now() < deadline,
-            "正式系统未完成显示模式切换和资产组回收，mode={mode:?} nonempty={nonempty} cpu={cpu:?} scene={scene:?}"
+            "正式系统未完成显示模式切换和资产组回收，mode={mode:?} nonempty={nonempty} cpu={cpu:?} scene={scene:?} flow={:?} history={flow_history:?}",
+            world.resource::<ClientRuntime>().flow_snapshot(
+                world.resource::<ClientSession>(),
+                Some(world.resource::<NaturalScene>()),
+            )
         );
         thread::sleep(Duration::from_millis(1));
     }
@@ -471,11 +494,18 @@ fn 正式系统按热键互切三种真实载荷且不替换确认世界() {
     let _application = APPLICATION_RUN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let options = Options::parse(["--mesher", "cubes"].map(OsString::from))
+    let mut options = Options::parse(["--mesher", "cubes"].map(OsString::from))
         .unwrap()
         .unwrap();
+    options.content = ContentInput::Packs(vec![
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../content/verdantor.base"),
+    ]);
+    options.view_distance = ViewDistance::new(f64::from(CHUNK_EDGE_U8) * CELL_EDGE_METERS).unwrap();
     assert_eq!(options.shading, ShadingMode::Content);
-    let (mut app, host, completed) = headless(options.mesher);
+    assert_eq!(options.view_distance.radius(), 1);
+    assert_eq!(options.view_distance.display_chunks(), 27);
+    assert_eq!(options.view_distance.input_chunks(), 125);
+    let (mut app, host, completed) = headless_options(&options);
     await_position(&mut app, [0; 3]);
     await_mode(&mut app, NaturalView::RawCubes);
     let confirmed = Arc::clone(
