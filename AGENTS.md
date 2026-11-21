@@ -81,13 +81,16 @@ Chunk 尺寸等空间派生常量由 space 提供实际需要的类型版本。�
 
 验证范围按本次改动及其实际依赖影响确定。执行前说明所选 package 与选择依据，测试、Clippy、格式和差异检查均限定在该范围。普通 commit 不触发完整门禁，共用 Workspace 或锁文件也不单独构成扩大范围的理由。完整门禁仅在 push、PR、发布或用户明确要求时执行。无关范围的诊断不作为本批阻塞，不据此要求其他会话修改。保留标准 `cargo test` 的测试与文档测试职责。
 
-定向验证使用以下命令，多个 package 可重复指定 `-p`，差异检查填写本批负责的路径：
+本地定向验证统一使用项目入口，每个 package 分别执行，差异检查填写本批负责的 workspace 相对路径。多个路径重复指定 `--path`：
 
 ```sh
-cargo test --locked -p <package>
-cargo clippy --locked -p <package> --all-targets --all-features --no-deps -- -D warnings
-cargo fmt -p <package> --check
-git diff --check -- <path>...
+cargo xtask verify-package -p <package> --path <workspace-relative-path>...
+```
+
+该入口依次执行所选 package 的标准 `cargo test`（含文档测试）、严格 Clippy、格式检查及指定路径的差异检查。无默认 feature 构建按本批影响另行验证：
+
+```sh
+cargo check --locked -p <package> --all-targets --no-default-features
 ```
 
 提交准备阶段使用 `git diff --cached --check` 检查本批暂存差异。完整门禁场景使用工作区范围的测试与 Clippy，以及 `cargo fmt --all --check` 和 `git diff --check`。
