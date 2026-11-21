@@ -245,9 +245,15 @@ mod tests {
     // 子命令非零退出时任务入口必须保留失败状态。
     #[test]
     fn run_commands_reports_non_success_status() {
+        #[cfg(windows)]
         let command = CommandSpec {
-            program: "cargo".into(),
-            args: vec!["--xtask-test-invalid-option".into()],
+            program: "cmd.exe".into(),
+            args: vec!["/C".into(), "exit 1".into()],
+        };
+        #[cfg(not(windows))]
+        let command = CommandSpec {
+            program: "sh".into(),
+            args: vec!["-c".into(), "exit 1".into()],
         };
         let error = run_commands(&workspace_root(), vec![command]).unwrap_err();
 
