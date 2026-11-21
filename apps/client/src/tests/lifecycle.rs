@@ -115,11 +115,14 @@ fn headless(mesher: NaturalView) -> (App, ServerHandle, mpsc::Receiver<ShutdownR
 
 fn headless_options(options: &Options) -> (App, ServerHandle, mpsc::Receiver<ShutdownReport>) {
     let Integrated {
-        session,
+        connection,
+        connector,
         display,
         host,
         threads,
     } = start(options).unwrap();
+    let crate::startup::ConnectedClient { session, receipt } = connection;
+    drop((connector, receipt));
     let bevy_workers = bevy::tasks::IoTaskPool::get().thread_num()
         + bevy::tasks::AsyncComputeTaskPool::get().thread_num()
         + bevy::tasks::ComputeTaskPool::get().thread_num();

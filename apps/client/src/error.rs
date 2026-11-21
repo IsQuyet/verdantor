@@ -1,5 +1,76 @@
 use std::fmt;
 
+/// 集成客户端启动与首次连接失败，保留原始原因及必要的宿主关闭故障。
+#[derive(Debug)]
+pub(crate) enum StartupError {
+    Capacity(std::num::TryFromIntError),
+    Content(content_io::LoadError),
+    Terrain(worldgen::MissingContent),
+    Io(std::io::Error),
+    Pool(rayon::ThreadPoolBuildError),
+    ServerConfig(ServerConfigError),
+    ClientConfig(ClientConfigError),
+    Host(host::StartError),
+    Display(render::DisplayError),
+    ConnectionFull,
+    ConnectionClosed,
+    Shutdown {
+        cause: Box<StartupError>,
+        fault: host::ServerFault,
+    },
+    ShutdownContext {
+        cause: Box<StartupError>,
+    },
+}
+
+impl fmt::Display for StartupError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Capacity(error) => write!(formatter, "启动容量无法表示：{error}"),
+            Self::Content(error) => write!(formatter, "内容加载失败：{error}"),
+            Self::Terrain(error) => write!(formatter, "地形装配失败：{error}"),
+            Self::Io(error) => write!(formatter, "计算线程预算不可用：{error}"),
+            Self::Pool(error) => write!(formatter, "共享计算池创建失败：{error}"),
+            Self::ServerConfig(error) => write!(formatter, "宿主配置失败：{error}"),
+            Self::ClientConfig(error) => write!(formatter, "客户端配置失败：{error}"),
+            Self::Host(error) => write!(formatter, "宿主启动失败：{error}"),
+            Self::Display(error) => write!(formatter, "显示域装配失败：{error}"),
+            Self::ConnectionFull => formatter.write_str("首次本地连接被宿主容量拒绝"),
+            Self::ConnectionClosed => formatter.write_str("首次本地连接时宿主已关闭接纳"),
+            Self::Shutdown { cause, fault } => {
+                write!(formatter, "{cause}；服务端关闭失败：{fault}")
+            }
+            Self::ShutdownContext { cause } => {
+                write!(formatter, "{cause}；当前线程无法等待服务端关闭")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StartupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Capacity(error) => Some(error),
+            Self::Content(error) => Some(error),
+            Self::Terrain(error) => Some(error),
+            Self::Io(error) => Some(error),
+            Self::Pool(error) => Some(error),
+            Self::ServerConfig(error) => Some(error),
+            Self::ClientConfig(error) => Some(error),
+            Self::Host(error) => Some(error),
+            Self::Display(error) => Some(error),
+            Self::ConnectionFull | Self::ConnectionClosed => None,
+            Self::Shutdown { cause, .. } | Self::ShutdownContext { cause } => Some(cause),
+        }
+    }
+}
+
+impl From<std::num::TryFromIntError> for StartupError {
+    fn from(error: std::num::TryFromIntError) -> Self {
+        Self::Capacity(error)
+    }
+}
+
 /// 应用层计算宿主容量与审计预算时的具体失败。
 #[derive(Debug)]
 pub(crate) enum ServerConfigError {

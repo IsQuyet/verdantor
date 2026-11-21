@@ -25,7 +25,7 @@ use crate::{
         Options, SCENE_ASSET_BYTES, ThreadBudget, window_title,
     },
     runtime::{ClientRuntime, ShutdownReport},
-    startup::{Integrated, start},
+    startup::{ConnectedClient, Integrated, start},
 };
 
 pub(crate) fn run(options: &Options) -> Result<(), Box<dyn Error>> {
@@ -39,11 +39,15 @@ pub(crate) fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         }
     }
     let Integrated {
-        session,
+        connection,
+        connector,
         display,
         host,
         threads,
     } = start(options)?;
+    let ConnectedClient { session, receipt } = connection;
+    let _connector = connector;
+    let _receipt = receipt;
     let (runtime, completed) = ClientRuntime::new(display, options);
     let outcome = catch_unwind(AssertUnwindSafe(move || {
         build_and_run(
