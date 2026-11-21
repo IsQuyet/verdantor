@@ -264,6 +264,107 @@ impl ServerTransport for CacheTransport {
     }
 }
 
+#[derive(Default)]
+struct InterestEvidence {
+    results: Mutex<Vec<net::InterestResponse>>,
+    received_results: Mutex<Vec<net::InterestResponse>>,
+    manifests: Mutex<Vec<net::BatchManifest>>,
+    installed: Mutex<Vec<net::BatchId>>,
+    cancelled: Mutex<Vec<SubscriptionId>>,
+    chunks_open: AtomicBool,
+}
+
+struct InterestTransport {
+    inner: LocalServer,
+    evidence: Arc<InterestEvidence>,
+}
+
+impl ServerTransport for InterestTransport {
+    fn payload_sharing(&self) -> PayloadSharing {
+        self.inner.payload_sharing()
+    }
+
+    fn try_send_control(
+        &mut self,
+        message: ServerControl,
+    ) -> Result<(), SendRejected<ServerControl>> {
+        let result = match &message {
+            ServerControl::InterestResult(response) => Some(**response),
+            _ => None,
+        };
+        let manifest = match &message {
+            ServerControl::Manifest(manifest) => Some(manifest.clone()),
+            _ => None,
+        };
+        self.inner.try_send_control(message)?;
+        if let Some(result) = result {
+            self.evidence.results.lock().unwrap().push(result);
+        }
+        if let Some(manifest) = manifest {
+            self.evidence.manifests.lock().unwrap().push(manifest);
+        }
+        Ok(())
+    }
+
+    fn try_send_chunk(&mut self, message: ChunkResult) -> Result<(), SendRejected<ChunkResult>> {
+        if !self.evidence.chunks_open.load(Ordering::Acquire) {
+            return Err(SendRejected::Full(message));
+        }
+        self.inner.try_send_chunk(message)
+    }
+
+    fn try_receive(&mut self, limits: net::ReceiveLimits) -> Result<ClientControl, ReceiveError> {
+        let message = self.inner.try_receive(limits)?;
+        match &message {
+            ClientControl::Installed { batch, .. } => {
+                self.evidence.installed.lock().unwrap().push(*batch);
+            }
+            ClientControl::Cancel(subscription) => {
+                self.evidence.cancelled.lock().unwrap().push(*subscription);
+            }
+            _ => {}
+        }
+        Ok(message)
+    }
+}
+
+struct InterestClientTransport {
+    inner: LocalClient,
+    evidence: Arc<InterestEvidence>,
+}
+
+impl ClientTransport for InterestClientTransport {
+    fn payload_sharing(&self) -> PayloadSharing {
+        self.inner.payload_sharing()
+    }
+
+    fn try_send(&mut self, message: ClientControl) -> Result<(), SendRejected<ClientControl>> {
+        self.inner.try_send(message)
+    }
+
+    fn try_receive_control(
+        &mut self,
+        limits: net::ReceiveLimits,
+    ) -> Result<ServerControl, ReceiveError> {
+        let message = self.inner.try_receive_control(limits)?;
+        if let ServerControl::InterestResult(response) = &message {
+            self.evidence
+                .received_results
+                .lock()
+                .unwrap()
+                .push(**response);
+        }
+        Ok(message)
+    }
+
+    fn try_receive_chunk(
+        &mut self,
+        limits: net::ReceiveLimits,
+    ) -> Result<ChunkResult, ReceiveError> {
+        self.inner.try_receive_chunk(limits)
+    }
+}
+
 struct CountedTerrain {
     base: TerrainGenerator,
     calls: Mutex<HashMap<ChunkKey, usize>>,
@@ -538,7 +639,7 @@ fn cache_config(world_run: WorldRun) -> ServerConfig {
 }
 
 fn cache_client(
-    transport: LocalClient,
+    transport: impl ClientTransport + Send + Sync + 'static,
     content: Arc<CompiledContent>,
     world_run: WorldRun,
     id: SessionId,
@@ -670,6 +771,65 @@ fn cache_connection(generator: Arc<CountedTerrain>, world_run: WorldRun) -> Cach
         handle,
         evidence,
         subscription,
+    }
+}
+
+fn interest_pair(config: &ServerConfig) -> (App, host::ServerHandle, Arc<InterestEvidence>) {
+    let generator = source(false);
+    let (transport, server) = connection(8);
+    let evidence = Arc::new(InterestEvidence::default());
+    let app = cache_client(
+        InterestClientTransport {
+            inner: transport,
+            evidence: Arc::clone(&evidence),
+        },
+        Arc::clone(generator.content()),
+        run(),
+        session(2),
+    );
+    let handle = spawn_server(
+        *config,
+        generator,
+        pool(),
+        vec![ServerConnection::new(
+            session(2),
+            InterestTransport {
+                inner: server,
+                evidence: Arc::clone(&evidence),
+            },
+        )],
+    )
+    .unwrap();
+    (app, handle, evidence)
+}
+
+fn await_interest_result(
+    app: &mut App,
+    evidence: &InterestEvidence,
+    subscription: SubscriptionId,
+    version: u64,
+) -> net::InterestResponse {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        app.update();
+        let client = app.world().resource::<ClientSession>();
+        assert_eq!(client.status(), ConnectionStatus::Online);
+        // 接收记录只在本次 update 的同步消费路径生成，避免用服务端入队代替客户端处理完成。
+        if let Some(response) = evidence
+            .received_results
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|response| {
+                response.subscription() == subscription
+                    && response.processed_version().get().get() == version
+            })
+            .copied()
+        {
+            return response;
+        }
+        assert!(Instant::now() < deadline, "观察请求未得到目标版本结果");
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -983,6 +1143,167 @@ fn periodic_audit_repairs_a_silent_held_ledger_drift_between_real_apps() {
             .iter()
             .all(|connection| connection.disconnected.is_none())
     );
+}
+
+// 容量拒绝保留有效批准与确认视图；释放其他需求后，同偏好保持合并，明确重试使用新版本获批。
+#[test]
+fn rejected_interest_preserves_the_view_until_an_explicit_retry_gets_capacity() {
+    let mut config = config();
+    config.residency.max_interest_work = count(27);
+    let (mut app, handle, evidence) = interest_pair(&config);
+    evidence.chunks_open.store(true, Ordering::Release);
+    app.add_systems(Update, adopt_ready.in_set(ClientSet::Adopt));
+    let sub = subscription(session(2), 1);
+    subscribe(&mut app, sub, 0, 0);
+    let other_group = GroupId(1);
+    let other = app
+        .world_mut()
+        .resource_mut::<ClientSession>()
+        .request(other_group, key(100), 0, 0, 0, 0)
+        .unwrap();
+    await_view(&mut app, VIEW_GROUP, sub, &[key(0)]);
+    await_view(&mut app, other_group, other, &[key(100)]);
+    let old = Arc::clone(confirmed(&app));
+    let approved = app
+        .world()
+        .resource::<ClientSession>()
+        .interest_approval(VIEW_GROUP)
+        .unwrap();
+    subscribe(&mut app, sub, 0, 1);
+    let rejected = await_interest_result(&mut app, &evidence, sub, 2);
+    assert_eq!(
+        rejected.outcome(),
+        net::InterestOutcome::Rejected(net::InterestRejection::Capacity)
+    );
+    assert_eq!(rejected.approved(), Some(approved));
+    let client = app.world().resource::<ClientSession>();
+    assert_eq!(client.status(), ConnectionStatus::Online);
+    assert_eq!(client.interest_approval(VIEW_GROUP), Some(approved));
+    assert!(Arc::ptr_eq(&old, confirmed(&app)));
+    assert_eq!(confirmed(&app).len(), 1);
+    assert!(
+        app.world_mut()
+            .resource_mut::<ClientSession>()
+            .cancel(other_group)
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !evidence.cancelled.lock().unwrap().contains(&other) {
+        app.update();
+        assert!(Instant::now() < deadline, "其他组需求未送达取消");
+        thread::sleep(Duration::from_millis(1));
+    }
+    subscribe(&mut app, sub, 0, 1);
+    app.update();
+    assert!(Arc::ptr_eq(&old, confirmed(&app)));
+    app.world_mut()
+        .resource_mut::<ClientSession>()
+        .retry_interest(VIEW_GROUP)
+        .unwrap();
+    let retried = await_interest_result(&mut app, &evidence, sub, 3);
+    assert_eq!(retried.outcome(), net::InterestOutcome::Accepted);
+    let current = retried.approved().unwrap();
+    assert_eq!(current.request_version().get().get(), 3);
+    assert_eq!(current.display_radius(), 1);
+    assert_eq!(
+        app.world()
+            .resource::<ClientSession>()
+            .interest_approval(VIEW_GROUP),
+        Some(current)
+    );
+    await_view(&mut app, VIEW_GROUP, sub, &interest_keys(key(0), 1));
+    assert!(matches!(old.snapshot(key(0)), Lookup::Known(_)));
+    assert!(evidence.results.lock().unwrap().iter().all(|response| {
+        response.subscription() != sub || response.processed_version().get().get() <= 3
+    }));
+    let report = handle.shutdown().wait().unwrap();
+    assert!(matches!(report.reason, ServerExitReason::Stopped));
+    assert!(report.connections[0].disconnected.is_none());
+}
+
+// 新批准先到且旧载荷背压时，旧批仍按冻结批准完整采用和 Installed，当前批准始终保持新版。
+#[test]
+fn an_old_frozen_batch_installs_after_a_new_approval_without_reverting_it() {
+    let (mut app, handle, evidence) = interest_pair(&config());
+    let sub = subscription(session(2), 1);
+    subscribe(&mut app, sub, 0, 1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let old = loop {
+        app.update();
+        if let Some(manifest) = evidence.manifests.lock().unwrap().first().cloned() {
+            break manifest;
+        }
+        assert!(Instant::now() < deadline, "旧批未冻结并发送清单");
+        thread::sleep(Duration::from_millis(1));
+    };
+    assert!(!old.required().is_empty());
+    subscribe(&mut app, sub, 10, 0);
+    let current = await_interest_result(&mut app, &evidence, sub, 2)
+        .approved()
+        .unwrap();
+    assert_eq!(current.center(), key(10));
+    assert_eq!(old.approval().center(), key(0));
+    assert!(old.required().iter().all(|&key| key != current.center()));
+    {
+        let mut client = app.world_mut().resource_mut::<ClientSession>();
+        assert!(
+            client
+                .prepare(VIEW_GROUP, Instant::now())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(client.replica(VIEW_GROUP).unwrap().confirmed().at(), None);
+    }
+    assert!(evidence.installed.lock().unwrap().is_empty());
+    evidence.chunks_open.store(true, Ordering::Release);
+    let candidate = loop {
+        app.update();
+        if let Some(candidate) = app
+            .world_mut()
+            .resource_mut::<ClientSession>()
+            .prepare(VIEW_GROUP, Instant::now())
+            .unwrap()
+        {
+            break candidate;
+        }
+        assert!(Instant::now() < deadline, "旧冻结目标未组成完整候选");
+        thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(candidate.id(), old.id());
+    assert_eq!(candidate.approval(), old.approval());
+    assert!(
+        old.required()
+            .iter()
+            .all(|&key| { matches!(candidate.view().snapshot(key), Lookup::Known(_)) })
+    );
+    {
+        let mut client = app.world_mut().resource_mut::<ClientSession>();
+        assert_eq!(client.interest_approval(VIEW_GROUP), Some(current));
+        assert_eq!(
+            client.adopt(VIEW_GROUP, candidate, Instant::now()).unwrap(),
+            AdoptOutcome::Applied(old.id())
+        );
+        assert_eq!(client.interest_approval(VIEW_GROUP), Some(current));
+    }
+    app.add_systems(Update, adopt_ready.in_set(ClientSet::Adopt));
+    await_view(&mut app, VIEW_GROUP, sub, &[key(10)]);
+    assert!(evidence.installed.lock().unwrap().contains(&old.id()));
+    assert!(
+        evidence
+            .manifests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|manifest| { manifest.id() != old.id() && manifest.approval() == current })
+    );
+    assert_eq!(
+        app.world()
+            .resource::<ClientSession>()
+            .interest_approval(VIEW_GROUP),
+        Some(current)
+    );
+    let report = handle.shutdown().wait().unwrap();
+    assert!(matches!(report.reason, ServerExitReason::Stopped));
+    assert!(report.connections[0].disconnected.is_none());
 }
 
 // 往返移动在同一订阅内替换真实目录，已离开区域卸载，持有的旧视图仍可读。
