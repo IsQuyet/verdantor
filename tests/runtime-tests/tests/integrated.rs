@@ -16,8 +16,8 @@ use bevy_app::{App, Update};
 use bevy_ecs::{prelude::ResMut, schedule::IntoScheduleConfigs};
 use content::{CompiledContent, ContentChunk, ContentRuleError, PackSource, compile};
 use host::{
-    DisconnectReason, ServerConfig, ServerConnection, ServerExitReason, ServerFault, SessionLimits,
-    StartError, TickBudget, spawn_server,
+    ConnectionEnd, ConnectionReceipt, DisconnectReason, ServerConfig, ServerExitReason,
+    ServerFault, SessionLimits, StartError, TickBudget, spawn_server,
 };
 use net::{
     ChunkResult, ClientControl, ClientTransport, LocalClient, LocalLimits, LocalServer,
@@ -434,9 +434,6 @@ fn run() -> WorldRun {
         epoch: RunEpoch::FIRST,
     }
 }
-fn session(value: u128) -> SessionId {
-    SessionId::new(uuid::Uuid::from_u128(value))
-}
 fn subscription(session: SessionId, serial: u64) -> SubscriptionId {
     SubscriptionId::new(session, NonZeroU64::new(serial).unwrap())
 }
@@ -659,6 +656,7 @@ struct CachePair {
     current: App,
     handle: host::ServerHandle,
     evidence: Arc<CacheEvidence>,
+    receipts: [ConnectionReceipt; 2],
 }
 
 fn cache_pair() -> CachePair {
@@ -678,33 +676,26 @@ fn cache_pair() -> CachePair {
     let (old_transport, old_server) = connection(8);
     let (new_transport, new_server) = connection(8);
     let evidence = Arc::new(CacheEvidence::default());
+    let handle = spawn_server(cache_config(run()), Arc::clone(&generator), pool()).unwrap();
+    let previous_receipt = handle.acceptor().accept(old_server).unwrap();
     let mut previous = client(
         old_transport,
         Arc::clone(generator.content()),
-        subscription(session(2), 1),
+        subscription(previous_receipt.session(), 1),
     );
+    let current_receipt = handle
+        .acceptor()
+        .accept(CacheTransport {
+            inner: new_server,
+            evidence: Arc::clone(&evidence),
+        })
+        .unwrap();
     let current = cache_client(
         new_transport,
         Arc::clone(generator.content()),
         run(),
-        session(3),
+        current_receipt.session(),
     );
-    let handle = spawn_server(
-        cache_config(run()),
-        Arc::clone(&generator),
-        pool(),
-        vec![
-            ServerConnection::new(session(2), old_server),
-            ServerConnection::new(
-                session(3),
-                CacheTransport {
-                    inner: new_server,
-                    evidence: Arc::clone(&evidence),
-                },
-            ),
-        ],
-    )
-    .unwrap();
     let sub = previous
         .world_mut()
         .resource_mut::<ClientSession>()
@@ -717,6 +708,7 @@ fn cache_pair() -> CachePair {
         current,
         handle,
         evidence,
+        receipts: [previous_receipt, current_receipt],
     }
 }
 
@@ -741,66 +733,62 @@ struct CacheConnection {
     handle: host::ServerHandle,
     evidence: Arc<CacheEvidence>,
     subscription: SubscriptionId,
+    receipt: ConnectionReceipt,
 }
 
 fn cache_connection(generator: Arc<CountedTerrain>, world_run: WorldRun) -> CacheConnection {
     let (transport, server) = connection(8);
     let evidence = Arc::new(CacheEvidence::default());
-    let subscription = subscription(session(4), 1);
-    let app = cache_client(
-        transport,
-        Arc::clone(generator.content()),
-        world_run,
-        subscription.session(),
-    );
-    let handle = spawn_server(
-        cache_config(world_run),
-        generator,
-        pool(),
-        vec![ServerConnection::new(
-            subscription.session(),
-            CacheTransport {
-                inner: server,
-                evidence: Arc::clone(&evidence),
-            },
-        )],
-    )
-    .unwrap();
+    let content = Arc::clone(generator.content());
+    let handle = spawn_server(cache_config(world_run), generator, pool()).unwrap();
+    let receipt = handle
+        .acceptor()
+        .accept(CacheTransport {
+            inner: server,
+            evidence: Arc::clone(&evidence),
+        })
+        .unwrap();
+    let subscription = subscription(receipt.session(), 1);
+    let app = cache_client(transport, content, world_run, receipt.session());
     CacheConnection {
         app,
         handle,
         evidence,
         subscription,
+        receipt,
     }
 }
 
-fn interest_pair(config: &ServerConfig) -> (App, host::ServerHandle, Arc<InterestEvidence>) {
+fn interest_pair(
+    config: &ServerConfig,
+) -> (
+    App,
+    host::ServerHandle,
+    Arc<InterestEvidence>,
+    ConnectionReceipt,
+) {
     let generator = source(false);
+    let content = Arc::clone(generator.content());
     let (transport, server) = connection(8);
     let evidence = Arc::new(InterestEvidence::default());
+    let handle = spawn_server(*config, generator, pool()).unwrap();
+    let receipt = handle
+        .acceptor()
+        .accept(InterestTransport {
+            inner: server,
+            evidence: Arc::clone(&evidence),
+        })
+        .unwrap();
     let app = cache_client(
         InterestClientTransport {
             inner: transport,
             evidence: Arc::clone(&evidence),
         },
-        Arc::clone(generator.content()),
+        content,
         run(),
-        session(2),
+        receipt.session(),
     );
-    let handle = spawn_server(
-        *config,
-        generator,
-        pool(),
-        vec![ServerConnection::new(
-            session(2),
-            InterestTransport {
-                inner: server,
-                evidence: Arc::clone(&evidence),
-            },
-        )],
-    )
-    .unwrap();
-    (app, handle, evidence)
+    (app, handle, evidence, receipt)
 }
 
 fn await_interest_result(
@@ -892,6 +880,7 @@ fn restarted_server_rebinds_cached_payloads_before_atomic_adoption() {
         handle,
         evidence,
         subscription: sub,
+        receipt,
     } = cache_connection(generator, world_run);
     {
         let mut client = app.world_mut().resource_mut::<ClientSession>();
@@ -933,8 +922,7 @@ fn restarted_server_rebinds_cached_payloads_before_atomic_adoption() {
     await_cache_install(&mut app, &evidence, *batches.last().unwrap());
     let report = handle.shutdown().wait().unwrap();
     assert!(matches!(report.reason, ServerExitReason::Stopped));
-    assert_eq!(report.connections.len(), 1);
-    assert!(report.connections[0].disconnected.is_none());
+    assert!(matches!(receipt.end(), Some(ConnectionEnd::HostEnded)));
     assert_eq!(
         evidence.installed.lock().unwrap().as_slice(),
         batches.as_slice()
@@ -975,6 +963,7 @@ fn a_new_session_repairs_only_the_corrupted_cache_entry_in_the_frozen_batch() {
         mut current,
         handle,
         evidence,
+        receipts,
         ..
     } = cache_pair();
     let old = Arc::clone(confirmed(&previous));
@@ -995,7 +984,7 @@ fn a_new_session_repairs_only_the_corrupted_cache_entry_in_the_frozen_batch() {
         };
         cache.try_insert(cached).unwrap();
     }
-    let sub = subscription(session(3), 1);
+    let sub = subscription(receipts[1].session(), 1);
     {
         let mut client = current.world_mut().resource_mut::<ClientSession>();
         client.import_cache(cache).unwrap();
@@ -1033,10 +1022,9 @@ fn a_new_session_repairs_only_the_corrupted_cache_entry_in_the_frozen_batch() {
     let report = handle.shutdown().wait().unwrap();
     assert!(matches!(report.reason, ServerExitReason::Stopped));
     assert!(
-        report
-            .connections
+        receipts
             .iter()
-            .all(|connection| connection.disconnected.is_none())
+            .all(|receipt| matches!(receipt.end(), Some(ConnectionEnd::HostEnded)))
     );
     let repaired = (batch, damaged, original.revision_id());
     assert_eq!(evidence.repairs.lock().unwrap().as_slice(), [repaired]);
@@ -1065,7 +1053,7 @@ fn a_new_session_repairs_only_the_corrupted_cache_entry_in_the_frozen_batch() {
     );
     assert_eq!(
         confirmed(&previous).subscription(),
-        subscription(session(2), 1)
+        subscription(receipts[0].session(), 1)
     );
 }
 
@@ -1075,25 +1063,20 @@ fn periodic_audit_repairs_a_silent_held_ledger_drift_between_real_apps() {
     let generator = source(false);
     let (transport, server) = connection(8);
     let evidence = Arc::new(AuditEvidence::default());
-    let sub = subscription(session(2), 1);
-    let mut app = client(transport, Arc::clone(generator.content()), sub);
     let mut cfg = config();
     cfg.sessions.audit.interval = Duration::from_millis(10);
     cfg.sessions.audit.entries_per_tick_per_connection = count(1);
     cfg.sessions.audit.page_entries = std::num::NonZeroU32::MIN;
-    let handle = spawn_server(
-        cfg,
-        Arc::clone(&generator),
-        pool(),
-        vec![ServerConnection::new(
-            session(2),
-            LedgerDriftTransport {
-                inner: server,
-                evidence: Arc::clone(&evidence),
-            },
-        )],
-    )
-    .unwrap();
+    let handle = spawn_server(cfg, Arc::clone(&generator), pool()).unwrap();
+    let receipt = handle
+        .acceptor()
+        .accept(LedgerDriftTransport {
+            inner: server,
+            evidence: Arc::clone(&evidence),
+        })
+        .unwrap();
+    let sub = subscription(receipt.session(), 1);
+    let mut app = client(transport, Arc::clone(generator.content()), sub);
     let keys = interest_keys(key(0), 1);
     subscribe(&mut app, sub, 0, 1);
     await_view(&mut app, VIEW_GROUP, sub, &keys);
@@ -1137,12 +1120,7 @@ fn periodic_audit_repairs_a_silent_held_ledger_drift_between_real_apps() {
     assert_eq!(confirmed(&app).at(), Some(before.at()));
     let report = handle.shutdown().wait().unwrap();
     assert!(matches!(report.reason, ServerExitReason::Stopped));
-    assert!(
-        report
-            .connections
-            .iter()
-            .all(|connection| connection.disconnected.is_none())
-    );
+    assert!(matches!(receipt.end(), Some(ConnectionEnd::HostEnded)));
 }
 
 // 容量拒绝保留有效批准与确认视图；释放其他需求后，同偏好保持合并，明确重试使用新版本获批。
@@ -1150,10 +1128,10 @@ fn periodic_audit_repairs_a_silent_held_ledger_drift_between_real_apps() {
 fn rejected_interest_preserves_the_view_until_an_explicit_retry_gets_capacity() {
     let mut config = config();
     config.residency.max_interest_work = count(27);
-    let (mut app, handle, evidence) = interest_pair(&config);
+    let (mut app, handle, evidence, receipt) = interest_pair(&config);
     evidence.chunks_open.store(true, Ordering::Release);
     app.add_systems(Update, adopt_ready.in_set(ClientSet::Adopt));
-    let sub = subscription(session(2), 1);
+    let sub = subscription(receipt.session(), 1);
     subscribe(&mut app, sub, 0, 0);
     let other_group = GroupId(1);
     let other = app
@@ -1217,14 +1195,14 @@ fn rejected_interest_preserves_the_view_until_an_explicit_retry_gets_capacity() 
     }));
     let report = handle.shutdown().wait().unwrap();
     assert!(matches!(report.reason, ServerExitReason::Stopped));
-    assert!(report.connections[0].disconnected.is_none());
+    assert!(matches!(receipt.end(), Some(ConnectionEnd::HostEnded)));
 }
 
 // 新批准先到且旧载荷背压时，旧批仍按冻结批准完整采用和 Installed，当前批准始终保持新版。
 #[test]
 fn an_old_frozen_batch_installs_after_a_new_approval_without_reverting_it() {
-    let (mut app, handle, evidence) = interest_pair(&config());
-    let sub = subscription(session(2), 1);
+    let (mut app, handle, evidence, receipt) = interest_pair(&config());
+    let sub = subscription(receipt.session(), 1);
     subscribe(&mut app, sub, 0, 1);
     let deadline = Instant::now() + Duration::from_secs(10);
     let old = loop {
@@ -1303,7 +1281,7 @@ fn an_old_frozen_batch_installs_after_a_new_approval_without_reverting_it() {
     );
     let report = handle.shutdown().wait().unwrap();
     assert!(matches!(report.reason, ServerExitReason::Stopped));
-    assert!(report.connections[0].disconnected.is_none());
+    assert!(matches!(receipt.end(), Some(ConnectionEnd::HostEnded)));
 }
 
 // 往返移动在同一订阅内替换真实目录，已离开区域卸载，持有的旧视图仍可读。
@@ -1311,15 +1289,10 @@ fn an_old_frozen_batch_installs_after_a_new_approval_without_reverting_it() {
 fn moving_interest_reuses_subscription_and_preserves_old_view() {
     let generator = source(false);
     let (transport, server) = connection(8);
-    let sub = subscription(session(2), 1);
+    let handle = spawn_server(config(), Arc::clone(&generator), pool()).unwrap();
+    let receipt = handle.acceptor().accept(server).unwrap();
+    let sub = subscription(receipt.session(), 1);
     let mut app = client(transport, Arc::clone(generator.content()), sub);
-    let handle = spawn_server(
-        config(),
-        Arc::clone(&generator),
-        pool(),
-        vec![ServerConnection::new(session(2), server)],
-    )
-    .unwrap();
     subscribe(&mut app, sub, 0, 1);
     await_view(&mut app, VIEW_GROUP, sub, &interest_keys(key(0), 1));
     let old = Arc::clone(confirmed(&app));
@@ -1336,7 +1309,7 @@ fn moving_interest_reuses_subscription_and_preserves_old_view() {
     let report = handle.shutdown().wait().unwrap();
     assert!(matches!(report.reason, ServerExitReason::Stopped));
     assert!(report.ticks > 0);
-    assert!(report.connections[0].disconnected.is_none());
+    assert!(matches!(receipt.end(), Some(ConnectionEnd::HostEnded)));
     assert_eq!(Arc::strong_count(&generator), 1);
 }
 
@@ -1344,10 +1317,12 @@ fn moving_interest_reuses_subscription_and_preserves_old_view() {
 fn 控制通知受阻后仍供给所有组的最新需求而非重放全部移动() {
     let generator = source(false);
     let (transport, server) = connection(1);
+    let handle = spawn_server(config(), Arc::clone(&generator), pool()).unwrap();
+    let receipt = handle.acceptor().accept(server).unwrap();
     let mut app = client(
         transport,
         Arc::clone(generator.content()),
-        subscription(session(2), 1),
+        subscription(receipt.session(), 1),
     );
     let moving_group = GroupId(10);
     let first = app
@@ -1355,7 +1330,7 @@ fn 控制通知受阻后仍供给所有组的最新需求而非重放全部移�
         .resource_mut::<ClientSession>()
         .request(moving_group, key(0), 0, 0, 0, 0)
         .unwrap();
-    assert_eq!(first, subscription(session(2), 1));
+    assert_eq!(first, subscription(receipt.session(), 1));
     app.update();
     let mut latest = first;
     for x in 1..=1000 {
@@ -1373,13 +1348,6 @@ fn 控制通知受阻后仍供给所有组的最新需求而非重放全部移�
         .unwrap();
     app.update();
     assert_eq!(app.world().resource::<ClientSession>().group_count(), 2);
-    let handle = spawn_server(
-        config(),
-        Arc::clone(&generator),
-        pool(),
-        vec![ServerConnection::new(session(2), server)],
-    )
-    .unwrap();
     assert_eq!(latest, first);
     await_view(&mut app, moving_group, latest, &[key(1000)]);
     await_view(&mut app, other_group, other, &[key(-1)]);
@@ -1401,7 +1369,7 @@ fn 控制通知受阻后仍供给所有组的最新需求而非重放全部移�
     drop(calls);
     let report = handle.shutdown().wait().unwrap();
     assert!(matches!(report.reason, ServerExitReason::Stopped));
-    assert!(report.connections[0].disconnected.is_none());
+    assert!(matches!(receipt.end(), Some(ConnectionEnd::HostEnded)));
 }
 
 #[test]
@@ -1409,27 +1377,20 @@ fn 慢连接有界退出而其他连接继续取得最新需求() {
     let generator = source(false);
     let (mut slow, slow_server) = connection(1);
     let (fast, fast_server) = connection(8);
-    let slow_sub = subscription(session(2), 1);
+    let mut cfg = config();
+    cfg.sessions.batch_max_age = Duration::from_secs(1);
+    let handle = spawn_server(cfg, Arc::clone(&generator), pool()).unwrap();
+    let slow_receipt = handle.acceptor().accept(slow_server).unwrap();
+    let fast_receipt = handle.acceptor().accept(fast_server).unwrap();
+    let slow_sub = subscription(slow_receipt.session(), 1);
     slow.try_send(ClientControl::Subscribe {
         subscription: slow_sub,
         request: interest_request(key(0), 1, 1),
     })
     .unwrap();
-    let sub = subscription(session(3), 1);
+    let sub = subscription(fast_receipt.session(), 1);
     let mut app = client(fast, Arc::clone(generator.content()), sub);
     subscribe(&mut app, sub, 4, 1);
-    let mut cfg = config();
-    cfg.sessions.batch_max_age = Duration::from_secs(1);
-    let handle = spawn_server(
-        cfg,
-        Arc::clone(&generator),
-        pool(),
-        vec![
-            ServerConnection::new(session(2), slow_server),
-            ServerConnection::new(session(3), fast_server),
-        ],
-    )
-    .unwrap();
     await_view(&mut app, VIEW_GROUP, sub, &interest_keys(key(4), 1));
     let before = handle.completed_ticks();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1448,10 +1409,10 @@ fn 慢连接有界退出而其他连接继续取得最新需求() {
     let report = handle.shutdown().wait().unwrap();
     assert!(matches!(report.reason, ServerExitReason::Stopped));
     assert!(matches!(
-        report.connections[0].disconnected,
-        Some(DisconnectReason::TimedOut)
+        slow_receipt.end(),
+        Some(ConnectionEnd::Disconnected(DisconnectReason::TimedOut))
     ));
-    assert!(report.connections[1].disconnected.is_none());
+    assert!(matches!(fast_receipt.end(), Some(ConnectionEnd::HostEnded)));
 }
 
 #[test]
@@ -1489,27 +1450,20 @@ fn 连接交付容量失败不使其他连接或世界运行失败() {
     assert!(initial_delivery_bytes(surface) > budget);
     let (mut large, large_server) = connection(8);
     let (fast, fast_server) = connection(8);
+    let mut cfg = config();
+    cfg.sessions.pending_payload_bytes = count(budget);
+    let handle = spawn_server(cfg, Arc::clone(&generator), pool()).unwrap();
+    let large_receipt = handle.acceptor().accept(large_server).unwrap();
+    let fast_receipt = handle.acceptor().accept(fast_server).unwrap();
     large
         .try_send(ClientControl::Subscribe {
-            subscription: subscription(session(2), 1),
+            subscription: subscription(large_receipt.session(), 1),
             request: interest_request(surface, 0, 1),
         })
         .unwrap();
-    let sub = subscription(session(3), 1);
+    let sub = subscription(fast_receipt.session(), 1);
     let mut app = client(fast, Arc::clone(generator.content()), sub);
     subscribe(&mut app, sub, 4, 0);
-    let mut cfg = config();
-    cfg.sessions.pending_payload_bytes = count(budget);
-    let handle = spawn_server(
-        cfg,
-        generator,
-        pool(),
-        vec![
-            ServerConnection::new(session(2), large_server),
-            ServerConnection::new(session(3), fast_server),
-        ],
-    )
-    .unwrap();
     await_view(&mut app, VIEW_GROUP, sub, &[key(4)]);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -1525,29 +1479,24 @@ fn 连接交付容量失败不使其他连接或世界运行失败() {
     let report = handle.shutdown().wait().unwrap();
     assert!(matches!(report.reason, ServerExitReason::Stopped));
     assert!(matches!(
-        report.connections[0].disconnected,
-        Some(DisconnectReason::Capacity)
+        large_receipt.end(),
+        Some(ConnectionEnd::Disconnected(DisconnectReason::Capacity))
     ));
-    assert!(report.connections[1].disconnected.is_none());
+    assert!(matches!(fast_receipt.end(), Some(ConnectionEnd::HostEnded)));
 }
 
 #[test]
 fn 生成致命故障结束运行并在返回前释放生成器() {
     let generator = source(true);
     let (mut client, server) = connection(8);
+    let handle = spawn_server(config(), Arc::clone(&generator), pool()).unwrap();
+    let receipt = handle.acceptor().accept(server).unwrap();
     client
         .try_send(ClientControl::Subscribe {
-            subscription: subscription(session(2), 1),
+            subscription: subscription(receipt.session(), 1),
             request: interest_request(key(0), 1, 0),
         })
         .unwrap();
-    let handle = spawn_server(
-        config(),
-        Arc::clone(&generator),
-        pool(),
-        vec![ServerConnection::new(session(2), server)],
-    )
-    .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !matches!(
         client.try_receive_control(receive_limits()),
@@ -1572,19 +1521,14 @@ fn 工作线程直接丢弃句柄不会等待正在执行的生成任务() {
     let held = Arc::downgrade(&generator);
     let shared = pool();
     let (mut client, server) = connection(8);
+    let handle = spawn_server(config(), generator, Arc::clone(&shared)).unwrap();
+    let receipt = handle.acceptor().accept(server).unwrap();
     client
         .try_send(ClientControl::Subscribe {
-            subscription: subscription(session(2), 1),
+            subscription: subscription(receipt.session(), 1),
             request: interest_request(key(0), 0, 0),
         })
         .unwrap();
-    let handle = spawn_server(
-        config(),
-        generator,
-        Arc::clone(&shared),
-        vec![ServerConnection::new(session(2), server)],
-    )
-    .unwrap();
     started.recv_timeout(Duration::from_secs(5)).unwrap();
     let (finished, receiver) = mpsc::channel();
     shared.spawn(move || {
@@ -1608,20 +1552,15 @@ fn stopping_closes_connections_before_waiting_for_generation() {
     let release = ReleaseGate(Arc::clone(&gate));
     let generator = source_with(false, Some(Arc::clone(&gate)));
     let (mut client, server) = connection(8);
-    let sub = subscription(session(2), 1);
+    let handle = spawn_server(config(), Arc::clone(&generator), pool()).unwrap();
+    let receipt = handle.acceptor().accept(server).unwrap();
+    let sub = subscription(receipt.session(), 1);
     client
         .try_send(ClientControl::Subscribe {
             subscription: sub,
             request: interest_request(key(0), 0, 0),
         })
         .unwrap();
-    let handle = spawn_server(
-        config(),
-        Arc::clone(&generator),
-        pool(),
-        vec![ServerConnection::new(session(2), server)],
-    )
-    .unwrap();
     started.recv_timeout(Duration::from_secs(5)).unwrap();
     handle.request_stop();
     let (finished, receiver) = mpsc::channel();
@@ -1659,9 +1598,8 @@ fn stopping_closes_connections_before_waiting_for_generation() {
     let report = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
     waiter.join().unwrap();
     assert!(matches!(report.reason, ServerExitReason::Stopped));
-    assert_eq!(report.connections.len(), 1);
-    assert_eq!(report.connections[0].session, session(2));
-    assert!(report.connections[0].disconnected.is_none());
+    assert_eq!(receipt.session(), sub.session());
+    assert!(matches!(receipt.end(), Some(ConnectionEnd::HostEnded)));
     assert_eq!(Arc::strong_count(&generator), 1);
 }
 
@@ -1674,25 +1612,20 @@ fn simulation_failure_closes_connections_before_waiting_for_generation() {
     let panic = Arc::new(AtomicBool::new(false));
     let (triggered, occurred) = mpsc::channel();
     let (mut client, server) = connection(8);
-    let sub = subscription(session(2), 1);
+    let transport = PanickingTransport {
+        inner: server,
+        panic: Arc::clone(&panic),
+        triggered,
+    };
+    let handle = spawn_server(config(), Arc::clone(&generator), pool()).unwrap();
+    let receipt = handle.acceptor().accept(transport).unwrap();
+    let sub = subscription(receipt.session(), 1);
     client
         .try_send(ClientControl::Subscribe {
             subscription: sub,
             request: interest_request(key(0), 0, 0),
         })
         .unwrap();
-    let transport = PanickingTransport {
-        inner: server,
-        panic: Arc::clone(&panic),
-        triggered,
-    };
-    let handle = spawn_server(
-        config(),
-        Arc::clone(&generator),
-        pool(),
-        vec![ServerConnection::new(session(2), transport)],
-    )
-    .unwrap();
     started.recv_timeout(Duration::from_secs(5)).unwrap();
     panic.store(true, Ordering::Release);
     occurred.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1732,9 +1665,8 @@ fn simulation_failure_closes_connections_before_waiting_for_generation() {
     assert!(
         matches!(report.reason, ServerExitReason::Failed(ServerFault::Panic(ref message)) if message.contains("模拟线程传输故障注入"))
     );
-    assert_eq!(report.connections.len(), 1);
-    assert_eq!(report.connections[0].session, session(2));
-    assert!(report.connections[0].disconnected.is_none());
+    assert_eq!(receipt.session(), sub.session());
+    assert!(matches!(receipt.end(), Some(ConnectionEnd::HostEnded)));
     assert_eq!(Arc::strong_count(&generator), 1);
 }
 
@@ -1742,19 +1674,10 @@ fn simulation_failure_closes_connections_before_waiting_for_generation() {
 fn 负坐标与远坐标的确认载荷与服务端真实生成逐点一致() {
     let generator = source(false);
     let (transport, server) = connection(8);
-    let mut app = client(
-        transport,
-        Arc::clone(generator.content()),
-        subscription(session(2), 1),
-    );
-    let handle = spawn_server(
-        config(),
-        Arc::clone(&generator),
-        pool(),
-        vec![ServerConnection::new(session(2), server)],
-    )
-    .unwrap();
-    let sub = subscription(session(2), 1);
+    let handle = spawn_server(config(), Arc::clone(&generator), pool()).unwrap();
+    let receipt = handle.acceptor().accept(server).unwrap();
+    let sub = subscription(receipt.session(), 1);
+    let mut app = client(transport, Arc::clone(generator.content()), sub);
     for coords in [[-1, -1, 0], [1_i64 << 50, -1, 0]] {
         let key = ChunkKey::new(SpaceId(1), coords).unwrap();
         let requested = app
@@ -1789,7 +1712,7 @@ fn 负坐标与远坐标的确认载荷与服务端真实生成逐点一致() {
 fn 停止会唤醒长_tick等待而不是等到下一个_tick() {
     let mut cfg = config();
     cfg.tick_interval = Duration::from_mins(1);
-    let handle = spawn_server(cfg, source(false), pool(), vec![]).unwrap();
+    let handle = spawn_server(cfg, source(false), pool()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while handle.completed_ticks() == 0 {
         assert!(Instant::now() < deadline);
@@ -1803,27 +1726,14 @@ fn 停止会唤醒长_tick等待而不是等到下一个_tick() {
     assert!(matches!(report.reason, ServerExitReason::Stopped));
 }
 
+// 启动校验在创建宿主前拒绝零 tick 间隔。
 #[test]
-fn 启动校验拒绝零间隔与重复连接身份() {
+fn startup_rejects_a_zero_tick_interval() {
     let mut cfg = config();
     cfg.tick_interval = Duration::ZERO;
     assert!(matches!(
-        spawn_server(cfg, source(false), pool(), vec![]),
+        spawn_server(cfg, source(false), pool()),
         Err(StartError::InvalidConfiguration)
-    ));
-    let (_left, left) = connection(1);
-    let (_right, right) = connection(1);
-    assert!(matches!(
-        spawn_server(
-            config(),
-            source(false),
-            pool(),
-            vec![
-                ServerConnection::new(session(2), left),
-                ServerConnection::new(session(2), right)
-            ]
-        ),
-        Err(StartError::DuplicateSession)
     ));
 }
 
@@ -1867,21 +1777,16 @@ fn 共享池内关闭句柄不会等待本池而能移交池外等待() {
     let shared = Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap());
     let worker_pool = Arc::clone(&shared);
     let (mut client, server) = connection(8);
-    client
-        .try_send(ClientControl::Subscribe {
-            subscription: subscription(session(2), 1),
-            request: interest_request(key(0), 1, 0),
-        })
-        .unwrap();
     let (sender, receiver) = mpsc::channel();
     shared.spawn(move || {
-        let handle = spawn_server(
-            config(),
-            source(false),
-            worker_pool,
-            vec![ServerConnection::new(session(2), server)],
-        )
-        .unwrap();
+        let handle = spawn_server(config(), source(false), worker_pool).unwrap();
+        let receipt = handle.acceptor().accept(server).unwrap();
+        client
+            .try_send(ClientControl::Subscribe {
+                subscription: subscription(receipt.session(), 1),
+                request: interest_request(key(0), 1, 0),
+            })
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while handle.completed_ticks() < 2 {
             assert!(Instant::now() < deadline);

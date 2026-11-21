@@ -11,10 +11,10 @@ use bevy_app::{App, Update};
 use bevy_ecs::{prelude::ResMut, schedule::IntoScheduleConfigs};
 use content::{PackSource, compile};
 use host::{
-    ServerConfig, ServerConnection, ServerExitReason, ServerHandle, SessionLimits, TickBudget,
-    spawn_server,
+    ConnectionEnd, ConnectionReceipt, ServerConfig, ServerExitReason, ServerHandle, SessionLimits,
+    TickBudget, spawn_server,
 };
-use net::{LocalLimits, QueueLimits, SessionId, local_connection};
+use net::{LocalLimits, QueueLimits, local_connection};
 use rayon::ThreadPoolBuilder;
 use render::{DisplayBudget, DisplayGroupId, DisplayLimits, NaturalDisplay, prepare_natural_mesh};
 use replica::{
@@ -118,8 +118,7 @@ fn client_limits() -> ClientLimits {
         replica,
     }
 }
-fn setup(run: WorldRun) -> (App, ServerHandle, Arc<TerrainGenerator>) {
-    let session = SessionId::new(uuid::Uuid::from_u128(12));
+fn setup(run: WorldRun) -> (App, ServerHandle, Arc<TerrainGenerator>, ConnectionReceipt) {
     let pack = PackSource::parse(
         include_str!("../../../content/verdantor.base/manifest.json"),
         include_str!("../../../content/verdantor.base/definitions.json"),
@@ -148,9 +147,10 @@ fn setup(run: WorldRun) -> (App, ServerHandle, Arc<TerrainGenerator>) {
         server_config(run),
         Arc::clone(&generator),
         Arc::clone(&shared),
-        vec![ServerConnection::new(session, server)],
     )
     .unwrap();
+    let receipt = host.acceptor().accept(server).unwrap();
+    let session = receipt.session();
     let mut app = App::new();
     install_client(
         &mut app,
@@ -171,7 +171,7 @@ fn setup(run: WorldRun) -> (App, ServerHandle, Arc<TerrainGenerator>) {
         },
     ));
     app.add_systems(Update, display.after(ClientSet::Adopt));
-    (app, host, generator)
+    (app, host, generator, receipt)
 }
 
 fn confirmed(app: &App) -> &Arc<replica::ConfirmedView> {
@@ -189,7 +189,7 @@ fn moving_confirmed_neighborhoods_supply_real_meshes_on_shared_compute_pool() {
         world: WorldId::new(uuid::Uuid::from_u128(11)),
         epoch: RunEpoch::FIRST,
     };
-    let (mut app, host, generator) = setup(run);
+    let (mut app, host, generator, receipt) = setup(run);
     let mut held = None;
     for (cycle, x) in [0, 2].into_iter().enumerate() {
         let center = roots(x)[1];
@@ -281,6 +281,6 @@ fn moving_confirmed_neighborhoods_supply_real_meshes_on_shared_compute_pool() {
     assert!(display.shutdown().wait().unwrap().fault.is_none());
     let report = host.shutdown().wait().unwrap();
     assert!(matches!(report.reason, ServerExitReason::Stopped));
-    assert!(report.connections[0].disconnected.is_none());
+    assert!(matches!(receipt.end(), Some(ConnectionEnd::HostEnded)));
     assert_eq!(Arc::strong_count(&generator), 1);
 }
