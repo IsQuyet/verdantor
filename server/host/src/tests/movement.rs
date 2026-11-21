@@ -35,16 +35,15 @@ fn rotating_missing_members_keep_a_healthy_stream_across_many_batch_ages() {
         }
         let x = i64::from(step);
         let at = base + span * step;
-        client
-            .try_send(ClientControl::UpdateInterest {
-                subscription,
-                load: bounds(x, x + 1),
-                retention: bounds(x, x + 1),
-                priority: 0,
-            })
-            .unwrap();
+        session.fixture_range(
+            &mut residency,
+            subscription,
+            bounds(x, x + 1),
+            bounds(x, x + 1),
+            0,
+        );
         session
-            .requests(&mut residency, &mut 1, limits, 4, 8, at)
+            .requests(&mut residency, &mut 1, limits, 8, at)
             .unwrap();
         residency
             .evict_saved(4, world_state::SavedWatermark::baseline(residency.run_id()))
@@ -74,7 +73,7 @@ fn rotating_missing_members_keep_a_healthy_stream_across_many_batch_ages() {
             })
             .unwrap();
         session
-            .requests(&mut residency, &mut 1, limits, 4, 8, at + span / 2)
+            .requests(&mut residency, &mut 1, limits, 8, at + span / 2)
             .unwrap();
         assert_eq!(session.take_supply_work(subscription).2[2], 1);
     }
@@ -99,7 +98,7 @@ fn rotating_missing_members_keep_a_healthy_stream_across_many_batch_ages() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, at + span / 2)
+        .requests(&mut residency, &mut 1, limits, 8, at + span / 2)
         .unwrap();
     assert_eq!(session.take_supply_work(subscription).2[2], 0);
     let held = session.holding_entries(subscription);
@@ -145,16 +144,15 @@ fn moving_interest_keeps_overlap_and_supplies_only_ready_entrants_at_equal_cut()
             discarded: Box::new([]),
         })
         .unwrap();
-    client
-        .try_send(ClientControl::UpdateInterest {
-            subscription: initial.id().subscription(),
-            load: bounds(1, 2),
-            retention: bounds(1, 2),
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(
+        &mut residency,
+        initial.id().subscription(),
+        bounds(1, 2),
+        bounds(1, 2),
+        0,
+    );
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(exit) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
@@ -182,7 +180,7 @@ fn moving_interest_keeps_overlap_and_supplies_only_ready_entrants_at_equal_cut()
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     for job in residency.load_requests(2).unwrap() {
         residency
@@ -220,7 +218,7 @@ fn actual_client_moves_and_reenters_without_restarting_confirmed_overlap() {
     let mut app = super::round_trip::client_app(&original, transport, bounds(0, 1));
     let now = Instant::now();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     app.update();
@@ -233,7 +231,7 @@ fn actual_client_moves_and_reenters_without_restarting_confirmed_overlap() {
     };
     app.update();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     for (min, max) in [(1, 2), (0, 1)] {
         let old = std::sync::Arc::clone(
@@ -246,12 +244,14 @@ fn actual_client_moves_and_reenters_without_restarting_confirmed_overlap() {
         let id = app
             .world_mut()
             .resource_mut::<replica::ClientSession>()
-            .request(replica::GroupId(0), bounds(min, max), bounds(min, max), 0)
+            .request(replica::GroupId(0), key(min), 1, 0, 0, 0)
             .unwrap();
         assert_eq!(id, first);
+        // 此用例验证一般范围的客户端采用与回执；观察几何接纳由兴趣合同测试覆盖。
+        session.fixture_range(&mut residency, id, bounds(min, max), bounds(min, max), 0);
         app.update();
         session
-            .requests(&mut residency, &mut 1, limits, 4, 8, now)
+            .requests(&mut residency, &mut 1, limits, 8, now)
             .unwrap();
         for job in residency.load_requests(2).unwrap() {
             residency
@@ -277,7 +277,7 @@ fn actual_client_moves_and_reenters_without_restarting_confirmed_overlap() {
         client.adopt(replica::GroupId(0), ready, now).unwrap();
         app.update();
         session
-            .requests(&mut residency, &mut 1, limits, 4, 8, now)
+            .requests(&mut residency, &mut 1, limits, 8, now)
             .unwrap();
     }
 }
@@ -301,16 +301,15 @@ fn moving_handoff_covers_retained_changes_and_ready_entrant_in_one_batch() {
             discarded: Box::new([]),
         })
         .unwrap();
-    client
-        .try_send(ClientControl::UpdateInterest {
-            subscription: initial.id().subscription(),
-            load: bounds(1, 2),
-            retention: bounds(1, 2),
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(
+        &mut residency,
+        initial.id().subscription(),
+        bounds(1, 2),
+        bounds(1, 2),
+        0,
+    );
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     for job in residency.load_requests(2).unwrap() {
         residency
@@ -374,16 +373,15 @@ fn partially_ready_interest_keeps_missing_work_without_expiring_the_stream() {
             discarded: Box::new([]),
         })
         .unwrap();
-    client
-        .try_send(ClientControl::UpdateInterest {
-            subscription: initial.id().subscription(),
-            load: bounds(0, 1),
-            retention: bounds(0, 1),
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(
+        &mut residency,
+        initial.id().subscription(),
+        bounds(0, 1),
+        bounds(0, 1),
+        0,
+    );
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session
         .supply(&mut residency, limits, 8, now + limits.batch_max_age * 3)
@@ -424,16 +422,15 @@ fn empty_deltas_preserve_missing_work_without_a_loading_deadline() {
             discarded: Box::new([]),
         })
         .unwrap();
-    client
-        .try_send(ClientControl::UpdateInterest {
-            subscription: initial.id().subscription(),
-            load: bounds(1, 2),
-            retention: bounds(0, 2),
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(
+        &mut residency,
+        initial.id().subscription(),
+        bounds(1, 2),
+        bounds(0, 2),
+        0,
+    );
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(handoff) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
@@ -449,7 +446,7 @@ fn empty_deltas_preserve_missing_work_without_a_loading_deadline() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     for step in 1..=8 {
         let at = now + limits.batch_max_age / 4 * step;
@@ -489,7 +486,7 @@ fn empty_deltas_preserve_missing_work_without_a_loading_deadline() {
             })
             .unwrap();
         session
-            .requests(&mut residency, &mut 1, limits, 4, 8, at)
+            .requests(&mut residency, &mut 1, limits, 8, at)
             .unwrap();
     }
     assert_eq!(
@@ -525,16 +522,15 @@ fn priority_and_retention_updates_keep_missing_work_without_a_loading_deadline()
         .unwrap();
     for step in 0..=8 {
         let at = now + limits.batch_max_age / 4 * step;
-        client
-            .try_send(ClientControl::UpdateInterest {
-                subscription: initial.id().subscription(),
-                load: bounds(0, 1),
-                retention: bounds(0, 1 + i64::from(step % 2)),
-                priority: u8::try_from(step).unwrap(),
-            })
-            .unwrap();
+        session.fixture_range(
+            &mut residency,
+            initial.id().subscription(),
+            bounds(0, 1),
+            bounds(0, 1 + i64::from(step % 2)),
+            u8::try_from(step).unwrap(),
+        );
         session
-            .requests(&mut residency, &mut 1, limits, 4, 8, at)
+            .requests(&mut residency, &mut 1, limits, 8, at)
             .unwrap();
         session.supply(&mut residency, limits, 8, at).unwrap();
         assert_eq!(
@@ -576,7 +572,7 @@ fn maintained_observation_advances_without_revision_change() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     residency
         .publish(vec![edited_update(original, 200)])
@@ -606,16 +602,15 @@ fn cache_observation_freezes_and_reentry_uses_verifiable_empty_patch() {
     let now = Instant::now();
     let original = &originals[0];
     let at = initial.change().target();
-    client
-        .try_send(ClientControl::UpdateInterest {
-            subscription: initial.id().subscription(),
-            load: bounds(1, 1),
-            retention: bounds(0, 1),
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(
+        &mut residency,
+        initial.id().subscription(),
+        bounds(1, 1),
+        bounds(0, 1),
+        0,
+    );
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(exit) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
@@ -630,7 +625,7 @@ fn cache_observation_freezes_and_reentry_uses_verifiable_empty_patch() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     let later = residency
         .publish(vec![edited_update(&originals[1], 200)])
@@ -649,18 +644,17 @@ fn cache_observation_freezes_and_reentry_uses_verifiable_empty_patch() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
-    client
-        .try_send(ClientControl::UpdateInterest {
-            subscription: initial.id().subscription(),
-            load: bounds(0, 1),
-            retention: bounds(0, 1),
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(
+        &mut residency,
+        initial.id().subscription(),
+        bounds(0, 1),
+        bounds(0, 1),
+        0,
+    );
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(enter) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
@@ -694,17 +688,16 @@ fn movements_during_inflight_delivery_preserve_old_batch_and_coalesce_latest_ran
         panic!("初始清单")
     };
     for (min, max) in [(1, 2), (0, 0), (1, 1)] {
-        client
-            .try_send(ClientControl::UpdateInterest {
-                subscription: initial.id().subscription(),
-                load: bounds(min, max),
-                retention: bounds(min, max),
-                priority: 0,
-            })
-            .unwrap();
+        session.fixture_range(
+            &mut residency,
+            initial.id().subscription(),
+            bounds(min, max),
+            bounds(min, max),
+            0,
+        );
     }
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let mut received = [
@@ -732,7 +725,7 @@ fn movements_during_inflight_delivery_preserve_old_batch_and_coalesce_latest_ran
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(latest) = client.try_receive_control(RECEIVE_LIMITS).unwrap()

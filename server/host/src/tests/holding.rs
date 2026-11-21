@@ -39,7 +39,7 @@ fn discarded_maintained_region_is_refilled_without_a_new_world_commit() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(refill) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
@@ -66,7 +66,7 @@ fn discarded_maintained_region_is_refilled_without_a_new_world_commit() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     assert_eq!(
@@ -97,7 +97,7 @@ fn empty_batch_acknowledgement_does_not_resurrect_a_later_discard() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     // 独立构造预期空批，随后用真实另一区域发布驱动同一切点，不注入私有状态。
     let empty = net::BatchManifest::new(
@@ -109,6 +109,7 @@ fn empty_batch_acknowledgement_does_not_resurrect_a_later_discard() {
                 world_state::CommitSeq::new(1),
             ),
         },
+        initial.approval(),
         Vec::new(),
     )
     .unwrap();
@@ -117,7 +118,13 @@ fn empty_batch_acknowledgement_does_not_resurrect_a_later_discard() {
     let bounds =
         space::VoxelBox::new(other.origin(), space::RegionId::from(other).max_inclusive()).unwrap();
     residency
-        .set_interest(world::InterestId(99), bounds, bounds, 0)
+        .set_interest(
+            world::InterestId(99),
+            bounds,
+            bounds,
+            0,
+            world::InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     for job in residency.load_requests(1).unwrap() {
         residency
@@ -163,7 +170,7 @@ fn empty_batch_acknowledgement_does_not_resurrect_a_later_discard() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(refill) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
@@ -205,7 +212,7 @@ fn old_installation_with_new_fact_sequence_cannot_override_discard() {
         client.try_send(control).unwrap();
     }
     assert!(matches!(
-        session.requests(&mut residency, &mut 1, limits, 4, 8, now),
+        session.requests(&mut residency, &mut 1, limits, 8, now),
         Err(crate::DisconnectReason::InvalidRequest)
     ));
 }

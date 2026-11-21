@@ -1,7 +1,9 @@
 use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
-use net::{BatchChange, BatchId, BatchManifest, ChunkResult, ServerControl, SubscriptionId};
+#[cfg(test)]
+use net::SubscriptionId;
+use net::{BatchChange, BatchId, BatchManifest, ChunkResult, InterestApproval, ServerControl};
 use space::ChunkKey;
 use voxel::{Lookup, MemoryUsage};
 use world::Residency;
@@ -169,6 +171,7 @@ impl Workspace<'_> {
 
 #[derive(Clone, Copy)]
 pub(super) struct BatchShape {
+    pub(super) approval: InterestApproval,
     pub(super) id: BatchId,
     pub(super) change: BatchChange,
     pub(super) required: usize,
@@ -208,7 +211,7 @@ impl Materialization {
 impl Reconciliation {
     pub(crate) fn prepare<G: Generator + 'static>(
         &mut self,
-        id: SubscriptionId,
+        approval: InterestApproval,
         residency: &Residency<G>,
         capacity: PreparationCapacity,
         max_age: Duration,
@@ -222,7 +225,7 @@ impl Reconciliation {
         }
         let target = residency.published_at();
         self.check_preflight(target)?;
-        let selection = match self.select_window(id, residency, capacity)? {
+        let selection = match self.select_window(approval, residency, capacity)? {
             WindowSelection::Selected(selection) => selection,
             WindowSelection::Waiting { needed } => {
                 return Ok(PreparationOutcome::Waiting { needed });
@@ -244,10 +247,19 @@ impl Reconciliation {
             self.finish_inspection(&workspace, residency, false);
             return Ok(PreparationOutcome::NotReady);
         }
-        let Some(shape) = self.batch_shape(id, target, &workspace)? else {
+        let Some(shape) = self.batch_shape(approval, target, &workspace)? else {
             self.finish_inspection(&workspace, residency, true);
             return Ok(PreparationOutcome::Idle);
         };
+        let counts = approval.capacity();
+        if u64::try_from(shape.required).ok().is_none_or(|count| {
+            count > counts.required_per_batch() || count > counts.staged_chunks()
+        }) || u64::try_from(shape.maintained)
+            .ok()
+            .is_none_or(|count| count > counts.maintenance_chunks())
+        {
+            return Err(DisconnectReason::Capacity);
+        }
         let quote = quote(&workspace, shape, workspace_bytes)?;
         if quote.total > capacity.total {
             return Err(DisconnectReason::Capacity);
@@ -285,7 +297,7 @@ impl Reconciliation {
         cached: impl FnMut(ChunkKey, ChunkContentId) -> bool,
     ) -> Result<Option<Delivery>, DisconnectReason> {
         match self.prepare(
-            id,
+            crate::tests::support::approval(id),
             residency,
             capacity,
             Duration::from_secs(5),
@@ -455,7 +467,7 @@ impl Reconciliation {
 
     fn batch_shape(
         &self,
-        id: SubscriptionId,
+        approval: InterestApproval,
         target: CommitPoint,
         workspace: &Workspace<'_>,
     ) -> Result<Option<BatchShape>, DisconnectReason> {
@@ -502,7 +514,8 @@ impl Reconciliation {
             (NonZeroU64::MIN, BatchChange::Snapshot { at: target })
         };
         Ok(Some(BatchShape {
-            id: BatchId::new(id, serial),
+            id: BatchId::new(approval.subscription(), serial),
+            approval,
             change,
             required,
             exits: workspace.exits.len(),
@@ -609,6 +622,7 @@ fn materialize(
     let manifest = BatchManifest::from_boxed(
         shape.id,
         shape.change,
+        shape.approval,
         output.required.into_box()?,
         output.exits.into_box()?,
     )
@@ -616,6 +630,7 @@ fn materialize(
     let sent_manifest = BatchManifest::from_boxed(
         shape.id,
         shape.change,
+        shape.approval,
         output.sent_required.into_box()?,
         output.sent_exits.into_box()?,
     )
@@ -853,7 +868,13 @@ mod tests {
         )
         .unwrap();
         world
-            .set_interest(InterestId(1), bounds, bounds, 0)
+            .set_interest(
+                InterestId(1),
+                bounds,
+                bounds,
+                0,
+                world::InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         for job in world.load_requests(resident).unwrap() {
             world.complete(job.run(&mut ())).unwrap();
@@ -948,7 +969,11 @@ mod tests {
     fn workspace_capacities(fixture: &mut Fixture, case: Case) -> [usize; 3] {
         let WindowSelection::Selected(selection) = fixture
             .reconciliation
-            .select_window(id(), &fixture.world, usize::MAX.into())
+            .select_window(
+                crate::tests::support::approval(id()),
+                &fixture.world,
+                usize::MAX.into(),
+            )
             .unwrap()
         else {
             panic!("无限额测试窗口");
@@ -1490,7 +1515,13 @@ mod tests {
             VoxelBox::new(key(0).origin(), RegionId::from(key(9)).max_inclusive()).unwrap();
         fixture
             .world
-            .set_interest(InterestId(1), bounds, bounds, 0)
+            .set_interest(
+                InterestId(1),
+                bounds,
+                bounds,
+                0,
+                world::InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         for job in fixture.world.load_requests(2).unwrap() {
             fixture.world.complete(job.run(&mut ())).unwrap();
@@ -1590,7 +1621,7 @@ mod tests {
                 }
             };
             let result = fixture.reconciliation.prepare(
-                id(),
+                crate::tests::support::approval(id()),
                 &fixture.world,
                 usize::MAX.into(),
                 max_age,
@@ -1630,7 +1661,7 @@ mod tests {
                 fixture.now
             };
             let result = fixture.reconciliation.prepare(
-                id(),
+                crate::tests::support::approval(id()),
                 &fixture.world,
                 PreparationCapacity {
                     available: 0,
@@ -1652,7 +1683,13 @@ mod tests {
                 VoxelBox::new(key(0).origin(), RegionId::from(key(1)).max_inclusive()).unwrap();
             fixture
                 .world
-                .set_interest(InterestId(1), bounds, bounds, 0)
+                .set_interest(
+                    InterestId(1),
+                    bounds,
+                    bounds,
+                    0,
+                    world::InterestOrder::RangeMidpoint,
+                )
                 .unwrap();
             for job in fixture.world.load_requests(2).unwrap() {
                 fixture.world.complete(job.run(&mut ())).unwrap();

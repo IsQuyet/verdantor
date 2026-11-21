@@ -79,9 +79,9 @@ pub(super) fn publication_fixture_for_chunks_with_control_capacity(
         run(),
         Arc::new(generator),
         world::ResidencyLimits {
-            max_interest_work: count(2),
+            max_interest_work: count(128),
             max_in_flight: count(2),
-            max_resident_chunks: count(4),
+            max_resident_chunks: count(128),
             max_resident_bytes: count(1_000_000),
         },
     );
@@ -93,7 +93,7 @@ pub(super) fn publication_fixture_for_chunks_with_control_capacity(
         messages: count(control_messages),
         bytes: queue.bytes,
     };
-    let (mut client, server) = local_connection(LocalLimits {
+    let (client, server) = local_connection(LocalLimits {
         requests: queue,
         control,
         chunks: queue,
@@ -106,15 +106,9 @@ pub(super) fn publication_fixture_for_chunks_with_control_capacity(
     let last = ChunkKey::new(SpaceId(1), [chunks - 1, 32, 0]).unwrap();
     let bounds =
         VoxelBox::new(first.origin(), space::RegionId::from(last).max_inclusive()).unwrap();
-    client
-        .try_send(ClientControl::Subscribe {
-            subscription: batch().subscription(),
-            load: bounds,
-            retention: bounds,
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(&mut residency, batch().subscription(), bounds, bounds, 0);
     let limits = SessionLimits {
+        interest: crate::tests::support::INTEREST_LIMITS,
         connections: count(1),
         subscriptions_per_connection: count(1),
         held_chunks_per_subscription: count(4),
@@ -125,7 +119,7 @@ pub(super) fn publication_fixture_for_chunks_with_control_capacity(
         cache: crate::HostCacheLimits::for_capacity(count(4), Duration::from_secs(5)).unwrap(),
     };
     session
-        .requests(&mut residency, &mut 0, limits, 2, 1, Instant::now())
+        .requests(&mut residency, &mut 0, limits, 1, Instant::now())
         .unwrap();
     for job in residency.load_requests(2).unwrap() {
         residency
@@ -185,7 +179,7 @@ pub(crate) fn acknowledged_fixture_with_control_capacity(
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     (residency, session, client, limits, manifest, snapshots)
 }

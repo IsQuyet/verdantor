@@ -93,7 +93,6 @@ fn installed_checks_the_absolute_age_at_entry_and_at_the_commit_point() {
                 &mut fixture.world,
                 &mut 1,
                 fixture.limits,
-                4,
                 1,
                 &mut clock,
             );
@@ -171,7 +170,6 @@ fn missing_base_checks_the_age_before_changing_repair_intent() {
                 &mut fixture.world,
                 &mut 1,
                 fixture.limits,
-                4,
                 1,
                 &mut clock,
             );
@@ -238,7 +236,6 @@ fn removal_duplicate_and_discard_paths_preserve_expired_batch_evidence() {
             &mut fixture.world,
             &mut 1,
             fixture.limits,
-            4,
             1,
             &mut clock,
         );
@@ -272,14 +269,7 @@ fn completed_facts_remain_idempotent_after_the_retired_batch_age() {
     fixture.client.try_send(ack.clone()).unwrap();
     fixture
         .session
-        .requests(
-            &mut fixture.world,
-            &mut 1,
-            fixture.limits,
-            4,
-            1,
-            fixture.now,
-        )
+        .requests(&mut fixture.world, &mut 1, fixture.limits, 1, fixture.now)
         .unwrap();
     let before = fixture
         .session
@@ -291,7 +281,6 @@ fn completed_facts_remain_idempotent_after_the_retired_batch_age() {
             &mut fixture.world,
             &mut 1,
             fixture.limits,
-            4,
             1,
             fixture.now + fixture.limits.batch_max_age * 2,
         )
@@ -319,14 +308,7 @@ fn repair_send_resamples_the_age_at_the_actual_attempt() {
         .unwrap();
     fixture
         .session
-        .requests(
-            &mut fixture.world,
-            &mut 1,
-            fixture.limits,
-            4,
-            1,
-            fixture.now,
-        )
+        .requests(&mut fixture.world, &mut 1, fixture.limits, 1, fixture.now)
         .unwrap();
     let before = fixture.session.last_fact.clone();
     let mut samples = 0;
@@ -411,7 +393,7 @@ fn cache_controls_keep_their_deadline_at_the_actual_send_point() {
             })
             .unwrap();
         session
-            .requests(&mut world, &mut 1, limits, 4, 1, now)
+            .requests(&mut world, &mut 1, limits, 1, now)
             .unwrap();
         let mut samples = 0;
         let mut clock = || {

@@ -4,7 +4,7 @@ use std::{
     time::Instant,
 };
 
-use net::{AuditId, SessionId};
+use net::{AuditId, InterestResponse, SessionId};
 use world::Residency;
 use worldgen::Generator;
 
@@ -12,13 +12,14 @@ use crate::{DisconnectReason, SessionLimits, audit::AuditControlId, cache::Cache
 
 use super::{
     delivery::{Channel, DeliveryHead, SendOutcome},
-    owner::{Session, Subscription},
+    owner::Session,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OwnerSlot {
     Cache,
     Audit,
+    Interest(u64),
     Subscription(u64),
 }
 
@@ -27,6 +28,7 @@ enum ItemIdentity {
     Cache(CacheControlId),
     Audit(AuditId, AuditControlId),
     Delivery(DeliveryHead),
+    Interest(InterestResponse),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,6 +155,10 @@ impl Session {
                     Channel::Control,
                 )
             }
+            OwnerSlot::Interest(key) => (
+                ItemIdentity::Interest(*self.interests.get(&key)?.pending.as_deref()?),
+                Channel::Control,
+            ),
             OwnerSlot::Subscription(key) => {
                 let subscription = self.subscriptions.get(&key)?;
                 if subscription.retiring
@@ -195,14 +201,15 @@ impl Session {
         clock: &mut impl FnMut() -> Instant,
     ) -> Result<bool, DisconnectReason> {
         let probes = self
-            .subscriptions
+            .interests
             .len()
-            .checked_add(2)
+            .checked_mul(2)
+            .and_then(|slots| slots.checked_add(2))
             .ok_or(DisconnectReason::DeliveryInvariant("发送探查数量溢出"))?;
         let mut previous = self.scheduler.after;
         for _ in 0..probes {
             self.refresh_send_deadlines(limits, clock())?;
-            let owner = next_owner(&self.subscriptions, previous);
+            let owner = next_owner(&self.interests, previous);
             previous = Some(owner);
             let Some(candidate) = self.current_responsibility(owner) else {
                 continue;
@@ -265,6 +272,17 @@ impl Session {
                     }
                 }
             }
+            OwnerSlot::Interest(key) => {
+                let state =
+                    self.interests
+                        .get_mut(&key)
+                        .ok_or(DisconnectReason::DeliveryInvariant(
+                            "发送兴趣结果所有者缺失",
+                        ))?;
+                if state.send(connection.transport.as_mut())? {
+                    *budget -= 1;
+                }
+            }
             OwnerSlot::Subscription(key) => {
                 let subscription = self
                     .subscriptions
@@ -294,22 +312,22 @@ impl Session {
 }
 
 fn next_owner(
-    subscriptions: &BTreeMap<u64, Subscription>,
+    interests: &BTreeMap<u64, super::interest::InterestState>,
     previous: Option<OwnerSlot>,
 ) -> OwnerSlot {
     match previous {
-        None | Some(OwnerSlot::Subscription(_)) => {
-            if let Some(OwnerSlot::Subscription(key)) = previous
-                && let Some((&next, _)) = subscriptions.range((Excluded(key), Unbounded)).next()
-            {
-                return OwnerSlot::Subscription(next);
-            }
-            OwnerSlot::Cache
-        }
+        None => OwnerSlot::Cache,
         Some(OwnerSlot::Cache) => OwnerSlot::Audit,
-        Some(OwnerSlot::Audit) => subscriptions
+        Some(OwnerSlot::Audit) => interests
             .first_key_value()
-            .map_or(OwnerSlot::Cache, |(&key, _)| OwnerSlot::Subscription(key)),
+            .map_or(OwnerSlot::Cache, |(&key, _)| OwnerSlot::Interest(key)),
+        Some(OwnerSlot::Interest(key)) if interests.contains_key(&key) => {
+            OwnerSlot::Subscription(key)
+        }
+        Some(OwnerSlot::Interest(key) | OwnerSlot::Subscription(key)) => interests
+            .range((Excluded(key), Unbounded))
+            .next()
+            .map_or(OwnerSlot::Cache, |(&key, _)| OwnerSlot::Interest(key)),
     }
 }
 
@@ -323,9 +341,8 @@ mod tests {
     };
 
     use net::{
-        BatchId, ChunkResult, ClientControl, ClientTransport, HoldingDigestBuilder, HoldingEntry,
-        PayloadSharing, ReceiveError, ReceiveLimits, SendRejected, ServerControl, ServerTransport,
-        SubscriptionId,
+        BatchId, ChunkResult, ClientControl, HoldingDigestBuilder, HoldingEntry, PayloadSharing,
+        ReceiveError, ReceiveLimits, SendRejected, ServerControl, ServerTransport, SubscriptionId,
     };
     use space::{ChunkKey, RegionId, SpaceId, VoxelBox};
     use voxel::{ChunkData, Lookup, NaturalId, NaturalSample, VoxelSample};
@@ -376,6 +393,7 @@ mod tests {
     fn control_bytes(message: &ServerControl) -> usize {
         size_of::<ServerControl>()
             + match message {
+                ServerControl::InterestResult(response) => size_of_val(response.as_ref()),
                 ServerControl::Manifest(manifest) => manifest.heap_bytes(),
                 ServerControl::CachedTarget { target, .. } => target.memory_usage().total_bytes(),
                 _ => 0,
@@ -458,22 +476,15 @@ mod tests {
     );
 
     fn two_subscriptions() -> Fixture {
-        let (mut world, mut session, mut client, mut limits) = publication_fixture();
+        let (mut world, mut session, _client, mut limits) = publication_fixture();
         limits.subscriptions_per_connection = NonZeroUsize::new(2).unwrap();
         let subscription = SubscriptionId::new(session.id, NonZeroU64::new(2).unwrap());
         let key = ChunkKey::new(SpaceId(1), [0, 32, 0]).unwrap();
         let bounds = VoxelBox::new(key.origin(), RegionId::from(key).max_inclusive()).unwrap();
-        client
-            .try_send(ClientControl::Subscribe {
-                subscription,
-                load: bounds,
-                retention: bounds,
-                priority: 0,
-            })
-            .unwrap();
+        session.fixture_range(&mut world, subscription, bounds, bounds, 0);
         let now = Instant::now();
         session
-            .requests(&mut world, &mut 1, limits, 4, 8, now)
+            .requests(&mut world, &mut 1, limits, 8, now)
             .unwrap();
         let state = Arc::new(Mutex::new(QueueState::default()));
         session.connection = Some(ServerConnection::new(
@@ -527,7 +538,7 @@ mod tests {
             });
         }
         drop(state);
-        session.requests(world, &mut 2, limits, 4, 8, now).unwrap();
+        session.requests(world, &mut 2, limits, 8, now).unwrap();
     }
 
     // 两个订阅持续有后继更新，sends=1 仍轮转实际接纳项，固定表起点不会占满发送预算。
@@ -541,9 +552,7 @@ mod tests {
         let mut fact = 0;
         for tick in 0..80 {
             let at = now + Duration::from_millis(tick);
-            session
-                .requests(&mut world, &mut 2, limits, 4, 8, at)
-                .unwrap();
+            session.requests(&mut world, &mut 2, limits, 8, at).unwrap();
             let Lookup::Known(snapshot) = world.snapshot(key) else {
                 panic!("驻留事实");
             };
@@ -690,7 +699,7 @@ mod tests {
                 target: filler.update.revision(),
             });
         session
-            .requests(&mut world, &mut 2, limits, 4, 8, now)
+            .requests(&mut world, &mut 2, limits, 8, now)
             .unwrap();
         session.supply(&mut world, limits, 0, now).unwrap();
         let repair = session.subscriptions[&1]
@@ -716,6 +725,20 @@ mod tests {
         let responsibility = session.scheduler.chunk;
         assert_eq!(responsibility.unwrap().owner, OwnerSlot::Subscription(1));
         assert_eq!(state.lock().unwrap().log.len(), accepted);
+        {
+            let mut queue = state.lock().unwrap();
+            queue.block_control = true;
+            queue.requests.push_back(ClientControl::UpdateInterest {
+                subscription: filler.batch.subscription(),
+                request: crate::tests::support::request(session.subscriptions[&1].load, 0, 2),
+            });
+        }
+        session
+            .requests(&mut world, &mut 2, limits, 8, now)
+            .unwrap();
+        session.supply(&mut world, limits, 8, now).unwrap();
+        assert_eq!(session.scheduler.chunk, responsibility);
+        assert!(session.interests[&1].pending.is_some());
         pop_chunk(&mut state.lock().unwrap());
         session.supply(&mut world, limits, 8, now).unwrap();
         assert_eq!(session.scheduler.chunk, responsibility);
@@ -796,7 +819,7 @@ mod tests {
                     page_entries: std::num::NonZeroU32::MIN,
                 });
             session
-                .requests(&mut world, &mut 2, limits, 4, 8, now)
+                .requests(&mut world, &mut 2, limits, 8, now)
                 .unwrap();
             state.lock().unwrap().block_control = true;
             session.supply(&mut world, limits, 1, now).unwrap();
@@ -815,7 +838,8 @@ mod tests {
                 let mut samples = 0;
                 let mut clock = || {
                     samples += 1;
-                    if samples < 9 {
+                    // 两个独立兴趣结果 owner 各增加一次空槽探查，失效仍发生在 Audit 的实际尝试点。
+                    if samples < 11 {
                         now
                     } else {
                         now + limits.audit.max_duration
@@ -865,7 +889,7 @@ mod tests {
                 NonZeroU64::MIN,
             )));
         session
-            .requests(&mut world, &mut 2, limits, 4, 8, now)
+            .requests(&mut world, &mut 2, limits, 8, now)
             .unwrap();
         state.lock().unwrap().block_chunk = false;
         session.supply(&mut world, limits, 1, now).unwrap();
@@ -924,5 +948,154 @@ mod tests {
         assert!(!session.subscriptions[&1].reconciliation.has_pending());
         assert!(session.subscriptions[&2].reconciliation.has_pending());
         assert!(session.pending_payload_bytes().unwrap() <= limits.pending_payload_bytes.get());
+    }
+
+    // 同订阅的旧 manifest 已接纳；可靠兴趣结果遇到 Control Full 时，旧批 Chunk 仍使用独立通道。
+    #[test]
+    fn blocked_interest_result_does_not_hide_the_same_subscriptions_inflight_chunk() {
+        let (mut world, mut session, limits, state, now) = two_subscriptions();
+        session.supply(&mut world, limits, 1, now).unwrap();
+        let old = {
+            let mut queue = state.lock().unwrap();
+            let ServerControl::Manifest(manifest) = queue.controls.front().unwrap() else {
+                panic!("已接纳的旧 manifest");
+            };
+            let old = manifest.id();
+            queue.control_limit = queue.control_bytes;
+            queue.requests.push_back(ClientControl::UpdateInterest {
+                subscription: old.subscription(),
+                request: crate::tests::support::request(session.subscriptions[&1].load, 1, 2),
+            });
+            old
+        };
+        session
+            .requests(&mut world, &mut 2, limits, 8, now)
+            .unwrap();
+        session.supply(&mut world, limits, 1, now).unwrap();
+        let queue = state.lock().unwrap();
+        assert_eq!(queue.chunks.len(), 1);
+        assert_eq!(queue.chunks.front().unwrap().batch, old);
+        assert_eq!(queue.log.last().unwrap().channel, Channel::Chunk);
+        assert!(session.interests[&1].pending.is_some());
+        assert_eq!(
+            session.subscriptions[&1]
+                .delivery
+                .as_ref()
+                .map(crate::session::Delivery::head),
+            None
+        );
+    }
+
+    // 两组每 tick 都更新结果，sends=1 仍分别给旧批实际发送机会，完整 Installed 持续解锁下一批。
+    #[test]
+    fn continuous_interest_results_and_two_active_batches_share_a_single_message_budget_fairly() {
+        let (mut world, mut session, limits, state, now) = two_subscriptions();
+        let key = ChunkKey::new(SpaceId(1), [0, 32, 0]).unwrap();
+        let mut manifests = HashSet::new();
+        let mut chunks = HashSet::new();
+        let mut adopted = HashMap::new();
+        let mut responses = HashMap::new();
+        let mut fact = 0;
+        for tick in 0..64 {
+            {
+                let mut queue = state.lock().unwrap();
+                for subscription in session.subscriptions.values() {
+                    queue.requests.push_back(ClientControl::UpdateInterest {
+                        subscription: subscription.id,
+                        request: crate::tests::support::request(subscription.load, 0, tick + 2),
+                    });
+                }
+            }
+            let at = now + Duration::from_millis(tick);
+            session.requests(&mut world, &mut 2, limits, 8, at).unwrap();
+            let Lookup::Known(snapshot) = world.snapshot(key) else {
+                panic!("真实驻留事实");
+            };
+            world
+                .publish(vec![edited_update(
+                    &snapshot,
+                    if tick % 2 == 0 { 200 } else { 201 },
+                )])
+                .unwrap();
+            session.supply(&mut world, limits, 1, at).unwrap();
+            let mut queue = state.lock().unwrap();
+            let (controls, updates) = drain(&mut queue);
+            for control in controls {
+                match control {
+                    ServerControl::Manifest(manifest) => {
+                        manifests.insert(manifest.id());
+                    }
+                    ServerControl::InterestResult(response) => {
+                        *responses
+                            .entry(response.subscription().serial().get())
+                            .or_insert(0) += 1;
+                    }
+                    _ => panic!("结果和批次控制"),
+                }
+            }
+            for update in updates {
+                chunks.insert(update.batch);
+            }
+            for batch in manifests.intersection(&chunks).copied().collect::<Vec<_>>() {
+                manifests.remove(&batch);
+                chunks.remove(&batch);
+                fact += 1;
+                *adopted
+                    .entry(batch.subscription().serial().get())
+                    .or_insert(0) += 1;
+                queue.requests.push_back(ClientControl::Installed {
+                    fact: NonZeroU64::new(fact).unwrap(),
+                    batch,
+                    discarded: Box::new([]),
+                });
+            }
+        }
+        assert!(adopted[&1] >= 6 && adopted[&2] >= 6);
+        assert!(responses[&1] >= 12 && responses[&2] >= 12);
+        assert!(i64::from(adopted[&1]).abs_diff(i64::from(adopted[&2])) <= 1);
+        assert_eq!(state.lock().unwrap().log.len(), 64);
+    }
+
+    // 结果 owner 刚服务即取消时，过期游标直接取现存后继，单消息探查不会反复漏掉旧组数据。
+    #[test]
+    fn cancelling_the_last_served_interest_owner_does_not_leave_a_ghost_delivery_slot() {
+        let (mut world, mut session, limits, state, now) = two_subscriptions();
+        session.supply(&mut world, limits, 1, now).unwrap();
+        let old = {
+            let queue = state.lock().unwrap();
+            let ServerControl::Manifest(manifest) = queue.controls.front().unwrap() else {
+                panic!("第一组旧批");
+            };
+            manifest.id()
+        };
+        let second = session.subscriptions[&2].id;
+        state
+            .lock()
+            .unwrap()
+            .requests
+            .push_back(ClientControl::UpdateInterest {
+                subscription: second,
+                request: crate::tests::support::request(session.subscriptions[&2].load, 1, 2),
+            });
+        session
+            .requests(&mut world, &mut 2, limits, 8, now)
+            .unwrap();
+        session.supply(&mut world, limits, 1, now).unwrap();
+        assert_eq!(session.scheduler.after, Some(OwnerSlot::Interest(2)));
+        state
+            .lock()
+            .unwrap()
+            .requests
+            .push_back(ClientControl::Cancel(second));
+        session
+            .requests(&mut world, &mut 2, limits, 8, now)
+            .unwrap();
+        assert_eq!(session.interests.len(), 1);
+        let before = state.lock().unwrap().log.len();
+        session.supply(&mut world, limits, 1, now).unwrap();
+        let queue = state.lock().unwrap();
+        assert_eq!(queue.log.len(), before + 1);
+        assert_eq!(queue.chunks.front().unwrap().batch, old);
+        assert_eq!(session.scheduler.after, Some(OwnerSlot::Subscription(1)));
     }
 }

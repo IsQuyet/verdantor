@@ -3,7 +3,7 @@ use std::{num::NonZeroUsize, time::Duration};
 use world::ResidencyLimits;
 use world_state::WorldRun;
 
-use crate::{HostAuditLimits, HostCacheLimits};
+use crate::{HostAuditLimits, HostCacheLimits, HostInterestLimits};
 
 /// 每次模拟 tick 的有限工作量，连接工作预算逐连接公平分配。
 #[derive(Debug, Clone, Copy)]
@@ -25,8 +25,10 @@ pub struct TickBudget {
 pub struct SessionLimits {
     /// 初始连接数上限，退出连接只保留不含世界数据的结束原因。
     pub connections: NonZeroUsize,
-    /// 每连接的活跃订阅数上限。
+    /// 每连接尚未取消的订阅生命周期数上限，包含首次请求已拒绝的结果责任。
     pub subscriptions_per_connection: NonZeroUsize,
+    /// 观察需求的显示、保留与输入供给政策。
+    pub interest: HostInterestLimits,
     /// 每订阅持有账条目上限，包含未维护缓存，不与权威世界驻留容量混用。
     pub held_chunks_per_subscription: NonZeroUsize,
     /// 单条接收消息的自有对象 E 和解码额外构造 D，开始接收前交给传输强制执行。

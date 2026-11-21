@@ -41,23 +41,16 @@ fn protected_large_head_accumulates_returned_capacity_across_interleaved_receipt
         })
         .unwrap();
     session
-        .requests(&mut world, &mut 3, limits, 4, 8, now)
+        .requests(&mut world, &mut 3, limits, 8, now)
         .unwrap();
     session.supply(&mut world, limits, 8, now).unwrap();
     assert!(!session.subscriptions[&1].reconciliation.has_pending());
     assert!(!session.subscriptions[&3].reconciliation.has_pending());
     assert!(session.subscriptions[&2].reconciliation.has_pending());
     let load = bounds(key);
-    client
-        .try_send(ClientControl::UpdateInterest {
-            subscription: large,
-            load,
-            retention: load,
-            priority: 9,
-        })
-        .unwrap();
+    session.fixture_range(&mut world, large, load, load, 9);
     session
-        .requests(&mut world, &mut 3, limits, 4, 8, now)
+        .requests(&mut world, &mut 3, limits, 8, now)
         .unwrap();
     let Lookup::Known(current) = world.snapshot(key) else {
         panic!("大候选驻留");
@@ -74,7 +67,7 @@ fn protected_large_head_accumulates_returned_capacity_across_interleaved_receipt
         })
         .unwrap();
     session
-        .requests(&mut world, &mut 3, limits, 4, 8, now)
+        .requests(&mut world, &mut 3, limits, 8, now)
         .unwrap();
     session.supply(&mut world, limits, 8, now).unwrap();
     let ServerControl::Manifest(manifest) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
@@ -96,7 +89,7 @@ fn protected_large_head_accumulates_returned_capacity_across_interleaved_receipt
         })
         .unwrap();
     session
-        .requests(&mut world, &mut 3, limits, 4, 8, now)
+        .requests(&mut world, &mut 3, limits, 8, now)
         .unwrap();
     session.supply(&mut world, limits, 8, now).unwrap();
     assert!(session.subscriptions[&1].reconciliation.has_pending());
@@ -142,7 +135,7 @@ fn workspace_shortage_keeps_qualification_until_existing_batches_release_capacit
         })
         .unwrap();
     session
-        .requests(&mut world, &mut 3, limits, 4, 8, now)
+        .requests(&mut world, &mut 3, limits, 8, now)
         .unwrap();
     session.supply(&mut world, limits, 8, now).unwrap();
     assert!(session.subscriptions[&3].reconciliation.has_pending());
@@ -186,7 +179,7 @@ fn not_ready_members_release_qualification_without_blocking_ready_followers() {
         })
         .unwrap();
     session
-        .requests(&mut world, &mut 4, limits, 4, 8, now)
+        .requests(&mut world, &mut 4, limits, 8, now)
         .unwrap();
     session.supply(&mut world, limits, 8, now).unwrap();
     assert!(session.subscriptions[&3].preparation.is_none());
@@ -220,7 +213,7 @@ fn removing_a_protected_head_releases_the_next_admission_opportunity() {
             })
             .unwrap();
         session
-            .requests(&mut world, &mut 3, limits, 4, 8, now)
+            .requests(&mut world, &mut 3, limits, 8, now)
             .unwrap();
         session.supply(&mut world, limits, 0, now).unwrap();
         assert!(!session.subscriptions[&1].reconciliation.has_pending());
@@ -232,7 +225,7 @@ fn removing_a_protected_head_releases_the_next_admission_opportunity() {
             })
             .unwrap();
         session
-            .requests(&mut world, &mut 3, limits, 4, 8, now)
+            .requests(&mut world, &mut 3, limits, 8, now)
             .unwrap();
         session.supply(&mut world, limits, 0, now).unwrap();
         assert!(!session.subscriptions.contains_key(&3));

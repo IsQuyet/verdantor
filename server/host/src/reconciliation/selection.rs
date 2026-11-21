@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use net::{BatchChange, BatchId, SubscriptionId};
+use net::{BatchChange, BatchId, InterestApproval};
 use space::ChunkKey;
 use voxel::Lookup;
 use world::Residency;
@@ -121,7 +121,7 @@ impl Reconciliation {
 
     pub(super) fn select_window<G: Generator + 'static>(
         &self,
-        id: SubscriptionId,
+        approval: InterestApproval,
         residency: &Residency<G>,
         capacity: PreparationCapacity,
     ) -> Result<WindowSelection, DisconnectReason> {
@@ -169,7 +169,7 @@ impl Reconciliation {
             return waiting(work, capacity.total);
         }
         if (selection.atomic > 0 || !self.exits.is_empty())
-            && self.window_quote(id, residency, selection, fees)? > capacity.available
+            && self.window_quote(approval, residency, selection, fees)? > capacity.available
         {
             // 实际身份报价可能小于保守 Full/Cache 上界，仍允许预览不可拆部分。
             return Ok(WindowSelection::Selected(selection));
@@ -202,7 +202,9 @@ impl Reconciliation {
                 Some(base) => MemberFees::new(snapshot, InitialSource::Patch(base))?,
                 None => MemberFees::unbound(snapshot)?,
             })?;
-            if self.window_quote(id, residency, candidate, candidate_fees)? > capacity.available {
+            if self.window_quote(approval, residency, candidate, candidate_fees)?
+                > capacity.available
+            {
                 if selection.optional == 0 && fees.required == 0 && self.exits.is_empty() {
                     // 单个目标保守上界过大时计算真实缓存身份，避免拒绝实际可容纳的描述符交付。
                     selection = candidate;
@@ -230,7 +232,7 @@ impl Reconciliation {
 
     fn window_quote<G: Generator + 'static>(
         &self,
-        id: SubscriptionId,
+        approval: InterestApproval,
         residency: &Residency<G>,
         selection: Selection,
         fees: BatchFees,
@@ -240,7 +242,8 @@ impl Reconciliation {
             DisconnectReason::DeliveryInvariant("退出集合超出原维护集合"),
         )?;
         let shape = BatchShape {
-            id: BatchId::new(id, std::num::NonZeroU64::MIN),
+            id: BatchId::new(approval.subscription(), std::num::NonZeroU64::MIN),
+            approval,
             change: BatchChange::Snapshot {
                 at: residency.published_at(),
             },

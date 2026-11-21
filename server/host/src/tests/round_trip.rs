@@ -24,11 +24,11 @@ pub(super) fn client_app(
     let count = |value| NonZeroUsize::new(value).unwrap();
     let replica = ReplicaLimits {
         pending_batches: count(4),
-        chunks_per_batch: count(2),
-        staged_chunks: count(4),
+        chunks_per_batch: count(128),
+        staged_chunks: count(128),
         staged_bytes: count(1_000_000),
         rebuild_bytes: count(1_000_000),
-        confirmed_chunks: count(2),
+        confirmed_chunks: count(128),
         confirmed_bytes: count(1_000_000),
         max_wait: Duration::from_secs(5),
     };
@@ -52,7 +52,17 @@ pub(super) fn client_app(
         transport,
     )
     .unwrap();
-    client.request(GroupId(0), bounds, bounds, 0).unwrap();
+    let request = crate::tests::support::request(bounds, 0, 1);
+    client
+        .request(
+            GroupId(0),
+            request.center(),
+            request.display_radius(),
+            0,
+            0,
+            0,
+        )
+        .unwrap();
     let mut app = App::new();
     install_client(&mut app, client).unwrap();
     app.update();
@@ -80,7 +90,7 @@ fn acknowledged_client_fixture() -> (
     let mut app = client_app(&original, transport, bounds);
     let now = Instant::now();
     server
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     server.supply(&mut residency, limits, 8, now).unwrap();
     app.update();
@@ -91,7 +101,7 @@ fn acknowledged_client_fixture() -> (
     }
     app.update();
     server
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     (residency, server, app, limits)
 }
@@ -180,7 +190,7 @@ fn multi_key_patch_batch_installs_atomically_and_single_ack_unblocks_successor()
         .unwrap();
     app.update();
     server
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     server.supply(&mut residency, limits, 8, now).unwrap();
     app.update();
@@ -245,7 +255,7 @@ fn actual_client_repairs_discarded_base_and_atomically_adopts_frozen_batch() {
     // App 的真实控制发送先交丢弃事实，再交无 fact 的 MissingBase。
     app.update();
     server
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     server.supply(&mut residency, limits, 8, now).unwrap();
     app.update();
@@ -287,7 +297,7 @@ fn actual_client_repairs_discarded_base_and_atomically_adopts_frozen_batch() {
         .unwrap();
     app.update();
     server
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     server.supply(&mut residency, limits, 8, now).unwrap();
     app.update();
@@ -314,7 +324,7 @@ fn actual_adoption_receipts_drive_successive_authoritative_deltas() {
     let mut app = client_app(&original, transport, bounds);
     let now = Instant::now();
     server
-        .requests(&mut residency, &mut 1, limits, 2, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     server.supply(&mut residency, limits, 8, now).unwrap();
     app.update();
@@ -331,7 +341,7 @@ fn actual_adoption_receipts_drive_successive_authoritative_deltas() {
         );
         // 候选已经齐全，但没有采用时服务端不会补发下一批。
         server
-            .requests(&mut residency, &mut 1, limits, 2, 8, now)
+            .requests(&mut residency, &mut 1, limits, 8, now)
             .unwrap();
         app.world_mut()
             .resource_mut::<ClientSession>()
@@ -340,7 +350,7 @@ fn actual_adoption_receipts_drive_successive_authoritative_deltas() {
             .unwrap();
         app.update();
         server
-            .requests(&mut residency, &mut 1, limits, 2, 8, now)
+            .requests(&mut residency, &mut 1, limits, 8, now)
             .unwrap();
         if sequence == 2 {
             break;

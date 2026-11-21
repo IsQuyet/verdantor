@@ -83,6 +83,7 @@ fn empty_fixture() -> (
     });
     let session = Session::new(ServerConnection::new(subscription(1).session(), server));
     let limits = SessionLimits {
+        interest: crate::tests::support::INTEREST_LIMITS,
         connections: count(1),
         subscriptions_per_connection: count(4),
         held_chunks_per_subscription: count(128),
@@ -171,6 +172,7 @@ fn cube_fixture() -> (
     });
     let session = Session::new(ServerConnection::new(subscription(1).session(), server));
     let limits = SessionLimits {
+        interest: crate::tests::support::INTEREST_LIMITS,
         connections: count(1),
         subscriptions_per_connection: count(1),
         held_chunks_per_subscription: count(8000),
@@ -228,23 +230,28 @@ fn moving_large_range_touches_only_boundary_and_checks_resident_entrant() {
     let (mut residency, mut session, mut client, limits) = empty_fixture();
     let now = Instant::now();
     residency
-        .set_interest(InterestId(99), bounds(32, 32), bounds(32, 32), 0)
+        .set_interest(
+            InterestId(99),
+            bounds(32, 32),
+            bounds(32, 32),
+            0,
+            world::InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     for job in residency.load_requests(128).unwrap() {
         residency
             .complete(job.run(&mut worldgen::Scratch::default()))
             .unwrap();
     }
-    client
-        .try_send(ClientControl::Subscribe {
-            subscription: subscription(1),
-            load: bounds(0, 31),
-            retention: bounds(0, 32),
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(
+        &mut residency,
+        subscription(1),
+        bounds(0, 31),
+        bounds(0, 32),
+        0,
+    );
     session
-        .requests(&mut residency, &mut 0, limits, 128, 8, now)
+        .requests(&mut residency, &mut 0, limits, 8, now)
         .unwrap();
     for job in residency.load_requests(128).unwrap() {
         residency
@@ -268,19 +275,18 @@ fn moving_large_range_touches_only_boundary_and_checks_resident_entrant() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 128, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     assert_eq!(session.take_supply_work(subscription(1)).0, 32);
-    client
-        .try_send(ClientControl::UpdateInterest {
-            subscription: subscription(1),
-            load: bounds(1, 32),
-            retention: bounds(0, 32),
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(
+        &mut residency,
+        subscription(1),
+        bounds(1, 32),
+        bounds(0, 32),
+        0,
+    );
     session
-        .requests(&mut residency, &mut 1, limits, 128, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 128, now).unwrap();
     let ServerControl::Manifest(moved) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
@@ -310,16 +316,15 @@ fn unavailable_entrant_waits_for_generation_without_polling_or_a_loading_deadlin
         acknowledged_fixture(2);
     let now = Instant::now();
     session.take_supply_work(subscription(1));
-    client
-        .try_send(ClientControl::UpdateInterest {
-            subscription: subscription(1),
-            load: bounds(1, 2),
-            retention: bounds(0, 2),
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(
+        &mut residency,
+        subscription(1),
+        bounds(1, 2),
+        bounds(0, 2),
+        0,
+    );
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(exit) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
@@ -336,7 +341,7 @@ fn unavailable_entrant_waits_for_generation_without_polling_or_a_loading_deadlin
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session
         .supply(&mut residency, limits, 8, now + limits.batch_max_age / 4)
@@ -373,7 +378,6 @@ fn unavailable_entrant_waits_for_generation_without_polling_or_a_loading_deadlin
             &mut residency,
             &mut 1,
             limits,
-            4,
             8,
             now + limits.batch_max_age / 2,
         )
@@ -394,16 +398,15 @@ fn blocked_build_keeps_taken_ready_changes_until_generation_notification() {
         acknowledged_fixture(2);
     let now = Instant::now();
     session.take_supply_work(subscription(1));
-    client
-        .try_send(ClientControl::UpdateInterest {
-            subscription: subscription(1),
-            load: bounds(1, 1),
-            retention: bounds(1, 1),
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(
+        &mut residency,
+        subscription(1),
+        bounds(1, 1),
+        bounds(1, 1),
+        0,
+    );
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     assert_eq!(
         residency
@@ -411,16 +414,15 @@ fn blocked_build_keeps_taken_ready_changes_until_generation_notification() {
             .unwrap(),
         [key(0)]
     );
-    client
-        .try_send(ClientControl::UpdateInterest {
-            subscription: subscription(1),
-            load: bounds(0, 1),
-            retention: bounds(0, 1),
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(
+        &mut residency,
+        subscription(1),
+        bounds(0, 1),
+        bounds(0, 1),
+        0,
+    );
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     let at = residency
         .publish(vec![edited_update(&originals[1], 200)])
@@ -471,30 +473,28 @@ fn blocked_build_keeps_taken_ready_changes_until_generation_notification() {
 fn leaving_blocked_member_releases_cut_and_preserves_other_taken_change() {
     let (mut residency, mut session, mut client, limits, _, originals) = acknowledged_fixture(2);
     let now = Instant::now();
-    client
-        .try_send(ClientControl::UpdateInterest {
-            subscription: subscription(1),
-            load: bounds(1, 1),
-            retention: bounds(1, 1),
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(
+        &mut residency,
+        subscription(1),
+        bounds(1, 1),
+        bounds(1, 1),
+        0,
+    );
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     residency
         .evict_saved(1, SavedWatermark::baseline(residency.run_id()))
         .unwrap();
-    client
-        .try_send(ClientControl::UpdateInterest {
-            subscription: subscription(1),
-            load: bounds(0, 1),
-            retention: bounds(0, 1),
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(
+        &mut residency,
+        subscription(1),
+        bounds(0, 1),
+        bounds(0, 1),
+        0,
+    );
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     let at = residency
         .publish(vec![edited_update(&originals[1], 200)])
@@ -505,16 +505,15 @@ fn leaving_blocked_member_releases_cut_and_preserves_other_taken_change() {
         client.try_receive_control(RECEIVE_LIMITS),
         Err(ReceiveError::Empty)
     );
-    client
-        .try_send(ClientControl::UpdateInterest {
-            subscription: subscription(1),
-            load: bounds(1, 1),
-            retention: bounds(1, 1),
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(
+        &mut residency,
+        subscription(1),
+        bounds(1, 1),
+        bounds(1, 1),
+        0,
+    );
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(handoff) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
@@ -568,7 +567,7 @@ fn frozen_batch_preserves_later_notification_and_drop_refills_without_new_cut() 
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(next) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
@@ -599,7 +598,7 @@ fn frozen_batch_preserves_later_notification_and_drop_refills_without_new_cut() 
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(refill) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
@@ -630,17 +629,16 @@ fn consecutive_pending_movements_keep_installation_exit_obligations() {
         panic!("旧冻结范围")
     };
     for (first, last) in [(2, 2), (0, 1), (1, 1)] {
-        client
-            .try_send(ClientControl::UpdateInterest {
-                subscription: subscription(1),
-                load: bounds(first, last),
-                retention: bounds(first, last),
-                priority: 0,
-            })
-            .unwrap();
+        session.fixture_range(
+            &mut residency,
+            subscription(1),
+            bounds(first, last),
+            bounds(first, last),
+            0,
+        );
     }
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let mut delivered = [
@@ -669,7 +667,7 @@ fn consecutive_pending_movements_keep_installation_exit_obligations() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(latest) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
@@ -691,17 +689,16 @@ fn independent_subscriptions_keep_separate_notification_and_work_sets() {
     let now = Instant::now();
     for serial in 1..=2 {
         let x = i64::try_from(serial - 1).unwrap();
-        client
-            .try_send(ClientControl::Subscribe {
-                subscription: subscription(serial),
-                load: bounds(x, x),
-                retention: bounds(x, x),
-                priority: 0,
-            })
-            .unwrap();
+        session.fixture_range(
+            &mut residency,
+            subscription(serial),
+            bounds(x, x),
+            bounds(x, x),
+            0,
+        );
     }
     session
-        .requests(&mut residency, &mut 0, limits, 128, 8, now)
+        .requests(&mut residency, &mut 0, limits, 8, now)
         .unwrap();
     for job in residency.load_requests(128).unwrap() {
         residency
@@ -730,7 +727,7 @@ fn independent_subscriptions_keep_separate_notification_and_work_sets() {
             .unwrap();
     }
     session
-        .requests(&mut residency, &mut 2, limits, 128, 8, now)
+        .requests(&mut residency, &mut 2, limits, 8, now)
         .unwrap();
     for serial in 1..=2 {
         assert_eq!(session.take_supply_work(subscription(serial)).0, 1);
@@ -773,7 +770,7 @@ fn independent_subscriptions_keep_separate_notification_and_work_sets() {
     assert_eq!(session.take_supply_work(subscription(1)).0, 1);
     assert_eq!(session.take_supply_work(subscription(2)).0, 0);
     session
-        .requests(&mut residency, &mut 2, limits, 128, 8, now)
+        .requests(&mut residency, &mut 2, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 128, now).unwrap();
     assert_eq!(session.take_supply_work(subscription(1)).0, 0);
@@ -794,32 +791,30 @@ fn reentry_before_exit_acknowledgement_keeps_dirty_and_refills_after_installatio
     let (mut residency, mut session, mut client, limits, _, _) = acknowledged_fixture(2);
     let now = Instant::now();
     session.take_supply_work(subscription(1));
-    client
-        .try_send(ClientControl::UpdateInterest {
-            subscription: subscription(1),
-            load: bounds(1, 1),
-            retention: bounds(0, 1),
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(
+        &mut residency,
+        subscription(1),
+        bounds(1, 1),
+        bounds(0, 1),
+        0,
+    );
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(exit) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
         panic!("冻结退出")
     };
     assert_eq!(exit.unmaintained(), [key(0)]);
-    client
-        .try_send(ClientControl::UpdateInterest {
-            subscription: subscription(1),
-            load: bounds(0, 1),
-            retention: bounds(0, 1),
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(
+        &mut residency,
+        subscription(1),
+        bounds(0, 1),
+        bounds(0, 1),
+        0,
+    );
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let (checks, _, sizes) = session.take_supply_work(subscription(1));
@@ -838,7 +833,7 @@ fn reentry_before_exit_acknowledgement_keeps_dirty_and_refills_after_installatio
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     let (_, _, sizes) = session.take_supply_work(subscription(1));
     assert_eq!(sizes[0], 1);
@@ -867,16 +862,15 @@ fn reentry_before_exit_acknowledgement_keeps_dirty_and_refills_after_installatio
 fn moving_nineteen_cubed_interest_checks_only_entering_face() {
     let (mut residency, mut session, mut client, limits) = cube_fixture();
     let now = Instant::now();
-    client
-        .try_send(ClientControl::Subscribe {
-            subscription: subscription(1),
-            load: cube_bounds(0),
-            retention: cube_bounds(0),
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(
+        &mut residency,
+        subscription(1),
+        cube_bounds(0),
+        cube_bounds(0),
+        0,
+    );
     session
-        .requests(&mut residency, &mut 0, limits, 8000, 8, now)
+        .requests(&mut residency, &mut 0, limits, 8, now)
         .unwrap();
     let jobs = residency.load_requests(8000).unwrap();
     assert_eq!(jobs.len(), 6859);
@@ -900,22 +894,21 @@ fn moving_nineteen_cubed_interest_checks_only_entering_face() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 8000, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     let (checks, changes, sizes) = session.take_supply_work(subscription(1));
     assert_eq!(checks, 6859);
     assert_eq!(changes, 6859);
     assert_eq!(sizes, [0, 0, 0, 0, 0, 0, 6859]);
-    client
-        .try_send(ClientControl::UpdateInterest {
-            subscription: subscription(1),
-            load: cube_bounds(1),
-            retention: cube_bounds(1),
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(
+        &mut residency,
+        subscription(1),
+        cube_bounds(1),
+        cube_bounds(1),
+        0,
+    );
     session
-        .requests(&mut residency, &mut 1, limits, 8000, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     let jobs = residency.load_requests(8000).unwrap();
     assert_eq!(jobs.len(), 361);
@@ -954,7 +947,7 @@ fn moving_nineteen_cubed_interest_checks_only_entering_face() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 8000, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8000, now).unwrap();
     assert_eq!(session.take_supply_work(subscription(1)).0, 0);
@@ -969,31 +962,29 @@ fn moving_nineteen_cubed_interest_checks_only_entering_face() {
 fn shrinking_interest_compacts_current_load_key_tables() {
     let (mut residency, mut session, mut client, limits) = cube_fixture();
     let now = Instant::now();
-    client
-        .try_send(ClientControl::Subscribe {
-            subscription: subscription(1),
-            load: bounds(0, 1023),
-            retention: bounds(0, 1023),
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(
+        &mut residency,
+        subscription(1),
+        bounds(0, 1023),
+        bounds(0, 1023),
+        0,
+    );
     session
-        .requests(&mut residency, &mut 0, limits, 8000, 8, now)
+        .requests(&mut residency, &mut 0, limits, 8, now)
         .unwrap();
     let before = session.supply_key_capacities(subscription(1));
     assert!(before[0] >= 1024);
     assert!(before[1] >= 1024);
     assert!(before[2] >= 1024);
-    client
-        .try_send(ClientControl::UpdateInterest {
-            subscription: subscription(1),
-            load: bounds(0, 0),
-            retention: bounds(0, 0),
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(
+        &mut residency,
+        subscription(1),
+        bounds(0, 0),
+        bounds(0, 0),
+        0,
+    );
     session
-        .requests(&mut residency, &mut 1, limits, 8000, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     let after = session.supply_key_capacities(subscription(1));
     assert!(after[..3].iter().all(|&capacity| capacity <= 4));
@@ -1018,7 +1009,7 @@ fn shrinking_interest_compacts_current_load_key_tables() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 8000, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     let capacities = session.supply_key_capacities(subscription(1));
     assert!(capacities[0] <= 4);

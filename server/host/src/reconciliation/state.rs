@@ -447,6 +447,20 @@ impl Reconciliation {
         }
     }
 
+    /// 当前已确认/已冻结的 M 与唯一在途批的必要项承诺，范围变更保持这些事实。
+    pub(crate) fn input_commitments(&self) -> (usize, usize) {
+        let maintained = self
+            .confirmed
+            .as_ref()
+            .map_or(0, |confirmed| confirmed.maintained.len());
+        self.pending.as_ref().map_or((maintained, 0), |pending| {
+            (
+                maintained.max(pending.maintained.len()),
+                pending.manifest.required().len(),
+            )
+        })
+    }
+
     pub(crate) fn desired_len(&self) -> usize {
         self.desired.len()
     }
@@ -1011,6 +1025,16 @@ mod tests {
                 BatchChange::Snapshot {
                     at: CommitPoint::baseline(run),
                 },
+                crate::tests::support::approval(
+                    (BatchId::new(
+                        SubscriptionId::new(
+                            SessionId::new(uuid::Uuid::from_u128(2)),
+                            NonZeroU64::MIN,
+                        ),
+                        NonZeroU64::new(serial).unwrap(),
+                    ))
+                    .subscription(),
+                ),
                 keys.to_vec(),
             )
             .unwrap(),
@@ -1108,7 +1132,13 @@ mod tests {
         let bounds =
             VoxelBox::new(key(0).origin(), RegionId::from(key(last)).max_inclusive()).unwrap();
         residency
-            .set_interest(InterestId(1), bounds, bounds, 0)
+            .set_interest(
+                InterestId(1),
+                bounds,
+                bounds,
+                0,
+                world::InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         for job in residency.load_requests(32).unwrap() {
             assert_eq!(
@@ -1201,8 +1231,13 @@ mod tests {
         let at = CommitPoint::new(base.run(), CommitSeq::new(1));
         let mut next = pending(2, &[], now);
         let batch = next.manifest.id();
-        next.manifest =
-            BatchManifest::new(batch, BatchChange::Delta { base, target: at }, Vec::new()).unwrap();
+        next.manifest = BatchManifest::new(
+            batch,
+            BatchChange::Delta { base, target: at },
+            crate::tests::support::approval((batch).subscription()),
+            Vec::new(),
+        )
+        .unwrap();
         next.maintained = keys.into_iter().collect();
         assert!(next.targets.is_empty());
         reconciliation.dirty = HashSet::new();
@@ -1245,6 +1280,7 @@ mod tests {
                 base,
                 target: previous,
             },
+            crate::tests::support::approval((batch).subscription()),
             Vec::new(),
         )
         .unwrap();
@@ -1260,8 +1296,15 @@ mod tests {
         let exited = CommitPoint::new(base.run(), CommitSeq::new(2));
         let mut exit = pending(3, &[], now);
         let batch = exit.manifest.id();
-        exit.manifest =
-            BatchManifest::range(batch, previous, exited, Vec::new(), vec![key(0)]).unwrap();
+        exit.manifest = BatchManifest::range(
+            batch,
+            previous,
+            exited,
+            crate::tests::support::approval((batch).subscription()),
+            Vec::new(),
+            vec![key(0)],
+        )
+        .unwrap();
         exit.maintained = vec![key(1)].into_boxed_slice();
         reconciliation.dirty = HashSet::new();
         reconciliation.exits = HashSet::new();
@@ -1285,6 +1328,7 @@ mod tests {
                 base: exited,
                 target: later,
             },
+            crate::tests::support::approval((batch).subscription()),
             Vec::new(),
         )
         .unwrap();
@@ -1321,8 +1365,15 @@ mod tests {
         let exited = CommitPoint::new(base.run(), CommitSeq::new(1));
         let mut exit = pending(2, &[], now);
         let batch = exit.manifest.id();
-        exit.manifest =
-            BatchManifest::range(batch, base, exited, Vec::new(), vec![key(0)]).unwrap();
+        exit.manifest = BatchManifest::range(
+            batch,
+            base,
+            exited,
+            crate::tests::support::approval((batch).subscription()),
+            Vec::new(),
+            vec![key(0)],
+        )
+        .unwrap();
         reconciliation.dirty = HashSet::new();
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(exit);
@@ -1338,7 +1389,15 @@ mod tests {
         let mut enter = pending(3, &[key(0)], now);
         let batch = enter.manifest.id();
         let revision = enter.targets[0].target().revision();
-        enter.manifest = BatchManifest::range(batch, exited, at, vec![key(0)], Vec::new()).unwrap();
+        enter.manifest = BatchManifest::range(
+            batch,
+            exited,
+            at,
+            crate::tests::support::approval((batch).subscription()),
+            vec![key(0)],
+            Vec::new(),
+        )
+        .unwrap();
         reconciliation.dirty = HashSet::new();
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(enter);
@@ -1372,8 +1431,13 @@ mod tests {
         let at = CommitPoint::new(base.run(), CommitSeq::new(1));
         let mut advance = pending(2, &[], now);
         let batch = advance.manifest.id();
-        advance.manifest =
-            BatchManifest::new(batch, BatchChange::Delta { base, target: at }, Vec::new()).unwrap();
+        advance.manifest = BatchManifest::new(
+            batch,
+            BatchChange::Delta { base, target: at },
+            crate::tests::support::approval((batch).subscription()),
+            Vec::new(),
+        )
+        .unwrap();
         advance.maintained = keys.into_iter().collect();
         reconciliation.dirty = HashSet::new();
         reconciliation.exits = HashSet::new();
@@ -1387,7 +1451,15 @@ mod tests {
         reconciliation.change_range(Some(&range(1)), &span(1, 1));
         let mut exit = pending(3, &[], now);
         let batch = exit.manifest.id();
-        exit.manifest = BatchManifest::range(batch, at, at, Vec::new(), vec![key(0)]).unwrap();
+        exit.manifest = BatchManifest::range(
+            batch,
+            at,
+            at,
+            crate::tests::support::approval((batch).subscription()),
+            Vec::new(),
+            vec![key(0)],
+        )
+        .unwrap();
         exit.maintained = vec![key(1)].into_boxed_slice();
         reconciliation.dirty = HashSet::new();
         reconciliation.exits = HashSet::new();
@@ -1457,7 +1529,15 @@ mod tests {
         let mut next = pending(2, &[key(1)], now);
         let batch = next.manifest.id();
         let at = next.manifest.change().target();
-        next.manifest = BatchManifest::range(batch, at, at, vec![key(1)], vec![key(0)]).unwrap();
+        next.manifest = BatchManifest::range(
+            batch,
+            at,
+            at,
+            crate::tests::support::approval((batch).subscription()),
+            vec![key(1)],
+            vec![key(0)],
+        )
+        .unwrap();
         reconciliation.dirty = HashSet::new();
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(next);
@@ -1587,6 +1667,7 @@ mod tests {
                 base: boundary.at(),
                 target: later,
             },
+            crate::tests::support::approval((batch).subscription()),
             Vec::new(),
         )
         .unwrap();

@@ -40,8 +40,9 @@ fn bounds(snapshots: &[ChunkSnapshot]) -> VoxelBox {
 }
 
 fn cache_fixture(chunks: i64) -> CacheFixture {
-    let (mut residency, mut previous, previous_client, limits) =
+    let (mut residency, mut previous, previous_client, mut limits) =
         publication_fixture_for_chunks(chunks);
+    limits.held_chunks_per_subscription = NonZeroUsize::new(128).unwrap();
     previous.disconnect(DisconnectReason::PeerClosed, &mut residency);
     drop(previous_client);
     let updates = (0..chunks)
@@ -102,7 +103,7 @@ fn quoted_fixture(chunks: i64) -> CacheFixture {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     for (offset, snapshot) in snapshots.iter().enumerate() {
         session.supply(&mut residency, limits, 8, now).unwrap();
@@ -126,7 +127,7 @@ fn quoted_fixture(chunks: i64) -> CacheFixture {
             })
             .unwrap();
         session
-            .requests(&mut residency, &mut 1, limits, 4, 8, now)
+            .requests(&mut residency, &mut 1, limits, 8, now)
             .unwrap();
     }
     session.supply(&mut residency, limits, 8, now).unwrap();
@@ -146,15 +147,19 @@ fn matching_cache_avoids_payload_and_only_installation_acknowledges_the_target()
     client
         .try_send(ClientControl::Subscribe {
             subscription: subscription(),
-            load: bounds,
-            retention: bounds,
-            priority: 0,
+            request: crate::tests::support::request(bounds, 0, 1),
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
+    let ServerControl::InterestResult(response) =
+        client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
+        panic!("兴趣处理结果");
+    };
+    assert_eq!(response.outcome(), net::InterestOutcome::Accepted);
     let ServerControl::Manifest(manifest) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
     else {
         panic!("首次清单");
@@ -190,7 +195,7 @@ fn matching_cache_avoids_payload_and_only_installation_acknowledges_the_target()
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     let held = session.holding_entries(subscription());
     assert_eq!(held.len(), 2);
@@ -222,15 +227,19 @@ fn cache_miss_repairs_only_the_original_frozen_target_once() {
     client
         .try_send(ClientControl::Subscribe {
             subscription: subscription(),
-            load: bounds,
-            retention: bounds,
-            priority: 0,
+            request: crate::tests::support::request(bounds, 0, 1),
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
+    let ServerControl::InterestResult(response) =
+        client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
+        panic!("兴趣处理结果");
+    };
+    assert_eq!(response.outcome(), net::InterestOutcome::Accepted);
     let ServerControl::Manifest(manifest) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
     else {
         panic!("首次清单");
@@ -259,7 +268,7 @@ fn cache_miss_repairs_only_the_original_frozen_target_once() {
     client.try_send(request.clone()).unwrap();
     client.try_send(request.clone()).unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let full = client.try_receive_chunk(RECEIVE_LIMITS).unwrap();
@@ -280,7 +289,7 @@ fn cache_miss_repairs_only_the_original_frozen_target_once() {
     );
     client.try_send(request).unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     assert!(matches!(
@@ -304,7 +313,7 @@ fn unknown_content_claim_receives_full_and_cannot_request_a_repair() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     assert!(matches!(
@@ -322,7 +331,7 @@ fn unknown_content_claim_receives_full_and_cannot_request_a_repair() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     assert_eq!(
@@ -333,15 +342,19 @@ fn unknown_content_claim_receives_full_and_cannot_request_a_repair() {
     client
         .try_send(ClientControl::Subscribe {
             subscription: subscription(),
-            load: bounds,
-            retention: bounds,
-            priority: 0,
+            request: crate::tests::support::request(bounds, 0, 1),
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
+    let ServerControl::InterestResult(response) =
+        client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
+        panic!("兴趣处理结果");
+    };
+    assert_eq!(response.outcome(), net::InterestOutcome::Accepted);
     let ServerControl::Manifest(manifest) = client.try_receive_control(RECEIVE_LIMITS).unwrap()
     else {
         panic!("首次清单");
@@ -361,7 +374,7 @@ fn unknown_content_claim_receives_full_and_cannot_request_a_repair() {
         })
         .unwrap();
     assert!(matches!(
-        session.requests(&mut residency, &mut 1, limits, 4, 8, now),
+        session.requests(&mut residency, &mut 1, limits, 8, now),
         Err(DisconnectReason::InvalidRequest)
     ));
 }
@@ -380,7 +393,7 @@ fn an_incomplete_offer_gates_only_its_own_connection() {
         })
         .unwrap();
     pending
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     pending.supply(&mut residency, limits, 8, now).unwrap();
     assert!(matches!(
@@ -402,15 +415,19 @@ fn an_incomplete_offer_gates_only_its_own_connection() {
     other_client
         .try_send(ClientControl::Subscribe {
             subscription: other_id,
-            load: bounds,
-            retention: bounds,
-            priority: 0,
+            request: crate::tests::support::request(bounds, 0, 1),
         })
         .unwrap();
     other
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     other.supply(&mut residency, limits, 8, now).unwrap();
+    let ServerControl::InterestResult(response) =
+        other_client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
+        panic!("独立连接兴趣结果");
+    };
+    assert_eq!(response.outcome(), net::InterestOutcome::Accepted);
     assert!(matches!(
         other_client.try_receive_control(RECEIVE_LIMITS).unwrap(),
         ServerControl::Manifest(_)
@@ -426,13 +443,11 @@ fn an_incomplete_offer_gates_only_its_own_connection() {
     client
         .try_send(ClientControl::Subscribe {
             subscription: subscription(),
-            load: bounds,
-            retention: bounds,
-            priority: 0,
+            request: crate::tests::support::request(bounds, 0, 1),
         })
         .unwrap();
     assert!(matches!(
-        pending.requests(&mut residency, &mut 2, limits, 4, 8, now),
+        pending.requests(&mut residency, &mut 2, limits, 8, now),
         Err(DisconnectReason::InvalidRequest)
     ));
 }
@@ -471,7 +486,7 @@ fn cache_offer_has_an_absolute_wait_deadline() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 0, now).unwrap();
     assert!(matches!(

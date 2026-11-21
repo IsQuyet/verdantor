@@ -18,7 +18,7 @@ mod tests;
 pub use config::{ServerConfig, SessionLimits, TickBudget};
 pub use error::{DisconnectReason, ServerFault, StartError};
 pub use lifecycle::{ServerExit, ServerExitReason, ServerHandle, ServerShutdown, spawn_server};
-pub use limits::{HostAuditLimits, HostCacheLimits};
+pub use limits::{HostAuditLimits, HostCacheLimits, HostInterestLimits};
 pub use session::{ConnectionReport, ServerConnection};
 
 pub use generation::{

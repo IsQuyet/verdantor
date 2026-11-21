@@ -45,7 +45,6 @@ where
                 residency,
                 &mut self.next_interest,
                 self.config.sessions,
-                self.config.residency.max_resident_chunks.get(),
                 self.config.tick.requests_per_connection.get(),
                 &mut clock,
             ) {

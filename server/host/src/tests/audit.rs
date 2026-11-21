@@ -89,7 +89,7 @@ fn multipage_audit_with_control_capacity(control_messages: usize) -> MultipageAu
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     MultipageAudit {
@@ -136,7 +136,7 @@ fn in_flight_discard_is_settled_before_the_frozen_prefix() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     assert_eq!(
@@ -162,7 +162,7 @@ fn in_flight_discard_is_settled_before_the_frozen_prefix() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 0, now).unwrap();
     assert_eq!(
@@ -213,7 +213,7 @@ fn pending_batch_drains_before_audit_and_no_successor_steals_the_boundary() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     assert!(
@@ -245,7 +245,7 @@ fn empty_inventory_atomically_removes_held_entries_and_refills_after_close() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     let mut outcome = None;
     for _ in 0..32 {
@@ -267,7 +267,7 @@ fn empty_inventory_atomically_removes_held_entries_and_refills_after_close() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     for _ in 0..32 {
         session.supply(&mut residency, limits, 8, now).unwrap();
@@ -327,7 +327,7 @@ fn invalid_page_order_is_rejected_before_replacing_the_online_ledger() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::AuditRead { offset, credit, .. } =
@@ -346,7 +346,7 @@ fn invalid_page_order_is_rejected_before_replacing_the_online_ledger() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     assert!(matches!(
         session.supply(&mut residency, limits, 8, now),
@@ -389,7 +389,7 @@ fn complete_multipage_inventory_preserves_the_boundary_and_refills_only_unknown_
         })
         .unwrap();
     session
-        .requests(residency, &mut 1, *limits, 4, 8, *now)
+        .requests(residency, &mut 1, *limits, 8, *now)
         .unwrap();
     session.supply(residency, *limits, 8, *now).unwrap();
     assert_eq!(session.holding_entries(round.subscription()), *original);
@@ -405,7 +405,7 @@ fn complete_multipage_inventory_preserves_the_boundary_and_refills_only_unknown_
         })
         .unwrap();
     session
-        .requests(residency, &mut 1, *limits, 4, 8, *now)
+        .requests(residency, &mut 1, *limits, 8, *now)
         .unwrap();
     session.supply(residency, *limits, 8, *now).unwrap();
     assert_eq!(session.holding_entries(round.subscription()), *claims);
@@ -427,7 +427,7 @@ fn complete_multipage_inventory_preserves_the_boundary_and_refills_only_unknown_
         })
         .unwrap();
     session
-        .requests(residency, &mut 1, *limits, 4, 8, *now)
+        .requests(residency, &mut 1, *limits, 8, *now)
         .unwrap();
     session.supply(residency, *limits, 8, *now).unwrap();
     assert_eq!(
@@ -495,7 +495,7 @@ fn a_validly_ordered_last_page_with_wrong_digest_keeps_the_entire_original_ledge
         })
         .unwrap();
     session
-        .requests(residency, &mut 1, *limits, 4, 8, *now)
+        .requests(residency, &mut 1, *limits, 8, *now)
         .unwrap();
     let mut next_read = None;
     for _ in 0..16 {
@@ -520,7 +520,7 @@ fn a_validly_ordered_last_page_with_wrong_digest_keeps_the_entire_original_ledge
         })
         .unwrap();
     session
-        .requests(residency, &mut 1, *limits, 4, 8, *now)
+        .requests(residency, &mut 1, *limits, 8, *now)
         .unwrap();
     session.supply(residency, *limits, 8, *now).unwrap();
     assert_eq!(session.holding_entries(round.subscription()), *original);
@@ -570,15 +570,19 @@ fn later_facts_from_another_subscription_do_not_move_the_audit_cut() {
     client
         .try_send(ClientControl::Subscribe {
             subscription: second,
-            load: bounds,
-            retention: bounds,
-            priority: 0,
+            request: crate::tests::support::request(bounds, 0, 1),
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
+    let ServerControl::InterestResult(response) =
+        client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
+        panic!("第二订阅兴趣结果");
+    };
+    assert_eq!(response.outcome(), net::InterestOutcome::Accepted);
     let ServerControl::Manifest(other) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
         panic!("第二订阅快照");
     };
@@ -591,7 +595,7 @@ fn later_facts_from_another_subscription_do_not_move_the_audit_cut() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.audit_due(first, now);
     session.audit_due(second, now);
@@ -623,7 +627,7 @@ fn later_facts_from_another_subscription_do_not_move_the_audit_cut() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     let mut matched = false;
     let mut refilled = false;
@@ -667,7 +671,7 @@ fn stopped_round_keeps_the_old_subscription_gated_until_cancel() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     assert_eq!(
@@ -682,11 +686,40 @@ fn stopped_round_keeps_the_old_subscription_gated_until_cancel() {
         client.try_receive_control(RECEIVE_LIMITS),
         Err(ReceiveError::Empty)
     );
+    let original = manifest.approval();
+    client
+        .try_send(ClientControl::UpdateInterest {
+            subscription: manifest.id().subscription(),
+            request: net::InterestRequest::new(
+                net::InterestVersion::new(NonZeroU64::new(2).unwrap()),
+                original.center(),
+                0,
+                0,
+                0,
+                0,
+                original.capacity(),
+            ),
+        })
+        .unwrap();
+    session
+        .requests(&mut residency, &mut 1, limits, 8, now)
+        .unwrap();
+    session.supply(&mut residency, limits, 8, now).unwrap();
+    let ServerControl::InterestResult(response) =
+        client.try_receive_control(RECEIVE_LIMITS).unwrap()
+    else {
+        panic!("退役订阅请求结果");
+    };
+    assert_eq!(
+        response.outcome(),
+        net::InterestOutcome::Rejected(net::InterestRejection::InvalidRequest)
+    );
+    assert_eq!(response.approved(), Some(original));
     client
         .try_send(ClientControl::Cancel(manifest.id().subscription()))
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     assert!(!session.wants(manifest.required()[0]));
 }
@@ -702,7 +735,7 @@ fn cancellation_crossing_a_queued_begin_closes_without_an_active_subscription() 
         .try_send(ClientControl::Cancel(manifest.id().subscription()))
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     let ServerControl::AuditBegin { round, .. } =
         client.try_receive_control(RECEIVE_LIMITS).unwrap()
@@ -716,7 +749,7 @@ fn cancellation_crossing_a_queued_begin_closes_without_an_active_subscription() 
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     assert_eq!(
@@ -760,7 +793,7 @@ fn late_audit_page_is_ignored_before_any_inventory_work() {
         })
         .unwrap();
     session
-        .requests(residency, &mut 1, *limits, 4, 8, expired)
+        .requests(residency, &mut 1, *limits, 8, expired)
         .unwrap();
     session.supply(residency, *limits, 8, expired).unwrap();
     assert_eq!(
@@ -799,7 +832,7 @@ fn late_ended_after_reconciliation_preserves_the_committed_host_ledger() {
         })
         .unwrap();
     session
-        .requests(residency, &mut 1, *limits, 4, 8, *now)
+        .requests(residency, &mut 1, *limits, 8, *now)
         .unwrap();
     session.supply(residency, *limits, 8, *now).unwrap();
     assert_eq!(
@@ -814,7 +847,7 @@ fn late_ended_after_reconciliation_preserves_the_committed_host_ledger() {
         })
         .unwrap();
     session
-        .requests(residency, &mut 1, *limits, 4, 8, *now)
+        .requests(residency, &mut 1, *limits, 8, *now)
         .unwrap();
     session.supply(residency, *limits, 8, *now).unwrap();
     assert_eq!(
@@ -832,7 +865,7 @@ fn late_ended_after_reconciliation_preserves_the_committed_host_ledger() {
     client.try_send(ended).unwrap();
     let expired = *now + limits.audit.max_duration;
     assert!(matches!(
-        session.requests(residency, &mut 1, *limits, 4, 8, expired),
+        session.requests(residency, &mut 1, *limits, 8, expired),
         Err(crate::DisconnectReason::TimedOut)
     ));
     assert_eq!(
@@ -875,7 +908,7 @@ fn full_control_queue_keeps_reconciled_close_pending_until_the_original_deadline
         })
         .unwrap();
     session
-        .requests(residency, &mut 1, *limits, 4, 8, *now)
+        .requests(residency, &mut 1, *limits, 8, *now)
         .unwrap();
     session.supply(residency, *limits, 8, *now).unwrap();
     assert_eq!(
@@ -890,7 +923,7 @@ fn full_control_queue_keeps_reconciled_close_pending_until_the_original_deadline
         })
         .unwrap();
     session
-        .requests(residency, &mut 1, *limits, 4, 8, *now)
+        .requests(residency, &mut 1, *limits, 8, *now)
         .unwrap();
     session.supply(residency, *limits, 8, *now).unwrap();
     assert_eq!(session.holding_entries(round.subscription()), *claims);
@@ -903,7 +936,7 @@ fn full_control_queue_keeps_reconciled_close_pending_until_the_original_deadline
         })
         .unwrap();
     session
-        .requests(residency, &mut 1, *limits, 4, 8, *now)
+        .requests(residency, &mut 1, *limits, 8, *now)
         .unwrap();
     for second in 1..=4 {
         let retry_at = *now + Duration::from_secs(second);
@@ -969,7 +1002,7 @@ fn repeated_stopped_ended_does_not_restart_the_closing_deadline() {
         })
         .unwrap();
     session
-        .requests(residency, &mut 1, *limits, 4, 8, first_stop)
+        .requests(residency, &mut 1, *limits, 8, first_stop)
         .unwrap();
     let repeated_stop = (first_stop + limits.audit.max_duration)
         .checked_sub(Duration::from_nanos(1))
@@ -981,7 +1014,7 @@ fn repeated_stopped_ended_does_not_restart_the_closing_deadline() {
         })
         .unwrap();
     session
-        .requests(residency, &mut 1, *limits, 4, 8, repeated_stop)
+        .requests(residency, &mut 1, *limits, 8, repeated_stop)
         .unwrap();
     let expired = first_stop + limits.audit.max_duration;
     client
@@ -991,7 +1024,7 @@ fn repeated_stopped_ended_does_not_restart_the_closing_deadline() {
         })
         .unwrap();
     assert!(matches!(
-        session.requests(residency, &mut 1, *limits, 4, 8, expired),
+        session.requests(residency, &mut 1, *limits, 8, expired),
         Err(crate::DisconnectReason::TimedOut)
     ));
     assert!(session.has_audit());
@@ -1020,7 +1053,7 @@ fn cancel_and_resync_at_the_round_deadline_preserve_the_timeout_outcome() {
             })
             .unwrap();
         session
-            .requests(&mut residency, &mut 1, limits, 4, 8, expired)
+            .requests(&mut residency, &mut 1, limits, 8, expired)
             .unwrap();
         session.supply(&mut residency, limits, 8, expired).unwrap();
         assert_eq!(
@@ -1065,9 +1098,8 @@ fn audit_timeout_enters_ordered_finish_then_disconnects_an_unresponsive_peer() {
             &mut residency,
             &mut 1,
             limits,
-            4,
             8,
-            expired + limits.audit.max_duration,
+            expired + limits.audit.max_duration
         ),
         Err(crate::DisconnectReason::TimedOut)
     ));
@@ -1128,7 +1160,7 @@ fn completed_audit_retires_snapshot_roots_before_releasing_the_round() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     let mut finished = false;
     for _ in 0..32 {
@@ -1150,7 +1182,7 @@ fn completed_audit_retires_snapshot_roots_before_releasing_the_round() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     let mut closed = false;
     for _ in 0..32 {
@@ -1183,7 +1215,7 @@ fn cancelling_before_begin_is_sent_silently_retires_the_unannounced_round() {
         .try_send(ClientControl::Cancel(manifest.id().subscription()))
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     assert!(!session.has_audit());
     session.supply(&mut residency, limits, 8, now).unwrap();
@@ -1220,7 +1252,7 @@ fn capacity_abort_keeps_its_outcome_until_the_ending_deadline() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, frozen_at)
+        .requests(&mut residency, &mut 1, limits, 8, frozen_at)
         .unwrap();
     session
         .supply(&mut residency, limits, 8, frozen_at)
@@ -1278,7 +1310,7 @@ fn disconnected_sessions_release_frozen_audit_roots_across_bounded_cleanup_ticks
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     session.disconnect(crate::DisconnectReason::PeerClosed, &mut residency);

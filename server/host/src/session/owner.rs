@@ -2,10 +2,13 @@ use std::{collections::BTreeMap, num::NonZeroU64, time::Instant};
 
 use net::{AuditId, ClientControl, ReceiveError, ServerTransport, SessionId, SubscriptionId};
 use space::{ChunkKey, ChunkRange, VoxelBox};
-use world::{InterestId, InterestOrder, Residency};
+use world::{InterestId, Residency};
 use worldgen::Generator;
 
-use super::{delivery::Delivery, preparation::PreparationTicket, scheduling::SendScheduler};
+use super::{
+    delivery::Delivery, interest::InterestState, preparation::PreparationTicket,
+    scheduling::SendScheduler,
+};
 
 use crate::{
     DisconnectReason, SessionLimits,
@@ -38,19 +41,6 @@ impl ServerConnection {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Demand {
-    load: VoxelBox,
-    retention: VoxelBox,
-    priority: u8,
-}
-
-#[derive(Clone, Copy)]
-struct Admission {
-    sessions: SessionLimits,
-    resident_chunks: usize,
-}
-
 pub(super) struct Subscription {
     pub(super) id: SubscriptionId,
     pub(super) interest: InterestId,
@@ -71,6 +61,7 @@ pub(crate) struct Session {
     pub(super) latest_serial: u64,
     pub(super) last_fact: Option<(std::num::NonZeroU64, ClientControl)>,
     pub(super) subscriptions: BTreeMap<u64, Subscription>,
+    pub(super) interests: BTreeMap<u64, InterestState>,
     pub(super) reason: Option<DisconnectReason>,
     pub(super) audit: Option<AuditRound>,
     pub(super) next_audit: Option<NonZeroU64>,
@@ -88,6 +79,7 @@ impl Session {
             latest_serial: 0,
             last_fact: None,
             subscriptions: BTreeMap::new(),
+            interests: BTreeMap::new(),
             reason: None,
             audit: None,
             next_audit: Some(NonZeroU64::MIN),
@@ -108,6 +100,7 @@ impl Session {
         self.last_fact = None;
         self.cache.disconnect();
         self.scheduler.clear();
+        self.interests.clear();
         for subscription in std::mem::take(&mut self.subscriptions).into_values() {
             residency.remove_interest(subscription.interest);
         }
@@ -123,7 +116,6 @@ impl Session {
         residency: &mut Residency<G>,
         next_interest: &mut u64,
         limits: SessionLimits,
-        resident_limit: usize,
         budget: usize,
         clock: &mut impl FnMut() -> Instant,
     ) -> Result<(), DisconnectReason> {
@@ -167,16 +159,7 @@ impl Session {
             }
             let now = clock();
             self.check_batch_deadlines(limits, now)?;
-            self.interest_control(
-                &control,
-                residency,
-                next_interest,
-                Admission {
-                    sessions: limits,
-                    resident_chunks: resident_limit,
-                },
-                now,
-            )?;
+            self.interest_control(&control, residency, next_interest, limits, now)?;
         }
         Ok(())
     }
@@ -187,18 +170,10 @@ impl Session {
         residency: &mut Residency<G>,
         next_interest: &mut u64,
         limits: SessionLimits,
-        resident_limit: usize,
         budget: usize,
         now: Instant,
     ) -> Result<(), DisconnectReason> {
-        self.requests_with_clock(
-            residency,
-            next_interest,
-            limits,
-            resident_limit,
-            budget,
-            &mut || now,
-        )
+        self.requests_with_clock(residency, next_interest, limits, budget, &mut || now)
     }
 
     pub(super) fn check_batch_deadlines(
@@ -215,108 +190,6 @@ impl Session {
         } else {
             Ok(())
         }
-    }
-
-    fn interest_control<G: Generator + 'static>(
-        &mut self,
-        control: &ClientControl,
-        residency: &mut Residency<G>,
-        next_interest: &mut u64,
-        admission: Admission,
-        now: Instant,
-    ) -> Result<(), DisconnectReason> {
-        let subscription = match control {
-            ClientControl::UpdateInterest { subscription, .. }
-            | ClientControl::Subscribe { subscription, .. }
-            | ClientControl::Cancel(subscription)
-            | ClientControl::Resync(subscription) => *subscription,
-            ClientControl::Installed { .. }
-            | ClientControl::Discarded { .. }
-            | ClientControl::MissingBase { .. }
-            | ClientControl::AuditFrozen { .. }
-            | ClientControl::AuditPage { .. }
-            | ClientControl::AuditEnded { .. }
-            | ClientControl::CacheOffer { .. }
-            | ClientControl::CachePage { .. } => {
-                return Err(DisconnectReason::InvalidRequest);
-            }
-        };
-        if subscription.session() != self.id {
-            return Err(DisconnectReason::InvalidRequest);
-        }
-        let serial = subscription.serial().get();
-        match *control {
-            ClientControl::Subscribe {
-                subscription,
-                load,
-                retention,
-                priority,
-            } => {
-                self.subscribe(
-                    residency,
-                    next_interest,
-                    admission,
-                    subscription,
-                    Demand {
-                        load,
-                        retention,
-                        priority,
-                    },
-                    now,
-                )?;
-            }
-            ClientControl::Cancel(_) | ClientControl::Resync(_) => {
-                if let Some(audit) = &mut self.audit
-                    && audit.id().subscription() == subscription
-                {
-                    audit.check_deadline(now, admission.sessions.audit)?;
-                }
-                if self.draining_audit == Some(subscription) {
-                    self.draining_audit = None;
-                }
-                if let Some(previous) = self.subscriptions.remove(&serial) {
-                    residency.remove_interest(previous.interest);
-                }
-                if self.audit.as_ref().is_some_and(|audit| {
-                    audit.id().subscription() == subscription && !audit.announced()
-                }) {
-                    self.audit = None;
-                } else if let Some(audit) = &mut self.audit
-                    && audit.id().subscription() == subscription
-                {
-                    audit.removed(now);
-                }
-            }
-            ClientControl::UpdateInterest {
-                subscription,
-                load,
-                retention,
-                priority,
-            } => {
-                self.update_interest(
-                    residency,
-                    subscription,
-                    Demand {
-                        load,
-                        retention,
-                        priority,
-                    },
-                    admission.resident_chunks,
-                )?;
-            }
-            ClientControl::Installed { .. }
-            | ClientControl::Discarded { .. }
-            | ClientControl::MissingBase { .. }
-            | ClientControl::AuditFrozen { .. }
-            | ClientControl::AuditPage { .. }
-            | ClientControl::AuditEnded { .. }
-            | ClientControl::CacheOffer { .. }
-            | ClientControl::CachePage { .. } => {
-                return Err(DisconnectReason::InvalidRequest);
-            }
-        }
-        self.latest_serial = self.latest_serial.max(serial);
-        Ok(())
     }
 
     fn cache_control<G: Generator + 'static>(
@@ -549,121 +422,6 @@ impl Session {
             .collect();
         entries.sort_unstable_by_key(|entry| (entry.key.space().0, entry.key.coords()));
         entries
-    }
-
-    fn subscribe<G: Generator + 'static>(
-        &mut self,
-        residency: &mut Residency<G>,
-        next_interest: &mut u64,
-        admission: Admission,
-        subscription: SubscriptionId,
-        demand: Demand,
-        now: Instant,
-    ) -> Result<(), DisconnectReason> {
-        let Admission {
-            sessions: limits,
-            resident_chunks: resident_limit,
-        } = admission;
-        let Demand {
-            load,
-            retention,
-            priority,
-        } = demand;
-        self.cache.seal(now)?;
-        let serial = subscription.serial().get();
-        if serial <= self.latest_serial {
-            if let Some(previous) = self.subscriptions.get(&serial)
-                && (previous.load != load
-                    || previous.retention != retention
-                    || previous.priority != priority)
-            {
-                return Err(DisconnectReason::InvalidRequest);
-            }
-            return Ok(());
-        }
-        if self.subscriptions.len() == limits.subscriptions_per_connection.get() {
-            return Err(DisconnectReason::Capacity);
-        }
-        *next_interest = next_interest
-            .checked_add(1)
-            .ok_or(DisconnectReason::InvalidRequest)?;
-        let interest = InterestId(*next_interest);
-        residency
-            .set_interest(
-                interest,
-                load,
-                retention,
-                priority,
-                InterestOrder::RangeMidpoint,
-            )
-            .map_err(DisconnectReason::Request)?;
-        if residency.desired_len() > resident_limit {
-            residency.remove_interest(interest);
-            return Err(DisconnectReason::Capacity);
-        }
-        let range = ChunkRange::from_box(load);
-        let mut reconciliation = Reconciliation::new();
-        reconciliation.change_range(None, &range);
-        self.subscriptions.insert(
-            serial,
-            Subscription {
-                id: subscription,
-                interest,
-                load,
-                retention,
-                priority,
-                range,
-                reconciliation,
-                delivery: None,
-                preparation: None,
-                audit_at: None,
-                retiring: false,
-            },
-        );
-        Ok(())
-    }
-
-    fn update_interest<G: Generator + 'static>(
-        &mut self,
-        residency: &mut Residency<G>,
-        id: SubscriptionId,
-        demand: Demand,
-        resident_limit: usize,
-    ) -> Result<(), DisconnectReason> {
-        let Demand {
-            load,
-            retention,
-            priority,
-        } = demand;
-        if id.session() != self.id {
-            return Err(DisconnectReason::InvalidRequest);
-        }
-        if self
-            .audit
-            .as_ref()
-            .is_some_and(|audit| audit.id().subscription() == id && !audit.accepts_facts())
-        {
-            return Err(DisconnectReason::InvalidRequest);
-        }
-        let subscription = self
-            .subscriptions
-            .get_mut(&id.serial().get())
-            .ok_or(DisconnectReason::InvalidRequest)?;
-        residency
-            .set_interest(subscription.interest, load, retention, priority)
-            .map_err(DisconnectReason::Request)?;
-        if residency.desired_len() > resident_limit {
-            return Err(DisconnectReason::Capacity);
-        }
-        let range = ChunkRange::from_box(load);
-        subscription
-            .reconciliation
-            .change_range(Some(&subscription.range), &range);
-        subscription.load = load;
-        subscription.retention = retention;
-        subscription.priority = priority;
-        subscription.range = range;
-        Ok(())
     }
 
     pub(super) fn pending_payload_bytes(&self) -> Result<usize, DisconnectReason> {
@@ -1065,7 +823,7 @@ mod tests {
                         })
                         .unwrap();
                     session
-                        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+                        .requests(&mut residency, &mut 1, limits, 8, now)
                         .unwrap();
                 }
                 2 => {
@@ -1098,7 +856,13 @@ mod tests {
         let bounds =
             VoxelBox::new(key.origin(), space::RegionId::from(key).max_inclusive()).unwrap();
         residency
-            .set_interest(world::InterestId(99), bounds, bounds, 0)
+            .set_interest(
+                world::InterestId(99),
+                bounds,
+                bounds,
+                0,
+                world::InterestOrder::RangeMidpoint,
+            )
             .unwrap();
         residency
             .publish(vec![edited_update(&originals[0], 200)])
@@ -1169,7 +933,7 @@ mod tests {
         ));
         let now = Instant::now();
         assert!(matches!(
-            session.requests(&mut residency, &mut 1, limits, 4, 8, now),
+            session.requests(&mut residency, &mut 1, limits, 8, now),
             Err(DisconnectReason::MessageTooLarge)
         ));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -1178,7 +942,7 @@ mod tests {
         assert!(session.last_fact.is_none());
         assert!(session.subscriptions.is_empty());
         session
-            .requests(&mut residency, &mut 1, limits, 4, 8, now)
+            .requests(&mut residency, &mut 1, limits, 8, now)
             .unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }

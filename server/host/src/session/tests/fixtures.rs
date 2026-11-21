@@ -4,7 +4,7 @@ use std::{
     time::Instant,
 };
 
-use net::{BatchId, ClientControl, ClientTransport, ServerControl, SubscriptionId};
+use net::{BatchId, ClientTransport, ServerControl, SubscriptionId};
 use space::{ChunkKey, ChunkRange, RegionId, SpaceId, VoxelBox};
 use voxel::{ChunkData, Lookup, NaturalId, NaturalSample, VoxelSample};
 
@@ -60,7 +60,13 @@ fn subscription_world(
         },
     );
     world
-        .set_interest(first.interest, first.load, first.retention, first.priority)
+        .set_interest(
+            first.interest,
+            first.load,
+            first.retention,
+            first.priority,
+            world::InterestOrder::RangeMidpoint,
+        )
         .unwrap();
     for job in world.load_requests(4).unwrap() {
         world
@@ -76,16 +82,9 @@ pub(super) fn pending_pair() -> PendingPair {
     let load = session.subscriptions[&1].load;
     world = subscription_world(&world, &session);
     let now = Instant::now();
-    client
-        .try_send(ClientControl::Subscribe {
-            subscription: id(&session, 2),
-            load,
-            retention: load,
-            priority: 0,
-        })
-        .unwrap();
+    session.fixture_range(&mut world, id(&session, 2), load, load, 0);
     session
-        .requests(&mut world, &mut 1, limits, 4, 8, now)
+        .requests(&mut world, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut world, limits, 0, now).unwrap();
     let first = &session.subscriptions[&1];
@@ -121,21 +120,14 @@ pub(super) fn subscribe_member(
     let subscription = id(&fixture.session, serial);
     let load = bounds(key);
     fixture
-        .client
-        .try_send(ClientControl::Subscribe {
-            subscription,
-            load,
-            retention: load,
-            priority: 0,
-        })
-        .unwrap();
+        .session
+        .fixture_range(&mut fixture.world, subscription, load, load, 0);
     fixture
         .session
         .requests(
             &mut fixture.world,
             &mut (serial - 1),
             fixture.limits,
-            4,
             8,
             fixture.now,
         )

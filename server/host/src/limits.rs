@@ -7,6 +7,20 @@ use crate::{
     StartError, audit::AuditRound, cache::CacheExchange, reconciliation::holding_audit_bytes,
 };
 
+/// 服务端观察需求的范围政策，半径均以 Chunk 为单位。
+///
+/// `r/e` 按上限裁小；请求的 `h` 原样保留，超出供给能力时拒绝。
+/// 当前生成器接受完整 `SpaceId(u32)` 值域，坐标合法性由 `ChunkKey` 保证。
+#[derive(Debug, Clone, Copy)]
+pub struct HostInterestLimits {
+    /// 实际批准显示半径的最大值。
+    pub max_display_radius: u32,
+    /// 实际批准额外保留半径的最大值。
+    pub max_retention_extra: u32,
+    /// 服务端能够完整供给的最大输入边带。
+    pub max_input_halo: u32,
+}
+
 const AUDIT_WORK_PER_TICK: usize = 256;
 const AUDIT_PAGE_ENTRIES: u32 = 64;
 const AUDIT_INTERVAL: Duration = Duration::from_secs(30);

@@ -87,8 +87,13 @@ impl Session {
             {
                 break;
             }
+            let approval = self
+                .interests
+                .get(&key)
+                .and_then(|state| state.result.approved())
+                .ok_or(DisconnectReason::DeliveryInvariant("活跃订阅缺少批准"))?;
             let outcome = subscription.reconciliation.prepare(
-                subscription.id,
+                approval,
                 residency,
                 PreparationCapacity { available, total },
                 limits.batch_max_age,
@@ -176,7 +181,7 @@ impl Session {
 mod tests {
     use std::{collections::HashSet, num::NonZeroUsize};
 
-    use net::{ClientControl, ClientTransport, SubscriptionId};
+    use net::SubscriptionId;
 
     use super::*;
     use crate::tests::publication::{acknowledged_fixture, edited_update};
@@ -184,22 +189,15 @@ mod tests {
     // 审计暂停释放资格，后继顺位保留并可获接纳，原确认边界不被准备仲裁改写。
     #[test]
     fn audit_pause_releases_qualification_and_preserves_the_follower_order() {
-        let (mut world, mut session, mut client, mut limits, initial, original) =
+        let (mut world, mut session, _client, mut limits, initial, original) =
             acknowledged_fixture(1);
         limits.subscriptions_per_connection = NonZeroUsize::new(2).unwrap();
         let now = Instant::now();
         let load = session.subscriptions[&1].load;
         let second = SubscriptionId::new(session.id, NonZeroU64::new(2).unwrap());
-        client
-            .try_send(ClientControl::Subscribe {
-                subscription: second,
-                load,
-                retention: load,
-                priority: 0,
-            })
-            .unwrap();
+        session.fixture_range(&mut world, second, load, load, 0);
         session
-            .requests(&mut world, &mut 1, limits, 4, 8, now)
+            .requests(&mut world, &mut 1, limits, 8, now)
             .unwrap();
         world
             .publish(vec![edited_update(&original[0], 200)])

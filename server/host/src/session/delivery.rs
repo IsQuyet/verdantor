@@ -418,6 +418,7 @@ mod tests {
             BatchChange::Snapshot {
                 at: chunks[0].update.changed_at(),
             },
+            crate::tests::support::approval((batch()).subscription()),
             chunks.iter().map(|chunk| chunk.update.key()).collect(),
         )
         .unwrap();
@@ -613,6 +614,7 @@ mod tests {
             batch(),
             at,
             at,
+            crate::tests::support::approval((batch()).subscription()),
             Vec::new(),
             vec![result(0, false).update.key()],
         )

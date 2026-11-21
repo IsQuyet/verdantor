@@ -42,7 +42,7 @@ fn receipt_unblocks_delta_from_confirmed_cut_and_duplicate_is_idempotent() {
     client.try_send(installed.clone()).unwrap();
     client.try_send(installed).unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 2, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(delta) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
@@ -98,7 +98,7 @@ fn receipt_unblocks_delta_from_confirmed_cut_and_duplicate_is_idempotent() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 2, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     assert_eq!(
@@ -130,7 +130,7 @@ fn delta_manifest_keeps_all_changed_regions_under_single_send_budget() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 2, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     let originals = originals.map(|update| {
         let world_state::UpdateResolution::Ready(snapshot) = update.resolve(None).unwrap() else {
@@ -203,7 +203,7 @@ fn pending_delivery_budget_includes_detailed_brick_history() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 2, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     let mut edit = original.data().data().edit();
     edit.set_natural(
@@ -294,7 +294,7 @@ fn missing_base_repairs_frozen_target_before_next_publication_can_advance() {
     client.try_send(missing.clone()).unwrap();
     client.try_send(missing.clone()).unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let repair = client.try_receive_chunk(RECEIVE_LIMITS).unwrap();
@@ -310,7 +310,7 @@ fn missing_base_repairs_frozen_target_before_next_publication_can_advance() {
     assert_ne!(repaired.changed_at(), d);
     client.try_send(missing.clone()).unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     assert!(matches!(
@@ -329,7 +329,7 @@ fn missing_base_repairs_frozen_target_before_next_publication_can_advance() {
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     let ServerControl::Manifest(next) = client.try_receive_control(RECEIVE_LIMITS).unwrap() else {
@@ -345,7 +345,7 @@ fn missing_base_repairs_frozen_target_before_next_publication_can_advance() {
     // 可靠控制流中的正常修复先于 ACK，ACK 后旧请求按严格协议拒绝。
     client.try_send(missing).unwrap();
     assert!(matches!(
-        session.requests(&mut residency, &mut 1, limits, 4, 8, now),
+        session.requests(&mut residency, &mut 1, limits, 8, now),
         Err(DisconnectReason::InvalidRequest)
     ));
 }
@@ -375,7 +375,7 @@ fn repair_shares_ordered_delivery_and_ack_barrier_with_remaining_initial_results
         })
         .unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 1, now).unwrap();
     let second = client.try_receive_chunk(RECEIVE_LIMITS).unwrap();
@@ -392,7 +392,7 @@ fn repair_shares_ordered_delivery_and_ack_barrier_with_remaining_initial_results
     };
     client.try_send(ack.clone()).unwrap();
     assert!(matches!(
-        session.requests(&mut residency, &mut 1, limits, 4, 8, now),
+        session.requests(&mut residency, &mut 1, limits, 8, now),
         Err(DisconnectReason::InvalidRequest)
     ));
     session.supply(&mut residency, limits, 1, now).unwrap();
@@ -401,7 +401,7 @@ fn repair_shares_ordered_delivery_and_ack_barrier_with_remaining_initial_results
     assert!(repair.update.same_target(&first.update));
     client.try_send(ack).unwrap();
     session
-        .requests(&mut residency, &mut 1, limits, 4, 8, now)
+        .requests(&mut residency, &mut 1, limits, 8, now)
         .unwrap();
     session.supply(&mut residency, limits, 8, now).unwrap();
     assert_eq!(
@@ -429,7 +429,7 @@ fn missing_base_rejects_full_initial_wrong_batch_key_and_target() {
         })
         .unwrap();
     assert!(matches!(
-        session.requests(&mut residency, &mut 1, limits, 4, 8, now),
+        session.requests(&mut residency, &mut 1, limits, 8, now),
         Err(DisconnectReason::InvalidRequest)
     ));
     let (mut residency, mut session, mut client, limits, _, originals) =
@@ -456,7 +456,7 @@ fn missing_base_rejects_full_initial_wrong_batch_key_and_target() {
             .try_send(ClientControl::MissingBase { batch, key, target })
             .unwrap();
         assert!(matches!(
-            session.requests(&mut residency, &mut 1, limits, 4, 8, now),
+            session.requests(&mut residency, &mut 1, limits, 8, now),
             Err(DisconnectReason::InvalidRequest)
         ));
     }
@@ -486,7 +486,7 @@ fn repeated_missing_base_requests_do_not_extend_pending_deadline() {
         let at = now + limits.batch_max_age / 4 * step;
         client.try_send(request.clone()).unwrap();
         session
-            .requests(&mut residency, &mut 1, limits, 4, 8, at)
+            .requests(&mut residency, &mut 1, limits, 8, at)
             .unwrap();
         session.supply(&mut residency, limits, 8, at).unwrap();
         if step == 1 {
@@ -586,7 +586,7 @@ fn invalid_receipts_do_not_acknowledge_uninstalled_batches() {
             })
             .unwrap();
         assert!(matches!(
-            session.requests(&mut residency, &mut 1, limits, 2, 8, now),
+            session.requests(&mut residency, &mut 1, limits, 8, now),
             Err(DisconnectReason::InvalidRequest)
         ));
     }
