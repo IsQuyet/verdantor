@@ -1,6 +1,8 @@
 use std::iter::FusedIterator;
 
-use crate::{Coord, MAX_REGION_LEVEL, RegionId, SpaceError, WorldPos, region::check_level};
+use crate::{
+    ChunkRange, Coord, MAX_REGION_LEVEL, RegionId, SpaceError, WorldPos, region::check_level,
+};
 
 /// 同一空间内的非空格子盒，最小、最大端点都包含在内。
 ///
@@ -116,6 +118,17 @@ impl From<RegionId> for VoxelBox {
         Self {
             min: region.min(),
             max: region.max_inclusive().coords,
+        }
+    }
+}
+
+impl From<&ChunkRange> for VoxelBox {
+    fn from(range: &ChunkRange) -> Self {
+        let min = RegionId::from(range.min());
+        let max = RegionId::from(range.max_inclusive());
+        Self {
+            min: min.min(),
+            max: max.max_inclusive().coords,
         }
     }
 }

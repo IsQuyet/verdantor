@@ -21,6 +21,29 @@ impl ChunkRange {
         }
     }
 
+    /// 以合法 Chunk 为中心，构造与可寻址世界相交的立方 Chunk 闭区间。
+    ///
+    /// 半径以 Chunk 数计，零半径只包含中心。中心身份由调用者独立持有；范围裁剪不会改变中心。
+    #[must_use]
+    pub fn around(center: ChunkKey, radius: u64) -> Self {
+        let space = center.space();
+        let world_min = ChunkKey::containing(WorldPos::new(space, [i64::MIN; 3])).coords();
+        let world_max = ChunkKey::containing(WorldPos::new(space, [i64::MAX; 3])).coords();
+        let center = center.coords();
+        // 整数端点饱和后与合法 Chunk 编号求交，和宽整数端点的世界交集等价。
+        let min = std::array::from_fn(|axis| {
+            center[axis]
+                .saturating_sub_unsigned(radius)
+                .clamp(world_min[axis], world_max[axis])
+        });
+        let max = std::array::from_fn(|axis| {
+            center[axis]
+                .saturating_add_unsigned(radius)
+                .clamp(world_min[axis], world_max[axis])
+        });
+        Self { space, min, max }
+    }
+
     /// 判断 Chunk 是否位于闭区间内，不同空间的身份在范围外。
     #[must_use]
     pub fn contains(&self, key: ChunkKey) -> bool {
@@ -257,6 +280,76 @@ mod tests {
         }
     }
 
+    // 零半径保留同一空间内原始中心，且不包含坐标相同的其他空间身份。
+    #[test]
+    fn around_zero_radius_contains_only_the_original_center() {
+        let center = ChunkKey::containing(WorldPos::new(SpaceId(7), [-33, 64, i64::MIN]));
+        let range = ChunkRange::around(center, 0);
+
+        assert_eq!(range.min(), center);
+        assert_eq!(range.max_inclusive(), center);
+        assert_eq!(range.keys().collect::<Vec<_>>(), [center]);
+        assert!(!range.contains(ChunkKey::containing(WorldPos::new(
+            SpaceId(8),
+            center.origin().coords,
+        ))));
+    }
+
+    // 世界边界裁剪每轴独立进行，中心身份保持原值，u64 最大半径覆盖全世界。
+    #[test]
+    fn around_clips_world_boundaries_and_accepts_maximum_radius() {
+        let space = SpaceId(3);
+        let center = ChunkKey::containing(WorldPos::new(space, [i64::MIN, 0, i64::MAX]));
+        let clipped = ChunkRange::around(center, 1);
+        let world_min = ChunkKey::containing(WorldPos::new(space, [i64::MIN; 3])).coords();
+        let world_max = ChunkKey::containing(WorldPos::new(space, [i64::MAX; 3])).coords();
+        assert_eq!(clipped.min().coords(), [world_min[0], -1, world_max[2] - 1]);
+        assert_eq!(
+            clipped.max_inclusive().coords(),
+            [world_min[0] + 1, 1, world_max[2]]
+        );
+        assert!(clipped.contains(center));
+        assert_eq!(center.coords(), [world_min[0], 0, world_max[2]]);
+
+        let whole = ChunkRange::around(center, u64::MAX);
+        assert_eq!(whole.min().coords(), world_min);
+        assert_eq!(whole.max_inclusive().coords(), world_max);
+        assert_eq!(whole.bounded_len(usize::MAX), None);
+    }
+
+    // 量化范围转为完整 Chunk 覆盖盒后再量化，端点范围保持一致。
+    #[test]
+    fn voxel_box_conversion_covers_complete_chunks_and_round_trips() {
+        let bounds = VoxelBox::new(
+            WorldPos::new(SpaceId(4), [-33, 32, -1]),
+            WorldPos::new(SpaceId(4), [0, 65, 32]),
+        )
+        .unwrap();
+        let range = ChunkRange::from_box(bounds);
+        let full_chunks = VoxelBox::from(&range);
+
+        assert_eq!(full_chunks.min(), WorldPos::new(SpaceId(4), [-64, 32, -32]));
+        assert_eq!(
+            full_chunks.max_inclusive(),
+            WorldPos::new(SpaceId(4), [31, 95, 63])
+        );
+        assert_eq!(ChunkRange::from_box(full_chunks), range);
+    }
+
+    // 整个世界的 Chunk 闭区间转换后仍精确覆盖两个可表示端点。
+    #[test]
+    fn whole_world_chunk_range_converts_without_endpoint_overflow() {
+        let whole = range(5, [i64::MIN; 3], [i64::MAX; 3]);
+        let bounds = VoxelBox::from(&whole);
+
+        assert_eq!(bounds.min(), WorldPos::new(SpaceId(5), [i64::MIN; 3]));
+        assert_eq!(
+            bounds.max_inclusive(),
+            WorldPos::new(SpaceId(5), [i64::MAX; 3])
+        );
+        assert_eq!(ChunkRange::from_box(bounds), whole);
+    }
+
     proptest! {
         // 两方向差集始终与朴素 Chunk 集合相减一致，并且最多六个互不重叠盒。
         #[test]
@@ -277,6 +370,40 @@ mod tests {
             size in prop::array::uniform3(0_i64..=64),
         ) {
             check_short_range_cover(min, size)?;
+        }
+
+        // 半径立方范围的端点、完整成员集合和计数与独立宽整数 oracle 一致。
+        #[test]
+        fn chunk_range_around_matches_independent_world_intersection(
+            coords in any::<[i64; 3]>(),
+            radius in 0_u64..=5,
+            space in any::<u32>(),
+        ) {
+            check_chunk_range_around_matches_independent_world_intersection(coords, radius, space)?;
+        }
+
+        // 任意 u64 半径的端点交集和不可枚举大范围的计数与宽整数 oracle 一致。
+        #[test]
+        fn chunk_range_around_matches_oracle_for_full_u64_radius_domain(
+            coords in any::<[i64; 3]>(),
+            radius in any::<u64>(),
+            space in any::<u32>(),
+        ) {
+            check_chunk_range_around_matches_oracle_for_full_u64_radius_domain(
+                coords,
+                radius,
+                space,
+            )?;
+        }
+
+        // 完整 Chunk 盒往返保持量化结果，计数与轴向跨度乘积一致。
+        #[test]
+        fn chunk_range_box_round_trip_and_bounded_len_match_oracle(
+            min in any::<[i64; 3]>(),
+            size in prop::array::uniform3(0_i64..=64),
+            space in any::<u32>(),
+        ) {
+            check_chunk_range_box_round_trip_and_bounded_len_match_oracle(min, size, space)?;
         }
     }
 
@@ -330,6 +457,141 @@ mod tests {
             ChunkRange::from_box(bounds).keys().collect::<Vec<_>>(),
             expected
         );
+        Ok(())
+    }
+
+    fn check_chunk_range_around_matches_independent_world_intersection(
+        coords: [i64; 3],
+        radius: u64,
+        space: u32,
+    ) -> proptest::test_runner::TestCaseResult {
+        let space = SpaceId(space);
+        let center = ChunkKey::containing(WorldPos::new(space, coords));
+        let center_coords = center.coords();
+        let world_min = ChunkKey::containing(WorldPos::new(space, [i64::MIN; 3])).coords();
+        let world_max = ChunkKey::containing(WorldPos::new(space, [i64::MAX; 3])).coords();
+        let wide_radius = i128::from(radius);
+        let expected_min = std::array::from_fn(|axis| {
+            i64::try_from(
+                (i128::from(center_coords[axis]) - wide_radius)
+                    .clamp(i128::from(world_min[axis]), i128::from(world_max[axis])),
+            )
+            .unwrap()
+        });
+        let expected_max = std::array::from_fn(|axis| {
+            i64::try_from(
+                (i128::from(center_coords[axis]) + wide_radius)
+                    .clamp(i128::from(world_min[axis]), i128::from(world_max[axis])),
+            )
+            .unwrap()
+        });
+        let range = ChunkRange::around(center, radius);
+
+        prop_assert_eq!(range.min().coords(), expected_min);
+        prop_assert_eq!(range.max_inclusive().coords(), expected_max);
+        prop_assert!(range.contains(center));
+        prop_assert!(!range.contains(ChunkKey::containing(WorldPos::new(
+            SpaceId(space.0.wrapping_add(1)),
+            center.origin().coords,
+        ))));
+
+        let mut expected_members = Vec::new();
+        for z in expected_min[2]..=expected_max[2] {
+            for y in expected_min[1]..=expected_max[1] {
+                for x in expected_min[0]..=expected_max[0] {
+                    expected_members.push(ChunkKey::new(space, [x, y, z]).unwrap());
+                }
+            }
+        }
+        let expected_len = expected_members.len();
+        let actual_members: Vec<_> = range.keys().collect();
+        prop_assert_eq!(actual_members.as_slice(), expected_members.as_slice());
+
+        prop_assert_eq!(range.bounded_len(expected_len), Some(expected_len));
+        prop_assert_eq!(range.bounded_len(expected_len - 1), None);
+        prop_assert_eq!(range.bounded_len(usize::MAX), Some(expected_len));
+        Ok(())
+    }
+
+    fn check_chunk_range_around_matches_oracle_for_full_u64_radius_domain(
+        coords: [i64; 3],
+        radius: u64,
+        space: u32,
+    ) -> proptest::test_runner::TestCaseResult {
+        let space = SpaceId(space);
+        let center = ChunkKey::containing(WorldPos::new(space, coords));
+        let center_coords = center.coords();
+        let world_min = ChunkKey::containing(WorldPos::new(space, [i64::MIN; 3])).coords();
+        let world_max = ChunkKey::containing(WorldPos::new(space, [i64::MAX; 3])).coords();
+        let wide_radius = i128::from(radius);
+        let expected_min = std::array::from_fn(|axis| {
+            i64::try_from(
+                (i128::from(center_coords[axis]) - wide_radius)
+                    .clamp(i128::from(world_min[axis]), i128::from(world_max[axis])),
+            )
+            .unwrap()
+        });
+        let expected_max = std::array::from_fn(|axis| {
+            i64::try_from(
+                (i128::from(center_coords[axis]) + wide_radius)
+                    .clamp(i128::from(world_min[axis]), i128::from(world_max[axis])),
+            )
+            .unwrap()
+        });
+        let range = ChunkRange::around(center, radius);
+
+        prop_assert_eq!(range.min().coords(), expected_min);
+        prop_assert_eq!(range.max_inclusive().coords(), expected_max);
+        prop_assert!(range.contains(center));
+
+        let expected_len = (0..3)
+            .map(|axis| {
+                u128::try_from(i128::from(expected_max[axis]) - i128::from(expected_min[axis]) + 1)
+                    .unwrap()
+            })
+            .try_fold(1_u128, u128::checked_mul)
+            .and_then(|count| usize::try_from(count).ok());
+        prop_assert_eq!(range.bounded_len(usize::MAX), expected_len);
+        Ok(())
+    }
+
+    fn check_chunk_range_box_round_trip_and_bounded_len_match_oracle(
+        min: [i64; 3],
+        size: [i64; 3],
+        space: u32,
+    ) -> proptest::test_runner::TestCaseResult {
+        let max = std::array::from_fn(|axis| min[axis].saturating_add(size[axis]));
+        let bounds = VoxelBox::new(
+            WorldPos::new(SpaceId(space), min),
+            WorldPos::new(SpaceId(space), max),
+        )
+        .unwrap();
+        let range = ChunkRange::from_box(bounds);
+        let expected_min: [i64; 3] = min.map(|value| value.div_euclid(CHUNK_EDGE));
+        let expected_max: [i64; 3] = max.map(|value| value.div_euclid(CHUNK_EDGE));
+        prop_assert_eq!(range.min().coords(), expected_min);
+        prop_assert_eq!(range.max_inclusive().coords(), expected_max);
+
+        let full_chunks = VoxelBox::from(&range);
+        let expected_voxel_min: [i128; 3] =
+            expected_min.map(|value| i128::from(value) * i128::from(CHUNK_EDGE));
+        let expected_voxel_max: [i128; 3] = expected_max
+            .map(|value| i128::from(value) * i128::from(CHUNK_EDGE) + i128::from(CHUNK_EDGE) - 1);
+        prop_assert_eq!(full_chunks.min().coords.map(i128::from), expected_voxel_min);
+        prop_assert_eq!(
+            full_chunks.max_inclusive().coords.map(i128::from),
+            expected_voxel_max
+        );
+        prop_assert_eq!(&ChunkRange::from_box(full_chunks), &range);
+
+        let expected_len = (0..3)
+            .map(|axis| {
+                usize::try_from(i128::from(expected_max[axis]) - i128::from(expected_min[axis]) + 1)
+                    .unwrap()
+            })
+            .product::<usize>();
+        prop_assert_eq!(range.bounded_len(expected_len), Some(expected_len));
+        prop_assert_eq!(range.bounded_len(expected_len - 1), None);
         Ok(())
     }
 }
