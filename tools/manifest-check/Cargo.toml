@@ -1,0 +1,24 @@
+[package]
+name = "manifest-check"
+description = "检查 Verdantor workspace 的 Cargo 清单约定"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml_edit.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[test]]
+name = "contracts"
+path = "tests/contracts/mod.rs"
+
+[lints]
+workspace = true
