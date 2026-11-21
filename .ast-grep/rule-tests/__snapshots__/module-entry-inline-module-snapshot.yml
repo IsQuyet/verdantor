@@ -1,0 +1,18 @@
+id: module-entry-inline-module
+snapshots:
+  "mod child {\n    fn implementation() {}\n}\n":
+    labels:
+    - source: |-
+        mod child {
+            fn implementation() {}
+        }
+      style: primary
+      start: 0
+      end: 40
+    - source: |-
+        {
+            fn implementation() {}
+        }
+      style: secondary
+      start: 10
+      end: 40

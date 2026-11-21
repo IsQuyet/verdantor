@@ -1,0 +1,20 @@
+id: module-entry-module-doc
+snapshots:
+  "// 普通注释不能代替模块文档。\n\nmod child;\n":
+    labels:
+    - source: |
+        // 普通注释不能代替模块文档。
+
+        mod child;
+      style: primary
+      start: 0
+      end: 55
+  "mod child {\n    //! 嵌套文档不能代替入口模块文档。\n}\n":
+    labels:
+    - source: |
+        mod child {
+            //! 嵌套文档不能代替入口模块文档。
+        }
+      style: primary
+      start: 0
+      end: 68

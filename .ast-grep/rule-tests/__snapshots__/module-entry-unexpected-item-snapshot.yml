@@ -1,0 +1,64 @@
+id: module-entry-unexpected-item
+snapshots:
+  "//! 模块入口说明。\n\nfn helper() {}\n":
+    labels:
+    - source: |
+        //! 模块入口说明。
+
+        fn helper() {}
+      style: primary
+      start: 0
+      end: 42
+    - source: fn helper() {}
+      style: secondary
+      start: 27
+      end: 41
+  "//! 模块入口说明。\n\nimpl LocalType {\n    fn build() {}\n}\n":
+    labels:
+    - source: |
+        //! 模块入口说明。
+
+        impl LocalType {
+            fn build() {}
+        }
+      style: primary
+      start: 0
+      end: 64
+    - source: |-
+        impl LocalType {
+            fn build() {}
+        }
+      style: secondary
+      start: 27
+      end: 63
+  "//! 模块入口说明。\n\nmacro_rules! local_item {\n    () => {};\n}\n":
+    labels:
+    - source: |
+        //! 模块入口说明。
+
+        macro_rules! local_item {
+            () => {};
+        }
+      style: primary
+      start: 0
+      end: 69
+    - source: |-
+        macro_rules! local_item {
+            () => {};
+        }
+      style: secondary
+      start: 27
+      end: 68
+  "//! 模块入口说明。\n\nstruct LocalType;\n":
+    labels:
+    - source: |
+        //! 模块入口说明。
+
+        struct LocalType;
+      style: primary
+      start: 0
+      end: 45
+    - source: struct LocalType;
+      style: secondary
+      start: 27
+      end: 44
