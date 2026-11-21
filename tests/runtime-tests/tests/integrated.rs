@@ -1601,17 +1601,83 @@ fn 工作线程直接丢弃句柄不会等待正在执行的生成任务() {
     assert_eq!(held.strong_count(), 0);
 }
 
+// 停止服务先关闭传输，真实生成仍持有任务资源并阻止最终关闭完成。
 #[test]
-fn 模拟线程故障后仍等待在途生成退出再释放世界() {
+fn stopping_closes_connections_before_waiting_for_generation() {
     let (gate, started) = gate();
     let release = ReleaseGate(Arc::clone(&gate));
-    let generator = source_with(false, Some(gate));
+    let generator = source_with(false, Some(Arc::clone(&gate)));
+    let (mut client, server) = connection(8);
+    let sub = subscription(session(2), 1);
+    client
+        .try_send(ClientControl::Subscribe {
+            subscription: sub,
+            request: interest_request(key(0), 0, 0),
+        })
+        .unwrap();
+    let handle = spawn_server(
+        config(),
+        Arc::clone(&generator),
+        pool(),
+        vec![ServerConnection::new(session(2), server)],
+    )
+    .unwrap();
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    handle.request_stop();
+    let (finished, receiver) = mpsc::channel();
+    let waiter = thread::spawn(move || {
+        let report = handle.shutdown().wait().unwrap();
+        // 断言失败会先丢弃接收端，等待方仍完成任务域回收。
+        let _ = finished.send(report);
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match client.try_receive_control(receive_limits()) {
+            Err(ReceiveError::Disconnected) => break,
+            Ok(_) | Err(ReceiveError::Empty) => {}
+            Err(error) => panic!("观察停止后的连接状态失败：{error}"),
+        }
+        assert!(Instant::now() < deadline, "停止服务仍等待生成才关闭连接");
+        thread::yield_now();
+    }
+    // 门闩超时会污染锁；取得未释放的健康锁证明断开先于真实生成退出。
+    assert!(!*gate.open.lock().unwrap());
+    assert!(matches!(
+        client.try_send(ClientControl::Cancel(sub)),
+        Err(SendRejected::Disconnected(_))
+    ));
+    assert!(matches!(
+        client.try_receive_chunk(receive_limits()),
+        Err(ReceiveError::Disconnected)
+    ));
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    assert!(Arc::strong_count(&generator) > 1);
+    drop(release);
+    let report = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    waiter.join().unwrap();
+    assert!(matches!(report.reason, ServerExitReason::Stopped));
+    assert_eq!(report.connections.len(), 1);
+    assert_eq!(report.connections[0].session, session(2));
+    assert!(report.connections[0].disconnected.is_none());
+    assert_eq!(Arc::strong_count(&generator), 1);
+}
+
+// 模拟故障先隔离连接，最终报告仍等待真实生成结束并保留原世界故障。
+#[test]
+fn simulation_failure_closes_connections_before_waiting_for_generation() {
+    let (gate, started) = gate();
+    let release = ReleaseGate(Arc::clone(&gate));
+    let generator = source_with(false, Some(Arc::clone(&gate)));
     let panic = Arc::new(AtomicBool::new(false));
     let (triggered, occurred) = mpsc::channel();
     let (mut client, server) = connection(8);
+    let sub = subscription(session(2), 1);
     client
         .try_send(ClientControl::Subscribe {
-            subscription: subscription(session(2), 1),
+            subscription: sub,
             request: interest_request(key(0), 0, 0),
         })
         .unwrap();
@@ -1631,18 +1697,44 @@ fn 模拟线程故障后仍等待在途生成退出再释放世界() {
     panic.store(true, Ordering::Release);
     occurred.recv_timeout(Duration::from_secs(5)).unwrap();
     let (finished, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        finished.send(handle.shutdown().wait().unwrap()).unwrap();
+    let waiter = thread::spawn(move || {
+        let report = handle.shutdown().wait().unwrap();
+        // 断言失败会先丢弃接收端，等待方仍完成任务域回收。
+        let _ = finished.send(report);
     });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match client.try_receive_control(receive_limits()) {
+            Err(ReceiveError::Disconnected) => break,
+            Ok(_) | Err(ReceiveError::Empty) => {}
+            Err(error) => panic!("观察模拟故障后的连接状态失败：{error}"),
+        }
+        assert!(Instant::now() < deadline, "模拟故障仍等待生成才关闭连接");
+        thread::yield_now();
+    }
+    assert!(!*gate.open.lock().unwrap());
     assert!(matches!(
-        receiver.recv_timeout(Duration::from_millis(20)),
-        Err(mpsc::RecvTimeoutError::Timeout)
+        client.try_send(ClientControl::Cancel(sub)),
+        Err(SendRejected::Disconnected(_))
     ));
+    assert!(matches!(
+        client.try_receive_chunk(receive_limits()),
+        Err(ReceiveError::Disconnected)
+    ));
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    assert!(Arc::strong_count(&generator) > 1);
     drop(release);
     let report = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    waiter.join().unwrap();
     assert!(
         matches!(report.reason, ServerExitReason::Failed(ServerFault::Panic(ref message)) if message.contains("模拟线程传输故障注入"))
     );
+    assert_eq!(report.connections.len(), 1);
+    assert_eq!(report.connections[0].session, session(2));
+    assert!(report.connections[0].disconnected.is_none());
     assert_eq!(Arc::strong_count(&generator), 1);
 }
 
