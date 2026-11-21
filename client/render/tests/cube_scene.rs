@@ -36,7 +36,7 @@ use world_state::{
     ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch, WorldId, WorldRun,
 };
 
-use support::column_changes;
+use support::{approval, column_changes};
 
 const WAIT: Duration = Duration::from_secs(10);
 const MODES: [NaturalView; 3] = [
@@ -133,6 +133,21 @@ fn content() -> Arc<CompiledContent> {
     Arc::new(compile(&[source]).unwrap())
 }
 
+fn snapshot_manifest(
+    batch: BatchId,
+    center: ChunkKey,
+    at: CommitPoint,
+    keys: Vec<ChunkKey>,
+) -> BatchManifest {
+    BatchManifest::new(
+        batch,
+        BatchChange::Snapshot { at },
+        approval(batch.subscription(), center),
+        keys,
+    )
+    .unwrap()
+}
+
 fn confirmed_view(
     root: ChunkKey,
     content: &Arc<CompiledContent>,
@@ -170,10 +185,7 @@ fn confirmed_view(
     let commit = CommitPoint::new(run(), CommitSeq::new(sequence));
     replica
         .receive_control(
-            ServerControl::Manifest(
-                BatchManifest::new(batch, BatchChange::Snapshot { at: commit }, keys.clone())
-                    .unwrap(),
-            ),
+            ServerControl::Manifest(snapshot_manifest(batch, root, commit, keys.clone())),
             now,
         )
         .unwrap();

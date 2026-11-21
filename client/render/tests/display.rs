@@ -29,7 +29,7 @@ use world_state::{
     WorldId, WorldRun,
 };
 
-use support::column_changes;
+use support::{approval, column_changes};
 
 const MODES: [NaturalView; 3] = [
     NaturalView::Surface(NaturalMethod::SurfaceNets),
@@ -324,7 +324,13 @@ fn view_with_keys(
     replica
         .receive_control(
             ServerControl::Manifest(
-                BatchManifest::new(batch, BatchChange::Snapshot { at }, keys.clone()).unwrap(),
+                BatchManifest::new(
+                    batch,
+                    BatchChange::Snapshot { at },
+                    approval(subscription, key(0)),
+                    keys.clone(),
+                )
+                .unwrap(),
             ),
             now,
         )
@@ -418,8 +424,13 @@ fn data_view(
     replica
         .receive_control(
             ServerControl::Manifest(
-                BatchManifest::new(batch, BatchChange::Snapshot { at: point }, keys.clone())
-                    .unwrap(),
+                BatchManifest::new(
+                    batch,
+                    BatchChange::Snapshot { at: point },
+                    approval(subscription, root),
+                    keys.clone(),
+                )
+                .unwrap(),
             ),
             now,
         )
@@ -1629,7 +1640,13 @@ fn view_with_brick_change(
     replica
         .receive_control(
             ServerControl::Manifest(
-                BatchManifest::new(batch, BatchChange::Snapshot { at }, keys.clone()).unwrap(),
+                BatchManifest::new(
+                    batch,
+                    BatchChange::Snapshot { at },
+                    approval(subscription, key(0)),
+                    keys.clone(),
+                )
+                .unwrap(),
             ),
             now,
         )

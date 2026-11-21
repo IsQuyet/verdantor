@@ -38,7 +38,8 @@ pub(in crate::display) fn confirmed_snapshots(
     snapshots: &[ChunkSnapshot],
 ) -> Arc<replica::ConfirmedView> {
     use net::{
-        BatchChange, BatchId, BatchManifest, ChunkResult, ServerControl, SessionId, SubscriptionId,
+        BatchChange, BatchId, BatchManifest, ChunkResult, InterestApproval, InterestCapacity,
+        InterestRequest, InterestVersion, ServerControl, SessionId, SubscriptionId,
     };
     use std::{
         num::{NonZeroU64, NonZeroUsize},
@@ -51,6 +52,21 @@ pub(in crate::display) fn confirmed_snapshots(
     let subscription =
         SubscriptionId::new(SessionId::new(uuid::Uuid::from_u128(7)), NonZeroU64::MIN);
     let batch = BatchId::new(subscription, NonZeroU64::MIN);
+    let approval = InterestApproval::from_request(
+        subscription,
+        InterestRequest::new(
+            InterestVersion::new(NonZeroU64::MIN),
+            keys[0],
+            8,
+            2,
+            4,
+            3,
+            InterestCapacity::new(128, 64, 256),
+        ),
+        8,
+        4,
+    )
+    .unwrap();
     let count = |value| NonZeroUsize::new(value).unwrap();
     let mut replica = replica::Replica::new(
         run,
@@ -76,6 +92,7 @@ pub(in crate::display) fn confirmed_snapshots(
                     BatchChange::Snapshot {
                         at: CommitPoint::baseline(run),
                     },
+                    approval,
                     keys,
                 )
                 .unwrap(),

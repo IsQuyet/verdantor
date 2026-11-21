@@ -51,7 +51,7 @@ use world_state::{
     ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch, WorldId, WorldRun,
 };
 
-use support::column_changes;
+use support::{approval, column_changes};
 
 const WAIT: Duration = Duration::from_secs(10);
 const BYTES: usize = 128_000_000;
@@ -518,7 +518,13 @@ impl Fixture {
         replica
             .receive_control(
                 ServerControl::Manifest(
-                    BatchManifest::new(batch, BatchChange::Snapshot { at }, keys.clone()).unwrap(),
+                    BatchManifest::new(
+                        batch,
+                        BatchChange::Snapshot { at },
+                        approval(subscription, root),
+                        keys.clone(),
+                    )
+                    .unwrap(),
                 ),
                 now,
             )

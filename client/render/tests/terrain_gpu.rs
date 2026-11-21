@@ -56,7 +56,7 @@ use world_state::{
     ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch, WorldId, WorldRun,
 };
 
-use support::column_changes;
+use support::{approval, column_changes};
 
 const WIDTH: u32 = 128;
 const HEIGHT: u32 = 128;
@@ -623,8 +623,13 @@ fn confirmed_view(
     replica
         .receive_control(
             ServerControl::Manifest(
-                BatchManifest::new(batch, BatchChange::Snapshot { at: commit }, keys.clone())
-                    .unwrap(),
+                BatchManifest::new(
+                    batch,
+                    BatchChange::Snapshot { at: commit },
+                    approval(subscription, root),
+                    keys.clone(),
+                )
+                .unwrap(),
             ),
             now,
         )

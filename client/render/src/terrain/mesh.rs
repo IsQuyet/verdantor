@@ -639,9 +639,22 @@ fn check_budget(required: usize, limit: usize) -> Result<(), TerrainError> {
 
 #[cfg(test)]
 mod tests {
-    use std::num::{NonZeroU16, NonZeroU32};
+    use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 
     use super::*;
+
+    fn approval(subscription: net::SubscriptionId, center: ChunkKey) -> net::InterestApproval {
+        let request = net::InterestRequest::new(
+            net::InterestVersion::new(NonZeroU64::MIN),
+            center,
+            8,
+            2,
+            4,
+            3,
+            net::InterestCapacity::new(128, 64, 256),
+        );
+        net::InterestApproval::from_request(subscription, request, 8, 4).unwrap()
+    }
 
     fn packing_content() -> Arc<content::CompiledContent> {
         let source = content::PackSource::parse(
@@ -755,6 +768,7 @@ mod tests {
                         BatchChange::Snapshot {
                             at: CommitPoint::baseline(run),
                         },
+                        approval(subscription, root),
                         keys.clone(),
                     )
                     .unwrap(),

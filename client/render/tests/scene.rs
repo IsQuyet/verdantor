@@ -41,7 +41,7 @@ use world_state::{
     WorldId, WorldRun,
 };
 
-use support::column_changes;
+use support::{approval, column_changes};
 
 const MODES: [NaturalView; 3] = [
     NaturalView::Surface(NaturalMethod::SurfaceNets),
@@ -320,7 +320,13 @@ impl Fixture {
         replica
             .receive_control(
                 ServerControl::Manifest(
-                    BatchManifest::new(batch, BatchChange::Snapshot { at }, keys.clone()).unwrap(),
+                    BatchManifest::new(
+                        batch,
+                        BatchChange::Snapshot { at },
+                        approval(subscription, key(0)),
+                        keys.clone(),
+                    )
+                    .unwrap(),
                 ),
                 now,
             )
@@ -590,6 +596,7 @@ fn subset_view(fixture: &Fixture, source: &ConfirmedView, omitted: ChunkKey) -> 
         BatchChange::Snapshot {
             at: source.at().unwrap(),
         },
+        approval(subscription, key(0)),
         snapshots.iter().map(ChunkSnapshot::key).collect(),
     )
     .unwrap();
