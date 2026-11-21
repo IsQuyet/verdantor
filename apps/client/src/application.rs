@@ -46,9 +46,7 @@ pub(crate) fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         threads,
     } = start(options)?;
     let ConnectedClient { session, receipt } = connection;
-    let _connector = connector;
-    let _receipt = receipt;
-    let (runtime, completed) = ClientRuntime::new(display, options);
+    let (runtime, completed) = ClientRuntime::new_connected(display, options, connector, receipt);
     let outcome = catch_unwind(AssertUnwindSafe(move || {
         build_and_run(
             runtime,

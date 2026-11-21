@@ -31,8 +31,10 @@ use crate::{
         required_input_halo_chunks, window_title,
     },
     diagnostics::{CpuStage, RunDiagnostics},
-    error::DemandError,
+    error::{DemandError, RecoveryError},
+    recovery::ConnectionLifecycle,
     smoke::SmokeRun,
+    startup::ClientConnector,
 };
 
 pub(crate) const GROUP: GroupId = GroupId(0);
@@ -64,6 +66,7 @@ struct PendingView {
 #[derive(Resource)]
 pub(crate) struct ClientRuntime {
     display: Option<NaturalDisplay>,
+    connection: Option<ConnectionLifecycle>,
     completion: mpsc::SyncSender<ShutdownReport>,
     fault: Option<String>,
     last_center: Option<ChunkKey>,
@@ -90,6 +93,7 @@ impl ClientRuntime {
         (
             Self {
                 display: Some(display),
+                connection: None,
                 completion,
                 fault: None,
                 last_center: None,
@@ -108,6 +112,39 @@ impl ClientRuntime {
             },
             receiver,
         )
+    }
+
+    pub(crate) fn new_connected(
+        display: NaturalDisplay,
+        options: &Options,
+        connector: ClientConnector,
+        receipt: host::ConnectionReceipt,
+    ) -> (Self, mpsc::Receiver<ShutdownReport>) {
+        let (mut runtime, completed) = Self::new(display, options);
+        runtime.connection = Some(ConnectionLifecycle::new(connector, receipt));
+        (runtime, completed)
+    }
+
+    fn observe_connection(
+        &mut self,
+        status: ConnectionStatus,
+        now: Instant,
+    ) -> Result<(), RecoveryError> {
+        if let ConnectionStatus::Failed(fault) = status {
+            return Err(RecoveryError::Sync(fault));
+        }
+        if status == ConnectionStatus::Disconnected {
+            self.pending_view = None;
+            self.ready_nonempty = None;
+            if self.smoke.is_some() {
+                return Err(RecoveryError::SmokeInterrupted);
+            }
+        }
+        match &mut self.connection {
+            Some(connection) => connection.observe(status, now),
+            None if status == ConnectionStatus::Disconnected => Err(RecoveryError::Unavailable),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn display(&self) -> Option<&NaturalDisplay> {
@@ -228,6 +265,18 @@ pub(crate) fn install(app: &mut App) {
     app.add_systems(Update, scripted_navigation.in_set(ClientWork::Navigate));
     app.add_systems(
         Update,
+        recover_connection
+            .after(ClientWork::Navigate)
+            .before(ClientSet::Receive),
+    );
+    app.add_systems(
+        Update,
+        finish_recovery
+            .after(ClientWork::Demand)
+            .before(ClientWork::Geometry),
+    );
+    app.add_systems(
+        Update,
         begin_receive
             .after(ClientWork::Navigate)
             .before(ClientSet::Receive),
@@ -280,6 +329,60 @@ fn end_frame(mut runtime: ResMut<'_, ClientRuntime>) {
     }
 }
 
+fn recover_connection(
+    mut session: ResMut<'_, ClientSession>,
+    mut runtime: ResMut<'_, ClientRuntime>,
+) {
+    if runtime.fault.is_some() {
+        return;
+    }
+    let now = Instant::now();
+    let status = session.status();
+    if let Err(error) = runtime.observe_connection(status, now) {
+        runtime.fail(error.to_string());
+        return;
+    }
+    let Some(connection) = &mut runtime.connection else {
+        return;
+    };
+    match connection.advance(status, now) {
+        Ok(Some(next)) => {
+            *session = next;
+            runtime.last_center = None;
+            runtime.interest_retry_pending = false;
+            runtime.pending_view = None;
+            runtime.ready_nonempty = None;
+        }
+        Ok(_) => {}
+        Err(error) => runtime.fail(error.to_string()),
+    }
+}
+
+fn finish_recovery(session: Res<'_, ClientSession>, mut runtime: ResMut<'_, ClientRuntime>) {
+    let session = session.into_inner();
+    if runtime.fault.is_some()
+        || session.status() != ConnectionStatus::Online
+        || runtime.pending_view.is_some()
+        || runtime.display.is_none()
+    {
+        return;
+    }
+    let applied = runtime
+        .applied_approval
+        .is_some_and(|approval| approval.subscription().session() == session.id());
+    let confirmed = session.replica(GROUP).is_some_and(|replica| {
+        let view = replica.confirmed();
+        view.subscription().session() == session.id() && view.at().is_some()
+    });
+    if applied
+        && confirmed
+        && let Some(connection) = &mut runtime.connection
+        && let Err(error) = connection.complete(Instant::now())
+    {
+        runtime.fail(error.to_string());
+    }
+}
+
 fn begin_receive(mut runtime: ResMut<'_, ClientRuntime>) {
     if let Some(diagnostics) = &mut runtime.diagnostics {
         diagnostics.begin_receive();
@@ -320,7 +423,7 @@ fn scripted_navigation(
 }
 
 fn adopt(mut session: ResMut<'_, ClientSession>, mut runtime: ResMut<'_, ClientRuntime>) {
-    if runtime.fault.is_some() {
+    if runtime.fault.is_some() || session.status() != ConnectionStatus::Online {
         return;
     }
     let started = runtime.diagnostic_clock();
@@ -416,7 +519,7 @@ fn demand(
     frame: Res<'_, CameraFrame>,
     camera: Single<'_, '_, &Transform, With<FlyCamera>>,
 ) {
-    if runtime.fault.is_some() {
+    if runtime.fault.is_some() || session.status() != ConnectionStatus::Online {
         return;
     }
     if let Err(error) = update_targets(
@@ -494,7 +597,10 @@ fn apply_approved_targets(
     runtime: &mut ClientRuntime,
 ) -> Result<(), DemandError> {
     let Some(approval) = session.interest_approval(GROUP) else {
-        if runtime.applied_approval.is_some() {
+        if runtime
+            .applied_approval
+            .is_some_and(|previous| previous.subscription().session() == session.id())
+        {
             let Some(display) = runtime.display.as_mut() else {
                 return Ok(());
             };
@@ -504,6 +610,25 @@ fn apply_approved_targets(
         }
         return Ok(());
     };
+    let switching_session = runtime
+        .applied_approval
+        .is_some_and(|previous| previous.subscription().session() != session.id());
+    let view = runtime
+        .pending_view
+        .as_ref()
+        .map(|pending| Arc::clone(&pending.view))
+        .or_else(|| {
+            session
+                .replica(GROUP)
+                .map(|replica| Arc::clone(replica.confirmed()))
+        });
+    let Some(view) = view else {
+        return Ok(());
+    };
+    // 新会话的初始空 Reset 尚无采用切点，旧表现继续消费自己绑定的确认输入。
+    if switching_session && (view.subscription().session() != session.id() || view.at().is_none()) {
+        return Ok(());
+    }
     let target_changed = runtime
         .applied_approval
         .is_none_or(|previous| !same_display_range(previous, approval));
@@ -515,19 +640,10 @@ fn apply_approved_targets(
             &approved_range(approval),
             runtime.view_distance.display_chunks(),
         )?;
-        let view = runtime
-            .pending_view
-            .as_ref()
-            .map(|pending| Arc::clone(&pending.view))
-            .or_else(|| {
-                session
-                    .replica(GROUP)
-                    .map(|replica| Arc::clone(replica.confirmed()))
-            });
-        let Some(view) = view else {
-            return Ok(());
-        };
         display.set_targets(DISPLAY_GROUP, approval.center(), &targets, view)?;
+        runtime.ready_nonempty = None;
+    } else if switching_session {
+        display.apply_view_changes(DISPLAY_GROUP, &view, &ViewChangeScope::Reset)?;
         runtime.ready_nonempty = None;
     } else if let Some(pending) = &runtime.pending_view {
         display.apply_view_changes(DISPLAY_GROUP, &pending.view, &pending.scope)?;
@@ -660,6 +776,7 @@ fn monitor(
     session: Res<'_, ClientSession>,
     mut runtime: ResMut<'_, ClientRuntime>,
     mut exit: MessageWriter<'_, AppExit>,
+    mut windows: Query<'_, '_, &mut Window, With<PrimaryWindow>>,
 ) {
     let session = session.into_inner();
     let policy = policy.into_inner();
@@ -667,8 +784,25 @@ fn monitor(
         exit.write(AppExit::Success);
         return;
     }
-    if session.status() != ConnectionStatus::Online {
-        runtime.fail(format!("客户端连接结束：{:?}", session.status()));
+    if runtime.fault.is_none()
+        && let Err(error) = runtime.observe_connection(session.status(), Instant::now())
+    {
+        runtime.fail(error.to_string());
+    }
+    if let Some(display) = &runtime.display {
+        let mut title = window_title(display.mode());
+        if runtime
+            .connection
+            .as_ref()
+            .is_some_and(ConnectionLifecycle::is_recovering)
+        {
+            title.push_str(" — 正在重新连接");
+        }
+        for mut window in &mut windows {
+            if window.title != title {
+                window.title.clone_from(&title);
+            }
+        }
     }
     if runtime.smoke.is_some() && runtime.fault.is_none() {
         let ready = match smoke_ready(&mut runtime, session) {
@@ -847,6 +981,13 @@ mod tests {
     }
 
     fn demand_state(max_targets: usize) -> (ClientSession, ClientRuntime, net::LocalServer) {
+        demand_state_for_session(max_targets, net::SessionId::new(uuid::Uuid::from_u128(2)))
+    }
+
+    fn demand_state_for_session(
+        max_targets: usize,
+        identity: net::SessionId,
+    ) -> (ClientSession, ClientRuntime, net::LocalServer) {
         use replica::{ClientLimits, ReplicaLimits};
         use std::{num::NonZeroUsize, time::Duration};
         use world_state::{RunEpoch, WorldId, WorldRun};
@@ -882,7 +1023,7 @@ mod tests {
         let session = ClientSession::new(
             run,
             empty_content(),
-            net::SessionId::new(uuid::Uuid::from_u128(2)),
+            identity,
             ClientLimits {
                 audit: replica::ClientAuditLimits::for_replica(replica).unwrap(),
                 groups: count(1),
@@ -1723,6 +1864,168 @@ mod tests {
         let runtime = app.world().resource::<ClientRuntime>();
         assert!(!runtime.interest_retry_pending);
         assert!(runtime.fault.is_none());
+    }
+
+    // 新会话先获批准且范围相同或变化时，都保留旧投影至新确认采用，并释放旧视图。
+    #[test]
+    fn a_new_session_waits_for_adoption_before_rebinding_the_old_projection() {
+        use net::{BatchChange, BatchId, BatchManifest, ServerControl};
+        use std::num::NonZeroU64;
+
+        for translation in [Vec3::ZERO, Vec3::new(16.0, 0.0, 0.0)] {
+            let (mut app, mut runtime, _old_server, frame, boundary) = confirmed_demand_state();
+            let old_approval = runtime.applied_approval.unwrap();
+            let old_view = Arc::downgrade(
+                app.world()
+                    .resource::<ClientSession>()
+                    .replica(GROUP)
+                    .unwrap()
+                    .confirmed(),
+            );
+            let identity = net::SessionId::new(uuid::Uuid::from_u128(3));
+            let (next, _unused, mut server) = demand_state_for_session(128, identity);
+            *app.world_mut().resource_mut::<ClientSession>() = next;
+            runtime.last_center = None;
+            runtime.pending_view = None;
+            app.insert_resource(runtime);
+            run_demand(&mut app, frame, translation).unwrap();
+            assert_eq!(
+                app.world().resource::<ClientRuntime>().applied_approval,
+                Some(old_approval)
+            );
+            assert!(old_view.upgrade().is_some());
+            app.update();
+            let (subscription, request) = receive_interest_request(&mut server);
+            assert_eq!(subscription.session(), identity);
+            let radius = if translation == Vec3::ZERO {
+                request.display_radius()
+            } else {
+                0
+            };
+            let approval = accept_interest(
+                &mut app,
+                &mut server,
+                frame,
+                translation,
+                subscription,
+                request,
+                radius,
+            );
+            let runtime = app.world().resource::<ClientRuntime>();
+            assert_eq!(runtime.applied_approval, Some(old_approval));
+            assert_eq!(runtime.display().unwrap().stats().targets, 27);
+            assert!(runtime.pending_view.as_ref().unwrap().view.at().is_none());
+            assert!(old_view.upgrade().is_some());
+
+            let batch = BatchId::new(subscription, NonZeroU64::MIN);
+            server
+                .try_send_control(ServerControl::Manifest(
+                    BatchManifest::new(
+                        batch,
+                        BatchChange::Snapshot { at: boundary.at() },
+                        approval,
+                        Vec::new(),
+                    )
+                    .unwrap(),
+                ))
+                .unwrap();
+            app.update();
+            run_demand(&mut app, frame, translation).unwrap();
+            let runtime = app.world().resource::<ClientRuntime>();
+            assert_eq!(runtime.applied_approval, Some(approval));
+            assert!(runtime.pending_view.is_none());
+            assert_eq!(
+                runtime.display().unwrap().stats().targets,
+                approved_range(approval).keys().count()
+            );
+            assert!(old_view.upgrade().is_none());
+        }
+    }
+
+    // 同一会话重同步失去批准时继续清除显示组，新会话屏障不影响这条既有语义。
+    #[test]
+    fn losing_approval_in_the_same_session_still_removes_the_display_group() {
+        let (mut app, runtime, _server, _frame, _) = confirmed_demand_state();
+        let identity = app.world().resource::<ClientSession>().id();
+        app.insert_resource(runtime);
+        app.world_mut()
+            .resource_mut::<ClientSession>()
+            .cancel(GROUP);
+        // 显式取消已退役的组，发送队列推进后有效批准消失。
+        app.update();
+        let mut state = bevy::ecs::system::SystemState::<(
+            ResMut<'_, ClientSession>,
+            ResMut<'_, ClientRuntime>,
+        )>::new(app.world_mut());
+        let (mut session, mut runtime) = state.get_mut(app.world_mut()).unwrap();
+        assert_eq!(session.id(), identity);
+        assert!(session.interest_approval(GROUP).is_none());
+        apply_approved_targets(&mut session, &mut runtime).unwrap();
+        assert!(runtime.applied_approval.is_none());
+        assert_eq!(runtime.display().unwrap().stats().targets, 0);
+    }
+
+    // 接收阶段刚发现断开时，正式采用与需求系统都跳过该连接，不产生需求故障。
+    #[test]
+    fn disconnection_observed_during_receive_skips_adoption_and_demand() {
+        let (mut app, server, frame) = demand_app(128);
+        app.insert_resource(CameraFrame(frame));
+        app.world_mut().spawn((FlyCamera, Transform::default()));
+        app.add_systems(
+            Update,
+            demand.after(ClientSet::Adopt).before(ClientSet::Send),
+        );
+        drop(server);
+        app.update();
+        assert_eq!(
+            app.world().resource::<ClientSession>().status(),
+            ConnectionStatus::Disconnected
+        );
+        let runtime = app.world().resource::<ClientRuntime>();
+        assert!(runtime.fault.is_none());
+        assert!(runtime.last_center.is_none());
+        assert!(runtime.pending_view.is_none());
+    }
+
+    // Receive 的真实协议故障保持 Failed，应用报出具体同步故障且不尝试换会话。
+    #[test]
+    fn a_receive_protocol_failure_ends_the_application_without_replacing_the_session() {
+        let (mut app, mut server, _frame) = demand_app(128);
+        let original = app.world().resource::<ClientSession>().id();
+        app.init_resource::<crate::input::GameInputPolicy>();
+        app.init_resource::<ButtonInput<KeyCode>>();
+        app.add_systems(Update, monitor.after(ClientSet::Send));
+        server
+            .try_send_control(net::ServerControl::CacheReady { accepted: false })
+            .unwrap();
+        app.update();
+        let session = app.world().resource::<ClientSession>();
+        assert_eq!(session.id(), original);
+        assert_eq!(
+            session.status(),
+            ConnectionStatus::Failed(replica::ClientFault::CacheProtocol)
+        );
+        let runtime = app.world().resource::<ClientRuntime>();
+        assert!(runtime.fault.as_ref().unwrap().contains("CacheProtocol"));
+        assert!(runtime.connection.is_none());
+        assert!(app.should_exit().is_some_and(|exit| exit.is_error()));
+    }
+
+    // 冒烟只接受单次连续会话，检测断开时先报错且不打开恢复回合。
+    #[test]
+    fn smoke_interruption_is_reported_before_starting_recovery() {
+        let (mut session, mut runtime, _server) = demand_state(128);
+        runtime.smoke = Some(SmokeRun::new(
+            crate::config::SmokeScenario::Stationary,
+            std::num::NonZeroU32::MIN,
+            render::NaturalView::default(),
+        ));
+        session.disconnect();
+        assert!(matches!(
+            runtime.observe_connection(session.status(), Instant::now()),
+            Err(RecoveryError::SmokeInterrupted)
+        ));
+        assert!(runtime.connection.is_none());
     }
 
     fn image(pixels: [[u8; 4]; 2]) -> Image {

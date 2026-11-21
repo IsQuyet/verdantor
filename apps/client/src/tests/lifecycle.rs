@@ -114,15 +114,21 @@ fn headless(mesher: NaturalView) -> (App, ServerHandle, mpsc::Receiver<ShutdownR
 }
 
 fn headless_options(options: &Options) -> (App, ServerHandle, mpsc::Receiver<ShutdownReport>) {
+    headless_integrated(options, start(options).unwrap())
+}
+
+fn headless_integrated(
+    options: &Options,
+    integrated: Integrated,
+) -> (App, ServerHandle, mpsc::Receiver<ShutdownReport>) {
     let Integrated {
         connection,
         connector,
         display,
         host,
         threads,
-    } = start(options).unwrap();
+    } = integrated;
     let crate::startup::ConnectedClient { session, receipt } = connection;
-    drop((connector, receipt));
     let bevy_workers = bevy::tasks::IoTaskPool::get().thread_num()
         + bevy::tasks::AsyncComputeTaskPool::get().thread_num()
         + bevy::tasks::ComputeTaskPool::get().thread_num();
@@ -135,7 +141,7 @@ fn headless_options(options: &Options) -> (App, ServerHandle, mpsc::Receiver<Shu
             max_asset_bytes: NonZeroUsize::new(SCENE_ASSET_BYTES).unwrap(),
         },
     );
-    let (runtime, completed) = ClientRuntime::new(display, options);
+    let (runtime, completed) = ClientRuntime::new_connected(display, options, connector, receipt);
     let mut app = App::new();
     app.insert_resource(runtime);
     app.insert_resource(scene);
@@ -595,6 +601,264 @@ fn 正式系统按热键互切三种真实载荷且不替换确认世界() {
     ));
     assert!(released_view.upgrade().is_none());
     assert!(released_content.upgrade().is_none());
+}
+
+// 同一运行中真正换会话，从空确认重建且复用来源未变的全部网格和场景资产。
+#[test]
+fn reconnecting_on_the_same_host_preserves_unchanged_meshes_and_assets() {
+    let _application = APPLICATION_RUN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut options = Options::parse([]).unwrap().unwrap();
+    options.content = ContentInput::Packs(vec![
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../content/verdantor.base"),
+    ]);
+    options.view_distance = ViewDistance::new(16.0).unwrap();
+    options.mesher = NaturalView::RawCubes;
+    let (mut app, host, completed) = headless_options(&options);
+    await_position(&mut app, [0; 3]);
+    await_mode(&mut app, options.mesher);
+    let old_session = app.world().resource::<ClientSession>().id();
+    let old_view = Arc::clone(
+        app.world()
+            .resource::<ClientSession>()
+            .replica(GroupId(0))
+            .unwrap()
+            .confirmed(),
+    );
+    let old_assets = scene_groups(&mut app);
+    let before = app
+        .world()
+        .resource::<ClientRuntime>()
+        .diagnostics()
+        .unwrap()
+        .work_totals();
+    let ticks = host.completed_ticks();
+    app.world_mut().resource_mut::<ClientSession>().disconnect();
+    app.update();
+    let next = app.world().resource::<ClientSession>();
+    assert_ne!(next.id(), old_session);
+    assert_eq!(next.status(), replica::ConnectionStatus::Online);
+    assert!(next.replica(GroupId(0)).unwrap().confirmed().at().is_none());
+    assert_eq!(
+        app.world()
+            .resource::<ClientRuntime>()
+            .display()
+            .unwrap()
+            .stats()
+            .targets,
+        options.view_distance.display_chunks()
+    );
+    assert!(
+        app.world_mut()
+            .query_filtered::<&Window, With<PrimaryWindow>>()
+            .single(app.world())
+            .unwrap()
+            .title
+            .contains("正在重新连接")
+    );
+    assert!(app.should_exit().is_none());
+    await_position(&mut app, [0; 3]);
+    await_mode(&mut app, options.mesher);
+    let session = app.world().resource::<ClientSession>();
+    let view = session.replica(GroupId(0)).unwrap().confirmed();
+    assert_eq!(view.subscription().session(), session.id());
+    assert_eq!(view.at().unwrap().run(), old_view.at().unwrap().run());
+    assert!(!Arc::ptr_eq(view, &old_view));
+    let after = app
+        .world()
+        .resource::<ClientRuntime>()
+        .diagnostics()
+        .unwrap()
+        .work_totals();
+    assert_eq!(after.mesh_submitted, before.mesh_submitted);
+    assert_eq!(after.mesh_installed, before.mesh_installed);
+    assert_eq!(after.scene_installed, before.scene_installed);
+    let current = scene_groups(&mut app);
+    assert_eq!(current.len(), old_assets.len());
+    for old in &old_assets {
+        let same = current.iter().find(|group| group.key == old.key).unwrap();
+        assert_eq!(same.entity, old.entity);
+        assert_eq!(same.mesh, old.mesh);
+        assert_eq!(same.material, old.material);
+        assert_eq!(same.influences, old.influences);
+    }
+    assert!(host.completed_ticks() > ticks);
+    assert!(
+        !app.world_mut()
+            .query_filtered::<&Window, With<PrimaryWindow>>()
+            .single(app.world())
+            .unwrap()
+            .title
+            .contains("正在重新连接")
+    );
+    host.request_stop();
+    drop(app);
+    let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(report.fault.is_none(), "{:?}", report.fault);
+    assert!(report.shutdown.wait().unwrap().fault.is_none());
+    assert!(matches!(
+        host.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
+}
+
+// 断开期间移动相机，新会话立即重提当前位置，旧投影保留到新确认到达。
+#[test]
+fn reconnecting_requests_the_current_camera_instead_of_the_old_center() {
+    let _application = APPLICATION_RUN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut options = Options::parse([]).unwrap().unwrap();
+    options.content = ContentInput::Packs(vec![
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../content/verdantor.base"),
+    ]);
+    options.view_distance = ViewDistance::new(16.0).unwrap();
+    options.mesher = NaturalView::RawCubes;
+    let (mut app, host, completed) = headless_options(&options);
+    await_position(&mut app, [0; 3]);
+    let previous = app.world().resource::<ClientSession>().id();
+    app.world_mut().resource_mut::<ClientSession>().disconnect();
+    app.world_mut()
+        .query_filtered::<&mut Transform, With<FlyCamera>>()
+        .single_mut(app.world_mut())
+        .unwrap()
+        .translation = Vec3::new(32.0, 0.0, 0.0);
+    app.update();
+    let session = app.world().resource::<ClientSession>();
+    assert_ne!(session.id(), previous);
+    let flow = app
+        .world()
+        .resource::<ClientRuntime>()
+        .flow_snapshot(session, Some(app.world().resource::<NaturalScene>()))
+        .unwrap();
+    assert_eq!(flow.center, Some([2, 0, 0]));
+    assert_eq!(flow.display_targets, options.view_distance.display_chunks());
+    assert!(
+        session
+            .replica(GroupId(0))
+            .unwrap()
+            .confirmed()
+            .at()
+            .is_none()
+    );
+    await_position(&mut app, [2, 0, 0]);
+    await_mode(&mut app, options.mesher);
+    host.request_stop();
+    drop(app);
+    let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(report.fault.is_none(), "{:?}", report.fault);
+    assert!(report.shutdown.wait().unwrap().fault.is_none());
+    assert!(matches!(
+        host.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
+}
+
+// 真实宿主在未收到 Installed 时触发 TimedOut，正式应用随后在同一运行内恢复确认和显示。
+#[test]
+fn a_host_batch_timeout_reconnects_the_formal_client_without_restarting_the_world() {
+    let _application = APPLICATION_RUN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut options = Options::parse([]).unwrap().unwrap();
+    options.content = ContentInput::Packs(vec![
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../content/verdantor.base"),
+    ]);
+    options.view_distance = ViewDistance::new(16.0).unwrap();
+    options.mesher = NaturalView::RawCubes;
+    let (integrated, receipt) =
+        super::support::short_batch_integrated(&options, Duration::from_secs(2));
+    let (mut app, host, completed) = headless_integrated(&options, integrated);
+    app.update();
+    let original = app.world().resource::<ClientSession>().id();
+    let run = app
+        .world()
+        .resource::<ClientSession>()
+        .replica(GroupId(0))
+        .unwrap()
+        .run_id();
+    let guard = Instant::now() + Duration::from_secs(15);
+    while receipt.end().is_none() {
+        assert!(Instant::now() < guard, "宿主未观察到批次超期");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(matches!(
+        receipt.end(),
+        Some(host::ConnectionEnd::Disconnected(
+            host::DisconnectReason::TimedOut
+        ))
+    ));
+    // 此时客户端仍持旧资源；先让正式 Receive 观察终态，再由下一帧恢复系统替换。
+    assert_eq!(app.world().resource::<ClientSession>().id(), original);
+    await_position(&mut app, [0; 3]);
+    await_mode(&mut app, options.mesher);
+    let session = app.world().resource::<ClientSession>();
+    assert_ne!(session.id(), original);
+    let view = session.replica(GroupId(0)).unwrap().confirmed();
+    assert_eq!(view.subscription().session(), session.id());
+    assert_eq!(view.at().unwrap().run(), run);
+    assert!(app.should_exit().is_none());
+    host.request_stop();
+    drop(app);
+    let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(report.fault.is_none(), "{:?}", report.fault);
+    assert!(report.shutdown.wait().unwrap().fault.is_none());
+    assert!(matches!(
+        host.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
+}
+
+// 宿主结束以明确故障关闭应用，回执先于接收驱动发现断开时同样成立。
+#[test]
+fn a_stopped_host_ends_the_client_with_an_explicit_fault() {
+    let _application = APPLICATION_RUN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (mut app, host, completed) = headless(NaturalView::RawCubes);
+    host.request_stop();
+    assert!(matches!(
+        host.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
+    app.update();
+    assert!(app.should_exit().is_some_and(|exit| exit.is_error()));
+    drop(app);
+    let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(report.fault.as_ref().unwrap().contains("宿主已结束"));
+    assert!(report.shutdown.wait().unwrap().fault.is_none());
+}
+
+// 正式冒烟装配发生断开即失败，保留原会话身份并完整移交关闭凭证。
+#[test]
+fn smoke_disconnect_exits_before_accepting_a_replacement_session() {
+    let _application = APPLICATION_RUN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut options = Options::parse(["--smoke-frames", "1"].map(OsString::from))
+        .unwrap()
+        .unwrap();
+    options.content = ContentInput::Packs(vec![
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../content/verdantor.base"),
+    ]);
+    options.view_distance = ViewDistance::new(16.0).unwrap();
+    let (mut app, host, completed) = headless_options(&options);
+    let original = app.world().resource::<ClientSession>().id();
+    app.world_mut().resource_mut::<ClientSession>().disconnect();
+    app.update();
+    assert_eq!(app.world().resource::<ClientSession>().id(), original);
+    assert!(app.should_exit().is_some_and(|exit| exit.is_error()));
+    host.request_stop();
+    drop(app);
+    let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(report.fault.as_ref().unwrap().contains("连续会话中断"));
+    assert!(!report.smoke_complete);
+    assert!(report.shutdown.wait().unwrap().fault.is_none());
+    assert!(matches!(
+        host.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
 }
 
 // 已知空范围允许计帧，无窗口测试不能伪造 GPU 回读成功。

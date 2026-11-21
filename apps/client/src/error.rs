@@ -71,6 +71,45 @@ impl From<std::num::TryFromIntError> for StartupError {
     }
 }
 
+/// 应用恢复回合无法继续推进的具体原因。
+#[derive(Debug)]
+pub(crate) enum RecoveryError {
+    Sync(replica::ClientFault),
+    HostEnded,
+    AdmissionClosed,
+    Config(ClientConfigError),
+    TimedOut,
+    AttemptsExhausted,
+    DeadlineOverflow,
+    SmokeInterrupted,
+    Unavailable,
+}
+
+impl fmt::Display for RecoveryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sync(fault) => write!(formatter, "客户端同步合同失败：{fault:?}"),
+            Self::HostEnded => formatter.write_str("宿主已结束，连接恢复终止"),
+            Self::AdmissionClosed => formatter.write_str("宿主已关闭接纳，连接恢复终止"),
+            Self::Config(error) => write!(formatter, "恢复会话装配失败：{error}"),
+            Self::TimedOut => formatter.write_str("连接恢复超过绝对期限，尚未完成新确认显示交接"),
+            Self::AttemptsExhausted => formatter.write_str("连接恢复的新会话接纳次数已耗尽"),
+            Self::DeadlineOverflow => formatter.write_str("连接恢复截止时刻无法表示"),
+            Self::SmokeInterrupted => formatter.write_str("冒烟验收的连续会话中断"),
+            Self::Unavailable => formatter.write_str("连接已断开，应用缺少恢复上下文"),
+        }
+    }
+}
+
+impl std::error::Error for RecoveryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Config(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 /// 应用层计算宿主容量与审计预算时的具体失败。
 #[derive(Debug)]
 pub(crate) enum ServerConfigError {
