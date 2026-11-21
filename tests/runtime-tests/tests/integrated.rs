@@ -722,8 +722,10 @@ fn restarted_server_rebinds_cached_payloads_before_atomic_adoption() {
     for snapshot in previous.chunks() {
         cache.try_insert(Arc::new(snapshot.clone())).unwrap();
     }
-    let first = previous.chunks().next().unwrap();
-    let sample = first.data().data().get(ChunkIndex::new(0).unwrap());
+    let Lookup::Known(surface) = previous.snapshot(cache_center()) else {
+        panic!("缓存中心的真实地表块");
+    };
+    let sample = surface.data().data().get(ChunkIndex::new(0).unwrap());
     assert_ne!(sample.natural.material(), voxel::NaturalId(0));
     let CacheConnection {
         mut app,
@@ -731,17 +733,16 @@ fn restarted_server_rebinds_cached_payloads_before_atomic_adoption() {
         evidence,
         subscription: sub,
     } = cache_connection(generator, world_run);
-    app.world_mut()
-        .resource_mut::<ClientSession>()
-        .import_cache(cache)
-        .unwrap();
-    assert_eq!(
-        app.world_mut()
-            .resource_mut::<ClientSession>()
-            .request(VIEW_GROUP, cache_center(), 1, 0, 0, 0)
-            .unwrap(),
-        sub
-    );
+    {
+        let mut client = app.world_mut().resource_mut::<ClientSession>();
+        client.import_cache(cache).unwrap();
+        assert_eq!(
+            client
+                .request(VIEW_GROUP, cache_center(), 1, 0, 0, 0)
+                .unwrap(),
+            sub
+        );
+    }
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut batches = Vec::new();
     while confirmed(&app).len() != cache_keys().len() {
@@ -772,12 +773,8 @@ fn restarted_server_rebinds_cached_payloads_before_atomic_adoption() {
     await_cache_install(&mut app, &evidence, *batches.last().unwrap());
     let report = handle.shutdown().wait().unwrap();
     assert!(matches!(report.reason, ServerExitReason::Stopped));
-    assert!(
-        report
-            .connections
-            .iter()
-            .all(|connection| connection.disconnected.is_none())
-    );
+    assert_eq!(report.connections.len(), 1);
+    assert!(report.connections[0].disconnected.is_none());
     assert_eq!(
         evidence.installed.lock().unwrap().as_slice(),
         batches.as_slice()
