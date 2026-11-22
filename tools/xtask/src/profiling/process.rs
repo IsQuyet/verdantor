@@ -70,6 +70,7 @@ pub(super) struct ManagedChild {
     child: Box<dyn ChildWrapper>,
     label: String,
     status: Option<ExitStatus>,
+    stopped: bool,
 }
 
 impl ManagedChild {
@@ -97,6 +98,7 @@ impl ManagedChild {
             child,
             label: label.into(),
             status: None,
+            stopped: false,
         })
     }
 
@@ -106,7 +108,12 @@ impl ManagedChild {
 
     pub fn poll(&mut self) -> Result<Option<ExitStatus>, TaskError> {
         if self.status.is_none() {
-            self.status = self.child.try_wait().map_err(TaskError::Io)?;
+            // Windows 只装配一层 JobObject；观察其原生根进程，保留完成端口通知。
+            #[cfg(windows)]
+            let status = self.child.inner_mut().try_wait();
+            #[cfg(not(windows))]
+            let status = self.child.try_wait();
+            self.status = status.map_err(TaskError::Io)?;
         }
         Ok(self.status)
     }
@@ -132,19 +139,48 @@ impl ManagedChild {
     }
 
     pub fn stop(&mut self) -> Result<(), TaskError> {
-        let status = self.poll()?;
-        // 根进程结束后仍可能有子孙进程，清理边界是本次拥有的整棵树。
-        if let Err(error) = self.child.start_kill() {
-            #[cfg(unix)]
-            if error.raw_os_error() == Some(libc::ESRCH) {
-                self.status = Some(self.child.wait().map_err(TaskError::Io)?);
-                return Ok(());
-            }
-            return Err(TaskError::Io(error));
+        if self.stopped {
+            return Ok(());
         }
-        let reaped = self.child.wait().map_err(TaskError::Io)?;
-        self.status = Some(status.unwrap_or(reaped));
-        Ok(())
+        #[cfg(windows)]
+        {
+            // JobObject 负责请求整树终止；根状态只证明根已回收。
+            self.child.start_kill().map_err(TaskError::Io)?;
+            let started = Instant::now();
+            loop {
+                if self.poll()?.is_some() {
+                    self.stopped = true;
+                    return Ok(());
+                }
+                if started.elapsed() >= Duration::from_secs(limits::FINISH_SECONDS) {
+                    return Err(TaskError::Profiling(format!(
+                        "{} 已请求整树终止，根进程回收超过 {} 秒",
+                        self.label,
+                        limits::FINISH_SECONDS
+                    )));
+                }
+                // JobObjectChild::wait 会无限等待可被 try_wait 消费的通知；回收使用原生根的非阻塞状态。
+                thread::sleep(limits::POLL);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let status = self.poll()?;
+            // 根进程结束后仍可能有子孙进程，清理边界是本次拥有的整棵树。
+            if let Err(error) = self.child.start_kill() {
+                #[cfg(unix)]
+                if error.raw_os_error() == Some(libc::ESRCH) {
+                    self.status = Some(self.child.wait().map_err(TaskError::Io)?);
+                    self.stopped = true;
+                    return Ok(());
+                }
+                return Err(TaskError::Io(error));
+            }
+            let reaped = self.child.wait().map_err(TaskError::Io)?;
+            self.status = Some(status.unwrap_or(reaped));
+            self.stopped = true;
+            Ok(())
+        }
     }
 }
 
@@ -289,6 +325,91 @@ mod tests {
         let mut child = ManagedChild::spawn(&mut command, root.path(), "timeout").unwrap();
         assert!(child.wait(Duration::from_millis(10), &budget).is_err());
         assert!(child.poll().unwrap().is_some());
+    }
+
+    // 耗尽已结束 Job 的通知后，短命令的显式回收、重复回收与 Drop 均须在外部看门狗内完成。
+    #[cfg(windows)]
+    #[test]
+    fn completed_jobs_are_reaped_idempotently_without_waiting_for_notifications() {
+        let root = tempfile::tempdir().unwrap();
+        let stdout = File::create(root.path().join("fixture.stdout.log")).unwrap();
+        let stderr_path = root.path().join("fixture.stderr.log");
+        let stderr = File::create(&stderr_path).unwrap();
+        let mut fixture = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "profiling::process::tests::short_command_cleanup_fixture",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("XTASK_CLEANUP_FIXTURE_DIRECTORY", root.path())
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr)
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = fixture.try_wait().unwrap() {
+                break status;
+            }
+            if started.elapsed() >= Duration::from_secs(10) {
+                fixture.kill().unwrap();
+                fixture.wait().unwrap();
+                panic!(
+                    "短命令回收超过独立看门狗时限：{}",
+                    fs::read_to_string(stderr_path).unwrap()
+                );
+            }
+            thread::sleep(limits::POLL);
+        };
+        assert!(
+            status.success(),
+            "{}",
+            fs::read_to_string(stderr_path).unwrap()
+        );
+        assert_eq!(
+            fs::read(root.path().join("cleanup.ok")).unwrap(),
+            b"12 rounds completed"
+        );
+    }
+
+    // 独立子进程反复验证已耗尽通知的 Job，以免回归将主测试进程永久阻塞。
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "由带独立看门狗的父测试启动"]
+    fn short_command_cleanup_fixture() {
+        let root = PathBuf::from(std::env::var_os("XTASK_CLEANUP_FIXTURE_DIRECTORY").unwrap());
+        let mut options = cli::parse(&["doctor".into()]).unwrap().unwrap();
+        options.min_free_bytes = 1;
+        let budget = Budget::new(&root, &options);
+        for index in 0..12 {
+            let mut command = Command::new("cmd.exe");
+            command.args(["/D", "/C", "exit", "0"]);
+            let mut child =
+                ManagedChild::spawn(&mut command, &root, &format!("short-{index}")).unwrap();
+            let started = Instant::now();
+            while child.poll().unwrap().is_none() {
+                assert!(started.elapsed() < Duration::from_secs(5));
+                thread::sleep(limits::POLL);
+            }
+            thread::sleep(limits::POLL);
+            // 显式模拟完成通知已被观察者取走，后续回收仍应依赖原生根状态。
+            for _ in 0..16 {
+                assert!(child.child.try_wait().unwrap().is_some());
+            }
+            child.stop().unwrap();
+            child.stop().unwrap();
+            assert!(
+                child
+                    .wait(Duration::from_secs(1), &budget)
+                    .unwrap()
+                    .success()
+            );
+            drop(child);
+        }
+        fs::write(root.join("cleanup.ok"), b"12 rounds completed").unwrap();
     }
 
     // 已有产物保持原样，不被重用或覆写。
