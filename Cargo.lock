@@ -4173,6 +4173,8 @@ dependencies = [
  "replica",
  "serde_json",
  "space",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
  "voxel",
  "world-state",

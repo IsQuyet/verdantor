@@ -45,13 +45,19 @@ struct AssetGroup {
     buffer: Handle<ShaderBuffer>,
     _content: Arc<ContentGpuAssets>,
     bytes: usize,
+    #[cfg(feature = "profiling")]
+    profiling_tag: crate::task::TaskKey,
 }
 
 impl AssetGroup {
     fn remove(self, assets: &mut SceneAssets<'_>) {
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.reclaim", key = ?self.profiling_tag.key, ticket = self.profiling_tag.ticket.value(), mode = ?self.profiling_tag.mode, bytes = self.bytes).entered();
         assets.meshes.remove(self.mesh.id());
         assets.materials.remove(self.material.id());
         assets.buffers.remove(self.buffer.id());
+        #[cfg(feature = "profiling")]
+        tracing::info!(target: "verdantor::profiling", key = ?self.profiling_tag.key, ticket = self.profiling_tag.ticket.value(), mode = ?self.profiling_tag.mode, bytes = self.bytes, "render.scene.reclaimed");
     }
 }
 
@@ -167,6 +173,8 @@ impl NaturalScene {
                     )
                     .map_err(|error| SceneError::Terrain { key, error })?;
                 let Some(content) = content else {
+                    #[cfg(feature = "profiling")]
+                    profile_result(&record, "waiting_content");
                     break;
                 };
                 progress.prepared += 1;
@@ -174,6 +182,8 @@ impl NaturalScene {
                 let asset = match prepare_terrain_mesh(&record, content, limit) {
                     Ok(asset) => asset,
                     Err(TerrainError::Budget { required, .. }) => {
+                        #[cfg(feature = "profiling")]
+                        tracing::info!(target: "verdantor::profiling", key = ?key, ticket = record.ticket().value(), mode = ?record.mesh().mode(), required, limit, "render.scene.oversize");
                         self.blocked.insert(
                             key,
                             Blocked {
@@ -183,7 +193,11 @@ impl NaturalScene {
                         );
                         continue;
                     }
-                    Err(error) => return Err(SceneError::Terrain { key, error }),
+                    Err(error) => {
+                        #[cfg(feature = "profiling")]
+                        profile_result(&record, "pack_fault");
+                        return Err(SceneError::Terrain { key, error });
+                    }
                 };
                 resources
                     .check_mesh_buffer(asset.buffer_bytes())
@@ -209,9 +223,13 @@ impl NaturalScene {
                 }
                 if !self.fits_now(bytes, budget.upload_bytes) {
                     if pending.replacing {
+                        #[cfg(feature = "profiling")]
+                        profile_result(&pending.record, "waiting_reclaim");
                         self.pending = Some(pending);
                         break;
                     }
+                    #[cfg(feature = "profiling")]
+                    profile_result(&pending.record, "blocked_capacity");
                     self.blocked.insert(
                         key,
                         Blocked {
@@ -223,6 +241,8 @@ impl NaturalScene {
                 }
             }
             if bytes > budget.upload_bytes - progress.uploaded_bytes {
+                #[cfg(feature = "profiling")]
+                profile_result(&pending.record, "waiting_upload");
                 self.pending = Some(pending);
                 break;
             }
@@ -236,6 +256,8 @@ impl NaturalScene {
     }
 
     fn install_empty(&mut self, record: &DisplayRecord, commands: &mut Commands<'_, '_>) {
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.install_empty", key = ?record.mesh().key(), ticket = record.ticket().value(), mode = ?record.mesh().mode()).entered();
         let key = record.mesh().key();
         if let Some(entry) = self.entries.remove(&key)
             && let Some(old) = entry.rendered
@@ -252,6 +274,8 @@ impl NaturalScene {
                 rendered: None,
             },
         );
+        #[cfg(feature = "profiling")]
+        profile_result(record, "installed_empty");
     }
 
     /// 当前表现目录与独占不可变资源组的逻辑统计。
@@ -302,10 +326,12 @@ impl NaturalScene {
             })
             .collect();
         for key in stale {
-            if let Some(entry) = self.entries.remove(&key)
-                && let Some(rendered) = entry.rendered
-            {
-                self.retire(rendered, commands);
+            if let Some(entry) = self.entries.remove(&key) {
+                #[cfg(feature = "profiling")]
+                tracing::info!(target: "verdantor::profiling", key = ?key, ticket = entry.ticket.value(), mode = ?entry.mode, "render.scene.stale");
+                if let Some(rendered) = entry.rendered {
+                    self.retire(rendered, commands);
+                }
             }
         }
         self.blocked.retain(|key, blocked| matches!(display.displayed(*key), Lookup::Known(record) if record.ticket() == blocked.ticket));
@@ -319,6 +345,10 @@ impl NaturalScene {
                     .get(&key)
                     .is_some_and(|entry| entry.ticket.value() >= pending.record.ticket().value())
         }) {
+            #[cfg(feature = "profiling")]
+            if let Some(pending) = &self.pending {
+                profile_result(&pending.record, "stale_pending");
+            }
             self.pending = None;
         }
     }
@@ -345,6 +375,9 @@ impl NaturalScene {
     }
 
     fn candidate_keys(&self, display: &NaturalDisplay) -> Vec<ChunkKey> {
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.candidates")
+            .entered();
         // 同次 advance 独占场景、只读 display，候选优先级不会变化。
         // 先排除已安装票号，再只计算一次距离并排序，不能每安装一个结果就重排全范围。
         let mut keys: Vec<_> = display
@@ -381,7 +414,11 @@ impl NaturalScene {
                 .entries
                 .get(&key)
                 .is_some_and(|entry| entry.ticket.value() >= record.ticket().value())
-                || display.source_status(key, record.sources()) != Some(ContextStatus::Compatible)
+                || {
+                    #[cfg(feature = "profiling")]
+                    let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.validate", key = ?key, ticket = record.ticket().value(), mode = ?record.mesh().mode()).entered();
+                    display.source_status(key, record.sources()) != Some(ContextStatus::Compatible)
+                }
                 || self.blocked.get(&key).is_some_and(|blocked| {
                     blocked.ticket == record.ticket()
                         && !self.fits_without_old(key, blocked.bytes, upload_bytes)
@@ -439,6 +476,8 @@ impl NaturalScene {
         assets: &mut SceneAssets<'_>,
         commands: &mut Commands<'_, '_>,
     ) -> Result<(), SceneError> {
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.install", key = ?pending.asset.key(), ticket = pending.record.ticket().value(), mode = ?pending.record.mesh().mode()).entered();
         let key = pending.asset.key();
         let transform = Transform::from_translation(chunk_translation(frame, key)?);
         let bytes = pending.asset.asset_bytes();
@@ -486,6 +525,12 @@ impl NaturalScene {
                     buffer,
                     _content: content,
                     bytes,
+                    #[cfg(feature = "profiling")]
+                    profiling_tag: crate::task::TaskKey {
+                        key,
+                        ticket: pending.record.ticket(),
+                        mode: pending.record.mesh().mode(),
+                    },
                 },
             })
         };
@@ -499,6 +544,13 @@ impl NaturalScene {
                 rendered,
             },
         );
+        #[cfg(feature = "profiling")]
+        profile_result(&pending.record, "installed");
         Ok(())
     }
+}
+
+#[cfg(feature = "profiling")]
+fn profile_result(record: &DisplayRecord, result: &'static str) {
+    tracing::info!(target: "verdantor::profiling", key = ?record.mesh().key(), ticket = record.ticket().value(), mode = ?record.mesh().mode(), result, "render.scene.result");
 }

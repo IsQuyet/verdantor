@@ -121,6 +121,8 @@ pub fn prepare_terrain_mesh(
     content: Arc<ContentGpuAssets>,
     max_bytes: usize,
 ) -> Result<PreparedTerrainMesh, TerrainError> {
+    #[cfg(feature = "profiling")]
+    let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.pack", key = ?record.mesh().key(), ticket = record.ticket().value(), mode = ?record.mesh().mode(), max_bytes).entered();
     if !Arc::ptr_eq(record.sources().content(), content.content()) {
         return Err(TerrainError::InvalidContent("显示结果与共享资源来源不同"));
     }

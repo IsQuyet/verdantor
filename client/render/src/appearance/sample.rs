@@ -32,6 +32,8 @@ impl AppearanceScratch {
         mesh: &NaturalMesh,
         max_heap_bytes: usize,
     ) -> Result<MixtureResult, AppearanceError> {
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(target: "verdantor::profiling", "render.material.fill", key = ?mesh.geometry().key(), max_heap_bytes).entered();
         let mut result = MixtureBuilder::new(max_heap_bytes);
         if mesh.geometry().vertices().is_empty() {
             return result.finish();
@@ -51,6 +53,8 @@ impl AppearanceScratch {
         mesh: &RawNaturalMesh,
         max_heap_bytes: usize,
     ) -> Result<MixtureResult, AppearanceError> {
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(target: "verdantor::profiling", "render.material.fill", key = ?mesh.geometry().key(), max_heap_bytes).entered();
         let mut result = MixtureBuilder::new(max_heap_bytes);
         for (vertex, &material) in mesh.materials().iter().enumerate() {
             if material.0 == 0 {
@@ -72,6 +76,8 @@ impl AppearanceScratch {
         mesh: &NaturalMesh,
         sources: &mut SourceManifest,
     ) -> Result<(), AppearanceError> {
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(target: "verdantor::profiling", "render.material.prepare", key = ?input.key()).entered();
         if mesh.geometry().vertices().is_empty() {
             return Ok(());
         }

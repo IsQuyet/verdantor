@@ -32,6 +32,13 @@ enum NaturalTask {
 }
 
 pub(crate) struct MeshTask {
+    input: MeshInput,
+    #[cfg(feature = "profiling")]
+    pub(crate) profiling_ticket: Option<DisplayTicket>,
+}
+
+// 业务输入独立计费，诊断信封的字段不参与输入容量判定。
+struct MeshInput {
     natural: NaturalTask,
     blocks: Box<BlockNeighborhood>,
     wake_sources: SourceManifest,
@@ -46,6 +53,7 @@ pub(crate) struct DisplayBuild {
     pub(crate) usage: MemoryUsage,
 }
 
+#[cfg_attr(feature = "profiling", derive(Debug))]
 pub(crate) enum BuildFailure {
     Mesh(MeshError),
     Appearance(AppearanceError),
@@ -77,6 +85,8 @@ impl MeshTask {
         output_limit: usize,
         mut lookup: impl FnMut(ChunkKey) -> Lookup<ChunkSnapshot>,
     ) -> Result<Self, MeshError> {
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(target: "verdantor::profiling", "render.mesh.gather", key = ?key, mode = ?mode, output_limit).entered();
         let natural = match mode {
             NaturalView::Surface(method) => NaturalTask::Surface {
                 input: Box::new(ChunkNeighborhood::gather(key, &mut lookup)?),
@@ -98,26 +108,30 @@ impl MeshTask {
             .merge(&blocks.wake_sources()?)
             .map_err(|error| MeshError::Source { key, error })?;
         Ok(Self {
-            natural,
-            blocks,
-            wake_sources,
-            output_limit,
+            input: MeshInput {
+                natural,
+                blocks,
+                wake_sources,
+                output_limit,
+            },
+            #[cfg(feature = "profiling")]
+            profiling_ticket: None,
         })
     }
 
     pub(crate) const fn mode(&self) -> NaturalView {
-        match &self.natural {
+        match &self.input.natural {
             NaturalTask::Surface { method, .. } => NaturalView::Surface(*method),
             NaturalTask::RawCubes(_) => NaturalView::RawCubes,
         }
     }
 
     pub(crate) const fn wake_sources(&self) -> &SourceManifest {
-        &self.wake_sources
+        &self.input.wake_sources
     }
 
     pub(crate) fn input_bytes(&self) -> Option<usize> {
-        let (payload, input_size) = match &self.natural {
+        let (payload, input_size) = match &self.input.natural {
             NaturalTask::Surface { input, .. } => {
                 (input.payload_bytes(), size_of_val(input.as_ref()))
             }
@@ -126,32 +140,32 @@ impl MeshTask {
         // 邻域与唤醒订阅分别强持有来源，保守逐项计入，不依赖外部 Arc 引用数。
         payload?
             .checked_add(input_size)?
-            .checked_add(self.blocks.payload_bytes()?)?
-            .checked_add(size_of_val(self.blocks.as_ref()))?
-            .checked_add(size_of::<Self>())?
-            .checked_add(self.wake_sources.memory_usage().heap_bytes)
+            .checked_add(self.input.blocks.payload_bytes()?)?
+            .checked_add(size_of_val(self.input.blocks.as_ref()))?
+            .checked_add(size_of::<MeshInput>())?
+            .checked_add(self.input.wake_sources.memory_usage().heap_bytes)
     }
 
     fn build(self, scratch: &mut MeshScratch) -> Result<MeshCompletion, BuildFailure> {
         let blocks = match block_mesh(
-            &self.blocks,
+            &self.input.blocks,
             &mut scratch.blocks,
-            self.output_limit,
+            self.input.output_limit,
             BLOCK_SCRATCH_BYTES,
         ) {
             Ok(mesh) => mesh,
             Err(MeshError::OutputBytes { required, .. }) => {
                 return Ok(MeshCompletion::Oversize {
-                    sources: self.wake_sources,
+                    sources: self.input.wake_sources,
                     required,
-                    limit: self.output_limit,
+                    limit: self.input.output_limit,
                 });
             }
             Err(error) => return Err(BuildFailure::Mesh(error)),
         };
         let block_usage = blocks.memory_usage();
         let mut sources = blocks.sources().clone();
-        let (mesh, materials) = match self.natural {
+        let (mesh, materials) = match self.input.natural {
             NaturalTask::Surface { input, method } => {
                 let mesh = match method {
                     NaturalMethod::SurfaceNets => surface_nets(&input, &mut scratch.surface_nets),
@@ -162,17 +176,19 @@ impl MeshTask {
                 .map_err(BuildFailure::Mesh)?;
                 let mesh = match contact_surface(
                     &input,
-                    &self.blocks,
+                    &self.input.blocks,
                     &mesh,
                     &mut scratch.contact,
-                    self.output_limit.saturating_sub(block_usage.total_bytes()),
+                    self.input
+                        .output_limit
+                        .saturating_sub(block_usage.total_bytes()),
                 ) {
                     Ok(mesh) => mesh,
                     Err(MeshError::OutputBytes { required, .. }) => {
                         return Ok(MeshCompletion::Oversize {
-                            sources: self.wake_sources,
+                            sources: self.input.wake_sources,
                             required: required.saturating_add(block_usage.total_bytes()),
-                            limit: self.output_limit,
+                            limit: self.input.output_limit,
                         });
                     }
                     Err(error) => return Err(BuildFailure::Mesh(error)),
@@ -191,7 +207,7 @@ impl MeshTask {
                     DisplayMesh::payload_usage(mesh.memory_usage()),
                     block_usage,
                     &sources,
-                    self.output_limit,
+                    self.input.output_limit,
                 )?;
                 let materials = scratch
                     .appearance
@@ -212,7 +228,7 @@ impl MeshTask {
                     DisplayMesh::payload_usage(mesh.memory_usage()),
                     block_usage,
                     &sources,
-                    self.output_limit,
+                    self.input.output_limit,
                 )?;
                 let materials =
                     AppearanceScratch::raw(&mesh, budget).map_err(BuildFailure::Appearance)?;
@@ -224,8 +240,8 @@ impl MeshTask {
             materials,
             blocks,
             sources,
-            self.wake_sources,
-            self.output_limit,
+            self.input.wake_sources,
+            self.input.output_limit,
         )
     }
 }
@@ -238,6 +254,8 @@ fn finish_build(
     wake_sources: SourceManifest,
     output_limit: usize,
 ) -> Result<MeshCompletion, BuildFailure> {
+    #[cfg(feature = "profiling")]
+    let _span = tracing::info_span!(target: "verdantor::profiling", "render.mesh.finish", key = ?mesh.key(), mode = ?mesh.mode(), output_limit).entered();
     let material_usage = match &materials {
         MixtureResult::Complete(materials) => materials.memory_usage(),
         MixtureResult::Oversize { usage } => *usage,
@@ -299,11 +317,84 @@ impl ComputeTask for MeshTask {
     type Output = MeshCompletion;
 
     fn execute(self, scratch: &mut MeshScratch) -> MeshCompletion {
-        self.build(scratch)
-            .unwrap_or_else(|error| MeshCompletion::Built(Err(error)))
+        #[cfg(feature = "profiling")]
+        let (key, mode, ticket) = (
+            self.input.blocks.key(),
+            self.mode(),
+            self.profiling_ticket.map(DisplayTicket::value),
+        );
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(target: "verdantor::profiling", "render.mesh.build", key = ?key, mode = ?mode, ticket).entered();
+        let output = self
+            .build(scratch)
+            .unwrap_or_else(|error| MeshCompletion::Built(Err(error)));
+        #[cfg(feature = "profiling")]
+        match &output {
+            MeshCompletion::Built(Ok(build)) => {
+                tracing::info!(target: "verdantor::profiling", key = ?key, mode = ?mode, ticket, empty = build.mesh.is_empty() && build.blocks.quads().is_empty(), bytes = build.usage.total_bytes(), "render.mesh.built");
+            }
+            MeshCompletion::Built(Err(error)) => {
+                tracing::info!(target: "verdantor::profiling", key = ?key, mode = ?mode, ticket, error = ?error, "render.mesh.fault");
+            }
+            MeshCompletion::Oversize {
+                required, limit, ..
+            } => {
+                tracing::info!(target: "verdantor::profiling", key = ?key, mode = ?mode, ticket, required, limit, "render.mesh.oversize");
+            }
+            MeshCompletion::Cancelled => {}
+        }
+        output
     }
 
     fn cancel(self) -> MeshCompletion {
+        #[cfg(feature = "profiling")]
+        tracing::info!(target: "verdantor::profiling", key = ?self.input.blocks.key(), mode = ?self.mode(), ticket = self.profiling_ticket.map(DisplayTicket::value), "render.mesh.cancelled");
         MeshCompletion::Cancelled
+    }
+}
+
+#[cfg(all(test, feature = "profiling"))]
+mod tests {
+    use std::sync::Arc;
+
+    use content::ContentChunk;
+    use space::SpaceId;
+    use voxel::{ChunkData, VoxelSample};
+    use world_state::{GenerationId, RunEpoch, WorldId, WorldRun};
+
+    use super::*;
+
+    // 票号诊断信封保持在业务输入计费之外，取消仍完整返还原终态。
+    #[test]
+    fn profiling_envelope_does_not_change_input_charge_or_cancellation() {
+        let content = Arc::new(content::compile(&[]).unwrap());
+        let key = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        let run = WorldRun {
+            world: WorldId::new(uuid::Uuid::from_u128(1)),
+            epoch: RunEpoch::FIRST,
+        };
+        let task = MeshTask::gather(key, NaturalView::default(), usize::MAX, |key| {
+            Lookup::Known(ChunkSnapshot::baseline(
+                run,
+                key,
+                GenerationId::from_hash(blake3::hash(b"profiling")),
+                ContentChunk::new(Arc::clone(&content), ChunkData::uniform(VoxelSample::AIR))
+                    .unwrap(),
+            ))
+        })
+        .unwrap();
+        let charged = task.input_bytes();
+        assert!(size_of::<MeshTask>() > size_of::<MeshInput>());
+        let NaturalTask::Surface { input, .. } = &task.input.natural else {
+            panic!("自然输入");
+        };
+        let expected = input.payload_bytes().unwrap()
+            + size_of_val(input.as_ref())
+            + task.input.blocks.payload_bytes().unwrap()
+            + size_of_val(task.input.blocks.as_ref())
+            + size_of::<MeshInput>()
+            + task.input.wake_sources.memory_usage().heap_bytes;
+        assert_eq!(charged, Some(expected));
+        assert!(matches!(task.cancel(), MeshCompletion::Cancelled));
     }
 }
