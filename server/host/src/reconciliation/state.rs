@@ -521,10 +521,16 @@ impl Reconciliation {
         ]
     }
 
+    pub(crate) fn timed_out_batch(&self, now: Instant, max_age: Duration) -> Option<BatchId> {
+        let pending = self.pending.as_ref()?;
+        pending
+            .timed_out(now, max_age)
+            .then(|| pending.manifest.id())
+    }
+
+    #[cfg(test)]
     pub(crate) fn batch_timed_out(&self, now: Instant, max_age: Duration) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(|pending| pending.timed_out(now, max_age))
+        self.timed_out_batch(now, max_age).is_some()
     }
 
     pub(crate) fn acknowledge(
@@ -1487,7 +1493,11 @@ mod tests {
         reconciliation
             .acknowledge_at(batch, false, &[], 16, now + wait / 2)
             .unwrap();
-        assert!(!reconciliation.batch_timed_out(now + wait * 10, wait));
+        assert!(
+            reconciliation
+                .timed_out_batch(now + wait * 10, wait)
+                .is_none()
+        );
     }
 
     // 已满足需求后的新移动保留缺失与检查工作，只有冻结批次持有绝对期限。
@@ -1505,11 +1515,15 @@ mod tests {
             .acknowledge_at(batch, false, &[], 16, now)
             .unwrap();
         let later = now + wait * 10;
-        assert!(!reconciliation.batch_timed_out(later, wait));
+        assert!(reconciliation.timed_out_batch(later, wait).is_none());
         reconciliation.change_range(Some(&range(0)), &range(1));
         assert!(reconciliation.missing.contains(&key(1)));
         assert!(reconciliation.dirty.contains(&key(1)));
-        assert!(!reconciliation.batch_timed_out(later + wait * 10, wait));
+        assert!(
+            reconciliation
+                .timed_out_batch(later + wait * 10, wait)
+                .is_none()
+        );
     }
 
     // 缓存累积超过持有账容量时，拒绝整次回执且不截断旧事实或吞掉待确认批。
@@ -1685,13 +1699,21 @@ mod tests {
         assert_eq!(reconciliation.held[&key(0)].cached_observed, boundary.at());
         assert!(reconciliation.dirty.contains(&key(0)));
         assert!(reconciliation.missing.contains(&key(0)));
-        assert!(!reconciliation.batch_timed_out(now + wait * 10, wait));
+        assert!(
+            reconciliation
+                .timed_out_batch(now + wait * 10, wait)
+                .is_none()
+        );
         let uploaded = entries(&reconciliation);
         reconciliation
             .replace_holdings(HoldingBoundary::new(batch, later), &uploaded, 1)
             .unwrap();
         assert_eq!(reconciliation.effective_base(key(0)), None);
-        assert!(!reconciliation.batch_timed_out(now + wait * 10, wait));
+        assert!(
+            reconciliation
+                .timed_out_batch(now + wait * 10, wait)
+                .is_none()
+        );
     }
 
     // 精确凭据比较采用有效观察点，活跃项的陈旧缓存槽不会使已确认资格丢失。
@@ -1799,7 +1821,7 @@ mod tests {
         assert_eq!(reconciliation.missing, previous.work[2]);
         assert_eq!(reconciliation.blocked, previous.work[3]);
         assert_eq!(reconciliation.exits, previous.work[4]);
-        assert!(!reconciliation.batch_timed_out(now + wait, wait));
+        assert!(reconciliation.timed_out_batch(now + wait, wait).is_none());
     }
 
     // 空 H 替换保留维护责任，遗漏的仍需成员重新进入检查并发送完整载荷。
@@ -2208,7 +2230,11 @@ mod tests {
         reconciliation.exits = HashSet::new();
         reconciliation.pending = Some(pending(2, &[key(0)], later));
         reconciliation.change_range(Some(&range(0)), &range(0));
-        assert!(!reconciliation.batch_timed_out(later + wait / 2, wait));
-        assert!(reconciliation.batch_timed_out(later + wait, wait));
+        assert!(
+            reconciliation
+                .timed_out_batch(later + wait / 2, wait)
+                .is_none()
+        );
+        assert!(reconciliation.timed_out_batch(later + wait, wait).is_some());
     }
 }

@@ -168,37 +168,75 @@ impl Delivery {
         &mut self,
         transport: &mut dyn ServerTransport,
     ) -> Result<SendOutcome, DisconnectReason> {
-        if let Some(item) = self.initial.pop_front() {
-            return self.send_initial(item, transport);
-        }
-        let Some(repair) = self.repair.take() else {
-            return Err(DisconnectReason::DeliveryInvariant("发送空交付所有者"));
+        #[cfg(feature = "profiling")]
+        let batch = self.batch;
+        #[cfg(feature = "profiling")]
+        let position = self.head().map(|head| head.position);
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(
+            target: "verdantor::profiling",
+            "host.sync.send",
+            batch = ?batch,
+            position = ?position,
+        )
+        .entered();
+        let result = if let Some(item) = self.initial.pop_front() {
+            self.send_initial(item, transport)
+        } else if let Some(repair) = self.repair.take() {
+            let key = repair.result.update.key();
+            match transport.try_send_chunk(*repair.result) {
+                Ok(()) => {
+                    self.heap_bytes = 0;
+                    Ok(SendOutcome::Accepted {
+                        repair: Some(key),
+                        finished: true,
+                    })
+                }
+                Err(SendRejected::Full(result)) => {
+                    self.repair = Some(RepairDelivery {
+                        result: Box::new(result),
+                        heap_bytes: repair.heap_bytes,
+                    });
+                    Ok(SendOutcome::Full)
+                }
+                Err(SendRejected::TooLarge(_)) => {
+                    self.heap_bytes = 0;
+                    Err(DisconnectReason::MessageTooLarge)
+                }
+                Err(SendRejected::Disconnected(_)) => {
+                    self.heap_bytes = 0;
+                    Err(DisconnectReason::PeerClosed)
+                }
+            }
+        } else {
+            Err(DisconnectReason::DeliveryInvariant("发送空交付所有者"))
         };
-        let key = repair.result.update.key();
-        match transport.try_send_chunk(*repair.result) {
-            Ok(()) => {
-                self.heap_bytes = 0;
-                Ok(SendOutcome::Accepted {
-                    repair: Some(key),
-                    finished: true,
-                })
-            }
-            Err(SendRejected::Full(result)) => {
-                self.repair = Some(RepairDelivery {
-                    result: Box::new(result),
-                    heap_bytes: repair.heap_bytes,
-                });
-                Ok(SendOutcome::Full)
-            }
-            Err(SendRejected::TooLarge(_)) => {
-                self.heap_bytes = 0;
-                Err(DisconnectReason::MessageTooLarge)
-            }
-            Err(SendRejected::Disconnected(_)) => {
-                self.heap_bytes = 0;
-                Err(DisconnectReason::PeerClosed)
-            }
+        #[cfg(feature = "profiling")]
+        match &result {
+            Ok(SendOutcome::Accepted { .. }) => tracing::info!(
+                target: "verdantor::profiling",
+                batch = ?batch,
+                position = ?position,
+                outcome = "sent",
+                "host.sync.send.result",
+            ),
+            Ok(SendOutcome::Full) => tracing::info!(
+                target: "verdantor::profiling",
+                batch = ?batch,
+                position = ?position,
+                outcome = "capacity_blocked",
+                "host.sync.send.result",
+            ),
+            Err(error) => tracing::info!(
+                target: "verdantor::profiling",
+                batch = ?batch,
+                position = ?position,
+                outcome = "failed",
+                error = ?error,
+                "host.sync.send.result",
+            ),
         }
+        result
     }
 
     fn send_initial(
@@ -324,6 +362,9 @@ impl Delivery {
 mod tests {
     use std::{num::NonZeroU64, sync::Arc};
 
+    #[cfg(feature = "profiling")]
+    use std::sync::Mutex;
+
     use content::{ContentChunk, compile};
     use net::{
         BatchChange, ClientControl, PayloadSharing, ReceiveError, SessionId, SubscriptionId,
@@ -336,6 +377,43 @@ mod tests {
     };
 
     use super::*;
+
+    #[cfg(feature = "profiling")]
+    #[derive(Clone)]
+    struct ProfilingCapture(Arc<Mutex<Vec<String>>>);
+
+    #[cfg(feature = "profiling")]
+    impl<S> tracing_subscriber::Layer<S> for ProfilingCapture
+    where
+        S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
+    {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut fields = ProfilingFields::default();
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(format!(
+                "{}:{}:{}",
+                event.metadata().target(),
+                event.metadata().name(),
+                fields.0,
+            ));
+        }
+    }
+
+    #[cfg(feature = "profiling")]
+    #[derive(Default)]
+    struct ProfilingFields(String);
+
+    #[cfg(feature = "profiling")]
+    impl tracing::field::Visit for ProfilingFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write as _;
+            let _ = write!(self.0, "{}={value:?};", field.name());
+        }
+    }
 
     #[derive(Clone, Copy, Default)]
     enum Attempt {
@@ -731,5 +809,71 @@ mod tests {
         };
         assert_eq!(sent.required(), canonical);
         assert_accounting(&delivery);
+    }
+
+    // send_one 为成功、Full 与致命传输错误各记录一次原始队首结果。
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn scoped_subscriber_records_each_send_result_once_with_call_time_head() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let _no_subscriber = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let subscriber =
+            tracing_subscriber::registry().with(ProfilingCapture(Arc::clone(&records)));
+        tracing::subscriber::with_default(subscriber, || {
+            let mut delivery = mixed_delivery();
+            let mut transport = Transport::default();
+            assert!(matches!(
+                delivery.send_one(&mut transport),
+                Ok(SendOutcome::Accepted {
+                    repair: None,
+                    finished: false,
+                })
+            ));
+            let head = delivery.head();
+            let bytes = delivery.owned_bytes();
+            transport
+                .chunk_attempts
+                .extend([Attempt::Full, Attempt::TooLarge]);
+            assert!(matches!(
+                delivery.send_one(&mut transport),
+                Ok(SendOutcome::Full)
+            ));
+            assert_eq!(delivery.head(), head);
+            assert_eq!(delivery.owned_bytes(), bytes);
+            assert_accounting(&delivery);
+            assert!(matches!(
+                delivery.send_one(&mut transport),
+                Err(DisconnectReason::MessageTooLarge)
+            ));
+            assert_eq!(delivery.initial.len(), 2);
+            assert_accounting(&delivery);
+
+            transport.control_attempts.push_back(Attempt::Disconnected);
+            assert!(matches!(
+                delivery.send_one(&mut transport),
+                Err(DisconnectReason::PeerClosed)
+            ));
+            assert_eq!(delivery.initial.len(), 1);
+            assert_accounting(&delivery);
+        });
+        let records = records.lock().unwrap();
+        let events = records
+            .iter()
+            .filter(|record| record.contains("host.sync.send.result"))
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 4);
+        assert!(events[0].contains("outcome=\"sent\""));
+        assert!(events[0].contains("batch="));
+        assert!(events[0].contains("position=Some(Initial(0))"));
+        assert!(events[1].contains("outcome=\"capacity_blocked\""));
+        assert!(events[1].contains("position=Some(Initial(1))"));
+        assert!(events[2].contains("outcome=\"failed\""));
+        assert!(events[2].contains("error=MessageTooLarge"));
+        assert!(events[2].contains("position=Some(Initial(1))"));
+        assert!(events[3].contains("outcome=\"failed\""));
+        assert!(events[3].contains("error=PeerClosed"));
+        assert!(events[3].contains("position=Some(Initial(1))"));
     }
 }

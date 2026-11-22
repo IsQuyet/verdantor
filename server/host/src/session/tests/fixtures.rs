@@ -4,6 +4,9 @@ use std::{
     time::Instant,
 };
 
+#[cfg(feature = "profiling")]
+use std::sync::Mutex;
+
 use net::{BatchId, ClientTransport, ServerControl, SubscriptionId};
 use space::{ChunkKey, ChunkRange, RegionId, SpaceId, VoxelBox};
 use voxel::{ChunkData, Lookup, NaturalId, NaturalSample, VoxelSample};
@@ -14,6 +17,43 @@ use crate::{
     reconciliation::Reconciliation,
     tests::{publication::publication_fixture, support::RECEIVE_LIMITS},
 };
+
+#[cfg(feature = "profiling")]
+#[derive(Clone)]
+pub(super) struct ProfilingCapture(pub(super) Arc<Mutex<Vec<String>>>);
+
+#[cfg(feature = "profiling")]
+impl<S> tracing_subscriber::Layer<S> for ProfilingCapture
+where
+    S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
+{
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut fields = ProfilingFields::default();
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(format!(
+            "{}:{}:{}",
+            event.metadata().target(),
+            event.metadata().name(),
+            fields.0,
+        ));
+    }
+}
+
+#[cfg(feature = "profiling")]
+#[derive(Default)]
+struct ProfilingFields(String);
+
+#[cfg(feature = "profiling")]
+impl tracing::field::Visit for ProfilingFields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, "{}={value:?};", field.name());
+    }
+}
 
 pub(super) struct PendingPair {
     pub(super) world: world::Residency<worldgen::TerrainGenerator>,

@@ -125,7 +125,22 @@ where
     /// 运行不符、容量不足或执行器已失败时归还原请求，调用方仍须确认取消。
     pub fn try_submit(&self, job: GenerationJob<G>) -> Result<(), SubmitError<G>> {
         let run = job.run_id();
+        #[cfg(feature = "profiling")]
+        let profile_chunk = job.key();
+        #[cfg(feature = "profiling")]
+        let profile_input = job.input_id();
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(
+            target: "verdantor::profiling",
+            "host.generation.submit",
+            world_run = ?run,
+            chunk = ?job.key(),
+            generation_input = ?job.input_id(),
+        )
+        .entered();
         if run != self.run {
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", world_run = ?run, chunk = ?profile_chunk, generation_input = ?profile_input, outcome = "wrong_run", "host.generation.submit.result");
             return Err(SubmitError::WrongRun(job));
         }
         let key = GenerationKey {
@@ -136,9 +151,21 @@ where
             .executor
             .try_submit(TaskInput::new(key, GenerationWork(job)))
         {
-            Ok(()) => Ok(()),
-            Err(ComputeSubmitError::Full(input)) => Err(SubmitError::Full(input.into_task().0)),
-            Err(ComputeSubmitError::Failed(input)) => Err(SubmitError::Failed(input.into_task().0)),
+            Ok(()) => {
+                #[cfg(feature = "profiling")]
+                tracing::info!(target: "verdantor::profiling", world_run = ?run, chunk = ?profile_chunk, generation_input = ?profile_input, outcome = "accepted", "host.generation.submit.result");
+                Ok(())
+            }
+            Err(ComputeSubmitError::Full(input)) => {
+                #[cfg(feature = "profiling")]
+                tracing::info!(target: "verdantor::profiling", world_run = ?run, chunk = ?profile_chunk, generation_input = ?profile_input, outcome = "capacity_full", "host.generation.submit.result");
+                Err(SubmitError::Full(input.into_task().0))
+            }
+            Err(ComputeSubmitError::Failed(input)) => {
+                #[cfg(feature = "profiling")]
+                tracing::info!(target: "verdantor::profiling", world_run = ?run, chunk = ?profile_chunk, generation_input = ?profile_input, outcome = "executor_failed", "host.generation.submit.result");
+                Err(SubmitError::Failed(input.into_task().0))
+            }
         }
     }
 

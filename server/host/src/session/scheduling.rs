@@ -82,6 +82,14 @@ impl Session {
         mut budget: usize,
         clock: &mut impl FnMut() -> Instant,
     ) -> Result<(), DisconnectReason> {
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(
+            target: "verdantor::profiling",
+            "host.sync.supply",
+            session = ?self.id,
+            send_budget = budget,
+        )
+        .entered();
         let bytes = self.pending_payload_bytes()?;
         if bytes > limits.pending_payload_bytes.get() {
             return Err(DisconnectReason::DeliveryInvariant("连接冻结预留超出限额"));

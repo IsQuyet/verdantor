@@ -15,6 +15,25 @@ use super::{
     owner::{Session, Subscription},
 };
 
+#[cfg(feature = "profiling")]
+fn trace_prepare_result(
+    subscription: net::SubscriptionId,
+    outcome: &str,
+    batch: Option<net::BatchId>,
+    needed_bytes: Option<usize>,
+    error: Option<&DisconnectReason>,
+) {
+    tracing::info!(
+        target: "verdantor::profiling",
+        subscription = ?subscription,
+        outcome,
+        batch = ?batch,
+        needed_bytes = ?needed_bytes,
+        error = ?error,
+        "host.sync.prepare.result",
+    );
+}
+
 struct PreparationWait {
     needed: usize,
     total: usize,
@@ -66,71 +85,161 @@ impl Session {
             else {
                 break;
             };
-            let available = total
-                .checked_sub(reserved)
-                .ok_or(DisconnectReason::DeliveryInvariant("准备剩余额度下溢"))?;
-            let subscription = self
-                .subscriptions
-                .get_mut(&key)
-                .ok_or(DisconnectReason::DeliveryInvariant("准备队首消失"))?;
-            if subscription
-                .preparation
-                .as_ref()
-                .and_then(|ticket| ticket.waiting.as_ref())
-                .is_some_and(|waiting| {
-                    waiting.total == total
-                        && subscription
-                            .reconciliation
-                            .matches_preparation(&waiting.stamp)
-                        && available < waiting.needed
-                })
-            {
+            if self.prepare_subscription(key, residency, limits, clock, total, &mut reserved)? {
                 break;
-            }
-            let approval = self
-                .interests
-                .get(&key)
-                .and_then(|state| state.result.approved())
-                .ok_or(DisconnectReason::DeliveryInvariant("活跃订阅缺少批准"))?;
-            let outcome = subscription.reconciliation.prepare(
-                approval,
-                residency,
-                PreparationCapacity { available, total },
-                limits.batch_max_age,
-                clock,
-                |key, content| self.cache.matches(key, content),
-            )?;
-            match outcome {
-                PreparationOutcome::Idle | PreparationOutcome::NotReady => {
-                    subscription.preparation = None;
-                }
-                PreparationOutcome::Admitted(delivery) => {
-                    reserved = reserved
-                        .checked_add(subscription.reconciliation.payload_bytes())
-                        .ok_or(DisconnectReason::DeliveryInvariant("准备批次预留合计溢出"))?;
-                    subscription.delivery = Some(delivery);
-                    subscription.preparation = None;
-                }
-                PreparationOutcome::Waiting { needed } => {
-                    if needed <= available || needed > total {
-                        return Err(DisconnectReason::DeliveryInvariant("准备等待阈值无效"));
-                    }
-                    let stamp = subscription.reconciliation.preparation_stamp();
-                    let ticket = subscription
-                        .preparation
-                        .as_mut()
-                        .ok_or(DisconnectReason::DeliveryInvariant("准备等待顺位缺失"))?;
-                    ticket.waiting = Some(PreparationWait {
-                        needed,
-                        total,
-                        stamp,
-                    });
-                    // 队首积累后续归还的额度，已有 pending 继续发送与接收 Installed。
-                    break;
-                }
             }
         }
         Ok(())
+    }
+
+    fn prepare_subscription<G: Generator + 'static>(
+        &mut self,
+        key: u64,
+        residency: &Residency<G>,
+        limits: SessionLimits,
+        clock: &mut impl FnMut() -> Instant,
+        total: usize,
+        reserved: &mut usize,
+    ) -> Result<bool, DisconnectReason> {
+        let available = total
+            .checked_sub(*reserved)
+            .ok_or(DisconnectReason::DeliveryInvariant("准备剩余额度下溢"))?;
+        let subscription = self
+            .subscriptions
+            .get_mut(&key)
+            .ok_or(DisconnectReason::DeliveryInvariant("准备队首消失"))?;
+        if subscription
+            .preparation
+            .as_ref()
+            .and_then(|ticket| ticket.waiting.as_ref())
+            .is_some_and(|waiting| {
+                waiting.total == total
+                    && subscription
+                        .reconciliation
+                        .matches_preparation(&waiting.stamp)
+                    && available < waiting.needed
+            })
+        {
+            return Ok(true);
+        }
+        let approval = self
+            .interests
+            .get(&key)
+            .and_then(|state| state.result.approved())
+            .ok_or(DisconnectReason::DeliveryInvariant("活跃订阅缺少批准"))?;
+        #[cfg(feature = "profiling")]
+        let subscription_id = subscription.id;
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(
+            target: "verdantor::profiling",
+            "host.sync.prepare",
+            subscription = ?subscription_id,
+            available_bytes = available,
+            total_bytes = total,
+        )
+        .entered();
+        let outcome = match subscription.reconciliation.prepare(
+            approval,
+            residency,
+            PreparationCapacity { available, total },
+            limits.batch_max_age,
+            clock,
+            |key, content| self.cache.matches(key, content),
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                #[cfg(feature = "profiling")]
+                trace_prepare_result(subscription.id, "failed", None, None, Some(&error));
+                return Err(error);
+            }
+        };
+        self.apply_preparation_outcome(
+            key,
+            PreparationCapacity { available, total },
+            outcome,
+            reserved,
+        )
+    }
+
+    fn apply_preparation_outcome(
+        &mut self,
+        key: u64,
+        capacity: PreparationCapacity,
+        outcome: PreparationOutcome,
+        reserved: &mut usize,
+    ) -> Result<bool, DisconnectReason> {
+        let subscription = self
+            .subscriptions
+            .get_mut(&key)
+            .ok_or(DisconnectReason::DeliveryInvariant("准备队首消失"))?;
+        match outcome {
+            PreparationOutcome::Idle => {
+                subscription.preparation = None;
+                #[cfg(feature = "profiling")]
+                trace_prepare_result(subscription.id, "idle", None, None, None);
+                Ok(false)
+            }
+            PreparationOutcome::NotReady => {
+                subscription.preparation = None;
+                #[cfg(feature = "profiling")]
+                trace_prepare_result(subscription.id, "not_ready", None, None, None);
+                Ok(false)
+            }
+            PreparationOutcome::Admitted(delivery) => {
+                #[cfg(feature = "profiling")]
+                let batch = delivery.head().map(|head| head.batch);
+                let Some(next_reserved) =
+                    reserved.checked_add(subscription.reconciliation.payload_bytes())
+                else {
+                    let error = DisconnectReason::DeliveryInvariant("准备批次预留合计溢出");
+                    #[cfg(feature = "profiling")]
+                    trace_prepare_result(subscription.id, "failed", batch, None, Some(&error));
+                    return Err(error);
+                };
+                *reserved = next_reserved;
+                subscription.delivery = Some(delivery);
+                subscription.preparation = None;
+                #[cfg(feature = "profiling")]
+                trace_prepare_result(subscription.id, "frozen", batch, None, None);
+                Ok(false)
+            }
+            PreparationOutcome::Waiting { needed } => {
+                if needed <= capacity.available || needed > capacity.total {
+                    let error = DisconnectReason::DeliveryInvariant("准备等待阈值无效");
+                    #[cfg(feature = "profiling")]
+                    trace_prepare_result(
+                        subscription.id,
+                        "failed",
+                        None,
+                        Some(needed),
+                        Some(&error),
+                    );
+                    return Err(error);
+                }
+                let stamp = subscription.reconciliation.preparation_stamp();
+                let Some(ticket) = subscription.preparation.as_mut() else {
+                    let error = DisconnectReason::DeliveryInvariant("准备等待顺位缺失");
+                    #[cfg(feature = "profiling")]
+                    trace_prepare_result(
+                        subscription.id,
+                        "failed",
+                        None,
+                        Some(needed),
+                        Some(&error),
+                    );
+                    return Err(error);
+                };
+                ticket.waiting = Some(PreparationWait {
+                    needed,
+                    total: capacity.total,
+                    stamp,
+                });
+                #[cfg(feature = "profiling")]
+                trace_prepare_result(subscription.id, "capacity_wait", None, Some(needed), None);
+                // 队首积累后续归还的额度，已有 pending 继续发送与接收 Installed。
+                Ok(true)
+            }
+        }
     }
 
     fn refresh_preparations<G: Generator + 'static>(

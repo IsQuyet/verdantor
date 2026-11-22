@@ -11,6 +11,43 @@ use world::{InstallOutcome, InterestId};
 use world_state::{WorldId, WorldRun};
 use worldgen::Generator;
 
+#[cfg(feature = "profiling")]
+#[derive(Clone)]
+struct ProfilingCapture(Arc<std::sync::Mutex<Vec<String>>>);
+
+#[cfg(feature = "profiling")]
+impl<S> tracing_subscriber::Layer<S> for ProfilingCapture
+where
+    S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
+{
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        _id: &tracing::span::Id,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        use tracing::field::Visit;
+
+        #[derive(Default)]
+        struct Fields(String);
+        impl Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write as _;
+                let _ = write!(self.0, "{}={value:?};", field.name());
+            }
+        }
+
+        let mut fields = Fields::default();
+        attrs.record(&mut fields);
+        self.0.lock().unwrap().push(format!(
+            "span:{}:{}:{}",
+            attrs.metadata().target(),
+            attrs.metadata().name(),
+            fields.0,
+        ));
+    }
+}
+
 // 兴趣退出与执行器逻辑关闭都等待真实执行返回，compute 和 world 分别归还自身物理占额。
 #[test]
 fn cancelled_interest_keeps_physical_slots_until_execution_and_completion_return() {
@@ -331,4 +368,28 @@ fn 关闭执行器会释放未消费回报且不会因回报队列满而死锁()
     drop(residency);
     assert_eq!(Arc::strong_count(&generator), 1);
     assert_eq!(Arc::strong_count(generator.content()), 1);
+}
+
+// scoped subscriber 的提交上下文在 worker 实际线程中重新进入。
+#[cfg(feature = "profiling")]
+#[test]
+fn scoped_subscriber_observes_submit_and_worker_generation_spans() {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let _no_subscriber = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry().with(ProfilingCapture(Arc::clone(&records)));
+    tracing::subscriber::with_default(subscriber, || {
+        let (generator, _) = source(None, false);
+        let (mut residency, mut jobs) = requests(&generator, 1);
+        let executor = GenerationExecutor::new(run(), pool(1), NonZeroUsize::MIN);
+        executor.try_submit(jobs.pop().unwrap()).unwrap();
+        install(&mut residency, receive(&executor));
+    });
+    let records = records.lock().unwrap().join("\n");
+    assert!(records.contains("verdantor::profiling:host.generation.submit"));
+    assert!(records.contains("world_run="));
+    assert!(records.contains("verdantor::profiling:world.generation.execute"));
+    assert!(records.contains("generation_serial="));
+    assert!(records.contains("verdantor::profiling:world.generation.install"));
 }

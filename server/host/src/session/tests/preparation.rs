@@ -1,10 +1,20 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 
+#[cfg(feature = "profiling")]
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
 use net::{ClientControl, ClientTransport, ReceiveError, ServerControl};
 use space::{ChunkKey, SpaceId};
 use voxel::Lookup;
 
+#[cfg(feature = "profiling")]
+use super::fixtures::ProfilingCapture;
 use super::fixtures::{PendingPair, bounds, large_member, pending_pair, subscribe_member};
+#[cfg(feature = "profiling")]
+use crate::tests::publication::acknowledged_fixture;
 use crate::tests::{publication::edited_update, support::RECEIVE_LIMITS};
 
 // 两个小批交错回执时保护大队首，普通需求和费用变化保位，成功服务后让位。
@@ -236,4 +246,62 @@ fn removing_a_protected_head_releases_the_next_admission_opportunity() {
             Err(ReceiveError::Empty)
         );
     }
+}
+
+// prepare 的时钟错误保留 TimedOut，并且不提交待确认批次或改写准备顺位。
+#[cfg(feature = "profiling")]
+#[test]
+fn scoped_subscriber_records_prepare_timeout_without_state_commit() {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let _no_subscriber = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry().with(ProfilingCapture(Arc::clone(&records)));
+    let (mut world, mut session, _, limits, _, original) = acknowledged_fixture(1);
+    world
+        .publish(vec![edited_update(&original[0], 200)])
+        .unwrap();
+    let before = (
+        session.pending_payload_bytes().unwrap(),
+        session.last_fact.clone(),
+        session.subscriptions[&1].reconciliation.has_pending(),
+        session.subscriptions[&1].delivery.is_some(),
+    );
+    let now = Instant::now();
+    tracing::subscriber::with_default(subscriber, || {
+        let mut samples = 0;
+        let result = session.prepare_round(
+            &mut world,
+            limits,
+            &mut || {
+                samples += 1;
+                if samples == 1 {
+                    now
+                } else {
+                    now + limits.batch_max_age
+                }
+            },
+            0,
+        );
+        assert!(matches!(result, Err(crate::DisconnectReason::TimedOut)));
+        assert_eq!(samples, 2);
+    });
+    assert_eq!(
+        (
+            session.pending_payload_bytes().unwrap(),
+            session.last_fact.clone(),
+            session.subscriptions[&1].reconciliation.has_pending(),
+            session.subscriptions[&1].delivery.is_some(),
+        ),
+        before
+    );
+    assert!(session.subscriptions[&1].preparation.is_some());
+    let records = records.lock().unwrap();
+    let mut events = records
+        .iter()
+        .filter(|record| record.contains("host.sync.prepare.result"));
+    let event = events.next().expect("prepare 超时结果事件");
+    assert!(event.contains("outcome=\"failed\""));
+    assert!(event.contains("error=Some(TimedOut)"));
+    assert!(events.next().is_none());
 }

@@ -3,12 +3,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "profiling")]
+use std::sync::{Arc, Mutex};
+
 use net::{
     BatchManifest, ChunkResult, ClientControl, ClientTransport, LocalLimits, QueueLimits,
     ReceiveError, ServerControl, local_connection,
 };
 
 use super::super::Session;
+#[cfg(feature = "profiling")]
+use super::fixtures::ProfilingCapture;
 use crate::{
     DisconnectReason, SessionLimits,
     tests::{
@@ -127,6 +132,78 @@ fn installed_checks_the_absolute_age_at_entry_and_at_the_commit_point() {
             }
         }
     }
+}
+
+// ACK 提交点时钟超时记录为 TimedOut，保持原冻结事实且只发一次错误结果。
+#[cfg(feature = "profiling")]
+#[test]
+fn scoped_subscriber_preserves_acknowledgement_timeout_reason() {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let _no_subscriber = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry().with(ProfilingCapture(Arc::clone(&records)));
+    tracing::subscriber::with_default(subscriber, || {
+        let mut fixture = patch_fixture();
+        records.lock().unwrap().clear();
+        let age = fixture.limits.batch_max_age;
+        let id = fixture.manifest.id().subscription();
+        let before = (
+            fixture.session.holding_boundary(id),
+            fixture.session.holding_entries(id),
+            fixture.session.last_fact.clone(),
+            fixture.session.pending_payload_bytes().unwrap(),
+        );
+        fixture
+            .client
+            .try_send(ClientControl::Installed {
+                fact: NonZeroU64::new(2).unwrap(),
+                batch: fixture.manifest.id(),
+                discarded: Box::new([]),
+            })
+            .unwrap();
+        let mut samples = 0;
+        let mut clock = || {
+            samples += 1;
+            if samples < 4 {
+                fixture.now
+            } else {
+                fixture.now + age
+            }
+        };
+        let result = fixture.session.requests_with_clock(
+            &mut fixture.world,
+            &mut 1,
+            fixture.limits,
+            1,
+            &mut clock,
+        );
+        assert!(matches!(result, Err(DisconnectReason::TimedOut)));
+        assert_eq!(samples, 4);
+        assert_eq!(
+            (
+                fixture.session.holding_boundary(id),
+                fixture.session.holding_entries(id),
+                fixture.session.last_fact.clone(),
+                fixture.session.pending_payload_bytes().unwrap(),
+            ),
+            before
+        );
+        assert!(
+            fixture.session.subscriptions[&1]
+                .reconciliation
+                .has_pending()
+        );
+    });
+    let records = records.lock().unwrap();
+    let mut events = records
+        .iter()
+        .filter(|record| record.contains("host.sync.receipt.result"));
+    let event = events.next().expect("ACK 超时结果事件");
+    assert!(event.contains("outcome=\"timed_out\""), "{event}");
+    assert!(event.contains("error=TimedOut"));
+    assert!(event.contains("batch=Some("));
+    assert!(events.next().is_none());
 }
 
 // MissingBase 到界时保持原修复状态，期限前的合法请求只登记同一目标的单例修复意图。
