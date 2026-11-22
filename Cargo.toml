@@ -33,9 +33,12 @@ bevy = { version = "0.20.1", default-features = false, features = ["async_execut
 bevy_app = { version = "0.20.1", default-features = false, features = ["std"] }
 bevy_asset = { version = "0.20.1", default-features = false }
 bevy_camera = { version = "0.20.1", default-features = false }
+bevy_core_pipeline = { version = "0.20.1", default-features = false }
 bevy_ecs = { version = "0.20.1", default-features = false, features = ["std"] }
 bevy_egui = { version = "0.43.1", default-features = false, features = ["render", "default_fonts"] }
+bevy_extract = { version = "0.20.1", default-features = false }
 bevy_image = { version = "0.20.1", default-features = false }
+bevy_log = { version = "0.20.1", default-features = false }
 bevy_material = { version = "0.20.1", default-features = false }
 bevy_math = { version = "0.20.1", default-features = false, features = ["std"] }
 bevy_mesh = { version = "0.20.1", default-features = false }
@@ -44,15 +47,20 @@ bevy_reflect = { version = "0.20.1", default-features = false, features = ["std"
 bevy_render = { version = "0.20.1", default-features = false }
 bevy_shader = { version = "0.20.1", default-features = false }
 bevy_transform = { version = "0.20.1", default-features = false, features = ["std"] }
+bevy_winit = { version = "0.20.1", default-features = false }
 blake3 = "1.8.7"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 crossbeam-channel = "0.5.0"
+csv = "1.4.0"
 divan = "0.1.21"
 egui_dock = { version = "0.21.1", default-features = false }
 egui_plot = { version = "0.37.0", default-features = false }
+fs2 = "0.4.3"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 imbl = "7.0.2"
+libc = "0.2.191"
 naga = { version = "30.0.2", features = ["wgsl-in"] }
+process-wrap = { version = "10.0.1", default-features = false, features = ["std", "job-object", "process-group"] }
 proptest = "1.12.0"
 rayon = "1.12.0"
 schemars = "1.0.0"
@@ -62,7 +70,7 @@ serde_json = "1.0.0"
 tempfile = "3.27.0"
 toml_edit = "0.25.19"
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "registry", "std"] }
 tracing-tracy = { version = "0.12.0", default-features = false, features = ["only-localhost"] }
 uuid = { version = "1.29.2", default-features = false, features = ["std"] }
 wgpu = { version = "30.0.2", features = ["counters"] }
@@ -88,3 +96,7 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 opt-level = 2
+
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
