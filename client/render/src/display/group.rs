@@ -57,7 +57,29 @@ impl EntryContribution {
     }
 }
 
+/// 安装容量重试所依赖的目标自身条件；构建自身超限由输入变化重试。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CapacityCondition {
+    required: Option<usize>,
+    old_bytes: Option<usize>,
+}
+
 impl Entry {
+    pub(super) fn capacity_condition(&self) -> Option<CapacityCondition> {
+        match self.work {
+            WorkState::BlockedMesh {
+                required, issue, ..
+            } if !matches!(issue, DisplayIssue::BuildBytes { .. }) => Some(CapacityCondition {
+                required,
+                old_bytes: self
+                    .displayed
+                    .as_ref()
+                    .map(|record| record.memory_usage().total_bytes()),
+            }),
+            _ => None,
+        }
+    }
+
     pub(super) fn contribution(&self) -> EntryContribution {
         EntryContribution {
             meshes: usize::from(self.displayed.is_some()),

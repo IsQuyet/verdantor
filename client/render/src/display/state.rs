@@ -1,5 +1,6 @@
 use std::{
-    collections::{HashMap, HashSet},
+    cmp::Ordering,
+    collections::{BTreeSet, HashMap, HashSet},
     num::NonZeroU64,
     sync::Arc,
 };
@@ -21,7 +22,7 @@ use crate::{
 };
 
 use super::{
-    group::{DisplayGroup, Entry, EntryContribution, WorkState},
+    group::{CapacityCondition, DisplayGroup, Entry, EntryContribution, WorkState},
     record::{DisplayRecord, DisplayTicket},
 };
 
@@ -93,6 +94,38 @@ struct InFlight {
     input_bytes: usize,
 }
 
+// 距离依赖组中心，完整空间与坐标直接从 key 派生，判等和排序对应同一个目标身份。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReadyTarget {
+    distance: u128,
+    key: ChunkKey,
+}
+
+impl ReadyTarget {
+    fn new(center: ChunkKey, key: ChunkKey) -> Self {
+        Self {
+            distance: distance(center, key),
+            key,
+        }
+    }
+
+    fn priority(self) -> (u128, u32, [i64; 3]) {
+        (self.distance, self.key.space().0, self.key.coords())
+    }
+}
+
+impl Ord for ReadyTarget {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.priority().cmp(&other.priority())
+    }
+}
+
+impl PartialOrd for ReadyTarget {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// 单个世界运行中的自然显示派生所有者，不阻塞客户端线程等待工作。
 ///
 /// 数据来源版本只判等，显示先后用取快照票号。上下文仍适用的新票号结果即使已落后于
@@ -109,10 +142,18 @@ pub struct NaturalDisplay {
     in_flight: HashMap<DisplayTicket, InFlight>,
     contribution: EntryContribution,
     in_flight_bytes: usize,
+    ready: BTreeSet<ReadyTarget>,
+    capacity_blocked: HashSet<ChunkKey>,
+    capacity_dirty: HashSet<ChunkKey>,
+    capacity_observation: (usize, usize),
     executor: ComputeExecutor<TaskKey, MeshTask>,
     fault: Option<DisplayError>,
     #[cfg(test)]
     refresh_count: usize,
+    #[cfg(test)]
+    capacity_checks: usize,
+    #[cfg(test)]
+    dispatch_attempts: Vec<ChunkKey>,
 }
 impl NaturalDisplay {
     /// 接入宿主共用的 CPU 池，不创建第二份线程预算。
@@ -129,10 +170,18 @@ impl NaturalDisplay {
             in_flight: HashMap::new(),
             contribution: EntryContribution::default(),
             in_flight_bytes: 0,
+            ready: BTreeSet::new(),
+            capacity_blocked: HashSet::new(),
+            capacity_dirty: HashSet::new(),
+            capacity_observation: (0, 0),
             executor: ComputeExecutor::new(pool, limits.max_in_flight),
             fault: None,
             #[cfg(test)]
             refresh_count: 0,
+            #[cfg(test)]
+            capacity_checks: 0,
+            #[cfg(test)]
+            dispatch_attempts: Vec::new(),
         }
     }
 
@@ -214,6 +263,15 @@ impl NaturalDisplay {
         for key in removed {
             self.remove_entry(key);
         }
+        if let Some(input) = self.groups.get(&group)
+            && input.center != center
+        {
+            for &key in &input.keys {
+                if matches!(self.entries[&key].work, WorkState::Idle) {
+                    self.ready.remove(&ReadyTarget::new(input.center, key));
+                }
+            }
+        }
         let input = self.groups.entry(group).or_insert_with(|| DisplayGroup {
             view: Arc::clone(&view),
             center,
@@ -232,6 +290,7 @@ impl NaturalDisplay {
                 });
                 self.contribution
                     .replace(EntryContribution::default(), inserted.contribution());
+                self.ready.insert(ReadyTarget::new(center, key));
             } else {
                 self.refresh_entry(key);
             }
@@ -331,10 +390,20 @@ impl NaturalDisplay {
         };
         let old = entry.dependencies();
         let old_contribution = entry.contribution();
+        let old_capacity = entry.capacity_condition();
+        let ready = ReadyTarget::new(group.center, key);
+        if matches!(entry.work, WorkState::Idle) {
+            self.ready.remove(&ready);
+        }
         update(entry, &group.view);
         self.contribution
             .replace(old_contribution, entry.contribution());
+        if matches!(entry.work, WorkState::Idle) {
+            self.ready.insert(ready);
+        }
+        let new_capacity = entry.capacity_condition();
         group.reindex(key, &old, &entry.dependencies());
+        self.reindex_capacity(key, old_capacity, new_capacity);
     }
 
     fn refresh_entry(&mut self, key: ChunkKey) {
@@ -350,8 +419,35 @@ impl NaturalDisplay {
             self.contribution
                 .replace(entry.contribution(), EntryContribution::default());
             if let Some(group) = self.groups.get_mut(&entry.group) {
+                if matches!(entry.work, WorkState::Idle) {
+                    self.ready.remove(&ReadyTarget::new(group.center, key));
+                }
                 group.reindex(key, &entry.dependencies(), &HashSet::new());
                 group.keys.remove(&key);
+            }
+            self.reindex_capacity(key, entry.capacity_condition(), None);
+        }
+    }
+
+    fn reindex_capacity(
+        &mut self,
+        key: ChunkKey,
+        old: Option<CapacityCondition>,
+        new: Option<CapacityCondition>,
+    ) {
+        if new.is_some() {
+            self.capacity_blocked.insert(key);
+            if old != new {
+                self.capacity_dirty.insert(key);
+            }
+        } else {
+            self.capacity_blocked.remove(&key);
+            self.capacity_dirty.remove(&key);
+            if self.capacity_blocked.is_empty() {
+                self.capacity_blocked = HashSet::new();
+            }
+            if self.capacity_dirty.is_empty() {
+                self.capacity_dirty = HashSet::new();
             }
         }
     }
@@ -404,14 +500,12 @@ impl NaturalDisplay {
     }
 
     pub(crate) fn priority(&self, key: ChunkKey) -> (u128, u32, [i64; 3]) {
-        (
-            self.entries
-                .get(&key)
-                .and_then(|entry| self.groups.get(&entry.group))
-                .map_or(u128::MAX, |group| distance(group.center, key)),
-            key.space().0,
-            key.coords(),
-        )
+        self.entries
+            .get(&key)
+            .and_then(|entry| self.groups.get(&entry.group))
+            .map_or((u128::MAX, key.space().0, key.coords()), |group| {
+                ReadyTarget::new(group.center, key).priority()
+            })
     }
 
     /// 取得已安装显示。`Known` 的零三角形结果与尚未准备好的 `NotResident` 不同。
@@ -442,6 +536,9 @@ impl NaturalDisplay {
     }
 
     /// 按当次预算消费结果并派发最新输入，不等待工作线程或消费者。
+    ///
+    /// 请求预算限制本轮开始时按组中心排序的 Idle 候选尝试数；输入缺失或临时容量不足
+    /// 也占用一次尝试。安装容量仅在总量或阻塞目标自身费用条件变化后复核。
     ///
     /// # Errors
     ///
@@ -684,17 +781,19 @@ impl NaturalDisplay {
         budget: usize,
         progress: &mut DisplayProgress,
     ) -> Result<(), DisplayError> {
-        let mut candidates: Vec<_> = self
-            .entries
+        // 本轮只尝试开始时的前 B 项；临时输入压力同样消耗一次候选预算。
+        let candidates: Vec<_> = self
+            .ready
             .iter()
-            .filter(|(_, entry)| matches!(entry.work, WorkState::Idle))
-            .map(|(&key, _)| key)
+            .take(budget)
+            .map(|target| target.key)
             .collect();
-        candidates.sort_unstable_by_key(|key| self.priority(*key));
-        for key in candidates.into_iter().take(budget) {
+        for key in candidates {
             if self.executor.remaining() == 0 {
                 break;
             }
+            #[cfg(test)]
+            self.dispatch_attempts.push(key);
             let usage = self.output_usage();
             let input_available = self.limits.max_input_bytes.get() - self.input_bytes();
             let Some(entry) = self.entries.get(&key) else {
@@ -837,14 +936,24 @@ impl NaturalDisplay {
     fn retry_capacity(&mut self) {
         let usage = self.output_usage();
         let limits = self.limits;
-        let keys: Vec<_> = self
-            .entries
-            .iter()
-            .filter_map(|(&key, entry)| {
-                matches!(entry.work, WorkState::BlockedMesh { .. }).then_some(key)
-            })
-            .collect();
+        let changed = self.capacity_observation != usage;
+        if !changed && self.capacity_dirty.is_empty() {
+            return;
+        }
+        let keys: Vec<_> = if changed {
+            self.capacity_observation = usage;
+            self.capacity_dirty = HashSet::new();
+            self.capacity_blocked.iter().copied().collect()
+        } else {
+            std::mem::take(&mut self.capacity_dirty)
+                .into_iter()
+                .collect()
+        };
         for key in keys {
+            #[cfg(test)]
+            {
+                self.capacity_checks += 1;
+            }
             #[cfg(feature = "profiling")]
             let _span = tracing::info_span!(target: "verdantor::profiling", "render.display.capacity", key = ?key, mode = ?self.mode).entered();
             self.update_entry(key, |entry, _| {
@@ -1099,6 +1208,30 @@ mod tests {
             })
             .count();
         assert_eq!(display.output_usage(), (slots, expected.mesh_bytes));
+        let mut expected_ready: Vec<_> = display
+            .entries
+            .iter()
+            .filter(|(_, entry)| matches!(entry.work, WorkState::Idle))
+            .map(|(&key, _)| (display.priority(key), key))
+            .collect();
+        expected_ready.sort_unstable_by_key(|(priority, _)| *priority);
+        let actual_ready: Vec<_> = display
+            .ready
+            .iter()
+            .map(|target| (target.priority(), target.key))
+            .collect();
+        assert_eq!(actual_ready, expected_ready);
+        let expected_blocked: HashSet<_> = display
+            .entries
+            .iter()
+            .filter_map(|(&key, entry)| {
+                matches!(entry.work, WorkState::BlockedMesh { issue, .. }
+                if !matches!(issue, crate::DisplayIssue::BuildBytes { .. }))
+                .then_some(key)
+            })
+            .collect();
+        assert_eq!(display.capacity_blocked, expected_blocked);
+        assert!(display.capacity_dirty.is_subset(&expected_blocked));
         for (&id, group) in &display.groups {
             assert!(!group.keys.is_empty());
             let mut expected: HashMap<ChunkKey, HashSet<ChunkKey>> = HashMap::new();
@@ -1163,6 +1296,241 @@ mod tests {
                 },
             },
         ]
+    }
+
+    // Missing 与临时输入不足都消耗前 B 项尝试，跨组排序在中心重绑定后立即精确更新。
+    #[test]
+    fn ready_snapshot_preserves_attempt_budget_and_rebinds_group_priority() {
+        use super::{DisplayTicket, InFlight};
+        use crate::{DisplayBudget, DisplayGroupId};
+        use std::num::NonZeroU64;
+        let root = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        let middle = root.checked_offset([10, 0, 0]).unwrap();
+        let far = root.checked_offset([20, 0, 0]).unwrap();
+        let keys: Vec<_> = (-1..=1)
+            .flat_map(|z| {
+                (-1..=1).flat_map(move |y| {
+                    (-1..=1).map(move |x| far.checked_offset([x, y, z]).unwrap())
+                })
+            })
+            .collect();
+        let missing = confirmed(&[root], 1);
+        let mut display = owner();
+        display
+            .set_targets(
+                DisplayGroupId(0),
+                root,
+                &[root, middle],
+                Arc::clone(&missing),
+            )
+            .unwrap();
+        display
+            .set_targets(DisplayGroupId(1), far, &[far], confirmed(&keys, 1))
+            .unwrap();
+        assert_index(&display);
+        let ticket = DisplayTicket(NonZeroU64::MIN);
+        display.insert_in_flight(
+            ticket,
+            InFlight {
+                key: root,
+                mode: display.mode(),
+                input_bytes: display.limits.max_input_bytes.get(),
+            },
+        );
+        let progress = display
+            .advance(DisplayBudget {
+                results: 0,
+                requests: 2,
+            })
+            .unwrap();
+        assert_eq!(progress.submitted, 0);
+        assert_eq!(display.dispatch_attempts, [root, far]);
+        assert_eq!(display.stats().waiting, 1);
+        assert!(matches!(display.entries[&far].work, WorkState::Idle));
+        assert!(matches!(display.entries[&middle].work, WorkState::Idle));
+        assert_index(&display);
+        display
+            .set_targets(DisplayGroupId(0), middle, &[root, middle], missing)
+            .unwrap();
+        assert_index(&display);
+        display.dispatch_attempts.clear();
+        display
+            .advance(DisplayBudget {
+                results: 0,
+                requests: 2,
+            })
+            .unwrap();
+        assert_eq!(display.dispatch_attempts, [middle, far]);
+        assert!(matches!(display.entries[&root].work, WorkState::Idle));
+        assert_index(&display);
+        display.remove_in_flight(ticket).unwrap();
+        display.set_mode(NaturalView::RawCubes).unwrap();
+        assert_index(&display);
+        display.remove_group(DisplayGroupId(0)).unwrap();
+        assert_index(&display);
+    }
+
+    // 容量增减刷新全部相关 issue，聚合容量相同时只复核 required 或旧显示费用变化的目标。
+    #[test]
+    fn capacity_retries_follow_usage_and_local_conditions_without_idle_scans() {
+        use crate::{DisplayGroupId, DisplayIssue};
+        use std::num::NonZeroUsize;
+        let root = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        let keys: Vec<_> = (0..4)
+            .map(|x| root.checked_offset([x, 0, 0]).unwrap())
+            .collect();
+        let old = record(NaturalView::RawCubes, false);
+        let bytes = old.memory_usage().total_bytes();
+        let mut display = owner();
+        display.limits.max_mesh_bytes = NonZeroUsize::new(bytes * 3).unwrap();
+        display
+            .set_targets(DisplayGroupId(0), root, &keys, confirmed(&keys, 1))
+            .unwrap();
+        display.update_entry(keys[2], |entry, _| entry.displayed = Some(old.clone()));
+        for &key in &keys[..2] {
+            display.update_entry(key, |entry, _| {
+                entry.work = WorkState::BlockedMesh {
+                    sources: old.shared_sources(),
+                    required: Some(bytes * 4),
+                    issue: DisplayIssue::MeshCount,
+                }
+            });
+        }
+        display.update_entry(keys[3], |entry, _| {
+            entry.work = WorkState::BlockedMesh {
+                sources: old.shared_sources(),
+                required: Some(bytes * 4),
+                issue: DisplayIssue::BuildBytes {
+                    required: bytes * 4,
+                    limit: bytes * 3,
+                },
+            }
+        });
+        assert_index(&display);
+        display.retry_capacity();
+        assert_eq!(display.capacity_checks, 2);
+        assert_eq!(
+            display.issue(root),
+            Some(DisplayIssue::MeshBytes {
+                required: bytes * 4,
+                available: bytes * 2
+            })
+        );
+        display.retry_capacity();
+        assert_eq!(display.capacity_checks, 2);
+        display.update_entry(root, |entry, _| {
+            if let WorkState::BlockedMesh { required, .. } = &mut entry.work {
+                *required = Some(bytes * 5);
+            }
+        });
+        display.retry_capacity();
+        assert_eq!(display.capacity_checks, 3);
+        display.update_entry(keys[2], |entry, _| entry.displayed = None);
+        display.update_entry(root, |entry, _| entry.displayed = Some(old.clone()));
+        display.retry_capacity();
+        assert_eq!(display.capacity_checks, 4);
+        assert_eq!(
+            display.issue(root),
+            Some(DisplayIssue::MeshBytes {
+                required: bytes * 5,
+                available: bytes * 3
+            })
+        );
+        display.update_entry(keys[2], |entry, _| entry.displayed = Some(old.clone()));
+        display.retry_capacity();
+        assert_eq!(display.capacity_checks, 6);
+        assert_eq!(
+            display.issue(root),
+            Some(DisplayIssue::MeshBytes {
+                required: bytes * 5,
+                available: bytes * 2
+            })
+        );
+        display.update_entry(keys[2], |entry, _| entry.displayed = None);
+        display.retry_capacity();
+        assert_eq!(display.capacity_checks, 8);
+        assert_eq!(
+            display.issue(root),
+            Some(DisplayIssue::MeshBytes {
+                required: bytes * 5,
+                available: bytes * 3
+            })
+        );
+        display.retry_capacity();
+        assert_eq!(display.capacity_checks, 8);
+        assert_index(&display);
+    }
+
+    // 无变化且没有 Idle 的推进保持零容量复核，目录增大不增加候选扫描工作。
+    #[test]
+    #[ignore = "使用优化构建单独采集稳定调度成本"]
+    fn indexed_scheduling_local_measurement() {
+        use crate::{DisplayBudget, DisplayGroupId, DisplayIssue};
+        use std::{hint::black_box, num::NonZeroUsize, time::Instant};
+        let root = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        let old = record(NaturalView::RawCubes, false);
+        for count in [8, 4913] {
+            let keys: Vec<_> = (0..count)
+                .map(|x| root.checked_offset([i64::from(x), 0, 0]).unwrap())
+                .collect();
+            let mut display = owner();
+            display.limits.max_targets = NonZeroUsize::new(keys.len()).unwrap();
+            display
+                .set_targets(DisplayGroupId(0), root, &keys, confirmed(&[root], 1))
+                .unwrap();
+            for (i, &key) in keys.iter().enumerate() {
+                display.update_entry(key, |entry, _| {
+                    entry.displayed = Some(old.clone());
+                    entry.work = if i % 4 == 0 {
+                        WorkState::BlockedMesh {
+                            sources: old.shared_sources(),
+                            required: Some(usize::MAX),
+                            issue: DisplayIssue::MeshCount,
+                        }
+                    } else {
+                        WorkState::Fresh
+                    };
+                });
+            }
+            display.retry_capacity();
+            assert_index(&display);
+            let checks = display.capacity_checks;
+            for sample in 0..7 {
+                let start = Instant::now();
+                for _ in 0..100_000 {
+                    black_box(
+                        black_box(&mut display)
+                            .advance(DisplayBudget {
+                                results: 0,
+                                requests: 4,
+                            })
+                            .unwrap(),
+                    );
+                }
+                let indexed = start.elapsed().as_secs_f64() * 10_000.0;
+                let start = Instant::now();
+                for _ in 0..1000 {
+                    black_box(
+                        black_box(&display)
+                            .entries
+                            .values()
+                            .filter(|entry| matches!(entry.work, WorkState::Idle))
+                            .count(),
+                    );
+                }
+                let scan = start.elapsed().as_secs_f64() * 1_000_000.0;
+                eprintln!(
+                    "scheduling targets={count} sample={sample} unchanged_advance_ns={indexed:.2} full_idle_scan_ns={scan:.2} ready={} capacity_blocked={} blocked_capacity={} dirty_capacity={} ready_item_bytes={}",
+                    display.ready.len(),
+                    display.capacity_blocked.len(),
+                    display.capacity_blocked.capacity(),
+                    display.capacity_dirty.capacity(),
+                    size_of::<super::ReadyTarget>()
+                );
+            }
+            assert_eq!(display.capacity_checks, checks);
+            assert!(display.dispatch_attempts.is_empty());
+        }
     }
 
     // 每种工作状态与有无旧显示的组合，统计和槽位始终等于权威目录的完整重算。
