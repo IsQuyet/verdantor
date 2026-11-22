@@ -11,6 +11,9 @@ use super::{
     process::{self, Budget},
 };
 
+// 原生 exporter 原样拼接字段；TAB 避开常见逗号，双引号不承担转义语义。
+const EXPORT_SEPARATOR: u8 = b'\t';
+
 #[derive(Default, Serialize)]
 pub(super) struct Evidence {
     pub readable: bool,
@@ -104,6 +107,8 @@ fn export_one(
     let status = process::execute(
         Command::new(&tools.csvexport.path)
             .args(args)
+            .arg("-s")
+            .arg(char::from(EXPORT_SEPARATOR).to_string())
             .arg(output.join("capture.tracy")),
         output,
         &label,
@@ -126,6 +131,8 @@ fn export_one(
 
 fn reader(path: &Path, expected: &[&str]) -> Result<csv::Reader<fs::File>, TaskError> {
     let mut reader = csv::ReaderBuilder::new()
+        .delimiter(EXPORT_SEPARATOR)
+        .quoting(false)
         .flexible(false)
         .from_path(path)
         .map_err(TaskError::Csv)?;
@@ -323,15 +330,60 @@ mod tests {
         })).unwrap()
     }
 
-    // CSV 库完整处理逗号和引号，线程与关联文本保持原样。
+    // 原生 TAB 格式保留字段内逗号及前导双引号，双引号不解释为转义标记。
     #[test]
     fn cpu_csv_retains_quoted_fields() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("cpu.csv");
-        fs::write(&path, "name,src_file,src_line,ns_since_start,exec_time_ns,thread,value\nzone,file.rs,1,10,20,worker,\"key=a, ticket=7\"\n").unwrap();
+        let header = "name\tsrc_file\tsrc_line\tns_since_start\texec_time_ns\tthread\tvalue";
+        let value = "\"quoted\" key=a, batch={first:1, second:2}";
+        fs::write(
+            &path,
+            format!("{header}\nzone\tfile.rs\t1\t10\t20\tworker\t{value}\n"),
+        )
+        .unwrap();
+        let fields = reader(&path, &header.split('\t').collect::<Vec<_>>())
+            .unwrap()
+            .records()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(&fields[6], value);
         let mut evidence = Evidence::default();
         read_cpu(&path, &mut evidence).unwrap();
         assert_eq!((evidence.cpu_zones, evidence.cpu_zones_with_fields), (1, 1));
+    }
+
+    // 字段含选定分隔符时明确拒绝，保留严格列数约束。
+    #[test]
+    fn native_separator_collisions_are_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("cpu.csv");
+        fs::write(&path, "name\tsrc_file\tsrc_line\tns_since_start\texec_time_ns\tthread\tvalue\nzone\tfile.rs\t1\t10\t20\tworker\tkey=a\tunexpected\n").unwrap();
+        assert!(read_cpu(&path, &mut Evidence::default()).is_err());
+    }
+
+    // 用官方工具对实际 CPU trace 的四类 TAB 导出验证本工具完整读取路径。
+    #[test]
+    #[ignore = "需要 XTASK_NATIVE_EXPORT_FIXTURE_DIRECTORY 指向官方四类实际导出"]
+    fn cpu_native_tab_exports_are_readable() {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("XTASK_NATIVE_EXPORT_FIXTURE_DIRECTORY").unwrap(),
+        );
+        let mut evidence = Evidence::default();
+        read_cpu(&root.join("cpu.tsv"), &mut evidence).unwrap();
+        read_gpu(&root.join("gpu.tsv"), &mut evidence).unwrap();
+        evidence.plots = read_plots(&root.join("plots.tsv")).unwrap();
+        evidence.messages = read_messages(&root.join("messages.tsv")).unwrap().len() as u64;
+        assert!(evidence.cpu_zones > 0 && evidence.messages > 0 && evidence.plots > 0);
+        println!(
+            "{}",
+            serde_json::json!({"readable": true,
+            "cpu_zones": evidence.cpu_zones, "gpu_zones": evidence.gpu_zones,
+            "messages": evidence.messages, "plots": evidence.plots,
+            "threads": evidence.threads, "cpu_zones_with_fields": evidence.cpu_zones_with_fields,
+            "scope": "native export readability only; lifecycle and pipeline coverage are not evaluated"})
+        );
     }
 
     // 损坏表头、列数和数值均作为可读性失败，不用文件非空替代证据。
@@ -339,9 +391,9 @@ mod tests {
     fn malformed_csv_is_rejected() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("messages.csv");
-        fs::write(&path, "MessageName,total_ns\nend,NaN\n").unwrap();
+        fs::write(&path, "MessageName\ttotal_ns\nend\tNaN\n").unwrap();
         assert!(read_messages(&path).is_err());
-        fs::write(&path, "MessageName,total_ns\nend,1,extra\n").unwrap();
+        fs::write(&path, "MessageName\ttotal_ns\nend\t1\textra\n").unwrap();
         assert!(read_messages(&path).is_err());
     }
 

@@ -288,7 +288,7 @@ fn corrupted_trace_is_not_marked_readable() {
 // exporter非零和非法CSV均明确保留为离线可读性失败。
 #[test]
 fn exporter_failure_and_corrupt_csv_remain_failures() {
-    for mode in ["export-nonzero", "malformed-csv"] {
+    for mode in ["export-nonzero", "malformed-csv", "tab-collision"] {
         let fixture = Fixture::new(mode);
         let result = fixture.run(&[]);
         assert!(!result.status.success(), "{mode}");

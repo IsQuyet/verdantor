@@ -108,7 +108,14 @@ fn inspect_one(
     let required: &[&str] = if name == "tracy-capture" {
         &["-o", "-a", "-p", "-s", "-m"]
     } else {
-        &["--unwrap", "--gpu", "--messages", "--plot", "--filter"]
+        &[
+            "--unwrap",
+            "--gpu",
+            "--messages",
+            "--plot",
+            "--filter",
+            "--sep",
+        ]
     };
     if required.iter().any(|flag| !help.contains(flag)) {
         return Err(TaskError::Profiling(format!(

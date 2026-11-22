@@ -213,29 +213,33 @@ fn capture(root: &Path, args: &[String], mode: &str) {
 
 fn export(root: &Path, args: &[String], mode: &str) {
     if args == ["--help"] {
-        println!("tracy-csvexport 2.3.4 / fixture\n--unwrap --gpu --messages --plot --filter");
+        println!(
+            "tracy-csvexport 2.3.4 / fixture\n--unwrap --gpu --messages --plot --filter --sep"
+        );
         return;
     }
     if mode == "export-nonzero" {
         eprintln!("fixture export error");
         process::exit(4);
     }
+    let separator = &args[args.iter().position(|arg| arg == "-s").unwrap() + 1];
+    assert_eq!(separator, "\t");
     let trace = args.last().unwrap();
     if fs::read_to_string(trace).ok().as_deref() != Some("fixture-trace") {
         process::exit(5);
     }
     if args.iter().any(|arg| arg == "-m") {
-        println!("MessageName,total_ns");
+        println!("MessageName{separator}total_ns");
         if mode == "malformed-csv" {
-            println!("broken,not-a-number");
+            println!("broken{separator}not-a-number");
             return;
         }
         let state = fs::read_to_string(root.join("state")).unwrap();
         let (id, pid) = state.split_once('\n').unwrap();
-        println!("\"fixture.begin, capture_id = {id}, pid = {pid}\",1");
-        println!("\"fixture.identity, capture_id = {id}, pid = {pid}\",2");
+        println!("fixture.begin, capture_id = {id}, pid = {pid}{separator}1");
+        println!("fixture.identity, capture_id = {id}, pid = {pid}{separator}2");
         if mode == "attached" {
-            println!("\"fixture.identity, capture_id = {id}, pid = {pid}\",2000000002");
+            println!("fixture.identity, capture_id = {id}, pid = {pid}{separator}2000000002");
             return;
         }
         let outcome = if mode == "app-nonzero" {
@@ -243,23 +247,25 @@ fn export(root: &Path, args: &[String], mode: &str) {
         } else {
             "succeeded"
         };
-        println!("\"fixture.end, capture_id = {id}, outcome = {outcome}\",3");
+        println!("fixture.end, capture_id = {id}, outcome = {outcome}{separator}3");
     } else if args.iter().any(|arg| arg == "-g") {
         println!(
-            "name,src_file,Time from start of program,GPU execution time\nopaque,fixture.rs,1,{}",
+            "name{separator}src_file{separator}Time from start of program{separator}GPU execution time\nopaque{separator}fixture.rs{separator}1{separator}{}",
             if mode == "zero-gpu" { 0 } else { 2 }
         );
     } else {
+        let value = match mode {
+            "missing-association" => "",
+            "tab-collision" => "ticket=1\tunexpected",
+            _ => "\"quoted\" ticket=1, batch={first:1, second:2}",
+        };
         println!(
-            "name,src_file,src_line,ns_since_start,exec_time_ns,thread,value\nfixture.zone,fixture.rs,1,1,2,worker,{}",
-            if mode == "missing-association" {
-                ""
-            } else {
-                "ticket=1"
-            }
+            "name{separator}src_file{separator}src_line{separator}ns_since_start{separator}exec_time_ns{separator}thread{separator}value\nfixture.zone{separator}fixture.rs{separator}1{separator}1{separator}2{separator}worker{separator}{value}"
         );
         if args.iter().any(|arg| arg == "-p") {
-            println!("fixture.plot,,,3,,,1.5");
+            println!(
+                "fixture.plot{separator}{separator}{separator}3{separator}{separator}{separator}1.5"
+            );
         }
     }
 }
