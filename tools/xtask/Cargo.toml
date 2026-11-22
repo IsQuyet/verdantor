@@ -11,5 +11,21 @@ publish.workspace = true
 name = "contracts"
 path = "tests/contracts/mod.rs"
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dependencies]
+blake3.workspace = true
+csv.workspace = true
+fs2.workspace = true
+process-wrap.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+toml_edit.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

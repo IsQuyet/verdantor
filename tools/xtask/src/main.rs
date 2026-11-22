@@ -2,6 +2,7 @@
 
 mod command;
 mod error;
+mod profiling;
 
 fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();

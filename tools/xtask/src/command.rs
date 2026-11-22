@@ -6,7 +6,7 @@ use std::{
 
 use crate::error::TaskError;
 
-const USAGE: &str = "cargo xtask verify-package -p <package> --path <workspace-relative-path>...\ncargo xtask ast-grep";
+const USAGE: &str = "cargo xtask verify-package -p <package> --path <workspace-relative-path>...\ncargo xtask ast-grep\ncargo xtask profile doctor|run|capture --help";
 
 #[derive(Debug, Eq, PartialEq)]
 struct CommandSpec {
@@ -21,6 +21,7 @@ enum Task {
         paths: Vec<OsString>,
     },
     AstGrep,
+    Profile(Vec<OsString>),
 }
 
 pub(super) fn run(args: &[OsString]) -> Result<(), TaskError> {
@@ -33,6 +34,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), TaskError> {
             run_commands(&workspace_root(), package_commands(&package, &paths))
         }
         Task::AstGrep => run_commands(&workspace_root(), ast_grep_commands()),
+        Task::Profile(args) => crate::profiling::run(&workspace_root(), &args),
     }
 }
 
@@ -43,6 +45,7 @@ fn parse(args: &[OsString]) -> Result<Task, TaskError> {
             Ok(Task::Help)
         }
         Some("verify-package") => parse_verify_package(&args[1..]),
+        Some("profile") => Ok(Task::Profile(args[1..].to_vec())),
         Some("ast-grep") if args.len() == 1 => Ok(Task::AstGrep),
         Some("ast-grep") if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") => {
             Ok(Task::Help)
