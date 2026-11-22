@@ -2,4 +2,6 @@
 
 mod executor;
 mod failures;
+#[cfg(feature = "profiling")]
+mod profiling;
 mod support;
