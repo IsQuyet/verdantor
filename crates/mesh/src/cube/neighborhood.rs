@@ -143,6 +143,69 @@ impl CubeNeighborhood {
         Ok(Some(read_block(snapshot, index)))
     }
 
+    /// 先无副作用证明原 Cube 读域全空，再按原首次触及顺序登记同一读集。
+    pub(crate) fn record_air_domain(
+        &self,
+        sources: &mut SourceManifest,
+    ) -> Result<bool, MeshError> {
+        if !self.visit_read_bricks(|snapshot, position| {
+            Ok(crate::block_air::brick_is_air(
+                &snapshot.data().data().block_brick(position),
+            ))
+        })? {
+            return Ok(false);
+        }
+        let mut reads = sources.read_session();
+        self.visit_read_bricks(|snapshot, position| {
+            reads
+                .record_brick(snapshot, ColumnKind::Block, position)
+                .map_err(|error| MeshError::Source {
+                    key: snapshot.key(),
+                    error,
+                })?;
+            Ok(true)
+        })
+    }
+
+    fn visit_read_bricks<'input>(
+        &'input self,
+        mut visit: impl FnMut(&'input ChunkSnapshot, BrickPosition) -> Result<bool, MeshError>,
+    ) -> Result<bool, MeshError> {
+        for position in BrickPosition::all() {
+            if !visit(&self.root, position)? {
+                return Ok(false);
+            }
+        }
+        let side = space::CHUNK_EDGE_U8 / voxel::BRICK_EDGE;
+        for face in CubeFace::ALL {
+            let Some(snapshot) = &self.neighbors[face.slot()] else {
+                // gather 已核实合法面邻居，缺位仅对应开放世界边界。
+                continue;
+            };
+            let axis = face.axis();
+            let b_axis = (axis + 1) % 3;
+            let c_axis = (axis + 2) % 3;
+            for c in 0..side {
+                for b in 0..side {
+                    let mut coords = [0; 3];
+                    coords[axis] = if face.positive() { 0 } else { side - 1 };
+                    coords[b_axis] = b;
+                    coords[c_axis] = c;
+                    let position = BrickPosition::from_coords(coords).map_err(|_| {
+                        MeshError::OutsideStencil {
+                            index: coords
+                                .map(|value| i32::from(value) * i32::from(voxel::BRICK_EDGE)),
+                        }
+                    })?;
+                    if !visit(snapshot, position)? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn decode_root<'input>(
         &'input self,
         output: &mut Vec<BlockId>,

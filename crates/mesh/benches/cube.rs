@@ -6,8 +6,8 @@ use std::{
 };
 
 use content::{
-    ContentChunk, DefinitionBody, DefinitionChange, Manifest, PackSource, SOURCE_FORMAT_VERSION,
-    SurfaceParameters, TexturePeriod, TextureSource, compile,
+    Coexistence, ContentChunk, DefinitionBody, DefinitionChange, Manifest, PackSource, QuarterTurn,
+    SOURCE_FORMAT_VERSION, ShapeBox, SurfaceParameters, TexturePeriod, TextureSource, compile,
 };
 use divan::{Bencher, black_box};
 use mesh::{
@@ -22,6 +22,8 @@ enum Fixture {
     Air,
     Solid,
     Occluded,
+    NeighborInterior,
+    Template,
     Wall,
     Checker,
 }
@@ -54,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn neighborhoods(fixture: Fixture) -> (CubeNeighborhood, BlockNeighborhood) {
+fn content() -> Arc<content::CompiledContent> {
     let define = |id: &str, definition| DefinitionChange::Define {
         id: id.into(),
         definition,
@@ -95,9 +97,38 @@ fn neighborhoods(fixture: Fixture) -> (CubeNeighborhood, BlockNeighborhood) {
                     },
                 },
             ),
+            define(
+                "bench:shape",
+                DefinitionBody::Shape {
+                    boxes: vec![ShapeBox {
+                        min: [0.375, 0.0, 0.0],
+                        max: [0.625, 1.0, 1.0],
+                    }],
+                },
+            ),
+            define(
+                "bench:template",
+                DefinitionBody::Template {
+                    shape: "bench:shape".into(),
+                    faces: std::array::from_fn(|_| "bench:surface".into()),
+                    period: TexturePeriod {
+                        cells: NonZeroU32::MIN,
+                        repeats: NonZeroU16::MIN,
+                    },
+                    rotations: vec![QuarterTurn::R0],
+                    coexistence: Coexistence {
+                        natural: true,
+                        liquid: true,
+                    },
+                },
+            ),
         ],
     };
-    let content = Arc::new(compile(&[source]).unwrap());
+    Arc::new(compile(&[source]).unwrap())
+}
+
+fn neighborhoods(fixture: Fixture) -> (CubeNeighborhood, BlockNeighborhood) {
+    let content = content();
     let cube = content.block_id("bench:cube").unwrap();
     let root = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
     let run = WorldRun {
@@ -107,13 +138,20 @@ fn neighborhoods(fixture: Fixture) -> (CubeNeighborhood, BlockNeighborhood) {
     let data = ChunkData::from_fn(|index| {
         let [x, y, z] = index.coords();
         let inside = match fixture {
-            Fixture::Air => false,
+            Fixture::Air | Fixture::NeighborInterior => false,
+            Fixture::Template => [x, y, z] == [16; 3],
             Fixture::Solid | Fixture::Occluded => true,
             Fixture::Wall => (12..16).contains(&x) && (4..28).contains(&z) && y < 24,
             Fixture::Checker => (u16::from(x) + u16::from(y) + u16::from(z)).is_multiple_of(2),
         };
         VoxelSample {
-            block: if inside { cube } else { BlockId(0) },
+            block: if !inside {
+                BlockId(0)
+            } else if matches!(fixture, Fixture::Template) {
+                content.block_id("bench:template").unwrap()
+            } else {
+                cube
+            },
             ..VoxelSample::AIR
         }
     });
@@ -129,6 +167,16 @@ fn neighborhoods(fixture: Fixture) -> (CubeNeighborhood, BlockNeighborhood) {
                 } else if matches!(fixture, Fixture::Occluded) {
                     ChunkData::uniform(VoxelSample {
                         block: cube,
+                        ..VoxelSample::AIR
+                    })
+                } else if matches!(fixture, Fixture::NeighborInterior) && key.coords() == [1, 0, 0]
+                {
+                    ChunkData::from_fn(|index| VoxelSample {
+                        block: if index.coords() == [1; 3] {
+                            cube
+                        } else {
+                            BlockId(0)
+                        },
                         ..VoxelSample::AIR
                     })
                 } else {
@@ -183,6 +231,16 @@ fn blocks_occluded(bencher: Bencher) {
 #[divan::bench(sample_count = 100)]
 fn blocks_wall(bencher: Bencher) {
     measure_blocks(bencher, Fixture::Wall);
+}
+
+#[divan::bench(sample_count = 100)]
+fn blocks_template(bencher: Bencher) {
+    measure_blocks(bencher, Fixture::Template);
+}
+
+#[divan::bench(sample_count = 100)]
+fn blocks_neighbor_interior(bencher: Bencher) {
+    measure_blocks(bencher, Fixture::NeighborInterior);
 }
 
 #[divan::bench(sample_count = 100)]

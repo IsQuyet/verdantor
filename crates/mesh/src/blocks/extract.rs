@@ -22,7 +22,8 @@ use super::{
 ///
 /// 覆盖差按 u 边界升序扫描，各条带的 v 区间排序归并后输出补集。
 /// 先只计数，再在完整载荷不超预算时分配输出，不保留随碎片数增长的临时列表。
-/// 计数为零时直接交付空结果，跳过第二遍填充；空结果仍保留完整来源与固定载荷计费。
+/// 原 Cube 读域的全部 Brick 可证明为空时跳过逐格扫描；证明失败时完整计数。
+/// 计数为零时跳过第二遍填充；两种空路径均保留相同的实际来源与固定载荷计费。
 /// `max_scratch_bytes` 独立限制 `BlockScratch::memory_usage()` 的完整容量，
 /// 包含固定 Cube 缓冲与所有二维覆盖缓冲，不包含冻结输入或最终输出。
 /// 每次扩容前共同核算全部实际容量，不因最终输出很小而无界复制遮挡矩形。
@@ -55,24 +56,25 @@ pub fn block_mesh(
     let work_budget = scratch.prepare(max_scratch_bytes)?;
     let cubes = input.cubes()?;
     let mut count = 0_usize;
-    #[cfg(feature = "profiling")]
-    let count_span = tracing::info_span!(target: "verdantor::profiling", "mesh.blocks.count", key = ?input.key()).entered();
-    visit_blocks(
-        input,
-        &cubes,
-        scratch,
-        work_budget,
-        &mut sources,
-        &mut |_| {
-            count = count.checked_add(1).ok_or(MeshError::OutputBytes {
-                required: usize::MAX,
-                limit: max_output_bytes,
-            })?;
-            Ok(())
-        },
-    )?;
-    #[cfg(feature = "profiling")]
-    drop(count_span);
+    let air_proven = cubes.record_air_domain(&mut sources)?;
+    if !air_proven {
+        #[cfg(feature = "profiling")]
+        let _count_span = tracing::info_span!(target: "verdantor::profiling", "mesh.blocks.count", key = ?input.key()).entered();
+        visit_blocks(
+            input,
+            &cubes,
+            scratch,
+            work_budget,
+            &mut sources,
+            &mut |_| {
+                count = count.checked_add(1).ok_or(MeshError::OutputBytes {
+                    required: usize::MAX,
+                    limit: max_output_bytes,
+                })?;
+                Ok(())
+            },
+        )?;
+    }
     let required = BlockMesh::required_bytes(&sources, count).ok_or(MeshError::OutputBytes {
         required: usize::MAX,
         limit: max_output_bytes,
@@ -85,7 +87,7 @@ pub fn block_mesh(
     }
     if count == 0 {
         #[cfg(feature = "profiling")]
-        tracing::info!(target: "verdantor::profiling", key = ?input.key(), quads = 0_usize, empty = true, fill_skipped = true, "mesh.blocks.complete");
+        tracing::info!(target: "verdantor::profiling", key = ?input.key(), quads = 0_usize, empty = true, fill_skipped = true, air_proven, "mesh.blocks.complete");
         return Ok(BlockMesh::new(input.key(), Vec::new(), sources));
     }
     #[cfg(feature = "profiling")]
@@ -103,7 +105,7 @@ pub fn block_mesh(
         },
     )?;
     #[cfg(feature = "profiling")]
-    tracing::info!(target: "verdantor::profiling", key = ?input.key(), quads = quads.len(), empty = quads.is_empty(), fill_skipped = false, "mesh.blocks.complete");
+    tracing::info!(target: "verdantor::profiling", key = ?input.key(), quads = quads.len(), empty = quads.is_empty(), fill_skipped = false, air_proven, "mesh.blocks.complete");
     Ok(BlockMesh::new(input.key(), quads, sources))
 }
 

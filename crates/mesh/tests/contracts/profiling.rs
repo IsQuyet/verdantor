@@ -62,7 +62,7 @@ impl<S: Subscriber> Layer<S> for Capture {
     }
 }
 
-// 空输入完成计数后跳过填充，完成记录、自然准备与预算拒绝保持。
+// 实际 Brick 全空气证明跳过计数及填充，完成记录、自然准备与预算拒绝保持。
 #[test]
 fn scoped_profile_preserves_empty_geometry_and_budget_rejection() {
     // 锁定的 tracing-core 0.1.36 单 dispatcher 快路径使用注册线程的当前订阅器。
@@ -110,7 +110,6 @@ fn scoped_profile_preserves_empty_geometry_and_budget_rejection() {
     });
     let text = capture.0.lock().unwrap().clone();
     for stage in [
-        "mesh.blocks.count",
         "mesh.blocks.complete",
         "mesh.surface_nets.prepare",
         "mesh.surface_nets.complete",
@@ -126,12 +125,82 @@ fn scoped_profile_preserves_empty_geometry_and_budget_rejection() {
     }
     assert!(text.contains("empty=true"), "缺少空结果: {text}");
     assert!(text.contains("fill_skipped=true"), "缺少跳填充分支: {text}");
+    assert!(text.contains("air_proven=true"), "缺少实际空气证明: {text}");
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.starts_with("mesh.blocks.count")),
+        "空气证明后执行了计数: {text}"
+    );
     assert!(
         !text
             .lines()
             .any(|line| line.starts_with("mesh.blocks.fill")),
         "空结果执行了填充: {text}"
     );
+}
+
+// 实体证明回退完整计数；全遮挡保留零计数分支，外露实体仍执行填充。
+#[test]
+fn scoped_profile_distinguishes_air_proof_fallback_count_and_fill() {
+    let _interest = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let pack = content::PackSource::parse(
+        &format!(r#"{{"format_version":{},"id":"test","dependencies":[]}}"#, content::SOURCE_FORMAT_VERSION),
+        r#"[
+            {"operation":"define","id":"test:paint","definition":{"kind":"texture","source":{"kind":"solid","size":[1,1],"color":[128,64,32,255]}}},
+            {"operation":"define","id":"test:surface","definition":{"kind":"surface","albedo":"test:paint"}},
+            {"operation":"define","id":"test:cube","definition":{"kind":"cube","faces":["test:surface","test:surface","test:surface","test:surface","test:surface","test:surface"],"period":{"cells":1,"repeats":1}}}
+        ]"#,
+    ).unwrap();
+    let content = Arc::new(content::compile(&[pack]).unwrap());
+    let cube = content.block_id("test:cube").unwrap();
+    for occluded in [false, true] {
+        let blocks = BlockNeighborhood::gather_faces(root(), |key| {
+            Lookup::Known(ChunkSnapshot::baseline(
+                run(),
+                key,
+                GenerationId::from_hash(blake3::hash(b"profiling-fallback")),
+                ContentChunk::new(
+                    Arc::clone(&content),
+                    ChunkData::uniform(VoxelSample {
+                        block: if occluded || key == root() {
+                            cube
+                        } else {
+                            voxel::BlockId(0)
+                        },
+                        ..VoxelSample::AIR
+                    }),
+                )
+                .unwrap(),
+            ))
+        })
+        .unwrap();
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            let mesh = block_mesh(
+                &blocks,
+                &mut BlockScratch::default(),
+                usize::MAX,
+                usize::MAX,
+            )
+            .unwrap();
+            assert_eq!(mesh.quads().is_empty(), occluded);
+        });
+        let text = capture.0.lock().unwrap().clone();
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("mesh.blocks.count")),
+            "{text}"
+        );
+        assert_eq!(
+            text.lines()
+                .any(|line| line.starts_with("mesh.blocks.fill")),
+            !occluded,
+            "{text}"
+        );
+        assert!(text.contains("air_proven=false"), "{text}");
+    }
 }
 
 fn emit_scoped_probe() {
