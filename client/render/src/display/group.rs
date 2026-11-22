@@ -37,7 +37,45 @@ pub(super) struct Entry {
     pub(super) displayed: Option<DisplayRecord>,
 }
 
+/// 单个目标对常用统计与安装容量的贡献；旧显示和替换任务共用一个输出槽位。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct EntryContribution {
+    pub(super) meshes: usize,
+    pub(super) mesh_bytes: usize,
+    pub(super) output_slots: usize,
+    pub(super) waiting: usize,
+    pub(super) blocked: usize,
+}
+
+impl EntryContribution {
+    pub(super) fn replace(&mut self, old: Self, new: Self) {
+        self.meshes = self.meshes - old.meshes + new.meshes;
+        self.mesh_bytes = self.mesh_bytes - old.mesh_bytes + new.mesh_bytes;
+        self.output_slots = self.output_slots - old.output_slots + new.output_slots;
+        self.waiting = self.waiting - old.waiting + new.waiting;
+        self.blocked = self.blocked - old.blocked + new.blocked;
+    }
+}
+
 impl Entry {
+    pub(super) fn contribution(&self) -> EntryContribution {
+        EntryContribution {
+            meshes: usize::from(self.displayed.is_some()),
+            mesh_bytes: self
+                .displayed
+                .as_ref()
+                .map_or(0, |record| record.memory_usage().total_bytes()),
+            output_slots: usize::from(
+                self.displayed.is_some() || matches!(self.work, WorkState::Loading { .. }),
+            ),
+            waiting: usize::from(matches!(self.work, WorkState::Waiting { .. })),
+            blocked: usize::from(matches!(
+                self.work,
+                WorkState::BlockedInput { .. } | WorkState::BlockedMesh { .. }
+            )),
+        }
+    }
+
     // 显示与工作分别保留来源，旧显示仍可因独有来源的上下文变化而撤下。
     pub(super) fn dependencies(&self) -> HashSet<ChunkKey> {
         let mut keys = self.displayed.as_ref().map_or_else(HashSet::new, |record| {

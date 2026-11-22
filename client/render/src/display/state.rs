@@ -21,7 +21,7 @@ use crate::{
 };
 
 use super::{
-    group::{DisplayGroup, Entry, WorkState},
+    group::{DisplayGroup, Entry, EntryContribution, WorkState},
     record::{DisplayRecord, DisplayTicket},
 };
 
@@ -107,6 +107,8 @@ pub struct NaturalDisplay {
     groups: HashMap<DisplayGroupId, DisplayGroup>,
     entries: HashMap<ChunkKey, Entry>,
     in_flight: HashMap<DisplayTicket, InFlight>,
+    contribution: EntryContribution,
+    in_flight_bytes: usize,
     executor: ComputeExecutor<TaskKey, MeshTask>,
     fault: Option<DisplayError>,
     #[cfg(test)]
@@ -125,6 +127,8 @@ impl NaturalDisplay {
             groups: HashMap::new(),
             entries: HashMap::new(),
             in_flight: HashMap::new(),
+            contribution: EntryContribution::default(),
+            in_flight_bytes: 0,
             executor: ComputeExecutor::new(pool, limits.max_in_flight),
             fault: None,
             #[cfg(test)]
@@ -221,11 +225,13 @@ impl NaturalDisplay {
         input.keys = unique;
         for &key in keys {
             if let std::collections::hash_map::Entry::Vacant(entry) = self.entries.entry(key) {
-                entry.insert(Entry {
+                let inserted = entry.insert(Entry {
                     group,
                     work: WorkState::Idle,
                     displayed: None,
                 });
+                self.contribution
+                    .replace(EntryContribution::default(), inserted.contribution());
             } else {
                 self.refresh_entry(key);
             }
@@ -285,10 +291,12 @@ impl NaturalDisplay {
         if let Some(fault) = &self.fault {
             return Err(fault.clone());
         }
-        if let Some(input) = self.groups.remove(&group) {
-            for key in input.keys {
-                self.entries.remove(&key);
+        if let Some(input) = self.groups.get(&group) {
+            let keys: Vec<_> = input.keys.iter().copied().collect();
+            for key in keys {
+                self.remove_entry(key);
             }
+            self.groups.remove(&group);
             self.retry_capacity();
         }
         Ok(())
@@ -322,7 +330,10 @@ impl NaturalDisplay {
             return;
         };
         let old = entry.dependencies();
+        let old_contribution = entry.contribution();
         update(entry, &group.view);
+        self.contribution
+            .replace(old_contribution, entry.contribution());
         group.reindex(key, &old, &entry.dependencies());
     }
 
@@ -335,12 +346,29 @@ impl NaturalDisplay {
     }
 
     fn remove_entry(&mut self, key: ChunkKey) {
-        if let Some(entry) = self.entries.remove(&key)
-            && let Some(group) = self.groups.get_mut(&entry.group)
-        {
-            group.reindex(key, &entry.dependencies(), &HashSet::new());
-            group.keys.remove(&key);
+        if let Some(entry) = self.entries.remove(&key) {
+            self.contribution
+                .replace(entry.contribution(), EntryContribution::default());
+            if let Some(group) = self.groups.get_mut(&entry.group) {
+                group.reindex(key, &entry.dependencies(), &HashSet::new());
+                group.keys.remove(&key);
+            }
         }
+    }
+
+    // 物理输入独立于目标生命周期，只随接纳与回报消费增减。
+    fn insert_in_flight(&mut self, ticket: DisplayTicket, task: InFlight) {
+        let bytes = task.input_bytes;
+        if let Some(old) = self.in_flight.insert(ticket, task) {
+            self.in_flight_bytes -= old.input_bytes;
+        }
+        self.in_flight_bytes += bytes;
+    }
+
+    fn remove_in_flight(&mut self, ticket: DisplayTicket) -> Option<InFlight> {
+        let task = self.in_flight.remove(&ticket)?;
+        self.in_flight_bytes -= task.input_bytes;
+        Some(task)
     }
 
     pub(crate) const fn identity(&self) -> &Arc<()> {
@@ -455,7 +483,7 @@ impl NaturalDisplay {
                     #[cfg(feature = "profiling")]
                     tracing::info!(target: "verdantor::profiling", key = ?key.map(|tag| tag.key), ticket = key.map(|tag| tag.ticket.value()), mode = ?key.map(|tag| tag.mode), error = %message, "render.display.fault");
                     if let Some(tag) = key {
-                        self.in_flight.remove(&tag.ticket);
+                        self.remove_in_flight(tag.ticket);
                     }
                     return Err(DisplayError::Compute {
                         key: key.map(|tag| tag.key),
@@ -466,7 +494,7 @@ impl NaturalDisplay {
             };
             #[cfg(feature = "profiling")]
             let _span = tracing::info_span!(target: "verdantor::profiling", "render.display.report", key = ?tag.key, ticket = tag.ticket.value(), mode = ?tag.mode).entered();
-            let Some(physical) = self.in_flight.remove(&tag.ticket) else {
+            let Some(physical) = self.remove_in_flight(tag.ticket) else {
                 #[cfg(feature = "profiling")]
                 profile_result(tag, "stale_ticket");
                 progress.stale += 1;
@@ -781,7 +809,7 @@ impl NaturalDisplay {
             Ok(()) => {
                 #[cfg(feature = "profiling")]
                 profile_result(tag, "submitted");
-                self.in_flight.insert(
+                self.insert_in_flight(
                     ticket,
                     InFlight {
                         key,
@@ -843,25 +871,12 @@ impl NaturalDisplay {
         }
     }
 
-    fn output_usage(&self) -> (usize, usize) {
-        let count = self
-            .entries
-            .values()
-            .filter(|entry| {
-                entry.displayed.is_some() || matches!(entry.work, WorkState::Loading { .. })
-            })
-            .count();
-        (count, self.mesh_bytes())
+    const fn output_usage(&self) -> (usize, usize) {
+        (self.contribution.output_slots, self.contribution.mesh_bytes)
     }
-    fn input_bytes(&self) -> usize {
-        self.in_flight.values().map(|task| task.input_bytes).sum()
-    }
-    fn mesh_bytes(&self) -> usize {
-        self.entries
-            .values()
-            .filter_map(|entry| entry.displayed.as_ref())
-            .map(|record| record.memory_usage().total_bytes())
-            .sum()
+
+    const fn input_bytes(&self) -> usize {
+        self.in_flight_bytes
     }
 
     /// 汇总所有仍被本所有者持有的显示结果，包含暂未展示的旧模式缓存。
@@ -881,33 +896,18 @@ impl NaturalDisplay {
     }
 
     /// 有界目录和在途载荷统计，不把源数据缺失计为已安装空结果。
+    ///
+    /// 从目标状态变更及物理任务接纳、消费时维护的汇总读取，查询成本与目录大小无关。
     #[must_use]
     pub fn stats(&self) -> DisplayStats {
         DisplayStats {
             targets: self.entries.len(),
             in_flight: self.in_flight.len(),
-            meshes: self
-                .entries
-                .values()
-                .filter(|entry| entry.displayed.is_some())
-                .count(),
+            meshes: self.contribution.meshes,
             input_bytes: self.input_bytes(),
-            mesh_bytes: self.mesh_bytes(),
-            waiting: self
-                .entries
-                .values()
-                .filter(|entry| matches!(entry.work, WorkState::Waiting { .. }))
-                .count(),
-            blocked: self
-                .entries
-                .values()
-                .filter(|entry| {
-                    matches!(
-                        entry.work,
-                        WorkState::BlockedInput { .. } | WorkState::BlockedMesh { .. }
-                    )
-                })
-                .count(),
+            mesh_bytes: self.contribution.mesh_bytes,
+            waiting: self.contribution.waiting,
+            blocked: self.contribution.blocked,
         }
     }
 
@@ -1049,8 +1049,56 @@ mod tests {
         )
     }
 
+    fn recompute_stats(display: &NaturalDisplay) -> super::DisplayStats {
+        super::DisplayStats {
+            targets: display.entries.len(),
+            in_flight: display.in_flight.len(),
+            meshes: display
+                .entries
+                .values()
+                .filter(|entry| entry.displayed.is_some())
+                .count(),
+            input_bytes: display
+                .in_flight
+                .values()
+                .map(|task| task.input_bytes)
+                .sum(),
+            mesh_bytes: display
+                .entries
+                .values()
+                .filter_map(|entry| entry.displayed.as_ref())
+                .map(|record| record.memory_usage().total_bytes())
+                .sum(),
+            waiting: display
+                .entries
+                .values()
+                .filter(|entry| matches!(entry.work, WorkState::Waiting { .. }))
+                .count(),
+            blocked: display
+                .entries
+                .values()
+                .filter(|entry| {
+                    matches!(
+                        entry.work,
+                        WorkState::BlockedInput { .. } | WorkState::BlockedMesh { .. }
+                    )
+                })
+                .count(),
+        }
+    }
+
     fn assert_index(display: &NaturalDisplay) {
         use std::collections::{HashMap, HashSet};
+        let expected = recompute_stats(display);
+        assert_eq!(display.stats(), expected);
+        let slots = display
+            .entries
+            .values()
+            .filter(|entry| {
+                entry.displayed.is_some() || matches!(entry.work, WorkState::Loading { .. })
+            })
+            .count();
+        assert_eq!(display.output_usage(), (slots, expected.mesh_bytes));
         for (&id, group) in &display.groups {
             assert!(!group.keys.is_empty());
             let mut expected: HashMap<ChunkKey, HashSet<ChunkKey>> = HashMap::new();
@@ -1065,6 +1113,283 @@ mod tests {
         }
         assert!(display.groups.len() <= display.entries.len());
         assert!(display.entries.len() <= display.limits.max_targets.get());
+    }
+
+    fn accounting_work_states(
+        root: ChunkKey,
+        other: ChunkKey,
+        old: &crate::DisplayRecord,
+    ) -> [WorkState; 8] {
+        use super::DisplayTicket;
+        use crate::DisplayIssue;
+        use std::{collections::HashSet, num::NonZeroU64};
+        [
+            WorkState::Idle,
+            WorkState::Fresh,
+            WorkState::Loading {
+                ticket: DisplayTicket(NonZeroU64::MIN),
+                keys: HashSet::from([root]),
+            },
+            WorkState::Waiting {
+                key: other,
+                keys: HashSet::from([root, other]),
+            },
+            WorkState::BlockedInput {
+                keys: HashSet::from([root]),
+                issue: DisplayIssue::InputBytes {
+                    required: None,
+                    limit: 1,
+                },
+            },
+            WorkState::BlockedMesh {
+                sources: old.shared_sources(),
+                required: None,
+                issue: DisplayIssue::MeshCount,
+            },
+            WorkState::BlockedMesh {
+                sources: old.shared_sources(),
+                required: Some(20),
+                issue: DisplayIssue::MeshBytes {
+                    required: 20,
+                    available: 10,
+                },
+            },
+            WorkState::BlockedMesh {
+                sources: old.shared_sources(),
+                required: Some(20),
+                issue: DisplayIssue::BuildBytes {
+                    required: 20,
+                    limit: 10,
+                },
+            },
+        ]
+    }
+
+    // 每种工作状态与有无旧显示的组合，统计和槽位始终等于权威目录的完整重算。
+    #[test]
+    fn incremental_contributions_match_every_work_state_and_display_combination() {
+        use crate::DisplayGroupId;
+        let root = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        let other = root.checked_offset([1, 0, 0]).unwrap();
+        let first = DisplayGroupId(0);
+        let second = DisplayGroupId(1);
+        let view = confirmed(&[root, other], 1);
+        let old = record(NaturalView::RawCubes, false);
+        let mut display = owner();
+        display
+            .set_targets(first, root, &[root], Arc::clone(&view))
+            .unwrap();
+        assert_index(&display);
+        display
+            .set_targets(second, other, &[other], Arc::clone(&view))
+            .unwrap();
+        assert_index(&display);
+        display.update_entry(other, |entry, _| {
+            entry.displayed = Some(old.clone());
+            entry.work = WorkState::Fresh;
+        });
+        assert_index(&display);
+        for installed in [None, Some(old.clone())] {
+            for work in accounting_work_states(root, other, &old) {
+                display.update_entry(root, |entry, _| {
+                    entry.work = work;
+                    entry.displayed = installed.clone();
+                });
+                assert_index(&display);
+            }
+        }
+        let before = display.stats();
+        assert!(
+            display
+                .set_targets(first, root, &[root, root], Arc::clone(&view))
+                .is_err()
+        );
+        assert_eq!(display.stats(), before);
+        assert_index(&display);
+        assert!(
+            display
+                .set_targets(first, root, &[other], Arc::clone(&view))
+                .is_err()
+        );
+        assert_eq!(display.stats(), before);
+        assert_index(&display);
+        display
+            .set_targets(first, other, &[root], Arc::clone(&view))
+            .unwrap();
+        assert_index(&display);
+        display.remove_group(first).unwrap();
+        assert_index(&display);
+        display.set_targets(second, root, &[], view).unwrap();
+        assert_index(&display);
+        assert_eq!(display.output_usage(), (0, 0));
+    }
+
+    // 物理输入只由票号接纳和消费计费，未知或重复消费保持总量，故障冻结仍保留剩余费用。
+    #[test]
+    fn physical_input_contributions_are_released_once_per_ticket() {
+        use super::DisplayTicket;
+        use crate::DisplayError;
+        use std::num::NonZeroU64;
+        let mut display = owner();
+        let root = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        let first = DisplayTicket(NonZeroU64::MIN);
+        let second = DisplayTicket(NonZeroU64::new(2).unwrap());
+        let unknown = DisplayTicket(NonZeroU64::new(3).unwrap());
+        for (ticket, bytes) in [(first, 20), (second, 30)] {
+            display.insert_in_flight(
+                ticket,
+                super::InFlight {
+                    key: root,
+                    mode: display.mode(),
+                    input_bytes: bytes,
+                },
+            );
+            assert_index(&display);
+        }
+        assert_eq!(display.stats().input_bytes, 50);
+        assert!(display.remove_in_flight(unknown).is_none());
+        assert_index(&display);
+        assert_eq!(display.remove_in_flight(first).unwrap().input_bytes, 20);
+        assert_index(&display);
+        assert!(display.remove_in_flight(first).is_none());
+        assert_index(&display);
+        display.fault = Some(DisplayError::TicketExhausted);
+        assert!(
+            display
+                .advance(crate::DisplayBudget {
+                    results: 1,
+                    requests: 1
+                })
+                .is_err()
+        );
+        assert_eq!(display.stats().input_bytes, 30);
+        assert_index(&display);
+        assert_eq!(display.remove_in_flight(second).unwrap().input_bytes, 30);
+        assert_index(&display);
+    }
+
+    // 目标移除、重订阅和换模式只撤逻辑槽位，真实旧任务的费用在迟到回报消费时释放。
+    #[test]
+    fn target_and_mode_changes_keep_physical_input_until_late_report() {
+        use crate::{DisplayBudget, DisplayGroupId};
+        let root = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        let other = root.checked_offset([10, 0, 0]).unwrap();
+        let keys: Vec<_> = (-1..=1)
+            .flat_map(|z| {
+                (-1..=1).flat_map(move |y| {
+                    (-1..=1).map(move |x| root.checked_offset([x, y, z]).unwrap())
+                })
+            })
+            .collect();
+        let view = confirmed(&keys, 1);
+        let mut display = owner();
+        let group = DisplayGroupId(0);
+        display
+            .set_targets(group, root, &[root], Arc::clone(&view))
+            .unwrap();
+        assert_index(&display);
+        display.update_entry(root, |entry, _| {
+            entry.displayed = Some(record(NaturalView::RawCubes, false));
+        });
+        assert_index(&display);
+        display
+            .advance(DisplayBudget {
+                results: 0,
+                requests: 1,
+            })
+            .unwrap();
+        assert_index(&display);
+        assert_eq!(display.output_usage().0, 1);
+        let bytes = display.stats().input_bytes;
+        assert!(bytes > 0);
+        display
+            .set_targets(group, other, &[other], Arc::clone(&view))
+            .unwrap();
+        assert_index(&display);
+        assert_eq!(display.output_usage(), (0, 0));
+        assert_eq!(display.stats().input_bytes, bytes);
+        display.set_mode(NaturalView::RawCubes).unwrap();
+        assert_index(&display);
+        display.remove_group(group).unwrap();
+        assert_index(&display);
+        display.set_targets(group, root, &[root], view).unwrap();
+        assert_index(&display);
+        assert_eq!(display.stats().input_bytes, bytes);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut stale = 0;
+        while display.stats().in_flight != 0 {
+            stale += display
+                .advance(DisplayBudget {
+                    results: 1,
+                    requests: 0,
+                })
+                .unwrap()
+                .stale;
+            assert_index(&display);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(stale, 1);
+        assert_eq!(display.stats().input_bytes, 0);
+        assert_eq!(display.output_usage(), (0, 0));
+    }
+
+    // 在固定目录上重复比较统计读取与完整重算，构造和验证均放在计时区间外。
+    #[test]
+    #[ignore = "使用优化构建单独采集局部统计成本"]
+    fn incremental_accounting_local_measurement() {
+        use super::DisplayTicket;
+        use crate::DisplayGroupId;
+        use std::{
+            hint::black_box,
+            num::{NonZeroU64, NonZeroUsize},
+            time::Instant,
+        };
+        let root = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        let record = record(NaturalView::RawCubes, false);
+        for targets in [8, 4913] {
+            let keys: Vec<_> = (0..targets)
+                .map(|x| root.checked_offset([i64::from(x), 0, 0]).unwrap())
+                .collect();
+            let mut display = owner();
+            display.limits.max_targets = NonZeroUsize::new(keys.len()).unwrap();
+            display
+                .set_targets(DisplayGroupId(0), root, &keys, confirmed(&[root], 1))
+                .unwrap();
+            for &key in &keys {
+                display.update_entry(key, |entry, _| {
+                    entry.displayed = Some(record.clone());
+                    entry.work = WorkState::Fresh;
+                });
+            }
+            display.insert_in_flight(
+                DisplayTicket(NonZeroU64::MIN),
+                super::InFlight {
+                    key: root,
+                    mode: display.mode(),
+                    input_bytes: 1234,
+                },
+            );
+            assert_index(&display);
+            for sample in 0..7 {
+                let start = Instant::now();
+                for _ in 0..1_000_000 {
+                    black_box(black_box(&display).stats());
+                    black_box(black_box(&display).output_usage());
+                    black_box(black_box(&display).input_bytes());
+                }
+                let incremental = start.elapsed().as_secs_f64() * 1000.0;
+                let start = Instant::now();
+                for _ in 0..1000 {
+                    black_box(recompute_stats(black_box(&display)));
+                }
+                let full = start.elapsed().as_secs_f64() * 1_000_000.0;
+                eprintln!(
+                    "accounting targets={targets} physical_tasks=1 sample={sample} incremental_ns={incremental:.2} full_stats_ns={full:.2} fixed_summary_bytes={}",
+                    size_of::<super::EntryContribution>() + size_of::<usize>()
+                );
+            }
+        }
     }
 
     // 多组依次占满剩余额度后缩至一项，来源外表容量随当前贡献收敛，空图通过真实 Waiting 建索引。
