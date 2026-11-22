@@ -364,10 +364,20 @@ impl<G: Generator + 'static> Residency<G> {
     /// 建立新的驻留实例，旧实例任务即使编号相同也不能安装到这里。
     #[must_use]
     pub fn new(run: WorldRun, generator: Arc<G>, limits: ResidencyLimits) -> Self {
+        let owner = Arc::new(RunScope::new(run));
+        #[cfg(feature = "profiling")]
+        if owner.diagnostic_id.is_none() {
+            tracing::info!(
+                target: "verdantor::profiling",
+                world_run = ?run,
+                outcome = "diagnostic_identity_unavailable",
+                "world.generation.owner_identity.result",
+            );
+        }
         Self {
             generator,
             limits,
-            owner: Arc::new(RunScope { run }),
+            owner,
             published: CommitPoint::baseline(run),
             next_serial: 0,
             interests: HashMap::new(),
@@ -418,36 +428,70 @@ impl<G: Generator + 'static> Residency<G> {
         &mut self,
         updates: Vec<ChunkUpdate>,
     ) -> Result<Option<CommitPoint>, ResidencyError> {
-        let mut keys = HashSet::with_capacity(updates.len());
-        let mut changes = Vec::with_capacity(updates.len());
-        for update in updates {
-            let key = update.key;
-            if !keys.insert(key) {
-                return Err(ResidencyError::DuplicateUpdate { key });
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(
+            target: "verdantor::profiling",
+            "world.publish",
+            world_run = ?self.run_id(),
+            update_count = updates.len(),
+        )
+        .entered();
+        let result: Result<Option<CommitPoint>, ResidencyError> = (|| {
+            let mut keys = HashSet::with_capacity(updates.len());
+            let mut changes = Vec::with_capacity(updates.len());
+            for update in updates {
+                let key = update.key;
+                if !keys.insert(key) {
+                    return Err(ResidencyError::DuplicateUpdate { key });
+                }
+                let Some(Slot::Resident(previous)) = self.slots.entries.get(&key) else {
+                    return Err(ResidencyError::NotResident { key });
+                };
+                if update.base.run() != self.run_id() {
+                    return Err(StateError::RunMismatch.into());
+                }
+                if let Some(change) = publication::prepare(&previous.snapshot, update)? {
+                    changes.push(change);
+                }
             }
-            let Some(Slot::Resident(previous)) = self.slots.entries.get(&key) else {
-                return Err(ResidencyError::NotResident { key });
-            };
-            if update.base.run() != self.run_id() {
-                return Err(StateError::RunMismatch.into());
+            if changes.is_empty() {
+                return Ok(None);
             }
-            if let Some(change) = publication::prepare(&previous.snapshot, update)? {
-                changes.push(change);
-            }
+            let at = self.published.next()?;
+            let snapshots = changes
+                .into_iter()
+                .map(|change| change.finish(at))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.check_residency_budget(self.interests.values(), &snapshots)?;
+            let published_keys = self.slots.replace_batch(snapshots, self.limits)?;
+            self.published = at;
+            self.register_interest_changes(published_keys);
+            Ok(Some(at))
+        })();
+        #[cfg(feature = "profiling")]
+        match &result {
+            Ok(Some(at)) => tracing::info!(
+                target: "verdantor::profiling",
+                world_run = ?self.run_id(),
+                outcome = "published",
+                commit_point = ?at,
+                "world.publish.result",
+            ),
+            Ok(None) => tracing::info!(
+                target: "verdantor::profiling",
+                world_run = ?self.run_id(),
+                outcome = "no_logical_change",
+                "world.publish.result",
+            ),
+            Err(error) => tracing::info!(
+                target: "verdantor::profiling",
+                world_run = ?self.run_id(),
+                outcome = "failed",
+                error = ?error,
+                "world.publish.result",
+            ),
         }
-        if changes.is_empty() {
-            return Ok(None);
-        }
-        let at = self.published.next()?;
-        let snapshots = changes
-            .into_iter()
-            .map(|change| change.finish(at))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.check_residency_budget(self.interests.values(), &snapshots)?;
-        let published_keys = self.slots.replace_batch(snapshots, self.limits)?;
-        self.published = at;
-        self.register_interest_changes(published_keys);
-        Ok(Some(at))
+        result
     }
 
     /// 原子替换一个兴趣的加载、滞回与排序事实，较小的 `priority` 优先。
@@ -689,9 +733,21 @@ impl<G: Generator + 'static> Residency<G> {
         let mut jobs = Vec::with_capacity(keys.len());
         for (_, key) in keys {
             self.next_serial += 1;
+            #[cfg(feature = "profiling")]
+            let _span = tracing::info_span!(
+                target: "verdantor::profiling",
+                "world.generation.dispatch",
+                world_run = ?self.owner.run,
+                generation_owner_id = ?self.owner.diagnostic_id,
+                generation_serial = self.next_serial,
+                chunk = ?key,
+            )
+            .entered();
             self.slots
                 .set_pending(key, WorkState::Loading(self.next_serial));
             self.in_flight.insert(self.next_serial, key);
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", world_run = ?self.owner.run, generation_owner_id = ?self.owner.diagnostic_id, generation_serial = self.next_serial, chunk = ?key, outcome = "dispatched", "world.generation.dispatch.result");
             jobs.push(GenerationJob {
                 generator: Arc::clone(&self.generator),
                 owner: Arc::clone(&self.owner),
@@ -720,40 +776,89 @@ impl<G: Generator + 'static> Residency<G> {
             input,
             result,
         } = completion;
+        #[cfg(feature = "profiling")]
+        let source_owner_id = owner.diagnostic_id;
+        #[cfg(feature = "profiling")]
+        let target_owner_id = self.owner.diagnostic_id;
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(
+            target: "verdantor::profiling",
+            "world.generation.install",
+            world_run = ?owner.run,
+            source_owner_id = ?source_owner_id,
+            target_owner_id = ?target_owner_id,
+            generation_serial = serial,
+            chunk = ?key,
+        )
+        .entered();
         if !Arc::ptr_eq(&self.owner, &owner) || self.in_flight.get(&serial) != Some(&key) {
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", world_run = ?owner.run, source_owner_id = ?source_owner_id, target_owner_id = ?target_owner_id, generation_serial = serial, chunk = ?key, outcome = "stale_owner_or_serial", "world.generation.install.result");
             return Ok(InstallOutcome::Stale);
         }
         self.in_flight.remove(&serial);
         if self.slots.pending(&key) != Some(WorkState::Loading(serial)) {
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", world_run = ?owner.run, source_owner_id = ?source_owner_id, target_owner_id = ?target_owner_id, generation_serial = serial, chunk = ?key, outcome = "stale_pending_state", "world.generation.install.result");
             return Ok(InstallOutcome::Stale);
         }
         let result = match result {
             JobOutput::Cancelled => {
                 self.slots.set_pending(key, WorkState::Queued);
+                #[cfg(feature = "profiling")]
+                tracing::info!(target: "verdantor::profiling", world_run = ?owner.run, source_owner_id = ?source_owner_id, target_owner_id = ?target_owner_id, generation_serial = serial, chunk = ?key, outcome = "cancelled", "world.generation.install.result");
                 return Ok(InstallOutcome::Cancelled);
             }
             JobOutput::Generated(result) => result,
         };
         if input != self.generator.input_id(key.space()) {
             self.slots.set_pending(key, WorkState::Failed);
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", world_run = ?owner.run, source_owner_id = ?source_owner_id, target_owner_id = ?target_owner_id, generation_serial = serial, chunk = ?key, outcome = "invalid_generation_input", "world.generation.install.result");
             return Err(ResidencyError::SourceMismatch { key });
         }
         let data = match result {
             Ok(data) => data,
             Err((index, error)) => {
                 self.slots.set_pending(key, WorkState::Failed);
+                #[cfg(feature = "profiling")]
+                tracing::info!(target: "verdantor::profiling", world_run = ?owner.run, source_owner_id = ?source_owner_id, target_owner_id = ?target_owner_id, generation_serial = serial, chunk = ?key, outcome = "generation_failed", "world.generation.install.result");
                 return Err(ResidencyError::Generation { key, index, error });
             }
         };
         if data.content().id() != self.generator.content().id() {
             self.slots.set_pending(key, WorkState::Failed);
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", world_run = ?owner.run, source_owner_id = ?source_owner_id, target_owner_id = ?target_owner_id, generation_serial = serial, chunk = ?key, outcome = "content_mismatch", "world.generation.install.result");
             return Err(ResidencyError::SourceMismatch { key });
         }
-        self.slots.install(
+        if let Err(error) = self.slots.install(
             ChunkSnapshot::baseline(self.owner.run, key, input, data),
             self.limits,
-        )?;
+        ) {
+            #[cfg(feature = "profiling")]
+            tracing::info!(
+                target: "verdantor::profiling",
+                world_run = ?owner.run,
+                source_owner_id = ?source_owner_id,
+                target_owner_id = ?target_owner_id,
+                generation_serial = serial,
+                chunk = ?key,
+                outcome = if matches!(
+                    &error,
+                    ResidencyError::ResidentLimit { .. } | ResidencyError::PayloadLimit { .. }
+                ) {
+                    "capacity_blocked"
+                } else {
+                    "install_failed"
+                },
+                "world.generation.install.result",
+            );
+            return Err(error);
+        }
         self.register_interest_changes([key]);
+        #[cfg(feature = "profiling")]
+        tracing::info!(target: "verdantor::profiling", world_run = ?owner.run, source_owner_id = ?source_owner_id, target_owner_id = ?target_owner_id, generation_serial = serial, chunk = ?key, outcome = "installed", "world.generation.install.result");
         Ok(InstallOutcome::Installed)
     }
 
@@ -882,6 +987,59 @@ mod tests {
     use worldgen::{DensityBounds, Scratch, TerrainBindings, TerrainGenerator, TerrainParameters};
 
     use super::*;
+
+    #[cfg(feature = "profiling")]
+    #[derive(Clone)]
+    struct ProfilingCapture(Arc<std::sync::Mutex<Vec<String>>>);
+
+    #[cfg(feature = "profiling")]
+    impl<S> tracing_subscriber::Layer<S> for ProfilingCapture
+    where
+        S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
+    {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            _id: &tracing::span::Id,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut fields = ProfilingFields::default();
+            attrs.record(&mut fields);
+            self.0.lock().unwrap().push(format!(
+                "span:{}:{}:{}",
+                attrs.metadata().target(),
+                attrs.metadata().name(),
+                fields.0,
+            ));
+        }
+
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut fields = ProfilingFields::default();
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(format!(
+                "event:{}:{}:{}",
+                event.metadata().target(),
+                event.metadata().name(),
+                fields.0,
+            ));
+        }
+    }
+
+    #[cfg(feature = "profiling")]
+    #[derive(Default)]
+    struct ProfilingFields(String);
+
+    #[cfg(feature = "profiling")]
+    impl tracing::field::Visit for ProfilingFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write as _;
+            let _ = write!(self.0, "{}={value:?};", field.name());
+        }
+    }
 
     fn directory() -> Residency<TerrainGenerator> {
         let source = PackSource::parse(
@@ -2307,5 +2465,210 @@ mod tests {
         assert_resident_accounting(&directory);
         prop_assert_eq!(directory.slots.resident, ResidentUsage::default());
         Ok(())
+    }
+
+    // scoped subscriber 在实际执行线程记录生成身份和安装结果。
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn scoped_subscriber_observes_generation_dispatch_execution_and_install() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let _no_subscriber = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber =
+            tracing_subscriber::registry().with(ProfilingCapture(Arc::clone(&records)));
+        tracing::subscriber::with_default(subscriber, || {
+            let mut directory = directory();
+            request_two(&mut directory);
+            let job = directory.load_requests(1).unwrap().remove(0);
+            let completion = job.run(&mut Scratch::default());
+            assert_eq!(
+                directory.complete(completion),
+                Ok(InstallOutcome::Installed)
+            );
+        });
+        let records = records.lock().unwrap().join("\n");
+        assert!(records.contains("verdantor::profiling:world.generation.dispatch"));
+        assert!(records.contains("generation_serial="));
+        assert!(records.contains("verdantor::profiling:world.generation.execute"));
+        assert!(records.contains("verdantor::profiling:world.generation.install"));
+        assert!(records.contains("world.generation.install.result"));
+        assert!(records.contains("outcome=\"installed\""));
+    }
+
+    // 相同世界运行、任务序号和区域键上的旧回报仍能识别来源与目标驻留实例。
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn scoped_subscriber_distinguishes_generation_owner_instances() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let _no_subscriber = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let owner_ids = Arc::new(std::sync::Mutex::new(None));
+        let subscriber =
+            tracing_subscriber::registry().with(ProfilingCapture(Arc::clone(&records)));
+        tracing::subscriber::with_default(subscriber, || {
+            let mut source = directory();
+            request_two(&mut source);
+            let source_job = source.load_requests(1).unwrap().remove(0);
+            let source_key = source_job.key();
+            let source_serial = source_job.serial;
+            let source_owner_id = source.owner.diagnostic_id.unwrap();
+            let stale = source_job.run(&mut Scratch::default());
+
+            let mut target = directory();
+            request_two(&mut target);
+            let target_job = target.load_requests(1).unwrap().remove(0);
+            let target_owner_id = target.owner.diagnostic_id.unwrap();
+            *owner_ids.lock().unwrap() = Some((source_owner_id, target_owner_id));
+            assert_eq!(target.run_id(), source.run_id());
+            assert_eq!(target_job.key(), source_key);
+            assert_eq!(target_job.serial, source_serial);
+            assert_ne!(source_owner_id, target_owner_id);
+
+            assert_eq!(target.complete(stale), Ok(InstallOutcome::Stale));
+            assert_eq!(
+                target.complete(target_job.run(&mut Scratch::default())),
+                Ok(InstallOutcome::Installed)
+            );
+        });
+        let (source_owner_id, target_owner_id) = owner_ids.lock().unwrap().unwrap();
+        let records = records.lock().unwrap();
+        let stale_event = records
+            .iter()
+            .find(|record| record.contains("stale_owner_or_serial"))
+            .expect("旧 owner 回报事件");
+        assert!(stale_event.contains(&format!("source_owner_id=Some({source_owner_id:?})")));
+        assert!(stale_event.contains(&format!("target_owner_id=Some({target_owner_id:?})")));
+    }
+
+    // 直接返回的重复目标保留原错误、驻留事实与检查义务，并记录失败事件。
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn scoped_subscriber_observes_duplicate_publish_failure() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let _no_subscriber = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber =
+            tracing_subscriber::registry().with(ProfilingCapture(Arc::clone(&records)));
+        tracing::subscriber::with_default(subscriber, || {
+            let mut directory = shared_directory(2, 1_000_000, false);
+            let bounds = accounting_bounds(0, 0);
+            directory
+                .set_interest(
+                    InterestId(1),
+                    bounds,
+                    bounds,
+                    0,
+                    InterestOrder::RangeMidpoint,
+                )
+                .unwrap();
+            fill_residents(&mut directory);
+            let checks = directory.take_interest_changes(InterestId(1)).unwrap();
+            assert!(!checks.is_empty());
+            let key = accounting_key(0);
+            let base = directory.published_at();
+            let data = directory.generator.data.clone();
+            let before = directory.stats();
+            let revision = match directory.snapshot(key) {
+                Lookup::Known(snapshot) => snapshot.revision_id(),
+                Lookup::NotResident => panic!("重复目标已经驻留"),
+            };
+            let error = directory.publish(vec![
+                ChunkUpdate {
+                    key,
+                    base,
+                    data: data.clone(),
+                },
+                ChunkUpdate { key, base, data },
+            ]);
+            assert_eq!(error, Err(ResidencyError::DuplicateUpdate { key }));
+            assert_eq!(directory.stats(), before);
+            assert_eq!(directory.published_at(), base);
+            assert!(matches!(
+                directory.snapshot(key),
+                Lookup::Known(snapshot) if snapshot.revision_id() == revision
+            ));
+            assert_eq!(
+                directory.take_interest_changes(InterestId(1)),
+                Some(HashSet::new())
+            );
+        });
+        let records = records.lock().unwrap();
+        let mut events = records
+            .iter()
+            .filter(|record| record.contains("world.publish.result"));
+        let event = events.next().expect("重复目标发布失败事件");
+        assert!(event.contains("DuplicateUpdate"));
+        assert!(event.contains("outcome=\"failed\""));
+        assert!(event.contains("world_run="));
+        assert!(events.next().is_none());
+    }
+
+    // 容量错误通过问号传播，统一结果事件保留原错误且不改权威状态。
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn scoped_subscriber_observes_capacity_publish_failure() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let _no_subscriber = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber =
+            tracing_subscriber::registry().with(ProfilingCapture(Arc::clone(&records)));
+        tracing::subscriber::with_default(subscriber, || {
+            let air_bytes = ChunkData::uniform(VoxelSample::AIR)
+                .memory_usage()
+                .total_bytes();
+            let mut mixed = ChunkData::uniform(VoxelSample::AIR).edit();
+            mixed.set_natural(
+                ChunkIndex::new(0).unwrap(),
+                NaturalSample::new(NaturalId(0), 200).unwrap(),
+            );
+            let mut directory = shared_directory(2, air_bytes * 2, false);
+            let bounds = accounting_bounds(0, 1);
+            directory
+                .set_interest(
+                    InterestId(1),
+                    bounds,
+                    bounds,
+                    0,
+                    InterestOrder::RangeMidpoint,
+                )
+                .unwrap();
+            fill_residents(&mut directory);
+            let checks = directory.take_interest_changes(InterestId(1)).unwrap();
+            assert!(!checks.is_empty());
+            let base = directory.published_at();
+            let before = directory.stats();
+            let key = accounting_key(0);
+            let revision = match directory.snapshot(key) {
+                Lookup::Known(snapshot) => snapshot.revision_id(),
+                Lookup::NotResident => panic!("容量拒绝前的目标已经驻留"),
+            };
+            let data = ContentChunk::new(Arc::clone(directory.generator.content()), mixed.finish())
+                .unwrap();
+            let error = directory.publish(vec![ChunkUpdate { key, base, data }]);
+            assert!(matches!(error, Err(ResidencyError::PayloadLimit { .. })));
+            assert_eq!(directory.stats(), before);
+            assert_eq!(directory.published_at(), base);
+            assert!(matches!(
+                directory.snapshot(key),
+                Lookup::Known(snapshot) if snapshot.revision_id() == revision
+            ));
+            assert_eq!(
+                directory.take_interest_changes(InterestId(1)),
+                Some(HashSet::new())
+            );
+        });
+        let records = records.lock().unwrap();
+        let mut events = records
+            .iter()
+            .filter(|record| record.contains("world.publish.result"));
+        let event = events.next().expect("容量发布失败事件");
+        assert!(event.contains("PayloadLimit"));
+        assert!(event.contains("outcome=\"failed\""));
+        assert!(event.contains("world_run="));
+        assert!(events.next().is_none());
     }
 }

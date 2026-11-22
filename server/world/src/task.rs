@@ -6,9 +6,24 @@ use voxel::ChunkIndex;
 use world_state::{GenerationId, WorldRun};
 use worldgen::Generator;
 
+#[cfg(feature = "profiling")]
+use crate::identity::GenerationOwnerId;
+
 #[derive(Debug)]
 pub(crate) struct RunScope {
     pub(crate) run: WorldRun,
+    #[cfg(feature = "profiling")]
+    pub(crate) diagnostic_id: Option<GenerationOwnerId>,
+}
+
+impl RunScope {
+    pub(crate) fn new(run: WorldRun) -> Self {
+        Self {
+            run,
+            #[cfg(feature = "profiling")]
+            diagnostic_id: GenerationOwnerId::allocate(),
+        }
+    }
 }
 
 /// 从驻留所有者移交给任务池的一次生成请求，不含可变世界引用。
@@ -45,7 +60,24 @@ impl<G: Generator> GenerationJob<G> {
 
     /// 在调用方选择的计算线程上执行，不读取或修改驻留目录。
     pub fn run(self, scratch: &mut G::Scratch) -> GenerationCompletion {
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(
+            target: "verdantor::profiling",
+            "world.generation.execute",
+            world_run = ?self.owner.run,
+            generation_owner_id = ?self.owner.diagnostic_id,
+            generation_serial = self.serial,
+            chunk = ?self.key,
+        )
+        .entered();
         let result = self.generator.chunk(self.key, scratch);
+        #[cfg(feature = "profiling")]
+        tracing::info!(
+            target: "verdantor::profiling",
+            world_run = ?self.owner.run, generation_owner_id = ?self.owner.diagnostic_id,
+            generation_serial = self.serial, chunk = ?self.key, outcome = if result.is_ok() { "generated" } else { "generation_failed" },
+            "world.generation.execute.result",
+        );
         GenerationCompletion {
             owner: self.owner,
             serial: self.serial,
@@ -59,6 +91,27 @@ impl<G: Generator> GenerationJob<G> {
     ///
     /// 返回值仍须交给驻留所有者，才能归还在途容量。
     pub fn cancel(self) -> GenerationCompletion {
+        #[cfg(feature = "profiling")]
+        {
+            let _span = tracing::info_span!(
+                target: "verdantor::profiling",
+                "world.generation.cancel",
+                world_run = ?self.owner.run,
+                generation_owner_id = ?self.owner.diagnostic_id,
+                generation_serial = self.serial,
+                chunk = ?self.key,
+            )
+            .entered();
+            tracing::info!(
+                target: "verdantor::profiling",
+                world_run = ?self.owner.run,
+                generation_owner_id = ?self.owner.diagnostic_id,
+                generation_serial = self.serial,
+                chunk = ?self.key,
+                outcome = "cancelled",
+                "world.generation.cancel.result",
+            );
+        }
         GenerationCompletion {
             owner: self.owner,
             serial: self.serial,

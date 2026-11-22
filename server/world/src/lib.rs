@@ -4,6 +4,8 @@
 //! 生成驻留与条件式内容发布分别接入，发布同时维护载荷、列来源与 Brick 历史。
 
 mod error;
+#[cfg(feature = "profiling")]
+mod identity;
 mod interest;
 mod publication;
 mod residency;

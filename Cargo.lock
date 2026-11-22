@@ -5816,6 +5816,8 @@ dependencies = [
  "content",
  "proptest",
  "space",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
  "voxel",
  "world-state",
