@@ -831,6 +831,47 @@ fn empty_results_keep_sources_and_fixed_payloads_still_obey_output_budgets() {
     );
 }
 
+// 完全遮挡的实体零输出仍保留完整来源、精确输出费与独立工作预算。
+#[test]
+fn fully_occluded_cubes_keep_empty_payload_sources_and_budget_checks() {
+    let content = content();
+    let block = content.block_id("test:cube").unwrap();
+    let input = BlockNeighborhood::gather_faces(root(), |key| {
+        Lookup::Known(snapshot(
+            key,
+            &content,
+            ChunkData::uniform(VoxelSample {
+                block,
+                ..VoxelSample::AIR
+            }),
+        ))
+    })
+    .unwrap();
+    let mut scratch = BlockScratch::default();
+    let mesh = block_mesh(&input, &mut scratch, usize::MAX, usize::MAX).unwrap();
+    assert!(mesh.quads().is_empty());
+    assert_eq!(mesh.sources().len(), 7);
+    let required = mesh.memory_usage().total_bytes();
+    assert_eq!(
+        block_mesh(&input, &mut scratch, required - 1, usize::MAX).unwrap_err(),
+        MeshError::OutputBytes {
+            required,
+            limit: required - 1
+        }
+    );
+    let exact = block_mesh(&input, &mut scratch, required, usize::MAX).unwrap();
+    assert_eq!(exact.quads(), mesh.quads());
+    assert_eq!(exact.memory_usage().total_bytes(), required);
+    let retained = scratch.memory_usage().total_bytes();
+    assert_eq!(
+        block_mesh(&input, &mut scratch, required, retained - 1).unwrap_err(),
+        MeshError::ScratchBytes {
+            required: retained,
+            limit: retained - 1
+        }
+    );
+}
+
 // 工作预算在分配固定cube缓冲前检查。
 #[test]
 fn scratch_budgets_are_checked_before_allocating_fixed_cube_buffers() {

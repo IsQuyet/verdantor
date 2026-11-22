@@ -10,7 +10,9 @@ use content::{
     SurfaceParameters, TexturePeriod, TextureSource, compile,
 };
 use divan::{Bencher, black_box};
-use mesh::{CubeNeighborhood, CubeScratch, greedy_cubes};
+use mesh::{
+    BlockNeighborhood, BlockScratch, CubeNeighborhood, CubeScratch, block_mesh, greedy_cubes,
+};
 use space::{ChunkKey, SpaceId};
 use voxel::{BlockId, ChunkData, Lookup, VoxelSample};
 use world_state::{ChunkSnapshot, GenerationId, RunEpoch, WorldId, WorldRun};
@@ -19,6 +21,7 @@ use world_state::{ChunkSnapshot, GenerationId, RunEpoch, WorldId, WorldRun};
 enum Fixture {
     Air,
     Solid,
+    Occluded,
     Wall,
     Checker,
 }
@@ -51,7 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn neighborhood(fixture: Fixture) -> CubeNeighborhood {
+fn neighborhoods(fixture: Fixture) -> (CubeNeighborhood, BlockNeighborhood) {
     let define = |id: &str, definition| DefinitionChange::Define {
         id: id.into(),
         definition,
@@ -105,7 +108,7 @@ fn neighborhood(fixture: Fixture) -> CubeNeighborhood {
         let [x, y, z] = index.coords();
         let inside = match fixture {
             Fixture::Air => false,
-            Fixture::Solid => true,
+            Fixture::Solid | Fixture::Occluded => true,
             Fixture::Wall => (12..16).contains(&x) && (4..28).contains(&z) && y < 24,
             Fixture::Checker => (u16::from(x) + u16::from(y) + u16::from(z)).is_multiple_of(2),
         };
@@ -114,7 +117,7 @@ fn neighborhood(fixture: Fixture) -> CubeNeighborhood {
             ..VoxelSample::AIR
         }
     });
-    CubeNeighborhood::gather(root, |key| {
+    let lookup = |key| {
         Lookup::Known(ChunkSnapshot::baseline(
             run,
             key,
@@ -123,14 +126,26 @@ fn neighborhood(fixture: Fixture) -> CubeNeighborhood {
                 Arc::clone(&content),
                 if key == root {
                     data.clone()
+                } else if matches!(fixture, Fixture::Occluded) {
+                    ChunkData::uniform(VoxelSample {
+                        block: cube,
+                        ..VoxelSample::AIR
+                    })
                 } else {
                     ChunkData::uniform(VoxelSample::AIR)
                 },
             )
             .unwrap(),
         ))
-    })
-    .unwrap()
+    };
+    (
+        CubeNeighborhood::gather(root, lookup).unwrap(),
+        BlockNeighborhood::gather_faces(root, lookup).unwrap(),
+    )
+}
+
+fn neighborhood(fixture: Fixture) -> CubeNeighborhood {
+    neighborhoods(fixture).0
 }
 
 fn measure(bencher: Bencher, fixture: Fixture) {
@@ -139,6 +154,40 @@ fn measure(bencher: Bencher, fixture: Fixture) {
     let input = neighborhood(fixture);
     let mut scratch = CubeScratch::default();
     bencher.bench_local(|| greedy_cubes(black_box(&input), black_box(&mut scratch)).unwrap());
+}
+
+fn measure_blocks(bencher: Bencher, fixture: Fixture) {
+    let input = neighborhoods(fixture).1;
+    let mut scratch = BlockScratch::default();
+    bencher.bench_local(|| {
+        block_mesh(
+            black_box(&input),
+            black_box(&mut scratch),
+            usize::MAX,
+            usize::MAX,
+        )
+        .unwrap()
+    });
+}
+
+#[divan::bench(sample_count = 100)]
+fn blocks_air(bencher: Bencher) {
+    measure_blocks(bencher, Fixture::Air);
+}
+
+#[divan::bench(sample_count = 100)]
+fn blocks_occluded(bencher: Bencher) {
+    measure_blocks(bencher, Fixture::Occluded);
+}
+
+#[divan::bench(sample_count = 100)]
+fn blocks_wall(bencher: Bencher) {
+    measure_blocks(bencher, Fixture::Wall);
+}
+
+#[divan::bench(sample_count = 100)]
+fn blocks_checker(bencher: Bencher) {
+    measure_blocks(bencher, Fixture::Checker);
 }
 
 #[divan::bench(sample_count = 100)]

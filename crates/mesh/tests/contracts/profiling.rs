@@ -62,7 +62,7 @@ impl<S: Subscriber> Layer<S> for Capture {
     }
 }
 
-// 空输入完成 count/fill 和自然准备，输出仍是保留来源的已知空几何；预算不足保持拒绝。
+// 空输入完成计数后跳过填充，完成记录、自然准备与预算拒绝保持。
 #[test]
 fn scoped_profile_preserves_empty_geometry_and_budget_rejection() {
     // 锁定的 tracing-core 0.1.36 单 dispatcher 快路径使用注册线程的当前订阅器。
@@ -111,7 +111,6 @@ fn scoped_profile_preserves_empty_geometry_and_budget_rejection() {
     let text = capture.0.lock().unwrap().clone();
     for stage in [
         "mesh.blocks.count",
-        "mesh.blocks.fill",
         "mesh.blocks.complete",
         "mesh.surface_nets.prepare",
         "mesh.surface_nets.complete",
@@ -126,6 +125,13 @@ fn scoped_profile_preserves_empty_geometry_and_budget_rejection() {
         );
     }
     assert!(text.contains("empty=true"), "缺少空结果: {text}");
+    assert!(text.contains("fill_skipped=true"), "缺少跳填充分支: {text}");
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.starts_with("mesh.blocks.fill")),
+        "空结果执行了填充: {text}"
+    );
 }
 
 fn emit_scoped_probe() {

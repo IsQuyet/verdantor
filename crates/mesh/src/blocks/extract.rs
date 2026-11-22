@@ -22,7 +22,7 @@ use super::{
 ///
 /// 覆盖差按 u 边界升序扫描，各条带的 v 区间排序归并后输出补集。
 /// 先只计数，再在完整载荷不超预算时分配输出，不保留随碎片数增长的临时列表。
-/// 空结果也保留来源，其固定载荷同样纳入输出预算。
+/// 计数为零时直接交付空结果，跳过第二遍填充；空结果仍保留完整来源与固定载荷计费。
 /// `max_scratch_bytes` 独立限制 `BlockScratch::memory_usage()` 的完整容量，
 /// 包含固定 Cube 缓冲与所有二维覆盖缓冲，不包含冻结输入或最终输出。
 /// 每次扩容前共同核算全部实际容量，不因最终输出很小而无界复制遮挡矩形。
@@ -83,6 +83,11 @@ pub fn block_mesh(
             limit: max_output_bytes,
         });
     }
+    if count == 0 {
+        #[cfg(feature = "profiling")]
+        tracing::info!(target: "verdantor::profiling", key = ?input.key(), quads = 0_usize, empty = true, fill_skipped = true, "mesh.blocks.complete");
+        return Ok(BlockMesh::new(input.key(), Vec::new(), sources));
+    }
     #[cfg(feature = "profiling")]
     let _fill_span = tracing::info_span!(target: "verdantor::profiling", "mesh.blocks.fill", key = ?input.key(), quads = count).entered();
     let mut quads = Vec::with_capacity(count);
@@ -98,7 +103,7 @@ pub fn block_mesh(
         },
     )?;
     #[cfg(feature = "profiling")]
-    tracing::info!(target: "verdantor::profiling", key = ?input.key(), quads = quads.len(), empty = quads.is_empty(), "mesh.blocks.complete");
+    tracing::info!(target: "verdantor::profiling", key = ?input.key(), quads = quads.len(), empty = quads.is_empty(), fill_skipped = false, "mesh.blocks.complete");
     Ok(BlockMesh::new(input.key(), quads, sources))
 }
 
