@@ -12,7 +12,7 @@ bench = false
 
 [features]
 # 基准专用：编入 Tracy 客户端，并让基准入口装配 Tracy 订阅器。
-tracy = ["tracing-tracy/enable"]
+tracy = ["tracing-tracy/enable", "tracing-tracy/ondemand"]
 
 [dev-dependencies]
 divan.workspace = true
