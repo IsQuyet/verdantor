@@ -282,6 +282,8 @@ pub(crate) fn install(app: &mut App) {
         .resource::<ClientRuntime>()
         .console_diagnostics();
     crate::developer_tools::install_core(app, console);
+    #[cfg(feature = "profiling")]
+    crate::profiling::install_progress(app);
     app.add_systems(
         First,
         begin_frame.after(crate::developer_tools::DiagnosticsSet::BeginFrame),
@@ -454,6 +456,8 @@ fn adopt(mut session: ResMut<'_, ClientSession>, mut runtime: ResMut<'_, ClientR
     if runtime.fault.is_some() || session.status() != ConnectionStatus::Online {
         return;
     }
+    #[cfg(feature = "profiling")]
+    let _adopt = tracing::info_span!(target: "verdantor::profiling", "app.adopt").entered();
     let started = runtime.diagnostic_clock();
     let mut adopted = 0_usize;
     let now = Instant::now();
@@ -707,6 +711,9 @@ fn geometry(mut runtime: ResMut<'_, ClientRuntime>) {
     if runtime.fault.is_some() {
         return;
     }
+    #[cfg(feature = "profiling")]
+    let _advance =
+        tracing::info_span!(target: "verdantor::profiling", "app.mesh.advance").entered();
     let started = runtime.diagnostic_clock();
     let result = runtime.display.as_mut().map(|display| {
         display.advance(DisplayBudget {
@@ -758,6 +765,9 @@ fn upload(
         runtime.fail("内容 GPU 资源没有完成初始化".to_owned());
         return;
     };
+    #[cfg(feature = "profiling")]
+    let _advance =
+        tracing::info_span!(target: "verdantor::profiling", "app.scene.advance").entered();
     let started = runtime.diagnostic_clock();
     let result = runtime.display.as_ref().map(|display| {
         scene.advance(

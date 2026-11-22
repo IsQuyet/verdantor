@@ -11,6 +11,7 @@ mod gpu_diagnostics;
 mod input;
 mod limits;
 mod output;
+mod profiling;
 mod recovery;
 mod runtime;
 mod smoke;
@@ -32,10 +33,15 @@ fn main() -> ExitCode {
 }
 
 fn launch() -> Result<(), Box<dyn Error>> {
-    let Some(options) = config::Options::parse(std::env::args_os().skip(1))? else {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if profiling::print_contract(&args)? {
+        return Ok(());
+    }
+    let Some(options) = config::Options::parse(args)? else {
         println!(
             "Verdantor\n\
              用法：verdantor [--pack <内容包目录>]... [--content <编译产物>] [--mesher <{}>] [--shading <{}>] [--smoke-frames <正整数>] [--smoke-image <输出.png>] [--smoke-scenario <stationary|fly-switch>] [--view-distance <米数>] [--diagnostics] [--diagnostics-report <输出.json>] [--debug-ui]\n\
+             --profiling-contract 独立导出当前产物的剖析工具合同 JSON，不启动宿主或窗口。\n\
              --pack 与 --content 互斥，未指定时读取 content/verdantor.base。\n\
              默认显示模式：{:?}，默认着色：{:?}。\n\
              切换显示模式：{}。geometry 着色仅检查形状，content 着色读取冻结内容材料。\n\

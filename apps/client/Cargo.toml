@@ -14,6 +14,47 @@ path = "src/main.rs"
 [features]
 default = ["devtools"]
 devtools = ["telemetry", "dep:bevy_egui", "dep:egui_dock", "dep:egui_plot"]
+# 总 trace 特性引用未发布的可选组件；按当前实际组件启用，覆盖关系由工具检查。
+profiling = [
+    "bevy/debug",
+    "bevy_app/trace",
+    "bevy_asset/trace",
+    "bevy_core_pipeline/trace",
+    "bevy_ecs/trace",
+    "bevy_extract/trace",
+    "bevy_log/trace",
+    "bevy_log/tracing-tracy",
+    "bevy_pbr/trace",
+    "bevy_render/trace",
+    "bevy_render/tracing-tracy",
+    "bevy_transform/trace",
+    "bevy_winit/trace",
+    "content/profiling",
+    "dep:tracing",
+    "dep:tracing-subscriber",
+    "dep:tracing-tracy",
+    "host/profiling",
+    "mesh/profiling",
+    "render/profiling",
+    "replica/profiling",
+    "voxel/profiling",
+    "world/profiling",
+    "worldgen/profiling",
+]
+profiling-detailed = [
+    "bevy_ecs/detailed_trace",
+    "bevy_render/detailed_trace",
+    "content/profiling-detailed",
+    "host/profiling-detailed",
+    "mesh/profiling-detailed",
+    "profiling",
+    "render/profiling-detailed",
+    "replica/profiling-detailed",
+    "voxel/profiling-detailed",
+    "world/profiling-detailed",
+    "worldgen/profiling-detailed",
+]
+profiling-memory = ["bevy_log/trace_tracy_memory", "profiling"]
 telemetry = ["dep:wgpu", "dep:wmi"]
 
 [target.'cfg(windows)'.dependencies]
@@ -21,7 +62,17 @@ wmi = { workspace = true, optional = true }
 
 [dependencies]
 bevy.workspace = true
+bevy_app.workspace = true
+bevy_asset.workspace = true
+bevy_core_pipeline.workspace = true
+bevy_ecs.workspace = true
 bevy_egui = { workspace = true, optional = true }
+bevy_extract.workspace = true
+bevy_log.workspace = true
+bevy_pbr.workspace = true
+bevy_render.workspace = true
+bevy_transform.workspace = true
+bevy_winit.workspace = true
 content = { path = "../../crates/content" }
 content-io = { path = "../../crates/content-io" }
 egui_dock = { workspace = true, optional = true }
@@ -36,6 +87,9 @@ replica = { path = "../../client/replica" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 space = { path = "../../crates/space" }
+tracing = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
+tracing-tracy = { workspace = true, optional = true, features = ["enable", "ondemand"] }
 uuid = { workspace = true, features = ["v4"] }
 voxel = { path = "../../crates/voxel" }
 wgpu = { workspace = true, optional = true }

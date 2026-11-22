@@ -14,8 +14,7 @@ use bevy::{
 };
 use host::{ServerExitReason, ServerHandle};
 use render::{
-    ContentGpuLimits, NaturalScene, SceneLimits, SceneStats, ShadingMode, TerrainPlugin,
-    TerrainResources,
+    ContentGpuLimits, NaturalScene, SceneLimits, SceneStats, TerrainPlugin, TerrainResources,
 };
 use replica::{ClientSession, install_client};
 
@@ -38,6 +37,7 @@ pub(crate) fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 .map_err(|error| format!("{kind}输出 {} 不可用：{error}", path.display()))?;
         }
     }
+    let (app, profiling) = crate::profiling::initialize(options)?;
     let Integrated {
         connection,
         connector,
@@ -48,21 +48,12 @@ pub(crate) fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     let ConnectedClient { session, receipt } = connection;
     let (runtime, completed) = ClientRuntime::new_connected(display, options, connector, receipt);
     let outcome = catch_unwind(AssertUnwindSafe(move || {
-        build_and_run(
-            runtime,
-            session,
-            threads,
-            options.shading,
-            options.diagnostics,
-            options.debug_ui,
-            options.diagnostics_report.as_deref(),
-        )
+        build_and_run(app, runtime, session, threads, options)
     }));
     host.request_stop();
     let shutdown = finish_shutdown(host, &completed);
-    match outcome {
-        Ok(Ok(exit)) => {
-            let stats = shutdown?;
+    let result = match outcome {
+        Ok(Ok(exit)) => shutdown.and_then(|stats| {
             if exit.is_error() {
                 return Err("Bevy 图形运行以错误状态结束，请查看前面的诊断".into());
             }
@@ -73,7 +64,7 @@ pub(crate) fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 );
             }
             Ok(())
-        }
+        }),
         Ok(Err(error)) => match shutdown {
             Ok(_) => Err(error),
             Err(shutdown) => Err(format!("{error}\n关闭阶段：{shutdown}").into()),
@@ -84,27 +75,32 @@ pub(crate) fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             }
             std::panic::resume_unwind(payload);
         }
-    }
+    };
+    profiling.finish(result.is_ok());
+    result
 }
 
 fn build_and_run(
+    mut app: App,
     runtime: ClientRuntime,
     session: ClientSession,
     threads: ThreadBudget,
-    shading: ShadingMode,
-    diagnostics: bool,
-    debug_ui: bool,
-    diagnostics_report: Option<&std::path::Path>,
+    options: &Options,
 ) -> Result<AppExit, Box<dyn Error>> {
+    let shading = options.shading;
+    let diagnostics = options.diagnostics;
+    let debug_ui = options.debug_ui;
+    let diagnostics_report = options.diagnostics_report.as_deref();
     let mode = runtime
         .display()
         .map(render::NaturalDisplay::mode)
         .ok_or("显示任务域在图形装配前已关闭")?;
     let view_distance = runtime.view_distance();
-    let mut app = App::new();
     app.insert_resource(runtime);
     app.add_plugins(
         DefaultPlugins
+            .build()
+            .disable::<bevy::log::LogPlugin>()
             .set(TaskPoolPlugin {
                 task_pool_options: TaskPoolOptions::with_num_threads(threads.bevy),
             })
@@ -120,6 +116,10 @@ fn build_and_run(
     );
     if diagnostics {
         crate::gpu_diagnostics::install(&mut app);
+    }
+    #[cfg(feature = "profiling")]
+    if !app.is_plugin_added::<bevy::render::diagnostic::RenderDiagnosticsPlugin>() {
+        app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
     }
     install_client(&mut app, session)?;
     crate::camera::install(&mut app)?;
@@ -246,6 +246,8 @@ fn finish_shutdown(
     host: ServerHandle,
     completed: &mpsc::Receiver<ShutdownReport>,
 ) -> Result<Option<SceneStats>, Box<dyn Error>> {
+    #[cfg(feature = "profiling")]
+    let _shutdown = tracing::info_span!(target: "verdantor::profiling", "app.shutdown").entered();
     let mut failures = Vec::new();
     let mut stats = None;
     match completed.recv() {

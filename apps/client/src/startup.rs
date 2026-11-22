@@ -117,11 +117,21 @@ impl ClientConnector {
 
 /// 编译一份内容快照并接通本地连接，共享池同时服务生成与显示派生。
 pub(crate) fn start(options: &Options) -> Result<Integrated, StartupError> {
-    let content = load_content(&options.content).map_err(StartupError::Content)?;
+    #[cfg(feature = "profiling")]
+    let _startup = tracing::info_span!(target: "verdantor::profiling", "app.startup",
+        view_meters = options.view_distance.meters(), mesher = ?options.mesher)
+    .entered();
+    let content = {
+        #[cfg(feature = "profiling")]
+        let _load =
+            tracing::info_span!(target: "verdantor::profiling", "app.content.load").entered();
+        load_content(&options.content).map_err(StartupError::Content)?
+    };
+    let parameters = TerrainParameters::default();
     let generator = Arc::new(
         TerrainGenerator::new(
             Arc::clone(&content),
-            TerrainParameters::default(),
+            parameters,
             &TerrainBindings::default(),
         )
         .map_err(StartupError::Terrain)?,
@@ -165,6 +175,13 @@ pub(crate) fn start(options: &Options) -> Result<Integrated, StartupError> {
         .set_mode(options.mesher)
         .map_err(StartupError::Display)?;
     let host = spawn_server(server_config, generator, shared).map_err(StartupError::Host)?;
+    #[cfg(feature = "profiling")]
+    tracing::info!(target: "verdantor::profiling", message = "profiling.runtime.config",
+        run = ?run, content_id = ?content.id(), seed = parameters.seed,
+        shared_threads = threads.shared, bevy_threads = threads.bevy,
+        view_meters = options.view_distance.meters(),
+        display_targets = options.view_distance.display_chunks(),
+        input_targets = options.view_distance.input_chunks());
     let connector =
         ClientConnector::new(run, content, host.acceptor(), local_limits, client_limits);
     let (host, connection) = connect_first(host, &connector)?;

@@ -3,43 +3,39 @@ use std::{
     ffi::OsString,
     num::NonZeroUsize,
     path::PathBuf,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
 use bevy::{
-    asset::Asset,
-    prelude::*,
-    reflect::structs::Struct,
-    render::{render_resource::WgpuLimits, storage::ShaderBuffer},
+    asset::Asset, prelude::*, reflect::structs::Struct, render::storage::ShaderBuffer,
     window::PrimaryWindow,
 };
 use host::{ServerExitReason, ServerHandle};
 use mesh::NaturalMethod;
 use rayon::ThreadPoolBuilder;
 use render::{
-    ContentGpuAssets, ContentGpuLimits, DisplayLimits, DisplayMemoryBreakdown, DisplayMesh,
-    NaturalChunk, NaturalDisplay, NaturalScene, NaturalView, SceneLimits, ShadingMode,
-    TerrainMaterial, TerrainResources, prepare_terrain_mesh,
+    ContentGpuAssets, DisplayLimits, DisplayMesh, NaturalChunk, NaturalDisplay, NaturalScene,
+    NaturalView, ShadingMode, TerrainMaterial, TerrainResources, prepare_terrain_mesh,
 };
-use replica::{ClientSession, GroupId, SyncState, install_client};
-use space::{CELL_EDGE_METERS, CHUNK_EDGE_U8, ChunkKey, ChunkRange, Frame, SpaceId};
+use replica::{ClientSession, GroupId, SyncState};
+use space::{CELL_EDGE_METERS, CHUNK_EDGE_U8, ChunkKey, ChunkRange, SpaceId};
 use world_state::{RunEpoch, WorldId, WorldRun};
 
 use crate::{
-    camera::{CameraFrame, FlyCamera},
+    camera::FlyCamera,
     config::{
-        CONTENT_GPU_BYTES, CONTENT_GPU_VERSIONS, ContentInput, Options, SCENE_ASSET_BYTES,
-        ViewDistance, required_input_halo_chunks, window_title,
+        CONTENT_GPU_BYTES, ContentInput, Options, SCENE_ASSET_BYTES, ViewDistance,
+        required_input_halo_chunks, window_title,
     },
     runtime::{ClientRuntime, ShutdownReport},
-    startup::{Integrated, start},
+    startup::start,
 };
 
-// 正式客户端共用进程级 Bevy 工作池。重型集成用例逐个占用这份环境，
-// 避免同时装配多个完整客户端争抢同一池而误触单阶段等待上限。
-static APPLICATION_RUN: Mutex<()> = Mutex::new(());
+use super::headless::{
+    APPLICATION_RUN, MemoryInventory, gpu_limits, headless_integrated, settled_memory_inventory,
+};
 
 fn empty_runtime(diagnostics: bool) -> (ClientRuntime, mpsc::Receiver<ShutdownReport>) {
     let run = WorldRun {
@@ -88,16 +84,6 @@ fn 应用展开后仍能取回关闭凭证而不在资源析构里等待() {
     assert!(report.shutdown.wait().unwrap().fault.is_none());
 }
 
-fn gpu_limits() -> ContentGpuLimits {
-    // Headless 只验证资源计划与生命周期，不创建或冒充实际 RenderDevice。
-    ContentGpuLimits::new(
-        NonZeroUsize::new(CONTENT_GPU_BYTES).unwrap(),
-        NonZeroUsize::new(CONTENT_GPU_VERSIONS).unwrap(),
-        &WgpuLimits::default(),
-    )
-    .unwrap()
-}
-
 fn headless(mesher: NaturalView) -> (App, ServerHandle, mpsc::Receiver<ShutdownReport>) {
     let options = Options {
         content: ContentInput::Packs(vec![
@@ -114,57 +100,7 @@ fn headless(mesher: NaturalView) -> (App, ServerHandle, mpsc::Receiver<ShutdownR
 }
 
 fn headless_options(options: &Options) -> (App, ServerHandle, mpsc::Receiver<ShutdownReport>) {
-    headless_integrated(options, start(options).unwrap())
-}
-
-fn headless_integrated(
-    options: &Options,
-    integrated: Integrated,
-) -> (App, ServerHandle, mpsc::Receiver<ShutdownReport>) {
-    let Integrated {
-        connection,
-        connector,
-        display,
-        host,
-        threads,
-    } = integrated;
-    let crate::startup::ConnectedClient { session, receipt } = connection;
-    let bevy_workers = bevy::tasks::IoTaskPool::get().thread_num()
-        + bevy::tasks::AsyncComputeTaskPool::get().thread_num()
-        + bevy::tasks::ComputeTaskPool::get().thread_num();
-    assert_eq!(bevy_workers, threads.bevy);
-    let scene = NaturalScene::new(
-        &display,
-        options.shading,
-        SceneLimits {
-            max_meshes: NonZeroUsize::new(options.view_distance.display_chunks()).unwrap(),
-            max_asset_bytes: NonZeroUsize::new(SCENE_ASSET_BYTES).unwrap(),
-        },
-    );
-    let (runtime, completed) = ClientRuntime::new_connected(display, options, connector, receipt);
-    let mut app = App::new();
-    app.insert_resource(runtime);
-    app.insert_resource(scene);
-    app.insert_resource(Assets::<Mesh>::default());
-    app.insert_resource(Assets::<TerrainMaterial>::default());
-    app.insert_resource(Assets::<ShaderBuffer>::default());
-    app.insert_resource(Assets::<Image>::default());
-    app.insert_resource(TerrainResources::new(gpu_limits()));
-    app.insert_resource(ButtonInput::<KeyCode>::default());
-    app.insert_resource(CameraFrame(Frame::from(
-        ChunkKey::new(SpaceId(1), [0; 3]).unwrap(),
-    )));
-    app.world_mut().spawn((FlyCamera, Transform::default()));
-    app.world_mut().spawn((
-        Window {
-            title: window_title(options.mesher),
-            ..default()
-        },
-        PrimaryWindow,
-    ));
-    install_client(&mut app, session).unwrap();
-    crate::runtime::install(&mut app);
-    (app, host, completed)
+    headless_integrated(App::new(), options, start(options).unwrap())
 }
 
 fn await_position(app: &mut App, center: [i64; 3]) {
@@ -769,7 +705,7 @@ fn a_host_batch_timeout_reconnects_the_formal_client_without_restarting_the_worl
     options.mesher = NaturalView::RawCubes;
     let (integrated, receipt) =
         super::support::short_batch_integrated(&options, Duration::from_secs(2));
-    let (mut app, host, completed) = headless_integrated(&options, integrated);
+    let (mut app, host, completed) = headless_integrated(App::new(), &options, integrated);
     app.update();
     let original = app.world().resource::<ClientSession>().id();
     let run = app
@@ -997,82 +933,6 @@ fn known_empty_range_reaches_capture_without_faking_gpu_readback() {
         host.shutdown().wait().unwrap().reason,
         ServerExitReason::Stopped
     ));
-}
-
-#[derive(Debug)]
-struct MemoryInventory {
-    parts: DisplayMemoryBreakdown,
-    vertices: usize,
-    indices: usize,
-    records: usize,
-    nonempty: usize,
-    cached_bytes: usize,
-    confirmed_chunks: usize,
-    cpu_asset_plan_bytes: usize,
-}
-
-// 只读取完整记录的数组长度与原计费，不重新提取或重新打包整份几何。
-fn settled_memory_inventory(app: &App) -> Option<MemoryInventory> {
-    let world = app.world();
-    let runtime = world.resource::<ClientRuntime>();
-    let display = runtime.display()?;
-    let replica = world.resource::<ClientSession>().replica(GroupId(0))?;
-    let confirmed = replica.confirmed();
-    let cpu = display.stats();
-    if confirmed.subscription() != replica.subscription()
-        || confirmed.len() != runtime.view_distance().input_chunks()
-        || cpu.meshes != runtime.view_distance().display_chunks()
-        || cpu.in_flight != 0
-        || cpu.waiting != 0
-        || cpu.blocked != 0
-    {
-        return None;
-    }
-    let mut inventory = MemoryInventory {
-        parts: DisplayMemoryBreakdown::default(),
-        vertices: 0,
-        indices: 0,
-        records: 0,
-        nonempty: 0,
-        cached_bytes: cpu.mesh_bytes,
-        confirmed_chunks: confirmed.len(),
-        cpu_asset_plan_bytes: 0,
-    };
-    for snapshot in confirmed.chunks() {
-        let voxel::Lookup::Known(record) = display.displayed(snapshot.key()) else {
-            continue;
-        };
-        if !record.sources().matches(|key| confirmed.snapshot(key)) {
-            return None;
-        }
-        inventory.parts += record.memory_breakdown();
-        inventory.records += 1;
-        let (vertices, indices) = match record.mesh().as_ref() {
-            DisplayMesh::Surface(mesh) => (
-                mesh.geometry().vertices().len(),
-                mesh.geometry().indices().len(),
-            ),
-            DisplayMesh::RawCubes(mesh) => (
-                mesh.geometry().vertices().len(),
-                mesh.geometry().indices().len(),
-            ),
-        };
-        inventory.vertices += vertices;
-        inventory.indices += indices;
-        inventory.nonempty += usize::from(indices != 0 || !record.blocks().quads().is_empty());
-    }
-    let scene = world.resource::<NaturalScene>().stats();
-    if inventory.records != runtime.view_distance().display_chunks()
-        || scene.meshes != inventory.nonempty
-        || scene.visible_meshes != inventory.nonempty
-        || scene.retired != 0
-        || scene.pending
-        || scene.blocked != 0
-    {
-        return None;
-    }
-    inventory.cpu_asset_plan_bytes = scene.asset_bytes;
-    Some(inventory)
 }
 
 fn await_memory_inventory(app: &mut App) -> Result<MemoryInventory, String> {

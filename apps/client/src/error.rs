@@ -1,5 +1,90 @@
 use std::fmt;
 
+/// 剖析工具合同、进程级装配与采集器握手失败。
+#[derive(Debug)]
+pub(crate) enum ProfilingError {
+    #[cfg(not(feature = "profiling"))]
+    NotCompiled,
+    ContractJson(serde_json::Error),
+    ContractIo(std::io::Error),
+    #[cfg(feature = "profiling")]
+    NonUnicodeEnvironment(&'static str),
+    #[cfg(feature = "profiling")]
+    CaptureId(uuid::Error),
+    #[cfg(feature = "profiling")]
+    WaitValue(std::num::ParseIntError),
+    #[cfg(feature = "profiling")]
+    WaitRange(u64),
+    #[cfg(feature = "profiling")]
+    WaitWithoutCaptureId,
+    #[cfg(feature = "profiling")]
+    AlreadyInitialized,
+    #[cfg(feature = "profiling")]
+    SubscriberUnavailable,
+    #[cfg(feature = "profiling")]
+    FilteredOut,
+    #[cfg(feature = "profiling")]
+    ConnectTimeout(std::time::Duration),
+}
+
+impl fmt::Display for ProfilingError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            #[cfg(not(feature = "profiling"))]
+            Self::NotCompiled => formatter.write_str("此产物未启用 profiling feature"),
+            Self::ContractJson(error) => write!(formatter, "剖析工具合同输出失败：{error}"),
+            Self::ContractIo(error) => write!(formatter, "剖析工具合同写入失败：{error}"),
+            #[cfg(feature = "profiling")]
+            Self::NonUnicodeEnvironment(name) => {
+                write!(formatter, "剖析环境变量 {name} 需要 UTF-8 文本")
+            }
+            #[cfg(feature = "profiling")]
+            Self::CaptureId(error) => write!(formatter, "剖析采集身份无效：{error}"),
+            #[cfg(feature = "profiling")]
+            Self::WaitValue(error) => write!(formatter, "剖析连接等待毫秒数无效：{error}"),
+            #[cfg(feature = "profiling")]
+            Self::WaitRange(value) => write!(
+                formatter,
+                "剖析连接等待 {value}ms 超出 1..={}ms",
+                crate::limits::PROFILING_MAX_CONNECT_WAIT_MS
+            ),
+            #[cfg(feature = "profiling")]
+            Self::WaitWithoutCaptureId => formatter.write_str("自动等待采集器需要同时提供采集身份"),
+            #[cfg(feature = "profiling")]
+            Self::AlreadyInitialized => {
+                formatter.write_str("本进程剖析入口已经被调用，只允许初始化一次")
+            }
+            #[cfg(feature = "profiling")]
+            Self::SubscriberUnavailable => {
+                formatter.write_str("进程 tracing subscriber 已被占用，未能安装本次 Tracy layer")
+            }
+            #[cfg(feature = "profiling")]
+            Self::FilteredOut => formatter
+                .write_str("当前日志过滤器关闭了剖析 info 事件，请启用 verdantor::profiling=info"),
+            #[cfg(feature = "profiling")]
+            Self::ConnectTimeout(wait) => write!(
+                formatter,
+                "在 {}ms 内未连接到本机 Tracy 采集器",
+                wait.as_millis()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ProfilingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ContractJson(error) => Some(error),
+            Self::ContractIo(error) => Some(error),
+            #[cfg(feature = "profiling")]
+            Self::CaptureId(error) => Some(error),
+            #[cfg(feature = "profiling")]
+            Self::WaitValue(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 /// 集成客户端启动与首次连接失败，保留原始原因及必要的宿主关闭故障。
 #[derive(Debug)]
 pub(crate) enum StartupError {

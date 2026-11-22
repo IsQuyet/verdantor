@@ -58,7 +58,11 @@ impl Fixture {
     }
 
     fn with_pipelined(pipelined: bool) -> Self {
-        let mut app = App::new();
+        Self::from_app(App::new(), pipelined)
+    }
+
+    fn from_app(mut app: App, pipelined: bool) -> Self {
+        let logging_installed = app.is_plugin_added::<bevy::log::LogPlugin>();
         app.init_resource::<FrameClock>()
             .init_resource::<FrameObservations>()
             .init_resource::<Telemetry>()
@@ -70,7 +74,7 @@ impl Fixture {
                 recording: false,
             })
             .add_plugins({
-                let plugins = DefaultPlugins
+                let mut plugins = DefaultPlugins
                     .set(bevy::app::TaskPoolPlugin {
                         task_pool_options: bevy::app::TaskPoolOptions::with_num_threads(
                             crate::config::ThreadBudget::from_parallelism(
@@ -89,6 +93,9 @@ impl Fixture {
                         ..default()
                     })
                     .disable::<WinitPlugin>();
+                if logging_installed {
+                    plugins = plugins.disable::<bevy::log::LogPlugin>();
+                }
                 if pipelined {
                     plugins
                 } else {
@@ -100,6 +107,8 @@ impl Fixture {
             .add_systems(Last, collect_source_frame.before(DiagnosticsSet::Publish))
             .add_systems(Last, publish_main_frame.in_set(DiagnosticsSet::Publish));
         install(&mut app);
+        #[cfg(feature = "profiling")]
+        app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
 
         let target = spawn_camera(&mut app, 0);
         let mesh = app
@@ -369,6 +378,33 @@ fn assert_measured_sources(app: &App) {
             cpu.spans[CpuMetric::RenderSyncDispatch.index()].is_none(),
             "禁用 pipelined rendering 的夹具不能伪造同步派发采样"
         );
+    }
+}
+
+// 真实离屏绘制、具名原生GPU区间和精确源帧样本来自同一次独立进程运行。
+#[cfg(feature = "profiling")]
+#[test]
+#[ignore = "由 xtask profile 独立进程采集真实离屏GPU，不创建窗口"]
+fn offscreen_tracy_and_source_frames() {
+    let options = crate::config::Options::parse([]).unwrap().unwrap();
+    let (app, capture) = crate::profiling::initialize(&options).unwrap();
+    let mut fixture = Fixture::from_app(app, false);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.until("完整源帧GPU样本", |app| {
+            measured_after(app, None) >= REQUIRED_SAMPLES
+        });
+        assert_measured_sources(&fixture.app);
+        fixture.capture_image(fixture.target.clone());
+        let samples = measured_after(&fixture.app, None);
+        let adapter = fixture.app.world().resource::<RenderAdapterInfo>();
+        tracing::info!(target: "verdantor::profiling", message = "profiling.gpu.complete",
+            typed_gpu_samples = samples, adapter = %adapter.name, backend = ?adapter.backend,
+            render_device = true, source_frame_verified = true, pixels_verified = true);
+    }));
+    drop(fixture);
+    capture.finish(outcome.is_ok());
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
     }
 }
 
