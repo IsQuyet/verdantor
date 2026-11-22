@@ -48,9 +48,9 @@ Chunk 尺寸等空间派生常量由 space 提供实际需要的类型版本。�
 
 ### 测试位置
 
-新增 Rust 函数标识符使用英文 `snake_case`，测试函数同样遵守；测试函数上方用中文说明被验证的不变量。该约定不构成无关代码的全仓重命名授权。每个 package 默认使用一个按主题分模块的多文件黑盒目标，需要真实设备或独立执行的目标可以另设。同一目标共享夹具，跨 package 的共同夹具可放入仅供测试使用的支持 crate。共享构造与运行支持，不把各测试的关键动作和断言藏进通用夹具。
+所有 Rust 函数、方法和测试函数（含存量与新增）使用 ASCII `snake_case`；rustc lint 检查命名形式，ast-grep 按 Rust AST 可识别的函数名检查 ASCII 字符。宏 DSL 中的函数声明同样遵守命名约定，此门禁不覆盖。测试函数上方用中文说明被验证的不变量；ast-grep 检查 `#[test]` 属性前存在中文说明，不判断说明是否准确，宏 DSL 中的说明由人工核对。每个 package 默认使用一个按主题分模块的多文件黑盒目标，需要真实设备或独立执行的目标可以另设。同一目标共享夹具，跨 package 的共同夹具可放入仅供测试使用的支持 crate。共享构造与运行支持，不把各测试的关键动作和断言藏进通用夹具。
 
-- 单元测试放在被测 `.rs` 末尾的 `#[cfg(test)] mod tests`，不新增旁挂 `foo_tests.rs`、单文件 `tests.rs` 或 `#[path]` 测试。
+- 单元测试放在被测 `.rs` 末尾的 `#[cfg(test)] mod tests`，不新增旁挂 `foo_tests.rs`、单文件 `tests.rs` 或 `#[path]` 测试；ast-grep 检查测试模块名、测试路径属性及 `src` 下文件名以 `tests.rs` 结尾的旁挂形式，Clippy 检查测试模块尾部位置。
 - 跨文件状态机、组件或任务生命周期测试放在模块 `tests/`，由 `tests/mod.rs` 仅负责装配。
 - crate 黑盒测试放在 package 根 `tests/`，仅使用公共 API。单文件 target 使用 `tests/<target>.rs`，多文件整体迁为 `tests/<target>/mod.rs` 并显式登记 `[[test]]`。
 - Workspace 级测试只承载真正跨 package 或系统级证据。

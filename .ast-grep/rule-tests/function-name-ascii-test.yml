@@ -1,0 +1,27 @@
+id: function-name-ascii
+valid:
+  - |
+    fn named_function() {}
+  - |
+    struct Example;
+    impl Example {
+        fn method_name(&self) {}
+    }
+  - |
+    trait Example {
+        fn required_method();
+    }
+invalid:
+  - |
+    fn 函数名称() {}
+  - |
+    fn function_with_中文_name() {}
+  - |
+    struct Example;
+    impl Example {
+        fn 方法名称(&self) {}
+    }
+  - |
+    trait Example {
+        fn 方法名称();
+    }

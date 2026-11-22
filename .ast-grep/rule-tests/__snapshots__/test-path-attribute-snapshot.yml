@@ -1,0 +1,44 @@
+id: test-path-attribute
+snapshots:
+  "#[cfg(test)]\n#[path = \"tests.rs\"]\nmod tests;\n":
+    labels:
+    - source: "#[path = \"tests.rs\"]"
+      style: primary
+      start: 13
+      end: 33
+    - source: "#[cfg(test)]"
+      style: secondary
+      start: 0
+      end: 12
+    - source: mod tests;
+      style: secondary
+      start: 34
+      end: 44
+  "#[cfg(test)]\nmod cases {\n    #[path = \"helper.rs\"]\n    mod helper;\n}\n":
+    labels:
+    - source: |-
+        mod cases {
+            #[path = "helper.rs"]
+            mod helper;
+        }
+      style: primary
+      start: 13
+      end: 68
+    - source: "#[cfg(test)]"
+      style: secondary
+      start: 0
+      end: 12
+  "#[cfg(test)]\nmod tests {\n    #[path = \"cases.rs\"]\n    mod cases;\n}\n":
+    labels:
+    - source: |-
+        mod tests {
+            #[path = "cases.rs"]
+            mod cases;
+        }
+      style: primary
+      start: 13
+      end: 66
+    - source: "#[cfg(test)]"
+      style: secondary
+      start: 0
+      end: 12

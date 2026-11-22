@@ -1,0 +1,14 @@
+id: test-description-chinese
+snapshots:
+  "#[test]\nfn missing_description() {}\n":
+    labels:
+    - source: "#[test]"
+      style: primary
+      start: 0
+      end: 7
+  "// This comment does not satisfy the Chinese test description requirement.\n#[test]\nfn english_description_only() {}\n":
+    labels:
+    - source: "#[test]"
+      style: primary
+      start: 75
+      end: 82

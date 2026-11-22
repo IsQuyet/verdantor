@@ -1,0 +1,42 @@
+id: function-name-ascii
+snapshots:
+  "fn function_with_中文_name() {}\n":
+    labels:
+    - source: fn function_with_中文_name() {}
+      style: primary
+      start: 0
+      end: 33
+    - source: function_with_中文_name
+      style: secondary
+      start: 3
+      end: 28
+  "fn 函数名称() {}\n":
+    labels:
+    - source: fn 函数名称() {}
+      style: primary
+      start: 0
+      end: 20
+    - source: 函数名称
+      style: secondary
+      start: 3
+      end: 15
+  "struct Example;\nimpl Example {\n    fn 方法名称(&self) {}\n}\n":
+    labels:
+    - source: fn 方法名称(&self) {}
+      style: primary
+      start: 35
+      end: 60
+    - source: 方法名称
+      style: secondary
+      start: 38
+      end: 50
+  "trait Example {\n    fn 方法名称();\n}\n":
+    labels:
+    - source: fn 方法名称();
+      style: primary
+      start: 20
+      end: 38
+    - source: 方法名称
+      style: secondary
+      start: 23
+      end: 35

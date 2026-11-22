@@ -1,0 +1,9 @@
+id: test-sidecar-file
+language: Rust
+severity: error
+message: Source files ending in tests.rs are treated as unit-test sidecars.
+# 一个后缀条件覆盖 tests.rs 和 foo_tests.rs 两种旁挂测试文件名。
+files:
+  - "**/src/**/*tests.rs"
+rule:
+  kind: source_file

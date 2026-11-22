@@ -1,0 +1,19 @@
+id: test-description-chinese
+valid:
+  - |
+    // 输入顺序变化不能改变测试验证的规范身份。
+    #[test]
+    fn input_order_keeps_identity_stable() {}
+  - |
+    // 注释必须位于测试属性之前，其他属性可继续附着在测试函数上。
+    #[test]
+    #[expect(clippy::float_cmp, reason = "精确值比较")]
+    fn exact_values_remain_equal() {}
+invalid:
+  - |
+    #[test]
+    fn missing_description() {}
+  - |
+    // This comment does not satisfy the Chinese test description requirement.
+    #[test]
+    fn english_description_only() {}

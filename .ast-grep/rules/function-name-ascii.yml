@@ -1,0 +1,20 @@
+id: function-name-ascii
+language: Rust
+severity: error
+message: AST-visible Rust function names must use ASCII identifiers.
+files:
+  - "**/*.rs"
+rule:
+  any:
+    - all:
+        - kind: function_item
+        - has:
+            field: name
+            kind: identifier
+            regex: "[^\\x00-\\x7F]"
+    - all:
+        - kind: function_signature_item
+        - has:
+            field: name
+            kind: identifier
+            regex: "[^\\x00-\\x7F]"

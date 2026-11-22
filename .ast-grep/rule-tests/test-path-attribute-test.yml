@@ -1,0 +1,26 @@
+id: test-path-attribute
+valid:
+  - |
+    #[path = "platform/windows.rs"]
+    mod platform;
+  - |
+    mod tests {
+        mod helper {}
+    }
+invalid:
+  - |
+    #[cfg(test)]
+    #[path = "tests.rs"]
+    mod tests;
+  - |
+    #[cfg(test)]
+    mod tests {
+        #[path = "cases.rs"]
+        mod cases;
+    }
+  - |
+    #[cfg(test)]
+    mod cases {
+        #[path = "helper.rs"]
+        mod helper;
+    }

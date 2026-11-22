@@ -1,0 +1,20 @@
+id: test-description-chinese
+language: Rust
+severity: error
+message: Test attributes must have a preceding Chinese invariant comment.
+files:
+  - "**/*.rs"
+rule:
+  any:
+    - all:
+        - kind: attribute_item
+        - regex: "^#\\[test\\]$"
+        - not:
+            follows:
+              any:
+                - all:
+                    - kind: line_comment
+                    - regex: "\\p{Han}"
+                - all:
+                    - kind: block_comment
+                    - regex: "\\p{Han}"

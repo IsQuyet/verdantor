@@ -1,0 +1,18 @@
+id: test-module-name
+language: Rust
+severity: error
+message: Unit test modules must be named tests.
+files:
+  - "**/*.rs"
+rule:
+  all:
+    - kind: mod_item
+    - not:
+        has:
+          field: name
+          kind: identifier
+          regex: "^tests$"
+    - follows:
+        all:
+          - kind: attribute_item
+          - regex: "^#\\[cfg\\(test\\)\\]$"

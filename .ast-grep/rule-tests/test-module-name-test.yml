@@ -1,0 +1,11 @@
+id: test-module-name
+valid:
+  - |
+    #[cfg(test)]
+    mod tests {}
+  - |
+    mod helpers {}
+invalid:
+  - |
+    #[cfg(test)]
+    mod cases {}
