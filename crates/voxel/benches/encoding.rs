@@ -3,6 +3,10 @@
 //! `palette_read` 的一次迭代为一个已编码值的读取，编辑项包含不可变候选复制，
 //! 不与旧实验中原地可变对象的单次写入耗时混为同一测量。
 //! `sparse_*` 仅为 Q17 的实验对照，不是第二套生产密度实现。
+//!
+//! Tracy 按需启用，默认构建不含它。使用 `--features tracy` 时，基准入口先装配
+//! Tracy 订阅器并等待 collector 连接（最多 30 秒），再开始测量；生产函数的
+//! Brick 采样/编码细分由 `profiling-detailed` 控制。
 
 use divan::{Bencher, black_box};
 use voxel::{
@@ -10,8 +14,55 @@ use voxel::{
     NaturalSample, PaletteBrick, VoxelSample,
 };
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "tracy")]
+    {
+        use std::time::{Duration, Instant};
+
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_tracy::TracyLayer::new(TracyConfig::default()));
+        tracing::subscriber::set_global_default(subscriber)?;
+
+        let started = Instant::now();
+        while !tracing_tracy::client::Client::is_connected() {
+            if started.elapsed() >= Duration::from_secs(30) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "等待 Tracy collector 连接超过 30 秒",
+                )
+                .into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     divan::main();
+    Ok(())
+}
+
+#[cfg(feature = "tracy")]
+#[derive(Default)]
+struct TracyConfig {
+    formatter: tracing_subscriber::fmt::format::DefaultFields,
+}
+
+#[cfg(feature = "tracy")]
+impl tracing_tracy::Config for TracyConfig {
+    type Formatter = tracing_subscriber::fmt::format::DefaultFields;
+
+    fn formatter(&self) -> &Self::Formatter {
+        &self.formatter
+    }
+
+    fn stack_depth(&self, _metadata: &tracing::Metadata<'_>) -> u16 {
+        0
+    }
+
+    fn format_fields_in_zone_name(&self) -> bool {
+        false
+    }
 }
 
 fn ids(kinds: u16) -> [BlockId; BRICK_VOLUME] {
@@ -47,6 +98,10 @@ fn direct_read_with_fewer_live_ids(bencher: Bencher, kinds: u16) {
 
 #[divan::bench(args = [2, 5, 128, 193, 255, 256, 512])]
 fn palette_encode(bencher: Bencher, kinds: u16) {
+    #[cfg(feature = "tracy")]
+    let _span =
+        tracing::info_span!(target: "verdantor::profiling", "voxel.bench.palette_encode", kinds)
+            .entered();
     let values = ids(kinds);
     bencher.bench_local(|| PaletteBrick::from_array(black_box(&values)));
 }

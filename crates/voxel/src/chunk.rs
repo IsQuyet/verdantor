@@ -93,12 +93,25 @@ impl ChunkData {
     /// 由完整单格函数构建 Chunk，按 Brick 编码，最后折叠均匀列。
     #[must_use]
     pub fn from_fn(mut sample: impl FnMut(ChunkIndex) -> VoxelSample) -> Self {
+        #[cfg(feature = "profiling")]
+        let _span =
+            tracing::info_span!(target: "verdantor::profiling", "voxel.chunk.build").entered();
+
         let mut chunk = Chunk::uniform(VoxelSample::AIR);
         for position in BrickPosition::all() {
             let mut samples = [VoxelSample::AIR; BRICK_VOLUME];
+            #[cfg(feature = "profiling-detailed")]
+            let sample_span =
+                tracing::info_span!(target: "verdantor::profiling", "voxel.brick.sample", brick = position.linear()).entered();
             for (value, index) in samples.iter_mut().zip(BrickIndex::all()) {
                 *value = sample(ChunkIndex::from_brick(position, index));
             }
+            #[cfg(feature = "profiling-detailed")]
+            drop(sample_span);
+
+            #[cfg(feature = "profiling-detailed")]
+            let _encode_span =
+                tracing::info_span!(target: "verdantor::profiling", "voxel.brick.encode", brick = position.linear()).entered();
             chunk.natural.replace(
                 position,
                 NaturalBrick::from_array(&samples.map(|s| s.natural)),
@@ -112,9 +125,14 @@ impl ChunkData {
                 PaletteBrick::from_array(&samples.map(|s| s.liquid)),
             );
         }
+        #[cfg(feature = "profiling")]
+        let compact_span =
+            tracing::info_span!(target: "verdantor::profiling", "voxel.chunk.compact").entered();
         chunk.natural.compact(u64::MAX);
         chunk.block.compact(u64::MAX);
         chunk.liquid.compact(u64::MAX);
+        #[cfg(feature = "profiling")]
+        drop(compact_span);
         Self::from_chunk(chunk)
     }
 
@@ -647,6 +665,54 @@ mod tests {
         assert_eq!(output.memory_usage().heap_bytes, 0);
         for column in [ColumnKind::Natural, ColumnKind::Block, ColumnKind::Liquid] {
             assert!(output.shares_column(&data, column));
+        }
+    }
+
+    // Chunk 构建 span 保留均匀/混合路径，详细采样与编码 span 挂在构建 span 下。
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn chunk_build_spans_track_uniform_and_mixed_builds() {
+        use std::sync::{Arc, Mutex};
+
+        use tracing_subscriber::{layer::Context, prelude::*, registry::LookupSpan};
+
+        type SpanParent = (&'static str, Option<&'static str>);
+
+        #[derive(Clone)]
+        struct SpanParents(Arc<Mutex<Vec<SpanParent>>>);
+
+        impl<S> tracing_subscriber::Layer<S> for SpanParents
+        where
+            S: tracing::Subscriber + for<'span> LookupSpan<'span>,
+        {
+            fn on_new_span(
+                &self,
+                _attributes: &tracing::span::Attributes<'_>,
+                id: &tracing::span::Id,
+                context: Context<'_, S>,
+            ) {
+                let span = context.span(id).expect("新建的 span 存在");
+                let parent = span.parent().map(|parent| parent.name());
+                self.0.lock().unwrap().push((span.name(), parent));
+            }
+        }
+
+        let parents = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(SpanParents(Arc::clone(&parents)));
+        tracing::subscriber::with_default(subscriber, || {
+            let _ = ChunkData::from_fn(|_| VoxelSample::AIR);
+            let _ = ChunkData::from_fn(|index| VoxelSample {
+                block: BlockId(u16::from(index.linear() % 2 == 0)),
+                ..VoxelSample::AIR
+            });
+        });
+
+        let parents = parents.lock().unwrap();
+        assert!(parents.contains(&("voxel.chunk.build", None)));
+        #[cfg(feature = "profiling-detailed")]
+        {
+            assert!(parents.contains(&("voxel.brick.sample", Some("voxel.chunk.build"))));
+            assert!(parents.contains(&("voxel.brick.encode", Some("voxel.chunk.build"))));
         }
     }
 }
