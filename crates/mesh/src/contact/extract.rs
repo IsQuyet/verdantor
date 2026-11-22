@@ -34,9 +34,21 @@ pub fn contact_surface(
     scratch: &mut ContactScratch,
     max_output_bytes: usize,
 ) -> Result<NaturalMesh, MeshError> {
-    scratch.reclaim_on_budget(|scratch| {
+    #[cfg(feature = "profiling")]
+    let _span = tracing::info_span!(target: "verdantor::profiling", "mesh.contact", key = ?natural.key(), method = ?mesh.method(), max_output_bytes).entered();
+    let result = scratch.reclaim_on_budget(|scratch| {
         contact_attempt(natural, blocks, mesh, scratch, max_output_bytes)
-    })
+    });
+    #[cfg(feature = "profiling")]
+    match &result {
+        Ok(mesh) => {
+            tracing::info!(target: "verdantor::profiling", key = ?natural.key(), empty = mesh.geometry().indices().is_empty(), "mesh.contact.complete");
+        }
+        Err(error) => {
+            tracing::info!(target: "verdantor::profiling", key = ?natural.key(), error = ?error, "mesh.contact.failed");
+        }
+    }
+    result
 }
 
 fn contact_attempt(
@@ -80,26 +92,9 @@ fn contact_attempt(
     budget.check(scratch, &MeshBuilder::default(), 0)?;
 
     // 先完整读取候选形状并形成固定来源预算，再判断是否需要改变几何。
-    let mut changes = false;
-    for indices in mesh.geometry().indices().chunks_exact(3) {
-        let triangle = original_triangle(mesh, indices)?;
-        collect_boxes(
-            blocks,
-            triangle,
-            scratch,
-            &mut budget,
-            &MeshBuilder::default(),
-            &mut reads,
-        )?;
-        if scratch
-            .boxes
-            .iter()
-            .any(|solid| solid.intersection(triangle).has_area())
-        {
-            changes = true;
-        }
-    }
-    if !changes {
+    if !scan_contacts(blocks, mesh, scratch, &mut budget, &mut reads)? {
+        #[cfg(feature = "profiling")]
+        tracing::info!(target: "verdantor::profiling", key = ?key, "mesh.contact.unchanged");
         let result = mesh.with_sources(sources);
         check_bytes(
             result
@@ -112,6 +107,10 @@ fn contact_attempt(
         return Ok(result);
     }
 
+    #[cfg(feature = "profiling")]
+    let _fill_span =
+        tracing::info_span!(target: "verdantor::profiling", "mesh.contact.fill", key = ?key)
+            .entered();
     let mut output = MeshBuilder::default();
     let count = mesh.geometry().vertices().len();
     budget.check(
@@ -149,6 +148,37 @@ fn contact_attempt(
         }
     }
     Ok(output.finish(key, mesh.method(), sources))
+}
+
+fn scan_contacts<'input>(
+    blocks: &'input BlockNeighborhood,
+    mesh: &NaturalMesh,
+    scratch: &mut ContactScratch,
+    budget: &mut Budget,
+    reads: &mut SourceReadSession<'_, 'input>,
+) -> Result<bool, MeshError> {
+    #[cfg(feature = "profiling")]
+    let _span = tracing::info_span!(target: "verdantor::profiling", "mesh.contact.scan", key = ?blocks.key()).entered();
+    let mut changes = false;
+    for indices in mesh.geometry().indices().chunks_exact(3) {
+        let triangle = original_triangle(mesh, indices)?;
+        collect_boxes(
+            blocks,
+            triangle,
+            scratch,
+            budget,
+            &MeshBuilder::default(),
+            reads,
+        )?;
+        if scratch
+            .boxes
+            .iter()
+            .any(|solid| solid.intersection(triangle).has_area())
+        {
+            changes = true;
+        }
+    }
+    Ok(changes)
 }
 
 #[derive(Clone, Copy)]

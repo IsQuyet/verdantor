@@ -24,13 +24,21 @@ pub fn surface_nets(
     neighborhood: &ChunkNeighborhood,
     scratch: &mut SurfaceScratch,
 ) -> Result<NaturalMesh, MeshError> {
+    #[cfg(feature = "profiling")]
+    let _span = tracing::info_span!(target: "verdantor::profiling", "mesh.surface_nets", key = ?neighborhood.key()).entered();
     let mut sources = neighborhood.new_sources();
-    let may_cross = scratch.prepare(neighborhood, &mut sources)?;
+    let may_cross = {
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(target: "verdantor::profiling", "mesh.surface_nets.prepare", key = ?neighborhood.key()).entered();
+        scratch.prepare(neighborhood, &mut sources)?
+    };
     let mut extractor = Extractor {
         scratch,
         mesh: MeshBuilder::default(),
     };
     if may_cross {
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(target: "verdantor::profiling", "mesh.surface_nets.fill", key = ?neighborhood.key()).entered();
         for z in 0..CHUNK {
             for y in 0..CHUNK {
                 for x in 0..CHUNK {
@@ -41,9 +49,12 @@ pub fn surface_nets(
             }
         }
     }
-    Ok(extractor
+    let mesh = extractor
         .mesh
-        .finish(neighborhood.key(), NaturalMethod::SurfaceNets, sources))
+        .finish(neighborhood.key(), NaturalMethod::SurfaceNets, sources);
+    #[cfg(feature = "profiling")]
+    tracing::info!(target: "verdantor::profiling", key = ?neighborhood.key(), empty = mesh.geometry().indices().is_empty(), "mesh.surface_nets.complete");
+    Ok(mesh)
 }
 
 struct Extractor<'a> {

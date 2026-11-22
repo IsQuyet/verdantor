@@ -20,7 +20,11 @@ enum Fixture {
     Cavity,
 }
 
-fn main() {
+mod support;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "tracy")]
+    support::install_tracy()?;
     for fixture in [Fixture::Air, Fixture::Rock, Fixture::Plane, Fixture::Cavity] {
         let input = neighborhood(fixture);
         let mut scratch = SurfaceScratch::default();
@@ -43,6 +47,7 @@ fn main() {
         );
     }
     divan::main();
+    Ok(())
 }
 
 fn report(fixture: Fixture, input: &ChunkNeighborhood, scratch_bytes: usize, mesh: &NaturalMesh) {
@@ -133,24 +138,32 @@ fn data(fixture: Fixture, key: ChunkKey) -> ChunkData {
     }
 }
 fn measure(bencher: Bencher, fixture: Fixture) {
+    #[cfg(feature = "tracy")]
+    let _span = tracing::info_span!(target: "verdantor::profiling", "bench.mesh.measure", fixture = ?fixture, method = "surface_nets").entered();
     let input = neighborhood(fixture);
     let mut scratch = SurfaceScratch::default();
     bencher.bench_local(|| surface_nets(black_box(&input), black_box(&mut scratch)).unwrap());
 }
 
 fn measure_mc(bencher: Bencher, fixture: Fixture) {
+    #[cfg(feature = "tracy")]
+    let _span = tracing::info_span!(target: "verdantor::profiling", "bench.mesh.measure", fixture = ?fixture, method = "marching_cubes").entered();
     let input = neighborhood(fixture);
     let mut scratch = MarchingScratch::default();
     bencher.bench_local(|| marching_cubes(black_box(&input), black_box(&mut scratch)).unwrap());
 }
 
 fn measure_raw(bencher: Bencher, fixture: Fixture) {
+    #[cfg(feature = "tracy")]
+    let _span = tracing::info_span!(target: "verdantor::profiling", "bench.mesh.measure", fixture = ?fixture, method = "raw_cubes").entered();
     let input = raw_neighborhood(fixture);
     let mut scratch = RawScratch::default();
     bencher.bench_local(|| raw_natural_cubes(black_box(&input), black_box(&mut scratch)).unwrap());
 }
 
 fn measure_decode(bencher: Bencher, fixture: Fixture) {
+    #[cfg(feature = "tracy")]
+    let _span = tracing::info_span!(target: "verdantor::profiling", "bench.mesh.measure", fixture = ?fixture, method = "decode_natural").entered();
     let input = neighborhood(fixture);
     let mut output = Vec::new();
     bencher.bench_local(|| {

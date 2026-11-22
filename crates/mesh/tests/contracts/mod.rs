@@ -5,6 +5,8 @@ mod cube;
 mod fixtures;
 mod marching_cubes;
 mod neighborhood;
+#[cfg(feature = "profiling")]
+mod profiling;
 mod raw_cubes;
 mod surface_nets;
 mod template;

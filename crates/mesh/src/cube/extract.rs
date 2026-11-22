@@ -32,6 +32,10 @@ pub fn greedy_cubes(
     input: &CubeNeighborhood,
     scratch: &mut CubeScratch,
 ) -> Result<CubeMesh, MeshError> {
+    #[cfg(feature = "profiling")]
+    let _span =
+        tracing::info_span!(target: "verdantor::profiling", "mesh.cubes", key = ?input.key())
+            .entered();
     let mut quads = Vec::new();
     let mut sources = input.new_sources();
     visit_greedy_cubes(input, scratch, &mut sources, |quad| {

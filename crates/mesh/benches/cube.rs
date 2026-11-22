@@ -23,7 +23,11 @@ enum Fixture {
     Checker,
 }
 
-fn main() {
+mod support;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "tracy")]
+    support::install_tracy()?;
     for fixture in [
         Fixture::Air,
         Fixture::Solid,
@@ -44,6 +48,7 @@ fn main() {
         );
     }
     divan::main();
+    Ok(())
 }
 
 fn neighborhood(fixture: Fixture) -> CubeNeighborhood {
@@ -129,6 +134,8 @@ fn neighborhood(fixture: Fixture) -> CubeNeighborhood {
 }
 
 fn measure(bencher: Bencher, fixture: Fixture) {
+    #[cfg(feature = "tracy")]
+    let _span = tracing::info_span!(target: "verdantor::profiling", "bench.mesh.measure", fixture = ?fixture, method = "greedy_cubes").entered();
     let input = neighborhood(fixture);
     let mut scratch = CubeScratch::default();
     bencher.bench_local(|| greedy_cubes(black_box(&input), black_box(&mut scratch)).unwrap());

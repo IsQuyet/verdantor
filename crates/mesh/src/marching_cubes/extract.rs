@@ -26,9 +26,18 @@ pub fn marching_cubes(
     neighborhood: &ChunkNeighborhood,
     scratch: &mut MarchingScratch,
 ) -> Result<NaturalMesh, MeshError> {
+    #[cfg(feature = "profiling")]
+    let _span = tracing::info_span!(target: "verdantor::profiling", "mesh.marching_cubes", key = ?neighborhood.key()).entered();
     let mut mesh = MeshBuilder::default();
     let mut sources = neighborhood.new_sources();
-    if scratch.field.prepare(neighborhood, &mut sources)? {
+    let may_cross = {
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(target: "verdantor::profiling", "mesh.marching_cubes.prepare", key = ?neighborhood.key()).entered();
+        scratch.field.prepare(neighborhood, &mut sources)?
+    };
+    if may_cross {
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(target: "verdantor::profiling", "mesh.marching_cubes.fill", key = ?neighborhood.key()).entered();
         let domain = Domain::new(neighborhood.key());
         let starts = domain.starts();
         for z in starts[2]..CHUNK {
@@ -48,7 +57,10 @@ pub fn marching_cubes(
             }
         }
     }
-    Ok(mesh.finish(neighborhood.key(), NaturalMethod::MarchingCubes, sources))
+    let mesh = mesh.finish(neighborhood.key(), NaturalMethod::MarchingCubes, sources);
+    #[cfg(feature = "profiling")]
+    tracing::info!(target: "verdantor::profiling", key = ?neighborhood.key(), empty = mesh.geometry().indices().is_empty(), "mesh.marching_cubes.complete");
+    Ok(mesh)
 }
 
 struct Cell {

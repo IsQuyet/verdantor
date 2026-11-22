@@ -39,6 +39,8 @@ pub fn block_mesh(
     max_output_bytes: usize,
     max_scratch_bytes: usize,
 ) -> Result<BlockMesh, MeshError> {
+    #[cfg(feature = "profiling")]
+    let _span = tracing::info_span!(target: "verdantor::profiling", "mesh.blocks", key = ?input.key(), max_output_bytes, max_scratch_bytes).entered();
     let mut sources = input.new_sources();
     let empty_bytes = BlockMesh::required_bytes(&sources, 0).ok_or(MeshError::OutputBytes {
         required: usize::MAX,
@@ -53,6 +55,8 @@ pub fn block_mesh(
     let work_budget = scratch.prepare(max_scratch_bytes)?;
     let cubes = input.cubes()?;
     let mut count = 0_usize;
+    #[cfg(feature = "profiling")]
+    let count_span = tracing::info_span!(target: "verdantor::profiling", "mesh.blocks.count", key = ?input.key()).entered();
     visit_blocks(
         input,
         &cubes,
@@ -67,6 +71,8 @@ pub fn block_mesh(
             Ok(())
         },
     )?;
+    #[cfg(feature = "profiling")]
+    drop(count_span);
     let required = BlockMesh::required_bytes(&sources, count).ok_or(MeshError::OutputBytes {
         required: usize::MAX,
         limit: max_output_bytes,
@@ -77,6 +83,8 @@ pub fn block_mesh(
             limit: max_output_bytes,
         });
     }
+    #[cfg(feature = "profiling")]
+    let _fill_span = tracing::info_span!(target: "verdantor::profiling", "mesh.blocks.fill", key = ?input.key(), quads = count).entered();
     let mut quads = Vec::with_capacity(count);
     visit_blocks(
         input,
@@ -89,6 +97,8 @@ pub fn block_mesh(
             Ok(())
         },
     )?;
+    #[cfg(feature = "profiling")]
+    tracing::info!(target: "verdantor::profiling", key = ?input.key(), quads = quads.len(), empty = quads.is_empty(), "mesh.blocks.complete");
     Ok(BlockMesh::new(input.key(), quads, sources))
 }
 

@@ -18,9 +18,19 @@ pub fn raw_natural_cubes(
     input: &RawNeighborhood,
     scratch: &mut RawScratch,
 ) -> Result<RawNaturalMesh, MeshError> {
+    #[cfg(feature = "profiling")]
+    let _span =
+        tracing::info_span!(target: "verdantor::profiling", "mesh.raw_cubes", key = ?input.key())
+            .entered();
     let mut sources = input.new_sources();
     let mut reads = sources.read_session();
-    scratch.prepare(input, &mut reads)?;
+    {
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(target: "verdantor::profiling", "mesh.raw_cubes.prepare", key = ?input.key()).entered();
+        scratch.prepare(input, &mut reads)?;
+    }
+    #[cfg(feature = "profiling")]
+    let _fill_span = tracing::info_span!(target: "verdantor::profiling", "mesh.raw_cubes.fill", key = ?input.key()).entered();
     let mut mesh = RawBuilder::default();
     for index in ChunkIndex::all() {
         let material = scratch.material(index);
@@ -39,5 +49,8 @@ pub fn raw_natural_cubes(
             mesh.quad(cell, face, material)?;
         }
     }
-    Ok(mesh.finish(input.key(), sources))
+    let mesh = mesh.finish(input.key(), sources);
+    #[cfg(feature = "profiling")]
+    tracing::info!(target: "verdantor::profiling", key = ?input.key(), empty = mesh.geometry().indices().is_empty(), "mesh.raw_cubes.complete");
+    Ok(mesh)
 }
