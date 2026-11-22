@@ -5772,6 +5772,9 @@ dependencies = [
  "divan",
  "proptest",
  "space",
+ "tracing",
+ "tracing-subscriber",
+ "tracing-tracy",
  "voxel",
  "world-state",
 ]

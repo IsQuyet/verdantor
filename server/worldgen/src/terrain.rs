@@ -317,6 +317,10 @@ impl Generator for TerrainGenerator {
     }
 
     fn bounds(&self, region: RegionId) -> DensityBounds {
+        #[cfg(feature = "profiling")]
+        let _span =
+            tracing::info_span!(target: "verdantor::profiling", "worldgen.bounds").entered();
+
         let min_y = i128::from(region.min().coords[1]) - i128::from(self.parameters.base_height);
         let max_y =
             i128::from(region.max_inclusive().coords[1]) - i128::from(self.parameters.base_height);
@@ -339,11 +343,17 @@ impl Generator for TerrainGenerator {
         key: ChunkKey,
         scratch: &mut Scratch,
     ) -> Result<ContentChunk, (ChunkIndex, ContentRuleError)> {
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(target: "verdantor::profiling", "worldgen.chunk", space = key.space().0, coords = ?key.coords()).entered();
+
         let region = RegionId::from(key);
         let bounds = self.bounds(region);
         let min_y = region.min().coords[1];
         let max_y = region.max_inclusive().coords[1];
         let max_center = (i128::from(max_y) - i128::from(self.parameters.base_height)) * 2 + 1;
+        #[cfg(feature = "profiling")]
+        let uniform_span =
+            tracing::info_span!(target: "verdantor::profiling", "worldgen.chunk.uniform").entered();
         let uniform = if bounds.min == 255 && max_y < self.parameters.sea_level {
             Some(VoxelSample {
                 liquid: self.palette.water,
@@ -361,6 +371,8 @@ impl Generator for TerrainGenerator {
         } else {
             None
         };
+        #[cfg(feature = "profiling")]
+        drop(uniform_span);
         let data = if let Some(value) = uniform {
             ChunkData::uniform(value)
         } else {
@@ -378,6 +390,10 @@ impl Generator for TerrainGenerator {
             let cave =
                 noise::NoiseWindow::new(self.parameters.seed, CAVE_DOMAIN, CAVE_LEVEL, origin);
             scratch.columns.clear();
+            #[cfg(feature = "profiling")]
+            let height_columns_span =
+                tracing::info_span!(target: "verdantor::profiling", "worldgen.height_columns")
+                    .entered();
             for z in 0..space::CHUNK_EDGE_U8 {
                 for x in 0..space::CHUNK_EDGE_U8 {
                     scratch.columns.push(
@@ -389,6 +405,12 @@ impl Generator for TerrainGenerator {
                     );
                 }
             }
+            #[cfg(feature = "profiling")]
+            drop(height_columns_span);
+            #[cfg(feature = "profiling")]
+            let _sample_span =
+                tracing::info_span!(target: "verdantor::profiling", "worldgen.chunk.sample")
+                    .entered();
             ChunkData::from_fn(|index| {
                 let local = index.coords();
                 let coords =
@@ -422,4 +444,73 @@ fn encode(distance: f64) -> u8 {
     (128.0 + f64::from(NaturalSample::UNITS_PER_VOXEL) * distance)
         .round()
         .clamp(0.0, 255.0) as u8
+}
+
+#[cfg(all(test, feature = "profiling"))]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use content::{PackSource, compile};
+    use tracing_subscriber::{layer::Context, prelude::*, registry::LookupSpan};
+
+    type SpanParent = (&'static str, Option<&'static str>);
+
+    #[derive(Clone)]
+    struct SpanParents(Arc<Mutex<Vec<SpanParent>>>);
+
+    impl<S> tracing_subscriber::Layer<S> for SpanParents
+    where
+        S: tracing::Subscriber + for<'span> LookupSpan<'span>,
+    {
+        fn on_new_span(
+            &self,
+            _attributes: &tracing::span::Attributes<'_>,
+            id: &tracing::span::Id,
+            context: Context<'_, S>,
+        ) {
+            let span = context.span(id).expect("新建的 span 存在");
+            let parent = span.parent().map(|parent| parent.name());
+            self.0.lock().unwrap().push((span.name(), parent));
+        }
+    }
+
+    // 均匀与混合地形使用各自阶段，并在生成过程中保留校验和编码层次。
+    #[test]
+    fn chunk_generation_spans_cover_uniform_and_mixed_paths() {
+        let source = PackSource::parse(
+            include_str!("../../../content/verdantor.base/manifest.json"),
+            include_str!("../../../content/verdantor.base/definitions.json"),
+        )
+        .unwrap();
+        let generator = TerrainGenerator::new(
+            Arc::new(compile(&[source]).unwrap()),
+            TerrainParameters::default(),
+            &TerrainBindings::default(),
+        )
+        .unwrap();
+        let parents = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(SpanParents(Arc::clone(&parents)));
+
+        tracing::subscriber::with_default(subscriber, || {
+            for y in [1024, 0] {
+                let key = ChunkKey::containing(WorldPos::new(SpaceId(1), [0, y, 0]));
+                generator.chunk(key, &mut Scratch::default()).unwrap();
+            }
+        });
+
+        let parents = parents.lock().unwrap();
+        assert!(parents.contains(&("worldgen.chunk", None)));
+        assert!(parents.contains(&("worldgen.bounds", Some("worldgen.chunk"))));
+        assert!(parents.contains(&("worldgen.chunk.uniform", Some("worldgen.chunk"))));
+        assert!(parents.contains(&("worldgen.height_columns", Some("worldgen.chunk"))));
+        assert!(parents.contains(&("worldgen.chunk.sample", Some("worldgen.chunk"))));
+        assert!(parents.contains(&("content.chunk.validate", Some("worldgen.chunk"))));
+        #[cfg(feature = "profiling-detailed")]
+        {
+            assert!(parents.contains(&("voxel.chunk.build", Some("worldgen.chunk.sample"))));
+            assert!(parents.contains(&("voxel.brick.sample", Some("voxel.chunk.build"))));
+            assert!(parents.contains(&("voxel.brick.encode", Some("voxel.chunk.build"))));
+        }
+    }
 }
