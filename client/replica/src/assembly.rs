@@ -737,10 +737,22 @@ impl Replica {
             | ServerControl::AuditFinish { .. }
             | ServerControl::AuditClosed { .. } => return Err(ReplicaError::InvalidManifest),
         };
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(
+            target: "verdantor::profiling",
+            "replica.receive.control",
+            subscription = ?self.subscription,
+            batch = ?id,
+        )
+        .entered();
         if !self.active(id) {
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", subscription = ?self.subscription, batch = ?id, outcome = "stale_subscription", "replica.receive.control.result");
             return Ok(ReceiveOutcome::Stale);
         }
         if self.expire(now) {
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", subscription = ?self.subscription, batch = ?id, outcome = "timed_out", "replica.receive.control.result");
             return Err(ReplicaError::TimedOut);
         }
         let result = match control {
@@ -769,6 +781,15 @@ impl Replica {
         if result.is_err() {
             self.invalidate();
         }
+        #[cfg(feature = "profiling")]
+        tracing::info!(
+            target: "verdantor::profiling",
+            subscription = ?self.subscription,
+            batch = ?id,
+            sync_state = ?self.state,
+            result = ?result,
+            "replica.receive.control.result",
+        );
         result
     }
 
@@ -839,16 +860,35 @@ impl Replica {
         result: ChunkResult,
         now: Instant,
     ) -> Result<ReceiveOutcome, ReplicaError> {
+        #[cfg(feature = "profiling")]
+        let profile_batch = result.batch;
+        #[cfg(feature = "profiling")]
+        let profile_key = result.update.key();
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(
+            target: "verdantor::profiling",
+            "replica.receive.chunk",
+            subscription = ?self.subscription,
+            batch = ?profile_batch,
+            chunk = ?profile_key,
+        )
+        .entered();
         if !self.active(result.batch) {
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", subscription = ?self.subscription, batch = ?profile_batch, chunk = ?profile_key, outcome = "stale_subscription", "replica.receive.chunk.result");
             return Ok(ReceiveOutcome::Stale);
         }
         if self.expire(now) {
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", subscription = ?self.subscription, batch = ?profile_batch, chunk = ?profile_key, outcome = "timed_out", "replica.receive.chunk.result");
             return Err(ReplicaError::TimedOut);
         }
         let received = self.stage_chunk(result, now);
         if received.is_err() {
             self.invalidate();
         }
+        #[cfg(feature = "profiling")]
+        tracing::info!(target: "verdantor::profiling", subscription = ?self.subscription, batch = ?profile_batch, chunk = ?profile_key, sync_state = ?self.state, result = ?received, "replica.receive.chunk.result");
         received
     }
 
@@ -885,16 +925,33 @@ impl Replica {
         cached: Option<&ChunkSnapshot>,
         now: Instant,
     ) -> Result<ReceiveOutcome, ReplicaError> {
+        #[cfg(feature = "profiling")]
+        let profile_key = target.key();
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(
+            target: "verdantor::profiling",
+            "replica.receive.cached",
+            subscription = ?self.subscription,
+            batch = ?batch,
+            chunk = ?profile_key,
+        )
+        .entered();
         if !self.active(batch) {
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", subscription = ?self.subscription, batch = ?batch, chunk = ?profile_key, outcome = "stale_subscription", "replica.receive.cached.result");
             return Ok(ReceiveOutcome::Stale);
         }
         if self.expire(now) {
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", subscription = ?self.subscription, batch = ?batch, chunk = ?profile_key, outcome = "timed_out", "replica.receive.cached.result");
             return Err(ReplicaError::TimedOut);
         }
         let received = self.stage_cached(batch, target, cached, now);
         if received.is_err() {
             self.invalidate();
         }
+        #[cfg(feature = "profiling")]
+        tracing::info!(target: "verdantor::profiling", subscription = ?self.subscription, batch = ?batch, chunk = ?profile_key, sync_state = ?self.state, result = ?received, "replica.receive.cached.result");
         received
     }
 
@@ -971,7 +1028,21 @@ impl Replica {
     ///
     /// 区域回退、结果冲突、确认容量或等待预算不满足时使整个装配组失效。
     pub fn prepare(&mut self, now: Instant) -> Result<Option<PreparedBatch>, ReplicaError> {
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(
+            target: "verdantor::profiling",
+            "replica.batch.prepare",
+            subscription = ?self.subscription,
+        )
+        .entered();
+        #[cfg(feature = "profiling")]
+        let profile_batch = self
+            .pending
+            .values()
+            .find_map(|pending| pending.manifest.as_ref().map(BatchManifest::id));
         if self.expire(now) {
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", subscription = ?self.subscription, batch = ?profile_batch, outcome = "timed_out", "replica.batch.prepare.result");
             return Err(ReplicaError::TimedOut);
         }
         if self.state == SyncState::NeedsResync || self.prepared.upgrade().is_some() {
@@ -981,11 +1052,15 @@ impl Replica {
         match result {
             Ok(Some(candidate)) => {
                 self.prepared = Arc::downgrade(&candidate.marker);
+                #[cfg(feature = "profiling")]
+                tracing::info!(target: "verdantor::profiling", subscription = ?self.subscription, outcome = "assembled", batch = ?candidate.id(), "replica.batch.prepare.result");
                 Ok(Some(candidate))
             }
             Ok(None) => Ok(None),
             Err(error) => {
                 self.invalidate();
+                #[cfg(feature = "profiling")]
+                tracing::info!(target: "verdantor::profiling", subscription = ?self.subscription, outcome = "invalidated", error = %error, "replica.batch.prepare.result");
                 Err(error)
             }
         }
@@ -1021,6 +1096,15 @@ impl Replica {
         if !resolved || pending.chunks.len() != manifest.required().len() {
             return Ok(None);
         }
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(
+            target: "verdantor::profiling",
+            "replica.batch.assemble",
+            subscription = ?self.subscription,
+            batch = ?manifest.id(),
+            commit_point = ?manifest.change().target(),
+        )
+        .entered();
         self.confirmed.directory.check_candidate_capacity(
             manifest,
             pending.chunks.values().filter_map(PendingChunk::ready),
@@ -1058,6 +1142,15 @@ impl Replica {
             )?;
         }
         directory.check_capacity(self.limits)?;
+        #[cfg(feature = "profiling")]
+        tracing::info!(
+            target: "verdantor::profiling",
+            subscription = ?self.subscription,
+            batch = ?manifest.id(),
+            commit_point = ?manifest.change().target(),
+            outcome = "assembled",
+            "replica.batch.assemble.result",
+        );
         Ok(Some(PreparedBatch {
             marker: Arc::new(()),
             base: Arc::clone(&self.confirmed),
@@ -1084,19 +1177,35 @@ impl Replica {
         candidate: PreparedBatch,
         now: Instant,
     ) -> Result<AdoptOutcome, ReplicaError> {
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(
+            target: "verdantor::profiling",
+            "replica.batch.adopt",
+            subscription = ?self.subscription,
+            batch = ?candidate.batch,
+        )
+        .entered();
         if !self.active(candidate.batch)
             || !Weak::ptr_eq(&self.prepared, &Arc::downgrade(&candidate.marker))
             || !Arc::ptr_eq(&self.confirmed, &candidate.base)
         {
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", subscription = ?self.subscription, batch = ?candidate.batch, outcome = "stale_candidate", "replica.batch.adopt.result");
             return Ok(AdoptOutcome::Stale);
         }
         if self.expire(now) {
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", subscription = ?self.subscription, batch = ?candidate.batch, outcome = "timed_out", "replica.batch.adopt.result");
             return Err(ReplicaError::TimedOut);
         }
         let Some(pending) = self.pending.remove(&candidate.batch.serial().get()) else {
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", subscription = ?self.subscription, batch = ?candidate.batch, outcome = "missing_pending_batch", "replica.batch.adopt.result");
             return Ok(AdoptOutcome::Stale);
         };
         let Some(manifest) = pending.manifest else {
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", subscription = ?self.subscription, batch = ?candidate.batch, outcome = "missing_manifest", "replica.batch.adopt.result");
             return Ok(AdoptOutcome::Stale);
         };
         match manifest.change() {
@@ -1113,6 +1222,8 @@ impl Replica {
         self.confirmed = candidate.view;
         self.prepared = Weak::new();
         self.state = SyncState::Following;
+        #[cfg(feature = "profiling")]
+        tracing::info!(target: "verdantor::profiling", subscription = ?self.subscription, outcome = "installed", batch = ?candidate.batch, "replica.batch.adopt.result");
         Ok(AdoptOutcome::Applied(candidate.batch))
     }
 
@@ -1354,6 +1465,47 @@ mod tests {
     use world_state::{GenerationId, RunEpoch, WorldId};
 
     use super::*;
+
+    #[cfg(feature = "profiling")]
+    #[derive(Clone)]
+    struct ProfilingCapture(Arc<std::sync::Mutex<Vec<String>>>);
+
+    #[cfg(feature = "profiling")]
+    impl<S> tracing_subscriber::Layer<S> for ProfilingCapture
+    where
+        S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
+    {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            _id: &tracing::span::Id,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            use tracing::field::Visit;
+
+            #[derive(Default)]
+            struct Fields(String);
+            impl Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    use std::fmt::Write as _;
+                    let _ = write!(self.0, "{}={value:?};", field.name());
+                }
+            }
+
+            let mut fields = Fields::default();
+            attrs.record(&mut fields);
+            self.0.lock().unwrap().push(format!(
+                "span:{}:{}:{}",
+                attrs.metadata().target(),
+                attrs.metadata().name(),
+                fields.0,
+            ));
+        }
+    }
 
     thread_local! {
         pub(super) static CANDIDATE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2500,5 +2652,55 @@ mod tests {
             }
             assert_accounting(&replica);
         }
+    }
+
+    // scoped subscriber 在真实收包、装配和采用调用中观察到关联身份。
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn scoped_subscriber_observes_replica_batch_lifecycle() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let _no_subscriber = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber =
+            tracing_subscriber::registry().with(ProfilingCapture(Arc::clone(&records)));
+        tracing::subscriber::with_default(subscriber, || {
+            let now = Instant::now();
+            let subscription = subscription(1);
+            let snapshot = snapshot(0, false);
+            let mut replica = Replica::new(
+                run(),
+                Arc::new(compile(&[]).unwrap()),
+                subscription,
+                limits(),
+            );
+            replica
+                .receive_control(
+                    ServerControl::Manifest(manifest(subscription, 1, &[0])),
+                    now,
+                )
+                .unwrap();
+            replica
+                .receive_chunk(
+                    ChunkResult {
+                        batch: batch(subscription, 1),
+                        update: ChunkUpdate::full(snapshot),
+                    },
+                    now,
+                )
+                .unwrap();
+            let candidate = replica.prepare(now).unwrap().unwrap();
+            assert_eq!(
+                replica.adopt(candidate, now),
+                Ok(AdoptOutcome::Applied(batch(subscription, 1)))
+            );
+        });
+        let records = records.lock().unwrap().join("\n");
+        assert!(records.contains("verdantor::profiling:replica.receive.control"));
+        assert!(records.contains("verdantor::profiling:replica.receive.chunk"));
+        assert!(records.contains("verdantor::profiling:replica.batch.prepare"));
+        assert!(records.contains("verdantor::profiling:replica.batch.adopt"));
+        assert!(records.contains("subscription="));
+        assert!(records.contains("batch="));
     }
 }

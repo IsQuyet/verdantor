@@ -55,13 +55,60 @@ struct Inputs {
     exiting: Vec<ChunkKey>,
 }
 
-fn main() {
+fn main() -> Result<(), std::io::Error> {
     eprintln!(
         "目录条目大小：HeldEntry={} B，ChunkSnapshot={} B",
         size_of::<HeldEntry>(),
         size_of::<ChunkSnapshot>(),
     );
+    #[cfg(feature = "tracy")]
+    {
+        use std::time::{Duration, Instant};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_tracy::TracyLayer::new(TracyConfig::default()));
+        tracing::subscriber::set_global_default(subscriber)
+            .map_err(|_| std::io::Error::other("副本基准的剖析订阅器已被安装"))?;
+        let started = Instant::now();
+        while !tracing_tracy::client::Client::is_connected() {
+            if started.elapsed() >= Duration::from_secs(30) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "等待本机 Tracy 采集器连接超过 30 秒",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[cfg(feature = "tracy")]
+    let _benchmark_span =
+        tracing::info_span!(target: "verdantor::profiling", "replica.bench.directory").entered();
     divan::main();
+    Ok(())
+}
+
+#[cfg(feature = "tracy")]
+#[derive(Default)]
+struct TracyConfig {
+    fields: tracing_subscriber::fmt::format::DefaultFields,
+}
+
+#[cfg(feature = "tracy")]
+impl tracing_tracy::Config for TracyConfig {
+    type Formatter = tracing_subscriber::fmt::format::DefaultFields;
+
+    fn formatter(&self) -> &Self::Formatter {
+        &self.fields
+    }
+
+    fn format_fields_in_zone_name(&self) -> bool {
+        false
+    }
+
+    fn stack_depth(&self, _metadata: &tracing::Metadata<'_>) -> u16 {
+        0
+    }
 }
 
 fn hasher() -> RandomState {

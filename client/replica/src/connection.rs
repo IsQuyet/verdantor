@@ -578,19 +578,38 @@ impl ClientSession {
         candidate: PreparedBatch,
         now: Instant,
     ) -> Result<AdoptOutcome, ReplicaError> {
+        #[cfg(feature = "profiling")]
+        let profile_batch = candidate.id();
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(
+            target: "verdantor::profiling",
+            "replica.group.adopt",
+            group = ?id,
+            subscription = ?profile_batch.subscription(),
+            batch = ?profile_batch,
+        )
+        .entered();
         if self
             .audit
             .as_ref()
             .is_some_and(|audit| audit.group == Some(id))
         {
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", group = ?id, subscription = ?profile_batch.subscription(), batch = ?profile_batch, outcome = "audit_frozen", "replica.group.adopt.result");
             return Ok(AdoptOutcome::Stale);
         }
         let fact = Fact::Installed {
             batch: candidate.id(),
             discarded: candidate.discarded.clone(),
         };
-        let serial = self.next_fact.ok_or(ReplicaError::FactCapacity)?;
+        let Some(serial) = self.next_fact else {
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", group = ?id, subscription = ?profile_batch.subscription(), batch = ?profile_batch, outcome = "installed_fact_identity_exhausted", "replica.group.adopt.result");
+            return Err(ReplicaError::FactCapacity);
+        };
         if self.facts.check(&fact, self.limits).is_err() {
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", group = ?id, subscription = ?profile_batch.subscription(), batch = ?profile_batch, outcome = "installed_fact_capacity_blocked", "replica.group.adopt.result");
             return Err(ReplicaError::FactCapacity);
         }
         let result = if let Some(group) = self.groups.get_mut(&id) {
@@ -609,6 +628,16 @@ impl ClientSession {
             Err(error) => self.handle_error(id, error),
             Ok(AdoptOutcome::Stale) => {}
         }
+        #[cfg(feature = "profiling")]
+        tracing::info!(
+            target: "verdantor::profiling",
+            group = ?id,
+            subscription = ?profile_batch.subscription(),
+            batch = ?profile_batch,
+            result = ?result,
+            fact_serial = serial.get(),
+            "replica.group.adopt.result",
+        );
         result
     }
 
@@ -1048,15 +1077,74 @@ impl ClientSession {
             return Ok(SendProgress::Idle);
         };
         let control = pending.control();
+        #[cfg(feature = "profiling")]
+        let installed_receipt = match &control {
+            ClientControl::Installed { fact, batch, .. } => Some((*fact, *batch)),
+            _ => None,
+        };
+        #[cfg(feature = "profiling")]
+        let _installed_span = installed_receipt.map(|(fact, batch)| {
+            tracing::info_span!(
+                target: "verdantor::profiling",
+                "replica.installed.send",
+                subscription = ?batch.subscription(),
+                batch = ?batch,
+                fact_serial = fact.get(),
+            )
+            .entered()
+        });
         let barrier = matches!(
             control,
             ClientControl::AuditFrozen { .. } | ClientControl::AuditEnded { .. }
         );
         let notification = barrier.then(|| control.clone());
-        if !send_one(&mut self.link, control)? {
+        let sent = match send_one(&mut self.link, control) {
+            Ok(sent) => sent,
+            Err(error) => {
+                #[cfg(feature = "profiling")]
+                if let Some((fact, batch)) = installed_receipt {
+                    tracing::info!(
+                        target: "verdantor::profiling",
+                        subscription = ?batch.subscription(),
+                        batch = ?batch,
+                        fact_serial = fact.get(),
+                        outcome = "message_too_large",
+                        "replica.installed.send.result",
+                    );
+                }
+                return Err(error);
+            }
+        };
+        if !sent {
+            #[cfg(feature = "profiling")]
+            if let Some((fact, batch)) = installed_receipt {
+                tracing::info!(
+                    target: "verdantor::profiling",
+                    subscription = ?batch.subscription(),
+                    batch = ?batch,
+                    fact_serial = fact.get(),
+                    outcome = if self.status() == ConnectionStatus::Online {
+                        "capacity_blocked"
+                    } else {
+                        "disconnected"
+                    },
+                    "replica.installed.send.result",
+                );
+            }
             return Ok(SendProgress::Blocked);
         }
         self.facts.pop();
+        #[cfg(feature = "profiling")]
+        if let Some((fact, batch)) = installed_receipt {
+            tracing::info!(
+                target: "verdantor::profiling",
+                subscription = ?batch.subscription(),
+                batch = ?batch,
+                fact_serial = fact.get(),
+                outcome = "accepted_by_transport",
+                "replica.installed.send.result",
+            );
+        }
         if let Some(control) = notification {
             self.audit
                 .as_mut()
