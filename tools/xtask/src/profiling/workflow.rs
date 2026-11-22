@@ -563,11 +563,25 @@ fn observe_capture(
     collector_seconds: u64,
 ) -> Result<(), TaskError> {
     let started = Instant::now();
+    let run_limit = (options.mode == Mode::Run)
+        .then(|| {
+            options
+                .connect_seconds
+                .checked_add(options.run_seconds)
+                .map(Duration::from_secs)
+                .ok_or_else(|| TaskError::Profiling("应用握手与运行预算相加溢出".into()))
+        })
+        .transpose()?;
+    if options.mode == Mode::Run && application.is_none() {
+        return Err(TaskError::Profiling("应用未启动，无法监督本次运行".into()));
+    }
     let mut connected_at = None;
     let result = (|| {
         loop {
             budget.check()?;
-            if connected_at.is_none() && native::connected(output)? {
+            // 已有进程的 capture 路径仍要求实时日志可见；run 的握手由应用合同约束。
+            if options.mode == Mode::Capture && connected_at.is_none() && native::connected(output)?
+            {
                 connected_at = Some(Instant::now());
                 session.connected = true;
             }
@@ -587,21 +601,22 @@ fn observe_capture(
                 }
                 break;
             }
-            if connected_at.is_none()
+            if options.mode == Mode::Capture
+                && connected_at.is_none()
                 && started.elapsed() >= Duration::from_secs(options.connect_seconds)
             {
                 return Err(TaskError::Profiling(
                     "collector 连接超时，未取得原生握手证据".into(),
                 ));
             }
-            if connected_at.is_some_and(|at| {
-                at.elapsed()
-                    >= Duration::from_secs(if options.mode == Mode::Run {
-                        options.run_seconds
-                    } else {
-                        collector_seconds.saturating_add(options.finish_seconds)
-                    })
-            }) {
+            if run_limit.is_some_and(|limit| started.elapsed() >= limit)
+                || connected_at.is_some_and(|at| {
+                    at.elapsed()
+                        >= Duration::from_secs(
+                            collector_seconds.saturating_add(options.finish_seconds),
+                        )
+                })
+            {
                 return Err(TaskError::Profiling(
                     if options.mode == Mode::Run {
                         "应用运行超时"

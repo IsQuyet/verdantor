@@ -233,12 +233,36 @@ fn connection_timeout_cleans_both_owned_processes() {
     let report = fixture.report();
     assert_eq!(report["succeeded"], false);
     assert_eq!(report["session"]["connected"], false);
+    assert_eq!(report["program_exit_success"], false);
     assert!(
-        report["session"]["orchestration_failures"]
-            .to_string()
-            .contains("连接超时")
+        fs::read_to_string(fixture.output.join("application.stderr.log"))
+            .unwrap()
+            .contains("application handshake timed out")
     );
     fixture.assert_logs();
+}
+
+// collector日志只在退出时落盘，已完成握手的应用仍能越过连接预算正常结束。
+#[test]
+fn buffered_collector_output_does_not_terminate_a_connected_application() {
+    let fixture = Fixture::new("buffered-collector");
+    let result = fixture.run(&[]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = fixture.report();
+    assert_eq!(report["session"]["connected"], true);
+    assert!(report["session"]["connected_elapsed_seconds"].is_null());
+    assert_eq!(report["program_exit_success"], true);
+    assert_eq!(report["lifecycle_complete"], true);
+    assert!(
+        report["session"]["orchestration_failures"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 // 应用运行超时与collector收尾超时分别保留，部分产物保持失败状态。

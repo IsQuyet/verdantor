@@ -142,7 +142,18 @@ fn app(root: &Path, args: &[String], mode: &str) {
             thread::sleep(Duration::from_secs(1));
         }
     }
-    wait_for(&root.join("connected"));
+    let wait = Duration::from_millis(env::var("FIXTURE_CONNECT_WAIT").unwrap().parse().unwrap());
+    let started = Instant::now();
+    while !root.join("connected").exists() {
+        if started.elapsed() >= wait {
+            eprintln!("fixture: application handshake timed out");
+            process::exit(8);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if mode == "buffered-collector" {
+        thread::sleep(Duration::from_millis(900));
+    }
     if matches!(
         mode,
         "runtime-timeout" | "collector-interrupted" | "attached" | "descendant-timeout"
@@ -176,8 +187,13 @@ fn capture(root: &Path, args: &[String], mode: &str) {
     if mode == "connection-timeout" {
         thread::sleep(Duration::from_secs(60));
     }
-    println!("Connecting to 127.0.0.1...\nTimer resolution: 1 ns");
-    io::stdout().flush().unwrap();
+    if mode != "buffered-collector" {
+        println!("Connecting to 127.0.0.1...\nTimer resolution: 1 ns");
+        io::stdout().flush().unwrap();
+    }
+    if mode == "buffered-collector" {
+        thread::sleep(Duration::from_millis(400));
+    }
     fs::write(root.join("connected"), "yes").unwrap();
     if mode == "collector-interrupted" {
         thread::sleep(Duration::from_millis(150));
@@ -208,6 +224,9 @@ fn capture(root: &Path, args: &[String], mode: &str) {
         },
     )
     .unwrap();
+    if mode == "buffered-collector" {
+        println!("Connecting to 127.0.0.1...\nTimer resolution: 1 ns");
+    }
     println!("Saving trace... done!\nTrace size 13 bytes");
 }
 
