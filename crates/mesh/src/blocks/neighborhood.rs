@@ -226,6 +226,29 @@ impl BlockNeighborhood {
         Ok(self.shape_with(index, sources)?.map(CompiledShape::boxes))
     }
 
+    /// 探测仅覆盖候选闭盒触及的 Brick，任何未绑定或越界情形均留给原查询诊断。
+    pub(crate) fn proves_air_box(&self, lower: [i32; 3], upper: [i32; 3]) -> bool {
+        if (0..3).any(|axis| {
+            lower[axis] < -1 || upper[axis] > space::CHUNK_EDGE_I32 || lower[axis] > upper[axis]
+        }) {
+            return false;
+        }
+        crate::block_air::brick_cells(lower, upper).all(|index| {
+            let Ok(pos) = self.key().origin().checked_offset(index.map(i64::from)) else {
+                return false;
+            };
+            let Some(snapshot) = self.snapshot(ChunkKey::containing(pos)) else {
+                return false;
+            };
+            crate::block_air::brick_is_air(
+                &snapshot
+                    .data()
+                    .data()
+                    .block_brick(ChunkIndex::containing(pos).split().0),
+            )
+        })
+    }
+
     pub(crate) fn snapshot_count(&self) -> usize {
         1 + self.neighbors.iter().flatten().count()
     }

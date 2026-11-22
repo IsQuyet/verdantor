@@ -11,10 +11,12 @@ use content::{
 };
 use divan::{Bencher, black_box};
 use mesh::{
-    BlockNeighborhood, BlockScratch, CubeNeighborhood, CubeScratch, block_mesh, greedy_cubes,
+    BlockNeighborhood, BlockScratch, ChunkNeighborhood, ContactScratch, CubeNeighborhood,
+    CubeScratch, NaturalMesh, SurfaceScratch, block_mesh, contact_surface, greedy_cubes,
+    surface_nets,
 };
 use space::{ChunkKey, SpaceId};
-use voxel::{BlockId, ChunkData, Lookup, VoxelSample};
+use voxel::{BlockId, ChunkData, Lookup, NaturalSample, VoxelSample};
 use world_state::{ChunkSnapshot, GenerationId, RunEpoch, WorldId, WorldRun};
 
 #[derive(Debug, Clone, Copy)]
@@ -26,6 +28,14 @@ enum Fixture {
     Template,
     Wall,
     Checker,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ContactFixture {
+    Air,
+    Solid,
+    Template,
+    Disjoint,
 }
 
 mod support;
@@ -69,6 +79,7 @@ fn content() -> Arc<content::CompiledContent> {
             dependencies: vec![],
         },
         definitions: vec![
+            define("bench:rock", DefinitionBody::Natural { appearance: None }),
             define(
                 "bench:albedo",
                 DefinitionBody::Texture {
@@ -216,6 +227,88 @@ fn measure_blocks(bencher: Bencher, fixture: Fixture) {
         )
         .unwrap()
     });
+}
+
+fn contact_input(fixture: ContactFixture) -> (ChunkNeighborhood, BlockNeighborhood, NaturalMesh) {
+    let content = content();
+    let rock = NonZeroU16::new(content.natural_id("bench:rock").unwrap().0).unwrap();
+    let cube = content.block_id("bench:cube").unwrap();
+    let template = content.block_id("bench:template").unwrap();
+    let root = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+    let run = WorldRun {
+        world: WorldId::new(uuid::Uuid::from_u128(1)),
+        epoch: RunEpoch::FIRST,
+    };
+    let lookup = |key: ChunkKey| {
+        Lookup::Known(ChunkSnapshot::baseline(
+            run,
+            key,
+            GenerationId::from_hash(blake3::hash(b"contact-bench-v1")),
+            ContentChunk::new(
+                Arc::clone(&content),
+                ChunkData::from_fn(|index| {
+                    let local = std::array::from_fn::<_, 3, _>(|axis| {
+                        space::CHUNK_EDGE * key.coords()[axis] + i64::from(index.coords()[axis])
+                    });
+                    let block = match fixture {
+                        ContactFixture::Solid if key == root && local[1] >= 15 => cube,
+                        ContactFixture::Template if local == [16, 15, 16] => template,
+                        ContactFixture::Disjoint if local == [16, 24, 16] => cube,
+                        _ => BlockId(0),
+                    };
+                    VoxelSample {
+                        natural: NaturalSample::from_density(
+                            u8::try_from((128 + 8 * (2 * local[1] + 1) - 248).clamp(0, 255))
+                                .unwrap(),
+                            rock,
+                        ),
+                        block,
+                        ..VoxelSample::AIR
+                    }
+                }),
+            )
+            .unwrap(),
+        ))
+    };
+    let natural = ChunkNeighborhood::gather(root, lookup).unwrap();
+    let blocks = BlockNeighborhood::gather(root, lookup).unwrap();
+    let mesh = surface_nets(&natural, &mut SurfaceScratch::default()).unwrap();
+    (natural, blocks, mesh)
+}
+
+fn measure_contact(bencher: Bencher, fixture: ContactFixture) {
+    let (natural, blocks, mesh) = contact_input(fixture);
+    let mut scratch = ContactScratch::default();
+    bencher.bench_local(|| {
+        contact_surface(
+            black_box(&natural),
+            black_box(&blocks),
+            black_box(&mesh),
+            black_box(&mut scratch),
+            usize::MAX,
+        )
+        .unwrap()
+    });
+}
+
+#[divan::bench(sample_count = 100)]
+fn contact_air(bencher: Bencher) {
+    measure_contact(bencher, ContactFixture::Air);
+}
+
+#[divan::bench(sample_count = 100)]
+fn contact_solid(bencher: Bencher) {
+    measure_contact(bencher, ContactFixture::Solid);
+}
+
+#[divan::bench(sample_count = 100)]
+fn contact_template(bencher: Bencher) {
+    measure_contact(bencher, ContactFixture::Template);
+}
+
+#[divan::bench(sample_count = 100)]
+fn contact_disjoint(bencher: Bencher) {
+    measure_contact(bencher, ContactFixture::Disjoint);
 }
 
 #[divan::bench(sample_count = 100)]

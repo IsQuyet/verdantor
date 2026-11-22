@@ -203,6 +203,61 @@ fn scoped_profile_distinguishes_air_proof_fallback_count_and_fill() {
     }
 }
 
+// 接触仍逐三角扫描，实际空气证明命中后逐格形状查询为零且复用几何 Arc。
+#[test]
+fn scoped_contact_reports_actual_air_domains_without_shape_queries() {
+    let _interest = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let content = natural_content();
+    let rock = std::num::NonZeroU16::new(content.natural_id("test:rock").unwrap().0).unwrap();
+    let lookup = |key: space::ChunkKey| {
+        Lookup::Known(ChunkSnapshot::baseline(
+            run(),
+            key,
+            GenerationId::from_hash(blake3::hash(b"contact-profiling")),
+            ContentChunk::new(
+                Arc::clone(&content),
+                ChunkData::from_fn(|index| {
+                    let y = space::CHUNK_EDGE * key.coords()[1] + i64::from(index.coords()[1]);
+                    voxel::VoxelSample {
+                        natural: voxel::NaturalSample::from_density(
+                            u8::try_from((128 + 8 * (2 * y + 1) - 248).clamp(0, 255)).unwrap(),
+                            rock,
+                        ),
+                        ..VoxelSample::AIR
+                    }
+                }),
+            )
+            .unwrap(),
+        ))
+    };
+    let natural = ChunkNeighborhood::gather(root(), lookup).unwrap();
+    let blocks = BlockNeighborhood::gather(root(), lookup).unwrap();
+    let before = surface_nets(&natural, &mut SurfaceScratch::default()).unwrap();
+    let triangles = before.geometry().indices().len() / 3;
+    assert!(triangles > 0);
+    let capture = Capture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        let after = mesh::contact_surface(
+            &natural,
+            &blocks,
+            &before,
+            &mut mesh::ContactScratch::default(),
+            usize::MAX,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(before.geometry(), after.geometry()));
+    });
+    let text = capture.0.lock().unwrap().clone();
+    let work = text
+        .lines()
+        .find(|line| line.contains("message=mesh.contact.scan.complete"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(work.contains(&format!("triangles={triangles}")), "{text}");
+    assert!(work.contains(&format!("air_domains={triangles}")), "{text}");
+    assert!(work.contains("shape_cells=0"), "{text}");
+}
+
 fn emit_scoped_probe() {
     let _span = tracing::info_span!(target: "verdantor::profiling", "mesh.profiling.scoped_probe", identity = 7_u64).entered();
     tracing::info!(target: "verdantor::profiling", identity = 7_u64, "mesh.profiling.scoped_probe.complete");

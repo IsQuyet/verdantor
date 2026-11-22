@@ -15,6 +15,7 @@ use super::{
 ///
 /// 不改密度、不扩张 Template，也不制造硬表面或封口。共面正面积重叠由硬几何获胜，
 /// 交线保留为剩余自然三角面的边界。结果仍是同一种 `NaturalMesh`，显示与碰撞可共用。
+/// 候选闭盒触及的 Brick 全为空时，登记相同空气依赖并跳过逐格形状查询。
 /// 无正面积裁剪时复用原几何 Arc，已查询为空气的候选 Brick 仍是依赖。
 ///
 /// `max_output_bytes` 共同限制结果可达 Rust 载荷和 `scratch` 保留的动态工作缓冲，
@@ -82,6 +83,10 @@ fn contact_attempt(
         fixed: NaturalMesh::fixed_bytes(&sources).saturating_add(planned),
         reads: planned,
         limit: max_output_bytes,
+        #[cfg(feature = "profiling")]
+        air_domains: 0,
+        #[cfg(feature = "profiling")]
+        shape_cells: 0,
     };
     scratch.reset(max_output_bytes.saturating_sub(budget.fixed));
     budget.check(scratch, &MeshBuilder::default(), 0)?;
@@ -123,7 +128,7 @@ fn contact_attempt(
 
     for indices in mesh.geometry().indices().chunks_exact(3) {
         let triangle = original_triangle(mesh, indices)?;
-        collect_boxes(blocks, triangle, scratch, &mut budget, &output, &mut reads)?;
+        collect_boxes::<true>(blocks, triangle, scratch, &mut budget, &output, &mut reads)?;
         scratch.fragments.clear();
         scratch.next.clear();
         let used = budget.used(scratch, &output);
@@ -162,7 +167,7 @@ fn scan_contacts<'input>(
     let mut changes = false;
     for indices in mesh.geometry().indices().chunks_exact(3) {
         let triangle = original_triangle(mesh, indices)?;
-        collect_boxes(
+        collect_boxes::<true>(
             blocks,
             triangle,
             scratch,
@@ -178,6 +183,8 @@ fn scan_contacts<'input>(
             changes = true;
         }
     }
+    #[cfg(feature = "profiling")]
+    tracing::info!(target: "verdantor::profiling", key = ?blocks.key(), triangles = mesh.geometry().indices().len() / 3, air_domains = budget.air_domains, shape_cells = budget.shape_cells, "mesh.contact.scan.complete");
     Ok(changes)
 }
 
@@ -186,6 +193,10 @@ struct Budget {
     fixed: usize,
     reads: usize,
     limit: usize,
+    #[cfg(feature = "profiling")]
+    air_domains: usize,
+    #[cfg(feature = "profiling")]
+    shape_cells: usize,
 }
 
 impl Budget {
@@ -229,7 +240,7 @@ fn original_triangle(mesh: &NaturalMesh, indices: &[u32]) -> Result<Triangle, Me
     clippy::cast_possible_truncation,
     reason = "原始自然三角形范围在固定的 [-0.5, 32.5] 局部边带内，floor/ceil 为有界整数"
 )]
-fn collect_boxes<'input>(
+fn collect_boxes<'input, const AIR_PROOF: bool>(
     blocks: &'input BlockNeighborhood,
     triangle: Triangle,
     scratch: &mut ContactScratch,
@@ -244,11 +255,32 @@ fn collect_boxes<'input>(
     // 闭盒相交包含整数坐标两侧的格，不能漏掉 min 恰在上一格盒的 max 上的共面片。
     let lower = bounds.min().map(|value| value.ceil() as i32 - 1);
     let upper = bounds.max().map(|value| value.floor() as i32);
+    // false 仅在单元测试实例化，用原逐格收集作为独立对照。
+    if AIR_PROOF && blocks.proves_air_box(lower, upper) {
+        #[cfg(feature = "profiling")]
+        {
+            budget.air_domains += 1;
+        }
+        for index in crate::block_air::brick_cells(lower, upper) {
+            let recorded = sources.recorded_bricks();
+            blocks.block_with(index, sources)?;
+            if sources.recorded_bricks() != recorded {
+                budget.fixed =
+                    NaturalMesh::fixed_bytes(sources.manifest()).saturating_add(budget.reads);
+                budget.check(scratch, output, 0)?;
+            }
+        }
+        return Ok(());
+    }
     for z in lower[2]..=upper[2] {
         for y in lower[1]..=upper[1] {
             for x in lower[0]..=upper[0] {
                 let index = [x, y, z];
                 let recorded = sources.recorded_bricks();
+                #[cfg(feature = "profiling")]
+                {
+                    budget.shape_cells += 1;
+                }
                 let boxes = blocks.shape_boxes_with(index, sources)?;
                 // 只在首次读取冻结 Brick 后更新来源计费，重复格查询不遍历载荷。
                 if sources.recorded_bricks() != recorded {
@@ -349,4 +381,233 @@ fn interpolated_normal(
         let length = length_squared.sqrt();
         normal.map(|value| value / length)
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, sync::Arc};
+
+    use content::{ContentChunk, PackSource, SOURCE_FORMAT_VERSION, compile};
+    use space::{ChunkKey, SpaceId, WorldPos};
+    use voxel::{BlockId, BrickIndex, BrickPosition, ChunkData, ChunkIndex, Lookup, VoxelSample};
+    use world_state::{
+        ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch,
+        SourceManifest, SourceReadSession, WorldId, WorldRun,
+    };
+
+    use super::{Budget, collect_boxes};
+    use crate::{
+        BlockNeighborhood, ContactScratch, MeshError, NaturalMesh,
+        contact::clip::{Point, Triangle},
+        geometry::MeshBuilder,
+    };
+
+    struct Collected {
+        sources: SourceManifest,
+        boxes: Vec<([u64; 3], [u64; 3])>,
+        used: usize,
+    }
+
+    fn snapshots(
+        key: ChunkKey,
+        uncompacted: bool,
+        solid: bool,
+    ) -> HashMap<ChunkKey, ChunkSnapshot> {
+        let content = Arc::new(compile(&[PackSource::parse(
+            &format!(r#"{{"format_version":{SOURCE_FORMAT_VERSION},"id":"test","dependencies":[]}}"#),
+            r#"[
+                {"operation":"define","id":"test:paint","definition":{"kind":"texture","source":{"kind":"solid","size":[1,1],"color":[128,64,32,255]}}},
+                {"operation":"define","id":"test:surface","definition":{"kind":"surface","albedo":"test:paint"}},
+                {"operation":"define","id":"test:cube","definition":{"kind":"cube","faces":["test:surface","test:surface","test:surface","test:surface","test:surface","test:surface"],"period":{"cells":1,"repeats":1}}}
+            ]"#,
+        ).unwrap()]).unwrap());
+        let cube = content.block_id("test:cube").unwrap();
+        let mut data = ChunkData::uniform(VoxelSample {
+            block: if solid { cube } else { BlockId(0) },
+            ..VoxelSample::AIR
+        });
+        if uncompacted {
+            let mut edit = data.edit();
+            for position in BrickPosition::all() {
+                let index = ChunkIndex::from_brick(position, BrickIndex::all().next().unwrap());
+                edit.set_block(index, cube);
+                edit.set_block(index, BlockId(0));
+            }
+            data = edit.finish();
+        }
+        let mut snapshots = HashMap::new();
+        BlockNeighborhood::gather(key, |requested| {
+            let snapshot = ChunkSnapshot::baseline(
+                WorldRun {
+                    world: WorldId::new(uuid::Uuid::from_u128(100)),
+                    epoch: RunEpoch::FIRST,
+                },
+                requested,
+                GenerationId::from_hash(blake3::hash(b"contact-reference")),
+                ContentChunk::new(Arc::clone(&content), data.clone()).unwrap(),
+            );
+            snapshots.insert(requested, snapshot.clone());
+            Lookup::Known(snapshot)
+        })
+        .unwrap();
+        snapshots
+    }
+
+    fn triangle(positions: [[f64; 3]; 3]) -> Triangle {
+        positions.map(|position| Point {
+            position,
+            weights: [0.0; 3],
+            original: None,
+        })
+    }
+
+    fn collect<const AIR_PROOF: bool>(
+        blocks: &BlockNeighborhood,
+        triangle: Triangle,
+        limit: usize,
+    ) -> Result<Collected, MeshError> {
+        let mut scratch = ContactScratch::default();
+        let mut sources = blocks.new_sources();
+        let planned =
+            SourceReadSession::reserved_memory_usage(blocks.snapshot_count()).total_bytes();
+        let mut budget = Budget {
+            fixed: NaturalMesh::fixed_bytes(&sources).saturating_add(planned),
+            reads: planned,
+            limit,
+            #[cfg(feature = "profiling")]
+            air_domains: 0,
+            #[cfg(feature = "profiling")]
+            shape_cells: 0,
+        };
+        scratch.reset(limit.saturating_sub(budget.fixed));
+        budget.check(&scratch, &MeshBuilder::default(), 0)?;
+        let mut reads = sources.read_session();
+        reads.reserve_inputs(blocks.snapshot_count());
+        budget.reads = reads.memory_usage().total_bytes();
+        budget.fixed = NaturalMesh::fixed_bytes(reads.manifest()).saturating_add(budget.reads);
+        budget.check(&scratch, &MeshBuilder::default(), 0)?;
+        collect_boxes::<AIR_PROOF>(
+            blocks,
+            triangle,
+            &mut scratch,
+            &mut budget,
+            &MeshBuilder::default(),
+            &mut reads,
+        )?;
+        let boxes = scratch
+            .boxes
+            .iter()
+            .map(|solid| (solid.min.map(f64::to_bits), solid.max.map(f64::to_bits)))
+            .collect();
+        Ok(Collected {
+            sources,
+            boxes,
+            used: budget.used(&scratch, &MeshBuilder::default()),
+        })
+    }
+
+    // 空证明和原逐格收集具有同一盒、来源首次增长预算及逐 Brick 失效关系。
+    #[test]
+    fn air_candidates_match_original_collection_sources_and_exact_budgets() {
+        let key = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        for uncompacted in [false, true] {
+            let snapshots = snapshots(key, uncompacted, false);
+            let blocks =
+                BlockNeighborhood::gather(key, |key| Lookup::Known(snapshots[&key].clone()))
+                    .unwrap();
+            for positions in [
+                [[7.5, 8.0, 7.5], [8.5, 8.0, 7.5], [7.5, 8.0, 8.5]],
+                [[-0.5; 3], [32.5, -0.5, 32.5], [-0.5, 32.5, 32.5]],
+                [[8.0; 3], [9.0, 8.0, 8.0], [8.0, 8.0, 9.0]],
+            ] {
+                let triangle = triangle(positions);
+                let actual = collect::<true>(&blocks, triangle, usize::MAX).unwrap();
+                let reference = collect::<false>(&blocks, triangle, usize::MAX).unwrap();
+                assert_eq!(actual.boxes, reference.boxes);
+                assert_eq!(actual.used, reference.used);
+                assert_eq!(actual.sources.len(), reference.sources.len());
+                for limit in [actual.used, actual.used - 1] {
+                    let a = collect::<true>(&blocks, triangle, limit);
+                    let b = collect::<false>(&blocks, triangle, limit);
+                    match (a, b) {
+                        (Ok(a), Ok(b)) => assert_eq!((a.boxes, a.used), (b.boxes, b.used)),
+                        (Err(a), Err(b)) => assert_eq!(a, b),
+                        _ => panic!("预算结果不一致: {limit}"),
+                    }
+                }
+                for (&changed_key, baseline) in &snapshots {
+                    for position in BrickPosition::all() {
+                        let sequence = CommitSeq::new(1);
+                        let changed = ChunkSnapshot::new(
+                            changed_key,
+                            baseline.generation(),
+                            baseline.data().clone(),
+                            [
+                                ColumnVersion::BASELINE,
+                                ColumnVersion::from_commit(sequence),
+                                ColumnVersion::BASELINE,
+                            ],
+                            CommitPoint::new(baseline.changed_at().run(), sequence),
+                            baseline
+                                .brick_changes()
+                                .advanced(sequence, [0, 1 << position.linear(), 0])
+                                .unwrap(),
+                        )
+                        .unwrap();
+                        let lookup = |key| {
+                            Lookup::Known(if key == changed_key {
+                                &changed
+                            } else {
+                                &snapshots[&key]
+                            })
+                        };
+                        assert_eq!(
+                            actual.sources.matches(lookup),
+                            reference.sources.matches(lookup),
+                            "{changed_key:?}/{position:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 无法证明的实体、未绑定 corner、越界及开放世界端点均保留原收集与失败顺序。
+    #[test]
+    fn proof_fallback_preserves_solid_candidates_missing_corners_and_world_edges() {
+        let root = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+        for key in [
+            root,
+            ChunkKey::containing(WorldPos::new(SpaceId(1), [i64::MIN; 3])),
+            ChunkKey::containing(WorldPos::new(SpaceId(1), [i64::MAX; 3])),
+        ] {
+            for solid in [false, true] {
+                let snapshots = snapshots(key, false, solid);
+                for faces in [false, true] {
+                    let lookup = |key| Lookup::Known(snapshots[&key].clone());
+                    let blocks = if faces {
+                        BlockNeighborhood::gather_faces(key, lookup)
+                    } else {
+                        BlockNeighborhood::gather(key, lookup)
+                    }
+                    .unwrap();
+                    for positions in [
+                        [[-0.5; 3], [0.5, -0.5, -0.5], [-0.5, 0.5, -0.5]],
+                        [[8.0; 3], [9.0, 8.0, 8.0], [8.0, 8.0, 9.0]],
+                        [[32.0; 3], [32.5, 32.0, 32.0], [32.0, 32.0, 32.5]],
+                        [[-1.5; 3], [-0.5, -1.5, -1.5], [-1.5, -0.5, -1.5]],
+                    ] {
+                        let triangle = triangle(positions);
+                        let a = collect::<true>(&blocks, triangle, usize::MAX);
+                        let b = collect::<false>(&blocks, triangle, usize::MAX);
+                        match (a, b) {
+                            (Ok(a), Ok(b)) => assert_eq!((a.boxes, a.used), (b.boxes, b.used)),
+                            (Err(a), Err(b)) => assert_eq!(a, b),
+                            _ => panic!("原收集与证明回退结果不一致"),
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
