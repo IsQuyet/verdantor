@@ -95,21 +95,32 @@ impl Fixture {
     }
 
     pub(super) fn run(&self, action: &str, extra: &[&str]) -> Output {
+        self.run_mode(action, "none", extra)
+    }
+
+    pub(super) fn run_mode(&self, action: &str, mode: &str, extra: &[&str]) -> Output {
+        self.command()
+            .args(["issue", action, "--input"])
+            .arg(&self.input)
+            .args(["--version-mode", mode])
+            .args(extra)
+            .output()
+            .unwrap()
+    }
+
+    pub(super) fn command(&self) -> Command {
         let mut paths = vec![self.tools.clone()];
         paths.extend(std::env::split_paths(
             &std::env::var_os("PATH").unwrap_or_default(),
         ));
-        Command::new(env!("CARGO_BIN_EXE_xtask"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
+        command
             .current_dir(&self.repository)
             .env("PATH", std::env::join_paths(paths).unwrap())
             .env("GH_TOKEN", "fixture-not-a-real-token")
             .env("GITHUB_TOKEN", "fixture-not-a-real-token")
-            .env("GH_REPO", "wrong-owner/wrong-repository")
-            .args(["issue", action, "--input"])
-            .arg(&self.input)
-            .args(extra)
-            .output()
-            .unwrap()
+            .env("GH_REPO", "wrong-owner/wrong-repository");
+        command
     }
 
     pub(super) fn git(&self, args: &[&str]) -> String {
@@ -139,8 +150,7 @@ pub(super) fn valid_input() -> Value {
         "type": "Bug",
         "source": "运行时观察",
         "verification": "已观察到，尚未稳定复现",
-        "description": "移动过程中观察到一次停顿，尚未定位。",
-        "discoverer": "原发现者：未知；恢复线索：未知"
+        "description": "移动过程中观察到一次停顿，尚未定位。"
     })
 }
 

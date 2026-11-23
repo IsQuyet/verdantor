@@ -7,7 +7,7 @@ use serde::{
 
 use super::{
     form::{Form, single_line},
-    git::Snapshot,
+    version::Version,
 };
 use crate::error::TaskError;
 
@@ -42,7 +42,7 @@ impl<'de> Deserialize<'de> for UniqueFields {
 }
 
 impl Input {
-    pub(super) fn load(path: &Path, form: &Form) -> Result<Self, TaskError> {
+    pub(super) fn load(path: &Path, form: &Form, version: &Version) -> Result<Self, TaskError> {
         let bytes = fs::read(path).map_err(|error| {
             TaskError::Issue(format!("读取输入 {} 失败：{error}", path.display()))
         })?;
@@ -61,6 +61,10 @@ impl Input {
                 return Err(TaskError::Issue(format!("表单未定义输入字段：{key}")));
             }
         }
+        let effective_version = version
+            .value(fields.get("version").map_or("", String::as_str))?
+            .to_owned();
+        fields.insert("version".into(), effective_version);
         for field in &form.body {
             field.validate_value(fields.get(&field.id).map_or("", String::as_str))?;
         }
@@ -78,7 +82,7 @@ impl Input {
             .filter(|value| !value.trim().is_empty())
     }
 
-    pub(super) fn render(&self, form: &Form, snapshot: &Snapshot) -> String {
+    pub(super) fn render(&self, form: &Form) -> String {
         let mut body = String::new();
         for field in &form.body {
             body.push_str("### ");
@@ -94,23 +98,6 @@ impl Input {
                     value
                 },
             );
-            if field.id == "environment" {
-                body.push('\n');
-                quote(
-                    &mut body,
-                    &format!(
-                        "工具采集的本次 Git 现场\nRepository: {}\nHEAD: {}\nBranch: {}\nWorking tree: {}",
-                        snapshot.repository.slug(),
-                        snapshot.head,
-                        snapshot.branch.as_deref().unwrap_or("detached HEAD"),
-                        if snapshot.dirty {
-                            "dirty（仅记录状态，未采集文件内容或 diff）"
-                        } else {
-                            "clean"
-                        }
-                    ),
-                );
-            }
             body.push('\n');
         }
         body

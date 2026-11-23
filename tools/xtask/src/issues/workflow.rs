@@ -20,38 +20,46 @@ pub(crate) fn run(directory: &Path, args: &[OsString]) -> Result<(), TaskError> 
     };
     // 此工具从不写入、移动或删除调用方的输入；每次调用都重新采集现场与读取表单。
     eprintln!("输入保留于 {}", options.input.display());
-    let snapshot = git::collect(directory)?;
-    let form = Form::load(&snapshot.root)?;
-    let input = Input::load(&options.input, &form)?;
-    let body = input.render(&form, &snapshot);
-    let github = Github::new(&snapshot.root, &snapshot.repository);
+    let root = git::root(directory)?;
+    let repository = git::repository(&root)?;
+    let form = Form::load(&root)?;
+    let version = options.version_mode.resolve(&root)?;
+    let input = Input::load(&options.input, &form, &version)?;
+    let body = input.render(&form);
+    let github = Github::new(&root, &repository);
     match options.action {
         Action::Preview => print_json(&json!({
             "status": "preview",
-            "repository": snapshot.repository.slug(),
+            "repository": repository.slug(),
             "title": input.title,
             "type": input.issue_type,
             "type_verified": false,
-            "remote_validation": "离线预览：Type、权限与仓库状态尚未经远端校验",
+            "version_mode": version.mode(),
+            "version_remote_verified": false,
+            "remote_validation": "离线预览：Type、权限、仓库状态及 head 提交可取得性尚未经远端校验",
             "body": body
         })),
         Action::Search => {
             let candidates = github.search(&input)?;
             print_json(
-                &json!({ "status": "searched", "repository": snapshot.repository.slug(), "candidates": candidates, "limit": SEARCH_LIMIT, "scope": "open_and_closed" }),
+                &json!({ "status": "searched", "repository": repository.slug(), "candidates": candidates, "limit": SEARCH_LIMIT, "scope": "open_and_closed" }),
             )
         }
         Action::Create { choose_new } => {
             github.check_create(&input.issue_type)?;
+            if let Some(head) = version.head() {
+                github.check_commit(head)?;
+            }
             let candidates = github.search(&input)?;
             if !candidates.is_empty() && !choose_new {
                 print_json(
-                    &json!({ "status": "candidates_require_decision", "repository": snapshot.repository.slug(), "candidates": candidates, "next": "核对候选并选择复用；明确选择新建时重新运行 create --new" }),
+                    &json!({ "status": "candidates_require_decision", "repository": repository.slug(), "candidates": candidates, "next": "核对候选并选择复用；明确选择新建时重新运行 create --new" }),
                 )?;
                 return Err(TaskError::Issue(
                     "已发现候选，尚未创建；需要明确选择新建".into(),
                 ));
             }
+            version.check_current(&root)?;
             let created = github.create(&input, &body)?;
             print_json(&json!({ "status": "created_and_verified", "issue": created }))
         }

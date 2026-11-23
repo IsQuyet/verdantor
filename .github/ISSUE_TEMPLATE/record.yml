@@ -1,5 +1,5 @@
 name: 通用事项记录
-description: 记录问题、改进机会、功能建议与后续任务。
+description: 记录运行反馈、测试或代码发现、功能建议、调查任务与设计讨论。
 body:
   - type: dropdown
     id: source
@@ -30,38 +30,41 @@ body:
     id: description
     attributes:
       label: 描述
-      description: 写明具体问题、现象、需求或改进目标及必要背景。
-    validations:
-      required: true
-  - type: textarea
-    id: discoverer
-    attributes:
-      label: 原发现者与恢复线索
-      description: 记录实际发现者、可联系或恢复会话的线索；未知时明确写未知。发布账号与 Git 作者不代表发现者。
+      description: 写明具体事项、背景、影响或目标，让协作者能够独立理解与接手。
     validations:
       required: true
   - type: textarea
     id: conditions
     attributes:
-      label: 发现条件
-      description: 已知则记录操作、输入、配置和相关条件；偶发现象记录当时现场。
+      label: 条件与步骤
+      description: 已知则记录复现步骤、使用场景、配置或执行前提；偶发现象保留当时已知条件。
   - type: textarea
     id: expected
     attributes:
-      label: 预期行为
+      label: 预期结果
       description: 适用时记录期望结果、约束或改善目标。
   - type: textarea
     id: evidence
     attributes:
       label: 证据与参考
-      description: 提供已有日志、命令及结果、数据或引用；发布前检查敏感信息与引用可恢复性。
+      description: 提供已有输入、命令、结果及协作者可取得的材料；发布前检查敏感信息与引用可恢复性。
   - type: input
     id: location
     attributes:
       label: 相关位置
-      description: 可填写文件、函数、模块或功能入口；尚未定位时留空。
-  - type: textarea
-    id: environment
+      description: 可填写文件、模块、界面、文档或功能入口；尚未定位时留空。
+  - type: input
+    id: version
     attributes:
-      label: 版本与环境
-      description: 记录实际观察到的构建版本、平台和运行配置；工具在此追加本次 Git 现场。
+      label: 相关版本
+      description: 按实际关联记录代码基线、程序版本或构建标识；无版本关联时留空。
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 平台
+      description: 事项与运行平台有关时填写，具体配置放入条件与步骤。
+      options:
+        - Windows
+        - Linux
+        - macOS
+        - 其他

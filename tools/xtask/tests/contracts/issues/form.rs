@@ -4,7 +4,7 @@ use serde_json::json;
 
 use super::support::{FORM, Fixture, output_json, stderr, valid_input};
 
-// 离线预览读取真实表单、标记远端未验证，并明确保留未知发现者。
+// 离线预览读取公开表单、标记远端未验证，并保持私有现场不进入正文。
 #[test]
 fn preview_is_offline_and_records_known_context() {
     let fixture = Fixture::new("ok");
@@ -13,10 +13,10 @@ fn preview_is_offline_and_records_known_context() {
     let preview = output_json(&output);
     assert_eq!(preview["type_verified"], false);
     let body = preview["body"].as_str().unwrap();
-    assert!(body.contains("原发现者：未知"));
+    assert!(!body.contains("discoverer"));
     assert!(!body.contains("fixture author"));
-    assert!(body.contains("Branch: fixture-branch"));
-    assert!(body.contains("Working tree: clean"));
+    assert!(!body.contains("Branch:"));
+    assert!(!body.contains("Working tree:"));
     assert!(!fixture.tools.join("calls").exists());
 }
 
@@ -25,14 +25,7 @@ fn preview_is_offline_and_records_known_context() {
 fn invalid_inputs_are_rejected_before_network() {
     let fixture = Fixture::new("ok");
     let mut cases = Vec::new();
-    for id in [
-        "title",
-        "type",
-        "description",
-        "discoverer",
-        "source",
-        "verification",
-    ] {
+    for id in ["title", "type", "description", "source", "verification"] {
         let mut input = valid_input();
         input.as_object_mut().unwrap().remove(id);
         cases.push(input);
@@ -44,6 +37,9 @@ fn invalid_inputs_are_rejected_before_network() {
         ("source", "unknown"),
         ("verification", "unknown"),
         ("unknown", "text"),
+        ("discoverer", "private finder"),
+        ("environment", "private local context"),
+        ("platform", "unknown"),
         ("title", "first\nsecond"),
         ("location", "first\nsecond"),
     ] {
@@ -118,7 +114,7 @@ fn unsupported_or_ambiguous_forms_are_rejected() {
             "label: 发现方式\n      options: [duplicate]",
             1,
         ),
-        original.replacen("id: environment", "id: missing_binding", 1),
+        original.replacen("id: version", "id: missing_binding", 1),
         original.replacen("required: true", "required: true\n      required: false", 1),
     ];
     for form in cases {
@@ -134,32 +130,75 @@ fn unsupported_or_ambiguous_forms_are_rejected() {
 fn markdown_input_stays_inside_the_field() {
     let fixture = Fixture::new("ok");
     let mut input = valid_input();
-    input["description"] = json!("日志\r\n\r### 版本与环境\n```\n& echo malicious > injected\n```");
+    input["description"] = json!("日志\r\n\r### 相关版本\n```\n& echo malicious > injected\n```");
     fixture.write_input(&input);
     let output = fixture.run("preview", &[]);
     let preview = output_json(&output);
     let body = preview["body"].as_str().unwrap();
-    assert!(body.contains("> ### 版本与环境\n> ```\n> & echo malicious > injected\n> ```"));
-    assert_eq!(body.matches("\n### 版本与环境\n").count(), 1);
+    assert!(body.contains("> ### 相关版本\n> ```\n> & echo malicious > injected\n> ```"));
+    assert_eq!(body.matches("\n### 相关版本\n").count(), 1);
 }
 
-// Bug、Feature、Task 共用表单并承载不同观察或规划场景。
+// 六类事项共享公开表单，条件字段可承载观察、复现、调查前提与设计背景。
 #[test]
 fn common_form_covers_runtime_tests_code_and_planning() {
     let fixture = Fixture::new("ok");
-    for (kind, source, verification) in [
-        ("Bug", "运行时观察", "已观察到，尚未稳定复现"),
-        ("Bug", "测试发现", "已稳定复现或确认"),
-        ("Bug", "代码检查", "根据已有信息推断，尚未验证"),
-        ("Feature", "需求或设计讨论", "不适用（功能或任务规划）"),
-        ("Task", "其他", "不适用（功能或任务规划）"),
+    for (kind, source, verification, description, conditions) in [
+        (
+            "Bug",
+            "运行时观察",
+            "已观察到，尚未稳定复现",
+            "移动时观察到偶发停顿",
+            "大场景移动，尚未定位",
+        ),
+        (
+            "Bug",
+            "测试发现",
+            "已稳定复现或确认",
+            "边界输入导致断言失败",
+            "给定空集合运行已有合同测试",
+        ),
+        (
+            "Bug",
+            "代码检查",
+            "根据已有信息推断，尚未验证",
+            "检查到释放次序疑点",
+            "错误返回路径可能跳过释放",
+        ),
+        (
+            "Feature",
+            "需求或设计讨论",
+            "不适用（功能或任务规划）",
+            "增加批量选择能力",
+            "创作者需要同时操作多个对象",
+        ),
+        (
+            "Task",
+            "其他",
+            "根据已有信息推断，尚未验证",
+            "调查加载峰值来源",
+            "使用现成采样信息建立调查基线",
+        ),
+        (
+            "Task",
+            "需求或设计讨论",
+            "不适用（功能或任务规划）",
+            "讨论保存确认边界",
+            "在可靠性与交互反馈之间确定契约",
+        ),
     ] {
         let mut input = valid_input();
         input["type"] = json!(kind);
         input["source"] = json!(source);
         input["verification"] = json!(verification);
+        input["description"] = json!(description);
+        input["conditions"] = json!(conditions);
         fixture.write_input(&input);
         let output = fixture.run("preview", &[]);
         assert!(output.status.success(), "{}", stderr(&output));
+        let preview = output_json(&output);
+        let body = preview["body"].as_str().unwrap();
+        assert!(body.contains(description));
+        assert!(body.contains(conditions));
     }
 }

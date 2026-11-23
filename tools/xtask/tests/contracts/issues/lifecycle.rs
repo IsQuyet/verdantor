@@ -4,7 +4,7 @@ use serde_json::json;
 
 use super::support::{Fixture, output_json, stderr, valid_input};
 
-// dirty 与 detached HEAD 使用实际 Git 现场，文件内容及 diff 不会被采集。
+// head 模式允许无关 dirty 与 detached HEAD，正文只带选定版本。
 #[test]
 fn git_snapshot_tracks_dirty_detached_and_current_head() {
     let fixture = Fixture::new("ok");
@@ -15,13 +15,12 @@ fn git_snapshot_tracks_dirty_detached_and_current_head() {
         "fixture-sensitive-file-content",
     )
     .unwrap();
-    let output = fixture.run("preview", &[]);
+    let output = fixture.run_mode("create", "head", &[]);
     assert!(output.status.success(), "{}", stderr(&output));
-    let preview = output_json(&output);
-    let body = preview["body"].as_str().unwrap();
-    assert!(body.contains(&format!("HEAD: {head}")));
-    assert!(body.contains("Branch: detached HEAD"));
-    assert!(body.contains("Working tree: dirty"));
+    let body = fs::read_to_string(fixture.tools.join("body")).unwrap();
+    assert!(body.contains(&format!("> {head}")));
+    assert!(!body.contains("Branch:"));
+    assert!(!body.contains("Working tree:"));
     assert!(!body.contains("fixture-sensitive-file-content"));
     assert!(!body.contains("private-untracked.txt"));
 }
@@ -209,20 +208,23 @@ fn uncertain_and_created_unverified_results_are_distinct() {
     }
 }
 
-// 创建在预览之后重新采集 Git 现场，避免沿用过期快照。
+// 创建在预览之后重新读取完整 HEAD，避免沿用预览版本。
 #[test]
 fn create_recollects_the_git_snapshot() {
     let fixture = Fixture::new("ok");
-    let preview = fixture.run("preview", &[]);
+    let old_head = fixture.git(&["rev-parse", "HEAD"]);
+    let preview = fixture.run_mode("preview", "head", &[]);
     assert!(
         output_json(&preview)["body"]
             .as_str()
             .unwrap()
-            .contains("Working tree: clean")
+            .contains(&old_head)
     );
-    fs::write(fixture.repository.join("changed.txt"), "new current state").unwrap();
-    let output = fixture.run("create", &[]);
+    fixture.git(&["commit", "--allow-empty", "-m", "next version"]);
+    let new_head = fixture.git(&["rev-parse", "HEAD"]);
+    let output = fixture.run_mode("create", "head", &[]);
     assert!(output.status.success(), "{}", stderr(&output));
     let body = fs::read_to_string(fixture.tools.join("body")).unwrap();
-    assert!(body.contains("Working tree: dirty"));
+    assert!(body.contains(&new_head));
+    assert!(!body.contains(&old_head));
 }

@@ -85,18 +85,14 @@ impl Form {
             }
             field.validate_shape()?;
         }
-        // 三个绑定分别承担现场追加、发现者记录与查重提示；其余约束全部来自表单。
-        for (id, control) in [
-            ("environment", Control::Textarea),
-            ("discoverer", Control::Textarea),
-            ("location", Control::Input),
-        ] {
+        // 仅版本来源和查重位置需要程序绑定，其余正文合同直接来自表单。
+        for (id, control) in [("version", Control::Input), ("location", Control::Input)] {
             let field = self
                 .body
                 .iter()
                 .find(|field| field.id == id)
                 .ok_or_else(|| TaskError::Issue(format!("表单缺少工具绑定字段 {id}")))?;
-            if field.kind != control || (id == "discoverer" && !field.validations.required) {
+            if field.kind != control {
                 return Err(TaskError::Issue(format!(
                     "表单字段 {id} 与工具绑定形态不一致"
                 )));

@@ -3,3 +3,4 @@
 mod form;
 mod lifecycle;
 mod support;
+mod version;

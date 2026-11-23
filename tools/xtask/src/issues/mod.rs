@@ -7,6 +7,7 @@ mod github;
 mod identity;
 mod input;
 mod limits;
+mod version;
 mod workflow;
 
 pub(super) use workflow::run;

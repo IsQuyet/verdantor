@@ -48,12 +48,35 @@ fn main() {
                 }
             }
             "repos/fixture-owner/fixture-repo/issues/17" => readback(root, &mode),
+            endpoint if endpoint.starts_with("repos/fixture-owner/fixture-repo/commits/") => {
+                if mode == "commit-unavailable" {
+                    eprintln!("fixture commit not found");
+                    process::exit(4);
+                }
+                let sha = endpoint.rsplit('/').next().unwrap();
+                let actual = if mode == "commit-mismatched" {
+                    "0000000000000000000000000000000000000000"
+                } else {
+                    sha
+                };
+                println!("{{\"sha\":{}}}", quote(actual));
+            }
             _ => panic!("unexpected endpoint {endpoint}"),
         }
     } else if args.get(0..2) == Some(&[String::from("issue"), String::from("list")]) {
         assert_eq!(option(&args, "--repo"), "fixture-owner/fixture-repo");
         assert_eq!(option(&args, "--state"), "all");
         assert_eq!(option(&args, "--limit"), "10");
+        if mode == "head-changed" {
+            let new_head = fs::read_to_string(root.join("new-head")).unwrap();
+            assert!(
+                process::Command::new("git")
+                    .args(["update-ref", "HEAD", new_head.trim()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
         if mode == "search-failed" {
             eprintln!("fixture search denied");
             process::exit(3);

@@ -100,6 +100,20 @@ impl<'a> Github<'a> {
         Ok(())
     }
 
+    pub(super) fn check_commit(&self, head: &str) -> Result<(), TaskError> {
+        #[derive(Deserialize)]
+        struct CommitResponse {
+            sha: String,
+        }
+        let commit: CommitResponse = self.api(&self.repository.api(&format!("commits/{head}")))?;
+        if commit.sha != head {
+            return Err(TaskError::Issue(
+                "目标仓库返回的提交身份与当前 HEAD 不一致，本次未发送".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn search(&self, input: &Input) -> Result<Vec<Candidate>, TaskError> {
         let title = search_phrase(&input.title);
         if title.is_empty() {
