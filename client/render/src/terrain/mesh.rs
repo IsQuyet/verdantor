@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, hash_map::DefaultHasher},
+    collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     mem::size_of,
     num::NonZeroU32,
@@ -17,6 +17,7 @@ use bevy_render::{
 };
 use content::TexturePeriod;
 use space::{CELL_EDGE_METERS, ChunkKey};
+#[cfg(test)]
 use voxel::NaturalId;
 
 use crate::{DisplayRecord, prepare_display_mesh};
@@ -24,7 +25,11 @@ use crate::{DisplayRecord, prepare_display_mesh};
 use super::{
     ContentGpuAssets, GpuInfluence, ShadingMode, TerrainError, TerrainExtension, TerrainMaterial,
     TerrainUniform,
+    distributions::{DistributionId, SourceDistributions},
 };
+
+#[cfg(test)]
+use std::collections::BTreeMap;
 
 pub(crate) const ATTRIBUTE_MATERIAL_SPAN: MeshVertexAttribute = MeshVertexAttribute::new(
     "TerrainMaterialSpan",
@@ -105,7 +110,8 @@ impl PreparedTerrainMesh {
 
 /// 将显示结果与其冻结材料分布投影到同一个标准 Mesh 材质组。
 ///
-/// 每个三角形收集全部材料并集，精确共享相同区间与顶点，只插值重心坐标，不插值材料身份。
+/// 按需规范化实际引用的源分布，以有序三身份精确共享区间；新增区间才归并完整材料集合。
+/// 顶点只插值重心坐标，不插值材料身份。
 /// 常量材料场使用同一规范重心坐标，变化场保留三个角的完整系数。
 /// `Geometry` 跳过 GPU 外观求值，但沿用冻结分布的规范身份，保持相同几何与资产生命周期。
 ///
@@ -167,6 +173,7 @@ pub fn prepare_terrain_mesh(
     budget.check(0, 0)?;
     let mut output = TerrainVertices::with_index_capacity(count);
     let mut spans = MaterialSpans::default();
+    let mut distributions = SourceDistributions::default();
     let mut source_triangles = source_indices.iter();
     while let Some(a) = source_triangles.next() {
         let (Some(b), Some(c)) = (source_triangles.next(), source_triangles.next()) else {
@@ -180,10 +187,10 @@ pub fn prepare_terrain_mesh(
                 .ok_or(TerrainError::InvalidMesh("三角形源映射越界"))?;
         }
         // 两种着色共用冻结分布的规范身份，不能因 Geometry 不上传影响项而改变拓扑。
-        let union = record_union(record, sources)?;
+        let identities = record_distributions(record, sources, &mut distributions)?;
         let span = spans.intern(
-            sources,
-            &union,
+            identities,
+            &distributions,
             record,
             &content,
             output.positions.len(),
@@ -214,6 +221,18 @@ pub fn prepare_terrain_mesh(
         }
     }
     output.blocks(record.blocks(), &content, budget, spans.influences.len())?;
+    #[cfg(feature = "profiling")]
+    {
+        let [sources, unique, coefficients] = distributions.counts();
+        let [
+            source_capacity,
+            bucket_capacity,
+            entry_capacity,
+            coefficient_capacity,
+            scratch_capacity,
+        ] = distributions.capacities();
+        tracing::info!(target: "verdantor::profiling", key = ?key, ticket = record.ticket().value(), referenced_sources = sources, unique_distributions = unique, canonical_coefficients = coefficients, source_cache_capacity = source_capacity, distribution_bucket_capacity = bucket_capacity, distribution_entry_capacity = entry_capacity, coefficient_capacity, coefficient_scratch_capacity = scratch_capacity, material_spans = spans.entries.len(), span_capacity = spans.entries.capacity(), "render.scene.materials");
+    }
     let influences = spans.into_influences();
     let mesh = output.finish();
     let bytes = mesh
@@ -271,61 +290,43 @@ struct MaterialSpan {
     constant: bool,
 }
 
-struct SpanEntry {
-    sources: [u32; 3],
-    shader: [u32; 2],
-    next: Option<NonZeroU32>,
-}
-
-/// 只缓存源三元组，不复制每个三角形的可变长并集。哈希只是入口，碰撞必须精确复核。
-/// 节点至多与自然三角形等量，影响项只在真正新增区间时增长，全部随一次准备销毁。
+/// 完整有序三身份作为键，HashMap 的精确判等覆盖哈希碰撞；命中不重建代表并集。
 #[derive(Default)]
 struct MaterialSpans {
-    buckets: HashMap<u64, NonZeroU32>,
-    entries: Vec<SpanEntry>,
+    entries: HashMap<[DistributionId; 3], MaterialSpan>,
     influences: Vec<GpuInfluence>,
 }
 
 impl MaterialSpans {
     fn intern(
         &mut self,
-        sources: [u32; 3],
-        union: &BTreeMap<NaturalId, [f32; 3]>,
+        identities: [DistributionId; 3],
+        distributions: &SourceDistributions,
         record: &DisplayRecord,
         content: &ContentGpuAssets,
         vertices: usize,
         budget: PackingBudget,
     ) -> Result<MaterialSpan, TerrainError> {
-        let hash = distribution_hash(union);
-        let constant = constant_distribution(union);
-        let mut previous = self.buckets.get(&hash).copied();
-        while let Some(identity) = previous {
-            let entry = &self.entries[identity_index(identity)?];
-            let cached = record_union(record, entry.sources)?;
-            if same_distribution(union, &cached) {
-                return Ok(MaterialSpan {
-                    identity,
-                    shader: entry.shader,
-                    constant,
-                });
-            }
-            previous = entry.next;
+        if let Some(&span) = self.entries.get(&identities) {
+            return Ok(span);
         }
         let identity = next_identity(self.entries.len())?;
         let mut shader = [0; 2];
         if content.mode == ShadingMode::Content {
+            let union = distributions.union(identities)?;
+            let length = union.clone().count();
             let count = self
                 .influences
                 .len()
-                .checked_add(union.len())
+                .checked_add(length)
                 .ok_or(TerrainError::SizeOverflow)?;
             budget.check(vertices, count)?;
             shader = [
                 u32::try_from(self.influences.len()).map_err(|_| TerrainError::SizeOverflow)?,
-                u32::try_from(union.len()).map_err(|_| TerrainError::SizeOverflow)?,
+                u32::try_from(length).map_err(|_| TerrainError::SizeOverflow)?,
             ];
-            self.influences.reserve_exact(union.len());
-            for (&id, weights) in union {
+            self.influences.reserve_exact(length);
+            for (id, weights) in union {
                 let row = content.material_row(id)?;
                 let phase = texture_phase(record.mesh().key().origin().coords, content.period(id)?);
                 self.influences.push(GpuInfluence {
@@ -335,17 +336,13 @@ impl MaterialSpans {
                 });
             }
         }
-        self.entries.push(SpanEntry {
-            sources,
-            shader,
-            next: self.buckets.get(&hash).copied(),
-        });
-        self.buckets.insert(hash, identity);
-        Ok(MaterialSpan {
+        let span = MaterialSpan {
             identity,
             shader,
-            constant,
-        })
+            constant: identities[0] == identities[1] && identities[0] == identities[2],
+        };
+        self.entries.insert(identities, span);
+        Ok(span)
     }
 
     fn into_influences(mut self) -> Vec<GpuInfluence> {
@@ -356,6 +353,27 @@ impl MaterialSpans {
     }
 }
 
+fn record_distributions(
+    record: &DisplayRecord,
+    sources: [u32; 3],
+    distributions: &mut SourceDistributions,
+) -> Result<[DistributionId; 3], TerrainError> {
+    let mut intern = |source| {
+        distributions.intern(source, || {
+            record
+                .materials()
+                .vertex(source)
+                .map(|items| items.iter().map(|item| (item.material(), item.weight())))
+        })
+    };
+    Ok([
+        intern(sources[0])?,
+        intern(sources[1])?,
+        intern(sources[2])?,
+    ])
+}
+
+#[cfg(test)]
 fn record_union(
     record: &DisplayRecord,
     sources: [u32; 3],
@@ -368,22 +386,14 @@ fn record_union(
     })
 }
 
+#[cfg(test)]
 fn constant_distribution(union: &BTreeMap<NaturalId, [f32; 3]>) -> bool {
     union.values().all(|weights| {
         weights[0].to_bits() == weights[1].to_bits() && weights[0].to_bits() == weights[2].to_bits()
     })
 }
 
-fn distribution_hash(union: &BTreeMap<NaturalId, [f32; 3]>) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    union.len().hash(&mut hasher);
-    for (id, weights) in union {
-        id.hash(&mut hasher);
-        weights.map(f32::to_bits).hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
+#[cfg(test)]
 fn same_distribution(
     left: &BTreeMap<NaturalId, [f32; 3]>,
     right: &BTreeMap<NaturalId, [f32; 3]>,
@@ -584,6 +594,7 @@ impl TerrainVertices {
     }
 }
 
+#[cfg(test)]
 fn triangle_union<I>(
     sources: [u32; 3],
     mut mixtures: impl FnMut(u32) -> Option<I>,
@@ -847,6 +858,227 @@ mod tests {
         record
     }
 
+    #[derive(Default)]
+    struct ReferenceSpans {
+        buckets: HashMap<u64, usize>,
+        entries: Vec<([u32; 3], MaterialSpan, Option<usize>)>,
+        influences: Vec<GpuInfluence>,
+        union_builds: usize,
+    }
+
+    impl ReferenceSpans {
+        fn intern(
+            &mut self,
+            sources: [u32; 3],
+            record: &DisplayRecord,
+            content: &ContentGpuAssets,
+            vertices: usize,
+            budget: PackingBudget,
+        ) -> MaterialSpan {
+            let union = record_union(record, sources).unwrap();
+            self.union_builds += 1;
+            let mut hasher = DefaultHasher::new();
+            union.len().hash(&mut hasher);
+            for (id, weights) in &union {
+                id.hash(&mut hasher);
+                weights.map(f32::to_bits).hash(&mut hasher);
+            }
+            let hash = hasher.finish();
+            let mut previous = self.buckets.get(&hash).copied();
+            while let Some(index) = previous {
+                let (sources, span, next) = self.entries[index];
+                let cached = record_union(record, sources).unwrap();
+                self.union_builds += 1;
+                if same_distribution(&union, &cached) {
+                    return span;
+                }
+                previous = next;
+            }
+            let span = MaterialSpan {
+                identity: next_identity(self.entries.len()).unwrap(),
+                shader: reference_influences(
+                    &union,
+                    record,
+                    content,
+                    &mut self.influences,
+                    vertices,
+                    budget,
+                ),
+                constant: constant_distribution(&union),
+            };
+            self.entries
+                .push((sources, span, self.buckets.get(&hash).copied()));
+            self.buckets.insert(hash, self.entries.len() - 1);
+            span
+        }
+    }
+
+    fn reference_influences(
+        union: &BTreeMap<NaturalId, [f32; 3]>,
+        record: &DisplayRecord,
+        content: &ContentGpuAssets,
+        influences: &mut Vec<GpuInfluence>,
+        vertices: usize,
+        budget: PackingBudget,
+    ) -> [u32; 2] {
+        if content.mode != ShadingMode::Content {
+            return [0; 2];
+        }
+        budget
+            .check(vertices, influences.len() + union.len())
+            .unwrap();
+        let shader = [
+            u32::try_from(influences.len()).unwrap(),
+            u32::try_from(union.len()).unwrap(),
+        ];
+        influences.reserve_exact(union.len());
+        for (&id, weights) in union {
+            let row = content.material_row(id).unwrap();
+            let phase = texture_phase(
+                record.mesh().key().origin().coords,
+                content.period(id).unwrap(),
+            );
+            influences.push(GpuInfluence {
+                weights: Vec4::new(weights[0], weights[1], weights[2], 0.0),
+                material: UVec4::new(row, 0, 0, 0),
+                phase: Vec4::new(phase[0], phase[1], phase[2], 0.0),
+            });
+        }
+        shader
+    }
+
+    fn reference_projection(
+        record: &DisplayRecord,
+        content: Arc<ContentGpuAssets>,
+    ) -> PreparedTerrainMesh {
+        let original = prepare_display_mesh(record.mesh()).unwrap();
+        let positions = original
+            .mesh()
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .unwrap()
+            .as_float3()
+            .unwrap();
+        let normals = original
+            .mesh()
+            .attribute(Mesh::ATTRIBUTE_NORMAL)
+            .unwrap()
+            .as_float3()
+            .unwrap();
+        let indices: Vec<_> = original.mesh().indices().unwrap().iter().collect();
+        let count = indices.len() + record.blocks().quads().len() * 6;
+        let budget = PackingBudget::new(count, usize::MAX).unwrap();
+        let mut output = TerrainVertices::with_index_capacity(count);
+        let mut spans = ReferenceSpans::default();
+        for triangle in indices.chunks_exact(3) {
+            let sources =
+                std::array::from_fn(|corner| original.source_vertices()[triangle[corner]]);
+            let span = spans.intern(sources, record, &content, output.positions.len(), budget);
+            for (corner, &index) in triangle.iter().enumerate() {
+                let mut barycentric = [0.0; 3];
+                barycentric[if span.constant { 0 } else { corner }] = 1.0;
+                output
+                    .push(
+                        TerrainVertex {
+                            position: positions[index],
+                            normal: normals[index],
+                            span: span.shader,
+                            barycentric,
+                            uv: [0.0; 2],
+                        },
+                        Some(span.identity),
+                        budget,
+                        spans.influences.len(),
+                    )
+                    .unwrap();
+            }
+        }
+        output
+            .blocks(record.blocks(), &content, budget, spans.influences.len())
+            .unwrap();
+        if spans.influences.is_empty() {
+            spans.influences.push(GpuInfluence::default());
+        }
+        let mesh = output.finish();
+        let bytes = mesh.get_vertex_buffer_size()
+            + mesh.get_index_buffer_bytes().unwrap().len()
+            + spans.influences.len() * size_of::<GpuInfluence>()
+            + material_parameter_bytes().unwrap();
+        PreparedTerrainMesh {
+            key: original.key(),
+            mesh,
+            influences: spans.influences,
+            content,
+            bytes,
+        }
+    }
+
+    fn assert_projection_bits(actual: &PreparedTerrainMesh, expected: &PreparedTerrainMesh) {
+        use bevy_mesh::VertexAttributeValues;
+        for attribute in [
+            Mesh::ATTRIBUTE_POSITION,
+            Mesh::ATTRIBUTE_NORMAL,
+            Mesh::ATTRIBUTE_UV_0,
+            ATTRIBUTE_MATERIAL_SPAN,
+            ATTRIBUTE_BARYCENTRIC,
+        ] {
+            match (
+                actual.mesh.attribute(attribute).unwrap(),
+                expected.mesh.attribute(attribute).unwrap(),
+            ) {
+                (VertexAttributeValues::Float32x3(a), VertexAttributeValues::Float32x3(b)) => {
+                    assert_eq!(
+                        a.iter().map(|v| v.map(f32::to_bits)).collect::<Vec<_>>(),
+                        b.iter().map(|v| v.map(f32::to_bits)).collect::<Vec<_>>()
+                    );
+                }
+                (VertexAttributeValues::Float32x2(a), VertexAttributeValues::Float32x2(b)) => {
+                    assert_eq!(
+                        a.iter().map(|v| v.map(f32::to_bits)).collect::<Vec<_>>(),
+                        b.iter().map(|v| v.map(f32::to_bits)).collect::<Vec<_>>()
+                    );
+                }
+                (VertexAttributeValues::Uint32x2(a), VertexAttributeValues::Uint32x2(b)) => {
+                    assert_eq!(a, b);
+                }
+                _ => panic!("标准属性类型应保持"),
+            }
+        }
+        assert_eq!(actual.mesh.indices(), expected.mesh.indices());
+        assert_eq!(
+            bytemuck::cast_slice::<GpuInfluence, u8>(&actual.influences),
+            bytemuck::cast_slice::<GpuInfluence, u8>(&expected.influences)
+        );
+        assert_eq!(actual.asset_bytes(), expected.asset_bytes());
+    }
+
+    // 三种自然表示、常量与混合场、两种着色模式的全部输出位模式均保持原投影。
+    #[test]
+    fn canonical_projection_matches_reference_for_all_display_and_shading_modes() {
+        for mixed in [false, true] {
+            let (mut display, gpu) = projection_fixture(mixed);
+            for mode in [
+                crate::NaturalView::default(),
+                crate::NaturalView::RawCubes,
+                crate::NaturalView::Surface(mesh::NaturalMethod::MarchingCubes),
+            ] {
+                display.set_mode(mode).unwrap();
+                await_projection(
+                    &mut display,
+                    ChunkKey::new(space::SpaceId(1), [0; 3]).unwrap(),
+                );
+                for shading in [ShadingMode::Content, ShadingMode::Geometry] {
+                    let content = packing_gpu(Arc::clone(gpu.content()), shading);
+                    let record = display_record(&display);
+                    let actual =
+                        prepare_terrain_mesh(record, Arc::clone(&content), usize::MAX).unwrap();
+                    let expected = reference_projection(record, content);
+                    assert_projection_bits(&actual, &expected);
+                }
+            }
+            assert!(display.shutdown().wait().unwrap().fault.is_none());
+        }
+    }
+
     fn assert_projected_distribution(record: &DisplayRecord, prepared: &PreparedTerrainMesh) {
         use bevy_mesh::VertexAttributeValues;
         let original = prepare_display_mesh(record.mesh()).unwrap();
@@ -988,9 +1220,9 @@ mod tests {
         }
     }
 
-    // 区间碰撞回查冻结来源，重复准备不受哈希表布局影响。
+    // 三身份区间区分完整有序材料场，重复准备不受哈希表布局影响。
     #[test]
-    fn verifies_span_collisions_and_keeps_packing_deterministic() {
+    fn verifies_canonical_spans_and_keeps_packing_deterministic() {
         let (display, content) = projection_fixture(true);
         let record = display_record(&display);
         let geometry = record.mesh().surface().unwrap().geometry();
@@ -1007,19 +1239,19 @@ mod tests {
         let second_union = record_union(record, second).unwrap();
         let budget = PackingBudget::new(6, usize::MAX).unwrap();
         let mut cache = MaterialSpans::default();
+        let mut distributions = SourceDistributions::default();
+        let first = record_distributions(record, first, &mut distributions).unwrap();
+        let second = record_distributions(record, second, &mut distributions).unwrap();
         let original = cache
-            .intern(first, &first_union, record, &content, 0, budget)
+            .intern(first, &distributions, record, &content, 0, budget)
             .unwrap();
-        cache
-            .buckets
-            .insert(distribution_hash(&second_union), original.identity);
         let different = cache
-            .intern(second, &second_union, record, &content, 0, budget)
+            .intern(second, &distributions, record, &content, 0, budget)
             .unwrap();
         assert_ne!(different.identity, original.identity);
         assert_eq!(
             cache
-                .intern(second, &second_union, record, &content, 0, budget)
+                .intern(second, &distributions, record, &content, 0, budget)
                 .unwrap()
                 .identity,
             different.identity
@@ -1048,6 +1280,153 @@ mod tests {
             bytemuck::cast_slice::<GpuInfluence, u8>(&second.influences)
         );
         assert!(display.shutdown().wait().unwrap().fault.is_none());
+    }
+
+    fn projection_workload(record: &DisplayRecord, content: &ContentGpuAssets) -> String {
+        let original = prepare_display_mesh(record.mesh()).unwrap();
+        let indices: Vec<_> = original.mesh().indices().unwrap().iter().collect();
+        let budget = PackingBudget::new(indices.len(), usize::MAX).unwrap();
+        let mut pool = SourceDistributions::default();
+        let mut spans = MaterialSpans::default();
+        let mut reference = ReferenceSpans::default();
+        for triangle in indices.chunks_exact(3) {
+            let sources =
+                std::array::from_fn(|corner| original.source_vertices()[triangle[corner]]);
+            let ids = record_distributions(record, sources, &mut pool).unwrap();
+            let actual = spans
+                .intern(ids, &pool, record, content, 0, budget)
+                .unwrap();
+            let expected = reference.intern(sources, record, content, 0, budget);
+            assert_eq!(actual.identity, expected.identity);
+            assert_eq!(actual.shader, expected.shader);
+            assert_eq!(actual.constant, expected.constant);
+        }
+        assert_eq!(
+            bytemuck::cast_slice::<GpuInfluence, u8>(&spans.influences),
+            bytemuck::cast_slice::<GpuInfluence, u8>(&reference.influences)
+        );
+        format!(
+            "triangles={} source_visits={} source_counts={:?} source_capacities={:?} spans={} span_capacity={} span_item_bytes={} old_union_builds={}",
+            indices.len() / 3,
+            indices.len(),
+            pool.counts(),
+            pool.capacities(),
+            spans.entries.len(),
+            spans.entries.capacity(),
+            size_of::<([DistributionId; 3], MaterialSpan)>(),
+            reference.union_builds
+        )
+    }
+
+    // 冻结输入构造放在计时外，以原完整并集算法比较一次 prepare 的工作量和重复样本。
+    #[test]
+    #[ignore = "使用优化构建单独采集材料打包成本"]
+    fn canonical_material_projection_local_measurement() {
+        use std::{hint::black_box, time::Instant};
+        for mixed in [false, true] {
+            let (display, content) = projection_fixture(mixed);
+            let record = display_record(&display);
+            let actual = prepare_terrain_mesh(record, Arc::clone(&content), usize::MAX).unwrap();
+            let expected = reference_projection(record, Arc::clone(&content));
+            assert_projection_bits(&actual, &expected);
+            eprintln!(
+                "materials mixed={mixed} {}",
+                projection_workload(record, &content)
+            );
+            for sample in 0..7 {
+                let start = Instant::now();
+                for _ in 0..10 {
+                    black_box(
+                        prepare_terrain_mesh(black_box(record), Arc::clone(&content), usize::MAX)
+                            .unwrap(),
+                    );
+                }
+                let canonical = start.elapsed().as_secs_f64() * 100.0;
+                let start = Instant::now();
+                for _ in 0..10 {
+                    black_box(reference_projection(
+                        black_box(record),
+                        Arc::clone(&content),
+                    ));
+                }
+                let reference = start.elapsed().as_secs_f64() * 100.0;
+                eprintln!(
+                    "materials mixed={mixed} sample={sample} canonical_pack_ms={canonical:.4} reference_pack_ms={reference:.4} asset_bytes={}",
+                    actual.asset_bytes()
+                );
+            }
+            assert!(display.shutdown().wait().unwrap().fault.is_none());
+        }
+    }
+
+    // 规范源三路归并与原并集逐材料逐系数位模式一致，覆盖重复项、正负零及全材料集合。
+    #[test]
+    fn canonical_triangle_matches_reference_with_ordered_duplicate_accumulation() {
+        let half_ulp = 2.0_f32.powi(-25);
+        let mut mixtures = vec![vec![
+            (NaturalId(1), 0.5),
+            (NaturalId(1), half_ulp),
+            (NaturalId(1), half_ulp),
+            (NaturalId(1), 0.5 - 2.0 * half_ulp),
+            (NaturalId(2), -0.0),
+            (NaturalId(3), 0.0),
+        ]];
+        for source in 0..63_u16 {
+            let values: Vec<_> = (0..21_u16)
+                .map(|index| (source * 13 + index * 7) % 23 + 1)
+                .collect();
+            let total: f32 = values.iter().map(|&value| f32::from(value)).sum();
+            mixtures.push(
+                values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &value)| {
+                        (
+                            NaturalId(u16::try_from(i % 7).unwrap() + 1),
+                            f32::from(value) / total,
+                        )
+                    })
+                    .collect(),
+            );
+        }
+        for source in 0..3_u16 {
+            mixtures.push(
+                (0..7_u16)
+                    .map(|i| (NaturalId(source * 7 + i + 1), 1.0 / 7.0))
+                    .collect(),
+            );
+        }
+        let mut pool = SourceDistributions::default();
+        let ids: Vec<_> = mixtures
+            .iter()
+            .enumerate()
+            .map(|(source, items)| {
+                pool.intern(u32::try_from(source).unwrap(), || {
+                    Some(items.iter().copied())
+                })
+                .unwrap()
+            })
+            .collect();
+        let triangles = (0..64_u32)
+            .map(|i| [i, (i + 1) % 64, (i + 17) % 64])
+            .chain([[0; 3], [64, 65, 66], [1, 1, 2], [1, 2, 1]]);
+        for sources in triangles {
+            let reference = triangle_union(sources, |source| {
+                Some(mixtures[usize::try_from(source).unwrap()].iter().copied())
+            })
+            .unwrap();
+            let actual: BTreeMap<_, _> = pool
+                .union(sources.map(|source| ids[usize::try_from(source).unwrap()]))
+                .unwrap()
+                .collect();
+            assert!(same_distribution(&actual, &reference));
+        }
+        let constant: Vec<_> = pool.union([ids[0]; 3]).unwrap().collect();
+        assert_eq!(
+            constant[0].1.map(f32::to_bits),
+            [1.0_f32.next_down().to_bits(); 3]
+        );
+        assert_eq!(pool.union([ids[64], ids[65], ids[66]]).unwrap().count(), 21);
     }
 
     fn vertex() -> TerrainVertex {

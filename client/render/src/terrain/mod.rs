@@ -2,6 +2,7 @@
 
 mod abi;
 mod content;
+mod distributions;
 mod error;
 mod material;
 mod mesh;
