@@ -131,8 +131,9 @@ impl fmt::Display for StableName {
 mod tests {
     use super::*;
 
+    // 稳定身份只接收规范形式，合法原文保持不变，非法形式明确拒绝。
     #[test]
-    fn 稳定身份只接收规范形式而不自动改写() {
+    fn stable_names_require_canonical_input() {
         for good in ["base:rock", "verdantor.base:water-flow_1"] {
             assert_eq!(StableName::new(good).unwrap().as_str(), good);
         }

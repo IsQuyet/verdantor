@@ -142,8 +142,9 @@ pub(crate) fn mip_texels(mut width: u32, mut height: u32) -> Result<u64, Texture
 mod tests {
     use super::*;
 
+    // 可信像素拒绝零尺寸、字节长度不符及尺寸溢出，反序列化同样验证布局。
     #[test]
-    fn 可信像素拒绝零尺寸长度不符及溢出() {
+    fn texture_pixels_reject_zero_size_invalid_length_and_overflow() {
         assert_eq!(
             TexturePixels::new(0, 1, vec![]),
             Err(TextureError::EmptySize)

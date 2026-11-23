@@ -78,8 +78,9 @@ impl JsonSchema for ResourcePath {
 mod tests {
     use super::*;
 
+    // 资源路径接收包内规范原文并保留 Unicode，构造与反序列化均拒绝非法路径。
     #[test]
-    fn 路径只接收包内规范原文而保留unicode() {
+    fn resource_paths_require_pack_relative_form_and_preserve_unicode() {
         for good in ["textures/岩石.png", "a b/纹理.png", "a/.hidden.png"] {
             assert_eq!(ResourcePath::new(good).unwrap().as_str(), good);
             let json = serde_json::to_string(&ResourcePath::new(good).unwrap()).unwrap();

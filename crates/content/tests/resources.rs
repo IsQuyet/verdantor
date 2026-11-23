@@ -141,8 +141,9 @@ fn load(value: &serde_json::Value) -> Result<CompiledContent, CompileError> {
     CompiledContent::from_artifact_json(&serde_json::to_vec(value).unwrap())
 }
 
+// 自然外观所用纹理、PNG 输入和产物均拒绝当前不支持的透明覆盖率。
 #[test]
-fn 自然外观拒绝当前不支持的透明覆盖率() {
+fn texture_sources_and_artifacts_reject_translucent_coverage() {
     let solid_source = pack(
         "base",
         &[],
@@ -174,8 +175,9 @@ fn 自然外观拒绝当前不支持的透明覆盖率() {
     ));
 }
 
+// 覆盖完成后只读取有效提供包的新 PNG 路径，规范产物去除来源信息。
 #[test]
-fn 覆盖完成后只读取有效提供包的新png路径() {
+fn resolved_overrides_read_only_effective_provider_png_paths() {
     let base = pack(
         "base",
         &[],
@@ -216,8 +218,9 @@ fn 覆盖完成后只读取有效提供包的新png路径() {
     assert!(!text.contains("旧图.png") && !text.contains("新图.png") && !text.contains("patch"));
 }
 
+// PNG 被过程纹理替换后，无资源加载入口仍能编译最终像素。
 #[test]
-fn png被过程纹理替换后无资源入口也能实际编译() {
+fn procedural_overrides_compile_without_loading_replaced_png() {
     let base = pack("base", &[], vec![png("base:paint", "不存在.png")]);
     let patch = pack(
         "patch",
@@ -240,8 +243,9 @@ fn png被过程纹理替换后无资源入口也能实际编译() {
     );
 }
 
+// PNG 加载错误保留提供包、内容、路径及原始错误来源，缺少加载器时明确诊断。
 #[test]
-fn png加载错误保留提供包内容路径及原始source() {
+fn png_load_errors_preserve_provider_content_path_and_source() {
     let error = compile_with_resources(
         &[pack(
             "base",
@@ -268,8 +272,9 @@ fn png加载错误保留提供包内容路径及原始source() {
     assert!(error.to_string().contains("compile_with_resources"));
 }
 
+// PNG 与过程纹理的像素相同时，不同源路径和提供包得到相同内容身份及产物。
 #[test]
-fn png与过程同像素及不同源路径提供包得到相同内容身份() {
+fn equal_pixels_share_identity_across_sources_paths_and_providers() {
     let procedural = compile(&[painted([2, 2])]).unwrap();
     for (provider, path) in [("base", "a.png"), ("another-provider", "另一路径/b.png")] {
         let content = compile_with_resources(
@@ -312,8 +317,9 @@ fn png与过程同像素及不同源路径提供包得到相同内容身份() {
     assert_eq!(compile(&[checker]).unwrap().id(), procedural.id());
 }
 
+// 材料、资源和数组目录独立于包与定义输入顺序。
 #[test]
-fn 材料资源和数组目录均独立于包与定义输入顺序() {
+fn material_resource_and_array_order_is_input_order_independent() {
     let left = painted([2, 2]);
     let right = pack(
         "extra",
@@ -347,8 +353,9 @@ fn 材料资源和数组目录均独立于包与定义输入顺序() {
     );
 }
 
+// 纹理按真实尺寸分数组，类型化映射分别连接自然材料、表面、纹理与层位置，往返保持一致。
 #[test]
-fn 纹理按真实尺寸分数组且typed映射不等于自然编号或层号() {
+fn textures_group_by_dimensions_and_use_typed_resource_mappings() {
     let content = compile(&[pack(
         "base",
         &[],
@@ -415,8 +422,9 @@ fn 纹理按真实尺寸分数组且typed映射不等于自然编号或层号() 
     );
 }
 
+// 完整 mip 覆盖奇数矩形尺寸，棋盘纹理在线性颜色空间过滤。
 #[test]
-fn 完整mip覆盖奇数矩形尺寸且棋盘在线性颜色空间过滤() {
+fn mip_chains_cover_odd_rectangles_and_filter_in_linear_space() {
     let content = compile(&[pack(
         "base",
         &[],
@@ -465,8 +473,9 @@ fn 完整mip覆盖奇数矩形尺寸且棋盘在线性颜色空间过滤() {
     );
 }
 
+// 表面默认来自权威参数，可选顶底覆盖保留自然状态编号并正确解析表面参数。
 #[test]
-fn 表面默认来自权威参数且可选顶底覆盖不改变自然状态编号() {
+fn surface_defaults_and_face_overrides_preserve_natural_state_ids() {
     let source = PackSource::parse(r#"{"format_version":4,"id":"base","dependencies":[]}"#, r#"[
         {"operation":"define","id":"base:paint","definition":{"kind":"texture","source":{"kind":"solid","size":[1,1],"color":[1,2,3,255]}}},
         {"operation":"define","id":"base:surface","definition":{"kind":"surface","albedo":"base:paint"}},
@@ -493,8 +502,9 @@ fn 表面默认来自权威参数且可选顶底覆盖不改变自然状态编�
     assert_eq!(top.metallic().to_bits(), 0.25_f32.to_bits());
 }
 
+// 缺失、错类型和自引用资源，以及依赖循环，均在 PNG 读取前拒绝。
 #[test]
-fn 缺引用错类型与自引用循环都在png读取前拒绝() {
+fn invalid_references_and_dependency_cycles_fail_before_png_reads() {
     for (definition, expected, actual) in [
         (surface("base:surface", "base:missing"), "texture", None),
         (
@@ -560,8 +570,9 @@ fn 缺引用错类型与自引用循环都在png读取前拒绝() {
     assert_eq!(reads, 0);
 }
 
+// 无序过渡对规范化，重复策略在不同列表顺序下均拒绝。
 #[test]
-fn 无序过渡对规范化且重复策略永不按列表顺序兜底() {
+fn transition_pairs_are_canonical_and_duplicate_policies_are_rejected() {
     let definitions = vec![
         natural("base:a", None),
         natural("base:b", None),
@@ -597,8 +608,9 @@ fn 无序过渡对规范化且重复策略永不按列表顺序兜底() {
     }
 }
 
+// 非法数值、尺寸、棋盘单元与周期参数均按原值拒绝。
 #[test]
-fn 所有数值和纹理参数均拒绝非法原值而不clamp或缩放() {
+fn invalid_numeric_and_texture_parameters_are_rejected_unchanged() {
     for invalid in [-0.1, 1.1, f32::NAN, f32::INFINITY] {
         for field in 0..3 {
             let defaults = SurfaceParameters::default();
@@ -689,8 +701,9 @@ fn 所有数值和纹理参数均拒绝非法原值而不clamp或缩放() {
     }
 }
 
+// 编译和产物读入共用完整 mip 的资源预算，产物输出与输入同时受字节限额约束。
 #[test]
-fn 编译和产物读入共用实际完整mip预算() {
+fn compilation_and_artifact_loading_share_full_mip_budgets() {
     let source = painted([2, 2]);
     let content = compile(std::slice::from_ref(&source)).unwrap();
     let bytes = content.artifact_json().unwrap();
@@ -765,8 +778,9 @@ fn 编译和产物读入共用实际完整mip预算() {
     ));
 }
 
+// 产物像素反序列化前应用合计载荷预算。
 #[test]
-fn 产物像素反序列化前应用合计载荷预算() {
+fn artifact_pixel_payload_budgets_apply_before_deserialization() {
     let content = compile(&[painted([1, 1])]).unwrap();
     let mut oversized = artifact(&content);
     oversized["texture_arrays"][0]["layers"][0]["mips"][0]["rgba"] =
@@ -786,8 +800,9 @@ fn 产物像素反序列化前应用合计载荷预算() {
     ));
 }
 
+// 单像素篡改使声明摘要失效，重新编译不同像素产生不同内容身份。
 #[test]
-fn 单像素篡改必然改变内容身份且加载不能信任声明摘要() {
+fn pixel_changes_update_identity_and_invalidate_declared_digests() {
     let content = compile(&[painted([1, 1])]).unwrap();
     let mut changed = artifact(&content);
     changed["texture_arrays"][0]["layers"][0]["mips"][0]["rgba"][0] = 99.into();
@@ -808,8 +823,9 @@ fn 单像素篡改必然改变内容身份且加载不能信任声明摘要() {
     assert_ne!(content.id(), different.id());
 }
 
+// 产物重建严格验证数组、引用、尺寸、完整 mip 和字段约束。
 #[test]
-fn 产物重建严格验证数组引用尺寸mip和字段() {
+fn artifact_reconstruction_validates_arrays_references_mips_and_fields() {
     let content = compile(&[painted([2, 2])]).unwrap();
     let original = artifact(&content);
     let mut bad = original.clone();
@@ -875,8 +891,9 @@ fn 产物重建严格验证数组引用尺寸mip和字段() {
     assert!(matches!(load(&bad), Err(CompileError::Artifact(_))));
 }
 
+// 新快照的编号和像素变化后，旧快照仍保留原编号解释、像素及 Arc 资源。
 #[test]
-fn 新快照不会用新编号或新像素解释旧arc资源() {
+fn old_snapshots_retain_original_ids_pixels_and_arc_resources() {
     let old = Arc::new(compile(&[painted([1, 1])]).unwrap());
     let rock = old.natural_id("base:rock").unwrap();
     let bound = ContentChunk::new(
@@ -919,8 +936,9 @@ fn 新快照不会用新编号或新像素解释旧arc资源() {
     assert!(Arc::ptr_eq(bound.content(), &old));
 }
 
+// 无外观自然定义仍可产生合法世界载荷，并保持图形资源目录为空。
 #[test]
-fn 无外观自然定义仍可产生合法世界载荷且不分配图形占位资源() {
+fn natural_definitions_without_appearance_need_no_graphics_placeholders() {
     let content =
         Arc::new(compile(&[pack("base", &[], vec![natural("base:rock", None)])]).unwrap());
     let rock = content.natural_id("base:rock").unwrap();
@@ -945,8 +963,9 @@ fn 无外观自然定义仍可产生合法世界载荷且不分配图形占位�
     );
 }
 
+// 超过八种材料时仍完整编译全部资源和表面，并保留每层像素。
 #[test]
-fn 超过八种材料仍完整编译全部资源和表面而不截取top_n() {
+fn all_material_resources_compile_beyond_eight_materials() {
     let mut definitions = Vec::new();
     for index in 0_u8..12 {
         let texture = format!("base:paint-{index:02}");
@@ -986,8 +1005,9 @@ fn 超过八种材料仍完整编译全部资源和表面而不截取top_n() {
     }
 }
 
+// 已知纹理数量超预算时，在调用 PNG 加载器前拒绝。
 #[test]
-fn 已知纹理数量超预算时不会调用png加载器() {
+fn texture_count_limits_fail_before_png_loading() {
     let mut reads = 0;
     let error = compile_with_resources_and_limits(
         &[pack("base", &[], vec![png("base:paint", "不应解码.png")])],
@@ -1011,8 +1031,9 @@ fn 已知纹理数量超预算时不会调用png加载器() {
     assert_eq!(reads, 0);
 }
 
+// 显式顶底表面分别解析，缺失任一覆盖表面都会拒绝。
 #[test]
-fn 显式顶底分别解析且缺失任一覆盖表面都会拒绝() {
+fn explicit_top_and_bottom_surfaces_resolve_and_missing_overrides_fail() {
     let mut value = appearance("base:sides");
     value.top = Some("base:top".into());
     value.bottom = Some("base:bottom".into());
@@ -1065,8 +1086,9 @@ fn 显式顶底分别解析且缺失任一覆盖表面都会拒绝() {
     }
 }
 
+// Cube 六面按固定方向解析，方块编号独立于自然材料和表面编号，重排与往返保持结果。
 #[test]
-fn cube六面按固定方向解析且方块编号不混用自然或表面编号() {
+fn cube_faces_resolve_in_fixed_order_with_distinct_id_domains() {
     let faces = [
         "base:west",
         "base:east",
@@ -1127,8 +1149,9 @@ fn cube六面按固定方向解析且方块编号不混用自然或表面编号(
     );
 }
 
+// Cube 各面缺失、非法及错类型引用均在 PNG 读取前拒绝。
 #[test]
-fn cube逐面拒绝缺失非法与错类型引用并先于png读取() {
+fn invalid_cube_face_references_fail_before_png_reads() {
     for index in 0..6 {
         for (target, actual) in [
             ("bad name", None),
@@ -1165,8 +1188,9 @@ fn cube逐面拒绝缺失非法与错类型引用并先于png读取() {
     }
 }
 
+// Cube 独占格与合法编号检查共同约束样本和 Chunk 载荷，空自然材料的详细密度仍合法。
 #[test]
-fn cube独占格与合法编号检查同时约束chunk载荷() {
+fn cube_exclusivity_and_valid_ids_constrain_chunk_payloads() {
     let mut source = cubed();
     source.definitions.push(define(
         "base:water",
@@ -1235,8 +1259,9 @@ fn cube独占格与合法编号检查同时约束chunk载荷() {
     }
 }
 
+// Cube 表面与周期完整参与身份，覆盖后只编译最终引用。
 #[test]
-fn cube表面与周期完整参与身份且覆盖只编译最终引用() {
+fn cube_faces_and_period_affect_identity_and_overrides_use_final_references() {
     let mut source = cubed();
     source.definitions.push(surface("base:other", "base:paint"));
     let content = compile(std::slice::from_ref(&source)).unwrap();
@@ -1295,8 +1320,9 @@ fn cube表面与周期完整参与身份且覆盖只编译最终引用() {
     assert_eq!(replaced.blocks().len(), 1);
 }
 
+// Cube 产物重建验证每面稳定引用、非零周期和完整数组长度，周期篡改使摘要失效。
 #[test]
-fn cube产物重建验证每面稳定引用周期与完整数组长度() {
+fn cube_artifacts_validate_face_references_period_and_array_length() {
     let content = compile(&[cubed()]).unwrap();
     let original = artifact(&content);
     for index in 0..6 {
@@ -1354,8 +1380,9 @@ fn cube产物重建验证每面稳定引用周期与完整数组长度() {
     ));
 }
 
+// Cube 编译与加载均应用实际资源预算，像素载荷超额时提前拒绝。
 #[test]
-fn cube编译与加载仍先应用实际资源预算() {
+fn cube_compilation_and_loading_apply_resource_budgets() {
     let source = cubed();
     let content = compile(std::slice::from_ref(&source)).unwrap();
     let bytes = content.artifact_json().unwrap();
@@ -1397,8 +1424,9 @@ fn cube编译与加载仍先应用实际资源预算() {
     ));
 }
 
+// Cube 状态数量超过非空方块编号范围时明确拒绝。
 #[test]
-fn cube状态数量超过非空方块编号范围时拒绝而不截断() {
+fn cube_state_expansion_rejects_nonempty_block_id_overflow() {
     let mut definitions = vec![
         solid("base:paint", [1, 1], [255; 4]),
         surface("base:surface", "base:paint"),
@@ -1416,8 +1444,9 @@ fn cube状态数量超过非空方块编号范围时拒绝而不截断() {
     ));
 }
 
+// 产物数组顺序及尺寸分组保持规范形式，调换数组或重复尺寸均拒绝。
 #[test]
-fn 产物不能通过调换数组或重复尺寸重定义纹理层位置() {
+fn artifact_array_reordering_and_duplicate_dimensions_are_rejected() {
     let content = compile(&[pack(
         "base",
         &[],

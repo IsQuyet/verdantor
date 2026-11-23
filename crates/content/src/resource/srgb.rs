@@ -48,8 +48,9 @@ pub(super) fn encode(value: u64) -> u8 {
 mod tests {
     use super::*;
 
+    // 查表解码再编码保持每个 sRGB 字节。
     #[test]
-    fn 查表往返保持每个srgb字节() {
+    fn lookup_round_trip_preserves_every_srgb_byte() {
         for value in 0..=u8::MAX {
             assert_eq!(encode(decode(value)), value);
         }

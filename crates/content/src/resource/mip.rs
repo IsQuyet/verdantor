@@ -114,16 +114,18 @@ fn overlap(destination_index: u32, source_index: u32, source: u32, destination: 
 mod tests {
     use super::*;
 
+    // 黑白像素在线性空间平均后编码为 sRGB 188。
     #[test]
-    fn 黑白平均在线性空间产生188而非128() {
+    fn black_white_average_is_filtered_in_linear_space() {
         let levels =
             mip_chain(TexturePixels::new(2, 1, vec![0, 0, 0, 255, 255, 255, 255, 255]).unwrap())
                 .unwrap();
         assert_eq!(levels[1].rgba(), &[188, 188, 188, 255]);
     }
 
+    // 奇数边尾部像素参与降采样，三像素黑黑白平均编码为 156。
     #[test]
-    fn 奇数边尾部像素不会被丢弃() {
+    fn odd_edge_pixels_contribute_to_downsampling() {
         let levels = mip_chain(
             TexturePixels::new(3, 1, vec![0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255]).unwrap(),
         )
@@ -131,15 +133,17 @@ mod tests {
         assert_eq!(levels[1].rgba(), &[156, 156, 156, 255]);
     }
 
+    // 全透明覆盖降采样后保持透明黑。
     #[test]
-    fn 全透明覆盖保持透明黑而不参与反预乘除法() {
+    fn fully_transparent_pixels_downsample_to_transparent_black() {
         let levels =
             mip_chain(TexturePixels::new(2, 1, vec![255, 0, 0, 0, 0, 0, 255, 0]).unwrap()).unwrap();
         assert_eq!(levels[1].rgba(), &[0; 4]);
     }
 
+    // 透明彩色像素的颜色不污染不透明像素，覆盖率仍参与平均。
     #[test]
-    fn 透明彩色像素不会污染不透明颜色() {
+    fn transparent_colors_do_not_bleed_into_opaque_pixels() {
         let levels =
             mip_chain(TexturePixels::new(2, 1, vec![255, 0, 0, 0, 0, 0, 255, 255]).unwrap())
                 .unwrap();

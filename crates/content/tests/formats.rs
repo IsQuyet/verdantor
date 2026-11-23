@@ -6,8 +6,9 @@ use content::{
     manifest_schema,
 };
 
+// Schema、清单与产物共用当前格式版本，编译和加载均拒绝旧版本。
 #[test]
-fn schema与清单产物共用明确版本且不保留旧格式() {
+fn schemas_and_artifacts_share_current_versions_and_reject_old_formats() {
     assert_eq!((SOURCE_FORMAT_VERSION, COMPILED_FORMAT_VERSION), (4, 4));
     let manifest = serde_json::to_value(manifest_schema()).unwrap();
     let definitions = serde_json::to_value(definitions_schema()).unwrap();
@@ -58,8 +59,9 @@ fn schema与清单产物共用明确版本且不保留旧格式() {
     }
 }
 
+// Cube 源显式提供六面与非零有理周期，并拒绝额外状态属性。
 #[test]
-fn cube源必须显式给出六面与非零有理周期且不接受假状态属性() {
+fn cube_sources_require_six_faces_and_nonzero_period_without_state_fields() {
     let manifest = r#"{"format_version":4,"id":"base","dependencies":[]}"#;
     let body = serde_json::json!({
         "kind": "cube",
@@ -102,8 +104,9 @@ fn cube源必须显式给出六面与非零有理周期且不接受假状态属�
     }
 }
 
+// Shape 和 Template 的 Schema 表达有界坐标、非空盒及有限唯一朝向集合。
 #[test]
-fn shape和template的schema表达有界坐标非空盒及有限唯一朝向集合() {
+fn shape_and_template_schemas_bound_boxes_and_unique_rotations() {
     for schema in [definitions_schema(), compiled_schema()] {
         let schema = serde_json::to_value(schema).unwrap();
         let coordinate = &schema["$defs"]["LocalCoordinate"];
@@ -151,8 +154,9 @@ fn shape和template的schema表达有界坐标非空盒及有限唯一朝向集�
     }
 }
 
+// 格式 4 的 Schema 指纹保持固定，声明演进需要同步审视版本和黄金证据。
 #[test]
-fn 格式4的schema指纹固定且演进需要同步审视版本() {
+fn format_four_schema_fingerprints_remain_stable() {
     // 黄金值取自实际派生声明。外部字段或解释变化必须同时审视格式版本与这些证据。
     let mut mismatches = Vec::new();
     for (name, version, schema, expected) in [

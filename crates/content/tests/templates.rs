@@ -144,8 +144,9 @@ fn area(patch: &ShapePatch) -> f64 {
         .product()
 }
 
+// Template 源朝向与持久状态使用明确拼写，必需字段缺失或额外字段均拒绝。
 #[test]
-fn template源朝向与持久状态使用明确拼写且字段不可缺失() {
+fn template_sources_and_states_require_explicit_rotations_and_fields() {
     let body = serde_json::to_value(template("base:shape", TURNS.to_vec(), exclusive())).unwrap();
     assert_eq!(
         body["rotations"],
@@ -175,8 +176,9 @@ fn template源朝向与持久状态使用明确拼写且字段不可缺失() {
     }
 }
 
+// 朝向集合非空且唯一，R0 仅在显式声明后可查询，状态查询保持类型与编号约束。
 #[test]
-fn 朝向集合非空不重复且未声明r0不能通过旧查询隐式取得() {
+fn rotations_are_nonempty_unique_and_r0_requires_declaration() {
     for rotations in [
         vec![],
         vec![QuarterTurn::R90, QuarterTurn::R90],
@@ -218,8 +220,9 @@ fn 朝向集合非空不重复且未声明r0不能通过旧查询隐式取得() 
     }
 }
 
+// 状态按类型与固定朝向编号，几何和逐面表面同步旋转，重排与往返保持结果。
 #[test]
-fn 状态按类型与固定朝向编号并随几何同步旋转逐面表面() {
+fn template_states_use_fixed_ids_and_rotate_geometry_with_faces() {
     let boxes = vec![shape_box([0.0, 0.0, 0.0], [0.25, 0.5, 0.75])];
     let mut input = source(boxes, TURNS.into_iter().rev().collect(), exclusive());
     input.definitions.push(define(
@@ -304,8 +307,9 @@ fn 状态按类型与固定朝向编号并随几何同步旋转逐面表面() {
     }
 }
 
+// 旋转对称与等价盒并集共享几何，同时保留独立状态、表面和共存语义。
 #[test]
-fn 旋转对称与等价盒并集只共享几何不合并状态表面或共存() {
+fn equivalent_rotations_share_geometry_and_preserve_state_semantics() {
     let mut input = source(vec![unit_box()], TURNS.to_vec(), exclusive());
     input.definitions.push(define(
         "base:cube",
@@ -351,8 +355,9 @@ fn 旋转对称与等价盒并集只共享几何不合并状态表面或共存()
     assert_eq!(content.block_shape(id).unwrap().surface_patches().len(), 6);
 }
 
+// 二重旋转对称仅合并等价朝向的几何，并保留四个可解释状态。
 #[test]
-fn 二重旋转对称仅合并等价朝向且保持四个可解释状态() {
+fn twofold_symmetry_shares_equivalent_geometry_and_preserves_four_states() {
     let content = compile(&[source(
         vec![shape_box([0.25, 0.0, 0.0], [0.75, 0.5, 1.0])],
         TURNS.to_vec(),
@@ -366,8 +371,9 @@ fn 二重旋转对称仅合并等价朝向且保持四个可解释状态() {
     assert_eq!(content.blocks().len(), 4);
 }
 
+// Template 状态展开超过方块编号上限时明确拒绝。
 #[test]
-fn template状态数量展开超过方块编号上限时明确拒绝() {
+fn template_state_expansion_rejects_block_id_overflow() {
     let mut input = source(vec![unit_box()], TURNS.to_vec(), exclusive());
     input.definitions.retain(
         |change| !matches!(change, DefinitionChange::Define { id, .. } if id == "base:template"),
@@ -384,8 +390,9 @@ fn template状态数量展开超过方块编号上限时明确拒绝() {
     ));
 }
 
+// 重叠、相接、隐藏组件与负零归一为相同真实几何和来源稳定产物。
 #[test]
-fn 重叠相接隐藏组件与负零均归一为相同真实几何和来源稳定产物() {
+fn equivalent_box_unions_and_negative_zero_share_canonical_artifacts() {
     let canonical = compile(&[source(vec![unit_box()], TURNS.to_vec(), exclusive())]).unwrap();
     for boxes in [
         vec![
@@ -434,12 +441,13 @@ fn 重叠相接隐藏组件与负零均归一为相同真实几何和来源稳�
     );
 }
 
+// 重叠盒仅暴露并集边界，表面面积、台阶位置和总体积保持精确。
 #[test]
 #[expect(
     clippy::float_cmp,
     reason = "坐标、面积与体积均为精确二进制有理数，必须严格检验并集边界而非容差接近"
 )]
-fn 重叠盒外露面来自并集而不是直接发射全部组件面() {
+fn overlapping_boxes_expose_only_union_boundary_patches() {
     let content = compile(&[source(
         vec![
             shape_box([0.0; 3], [0.75, 0.5, 1.0]),
@@ -478,12 +486,13 @@ fn 重叠盒外露面来自并集而不是直接发射全部组件面() {
     assert_eq!(volume, 0.875);
 }
 
+// 门框开口保留内壁与空洞，前后表面均保持开口边界。
 #[test]
 #[expect(
     clippy::float_cmp,
     reason = "门框端点与面积均可精确表示，严格比较才能发现错误填孔或内壁位置变化"
 )]
-fn 门框开口保留内壁且表面不能横跨空洞() {
+fn doorway_openings_preserve_inner_walls_and_uncovered_holes() {
     let content = compile(&[source(
         vec![
             shape_box([0.0, 0.0, 0.0], [0.25, 1.0, 0.25]),
@@ -533,8 +542,9 @@ fn 门框开口保留内壁且表面不能横跨空洞() {
     );
 }
 
+// 模板按声明分别判定自然材料和液体共存，自然材料与液体继续互斥。
 #[test]
-fn 模板共存独立按声明判定但自然材料和液体仍然互斥() {
+fn template_coexistence_flags_preserve_natural_liquid_exclusion() {
     for natural in [false, true] {
         for liquid in [false, true] {
             let content = compile(&[source(
@@ -595,8 +605,9 @@ fn 模板共存独立按声明判定但自然材料和液体仍然互斥() {
     }
 }
 
+// 源盒要求有限单格坐标、正体积和非空集合，不可信产物同样拒绝可序列化的非法盒。
 #[test]
-fn 有限单格正体积与非空盒约束覆盖源和不可信产物() {
+fn sources_and_artifacts_require_finite_nonempty_positive_volume_boxes() {
     let invalid = [
         vec![],
         vec![shape_box([0.0; 3], [0.0, 1.0, 1.0])],
@@ -633,8 +644,9 @@ fn 有限单格正体积与非空盒约束覆盖源和不可信产物() {
     }
 }
 
+// 极薄组件在原朝向合法，旋转产生浮点塌缩时明确拒绝。
 #[test]
-fn 旋转后的浮点塌缩明确拒绝而不丢弃极薄组件() {
+fn rotation_rejects_floating_point_collapse_of_thin_boxes() {
     let thin = shape_box([0.0; 3], [f64::from_bits(1), 1.0, 1.0]);
     assert!(
         compile(&[source(
@@ -650,8 +662,9 @@ fn 旋转后的浮点塌缩明确拒绝而不丢弃极薄组件() {
     ));
 }
 
+// Template 的 Shape 与六面 Surface 引用在 PNG 读取前完成名称和类型验证。
 #[test]
-fn shape与六个surface的引用先验证且不混用自然编号或触发png读取() {
+fn template_shape_and_face_references_validate_before_png_reads() {
     for (field, targets) in [
         (
             "shape",
@@ -711,8 +724,9 @@ fn shape与六个surface的引用先验证且不混用自然编号或触发png�
     }
 }
 
+// 几何源、旋转产物和临时工作集均受独立预算限制，编译与加载共享限额。
 #[test]
-fn 几何源旋转产物和临时工作集均受独立预算限制() {
+fn geometry_sources_rotations_and_working_sets_have_independent_budgets() {
     let input = source(
         vec![shape_box([0.0; 3], [0.25, 0.5, 0.75])],
         TURNS.to_vec(),
@@ -801,8 +815,9 @@ fn 几何源旋转产物和临时工作集均受独立预算限制() {
     ));
 }
 
+// 恶意产物的几何集合在完整反序列化前受总载荷和朝向预算约束，RGBA 预算继续生效。
 #[test]
-fn 恶意产物在几何vec分配前按字段任意顺序检查总载荷且保持rgba预算() {
+fn artifact_geometry_and_rgba_payloads_are_bounded_before_allocation() {
     let content = compile(&[source(vec![unit_box()], vec![QuarterTurn::R0], exclusive())]).unwrap();
     let original =
         serde_json::from_slice::<serde_json::Value>(&content.artifact_json().unwrap()).unwrap();
@@ -881,8 +896,9 @@ fn 恶意产物在几何vec分配前按字段任意顺序检查总载荷且保�
     ));
 }
 
+// 产物校验 Shape 引用、朝向规范及共存和几何摘要，篡改均拒绝。
 #[test]
-fn 产物不信任shape引用朝向共存和几何摘要() {
+fn artifacts_validate_shape_references_rotations_coexistence_and_geometry() {
     let content = compile(&[source(vec![unit_box()], TURNS.to_vec(), exclusive())]).unwrap();
     let original =
         serde_json::from_slice::<serde_json::Value>(&content.artifact_json().unwrap()).unwrap();
@@ -939,8 +955,9 @@ fn covers(patch: &ShapePatch, axis: usize, positive: bool, point: [f64; 3]) -> b
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(96))]
+    // 盒并集碰撞体和外露 patch 精确匹配独立离散参考模型，等价细分、旋转、重排与产物往返保持结果。
     #[test]
-    fn 盒并集碰撞体和外露patch精确匹配独立离散参考模型(
+    fn box_union_collision_and_boundary_patches_match_discrete_reference(
         raw in prop::collection::vec(([0_u8..4, 0_u8..4, 0_u8..4], [1_u8..5, 1_u8..5, 1_u8..5]), 1..9)
     ) {
         let boxes = raw.into_iter().map(|(a,b)| shape_box(

@@ -60,8 +60,9 @@ fn replacement(id: &str, after: &str, max_level: u8) -> PackSource {
     )
 }
 
+// 包与定义排列保持内容身份、规范产物和自然材料编号一致。
 #[test]
-fn 包与定义排列不影响内容身份和规范产物() {
+fn pack_and_definition_order_preserve_identity_and_artifact() {
     let a = pack("a", &[], vec![natural("a:rock"), natural("a:soil")]);
     let b = base();
     let c = replacement("override", "base", 4);
@@ -89,8 +90,9 @@ fn 包与定义排列不影响内容身份和规范产物() {
     }
 }
 
+// 液体状态按类型与固定属性顺序展开，编号零保留为空。
 #[test]
-fn 液体状态按类型与固定属性顺序展开且编号零保留为空() {
+fn liquid_states_expand_in_fixed_order_and_reserve_zero() {
     let compiled = compile(&[base()]).unwrap();
     let name = StableName::new("base:water").unwrap();
     assert_eq!(compiled.natural_name(NaturalId(0)), None);
@@ -109,8 +111,9 @@ fn 液体状态按类型与固定属性顺序展开且编号零保留为空() {
     }
 }
 
+// 显式覆盖链产生最终定义，竞争覆盖在不同输入顺序下均拒绝。
 #[test]
-fn 显式覆盖链有确定结果而竞争覆盖始终失败() {
+fn explicit_override_chains_resolve_and_competing_overrides_fail() {
     let expected = compile(&[
         base(),
         replacement("first", "base", 4),
@@ -142,8 +145,9 @@ fn 显式覆盖链有确定结果而竞争覆盖始终失败() {
     }
 }
 
+// 缺失或循环依赖、重复包和定义、未声明或缺失目标的覆盖均明确拒绝。
 #[test]
-fn 缺失循环重复与未声明覆盖均明确拒绝() {
+fn invalid_dependencies_duplicates_and_undeclared_overrides_are_rejected() {
     assert!(matches!(
         compile(&[base(), base()]),
         Err(CompileError::DuplicatePack(_))
@@ -181,8 +185,9 @@ fn 缺失循环重复与未声明覆盖均明确拒绝() {
     ));
 }
 
+// 产物往返保留内容身份，加载时校验摘要、版本和重复定义。
 #[test]
-fn 产物加载校验摘要版本身份和重复项() {
+fn artifact_loading_validates_digest_version_and_duplicates() {
     let compiled = compile(&[base()]).unwrap();
     let bytes = compiled.artifact_json().unwrap();
     let loaded = CompiledContent::from_artifact_json(&bytes).unwrap();
@@ -212,8 +217,9 @@ fn 产物加载校验摘要版本身份和重复项() {
     ));
 }
 
+// 绑定的旧快照保留原内容解释，共存检查拒绝自然材料含水及未知方块、液体编号。
 #[test]
-fn 新内容表不重新解释旧快照且共存检查不允许自然材料含水() {
+fn bound_chunks_retain_old_content_and_validate_sample_coexistence() {
     let old = Arc::new(compile(&[base()]).unwrap());
     let rock = old.natural_id("base:rock").unwrap();
     let data = ChunkData::uniform(VoxelSample {
@@ -257,8 +263,9 @@ fn 新内容表不重新解释旧快照且共存检查不允许自然材料含�
     );
 }
 
+// 源解析与 Schema 来自同一声明，未知操作、非法液位和额外字段均拒绝。
 #[test]
-fn 源解析与_schema_来自同一声明且未知能力不被忽略() {
+fn source_parsing_and_schema_share_declarations_and_reject_unknown_fields() {
     let manifest = r#"{"format_version":4,"id":"base","dependencies":[]}"#;
     let definitions = r#"[{"operation":"define","id":"base:water","definition":{"kind":"liquid","max_level":8}}]"#;
     assert!(PackSource::parse(manifest, definitions).is_ok());
@@ -276,8 +283,9 @@ fn 源解析与_schema_来自同一声明且未知能力不被忽略() {
     assert_eq!(definitions_schema["type"], "array");
 }
 
+// 液体状态展开超过非空编号范围时明确拒绝。
 #[test]
-fn 状态展开超过非空编号范围时拒绝而不截断() {
+fn liquid_state_expansion_rejects_nonempty_id_overflow() {
     let definitions = (0..129)
         .map(|index| DefinitionChange::Define {
             id: format!("base:liquid-{index}"),
@@ -291,8 +299,9 @@ fn 状态展开超过非空编号范围时拒绝而不截断() {
 }
 
 proptest! {
+    // 输入顺序和定义排列保持规范身份与产物一致。
     #[test]
-    fn 输入顺序和定义排列不改变规范身份(reverse_packs in any::<bool>(), rotation in 0_usize..3, reverse_definitions in any::<bool>()) {
+    fn input_permutations_preserve_canonical_identity(reverse_packs in any::<bool>(), rotation in 0_usize..3, reverse_definitions in any::<bool>()) {
         let mut inputs = vec![base(), pack("extra", &[], vec![natural("extra:a"), natural("extra:b")]), replacement("replace", "base", 4)];
         let expected = compile(&inputs).unwrap();
         if reverse_packs { inputs.reverse(); }
