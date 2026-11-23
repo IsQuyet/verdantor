@@ -1330,8 +1330,9 @@ fn moving_interest_reuses_subscription_and_preserves_old_view() {
     assert_eq!(Arc::strong_count(&generator), 1);
 }
 
+// 控制通知受阻后仍供给各组的最新需求，合并期间的中间移动。
 #[test]
-fn 控制通知受阻后仍供给所有组的最新需求而非重放全部移动() {
+fn blocked_control_delivery_coalesces_moves_and_serves_each_groups_latest_request() {
     let generator = source(false);
     let (transport, server) = connection(1);
     let handle = spawn_server(config(), Arc::clone(&generator), pool()).unwrap();
@@ -1391,7 +1392,7 @@ fn 控制通知受阻后仍供给所有组的最新需求而非重放全部移�
 
 // 慢连接超期后归还责任槽，新会话能重新采用，另一连接持续服务。
 #[test]
-fn 慢连接有界退出而其他连接继续取得最新需求() {
+fn slow_connections_retire_within_bounds_while_other_connections_keep_progressing() {
     let generator = source(false);
     let (mut slow, slow_server) = connection(1);
     let (fast, fast_server) = connection(8);
@@ -1447,7 +1448,7 @@ fn 慢连接有界退出而其他连接继续取得最新需求() {
 
 // 单连接容量故障保持世界服务，新会话复用清理后的槽位取得当前事实。
 #[test]
-fn 连接交付容量失败不使其他连接或世界运行失败() {
+fn delivery_capacity_failures_preserve_other_connections_and_the_world() {
     let mut generator = source(false);
     let terrain = Arc::get_mut(&mut generator).unwrap();
     terrain.base = TerrainGenerator::new(
@@ -1529,8 +1530,9 @@ fn 连接交付容量失败不使其他连接或世界运行失败() {
     ));
 }
 
+// 生成致命故障结束服务运行，并在关闭返回前释放任务持有的生成器。
 #[test]
-fn 生成致命故障结束运行并在返回前释放生成器() {
+fn fatal_generation_faults_stop_the_host_and_release_the_generator() {
     let generator = source(true);
     let (mut client, server) = connection(8);
     let handle = spawn_server(config(), Arc::clone(&generator), pool()).unwrap();
@@ -1557,8 +1559,9 @@ fn 生成致命故障结束运行并在返回前释放生成器() {
     assert_eq!(Arc::strong_count(&generator), 1);
 }
 
+// 工作线程直接丢弃服务句柄后及时返回，真实生成完成后才释放生成器。
 #[test]
-fn 工作线程直接丢弃句柄不会等待正在执行的生成任务() {
+fn dropping_the_handle_on_a_worker_returns_before_generation_completes() {
     let (gate, started) = gate();
     let release = ReleaseGate(Arc::clone(&gate));
     let generator = source_with(false, Some(gate));
@@ -1714,8 +1717,9 @@ fn simulation_failure_closes_connections_before_waiting_for_generation() {
     assert_eq!(Arc::strong_count(&generator), 1);
 }
 
+// 负坐标与远坐标的确认载荷保留生成来源，并与服务端真实生成的采样点一致。
 #[test]
-fn 负坐标与远坐标的确认载荷与服务端真实生成逐点一致() {
+fn confirmed_samples_match_generation_at_negative_and_distant_coordinates() {
     let generator = source(false);
     let (transport, server) = connection(8);
     let handle = spawn_server(config(), Arc::clone(&generator), pool()).unwrap();
@@ -1752,8 +1756,9 @@ fn 负坐标与远坐标的确认载荷与服务端真实生成逐点一致() {
     ));
 }
 
+// 停止请求唤醒长 tick 等待，使服务在等待间隔结束前完成关闭。
 #[test]
-fn 停止会唤醒长_tick等待而不是等到下一个_tick() {
+fn stop_requests_wake_long_tick_waits() {
     let mut cfg = config();
     cfg.tick_interval = Duration::from_mins(1);
     let handle = spawn_server(cfg, source(false), pool()).unwrap();
@@ -1914,11 +1919,14 @@ fn startup_rejects_a_zero_tick_interval() {
     ));
 }
 
+// 共享池内关闭返回可移交的凭证，由池外线程完成等待并接受独立看门狗验证。
 #[test]
-fn 共享池内关闭句柄不会等待本池而能移交池外等待() {
+fn shutdown_on_the_shared_pool_transfers_waiting_outside_the_pool() {
     const CHILD: &str = "VERDANTOR_SERVER_SHUTDOWN_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let name = std::any::type_name_of_val(&共享池内关闭句柄不会等待本池而能移交池外等待);
+        let name = std::any::type_name_of_val(
+            &shutdown_on_the_shared_pool_transfers_waiting_outside_the_pool,
+        );
         let name = name.rsplit("::").next().unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name])
