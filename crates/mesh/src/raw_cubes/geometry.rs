@@ -215,6 +215,7 @@ mod tests {
         builder.finish(ChunkKey::new(SpaceId(1), [0; 3]).unwrap(), sources)
     }
 
+    // 空原始网格仍计入固定结构与来源载荷，分项合计与总计费一致。
     #[test]
     fn empty_raw_mesh_breakdown_retains_fixed_payload() {
         let mesh = mesh(false);
@@ -233,6 +234,7 @@ mod tests {
         assert_eq!(breakdown.memory_usage(), mesh.memory_usage());
     }
 
+    // 原始网格按实际顶点、索引和材料载荷计费，共享几何的克隆保留相同分项。
     #[test]
     fn raw_mesh_breakdown_keeps_actual_vertex_materials() {
         let mesh = mesh(true);

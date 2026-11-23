@@ -223,6 +223,7 @@ mod tests {
         )
     }
 
+    // 方块网格分项计费与实际布局、容量预估一致，共享几何的克隆保留相同计费。
     #[test]
     fn block_mesh_breakdown_matches_layout_and_required_bytes() {
         for count in [0, 1, 7] {
@@ -257,6 +258,7 @@ mod tests {
         }
     }
 
+    // 超出可表示范围的面数使容量预估明确返回溢出。
     #[test]
     fn required_bytes_still_rejects_overflow() {
         let mesh = mesh(0);
