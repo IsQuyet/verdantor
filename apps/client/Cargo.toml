@@ -57,9 +57,6 @@ profiling-detailed = [
 profiling-memory = ["bevy_log/trace_tracy_memory", "profiling"]
 telemetry = ["dep:wgpu", "dep:wmi"]
 
-[target.'cfg(windows)'.dependencies]
-wmi = { workspace = true, optional = true }
-
 [dependencies]
 bevy.workspace = true
 bevy_app.workspace = true
@@ -96,6 +93,9 @@ wgpu = { workspace = true, optional = true }
 world = { path = "../../server/world" }
 world-state = { path = "../../crates/world-state" }
 worldgen = { path = "../../server/worldgen" }
+
+[target.'cfg(windows)'.dependencies]
+wmi = { workspace = true, optional = true }
 
 [dev-dependencies]
 blake3.workspace = true
