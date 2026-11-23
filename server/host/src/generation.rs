@@ -250,8 +250,9 @@ mod tests {
 
     use super::*;
 
+    // 无区域标识的任务域故障保留所属世界运行，并以空区域标识报告。
     #[test]
-    fn 没有任务区域的缓存故障仍保留原世界运行而不伪造区域() {
+    fn unkeyed_task_faults_preserve_the_world_run_without_inventing_a_region() {
         let run = WorldRun {
             world: WorldId::new(uuid::Uuid::from_u128(23)),
             epoch: RunEpoch::FIRST,

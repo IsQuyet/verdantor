@@ -82,8 +82,9 @@ fn cancelled_interest_keeps_physical_slots_until_execution_and_completion_return
     assert_eq!(residency.stats().resident, 0);
 }
 
+// 拒绝其他世界运行的任务时归还原请求，执行器容量与生成器保持未使用。
 #[test]
-fn 其他世界运行的任务不消耗执行器容量() {
+fn tasks_from_another_world_run_preserve_executor_capacity() {
     let (generator, _) = source(None, false);
     let other = WorldRun {
         epoch: run().epoch.next().unwrap(),
@@ -102,8 +103,9 @@ fn 其他世界运行的任务不消耗执行器容量() {
     assert!(generator.capacities.lock().unwrap().is_empty());
 }
 
+// 工作线程阻塞时仍立即退还超容量请求，已接纳任务继续占额并最终安装。
 #[test]
-fn 工作线程被阻塞时提交仍然立即返回容量不足并归还原请求() {
+fn blocked_workers_return_over_capacity_requests_without_waiting() {
     let gate = Arc::new(Gate::default());
     let (generator, started) = source(Some(Arc::clone(&gate)), false);
     let (mut residency, mut jobs) = requests(&generator, 3);
@@ -130,8 +132,9 @@ fn 工作线程被阻塞时提交仍然立即返回容量不足并归还原请�
     assert_eq!(residency.stats().queued, 1);
 }
 
+// 已完成任务在回报消费前继续占用接纳容量，消费后归还全部容量。
 #[test]
-fn 工作完成但回报未消费时仍然占用接纳容量() {
+fn completed_work_retains_admission_capacity_until_reports_are_consumed() {
     let (generator, started) = source(None, false);
     let (mut residency, mut jobs) = requests(&generator, 3);
     let executor = GenerationExecutor::new(run(), pool(2), NonZeroUsize::new(2).unwrap());
@@ -154,8 +157,9 @@ fn 工作完成但回报未消费时仍然占用接纳容量() {
     assert_eq!(executor.remaining(), 2);
 }
 
+// 接纳项复用工作缓冲，生成始终由共享池工作线程执行。
 #[test]
-fn 工作缓冲在接纳项间复用且生成不在模拟调用线程执行() {
+fn admitted_jobs_reuse_buffers_and_generate_on_worker_threads() {
     let (generator, _) = source(None, false);
     let (mut residency, jobs) = requests(&generator, 2);
     let executor = GenerationExecutor::new(run(), pool(1), NonZeroUsize::new(1).unwrap());
@@ -172,8 +176,9 @@ fn 工作缓冲在接纳项间复用且生成不在模拟调用线程执行() {
     assert!(!threads.contains(&owner));
 }
 
+// 不同世界运行的执行器共用宿主线程池，并受同一线程预算约束。
 #[test]
-fn 多个执行器共享宿主的同一份_cpu_线程预算() {
+fn executors_share_the_hosts_cpu_thread_budget() {
     let shared = pool(1);
     let (left, _) = source(None, false);
     let (right, _) = source(None, false);
@@ -205,8 +210,9 @@ fn 多个执行器共享宿主的同一份_cpu_线程预算() {
     assert_eq!(left.threads.lock().unwrap().len(), 1);
 }
 
+// 生成器 panic 产生一次致命回报、取消其余任务，并使后续提交归还原请求。
 #[test]
-fn 生成器_panic_明确变成致命回报并停止后续执行() {
+fn generator_panics_report_fatal_faults_and_stop_further_execution() {
     let gate = Arc::new(Gate::default());
     let (generator, started) = source(Some(Arc::clone(&gate)), true);
     let (mut residency, jobs) = requests(&generator, 2);
@@ -247,11 +253,14 @@ fn 生成器_panic_明确变成致命回报并停止后续执行() {
     residency.complete(rejected.into_job().cancel()).unwrap();
 }
 
+// 池内释放执行器及时返回；显式关闭把等待移交池外，由子进程看门狗检查。
 #[test]
-fn 共享池工作线程释放执行器时不会等待自身() {
+fn dropping_executors_on_shared_workers_transfers_waiting_outside_the_pool() {
     const CHILD: &str = "VERDANTOR_WORKER_DROP_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let name = std::any::type_name_of_val(&共享池工作线程释放执行器时不会等待自身);
+        let name = std::any::type_name_of_val(
+            &dropping_executors_on_shared_workers_transfers_waiting_outside_the_pool,
+        );
         let name = name.split_once("::").unwrap().1;
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name])
@@ -345,8 +354,9 @@ fn 共享池工作线程释放执行器时不会等待自身() {
     }
 }
 
+// 关闭执行器可回收满队列中的未消费回报，并释放生成器与内容引用。
 #[test]
-fn 关闭执行器会释放未消费回报且不会因回报队列满而死锁() {
+fn shutdown_releases_unconsumed_reports_without_blocking_on_a_full_queue() {
     let (generator, started) = source(None, false);
     let (residency, jobs) = requests(&generator, 2);
     let executor = GenerationExecutor::new(run(), pool(2), NonZeroUsize::new(2).unwrap());
