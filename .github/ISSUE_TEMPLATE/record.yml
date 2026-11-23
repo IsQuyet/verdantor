@@ -1,0 +1,67 @@
+name: 通用事项记录
+description: 记录问题、改进机会、功能建议与后续任务。
+body:
+  - type: dropdown
+    id: source
+    attributes:
+      label: 发现方式
+      description: 选择实际的信息来源。
+      options:
+        - 运行时观察
+        - 测试发现
+        - 代码检查
+        - 需求或设计讨论
+        - 其他
+    validations:
+      required: true
+  - type: dropdown
+    id: verification
+    attributes:
+      label: 验证程度
+      description: 区分观察、推断与已经确认的事实。
+      options:
+        - 已稳定复现或确认
+        - 已观察到，尚未稳定复现
+        - 根据已有信息推断，尚未验证
+        - 不适用（功能或任务规划）
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 描述
+      description: 写明具体问题、现象、需求或改进目标及必要背景。
+    validations:
+      required: true
+  - type: textarea
+    id: discoverer
+    attributes:
+      label: 原发现者与恢复线索
+      description: 记录实际发现者、可联系或恢复会话的线索；未知时明确写未知。发布账号与 Git 作者不代表发现者。
+    validations:
+      required: true
+  - type: textarea
+    id: conditions
+    attributes:
+      label: 发现条件
+      description: 已知则记录操作、输入、配置和相关条件；偶发现象记录当时现场。
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为
+      description: 适用时记录期望结果、约束或改善目标。
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 证据与参考
+      description: 提供已有日志、命令及结果、数据或引用；发布前检查敏感信息与引用可恢复性。
+  - type: input
+    id: location
+    attributes:
+      label: 相关位置
+      description: 可填写文件、函数、模块或功能入口；尚未定位时留空。
+  - type: textarea
+    id: environment
+    attributes:
+      label: 版本与环境
+      description: 记录实际观察到的构建版本、平台和运行配置；工具在此追加本次 Git 现场。

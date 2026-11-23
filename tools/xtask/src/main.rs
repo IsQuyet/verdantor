@@ -2,6 +2,7 @@
 
 mod command;
 mod error;
+mod issues;
 mod profiling;
 
 fn main() -> std::process::ExitCode {

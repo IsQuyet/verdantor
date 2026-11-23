@@ -6,7 +6,7 @@ use std::{
 
 use crate::error::TaskError;
 
-const USAGE: &str = "cargo xtask verify-package -p <package> --path <workspace-relative-path>...\ncargo xtask ast-grep\ncargo xtask profile doctor|run|capture --help";
+const USAGE: &str = "cargo xtask verify-package -p <package> --path <workspace-relative-path>...\ncargo xtask ast-grep\ncargo xtask profile doctor|run|capture --help\ncargo xtask issue preview|search|create --help";
 
 #[derive(Debug, Eq, PartialEq)]
 struct CommandSpec {
@@ -22,6 +22,7 @@ enum Task {
     },
     AstGrep,
     Profile(Vec<OsString>),
+    Issue(Vec<OsString>),
 }
 
 pub(super) fn run(args: &[OsString]) -> Result<(), TaskError> {
@@ -35,6 +36,12 @@ pub(super) fn run(args: &[OsString]) -> Result<(), TaskError> {
         }
         Task::AstGrep => run_commands(&workspace_root(), ast_grep_commands()),
         Task::Profile(args) => crate::profiling::run(&workspace_root(), &args),
+        Task::Issue(args) => {
+            let directory = std::env::current_dir().map_err(|error| {
+                TaskError::Issue(format!("读取 Issue 命令的当前目录失败：{error}"))
+            })?;
+            crate::issues::run(&directory, &args)
+        }
     }
 }
 
@@ -46,6 +53,7 @@ fn parse(args: &[OsString]) -> Result<Task, TaskError> {
         }
         Some("verify-package") => parse_verify_package(&args[1..]),
         Some("profile") => Ok(Task::Profile(args[1..].to_vec())),
+        Some("issue") => Ok(Task::Issue(args[1..].to_vec())),
         Some("ast-grep") if args.len() == 1 => Ok(Task::AstGrep),
         Some("ast-grep") if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") => {
             Ok(Task::Help)
