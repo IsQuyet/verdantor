@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, fmt, fs, path::Path};
 
 use serde::{
-    Deserialize, Deserializer,
+    Deserialize, Deserializer, Serialize,
     de::{self, MapAccess, Visitor},
 };
 
@@ -15,6 +15,14 @@ pub(super) struct Input {
     pub(super) title: String,
     pub(super) issue_type: String,
     fields: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Submission {
+    pub(super) title: String,
+    pub(super) issue_type: String,
+    pub(super) body: String,
 }
 
 struct UniqueFields(BTreeMap<String, String>);

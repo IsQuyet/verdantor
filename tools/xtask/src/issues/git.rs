@@ -10,6 +10,19 @@ pub(super) fn root(directory: &Path) -> Result<PathBuf, TaskError> {
     line(directory, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
 }
 
+pub(super) fn common_dir(directory: &Path) -> Result<PathBuf, TaskError> {
+    let path = PathBuf::from(line(
+        directory,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?);
+    if !path.is_absolute() {
+        return Err(TaskError::Issue(
+            "Git common-dir 未返回绝对路径，未写入暂记".into(),
+        ));
+    }
+    Ok(path)
+}
+
 pub(super) fn repository(root: &Path) -> Result<Repository, TaskError> {
     Repository::from_remote(&line(root, &["remote", "get-url", "origin"])?)
 }

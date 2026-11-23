@@ -1,4 +1,4 @@
-//! 从仓库表单读取合同，采集 Git 现场并显式提交 Issue。
+//! 基于公开表单记录事项，在 Git 私有目录保留恢复线索与未完成发布现场。
 
 mod cli;
 mod form;
@@ -7,6 +7,8 @@ mod github;
 mod identity;
 mod input;
 mod limits;
+mod local;
+mod publish;
 mod version;
 mod workflow;
 

@@ -7,8 +7,12 @@ use std::{
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::{identity::Repository, input::Input, limits::SEARCH_LIMIT};
-use crate::error::TaskError;
+use super::{
+    identity::{IssueIdentity, Repository},
+    input::{Input, Submission},
+    limits::SEARCH_LIMIT,
+};
+use crate::error::{IssueCreateError, TaskError};
 
 pub(super) struct Github<'a> {
     directory: &'a Path,
@@ -48,14 +52,26 @@ pub(super) struct Candidate {
 }
 
 #[derive(Deserialize)]
-struct Readback {
+struct RemoteIssue {
     number: u64,
     html_url: String,
     repository_url: String,
+    pull_request: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct Readback {
+    #[serde(flatten)]
+    identity: RemoteIssue,
     title: String,
     body: String,
     #[serde(rename = "type")]
     issue_type: Option<AssignedIssueType>,
+}
+
+pub(super) struct Sent {
+    pub(super) issue: IssueIdentity,
+    pub(super) diagnostic: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -161,7 +177,7 @@ impl<'a> Github<'a> {
         Ok(candidates)
     }
 
-    pub(super) fn create(&self, input: &Input, body: &str) -> Result<Created, TaskError> {
+    pub(super) fn send(&self, input: &Submission) -> Result<Sent, IssueCreateError> {
         let mut child = self
             .command()
             .args([
@@ -180,24 +196,26 @@ impl<'a> Github<'a> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|error| TaskError::Issue(format!("创建进程未启动，尚未发送请求：{error}")))?;
+            .map_err(|error| IssueCreateError::NotStarted {
+                detail: error.to_string(),
+            })?;
         let Some(mut stdin) = child.stdin.take() else {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(TaskError::IssueCreateUncertain {
+            return Err(IssueCreateError::Uncertain {
                 detail: "创建进程未提供 stdin；先查证远端，禁止自动重试".into(),
             });
         };
         let (output, written) = thread::scope(|scope| {
-            let writer = scope.spawn(move || stdin.write_all(body.as_bytes()));
+            let writer = scope.spawn(move || stdin.write_all(input.body.as_bytes()));
             let output = child.wait_with_output();
             (output, writer.join())
         });
-        let output = output.map_err(|error| TaskError::IssueCreateUncertain {
+        let output = output.map_err(|error| IssueCreateError::Uncertain {
             detail: format!("等待创建响应失败：{error}"),
         })?;
         let stdout =
-            String::from_utf8(output.stdout).map_err(|error| TaskError::IssueCreateUncertain {
+            String::from_utf8(output.stdout).map_err(|error| IssueCreateError::Uncertain {
                 detail: format!("创建响应并非 UTF-8：{error}"),
             })?;
         let urls: Vec<_> = stdout
@@ -212,7 +230,7 @@ impl<'a> Github<'a> {
             .collect();
         // 即使进程随后报错，只要已经返回目标 Issue 身份，就保留它并进入回读核验。
         if urls.len() != 1 {
-            return Err(TaskError::IssueCreateUncertain {
+            return Err(IssueCreateError::Uncertain {
                 detail: format!(
                     "未取得唯一目标 Issue URL（{}）；stdout={stdout:?}；stderr={}；先查证远端，输入已保留；未自动重试",
                     output.status,
@@ -221,34 +239,64 @@ impl<'a> Github<'a> {
             });
         }
         let (number, url) = urls[0];
-        let readback = self.verify(number, url, input, body).map_err(|error| {
-            TaskError::IssueCreatedUnverified {
+        let diagnostic = if output.status.success() && matches!(written, Ok(Ok(()))) {
+            None
+        } else {
+            Some(format!(
+                "创建进程或 stdin 收尾异常（{}）：{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ))
+        };
+        Ok(Sent {
+            issue: IssueIdentity {
+                repository: self.repository.clone(),
                 number,
                 url: url.into(),
-                detail: error.to_string(),
-            }
-        })?;
-        if !output.status.success() || !matches!(written, Ok(Ok(()))) {
-            return Err(TaskError::IssueCreatedUnverified {
-                number,
-                url: url.into(),
-                detail: format!(
-                    "已确认远端编号 {number}，创建进程或 stdin 收尾异常；进程状态 {}，请人工核对，未自动重试",
-                    output.status
-                ),
-            });
-        }
-        Ok(readback)
+            },
+            diagnostic,
+        })
     }
 
-    fn verify(
+    pub(super) fn verify(
         &self,
         number: u64,
         url: &str,
-        input: &Input,
-        body: &str,
+        input: &Submission,
     ) -> Result<Created, TaskError> {
         let issue: Readback = self.api(&self.repository.api(&format!("issues/{number}")))?;
+        self.validate_identity(&issue.identity, number, url)?;
+        let kind = issue
+            .issue_type
+            .filter(|kind| kind.name == input.issue_type)
+            .ok_or_else(|| {
+                TaskError::Issue("已创建 Issue 的实际 Type 丢失或与请求不一致".into())
+            })?;
+        if issue.title != input.title || issue.body != input.body {
+            return Err(TaskError::Issue(
+                "已创建 Issue 的标题或正文与本次提交不一致".into(),
+            ));
+        }
+        Ok(Created {
+            number,
+            url: issue.identity.html_url,
+            repository: self.repository.slug(),
+            issue_type: kind.name,
+        })
+    }
+
+    pub(super) fn read_identity(&self, url: &str) -> Result<IssueIdentity, TaskError> {
+        let number = self.repository.issue_number(url)?;
+        let issue: RemoteIssue = self.api(&self.repository.api(&format!("issues/{number}")))?;
+        self.validate_identity(&issue, number, url)
+    }
+
+    fn validate_identity(
+        &self,
+        issue: &RemoteIssue,
+        number: u64,
+        url: &str,
+    ) -> Result<IssueIdentity, TaskError> {
         let expected_repository_url =
             format!("https://api.github.com/repos/{}", self.repository.slug());
         if issue.number != number
@@ -259,25 +307,18 @@ impl<'a> Github<'a> {
                 .eq_ignore_ascii_case(&expected_repository_url)
         {
             return Err(TaskError::Issue(
-                "已创建 Issue 的回读身份与目标仓库不一致".into(),
+                "Issue 回读身份与目标仓库、编号或 URL 不一致".into(),
             ));
         }
-        let kind = issue
-            .issue_type
-            .filter(|kind| kind.name == input.issue_type)
-            .ok_or_else(|| {
-                TaskError::Issue("已创建 Issue 的实际 Type 丢失或与请求不一致".into())
-            })?;
-        if issue.title != input.title || issue.body != body {
+        if issue.pull_request.is_some() {
             return Err(TaskError::Issue(
-                "已创建 Issue 的标题或正文与本次提交不一致".into(),
+                "关联目标是 Pull Request，需要真正的 Issue".into(),
             ));
         }
-        Ok(Created {
+        Ok(IssueIdentity {
+            repository: self.repository.clone(),
             number,
-            url: issue.html_url,
-            repository: self.repository.slug(),
-            issue_type: kind.name,
+            url: issue.html_url.clone(),
         })
     }
 

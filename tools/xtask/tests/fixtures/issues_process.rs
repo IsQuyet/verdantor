@@ -12,20 +12,23 @@ fn main() {
     let root = executable.parent().unwrap();
     let args: Vec<_> = env::args().skip(1).collect();
     let mode = fs::read_to_string(root.join("mode")).unwrap();
+    if executable.file_stem().unwrap() == "git" {
+        proxy_git(root, &args, &mode);
+        return;
+    }
     let mut calls = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(root.join("calls"))
         .unwrap();
-    writeln!(
-        calls,
-        "[{}]",
+    let line = format!(
+        "[{}]\n",
         args.iter()
             .map(|value| quote(value))
             .collect::<Vec<_>>()
             .join(",")
-    )
-    .unwrap();
+    );
+    calls.write_all(line.as_bytes()).unwrap();
     assert_eq!(env::var("GH_HOST").unwrap(), "github.com");
     assert!(env::var_os("GH_REPO").is_none());
     if args.first().is_some_and(|arg| arg == "api") {
@@ -47,6 +50,9 @@ fn main() {
                     );
                 }
             }
+            "repos/fixture-owner/fixture-repo/issues/9" => println!(
+                "{{\"number\":9,\"html_url\":\"https://github.com/fixture-owner/fixture-repo/issues/9\",\"repository_url\":\"https://api.github.com/repos/fixture-owner/fixture-repo\"}}"
+            ),
             "repos/fixture-owner/fixture-repo/issues/17" => readback(root, &mode),
             endpoint if endpoint.starts_with("repos/fixture-owner/fixture-repo/commits/") => {
                 if mode == "commit-unavailable" {
@@ -77,6 +83,19 @@ fn main() {
                     .success()
             );
         }
+        if mode == "publishing-write-failed" {
+            obstruct_record(root);
+        }
+        if mode == "spawn-failed" {
+            let executable = env::current_exe().unwrap();
+            fs::rename(&executable, root.join("gh.disabled")).unwrap();
+            fs::write(&executable, b"invalid executable fixture").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
         if mode == "search-failed" {
             eprintln!("fixture search denied");
             process::exit(3);
@@ -98,12 +117,25 @@ fn main() {
                 .iter()
                 .any(|arg| arg == "--label" || arg == "--project")
         );
+        let records = records();
+        assert!(
+            records
+                .iter()
+                .any(|record| record.contains("\"status\": \"publishing\"")),
+            "Publishing must be durable before create starts"
+        );
         fs::write(root.join("title"), option(&args, "--title")).unwrap();
         fs::write(root.join("type"), option(&args, "--type")).unwrap();
         let mut body = String::new();
         io::stdin().read_to_string(&mut body).unwrap();
         fs::write(root.join("body"), body).unwrap();
         fs::write(root.join("created"), "17").unwrap();
+        if mode == "hold-create" {
+            hold(root, "send-waiting");
+        }
+        if mode == "known-write-failed" {
+            obstruct_record(root);
+        }
         if mode == "uncertain" {
             eprintln!("fixture response lost after request");
             process::exit(2);
@@ -115,13 +147,37 @@ fn main() {
 }
 
 fn readback(root: &Path, mode: &str) {
+    if root.join("created").exists()
+        && matches!(
+            mode,
+            "readback-failed" | "link-write-failed" | "hold-readback"
+        )
+    {
+        let records = records();
+        if records
+            .iter()
+            .any(|record| record.contains("\"status\": \"publishing\""))
+        {
+            assert!(
+                records.iter().any(|record| record
+                    .contains("https://github.com/fixture-owner/fixture-repo/issues/17")),
+                "Known identity must be durable before readback"
+            );
+        }
+    }
+    if mode == "hold-readback" {
+        hold(root, "readback-waiting");
+    }
+    if mode == "link-write-failed" {
+        obstruct_record(root);
+    }
     if mode == "readback-failed" {
         eprintln!("fixture readback failed");
         process::exit(4);
     }
-    let title = fs::read_to_string(root.join("title")).unwrap();
-    let body = fs::read_to_string(root.join("body")).unwrap();
-    let kind = fs::read_to_string(root.join("type")).unwrap();
+    let title = fs::read_to_string(root.join("title")).unwrap_or_default();
+    let body = fs::read_to_string(root.join("body")).unwrap_or_default();
+    let kind = fs::read_to_string(root.join("type")).unwrap_or_else(|_| "Bug".into());
     let kind = match mode {
         "type-lost" => "null".into(),
         "type-without-enabled" => format!(
@@ -136,11 +192,85 @@ fn readback(root: &Path, mode: &str) {
     } else {
         "fixture-owner/fixture-repo"
     };
+    let extra = if mode == "link-pr" {
+        ",\"pull_request\":{\"url\":\"fixture\"}"
+    } else {
+        ""
+    };
     println!(
-        "{{\"number\":17,\"html_url\":\"https://github.com/fixture-owner/fixture-repo/issues/17\",\"repository_url\":\"https://api.github.com/repos/{repository}\",\"title\":{},\"body\":{},\"type\":{kind}}}",
+        "{{\"number\":17,\"html_url\":\"https://github.com/fixture-owner/fixture-repo/issues/17\",\"repository_url\":\"https://api.github.com/repos/{repository}\",\"title\":{},\"body\":{},\"type\":{kind}{extra}}}",
         quote(&title),
         quote(&body)
     );
+}
+
+fn real_git() -> std::ffi::OsString {
+    let executable = env::current_exe().unwrap();
+    fs::read_to_string(executable.parent().unwrap().join("real-git"))
+        .map_or_else(|_| "git".into(), Into::into)
+}
+
+fn proxy_git(root: &Path, args: &[String], mode: &str) {
+    if mode == "rollback-write-failed"
+        && args == ["rev-parse", "--verify", "HEAD"]
+        && records()
+            .iter()
+            .any(|record| record.contains("\"status\": \"publishing\""))
+    {
+        obstruct_record(root);
+        println!("0000000000000000000000000000000000000000");
+        return;
+    }
+    let output = process::Command::new(real_git())
+        .args(args)
+        .output()
+        .unwrap();
+    io::stdout().write_all(&output.stdout).unwrap();
+    io::stderr().write_all(&output.stderr).unwrap();
+    process::exit(output.status.code().unwrap_or(1));
+}
+
+fn hold(root: &Path, marker: &str) {
+    fs::write(root.join(marker), "waiting").unwrap();
+    for _ in 0..1500 {
+        if root.join("release").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    fs::write(root.join("sender-released"), "done").unwrap();
+}
+
+fn records() -> Vec<String> {
+    let output = process::Command::new(real_git())
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let common = String::from_utf8(output.stdout).unwrap();
+    let directory = Path::new(common.trim()).join("xtask/issues");
+    fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .flat_map(|directory| {
+            fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+        })
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .filter_map(|path| fs::read_to_string(path).ok())
+        .collect()
+}
+
+fn obstruct_record(root: &Path) {
+    let path = fs::read_to_string(root.join("record-target")).unwrap();
+    let path = Path::new(&path);
+    fs::rename(path, root.join("retained-record.json")).unwrap();
+    fs::create_dir(path).unwrap();
 }
 
 fn option<'a>(args: &'a [String], flag: &str) -> &'a str {

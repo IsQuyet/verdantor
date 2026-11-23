@@ -1,5 +1,12 @@
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use uuid::Uuid;
+
 use crate::error::TaskError;
 
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
 pub(super) struct Repository {
     owner: String,
     name: String,
@@ -14,17 +21,7 @@ impl Repository {
             .ok_or_else(|| {
                 TaskError::Issue("origin 必须是 github.com 的 HTTPS 或 SSH 仓库 URL".into())
             })?;
-        let path = path.strip_suffix(".git").unwrap_or(path);
-        let (owner, name) = path
-            .split_once('/')
-            .ok_or_else(|| TaskError::Issue("origin 缺少 owner/repository".into()))?;
-        if !valid_component(owner) || !valid_component(name) {
-            return Err(TaskError::Issue("origin 的 owner/repository 无效".into()));
-        }
-        Ok(Self {
-            owner: owner.into(),
-            name: name.into(),
-        })
+        Self::try_from(path.strip_suffix(".git").unwrap_or(path).to_owned())
     }
 
     pub(super) fn slug(&self) -> String {
@@ -41,12 +38,84 @@ impl Repository {
             .get(..prefix.len())
             .filter(|value| value.eq_ignore_ascii_case(&prefix))
             .and_then(|_| url.get(prefix.len()..));
-        let number = suffix
+        suffix
             .filter(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
             .and_then(|number| number.parse::<u64>().ok())
             .filter(|number| *number > 0)
-            .ok_or_else(|| TaskError::Issue("Issue URL 与已确认仓库不一致，或编号无效".into()))?;
-        Ok(number)
+            .ok_or_else(|| TaskError::Issue("Issue URL 与已确认仓库不一致，或编号无效".into()))
+    }
+}
+
+impl TryFrom<String> for Repository {
+    type Error = TaskError;
+    fn try_from(path: String) -> Result<Self, Self::Error> {
+        let (owner, name) = path
+            .split_once('/')
+            .ok_or_else(|| TaskError::Issue("仓库身份缺少 owner/repository".into()))?;
+        if !valid_component(owner) || !valid_component(name) {
+            return Err(TaskError::Issue("仓库 owner/repository 无效".into()));
+        }
+        Ok(Self {
+            owner: owner.into(),
+            name: name.into(),
+        })
+    }
+}
+
+impl From<Repository> for String {
+    fn from(repository: Repository) -> Self {
+        repository.slug()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct IssueIdentity {
+    pub(super) repository: Repository,
+    pub(super) number: u64,
+    pub(super) url: String,
+}
+
+impl IssueIdentity {
+    pub(super) fn validate(&self) -> Result<(), TaskError> {
+        if self.repository.issue_number(&self.url)? != self.number {
+            return Err(TaskError::Issue("Issue 编号与 URL 不一致".into()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct NoteId(Uuid);
+
+impl NoteId {
+    pub(super) fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+
+    pub(super) fn parse(value: &str) -> Result<Self, TaskError> {
+        Uuid::parse_str(value)
+            .map(Self)
+            .map_err(|error| TaskError::Issue(format!("note 必须为 UUID：{error}")))
+    }
+}
+
+impl fmt::Display for NoteId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl Serialize for NoteId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for NoteId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(&value).map_err(serde::de::Error::custom)
     }
 }
 

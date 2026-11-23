@@ -46,6 +46,17 @@ pub(super) struct Fixture {
     pub(super) input: PathBuf,
 }
 
+pub(super) struct Note {
+    pub(super) id: String,
+    pub(super) path: PathBuf,
+}
+
+impl Note {
+    pub(super) fn record(&self) -> Value {
+        serde_json::from_slice(&fs::read(&self.path).unwrap()).unwrap()
+    }
+}
+
 impl Fixture {
     pub(super) fn new(mode: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
@@ -99,11 +110,53 @@ impl Fixture {
     }
 
     pub(super) fn run_mode(&self, action: &str, mode: &str, extra: &[&str]) -> Output {
-        self.command()
+        let mut command = self.command();
+        command
             .args(["issue", action, "--input"])
             .arg(&self.input)
             .args(["--version-mode", mode])
-            .args(extra)
+            .args(extra);
+        if action == "create" {
+            let note = self.note();
+            command.args(["--note", &note.id]);
+        }
+        command.output().unwrap()
+    }
+
+    pub(super) fn note(&self) -> Note {
+        self.note_with(&json!({"title":"private-title", "note":"private-observation", "private":{"discoverer":"private-finder", "recovery":"private-session C:\\private\\trace"}}))
+    }
+
+    pub(super) fn note_with(&self, value: &Value) -> Note {
+        let input = self.tools.join("local input 中文.json");
+        fs::write(&input, serde_json::to_vec_pretty(value).unwrap()).unwrap();
+        let output = self
+            .command()
+            .args(["issue", "note", "--input"])
+            .arg(input)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        let noted = output_json(&output);
+        Note {
+            id: noted["note"].as_str().unwrap().into(),
+            path: PathBuf::from(noted["path"].as_str().unwrap()),
+        }
+    }
+
+    pub(super) fn create_command(&self, note: &Note, mode: &str, extra: &[&str]) -> Command {
+        let mut command = self.command();
+        command
+            .args(["issue", "create", "--input"])
+            .arg(&self.input)
+            .args(["--note", &note.id, "--version-mode", mode])
+            .args(extra);
+        command
+    }
+
+    pub(super) fn link(&self, note: &Note, url: &str) -> Output {
+        self.command()
+            .args(["issue", "link", "--note", &note.id, "--url", url])
             .output()
             .unwrap()
     }
@@ -133,6 +186,16 @@ impl Fixture {
             .unwrap();
         assert!(output.status.success(), "git {args:?}: {}", stderr(&output));
         String::from_utf8(output.stdout).unwrap().trim().into()
+    }
+
+    pub(super) fn install_git_proxy(&self) {
+        let name = format!("git{}", std::env::consts::EXE_SUFFIX);
+        let real = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|directory| directory.join(&name))
+            .find(|path| path.is_file())
+            .unwrap();
+        fs::write(self.tools.join("real-git"), real.to_str().unwrap()).unwrap();
+        fs::copy(fixture_executable(), self.tools.join(name)).unwrap();
     }
 
     pub(super) fn calls(&self) -> Vec<Vec<String>> {
