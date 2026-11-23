@@ -9,6 +9,80 @@ valid:
     #[test]
     #[expect(clippy::float_cmp, reason = "精确值比较")]
     fn exact_values_remain_equal() {}
+  - |
+    // 回收已结束的任务须在看门狗时限内完成。
+    #[cfg(windows)]
+    #[test]
+    fn completed_jobs_are_reaped_without_waiting() {}
+  - |
+    // 独立子进程反复回收任务时保持可终止。
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "由父测试启动"]
+    fn short_command_cleanup_fixture() {}
+  - |
+    // 多个前置属性保持说明与测试声明的关联。
+    #[cfg(unix)]
+    #[ignore = "requires a dedicated environment"]
+    #[test]
+    fn multiple_leading_attributes_keep_description() {}
+  - |
+    #[cfg(unix)]
+    // 说明可位于其他属性之后、测试属性之前。
+    #[ignore]
+    #[test]
+    fn description_between_attributes_is_associated() {}
+  - |
+    // 测试验证的规范身份保持稳定。
+    // Additional context may be written in English.
+    /* More context. */
+    #[cfg(test)]
+    // An attribute does not break the associated comment sequence.
+    #[test]
+    fn mixed_comments_and_attributes_keep_description() {}
+  - |
+    /* 同一声明前的块说明可跨过平台属性。 */
+    #[cfg(windows)]
+    #[test]
+    fn block_description_before_attribute_is_associated() {}
+  - |
+    /*
+     * 多行块说明中的不变量仍与本测试关联。
+     */
+    #[cfg(test)]
+    // Additional context.
+    #[test]
+    fn multiline_block_description_is_associated() {}
+  - |
+    /// 文档行说明保留相同的关联边界。
+    #[cfg(test)]
+    #[test]
+    fn line_doc_description_is_associated() {}
+  - |
+    /** 文档块说明保留相同的关联边界。 */
+    #[cfg(test)]
+    #[test]
+    fn block_doc_description_is_associated() {}
+  - |
+    fn previous_item() {}
+
+    // 当前测试具有自己的中文不变量说明。
+    #[cfg(test)]
+    #[test]
+    fn own_description_after_previous_item_is_associated() {}
+  - |
+    mod tests {
+        // 模块内的注释与属性按同级关系关联。
+        #[cfg(windows)]
+        #[test]
+        fn nested_test_keeps_description() {}
+    }
+  - |
+    // 合法空白不改变测试属性的 AST 身份。
+    #[ test ]
+    fn spaced_test_attribute_keeps_description() {}
+  - |
+    fn ordinary_function_without_test_attribute() {}
 invalid:
   - |
     #[test]
@@ -17,3 +91,62 @@ invalid:
     // This comment does not satisfy the Chinese test description requirement.
     #[test]
     fn english_description_only() {}
+  - |
+    #[cfg(windows)]
+    #[ignore]
+    #[test]
+    fn multiple_attributes_without_description() {}
+  - |
+    // English descriptions remain insufficient across attributes.
+    #[cfg(windows)]
+    /* More English context. */
+    #[ignore]
+    #[test]
+    fn english_comments_across_attributes() {}
+  - |
+    /* English block description only. */
+    #[cfg(test)]
+    #[test]
+    fn english_block_description_only() {}
+  - |
+    #[ignore = "属性值中的中文不构成注释说明"]
+    #[test]
+    fn chinese_attribute_value_is_not_description() {}
+  - |
+    #[cfg(/* 属性内部的中文注释属于属性参数 */ test)]
+    #[test]
+    fn nested_attribute_comment_is_not_description() {}
+  - |
+    // 说明属于前一个普通函数。
+    fn previous_item() {}
+    #[test]
+    fn previous_item_description_is_not_reused() {}
+  - |
+    /* 块说明属于前一个常量。 */
+    const PREVIOUS: usize = 1;
+    // English context for the current test.
+    #[cfg(test)]
+    #[test]
+    fn previous_const_description_is_not_reused() {}
+  - |
+    // 说明只属于前一个已有说明的测试。
+    #[cfg(test)]
+    #[test]
+    fn previous_test_has_own_description() {}
+    #[cfg(test)]
+    #[test]
+    fn next_test_requires_own_description() {}
+  - |
+    fn previous_item() {
+        // 函数体中的中文说明属于前一函数内部。
+    }
+    #[test]
+    fn previous_body_comment_is_not_reused() {}
+  - |
+    #[ test ]
+    fn spaced_test_attribute_requires_description() {}
+  - |
+    #[cfg(test)]
+    #[test]
+    // 中文说明须位于测试属性之前。
+    fn description_after_test_attribute_is_too_late() {}

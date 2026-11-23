@@ -5,16 +5,21 @@ message: Test attributes must have a preceding Chinese invariant comment.
 files:
   - "**/*.rs"
 rule:
-  any:
-    - all:
-        - kind: attribute_item
-        - regex: "^#\\[test\\]$"
-        - not:
-            follows:
+  all:
+    - kind: attribute_item
+    - pattern: "#[test]"
+    - not:
+        follows:
+          all:
+            - any:
+                - kind: line_comment
+                - kind: block_comment
+            - regex: "\\p{Han}"
+          # Rust 将外部属性与注释解析为声明的同级节点；仅沿此前缀查找说明。
+          # 其他代码项终止关联，防止借用前一项的中文注释。
+          stopBy:
+            not:
               any:
-                - all:
-                    - kind: line_comment
-                    - regex: "\\p{Han}"
-                - all:
-                    - kind: block_comment
-                    - regex: "\\p{Han}"
+                - kind: attribute_item
+                - kind: line_comment
+                - kind: block_comment

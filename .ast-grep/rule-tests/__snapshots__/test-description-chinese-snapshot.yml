@@ -1,14 +1,80 @@
 id: test-description-chinese
 snapshots:
+  "#[ test ]\nfn spaced_test_attribute_requires_description() {}\n":
+    labels:
+    - source: "#[ test ]"
+      style: primary
+      start: 0
+      end: 9
+  "#[cfg(/* 属性内部的中文注释属于属性参数 */ test)]\n#[test]\nfn nested_attribute_comment_is_not_description() {}\n":
+    labels:
+    - source: "#[test]"
+      style: primary
+      start: 65
+      end: 72
+  "#[cfg(test)]\n#[test]\n// 中文说明须位于测试属性之前。\nfn description_after_test_attribute_is_too_late() {}\n":
+    labels:
+    - source: "#[test]"
+      style: primary
+      start: 13
+      end: 20
+  "#[cfg(windows)]\n#[ignore]\n#[test]\nfn multiple_attributes_without_description() {}\n":
+    labels:
+    - source: "#[test]"
+      style: primary
+      start: 26
+      end: 33
+  "#[ignore = \"属性值中的中文不构成注释说明\"]\n#[test]\nfn chinese_attribute_value_is_not_description() {}\n":
+    labels:
+    - source: "#[test]"
+      style: primary
+      start: 57
+      end: 64
   "#[test]\nfn missing_description() {}\n":
     labels:
     - source: "#[test]"
       style: primary
       start: 0
       end: 7
+  "/* English block description only. */\n#[cfg(test)]\n#[test]\nfn english_block_description_only() {}\n":
+    labels:
+    - source: "#[test]"
+      style: primary
+      start: 51
+      end: 58
+  "/* 块说明属于前一个常量。 */\nconst PREVIOUS: usize = 1;\n// English context for the current test.\n#[cfg(test)]\n#[test]\nfn previous_const_description_is_not_reused() {}\n":
+    labels:
+    - source: "#[test]"
+      style: primary
+      start: 121
+      end: 128
+  "// English descriptions remain insufficient across attributes.\n#[cfg(windows)]\n/* More English context. */\n#[ignore]\n#[test]\nfn english_comments_across_attributes() {}\n":
+    labels:
+    - source: "#[test]"
+      style: primary
+      start: 117
+      end: 124
   "// This comment does not satisfy the Chinese test description requirement.\n#[test]\nfn english_description_only() {}\n":
     labels:
     - source: "#[test]"
       style: primary
       start: 75
       end: 82
+  "// 说明只属于前一个已有说明的测试。\n#[cfg(test)]\n#[test]\nfn previous_test_has_own_description() {}\n#[cfg(test)]\n#[test]\nfn next_test_requires_own_description() {}\n":
+    labels:
+    - source: "#[test]"
+      style: primary
+      start: 128
+      end: 135
+  "// 说明属于前一个普通函数。\nfn previous_item() {}\n#[test]\nfn previous_item_description_is_not_reused() {}\n":
+    labels:
+    - source: "#[test]"
+      style: primary
+      start: 62
+      end: 69
+  "fn previous_item() {\n    // 函数体中的中文说明属于前一函数内部。\n}\n#[test]\nfn previous_body_comment_is_not_reused() {}\n":
+    labels:
+    - source: "#[test]"
+      style: primary
+      start: 85
+      end: 92
