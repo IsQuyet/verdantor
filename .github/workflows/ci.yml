@@ -2,9 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ["**"]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -12,62 +15,128 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # 仅控制 CI 产物体积，开发与剖析配置继续由 Cargo.toml 管理。
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
-  check:
-    name: ${{ matrix.os }}
+  static:
+    name: 静态约定
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装固定工具链
+        run: rustup toolchain install
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: 安装 cargo-sort
+        run: cargo install cargo-sort --version 2.1.5 --locked
+      - name: 检查 Cargo 清单排序
+        run: cargo sort --workspace --check --check-format
+      - name: 安装 ast-grep
+        run: cargo install ast-grep --version 0.51.3 --locked
+      - name: 检查 Rust AST 约定与规则回归
+        run: cargo xtask ast-grep
+      - name: 检查 Cargo 清单规则
+        run: cargo run --locked -p manifest-check
+      - name: 检查 Rust 格式与差异
+        run: |
+          cargo fmt --all --check
+          git diff --check
+      - name: 验证资源采样脚本
+        run: python -m unittest discover -s .github/scripts -p 'test_*.py' -v
+      - name: 校验工作流
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+        run: |
+          tool_dir=$(mktemp -d "${RUNNER_TEMP}/actionlint.XXXXXX")
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          release="https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}"
+          curl --fail --location --proto '=https' --proto-redir '=https' "${release}/${archive}" --output "${tool_dir}/${archive}"
+          curl --fail --location --proto '=https' --proto-redir '=https' "${release}/actionlint_${ACTIONLINT_VERSION}_checksums.txt" --output "${tool_dir}/checksums.txt"
+          (cd "${tool_dir}" && sha256sum --check --ignore-missing checksums.txt)
+          tar -xzf "${tool_dir}/${archive}" -C "${tool_dir}" actionlint
+          "${tool_dir}/actionlint" -color
+
+  build-test:
+    name: 构建与测试 / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
-      # 版本与组件取自 rust-toolchain.toml。
       - name: 安装固定工具链
         run: rustup toolchain install
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - uses: Swatinem/rust-cache@v2
-      - name: 安装 cargo-sort
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo install cargo-sort --version 2.1.5 --locked
-      - name: 检查 Cargo 清单排序
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo sort --workspace --check --check-format
-      - name: 安装 ast-grep
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo install ast-grep --version 0.51.3 --locked
-      - name: 检查模块入口结构
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo xtask ast-grep
-      - name: 检查 Cargo 清单规则
-        run: cargo run --locked -p manifest-check
-      - name: 检查无默认 feature 构建
-        run: cargo check --locked --workspace --no-default-features --all-targets
-      - name: 格式
-        run: cargo fmt --all --check
-      - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-      - name: 测试
-        run: cargo test --locked --workspace
-      - name: 基准冒烟
-        run: cargo bench --locked --workspace -- --test
-      - name: Tracy 基准冒烟
-        run: cargo bench --locked -p space --features tracy -- --test
-      # 共享 runner 的耗时有抖动，结果只留存供对照，不设回归阈值。
-      - name: 基准测量
-        if: github.event_name != 'pull_request'
+        id: rust-cache
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: 记录缓存命中
         shell: bash
-        run: |
-          {
-            echo "commit: ${GITHUB_SHA}"
-            echo "runner: ${RUNNER_OS} ${RUNNER_ARCH}"
-            rustc --version --verbose
-            cargo bench --locked --workspace
-          } 2>&1 | tee bench-report.txt
-      - name: 留存基准结果
-        if: github.event_name != 'pull_request'
+        env:
+          CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
+        run: printf 'CARGO_CACHE_HIT=%s\n' "$CACHE_HIT" >> "$GITHUB_ENV"
+      - name: 检查无默认 feature 构建
+        run: python .github/scripts/runner_resources.py --output target/ci-metrics/check.json -- cargo check --locked --workspace --no-default-features --all-targets
+      - name: 严格 Clippy
+        run: python .github/scripts/runner_resources.py --output target/ci-metrics/clippy.json -- cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: 标准测试与文档测试
+        run: python .github/scripts/runner_resources.py --output target/ci-metrics/test.json -- cargo test --locked --workspace
+      - name: 留存容量与耗时采样
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bench-${{ matrix.os }}-${{ github.sha }}
-          path: bench-report.txt
-          retention-days: 90
+          name: build-resources-${{ matrix.os }}-${{ github.sha }}
+          path: target/ci-metrics/*.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  bench-smoke:
+    name: 基准冒烟 / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装固定工具链
+        run: rustup toolchain install
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        id: rust-cache
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: 记录缓存命中
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
+        run: printf 'CARGO_CACHE_HIT=%s\n' "$CACHE_HIT" >> "$GITHUB_ENV"
+      - name: 标准基准冒烟
+        run: python .github/scripts/runner_resources.py --output target/ci-metrics/bench-smoke.json -- cargo bench --locked --workspace -- --test
+      - name: Tracy 基准冒烟
+        run: python .github/scripts/runner_resources.py --output target/ci-metrics/tracy-smoke.json -- cargo bench --locked -p space --features tracy -- --test
+      - name: 留存容量与耗时采样
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-resources-${{ matrix.os }}-${{ github.sha }}
+          path: target/ci-metrics/*.json
+          if-no-files-found: warn
+          retention-days: 14

@@ -1,0 +1,63 @@
+name: Performance
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: 测量平台
+        type: choice
+        required: true
+        default: ubuntu-latest
+        options: [ubuntu-latest, windows-latest]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: performance-${{ github.ref }}-${{ inputs.os }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  benchmark:
+    name: 基准测量 / ${{ inputs.os }}
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装固定工具链
+        run: rustup toolchain install
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        id: rust-cache
+      - name: 记录缓存命中
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
+        run: printf 'CARGO_CACHE_HIT=%s\n' "$CACHE_HIT" >> "$GITHUB_ENV"
+      # 共享 runner 的结果用于调查与对照，保留运行条件，不设置耗时阈值。
+      - name: 测量标准基准
+        shell: bash
+        run: |
+          set -o pipefail
+          {
+            printf 'commit: %s\nrunner: %s %s\n' "$GITHUB_SHA" "$RUNNER_OS" "$RUNNER_ARCH"
+            rustc --version --verbose
+            python .github/scripts/runner_resources.py --output target/ci-metrics/benchmark.json -- cargo bench --locked --workspace
+          } 2>&1 | tee bench-report.txt
+      - name: 留存测量与资源结果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-${{ inputs.os }}-${{ github.sha }}
+          path: |
+            bench-report.txt
+            target/ci-metrics/*.json
+          if-no-files-found: warn
+          retention-days: 90
