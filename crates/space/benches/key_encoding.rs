@@ -3,7 +3,8 @@
 //! 每次测量处理 4096 个坐标或 Chunk 键，输入构造不计入被测循环。
 //!
 //! Tracy 按需启用，默认构建不含它。
-//! 启用 `tracy` 后，入口装配固定名称的 Tracy 订阅器，并有界等待本机采集器连接。
+//! 启用 `tracy` 后，入口装配固定名称的 Tracy 订阅器；测量时有界等待本机采集器连接。
+//! `--test` 冒烟模式直接执行基准，保持无采集器环境下的启动验证。
 //! 每项基准的整个测量过程是一个 span；输入构造仍按 Divan 原测量边界处理。
 //!
 //! 在另一终端先启动匹配版本的 `tracy-capture -a 127.0.0.1 -o target/key_encoding.tracy`，
@@ -25,12 +26,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let subscriber = tracing_subscriber::registry()
             .with(tracing_tracy::TracyLayer::new(BenchConfig::default()));
         tracing::subscriber::set_global_default(subscriber)?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !tracing_tracy::client::Client::is_connected() {
-            if std::time::Instant::now() >= deadline {
-                return Err("等待本机 Tracy 采集器连接超时".into());
+        if !std::env::args_os().any(|argument| argument == "--test") {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !tracing_tracy::client::Client::is_connected() {
+                if std::time::Instant::now() >= deadline {
+                    return Err("等待本机 Tracy 采集器连接超时".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
     divan::main();
