@@ -49,8 +49,9 @@ const MODES: [NaturalView; 3] = [
     NaturalView::RawCubes,
 ];
 
+// 三种模式切换立即撤下旧实体并丢弃旧载荷的准备结果。
 #[test]
-fn 三种模式切换立即撤下旧实体并丢弃旧载荷的准备结果() {
+fn mode_changes_retire_old_entities_and_discard_prepared_payloads() {
     for [old_mode, new_mode] in [
         [MODES[0], MODES[1]],
         [MODES[1], MODES[2]],
@@ -138,8 +139,9 @@ fn 三种模式切换立即撤下旧实体并丢弃旧载荷的准备结果() {
     }
 }
 
+// 三种模式都先安装仍适用的准备结果，再追上更新的 CPU 结果。
 #[test]
-fn 三种模式都先安装仍适用的准备结果再追上更新的_cpu结果() {
+fn compatible_prepared_results_install_before_newer_cpu_results_in_all_modes() {
     for mode in MODES {
         let fixture = Fixture::new();
         let view = fixture.view(8, 1, 1);
@@ -727,8 +729,9 @@ fn subset_view(fixture: &Fixture, source: &ConfirmedView, omitted: ChunkKey) -> 
     Arc::clone(replica.confirmed())
 }
 
+// 换参考系只更新标准实体变换而不改变票号和网格资源。
 #[test]
-fn 换参考系只更新标准实体变换而不改变票号和网格资源() {
+fn reanchoring_updates_transforms_and_preserves_tickets_and_mesh_assets() {
     let fixture = Fixture::new();
     let view = fixture.view(8, 1, 1);
     let display = fixture.display(&view, &[key(0)]);
@@ -771,8 +774,9 @@ fn 换参考系只更新标准实体变换而不改变票号和网格资源() {
     assert_eq!(scene.resources.content_count(), 1);
 }
 
+// 同区域新几何在三种模式都原子更换资产组并移除旧包围盒。
 #[test]
-fn 同区域新几何在三种模式都原子更换资产组并移除旧包围盒() {
+fn new_geometry_atomically_replaces_asset_groups_and_removes_old_bounds() {
     for mode in MODES {
         let fixture = Fixture::new();
         let view = fixture.view(8, 1, 1);
@@ -866,8 +870,9 @@ fn 同区域新几何在三种模式都原子更换资产组并移除旧包围�
     }
 }
 
+// 三种模式撤销目标都立即撤实体但资源计费直到显式释放。
 #[test]
-fn 三种模式撤销目标都立即撤实体但资源计费直到显式释放() {
+fn target_removal_retires_entities_and_charges_assets_until_reclaimed() {
     for mode in MODES {
         let fixture = Fixture::new();
         let view = fixture.view(8, 1, 1);
@@ -922,8 +927,9 @@ fn 三种模式撤销目标都立即撤实体但资源计费直到显式释放()
     }
 }
 
+// 三种模式的单资源槽都只准备一次且须回收旧资源才能继续。
 #[test]
-fn 三种模式的单资源槽都只准备一次且须回收旧资源才能继续() {
+fn single_asset_slot_blocks_repeated_preparation_until_old_assets_are_reclaimed() {
     for mode in MODES {
         let fixture = Fixture::new();
         let view = fixture.view(8, 1, 1);
@@ -989,8 +995,9 @@ fn 三种模式的单资源槽都只准备一次且须回收旧资源才能继�
     }
 }
 
+// 三种模式上传额度不足都不逐帧重算而在额度增大后继续。
 #[test]
-fn 三种模式上传额度不足都不逐帧重算而在额度增大后继续() {
+fn insufficient_upload_budget_blocks_until_the_budget_increases() {
     for mode in MODES {
         let fixture = Fixture::new();
         let view = fixture.view(8, 1, 1);
@@ -1035,8 +1042,9 @@ fn 三种模式上传额度不足都不逐帧重算而在额度增大后继续()
     }
 }
 
+// 三种模式的当帧剩余额度不足都保留一个准备结果跨帧采用。
 #[test]
-fn 三种模式的当帧剩余额度不足都保留一个准备结果跨帧采用() {
+fn remaining_frame_budget_keeps_one_prepared_result_for_the_next_frame() {
     for mode in MODES {
         let fixture = Fixture::new();
         let view = fixture.view(8, 1, 1);
@@ -1074,8 +1082,9 @@ fn 三种模式的当帧剩余额度不足都保留一个准备结果跨帧采�
     }
 }
 
+// 原始格盒撤销目标会丢弃其准备结果且重订阅必须重新准备。
 #[test]
-fn 原始格盒撤销目标会丢弃其准备结果且重订阅必须重新准备() {
+fn raw_cube_target_removal_discards_preparation_and_resubscription_prepares_again() {
     let fixture = Fixture::new();
     let view = fixture.view(8, 1, 1);
     let roots = [key(0), key(1)];
@@ -1129,8 +1138,9 @@ fn 原始格盒撤销目标会丢弃其准备结果且重订阅必须重新准�
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
+// 原始格盒生成上下文变化会撤实体并丢弃尚未上传的准备结果。
 #[test]
-fn 原始格盒生成上下文变化会撤实体并丢弃尚未上传的准备结果() {
+fn raw_cube_context_changes_retire_entities_and_discard_pending_uploads() {
     let fixture = Fixture::new();
     let view = fixture.view(8, 1, 1);
     let roots = [key(0), key(1)];
@@ -1189,8 +1199,9 @@ fn 原始格盒生成上下文变化会撤实体并丢弃尚未上传的准备�
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
+// 原始格盒场景字节容量包含待回收资源且不足时不逐帧重算。
 #[test]
-fn 原始格盒场景字节容量包含待回收资源且不足时不逐帧重算() {
+fn raw_cube_scene_byte_limits_include_retired_assets_and_block_repeated_work() {
     let fixture = Fixture::new();
     let view = fixture.view(8, 1, 1);
     let mut display = fixture.display_mode(&view, &[key(0), key(1)], NaturalView::RawCubes);
@@ -1245,8 +1256,9 @@ fn 原始格盒场景字节容量包含待回收资源且不足时不逐帧重�
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
+// 原始格盒已知空结果不分配占位资源并按预算回收此前非空资源。
 #[test]
-fn 原始格盒已知空结果不分配占位资源并按预算回收此前非空资源() {
+fn known_empty_raw_cubes_retire_nonempty_assets_and_reclaim_within_budget() {
     let fixture = Fixture::new();
     let view = fixture.view(8, 1, 1);
     let mut display = fixture.display_mode(&view, &[key(0)], NaturalView::RawCubes);
@@ -1308,8 +1320,9 @@ fn 原始格盒已知空结果不分配占位资源并按预算回收此前非�
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
+// 列版本前进保留旧实体而生成上下文变化立即撤下旧实体。
 #[test]
-fn 列版本前进保留旧实体而生成上下文变化立即撤下旧实体() {
+fn column_advances_keep_entities_and_context_changes_retire_them_immediately() {
     let fixture = Fixture::new();
     let view = fixture.view(8, 1, 1);
     let mut display = fixture.display(&view, &[key(0)]);
@@ -1420,8 +1433,9 @@ fn scene_rechecks_retained_sources_after_cpu_record_has_advanced() {
     assert_eq!(scene.scene.stats().retired, 1);
 }
 
+// 场景票号生命周期归属原显示实例，同一世界运行的其他实例访问会报告 WrongDisplay 并保持已有场景。
 #[test]
-fn 同一世界运行的另一个显示实例不能复用场景票号生命周期() {
+fn scene_rejects_another_display_instance_in_the_same_world_run() {
     let fixture = Fixture::new();
     let view = fixture.view(8, 1, 1);
     let display = fixture.display(&view, &[key(0)]);
@@ -1440,8 +1454,9 @@ fn 同一世界运行的另一个显示实例不能复用场景票号生命周�
     assert_eq!(scene.assets.len(), 1);
 }
 
+// 单资产槽替换先撤旧再按预算回收且不会永久等待双份容量。
 #[test]
-fn 单资产槽替换先撤旧再按预算回收且不会永久等待双份容量() {
+fn single_asset_slot_replacement_retires_then_reclaims_before_installing() {
     for mode in MODES {
         let fixture = Fixture::new();
         let view = fixture.view(8, 1, 1);
@@ -1512,8 +1527,9 @@ fn 单资产槽替换先撤旧再按预算回收且不会永久等待双份容�
     }
 }
 
+// 字节容量只够一组时也能回收同key旧组后安装而不要求双份字节。
 #[test]
-fn 字节容量只够一组时也能回收同key旧组后安装而不要求双份字节() {
+fn single_group_byte_capacity_reclaims_the_old_group_before_installing() {
     for mode in [MODES[0], MODES[1]] {
         let fixture = Fixture::new();
         let view = fixture.view(8, 1, 1);
@@ -1563,8 +1579,9 @@ fn 字节容量只够一组时也能回收同key旧组后安装而不要求双�
     }
 }
 
+// 已撤旧的替换pending取消后整组资源及共享来源都能回收。
 #[test]
-fn 已撤旧的替换pending取消后整组资源及共享来源都能回收() {
+fn cancelled_pending_replacement_reclaims_asset_groups_and_shared_sources() {
     let fixture = Fixture::new();
     let view = fixture.view(8, 1, 1);
     let mut display = fixture.display(&view, &[key(0)]);
@@ -1609,8 +1626,9 @@ fn 已撤旧的替换pending取消后整组资源及共享来源都能回收() {
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
+// 换参考系存在不可表达区域时不提交任何部分重定位。
 #[test]
-fn 换参考系存在不可表达区域时不提交任何部分重定位() {
+fn failed_reanchoring_preserves_all_entity_transforms() {
     let fixture = Fixture::new();
     let view = fixture.view(8, 1, 1);
     let display = fixture.display(&view, &[key(0), key(1)]);

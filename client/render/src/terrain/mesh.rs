@@ -1537,8 +1537,9 @@ mod tests {
         ));
     }
 
+    // 三角形材料并集保留不同顶点集合与完整身份而不截取四项。
     #[test]
-    fn 三角形材料并集保留不同顶点集合与完整身份而不截取四项() {
+    fn triangle_union_preserves_all_material_ids_and_vertex_weights() {
         let union = triangle_union([0, 1, 2], |vertex| {
             Some(
                 (0..7)
@@ -1562,8 +1563,9 @@ mod tests {
         }
     }
 
+    // 同一材料的槽位顺序不影响跨顶点权重归属。
     #[test]
-    fn 同一材料的槽位顺序不影响跨顶点权重归属() {
+    fn material_slot_order_preserves_cross_vertex_weight_ownership() {
         let union = triangle_union([0, 1, 2], |vertex| {
             Some(if vertex == 1 {
                 vec![(NaturalId(2), 0.75), (NaturalId(1), 0.25)]
@@ -1582,8 +1584,9 @@ mod tests {
         );
     }
 
+    // 原始格盒单材料保留真实编号及三个角上的单位权重。
     #[test]
-    fn 原始格盒单材料保留真实编号及三个角上的单位权重() {
+    fn single_raw_material_preserves_its_id_and_unit_corner_weights() {
         let union = triangle_union([2, 3, 4], |_| Some(vec![(NaturalId(65535), 1.0)])).unwrap();
         assert_eq!(
             union.into_iter().collect::<Vec<_>>(),
@@ -1591,16 +1594,18 @@ mod tests {
         );
     }
 
+    // 非法或未归一化材料分布明确拒绝。
     #[test]
-    fn 非法或未归一化材料分布明确拒绝() {
+    fn rejects_invalid_or_unnormalized_material_distributions() {
         for weight in [f32::NAN, f32::INFINITY, -1.0, 0.0, 0.5] {
             assert!(triangle_union([0, 1, 2], |_| Some(vec![(NaturalId(1), weight)])).is_err());
         }
         assert!(triangle_union([0, 1, 2], |_| Some(vec![(NaturalId(0), 1.0)])).is_err());
     }
 
+    // 周期七在负坐标与i64两端使用整数余数而不依赖相机锚点。
     #[test]
-    fn 周期七在负坐标与i64两端使用整数余数而不依赖相机锚点() {
+    fn period_seven_phase_uses_integer_residues_at_negative_and_extreme_origins() {
         let period = TexturePeriod {
             cells: NonZeroU32::new(7).unwrap(),
             repeats: NonZeroU16::new(3).unwrap(),

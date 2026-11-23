@@ -138,8 +138,9 @@ mod tests {
         Arc::new(compile(&[source]).unwrap())
     }
 
+    // 同一冻结来源复用共享资源而旧版本被组引用时不覆盖它。
     #[test]
-    fn 同一冻结来源复用共享资源而旧版本被组引用时不覆盖它() {
+    fn shared_resources_reuse_frozen_sources_and_wait_for_referenced_versions() {
         let source = content();
         let other = content();
         assert_eq!(source.id(), other.id());

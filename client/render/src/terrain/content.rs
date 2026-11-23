@@ -614,8 +614,9 @@ mod tests {
         .unwrap()
     }
 
+    // 不同尺寸纹理的每级原生像素保持原样且物理padding不参与语义。
     #[test]
-    fn 不同尺寸纹理的每级原生像素保持原样且物理padding不参与语义() {
+    fn texture_mips_preserve_native_pixels_and_dimensions_with_physical_padding() {
         let content = content();
         let plan = ContentGpuAssets::plan(
             Arc::clone(&content),
@@ -673,8 +674,9 @@ mod tests {
         assert_eq!(plan.asset_bytes(), actual_bytes);
     }
 
+    // 显式硬边材料对形成对称稀疏邻接且默认平滑不占表。
     #[test]
-    fn 显式硬边材料对形成对称稀疏邻接且默认平滑不占表() {
+    fn hard_material_pairs_form_symmetric_sparse_adjacency() {
         let content = content();
         let plan = ContentGpuAssets::plan(
             Arc::clone(&content),
@@ -702,8 +704,9 @@ mod tests {
         assert_eq!(plan.hard_neighbors.len(), 2);
     }
 
+    // 缺外观只在显式几何模式可绘制且不会得到默认内容行。
     #[test]
-    fn 缺外观只在显式几何模式可绘制且不会得到默认内容行() {
+    fn missing_appearance_is_reported_in_content_mode_and_allowed_in_geometry_mode() {
         let content = content();
         let semantic = content.natural_id("test:semantic").unwrap();
         let plan = ContentGpuAssets::plan(
@@ -729,8 +732,9 @@ mod tests {
         assert!(debug.material_rows.is_empty());
     }
 
+    // 实际设备尺寸层数及完整共享字节超限均拒绝而不裁切。
     #[test]
-    fn 实际设备尺寸层数及完整共享字节超限均拒绝而不裁切() {
+    fn rejects_device_dimension_layer_and_shared_byte_limits() {
         let content = content();
         let device = WgpuLimits {
             max_texture_dimension_2d: 6,

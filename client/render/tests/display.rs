@@ -37,8 +37,9 @@ const MODES: [NaturalView; 3] = [
     NaturalView::RawCubes,
 ];
 
+// 同一确认输入可切换三种显示且相同模式不触发重建。
 #[test]
-fn 同一确认输入可切换三种显示且相同模式不触发重建() {
+fn confirmed_input_supports_all_modes_and_repeated_mode_keeps_the_mesh() {
     let input = view(run(), Some(8), 1, 1, true, 0);
     let mut display = NaturalDisplay::new(run(), pool(), limits());
     display
@@ -98,8 +99,9 @@ fn 同一确认输入可切换三种显示且相同模式不触发重建() {
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
+// 任意两种模式切换都保留在途预算并拒收迟到结果。
 #[test]
-fn 任意两种模式切换都保留在途预算并拒收迟到结果() {
+fn mode_changes_keep_in_flight_charges_and_reject_late_results() {
     let input = view(run(), Some(8), 1, 1, true, 0);
     for [old_mode, new_mode] in [
         [MODES[0], MODES[1]],
@@ -170,8 +172,9 @@ fn 任意两种模式切换都保留在途预算并拒收迟到结果() {
     }
 }
 
+// 切回原模式仍拒绝已经失效的旧票号，并以新票号安装当前结果。
 #[test]
-fn 切回原模式也不能接纳已经失效的旧票号() {
+fn returning_to_the_original_mode_rejects_invalidated_tickets() {
     let input = view(run(), Some(8), 1, 1, true, 0);
     for [original, intermediate] in [
         [MODES[0], MODES[2]],
@@ -729,8 +732,9 @@ fn record(display: &NaturalDisplay, key: ChunkKey) -> &render::DisplayRecord {
     record
 }
 
+// 输入整理缩小但自然版本未变时也能解除字节阻塞。
 #[test]
-fn 输入整理缩小但自然版本未变时也能解除字节阻塞() {
+fn compacted_input_releases_byte_blocking_without_a_natural_version_change() {
     let pack = PackSource::parse(r#"{"format_version":4,"id":"test","dependencies":[]}"#, r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}},{"operation":"define","id":"test:sand","definition":{"kind":"natural"}}]"#).unwrap();
     let content = Arc::new(compile(&[pack]).unwrap());
     let original = ChunkData::from_fn(|index| VoxelSample {
@@ -799,8 +803,9 @@ fn 输入整理缩小但自然版本未变时也能解除字节阻塞() {
     await_mesh_with_timeout(&mut display, key(0), Duration::from_mins(1));
 }
 
+// 网格变小但槽位仍满时不唤醒网格数量阻塞项。
 #[test]
-fn 网格变小但槽位仍满时不唤醒网格数量阻塞项() {
+fn smaller_mesh_keeps_mesh_count_blocking_when_the_slot_is_full() {
     let large = view(run(), Some(24), 0, 1, true, 0);
     let smaller = view(run(), Some(8), 1, 1, true, 0);
     let mut display = NaturalDisplay::new(
@@ -852,8 +857,9 @@ fn 网格变小但槽位仍满时不唤醒网格数量阻塞项() {
     }
 }
 
+// 释放字节仍不足时不重算已经知道无法安装的网格。
 #[test]
-fn 释放字节仍不足时不重算已经知道无法安装的网格() {
+fn insufficient_released_bytes_keep_known_uninstallable_meshes_blocked() {
     let large = view(run(), Some(24), 0, 1, true, 0);
     let smaller = view(run(), Some(23), 1, 1, true, 0);
     let root_b = ChunkKey::new(SpaceId(2), [0; 3]).unwrap();
@@ -918,8 +924,9 @@ fn 释放字节仍不足时不重算已经知道无法安装的网格() {
     ));
 }
 
+// 缺全部对角仍可从同一确认输入构建原始格盒而曲面继续等待。
 #[test]
-fn 缺全部对角仍可从同一确认输入构建原始格盒而曲面继续等待() {
+fn raw_cubes_build_without_diagonal_neighbors_while_surfaces_wait() {
     let keys = face_keys();
     let input = view_with_keys(run(), Some(8), 1, 1, keys.clone(), 0);
     let mut display = NaturalDisplay::new(run(), pool(), limits());
@@ -966,8 +973,9 @@ fn 缺全部对角仍可从同一确认输入构建原始格盒而曲面继续�
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
+// 原始格盒缺任一合法面邻居都等待而不把缺块当空气。
 #[test]
-fn 原始格盒缺任一合法面邻居都等待而不把缺块当空气() {
+fn raw_cubes_wait_for_each_missing_legal_face_neighbor() {
     let complete = face_keys();
     for &missing in &complete[1..] {
         let keys = complete
@@ -1014,8 +1022,9 @@ fn 原始格盒缺任一合法面邻居都等待而不把缺块当空气() {
     }
 }
 
+// 原始格盒输入只计费实际七块且切换模式解除曲面预算阻塞。
 #[test]
-fn 原始格盒输入只计费实际七块且切换模式解除曲面预算阻塞() {
+fn raw_cube_input_charges_seven_chunks_and_mode_change_releases_surface_blocking() {
     let input = view(run(), Some(8), 1, 1, true, 0);
     let raw_bytes = input_requirement(&input, NaturalView::RawCubes);
     let surface_bytes = input_requirement(&input, NaturalView::default());
@@ -1060,8 +1069,9 @@ fn 原始格盒输入只计费实际七块且切换模式解除曲面预算阻�
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
+// 原始格盒结果按真实载荷计费且超限不重算撤销后释放所有者预算。
 #[test]
-fn 原始格盒结果按真实载荷计费且超限不重算撤销后释放所有者预算() {
+fn raw_cube_results_charge_actual_payload_and_release_owner_budget_on_removal() {
     let input = view(run(), Some(8), 1, 1, true, 0);
     let required = mesh_requirement(key(0), &input, NaturalView::RawCubes);
     let mut limited = NaturalDisplay::new(
@@ -1154,8 +1164,9 @@ fn 原始格盒结果按真实载荷计费且超限不重算撤销后释放所�
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
+// 单任务超限保留旧显示且聚合容量空闲也不重算直到来源变化。
 #[test]
-fn 单任务超限保留旧显示且聚合容量空闲也不重算直到来源变化() {
+fn build_byte_limit_keeps_old_display_and_blocks_until_sources_change() {
     let empty = view(run(), None, 0, 1, true, 0);
     let large = view(run(), Some(8), 1, 1, true, 0);
     let smaller = view(run(), None, 2, 1, true, 0);
@@ -1227,8 +1238,9 @@ fn 单任务超限保留旧显示且聚合容量空闲也不重算直到来源�
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
+// 旧任务超限回报作为过期结果丢弃，已更新且可构建的输入继续构建和安装。
 #[test]
-fn 旧任务超限回报不能把已更新且可构建的输入永久阻塞() {
+fn stale_oversize_results_leave_new_buildable_input_unblocked() {
     let large = view(run(), Some(8), 1, 1, true, 0);
     let smaller = view(run(), None, 2, 1, true, 0);
     let required = mesh_requirement(key(0), &large, NaturalView::RawCubes);
@@ -1304,8 +1316,9 @@ fn 旧任务超限回报不能把已更新且可构建的输入永久阻塞() {
     }
 }
 
+// 旧成功结果安装容量不足时仍须派发可安装的新输入。
 #[test]
-fn 旧成功结果安装容量不足时仍须派发可安装的新输入() {
+fn uninstallable_stale_success_still_allows_new_installable_input() {
     let large = view(run(), Some(8), 1, 1, true, 0);
     let smaller = view(run(), None, 2, 1, true, 0);
     let Lookup::Known(root) = large.snapshot(key(0)) else {
@@ -1383,8 +1396,9 @@ fn 旧成功结果安装容量不足时仍须派发可安装的新输入() {
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
+// 未知输入明确等待视图变化，输入补齐后才构建并安装已知空网格。
 #[test]
-fn 未知输入明确等待视图变化而不是输出空网格或不断重试() {
+fn unknown_input_waits_for_view_changes_before_building() {
     let partial = view(run(), None, 0, 1, false, 0);
     let mut display = NaturalDisplay::new(run(), pool(), limits());
     display
@@ -1418,8 +1432,9 @@ fn 未知输入明确等待视图变化而不是输出空网格或不断重试()
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
+// 确认自然输入可异步产生带原解释上下文的曲面。
 #[test]
-fn 确认自然输入可异步产生带原解释上下文的曲面() {
+fn confirmed_input_builds_a_surface_with_its_original_context_asynchronously() {
     let full = view(run(), Some(16), 0, 1, true, 0);
     let mut display = NaturalDisplay::new(run(), pool(), limits());
     display
@@ -1447,8 +1462,9 @@ fn 确认自然输入可异步产生带原解释上下文的曲面() {
     assert_eq!(record(&display, key(0)).ticket(), ticket);
 }
 
+// 落后最新列版本但更新于当前显示的结果先采用再补建最新。
 #[test]
-fn 落后最新列版本但更新于当前显示的结果先采用再补建最新() {
+fn compatible_intermediate_result_installs_before_catching_up_to_latest_columns() {
     let old = view(run(), Some(16), 0, 1, true, 0);
     let latest = view(run(), Some(20), 1, 1, true, 0);
     let mut display = NaturalDisplay::new(run(), pool(), limits());
@@ -1529,8 +1545,9 @@ fn 落后最新列版本但更新于当前显示的结果先采用再补建最�
     assert_eq!(display.advance(budget()).unwrap().submitted, 0);
 }
 
+// 生成上下文变化会立即撤下旧显示并拒绝旧在途结果。
 #[test]
-fn 生成上下文变化会立即撤下旧显示并拒绝旧在途结果() {
+fn generation_context_changes_retire_old_display_and_reject_in_flight_results() {
     let first = view(run(), Some(16), 0, 1, true, 0);
     let next = view(run(), Some(18), 1, 1, true, 0);
     let redefined = view(run(), Some(20), 2, 2, true, 0);
@@ -1587,8 +1604,9 @@ fn 生成上下文变化会立即撤下旧显示并拒绝旧在途结果() {
     );
 }
 
+// 取消不提前释放物理容量且重订阅同区不接纳旧票号。
 #[test]
-fn 取消不提前释放物理容量且重订阅同区不接纳旧票号() {
+fn cancellation_keeps_physical_charges_and_resubscription_rejects_old_tickets() {
     let shared = pool();
     let (started, ready) = mpsc::channel();
     let (release, released) = mpsc::channel();
@@ -1643,8 +1661,9 @@ fn 取消不提前释放物理容量且重订阅同区不接纳旧票号() {
     assert!(record(&display, key(0)).ticket().value() > 1);
 }
 
+// 结果容量不足保留旧显示且目标卸载后恢复阻塞任务。
 #[test]
-fn 结果容量不足保留旧显示且目标卸载后恢复阻塞任务() {
+fn result_capacity_keeps_old_display_until_unloading_resumes_blocked_work() {
     let full = view(run(), Some(16), 0, 1, true, 0);
     let config = DisplayLimits {
         max_meshes: count(1),
@@ -1694,8 +1713,9 @@ fn 结果容量不足保留旧显示且目标卸载后恢复阻塞任务() {
     assert!(display.stats().mesh_bytes <= config.max_mesh_bytes.get());
 }
 
+// 输入与输出字节超限都有明确原因且不会无限重建。
 #[test]
-fn 输入与输出字节超限都有明确原因且不会无限重建() {
+fn input_and_output_byte_limits_report_reasons_and_keep_work_blocked() {
     let full = view(run(), Some(16), 0, 1, true, 0);
     let mut input_limited = NaturalDisplay::new(
         run(),
@@ -1743,8 +1763,9 @@ fn 输入与输出字节超限都有明确原因且不会无限重建() {
     ));
 }
 
+// 无效目标预检失败不改变已有需求或显示。
 #[test]
-fn 无效目标预检失败不改变已有需求或显示() {
+fn invalid_target_preflight_preserves_existing_demand_and_display() {
     let full = view(run(), None, 0, 1, true, 0);
     let foreign_run = WorldRun {
         epoch: run().epoch.next().unwrap(),

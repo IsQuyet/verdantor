@@ -1619,6 +1619,7 @@ fn run_template_opening_acceptance(harness: &mut GpuHarness, root: ChunkKey) {
     }
 }
 
+// 生产材质的离屏像素满足混合、面朝向、棋盘参照、Cube 面与周期以及旋转 Template 开口的验收条件。
 #[test]
 #[ignore = "需要实际 GPU，显式执行材质验收"]
 fn production_voxel_materials_render_expected_pixels_offscreen() {

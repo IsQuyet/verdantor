@@ -112,8 +112,9 @@ fn normals(mesh: &Mesh) -> &[[f32; 3]] {
         .unwrap()
 }
 
+// 平面以米输出并保留绕序梯度与源材料映射。
 #[test]
-fn 平面以米输出并保留绕序梯度与源材料映射() {
+fn plane_upload_uses_meters_and_preserves_winding_normals_and_source_mapping() {
     let natural = natural(root(), Field::Plane);
     let asset = prepare_natural_mesh(natural.geometry()).unwrap();
     assert_eq!(asset.key(), root());
@@ -148,8 +149,9 @@ fn 平面以米输出并保留绕序梯度与源材料映射() {
     }
 }
 
+// 奇点拆点使用各自实际面法线且保留原顶点对应。
 #[test]
-fn 奇点拆点使用各自实际面法线且保留原顶点对应() {
+fn singular_vertices_split_with_face_normals_and_preserve_source_mapping() {
     let natural = natural(root(), Field::Singular);
     let singular = natural
         .geometry()
@@ -184,8 +186,9 @@ fn 奇点拆点使用各自实际面法线且保留原顶点对应() {
     }
 }
 
+// 空自然结果生成空资源，顶点、法线、索引和源顶点映射均为空。
 #[test]
-fn 空自然结果保持为空资源而不是制造占位三角形() {
+fn empty_natural_geometry_produces_empty_mesh_assets() {
     let natural = natural(root(), Field::Air);
     let asset = prepare_natural_mesh(natural.geometry()).unwrap();
     assert_eq!(asset.key(), root());
@@ -198,8 +201,9 @@ fn 空自然结果保持为空资源而不是制造占位三角形() {
     assert!(mapping.is_empty());
 }
 
+// 极远世界身份不进入网格顶点且换锚点只改变放置。
 #[test]
-fn 极远世界身份不进入网格顶点且换锚点只改变放置() {
+fn extreme_world_positions_keep_local_vertices_and_reanchor_by_translation() {
     let reference = natural(root(), Field::Plane);
     let reference = prepare_natural_mesh(reference.geometry()).unwrap();
     for coordinate in [i64::MIN + 256, i64::MAX - 256] {
@@ -218,8 +222,9 @@ fn 极远世界身份不进入网格顶点且换锚点只改变放置() {
     }
 }
 
+// 原始格盒按半米整数角点上传并保留六向法线索引与实际材料映射。
 #[test]
-fn 原始格盒按半米整数角点上传并保留六向法线索引与实际材料映射() {
+fn raw_cube_upload_preserves_half_meter_corners_normals_indices_and_materials() {
     let raw = raw(root(), Field::RawCells);
     let display = DisplayMesh::RawCubes(raw.clone());
     assert!(display.surface().is_none());
@@ -308,8 +313,9 @@ fn 原始格盒按半米整数角点上传并保留六向法线索引与实际�
     }
 }
 
+// 显示载荷适配曲面时仍保留奇点拆点和原材料输入映射。
 #[test]
-fn 显示载荷适配曲面时仍保留奇点拆点和原材料输入映射() {
+fn surface_display_adapter_preserves_singular_splits_and_source_mapping() {
     let natural = natural(root(), Field::Singular);
     let direct = prepare_natural_mesh(natural.geometry()).unwrap();
     let asset = prepare_display_mesh(&DisplayMesh::Surface(natural)).unwrap();
@@ -322,8 +328,9 @@ fn 显示载荷适配曲面时仍保留奇点拆点和原材料输入映射() {
     );
 }
 
+// 空原始格盒保留世界归属但不制造顶点索引或材料映射。
 #[test]
-fn 空原始格盒保留世界归属但不制造顶点索引或材料映射() {
+fn empty_raw_cubes_preserve_chunk_identity_and_empty_payload() {
     let raw = raw(root(), Field::Air);
     let asset = prepare_display_mesh(&DisplayMesh::RawCubes(raw)).unwrap();
     assert_eq!(asset.key(), root());
@@ -333,8 +340,9 @@ fn 空原始格盒保留世界归属但不制造顶点索引或材料映射() {
     assert!(asset.source_vertices().is_empty());
 }
 
+// 极远原始格盒仍精确保留本地半米角点且换锚点不重建。
 #[test]
-fn 极远原始格盒仍精确保留本地半米角点且换锚点不重建() {
+fn extreme_raw_cubes_preserve_local_half_meter_corners_across_reanchoring() {
     let reference = raw(root(), Field::RawCells);
     let reference = prepare_display_mesh(&DisplayMesh::RawCubes(reference)).unwrap();
     for coordinate in [i64::MIN + 256, i64::MAX - 256] {
@@ -357,8 +365,9 @@ fn 极远原始格盒仍精确保留本地半米角点且换锚点不重建() {
     }
 }
 
+// 放置拒绝跨空间和超出参考系范围的世界身份。
 #[test]
-fn 放置拒绝跨空间和超出参考系范围的世界身份() {
+fn placement_rejects_foreign_spaces_and_out_of_range_positions() {
     let frame = Frame::from(root());
     let other_space = ChunkKey::new(SpaceId(2), [0; 3]).unwrap();
     assert_eq!(

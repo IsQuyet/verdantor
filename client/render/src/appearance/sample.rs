@@ -219,8 +219,9 @@ mod tests {
         result
     }
 
+    // 核的全区间权重非负归一且两个单元角权重始终提供正支持。
     #[test]
-    fn 核的全区间权重非负归一且两个单元角权重始终提供正支持() {
+    fn kernel_weights_are_normalized_nonnegative_and_support_both_cell_corners() {
         for step in 0..=4096 {
             let fraction = f64::from(step) / 4096.0;
             let weights = axis_weights(fraction);
@@ -242,8 +243,9 @@ mod tests {
         );
     }
 
+    // 外部等值角点仍有确定非空支持且不伪造空气材质。
     #[test]
-    fn 外部等值角点仍有确定非空支持且不伪造空气材质() {
+    fn outer_isovalue_corner_retains_real_material_support() {
         let mut input = field([0; 3], |position| u16::from(position == [0; 3]));
         let weights = point(&mut input, [0; 3], [1.0; 3]);
         let influence = weights.vertex(0).unwrap();
@@ -253,8 +255,9 @@ mod tests {
         assert!(weights.vertex(1).is_none());
     }
 
+    // 跨单元及跨块复算的同一位置具有逐位相同的完整材料分布。
     #[test]
-    fn 跨单元及跨块复算的同一位置具有逐位相同的完整材料分布() {
+    fn material_distributions_are_bit_identical_across_cells_and_chunks() {
         let classify = |position: [i32; 3]| {
             if position[1] > 10 {
                 0
@@ -279,8 +282,9 @@ mod tests {
         assert_eq!(encoded(&a), encoded(&c));
     }
 
+    // 四乘四乘四不同材料全部保留而不截取前几个。
     #[test]
-    fn 四乘四乘四不同材料全部保留而不截取前几个() {
+    fn retains_all_sixty_four_materials_in_the_stencil() {
         let mut input = field([0; 3], |[x, y, z]| {
             if [x, y, z].into_iter().all(|axis| (-1..=2).contains(&axis)) {
                 u16::try_from(1 + (x + 1) + 4 * (y + 1) + 16 * (z + 1)).unwrap()
@@ -300,8 +304,9 @@ mod tests {
         );
     }
 
+    // 缺失支持或越出构造合同明确失败而不使用默认岩石。
     #[test]
-    fn 缺失支持或越出构造合同明确失败而不使用默认岩石() {
+    fn rejects_missing_support_invalid_fractions_and_outside_stencil_queries() {
         let mut empty = field([0; 3], |_| 0);
         let mut output = MixtureBuilder::default();
         assert_eq!(

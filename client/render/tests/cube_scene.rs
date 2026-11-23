@@ -384,8 +384,9 @@ impl SceneFixture {
     }
 }
 
+// 完整27块确认副本的cube_only结果跨自然模式保持几何并安装真实场景网格。
 #[test]
-fn 完整27块确认副本的cube_only结果跨自然模式保持几何并安装真实场景网格() {
+fn cube_only_geometry_survives_natural_mode_changes_and_installs_scene_meshes() {
     let fixture = Fixture::new();
     let root = key([0; 3]);
     let view = confirmed_view(
@@ -490,8 +491,9 @@ fn assert_indexed_cube(gpu_mesh: &Mesh, quads: &[mesh::BlockQuad]) {
     }
 }
 
+// 方块列变化触发cube重建而液体列变化仍可复用同一结果。
 #[test]
-fn 方块列变化触发cube重建而液体列变化仍可复用同一结果() {
+fn block_column_changes_rebuild_cubes_while_liquid_changes_reuse_results() {
     let fixture = Fixture::new();
     let root = key([0; 3]);
     let baseline = [ColumnVersion::BASELINE; 3];
@@ -563,8 +565,9 @@ fn 方块列变化触发cube重建而液体列变化仍可复用同一结果() {
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
+// 移除方块后撤销实体并按移除预算回收cube网格资产。
 #[test]
-fn 移除方块后撤销实体并按移除预算回收cube网格资产() {
+fn removed_blocks_retire_entities_and_reclaim_cube_assets_within_budget() {
     let fixture = Fixture::new();
     let root = key([0; 3]);
     let original = confirmed_view(

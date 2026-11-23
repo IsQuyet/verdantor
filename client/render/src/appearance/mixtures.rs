@@ -172,8 +172,9 @@ impl MixtureBuilder {
 mod tests {
     use super::*;
 
+    // 完整稀疏结果精确计费并在边界预算内交付。
     #[test]
-    fn 完整稀疏结果精确计费并在边界预算内交付() {
+    fn complete_mixtures_fit_the_exact_heap_budget() {
         let required = size_of::<Span>() + size_of::<MaterialInfluence>();
         let mut builder = MixtureBuilder::new(required);
         builder
@@ -191,8 +192,9 @@ mod tests {
         assert!(result.vertex(u32::MAX).is_none());
     }
 
+    // 超限停止持有结果但继续给出所有材料的完整计费而不截断交付。
     #[test]
-    fn 超限停止持有结果但继续给出所有材料的完整计费而不截断交付() {
+    fn oversize_mixtures_release_payload_and_keep_complete_accounting() {
         let mut builder = MixtureBuilder::new(1);
         for _ in 0..3 {
             builder
@@ -216,8 +218,9 @@ mod tests {
         );
     }
 
+    // 零预算仍可交付真正的已知空结果。
     #[test]
-    fn 零预算仍可交付真正的已知空结果() {
+    fn zero_budget_delivers_known_empty_mixtures() {
         let MixtureResult::Complete(result) = MixtureBuilder::new(0).finish().unwrap() else {
             panic!("空结果不需要堆载荷");
         };

@@ -286,6 +286,7 @@ fn byte_snapshots(
     snapshots
 }
 
+// 混合材料与接触裁剪的同一输入重复打包后，网格及材料载荷在两种曲面算法和着色模式下逐字节一致。
 #[test]
 fn packed_surface_payloads_are_byte_deterministic_with_mixed_materials_and_contact() {
     let fixture = Fixture::with_materials(&["test:rock", "test:sand", "test:soil"]);
@@ -312,6 +313,7 @@ fn packed_surface_payloads_are_byte_deterministic_with_mixed_materials_and_conta
     }
 }
 
+// 规范载荷比较遇到字节变化、缺少末字节或多出末字节时均报告失败。
 #[test]
 fn canonical_payload_comparison_rejects_changed_or_missing_bytes() {
     assert!(std::panic::catch_unwind(|| assert_same_bytes("一位变化", &[0, 1], &[0, 0])).is_err());
@@ -896,8 +898,9 @@ fn assert_projected_positions(mesh: &Mesh, natural: &[[f32; 3]], hard: &[[f32; 3
     assert!(actual.len() < expanded.len());
 }
 
+// 同格自然与template在sn和mc保留真实接触开口并以相同几何安装内容场景。
 #[test]
-fn 同格自然与template在sn和mc保留真实接触开口并以相同几何安装内容场景() {
+fn natural_template_contact_preserves_openings_and_scene_geometry_in_both_methods() {
     let fixture = Fixture::new();
     let root = key([0; 3]);
     let block = fixture
@@ -996,12 +999,13 @@ fn 同格自然与template在sn和mc保留真实接触开口并以相同几何�
     }
 }
 
+// 旋转按方块来源换票保留外部旧arc而液体不重建且移除后回收template资产。
 #[test]
 #[expect(
     clippy::too_many_lines,
     reason = "同一显示实例连续经历旋转、液体更新和移除，保留票号、外部旧 Arc 与资产组的跨阶段断言便于完整核查"
 )]
-fn 旋转按方块来源换票保留外部旧arc而液体不重建且移除后回收template资产() {
+fn template_rotation_rebuilds_preserves_old_arcs_and_ignores_liquid_changes() {
     let fixture = Fixture::new();
     let root = key([0; 3]);
     let original = fixture.view(
@@ -1213,12 +1217,13 @@ fn 旋转按方块来源换票保留外部旧arc而液体不重建且移除后�
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
+// 同一远坐标root换frame只更新transform且真实template网格uv保持世界周期。
 #[test]
 #[expect(
     clippy::float_cmp,
     reason = "参考系的整数格差乘半米尺度可精确表达，重定位结果必须严格等于预期坐标"
 )]
-fn 同一远坐标root换frame只更新transform且真实template网格uv保持世界周期() {
+fn far_template_reanchoring_only_changes_transforms_and_preserves_world_uv_phase() {
     let fixture = Fixture::new();
     let root = key([
         7 * (1_i64 << 50) + 5,

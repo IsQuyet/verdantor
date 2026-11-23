@@ -53,8 +53,9 @@ mod tests {
 
     use super::*;
 
+    // 实际着色器结构成员偏移及总跨度符合类型布局。
     #[test]
-    fn 实际着色器结构成员偏移及总跨度符合类型布局() {
+    fn shader_member_offsets_and_spans_match_rust_layouts() {
         let module = naga::front::wgsl::parse_str(include_str!("types.wesl")).unwrap();
         macro_rules! check {
             ($name:ident { $($field:ident),+ $(,)? }) => {{

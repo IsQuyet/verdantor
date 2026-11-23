@@ -185,6 +185,7 @@ mod tests {
 
     use super::DisplayMemoryBreakdown;
 
+    // 内存统计逐项累加并保留原有分类，总堆字节由各堆载荷分类汇总。
     #[test]
     fn accumulation_keeps_each_component_in_its_original_category() {
         let part = DisplayMemoryBreakdown {
