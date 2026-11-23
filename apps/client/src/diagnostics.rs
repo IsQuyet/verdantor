@@ -353,6 +353,7 @@ impl RunDiagnostics {
 mod tests {
     use super::*;
 
+    // 静默采集发布当前帧耗时，新帧清除旧区间且保留帧间隔测量。
     #[test]
     fn silent_collection_publishes_current_frame_without_stale_spans_or_logs() {
         use crate::developer_tools::{CpuMetric, FrameStamp};

@@ -2260,8 +2260,9 @@ mod tests {
         assert!(report.shutdown.wait().unwrap().fault.is_none());
     }
 
+    // 截图检查区分单色与实际像素对比，并拒绝缺少回传像素的数据。
     #[test]
-    fn 截图检查区分单色窗口和实际像素对比且不读取未回传图像() {
+    fn capture_contrast_distinguishes_uniform_pixels_and_rejects_missing_data() {
         let uniform = image([[64, 64, 64, 255]; 2]);
         assert_eq!(capture_contrast(&uniform).unwrap(), 0);
         let contrast = image([[0, 0, 0, 255], [255; 4]]);

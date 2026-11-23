@@ -38,6 +38,7 @@ pub(crate) fn check_new_output_location(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    // 已有证据路径返回 AlreadyExists，文件内容保持原样。
     #[test]
     fn existing_evidence_is_rejected_before_work_and_is_not_modified() {
         let directory = tempfile::tempdir().unwrap();
@@ -50,6 +51,7 @@ mod tests {
         assert_eq!(fs::read(path).unwrap(), b"original evidence");
     }
 
+    // 输出父目录缺失时返回 NotFound，并保持目录缺失状态。
     #[test]
     fn missing_parent_is_rejected_without_creating_it() {
         let directory = tempfile::tempdir().unwrap();
@@ -63,6 +65,7 @@ mod tests {
         assert!(!parent.exists());
     }
 
+    // 合法输出位置校验成功后仍保持目标文件尚未创建。
     #[test]
     fn valid_location_does_not_leave_a_placeholder() {
         let directory = tempfile::tempdir().unwrap();
@@ -71,6 +74,7 @@ mod tests {
         assert!(!path.exists());
     }
 
+    // 已有目录作为文件输出位置时返回 AlreadyExists。
     #[test]
     fn a_directory_is_not_a_new_output_file() {
         let directory = tempfile::tempdir().unwrap();
@@ -82,6 +86,7 @@ mod tests {
         );
     }
 
+    // 空输出路径返回 InvalidInput。
     #[test]
     fn empty_path_is_not_an_output_location() {
         assert_eq!(

@@ -55,6 +55,7 @@ pub(in crate::developer_tools) fn install(app: &mut App) {
 mod tests {
     use super::*;
 
+    // 缺少 RenderApp 时安装保持幂等，GPU 状态为无设备且采样次数为零。
     #[test]
     fn installing_without_a_render_app_never_claims_a_gpu_sample() {
         let mut app = App::new();

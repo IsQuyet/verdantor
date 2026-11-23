@@ -642,6 +642,7 @@ fn verify_tabs_and_docking(fixture: &mut WorkspaceFixture) {
     );
 }
 
+// 真实离屏工作区验证输入路由、停靠、缩放与透明合成，并在关闭时恢复游戏输出。
 #[test]
 #[ignore = "真实 GPU 的调试工作区交互与离屏合成，不创建 OS 窗口或置前，不作为性能基准"]
 fn offscreen_workspace_input_resize_and_composition() {

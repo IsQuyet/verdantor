@@ -59,8 +59,9 @@ fn empty_runtime(diagnostics: bool) -> (ClientRuntime, mpsc::Receiver<ShutdownRe
     ClientRuntime::new(display, &options)
 }
 
+// App 正常结束后将任务域关闭凭证交给池外调用者完成等待。
 #[test]
-fn 正常_app结束将任务域关闭凭证移交池外等待() {
+fn normal_app_drop_transfers_shutdown_receipt_outside_the_pool() {
     let (runtime, completed) = empty_runtime(false);
     let mut app = App::new();
     app.insert_resource(runtime);
@@ -71,8 +72,9 @@ fn 正常_app结束将任务域关闭凭证移交池外等待() {
     assert!(report.shutdown.wait().unwrap().fault.is_none());
 }
 
+// 应用展开后仍能在资源析构之外取得并等待关闭凭证。
 #[test]
-fn 应用展开后仍能取回关闭凭证而不在资源析构里等待() {
+fn app_unwinding_preserves_the_shutdown_receipt_for_external_waiting() {
     let (runtime, completed) = empty_runtime(true);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut app = App::new();
@@ -434,8 +436,9 @@ fn assert_reclaimed_group(world: &World, group: &SceneAssetGroup) {
     );
 }
 
+// 正式系统按热键切换三种真实显示载荷，并保持已确认世界的身份。
 #[test]
-fn 正式系统按热键互切三种真实载荷且不替换确认世界() {
+fn hotkeys_switch_real_display_payloads_and_preserve_the_confirmed_world() {
     let _application = APPLICATION_RUN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1216,8 +1219,9 @@ fn headless_128m_mc_memory_inventory() {
     );
 }
 
+// 相机移动时正式客户端沿同一订阅使用确认数据供给新场景，并回收离开范围的资源。
 #[test]
-fn 正式客户端系统通过确认数据随相机移动供给和替换场景() {
+fn camera_movement_updates_scenes_from_confirmed_data_in_the_same_subscription() {
     let _application = APPLICATION_RUN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

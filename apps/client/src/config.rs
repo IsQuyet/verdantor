@@ -459,8 +459,9 @@ impl ThreadBudget {
 mod tests {
     use super::*;
 
+    // 显示模式参数、名称和热键共享同一份无重复的选择定义。
     #[test]
-    fn 显示模式参数与热键采用同一份选择定义() {
+    fn mesher_arguments_and_hotkeys_share_unique_choices() {
         for (index, choice) in MESHERS.iter().enumerate() {
             let options = Options::parse(["--mesher", choice.name].map(OsString::from))
                 .unwrap()
@@ -476,8 +477,9 @@ mod tests {
         }
     }
 
+    // 三种显示模式保持各自约定的命令行名称和热键。
     #[test]
-    fn 三种显示模式保留对应命令行名称和热键() {
+    fn mesher_modes_keep_their_cli_names_and_hotkeys() {
         assert_eq!(
             MESHERS.map(|choice| (choice.name, choice.key, choice.mode)),
             [
@@ -496,8 +498,9 @@ mod tests {
         );
     }
 
+    // 窗口标题准确标识曲面方法与原始格盒模式。
     #[test]
-    fn 窗口标题区分曲面方法与原始格盒() {
+    fn window_titles_identify_the_surface_or_raw_cube_mode() {
         for (mode, title) in [
             (
                 NaturalView::Surface(NaturalMethod::SurfaceNets),
@@ -513,8 +516,9 @@ mod tests {
         }
     }
 
+    // 未知或重复的显示模式参数返回明确诊断。
     #[test]
-    fn 未知或重复显示模式明确拒绝而不使用默认替换() {
+    fn unknown_or_duplicate_mesher_arguments_are_rejected() {
         for args in [
             vec!["--mesher", "unknown"],
             vec!["--mesher", "sn", "--mesher", "mc"],
@@ -525,8 +529,9 @@ mod tests {
         }
     }
 
+    // 编译内容使用独立入口，并拒绝混入源包或第二份产物。
     #[test]
-    fn 编译内容是独立入口且不与源包或第二份产物混用() {
+    fn compiled_content_rejects_pack_or_duplicate_inputs() {
         let options = Options::parse(["--content", "target/内容.json"].map(OsString::from))
             .unwrap()
             .unwrap();
@@ -547,8 +552,9 @@ mod tests {
         }
     }
 
+    // 显式着色模式由共享表解析，未知或重复值返回错误。
     #[test]
-    fn 显式着色模式由同一表解析且拒绝未知或重复值() {
+    fn shading_choices_share_a_table_and_reject_invalid_arguments() {
         for (name, mode) in SHADINGS {
             let options = Options::parse(["--shading", name].map(OsString::from))
                 .unwrap()
@@ -568,6 +574,7 @@ mod tests {
         }
     }
 
+    // 诊断报告独立于 UI 和控制台启用，并校验路径参数的完整性与唯一性。
     #[test]
     fn diagnostics_report_does_not_require_the_ui_or_console() {
         let options = Options::parse(["--diagnostics-report", "report.json"].map(OsString::from))
@@ -593,6 +600,7 @@ mod tests {
         }
     }
 
+    // 调试 UI 显式启用且受 devtools 特性约束，并与网格冒烟模式互斥。
     #[test]
     fn debug_ui_is_opt_in_and_excluded_from_mesh_smoke() {
         assert!(!Options::parse([]).unwrap().unwrap().debug_ui);
@@ -606,8 +614,9 @@ mod tests {
         assert!(Options::parse(["--debug-ui", "--debug-ui"].map(OsString::from)).is_err());
     }
 
+    // 无参数启动使用基础内容包及默认视图，冒烟和调试选项保持关闭。
     #[test]
-    fn 无参数时使用基础内容包且不开启冒烟退出() {
+    fn default_options_use_the_base_pack_without_smoke_or_debugging() {
         let options = Options::parse([]).unwrap().unwrap();
         assert_eq!(
             options,
@@ -626,8 +635,9 @@ mod tests {
         );
     }
 
+    // 显式内容包按输入顺序保留原始路径，构成完整的包列表。
     #[test]
-    fn 多个内容包保持显式路径与次序且不追加默认包() {
+    fn explicit_packs_preserve_paths_and_order_without_defaults() {
         let options = Options::parse(["--pack", "基础 包", "--pack", "patch"].map(OsString::from))
             .unwrap()
             .unwrap();
@@ -637,21 +647,24 @@ mod tests {
         );
     }
 
+    // 帮助请求返回空启动配置。
     #[test]
-    fn 帮助返回无启动配置() {
+    fn help_returns_no_startup_options() {
         assert_eq!(Options::parse([OsString::from("--help")]), Ok(None));
     }
 
+    // 最小正整数冒烟帧数可以解析为非零帧数。
     #[test]
-    fn 接受正数冒烟帧数() {
+    fn smoke_frames_accept_the_smallest_positive_count() {
         let options = Options::parse(["--smoke-frames", "1"].map(OsString::from))
             .unwrap()
             .unwrap();
         assert_eq!(options.smoke_frames, Some(NonZeroU32::MIN));
     }
 
+    // 最大 u32 值仍属于有效的非零冒烟帧数范围。
     #[test]
-    fn 接受完整非零帧数范围() {
+    fn smoke_frames_accept_the_full_nonzero_range() {
         let options = Options::parse([
             OsString::from("--smoke-frames"),
             OsString::from(u32::MAX.to_string()),
@@ -661,14 +674,16 @@ mod tests {
         assert_eq!(options.smoke_frames, NonZeroU32::new(u32::MAX));
     }
 
+    // 未知选项诊断保留原始参数。
     #[test]
-    fn 未知选项包含原参数诊断() {
+    fn unknown_options_report_the_original_argument() {
         let error = Options::parse([OsString::from("--unknown")]).unwrap_err();
         assert!(error.contains("未知选项") && error.contains("--unknown"));
     }
 
+    // 需要值的选项在缺值时准确标识对应选项。
     #[test]
-    fn 选项缺值时指出对应选项() {
+    fn missing_values_identify_their_options() {
         for option in [
             "--pack",
             "--content",
@@ -683,37 +698,42 @@ mod tests {
         }
     }
 
+    // 路径位置遇到后续选项时报告原路径选项缺值。
     #[test]
-    fn 后续选项不被吞为路径() {
+    fn following_options_are_rejected_as_pack_paths() {
         let error = Options::parse(["--pack", "--help"].map(OsString::from)).unwrap_err();
         assert!(error.contains("--pack") && error.contains("缺少参数值"));
     }
 
+    // 空路径触发对应选项的缺值诊断。
     #[test]
-    fn 空路径不是有效参数值() {
+    fn empty_pack_paths_report_a_missing_value() {
         let error = Options::parse(["--pack", ""].map(OsString::from)).unwrap_err();
         assert!(error.contains("--pack") && error.contains("缺少参数值"));
     }
 
+    // 零、负数、非整数及溢出的冒烟帧数统一返回正整数诊断。
     #[test]
-    fn 拒绝零负数非整数和溢出帧数() {
+    fn invalid_smoke_frame_counts_are_rejected() {
         for value in ["0", "-1", "1.5", "abc", "4294967296"] {
             let error = Options::parse(["--smoke-frames", value].map(OsString::from)).unwrap_err();
             assert!(error.contains("--smoke-frames") && error.contains("正整数"));
         }
     }
 
+    // 重复指定冒烟帧数返回明确错误。
     #[test]
-    fn 重复帧数配置明确拒绝() {
+    fn duplicate_smoke_frame_counts_are_rejected() {
         let error =
             Options::parse(["--smoke-frames", "1", "--smoke-frames", "2"].map(OsString::from))
                 .unwrap_err();
         assert!(error.contains("不能重复指定"));
     }
 
+    // 内容路径保留 Windows 原生 UTF-16 中的非 Unicode 单元。
     #[cfg(windows)]
     #[test]
-    fn 内容路径保留非utf8的windows原始表示() {
+    fn content_paths_preserve_native_windows_encoding() {
         use std::os::windows::ffi::OsStringExt;
 
         let path = OsString::from_wide(&[0xD800, 0x0061]);
@@ -726,9 +746,10 @@ mod tests {
         );
     }
 
+    // 内容路径保留 Unix 文件名中的非 UTF-8 字节。
     #[cfg(unix)]
     #[test]
-    fn 内容路径保留非utf8的unix原始表示() {
+    fn content_paths_preserve_native_unix_encoding() {
         use std::os::unix::ffi::OsStringExt;
 
         let path = OsString::from_vec(vec![0xFF, b'a']);
@@ -946,32 +967,37 @@ mod tests {
         assert_eq!(options.smoke_image.unwrap().into_os_string(), path);
     }
 
+    // 单核预算仍为三个 Bevy 任务池及共享池保留有限工作线程。
     #[test]
-    fn 低核机器仍保留所有任务池的有限工作线程() {
+    fn single_core_budgets_keep_bounded_workers_for_each_pool() {
         let budget = ThreadBudget::from_parallelism(NonZeroUsize::MIN);
         assert_eq!(budget, ThreadBudget { shared: 1, bevy: 3 });
     }
 
+    // 四核预算分配三个 Bevy 工作线程和一个共享线程。
     #[test]
-    fn 四核预算优先满足bevy再提供一个共享线程() {
+    fn four_core_budgets_allocate_three_bevy_and_one_shared_worker() {
         let budget = ThreadBudget::from_parallelism(NonZeroUsize::new(4).unwrap());
         assert_eq!(budget, ThreadBudget { shared: 1, bevy: 3 });
     }
 
+    // 八核预算由 Bevy 和共享池各分配四个工作线程。
     #[test]
-    fn 八核预算将bevy之外的并行度交给共享池() {
+    fn eight_core_budgets_split_workers_between_bevy_and_shared_pools() {
         let budget = ThreadBudget::from_parallelism(NonZeroUsize::new(8).unwrap());
         assert_eq!(budget, ThreadBudget { shared: 4, bevy: 4 });
     }
 
+    // 极高并行度下两个工作池仍遵守各自线程上限。
     #[test]
-    fn 高并行度仍限制两个工作池的预算() {
+    fn high_parallelism_keeps_both_worker_pools_bounded() {
         let budget = ThreadBudget::from_parallelism(NonZeroUsize::new(usize::MAX).unwrap());
         assert_eq!(budget, ThreadBudget { shared: 8, bevy: 4 });
     }
 
+    // 各核数预算遵守池边界，四核以上的总工作线程数至多等于核数。
     #[test]
-    fn 所有预算都符合工作池边界且正常核数不超配() {
+    fn worker_budgets_respect_pool_bounds_and_available_cores() {
         for cores in 1..=256 {
             let budget = ThreadBudget::from_parallelism(NonZeroUsize::new(cores).unwrap());
             assert!((3..=4).contains(&budget.bevy));

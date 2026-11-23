@@ -145,11 +145,13 @@ mod tests {
     use super::*;
     use crate::developer_tools::model::{CpuFrame, FrameId, Observed, ProcessMemory, Reading};
 
+    // 未请求工作区时初始状态保持关闭。
     #[test]
     fn workspace_starts_closed_when_not_requested() {
         assert!(!WorkspaceState::new(false).open);
     }
 
+    // 默认布局恰好包含每一种工具页签。
     #[test]
     fn default_layout_contains_one_of_each_tool_tab() {
         let workspace = WorkspaceState::new(false);
@@ -159,6 +161,7 @@ mod tests {
         }
     }
 
+    // 重复打开已有页签保持页签总数不变。
     #[test]
     fn opening_existing_tab_does_not_duplicate_it() {
         let mut workspace = WorkspaceState::new(false);
@@ -167,6 +170,7 @@ mod tests {
         assert_eq!(workspace.dock.iter_all_tabs().count(), ToolTab::ALL.len());
     }
 
+    // 已关闭的工具页签可以通过菜单重新打开。
     #[test]
     fn closed_tab_can_be_reopened_from_menu() {
         let mut workspace = WorkspaceState::new(false);
@@ -176,6 +180,7 @@ mod tests {
         assert!(workspace.dock.find_tab(&ToolTab::Streaming).is_some());
     }
 
+    // 重置布局恢复完整工具页签集合。
     #[test]
     fn resetting_layout_restores_all_tabs() {
         let mut workspace = WorkspaceState::new(false);
@@ -185,6 +190,7 @@ mod tests {
         assert_eq!(workspace.dock.iter_all_tabs().count(), ToolTab::ALL.len());
     }
 
+    // 实时遥测推进时，冻结视图保留冻结时的帧快照。
     #[test]
     fn freeze_keeps_the_display_snapshot_while_live_telemetry_advances() {
         let mut telemetry = Telemetry::default();
@@ -199,6 +205,7 @@ mod tests {
         assert_eq!(telemetry.cpu.back().unwrap().id, FrameId(11));
     }
 
+    // 清空历史同时移除实时与冻结帧记录，并保留当前内存读数。
     #[test]
     fn clear_removes_live_and_frozen_history_without_clearing_current_memory() {
         let mut telemetry = Telemetry::default();
@@ -220,6 +227,7 @@ mod tests {
         assert_eq!(telemetry.process.value().unwrap().value.working_set, 123);
     }
 
+    // 重复导出请求合并为一次可消费的动作。
     #[test]
     fn export_requests_are_taken_once_and_coalesce() {
         let mut actions = UiActions::default();

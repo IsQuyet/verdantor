@@ -514,6 +514,7 @@ mod tests {
         render_timing::bridge::RenderFrame,
     };
 
+    // 编码器时间戳查询要求设备已启用完整特性集合且周期有限为正。
     #[test]
     fn encoder_queries_require_enabled_device_features_and_valid_period() {
         assert!(capabilities(wgpu::Features::TIMESTAMP_QUERY, 1.0).is_err());
@@ -528,6 +529,7 @@ mod tests {
         }
     }
 
+    // 整数 tick 先作差再换算，保留大 tick 的小差值及真实零值，并拒绝倒序。
     #[test]
     fn tick_subtraction_precedes_float_conversion_and_preserves_zero() {
         assert_eq!(
@@ -541,6 +543,7 @@ mod tests {
         ));
     }
 
+    // GPU 作用域独立解码，保留来源上下文并区分绘制边界缺失、待回读损坏及时间倒序。
     #[test]
     fn scopes_decode_independently_without_filling_a_missing_draw_boundary() {
         let source = RenderFrame {

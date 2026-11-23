@@ -548,8 +548,9 @@ mod tests {
         assert_eq!(client.replica.max_wait, Duration::from_mins(2));
     }
 
+    // 正式启动加载编译产物后保持原内容身份、自然材料映射和资源产物。
     #[test]
-    fn 正式启动加载编译产物后取得相同内容身份和纹理资源() {
+    fn startup_loading_preserves_compiled_content_identity_and_resources() {
         let source = PackSource::parse(
             include_str!("../../../content/verdantor.base/manifest.json"),
             include_str!("../../../content/verdantor.base/definitions.json"),

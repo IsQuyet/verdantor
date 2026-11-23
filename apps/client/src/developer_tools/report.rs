@@ -195,6 +195,7 @@ mod tests {
         app
     }
 
+    // 退出报告独立录制有界遥测快照，重复退出仅完成一次写入。
     #[test]
     fn exit_report_records_without_ui_and_completes_only_once() {
         use bevy::prelude::AppExit;
@@ -235,6 +236,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), first);
     }
 
+    // 退出报告遇已有文件时返回写入失败，并保留已有证据。
     #[test]
     fn exit_report_returns_write_failure_and_preserves_the_existing_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -256,6 +258,7 @@ mod tests {
         ));
     }
 
+    // 报告保留来源帧、缺样原因、真实零值及明确单位和时间精度。
     #[test]
     fn report_preserves_source_frames_missing_values_and_exact_units() {
         let dir = tempfile::tempdir().unwrap();
@@ -296,6 +299,7 @@ mod tests {
         );
     }
 
+    // 报告保留 CPU/GPU 来源上下文，并明确各部分观察耗时及未插桩状态。
     #[test]
     fn report_preserves_context_and_names_partial_observation_costs() {
         use super::super::model::{ContextFact, GameCameraContext, UiState, WindowContext};
@@ -361,6 +365,7 @@ mod tests {
         assert!(accounting.contains("cannot reconstruct unobserved performance"));
     }
 
+    // 报告写入遇已有目标时返回 AlreadyExists，原证据字节保持完整。
     #[test]
     fn report_refuses_to_overwrite_previous_evidence() {
         let dir = tempfile::tempdir().unwrap();

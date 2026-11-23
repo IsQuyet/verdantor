@@ -190,6 +190,7 @@ mod tests {
         world.resource_mut::<FrameClock>().begin_frame().unwrap()
     }
 
+    // 未安装 UI 时仍保留真实窗口属性和停用游戏相机的视口事实。
     #[test]
     fn no_ui_preserves_real_window_and_inactive_game_camera_facts() {
         let mut world = world();
@@ -243,6 +244,7 @@ mod tests {
         assert!(observation.ui_work.is_none());
     }
 
+    // 窗口与相机来源缺失或重复时，分别保留 Missing 和 Multiple 状态。
     #[test]
     fn missing_and_multiple_sources_never_become_default_window_or_camera_facts() {
         let mut world = world();
@@ -271,6 +273,7 @@ mod tests {
         assert_eq!(context.game_camera, ContextFact::Multiple);
     }
 
+    // UI 工作守卫在提前返回时记录耗时，并保持未观察、关闭和打开状态的区别。
     #[test]
     fn ui_guard_records_work_on_early_return_without_inventing_closed_state() {
         let stamp = FrameStamp {
@@ -302,6 +305,7 @@ mod tests {
         assert_eq!(ui.read(stamp), (UiState::Unavailable, None));
     }
 
+    // 工作耗时仅归入完全匹配的来源帧戳，新帧清除上一帧的工作记录。
     #[test]
     fn work_spans_project_only_into_the_exact_source_stamp() {
         let mut world = world();
@@ -335,6 +339,7 @@ mod tests {
         assert_eq!(observation.source.context.ui, UiState::Unavailable);
     }
 
+    // 已捕获的来源上下文保持快照值，后续窗口和相机变化仅进入后续观察。
     #[test]
     fn captured_source_context_does_not_follow_later_window_changes() {
         let mut world = world();

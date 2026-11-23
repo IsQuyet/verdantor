@@ -375,6 +375,7 @@ mod tests {
         .gpu_source(1, 0, generation)
     }
 
+    // GPU 完成回报保留自身来源帧及上下文，旧代回报保持新代槽位有效。
     #[test]
     fn completion_keeps_its_source_frame_and_rejects_old_generation() {
         let bridge = RenderBridge::default();
@@ -396,6 +397,7 @@ mod tests {
         assert_eq!(state.gpu.back().unwrap().context, second.context);
     }
 
+    // 待回读、完成和关闭记录均保留槽位冻结的来源上下文。
     #[test]
     fn pending_completion_and_shutdown_retain_the_slot_source_context() {
         let bridge = RenderBridge::default();
@@ -418,6 +420,7 @@ mod tests {
         ));
     }
 
+    // 各种 GPU 缺样原因均携带原渲染来源的帧号、时间和上下文。
     #[test]
     fn every_missing_gpu_record_carries_the_render_source_context() {
         let bridge = RenderBridge::default();
@@ -450,6 +453,7 @@ mod tests {
         }
     }
 
+    // CPU 合并仅补入已有主帧的渲染耗时，并保留主调度读数。
     #[test]
     fn cpu_merge_does_not_create_or_overwrite_a_main_frame() {
         let bridge = RenderBridge::default();
@@ -475,6 +479,7 @@ mod tests {
         );
     }
 
+    // 桥接记录受固定容量约束，重复关闭只终结一次待回读槽位并拒绝新采样。
     #[test]
     fn bridges_keep_fixed_capacity_and_close_pending_once() {
         let bridge = RenderBridge::default();

@@ -230,6 +230,7 @@ mod tests {
         }
     }
 
+    // 当前来源帧缺失时清除上一轮渲染身份。
     #[test]
     fn missing_source_frame_clears_the_previous_render_identity() {
         let mut state = RenderTimingState::default();
@@ -245,6 +246,7 @@ mod tests {
         assert!(state.active.is_none());
     }
 
+    // 渲染与设备计数器到达最大值后停止分配，保持身份唯一性。
     #[test]
     fn render_and_device_counters_do_not_wrap() {
         let mut state = RenderTimingState {
@@ -264,6 +266,7 @@ mod tests {
         assert_eq!(state.take_device_epoch(), None);
     }
 
+    // 默认调度包装每轮恰好调用一次原始调度。
     #[test]
     fn default_schedule_wrapper_calls_the_original_once() {
         use bevy::ecs::schedule::SingleThreadedExecutor;
@@ -297,6 +300,7 @@ mod tests {
         assert_eq!(render.world().resource::<Calls>().0, 2);
     }
 
+    // 提取包装每轮调用原逻辑一次，仅复制当前完整匹配的来源观察。
     #[test]
     fn extraction_wrapper_calls_the_original_once_and_copies_no_stale_frame() {
         use bevy::ecs::system::RunSystemOnce;

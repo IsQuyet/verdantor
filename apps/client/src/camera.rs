@@ -142,8 +142,9 @@ mod tests {
         );
     }
 
+    // 负方向半格附近的坐标按向下取整确定世界区域。
     #[test]
-    fn 负方向半格附近仍按向下取整取得世界区域() {
+    fn negative_offsets_use_floor_for_world_chunks() {
         let frame = Frame::new(WorldPos::new(SpaceId(1), [0; 3])).unwrap();
         assert_eq!(
             world_chunk(frame, Vec3::splat(-0.01)).unwrap().coords(),
@@ -151,8 +152,9 @@ mod tests {
         );
     }
 
+    // 极远坐标换锚点后保持所属区域和局部小数。
     #[test]
-    fn 极远坐标换锚点保持所属区域和局部小数() {
+    fn rebasing_extreme_coordinates_preserves_chunk_and_fraction() {
         for coordinate in [i64::MIN + 4096, i64::MAX - 4096] {
             let frame = Frame::from(ChunkKey::containing(WorldPos::new(
                 SpaceId(1),
@@ -167,8 +169,9 @@ mod tests {
         }
     }
 
+    // 非有限偏移与越出世界范围的位置返回明确错误。
     #[test]
-    fn 非有限偏移与世界外位置都明确拒绝() {
+    fn invalid_or_out_of_world_offsets_are_rejected() {
         let frame = Frame::from(ChunkKey::containing(WorldPos::new(
             SpaceId(1),
             [i64::MIN; 3],

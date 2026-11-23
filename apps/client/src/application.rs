@@ -289,6 +289,7 @@ fn finish_shutdown(
 mod tests {
     use super::*;
 
+    // 已有输出在加载内容和启动世界任务之前被拒绝，原有证据保持完整。
     #[test]
     fn existing_outputs_are_rejected_before_loading_content_or_starting_world_tasks() {
         let directory = tempfile::tempdir().unwrap();

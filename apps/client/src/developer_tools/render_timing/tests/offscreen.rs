@@ -408,6 +408,7 @@ fn offscreen_tracy_and_source_frames() {
     }
 }
 
+// 真实离屏设备提供本进程 WDDM 显存及可用 allocator 报告，关闭后采样线程停止。
 #[cfg(windows)]
 #[test]
 #[ignore = "真实离屏设备的WDDM与allocator采样，不创建窗口"]
@@ -468,6 +469,7 @@ fn offscreen_process_gpu_memory_and_allocator_report() {
     }
 }
 
+// 真实离屏 GPU 验证双作用域回读、来源帧对应及采样暂停、恢复和关闭。
 #[test]
 #[ignore = "需要真实 GPU，显式离屏执行，不创建窗口，不覆盖设备重建或 MapFailed"]
 fn offscreen_timestamp_round_trip_and_control_lifecycle() {
@@ -738,6 +740,7 @@ fn verify_pipelined_json_report(telemetry: &Telemetry, captured_at: Duration) {
     assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
 }
 
+// 真实无窗口流水渲染将 CPU/GPU 同源帧准确连接到生产 JSON 报告，并保留证据文件。
 #[test]
 #[ignore = "真实无窗口 pipelined 结构化采集与生产 JSON 报告，不依赖截图，不覆盖设备故障恢复"]
 fn offscreen_pipelined_timestamp_report_preserves_source_frames() {

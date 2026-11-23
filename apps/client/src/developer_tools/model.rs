@@ -561,6 +561,7 @@ mod tests {
         assert_eq!(telemetry.cpu.back().unwrap().id, FrameId(12));
     }
 
+    // 工作窗口保留准确增量和时长，并拒绝累计值或时间回退及零时长。
     #[test]
     fn work_window_preserves_exact_deltas_and_rejects_regression() {
         let old = WorkTotals {

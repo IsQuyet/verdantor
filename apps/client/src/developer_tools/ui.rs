@@ -1386,6 +1386,7 @@ fn format_bytes(bytes: u64) -> String {
 mod tests {
     use super::*;
 
+    // 工作区和控制台关闭时，显式录制仍保持采集开启。
     #[test]
     fn recording_stays_enabled_without_an_open_workspace_or_console() {
         let mut control = DiagnosticsControl {
@@ -1397,6 +1398,7 @@ mod tests {
         assert!(!control.console);
     }
 
+    // FPS 从真实帧间隔计算，缺样或零间隔返回不可用。
     #[test]
     fn fps_uses_observed_intervals_and_missing_or_zero_is_not_infinity() {
         use super::super::model::{CpuFrame, FrameId};
@@ -1415,6 +1417,7 @@ mod tests {
         assert!(recent_fps(&telemetry).is_none());
     }
 
+    // 最新 GPU 尝试待回读时，仍可取得此前最近完成的测量。
     #[test]
     fn pending_latest_attempt_does_not_hide_a_completed_gpu_measurement() {
         use super::super::model::{FrameContext, FrameId, GpuFrame};
@@ -1438,6 +1441,7 @@ mod tests {
         assert_eq!(telemetry.gpu.back().unwrap().id, FrameId(5));
     }
 
+    // UI 相机使用透明清屏和预乘透明混合，叠加到已有游戏输出。
     #[test]
     fn ui_camera_composites_transparently_instead_of_overwriting_game_output() {
         use bevy::ecs::system::RunSystemOnce;
@@ -1462,6 +1466,7 @@ mod tests {
         assert!(matches!(clear_color, ClearColorConfig::None));
     }
 
+    // 停靠布局保留足够大的透明游戏区域，并按区域路由输入。
     #[test]
     fn dock_layout_exposes_a_transparent_game_region() {
         let ctx = egui::Context::default();
@@ -1487,6 +1492,7 @@ mod tests {
         output.drop_without_applying_deltas();
     }
 
+    // 键盘焦点和弹出菜单都捕获键盘并阻止游戏视角手势。
     #[test]
     fn keyboard_focus_and_popups_block_a_captured_game_gesture() {
         let ctx = egui::Context::default();
@@ -1502,6 +1508,7 @@ mod tests {
         assert!(capture.keyboard_captured && !capture.look_allowed);
     }
 
+    // 同帧多次 egui 布局仅应用一次冻结和导出动作。
     #[test]
     fn multiple_egui_passes_apply_freeze_and_export_only_once() {
         let ctx = egui::Context::default();
@@ -1554,6 +1561,7 @@ mod tests {
         })
     }
 
+    // 录制与控制台都关闭时，关闭工作区会停用昂贵采样。
     #[test]
     fn closed_workspace_disables_expensive_sampling_without_console() {
         let mut control = DiagnosticsControl {
@@ -1565,6 +1573,7 @@ mod tests {
         assert!(!control.enabled());
     }
 
+    // 打开工作区会启用所需采样。
     #[test]
     fn open_workspace_enables_expensive_sampling() {
         let mut control = DiagnosticsControl::default();
@@ -1572,6 +1581,7 @@ mod tests {
         assert!(control.enabled());
     }
 
+    // 关闭工作区后，控制台请求的采样仍保持开启。
     #[test]
     fn console_sampling_stays_enabled_when_workspace_closes() {
         let mut control = DiagnosticsControl {
@@ -1584,6 +1594,7 @@ mod tests {
         assert!(control.console);
     }
 
+    // F3 打开和 Escape 关闭工作区时，采集开关跟随工作区状态。
     #[test]
     fn f3_and_escape_project_the_workspace_switch_to_collection() {
         let mut control = DiagnosticsControl::default();
@@ -1600,6 +1611,7 @@ mod tests {
         assert!(!control.enabled());
     }
 
+    // 菜单关闭工作区时停用对应采集并保留 CPU 历史。
     #[test]
     fn menu_close_projects_collection_without_clearing_cpu_history() {
         use crate::developer_tools::model::{CpuFrame, FrameId};
@@ -1626,6 +1638,7 @@ mod tests {
         assert_eq!(telemetry.cpu.back().unwrap().id, FrameId(3));
     }
 
+    // F3 的每个按下边沿切换一次工作区，并消费该边沿。
     #[test]
     fn f3_opens_and_closes_the_workspace() {
         let mut keys = ButtonInput::default();
@@ -1640,6 +1653,7 @@ mod tests {
         assert!(!open);
     }
 
+    // Escape 关闭工作区时只消费按下边沿，保留按住状态。
     #[test]
     fn escape_closes_workspace_and_consumes_only_the_press_edge() {
         let mut keys = ButtonInput::default();
@@ -1651,6 +1665,7 @@ mod tests {
         assert!(keys.pressed(KeyCode::Escape));
     }
 
+    // 普通游戏状态保留 Escape 的按下边沿供游戏处理。
     #[test]
     fn escape_in_normal_game_is_not_consumed() {
         let mut keys = ButtonInput::default();
@@ -1659,6 +1674,7 @@ mod tests {
         assert!(keys.just_pressed(KeyCode::Escape));
     }
 
+    // F3 与 Escape 同时按下关闭工作区时，Escape 边沿由工作区消费。
     #[test]
     fn simultaneous_f3_and_escape_cannot_leak_a_close_to_game_exit() {
         let mut keys = ButtonInput::default();
@@ -1671,6 +1687,7 @@ mod tests {
         assert!(!keys.just_pressed(KeyCode::Escape));
     }
 
+    // 视口按缩放因子转换为物理像素，并向游戏区域内部取整。
     #[test]
     fn viewport_uses_physical_pixels_and_stays_inside_the_game_rect() {
         let rect = egui::Rect::from_min_max(egui::pos2(10.2, 20.2), egui::pos2(110.8, 220.8));
@@ -1679,6 +1696,7 @@ mod tests {
         assert_eq!(viewport.physical_size, UVec2::new(150, 300));
     }
 
+    // 窗口缩小时，物理视口裁剪到当前窗口范围。
     #[test]
     fn viewport_is_clamped_when_window_shrinks() {
         let rect = egui::Rect::from_min_max(egui::pos2(-10.0, 20.0), egui::pos2(500.0, 500.0));
@@ -1687,6 +1705,7 @@ mod tests {
         assert_eq!(viewport.physical_size, UVec2::new(200, 80));
     }
 
+    // 零尺寸、非有限坐标或非法缩放的视口返回空结果。
     #[test]
     fn zero_sized_or_nonfinite_viewports_are_not_sent_to_the_renderer() {
         let rect = egui::Rect::from_min_max(egui::pos2(20.0, 20.0), egui::pos2(20.0, 30.0));
@@ -1695,6 +1714,7 @@ mod tests {
         assert!(physical_viewport(egui::Rect::ZERO, f32::NAN, UVec2::new(800, 600)).is_none());
     }
 
+    // 工作区关闭后恢复原游戏相机启用状态和默认视口，并清除保存状态。
     #[test]
     fn closing_workspace_restores_original_game_camera_state() {
         let mut state = WorkspaceState::new(false);
@@ -1713,6 +1733,7 @@ mod tests {
         assert!(state.saved_camera.is_none());
     }
 
+    // 工作区关闭后恢复原自定义视口的位置、尺寸、深度和相机停用状态。
     #[test]
     fn closing_workspace_restores_a_preexisting_custom_viewport() {
         let original = Viewport {
@@ -1734,6 +1755,7 @@ mod tests {
         assert!(!camera.is_active);
     }
 
+    // 工具悬停保持游戏键盘权限，并关闭游戏视角输入。
     #[test]
     fn hovering_tools_does_not_capture_game_keyboard() {
         let state = WorkspaceState::new(true);
@@ -1742,6 +1764,7 @@ mod tests {
         assert!(!capture.look_allowed);
     }
 
+    // 游戏区启动的右键视角手势跨越工具区继续生效，释放右键后结束。
     #[test]
     fn game_look_gesture_continues_across_tools_until_right_release() {
         let mut state = WorkspaceState::new(true);
@@ -1758,6 +1781,7 @@ mod tests {
         assert!(!ui_input_capture(&state, true, &egui::Context::default()).look_allowed);
     }
 
+    // 左键游戏点击保持空视角来源，工具区启动的右键手势归属工具。
     #[test]
     fn left_game_press_cannot_authorize_a_right_gesture_started_in_tools() {
         let mut state = WorkspaceState::new(true);
@@ -1772,6 +1796,7 @@ mod tests {
         assert_eq!(state.pointer_origin, PointerOrigin::Tools);
     }
 
+    // UI 拥有 Escape 时消费按下边沿并保留工作区，释放 UI 拥有权后 Escape 才关闭工作区。
     #[test]
     fn ui_owned_escape_keeps_workspace_open_and_cannot_reach_game_exit() {
         let mut keys = ButtonInput::default();
@@ -1787,6 +1812,7 @@ mod tests {
         assert!(!keys.just_pressed(KeyCode::Escape));
     }
 
+    // 工具区启动的右键手势移入游戏区后仍归属工具。
     #[test]
     fn pointer_gesture_started_in_tools_stays_blocked_over_game() {
         let mut state = WorkspaceState::new(true);
@@ -1798,6 +1824,7 @@ mod tests {
         assert_eq!(state.pointer_origin, PointerOrigin::Tools);
     }
 
+    // 释放右键后，工具指针手势来源清空。
     #[test]
     fn releasing_pointer_ends_the_tools_gesture() {
         let mut state = WorkspaceState::new(true);
@@ -1809,6 +1836,7 @@ mod tests {
         assert_eq!(state.pointer_origin, PointerOrigin::None);
     }
 
+    // 缺样将曲线切分为独立线段，真实零值仍保留为数据点。
     #[test]
     fn missing_samples_split_lines_instead_of_becoming_zeros_or_interpolation() {
         let samples = [
@@ -1822,6 +1850,7 @@ mod tests {
         );
     }
 
+    // 曲线数据点总数受帧历史容量限制。
     #[test]
     fn chart_point_count_is_bounded() {
         let samples = (0..1_000).map(|second| (Duration::from_secs(second), Some(Duration::ZERO)));
@@ -1834,6 +1863,7 @@ mod tests {
         );
     }
 
+    // GPU 绘制与根图测量保持各自可用性，真实零值与待回读独立呈现。
     #[test]
     fn gpu_draw_and_root_graph_keep_independent_availability() {
         use crate::developer_tools::model::{FrameContext, FrameId, GpuFrame};
@@ -1854,6 +1884,7 @@ mod tests {
         assert!(root_graph.is_empty());
     }
 
+    // 窄性能面板保留全部 CPU 数值单元格，文字边界保持在面板内。
     #[test]
     fn narrow_performance_panel_keeps_numeric_cells_inside_the_panel() {
         let ctx = egui::Context::default();
@@ -1914,6 +1945,7 @@ mod tests {
         }
     }
 
+    // 真实零内存值格式化为零字节。
     #[test]
     fn true_zero_memory_is_displayed_as_zero_not_unavailable() {
         assert_eq!(format_bytes(0), "0 B");

@@ -101,6 +101,7 @@ mod tests {
         app
     }
 
+    // 无 UI 时焦点投影仍生效，失焦、重新聚焦和窗口消失按实际状态更新输入权限。
     #[test]
     fn focus_projection_runs_without_ui_and_recovers_after_refocus() {
         let mut app = projection_app();
@@ -123,6 +124,7 @@ mod tests {
         assert!(!app.world().resource::<GameInputPolicy>().window_focused());
     }
 
+    // UI 捕获键盘时保留窗口焦点事实，导航关闭，释放捕获后恢复导航。
     #[test]
     fn ui_capture_blocks_navigation_but_does_not_hide_window_focus_from_global_exit() {
         let mut app = projection_app();
@@ -141,6 +143,7 @@ mod tests {
         assert!(app.world().resource::<GameInputPolicy>().movement);
     }
 
+    // 窗口失焦或不可用时，所有 UI 捕获状态下的游戏输入均关闭。
     #[test]
     fn unfocused_or_missing_window_blocks_input_with_or_without_ui() {
         for focus in [PrimaryInputFocus::Unavailable, PrimaryInputFocus::Unfocused] {
@@ -159,6 +162,7 @@ mod tests {
         }
     }
 
+    // 普通游戏与键盘捕获共享窗口焦点事实，捕获状态进一步收紧输入权限。
     #[test]
     fn normal_game_and_keyboard_capture_share_the_same_focus_gate() {
         let policy = project(PrimaryInputFocus::Focused, None);
@@ -176,6 +180,7 @@ mod tests {
         assert!(!policy.movement && !policy.look && !policy.shortcuts);
     }
 
+    // 工具悬停只关闭视角输入，移动与快捷键仍由游戏接收。
     #[test]
     fn merely_hovering_a_tool_does_not_take_keyboard_ownership() {
         let policy = project(
@@ -190,6 +195,7 @@ mod tests {
         assert!(!policy.look);
     }
 
+    // 游戏视图不可见时关闭移动与视角输入，未捕获的快捷键仍可用。
     #[test]
     fn an_invisible_game_view_cannot_receive_navigation() {
         let policy = project(

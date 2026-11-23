@@ -373,6 +373,7 @@ fn allocator_snapshot(
 mod tests {
     use super::*;
 
+    // Mesh 数据提取后载荷转移至提取副本，主世界数组载荷计为零。
     #[test]
     fn extracted_meshes_no_longer_charge_main_world_array_payload() {
         use bevy::{
@@ -393,6 +394,7 @@ mod tests {
         assert!(!mesh.asset_usage.contains(RenderAssetUsages::MAIN_WORLD));
     }
 
+    // CPU Mesh 载荷按实际属性和两种索引宽度累加。
     #[test]
     fn cpu_mesh_payload_counts_present_attributes_and_both_index_widths() {
         use bevy::{
