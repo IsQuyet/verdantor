@@ -1981,9 +1981,9 @@ mod tests {
         }
     }
 
+    // 取消、重复回报、生成失败、来源错误和重试都不能提前增加或扣除驻留载荷。
     #[test]
     fn work_transitions_preserve_resident_usage() {
-        // 取消、重复回报、生成失败、来源错误和重试都不能提前增加或扣除驻留载荷。
         let mut directory = shared_directory(4, 1_000_000, true);
         let bounds = accounting_bounds(0, 2);
         directory
@@ -2040,9 +2040,9 @@ mod tests {
         assert_resident_accounting(&directory);
     }
 
+    // 旧实例、旧订阅同一区域和未交回的物理任务都不由缓存决定身份。
     #[test]
     fn stale_results_and_interest_changes_preserve_accounting() {
-        // 旧实例、旧订阅同一区域和未交回的物理任务都不由缓存决定身份。
         let mut directory = shared_directory(4, 1_000_000, false);
         let bounds = accounting_bounds(0, 0);
         directory
@@ -2100,9 +2100,9 @@ mod tests {
         assert_resident_accounting(&directory);
     }
 
+    // 手工恢复“列版本归零但最近持久变化未保存”的事实，也必须经过同一安装计费边界。
     #[test]
     fn eviction_respects_retention_saved_watermarks_and_external_snapshots() {
-        // 手工恢复“列版本归零但最近持久变化未保存”的事实，也必须经过同一安装计费边界。
         let mut directory = shared_directory(4, 1_000_000, true);
         let bounds = accounting_bounds(0, 2);
         directory
@@ -2176,9 +2176,9 @@ mod tests {
         assert!(held.data().data().memory_usage().total_bytes() > 0);
     }
 
+    // 同一非均匀底层载荷由多个区域共享时仍逐区计费，新增目录缓存元数据不能进入载荷预算。
     #[test]
     fn exact_payload_capacity_counts_shared_chunks_without_metadata() {
-        // 同一非均匀底层载荷由多个区域共享时仍逐区计费，新增目录缓存元数据不能进入载荷预算。
         let source = shared_directory(2, 1_000_000, true);
         let charge = source.generator.data.data().memory_usage().total_bytes();
         let exact = charge.checked_mul(2).unwrap();
@@ -2252,9 +2252,9 @@ mod tests {
         }
     }
 
+    // 满计数下替换同一个驻留项不应额外占一项，失败替换保持原事实和计费。
     #[test]
     fn count_limit_and_resident_replacement_preflight_usage() {
-        // 满计数下替换同一个驻留项不应额外占一项，失败替换保持原事实和计费。
         let mut directory = shared_directory(1, 1_000_000, false);
         let bounds = accounting_bounds(0, 0);
         directory
@@ -2312,9 +2312,9 @@ mod tests {
         assert_eq!(directory.stats().resident_bytes, before.resident_bytes);
     }
 
+    // 用私有计数字段注入实际分配无法达到的边界，只核对算术失败不造成半次增删。
     #[test]
     fn checked_usage_failures_precede_resident_mutation() {
-        // 用私有计数字段注入实际分配无法达到的边界，只核对算术失败不造成半次增删。
         let mut directory = shared_directory(2, usize::MAX, false);
         let bounds = accounting_bounds(0, 0);
         directory
