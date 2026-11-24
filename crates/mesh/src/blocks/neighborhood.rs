@@ -227,7 +227,12 @@ impl BlockNeighborhood {
     }
 
     /// 探测仅覆盖候选闭盒触及的 Brick，任何未绑定或越界情形均留给原查询诊断。
-    pub(crate) fn proves_air_box(&self, lower: [i32; 3], upper: [i32; 3]) -> bool {
+    pub(crate) fn proves_air_box(
+        &self,
+        lower: [i32; 3],
+        upper: [i32; 3],
+        mut visit: impl FnMut(),
+    ) -> bool {
         if (0..3).any(|axis| {
             lower[axis] < -1 || upper[axis] > space::CHUNK_EDGE_I32 || lower[axis] > upper[axis]
         }) {
@@ -240,6 +245,7 @@ impl BlockNeighborhood {
             let Some(snapshot) = self.snapshot(ChunkKey::containing(pos)) else {
                 return false;
             };
+            visit();
             crate::block_air::brick_is_air(
                 &snapshot
                     .data()

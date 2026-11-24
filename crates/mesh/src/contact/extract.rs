@@ -11,6 +11,15 @@ use super::{
     scratch::{check_bytes, push_bounded},
 };
 
+macro_rules! record_work {
+    ($enabled:expr, $field:ident, $value:expr) => {
+        #[cfg(test)]
+        if $enabled {
+            super::tests::measurement::record(|work| work.$field += $value);
+        }
+    };
+}
+
 /// 从当前 SN/MC 的真实三角面减去编译硬实体的闭盒并集，保留真实交线与原外向绕序。
 ///
 /// 不改密度、不扩张 Template，也不制造硬表面或封口。共面正面积重叠由硬几何获胜，
@@ -35,10 +44,20 @@ pub fn contact_surface(
     scratch: &mut ContactScratch,
     max_output_bytes: usize,
 ) -> Result<NaturalMesh, MeshError> {
+    contact_surface_with::<true, false>(natural, blocks, mesh, scratch, max_output_bytes)
+}
+
+pub(super) fn contact_surface_with<const AIR_PROOF: bool, const COUNT_WORK: bool>(
+    natural: &ChunkNeighborhood,
+    blocks: &BlockNeighborhood,
+    mesh: &NaturalMesh,
+    scratch: &mut ContactScratch,
+    max_output_bytes: usize,
+) -> Result<NaturalMesh, MeshError> {
     #[cfg(feature = "profiling")]
     let _span = tracing::info_span!(target: "verdantor::profiling", "mesh.contact", key = ?natural.key(), method = ?mesh.method(), max_output_bytes).entered();
     let result = scratch.reclaim_on_budget(|scratch| {
-        contact_attempt(natural, blocks, mesh, scratch, max_output_bytes)
+        contact_attempt::<AIR_PROOF, COUNT_WORK>(natural, blocks, mesh, scratch, max_output_bytes)
     });
     #[cfg(feature = "profiling")]
     match &result {
@@ -52,7 +71,7 @@ pub fn contact_surface(
     result
 }
 
-fn contact_attempt(
+fn contact_attempt<const AIR_PROOF: bool, const COUNT_WORK: bool>(
     natural: &ChunkNeighborhood,
     blocks: &BlockNeighborhood,
     mesh: &NaturalMesh,
@@ -97,7 +116,7 @@ fn contact_attempt(
     budget.check(scratch, &MeshBuilder::default(), 0)?;
 
     // 先完整读取候选形状并形成固定来源预算，再判断是否需要改变几何。
-    if !scan_contacts(blocks, mesh, scratch, &mut budget, &mut reads)? {
+    if !scan_contacts::<AIR_PROOF, COUNT_WORK>(blocks, mesh, scratch, &mut budget, &mut reads)? {
         #[cfg(feature = "profiling")]
         tracing::info!(target: "verdantor::profiling", key = ?key, "mesh.contact.unchanged");
         let result = mesh.with_sources(sources);
@@ -128,7 +147,14 @@ fn contact_attempt(
 
     for indices in mesh.geometry().indices().chunks_exact(3) {
         let triangle = original_triangle(mesh, indices)?;
-        collect_boxes::<true>(blocks, triangle, scratch, &mut budget, &output, &mut reads)?;
+        collect_boxes::<AIR_PROOF, COUNT_WORK>(
+            blocks,
+            triangle,
+            scratch,
+            &mut budget,
+            &output,
+            &mut reads,
+        )?;
         scratch.fragments.clear();
         scratch.next.clear();
         let used = budget.used(scratch, &output);
@@ -155,7 +181,7 @@ fn contact_attempt(
     Ok(output.finish(key, mesh.method(), sources))
 }
 
-fn scan_contacts<'input>(
+fn scan_contacts<'input, const AIR_PROOF: bool, const COUNT_WORK: bool>(
     blocks: &'input BlockNeighborhood,
     mesh: &NaturalMesh,
     scratch: &mut ContactScratch,
@@ -167,7 +193,7 @@ fn scan_contacts<'input>(
     let mut changes = false;
     for indices in mesh.geometry().indices().chunks_exact(3) {
         let triangle = original_triangle(mesh, indices)?;
-        collect_boxes::<true>(
+        collect_boxes::<AIR_PROOF, COUNT_WORK>(
             blocks,
             triangle,
             scratch,
@@ -240,7 +266,7 @@ fn original_triangle(mesh: &NaturalMesh, indices: &[u32]) -> Result<Triangle, Me
     clippy::cast_possible_truncation,
     reason = "原始自然三角形范围在固定的 [-0.5, 32.5] 局部边带内，floor/ceil 为有界整数"
 )]
-fn collect_boxes<'input, const AIR_PROOF: bool>(
+fn collect_boxes<'input, const AIR_PROOF: bool, const COUNT_WORK: bool>(
     blocks: &'input BlockNeighborhood,
     triangle: Triangle,
     scratch: &mut ContactScratch,
@@ -255,16 +281,31 @@ fn collect_boxes<'input, const AIR_PROOF: bool>(
     // 闭盒相交包含整数坐标两侧的格，不能漏掉 min 恰在上一格盒的 max 上的共面片。
     let lower = bounds.min().map(|value| value.ceil() as i32 - 1);
     let upper = bounds.max().map(|value| value.floor() as i32);
+    record_work!(COUNT_WORK, collect_calls, 1);
+    record_work!(
+        COUNT_WORK,
+        candidate_cells,
+        (0..3)
+            .map(|axis| usize::try_from(upper[axis] - lower[axis] + 1).unwrap())
+            .product::<usize>()
+    );
     // false 仅在单元测试实例化，用原逐格收集作为独立对照。
-    if AIR_PROOF && blocks.proves_air_box(lower, upper) {
+    if AIR_PROOF
+        && blocks.proves_air_box(lower, upper, || {
+            record_work!(COUNT_WORK, proof_bricks, 1);
+        })
+    {
+        record_work!(COUNT_WORK, proven_domains, 1);
         #[cfg(feature = "profiling")]
         {
             budget.air_domains += 1;
         }
         for index in crate::block_air::brick_cells(lower, upper) {
+            record_work!(COUNT_WORK, registration_attempts, 1);
             let recorded = sources.recorded_bricks();
             blocks.block_with(index, sources)?;
             if sources.recorded_bricks() != recorded {
+                record_work!(COUNT_WORK, new_bricks, sources.recorded_bricks() - recorded);
                 budget.fixed =
                     NaturalMesh::fixed_bytes(sources.manifest()).saturating_add(budget.reads);
                 budget.check(scratch, output, 0)?;
@@ -276,6 +317,8 @@ fn collect_boxes<'input, const AIR_PROOF: bool>(
         for y in lower[1]..=upper[1] {
             for x in lower[0]..=upper[0] {
                 let index = [x, y, z];
+                record_work!(COUNT_WORK, registration_attempts, 1);
+                record_work!(COUNT_WORK, shape_cells, 1);
                 let recorded = sources.recorded_bricks();
                 #[cfg(feature = "profiling")]
                 {
@@ -284,6 +327,7 @@ fn collect_boxes<'input, const AIR_PROOF: bool>(
                 let boxes = blocks.shape_boxes_with(index, sources)?;
                 // 只在首次读取冻结 Brick 后更新来源计费，重复格查询不遍历载荷。
                 if sources.recorded_bricks() != recorded {
+                    record_work!(COUNT_WORK, new_bricks, sources.recorded_bricks() - recorded);
                     budget.fixed =
                         NaturalMesh::fixed_bytes(sources.manifest()).saturating_add(budget.reads);
                     budget.check(scratch, output, 0)?;
@@ -486,7 +530,7 @@ mod tests {
         budget.reads = reads.memory_usage().total_bytes();
         budget.fixed = NaturalMesh::fixed_bytes(reads.manifest()).saturating_add(budget.reads);
         budget.check(&scratch, &MeshBuilder::default(), 0)?;
-        collect_boxes::<AIR_PROOF>(
+        collect_boxes::<AIR_PROOF, false>(
             blocks,
             triangle,
             &mut scratch,

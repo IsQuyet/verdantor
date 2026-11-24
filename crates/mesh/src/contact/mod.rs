@@ -4,5 +4,8 @@ mod clip;
 mod extract;
 mod scratch;
 
+#[cfg(test)]
+mod tests;
+
 pub use extract::contact_surface;
 pub use scratch::ContactScratch;
