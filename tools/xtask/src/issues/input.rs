@@ -69,9 +69,7 @@ impl Input {
                 return Err(TaskError::Issue(format!("表单未定义输入字段：{key}")));
             }
         }
-        let effective_version = version
-            .value(fields.get("version").map_or("", String::as_str))?
-            .to_owned();
+        let effective_version = version.value(fields.get("version").map_or("", String::as_str))?;
         fields.insert("version".into(), effective_version);
         for field in &form.body {
             field.validate_value(fields.get(&field.id).map_or("", String::as_str))?;

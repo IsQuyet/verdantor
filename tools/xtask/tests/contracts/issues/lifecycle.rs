@@ -9,6 +9,7 @@ use super::support::{Fixture, output_json, stderr, valid_input};
 fn git_snapshot_tracks_dirty_detached_and_current_head() {
     let fixture = Fixture::new("ok");
     let head = fixture.git(&["rev-parse", "HEAD"]);
+    let title = fixture.git(&["show", "--no-patch", "--format=%s", &head]);
     fixture.git(&["checkout", "--detach"]);
     fs::write(
         fixture.repository.join("private-untracked.txt"),
@@ -18,7 +19,7 @@ fn git_snapshot_tracks_dirty_detached_and_current_head() {
     let output = fixture.run_mode("create", "head", &[]);
     assert!(output.status.success(), "{}", stderr(&output));
     let body = fs::read_to_string(fixture.tools.join("body")).unwrap();
-    assert!(body.contains(&format!("> {head}")));
+    assert!(body.contains(&format!("### 相关版本\n\n> {title}（{head}）\n")));
     assert!(!body.contains("Branch:"));
     assert!(!body.contains("Working tree:"));
     assert!(!body.contains("fixture-sensitive-file-content"));

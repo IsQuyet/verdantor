@@ -6,7 +6,7 @@ use std::{
 use super::{identity::NoteId, version::VersionMode};
 use crate::error::TaskError;
 
-pub(super) const USAGE: &str = "cargo xtask issue note --input <local.json>\ncargo xtask issue preview|search --input <public.json> --version-mode head|actual|none\ncargo xtask issue create --input <public.json> --note <uuid> --version-mode head|actual|none [--new] [--confirmed-not-created]\ncargo xtask issue link --note <uuid> --url <issue-url>\nnote 私有输入：title、note、private.discoverer、private.recovery；可缺省未知信息。\n公开 JSON：title、type 与 record.yml 的字段 ID，均为字符串，不从私有暂记生成。\nhead: version 留空，取当前 HEAD 并核验远端；actual: version 必填实际版本；none: version 留空，不读 HEAD。\n相关 diff 由记录者核对；工具不采集 branch/dirty。Priority 留空。\n候选需 --new 明确新建；Publishing 无可靠身份时，经调用者查证确未创建才用 --confirmed-not-created 重试；已有 URL 用 link 恢复。输入始终保留，POST 不自动重试。";
+pub(super) const USAGE: &str = "cargo xtask issue note --input <local.json>\ncargo xtask issue preview|search --input <public.json> --version-mode head|actual|none\ncargo xtask issue create --input <public.json> --note <uuid> --version-mode head|actual|none [--new] [--confirmed-not-created]\ncargo xtask issue link --note <uuid> --url <issue-url>\nnote 私有输入：title、note、private.discoverer、private.recovery；可缺省未知信息。\n公开 JSON：title、type 与 record.yml 的字段 ID，均为字符串，不从私有暂记生成。\nhead: version 留空，展示提交标题（完整 HEAD 哈希），远端按完整哈希核验；actual: version 必填实际版本；none: version 留空，不读 HEAD。\n相关 diff 由记录者核对；工具不采集 branch/dirty。Priority 留空。\n候选需 --new 明确新建；Publishing 无可靠身份时，经调用者查证确未创建才用 --confirmed-not-created 重试；已有 URL 用 link 恢复。输入始终保留，POST 不自动重试。";
 
 pub(super) enum Command {
     Note {

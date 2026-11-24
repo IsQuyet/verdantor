@@ -11,7 +11,7 @@ pub(super) enum VersionMode {
 }
 
 pub(super) enum Version {
-    Head(String),
+    Head { hash: String, title: String },
     Actual,
     None,
 }
@@ -28,7 +28,12 @@ impl VersionMode {
 
     pub(super) fn resolve(self, root: &Path) -> Result<Version, TaskError> {
         match self {
-            Self::Head => Ok(Version::Head(git::head(root)?)),
+            Self::Head => {
+                let hash = git::head(root)?;
+                // 按已解析的提交身份读取标题，保证并发切换 HEAD 时两者仍属于同一提交。
+                let title = git::commit_title(root, &hash)?;
+                Ok(Version::Head { hash, title })
+            }
             Self::Actual => Ok(Version::Actual),
             Self::None => Ok(Version::None),
         }
@@ -36,12 +41,12 @@ impl VersionMode {
 }
 
 impl Version {
-    pub(super) fn value<'a>(&'a self, provided: &'a str) -> Result<&'a str, TaskError> {
+    pub(super) fn value(&self, provided: &str) -> Result<String, TaskError> {
         match self {
-            Self::Head(head) if provided.is_empty() => Ok(head),
-            Self::None if provided.is_empty() => Ok(""),
-            Self::Actual if !provided.trim().is_empty() => Ok(provided),
-            Self::Head(_) | Self::None => Err(TaskError::Issue(
+            Self::Head { hash, title } if provided.is_empty() => Ok(format!("{title}（{hash}）")),
+            Self::None if provided.is_empty() => Ok(String::new()),
+            Self::Actual if !provided.trim().is_empty() => Ok(provided.to_owned()),
+            Self::Head { .. } | Self::None => Err(TaskError::Issue(
                 "head/none 模式要求输入 version 留空".into(),
             )),
             Self::Actual => Err(TaskError::Issue(
@@ -52,7 +57,7 @@ impl Version {
 
     pub(super) fn mode(&self) -> &'static str {
         match self {
-            Self::Head(_) => "head",
+            Self::Head { .. } => "head",
             Self::Actual => "actual",
             Self::None => "none",
         }
@@ -60,14 +65,14 @@ impl Version {
 
     pub(super) fn head(&self) -> Option<&str> {
         match self {
-            Self::Head(head) => Some(head),
+            Self::Head { hash, .. } => Some(hash),
             Self::Actual | Self::None => None,
         }
     }
 
     pub(super) fn check_current(&self, root: &Path) -> Result<(), TaskError> {
-        if let Self::Head(expected) = self
-            && git::head(root)? != *expected
+        if let Self::Head { hash, .. } = self
+            && git::head(root)? != *hash
         {
             return Err(TaskError::Issue(
                 "HEAD 在准备正文后发生变化，本次未发送；请重新核对版本".into(),

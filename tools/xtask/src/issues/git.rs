@@ -35,6 +35,20 @@ pub(super) fn head(root: &Path) -> Result<String, TaskError> {
     Ok(head)
 }
 
+pub(super) fn commit_title(root: &Path, commit: &str) -> Result<String, TaskError> {
+    line(
+        root,
+        &[
+            "show",
+            "--no-patch",
+            "--encoding=UTF-8",
+            "--format=%s",
+            commit,
+            "--",
+        ],
+    )
+}
+
 fn line(directory: &Path, args: &[&str]) -> Result<String, TaskError> {
     let output = Command::new("git")
         .current_dir(directory)

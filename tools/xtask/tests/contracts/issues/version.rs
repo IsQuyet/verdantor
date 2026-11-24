@@ -26,23 +26,49 @@ fn version_mode_is_explicit_and_has_no_history_selector() {
     assert!(!fixture.tools.join("calls").exists());
 }
 
-// head 填入当前完整提交，预览清楚声明尚未核验远端可取得性。
+// head 按标题和完整提交身份展示版本，中文标题保留，正文与远端核验状态分别处理。
 #[test]
 fn head_preview_is_local_and_records_the_exact_commit() {
     let fixture = Fixture::new("ok");
+    let title = "fix(mesh): 收敛接触证明";
+    fixture.git(&[
+        "commit",
+        "--allow-empty",
+        "-m",
+        title,
+        "-m",
+        "提交正文不应进入版本",
+    ]);
     let head = fixture.git(&["rev-parse", "HEAD"]);
     let output = fixture.run_mode("preview", "head", &[]);
     assert!(output.status.success(), "{}", stderr(&output));
     let preview = output_json(&output);
     assert_eq!(preview["version_mode"], "head");
     assert_eq!(preview["version_remote_verified"], false);
-    assert!(
-        preview["body"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("### 相关版本\n\n> {head}"))
-    );
+    let body = preview["body"].as_str().unwrap();
+    assert!(body.contains(&format!("### 相关版本\n\n> {title}（{head}）\n")));
+    assert!(!body.contains("提交正文不应进入版本"));
     assert!(!fixture.tools.join("calls").exists());
+}
+
+// 标题只参与正文展示，远端提交核验仍精确使用同一个完整哈希。
+#[test]
+fn head_creation_keeps_commit_identity_separate_from_its_title() {
+    let fixture = Fixture::new("ok");
+    let title = "test(mesh): 保留接触测量";
+    fixture.git(&["commit", "--allow-empty", "-m", title]);
+    let head = fixture.git(&["rev-parse", "HEAD"]);
+    let output = fixture.run_mode("create", "head", &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let endpoint = format!("repos/fixture-owner/fixture-repo/commits/{head}");
+    assert!(
+        fixture
+            .calls()
+            .iter()
+            .any(|args| args.last() == Some(&endpoint))
+    );
+    let body = fs::read_to_string(fixture.tools.join("body")).unwrap();
+    assert!(body.contains(&format!("### 相关版本\n\n> {title}（{head}）\n")));
 }
 
 // actual 原样保留实际运行版本，none 与 actual 在未产生 HEAD 的仓库也可使用。
