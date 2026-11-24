@@ -1,9 +1,12 @@
 //! 自然场景的状态、配置与错误定义。
 
+mod assets;
+mod candidates;
 mod config;
 mod error;
 mod state;
 
+pub use assets::SceneAssets;
 pub use config::{SceneBudget, SceneLimits, SceneProgress, SceneStats};
 pub use error::SceneError;
-pub use state::{NaturalChunk, NaturalScene, SceneAssets};
+pub use state::{NaturalChunk, NaturalScene};
