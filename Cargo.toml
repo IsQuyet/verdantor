@@ -94,6 +94,8 @@ self_named_module_files = "warn"
 
 [profile.dev]
 debug = "line-tables-only"
+# 日常构建与测试共用此设置；需要反复调试时可按次设置 CARGO_INCREMENTAL=1。
+incremental = false
 
 [profile.dev.package."*"]
 debug = false
