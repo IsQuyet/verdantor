@@ -203,3 +203,81 @@ impl ChunkSnapshot {
             && self.columns[column.index()] == other.columns[column.index()]
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use content::{ContentChunk, compile};
+    use voxel::{ChunkData, VoxelSample};
+
+    use super::ChunkSnapshot;
+    use crate::{CommitPoint, CommitSeq, GenerationId, RunEpoch, WorldId, WorldRun};
+
+    // Snapshot 费用只计一次内联布局，保留 payload_bytes 的既有载荷口径。
+    #[test]
+    fn snapshot_memory_usage_counts_nested_inline_once_and_preserves_payload_bytes() {
+        let run = WorldRun {
+            world: WorldId::new(uuid::Uuid::from_u128(1)),
+            epoch: RunEpoch::FIRST,
+        };
+        let base = ChunkSnapshot::baseline(
+            run,
+            space::ChunkKey::new(space::SpaceId(1), [0; 3]).unwrap(),
+            GenerationId::from_hash(blake3::hash(b"generator")),
+            ContentChunk::new(
+                Arc::new(compile(&[]).unwrap()),
+                ChunkData::uniform(VoxelSample::AIR),
+            )
+            .unwrap(),
+        );
+        let sequence = CommitSeq::new(5);
+        let data = ChunkData::from_fn(|index| {
+            if index.split().0.linear() == 0 {
+                VoxelSample {
+                    natural: voxel::NaturalSample::new(
+                        voxel::NaturalId(0),
+                        if index.split().1.linear() % 2 == 0 {
+                            144
+                        } else {
+                            255
+                        },
+                    )
+                    .unwrap(),
+                    ..VoxelSample::AIR
+                }
+            } else {
+                VoxelSample::AIR
+            }
+        });
+        let snapshot = ChunkSnapshot::new(
+            base.key(),
+            base.generation(),
+            ContentChunk::new(Arc::clone(base.data().content()), data).unwrap(),
+            [
+                crate::ColumnVersion::from_commit(sequence),
+                crate::ColumnVersion::BASELINE,
+                crate::ColumnVersion::BASELINE,
+            ],
+            CommitPoint::new(base.changed_at().run(), sequence),
+            crate::BrickChanges::BASELINE
+                .advanced(sequence, [1, 0, 0])
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot.memory_usage().inline_bytes,
+            std::mem::size_of::<ChunkSnapshot>(),
+        );
+        assert_eq!(
+            snapshot.memory_usage().heap_bytes,
+            snapshot.data().data().memory_usage().heap_bytes
+                + snapshot.brick_changes().memory_usage().heap_bytes,
+        );
+        assert_eq!(
+            snapshot.payload_bytes(),
+            snapshot.data().data().memory_usage().total_bytes()
+                + snapshot.brick_changes().memory_usage().heap_bytes,
+        );
+    }
+}
