@@ -1,11 +1,11 @@
 //! 通过完整确认副本验证 Cube 显示依赖、自然模式隔离与场景网格装配。
 
+mod display_wait;
 mod support;
 
 use std::{
     num::{NonZeroU64, NonZeroUsize},
     sync::Arc,
-    thread,
     time::{Duration, Instant},
 };
 
@@ -36,6 +36,7 @@ use world_state::{
     ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch, WorldId, WorldRun,
 };
 
+use display_wait::await_display;
 use support::{approval, column_changes};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -275,23 +276,16 @@ impl Fixture {
     }
 }
 
+#[track_caller]
 fn await_record(display: &mut NaturalDisplay, root: ChunkKey, view: &Arc<ConfirmedView>) {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        display
-            .advance(DisplayBudget {
-                results: 8,
-                requests: 8,
-            })
-            .unwrap();
-        if let Lookup::Known(record) = display.displayed(root)
-            && record.sources().matches(|source| view.snapshot(source))
-        {
-            return;
-        }
-        assert!(Instant::now() < deadline, "Cube 显示结果未及时构建");
-        thread::sleep(Duration::from_millis(1));
-    }
+    let budget = DisplayBudget {
+        results: 8,
+        requests: 8,
+    };
+    await_display(display, &[root], WAIT, budget, |display| {
+        matches!(display.displayed(root), Lookup::Known(record)
+                if record.sources().matches(|source| view.snapshot(source)))
+    });
 }
 
 fn record(display: &NaturalDisplay, root: ChunkKey) -> &DisplayRecord {

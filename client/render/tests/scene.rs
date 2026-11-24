@@ -1,5 +1,6 @@
 //! 通过真实确认副本与后台自然网格，验证标准场景实体和资源的有界生命周期。
 
+mod display_wait;
 mod support;
 
 use std::{
@@ -41,6 +42,7 @@ use world_state::{
     WorldId, WorldRun,
 };
 
+use display_wait::await_display;
 use support::{approval, column_changes};
 
 const MODES: [NaturalView; 3] = [
@@ -512,25 +514,18 @@ impl Fixture {
     }
 }
 
+#[track_caller]
 fn await_meshes(display: &mut NaturalDisplay, roots: &[ChunkKey]) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        display
-            .advance(DisplayBudget {
-                results: 8,
-                requests: 8,
-            })
-            .unwrap();
-        if display.stats().in_flight == 0
+    let budget = DisplayBudget {
+        results: 8,
+        requests: 8,
+    };
+    await_display(display, roots, Duration::from_secs(10), budget, |display| {
+        display.stats().in_flight == 0
             && roots
                 .iter()
                 .all(|&key| matches!(display.displayed(key), Lookup::Known(_)))
-        {
-            return;
-        }
-        assert!(Instant::now() < deadline, "后台自然网格未及时完成");
-        thread::sleep(Duration::from_millis(1));
-    }
+    });
 }
 
 fn record(display: &NaturalDisplay, key: ChunkKey) -> &DisplayRecord {

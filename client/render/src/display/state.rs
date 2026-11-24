@@ -1248,6 +1248,89 @@ mod tests {
         assert!(display.entries.len() <= display.limits.max_targets.get());
     }
 
+    fn advance_wait_step(
+        display: &mut NaturalDisplay,
+        key: ChunkKey,
+        site: &str,
+        started: std::time::Instant,
+        history: &std::collections::VecDeque<(std::time::Duration, String)>,
+    ) -> crate::DisplayProgress {
+        display
+            .advance(crate::DisplayBudget {
+                results: 1,
+                requests: 0,
+            })
+            .unwrap_or_else(|error| {
+                panic!(
+                    "等待显示回报时推进失败：site={site}, target={key:?}, elapsed={:?}, stats={:?}, issue={:?}, fault={:?}, error={error:?}, history={history:?}",
+                    started.elapsed(),
+                    display.stats(),
+                    display.issue(key),
+                    display.fault(),
+                )
+            })
+    }
+
+    #[track_caller]
+    fn assert_wait_guard(
+        display: &NaturalDisplay,
+        key: ChunkKey,
+        site: &str,
+        started: std::time::Instant,
+        timeout: std::time::Duration,
+        history: &mut std::collections::VecDeque<(std::time::Duration, String)>,
+    ) {
+        let elapsed = started.elapsed();
+        assert!(
+            display.fault().is_none(),
+            "显示域已故障：site={site}, caller={}, target={key:?}, elapsed={elapsed:?}, fault={:?}, history={history:?}",
+            std::panic::Location::caller(),
+            display.fault(),
+        );
+        if display.stats().in_flight == 0 {
+            return;
+        }
+        assert!(
+            elapsed < timeout,
+            "显示回报未及时完成：site={site}, caller={}, target={key:?}, elapsed={elapsed:?}, timeout={timeout:?}, stats={:?}, issue={:?}, history={history:?}",
+            std::panic::Location::caller(),
+            display.stats(),
+            display.issue(key),
+        );
+        if history
+            .back()
+            .is_none_or(|(at, _)| elapsed.saturating_sub(*at) >= timeout / 8)
+        {
+            if history.len() == 8 {
+                history.pop_front();
+            }
+            history.push_back((
+                elapsed,
+                format!(
+                    "stats={:?}, issue={:?}",
+                    display.stats(),
+                    display.issue(key),
+                ),
+            ));
+        }
+    }
+
+    // 已收齐回报的状态优先于执行护栏，调度暂停不会改变完成事实。
+    #[test]
+    fn completed_reports_pass_even_after_the_guard_expires() {
+        let display = owner();
+        let timeout = std::time::Duration::from_secs(10);
+        let started = std::time::Instant::now().checked_sub(timeout * 2).unwrap();
+        assert_wait_guard(
+            &display,
+            ChunkKey::new(SpaceId(1), [0; 3]).unwrap(),
+            "completed_reports",
+            started,
+            timeout,
+            &mut std::collections::VecDeque::new(),
+        );
+    }
+
     fn accounting_work_states(
         root: ChunkKey,
         other: ChunkKey,
@@ -1683,18 +1766,16 @@ mod tests {
         display.set_targets(group, root, &[root], view).unwrap();
         assert_index(&display);
         assert_eq!(display.stats().input_bytes, bytes);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let timeout = std::time::Duration::from_secs(10);
+        let started = std::time::Instant::now();
+        let site = "target_and_mode_changes_keep_physical_input_until_late_report";
         let mut stale = 0;
+        let mut history = std::collections::VecDeque::with_capacity(8);
         while display.stats().in_flight != 0 {
-            stale += display
-                .advance(DisplayBudget {
-                    results: 1,
-                    requests: 0,
-                })
-                .unwrap()
-                .stale;
+            let progress = advance_wait_step(&mut display, root, site, started, &history);
+            stale += progress.stale;
             assert_index(&display);
-            assert!(std::time::Instant::now() < deadline);
+            assert_wait_guard(&display, root, site, started, timeout, &mut history);
             std::thread::yield_now();
         }
         assert_eq!(stale, 1);
@@ -2165,15 +2246,14 @@ mod tests {
         };
         assert_eq!(loading, &requested);
         assert_index(&display);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let timeout = std::time::Duration::from_secs(10);
+        let started = std::time::Instant::now();
+        let site = "work_index_tracks_gather_then_actual_sources_and_clears_on_mode_change";
+        let mut history = std::collections::VecDeque::with_capacity(8);
         while display.stats().in_flight != 0 {
-            display
-                .advance(DisplayBudget {
-                    results: 1,
-                    requests: 0,
-                })
-                .unwrap();
-            assert!(std::time::Instant::now() < deadline);
+            advance_wait_step(&mut display, root, site, started, &history);
+            assert_index(&display);
+            assert_wait_guard(&display, root, site, started, timeout, &mut history);
             std::thread::yield_now();
         }
         assert!(matches!(display.entries[&root].work, WorkState::Fresh));

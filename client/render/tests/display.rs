@@ -1,5 +1,6 @@
 //! 使用公开确认副本构造真实输入，核对显示票号、渐进采用、容量与取消。
 
+mod display_wait;
 mod support;
 
 use std::{
@@ -29,6 +30,7 @@ use world_state::{
     WorldId, WorldRun,
 };
 
+use display_wait::await_display;
 use support::{approval, column_changes};
 
 const MODES: [NaturalView; 3] = [
@@ -704,26 +706,16 @@ fn budget() -> DisplayBudget {
         requests: 8,
     }
 }
+#[track_caller]
 fn await_mesh(display: &mut NaturalDisplay, key: ChunkKey) {
     await_mesh_with_timeout(display, key, Duration::from_secs(10));
 }
 
+#[track_caller]
 fn await_mesh_with_timeout(display: &mut NaturalDisplay, key: ChunkKey, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        display.advance(budget()).unwrap();
-        if matches!(display.displayed(key), Lookup::Known(_)) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "显示结果未及时准备：timeout={timeout:?}, stats={:?}, issue={:?}, fault={:?}",
-            display.stats(),
-            display.issue(key),
-            display.fault(),
-        );
-        thread::sleep(Duration::from_millis(1));
-    }
+    await_display(display, &[key], timeout, budget(), |display| {
+        matches!(display.displayed(key), Lookup::Known(_))
+    });
 }
 fn record(display: &NaturalDisplay, key: ChunkKey) -> &render::DisplayRecord {
     let Lookup::Known(record) = display.displayed(key) else {

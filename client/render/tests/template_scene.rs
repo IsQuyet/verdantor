@@ -1,5 +1,6 @@
 //! 通过真实 27 Chunk 确认副本验收 Template 接触、显示来源和场景资产生命周期。
 
+mod display_wait;
 mod support;
 
 use std::{
@@ -7,7 +8,6 @@ use std::{
     fmt::Write as _,
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     sync::Arc,
-    thread,
     time::{Duration, Instant},
 };
 
@@ -51,6 +51,7 @@ use world_state::{
     ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch, WorldId, WorldRun,
 };
 
+use display_wait::await_display;
 use support::{approval, column_changes};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -601,23 +602,16 @@ fn record(display: &NaturalDisplay, root: ChunkKey) -> &DisplayRecord {
     record
 }
 
+#[track_caller]
 fn await_record(display: &mut NaturalDisplay, root: ChunkKey, view: &Arc<ConfirmedView>) {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        display
-            .advance(DisplayBudget {
-                results: 8,
-                requests: 8,
-            })
-            .unwrap();
-        if let Lookup::Known(record) = display.displayed(root)
-            && record.sources().matches(|chunk| view.snapshot(chunk))
-        {
-            return;
-        }
-        assert!(Instant::now() < deadline, "Template 显示结果未及时完成");
-        thread::sleep(Duration::from_millis(1));
-    }
+    let budget = DisplayBudget {
+        results: 8,
+        requests: 8,
+    };
+    await_display(display, &[root], WAIT, budget, |display| {
+        matches!(display.displayed(root), Lookup::Known(record)
+                if record.sources().matches(|chunk| view.snapshot(chunk)))
+    });
 }
 
 fn budget() -> SceneBudget {

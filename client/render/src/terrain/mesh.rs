@@ -833,19 +833,58 @@ mod tests {
         (display, packing_gpu(content, ShadingMode::Content))
     }
 
+    #[track_caller]
     fn await_projection(display: &mut crate::NaturalDisplay, root: ChunkKey) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let timeout = std::time::Duration::from_secs(10);
+        let started = std::time::Instant::now();
+        let origin = std::panic::Location::caller();
+        let budget = crate::DisplayBudget {
+            results: 1,
+            requests: 1,
+        };
+        let mut history = std::collections::VecDeque::with_capacity(8);
         loop {
-            display
-                .advance(crate::DisplayBudget {
-                    results: 1,
-                    requests: 1,
-                })
-                .unwrap();
-            if matches!(display.displayed(root), voxel::Lookup::Known(_)) {
-                break;
+            display.advance(budget).unwrap_or_else(|error| {
+                panic!(
+                    "等待投影结果时推进失败：site={origin}, target={root:?}, elapsed={:?}, stats={:?}, issue={:?}, fault={:?}, error={error:?}, history={history:?}",
+                    started.elapsed(),
+                    display.stats(),
+                    display.issue(root),
+                    display.fault(),
+                )
+            });
+            let elapsed = started.elapsed();
+            if let Some(fault) = display.fault() {
+                panic!(
+                    "显示域已故障：site={origin}, target={root:?}, elapsed={elapsed:?}, fault={fault:?}, history={history:?}"
+                );
             }
-            assert!(std::time::Instant::now() < deadline);
+            if matches!(display.displayed(root), voxel::Lookup::Known(_)) {
+                return;
+            }
+            assert!(
+                elapsed < timeout,
+                "投影结果未及时准备：site={origin}, target={root:?}, elapsed={elapsed:?}, timeout={timeout:?}, stats={:?}, issue={:?}, fault={:?}, history={history:?}",
+                display.stats(),
+                display.issue(root),
+                display.fault(),
+            );
+            if history
+                .back()
+                .is_none_or(|(at, _)| elapsed.saturating_sub(*at) >= timeout / 8)
+            {
+                if history.len() == 8 {
+                    history.pop_front();
+                }
+                history.push_back((
+                    elapsed,
+                    format!(
+                        "stats={:?}, issue={:?}",
+                        display.stats(),
+                        display.issue(root),
+                    ),
+                ));
+            }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
