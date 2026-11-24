@@ -15,6 +15,8 @@ use world::{GenerationJob, InstallOutcome, InterestId, InterestOrder, Residency,
 use world_state::{GenerationId, RunEpoch, WorldId, WorldRun};
 use worldgen::{DensityBounds, Generator};
 
+const GENERATION_WAIT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Default)]
 pub(super) struct Gate {
     pub(super) open: Mutex<bool>,
@@ -22,15 +24,14 @@ pub(super) struct Gate {
 }
 impl Gate {
     pub(super) fn wait(&self) {
-        let mut open = self.open.lock().unwrap();
-        while !*open {
-            let (guard, timeout) = self
-                .wake
-                .wait_timeout(open, Duration::from_secs(5))
-                .unwrap();
-            open = guard;
-            assert!(!timeout.timed_out(), "测试未及时释放生成器门闩");
-        }
+        let (open, timeout) = self
+            .wake
+            .wait_timeout_while(self.open.lock().unwrap(), GENERATION_WAIT, |open| !*open)
+            .unwrap();
+        assert!(
+            *open,
+            "生成器门闩护栏超限：limit={GENERATION_WAIT:?} wait={timeout:?}"
+        );
     }
     fn release(&self) {
         *self.open.lock().unwrap_or_else(PoisonError::into_inner) = true;
@@ -164,13 +165,21 @@ pub(super) fn requests_in(
     let jobs = residency.load_requests(usize::MAX).unwrap();
     (residency, jobs)
 }
+#[track_caller]
 pub(super) fn receive(executor: &GenerationExecutor<AirGenerator>) -> GenerationEvent {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let started = Instant::now();
     loop {
         match executor.try_receive() {
             Ok(event) => return event,
-            Err(TryRecvError::Empty) if Instant::now() < deadline => thread::yield_now(),
-            error => panic!("执行器未按时产生回报：{error:?}"),
+            Err(TryRecvError::Empty) if started.elapsed() < GENERATION_WAIT => thread::yield_now(),
+            Err(error) => panic!(
+                "生成回报等待结束：site={} elapsed={:?} limit={GENERATION_WAIT:?} receive={error:?} accepted={} remaining={} failed={}",
+                std::panic::Location::caller(),
+                started.elapsed(),
+                executor.accepted(),
+                executor.remaining(),
+                executor.is_failed(),
+            ),
         }
     }
 }
