@@ -13,6 +13,7 @@ mod limits;
 mod output;
 mod profiling;
 mod recovery;
+mod retirement;
 mod runtime;
 mod smoke;
 mod startup;

@@ -12,7 +12,7 @@ use bevy::{
     render::renderer::RenderDevice,
     window::PresentMode,
 };
-use host::{ServerExitReason, ServerHandle};
+use host::ServerShutdown;
 use render::{
     ContentGpuLimits, NaturalScene, SceneLimits, SceneStats, TerrainPlugin, TerrainResources,
 };
@@ -23,6 +23,8 @@ use crate::{
         CONTENT_GPU_BYTES, CONTENT_GPU_VERSIONS, DISPLAY_BUILD_BYTES, DISPLAY_MESH_BYTES, MAX_WAIT,
         Options, SCENE_ASSET_BYTES, ThreadBudget, window_title,
     },
+    error::StartupError,
+    retirement::{CpuRetirement, RetirementWorker},
     runtime::{ClientRuntime, ShutdownReport},
     startup::{ConnectedClient, Integrated, start},
 };
@@ -38,6 +40,7 @@ pub(crate) fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         }
     }
     let (app, profiling) = crate::profiling::initialize(options)?;
+    let retirement = RetirementWorker::start().map_err(StartupError::RetirementWorker)?;
     let (_worlds, integrated) = start(options)?;
     let Integrated {
         connection,
@@ -51,8 +54,7 @@ pub(crate) fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     let outcome = catch_unwind(AssertUnwindSafe(move || {
         build_and_run(app, runtime, session, threads, options)
     }));
-    host.request_stop();
-    let shutdown = finish_shutdown(host, &completed);
+    let shutdown = finish_shutdown(retirement, host.shutdown(), &completed);
     let result = match outcome {
         Ok(Ok(exit)) => shutdown.and_then(|stats| {
             if exit.is_error() {
@@ -244,43 +246,29 @@ fn lighting(mut commands: Commands<'_, '_>) {
 }
 
 fn finish_shutdown(
-    host: ServerHandle,
+    worker: RetirementWorker,
+    host: ServerShutdown,
     completed: &mpsc::Receiver<ShutdownReport>,
 ) -> Result<Option<SceneStats>, Box<dyn Error>> {
     #[cfg(feature = "profiling")]
     let _shutdown = tracing::info_span!(target: "verdantor::profiling", "app.shutdown").entered();
     let mut failures = Vec::new();
-    let mut stats = None;
-    match completed.recv() {
+    let (stats, display) = match completed.recv() {
         Ok(report) => {
-            stats = report.stats;
             if let Some(fault) = report.fault {
                 failures.push(fault);
             }
             if !report.smoke_complete {
                 failures.push("图形冒烟未完成目标帧、GPU 回读及请求的 PNG 输出验证".to_owned());
             }
-            if let Some(shutdown) = report.display_shutdown {
-                match shutdown.wait() {
-                    Ok(end) => {
-                        if let Some(fault) = end.fault {
-                            failures.push(format!("显示任务域关闭失败：{fault}"));
-                        }
-                    }
-                    Err(_) => failures.push("当前线程不能等待显示任务域关闭".to_owned()),
-                }
-            }
+            (report.stats, report.display_shutdown)
         }
-        Err(error) => failures.push(format!("未取得客户端退出报告：{error}")),
-    }
-    match host.shutdown().wait() {
-        Ok(report) => {
-            if let ServerExitReason::Failed(fault) = report.reason {
-                failures.push(format!("服务端运行失败：{fault}"));
-            }
+        Err(error) => {
+            failures.push(format!("未取得客户端退出报告：{error}"));
+            (None, None)
         }
-        Err(_) => failures.push("当前线程不能等待服务端关闭".to_owned()),
-    }
+    };
+    failures.extend(worker.finish(CpuRetirement { host, display }));
     if failures.is_empty() {
         Ok(stats)
     } else {
@@ -291,6 +279,38 @@ fn finish_shutdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 即使 Bevy runner 展开，外层也能收取两个任务域的终态并回收工作线程。
+    #[test]
+    fn runner_unwind_still_joins_the_world_retirement_worker() {
+        let options = Options {
+            content: crate::config::ContentInput::Packs(vec![
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../content/verdantor.base"),
+            ]),
+            view_distance: crate::config::ViewDistance::new(16.0).unwrap(),
+            ..Options::parse([]).unwrap().unwrap()
+        };
+        let worker = RetirementWorker::start().unwrap();
+        let (_, integrated) = start(&options).unwrap();
+        let Integrated {
+            connection,
+            connector,
+            display,
+            host,
+            ..
+        } = integrated;
+        let (runtime, completed) =
+            ClientRuntime::new_connected(display, &options, connector, connection.receipt);
+        let mut app = App::new();
+        install_client(&mut app, connection.session).unwrap();
+        app.insert_resource(runtime);
+        app.set_runner(|_app| panic!("模拟窗口运行异常"));
+
+        let outcome = catch_unwind(AssertUnwindSafe(|| app.run()));
+        assert!(outcome.is_err());
+        assert!(finish_shutdown(worker, host.shutdown(), &completed).is_ok());
+    }
 
     // 已有输出在加载内容和启动世界任务之前被拒绝，原有证据保持完整。
     #[test]
