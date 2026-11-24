@@ -441,6 +441,31 @@ mod tests {
         );
     }
 
+    // 单 package 模式仍检查 workspace 根依赖版本规则。
+    #[test]
+    fn package_scoped_checks_keep_workspace_dependency_findings() {
+        let temp = TempDir::new().unwrap();
+        let package = fixture(
+            &temp,
+            "[workspace]\nmembers = [\"crates/sample\"]\n\
+             [workspace.dependencies]\nshared = \"1.2\"\n",
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n\
+             [dependencies]\nshared = { workspace = true }\n\
+             [lints]\nworkspace = true\n",
+            vec![target(
+                &temp,
+                "sample",
+                &["lib"],
+                "crates/sample/src/lib.rs",
+            )],
+        );
+
+        let findings = check(&package).unwrap();
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].subject, "workspace.dependencies.shared.version");
+    }
+
     fn fixture(
         temp: &TempDir,
         root_manifest: &str,

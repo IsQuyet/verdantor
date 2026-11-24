@@ -2,6 +2,9 @@ use std::{error::Error, fmt, io, path::PathBuf, process::ExitStatus};
 
 #[derive(Debug)]
 pub(super) enum CheckError {
+    InvalidArguments(&'static str),
+    UnknownWorkspacePackage(String),
+    AmbiguousWorkspacePackage(String),
     MetadataCommand(io::Error),
     MetadataFailed {
         status: ExitStatus,
@@ -28,6 +31,16 @@ pub(super) enum CheckError {
 impl fmt::Display for CheckError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidArguments(usage) => formatter.write_str(usage),
+            Self::UnknownWorkspacePackage(package) => {
+                write!(formatter, "workspace 中不存在名为 {package} 的 package")
+            }
+            Self::AmbiguousWorkspacePackage(package) => {
+                write!(
+                    formatter,
+                    "workspace 中有多个名为 {package} 的 package，无法唯一选择"
+                )
+            }
             Self::MetadataCommand(source) => {
                 write!(formatter, "启动 cargo metadata 失败：{source}")
             }
@@ -66,7 +79,11 @@ impl Error for CheckError {
             Self::MetadataJson(source) => Some(source),
             Self::ManifestParse { source, .. } => Some(source),
             Self::InvalidVersion { source, .. } => Some(source),
-            Self::MetadataFailed { .. } | Self::WorkspaceMemberMissing(_) => None,
+            Self::InvalidArguments(_)
+            | Self::UnknownWorkspacePackage(_)
+            | Self::AmbiguousWorkspacePackage(_)
+            | Self::MetadataFailed { .. }
+            | Self::WorkspaceMemberMissing(_) => None,
         }
     }
 }

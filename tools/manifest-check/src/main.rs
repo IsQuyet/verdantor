@@ -6,7 +6,8 @@ mod error;
 mod metadata;
 
 fn main() -> std::process::ExitCode {
-    match command::run() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match command::run(&args) {
         Ok(code) => code,
         Err(error) => {
             eprintln!("清单检查工具失败：{error}");

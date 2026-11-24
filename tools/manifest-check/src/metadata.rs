@@ -46,7 +46,7 @@ struct MetadataTarget {
     src_path: PathBuf,
 }
 
-pub(super) fn load() -> Result<WorkspaceMetadata, CheckError> {
+pub(super) fn load(package: Option<&str>) -> Result<WorkspaceMetadata, CheckError> {
     let output = Command::new("cargo")
         .args(["metadata", "--format-version=1", "--no-deps", "--locked"])
         .output()
@@ -60,7 +60,11 @@ pub(super) fn load() -> Result<WorkspaceMetadata, CheckError> {
 
     let metadata: MetadataOutput =
         serde_json::from_slice(&output.stdout).map_err(CheckError::MetadataJson)?;
-    into_workspace(metadata)
+    let mut workspace = into_workspace(metadata)?;
+    if let Some(package) = package {
+        select_package(&mut workspace, package)?;
+    }
+    Ok(workspace)
 }
 
 fn into_workspace(metadata: MetadataOutput) -> Result<WorkspaceMetadata, CheckError> {
@@ -99,6 +103,22 @@ fn into_workspace(metadata: MetadataOutput) -> Result<WorkspaceMetadata, CheckEr
         workspace_root,
         members,
     })
+}
+
+fn select_package(workspace: &mut WorkspaceMetadata, selected: &str) -> Result<(), CheckError> {
+    let matching = workspace
+        .members
+        .iter()
+        .filter(|package| package.name == selected)
+        .count();
+    match matching {
+        0 => Err(CheckError::UnknownWorkspacePackage(selected.to_owned())),
+        1 => {
+            workspace.members.retain(|package| package.name == selected);
+            Ok(())
+        }
+        _ => Err(CheckError::AmbiguousWorkspacePackage(selected.to_owned())),
+    }
 }
 
 #[cfg(test)]
@@ -159,5 +179,42 @@ mod tests {
             into_workspace(metadata),
             Err(CheckError::WorkspaceMemberMissing(id)) if id == "missing-id"
         ));
+    }
+
+    // package 过滤保留唯一匹配项，并拒绝未知或重名选择。
+    #[test]
+    fn filters_members_by_unique_package_name() {
+        let mut workspace =
+            workspace_with_names(&[("space", "crates/space"), ("mesh", "crates/mesh")]);
+        select_package(&mut workspace, "space").unwrap();
+        assert_eq!(workspace.members.len(), 1);
+        assert_eq!(workspace.members[0].name, "space");
+
+        let mut workspace = workspace_with_names(&[("space", "crates/space")]);
+        assert!(matches!(
+            select_package(&mut workspace, "missing"),
+            Err(CheckError::UnknownWorkspacePackage(name)) if name == "missing"
+        ));
+
+        let mut workspace =
+            workspace_with_names(&[("space", "crates/space-a"), ("space", "crates/space-b")]);
+        assert!(matches!(
+            select_package(&mut workspace, "space"),
+            Err(CheckError::AmbiguousWorkspacePackage(name)) if name == "space"
+        ));
+    }
+
+    fn workspace_with_names(packages: &[(&str, &str)]) -> WorkspaceMetadata {
+        WorkspaceMetadata {
+            workspace_root: PathBuf::from("/repo"),
+            members: packages
+                .iter()
+                .map(|(name, directory)| Package {
+                    name: (*name).to_owned(),
+                    manifest_path: PathBuf::from("/repo").join(directory).join("Cargo.toml"),
+                    targets: Vec::new(),
+                })
+                .collect(),
+        }
     }
 }
