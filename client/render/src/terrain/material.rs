@@ -108,5 +108,6 @@ impl Plugin for TerrainPlugin {
         load_shader_library!(app, "evaluation.wesl");
         load_shader_library!(app, "terrain.wesl");
         app.add_plugins(MaterialPlugin::<TerrainMaterial>::default());
+        crate::scene::release::install(app);
     }
 }

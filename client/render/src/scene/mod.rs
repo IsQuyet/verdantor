@@ -4,9 +4,13 @@ mod assets;
 mod candidates;
 mod config;
 mod error;
+mod limits;
+pub(crate) mod release;
+mod retirement;
 mod state;
 
 pub use assets::SceneAssets;
 pub use config::{SceneBudget, SceneLimits, SceneProgress, SceneStats};
 pub use error::SceneError;
+pub use retirement::SceneRetirement;
 pub use state::{NaturalChunk, NaturalScene};

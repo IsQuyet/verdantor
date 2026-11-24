@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use bevy_asset::{Assets, Handle, RenderAssetUsages};
+use bevy_asset::{Assets, Handle, RenderAssetUsages, UntypedAssetId};
 use bevy_image::Image;
 use bevy_math::{UVec4, Vec4};
 use bevy_render::{
@@ -147,11 +147,19 @@ impl ContentGpuAssets {
             .ok_or(TerrainError::MissingAppearance(id))
     }
 
-    pub(crate) fn remove(&self, images: &mut Assets<Image>, buffers: &mut Assets<ShaderBuffer>) {
-        images.remove(self.image.id());
-        for handle in [&self.surfaces, &self.naturals, &self.hard_neighbors] {
-            buffers.remove(handle.id());
-        }
+    pub(super) fn remove(
+        &self,
+        images: &mut Assets<Image>,
+        buffers: &mut Assets<ShaderBuffer>,
+    ) -> impl Iterator<Item = UntypedAssetId> + use<> {
+        let image = self.image.id();
+        images.remove(image);
+        let tables = [&self.surfaces, &self.naturals, &self.hard_neighbors].map(|handle| {
+            let id = handle.id();
+            buffers.remove(id);
+            id.untyped()
+        });
+        std::iter::once(image.untyped()).chain(tables)
     }
 }
 

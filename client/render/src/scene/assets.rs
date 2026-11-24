@@ -7,6 +7,8 @@ use bevy_render::storage::ShaderBuffer;
 
 use crate::terrain::{ContentGpuAssets, TerrainMaterial};
 
+use super::release::GpuReleases;
+
 /// 安装自然材质资产组实际需要的四类资源，不持有世界或通用上下文。
 pub struct SceneAssets<'a> {
     /// Chunk-local 标准网格。
@@ -23,19 +25,33 @@ pub(super) struct AssetGroup {
     pub(super) mesh: Handle<Mesh>,
     pub(super) material: Handle<TerrainMaterial>,
     pub(super) buffer: Handle<ShaderBuffer>,
-    pub(super) _content: Arc<ContentGpuAssets>,
+    pub(super) content: Arc<ContentGpuAssets>,
     pub(super) bytes: usize,
     #[cfg(feature = "profiling")]
     pub(super) profiling_tag: crate::task::TaskKey,
 }
 
 impl AssetGroup {
-    pub(super) fn remove(self, assets: &mut SceneAssets<'_>) {
+    pub(super) fn remove(self, assets: &mut SceneAssets<'_>, releases: &GpuReleases) {
         #[cfg(feature = "profiling")]
         let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.reclaim", key = ?self.profiling_tag.key, ticket = self.profiling_tag.ticket.value(), mode = ?self.profiling_tag.mode, bytes = self.bytes).entered();
-        assets.meshes.remove(self.mesh.id());
-        assets.materials.remove(self.material.id());
-        assets.buffers.remove(self.buffer.id());
+        let Self {
+            mesh,
+            material,
+            buffer,
+            content,
+            ..
+        } = self;
+        let (mesh_id, material_id, buffer_id) = (mesh.id(), material.id(), buffer.id());
+        releases.record([
+            mesh_id.untyped(),
+            material_id.untyped(),
+            buffer_id.untyped(),
+        ]);
+        assets.meshes.remove(mesh_id);
+        assets.materials.remove(material_id);
+        assets.buffers.remove(buffer_id);
+        drop(content);
         #[cfg(feature = "profiling")]
         tracing::info!(target: "verdantor::profiling", key = ?self.profiling_tag.key, ticket = self.profiling_tag.ticket.value(), mode = ?self.profiling_tag.mode, bytes = self.bytes, "render.scene.reclaimed");
     }

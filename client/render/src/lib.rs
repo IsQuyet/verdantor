@@ -27,7 +27,7 @@ pub use mesh_asset::{
 };
 pub use scene::{
     NaturalChunk, NaturalScene, SceneAssets, SceneBudget, SceneError, SceneLimits, SceneProgress,
-    SceneStats,
+    SceneRetirement, SceneStats,
 };
 pub use terrain::{
     ContentGpuAssets, ContentGpuLimits, ContentGpuPlan, PreparedTerrainMesh, ShadingMode,

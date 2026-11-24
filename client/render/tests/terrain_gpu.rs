@@ -1,6 +1,7 @@
 //! 通过真实确认邻域、正式自然场景与离屏 GPU 回读验收内容材质像素。
 
 mod support;
+mod terrain_retirement;
 
 use std::{
     collections::HashMap,

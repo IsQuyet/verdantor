@@ -6,6 +6,8 @@ use bevy_image::Image;
 use bevy_render::storage::ShaderBuffer;
 use content::CompiledContent;
 
+use crate::scene::release::GpuReleases;
+
 use super::{ContentGpuAssets, ContentGpuLimits, ContentGpuPlan, ShadingMode, TerrainError};
 
 /// 有界共享 GPU 内容所有者，冻结来源相同的显示结果复用同一组图像与描述表。
@@ -17,6 +19,7 @@ pub struct TerrainResources {
     limits: ContentGpuLimits,
     contents: Vec<Arc<ContentGpuAssets>>,
     pending: Option<ContentGpuPlan>,
+    gpu_releases: GpuReleases,
 }
 
 impl TerrainResources {
@@ -27,7 +30,12 @@ impl TerrainResources {
             limits,
             contents: Vec::new(),
             pending: None,
+            gpu_releases: GpuReleases::default(),
         }
+    }
+
+    pub(crate) const fn gpu_releases(&self) -> &GpuReleases {
+        &self.gpu_releases
     }
 
     /// 已注册共享内容的逻辑字节，不对每个 Chunk 重复计费。
@@ -111,7 +119,7 @@ impl TerrainResources {
     ) {
         self.contents.retain(|assets| {
             if Arc::strong_count(assets) == 1 {
-                assets.remove(images, buffers);
+                self.gpu_releases.record(assets.remove(images, buffers));
                 false
             } else {
                 true

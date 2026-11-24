@@ -3,8 +3,11 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use bevy_camera::primitives::Aabb;
-use bevy_ecs::prelude::{Commands, Component, Entity, Resource};
+use bevy_camera::{primitives::Aabb, visibility::Visibility};
+use bevy_ecs::{
+    hierarchy::ChildOf,
+    prelude::{Commands, Component, Entity, Resource},
+};
 use bevy_mesh::Mesh3d;
 use bevy_pbr::MeshMaterial3d;
 use bevy_transform::components::Transform;
@@ -18,7 +21,7 @@ use crate::terrain::{
 use crate::{DisplayRecord, DisplayTicket, NaturalDisplay, NaturalView, chunk_translation};
 
 use super::{
-    SceneAssets, SceneBudget, SceneError, SceneLimits, SceneProgress, SceneStats,
+    SceneAssets, SceneBudget, SceneError, SceneLimits, SceneProgress, SceneRetirement, SceneStats,
     assets::AssetGroup,
 };
 
@@ -26,16 +29,18 @@ use super::{
 #[derive(Debug, Clone, Copy, Component)]
 pub struct NaturalChunk(pub ChunkKey);
 
-struct Rendered {
-    entity: Entity,
-    group: AssetGroup,
+pub(super) struct Rendered {
+    pub(super) entity: Entity,
+    pub(super) group: AssetGroup,
 }
+
 pub(super) struct Entry {
     pub(super) ticket: DisplayTicket,
     mode: NaturalView,
     sources: Arc<SourceManifest>,
-    rendered: Option<Rendered>,
+    pub(super) rendered: Option<Rendered>,
 }
+
 struct Pending {
     record: DisplayRecord,
     asset: PreparedTerrainMesh,
@@ -56,6 +61,7 @@ pub struct NaturalScene {
     shading: ShadingMode,
     limits: SceneLimits,
     frame: Option<Frame>,
+    root: Option<Entity>,
     pub(super) entries: HashMap<ChunkKey, Entry>,
     retired: VecDeque<AssetGroup>,
     pending: Option<Pending>,
@@ -71,11 +77,20 @@ impl NaturalScene {
             shading,
             limits,
             frame: None,
+            root: None,
             entries: HashMap::new(),
             retired: VecDeque::new(),
             pending: None,
             blocked: HashMap::new(),
         }
+    }
+
+    /// 在渲染提取前隐藏旧地形，将此场景及剩余资产的清理责任交给退役流程。
+    pub fn begin_retirement(self, commands: &mut Commands<'_, '_>) -> SceneRetirement {
+        if let Some(root) = self.root {
+            commands.entity(root).insert(Visibility::Hidden);
+        }
+        SceneRetirement::new(self.root, self.entries.into_values(), self.retired)
     }
 
     /// 撤下失效表现、原子重定位、回收旧组，再准备与安装受限新组。
@@ -113,7 +128,7 @@ impl NaturalScene {
         });
         let mut progress = SceneProgress::default();
         let mut removals = budget.removals;
-        self.reclaim(assets, &mut removals, &mut progress);
+        self.reclaim(assets, resources, &mut removals, &mut progress);
         let candidates = self.candidate_keys(display);
         for _ in 0..budget.updates {
             let mut pending = if let Some(pending) = self.pending.take() {
@@ -184,7 +199,7 @@ impl NaturalScene {
                 {
                     self.retire(old, commands);
                     pending.replacing = true;
-                    self.reclaim(assets, &mut removals, &mut progress);
+                    self.reclaim(assets, resources, &mut removals, &mut progress);
                 }
                 if !self.fits_now(bytes, budget.upload_bytes) {
                     if pending.replacing {
@@ -264,6 +279,7 @@ impl NaturalScene {
     fn reclaim(
         &mut self,
         assets: &mut SceneAssets<'_>,
+        resources: &TerrainResources,
         removals: &mut usize,
         progress: &mut SceneProgress,
     ) {
@@ -271,7 +287,7 @@ impl NaturalScene {
             let Some(group) = self.retired.pop_front() else {
                 break;
             };
-            group.remove(assets);
+            group.remove(assets, resources.gpu_releases());
             *removals -= 1;
             progress.removed += 1;
         }
@@ -422,12 +438,19 @@ impl NaturalScene {
                 self.retired.push_back(old.group);
                 old.entity
             } else {
+                let root = *self.root.get_or_insert_with(|| {
+                    commands
+                        .spawn((Transform::IDENTITY, Visibility::Inherited))
+                        .id()
+                });
                 commands
                     .spawn((
                         NaturalChunk(key),
                         Mesh3d(mesh.clone()),
                         MeshMaterial3d(material.clone()),
                         transform,
+                        Visibility::Inherited,
+                        ChildOf(root),
                     ))
                     .id()
             };
@@ -437,7 +460,7 @@ impl NaturalScene {
                     mesh,
                     material,
                     buffer,
-                    _content: content,
+                    content,
                     bytes,
                     #[cfg(feature = "profiling")]
                     profiling_tag: crate::task::TaskKey {
@@ -467,4 +490,65 @@ impl NaturalScene {
 #[cfg(feature = "profiling")]
 fn profile_result(record: &DisplayRecord, result: &'static str) {
     tracing::info!(target: "verdantor::profiling", key = ?record.mesh().key(), ticket = record.ticket().value(), mode = ?record.mesh().mode(), result, "render.scene.result");
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+
+    use bevy_asset::Assets;
+    use bevy_ecs::{prelude::World, world::CommandQueue};
+    use bevy_render::render_resource::WgpuLimits;
+
+    use crate::ContentGpuLimits;
+
+    use super::*;
+
+    // 场景所有权交给退役流程时先隐藏场景根，空场景无需等待移除预算。
+    #[test]
+    fn retirement_hides_and_removes_an_empty_scene_root() {
+        let mut world = World::new();
+        let root = world.spawn(Visibility::Inherited).id();
+        let scene = NaturalScene {
+            owner: Weak::new(),
+            shading: ShadingMode::Geometry,
+            limits: SceneLimits {
+                max_meshes: NonZeroUsize::MIN,
+                max_asset_bytes: NonZeroUsize::MIN,
+            },
+            frame: None,
+            root: Some(root),
+            entries: HashMap::new(),
+            retired: VecDeque::new(),
+            pending: None,
+            blocked: HashMap::new(),
+        };
+        let mut queue = CommandQueue::default();
+        let mut retirement = scene.begin_retirement(&mut Commands::new(&mut queue, &world));
+        queue.apply(&mut world);
+        assert_eq!(world.get::<Visibility>(root), Some(&Visibility::Hidden));
+
+        let mut resources = TerrainResources::new(
+            ContentGpuLimits::new(NonZeroUsize::MIN, NonZeroUsize::MIN, &WgpuLimits::default())
+                .unwrap(),
+        );
+        let mut assets = SceneAssets {
+            meshes: &mut Assets::default(),
+            materials: &mut Assets::default(),
+            buffers: &mut Assets::default(),
+            images: &mut Assets::default(),
+        };
+        assert!(
+            retirement
+                .advance(
+                    &mut assets,
+                    &mut resources,
+                    &mut Commands::new(&mut queue, &world),
+                    0,
+                )
+                .unwrap()
+        );
+        queue.apply(&mut world);
+        assert!(world.get_entity(root).is_err());
+    }
 }

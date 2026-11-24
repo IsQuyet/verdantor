@@ -18,6 +18,12 @@ pub enum SceneError {
     },
     /// 场景放置不能由当前参考系表达。
     Space(SpaceError),
+    /// 退役过程中渲染设备或卸载观测不可用。
+    GpuReleaseUnavailable,
+    /// 待确认卸载的资产已超出跟踪额度。
+    GpuReleaseCapacity,
+    /// 当前资源所有者正在等待另一次场景退役。
+    GpuReleaseBusy,
 }
 
 impl fmt::Display for SceneError {
@@ -28,6 +34,9 @@ impl fmt::Display for SceneError {
                 write!(formatter, "区域 {key:?} 的自然材质资源准备失败：{error}")
             }
             Self::Space(error) => write!(formatter, "场景参考系放置失败：{error}"),
+            Self::GpuReleaseUnavailable => formatter.write_str("渲染设备或场景卸载观测不可用"),
+            Self::GpuReleaseCapacity => formatter.write_str("GPU 待卸载资产超出跟踪额度"),
+            Self::GpuReleaseBusy => formatter.write_str("已有场景正在等待 GPU 退役"),
         }
     }
 }
@@ -37,7 +46,10 @@ impl std::error::Error for SceneError {
         match self {
             Self::Terrain { error, .. } => Some(error),
             Self::Space(error) => Some(error),
-            Self::WrongDisplay => None,
+            Self::WrongDisplay
+            | Self::GpuReleaseUnavailable
+            | Self::GpuReleaseCapacity
+            | Self::GpuReleaseBusy => None,
         }
     }
 }
