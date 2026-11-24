@@ -28,6 +28,7 @@ use world_state::{RunEpoch, WorldId, WorldRun};
 use worldgen::{TerrainBindings, TerrainGenerator, TerrainParameters};
 
 const GROUP: GroupId = GroupId(0);
+const MOVEMENT_WAIT: Duration = Duration::from_secs(20);
 fn count(value: usize) -> NonZeroUsize {
     NonZeroUsize::new(value).unwrap()
 }
@@ -182,6 +183,42 @@ fn confirmed(app: &App) -> &Arc<replica::ConfirmedView> {
         .confirmed()
 }
 
+#[track_caller]
+fn await_supply(
+    app: &mut App,
+    subscription: net::SubscriptionId,
+    keys: &[ChunkKey],
+    center: ChunkKey,
+    cycle: usize,
+    started: Instant,
+) {
+    loop {
+        app.update();
+        let session = app.world().resource::<ClientSession>();
+        assert_eq!(session.status(), ConnectionStatus::Online);
+        let replica = session.replica(GROUP).unwrap();
+        if replica.state() == SyncState::Following
+            && replica.confirmed().subscription() == subscription
+            && replica.confirmed().len() == keys.len()
+            && keys
+                .iter()
+                .all(|&key| matches!(replica.confirmed().snapshot(key), Lookup::Known(_)))
+        {
+            return;
+        }
+        assert!(
+            started.elapsed() < MOVEMENT_WAIT,
+            "真实区域供给护栏超限：cycle={cycle} center={center:?} elapsed={:?} expected={} confirmed={} state={:?} stats={:?}",
+            started.elapsed(),
+            keys.len(),
+            replica.confirmed().len(),
+            replica.state(),
+            replica.stats(),
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 // 同一订阅移动后，完整确认邻域供给真实网格，生成与显示共用计算线程预算。
 #[test]
 fn moving_confirmed_neighborhoods_supply_real_meshes_on_shared_compute_pool() {
@@ -201,24 +238,10 @@ fn moving_confirmed_neighborhoods_supply_real_meshes_on_shared_compute_pool() {
             .request(GROUP, center, 1, input_halo(), 0, 0)
             .unwrap();
         assert_eq!(subscription.serial(), NonZeroU64::MIN);
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            app.update();
-            let session = app.world().resource::<ClientSession>();
-            assert_eq!(session.status(), ConnectionStatus::Online);
-            let replica = session.replica(GROUP).unwrap();
-            if replica.state() == SyncState::Following
-                && replica.confirmed().subscription() == subscription
-                && replica.confirmed().len() == keys.len()
-                && keys
-                    .iter()
-                    .all(|&key| matches!(replica.confirmed().snapshot(key), Lookup::Known(_)))
-            {
-                break;
-            }
-            assert!(Instant::now() < deadline, "真实区域供给未及时完成");
-            thread::sleep(Duration::from_millis(1));
-        }
+        // 同一次移动的供给与提取共用绝对护栏，阶段进展不续期。
+        let started = Instant::now();
+        let deadline = started + MOVEMENT_WAIT;
+        await_supply(&mut app, subscription, &keys, center, cycle, started);
         let view = Arc::clone(confirmed(&app));
         assert_eq!(view.len(), keys.len());
         let session = app.world().resource::<ClientSession>();
@@ -234,13 +257,28 @@ fn moving_confirmed_neighborhoods_supply_real_meshes_on_shared_compute_pool() {
         loop {
             app.update();
             let display = app.world().resource::<NaturalDisplay>();
+            assert!(
+                display.fault().is_none(),
+                "自然显示进入故障：cycle={cycle} center={center:?} fault={:?} stats={:?}",
+                display.fault(),
+                display.stats(),
+            );
             if targets
                 .iter()
                 .all(|&target| matches!(display.displayed(target), Lookup::Known(_)))
             {
                 break;
             }
-            assert!(Instant::now() < deadline, "真实自然曲面未及时构建");
+            assert!(
+                Instant::now() < deadline,
+                "真实自然曲面护栏超限：cycle={cycle} center={center:?} elapsed={:?} stats={:?} targets={:?}",
+                started.elapsed(),
+                display.stats(),
+                targets
+                    .iter()
+                    .map(|&key| (key, display.issue(key)))
+                    .collect::<Vec<_>>(),
+            );
             thread::sleep(Duration::from_millis(1));
         }
         let display = app.world().resource::<NaturalDisplay>();

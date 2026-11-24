@@ -45,15 +45,13 @@ struct Gate {
 impl Gate {
     fn wait(&self) {
         let _ = self.started.send(());
-        let mut open = self.open.lock().unwrap();
-        while !*open {
-            let (guard, timeout) = self
-                .wake
-                .wait_timeout(open, Duration::from_secs(5))
-                .unwrap();
-            open = guard;
-            assert!(!timeout.timed_out() || *open, "生成任务门闩未及时释放");
-        }
+        let (open, timeout) = self
+            .wake
+            .wait_timeout_while(self.open.lock().unwrap(), Duration::from_secs(5), |open| {
+                !*open
+            })
+            .unwrap();
+        assert!(*open, "生成任务门闩护栏超限：wait={timeout:?}");
     }
     fn release(&self) {
         *self.open.lock().unwrap_or_else(PoisonError::into_inner) = true;
@@ -514,23 +512,31 @@ fn connection(messages: usize) -> (LocalClient, net::LocalServer) {
     })
 }
 
+#[track_caller]
 fn accept_after_retirement(
     handle: &host::ServerHandle,
     mut transport: LocalServer,
 ) -> ConnectionReceipt {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let started = Instant::now();
+    let deadline = started + ASYNC_WAIT;
     loop {
         match handle.acceptor().accept(transport) {
             Ok(receipt) => return receipt,
             Err(AcceptRejected::Full(returned)) => transport = returned,
             Err(AcceptRejected::Closed(_)) => panic!("仍在运行的宿主应接纳新会话"),
         }
-        assert!(Instant::now() < deadline, "退役连接的责任槽未归还");
+        assert!(
+            Instant::now() < deadline,
+            "退役连接责任槽等待护栏超限：site={} elapsed={:?} limit={ASYNC_WAIT:?}",
+            std::panic::Location::caller(),
+            started.elapsed(),
+        );
         thread::sleep(Duration::from_millis(1));
     }
 }
 
 const VIEW_GROUP: GroupId = GroupId(0);
+const ASYNC_WAIT: Duration = Duration::from_secs(10);
 
 fn adopt_ready(mut client: ResMut<'_, ClientSession>) {
     let groups: Vec<_> = client.group_ids().collect();
@@ -593,8 +599,10 @@ fn confirmed(app: &App) -> &Arc<ConfirmedView> {
         .unwrap()
         .confirmed()
 }
+#[track_caller]
 fn await_view(app: &mut App, group: GroupId, sub: SubscriptionId, keys: &[ChunkKey]) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let started = Instant::now();
+    let deadline = started + ASYNC_WAIT;
     loop {
         app.update();
         let session = app.world().resource::<ClientSession>();
@@ -616,7 +624,11 @@ fn await_view(app: &mut App, group: GroupId, sub: SubscriptionId, keys: &[ChunkK
         }
         assert!(
             Instant::now() < deadline,
-            "服务端未及时供给目标目录：expected={keys:?} actual={:?}",
+            "目录供给护栏超限：site={} elapsed={:?} group={group:?} subscription={sub:?} state={:?} stats={:?} expected={keys:?} actual={:?}",
+            std::panic::Location::caller(),
+            started.elapsed(),
+            replica.state(),
+            replica.stats(),
             replica
                 .confirmed()
                 .chunks()
@@ -808,13 +820,15 @@ fn interest_pair(
     (app, handle, evidence, receipt)
 }
 
+#[track_caller]
 fn await_interest_result(
     app: &mut App,
     evidence: &InterestEvidence,
     subscription: SubscriptionId,
     version: u64,
 ) -> net::InterestResponse {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let started = Instant::now();
+    let deadline = started + ASYNC_WAIT;
     loop {
         app.update();
         let client = app.world().resource::<ClientSession>();
@@ -833,7 +847,13 @@ fn await_interest_result(
         {
             return response;
         }
-        assert!(Instant::now() < deadline, "观察请求未得到目标版本结果");
+        assert!(
+            Instant::now() < deadline,
+            "观察结果护栏超限：site={} elapsed={:?} subscription={subscription:?} version={version} received={:?}",
+            std::panic::Location::caller(),
+            started.elapsed(),
+            evidence.received_results.lock().unwrap(),
+        );
         thread::sleep(Duration::from_millis(1));
     }
 }
@@ -857,15 +877,27 @@ fn corrupted_cache(snapshot: &ChunkSnapshot) -> Arc<ChunkSnapshot> {
     )
 }
 
+#[track_caller]
 fn await_cache_install(app: &mut App, evidence: &CacheEvidence, batch: net::BatchId) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !evidence.installed.lock().unwrap().contains(&batch) {
+    let started = Instant::now();
+    let deadline = started + ASYNC_WAIT;
+    let installed = || evidence.installed.lock().unwrap().contains(&batch);
+    while !installed() {
         app.update();
         assert_eq!(
             app.world().resource::<ClientSession>().status(),
             ConnectionStatus::Online
         );
-        assert!(Instant::now() < deadline, "缓存采用回执未送达服务端");
+        if installed() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "缓存采用回执护栏超限：site={} elapsed={:?} batch={batch:?} installed={:?}",
+            std::panic::Location::caller(),
+            started.elapsed(),
+            evidence.installed.lock().unwrap(),
+        );
         thread::sleep(Duration::from_millis(1));
     }
 }
