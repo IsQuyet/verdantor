@@ -23,5 +23,9 @@ voxel = { path = "../voxel" }
 proptest.workspace = true
 tracing-subscriber.workspace = true
 
+[[test]]
+name = "contracts"
+path = "tests/contracts/mod.rs"
+
 [lints]
 workspace = true

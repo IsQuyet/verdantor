@@ -1,70 +1,24 @@
-//! 内容编译的确定性、诊断、产物校验和解释上下文黑盒验证。
-
 use std::{num::NonZeroU8, sync::Arc};
 
 use content::{
     CompileError, CompiledContent, ContentChunk, ContentRuleError, DefinitionBody,
-    DefinitionChange, LiquidForm, LiquidState, Manifest, PackSource, SOURCE_FORMAT_VERSION,
-    StableName, compile, definitions_schema, manifest_schema,
+    DefinitionChange, LiquidForm, LiquidState, PackSource, StableName, compile, definitions_schema,
+    manifest_schema,
 };
 use proptest::prelude::*;
 use voxel::{BlockId, ChunkData, LiquidId, NaturalId, NaturalSample, SampleRules, VoxelSample};
 
-fn pack(id: &str, dependencies: &[&str], definitions: Vec<DefinitionChange>) -> PackSource {
-    PackSource {
-        manifest: Manifest {
-            format_version: SOURCE_FORMAT_VERSION,
-            id: id.to_owned(),
-            dependencies: dependencies
-                .iter()
-                .map(|value| (*value).to_owned())
-                .collect(),
-        },
-        definitions,
-    }
-}
-fn natural(id: &str) -> DefinitionChange {
-    DefinitionChange::Define {
-        id: id.to_owned(),
-        definition: DefinitionBody::Natural { appearance: None },
-    }
-}
-fn water(max_level: u8) -> DefinitionBody {
-    DefinitionBody::Liquid {
-        max_level: NonZeroU8::new(max_level).unwrap(),
-    }
-}
-fn base() -> PackSource {
-    pack(
-        "base",
-        &[],
-        vec![
-            natural("base:rock"),
-            natural("base:soil"),
-            DefinitionChange::Define {
-                id: "base:water".to_owned(),
-                definition: water(8),
-            },
-        ],
-    )
-}
-fn replacement(id: &str, after: &str, max_level: u8) -> PackSource {
-    pack(
-        id,
-        &[after],
-        vec![DefinitionChange::Replace {
-            id: "base:water".to_owned(),
-            after: after.to_owned(),
-            definition: water(max_level),
-        }],
-    )
-}
+use super::fixtures::{base_pack, define, natural, pack, replacement, water};
 
 // 包与定义排列保持内容身份、规范产物和自然材料编号一致。
 #[test]
 fn pack_and_definition_order_preserve_identity_and_artifact() {
-    let a = pack("a", &[], vec![natural("a:rock"), natural("a:soil")]);
-    let b = base();
+    let a = pack(
+        "a",
+        &[],
+        vec![natural("a:rock", None), natural("a:soil", None)],
+    );
+    let b = base_pack();
     let c = replacement("override", "base", 4);
     let expected = compile(&[a.clone(), b.clone(), c.clone()]).unwrap();
     for order in [
@@ -93,7 +47,7 @@ fn pack_and_definition_order_preserve_identity_and_artifact() {
 // 液体状态按类型与固定属性顺序展开，编号零保留为空。
 #[test]
 fn liquid_states_expand_in_fixed_order_and_reserve_zero() {
-    let compiled = compile(&[base()]).unwrap();
+    let compiled = compile(&[base_pack()]).unwrap();
     let name = StableName::new("base:water").unwrap();
     assert_eq!(compiled.natural_name(NaturalId(0)), None);
     assert_eq!(compiled.liquid_state(LiquidId(0)), None);
@@ -115,7 +69,7 @@ fn liquid_states_expand_in_fixed_order_and_reserve_zero() {
 #[test]
 fn explicit_override_chains_resolve_and_competing_overrides_fail() {
     let expected = compile(&[
-        base(),
+        base_pack(),
         replacement("first", "base", 4),
         replacement("second", "first", 2),
     ])
@@ -128,14 +82,14 @@ fn explicit_override_chains_resolve_and_competing_overrides_fail() {
     assert_eq!(expected.liquid_state(LiquidId(6)), None);
     for inputs in [
         vec![
-            base(),
+            base_pack(),
             replacement("a", "base", 4),
             replacement("b", "base", 2),
         ],
         vec![
             replacement("b", "base", 2),
             replacement("a", "base", 4),
-            base(),
+            base_pack(),
         ],
     ] {
         assert!(matches!(
@@ -149,7 +103,7 @@ fn explicit_override_chains_resolve_and_competing_overrides_fail() {
 #[test]
 fn invalid_dependencies_duplicates_and_undeclared_overrides_are_rejected() {
     assert!(matches!(
-        compile(&[base(), base()]),
+        compile(&[base_pack(), base_pack()]),
         Err(CompileError::DuplicatePack(_))
     ));
     assert!(matches!(
@@ -161,13 +115,16 @@ fn invalid_dependencies_duplicates_and_undeclared_overrides_are_rejected() {
         Err(CompileError::DependencyCycle(_))
     ));
     assert!(matches!(
-        compile(&[base(), pack("a", &["base"], vec![natural("base:rock")])]),
+        compile(&[
+            base_pack(),
+            pack("a", &["base"], vec![natural("base:rock", None)])
+        ]),
         Err(CompileError::DuplicateDefinition { .. })
     ));
     let mut undeclared = replacement("a", "base", 4);
     undeclared.manifest.dependencies.clear();
     assert!(matches!(
-        compile(&[base(), undeclared]),
+        compile(&[base_pack(), undeclared]),
         Err(CompileError::UndeclaredOverride { .. })
     ));
     let missing_target = pack(
@@ -180,7 +137,7 @@ fn invalid_dependencies_duplicates_and_undeclared_overrides_are_rejected() {
         }],
     );
     assert!(matches!(
-        compile(&[base(), missing_target]),
+        compile(&[base_pack(), missing_target]),
         Err(CompileError::ConflictingOverride { actual: None, .. })
     ));
 }
@@ -188,7 +145,7 @@ fn invalid_dependencies_duplicates_and_undeclared_overrides_are_rejected() {
 // 产物往返保留内容身份，加载时校验摘要、版本和重复定义。
 #[test]
 fn artifact_loading_validates_digest_version_and_duplicates() {
-    let compiled = compile(&[base()]).unwrap();
+    let compiled = compile(&[base_pack()]).unwrap();
     let bytes = compiled.artifact_json().unwrap();
     let loaded = CompiledContent::from_artifact_json(&bytes).unwrap();
     assert_eq!(loaded.id(), compiled.id());
@@ -220,14 +177,18 @@ fn artifact_loading_validates_digest_version_and_duplicates() {
 // 绑定的旧快照保留原内容解释，共存检查拒绝自然材料含水及未知方块、液体编号。
 #[test]
 fn bound_chunks_retain_old_content_and_validate_sample_coexistence() {
-    let old = Arc::new(compile(&[base()]).unwrap());
+    let old = Arc::new(compile(&[base_pack()]).unwrap());
     let rock = old.natural_id("base:rock").unwrap();
     let data = ChunkData::uniform(VoxelSample {
         natural: NaturalSample::saturated(rock),
         ..VoxelSample::AIR
     });
     let bound = ContentChunk::new(Arc::clone(&old), data).unwrap();
-    let current = compile(&[base(), pack("additional", &[], vec![natural("base:a")])]).unwrap();
+    let current = compile(&[
+        base_pack(),
+        pack("additional", &[], vec![natural("base:a", None)]),
+    ])
+    .unwrap();
     assert_ne!(old.id(), current.id());
     assert_ne!(old.natural_id("base:rock"), current.natural_id("base:rock"));
     let sample = bound.data().uniform_value().unwrap();
@@ -287,10 +248,7 @@ fn source_parsing_and_schema_share_declarations_and_reject_unknown_fields() {
 #[test]
 fn liquid_state_expansion_rejects_nonempty_id_overflow() {
     let definitions = (0..129)
-        .map(|index| DefinitionChange::Define {
-            id: format!("base:liquid-{index}"),
-            definition: water(255),
-        })
+        .map(|index| define(&format!("base:liquid-{index}"), water(255)))
         .collect();
     assert!(matches!(
         compile(&[pack("base", &[], definitions)]),
@@ -298,17 +256,47 @@ fn liquid_state_expansion_rejects_nonempty_id_overflow() {
     ));
 }
 
+fn check_input_permutations(
+    reverse_packs: bool,
+    rotation: usize,
+    reverse_definitions: bool,
+) -> Result<(), TestCaseError> {
+    let mut inputs = vec![
+        base_pack(),
+        pack(
+            "extra",
+            &[],
+            vec![natural("extra:a", None), natural("extra:b", None)],
+        ),
+        replacement("replace", "base", 4),
+    ];
+    let expected = compile(&inputs).unwrap();
+    if reverse_packs {
+        inputs.reverse();
+    }
+    inputs.rotate_left(rotation);
+    if reverse_definitions {
+        for pack in &mut inputs {
+            pack.definitions.reverse();
+        }
+    }
+    let actual = compile(&inputs).unwrap();
+    prop_assert_eq!(actual.id(), expected.id());
+    prop_assert_eq!(
+        actual.artifact_json().unwrap(),
+        expected.artifact_json().unwrap()
+    );
+    Ok(())
+}
+
 proptest! {
     // 输入顺序和定义排列保持规范身份与产物一致。
     #[test]
-    fn input_permutations_preserve_canonical_identity(reverse_packs in any::<bool>(), rotation in 0_usize..3, reverse_definitions in any::<bool>()) {
-        let mut inputs = vec![base(), pack("extra", &[], vec![natural("extra:a"), natural("extra:b")]), replacement("replace", "base", 4)];
-        let expected = compile(&inputs).unwrap();
-        if reverse_packs { inputs.reverse(); }
-        inputs.rotate_left(rotation);
-        if reverse_definitions { for pack in &mut inputs { pack.definitions.reverse(); } }
-        let actual = compile(&inputs).unwrap();
-        prop_assert_eq!(actual.id(), expected.id());
-        prop_assert_eq!(actual.artifact_json().unwrap(), expected.artifact_json().unwrap());
+    fn input_permutations_preserve_canonical_identity(
+        reverse_packs in any::<bool>(),
+        rotation in 0_usize..3,
+        reverse_definitions in any::<bool>(),
+    ) {
+        check_input_permutations(reverse_packs, rotation, reverse_definitions)?;
     }
 }

@@ -1,5 +1,3 @@
-//! 格式版本、同源 Schema 和拒绝旧格式的黑盒合同。
-
 use content::{
     COMPILED_FORMAT_VERSION, CompileError, CompiledContent, DefinitionBody, DefinitionChange,
     PackSource, SOURCE_FORMAT_VERSION, compile, compiled_schema, definitions_schema,
