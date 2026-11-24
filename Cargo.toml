@@ -60,6 +60,7 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 imbl = "7.0.2"
 libc = "0.2.191"
 naga = { version = "30.0.2", features = ["wgsl-in"] }
+proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 process-wrap = { version = "10.0.1", default-features = false, features = ["std", "job-object", "process-group"] }
 proptest = "1.12.0"
 rayon = "1.12.0"
@@ -67,6 +68,7 @@ schemars = "1.0.0"
 semver = "1.0.28"
 serde = { version = "1.0.0", features = ["derive"] }
 serde_json = "1.0.0"
+syn = { version = "2.0.119", features = ["full", "visit"] }
 tempfile = "3.27.0"
 toml_edit = "0.25.19"
 tracing = "0.1.44"

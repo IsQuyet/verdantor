@@ -5,6 +5,8 @@ pub(super) enum TaskError {
     InvalidInput(&'static str),
     Profiling(String),
     Issue(String),
+    AstGrep(String),
+    SourceLoc(String),
     IssueCreateUncertain {
         detail: String,
     },
@@ -52,7 +54,10 @@ impl fmt::Display for TaskError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidInput(usage) => formatter.write_str(usage),
-            Self::Profiling(message) | Self::Issue(message) => formatter.write_str(message),
+            Self::Profiling(message)
+            | Self::Issue(message)
+            | Self::AstGrep(message)
+            | Self::SourceLoc(message) => formatter.write_str(message),
             Self::IssueCreateUncertain { detail } => write!(
                 formatter,
                 "创建结果不确定：{detail}；输入已保留，请先查证远端，未自动重试"
@@ -99,6 +104,8 @@ impl Error for TaskError {
             Self::InvalidInput(_)
             | Self::Profiling(_)
             | Self::Issue(_)
+            | Self::AstGrep(_)
+            | Self::SourceLoc(_)
             | Self::IssueCreateUncertain { .. }
             | Self::IssueCreatedUnverified { .. }
             | Self::IssueRemoteSucceededLocalFailed { .. }

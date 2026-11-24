@@ -14,10 +14,12 @@ libc.workspace = true
 blake3.workspace = true
 csv.workspace = true
 fs2.workspace = true
+proc-macro2.workspace = true
 process-wrap.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde-saphyr = "2.2.0"
 serde_json.workspace = true
+syn.workspace = true
 toml_edit.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 

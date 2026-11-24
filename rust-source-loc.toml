@@ -1,0 +1,5 @@
+# 仅为需要长期保留的单一职责大文件添加精确例外。
+# [[allow]]
+# path = "crates/example/src/table.rs"
+# category = "production"
+# reason = "此文件集中保存不可拆分的固定查找表。"

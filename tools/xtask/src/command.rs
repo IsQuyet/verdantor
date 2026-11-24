@@ -6,7 +6,7 @@ use std::{
 
 use crate::error::TaskError;
 
-const USAGE: &str = "cargo xtask verify-package -p <package> --path <workspace-relative-path>...\ncargo xtask ast-grep\ncargo xtask profile doctor|run|capture --help\ncargo xtask issue note|preview|search|create|link --help";
+const USAGE: &str = "cargo xtask verify-package -p <package> --path <workspace-relative-path>...\ncargo xtask ast-grep [-p|--package <package>]\ncargo xtask source-loc [-p|--package <package>]\ncargo xtask profile doctor|run|capture --help\ncargo xtask issue note|preview|search|create|link --help";
 
 #[derive(Debug, Eq, PartialEq)]
 struct CommandSpec {
@@ -20,7 +20,8 @@ enum Task {
         package: OsString,
         paths: Vec<OsString>,
     },
-    AstGrep,
+    AstGrep(Option<OsString>),
+    SourceLoc(Option<OsString>),
     Profile(Vec<OsString>),
     Issue(Vec<OsString>),
 }
@@ -34,7 +35,14 @@ pub(super) fn run(args: &[OsString]) -> Result<(), TaskError> {
         Task::VerifyPackage { package, paths } => {
             run_commands(&workspace_root(), package_commands(&package, &paths))
         }
-        Task::AstGrep => run_commands(&workspace_root(), ast_grep_commands()),
+        Task::AstGrep(package) => {
+            let workspace_root = workspace_root();
+            let scan_path = crate::ast_grep::scan_path(&workspace_root, package.as_deref())
+                .map_err(TaskError::AstGrep)?;
+            run_commands(&workspace_root, ast_grep_commands(&scan_path))
+        }
+        Task::SourceLoc(package) => crate::source_loc::run(&workspace_root(), package.as_deref())
+            .map_err(TaskError::SourceLoc),
         Task::Profile(args) => crate::profiling::run(&workspace_root(), &args),
         Task::Issue(args) => {
             let directory = std::env::current_dir().map_err(|error| {
@@ -54,9 +62,37 @@ fn parse(args: &[OsString]) -> Result<Task, TaskError> {
         Some("verify-package") => parse_verify_package(&args[1..]),
         Some("profile") => Ok(Task::Profile(args[1..].to_vec())),
         Some("issue") => Ok(Task::Issue(args[1..].to_vec())),
-        Some("ast-grep") if args.len() == 1 => Ok(Task::AstGrep),
-        Some("ast-grep") if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") => {
-            Ok(Task::Help)
+        Some("ast-grep") => parse_ast_grep(&args[1..]),
+        Some("source-loc") => parse_source_loc(&args[1..]),
+        _ => Err(TaskError::InvalidInput(USAGE)),
+    }
+}
+
+fn parse_source_loc(args: &[OsString]) -> Result<Task, TaskError> {
+    match args {
+        [] => Ok(Task::SourceLoc(None)),
+        [flag] if flag == "--help" || flag == "-h" => Ok(Task::Help),
+        [flag, package] if flag == "-p" || flag == "--package" => {
+            let package = package
+                .to_str()
+                .filter(|package| !package.is_empty() && !package.starts_with('-'))
+                .ok_or(TaskError::InvalidInput(USAGE))?;
+            Ok(Task::SourceLoc(Some(package.into())))
+        }
+        _ => Err(TaskError::InvalidInput(USAGE)),
+    }
+}
+
+fn parse_ast_grep(args: &[OsString]) -> Result<Task, TaskError> {
+    match args {
+        [] => Ok(Task::AstGrep(None)),
+        [flag] if flag == "--help" || flag == "-h" => Ok(Task::Help),
+        [flag, package] if flag == "-p" || flag == "--package" => {
+            let package = package
+                .to_str()
+                .filter(|package| !package.is_empty() && !package.starts_with('-'))
+                .ok_or(TaskError::InvalidInput(USAGE))?;
+            Ok(Task::AstGrep(Some(package.into())))
         }
         _ => Err(TaskError::InvalidInput(USAGE)),
     }
@@ -162,7 +198,7 @@ fn package_commands(package: &OsStr, paths: &[OsString]) -> Vec<CommandSpec> {
     ]
 }
 
-fn ast_grep_commands() -> Vec<CommandSpec> {
+fn ast_grep_commands(scan_path: &OsStr) -> Vec<CommandSpec> {
     vec![
         CommandSpec {
             program: "ast-grep".into(),
@@ -174,7 +210,7 @@ fn ast_grep_commands() -> Vec<CommandSpec> {
                 "scan".into(),
                 "--config".into(),
                 "sgconfig.yml".into(),
-                ".".into(),
+                scan_path.to_owned(),
             ],
         },
     ]
@@ -266,14 +302,75 @@ mod tests {
         );
     }
 
-    // ast-grep 规则测试先于仓库扫描，两个步骤固定使用根配置。
+    // ast-grep 规则回归始终先运行，扫描路径由 package 选择决定。
     #[test]
-    fn ast_grep_commands_test_rules_before_scanning() {
-        let commands = ast_grep_commands();
+    fn ast_grep_commands_preserve_rule_tests_and_scope_scan_path() {
+        let commands = ast_grep_commands(OsStr::new("crates/space"));
 
         assert_eq!(commands.len(), 2);
         assert_eq!(commands[0].args, ["test", "--config", "sgconfig.yml"]);
-        assert_eq!(commands[1].args, ["scan", "--config", "sgconfig.yml", "."]);
+        assert_eq!(
+            commands[1].args,
+            ["scan", "--config", "sgconfig.yml", "crates/space"]
+        );
+        assert_eq!(ast_grep_commands(OsStr::new("."))[1].args[3], ".");
+    }
+
+    // ast-grep package 参数支持两种写法，并拒绝缺值、重复参数和未知参数。
+    #[test]
+    fn ast_grep_package_arguments_are_optional_and_unambiguous() {
+        assert!(matches!(
+            parse(&["ast-grep".into()]),
+            Ok(Task::AstGrep(None))
+        ));
+        for flag in ["-p", "--package"] {
+            assert!(matches!(
+                parse(&["ast-grep".into(), flag.into(), "space".into()]),
+                Ok(Task::AstGrep(Some(package))) if package == "space"
+            ));
+        }
+        assert!(parse(&["ast-grep".into(), "-p".into()]).is_err());
+        assert!(
+            parse(&[
+                "ast-grep".into(),
+                "-p".into(),
+                "space".into(),
+                "--package".into(),
+                "mesh".into()
+            ])
+            .is_err()
+        );
+        assert!(parse(&["ast-grep".into(), "--unknown".into()]).is_err());
+    }
+
+    // source-loc 支持默认全 workspace 与可选 package 筛选。
+    #[test]
+    fn source_loc_package_arguments_are_optional_and_unambiguous() {
+        assert!(matches!(
+            parse(&["source-loc".into()]),
+            Ok(Task::SourceLoc(None))
+        ));
+        for flag in ["-p", "--package"] {
+            assert!(matches!(
+                parse(&["source-loc".into(), flag.into(), "space".into()]),
+                Ok(Task::SourceLoc(Some(package))) if package == "space"
+            ));
+        }
+        assert!(matches!(
+            parse(&["source-loc".into(), "--help".into()]),
+            Ok(Task::Help)
+        ));
+        assert!(parse(&["source-loc".into(), "-p".into()]).is_err());
+        assert!(
+            parse(&[
+                "source-loc".into(),
+                "-p".into(),
+                "space".into(),
+                "--package".into(),
+                "mesh".into()
+            ])
+            .is_err()
+        );
     }
 
     // 子命令非零退出时任务入口必须保留失败状态。
