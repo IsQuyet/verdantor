@@ -13,9 +13,7 @@ use compute::{ComputeExecutor, ComputeTask, SubmitError, TaskEvent, TaskInput};
 use tracing::{Dispatch, Event, Id, Subscriber, field::Visit, span};
 use tracing_subscriber::{Layer, Registry, layer::Context, prelude::*, registry::LookupSpan};
 
-use super::support::pool;
-
-const TIMEOUT: Duration = Duration::from_secs(5);
+use super::support::{COMPLETION_TIMEOUT as TIMEOUT, pool, receive};
 const TARGET: &str = "verdantor::profiling";
 
 #[derive(Default)]
@@ -117,19 +115,34 @@ impl Capture {
         Dispatch::new(Registry::default().with(self.clone()))
     }
 
+    #[track_caller]
     fn wait_for_enqueues(&self, count: usize) {
-        let deadline = Instant::now() + TIMEOUT;
-        while self
-            .0
-            .lock()
-            .unwrap()
-            .events
-            .iter()
-            .filter(|event| event.name == "compute.report_enqueue")
-            .count()
-            < count
-        {
-            assert!(Instant::now() < deadline, "回报入队事件超时");
+        let started = Instant::now();
+        loop {
+            let actual = self
+                .0
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .filter(|event| event.name == "compute.report_enqueue")
+                .count();
+            if actual >= count {
+                return;
+            }
+            assert!(
+                started.elapsed() < TIMEOUT,
+                "回报入队事件护栏超限：site={} elapsed={:?} expected={count} actual={actual} events={:?}",
+                std::panic::Location::caller(),
+                started.elapsed(),
+                self.0
+                    .lock()
+                    .unwrap()
+                    .events
+                    .iter()
+                    .map(|event| event.name)
+                    .collect::<Vec<_>>(),
+            );
             thread::yield_now();
         }
     }
@@ -257,16 +270,17 @@ fn scoped_context_propagates_and_waits_measure_monotonic_boundaries() {
                 .is_ok()
         );
     });
+    // 门闩和入队事件确定阶段；休眠只为真实等待度量建立已知下界。
     thread::sleep(Duration::from_millis(10));
     release.send(()).unwrap();
     capture.wait_for_enqueues(1);
     thread::sleep(Duration::from_millis(10));
     assert!(matches!(
-        executor.try_receive(),
-        Ok(TaskEvent::Completed {
+        receive(&executor),
+        TaskEvent::Completed {
             output: Err("业务失败"),
             ..
-        })
+        }
     ));
     assert_eq!(executor.accepted(), 0);
     assert!(executor.shutdown().wait().unwrap().is_empty());

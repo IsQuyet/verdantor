@@ -5,9 +5,36 @@ use std::{
     time::{Duration, Instant},
 };
 
+use compute::{ComputeExecutor, ComputeTask, TaskEvent};
+use crossbeam_channel::TryRecvError;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
+pub(super) const COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
 const ENTERED: &str = "VERDANTOR_COMPUTE_TEST_ENTERED::";
+
+#[track_caller]
+pub(super) fn receive<K: Copy + Send + 'static, T: ComputeTask>(
+    executor: &ComputeExecutor<K, T>,
+) -> TaskEvent<K, T::Output> {
+    let started = Instant::now();
+    loop {
+        match executor.try_receive() {
+            Ok(event) => return event,
+            Err(TryRecvError::Empty) if started.elapsed() < COMPLETION_TIMEOUT => {
+                thread::yield_now();
+            }
+            Err(error) => panic!(
+                "计算回报等待结束：site={} task_type={} elapsed={:?} limit={COMPLETION_TIMEOUT:?} receive={error:?} accepted={} remaining={} failed={}",
+                std::panic::Location::caller(),
+                std::any::type_name::<T>(),
+                started.elapsed(),
+                executor.accepted(),
+                executor.remaining(),
+                executor.is_failed(),
+            ),
+        }
+    }
+}
 
 pub(super) fn pool(threads: usize) -> Arc<ThreadPool> {
     Arc::new(

@@ -4,13 +4,11 @@ use std::{
     num::NonZeroUsize,
     sync::{Arc, Condvar, Mutex, PoisonError, mpsc},
     thread::{self, ThreadId},
-    time::{Duration, Instant},
 };
 
 use compute::{ComputeExecutor, ComputeTask, SubmitError, TaskEvent, TaskInput};
-use crossbeam_channel::TryRecvError;
 
-use super::support::{isolated, pool};
+use super::support::{COMPLETION_TIMEOUT, isolated, pool, receive};
 
 #[derive(Debug, Default)]
 struct Gate {
@@ -20,15 +18,14 @@ struct Gate {
 
 impl Gate {
     fn wait(&self) {
-        let mut open = self.open.lock().unwrap();
-        while !*open {
-            let (guard, timeout) = self
-                .wake
-                .wait_timeout(open, Duration::from_secs(5))
-                .unwrap();
-            open = guard;
-            assert!(!timeout.timed_out() || *open, "计算门闩未及时释放");
-        }
+        let (open, timeout) = self
+            .wake
+            .wait_timeout_while(self.open.lock().unwrap(), COMPLETION_TIMEOUT, |open| !*open)
+            .unwrap();
+        assert!(
+            *open,
+            "计算门闩护栏超限：limit={COMPLETION_TIMEOUT:?} wait={timeout:?}"
+        );
     }
     fn release(&self) {
         *self.open.lock().unwrap_or_else(PoisonError::into_inner) = true;
@@ -103,19 +100,6 @@ fn count(value: usize) -> NonZeroUsize {
     NonZeroUsize::new(value).unwrap()
 }
 
-fn receive<K: Copy + Send + 'static, T: ComputeTask>(
-    executor: &ComputeExecutor<K, T>,
-) -> TaskEvent<K, T::Output> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match executor.try_receive() {
-            Ok(event) => return event,
-            Err(TryRecvError::Empty) if Instant::now() < deadline => thread::yield_now(),
-            _ => panic!("任务回报未及时到达"),
-        }
-    }
-}
-
 // 执行与未消费回报都占容量且拒绝时保留标签和原输入。
 #[test]
 fn execution_and_unconsumed_results_hold_capacity_and_rejection_preserves_input() {
@@ -133,7 +117,7 @@ fn execution_and_unconsumed_results_hold_capacity_and_rejection_preserves_input(
             },
         ))
         .unwrap();
-    receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    receiver.recv_timeout(COMPLETION_TIMEOUT).unwrap();
     let rejected = executor.try_submit(TaskInput::new(22, job(2))).unwrap_err();
     assert!(matches!(rejected, SubmitError::Full(_)));
     let input = rejected.into_input();
@@ -213,7 +197,7 @@ fn task_failure_preserves_keys_cancels_queued_work_and_rejects_new_input() {
             },
         ))
         .unwrap();
-    receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    receiver.recv_timeout(COMPLETION_TIMEOUT).unwrap();
     executor.try_submit(TaskInput::new(20, job(2))).unwrap();
     drop(release);
     let mut failed = false;
@@ -257,7 +241,7 @@ fn shutdown_inside_the_pool_returns_a_receipt_for_waiting_outside() {
         sender.send(shutdown).unwrap();
     });
     let events = receiver
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(COMPLETION_TIMEOUT)
         .unwrap()
         .wait()
         .unwrap();
@@ -315,7 +299,7 @@ fn shutdown_releases_the_last_scratch_reference_inside_the_panic_boundary() {
             .try_submit(TaskInput::new(7, CleanupJob { gate, started }))
             .is_ok()
     );
-    receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    receiver.recv_timeout(COMPLETION_TIMEOUT).unwrap();
     let shutdown = executor.shutdown();
     drop(release);
     let events = shutdown.wait().unwrap();
