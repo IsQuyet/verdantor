@@ -8,3 +8,8 @@
 path = "crates/mesh/src/marching_cubes/tables.rs"
 category = "production"
 reason = "由 generate_mc33.py 从上游生成的 MC33 静态查找表集合，单一职责且保留规范布局，不宜人为切碎。"
+
+[[allow]]
+path = "server/host/src/audit.rs"
+category = "production"
+reason = "单连接单轮持有账审计状态机 AuditRound 及其分阶段清理 Garbage 的高内聚实现，拆分会割裂同一协议状态机与 Stage 迁移逻辑。"

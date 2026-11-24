@@ -9,8 +9,9 @@ use worldgen::Generator;
 use crate::DisconnectReason;
 
 use super::{
-    prepare::{BatchFees, BatchShape, MemberFees, planning_extra, quote_costs, workspace_bytes},
-    state::{InitialSource, Reconciliation},
+    pending::InitialSource,
+    quote::{BatchFees, BatchShape, MemberFees, planning_extra, quote_costs, workspace_bytes},
+    state::Reconciliation,
 };
 
 /// 总限额与当前空闲额度分开，区分永久无法构造与等待其他在途批次退还额度。
