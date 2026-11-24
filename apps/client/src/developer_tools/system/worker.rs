@@ -464,13 +464,28 @@ mod tests {
         }
     }
 
+    #[track_caller]
     fn wait_for_snapshot(worker: &Worker) -> Snapshot {
         let started = Instant::now();
         loop {
-            if let Some(snapshot) = worker.latest().unwrap() {
-                return snapshot;
+            match worker.latest() {
+                Ok(Some(snapshot)) => return snapshot,
+                Ok(None) => {}
+                Err(fault) => panic!(
+                    "采样等待遇到故障：site={} elapsed={:?} fault={fault:?}",
+                    std::panic::Location::caller(),
+                    started.elapsed(),
+                ),
             }
-            assert!(started.elapsed() < Duration::from_secs(2));
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "采样等待护栏超限：site={} elapsed={:?} request={} stopped={} finished={}",
+                std::panic::Location::caller(),
+                started.elapsed(),
+                worker.shared.request.load(Ordering::Acquire),
+                worker.shared.stop.load(Ordering::Acquire),
+                worker.shared.finished.load(Ordering::Acquire),
+            );
             thread::yield_now();
         }
     }
