@@ -5,3 +5,4 @@ mod lifecycle;
 #[cfg(feature = "profiling")]
 mod profiling;
 mod support;
+mod waiting;

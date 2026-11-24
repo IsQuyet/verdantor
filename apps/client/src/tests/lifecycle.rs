@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::HashSet,
     ffi::OsString,
     num::NonZeroUsize,
     path::PathBuf,
@@ -33,9 +33,14 @@ use crate::{
     startup::start,
 };
 
-use super::headless::{
-    APPLICATION_RUN, MemoryInventory, gpu_limits, headless_integrated, settled_memory_inventory,
+use super::{
+    headless::{
+        APPLICATION_RUN, MemoryInventory, gpu_limits, headless_integrated, settled_memory_inventory,
+    },
+    waiting::{WaitGuard, WaitState},
 };
+
+const LIFECYCLE_WAIT: Duration = Duration::from_secs(30);
 
 fn empty_runtime(diagnostics: bool) -> (ClientRuntime, mpsc::Receiver<ShutdownReport>) {
     let run = WorldRun {
@@ -92,8 +97,8 @@ fn headless(mesher: NaturalView) -> (App, ServerHandle, mpsc::Receiver<ShutdownR
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../content/verdantor.base"),
         ]),
         smoke_frames: None,
-        // 快速生命周期回归显式使用32m，不借用产品的128m默认值。
-        view_distance: crate::config::ViewDistance::new(32.0).unwrap(),
+        // 一层显示范围覆盖跨块移动与回填；输入仍由正式边带合同完整扩展。
+        view_distance: ViewDistance::new(f64::from(CHUNK_EDGE_U8) * CELL_EDGE_METERS).unwrap(),
         mesher,
         shading: ShadingMode::Content,
         ..Options::parse([]).unwrap().unwrap()
@@ -105,6 +110,7 @@ fn headless_options(options: &Options) -> (App, ServerHandle, mpsc::Receiver<Shu
     headless_integrated(App::new(), options, start(options).unwrap())
 }
 
+#[track_caller]
 fn await_position(app: &mut App, center: [i64; 3]) {
     let radius = u64::try_from(
         app.world()
@@ -117,43 +123,47 @@ fn await_position(app: &mut App, center: [i64; 3]) {
     .unwrap();
     let center_key = ChunkKey::new(SpaceId(1), center).unwrap();
     let keys: Vec<_> = ChunkRange::around(center_key, radius).keys().collect();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut wait = WaitGuard::new("区域确认与场景出现", LIFECYCLE_WAIT);
     loop {
         app.update();
-        let session = app.world().resource::<ClientSession>();
+        let mut query = app.world_mut().query::<&NaturalChunk>();
+        let world = app.world();
+        let session = world.resource::<ClientSession>();
         let replica = session.replica(GroupId(0)).unwrap();
         let view = replica.confirmed();
+        let missing = keys
+            .iter()
+            .filter(|&&key| !matches!(view.snapshot(key), voxel::Lookup::Known(_)))
+            .count();
         // 同一订阅允许分批进入，必须等待目标三轴目录完整，不能将旧视图同数量误判为移动完成。
         let confirmed = view.subscription() == replica.subscription()
             && replica.state() == SyncState::Following
             && view.len() == keys.len()
-            && keys
-                .iter()
-                .all(|&key| matches!(view.snapshot(key), voxel::Lookup::Known(_)));
-        let mut query = app.world_mut().query::<&NaturalChunk>();
-        if confirmed
-            && query
-                .iter(app.world())
-                .any(|chunk| chunk.0.coords()[0] >= center[0])
-        {
+            && missing == 0;
+        let visible = query.iter(world).count();
+        let position_visible = query
+            .iter(world)
+            .any(|chunk| chunk.0.coords()[0] >= center[0]);
+        if wait.check(Instant::now(), wait_state(app, confirmed && position_visible), || {
+            format!(
+                "center={center:?} expected={} confirmed={} missing={missing} state={:?} subscription={:?} adopted={:?} visible={visible} position_visible={position_visible} flow={:?}",
+                keys.len(),
+                view.len(),
+                replica.state(),
+                replica.subscription(),
+                view.subscription(),
+                world.resource::<ClientRuntime>().flow_snapshot(session, world.get_resource::<NaturalScene>()),
+            )
+        }) {
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "正式客户端系统没有完成区域移动和场景提交"
-        );
         thread::sleep(Duration::from_millis(1));
     }
 }
 
+#[track_caller]
 fn await_mode(app: &mut App, mode: NaturalView) {
-    const FLOW_SAMPLE_CAPACITY: usize = 16;
-    const FLOW_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
-
-    let started = Instant::now();
-    let deadline = started + Duration::from_secs(30);
-    let mut sampled_at = Duration::ZERO;
-    let mut flow_history = VecDeque::with_capacity(FLOW_SAMPLE_CAPACITY);
+    let mut wait = WaitGuard::new("显示模式与资产回收", LIFECYCLE_WAIT);
     loop {
         app.update();
         let mut query = app
@@ -180,19 +190,6 @@ fn await_mode(app: &mut App, mode: NaturalView) {
             .count();
         let cpu = display.stats();
         let scene = world.resource::<NaturalScene>().stats();
-        let elapsed = started.elapsed();
-        if elapsed.saturating_sub(sampled_at) >= FLOW_SAMPLE_INTERVAL {
-            if let Some(snapshot) = world.resource::<ClientRuntime>().flow_snapshot(
-                world.resource::<ClientSession>(),
-                Some(world.resource::<NaturalScene>()),
-            ) {
-                if flow_history.len() == FLOW_SAMPLE_CAPACITY {
-                    flow_history.pop_front();
-                }
-                flow_history.push_back((elapsed, snapshot));
-            }
-            sampled_at = elapsed;
-        }
         let ready = cpu.meshes
             == world
                 .resource::<ClientRuntime>()
@@ -215,19 +212,37 @@ fn await_mode(app: &mut App, mode: NaturalView) {
                 ) && meshes.get(&mesh.0).is_some()
                     && materials.get(&material.0).is_some()
             });
-        if ready {
+        if wait.check(Instant::now(), wait_state(app, ready), || {
+            format!(
+                "mode={mode:?} nonempty={nonempty} cpu={cpu:?} scene={scene:?} flow={:?}",
+                world.resource::<ClientRuntime>().flow_snapshot(
+                    world.resource::<ClientSession>(),
+                    Some(world.resource::<NaturalScene>()),
+                ),
+            )
+        }) {
             assert_scene_assets(app, mode);
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "正式系统未完成显示模式切换和资产组回收，mode={mode:?} nonempty={nonempty} cpu={cpu:?} scene={scene:?} flow={:?} history={flow_history:?}",
-            world.resource::<ClientRuntime>().flow_snapshot(
-                world.resource::<ClientSession>(),
-                Some(world.resource::<NaturalScene>()),
-            )
-        );
         thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn wait_state(app: &App, ready: bool) -> WaitState {
+    if let Some(exit) = app.should_exit() {
+        return WaitState::Failed(format!("应用已退出：{exit:?}"));
+    }
+    let session = app.world().resource::<ClientSession>();
+    if let replica::ConnectionStatus::Failed(fault) = session.status() {
+        return WaitState::Failed(format!("连接故障：{fault:?}"));
+    }
+    match app.world().resource::<ClientRuntime>().display() {
+        None => WaitState::Failed("显示域已退出".to_owned()),
+        Some(display) => match display.fault() {
+            Some(fault) => WaitState::Failed(format!("显示域故障：{fault:?}")),
+            None if ready => WaitState::Ready,
+            None => WaitState::Pending,
+        },
     }
 }
 
@@ -897,19 +912,25 @@ fn known_empty_range_reaches_capture_without_faking_gpu_readback() {
         .world_mut()
         .query_filtered::<&mut Transform, With<FlyCamera>>();
     cameras.single_mut(app.world_mut()).unwrap().translation = Vec3::new(0.0, 256.0, 0.0);
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut wait = WaitGuard::new("已知空范围截图阶段", LIFECYCLE_WAIT);
     loop {
         app.update();
         let mut captures = app
             .world_mut()
             .query::<&bevy::render::view::screenshot::Screenshot>();
-        if captures.iter(app.world()).count() == 1 {
+        let count = captures.iter(app.world()).count();
+        if wait.check(Instant::now(), wait_state(&app, count == 1), || {
+            let world = app.world();
+            format!(
+                "captures={count} flow={:?}",
+                world.resource::<ClientRuntime>().flow_snapshot(
+                    world.resource::<ClientSession>(),
+                    world.get_resource::<NaturalScene>(),
+                ),
+            )
+        }) {
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "完整空范围未能进入独立的截图验收阶段"
-        );
         thread::sleep(Duration::from_millis(1));
     }
     let display = app
@@ -1251,15 +1272,25 @@ fn camera_movement_updates_scenes_from_confirmed_data_in_the_same_subscription()
         .confirmed()
         .subscription();
     assert_eq!(first, second);
+    let display_range = ChunkRange::around(
+        ChunkKey::new(SpaceId(1), [4, 0, 0]).unwrap(),
+        u64::try_from(
+            app.world()
+                .resource::<ClientRuntime>()
+                .view_distance()
+                .radius(),
+        )
+        .unwrap(),
+    );
     let mut chunks = app.world_mut().query::<&NaturalChunk>();
     assert!(
         chunks
             .iter(app.world())
-            .all(|chunk| (2..=6).contains(&chunk.0.coords()[0]))
+            .all(|chunk| display_range.contains(chunk.0))
     );
     let departed: Vec<_> = old_groups
         .into_iter()
-        .filter(|group| group.key.coords()[0] < 2)
+        .filter(|group| !display_range.contains(group.key))
         .collect();
     assert!(!departed.is_empty());
     for group in departed {
