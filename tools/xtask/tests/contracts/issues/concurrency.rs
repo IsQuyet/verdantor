@@ -1,31 +1,41 @@
 use std::{
     fs,
     path::PathBuf,
-    process::{Child, Output, Stdio},
+    process::Output,
     thread,
     time::{Duration, Instant},
 };
 
+use crate::support::process_watchdog;
+
 use super::support::{Fixture, stderr};
 
 struct Running {
-    child: Option<Child>,
+    child: Option<process_watchdog::Running>,
     release: PathBuf,
 }
 
 impl Running {
+    fn interrupt_root(&mut self) -> std::process::ExitStatus {
+        self.child
+            .as_mut()
+            .unwrap()
+            .terminate_root(Duration::from_secs(10))
+            .unwrap_or_else(|error| panic!("issue publication root interruption failed: {error}"))
+    }
+
     fn finish(mut self) -> Output {
-        self.child.take().unwrap().wait_with_output().unwrap()
+        self.child
+            .take()
+            .unwrap()
+            .finish(Duration::from_mins(1))
+            .unwrap_or_else(|error| panic!("issue publication subprocess watchdog failed: {error}"))
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         let _ = fs::write(&self.release, "release on cleanup");
-        if let Some(child) = &mut self.child {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
     }
 }
 
@@ -45,9 +55,8 @@ fn publication_locks_are_per_note_and_nonblocking() {
     let second = fixture.note();
     let release = fixture.tools.join("release");
     let mut command = fixture.create_command(&first, "none", &[]);
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let first_run = Running {
-        child: Some(command.spawn().unwrap()),
+        child: Some(process_watchdog::Running::spawn(&mut command, "first issue create").unwrap()),
         release: release.clone(),
     };
     wait_until(|| fixture.tools.join("send-waiting").exists());
@@ -67,9 +76,8 @@ fn publication_locks_are_per_note_and_nonblocking() {
         1
     );
     let mut command = fixture.create_command(&second, "none", &[]);
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let second_run = Running {
-        child: Some(command.spawn().unwrap()),
+        child: Some(process_watchdog::Running::spawn(&mut command, "second issue create").unwrap()),
         release: release.clone(),
     };
     wait_until(|| {
@@ -101,20 +109,21 @@ fn interrupted_publication_can_only_resume_through_the_recovery_contract() {
         let note = fixture.note();
         let release = fixture.tools.join("release");
         let mut command = fixture.create_command(&note, "none", &[]);
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut running = Running {
-            child: Some(command.spawn().unwrap()),
+            child: Some(
+                process_watchdog::Running::spawn(&mut command, "interrupted issue create").unwrap(),
+            ),
             release: release.clone(),
         };
         wait_until(|| fixture.tools.join(marker).exists());
         let before = note.record();
         assert_eq!(before["state"]["status"], "publishing");
         assert_eq!(!before["state"]["known"].is_null(), identity_known);
-        running.child.as_mut().unwrap().kill().unwrap();
-        let output = running.finish();
-        assert!(!output.status.success());
+        assert!(!running.interrupt_root().success());
         fs::write(&release, "end orphaned fake gh").unwrap();
         wait_until(|| fixture.tools.join("sender-released").exists());
+        let output = running.finish();
+        assert!(!output.status.success());
         assert_eq!(note.record(), before);
         fs::write(fixture.tools.join("mode"), "ok").unwrap();
         let blocked = fixture.create_command(&note, "none", &[]).output().unwrap();

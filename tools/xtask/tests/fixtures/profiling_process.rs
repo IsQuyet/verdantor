@@ -25,6 +25,33 @@ fn main() {
         }
         return;
     }
+    if args.first().is_some_and(|arg| arg == "--outer-normal") {
+        println!("watchdog normal stdout");
+        eprintln!("watchdog normal stderr");
+        return;
+    }
+    if args.first().is_some_and(|arg| arg == "--outer-descendant") {
+        println!("watchdog descendant stdout");
+        eprintln!("watchdog descendant stderr");
+        Command::new(&executable)
+            .arg("--descendant")
+            .spawn()
+            .unwrap();
+        wait_for(&root.join("heartbeat"));
+        return;
+    }
+    if args.first().is_some_and(|arg| arg == "--outer-hang") {
+        println!("watchdog hanging stdout");
+        eprintln!("watchdog hanging stderr");
+        Command::new(&executable)
+            .arg("--descendant")
+            .spawn()
+            .unwrap();
+        wait_for(&root.join("heartbeat"));
+        loop {
+            thread::sleep(Duration::from_secs(1));
+        }
+    }
     let mode = fs::read_to_string(root.join("mode")).unwrap();
     match executable.file_stem().unwrap().to_str().unwrap() {
         "git" => git(root, &args, &mode),

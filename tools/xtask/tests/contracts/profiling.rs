@@ -10,6 +10,8 @@ use std::{
 
 use serde_json::Value;
 
+use crate::support::process_watchdog;
+
 struct CompiledFixture {
     _directory: tempfile::TempDir,
     executable: PathBuf,
@@ -134,9 +136,11 @@ impl Fixture {
                 "--min-free-bytes",
                 "1",
             ])
-            .args(extra)
-            .output()
-            .unwrap()
+            .args(extra);
+        process_watchdog::Running::spawn(&mut command, "xtask profile run")
+            .unwrap_or_else(|error| panic!("failed to start profiling CLI watchdog: {error}"))
+            .finish(Duration::from_mins(2))
+            .unwrap_or_else(|error| panic!("profiling CLI watchdog failed: {error}"))
     }
 
     pub(super) fn report(&self) -> Value {
@@ -446,6 +450,57 @@ fn application_contract_rejects_uncompiled_capabilities() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("实际应用合同"));
     assert!(!fixture.output.join("collector.command.json").exists());
+}
+
+// 正常退出保留双通道输出，根进程退出后仍活着的后代由外层所有者回收。
+#[test]
+fn outer_watchdog_preserves_output_and_reaps_living_descendants() {
+    let _guard = workflow_lock();
+    let mut normal = Command::new(fixture_executable());
+    normal.arg("--outer-normal");
+    let output = process_watchdog::Running::spawn(&mut normal, "normal fixture")
+        .unwrap()
+        .finish(Duration::from_secs(5))
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("watchdog normal stdout"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("watchdog normal stderr"));
+
+    let mut descendant = Command::new(fixture_executable());
+    descendant.arg("--outer-descendant");
+    let output = process_watchdog::Running::spawn(&mut descendant, "descendant fixture")
+        .unwrap()
+        .finish(Duration::from_secs(5))
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("watchdog descendant stdout"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("watchdog descendant stderr"));
+
+    let heartbeat = fixture_executable().parent().unwrap().join("heartbeat");
+    let stopped = fs::metadata(&heartbeat).unwrap().len();
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(fs::metadata(heartbeat).unwrap().len(), stopped);
+}
+
+// 永不结束的进程在外层期限内失败并带出阶段、命令及完整输出，进程树被清理。
+#[test]
+fn outer_watchdog_bounds_hung_process_and_reports_context() {
+    let _guard = workflow_lock();
+    let mut command = Command::new(fixture_executable());
+    command.arg("--outer-hang");
+    let error = process_watchdog::Running::spawn(&mut command, "hanging fixture")
+        .unwrap()
+        .finish(Duration::from_secs(3))
+        .unwrap_err();
+    assert!(error.contains("hanging fixture timed out"), "{error}");
+    assert!(error.contains("--outer-hang"), "{error}");
+    assert!(error.contains("watchdog hanging stdout"), "{error}");
+    assert!(error.contains("watchdog hanging stderr"), "{error}");
+
+    let heartbeat = fixture_executable().parent().unwrap().join("heartbeat");
+    let stopped = fs::metadata(&heartbeat).unwrap().len();
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(fs::metadata(heartbeat).unwrap().len(), stopped);
 }
 
 // 帮助列出可执行场景和相互独立的资源限额。
