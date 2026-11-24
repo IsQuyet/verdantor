@@ -1,4 +1,5 @@
 /target/
-/issues/
+/issues/*
+!/issues/README.md
 
 /.claude/
