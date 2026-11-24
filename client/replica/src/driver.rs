@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use bevy_app::{App, Update};
 use bevy_ecs::{
-    prelude::ResMut,
+    prelude::{ResMut, Resource},
     schedule::{IntoScheduleConfigs, SystemSet},
 };
 
@@ -19,29 +19,43 @@ pub enum ClientSet {
     Send,
 }
 
-/// 将连接及其收发系统接入现有客户端 App，采用系统由应用按当前交互能力装配。
+// 调度属于 App；会话资源可以随运行的切换而取出或接入。
+#[derive(Resource)]
+struct DriverInstalled;
+
+/// 将连接接入客户端 App。首次调用安装收发系统，采用系统由应用装配。
+///
+/// 应用可以在调度边界移除旧 [`ClientSession`]，清理后再接入新会话。
+/// 会话缺席的帧跳过收发；重新接入沿用已有系统及每帧工作预算。
 ///
 /// # Errors
 ///
-/// 已有连接时拒绝，不覆盖确认状态或重复登记收发系统。
+/// 已有会话时返回 [`ClientError::AlreadyInstalled`]，保留其确认状态。
 pub fn install_client(app: &mut App, session: ClientSession) -> Result<(), ClientError> {
     if app.world().contains_resource::<ClientSession>() {
         return Err(ClientError::AlreadyInstalled);
     }
+    if !app.world().contains_resource::<DriverInstalled>() {
+        app.configure_sets(
+            Update,
+            (ClientSet::Receive, ClientSet::Adopt, ClientSet::Send).chain(),
+        );
+        app.add_systems(Update, receive.in_set(ClientSet::Receive));
+        app.add_systems(Update, send.in_set(ClientSet::Send));
+        app.insert_resource(DriverInstalled);
+    }
     app.insert_resource(session);
-    app.configure_sets(
-        Update,
-        (ClientSet::Receive, ClientSet::Adopt, ClientSet::Send).chain(),
-    );
-    app.add_systems(Update, receive.in_set(ClientSet::Receive));
-    app.add_systems(Update, send.in_set(ClientSet::Send));
     Ok(())
 }
 
-fn receive(mut session: ResMut<'_, ClientSession>) {
-    session.receive(Instant::now());
+fn receive(session: Option<ResMut<'_, ClientSession>>) {
+    if let Some(mut session) = session {
+        session.receive(Instant::now());
+    }
 }
 
-fn send(mut session: ResMut<'_, ClientSession>) {
-    session.send();
+fn send(session: Option<ResMut<'_, ClientSession>>) {
+    if let Some(mut session) = session {
+        session.send();
+    }
 }

@@ -4,6 +4,7 @@ mod assembly;
 mod cache;
 mod changes;
 mod connection;
+mod driver;
 mod fixtures;
 mod holding;
 mod patch;

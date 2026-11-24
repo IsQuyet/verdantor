@@ -18,7 +18,7 @@ pub(super) fn session() -> SessionId {
     SessionId::new(uuid::Uuid::from_u128(2))
 }
 
-pub(super) fn limits() -> ClientLimits {
+pub(crate) fn limits() -> ClientLimits {
     let replica = ReplicaLimits {
         pending_batches: count(8),
         chunks_per_batch: count(8),
@@ -46,7 +46,7 @@ pub(super) fn limits() -> ClientLimits {
     }
 }
 
-pub(super) fn connection(requests: usize) -> (LocalClient, LocalServer) {
+pub(crate) fn connection(requests: usize) -> (LocalClient, LocalServer) {
     let queue = QueueLimits {
         messages: count(8),
         bytes: count(1_000_000),
