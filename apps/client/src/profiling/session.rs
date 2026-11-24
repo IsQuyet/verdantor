@@ -68,17 +68,23 @@ struct IdentityHeartbeat {
 }
 
 #[cfg(feature = "profiling")]
-fn publish_identity(mut heartbeat: bevy::prelude::ResMut<'_, IdentityHeartbeat>) {
-    let now = std::time::Instant::now();
-    if heartbeat.previous.is_some_and(|previous| {
-        now.duration_since(previous)
-            < std::time::Duration::from_millis(super::contract::IDENTITY_INTERVAL_MS)
-    }) {
-        return;
+impl IdentityHeartbeat {
+    fn publish_at(&mut self, now: std::time::Instant) {
+        if self.previous.is_some_and(|previous| {
+            now.duration_since(previous)
+                < std::time::Duration::from_millis(super::contract::IDENTITY_INTERVAL_MS)
+        }) {
+            return;
+        }
+        self.previous = Some(now);
+        tracing::info!(target: TARGET, message = super::contract::CAPTURE_IDENTITY,
+            capture_id = %self.id, pid = std::process::id());
     }
-    heartbeat.previous = Some(now);
-    tracing::info!(target: TARGET, message = super::contract::CAPTURE_IDENTITY,
-        capture_id = %heartbeat.id, pid = std::process::id());
+}
+
+#[cfg(feature = "profiling")]
+fn publish_identity(mut heartbeat: bevy::prelude::ResMut<'_, IdentityHeartbeat>) {
+    heartbeat.publish_at(std::time::Instant::now());
 }
 
 #[cfg(feature = "profiling")]
@@ -208,7 +214,7 @@ mod tests {
         assert_eq!(records[1]["outcome"], "aborted");
     }
 
-    // 连接后采集可由低频心跳核对身份，心跳无需业务运行层或进度快照。
+    // 首次心跳立即发布；重复调用和期限前调用保持原起点，恰到期限发布，长暂停后不追赶补发。
     #[test]
     fn identity_heartbeat_is_periodic_and_independent_of_business_resources() {
         let events = Events::default();
@@ -219,18 +225,21 @@ mod tests {
                 let capture = CaptureSession::begin(&settings(), &options);
                 let mut app = bevy::prelude::App::new();
                 capture.install_identity(&mut app);
-                // scoped subscriber 属于本测试线程，直接验证系统的节流语义。
-                // 完整场景的调度线程使用独立进程安装的全局 subscriber。
-                app.world_mut().run_system_cached(publish_identity).unwrap();
-                app.world_mut().run_system_cached(publish_identity).unwrap();
-                app.world_mut().resource_mut::<IdentityHeartbeat>().previous = Some(
-                    Instant::now()
-                        .checked_sub(Duration::from_millis(
-                            super::super::contract::IDENTITY_INTERVAL_MS + 1,
-                        ))
-                        .unwrap(),
-                );
-                app.world_mut().run_system_cached(publish_identity).unwrap();
+                let now = Instant::now();
+                let interval = Duration::from_millis(super::super::contract::IDENTITY_INTERVAL_MS);
+                let before = interval.checked_sub(Duration::from_nanos(1)).unwrap();
+                let mut heartbeat = app.world_mut().resource_mut::<IdentityHeartbeat>();
+                heartbeat.publish_at(now);
+                heartbeat.publish_at(now);
+                heartbeat.publish_at(now + before);
+                assert_eq!(heartbeat.previous, Some(now));
+                heartbeat.publish_at(now + interval);
+                assert_eq!(heartbeat.previous, Some(now + interval));
+                let after_pause = now + interval * 30;
+                heartbeat.publish_at(after_pause);
+                heartbeat.publish_at(after_pause + before);
+                assert_eq!(heartbeat.previous, Some(after_pause));
+                heartbeat.publish_at(after_pause + interval);
                 capture.finish(true);
             },
         );
@@ -243,10 +252,43 @@ mod tests {
                     .is_some_and(|message| message == super::super::contract::CAPTURE_IDENTITY)
             })
             .collect();
-        assert_eq!(identities.len(), 2);
+        assert_eq!(identities.len(), 4);
         for identity in identities {
             assert_eq!(identity["capture_id"], settings().capture_id.to_string());
             assert_eq!(identity["pid"], std::process::id().to_string());
         }
+    }
+
+    // 正式系统从真实时钟取得时刻，首次更新无需业务资源即可发布会话身份。
+    #[test]
+    fn identity_system_publishes_first_heartbeat_without_business_resources() {
+        let events = Events::default();
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(events.clone()),
+            || {
+                let options = Options::parse([]).unwrap().unwrap();
+                let capture = CaptureSession::begin(&settings(), &options);
+                let mut app = bevy::prelude::App::new();
+                capture.install_identity(&mut app);
+                app.world_mut().run_system_cached(publish_identity).unwrap();
+                assert!(
+                    app.world()
+                        .resource::<IdentityHeartbeat>()
+                        .previous
+                        .is_some()
+                );
+                capture.finish(true);
+            },
+        );
+        let records = events.records.lock().unwrap();
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record
+                    .get("message")
+                    .is_some_and(|message| { message == super::super::contract::CAPTURE_IDENTITY }))
+                .count(),
+            1,
+        );
     }
 }
