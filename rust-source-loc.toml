@@ -3,3 +3,8 @@
 # path = "crates/example/src/table.rs"
 # category = "production"
 # reason = "此文件集中保存不可拆分的固定查找表。"
+
+[[allow]]
+path = "crates/mesh/src/marching_cubes/tables.rs"
+category = "production"
+reason = "由 generate_mc33.py 从上游生成的 MC33 静态查找表集合，单一职责且保留规范布局，不宜人为切碎。"
