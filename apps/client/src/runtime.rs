@@ -5,7 +5,7 @@ use std::{
 };
 
 use bevy::{
-    ecs::system::SystemParam,
+    ecs::{schedule::common_conditions::resource_exists, system::SystemParam},
     prelude::*,
     render::{
         storage::ShaderBuffer,
@@ -42,6 +42,7 @@ const DISPLAY_GROUP: DisplayGroupId = DisplayGroupId(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub(crate) enum ClientWork {
+    InWorld,
     Navigate,
     Demand,
     Geometry,
@@ -296,40 +297,49 @@ pub(crate) fn install(app: &mut App) {
     app.add_systems(
         Update,
         recover_connection
+            .in_set(ClientWork::InWorld)
             .after(ClientWork::Navigate)
             .before(ClientSet::Receive),
     );
     app.add_systems(
         Update,
         finish_recovery
+            .in_set(ClientWork::InWorld)
             .after(ClientWork::Demand)
             .before(ClientWork::Geometry),
     );
     app.add_systems(
         Update,
         begin_receive
+            .in_set(ClientWork::InWorld)
             .after(ClientWork::Navigate)
             .before(ClientSet::Receive),
     );
     app.add_systems(
         Update,
         end_receive
+            .in_set(ClientWork::InWorld)
             .after(ClientSet::Receive)
             .before(ClientSet::Adopt),
     );
     app.configure_sets(
         Update,
         (
-            ClientWork::Navigate,
-            ClientSet::Receive,
-            ClientSet::Adopt,
-            ClientWork::Demand,
-            ClientWork::Geometry,
-            ClientWork::Upload,
-            ClientSet::Send,
-            ClientWork::Exit,
-        )
-            .chain(),
+            (
+                ClientWork::Navigate,
+                ClientSet::Receive,
+                ClientSet::Adopt,
+                ClientWork::Demand,
+                ClientWork::Geometry,
+                ClientWork::Upload,
+                ClientSet::Send,
+            )
+                .chain()
+                .in_set(ClientWork::InWorld),
+            ClientWork::InWorld
+                .run_if(resource_exists::<ClientSession>)
+                .before(ClientWork::Exit),
+        ),
     );
     app.add_systems(Update, adopt.in_set(ClientSet::Adopt));
     app.add_systems(
@@ -811,17 +821,22 @@ fn monitor(
     mut commands: Commands<'_, '_>,
     keys: Res<'_, ButtonInput<KeyCode>>,
     policy: Res<'_, crate::input::GameInputPolicy>,
-    session: Res<'_, ClientSession>,
+    session: Option<Res<'_, ClientSession>>,
     mut runtime: ResMut<'_, ClientRuntime>,
     mut exit: MessageWriter<'_, AppExit>,
     mut windows: Query<'_, '_, &mut Window, With<PrimaryWindow>>,
 ) {
-    let session = session.into_inner();
     let policy = policy.into_inner();
     if policy.window_focused() && keys.into_inner().just_pressed(KeyCode::Escape) {
         exit.write(AppExit::Success);
         return;
     }
+    let Some(session) = session.map(Res::into_inner) else {
+        if runtime.fault.is_some() {
+            exit.write(AppExit::error());
+        }
+        return;
+    };
     if runtime.fault.is_none()
         && let Err(error) = runtime.observe_connection(session.status(), Instant::now())
     {

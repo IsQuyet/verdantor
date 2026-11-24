@@ -77,6 +77,40 @@ fn normal_app_drop_transfers_shutdown_receipt_outside_the_pool() {
     assert!(report.shutdown.wait().unwrap().fault.is_none());
 }
 
+// 会话和场景均缺席时跳过在位世界的工作，应用仍处理正常退出。
+#[test]
+fn a_frame_without_a_world_keeps_exit_available() {
+    let (runtime, completed) = empty_runtime(false);
+    let mut app = App::new();
+    app.insert_resource(runtime)
+        .init_resource::<ButtonInput<KeyCode>>();
+    app.world_mut().spawn((
+        Window {
+            focused: true,
+            ..default()
+        },
+        PrimaryWindow,
+    ));
+    crate::runtime::install(&mut app);
+    app.add_systems(
+        Update,
+        (|| panic!("缺少会话时仍推进了世界导航")).in_set(crate::runtime::ClientWork::Navigate),
+    );
+
+    app.update();
+    assert!(app.should_exit().is_none());
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::Escape);
+    app.update();
+    assert_eq!(app.should_exit(), Some(AppExit::Success));
+
+    drop(app);
+    let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(report.fault.is_none());
+    assert!(report.shutdown.wait().unwrap().fault.is_none());
+}
+
 // 应用展开后仍能在资源析构之外取得并等待关闭凭证。
 #[test]
 fn app_unwinding_preserves_the_shutdown_receipt_for_external_waiting() {

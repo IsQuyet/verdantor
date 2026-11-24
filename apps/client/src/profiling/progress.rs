@@ -28,7 +28,7 @@ pub(crate) fn install(app: &mut App) {
 
 fn sample(
     runtime: Res<'_, ClientRuntime>,
-    session: Res<'_, ClientSession>,
+    session: Option<Res<'_, ClientSession>>,
     scene: Option<Res<'_, NaturalScene>>,
     mut clock: ResMut<'_, ProgressClock>,
 ) {
@@ -47,7 +47,9 @@ fn sample(
     }
     clock.observed = Some(now);
     let runtime = runtime.into_inner();
-    let session = session.into_inner();
+    let Some(session) = session.map(Res::into_inner) else {
+        return;
+    };
     let Some(flow) = runtime.flow_snapshot(session, scene.as_deref()) else {
         return;
     };
