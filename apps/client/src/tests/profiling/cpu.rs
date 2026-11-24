@@ -67,13 +67,14 @@ fn cpu_128m_pipeline() {
             if let Some(fault) = report.fault {
                 failures.push(fault);
             }
-            match report.shutdown.wait() {
-                Ok(end) => {
+            match report.display_shutdown.map(render::DisplayShutdown::wait) {
+                Some(Ok(end)) => {
                     if let Some(fault) = end.fault {
                         failures.push(format!("显示任务域关闭失败：{fault}"));
                     }
                 }
-                Err(_) => failures.push("池内等待被拒绝".to_owned()),
+                Some(Err(_)) => failures.push("池内等待被拒绝".to_owned()),
+                None => failures.push("CPU 流水结束时未移交活动显示任务域".to_owned()),
             }
         }
         Err(error) => failures.push(format!("显示关闭凭证未到达：{error}")),

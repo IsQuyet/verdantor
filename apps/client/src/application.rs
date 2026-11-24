@@ -260,16 +260,18 @@ fn finish_shutdown(
             if !report.smoke_complete {
                 failures.push("图形冒烟未完成目标帧、GPU 回读及请求的 PNG 输出验证".to_owned());
             }
-            match report.shutdown.wait() {
-                Ok(end) => {
-                    if let Some(fault) = end.fault {
-                        failures.push(format!("显示任务域关闭失败：{fault}"));
+            if let Some(shutdown) = report.display_shutdown {
+                match shutdown.wait() {
+                    Ok(end) => {
+                        if let Some(fault) = end.fault {
+                            failures.push(format!("显示任务域关闭失败：{fault}"));
+                        }
                     }
+                    Err(_) => failures.push("当前线程不能等待显示任务域关闭".to_owned()),
                 }
-                Err(_) => failures.push("当前线程不能等待显示任务域关闭".to_owned()),
             }
         }
-        Err(error) => failures.push(format!("未取得显示关闭凭证：{error}")),
+        Err(error) => failures.push(format!("未取得客户端退出报告：{error}")),
     }
     match host.shutdown().wait() {
         Ok(report) => {

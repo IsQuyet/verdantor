@@ -577,7 +577,8 @@ mod tests {
         drop(app);
         let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(report.fault.is_none(), "{:?}", report.fault);
-        assert!(report.shutdown.wait().unwrap().fault.is_none());
+        let shutdown = report.display_shutdown.unwrap();
+        assert!(shutdown.wait().unwrap().fault.is_none());
     }
 
     // 重复安装不能重复注册 Bevy 渲染诊断插件。

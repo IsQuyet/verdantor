@@ -74,7 +74,8 @@ fn normal_app_drop_transfers_shutdown_receipt_outside_the_pool() {
     let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(report.fault.is_none());
     assert!(report.smoke_complete);
-    assert!(report.shutdown.wait().unwrap().fault.is_none());
+    let shutdown = report.display_shutdown.unwrap();
+    assert!(shutdown.wait().unwrap().fault.is_none());
 }
 
 // 会话和场景均缺席时跳过在位世界的工作，应用仍处理正常退出。
@@ -108,7 +109,8 @@ fn a_frame_without_a_world_keeps_exit_available() {
     drop(app);
     let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(report.fault.is_none());
-    assert!(report.shutdown.wait().unwrap().fault.is_none());
+    let shutdown = report.display_shutdown.unwrap();
+    assert!(shutdown.wait().unwrap().fault.is_none());
 }
 
 // 应用展开后仍能在资源析构之外取得并等待关闭凭证。
@@ -122,7 +124,8 @@ fn app_unwinding_preserves_the_shutdown_receipt_for_external_waiting() {
     }));
     assert!(outcome.is_err());
     let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(report.shutdown.wait().unwrap().fault.is_none());
+    let shutdown = report.display_shutdown.unwrap();
+    assert!(shutdown.wait().unwrap().fault.is_none());
 }
 
 fn headless(mesher: NaturalView) -> (App, ServerHandle, mpsc::Receiver<ShutdownReport>) {
@@ -577,12 +580,12 @@ fn hotkeys_switch_real_display_payloads_and_preserve_the_confirmed_world() {
             .confirmed();
         assert!(Arc::ptr_eq(&confirmed, current));
     }
-    drop(confirmed);
     host.request_stop();
-    drop(app);
+    drop((confirmed, app));
     let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(report.fault.is_none(), "{:?}", report.fault);
-    assert!(report.shutdown.wait().unwrap().fault.is_none());
+    let shutdown = report.display_shutdown.unwrap();
+    assert!(shutdown.wait().unwrap().fault.is_none());
     assert!(matches!(
         host.shutdown().wait().unwrap().reason,
         ServerExitReason::Stopped
@@ -684,7 +687,8 @@ fn reconnecting_on_the_same_host_preserves_unchanged_meshes_and_assets() {
     drop(app);
     let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(report.fault.is_none(), "{:?}", report.fault);
-    assert!(report.shutdown.wait().unwrap().fault.is_none());
+    let shutdown = report.display_shutdown.unwrap();
+    assert!(shutdown.wait().unwrap().fault.is_none());
     assert!(matches!(
         host.shutdown().wait().unwrap().reason,
         ServerExitReason::Stopped
@@ -736,7 +740,8 @@ fn reconnecting_requests_the_current_camera_instead_of_the_old_center() {
     drop(app);
     let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(report.fault.is_none(), "{:?}", report.fault);
-    assert!(report.shutdown.wait().unwrap().fault.is_none());
+    let shutdown = report.display_shutdown.unwrap();
+    assert!(shutdown.wait().unwrap().fault.is_none());
     assert!(matches!(
         host.shutdown().wait().unwrap().reason,
         ServerExitReason::Stopped
@@ -791,7 +796,8 @@ fn a_host_batch_timeout_reconnects_the_formal_client_without_restarting_the_worl
     drop(app);
     let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(report.fault.is_none(), "{:?}", report.fault);
-    assert!(report.shutdown.wait().unwrap().fault.is_none());
+    let shutdown = report.display_shutdown.unwrap();
+    assert!(shutdown.wait().unwrap().fault.is_none());
     assert!(matches!(
         host.shutdown().wait().unwrap().reason,
         ServerExitReason::Stopped
@@ -815,7 +821,8 @@ fn a_stopped_host_ends_the_client_with_an_explicit_fault() {
     drop(app);
     let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(report.fault.as_ref().unwrap().contains("宿主已结束"));
-    assert!(report.shutdown.wait().unwrap().fault.is_none());
+    let shutdown = report.display_shutdown.unwrap();
+    assert!(shutdown.wait().unwrap().fault.is_none());
 }
 
 // 诊断跟随真实恢复阶段，当前新会话与等待交接的旧投影在同一快照中清晰区分。
@@ -882,7 +889,8 @@ fn reconnection_flow_reports_current_and_projected_sessions_through_the_handoff(
     drop(app);
     let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(report.fault.is_none(), "{:?}", report.fault);
-    assert!(report.shutdown.wait().unwrap().fault.is_none());
+    let shutdown = report.display_shutdown.unwrap();
+    assert!(shutdown.wait().unwrap().fault.is_none());
     assert!(matches!(
         host.shutdown().wait().unwrap().reason,
         ServerExitReason::Stopped
@@ -913,7 +921,8 @@ fn smoke_disconnect_exits_before_accepting_a_replacement_session() {
     let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(report.fault.as_ref().unwrap().contains("连续会话中断"));
     assert!(!report.smoke_complete);
-    assert!(report.shutdown.wait().unwrap().fault.is_none());
+    let shutdown = report.display_shutdown.unwrap();
+    assert!(shutdown.wait().unwrap().fault.is_none());
     assert!(matches!(
         host.shutdown().wait().unwrap().reason,
         ServerExitReason::Stopped
@@ -986,7 +995,8 @@ fn known_empty_range_reaches_capture_without_faking_gpu_readback() {
     let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(report.fault.is_none(), "{:?}", report.fault);
     assert!(!report.smoke_complete, "没有 GPU 回读不能宣称图形冒烟通过");
-    assert!(report.shutdown.wait().unwrap().fault.is_none());
+    let shutdown = report.display_shutdown.unwrap();
+    assert!(shutdown.wait().unwrap().fault.is_none());
     assert!(matches!(
         host.shutdown().wait().unwrap().reason,
         ServerExitReason::Stopped
@@ -1189,7 +1199,7 @@ fn headless_128m_mc_paced_flow() {
     host.request_stop();
     drop(app);
     let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
-    let display_end = report.shutdown.wait().unwrap();
+    let display_end = report.display_shutdown.unwrap().wait().unwrap();
     let host_end = host.shutdown().wait().unwrap();
     assert!(report.fault.is_none(), "{:?}", report.fault);
     assert!(display_end.fault.is_none());
@@ -1255,7 +1265,7 @@ fn headless_128m_mc_memory_inventory() {
     host.request_stop();
     drop(app);
     let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
-    let display_end = report.shutdown.wait().unwrap();
+    let display_end = report.display_shutdown.unwrap().wait().unwrap();
     let host_end = host.shutdown().wait().unwrap();
     assert!(report.fault.is_none(), "{:?}", report.fault);
     assert!(display_end.fault.is_none());
@@ -1334,7 +1344,8 @@ fn camera_movement_updates_scenes_from_confirmed_data_in_the_same_subscription()
     drop(app);
     let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(report.fault.is_none(), "{:?}", report.fault);
-    assert!(report.shutdown.wait().unwrap().fault.is_none());
+    let shutdown = report.display_shutdown.unwrap();
+    assert!(shutdown.wait().unwrap().fault.is_none());
     assert!(matches!(
         host.shutdown().wait().unwrap().reason,
         ServerExitReason::Stopped
@@ -1403,7 +1414,8 @@ fn stationary_discard_and_refill_reuse_the_confirmed_display() {
     drop(app);
     let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(report.fault.is_none(), "{:?}", report.fault);
-    assert!(report.shutdown.wait().unwrap().fault.is_none());
+    let shutdown = report.display_shutdown.unwrap();
+    assert!(shutdown.wait().unwrap().fault.is_none());
     assert!(matches!(
         host.shutdown().wait().unwrap().reason,
         ServerExitReason::Stopped

@@ -51,7 +51,7 @@ pub(crate) enum ClientWork {
 }
 
 pub(crate) struct ShutdownReport {
-    pub shutdown: DisplayShutdown,
+    pub display_shutdown: Option<DisplayShutdown>,
     pub fault: Option<String>,
     pub smoke_complete: bool,
     pub stats: Option<SceneStats>,
@@ -260,19 +260,17 @@ impl Drop for ClientRuntime {
         {
             self.fail(format!("运行诊断输出失败：{error}"));
         }
-        if let Some(display) = self.display.take() {
-            let report = ShutdownReport {
-                shutdown: display.shutdown(),
-                fault: self.fault.take(),
-                smoke_complete: self
-                    .smoke
-                    .as_ref()
-                    .is_none_or(|smoke| smoke.completed_frames() && self.capture_verified),
-                stats: self.stats,
-            };
-            // 只移交一次，容量为一。等待方已放弃时只停止任务域，不在析构里等待。
-            let _ = self.completion.try_send(report);
-        }
+        let report = ShutdownReport {
+            display_shutdown: self.display.take().map(NaturalDisplay::shutdown),
+            fault: self.fault.take(),
+            smoke_complete: self
+                .smoke
+                .as_ref()
+                .is_none_or(|smoke| smoke.completed_frames() && self.capture_verified),
+            stats: self.stats,
+        };
+        // 运行时退出始终移交报告；空窗中的显示关闭凭证已由退役方持有。
+        let _ = self.completion.try_send(report);
     }
 }
 
@@ -2201,6 +2199,26 @@ mod tests {
         (app, capture, completed)
     }
 
+    // 退役方已持有旧显示关闭凭证时，运行时退出仍向外层交回故障和冒烟结果。
+    #[test]
+    fn shutdown_reports_a_fault_even_when_display_is_already_retiring() {
+        let (mut app, _, completed) = capture_app(None);
+        let retiring = {
+            let mut runtime = app.world_mut().resource_mut::<ClientRuntime>();
+            runtime.fail("临时世界切换失败".to_owned());
+            runtime.display.take().unwrap().shutdown()
+        };
+        drop(app);
+
+        let report = completed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(report.display_shutdown.is_none());
+        assert_eq!(report.fault.as_deref(), Some("临时世界切换失败"));
+        assert!(!report.smoke_complete);
+        assert!(retiring.wait().unwrap().fault.is_none());
+    }
+
     // 结果通过对比且可选 PNG 写入完成后才确认，默认无输出路径也可完成。
     #[test]
     fn capture_success_verifies_after_optional_png_write() {
@@ -2223,7 +2241,8 @@ mod tests {
                 .unwrap();
             assert!(report.fault.is_none());
             assert!(report.smoke_complete);
-            assert!(report.shutdown.wait().unwrap().fault.is_none());
+            let shutdown = report.display_shutdown.unwrap();
+            assert!(shutdown.wait().unwrap().fault.is_none());
         }
     }
 
@@ -2249,7 +2268,8 @@ mod tests {
             .unwrap();
         assert!(report.fault.is_some());
         assert!(!report.smoke_complete);
-        assert!(report.shutdown.wait().unwrap().fault.is_none());
+        let shutdown = report.display_shutdown.unwrap();
+        assert!(shutdown.wait().unwrap().fault.is_none());
     }
 
     // 未通过现有画面对比检查时不能创建文件，也不能标记回读验证成功。
@@ -2272,7 +2292,8 @@ mod tests {
             .unwrap();
         assert!(report.fault.is_some());
         assert!(!report.smoke_complete);
-        assert!(report.shutdown.wait().unwrap().fault.is_none());
+        let shutdown = report.display_shutdown.unwrap();
+        assert!(shutdown.wait().unwrap().fault.is_none());
     }
 
     // 截图检查区分单色与实际像素对比，并拒绝缺少回传像素的数据。
