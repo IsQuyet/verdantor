@@ -15,7 +15,7 @@ use host::{
     ServerHandle, SessionLimits, TickBudget, spawn_server,
 };
 use net::{LocalClient, LocalLimits, LocalServer, QueueLimits, ReceiveLimits, local_connection};
-use render::{DisplayLimits, NaturalDisplay};
+use render::{DisplayLimits, NaturalDisplay, NaturalView};
 use replica::{ClientLimits, ClientSession, ReplicaLimits};
 use world::ResidencyLimits;
 use world_state::{RunEpoch, WorldId, WorldRun};
@@ -115,83 +115,132 @@ impl ClientConnector {
     }
 }
 
-/// 编译一份内容快照并接通本地连接，共享池同时服务生成与显示派生。
-pub(crate) fn start(options: &Options) -> Result<Integrated, StartupError> {
+/// 跨临时世界复用的内容解释、生成配置及共享计算池。
+///
+/// 每次装配都创建独立运行身份、宿主、连接和显示任务域。
+pub(crate) struct WorldFactory {
+    content: Arc<CompiledContent>,
+    generator: Arc<TerrainGenerator>,
+    shared: Arc<rayon::ThreadPool>,
+    threads: ThreadBudget,
+    task_capacity: NonZeroUsize,
+    view_distance: ViewDistance,
+    client_limits: ClientLimits,
+    display_limits: DisplayLimits,
+    local_limits: LocalLimits,
+    #[cfg(feature = "profiling")]
+    seed: u64,
+}
+
+impl WorldFactory {
+    fn prepare(options: &Options) -> Result<Self, StartupError> {
+        let content = {
+            #[cfg(feature = "profiling")]
+            let _load =
+                tracing::info_span!(target: "verdantor::profiling", "app.content.load").entered();
+            load_content(&options.content).map_err(StartupError::Content)?
+        };
+        let parameters = TerrainParameters::default();
+        let generator = Arc::new(
+            TerrainGenerator::new(
+                Arc::clone(&content),
+                parameters,
+                &TerrainBindings::default(),
+            )
+            .map_err(StartupError::Terrain)?,
+        );
+        let threads = ThreadBudget::from_parallelism(
+            thread::available_parallelism().map_err(StartupError::Io)?,
+        );
+        // 服务端 ECS 可懒初始化全局池，先确定进程预算，再启动模拟线程。
+        bevy::app::TaskPoolOptions::with_num_threads(threads.bevy).create_default_pools();
+        let shared = Arc::new(
+            ThreadPoolBuilder::new()
+                .num_threads(threads.shared)
+                .thread_name(|index| format!("verdantor-compute-{index}"))
+                .build()
+                .map_err(StartupError::Pool)?,
+        );
+        let task_capacity = NonZeroUsize::try_from(threads.shared)?;
+        let view_distance = options.view_distance;
+        Ok(Self {
+            content,
+            generator,
+            shared,
+            threads,
+            task_capacity,
+            view_distance,
+            client_limits: client_limits(view_distance).map_err(StartupError::ClientConfig)?,
+            display_limits: display_limits(task_capacity, view_distance)?,
+            local_limits: LocalLimits {
+                requests: QueueLimits {
+                    messages: NonZeroUsize::try_from(8_usize)?,
+                    bytes: NonZeroUsize::try_from(64_usize * 1024)?,
+                },
+                control: QueueLimits {
+                    messages: NonZeroUsize::try_from(16_usize)?,
+                    bytes: NonZeroUsize::try_from(MIB)?,
+                },
+                chunks: QueueLimits {
+                    messages: NonZeroUsize::try_from(32_usize)?,
+                    bytes: NonZeroUsize::try_from(16 * MIB)?,
+                },
+            },
+            #[cfg(feature = "profiling")]
+            seed: parameters.seed,
+        })
+    }
+
+    /// 在共享池外装配。接纳失败时先完成新宿主的关闭，再交回错误。
+    pub(crate) fn launch(&self, mode: NaturalView) -> Result<Integrated, StartupError> {
+        let run = WorldRun {
+            world: WorldId::new(Uuid::new_v4()),
+            epoch: RunEpoch::FIRST,
+        };
+        let config = server_config(run, self.task_capacity, self.view_distance)
+            .map_err(StartupError::ServerConfig)?;
+        let mut display = NaturalDisplay::new(run, Arc::clone(&self.shared), self.display_limits);
+        display.set_mode(mode).map_err(StartupError::Display)?;
+        let host = spawn_server(
+            config,
+            Arc::clone(&self.generator),
+            Arc::clone(&self.shared),
+        )
+        .map_err(StartupError::Host)?;
+        #[cfg(feature = "profiling")]
+        tracing::info!(target: "verdantor::profiling", message = "profiling.runtime.config",
+            run = ?run, content_id = ?self.content.id(), seed = self.seed,
+            shared_threads = self.threads.shared, bevy_threads = self.threads.bevy,
+            view_meters = self.view_distance.meters(),
+            display_targets = self.view_distance.display_chunks(),
+            input_targets = self.view_distance.input_chunks());
+        let connector = ClientConnector::new(
+            run,
+            Arc::clone(&self.content),
+            host.acceptor(),
+            self.local_limits,
+            self.client_limits,
+        );
+        let (host, connection) = connect_first(host, &connector)?;
+        Ok(Integrated {
+            connection,
+            connector,
+            display,
+            host,
+            threads: self.threads,
+        })
+    }
+}
+
+/// 准备进程共享资源并启动首个临时世界。
+pub(crate) fn start(options: &Options) -> Result<(WorldFactory, Integrated), StartupError> {
     #[cfg(feature = "profiling")]
     let _startup = tracing::info_span!(target: "verdantor::profiling", "app.startup",
         view_meters = options.view_distance.meters(), mesher = ?options.mesher)
     .entered();
-    let content = {
-        #[cfg(feature = "profiling")]
-        let _load =
-            tracing::info_span!(target: "verdantor::profiling", "app.content.load").entered();
-        load_content(&options.content).map_err(StartupError::Content)?
-    };
-    let parameters = TerrainParameters::default();
-    let generator = Arc::new(
-        TerrainGenerator::new(
-            Arc::clone(&content),
-            parameters,
-            &TerrainBindings::default(),
-        )
-        .map_err(StartupError::Terrain)?,
-    );
-    let threads =
-        ThreadBudget::from_parallelism(thread::available_parallelism().map_err(StartupError::Io)?);
-    // 服务端的 ECS 执行器也会懒初始化全局池，必须在启动模拟线程之前确定预算。
-    bevy::app::TaskPoolOptions::with_num_threads(threads.bevy).create_default_pools();
-    let shared = Arc::new(
-        ThreadPoolBuilder::new()
-            .num_threads(threads.shared)
-            .thread_name(|index| format!("verdantor-compute-{index}"))
-            .build()
-            .map_err(StartupError::Pool)?,
-    );
-    let task_capacity = NonZeroUsize::try_from(threads.shared)?;
-    let run = WorldRun {
-        world: WorldId::new(Uuid::new_v4()),
-        epoch: RunEpoch::FIRST,
-    };
-    let server_config = server_config(run, task_capacity, options.view_distance)
-        .map_err(StartupError::ServerConfig)?;
-    let client_limits = client_limits(options.view_distance).map_err(StartupError::ClientConfig)?;
-    let display_limits = display_limits(task_capacity, options.view_distance)?;
-    let local_limits = LocalLimits {
-        requests: QueueLimits {
-            messages: NonZeroUsize::try_from(8_usize)?,
-            bytes: NonZeroUsize::try_from(64_usize * 1024)?,
-        },
-        control: QueueLimits {
-            messages: NonZeroUsize::try_from(16_usize)?,
-            bytes: NonZeroUsize::try_from(MIB)?,
-        },
-        chunks: QueueLimits {
-            messages: NonZeroUsize::try_from(32_usize)?,
-            bytes: NonZeroUsize::try_from(16 * MIB)?,
-        },
-    };
-    let mut display = NaturalDisplay::new(run, Arc::clone(&shared), display_limits);
-    display
-        .set_mode(options.mesher)
-        .map_err(StartupError::Display)?;
-    let host = spawn_server(server_config, generator, shared).map_err(StartupError::Host)?;
-    #[cfg(feature = "profiling")]
-    tracing::info!(target: "verdantor::profiling", message = "profiling.runtime.config",
-        run = ?run, content_id = ?content.id(), seed = parameters.seed,
-        shared_threads = threads.shared, bevy_threads = threads.bevy,
-        view_meters = options.view_distance.meters(),
-        display_targets = options.view_distance.display_chunks(),
-        input_targets = options.view_distance.input_chunks());
-    let connector =
-        ClientConnector::new(run, content, host.acceptor(), local_limits, client_limits);
-    let (host, connection) = connect_first(host, &connector)?;
-    Ok(Integrated {
-        connection,
-        connector,
-        display,
-        host,
-        threads,
-    })
+    let worlds = WorldFactory::prepare(options)?;
+    let integrated = worlds.launch(options.mesher)?;
+    Ok((worlds, integrated))
 }
 
 fn connect_first(
@@ -391,6 +440,45 @@ mod tests {
             client_limits(distance).unwrap(),
         );
         (connector, host)
+    }
+
+    // 每次装配绑定独立世界与会话，沿用同一内容快照并应用当前显示模式。
+    #[test]
+    fn successive_worlds_share_content_and_get_fresh_run_and_session_ids() {
+        let options = Options {
+            content: ContentInput::Packs(vec![
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../content/verdantor.base"),
+            ]),
+            view_distance: ViewDistance::new(16.0).unwrap(),
+            ..Options::parse([]).unwrap().unwrap()
+        };
+        let (worlds, first) = start(&options).unwrap();
+        let first_run = first.connector.run;
+        let first_session = first.connection.session.id();
+        assert!(Arc::ptr_eq(&first.connector.content, &worlds.content));
+        drop(first.connection.session);
+        assert!(first.display.shutdown().wait().unwrap().fault.is_none());
+        assert!(matches!(
+            first.host.shutdown().wait().unwrap().reason,
+            host::ServerExitReason::Stopped
+        ));
+
+        let next = worlds.launch(NaturalView::RawCubes).unwrap();
+        assert_ne!(next.connector.run.world, first_run.world);
+        assert_eq!(next.connector.run.epoch, RunEpoch::FIRST);
+        assert_ne!(next.connection.session.id(), first_session);
+        assert_eq!(
+            next.connection.session.id(),
+            next.connection.receipt.session()
+        );
+        assert!(Arc::ptr_eq(&next.connector.content, &worlds.content));
+        assert_eq!(next.display.mode(), NaturalView::RawCubes);
+        assert!(next.display.shutdown().wait().unwrap().fault.is_none());
+        assert!(matches!(
+            next.host.shutdown().wait().unwrap().reason,
+            host::ServerExitReason::Stopped
+        ));
     }
 
     // 首次装配消费真实接纳回执，客户端身份由同一宿主分配，关闭后回执仍可读。

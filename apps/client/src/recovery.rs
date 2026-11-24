@@ -141,7 +141,7 @@ mod tests {
             display,
             host,
             ..
-        } = start(&options).unwrap();
+        } = start(&options).unwrap().1;
         assert!(display.shutdown().wait().unwrap().fault.is_none());
         (
             ConnectionLifecycle::new(connector, connection.receipt),

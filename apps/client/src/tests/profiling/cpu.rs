@@ -22,7 +22,7 @@ fn cpu_128m_pipeline() {
     );
     assert_eq!(options.mesher, NaturalView::default());
     let (app, capture) = crate::profiling::initialize(&options).unwrap();
-    let integrated = start(&options).unwrap();
+    let (_, integrated) = start(&options).unwrap();
     let (mut app, host, completed) = headless_integrated(app, &options, integrated);
     let started = Instant::now();
     let deadline = started + Duration::from_mins(5);

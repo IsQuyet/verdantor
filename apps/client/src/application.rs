@@ -38,13 +38,14 @@ pub(crate) fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         }
     }
     let (app, profiling) = crate::profiling::initialize(options)?;
+    let (_worlds, integrated) = start(options)?;
     let Integrated {
         connection,
         connector,
         display,
         host,
         threads,
-    } = start(options)?;
+    } = integrated;
     let ConnectedClient { session, receipt } = connection;
     let (runtime, completed) = ClientRuntime::new_connected(display, options, connector, receipt);
     let outcome = catch_unwind(AssertUnwindSafe(move || {

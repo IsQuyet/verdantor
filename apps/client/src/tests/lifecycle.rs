@@ -107,7 +107,7 @@ fn headless(mesher: NaturalView) -> (App, ServerHandle, mpsc::Receiver<ShutdownR
 }
 
 fn headless_options(options: &Options) -> (App, ServerHandle, mpsc::Receiver<ShutdownReport>) {
-    headless_integrated(App::new(), options, start(options).unwrap())
+    headless_integrated(App::new(), options, start(options).unwrap().1)
 }
 
 #[track_caller]
