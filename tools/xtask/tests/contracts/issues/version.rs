@@ -16,7 +16,7 @@ fn version_mode_is_explicit_and_has_no_history_selector() {
     ] {
         let output = fixture
             .command()
-            .args(["issue", "preview", "--input"])
+            .args(["issue", "prepare", "--input"])
             .arg(&fixture.input)
             .args(extra)
             .output()
@@ -28,7 +28,7 @@ fn version_mode_is_explicit_and_has_no_history_selector() {
 
 // head 按标题和完整提交身份展示版本，中文标题保留，正文与远端核验状态分别处理。
 #[test]
-fn head_preview_is_local_and_records_the_exact_commit() {
+fn head_prepare_is_local_and_records_the_exact_commit() {
     let fixture = Fixture::new("ok");
     let title = "fix(mesh): 收敛接触证明";
     fixture.git(&[
@@ -40,12 +40,12 @@ fn head_preview_is_local_and_records_the_exact_commit() {
         "提交正文不应进入版本",
     ]);
     let head = fixture.git(&["rev-parse", "HEAD"]);
-    let output = fixture.run_mode("preview", "head", &[]);
+    let output = fixture.run_mode("prepare", "head", &[]);
     assert!(output.status.success(), "{}", stderr(&output));
-    let preview = output_json(&output);
-    assert_eq!(preview["version_mode"], "head");
-    assert_eq!(preview["version_remote_verified"], false);
-    let body = preview["body"].as_str().unwrap();
+    let prepare = output_json(&output);
+    assert_eq!(prepare["version_mode"], "head");
+    assert_eq!(prepare["version_remote_verified"], false);
+    let body = prepare["body"].as_str().unwrap();
     assert!(body.contains(&format!("### 相关版本\n\n> {title}（{head}）\n")));
     assert!(!body.contains("提交正文不应进入版本"));
     assert!(!fixture.tools.join("calls").exists());
@@ -89,7 +89,7 @@ fn actual_and_none_do_not_require_head() {
     );
     input.as_object_mut().unwrap().remove("version");
     fixture.write_input(&input);
-    let output = fixture.run_mode("preview", "none", &[]);
+    let output = fixture.run_mode("prepare", "none", &[]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
         output_json(&output)["body"]
@@ -97,7 +97,7 @@ fn actual_and_none_do_not_require_head() {
             .unwrap()
             .contains("### 相关版本\n\n> 未提供")
     );
-    let output = fixture.run_mode("preview", "head", &[]);
+    let output = fixture.run_mode("prepare", "head", &[]);
     assert!(!output.status.success());
     assert!(!fixture.calls().iter().any(|args| {
         args.last()
@@ -122,7 +122,7 @@ fn version_value_rules_are_independent_of_issue_kind() {
             input["type"] = json!(kind);
             input["version"] = json!(value);
             fixture.write_input(&input);
-            let output = fixture.run_mode("preview", mode, &[]);
+            let output = fixture.run_mode("prepare", mode, &[]);
             assert_eq!(
                 output.status.success(),
                 accepted,

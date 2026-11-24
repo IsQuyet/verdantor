@@ -42,7 +42,7 @@ fn invalid_git_or_repository_identity_stops_before_network() {
         assert!(!output.status.success(), "accepted {remote}");
     }
     fixture.git(&["remote", "remove", "origin"]);
-    let output = fixture.run("preview", &[]);
+    let output = fixture.run("prepare", &[]);
     assert!(!output.status.success());
     assert!(!fixture.tools.join("calls").exists());
 }
@@ -57,7 +57,7 @@ fn supported_origin_urls_resolve_to_one_repository() {
         "ssh://git@github.com/fixture-owner/fixture-repo.git",
     ] {
         fixture.git(&["remote", "set-url", "origin", remote]);
-        let output = fixture.run("preview", &[]);
+        let output = fixture.run("prepare", &[]);
         assert!(output.status.success(), "{}", stderr(&output));
         assert_eq!(
             output_json(&output)["repository"],
@@ -116,9 +116,9 @@ fn remote_preconditions_are_required() {
     let mut input = valid_input();
     input["type"] = json!("InventedType");
     fixture.write_input(&input);
-    let preview = fixture.run("preview", &[]);
-    assert!(preview.status.success());
-    assert_eq!(output_json(&preview)["type_verified"], false);
+    let prepare = fixture.run("prepare", &[]);
+    assert!(prepare.status.success());
+    assert_eq!(output_json(&prepare)["type_verified"], false);
     let output = fixture.run("create", &[]);
     assert!(!output.status.success());
     assert!(!fixture.tools.join("created").exists());
@@ -214,9 +214,9 @@ fn uncertain_and_created_unverified_results_are_distinct() {
 fn create_recollects_the_git_snapshot() {
     let fixture = Fixture::new("ok");
     let old_head = fixture.git(&["rev-parse", "HEAD"]);
-    let preview = fixture.run_mode("preview", "head", &[]);
+    let prepare = fixture.run_mode("prepare", "head", &[]);
     assert!(
-        output_json(&preview)["body"]
+        output_json(&prepare)["body"]
             .as_str()
             .unwrap()
             .contains(&old_head)

@@ -1,15 +1,19 @@
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use super::git;
 use crate::error::TaskError;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
 pub(super) enum VersionMode {
     Head,
     Actual,
     None,
 }
 
+#[derive(Clone)]
 pub(super) enum Version {
     Head { hash: String, title: String },
     Actual,

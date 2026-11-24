@@ -108,13 +108,23 @@ Agent 围绕已接受任务的目标和完成条件推进。发现事项时，�
 
 公开正文写明具体事项、背景、影响或目标，使协作者能够独立理解和接手。条件与步骤按实际情况填写，已有命令、输入、结果及必要证据直接提供或引用协作者可取得的材料。已确认事实与推断分别表达，未知信息保留未知；平台有关时填写稳定平台字段，具体运行配置放入条件与步骤，仓库已固定的依赖和工具版本按必要性说明。公开内容不依赖忽略目录或私有会话才能理解和复核。
 
-GitHub Issues 是成功登记后的长期事实来源。成功关联后，本地仅保留远端仓库、编号、URL 和私有恢复信息，移除暂记内容及冻结正文；Open/Closed、Priority 和公开结论由 GitHub 管理。计划或记忆保留 URL、必要摘要和恢复入口，事项状态以远端为准。
+GitHub Issues 是成功登记后的长期事实来源。成功关联后，私有暂记仅保留远端仓库、编号、URL 和私有恢复信息，移除暂记内容及冻结正文；公开草稿输入文件继续保留。Open/Closed、Priority 和公开结论由 GitHub 管理，本地草稿不镜像远端状态。计划或记忆保留 URL、必要摘要和恢复入口，事项状态以远端为准。
+
+### 本地公开草稿
+
+仓库根目录 `issues/` 被 Git 忽略，用于保存待审阅或后续发布的公开草稿。每项草稿以 JSON 为唯一可编辑来源，MD 和 `index.md` 从 JSON 派生；完整标题用于索引展示，文件名使用稳定短 ID。管理元数据包含 `format_version`、完整 `id`、首次分配的 `file_stem`、`version_mode`，`input` 保存原始公开字段。完整 ID 沿用私有暂记 UUID，管理元数据只参与本地操作；发布仅取公开字段生成载荷。
+
+短 ID 默认取 UUID 去连字符后的前 8 位，发生路径碰撞时按每次 4 位延长新条目，已分配名称保持稳定。默认 `export` 保存 `<短ID>.json`、生成含标题与 Type 的 `<短ID>.md` 并刷新索引。导出原始公开输入时可用 `--note` 复用既有事项；缺省则创建私有信息为未知的新暂记。已有事项通过受管理 JSON 或显式 `--note` 继续导出，标题修改保持身份和文件名。
+
+日常编辑 JSON。执行 `cargo xtask issue index` 会验证全部草稿并重建 MD 和索引；工具导出后自动刷新。管理目录按操作加锁，同身份 JSON 以及可确认归属的派生文件采用完整生成后替换；已有无关文件保留。权威 JSON 保存后若派生失败，沿用已报告的身份与文件位置，通过 `index` 恢复。损坏草稿明确报告，不跳过生成缺项索引。
+
+公开草稿与私有暂记分别保留各自信息。本地取证标识、会话和发布准备过程由私有暂记承接；草稿正文围绕协作者理解、复现和处理问题所需的事项、条件、结果、影响与目标组织。额外提交历史或证据标识按其实际定位、复现和验证价值选用。
 
 ### 发布入口与版本
 
-Agent 通过 `cargo xtask issue` 暂记、预览、查重、创建和关联。联网操作需已登录且有目标仓库权限的 GitHub CLI；公开操作以当前 Git 仓库的 origin 确认 github.com 目标。公开 JSON 为扁平对象，值均为字符串：`title`、`type` 为标题和原生类型，其余字段 ID、必填和选项以实际 `record.yml` 为准。
+Agent 通过 `cargo xtask issue` 暂记、准备、导出、重建索引、查重、创建和关联。联网操作需已登录且有目标仓库权限的 GitHub CLI；公开操作以当前 Git 仓库的 origin 确认 github.com 目标。原始公开 JSON 为扁平对象，值均为字符串：`title`、`type` 为标题和原生类型，其余字段 ID、必填和选项以实际 `record.yml` 为准。受管理草稿通过包裹层保存本地元数据，`input` 继续使用同一公开字段合同，两种来源共用严格校验与正文渲染。
 
-`preview/search/create` 显式指定 `--version-mode`，由记录者按事项选择：
+`prepare/export/search/create` 对原始公开输入显式指定 `--version-mode`；受管理草稿从元数据读取，显式参数须与之相同。由记录者按事项选择：
 
 | 模式 | 输入与含义 | 工具核验 |
 | --- | --- | --- |
@@ -128,9 +138,9 @@ Agent 通过 `cargo xtask issue` 暂记、预览、查重、创建和关联。�
 
 公开登记按以下顺序进行：
 
-1. 核对本地暂记、公开登记条件及独立准备的公开 JSON。执行 `cargo xtask issue preview --input <public.json> --version-mode <mode>`，检查完整正文和目标仓库。预览离线运行，Type 可用性、权限、仓库状态及 `head` 提交的远端可取得性尚未核验。
+1. 核对本地暂记、公开登记条件及独立准备的公开 JSON。执行 `cargo xtask issue prepare --input <public.json> --version-mode <mode>`，以 JSON 检查完整正文和目标仓库。需要本地草稿时，执行 `cargo xtask issue export --input <public.json> --version-mode <mode> [--note <uuid>]`，再阅读生成的 MD 与索引；受管理草稿可直接 `prepare/export --input issues/<短ID>.json`。显式 `export --output <body.md>` 只写最终正文，已有目标保留、父目录须存在，相对路径按调用目录解析，该形式不接受 `--note`。准备与导出均离线运行，Type 可用性、权限、仓库状态及 `head` 提交的远端可取得性尚未核验。
 2. 执行 `cargo xtask issue search --input <public.json> --version-mode <mode>` 做一次轻量查重，核对返回的候选。高度相关时复用已有 Issue，按发布检查要求向原记录追加新证据，再用 `cargo xtask issue link --note <uuid> --url <issue-url>` 保存本地关联；搜索仅提供候选，事实关联由 Agent 判断。
-3. 确定新建后，执行 `cargo xtask issue create --input <public.json> --note <uuid> --version-mode <mode>`。创建必须关联既有暂记；命令校验远端条件并再次查重。遇候选会返回 `candidates_require_decision` 且未创建；核对后仍决定新建时，在原命令追加 `--new`。查重失败时先解决读取问题。
+3. 确定新建后，执行 `cargo xtask issue create --input <public.json> --note <uuid> --version-mode <mode>`；受管理草稿可用 `cargo xtask issue create --input issues/<短ID>.json`，自动读取原暂记身份和版本模式。显式提供的身份须与草稿相同。创建必须打开既有私有暂记，缺失时明确失败；命令校验远端条件并再次查重。遇候选会返回 `candidates_require_decision` 且未创建；核对后仍决定新建时，在原命令追加 `--new`。查重失败时先解决读取问题。
 4. 仅在结果为 `created_and_verified` 时报告工具创建及完整回读成功，保留编号和 URL。复用已有 Issue 时，`link` 只读核验目标仓库、编号、URL 及确为 Issue，成功后报告关联完成；公开正文、Type、标题的创建核验由 `create` 完成。Priority 及其他 Issue Fields 由后续整理管理。
 
 ### 发布中断与恢复

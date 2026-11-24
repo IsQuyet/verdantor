@@ -6,7 +6,25 @@ use std::{
 use super::{identity::NoteId, version::VersionMode};
 use crate::error::TaskError;
 
-pub(super) const USAGE: &str = "cargo xtask issue note --input <local.json>\ncargo xtask issue preview|search --input <public.json> --version-mode head|actual|none\ncargo xtask issue create --input <public.json> --note <uuid> --version-mode head|actual|none [--new] [--confirmed-not-created]\ncargo xtask issue link --note <uuid> --url <issue-url>\nnote 私有输入：title、note、private.discoverer、private.recovery；可缺省未知信息。\n公开 JSON：title、type 与 record.yml 的字段 ID，均为字符串，不从私有暂记生成。\nhead: version 留空，展示提交标题（完整 HEAD 哈希），远端按完整哈希核验；actual: version 必填实际版本；none: version 留空，不读 HEAD。\n相关 diff 由记录者核对；工具不采集 branch/dirty。Priority 留空。\n候选需 --new 明确新建；Publishing 无可靠身份时，经调用者查证确未创建才用 --confirmed-not-created 重试；已有 URL 用 link 恢复。输入始终保留，POST 不自动重试。";
+pub(super) const USAGE: &str = concat!(
+    "cargo xtask issue note --input <local.json>\n",
+    "cargo xtask issue prepare|search --input <json> [--version-mode head|actual|none]\n",
+    "cargo xtask issue export --input <json> [--version-mode head|actual|none] [--note <uuid>]\n",
+    "cargo xtask issue export --input <json> [--version-mode head|actual|none] --output <body.md>\n",
+    "cargo xtask issue index\n",
+    "cargo xtask issue create --input <json> [--note <uuid>] [--version-mode head|actual|none] [--new] [--confirmed-not-created]\n",
+    "cargo xtask issue link --note <uuid> --url <issue-url>\n",
+    "公开输入：title、type 与 record.yml 字段 ID，均为字符串，须显式 --version-mode；create 须指定既有 --note。\n",
+    "受管理 JSON：格式版本、完整 UUID、file_stem、version_mode、input；模式和 note 自动读取，显式参数须一致。\n",
+    "head: version 留空，展示提交标题（完整 HEAD 哈希）；actual: version 必填实际版本；none: version 留空，不读 HEAD。\n",
+    "prepare 离线校验并返回 JSON；默认 export 保存 issues/<短ID>.json 和可读 MD，自动刷新索引。\n",
+    "默认导出可复用 --note，缺省则创建新本地身份；已有事项使用其受管理 JSON 或 --note 继续导出。\n",
+    "--output 仅导出最终正文，已有文件保留，父目录须存在，相对路径按调用目录解析。\n",
+    "index 从权威 JSON 重建阅读稿和索引；请编辑 JSON。Type、权限、仓库状态及 head 可取得性在发布时核验。\n",
+    "note 私有输入：title、note、private.discoverer、private.recovery；允许未知。私有暂记不生成公开内容。\n",
+    "相关 diff 由记录者核对；工具不采集 branch/dirty。Priority 留空。\n",
+    "候选需 --new 明确新建；Publishing 无可靠身份时，经查证确未创建才用 --confirmed-not-created；已有 URL 用 link。输入保留，POST 不自动重试。"
+);
 
 pub(super) enum Command {
     Note {
@@ -15,20 +33,24 @@ pub(super) enum Command {
     Public {
         action: Action,
         input: PathBuf,
-        version_mode: VersionMode,
+        version_mode: Option<VersionMode>,
     },
+    Index,
     Link {
         note: NoteId,
         url: String,
     },
 }
 
-#[derive(Clone, Copy)]
 pub(super) enum Action {
-    Preview,
+    Prepare,
+    Export {
+        output: Option<PathBuf>,
+        note: Option<NoteId>,
+    },
     Search,
     Create {
-        note: NoteId,
+        note: Option<NoteId>,
         choose_new: bool,
         confirmed_not_created: bool,
     },
@@ -37,6 +59,7 @@ pub(super) enum Action {
 #[derive(Default)]
 struct Arguments {
     input: Option<PathBuf>,
+    output: Option<PathBuf>,
     version_mode: Option<VersionMode>,
     note: Option<NoteId>,
     url: Option<String>,
@@ -51,15 +74,28 @@ pub(super) fn parse(args: &[OsString]) -> Result<Option<Command>, TaskError> {
     let command = args
         .first()
         .and_then(|arg| arg.to_str())
-        .filter(|arg| matches!(*arg, "note" | "preview" | "search" | "create" | "link"))
+        .filter(|arg| {
+            matches!(
+                *arg,
+                "note" | "prepare" | "export" | "index" | "search" | "create" | "link"
+            )
+        })
         .ok_or(TaskError::InvalidInput(USAGE))?;
     if args.len() == 2 && matches!(args[1].to_str(), Some("--help" | "-h")) {
         return Ok(None);
     }
+    if command == "index" {
+        return if args.len() == 1 {
+            Ok(Some(Command::Index))
+        } else {
+            Err(TaskError::InvalidInput(USAGE))
+        };
+    }
     let arguments = parse_arguments(&args[1..])?;
     match command {
         "note"
-            if arguments.note.is_none()
+            if arguments.output.is_none()
+                && arguments.note.is_none()
                 && arguments.url.is_none()
                 && arguments.version_mode.is_none()
                 && !arguments.choose_new
@@ -70,7 +106,8 @@ pub(super) fn parse(args: &[OsString]) -> Result<Option<Command>, TaskError> {
             }))
         }
         "link"
-            if arguments.input.is_none()
+            if arguments.output.is_none()
+                && arguments.input.is_none()
                 && arguments.version_mode.is_none()
                 && !arguments.choose_new
                 && !arguments.confirmed_not_created =>
@@ -80,7 +117,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<Option<Command>, TaskError> {
                 url: arguments.url.ok_or(TaskError::InvalidInput(USAGE))?,
             }))
         }
-        "preview" | "search" | "create" if arguments.url.is_none() => {
+        "prepare" | "export" | "search" | "create" if arguments.url.is_none() => {
             public(command, arguments).map(Some)
         }
         _ => Err(TaskError::InvalidInput(USAGE)),
@@ -89,19 +126,30 @@ pub(super) fn parse(args: &[OsString]) -> Result<Option<Command>, TaskError> {
 
 fn public(command: &str, arguments: Arguments) -> Result<Command, TaskError> {
     let action = match command {
-        "preview" | "search"
-            if arguments.note.is_none()
+        "prepare" | "search"
+            if arguments.output.is_none()
+                && arguments.note.is_none()
                 && !arguments.choose_new
                 && !arguments.confirmed_not_created =>
         {
-            if command == "preview" {
-                Action::Preview
+            if command == "prepare" {
+                Action::Prepare
             } else {
                 Action::Search
             }
         }
-        "create" => Action::Create {
-            note: arguments.note.ok_or(TaskError::InvalidInput(USAGE))?,
+        "export"
+            if !arguments.choose_new
+                && !arguments.confirmed_not_created
+                && (arguments.output.is_none() || arguments.note.is_none()) =>
+        {
+            Action::Export {
+                output: arguments.output,
+                note: arguments.note,
+            }
+        }
+        "create" if arguments.output.is_none() => Action::Create {
+            note: arguments.note,
             choose_new: arguments.choose_new,
             confirmed_not_created: arguments.confirmed_not_created,
         },
@@ -110,9 +158,7 @@ fn public(command: &str, arguments: Arguments) -> Result<Command, TaskError> {
     Ok(Command::Public {
         action,
         input: arguments.input.ok_or(TaskError::InvalidInput(USAGE))?,
-        version_mode: arguments
-            .version_mode
-            .ok_or(TaskError::InvalidInput(USAGE))?,
+        version_mode: arguments.version_mode,
     })
 }
 
@@ -123,6 +169,9 @@ fn parse_arguments(args: &[OsString]) -> Result<Arguments, TaskError> {
         match flag.to_str() {
             Some("--input") if result.input.is_none() => {
                 result.input = Some(PathBuf::from(value(&mut args)?));
+            }
+            Some("--output") if result.output.is_none() => {
+                result.output = Some(PathBuf::from(value(&mut args)?));
             }
             Some("--note") if result.note.is_none() => {
                 result.note = Some(NoteId::parse(utf8(value(&mut args)?)?)?);

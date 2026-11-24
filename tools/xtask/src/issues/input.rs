@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fmt, fs, path::Path};
+use std::{collections::BTreeMap, fmt};
 
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -25,13 +25,14 @@ pub(super) struct Submission {
     pub(super) body: String,
 }
 
-struct UniqueFields(BTreeMap<String, String>);
+#[derive(Clone, Serialize)]
+pub(super) struct Fields(BTreeMap<String, String>);
 
-impl<'de> Deserialize<'de> for UniqueFields {
+impl<'de> Deserialize<'de> for Fields {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct FieldsVisitor;
         impl<'de> Visitor<'de> for FieldsVisitor {
-            type Value = UniqueFields;
+            type Value = Fields;
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str("字段 ID 到字符串的 JSON 对象")
             }
@@ -42,7 +43,7 @@ impl<'de> Deserialize<'de> for UniqueFields {
                         return Err(de::Error::custom(format!("重复输入字段：{key}")));
                     }
                 }
-                Ok(UniqueFields(fields))
+                Ok(Fields(fields))
             }
         }
         deserializer.deserialize_map(FieldsVisitor)
@@ -50,12 +51,12 @@ impl<'de> Deserialize<'de> for UniqueFields {
 }
 
 impl Input {
-    pub(super) fn load(path: &Path, form: &Form, version: &Version) -> Result<Self, TaskError> {
-        let bytes = fs::read(path).map_err(|error| {
-            TaskError::Issue(format!("读取输入 {} 失败：{error}", path.display()))
-        })?;
-        let UniqueFields(mut fields) = serde_json::from_slice(&bytes)
-            .map_err(|error| TaskError::Issue(format!("Issue 输入无效：{error}")))?;
+    pub(super) fn from_fields(
+        source: &Fields,
+        form: &Form,
+        version: &Version,
+    ) -> Result<Self, TaskError> {
+        let Fields(mut fields) = source.clone();
         let title = fields
             .remove("title")
             .ok_or_else(|| TaskError::Issue("缺少 title".into()))?;
@@ -119,7 +120,7 @@ fn quote(output: &mut String, value: &str) {
     }
 }
 
-fn escape_label(label: &str) -> String {
+pub(super) fn escape_label(label: &str) -> String {
     let mut escaped = String::new();
     for character in label.chars() {
         if character.is_ascii_punctuation() {

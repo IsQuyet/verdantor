@@ -93,6 +93,10 @@ impl NoteId {
         Self(Uuid::new_v4())
     }
 
+    pub(super) fn compact(self) -> String {
+        self.0.simple().to_string()
+    }
+
     pub(super) fn parse(value: &str) -> Result<Self, TaskError> {
         Uuid::parse_str(value)
             .map(Self)
