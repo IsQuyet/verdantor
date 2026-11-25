@@ -48,9 +48,9 @@ struct WorkerThread {
     handle: JoinHandle<()>,
 }
 
-struct RetirementRejected {
-    receipts: CpuRetirement,
-    reason: &'static str,
+pub(crate) struct RetirementRejected {
+    pub receipts: CpuRetirement,
+    pub reason: &'static str,
 }
 
 /// 在启动任何世界任务前建立池外回收线程。外层持有唯一的待收结果；
@@ -62,17 +62,33 @@ pub(crate) struct RetirementWorker {
 
 impl RetirementWorker {
     pub(crate) fn start() -> io::Result<Self> {
+        Self::spawn(|| {})
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_paused() -> io::Result<(Self, mpsc::Sender<()>)> {
+        let (release, paused) = mpsc::channel();
+        let worker = Self::spawn(move || {
+            let _ = paused.recv();
+        })?;
+        Ok((worker, release))
+    }
+
+    fn spawn(before_work: impl FnOnce() + Send + 'static) -> io::Result<Self> {
         let (input, tasks) = mpsc::sync_channel(1);
         let handle = thread::Builder::new()
             .name("verdantor-world-retirement".to_owned())
-            .spawn(move || retire_worlds(tasks))?;
+            .spawn(move || {
+                before_work();
+                retire_worlds(tasks);
+            })?;
         Ok(Self {
             thread: Some(WorkerThread { input, handle }),
             pending: None,
         })
     }
 
-    fn begin(&mut self, receipts: CpuRetirement) -> Result<(), RetirementRejected> {
+    pub(crate) fn begin(&mut self, receipts: CpuRetirement) -> Result<(), RetirementRejected> {
         if self.pending.is_some() {
             return Err(RetirementRejected {
                 receipts,
@@ -105,7 +121,7 @@ impl RetirementWorker {
         Ok(())
     }
 
-    fn poll(&mut self) -> Option<Vec<String>> {
+    pub(crate) fn poll(&mut self) -> Option<Vec<String>> {
         match self.pending.as_ref()?.try_recv() {
             Err(mpsc::TryRecvError::Empty) => None,
             result => {
@@ -125,17 +141,19 @@ impl RetirementWorker {
     }
 
     /// 退出时在应用外层收齐待处理轮次，再移交仍在位世界的关闭凭证。
-    pub(crate) fn finish(mut self, retirement: CpuRetirement) -> Vec<String> {
+    pub(crate) fn finish(mut self, retirement: Option<CpuRetirement>) -> Vec<String> {
         let mut failures = Vec::new();
         if self.pending.is_some() {
             failures.extend(self.wait());
         }
-        match self.begin(retirement) {
-            Ok(()) => failures.extend(self.wait()),
-            Err(rejected) => {
-                failures.push(rejected.reason.to_owned());
-                // 应用外层本身在池外；拒收的原凭证仍可在此回收。
-                failures.extend(rejected.receipts.wait());
+        if let Some(retirement) = retirement {
+            match self.begin(retirement) {
+                Ok(()) => failures.extend(self.wait()),
+                Err(rejected) => {
+                    failures.push(rejected.reason.to_owned());
+                    // 应用外层本身在池外；拒收的原凭证仍可在此回收。
+                    failures.extend(rejected.receipts.wait());
+                }
             }
         }
         if self.join().is_err() {
@@ -221,6 +239,6 @@ mod tests {
             panic!("上一轮尚未收取，应退还第二轮关闭凭证");
         };
         assert_eq!(rejected.reason, "上一轮世界退役终态尚未收取");
-        assert!(worker.finish(rejected.receipts).is_empty());
+        assert!(worker.finish(Some(rejected.receipts)).is_empty());
     }
 }

@@ -12,7 +12,6 @@ use bevy::{
     render::renderer::RenderDevice,
     window::PresentMode,
 };
-use host::ServerShutdown;
 use render::{
     ContentGpuLimits, NaturalScene, SceneLimits, SceneStats, TerrainPlugin, TerrainResources,
 };
@@ -24,9 +23,10 @@ use crate::{
         Options, SCENE_ASSET_BYTES, ThreadBudget, window_title,
     },
     error::StartupError,
-    retirement::{CpuRetirement, RetirementWorker},
+    retirement::RetirementWorker,
     runtime::{ClientRuntime, ShutdownReport},
     startup::{ConnectedClient, Integrated, start},
+    world_switch::WorldOwner,
 };
 
 pub(crate) fn run(options: &Options) -> Result<(), Box<dyn Error>> {
@@ -51,10 +51,12 @@ pub(crate) fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     } = integrated;
     let ConnectedClient { session, receipt } = connection;
     let (runtime, completed) = ClientRuntime::new_connected(display, options, connector, receipt);
+    let owner = WorldOwner::new(host, retirement);
+    let app_owner = owner.clone();
     let outcome = catch_unwind(AssertUnwindSafe(move || {
-        build_and_run(app, runtime, session, threads, options)
+        build_and_run(app, runtime, session, threads, options, app_owner)
     }));
-    let shutdown = finish_shutdown(retirement, host.shutdown(), &completed);
+    let shutdown = finish_shutdown(owner, &completed);
     let result = match outcome {
         Ok(Ok(exit)) => shutdown.and_then(|stats| {
             if exit.is_error() {
@@ -89,6 +91,7 @@ fn build_and_run(
     session: ClientSession,
     threads: ThreadBudget,
     options: &Options,
+    owner: WorldOwner,
 ) -> Result<AppExit, Box<dyn Error>> {
     let shading = options.shading;
     let diagnostics = options.diagnostics;
@@ -127,6 +130,7 @@ fn build_and_run(
     install_client(&mut app, session)?;
     crate::camera::install(&mut app)?;
     crate::runtime::install(&mut app);
+    crate::world_switch::install(&mut app, owner);
     let report_receipt = diagnostics_report
         .map(|path| crate::developer_tools::install_exit_report(&mut app, path))
         .transpose()?;
@@ -245,11 +249,11 @@ fn lighting(mut commands: Commands<'_, '_>) {
     ));
 }
 
-fn finish_shutdown(
-    worker: RetirementWorker,
-    host: ServerShutdown,
+pub(crate) fn finish_shutdown(
+    owner: WorldOwner,
     completed: &mpsc::Receiver<ShutdownReport>,
 ) -> Result<Option<SceneStats>, Box<dyn Error>> {
+    owner.stop_active();
     #[cfg(feature = "profiling")]
     let _shutdown = tracing::info_span!(target: "verdantor::profiling", "app.shutdown").entered();
     let mut failures = Vec::new();
@@ -268,7 +272,7 @@ fn finish_shutdown(
             (None, None)
         }
     };
-    failures.extend(worker.finish(CpuRetirement { host, display }));
+    failures.extend(owner.finish(display));
     if failures.is_empty() {
         Ok(stats)
     } else {
@@ -305,11 +309,13 @@ mod tests {
         let mut app = App::new();
         install_client(&mut app, connection.session).unwrap();
         app.insert_resource(runtime);
+        let owner = WorldOwner::new(host, worker);
+        crate::world_switch::install(&mut app, owner.clone());
         app.set_runner(|_app| panic!("模拟窗口运行异常"));
 
         let outcome = catch_unwind(AssertUnwindSafe(|| app.run()));
         assert!(outcome.is_err());
-        assert!(finish_shutdown(worker, host.shutdown(), &completed).is_ok());
+        assert!(finish_shutdown(owner, &completed).is_ok());
     }
 
     // 已有输出在加载内容和启动世界任务之前被拒绝，原有证据保持完整。

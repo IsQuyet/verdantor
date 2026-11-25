@@ -17,6 +17,7 @@ mod retirement;
 mod runtime;
 mod smoke;
 mod startup;
+mod world_switch;
 
 #[cfg(test)]
 mod tests;

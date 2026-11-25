@@ -152,6 +152,19 @@ impl ClientRuntime {
         self.display.as_ref()
     }
 
+    /// 交还显示关闭凭证，并释放所有只对本世界有效的确认与恢复状态。
+    pub(crate) fn retire_world(&mut self) -> Option<DisplayShutdown> {
+        self.connection = None;
+        self.last_center = None;
+        self.interest_retry_pending = false;
+        self.applied_approval = None;
+        self.pending_view = None;
+        self.ready_nonempty = None;
+        self.capture_verified = false;
+        self.stats = None;
+        self.display.take().map(NaturalDisplay::shutdown)
+    }
+
     pub(crate) const fn view_distance(&self) -> ViewDistance {
         self.view_distance
     }
@@ -751,11 +764,22 @@ fn geometry(mut runtime: ResMut<'_, ClientRuntime>) {
 }
 
 #[derive(SystemParam)]
-struct UploadAssets<'w> {
+pub(crate) struct SceneAssetResources<'w> {
     meshes: ResMut<'w, Assets<Mesh>>,
     materials: ResMut<'w, Assets<TerrainMaterial>>,
     buffers: ResMut<'w, Assets<ShaderBuffer>>,
     images: ResMut<'w, Assets<Image>>,
+}
+
+impl SceneAssetResources<'_> {
+    pub(crate) fn assets(&mut self) -> SceneAssets<'_> {
+        SceneAssets {
+            meshes: &mut self.meshes,
+            materials: &mut self.materials,
+            buffers: &mut self.buffers,
+            images: &mut self.images,
+        }
+    }
 }
 
 fn upload(
@@ -764,7 +788,7 @@ fn upload(
     frame: Res<'_, CameraFrame>,
     mut scene: ResMut<'_, NaturalScene>,
     resources: Option<ResMut<'_, TerrainResources>>,
-    mut assets: UploadAssets<'_>,
+    mut assets: SceneAssetResources<'_>,
 ) {
     if runtime.fault.is_some() {
         return;
@@ -781,12 +805,7 @@ fn upload(
         scene.advance(
             display,
             frame.into_inner().0,
-            &mut SceneAssets {
-                meshes: &mut assets.meshes,
-                materials: &mut assets.materials,
-                buffers: &mut assets.buffers,
-                images: &mut assets.images,
-            },
+            &mut assets.assets(),
             &mut resources,
             &mut commands,
             SceneBudget {
