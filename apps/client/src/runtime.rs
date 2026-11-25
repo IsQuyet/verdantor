@@ -152,6 +152,17 @@ impl ClientRuntime {
         self.display.as_ref()
     }
 
+    /// 采用新运行的显示域与首个连接，沿用进程级设置和退出报告通道。
+    pub(crate) fn attach_world(
+        &mut self,
+        display: NaturalDisplay,
+        connector: ClientConnector,
+        receipt: host::ConnectionReceipt,
+    ) {
+        self.display = Some(display);
+        self.connection = Some(ConnectionLifecycle::new(connector, receipt));
+    }
+
     /// 交还显示关闭凭证，并释放所有只对本世界有效的确认与恢复状态。
     pub(crate) fn retire_world(&mut self) -> Option<DisplayShutdown> {
         self.connection = None;

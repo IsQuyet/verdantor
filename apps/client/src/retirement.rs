@@ -1,11 +1,13 @@
 use std::{
     io,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread::{self, JoinHandle},
 };
 
 use host::{ServerExitReason, ServerShutdown};
-use render::DisplayShutdown;
+use render::{DisplayShutdown, NaturalView};
+
+use crate::startup::{Integrated, WorldFactory};
 
 /// 一个世界的 CPU 关闭凭证。GPU 场景由渲染调度单独退役。
 pub(crate) struct CpuRetirement {
@@ -38,13 +40,46 @@ impl CpuRetirement {
     }
 }
 
-struct RetirementRequest {
-    receipts: CpuRetirement,
-    complete: mpsc::SyncSender<Vec<String>>,
+type LaunchResult = Result<Integrated, String>;
+
+pub(crate) struct PendingLaunch(mpsc::Receiver<LaunchResult>);
+
+impl PendingLaunch {
+    pub(crate) fn poll(&self) -> Option<LaunchResult> {
+        match self.0.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(missing_launch_result())),
+        }
+    }
+
+    pub(crate) fn wait(self) -> LaunchResult {
+        self.0
+            .recv()
+            .unwrap_or_else(|_| Err(missing_launch_result()))
+    }
+}
+
+fn missing_launch_result() -> String {
+    "未取得新世界装配结果".to_owned()
+}
+
+enum WorkerRequest {
+    Retire {
+        receipts: CpuRetirement,
+        complete: mpsc::SyncSender<Vec<String>>,
+    },
+    Launch {
+        factory: Arc<WorldFactory>,
+        mode: NaturalView,
+        complete: mpsc::SyncSender<LaunchResult>,
+    },
+    #[cfg(test)]
+    Barrier(mpsc::Sender<()>),
 }
 
 struct WorkerThread {
-    input: mpsc::SyncSender<RetirementRequest>,
+    input: mpsc::SyncSender<WorkerRequest>,
     handle: JoinHandle<()>,
 }
 
@@ -104,7 +139,7 @@ impl RetirementWorker {
         let (complete, result) = mpsc::sync_channel(1);
         if let Err(error) = thread
             .input
-            .try_send(RetirementRequest { receipts, complete })
+            .try_send(WorkerRequest::Retire { receipts, complete })
         {
             let (request, reason) = match error {
                 mpsc::TrySendError::Full(request) => (request, "世界退役线程的移交槽已占用"),
@@ -112,13 +147,55 @@ impl RetirementWorker {
                     (request, "世界退役线程未接收关闭凭证")
                 }
             };
-            return Err(RetirementRejected {
-                receipts: request.receipts,
-                reason,
-            });
+            let WorkerRequest::Retire { receipts, .. } = request else {
+                unreachable!("try_send 原样退回提交的退役请求");
+            };
+            return Err(RetirementRejected { receipts, reason });
         }
         self.pending = Some(result);
         Ok(())
+    }
+
+    pub(crate) fn begin_launch(
+        &self,
+        factory: Arc<WorldFactory>,
+        mode: NaturalView,
+    ) -> Result<PendingLaunch, &'static str> {
+        if self.pending.is_some() {
+            return Err("上一轮世界退役终态尚未收取");
+        }
+        let thread = self.thread.as_ref().ok_or("世界任务线程已经关闭")?;
+        let (complete, result) = mpsc::sync_channel(1);
+        thread
+            .input
+            .try_send(WorkerRequest::Launch {
+                factory,
+                mode,
+                complete,
+            })
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => "世界任务线程的移交槽已占用",
+                mpsc::TrySendError::Disconnected(_) => "世界任务线程未接收启动请求",
+            })?;
+        Ok(PendingLaunch(result))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_through_queued_work(&self) {
+        let (signal, ready) = mpsc::channel();
+        if self
+            .thread
+            .as_ref()
+            .unwrap()
+            .input
+            .send(WorkerRequest::Barrier(signal))
+            .is_err()
+        {
+            panic!("池外线程已结束，未接收测试屏障");
+        }
+        ready
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
     }
 
     pub(crate) fn poll(&mut self) -> Option<Vec<String>> {
@@ -177,11 +254,36 @@ impl Drop for RetirementWorker {
     }
 }
 
-fn retire_worlds(requests: mpsc::Receiver<RetirementRequest>) {
+fn retire_worlds(requests: mpsc::Receiver<WorkerRequest>) {
     for request in requests {
-        let result = request.receipts.wait();
         // 每一轮独享一个结果槽；接收方即使正在退出，发送也无需等待取件。
-        let _ = request.complete.send(result);
+        match request {
+            WorkerRequest::Retire { receipts, complete } => {
+                let _ = complete.send(receipts.wait());
+            }
+            WorkerRequest::Launch {
+                factory,
+                mode,
+                complete,
+            } => {
+                let result = factory.launch(mode).map_err(|error| error.to_string());
+                if let Err(mpsc::SendError(Ok(world))) = complete.send(result) {
+                    let _ = uninstalled_world(world).wait();
+                }
+            }
+            #[cfg(test)]
+            WorkerRequest::Barrier(ready) => {
+                let _ = ready.send(());
+            }
+        }
+    }
+}
+
+pub(crate) fn uninstalled_world(world: Integrated) -> CpuRetirement {
+    drop(world.connection);
+    CpuRetirement {
+        host: world.host.shutdown(),
+        display: Some(world.display.shutdown()),
     }
 }
 

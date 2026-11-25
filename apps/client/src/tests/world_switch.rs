@@ -8,22 +8,24 @@ use std::{
 
 use bevy::{
     prelude::*,
-    window::{PrimaryWindow, WindowCloseRequested},
+    window::{ClosingWindow, PrimaryWindow, WindowCloseRequested},
 };
-use render::NaturalScene;
+use render::{NaturalScene, NaturalView};
 use replica::ClientSession;
+use world_state::{RunEpoch, WorldRun};
 
 use super::{
-    headless::{APPLICATION_RUN, headless_integrated},
+    headless::{APPLICATION_RUN, headless_integrated, settled_memory_inventory},
     waiting::{WaitGuard, WaitState},
 };
 use crate::{
     application::finish_shutdown,
     config::{ContentInput, Options, ViewDistance},
     retirement::RetirementWorker,
-    runtime::{ClientRuntime, ClientWork, ShutdownReport},
+    runtime::{ClientRuntime, ClientWork, GROUP, ShutdownReport},
     startup::start,
-    world_switch::{self, RestartConfirmed, WorldOwner, WorldSwitch},
+    world_owner::WorldOwner,
+    world_switch::{self, RestartConfirmed, WorldScene, WorldSwitch},
 };
 
 fn fixture() -> (
@@ -39,13 +41,14 @@ fn fixture() -> (
         view_distance: ViewDistance::new(16.0).unwrap(),
         ..Options::parse([]).unwrap().unwrap()
     };
-    let (_, integrated) = start(&options).unwrap();
+    let (factory, mut integrated) = start(&options).unwrap();
+    integrated.display.set_mode(NaturalView::RawCubes).unwrap();
     let (mut app, host, completed) = headless_integrated(App::new(), &options, integrated);
     let (worker, release) = RetirementWorker::start_paused().unwrap();
-    let owner = WorldOwner::new(host, worker);
+    let owner = WorldOwner::new(host, factory, worker);
     // 将停止等待的信箱交还调用者，夹具内外都在回收器之前析构它。
     let release_on_drop = release;
-    world_switch::install(&mut app, owner.clone());
+    world_switch::install(&mut app, owner.clone(), WorldScene::new(&options).unwrap());
     (app, owner, completed, release_on_drop)
 }
 
@@ -60,19 +63,68 @@ fn count_navigation(mut frames: ResMut<NavigationFrames>) {
     frames.0 += 1;
 }
 
-// 确认帧开始就停止旧世界工作，CPU 与脱离渲染器的场景退役结束后才进入空槽就绪。
+fn await_settled_run(app: &mut App) -> WorldRun {
+    let mut wait = WaitGuard::new("临时世界确认与显示", Duration::from_secs(30));
+    loop {
+        if let Some(run) = settled_memory_inventory(app)
+            .filter(|inventory| inventory.nonempty != 0)
+            .and_then(|_| app.world().resource::<ClientSession>().replica(GROUP))
+            .map(replica::Replica::run_id)
+        {
+            return run;
+        }
+        let state = if matches!(
+            app.world().resource::<WorldSwitch>(),
+            WorldSwitch::Failed { .. }
+        ) || app.should_exit().is_some()
+        {
+            WaitState::Failed("世界流水提前结束".to_owned())
+        } else {
+            WaitState::Pending
+        };
+        wait.check(Instant::now(), state, || {
+            app.world()
+                .resource::<ClientRuntime>()
+                .display()
+                .map(render::NaturalDisplay::stats)
+        });
+        app.update();
+        thread::yield_now();
+    }
+}
+
+fn await_retired(app: &mut App) {
+    let mut wait = WaitGuard::new("旧世界退役", Duration::from_secs(30));
+    loop {
+        let state = match app.world().resource::<WorldSwitch>() {
+            WorldSwitch::Retiring(_) => WaitState::Pending,
+            WorldSwitch::Retired(_) => WaitState::Ready,
+            _ => WaitState::Failed("未进入退役或退役失败".to_owned()),
+        };
+        if wait.check(Instant::now(), state, || {
+            app.world().contains_resource::<ClientSession>()
+        }) {
+            return;
+        }
+        app.update();
+        thread::yield_now();
+    }
+}
+
+// 确认帧停止旧世界工作；退役排空后同一 App 接入新身份，并以原模式完成确认与显示。
 #[test]
-fn a_confirmed_switch_removes_the_world_before_navigation_and_retires_it() {
+fn confirmed_restart_pauses_navigation_and_replaces_the_world_in_the_same_app() {
     let _application = APPLICATION_RUN.lock().unwrap();
     let (mut app, owner, completed, release) = fixture();
     app.init_resource::<NavigationFrames>();
     app.add_systems(Update, count_navigation.in_set(ClientWork::Navigate));
-    app.update();
-    assert_eq!(app.world().resource::<NavigationFrames>().0, 1);
+    let old_run = await_settled_run(&mut app);
+    let old_frames = app.world().resource::<NavigationFrames>().0;
+    assert!(old_frames > 0);
 
     confirm(&mut app);
     app.update();
-    assert_eq!(app.world().resource::<NavigationFrames>().0, 1);
+    assert_eq!(app.world().resource::<NavigationFrames>().0, old_frames);
     assert!(!app.world().contains_resource::<ClientSession>());
     assert!(!app.world().contains_resource::<NaturalScene>());
     assert!(app.world().resource::<ClientRuntime>().display().is_none());
@@ -82,27 +134,25 @@ fn a_confirmed_switch_removes_the_world_before_navigation_and_retires_it() {
         WorldSwitch::Retiring(_)
     ));
     release.send(()).unwrap();
-    let mut wait = WaitGuard::new("旧世界退役", Duration::from_secs(30));
-    loop {
-        let state = match app.world().resource::<WorldSwitch>() {
-            WorldSwitch::Retiring(_) => WaitState::Pending,
-            WorldSwitch::Retired => WaitState::Ready,
-            _ => WaitState::Failed("未进入退役或退役失败".to_owned()),
-        };
-        if wait.check(Instant::now(), state, || {
-            app.world().resource::<NavigationFrames>().0
-        }) {
-            break;
-        }
-        app.update();
-        thread::yield_now();
-    }
+    await_retired(&mut app);
     confirm(&mut app);
     app.update();
     assert!(matches!(
         app.world().resource::<WorldSwitch>(),
-        WorldSwitch::Retired
+        WorldSwitch::Starting
     ));
+    assert!(!app.world().contains_resource::<ClientSession>());
+    let new_run = await_settled_run(&mut app);
+    assert_ne!(new_run.world, old_run.world);
+    assert_eq!(new_run.epoch, RunEpoch::FIRST);
+    assert_eq!(
+        app.world()
+            .resource::<ClientRuntime>()
+            .display()
+            .unwrap()
+            .mode(),
+        NaturalView::RawCubes
+    );
     drop(app);
     assert!(finish_shutdown(owner, &completed).is_ok());
 }
@@ -131,6 +181,82 @@ fn a_primary_window_close_wins_over_a_same_frame_confirmation() {
     assert!(app.world().contains_resource::<NaturalScene>());
     drop(app);
     assert!(finish_shutdown(owner, &completed).is_ok());
+}
+
+fn enable_window_close(app: &mut App) -> Entity {
+    app.add_plugins(WindowPlugin {
+        primary_window: None,
+        ..default()
+    });
+    app.world_mut()
+        .query_filtered::<Entity, With<PrimaryWindow>>()
+        .single(app.world())
+        .unwrap()
+}
+
+// 主窗口标记关闭的帧暂停退役，即使 CPU 终态已可收取；关闭之后由外层收尾。
+#[test]
+fn closing_during_retirement_leaves_ready_cpu_result_for_shutdown() {
+    let _application = APPLICATION_RUN.lock().unwrap();
+    let (mut app, owner, completed, release) = fixture();
+    let window = enable_window_close(&mut app);
+    confirm(&mut app);
+    app.update();
+    release.send(()).unwrap();
+    owner.wait_through_queued_work();
+    app.world_mut()
+        .write_message(WindowCloseRequested { window })
+        .unwrap();
+    app.update();
+    assert!(app.world().get::<ClosingWindow>(window).is_some());
+    assert!(app.should_exit().is_none());
+    assert!(matches!(
+        app.world().resource::<WorldSwitch>(),
+        WorldSwitch::Retiring(_)
+    ));
+    app.update();
+    assert_eq!(app.should_exit(), Some(AppExit::Success));
+    drop(app);
+    assert!(finish_shutdown(owner, &completed).is_ok());
+}
+
+// 空窗收到主窗口关闭时不启动或安装新运行；已完成的装配结果交外层收回。
+#[test]
+fn closing_the_primary_window_prevents_launch_and_attachment() {
+    let _application = APPLICATION_RUN.lock().unwrap();
+    for start_before_close in [false, true] {
+        let (mut app, owner, completed, release) = fixture();
+        let window = enable_window_close(&mut app);
+        confirm(&mut app);
+        app.update();
+        release.send(()).unwrap();
+        await_retired(&mut app);
+        if start_before_close {
+            app.update();
+            assert!(matches!(
+                app.world().resource::<WorldSwitch>(),
+                WorldSwitch::Starting
+            ));
+            owner.wait_through_queued_work();
+        }
+        app.world_mut()
+            .write_message(WindowCloseRequested { window })
+            .unwrap();
+        app.update();
+        let phase = app.world().resource::<WorldSwitch>();
+        if start_before_close {
+            assert!(matches!(phase, WorldSwitch::Starting));
+        } else {
+            assert!(matches!(phase, WorldSwitch::Retired(_)));
+        }
+        assert!(!app.world().contains_resource::<ClientSession>());
+        assert!(!app.world().contains_resource::<NaturalScene>());
+        app.update();
+        assert_eq!(app.should_exit(), Some(AppExit::Success));
+        assert!(!app.world().contains_resource::<ClientSession>());
+        drop(app);
+        assert!(finish_shutdown(owner, &completed).is_ok());
+    }
 }
 
 // 已确认退役后 runner 无论返回还是展开，外层均收齐已经移交的 CPU 关闭凭证。

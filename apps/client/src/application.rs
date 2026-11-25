@@ -12,9 +12,7 @@ use bevy::{
     render::renderer::RenderDevice,
     window::PresentMode,
 };
-use render::{
-    ContentGpuLimits, NaturalScene, SceneLimits, SceneStats, TerrainPlugin, TerrainResources,
-};
+use render::{ContentGpuLimits, SceneStats, TerrainPlugin, TerrainResources};
 use replica::{ClientSession, install_client};
 
 use crate::{
@@ -26,7 +24,8 @@ use crate::{
     retirement::RetirementWorker,
     runtime::{ClientRuntime, ShutdownReport},
     startup::{ConnectedClient, Integrated, start},
-    world_switch::WorldOwner,
+    world_owner::WorldOwner,
+    world_switch::{self, WorldScene},
 };
 
 pub(crate) fn run(options: &Options) -> Result<(), Box<dyn Error>> {
@@ -41,7 +40,7 @@ pub(crate) fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     }
     let (app, profiling) = crate::profiling::initialize(options)?;
     let retirement = RetirementWorker::start().map_err(StartupError::RetirementWorker)?;
-    let (_worlds, integrated) = start(options)?;
+    let (worlds, integrated) = start(options)?;
     let Integrated {
         connection,
         connector,
@@ -51,7 +50,7 @@ pub(crate) fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     } = integrated;
     let ConnectedClient { session, receipt } = connection;
     let (runtime, completed) = ClientRuntime::new_connected(display, options, connector, receipt);
-    let owner = WorldOwner::new(host, retirement);
+    let owner = WorldOwner::new(host, worlds, retirement);
     let app_owner = owner.clone();
     let outcome = catch_unwind(AssertUnwindSafe(move || {
         build_and_run(app, runtime, session, threads, options, app_owner)
@@ -102,6 +101,7 @@ fn build_and_run(
         .map(render::NaturalDisplay::mode)
         .ok_or("显示任务域在图形装配前已关闭")?;
     let view_distance = runtime.view_distance();
+    let settings = WorldScene::new(options)?;
     app.insert_resource(runtime);
     app.add_plugins(
         DefaultPlugins
@@ -130,22 +130,18 @@ fn build_and_run(
     install_client(&mut app, session)?;
     crate::camera::install(&mut app)?;
     crate::runtime::install(&mut app);
-    crate::world_switch::install(&mut app, owner);
+    world_switch::install(&mut app, owner, settings);
     let report_receipt = diagnostics_report
         .map(|path| crate::developer_tools::install_exit_report(&mut app, path))
         .transpose()?;
     let interactive = !app.world().resource::<ClientRuntime>().smoke_active();
     crate::developer_tools::install_graphics(&mut app, debug_ui, interactive);
     app.add_plugins(TerrainPlugin);
-    let limits = SceneLimits {
-        max_meshes: NonZeroUsize::try_from(view_distance.display_chunks())?,
-        max_asset_bytes: NonZeroUsize::try_from(SCENE_ASSET_BYTES)?,
-    };
     let scene = app
         .world()
         .resource::<ClientRuntime>()
         .display()
-        .map(|display| NaturalScene::new(display, shading, limits))
+        .map(|display| settings.create(display))
         .ok_or("显示任务域在图形装配前已关闭")?;
     app.insert_resource(scene);
     app.insert_resource(ClearColor(Color::srgb(0.48, 0.68, 0.88)));
@@ -296,7 +292,7 @@ mod tests {
             ..Options::parse([]).unwrap().unwrap()
         };
         let worker = RetirementWorker::start().unwrap();
-        let (_, integrated) = start(&options).unwrap();
+        let (worlds, integrated) = start(&options).unwrap();
         let Integrated {
             connection,
             connector,
@@ -309,8 +305,8 @@ mod tests {
         let mut app = App::new();
         install_client(&mut app, connection.session).unwrap();
         app.insert_resource(runtime);
-        let owner = WorldOwner::new(host, worker);
-        crate::world_switch::install(&mut app, owner.clone());
+        let owner = WorldOwner::new(host, worlds, worker);
+        world_switch::install(&mut app, owner.clone(), WorldScene::new(&options).unwrap());
         app.set_runner(|_app| panic!("模拟窗口运行异常"));
 
         let outcome = catch_unwind(AssertUnwindSafe(|| app.run()));
