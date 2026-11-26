@@ -4296,6 +4296,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "replication"
+version = "0.1.0"
+dependencies = [
+ "bevy_app",
+ "blake3",
+ "content",
+ "imbl",
+ "net",
+ "replica",
+ "space",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "voxel",
+ "world",
+ "world-state",
+ "worldgen",
+]
+
+[[package]]
 name = "ron"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

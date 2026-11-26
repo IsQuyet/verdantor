@@ -1,0 +1,45 @@
+[package]
+name = "replication"
+description = "Verdantor 的服务端逐连接同步、对账、缓存报价与持有账审计"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+profiling = [
+    "content/profiling",
+    "dep:tracing",
+    "voxel/profiling",
+    "world/profiling",
+    "worldgen/profiling",
+]
+profiling-detailed = [
+    "content/profiling-detailed",
+    "profiling",
+    "voxel/profiling-detailed",
+    "world/profiling-detailed",
+    "worldgen/profiling-detailed",
+]
+
+[dependencies]
+content = { path = "../../crates/content" }
+imbl.workspace = true
+net = { path = "../../crates/net" }
+space = { path = "../../crates/space" }
+tracing = { workspace = true, optional = true }
+uuid.workspace = true
+voxel = { path = "../../crates/voxel" }
+world = { path = "../world" }
+world-state = { path = "../../crates/world-state" }
+worldgen = { path = "../worldgen" }
+
+[dev-dependencies]
+bevy_app.workspace = true
+blake3.workspace = true
+replica = { path = "../../client/replica" }
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

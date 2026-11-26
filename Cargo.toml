@@ -13,6 +13,7 @@ members = [
     "crates/voxel",
     "crates/world-state",
     "server/host",
+    "server/replication",
     "server/world",
     "server/worldgen",
     "tests/runtime-tests",

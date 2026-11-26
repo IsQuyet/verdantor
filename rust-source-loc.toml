@@ -13,3 +13,8 @@ reason = "由 generate_mc33.py 从上游生成的 MC33 静态查找表集合，�
 path = "server/host/src/audit.rs"
 category = "production"
 reason = "单连接单轮持有账审计状态机 AuditRound 及其分阶段清理 Garbage 的高内聚实现，拆分会割裂同一协议状态机与 Stage 迁移逻辑。"
+
+[[allow]]
+path = "server/replication/src/audit.rs"
+category = "production"
+reason = "单连接单轮持有账审计状态机 AuditRound 及其分阶段清理 Garbage 的高内聚实现，拆分会割裂同一协议状态机与 Stage 迁移逻辑。"
