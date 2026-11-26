@@ -1,0 +1,33 @@
+[package]
+name = "devtools"
+description = "Verdantor 客户端运行时观测模型、GPU/系统遥测与可选开发工作区"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+telemetry = ["dep:wgpu", "dep:wmi"]
+ui = ["dep:bevy_egui", "dep:egui_dock", "dep:egui_plot", "telemetry"]
+
+[target.'cfg(windows)'.dependencies]
+wmi = { workspace = true, optional = true }
+
+[dependencies]
+bevy.workspace = true
+bevy_egui = { workspace = true, optional = true }
+egui_dock = { workspace = true, optional = true }
+egui_plot = { workspace = true, optional = true }
+render = { path = "../render" }
+replica = { path = "../replica" }
+serde.workspace = true
+serde_json.workspace = true
+wgpu = { workspace = true, optional = true }
+
+[dev-dependencies]
+image.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

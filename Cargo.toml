@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "apps/client",
+    "client/devtools",
     "client/render",
     "client/replica",
     "crates/compute",
