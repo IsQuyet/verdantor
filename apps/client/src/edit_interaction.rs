@@ -8,12 +8,13 @@ use net::{EditOutcome, EditRejectReason};
 use replica::{ClientSession, ConfirmedView, ConnectionStatus};
 use space::{CELL_EDGE_METERS, ChunkKey, Frame, LocalVoxel, WorldPos};
 use voxel::{BlockId, ChunkIndex, ColumnKind, Lookup};
-use world_state::{CommitPoint, SavedWatermark};
+use world_state::{CommitPoint, SavedWatermark, WorldRun};
 
 use crate::{
     camera::{CameraFrame, FlyCamera},
     input::GameInputPolicy,
     runtime::{ClientRuntime, ClientWork, GROUP},
+    world_owner::WorldOwner,
     world_switch::{WorldSwitch, allows_world_controls},
 };
 
@@ -32,12 +33,15 @@ pub(crate) struct VoxelHit {
     pub(crate) has_natural: bool,
 }
 
-/// 客户端窗口栏展示的编辑生效与保存水位状态。
+/// 客户端窗口栏展示的编辑生效、保存故障与保存水位状态。
 #[derive(Debug, Default, Resource)]
 pub(crate) struct EditInteractionState {
+    run: Option<WorldRun>,
     last_applied: Option<CommitPoint>,
     last_status: Option<String>,
     saved_watermark: Option<SavedWatermark>,
+    save_fault: Option<String>,
+    exit_abandon_armed: bool,
 }
 
 impl EditInteractionState {
@@ -46,7 +50,43 @@ impl EditInteractionState {
         self.last_applied
     }
 
+    pub(crate) fn reset_for_world(&mut self, run: WorldRun) {
+        self.run = Some(run);
+        self.last_applied = None;
+        self.last_status = None;
+        self.saved_watermark = None;
+        self.save_fault = None;
+        self.exit_abandon_armed = false;
+    }
+
+    pub(crate) fn set_status(&mut self, status: String) {
+        self.last_status = Some(status);
+    }
+
+    /// 存在保存故障时首次 Esc 仅武装确认并返回 `false`，二次 Esc 确认放弃并返回 `true`。
+    pub(crate) fn confirm_exit_on_save_fault(&mut self) -> bool {
+        if self.save_fault.is_none() {
+            return true;
+        }
+        if self.exit_abandon_armed {
+            true
+        } else {
+            self.exit_abandon_armed = true;
+            false
+        }
+    }
+
     pub(crate) fn title_suffix(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(fault) = &self.save_fault {
+            if self.exit_abandon_armed {
+                parts.push(format!(
+                    "保存故障（F9 重试 / 再次 Esc 强制放弃退出）：{fault}"
+                ));
+            } else {
+                parts.push(format!("保存故障（F9 重试）：{fault}"));
+            }
+        }
         if let Some(at) = self.last_applied {
             let saved = self
                 .saved_watermark
@@ -56,9 +96,16 @@ impl EditInteractionState {
             } else {
                 "已生效未落盘"
             };
-            return Some(format!("提交 #{}（{label}）", at.seq().value()));
+            parts.push(format!("提交 #{}（{label}）", at.seq().value()));
         }
-        self.last_status.clone()
+        if let Some(status) = &self.last_status {
+            parts.push(status.clone());
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" · "))
+        }
     }
 }
 
@@ -176,11 +223,41 @@ fn handle_edit_input(
     }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Bevy 系统按值注入 Option<NonSend> 参数"
+)]
 fn poll_edit_outcomes(
     mut session: ResMut<'_, ClientSession>,
     mut state: ResMut<'_, EditInteractionState>,
+    keys: Option<Res<'_, ButtonInput<KeyCode>>>,
+    policy: Res<'_, GameInputPolicy>,
+    owner: Option<NonSend<'_, WorldOwner>>,
 ) {
-    state.saved_watermark = session.saved_watermark();
+    let keys = keys.map(Res::into_inner);
+    let run = session.run();
+    if state.run != Some(run) {
+        state.reset_for_world(run);
+    }
+    // 同运行重连前保留已知水位，不以新会话尚未到达初值时的 None 倒退展示。
+    if let Some(watermark) = session.saved_watermark() {
+        state.saved_watermark = Some(watermark);
+    }
+    if let Some(owner) = owner.as_deref() {
+        if let Some(fault) = owner.storage_status().and_then(|status| status.fault) {
+            state.save_fault = Some(fault.to_string());
+            if policy.into_inner().shortcuts
+                && keys.is_some_and(|keys| keys.just_pressed(KeyCode::F9))
+                && owner.retry_save()
+            {
+                state.last_status = Some("已发起原批重试保存".to_owned());
+                state.exit_abandon_armed = false;
+            }
+        } else {
+            state.save_fault = None;
+            state.exit_abandon_armed = false;
+        }
+    }
     for (op_id, outcome) in session.drain_edit_outcomes() {
         match outcome {
             EditOutcome::Applied { at } => {
@@ -302,5 +379,49 @@ fn axis_initial_t(coord: f64, cell_floor: f64, component: f64) -> f64 {
         (coord - cell_floor) / -component
     } else {
         f64::INFINITY
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use world_state::{CommitSeq, RunEpoch, WorldId};
+
+    fn run(epoch: u64) -> WorldRun {
+        WorldRun {
+            world: WorldId::new(uuid::Uuid::from_u128(1)),
+            epoch: RunEpoch::new(std::num::NonZeroU64::new(epoch).unwrap()),
+        }
+    }
+
+    // 切换世界运行会清理旧提交与故障展示，保存故障下退出需二次确认且旧提交不遮挡新拒绝。
+    #[test]
+    fn edit_state_resets_across_runs_and_guards_exit_on_save_fault() {
+        let r1 = run(1);
+        let r2 = run(2);
+        let at1 = CommitPoint::new(r1, CommitSeq::new(1));
+        let mut state = EditInteractionState::default();
+        state.reset_for_world(r1);
+        state.last_applied = Some(at1);
+        state.saved_watermark = Some(SavedWatermark::from_confirmed(at1));
+        state.set_status("拒绝：目标格已占用".to_owned());
+        let suffix = state.title_suffix().unwrap();
+        assert!(suffix.contains("提交 #1（已保存）"));
+        assert!(suffix.contains("拒绝：目标格已占用"));
+
+        state.save_fault = Some("磁盘满".to_owned());
+        assert!(!state.confirm_exit_on_save_fault());
+        assert!(
+            state
+                .title_suffix()
+                .unwrap()
+                .contains("再次 Esc 强制放弃退出")
+        );
+        assert!(state.confirm_exit_on_save_fault());
+
+        state.reset_for_world(r2);
+        assert_eq!(state.last_applied(), None);
+        assert_eq!(state.title_suffix(), None);
+        assert!(state.confirm_exit_on_save_fault());
     }
 }

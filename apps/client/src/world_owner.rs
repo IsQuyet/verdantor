@@ -55,6 +55,37 @@ impl WorldOwner {
         }
     }
 
+    pub(crate) fn is_persistent(&self) -> bool {
+        self.0
+            .borrow()
+            .as_ref()
+            .is_some_and(|owner| owner.factory.is_persistent())
+    }
+
+    pub(crate) fn storage_status(&self) -> Option<storage::SaveStatus> {
+        let shared = self.0.borrow();
+        let CpuWorldOwner {
+            slot: CpuSlot::Active(host),
+            ..
+        } = shared.as_ref()?
+        else {
+            return None;
+        };
+        host.storage_status()
+    }
+
+    pub(crate) fn retry_save(&self) -> bool {
+        let shared = self.0.borrow();
+        let Some(CpuWorldOwner {
+            slot: CpuSlot::Active(host),
+            ..
+        }) = shared.as_ref()
+        else {
+            return false;
+        };
+        host.retry_save()
+    }
+
     pub(crate) fn begin_retirement(&self, runtime: &mut ClientRuntime) -> Result<(), &'static str> {
         let mut shared = self.0.borrow_mut();
         let owner = shared.as_mut().ok_or("世界 CPU 关闭责任已被收取")?;

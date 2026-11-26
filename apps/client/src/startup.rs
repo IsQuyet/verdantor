@@ -152,6 +152,10 @@ pub(crate) struct WorldFactory {
 }
 
 impl WorldFactory {
+    pub(crate) const fn is_persistent(&self) -> bool {
+        self.world_dir.is_some()
+    }
+
     fn prepare(
         options: &Options,
         generator: impl FnOnce(

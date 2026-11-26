@@ -182,22 +182,33 @@ fn end_receive(session: Res<'_, ClientSession>, mut runtime: ResMut<'_, ClientRu
     }
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct MonitorInput<'w> {
+    keys: Res<'w, ButtonInput<KeyCode>>,
+    policy: Res<'w, crate::input::GameInputPolicy>,
+    phase: Option<Res<'w, crate::world_switch::WorldSwitch>>,
+}
+
 pub(super) fn monitor(
     mut commands: Commands<'_, '_>,
-    keys: Res<'_, ButtonInput<KeyCode>>,
-    policy: Res<'_, crate::input::GameInputPolicy>,
+    input: MonitorInput<'_>,
     session: Option<Res<'_, ClientSession>>,
     mut runtime: ResMut<'_, ClientRuntime>,
+    mut edit_state: Option<ResMut<'_, crate::edit_interaction::EditInteractionState>>,
     mut exit: MessageWriter<'_, AppExit>,
-    phase: Option<Res<'_, crate::world_switch::WorldSwitch>>,
 ) {
     let loading = matches!(
-        phase.map(Res::into_inner),
+        input.phase.map(Res::into_inner),
         Some(crate::world_switch::WorldSwitch::Loading { .. })
     );
-    let policy = policy.into_inner();
-    if policy.window_focused() && keys.into_inner().just_pressed(KeyCode::Escape) {
-        exit.write(AppExit::Success);
+    let policy = input.policy.into_inner();
+    if policy.window_focused() && input.keys.into_inner().just_pressed(KeyCode::Escape) {
+        let allow_exit = edit_state
+            .as_deref_mut()
+            .is_none_or(crate::edit_interaction::EditInteractionState::confirm_exit_on_save_fault);
+        if allow_exit {
+            exit.write(AppExit::Success);
+        }
         return;
     }
     let Some(session) = session.map(Res::into_inner) else {
@@ -250,16 +261,24 @@ pub(super) fn monitor(
     }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Bevy 系统按值注入 Option<NonSend> 参数"
+)]
 fn update_window_title(
     runtime: Res<ClientRuntime>,
     edit_state: Option<Res<crate::edit_interaction::EditInteractionState>>,
     phase: Option<Res<crate::world_switch::WorldSwitch>>,
+    owner: Option<NonSend<crate::world_owner::WorldOwner>>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
 ) {
     let runtime = runtime.into_inner();
     let edit_state = edit_state.map(Res::into_inner);
     let phase = phase.map(Res::into_inner);
-    let title = if let Some(notice) = phase.and_then(crate::world_switch::WorldSwitch::notice) {
+    let persistent = owner
+        .as_deref()
+        .is_some_and(crate::world_owner::WorldOwner::is_persistent);
+    let title = if let Some(notice) = phase.and_then(|phase| phase.notice(persistent)) {
         format!("Verdantor — {notice}")
     } else if let Some(display) = runtime.display() {
         let mut title = window_title(display.mode());
@@ -280,7 +299,12 @@ fn update_window_title(
             use crate::world_switch::RESTART_KEY;
             use std::fmt::Write as _;
             title.push_str(" — 左键拆 / F 放石块");
-            let _ = write!(title, " — {RESTART_KEY:?} 重开临时世界");
+            let action = if persistent {
+                "重开存档"
+            } else {
+                "重开临时世界"
+            };
+            let _ = write!(title, " — {RESTART_KEY:?} {action}");
         }
         title
     } else {

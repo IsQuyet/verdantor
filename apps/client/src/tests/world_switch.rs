@@ -107,7 +107,7 @@ fn await_switch(app: &mut App, label: &'static str, ready: impl Fn(&World) -> bo
         };
         if wait.check(Instant::now(), state, || {
             (
-                phase.notice().map(std::borrow::Cow::into_owned),
+                phase.notice(false).map(std::borrow::Cow::into_owned),
                 replica.map(|r| (r.run_id(), r.confirmed().len())),
                 runtime.display().map(render::NaturalDisplay::stats),
                 scene.map(NaturalScene::stats),

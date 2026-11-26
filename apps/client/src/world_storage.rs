@@ -13,7 +13,9 @@ use uuid::Uuid;
 use world_state::{GenerationId, WorldId};
 use worldgen::{Generator, Scratch, TerrainBindings, TerrainGenerator, TerrainParameters};
 
-const TERRAIN_SPEC_FORMAT: &str = "verdantor:terrain:v1";
+fn terrain_spec_format() -> String {
+    format!("verdantor:terrain:v{}", TerrainGenerator::SPEC_VERSION)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TerrainSpecV1 {
@@ -83,16 +85,17 @@ fn encode_terrain_spec(
 ) -> Result<GeneratorSpec, StorageError> {
     let payload = serde_json::to_vec(&TerrainSpecV1::from_parts(parameters, bindings))
         .map_err(|error| StorageError::Baseline(error.to_string()))?;
-    GeneratorSpec::new(TERRAIN_SPEC_FORMAT, payload)
+    GeneratorSpec::new(terrain_spec_format(), payload)
 }
 
 fn decode_terrain_spec(
     spec: &GeneratorSpec,
     content: Arc<CompiledContent>,
 ) -> Result<Arc<TerrainGenerator>, StorageError> {
-    if spec.format() != TERRAIN_SPEC_FORMAT {
+    let expected = terrain_spec_format();
+    if spec.format() != expected {
         return Err(StorageError::Baseline(format!(
-            "不支持的地形生成规格格式：{}",
+            "不支持的地形生成规格格式：{}（当前需要 {expected}）",
             spec.format()
         )));
     }
@@ -131,7 +134,16 @@ pub(crate) fn open_terrain_world(
         creation,
         content,
         SaveLimits::default(),
-        |spec, _spaces, content| {
+        |spec, spaces, content| {
+            let main_space = spaces
+                .iter()
+                .find(|space| space.id == SpaceId(1))
+                .ok_or(StorageError::UnknownSpace(SpaceId(1)))?;
+            if main_space.spec != *spec {
+                return Err(StorageError::Baseline(
+                    "主空间生成规格与世界级规格不一致".to_owned(),
+                ));
+            }
             let generator = decode_terrain_spec(spec, Arc::clone(content))?;
             resolved = Some(Arc::clone(&generator));
             Ok(TerrainBaselineProvider(generator))

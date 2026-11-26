@@ -70,10 +70,16 @@ pub(crate) enum WorldSwitch {
 }
 
 impl WorldSwitch {
-    pub(crate) fn notice(&self) -> Option<Cow<'_, str>> {
+    pub(crate) fn notice(&self, persistent: bool) -> Option<Cow<'_, str>> {
         let notice = match self {
             Self::Active => return None,
-            Self::Confirming => "重开将丢弃当前临时世界 — Enter 确认 / Esc 取消",
+            Self::Confirming => {
+                if persistent {
+                    "重新打开当前世界存档 — Enter 确认 / Esc 取消"
+                } else {
+                    "重开将丢弃当前临时世界 — Enter 确认 / Esc 取消"
+                }
+            }
             Self::Retiring(retiring) => match &retiring.outcome {
                 Ok(_) => "正在关闭旧世界 — Esc 退出",
                 Err(reason) => return Some(failure_notice(reason)),
@@ -200,6 +206,18 @@ fn transition(world: &mut World) {
 }
 
 fn begin_confirmed(world: &mut World) -> Option<WorldSwitch> {
+    if world
+        .get_non_send::<WorldOwner>()
+        .and_then(WorldOwner::storage_status)
+        .is_some_and(|status| status.fault.is_some())
+    {
+        if let Some(mut edit) =
+            world.get_resource_mut::<crate::edit_interaction::EditInteractionState>()
+        {
+            edit.set_status("存在未落盘保存故障，请先按 F9 重试保存".to_owned());
+        }
+        return Some(WorldSwitch::Active);
+    }
     let runtime = world.resource::<ClientRuntime>();
     if runtime.smoke_active() || !world.contains_resource::<ClientSession>() {
         return None;
@@ -290,6 +308,7 @@ fn attach_launched_world(world: &mut World) -> Option<WorldSwitch> {
         Err(reason) => return Some(failed(owner, reason)),
     };
     let ConnectedClient { session, receipt } = connection;
+    let new_run = session.run();
     let scene = world.resource::<WorldScene>().create(&display);
     // 收发与采用系统只装一次；这里在帧边界安装它们消费的新资源。
     world
@@ -297,6 +316,11 @@ fn attach_launched_world(world: &mut World) -> Option<WorldSwitch> {
         .attach_world(display, connector, receipt);
     world.insert_resource(scene);
     world.insert_resource(session);
+    if let Some(mut edit_state) =
+        world.get_resource_mut::<crate::edit_interaction::EditInteractionState>()
+    {
+        edit_state.reset_for_world(new_run);
+    }
     crate::camera::reset_for_new_world(world);
     Some(WorldSwitch::Loading {
         started: Instant::now(),

@@ -221,7 +221,7 @@ impl RestartGpu {
             self.app.should_exit().is_none(),
             "离屏客户端在回读前已请求退出"
         );
-        if let Some(notice) = self.app.world().resource::<WorldSwitch>().notice() {
+        if let Some(notice) = self.app.world().resource::<WorldSwitch>().notice(false) {
             assert!(
                 !matches!(
                     self.app.world().resource::<WorldSwitch>(),
