@@ -11,6 +11,7 @@ publish.workspace = true
 blake3.workspace = true
 content = { path = "../content" }
 crossbeam-channel.workspace = true
+edit = { path = "../edit" }
 space = { path = "../space" }
 uuid.workspace = true
 world-state = { path = "../world-state" }

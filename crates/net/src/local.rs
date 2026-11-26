@@ -28,7 +28,8 @@ impl Message for ClientControl {
             | Self::AuditFrozen { .. }
             | Self::AuditEnded { .. }
             | Self::Cancel(_)
-            | Self::Resync(_) => 0,
+            | Self::Resync(_)
+            | Self::SubmitEdit(_) => 0,
         };
         size_of::<Self>().checked_add(extra)
     }
@@ -49,7 +50,9 @@ impl Message for ServerControl {
             | Self::AuditBegin { .. }
             | Self::AuditRead { .. }
             | Self::AuditFinish { .. }
-            | Self::AuditClosed { .. } => 0,
+            | Self::AuditClosed { .. }
+            | Self::EditOutcome { .. }
+            | Self::SavedWatermark(_) => 0,
         };
         size_of::<Self>().checked_add(extra)
     }

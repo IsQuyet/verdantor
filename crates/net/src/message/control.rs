@@ -1,12 +1,14 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
 use content::ContentId;
+use edit::{EditCommand, OpId};
 use space::ChunkKey;
-use world_state::{ChunkRevisionId, ChunkTarget, WorldId};
+use world_state::{ChunkRevisionId, ChunkTarget, SavedWatermark, WorldId};
 
 use crate::{
-    AuditEnd, AuditId, AuditOutcome, BatchId, BatchManifest, CacheEntry, HoldingBoundary,
-    HoldingDigest, HoldingEntry, InterestRequest, InterestResponse, SubscriptionId,
+    AuditEnd, AuditId, AuditOutcome, BatchId, BatchManifest, CacheEntry, EditOutcome,
+    HoldingBoundary, HoldingDigest, HoldingEntry, InterestRequest, InterestResponse,
+    SubscriptionId,
 };
 
 /// 客户端通过可靠控制流提出的基础区域需求。
@@ -113,6 +115,8 @@ pub enum ClientControl {
     Cancel(SubscriptionId),
     /// 当前组无法继续装配，需要为该组建立新的完整快照边界。
     Resync(SubscriptionId),
+    /// 提交一条离散体素编辑命令，由服务端权威校验、发布并回报生效结果。
+    SubmitEdit(EditCommand),
 }
 
 /// 服务端可靠有序的完整性控制消息，区域载荷走独立通道。
@@ -176,4 +180,13 @@ pub enum ServerControl {
         /// 最终结果，已经重建的持有账不会因后到停止请求回滚。
         outcome: AuditOutcome,
     },
+    /// 对发起方单条编辑请求的权威生效、无变化或拒绝回执。
+    EditOutcome {
+        /// 发起方分配的会话内操作号。
+        op_id: OpId,
+        /// 权威处理结果。
+        outcome: EditOutcome,
+    },
+    /// 服务端已确认耐久的完整提交前缀，新会话先发当前初值、后续单调推进。
+    SavedWatermark(SavedWatermark),
 }

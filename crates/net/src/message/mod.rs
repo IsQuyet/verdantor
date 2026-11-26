@@ -2,10 +2,12 @@
 
 mod batch;
 mod control;
+mod edit;
 mod interest;
 
 pub use batch::{BatchChange, BatchManifest, ChunkResult};
 pub use control::{ClientControl, ServerControl};
+pub use edit::{EditOutcome, EditRejectReason};
 pub use interest::{
     InterestApproval, InterestCapacity, InterestOutcome, InterestRejection, InterestRequest,
     InterestResponse,

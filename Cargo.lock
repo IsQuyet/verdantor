@@ -3410,6 +3410,7 @@ dependencies = [
  "blake3",
  "content",
  "crossbeam-channel",
+ "edit",
  "space",
  "uuid",
  "voxel",
