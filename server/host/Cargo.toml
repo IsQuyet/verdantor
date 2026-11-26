@@ -10,16 +10,14 @@ publish.workspace = true
 [features]
 profiling = [
     "compute/profiling",
-    "content/profiling",
     "dep:tracing",
-    "voxel/profiling",
+    "replication/profiling",
     "world/profiling",
     "worldgen/profiling",
 ]
 profiling-detailed = [
-    "content/profiling-detailed",
     "profiling",
-    "voxel/profiling-detailed",
+    "replication/profiling-detailed",
     "world/profiling-detailed",
     "worldgen/profiling-detailed",
 ]
@@ -28,23 +26,22 @@ profiling-detailed = [
 bevy_app.workspace = true
 bevy_ecs.workspace = true
 compute = { path = "../../crates/compute" }
-content = { path = "../../crates/content" }
 crossbeam-channel.workspace = true
-imbl.workspace = true
-net = { path = "../../crates/net" }
 rayon.workspace = true
+replication = { path = "../replication" }
 space = { path = "../../crates/space" }
 tracing = { workspace = true, optional = true }
-uuid.workspace = true
-voxel = { path = "../../crates/voxel" }
 world = { path = "../world" }
 world-state = { path = "../../crates/world-state" }
 worldgen = { path = "../worldgen" }
 
 [dev-dependencies]
 blake3.workspace = true
-replica = { path = "../../client/replica" }
+content = { path = "../../crates/content" }
+net = { path = "../../crates/net" }
 tracing-subscriber.workspace = true
+uuid.workspace = true
+voxel = { path = "../../crates/voxel" }
 
 [[test]]
 name = "generation"

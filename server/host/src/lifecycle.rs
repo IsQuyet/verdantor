@@ -10,9 +10,10 @@ use std::{
 
 use compute::panic_message;
 use rayon::ThreadPool;
+use replication::{AdmissionGuard, ServerAcceptor};
 use worldgen::Generator;
 
-use crate::{ServerAcceptor, ServerConfig, ServerFault, StartError, admission::AdmissionGuard};
+use crate::{ServerConfig, ServerFault, StartError};
 
 /// 整个世界运行的结束原因，连接故障通过各自回执发布。
 #[derive(Debug)]
@@ -147,34 +148,11 @@ pub fn spawn_server<G: Generator + 'static>(
 where
     G::Scratch: Send,
 {
-    if config.tick_interval.is_zero()
-        || config.sessions.batch_max_age.is_zero()
-        || Instant::now().checked_add(config.tick_interval).is_none()
-        || config
-            .sessions
-            .receive_combined_bytes()
-            .and_then(|bytes| bytes.checked_mul(config.sessions.connections.get()))
-            .is_none()
-        || !config
-            .sessions
-            .cache
-            .valid(config.sessions.connections.get())
-        || Instant::now()
-            .checked_add(config.sessions.cache.max_duration)
-            .is_none()
-        || !config.sessions.audit.valid(
-            config.sessions.held_chunks_per_subscription.get(),
-            config.sessions.connections.get(),
-        )
-        || Instant::now()
-            .checked_add(config.sessions.audit.max_duration)
-            .is_none()
-        || Instant::now()
-            .checked_add(config.sessions.audit.interval)
-            .is_none()
-    {
+    let now = Instant::now();
+    if config.tick_interval.is_zero() || now.checked_add(config.tick_interval).is_none() {
         return Err(StartError::InvalidConfiguration);
     }
+    config.sessions.validate(now)?;
     // 关闭所有权先于 App、Residency 和 Runtime 建立，构造或运行展开也能终结排队项。
     let admission = AdmissionGuard::new(config.sessions.connections)?;
     let acceptor = admission.acceptor();

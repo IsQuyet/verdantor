@@ -14,13 +14,14 @@ use bevy_ecs::{
 use compute::panic_message;
 use crossbeam_channel::TryRecvError;
 use rayon::ThreadPool;
+use replication::{AdmissionGuard, DisconnectReason, ServerAcceptor, ServerSessions};
 use world::{Residency, ResidencyError};
 use world_state::SavedWatermark;
 use worldgen::Generator;
 
 use crate::{
-    GenerationEvent, GenerationExecutor, ServerAcceptor, ServerConfig, ServerExit,
-    ServerExitReason, ServerFault, SubmitRejected, admission::AdmissionGuard, session::Session,
+    GenerationEvent, GenerationExecutor, ServerConfig, ServerExit, ServerExitReason, ServerFault,
+    SubmitRejected,
 };
 
 #[derive(Resource)]
@@ -30,9 +31,8 @@ where
 {
     config: ServerConfig,
     executor: Option<GenerationExecutor<G>>,
-    sessions: Vec<Session>,
+    sessions: ServerSessions,
     acceptor: ServerAcceptor,
-    next_interest: u64,
     failure: Option<ServerFault>,
 }
 impl<G: Generator + 'static> Runtime<G>
@@ -41,23 +41,12 @@ where
 {
     fn advance(&mut self, residency: &mut Residency<G>) -> Result<(), ServerFault> {
         let mut clock = Instant::now;
-        for _ in 0..self.config.sessions.connections.get() {
-            let Some(connection) = self.acceptor.take_connection() else {
-                break;
-            };
-            self.sessions.push(Session::new(connection));
-        }
-        for session in &mut self.sessions {
-            if let Err(reason) = session.requests_with_clock(
-                residency,
-                &mut self.next_interest,
-                self.config.sessions,
-                self.config.tick.requests_per_connection.get(),
-                &mut clock,
-            ) {
-                session.disconnect(reason, residency);
-            }
-        }
+        self.sessions.accept_queued(&self.acceptor);
+        self.sessions.receive_requests(
+            residency,
+            self.config.tick.requests_per_connection.get(),
+            &mut clock,
+        );
         let Some(executor) = &self.executor else {
             return Ok(());
         };
@@ -71,12 +60,11 @@ where
                             ResidencyError::PayloadLimit { .. }
                             | ResidencyError::ResidentLimit { .. },
                         ) => {
-                            for session in &mut self.sessions {
-                                if session.wants(key) {
-                                    session
-                                        .disconnect(crate::DisconnectReason::Capacity, residency);
-                                }
-                            }
+                            self.sessions.disconnect_wanting(
+                                key,
+                                DisconnectReason::Capacity,
+                                residency,
+                            );
                         }
                         Err(error) => return Err(ServerFault::World(error)),
                     }
@@ -109,19 +97,11 @@ where
                 }
             }
         }
-        for session in &mut self.sessions {
-            if let Err(reason) = session.supply_with_clock(
-                residency,
-                self.config.sessions,
-                self.config.tick.sends_per_connection.get(),
-                &mut clock,
-            ) {
-                session.disconnect(reason, residency);
-            }
-        }
-        // supply 已按每连接预算推进退役，这里只读取完成事实，不再次消费清理预算。
-        self.sessions
-            .retain(|session| !session.retirement_complete());
+        self.sessions.supply(
+            residency,
+            self.config.tick.sends_per_connection.get(),
+            &mut clock,
+        );
         Ok(())
     }
 }
@@ -166,9 +146,8 @@ where
             pool,
             config.generation_capacity,
         )),
-        sessions: Vec::with_capacity(config.sessions.connections.get()),
+        sessions: ServerSessions::new(config.sessions),
         acceptor: acceptor.clone(),
-        next_interest: 0,
         failure: None,
     });
     app.add_systems(Update, advance::<G>);
@@ -236,16 +215,14 @@ where
         reason = ServerExitReason::Failed(ServerFault::Panic(panic_message(payload)));
     }
     if let Some(mut runtime) = world.remove_resource::<Runtime<G>>() {
-        for session in runtime.sessions {
-            let session_cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut residency = world.resource_mut::<Residency<G>>();
-                session.finish(&mut residency);
-            }));
-            if let Err(payload) = session_cleanup
-                && matches!(reason, ServerExitReason::Stopped)
-            {
-                reason = ServerExitReason::Failed(ServerFault::Panic(panic_message(payload)));
-            }
+        let session_cleanup = {
+            let mut residency = world.resource_mut::<Residency<G>>();
+            runtime.sessions.finish(&mut residency)
+        };
+        if let Err(payload) = session_cleanup
+            && matches!(reason, ServerExitReason::Stopped)
+        {
+            reason = ServerExitReason::Failed(ServerFault::Panic(panic_message(payload)));
         }
         // 外部端点清理即使展开，真实任务及其物理占额仍完整等待，而不随退出提前释放。
         if let Some(executor) = runtime.executor.take() {

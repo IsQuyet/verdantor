@@ -1,7 +1,9 @@
 use std::{collections::TryReserveError, fmt, io};
 
-use crate::GenerationFault;
+use replication::{AdmissionError, ConfigError};
 use world::ResidencyError;
+
+use crate::GenerationFault;
 
 /// 启动前校验或模拟线程创建失败，尚未开始服务世界。
 #[derive(Debug)]
@@ -34,43 +36,18 @@ impl std::error::Error for StartError {
         }
     }
 }
-
-/// 未接纳的端点，始终保留原始具体类型以供重试或由调用方关闭。
-pub enum AcceptRejected<T> {
-    /// 宿主已关闭接纳，包含会话身份序列耗尽。
-    Closed(T),
-    /// 排队、在用和退役清理中的连接已经占满责任槽位。
-    Full(T),
-}
-
-impl<T> fmt::Debug for AcceptRejected<T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Closed(_) => "AcceptRejected::Closed(..)",
-            Self::Full(_) => "AcceptRejected::Full(..)",
-        })
+impl From<ConfigError> for StartError {
+    fn from(_: ConfigError) -> Self {
+        Self::InvalidConfiguration
     }
 }
-
-/// 只终止相关连接的交付或请求故障，不阻塞其他连接及世界 tick。
-#[derive(Debug, Clone)]
-pub enum DisconnectReason {
-    /// 对端已关闭控制发送端。
-    PeerClosed,
-    /// 请求来源、重复身份或计数不合法。
-    InvalidRequest,
-    /// 世界拒绝该连接的兴趣请求。
-    Request(ResidencyError),
-    /// 本连接需求或等待交付的载荷超出预算。
-    Capacity,
-    /// 区域供给或队列接纳超过等待预算。
-    TimedOut,
-    /// 单条消息超过传输允许的大小。
-    MessageTooLarge,
-    /// 已接纳的精确分配无法完成。
-    AllocationFailed,
-    /// 冻结、交付布局或所有权合同发生内部不一致。
-    DeliveryInvariant(&'static str),
+impl From<AdmissionError> for StartError {
+    fn from(error: AdmissionError) -> Self {
+        match error {
+            AdmissionError::IdentityExhausted => Self::IdentityExhausted,
+            AdmissionError::Allocation(error) => Self::Allocation(error),
+        }
+    }
 }
 
 /// 关联世界运行必须终止的故障，不以空区域或继续提交掩盖。
