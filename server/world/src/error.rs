@@ -1,6 +1,7 @@
-use std::fmt;
+use std::{convert::Infallible, fmt};
 
 use content::ContentRuleError;
+use edit::{EditError, RevalidateError};
 use space::{ChunkKey, SpaceError};
 use voxel::ChunkIndex;
 use world_state::StateError;
@@ -129,5 +130,58 @@ impl From<StateError> for ResidencyError {
 impl From<SpaceError> for ResidencyError {
     fn from(error: SpaceError) -> Self {
         Self::Space(error)
+    }
+}
+
+/// 编辑候选计算、并发复核、驻留预算或下游容量预留失败。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditPublishError<R = Infallible> {
+    /// 同步编辑命令校验或放置规则失败。
+    Evaluation(EditError),
+    /// 候选读集或写集在发布屏障复核时失配。
+    Revalidate(RevalidateError),
+    /// 驻留容量、载荷字节或发布前置条件失败。
+    Residency(ResidencyError),
+    /// 下游存储或交付通道拒绝预留本次提交容量。
+    Reservation(R),
+}
+
+impl<R: fmt::Display> fmt::Display for EditPublishError<R> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Evaluation(error) => write!(formatter, "编辑计算失败：{error}"),
+            Self::Revalidate(error) => write!(formatter, "编辑候选复核失败：{error}"),
+            Self::Residency(error) => write!(formatter, "权威世界发布失败：{error}"),
+            Self::Reservation(error) => write!(formatter, "下游容量预留被拒绝：{error}"),
+        }
+    }
+}
+
+impl<R: std::error::Error + 'static> std::error::Error for EditPublishError<R> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Evaluation(error) => Some(error),
+            Self::Revalidate(error) => Some(error),
+            Self::Residency(error) => Some(error),
+            Self::Reservation(error) => Some(error),
+        }
+    }
+}
+
+impl<R> From<EditError> for EditPublishError<R> {
+    fn from(error: EditError) -> Self {
+        Self::Evaluation(error)
+    }
+}
+
+impl<R> From<RevalidateError> for EditPublishError<R> {
+    fn from(error: RevalidateError) -> Self {
+        Self::Revalidate(error)
+    }
+}
+
+impl<R> From<ResidencyError> for EditPublishError<R> {
+    fn from(error: ResidencyError) -> Self {
+        Self::Residency(error)
     }
 }

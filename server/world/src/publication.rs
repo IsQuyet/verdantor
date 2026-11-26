@@ -4,6 +4,48 @@ use world_state::{ChunkSnapshot, ColumnVersion, CommitPoint};
 
 use crate::ResidencyError;
 
+/// 单次权威发布产生的不可变提交包，供复制与存储消费同一份已生效事实。
+#[derive(Debug, Clone)]
+pub struct PublishedCommit {
+    point: CommitPoint,
+    chunks: Box<[ChunkSnapshot]>,
+}
+
+impl PublishedCommit {
+    pub(crate) fn new(point: CommitPoint, chunks: Vec<ChunkSnapshot>) -> Self {
+        Self {
+            point,
+            chunks: chunks.into_boxed_slice(),
+        }
+    }
+
+    /// 本次发布推进到的世界提交切点。
+    #[must_use]
+    pub const fn point(&self) -> CommitPoint {
+        self.point
+    }
+
+    /// 本次提交发生净变化的全部区域快照。
+    #[must_use]
+    pub fn chunks(&self) -> &[ChunkSnapshot] {
+        &self.chunks
+    }
+
+    /// 拆出提交切点与不可变快照列表，便于直接移交存储队列。
+    #[must_use]
+    pub fn into_parts(self) -> (CommitPoint, Box<[ChunkSnapshot]>) {
+        (self.point, self.chunks)
+    }
+
+    /// 本次提交包内全部快照载荷的可达字节合计，用于存储队列容量估算。
+    #[must_use]
+    pub fn payload_bytes(&self) -> usize {
+        self.chunks.iter().fold(0_usize, |acc, snapshot| {
+            acc.saturating_add(snapshot.data().data().memory_usage().total_bytes())
+        })
+    }
+}
+
 /// 对一个已驻留区域的条件替换，不携带自行分配的目标提交号。
 ///
 /// `base` 是读取该区域时的最近变化位置，不是整个世界的观察切点。

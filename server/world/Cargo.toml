@@ -19,6 +19,7 @@ profiling-detailed = [
 [dependencies]
 bevy_ecs.workspace = true
 content = { path = "../../crates/content" }
+edit = { path = "../../crates/edit" }
 space = { path = "../../crates/space" }
 tracing = { workspace = true, optional = true }
 voxel = { path = "../../crates/voxel" }

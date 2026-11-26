@@ -43,6 +43,22 @@ pub(super) struct SlotTable {
     pub(super) queued: HashSet<ChunkKey>,
 }
 
+#[derive(Debug)]
+pub(super) struct PlannedReplaceBatch {
+    replacements: Vec<ResidentSlot>,
+    keys: HashSet<ChunkKey>,
+    bytes: usize,
+}
+
+impl PlannedReplaceBatch {
+    pub(super) fn snapshots(&self) -> Vec<ChunkSnapshot> {
+        self.replacements
+            .iter()
+            .map(|slot| slot.snapshot.clone())
+            .collect()
+    }
+}
+
 impl SlotTable {
     pub(super) fn pending(&self, key: &ChunkKey) -> Option<WorkState> {
         match self.entries.get(key) {
@@ -149,12 +165,12 @@ impl SlotTable {
         Ok((ResidentUsage { chunks, bytes }, required))
     }
 
-    // 调用方持有唯一可变借用，所有可能失败的容量检查先于任何替换。
-    pub(super) fn replace_batch(
-        &mut self,
+    // 先完成全部可能失败的容量检查，返回无失败安装计划供外部预留屏障使用。
+    pub(super) fn plan_replace_batch(
+        &self,
         snapshots: Vec<ChunkSnapshot>,
         limits: ResidencyLimits,
-    ) -> Result<HashSet<ChunkKey>, ResidencyError> {
+    ) -> Result<PlannedReplaceBatch, ResidencyError> {
         let mut bytes = self.resident.bytes;
         let mut replacements = Vec::with_capacity(snapshots.len());
         let mut keys = HashSet::with_capacity(snapshots.len());
@@ -192,12 +208,24 @@ impl SlotTable {
                     remaining,
                 })?;
         }
-        for replacement in replacements {
+        Ok(PlannedReplaceBatch {
+            replacements,
+            keys,
+            bytes,
+        })
+    }
+
+    // 安装计划已经通过全部校验，本步只做无失败写入。
+    pub(super) fn apply_planned_batch(
+        &mut self,
+        planned: PlannedReplaceBatch,
+    ) -> HashSet<ChunkKey> {
+        for replacement in planned.replacements {
             self.entries
                 .insert(replacement.snapshot.key(), Slot::Resident(replacement));
         }
-        self.resident.bytes = bytes;
-        Ok(keys)
+        self.resident.bytes = planned.bytes;
+        planned.keys
     }
 
     pub(super) fn evict(&mut self, keys: &[ChunkKey]) -> Result<(), ResidencyError> {

@@ -10,7 +10,8 @@ use world_state::{ChunkSnapshot, CommitPoint, StateError, WorldRun};
 use worldgen::Generator;
 
 use crate::{
-    ChunkReplacement, InterestId, ResidencyError, interest::Interest, publication, task::RunScope,
+    ChunkReplacement, EditPublishError, InterestId, PublishedCommit, ResidencyError,
+    interest::Interest, publication, task::RunScope,
 };
 
 use super::{
@@ -24,7 +25,7 @@ use super::{
 /// 卸载按区域最近持久变化与同运行耐久前缀判断，不能凭兴趣消失直接丢弃状态。
 #[derive(Resource)]
 pub struct Residency<G: Generator + 'static> {
-    pub(super) generator: Arc<G>,
+    pub(crate) generator: Arc<G>,
     pub(super) limits: ResidencyLimits,
     pub(super) owner: Arc<RunScope>,
     pub(super) published: CommitPoint,
@@ -50,6 +51,32 @@ impl<G: Generator + 'static> Residency<G> {
     /// 建立新的驻留实例，旧实例任务即使编号相同也不能安装到这里。
     #[must_use]
     pub fn new(run: WorldRun, generator: Arc<G>, limits: ResidencyLimits) -> Self {
+        Self::build(run, CommitPoint::baseline(run), generator, limits)
+    }
+
+    /// 按冷启恢复的起始提交切点建立驻留实例，用于新世代继承上次已确认耐久序号。
+    ///
+    /// # Errors
+    ///
+    /// 起始切点的运行身份与 `run` 不一致时返回 [`StateError::RunMismatch`]。
+    pub fn new_at(
+        run: WorldRun,
+        published: CommitPoint,
+        generator: Arc<G>,
+        limits: ResidencyLimits,
+    ) -> Result<Self, ResidencyError> {
+        if published.run() != run {
+            return Err(StateError::RunMismatch.into());
+        }
+        Ok(Self::build(run, published, generator, limits))
+    }
+
+    fn build(
+        run: WorldRun,
+        published: CommitPoint,
+        generator: Arc<G>,
+        limits: ResidencyLimits,
+    ) -> Self {
         let owner = Arc::new(RunScope::new(run));
         #[cfg(feature = "profiling")]
         if owner.diagnostic_id.is_none() {
@@ -64,7 +91,7 @@ impl<G: Generator + 'static> Residency<G> {
             generator,
             limits,
             owner,
-            published: CommitPoint::baseline(run),
+            published,
             next_serial: 0,
             interests: HashMap::new(),
             desired: HashMap::new(),
@@ -114,6 +141,39 @@ impl<G: Generator + 'static> Residency<G> {
         &mut self,
         updates: Vec<ChunkReplacement>,
     ) -> Result<Option<CommitPoint>, ResidencyError> {
+        match self
+            .publish_with_reservation(updates, |_, _| -> Result<(), std::convert::Infallible> {
+                Ok(())
+            }) {
+            Ok(Some((commit, ()))) => Ok(Some(commit.point())),
+            Ok(None) => Ok(None),
+            Err(EditPublishError::Residency(error)) => Err(error),
+            Err(
+                EditPublishError::Evaluation(_)
+                | EditPublishError::Revalidate(_)
+                | EditPublishError::Reservation(_),
+            ) => unreachable!("publish 内部仅产生驻留错误"),
+        }
+    }
+
+    /// 在发布屏障内先校验全部前置条件与驻留预算，再通过 `reserve` 预留外部容量后原子安装。
+    ///
+    /// 仅在产生非空净变化且全部驻留校验通过后才调用 `reserve`；
+    /// `reserve` 返回错误时，原快照、计费、切点与兴趣变化均保持不变。
+    ///
+    /// # Errors
+    ///
+    /// 驻留前置或容量校验失败返回 [`EditPublishError::Residency`]，
+    /// 下游预留拒绝返回 [`EditPublishError::Reservation`]。
+    pub fn publish_with_reservation<T, R, F>(
+        &mut self,
+        updates: Vec<ChunkReplacement>,
+        reserve: F,
+    ) -> Result<Option<(PublishedCommit, T)>, EditPublishError<R>>
+    where
+        R: std::fmt::Debug,
+        F: FnOnce(CommitPoint, &[ChunkSnapshot]) -> Result<T, R>,
+    {
         #[cfg(feature = "profiling")]
         let _span = tracing::info_span!(
             target: "verdantor::profiling",
@@ -122,19 +182,19 @@ impl<G: Generator + 'static> Residency<G> {
             update_count = updates.len(),
         )
         .entered();
-        let result: Result<Option<CommitPoint>, ResidencyError> = (|| {
+        let result: Result<Option<(PublishedCommit, T)>, EditPublishError<R>> = (|| {
             let mut keys = HashSet::with_capacity(updates.len());
             let mut changes = Vec::with_capacity(updates.len());
             for update in updates {
                 let key = update.key;
                 if !keys.insert(key) {
-                    return Err(ResidencyError::DuplicateUpdate { key });
+                    return Err(ResidencyError::DuplicateUpdate { key }.into());
                 }
                 let Some(Slot::Resident(previous)) = self.slots.entries.get(&key) else {
-                    return Err(ResidencyError::NotResident { key });
+                    return Err(ResidencyError::NotResident { key }.into());
                 };
                 if update.base.run() != self.run_id() {
-                    return Err(StateError::RunMismatch.into());
+                    return Err(ResidencyError::from(StateError::RunMismatch).into());
                 }
                 if let Some(change) = publication::prepare(&previous.snapshot, update)? {
                     changes.push(change);
@@ -143,24 +203,27 @@ impl<G: Generator + 'static> Residency<G> {
             if changes.is_empty() {
                 return Ok(None);
             }
-            let at = self.published.next()?;
+            let at = self.published.next().map_err(ResidencyError::from)?;
             let snapshots = changes
                 .into_iter()
                 .map(|change| change.finish(at))
                 .collect::<Result<Vec<_>, _>>()?;
             self.check_residency_budget(self.interests.values(), &snapshots)?;
-            let published_keys = self.slots.replace_batch(snapshots, self.limits)?;
+            let planned = self.slots.plan_replace_batch(snapshots, self.limits)?;
+            let commit_snapshots = planned.snapshots();
+            let ticket = reserve(at, &commit_snapshots).map_err(EditPublishError::Reservation)?;
+            let published_keys = self.slots.apply_planned_batch(planned);
             self.published = at;
             self.register_interest_changes(published_keys);
-            Ok(Some(at))
+            Ok(Some((PublishedCommit::new(at, commit_snapshots), ticket)))
         })();
         #[cfg(feature = "profiling")]
         match &result {
-            Ok(Some(at)) => tracing::info!(
+            Ok(Some((commit, _))) => tracing::info!(
                 target: "verdantor::profiling",
                 world_run = ?self.run_id(),
                 outcome = "published",
-                commit_point = ?at,
+                commit_point = ?commit.point(),
                 "world.publish.result",
             ),
             Ok(None) => tracing::info!(
