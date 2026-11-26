@@ -1,6 +1,7 @@
 use std::{collections::TryReserveError, fmt, io};
 
 use replication::{AdmissionError, ConfigError};
+use storage::StorageError;
 use world::ResidencyError;
 
 use crate::GenerationFault;
@@ -65,6 +66,8 @@ pub enum ServerFault {
     ExecutorState,
     /// 本宿主的会话身份序列耗尽，接纳已经关闭。
     SessionIdsExhausted,
+    /// 持久化存储关闭或刷盘失败。
+    Storage(StorageError),
 }
 impl fmt::Display for ServerFault {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -75,6 +78,7 @@ impl fmt::Display for ServerFault {
             Self::ClockExhausted => formatter.write_str("服务端 tick 计数或时刻耗尽"),
             Self::ExecutorState => formatter.write_str("生成执行器的运行或关闭上下文不一致"),
             Self::SessionIdsExhausted => formatter.write_str("服务端会话身份序列耗尽"),
+            Self::Storage(error) => write!(formatter, "世界存储故障：{error}"),
         }
     }
 }
@@ -83,6 +87,7 @@ impl std::error::Error for ServerFault {
         match self {
             Self::Generation(error) => Some(error),
             Self::World(error) => Some(error),
+            Self::Storage(error) => Some(error),
             _ => None,
         }
     }

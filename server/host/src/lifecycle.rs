@@ -11,6 +11,7 @@ use std::{
 use compute::panic_message;
 use rayon::ThreadPool;
 use replication::{AdmissionControl, AdmissionGuard, ServerAcceptor};
+use storage::OpenedWorld;
 use worldgen::Generator;
 
 use crate::{ServerConfig, ServerFault, StartError};
@@ -148,6 +149,44 @@ pub fn spawn_server<G: Generator + 'static>(
 where
     G::Scratch: Send,
 {
+    spawn_inner(&config, generator, pool, None)
+}
+
+/// 在独立模拟线程内运行持久化服务端，接入已打开的世界存档与后台单写者保存队列。
+///
+/// 模拟线程退出时先排空只读恢复任务，再等待 `WorldStore` 完成最终落盘与 WAL 截断。
+///
+/// # Errors
+///
+/// 配置无效、存档运行身份与配置不符、宿主身份耗尽、无法预留接纳队列或线程创建失败时拒绝启动。
+pub fn spawn_persistent_server<G: Generator + 'static>(
+    config: ServerConfig,
+    generator: Arc<G>,
+    pool: Arc<ThreadPool>,
+    opened: OpenedWorld,
+) -> Result<ServerHandle, StartError>
+where
+    G::Scratch: Send,
+{
+    if config.run != opened.run
+        || opened.published.run() != config.run
+        || opened.saved.point().run() != config.run
+    {
+        return Err(StartError::InvalidConfiguration);
+    }
+    spawn_inner(&config, generator, pool, Some(opened))
+}
+
+fn spawn_inner<G: Generator + 'static>(
+    config: &ServerConfig,
+    generator: Arc<G>,
+    pool: Arc<ThreadPool>,
+    opened: Option<OpenedWorld>,
+) -> Result<ServerHandle, StartError>
+where
+    G::Scratch: Send,
+{
+    let config = *config;
     let now = Instant::now();
     if config.tick_interval.is_zero() || now.checked_add(config.tick_interval).is_none() {
         return Err(StartError::InvalidConfiguration);
@@ -163,7 +202,14 @@ where
         .name("verdantor-simulation".to_owned())
         .spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::runtime::run(&config, generator, worker_pool, &admission, &worker_ticks)
+                crate::runtime::run(
+                    &config,
+                    generator,
+                    worker_pool,
+                    opened,
+                    &admission,
+                    &worker_ticks,
+                )
             }));
             admission.close();
             outcome.unwrap_or_else(|payload| ServerExit {

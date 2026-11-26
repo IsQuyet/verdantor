@@ -11,4 +11,7 @@ pub use error::{ServerFault, StartError};
 pub use generation::{
     GenerationEvent, GenerationExecutor, GenerationFault, GenerationShutdown, SubmitRejected,
 };
-pub use lifecycle::{ServerExit, ServerExitReason, ServerHandle, ServerShutdown, spawn_server};
+pub use lifecycle::{
+    ServerExit, ServerExitReason, ServerHandle, ServerShutdown, spawn_persistent_server,
+    spawn_server,
+};

@@ -7,6 +7,7 @@ use compute::{
 use crossbeam_channel::TryRecvError;
 use rayon::ThreadPool;
 use space::ChunkKey;
+use storage::ChunkLoader;
 use world::{GenerationCompletion, GenerationJob};
 use world_state::WorldRun;
 use worldgen::Generator;
@@ -74,7 +75,10 @@ struct GenerationKey {
     run: WorldRun,
     key: ChunkKey,
 }
-struct GenerationWork<G: Generator>(GenerationJob<G>);
+struct GenerationWork<G: Generator> {
+    job: GenerationJob<G>,
+    loader: Option<ChunkLoader>,
+}
 impl<G: Generator + 'static> ComputeTask for GenerationWork<G>
 where
     G::Scratch: Send,
@@ -83,10 +87,15 @@ where
     type Output = GenerationCompletion;
 
     fn execute(self, scratch: &mut Self::Scratch) -> Self::Output {
-        self.0.run(scratch)
+        match self.loader {
+            Some(loader) => self.job.run_with(scratch, |key, generation, baseline| {
+                loader.load(key, generation, baseline)
+            }),
+            None => self.job.run(scratch),
+        }
     }
     fn cancel(self) -> Self::Output {
-        self.0.cancel()
+        self.job.cancel()
     }
 }
 
@@ -98,6 +107,7 @@ where
     G::Scratch: Send,
 {
     run: WorldRun,
+    loader: Option<ChunkLoader>,
     executor: ComputeExecutor<GenerationKey, GenerationWork<G>>,
 }
 impl<G: Generator + 'static> GenerationExecutor<G>
@@ -109,9 +119,26 @@ where
     pub fn new(run: WorldRun, pool: Arc<ThreadPool>, capacity: NonZeroUsize) -> Self {
         Self {
             run,
+            loader: None,
             executor: ComputeExecutor::new(pool, capacity),
         }
     }
+
+    /// 绑定本次生成任务域及只读存档恢复器，计算线程生成基线后直接叠加已存差异。
+    #[must_use]
+    pub fn with_loader(
+        run: WorldRun,
+        pool: Arc<ThreadPool>,
+        capacity: NonZeroUsize,
+        loader: ChunkLoader,
+    ) -> Self {
+        Self {
+            run,
+            loader: Some(loader),
+            executor: ComputeExecutor::new(pool, capacity),
+        }
+    }
+
     /// 绑定的世界与启动世代，其他运行的任务不能消耗本执行器容量。
     #[must_use]
     pub const fn run_id(&self) -> WorldRun {
@@ -147,10 +174,11 @@ where
             run,
             key: job.key(),
         };
-        match self
-            .executor
-            .try_submit(TaskInput::new(key, GenerationWork(job)))
-        {
+        let work = GenerationWork {
+            job,
+            loader: self.loader.clone(),
+        };
+        match self.executor.try_submit(TaskInput::new(key, work)) {
             Ok(()) => {
                 #[cfg(feature = "profiling")]
                 tracing::info!(target: "verdantor::profiling", world_run = ?run, chunk = ?profile_chunk, generation_input = ?profile_input, outcome = "accepted", "host.generation.submit.result");
@@ -159,12 +187,12 @@ where
             Err(ComputeSubmitRejected::Full(input)) => {
                 #[cfg(feature = "profiling")]
                 tracing::info!(target: "verdantor::profiling", world_run = ?run, chunk = ?profile_chunk, generation_input = ?profile_input, outcome = "capacity_full", "host.generation.submit.result");
-                Err(SubmitRejected::Full(input.into_task().0))
+                Err(SubmitRejected::Full(input.into_task().job))
             }
             Err(ComputeSubmitRejected::Failed(input)) => {
                 #[cfg(feature = "profiling")]
                 tracing::info!(target: "verdantor::profiling", world_run = ?run, chunk = ?profile_chunk, generation_input = ?profile_input, outcome = "executor_failed", "host.generation.submit.result");
-                Err(SubmitRejected::Failed(input.into_task().0))
+                Err(SubmitRejected::Failed(input.into_task().job))
             }
         }
     }

@@ -13,8 +13,13 @@ use bevy_ecs::{
 };
 use compute::panic_message;
 use crossbeam_channel::TryRecvError;
+use edit::EditCommand;
+use net::{EditOutcome, EditRejectReason};
 use rayon::ThreadPool;
-use replication::{AdmissionControl, AdmissionGuard, DisconnectReason, ServerSessions};
+use replication::{
+    AdmissionControl, AdmissionGuard, DisconnectReason, ServerSessions, map_edit_publish_error,
+};
+use storage::{CommitPackage, OpenedWorld, ReserveError, SaveHandle, WorldStore};
 use world::{Residency, ResidencyError};
 use world_state::SavedWatermark;
 use worldgen::Generator;
@@ -24,6 +29,12 @@ use crate::{
     SubmitRejected,
 };
 
+struct Persistence {
+    store: WorldStore,
+    save: SaveHandle,
+    saved: SavedWatermark,
+}
+
 #[derive(Resource)]
 struct Runtime<G: Generator + 'static>
 where
@@ -31,22 +42,64 @@ where
 {
     config: ServerConfig,
     executor: Option<GenerationExecutor<G>>,
+    persistence: Option<Persistence>,
     sessions: ServerSessions,
     control: AdmissionControl,
     failure: Option<ServerFault>,
 }
+
+fn apply_persistent_edit<G: Generator + 'static>(
+    residency: &mut Residency<G>,
+    command: &EditCommand,
+    save: &SaveHandle,
+) -> EditOutcome {
+    match residency.apply_edit(command, |_at, snapshots| {
+        save.try_reserve(snapshots.len(), CommitPackage::voxel_bytes(snapshots))
+    }) {
+        Ok(Some((commit, ticket))) => {
+            let (point, chunks) = commit.into_parts();
+            ticket.commit(CommitPackage::new(point, chunks));
+            EditOutcome::Applied { at: point }
+        }
+        Ok(None) => EditOutcome::NoChange,
+        Err(error) => {
+            EditOutcome::Rejected(map_edit_publish_error(&error, |reserve| match reserve {
+                ReserveError::Backpressure => EditRejectReason::Backpressure,
+                ReserveError::SaveFault(_) | ReserveError::Closed => EditRejectReason::SaveFault,
+            }))
+        }
+    }
+}
+
 impl<G: Generator + 'static> Runtime<G>
 where
     G::Scratch: Send,
 {
     fn advance(&mut self, residency: &mut Residency<G>) -> Result<(), ServerFault> {
         let mut clock = Instant::now;
+        if let Some(persistence) = &mut self.persistence {
+            let status = persistence.save.status();
+            if status.saved.point() != persistence.saved.point() {
+                persistence.saved = status.saved;
+                self.sessions.set_watermark(status.saved);
+            }
+        }
         self.sessions.accept_queued(&self.control);
-        self.sessions.receive_requests(
-            residency,
-            self.config.tick.requests_per_connection.get(),
-            &mut clock,
-        );
+        if let Some(persistence) = &self.persistence {
+            let save = &persistence.save;
+            self.sessions.receive_requests_with_edits(
+                residency,
+                self.config.tick.requests_per_connection.get(),
+                &mut clock,
+                |residency, command| apply_persistent_edit(residency, command, save),
+            );
+        } else {
+            self.sessions.receive_requests(
+                residency,
+                self.config.tick.requests_per_connection.get(),
+                &mut clock,
+            );
+        }
         let Some(executor) = &self.executor else {
             return Ok(());
         };
@@ -74,11 +127,12 @@ where
                 Err(TryRecvError::Disconnected) => return Err(ServerFault::ExecutorState),
             }
         }
+        let saved = self
+            .persistence
+            .as_ref()
+            .map_or_else(|| SavedWatermark::baseline(self.config.run), |p| p.saved);
         residency
-            .evict_saved(
-                self.config.tick.evictions.get(),
-                SavedWatermark::baseline(self.config.run),
-            )
+            .evict_saved(self.config.tick.evictions.get(), saved)
             .map_err(ServerFault::World)?;
         let budget = executor
             .remaining()
@@ -130,6 +184,7 @@ pub(crate) fn run<G: Generator + 'static>(
     config: &ServerConfig,
     generator: Arc<G>,
     pool: Arc<ThreadPool>,
+    opened: Option<OpenedWorld>,
     admission: &AdmissionGuard,
     ticks: &AtomicU64,
 ) -> ServerExit
@@ -137,15 +192,49 @@ where
     G::Scratch: Send,
 {
     let mut app = App::new();
-    app.insert_resource(Residency::new(config.run, generator, config.residency));
+    let mut sessions = ServerSessions::new(config.sessions);
+    let (residency, executor, persistence) = match opened {
+        Some(opened) => {
+            let residency = match Residency::new_at(
+                config.run,
+                opened.published,
+                generator,
+                config.residency,
+            ) {
+                Ok(residency) => residency,
+                Err(error) => {
+                    return ServerExit {
+                        reason: ServerExitReason::Failed(ServerFault::World(error)),
+                        ticks: 0,
+                    };
+                }
+            };
+            sessions.set_watermark(opened.saved);
+            let executor = GenerationExecutor::<G>::with_loader(
+                config.run,
+                pool,
+                config.generation_capacity,
+                opened.load,
+            );
+            let persistence = Persistence {
+                store: opened.store,
+                save: opened.save,
+                saved: opened.saved,
+            };
+            (residency, executor, Some(persistence))
+        }
+        None => (
+            Residency::new(config.run, generator, config.residency),
+            GenerationExecutor::<G>::new(config.run, pool, config.generation_capacity),
+            None,
+        ),
+    };
+    app.insert_resource(residency);
     app.insert_resource(Runtime {
         config: *config,
-        executor: Some(GenerationExecutor::<G>::new(
-            config.run,
-            pool,
-            config.generation_capacity,
-        )),
-        sessions: ServerSessions::new(config.sessions),
+        executor: Some(executor),
+        persistence,
+        sessions,
         control: admission.control(),
         failure: None,
     });
@@ -245,6 +334,13 @@ where
                 }
                 Err(_) => reason = ServerExitReason::Failed(ServerFault::ExecutorState),
             }
+        }
+        // 所有只读恢复任务结束且无在途容量票后，再排空保存队列并截断 WAL。
+        if let Some(mut persistence) = runtime.persistence.take()
+            && let Err(error) = persistence.store.shutdown()
+            && matches!(reason, ServerExitReason::Stopped)
+        {
+            reason = ServerExitReason::Failed(ServerFault::Storage(error));
         }
     }
     reason

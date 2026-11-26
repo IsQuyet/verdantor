@@ -2,4 +2,5 @@
 
 mod connections;
 mod executor;
+mod persistence;
 mod support;
