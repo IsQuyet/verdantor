@@ -32,6 +32,10 @@ impl Fields {
     pub(super) fn version_field(&self) -> &str {
         self.0.get("version").map_or("", String::as_str)
     }
+
+    pub(super) fn set_version(&mut self, value: String) {
+        self.0.insert("version".into(), value);
+    }
 }
 
 impl<'de> Deserialize<'de> for Fields {

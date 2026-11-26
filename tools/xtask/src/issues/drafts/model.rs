@@ -6,6 +6,8 @@ use super::time;
 use crate::{
     error::TaskError,
     issues::{
+        form::text,
+        git,
         identity::NoteId,
         input::Fields,
         limits::{DRAFT_STEM_MIN, DRAFT_STEM_STEP},
@@ -13,7 +15,8 @@ use crate::{
     },
 };
 
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
+pub(super) const UNKNOWN: &str = "未知";
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -25,16 +28,66 @@ pub(in crate::issues) enum DraftStatus {
     },
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::issues) struct LocalContext {
+    pub(super) discoverer: String,
+    pub(super) recovery: String,
+}
+
+impl Default for LocalContext {
+    fn default() -> Self {
+        Self {
+            discoverer: UNKNOWN.to_owned(),
+            recovery: UNKNOWN.to_owned(),
+        }
+    }
+}
+
+impl LocalContext {
+    pub(super) fn from_options(discoverer: Option<&str>, recovery: Option<&str>) -> Self {
+        Self {
+            discoverer: discoverer.unwrap_or(UNKNOWN).trim().to_owned(),
+            recovery: recovery.unwrap_or(UNKNOWN).trim().to_owned(),
+        }
+    }
+
+    pub(super) fn updated(&self, discoverer: Option<&str>, recovery: Option<&str>) -> Self {
+        Self {
+            discoverer: discoverer
+                .map_or_else(|| self.discoverer.clone(), |value| value.trim().to_owned()),
+            recovery: recovery
+                .map_or_else(|| self.recovery.clone(), |value| value.trim().to_owned()),
+        }
+    }
+
+    pub(super) fn validate(&self) -> Result<(), TaskError> {
+        for (name, value) in [
+            ("local.discoverer", &self.discoverer),
+            ("local.recovery", &self.recovery),
+        ] {
+            text(value, name)?;
+            if value.trim().is_empty() {
+                return Err(TaskError::Issue(format!(
+                    "{name} 未知时请明确填写{UNKNOWN}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::issues) struct Draft {
     pub(super) format_version: u32,
-    pub(super) id: NoteId,
+    pub(in crate::issues) id: NoteId,
     pub(super) file_stem: String,
     pub(super) version_mode: VersionMode,
     pub(super) created_at: String,
     pub(super) updated_at: String,
     pub(super) status: DraftStatus,
+    pub(super) local: LocalContext,
     pub(super) input: Fields,
 }
 
@@ -44,6 +97,7 @@ impl Draft {
         file_stem: String,
         mode: VersionMode,
         now: String,
+        local: LocalContext,
         input: Fields,
     ) -> Self {
         Self {
@@ -54,6 +108,7 @@ impl Draft {
             created_at: now.clone(),
             updated_at: now,
             status: DraftStatus::Open,
+            local,
             input,
         }
     }
@@ -62,6 +117,7 @@ impl Draft {
         existing: &Self,
         mode: VersionMode,
         now: String,
+        local: LocalContext,
         input: Fields,
     ) -> Self {
         let updated_at = monotonic_timestamp(now, [&existing.created_at, &existing.updated_at]);
@@ -73,6 +129,7 @@ impl Draft {
             created_at: existing.created_at.clone(),
             updated_at,
             status: existing.status.clone(),
+            local,
             input,
         }
     }
@@ -132,6 +189,14 @@ impl Draft {
                 path.display()
             )));
         }
+        if self.version_mode == VersionMode::Commit
+            && !git::is_full_commit_hash(self.input.version_field())
+        {
+            return Err(TaskError::Issue(format!(
+                "受管理 commit 草稿的 input.version 必须为已冻结的完整提交哈希：{}",
+                path.display()
+            )));
+        }
         time::validate_utc(&self.created_at, "created_at")?;
         time::validate_utc(&self.updated_at, "updated_at")?;
         if self.updated_at < self.created_at {
@@ -140,6 +205,7 @@ impl Draft {
                 path.display()
             )));
         }
+        self.local.validate()?;
         if let DraftStatus::Closed {
             closed_at,
             resolution,

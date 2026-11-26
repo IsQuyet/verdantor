@@ -4,31 +4,32 @@ use serde_json::json;
 
 use super::support::{Fixture, output_json, stderr, valid_input};
 
-// 版本模式必须明确选择，拒绝遗漏、重复、不支持模式和历史提交选择器。
+// 版本模式必须明确选择为 commit/actual/none，拒绝遗漏、重复、已移除的 head 模式和未知选择器。
 #[test]
-fn version_mode_is_explicit_and_has_no_history_selector() {
+fn version_mode_is_explicit_and_rejects_unknown_modes() {
     let fixture = Fixture::new("ok");
     for extra in [
         vec![],
+        vec!["--version-mode", "head"],
         vec!["--version-mode", "history"],
-        vec!["--version-mode", "none", "--version-mode", "head"],
-        vec!["--version-mode", "head", "--commit", "old"],
+        vec!["--version-mode", "none", "--version-mode", "commit"],
+        vec!["--version-mode", "commit", "--commit", "old"],
     ] {
         let output = fixture
             .command()
             .args(["issue", "prepare", "--input"])
             .arg(&fixture.input)
-            .args(extra)
+            .args(&extra)
             .output()
             .unwrap();
-        assert!(!output.status.success());
+        assert!(!output.status.success(), "accepted {extra:?}");
     }
     assert!(!fixture.tools.join("calls").exists());
 }
 
-// head 按标题和完整提交身份展示版本，中文标题保留，正文与远端核验状态分别处理。
+// commit 模式接受 head 或空值解析当前 HEAD，按标题与完整哈希展示，正文与远端核验状态分离。
 #[test]
-fn head_prepare_is_local_and_records_the_exact_commit() {
+fn commit_prepare_with_head_records_the_exact_current_commit() {
     let fixture = Fixture::new("ok");
     let title = "fix(mesh): 收敛接触证明";
     fixture.git(&[
@@ -40,25 +41,30 @@ fn head_prepare_is_local_and_records_the_exact_commit() {
         "提交正文不应进入版本",
     ]);
     let head = fixture.git(&["rev-parse", "HEAD"]);
-    let output = fixture.run_mode("prepare", "head", &[]);
-    assert!(output.status.success(), "{}", stderr(&output));
-    let prepare = output_json(&output);
-    assert_eq!(prepare["version_mode"], "head");
-    assert_eq!(prepare["version_remote_verified"], false);
-    let body = prepare["body"].as_str().unwrap();
-    assert!(body.contains(&format!("### 相关版本\n\n> {title}（{head}）\n")));
-    assert!(!body.contains("提交正文不应进入版本"));
+    for raw_version in ["", "head"] {
+        let mut input = valid_input();
+        input["version"] = json!(raw_version);
+        fixture.write_input(&input);
+        let output = fixture.run_mode("prepare", "commit", &[]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let prepare = output_json(&output);
+        assert_eq!(prepare["version_mode"], "commit");
+        assert_eq!(prepare["version_remote_verified"], false);
+        let body = prepare["body"].as_str().unwrap();
+        assert!(body.contains(&format!("### 相关版本\n\n> {title}（{head}）\n")));
+        assert!(!body.contains("提交正文不应进入版本"));
+    }
     assert!(!fixture.tools.join("calls").exists());
 }
 
 // 标题只参与正文展示，远端提交核验仍精确使用同一个完整哈希。
 #[test]
-fn head_creation_keeps_commit_identity_separate_from_its_title() {
+fn commit_creation_keeps_commit_identity_separate_from_its_title() {
     let fixture = Fixture::new("ok");
     let title = "test(mesh): 保留接触测量";
     fixture.git(&["commit", "--allow-empty", "-m", title]);
     let head = fixture.git(&["rev-parse", "HEAD"]);
-    let output = fixture.run_mode("create", "head", &[]);
+    let output = fixture.run_mode("create", "commit", &[]);
     assert!(output.status.success(), "{}", stderr(&output));
     let endpoint = format!("repos/fixture-owner/fixture-repo/commits/{head}");
     assert!(
@@ -97,7 +103,7 @@ fn actual_and_none_do_not_require_head() {
             .unwrap()
             .contains("### 相关版本\n\n> 未提供")
     );
-    let output = fixture.run_mode("prepare", "head", &[]);
+    let output = fixture.run_mode("prepare", "commit", &[]);
     assert!(!output.status.success());
     assert!(!fixture.calls().iter().any(|args| {
         args.last()
@@ -109,10 +115,13 @@ fn actual_and_none_do_not_require_head() {
 #[test]
 fn version_value_rules_are_independent_of_issue_kind() {
     let fixture = Fixture::new("ok");
+    let head = fixture.git(&["rev-parse", "HEAD"]);
     for kind in ["Bug", "Feature", "Task"] {
         for (mode, value, accepted) in [
-            ("head", "", true),
-            ("head", "manual", false),
+            ("commit", "", true),
+            ("commit", "head", true),
+            ("commit", head.as_str(), true),
+            ("commit", "manual", false),
             ("none", "", true),
             ("none", "manual", false),
             ("actual", "", false),
@@ -131,37 +140,6 @@ fn version_value_rules_are_independent_of_issue_kind() {
             );
         }
     }
-}
-
-// head 创建先通过目标仓库 GET 核验提交；不可取得或身份不符均不发送。
-#[test]
-fn unavailable_or_mismatched_remote_commit_stops_creation() {
-    for mode in ["commit-unavailable", "commit-mismatched"] {
-        let fixture = Fixture::new(mode);
-        let output = fixture.run_mode("create", "head", &[]);
-        assert!(!output.status.success(), "{mode}");
-        assert!(!fixture.tools.join("created").exists());
-        assert!(fixture.calls().iter().any(|args| {
-            args.last()
-                .is_some_and(|endpoint| endpoint.contains("/commits/"))
-        }));
-    }
-}
-
-// 查询期间 HEAD 改变时停止发送，正文版本始终对应本次冻结基线。
-#[test]
-fn changed_head_before_send_is_rejected() {
-    let fixture = Fixture::new("head-changed");
-    let original = fixture.git(&["rev-parse", "HEAD"]);
-    fixture.git(&["commit", "--allow-empty", "-m", "replacement"]);
-    let replacement = fixture.git(&["rev-parse", "HEAD"]);
-    fixture.git(&["reset", "--hard", &original]);
-    fs::write(fixture.tools.join("new-head"), &replacement).unwrap();
-    let output = fixture.run_mode("create", "head", &[]);
-    assert!(!output.status.success());
-    assert!(stderr(&output).contains("HEAD 在准备正文后发生变化"));
-    assert!(!fixture.tools.join("created").exists());
-    assert_eq!(fixture.git(&["rev-parse", "HEAD"]), replacement);
 }
 
 // commit 模式固定指向指定完整提交，本地继续产生新 HEAD 也不影响正文渲染与远端提交核验。
@@ -211,15 +189,14 @@ fn commit_mode_targets_a_specific_commit_independently_of_local_head() {
     )));
 }
 
-// commit 模式拒绝空值、短哈希、移动引用与不存在提交，且远端不可取得时阻止创建。
+// commit 模式拒绝短哈希、分支引用与不存在提交，且远端不可取得或身份不符时阻止创建。
 #[test]
 fn commit_mode_rejects_invalid_revisions_and_unavailable_remote_commits() {
     let fixture = Fixture::new("ok");
     let head = fixture.git(&["rev-parse", "HEAD"]);
     for invalid in [
-        "",
         &head[..7],
-        "HEAD",
+        "fixture-branch",
         "0000000000000000000000000000000000000000",
     ] {
         let mut input = valid_input();
@@ -232,10 +209,6 @@ fn commit_mode_rejects_invalid_revisions_and_unavailable_remote_commits() {
 
     for mode in ["commit-unavailable", "commit-mismatched"] {
         let fixture = Fixture::new(mode);
-        let target = fixture.git(&["rev-parse", "HEAD"]);
-        let mut input = valid_input();
-        input["version"] = json!(target);
-        fixture.write_input(&input);
         let output = fixture.run_mode("create", "commit", &[]);
         assert!(!output.status.success(), "{mode}");
         assert!(!fixture.tools.join("created").exists());

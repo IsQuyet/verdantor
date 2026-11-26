@@ -4,12 +4,12 @@ use serde_json::json;
 
 use super::support::{FORM, Fixture, output_json, stderr, valid_input};
 
-// 三种版本模式的导出正文与预览逐字节相同，head 正文也与实际创建载荷一致。
+// 三种版本模式的导出正文与预览逐字节相同，commit 正文也与实际创建载荷一致。
 #[test]
 fn export_matches_prepare_and_create_body_without_network() {
     let fixture = Fixture::new("ok");
-    let mut head_body = String::new();
-    for (index, mode) in ["head", "actual", "none"].into_iter().enumerate() {
+    let mut commit_body = String::new();
+    for (index, mode) in ["commit", "actual", "none"].into_iter().enumerate() {
         let mut input = valid_input();
         input["description"] = json!("中文说明\n\n```text\n保留 & 原始内容\n```");
         if mode == "actual" {
@@ -32,16 +32,16 @@ fn export_matches_prepare_and_create_body_without_network() {
         assert_eq!(exported["version_remote_verified"], false);
         let body = fs::read_to_string(&path).unwrap();
         assert_eq!(body, prepare["body"].as_str().unwrap());
-        if mode == "head" {
-            head_body = body;
+        if mode == "commit" {
+            commit_body = body;
         }
     }
     assert!(!fixture.tools.join("calls").exists());
-    let output = fixture.run_mode("create", "head", &[]);
+    let output = fixture.run_mode("create", "commit", &[]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(
         fs::read_to_string(fixture.tools.join("body")).unwrap(),
-        head_body
+        commit_body
     );
 }
 
@@ -114,7 +114,7 @@ fn export_reports_invalid_destination_and_preserves_directories() {
     assert!(!fixture.tools.join("calls").exists());
 }
 
-// 导出参数要求输出和版本模式完整，发布与关联参数各自只在所属命令生效。
+// 导出参数要求输出和版本模式完整，发布与本地发现者参数各自只在所属命令生效。
 #[test]
 fn export_arguments_are_explicit_and_scoped_to_the_export_action() {
     let fixture = Fixture::new("ok");
@@ -124,12 +124,8 @@ fn export_arguments_are_explicit_and_scoped_to_the_export_action() {
         vec!["--output", "a.md", "--output", "b.md"],
         vec!["--output", "a.md", "--new"],
         vec!["--output", "a.md", "--confirmed-not-created"],
-        vec![
-            "--output",
-            "a.md",
-            "--note",
-            "00000000-0000-0000-0000-000000000001",
-        ],
+        vec!["--output", "a.md", "--discoverer", "agent"],
+        vec!["--output", "a.md", "--recovery", "thread"],
         vec![
             "--output",
             "a.md",
@@ -148,33 +144,19 @@ fn export_arguments_are_explicit_and_scoped_to_the_export_action() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    for action in ["prepare", "search", "create"] {
+    for action in ["prepare", "search"] {
         let output = fixture.run_mode(action, "none", &["--output", "a.md"]);
         assert!(!output.status.success(), "accepted output for {action}");
+        let output = fixture.run_mode(action, "none", &["--discoverer", "agent"]);
+        assert!(!output.status.success(), "accepted discoverer for {action}");
     }
-    let output = fixture
+    let removed_note = fixture
         .command()
         .args(["issue", "note", "--input"])
         .arg(&fixture.input)
-        .args(["--output", "a.md"])
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    let output = fixture
-        .command()
-        .args([
-            "issue",
-            "link",
-            "--note",
-            "00000000-0000-0000-0000-000000000001",
-            "--url",
-            "https://github.com/fixture-owner/fixture-repo/issues/17",
-            "--output",
-            "a.md",
-        ])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
+    assert!(!removed_note.status.success());
     assert!(!fixture.repository.join("a.md").exists());
     assert!(!fixture.tools.join("calls").exists());
 }

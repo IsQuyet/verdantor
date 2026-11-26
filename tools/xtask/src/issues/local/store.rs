@@ -7,7 +7,7 @@ use std::{
 use fs2::FileExt;
 
 use super::{
-    LocalNote, State,
+    State,
     model::{FORMAT_VERSION, Record},
 };
 use crate::{
@@ -19,28 +19,25 @@ use crate::{
 };
 
 pub(in crate::issues) struct LockedRecord {
-    pub(in crate::issues) path: PathBuf,
+    path: PathBuf,
     directory: PathBuf,
     record: Record,
     _lock: File,
 }
 
-pub(in crate::issues) fn create(
-    directory: &Path,
-    note: LocalNote,
-) -> Result<LockedRecord, TaskError> {
+pub(in crate::issues) fn create(directory: &Path) -> Result<LockedRecord, TaskError> {
     let directory = storage_directory(directory)?;
     create_directory(&directory)?;
     let id = NoteId::new();
     let path = directory.join(format!("{id}.json"));
     let lock = lock(&directory, id)?;
     if path.exists() {
-        return Err(TaskError::Issue("本地暂记 UUID 已存在".into()));
+        return Err(TaskError::Issue("发布事务 UUID 已存在".into()));
     }
     let record = Record {
         format_version: FORMAT_VERSION,
         id,
-        state: State::Pending { note },
+        state: State::Pending,
     };
     save(&directory, &path, &record)?;
     Ok(LockedRecord {
@@ -54,13 +51,13 @@ pub(in crate::issues) fn create(
 impl LockedRecord {
     pub(in crate::issues) fn open(directory: &Path, id: NoteId) -> Result<Self, TaskError> {
         let directory = storage_directory(directory)?;
-        // 打开既有条目时不创建存储目录；未知 UUID 始终是明确的读取失败。
+        // 打开既有条目时不创建存储目录；未知或缺失记录始终是明确的读取失败。
         let lock = lock(&directory, id)?;
         let path = directory.join(format!("{id}.json"));
         let bytes = fs::read(&path)
-            .map_err(|error| TaskError::Issue(format!("读取 note {id} 失败：{error}")))?;
+            .map_err(|error| TaskError::Issue(format!("读取发布事务 {id} 失败：{error}")))?;
         let record: Record = serde_json::from_slice(&bytes)
-            .map_err(|error| TaskError::Issue(format!("note {id} 文件损坏或格式无效：{error}")))?;
+            .map_err(|error| TaskError::Issue(format!("发布事务 {id} 损坏或格式无效：{error}")))?;
         record.validate(id)?;
         Ok(Self {
             path,
@@ -84,7 +81,6 @@ impl LockedRecord {
         diagnostic: Option<String>,
     ) -> Result<(), TaskError> {
         let State::Publishing {
-            note,
             repository,
             submission,
             ..
@@ -95,7 +91,6 @@ impl LockedRecord {
             ));
         };
         let next = State::Publishing {
-            note: note.clone(),
             repository: repository.clone(),
             submission: submission.clone(),
             known,
@@ -133,7 +128,7 @@ fn create_directory(directory: &Path) -> Result<(), TaskError> {
     }
     builder
         .create(directory)
-        .map_err(|error| TaskError::Issue(format!("创建私有暂记目录失败：{error}")))
+        .map_err(|error| TaskError::Issue(format!("创建发布事务目录失败：{error}")))
 }
 
 fn private_options() -> OpenOptions {
@@ -153,9 +148,9 @@ fn lock(directory: &Path, id: NoteId) -> Result<File, TaskError> {
         .create(true)
         .truncate(false)
         .open(directory.join(format!("{id}.lock")))
-        .map_err(|error| TaskError::Issue(format!("打开 note {id} 锁失败：{error}")))?;
+        .map_err(|error| TaskError::Issue(format!("打开发布事务 {id} 锁失败：{error}")))?;
     FileExt::try_lock_exclusive(&file)
-        .map_err(|error| TaskError::Issue(format!("note {id} 锁被占用或无法取得：{error}")))?;
+        .map_err(|error| TaskError::Issue(format!("发布事务 {id} 锁被占用或无法取得：{error}")))?;
     Ok(file)
 }
 
@@ -174,7 +169,7 @@ fn save(directory: &Path, path: &Path, record: &Record) -> Result<(), TaskError>
     if let Err(error) = result {
         let _ = fs::remove_file(&temporary);
         return Err(TaskError::Issue(format!(
-            "原子保存 note {} 失败：{error}",
+            "原子保存发布事务 {} 失败：{error}",
             record.id
         )));
     }

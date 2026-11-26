@@ -33,19 +33,17 @@ fn directory_lock_bounds_export_and_index_contention() {
     assert_eq!(output_json(&output)["count"], 1);
 }
 
-// 不同事项并发导出允许明确退还占用，重试后每份权威文件都出现在完整索引中。
+// 并发导出允许明确退还占用，重试后每份权威文件都出现在完整索引中。
 #[test]
 fn concurrent_exports_preserve_both_drafts_and_index_entries() {
     let fixture = Fixture::new("ok");
-    let notes = [fixture.note(), fixture.note()];
-    let commands = notes
-        .iter()
-        .map(|note| {
+    let commands = (0..2)
+        .map(|_| {
             let mut command = fixture.command();
             command
                 .args(["issue", "export", "--input"])
                 .arg(&fixture.input)
-                .args(["--version-mode", "none", "--note", &note.id]);
+                .args(["--version-mode", "none"]);
             command
         })
         .collect::<Vec<_>>();
@@ -66,23 +64,25 @@ fn concurrent_exports_preserve_both_drafts_and_index_entries() {
             .map(|worker| worker.join().unwrap())
             .collect::<Vec<_>>()
     });
-    for (note, output) in notes.iter().zip(outputs) {
+    let mut short_ids = Vec::new();
+    for output in outputs {
         let output = if output.status.success() {
             output
         } else {
             assert!(stderr(&output).contains("占用"), "{}", stderr(&output));
-            fixture.run_mode("export", "none", &["--note", &note.id])
+            fixture.run_mode("export", "none", &[])
         };
         assert!(output.status.success(), "{}", stderr(&output));
-        assert!(PathBuf::from(output_json(&output)["json"].as_str().unwrap()).is_file());
+        let exported = output_json(&output);
+        assert!(PathBuf::from(exported["json"].as_str().unwrap()).is_file());
+        short_ids.push(exported["short_id"].as_str().unwrap().to_owned());
     }
     let output = fixture.command().args(["issue", "index"]).output().unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(output_json(&output)["count"], 2);
     let index = fs::read_to_string(output_json(&output)["index"].as_str().unwrap()).unwrap();
-    for note in notes {
-        assert!(index.contains(&note.id[..8]));
-        assert_eq!(note.record()["state"]["status"], "pending");
+    for short_id in short_ids {
+        assert!(index.contains(&short_id));
     }
     assert!(!fixture.tools.join("calls").exists());
 }

@@ -7,59 +7,69 @@ use super::{
     support::{managed, read_json},
 };
 
-// 默认导出保留可再次发布的原始字段，四种模式的派生正文与 prepare 一致。
+// 默认导出保留原始字段与本地发现者元数据，commit 自动冻结完整哈希，三种模式派生正文与 prepare 一致。
 #[test]
 fn managed_exports_preserve_source_fields_and_version_policy() {
     let fixture = Fixture::new("ok");
-    let baseline = fixture.git(&["rev-parse", "HEAD"]);
-    for mode in ["head", "commit", "actual", "none"] {
+    let head = fixture.git(&["rev-parse", "HEAD"]);
+    for mode in ["commit", "actual", "none"] {
         let mut input = valid_input();
         input["version"] = json!(match mode {
-            "commit" => baseline.as_str(),
+            "commit" => "head",
             "actual" => "build-1.2.3",
             _ => "",
         });
         input["description"] = json!("中文内容\n\n```text\n保留代码与换行\n```");
         fixture.write_input(&input);
         let original = fs::read(&fixture.input).unwrap();
-        let output = fixture.run_mode("export", mode, &[]);
+        let output = fixture.run_mode(
+            "export",
+            mode,
+            &["--discoverer", "subagent-a", "--recovery", "session-1"],
+        );
         assert!(output.status.success(), "{}", stderr(&output));
         let exported = output_json(&output);
         let source = PathBuf::from(exported["json"].as_str().unwrap());
         let draft = read_json(&source);
-        assert_eq!(draft["input"], input);
+        let mut expected_input = input.clone();
+        if mode == "commit" {
+            expected_input["version"] = json!(head);
+        }
+        assert_eq!(draft["input"], expected_input);
         assert_eq!(draft["version_mode"], mode);
-        assert_eq!(draft["id"], exported["note"]);
+        assert_eq!(draft["id"], exported["id"]);
         assert_eq!(draft["file_stem"], exported["short_id"]);
         assert_eq!(draft["file_stem"].as_str().unwrap().len(), 8);
+        assert_eq!(draft["local"]["discoverer"], "subagent-a");
+        assert_eq!(draft["local"]["recovery"], "session-1");
         assert_eq!(fs::read(&fixture.input).unwrap(), original);
         let prepared = managed(&fixture, "prepare", &source).output().unwrap();
         assert!(prepared.status.success(), "{}", stderr(&prepared));
         let prepared = output_json(&prepared);
         assert_eq!(prepared["status"], "prepared");
         assert_eq!(prepared["version_mode"], mode);
+        assert!(!prepared["body"].as_str().unwrap().contains("subagent-a"));
+        assert!(!prepared["body"].as_str().unwrap().contains("session-1"));
         let markdown = fs::read_to_string(exported["markdown"].as_str().unwrap()).unwrap();
         assert!(markdown.ends_with(prepared["body"].as_str().unwrap()));
         assert!(markdown.contains("# 偶发更新停顿"));
         assert!(markdown.contains("Type：Bug"));
+        assert!(markdown.contains("发现者：subagent-a"));
+        assert!(markdown.contains("本地恢复线索：session-1"));
         let record = fixture
             .repository
-            .join(".git/xtask/issues/v1")
-            .join(format!("{}.json", exported["note"].as_str().unwrap()));
+            .join(".git/xtask/issues/v2")
+            .join(format!("{}.json", exported["id"].as_str().unwrap()));
         assert_eq!(read_json(&record)["state"]["status"], "pending");
-        assert_eq!(
-            read_json(&record)["state"]["note"]["private"]["recovery"],
-            "未知"
-        );
     }
     assert!(!fixture.tools.join("calls").exists());
 }
 
-// 本地包裹层与公开字段分别严格拒绝未知、重复、损坏和不匹配身份。
+// 本地包裹层与公开字段分别严格拒绝未知、重复、损坏、未冻结 commit 和不匹配身份。
 #[test]
 fn managed_metadata_and_nested_fields_remain_strict() {
     let fixture = Fixture::new("ok");
-    let exported = output_json(&fixture.run_mode("export", "none", &[]));
+    let exported = output_json(&fixture.run_mode("export", "commit", &[]));
     let source = PathBuf::from(exported["json"].as_str().unwrap());
     let original = fs::read(&source).unwrap();
     let original_draft = read_json(&source);
@@ -72,6 +82,7 @@ fn managed_metadata_and_nested_fields_remain_strict() {
         ("version_mode", json!("unknown")),
         ("created_at", json!("not-a-timestamp")),
         ("updated_at", json!("1970-01-01T00:00:00Z")),
+        ("local", json!({"discoverer": "  ", "recovery": "未知"})),
         (
             "status",
             json!({"state": "closed", "closed_at": "2026-11-26T14:40:00Z", "resolution": "   "}),
@@ -85,6 +96,7 @@ fn managed_metadata_and_nested_fields_remain_strict() {
         ("private", json!("secret")),
         ("description", json!(12)),
         ("platform", json!("unknown")),
+        ("version", json!("head")),
     ] {
         let mut draft = original_draft.clone();
         draft["input"][field] = value;
@@ -93,8 +105,8 @@ fn managed_metadata_and_nested_fields_remain_strict() {
     let text = String::from_utf8(original.clone()).unwrap();
     cases.push(
         text.replacen(
-            "\"format_version\": 2",
-            "\"format_version\": 2, \"format_version\": 2",
+            "\"format_version\": 3",
+            "\"format_version\": 3, \"format_version\": 3",
             1,
         )
         .into_bytes(),
@@ -126,19 +138,11 @@ fn managed_explicit_parameters_must_match_metadata() {
     let source = PathBuf::from(exported["json"].as_str().unwrap());
     let before = fs::read(&source).unwrap();
     let output = managed(&fixture, "prepare", &source)
-        .args(["--version-mode", "head"])
+        .args(["--version-mode", "commit"])
         .output()
         .unwrap();
     assert!(!output.status.success());
     assert!(stderr(&output).contains("冲突"));
-    for action in ["export", "create"] {
-        let output = managed(&fixture, action, &source)
-            .args(["--note", "00000000-0000-0000-0000-000000000000"])
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        assert!(stderr(&output).contains("冲突"));
-    }
     let output = managed(&fixture, "prepare", &source)
         .args(["--version-mode", "none"])
         .output()

@@ -47,24 +47,21 @@ fn wait_until(mut predicate: impl FnMut() -> bool) {
     }
 }
 
-// 同 note 锁覆盖远端发送并非阻塞拒绝第二次发送，独立 note 可同时进入 Publishing。
+// 同草稿锁覆盖远端发送并非阻塞拒绝第二次发送，独立草稿可同时进入 Publishing。
 #[test]
-fn publication_locks_are_per_note_and_nonblocking() {
+fn publication_locks_are_per_draft_and_nonblocking() {
     let fixture = Fixture::new("hold-create");
-    let first = fixture.note();
-    let second = fixture.note();
+    let first = fixture.export_draft("none", &[]);
+    let second = fixture.export_draft("none", &[]);
     let release = fixture.tools.join("release");
-    let mut command = fixture.create_command(&first, "none", &[]);
+    let mut command = fixture.create_command(&first, &[]);
     let first_run = Running {
         child: Some(process_watchdog::Running::spawn(&mut command, "first issue create").unwrap()),
         release: release.clone(),
     };
     wait_until(|| fixture.tools.join("send-waiting").exists());
-    assert_eq!(first.record()["state"]["status"], "publishing");
-    let duplicate = fixture
-        .create_command(&first, "none", &[])
-        .output()
-        .unwrap();
+    assert_eq!(first.journal_record()["state"]["status"], "publishing");
+    let duplicate = fixture.create_command(&first, &[]).output().unwrap();
     assert!(!duplicate.status.success());
     assert!(stderr(&duplicate).contains("锁"));
     assert_eq!(
@@ -75,7 +72,7 @@ fn publication_locks_are_per_note_and_nonblocking() {
             .count(),
         1
     );
-    let mut command = fixture.create_command(&second, "none", &[]);
+    let mut command = fixture.create_command(&second, &[]);
     let second_run = Running {
         child: Some(process_watchdog::Running::spawn(&mut command, "second issue create").unwrap()),
         release: release.clone(),
@@ -88,14 +85,14 @@ fn publication_locks_are_per_note_and_nonblocking() {
             .count()
             == 2
     });
-    assert_eq!(second.record()["state"]["status"], "publishing");
+    assert_eq!(second.journal_record()["state"]["status"], "publishing");
     fs::write(release, "finish both").unwrap();
     let first_output = first_run.finish();
     let second_output = second_run.finish();
     assert!(first_output.status.success(), "{}", stderr(&first_output));
     assert!(second_output.status.success(), "{}", stderr(&second_output));
-    assert_eq!(first.record()["state"]["status"], "linked");
-    assert_eq!(second.record()["state"]["status"], "linked");
+    assert_eq!(first.journal_record()["state"]["status"], "linked");
+    assert_eq!(second.journal_record()["state"]["status"], "linked");
 }
 
 // 发送期间或回读期间中断后，持久 Publishing 保留未知或已知身份并阻止重发。
@@ -106,9 +103,9 @@ fn interrupted_publication_can_only_resume_through_the_recovery_contract() {
         ("hold-readback", "readback-waiting", true),
     ] {
         let fixture = Fixture::new(mode);
-        let note = fixture.note();
+        let draft = fixture.export_draft("none", &[]);
         let release = fixture.tools.join("release");
-        let mut command = fixture.create_command(&note, "none", &[]);
+        let mut command = fixture.create_command(&draft, &[]);
         let mut running = Running {
             child: Some(
                 process_watchdog::Running::spawn(&mut command, "interrupted issue create").unwrap(),
@@ -116,7 +113,7 @@ fn interrupted_publication_can_only_resume_through_the_recovery_contract() {
             release: release.clone(),
         };
         wait_until(|| fixture.tools.join(marker).exists());
-        let before = note.record();
+        let before = draft.journal_record();
         assert_eq!(before["state"]["status"], "publishing");
         assert_eq!(!before["state"]["known"].is_null(), identity_known);
         assert!(!running.interrupt_root().success());
@@ -124,16 +121,16 @@ fn interrupted_publication_can_only_resume_through_the_recovery_contract() {
         wait_until(|| fixture.tools.join("sender-released").exists());
         let output = running.finish();
         assert!(!output.status.success());
-        assert_eq!(note.record(), before);
+        assert_eq!(draft.journal_record(), before);
         fs::write(fixture.tools.join("mode"), "ok").unwrap();
-        let blocked = fixture.create_command(&note, "none", &[]).output().unwrap();
+        let blocked = fixture.create_command(&draft, &[]).output().unwrap();
         assert!(!blocked.status.success());
         let linked = fixture.link(
-            &note,
+            &draft,
             "https://github.com/fixture-owner/fixture-repo/issues/17",
         );
         assert!(linked.status.success(), "{}", stderr(&linked));
-        assert_eq!(note.record()["state"]["status"], "linked");
+        assert_eq!(draft.journal_record()["state"]["status"], "linked");
         assert_eq!(
             fixture
                 .calls()

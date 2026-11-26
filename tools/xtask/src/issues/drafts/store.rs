@@ -213,3 +213,46 @@ fn replace(path: &Path, bytes: &[u8]) -> Result<(), TaskError> {
 fn io_error(error: &std::io::Error) -> TaskError {
     TaskError::Issue(format!("草稿 I/O 失败：{error}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 前缀碰撞只延长新条目，且与用户已有 Markdown 文件共享占用检查。
+    #[test]
+    fn prefix_collisions_and_unrelated_files_extend_only_the_new_stem() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = Directory::open(root.path()).unwrap();
+        let first = NoteId::parse("12345678-1111-4111-8111-111111111111").unwrap();
+        let second = NoteId::parse("12345678-2222-4222-8222-222222222222").unwrap();
+
+        let first_stem = directory.allocate(first).unwrap();
+        assert_eq!(first_stem, "12345678");
+        fs::write(directory.markdown(&first_stem), "已有文件").unwrap();
+
+        let extended_first = directory.allocate(first).unwrap();
+        assert_eq!(extended_first, "123456781111");
+        let second_stem = directory.allocate(second).unwrap();
+        assert_eq!(second_stem, "123456782222");
+    }
+
+    // 所有 UUID 前缀都被占用时明确失败并保留占用文件。
+    #[test]
+    fn exhausted_prefixes_fail_without_overwriting_existing_files() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = Directory::open(root.path()).unwrap();
+        let id = NoteId::parse("12345678-1111-4111-8111-111111111111").unwrap();
+        let compact = id.compact();
+        for length in (DRAFT_STEM_MIN..=compact.len()).step_by(DRAFT_STEM_STEP) {
+            fs::write(directory.markdown(&compact[..length]), "保留").unwrap();
+        }
+        let error = directory.allocate(id).unwrap_err();
+        assert!(error.to_string().contains("所有短文件名均已占用"));
+        for length in (DRAFT_STEM_MIN..=compact.len()).step_by(DRAFT_STEM_STEP) {
+            assert_eq!(
+                fs::read_to_string(directory.markdown(&compact[..length])).unwrap(),
+                "保留"
+            );
+        }
+    }
+}

@@ -13,7 +13,6 @@ use super::{
     identity::{NoteId, Repository},
     input::{Input, Submission},
     limits::SEARCH_LIMIT,
-    local::{self, LocalNote},
     publish::{self, Decision},
     version::VersionMode,
 };
@@ -24,11 +23,6 @@ pub(crate) fn run(directory: &Path, args: &[OsString]) -> Result<(), TaskError> 
         None => {
             println!("{}", cli::USAGE);
             Ok(())
-        }
-        Some(Command::Note { input }) => {
-            eprintln!("输入保留于 {}", input.display());
-            let record = local::create(directory, LocalNote::load(&input)?)?;
-            print_json(&json!({"status":"noted", "note":record.id(), "path":record.path}))
         }
         Some(Command::Index) => {
             let root = git::root(directory)?;
@@ -46,7 +40,7 @@ pub(crate) fn run(directory: &Path, args: &[OsString]) -> Result<(), TaskError> 
             let updated = drafts::close(&root, &Form::load(&root)?, &input, &resolution)?;
             print_json(&json!({
                 "status":"closed",
-                "note":updated.id,
+                "id":updated.id,
                 "short_id":updated.file_stem,
                 "draft_status":updated.status,
                 "json":updated.json,
@@ -59,7 +53,7 @@ pub(crate) fn run(directory: &Path, args: &[OsString]) -> Result<(), TaskError> 
             let updated = drafts::reopen(&root, &Form::load(&root)?, &input)?;
             print_json(&json!({
                 "status":"reopened",
-                "note":updated.id,
+                "id":updated.id,
                 "short_id":updated.file_stem,
                 "draft_status":updated.status,
                 "json":updated.json,
@@ -67,11 +61,17 @@ pub(crate) fn run(directory: &Path, args: &[OsString]) -> Result<(), TaskError> 
                 "index":updated.index
             }))
         }
-        Some(Command::Link { note, url }) => {
+        Some(Command::Link { input, url }) => {
             let root = git::root(directory)?;
             let repository = git::repository(&root)?;
-            let issue = publish::link(&root, &repository, note, &url)?;
-            print_json(&json!({"status":"linked", "note":note, "issue":issue}))
+            let Source::Managed(draft) = Source::load(&input)? else {
+                return Err(TaskError::Issue(format!(
+                    "link 仅支持 issues/ 下的受管理草稿 JSON：{}",
+                    input.display()
+                )));
+            };
+            let issue = publish::link(&root, &repository, draft.id, &url)?;
+            print_json(&json!({"status":"linked", "id":draft.id, "issue":issue}))
         }
         Some(Command::Public {
             action,
@@ -100,7 +100,7 @@ fn public(
         Action::Prepare => print_json(&json!({
             "status":"prepared", "repository":repository.slug(), "title":input.title, "type":input.issue_type,
             "type_verified":false, "version_mode":version.mode(), "version_remote_verified":false,
-            "remote_validation":"离线准备：Type、权限、仓库状态及 head 提交可取得性尚未经远端校验", "body":body
+            "remote_validation":"离线准备：Type、权限、仓库状态及目标提交可取得性尚未经远端校验", "body":body
         })),
         Action::Export {
             output: Some(output),
@@ -111,18 +111,29 @@ fn public(
                 "status":"exported", "output":output, "repository":repository.slug(),
                 "title":input.title, "type":input.issue_type, "version_mode":version.mode(),
                 "type_verified":false, "version_remote_verified":false,
-                "remote_validation":"离线导出：Type、权限、仓库状态及 head 提交可取得性尚未经远端校验"
+                "remote_validation":"离线导出：Type、权限、仓库状态及目标提交可取得性尚未经远端校验"
             }))
         }
-        Action::Export { output: None, note } => {
-            let exported =
-                drafts::export(&root, &form, &source, mode, source.note(note)?, &version)?;
+        Action::Export {
+            output: None,
+            discoverer,
+            recovery,
+        } => {
+            let exported = drafts::export(
+                &root,
+                &form,
+                &source,
+                mode,
+                &version,
+                discoverer.as_deref(),
+                recovery.as_deref(),
+            )?;
             print_json(&json!({
-                "status":"exported", "note":exported.id, "short_id":exported.file_stem,
+                "status":"exported", "id":exported.id, "short_id":exported.file_stem,
                 "json":exported.json, "markdown":exported.markdown, "index":exported.index,
                 "repository":repository.slug(), "title":input.title, "type":input.issue_type,
                 "version_mode":version.mode(), "type_verified":false, "version_remote_verified":false,
-                "remote_validation":"离线草稿：Type、权限、仓库状态及 head 提交可取得性尚未经远端校验"
+                "remote_validation":"离线草稿：Type、权限、仓库状态及目标提交可取得性尚未经远端校验"
             }))
         }
         Action::Search => {
@@ -132,20 +143,19 @@ fn public(
             )
         }
         Action::Create {
-            note,
             choose_new,
             confirmed_not_created,
         } => {
-            if let Source::Managed(draft) = &source
-                && draft.is_closed()
-            {
+            let Source::Managed(draft) = &source else {
+                return Err(TaskError::Issue(
+                    "create 须先通过 issue export 保存为 issues/<短ID>.json 受管理草稿".into(),
+                ));
+            };
+            if draft.is_closed() {
                 return Err(TaskError::Issue(
                     "本地草稿已关闭留档，不直接发布到 GitHub；如确认仍需公开登记，请先执行 issue reopen".into(),
                 ));
             }
-            let note = source
-                .note(note)?
-                .ok_or_else(|| TaskError::Issue("公开输入创建要求既有 --note".into()))?;
             let request = publish::Request {
                 input: &input,
                 submission: Submission {
@@ -157,7 +167,7 @@ fn public(
                 choose_new,
                 confirmed_not_created,
             };
-            create(&root, &repository, note, &request)
+            create(&root, &repository, draft.id, &request)
         }
     }
 }
@@ -165,20 +175,20 @@ fn public(
 fn create(
     root: &Path,
     repository: &Repository,
-    note: NoteId,
+    id: NoteId,
     request: &publish::Request<'_>,
 ) -> Result<(), TaskError> {
-    match publish::create(root, repository, note, request)? {
+    match publish::create(root, repository, id, request)? {
         Decision::Candidates(candidates) => {
             print_json(
-                &json!({"status":"candidates_require_decision", "note":note, "repository":repository.slug(), "candidates":candidates, "next":"核对后复用已有 Issue 并 link；明确新建时重新 create --new"}),
+                &json!({"status":"candidates_require_decision", "id":id, "repository":repository.slug(), "candidates":candidates, "next":"核对后复用已有 Issue 并 link；明确新建时重新 create --new"}),
             )?;
             Err(TaskError::Issue(
                 "已发现候选，尚未创建；需要明确选择新建".into(),
             ))
         }
         Decision::Created(issue) => {
-            print_json(&json!({"status":"created_and_verified", "note":note, "issue":issue}))
+            print_json(&json!({"status":"created_and_verified", "id":id, "issue":issue}))
         }
     }
 }

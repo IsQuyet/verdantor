@@ -212,14 +212,15 @@ fn real_git() -> std::ffi::OsString {
 
 fn proxy_git(root: &Path, args: &[String], mode: &str) {
     if mode == "rollback-write-failed"
-        && args == ["rev-parse", "--verify", "HEAD"]
+        && args.first().is_some_and(|arg| arg == "rev-parse")
+        && args.get(1).is_some_and(|arg| arg == "--verify")
         && records()
             .iter()
             .any(|record| record.contains("\"status\": \"publishing\""))
     {
         obstruct_record(root);
-        println!("0000000000000000000000000000000000000000");
-        return;
+        eprintln!("fixture git rev-parse failed during publishing");
+        process::exit(1);
     }
     let output = process::Command::new(real_git())
         .args(args)

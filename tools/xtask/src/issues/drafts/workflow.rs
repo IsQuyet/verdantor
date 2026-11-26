@@ -4,7 +4,7 @@ use std::{
 };
 
 use super::{
-    model::{Draft, DraftStatus},
+    model::{Draft, DraftStatus, LocalContext},
     source::Source,
     store::Directory,
     time,
@@ -15,7 +15,7 @@ use crate::{
         form::Form,
         identity::NoteId,
         input::Input,
-        local::{self, LocalNote, LockedRecord, State},
+        local::{self, LockedRecord, State},
         version::{Version, VersionMode},
     },
 };
@@ -49,36 +49,48 @@ pub(in crate::issues) fn export(
     form: &Form,
     source: &Source,
     mode: VersionMode,
-    note: Option<NoteId>,
     version: &Version,
+    discoverer: Option<&str>,
+    recovery: Option<&str>,
 ) -> Result<Exported, TaskError> {
     let directory = Directory::open(root)?;
-    let mut head = (mode == VersionMode::Head).then(|| version.clone());
-    let mut entries = prepare(root, form, directory.scan()?, &mut head)?;
+    let mut entries = prepare(root, form, directory.scan()?)?;
     directory.preflight(&entries)?;
-    let id = match note {
-        Some(id) => {
-            LockedRecord::open(root, id)?;
-            id
+    let id = match source {
+        Source::Managed(draft) => {
+            LockedRecord::open(root, draft.id)?;
+            draft.id
         }
-        None => local::create(root, LocalNote::default())?.id(),
+        Source::Public(_) => local::create(root)?.id(),
     };
     let mut saved = None;
     let mut operation = || -> Result<Exported, TaskError> {
         let existing = entries.iter().find(|(draft, _, _)| draft.id == id);
         let now = time::now_utc()?;
+        let mut fields = source.fields().clone();
+        if let Some(hash) = version.remote_commit() {
+            // 导出受管理草稿时立即冻结为完整提交哈希，后续重建索引或发布不再随 HEAD 漂移。
+            fields.set_version(hash.to_owned());
+        }
         let draft = if let Some((draft, _, _)) = existing {
             if let Source::Managed(source_draft) = source
                 && source_draft.file_stem != draft.file_stem
             {
                 return Err(TaskError::Issue("同一 UUID 已分配其他 file_stem".into()));
             }
-            Draft::update_from(draft, mode, now, source.fields().clone())
+            let base_local = match source {
+                Source::Managed(source_draft) => &source_draft.local,
+                Source::Public(_) => &draft.local,
+            };
+            let local = base_local.updated(discoverer, recovery);
+            Draft::update_from(draft, mode, now, local, fields)
         } else if let Source::Managed(source_draft) = source {
-            Draft::update_from(source_draft, mode, now, source.fields().clone())
+            let local = source_draft.local.updated(discoverer, recovery);
+            Draft::update_from(source_draft, mode, now, local, fields)
         } else {
             let stem = directory.allocate(id)?;
-            Draft::create(id, stem, mode, now, source.fields().clone())
+            let local = LocalContext::from_options(discoverer, recovery);
+            Draft::create(id, stem, mode, now, local, fields)
         };
         draft.validate(&directory.json(&draft.file_stem))?;
         let input = Input::from_fields(&draft.input, form, version)?;
@@ -105,10 +117,10 @@ pub(in crate::issues) fn export(
                 path.display()
             )
         } else {
-            "本次尚未保存权威 JSON；输入保留，可沿用此 note 重试".to_owned()
+            "本次尚未保存权威 JSON；输入保留".to_owned()
         };
         TaskError::Issue(format!(
-            "草稿导出失败，note {id}，目录 {}：{stage}；{error}",
+            "草稿导出失败，id {id}，目录 {}：{stage}；{error}",
             directory.path.display()
         ))
     })
@@ -133,7 +145,7 @@ pub(in crate::issues) fn reopen(
 
 pub(in crate::issues) fn index(root: &Path, form: &Form) -> Result<Indexed, TaskError> {
     let directory = Directory::open(root)?;
-    let entries = prepare(root, form, directory.scan()?, &mut None)?;
+    let entries = prepare(root, form, directory.scan()?)?;
     directory.preflight(&entries)?;
     directory.derive(&entries).map_err(|error| {
         TaskError::Issue(format!(
@@ -182,7 +194,7 @@ fn transition(
         )));
     }
     ensure_local_lifecycle_allowed(root, target.id)?;
-    let mut entries = prepare(root, form, directory.scan()?, &mut None)?;
+    let mut entries = prepare(root, form, directory.scan()?)?;
     directory.preflight(&entries)?;
     let Some(entry) = entries
         .iter_mut()
@@ -219,11 +231,11 @@ fn ensure_local_lifecycle_allowed(root: &Path, id: NoteId) -> Result<(), TaskErr
         return Ok(());
     };
     match record.state() {
-        State::Pending { .. } => Ok(()),
+        State::Pending => Ok(()),
         State::Publishing { .. } => Err(TaskError::Issue(
-            "该草稿对应的私有暂记处于 Publishing，请先完成远端核验或恢复，不在本地更改状态".into(),
+            "该草稿对应的发布事务处于 Publishing，请先完成远端核验或恢复，不在本地更改状态".into(),
         )),
-        State::Linked { issue, .. } => Err(TaskError::Issue(format!(
+        State::Linked { issue } => Err(TaskError::Issue(format!(
             "该事项已关联 GitHub #{} {}，远端状态由 GitHub 管理，不在本地更改状态",
             issue.number, issue.url
         ))),
@@ -234,22 +246,13 @@ fn prepare(
     root: &Path,
     form: &Form,
     drafts: Vec<Draft>,
-    head: &mut Option<Version>,
 ) -> Result<Vec<(Draft, Input, String)>, TaskError> {
     drafts
         .into_iter()
         .map(|draft| {
-            let version = if draft.version_mode == VersionMode::Head {
-                if head.is_none() {
-                    *head = Some(VersionMode::Head.resolve(root, draft.input.version_field())?);
-                }
-                head.clone()
-                    .ok_or_else(|| TaskError::Issue("缺少已解析的 HEAD".into()))?
-            } else {
-                draft
-                    .version_mode
-                    .resolve(root, draft.input.version_field())?
-            };
+            let version = draft
+                .version_mode
+                .resolve(root, draft.input.version_field())?;
             let input = Input::from_fields(&draft.input, form, &version).map_err(|error| {
                 TaskError::Issue(format!("草稿 {} 校验失败：{error}", draft.file_stem))
             })?;

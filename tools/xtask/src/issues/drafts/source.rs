@@ -5,7 +5,7 @@ use serde::Deserialize;
 use super::model::Draft;
 use crate::{
     error::TaskError,
-    issues::{identity::NoteId, input::Fields, version::VersionMode},
+    issues::{input::Fields, version::VersionMode},
 };
 
 pub(in crate::issues) enum Source {
@@ -68,17 +68,6 @@ impl Source {
             (Self::Managed(_), _) => {
                 Err(TaskError::Issue("--version-mode 与草稿元数据冲突".into()))
             }
-        }
-    }
-
-    pub(in crate::issues) fn note(
-        &self,
-        requested: Option<NoteId>,
-    ) -> Result<Option<NoteId>, TaskError> {
-        match self {
-            Self::Public(_) => Ok(requested),
-            Self::Managed(draft) if requested.is_none_or(|id| id == draft.id) => Ok(Some(draft.id)),
-            Self::Managed(_) => Err(TaskError::Issue("--note 与草稿 UUID 冲突".into())),
         }
     }
 }

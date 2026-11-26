@@ -51,7 +51,7 @@ pub(super) fn commit(root: &Path, provided: &str) -> Result<String, TaskError> {
     Ok(resolved)
 }
 
-fn is_full_commit_hash(value: &str) -> bool {
+pub(super) fn is_full_commit_hash(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 

@@ -4,9 +4,9 @@ use serde_json::json;
 
 use super::support::{Fixture, output_json, stderr, valid_input};
 
-// head 模式允许无关 dirty 与 detached HEAD，正文只带选定版本。
+// commit 模式允许无关 dirty 与 detached HEAD，导出时冻结当时提交，正文只带选定版本。
 #[test]
-fn git_snapshot_tracks_dirty_detached_and_current_head() {
+fn git_snapshot_tracks_dirty_detached_and_frozen_commit() {
     let fixture = Fixture::new("ok");
     let head = fixture.git(&["rev-parse", "HEAD"]);
     let title = fixture.git(&["show", "--no-patch", "--format=%s", &head]);
@@ -16,7 +16,7 @@ fn git_snapshot_tracks_dirty_detached_and_current_head() {
         "fixture-sensitive-file-content",
     )
     .unwrap();
-    let output = fixture.run_mode("create", "head", &[]);
+    let output = fixture.run_mode("create", "commit", &[]);
     assert!(output.status.success(), "{}", stderr(&output));
     let body = fs::read_to_string(fixture.tools.join("body")).unwrap();
     assert!(body.contains(&format!("### 相关版本\n\n> {title}（{head}）\n")));
@@ -38,7 +38,7 @@ fn invalid_git_or_repository_identity_stops_before_network() {
         "https://github.com/../repo",
     ] {
         fixture.git(&["remote", "set-url", "origin", remote]);
-        let output = fixture.run("create", &[]);
+        let output = fixture.run("prepare", &[]);
         assert!(!output.status.success(), "accepted {remote}");
     }
     fixture.git(&["remote", "remove", "origin"]);
@@ -209,23 +209,19 @@ fn uncertain_and_created_unverified_results_are_distinct() {
     }
 }
 
-// 创建在预览之后重新读取完整 HEAD，避免沿用预览版本。
+// 导出草稿时冻结当时 HEAD；后续继续产生新提交后发布仍精确指向冻结的发现提交。
 #[test]
-fn create_recollects_the_git_snapshot() {
+fn exported_commit_draft_stays_frozen_when_head_advances() {
     let fixture = Fixture::new("ok");
-    let old_head = fixture.git(&["rev-parse", "HEAD"]);
-    let prepare = fixture.run_mode("prepare", "head", &[]);
-    assert!(
-        output_json(&prepare)["body"]
-            .as_str()
-            .unwrap()
-            .contains(&old_head)
-    );
-    fixture.git(&["commit", "--allow-empty", "-m", "next version"]);
-    let new_head = fixture.git(&["rev-parse", "HEAD"]);
-    let output = fixture.run_mode("create", "head", &[]);
+    let discovered = fixture.git(&["rev-parse", "HEAD"]);
+    let draft = fixture.export_draft("commit", &[]);
+    assert_eq!(draft.draft_json()["input"]["version"], discovered);
+    fixture.git(&["commit", "--allow-empty", "-m", "later unrelated commit"]);
+    let newer = fixture.git(&["rev-parse", "HEAD"]);
+    assert_ne!(discovered, newer);
+    let output = fixture.create_command(&draft, &[]).output().unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
     let body = fs::read_to_string(fixture.tools.join("body")).unwrap();
-    assert!(body.contains(&new_head));
-    assert!(!body.contains(&old_head));
+    assert!(body.contains(&discovered));
+    assert!(!body.contains(&newer));
 }

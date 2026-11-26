@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
 use super::{
-    model::{Draft, DraftStatus},
+    model::{Draft, DraftStatus, UNKNOWN},
     time,
 };
 use crate::{
@@ -16,9 +16,10 @@ pub(super) fn marker(draft: &Draft) -> String {
 }
 
 pub(super) fn markdown(draft: &Draft, input: &Input, body: &str) -> String {
-    let header = match &draft.status {
+    let discoverer = inline_text(&draft.local.discoverer);
+    let mut header = match &draft.status {
         DraftStatus::Open => format!(
-            "状态：Open | 创建：{} | 更新：{}",
+            "状态：Open | 发现者：{discoverer} | 创建：{} | 更新：{}",
             time::display_second(&draft.created_at),
             time::display_second(&draft.updated_at),
         ),
@@ -26,12 +27,19 @@ pub(super) fn markdown(draft: &Draft, input: &Input, body: &str) -> String {
             closed_at,
             resolution,
         } => format!(
-            "状态：Closed | 创建：{} | 关闭：{}\n\n> 解决结论：{}",
+            "状态：Closed | 发现者：{discoverer} | 创建：{} | 关闭：{}\n\n> 解决结论：{}",
             time::display_second(&draft.created_at),
             time::display_second(closed_at),
             inline_text(resolution),
         ),
     };
+    if draft.local.recovery != UNKNOWN {
+        let _ = write!(
+            header,
+            "\n\n> 本地恢复线索：{}",
+            inline_text(&draft.local.recovery)
+        );
+    }
     format!(
         "{}# {}\n\nType：{}\n\n{header}\n\n{}",
         marker(draft),
@@ -79,14 +87,15 @@ pub(super) fn index(entries: &[(Draft, Input, String)]) -> Result<String, TaskEr
         output.push_str("_暂无_\n\n");
     } else {
         output.push_str(
-            "| ID | 创建时间 | 完整标题 | Type | JSON |\n| --- | --- | --- | --- | --- |\n",
+            "| ID | 创建时间 | 发现者 | 完整标题 | Type | JSON |\n| --- | --- | --- | --- | --- | --- |\n",
         );
         for (draft, input, _) in &open {
             let stem = &draft.file_stem;
             writeln!(
                 output,
-                "| `{stem}` | {} | [{}]({stem}.md) | {} | [JSON]({stem}.json) |",
+                "| `{stem}` | {} | {} | [{}]({stem}.md) | {} | [JSON]({stem}.json) |",
                 time::display_minute(&draft.created_at),
+                escape_label(&inline_text(&draft.local.discoverer)),
                 escape_label(&input.title),
                 escape_label(&input.issue_type),
             )
@@ -101,14 +110,15 @@ pub(super) fn index(entries: &[(Draft, Input, String)]) -> Result<String, TaskEr
         output.push_str("_暂无_\n");
     } else {
         output.push_str(
-            "| ID | 关闭时间 | 完整标题 | Type | 解决结论 | JSON |\n| --- | --- | --- | --- | --- | --- |\n",
+            "| ID | 关闭时间 | 发现者 | 完整标题 | Type | 解决结论 | JSON |\n| --- | --- | --- | --- | --- | --- | --- |\n",
         );
         for (draft, input, closed_at, resolution) in &closed {
             let stem = &draft.file_stem;
             writeln!(
                 output,
-                "| `{stem}` | {} | [{}]({stem}.md) | {} | {} | [JSON]({stem}.json) |",
+                "| `{stem}` | {} | {} | [{}]({stem}.md) | {} | {} | [JSON]({stem}.json) |",
                 time::display_minute(closed_at),
+                escape_label(&inline_text(&draft.local.discoverer)),
                 escape_label(&input.title),
                 escape_label(&input.issue_type),
                 escape_label(&inline_text(resolution)),

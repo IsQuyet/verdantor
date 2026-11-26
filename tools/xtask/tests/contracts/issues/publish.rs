@@ -4,34 +4,33 @@ use super::support::{Fixture, stderr};
 
 const URL: &str = "https://github.com/fixture-owner/fixture-repo/issues/17";
 
-// 成功发布只消费独立公开输入；Linked 保留私有恢复信息而移除公开内容镜像。
+// 成功发布只消费 draft.input；本地发现者、恢复线索与管理元数据绝不进入远端正文或调用参数。
 #[test]
-fn publication_never_derives_public_content_from_private_notes() {
+fn publication_ignores_local_discoverer_and_metadata() {
     let fixture = Fixture::new("ok");
-    let note = fixture.note();
-    let public_before = fs::read(&fixture.input).unwrap();
-    let output = fixture.create_command(&note, "none", &[]).output().unwrap();
+    let draft = fixture.export_draft("none", &[]);
+    let draft_before = fs::read(&draft.json).unwrap();
+    let output = fixture.create_command(&draft, &[]).output().unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
-    let record = note.record();
+    let record = draft.journal_record();
     assert_eq!(record["state"]["status"], "linked");
     assert_eq!(record["state"]["issue"]["url"], URL);
-    assert!(record["state"].get("note").is_none());
     assert!(record["state"].get("submission").is_none());
-    assert_eq!(record["state"]["private"]["discoverer"], "private-finder");
     let body = fs::read_to_string(fixture.tools.join("body")).unwrap();
     let calls = format!("{:?}", fixture.calls());
     for private in [
-        "private-title",
-        "private-observation",
         "private-finder",
         "private-session",
-        &note.id,
+        "discoverer",
+        "file_stem",
+        "format_version",
+        &draft.id,
     ] {
-        assert!(!body.contains(private));
-        assert!(!calls.contains(private));
+        assert!(!body.contains(private), "body leaked {private}");
+        assert!(!calls.contains(private), "calls leaked {private}");
     }
-    assert_eq!(fs::read(&fixture.input).unwrap(), public_before);
-    let retry = fixture.create_command(&note, "none", &[]).output().unwrap();
+    assert_eq!(fs::read(&draft.json).unwrap(), draft_before);
+    let retry = fixture.create_command(&draft, &[]).output().unwrap();
     assert!(!retry.status.success());
     assert_eq!(
         fixture
@@ -43,9 +42,9 @@ fn publication_never_derives_public_content_from_private_notes() {
     );
 }
 
-// create 强制关联既有 note，候选保留 Pending，可转为只读核验的 link。
+// create 要求使用受管理草稿，候选保留 Pending，可转为只读核验的 link。
 #[test]
-fn creation_requires_a_note_and_candidates_can_be_linked() {
+fn creation_requires_a_managed_draft_and_candidates_can_be_linked() {
     let fixture = Fixture::new("candidates");
     let missing = fixture
         .command()
@@ -55,16 +54,16 @@ fn creation_requires_a_note_and_candidates_can_be_linked() {
         .output()
         .unwrap();
     assert!(!missing.status.success());
-    let note = fixture.note();
-    let output = fixture.create_command(&note, "none", &[]).output().unwrap();
+    let draft = fixture.export_draft("none", &[]);
+    let output = fixture.create_command(&draft, &[]).output().unwrap();
     assert!(!output.status.success());
-    assert_eq!(note.record()["state"]["status"], "pending");
+    assert_eq!(draft.journal_record()["state"]["status"], "pending");
     let output = fixture.link(
-        &note,
+        &draft,
         "https://github.com/fixture-owner/fixture-repo/issues/9",
     );
     assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(note.record()["state"]["status"], "linked");
+    assert_eq!(draft.journal_record()["state"]["status"], "linked");
     assert!(!fixture.tools.join("created").exists());
 }
 
@@ -72,14 +71,14 @@ fn creation_requires_a_note_and_candidates_can_be_linked() {
 #[test]
 fn publishing_must_be_durable_before_send() {
     let fixture = Fixture::new("publishing-write-failed");
-    let note = fixture.note();
-    let before = fs::read(&note.path).unwrap();
+    let draft = fixture.export_draft("none", &[]);
+    let before = fs::read(&draft.journal).unwrap();
     fs::write(
         fixture.tools.join("record-target"),
-        note.path.to_str().unwrap(),
+        draft.journal.to_str().unwrap(),
     )
     .unwrap();
-    let output = fixture.create_command(&note, "none", &[]).output().unwrap();
+    let output = fixture.create_command(&draft, &[]).output().unwrap();
     assert!(!output.status.success());
     assert!(!fixture.tools.join("created").exists());
     assert!(
@@ -94,7 +93,7 @@ fn publishing_must_be_durable_before_send() {
         before
     );
     assert_eq!(
-        fs::read_dir(note.path.parent().unwrap())
+        fs::read_dir(draft.journal.parent().unwrap())
             .unwrap()
             .filter_map(Result::ok)
             .filter(|entry| entry
@@ -110,15 +109,15 @@ fn publishing_must_be_durable_before_send() {
 #[test]
 fn not_started_requests_restore_pending_without_message_inference() {
     let fixture = Fixture::new("spawn-failed");
-    let note = fixture.note();
-    let output = fixture.create_command(&note, "none", &[]).output().unwrap();
+    let draft = fixture.export_draft("none", &[]);
+    let output = fixture.create_command(&draft, &[]).output().unwrap();
     assert!(!output.status.success());
     assert!(
         stderr(&output).contains("尚未发送请求，已恢复 Pending"),
         "{}",
         stderr(&output)
     );
-    assert_eq!(note.record()["state"]["status"], "pending");
+    assert_eq!(draft.journal_record()["state"]["status"], "pending");
     assert!(!fixture.tools.join("created").exists());
     let gh = fixture
         .tools
@@ -126,23 +125,23 @@ fn not_started_requests_restore_pending_without_message_inference() {
     fs::remove_file(&gh).unwrap();
     fs::rename(fixture.tools.join("gh.disabled"), gh).unwrap();
     fs::write(fixture.tools.join("mode"), "ok").unwrap();
-    let output = fixture.create_command(&note, "none", &[]).output().unwrap();
+    let output = fixture.create_command(&draft, &[]).output().unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(note.record()["state"]["status"], "linked");
+    assert_eq!(draft.journal_record()["state"]["status"], "linked");
 }
 
-// 发送前 HEAD 检查失败且回退写入也失败时，明确区分未发送与持久恢复失败。
+// 发送前提交核验失败且回退写入也失败时，明确区分未发送与持久恢复失败。
 #[test]
 fn failed_pending_restore_reports_the_unsent_request_and_retained_state() {
     let fixture = Fixture::new("rollback-write-failed");
-    let note = fixture.note();
+    let draft = fixture.export_draft("commit", &[]);
     fs::write(
         fixture.tools.join("record-target"),
-        note.path.to_str().unwrap(),
+        draft.journal.to_str().unwrap(),
     )
     .unwrap();
     fixture.install_git_proxy();
-    let output = fixture.create_command(&note, "head", &[]).output().unwrap();
+    let output = fixture.create_command(&draft, &[]).output().unwrap();
     assert!(!output.status.success());
     assert!(
         stderr(&output).contains("尚未发送请求，恢复 Pending 写入失败"),
@@ -167,10 +166,10 @@ fn failed_pending_restore_reports_the_unsent_request_and_retained_state() {
 #[test]
 fn uncertain_publication_requires_an_explicit_confirmed_recovery() {
     let fixture = Fixture::new("uncertain");
-    let note = fixture.note();
-    let output = fixture.create_command(&note, "none", &[]).output().unwrap();
+    let draft = fixture.export_draft("none", &[]);
+    let output = fixture.create_command(&draft, &[]).output().unwrap();
     assert!(!output.status.success());
-    let state = note.record();
+    let state = draft.journal_record();
     assert_eq!(state["state"]["status"], "publishing");
     assert!(state["state"]["known"].is_null());
     assert!(
@@ -181,7 +180,7 @@ fn uncertain_publication_requires_an_explicit_confirmed_recovery() {
     );
     fs::write(fixture.tools.join("mode"), "ok").unwrap();
     assert!(fixture.run("search", &[]).status.success());
-    let blocked = fixture.create_command(&note, "none", &[]).output().unwrap();
+    let blocked = fixture.create_command(&draft, &[]).output().unwrap();
     assert!(!blocked.status.success());
     assert_eq!(
         fixture
@@ -194,11 +193,11 @@ fn uncertain_publication_requires_an_explicit_confirmed_recovery() {
     // 调用者查证确未创建后的显式恢复；夹具清除此远端对象模拟该确认前提。
     fs::remove_file(fixture.tools.join("created")).unwrap();
     let output = fixture
-        .create_command(&note, "none", &["--confirmed-not-created"])
+        .create_command(&draft, &["--confirmed-not-created"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(note.record()["state"]["status"], "linked");
+    assert_eq!(draft.journal_record()["state"]["status"], "linked");
     assert_eq!(
         fixture
             .calls()
@@ -213,15 +212,15 @@ fn uncertain_publication_requires_an_explicit_confirmed_recovery() {
 #[test]
 fn known_identity_survives_failed_readback_and_blocks_retry() {
     let fixture = Fixture::new("readback-failed");
-    let note = fixture.note();
-    let output = fixture.create_command(&note, "none", &[]).output().unwrap();
+    let draft = fixture.export_draft("none", &[]);
+    let output = fixture.create_command(&draft, &[]).output().unwrap();
     assert!(!output.status.success());
-    let record = note.record();
+    let record = draft.journal_record();
     assert_eq!(record["state"]["known"]["url"], URL);
     assert_eq!(record["state"]["known"]["number"], 17);
     assert!(
         !fixture
-            .create_command(&note, "none", &["--confirmed-not-created"])
+            .create_command(&draft, &["--confirmed-not-created"])
             .output()
             .unwrap()
             .status
@@ -230,16 +229,16 @@ fn known_identity_survives_failed_readback_and_blocks_retry() {
     assert!(
         !fixture
             .link(
-                &note,
+                &draft,
                 "https://github.com/fixture-owner/fixture-repo/issues/9"
             )
             .status
             .success()
     );
     fs::write(fixture.tools.join("mode"), "ok").unwrap();
-    let output = fixture.link(&note, URL);
+    let output = fixture.link(&draft, URL);
     assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(note.record()["state"]["status"], "linked");
+    assert_eq!(draft.journal_record()["state"]["status"], "linked");
     assert_eq!(
         fixture
             .calls()
@@ -254,13 +253,13 @@ fn known_identity_survives_failed_readback_and_blocks_retry() {
 #[test]
 fn remote_success_with_failed_local_link_is_recoverable() {
     let fixture = Fixture::new("link-write-failed");
-    let note = fixture.note();
+    let draft = fixture.export_draft("none", &[]);
     fs::write(
         fixture.tools.join("record-target"),
-        note.path.to_str().unwrap(),
+        draft.journal.to_str().unwrap(),
     )
     .unwrap();
-    let output = fixture.create_command(&note, "none", &[]).output().unwrap();
+    let output = fixture.create_command(&draft, &[]).output().unwrap();
     assert!(!output.status.success());
     assert!(
         stderr(&output).contains("远端成功、本地关联失败"),
@@ -268,22 +267,22 @@ fn remote_success_with_failed_local_link_is_recoverable() {
         stderr(&output)
     );
     assert!(stderr(&output).contains(URL));
-    fs::remove_dir(&note.path).unwrap();
-    fs::rename(fixture.tools.join("retained-record.json"), &note.path).unwrap();
-    assert_eq!(note.record()["state"]["status"], "publishing");
-    assert_eq!(note.record()["state"]["known"]["url"], URL);
+    fs::remove_dir(&draft.journal).unwrap();
+    fs::rename(fixture.tools.join("retained-record.json"), &draft.journal).unwrap();
+    assert_eq!(draft.journal_record()["state"]["status"], "publishing");
+    assert_eq!(draft.journal_record()["state"]["known"]["url"], URL);
     fs::write(fixture.tools.join("mode"), "ok").unwrap();
     assert!(
         !fixture
-            .create_command(&note, "none", &[])
+            .create_command(&draft, &[])
             .output()
             .unwrap()
             .status
             .success()
     );
-    let output = fixture.link(&note, URL);
+    let output = fixture.link(&draft, URL);
     assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(note.record()["state"]["status"], "linked");
+    assert_eq!(draft.journal_record()["state"]["status"], "linked");
     assert_eq!(
         fixture
             .calls()
@@ -298,29 +297,29 @@ fn remote_success_with_failed_local_link_is_recoverable() {
 #[test]
 fn known_identity_storage_failure_preserves_the_recovery_url() {
     let fixture = Fixture::new("known-write-failed");
-    let note = fixture.note();
+    let draft = fixture.export_draft("none", &[]);
     fs::write(
         fixture.tools.join("record-target"),
-        note.path.to_str().unwrap(),
+        draft.journal.to_str().unwrap(),
     )
     .unwrap();
-    let output = fixture.create_command(&note, "none", &[]).output().unwrap();
+    let output = fixture.create_command(&draft, &[]).output().unwrap();
     assert!(!output.status.success());
     assert!(stderr(&output).contains("已创建、回读待核验"));
     assert!(stderr(&output).contains(URL));
-    fs::remove_dir(&note.path).unwrap();
-    fs::rename(fixture.tools.join("retained-record.json"), &note.path).unwrap();
-    assert_eq!(note.record()["state"]["status"], "publishing");
+    fs::remove_dir(&draft.journal).unwrap();
+    fs::rename(fixture.tools.join("retained-record.json"), &draft.journal).unwrap();
+    assert_eq!(draft.journal_record()["state"]["status"], "publishing");
     fs::write(fixture.tools.join("mode"), "ok").unwrap();
     assert!(
         !fixture
-            .create_command(&note, "none", &[])
+            .create_command(&draft, &[])
             .output()
             .unwrap()
             .status
             .success()
     );
-    assert!(fixture.link(&note, URL).status.success());
+    assert!(fixture.link(&draft, URL).status.success());
     assert_eq!(
         fixture
             .calls()
@@ -331,20 +330,20 @@ fn known_identity_storage_failure_preserves_the_recovery_url() {
     );
 }
 
-// link 只读核验当前仓库的真正 Issue，其他仓库、错误回读与 PR 均保留原暂记。
+// link 只读核验当前仓库的真正 Issue，其他仓库、错误回读与 PR 均保留原事务状态。
 #[test]
 fn link_rejects_other_repositories_and_pull_requests() {
     for mode in ["ok", "wrong-repository", "link-pr"] {
         let fixture = Fixture::new(mode);
-        let note = fixture.note();
+        let draft = fixture.export_draft("none", &[]);
         let url = if mode == "ok" {
             "https://github.com/other-owner/other-repository/issues/17"
         } else {
             URL
         };
-        let output = fixture.link(&note, url);
+        let output = fixture.link(&draft, url);
         assert!(!output.status.success(), "{mode}");
-        assert_eq!(note.record()["state"]["status"], "pending");
+        assert_eq!(draft.journal_record()["state"]["status"], "pending");
         assert!(
             !fixture
                 .calls()
