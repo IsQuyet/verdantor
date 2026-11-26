@@ -141,18 +141,6 @@ impl AdmissionControl {
         self.shared.stop();
     }
 
-    /// 接纳入口是否已停止（含正常关闭或会话身份耗尽）。
-    #[must_use]
-    pub fn stopped(&self) -> bool {
-        self.shared.stopped()
-    }
-
-    /// 接纳入口是否因会话身份序列耗尽而关闭。
-    #[must_use]
-    pub fn identity_exhausted(&self) -> bool {
-        self.shared.identity_exhausted()
-    }
-
     /// 绑定工作线程句柄，接纳新连接或停止时用于及时唤醒。
     pub fn bind_thread(&self, thread: Thread) {
         self.shared.bind_thread(thread);
