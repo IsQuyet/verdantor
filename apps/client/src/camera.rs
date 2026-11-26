@@ -44,6 +44,7 @@ pub(crate) fn reset_for_new_world(world: &mut World) {
 fn setup(mut commands: Commands<'_, '_>) {
     commands.spawn((
         FlyCamera,
+        devtools::PrimaryGameCamera,
         Camera3d::default(),
         Tonemapping::AcesFitted,
         initial_pose(),

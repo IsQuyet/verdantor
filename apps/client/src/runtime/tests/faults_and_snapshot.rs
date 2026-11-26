@@ -166,7 +166,7 @@ fn flow_snapshot_preserves_full_session_and_projection_identities_in_json() {
 // 尚未投影时保留缺失身份，失败或退出阶段按真实终态呈现。
 #[test]
 fn flow_snapshot_distinguishes_absent_projection_and_terminal_states() {
-    use crate::developer_tools::RecoveryStage;
+    use devtools::RecoveryStage;
 
     let (session, mut runtime, _server) = demand_state(128);
     let initial = runtime.flow_snapshot(&session, None).unwrap();

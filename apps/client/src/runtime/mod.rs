@@ -11,4 +11,6 @@ mod tests;
 
 pub(crate) use pipeline::SceneAssetResources;
 pub(crate) use schedule::install;
-pub(crate) use state::{ClientRuntime, ClientWork, GROUP, ShutdownReport};
+#[cfg(test)]
+pub(crate) use state::GROUP;
+pub(crate) use state::{ClientRuntime, ClientWork, ShutdownReport};

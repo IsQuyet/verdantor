@@ -60,9 +60,8 @@ fn describe() -> Contract {
         },
         identity_interval_ms: IDENTITY_INTERVAL_MS,
         cpu_scenario_test: CPU_SCENARIO,
-        gpu_scenario_test: cfg!(all(feature = "profiling", feature = "telemetry")).then_some(
-            "developer_tools::render_timing::tests::offscreen::offscreen_tracy_and_source_frames",
-        ),
+        gpu_scenario_test: cfg!(all(feature = "profiling", feature = "telemetry"))
+            .then_some("tests::profiling::gpu::offscreen_tracy_and_source_frames"),
         gpu_timeline_alignment: "Bevy RenderQueue uses approximate CPU/GPU frame alignment; source-frame identity is provided by the telemetry report",
     }
 }

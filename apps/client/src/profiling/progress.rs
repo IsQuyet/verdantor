@@ -1,11 +1,12 @@
 use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
+use devtools::DiagnosticsSet;
 use render::NaturalScene;
 use replica::ClientSession;
 use tracing_tracy::client::{Client, PlotName, plot_name};
 
-use crate::{developer_tools::DiagnosticsSet, runtime::ClientRuntime};
+use crate::runtime::ClientRuntime;
 
 use super::contract::TARGET;
 

@@ -8,6 +8,7 @@ use bevy::{
     prelude::*,
     window::{ClosingWindow, PrimaryWindow, WindowCloseRequested, close_when_requested},
 };
+use devtools::ProjectGameInput;
 use render::{
     NaturalDisplay, NaturalScene, NaturalView, SceneLimits, SceneRetirement, ShadingMode,
     TerrainResources,
@@ -16,7 +17,7 @@ use replica::ClientSession;
 
 use crate::{
     config::{Options, SCENE_ASSET_BYTES},
-    input::{GameInputPolicy, ProjectGameInput},
+    input::GameInputPolicy,
     limits::{RESTART_LOAD_TIMEOUT, SCENE_RETIREMENT_BUDGET},
     runtime::{ClientRuntime, SceneAssetResources},
     startup::ConnectedClient,

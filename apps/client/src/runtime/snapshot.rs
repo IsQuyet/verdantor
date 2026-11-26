@@ -1,21 +1,45 @@
-use render::NaturalScene;
-use replica::{ClientSession, ConnectionStatus};
+use devtools::{CpuFrame, FlowSnapshot, FrameStamp, RecoveryStage, TelemetrySource};
+use render::{NaturalDisplay, NaturalScene};
+use replica::{ClientSession, ConnectionStatus, GroupId};
 use space::ChunkKey;
 
 use crate::{diagnostics::RunDiagnostics, recovery::ConnectionLifecycle};
 
 use super::state::{ClientRuntime, GROUP};
 
+impl TelemetrySource for ClientRuntime {
+    fn cpu_frame(&self, stamp: FrameStamp) -> Option<CpuFrame> {
+        self.diagnostics()
+            .map(|diagnostics| diagnostics.cpu_frame(stamp))
+    }
+
+    fn flow_snapshot(
+        &self,
+        session: &ClientSession,
+        scene: Option<&NaturalScene>,
+    ) -> Option<FlowSnapshot> {
+        ClientRuntime::flow_snapshot(self, session, scene)
+    }
+
+    fn display(&self) -> Option<&NaturalDisplay> {
+        ClientRuntime::display(self)
+    }
+
+    fn replica_group(&self) -> GroupId {
+        GROUP
+    }
+}
+
 impl ClientRuntime {
     pub(crate) fn flow_snapshot(
         &self,
         session: &ClientSession,
         scene: Option<&NaturalScene>,
-    ) -> Option<crate::developer_tools::FlowSnapshot> {
+    ) -> Option<FlowSnapshot> {
         let stats = self.display.as_ref()?.stats();
         let replica = session.replica(GROUP);
         let scene = scene.map(NaturalScene::stats);
-        Some(crate::developer_tools::FlowSnapshot {
+        Some(FlowSnapshot {
             current_session: session.id().uuid().to_string(),
             recovery_stage: self.recovery_stage(session.status()),
             applied_projection_session: self
@@ -49,12 +73,7 @@ impl ClientRuntime {
         })
     }
 
-    pub(super) fn recovery_stage(
-        &self,
-        status: ConnectionStatus,
-    ) -> crate::developer_tools::RecoveryStage {
-        use crate::developer_tools::RecoveryStage;
-
+    pub(super) fn recovery_stage(&self, status: ConnectionStatus) -> RecoveryStage {
         if self.fault.is_some() {
             return RecoveryStage::Ended;
         }

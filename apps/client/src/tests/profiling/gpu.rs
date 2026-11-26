@@ -1,0 +1,343 @@
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
+
+use bevy::{
+    app::PluginsState,
+    asset::{Assets, Handle},
+    camera::RenderTarget,
+    core_pipeline::tonemapping::{DebandDither, Tonemapping},
+    image::Image,
+    prelude::*,
+    render::{
+        RenderApp, RenderPlugin,
+        diagnostic::RenderDiagnosticsPlugin,
+        pipelined_rendering::{PipelinedRenderingPlugin, RenderExtractApp},
+        render_resource::{TextureFormat, WgpuFeatures},
+        renderer::{RenderAdapterInfo, RenderDevice, RenderQueue},
+        view::screenshot::{Screenshot, ScreenshotCaptured},
+    },
+    window::ExitCondition,
+    winit::WinitPlugin,
+};
+use devtools::{
+    CpuFrame, CpuMetric, DiagnosticsSet, FlowSnapshot, FrameStamp, PrimaryGameCamera, Telemetry,
+    TelemetrySource, install_core, install_graphics,
+};
+use render::{NaturalDisplay, NaturalScene};
+use replica::{ClientSession, GroupId};
+
+const DEVICE_TIMEOUT: Duration = Duration::from_secs(45);
+const FRAME_PAUSE: Duration = Duration::from_millis(1);
+const REQUIRED_SAMPLES: usize = 16;
+const TARGET_EDGE: u32 = 64;
+
+#[derive(Default, Resource)]
+struct OffscreenSource {
+    started: Option<Instant>,
+    previous_at: Option<Duration>,
+    last_main: Option<Duration>,
+}
+
+impl TelemetrySource for OffscreenSource {
+    fn cpu_frame(&self, stamp: FrameStamp) -> Option<CpuFrame> {
+        let mut frame = CpuFrame::empty(stamp.id, stamp.at);
+        frame.interval = self
+            .previous_at
+            .map(|previous| stamp.at.saturating_sub(previous));
+        frame.spans[CpuMetric::MainSchedule.index()] = self.last_main;
+        Some(frame)
+    }
+
+    fn flow_snapshot(
+        &self,
+        _session: &ClientSession,
+        _scene: Option<&NaturalScene>,
+    ) -> Option<FlowSnapshot> {
+        None
+    }
+
+    fn display(&self) -> Option<&NaturalDisplay> {
+        None
+    }
+
+    fn replica_group(&self) -> GroupId {
+        GroupId(0)
+    }
+}
+
+#[derive(Default, Resource)]
+struct CapturedImage {
+    colored_pixels: Option<Result<usize, String>>,
+}
+
+struct OffscreenGpuFixture {
+    app: App,
+    target: Handle<Image>,
+}
+
+impl OffscreenGpuFixture {
+    fn from_app(mut app: App) -> Self {
+        let logging_installed = app.is_plugin_added::<bevy::log::LogPlugin>();
+        app.init_resource::<OffscreenSource>()
+            .init_resource::<CapturedImage>()
+            .add_plugins({
+                let mut plugins = DefaultPlugins
+                    .set(bevy::app::TaskPoolPlugin {
+                        task_pool_options: bevy::app::TaskPoolOptions::with_num_threads(
+                            crate::config::ThreadBudget::from_parallelism(
+                                thread::available_parallelism().unwrap(),
+                            )
+                            .bevy,
+                        ),
+                    })
+                    .set(WindowPlugin {
+                        primary_window: None,
+                        exit_condition: ExitCondition::DontExit,
+                        ..default()
+                    })
+                    .set(RenderPlugin {
+                        synchronous_pipeline_compilation: true,
+                        ..default()
+                    })
+                    .disable::<WinitPlugin>()
+                    .disable::<PipelinedRenderingPlugin>();
+                if logging_installed {
+                    plugins = plugins.disable::<bevy::log::LogPlugin>();
+                }
+                plugins
+            })
+            .insert_resource(ClearColor(Color::BLACK))
+            .add_plugins(RenderDiagnosticsPlugin);
+        install_core::<OffscreenSource>(&mut app, true);
+        install_graphics(&mut app, false, false);
+        app.add_systems(First, begin_main_frame.after(DiagnosticsSet::BeginFrame))
+            .add_systems(Last, end_main_frame.in_set(DiagnosticsSet::EndFrame));
+
+        let target =
+            app.world_mut()
+                .resource_mut::<Assets<Image>>()
+                .add(Image::new_target_texture(
+                    TARGET_EDGE,
+                    TARGET_EDGE,
+                    TextureFormat::Rgba8UnormSrgb,
+                    None,
+                ));
+        app.world_mut().spawn((
+            PrimaryGameCamera,
+            Camera3d::default(),
+            RenderTarget::Image(target.clone().into()),
+            Tonemapping::None,
+            DebandDither::Disabled,
+            Msaa::Off,
+            Transform::from_xyz(3.0, 2.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y),
+        ));
+        let mesh = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Cuboid::new(1.5, 1.5, 1.5));
+        let material = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial {
+                base_color: Color::srgb(0.8, 0.2, 0.1),
+                unlit: true,
+                ..default()
+            });
+        app.world_mut()
+            .spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::default()));
+
+        let deadline = Instant::now() + DEVICE_TIMEOUT;
+        while app.plugins_state() == PluginsState::Adding {
+            bevy::tasks::tick_global_task_pools_on_main_thread();
+            assert!(Instant::now() < deadline, "真实离屏设备初始化超时");
+            thread::sleep(FRAME_PAUSE);
+        }
+        assert_eq!(app.plugins_state(), PluginsState::Ready);
+        app.finish();
+        app.cleanup();
+        assert!(!app.is_plugin_added::<PipelinedRenderingPlugin>());
+        assert!(app.get_sub_app(RenderApp).is_some());
+        assert!(app.get_sub_app(RenderExtractApp).is_none());
+        assert_hardware_capabilities(&app);
+        Self { app, target }
+    }
+
+    fn until(&mut self, label: &str, mut completed: impl FnMut(&App) -> bool) {
+        let deadline = Instant::now() + DEVICE_TIMEOUT;
+        loop {
+            self.app.update();
+            bevy::tasks::tick_global_task_pools_on_main_thread();
+            thread::sleep(FRAME_PAUSE);
+            if completed(&self.app) {
+                return;
+            }
+            let telemetry = self.app.world().resource::<Telemetry>();
+            assert!(
+                Instant::now() < deadline,
+                "{label}超时，status={:?} sampling={:?}",
+                telemetry.gpu_status,
+                telemetry.gpu_sampling,
+            );
+        }
+    }
+
+    fn capture_image(&mut self, target: Handle<Image>) {
+        self.app
+            .world_mut()
+            .resource_mut::<CapturedImage>()
+            .colored_pixels = None;
+        self.app
+            .world_mut()
+            .spawn(Screenshot::image(target))
+            .observe(
+                |event: On<ScreenshotCaptured>, mut captured: ResMut<CapturedImage>| {
+                    let image = &event.image;
+                    captured.colored_pixels = Some(
+                        if image.texture_descriptor.format == TextureFormat::Rgba8UnormSrgb {
+                            image
+                                .data
+                                .as_ref()
+                                .ok_or_else(|| "截图未提供 CPU 像素".to_owned())
+                                .map(|pixels| {
+                                    pixels
+                                        .chunks_exact(4)
+                                        .filter(|pixel| {
+                                            pixel[0] > 16 || pixel[1] > 16 || pixel[2] > 16
+                                        })
+                                        .count()
+                                })
+                        } else {
+                            Err(format!(
+                                "截图格式不是 RGBA8 sRGB：{:?}",
+                                image.texture_descriptor.format
+                            ))
+                        },
+                    );
+                },
+            );
+        self.until("真实离屏像素回读", |app| {
+            app.world()
+                .resource::<CapturedImage>()
+                .colored_pixels
+                .is_some()
+        });
+        let captured = self.app.world().resource::<CapturedImage>();
+        let colored = captured
+            .colored_pixels
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap_or_else(|error| panic!("真实截图回读失败：{error}"));
+        assert!(*colored > 0, "只有黑色清屏，没有观察到实际 Mesh 绘制像素");
+    }
+}
+
+fn begin_main_frame(mut source: ResMut<'_, OffscreenSource>) {
+    source.started = Some(Instant::now());
+}
+
+fn end_main_frame(telemetry: Res<'_, Telemetry>, mut source: ResMut<'_, OffscreenSource>) {
+    source.last_main = source.started.take().map(|started| started.elapsed());
+    source.previous_at = Some(telemetry.into_inner().at);
+}
+
+fn assert_hardware_capabilities(app: &App) {
+    let adapter = app.world().resource::<RenderAdapterInfo>();
+    let device = app.world().resource::<RenderDevice>();
+    let queue = app.world().resource::<RenderQueue>();
+    assert!(
+        matches!(
+            format!("{:?}", adapter.device_type).as_str(),
+            "DiscreteGpu" | "IntegratedGpu"
+        ),
+        "该验收要求物理 GPU，实际适配器为 {:?}",
+        adapter.device_type
+    );
+    assert_ne!(format!("{:?}", adapter.backend), "Noop");
+    let required = WgpuFeatures::TIMESTAMP_QUERY | WgpuFeatures::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+    assert!(
+        device.features().contains(required),
+        "实际 device 未启用验收所需 timestamp features"
+    );
+    let period = queue.get_timestamp_period();
+    assert!(period.is_finite() && period > 0.0);
+}
+
+fn measured_samples(app: &App) -> usize {
+    app.world()
+        .resource::<Telemetry>()
+        .gpu
+        .iter()
+        .filter(|frame| {
+            frame.draw_commands.value().is_some() && frame.render_graph.value().is_some()
+        })
+        .count()
+}
+
+fn assert_measured_sources(app: &App) {
+    let telemetry = app.world().resource::<Telemetry>();
+    for gpu in &telemetry.gpu {
+        let (Some(draw), Some(graph)) = (gpu.draw_commands.value(), gpu.render_graph.value())
+        else {
+            continue;
+        };
+        assert!(draw <= graph, "draw 区间不能超过包含它的根图区间");
+        let cpu = telemetry
+            .cpu
+            .iter()
+            .find(|cpu| cpu.id == gpu.id)
+            .unwrap_or_else(|| panic!("GPU 源帧 {:?} 未找到同身份 CPU 行", gpu.id));
+        assert_eq!(cpu.at, gpu.at);
+        assert_eq!(cpu.context, gpu.context);
+        for metric in [
+            CpuMetric::MainSchedule,
+            CpuMetric::RenderExtract,
+            CpuMetric::RenderSchedule,
+            CpuMetric::WindowPreparation,
+            CpuMetric::SubmitPhase,
+        ] {
+            assert!(
+                cpu.spans[metric.index()].is_some(),
+                "源帧 {:?} 缺少 {metric:?}",
+                gpu.id
+            );
+        }
+        assert!(cpu.spans[CpuMetric::Present.index()].is_none());
+        assert!(cpu.spans[CpuMetric::RenderSyncDispatch.index()].is_none());
+    }
+}
+
+// 真实离屏绘制、具名原生 GPU 区间和精确源帧样本来自同一次独立进程运行。
+#[test]
+#[ignore = "由 xtask profile 独立进程采集真实离屏GPU，不创建窗口"]
+fn offscreen_tracy_and_source_frames() {
+    let options = crate::config::Options::parse([]).unwrap().unwrap();
+    let (app, capture) = crate::profiling::initialize(&options).unwrap();
+    let mut fixture = OffscreenGpuFixture::from_app(app);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.until("完整源帧GPU样本", |app| {
+            measured_samples(app) >= REQUIRED_SAMPLES
+        });
+        assert_measured_sources(&fixture.app);
+        fixture.capture_image(fixture.target.clone());
+        let samples = measured_samples(&fixture.app);
+        let adapter = fixture.app.world().resource::<RenderAdapterInfo>();
+        tracing::info!(
+            target: "verdantor::profiling",
+            message = "profiling.gpu.complete",
+            typed_gpu_samples = samples,
+            adapter = %adapter.name,
+            backend = ?adapter.backend,
+            render_device = true,
+            source_frame_verified = true,
+            pixels_verified = true,
+        );
+    }));
+    drop(fixture);
+    capture.finish(outcome.is_ok());
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
+}

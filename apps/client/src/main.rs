@@ -4,7 +4,6 @@ mod application;
 mod camera;
 mod capture;
 mod config;
-mod developer_tools;
 mod diagnostics;
 mod error;
 mod gpu_diagnostics;
@@ -67,7 +66,7 @@ fn launch() -> Result<(), Box<dyn Error>> {
             config::mesher_keys(),
             config::MAX_VIEW_METERS,
             config::ViewDistance::default().meters(),
-            developer_tools::FRAME_HISTORY,
+            devtools::FRAME_HISTORY,
             world_switch::RESTART_KEY,
         );
         return Ok(());

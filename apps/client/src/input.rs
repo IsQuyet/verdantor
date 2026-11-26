@@ -1,4 +1,5 @@
 use bevy::{input::InputSystems, prelude::*, window::PrimaryWindow};
+use devtools::{ProjectGameInput, UiInputCapture, UiInputRouting};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum PrimaryInputFocus {
@@ -23,21 +24,6 @@ impl GameInputPolicy {
         self.focus == PrimaryInputFocus::Focused
     }
 }
-
-/// UI 只声明当前捕获情况，不拥有窗口焦点规则或游戏输入的最终结果。
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct UiInputCapture {
-    pub game_view_visible: bool,
-    pub keyboard_captured: bool,
-    pub look_allowed: bool,
-}
-
-/// 没有 UI 或工作区关闭时为 None，所有构建仍经过同一套焦点检查。
-#[derive(Debug, Clone, Copy, Default, Resource)]
-pub(crate) struct UiInputRouting(pub Option<UiInputCapture>);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
-pub(crate) struct ProjectGameInput;
 
 pub(crate) fn install(app: &mut App) {
     app.init_resource::<GameInputPolicy>()

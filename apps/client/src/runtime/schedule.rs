@@ -22,17 +22,14 @@ pub(crate) fn install(app: &mut App) {
         .world()
         .resource::<ClientRuntime>()
         .console_diagnostics();
-    crate::developer_tools::install_core(app, console);
+    devtools::install_core::<ClientRuntime>(app, console);
     #[cfg(feature = "profiling")]
     crate::profiling::install_progress(app);
     app.add_systems(
         First,
-        begin_frame.after(crate::developer_tools::DiagnosticsSet::BeginFrame),
+        begin_frame.after(devtools::DiagnosticsSet::BeginFrame),
     );
-    app.add_systems(
-        Last,
-        end_frame.in_set(crate::developer_tools::DiagnosticsSet::EndFrame),
-    );
+    app.add_systems(Last, end_frame.in_set(devtools::DiagnosticsSet::EndFrame));
     app.add_systems(Update, scripted_navigation.in_set(ClientWork::Navigate));
     app.add_systems(
         Update,

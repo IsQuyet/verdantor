@@ -98,7 +98,7 @@ fn sampled_nanoseconds(values: &[u64]) -> serde_json::Value {
     reason = "同一应用的四段时隙采样与池外关闭保留在一个测试作用域，避免失败清理顺序分散"
 )]
 fn headless_128m_mc_paced_flow() {
-    use crate::developer_tools::{CpuMetric, Telemetry, WorkTotals, WorkWindow};
+    use devtools::{CpuMetric, Telemetry, WorkTotals, WorkWindow};
 
     let parameter = |name: &str, default: u64| -> u64 {
         match std::env::var(name) {

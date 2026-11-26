@@ -225,7 +225,7 @@ fn a_host_batch_timeout_reconnects_the_formal_client_without_restarting_the_worl
                     .flow_snapshot(session, world.get_resource::<NaturalScene>())
                     .is_some_and(|flow| {
                         flow.applied_projection_session.as_ref() == Some(&flow.current_session)
-                            && flow.recovery_stage == crate::developer_tools::RecoveryStage::Online
+                            && flow.recovery_stage == devtools::RecoveryStage::Online
                             && flow.scene_nonempty_groups != 0
                     })
         },
@@ -272,7 +272,7 @@ fn a_stopped_host_ends_the_client_with_an_explicit_fault() {
 // 诊断跟随真实恢复阶段，当前新会话与等待交接的旧投影在同一快照中清晰区分。
 #[test]
 fn reconnection_flow_reports_current_and_projected_sessions_through_the_handoff() {
-    use crate::developer_tools::RecoveryStage;
+    use devtools::RecoveryStage;
 
     let _application = APPLICATION_RUN
         .lock()

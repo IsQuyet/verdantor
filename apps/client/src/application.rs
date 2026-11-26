@@ -132,10 +132,10 @@ fn build_and_run(
     crate::runtime::install(&mut app);
     world_switch::install(&mut app, owner, settings);
     let report_receipt = diagnostics_report
-        .map(|path| crate::developer_tools::install_exit_report(&mut app, path))
+        .map(|path| devtools::install_exit_report(&mut app, path))
         .transpose()?;
     let interactive = !app.world().resource::<ClientRuntime>().smoke_active();
-    crate::developer_tools::install_graphics(&mut app, debug_ui, interactive);
+    devtools::install_graphics(&mut app, debug_ui, interactive);
     app.add_plugins(TerrainPlugin);
     let scene = app
         .world()
@@ -170,19 +170,18 @@ fn build_and_run(
 
 fn run_app(
     mut app: App,
-    report_receipt: Option<crate::developer_tools::ExitReportReceipt>,
+    report_receipt: Option<devtools::ExitReportReceipt>,
 ) -> Result<AppExit, Box<dyn Error>> {
     #[cfg(feature = "telemetry")]
-    let mut system_sampler: Option<crate::developer_tools::ShutdownHandle> =
-        crate::developer_tools::install_system(&mut app);
+    let mut system_sampler: Option<devtools::ShutdownHandle> = devtools::install_system(&mut app);
     // App::run 把原 App 移入 runner，返回后的空 App 不再持有其资源。
     // 关闭凭证必须在运行前取出，且在捕获展开后仍在 ECS 之外有界等待。
     let outcome = catch_unwind(AssertUnwindSafe(|| app.run()));
     #[cfg(feature = "telemetry")]
     if let Some(status) = system_sampler
         .as_mut()
-        .map(crate::developer_tools::ShutdownHandle::shutdown)
-        && status != crate::developer_tools::ShutdownStatus::Stopped
+        .map(devtools::ShutdownHandle::shutdown)
+        && status != devtools::ShutdownStatus::Stopped
     {
         // 辅助查询不能取消 WMI。仍明确报告实际关闭状态，但不改写游戏或报告的结果。
         warn!("操作系统辅助诊断关闭结果：{status:?}，游戏与输出结果独立判定");
@@ -190,7 +189,7 @@ fn run_app(
     match outcome {
         Ok(exit) => {
             let report_result = report_receipt
-                .map(crate::developer_tools::ExitReportReceipt::finish)
+                .map(devtools::ExitReportReceipt::finish)
                 .transpose()
                 .map_err(|error| format!("退出诊断报告失败：{error}"))?;
             if let Some(path) = report_result {

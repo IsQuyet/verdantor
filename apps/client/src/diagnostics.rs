@@ -192,11 +192,8 @@ impl RunDiagnostics {
         self.console
     }
 
-    pub(crate) fn cpu_frame(
-        &self,
-        stamp: crate::developer_tools::FrameStamp,
-    ) -> crate::developer_tools::CpuFrame {
-        use crate::developer_tools::{CpuFrame, CpuMetric};
+    pub(crate) fn cpu_frame(&self, stamp: devtools::FrameStamp) -> devtools::CpuFrame {
+        use devtools::{CpuFrame, CpuMetric};
         let mut frame = CpuFrame::empty(stamp.id, stamp.at);
         frame.interval = self.current_spans[CpuStage::FrameInterval as usize];
         for (stage, metric) in [
@@ -211,8 +208,8 @@ impl RunDiagnostics {
         frame
     }
 
-    pub(crate) fn work_totals(&self) -> crate::developer_tools::WorkTotals {
-        crate::developer_tools::WorkTotals {
+    pub(crate) fn work_totals(&self) -> devtools::WorkTotals {
+        devtools::WorkTotals {
             adopted: self.work.adopted_batches as u64,
             mesh_submitted: self.work.mesh_submitted as u64,
             mesh_installed: self.work.mesh_installed as u64,
@@ -356,13 +353,13 @@ mod tests {
     // 静默采集发布当前帧耗时，新帧清除旧区间且保留帧间隔测量。
     #[test]
     fn silent_collection_publishes_current_frame_without_stale_spans_or_logs() {
-        use crate::developer_tools::{CpuMetric, FrameStamp};
+        use devtools::{CpuMetric, FrameStamp};
         let mut diagnostics = RunDiagnostics::with_console(false);
         diagnostics.begin_frame();
         diagnostics.record(CpuStage::SceneAdvance, Duration::from_millis(7));
         diagnostics.end_frame(true).unwrap();
         let stamp = FrameStamp {
-            id: crate::developer_tools::FrameId(17),
+            id: devtools::FrameId(17),
             at: Duration::from_secs(1),
         };
         let frame = diagnostics.cpu_frame(stamp);
