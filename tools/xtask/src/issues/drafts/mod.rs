@@ -4,7 +4,8 @@ mod model;
 mod render;
 mod source;
 mod store;
+mod time;
 mod workflow;
 
 pub(super) use source::Source;
-pub(super) use workflow::{export, index};
+pub(super) use workflow::{close, export, index, reopen};

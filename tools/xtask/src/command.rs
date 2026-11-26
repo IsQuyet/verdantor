@@ -6,7 +6,7 @@ use std::{
 
 use crate::error::TaskError;
 
-const USAGE: &str = "cargo xtask verify-package -p <package> --path <workspace-relative-path>...\ncargo xtask static-check [-p|--package <package>]\ncargo xtask ast-grep [-p|--package <package>]\ncargo xtask source-loc [-p|--package <package>]\ncargo xtask profile doctor|run|capture --help\ncargo xtask issue note|prepare|export|index|search|create|link --help";
+const USAGE: &str = "cargo xtask verify-package -p <package> --path <workspace-relative-path>...\ncargo xtask static-check [-p|--package <package>]\ncargo xtask ast-grep [-p|--package <package>]\ncargo xtask source-loc [-p|--package <package>]\ncargo xtask profile doctor|run|capture --help\ncargo xtask issue note|prepare|export|close|reopen|index|search|create|link --help";
 
 #[derive(Debug, Eq, PartialEq)]
 struct CommandSpec {

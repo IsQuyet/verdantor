@@ -65,6 +65,12 @@ fn managed_metadata_and_nested_fields_remain_strict() {
         ("id", json!("00000000-0000-0000-0000-000000000000")),
         ("file_stem", json!("../escape")),
         ("version_mode", json!("unknown")),
+        ("created_at", json!("not-a-timestamp")),
+        ("updated_at", json!("1970-01-01T00:00:00Z")),
+        (
+            "status",
+            json!({"state": "closed", "closed_at": "2026-11-26T14:40:00Z", "resolution": "   "}),
+        ),
     ] {
         let mut draft = original_draft.clone();
         draft[field] = value;
@@ -82,8 +88,8 @@ fn managed_metadata_and_nested_fields_remain_strict() {
     let text = String::from_utf8(original.clone()).unwrap();
     cases.push(
         text.replacen(
-            "\"format_version\": 1",
-            "\"format_version\": 1, \"format_version\": 1",
+            "\"format_version\": 2",
+            "\"format_version\": 2, \"format_version\": 2",
             1,
         )
         .into_bytes(),

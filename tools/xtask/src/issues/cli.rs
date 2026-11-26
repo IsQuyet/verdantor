@@ -11,13 +11,16 @@ pub(super) const USAGE: &str = concat!(
     "cargo xtask issue prepare|search --input <json> [--version-mode head|actual|none]\n",
     "cargo xtask issue export --input <json> [--version-mode head|actual|none] [--note <uuid>]\n",
     "cargo xtask issue export --input <json> [--version-mode head|actual|none] --output <body.md>\n",
+    "cargo xtask issue close --input <draft.json> --resolution <text>\n",
+    "cargo xtask issue reopen --input <draft.json>\n",
     "cargo xtask issue index\n",
     "cargo xtask issue create --input <json> [--note <uuid>] [--version-mode head|actual|none] [--new] [--confirmed-not-created]\n",
     "cargo xtask issue link --note <uuid> --url <issue-url>\n",
     "公开输入：title、type 与 record.yml 字段 ID，均为字符串，须显式 --version-mode；create 须指定既有 --note。\n",
-    "受管理 JSON：格式版本、完整 UUID、file_stem、version_mode、input；模式和 note 自动读取，显式参数须一致。\n",
+    "受管理 JSON：格式版本、完整 UUID、file_stem、version_mode、created_at、updated_at、status、input；模式和 note 自动读取，显式参数须一致。\n",
     "head: version 留空，展示提交标题（完整 HEAD 哈希）；actual: version 必填实际版本；none: version 留空，不读 HEAD。\n",
-    "prepare 离线校验并返回 JSON；默认 export 保存 issues/<短ID>.json 和可读 MD，自动刷新索引。\n",
+    "prepare 离线校验并返回 JSON；默认 export 保存 issues/<短ID>.json 和可读 MD，自动按时间刷新分表索引。\n",
+    "close/reopen 仅管理尚未发布到 GitHub 的本地草稿留档状态；已关联远端 Issue 的状态由 GitHub 管理，已关闭本地草稿不可直接 create。\n",
     "默认导出可复用 --note，缺省则创建新本地身份；已有事项使用其受管理 JSON 或 --note 继续导出。\n",
     "--output 仅导出最终正文，已有文件保留，父目录须存在，相对路径按调用目录解析。\n",
     "index 从权威 JSON 重建阅读稿和索引；请编辑 JSON。Type、权限、仓库状态及 head 可取得性在发布时核验。\n",
@@ -34,6 +37,13 @@ pub(super) enum Command {
         action: Action,
         input: PathBuf,
         version_mode: Option<VersionMode>,
+    },
+    Close {
+        input: PathBuf,
+        resolution: String,
+    },
+    Reopen {
+        input: PathBuf,
     },
     Index,
     Link {
@@ -63,6 +73,7 @@ struct Arguments {
     version_mode: Option<VersionMode>,
     note: Option<NoteId>,
     url: Option<String>,
+    resolution: Option<String>,
     choose_new: bool,
     confirmed_not_created: bool,
 }
@@ -77,7 +88,15 @@ pub(super) fn parse(args: &[OsString]) -> Result<Option<Command>, TaskError> {
         .filter(|arg| {
             matches!(
                 *arg,
-                "note" | "prepare" | "export" | "index" | "search" | "create" | "link"
+                "note"
+                    | "prepare"
+                    | "export"
+                    | "close"
+                    | "reopen"
+                    | "index"
+                    | "search"
+                    | "create"
+                    | "link"
             )
         })
         .ok_or(TaskError::InvalidInput(USAGE))?;
@@ -97,6 +116,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<Option<Command>, TaskError> {
             if arguments.output.is_none()
                 && arguments.note.is_none()
                 && arguments.url.is_none()
+                && arguments.resolution.is_none()
                 && arguments.version_mode.is_none()
                 && !arguments.choose_new
                 && !arguments.confirmed_not_created =>
@@ -105,9 +125,36 @@ pub(super) fn parse(args: &[OsString]) -> Result<Option<Command>, TaskError> {
                 input: arguments.input.ok_or(TaskError::InvalidInput(USAGE))?,
             }))
         }
+        "close"
+            if arguments.output.is_none()
+                && arguments.note.is_none()
+                && arguments.url.is_none()
+                && arguments.version_mode.is_none()
+                && !arguments.choose_new
+                && !arguments.confirmed_not_created =>
+        {
+            Ok(Some(Command::Close {
+                input: arguments.input.ok_or(TaskError::InvalidInput(USAGE))?,
+                resolution: arguments.resolution.ok_or(TaskError::InvalidInput(USAGE))?,
+            }))
+        }
+        "reopen"
+            if arguments.output.is_none()
+                && arguments.note.is_none()
+                && arguments.url.is_none()
+                && arguments.resolution.is_none()
+                && arguments.version_mode.is_none()
+                && !arguments.choose_new
+                && !arguments.confirmed_not_created =>
+        {
+            Ok(Some(Command::Reopen {
+                input: arguments.input.ok_or(TaskError::InvalidInput(USAGE))?,
+            }))
+        }
         "link"
             if arguments.output.is_none()
                 && arguments.input.is_none()
+                && arguments.resolution.is_none()
                 && arguments.version_mode.is_none()
                 && !arguments.choose_new
                 && !arguments.confirmed_not_created =>
@@ -117,7 +164,9 @@ pub(super) fn parse(args: &[OsString]) -> Result<Option<Command>, TaskError> {
                 url: arguments.url.ok_or(TaskError::InvalidInput(USAGE))?,
             }))
         }
-        "prepare" | "export" | "search" | "create" if arguments.url.is_none() => {
+        "prepare" | "export" | "search" | "create"
+            if arguments.url.is_none() && arguments.resolution.is_none() =>
+        {
             public(command, arguments).map(Some)
         }
         _ => Err(TaskError::InvalidInput(USAGE)),
@@ -178,6 +227,9 @@ fn parse_arguments(args: &[OsString]) -> Result<Arguments, TaskError> {
             }
             Some("--url") if result.url.is_none() => {
                 result.url = Some(utf8(value(&mut args)?)?.into());
+            }
+            Some("--resolution") if result.resolution.is_none() => {
+                result.resolution = Some(utf8(value(&mut args)?)?.into());
             }
             Some("--version-mode") if result.version_mode.is_none() => {
                 result.version_mode = Some(

@@ -32,8 +32,40 @@ pub(crate) fn run(directory: &Path, args: &[OsString]) -> Result<(), TaskError> 
         }
         Some(Command::Index) => {
             let root = git::root(directory)?;
-            let (count, path) = drafts::index(&root, &Form::load(&root)?)?;
-            print_json(&json!({"status":"indexed", "count":count, "index":path}))
+            let indexed = drafts::index(&root, &Form::load(&root)?)?;
+            print_json(&json!({
+                "status":"indexed",
+                "count":indexed.count,
+                "open":indexed.open,
+                "closed":indexed.closed,
+                "index":indexed.index
+            }))
+        }
+        Some(Command::Close { input, resolution }) => {
+            let root = git::root(directory)?;
+            let updated = drafts::close(&root, &Form::load(&root)?, &input, &resolution)?;
+            print_json(&json!({
+                "status":"closed",
+                "note":updated.id,
+                "short_id":updated.file_stem,
+                "draft_status":updated.status,
+                "json":updated.json,
+                "markdown":updated.markdown,
+                "index":updated.index
+            }))
+        }
+        Some(Command::Reopen { input }) => {
+            let root = git::root(directory)?;
+            let updated = drafts::reopen(&root, &Form::load(&root)?, &input)?;
+            print_json(&json!({
+                "status":"reopened",
+                "note":updated.id,
+                "short_id":updated.file_stem,
+                "draft_status":updated.status,
+                "json":updated.json,
+                "markdown":updated.markdown,
+                "index":updated.index
+            }))
         }
         Some(Command::Link { note, url }) => {
             let root = git::root(directory)?;
@@ -104,6 +136,13 @@ fn public(
             choose_new,
             confirmed_not_created,
         } => {
+            if let Source::Managed(draft) = &source
+                && draft.is_closed()
+            {
+                return Err(TaskError::Issue(
+                    "本地草稿已关闭留档，不直接发布到 GitHub；如确认仍需公开登记，请先执行 issue reopen".into(),
+                ));
+            }
             let note = source
                 .note(note)?
                 .ok_or_else(|| TaskError::Issue("公开输入创建要求既有 --note".into()))?;

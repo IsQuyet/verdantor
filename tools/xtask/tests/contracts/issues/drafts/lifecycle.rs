@@ -169,3 +169,139 @@ fn head_policy_reloads_current_version_without_rewriting_source() {
             .contains(&current)
     );
 }
+
+// 本地草稿可按提交号与结论关闭留档及重新打开；关闭后阻止误发布，已关联远端事项禁止本地改状态。
+#[test]
+fn local_draft_close_reopen_and_publication_boundaries() {
+    let fixture = Fixture::new("ok");
+    let note = fixture.note();
+    let exported = output_json(&fixture.run_mode("export", "none", &["--note", &note.id]));
+    let source = PathBuf::from(exported["json"].as_str().unwrap());
+    let created_at = read_json(&source)["created_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let empty = managed(&fixture, "close", &source)
+        .args(["--resolution", "   "])
+        .output()
+        .unwrap();
+    assert!(!empty.status.success());
+    assert!(stderr(&empty).contains("--resolution"));
+
+    let closed = managed(&fixture, "close", &source)
+        .args(["--resolution", "commit abc1234：已在本地修完"])
+        .output()
+        .unwrap();
+    assert!(closed.status.success(), "{}", stderr(&closed));
+    let closed_json = output_json(&closed);
+    assert_eq!(closed_json["status"], "closed");
+    assert_eq!(closed_json["draft_status"]["state"], "closed");
+    assert_eq!(read_json(&source)["created_at"], created_at);
+    let markdown = fs::read_to_string(closed_json["markdown"].as_str().unwrap()).unwrap();
+    assert!(markdown.contains("状态：Closed"));
+    assert!(markdown.contains("commit abc1234：已在本地修完"));
+    let index = fs::read_to_string(closed_json["index"].as_str().unwrap()).unwrap();
+    assert!(index.contains("## 未解决（0）"));
+    assert!(index.contains("## 已关闭留档（1）"));
+    assert!(index.contains("commit abc1234：已在本地修完"));
+
+    let blocked = managed(&fixture, "create", &source).output().unwrap();
+    assert!(!blocked.status.success());
+    assert!(stderr(&blocked).contains("已关闭留档"));
+    assert!(!fixture.tools.join("calls").exists());
+
+    let reopened = managed(&fixture, "reopen", &source).output().unwrap();
+    assert!(reopened.status.success(), "{}", stderr(&reopened));
+    assert_eq!(read_json(&source)["status"]["state"], "open");
+    assert_eq!(read_json(&source)["created_at"], created_at);
+    let index = fs::read_to_string(closed_json["index"].as_str().unwrap()).unwrap();
+    assert!(index.contains("## 未解决（1）"));
+    assert!(index.contains("## 已关闭留档（0）"));
+
+    let published = managed(&fixture, "create", &source).output().unwrap();
+    assert!(published.status.success(), "{}", stderr(&published));
+    let after_link = managed(&fixture, "close", &source)
+        .args(["--resolution", "不应覆盖远端状态"])
+        .output()
+        .unwrap();
+    assert!(!after_link.status.success());
+    assert!(stderr(&after_link).contains("远端状态由 GitHub 管理"));
+}
+
+// 索引按创建时间与关闭时间倒序分表展示，并保留稳定短文件名而非按 ID 字母序排列。
+#[test]
+fn index_orders_open_and_closed_drafts_by_timestamp_descending() {
+    let fixture = Fixture::new("ok");
+    let mut input = valid_input();
+    input["title"] = json!("较早的未解决事项");
+    fixture.write_input(&input);
+    let older_open = output_json(&fixture.run_mode("export", "none", &[]));
+
+    input["title"] = json!("最新的未解决事项");
+    fixture.write_input(&input);
+    let newer_open = output_json(&fixture.run_mode("export", "none", &[]));
+
+    input["title"] = json!("较早关闭的留档事项");
+    fixture.write_input(&input);
+    let older_closed = output_json(&fixture.run_mode("export", "none", &[]));
+
+    input["title"] = json!("最近关闭的留档事项");
+    fixture.write_input(&input);
+    let newer_closed = output_json(&fixture.run_mode("export", "none", &[]));
+
+    let set_times = |path: &str, created: &str, updated: &str, closed: Option<(&str, &str)>| {
+        let path = PathBuf::from(path);
+        let mut draft = read_json(&path);
+        draft["created_at"] = json!(created);
+        draft["updated_at"] = json!(updated);
+        if let Some((closed_at, resolution)) = closed {
+            draft["status"] = json!({
+                "state": "closed",
+                "closed_at": closed_at,
+                "resolution": resolution,
+            });
+        }
+        fs::write(&path, serde_json::to_vec_pretty(&draft).unwrap()).unwrap();
+    };
+    set_times(
+        older_open["json"].as_str().unwrap(),
+        "2026-11-20T08:00:00Z",
+        "2026-11-20T08:00:00Z",
+        None,
+    );
+    set_times(
+        newer_open["json"].as_str().unwrap(),
+        "2026-11-26T10:00:00Z",
+        "2026-11-26T10:00:00Z",
+        None,
+    );
+    set_times(
+        older_closed["json"].as_str().unwrap(),
+        "2026-11-21T08:00:00Z",
+        "2026-11-22T09:00:00Z",
+        Some(("2026-11-22T09:00:00Z", "commit 1111111：较早完成")),
+    );
+    set_times(
+        newer_closed["json"].as_str().unwrap(),
+        "2026-11-19T08:00:00Z",
+        "2026-11-26T12:00:00Z",
+        Some(("2026-11-26T12:00:00Z", "commit 2222222：最新完成")),
+    );
+
+    let output = fixture.command().args(["issue", "index"]).output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let indexed = output_json(&output);
+    assert_eq!(indexed["count"], 4);
+    assert_eq!(indexed["open"], 2);
+    assert_eq!(indexed["closed"], 2);
+
+    let index = fs::read_to_string(indexed["index"].as_str().unwrap()).unwrap();
+    let newer_open_pos = index.find("最新的未解决事项").unwrap();
+    let older_open_pos = index.find("较早的未解决事项").unwrap();
+    let newer_closed_pos = index.find("最近关闭的留档事项").unwrap();
+    let older_closed_pos = index.find("较早关闭的留档事项").unwrap();
+    assert!(newer_open_pos < older_open_pos);
+    assert!(older_open_pos < newer_closed_pos);
+    assert!(newer_closed_pos < older_closed_pos);
+}

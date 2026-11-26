@@ -30,12 +30,13 @@ cargo xtask issue export --input <public.json> --version-mode head
 
 ## 本地公开草稿
 
-每项草稿以 JSON 为唯一可编辑来源，`<短ID>.md` 和 `index.md` 从 JSON 派生；完整标题用于索引展示，文件名使用稳定短 ID。
+每项草稿以 JSON 为唯一可编辑来源，`<短ID>.md` 和 `index.md` 从 JSON 派生；完整标题与时间用于索引展示，文件名使用稳定短 ID。
 
-- **管理元数据**：包含 `format_version`、完整 `id`（沿用私有暂记 UUID）、首次分配的 `file_stem`、`version_mode`；`input` 保存原始公开字段。管理元数据只参与本地操作，发布仅取公开字段生成载荷。
+- **管理元数据**：包含 `format_version`（当前为 `2`）、完整 `id`（沿用私有暂记 UUID）、首次分配的 `file_stem`、`version_mode`、`created_at`、`updated_at`（均为 UTC RFC3339 秒级时间戳）及 `status`（`open` 或带 `closed_at` 与 `resolution` 的 `closed`）；`input` 保存原始公开字段。管理元数据只参与本地操作与留档，发布仅取公开字段生成载荷。
 - **短 ID 分配**：默认取 UUID 去连字符后的前 8 位，发生路径碰撞时按每次 4 位延长新条目，已分配名称保持稳定，修改标题不改文件名。
-- **导出与复用**：默认 `export` 保存 `<短ID>.json`、生成含标题与 Type 的 `<短ID>.md` 并刷新索引。导出原始公开输入时可用 `--note` 复用既有事项；缺省则创建私有信息为未知的新暂记。已有事项通过受管理 JSON 或显式 `--note` 继续导出。
-- **重建与锁**：执行 `cargo xtask issue index` 会验证全部草稿并重建 MD 和索引，工具导出后自动刷新。目录按操作加 `.lock` 协调并发写入（命令结束后释放，文件留在原地）；同身份 JSON 及可确认归属的派生文件采用完整生成后替换，无关文件保留。权威 JSON 保存后若派生失败，沿用已报告的身份与文件位置，通过 `index` 恢复；损坏草稿明确报告，不跳过生成缺项索引。
+- **时间排序与本地留档**：`index.md` 分为“未解决”（按 `created_at` 倒序）与“已关闭留档”（按 `closed_at` 倒序）两张表，同时间按短 ID 稳定兜底。已在本地解决、无需发往 GitHub 的草稿可通过 `cargo xtask issue close --input issues/<短ID>.json --resolution "<提交号与结论>"` 标记为本地关闭留档，必要时用 `cargo xtask issue reopen --input issues/<短ID>.json` 重新打开。本地已关闭草稿默认阻止直接 `create`（需先 `reopen`）；已关联到 GitHub（`Linked`）或处于 `Publishing` 的事项不允许在本地更改关闭状态，远端状态仍由 GitHub 管理。
+- **导出与复用**：默认 `export` 保存 `<短ID>.json`、生成含标题、Type、状态与时间的 `<短ID>.md` 并刷新索引；重导出已有草稿时保留原 `created_at` 与 `status` 并更新 `updated_at`。导出原始公开输入时可用 `--note` 复用既有事项；缺省则创建私有信息为未知的新暂记。已有事项通过受管理 JSON 或显式 `--note` 继续导出。
+- **重建与锁**：执行 `cargo xtask issue index` 会验证全部草稿并重建 MD 和索引，工具导出或变更本地状态后自动刷新。目录按操作加 `.lock` 协调并发写入（命令结束后释放，文件留在原地）；同身份 JSON 及可确认归属的派生文件采用完整生成后替换，无关文件保留。权威 JSON 保存后若派生失败，沿用已报告的身份与文件位置，通过 `index` 恢复；损坏草稿明确报告，不跳过生成缺项索引。
 
 ## 发布入口与版本模式
 
