@@ -19,7 +19,7 @@ fn trace_fact_result(
         fact_serial = fact.get(),
         batch = ?batch,
         outcome = outcome,
-        "host.sync.receipt.result",
+        "replication.sync.receipt.result",
     );
 }
 
@@ -42,7 +42,7 @@ fn trace_fact_error(
         batch = ?batch,
         outcome,
         error = ?error,
-        "host.sync.receipt.result",
+        "replication.sync.receipt.result",
     );
 }
 
@@ -94,7 +94,7 @@ impl Session {
         #[cfg(feature = "profiling")]
         let _span = tracing::info_span!(
             target: "verdantor::profiling",
-            "host.sync.receipt",
+            "replication.sync.receipt",
             subscription = ?id,
             fact_serial = fact.get(),
             batch = ?profile_batch,

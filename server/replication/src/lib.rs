@@ -14,7 +14,9 @@ mod sessions;
 #[cfg(test)]
 mod tests;
 
-pub use admission::{AdmissionGuard, ConnectionEnd, ConnectionReceipt, ServerAcceptor};
+pub use admission::{
+    AdmissionControl, AdmissionGuard, ConnectionEnd, ConnectionReceipt, ServerAcceptor,
+};
 pub use error::{AcceptRejected, AdmissionError, ConfigError, DisconnectReason};
 pub use limits::{AuditLimits, CacheLimits, InterestLimits, SessionLimits};
 pub use sessions::ServerSessions;

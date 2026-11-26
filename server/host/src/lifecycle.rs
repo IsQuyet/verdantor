@@ -10,7 +10,7 @@ use std::{
 
 use compute::panic_message;
 use rayon::ThreadPool;
-use replication::{AdmissionGuard, ServerAcceptor};
+use replication::{AdmissionControl, AdmissionGuard, ServerAcceptor};
 use worldgen::Generator;
 
 use crate::{ServerConfig, ServerFault, StartError};
@@ -34,12 +34,12 @@ pub struct ServerExit {
 }
 
 struct StopOnDrop {
-    acceptor: ServerAcceptor,
+    control: AdmissionControl,
 }
 
 impl StopOnDrop {
     fn request(&self) {
-        self.acceptor.stop();
+        self.control.stop();
     }
 }
 
@@ -63,7 +63,7 @@ impl ServerHandle {
     /// 取得可克隆的运行期接纳能力，身份由该宿主统一分配。
     #[must_use]
     pub fn acceptor(&self) -> ServerAcceptor {
-        self.stop.acceptor.clone()
+        self.stop.control.acceptor()
     }
 
     /// 与接纳在同一临界区内关闭服务入口，并唤醒模拟线程。
@@ -155,7 +155,7 @@ where
     config.sessions.validate(now)?;
     // 关闭所有权先于 App、Residency 和 Runtime 建立，构造或运行展开也能终结排队项。
     let admission = AdmissionGuard::new(config.sessions.connections)?;
-    let acceptor = admission.acceptor();
+    let control = admission.control();
     let ticks = Arc::new(AtomicU64::new(0));
     let worker_ticks = Arc::clone(&ticks);
     let worker_pool = Arc::clone(&pool);
@@ -172,9 +172,9 @@ where
             })
         })
         .map_err(StartError::Thread)?;
-    acceptor.bind_thread(join.thread().clone());
+    control.bind_thread(join.thread().clone());
     Ok(ServerHandle {
-        stop: StopOnDrop { acceptor },
+        stop: StopOnDrop { control },
         join,
         pool,
         ticks,

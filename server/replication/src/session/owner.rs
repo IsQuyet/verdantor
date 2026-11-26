@@ -196,7 +196,7 @@ impl Session {
                     subscription = ?subscription,
                     batch = ?batch,
                     outcome = "timed_out",
-                    "host.sync.batch.result",
+                    "replication.sync.batch.result",
                 );
             }
             Err(DisconnectReason::TimedOut)

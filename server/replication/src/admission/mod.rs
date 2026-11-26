@@ -6,6 +6,6 @@ mod receipt;
 #[cfg(test)]
 mod tests;
 
-pub use gate::{AdmissionGuard, ServerAcceptor};
+pub use gate::{AdmissionControl, AdmissionGuard, ServerAcceptor};
 pub(crate) use receipt::{AcceptedConnection, ConnectionResponsibility};
 pub use receipt::{ConnectionEnd, ConnectionReceipt};

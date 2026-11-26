@@ -125,7 +125,7 @@ fn scoped_subscriber_records_each_send_result_once_with_call_time_head() {
     let records = records.lock().unwrap();
     let events = records
         .iter()
-        .filter(|record| record.contains("host.sync.send.result"))
+        .filter(|record| record.contains("replication.sync.send.result"))
         .collect::<Vec<_>>();
     assert_eq!(events.len(), 4);
     assert!(events[0].contains("outcome=\"sent\""));

@@ -30,7 +30,7 @@ fn trace_prepare_result(
         batch = ?batch,
         needed_bytes = ?needed_bytes,
         error = ?error,
-        "host.sync.prepare.result",
+        "replication.sync.prepare.result",
     );
 }
 
@@ -132,7 +132,7 @@ impl Session {
         #[cfg(feature = "profiling")]
         let _span = tracing::info_span!(
             target: "verdantor::profiling",
-            "host.sync.prepare",
+            "replication.sync.prepare",
             subscription = ?subscription_id,
             available_bytes = available,
             total_bytes = total,

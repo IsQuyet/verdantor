@@ -14,7 +14,7 @@ use bevy_ecs::{
 use compute::panic_message;
 use crossbeam_channel::TryRecvError;
 use rayon::ThreadPool;
-use replication::{AdmissionGuard, DisconnectReason, ServerAcceptor, ServerSessions};
+use replication::{AdmissionControl, AdmissionGuard, DisconnectReason, ServerSessions};
 use world::{Residency, ResidencyError};
 use world_state::SavedWatermark;
 use worldgen::Generator;
@@ -32,7 +32,7 @@ where
     config: ServerConfig,
     executor: Option<GenerationExecutor<G>>,
     sessions: ServerSessions,
-    acceptor: ServerAcceptor,
+    control: AdmissionControl,
     failure: Option<ServerFault>,
 }
 impl<G: Generator + 'static> Runtime<G>
@@ -41,7 +41,7 @@ where
 {
     fn advance(&mut self, residency: &mut Residency<G>) -> Result<(), ServerFault> {
         let mut clock = Instant::now;
-        self.sessions.accept_queued(&self.acceptor);
+        self.sessions.accept_queued(&self.control);
         self.sessions.receive_requests(
             residency,
             self.config.tick.requests_per_connection.get(),
@@ -136,7 +136,6 @@ pub(crate) fn run<G: Generator + 'static>(
 where
     G::Scratch: Send,
 {
-    let acceptor = admission.acceptor();
     let mut app = App::new();
     app.insert_resource(Residency::new(config.run, generator, config.residency));
     app.insert_resource(Runtime {
@@ -147,15 +146,15 @@ where
             config.generation_capacity,
         )),
         sessions: ServerSessions::new(config.sessions),
-        acceptor: acceptor.clone(),
+        control: admission.control(),
         failure: None,
     });
     app.add_systems(Update, advance::<G>);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut deadline = Instant::now();
         loop {
-            if acceptor.stopped() {
-                return if acceptor.identity_exhausted() {
+            if admission.stopped() {
+                return if admission.identity_exhausted() {
                     ServerExitReason::Failed(ServerFault::SessionIdsExhausted)
                 } else {
                     ServerExitReason::Stopped
@@ -180,7 +179,7 @@ where
             } else {
                 return ServerExitReason::Failed(ServerFault::ClockExhausted);
             };
-            while !acceptor.stopped() {
+            while !admission.stopped() {
                 let now = Instant::now();
                 if now >= deadline {
                     break;

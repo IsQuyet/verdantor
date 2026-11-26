@@ -85,7 +85,7 @@ impl Session {
         #[cfg(feature = "profiling")]
         let _span = tracing::info_span!(
             target: "verdantor::profiling",
-            "host.sync.supply",
+            "replication.sync.supply",
             session = ?self.id,
             send_budget = budget,
         )

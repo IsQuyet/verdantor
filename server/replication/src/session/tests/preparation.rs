@@ -299,7 +299,7 @@ fn scoped_subscriber_records_prepare_timeout_without_state_commit() {
     let records = records.lock().unwrap();
     let mut events = records
         .iter()
-        .filter(|record| record.contains("host.sync.prepare.result"));
+        .filter(|record| record.contains("replication.sync.prepare.result"));
     let event = events.next().expect("prepare 超时结果事件");
     assert!(event.contains("outcome=\"failed\""));
     assert!(event.contains("error=Some(TimedOut)"));

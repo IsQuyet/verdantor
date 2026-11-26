@@ -4,7 +4,7 @@ use space::ChunkKey;
 use world::Residency;
 use worldgen::Generator;
 
-use crate::{DisconnectReason, ServerAcceptor, SessionLimits, session::Session};
+use crate::{AdmissionControl, DisconnectReason, SessionLimits, session::Session};
 
 /// 逐连接同步、对账、缓存报价与持有账审计的聚合会话表。
 pub struct ServerSessions {
@@ -24,10 +24,10 @@ impl ServerSessions {
         }
     }
 
-    /// 从接纳器中取出当前排队连接并安装到会话表，单次最多取满连接上限。
-    pub fn accept_queued(&mut self, acceptor: &ServerAcceptor) {
+    /// 从接纳控制端取出当前排队连接并安装到会话表，单次最多取满连接上限。
+    pub fn accept_queued(&mut self, control: &AdmissionControl) {
         for _ in 0..self.limits.connections.get() {
-            let Some(connection) = acceptor.take_connection() else {
+            let Some(connection) = control.take_connection() else {
                 break;
             };
             self.sessions.push(Session::new(connection));
@@ -54,7 +54,7 @@ impl ServerSessions {
         }
     }
 
-    /// 断开所有仍订阅包含指定 Chunk 的会话。
+    /// 按会话注册顺序断开所有仍订阅包含指定 Chunk 的会话。
     pub fn disconnect_wanting<G: Generator + 'static>(
         &mut self,
         key: ChunkKey,
@@ -64,12 +64,18 @@ impl ServerSessions {
         let mut targets = self
             .sessions
             .iter_mut()
-            .filter(|session| session.wants(key));
-        if let Some(first) = targets.next() {
-            for session in targets {
-                session.disconnect(reason.clone(), residency);
-            }
-            first.disconnect(reason, residency);
+            .filter(|session| session.wants(key))
+            .peekable();
+        let mut remaining = Some(reason);
+        while let Some(session) = targets.next() {
+            let Some(current) = (if targets.peek().is_some() {
+                remaining.clone()
+            } else {
+                remaining.take()
+            }) else {
+                break;
+            };
+            session.disconnect(current, residency);
         }
     }
 
@@ -115,5 +121,300 @@ impl ServerSessions {
             Some(payload) => Err(payload),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        num::{NonZeroU64, NonZeroUsize},
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use content::{CompiledContent, ContentChunk, ContentRuleError, PackSource, compile};
+    use net::{
+        ChunkResult, ClientControl, InterestCapacity, InterestRequest, InterestVersion,
+        PayloadSharing, ReceiveError, ReceiveLimits, SendRejected, ServerControl, ServerTransport,
+        SubscriptionId,
+    };
+    use space::{RegionId, SpaceId, WorldPos};
+    use voxel::{ChunkData, ChunkIndex, VoxelSample};
+    use world::ResidencyLimits;
+    use world_state::{GenerationId, RunEpoch, WorldId, WorldRun};
+    use worldgen::DensityBounds;
+
+    use super::*;
+    use crate::{AdmissionGuard, AuditLimits, CacheLimits, ConnectionEnd, InterestLimits};
+
+    struct AirGenerator {
+        content: Arc<CompiledContent>,
+    }
+
+    impl Generator for AirGenerator {
+        type Scratch = ();
+
+        fn content(&self) -> &Arc<CompiledContent> {
+            &self.content
+        }
+
+        fn input_id(&self, _space: SpaceId) -> GenerationId {
+            GenerationId::from_hash(blake3::hash(b"replication-sessions-test"))
+        }
+
+        fn point(&self, _pos: WorldPos) -> VoxelSample {
+            VoxelSample::AIR
+        }
+
+        fn bounds(&self, _region: RegionId) -> DensityBounds {
+            DensityBounds { min: 255, max: 255 }
+        }
+
+        fn chunk(
+            &self,
+            _key: ChunkKey,
+            _scratch: &mut Self::Scratch,
+        ) -> Result<ContentChunk, (ChunkIndex, ContentRuleError)> {
+            ContentChunk::new(
+                Arc::clone(&self.content),
+                ChunkData::uniform(VoxelSample::AIR),
+            )
+        }
+    }
+
+    struct RecordingTransport {
+        id: usize,
+        dropped: Arc<Mutex<Vec<usize>>>,
+        panic_on_drop: Option<&'static str>,
+    }
+
+    impl ServerTransport for RecordingTransport {
+        fn payload_sharing(&self) -> PayloadSharing {
+            PayloadSharing::Shared
+        }
+
+        fn try_send_control(
+            &mut self,
+            _: ServerControl,
+        ) -> Result<(), SendRejected<ServerControl>> {
+            Ok(())
+        }
+
+        fn try_send_chunk(&mut self, _: ChunkResult) -> Result<(), SendRejected<ChunkResult>> {
+            Ok(())
+        }
+
+        fn try_receive(&mut self, _: ReceiveLimits) -> Result<ClientControl, ReceiveError> {
+            Err(ReceiveError::Empty)
+        }
+    }
+
+    impl Drop for RecordingTransport {
+        fn drop(&mut self) {
+            self.dropped.lock().unwrap().push(self.id);
+            if let Some(message) = self.panic_on_drop {
+                panic!("{message}");
+            }
+        }
+    }
+
+    struct TrackedLocalServer {
+        id: usize,
+        inner: net::LocalServer,
+        dropped: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl ServerTransport for TrackedLocalServer {
+        fn payload_sharing(&self) -> PayloadSharing {
+            self.inner.payload_sharing()
+        }
+
+        fn try_send_control(
+            &mut self,
+            message: ServerControl,
+        ) -> Result<(), SendRejected<ServerControl>> {
+            self.inner.try_send_control(message)
+        }
+
+        fn try_send_chunk(
+            &mut self,
+            message: ChunkResult,
+        ) -> Result<(), SendRejected<ChunkResult>> {
+            self.inner.try_send_chunk(message)
+        }
+
+        fn try_receive(&mut self, limits: ReceiveLimits) -> Result<ClientControl, ReceiveError> {
+            self.inner.try_receive(limits)
+        }
+    }
+
+    impl Drop for TrackedLocalServer {
+        fn drop(&mut self) {
+            self.dropped.lock().unwrap().push(self.id);
+        }
+    }
+
+    fn test_residency() -> Residency<AirGenerator> {
+        let source = PackSource::parse(
+            include_str!("../../../content/verdantor.base/manifest.json"),
+            include_str!("../../../content/verdantor.base/definitions.json"),
+        )
+        .unwrap();
+        let generator = Arc::new(AirGenerator {
+            content: Arc::new(compile(&[source]).unwrap()),
+        });
+        let run = WorldRun {
+            world: WorldId::new(uuid::Uuid::from_u128(11)),
+            epoch: RunEpoch::FIRST,
+        };
+        Residency::new(
+            run,
+            generator,
+            ResidencyLimits {
+                max_interest_work: NonZeroUsize::new(16).unwrap(),
+                max_in_flight: NonZeroUsize::new(16).unwrap(),
+                max_resident_chunks: NonZeroUsize::new(16).unwrap(),
+                max_resident_bytes: NonZeroUsize::new(1_000_000).unwrap(),
+            },
+        )
+    }
+
+    fn test_limits(connections: usize) -> SessionLimits {
+        let count = |value| NonZeroUsize::new(value).unwrap();
+        let max_wait = Duration::from_secs(5);
+        SessionLimits {
+            connections: count(connections),
+            subscriptions_per_connection: NonZeroUsize::MIN,
+            interest: InterestLimits {
+                max_display_radius: 0,
+                max_retention_extra: 0,
+                max_input_halo: 0,
+            },
+            held_chunks_per_subscription: NonZeroUsize::MIN,
+            receive: ReceiveLimits {
+                owned_bytes: count(1_000_000),
+                construction_extra_bytes: 0,
+            },
+            pending_payload_bytes: count(1_000_000),
+            batch_max_age: max_wait,
+            audit: AuditLimits::for_capacity(NonZeroUsize::MIN, max_wait).unwrap(),
+            cache: CacheLimits::for_capacity(NonZeroUsize::MIN, max_wait).unwrap(),
+        }
+    }
+
+    fn subscribe(session: net::SessionId, center: ChunkKey) -> ClientControl {
+        ClientControl::Subscribe {
+            subscription: SubscriptionId::new(session, NonZeroU64::MIN),
+            request: InterestRequest::new(
+                InterestVersion::new(NonZeroU64::MIN),
+                center,
+                0,
+                0,
+                0,
+                0,
+                InterestCapacity::new(1, 1, 1),
+            ),
+        }
+    }
+
+    // 命中同一区域的多个会话按原注册正序断开，未订阅该区域的会话保持在线。
+    #[test]
+    fn disconnect_wanting_preserves_session_order_and_skips_unrelated_sessions() {
+        let mut residency = test_residency();
+        let limits = test_limits(3);
+        let guard = AdmissionGuard::new(limits.connections).unwrap();
+        let control = guard.control();
+        let acceptor = guard.acceptor();
+        let dropped = Arc::new(Mutex::new(Vec::new()));
+        let key_a = ChunkKey::new(SpaceId(1), [0, 0, 0]).unwrap();
+        let key_b = ChunkKey::new(SpaceId(1), [10, 0, 0]).unwrap();
+        let queue = net::QueueLimits {
+            messages: NonZeroUsize::new(4).unwrap(),
+            bytes: NonZeroUsize::new(1_000_000).unwrap(),
+        };
+        let mut clients = Vec::new();
+        let mut receipts = Vec::new();
+        for (id, key) in [(0, key_a), (1, key_b), (2, key_a)] {
+            let (mut client, server) = net::local_connection(net::LocalLimits {
+                requests: queue,
+                control: queue,
+                chunks: queue,
+            });
+            let receipt = acceptor
+                .accept(TrackedLocalServer {
+                    id,
+                    inner: server,
+                    dropped: Arc::clone(&dropped),
+                })
+                .unwrap();
+            net::ClientTransport::try_send(&mut client, subscribe(receipt.session(), key)).unwrap();
+            clients.push(client);
+            receipts.push(receipt);
+        }
+
+        let mut sessions = ServerSessions::new(limits);
+        sessions.accept_queued(&control);
+        let now = Instant::now();
+        let mut clock = || now;
+        sessions.receive_requests(&mut residency, 4, &mut clock);
+
+        sessions.disconnect_wanting(key_a, DisconnectReason::Capacity, &mut residency);
+
+        assert_eq!(*dropped.lock().unwrap(), vec![0, 2]);
+        assert!(matches!(
+            receipts[0].end(),
+            Some(ConnectionEnd::Disconnected(DisconnectReason::Capacity))
+        ));
+        assert!(receipts[1].end().is_none());
+        assert!(matches!(
+            receipts[2].end(),
+            Some(ConnectionEnd::Disconnected(DisconnectReason::Capacity))
+        ));
+        sessions.finish(&mut residency).unwrap();
+        assert_eq!(*dropped.lock().unwrap(), vec![0, 2, 1]);
+        assert!(matches!(receipts[1].end(), Some(ConnectionEnd::HostEnded)));
+        drop(clients);
+    }
+
+    // 多个会话析构连续发生 panic 时仍完成全部清理与终态发布，并返回首个 panic 载荷。
+    #[test]
+    fn finish_cleans_all_sessions_and_preserves_the_first_drop_panic() {
+        let mut residency = test_residency();
+        let limits = test_limits(3);
+        let guard = AdmissionGuard::new(limits.connections).unwrap();
+        let control = guard.control();
+        let acceptor = guard.acceptor();
+        let dropped = Arc::new(Mutex::new(Vec::new()));
+        let receipts: Vec<_> = [
+            (0, Some("第一个会话析构故障")),
+            (1, Some("第二个会话析构故障")),
+            (2, None),
+        ]
+        .into_iter()
+        .map(|(id, panic_on_drop)| {
+            acceptor
+                .accept(RecordingTransport {
+                    id,
+                    dropped: Arc::clone(&dropped),
+                    panic_on_drop,
+                })
+                .unwrap()
+        })
+        .collect();
+
+        let mut sessions = ServerSessions::new(limits);
+        sessions.accept_queued(&control);
+
+        let payload = sessions.finish(&mut residency).unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<String>().map(String::as_str),
+            Some("第一个会话析构故障")
+        );
+        assert_eq!(*dropped.lock().unwrap(), vec![0, 1, 2]);
+        assert!(
+            receipts
+                .iter()
+                .all(|receipt| matches!(receipt.end(), Some(ConnectionEnd::HostEnded)))
+        );
     }
 }

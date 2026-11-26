@@ -32,6 +32,44 @@ struct Shared {
     thread: OnceLock<Thread>,
 }
 
+impl Shared {
+    fn stop(&self) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.closed.get_or_insert(ClosedBy::Stop);
+            self.stopped.store(true, Ordering::Release);
+        }
+        self.wake();
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn identity_exhausted(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed == Some(ClosedBy::IdentityExhausted)
+    }
+
+    fn take_connection(&self) -> Option<AcceptedConnection> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed.is_some() {
+            return None;
+        }
+        state.queued.pop_front()
+    }
+
+    fn bind_thread(&self, thread: Thread) {
+        self.thread.get_or_init(|| thread);
+    }
+
+    fn wake(&self) {
+        if let Some(thread) = self.thread.get() {
+            thread.unpark();
+        }
+    }
+}
+
 /// 同一宿主的窄接纳能力，可跨线程克隆，不提供世界查询或停止权。
 #[derive(Clone)]
 pub struct ServerAcceptor {
@@ -69,7 +107,7 @@ impl ServerAcceptor {
             self.shared.stopped.store(true, Ordering::Release);
             drop(state);
             drop(slot);
-            self.wake();
+            self.shared.wake();
             return Err(AcceptRejected::Closed(transport));
         };
         let (receipt, responsibility) = ConnectionResponsibility::new(session, slot);
@@ -79,68 +117,55 @@ impl ServerAcceptor {
             responsibility,
         });
         drop(state);
-        self.wake();
+        self.shared.wake();
         Ok(receipt)
+    }
+}
+
+/// 宿主侧的接纳控制句柄，持有停止与唤醒线程绑定权，不对外分发给连接提交方。
+pub struct AdmissionControl {
+    shared: Arc<Shared>,
+}
+
+impl AdmissionControl {
+    /// 取得可克隆的窄接纳能力句柄，不含停止或线程绑定权。
+    #[must_use]
+    pub fn acceptor(&self) -> ServerAcceptor {
+        ServerAcceptor {
+            shared: Arc::clone(&self.shared),
+        }
     }
 
     /// 关闭接纳入口并唤醒已绑定的模拟线程。
     pub fn stop(&self) {
-        {
-            let mut state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            state.closed.get_or_insert(ClosedBy::Stop);
-            self.shared.stopped.store(true, Ordering::Release);
-        }
-        self.wake();
+        self.shared.stop();
     }
 
     /// 接纳入口是否已停止（含正常关闭或会话身份耗尽）。
     #[must_use]
     pub fn stopped(&self) -> bool {
-        self.shared.stopped.load(Ordering::Acquire)
+        self.shared.stopped()
     }
 
     /// 接纳入口是否因会话身份序列耗尽而关闭。
     #[must_use]
     pub fn identity_exhausted(&self) -> bool {
-        let state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        state.closed == Some(ClosedBy::IdentityExhausted)
-    }
-
-    pub(crate) fn take_connection(&self) -> Option<AcceptedConnection> {
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if state.closed.is_some() {
-            return None;
-        }
-        state.queued.pop_front()
+        self.shared.identity_exhausted()
     }
 
     /// 绑定工作线程句柄，接纳新连接或停止时用于及时唤醒。
     pub fn bind_thread(&self, thread: Thread) {
-        self.shared.thread.get_or_init(|| thread);
+        self.shared.bind_thread(thread);
     }
 
-    fn wake(&self) {
-        if let Some(thread) = self.shared.thread.get() {
-            thread.unpark();
-        }
+    pub(crate) fn take_connection(&self) -> Option<AcceptedConnection> {
+        self.shared.take_connection()
     }
 }
 
 /// 在运行时构造前取得的关闭所有权，展开也会关闭接纳并终结未安装项。
 pub struct AdmissionGuard {
-    acceptor: ServerAcceptor,
+    shared: Arc<Shared>,
 }
 
 impl AdmissionGuard {
@@ -155,25 +180,45 @@ impl AdmissionGuard {
             .try_reserve_exact(limit.get())
             .map_err(AdmissionError::Allocation)?;
         Ok(Self {
-            acceptor: ServerAcceptor {
-                shared: Arc::new(Shared {
-                    state: Mutex::new(State {
-                        closed: None,
-                        sequence: SessionSequence::new()?,
-                        queued,
-                    }),
-                    slots: Slots::new(limit),
-                    stopped: AtomicBool::new(false),
-                    thread: OnceLock::new(),
+            shared: Arc::new(Shared {
+                state: Mutex::new(State {
+                    closed: None,
+                    sequence: SessionSequence::new()?,
+                    queued,
                 }),
-            },
+                slots: Slots::new(limit),
+                stopped: AtomicBool::new(false),
+                thread: OnceLock::new(),
+            }),
         })
     }
 
-    /// 取得可克隆的窄接纳能力句柄。
+    /// 取得可克隆的窄接纳能力句柄，不含停止或线程绑定权。
     #[must_use]
     pub fn acceptor(&self) -> ServerAcceptor {
-        self.acceptor.clone()
+        ServerAcceptor {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// 取得仅供宿主生命周期与运行循环持有的控制句柄。
+    #[must_use]
+    pub fn control(&self) -> AdmissionControl {
+        AdmissionControl {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// 接纳入口是否已停止（含正常关闭或会话身份耗尽）。
+    #[must_use]
+    pub fn stopped(&self) -> bool {
+        self.shared.stopped()
+    }
+
+    /// 接纳入口是否因会话身份序列耗尽而关闭。
+    #[must_use]
+    pub fn identity_exhausted(&self) -> bool {
+        self.shared.identity_exhausted()
     }
 
     /// 停止接纳并在锁外逐一终结尚未安装的排队连接。
@@ -182,10 +227,9 @@ impl AdmissionGuard {
     ///
     /// 若某个尚未安装的连接端点在析构时发生 panic，会在完成其余排队连接清理后继续向上传播首个 panic。
     pub fn close(&self) {
-        self.acceptor.stop();
+        self.shared.stop();
         let mut queued = {
             let mut state = self
-                .acceptor
                 .shared
                 .state
                 .lock()
@@ -230,9 +274,10 @@ mod tests {
     #[test]
     fn exhausted_identities_close_admission_without_losing_the_transport_or_slot() {
         let guard = AdmissionGuard::new(NonZeroUsize::MIN).unwrap();
+        let control = guard.control();
         let acceptor = guard.acceptor();
         {
-            let mut state = acceptor.shared.state.lock().unwrap();
+            let mut state = guard.shared.state.lock().unwrap();
             state.sequence = SessionSequence::exhausted_fixture();
         }
         let queue = net::QueueLimits {
@@ -247,10 +292,10 @@ mod tests {
         let Err(AcceptRejected::Closed(returned)) = acceptor.accept(transport) else {
             panic!("身份耗尽必须退还端点");
         };
-        assert!(acceptor.stopped());
-        assert!(acceptor.identity_exhausted());
-        assert!(acceptor.take_connection().is_none());
-        assert!(acceptor.shared.slots.reserve().is_some());
+        assert!(guard.stopped());
+        assert!(guard.identity_exhausted());
+        assert!(control.take_connection().is_none());
+        assert!(guard.shared.slots.reserve().is_some());
         assert_eq!(
             net::ClientTransport::try_receive_control(
                 &mut client,
@@ -267,6 +312,6 @@ mod tests {
             Err(net::ReceiveError::Disconnected)
         );
         guard.close();
-        assert!(acceptor.identity_exhausted());
+        assert!(guard.identity_exhausted());
     }
 }

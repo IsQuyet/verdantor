@@ -47,7 +47,7 @@ fn fixture() -> Fixture {
     let acceptor = admission.acceptor();
     let (mut client, server) = connection();
     let receipt = acceptor.accept(server).unwrap();
-    let mut session = Session::new(acceptor.take_connection().unwrap());
+    let mut session = Session::new(admission.control().take_connection().unwrap());
     let now = Instant::now();
     client
         .try_send(ClientControl::CacheOffer {

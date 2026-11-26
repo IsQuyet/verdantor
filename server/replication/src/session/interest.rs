@@ -64,7 +64,7 @@ impl ApprovedRange {
         policy: InterestLimits,
     ) -> Result<Self, InterestRejection> {
         // Generator 对任意 SpaceId 提供生成输入，ChunkKey 已保证可寻址坐标。
-        // h 由消费方推导，host 只检查供给能力并原样承接。
+        // h 由消费方推导，服务端只检查供给能力并原样承接。
         if request.required_input_halo() > policy.max_input_halo {
             return Err(InterestRejection::InvalidRequest);
         }

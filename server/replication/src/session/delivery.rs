@@ -180,7 +180,7 @@ impl Delivery {
         #[cfg(feature = "profiling")]
         let _span = tracing::info_span!(
             target: "verdantor::profiling",
-            "host.sync.send",
+            "replication.sync.send",
             batch = ?batch,
             position = ?position,
         )
@@ -223,14 +223,14 @@ impl Delivery {
                 batch = ?batch,
                 position = ?position,
                 outcome = "sent",
-                "host.sync.send.result",
+                "replication.sync.send.result",
             ),
             Ok(SendOutcome::Full) => tracing::info!(
                 target: "verdantor::profiling",
                 batch = ?batch,
                 position = ?position,
                 outcome = "capacity_blocked",
-                "host.sync.send.result",
+                "replication.sync.send.result",
             ),
             Err(error) => tracing::info!(
                 target: "verdantor::profiling",
@@ -238,7 +238,7 @@ impl Delivery {
                 position = ?position,
                 outcome = "failed",
                 error = ?error,
-                "host.sync.send.result",
+                "replication.sync.send.result",
             ),
         }
         result

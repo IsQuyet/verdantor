@@ -12,6 +12,7 @@ use crate::{AcceptRejected, ConnectionEnd, admission::AdmissionGuard, session::S
 #[test]
 fn rejected_admission_returns_the_original_transport_without_dropping_it() {
     let guard = AdmissionGuard::new(NonZeroUsize::MIN).unwrap();
+    let control = guard.control();
     let acceptor = guard.acceptor();
     let first = acceptor.accept(ProbeTransport::new()).unwrap();
     let offered = ProbeTransport::new();
@@ -23,7 +24,7 @@ fn rejected_admission_returns_the_original_transport_without_dropping_it() {
     assert!(Arc::ptr_eq(&identity, &returned.identity));
     assert_eq!(drops.load(Ordering::Relaxed), 0);
 
-    acceptor.stop();
+    control.stop();
     let Err(AcceptRejected::Closed(returned)) = acceptor.accept(returned) else {
         panic!("停止返回后禁止继续接纳");
     };
@@ -40,10 +41,11 @@ fn rejected_admission_returns_the_original_transport_without_dropping_it() {
 #[test]
 fn receipts_outlive_slots_and_new_admissions_receive_fresh_identities() {
     let guard = AdmissionGuard::new(NonZeroUsize::MIN).unwrap();
+    let control = guard.control();
     let acceptor = guard.acceptor();
     let first = acceptor.accept(ProbeTransport::new()).unwrap();
     let held = first.clone();
-    let connection = acceptor.take_connection().unwrap();
+    let connection = control.take_connection().unwrap();
     let session = Session::new(connection);
     assert!(matches!(
         acceptor.accept(ProbeTransport::new()),
@@ -55,7 +57,7 @@ fn receipts_outlive_slots_and_new_admissions_receive_fresh_identities() {
     assert_ne!(first.session(), second.session());
     assert!(matches!(held.end(), Some(ConnectionEnd::HostEnded)));
     assert!(second.end().is_none());
-    drop(acceptor.take_connection().unwrap());
+    drop(control.take_connection().unwrap());
     let third = acceptor.accept(ProbeTransport::new()).unwrap();
     assert_ne!(second.session(), third.session());
     guard.close();
@@ -97,7 +99,7 @@ fn unwinding_completes_pending_and_installed_receipts_exactly_once() {
     let second = acceptor.accept(second_transport).unwrap();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let guard = guard;
-        let _session = Session::new(guard.acceptor().take_connection().unwrap());
+        let _session = Session::new(guard.control().take_connection().unwrap());
         panic!("运行时展开故障注入");
     }));
     assert!(result.is_err());
@@ -163,6 +165,7 @@ fn pending_drop_faults_during_unwind_preserve_the_original_failure_and_all_recei
 fn concurrent_accept_and_stop_leave_no_unfinished_admission() {
     for _ in 0..64 {
         let guard = AdmissionGuard::new(NonZeroUsize::MIN).unwrap();
+        let control = guard.control();
         let acceptor = guard.acceptor();
         let start = Arc::new(Barrier::new(2));
         let worker_start = Arc::clone(&start);
@@ -172,7 +175,7 @@ fn concurrent_accept_and_stop_leave_no_unfinished_admission() {
             worker_acceptor.accept(ProbeTransport::new())
         });
         start.wait();
-        acceptor.stop();
+        control.stop();
         let result = worker.join().unwrap();
         guard.close();
         match result {

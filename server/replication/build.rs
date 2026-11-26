@@ -18,7 +18,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         .find_map(|line| line.strip_prefix("release: "));
     // 精确 Vec 容量的先验来自已核定的标准库实现，升级工具链时必须重新核定。
     if release != Some("1.97.1") {
-        return Err(format!("host 精确分配合同只核定 Rust 1.97.1，实际版本为 {release:?}").into());
+        return Err(
+            format!("replication 精确分配合同只核定 Rust 1.97.1，实际版本为 {release:?}").into(),
+        );
     }
     Ok(())
 }

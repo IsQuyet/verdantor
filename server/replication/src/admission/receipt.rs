@@ -10,7 +10,7 @@ use net::{ServerTransport, SessionId};
 
 use crate::DisconnectReason;
 
-/// 一条已接纳连接的终态；宿主最终运行结果仍由 `ServerExit` 表达。
+/// 一条已接纳连接的终态；宿主最终运行结果仍由外层运行报告表达。
 #[derive(Debug, Clone)]
 pub enum ConnectionEnd {
     /// 连接因自身的输入、交付或对端故障结束。

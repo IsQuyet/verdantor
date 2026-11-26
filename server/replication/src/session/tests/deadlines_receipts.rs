@@ -195,7 +195,7 @@ fn scoped_subscriber_preserves_acknowledgement_timeout_reason() {
     let records = records.lock().unwrap();
     let mut events = records
         .iter()
-        .filter(|record| record.contains("host.sync.receipt.result"));
+        .filter(|record| record.contains("replication.sync.receipt.result"));
     let event = events.next().expect("ACK 超时结果事件");
     assert!(event.contains("outcome=\"timed_out\""), "{event}");
     assert!(event.contains("error=TimedOut"));
