@@ -43,6 +43,13 @@ pub enum ResidencyError {
         /// 内容诊断。
         error: ContentRuleError,
     },
+    /// 外部只读存储恢复该 Chunk 失败，不以生成基线悄悄掩盖。
+    Load {
+        /// 失败的 Chunk。
+        key: ChunkKey,
+        /// 具体恢复失败诊断。
+        message: String,
+    },
     /// 发布批次重复声明同一个写目标。
     DuplicateUpdate {
         /// 重复的区域。
@@ -93,6 +100,9 @@ impl fmt::Display for ResidencyError {
             Self::SourceMismatch { key } => write!(formatter, "Chunk {key:?} 的生成来源不匹配"),
             Self::Generation { key, index, error } => {
                 write!(formatter, "Chunk {key:?} 的格 {index:?} 生成失败：{error}")
+            }
+            Self::Load { key, message } => {
+                write!(formatter, "Chunk {key:?} 恢复加载失败：{message}")
             }
             Self::DuplicateUpdate { key } => write!(formatter, "发布批次重复包含 {key:?}"),
             Self::NotResident { key } => write!(formatter, "发布目标 {key:?} 未驻留"),

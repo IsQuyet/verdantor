@@ -28,6 +28,7 @@ pub struct Residency<G: Generator + 'static> {
     pub(crate) generator: Arc<G>,
     pub(super) limits: ResidencyLimits,
     pub(super) owner: Arc<RunScope>,
+    pub(super) initial_published: CommitPoint,
     pub(super) published: CommitPoint,
     pub(super) next_serial: u64,
     pub(super) interests: HashMap<InterestId, Interest>,
@@ -91,6 +92,7 @@ impl<G: Generator + 'static> Residency<G> {
             generator,
             limits,
             owner,
+            initial_published: published,
             published,
             next_serial: 0,
             interests: HashMap::new(),
@@ -243,10 +245,11 @@ impl<G: Generator + 'static> Residency<G> {
         result
     }
 
-    // 当前恢复路径只有同一生成输入的基线；持久水位和载荷外观均不提供历史恢复能力。
-    // 兴趣接纳、候选发布与实际卸载共同消费这个加载器能力判断。
+    // 冷启起始切点及之前的快照可由同源基线或只读恢复器确定性重建（不含本世代细粒度 Brick 变更）；
+    // 本世代新编辑的快照仍受保护直到支持细粒度历史恢复。
     pub(super) fn can_reload(&self, snapshot: &ChunkSnapshot) -> bool {
-        snapshot.changed_at() == CommitPoint::baseline(self.run_id())
+        snapshot.changed_at().run() == self.run_id()
+            && snapshot.changed_at().seq().value() <= self.initial_published.seq().value()
             && snapshot.generation() == self.generator.input_id(snapshot.key().space())
             && snapshot.data().content().id() == self.generator.content().id()
     }

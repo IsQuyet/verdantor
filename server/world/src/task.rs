@@ -1,9 +1,9 @@
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use content::{ContentChunk, ContentRuleError};
 use space::ChunkKey;
 use voxel::ChunkIndex;
-use world_state::{GenerationId, WorldRun};
+use world_state::{ChunkSnapshot, GenerationId, WorldRun};
 use worldgen::Generator;
 
 #[cfg(feature = "profiling")]
@@ -87,6 +87,54 @@ impl<G: Generator> GenerationJob<G> {
         }
     }
 
+    /// 在计算线程上生成基线后，再经外部只读恢复器叠加已存差异。
+    ///
+    /// 生成或恢复失败均原样封装在完成结果中，由驻留所有者显式拒绝而非静默回退。
+    pub fn run_with<E, F>(self, scratch: &mut G::Scratch, restore: F) -> GenerationCompletion
+    where
+        E: fmt::Display,
+        F: FnOnce(ChunkKey, GenerationId, ContentChunk) -> Result<ChunkSnapshot, E>,
+    {
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(
+            target: "verdantor::profiling",
+            "world.generation.execute",
+            world_run = ?self.owner.run,
+            generation_owner_id = ?self.owner.diagnostic_id,
+            generation_serial = self.serial,
+            chunk = ?self.key,
+        )
+        .entered();
+        let output = match self.generator.chunk(self.key, scratch) {
+            Ok(baseline) => JobOutput::Restored(
+                restore(self.key, self.input, baseline).map_err(|error| error.to_string()),
+            ),
+            Err(error) => JobOutput::Generated(Err(error)),
+        };
+        #[cfg(feature = "profiling")]
+        tracing::info!(
+            target: "verdantor::profiling",
+            world_run = ?self.owner.run,
+            generation_owner_id = ?self.owner.diagnostic_id,
+            generation_serial = self.serial,
+            chunk = ?self.key,
+            outcome = match &output {
+                JobOutput::Restored(Ok(_)) => "restored",
+                JobOutput::Restored(Err(_)) => "load_failed",
+                JobOutput::Generated(_) => "generation_failed",
+                JobOutput::Cancelled => "cancelled",
+            },
+            "world.generation.execute.result",
+        );
+        GenerationCompletion {
+            owner: self.owner,
+            serial: self.serial,
+            key: self.key,
+            input: self.input,
+            result: output,
+        }
+    }
+
     /// 任务尚未执行时取消，用于任务队列拒绝接纳等情况。
     ///
     /// 返回值仍须交给驻留所有者，才能归还在途容量。
@@ -125,6 +173,7 @@ impl<G: Generator> GenerationJob<G> {
 #[derive(Debug, Clone)]
 pub(crate) enum JobOutput {
     Generated(Result<ContentChunk, (ChunkIndex, ContentRuleError)>),
+    Restored(Result<ChunkSnapshot, String>),
     Cancelled,
 }
 

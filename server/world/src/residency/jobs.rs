@@ -183,7 +183,7 @@ impl<G: Generator + 'static> Residency<G> {
             );
             return Ok(InstallOutcome::Stale);
         }
-        let result = match result {
+        let outcome = match result {
             JobOutput::Cancelled => {
                 self.slots.set_pending(key, WorkState::Queued);
                 #[cfg(feature = "profiling")]
@@ -197,9 +197,9 @@ impl<G: Generator + 'static> Residency<G> {
                 );
                 return Ok(InstallOutcome::Cancelled);
             }
-            JobOutput::Generated(result) => result,
+            JobOutput::Generated(result) => self.install_generated(key, input, result),
+            JobOutput::Restored(result) => self.install_restored(key, input, result),
         };
-        let outcome = self.install_generated(key, input, result);
         #[cfg(feature = "profiling")]
         trace_install_result(
             owner.run,
@@ -213,6 +213,50 @@ impl<G: Generator + 'static> Residency<G> {
             },
         );
         outcome.map_err(|(error, _)| error)
+    }
+
+    fn install_restored(
+        &mut self,
+        key: ChunkKey,
+        input: GenerationId,
+        result: Result<ChunkSnapshot, String>,
+    ) -> Result<InstallOutcome, (ResidencyError, &'static str)> {
+        if input != self.generator.input_id(key.space()) {
+            self.slots.set_pending(key, WorkState::Failed);
+            return Err((
+                ResidencyError::SourceMismatch { key },
+                "invalid_generation_input",
+            ));
+        }
+        let snapshot = match result {
+            Ok(snapshot) => snapshot,
+            Err(message) => {
+                self.slots.set_pending(key, WorkState::Failed);
+                return Err((ResidencyError::Load { key, message }, "load_failed"));
+            }
+        };
+        if snapshot.key() != key
+            || snapshot.changed_at().run() != self.owner.run
+            || snapshot.changed_at().seq().value() > self.published.seq().value()
+            || snapshot.generation() != input
+            || snapshot.data().content().id() != self.generator.content().id()
+        {
+            self.slots.set_pending(key, WorkState::Failed);
+            return Err((ResidencyError::SourceMismatch { key }, "restore_mismatch"));
+        }
+        if let Err(error) = self.slots.install(snapshot, self.limits) {
+            let label = if matches!(
+                &error,
+                ResidencyError::ResidentLimit { .. } | ResidencyError::PayloadLimit { .. }
+            ) {
+                "capacity_blocked"
+            } else {
+                "install_failed"
+            };
+            return Err((error, label));
+        }
+        self.register_interest_changes([key]);
+        Ok(InstallOutcome::Installed)
     }
 
     fn install_generated(

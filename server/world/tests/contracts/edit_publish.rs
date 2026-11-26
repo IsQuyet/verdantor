@@ -349,3 +349,96 @@ fn new_at_initializes_epoch_from_durable_seq_and_rejects_mismatched_run() {
         Lookup::NotResident
     ));
 }
+
+// 恢复加载可安装旧世代已耐久快照并支持卸载再载入，加载错误或越界快照必须显式拒绝。
+#[test]
+fn run_with_restores_disk_snapshot_and_rejects_invalid_or_failed_loads() {
+    use world_state::{BrickChanges, ChunkSnapshot, ColumnVersion, SavedWatermark};
+
+    let run2 = WorldRun {
+        world: WorldId::new(uuid::Uuid::from_u128(1)),
+        epoch: RunEpoch::FIRST.next().unwrap(),
+    };
+    let resumed = CommitPoint::new(run2, CommitSeq::new(10));
+    let generator = super::fixtures::generator();
+    let limits = super::fixtures::limits(16, 4, 4, 1_000_000);
+    let mut residency = Residency::new_at(run2, resumed, generator, limits).unwrap();
+    let bounds = accounting_bounds(0, 0);
+    let key = accounting_key(0);
+    residency
+        .set_interest(
+            InterestId(1),
+            bounds,
+            bounds,
+            0,
+            InterestOrder::RangeMidpoint,
+        )
+        .unwrap();
+
+    // 1. 恢复器返回错误时显式失败并标为 Failed，而非静默回退到生成基线。
+    let job = residency.load_requests(1).unwrap().pop().unwrap();
+    let mut scratch = worldgen::Scratch::default();
+    let completion = job.run_with(&mut scratch, |_, _, _| {
+        Err::<ChunkSnapshot, _>("读盘校验失败")
+    });
+    assert!(matches!(
+        residency.complete(completion),
+        Err(ResidencyError::Load { key: failed_key, ref message })
+            if failed_key == key && message == "读盘校验失败"
+    ));
+    assert!(residency.retry(key));
+
+    // 2. 越过当前已发布序号的未来快照被 SourceMismatch 拒绝。
+    let job = residency.load_requests(1).unwrap().pop().unwrap();
+    let completion = job.run_with(&mut scratch, |k, gen_id, baseline| {
+        let future = CommitSeq::new(11);
+        ChunkSnapshot::new(
+            k,
+            gen_id,
+            baseline,
+            [
+                ColumnVersion::BASELINE,
+                ColumnVersion::from_commit(future),
+                ColumnVersion::BASELINE,
+            ],
+            CommitPoint::new(run2, future),
+            BrickChanges::uniform(future),
+        )
+    });
+    assert_eq!(
+        residency.complete(completion),
+        Err(ResidencyError::SourceMismatch { key })
+    );
+    assert!(residency.retry(key));
+
+    // 3. 合法旧世代耐久快照可正常安装，且离开滞回并在耐久水位内可被卸载再恢复。
+    let job = residency.load_requests(1).unwrap().pop().unwrap();
+    let restored_seq = CommitSeq::new(7);
+    let completion = job.run_with(&mut scratch, |k, gen_id, baseline| {
+        ChunkSnapshot::new(
+            k,
+            gen_id,
+            baseline,
+            [
+                ColumnVersion::BASELINE,
+                ColumnVersion::from_commit(restored_seq),
+                ColumnVersion::BASELINE,
+            ],
+            CommitPoint::new(run2, restored_seq),
+            BrickChanges::uniform(restored_seq),
+        )
+    });
+    assert_eq!(
+        residency.complete(completion).unwrap(),
+        world::InstallOutcome::Installed
+    );
+    let Lookup::Known(snapshot) = residency.snapshot(key) else {
+        panic!("恢复快照应已驻留");
+    };
+    assert_eq!(snapshot.changed_at(), CommitPoint::new(run2, restored_seq));
+
+    residency.remove_interest(InterestId(1));
+    let saved = SavedWatermark::from_confirmed(resumed);
+    let evicted = residency.evict_saved(4, saved).unwrap();
+    assert_eq!(evicted, vec![key]);
+}
