@@ -6,7 +6,7 @@ use std::{
 
 use crate::error::TaskError;
 
-const USAGE: &str = "cargo xtask verify-package -p <package> --path <workspace-relative-path>...\ncargo xtask ast-grep [-p|--package <package>]\ncargo xtask source-loc [-p|--package <package>]\ncargo xtask profile doctor|run|capture --help\ncargo xtask issue note|prepare|export|index|search|create|link --help";
+const USAGE: &str = "cargo xtask verify-package -p <package> --path <workspace-relative-path>...\ncargo xtask static-check [-p|--package <package>]\ncargo xtask ast-grep [-p|--package <package>]\ncargo xtask source-loc [-p|--package <package>]\ncargo xtask profile doctor|run|capture --help\ncargo xtask issue note|prepare|export|index|search|create|link --help";
 
 #[derive(Debug, Eq, PartialEq)]
 struct CommandSpec {
@@ -20,6 +20,7 @@ enum Task {
         package: OsString,
         paths: Vec<OsString>,
     },
+    StaticCheck(Option<OsString>),
     AstGrep(Option<OsString>),
     SourceLoc(Option<OsString>),
     Profile(Vec<OsString>),
@@ -35,6 +36,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), TaskError> {
         Task::VerifyPackage { package, paths } => {
             run_commands(&workspace_root(), package_commands(&package, &paths))
         }
+        Task::StaticCheck(package) => run_static_check(&workspace_root(), package.as_deref()),
         Task::AstGrep(package) => {
             let workspace_root = workspace_root();
             let scan_path = crate::ast_grep::scan_path(&workspace_root, package.as_deref())
@@ -53,6 +55,23 @@ pub(super) fn run(args: &[OsString]) -> Result<(), TaskError> {
     }
 }
 
+fn run_static_check(workspace_root: &Path, package: Option<&OsStr>) -> Result<(), TaskError> {
+    let scan_path =
+        crate::ast_grep::scan_path(workspace_root, package).map_err(TaskError::StaticCheck)?;
+    let (before_source_loc, after_source_loc) = static_check_commands(package, &scan_path);
+    run_commands(workspace_root, before_source_loc)?;
+    if let Some(package) = package {
+        println!(
+            "运行 \"xtask\" \"source-loc\" \"-p\" \"{}\"",
+            package.to_string_lossy().escape_default()
+        );
+    } else {
+        println!("运行 \"xtask\" \"source-loc\"");
+    }
+    crate::source_loc::run(workspace_root, package).map_err(TaskError::SourceLoc)?;
+    run_commands(workspace_root, after_source_loc)
+}
+
 fn parse(args: &[OsString]) -> Result<Task, TaskError> {
     match args.first().and_then(|arg| arg.to_str()) {
         Some("--help" | "-h") if args.len() == 1 => Ok(Task::Help),
@@ -60,39 +79,28 @@ fn parse(args: &[OsString]) -> Result<Task, TaskError> {
             Ok(Task::Help)
         }
         Some("verify-package") => parse_verify_package(&args[1..]),
+        Some("static-check") => parse_optional_package(&args[1..], Task::StaticCheck),
         Some("profile") => Ok(Task::Profile(args[1..].to_vec())),
         Some("issue") => Ok(Task::Issue(args[1..].to_vec())),
-        Some("ast-grep") => parse_ast_grep(&args[1..]),
-        Some("source-loc") => parse_source_loc(&args[1..]),
+        Some("ast-grep") => parse_optional_package(&args[1..], Task::AstGrep),
+        Some("source-loc") => parse_optional_package(&args[1..], Task::SourceLoc),
         _ => Err(TaskError::InvalidInput(USAGE)),
     }
 }
 
-fn parse_source_loc(args: &[OsString]) -> Result<Task, TaskError> {
+fn parse_optional_package(
+    args: &[OsString],
+    build: fn(Option<OsString>) -> Task,
+) -> Result<Task, TaskError> {
     match args {
-        [] => Ok(Task::SourceLoc(None)),
+        [] => Ok(build(None)),
         [flag] if flag == "--help" || flag == "-h" => Ok(Task::Help),
         [flag, package] if flag == "-p" || flag == "--package" => {
             let package = package
                 .to_str()
                 .filter(|package| !package.is_empty() && !package.starts_with('-'))
                 .ok_or(TaskError::InvalidInput(USAGE))?;
-            Ok(Task::SourceLoc(Some(package.into())))
-        }
-        _ => Err(TaskError::InvalidInput(USAGE)),
-    }
-}
-
-fn parse_ast_grep(args: &[OsString]) -> Result<Task, TaskError> {
-    match args {
-        [] => Ok(Task::AstGrep(None)),
-        [flag] if flag == "--help" || flag == "-h" => Ok(Task::Help),
-        [flag, package] if flag == "-p" || flag == "--package" => {
-            let package = package
-                .to_str()
-                .filter(|package| !package.is_empty() && !package.starts_with('-'))
-                .ok_or(TaskError::InvalidInput(USAGE))?;
-            Ok(Task::AstGrep(Some(package.into())))
+            Ok(build(Some(package.into())))
         }
         _ => Err(TaskError::InvalidInput(USAGE)),
     }
@@ -198,6 +206,73 @@ fn package_commands(package: &OsStr, paths: &[OsString]) -> Vec<CommandSpec> {
     ]
 }
 
+fn static_check_commands(
+    package: Option<&OsStr>,
+    scan_path: &OsStr,
+) -> (Vec<CommandSpec>, Vec<CommandSpec>) {
+    let sort_args = if package.is_some() {
+        vec![
+            "sort".into(),
+            "--check".into(),
+            "--check-format".into(),
+            scan_path.to_owned(),
+        ]
+    } else {
+        vec![
+            "sort".into(),
+            "--workspace".into(),
+            "--check".into(),
+            "--check-format".into(),
+        ]
+    };
+    let mut manifest_args = vec![
+        "run".into(),
+        "--locked".into(),
+        "-p".into(),
+        "manifest-check".into(),
+    ];
+    if let Some(package) = package {
+        manifest_args.extend(["--".into(), "-p".into(), package.to_owned()]);
+    }
+    let mut before_source_loc = vec![
+        CommandSpec {
+            program: "cargo".into(),
+            args: sort_args,
+        },
+        CommandSpec {
+            program: "cargo".into(),
+            args: manifest_args,
+        },
+    ];
+    before_source_loc.extend(ast_grep_commands(scan_path));
+
+    let fmt_args = if let Some(package) = package {
+        vec![
+            "fmt".into(),
+            "-p".into(),
+            package.to_owned(),
+            "--check".into(),
+        ]
+    } else {
+        vec!["fmt".into(), "--all".into(), "--check".into()]
+    };
+    let mut diff_args = vec!["diff".into(), "--check".into()];
+    if package.is_some() {
+        diff_args.extend(["--".into(), scan_path.to_owned()]);
+    }
+    let after_source_loc = vec![
+        CommandSpec {
+            program: "cargo".into(),
+            args: fmt_args,
+        },
+        CommandSpec {
+            program: "git".into(),
+            args: diff_args,
+        },
+    ];
+    (before_source_loc, after_source_loc)
+}
+
 fn ast_grep_commands(scan_path: &OsStr) -> Vec<CommandSpec> {
     vec![
         CommandSpec {
@@ -300,6 +375,94 @@ mod tests {
             commands[4].args,
             ["diff", "--check", "--", "tools/xtask/src/main.rs"]
         );
+    }
+
+    // static-check 支持全 workspace 与单 package 模式，且两种模式保持相同检查维度与顺序。
+    #[test]
+    fn static_check_commands_keep_the_same_dimensions_across_workspace_and_package_modes() {
+        let (workspace_before, workspace_after) = static_check_commands(None, OsStr::new("."));
+        assert_eq!(workspace_before.len(), 4);
+        assert_eq!(
+            workspace_before[0].args,
+            ["sort", "--workspace", "--check", "--check-format"]
+        );
+        assert_eq!(
+            workspace_before[1].args,
+            ["run", "--locked", "-p", "manifest-check"]
+        );
+        assert_eq!(
+            workspace_before[2].args,
+            ["test", "--config", "sgconfig.yml"]
+        );
+        assert_eq!(
+            workspace_before[3].args,
+            ["scan", "--config", "sgconfig.yml", "."]
+        );
+        assert_eq!(workspace_after.len(), 2);
+        assert_eq!(workspace_after[0].args, ["fmt", "--all", "--check"]);
+        assert_eq!(workspace_after[1].args, ["diff", "--check"]);
+
+        let (package_before, package_after) =
+            static_check_commands(Some(OsStr::new("space")), OsStr::new("crates/space"));
+        assert_eq!(package_before.len(), 4);
+        assert_eq!(
+            package_before[0].args,
+            ["sort", "--check", "--check-format", "crates/space"]
+        );
+        assert_eq!(
+            package_before[1].args,
+            [
+                "run",
+                "--locked",
+                "-p",
+                "manifest-check",
+                "--",
+                "-p",
+                "space"
+            ]
+        );
+        assert_eq!(package_before[2].args, ["test", "--config", "sgconfig.yml"]);
+        assert_eq!(
+            package_before[3].args,
+            ["scan", "--config", "sgconfig.yml", "crates/space"]
+        );
+        assert_eq!(package_after.len(), 2);
+        assert_eq!(package_after[0].args, ["fmt", "-p", "space", "--check"]);
+        assert_eq!(
+            package_after[1].args,
+            ["diff", "--check", "--", "crates/space"]
+        );
+    }
+
+    // static-check 支持默认全 workspace 与可选 package 筛选，并拒绝缺值、重复参数和未知参数。
+    #[test]
+    fn static_check_package_arguments_are_optional_and_unambiguous() {
+        assert!(matches!(
+            parse(&["static-check".into()]),
+            Ok(Task::StaticCheck(None))
+        ));
+        for flag in ["-p", "--package"] {
+            assert!(matches!(
+                parse(&["static-check".into(), flag.into(), "space".into()]),
+                Ok(Task::StaticCheck(Some(package))) if package == "space"
+            ));
+        }
+        assert!(matches!(
+            parse(&["static-check".into(), "--help".into()]),
+            Ok(Task::Help)
+        ));
+        assert!(parse(&["static-check".into(), "-p".into()]).is_err());
+        assert!(
+            parse(&[
+                "static-check".into(),
+                "-p".into(),
+                "space".into(),
+                "--package".into(),
+                "mesh".into()
+            ])
+            .is_err()
+        );
+        assert!(parse(&["static-check".into(), "--unknown".into()]).is_err());
     }
 
     // ast-grep 规则回归始终先运行，扫描路径由 package 选择决定。

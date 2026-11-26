@@ -7,6 +7,7 @@ pub(super) enum TaskError {
     Issue(String),
     AstGrep(String),
     SourceLoc(String),
+    StaticCheck(String),
     IssueCreateUncertain {
         detail: String,
     },
@@ -57,7 +58,8 @@ impl fmt::Display for TaskError {
             Self::Profiling(message)
             | Self::Issue(message)
             | Self::AstGrep(message)
-            | Self::SourceLoc(message) => formatter.write_str(message),
+            | Self::SourceLoc(message)
+            | Self::StaticCheck(message) => formatter.write_str(message),
             Self::IssueCreateUncertain { detail } => write!(
                 formatter,
                 "创建结果不确定：{detail}；输入已保留，请先查证远端，未自动重试"
@@ -106,6 +108,7 @@ impl Error for TaskError {
             | Self::Issue(_)
             | Self::AstGrep(_)
             | Self::SourceLoc(_)
+            | Self::StaticCheck(_)
             | Self::IssueCreateUncertain { .. }
             | Self::IssueCreatedUnverified { .. }
             | Self::IssueRemoteSucceededLocalFailed { .. }
