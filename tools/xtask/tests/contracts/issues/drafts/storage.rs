@@ -4,7 +4,7 @@ use serde_json::json;
 
 use super::{
     super::support::{Fixture, stderr},
-    support::{managed, read_json},
+    support::read_json,
 };
 
 // 手工替换的 Markdown 文件在索引重建时保持原样，不覆盖非本事项生成的文件。
@@ -84,6 +84,8 @@ fn invalid_directory_and_unowned_index_are_preserved() {
 #[test]
 fn failed_markdown_replacement_retains_saved_json_for_recovery() {
     use std::os::windows::fs::OpenOptionsExt;
+
+    use super::support::managed;
 
     let fixture = Fixture::new("ok");
     let draft = fixture.export_draft("none", &[]);
