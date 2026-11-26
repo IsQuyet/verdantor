@@ -1,0 +1,16 @@
+//! 体素编辑命令、共存放置规则、自动读写集追踪与写集复核合并。
+//!
+//! 本 crate 保持纯领域逻辑，不依赖 Bevy、网络或文件 I/O，供服务端权威执行
+//! 与客户端预测共用同一套规则。
+
+mod candidate;
+mod command;
+mod error;
+mod evaluate;
+mod identity;
+
+pub use candidate::{EditCandidate, EditPreparation, MergedChunk};
+pub use command::{EditCommand, EditContent, EditMode, EditShape, Precondition};
+pub use error::{EditError, RevalidateError};
+pub use evaluate::{ChunkSource, evaluate_command};
+pub use identity::OpId;
