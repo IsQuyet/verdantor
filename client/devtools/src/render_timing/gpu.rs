@@ -56,18 +56,18 @@ impl QuerySlot {
         let raw = device.wgpu_device();
         Self {
             queries: raw.create_query_set(&wgpu::QuerySetDescriptor {
-                label: Some("developer_tools_frame_timestamps"),
+                label: Some("devtools_frame_timestamps"),
                 ty: wgpu::QueryType::Timestamp,
                 count: QUERY_COUNT,
             }),
             resolve: raw.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("developer_tools_timestamp_resolve"),
+                label: Some("devtools_timestamp_resolve"),
                 size: RESULT_BYTES,
                 usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             }),
             readback: raw.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("developer_tools_timestamp_readback"),
+                label: Some("devtools_timestamp_readback"),
                 size: RESULT_BYTES,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
@@ -254,11 +254,11 @@ fn begin_graph(
     });
     slot.completion.store(MAP_PENDING, Ordering::Relaxed);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("developer_tools_graph_begin"),
+        label: Some("devtools_graph_begin"),
     });
     encoder.write_timestamp(&slot.queries, 0);
     // 不提前提交这个空 marker，避免把后续 CPU 编码空等装进 GPU 区间。
-    pending.push_encoder(encoder, "developer_tools_graph_begin");
+    pending.push_encoder(encoder, "devtools_graph_begin");
     pool.recording_slot = Some(index);
 }
 
@@ -282,10 +282,10 @@ fn mark_draw_end(
     // 此检查只能发现明显的提前 flush，不把长度当作任意第三方 submit 的完整证明。
     sample.pending_intact = !pending.is_empty();
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("developer_tools_draw_end"),
+        label: Some("devtools_draw_end"),
     });
     encoder.write_timestamp(&slot.queries, 1);
-    pending.push_encoder(encoder, "developer_tools_draw_end");
+    pending.push_encoder(encoder, "devtools_draw_end");
     sample.draw_recorded = true;
     slot.state = SlotState::Recording(sample);
 }
@@ -315,7 +315,7 @@ fn end_graph_and_submit(
         return;
     };
     let mut resolve = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("developer_tools_graph_end_resolve"),
+        label: Some("devtools_graph_end_resolve"),
     });
     if !sample.draw_recorded {
         // 只为使 resolve 的三个 query 均已写入，缺失的 draw 边界仍报告缺样。
@@ -326,7 +326,7 @@ fn end_graph_and_submit(
 
     // 与 Bevy 的 Tracy 初始化一致，resolve / copy 分 encoder，仍在同次 submit 中。
     let mut copy = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("developer_tools_timestamp_copy"),
+        label: Some("devtools_timestamp_copy"),
     });
     copy.copy_buffer_to_buffer(&slot.resolve, 0, &slot.readback, 0, RESULT_BYTES);
     let completion = Arc::clone(&slot.completion);
@@ -341,8 +341,8 @@ fn end_graph_and_submit(
         );
     });
     slot.state = SlotState::MapPending(sample);
-    pending.push_encoder(resolve, "developer_tools_graph_end_resolve");
-    pending.push_encoder(copy, "developer_tools_timestamp_copy");
+    pending.push_encoder(resolve, "devtools_graph_end_resolve");
+    pending.push_encoder(copy, "devtools_timestamp_copy");
     // finish 会恢复各 encoder 原有顺序。不能只提交自己的尾 marker 而越过已有 Pending。
     queue.submit(pending.finish());
 }
