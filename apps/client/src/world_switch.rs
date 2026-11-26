@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     num::{NonZeroUsize, TryFromIntError},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use bevy::{
@@ -213,22 +213,34 @@ fn key_pressed(world: &World, key: KeyCode) -> bool {
 
 fn finish_loading(world: &mut World, started: Instant, now: Instant) -> Option<WorldSwitch> {
     let mut runtime = world.resource_mut::<ClientRuntime>();
-    if let Some(reason) = runtime.take_fault() {
-        return Some(retire(world, Err(reason)));
+    let outcome = loading_outcome(
+        runtime.take_fault(),
+        runtime.has_scene_result(),
+        now.duration_since(started),
+    )?;
+    Some(match outcome {
+        Ok(()) => WorldSwitch::Active,
+        Err(reason) => retire(world, Err(reason)),
+    })
+}
+
+fn loading_outcome(
+    fault: Option<String>,
+    has_scene_result: bool,
+    elapsed: Duration,
+) -> Option<Result<(), String>> {
+    if let Some(reason) = fault {
+        Some(Err(reason))
+    } else if has_scene_result {
+        Some(Ok(()))
+    } else if elapsed >= RESTART_LOAD_TIMEOUT {
+        Some(Err(format!(
+            "{} 秒内未获得新世界的首个确认场景结果",
+            RESTART_LOAD_TIMEOUT.as_secs()
+        )))
+    } else {
+        None
     }
-    if runtime.has_scene_result() {
-        return Some(WorldSwitch::Active);
-    }
-    if now.duration_since(started) >= RESTART_LOAD_TIMEOUT {
-        return Some(retire(
-            world,
-            Err(format!(
-                "{} 秒内未获得新世界的首个确认场景结果",
-                RESTART_LOAD_TIMEOUT.as_secs()
-            )),
-        ));
-    }
-    None
 }
 
 fn retire(world: &mut World, mut outcome: Result<NaturalView, String>) -> WorldSwitch {
@@ -366,5 +378,75 @@ fn advance(
                 _scene: None,
             },
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 确认中的 Esc 先于同帧 Enter 生效，退出路径看不到已消费的 Esc。
+    #[test]
+    fn escape_cancels_confirmation_before_enter_without_a_world() {
+        use bevy::ecs::schedule::SingleThreadedExecutor;
+
+        let mut app = App::new();
+        crate::input::install(&mut app);
+        app.add_message::<RestartConfirmed>()
+            .add_message::<WindowCloseRequested>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .insert_resource(WorldSwitch::Confirming)
+            .add_systems(PreUpdate, transition.after(ProjectGameInput))
+            .edit_schedule(PreUpdate, |schedule| {
+                schedule.set_executor(SingleThreadedExecutor::new());
+            });
+        app.world_mut().spawn((
+            Window {
+                focused: true,
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::Escape);
+            keys.press(KeyCode::Enter);
+        }
+        app.update();
+        assert!(matches!(
+            app.world().resource::<WorldSwitch>(),
+            WorldSwitch::Active
+        ));
+        assert!(
+            !app.world()
+                .resource::<ButtonInput<KeyCode>>()
+                .just_pressed(KeyCode::Escape)
+        );
+    }
+
+    // 未取得场景结果时允许等到期限前，达到期限即产生明确的终止原因。
+    #[test]
+    fn loading_without_a_result_fails_at_the_deadline() {
+        let before = RESTART_LOAD_TIMEOUT
+            .checked_sub(Duration::from_nanos(1))
+            .unwrap();
+        assert_eq!(loading_outcome(None, false, before), None);
+        assert!(matches!(
+            loading_outcome(None, false, RESTART_LOAD_TIMEOUT),
+            Some(Err(reason)) if reason.contains("未获得新世界的首个确认场景结果")
+        ));
+    }
+
+    // 同时观察到完成与到期时采用已完成结果，实际故障则优先交回原原因。
+    #[test]
+    fn loading_applies_fault_result_and_deadline_in_order() {
+        assert_eq!(
+            loading_outcome(None, true, RESTART_LOAD_TIMEOUT),
+            Some(Ok(()))
+        );
+        assert_eq!(
+            loading_outcome(Some("场景故障".into()), true, RESTART_LOAD_TIMEOUT),
+            Some(Err("场景故障".into()))
+        );
     }
 }

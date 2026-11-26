@@ -15,20 +15,23 @@ use replica::ClientSession;
 use world_state::{RunEpoch, WorldRun};
 
 use super::{
-    headless::{APPLICATION_RUN, headless_integrated, settled_memory_inventory},
+    headless::{APPLICATION_RUN, headless_integrated},
     waiting::{WaitGuard, WaitState},
 };
 use crate::{
     application::finish_shutdown,
     config::{ContentInput, Options, ViewDistance},
+    error::StartupError,
     retirement::RetirementWorker,
     runtime::{ClientRuntime, ClientWork, GROUP, ShutdownReport},
-    startup::start,
+    startup::{Integrated, WorldFactory, start, start_with_step_terrain},
     world_owner::WorldOwner,
     world_switch::{self, RESTART_KEY, RestartConfirmed, WorldScene, WorldSwitch},
 };
 
-fn fixture() -> (
+fn fixture(
+    start_world: fn(&Options) -> Result<(WorldFactory, Integrated), StartupError>,
+) -> (
     App,
     WorldOwner,
     mpsc::Receiver<ShutdownReport>,
@@ -41,7 +44,7 @@ fn fixture() -> (
         view_distance: ViewDistance::new(16.0).unwrap(),
         ..Options::parse([]).unwrap().unwrap()
     };
-    let (factory, mut integrated) = start(&options).unwrap();
+    let (factory, mut integrated) = start_world(&options).unwrap();
     integrated.display.set_mode(NaturalView::RawCubes).unwrap();
     let (mut app, host, completed) = headless_integrated(App::new(), &options, integrated);
     let (worker, release) = RetirementWorker::start_paused().unwrap();
@@ -82,37 +85,50 @@ fn count_navigation(mut frames: ResMut<NavigationFrames>) {
     frames.0 += 1;
 }
 
-fn await_settled_run(app: &mut App) -> WorldRun {
-    let mut wait = WaitGuard::new("临时世界确认与显示", Duration::from_secs(30));
+#[track_caller]
+fn await_switch(app: &mut App, label: &'static str, ready: impl Fn(&World) -> bool) {
+    let mut wait = WaitGuard::new(label, Duration::from_secs(30));
     loop {
-        if let Some(run) = settled_memory_inventory(app)
-            .filter(|inventory| {
-                inventory.nonempty != 0
-                    && matches!(app.world().resource::<WorldSwitch>(), WorldSwitch::Active)
-            })
-            .and_then(|_| app.world().resource::<ClientSession>().replica(GROUP))
-            .map(replica::Replica::run_id)
-        {
-            return run;
-        }
-        let state = if matches!(
-            app.world().resource::<WorldSwitch>(),
-            WorldSwitch::Failed { .. }
-        ) || app.should_exit().is_some()
-        {
-            WaitState::Failed("世界流水提前结束".to_owned())
+        let world = app.world();
+        let phase = world.resource::<WorldSwitch>();
+        let runtime = world.resource::<ClientRuntime>();
+        let replica = world
+            .get_resource::<ClientSession>()
+            .and_then(|session| session.replica(GROUP));
+        let scene = world.get_resource::<NaturalScene>();
+        let state = if let WorldSwitch::Failed { reason, .. } = phase {
+            WaitState::Failed(reason.clone())
+        } else if let Some(exit) = app.should_exit() {
+            WaitState::Failed(format!("应用已退出：{exit:?}"))
+        } else if ready(world) {
+            WaitState::Ready
         } else {
             WaitState::Pending
         };
-        wait.check(Instant::now(), state, || {
-            app.world()
-                .resource::<ClientRuntime>()
-                .display()
-                .map(render::NaturalDisplay::stats)
-        });
+        if wait.check(Instant::now(), state, || {
+            (
+                phase.notice().map(std::borrow::Cow::into_owned),
+                replica.map(|r| (r.run_id(), r.confirmed().len())),
+                runtime.display().map(render::NaturalDisplay::stats),
+                scene.map(NaturalScene::stats),
+            )
+        }) {
+            return;
+        }
         app.update();
         thread::yield_now();
     }
+}
+
+fn confirmed_run(world: &World) -> Option<WorldRun> {
+    let replica = world.get_resource::<ClientSession>()?.replica(GROUP)?;
+    replica.confirmed().at().map(world_state::CommitPoint::run)
+}
+
+fn has_visible_scene(world: &World) -> bool {
+    world
+        .get_resource::<NaturalScene>()
+        .is_some_and(|scene| scene.stats().visible_meshes != 0)
 }
 
 fn await_retired(app: &mut App) {
@@ -137,26 +153,27 @@ fn await_retired(app: &mut App) {
 #[test]
 fn confirmed_restart_pauses_navigation_and_replaces_the_world_in_the_same_app() {
     let _application = APPLICATION_RUN.lock().unwrap();
-    let (mut app, owner, completed, release) = fixture();
+    let (mut app, owner, completed, release) = fixture(start_with_step_terrain);
     app.init_resource::<NavigationFrames>();
     app.add_systems(Update, count_navigation.in_set(ClientWork::Navigate));
-    let old_run = await_settled_run(&mut app);
-    let old_frames = app.world().resource::<NavigationFrames>().0;
-    assert!(old_frames > 0);
+    // 首帧由正式客户端建立订阅；取消路径不等待任何确认或显示。
+    app.update();
+    let session = app.world().resource::<ClientSession>();
+    let old_session = session.id();
+    let old_run = session.replica(GROUP).unwrap().run_id();
 
     tap(&mut app, RESTART_KEY);
     assert!(title(&mut app).contains("Enter 确认 / Esc 取消"));
     tap(&mut app, KeyCode::Escape);
     assert!(app.should_exit().is_none());
     assert!(title(&mut app).contains("重开临时世界"));
-    assert_eq!(
-        app.world()
-            .resource::<ClientSession>()
-            .replica(GROUP)
-            .unwrap()
-            .run_id(),
-        old_run
-    );
+    let session = app.world().resource::<ClientSession>();
+    assert_eq!(session.id(), old_session);
+    assert_eq!(session.replica(GROUP).unwrap().run_id(), old_run);
+
+    await_switch(&mut app, "旧世界首个可见场景", has_visible_scene);
+    assert_eq!(confirmed_run(app.world()), Some(old_run));
+    assert!(app.world().resource::<NavigationFrames>().0 > 0);
 
     tap(&mut app, RESTART_KEY);
     let before_confirm = app.world().resource::<NavigationFrames>().0;
@@ -171,16 +188,30 @@ fn confirmed_restart_pauses_navigation_and_replaces_the_world_in_the_same_app() 
         app.world().resource::<WorldSwitch>(),
         WorldSwitch::Retiring(_)
     ));
+    // 在 CPU 完成凭证尚未送达时，新的确认也不得推进世界装配。
+    confirm(&mut app);
+    app.update();
+    assert!(matches!(
+        app.world().resource::<WorldSwitch>(),
+        WorldSwitch::Retiring(_)
+    ));
+    assert!(!app.world().contains_resource::<ClientSession>());
+
     release.send(()).unwrap();
     await_retired(&mut app);
-    confirm(&mut app);
     app.update();
     assert!(matches!(
         app.world().resource::<WorldSwitch>(),
         WorldSwitch::Starting
     ));
     assert!(!app.world().contains_resource::<ClientSession>());
-    let new_run = await_settled_run(&mut app);
+    await_switch(
+        &mut app,
+        "新世界采用首个场景结果后解除加载",
+        |world| matches!(world.resource::<WorldSwitch>(), WorldSwitch::Active),
+    );
+    assert!(app.world().resource::<ClientRuntime>().has_scene_result());
+    let new_run = confirmed_run(app.world()).unwrap();
     assert_ne!(new_run.world, old_run.world);
     assert_eq!(new_run.epoch, RunEpoch::FIRST);
     assert_eq!(
@@ -222,7 +253,7 @@ fn aim_at_empty_sky(phase: Res<WorldSwitch>, mut frame: ResMut<crate::camera::Ca
 #[test]
 fn an_empty_confirmed_scene_result_finishes_loading() {
     let _application = APPLICATION_RUN.lock().unwrap();
-    let (mut app, owner, completed, release) = fixture();
+    let (mut app, owner, completed, release) = fixture(start);
     app.add_systems(
         Update,
         aim_at_empty_sky
@@ -231,14 +262,9 @@ fn an_empty_confirmed_scene_result_finishes_loading() {
     );
     attach_replacement(&mut app, &owner, &release);
     assert!(title(&mut app).contains("正在加载新世界"));
-    let mut wait = WaitGuard::new("等待天空首个空结果", Duration::from_secs(30));
-    while !matches!(app.world().resource::<WorldSwitch>(), WorldSwitch::Active) {
-        wait.check(Instant::now(), WaitState::Pending, || {
-            app.world().resource::<ClientRuntime>().has_scene_result()
-        });
-        app.update();
-        thread::yield_now();
-    }
+    await_switch(&mut app, "天空首个空结果解除加载", |world| {
+        matches!(world.resource::<WorldSwitch>(), WorldSwitch::Active)
+    });
     assert!(app.world().resource::<ClientRuntime>().has_scene_result());
     assert_eq!(
         app.world()
@@ -256,7 +282,7 @@ fn an_empty_confirmed_scene_result_finishes_loading() {
 #[test]
 fn loading_fault_keeps_exit_available_and_reports_its_cause() {
     let _application = APPLICATION_RUN.lock().unwrap();
-    let (mut app, owner, completed, release) = fixture();
+    let (mut app, owner, completed, release) = fixture(start);
     attach_replacement(&mut app, &owner, &release);
     app.add_systems(
         Update,
@@ -293,7 +319,7 @@ fn loading_fault_keeps_exit_available_and_reports_its_cause() {
 #[test]
 fn a_primary_window_close_wins_over_a_same_frame_confirmation() {
     let _application = APPLICATION_RUN.lock().unwrap();
-    let (mut app, owner, completed, release) = fixture();
+    let (mut app, owner, completed, release) = fixture(start);
     release.send(()).unwrap();
     let window = app
         .world_mut()
@@ -330,7 +356,7 @@ fn enable_window_close(app: &mut App) -> Entity {
 #[test]
 fn closing_during_retirement_leaves_ready_cpu_result_for_shutdown() {
     let _application = APPLICATION_RUN.lock().unwrap();
-    let (mut app, owner, completed, release) = fixture();
+    let (mut app, owner, completed, release) = fixture(start);
     let window = enable_window_close(&mut app);
     confirm(&mut app);
     app.update();
@@ -357,7 +383,7 @@ fn closing_during_retirement_leaves_ready_cpu_result_for_shutdown() {
 fn closing_the_primary_window_prevents_launch_and_attachment() {
     let _application = APPLICATION_RUN.lock().unwrap();
     for start_before_close in [false, true] {
-        let (mut app, owner, completed, release) = fixture();
+        let (mut app, owner, completed, release) = fixture(start);
         let window = enable_window_close(&mut app);
         confirm(&mut app);
         app.update();
@@ -396,7 +422,7 @@ fn closing_the_primary_window_prevents_launch_and_attachment() {
 fn exiting_during_retirement_joins_the_cpu_worker_after_the_world_is_gone() {
     let _application = APPLICATION_RUN.lock().unwrap();
     for unwind in [false, true] {
-        let (mut app, owner, completed, release) = fixture();
+        let (mut app, owner, completed, release) = fixture(start);
         confirm(&mut app);
         let (retiring, stage) = mpsc::channel();
         app.set_runner(move |mut app| {

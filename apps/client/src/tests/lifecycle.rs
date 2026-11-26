@@ -30,7 +30,7 @@ use crate::{
         required_input_halo_chunks, window_title,
     },
     runtime::{ClientRuntime, ShutdownReport},
-    startup::start,
+    startup::{start, start_with_step_terrain},
 };
 
 use super::{
@@ -129,7 +129,11 @@ fn app_unwinding_preserves_the_shutdown_receipt_for_external_waiting() {
 }
 
 fn headless(mesher: NaturalView) -> (App, ServerHandle, mpsc::Receiver<ShutdownReport>) {
-    let options = Options {
+    headless_options(&lifecycle_options(mesher))
+}
+
+fn lifecycle_options(mesher: NaturalView) -> Options {
+    Options {
         content: ContentInput::Packs(vec![
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../content/verdantor.base"),
         ]),
@@ -139,8 +143,7 @@ fn headless(mesher: NaturalView) -> (App, ServerHandle, mpsc::Receiver<ShutdownR
         mesher,
         shading: ShadingMode::Content,
         ..Options::parse([]).unwrap().unwrap()
-    };
-    headless_options(&options)
+    }
 }
 
 fn headless_options(options: &Options) -> (App, ServerHandle, mpsc::Receiver<ShutdownReport>) {
@@ -258,9 +261,26 @@ fn await_mode(app: &mut App, mode: NaturalView) {
                 ),
             )
         }) {
-            assert_scene_assets(app, mode);
             break;
         }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[track_caller]
+fn await_client_checkpoint(app: &mut App, label: &'static str, ready: impl Fn(&World) -> bool) {
+    let mut wait = WaitGuard::new(label, LIFECYCLE_WAIT);
+    loop {
+        let world = app.world();
+        if wait.check(Instant::now(), wait_state(app, ready(world)), || {
+            world.resource::<ClientRuntime>().flow_snapshot(
+                world.resource::<ClientSession>(),
+                world.get_resource::<NaturalScene>(),
+            )
+        }) {
+            return;
+        }
+        app.update();
         thread::sleep(Duration::from_millis(1));
     }
 }
@@ -494,13 +514,10 @@ fn hotkeys_switch_real_display_payloads_and_preserve_the_confirmed_world() {
     let _application = APPLICATION_RUN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut options = Options::parse(["--mesher", "cubes"].map(OsString::from))
+    let parsed = Options::parse(["--mesher", "cubes"].map(OsString::from))
         .unwrap()
         .unwrap();
-    options.content = ContentInput::Packs(vec![
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../content/verdantor.base"),
-    ]);
-    options.view_distance = ViewDistance::new(f64::from(CHUNK_EDGE_U8) * CELL_EDGE_METERS).unwrap();
+    let options = lifecycle_options(parsed.mesher);
     assert_eq!(options.shading, ShadingMode::Content);
     assert_eq!(options.view_distance.radius(), 1);
     assert_eq!(options.view_distance.display_chunks(), 27);
@@ -508,6 +525,7 @@ fn hotkeys_switch_real_display_payloads_and_preserve_the_confirmed_world() {
     let (mut app, host, completed) = headless_options(&options);
     await_position(&mut app, [0; 3]);
     await_mode(&mut app, NaturalView::RawCubes);
+    assert_scene_assets(&mut app, NaturalView::RawCubes);
     let confirmed = Arc::clone(
         app.world()
             .resource::<ClientSession>()
@@ -569,6 +587,7 @@ fn hotkeys_switch_real_display_payloads_and_preserve_the_confirmed_world() {
                 .all(|group| app.world().get_entity(group.entity).is_err())
         );
         await_mode(&mut app, mode);
+        assert_scene_assets(&mut app, mode);
         for group in old_groups {
             assert_reclaimed_group(app.world(), &group);
         }
@@ -784,8 +803,22 @@ fn a_host_batch_timeout_reconnects_the_formal_client_without_restarting_the_worl
     ));
     // 此时客户端仍持旧资源；先让正式 Receive 观察终态，再由下一帧恢复系统替换。
     assert_eq!(app.world().resource::<ClientSession>().id(), original);
-    await_position(&mut app, [0; 3]);
-    await_mode(&mut app, options.mesher);
+    await_client_checkpoint(
+        &mut app,
+        "宿主超期后采用新会话的确认投影",
+        |world| {
+            let session = world.resource::<ClientSession>();
+            let runtime = world.resource::<ClientRuntime>();
+            session.id() != original
+                && runtime
+                    .flow_snapshot(session, world.get_resource::<NaturalScene>())
+                    .is_some_and(|flow| {
+                        flow.applied_projection_session.as_ref() == Some(&flow.current_session)
+                            && flow.recovery_stage == crate::developer_tools::RecoveryStage::Online
+                            && flow.scene_nonempty_groups != 0
+                    })
+        },
+    );
     let session = app.world().resource::<ClientSession>();
     assert_ne!(session.id(), original);
     let view = session.replica(GroupId(0)).unwrap().confirmed();
@@ -1353,23 +1386,39 @@ fn camera_movement_updates_scenes_from_confirmed_data_in_the_same_subscription()
     assert!(released_content.upgrade().is_none());
 }
 
+fn confirmed_display_ticket(world: &World, key: ChunkKey) -> Option<render::DisplayTicket> {
+    let display = world.resource::<ClientRuntime>().display()?;
+    let confirmed = world
+        .resource::<ClientSession>()
+        .replica(GroupId(0))?
+        .confirmed();
+    let voxel::Lookup::Known(record) = display.displayed(key) else {
+        return None;
+    };
+    let nonempty = match record.mesh().as_ref() {
+        DisplayMesh::Surface(mesh) => !mesh.geometry().indices().is_empty(),
+        DisplayMesh::RawCubes(mesh) => !mesh.geometry().indices().is_empty(),
+    };
+    (nonempty
+        && record.sources().matches(|key| confirmed.snapshot(key))
+        && display.issue(key).is_none())
+    .then(|| record.ticket())
+}
+
 // 静止客户端实际丢弃后进入缺失等待，相同来源补齐保留显示票号并完成交接。
 #[test]
 fn stationary_discard_and_refill_reuse_the_confirmed_display() {
     let _application = APPLICATION_RUN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (mut app, host, completed) = headless(NaturalView::default());
-    await_position(&mut app, [0; 3]);
-    await_mode(&mut app, NaturalView::default());
-    let (discarded, ticket) = {
-        let display = app.world().resource::<ClientRuntime>().display().unwrap();
-        let key = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
-        let voxel::Lookup::Known(record) = display.displayed(key) else {
-            panic!("已完成的中心目标必须有 CPU 来源");
-        };
-        (key, record.ticket())
-    };
+    let options = lifecycle_options(NaturalView::default());
+    let (_, integrated) = start_with_step_terrain(&options).unwrap();
+    let (mut app, host, completed) = headless_integrated(App::new(), &options, integrated);
+    let discarded = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+    await_client_checkpoint(&mut app, "中心区块的同源非空显示", |world| {
+        confirmed_display_ticket(world, discarded).is_some()
+    });
+    let ticket = confirmed_display_ticket(app.world(), discarded).unwrap();
     assert_eq!(
         app.world_mut()
             .resource_mut::<ClientSession>()
@@ -1394,22 +1443,13 @@ fn stationary_discard_and_refill_reuse_the_confirmed_display() {
             Some(render::DisplayIssue::MissingInput { key: discarded })
         );
     }
-    await_position(&mut app, [0; 3]);
-    await_mode(&mut app, NaturalView::default());
-    {
-        let view = app
-            .world()
-            .resource::<ClientSession>()
-            .replica(GroupId(0))
-            .unwrap()
-            .confirmed();
-        let display = app.world().resource::<ClientRuntime>().display().unwrap();
-        let voxel::Lookup::Known(record) = display.displayed(discarded) else {
-            panic!("补齐后保留非空显示");
-        };
-        assert!(record.sources().matches(|key| view.snapshot(key)));
-        assert_eq!(record.ticket(), ticket);
-    }
+    await_client_checkpoint(&mut app, "中心区块同源回填", |world| {
+        confirmed_display_ticket(world, discarded).is_some()
+    });
+    assert_eq!(
+        confirmed_display_ticket(app.world(), discarded),
+        Some(ticket)
+    );
     host.request_stop();
     drop(app);
     let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();

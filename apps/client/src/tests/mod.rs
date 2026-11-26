@@ -5,6 +5,7 @@ mod lifecycle;
 #[cfg(feature = "profiling")]
 mod profiling;
 mod support;
+pub(crate) mod terrain;
 mod waiting;
 mod world_switch;
 mod world_switch_gpu;

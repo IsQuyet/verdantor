@@ -19,7 +19,7 @@ use render::{DisplayLimits, NaturalDisplay, NaturalView};
 use replica::{ClientLimits, ClientSession, ReplicaLimits};
 use world::ResidencyLimits;
 use world_state::{RunEpoch, WorldId, WorldRun};
-use worldgen::{TerrainBindings, TerrainGenerator, TerrainParameters};
+use worldgen::{Generator, TerrainBindings, TerrainGenerator, TerrainParameters};
 
 use crate::config::{
     ContentInput, DEFAULT_RETENTION_EXTRA, DISPLAY_BUILD_BYTES, DISPLAY_MESH_BYTES, MAX_WAIT,
@@ -115,12 +115,27 @@ impl ClientConnector {
     }
 }
 
+enum WorldGenerator {
+    Terrain(Arc<TerrainGenerator>),
+    #[cfg(test)]
+    Step(Arc<crate::tests::terrain::StepTerrain>),
+}
+
+impl WorldGenerator {
+    fn content(&self) -> &Arc<CompiledContent> {
+        match self {
+            Self::Terrain(generator) => generator.content(),
+            #[cfg(test)]
+            Self::Step(generator) => generator.content(),
+        }
+    }
+}
+
 /// 跨临时世界复用的内容解释、生成配置及共享计算池。
 ///
 /// 每次装配都创建独立运行身份、宿主、连接和显示任务域。
 pub(crate) struct WorldFactory {
-    content: Arc<CompiledContent>,
-    generator: Arc<TerrainGenerator>,
+    generator: WorldGenerator,
     shared: Arc<rayon::ThreadPool>,
     threads: ThreadBudget,
     task_capacity: NonZeroUsize,
@@ -133,7 +148,13 @@ pub(crate) struct WorldFactory {
 }
 
 impl WorldFactory {
-    fn prepare(options: &Options) -> Result<Self, StartupError> {
+    fn prepare(
+        options: &Options,
+        generator: impl FnOnce(
+            Arc<CompiledContent>,
+            TerrainParameters,
+        ) -> Result<WorldGenerator, StartupError>,
+    ) -> Result<Self, StartupError> {
         let content = {
             #[cfg(feature = "profiling")]
             let _load =
@@ -141,14 +162,7 @@ impl WorldFactory {
             load_content(&options.content).map_err(StartupError::Content)?
         };
         let parameters = TerrainParameters::default();
-        let generator = Arc::new(
-            TerrainGenerator::new(
-                Arc::clone(&content),
-                parameters,
-                &TerrainBindings::default(),
-            )
-            .map_err(StartupError::Terrain)?,
-        );
+        let generator = generator(content, parameters)?;
         let threads = ThreadBudget::from_parallelism(
             thread::available_parallelism().map_err(StartupError::Io)?,
         );
@@ -164,7 +178,6 @@ impl WorldFactory {
         let task_capacity = NonZeroUsize::try_from(threads.shared)?;
         let view_distance = options.view_distance;
         Ok(Self {
-            content,
             generator,
             shared,
             threads,
@@ -201,22 +214,27 @@ impl WorldFactory {
             .map_err(StartupError::ServerConfig)?;
         let mut display = NaturalDisplay::new(run, Arc::clone(&self.shared), self.display_limits);
         display.set_mode(mode).map_err(StartupError::Display)?;
-        let host = spawn_server(
-            config,
-            Arc::clone(&self.generator),
-            Arc::clone(&self.shared),
-        )
+        let host = match &self.generator {
+            WorldGenerator::Terrain(generator) => {
+                spawn_server(config, Arc::clone(generator), Arc::clone(&self.shared))
+            }
+            #[cfg(test)]
+            WorldGenerator::Step(generator) => {
+                spawn_server(config, Arc::clone(generator), Arc::clone(&self.shared))
+            }
+        }
         .map_err(StartupError::Host)?;
+        let content = self.generator.content();
         #[cfg(feature = "profiling")]
         tracing::info!(target: "verdantor::profiling", message = "profiling.runtime.config",
-            run = ?run, content_id = ?self.content.id(), seed = self.seed,
+            run = ?run, content_id = ?content.id(), seed = self.seed,
             shared_threads = self.threads.shared, bevy_threads = self.threads.bevy,
             view_meters = self.view_distance.meters(),
             display_targets = self.view_distance.display_chunks(),
             input_targets = self.view_distance.input_chunks());
         let connector = ClientConnector::new(
             run,
-            Arc::clone(&self.content),
+            Arc::clone(content),
             host.acceptor(),
             self.local_limits,
             self.client_limits,
@@ -234,11 +252,36 @@ impl WorldFactory {
 
 /// 准备进程共享资源并启动首个临时世界。
 pub(crate) fn start(options: &Options) -> Result<(WorldFactory, Integrated), StartupError> {
+    start_with_generator(options, |content, parameters| {
+        TerrainGenerator::new(content, parameters, &TerrainBindings::default())
+            .map(|terrain| WorldGenerator::Terrain(Arc::new(terrain)))
+            .map_err(StartupError::Terrain)
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn start_with_step_terrain(
+    options: &Options,
+) -> Result<(WorldFactory, Integrated), StartupError> {
+    start_with_generator(options, |content, _| {
+        Ok(WorldGenerator::Step(Arc::new(
+            crate::tests::terrain::StepTerrain::new(&content),
+        )))
+    })
+}
+
+fn start_with_generator(
+    options: &Options,
+    generator: impl FnOnce(
+        Arc<CompiledContent>,
+        TerrainParameters,
+    ) -> Result<WorldGenerator, StartupError>,
+) -> Result<(WorldFactory, Integrated), StartupError> {
     #[cfg(feature = "profiling")]
     let _startup = tracing::info_span!(target: "verdantor::profiling", "app.startup",
         view_meters = options.view_distance.meters(), mesher = ?options.mesher)
     .entered();
-    let worlds = WorldFactory::prepare(options)?;
+    let worlds = WorldFactory::prepare(options, generator)?;
     let integrated = worlds.launch(options.mesher)?;
     Ok((worlds, integrated))
 }
@@ -456,7 +499,10 @@ mod tests {
         let (worlds, first) = start(&options).unwrap();
         let first_run = first.connector.run;
         let first_session = first.connection.session.id();
-        assert!(Arc::ptr_eq(&first.connector.content, &worlds.content));
+        assert!(Arc::ptr_eq(
+            &first.connector.content,
+            worlds.generator.content()
+        ));
         drop(first.connection.session);
         assert!(first.display.shutdown().wait().unwrap().fault.is_none());
         assert!(matches!(
@@ -472,7 +518,10 @@ mod tests {
             next.connection.session.id(),
             next.connection.receipt.session()
         );
-        assert!(Arc::ptr_eq(&next.connector.content, &worlds.content));
+        assert!(Arc::ptr_eq(
+            &next.connector.content,
+            worlds.generator.content()
+        ));
         assert_eq!(next.display.mode(), NaturalView::RawCubes);
         assert!(next.display.shutdown().wait().unwrap().fault.is_none());
         assert!(matches!(
