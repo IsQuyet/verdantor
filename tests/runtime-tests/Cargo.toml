@@ -25,5 +25,9 @@ world = { path = "../../server/world" }
 world-state = { path = "../../crates/world-state" }
 worldgen = { path = "../../server/worldgen" }
 
+[[test]]
+name = "integrated"
+path = "tests/integrated/mod.rs"
+
 [lints]
 workspace = true
