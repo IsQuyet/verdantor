@@ -2,6 +2,7 @@
 
 mod audit;
 mod delivery;
+mod edit;
 mod interest;
 mod owner;
 mod preparation;
@@ -12,6 +13,8 @@ mod scheduling;
 mod tests;
 
 pub(crate) use delivery::{Delivery, DeliveryItem};
+pub(crate) use edit::apply_default_edit;
+pub use edit::map_edit_publish_error;
 pub(crate) use owner::Session;
 
 #[cfg(test)]

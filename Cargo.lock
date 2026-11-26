@@ -4327,6 +4327,7 @@ dependencies = [
  "bevy_app",
  "blake3",
  "content",
+ "edit",
  "imbl",
  "net",
  "replica",

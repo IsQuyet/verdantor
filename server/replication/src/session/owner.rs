@@ -1,12 +1,18 @@
 use std::{collections::BTreeMap, num::NonZeroU64, time::Instant};
 
-use net::{AuditId, ClientControl, ReceiveError, ServerTransport, SessionId, SubscriptionId};
+use edit::EditCommand;
+use net::{
+    AuditId, ClientControl, EditOutcome, ReceiveError, ServerTransport, SessionId, SubscriptionId,
+};
 use space::{ChunkKey, ChunkRange, VoxelBox};
 use world::{InterestId, Residency};
+use world_state::SavedWatermark;
 use worldgen::Generator;
 
+#[cfg(test)]
+use super::edit::apply_default_edit;
 use super::{
-    delivery::Delivery, interest::InterestState, preparation::PreparationTicket,
+    delivery::Delivery, edit::EditState, interest::InterestState, preparation::PreparationTicket,
     scheduling::SendScheduler,
 };
 
@@ -44,6 +50,7 @@ pub(crate) struct Session {
     pub(super) retired_audit: Option<AuditId>,
     pub(super) draining_audit: Option<SubscriptionId>,
     pub(super) cache: CacheExchange,
+    pub(super) edit: EditState,
     pub(super) scheduler: SendScheduler,
     pub(super) prepare_serial: Option<NonZeroU64>,
     // 唯一终态写入方及槽位最后析构，早先字段的自有资源清完后才归还接纳容量。
@@ -68,9 +75,16 @@ impl Session {
             retired_audit: None,
             draining_audit: None,
             cache: CacheExchange::new(),
+            edit: EditState::default(),
             scheduler: SendScheduler::new(),
             prepare_serial: Some(NonZeroU64::MIN),
             responsibility,
+        }
+    }
+
+    pub(crate) fn queue_watermark(&mut self, watermark: SavedWatermark) {
+        if self.connection.is_some() {
+            self.edit.queue_watermark(watermark);
         }
     }
 
@@ -101,6 +115,7 @@ impl Session {
         self.connection = None;
         self.last_fact = None;
         self.cache.disconnect();
+        self.edit.clear();
         self.scheduler.clear();
         self.interests.clear();
         for subscription in std::mem::take(&mut self.subscriptions).into_values() {
@@ -112,6 +127,7 @@ impl Session {
         self.draining_audit = None;
     }
 
+    #[cfg(test)]
     pub(crate) fn requests_with_clock<G: Generator + 'static>(
         &mut self,
         residency: &mut Residency<G>,
@@ -119,6 +135,25 @@ impl Session {
         limits: SessionLimits,
         budget: usize,
         clock: &mut impl FnMut() -> Instant,
+    ) -> Result<(), DisconnectReason> {
+        self.requests_with_edits(
+            residency,
+            next_interest,
+            limits,
+            budget,
+            clock,
+            &mut apply_default_edit,
+        )
+    }
+
+    pub(crate) fn requests_with_edits<G: Generator + 'static>(
+        &mut self,
+        residency: &mut Residency<G>,
+        next_interest: &mut u64,
+        limits: SessionLimits,
+        budget: usize,
+        clock: &mut impl FnMut() -> Instant,
+        handle_edit: &mut impl FnMut(&mut Residency<G>, &EditCommand) -> EditOutcome,
     ) -> Result<(), DisconnectReason> {
         if self.connection.is_none() {
             return Ok(());
@@ -156,6 +191,12 @@ impl Session {
             }
             if let ClientControl::MissingBase { batch, key, target } = control {
                 self.missing_base(batch, key, target, limits, clock)?;
+                continue;
+            }
+            if let ClientControl::SubmitEdit(command) = control {
+                self.edit.accept_op(command.op_id)?;
+                let outcome = handle_edit(residency, &command);
+                self.edit.push_outcome(command.op_id, outcome)?;
                 continue;
             }
             let now = clock();

@@ -1,0 +1,203 @@
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use content::{CompiledContent, ContentChunk, ContentRuleError, PackSource, compile};
+use edit::{EditCommand, EditContent, OpId, Precondition};
+use net::{
+    ClientControl, ClientTransport, EditOutcome, EditRejectReason, LocalLimits, QueueLimits,
+    ServerControl, SubscriptionId, local_connection,
+};
+use space::{ChunkKey, RegionId, SpaceId, VoxelBox, WorldPos};
+use voxel::{ChunkData, ChunkIndex, VoxelSample};
+use world::{Residency, ResidencyLimits};
+use world_state::{
+    CommitPoint, CommitSeq, GenerationId, RunEpoch, SavedWatermark, WorldId, WorldRun,
+};
+use worldgen::{DensityBounds, Generator};
+
+use super::support::{INTEREST_LIMITS, RECEIVE_LIMITS, request};
+use crate::{
+    AdmissionGuard, AuditLimits, CacheLimits, ConnectionEnd, DisconnectReason, ServerSessions,
+    SessionLimits,
+};
+
+struct AirGenerator {
+    content: Arc<CompiledContent>,
+}
+
+impl Generator for AirGenerator {
+    type Scratch = ();
+
+    fn content(&self) -> &Arc<CompiledContent> {
+        &self.content
+    }
+
+    fn input_id(&self, _space: SpaceId) -> GenerationId {
+        GenerationId::from_hash(blake3::hash(b"edit-flow-test"))
+    }
+
+    fn point(&self, _pos: WorldPos) -> VoxelSample {
+        VoxelSample::AIR
+    }
+
+    fn bounds(&self, _region: RegionId) -> DensityBounds {
+        DensityBounds { min: 255, max: 255 }
+    }
+
+    fn chunk(
+        &self,
+        _key: ChunkKey,
+        _scratch: &mut (),
+    ) -> Result<ContentChunk, (ChunkIndex, ContentRuleError)> {
+        ContentChunk::new(
+            Arc::clone(&self.content),
+            ChunkData::uniform(VoxelSample::AIR),
+        )
+    }
+}
+
+fn test_content() -> Arc<CompiledContent> {
+    let pack = PackSource::parse(
+        include_str!("../../../../content/verdantor.base/manifest.json"),
+        include_str!("../../../../content/verdantor.base/definitions.json"),
+    )
+    .unwrap();
+    Arc::new(compile(&[pack]).unwrap())
+}
+
+fn session_limits() -> SessionLimits {
+    let max_wait = Duration::from_secs(10);
+    SessionLimits {
+        connections: NonZeroUsize::new(4).unwrap(),
+        subscriptions_per_connection: NonZeroUsize::new(2).unwrap(),
+        held_chunks_per_subscription: NonZeroUsize::new(16).unwrap(),
+        pending_payload_bytes: NonZeroUsize::new(8 * 1024 * 1024).unwrap(),
+        batch_max_age: max_wait,
+        receive: RECEIVE_LIMITS,
+        interest: INTEREST_LIMITS,
+        cache: CacheLimits::for_capacity(NonZeroUsize::new(16).unwrap(), max_wait).unwrap(),
+        audit: AuditLimits::for_capacity(NonZeroUsize::new(16).unwrap(), max_wait).unwrap(),
+    }
+}
+
+fn transport_limits() -> LocalLimits {
+    let queue = QueueLimits {
+        messages: NonZeroUsize::new(32).unwrap(),
+        bytes: NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
+    };
+    LocalLimits {
+        requests: queue,
+        control: queue,
+        chunks: queue,
+    }
+}
+
+// 服务端接收编辑指令后回报权威生效结果、下发新版本，且新连接立即取得当前耐久水位初值。
+#[test]
+fn edit_request_returns_outcome_and_new_session_receives_current_watermark() {
+    let content = test_content();
+    let stone = content.block_id("verdantor:stone_cube").unwrap();
+    let run = WorldRun {
+        world: WorldId::new(uuid::Uuid::from_u128(11)),
+        epoch: RunEpoch::FIRST,
+    };
+    let mut residency = Residency::new(
+        run,
+        Arc::new(AirGenerator { content }),
+        ResidencyLimits {
+            max_interest_work: NonZeroUsize::new(16).unwrap(),
+            max_in_flight: NonZeroUsize::new(4).unwrap(),
+            max_resident_chunks: NonZeroUsize::new(16).unwrap(),
+            max_resident_bytes: NonZeroUsize::new(8 * 1024 * 1024).unwrap(),
+        },
+    );
+    let mut sessions = ServerSessions::new(session_limits());
+    let guard = AdmissionGuard::new(NonZeroUsize::new(4).unwrap()).unwrap();
+    let control = guard.control();
+    let acceptor = guard.acceptor();
+
+    let (mut client, server) = local_connection(transport_limits());
+    let receipt = acceptor.accept(server).unwrap();
+    let session_id = receipt.session();
+    sessions.accept_queued(&control);
+
+    let key = ChunkKey::new(SpaceId(0), [0, 0, 0]).unwrap();
+    let bounds = VoxelBox::new(key.origin(), RegionId::from(key).max_inclusive()).unwrap();
+    let sub = SubscriptionId::new(session_id, NonZeroU64::MIN);
+    client
+        .try_send(ClientControl::Subscribe {
+            subscription: sub,
+            request: request(bounds, 0, 1),
+        })
+        .unwrap();
+
+    let now = Instant::now();
+    sessions.receive_requests(&mut residency, 8, &mut || now);
+    for job in residency.load_requests(8).unwrap() {
+        residency.complete(job.run(&mut ())).unwrap();
+    }
+    sessions.supply(&mut residency, 16, &mut || now);
+    while client.try_receive_control(RECEIVE_LIMITS).is_ok() {}
+    while client.try_receive_chunk(RECEIVE_LIMITS).is_ok() {}
+
+    // 提交单格放置指令。
+    let pos = WorldPos::new(SpaceId(0), [2, 2, 2]);
+    let cmd = EditCommand::place_voxel(
+        OpId::FIRST,
+        pos,
+        EditContent::Block(stone),
+        Precondition::None,
+    );
+    client.try_send(ClientControl::SubmitEdit(cmd)).unwrap();
+    sessions.receive_requests(&mut residency, 8, &mut || now);
+    sessions.supply(&mut residency, 16, &mut || now);
+
+    let expected_at = CommitPoint::new(run, CommitSeq::new(1));
+    let mut saw_applied = false;
+    while let Ok(msg) = client.try_receive_control(RECEIVE_LIMITS) {
+        if msg
+            == (ServerControl::EditOutcome {
+                op_id: OpId::FIRST,
+                outcome: EditOutcome::Applied { at: expected_at },
+            })
+        {
+            saw_applied = true;
+        }
+    }
+    assert!(saw_applied, "客户端必须收到编辑权威生效回执");
+
+    // 推进耐久水位，老连接收到更新，新连接接入后也立刻取得该初值。
+    let watermark = SavedWatermark::from_confirmed(expected_at);
+    sessions.set_watermark(watermark);
+    sessions.supply(&mut residency, 16, &mut || now);
+    let mut saw_watermark = false;
+    while let Ok(msg) = client.try_receive_control(RECEIVE_LIMITS) {
+        if msg == ServerControl::SavedWatermark(watermark) {
+            saw_watermark = true;
+        }
+    }
+    assert!(saw_watermark, "在线连接必须收到已保存水位广播");
+
+    let (mut client2, server2) = local_connection(transport_limits());
+    let _receipt2 = acceptor.accept(server2).unwrap();
+    sessions.accept_queued(&control);
+    sessions.supply(&mut residency, 8, &mut || now);
+    assert_eq!(
+        client2.try_receive_control(RECEIVE_LIMITS).unwrap(),
+        ServerControl::SavedWatermark(watermark)
+    );
+
+    // 重复 OpId 属于协议错误，服务端立即断开连接。
+    client.try_send(ClientControl::SubmitEdit(cmd)).unwrap();
+    sessions.receive_requests(&mut residency, 8, &mut || now);
+    assert!(matches!(
+        receipt.end(),
+        Some(ConnectionEnd::Disconnected(
+            DisconnectReason::InvalidRequest
+        ))
+    ));
+    let _ = EditRejectReason::Backpressure;
+}

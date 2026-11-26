@@ -25,6 +25,7 @@ profiling-detailed = [
 
 [dependencies]
 content = { path = "../../crates/content" }
+edit = { path = "../../crates/edit" }
 imbl.workspace = true
 net = { path = "../../crates/net" }
 space = { path = "../../crates/space" }

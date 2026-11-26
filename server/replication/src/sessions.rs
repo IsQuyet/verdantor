@@ -1,16 +1,23 @@
-use std::{any::Any, time::Instant};
+use std::{any::Any, cmp::Ordering, time::Instant};
 
+use edit::EditCommand;
+use net::EditOutcome;
 use space::ChunkKey;
 use world::Residency;
+use world_state::SavedWatermark;
 use worldgen::Generator;
 
-use crate::{AdmissionControl, DisconnectReason, SessionLimits, session::Session};
+use crate::{
+    AdmissionControl, DisconnectReason, SessionLimits,
+    session::{Session, apply_default_edit},
+};
 
 /// 逐连接同步、对账、缓存报价与持有账审计的聚合会话表。
 pub struct ServerSessions {
     sessions: Vec<Session>,
     next_interest: u64,
     limits: SessionLimits,
+    watermark: Option<SavedWatermark>,
 }
 
 impl ServerSessions {
@@ -21,6 +28,7 @@ impl ServerSessions {
             sessions: Vec::with_capacity(limits.connections.get()),
             next_interest: 0,
             limits,
+            watermark: None,
         }
     }
 
@@ -30,7 +38,27 @@ impl ServerSessions {
             let Some(connection) = control.take_connection() else {
                 break;
             };
-            self.sessions.push(Session::new(connection));
+            let mut session = Session::new(connection);
+            if let Some(watermark) = self.watermark {
+                session.queue_watermark(watermark);
+            }
+            self.sessions.push(session);
+        }
+    }
+
+    /// 记录并向全部活跃连接广播最新已保存耐久水位，新接入连接会自动取得该初值。
+    pub fn set_watermark(&mut self, watermark: SavedWatermark) {
+        if let Some(existing) = self.watermark
+            && existing
+                .point()
+                .compare(watermark.point())
+                .is_ok_and(|order| order != Ordering::Less)
+        {
+            return;
+        }
+        self.watermark = Some(watermark);
+        for session in &mut self.sessions {
+            session.queue_watermark(watermark);
         }
     }
 
@@ -41,13 +69,30 @@ impl ServerSessions {
         budget_per_connection: usize,
         clock: &mut impl FnMut() -> Instant,
     ) {
+        self.receive_requests_with_edits(
+            residency,
+            budget_per_connection,
+            clock,
+            apply_default_edit,
+        );
+    }
+
+    /// 逐连接接收控制消息，并通过外部回调执行编辑命令与存储容量预留。
+    pub fn receive_requests_with_edits<G: Generator + 'static>(
+        &mut self,
+        residency: &mut Residency<G>,
+        budget_per_connection: usize,
+        clock: &mut impl FnMut() -> Instant,
+        mut handle_edit: impl FnMut(&mut Residency<G>, &EditCommand) -> EditOutcome,
+    ) {
         for session in &mut self.sessions {
-            if let Err(reason) = session.requests_with_clock(
+            if let Err(reason) = session.requests_with_edits(
                 residency,
                 &mut self.next_interest,
                 self.limits,
                 budget_per_connection,
                 clock,
+                &mut handle_edit,
             ) {
                 session.disconnect(reason, residency);
             }

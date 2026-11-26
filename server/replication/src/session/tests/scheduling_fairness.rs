@@ -276,8 +276,8 @@ fn expired_audit_read_token_cannot_send_a_new_control_generation() {
             let mut samples = 0;
             let mut clock = || {
                 samples += 1;
-                // 两个独立兴趣结果 owner 各增加一次空槽探查，失效仍发生在 Audit 的实际尝试点。
-                if samples < 11 {
+                // 两个兴趣结果与编辑回执/水位 owner 各增加一次空槽探查，失效仍发生在 Audit 的实际尝试点。
+                if samples < 13 {
                     now
                 } else {
                     now + limits.audit.max_duration

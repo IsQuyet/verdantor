@@ -4,8 +4,10 @@ use std::{
     time::Instant,
 };
 
+use edit::OpId;
 use net::{AuditId, InterestResponse, SessionId};
 use world::Residency;
+use world_state::SavedWatermark;
 use worldgen::Generator;
 
 use crate::{DisconnectReason, SessionLimits, audit::AuditControlId, cache::CacheControlId};
@@ -19,6 +21,8 @@ use super::{
 pub(super) enum OwnerSlot {
     Cache,
     Audit,
+    EditOutcome,
+    Watermark,
     Interest(u64),
     Subscription(u64),
 }
@@ -27,6 +31,8 @@ pub(super) enum OwnerSlot {
 pub(super) enum ItemIdentity {
     Cache(CacheControlId),
     Audit(AuditId, AuditControlId),
+    EditOutcome(OpId),
+    Watermark(SavedWatermark),
     Delivery(DeliveryHead),
     Interest(InterestResponse),
 }
@@ -157,6 +163,14 @@ impl Session {
                     Channel::Control,
                 )
             }
+            OwnerSlot::EditOutcome => (
+                ItemIdentity::EditOutcome(self.edit.head_outcome()?),
+                Channel::Control,
+            ),
+            OwnerSlot::Watermark => (
+                ItemIdentity::Watermark(self.edit.pending_watermark()?),
+                Channel::Control,
+            ),
             OwnerSlot::Interest(key) => (
                 ItemIdentity::Interest(*self.interests.get(&key)?.pending.as_deref()?),
                 Channel::Control,
@@ -206,7 +220,7 @@ impl Session {
             .interests
             .len()
             .checked_mul(2)
-            .and_then(|slots| slots.checked_add(2))
+            .and_then(|slots| slots.checked_add(4))
             .ok_or(DisconnectReason::DeliveryInvariant("发送探查数量溢出"))?;
         let mut previous = self.scheduler.after;
         for _ in 0..probes {
@@ -272,6 +286,16 @@ impl Session {
                     }
                 }
             }
+            OwnerSlot::EditOutcome => {
+                if self.edit.send_outcome(connection.as_mut())? {
+                    *budget -= 1;
+                }
+            }
+            OwnerSlot::Watermark => {
+                if self.edit.send_watermark(connection.as_mut())? {
+                    *budget -= 1;
+                }
+            }
             OwnerSlot::Interest(key) => {
                 let state =
                     self.interests
@@ -318,7 +342,9 @@ fn next_owner(
     match previous {
         None => OwnerSlot::Cache,
         Some(OwnerSlot::Cache) => OwnerSlot::Audit,
-        Some(OwnerSlot::Audit) => interests
+        Some(OwnerSlot::Audit) => OwnerSlot::EditOutcome,
+        Some(OwnerSlot::EditOutcome) => OwnerSlot::Watermark,
+        Some(OwnerSlot::Watermark) => interests
             .first_key_value()
             .map_or(OwnerSlot::Cache, |(&key, _)| OwnerSlot::Interest(key)),
         Some(OwnerSlot::Interest(key)) if interests.contains_key(&key) => {
