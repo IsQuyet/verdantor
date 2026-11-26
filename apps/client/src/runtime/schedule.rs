@@ -18,6 +18,7 @@ use super::{
 
 pub(crate) fn install(app: &mut App) {
     crate::input::install(app);
+    crate::edit_interaction::install(app);
     let console = app
         .world()
         .resource::<ClientRuntime>()
@@ -251,10 +252,12 @@ pub(super) fn monitor(
 
 fn update_window_title(
     runtime: Res<ClientRuntime>,
+    edit_state: Option<Res<crate::edit_interaction::EditInteractionState>>,
     phase: Option<Res<crate::world_switch::WorldSwitch>>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
 ) {
     let runtime = runtime.into_inner();
+    let edit_state = edit_state.map(Res::into_inner);
     let phase = phase.map(Res::into_inner);
     let title = if let Some(notice) = phase.and_then(crate::world_switch::WorldSwitch::notice) {
         format!("Verdantor — {notice}")
@@ -267,9 +270,16 @@ fn update_window_title(
         {
             title.push_str(" — 正在重新连接");
         }
+        if let Some(suffix) =
+            edit_state.and_then(crate::edit_interaction::EditInteractionState::title_suffix)
+        {
+            title.push_str(" — ");
+            title.push_str(&suffix);
+        }
         if phase.is_some() && !runtime.smoke_active() {
             use crate::world_switch::RESTART_KEY;
             use std::fmt::Write as _;
+            title.push_str(" — 左键拆 / F 放石块");
             let _ = write!(title, " — {RESTART_KEY:?} 重开临时世界");
         }
         title

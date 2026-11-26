@@ -1692,6 +1692,7 @@ dependencies = [
  "content",
  "content-io",
  "devtools",
+ "edit",
  "host",
  "image",
  "mesh",

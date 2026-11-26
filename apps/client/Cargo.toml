@@ -74,6 +74,7 @@ bevy_winit.workspace = true
 content = { path = "../../crates/content" }
 content-io = { path = "../../crates/content-io" }
 devtools = { path = "../../client/devtools" }
+edit = { path = "../../crates/edit" }
 host = { path = "../../server/host" }
 image.workspace = true
 mesh = { path = "../../crates/mesh" }

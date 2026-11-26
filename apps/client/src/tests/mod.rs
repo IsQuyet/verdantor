@@ -2,6 +2,7 @@
 
 #[cfg(feature = "devtools")]
 mod devtools_input;
+mod edit_loop;
 mod headless;
 mod headless_metrics;
 mod lifecycle;

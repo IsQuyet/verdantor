@@ -5,6 +5,7 @@ mod camera;
 mod capture;
 mod config;
 mod diagnostics;
+mod edit_interaction;
 mod error;
 mod gpu_diagnostics;
 mod input;
