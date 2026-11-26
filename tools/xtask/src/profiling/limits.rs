@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 pub(super) const POLL: Duration = Duration::from_millis(50);
+pub(super) const TEARDOWN_GRACE: Duration = Duration::from_secs(5);
 pub(super) const CONNECT_SECONDS: u64 = 30;
 pub(super) const RUN_SECONDS: u64 = 300;
 pub(super) const FINISH_SECONDS: u64 = 30;

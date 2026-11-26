@@ -110,17 +110,24 @@ pub(super) fn collect(
         &mut collector,
         &mut application,
         &mut session,
-        collector_seconds,
+        ObserveTiming {
+            collector_seconds,
+            teardown_grace: limits::TEARDOWN_GRACE.min(Duration::from_secs(options.finish_seconds)),
+        },
     ) {
         session.orchestration_failures.push(error.to_string());
     }
     if let Some(application) = &mut application {
-        if application.poll()?.is_none() {
+        if let Some(status) = application.poll()? {
+            if session.program_exit.is_none() {
+                session.program_exit = Some(status.to_string());
+                session.program_success = Some(status.success());
+            }
+            application.stop()?;
+        } else {
             application.stop()?;
             session.program_success = Some(false);
             session.program_exit = application.poll()?.map(|status| status.to_string());
-        } else {
-            application.stop()?;
         }
     }
     match collector.wait(Duration::from_secs(options.finish_seconds), budget) {
@@ -216,6 +223,12 @@ fn start_application(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ObserveTiming {
+    collector_seconds: u64,
+    teardown_grace: Duration,
+}
+
 fn observe_capture(
     output: &Path,
     options: &Options,
@@ -223,7 +236,7 @@ fn observe_capture(
     collector: &mut ManagedChild,
     application: &mut Option<ManagedChild>,
     session: &mut Session,
-    collector_seconds: u64,
+    timing: ObserveTiming,
 ) -> Result<(), TaskError> {
     let started = Instant::now();
     let run_limit = (options.mode == Mode::Run)
@@ -258,6 +271,22 @@ fn observe_capture(
             if let Some(status) = collector.poll()? {
                 session.collector_success = status.success();
                 if options.mode == Mode::Run {
+                    // 应用在进程退出阶段可能先断开 Tracy 连接，使 collector 在驱动 DLL 卸载前先行落盘退出；
+                    // 仅在 collector 正常退出时给应用短暂收尾宽限，真正缺失结束标记仍由离线证据门禁拦住。
+                    if status.success()
+                        && let Some(application) = application.as_mut()
+                        && let Some(app_status) = wait_application_teardown(
+                            application,
+                            budget,
+                            started,
+                            run_limit,
+                            timing.teardown_grace,
+                        )?
+                    {
+                        session.program_exit = Some(app_status.to_string());
+                        session.program_success = Some(app_status.success());
+                        break;
+                    }
                     return Err(TaskError::Profiling(
                         "collector 在应用退出前结束，生命周期采集被截断".into(),
                     ));
@@ -276,7 +305,9 @@ fn observe_capture(
                 || connected_at.is_some_and(|at| {
                     at.elapsed()
                         >= Duration::from_secs(
-                            collector_seconds.saturating_add(options.finish_seconds),
+                            timing
+                                .collector_seconds
+                                .saturating_add(options.finish_seconds),
                         )
                 })
             {
@@ -295,4 +326,163 @@ fn observe_capture(
     })();
     session.connected_elapsed_seconds = connected_at.map(|at| at.elapsed().as_secs_f64());
     result
+}
+
+fn wait_application_teardown(
+    application: &mut ManagedChild,
+    budget: &Budget,
+    started: Instant,
+    run_limit: Option<Duration>,
+    grace: Duration,
+) -> Result<Option<std::process::ExitStatus>, TaskError> {
+    let deadline = Instant::now() + grace;
+    loop {
+        budget.check()?;
+        if let Some(status) = application.poll()? {
+            return Ok(Some(status));
+        }
+        if run_limit.is_some_and(|limit| started.elapsed() >= limit) || Instant::now() >= deadline {
+            return Ok(None);
+        }
+        thread::sleep(limits::POLL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    use super::*;
+
+    fn run_fixture() -> (tempfile::TempDir, Options, Budget) {
+        let root = tempfile::tempdir().unwrap();
+        let mut options = cli::parse(&["run", "--output", "out"].map(OsString::from))
+            .unwrap()
+            .unwrap();
+        options.min_free_bytes = 1;
+        let budget = Budget::new(root.path(), &options);
+        (root, options, budget)
+    }
+
+    fn spawn_fixture_process(
+        root: &Path,
+        label: &str,
+        sleep_ms: u64,
+        exit_code: i32,
+    ) -> ManagedChild {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "profiling::collect::tests::sleep_and_exit_fixture",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("XTASK_COLLECT_FIXTURE_SLEEP_MS", sleep_ms.to_string())
+            .env("XTASK_COLLECT_FIXTURE_EXIT_CODE", exit_code.to_string());
+        ManagedChild::spawn(&mut command, root, label).unwrap()
+    }
+
+    // 供监督状态机测试复用的跨平台子进程夹具，按约定休眠后以指定退出码退出。
+    #[test]
+    #[ignore = "由 profiling::collect 单元测试启动"]
+    fn sleep_and_exit_fixture() {
+        let sleep_ms = std::env::var("XTASK_COLLECT_FIXTURE_SLEEP_MS")
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        let exit_code = std::env::var("XTASK_COLLECT_FIXTURE_EXIT_CODE")
+            .unwrap()
+            .parse::<i32>()
+            .unwrap();
+        if sleep_ms > 0 {
+            thread::sleep(Duration::from_millis(sleep_ms));
+        }
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+    }
+
+    // collector 在应用进程退出收尾前正常结束时，在短暂宽限内完成退出的应用仍按正常收尾记录。
+    #[test]
+    fn collector_exiting_just_before_application_teardown_completes_cleanly() {
+        let (root, options, budget) = run_fixture();
+        let mut collector = spawn_fixture_process(root.path(), "collector", 0, 0);
+        let mut application = Some(spawn_fixture_process(root.path(), "application", 200, 0));
+        let mut session = Session::default();
+
+        observe_capture(
+            root.path(),
+            &options,
+            &budget,
+            &mut collector,
+            &mut application,
+            &mut session,
+            ObserveTiming {
+                collector_seconds: options.run_seconds,
+                teardown_grace: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+
+        assert!(session.collector_success);
+        assert_eq!(session.program_success, Some(true));
+        assert!(session.program_exit.is_some());
+    }
+
+    // collector 正常退出后若应用在宽限内仍未结束，仍按生命周期被截断报错。
+    #[test]
+    fn collector_exiting_while_application_keeps_running_reports_truncation() {
+        let (root, options, budget) = run_fixture();
+        let mut collector = spawn_fixture_process(root.path(), "collector", 0, 0);
+        let mut application = Some(spawn_fixture_process(root.path(), "application", 5_000, 0));
+        let mut session = Session::default();
+
+        let error = observe_capture(
+            root.path(),
+            &options,
+            &budget,
+            &mut collector,
+            &mut application,
+            &mut session,
+            ObserveTiming {
+                collector_seconds: options.run_seconds,
+                teardown_grace: Duration::from_millis(150),
+            },
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("生命周期采集被截断"));
+        assert!(session.collector_success);
+        assert_eq!(session.program_success, None);
+    }
+
+    // collector 非零退出时不进入收尾宽限，直接按采集截断失败处理。
+    #[test]
+    fn collector_failure_does_not_wait_for_application_teardown() {
+        let (root, options, budget) = run_fixture();
+        let mut collector = spawn_fixture_process(root.path(), "collector", 0, 1);
+        let mut application = Some(spawn_fixture_process(root.path(), "application", 5_000, 0));
+        let mut session = Session::default();
+
+        let started = Instant::now();
+        let error = observe_capture(
+            root.path(),
+            &options,
+            &budget,
+            &mut collector,
+            &mut application,
+            &mut session,
+            ObserveTiming {
+                collector_seconds: options.run_seconds,
+                teardown_grace: Duration::from_secs(5),
+            },
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("生命周期采集被截断"));
+        assert!(!session.collector_success);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 }
