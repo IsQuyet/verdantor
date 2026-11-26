@@ -162,6 +162,12 @@ impl ClientSession {
         self.session
     }
 
+    /// 本连接绑定的世界与启动世代身份。
+    #[must_use]
+    pub const fn run(&self) -> WorldRun {
+        self.run
+    }
+
     /// 当前连接状态。
     #[must_use]
     pub const fn status(&self) -> ConnectionStatus {

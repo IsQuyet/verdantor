@@ -13,10 +13,11 @@ use crate::{ClientError, ClientFault};
 const MAX_QUEUED_EDITS: usize = 32;
 const MAX_RECORDED_OUTCOMES: usize = 64;
 
-/// 客户端单连接的编辑提交、回执与耐久水位状态。
+/// 客户端单连接的编辑提交、在途操作号追踪、回执与耐久水位状态。
 pub(super) struct EditClientState {
     next_op_id: Option<OpId>,
     outbound: VecDeque<EditCommand>,
+    in_flight: VecDeque<OpId>,
     outcomes: VecDeque<(OpId, EditOutcome)>,
     saved_watermark: Option<SavedWatermark>,
 }
@@ -26,6 +27,7 @@ impl Default for EditClientState {
         Self {
             next_op_id: Some(OpId::FIRST),
             outbound: VecDeque::new(),
+            in_flight: VecDeque::new(),
             outcomes: VecDeque::new(),
             saved_watermark: None,
         }
@@ -35,6 +37,8 @@ impl Default for EditClientState {
 impl EditClientState {
     pub(super) fn clear_outbound(&mut self) {
         self.outbound.clear();
+        // 断线后已发出但未收到回执的操作结果未知，不随重连自动重放。
+        self.in_flight.clear();
     }
 
     pub(super) fn receive_outcome(
@@ -48,9 +52,13 @@ impl EditClientState {
         {
             return Err(ClientFault::EditProtocol);
         }
-        if self.outcomes.len() >= MAX_RECORDED_OUTCOMES {
-            self.outcomes.pop_front();
+        if self.in_flight.front() != Some(&op_id) {
+            return Err(ClientFault::EditProtocol);
         }
+        if self.outcomes.len() >= MAX_RECORDED_OUTCOMES {
+            return Err(ClientFault::EditProtocol);
+        }
+        self.in_flight.pop_front();
         self.outcomes.push_back((op_id, outcome));
         Ok(())
     }
@@ -82,7 +90,7 @@ impl ClientSession {
     ///
     /// # Errors
     ///
-    /// 连接未在线、待发队列已满或操作号耗尽时返回 [`ClientError`]。
+    /// 连接未在线、待发/在途队列或未消费回执已满或操作号耗尽时返回 [`ClientError`]。
     pub fn submit_edit(
         &mut self,
         shape: EditShape,
@@ -92,7 +100,10 @@ impl ClientSession {
         if self.status() != ConnectionStatus::Online {
             return Err(ClientError::ConnectionClosed);
         }
-        if self.edit.outbound.len() >= MAX_QUEUED_EDITS {
+        if self.edit.outbound.len() + self.edit.in_flight.len() >= MAX_QUEUED_EDITS
+            || self.edit.outcomes.len() + self.edit.in_flight.len() + self.edit.outbound.len()
+                >= MAX_RECORDED_OUTCOMES
+        {
             return Err(ClientError::EditQueueFull);
         }
         let op_id = self.edit.next_op_id.ok_or(ClientError::CounterExhausted)?;
@@ -129,12 +140,16 @@ impl ClientSession {
         let Some(command) = self.edit.outbound.pop_front() else {
             return Ok(SendProgress::Idle);
         };
+        let op_id = command.op_id;
         let Link::Online(transport) = &mut self.link else {
             self.edit.outbound.push_front(command);
             return Ok(SendProgress::Blocked);
         };
         match transport.try_send(ClientControl::SubmitEdit(command)) {
-            Ok(()) => Ok(SendProgress::Sent),
+            Ok(()) => {
+                self.edit.in_flight.push_back(op_id);
+                Ok(SendProgress::Sent)
+            }
             Err(SendRejected::Full(ClientControl::SubmitEdit(command))) => {
                 self.edit.outbound.push_front(command);
                 Ok(SendProgress::Blocked)
@@ -186,21 +201,32 @@ mod tests {
         );
     }
 
-    // 跨运行的编辑生效回执属于协议故障，同运行回执按序记录。
+    // 未发出的操作号、乱序回执或跨运行的编辑生效回执均触发协议故障，在途操作按序确认。
     #[test]
-    fn edit_outcome_rejects_foreign_run_and_records_same_run_in_order() {
+    fn edit_outcome_requires_matching_in_flight_op_and_same_run() {
         let mut state = EditClientState::default();
         let r1 = run(1);
         let r2 = run(2);
         let at = CommitPoint::new(r1, CommitSeq::new(1));
+        assert_eq!(
+            state.receive_outcome(r1, OpId::FIRST, EditOutcome::Applied { at }),
+            Err(ClientFault::EditProtocol)
+        );
+        let op2 = OpId::FIRST.next().unwrap();
+        state.in_flight.push_back(OpId::FIRST);
+        state.in_flight.push_back(op2);
+        assert_eq!(
+            state.receive_outcome(r1, op2, EditOutcome::NoChange),
+            Err(ClientFault::EditProtocol)
+        );
         state
             .receive_outcome(r1, OpId::FIRST, EditOutcome::Applied { at })
-            .expect("同运行回执合法");
+            .expect("匹配队首在途操作号合法");
         assert_eq!(state.outcomes.len(), 1);
         assert_eq!(
             state.receive_outcome(
                 r1,
-                OpId::FIRST.next().unwrap(),
+                op2,
                 EditOutcome::Applied {
                     at: CommitPoint::baseline(r2),
                 },
