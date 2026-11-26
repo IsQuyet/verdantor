@@ -36,15 +36,19 @@ const TARGET_EDGE: u32 = 64;
 #[derive(Default, Resource)]
 struct OffscreenSource {
     started: Option<Instant>,
-    previous_started: Option<Instant>,
-    interval: Option<Duration>,
+    previous_stamp_at: Option<Duration>,
     last_main: Option<Duration>,
 }
 
 impl TelemetrySource for OffscreenSource {
     fn cpu_frame(&self, stamp: FrameStamp) -> Option<CpuFrame> {
         let mut frame = CpuFrame::empty(stamp.id, stamp.at);
-        frame.interval = self.interval;
+        frame.interval = self.previous_stamp_at.map(|previous| {
+            stamp
+                .at
+                .checked_sub(previous)
+                .expect("诊断帧时钟必须单调递增")
+        });
         frame.spans[CpuMetric::MainSchedule.index()] = self.last_main;
         Some(frame)
     }
@@ -107,8 +111,10 @@ impl OffscreenGpuFixture {
                 }
                 plugins
             })
-            .insert_resource(ClearColor(Color::BLACK))
-            .add_plugins(RenderDiagnosticsPlugin);
+            .insert_resource(ClearColor(Color::BLACK));
+        if !app.is_plugin_added::<RenderDiagnosticsPlugin>() {
+            app.add_plugins(RenderDiagnosticsPlugin);
+        }
         install_core::<OffscreenSource>(&mut app, true);
         install_graphics(&mut app, false, false);
         app.add_systems(First, begin_main_frame.after(DiagnosticsSet::BeginFrame))
@@ -234,16 +240,12 @@ impl OffscreenGpuFixture {
 }
 
 fn begin_main_frame(mut source: ResMut<'_, OffscreenSource>) {
-    let now = Instant::now();
-    source.interval = source
-        .previous_started
-        .replace(now)
-        .map(|previous| now.duration_since(previous));
-    source.started = Some(now);
+    source.started = Some(Instant::now());
 }
 
-fn end_main_frame(mut source: ResMut<'_, OffscreenSource>) {
+fn end_main_frame(telemetry: Res<'_, Telemetry>, mut source: ResMut<'_, OffscreenSource>) {
     source.last_main = source.started.take().map(|started| started.elapsed());
+    source.previous_stamp_at = telemetry.into_inner().cpu.back().map(|frame| frame.at);
 }
 
 fn assert_hardware_capabilities(app: &App) {
