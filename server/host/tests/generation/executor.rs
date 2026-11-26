@@ -1,6 +1,6 @@
 use super::support::{Gate, Release, install, pool, receive, requests, requests_in, run, source};
 use crossbeam_channel::TryRecvError;
-use host::{GenerationEvent, GenerationExecutor, SubmitError};
+use host::{GenerationEvent, GenerationExecutor, SubmitRejected};
 use std::{
     num::NonZeroUsize,
     sync::{Arc, mpsc},
@@ -93,7 +93,7 @@ fn tasks_from_another_world_run_preserve_executor_capacity() {
     let (mut residency, mut jobs) = requests_in(&generator, 1, other);
     let executor = GenerationExecutor::new(run(), pool(1), NonZeroUsize::new(1).unwrap());
     let rejected = executor.try_submit(jobs.pop().unwrap()).unwrap_err();
-    assert!(matches!(rejected, SubmitError::WrongRun(_)));
+    assert!(matches!(rejected, SubmitRejected::WrongRun(_)));
     assert_eq!(executor.accepted(), 0);
     assert_eq!(executor.run_id(), run());
     assert_eq!(
@@ -115,7 +115,7 @@ fn blocked_workers_return_over_capacity_requests_without_waiting() {
     executor.try_submit(jobs.pop().unwrap()).unwrap();
     started.recv_timeout(Duration::from_secs(5)).unwrap();
     let rejected = executor.try_submit(jobs.pop().unwrap()).unwrap_err();
-    assert!(matches!(rejected, SubmitError::Full(_)));
+    assert!(matches!(rejected, SubmitRejected::Full(_)));
     assert_eq!(
         residency.complete(rejected.into_job().cancel()).unwrap(),
         InstallOutcome::Cancelled
@@ -249,7 +249,7 @@ fn generator_panics_report_fatal_faults_and_stop_further_execution() {
     assert_eq!(residency.stats().resident, 0);
     let job = residency.load_requests(1).unwrap().pop().unwrap();
     let rejected = executor.try_submit(job).unwrap_err();
-    assert!(matches!(rejected, SubmitError::Failed(_)));
+    assert!(matches!(rejected, SubmitRejected::Failed(_)));
     residency.complete(rejected.into_job().cancel()).unwrap();
 }
 

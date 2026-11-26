@@ -6,7 +6,7 @@ use std::{
     thread::{self, ThreadId},
 };
 
-use compute::{ComputeExecutor, ComputeTask, SubmitError, TaskEvent, TaskInput};
+use compute::{ComputeExecutor, ComputeTask, SubmitRejected, TaskEvent, TaskInput};
 
 use super::support::{COMPLETION_TIMEOUT, isolated, pool, receive};
 
@@ -119,7 +119,7 @@ fn execution_and_unconsumed_results_hold_capacity_and_rejection_preserves_input(
         .unwrap();
     receiver.recv_timeout(COMPLETION_TIMEOUT).unwrap();
     let rejected = executor.try_submit(TaskInput::new(22, job(2))).unwrap_err();
-    assert!(matches!(rejected, SubmitError::Full(_)));
+    assert!(matches!(rejected, SubmitRejected::Full(_)));
     let input = rejected.into_input();
     assert_eq!(input.key(), 22);
     assert_eq!(input.into_task().id, 2);
@@ -222,7 +222,7 @@ fn task_failure_preserves_keys_cancels_queued_work_and_rejects_new_input() {
     assert_eq!(executor.remaining(), 0);
     assert!(matches!(
         executor.try_submit(TaskInput::new(30, job(3))),
-        Err(SubmitError::Failed(_))
+        Err(SubmitRejected::Failed(_))
     ));
 }
 

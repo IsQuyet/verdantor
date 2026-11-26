@@ -2,7 +2,7 @@
 
 use std::{num::NonZeroUsize, thread, time::Duration};
 
-use compute::{ComputeExecutor, SubmitError, TaskEvent, TaskInput};
+use compute::{ComputeExecutor, SubmitRejected, TaskEvent, TaskInput};
 
 use super::{
     super::support::{pool, receive},
@@ -112,7 +112,7 @@ fn full_rejection_has_no_worker_or_task_context() {
         executor.try_submit(TaskInput::new(1, Job::Normal)).unwrap();
         assert!(matches!(
             executor.try_submit(TaskInput::new(2, Job::Normal)),
-            Err(SubmitError::Full(_))
+            Err(SubmitRejected::Full(_))
         ));
         assert_eq!(executor.accepted(), 1);
     });
@@ -157,7 +157,7 @@ fn execution_panic_records_fault_and_failed_rejection() {
     tracing::dispatcher::with_default(&dispatch, || {
         assert!(matches!(
             executor.try_submit(TaskInput::new(2, Job::Normal)),
-            Err(SubmitError::Failed(_))
+            Err(SubmitRejected::Failed(_))
         ));
     });
     assert!(executor.shutdown().wait().unwrap().is_empty());

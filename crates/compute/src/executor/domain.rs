@@ -11,7 +11,7 @@ use super::{
     state::{Finished, Permit, State, StopOnDrop},
     worker::run_accepted,
 };
-use crate::{ComputeTask, SubmitError, TaskEvent, TaskInput, buffer::ScratchValue};
+use crate::{ComputeTask, SubmitRejected, TaskEvent, TaskInput, buffer::ScratchValue};
 
 /// 接入已有共享计算池的有界任务域，不创建另一份线程预算。
 ///
@@ -56,7 +56,7 @@ impl<K: Copy + Send + 'static, T: ComputeTask> ComputeExecutor<K, T> {
     /// # Errors
     ///
     /// 工作域已失败或排队、执行、未消费回报的总数达到容量时拒绝，不等待消费者。
-    pub fn try_submit(&self, input: TaskInput<K, T>) -> Result<(), SubmitError<K, T>> {
+    pub fn try_submit(&self, input: TaskInput<K, T>) -> Result<(), SubmitRejected<K, T>> {
         #[cfg(feature = "profiling")]
         let source = tracing::Span::current();
         #[cfg(feature = "profiling")]
@@ -71,12 +71,12 @@ impl<K: Copy + Send + 'static, T: ComputeTask> ComputeExecutor<K, T> {
         if self.is_failed() {
             #[cfg(feature = "profiling")]
             crate::profiling::submit_result(&submit, "rejected_failed", None);
-            return Err(SubmitError::Failed(input));
+            return Err(SubmitRejected::Failed(input));
         }
         if !self.state.try_acquire(self.capacity) {
             #[cfg(feature = "profiling")]
             crate::profiling::submit_result(&submit, "rejected_full", None);
-            return Err(SubmitError::Full(input));
+            return Err(SubmitRejected::Full(input));
         }
         #[cfg(feature = "profiling")]
         let context = crate::profiling::Context::task::<T>(source);

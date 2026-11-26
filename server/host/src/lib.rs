@@ -24,5 +24,5 @@ pub use lifecycle::{ServerExit, ServerExitReason, ServerHandle, ServerShutdown, 
 pub use limits::{HostAuditLimits, HostCacheLimits, HostInterestLimits};
 
 pub use generation::{
-    GenerationEvent, GenerationExecutor, GenerationFault, GenerationShutdown, SubmitError,
+    GenerationEvent, GenerationExecutor, GenerationFault, GenerationShutdown, SubmitRejected,
 };

@@ -20,4 +20,4 @@ mod task;
 
 pub use executor::{ComputeExecutor, ComputeShutdown};
 pub use fault::panic_message;
-pub use task::{ComputeTask, SubmitError, TaskEvent, TaskInput};
+pub use task::{ComputeTask, SubmitRejected, TaskEvent, TaskInput};

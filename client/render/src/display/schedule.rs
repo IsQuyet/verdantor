@@ -1,6 +1,6 @@
 use std::{collections::HashSet, sync::Arc};
 
-use compute::{SubmitError, TaskInput};
+use compute::{SubmitRejected, TaskInput};
 use mesh::MeshError;
 use space::ChunkKey;
 use voxel::Lookup;
@@ -168,7 +168,7 @@ impl NaturalDisplay {
                 });
                 Ok(true)
             }
-            Err(SubmitError::Full(input) | SubmitError::Failed(input)) => {
+            Err(SubmitRejected::Full(input) | SubmitRejected::Failed(input)) => {
                 #[cfg(feature = "profiling")]
                 profile_result(tag, "submit_rejected");
                 drop(input);

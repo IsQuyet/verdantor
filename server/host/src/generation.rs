@@ -1,8 +1,8 @@
 use std::{fmt, num::NonZeroUsize, sync::Arc};
 
 use compute::{
-    ComputeExecutor, ComputeShutdown, ComputeTask, SubmitError as ComputeSubmitError, TaskEvent,
-    TaskInput,
+    ComputeExecutor, ComputeShutdown, ComputeTask, SubmitRejected as ComputeSubmitRejected,
+    TaskEvent, TaskInput,
 };
 use crossbeam_channel::TryRecvError;
 use rayon::ThreadPool;
@@ -50,9 +50,9 @@ pub enum GenerationEvent {
     Failed(GenerationFault),
 }
 
-/// 非阻塞任务接纳失败，始终归还原请求，便于发送取消确认。
+/// 非阻塞任务接纳被拒绝，始终归还原请求，便于发送取消确认。
 #[derive(Debug)]
-pub enum SubmitError<G: Generator> {
+pub enum SubmitRejected<G: Generator> {
     /// 执行中、排队和未消费回报的总数已达容量。
     Full(GenerationJob<G>),
     /// 执行器发生致命故障，停止接纳。
@@ -60,7 +60,7 @@ pub enum SubmitError<G: Generator> {
     /// 任务不属于此执行器绑定的世界运行。
     WrongRun(GenerationJob<G>),
 }
-impl<G: Generator> SubmitError<G> {
+impl<G: Generator> SubmitRejected<G> {
     /// 取回尚未执行的请求，调用方可取消并归还其驻留容量。
     pub fn into_job(self) -> GenerationJob<G> {
         match self {
@@ -123,7 +123,7 @@ where
     /// # Errors
     ///
     /// 运行不符、容量不足或执行器已失败时归还原请求，调用方仍须确认取消。
-    pub fn try_submit(&self, job: GenerationJob<G>) -> Result<(), SubmitError<G>> {
+    pub fn try_submit(&self, job: GenerationJob<G>) -> Result<(), SubmitRejected<G>> {
         let run = job.run_id();
         #[cfg(feature = "profiling")]
         let profile_chunk = job.key();
@@ -141,7 +141,7 @@ where
         if run != self.run {
             #[cfg(feature = "profiling")]
             tracing::info!(target: "verdantor::profiling", world_run = ?run, chunk = ?profile_chunk, generation_input = ?profile_input, outcome = "wrong_run", "host.generation.submit.result");
-            return Err(SubmitError::WrongRun(job));
+            return Err(SubmitRejected::WrongRun(job));
         }
         let key = GenerationKey {
             run,
@@ -156,15 +156,15 @@ where
                 tracing::info!(target: "verdantor::profiling", world_run = ?run, chunk = ?profile_chunk, generation_input = ?profile_input, outcome = "accepted", "host.generation.submit.result");
                 Ok(())
             }
-            Err(ComputeSubmitError::Full(input)) => {
+            Err(ComputeSubmitRejected::Full(input)) => {
                 #[cfg(feature = "profiling")]
                 tracing::info!(target: "verdantor::profiling", world_run = ?run, chunk = ?profile_chunk, generation_input = ?profile_input, outcome = "capacity_full", "host.generation.submit.result");
-                Err(SubmitError::Full(input.into_task().0))
+                Err(SubmitRejected::Full(input.into_task().0))
             }
-            Err(ComputeSubmitError::Failed(input)) => {
+            Err(ComputeSubmitRejected::Failed(input)) => {
                 #[cfg(feature = "profiling")]
                 tracing::info!(target: "verdantor::profiling", world_run = ?run, chunk = ?profile_chunk, generation_input = ?profile_input, outcome = "executor_failed", "host.generation.submit.result");
-                Err(SubmitError::Failed(input.into_task().0))
+                Err(SubmitRejected::Failed(input.into_task().0))
             }
         }
     }

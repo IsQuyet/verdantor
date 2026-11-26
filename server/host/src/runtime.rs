@@ -20,7 +20,7 @@ use worldgen::Generator;
 
 use crate::{
     GenerationEvent, GenerationExecutor, ServerAcceptor, ServerConfig, ServerExit,
-    ServerExitReason, ServerFault, SubmitError, admission::AdmissionGuard, session::Session,
+    ServerExitReason, ServerFault, SubmitRejected, admission::AdmissionGuard, session::Session,
 };
 
 #[derive(Resource)]
@@ -99,10 +99,10 @@ where
             .load_requests(budget)
             .map_err(ServerFault::World)?;
         for job in jobs {
-            if let Err(error) = executor.try_submit(job) {
-                let fatal = matches!(error, SubmitError::WrongRun(_));
+            if let Err(rejected) = executor.try_submit(job) {
+                let fatal = matches!(rejected, SubmitRejected::WrongRun(_));
                 residency
-                    .complete(error.into_job().cancel())
+                    .complete(rejected.into_job().cancel())
                     .map_err(ServerFault::World)?;
                 if fatal {
                     return Err(ServerFault::ExecutorState);

@@ -39,16 +39,16 @@ impl<K: Copy, T> TaskInput<K, T> {
     }
 }
 
-/// 有界接纳失败，始终保留原输入。
+/// 有界接纳被拒绝，始终保留原输入。
 #[derive(Debug)]
-pub enum SubmitError<K, T> {
+pub enum SubmitRejected<K, T> {
     /// 排队、执行与未消费回报已达到容量。
     Full(TaskInput<K, T>),
     /// 任务域已发生致命计算故障。
     Failed(TaskInput<K, T>),
 }
 
-impl<K, T> SubmitError<K, T> {
+impl<K, T> SubmitRejected<K, T> {
     /// 收回未接纳的输入，由领域入口决定重试或取消。
     pub fn into_input(self) -> TaskInput<K, T> {
         match self {
