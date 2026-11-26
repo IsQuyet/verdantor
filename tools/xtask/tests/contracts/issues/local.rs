@@ -56,22 +56,25 @@ fn worktrees_share_private_notes() {
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
     let result = output_json(&output);
+    let id = result["note"].as_str().unwrap();
     let path = PathBuf::from(result["path"].as_str().unwrap());
-    assert!(path.starts_with(fixture.repository.join(".git/xtask/issues")));
     let output = fixture
         .command()
-        .args([
-            "issue",
-            "link",
-            "--note",
-            result["note"].as_str().unwrap(),
-            "--url",
-            EXISTING,
-        ])
+        .args(["issue", "link", "--note", id, "--url", EXISTING])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
-    let record: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let expected = fixture
+        .repository
+        .join(".git/xtask/issues")
+        .join(format!("v{}", record["format_version"]))
+        .join(format!("{id}.json"));
+    // Git 与临时目录夹具可能使用不同的大小写拼写，比较磁盘上的完整路径。
+    assert_eq!(
+        path.canonicalize().unwrap(),
+        expected.canonicalize().unwrap()
+    );
     assert_eq!(record["state"]["status"], "linked");
 }
 
