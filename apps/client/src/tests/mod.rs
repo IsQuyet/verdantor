@@ -7,3 +7,4 @@ mod profiling;
 mod support;
 mod waiting;
 mod world_switch;
+mod world_switch_gpu;
