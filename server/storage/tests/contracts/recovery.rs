@@ -1,0 +1,235 @@
+use rusqlite::Connection;
+use storage::{FORMAT_VERSION, SaveLimits, StorageError, WorldStore};
+use voxel::{ChunkData, ChunkIndex, VoxelSample};
+use world_state::{ColumnVersion, RunEpoch};
+
+use super::fixtures::{
+    SPACE_A, SPACE_B, WAIT, baseline, bind, compiled, count, creation, edit, key, load, open,
+    publish, snapshot,
+};
+
+// 冷启继承耐久序号；一个跨空间批次的差异列及其状态同水位提交。
+#[test]
+fn two_spaces_reopen_at_one_confirmed_prefix_and_clean_wal() {
+    let directory = tempfile::tempdir().unwrap();
+    let content = compiled(false);
+    let mut world = open(directory.path(), true, &content);
+    let point = world.published.next().unwrap();
+    let keys = [key(SPACE_A), key(SPACE_B)];
+    let snapshots = keys.map(|key| edit(&world, &content, key, point));
+    publish(&world, point, snapshots.to_vec());
+    assert!(world.save.wait_for(point, WAIT).unwrap());
+    let result = WorldStore::open_or_create(
+        directory.path(),
+        None,
+        content.clone(),
+        SaveLimits::default(),
+        bind,
+    );
+    assert!(matches!(result, Err(StorageError::InUse)));
+    world.store.shutdown().unwrap();
+    let wal = directory.path().join("world.store-wal");
+    assert!(wal.metadata().map_or_else(
+        |e| e.kind() == std::io::ErrorKind::NotFound,
+        |m| m.len() == 0
+    ));
+    let read = Connection::open(directory.path().join("world.store")).unwrap();
+    assert_eq!(count(&read, "PRAGMA page_size"), 4096);
+    assert_eq!(
+        read.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "wal"
+    );
+    assert_eq!(count(&read, "SELECT count(*) FROM chunk_state"), 2);
+    assert_eq!(count(&read, "SELECT count(*) FROM chunk_delta"), 6);
+    drop(read);
+    let mut reopened = open(directory.path(), false, &content);
+    assert_eq!(world.run.epoch, RunEpoch::FIRST);
+    assert_eq!(reopened.run.epoch, world.run.epoch.next().unwrap());
+    assert_eq!(reopened.saved.point().seq(), point.seq());
+    assert_eq!(reopened.published, reopened.saved.point());
+    assert_eq!(reopened.generator(), &creation().generator);
+    for expected in snapshots {
+        let actual = load(&reopened, &content, expected.key());
+        assert_eq!(
+            actual
+                .data()
+                .data()
+                .differing_bricks(expected.data().data()),
+            [0; 3]
+        );
+        assert_eq!(actual.column_versions(), expected.column_versions());
+        assert_eq!(actual.changed_at().run(), reopened.run);
+        assert_eq!(actual.changed_at().seq(), expected.changed_at().seq());
+    }
+    assert!(matches!(
+        world.load.load(
+            keys[0],
+            world.load.generation(SPACE_A).unwrap(),
+            baseline(&content)
+        ),
+        Err(StorageError::Closed)
+    ));
+    reopened.store.shutdown().unwrap();
+}
+
+// 消除全部差异后从物理差异表删除覆盖，并持续保留改变的耐久提交号。
+#[test]
+fn returning_to_baseline_removes_delta_and_retains_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let content = compiled(false);
+    let mut world = open(temp.path(), true, &content);
+    let key = key(SPACE_B);
+    let first = world.published.next().unwrap();
+    publish(&world, first, vec![edit(&world, &content, key, first)]);
+    assert!(world.save.wait_for(first, WAIT).unwrap());
+    let second = first.next().unwrap();
+    publish(
+        &world,
+        second,
+        vec![snapshot(&world, key, second, baseline(&content))],
+    );
+    world.store.shutdown().unwrap();
+    let read = Connection::open(temp.path().join("world.store")).unwrap();
+    assert_eq!(count(&read, "SELECT count(*) FROM chunk_state"), 1);
+    assert_eq!(count(&read, "SELECT count(*) FROM chunk_delta"), 0);
+    drop(read);
+    let mut world = open(temp.path(), false, &content);
+    let actual = load(&world, &content, key);
+    assert_eq!(actual.column_versions(), [ColumnVersion::BASELINE; 3]);
+    assert_eq!(actual.changed_at().seq(), second.seq());
+    assert_eq!(
+        actual
+            .data()
+            .data()
+            .differing_bricks(baseline(&content).data()),
+        [0; 3]
+    );
+    world.store.shutdown().unwrap();
+}
+
+// 新内容改变运行时编号，已有覆盖仍解析到相同稳定状态，新增编号从持久表尾部追加。
+#[test]
+fn new_content_appends_without_reinterpreting_existing_numbers() {
+    let temp = tempfile::tempdir().unwrap();
+    let old = compiled(false);
+    let new = compiled(true);
+    let mut world = open(temp.path(), true, &old);
+    let key = key(SPACE_A);
+    let point = world.published.next().unwrap();
+    publish(&world, point, vec![edit(&world, &old, key, point)]);
+    world.store.shutdown().unwrap();
+    let ids_before = persistent_ids(temp.path());
+    let mut world = open(temp.path(), false, &new);
+    let actual = load(&world, &new, key);
+    let sample = |i| actual.data().data().get(ChunkIndex::new(i).unwrap());
+    let old_natural = old.natural_id("test:rock").unwrap();
+    let new_natural = new.natural_id("test:rock").unwrap();
+    assert_ne!(old_natural, new_natural);
+    assert_eq!(sample(0).natural.material(), new_natural);
+    assert_eq!(sample(0).natural.density(), 56);
+    assert_eq!(
+        new.block_name(sample(1).block).unwrap().as_str(),
+        "test:stone"
+    );
+    assert_eq!(
+        new.liquid_state(sample(2).liquid).unwrap().kind.as_str(),
+        "test:water"
+    );
+    let wrong = content::ContentChunk::new(
+        new.clone(),
+        ChunkData::from_fn(|i| {
+            if i.linear() == 0 {
+                VoxelSample {
+                    natural: voxel::NaturalSample::saturated(new_natural),
+                    ..VoxelSample::AIR
+                }
+            } else {
+                VoxelSample::AIR
+            }
+        }),
+    )
+    .unwrap();
+    assert!(
+        matches!(world.load.load(key, world.load.generation(SPACE_A).unwrap(), wrong), Err(StorageError::SourceMismatch(found)) if found == key)
+    );
+    world.store.shutdown().unwrap();
+    assert_eq!(persistent_ids(temp.path()), ids_before);
+    let read = Connection::open(temp.path().join("world.store")).unwrap();
+    assert_eq!(count(&read, "SELECT count(*) FROM natural_table"), 2);
+    assert_eq!(count(&read, "SELECT count(*) FROM block_table"), 2);
+    assert!(
+        count(
+            &read,
+            "SELECT count(*) FROM liquid_table WHERE name='test:acid'"
+        ) > 0
+    );
+    drop(read);
+    let columns = [
+        voxel::ColumnKind::Natural,
+        voxel::ColumnKind::Block,
+        voxel::ColumnKind::Liquid,
+    ];
+    for (i, expected) in columns.into_iter().enumerate() {
+        let mut include = [true; 3];
+        include[i] = false;
+        let error = WorldStore::open_or_create(
+            temp.path(),
+            None,
+            super::fixtures::with_additions(include),
+            SaveLimits::default(),
+            bind,
+        );
+        assert!(
+            matches!(error, Err(StorageError::MissingPersistentState { column, .. }) if column == expected)
+        );
+    }
+    let mut world = open(temp.path(), false, &new);
+    assert_eq!(world.run.epoch.value(), 3);
+    world.store.shutdown().unwrap();
+}
+
+fn persistent_ids(directory: &std::path::Path) -> [u32; 3] {
+    let read = Connection::open(directory.join("world.store")).unwrap();
+    [
+        count(
+            &read,
+            "SELECT number FROM natural_table WHERE name='test:rock'",
+        ),
+        count(
+            &read,
+            "SELECT number FROM block_table WHERE name='test:stone'",
+        ),
+        count(
+            &read,
+            "SELECT min(number) FROM liquid_table WHERE name='test:water'",
+        ),
+    ]
+}
+
+// 拒绝未知的世界格式版本，且拒绝不推进元数据的运行世代。
+#[test]
+fn unknown_version_is_rejected_without_advancing_epoch() {
+    let temp = tempfile::tempdir().unwrap();
+    let content = compiled(false);
+    let mut world = open(temp.path(), true, &content);
+    world.store.shutdown().unwrap();
+    let read = Connection::open(temp.path().join("world.store")).unwrap();
+    let unknown = FORMAT_VERSION + 1;
+    read.execute("UPDATE meta SET format_version=?1", [unknown])
+        .unwrap();
+    let error = WorldStore::open_or_create(
+        temp.path(),
+        None,
+        content.clone(),
+        SaveLimits::default(),
+        bind,
+    );
+    assert!(matches!(error, Err(StorageError::UnsupportedVersion { found }) if found == unknown));
+    read.execute("UPDATE meta SET format_version=?1", [FORMAT_VERSION])
+        .unwrap();
+    drop(read);
+    let mut world = open(temp.path(), false, &content);
+    assert_eq!(world.run.epoch, RunEpoch::FIRST.next().unwrap());
+    world.store.shutdown().unwrap();
+}
