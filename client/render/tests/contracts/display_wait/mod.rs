@@ -2,4 +2,4 @@
 
 mod wait;
 
-pub(super) use wait::await_display;
+pub(crate) use wait::await_display;

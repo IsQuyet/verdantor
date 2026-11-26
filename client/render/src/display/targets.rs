@@ -1,0 +1,201 @@
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+
+use replica::{ConfirmedView, ViewChangeScope};
+use space::ChunkKey;
+
+use crate::{DisplayError, DisplayGroupId, NaturalView};
+
+use super::{
+    group::{DisplayGroup, Entry, EntryContribution, WorkState},
+    state::{NaturalDisplay, ReadyTarget},
+};
+
+impl NaturalDisplay {
+    /// 切换显示表示，保留确认输入并撤下旧表示的 CPU 结果。
+    ///
+    /// 旧在途任务仍占物理容量和输入预算，回报消费后才释放，不会作为新方式的结果采用。
+    /// 相同方式不改变票号、工作状态或已安装结果。
+    ///
+    /// # Errors
+    ///
+    /// 任务域已经失败时保留原方式并返回故障。
+    pub fn set_mode(&mut self, mode: NaturalView) -> Result<(), DisplayError> {
+        if let Some(fault) = &self.fault {
+            return Err(fault.clone());
+        }
+        if self.mode != mode {
+            self.mode = mode;
+            let keys: Vec<_> = self.entries.keys().copied().collect();
+            for key in keys {
+                self.update_entry(key, |entry, _| {
+                    entry.displayed = None;
+                    entry.work = WorkState::Idle;
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// 完整重绑定本组的目标、调度中心与唯一最新确认视图，其他组保持原状。
+    ///
+    /// 空目标集删除本组。移除目标保留物理在途容量，重订阅仍按单调票号拒收旧回报。
+    ///
+    /// # Errors
+    ///
+    /// 总目标超限、组内重复、跨组归属冲突、运行不符或任务域已失败时原子拒绝。
+    pub fn set_targets(
+        &mut self,
+        group: DisplayGroupId,
+        center: ChunkKey,
+        keys: &[ChunkKey],
+        view: Arc<ConfirmedView>,
+    ) -> Result<(), DisplayError> {
+        self.check_view(&view)?;
+        let previous = self.groups.get(&group).map_or(0, |group| group.keys.len());
+        if keys.len() > self.limits.max_targets.get() - (self.entries.len() - previous) {
+            return Err(DisplayError::TargetLimit {
+                limit: self.limits.max_targets.get(),
+            });
+        }
+        let mut unique = HashSet::new();
+        for &key in keys {
+            if !unique.insert(key) {
+                return Err(DisplayError::DuplicateTarget { key });
+            }
+            if let Some(entry) = self.entries.get(&key)
+                && entry.group != group
+            {
+                return Err(DisplayError::TargetConflict {
+                    key,
+                    owner: entry.group,
+                });
+            }
+        }
+        if unique.is_empty() {
+            return self.remove_group(group);
+        }
+        let removed: Vec<_> = self
+            .groups
+            .get(&group)
+            .into_iter()
+            .flat_map(|old| old.keys.difference(&unique).copied())
+            .collect();
+        for key in removed {
+            self.remove_entry(key);
+        }
+        if let Some(input) = self.groups.get(&group)
+            && input.center != center
+        {
+            for &key in &input.keys {
+                if matches!(self.entries[&key].work, WorkState::Idle) {
+                    self.ready.remove(&ReadyTarget::new(input.center, key));
+                }
+            }
+        }
+        let input = self.groups.entry(group).or_insert_with(|| DisplayGroup {
+            view: Arc::clone(&view),
+            center,
+            keys: HashSet::new(),
+            dependents: HashMap::new(),
+        });
+        input.view = view;
+        input.center = center;
+        input.keys = unique;
+        for &key in keys {
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.entries.entry(key) {
+                let inserted = entry.insert(Entry {
+                    group,
+                    work: WorkState::Idle,
+                    displayed: None,
+                });
+                self.contribution
+                    .replace(EntryContribution::default(), inserted.contribution());
+                self.ready.insert(ReadyTarget::new(center, key));
+            } else {
+                self.refresh_entry(key);
+            }
+        }
+        if let Some(input) = self.groups.get_mut(&group) {
+            input.reclaim_membership_capacity();
+        }
+        self.retry_capacity();
+        Ok(())
+    }
+
+    /// 接收本组最新视图，并按来源索引去重重查受影响目标。
+    ///
+    /// Keys 必须覆盖自本组上次成功交接以来的全部实际变化，包括退出、丢弃与恢复。
+    /// 仅观察切点推进且事实未变化时可传空 Keys，此时只替换组视图，后续 gather 与回报
+    /// 验收读取最新输入。消费义务丢失或键集合超限时使用 Reset 复核整组。
+    ///
+    /// # Errors
+    ///
+    /// 未知组、运行不符或任务域已失败时保持原组与全部工作状态，调用方继续保留重查义务。
+    pub fn apply_view_changes(
+        &mut self,
+        group: DisplayGroupId,
+        view: &Arc<ConfirmedView>,
+        scope: &ViewChangeScope,
+    ) -> Result<(), DisplayError> {
+        self.check_view(view)?;
+        let input = self
+            .groups
+            .get_mut(&group)
+            .ok_or(DisplayError::UnknownGroup { group })?;
+        input.view = Arc::clone(view);
+        let candidates: HashSet<_> = match scope {
+            ViewChangeScope::Reset => input.keys.clone(),
+            ViewChangeScope::Keys(keys) => keys
+                .iter()
+                .filter_map(|key| input.dependents.get(key))
+                .flatten()
+                .copied()
+                .collect(),
+        };
+        for key in candidates {
+            // 重查义务自身触发输入重试，同一 Arc 的补交与 Reset 也须完成。
+            self.refresh_entry(key);
+        }
+        Ok(())
+    }
+
+    /// 删除整组目标与依赖索引，物理任务继续占用容量直至消费回报。
+    ///
+    /// 未登记的组幂等成功。
+    ///
+    /// # Errors
+    ///
+    /// 任务域已经失败时保留全部原状态并返回故障。
+    pub fn remove_group(&mut self, group: DisplayGroupId) -> Result<(), DisplayError> {
+        if let Some(fault) = &self.fault {
+            return Err(fault.clone());
+        }
+        if let Some(input) = self.groups.get(&group) {
+            let keys: Vec<_> = input.keys.iter().copied().collect();
+            for key in keys {
+                self.remove_entry(key);
+            }
+            self.groups.remove(&group);
+            self.retry_capacity();
+        }
+        Ok(())
+    }
+
+    fn check_view(&self, view: &ConfirmedView) -> Result<(), DisplayError> {
+        if let Some(fault) = &self.fault {
+            return Err(fault.clone());
+        }
+        if let Some(point) = view.at()
+            && point.run() != self.run
+        {
+            return Err(DisplayError::WrongRun {
+                expected: self.run,
+                actual: point.run(),
+            });
+        }
+        Ok(())
+    }
+}

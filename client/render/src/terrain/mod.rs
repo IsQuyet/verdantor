@@ -4,12 +4,19 @@ mod abi;
 mod content;
 mod distributions;
 mod error;
+mod limits;
 mod material;
 mod mesh;
+mod packing;
 mod resources;
+mod texture;
 
-pub use content::{ContentGpuAssets, ContentGpuLimits, ContentGpuPlan};
+#[cfg(test)]
+mod tests;
+
+pub use content::{ContentGpuAssets, ContentGpuPlan};
 pub use error::TerrainError;
+pub use limits::ContentGpuLimits;
 pub use material::{ShadingMode, TerrainExtension, TerrainMaterial, TerrainPlugin};
 pub use mesh::{PreparedTerrainMesh, prepare_terrain_mesh};
 pub use resources::TerrainResources;

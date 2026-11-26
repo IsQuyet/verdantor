@@ -1,11 +1,27 @@
-use super::super::*;
+use std::time::Instant;
+
 use bevy::{
+    app::App,
+    asset::{AssetId, Assets},
+    ecs::{
+        prelude::Commands,
+        system::{ResMut, SystemState},
+    },
+    image::Image,
+    mesh::Mesh,
     pbr::PreparedMaterial,
     render::{
-        erased_render_asset::ErasedRenderAssets, mesh::RenderMesh, render_asset::RenderAssets,
+        RenderApp, erased_render_asset::ErasedRenderAssets, mesh::RenderMesh,
+        render_asset::RenderAssets, storage::ShaderBuffer,
     },
 };
-use render::SceneRetirement;
+use render::{NaturalScene, SceneAssets, SceneRetirement, TerrainMaterial, TerrainResources};
+
+use super::{
+    harness::{GPU_WAIT, GpuHarness},
+    natural::run_blend_acceptance,
+    view::{active_assets, key},
+};
 
 // 退役先隐藏旧地形，释放强句柄并经真实渲染调度卸载后才允许完成。
 #[test]
@@ -70,11 +86,7 @@ fn scene_retires_after_last_render_handle_and_gpu_work_complete() {
     );
 }
 
-fn prepared(
-    app: &App,
-    mesh: bevy::asset::AssetId<Mesh>,
-    material: bevy::asset::AssetId<TerrainMaterial>,
-) -> bool {
+fn prepared(app: &App, mesh: AssetId<Mesh>, material: AssetId<TerrainMaterial>) -> bool {
     let world = app.sub_app(RenderApp).world();
     world
         .resource::<RenderAssets<RenderMesh>>()

@@ -1,7 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    mem::size_of,
-    num::NonZeroUsize,
     sync::Arc,
 };
 
@@ -10,73 +8,18 @@ use bevy_image::Image;
 use bevy_math::{UVec4, Vec4};
 use bevy_render::{
     render_resource::{
-        Extent3d, TextureDataOrder, TextureDimension, TextureFormat, TextureViewDescriptor,
-        TextureViewDimension, WgpuLimits,
+        Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
     },
     storage::ShaderBuffer,
 };
 use content::{CompiledContent, TexturePeriod, TransitionMode};
 use voxel::NaturalId;
 
-use super::{GpuNatural, GpuSurface, GpuTexture, ShadingMode, TerrainError};
-
-/// 来自实际设备和共享资源所有者的限制，不把适配器理论能力当设备已启用能力。
-#[derive(Debug, Clone)]
-pub struct ContentGpuLimits {
-    pub(crate) asset_bytes: NonZeroUsize,
-    pub(crate) contents: NonZeroUsize,
-    dimension: u32,
-    layers: u32,
-    buffer_bytes: u64,
-}
-
-impl ContentGpuLimits {
-    /// 固定本次所有者预算，正式程序应传 `RenderDevice::limits()`。
-    ///
-    /// # Errors
-    ///
-    /// 设备不能容纳标准前向 PBR 与本材质的 storage buffer 时返回错误。
-    pub fn new(
-        max_asset_bytes: NonZeroUsize,
-        max_contents: NonZeroUsize,
-        device: &WgpuLimits,
-    ) -> Result<Self, TerrainError> {
-        // 常规 PBR 的 cluster 三项与 mesh 一项占四个片元 storage，本扩展另占四个。
-        check_limit(
-            "标准前向 PBR 与自然材质片元 storage buffer 数量",
-            8,
-            u64::from(device.max_storage_buffers_per_shader_stage),
-        )?;
-        check_limit("材质绑定组索引", 4, u64::from(device.max_bind_groups))?;
-        check_limit(
-            "材质 binding 编号范围",
-            107,
-            u64::from(device.max_bindings_per_bind_group),
-        )?;
-        check_limit(
-            "顶点 shader location 范围",
-            10,
-            u64::from(device.max_vertex_attributes),
-        )?;
-        Ok(Self {
-            asset_bytes: max_asset_bytes,
-            contents: max_contents,
-            dimension: device.max_texture_dimension_2d,
-            layers: device.max_texture_array_layers,
-            buffer_bytes: device
-                .max_buffer_size
-                .min(device.max_storage_buffer_binding_size),
-        })
-    }
-
-    pub(crate) fn check_buffer(&self, bytes: usize) -> Result<(), TerrainError> {
-        check_limit(
-            "storage buffer 字节",
-            u64::try_from(bytes).map_err(|_| TerrainError::SizeOverflow)?,
-            self.buffer_bytes,
-        )
-    }
-}
+use super::{
+    GpuNatural, GpuSurface, GpuTexture, ShadingMode, TerrainError,
+    limits::{ContentGpuLimits, shared_bytes},
+    texture::{TextureLayout, mip_count, texture_rate},
+};
 
 /// 已通过预算检查但尚未注册到 Bevy 的完整内容资源。
 ///
@@ -395,202 +338,11 @@ impl ContentGpuPlan {
     }
 }
 
-struct TextureLayout {
-    width: u32,
-    height: u32,
-    layers: u32,
-    mips: u32,
-    bytes: usize,
-}
-
-impl TextureLayout {
-    fn checked(content: &CompiledContent, limits: &ContentGpuLimits) -> Result<Self, TerrainError> {
-        let mut width = 1;
-        let mut height = 1;
-        let mut layers = 0_u32;
-        for array in content.texture_arrays() {
-            width = width.max(array.width());
-            height = height.max(array.height());
-            layers = layers
-                .checked_add(
-                    u32::try_from(array.layers().len()).map_err(|_| TerrainError::SizeOverflow)?,
-                )
-                .ok_or(TerrainError::SizeOverflow)?;
-            let expected = mip_count(array.width(), array.height());
-            for layer in array.layers() {
-                if layer.mips().len()
-                    != usize::try_from(expected).map_err(|_| TerrainError::SizeOverflow)?
-                {
-                    return Err(TerrainError::InvalidContent("纹理 mip 链不完整"));
-                }
-                for (level, pixels) in layer.mips().iter().enumerate() {
-                    let level = u32::try_from(level).map_err(|_| TerrainError::SizeOverflow)?;
-                    if pixels.width() != (array.width() >> level).max(1)
-                        || pixels.height() != (array.height() >> level).max(1)
-                    {
-                        return Err(TerrainError::InvalidContent("纹理 mip 原生尺寸不一致"));
-                    }
-                }
-            }
-        }
-        layers = layers.max(1);
-        check_limit(
-            "二维纹理宽度",
-            u64::from(width),
-            u64::from(limits.dimension),
-        )?;
-        check_limit(
-            "二维纹理高度",
-            u64::from(height),
-            u64::from(limits.dimension),
-        )?;
-        check_limit("二维数组层数", u64::from(layers), u64::from(limits.layers))?;
-        let mips = mip_count(width, height);
-        let mut bytes = 0_usize;
-        for level in 0..mips {
-            let level_bytes = u64::from((width >> level).max(1))
-                .checked_mul(u64::from((height >> level).max(1)))
-                .and_then(|value| value.checked_mul(4))
-                .and_then(|value| value.checked_mul(u64::from(layers)))
-                .ok_or(TerrainError::SizeOverflow)?;
-            bytes = bytes
-                .checked_add(usize::try_from(level_bytes).map_err(|_| TerrainError::SizeOverflow)?)
-                .ok_or(TerrainError::SizeOverflow)?;
-        }
-        Ok(Self {
-            width,
-            height,
-            layers,
-            mips,
-            bytes,
-        })
-    }
-
-    fn pack(&self, content: &CompiledContent) -> Result<Image, TerrainError> {
-        let mut data = vec![0; self.bytes];
-        let mut destination = 0_usize;
-        for array in content.texture_arrays() {
-            for layer in array.layers() {
-                for level in 0..self.mips {
-                    let width = (self.width >> level).max(1);
-                    let height = (self.height >> level).max(1);
-                    let row_bytes = usize::try_from(width)
-                        .map_err(|_| TerrainError::SizeOverflow)?
-                        .checked_mul(4)
-                        .ok_or(TerrainError::SizeOverflow)?;
-                    if let Some(source) = layer
-                        .mips()
-                        .get(usize::try_from(level).map_err(|_| TerrainError::SizeOverflow)?)
-                    {
-                        let source_row = usize::try_from(source.width())
-                            .map_err(|_| TerrainError::SizeOverflow)?
-                            .checked_mul(4)
-                            .ok_or(TerrainError::SizeOverflow)?;
-                        for (row, pixels) in source.rgba().chunks_exact(source_row).enumerate() {
-                            let begin = destination
-                                .checked_add(
-                                    row.checked_mul(row_bytes)
-                                        .ok_or(TerrainError::SizeOverflow)?,
-                                )
-                                .ok_or(TerrainError::SizeOverflow)?;
-                            data.get_mut(
-                                begin
-                                    ..begin
-                                        .checked_add(source_row)
-                                        .ok_or(TerrainError::SizeOverflow)?,
-                            )
-                            .ok_or(TerrainError::InvalidContent("纹理打包范围越界"))?
-                            .copy_from_slice(pixels);
-                        }
-                    }
-                    destination = destination
-                        .checked_add(
-                            row_bytes
-                                .checked_mul(
-                                    usize::try_from(height)
-                                        .map_err(|_| TerrainError::SizeOverflow)?,
-                                )
-                                .ok_or(TerrainError::SizeOverflow)?,
-                        )
-                        .ok_or(TerrainError::SizeOverflow)?;
-                }
-            }
-        }
-        let mut image = Image::new_uninit(
-            Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: self.layers,
-            },
-            TextureDimension::D2,
-            TextureFormat::Rgba8UnormSrgb,
-            RenderAssetUsages::RENDER_WORLD,
-        );
-        image.data = Some(data);
-        image.data_order = TextureDataOrder::LayerMajor;
-        image.texture_descriptor.mip_level_count = self.mips;
-        image.texture_view_descriptor = Some(TextureViewDescriptor {
-            dimension: Some(TextureViewDimension::D2Array),
-            ..Default::default()
-        });
-        Ok(image)
-    }
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "仅将求出的有界局部周期频率量化为 GPU f32"
-)]
-pub(super) fn texture_rate(period: TexturePeriod) -> f32 {
-    (f64::from(period.repeats.get()) / f64::from(period.cells.get())) as f32
-}
-
-fn mip_count(width: u32, height: u32) -> u32 {
-    u32::BITS - width.max(height).leading_zeros()
-}
-
-fn shared_bytes(
-    image: usize,
-    surfaces: usize,
-    naturals: usize,
-    hard: usize,
-    limits: &ContentGpuLimits,
-) -> Result<usize, TerrainError> {
-    let mut total = image;
-    for (count, stride) in [
-        (surfaces, size_of::<GpuSurface>()),
-        (naturals, size_of::<GpuNatural>()),
-        (hard, size_of::<u32>()),
-    ] {
-        let bytes = count
-            .checked_mul(stride)
-            .ok_or(TerrainError::SizeOverflow)?;
-        limits.check_buffer(bytes)?;
-        total = total.checked_add(bytes).ok_or(TerrainError::SizeOverflow)?;
-    }
-    if total > limits.asset_bytes.get() {
-        return Err(TerrainError::Budget {
-            required: total,
-            limit: limits.asset_bytes.get(),
-        });
-    }
-    Ok(total)
-}
-
-fn check_limit(resource: &'static str, required: u64, limit: u64) -> Result<(), TerrainError> {
-    if required > limit {
-        Err(TerrainError::DeviceLimit {
-            resource,
-            required,
-            limit,
-        })
-    } else {
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
+    use bevy_render::render_resource::WgpuLimits;
     use content::{PackSource, compile};
 
     use super::*;

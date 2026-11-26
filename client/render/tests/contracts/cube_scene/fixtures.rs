@@ -1,8 +1,3 @@
-//! 通过完整确认副本验证 Cube 显示依赖、自然模式隔离与场景网格装配。
-
-mod display_wait;
-mod support;
-
 use std::{
     num::{NonZeroU64, NonZeroUsize},
     sync::Arc,
@@ -18,7 +13,7 @@ use bevy_image::Image;
 use bevy_mesh::{Mesh, Mesh3d};
 use bevy_render::{render_resource::WgpuLimits, storage::ShaderBuffer};
 use content::{CompiledContent, ContentChunk, PackSource, compile};
-use mesh::{CubeFace, NaturalMethod};
+use mesh::NaturalMethod;
 use net::{
     BatchChange, BatchId, BatchManifest, ChunkResult, ServerControl, SessionId, SubscriptionId,
 };
@@ -36,11 +31,13 @@ use world_state::{
     ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch, WorldId, WorldRun,
 };
 
-use display_wait::await_display;
-use support::{approval, column_changes};
+use crate::{
+    display_wait::await_display,
+    support::{approval, column_changes},
+};
 
-const WAIT: Duration = Duration::from_secs(10);
-const MODES: [NaturalView; 3] = [
+pub(super) const WAIT: Duration = Duration::from_secs(10);
+pub(super) const MODES: [NaturalView; 3] = [
     NaturalView::Surface(NaturalMethod::SurfaceNets),
     NaturalView::Surface(NaturalMethod::MarchingCubes),
     NaturalView::RawCubes,
@@ -58,7 +55,7 @@ fn run() -> WorldRun {
     }
 }
 
-fn key(coords: [i64; 3]) -> ChunkKey {
+pub(super) fn key(coords: [i64; 3]) -> ChunkKey {
     ChunkKey::new(SpaceId(1), coords).unwrap()
 }
 
@@ -149,7 +146,7 @@ fn snapshot_manifest(
     .unwrap()
 }
 
-fn confirmed_view(
+pub(super) fn confirmed_view(
     root: ChunkKey,
     content: &Arc<CompiledContent>,
     sequence: u64,
@@ -253,20 +250,20 @@ fn confirmed_view(
     confirmed
 }
 
-struct Fixture {
-    content: Arc<CompiledContent>,
+pub(super) struct Fixture {
+    pub(super) content: Arc<CompiledContent>,
     pool: Arc<ThreadPool>,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             content: content(),
             pool: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
         }
     }
 
-    fn display(&self, root: ChunkKey, view: &Arc<ConfirmedView>) -> NaturalDisplay {
+    pub(super) fn display(&self, root: ChunkKey, view: &Arc<ConfirmedView>) -> NaturalDisplay {
         let mut display = NaturalDisplay::new(run(), Arc::clone(&self.pool), display_limits());
         display
             .set_targets(DisplayGroupId(0), root, &[root], Arc::clone(view))
@@ -277,7 +274,11 @@ impl Fixture {
 }
 
 #[track_caller]
-fn await_record(display: &mut NaturalDisplay, root: ChunkKey, view: &Arc<ConfirmedView>) {
+pub(super) fn await_record(
+    display: &mut NaturalDisplay,
+    root: ChunkKey,
+    view: &Arc<ConfirmedView>,
+) {
     let budget = DisplayBudget {
         results: 8,
         requests: 8,
@@ -288,14 +289,14 @@ fn await_record(display: &mut NaturalDisplay, root: ChunkKey, view: &Arc<Confirm
     });
 }
 
-fn record(display: &NaturalDisplay, root: ChunkKey) -> &DisplayRecord {
+pub(super) fn record(display: &NaturalDisplay, root: ChunkKey) -> &DisplayRecord {
     let Lookup::Known(record) = display.displayed(root) else {
         panic!("目标必须有后台显示结果");
     };
     record
 }
 
-fn assert_natural_empty(mesh: &DisplayMesh) {
+pub(super) fn assert_natural_empty(mesh: &DisplayMesh) {
     let indices = match mesh {
         DisplayMesh::Surface(mesh) => mesh.geometry().indices(),
         DisplayMesh::RawCubes(mesh) => mesh.geometry().indices(),
@@ -303,7 +304,7 @@ fn assert_natural_empty(mesh: &DisplayMesh) {
     assert!(indices.is_empty(), "测试输入的自然列应为空");
 }
 
-fn scene_budget() -> SceneBudget {
+pub(super) fn scene_budget() -> SceneBudget {
     SceneBudget {
         updates: 8,
         upload_bytes: usize::MAX,
@@ -311,18 +312,18 @@ fn scene_budget() -> SceneBudget {
     }
 }
 
-struct SceneFixture {
-    scene: NaturalScene,
-    assets: Assets<Mesh>,
+pub(super) struct SceneFixture {
+    pub(super) scene: NaturalScene,
+    pub(super) assets: Assets<Mesh>,
     materials: Assets<TerrainMaterial>,
     buffers: Assets<ShaderBuffer>,
     images: Assets<Image>,
     resources: TerrainResources,
-    world: World,
+    pub(super) world: World,
 }
 
 impl SceneFixture {
-    fn new(display: &NaturalDisplay) -> Self {
+    pub(super) fn new(display: &NaturalDisplay) -> Self {
         Self {
             scene: NaturalScene::new(
                 display,
@@ -341,7 +342,7 @@ impl SceneFixture {
         }
     }
 
-    fn advance(
+    pub(super) fn advance(
         &mut self,
         display: &NaturalDisplay,
         frame: Frame,
@@ -365,7 +366,7 @@ impl SceneFixture {
         result
     }
 
-    fn entity(&mut self, key: ChunkKey) -> Entity {
+    pub(super) fn entity(&mut self, key: ChunkKey) -> Entity {
         let mut query = self.world.query::<(Entity, &NaturalChunk)>();
         query
             .iter(&self.world)
@@ -373,248 +374,7 @@ impl SceneFixture {
             .expect("Cube 场景需要实际显示实体")
     }
 
-    fn mesh_handle(&self, entity: Entity) -> Handle<Mesh> {
+    pub(super) fn mesh_handle(&self, entity: Entity) -> Handle<Mesh> {
         self.world.get::<Mesh3d>(entity).unwrap().0.clone()
     }
-}
-
-// 完整27块确认副本的cube_only结果跨自然模式保持几何并安装真实场景网格。
-#[test]
-fn cube_only_geometry_survives_natural_mode_changes_and_installs_scene_meshes() {
-    let fixture = Fixture::new();
-    let root = key([0; 3]);
-    let view = confirmed_view(
-        root,
-        &fixture.content,
-        1,
-        [ColumnVersion::BASELINE; 3],
-        &[[8, 8, 8]],
-        LiquidId(0),
-    );
-    for z in -1..=1 {
-        for y in -1..=1 {
-            for x in -1..=1 {
-                assert!(matches!(
-                    view.snapshot(root.checked_offset([x, y, z]).unwrap()),
-                    Lookup::Known(_)
-                ));
-            }
-        }
-    }
-
-    let mut display = fixture.display(root, &view);
-    let mut reference_quads = None;
-    for mode in MODES {
-        display.set_mode(mode).unwrap();
-        await_record(&mut display, root, &view);
-        let current = record(&display, root);
-        assert_natural_empty(current.mesh());
-        assert_eq!(current.blocks().quads().len(), 6);
-        let cube = fixture
-            .content
-            .cube(fixture.content.block_id("test:cube").unwrap())
-            .unwrap();
-        for (index, (face, quad)) in CubeFace::ALL
-            .into_iter()
-            .zip(current.blocks().quads())
-            .enumerate()
-        {
-            assert_eq!(quad.face(), face);
-            assert_eq!(quad.surface(), cube.faces()[index]);
-        }
-        if let Some(reference) = &reference_quads {
-            assert_eq!(current.blocks().quads(), reference);
-        } else {
-            reference_quads = Some(current.blocks().quads().to_vec());
-        }
-    }
-
-    let mut scene = SceneFixture::new(&display);
-    let progress = scene
-        .advance(&display, Frame::from(root), scene_budget())
-        .unwrap();
-    assert_eq!((progress.prepared, progress.installed), (1, 1));
-    assert_eq!(scene.scene.stats().visible_meshes, 1);
-    let entity = scene.entity(root);
-    let handle = scene.mesh_handle(entity);
-    let gpu_mesh = scene.assets.get(&handle).unwrap();
-    assert_indexed_cube(gpu_mesh, record(&display, root).blocks().quads());
-    assert!(display.shutdown().wait().unwrap().fault.is_none());
-}
-
-fn assert_indexed_cube(gpu_mesh: &Mesh, quads: &[mesh::BlockQuad]) {
-    let positions = gpu_mesh
-        .attribute(Mesh::ATTRIBUTE_POSITION)
-        .unwrap()
-        .as_float3()
-        .unwrap();
-    let normals = gpu_mesh
-        .attribute(Mesh::ATTRIBUTE_NORMAL)
-        .unwrap()
-        .as_float3()
-        .unwrap();
-    assert_eq!(positions.len(), 24);
-    let indices: Vec<_> = gpu_mesh.indices().unwrap().iter().collect();
-    assert_eq!(indices.len(), 36);
-    for (quad, corners) in quads.iter().zip(indices.chunks_exact(6)) {
-        let [u, v] = quad.axes();
-        let [width, height] = quad.size();
-        for (&index, [du, dv]) in corners.iter().zip([
-            [0.0, 0.0],
-            [width, 0.0],
-            [width, height],
-            [0.0, 0.0],
-            [width, height],
-            [0.0, height],
-        ]) {
-            let mut point = quad.origin();
-            point[u] += du;
-            point[v] += dv;
-            let expected = (bevy_math::DVec3::from_array(point) * 0.5)
-                .as_vec3()
-                .to_array();
-            assert_eq!(
-                positions[index].map(f32::to_bits),
-                expected.map(f32::to_bits)
-            );
-            let expected = bevy_math::IVec3::from_array(quad.face().normal())
-                .as_vec3()
-                .to_array();
-            assert_eq!(normals[index].map(f32::to_bits), expected.map(f32::to_bits));
-        }
-    }
-}
-
-// 方块列变化触发cube重建而液体列变化仍可复用同一结果。
-#[test]
-fn block_column_changes_rebuild_cubes_while_liquid_changes_reuse_results() {
-    let fixture = Fixture::new();
-    let root = key([0; 3]);
-    let baseline = [ColumnVersion::BASELINE; 3];
-    let original = confirmed_view(
-        root,
-        &fixture.content,
-        1,
-        baseline,
-        &[[8, 8, 8]],
-        LiquidId(0),
-    );
-    let mut display = fixture.display(root, &original);
-    let old = record(&display, root).clone();
-    let old_quads = old.blocks().quads().to_vec();
-
-    let block_changed = confirmed_view(
-        root,
-        &fixture.content,
-        2,
-        [
-            ColumnVersion::BASELINE,
-            ColumnVersion::from_commit(CommitSeq::new(2)),
-            ColumnVersion::BASELINE,
-        ],
-        &[[9, 8, 8]],
-        LiquidId(0),
-    );
-    display
-        .set_targets(DisplayGroupId(0), root, &[root], Arc::clone(&block_changed))
-        .unwrap();
-    await_record(&mut display, root, &block_changed);
-    let changed = record(&display, root);
-    assert!(changed.ticket().value() > old.ticket().value());
-    assert_ne!(changed.blocks().quads(), old_quads);
-    assert!(changed.sources().matches(|key| block_changed.snapshot(key)));
-
-    let liquid_changed = confirmed_view(
-        root,
-        &fixture.content,
-        3,
-        [
-            ColumnVersion::BASELINE,
-            ColumnVersion::from_commit(CommitSeq::new(2)),
-            ColumnVersion::from_commit(CommitSeq::new(3)),
-        ],
-        &[[9, 8, 8]],
-        LiquidId(1),
-    );
-    let ticket = changed.ticket();
-    let quads = changed.blocks().quads().to_vec();
-    display
-        .set_targets(
-            DisplayGroupId(0),
-            root,
-            &[root],
-            Arc::clone(&liquid_changed),
-        )
-        .unwrap();
-    assert_eq!(record(&display, root).ticket(), ticket);
-    display
-        .advance(DisplayBudget {
-            results: 8,
-            requests: 8,
-        })
-        .unwrap();
-    assert_eq!(display.stats().in_flight, 0);
-    assert_eq!(record(&display, root).ticket(), ticket);
-    assert_eq!(record(&display, root).blocks().quads(), quads);
-    assert!(display.shutdown().wait().unwrap().fault.is_none());
-}
-
-// 移除方块后撤销实体并按移除预算回收cube网格资产。
-#[test]
-fn removed_blocks_retire_entities_and_reclaim_cube_assets_within_budget() {
-    let fixture = Fixture::new();
-    let root = key([0; 3]);
-    let original = confirmed_view(
-        root,
-        &fixture.content,
-        1,
-        [ColumnVersion::BASELINE; 3],
-        &[[8, 8, 8]],
-        LiquidId(0),
-    );
-    let mut display = fixture.display(root, &original);
-    let mut scene = SceneFixture::new(&display);
-    scene
-        .advance(&display, Frame::from(root), scene_budget())
-        .unwrap();
-    let entity = scene.entity(root);
-    let mesh = scene.mesh_handle(entity);
-    assert!(scene.assets.get(&mesh).is_some());
-
-    let removed = confirmed_view(
-        root,
-        &fixture.content,
-        2,
-        [
-            ColumnVersion::BASELINE,
-            ColumnVersion::from_commit(CommitSeq::new(2)),
-            ColumnVersion::BASELINE,
-        ],
-        &[],
-        LiquidId(0),
-    );
-    display
-        .set_targets(DisplayGroupId(0), root, &[root], Arc::clone(&removed))
-        .unwrap();
-    await_record(&mut display, root, &removed);
-    let progress = scene
-        .advance(&display, Frame::from(root), scene_budget())
-        .unwrap();
-    assert_eq!(progress.installed, 1);
-    assert!(scene.world.get_entity(entity).is_err());
-    assert!(scene.assets.get(&mesh).is_some());
-    assert_eq!(scene.scene.stats().retired, 1);
-    let progress = scene
-        .advance(
-            &display,
-            Frame::from(root),
-            SceneBudget {
-                removals: 1,
-                ..scene_budget()
-            },
-        )
-        .unwrap();
-    assert_eq!(progress.removed, 1);
-    assert!(scene.assets.get(&mesh).is_none());
-    assert!(display.shutdown().wait().unwrap().fault.is_none());
 }

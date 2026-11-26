@@ -59,5 +59,13 @@ serde_json.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 
+[[test]]
+name = "contracts"
+path = "tests/contracts/mod.rs"
+
+[[test]]
+name = "terrain_gpu"
+path = "tests/terrain_gpu/mod.rs"
+
 [lints]
 workspace = true
