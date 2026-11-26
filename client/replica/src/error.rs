@@ -127,6 +127,8 @@ pub enum ClientError {
     AuditRetiring,
     /// 审计限额无法表示所需的有界元数据空间。
     AuditCapacity,
+    /// 待发编辑命令队列已满，原命令未入队。
+    EditQueueFull,
     /// 本会话的订阅序号耗尽。
     CounterExhausted,
     /// 局部订阅生命周期操作失败。
@@ -150,6 +152,7 @@ impl fmt::Display for ClientError {
             Self::AuditFrozen => formatter.write_str("当前订阅正在冻结持有账"),
             Self::AuditRetiring => formatter.write_str("旧审计订阅正在退役，请稍后重试需求"),
             Self::AuditCapacity => formatter.write_str("审计元数据预算无法容纳本轮状态"),
+            Self::EditQueueFull => formatter.write_str("客户端待发编辑队列已满"),
             Self::CounterExhausted => formatter.write_str("客户端订阅序号耗尽"),
             Self::Replica(error) => write!(formatter, "客户端订阅操作失败：{error}"),
         }
@@ -178,6 +181,8 @@ pub enum ClientFault {
     AuditProtocol,
     /// 兴趣结果超出已发送版本，或违反当前订阅上下文。
     InterestProtocol,
+    /// 编辑回执或耐久水位违反同运行或单调前进合同。
+    EditProtocol,
     /// 审计结束握手未能在固定期限内完成。
     AuditTimedOut,
     /// 接收消息或发送消息超过传输上限，可靠流必须终止。

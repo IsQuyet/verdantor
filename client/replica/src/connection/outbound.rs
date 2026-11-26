@@ -97,21 +97,22 @@ impl ClientSession {
         }
         let mut sent = 0;
         let mut idle = 0;
-        while sent < self.limits.send_control.get() && idle < 3 {
+        while sent < self.limits.send_control.get() && idle < 4 {
             let class = self.send_class;
             let progress = match class {
                 0 => self.send_fact(Instant::now())?,
                 1 => self.send_page(Instant::now())?,
+                2 => self.send_edit()?,
                 _ => self.send_group_control()?,
             };
             match progress {
                 SendProgress::Sent => {
-                    self.send_class = (class + 1) % 3;
+                    self.send_class = (class + 1) % 4;
                     sent += 1;
                     idle = 0;
                 }
                 SendProgress::Idle => {
-                    self.send_class = (class + 1) % 3;
+                    self.send_class = (class + 1) % 4;
                     idle += 1;
                 }
                 // 字节背压保留本类的服务责任，后到小消息不能抢走正在积累的空间。

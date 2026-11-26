@@ -8,7 +8,10 @@ use net::{
 };
 use world_state::WorldRun;
 
-use super::interest::{Interest, InterestState};
+use super::{
+    edit::EditClientState,
+    interest::{Interest, InterestState},
+};
 use crate::{
     CacheError, CachedChunks, ClientError, ClientFault, ClientLimits, GroupId, Replica,
     ReplicaError, ViewChanges, audit::ClientAudit, cache::CacheExchange, facts::Facts,
@@ -70,6 +73,7 @@ pub struct ClientSession {
     pub(super) audit: Option<ClientAudit>,
     pub(super) latest_audit: u64,
     pub(super) last_closed_audit: Option<(AuditId, AuditOutcome)>,
+    pub(super) edit: EditClientState,
     pub(super) send_class: u8,
     pub(super) group_cursor: usize,
 }
@@ -115,6 +119,7 @@ impl ClientSession {
             audit: None,
             latest_audit: 0,
             last_closed_audit: None,
+            edit: EditClientState::default(),
             send_class: 0,
             group_cursor: 0,
         })
@@ -207,6 +212,7 @@ impl ClientSession {
         if !matches!(self.link, Link::Failed(_)) {
             self.link = Link::Disconnected;
         }
+        self.edit.clear_outbound();
         for group in self.groups.values_mut() {
             group.replica.invalidate();
         }
@@ -214,6 +220,7 @@ impl ClientSession {
 
     pub(super) fn fail(&mut self, fault: ClientFault) {
         self.link = Link::Failed(fault);
+        self.edit.clear_outbound();
         for group in self.groups.values_mut() {
             group.replica.invalidate();
         }

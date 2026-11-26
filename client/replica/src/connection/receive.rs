@@ -78,6 +78,12 @@ impl ClientSession {
                 self.audit = None;
                 Ok(())
             }
+            ServerControl::EditOutcome { op_id, outcome } => {
+                self.edit.receive_outcome(self.run, op_id, outcome)
+            }
+            ServerControl::SavedWatermark(watermark) => {
+                self.edit.receive_watermark(self.run, watermark)
+            }
             control => {
                 let subscription = match &control {
                     ServerControl::Manifest(manifest) => manifest.id().subscription(),

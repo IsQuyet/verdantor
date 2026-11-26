@@ -27,7 +27,9 @@ impl Replica {
             | ServerControl::AuditBegin { .. }
             | ServerControl::AuditRead { .. }
             | ServerControl::AuditFinish { .. }
-            | ServerControl::AuditClosed { .. } => return Err(ReplicaError::InvalidManifest),
+            | ServerControl::AuditClosed { .. }
+            | ServerControl::EditOutcome { .. }
+            | ServerControl::SavedWatermark(_) => return Err(ReplicaError::InvalidManifest),
         };
         #[cfg(feature = "profiling")]
         let _span = tracing::info_span!(
@@ -68,7 +70,9 @@ impl Replica {
             | ServerControl::AuditBegin { .. }
             | ServerControl::AuditRead { .. }
             | ServerControl::AuditFinish { .. }
-            | ServerControl::AuditClosed { .. } => Err(ReplicaError::InvalidManifest),
+            | ServerControl::AuditClosed { .. }
+            | ServerControl::EditOutcome { .. }
+            | ServerControl::SavedWatermark(_) => Err(ReplicaError::InvalidManifest),
         };
         if result.is_err() {
             self.invalidate();

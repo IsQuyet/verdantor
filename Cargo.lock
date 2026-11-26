@@ -4307,6 +4307,7 @@ dependencies = [
  "blake3",
  "content",
  "divan",
+ "edit",
  "imbl",
  "net",
  "proptest",

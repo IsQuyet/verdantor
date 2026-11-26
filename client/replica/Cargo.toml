@@ -19,6 +19,7 @@ tracy = ["profiling", "tracing-tracy/enable", "tracing-tracy/ondemand"]
 bevy_app.workspace = true
 bevy_ecs.workspace = true
 content = { path = "../../crates/content" }
+edit = { path = "../../crates/edit" }
 imbl.workspace = true
 net = { path = "../../crates/net" }
 space = { path = "../../crates/space" }

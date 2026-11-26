@@ -1,6 +1,7 @@
 //! 客户端会话、多组兴趣需求合并、控制背压调度与审计协议驱动。
 
 mod adopt;
+mod edit;
 mod group_control;
 mod interest;
 mod outbound;
