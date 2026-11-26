@@ -16,6 +16,7 @@ use super::{
 #[derive(Debug, PartialEq)]
 pub(crate) struct Options {
     pub content: ContentInput,
+    pub world: Option<PathBuf>,
     pub smoke_frames: Option<NonZeroU32>,
     pub smoke_image: Option<PathBuf>,
     pub smoke_scenario: SmokeScenario,
@@ -33,6 +34,7 @@ impl Options {
         let mut args = args.into_iter();
         let mut packs = Vec::new();
         let mut compiled = None;
+        let mut world = None;
         let mut shading = None;
         let mut smoke = SmokeArguments::default();
         let mut diagnostics = DiagnosticsArguments::default();
@@ -54,6 +56,12 @@ impl Options {
                         return Err("--content 不能重复指定".to_owned());
                     }
                     compiled = Some(PathBuf::from(option_value(&mut args, "--content")?));
+                }
+                Some("--world") => {
+                    if world.is_some() {
+                        return Err("--world 不能重复指定".to_owned());
+                    }
+                    world = Some(PathBuf::from(option_value(&mut args, "--world")?));
                 }
                 Some("--shading") => {
                     if shading.is_some() {
@@ -104,6 +112,7 @@ impl Options {
         let content = resolve_content(packs, compiled)?;
         Ok(Some(Self {
             content,
+            world,
             smoke_frames: smoke.frames,
             smoke_image: smoke.image,
             smoke_scenario: smoke.scenario.unwrap_or_default(),
@@ -289,6 +298,7 @@ mod tests {
             options,
             Options {
                 content: ContentInput::Packs(vec![PathBuf::from("content/verdantor.base")]),
+                world: None,
                 smoke_frames: None,
                 smoke_image: None,
                 smoke_scenario: SmokeScenario::Stationary,
@@ -300,6 +310,26 @@ mod tests {
                 shading: ShadingMode::Content,
             }
         );
+    }
+
+    // --world 保留存档目录路径，并拒绝重复或缺少参数值。
+    #[test]
+    fn world_directory_preserves_path_and_rejects_duplicate_or_missing() {
+        let options = Options::parse(["--world", ".local/saves/demo"].map(OsString::from))
+            .unwrap()
+            .unwrap();
+        assert_eq!(options.world, Some(PathBuf::from(".local/saves/demo")));
+        for args in [
+            vec!["--world"],
+            vec!["--world", ""],
+            vec!["--world", "a", "--world", "b"],
+        ] {
+            assert!(
+                Options::parse(args.into_iter().map(OsString::from))
+                    .unwrap_err()
+                    .contains("--world")
+            );
+        }
     }
 
     // 显式内容包按输入顺序保留原始路径，构成完整的包列表。

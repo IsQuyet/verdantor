@@ -1,5 +1,6 @@
 use std::{
     num::{NonZeroUsize, TryFromIntError},
+    path::PathBuf,
     sync::Arc,
     thread,
     time::Duration,
@@ -10,7 +11,7 @@ use uuid::Uuid;
 
 use content::CompiledContent;
 use content_io::{LoadLimits, load_artifact, load_packs};
-use host::{ServerConfig, ServerHandle, TickBudget, spawn_server};
+use host::{ServerConfig, ServerHandle, TickBudget, spawn_persistent_server, spawn_server};
 use net::{LocalClient, LocalLimits, LocalServer, QueueLimits, ReceiveLimits, local_connection};
 use render::{DisplayLimits, NaturalDisplay, NaturalView};
 use replica::{ClientLimits, ClientSession, ReplicaLimits};
@@ -137,6 +138,8 @@ impl WorldGenerator {
 /// 每次装配都创建独立运行身份、宿主、连接和显示任务域。
 pub(crate) struct WorldFactory {
     generator: WorldGenerator,
+    world_dir: Option<PathBuf>,
+    terrain_parameters: TerrainParameters,
     shared: Arc<rayon::ThreadPool>,
     threads: ThreadBudget,
     task_capacity: NonZeroUsize,
@@ -180,6 +183,8 @@ impl WorldFactory {
         let view_distance = options.view_distance;
         Ok(Self {
             generator,
+            world_dir: options.world.clone(),
+            terrain_parameters: parameters,
             shared,
             threads,
             task_capacity,
@@ -207,25 +212,49 @@ impl WorldFactory {
 
     /// 在共享池外装配。接纳失败时先完成新宿主的关闭，再交回错误。
     pub(crate) fn launch(&self, mode: NaturalView) -> Result<Integrated, StartupError> {
-        let run = WorldRun {
-            world: WorldId::new(Uuid::new_v4()),
-            epoch: RunEpoch::FIRST,
-        };
-        let config = server_config(run, self.task_capacity, self.view_distance)
-            .map_err(StartupError::ServerConfig)?;
-        let mut display = NaturalDisplay::new(run, Arc::clone(&self.shared), self.display_limits);
-        display.set_mode(mode).map_err(StartupError::Display)?;
-        let host = match &self.generator {
-            WorldGenerator::Terrain(generator) => {
-                spawn_server(config, Arc::clone(generator), Arc::clone(&self.shared))
-            }
-            #[cfg(test)]
-            WorldGenerator::Step(generator) => {
-                spawn_server(config, Arc::clone(generator), Arc::clone(&self.shared))
-            }
-        }
-        .map_err(StartupError::Host)?;
         let content = self.generator.content();
+        let (run, host) = if let (Some(world_dir), WorldGenerator::Terrain(_)) =
+            (&self.world_dir, &self.generator)
+        {
+            let (opened, terrain) = crate::world_storage::open_terrain_world(
+                world_dir,
+                Arc::clone(content),
+                self.terrain_parameters,
+                &TerrainBindings::default(),
+            )
+            .map_err(StartupError::Storage)?;
+            let run = opened.run;
+            let config = server_config(run, self.task_capacity, self.view_distance)
+                .map_err(StartupError::ServerConfig)?;
+            let host = spawn_persistent_server(config, terrain, Arc::clone(&self.shared), opened)
+                .map_err(StartupError::Host)?;
+            (run, host)
+        } else {
+            let run = WorldRun {
+                world: WorldId::new(Uuid::new_v4()),
+                epoch: RunEpoch::FIRST,
+            };
+            let config = server_config(run, self.task_capacity, self.view_distance)
+                .map_err(StartupError::ServerConfig)?;
+            let host = match &self.generator {
+                WorldGenerator::Terrain(generator) => {
+                    spawn_server(config, Arc::clone(generator), Arc::clone(&self.shared))
+                }
+                #[cfg(test)]
+                WorldGenerator::Step(generator) => {
+                    spawn_server(config, Arc::clone(generator), Arc::clone(&self.shared))
+                }
+            }
+            .map_err(StartupError::Host)?;
+            (run, host)
+        };
+        let mut display = NaturalDisplay::new(run, Arc::clone(&self.shared), self.display_limits);
+        if let Err(error) = display.set_mode(mode) {
+            return Err(close_host_after_start_failure(
+                host,
+                StartupError::Display(error),
+            ));
+        }
         #[cfg(feature = "profiling")]
         tracing::info!(target: "verdantor::profiling", message = "profiling.runtime.config",
             run = ?run, content_id = ?content.id(), seed = self.seed,

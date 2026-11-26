@@ -154,3 +154,109 @@ fn integrated_place_and_remove_block_updates_confirmed_view() {
         ServerExitReason::Stopped
     ));
 }
+
+// 使用 --world 持久化目录时，放置的方块等待已保存水位并退出，重开同目录后方块与水位保持。
+#[test]
+fn persistent_world_preserves_placed_block_across_client_restarts() {
+    let _guard = APPLICATION_RUN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let save_dir = tempfile::tempdir().unwrap();
+    let mut options = lifecycle_options(NaturalView::Surface(NaturalMethod::SurfaceNets));
+    options.world = Some(save_dir.path().to_path_buf());
+
+    let target = WorldPos::new(SpaceId(1), [2, 12, 2]);
+    let target_key = ChunkKey::containing(target);
+    let target_index = ChunkIndex::containing(target);
+
+    // 首次进入：放置石块并等待客户端收到覆盖该提交的耐久水位。
+    let (mut app, host, completed) = headless_options(&options);
+    let stone = wait_initial_stone(&mut app, target_key, target_index);
+    app.world_mut()
+        .resource_mut::<ClientSession>()
+        .submit_edit(
+            EditShape::Voxel(target),
+            EditMode::Place(EditContent::Block(stone)),
+            Precondition::Expect {
+                pos: target,
+                content: EditContent::Block(BlockId(0)),
+            },
+        )
+        .expect("提交放置命令成功");
+    let placed_at = wait_confirmed_block(&mut app, target_key, target_index, stone, None);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        app.update();
+        let saved = app
+            .world()
+            .resource::<ClientSession>()
+            .is_commit_saved(placed_at);
+        let suffix = app
+            .world()
+            .resource::<EditInteractionState>()
+            .title_suffix();
+        if saved
+            && suffix
+                .as_deref()
+                .is_some_and(|text| text.contains("已保存"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "等待已保存水位回传客户端超时");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    drop(app);
+    let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(report.fault.is_none(), "{:?}", report.fault);
+    assert!(
+        report
+            .display_shutdown
+            .unwrap()
+            .wait()
+            .unwrap()
+            .fault
+            .is_none()
+    );
+    assert!(matches!(
+        host.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
+
+    // 重开同一目录：确认石块已从磁盘恢复且会话已收到继承的初始耐久水位。
+    let (mut app2, host2, completed2) = headless_options(&options);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        app2.update();
+        if let Some(session) = app2.world().get_resource::<ClientSession>()
+            && let Some(replica) = session.replica(GROUP)
+            && let Lookup::Known(snapshot) = replica.confirmed().snapshot(target_key)
+            && let Some(watermark) = session.saved_watermark()
+        {
+            assert_eq!(snapshot.data().data().get(target_index).block, stone);
+            assert_eq!(snapshot.changed_at().seq(), CommitSeq::new(1));
+            assert_eq!(watermark.point().seq(), CommitSeq::new(1));
+            break;
+        }
+        assert!(Instant::now() < deadline, "重开存档后等待恢复确认区域超时");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    drop(app2);
+    let report2 = completed2.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(report2.fault.is_none(), "{:?}", report2.fault);
+    assert!(
+        report2
+            .display_shutdown
+            .unwrap()
+            .wait()
+            .unwrap()
+            .fault
+            .is_none()
+    );
+    assert!(matches!(
+        host2.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
+}

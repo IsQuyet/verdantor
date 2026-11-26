@@ -1704,6 +1704,7 @@ dependencies = [
  "serde",
  "serde_json",
  "space",
+ "storage",
  "tempfile",
  "tracing",
  "tracing-subscriber",
