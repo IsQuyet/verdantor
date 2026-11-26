@@ -58,6 +58,7 @@ fn launch() -> Result<(), Box<dyn Error>> {
              调试工作区需要 devtools feature，默认构建已启用。冒烟模式不安装工作区，不能同时使用 --debug-ui，避免 UI 像素干扰网格回读验收。\n\
              冒烟每阶段最多等待 120s，该终止边界不是性能目标，也不代表长期稳定。冒烟期间禁用手动相机与模式输入，Esc 仍可退出。\n\
              操作：WASD 移动，Q/E 或空格升降，Shift 加速，按住鼠标右键转向，Esc 退出。\n\
+             {:?} 重开临时世界，Enter 确认丢弃当前世界，Esc 取消。\n\
              当前绘制不透明自然材料，尚未接入世界编辑、存档或角色碰撞。",
             config::mesher_names(),
             config::shading_names(),
@@ -67,6 +68,7 @@ fn launch() -> Result<(), Box<dyn Error>> {
             config::MAX_VIEW_METERS,
             config::ViewDistance::default().meters(),
             developer_tools::FRAME_HISTORY,
+            world_switch::RESTART_KEY,
         );
         return Ok(());
     };

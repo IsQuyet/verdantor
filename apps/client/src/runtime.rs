@@ -79,6 +79,7 @@ pub(crate) struct ClientRuntime {
     smoke_image: Option<PathBuf>,
     diagnostics: Option<RunDiagnostics>,
     ready_nonempty: Option<usize>,
+    scene_installed: bool,
     capture_verified: bool,
     stats: Option<SceneStats>,
 }
@@ -108,6 +109,7 @@ impl ClientRuntime {
                 smoke_image: options.smoke_image.clone(),
                 diagnostics: Some(RunDiagnostics::with_console(options.diagnostics)),
                 ready_nonempty: None,
+                scene_installed: false,
                 capture_verified: false,
                 stats: None,
             },
@@ -163,6 +165,15 @@ impl ClientRuntime {
         self.connection = Some(ConnectionLifecycle::new(connector, receipt));
     }
 
+    /// 当前场景至少采用过一个完整的显示结果，包括已确认的空结果。
+    pub(crate) const fn has_scene_result(&self) -> bool {
+        self.scene_installed
+    }
+
+    pub(crate) fn take_fault(&mut self) -> Option<String> {
+        self.fault.take()
+    }
+
     /// 交还显示关闭凭证，并释放所有只对本世界有效的确认与恢复状态。
     pub(crate) fn retire_world(&mut self) -> Option<DisplayShutdown> {
         self.connection = None;
@@ -171,6 +182,7 @@ impl ClientRuntime {
         self.applied_approval = None;
         self.pending_view = None;
         self.ready_nonempty = None;
+        self.scene_installed = false;
         self.capture_verified = false;
         self.stats = None;
         self.display.take().map(NaturalDisplay::shutdown)
@@ -358,6 +370,7 @@ pub(crate) fn install(app: &mut App) {
             )
                 .chain()
                 .in_set(ClientWork::InWorld),
+            ClientWork::Navigate.run_if(crate::world_switch::world_controls),
             ClientWork::InWorld
                 .run_if(resource_exists::<ClientSession>)
                 .before(ClientWork::Exit),
@@ -370,7 +383,12 @@ pub(crate) fn install(app: &mut App) {
     );
     app.add_systems(Update, geometry.in_set(ClientWork::Geometry));
     app.add_systems(Update, upload.in_set(ClientWork::Upload));
-    app.add_systems(Update, monitor.in_set(ClientWork::Exit));
+    app.add_systems(
+        Update,
+        (monitor, update_window_title)
+            .chain()
+            .in_set(ClientWork::Exit),
+    );
 }
 
 fn begin_frame(mut runtime: ResMut<'_, ClientRuntime>) {
@@ -541,9 +559,11 @@ fn select_mesher(
     keys: Res<'_, ButtonInput<KeyCode>>,
     policy: Res<'_, crate::input::GameInputPolicy>,
     mut runtime: ResMut<'_, ClientRuntime>,
-    mut windows: Query<'_, '_, &mut Window, With<PrimaryWindow>>,
+    phase: Option<Res<'_, crate::world_switch::WorldSwitch>>,
 ) {
-    if runtime.fault.is_some() {
+    if runtime.fault.is_some()
+        || !crate::world_switch::allows_world_controls(phase.map(Res::into_inner))
+    {
         return;
     }
     let keys = keys.into_inner();
@@ -570,9 +590,6 @@ fn select_mesher(
     }
     if changed {
         runtime.ready_nonempty = None;
-        for mut window in &mut windows {
-            window.title = window_title(mode);
-        }
         info!("自然显示模式切换为 {mode:?}");
     }
 }
@@ -831,6 +848,7 @@ fn upload(
     runtime.stats = Some(stats);
     match result {
         Some(Ok(progress)) => {
+            runtime.scene_installed |= progress.installed != 0;
             if let Some(diagnostics) = &mut runtime.diagnostics {
                 diagnostics.scene_progress(progress, stats, resources.asset_bytes());
             }
@@ -852,8 +870,12 @@ fn monitor(
     session: Option<Res<'_, ClientSession>>,
     mut runtime: ResMut<'_, ClientRuntime>,
     mut exit: MessageWriter<'_, AppExit>,
-    mut windows: Query<'_, '_, &mut Window, With<PrimaryWindow>>,
+    phase: Option<Res<'_, crate::world_switch::WorldSwitch>>,
 ) {
+    let loading = matches!(
+        phase.map(Res::into_inner),
+        Some(crate::world_switch::WorldSwitch::Loading { .. })
+    );
     let policy = policy.into_inner();
     if policy.window_focused() && keys.into_inner().just_pressed(KeyCode::Escape) {
         exit.write(AppExit::Success);
@@ -869,21 +891,6 @@ fn monitor(
         && let Err(error) = runtime.observe_connection(session.status(), Instant::now())
     {
         runtime.fail(error.to_string());
-    }
-    if let Some(display) = &runtime.display {
-        let mut title = window_title(display.mode());
-        if runtime
-            .connection
-            .as_ref()
-            .is_some_and(ConnectionLifecycle::is_recovering)
-        {
-            title.push_str(" — 正在重新连接");
-        }
-        for mut window in &mut windows {
-            if window.title != title {
-                window.title.clone_from(&title);
-            }
-        }
     }
     if runtime.smoke.is_some() && runtime.fault.is_none() {
         let ready = match smoke_ready(&mut runtime, session) {
@@ -918,8 +925,43 @@ fn monitor(
             _ => {}
         }
     }
-    if runtime.fault.is_some() {
+    // 重开加载期间由切换所有者接手故障，窗口保留退出入口和原因。
+    if runtime.fault.is_some() && !loading {
         exit.write(AppExit::error());
+    }
+}
+
+fn update_window_title(
+    runtime: Res<ClientRuntime>,
+    phase: Option<Res<crate::world_switch::WorldSwitch>>,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+) {
+    let runtime = runtime.into_inner();
+    let phase = phase.map(Res::into_inner);
+    let title = if let Some(notice) = phase.and_then(crate::world_switch::WorldSwitch::notice) {
+        format!("Verdantor — {notice}")
+    } else if let Some(display) = runtime.display() {
+        let mut title = window_title(display.mode());
+        if runtime
+            .connection
+            .as_ref()
+            .is_some_and(ConnectionLifecycle::is_recovering)
+        {
+            title.push_str(" — 正在重新连接");
+        }
+        if phase.is_some() && !runtime.smoke_active() {
+            use crate::world_switch::RESTART_KEY;
+            use std::fmt::Write as _;
+            let _ = write!(title, " — {RESTART_KEY:?} 重开临时世界");
+        }
+        title
+    } else {
+        return;
+    };
+    for mut window in &mut windows {
+        if window.title != title {
+            window.title.clone_from(&title);
+        }
     }
 }
 

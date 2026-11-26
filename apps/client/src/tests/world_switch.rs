@@ -25,7 +25,7 @@ use crate::{
     runtime::{ClientRuntime, ClientWork, GROUP, ShutdownReport},
     startup::start,
     world_owner::WorldOwner,
-    world_switch::{self, RestartConfirmed, WorldScene, WorldSwitch},
+    world_switch::{self, RESTART_KEY, RestartConfirmed, WorldScene, WorldSwitch},
 };
 
 fn fixture() -> (
@@ -56,6 +56,25 @@ fn confirm(app: &mut App) {
     app.world_mut().write_message(RestartConfirmed).unwrap();
 }
 
+fn tap(app: &mut App, key: KeyCode) {
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(key);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .reset(key);
+}
+
+fn title(app: &mut App) -> String {
+    app.world_mut()
+        .query_filtered::<&Window, With<PrimaryWindow>>()
+        .single(app.world())
+        .unwrap()
+        .title
+        .clone()
+}
+
 #[derive(Resource, Default)]
 struct NavigationFrames(usize);
 
@@ -67,7 +86,10 @@ fn await_settled_run(app: &mut App) -> WorldRun {
     let mut wait = WaitGuard::new("临时世界确认与显示", Duration::from_secs(30));
     loop {
         if let Some(run) = settled_memory_inventory(app)
-            .filter(|inventory| inventory.nonempty != 0)
+            .filter(|inventory| {
+                inventory.nonempty != 0
+                    && matches!(app.world().resource::<WorldSwitch>(), WorldSwitch::Active)
+            })
             .and_then(|_| app.world().resource::<ClientSession>().replica(GROUP))
             .map(replica::Replica::run_id)
         {
@@ -122,9 +144,25 @@ fn confirmed_restart_pauses_navigation_and_replaces_the_world_in_the_same_app() 
     let old_frames = app.world().resource::<NavigationFrames>().0;
     assert!(old_frames > 0);
 
-    confirm(&mut app);
-    app.update();
-    assert_eq!(app.world().resource::<NavigationFrames>().0, old_frames);
+    tap(&mut app, RESTART_KEY);
+    assert!(title(&mut app).contains("Enter 确认 / Esc 取消"));
+    tap(&mut app, KeyCode::Escape);
+    assert!(app.should_exit().is_none());
+    assert!(title(&mut app).contains("重开临时世界"));
+    assert_eq!(
+        app.world()
+            .resource::<ClientSession>()
+            .replica(GROUP)
+            .unwrap()
+            .run_id(),
+        old_run
+    );
+
+    tap(&mut app, RESTART_KEY);
+    let before_confirm = app.world().resource::<NavigationFrames>().0;
+    tap(&mut app, KeyCode::Enter);
+    assert_eq!(app.world().resource::<NavigationFrames>().0, before_confirm);
+    assert!(title(&mut app).contains("正在关闭旧世界"));
     assert!(!app.world().contains_resource::<ClientSession>());
     assert!(!app.world().contains_resource::<NaturalScene>());
     assert!(app.world().resource::<ClientRuntime>().display().is_none());
@@ -155,6 +193,100 @@ fn confirmed_restart_pauses_navigation_and_replaces_the_world_in_the_same_app() 
     );
     drop(app);
     assert!(finish_shutdown(owner, &completed).is_ok());
+}
+
+fn attach_replacement(app: &mut App, owner: &WorldOwner, release: &mpsc::Sender<()>) {
+    confirm(app);
+    app.update();
+    release.send(()).unwrap();
+    await_retired(app);
+    app.update();
+    owner.wait_through_queued_work();
+    app.update();
+    assert!(matches!(
+        app.world().resource::<WorldSwitch>(),
+        WorldSwitch::Loading { .. }
+    ));
+}
+
+fn aim_at_empty_sky(phase: Res<WorldSwitch>, mut frame: ResMut<crate::camera::CameraFrame>) {
+    if matches!(phase.into_inner(), WorldSwitch::Loading { .. }) {
+        frame.0 = space::Frame::from(space::ChunkKey::containing(space::WorldPos::new(
+            space::SpaceId(1),
+            [0, 16000, 0],
+        )));
+    }
+}
+
+// 首个确认结果是空气时恢复操作，无需等到有可见网格或整片视距追平。
+#[test]
+fn an_empty_confirmed_scene_result_finishes_loading() {
+    let _application = APPLICATION_RUN.lock().unwrap();
+    let (mut app, owner, completed, release) = fixture();
+    app.add_systems(
+        Update,
+        aim_at_empty_sky
+            .after(ClientWork::Navigate)
+            .before(ClientWork::Demand),
+    );
+    attach_replacement(&mut app, &owner, &release);
+    assert!(title(&mut app).contains("正在加载新世界"));
+    let mut wait = WaitGuard::new("等待天空首个空结果", Duration::from_secs(30));
+    while !matches!(app.world().resource::<WorldSwitch>(), WorldSwitch::Active) {
+        wait.check(Instant::now(), WaitState::Pending, || {
+            app.world().resource::<ClientRuntime>().has_scene_result()
+        });
+        app.update();
+        thread::yield_now();
+    }
+    assert!(app.world().resource::<ClientRuntime>().has_scene_result());
+    assert_eq!(
+        app.world()
+            .resource::<NaturalScene>()
+            .stats()
+            .visible_meshes,
+        0
+    );
+    assert!(title(&mut app).contains("重开临时世界"));
+    drop(app);
+    assert!(finish_shutdown(owner, &completed).is_ok());
+}
+
+// 已安装的新世界加载失败时收回其会话和任务域，标题保留原因，窗口可主动退出。
+#[test]
+fn loading_fault_keeps_exit_available_and_reports_its_cause() {
+    let _application = APPLICATION_RUN.lock().unwrap();
+    let (mut app, owner, completed, release) = fixture();
+    attach_replacement(&mut app, &owner, &release);
+    app.add_systems(
+        Update,
+        (|mut runtime: ResMut<ClientRuntime>| {
+            runtime.fail("测试加载故障".to_owned());
+        })
+        .after(ClientWork::InWorld)
+        .before(ClientWork::Exit)
+        .run_if(bevy::ecs::schedule::common_conditions::run_once),
+    );
+    app.update();
+    assert!(app.should_exit().is_none());
+    assert!(matches!(
+        app.world().resource::<WorldSwitch>(),
+        WorldSwitch::Loading { .. }
+    ));
+    app.update();
+    assert!(app.should_exit().is_none());
+    assert!(!app.world().contains_resource::<ClientSession>());
+    assert!(!app.world().contains_resource::<NaturalScene>());
+    assert!(title(&mut app).contains("重开失败 — Esc 退出 — 测试加载故障"));
+    tap(&mut app, KeyCode::Escape);
+    assert_eq!(app.should_exit(), Some(AppExit::Success));
+    drop(app);
+    assert!(
+        finish_shutdown(owner, &completed)
+            .unwrap_err()
+            .to_string()
+            .contains("测试加载故障")
+    );
 }
 
 // 主窗口同帧关闭请求优先，旧世界不进入重开退役路径，由正常退出收尾。

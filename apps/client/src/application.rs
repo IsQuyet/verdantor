@@ -128,7 +128,7 @@ fn build_and_run(
         app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
     }
     install_client(&mut app, session)?;
-    crate::camera::install(&mut app)?;
+    crate::camera::install(&mut app);
     crate::runtime::install(&mut app);
     world_switch::install(&mut app, owner, settings);
     let report_receipt = diagnostics_report

@@ -11,11 +11,34 @@ pub(crate) struct CameraFrame(pub Frame);
 #[derive(Component)]
 pub(crate) struct FlyCamera;
 
-pub(crate) fn install(app: &mut App) -> Result<(), SpaceError> {
-    app.insert_resource(CameraFrame(Frame::new(WorldPos::new(SpaceId(1), [0; 3]))?));
+pub(crate) fn install(app: &mut App) {
+    app.insert_resource(initial_frame());
     app.add_systems(Startup, setup);
     app.add_systems(Update, fly.in_set(crate::runtime::ClientWork::Navigate));
-    Ok(())
+}
+
+fn initial_frame() -> CameraFrame {
+    CameraFrame(Frame::from(ChunkKey::containing(WorldPos::new(
+        SpaceId(1),
+        [0; 3],
+    ))))
+}
+
+fn initial_pose() -> Transform {
+    Transform::from_xyz(12.0, 18.0, 26.0).looking_at(Vec3::ZERO, Vec3::Y)
+}
+
+pub(crate) fn reset_for_new_world(world: &mut World) {
+    *world.resource_mut::<CameraFrame>() = initial_frame();
+    for mut pose in world
+        .query_filtered::<&mut Transform, With<FlyCamera>>()
+        .iter_mut(world)
+    {
+        *pose = initial_pose();
+    }
+    if let Some(mut motion) = world.get_resource_mut::<AccumulatedMouseMotion>() {
+        motion.delta = Vec2::ZERO;
+    }
 }
 
 fn setup(mut commands: Commands<'_, '_>) {
@@ -23,7 +46,7 @@ fn setup(mut commands: Commands<'_, '_>) {
         FlyCamera,
         Camera3d::default(),
         Tonemapping::AcesFitted,
-        Transform::from_xyz(12.0, 18.0, 26.0).looking_at(Vec3::ZERO, Vec3::Y),
+        initial_pose(),
     ));
 }
 

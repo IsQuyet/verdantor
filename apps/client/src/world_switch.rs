@@ -1,4 +1,8 @@
-use std::num::{NonZeroUsize, TryFromIntError};
+use std::{
+    borrow::Cow,
+    num::{NonZeroUsize, TryFromIntError},
+    time::Instant,
+};
 
 use bevy::{
     prelude::*,
@@ -13,7 +17,7 @@ use replica::ClientSession;
 use crate::{
     config::{Options, SCENE_ASSET_BYTES},
     input::{GameInputPolicy, ProjectGameInput},
-    limits::SCENE_RETIREMENT_BUDGET,
+    limits::{RESTART_LOAD_TIMEOUT, SCENE_RETIREMENT_BUDGET},
     runtime::{ClientRuntime, SceneAssetResources},
     startup::ConnectedClient,
     world_owner::{WorldClient, WorldOwner},
@@ -45,29 +49,58 @@ impl WorldScene {
 #[derive(Message)]
 pub(crate) struct RestartConfirmed;
 
+pub(crate) const RESTART_KEY: KeyCode = KeyCode::F8;
+
 #[derive(Resource)]
 pub(crate) enum WorldSwitch {
     Active,
+    Confirming,
     Retiring(RetiringWorld),
     Retired(NaturalView),
     Starting,
+    Loading {
+        started: Instant,
+    },
     Failed {
+        reason: String,
         // 失去释放证据的场景留在原渲染器，由窗口退出收尾。
         _scene: Option<SceneRetirement>,
     },
 }
 
-pub(crate) struct RetiringWorld {
-    scene: Option<SceneRetirement>,
-    cpu: CpuProgress,
-    mode: NaturalView,
+impl WorldSwitch {
+    pub(crate) fn notice(&self) -> Option<Cow<'_, str>> {
+        let notice = match self {
+            Self::Active => return None,
+            Self::Confirming => "重开将丢弃当前临时世界 — Enter 确认 / Esc 取消",
+            Self::Retiring(retiring) => match &retiring.outcome {
+                Ok(_) => "正在关闭旧世界 — Esc 退出",
+                Err(reason) => return Some(failure_notice(reason)),
+            },
+            Self::Retired(_) | Self::Starting => "正在启动新世界 — Esc 退出",
+            Self::Loading { .. } => "正在加载新世界 — Esc 退出",
+            Self::Failed { reason, .. } => return Some(failure_notice(reason)),
+        };
+        Some(Cow::Borrowed(notice))
+    }
 }
 
-#[derive(PartialEq, Eq)]
-enum CpuProgress {
-    Waiting,
-    Finished,
-    Failed,
+fn failure_notice(reason: &str) -> Cow<'_, str> {
+    Cow::Owned(format!("重开失败 — Esc 退出 — {reason}"))
+}
+
+pub(crate) struct RetiringWorld {
+    scene: Option<SceneRetirement>,
+    waiting_cpu: bool,
+    outcome: Result<NaturalView, String>,
+}
+
+pub(crate) fn allows_world_controls(phase: Option<&WorldSwitch>) -> bool {
+    matches!(phase, None | Some(WorldSwitch::Active))
+}
+
+pub(crate) fn world_controls(phase: Option<Res<WorldSwitch>>) -> bool {
+    allows_world_controls(phase.map(Res::into_inner))
 }
 
 pub(crate) fn install(app: &mut App, owner: WorldOwner, scene: WorldScene) {
@@ -90,23 +123,16 @@ fn retiring(phase: Res<WorldSwitch>) -> bool {
     matches!(phase.into_inner(), WorldSwitch::Retiring(_))
 }
 
-fn exit_requested(world: &World) -> bool {
+fn window_exit_requested(world: &World) -> bool {
     if !world.resource::<Messages<AppExit>>().is_empty() {
         return true;
     }
-    if primary_close_requested(
+    primary_close_requested(
         world.resource::<Messages<WindowCloseRequested>>(),
         |entity| world.get::<PrimaryWindow>(entity).is_some(),
     ) || world
         .try_query_filtered::<Entity, (With<PrimaryWindow>, With<ClosingWindow>)>()
         .is_some_and(|query| !query.query_manual(world).is_empty())
-    {
-        return true;
-    }
-    world.resource::<GameInputPolicy>().window_focused()
-        && world
-            .resource::<ButtonInput<KeyCode>>()
-            .just_pressed(KeyCode::Escape)
 }
 
 fn primary_close_requested(
@@ -125,16 +151,46 @@ fn transition(world: &mut World) {
         .drain()
         .next()
         .is_some();
-    let next = match world.resource::<WorldSwitch>() {
-        WorldSwitch::Active if confirmed && !exit_requested(world) => begin_confirmed(world),
-        WorldSwitch::Retired(mode) if !exit_requested(world) => {
+    let phase = world.resource::<WorldSwitch>();
+    if matches!(phase, WorldSwitch::Active) && !confirmed && !key_pressed(world, RESTART_KEY) {
+        return;
+    }
+    if window_exit_requested(world) {
+        return;
+    }
+    let policy = *world.resource::<GameInputPolicy>();
+    if policy.window_focused() && key_pressed(world, KeyCode::Escape) {
+        if matches!(phase, WorldSwitch::Confirming) {
+            world
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .clear_just_pressed(KeyCode::Escape);
+            *world.resource_mut::<WorldSwitch>() = WorldSwitch::Active;
+        }
+        return;
+    }
+    let next = match phase {
+        WorldSwitch::Active | WorldSwitch::Confirming if confirmed => begin_confirmed(world),
+        WorldSwitch::Active
+            if policy.shortcuts && !world.resource::<ClientRuntime>().smoke_active() =>
+        {
+            Some(WorldSwitch::Confirming)
+        }
+        WorldSwitch::Confirming
+            if policy.shortcuts
+                && (key_pressed(world, KeyCode::Enter)
+                    || key_pressed(world, KeyCode::NumpadEnter)) =>
+        {
+            begin_confirmed(world)
+        }
+        WorldSwitch::Retired(mode) => {
             let owner = world.non_send::<WorldOwner>();
             Some(match owner.begin_launch(*mode) {
                 Ok(()) => WorldSwitch::Starting,
                 Err(reason) => failed(owner, reason.to_owned()),
             })
         }
-        WorldSwitch::Starting if !exit_requested(world) => attach_launched_world(world),
+        WorldSwitch::Starting => attach_launched_world(world),
+        WorldSwitch::Loading { started } => finish_loading(world, *started, Instant::now()),
         _ => None,
     };
     if let Some(next) = next {
@@ -148,6 +204,34 @@ fn begin_confirmed(world: &mut World) -> Option<WorldSwitch> {
         return None;
     }
     let mode = runtime.display()?.mode();
+    Some(retire(world, Ok(mode)))
+}
+
+fn key_pressed(world: &World, key: KeyCode) -> bool {
+    world.resource::<ButtonInput<KeyCode>>().just_pressed(key)
+}
+
+fn finish_loading(world: &mut World, started: Instant, now: Instant) -> Option<WorldSwitch> {
+    let mut runtime = world.resource_mut::<ClientRuntime>();
+    if let Some(reason) = runtime.take_fault() {
+        return Some(retire(world, Err(reason)));
+    }
+    if runtime.has_scene_result() {
+        return Some(WorldSwitch::Active);
+    }
+    if now.duration_since(started) >= RESTART_LOAD_TIMEOUT {
+        return Some(retire(
+            world,
+            Err(format!(
+                "{} 秒内未获得新世界的首个确认场景结果",
+                RESTART_LOAD_TIMEOUT.as_secs()
+            )),
+        ));
+    }
+    None
+}
+
+fn retire(world: &mut World, mut outcome: Result<NaturalView, String>) -> WorldSwitch {
     drop(world.remove_resource::<ClientSession>());
     let scene = world
         .remove_resource::<NaturalScene>()
@@ -155,17 +239,23 @@ fn begin_confirmed(world: &mut World) -> Option<WorldSwitch> {
     // 当帧的世界调度与渲染提取都只看到已经隐藏的旧场景。
     world.flush();
     let owner = world.non_send::<WorldOwner>().clone();
-    let cpu = match owner.begin_retirement(&mut world.resource_mut::<ClientRuntime>()) {
-        Ok(()) => CpuProgress::Waiting,
+    if let Err(reason) = &outcome {
+        owner.fail(reason.clone());
+    }
+    let waiting_cpu = match owner.begin_retirement(&mut world.resource_mut::<ClientRuntime>()) {
+        Ok(()) => true,
         Err(reason) => {
-            owner.fail(reason.to_owned());
-            CpuProgress::Failed
+            record_failure(&owner, &mut outcome, reason.to_owned());
+            false
         }
     };
-    Some(if scene.is_some() {
-        WorldSwitch::Retiring(RetiringWorld { scene, cpu, mode })
-    } else {
-        failed(&owner, "在位世界缺少场景".to_owned())
+    if scene.is_none() {
+        record_failure(&owner, &mut outcome, "在位世界缺少场景".to_owned());
+    }
+    WorldSwitch::Retiring(RetiringWorld {
+        scene,
+        waiting_cpu,
+        outcome,
     })
 }
 
@@ -194,12 +284,25 @@ fn attach_launched_world(world: &mut World) -> Option<WorldSwitch> {
         .attach_world(display, connector, receipt);
     world.insert_resource(scene);
     world.insert_resource(session);
-    Some(WorldSwitch::Active)
+    crate::camera::reset_for_new_world(world);
+    Some(WorldSwitch::Loading {
+        started: Instant::now(),
+    })
 }
 
 fn failed(owner: &WorldOwner, reason: String) -> WorldSwitch {
+    owner.fail(reason.clone());
+    WorldSwitch::Failed {
+        reason,
+        _scene: None,
+    }
+}
+
+fn record_failure(owner: &WorldOwner, outcome: &mut Result<NaturalView, String>, reason: String) {
+    if outcome.is_ok() {
+        *outcome = Err(reason.clone());
+    }
     owner.fail(reason);
-    WorldSwitch::Failed { _scene: None }
 }
 
 fn retirement_can_advance(
@@ -220,19 +323,20 @@ fn advance(
     mut terrain: ResMut<TerrainResources>,
     mut commands: Commands,
 ) {
-    let WorldSwitch::Retiring(RetiringWorld { scene, cpu, mode }) = phase.as_mut() else {
+    let WorldSwitch::Retiring(RetiringWorld {
+        scene,
+        waiting_cpu,
+        outcome,
+    }) = phase.as_mut()
+    else {
         return;
     };
     let owner = owner.into_inner();
-    if *cpu == CpuProgress::Waiting
-        && let Some(failures) = owner.poll_retirement()
-    {
-        *cpu = if failures.is_empty() {
-            CpuProgress::Finished
-        } else {
-            owner.fail(failures.join("\n"));
-            CpuProgress::Failed
-        };
+    if *waiting_cpu && let Some(failures) = owner.poll_retirement() {
+        *waiting_cpu = false;
+        if !failures.is_empty() {
+            record_failure(owner, outcome, failures.join("\n"));
+        }
     }
     if let Some(scene_retirement) = scene {
         match scene_retirement.advance(
@@ -244,19 +348,23 @@ fn advance(
             Ok(true) => *scene = None,
             Ok(false) => {}
             Err(error) => {
-                owner.fail(error.to_string());
+                let reason = error.to_string();
+                owner.fail(reason.clone());
                 *phase = WorldSwitch::Failed {
+                    reason,
                     _scene: scene.take(),
                 };
                 return;
             }
         }
     }
-    if scene.is_none() {
-        match cpu {
-            CpuProgress::Waiting => {}
-            CpuProgress::Finished => *phase = WorldSwitch::Retired(*mode),
-            CpuProgress::Failed => *phase = WorldSwitch::Failed { _scene: None },
-        }
+    if scene.is_none() && !*waiting_cpu {
+        *phase = match outcome {
+            Ok(mode) => WorldSwitch::Retired(*mode),
+            Err(reason) => WorldSwitch::Failed {
+                reason: std::mem::take(reason),
+                _scene: None,
+            },
+        };
     }
 }
