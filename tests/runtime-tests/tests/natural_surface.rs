@@ -10,16 +10,16 @@ use std::{
 use bevy_app::{App, Update};
 use bevy_ecs::{prelude::ResMut, schedule::IntoScheduleConfigs};
 use content::{PackSource, compile};
-use host::{
-    ConnectionEnd, ConnectionReceipt, ServerConfig, ServerExitReason, ServerHandle, SessionLimits,
-    TickBudget, spawn_server,
-};
+use host::{ServerConfig, ServerExitReason, ServerHandle, TickBudget, spawn_server};
 use net::{LocalLimits, QueueLimits, local_connection};
 use rayon::ThreadPoolBuilder;
 use render::{DisplayBudget, DisplayGroupId, DisplayLimits, NaturalDisplay, prepare_natural_mesh};
 use replica::{
     ClientLimits, ClientSession, ClientSet, ConnectionStatus, GroupId, ReplicaLimits, SyncState,
     install_client,
+};
+use replication::{
+    AuditLimits, CacheLimits, ConnectionEnd, ConnectionReceipt, InterestLimits, SessionLimits,
 };
 use space::{CHUNK_EDGE_U8, ChunkKey, ChunkRange, SpaceId};
 use voxel::Lookup;
@@ -71,7 +71,7 @@ fn server_config(run: WorldRun) -> ServerConfig {
             evictions: count(32),
         },
         sessions: SessionLimits {
-            interest: host::HostInterestLimits {
+            interest: InterestLimits {
                 max_display_radius: 1,
                 max_retention_extra: 0,
                 max_input_halo: input_halo(),
@@ -83,10 +83,8 @@ fn server_config(run: WorldRun) -> ServerConfig {
                 owned_bytes: count(4_000_000),
                 construction_extra_bytes: 0,
             },
-            audit: host::HostAuditLimits::for_capacity(count(256), Duration::from_secs(15))
-                .unwrap(),
-            cache: host::HostCacheLimits::for_capacity(count(256), Duration::from_secs(15))
-                .unwrap(),
+            audit: AuditLimits::for_capacity(count(256), Duration::from_secs(15)).unwrap(),
+            cache: CacheLimits::for_capacity(count(256), Duration::from_secs(15)).unwrap(),
             pending_payload_bytes: count(4_000_000),
             batch_max_age: Duration::from_secs(15),
         },

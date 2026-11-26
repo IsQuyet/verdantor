@@ -6,9 +6,10 @@ use std::{
 
 use bevy_app::{App, Update};
 use bevy_ecs::schedule::IntoScheduleConfigs;
-use host::{ConnectionEnd, ConnectionReceipt, ServerConfig, ServerExitReason, spawn_server};
+use host::{ServerConfig, ServerExitReason, spawn_server};
 use net::SubscriptionId;
 use replica::{AdoptOutcome, ClientSession, ClientSet, ConnectionStatus, GroupId};
+use replication::{ConnectionEnd, ConnectionReceipt};
 use voxel::Lookup;
 use worldgen::Generator;
 

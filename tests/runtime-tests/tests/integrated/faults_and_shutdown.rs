@@ -8,8 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use host::{ConnectionEnd, DisconnectReason, ServerExitReason, ServerFault, spawn_server};
+use host::{ServerExitReason, ServerFault, spawn_server};
 use net::{ClientControl, ClientTransport, ReceiveError, SendRejected};
+use replication::{ConnectionEnd, DisconnectReason};
 use space::{ChunkKey, SpaceId};
 use worldgen::{Generator, Scratch, TerrainBindings, TerrainGenerator, TerrainParameters};
 

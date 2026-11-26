@@ -7,11 +7,12 @@ use std::{
 
 use bevy_app::App;
 use content::ContentChunk;
-use host::{ConnectionEnd, ConnectionReceipt, ServerConfig, ServerExitReason, spawn_server};
+use host::{ServerConfig, ServerExitReason, spawn_server};
 use net::SubscriptionId;
 use replica::{
     AdoptOutcome, CachedChunks, ClientCacheLimits, ClientSession, ConfirmedView, ConnectionStatus,
 };
+use replication::{ConnectionEnd, ConnectionReceipt};
 use space::{ChunkKey, SpaceId};
 use voxel::{ChunkIndex, Lookup, VoxelSample};
 use world_state::{ChunkSnapshot, ChunkUpdate, WorldRun};

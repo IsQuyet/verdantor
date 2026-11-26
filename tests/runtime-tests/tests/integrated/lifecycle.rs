@@ -5,14 +5,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use host::{
-    AcceptRejected, ConnectionEnd, DisconnectReason, ServerExitReason, StartError, spawn_server,
-};
+use host::{ServerExitReason, StartError, spawn_server};
 use net::{
     ClientControl, ClientTransport, ReceiveError, SendRejected, ServerControl, ServerTransport,
 };
 use rayon::ThreadPoolBuilder;
 use replica::ClientSession;
+use replication::{AcceptRejected, ConnectionEnd, DisconnectReason};
 use space::{ChunkKey, SpaceId, WorldPos};
 use voxel::{ChunkIndex, Lookup};
 use worldgen::Generator;

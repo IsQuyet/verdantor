@@ -9,7 +9,7 @@ use std::{
 use bevy_app::{App, Update};
 use bevy_ecs::{prelude::ResMut, schedule::IntoScheduleConfigs};
 use content::{CompiledContent, ContentChunk, ContentRuleError, PackSource, compile};
-use host::{AcceptRejected, ConnectionReceipt, ServerConfig, SessionLimits, TickBudget};
+use host::{ServerConfig, TickBudget};
 use net::{
     ClientTransport, LocalClient, LocalLimits, LocalServer, QueueLimits, SessionId, SubscriptionId,
     local_connection,
@@ -18,6 +18,9 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 use replica::{
     ClientLimits, ClientSession, ClientSet, ConfirmedView, ConnectionStatus, GroupId,
     ReplicaLimits, SyncState, install_client,
+};
+use replication::{
+    AcceptRejected, AuditLimits, CacheLimits, ConnectionReceipt, InterestLimits, SessionLimits,
 };
 use space::{ChunkKey, ChunkRange, RegionId, SpaceId, WorldPos};
 use voxel::{ChunkIndex, VoxelSample};
@@ -213,7 +216,7 @@ pub(super) fn config() -> ServerConfig {
             evictions: count(8),
         },
         sessions: SessionLimits {
-            interest: host::HostInterestLimits {
+            interest: InterestLimits {
                 max_display_radius: 1,
                 max_retention_extra: 1,
                 max_input_halo: 1,
@@ -225,8 +228,8 @@ pub(super) fn config() -> ServerConfig {
                 owned_bytes: count(1_000_000),
                 construction_extra_bytes: 0,
             },
-            audit: host::HostAuditLimits::for_capacity(count(32), Duration::from_secs(5)).unwrap(),
-            cache: host::HostCacheLimits::for_capacity(count(32), Duration::from_secs(5)).unwrap(),
+            audit: AuditLimits::for_capacity(count(32), Duration::from_secs(5)).unwrap(),
+            cache: CacheLimits::for_capacity(count(32), Duration::from_secs(5)).unwrap(),
             pending_payload_bytes: count(1_000_000),
             batch_max_age: Duration::from_secs(5),
         },
