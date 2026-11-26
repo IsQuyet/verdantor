@@ -2,6 +2,7 @@
 
 mod build;
 mod cli;
+mod collect;
 mod evidence;
 mod limits;
 mod native;

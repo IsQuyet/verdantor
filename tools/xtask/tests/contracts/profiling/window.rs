@@ -1,6 +1,6 @@
 use std::{fs, process::Command, thread, time::Duration};
 
-use super::profiling::{ExistingApplication, Fixture, executable, workflow_lock};
+use super::fixture::{ExistingApplication, Fixture, executable, workflow_lock};
 
 // attach只证明请求窗口，采集结束后原有应用继续运行且不宣称完整生命周期。
 #[test]

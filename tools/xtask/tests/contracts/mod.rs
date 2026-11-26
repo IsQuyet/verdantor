@@ -3,5 +3,4 @@
 mod cli;
 mod issues;
 mod profiling;
-mod profiling_window;
 pub(crate) mod support;
