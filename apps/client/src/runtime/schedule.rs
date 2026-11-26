@@ -1,0 +1,287 @@
+use std::time::Instant;
+
+use bevy::{
+    ecs::schedule::common_conditions::resource_exists, prelude::*,
+    render::view::screenshot::Screenshot, window::PrimaryWindow,
+};
+use render::NaturalDisplay;
+use replica::{ClientSession, ClientSet, ConnectionStatus};
+
+use crate::{config::window_title, recovery::ConnectionLifecycle, smoke::SmokeRun};
+
+use super::{
+    demand::demand,
+    pipeline::{adopt, geometry, select_mesher, upload},
+    smoke_gate::{scripted_navigation, smoke_ready, verify_capture},
+    state::{ClientRuntime, ClientWork, GROUP},
+};
+
+pub(crate) fn install(app: &mut App) {
+    crate::input::install(app);
+    let console = app
+        .world()
+        .resource::<ClientRuntime>()
+        .console_diagnostics();
+    crate::developer_tools::install_core(app, console);
+    #[cfg(feature = "profiling")]
+    crate::profiling::install_progress(app);
+    app.add_systems(
+        First,
+        begin_frame.after(crate::developer_tools::DiagnosticsSet::BeginFrame),
+    );
+    app.add_systems(
+        Last,
+        end_frame.in_set(crate::developer_tools::DiagnosticsSet::EndFrame),
+    );
+    app.add_systems(Update, scripted_navigation.in_set(ClientWork::Navigate));
+    app.add_systems(
+        Update,
+        recover_connection
+            .in_set(ClientWork::InWorld)
+            .after(ClientWork::Navigate)
+            .before(ClientSet::Receive),
+    );
+    app.add_systems(
+        Update,
+        finish_recovery
+            .in_set(ClientWork::InWorld)
+            .after(ClientWork::Demand)
+            .before(ClientWork::Geometry),
+    );
+    app.add_systems(
+        Update,
+        begin_receive
+            .in_set(ClientWork::InWorld)
+            .after(ClientWork::Navigate)
+            .before(ClientSet::Receive),
+    );
+    app.add_systems(
+        Update,
+        end_receive
+            .in_set(ClientWork::InWorld)
+            .after(ClientSet::Receive)
+            .before(ClientSet::Adopt),
+    );
+    app.configure_sets(
+        Update,
+        (
+            (
+                ClientWork::Navigate,
+                ClientSet::Receive,
+                ClientSet::Adopt,
+                ClientWork::Demand,
+                ClientWork::Geometry,
+                ClientWork::Upload,
+                ClientSet::Send,
+            )
+                .chain()
+                .in_set(ClientWork::InWorld),
+            ClientWork::Navigate.run_if(crate::world_switch::world_controls),
+            ClientWork::InWorld
+                .run_if(resource_exists::<ClientSession>)
+                .before(ClientWork::Exit),
+        ),
+    );
+    app.add_systems(Update, adopt.in_set(ClientSet::Adopt));
+    app.add_systems(
+        Update,
+        (select_mesher, demand).chain().in_set(ClientWork::Demand),
+    );
+    app.add_systems(Update, geometry.in_set(ClientWork::Geometry));
+    app.add_systems(Update, upload.in_set(ClientWork::Upload));
+    app.add_systems(
+        Update,
+        (monitor, update_window_title)
+            .chain()
+            .in_set(ClientWork::Exit),
+    );
+}
+
+fn begin_frame(mut runtime: ResMut<'_, ClientRuntime>) {
+    if let Some(diagnostics) = &mut runtime.diagnostics {
+        diagnostics.begin_frame();
+    }
+}
+
+fn end_frame(mut runtime: ResMut<'_, ClientRuntime>) {
+    let changed = runtime
+        .smoke
+        .as_mut()
+        .is_some_and(SmokeRun::take_phase_changed);
+    if let Some(diagnostics) = &mut runtime.diagnostics
+        && let Err(error) = diagnostics.end_frame(changed)
+    {
+        runtime.fail(format!("运行诊断输出失败：{error}"));
+    }
+}
+
+fn recover_connection(
+    mut session: ResMut<'_, ClientSession>,
+    mut runtime: ResMut<'_, ClientRuntime>,
+) {
+    if runtime.fault.is_some() {
+        return;
+    }
+    let now = Instant::now();
+    let status = session.status();
+    if let Err(error) = runtime.observe_connection(status, now) {
+        runtime.fail(error.to_string());
+        return;
+    }
+    let Some(connection) = &mut runtime.connection else {
+        return;
+    };
+    match connection.advance(status, now) {
+        Ok(Some(next)) => {
+            *session = next;
+            runtime.last_center = None;
+            runtime.interest_retry_pending = false;
+            runtime.pending_view = None;
+            runtime.ready_nonempty = None;
+        }
+        Ok(_) => {}
+        Err(error) => runtime.fail(error.to_string()),
+    }
+}
+
+fn finish_recovery(session: Res<'_, ClientSession>, mut runtime: ResMut<'_, ClientRuntime>) {
+    let session = session.into_inner();
+    if runtime.fault.is_some()
+        || session.status() != ConnectionStatus::Online
+        || runtime.pending_view.is_some()
+        || runtime.display.is_none()
+    {
+        return;
+    }
+    let applied = runtime
+        .applied_approval
+        .is_some_and(|approval| approval.subscription().session() == session.id());
+    let confirmed = session.replica(GROUP).is_some_and(|replica| {
+        let view = replica.confirmed();
+        view.subscription().session() == session.id() && view.at().is_some()
+    });
+    if applied
+        && confirmed
+        && let Some(connection) = &mut runtime.connection
+        && let Err(error) = connection.complete(Instant::now())
+    {
+        runtime.fail(error.to_string());
+    }
+}
+
+fn begin_receive(mut runtime: ResMut<'_, ClientRuntime>) {
+    if let Some(diagnostics) = &mut runtime.diagnostics {
+        diagnostics.begin_receive();
+    }
+}
+
+fn end_receive(session: Res<'_, ClientSession>, mut runtime: ResMut<'_, ClientRuntime>) {
+    if let Some(diagnostics) = &mut runtime.diagnostics {
+        diagnostics.end_receive();
+        if let Some(replica) = session.into_inner().replica(GROUP) {
+            diagnostics.replica_stats(replica.stats());
+        }
+    }
+}
+
+pub(super) fn monitor(
+    mut commands: Commands<'_, '_>,
+    keys: Res<'_, ButtonInput<KeyCode>>,
+    policy: Res<'_, crate::input::GameInputPolicy>,
+    session: Option<Res<'_, ClientSession>>,
+    mut runtime: ResMut<'_, ClientRuntime>,
+    mut exit: MessageWriter<'_, AppExit>,
+    phase: Option<Res<'_, crate::world_switch::WorldSwitch>>,
+) {
+    let loading = matches!(
+        phase.map(Res::into_inner),
+        Some(crate::world_switch::WorldSwitch::Loading { .. })
+    );
+    let policy = policy.into_inner();
+    if policy.window_focused() && keys.into_inner().just_pressed(KeyCode::Escape) {
+        exit.write(AppExit::Success);
+        return;
+    }
+    let Some(session) = session.map(Res::into_inner) else {
+        if runtime.fault.is_some() {
+            exit.write(AppExit::error());
+        }
+        return;
+    };
+    if runtime.fault.is_none()
+        && let Err(error) = runtime.observe_connection(session.status(), Instant::now())
+    {
+        runtime.fail(error.to_string());
+    }
+    if runtime.smoke.is_some() && runtime.fault.is_none() {
+        let ready = match smoke_ready(&mut runtime, session) {
+            Ok(ready) => ready,
+            Err(error) => {
+                runtime.fail(error.to_string());
+                false
+            }
+        };
+        let result = runtime
+            .smoke
+            .as_mut()
+            .map(|smoke| smoke.advance(ready, Instant::now()));
+        match result {
+            Some(Ok(true)) => {
+                println!(
+                    "M5_SMOKE full_range_ready=true requested_meters={} display_chunks={} input_chunks={} scene={:?}",
+                    runtime.view_distance.meters(),
+                    runtime.view_distance.display_chunks(),
+                    runtime.view_distance.input_chunks(),
+                    runtime.stats,
+                );
+                commands
+                    .spawn(Screenshot::primary_window())
+                    .observe(verify_capture);
+            }
+            Some(Err(error)) => {
+                let display = runtime.display.as_ref().map(NaturalDisplay::stats);
+                let message = format!("{error}，display={display:?}，scene={:?}", runtime.stats);
+                runtime.fail(message);
+            }
+            _ => {}
+        }
+    }
+    // 重开加载期间由切换所有者接手故障，窗口保留退出入口和原因。
+    if runtime.fault.is_some() && !loading {
+        exit.write(AppExit::error());
+    }
+}
+
+fn update_window_title(
+    runtime: Res<ClientRuntime>,
+    phase: Option<Res<crate::world_switch::WorldSwitch>>,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+) {
+    let runtime = runtime.into_inner();
+    let phase = phase.map(Res::into_inner);
+    let title = if let Some(notice) = phase.and_then(crate::world_switch::WorldSwitch::notice) {
+        format!("Verdantor — {notice}")
+    } else if let Some(display) = runtime.display() {
+        let mut title = window_title(display.mode());
+        if runtime
+            .connection
+            .as_ref()
+            .is_some_and(ConnectionLifecycle::is_recovering)
+        {
+            title.push_str(" — 正在重新连接");
+        }
+        if phase.is_some() && !runtime.smoke_active() {
+            use crate::world_switch::RESTART_KEY;
+            use std::fmt::Write as _;
+            let _ = write!(title, " — {RESTART_KEY:?} 重开临时世界");
+        }
+        title
+    } else {
+        return;
+    };
+    for mut window in &mut windows {
+        if window.title != title {
+            window.title.clone_from(&title);
+        }
+    }
+}
