@@ -197,18 +197,18 @@ impl std::error::Error for RecoveryError {
     }
 }
 
-/// 应用层计算宿主容量与审计预算时的具体失败。
+/// 应用层计算宿主容量与同步预算时的具体失败。
 #[derive(Debug)]
 pub(crate) enum ServerConfigError {
     Capacity(std::num::TryFromIntError),
-    Host(host::StartError),
+    Replication(replication::ConfigError),
 }
 
 impl fmt::Display for ServerConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Capacity(error) => write!(formatter, "宿主容量无法表示：{error}"),
-            Self::Host(error) => write!(formatter, "宿主审计预算不适用：{error}"),
+            Self::Replication(error) => write!(formatter, "服务端同步预算不适用：{error}"),
         }
     }
 }
@@ -217,7 +217,7 @@ impl std::error::Error for ServerConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Capacity(error) => Some(error),
-            Self::Host(error) => Some(error),
+            Self::Replication(error) => Some(error),
         }
     }
 }
@@ -228,9 +228,9 @@ impl From<std::num::TryFromIntError> for ServerConfigError {
     }
 }
 
-impl From<host::StartError> for ServerConfigError {
-    fn from(error: host::StartError) -> Self {
-        Self::Host(error)
+impl From<replication::ConfigError> for ServerConfigError {
+    fn from(error: replication::ConfigError) -> Self {
+        Self::Replication(error)
     }
 }
 

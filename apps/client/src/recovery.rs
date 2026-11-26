@@ -1,7 +1,7 @@
 use std::time::Instant;
 
-use host::{ConnectionEnd, ConnectionReceipt};
 use replica::{ClientSession, ConnectionStatus};
+use replication::{ConnectionEnd, ConnectionReceipt};
 
 use crate::{
     error::RecoveryError,

@@ -37,6 +37,7 @@ profiling = [
     "mesh/profiling",
     "render/profiling",
     "replica/profiling",
+    "replication/profiling",
     "voxel/profiling",
     "world/profiling",
     "worldgen/profiling",
@@ -50,6 +51,7 @@ profiling-detailed = [
     "profiling",
     "render/profiling-detailed",
     "replica/profiling-detailed",
+    "replication/profiling-detailed",
     "voxel/profiling-detailed",
     "world/profiling-detailed",
     "worldgen/profiling-detailed",
@@ -81,6 +83,7 @@ net = { path = "../../crates/net" }
 rayon.workspace = true
 render = { path = "../../client/render" }
 replica = { path = "../../client/replica" }
+replication = { path = "../../server/replication" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 space = { path = "../../crates/space" }

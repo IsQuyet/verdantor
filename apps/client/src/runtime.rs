@@ -121,7 +121,7 @@ impl ClientRuntime {
         display: NaturalDisplay,
         options: &Options,
         connector: ClientConnector,
-        receipt: host::ConnectionReceipt,
+        receipt: replication::ConnectionReceipt,
     ) -> (Self, mpsc::Receiver<ShutdownReport>) {
         let (mut runtime, completed) = Self::new(display, options);
         runtime.connection = Some(ConnectionLifecycle::new(connector, receipt));
@@ -159,7 +159,7 @@ impl ClientRuntime {
         &mut self,
         display: NaturalDisplay,
         connector: ClientConnector,
-        receipt: host::ConnectionReceipt,
+        receipt: replication::ConnectionReceipt,
     ) {
         self.display = Some(display);
         self.connection = Some(ConnectionLifecycle::new(connector, receipt));

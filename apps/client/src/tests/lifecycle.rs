@@ -797,8 +797,8 @@ fn a_host_batch_timeout_reconnects_the_formal_client_without_restarting_the_worl
     }
     assert!(matches!(
         receipt.end(),
-        Some(host::ConnectionEnd::Disconnected(
-            host::DisconnectReason::TimedOut
+        Some(replication::ConnectionEnd::Disconnected(
+            replication::DisconnectReason::TimedOut
         ))
     ));
     // 此时客户端仍持旧资源；先让正式 Receive 观察终态，再由下一帧恢复系统替换。

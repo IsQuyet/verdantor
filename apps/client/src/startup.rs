@@ -10,13 +10,14 @@ use uuid::Uuid;
 
 use content::CompiledContent;
 use content_io::{LoadLimits, load_artifact, load_packs};
-use host::{
-    AcceptRejected, ConnectionReceipt, HostInterestLimits, ServerAcceptor, ServerConfig,
-    ServerHandle, SessionLimits, TickBudget, spawn_server,
-};
+use host::{ServerConfig, ServerHandle, TickBudget, spawn_server};
 use net::{LocalClient, LocalLimits, LocalServer, QueueLimits, ReceiveLimits, local_connection};
 use render::{DisplayLimits, NaturalDisplay, NaturalView};
 use replica::{ClientLimits, ClientSession, ReplicaLimits};
+use replication::{
+    AcceptRejected, AuditLimits, CacheLimits, ConnectionReceipt, InterestLimits, ServerAcceptor,
+    SessionLimits,
+};
 use world::ResidencyLimits;
 use world_state::{RunEpoch, WorldId, WorldRun};
 use worldgen::{Generator, TerrainBindings, TerrainGenerator, TerrainParameters};
@@ -345,7 +346,7 @@ fn server_config(
         sessions: SessionLimits {
             connections: NonZeroUsize::try_from(2_usize)?,
             subscriptions_per_connection: NonZeroUsize::MIN,
-            interest: HostInterestLimits {
+            interest: InterestLimits {
                 max_display_radius,
                 max_retention_extra: DEFAULT_RETENTION_EXTRA,
                 max_input_halo: u32::from(required_input_halo_chunks()),
@@ -355,14 +356,8 @@ fn server_config(
                 owned_bytes: NonZeroUsize::try_from(128 * MIB)?,
                 construction_extra_bytes: 0,
             },
-            audit: host::HostAuditLimits::for_capacity(
-                NonZeroUsize::try_from(input_chunks)?,
-                MAX_WAIT,
-            )?,
-            cache: host::HostCacheLimits::for_capacity(
-                NonZeroUsize::try_from(input_chunks)?,
-                MAX_WAIT,
-            )?,
+            audit: AuditLimits::for_capacity(NonZeroUsize::try_from(input_chunks)?, MAX_WAIT)?,
+            cache: CacheLimits::for_capacity(NonZeroUsize::try_from(input_chunks)?, MAX_WAIT)?,
             pending_payload_bytes: NonZeroUsize::try_from(128 * MIB)?,
             batch_max_age: MAX_WAIT,
         },
@@ -544,7 +539,7 @@ mod tests {
         ));
         assert!(matches!(
             connection.receipt.end(),
-            Some(host::ConnectionEnd::HostEnded)
+            Some(replication::ConnectionEnd::HostEnded)
         ));
     }
 
@@ -587,8 +582,8 @@ mod tests {
         assert_eq!(next.session.id(), next.receipt.session());
         assert!(matches!(
             first.receipt.end(),
-            Some(host::ConnectionEnd::Disconnected(
-                host::DisconnectReason::PeerClosed
+            Some(replication::ConnectionEnd::Disconnected(
+                replication::DisconnectReason::PeerClosed
             ))
         ));
         assert!(matches!(
@@ -610,7 +605,7 @@ mod tests {
         ));
         assert!(matches!(
             first.receipt.end(),
-            Some(host::ConnectionEnd::HostEnded)
+            Some(replication::ConnectionEnd::HostEnded)
         ));
         assert!(matches!(
             connector.accept(connector.begin()).unwrap(),

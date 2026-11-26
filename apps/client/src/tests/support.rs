@@ -1,8 +1,9 @@
 use std::{num::NonZeroUsize, sync::Arc, thread, time::Duration};
 
-use host::{HostInterestLimits, ServerConfig, SessionLimits, TickBudget};
+use host::{ServerConfig, TickBudget};
 use net::{LocalLimits, QueueLimits, ReceiveLimits};
 use replica::{ClientLimits, ReplicaLimits};
+use replication::{AuditLimits, CacheLimits, ConnectionReceipt, InterestLimits, SessionLimits};
 use world_state::{RunEpoch, WorldId, WorldRun};
 use worldgen::{TerrainBindings, TerrainGenerator, TerrainParameters};
 
@@ -17,7 +18,7 @@ const MIB: usize = 1024 * 1024;
 pub(super) fn short_batch_integrated(
     options: &Options,
     batch_age: Duration,
-) -> (Integrated, host::ConnectionReceipt) {
+) -> (Integrated, ConnectionReceipt) {
     let ContentInput::Packs(paths) = &options.content else {
         panic!("真实超时夹具使用源内容包");
     };
@@ -120,7 +121,7 @@ fn short_batch_config(run: WorldRun, tasks: NonZeroUsize, batch_age: Duration) -
         sessions: SessionLimits {
             connections: count(2),
             subscriptions_per_connection: count(1),
-            interest: HostInterestLimits {
+            interest: InterestLimits {
                 max_display_radius: 1,
                 max_retention_extra: 8,
                 max_input_halo: u32::from(required_input_halo_chunks()),
@@ -129,8 +130,8 @@ fn short_batch_config(run: WorldRun, tasks: NonZeroUsize, batch_age: Duration) -
             receive: receive_limits(),
             pending_payload_bytes: count(128 * MIB),
             batch_max_age: batch_age,
-            audit: host::HostAuditLimits::for_capacity(count(512), wait).unwrap(),
-            cache: host::HostCacheLimits::for_capacity(count(512), wait).unwrap(),
+            audit: AuditLimits::for_capacity(count(512), wait).unwrap(),
+            cache: CacheLimits::for_capacity(count(512), wait).unwrap(),
         },
     }
 }
