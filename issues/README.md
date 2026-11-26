@@ -53,7 +53,7 @@ cargo xtask issue export --input <public.json> --version-mode head
 
 公开登记按以下顺序进行：
 
-1. **离线准备与导出**：核对本地暂记、公开登记条件及独立准备的公开 JSON。执行 `cargo xtask issue prepare --input <public.json> --version-mode <mode>` 检查完整正文和目标仓库；需要本地草稿时执行 `cargo xtask issue export --input <public.json> --version-mode <mode> [--note <uuid>]`，受管理草稿可直接 `prepare`/`export --input issues/<短ID>.json`。显式 `export --output <body.md>` 只写最终正文，已有目标保留、父目录须存在，相对路径按调用目录解析，不接受 `--note`。准备与导出均离线运行，Type 可用性、权限、仓库状态及 `head` 提交的远端可取得性尚未核验。
+1. **离线准备与导出**：核对本地暂记、公开登记条件及独立准备的公开 JSON，联网前由调用者人工核对完整正文、目标仓库、版本、敏感信息及公开证据。执行 `cargo xtask issue prepare --input <public.json> --version-mode <mode>` 检查完整正文和目标仓库；需要本地草稿时执行 `cargo xtask issue export --input <public.json> --version-mode <mode> [--note <uuid>]`，受管理草稿可直接 `prepare`/`export --input issues/<短ID>.json`。显式 `export --output <body.md>` 只写最终正文，已有目标保留、父目录须存在，相对路径按调用目录解析，不接受 `--note`。准备与导出均离线运行，Type 可用性、权限、仓库状态及 `head` 提交的远端可取得性尚未核验。
 2. **轻量查重**：执行 `cargo xtask issue search --input <public.json> --version-mode <mode>` 核对候选。高度相关时复用已有 Issue，向原记录追加新证据后用 `cargo xtask issue link --note <uuid> --url <issue-url>` 保存本地关联；事实关联由调用者判断。
 3. **创建与回读**：确定新建后执行 `cargo xtask issue create --input <public.json> --note <uuid> --version-mode <mode>`，受管理草稿可直接 `cargo xtask issue create --input issues/<短ID>.json`（自动读取原暂记身份和版本模式，显式参数须一致）。创建必须打开既有私有暂记；遇候选会返回 `candidates_require_decision` 且未创建，核对后仍决定新建时追加 `--new`。查重失败时先解决读取问题。
 4. **确认结果**：仅在结果为 `created_and_verified` 时报告创建及完整回读成功，保留编号和 URL。复用已有 Issue 时，`link` 只读核验目标仓库、编号、URL 及确为 Issue，成功后报告关联完成。
