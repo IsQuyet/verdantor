@@ -143,6 +143,9 @@ pub struct TerrainGenerator {
 }
 
 impl TerrainGenerator {
+    /// 与生成输入身份绑定的算法规格版本，供持久化生成规格直接复用。
+    pub const SPEC_VERSION: u32 = GENERATOR_VERSION;
+
     /// 解析稳定内容绑定，之后所有点与 Chunk 都使用这一份解释上下文。
     ///
     /// # Errors
