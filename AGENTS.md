@@ -59,7 +59,7 @@ Chunk 尺寸等空间派生常量由 space 提供实际需要的类型版本。�
 
 属性测试宏内只保留策略声明与普通检查函数调用，实际检查放在普通函数中，使 rustfmt 能覆盖。顶层项之间空一行，代码、注释与程序输出不携带里程碑编号或协作过程信息。
 
-按职责和正确性模型处理 lint，不通过新增 `allow` 或 `expect` 规避结构问题。SDK 固定签名确实需要的局部抑制保留明确原因。可机械检查的约定纳入仓库检查，并验证无默认 feature 的构建。Rust 文件行数可由本地 `cargo xtask source-loc` 全量检查，或使用 `cargo xtask source-loc -p <package>` 定向检查；当前不纳入 CI。计数范围、测试代码分类与超限白名单由该命令和 `rust-source-loc.toml` 管理。
+按职责和正确性模型处理 lint，不通过新增 `allow` 或 `expect` 规避结构问题。SDK 固定签名确实需要的局部抑制保留明确原因。可机械检查的约定纳入仓库检查，并验证无默认 feature 的构建。仓库静态约定（清单排序、清单规则、Rust AST 规则回归与扫描、Rust 文件行数、格式与差异检查）可通过 `cargo xtask static-check` 全量执行，或使用 `cargo xtask static-check -p <package>` 限定到单个 workspace package；完整静态约定纳入 CI。各单项仍可单独运行（如 `cargo xtask source-loc [-p <package>]`、`cargo xtask ast-grep [-p <package>]`）；Rust 文件行数的计数范围、测试代码分类与超限白名单由 `source-loc` 与 `rust-source-loc.toml` 管理。
 
 ## 修改与审查
 
@@ -114,7 +114,7 @@ cargo check --locked -p <package> --all-targets --no-default-features
 
 提交准备阶段使用 `git diff --cached --check` 检查本批暂存差异。推送后由当前负责人检查目标提交的 CI 结果，失败项由相应负责人修复并重新验证；主代理在合并或发布前确认所有必要检查通过。
 
-完整常规门禁包括固定工具版本的清单排序、清单规则、Rust AST 规则回归与仓库扫描、格式和差异检查，以及 Windows/Linux 上工作区范围的无默认 feature 构建、严格 Clippy、标准测试与文档测试、基准冒烟。静态约定、构建与测试、基准冒烟分别报告；本地明确安排完整检查时沿用相应范围与职责。
+完整常规门禁包括固定工具版本的清单排序、清单规则、Rust AST 规则回归与仓库扫描、Rust 文件行数、格式和差异检查（统一入口为 `cargo xtask static-check`），以及 Windows/Linux 上工作区范围的无默认 feature 构建、严格 Clippy、标准测试与文档测试、基准冒烟。静态约定、构建与测试、基准冒烟分别报告；本地明确安排完整检查时沿用相应范围与职责。
 
 实际基准测量由独立的 Performance 工作流手动触发，按所选 Windows/Linux 平台留存提交、工具链、测量和资源记录。共享 runner 的测量结果用于调查与对照，常规门禁保持基准冒烟，不设置共享 runner 耗时阈值。CI 资源报告记录命令耗时、CPU 数、缓存命中及整机物理内存和工作区所在卷的磁盘采样，以采样峰值和低水位评估容量；CI 专用的调试信息与增量配置仅控制云端产物。需要真实设备、画面或专用采集器的专项验证，继续使用相应环境独立验收。
 
