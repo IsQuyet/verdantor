@@ -63,27 +63,39 @@ fn run(writer: &mut Writer<impl BaselineProvider>, shared: &Shared) {
                 let through = pending.last().map_or(previous, |item| item.package.point);
                 let periodic = successful + 1 == CHECKPOINT_BATCHES;
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    attempt(writer, &pending, previous, through, periodic)
+                    attempt(writer, &pending, previous, through)
                 }))
                 .unwrap_or_else(|_| {
                     Err(StorageError::Baseline(
                         "生成实现或探针在保存期间异常退出".into(),
                     ))
                 });
-                let mut inner = shared.lock();
-                inner.retry_requested = false;
-                match result {
-                    Ok(()) => {
-                        inner.saved = SavedWatermark::from_confirmed(through);
-                        inner.fault = None;
-                        for accepted in pending.drain(..) {
-                            inner.release(accepted.charge);
+                let mut run_passive = false;
+                {
+                    let mut inner = shared.lock();
+                    inner.retry_requested = false;
+                    match result {
+                        Ok(()) => {
+                            inner.saved = SavedWatermark::from_confirmed(through);
+                            inner.fault = None;
+                            for accepted in pending.drain(..) {
+                                inner.release(accepted.charge);
+                            }
+                            if periodic {
+                                successful = 0;
+                                run_passive = true;
+                            } else {
+                                successful += 1;
+                            }
                         }
-                        successful = if periodic { 0 } else { successful + 1 };
+                        Err(source) => inner.fault = Some(Arc::new(SaveFault { through, source })),
                     }
-                    Err(source) => inner.fault = Some(Arc::new(SaveFault { through, source })),
+                    shared.changed.notify_all();
                 }
-                shared.changed.notify_all();
+                if run_passive {
+                    // 水位已对外确认后再执行周期 PASSIVE 检查点，避免阻塞或拉长未确认读窗口。
+                    let _ = db::checkpoint(&writer.connection, Checkpoint::Passive);
+                }
             }
             Work::Checkpoint => {
                 disable_reads(shared);
@@ -151,7 +163,6 @@ fn attempt(
     pending: &[Item],
     previous: CommitPoint,
     through: CommitPoint,
-    periodic: bool,
 ) -> Result<(), StorageError> {
     let mut cursor = previous;
     let mut drafts = HashMap::new();
@@ -192,9 +203,6 @@ fn attempt(
     )?;
     if let Some(probe) = &writer.probe {
         probe.at(SaveProbePoint::BeforeConfirmation, through)?;
-    }
-    if periodic {
-        db::checkpoint(&writer.connection, Checkpoint::Passive)?;
     }
     Ok(())
 }

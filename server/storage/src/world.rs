@@ -168,8 +168,11 @@ impl WorldStore {
 
 impl Drop for WorldStore {
     fn drop(&mut self) {
-        if self.writer.is_some() {
+        if let Some(writer) = self.writer.take() {
             self.shared.abandon();
+            if writer.thread().id() != std::thread::current().id() {
+                let _ = writer.join();
+            }
         }
     }
 }
