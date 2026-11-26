@@ -36,16 +36,15 @@ const TARGET_EDGE: u32 = 64;
 #[derive(Default, Resource)]
 struct OffscreenSource {
     started: Option<Instant>,
-    previous_at: Option<Duration>,
+    previous_started: Option<Instant>,
+    interval: Option<Duration>,
     last_main: Option<Duration>,
 }
 
 impl TelemetrySource for OffscreenSource {
     fn cpu_frame(&self, stamp: FrameStamp) -> Option<CpuFrame> {
         let mut frame = CpuFrame::empty(stamp.id, stamp.at);
-        frame.interval = self
-            .previous_at
-            .map(|previous| stamp.at.saturating_sub(previous));
+        frame.interval = self.interval;
         frame.spans[CpuMetric::MainSchedule.index()] = self.last_main;
         Some(frame)
     }
@@ -235,12 +234,16 @@ impl OffscreenGpuFixture {
 }
 
 fn begin_main_frame(mut source: ResMut<'_, OffscreenSource>) {
-    source.started = Some(Instant::now());
+    let now = Instant::now();
+    source.interval = source
+        .previous_started
+        .replace(now)
+        .map(|previous| now.duration_since(previous));
+    source.started = Some(now);
 }
 
-fn end_main_frame(telemetry: Res<'_, Telemetry>, mut source: ResMut<'_, OffscreenSource>) {
+fn end_main_frame(mut source: ResMut<'_, OffscreenSource>) {
     source.last_main = source.started.take().map(|started| started.elapsed());
-    source.previous_at = Some(telemetry.into_inner().at);
 }
 
 fn assert_hardware_capabilities(app: &App) {

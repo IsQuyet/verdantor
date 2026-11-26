@@ -88,6 +88,7 @@ impl<T> Default for Reading<T> {
 
 impl<T> Reading<T> {
     /// 若读数有效则返回内部值引用，否则返回 `None`。
+    #[must_use]
     pub fn value(&self) -> Option<&T> {
         match self {
             Self::Value(value) => Some(value),
@@ -174,9 +175,7 @@ pub struct FrameContext {
 }
 
 impl FrameContext {
-    /// 构造尚未观测上下文的占位记录。
-    #[must_use]
-    pub const fn unobserved() -> Self {
+    pub(crate) const fn unobserved() -> Self {
         Self {
             window: ContextFact::NotObserved,
             game_camera: ContextFact::NotObserved,
