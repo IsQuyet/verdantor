@@ -2,7 +2,7 @@ use std::{num::NonZeroU64, time::Instant};
 
 use net::{BatchChange, ClientControl, ClientTransport, ReceiveError, ServerControl};
 use voxel::Lookup;
-use world::ChunkUpdate;
+use world::ChunkReplacement;
 
 use super::publication::publication_fixture;
 use crate::{DisconnectReason, tests::support::RECEIVE_LIMITS};
@@ -266,7 +266,7 @@ fn changing_then_restoring_before_supply_still_sends_historical_patch() {
         .unwrap()
         .unwrap();
     let restored = residency
-        .publish(vec![ChunkUpdate {
+        .publish(vec![ChunkReplacement {
             key: original.key(),
             base: changed,
             data: original.data().clone(),

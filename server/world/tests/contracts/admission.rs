@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use space::{SpaceId, VoxelBox, WorldPos};
 use voxel::Lookup;
 use world::{
-    ChunkUpdate, GenerationJob, InstallOutcome, InterestId, InterestOrder, ResidencyError,
+    ChunkReplacement, GenerationJob, InstallOutcome, InterestId, InterestOrder, ResidencyError,
 };
 use world_state::SavedWatermark;
 
@@ -30,7 +30,7 @@ fn overlapping_load_retention_and_history_share_one_residency_commitment() {
     fill_residents(&mut directory);
     let changed = payload(&directory, true);
     directory
-        .publish(vec![ChunkUpdate {
+        .publish(vec![ChunkReplacement {
             key: key(0),
             base: directory.published_at(),
             data: changed,
@@ -294,7 +294,7 @@ fn publication_rechecks_new_history_and_atomically_preserves_old_facts_when_full
         let before = directory.stats();
         let updates = targets
             .iter()
-            .map(|&x| ChunkUpdate {
+            .map(|&x| ChunkReplacement {
                 key: key(x),
                 base: at,
                 data: changed.clone(),
@@ -324,7 +324,7 @@ fn publication_rechecks_new_history_and_atomically_preserves_old_facts_when_full
             .unwrap();
         let updates = targets
             .iter()
-            .map(|&x| ChunkUpdate {
+            .map(|&x| ChunkReplacement {
                 key: key(x),
                 base: at,
                 data: changed.clone(),
@@ -377,7 +377,7 @@ fn publication_admits_the_final_multi_chunk_history_union_as_one_batch() {
     let updates = || {
         [0, 1]
             .into_iter()
-            .map(|x| ChunkUpdate {
+            .map(|x| ChunkReplacement {
                 key: key(x),
                 base: at,
                 data: changed.clone(),

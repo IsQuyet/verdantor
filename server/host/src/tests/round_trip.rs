@@ -11,7 +11,7 @@ use std::{
 use bevy_app::App;
 use replica::{AdoptOutcome, ClientLimits, ClientSession, GroupId, ReplicaLimits, install_client};
 use voxel::Lookup;
-use world::ChunkUpdate;
+use world::ChunkReplacement;
 use world_state::CommitSeq;
 
 use super::publication::publication_fixture;
@@ -370,7 +370,7 @@ fn actual_adoption_receipts_drive_successive_authoritative_deltas() {
             original.data().clone()
         };
         residency
-            .publish(vec![ChunkUpdate {
+            .publish(vec![ChunkReplacement {
                 key,
                 base: previous.changed_at(),
                 data,

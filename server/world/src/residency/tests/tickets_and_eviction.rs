@@ -7,7 +7,7 @@ use world_state::{
 };
 use worldgen::{Generator, Scratch, TerrainBindings, TerrainGenerator, TerrainParameters};
 
-use crate::{ChunkUpdate, InterestId, InterestOrder, ResidencyError};
+use crate::{ChunkReplacement, InterestId, InterestOrder, ResidencyError};
 
 use super::fixtures::{
     accounting_bounds, accounting_key, assert_resident_accounting, directory, fill_residents,
@@ -136,7 +136,7 @@ fn publication_exhaustion_preserves_state_and_accepts_noops() {
     directory.published = CommitPoint::new(directory.run_id(), CommitSeq::new(u64::MAX));
     let before = directory.stats();
     assert_eq!(
-        directory.publish(vec![ChunkUpdate {
+        directory.publish(vec![ChunkReplacement {
             key: accounting_key(0),
             base,
             data: directory.generator.data.clone(),
@@ -145,7 +145,7 @@ fn publication_exhaustion_preserves_state_and_accepts_noops() {
     );
     let data = shared_directory(1, 1_000_000, true).generator.data.clone();
     assert_eq!(
-        directory.publish(vec![ChunkUpdate {
+        directory.publish(vec![ChunkReplacement {
             key: accounting_key(0),
             base,
             data

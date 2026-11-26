@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use voxel::Lookup;
-use world::{ChunkUpdate, InstallOutcome, InterestId, InterestOrder};
+use world::{ChunkReplacement, InstallOutcome, InterestId, InterestOrder};
 use world_state::SavedWatermark;
 
 use super::fixtures::{
@@ -117,7 +117,7 @@ fn entering_resident_members_and_publishing_outside_load_follow_current_membersh
     assert!(directory.load_requests(1).unwrap().is_empty());
     let data = payload(&directory, true);
     directory
-        .publish(vec![ChunkUpdate {
+        .publish(vec![ChunkReplacement {
             key: key(0),
             base: directory.published_at(),
             data,
@@ -163,12 +163,12 @@ fn publication_merges_actual_changes_and_registers_again_after_consumption() {
     let baseline = directory.published_at();
     let first = directory
         .publish(vec![
-            ChunkUpdate {
+            ChunkReplacement {
                 key: key(0),
                 base: baseline,
                 data: original.clone(),
             },
-            ChunkUpdate {
+            ChunkReplacement {
                 key: key(1),
                 base: baseline,
                 data: changed.clone(),
@@ -177,7 +177,7 @@ fn publication_merges_actual_changes_and_registers_again_after_consumption() {
         .unwrap()
         .unwrap();
     let second = directory
-        .publish(vec![ChunkUpdate {
+        .publish(vec![ChunkReplacement {
             key: key(1),
             base: first,
             data: original.clone(),
@@ -185,7 +185,7 @@ fn publication_merges_actual_changes_and_registers_again_after_consumption() {
         .unwrap()
         .unwrap();
     let third = directory
-        .publish(vec![ChunkUpdate {
+        .publish(vec![ChunkReplacement {
             key: key(1),
             base: second,
             data: changed.clone(),
@@ -202,7 +202,7 @@ fn publication_merges_actual_changes_and_registers_again_after_consumption() {
     );
     assert_eq!(
         directory
-            .publish(vec![ChunkUpdate {
+            .publish(vec![ChunkReplacement {
                 key: key(1),
                 base: third,
                 data: changed,
@@ -214,7 +214,7 @@ fn publication_merges_actual_changes_and_registers_again_after_consumption() {
     assert_eq!(directory.take_interest_changes(a), Some(HashSet::new()));
     assert_eq!(directory.take_interest_changes(b), Some(HashSet::new()));
     directory
-        .publish(vec![ChunkUpdate {
+        .publish(vec![ChunkReplacement {
             key: key(1),
             base: third,
             data: original,

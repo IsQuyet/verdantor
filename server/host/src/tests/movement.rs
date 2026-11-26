@@ -325,7 +325,7 @@ fn moving_handoff_covers_retained_changes_and_ready_entrant_in_one_batch() {
         voxel::NaturalSample::new(voxel::NaturalId(0), 200).unwrap(),
     );
     let at = residency
-        .publish(vec![world::ChunkUpdate {
+        .publish(vec![world::ChunkReplacement {
             key: key(1),
             base: previous.changed_at(),
             data: content::ContentChunk::new(

@@ -15,7 +15,7 @@ use net::{
 };
 use space::{ChunkKey, SpaceId, VoxelBox};
 use voxel::{ChunkIndex, NaturalId, NaturalSample};
-use world::{ChunkUpdate, Residency};
+use world::{ChunkReplacement, Residency};
 use world_state::{CommitSeq, RunEpoch, WorldId, WorldRun};
 
 use crate::{SessionLimits, session::Session};
@@ -181,13 +181,16 @@ pub(crate) fn acknowledged_fixture_with_control_capacity(
     (residency, session, client, limits, manifest, snapshots)
 }
 
-pub(crate) fn edited_update(snapshot: &world_state::ChunkSnapshot, density: u8) -> ChunkUpdate {
+pub(crate) fn edited_update(
+    snapshot: &world_state::ChunkSnapshot,
+    density: u8,
+) -> ChunkReplacement {
     let mut edit = snapshot.data().data().edit();
     edit.set_natural(
         ChunkIndex::new(0).unwrap(),
         NaturalSample::new(NaturalId(0), density).unwrap(),
     );
-    ChunkUpdate {
+    ChunkReplacement {
         key: snapshot.key(),
         base: snapshot.changed_at(),
         data: ContentChunk::new(Arc::clone(snapshot.data().content()), edit.finish()).unwrap(),
@@ -209,7 +212,7 @@ fn supply_binds_published_cut_and_keeps_in_flight_snapshot_frozen() {
     );
     let data = ContentChunk::new(Arc::clone(original.data().content()), editor.finish()).unwrap();
     let first = residency
-        .publish(vec![ChunkUpdate {
+        .publish(vec![ChunkReplacement {
             key,
             base: original.changed_at(),
             data,
@@ -225,7 +228,7 @@ fn supply_binds_published_cut_and_keeps_in_flight_snapshot_frozen() {
     assert_eq!(manifest.change().target(), first);
     assert_eq!(first.seq(), CommitSeq::new(1));
     residency
-        .publish(vec![ChunkUpdate {
+        .publish(vec![ChunkReplacement {
             key,
             base: first,
             data: original.data().clone(),

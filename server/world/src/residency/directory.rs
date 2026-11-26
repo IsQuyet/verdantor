@@ -10,7 +10,7 @@ use world_state::{ChunkSnapshot, CommitPoint, StateError, WorldRun};
 use worldgen::Generator;
 
 use crate::{
-    ChunkUpdate, InterestId, ResidencyError, interest::Interest, publication, task::RunScope,
+    ChunkReplacement, InterestId, ResidencyError, interest::Interest, publication, task::RunScope,
 };
 
 use super::{
@@ -112,7 +112,7 @@ impl<G: Generator + 'static> Residency<G> {
     /// 保留全部原快照、计费与发布切点。
     pub fn publish(
         &mut self,
-        updates: Vec<ChunkUpdate>,
+        updates: Vec<ChunkReplacement>,
     ) -> Result<Option<CommitPoint>, ResidencyError> {
         #[cfg(feature = "profiling")]
         let _span = tracing::info_span!(

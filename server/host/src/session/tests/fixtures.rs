@@ -197,7 +197,7 @@ pub(super) fn large_member(fixture: &mut PendingPair) -> (SubscriptionId, ChunkK
     });
     fixture
         .world
-        .publish(vec![world::ChunkUpdate {
+        .publish(vec![world::ChunkReplacement {
             key,
             base: snapshot.changed_at(),
             data: content::ContentChunk::new(Arc::clone(snapshot.data().content()), dense).unwrap(),

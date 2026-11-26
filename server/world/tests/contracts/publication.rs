@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use content::{ContentChunk, compile};
 use voxel::{ChunkData, ChunkIndex, Lookup, NaturalId, NaturalSample, VoxelSample};
-use world::{ChunkUpdate, InterestId, InterestOrder, ResidencyError};
+use world::{ChunkReplacement, InterestId, InterestOrder, ResidencyError};
 use world_state::{ColumnVersion, CommitPoint, CommitSeq, RunEpoch, StateError, WorldId, WorldRun};
 
 use super::fixtures::{
@@ -44,7 +44,7 @@ fn publication_tracks_net_changes_and_restoration_atomically() {
                 ChunkIndex::new(0).unwrap(),
                 NaturalSample::new(NaturalId(0), 200).unwrap(),
             );
-            ChunkUpdate {
+            ChunkReplacement {
                 key: snapshot.key(),
                 base: snapshot.changed_at(),
                 data: ContentChunk::new(Arc::clone(snapshot.data().content()), editor.finish())
@@ -71,7 +71,7 @@ fn publication_tracks_net_changes_and_restoration_atomically() {
     }
     let restores = originals
         .iter()
-        .map(|original| ChunkUpdate {
+        .map(|original| ChunkReplacement {
             key: original.key(),
             base: first,
             data: original.data().clone(),
@@ -94,7 +94,7 @@ fn publication_tracks_net_changes_and_restoration_atomically() {
     }
     let noops = originals
         .iter()
-        .map(|original| ChunkUpdate {
+        .map(|original| ChunkReplacement {
             key: original.key(),
             base: second,
             data: original.data().clone(),
@@ -124,7 +124,7 @@ fn saved_history_remains_resident_and_charges_future_admission() {
         fill_residents(&mut directory);
         let data = payload(&directory, true);
         let first = directory
-            .publish(vec![ChunkUpdate {
+            .publish(vec![ChunkReplacement {
                 key: accounting_key(0),
                 base: directory.published_at(),
                 data,
@@ -134,7 +134,7 @@ fn saved_history_remains_resident_and_charges_future_admission() {
         if restore {
             let data = payload(&directory, false);
             directory
-                .publish(vec![ChunkUpdate {
+                .publish(vec![ChunkReplacement {
                     key: accounting_key(0),
                     base: first,
                     data,
@@ -217,12 +217,12 @@ fn failed_publication_preserves_all_authoritative_facts() {
     let baseline = directory.published_at();
     let updates = |second_base| {
         vec![
-            ChunkUpdate {
+            ChunkReplacement {
                 key: accounting_key(0),
                 base: baseline,
                 data: mixed.clone(),
             },
-            ChunkUpdate {
+            ChunkReplacement {
                 key: accounting_key(1),
                 base: second_base,
                 data: mixed.clone(),
@@ -282,7 +282,7 @@ fn publication_rejects_duplicate_missing_and_foreign_targets() {
     let base = directory.published_at();
     let before = directory.stats();
     let data = payload(&directory, false);
-    let update = |key, base| ChunkUpdate {
+    let update = |key, base| ChunkReplacement {
         key,
         base,
         data: data.clone(),
@@ -316,7 +316,7 @@ fn publication_rejects_duplicate_missing_and_foreign_targets() {
     )
     .unwrap();
     assert_eq!(
-        directory.publish(vec![ChunkUpdate {
+        directory.publish(vec![ChunkReplacement {
             key: accounting_key(0),
             base,
             data: foreign_data,
@@ -357,7 +357,7 @@ fn publication_capacity_uses_final_batch_usage() {
     let large = payload(&directory, true);
     let baseline = directory.published_at();
     let first = directory
-        .publish(vec![ChunkUpdate {
+        .publish(vec![ChunkReplacement {
             key: accounting_key(1),
             base: baseline,
             data: large.clone(),
@@ -367,12 +367,12 @@ fn publication_capacity_uses_final_batch_usage() {
     let usage = directory.stats().resident_bytes;
     let second = directory
         .publish(vec![
-            ChunkUpdate {
+            ChunkReplacement {
                 key: accounting_key(0),
                 base: baseline,
                 data: large,
             },
-            ChunkUpdate {
+            ChunkReplacement {
                 key: accounting_key(1),
                 base: first,
                 data: small,

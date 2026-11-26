@@ -111,7 +111,7 @@ fn empty_deltas_preserve_missing_work_without_a_loading_deadline() {
                 .unwrap(),
         );
         residency
-            .publish(vec![world::ChunkUpdate {
+            .publish(vec![world::ChunkReplacement {
                 key: key(0),
                 base: previous.changed_at(),
                 data: content::ContentChunk::new(

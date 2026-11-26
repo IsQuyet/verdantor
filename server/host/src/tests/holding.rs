@@ -140,7 +140,7 @@ fn empty_batch_acknowledgement_does_not_resurrect_a_later_discard() {
         voxel::NaturalSample::new(voxel::NaturalId(0), 200).unwrap(),
     );
     residency
-        .publish(vec![world::ChunkUpdate {
+        .publish(vec![world::ChunkReplacement {
             key: other,
             base: previous.changed_at(),
             data: content::ContentChunk::new(

@@ -221,7 +221,7 @@ pub(super) fn dense_subscriptions() -> Fixture {
         ..VoxelSample::AIR
     });
     world
-        .publish(vec![world::ChunkUpdate {
+        .publish(vec![world::ChunkReplacement {
             key,
             base: original.changed_at(),
             data: content::ContentChunk::new(Arc::clone(original.data().content()), dense).unwrap(),

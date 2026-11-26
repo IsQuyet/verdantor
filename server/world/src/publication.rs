@@ -9,7 +9,7 @@ use crate::ResidencyError;
 /// `base` 是读取该区域时的最近变化位置，不是整个世界的观察切点。
 /// 本对象只声明写目标的前置条件，不声明跨区域读取依赖。
 #[derive(Debug)]
-pub struct ChunkUpdate {
+pub struct ChunkReplacement {
     /// 被替换区域的身份。
     pub key: ChunkKey,
     /// 预期仍然有效的区域状态。
@@ -26,7 +26,7 @@ pub(crate) struct PreparedChange {
 
 pub(crate) fn prepare(
     previous: &ChunkSnapshot,
-    update: ChunkUpdate,
+    update: ChunkReplacement,
 ) -> Result<Option<PreparedChange>, ResidencyError> {
     let key = update.key;
     if previous.key() != key || previous.changed_at() != update.base {

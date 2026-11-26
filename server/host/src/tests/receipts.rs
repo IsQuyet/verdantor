@@ -6,7 +6,7 @@ use std::{num::NonZeroU64, time::Instant};
 
 use net::{BatchChange, BatchId, ClientControl, ClientTransport, ReceiveError, ServerControl};
 use voxel::Lookup;
-use world::ChunkUpdate;
+use world::ChunkReplacement;
 
 use super::publication::{edited_update, publication_fixture};
 use crate::DisconnectReason;
@@ -146,7 +146,7 @@ fn delta_manifest_keeps_all_changed_regions_under_single_send_budget() {
                 voxel::ChunkIndex::new(0).unwrap(),
                 voxel::NaturalSample::new(voxel::NaturalId(0), 200).unwrap(),
             );
-            ChunkUpdate {
+            ChunkReplacement {
                 key: original.key(),
                 base: original.changed_at(),
                 data: content::ContentChunk::new(
@@ -211,7 +211,7 @@ fn pending_delivery_budget_includes_detailed_brick_history() {
         voxel::NaturalSample::new(voxel::NaturalId(0), 200).unwrap(),
     );
     residency
-        .publish(vec![ChunkUpdate {
+        .publish(vec![ChunkReplacement {
             key: original.key(),
             base: original.changed_at(),
             data: content::ContentChunk::new(

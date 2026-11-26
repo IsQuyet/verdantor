@@ -4,7 +4,7 @@ use content::ContentChunk;
 use voxel::{ChunkIndex, NaturalId, NaturalSample};
 use world_state::SavedWatermark;
 
-use crate::{ChunkUpdate, InstallOutcome, InterestId, InterestOrder};
+use crate::{ChunkReplacement, InstallOutcome, InterestId, InterestOrder};
 
 use super::fixtures::{accounting_bounds, accounting_key, fill_residents, shared_directory};
 
@@ -182,7 +182,7 @@ fn changed_fact_registration_visits_interests_without_enumerating_load_members()
     let base = directory.published_at();
     let original = directory.generator.data.clone();
     assert_eq!(
-        directory.publish(vec![ChunkUpdate {
+        directory.publish(vec![ChunkReplacement {
             key: accounting_key(0),
             base,
             data: original.clone(),
@@ -197,7 +197,7 @@ fn changed_fact_registration_visits_interests_without_enumerating_load_members()
     );
     let changed = ContentChunk::new(Arc::clone(original.content()), edit.finish()).unwrap();
     let at = directory
-        .publish(vec![ChunkUpdate {
+        .publish(vec![ChunkReplacement {
             key: accounting_key(0),
             base,
             data: changed,
@@ -210,7 +210,7 @@ fn changed_fact_registration_visits_interests_without_enumerating_load_members()
     }
     assert!(
         directory
-            .publish(vec![ChunkUpdate {
+            .publish(vec![ChunkReplacement {
                 key: accounting_key(0),
                 base,
                 data: original.clone(),
@@ -219,7 +219,7 @@ fn changed_fact_registration_visits_interests_without_enumerating_load_members()
     );
     assert_eq!(directory.check_work.changed_interest_pairs, 4);
     directory
-        .publish(vec![ChunkUpdate {
+        .publish(vec![ChunkReplacement {
             key: accounting_key(0),
             base: at,
             data: original,

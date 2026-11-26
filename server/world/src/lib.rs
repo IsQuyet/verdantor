@@ -13,6 +13,6 @@ mod task;
 
 pub use error::ResidencyError;
 pub use interest::{InterestId, InterestOrder};
-pub use publication::ChunkUpdate;
+pub use publication::ChunkReplacement;
 pub use residency::{InstallOutcome, Residency, ResidencyLimits, ResidencyStats, SampleRef};
 pub use task::{GenerationCompletion, GenerationJob};

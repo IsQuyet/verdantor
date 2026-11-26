@@ -5,7 +5,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use voxel::{ChunkData, ChunkIndex, Lookup, NaturalId, NaturalSample, VoxelSample};
 use worldgen::{Generator, Scratch};
 
-use crate::{ChunkUpdate, InstallOutcome, InterestId, InterestOrder, ResidencyError};
+use crate::{ChunkReplacement, InstallOutcome, InterestId, InterestOrder, ResidencyError};
 
 use super::fixtures::{
     accounting_bounds, accounting_key, directory, fill_residents, request_two, shared_directory,
@@ -157,12 +157,12 @@ fn scoped_subscriber_observes_duplicate_publish_failure() {
             Lookup::NotResident => panic!("重复目标已经驻留"),
         };
         let error = directory.publish(vec![
-            ChunkUpdate {
+            ChunkReplacement {
                 key,
                 base,
                 data: data.clone(),
             },
-            ChunkUpdate { key, base, data },
+            ChunkReplacement { key, base, data },
         ]);
         assert_eq!(error, Err(ResidencyError::DuplicateUpdate { key }));
         assert_eq!(directory.stats(), before);
@@ -225,7 +225,7 @@ fn scoped_subscriber_observes_capacity_publish_failure() {
         };
         let data =
             ContentChunk::new(Arc::clone(directory.generator.content()), mixed.finish()).unwrap();
-        let error = directory.publish(vec![ChunkUpdate { key, base, data }]);
+        let error = directory.publish(vec![ChunkReplacement { key, base, data }]);
         assert!(matches!(error, Err(ResidencyError::PayloadLimit { .. })));
         assert_eq!(directory.stats(), before);
         assert_eq!(directory.published_at(), base);

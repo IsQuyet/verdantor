@@ -185,7 +185,7 @@ pub(super) fn edit(world: &mut Residency<DenseGenerator>, key: ChunkKey, density
         NaturalSample::new(NaturalId(0), density).unwrap(),
     );
     world
-        .publish(vec![world::ChunkUpdate {
+        .publish(vec![world::ChunkReplacement {
             key,
             base: snapshot.changed_at(),
             data: ContentChunk::new(Arc::clone(snapshot.data().content()), editor.finish())

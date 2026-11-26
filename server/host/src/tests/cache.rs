@@ -56,7 +56,7 @@ pub(super) fn cache_fixture(chunks: i64) -> CacheFixture {
                 ChunkIndex::from_coords([1, 2, 3]).unwrap(),
                 NaturalSample::saturated(NaturalId(1)),
             );
-            world::ChunkUpdate {
+            world::ChunkReplacement {
                 key,
                 base: snapshot.changed_at(),
                 data: content::ContentChunk::new(
