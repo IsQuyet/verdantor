@@ -95,16 +95,20 @@ fn transport_limits() -> LocalLimits {
     }
 }
 
-// 服务端接收编辑指令后回报权威生效结果、下发新版本，且新连接立即取得当前耐久水位初值。
-#[test]
-fn edit_request_returns_outcome_and_new_session_receives_current_watermark() {
+fn edit_fixture() -> (
+    WorldRun,
+    voxel::BlockId,
+    Residency<AirGenerator>,
+    ServerSessions,
+    AdmissionGuard,
+) {
     let content = test_content();
     let stone = content.block_id("verdantor:stone_cube").unwrap();
     let run = WorldRun {
         world: WorldId::new(uuid::Uuid::from_u128(11)),
         epoch: RunEpoch::FIRST,
     };
-    let mut residency = Residency::new(
+    let residency = Residency::new(
         run,
         Arc::new(AirGenerator { content }),
         ResidencyLimits {
@@ -114,8 +118,15 @@ fn edit_request_returns_outcome_and_new_session_receives_current_watermark() {
             max_resident_bytes: NonZeroUsize::new(8 * 1024 * 1024).unwrap(),
         },
     );
-    let mut sessions = ServerSessions::new(session_limits());
+    let sessions = ServerSessions::new(session_limits());
     let guard = AdmissionGuard::new(NonZeroUsize::new(4).unwrap()).unwrap();
+    (run, stone, residency, sessions, guard)
+}
+
+// 服务端接收编辑指令后回报权威生效结果、拒绝未订阅会话越权编辑，且新连接立即取得当前耐久水位初值。
+#[test]
+fn edit_request_returns_outcome_and_new_session_receives_current_watermark() {
+    let (run, stone, mut residency, mut sessions, guard) = edit_fixture();
     let control = guard.control();
     let acceptor = guard.acceptor();
 
@@ -190,6 +201,27 @@ fn edit_request_returns_outcome_and_new_session_receives_current_watermark() {
         ServerControl::SavedWatermark(watermark)
     );
 
+    // 未订阅目标区域的第二会话不得编辑仅由其他会话维持的驻留区域。
+    let other_cmd = EditCommand::place_voxel(
+        OpId::FIRST,
+        WorldPos::new(SpaceId(0), [4, 4, 4]),
+        EditContent::Block(stone),
+        Precondition::None,
+    );
+    client2
+        .try_send(ClientControl::SubmitEdit(other_cmd))
+        .unwrap();
+    sessions.receive_requests(&mut residency, 8, &mut || now);
+    sessions.supply(&mut residency, 8, &mut || now);
+    assert_eq!(
+        client2.try_receive_control(RECEIVE_LIMITS).unwrap(),
+        ServerControl::EditOutcome {
+            op_id: OpId::FIRST,
+            outcome: EditOutcome::Rejected(EditRejectReason::NotResident(key)),
+        }
+    );
+    assert_eq!(residency.published_at(), expected_at);
+
     // 重复 OpId 属于协议错误，服务端立即断开连接。
     client.try_send(ClientControl::SubmitEdit(cmd)).unwrap();
     sessions.receive_requests(&mut residency, 8, &mut || now);
@@ -199,5 +231,4 @@ fn edit_request_returns_outcome_and_new_session_receives_current_watermark() {
             DisconnectReason::InvalidRequest
         ))
     ));
-    let _ = EditRejectReason::Backpressure;
 }

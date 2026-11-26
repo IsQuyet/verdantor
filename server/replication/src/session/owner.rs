@@ -194,8 +194,18 @@ impl Session {
                 continue;
             }
             if let ClientControl::SubmitEdit(command) = control {
+                if !self.edit.can_accept_outcome() {
+                    return Err(DisconnectReason::Capacity);
+                }
                 self.edit.accept_op(command.op_id)?;
-                let outcome = handle_edit(residency, &command);
+                let target_key = match command.shape {
+                    edit::EditShape::Voxel(pos) => ChunkKey::containing(pos),
+                };
+                let outcome = if self.wants_active(target_key) {
+                    handle_edit(residency, &command)
+                } else {
+                    EditOutcome::Rejected(net::EditRejectReason::NotResident(target_key))
+                };
                 self.edit.push_outcome(command.op_id, outcome)?;
                 continue;
             }
@@ -320,6 +330,12 @@ impl Session {
         self.subscriptions
             .values()
             .any(|subscription| subscription.range.contains(key))
+    }
+
+    pub(super) fn wants_active(&self, key: ChunkKey) -> bool {
+        self.subscriptions
+            .values()
+            .any(|subscription| !subscription.retiring && subscription.range.contains(key))
     }
 
     #[cfg(test)]

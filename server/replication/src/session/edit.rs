@@ -72,6 +72,10 @@ pub(super) struct EditState {
 }
 
 impl EditState {
+    pub(super) fn can_accept_outcome(&self) -> bool {
+        self.pending_outcomes.len() < MAX_PENDING_EDIT_OUTCOMES
+    }
+
     pub(super) fn accept_op(&mut self, op_id: OpId) -> Result<(), DisconnectReason> {
         if self.last_op_id.is_some_and(|previous| op_id <= previous) {
             return Err(DisconnectReason::InvalidRequest);
