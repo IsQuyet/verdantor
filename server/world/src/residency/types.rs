@@ -34,6 +34,8 @@ pub enum InstallOutcome {
     Stale,
     /// 尚未执行的任务被取消，当前仍需要时保留排队需求。
     Cancelled,
+    /// 外部恢复因暂态未确认读推迟，槽位转为阻塞并等待水位推进后重试。
+    Deferred,
 }
 
 /// 从目录事实派生的只读统计。

@@ -6,3 +6,4 @@ mod fixtures;
 mod interest_changes;
 mod publication;
 mod residency;
+mod restore;

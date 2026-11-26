@@ -32,6 +32,11 @@ impl<G: Generator + 'static> Residency<G> {
         priority: u8,
         order: InterestOrder,
     ) -> Result<(), ResidencyError> {
+        if let Some(allowed) = &self.allowed_spaces
+            && !allowed.contains(&load.min().space)
+        {
+            return Err(ResidencyError::UnknownSpace(load.min().space));
+        }
         let limit = self.limits.max_interest_work.get();
         let mut replacement = Interest::prepare(load, retention, priority, order, limit)?;
         let previous = self.interests.get(&id);

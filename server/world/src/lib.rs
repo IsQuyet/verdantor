@@ -12,8 +12,9 @@ mod publication;
 mod residency;
 mod task;
 
+pub use edit::{WorldEditCandidate, WorldEditPreparation};
 pub use error::{EditPublishError, ResidencyError};
 pub use interest::{InterestId, InterestOrder};
 pub use publication::{ChunkReplacement, PublishedCommit};
 pub use residency::{InstallOutcome, Residency, ResidencyLimits, ResidencyStats, SampleRef};
-pub use task::{GenerationCompletion, GenerationJob};
+pub use task::{GenerationCompletion, GenerationJob, LoadOutcome};

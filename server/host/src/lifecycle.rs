@@ -11,7 +11,7 @@ use std::{
 use compute::panic_message;
 use rayon::ThreadPool;
 use replication::{AdmissionControl, AdmissionGuard, ServerAcceptor};
-use storage::OpenedWorld;
+use storage::{OpenedWorld, SaveHandle, SaveStatus};
 use worldgen::Generator;
 
 use crate::{ServerConfig, ServerFault, StartError};
@@ -58,6 +58,7 @@ pub struct ServerHandle {
     join: JoinHandle<ServerExit>,
     pool: Arc<ThreadPool>,
     ticks: Arc<AtomicU64>,
+    save: Option<SaveHandle>,
 }
 
 impl ServerHandle {
@@ -78,6 +79,18 @@ impl ServerHandle {
         self.ticks.load(Ordering::Acquire)
     }
 
+    /// 持久化宿主的当前保存水位与故障状态；临时内存宿主返回 `None`。
+    #[must_use]
+    pub fn storage_status(&self) -> Option<SaveStatus> {
+        self.save.as_ref().map(SaveHandle::status)
+    }
+
+    /// 请求持久化宿主重新刷盘保留的原故障批次；无待重试故障或非持久化宿主返回 `false`。
+    #[must_use]
+    pub fn retry_save(&self) -> bool {
+        self.save.as_ref().is_some_and(SaveHandle::retry)
+    }
+
     /// 请求停止并移交可在池外等待的关闭凭证。
     pub fn shutdown(self) -> ServerShutdown {
         let Self {
@@ -85,6 +98,7 @@ impl ServerHandle {
             join,
             pool,
             ticks,
+            save: _,
         } = self;
         drop(stop);
         ServerShutdown { join, pool, ticks }
@@ -195,6 +209,7 @@ where
     // 关闭所有权先于 App、Residency 和 Runtime 建立，构造或运行展开也能终结排队项。
     let admission = AdmissionGuard::new(config.sessions.connections)?;
     let control = admission.control();
+    let save = opened.as_ref().map(|world| world.save.clone());
     let ticks = Arc::new(AtomicU64::new(0));
     let worker_ticks = Arc::clone(&ticks);
     let worker_pool = Arc::clone(&pool);
@@ -224,5 +239,6 @@ where
         join,
         pool,
         ticks,
+        save,
     })
 }

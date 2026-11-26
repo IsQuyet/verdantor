@@ -4,10 +4,36 @@ use content::CompiledContent;
 use edit::{ChunkSource, EditCandidate, EditCommand, EditError, EditPreparation, evaluate_command};
 use space::ChunkKey;
 use voxel::Lookup;
-use world_state::{ChunkSnapshot, CommitPoint};
+use world_state::{ChunkSnapshot, CommitPoint, StateError};
 use worldgen::Generator;
 
-use crate::{ChunkReplacement, EditPublishError, PublishedCommit, Residency};
+use crate::{
+    ChunkReplacement, EditPublishError, PublishedCommit, Residency, ResidencyError, task::RunScope,
+};
+
+/// 绑定特定驻留实例与世界运行的编辑候选，防止跨运行误发到具有相同基线的新世界。
+#[derive(Debug, Clone)]
+pub struct WorldEditCandidate {
+    owner: Arc<RunScope>,
+    inner: EditCandidate,
+}
+
+impl WorldEditCandidate {
+    /// 读取底层纯体素编辑候选。
+    #[must_use]
+    pub const fn candidate(&self) -> &EditCandidate {
+        &self.inner
+    }
+}
+
+/// 绑定运行身份的编辑候选计算结果。
+#[derive(Debug)]
+pub enum WorldEditPreparation {
+    /// 命令合法但未产生逻辑净变化，无需分配提交号。
+    NoChange,
+    /// 产生了绑定当前世界运行与读写集的待发布候选。
+    Candidate(WorldEditCandidate),
+}
 
 impl<G: Generator + 'static> ChunkSource for Residency<G> {
     fn chunk(&self, key: ChunkKey) -> Lookup<content::ContentChunk> {
@@ -25,16 +51,24 @@ impl<G: Generator + 'static> Residency<G> {
         self.generator.content()
     }
 
-    /// 基于当前驻留快照只读计算一条编辑命令的候选结果，不修改权威状态。
+    /// 基于当前驻留快照只读计算一条编辑命令的候选结果，并绑定当前驻留运行身份。
     ///
     /// # Errors
     ///
     /// 命令内容非法、目标未驻留、前置失配或违反共存放置规则时返回 [`EditError`]。
-    pub fn evaluate_edit(&self, command: &EditCommand) -> Result<EditPreparation, EditError> {
-        evaluate_command(command, self.generator.content(), self)
+    pub fn evaluate_edit(&self, command: &EditCommand) -> Result<WorldEditPreparation, EditError> {
+        match evaluate_command(command, self.generator.content(), self)? {
+            EditPreparation::NoChange => Ok(WorldEditPreparation::NoChange),
+            EditPreparation::Candidate(inner) => {
+                Ok(WorldEditPreparation::Candidate(WorldEditCandidate {
+                    owner: Arc::clone(&self.owner),
+                    inner,
+                }))
+            }
+        }
     }
 
-    /// 在模拟线程发布屏障内复核候选的读写集，将写集贴回当前区域，
+    /// 在模拟线程发布屏障内复核候选的运行归属与读写集，将写集贴回当前区域，
     /// 经由 `reserve` 预留存储等下游容量后再原子发布。
     ///
     /// 若同一区域内的无关 Brick 已被其他事务修改，只要本候选读写集内的 Brick
@@ -43,17 +77,22 @@ impl<G: Generator + 'static> Residency<G> {
     ///
     /// # Errors
     ///
-    /// 复核冲突、驻留/字节预算不足或下游预留拒绝时返回 [`EditPublishError`]。
+    /// 候选不属于当前驻留实例、复核冲突、驻留/字节预算不足或下游预留拒绝时返回 [`EditPublishError`]。
     pub fn publish_candidate<T, R, F>(
         &mut self,
-        candidate: &EditCandidate,
+        candidate: &WorldEditCandidate,
         reserve: F,
     ) -> Result<Option<(PublishedCommit, T)>, EditPublishError<R>>
     where
         R: std::fmt::Debug,
         F: FnOnce(CommitPoint, &[ChunkSnapshot]) -> Result<T, R>,
     {
-        let merged = candidate.verify_and_merge(self.generator.content(), self)?;
+        if !Arc::ptr_eq(&self.owner, &candidate.owner) {
+            return Err(ResidencyError::from(StateError::RunMismatch).into());
+        }
+        let merged = candidate
+            .inner
+            .verify_and_merge(self.generator.content(), self)?;
         let mut updates = Vec::with_capacity(merged.len());
         for item in merged {
             let Lookup::Known(current) = self.snapshot_ref(item.key) else {
@@ -87,8 +126,10 @@ impl<G: Generator + 'static> Residency<G> {
         F: FnOnce(CommitPoint, &[ChunkSnapshot]) -> Result<T, R>,
     {
         match self.evaluate_edit(command)? {
-            EditPreparation::NoChange => Ok(None),
-            EditPreparation::Candidate(candidate) => self.publish_candidate(&candidate, reserve),
+            WorldEditPreparation::NoChange => Ok(None),
+            WorldEditPreparation::Candidate(candidate) => {
+                self.publish_candidate(&candidate, reserve)
+            }
         }
     }
 }

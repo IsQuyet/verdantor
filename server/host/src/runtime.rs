@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -19,8 +20,9 @@ use rayon::ThreadPool;
 use replication::{
     AdmissionControl, AdmissionGuard, DisconnectReason, ServerSessions, map_edit_publish_error,
 };
+use space::ChunkKey;
 use storage::{CommitPackage, OpenedWorld, ReserveError, SaveHandle, WorldStore};
-use world::{Residency, ResidencyError};
+use world::{InstallOutcome, Residency, ResidencyError};
 use world_state::SavedWatermark;
 use worldgen::Generator;
 
@@ -43,6 +45,7 @@ where
     config: ServerConfig,
     executor: Option<GenerationExecutor<G>>,
     persistence: Option<Persistence>,
+    deferred_loads: HashSet<ChunkKey>,
     sessions: ServerSessions,
     control: AdmissionControl,
     failure: Option<ServerFault>,
@@ -83,6 +86,12 @@ where
                 persistence.saved = status.saved;
                 self.sessions.set_watermark(status.saved);
             }
+            // 未确认读引起的暂缓加载在无未决故障时重新入队，绝不阻塞共享计算池。
+            if !self.deferred_loads.is_empty() && status.fault.is_none() {
+                for key in self.deferred_loads.drain() {
+                    let _ = residency.retry(key);
+                }
+            }
         }
         self.sessions.accept_queued(&self.control);
         if let Some(persistence) = &self.persistence {
@@ -108,6 +117,9 @@ where
                 Ok(GenerationEvent::Completed(completion)) => {
                     let key = completion.key();
                     match residency.complete(completion) {
+                        Ok(InstallOutcome::Deferred) => {
+                            self.deferred_loads.insert(key);
+                        }
                         Ok(_) => {}
                         Err(
                             ResidencyError::PayloadLimit { .. }
@@ -195,7 +207,7 @@ where
     let mut sessions = ServerSessions::new(config.sessions);
     let (residency, executor, persistence) = match opened {
         Some(opened) => {
-            let residency = match Residency::new_at(
+            let mut residency = match Residency::new_at(
                 config.run,
                 opened.published,
                 generator,
@@ -209,6 +221,7 @@ where
                     };
                 }
             };
+            residency.set_allowed_spaces(opened.spaces().iter().map(|space| space.id));
             sessions.set_watermark(opened.saved);
             let executor = GenerationExecutor::<G>::with_loader(
                 config.run,
@@ -234,6 +247,7 @@ where
         config: *config,
         executor: Some(executor),
         persistence,
+        deferred_loads: HashSet::new(),
         sessions,
         control: admission.control(),
         failure: None,

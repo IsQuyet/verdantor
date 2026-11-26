@@ -4,7 +4,7 @@ use std::{
 };
 
 use bevy_ecs::prelude::Resource;
-use space::{ChunkKey, WorldPos};
+use space::{ChunkKey, SpaceId, WorldPos};
 use voxel::{ChunkIndex, Lookup};
 use world_state::{ChunkSnapshot, CommitPoint, StateError, WorldRun};
 use worldgen::Generator;
@@ -27,9 +27,10 @@ use super::{
 pub struct Residency<G: Generator + 'static> {
     pub(crate) generator: Arc<G>,
     pub(super) limits: ResidencyLimits,
-    pub(super) owner: Arc<RunScope>,
+    pub(crate) owner: Arc<RunScope>,
     pub(super) initial_published: CommitPoint,
     pub(super) published: CommitPoint,
+    pub(super) allowed_spaces: Option<HashSet<SpaceId>>,
     pub(super) next_serial: u64,
     pub(super) interests: HashMap<InterestId, Interest>,
     // 每个来源对 load 范围内的 key 恰好贡献一次，只有零边界会改变 Slot。
@@ -94,6 +95,7 @@ impl<G: Generator + 'static> Residency<G> {
             owner,
             initial_published: published,
             published,
+            allowed_spaces: None,
             next_serial: 0,
             interests: HashMap::new(),
             desired: HashMap::new(),
@@ -103,6 +105,11 @@ impl<G: Generator + 'static> Residency<G> {
             #[cfg(test)]
             check_work: CheckWork::default(),
         }
+    }
+
+    /// 限制本次运行允许接纳兴趣的空间清单；未设置时沿用生成器支持的全部空间。
+    pub fn set_allowed_spaces(&mut self, spaces: impl IntoIterator<Item = SpaceId>) {
+        self.allowed_spaces = Some(spaces.into_iter().collect());
     }
 
     /// 本次驻留所属的世界与启动世代。

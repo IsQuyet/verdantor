@@ -3,4 +3,5 @@
 mod connections;
 mod executor;
 mod persistence;
+mod persistence_faults;
 mod support;

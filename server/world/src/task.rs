@@ -26,6 +26,15 @@ impl RunScope {
     }
 }
 
+/// 外部只读恢复器对单块基线的处理结果。
+#[derive(Debug, Clone)]
+pub enum LoadOutcome {
+    /// 已取得与当前运行、内容及生成输入一致的快照。
+    Ready(ChunkSnapshot),
+    /// 存储读取遇到暂态未确认切点，延后重试而非视为致命加载故障。
+    Deferred,
+}
+
 /// 从驻留所有者移交给任务池的一次生成请求，不含可变世界引用。
 ///
 /// 凭证绑定本次驻留实例与请求生命周期，只用于本进程任务交接，不充当网络或持久身份。
@@ -89,11 +98,12 @@ impl<G: Generator> GenerationJob<G> {
 
     /// 在计算线程上生成基线后，再经外部只读恢复器叠加已存差异。
     ///
-    /// 生成或恢复失败均原样封装在完成结果中，由驻留所有者显式拒绝而非静默回退。
+    /// 生成或恢复失败均原样封装在完成结果中，由驻留所有者显式拒绝而非静默回退；
+    /// 外部恢复器返回 [`LoadOutcome::Deferred`] 时转为可重试阻塞而非致命失败。
     pub fn run_with<E, F>(self, scratch: &mut G::Scratch, restore: F) -> GenerationCompletion
     where
         E: fmt::Display,
-        F: FnOnce(ChunkKey, GenerationId, ContentChunk) -> Result<ChunkSnapshot, E>,
+        F: FnOnce(ChunkKey, GenerationId, ContentChunk) -> Result<LoadOutcome, E>,
     {
         #[cfg(feature = "profiling")]
         let _span = tracing::info_span!(
@@ -106,9 +116,11 @@ impl<G: Generator> GenerationJob<G> {
         )
         .entered();
         let output = match self.generator.chunk(self.key, scratch) {
-            Ok(baseline) => JobOutput::Restored(
-                restore(self.key, self.input, baseline).map_err(|error| error.to_string()),
-            ),
+            Ok(baseline) => match restore(self.key, self.input, baseline) {
+                Ok(LoadOutcome::Ready(snapshot)) => JobOutput::Restored(Ok(snapshot)),
+                Ok(LoadOutcome::Deferred) => JobOutput::Deferred,
+                Err(error) => JobOutput::Restored(Err(error.to_string())),
+            },
             Err(error) => JobOutput::Generated(Err(error)),
         };
         #[cfg(feature = "profiling")]
@@ -121,6 +133,7 @@ impl<G: Generator> GenerationJob<G> {
             outcome = match &output {
                 JobOutput::Restored(Ok(_)) => "restored",
                 JobOutput::Restored(Err(_)) => "load_failed",
+                JobOutput::Deferred => "deferred",
                 JobOutput::Generated(_) => "generation_failed",
                 JobOutput::Cancelled => "cancelled",
             },
@@ -174,6 +187,7 @@ impl<G: Generator> GenerationJob<G> {
 pub(crate) enum JobOutput {
     Generated(Result<ContentChunk, (ChunkIndex, ContentRuleError)>),
     Restored(Result<ChunkSnapshot, String>),
+    Deferred,
     Cancelled,
 }
 

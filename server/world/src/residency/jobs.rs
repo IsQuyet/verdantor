@@ -197,6 +197,19 @@ impl<G: Generator + 'static> Residency<G> {
                 );
                 return Ok(InstallOutcome::Cancelled);
             }
+            JobOutput::Deferred => {
+                self.slots.set_pending(key, WorkState::Blocked);
+                #[cfg(feature = "profiling")]
+                trace_install_result(
+                    owner.run,
+                    source_owner_id,
+                    target_owner_id,
+                    serial,
+                    key,
+                    "deferred",
+                );
+                return Ok(InstallOutcome::Deferred);
+            }
             JobOutput::Generated(result) => self.install_generated(key, input, result),
             JobOutput::Restored(result) => self.install_restored(key, input, result),
         };

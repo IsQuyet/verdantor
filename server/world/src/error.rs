@@ -2,7 +2,7 @@ use std::{convert::Infallible, fmt};
 
 use content::ContentRuleError;
 use edit::{EditError, RevalidateError};
-use space::{ChunkKey, SpaceError};
+use space::{ChunkKey, SpaceError, SpaceId};
 use voxel::ChunkIndex;
 use world_state::StateError;
 
@@ -11,6 +11,8 @@ use world_state::StateError;
 pub enum ResidencyError {
     /// 卸载滞回范围没有完整覆盖加载范围，或两者不在同一空间。
     InvalidRetention,
+    /// 请求的空间不在本次运行已登记的空间清单内。
+    UnknownSpace(SpaceId),
     /// 所有兴趣的请求工作总数超过配置预算，重复请求也计入工作量。
     InterestBudget {
         /// 配置的最大工作项数。
@@ -85,6 +87,7 @@ impl fmt::Display for ResidencyError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidRetention => formatter.write_str("滞回范围必须完整包含同空间的加载范围"),
+            Self::UnknownSpace(space) => write!(formatter, "空间 {space:?} 未在本次运行中登记"),
             Self::InterestBudget { limit } => {
                 write!(formatter, "兴趣请求工作量超过 {limit} 项预算")
             }

@@ -89,7 +89,11 @@ where
     fn execute(self, scratch: &mut Self::Scratch) -> Self::Output {
         match self.loader {
             Some(loader) => self.job.run_with(scratch, |key, generation, baseline| {
-                loader.load(key, generation, baseline)
+                match loader.load(key, generation, baseline) {
+                    Ok(snapshot) => Ok(world::LoadOutcome::Ready(snapshot)),
+                    Err(storage::StorageError::UnconfirmedRead) => Ok(world::LoadOutcome::Deferred),
+                    Err(error) => Err(error),
+                }
             }),
             None => self.job.run(scratch),
         }
