@@ -237,10 +237,10 @@ pub(super) fn server_config() -> host::ServerConfig {
             sends_per_connection: count(4),
             evictions: NonZeroUsize::MIN,
         },
-        sessions: host::SessionLimits {
+        sessions: replication::SessionLimits {
             connections: NonZeroUsize::MIN,
             subscriptions_per_connection: NonZeroUsize::MIN,
-            interest: host::HostInterestLimits {
+            interest: replication::InterestLimits {
                 max_display_radius: 0,
                 max_retention_extra: 0,
                 max_input_halo: 0,
@@ -252,8 +252,8 @@ pub(super) fn server_config() -> host::ServerConfig {
             },
             pending_payload_bytes: count(1_000_000),
             batch_max_age: max_age,
-            audit: host::HostAuditLimits::for_capacity(NonZeroUsize::MIN, max_age).unwrap(),
-            cache: host::HostCacheLimits::for_capacity(NonZeroUsize::MIN, max_age).unwrap(),
+            audit: replication::AuditLimits::for_capacity(NonZeroUsize::MIN, max_age).unwrap(),
+            cache: replication::CacheLimits::for_capacity(NonZeroUsize::MIN, max_age).unwrap(),
         },
     }
 }

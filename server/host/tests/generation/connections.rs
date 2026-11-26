@@ -88,7 +88,7 @@ fn server_shutdown_disconnects_before_gated_work_finishes_and_collects_late_faul
         assert_eq!(receipt.session(), session);
         assert!(matches!(
             receipt.end(),
-            Some(host::ConnectionEnd::HostEnded)
+            Some(replication::ConnectionEnd::HostEnded)
         ));
         assert_eq!(Arc::strong_count(&generator), 1);
     }
@@ -115,8 +115,8 @@ fn one_running_host_reclaims_connections_and_supplies_fresh_sessions() {
         let receipt = loop {
             match acceptor.accept(offered) {
                 Ok(receipt) => break receipt,
-                Err(host::AcceptRejected::Full(returned)) => offered = returned,
-                Err(host::AcceptRejected::Closed(_)) => panic!("宿主应继续服务"),
+                Err(replication::AcceptRejected::Full(returned)) => offered = returned,
+                Err(replication::AcceptRejected::Closed(_)) => panic!("宿主应继续服务"),
             }
             assert!(Instant::now() < deadline, "已结束会话的槽位未归还");
             thread::sleep(Duration::from_millis(1));
@@ -168,8 +168,8 @@ fn one_running_host_reclaims_connections_and_supplies_fresh_sessions() {
         }
         assert!(matches!(
             receipt.end(),
-            Some(host::ConnectionEnd::Disconnected(
-                host::DisconnectReason::PeerClosed
+            Some(replication::ConnectionEnd::Disconnected(
+                replication::DisconnectReason::PeerClosed
             ))
         ));
         receipts.push(receipt);
@@ -181,8 +181,8 @@ fn one_running_host_reclaims_connections_and_supplies_fresh_sessions() {
     ));
     assert!(receipts.iter().all(|receipt| matches!(
         receipt.end(),
-        Some(host::ConnectionEnd::Disconnected(
-            host::DisconnectReason::PeerClosed
+        Some(replication::ConnectionEnd::Disconnected(
+            replication::DisconnectReason::PeerClosed
         ))
     )));
 }
@@ -197,7 +197,7 @@ fn stopping_rejects_new_endpoints_without_closing_the_returned_transport() {
     let first = acceptor.accept(first_server).unwrap();
     handle.request_stop();
     let (mut client, offered) = connection();
-    let Err(host::AcceptRejected::Closed(returned)) = acceptor.accept(offered) else {
+    let Err(replication::AcceptRejected::Closed(returned)) = acceptor.accept(offered) else {
         panic!("停止后应退回端点");
     };
     let message = ClientControl::Cancel(SubscriptionId::new(first.session(), NonZeroU64::MIN));
@@ -211,7 +211,10 @@ fn stopping_rejects_new_endpoints_without_closing_the_returned_transport() {
         handle.shutdown().wait().unwrap().reason,
         host::ServerExitReason::Stopped
     ));
-    assert!(matches!(first.end(), Some(host::ConnectionEnd::HostEnded)));
+    assert!(matches!(
+        first.end(),
+        Some(replication::ConnectionEnd::HostEnded)
+    ));
 }
 
 struct PausedReceiveFault {
@@ -273,8 +276,14 @@ fn simulation_failure_finishes_installed_and_still_queued_connections() {
         );
         thread::sleep(Duration::from_millis(1));
     }
-    assert!(matches!(first.end(), Some(host::ConnectionEnd::HostEnded)));
-    assert!(matches!(second.end(), Some(host::ConnectionEnd::HostEnded)));
+    assert!(matches!(
+        first.end(),
+        Some(replication::ConnectionEnd::HostEnded)
+    ));
+    assert!(matches!(
+        second.end(),
+        Some(replication::ConnectionEnd::HostEnded)
+    ));
     assert_eq!(
         first_client.try_receive_control(config.sessions.receive),
         Err(ReceiveError::Disconnected)
@@ -286,7 +295,7 @@ fn simulation_failure_finishes_installed_and_still_queued_connections() {
     let (_client, offered) = connection();
     assert!(matches!(
         acceptor.accept(offered),
-        Err(host::AcceptRejected::Closed(_))
+        Err(replication::AcceptRejected::Closed(_))
     ));
     let report = handle.shutdown().wait().unwrap();
     assert!(
@@ -386,9 +395,12 @@ fn transport_drop_panics_do_not_skip_waiting_for_real_generation() {
     assert!(Arc::strong_count(&generator) > 1);
     assert!(matches!(
         receipt.end(),
-        Some(host::ConnectionEnd::HostEnded)
+        Some(replication::ConnectionEnd::HostEnded)
     ));
-    assert!(matches!(second.end(), Some(host::ConnectionEnd::HostEnded)));
+    assert!(matches!(
+        second.end(),
+        Some(replication::ConnectionEnd::HostEnded)
+    ));
     assert_eq!(
         second_client.try_receive_control(config.sessions.receive),
         Err(ReceiveError::Disconnected)
