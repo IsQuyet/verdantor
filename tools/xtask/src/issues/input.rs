@@ -28,6 +28,12 @@ pub(super) struct Submission {
 #[derive(Clone, Serialize)]
 pub(super) struct Fields(BTreeMap<String, String>);
 
+impl Fields {
+    pub(super) fn version_field(&self) -> &str {
+        self.0.get("version").map_or("", String::as_str)
+    }
+}
+
 impl<'de> Deserialize<'de> for Fields {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct FieldsVisitor;

@@ -93,7 +93,7 @@ fn public(
     let form = Form::load(&root)?;
     let source = Source::load(path)?;
     let mode = source.mode(requested)?;
-    let version = mode.resolve(&root)?;
+    let version = mode.resolve(&root, source.fields().version_field())?;
     let input = Input::from_fields(source.fields(), &form, &version)?;
     let body = input.render(&form);
     match action {

@@ -7,13 +7,18 @@ use super::{
     support::{managed, read_json},
 };
 
-// 默认导出保留可再次发布的原始字段，三种模式的派生正文与 prepare 一致。
+// 默认导出保留可再次发布的原始字段，四种模式的派生正文与 prepare 一致。
 #[test]
 fn managed_exports_preserve_source_fields_and_version_policy() {
     let fixture = Fixture::new("ok");
-    for mode in ["head", "actual", "none"] {
+    let baseline = fixture.git(&["rev-parse", "HEAD"]);
+    for mode in ["head", "commit", "actual", "none"] {
         let mut input = valid_input();
-        input["version"] = json!(if mode == "actual" { "build-1.2.3" } else { "" });
+        input["version"] = json!(match mode {
+            "commit" => baseline.as_str(),
+            "actual" => "build-1.2.3",
+            _ => "",
+        });
         input["description"] = json!("中文内容\n\n```text\n保留代码与换行\n```");
         fixture.write_input(&input);
         let original = fs::read(&fixture.input).unwrap();

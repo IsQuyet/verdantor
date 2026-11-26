@@ -163,3 +163,85 @@ fn changed_head_before_send_is_rejected() {
     assert!(!fixture.tools.join("created").exists());
     assert_eq!(fixture.git(&["rev-parse", "HEAD"]), replacement);
 }
+
+// commit 模式固定指向指定完整提交，本地继续产生新 HEAD 也不影响正文渲染与远端提交核验。
+#[test]
+fn commit_mode_targets_a_specific_commit_independently_of_local_head() {
+    let fixture = Fixture::new("ok");
+    let baseline_title = "fix(net): 修复旧基线问题";
+    fixture.git(&["commit", "--allow-empty", "-m", baseline_title]);
+    let baseline = fixture.git(&["rev-parse", "HEAD"]);
+    fixture.git(&[
+        "commit",
+        "--allow-empty",
+        "-m",
+        "feat(local): 未推送的本地开发",
+    ]);
+    let local_head = fixture.git(&["rev-parse", "HEAD"]);
+    assert_ne!(baseline, local_head);
+
+    let mut input = valid_input();
+    input["version"] = json!(baseline);
+    fixture.write_input(&input);
+
+    let prepared = fixture.run_mode("prepare", "commit", &[]);
+    assert!(prepared.status.success(), "{}", stderr(&prepared));
+    let prepared = output_json(&prepared);
+    assert_eq!(prepared["version_mode"], "commit");
+    assert_eq!(prepared["version_remote_verified"], false);
+    assert!(prepared["body"].as_str().unwrap().contains(&format!(
+        "### 相关版本\n\n> {baseline_title}（{baseline}）\n"
+    )));
+    assert!(!fixture.tools.join("calls").exists());
+
+    let created = fixture.run_mode("create", "commit", &[]);
+    assert!(created.status.success(), "{}", stderr(&created));
+    let expected_endpoint = format!("repos/fixture-owner/fixture-repo/commits/{baseline}");
+    let head_endpoint = format!("repos/fixture-owner/fixture-repo/commits/{local_head}");
+    let calls = fixture.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|args| args.last() == Some(&expected_endpoint))
+    );
+    assert!(!calls.iter().any(|args| args.last() == Some(&head_endpoint)));
+    let body = fs::read_to_string(fixture.tools.join("body")).unwrap();
+    assert!(body.contains(&format!(
+        "### 相关版本\n\n> {baseline_title}（{baseline}）\n"
+    )));
+}
+
+// commit 模式拒绝空值、短哈希、移动引用与不存在提交，且远端不可取得时阻止创建。
+#[test]
+fn commit_mode_rejects_invalid_revisions_and_unavailable_remote_commits() {
+    let fixture = Fixture::new("ok");
+    let head = fixture.git(&["rev-parse", "HEAD"]);
+    for invalid in [
+        "",
+        &head[..7],
+        "HEAD",
+        "0000000000000000000000000000000000000000",
+    ] {
+        let mut input = valid_input();
+        input["version"] = json!(invalid);
+        fixture.write_input(&input);
+        let output = fixture.run_mode("prepare", "commit", &[]);
+        assert!(!output.status.success(), "unexpectedly accepted {invalid}");
+    }
+    assert!(!fixture.tools.join("calls").exists());
+
+    for mode in ["commit-unavailable", "commit-mismatched"] {
+        let fixture = Fixture::new(mode);
+        let target = fixture.git(&["rev-parse", "HEAD"]);
+        let mut input = valid_input();
+        input["version"] = json!(target);
+        fixture.write_input(&input);
+        let output = fixture.run_mode("create", "commit", &[]);
+        assert!(!output.status.success(), "{mode}");
+        assert!(!fixture.tools.join("created").exists());
+        assert!(fixture.calls().iter().any(|args| {
+            args.last()
+                .is_some_and(|endpoint| endpoint.contains("/commits/"))
+        }));
+    }
+}

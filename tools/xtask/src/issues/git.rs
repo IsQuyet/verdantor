@@ -29,10 +29,30 @@ pub(super) fn repository(root: &Path) -> Result<Repository, TaskError> {
 
 pub(super) fn head(root: &Path) -> Result<String, TaskError> {
     let head = line(root, &["rev-parse", "--verify", "HEAD"])?;
-    if !matches!(head.len(), 40 | 64) || !head.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if !is_full_commit_hash(&head) {
         return Err(TaskError::Issue("Git HEAD 返回无效对象 ID".into()));
     }
     Ok(head)
+}
+
+pub(super) fn commit(root: &Path, provided: &str) -> Result<String, TaskError> {
+    if !is_full_commit_hash(provided) {
+        return Err(TaskError::Issue(
+            "commit 模式要求在 version 中填写完整 40 位或 64 位提交哈希".into(),
+        ));
+    }
+    let query = format!("{provided}^{{commit}}");
+    let resolved = line(root, &["rev-parse", "--verify", "--quiet", &query])?;
+    if !is_full_commit_hash(&resolved) || !resolved.eq_ignore_ascii_case(provided) {
+        return Err(TaskError::Issue(format!(
+            "本地仓库中未找到对应提交：{provided}"
+        )));
+    }
+    Ok(resolved)
+}
+
+fn is_full_commit_hash(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 pub(super) fn commit_title(root: &Path, commit: &str) -> Result<String, TaskError> {

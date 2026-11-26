@@ -241,12 +241,14 @@ fn prepare(
         .map(|draft| {
             let version = if draft.version_mode == VersionMode::Head {
                 if head.is_none() {
-                    *head = Some(VersionMode::Head.resolve(root)?);
+                    *head = Some(VersionMode::Head.resolve(root, draft.input.version_field())?);
                 }
                 head.clone()
                     .ok_or_else(|| TaskError::Issue("缺少已解析的 HEAD".into()))?
             } else {
-                draft.version_mode.resolve(root)?
+                draft
+                    .version_mode
+                    .resolve(root, draft.input.version_field())?
             };
             let input = Input::from_fields(&draft.input, form, &version).map_err(|error| {
                 TaskError::Issue(format!("草稿 {} 校验失败：{error}", draft.file_stem))

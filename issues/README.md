@@ -4,13 +4,14 @@
 
 ## 快速上手
 
-在仓库根目录执行以下命令，将准备好的公开 JSON 保存为本地草稿：
+先按场景判断该走哪条路（也可以随时执行 `cargo xtask issue --help` 查看全部命令）：
 
-```sh
-cargo xtask issue export --input <public.json> --version-mode head
-```
+- **只在本机先记一笔（离线、不要求表单完整）**：`cargo xtask issue note --input <local.json>`
+- **整理成规范本地草稿并进入索引**：`cargo xtask issue export --input <public.json> --version-mode <head|commit|actual|none> [--note <uuid>]`
+- **本地已解决、无需上 GitHub，只做留档**：`cargo xtask issue close --input issues/<短ID>.json --resolution "<提交号与结论>"`（反悔可用 `reopen`）
+- **要发到 GitHub 与远程协作者同步**：先 `prepare` 核对正文 → `search` 轻量查重 → `create` 创建并自动回读（或复用已有远端 Issue 时用 `link`）。
 
-已有草稿时，打开 `index.md` 按完整标题定位阅读稿。日常修改同名 `<短ID>.json` 的 `input` 字段，再运行 `cargo xtask issue index` 从 JSON 重建阅读稿和索引；后续 `prepare`/`search`/`create` 可直接使用目录里的受管理 JSON。
+已有草稿时，打开 `index.md` 按时间顺序查看“未解决”与“已关闭留档”两张表。日常修改同名 `<短ID>.json` 的 `input` 字段，再运行 `cargo xtask issue index` 从 JSON 重建阅读稿和索引；后续 `prepare`/`search`/`create`/`close`/`reopen` 可直接使用目录里的受管理 JSON。
 
 ## 本地暂记与公开内容
 
@@ -46,11 +47,12 @@ cargo xtask issue export --input <public.json> --version-mode head
 
 | 模式 | 输入与含义 | 工具核验 |
 | --- | --- | --- |
-| `head` | 输入 `version` 留空，自动填写提交标题与当前完整 HEAD，用于已核对当前源码的事项 | 创建前核验目标仓库可取得该提交，发送前再次检查 HEAD 未变 |
+| `head` | 输入 `version` 留空，自动填写提交标题与当前完整 `HEAD`，用于已在当前已推送快照核对的事项 | 创建前核验目标仓库可取得该提交，发送前再次检查 `HEAD` 未变 |
+| `commit` | 输入 `version` 必填完整 40/64 位提交哈希，自动补全标题并固定指向该提交；适合本地分支未推送、但问题存在于远端已有提交（如 `origin/main`）并希望立刻发往 GitHub 同步协作者的场景 | 离线核验该提交存在于本地 Git；创建前核验目标仓库可取得该提交，不依赖当前 `HEAD` |
 | `actual` | 输入 `version` 必填，保留实际程序版本或构建标识 | 校验输入，按原值使用 |
-| `none` | 输入 `version` 留空，用于无版本关联的事项 | 不读取 HEAD |
+| `none` | 输入 `version` 留空，用于无版本关联的事项 | 不读取 Git 提交 |
 
-源码事项日常采用 `head`。HEAD 的最近一次提交可以属于其他工作；记录者通过相关源码位置、条件与证据确认事项在该快照中成立，相关差异未提交或远端尚不可取得时保留本地暂记。工具核验提交身份与可取得性，不采集 branch/dirty，也不自动上传 diff、日志、附件或全部环境。
+当前分支已推送且事项在当前 `HEAD` 成立时采用 `head`；本地有未推送开发提交、但事项本身存在于远端已有提交时，改用 `commit` 并在 `version` 填入该远端提交的完整哈希，无需推送本地开发分支即可公开登记。若问题本身仅存在于尚未推送的本地改动中，则保留本地暂记或草稿。工具核验提交身份与可取得性，不采集 branch/dirty，也不自动上传 diff、日志、附件或全部环境。
 
 公开登记按以下顺序进行：
 

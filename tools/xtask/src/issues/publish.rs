@@ -32,8 +32,8 @@ pub(super) fn create(
     let note = pending_note(&record, request.confirmed_not_created)?;
     let github = Github::new(root, repository);
     github.check_create(&request.submission.issue_type)?;
-    if let Some(head) = request.version.head() {
-        github.check_commit(head)?;
+    if let Some(commit) = request.version.remote_commit() {
+        github.check_commit(commit)?;
     }
     let candidates = github.search(request.input)?;
     if !candidates.is_empty() && !request.choose_new {
