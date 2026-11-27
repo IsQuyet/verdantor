@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use content::{CompiledContent, ContentChunk, ContentId};
 use space::ChunkKey;
-use voxel::{BrickPosition, BrickView, ChunkData, ChunkPatch, ColumnKind};
+use voxel::{ChunkData, ChunkPatch};
 
 use crate::{ChunkSource, OpId, RevalidateError};
 
@@ -153,46 +153,8 @@ fn verify_chunk_bricks(
     current: &ChunkData,
     masks: [u64; 3],
 ) -> Result<(), RevalidateError> {
-    for column in [ColumnKind::Natural, ColumnKind::Block, ColumnKind::Liquid] {
-        let mask = masks[column.index()];
-        if mask == 0 || input.shares_column(current, column) {
-            continue;
-        }
-        for position in BrickPosition::all() {
-            if mask & (1_u64 << position.linear()) == 0 {
-                continue;
-            }
-            let same = match column {
-                ColumnKind::Natural => same_brick_identity(
-                    input.natural_brick(position),
-                    current.natural_brick(position),
-                ),
-                ColumnKind::Block => {
-                    same_brick_identity(input.block_brick(position), current.block_brick(position))
-                }
-                ColumnKind::Liquid => same_brick_identity(
-                    input.liquid_brick(position),
-                    current.liquid_brick(position),
-                ),
-            };
-            if !same {
-                return Err(RevalidateError::BrickConflict {
-                    key,
-                    column,
-                    brick: position,
-                });
-            }
-        }
+    if let Some((column, brick)) = input.first_unshared_brick(current, masks) {
+        return Err(RevalidateError::BrickConflict { key, column, brick });
     }
     Ok(())
-}
-
-/// 严格按 §8.2 规则复核单个 Brick：共享槽位比较指针身份，均匀槽位比较完整值。
-fn same_brick_identity<V: Eq, B>(left: BrickView<'_, V, B>, right: BrickView<'_, V, B>) -> bool {
-    match (left, right) {
-        (BrickView::Uniform(a), BrickView::Uniform(b)) => a == b,
-        (BrickView::Mixed(a), BrickView::Mixed(b)) => std::ptr::eq(a, b),
-        (BrickView::Uniform(_), BrickView::Mixed(_))
-        | (BrickView::Mixed(_), BrickView::Uniform(_)) => false,
-    }
 }
