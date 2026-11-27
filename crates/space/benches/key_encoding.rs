@@ -19,21 +19,24 @@ use space::{
 
 const COORDS: i64 = 4096;
 
+#[cfg(not(feature = "tracy"))]
+fn main() {
+    divan::main();
+}
+
+#[cfg(feature = "tracy")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(feature = "tracy")]
-    {
-        use tracing_subscriber::layer::SubscriberExt;
-        let subscriber = tracing_subscriber::registry()
-            .with(tracing_tracy::TracyLayer::new(BenchConfig::default()));
-        tracing::subscriber::set_global_default(subscriber)?;
-        if !std::env::args_os().any(|argument| argument == "--test") {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while !tracing_tracy::client::Client::is_connected() {
-                if std::time::Instant::now() >= deadline {
-                    return Err("等待本机 Tracy 采集器连接超时".into());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+    use tracing_subscriber::layer::SubscriberExt;
+    let subscriber =
+        tracing_subscriber::registry().with(tracing_tracy::TracyLayer::new(BenchConfig::default()));
+    tracing::subscriber::set_global_default(subscriber)?;
+    if !std::env::args_os().any(|argument| argument == "--test") {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !tracing_tracy::client::Client::is_connected() {
+            if std::time::Instant::now() >= deadline {
+                return Err("等待本机 Tracy 采集器连接超时".into());
             }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
     divan::main();
