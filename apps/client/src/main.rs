@@ -11,6 +11,7 @@ mod gpu_diagnostics;
 mod input;
 mod limits;
 mod output;
+mod persistent_close;
 mod profiling;
 mod recovery;
 mod retirement;

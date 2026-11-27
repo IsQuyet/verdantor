@@ -52,10 +52,17 @@ pub(crate) struct RestartConfirmed;
 
 pub(crate) const RESTART_KEY: KeyCode = KeyCode::F8;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlushIntent {
+    Restart,
+    Exit,
+}
+
 #[derive(Resource)]
 pub(crate) enum WorldSwitch {
     Active,
     Confirming,
+    Flushing(FlushIntent),
     Retiring(RetiringWorld),
     Retired(NaturalView),
     Starting,
@@ -80,6 +87,8 @@ impl WorldSwitch {
                     "重开将丢弃当前临时世界 — Enter 确认 / Esc 取消"
                 }
             }
+            Self::Flushing(FlushIntent::Restart) => "正在保存并重开存档 — 请稍候",
+            Self::Flushing(FlushIntent::Exit) => "正在保存并退出 — 请稍候",
             Self::Retiring(retiring) => match &retiring.outcome {
                 Ok(_) => "正在关闭旧世界 — Esc 退出",
                 Err(reason) => return Some(failure_notice(reason)),
@@ -153,6 +162,11 @@ fn primary_close_requested(
 }
 
 fn transition(world: &mut World) {
+    if crate::persistent_close::step_persistent_close(world) {
+        // 丢弃同帧确认，确保关闭请求或排空期不会在后续帧意外进入重开。
+        world.resource_mut::<Messages<RestartConfirmed>>().clear();
+        return;
+    }
     let confirmed = world
         .resource_mut::<Messages<RestartConfirmed>>()
         .drain()
@@ -206,14 +220,18 @@ fn transition(world: &mut World) {
 }
 
 fn begin_confirmed(world: &mut World) -> Option<WorldSwitch> {
-    if world
+    let persistent = world
+        .get_non_send::<WorldOwner>()
+        .is_some_and(WorldOwner::is_persistent);
+    if let Some(fault) = world
         .get_non_send::<WorldOwner>()
         .and_then(WorldOwner::storage_status)
-        .is_some_and(|status| status.fault.is_some())
+        .and_then(|status| status.fault)
     {
         if let Some(mut edit) =
             world.get_resource_mut::<crate::edit_interaction::EditInteractionState>()
         {
+            edit.record_save_fault(fault.to_string(), false);
             edit.set_status("存在未落盘保存故障，请先按 F9 重试保存".to_owned());
         }
         return Some(WorldSwitch::Active);
@@ -222,8 +240,14 @@ fn begin_confirmed(world: &mut World) -> Option<WorldSwitch> {
     if runtime.smoke_active() || !world.contains_resource::<ClientSession>() {
         return None;
     }
+    if persistent {
+        if world.non_send::<WorldOwner>().begin_drain() {
+            return Some(WorldSwitch::Flushing(FlushIntent::Restart));
+        }
+        return None;
+    }
     let mode = runtime.display()?.mode();
-    Some(retire(world, Ok(mode)))
+    Some(retire_world(world, Ok(mode)))
 }
 
 fn key_pressed(world: &World, key: KeyCode) -> bool {
@@ -239,7 +263,7 @@ fn finish_loading(world: &mut World, started: Instant, now: Instant) -> Option<W
     )?;
     Some(match outcome {
         Ok(()) => WorldSwitch::Active,
-        Err(reason) => retire(world, Err(reason)),
+        Err(reason) => retire_world(world, Err(reason)),
     })
 }
 
@@ -262,7 +286,10 @@ fn loading_outcome(
     }
 }
 
-fn retire(world: &mut World, mut outcome: Result<NaturalView, String>) -> WorldSwitch {
+pub(crate) fn retire_world(
+    world: &mut World,
+    mut outcome: Result<NaturalView, String>,
+) -> WorldSwitch {
     drop(world.remove_resource::<ClientSession>());
     let scene = world
         .remove_resource::<NaturalScene>()

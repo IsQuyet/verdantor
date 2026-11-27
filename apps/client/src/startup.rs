@@ -216,17 +216,45 @@ impl WorldFactory {
 
     /// 在共享池外装配。接纳失败时先完成新宿主的关闭，再交回错误。
     pub(crate) fn launch(&self, mode: NaturalView) -> Result<Integrated, StartupError> {
+        self.launch_inner(mode, None)
+    }
+
+    fn launch_inner(
+        &self,
+        mode: NaturalView,
+        probe: Option<&Arc<dyn storage::SaveProbe>>,
+    ) -> Result<Integrated, StartupError> {
         let content = self.generator.content();
         let (run, host) = if let (Some(world_dir), WorldGenerator::Terrain(_)) =
             (&self.world_dir, &self.generator)
         {
-            let (opened, terrain) = crate::world_storage::open_terrain_world(
-                world_dir,
-                Arc::clone(content),
-                self.terrain_parameters,
-                &TerrainBindings::default(),
-            )
-            .map_err(StartupError::Storage)?;
+            #[cfg(test)]
+            let opened_pair = match probe {
+                Some(probe) => crate::world_storage::open_terrain_world_with_probe(
+                    world_dir,
+                    Arc::clone(content),
+                    self.terrain_parameters,
+                    &TerrainBindings::default(),
+                    Arc::clone(probe),
+                ),
+                None => crate::world_storage::open_terrain_world(
+                    world_dir,
+                    Arc::clone(content),
+                    self.terrain_parameters,
+                    &TerrainBindings::default(),
+                ),
+            };
+            #[cfg(not(test))]
+            let opened_pair = {
+                let _ = probe;
+                crate::world_storage::open_terrain_world(
+                    world_dir,
+                    Arc::clone(content),
+                    self.terrain_parameters,
+                    &TerrainBindings::default(),
+                )
+            };
+            let (opened, terrain) = opened_pair.map_err(StartupError::Storage)?;
             let run = opened.run;
             let config = server_config(run, self.task_capacity, self.view_distance)
                 .map_err(StartupError::ServerConfig)?;
@@ -302,6 +330,20 @@ pub(crate) fn start_with_step_terrain(
             crate::tests::terrain::StepTerrain::new(&content),
         )))
     })
+}
+
+#[cfg(test)]
+pub(crate) fn start_with_save_probe(
+    options: &Options,
+    probe: &Arc<dyn storage::SaveProbe>,
+) -> Result<(WorldFactory, Integrated), StartupError> {
+    let worlds = WorldFactory::prepare(options, |content, parameters| {
+        TerrainGenerator::new(content, parameters, &TerrainBindings::default())
+            .map(|terrain| WorldGenerator::Terrain(Arc::new(terrain)))
+            .map_err(StartupError::Terrain)
+    })?;
+    let integrated = worlds.launch_inner(options.mesher, Some(probe))?;
+    Ok((worlds, integrated))
 }
 
 fn start_with_generator(

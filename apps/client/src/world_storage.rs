@@ -114,6 +114,39 @@ pub(crate) fn open_terrain_world(
     default_parameters: TerrainParameters,
     default_bindings: &TerrainBindings,
 ) -> Result<(OpenedWorld, Arc<TerrainGenerator>), StorageError> {
+    open_terrain_world_inner(
+        directory,
+        content,
+        default_parameters,
+        default_bindings,
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn open_terrain_world_with_probe(
+    directory: &Path,
+    content: Arc<CompiledContent>,
+    default_parameters: TerrainParameters,
+    default_bindings: &TerrainBindings,
+    probe: Arc<dyn storage::SaveProbe>,
+) -> Result<(OpenedWorld, Arc<TerrainGenerator>), StorageError> {
+    open_terrain_world_inner(
+        directory,
+        content,
+        default_parameters,
+        default_bindings,
+        Some(probe),
+    )
+}
+
+fn open_terrain_world_inner(
+    directory: &Path,
+    content: Arc<CompiledContent>,
+    default_parameters: TerrainParameters,
+    default_bindings: &TerrainBindings,
+    probe: Option<Arc<dyn storage::SaveProbe>>,
+) -> Result<(OpenedWorld, Arc<TerrainGenerator>), StorageError> {
     let exists = directory.join("world.store").try_exists()?;
     let creation = if exists {
         None
@@ -129,26 +162,36 @@ pub(crate) fn open_terrain_world(
         })
     };
     let mut resolved = None;
-    let opened = WorldStore::open_or_create(
-        directory,
-        creation,
-        content,
-        SaveLimits::default(),
-        |spec, spaces, content| {
-            let main_space = spaces
-                .iter()
-                .find(|space| space.id == SpaceId(1))
-                .ok_or(StorageError::UnknownSpace(SpaceId(1)))?;
-            if main_space.spec != *spec {
-                return Err(StorageError::Baseline(
-                    "主空间生成规格与世界级规格不一致".to_owned(),
-                ));
-            }
-            let generator = decode_terrain_spec(spec, Arc::clone(content))?;
-            resolved = Some(Arc::clone(&generator));
-            Ok(TerrainBaselineProvider(generator))
-        },
-    )?;
+    let bind = |spec: &GeneratorSpec,
+                spaces: &[SavedSpace],
+                content: &Arc<CompiledContent>|
+     -> Result<TerrainBaselineProvider, StorageError> {
+        let main_space = spaces
+            .iter()
+            .find(|space| space.id == SpaceId(1))
+            .ok_or(StorageError::UnknownSpace(SpaceId(1)))?;
+        if main_space.spec != *spec {
+            return Err(StorageError::Baseline(
+                "主空间生成规格与世界级规格不一致".to_owned(),
+            ));
+        }
+        let generator = decode_terrain_spec(spec, Arc::clone(content))?;
+        resolved = Some(Arc::clone(&generator));
+        Ok(TerrainBaselineProvider(generator))
+    };
+    let opened = match probe {
+        Some(probe) => WorldStore::open_with_probe(
+            directory,
+            creation,
+            content,
+            SaveLimits::default(),
+            bind,
+            probe,
+        )?,
+        None => {
+            WorldStore::open_or_create(directory, creation, content, SaveLimits::default(), bind)?
+        }
+    };
     let generator = resolved.ok_or(StorageError::Invalid("生成基线未初始化"))?;
     Ok((opened, generator))
 }

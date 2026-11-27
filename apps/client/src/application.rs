@@ -117,6 +117,8 @@ fn build_and_run(
                     present_mode: PresentMode::AutoVsync,
                     ..default()
                 }),
+                // 持久化世界关闭前须经过统一排空与保存故障确认，不能由 Bevy 直接销毁窗口。
+                close_when_requested: !owner.is_persistent(),
                 ..default()
             }),
     );

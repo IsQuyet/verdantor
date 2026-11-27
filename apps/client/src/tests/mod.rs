@@ -7,6 +7,7 @@ mod headless;
 mod headless_metrics;
 mod lifecycle;
 mod lifecycle_support;
+mod persistent_close;
 #[cfg(feature = "profiling")]
 mod profiling;
 mod reconnection;

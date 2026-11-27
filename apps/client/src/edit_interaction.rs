@@ -63,7 +63,14 @@ impl EditInteractionState {
         self.last_status = Some(status);
     }
 
-    /// 存在保存故障时首次 Esc 仅武装确认并返回 `false`，二次 Esc 确认放弃并返回 `true`。
+    pub(crate) fn record_save_fault(&mut self, fault: String, arm_exit_abandon: bool) {
+        self.save_fault = Some(fault);
+        if arm_exit_abandon {
+            self.exit_abandon_armed = true;
+        }
+    }
+
+    /// 存在保存故障时首次 Esc 或关闭窗口仅武装确认并返回 `false`，二次确认放弃并返回 `true`。
     pub(crate) fn confirm_exit_on_save_fault(&mut self) -> bool {
         if self.save_fault.is_none() {
             return true;
@@ -76,22 +83,24 @@ impl EditInteractionState {
         }
     }
 
-    pub(crate) fn title_suffix(&self) -> Option<String> {
+    pub(crate) fn title_suffix(&self, persistent: bool) -> Option<String> {
         let mut parts = Vec::new();
         if let Some(fault) = &self.save_fault {
             if self.exit_abandon_armed {
                 parts.push(format!(
-                    "保存故障（F9 重试 / 再次 Esc 强制放弃退出）：{fault}"
+                    "保存故障（F9 重试 / 再次 Esc 或关闭窗口强制放弃退出）：{fault}"
                 ));
             } else {
                 parts.push(format!("保存故障（F9 重试）：{fault}"));
             }
         }
         if let Some(at) = self.last_applied {
-            let saved = self
+            let label = if !persistent {
+                "已生效（临时世界）"
+            } else if self
                 .saved_watermark
-                .is_some_and(|watermark| watermark.covers(at).unwrap_or(false));
-            let label = if saved {
+                .is_some_and(|watermark| watermark.covers(at).unwrap_or(false))
+            {
                 "已保存"
             } else {
                 "已生效未落盘"
@@ -405,23 +414,29 @@ mod tests {
         state.last_applied = Some(at1);
         state.saved_watermark = Some(SavedWatermark::from_confirmed(at1));
         state.set_status("拒绝：目标格已占用".to_owned());
-        let suffix = state.title_suffix().unwrap();
+        let suffix = state.title_suffix(true).unwrap();
         assert!(suffix.contains("提交 #1（已保存）"));
         assert!(suffix.contains("拒绝：目标格已占用"));
+        assert!(
+            state
+                .title_suffix(false)
+                .unwrap()
+                .contains("提交 #1（已生效（临时世界））")
+        );
 
         state.save_fault = Some("磁盘满".to_owned());
         assert!(!state.confirm_exit_on_save_fault());
         assert!(
             state
-                .title_suffix()
+                .title_suffix(true)
                 .unwrap()
-                .contains("再次 Esc 强制放弃退出")
+                .contains("再次 Esc 或关闭窗口强制放弃退出")
         );
         assert!(state.confirm_exit_on_save_fault());
 
         state.reset_for_world(r2);
         assert_eq!(state.last_applied(), None);
-        assert_eq!(state.title_suffix(), None);
+        assert_eq!(state.title_suffix(true), None);
         assert!(state.confirm_exit_on_save_fault());
     }
 }

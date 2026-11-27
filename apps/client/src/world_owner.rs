@@ -86,6 +86,42 @@ impl WorldOwner {
         host.retry_save()
     }
 
+    pub(crate) fn begin_drain(&self) -> bool {
+        let shared = self.0.borrow();
+        let Some(CpuWorldOwner {
+            slot: CpuSlot::Active(host),
+            ..
+        }) = shared.as_ref()
+        else {
+            return false;
+        };
+        host.begin_drain();
+        true
+    }
+
+    pub(crate) fn cancel_drain(&self) {
+        let shared = self.0.borrow();
+        if let Some(CpuWorldOwner {
+            slot: CpuSlot::Active(host),
+            ..
+        }) = shared.as_ref()
+        {
+            host.cancel_drain();
+        }
+    }
+
+    pub(crate) fn drain_status(&self) -> host::DrainStatus {
+        let shared = self.0.borrow();
+        let Some(CpuWorldOwner {
+            slot: CpuSlot::Active(host),
+            ..
+        }) = shared.as_ref()
+        else {
+            return host::DrainStatus::Drained;
+        };
+        host.drain_status()
+    }
+
     pub(crate) fn begin_retirement(&self, runtime: &mut ClientRuntime) -> Result<(), &'static str> {
         let mut shared = self.0.borrow_mut();
         let owner = shared.as_mut().ok_or("世界 CPU 关闭责任已被收取")?;

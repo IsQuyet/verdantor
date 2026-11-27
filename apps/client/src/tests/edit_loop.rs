@@ -195,7 +195,7 @@ fn persistent_world_preserves_placed_block_across_client_restarts() {
         let suffix = app
             .world()
             .resource::<EditInteractionState>()
-            .title_suffix();
+            .title_suffix(true);
         if saved
             && suffix
                 .as_deref()

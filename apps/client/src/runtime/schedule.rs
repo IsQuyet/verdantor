@@ -289,9 +289,7 @@ fn update_window_title(
         {
             title.push_str(" — 正在重新连接");
         }
-        if let Some(suffix) =
-            edit_state.and_then(crate::edit_interaction::EditInteractionState::title_suffix)
-        {
+        if let Some(suffix) = edit_state.and_then(|state| state.title_suffix(persistent)) {
             title.push_str(" — ");
             title.push_str(&suffix);
         }
