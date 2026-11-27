@@ -59,6 +59,7 @@ pub(super) fn content() -> Arc<CompiledContent> {
     ];
     for (name, boxes) in [
         ("solid", vec![part([0.0; 3], [1.0; 3])]),
+        ("solid_alternate", vec![part([0.0; 3], [1.0; 3])]),
         ("half", vec![part([0.0; 3], [1.0, 0.5, 1.0])]),
         (
             "step",

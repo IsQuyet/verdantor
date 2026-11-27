@@ -1,6 +1,6 @@
 use content::CompiledShape;
 use space::ChunkKey;
-use voxel::{BlockId, ChunkIndex, Lookup};
+use voxel::{BlockId, BrickIndex, BrickView, ChunkIndex, ColumnKind, Lookup, NaturalSample};
 use world_state::ChunkSnapshot;
 
 use crate::{
@@ -88,7 +88,33 @@ impl InteractionGeometry {
     #[must_use]
     pub fn rebound<'a>(
         &self,
+        lookup: impl FnMut(ChunkKey) -> Lookup<&'a ChunkSnapshot>,
+    ) -> Option<Self> {
+        self.rebind(lookup, |previous, current, masks| {
+            previous
+                .data()
+                .data()
+                .first_unshared_brick(current.data().data(), masks)
+                .is_none()
+        })
+    }
+
+    /// 新输入仍有相同几何时共享曲面载荷，并让硬形状查询返回新快照中的状态。
+    ///
+    /// 自然面依赖密度，接触裁剪依赖编译后的硬形状。按实读 Brick 核对这些值，
+    /// 同时检查根区块完整硬列；材质和同形方块编号变化仍绑定新输入。
+    #[must_use]
+    pub fn reuse_shape<'a>(
+        &self,
+        lookup: impl FnMut(ChunkKey) -> Lookup<&'a ChunkSnapshot>,
+    ) -> Option<Self> {
+        self.rebind(lookup, same_shape)
+    }
+
+    fn rebind<'a>(
+        &self,
         mut lookup: impl FnMut(ChunkKey) -> Lookup<&'a ChunkSnapshot>,
+        mut equivalent: impl FnMut(&ChunkSnapshot, &ChunkSnapshot, [u64; 3]) -> bool,
     ) -> Option<Self> {
         let Lookup::Known(hard) = lookup(self.hard.key()) else {
             return None;
@@ -97,22 +123,20 @@ impl InteractionGeometry {
             || hard.generation() != self.hard.generation()
             || hard.changed_at().run() != self.hard.changed_at().run()
             || hard.data().content().id() != self.hard.data().content().id()
-            || self
-                .hard
-                .data()
-                .data()
-                .first_unshared_brick(hard.data().data(), [0, u64::MAX, 0])
-                .is_some()
+            || !equivalent(&self.hard, hard, [0, u64::MAX, 0])
         {
             return None;
         }
-        let sources = self.natural.sources().rebound(|key| {
-            if key == hard.key() {
-                Lookup::Known(hard)
-            } else {
-                lookup(key)
-            }
-        })?;
+        let sources = self.natural.sources().rebound_using(
+            |key| {
+                if key == hard.key() {
+                    Lookup::Known(hard)
+                } else {
+                    lookup(key)
+                }
+            },
+            equivalent,
+        )?;
         Some(Self {
             natural: self.natural.with_sources(sources),
             hard: hard.clone(),
@@ -155,4 +179,57 @@ impl InteractionGeometry {
             .total_bytes()
             .saturating_add(self.hard.memory_usage().total_bytes())
     }
+}
+
+fn same_shape(previous: &ChunkSnapshot, current: &ChunkSnapshot, mut masks: [u64; 3]) -> bool {
+    let left = previous.data().data();
+    let right = current.data().data();
+    // 共享槽不需解码；变化的槽才比较决定几何的样本，请求范围不扩大。
+    while let Some((column, position)) = left.first_unshared_brick(right, masks) {
+        let identical = match column {
+            ColumnKind::Natural => brick_equivalent(
+                &left.natural_brick(position),
+                &right.natural_brick(position),
+                voxel::NaturalBrick::get,
+                |a: NaturalSample, b| a.density() == b.density(),
+            ),
+            ColumnKind::Block => {
+                let content = current.data().content();
+                brick_equivalent(
+                    &left.block_brick(position),
+                    &right.block_brick(position),
+                    voxel::PaletteBrick::get,
+                    |a, b| a == b || content.block_shape(a) == content.block_shape(b),
+                )
+            }
+            ColumnKind::Liquid => false,
+        };
+        if !identical {
+            return false;
+        }
+        masks[column.index()] &= !(1 << position.linear());
+    }
+    true
+}
+
+fn brick_equivalent<T: Copy, B>(
+    left: &BrickView<'_, T, B>,
+    right: &BrickView<'_, T, B>,
+    get: fn(&B, BrickIndex) -> T,
+    equal: impl Fn(T, T) -> bool,
+) -> bool {
+    fn cell<T: Copy, B>(
+        view: &BrickView<'_, T, B>,
+        index: BrickIndex,
+        get: fn(&B, BrickIndex) -> T,
+    ) -> T {
+        match view {
+            BrickView::Uniform(value) => *value,
+            BrickView::Mixed(brick) => get(brick, index),
+        }
+    }
+    if let (BrickView::Uniform(a), BrickView::Uniform(b)) = (left, right) {
+        return equal(*a, *b);
+    }
+    BrickIndex::all().all(|index| equal(cell(left, index, get), cell(right, index, get)))
 }
