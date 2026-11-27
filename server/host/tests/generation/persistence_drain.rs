@@ -225,9 +225,15 @@ impl SaveProbe for GatedFailOnce {
         if event == SaveProbePoint::BeforeCommit && self.armed.swap(false, Ordering::AcqRel) {
             *self.entered.lock().unwrap() = true;
             self.cv.notify_all();
+            let deadline = Instant::now() + Duration::from_secs(15);
             let mut rel = self.released.lock().unwrap();
             while !*rel {
-                rel = self.cv.wait(rel).unwrap();
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                let (next, _) = self.cv.wait_timeout(rel, left).unwrap();
+                rel = next;
             }
             return Err(StorageError::Io(std::io::Error::other(
                 "模拟排空期首次写失败",
@@ -301,7 +307,6 @@ fn graceful_drain_keeps_world_alive_on_first_fault_and_commits_after_retry() {
         cv: Condvar::new(),
         armed: AtomicBool::new(true),
     });
-    let _release = ReleaseGated(Arc::clone(&probe));
     let opened = open_world(
         dir.path(),
         world_id,
@@ -319,6 +324,8 @@ fn graceful_drain_keeps_world_alive_on_first_fault_and_commits_after_retry() {
         opened,
     )
     .unwrap();
+    // 释放守卫在 host 之后声明，确保断言失败展开时先唤醒探针再关闭宿主。
+    let _release = ReleaseGated(Arc::clone(&probe));
 
     let target = WorldPos::new(SpaceId(1), [4, 2, 1]);
     let key = ChunkKey::containing(target);
