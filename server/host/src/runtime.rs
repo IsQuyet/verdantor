@@ -13,13 +13,12 @@ use bevy_ecs::{
 };
 use compute::panic_message;
 use crossbeam_channel::TryRecvError;
-use edit::EditCommand;
 use net::{EditOutcome, EditRejectReason};
 use rayon::ThreadPool;
 use replication::{
-    AdmissionControl, AdmissionGuard, DisconnectReason, ServerSessions, map_edit_publish_error,
+    AdmissionControl, AdmissionGuard, DisconnectReason, EditDispatch, ServerSessions,
 };
-use storage::{CommitPackage, OpenedWorld, ReserveError, SaveHandle, WorldStore};
+use storage::{OpenedWorld, SaveHandle, WorldStore};
 use world::{InstallOutcome, Residency, ResidencyError};
 use world_state::SavedWatermark;
 use worldgen::Generator;
@@ -27,6 +26,7 @@ use worldgen::Generator;
 use crate::{
     DrainStatus, GenerationEvent, GenerationExecutor, ServerConfig, ServerExit, ServerExitReason,
     ServerFault, SubmitRejected,
+    editing::{EditScheduler, EditTick},
     lifecycle::{DrainControl, RuntimeHandles},
 };
 
@@ -42,35 +42,13 @@ where
 {
     config: ServerConfig,
     executor: Option<GenerationExecutor<G>>,
+    edits: EditScheduler,
     persistence: Option<Persistence>,
     drain: Arc<DrainControl>,
     deferred_count: Arc<AtomicUsize>,
     sessions: ServerSessions,
     control: AdmissionControl,
     failure: Option<ServerFault>,
-}
-
-fn apply_persistent_edit<G: Generator + 'static>(
-    residency: &mut Residency<G>,
-    command: &EditCommand,
-    save: &SaveHandle,
-) -> EditOutcome {
-    match residency.apply_edit(command, |_at, snapshots| {
-        save.try_reserve(snapshots.len(), CommitPackage::voxel_bytes(snapshots))
-    }) {
-        Ok(Some((commit, ticket))) => {
-            let (point, chunks) = commit.into_parts();
-            ticket.commit(CommitPackage::new(point, chunks));
-            EditOutcome::Applied { at: point }
-        }
-        Ok(None) => EditOutcome::NoChange,
-        Err(error) => {
-            EditOutcome::Rejected(map_edit_publish_error(&error, |reserve| match reserve {
-                ReserveError::Backpressure => EditRejectReason::Backpressure,
-                ReserveError::SaveFault(_) | ReserveError::Closed => EditRejectReason::SaveFault,
-            }))
-        }
-    }
 }
 
 impl<G: Generator + 'static> Runtime<G>
@@ -85,7 +63,12 @@ where
     ) -> Result<SavedWatermark, ServerFault> {
         let Some(persistence) = &self.persistence else {
             if let Some(epoch) = drain_epoch {
-                self.drain.report(epoch, DrainStatus::Drained);
+                let next = if self.edits.idle() {
+                    DrainStatus::Drained
+                } else {
+                    DrainStatus::Draining
+                };
+                self.drain.report(epoch, next);
             }
             return Ok(SavedWatermark::baseline(self.config.run));
         };
@@ -107,10 +90,11 @@ where
         if let Some(epoch) = drain_epoch {
             let next = if status.fault.is_some() {
                 DrainStatus::Fault
-            } else if status
-                .saved
-                .covers(residency.published_at())
-                .unwrap_or(false)
+            } else if self.edits.idle()
+                && status
+                    .saved
+                    .covers(residency.published_at())
+                    .unwrap_or(false)
             {
                 DrainStatus::Drained
             } else {
@@ -126,29 +110,27 @@ where
         let drain_epoch = self.drain.active_epoch();
         let saved = self.sync_persistence(residency, drain_epoch, true)?;
         self.sessions.accept_queued(&self.control);
-        if drain_epoch.is_some() {
-            // 排空期间无论持久化或临时宿主均停止接纳新编辑，确保 Drained 契约一致。
-            self.sessions.receive_requests_with_edits(
-                residency,
-                self.config.tick.requests_per_connection.get(),
-                &mut clock,
-                |_residency, _command| EditOutcome::Rejected(EditRejectReason::Backpressure),
-            );
-        } else if let Some(persistence) = &self.persistence {
-            let save = &persistence.save;
-            self.sessions.receive_requests_with_edits(
-                residency,
-                self.config.tick.requests_per_connection.get(),
-                &mut clock,
-                |residency, command| apply_persistent_edit(residency, command, save),
-            );
-        } else {
-            self.sessions.receive_requests(
-                residency,
-                self.config.tick.requests_per_connection.get(),
-                &mut clock,
-            );
-        }
+        let save = self
+            .persistence
+            .as_ref()
+            .map(|persistence| &persistence.save);
+        let mut edit_tick = EditTick::default();
+        self.sessions.receive_requests_with_dispatch(
+            residency,
+            self.config.tick.requests_per_connection.get(),
+            &mut clock,
+            |world, ticket, command| {
+                if drain_epoch.is_some() {
+                    EditDispatch::Ready(EditOutcome::Rejected(EditRejectReason::Backpressure))
+                } else {
+                    self.edits
+                        .dispatch(world, ticket, command, save, &mut edit_tick)
+                }
+            },
+        );
+        // 先消费控制流中的取消与兴趣变化，再尝试发布同一 tick 收到的后台回报。
+        self.edits
+            .finish_one(&mut self.sessions, residency, save, drain_epoch.is_some())?;
         let Some(executor) = &self.executor else {
             return Ok(());
         };
@@ -299,7 +281,7 @@ where
         residency,
         executor,
         persistence,
-    } = match build_runtime_state(config, generator, pool, opened, &mut sessions) {
+    } = match build_runtime_state(config, generator, Arc::clone(&pool), opened, &mut sessions) {
         Ok(parts) => parts,
         Err(error) => {
             return ServerExit {
@@ -312,6 +294,7 @@ where
     app.insert_resource(Runtime {
         config: *config,
         executor: Some(executor),
+        edits: EditScheduler::new(pool),
         persistence,
         drain,
         deferred_count,
@@ -415,6 +398,11 @@ where
                 }
                 Err(_) => reason = ServerExitReason::Failed(ServerFault::ExecutorState),
             }
+        }
+        if let Err(error) = runtime.edits.shutdown()
+            && matches!(reason, ServerExitReason::Stopped)
+        {
+            reason = ServerExitReason::Failed(error);
         }
         // 所有只读恢复任务结束且无在途容量票后，再排空保存队列并截断 WAL。
         if let Some(mut persistence) = runtime.persistence.take()

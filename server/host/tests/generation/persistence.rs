@@ -40,7 +40,7 @@ impl BaselineProvider for AirProvider {
     }
 }
 
-fn open_air_world(
+pub(super) fn open_air_world(
     dir: &std::path::Path,
     world_id: WorldId,
     generator: &Arc<AirGenerator>,
@@ -68,7 +68,7 @@ fn open_air_world(
     .expect("打开测试存档应成功")
 }
 
-fn receive_limits() -> ReceiveLimits {
+pub(super) fn receive_limits() -> ReceiveLimits {
     ReceiveLimits {
         owned_bytes: std::num::NonZeroUsize::new(1_000_000).unwrap(),
         construction_extra_bytes: 0,
