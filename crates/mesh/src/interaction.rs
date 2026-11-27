@@ -81,6 +81,44 @@ impl InteractionGeometry {
         Ok(Self { natural, hard })
     }
 
+    /// 在采用屏障重绑定正式快照，沿用已准备的接触几何载荷。
+    ///
+    /// 除自然面实读来源外，还核对用于选取的根区块完整方块列。任一来源缺失、
+    /// 不同或无法证明一致时返回 `None`，不返回部分绑定的几何。
+    #[must_use]
+    pub fn rebound<'a>(
+        &self,
+        mut lookup: impl FnMut(ChunkKey) -> Lookup<&'a ChunkSnapshot>,
+    ) -> Option<Self> {
+        let Lookup::Known(hard) = lookup(self.hard.key()) else {
+            return None;
+        };
+        if hard.key() != self.hard.key()
+            || hard.generation() != self.hard.generation()
+            || hard.changed_at().run() != self.hard.changed_at().run()
+            || hard.data().content().id() != self.hard.data().content().id()
+            || self
+                .hard
+                .data()
+                .data()
+                .first_unshared_brick(hard.data().data(), [0, u64::MAX, 0])
+                .is_some()
+        {
+            return None;
+        }
+        let sources = self.natural.sources().rebound(|key| {
+            if key == hard.key() {
+                Lookup::Known(hard)
+            } else {
+                lookup(key)
+            }
+        })?;
+        Some(Self {
+            natural: self.natural.with_sources(sources),
+            hard: hard.clone(),
+        })
+    }
+
     /// 归属区块局部坐标下的已裁剪自然曲面及其实际读取清单。
     #[must_use]
     pub const fn natural(&self) -> &NaturalMesh {
