@@ -5,7 +5,7 @@ use std::{
 };
 
 use content::{CompiledContent, ContentChunk, ContentRuleError, PackSource, compile};
-use edit::{EditCommand, EditContent, OpId, Precondition};
+use edit::{EditCommand, EditContent, EditMode, EditShape, OpId, Precondition};
 use net::{
     ClientControl, ClientTransport, EditOutcome, EditRejectReason, LocalLimits, QueueLimits,
     ServerControl, SubscriptionId, local_connection,
@@ -231,6 +231,51 @@ fn edit_request_returns_outcome_and_new_session_receives_current_watermark() {
             DisconnectReason::InvalidRequest
         ))
     ));
+}
+
+// 锚点位于订阅内仍须检查笔刷跨越的其他区域，失败在调用编辑处理器前发生。
+#[test]
+fn region_edit_requires_every_dependency_in_active_interest() {
+    let (_run, stone, mut residency, mut sessions, guard) = edit_fixture();
+    let (mut client, server) = local_connection(transport_limits());
+    let receipt = guard.acceptor().accept(server).unwrap();
+    sessions.accept_queued(&guard.control());
+    let key = ChunkKey::new(SpaceId(0), [0, 0, 0]).unwrap();
+    let outer = key.checked_offset([1, 0, 0]).unwrap();
+    let bounds = VoxelBox::new(key.origin(), RegionId::from(key).max_inclusive()).unwrap();
+    client
+        .try_send(ClientControl::Subscribe {
+            subscription: SubscriptionId::new(receipt.session(), NonZeroU64::MIN),
+            request: request(bounds, 0, 1),
+        })
+        .unwrap();
+    let mut clock = Instant::now;
+    sessions.receive_requests(&mut residency, 8, &mut clock);
+    sessions.supply(&mut residency, 16, &mut clock);
+    while client.try_receive_control(RECEIVE_LIMITS).is_ok() {}
+
+    client
+        .try_send(ClientControl::SubmitEdit(EditCommand {
+            op_id: OpId::FIRST,
+            shape: EditShape::Box {
+                min: key.origin(),
+                size: [u32::from(space::CHUNK_EDGE_U8) + 1, 1, 1],
+            },
+            mode: EditMode::Place(EditContent::Block(stone)),
+            precondition: Precondition::None,
+        }))
+        .unwrap();
+    sessions.receive_requests_with_edits(&mut residency, 8, &mut clock, |_, _| {
+        panic!("超出活动订阅的笔刷不能抵达编辑处理器")
+    });
+    sessions.supply(&mut residency, 16, &mut clock);
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS).unwrap(),
+        ServerControl::EditOutcome {
+            op_id: OpId::FIRST,
+            outcome: EditOutcome::Rejected(EditRejectReason::NotResident(outer)),
+        }
+    );
 }
 
 // 服务端回执缓冲已满时，不得先调用编辑处理器或推进世界发布切点。
