@@ -20,6 +20,7 @@ const REQUESTS_PER_TICK: usize = 8;
 
 struct Work {
     frozen: FrozenWorldEdit,
+    ticket: EditTicket,
     retried: bool,
 }
 
@@ -34,7 +35,7 @@ impl ComputeTask for Work {
 
     fn execute(self, (): &mut ()) -> Self::Output {
         Some(Prepared {
-            result: prepare(self.frozen, "worker"),
+            result: prepare(self.frozen, self.ticket, "worker", self.retried),
             retried: self.retried,
         })
     }
@@ -97,7 +98,12 @@ impl EditScheduler {
         // 任一完整邻域可能需要接触裁剪，即使只写一格也交给计算池。
         if roots == 0 && samples <= SYNC_SAMPLES_PER_EDIT && samples <= tick.sync_samples {
             tick.sync_samples -= samples;
-            EditDispatch::Ready(publish(world, prepare(frozen, "owner"), save))
+            EditDispatch::Ready(publish(
+                world,
+                prepare(frozen, ticket, "owner", false),
+                save,
+                ticket,
+            ))
         } else {
             self.submit(ticket, frozen, false)
         }
@@ -107,7 +113,14 @@ impl EditScheduler {
         if frozen.payload_bytes() > INPUT_BYTES {
             return rejected(EditRejectReason::Capacity);
         }
-        let task = TaskInput::new(ticket, Work { frozen, retried });
+        let task = TaskInput::new(
+            ticket,
+            Work {
+                frozen,
+                ticket,
+                retried,
+            },
+        );
         match self.executor.try_submit(task) {
             Ok(()) => EditDispatch::Deferred,
             Err(_) => rejected(EditRejectReason::Backpressure),
@@ -128,7 +141,7 @@ impl EditScheduler {
                     let Some(Prepared { result, retried }) = output else {
                         return rejected(EditRejectReason::Backpressure);
                     };
-                    let outcome = publish(world, result, save);
+                    let outcome = publish(world, result, save, key);
                     if !draining
                         && !retried
                         && outcome == EditOutcome::Rejected(EditRejectReason::Conflict)
@@ -169,15 +182,17 @@ fn rejected(reason: EditRejectReason) -> EditDispatch {
 
 fn prepare(
     frozen: FrozenWorldEdit,
+    ticket: EditTicket,
     path: &'static str,
+    retried: bool,
 ) -> Result<WorldEditCandidate, EditPublishError> {
     #[cfg(not(feature = "profiling"))]
-    let _ = path;
+    let _ = (ticket, path, retried);
     #[cfg(feature = "profiling")]
     let start = std::time::Instant::now();
     let result = frozen.prepare();
     #[cfg(feature = "profiling")]
-    tracing::info!(target: "verdantor::profiling", path, elapsed = ?start.elapsed(), success = result.is_ok(), "host.edit.prepare");
+    tracing::info!(target: "verdantor::profiling", ?ticket, path, retried, elapsed_us = %start.elapsed().as_micros(), success = result.is_ok(), "host.edit.prepare");
     result
 }
 
@@ -185,7 +200,10 @@ fn publish<G: Generator + 'static>(
     world: &mut Residency<G>,
     result: Result<WorldEditCandidate, EditPublishError>,
     save: Option<&SaveHandle>,
+    edit_ticket: EditTicket,
 ) -> EditOutcome {
+    #[cfg(not(feature = "profiling"))]
+    let _ = edit_ticket;
     let candidate = match result {
         Ok(candidate) => candidate,
         Err(error) => {
@@ -203,7 +221,7 @@ fn publish<G: Generator + 'static>(
                 ticket.commit(CommitPackage::new(point, chunks));
             }
             #[cfg(feature = "profiling")]
-            tracing::info!(target: "verdantor::profiling", op_id = ?candidate.candidate().op_id(), commit = ?point, "host.edit.applied");
+            tracing::info!(target: "verdantor::profiling", ticket = ?edit_ticket, commit = ?point, "host.edit.applied");
             EditOutcome::Applied { at: point }
         }
         Ok(None) => EditOutcome::NoChange,
