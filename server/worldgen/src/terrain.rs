@@ -231,7 +231,7 @@ impl TerrainGenerator {
             let depth = local_delta(relative);
             distance = distance.max(carve.min(depth + 128.0).min(-8.0 - depth));
         }
-        let density = encode(distance);
+        let density = NaturalSample::encode_distance(distance);
         let inside_material = if -terrain >= 3.0 {
             self.palette.rock
         } else if i128::from(pos.coords[1]) - i128::from(self.parameters.sea_level) < 2 {
@@ -330,8 +330,12 @@ impl Generator for TerrainGenerator {
         let lower = min_y * 2 + 1 - 2 * self.height_margin();
         let upper = max_y * 2 + 1 + 2 * self.height_margin();
         let norm = local_delta(self.max_normalizer() * 2);
-        let min = encode(local_delta(lower) / if lower >= 0 { norm } else { 1.0 });
-        let mut max_density = encode(local_delta(upper) / if upper <= 0 { norm } else { 1.0 });
+        let min = NaturalSample::encode_distance(
+            local_delta(lower) / if lower >= 0 { norm } else { 1.0 },
+        );
+        let mut max_density = NaturalSample::encode_distance(
+            local_delta(upper) / if upper <= 0 { norm } else { 1.0 },
+        );
         if self.parameters.caves && max_y >= -130 && min_y <= -7 {
             max_density = 255;
         }
@@ -436,17 +440,6 @@ impl Generator for TerrainGenerator {
 )]
 fn local_delta(doubled: i128) -> f64 {
     doubled.clamp(-2_000_000, 2_000_000) as f64 * 0.5
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "自然密度在显式四舍五入与 [0,255] 饱和后量化为 u8"
-)]
-fn encode(distance: f64) -> u8 {
-    (128.0 + f64::from(NaturalSample::UNITS_PER_VOXEL) * distance)
-        .round()
-        .clamp(0.0, 255.0) as u8
 }
 
 #[cfg(all(test, feature = "profiling"))]
