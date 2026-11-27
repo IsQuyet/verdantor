@@ -88,18 +88,14 @@ impl Generator for SharedGenerator {
     }
 }
 
+pub fn shared_generator(mixed: bool) -> Arc<SharedGenerator> {
+    Arc::new(SharedGenerator {
+        data: data(content(), mixed),
+    })
+}
+
 pub fn shared_directory(chunks: usize, bytes: usize, mixed: bool) -> Residency<SharedGenerator> {
-    let data = data(content(), mixed);
-    Residency::new(
-        run(),
-        Arc::new(SharedGenerator { data }),
-        ResidencyLimits {
-            max_interest_work: NonZeroUsize::new(16).unwrap(),
-            max_in_flight: NonZeroUsize::new(4).unwrap(),
-            max_resident_chunks: NonZeroUsize::new(chunks).unwrap(),
-            max_resident_bytes: NonZeroUsize::new(bytes).unwrap(),
-        },
-    )
+    Residency::new(run(), shared_generator(mixed), limits(16, 4, chunks, bytes))
 }
 
 fn data(content: Arc<CompiledContent>, mixed: bool) -> ContentChunk {

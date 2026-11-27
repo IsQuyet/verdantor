@@ -4,8 +4,8 @@ use edit::{EditCommand, EditContent, OpId, Precondition};
 use space::{SpaceId, WorldPos};
 use voxel::Lookup;
 use world::{
-    EditPublishError, InstallOutcome, InterestId, InterestOrder, LoadOutcome, Residency,
-    ResidencyError, WorldEditPreparation,
+    ChunkReplacement, EditPublishError, InstallOutcome, InterestId, InterestOrder, LoadOutcome,
+    Residency, ResidencyError, WorldEditPreparation,
 };
 use world_state::{
     BrickChanges, ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, RunEpoch, SavedWatermark,
@@ -13,7 +13,8 @@ use world_state::{
 };
 
 use super::fixtures::{
-    accounting_bounds, accounting_key, fill_residents, generator, limits, shared_directory,
+    accounting_bounds, accounting_key, fill_residents, generator, limits, run, shared_directory,
+    shared_generator,
 };
 
 fn restored_snapshot(
@@ -162,6 +163,125 @@ fn restored_previous_epoch_snapshot_preserves_revision_after_evict_reload() {
     };
     assert_eq!(reloaded.brick_changes(), &first_bricks);
     assert_eq!(reloaded.revision_id(), first_revision);
+}
+
+// 本世代编辑在确认前占用保护槽；确认后可接纳新兴趣、卸载并精确恢复原快照。
+#[test]
+fn confirmed_current_epoch_snapshot_frees_admission_capacity_and_reloads() {
+    let run = run();
+    let saved = SavedWatermark::baseline(run);
+    let mut world = Residency::new_at(
+        run,
+        saved.point(),
+        shared_generator(false),
+        limits(4, 1, 1, 1_000_000),
+    )
+    .unwrap();
+    let id = InterestId(1);
+    let first = accounting_bounds(0, 0);
+    let second = accounting_bounds(1, 1);
+    let key = accounting_key(0);
+    let order = InterestOrder::RangeMidpoint;
+    world.set_interest(id, first, first, 0, order).unwrap();
+    let job = world.load_requests(1).unwrap().pop().unwrap();
+    let generated = job.run_with(&mut (), |k, generation, baseline| {
+        Ok::<_, StateError>(LoadOutcome::Ready(ChunkSnapshot::baseline(
+            run, k, generation, baseline,
+        )))
+    });
+    assert_eq!(
+        world.complete(generated).unwrap(),
+        InstallOutcome::Installed
+    );
+
+    let Lookup::Known(original) = world.snapshot(key) else {
+        panic!("基线已驻留")
+    };
+    let mut data = original.data().data().edit();
+    let index = voxel::ChunkIndex::new(0).unwrap();
+    let stone = original
+        .data()
+        .content()
+        .block_id("verdantor:stone_cube")
+        .unwrap();
+    data.set_block(index, stone);
+    let data =
+        content::ContentChunk::new(original.data().content().clone(), data.finish()).unwrap();
+    let changed = world
+        .publish(vec![ChunkReplacement {
+            key,
+            base: original.changed_at(),
+            data,
+        }])
+        .unwrap()
+        .unwrap();
+    let Lookup::Known(edited) = world.snapshot(key) else {
+        panic!("编辑已发布")
+    };
+    assert_eq!(
+        world.set_interest(id, second, second, 0, order),
+        Err(ResidencyError::ResidencyBudget { limit: 1 })
+    );
+    assert!(world.remove_interest(id));
+    assert!(world.evict_saved(1, saved).unwrap().is_empty());
+    let future = SavedWatermark::from_confirmed(changed.next().unwrap());
+    assert_eq!(
+        world.evict_saved(1, future),
+        Err(ResidencyError::FutureWatermark)
+    );
+    assert!(matches!(world.snapshot(key), Lookup::Known(_)));
+
+    let confirmed = saved.advance(changed).unwrap();
+    assert_eq!(world.observe_saved(confirmed), Ok(true));
+    assert_eq!(
+        world.observe_saved(saved),
+        Err(StateError::WatermarkRegression.into())
+    );
+    world.set_interest(id, second, second, 0, order).unwrap();
+    assert_eq!(world.evict_saved(1, confirmed).unwrap(), [key]);
+    assert!(matches!(world.snapshot(key), Lookup::NotResident));
+    world.set_interest(id, first, first, 0, order).unwrap();
+    let job = world.load_requests(1).unwrap().pop().unwrap();
+    let restored = job.run_with(&mut (), |_, _, _| {
+        Ok::<_, StateError>(LoadOutcome::Ready(edited.clone()))
+    });
+    assert_eq!(world.complete(restored).unwrap(), InstallOutcome::Installed);
+    let Lookup::Known(actual) = world.snapshot(key) else {
+        panic!("快照已恢复")
+    };
+    assert_eq!(actual.revision_id(), edited.revision_id());
+    assert_eq!(actual.column_versions(), edited.column_versions());
+    assert_eq!(actual.brick_changes(), edited.brick_changes());
+}
+
+// 持久实例必须走恢复器；仅生成的载荷不能覆盖可能存在的耐久状态。
+#[test]
+fn persistent_residency_rejects_a_generated_only_completion() {
+    let run = run();
+    let mut world = Residency::new_at(
+        run,
+        CommitPoint::baseline(run),
+        shared_generator(false),
+        limits(4, 1, 1, 1_000_000),
+    )
+    .unwrap();
+    let bounds = accounting_bounds(0, 0);
+    let key = accounting_key(0);
+    world
+        .set_interest(
+            InterestId(1),
+            bounds,
+            bounds,
+            0,
+            InterestOrder::RangeMidpoint,
+        )
+        .unwrap();
+    let job = world.load_requests(1).unwrap().pop().unwrap();
+    assert_eq!(
+        world.complete(job.run(&mut ())),
+        Err(ResidencyError::SourceMismatch { key })
+    );
+    assert!(matches!(world.snapshot(key), Lookup::NotResident));
 }
 
 // 登记空间清单后，未登记空间的兴趣请求在接纳前即返回 UnknownSpace。

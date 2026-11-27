@@ -6,7 +6,7 @@ use std::{
 use bevy_ecs::prelude::Resource;
 use space::{ChunkKey, SpaceId, WorldPos};
 use voxel::{ChunkIndex, Lookup};
-use world_state::{ChunkSnapshot, CommitPoint, StateError, WorldRun};
+use world_state::{ChunkSnapshot, CommitPoint, SavedWatermark, StateError, WorldRun};
 use worldgen::Generator;
 
 use crate::{
@@ -28,7 +28,8 @@ pub struct Residency<G: Generator + 'static> {
     pub(crate) generator: Arc<G>,
     pub(super) limits: ResidencyLimits,
     pub(crate) owner: Arc<RunScope>,
-    pub(super) initial_published: CommitPoint,
+    // Some 绑定了能恢复本世代精确快照的加载器；None 仅能重新生成基线。
+    pub(super) saved: Option<SavedWatermark>,
     pub(super) published: CommitPoint,
     pub(super) allowed_spaces: Option<HashSet<SpaceId>>,
     pub(super) next_serial: u64,
@@ -53,10 +54,13 @@ impl<G: Generator + 'static> Residency<G> {
     /// 建立新的驻留实例，旧实例任务即使编号相同也不能安装到这里。
     #[must_use]
     pub fn new(run: WorldRun, generator: Arc<G>, limits: ResidencyLimits) -> Self {
-        Self::build(run, CommitPoint::baseline(run), generator, limits)
+        Self::build(run, None, generator, limits)
     }
 
-    /// 按冷启恢复的起始提交切点建立驻留实例，用于新世代继承上次已确认耐久序号。
+    /// 从已确认耐久切点建立持久驻留实例。
+    ///
+    /// 任务须通过 [`crate::GenerationJob::run_with`] 使用本次运行的恢复器；
+    /// 恢复器须能从已确认前缀重建快照的内容、列版本和逐 Brick 历史。
     ///
     /// # Errors
     ///
@@ -70,12 +74,17 @@ impl<G: Generator + 'static> Residency<G> {
         if published.run() != run {
             return Err(StateError::RunMismatch.into());
         }
-        Ok(Self::build(run, published, generator, limits))
+        Ok(Self::build(
+            run,
+            Some(SavedWatermark::from_confirmed(published)),
+            generator,
+            limits,
+        ))
     }
 
     fn build(
         run: WorldRun,
-        published: CommitPoint,
+        saved: Option<SavedWatermark>,
         generator: Arc<G>,
         limits: ResidencyLimits,
     ) -> Self {
@@ -93,8 +102,8 @@ impl<G: Generator + 'static> Residency<G> {
             generator,
             limits,
             owner,
-            initial_published: published,
-            published,
+            saved,
+            published: saved.map_or_else(|| CommitPoint::baseline(run), SavedWatermark::point),
             allowed_spaces: None,
             next_serial: 0,
             interests: HashMap::new(),
@@ -252,11 +261,31 @@ impl<G: Generator + 'static> Residency<G> {
         result
     }
 
-    // 冷启起始切点及之前的快照可由同源基线或只读恢复器确定性重建（不含本世代细粒度 Brick 变更）；
-    // 本世代新编辑的快照仍受保护直到支持细粒度历史恢复。
+    /// 采纳存储确认的完整前缀，供后续兴趣准入和卸载使用。
+    ///
+    /// 返回持久实例的水位是否推进。临时实例仍以生成基线作为可恢复边界。
+    ///
+    /// # Errors
+    ///
+    /// 水位跨运行、越过完整发布切点或后退时拒绝，保留原水位。
+    pub fn observe_saved(&mut self, saved: SavedWatermark) -> Result<bool, ResidencyError> {
+        let through = saved.point();
+        if through.compare(self.published)?.is_gt() {
+            return Err(ResidencyError::FutureWatermark);
+        }
+        let Some(previous) = self.saved else {
+            return Ok(false);
+        };
+        let next = previous.advance(through)?;
+        self.saved = Some(next);
+        Ok(next != previous)
+    }
+
     pub(super) fn can_reload(&self, snapshot: &ChunkSnapshot) -> bool {
-        snapshot.changed_at().run() == self.run_id()
-            && snapshot.changed_at().seq().value() <= self.initial_published.seq().value()
+        let saved = self
+            .saved
+            .unwrap_or_else(|| SavedWatermark::baseline(self.run_id()));
+        saved.covers(snapshot.changed_at()) == Ok(true)
             && snapshot.generation() == self.generator.input_id(snapshot.key().space())
             && snapshot.data().content().id() == self.generator.content().id()
     }

@@ -39,6 +39,7 @@ fn restored_columns_and_saved_watermarks_do_not_make_history_regenerable() {
     )
     .unwrap();
     directory.slots.install(restored, directory.limits).unwrap();
+    directory.published = changed;
     directory.remove_interest(InterestId(1));
     let saved =
         SavedWatermark::from_confirmed(CommitPoint::new(directory.run_id(), CommitSeq::new(4)));
@@ -194,6 +195,7 @@ fn eviction_respects_retention_saved_watermarks_and_external_snapshots() {
     )
     .unwrap();
     directory.slots.install(restored, directory.limits).unwrap();
+    directory.published = changed;
     assert_resident_accounting(&directory);
     let load = accounting_bounds(2, 2);
     directory

@@ -29,6 +29,8 @@ pub enum ResidencyError {
     Space(SpaceError),
     /// 世界运行或耐久来源不匹配。
     State(StateError),
+    /// 存储确认的前缀越过当前完整发布切点。
+    FutureWatermark,
     /// 本次实例的任务编号已耗尽，拒绝回绕或部分派发。
     TicketExhausted,
     /// 生成结果使用了不匹配的输入或内容解释上下文。
@@ -99,6 +101,7 @@ impl fmt::Display for ResidencyError {
             }
             Self::Space(error) => write!(formatter, "驻留空间计算失败：{error}"),
             Self::State(error) => write!(formatter, "驻留来源不匹配：{error}"),
+            Self::FutureWatermark => formatter.write_str("存储确认前缀越过完整发布切点"),
             Self::TicketExhausted => formatter.write_str("生成任务编号已耗尽"),
             Self::SourceMismatch { key } => write!(formatter, "Chunk {key:?} 的生成来源不匹配"),
             Self::Generation { key, index, error } => {

@@ -5,7 +5,7 @@ use space::ChunkKey;
 use voxel::ChunkIndex;
 #[cfg(feature = "profiling")]
 use world_state::WorldRun;
-use world_state::{ChunkSnapshot, GenerationId, SavedWatermark, StateError};
+use world_state::{ChunkSnapshot, GenerationId, SavedWatermark};
 use worldgen::Generator;
 
 #[cfg(feature = "profiling")]
@@ -248,6 +248,7 @@ impl<G: Generator + 'static> Residency<G> {
                 return Err((ResidencyError::Load { key, message }, "load_failed"));
             }
         };
+        // 恢复器在读事务中核对耐久确认，快照可早于模拟线程下一次采样水位到达。
         if snapshot.key() != key
             || snapshot.changed_at().run() != self.owner.run
             || snapshot.changed_at().seq().value() > self.published.seq().value()
@@ -295,6 +296,10 @@ impl<G: Generator + 'static> Residency<G> {
                 ));
             }
         };
+        if self.saved.is_some() {
+            self.slots.set_pending(key, WorkState::Failed);
+            return Err((ResidencyError::SourceMismatch { key }, "missing_restore"));
+        }
         if data.content().id() != self.generator.content().id() {
             self.slots.set_pending(key, WorkState::Failed);
             return Err((ResidencyError::SourceMismatch { key }, "content_mismatch"));
@@ -329,23 +334,23 @@ impl<G: Generator + 'static> Residency<G> {
         }
     }
 
-    /// 按预算卸载已离开所有滞回范围、耐久且可由当前加载器恢复的 Chunk。
+    /// 采纳耐久前缀，按预算卸载已离开所有滞回范围且可恢复的 Chunk。
     ///
-    /// 当前加载器只能重建生成基线。非零变化历史即使已经保存或载荷恢复原值，
-    /// 仍保留权威快照，直到恢复加载路径能够恢复内容与历史，不能仅凭水位卸载。
+    /// 持久实例使用已确认前缀，临时实例仅回收可重建的生成基线。
     ///
     /// # Errors
     ///
-    /// 耐久前缀不属于本次世界运行时拒绝，不卸载任何数据。
+    /// 水位违反 [`Self::observe_saved`] 的条件时拒绝，不卸载任何数据。
     pub fn evict_saved(
         &mut self,
         budget: usize,
         saved: SavedWatermark,
     ) -> Result<Vec<ChunkKey>, ResidencyError> {
-        if saved.point().run() != self.run_id() {
-            return Err(StateError::RunMismatch.into());
+        self.observe_saved(saved)?;
+        if budget == 0 {
+            return Ok(Vec::new());
         }
-        let mut candidates: Vec<_> = self
+        let mut evicted: Vec<_> = self
             .slots
             .entries
             .iter()
@@ -358,19 +363,15 @@ impl<G: Generator + 'static> Residency<G> {
                         .interests
                         .values()
                         .any(|interest| interest.retention.contains(key)))
-                .then_some((key, data.snapshot.changed_at()))
+                .then_some(key)
             })
             .collect();
-        candidates.sort_unstable_by_key(|(key, _)| (key.space().0, key.coords()));
-        let mut evicted = Vec::new();
-        for (key, changed) in candidates {
-            if evicted.len() == budget {
-                break;
-            }
-            if saved.covers(changed)? {
-                evicted.push(key);
-            }
+        let order = |key: &ChunkKey| (key.space().0, key.coords());
+        if budget < evicted.len() {
+            evicted.select_nth_unstable_by_key(budget, order);
+            evicted.truncate(budget);
         }
+        evicted.sort_unstable_by_key(order);
         self.slots.evict(&evicted)?;
         self.register_interest_changes(evicted.iter().copied());
         Ok(evicted)
