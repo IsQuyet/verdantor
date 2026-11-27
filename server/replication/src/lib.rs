@@ -19,5 +19,5 @@ pub use admission::{
 };
 pub use error::{AcceptRejected, AdmissionError, ConfigError, DisconnectReason};
 pub use limits::{AuditLimits, CacheLimits, InterestLimits, SessionLimits};
-pub use session::map_edit_publish_error;
+pub use session::{EditDispatch, EditTicket, map_edit_publish_error};
 pub use sessions::ServerSessions;

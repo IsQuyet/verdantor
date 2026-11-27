@@ -1,7 +1,7 @@
 use std::{cmp::Ordering, collections::VecDeque};
 
 use edit::{EditCommand, OpId, RevalidateError};
-use net::{EditOutcome, EditRejectReason, SendRejected, ServerControl, ServerTransport};
+use net::{EditOutcome, EditRejectReason, SendRejected, ServerControl, ServerTransport, SessionId};
 use world::{EditPublishError, Residency, ResidencyError};
 use world_state::SavedWatermark;
 use worldgen::Generator;
@@ -10,6 +10,22 @@ use crate::DisconnectReason;
 
 /// 单连接待发编辑回执队列上限，防止慢消费连接无限积累控制消息。
 const MAX_PENDING_EDIT_OUTCOMES: usize = 64;
+
+/// 后台回报凭证，绑定原始会话和操作号；会话退役后旧凭证不能发布。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditTicket {
+    pub(crate) session: SessionId,
+    pub(crate) op_id: OpId,
+}
+
+/// 编辑调度接手后的状态；延迟完成保留原操作对应的唯一回执槽。
+#[derive(Debug, Clone, Copy)]
+pub enum EditDispatch {
+    /// 操作在本次调用已完成。
+    Ready(EditOutcome),
+    /// 操作由后台准备，回报须通过原凭证进入发布屏障。
+    Deferred,
+}
 
 /// 将权威世界编辑发布错误映射为协议级拒绝原因。
 #[must_use]
@@ -30,6 +46,7 @@ pub fn map_edit_publish_error<R>(
             ResidencyError::SourceMismatch { .. } => EditRejectReason::ContentMismatch,
             ResidencyError::PublicationConflict { .. } => EditRejectReason::Conflict,
             ResidencyError::ResidencyBudget { .. }
+            | ResidencyError::GeometryBudget
             | ResidencyError::ResidentLimit { .. }
             | ResidencyError::PayloadLimit { .. } => EditRejectReason::Capacity,
             _ => EditRejectReason::InvalidContent,
@@ -57,7 +74,8 @@ pub(crate) fn apply_default_edit<G: Generator + 'static>(
 #[derive(Default)]
 pub(super) struct EditState {
     last_op_id: Option<OpId>,
-    pending_outcomes: VecDeque<(OpId, EditOutcome)>,
+    pending_outcomes: VecDeque<(OpId, Option<EditOutcome>)>,
+    in_progress: Option<EditCommand>,
     pending_watermark: Option<SavedWatermark>,
     last_sent_watermark: Option<SavedWatermark>,
 }
@@ -75,15 +93,37 @@ impl EditState {
         Ok(())
     }
 
-    pub(super) fn push_outcome(
+    pub(super) fn push_dispatch(&mut self, command: EditCommand, dispatch: EditDispatch) {
+        let outcome = match dispatch {
+            EditDispatch::Ready(outcome) => Some(outcome),
+            EditDispatch::Deferred => {
+                self.in_progress = Some(command);
+                None
+            }
+        };
+        self.pending_outcomes.push_back((command.op_id, outcome));
+    }
+
+    pub(super) const fn in_progress(&self) -> Option<&EditCommand> {
+        self.in_progress.as_ref()
+    }
+
+    pub(super) fn complete(
         &mut self,
         op_id: OpId,
         outcome: EditOutcome,
     ) -> Result<(), DisconnectReason> {
-        if self.pending_outcomes.len() >= MAX_PENDING_EDIT_OUTCOMES {
-            return Err(DisconnectReason::Capacity);
-        }
-        self.pending_outcomes.push_back((op_id, outcome));
+        let Some((_, slot)) = self
+            .pending_outcomes
+            .iter_mut()
+            .find(|(pending, slot)| *pending == op_id && slot.is_none())
+        else {
+            return Err(DisconnectReason::DeliveryInvariant(
+                "后台编辑缺少已保留的回执槽",
+            ));
+        };
+        *slot = Some(outcome);
+        self.in_progress = None;
         Ok(())
     }
 
@@ -103,7 +143,9 @@ impl EditState {
     }
 
     pub(super) fn head_outcome(&self) -> Option<OpId> {
-        self.pending_outcomes.front().map(|(op_id, _)| *op_id)
+        self.pending_outcomes
+            .front()
+            .and_then(|(op_id, outcome)| outcome.map(|_| *op_id))
     }
 
     pub(super) const fn pending_watermark(&self) -> Option<SavedWatermark> {
@@ -114,15 +156,15 @@ impl EditState {
         &mut self,
         transport: &mut dyn ServerTransport,
     ) -> Result<bool, DisconnectReason> {
-        let Some((op_id, outcome)) = self.pending_outcomes.pop_front() else {
+        let Some((op_id, Some(outcome))) = self.pending_outcomes.front().copied() else {
             return Err(DisconnectReason::DeliveryInvariant("编辑回执发送责任缺失"));
         };
         match transport.try_send_control(ServerControl::EditOutcome { op_id, outcome }) {
-            Ok(()) => Ok(true),
-            Err(SendRejected::Full(ServerControl::EditOutcome { op_id, outcome })) => {
-                self.pending_outcomes.push_front((op_id, outcome));
-                Ok(false)
+            Ok(()) => {
+                self.pending_outcomes.pop_front();
+                Ok(true)
             }
+            Err(SendRejected::Full(ServerControl::EditOutcome { .. })) => Ok(false),
             Err(SendRejected::Full(_)) => Err(DisconnectReason::DeliveryInvariant(
                 "传输归还错误的编辑回执类型",
             )),
@@ -157,6 +199,7 @@ impl EditState {
 
     pub(super) fn clear(&mut self) {
         self.pending_outcomes.clear();
+        self.in_progress = None;
         self.pending_watermark = None;
     }
 }

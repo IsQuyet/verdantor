@@ -8,7 +8,7 @@ use world_state::SavedWatermark;
 use worldgen::Generator;
 
 use crate::{
-    AdmissionControl, DisconnectReason, SessionLimits,
+    AdmissionControl, DisconnectReason, EditDispatch, EditTicket, SessionLimits,
     session::{Session, apply_default_edit},
 };
 
@@ -85,6 +85,22 @@ impl ServerSessions {
         clock: &mut impl FnMut() -> Instant,
         mut handle_edit: impl FnMut(&mut Residency<G>, &EditCommand) -> EditOutcome,
     ) {
+        self.receive_requests_with_dispatch(
+            residency,
+            budget_per_connection,
+            clock,
+            |world, _, command| EditDispatch::Ready(handle_edit(world, command)),
+        );
+    }
+
+    /// 接纳编辑并提供后台回报凭证；返回延迟时为本操作保留有界回执槽。
+    pub fn receive_requests_with_dispatch<G: Generator + 'static>(
+        &mut self,
+        residency: &mut Residency<G>,
+        budget_per_connection: usize,
+        clock: &mut impl FnMut() -> Instant,
+        mut handle_edit: impl FnMut(&mut Residency<G>, EditTicket, &EditCommand) -> EditDispatch,
+    ) {
         for session in &mut self.sessions {
             if let Err(reason) = session.requests_with_edits(
                 residency,
@@ -96,6 +112,27 @@ impl ServerSessions {
             ) {
                 session.disconnect(reason, residency);
             }
+        }
+    }
+
+    /// 在模拟线程按原会话和操作凭证完成后台编辑。
+    ///
+    /// 旧凭证直接丢弃；兴趣已改变时产生拒绝回执，均不调用发布回调。返回延迟可保留槽位重试。
+    pub fn complete_edit<G: Generator + 'static>(
+        &mut self,
+        ticket: EditTicket,
+        residency: &mut Residency<G>,
+        finish: impl FnOnce(&mut Residency<G>, &EditCommand) -> EditDispatch,
+    ) {
+        let Some(session) = self
+            .sessions
+            .iter_mut()
+            .find(|session| session.holds_edit(ticket))
+        else {
+            return;
+        };
+        if let Err(reason) = session.finish_edit(ticket, residency, finish) {
+            session.disconnect(reason, residency);
         }
     }
 

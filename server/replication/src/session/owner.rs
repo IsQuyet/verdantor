@@ -2,7 +2,8 @@ use std::{collections::BTreeMap, num::NonZeroU64, time::Instant};
 
 use edit::EditCommand;
 use net::{
-    AuditId, ClientControl, EditOutcome, ReceiveError, ServerTransport, SessionId, SubscriptionId,
+    AuditId, ClientControl, EditOutcome, EditRejectReason, ReceiveError, ServerTransport,
+    SessionId, SubscriptionId,
 };
 use space::{ChunkKey, ChunkRange, VoxelBox};
 use world::{InterestId, Residency};
@@ -12,7 +13,10 @@ use worldgen::Generator;
 #[cfg(test)]
 use super::edit::apply_default_edit;
 use super::{
-    delivery::Delivery, edit::EditState, interest::InterestState, preparation::PreparationTicket,
+    delivery::Delivery,
+    edit::{EditDispatch, EditState, EditTicket},
+    interest::InterestState,
+    preparation::PreparationTicket,
     scheduling::SendScheduler,
 };
 
@@ -142,7 +146,7 @@ impl Session {
             limits,
             budget,
             clock,
-            &mut apply_default_edit,
+            &mut |world, _, command| EditDispatch::Ready(apply_default_edit(world, command)),
         )
     }
 
@@ -153,7 +157,7 @@ impl Session {
         limits: SessionLimits,
         budget: usize,
         clock: &mut impl FnMut() -> Instant,
-        handle_edit: &mut impl FnMut(&mut Residency<G>, &EditCommand) -> EditOutcome,
+        handle_edit: &mut impl FnMut(&mut Residency<G>, EditTicket, &EditCommand) -> EditDispatch,
     ) -> Result<(), DisconnectReason> {
         if self.connection.is_none() {
             return Ok(());
@@ -198,19 +202,64 @@ impl Session {
                     return Err(DisconnectReason::Capacity);
                 }
                 self.edit.accept_op(command.op_id)?;
-                let outcome = match command.scope() {
-                    Ok(scope) => match scope.chunks().find(|&key| !self.wants_active(key)) {
-                        None => handle_edit(residency, &command),
-                        Some(key) => EditOutcome::Rejected(net::EditRejectReason::NotResident(key)),
-                    },
-                    Err(error) => EditOutcome::Rejected(error.kind().into()),
+                let ticket = EditTicket {
+                    session: self.id,
+                    op_id: command.op_id,
                 };
-                self.edit.push_outcome(command.op_id, outcome)?;
+                let dispatch = if let Some(reason) = self.edit_rejection(&command) {
+                    EditDispatch::Ready(EditOutcome::Rejected(reason))
+                } else if self.edit.in_progress().is_some() {
+                    // 同会话后续操作不得越过未完成的操作，其拒绝回执仍按顺序排队。
+                    EditDispatch::Ready(EditOutcome::Rejected(EditRejectReason::Backpressure))
+                } else {
+                    handle_edit(residency, ticket, &command)
+                };
+                self.edit.push_dispatch(command, dispatch);
                 continue;
             }
             let now = clock();
             self.check_batch_deadlines(limits, now)?;
             self.interest_control(&control, residency, next_interest, limits, now)?;
+        }
+        Ok(())
+    }
+
+    fn edit_rejection(&self, command: &EditCommand) -> Option<EditRejectReason> {
+        match command.scope() {
+            Ok(scope) => scope
+                .chunks()
+                .find(|&key| !self.wants_active(key))
+                .map(EditRejectReason::NotResident),
+            Err(error) => Some(error.kind().into()),
+        }
+    }
+
+    pub(crate) fn holds_edit(&self, ticket: EditTicket) -> bool {
+        self.id == ticket.session
+            && self.connection.is_some()
+            && self
+                .edit
+                .in_progress()
+                .is_some_and(|command| command.op_id == ticket.op_id)
+    }
+
+    pub(crate) fn finish_edit<G: Generator + 'static>(
+        &mut self,
+        ticket: EditTicket,
+        residency: &mut Residency<G>,
+        finish: impl FnOnce(&mut Residency<G>, &EditCommand) -> EditDispatch,
+    ) -> Result<(), DisconnectReason> {
+        let command = self
+            .edit
+            .in_progress()
+            .ok_or(DisconnectReason::DeliveryInvariant("缺少后台编辑请求"))?;
+        let outcome = if let Some(reason) = self.edit_rejection(command) {
+            EditDispatch::Ready(EditOutcome::Rejected(reason))
+        } else {
+            finish(residency, command)
+        };
+        if let EditDispatch::Ready(outcome) = outcome {
+            self.edit.complete(ticket.op_id, outcome)?;
         }
         Ok(())
     }

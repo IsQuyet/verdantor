@@ -339,3 +339,112 @@ fn full_outcome_queue_rejects_before_invoking_edit_handler() {
         Some(ConnectionEnd::Disconnected(DisconnectReason::Capacity))
     ));
 }
+
+// 后台回报保留有序槽；后续操作不先发布，兴趣取消后原凭证只回报拒绝。
+#[test]
+fn deferred_receipts_preserve_order_and_recheck_interest() {
+    use crate::EditDispatch;
+    let now = Instant::now();
+    let (_, stone, mut world, mut sessions, guard) = edit_fixture();
+    let (mut client, server) = local_connection(transport_limits());
+    let receipt = guard.acceptor().accept(server).unwrap();
+    sessions.accept_queued(&guard.control());
+    let key = ChunkKey::new(SpaceId(0), [0, 0, 0]).unwrap();
+    let bounds = VoxelBox::new(key.origin(), RegionId::from(key).max_inclusive()).unwrap();
+    let subscription = SubscriptionId::new(receipt.session(), NonZeroU64::MIN);
+    client
+        .try_send(ClientControl::Subscribe {
+            subscription,
+            request: request(bounds, 0, 1),
+        })
+        .unwrap();
+    let second = OpId::FIRST.next().unwrap();
+    for op_id in [OpId::FIRST, second] {
+        client
+            .try_send(ClientControl::SubmitEdit(EditCommand::place_voxel(
+                op_id,
+                key.origin(),
+                EditContent::Block(stone),
+                Precondition::None,
+            )))
+            .unwrap();
+    }
+    let mut ticket = None;
+    sessions.receive_requests_with_dispatch(&mut world, 8, &mut || now, |_, next, _| {
+        assert!(ticket.replace(next).is_none());
+        EditDispatch::Deferred
+    });
+    sessions.supply(&mut world, 16, &mut || now);
+    while let Ok(message) = client.try_receive_control(RECEIVE_LIMITS) {
+        assert!(!matches!(message, ServerControl::EditOutcome { .. }));
+    }
+    client
+        .try_send(ClientControl::Cancel(subscription))
+        .unwrap();
+    sessions.receive_requests(&mut world, 8, &mut || now);
+    let ticket = ticket.unwrap();
+    let at = world.published_at();
+    for _ in 0..2 {
+        sessions.complete_edit(ticket, &mut world, |_, _| {
+            panic!("撤销或重复完成均不得执行编辑")
+        });
+    }
+    sessions.supply(&mut world, 16, &mut || now);
+    for (op_id, reason) in [
+        (OpId::FIRST, EditRejectReason::NotResident(key)),
+        (second, EditRejectReason::Backpressure),
+    ] {
+        assert_eq!(
+            client.try_receive_control(RECEIVE_LIMITS).unwrap(),
+            ServerControl::EditOutcome {
+                op_id,
+                outcome: EditOutcome::Rejected(reason)
+            }
+        );
+    }
+    assert!(matches!(
+        client.try_receive_control(RECEIVE_LIMITS),
+        Err(net::ReceiveError::Empty)
+    ));
+    assert_eq!(world.published_at(), at);
+}
+
+// 会话退役会丢弃后台槽，迟到凭证没有执行回调的资格。
+#[test]
+fn deferred_ticket_cannot_publish_after_connection_retirement() {
+    let now = Instant::now();
+    let (_, stone, mut world, mut sessions, guard) = edit_fixture();
+    let (mut client, server) = local_connection(transport_limits());
+    let receipt = guard.acceptor().accept(server).unwrap();
+    sessions.accept_queued(&guard.control());
+    let key = ChunkKey::new(SpaceId(0), [0, 0, 0]).unwrap();
+    let bounds = VoxelBox::new(key.origin(), RegionId::from(key).max_inclusive()).unwrap();
+    client
+        .try_send(ClientControl::Subscribe {
+            subscription: SubscriptionId::new(receipt.session(), NonZeroU64::MIN),
+            request: request(bounds, 0, 1),
+        })
+        .unwrap();
+    client
+        .try_send(ClientControl::SubmitEdit(EditCommand::place_voxel(
+            OpId::FIRST,
+            key.origin(),
+            EditContent::Block(stone),
+            Precondition::None,
+        )))
+        .unwrap();
+    let mut ticket = None;
+    sessions.receive_requests_with_dispatch(&mut world, 8, &mut || now, |_, next, _| {
+        ticket = Some(next);
+        crate::EditDispatch::Deferred
+    });
+    drop(client);
+    sessions.receive_requests(&mut world, 8, &mut || now);
+    sessions.complete_edit(ticket.unwrap(), &mut world, |_, _| {
+        panic!("退役会话不能提交")
+    });
+    assert!(matches!(
+        receipt.end(),
+        Some(ConnectionEnd::Disconnected(DisconnectReason::PeerClosed))
+    ));
+}
