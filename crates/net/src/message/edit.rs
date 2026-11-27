@@ -1,3 +1,4 @@
+use edit::EditErrorKind;
 use space::ChunkKey;
 use world_state::CommitPoint;
 
@@ -6,7 +7,7 @@ use world_state::CommitPoint;
 pub enum EditRejectReason {
     /// 目标或前置条件所在区域当前未驻留。
     NotResident(ChunkKey),
-    /// 命令包含未知内容编号或空放置目标。
+    /// 命令的空间、形状、体积或内容不合法。
     InvalidContent,
     /// 目标列已存在内容，放置不会隐式覆盖。
     TargetOccupied,
@@ -24,6 +25,19 @@ pub enum EditRejectReason {
     SaveFault,
     /// 客户端或区域内容身份与服务端运行不匹配。
     ContentMismatch,
+}
+
+impl From<EditErrorKind> for EditRejectReason {
+    fn from(value: EditErrorKind) -> Self {
+        match value {
+            EditErrorKind::NotResident(key) => Self::NotResident(key),
+            EditErrorKind::ContentMismatch => Self::ContentMismatch,
+            EditErrorKind::InvalidCommand => Self::InvalidContent,
+            EditErrorKind::TargetOccupied => Self::TargetOccupied,
+            EditErrorKind::CoexistenceConflict => Self::CoexistenceConflict,
+            EditErrorKind::PreconditionFailed => Self::PreconditionFailed,
+        }
+    }
 }
 
 /// 服务端对单条编辑请求的权威处理结论。
