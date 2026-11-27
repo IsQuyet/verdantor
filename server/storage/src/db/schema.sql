@@ -1,6 +1,7 @@
 CREATE TABLE meta (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     format_version INTEGER NOT NULL,
+    format_fingerprint BLOB NOT NULL CHECK (length(format_fingerprint) = 32),
     world_id BLOB NOT NULL CHECK (length(world_id) = 16),
     generator_format TEXT NOT NULL,
     generator_spec BLOB NOT NULL CHECK (length(generator_spec) <= 65536),
@@ -48,6 +49,8 @@ CREATE TABLE chunk_state (
     liquid_version BLOB NOT NULL CHECK (length(liquid_version) = 8),
     changed BLOB NOT NULL CHECK (length(changed) = 8),
     base_hash BLOB NOT NULL CHECK (length(base_hash) = 32),
+    history_epoch BLOB NOT NULL CHECK (length(history_epoch) = 8),
+    brick_history BLOB NOT NULL,
     PRIMARY KEY (space_id, cx, cy, cz)
 ) WITHOUT ROWID, STRICT;
 

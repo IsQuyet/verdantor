@@ -12,6 +12,12 @@ const PALETTE: u8 = 1;
 const DIRECT: u8 = 2;
 const DIRECT_THRESHOLD: usize = 256;
 
+pub(super) fn update_schema(hash: &mut blake3::Hasher) {
+    hash.update(b"palette:tag,uleb32-count,uleb32-first-occurrence,lsb-packed;direct:u32le\0");
+    hash.update(&[UNIFORM, PALETTE, DIRECT]);
+    hash.update(&(DIRECT_THRESHOLD as u64).to_le_bytes());
+}
+
 pub(super) fn encode(out: &mut Vec<u8>, ids: &[u32; BRICK_VOLUME]) {
     if ids.iter().all(|&id| id == ids[0]) {
         out.push(UNIFORM);

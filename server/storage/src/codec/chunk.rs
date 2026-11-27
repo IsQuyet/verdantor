@@ -9,6 +9,17 @@ const VERSION: u8 = 1;
 pub(crate) const COLUMNS: [ColumnKind; 3] =
     [ColumnKind::Natural, ColumnKind::Block, ColumnKind::Liquid];
 
+pub(crate) fn update_schema(hash: &mut blake3::Hasher) {
+    hash.update(b"chunk-column:version-u8,mask-u64le,brick-xyz-fastest;natural-only-density;record:blake3,zstd\0");
+    hash.update(&[VERSION, space::CHUNK_LEVEL, space::BRICK_LEVEL]);
+    for column in COLUMNS {
+        hash.update(&(column.index() as u64).to_le_bytes());
+    }
+    palette::update_schema(hash);
+    density::update_schema(hash);
+    hash.update(super::history::SCHEMA);
+}
+
 pub(crate) trait Numbering {
     fn persistent(&self, column: ColumnKind, runtime: u16) -> Option<u32>;
     fn runtime(&self, column: ColumnKind, persistent: u32) -> Option<u16>;
@@ -323,9 +334,50 @@ mod tests {
             NaturalSample::new(NaturalId(0), 150).unwrap(),
         );
         editor.set_block(ChunkIndex::new(1).unwrap(), BlockId(7));
-        let actual = Delta::between(&base, &editor.finish())
-            .chunk(&Identity)
+        let edited = editor.finish();
+        let delta = Delta::between(&base, &edited);
+        let actual = delta.chunk(&Identity).unwrap();
+        let natural = [VERSION, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 3, 0, 0, 150];
+        let mut block = vec![VERSION, 1, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 7, 2];
+        block.extend([0; 63]);
+        assert_eq!(
+            delta
+                .column(ColumnKind::Natural, &Identity)
+                .unwrap()
+                .unwrap(),
+            natural
+        );
+        assert_eq!(
+            delta.column(ColumnKind::Block, &Identity).unwrap().unwrap(),
+            block
+        );
+        assert_eq!(delta.column(ColumnKind::Liquid, &Identity).unwrap(), None);
+        let mut liquid_editor = base.edit();
+        liquid_editor.replace_liquid_brick(
+            BrickPosition::new(63).unwrap(),
+            PaletteBrick::from_array(&[LiquidId(300); BRICK_VOLUME]),
+        );
+        let wet = liquid_editor.finish();
+        let encoded = Delta::between(&base, &wet)
+            .column(ColumnKind::Liquid, &Identity)
+            .unwrap()
             .unwrap();
+        let liquid = [VERSION, 0, 0, 0, 0, 0, 0, 0, 128, 0, 1, 172, 2];
+        assert_eq!(encoded, liquid);
+        for (column, fixture, want) in [
+            (ColumnKind::Natural, natural.as_slice(), &edited),
+            (ColumnKind::Block, block.as_slice(), &edited),
+            (ColumnKind::Liquid, liquid.as_slice(), &wet),
+        ] {
+            let mut columns = [None; 3];
+            columns[column.index()] = Some(fixture);
+            let restored = apply_columns(&base, columns, &Identity).unwrap();
+            assert_eq!(want.differing_bricks(&restored)[column.index()], 0);
+            for length in 0..fixture.len() {
+                columns[column.index()] = Some(&fixture[..length]);
+                assert!(apply_columns(&base, columns, &Identity).is_err());
+            }
+        }
         let mut expected = vec![VERSION];
         expected.extend([1, 0, 0, 0, 0, 0, 0, 0]);
         expected.extend([0, 1, 0, 2, 3, 0, 0, 150]);

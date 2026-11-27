@@ -14,6 +14,22 @@ const MASK_BYTES: usize = BRICK_VOLUME / 8;
 const SPARSE_LIMIT: usize = MASK_BYTES / 2;
 const DENSE_LIMIT: usize = BRICK_VOLUME - MASK_BYTES;
 
+pub(super) fn update_schema(hash: &mut blake3::Hasher) {
+    hash.update(b"density:tag,uleb32-length,u8-values;sparse:u16le-positions;bitmap:lsb\0");
+    hash.update(&[
+        DEFAULT,
+        CONSTANT,
+        SPARSE,
+        BITMAP,
+        DENSE,
+        NaturalSample::SURFACE,
+        NaturalSample::UNITS_PER_VOXEL,
+    ]);
+    for value in [MASK_BYTES, SPARSE_LIMIT, DENSE_LIMIT] {
+        hash.update(&(value as u64).to_le_bytes());
+    }
+}
+
 pub(super) fn encode(out: &mut Vec<u8>, samples: &[NaturalSample; BRICK_VOLUME]) {
     let mut mask = [0_u8; MASK_BYTES];
     let mut positions = Vec::new();

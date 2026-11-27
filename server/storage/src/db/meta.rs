@@ -15,8 +15,17 @@ use crate::{
 
 use super::{Numbers, connection::create_schema, numbering, region};
 
-/// 当前世界存档模式的格式版本，旧版本需要显式迁移。
-pub const FORMAT_VERSION: i64 = 1;
+/// 当前世界存档格式版本；打开其他版本时直接拒绝。
+pub const FORMAT_VERSION: i64 = 2;
+
+fn format_fingerprint() -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"Verdantor.WorldStore.Format\0");
+    hash.update(&FORMAT_VERSION.to_le_bytes());
+    hash.update(include_bytes!("schema.sql"));
+    crate::codec::update_schema(&mut hash);
+    *hash.finalize().as_bytes()
+}
 
 struct Meta {
     point: CommitPoint,
@@ -123,11 +132,14 @@ fn read_metadata(
     if found != FORMAT_VERSION {
         return Err(StorageError::UnsupportedVersion { found });
     }
-    let mut statement = tx.prepare("SELECT world_id, run_epoch, saved, generator_format, generator_spec, generation_id, content_id FROM meta WHERE singleton=1")?;
+    let mut statement = tx.prepare("SELECT world_id, run_epoch, saved, generator_format, generator_spec, generation_id, content_id, format_fingerprint FROM meta WHERE singleton=1")?;
     let mut rows = statement.query([])?;
     let row = rows
         .next()?
         .ok_or(StorageError::Invalid("缺少世界元数据"))?;
+    if row.get::<_, [u8; 32]>(7)? != format_fingerprint() {
+        return Err(StorageError::Invalid("存档格式模式指纹不匹配"));
+    }
     let meta = Meta {
         point: point_from_row(row)?,
         generator: GeneratorSpec::new(row.get::<_, String>(3)?, row.get::<_, Vec<u8>>(4)?)?,
@@ -163,9 +175,9 @@ fn write_metadata(
     let run = point.run();
     let generation = world_generation(&source.spaces, &source.generations, &source.generator)?;
     tx.execute(
-        "INSERT INTO meta (singleton,format_version,world_id,generator_format,generator_spec,generation_id,content_id,run_epoch,saved) VALUES (1,?1,?2,?3,?4,?5,?6,?7,?8)
+        "INSERT INTO meta (singleton,format_version,format_fingerprint,world_id,generator_format,generator_spec,generation_id,content_id,run_epoch,saved) VALUES (1,?1,?2,?3,?4,?5,?6,?7,?8,?9)
          ON CONFLICT(singleton) DO UPDATE SET generation_id=excluded.generation_id, content_id=excluded.content_id, run_epoch=excluded.run_epoch",
-        params![FORMAT_VERSION, run.world.uuid().as_bytes(), source.generator.format(), source.generator.bytes(), generation.bytes(), source.content.id().bytes(), run.epoch.value().to_le_bytes(), point.seq().value().to_le_bytes()],
+        params![FORMAT_VERSION, format_fingerprint(), run.world.uuid().as_bytes(), source.generator.format(), source.generator.bytes(), generation.bytes(), source.content.id().bytes(), run.epoch.value().to_le_bytes(), point.seq().value().to_le_bytes()],
     )?;
     let mut stmt = tx.prepare("INSERT INTO spaces VALUES (?1,?2,?3,?4) ON CONFLICT(space_id) DO UPDATE SET generation_id=excluded.generation_id")?;
     for space in &source.spaces {
@@ -211,4 +223,20 @@ pub(crate) fn set_saved(tx: &Transaction<'_>, point: CommitPoint) -> Result<(), 
         return Err(StorageError::WorldMismatch);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 数据库模式和按列编码的声明共同绑定到当前的格式指纹。
+    #[test]
+    fn schema_fingerprint_is_frozen() {
+        assert_eq!(
+            blake3::Hash::from_bytes(format_fingerprint())
+                .to_hex()
+                .as_str(),
+            "fc20f1b1ba6fbeaadc8085f8cb1f7f64d7ef2bf4588b73f1281fea0bb0bb700d"
+        );
+    }
 }

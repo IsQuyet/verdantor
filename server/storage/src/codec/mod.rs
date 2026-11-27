@@ -3,11 +3,14 @@
 mod chunk;
 mod density;
 mod error;
+mod history;
 mod palette;
 mod record;
 mod wire;
 
+pub(crate) use chunk::update_schema;
 pub(crate) use chunk::{COLUMNS, Delta, Numbering, apply_columns};
 pub(crate) use error::CodecError;
 use error::Result;
+pub(crate) use history::{decode as decode_history, encode as encode_history};
 pub(crate) use record::{seal, unseal};

@@ -1,11 +1,11 @@
 use rusqlite::Connection;
 use storage::{FORMAT_VERSION, SaveLimits, StorageError, WorldStore};
 use voxel::{ChunkData, ChunkIndex, VoxelSample};
-use world_state::{ColumnVersion, RunEpoch};
+use world_state::{BrickChanges, ChunkSnapshot, ColumnVersion, RunEpoch};
 
 use super::fixtures::{
     SPACE_A, SPACE_B, WAIT, baseline, bind, compiled, count, creation, edit, key, load, open,
-    publish, snapshot,
+    publish,
 };
 
 // 冷启继承耐久序号；一个跨空间批次的差异列及其状态同水位提交。
@@ -81,14 +81,42 @@ fn returning_to_baseline_removes_delta_and_retains_state() {
     let mut world = open(temp.path(), true, &content);
     let key = key(SPACE_B);
     let first = world.published.next().unwrap();
-    publish(&world, first, vec![edit(&world, &content, key, first)]);
+    let payload = edit(&world, &content, key, first);
+    let base = baseline(&content);
+    let masks = base.data().differing_bricks(payload.data().data());
+    let history = BrickChanges::BASELINE.advanced(first.seq(), masks).unwrap();
+    let changed = ChunkSnapshot::new(
+        key,
+        payload.generation(),
+        payload.data().clone(),
+        payload.column_versions(),
+        first,
+        history.clone(),
+    )
+    .unwrap();
+    publish(&world, first, vec![changed.clone()]);
     assert!(world.save.wait_for(first, WAIT).unwrap());
-    let second = first.next().unwrap();
-    publish(
-        &world,
-        second,
-        vec![snapshot(&world, key, second, baseline(&content))],
+    assert_eq!(
+        load(&world, &content, key).revision_id(),
+        changed.revision_id()
     );
+
+    let second = first.next().unwrap();
+    let restored = ChunkSnapshot::new(
+        key,
+        payload.generation(),
+        base,
+        [ColumnVersion::from_commit(second.seq()); 3],
+        second,
+        history.advanced(second.seq(), masks).unwrap(),
+    )
+    .unwrap();
+    publish(&world, second, vec![restored.clone()]);
+    assert!(world.save.wait_for(second, WAIT).unwrap());
+    let actual = load(&world, &content, key);
+    assert_eq!(actual.column_versions(), restored.column_versions());
+    assert_eq!(actual.brick_changes(), restored.brick_changes());
+    assert_eq!(actual.revision_id(), restored.revision_id());
     world.store.shutdown().unwrap();
     let read = Connection::open(temp.path().join("world.store")).unwrap();
     assert_eq!(count(&read, "SELECT count(*) FROM chunk_state"), 1);
@@ -96,8 +124,9 @@ fn returning_to_baseline_removes_delta_and_retains_state() {
     drop(read);
     let mut world = open(temp.path(), false, &content);
     let actual = load(&world, &content, key);
-    assert_eq!(actual.column_versions(), [ColumnVersion::BASELINE; 3]);
+    assert_eq!(actual.column_versions(), restored.column_versions());
     assert_eq!(actual.changed_at().seq(), second.seq());
+    assert_eq!(*actual.brick_changes(), BrickChanges::uniform(second.seq()));
     assert_eq!(
         actual
             .data()
@@ -205,6 +234,62 @@ fn persistent_ids(directory: &std::path::Path) -> [u32; 3] {
             "SELECT min(number) FROM liquid_table WHERE name='test:water'",
         ),
     ]
+}
+
+// 先检查旧格式的版本号，即使旧表中没有新格式的指纹字段也明确拒绝。
+#[test]
+fn version_one_without_fingerprint_is_rejected() {
+    let temp = tempfile::tempdir().unwrap();
+    let content = compiled(false);
+    let db = Connection::open(temp.path().join("world.store")).unwrap();
+    db.execute_batch(
+        "PRAGMA application_id=1447318359;
+         PRAGMA page_size=4096;
+         CREATE TABLE meta (singleton INTEGER PRIMARY KEY, format_version INTEGER NOT NULL);
+         INSERT INTO meta VALUES (1,1);",
+    )
+    .unwrap();
+    drop(db);
+    let result =
+        WorldStore::open_or_create(temp.path(), None, content, SaveLimits::default(), bind);
+    assert!(matches!(
+        result,
+        Err(StorageError::UnsupportedVersion { found: 1 })
+    ));
+}
+
+// 版本号相同也须校验格式指纹；拒绝时保留冷启世代。
+#[test]
+fn mismatched_format_fingerprint_is_rejected_without_advancing_epoch() {
+    let temp = tempfile::tempdir().unwrap();
+    let content = compiled(false);
+    let mut world = open(temp.path(), true, &content);
+    world.store.shutdown().unwrap();
+    let db = Connection::open(temp.path().join("world.store")).unwrap();
+    let fingerprint: [u8; 32] = db
+        .query_row("SELECT format_fingerprint FROM meta", [], |row| row.get(0))
+        .unwrap();
+    let mut wrong = fingerprint;
+    wrong[0] ^= 1;
+    db.execute("UPDATE meta SET format_fingerprint=?1", [wrong])
+        .unwrap();
+    let result = WorldStore::open_or_create(
+        temp.path(),
+        None,
+        content.clone(),
+        SaveLimits::default(),
+        bind,
+    );
+    assert!(matches!(
+        result,
+        Err(StorageError::Invalid("存档格式模式指纹不匹配"))
+    ));
+    db.execute("UPDATE meta SET format_fingerprint=?1", [fingerprint])
+        .unwrap();
+    drop(db);
+    let mut world = open(temp.path(), false, &content);
+    assert_eq!(world.run.epoch, RunEpoch::FIRST.next().unwrap());
+    world.store.shutdown().unwrap();
 }
 
 // 拒绝未知的世界格式版本，且拒绝不推进元数据的运行世代。

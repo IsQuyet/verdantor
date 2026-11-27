@@ -1,16 +1,18 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, num::NonZeroU64};
 
 use content::ContentChunk;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use space::{ChunkKey, SpaceId};
 use voxel::ChunkIndex;
 use world_state::{
-    BrickChanges, ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId,
+    BrickChanges, ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch,
 };
 
 use crate::{
     BaselineProvider, StorageError,
-    codec::{COLUMNS, Delta, Numbering, apply_columns, seal, unseal},
+    codec::{
+        COLUMNS, Delta, Numbering, apply_columns, decode_history, encode_history, seal, unseal,
+    },
     identity::Source,
 };
 
@@ -22,6 +24,8 @@ struct RowState {
     versions: [u64; 3],
     changed: u64,
     baseline: [u8; 32],
+    epoch: RunEpoch,
+    history: BrickChanges,
 }
 
 pub(crate) fn load(
@@ -61,8 +65,17 @@ pub(crate) fn load(
             baseline,
         ));
     };
-    if state.changed > observed.seq().value() || state.versions.map(|v| v != 0) != presence {
-        return Err(StorageError::Invalid("Chunk 状态越过水位或与差异列不一致"));
+    if state.changed > observed.seq().value()
+        || state.epoch.value() > observed.run().epoch.value()
+        || state
+            .versions
+            .into_iter()
+            .zip(presence)
+            .any(|(version, delta)| delta && version == 0)
+    {
+        return Err(StorageError::Invalid(
+            "Chunk 状态越过水位或差异列缺少发布版本",
+        ));
     }
     verify_baseline(numbers, key, &baseline, &state)?;
     let data = if presence == [false; 3] {
@@ -77,7 +90,12 @@ pub(crate) fn load(
             .map_err(|(index, source)| StorageError::Content { key, index, source })?
     };
     let seq = CommitSeq::new(state.changed);
-    // 旧运行的细粒度观察失效。冷启用区域耐久切点作为本世代共同的 Brick 复核锚点。
+    // 同世代恢复须保留逐槽位历史；冷启使用区域耐久切点作为新世代的共同锚点。
+    let history = if state.epoch == observed.run().epoch {
+        state.history
+    } else {
+        BrickChanges::uniform(seq)
+    };
     Ok(ChunkSnapshot::new(
         key,
         generation,
@@ -86,7 +104,7 @@ pub(crate) fn load(
             .versions
             .map(|v| ColumnVersion::from_commit(CommitSeq::new(v))),
         CommitPoint::new(observed.run(), seq),
-        BrickChanges::uniform(seq),
+        history,
     )?)
 }
 
@@ -122,27 +140,31 @@ fn key_params(key: ChunkKey) -> [i64; 4] {
 }
 
 fn state(db: &Connection, key: ChunkKey) -> Result<Option<RowState>, StorageError> {
-    let mut stmt = db.prepare_cached("SELECT natural_version,block_version,liquid_version,changed,base_hash FROM chunk_state WHERE space_id=?1 AND cx=?2 AND cy=?3 AND cz=?4")?;
-    let state = stmt
-        .query_row(key_params(key), |r| {
-            Ok(RowState {
-                versions: [
-                    u64::from_le_bytes(r.get(0)?),
-                    u64::from_le_bytes(r.get(1)?),
-                    u64::from_le_bytes(r.get(2)?),
-                ],
-                changed: u64::from_le_bytes(r.get(3)?),
-                baseline: r.get(4)?,
-            })
-        })
-        .optional()?;
-    if state
-        .as_ref()
-        .is_some_and(|s| s.changed == 0 || s.versions.iter().any(|&v| v > s.changed))
-    {
+    let mut stmt = db.prepare_cached("SELECT natural_version,block_version,liquid_version,changed,base_hash,history_epoch,brick_history FROM chunk_state WHERE space_id=?1 AND cx=?2 AND cy=?3 AND cz=?4")?;
+    let mut rows = stmt.query(key_params(key))?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let versions = [
+        u64::from_le_bytes(row.get(0)?),
+        u64::from_le_bytes(row.get(1)?),
+        u64::from_le_bytes(row.get(2)?),
+    ];
+    let changed = u64::from_le_bytes(row.get(3)?);
+    if changed == 0 || versions.iter().any(|&version| version > changed) {
         return Err(StorageError::Invalid("非法 Chunk 状态序号"));
     }
-    Ok(state)
+    let epoch = NonZeroU64::new(u64::from_le_bytes(row.get(5)?))
+        .map(RunEpoch::new)
+        .ok_or(StorageError::Invalid("非法区块历史世代"))?;
+    let history = row.get_ref(6)?.as_blob().map_err(rusqlite::Error::from)?;
+    Ok(Some(RowState {
+        versions,
+        changed,
+        baseline: row.get(4)?,
+        epoch,
+        history: decode_history(history, changed)?,
+    }))
 }
 
 fn baseline_hash(numbers: &Numbers, baseline: &ContentChunk) -> Result<[u8; 32], StorageError> {
@@ -240,18 +262,20 @@ fn prepare(
     let previous = state(db, key)?;
     let fingerprint = baseline_hash(numbers, &baseline)?;
     if previous.as_ref().is_some_and(|prior| {
-        prior.baseline != fingerprint || prior.changed > snapshot.changed_at().seq().value()
+        prior.baseline != fingerprint
+            || prior.changed > snapshot.changed_at().seq().value()
+            || prior.epoch.value() > snapshot.changed_at().run().epoch.value()
     }) {
         return Err(StorageError::SourceMismatch(key));
     }
     let delta = Delta::between(baseline.data(), snapshot.data().data());
-    let mut versions = snapshot.column_versions().map(ColumnVersion::value);
+    let versions = snapshot.column_versions().map(ColumnVersion::value);
     let mut deltas = std::array::from_fn(|_| DeltaWrite::Keep);
     for column in COLUMNS {
         let i = column.index();
         let old = previous.as_ref().map_or(0, |s| s.versions[i]);
         if delta.masks[i] == 0 {
-            versions[i] = 0;
+            // 覆盖行只保存载荷差异；列发布版本和历史在状态行原样保留。
             if old != 0 {
                 deltas[i] = DeltaWrite::Remove;
             }
@@ -273,6 +297,8 @@ fn prepare(
             versions,
             changed: snapshot.changed_at().seq().value(),
             baseline: fingerprint,
+            epoch: snapshot.changed_at().run().epoch,
+            history: snapshot.brick_changes().clone(),
         },
         deltas,
     })
@@ -281,9 +307,9 @@ fn prepare(
 fn write_row(tx: &Transaction<'_>, row: Prepared) -> Result<(), StorageError> {
     let [space, cx, cy, cz] = key_params(row.key);
     let [natural, block, liquid] = row.state.versions.map(u64::to_le_bytes);
-    tx.prepare_cached("INSERT INTO chunk_state VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
-        ON CONFLICT(space_id,cx,cy,cz) DO UPDATE SET natural_version=excluded.natural_version,block_version=excluded.block_version,liquid_version=excluded.liquid_version,changed=excluded.changed")?
-        .execute(params![space,cx,cy,cz,natural,block,liquid,row.state.changed.to_le_bytes(),row.state.baseline])?;
+    tx.prepare_cached("INSERT INTO chunk_state (space_id,cx,cy,cz,natural_version,block_version,liquid_version,changed,base_hash,history_epoch,brick_history) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+        ON CONFLICT(space_id,cx,cy,cz) DO UPDATE SET natural_version=excluded.natural_version,block_version=excluded.block_version,liquid_version=excluded.liquid_version,changed=excluded.changed,history_epoch=excluded.history_epoch,brick_history=excluded.brick_history")?
+        .execute(params![space,cx,cy,cz,natural,block,liquid,row.state.changed.to_le_bytes(),row.state.baseline,row.state.epoch.value().to_le_bytes(),encode_history(&row.state.history)])?;
     for (i, change) in (0_u8..).zip(row.deltas) {
         match change {
             DeltaWrite::Keep => {}
