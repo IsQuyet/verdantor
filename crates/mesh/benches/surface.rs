@@ -22,9 +22,19 @@ enum Fixture {
 
 mod support;
 
+#[cfg(not(feature = "tracy"))]
+fn main() {
+    run();
+}
+
+#[cfg(feature = "tracy")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(feature = "tracy")]
     support::install_tracy()?;
+    run();
+    Ok(())
+}
+
+fn run() {
     for fixture in [Fixture::Air, Fixture::Rock, Fixture::Plane, Fixture::Cavity] {
         let input = neighborhood(fixture);
         let mut scratch = SurfaceScratch::default();
@@ -47,7 +57,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     divan::main();
-    Ok(())
 }
 
 fn report(fixture: Fixture, input: &ChunkNeighborhood, scratch_bytes: usize, mesh: &NaturalMesh) {

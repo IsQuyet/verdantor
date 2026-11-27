@@ -40,9 +40,19 @@ enum ContactFixture {
 
 mod support;
 
+#[cfg(not(feature = "tracy"))]
+fn main() {
+    run();
+}
+
+#[cfg(feature = "tracy")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(feature = "tracy")]
     support::install_tracy()?;
+    run();
+    Ok(())
+}
+
+fn run() {
     for fixture in [
         Fixture::Air,
         Fixture::Solid,
@@ -63,7 +73,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     divan::main();
-    Ok(())
 }
 
 fn content() -> Arc<content::CompiledContent> {
