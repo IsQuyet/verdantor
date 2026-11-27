@@ -113,6 +113,51 @@ fn apply_edit_places_removes_and_skips_reservation_on_no_change() {
     assert_resident_accounting(&directory);
 }
 
+// 后台计算只读冻结输入；曾为空的读取变化后，旧的无变化结论不能发布。
+#[test]
+fn frozen_noop_is_revalidated_after_an_edit_changes_its_read_brick() {
+    let mut world = shared_directory(2, 1_000_000, false);
+    let bounds = accounting_bounds(0, 0);
+    world
+        .set_interest(
+            InterestId(1),
+            bounds,
+            bounds,
+            0,
+            InterestOrder::RangeMidpoint,
+        )
+        .unwrap();
+    fill_residents(&mut world);
+    let key = accounting_key(0);
+    let pos = chunk_pos(key, [1, 2, 3]);
+    let remove = EditCommand::remove_voxel(OpId::FIRST, pos, ColumnKind::Block, Precondition::None);
+    let frozen = world.freeze_edit(remove).unwrap();
+    let stone = world.content().block_id("verdantor:stone_cube").unwrap();
+    let place = EditCommand::place_voxel(
+        OpId::FIRST.next().unwrap(),
+        pos,
+        EditContent::Block(stone),
+        Precondition::None,
+    );
+    let (published, ()) = world
+        .apply_edit(&place, |_, _| Ok::<_, std::convert::Infallible>(()))
+        .unwrap()
+        .unwrap();
+
+    let candidate = std::thread::spawn(move || frozen.prepare())
+        .join()
+        .unwrap()
+        .unwrap();
+    assert_eq!(candidate.candidate().write_chunks().count(), 0);
+    let reserve = |_, _: &[world_state::ChunkSnapshot]| -> Result<(), std::convert::Infallible> {
+        panic!("冲突不得预留发布容量");
+    };
+    assert!(matches!(world.publish_candidate(&candidate, reserve),
+        Err(EditPublishError::Revalidate(RevalidateError::BrickConflict { key: found, column: ColumnKind::Block, .. })) if found == key));
+    assert_eq!(world.published_at(), published.point());
+    assert!(matches!(world.sample(pos), Lookup::Known(read) if read.sample().block == stone));
+}
+
 // 同一 Chunk 内无关 Brick 并发修改后，候选写集复核通过且保留另一 Brick 的修改与历史。
 #[test]
 fn publish_candidate_merges_disjoint_brick_preserving_concurrent_changes() {

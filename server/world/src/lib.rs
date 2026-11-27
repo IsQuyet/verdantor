@@ -12,7 +12,7 @@ mod publication;
 mod residency;
 mod task;
 
-pub use edit::{WorldEditCandidate, WorldEditPreparation};
+pub use edit::{FrozenWorldEdit, WorldEditCandidate, WorldEditPreparation};
 pub use error::{EditPublishError, ResidencyError};
 pub use interest::{InterestId, InterestOrder};
 pub use publication::{ChunkReplacement, PublishedCommit};

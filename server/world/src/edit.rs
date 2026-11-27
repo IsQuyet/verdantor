@@ -1,7 +1,7 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
-use content::CompiledContent;
-use edit::{ChunkSource, EditCandidate, EditCommand, EditError, EditPreparation, evaluate_command};
+use content::{CompiledContent, ContentChunk};
+use edit::{ChunkSource, EditCandidate, EditCommand, EditError, prepare_command};
 use space::ChunkKey;
 use voxel::Lookup;
 use world_state::{ChunkSnapshot, CommitPoint, StateError};
@@ -35,6 +35,48 @@ pub enum WorldEditPreparation {
     Candidate(WorldEditCandidate),
 }
 
+/// 从单个权威切点冻结的命令与有界输入，不依赖执行线程上的活世界。
+#[derive(Debug)]
+pub struct FrozenWorldEdit {
+    owner: Arc<RunScope>,
+    content: Arc<CompiledContent>,
+    command: EditCommand,
+    chunks: HashMap<ChunkKey, ChunkSnapshot>,
+}
+
+impl FrozenWorldEdit {
+    /// 冻结区块的载荷费用，按独立快照计量供任务接纳使用。
+    #[must_use]
+    pub fn payload_bytes(&self) -> usize {
+        self.chunks.values().fold(0_usize, |bytes, snapshot| {
+            bytes.saturating_add(snapshot.payload_bytes())
+        })
+    }
+
+    /// 在调用方选择的线程计算候选，无变化时也保留读集供发布线程复核。
+    ///
+    /// # Errors
+    ///
+    /// 命令、前置条件或冻结区域不满足共享编辑规则时拒绝候选。
+    pub fn prepare(self) -> Result<WorldEditCandidate, EditError> {
+        let inner = prepare_command(&self.command, &self.content, &self)?;
+        Ok(WorldEditCandidate {
+            owner: self.owner,
+            inner,
+        })
+    }
+}
+
+impl ChunkSource for FrozenWorldEdit {
+    fn chunk(&self, key: ChunkKey) -> Lookup<ContentChunk> {
+        self.chunks
+            .get(&key)
+            .map_or(Lookup::NotResident, |snapshot| {
+                Lookup::Known(snapshot.data().clone())
+            })
+    }
+}
+
 impl<G: Generator + 'static> ChunkSource for Residency<G> {
     fn chunk(&self, key: ChunkKey) -> Lookup<content::ContentChunk> {
         match self.snapshot_ref(key) {
@@ -51,20 +93,46 @@ impl<G: Generator + 'static> Residency<G> {
         self.generator.content()
     }
 
+    /// 冻结命令的可访问区域；未驻留的区域保持未知，由候选计算按实际读取判断。
+    ///
+    /// # Errors
+    ///
+    /// 命令预检范围非法或超出编辑预算时拒绝。
+    pub fn freeze_edit(&self, command: EditCommand) -> Result<FrozenWorldEdit, EditError> {
+        let chunks = command
+            .scope()?
+            .chunks()
+            .filter_map(|key| match self.snapshot(key) {
+                Lookup::Known(snapshot) => Some((key, snapshot)),
+                Lookup::NotResident => None,
+            })
+            .collect();
+        Ok(FrozenWorldEdit {
+            owner: Arc::clone(&self.owner),
+            content: Arc::clone(self.content()),
+            command,
+            chunks,
+        })
+    }
+
+    fn prepare_edit(&self, command: &EditCommand) -> Result<WorldEditCandidate, EditError> {
+        Ok(WorldEditCandidate {
+            owner: Arc::clone(&self.owner),
+            inner: prepare_command(command, self.content(), self)?,
+        })
+    }
+
     /// 基于当前驻留快照只读计算一条编辑命令的候选结果，并绑定当前驻留运行身份。
     ///
     /// # Errors
     ///
     /// 命令内容非法、目标未驻留、前置失配或违反共存放置规则时返回 [`EditError`]。
     pub fn evaluate_edit(&self, command: &EditCommand) -> Result<WorldEditPreparation, EditError> {
-        match evaluate_command(command, self.generator.content(), self)? {
-            EditPreparation::NoChange => Ok(WorldEditPreparation::NoChange),
-            EditPreparation::Candidate(inner) => {
-                Ok(WorldEditPreparation::Candidate(WorldEditCandidate {
-                    owner: Arc::clone(&self.owner),
-                    inner,
-                }))
-            }
+        let candidate = self.prepare_edit(command)?;
+        if candidate.inner.write_chunks().next().is_none() {
+            Ok(WorldEditPreparation::NoChange)
+        } else {
+            Ok(WorldEditPreparation::Candidate(candidate))
         }
     }
 
@@ -125,11 +193,7 @@ impl<G: Generator + 'static> Residency<G> {
         R: std::fmt::Debug,
         F: FnOnce(CommitPoint, &[ChunkSnapshot]) -> Result<T, R>,
     {
-        match self.evaluate_edit(command)? {
-            WorldEditPreparation::NoChange => Ok(None),
-            WorldEditPreparation::Candidate(candidate) => {
-                self.publish_candidate(&candidate, reserve)
-            }
-        }
+        let candidate = self.prepare_edit(command)?;
+        self.publish_candidate(&candidate, reserve)
     }
 }
