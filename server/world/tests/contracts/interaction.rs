@@ -5,14 +5,13 @@ use space::{RegionId, VoxelBox};
 use voxel::{ChunkIndex, Lookup};
 use world::{EditPublishError, InterestId, InterestOrder, Residency};
 
-use super::fixtures::{accounting_key, fill_residents, limits, run, shared_generator};
+use super::fixtures::{
+    SharedGenerator, accounting_key, fill_residents, limits, run, shared_generator,
+};
 
-// 有完整边带的编辑把本块和邻块几何配套发布，预留失败时整组事实保持原状。
-#[test]
-fn publication_reserves_before_installing_voxels_and_adjacent_geometry() {
+fn authority() -> Residency<SharedGenerator> {
     let mut world = Residency::new(run(), shared_generator(false), limits(64, 64, 64, 1 << 20));
     let root = accounting_key(0);
-    let neighbor = accounting_key(1);
     let bounds = VoxelBox::new(
         root.checked_offset([-1; 3]).unwrap().origin(),
         RegionId::from(root.checked_offset([2, 1, 1]).unwrap()).max_inclusive(),
@@ -23,6 +22,16 @@ fn publication_reserves_before_installing_voxels_and_adjacent_geometry() {
         .set_interest(id, bounds, bounds, 0, InterestOrder::RangeMidpoint)
         .unwrap();
     fill_residents(&mut world);
+    world
+}
+
+// 有完整边带的编辑把本块和邻块几何配套发布，预留失败时整组事实保持原状。
+#[test]
+fn publication_reserves_before_installing_voxels_and_adjacent_geometry() {
+    let mut world = authority();
+    let root = accounting_key(0);
+    let neighbor = accounting_key(1);
+    let id = InterestId(1);
     let stone = world.content().block_id("verdantor:stone_cube").unwrap();
     let place = |op_id, local| {
         EditCommand::place_voxel(
@@ -80,4 +89,90 @@ fn publication_reserves_before_installing_voxels_and_adjacent_geometry() {
     assert!(world.interaction(root).is_none());
     assert!(world.interaction(neighbor).is_none());
     assert!(matches!(world.snapshot_ref(root), Lookup::Known(_)));
+}
+
+// 后台暂定序号可与另一提交相同；实际依赖不变时采用时绑定到新的正式序号。
+#[test]
+fn prepared_geometry_rebinds_after_an_unrelated_publish() {
+    let mut world = authority();
+    let root = accounting_key(0);
+    let stone = world.content().block_id("verdantor:stone_cube").unwrap();
+    let frozen = world
+        .freeze_edit(EditCommand::place_voxel(
+            OpId::FIRST,
+            root.origin().checked_offset([31, 4, 4]).unwrap(),
+            EditContent::Block(stone),
+            Precondition::None,
+        ))
+        .unwrap();
+    assert!(frozen.work_upper_bound().1 >= 2);
+    let candidate = std::thread::spawn(move || frozen.prepare())
+        .join()
+        .unwrap()
+        .unwrap();
+    let other = root.checked_offset([-1, -1, -1]).unwrap();
+    let edit = EditCommand::place_voxel(
+        OpId::FIRST.next().unwrap(),
+        other.origin(),
+        EditContent::Block(stone),
+        Precondition::None,
+    );
+    world
+        .apply_edit(&edit, |_, _| Ok::<_, Infallible>(()))
+        .unwrap()
+        .unwrap();
+    let at = world.published_at().next().unwrap();
+    let (commit, ()) = world
+        .publish_candidate(&candidate, |_, _| Ok::<_, Infallible>(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(commit.point(), at);
+    assert_eq!(
+        world.interaction(root).unwrap().hard_source().changed_at(),
+        at
+    );
+    assert!(
+        world
+            .interaction(root)
+            .unwrap()
+            .natural()
+            .sources()
+            .matches(|key| world.snapshot_ref(key))
+    );
+}
+
+// 几何的额外读取独立于纯编辑读集；相邻硬形状变化使整批发布冲突。
+#[test]
+fn prepared_geometry_checks_reads_outside_the_edit_scope() {
+    let mut world = authority();
+    let root = accounting_key(0);
+    let neighbor = accounting_key(1);
+    let stone = world.content().block_id("verdantor:stone_cube").unwrap();
+    let target = root.origin().checked_offset([31, 4, 4]).unwrap();
+    let frozen = world
+        .freeze_edit(EditCommand::place_voxel(
+            OpId::FIRST,
+            target,
+            EditContent::Block(stone),
+            Precondition::None,
+        ))
+        .unwrap();
+    let candidate = frozen.prepare().unwrap();
+    let edit = EditCommand::place_voxel(
+        OpId::FIRST.next().unwrap(),
+        neighbor.origin(),
+        EditContent::Block(stone),
+        Precondition::None,
+    );
+    world
+        .apply_edit(&edit, |_, _| Ok::<_, Infallible>(()))
+        .unwrap()
+        .unwrap();
+    let previous = world.published_at();
+    assert!(
+        matches!(world.publish_candidate(&candidate, |_, _| Err::<(), _>("不得预留")),
+        Err(EditPublishError::Residency(world::ResidencyError::PublicationConflict { key })) if key == neighbor)
+    );
+    assert_eq!(world.published_at(), previous);
+    assert!(matches!(world.sample(target), Lookup::Known(cell) if cell.sample().block.0 == 0));
 }

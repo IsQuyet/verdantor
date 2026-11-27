@@ -197,6 +197,19 @@ impl<G: Generator + 'static> Residency<G> {
         R: std::fmt::Debug,
         F: FnOnce(CommitPoint, &[ChunkSnapshot]) -> Result<T, R>,
     {
+        self.publish_prepared_with_reservation(updates, None, reserve)
+    }
+
+    pub(crate) fn publish_prepared_with_reservation<T, R, F>(
+        &mut self,
+        updates: Vec<ChunkReplacement>,
+        draft: Option<&GeometryBatch>,
+        reserve: F,
+    ) -> Result<Option<(PublishedCommit, T)>, EditPublishError<R>>
+    where
+        R: std::fmt::Debug,
+        F: FnOnce(CommitPoint, &[ChunkSnapshot]) -> Result<T, R>,
+    {
         #[cfg(feature = "profiling")]
         let _span = tracing::info_span!(
             target: "verdantor::profiling",
@@ -234,7 +247,7 @@ impl<G: Generator + 'static> Residency<G> {
             self.check_residency_budget(self.interests.values(), &snapshots)?;
             let planned = self.slots.plan_replace_batch(snapshots, self.limits)?;
             let commit_snapshots = planned.snapshots();
-            let geometry = self.prepare_interaction(&commit_snapshots)?;
+            let geometry = self.prepare_interaction(&commit_snapshots, draft)?;
             let ticket = reserve(at, &commit_snapshots).map_err(EditPublishError::Reservation)?;
             let published_keys = self.slots.apply_planned_batch(planned);
             self.geometry.apply(&geometry);
@@ -274,6 +287,7 @@ impl<G: Generator + 'static> Residency<G> {
     fn prepare_interaction(
         &self,
         snapshots: &[ChunkSnapshot],
+        draft: Option<&GeometryBatch>,
     ) -> Result<GeometryBatch, ResidencyError> {
         let roots = geometry::roots(
             snapshots
@@ -291,7 +305,16 @@ impl<G: Generator + 'static> Residency<G> {
                 .get(&key)
                 .map_or_else(|| self.snapshot_ref(key), |&snap| Lookup::Known(snap))
         };
-        GeometryBatch::prepare(&roots, lookup, |key| self.geometry.get(key))
+        match draft {
+            Some(draft) => draft.rebound(&roots, lookup),
+            None => GeometryBatch::prepare(&roots, lookup, |key| self.geometry.get(key)),
+        }
+    }
+
+    pub(crate) fn wants_interaction(&self, key: ChunkKey) -> bool {
+        self.desired.contains_key(&key)
+            && geometry::neighborhood(key)
+                .all(|source| matches!(self.snapshot_ref(source), Lookup::Known(_)))
     }
 
     /// 读取最近一次配套安装的权威交互几何。未准备、缺少输入或退出需求时返回 `None`。

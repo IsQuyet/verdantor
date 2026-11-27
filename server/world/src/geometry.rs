@@ -101,6 +101,24 @@ impl GeometryBatch {
         Ok(())
     }
 
+    pub(crate) fn rebound<'a>(
+        &self,
+        roots: &[ChunkKey],
+        mut lookup: impl FnMut(ChunkKey) -> Lookup<&'a ChunkSnapshot>,
+    ) -> Result<Self, ResidencyError> {
+        let mut result = Self::default();
+        for &key in roots {
+            let current = self
+                .entries
+                .iter()
+                .find(|(draft, _)| *draft == key)
+                .and_then(|(_, geometry)| geometry.rebound(&mut lookup))
+                .ok_or(ResidencyError::PublicationConflict { key })?;
+            result.push(key, current)?;
+        }
+        Ok(result)
+    }
+
     pub(crate) fn entries(&self) -> &[(ChunkKey, Arc<InteractionGeometry>)] {
         &self.entries
     }

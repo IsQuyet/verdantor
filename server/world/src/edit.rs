@@ -4,11 +4,14 @@ use content::{CompiledContent, ContentChunk};
 use edit::{ChunkSource, EditCandidate, EditCommand, EditError, prepare_command};
 use space::ChunkKey;
 use voxel::Lookup;
-use world_state::{ChunkSnapshot, CommitPoint, StateError};
+use world_state::{ChunkRevisionId, ChunkSnapshot, CommitPoint, StateError};
 use worldgen::Generator;
 
 use crate::{
-    ChunkReplacement, EditPublishError, PublishedCommit, Residency, ResidencyError, task::RunScope,
+    ChunkReplacement, EditPublishError, PublishedCommit, Residency, ResidencyError,
+    geometry::{self, GeometryBatch},
+    publication,
+    task::RunScope,
 };
 
 /// 绑定特定驻留实例与世界运行的编辑候选，防止跨运行误发到具有相同基线的新世界。
@@ -16,6 +19,13 @@ use crate::{
 pub struct WorldEditCandidate {
     owner: Arc<RunScope>,
     inner: EditCandidate,
+    prepared: Option<Box<PreparedEdit>>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct PreparedEdit {
+    geometry: GeometryBatch,
+    overlay: HashMap<ChunkKey, (ChunkRevisionId, ChunkSnapshot)>,
 }
 
 impl WorldEditCandidate {
@@ -41,29 +51,88 @@ pub struct FrozenWorldEdit {
     owner: Arc<RunScope>,
     content: Arc<CompiledContent>,
     command: EditCommand,
+    samples: u32,
+    base: CommitPoint,
     chunks: HashMap<ChunkKey, ChunkSnapshot>,
+    geometry: HashMap<ChunkKey, Option<Arc<mesh::InteractionGeometry>>>,
 }
 
 impl FrozenWorldEdit {
-    /// 冻结区块的载荷费用，按独立快照计量供任务接纳使用。
+    /// 冻结区块和可复用几何的载荷费用，按独立来源计量供任务接纳使用。
     #[must_use]
     pub fn payload_bytes(&self) -> usize {
-        self.chunks.values().fold(0_usize, |bytes, snapshot| {
-            bytes.saturating_add(snapshot.payload_bytes())
-        })
+        self.chunks
+            .values()
+            .map(ChunkSnapshot::payload_bytes)
+            .chain(
+                self.geometry
+                    .values()
+                    .flatten()
+                    .map(|part| part.retained_bytes()),
+            )
+            .fold(0_usize, usize::saturating_add)
     }
 
-    /// 在调用方选择的线程计算候选，无变化时也保留读集供发布线程复核。
+    /// 编辑扫描格数与可能需要重新提取交互几何的归属数，供调度成本估计使用。
+    #[must_use]
+    pub fn work_upper_bound(&self) -> (u32, usize) {
+        (self.samples, self.geometry.len())
+    }
+
+    /// 在调用方选择的线程计算候选数据和交互几何。无变化时保留实读集以供复核。
     ///
     /// # Errors
     ///
-    /// 命令、前置条件或冻结区域不满足共享编辑规则时拒绝候选。
-    pub fn prepare(self) -> Result<WorldEditCandidate, EditError> {
+    /// 编辑规则不满足、切点耗尽或几何预算不足时拒绝候选。
+    pub fn prepare(self) -> Result<WorldEditCandidate, EditPublishError> {
         let inner = prepare_command(&self.command, &self.content, &self)?;
+        let prepared = self.prepare_geometry(&inner)?;
         Ok(WorldEditCandidate {
             owner: self.owner,
             inner,
+            prepared: Some(Box::new(prepared)),
         })
+    }
+
+    fn prepare_geometry(&self, inner: &EditCandidate) -> Result<PreparedEdit, EditPublishError> {
+        if self.geometry.is_empty() || inner.write_chunks().next().is_none() {
+            return Ok(PreparedEdit::default());
+        }
+        let at = self.base.next().map_err(ResidencyError::from)?;
+        let mut overlay = HashMap::new();
+        for merged in inner.verify_and_merge(&self.content, self)? {
+            let previous = self
+                .chunks
+                .get(&merged.key)
+                .ok_or(ResidencyError::NotResident { key: merged.key })?;
+            let update = ChunkReplacement {
+                key: merged.key,
+                base: previous.changed_at(),
+                data: merged.data,
+            };
+            if let Some(change) = publication::prepare(previous, update)? {
+                overlay.insert(merged.key, (previous.revision_id(), change.finish(at)?));
+            }
+        }
+        let roots = geometry::roots(
+            overlay
+                .values()
+                .map(|(_, snapshot)| (snapshot.key(), geometry::solid_mask(snapshot))),
+            |key| self.geometry.contains_key(&key),
+            |_| true,
+        )?;
+        let geometry = GeometryBatch::prepare(
+            &roots,
+            |key| {
+                overlay
+                    .get(&key)
+                    .map(|(_, snapshot)| snapshot)
+                    .or_else(|| self.chunks.get(&key))
+                    .map_or(Lookup::NotResident, Lookup::Known)
+            },
+            |key| self.geometry.get(&key).and_then(Option::as_ref),
+        )?;
+        Ok(PreparedEdit { geometry, overlay })
     }
 }
 
@@ -99,9 +168,20 @@ impl<G: Generator + 'static> Residency<G> {
     ///
     /// 命令预检范围非法或超出编辑预算时拒绝。
     pub fn freeze_edit(&self, command: EditCommand) -> Result<FrozenWorldEdit, EditError> {
-        let chunks = command
-            .scope()?
+        let scope = command.scope()?;
+        let geometry: HashMap<_, _> = scope
             .chunks()
+            .flat_map(geometry::neighborhood)
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .filter(|&key| self.wants_interaction(key))
+            .map(|key| (key, self.geometry.get(key).cloned()))
+            .collect();
+        let chunks = scope
+            .chunks()
+            .chain(geometry.keys().copied().flat_map(geometry::neighborhood))
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
             .filter_map(|key| match self.snapshot(key) {
                 Lookup::Known(snapshot) => Some((key, snapshot)),
                 Lookup::NotResident => None,
@@ -111,7 +191,10 @@ impl<G: Generator + 'static> Residency<G> {
             owner: Arc::clone(&self.owner),
             content: Arc::clone(self.content()),
             command,
+            samples: scope.samples(),
+            base: self.published_at(),
             chunks,
+            geometry,
         })
     }
 
@@ -119,6 +202,7 @@ impl<G: Generator + 'static> Residency<G> {
         Ok(WorldEditCandidate {
             owner: Arc::clone(&self.owner),
             inner: prepare_command(command, self.content(), self)?,
+            prepared: None,
         })
     }
 
@@ -168,13 +252,21 @@ impl<G: Generator + 'static> Residency<G> {
                     edit::RevalidateError::NotResident(item.key),
                 ));
             };
+            // 基底完全相同时沿用后台载荷，让重新盖正式序号保留同一份 Brick 引用。
+            let data = candidate
+                .prepared
+                .as_ref()
+                .and_then(|draft| draft.overlay.get(&item.key))
+                .filter(|(base, _)| *base == current.revision_id())
+                .map_or(item.data, |(_, snapshot)| snapshot.data().clone());
             updates.push(ChunkReplacement {
                 key: item.key,
                 base: current.changed_at(),
-                data: item.data,
+                data,
             });
         }
-        self.publish_with_reservation(updates, reserve)
+        let geometry = candidate.prepared.as_ref().map(|draft| &draft.geometry);
+        self.publish_prepared_with_reservation(updates, geometry, reserve)
     }
 
     /// 模拟线程同步编辑入口：计算候选、复核合并、预留容量并原子发布。
