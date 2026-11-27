@@ -14,7 +14,18 @@ use crate::{
     world_switch::{FlushIntent, WorldSwitch, retire_world},
 };
 
-/// 在持久化世界下统一承接 `WindowCloseRequested`、`Esc` 与在途排空推进。
+fn exit_code(world: &World) -> AppExit {
+    if world
+        .get_resource::<ClientRuntime>()
+        .is_some_and(ClientRuntime::has_fault)
+    {
+        AppExit::error()
+    } else {
+        AppExit::Success
+    }
+}
+
+/// 在持久化世界下统一承接 `WindowCloseRequested`、`Esc`、客户端运行故障退出与在途排空推进。
 /// 返回 `true` 表示本帧由持久化关闭/排空流程处理完毕，调用方无需继续推进普通切换逻辑。
 pub(crate) fn step_persistent_close(world: &mut World) -> bool {
     let persistent = world
@@ -32,8 +43,12 @@ pub(crate) fn step_persistent_close(world: &mut World) -> bool {
         && world
             .resource::<ButtonInput<KeyCode>>()
             .just_pressed(KeyCode::Escape);
+    let runtime_fault = world
+        .get_resource::<ClientRuntime>()
+        .is_some_and(ClientRuntime::has_fault);
     if esc_pressed
         && !close_requested
+        && !runtime_fault
         && matches!(world.resource::<WorldSwitch>(), WorldSwitch::Confirming)
     {
         world
@@ -46,11 +61,34 @@ pub(crate) fn step_persistent_close(world: &mut World) -> bool {
         world
             .resource_mut::<ButtonInput<KeyCode>>()
             .clear_just_pressed(KeyCode::Escape);
-        handle_persistent_exit(world);
+        handle_persistent_exit(world, runtime_fault);
         if let WorldSwitch::Flushing(intent) = *world.resource::<WorldSwitch>() {
             advance_flushing(world, intent);
         }
         return true;
+    }
+    if runtime_fault {
+        if let WorldSwitch::Flushing(intent) = *world.resource::<WorldSwitch>() {
+            let upgraded = if intent == FlushIntent::ExitError {
+                intent
+            } else {
+                *world.resource_mut::<WorldSwitch>() =
+                    WorldSwitch::Flushing(FlushIntent::ExitError);
+                FlushIntent::ExitError
+            };
+            advance_flushing(world, upgraded);
+            return true;
+        }
+        if matches!(
+            world.resource::<WorldSwitch>(),
+            WorldSwitch::Active | WorldSwitch::Confirming
+        ) {
+            handle_runtime_fault_exit(world);
+            if let WorldSwitch::Flushing(intent) = *world.resource::<WorldSwitch>() {
+                advance_flushing(world, intent);
+            }
+            return true;
+        }
     }
     if let WorldSwitch::Flushing(intent) = *world.resource::<WorldSwitch>() {
         advance_flushing(world, intent);
@@ -69,19 +107,47 @@ fn drain_primary_close_requested(world: &mut World) -> bool {
         .any(|event| world.get::<PrimaryWindow>(event.window).is_some())
 }
 
-fn handle_persistent_exit(world: &mut World) {
+fn handle_runtime_fault_exit(world: &mut World) {
+    let fault = world
+        .get_non_send::<WorldOwner>()
+        .and_then(WorldOwner::storage_status)
+        .and_then(|status| status.fault);
+    if let Some(fault) = fault {
+        // 客户端自身出现运行故障且仍有未落盘保存故障时，保留世界与原批待玩家 F9 重试或显式放弃。
+        if let Some(mut edit) = world.get_resource_mut::<EditInteractionState>() {
+            edit.record_save_fault(fault.to_string(), true);
+        }
+        *world.resource_mut::<WorldSwitch>() = WorldSwitch::Active;
+    } else if world.non_send::<WorldOwner>().begin_drain() {
+        *world.resource_mut::<WorldSwitch>() = WorldSwitch::Flushing(FlushIntent::ExitError);
+    } else {
+        world.write_message(AppExit::error());
+    }
+}
+
+fn handle_persistent_exit(world: &mut World, runtime_fault: bool) {
+    let exit_intent = if runtime_fault {
+        FlushIntent::ExitError
+    } else {
+        FlushIntent::Exit
+    };
     match world.resource::<WorldSwitch>() {
         WorldSwitch::Retiring(_)
         | WorldSwitch::Retired(_)
         | WorldSwitch::Starting
         | WorldSwitch::Loading { .. }
         | WorldSwitch::Failed { .. } => {
-            world.write_message(AppExit::Success);
+            world.write_message(exit_code(world));
         }
         WorldSwitch::Flushing(FlushIntent::Restart) => {
-            *world.resource_mut::<WorldSwitch>() = WorldSwitch::Flushing(FlushIntent::Exit);
+            *world.resource_mut::<WorldSwitch>() = WorldSwitch::Flushing(exit_intent);
         }
-        WorldSwitch::Flushing(FlushIntent::Exit) => {}
+        WorldSwitch::Flushing(FlushIntent::Exit | FlushIntent::ExitError) => {
+            if runtime_fault {
+                *world.resource_mut::<WorldSwitch>() =
+                    WorldSwitch::Flushing(FlushIntent::ExitError);
+            }
+        }
         WorldSwitch::Active | WorldSwitch::Confirming => {
             let fault = world
                 .get_non_send::<WorldOwner>()
@@ -96,14 +162,14 @@ fn handle_persistent_exit(world: &mut World) {
                         false
                     };
                 if allow_exit {
-                    world.write_message(AppExit::Success);
+                    world.write_message(exit_code(world));
                 } else {
                     *world.resource_mut::<WorldSwitch>() = WorldSwitch::Active;
                 }
             } else if world.non_send::<WorldOwner>().begin_drain() {
-                *world.resource_mut::<WorldSwitch>() = WorldSwitch::Flushing(FlushIntent::Exit);
+                *world.resource_mut::<WorldSwitch>() = WorldSwitch::Flushing(exit_intent);
             } else {
-                world.write_message(AppExit::Success);
+                world.write_message(exit_code(world));
             }
         }
     }
@@ -113,7 +179,10 @@ fn advance_flushing(world: &mut World, intent: FlushIntent) {
     match world.non_send::<WorldOwner>().drain_status() {
         host::DrainStatus::Drained => match intent {
             FlushIntent::Exit => {
-                world.write_message(AppExit::Success);
+                world.write_message(exit_code(world));
+            }
+            FlushIntent::ExitError => {
+                world.write_message(AppExit::error());
             }
             FlushIntent::Restart => {
                 let mode = world
@@ -132,7 +201,10 @@ fn advance_flushing(world: &mut World, intent: FlushIntent) {
                 .and_then(|status| status.fault)
                 .map_or_else(|| "保存故障".to_owned(), |fault| fault.to_string());
             if let Some(mut edit) = world.get_resource_mut::<EditInteractionState>() {
-                edit.record_save_fault(fault, intent == FlushIntent::Exit);
+                edit.record_save_fault(
+                    fault,
+                    matches!(intent, FlushIntent::Exit | FlushIntent::ExitError),
+                );
                 if intent == FlushIntent::Restart {
                     edit.set_status("关闭刷盘遇到保存故障，已中止重开，请按 F9 重试".to_owned());
                 }

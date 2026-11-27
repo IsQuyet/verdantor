@@ -56,6 +56,7 @@ pub(crate) const RESTART_KEY: KeyCode = KeyCode::F8;
 pub(crate) enum FlushIntent {
     Restart,
     Exit,
+    ExitError,
 }
 
 #[derive(Resource)]
@@ -89,6 +90,9 @@ impl WorldSwitch {
             }
             Self::Flushing(FlushIntent::Restart) => "正在保存并重开存档 — 请稍候",
             Self::Flushing(FlushIntent::Exit) => "正在保存并退出 — 请稍候",
+            Self::Flushing(FlushIntent::ExitError) => {
+                "客户端故障，正在保存已生效修改后退出 — 请稍候"
+            }
             Self::Retiring(retiring) => match &retiring.outcome {
                 Ok(_) => "正在关闭旧世界 — Esc 退出",
                 Err(reason) => return Some(failure_notice(reason)),

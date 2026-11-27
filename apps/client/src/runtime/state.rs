@@ -145,6 +145,10 @@ impl ClientRuntime {
         self.scene_installed
     }
 
+    pub(crate) const fn has_fault(&self) -> bool {
+        self.fault.is_some()
+    }
+
     pub(crate) fn take_fault(&mut self) -> Option<String> {
         self.fault.take()
     }

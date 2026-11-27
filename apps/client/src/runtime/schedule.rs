@@ -189,18 +189,35 @@ pub(super) struct MonitorInput<'w> {
     phase: Option<Res<'w, crate::world_switch::WorldSwitch>>,
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Bevy 系统按值注入 Option<NonSend> 参数"
+)]
 pub(super) fn monitor(
     mut commands: Commands<'_, '_>,
     input: MonitorInput<'_>,
     session: Option<Res<'_, ClientSession>>,
+    owner: Option<NonSend<'_, crate::world_owner::WorldOwner>>,
     mut runtime: ResMut<'_, ClientRuntime>,
     mut edit_state: Option<ResMut<'_, crate::edit_interaction::EditInteractionState>>,
     mut exit: MessageWriter<'_, AppExit>,
 ) {
+    let phase = input.phase.map(Res::into_inner);
     let loading = matches!(
-        input.phase.map(Res::into_inner),
+        phase,
         Some(crate::world_switch::WorldSwitch::Loading { .. })
     );
+    // 持久化世界在位期间，客户端运行故障同样由 persistent_close 排空或二次确认，保留最终错误退出码。
+    let persistent_guarded = matches!(
+        phase,
+        Some(
+            crate::world_switch::WorldSwitch::Active
+                | crate::world_switch::WorldSwitch::Confirming
+                | crate::world_switch::WorldSwitch::Flushing(_)
+        )
+    ) && owner
+        .as_deref()
+        .is_some_and(crate::world_owner::WorldOwner::is_persistent);
     let policy = input.policy.into_inner();
     if policy.window_focused() && input.keys.into_inner().just_pressed(KeyCode::Escape) {
         let allow_exit = edit_state
@@ -212,7 +229,7 @@ pub(super) fn monitor(
         return;
     }
     let Some(session) = session.map(Res::into_inner) else {
-        if runtime.fault.is_some() {
+        if runtime.fault.is_some() && !persistent_guarded {
             exit.write(AppExit::error());
         }
         return;
@@ -255,8 +272,8 @@ pub(super) fn monitor(
             _ => {}
         }
     }
-    // 重开加载期间由切换所有者接手故障，窗口保留退出入口和原因。
-    if runtime.fault.is_some() && !loading {
+    // 重开加载期间由切换所有者接手故障，持久化在位期间由关闭排空状态机接管，避免绕过保存保护。
+    if runtime.fault.is_some() && !loading && !persistent_guarded {
         exit.write(AppExit::error());
     }
 }
