@@ -134,11 +134,33 @@ fn apply_voxel_place(
         }
     }
 
-    if let Err(reason) = content.validate(updated) {
-        return Err(EditError::CoexistenceConflict { pos, reason });
-    }
+    write_placement(session, content, pos, target.column(), current, updated)
+}
 
-    session.write_column(pos, target.column(), updated)?;
+fn write_placement(
+    session: &mut EditSession<'_, impl ChunkSource>,
+    content: &CompiledContent,
+    pos: WorldPos,
+    column: ColumnKind,
+    current: VoxelSample,
+    mut updated: VoxelSample,
+) -> Result<(), EditError> {
+    match content.validate(updated) {
+        Ok(()) => {}
+        Err(ContentRuleError::BlockWithLiquid | ContentRuleError::NaturalWithLiquid)
+            if column != ColumnKind::Liquid =>
+        {
+            updated.liquid = LiquidId(0);
+            content
+                .validate(updated)
+                .map_err(|reason| EditError::CoexistenceConflict { pos, reason })?;
+        }
+        Err(reason) => return Err(EditError::CoexistenceConflict { pos, reason }),
+    }
+    session.write_column(pos, column, updated)?;
+    if column != ColumnKind::Liquid && updated.liquid != current.liquid {
+        session.write_column(pos, ColumnKind::Liquid, updated)?;
+    }
     Ok(())
 }
 

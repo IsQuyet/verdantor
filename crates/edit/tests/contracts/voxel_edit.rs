@@ -64,25 +64,17 @@ fn place_and_remove_block_preserves_other_columns() {
     assert_eq!(after_remove.natural, NaturalSample::saturated(world.rock()));
 }
 
-// 独占立方体不能放入自然或液体格，同列已占用也不能隐式覆盖。
+// 独占立方体不能放入自然格，同列已占用也不能隐式覆盖。
 #[test]
 fn placement_rejects_coexistence_conflict_and_occupied_column() {
     let mut world = TestWorld::new();
     let p_natural = pos(1, 1, 1);
-    let p_liquid = pos(2, 1, 1);
     let p_block = pos(3, 1, 1);
     world.insert_air(ChunkKey::containing(p_natural));
     world.set_sample(
         p_natural,
         VoxelSample {
             natural: NaturalSample::saturated(world.rock()),
-            ..VoxelSample::AIR
-        },
-    );
-    world.set_sample(
-        p_liquid,
-        VoxelSample {
-            liquid: world.water(),
             ..VoxelSample::AIR
         },
     );
@@ -116,25 +108,6 @@ fn placement_rejects_coexistence_conflict_and_occupied_column() {
     let err = evaluate_command(
         &EditCommand::place_voxel(
             OpId::FIRST,
-            p_liquid,
-            EditContent::Block(world.stone()),
-            Precondition::None,
-        ),
-        &world.content,
-        &world,
-    )
-    .expect_err("独占立方体不得与液体共存");
-    assert_eq!(
-        err,
-        EditError::CoexistenceConflict {
-            pos: p_liquid,
-            reason: ContentRuleError::BlockWithLiquid,
-        }
-    );
-
-    let err = evaluate_command(
-        &EditCommand::place_voxel(
-            OpId::FIRST,
             p_block,
             EditContent::Block(world.stone()),
             Precondition::None,
@@ -150,6 +123,46 @@ fn placement_rejects_coexistence_conflict_and_occupied_column() {
             column: ColumnKind::Block,
         }
     );
+}
+
+// 放置只在液体不能共存时写入液体清除，冲突的新列和清除位于同一候选。
+#[test]
+fn placing_solid_keeps_compatible_liquid_and_clears_incompatible_liquid() {
+    let mut world = TestWorld::new();
+    let p = pos(3, 4, 5);
+    let key = ChunkKey::containing(p);
+    let water = world.water();
+    world.set_sample(
+        p,
+        VoxelSample {
+            liquid: water,
+            ..VoxelSample::AIR
+        },
+    );
+
+    for (target, clears) in [
+        (EditContent::Block(world.stone()), true),
+        (EditContent::Natural(world.rock()), true),
+        (EditContent::Block(world.stair()), false),
+    ] {
+        let command = EditCommand::place_voxel(OpId::FIRST, p, target, Precondition::None);
+        let EditPreparation::Candidate(candidate) =
+            evaluate_command(&command, &world.content, &world).unwrap()
+        else {
+            panic!("合法放置必须生成候选");
+        };
+        let patch = candidate.write_patch(key).unwrap();
+        assert_ne!(patch.masks()[target.column().index()], 0);
+        assert_eq!(patch.masks()[ColumnKind::Liquid.index()] != 0, clears);
+        let merged = candidate.verify_and_merge(&world.content, &world).unwrap();
+        assert_eq!(merged.len(), 1);
+        let sample = merged[0].data.data().get(voxel::ChunkIndex::containing(p));
+        assert_eq!(
+            sample.liquid,
+            if clears { voxel::LiquidId(0) } else { water }
+        );
+    }
+    assert_eq!(world.sample(p).liquid, water);
 }
 
 // 移除空列或自然外部详细密度格返回无变化，且不擦除邻域外部密度。
