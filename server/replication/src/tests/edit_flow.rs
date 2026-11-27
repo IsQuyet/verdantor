@@ -232,3 +232,65 @@ fn edit_request_returns_outcome_and_new_session_receives_current_watermark() {
         ))
     ));
 }
+
+// 服务端回执缓冲已满时，不得先调用编辑处理器或推进世界发布切点。
+#[test]
+fn full_outcome_queue_rejects_before_invoking_edit_handler() {
+    let now = Instant::now();
+    let (_run, stone, mut residency, mut sessions, guard) = edit_fixture();
+    let control = guard.control();
+    let acceptor = guard.acceptor();
+    let queue = QueueLimits {
+        messages: NonZeroUsize::new(128).unwrap(),
+        bytes: NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
+    };
+    let (mut client, server) = local_connection(LocalLimits {
+        requests: queue,
+        control: queue,
+        chunks: queue,
+    });
+    let receipt = acceptor.accept(server).unwrap();
+    let session_id = receipt.session();
+    sessions.accept_queued(&control);
+
+    let key = ChunkKey::new(SpaceId(0), [0, 0, 0]).unwrap();
+    let bounds = VoxelBox::new(key.origin(), RegionId::from(key).max_inclusive()).unwrap();
+    let subscription = SubscriptionId::new(session_id, NonZeroU64::MIN);
+    client
+        .try_send(ClientControl::Subscribe {
+            subscription,
+            request: request(bounds, 0, 1),
+        })
+        .unwrap();
+    sessions.receive_requests(&mut residency, 8, &mut || now);
+    for job in residency.load_requests(8).unwrap() {
+        residency.complete(job.run(&mut ())).unwrap();
+    }
+    sessions.supply(&mut residency, 16, &mut || now);
+    while client.try_receive_control(RECEIVE_LIMITS).is_ok() {}
+    while client.try_receive_chunk(RECEIVE_LIMITS).is_ok() {}
+
+    // 连续提交 65 条编辑且不调用 supply 消费回执，第 65 条必须在进入处理器前因容量满被断开。
+    let mut op = OpId::FIRST;
+    for i in 0..65_i64 {
+        let pos = WorldPos::new(SpaceId(0), [i % 16, (i / 16) % 16, 1]);
+        let cmd = EditCommand::place_voxel(op, pos, EditContent::Block(stone), Precondition::None);
+        client.try_send(ClientControl::SubmitEdit(cmd)).unwrap();
+        op = op.next().unwrap();
+    }
+    let mut handler_calls = 0usize;
+    sessions.receive_requests_with_edits(&mut residency, 128, &mut || now, |residency, command| {
+        handler_calls += 1;
+        match residency.apply_edit(command, |_, _| Ok::<_, ()>(())) {
+            Ok(Some((commit, ()))) => EditOutcome::Applied { at: commit.point() },
+            Ok(None) => EditOutcome::NoChange,
+            Err(_) => EditOutcome::Rejected(EditRejectReason::InvalidContent),
+        }
+    });
+    assert_eq!(handler_calls, 64);
+    assert_eq!(residency.published_at().seq(), CommitSeq::new(64));
+    assert!(matches!(
+        receipt.end(),
+        Some(ConnectionEnd::Disconnected(DisconnectReason::Capacity))
+    ));
+}
