@@ -72,7 +72,7 @@ impl GeometryBatch {
         let mut scratch = InteractionScratch::default();
         for &key in roots {
             let remaining = MAX_CACHE_BYTES - batch.bytes;
-            let reused = previous(key).and_then(|geometry| geometry.rebound(&mut lookup));
+            let reused = previous(key).and_then(|geometry| geometry.reuse_shape(&mut lookup));
             let geometry = match reused {
                 Some(geometry) => geometry,
                 None => InteractionGeometry::build(

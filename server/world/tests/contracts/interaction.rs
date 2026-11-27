@@ -1,6 +1,6 @@
 use std::{convert::Infallible, sync::Arc};
 
-use edit::{EditCommand, EditContent, OpId, Precondition};
+use edit::{EditCommand, EditContent, EditMode, EditShape, OpId, Precondition};
 use space::{RegionId, VoxelBox};
 use voxel::{ChunkIndex, Lookup};
 use world::{EditPublishError, InterestId, InterestOrder, Residency};
@@ -89,6 +89,53 @@ fn publication_reserves_before_installing_voxels_and_adjacent_geometry() {
     assert!(world.interaction(root).is_none());
     assert!(world.interaction(neighbor).is_none());
     assert!(matches!(world.snapshot_ref(root), Lookup::Known(_)));
+}
+
+// 材质编辑采用新体素和来源，但共享旧曲面载荷，后台复核仍要求草稿载荷准确。
+#[test]
+fn material_only_edit_reuses_authoritative_surface() {
+    let mut world = authority();
+    let root = accounting_key(0);
+    let position = root.origin().checked_offset([16; 3]).unwrap();
+    let rock = world.content().natural_id("verdantor:rock").unwrap();
+    let soil = world.content().natural_id("verdantor:soil").unwrap();
+    let place = EditCommand::place_voxel(
+        OpId::FIRST,
+        position,
+        EditContent::Natural(rock),
+        Precondition::None,
+    );
+    world
+        .apply_edit(&place, |_, _| Ok::<_, Infallible>(()))
+        .unwrap()
+        .unwrap();
+    let before = Arc::clone(world.interaction(root).unwrap().natural().geometry());
+    let candidate = world
+        .freeze_edit(EditCommand {
+            op_id: OpId::FIRST.next().unwrap(),
+            shape: EditShape::Voxel(position),
+            mode: EditMode::Paint(soil),
+            precondition: Precondition::None,
+        })
+        .unwrap()
+        .prepare()
+        .unwrap();
+    let (commit, ()) = world
+        .publish_candidate(&candidate, |_, _| Ok::<_, Infallible>(()))
+        .unwrap()
+        .unwrap();
+    let current = world.interaction(root).unwrap();
+    assert!(Arc::ptr_eq(&before, current.natural().geometry()));
+    assert_eq!(current.hard_source().changed_at(), commit.point());
+    assert!(
+        current
+            .natural()
+            .sources()
+            .matches(|key| world.snapshot_ref(key))
+    );
+    assert!(
+        matches!(world.sample(position), Lookup::Known(cell) if cell.sample().natural.material() == soil)
+    );
 }
 
 // 后台暂定序号可与另一提交相同；实际依赖不变时采用时绑定到新的正式序号。
