@@ -43,6 +43,40 @@ pub enum EditError {
     },
 }
 
+/// 编辑拒绝的领域类别，可用于只传递稳定的拒绝语义而省去内部诊断。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditErrorKind {
+    /// 依赖区域不可查询。
+    NotResident(ChunkKey),
+    /// 使用了不一致的编译内容身份。
+    ContentMismatch,
+    /// 命令或目标内容无效。
+    InvalidCommand,
+    /// 放置目标的对应列已占用。
+    TargetOccupied,
+    /// 更新后的内容违反共存约束。
+    CoexistenceConflict,
+    /// 显式前置条件不满足。
+    PreconditionFailed,
+}
+
+impl EditError {
+    /// 返回拒绝的领域类别，保留对方定位必须的区域身份。
+    #[must_use]
+    pub const fn kind(&self) -> EditErrorKind {
+        match *self {
+            Self::NotResident(key) => EditErrorKind::NotResident(key),
+            Self::ContentMismatch { .. } => EditErrorKind::ContentMismatch,
+            Self::CounterExhausted | Self::InvalidContent(_) | Self::EmptyPlacement(_) => {
+                EditErrorKind::InvalidCommand
+            }
+            Self::TargetOccupied { .. } => EditErrorKind::TargetOccupied,
+            Self::CoexistenceConflict { .. } => EditErrorKind::CoexistenceConflict,
+            Self::PreconditionFailed { .. } => EditErrorKind::PreconditionFailed,
+        }
+    }
+}
+
 impl fmt::Display for EditError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

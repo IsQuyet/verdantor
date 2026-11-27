@@ -10,6 +10,16 @@ pub enum EditShape {
     Voxel(WorldPos),
 }
 
+impl EditShape {
+    /// 形状的参考格，可作距离预检；多格范围另按笔刷足迹检查。
+    #[must_use]
+    pub const fn anchor(self) -> WorldPos {
+        match self {
+            Self::Voxel(pos) => pos,
+        }
+    }
+}
+
 /// 指向某一具体列的内容值，用于放置目标与前置条件比对。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EditContent {

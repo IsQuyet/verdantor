@@ -11,6 +11,6 @@ mod identity;
 
 pub use candidate::{EditCandidate, EditPreparation, MergedChunk};
 pub use command::{EditCommand, EditContent, EditMode, EditShape, Precondition};
-pub use error::{EditError, RevalidateError};
+pub use error::{EditError, EditErrorKind, RevalidateError};
 pub use evaluate::{ChunkSource, evaluate_command};
 pub use identity::OpId;
