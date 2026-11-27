@@ -67,7 +67,8 @@ fn run_with_handles_deferred_and_rejects_failed_or_future_loads() {
         residency.complete(completion).unwrap(),
         InstallOutcome::Deferred
     );
-    assert_eq!(residency.stats().blocked, 1);
+    assert_eq!(residency.stats().blocked, 0);
+    assert_eq!(residency.deferred_count(), 1);
     assert!(residency.retry(key));
 
     let job = residency.load_requests(1).unwrap().pop().unwrap();
@@ -241,4 +242,63 @@ fn cross_run_candidate_is_rejected_even_on_identical_uniform_baseline() {
         world_b.published_at(),
         CommitPoint::baseline(world_b.run_id())
     );
+}
+
+// 暂缓状态独立于容量阻塞：驱逐其他区域不会提前唤醒暂缓项，移除最后兴趣会自动清理暂缓槽位，
+// 显式按预算 resume_deferred 才会重新排队。
+#[test]
+fn deferred_state_is_isolated_from_eviction_and_dropped_with_last_interest() {
+    let mut directory = shared_directory(4, 1_000_000, false);
+    let b0 = accounting_bounds(0, 0);
+    let b1 = accounting_bounds(1, 1);
+    let b2 = accounting_bounds(2, 2);
+    directory
+        .set_interest(InterestId(1), b0, b0, 0, InterestOrder::RangeMidpoint)
+        .unwrap();
+    directory
+        .set_interest(InterestId(2), b1, b1, 0, InterestOrder::RangeMidpoint)
+        .unwrap();
+    directory
+        .set_interest(InterestId(3), b2, b2, 0, InterestOrder::RangeMidpoint)
+        .unwrap();
+
+    let jobs = directory.load_requests(3).unwrap();
+    assert_eq!(jobs.len(), 3);
+    let mut scratch = ();
+    for job in jobs {
+        if job.key() == accounting_key(0) {
+            assert_eq!(
+                directory.complete(job.run(&mut scratch)).unwrap(),
+                InstallOutcome::Installed
+            );
+        } else {
+            let completion =
+                job.run_with(&mut scratch, |_, _, _| Ok::<_, &str>(LoadOutcome::Deferred));
+            assert_eq!(
+                directory.complete(completion).unwrap(),
+                InstallOutcome::Deferred
+            );
+        }
+    }
+    assert_eq!(directory.deferred_count(), 2);
+    assert_eq!(directory.stats().blocked, 0);
+
+    // 卸载已驻留的 chunk 0 不得唤醒处于 Deferred 状态的 chunk 1 与 chunk 2。
+    directory.remove_interest(InterestId(1));
+    let saved = SavedWatermark::baseline(directory.run_id());
+    let evicted = directory.evict_saved(4, saved).unwrap();
+    assert_eq!(evicted, vec![accounting_key(0)]);
+    assert_eq!(directory.deferred_count(), 2);
+    assert!(directory.load_requests(4).unwrap().is_empty());
+
+    // 移除 chunk 2 的最后一个兴趣后，其 Deferred 槽位随之回收，不会残留。
+    directory.remove_interest(InterestId(3));
+    assert_eq!(directory.deferred_count(), 1);
+
+    // 按预算恢复暂缓项，仅剩余仍被需要的 chunk 1 重新排队。
+    assert_eq!(directory.resume_deferred(1), 1);
+    assert_eq!(directory.deferred_count(), 0);
+    let requeued = directory.load_requests(4).unwrap();
+    assert_eq!(requeued.len(), 1);
+    assert_eq!(requeued[0].key(), accounting_key(1));
 }

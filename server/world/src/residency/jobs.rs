@@ -198,7 +198,7 @@ impl<G: Generator + 'static> Residency<G> {
                 return Ok(InstallOutcome::Cancelled);
             }
             JobOutput::Deferred => {
-                self.slots.set_pending(key, WorkState::Blocked);
+                self.slots.set_pending(key, WorkState::Deferred);
                 #[cfg(feature = "profiling")]
                 trace_install_result(
                     owner.run,
@@ -317,11 +317,11 @@ impl<G: Generator + 'static> Residency<G> {
         Ok(InstallOutcome::Installed)
     }
 
-    /// 将仍然需要的失败或容量阻塞项重新排队，不扫描世界或丢失原需求。
+    /// 将仍然需要的失败、容量阻塞或暂缓恢复项重新排队，不扫描世界或丢失原需求。
     pub fn retry(&mut self, key: ChunkKey) -> bool {
         if matches!(
             self.slots.pending(&key),
-            Some(WorkState::Failed | WorkState::Blocked)
+            Some(WorkState::Failed | WorkState::Blocked | WorkState::Deferred)
         ) {
             self.slots.set_pending(key, WorkState::Queued)
         } else {

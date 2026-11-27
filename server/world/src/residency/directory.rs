@@ -310,9 +310,42 @@ impl<G: Generator + 'static> Residency<G> {
                 Slot::Pending(WorkState::Queued) => stats.queued += 1,
                 Slot::Pending(WorkState::Failed) => stats.failed += 1,
                 Slot::Pending(WorkState::Blocked) => stats.blocked += 1,
-                Slot::Pending(WorkState::Loading(_)) | Slot::Resident(_) => {}
+                Slot::Pending(WorkState::Loading(_) | WorkState::Deferred) | Slot::Resident(_) => {}
             }
         }
         stats
+    }
+
+    /// 当前因外部存储未确认切点暂缓恢复的槽位数，随最后一个兴趣移除自动回收。
+    #[must_use]
+    pub fn deferred_count(&self) -> usize {
+        self.slots
+            .entries
+            .values()
+            .filter(|slot| matches!(slot, Slot::Pending(WorkState::Deferred)))
+            .count()
+    }
+
+    /// 将当前仍被需要的暂缓恢复项按预算重新排队，返回本次恢复排队的数量。
+    pub fn resume_deferred(&mut self, budget: usize) -> usize {
+        if budget == 0 {
+            return 0;
+        }
+        let mut deferred: Vec<_> = self
+            .slots
+            .entries
+            .iter()
+            .filter_map(|(&key, slot)| {
+                matches!(slot, Slot::Pending(WorkState::Deferred)).then_some(key)
+            })
+            .collect();
+        deferred.sort_unstable_by_key(|key| (key.space().0, key.coords()));
+        let mut resumed = 0;
+        for key in deferred.into_iter().take(budget) {
+            if self.slots.set_pending(key, WorkState::Queued) {
+                resumed += 1;
+            }
+        }
+        resumed
     }
 }

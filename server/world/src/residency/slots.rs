@@ -13,6 +13,7 @@ pub(super) enum WorkState {
     Loading(u64),
     Failed,
     Blocked,
+    Deferred,
 }
 
 #[derive(Debug)]

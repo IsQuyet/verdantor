@@ -156,7 +156,7 @@ pub(super) fn assert_resident_accounting<G: Generator + 'static>(directory: &Res
             Slot::Pending(WorkState::Queued) => expected.queued += 1,
             Slot::Pending(WorkState::Failed) => expected.failed += 1,
             Slot::Pending(WorkState::Blocked) => expected.blocked += 1,
-            Slot::Pending(WorkState::Loading(_)) => {}
+            Slot::Pending(WorkState::Loading(_) | WorkState::Deferred) => {}
         }
     }
     assert_eq!(
