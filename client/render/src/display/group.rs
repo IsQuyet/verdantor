@@ -3,11 +3,13 @@ use std::{
     sync::Arc,
 };
 
-use replica::ConfirmedView;
+use replica::PresentationView;
 use space::ChunkKey;
 use world_state::{ContextStatus, SourceManifest};
 
 use crate::{DisplayGroupId, DisplayIssue, DisplayRecord, DisplayTicket};
+
+use super::source;
 
 pub(super) enum WorkState {
     Idle,
@@ -26,6 +28,7 @@ pub(super) enum WorkState {
     },
     BlockedMesh {
         sources: Arc<SourceManifest>,
+        speculative: bool,
         required: Option<usize>,
         issue: DisplayIssue,
     },
@@ -113,17 +116,26 @@ impl Entry {
         keys
     }
 
-    pub(super) fn refresh(&mut self, view: &ConfirmedView) {
-        if self.displayed.as_ref().is_some_and(|displayed| {
-            displayed.sources().context_status(|key| view.snapshot(key)) == ContextStatus::Changed
-        }) {
+    pub(super) fn refresh(&mut self, view: &PresentationView) {
+        let fresh = self.displayed.as_ref().is_some_and(|displayed| {
+            source::matches(displayed.sources(), displayed.speculative, view)
+        });
+        if !fresh
+            && self.displayed.as_ref().is_some_and(|displayed| {
+                displayed.speculative
+                    || displayed.sources().context_status(|key| view.snapshot(key))
+                        == ContextStatus::Changed
+            })
+        {
             self.displayed = None;
         }
         match &self.work {
             WorkState::Loading { .. } => return,
-            WorkState::BlockedMesh { sources, .. } if sources.matches(|key| view.snapshot(key)) => {
-                return;
-            }
+            WorkState::BlockedMesh {
+                sources,
+                speculative,
+                ..
+            } if source::matches(sources, *speculative, view) => return,
             // 编码载荷压缩不改变 Brick 历史，相关重查仍须重新 gather 与计费。
             WorkState::BlockedInput { .. } => {
                 self.work = WorkState::Idle;
@@ -131,11 +143,7 @@ impl Entry {
             }
             _ => {}
         }
-        self.work = if self
-            .displayed
-            .as_ref()
-            .is_some_and(|displayed| displayed.sources().matches(|key| view.snapshot(key)))
-        {
+        self.work = if fresh {
             WorkState::Fresh
         } else {
             WorkState::Idle
@@ -144,7 +152,7 @@ impl Entry {
 }
 
 pub(super) struct DisplayGroup {
-    pub(super) view: Arc<ConfirmedView>,
+    pub(super) view: PresentationView,
     pub(super) center: ChunkKey,
     pub(super) keys: HashSet<ChunkKey>,
     pub(super) dependents: HashMap<ChunkKey, HashSet<ChunkKey>>,

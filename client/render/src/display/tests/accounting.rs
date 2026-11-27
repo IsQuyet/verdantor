@@ -97,6 +97,7 @@ fn physical_input_contributions_are_released_once_per_ticket() {
                 key: root,
                 mode: display.mode(),
                 input_bytes: bytes,
+                speculative: false,
             },
         );
         assert_index(&display);
@@ -212,6 +213,7 @@ fn incremental_accounting_local_measurement() {
                 key: root,
                 mode: display.mode(),
                 input_bytes: 1234,
+                speculative: false,
             },
         );
         assert_index(&display);

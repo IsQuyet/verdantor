@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use replica::{ConfirmedView, ViewChangeScope};
+use replica::{ConfirmedView, PresentationView, ViewChangeScope};
 use space::ChunkKey;
 
 use crate::{DisplayError, DisplayGroupId, NaturalView};
@@ -53,7 +53,22 @@ impl NaturalDisplay {
         keys: &[ChunkKey],
         view: Arc<ConfirmedView>,
     ) -> Result<(), DisplayError> {
-        self.check_view(&view)?;
+        self.set_presentation_targets(group, center, keys, PresentationView::from_confirmed(view))
+    }
+
+    /// 完整重绑定本组目标和中心，使用包含可选预测覆盖的冻结表现输入。
+    ///
+    /// # Errors
+    ///
+    /// 目标数量、归属、运行或任务域不满足时原子拒绝，见 [`Self::set_targets`]。
+    pub fn set_presentation_targets(
+        &mut self,
+        group: DisplayGroupId,
+        center: ChunkKey,
+        keys: &[ChunkKey],
+        view: PresentationView,
+    ) -> Result<(), DisplayError> {
+        self.check_view(view.confirmed())?;
         let previous = self.groups.get(&group).map_or(0, |group| group.keys.len());
         if keys.len() > self.limits.max_targets.get() - (self.entries.len() - previous) {
             return Err(DisplayError::TargetLimit {
@@ -96,7 +111,7 @@ impl NaturalDisplay {
             }
         }
         let input = self.groups.entry(group).or_insert_with(|| DisplayGroup {
-            view: Arc::clone(&view),
+            view: view.clone(),
             center,
             keys: HashSet::new(),
             dependents: HashMap::new(),
@@ -140,12 +155,30 @@ impl NaturalDisplay {
         view: &Arc<ConfirmedView>,
         scope: &ViewChangeScope,
     ) -> Result<(), DisplayError> {
-        self.check_view(view)?;
+        self.apply_presentation_changes(
+            group,
+            &PresentationView::from_confirmed(Arc::clone(view)),
+            scope,
+        )
+    }
+
+    /// 用最新表现输入覆盖本组，并按合并的确认、预测变化范围去重重查。
+    ///
+    /// # Errors
+    ///
+    /// 与 [`Self::apply_view_changes`] 的组身份、运行和任务域要求相同。
+    pub fn apply_presentation_changes(
+        &mut self,
+        group: DisplayGroupId,
+        view: &PresentationView,
+        scope: &ViewChangeScope,
+    ) -> Result<(), DisplayError> {
+        self.check_view(view.confirmed())?;
         let input = self
             .groups
             .get_mut(&group)
             .ok_or(DisplayError::UnknownGroup { group })?;
-        input.view = Arc::clone(view);
+        input.view = view.clone();
         let candidates: HashSet<_> = match scope {
             ViewChangeScope::Reset => input.keys.clone(),
             ViewChangeScope::Keys(keys) => keys

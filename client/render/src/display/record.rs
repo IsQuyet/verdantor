@@ -28,6 +28,7 @@ pub struct DisplayRecord {
     pub(super) materials: Arc<MaterialMixtures>,
     pub(super) blocks: Arc<BlockMesh>,
     pub(super) sources: Arc<SourceManifest>,
+    pub(crate) speculative: bool,
     pub(super) usage: MemoryUsage,
 }
 

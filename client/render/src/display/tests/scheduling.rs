@@ -70,6 +70,7 @@ fn ready_snapshot_preserves_attempt_budget_and_rebinds_group_priority() {
             key: root,
             mode: display.mode(),
             input_bytes: display.limits.max_input_bytes.get(),
+            speculative: false,
         },
     );
     let progress = display
@@ -124,6 +125,7 @@ fn capacity_retries_follow_usage_and_local_conditions_without_idle_scans() {
         display.update_entry(key, |entry, _| {
             entry.work = WorkState::BlockedMesh {
                 sources: old.shared_sources(),
+                speculative: false,
                 required: Some(bytes * 4),
                 issue: DisplayIssue::MeshCount,
             }
@@ -132,6 +134,7 @@ fn capacity_retries_follow_usage_and_local_conditions_without_idle_scans() {
     display.update_entry(keys[3], |entry, _| {
         entry.work = WorkState::BlockedMesh {
             sources: old.shared_sources(),
+            speculative: false,
             required: Some(bytes * 4),
             issue: DisplayIssue::BuildBytes {
                 required: bytes * 4,
@@ -215,6 +218,7 @@ fn indexed_scheduling_local_measurement() {
                 entry.work = if i % 4 == 0 {
                     WorkState::BlockedMesh {
                         sources: old.shared_sources(),
+                        speculative: false,
                         required: Some(usize::MAX),
                         issue: DisplayIssue::MeshCount,
                     }

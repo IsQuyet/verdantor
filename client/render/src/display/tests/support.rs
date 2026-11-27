@@ -174,6 +174,7 @@ pub(in crate::display) fn record(mode: NaturalView, occupied: bool) -> DisplayRe
         materials: Arc::new(build.materials),
         blocks: Arc::new(build.blocks),
         sources: Arc::new(build.sources),
+        speculative: false,
         usage: build.usage,
     }
 }

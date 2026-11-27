@@ -38,6 +38,7 @@ pub(super) struct Entry {
     pub(super) ticket: DisplayTicket,
     mode: NaturalView,
     sources: Arc<SourceManifest>,
+    speculative: bool,
     pub(super) rendered: Option<Rendered>,
 }
 
@@ -123,7 +124,7 @@ impl NaturalScene {
             mode == self.shading && display.scene_keys().any(|key| {
                 matches!(display.displayed(key), Lookup::Known(record)
                     if Arc::ptr_eq(record.sources().content(), content)
-                        && display.source_status(key, record.sources()) == Some(ContextStatus::Compatible))
+                        && display.source_status(key, record.sources(), record.speculative) == Some(ContextStatus::Compatible))
             })
         });
         let mut progress = SceneProgress::default();
@@ -251,6 +252,7 @@ impl NaturalScene {
                 ticket: record.ticket(),
                 mode: record.mesh().mode(),
                 sources: record.shared_sources(),
+                speculative: record.speculative,
                 rendered: None,
             },
         );
@@ -300,7 +302,7 @@ impl NaturalScene {
             .filter_map(|(&key, entry)| {
                 (entry.mode != display.mode()
                     || matches!(
-                        display.source_status(key, &entry.sources),
+                        display.source_status(key, &entry.sources, entry.speculative),
                         None | Some(ContextStatus::Changed)
                     ))
                 .then_some(key)
@@ -319,7 +321,7 @@ impl NaturalScene {
         if self.pending.as_ref().is_some_and(|pending| {
             let key = pending.asset.key();
             pending.record.mesh().mode() != display.mode()
-                || display.source_status(key, pending.record.sources())
+                || display.source_status(key, pending.record.sources(), pending.record.speculative)
                     != Some(ContextStatus::Compatible)
                 || self
                     .entries
@@ -478,6 +480,7 @@ impl NaturalScene {
                 ticket: pending.record.ticket(),
                 mode: pending.record.mesh().mode(),
                 sources: pending.record.shared_sources(),
+                speculative: pending.record.speculative,
                 rendered,
             },
         );

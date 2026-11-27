@@ -15,6 +15,7 @@ use super::receive::profile_result;
 use super::{
     group::WorkState,
     record::DisplayTicket,
+    source,
     state::{InFlight, NaturalDisplay},
     types::{DisplayIssue, DisplayProgress},
 };
@@ -100,26 +101,21 @@ impl NaturalDisplay {
                 });
                 continue;
             };
+            let speculative = requested.iter().any(|&key| group.view.predicts(key));
             let old = entry
                 .displayed
                 .as_ref()
                 .map(|record| record.memory_usage().total_bytes());
             if let Some(issue) = output_issue(self.limits, usage, old, None) {
-                #[cfg(feature = "profiling")]
-                tracing::info!(target: "verdantor::profiling", key = ?key, mode = ?self.mode, issue = ?issue, "render.display.blocked_capacity");
-                self.update_entry(key, |entry, _| {
-                    entry.work = WorkState::BlockedMesh {
-                        sources: Arc::new(input.wake_sources().clone()),
-                        required: None,
-                        issue,
-                    };
-                });
+                let source_read_predicted =
+                    source::uses_prediction(input.wake_sources(), &group.view);
+                self.defer_output(key, &input, source_read_predicted, issue);
                 continue;
             }
             if bytes > input_available {
                 continue;
             }
-            if self.submit(key, input, requested, bytes)? {
+            if self.submit(key, input, requested, bytes, speculative)? {
                 progress.submitted += 1;
             } else {
                 break;
@@ -128,12 +124,32 @@ impl NaturalDisplay {
         Ok(())
     }
 
+    fn defer_output(
+        &mut self,
+        key: ChunkKey,
+        input: &MeshTask,
+        speculative: bool,
+        issue: DisplayIssue,
+    ) {
+        #[cfg(feature = "profiling")]
+        tracing::info!(target: "verdantor::profiling", key = ?key, mode = ?self.mode, issue = ?issue, "render.display.blocked_capacity");
+        self.update_entry(key, |entry, _| {
+            entry.work = WorkState::BlockedMesh {
+                sources: Arc::new(input.wake_sources().clone()),
+                speculative,
+                required: None,
+                issue,
+            };
+        });
+    }
+
     fn submit(
         &mut self,
         key: ChunkKey,
         input: MeshTask,
         requested: HashSet<ChunkKey>,
         input_bytes: usize,
+        speculative: bool,
     ) -> Result<bool, DisplayError> {
         let serial = self.next_ticket.ok_or(DisplayError::TicketExhausted)?;
         self.next_ticket = serial.checked_add(1);
@@ -158,6 +174,7 @@ impl NaturalDisplay {
                         key,
                         mode,
                         input_bytes,
+                        speculative,
                     },
                 );
                 self.update_entry(key, |entry, _| {

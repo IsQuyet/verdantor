@@ -13,6 +13,7 @@ use super::{
     group::WorkState,
     record::DisplayRecord,
     schedule::output_issue,
+    source,
     state::NaturalDisplay,
     types::{DisplayIssue, DisplayProgress},
 };
@@ -80,7 +81,7 @@ impl NaturalDisplay {
                 continue;
             }
             self.update_entry(tag.key, |entry, _| entry.work = WorkState::Idle);
-            self.complete(tag, output, progress)?;
+            self.complete(tag, output, physical.speculative, progress)?;
         }
         Ok(())
     }
@@ -89,6 +90,7 @@ impl NaturalDisplay {
         &mut self,
         tag: TaskKey,
         output: MeshCompletion,
+        speculative: bool,
         progress: &mut DisplayProgress,
     ) -> Result<(), DisplayError> {
         #[cfg(feature = "profiling")]
@@ -110,12 +112,12 @@ impl NaturalDisplay {
                     profile_result(tag, "invalid_identity");
                     return Err(DisplayError::ResultSource { key: tag.key });
                 }
-                if self.source_status(tag.key, &sources) != Some(ContextStatus::Compatible)
+                if self.source_status(tag.key, &sources, false) != Some(ContextStatus::Compatible)
                     || !self
                         .entries
                         .get(&tag.key)
                         .and_then(|entry| self.groups.get(&entry.group))
-                        .is_some_and(|group| sources.matches(|key| group.view.snapshot(key)))
+                        .is_some_and(|group| source::matches(&sources, speculative, &group.view))
                 {
                     // 超限只证明旧输入不能构建，不约束已经到达的较新输入。
                     #[cfg(feature = "profiling")]
@@ -129,6 +131,7 @@ impl NaturalDisplay {
                     self.update_entry(tag.key, |entry, _| {
                         entry.work = WorkState::BlockedMesh {
                             sources: Arc::new(sources),
+                            speculative,
                             required: Some(required),
                             issue: DisplayIssue::BuildBytes { required, limit },
                         };
@@ -151,6 +154,7 @@ impl NaturalDisplay {
                 self.update_entry(tag.key, |entry, _| {
                     entry.work = WorkState::BlockedMesh {
                         sources: Arc::new(sources),
+                        speculative,
                         required: Some(required),
                         issue,
                     };
@@ -170,7 +174,8 @@ impl NaturalDisplay {
                     profile_result(tag, "invalid_identity");
                     return Err(DisplayError::ResultSource { key: tag.key });
                 }
-                if self.source_status(tag.key, &build.sources) != Some(ContextStatus::Compatible)
+                if self.source_status(tag.key, &build.sources, false)
+                    != Some(ContextStatus::Compatible)
                     || self
                         .entries
                         .get(&tag.key)
@@ -182,13 +187,19 @@ impl NaturalDisplay {
                     progress.stale += 1;
                     return Ok(());
                 }
-                self.install(tag, build, progress);
+                self.install(tag, build, speculative, progress);
             }
         }
         Ok(())
     }
 
-    fn install(&mut self, tag: TaskKey, build: DisplayBuild, progress: &mut DisplayProgress) {
+    fn install(
+        &mut self,
+        tag: TaskKey,
+        build: DisplayBuild,
+        speculative: bool,
+        progress: &mut DisplayProgress,
+    ) {
         #[cfg(feature = "profiling")]
         let _span = tracing::info_span!(target: "verdantor::profiling", "render.display.adopt", key = ?tag.key, ticket = tag.ticket.value(), mode = ?tag.mode).entered();
         let usage = self.output_usage();
@@ -199,7 +210,13 @@ impl NaturalDisplay {
                 .as_ref()
                 .map(|record| record.memory_usage().total_bytes());
             let required = build.usage.total_bytes();
-            let fresh = build.sources.matches(|key| view.snapshot(key));
+            let fresh = source::matches(&build.sources, speculative, view);
+            if speculative && !fresh {
+                #[cfg(feature = "profiling")]
+                profile_result(tag, "stale_prediction");
+                progress.stale += 1;
+                return;
+            }
             if let Some(issue) = output_issue(limits, usage, old, Some(required)) {
                 if !fresh {
                     #[cfg(feature = "profiling")]
@@ -211,6 +228,7 @@ impl NaturalDisplay {
                 profile_result(tag, "blocked_capacity");
                 entry.work = WorkState::BlockedMesh {
                     sources: Arc::new(build.sources),
+                speculative,
                     required: Some(required),
                     issue,
                 };
@@ -222,6 +240,7 @@ impl NaturalDisplay {
                 materials: Arc::new(build.materials),
                 blocks: Arc::new(build.blocks),
                 sources: Arc::new(build.sources),
+                speculative,
                 usage: build.usage,
             });
             entry.work = if fresh {

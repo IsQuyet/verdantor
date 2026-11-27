@@ -8,7 +8,7 @@ use std::{
 use bevy_ecs::prelude::Resource;
 use compute::ComputeExecutor;
 use rayon::ThreadPool;
-use replica::ConfirmedView;
+use replica::PresentationView;
 use space::ChunkKey;
 use voxel::Lookup;
 use world_state::{ContextStatus, SourceManifest, WorldRun};
@@ -22,6 +22,7 @@ use crate::{
 use super::{
     group::{CapacityCondition, DisplayGroup, Entry, EntryContribution, WorkState},
     record::{DisplayRecord, DisplayTicket},
+    source,
     types::{DisplayIssue, DisplayProgress, DisplayShutdown, DisplayStats},
 };
 
@@ -29,6 +30,7 @@ pub(super) struct InFlight {
     pub(super) key: ChunkKey,
     pub(super) mode: NaturalView,
     pub(super) input_bytes: usize,
+    pub(super) speculative: bool,
 }
 
 // 距离依赖组中心，完整空间与坐标直接从 key 派生，判等和排序对应同一个目标身份。
@@ -133,7 +135,7 @@ impl NaturalDisplay {
     pub(super) fn update_entry(
         &mut self,
         key: ChunkKey,
-        update: impl FnOnce(&mut Entry, &Arc<ConfirmedView>),
+        update: impl FnOnce(&mut Entry, &PresentationView),
     ) {
         let Some(entry) = self.entries.get_mut(&key) else {
             return;
@@ -164,7 +166,7 @@ impl NaturalDisplay {
         {
             self.refresh_count += 1;
         }
-        self.update_entry(key, |entry, view| entry.refresh(view));
+        self.update_entry(key, Entry::refresh);
     }
 
     pub(super) fn remove_entry(&mut self, key: ChunkKey) {
@@ -232,6 +234,7 @@ impl NaturalDisplay {
         &self,
         key: ChunkKey,
         sources: &SourceManifest,
+        speculative: bool,
     ) -> Option<ContextStatus> {
         self.entries.get(&key).and_then(|entry| {
             let view = &self.groups.get(&entry.group)?.view;
@@ -245,6 +248,8 @@ impl NaturalDisplay {
                         .is_some_and(|record| std::ptr::eq(record.sources(), sources))
                 {
                     ContextStatus::Compatible
+                } else if speculative && !source::matches(sources, true, view) {
+                    ContextStatus::Changed
                 } else {
                     sources.context_status(|key| view.snapshot(key))
                 }

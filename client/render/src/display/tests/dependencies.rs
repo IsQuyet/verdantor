@@ -68,7 +68,7 @@ fn indexed_changes_skip_unrelated_keys_and_deduplicate_refreshes() {
         .unwrap();
     assert_eq!(display.refresh_count, before);
     assert!(Arc::ptr_eq(
-        &display.groups[&DisplayGroupId(0)].view,
+        display.groups[&DisplayGroupId(0)].view.confirmed(),
         &latest
     ));
     display
@@ -152,6 +152,44 @@ fn index_keeps_old_display_sources_and_current_work_until_they_retire() {
     assert_index(&display);
     assert!(display.groups[&DisplayGroupId(0)].dependents.is_empty());
     assert_ne!(missing, root);
+}
+
+// 预测覆盖退出后，即使正式来源占用同一序号，也要依据实际 Brick 载荷撤下旧网格。
+#[test]
+fn speculative_mesh_retires_when_its_numbers_collide_with_confirmed_sources() {
+    let mut display = owner();
+    let root = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+    let mut old = record(NaturalView::RawCubes, true);
+    old.speculative = true;
+    let snapshots: Vec<_> = old
+        .sources()
+        .chunk_keys()
+        .map(|key| {
+            ChunkSnapshot::baseline(
+                display.run,
+                key,
+                GenerationId::from_hash(blake3::hash(b"memory-breakdown")),
+                ContentChunk::new(
+                    Arc::clone(old.sources().content()),
+                    ChunkData::uniform(VoxelSample::AIR),
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    let current = confirmed_snapshots(&snapshots);
+    assert!(old.sources().matches(|key| current.snapshot(key)));
+    let group = DisplayGroupId(0);
+    display
+        .set_targets(group, root, &[root], Arc::clone(&current))
+        .unwrap();
+    display.update_entry(root, |entry, _| entry.displayed = Some(old));
+    display
+        .apply_view_changes(group, &current, &ViewChangeScope::Reset)
+        .unwrap();
+    assert!(matches!(display.displayed(root), Lookup::NotResident));
+    assert!(matches!(display.entries[&root].work, WorkState::Idle));
+    assert_index(&display);
 }
 
 // 空切点先安装同一 Arc 后，Reset 或补交相关 Keys 仍履行缺失重试义务。
@@ -303,6 +341,7 @@ fn blocked_mesh_dependencies_retire_when_capacity_wakes_the_target() {
     display.update_entry(root, |entry, _| {
         entry.work = WorkState::BlockedMesh {
             sources,
+            speculative: false,
             required: Some(1),
             issue: DisplayIssue::MeshCount,
         }

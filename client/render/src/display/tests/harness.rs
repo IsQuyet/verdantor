@@ -219,11 +219,13 @@ pub(super) fn accounting_work_states(
         },
         WorkState::BlockedMesh {
             sources: old.shared_sources(),
+            speculative: false,
             required: None,
             issue: DisplayIssue::MeshCount,
         },
         WorkState::BlockedMesh {
             sources: old.shared_sources(),
+            speculative: false,
             required: Some(20),
             issue: DisplayIssue::MeshBytes {
                 required: 20,
@@ -232,6 +234,7 @@ pub(super) fn accounting_work_states(
         },
         WorkState::BlockedMesh {
             sources: old.shared_sources(),
+            speculative: false,
             required: Some(20),
             issue: DisplayIssue::BuildBytes {
                 required: 20,

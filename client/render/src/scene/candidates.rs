@@ -50,7 +50,7 @@ impl NaturalScene {
                 || {
                     #[cfg(feature = "profiling")]
                     let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.validate", key = ?key, ticket = record.ticket().value(), mode = ?record.mesh().mode()).entered();
-                    display.source_status(key, record.sources()) != Some(ContextStatus::Compatible)
+                    display.source_status(key, record.sources(), record.speculative) != Some(ContextStatus::Compatible)
                 }
                 || self.blocked.get(&key).is_some_and(|blocked| {
                     blocked.ticket == record.ticket()
