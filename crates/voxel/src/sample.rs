@@ -30,6 +30,25 @@ impl NaturalSample {
     /// 每个采样间距对应的密度单位数。
     pub const UNITS_PER_VOXEL: u8 = 64;
 
+    /// 距表面达到该采样间距数时，两侧都已进入饱和值。
+    pub const SATURATION_DISTANCE: u8 = Self::SURFACE.div_ceil(Self::UNITS_PER_VOXEL);
+
+    /// 将相对表面的有符号距离按采样间距量化，负数表示内部。
+    ///
+    /// 调用方提供已经过校验或内部计算的距离。无穷远距离量化为相应饱和值。
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "显式四舍五入并将标量饱和到 u8 值域后量化"
+    )]
+    pub fn encode_distance(distance: f64) -> u8 {
+        debug_assert!(!distance.is_nan());
+        (f64::from(Self::SURFACE) + f64::from(Self::UNITS_PER_VOXEL) * distance)
+            .round()
+            .clamp(0.0, f64::from(u8::MAX)) as u8
+    }
+
     /// 受检构造自然采样，不静默修正材料或密度。
     ///
     /// # Errors
@@ -133,6 +152,14 @@ pub trait SampleRules {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 同一标量编码保留格心的半格距离，并在窄带两侧饱和。
+    #[test]
+    fn signed_distance_encodes_half_cells_and_saturation() {
+        for (distance, expected) in [(-2.0, 0), (-0.5, 96), (0.0, 128), (0.5, 160), (2.0, 255)] {
+            assert_eq!(NaturalSample::encode_distance(distance), expected);
+        }
+    }
 
     // 所有密度与材料组合严格遵循同一关系。
     #[test]
