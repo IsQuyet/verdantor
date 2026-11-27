@@ -119,18 +119,19 @@ fn run(writer: &mut Writer<impl BaselineProvider>, shared: &Shared) {
 fn next_work(shared: &Shared, pending: &mut Vec<Item>) -> Work {
     let mut inner = shared.lock();
     loop {
+        if inner.lifecycle == Lifecycle::Abandoned {
+            return Work::Stop;
+        }
         if inner.fault.is_some() {
-            if inner.lifecycle == Lifecycle::Abandoned && inner.outstanding() == 0 {
-                return Work::Stop;
-            }
             if inner.retry_requested {
                 return Work::Write;
             }
         } else if let Some(first) = inner.first {
             let delay = BATCH_INTERVAL.saturating_sub(first.elapsed());
-            if inner.lifecycle != Lifecycle::Open || delay.is_zero() {
+            if inner.lifecycle != Lifecycle::Open || inner.flush_requested || delay.is_zero() {
                 pending.extend(inner.queue.drain(..));
                 inner.first = None;
+                inner.flush_requested = false;
                 return Work::Write;
             }
             inner = shared.wait_with_timeout(inner, delay);
@@ -141,12 +142,8 @@ fn next_work(shared: &Shared, pending: &mut Vec<Item>) -> Work {
         {
             inner.checkpoint_requested = false;
             return Work::Checkpoint;
-        } else if inner.lifecycle != Lifecycle::Open
-            && inner.outstanding() == 0
-            && inner.lifecycle == Lifecycle::Abandoned
-        {
-            return Work::Stop;
         }
+        inner.flush_requested = false;
         inner = shared.wait(inner);
     }
 }

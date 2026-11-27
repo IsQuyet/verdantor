@@ -75,6 +75,7 @@ pub(super) struct Inner {
     pub(super) saved: SavedWatermark,
     pub(super) fault: Option<Arc<SaveFault>>,
     pub(super) retry_requested: bool,
+    pub(super) flush_requested: bool,
     pub(super) lifecycle: Lifecycle,
     pub(super) shutdown_error: Option<StorageError>,
     pub(super) checkpoint_requested: bool,
@@ -113,6 +114,7 @@ impl Shared {
                 saved,
                 fault: None,
                 retry_requested: false,
+                flush_requested: false,
                 lifecycle: Lifecycle::Open,
                 shutdown_error: None,
                 checkpoint_requested: false,
@@ -181,7 +183,12 @@ impl Shared {
             return;
         }
         inner.lifecycle = Lifecycle::Abandoned;
-        inner.checkpoint_requested = true;
+        inner.checkpoint_requested = false;
+        inner.flush_requested = false;
+        inner.first = None;
+        while let Some(item) = inner.queue.pop_front() {
+            inner.release(item.charge);
+        }
         self.changed.notify_all();
     }
 }
@@ -236,11 +243,23 @@ impl SaveHandle {
         }
     }
 
+    /// 唤醒后台写线程立即刷写当前已移交批次，不改变服务打开状态，用于优雅关闭前预排空。
+    pub fn flush(&self) {
+        let mut inner = self.0.lock();
+        if inner.lifecycle == Lifecycle::Open && inner.fault.is_none() && !inner.queue.is_empty() {
+            inner.flush_requested = true;
+            self.0.changed.notify_all();
+        }
+    }
+
     /// 请求重新提交正在保留的原始批次。返回值表示是否有待重试的故障。
     #[must_use]
     pub fn retry(&self) -> bool {
         let mut inner = self.0.lock();
-        if inner.fault.is_none() || inner.lifecycle == Lifecycle::Closed || inner.retry_requested {
+        if inner.fault.is_none()
+            || matches!(inner.lifecycle, Lifecycle::Abandoned | Lifecycle::Closed)
+            || inner.retry_requested
+        {
             return false;
         }
         inner.retry_requested = true;
@@ -266,7 +285,7 @@ impl SaveHandle {
             {
                 return Err(StorageError::SaveFault(Arc::clone(fault)));
             }
-            if inner.lifecycle == Lifecycle::Closed {
+            if matches!(inner.lifecycle, Lifecycle::Abandoned | Lifecycle::Closed) {
                 return Err(StorageError::Closed);
             }
             let left = timeout.saturating_sub(start.elapsed());
@@ -287,15 +306,19 @@ pub struct SaveTicket {
 
 impl SaveTicket {
     /// 移交已发布的包。发布方保证体素载荷和 Chunk 数在票的预算内并按切点顺序移交。
-    /// 已获票的包在故障或关闭期间也可移交，额度已经为它保留。
+    /// 已获票的包在故障或正常排空关闭期间也可移交；若存储已放弃关闭则直接归还额度。
     pub fn commit(mut self, package: CommitPackage) {
         if let Some(charge) = self.charge.take() {
             let mut inner = self.shared.lock();
             inner.outstanding -= 1;
-            if inner.queue.is_empty() {
-                inner.first = Some(Instant::now());
+            if matches!(inner.lifecycle, Lifecycle::Abandoned | Lifecycle::Closed) {
+                inner.release(charge);
+            } else {
+                if inner.queue.is_empty() {
+                    inner.first = Some(Instant::now());
+                }
+                inner.queue.push_back(Item { package, charge });
             }
-            inner.queue.push_back(Item { package, charge });
             self.shared.changed.notify_all();
         }
     }

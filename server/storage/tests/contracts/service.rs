@@ -231,3 +231,34 @@ fn group_commit_coalesces_to_latest_snapshot_and_keeps_return_to_baseline_state(
     drop(read);
     world.store.shutdown().unwrap();
 }
+
+// 同一线程仍持有容量票时先析构 WorldStore 不会死锁，会立即释放目录锁，后续交票或退票安全结束。
+#[test]
+fn dropping_store_while_holding_tickets_exits_without_deadlock_and_releases_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let content = compiled(false);
+    let world = WorldStore::open_or_create(
+        temp.path(),
+        Some(creation()),
+        content.clone(),
+        SaveLimits::default(),
+        bind,
+    )
+    .unwrap();
+    let ticket_to_drop = world.save.try_reserve(1, 0).unwrap();
+    let ticket_to_commit = world.save.try_reserve(1, 0).unwrap();
+    let point = world.published.next().unwrap();
+
+    // 显式先析构 WorldStore，再释放或提交仍持有的容量票。
+    drop(world.store);
+    ticket_to_commit.commit(CommitPackage::new(point, Box::new([])));
+    drop(ticket_to_drop);
+    assert!(matches!(
+        world.save.try_reserve(0, 0),
+        Err(ReserveError::Closed)
+    ));
+
+    // 目录锁已在析构返回前释放，立即重开同一存档目录必须成功。
+    let mut reopened = open(temp.path(), false, &content);
+    reopened.store.shutdown().unwrap();
+}
