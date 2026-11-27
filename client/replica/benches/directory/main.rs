@@ -17,37 +17,44 @@ use self::{
     inputs::{HeldEntry, MOVES, Move, PRIMARY_RADIUS_VOXELS, SCALES, inputs},
 };
 
+#[cfg(not(feature = "tracy"))]
+fn main() {
+    report_sizes();
+    divan::main();
+}
+
+#[cfg(feature = "tracy")]
 fn main() -> Result<(), std::io::Error> {
+    use std::time::{Duration, Instant};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    report_sizes();
+    let subscriber =
+        tracing_subscriber::registry().with(tracing_tracy::TracyLayer::new(TracyConfig::default()));
+    tracing::subscriber::set_global_default(subscriber)
+        .map_err(|_| std::io::Error::other("副本基准的剖析订阅器已被安装"))?;
+    let started = Instant::now();
+    while !tracing_tracy::client::Client::is_connected() {
+        if started.elapsed() >= Duration::from_secs(30) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "等待本机 Tracy 采集器连接超过 30 秒",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _benchmark_span =
+        tracing::info_span!(target: "verdantor::profiling", "replica.bench.directory").entered();
+    divan::main();
+    Ok(())
+}
+
+fn report_sizes() {
     eprintln!(
         "目录条目大小：HeldEntry={} B，ChunkSnapshot={} B",
         size_of::<HeldEntry>(),
         size_of::<world_state::ChunkSnapshot>(),
     );
-    #[cfg(feature = "tracy")]
-    {
-        use std::time::{Duration, Instant};
-        use tracing_subscriber::layer::SubscriberExt;
-
-        let subscriber = tracing_subscriber::registry()
-            .with(tracing_tracy::TracyLayer::new(TracyConfig::default()));
-        tracing::subscriber::set_global_default(subscriber)
-            .map_err(|_| std::io::Error::other("副本基准的剖析订阅器已被安装"))?;
-        let started = Instant::now();
-        while !tracing_tracy::client::Client::is_connected() {
-            if started.elapsed() >= Duration::from_secs(30) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "等待本机 Tracy 采集器连接超过 30 秒",
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    #[cfg(feature = "tracy")]
-    let _benchmark_span =
-        tracing::info_span!(target: "verdantor::profiling", "replica.bench.directory").entered();
-    divan::main();
-    Ok(())
 }
 
 #[cfg(feature = "tracy")]
