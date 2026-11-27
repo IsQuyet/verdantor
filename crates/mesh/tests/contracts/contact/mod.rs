@@ -8,6 +8,7 @@
 mod budget;
 mod clipping;
 mod coordinates;
+mod interaction;
 mod oracle;
 mod scene;
 mod sources;

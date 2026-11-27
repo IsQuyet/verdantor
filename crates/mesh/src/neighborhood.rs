@@ -406,7 +406,7 @@ impl ChunkNeighborhood {
         }
     }
 
-    fn snapshot(&self, key: ChunkKey) -> Option<&ChunkSnapshot> {
+    pub(crate) fn snapshot(&self, key: ChunkKey) -> Option<&ChunkSnapshot> {
         if key == self.key() {
             return Some(&self.root);
         }

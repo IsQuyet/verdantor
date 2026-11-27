@@ -6,6 +6,7 @@ mod contact;
 mod cube;
 mod error;
 mod geometry;
+mod interaction;
 mod marching_cubes;
 mod natural_field;
 mod neighborhood;
@@ -22,6 +23,7 @@ pub use geometry::{
     LocalBounds, NaturalMesh, NaturalMeshMemoryBreakdown, NaturalMethod, NaturalVertex,
     SurfaceGeometry,
 };
+pub use interaction::{InteractionGeometry, InteractionScratch};
 pub use marching_cubes::{MarchingScratch, marching_cubes};
 pub use neighborhood::{ChunkNeighborhood, NATURAL_HALO};
 pub use raw_cubes::{
