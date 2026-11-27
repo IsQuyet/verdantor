@@ -1,5 +1,5 @@
 use std::{
-    num::NonZeroU64,
+    num::{NonZeroU64, NonZeroUsize},
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -17,7 +17,10 @@ use storage::{
     WorldStore,
 };
 use voxel::{BlockId, ChunkIndex, ColumnKind};
-use world_state::{CommitSeq, GenerationId, RunEpoch, UpdateResolution, WorldId};
+use world_state::{
+    ChunkSnapshot, ChunkUpdateKind, CommitPoint, CommitSeq, GenerationId, RunEpoch,
+    UpdateResolution, WorldId,
+};
 use worldgen::Generator;
 
 use super::support::{AirGenerator, connection, pool, request, server_config, source};
@@ -152,6 +155,199 @@ fn connect_and_fetch_snapshot(
         .unwrap();
     let snapshot = wait_for_snapshot(&mut client, target_key);
     (client, snapshot)
+}
+
+struct AdoptedChunk {
+    snapshot: ChunkSnapshot,
+    at: CommitPoint,
+    kind: ChunkUpdateKind,
+    masks: [u64; 3],
+}
+
+fn adopt_single_chunk(
+    client: &mut net::LocalClient,
+    key: ChunkKey,
+    next_fact: &mut u64,
+    baseline: Option<&AdoptedChunk>,
+    wait_saved: bool,
+) -> AdoptedChunk {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut manifest = None::<net::BatchManifest>;
+    let mut packet = None::<net::ChunkResult>;
+    let mut saved = None;
+    loop {
+        loop {
+            let control = match client.try_receive_control(receive_limits()) {
+                Ok(control) => control,
+                Err(ReceiveError::Empty) => break,
+                Err(error) => panic!("区域 {key:?} 控制接收失败：{error}"),
+            };
+            match control {
+                ServerControl::Manifest(next) => assert!(manifest.replace(next).is_none()),
+                ServerControl::SavedWatermark(next) => saved = Some(next),
+                ServerControl::InterestResult(result) => {
+                    assert_eq!(
+                        result.outcome(),
+                        net::InterestOutcome::Accepted,
+                        "{result:?}"
+                    );
+                }
+                ServerControl::EditOutcome { outcome, .. } => {
+                    assert!(
+                        matches!(outcome, EditOutcome::Applied { .. }),
+                        "{outcome:?}"
+                    );
+                }
+                _ => {}
+            }
+        }
+        while let Ok(result) = client.try_receive_chunk(receive_limits()) {
+            assert!(packet.replace(result).is_none());
+        }
+        if manifest
+            .as_ref()
+            .is_some_and(|value| value.required().is_empty())
+        {
+            assert!(packet.is_none());
+            acknowledge(client, next_fact, manifest.take().unwrap().id());
+        }
+        if let (Some(manifest), Some(packet)) = (&manifest, &packet) {
+            let at = manifest.change().target();
+            if !wait_saved || saved.is_some_and(|mark| mark.covers(at) == Ok(true)) {
+                assert_eq!(packet.batch, manifest.id());
+                assert_eq!(manifest.required(), [key]);
+                let base = baseline.map(|old| (&old.snapshot, old.at));
+                let UpdateResolution::Ready(snapshot) = packet.update.resolve(base).unwrap() else {
+                    panic!("必须收到可解析的区域结果");
+                };
+                assert_eq!(snapshot.key(), key);
+                acknowledge(client, next_fact, manifest.id());
+                return AdoptedChunk {
+                    snapshot,
+                    at,
+                    kind: packet.update.kind(),
+                    masks: packet.update.masks(),
+                };
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "等待区域 {key:?} 的采用批次超时：清单 {manifest:?}，载荷 {}",
+            packet.is_some()
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn acknowledge(client: &mut net::LocalClient, next_fact: &mut u64, batch: net::BatchId) {
+    client
+        .try_send(ClientControl::Installed {
+            fact: NonZeroU64::new(*next_fact).unwrap(),
+            batch,
+            discarded: Box::new([]),
+        })
+        .unwrap();
+    *next_fact += 1;
+}
+
+fn move_interest(client: &mut net::LocalClient, sub: SubscriptionId, key: ChunkKey, version: u64) {
+    client
+        .try_send(ClientControl::UpdateInterest {
+            subscription: sub,
+            request: net::InterestRequest::new(
+                net::InterestVersion::new(NonZeroU64::new(version).unwrap()),
+                key,
+                0,
+                0,
+                0,
+                0,
+                request(key).capacity(),
+            ),
+        })
+        .unwrap();
+}
+
+// 单槽持久宿主移出后必须卸载本世代编辑；重新进入仍能用原精确基底解析空补丁。
+#[test]
+fn persistent_host_can_evict_an_edited_chunk_and_reenter_with_exact_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (generator, _) = source(None, false);
+    let opened = open_air_world(
+        dir.path(),
+        WorldId::new(uuid::Uuid::from_u128(79)),
+        &generator,
+        true,
+    );
+    let mut config = server_config();
+    config.run = opened.run;
+    config.residency.max_resident_chunks = NonZeroUsize::MIN;
+    let held = NonZeroUsize::new(2).unwrap();
+    config.sessions.held_chunks_per_subscription = held;
+    config.sessions.audit =
+        replication::AuditLimits::for_capacity(held, config.sessions.batch_max_age).unwrap();
+    let stone = generator
+        .content()
+        .block_id("verdantor:stone_cube")
+        .unwrap();
+    let host = spawn_persistent_server(config, generator, pool(1), opened).unwrap();
+    let target = WorldPos::new(SpaceId(1), [3, 4, 5]);
+    let key = ChunkKey::containing(target);
+    let other = ChunkKey::new(SpaceId(1), [1, 0, 0]).unwrap();
+
+    let (mut client, server) = connection();
+    let receipt = host.acceptor().accept(server).unwrap();
+    let sub = SubscriptionId::new(receipt.session(), NonZeroU64::MIN);
+    client
+        .try_send(ClientControl::Subscribe {
+            subscription: sub,
+            request: request(key),
+        })
+        .unwrap();
+    let mut next_fact = 1;
+    let baseline = adopt_single_chunk(&mut client, key, &mut next_fact, None, false);
+    client
+        .try_send(ClientControl::SubmitEdit(EditCommand::place_voxel(
+            OpId::FIRST,
+            target,
+            EditContent::Block(stone),
+            Precondition::None,
+        )))
+        .unwrap();
+    let edited = adopt_single_chunk(&mut client, key, &mut next_fact, Some(&baseline), true);
+    assert_eq!(
+        edited
+            .snapshot
+            .data()
+            .data()
+            .get(ChunkIndex::containing(target))
+            .block,
+        stone
+    );
+    assert_eq!(edited.snapshot.changed_at().seq(), CommitSeq::new(1));
+
+    move_interest(&mut client, sub, other, 2);
+    adopt_single_chunk(&mut client, other, &mut next_fact, None, false);
+    move_interest(&mut client, sub, key, 3);
+    let restored = adopt_single_chunk(&mut client, key, &mut next_fact, Some(&edited), false);
+    assert_eq!(restored.kind, ChunkUpdateKind::Patch);
+    assert_eq!(restored.masks, [0; 3]);
+    assert_eq!(
+        restored.snapshot.revision_id(),
+        edited.snapshot.revision_id()
+    );
+    assert_eq!(
+        restored.snapshot.column_versions(),
+        edited.snapshot.column_versions()
+    );
+    assert_eq!(
+        restored.snapshot.brick_changes(),
+        edited.snapshot.brick_changes()
+    );
+    drop(client);
+    assert!(matches!(
+        host.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
 }
 
 // 持久化宿主完成放置落盘、优雅关闭后重开新世代，应恢复已保存方块并可继续编辑回基线。

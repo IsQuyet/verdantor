@@ -33,7 +33,6 @@ use crate::{
 struct Persistence {
     store: WorldStore,
     save: SaveHandle,
-    saved: SavedWatermark,
 }
 
 #[derive(Resource)]
@@ -83,19 +82,22 @@ where
         residency: &mut Residency<G>,
         drain_epoch: Option<u64>,
         resume_deferred: bool,
-    ) {
-        let Some(persistence) = &mut self.persistence else {
+    ) -> Result<SavedWatermark, ServerFault> {
+        let Some(persistence) = &self.persistence else {
             if let Some(epoch) = drain_epoch {
                 self.drain.report(epoch, DrainStatus::Drained);
             }
-            return;
+            return Ok(SavedWatermark::baseline(self.config.run));
         };
         if drain_epoch.is_some() {
             persistence.save.flush();
         }
         let status = persistence.save.status();
-        if status.saved.point() != persistence.saved.point() {
-            persistence.saved = status.saved;
+        // 兴趣接纳与卸载共享同一次耐久观察，公布水位前先解除已保存区域的驻留保护。
+        if residency
+            .observe_saved(status.saved)
+            .map_err(ServerFault::World)?
+        {
             self.sessions.set_watermark(status.saved);
         }
         // 每 tick 最多按一次预算将未确认读暂缓项重新入队，避免单 tick 超预算重排。
@@ -116,12 +118,13 @@ where
             };
             self.drain.report(epoch, next);
         }
+        Ok(status.saved)
     }
 
     fn advance(&mut self, residency: &mut Residency<G>) -> Result<(), ServerFault> {
         let mut clock = Instant::now;
         let drain_epoch = self.drain.active_epoch();
-        self.sync_persistence(residency, drain_epoch, true);
+        let saved = self.sync_persistence(residency, drain_epoch, true)?;
         self.sessions.accept_queued(&self.control);
         if drain_epoch.is_some() {
             // 排空期间无论持久化或临时宿主均停止接纳新编辑，确保 Drained 契约一致。
@@ -173,10 +176,6 @@ where
                 Err(TryRecvError::Disconnected) => return Err(ServerFault::ExecutorState),
             }
         }
-        let saved = self
-            .persistence
-            .as_ref()
-            .map_or_else(|| SavedWatermark::baseline(self.config.run), |p| p.saved);
         residency
             .evict_saved(self.config.tick.evictions.get(), saved)
             .map_err(ServerFault::World)?;
@@ -204,7 +203,7 @@ where
         );
         self.deferred_count
             .store(residency.deferred_count(), Ordering::Release);
-        self.sync_persistence(residency, self.drain.active_epoch(), false);
+        self.sync_persistence(residency, self.drain.active_epoch(), false)?;
         Ok(())
     }
 }
@@ -269,7 +268,6 @@ where
     let persistence = Persistence {
         store: opened.store,
         save: opened.save,
-        saved: opened.saved,
     };
     Ok(RuntimeParts {
         residency,
