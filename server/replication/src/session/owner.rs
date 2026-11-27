@@ -198,11 +198,12 @@ impl Session {
                     return Err(DisconnectReason::Capacity);
                 }
                 self.edit.accept_op(command.op_id)?;
-                let target_key = ChunkKey::containing(command.shape.anchor());
-                let outcome = if self.wants_active(target_key) {
-                    handle_edit(residency, &command)
-                } else {
-                    EditOutcome::Rejected(net::EditRejectReason::NotResident(target_key))
+                let outcome = match command.scope() {
+                    Ok(scope) => match scope.chunks().find(|&key| !self.wants_active(key)) {
+                        None => handle_edit(residency, &command),
+                        Some(key) => EditOutcome::Rejected(net::EditRejectReason::NotResident(key)),
+                    },
+                    Err(error) => EditOutcome::Rejected(error.kind().into()),
                 };
                 self.edit.push_outcome(command.op_id, outcome)?;
                 continue;

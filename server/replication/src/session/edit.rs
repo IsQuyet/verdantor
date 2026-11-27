@@ -1,6 +1,6 @@
 use std::{cmp::Ordering, collections::VecDeque};
 
-use edit::{EditCommand, EditErrorKind, OpId, RevalidateError};
+use edit::{EditCommand, OpId, RevalidateError};
 use net::{EditOutcome, EditRejectReason, SendRejected, ServerControl, ServerTransport};
 use world::{EditPublishError, Residency, ResidencyError};
 use world_state::SavedWatermark;
@@ -18,14 +18,7 @@ pub fn map_edit_publish_error<R>(
     map_reservation: impl FnOnce(&R) -> EditRejectReason,
 ) -> EditRejectReason {
     match error {
-        EditPublishError::Evaluation(edit) => match edit.kind() {
-            EditErrorKind::NotResident(key) => EditRejectReason::NotResident(key),
-            EditErrorKind::ContentMismatch => EditRejectReason::ContentMismatch,
-            EditErrorKind::InvalidCommand => EditRejectReason::InvalidContent,
-            EditErrorKind::TargetOccupied => EditRejectReason::TargetOccupied,
-            EditErrorKind::CoexistenceConflict => EditRejectReason::CoexistenceConflict,
-            EditErrorKind::PreconditionFailed => EditRejectReason::PreconditionFailed,
-        },
+        EditPublishError::Evaluation(edit) => edit.kind().into(),
         EditPublishError::Revalidate(revalidate) => match revalidate {
             RevalidateError::ContentChanged { .. } => EditRejectReason::ContentMismatch,
             RevalidateError::NotResident(key) => EditRejectReason::NotResident(*key),
