@@ -198,9 +198,7 @@ impl Session {
                     return Err(DisconnectReason::Capacity);
                 }
                 self.edit.accept_op(command.op_id)?;
-                let target_key = match command.shape {
-                    edit::EditShape::Voxel(pos) => ChunkKey::containing(pos),
-                };
+                let target_key = ChunkKey::containing(command.shape.anchor());
                 let outcome = if self.wants_active(target_key) {
                     handle_edit(residency, &command)
                 } else {
