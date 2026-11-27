@@ -189,6 +189,42 @@ impl SourceManifest {
         })
     }
 
+    /// 将私有候选的实际读取重绑定到已分配正式序号的同一批快照。
+    ///
+    /// 以共享 Brick 引用或均匀值作为证明，不信任候选中的临时变化号；任一实读槽
+    /// 无法证明相同或来源上下文改变时返回 `None`。原清单保持不变。
+    #[must_use]
+    pub fn rebound<'a>(
+        &self,
+        mut lookup: impl FnMut(ChunkKey) -> Lookup<&'a ChunkSnapshot>,
+    ) -> Option<Self> {
+        let mut chunks = Vec::with_capacity(self.chunks.len());
+        for source in &self.chunks {
+            let Lookup::Known(current) = lookup(source.snapshot.key()) else {
+                return None;
+            };
+            if !self.same_context(source, current)
+                || source
+                    .snapshot
+                    .data()
+                    .data()
+                    .first_unshared_brick(current.data().data(), source.bricks)
+                    .is_some()
+            {
+                return None;
+            }
+            chunks.push(ChunkSource {
+                snapshot: current.clone(),
+                bricks: source.bricks,
+            });
+        }
+        Some(Self {
+            run: self.run,
+            content: Arc::clone(&self.content),
+            chunks,
+        })
+    }
+
     /// 单独核对解释上下文，不因 Brick 已变化就把可渐进更新的显示结果判为不可解释。
     ///
     /// Missing 不等于 Changed，已确认变化优先于其他来源暂时缺失。

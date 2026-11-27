@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use content::{CompiledContent, ContentChunk, PackSource, SOURCE_FORMAT_VERSION, compile};
-use voxel::{BrickPosition, ChunkData, ColumnKind, Lookup, VoxelSample};
+use voxel::{
+    BrickPosition, ChunkData, ChunkIndex, ColumnKind, Lookup, NaturalId, NaturalSample, VoxelSample,
+};
 use world_state::{
     BrickChanges, ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, ContextStatus,
     SourceManifest, StateError, WorldRun,
@@ -61,6 +63,44 @@ fn change_brick(
             .unwrap(),
     )
     .unwrap()
+}
+
+// 临时序号相同但样本不同的候选不能绑定；未读取的槽或正式序号变化不阻止绑定。
+#[test]
+fn rebind_checks_payload_when_provisional_sequences_can_collide() {
+    let a = snapshot(0, [1, 0, 0], 1);
+    let position = BrickPosition::new(0).unwrap();
+    let mut sources = SourceManifest::new(run(1), content());
+    sources
+        .record_brick(&a, ColumnKind::Natural, position)
+        .unwrap();
+    let with_edit = |index: ChunkIndex, seq: u64| {
+        let mut editor = a.data().data().edit();
+        editor.set_natural(index, NaturalSample::new(NaturalId(0), 140).unwrap());
+        let seq = CommitSeq::new(seq);
+        ChunkSnapshot::new(
+            a.key(),
+            a.generation(),
+            ContentChunk::new(content(), editor.finish()).unwrap(),
+            [
+                ColumnVersion::from_commit(seq),
+                ColumnVersion::BASELINE,
+                ColumnVersion::BASELINE,
+            ],
+            CommitPoint::new(run(1), seq),
+            BrickChanges::uniform(seq),
+        )
+        .unwrap()
+    };
+    let stale = with_edit(ChunkIndex::new(0).unwrap(), 1);
+    assert!(sources.matches(|_| Lookup::Known(&stale)));
+    assert!(sources.rebound(|_| Lookup::Known(&stale)).is_none());
+    assert!(sources.rebound(|_| Lookup::NotResident).is_none());
+
+    let live = with_edit(ChunkIndex::new(32767).unwrap(), 5);
+    let rebound = sources.rebound(|_| Lookup::Known(&live)).unwrap();
+    assert!(rebound.matches(|_| Lookup::Known(&live)));
+    assert!(!rebound.matches(|_| Lookup::Known(&a)));
 }
 
 // 区域遍历精确覆盖实际登记清单，多列、多 Brick 和合并都只贡献一个区域键。
