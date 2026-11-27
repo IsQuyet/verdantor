@@ -5,6 +5,7 @@ use space::ChunkKey;
 
 use super::{
     interest::{Interest, InterestState},
+    prediction::Prediction,
     session::{ClientSession, ConnectionStatus, Group, Retirement},
 };
 use crate::{ClientError, ClientFault, ExitPolicy, GroupId, Replica, facts::Fact};
@@ -92,6 +93,7 @@ impl ClientSession {
                     retirement: Retirement::None,
                     attempts: 0,
                     audit_retiring: false,
+                    prediction: Prediction::default(),
                 },
             );
         }
@@ -151,6 +153,9 @@ impl ClientSession {
             return false;
         };
         group.replica.invalidate();
+        group
+            .prediction
+            .clear(self.limits.replica.confirmed_chunks.get());
         group.desired = None;
         group.retirement = Retirement::Cancel;
         if let Some(audit) = &mut self.audit
@@ -219,6 +224,7 @@ impl ClientSession {
         self.facts.check(&fact, self.limits)?;
         if let Some(group) = self.groups.get_mut(&id) {
             group.replica.discard(&keys).map_err(ClientError::Replica)?;
+            group.reconcile_prediction(&self.content, self.limits.replica.confirmed_chunks.get());
         }
         self.facts.push(serial, fact);
         self.next_fact = serial.checked_add(1);

@@ -14,6 +14,7 @@ mod error;
 mod facts;
 mod identity;
 mod limits;
+mod presentation;
 mod view;
 
 pub use assembly::{AdoptOutcome, ExitPolicy, ReceiveOutcome, Replica, ReplicaStats, SyncState};
@@ -24,4 +25,5 @@ pub use driver::{ClientSet, install_client};
 pub use error::{CacheError, ClientError, ClientFault, ReplicaError};
 pub use identity::GroupId;
 pub use limits::{ClientAuditLimits, ClientCacheLimits, ClientLimits, ReplicaLimits};
+pub use presentation::{PresentationChanges, PresentationView};
 pub use view::{ConfirmedView, PreparedBatch};

@@ -32,6 +32,7 @@ impl ViewChanges {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct PendingChanges(Option<ViewChangeScope>);
 
 impl PendingChanges {
@@ -59,8 +60,12 @@ impl PendingChanges {
         }
     }
 
+    pub(crate) fn take_scope(&mut self) -> Option<ViewChangeScope> {
+        self.0.take()
+    }
+
     pub(crate) fn take(&mut self, view: &Arc<ConfirmedView>) -> Option<ViewChanges> {
-        self.0.take().map(|scope| ViewChanges {
+        self.take_scope().map(|scope| ViewChanges {
             view: Arc::clone(view),
             scope,
         })

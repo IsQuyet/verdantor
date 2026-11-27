@@ -79,7 +79,7 @@ impl ClientSession {
                 Ok(())
             }
             ServerControl::EditOutcome { op_id, outcome } => {
-                self.edit.receive_outcome(self.run, op_id, outcome)
+                self.receive_edit_outcome(op_id, outcome)
             }
             ServerControl::SavedWatermark(watermark) => {
                 self.edit.receive_watermark(self.run, watermark)
@@ -235,7 +235,11 @@ impl ClientSession {
             }
         }
         for group in self.groups.values_mut() {
-            group.replica.expire(now);
+            if group.replica.expire(now) {
+                group
+                    .prediction
+                    .clear(self.limits.replica.confirmed_chunks.get());
+            }
         }
     }
 }

@@ -5,6 +5,7 @@ mod edit;
 mod group_control;
 mod interest;
 mod outbound;
+mod prediction;
 mod receive;
 mod requests;
 mod session;

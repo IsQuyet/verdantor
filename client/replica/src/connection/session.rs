@@ -11,10 +11,11 @@ use world_state::WorldRun;
 use super::{
     edit::EditClientState,
     interest::{Interest, InterestState},
+    prediction::Prediction,
 };
 use crate::{
     CacheError, CachedChunks, ClientError, ClientFault, ClientLimits, GroupId, Replica,
-    ReplicaError, ViewChanges, audit::ClientAudit, cache::CacheExchange, facts::Facts,
+    ReplicaError, SyncState, ViewChanges, audit::ClientAudit, cache::CacheExchange, facts::Facts,
 };
 
 /// 连接生命周期状态，数据完整性仍由各组副本表达。
@@ -51,6 +52,7 @@ pub(super) struct Group {
     pub(super) retirement: Retirement,
     pub(super) attempts: usize,
     pub(super) audit_retiring: bool,
+    pub(super) prediction: Prediction,
 }
 
 /// 客户端连接与完整组的所有者，合并尚未发送的最新需求，不积累逐次移动命令。
@@ -221,6 +223,9 @@ impl ClientSession {
         self.edit.clear_outbound();
         for group in self.groups.values_mut() {
             group.replica.invalidate();
+            group
+                .prediction
+                .clear(self.limits.replica.confirmed_chunks.get());
         }
     }
 
@@ -229,10 +234,20 @@ impl ClientSession {
         self.edit.clear_outbound();
         for group in self.groups.values_mut() {
             group.replica.invalidate();
+            group
+                .prediction
+                .clear(self.limits.replica.confirmed_chunks.get());
         }
     }
 
     pub(super) fn handle_error(&mut self, id: GroupId, error: ReplicaError) {
+        if let Some(group) = self.groups.get_mut(&id)
+            && group.replica.state() == SyncState::NeedsResync
+        {
+            group
+                .prediction
+                .clear(self.limits.replica.confirmed_chunks.get());
+        }
         if !matches!(
             error,
             ReplicaError::BaseMismatch

@@ -95,6 +95,10 @@ impl ClientSession {
                 self.next_fact = serial.checked_add(1);
                 if let Some(group) = self.groups.get_mut(&id) {
                     group.attempts = 0;
+                    group.reconcile_prediction(
+                        &self.content,
+                        self.limits.replica.confirmed_chunks.get(),
+                    );
                 }
             }
             Err(error) => self.handle_error(id, error),
