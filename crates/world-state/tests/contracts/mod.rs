@@ -4,6 +4,7 @@ mod brick;
 mod fingerprint;
 mod snapshot;
 mod source;
+mod source_equivalence;
 mod support;
 mod update;
 mod version;

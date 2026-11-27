@@ -17,7 +17,7 @@ fn content() -> Arc<CompiledContent> {
     Arc::new(compile(&[]).unwrap())
 }
 
-fn snapshot(x: i64, changes: [u64; 3], latest: u64) -> ChunkSnapshot {
+pub(super) fn snapshot(x: i64, changes: [u64; 3], latest: u64) -> ChunkSnapshot {
     let mut bricks = BrickChanges::BASELINE;
     let mut sequences = changes
         .into_iter()
@@ -94,8 +94,10 @@ fn rebind_checks_payload_when_provisional_sequences_can_collide() {
     };
     let stale = with_edit(ChunkIndex::new(0).unwrap(), 1);
     assert!(sources.matches(|_| Lookup::Known(&stale)));
+    assert!(!sources.matches_payload(|_| Lookup::Known(&stale)));
     assert!(sources.rebound(|_| Lookup::Known(&stale)).is_none());
     assert!(sources.rebound(|_| Lookup::NotResident).is_none());
+    assert!(sources.matches_payload(|_| Lookup::Known(&a)));
 
     let live = with_edit(ChunkIndex::new(32767).unwrap(), 5);
     let rebound = sources.rebound(|_| Lookup::Known(&live)).unwrap();

@@ -196,7 +196,36 @@ impl SourceManifest {
     #[must_use]
     pub fn rebound<'a>(
         &self,
+        lookup: impl FnMut(ChunkKey) -> Lookup<&'a ChunkSnapshot>,
+    ) -> Option<Self> {
+        self.rebound_using(lookup, shared_bricks)
+    }
+
+    /// 以共享 Brick 引用或均匀值检查实读载荷，无需重建来源清单。
+    #[must_use]
+    pub fn matches_payload<'a>(
+        &self,
         mut lookup: impl FnMut(ChunkKey) -> Lookup<&'a ChunkSnapshot>,
+    ) -> bool {
+        self.chunks.iter().all(|source| {
+            let Lookup::Known(current) = lookup(source.snapshot.key()) else {
+                return false;
+            };
+            self.same_context(source, current)
+                && shared_bricks(&source.snapshot, current, source.bricks)
+        })
+    }
+
+    /// 在同一解释上下文中，按派生算法实际依赖的等价关系重绑定实读范围。
+    ///
+    /// `equivalent` 接收旧、新快照与自然、方块、液体三列的实读掩码。调用方必须对
+    /// 自身算法读取的所有信息证明等价；允许忽略不参与该派生计算的字段。需证明完整
+    /// Brick 载荷一致的调用使用 [`Self::rebound`]。
+    #[must_use]
+    pub fn rebound_using<'a>(
+        &self,
+        mut lookup: impl FnMut(ChunkKey) -> Lookup<&'a ChunkSnapshot>,
+        mut equivalent: impl FnMut(&ChunkSnapshot, &ChunkSnapshot, [u64; 3]) -> bool,
     ) -> Option<Self> {
         let mut chunks = Vec::with_capacity(self.chunks.len());
         for source in &self.chunks {
@@ -204,12 +233,7 @@ impl SourceManifest {
                 return None;
             };
             if !self.same_context(source, current)
-                || source
-                    .snapshot
-                    .data()
-                    .data()
-                    .first_unshared_brick(current.data().data(), source.bricks)
-                    .is_some()
+                || !equivalent(&source.snapshot, current, source.bricks)
             {
                 return None;
             }
@@ -303,6 +327,14 @@ impl SourceManifest {
                     .sum::<usize>(),
         }
     }
+}
+
+fn shared_bricks(previous: &ChunkSnapshot, current: &ChunkSnapshot, masks: [u64; 3]) -> bool {
+    previous
+        .data()
+        .data()
+        .first_unshared_brick(current.data().data(), masks)
+        .is_none()
 }
 
 #[derive(Debug)]
