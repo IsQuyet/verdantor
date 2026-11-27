@@ -188,6 +188,7 @@ impl<G: Generator + 'static> Residency<G> {
         if let Entry::Occupied(mut entry) = self.desired.entry(key) {
             if *entry.get() == 1 {
                 entry.remove();
+                self.geometry.remove(key);
                 // Loading 的物理任务仍留在 in_flight，完成时凭 serial 判为过期。
                 self.slots.remove_desired(key);
             } else {

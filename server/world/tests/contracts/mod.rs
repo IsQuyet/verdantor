@@ -3,6 +3,7 @@
 mod admission;
 mod edit_publish;
 mod fixtures;
+mod interaction;
 mod interest_changes;
 mod publication;
 mod residency;

@@ -69,6 +69,15 @@ pub enum ResidencyError {
         /// 前置状态失配的区域。
         key: ChunkKey,
     },
+    /// 权威交互几何准备失败。
+    Geometry {
+        /// 几何归属区块。
+        key: ChunkKey,
+        /// 提取或计费诊断。
+        error: mesh::MeshError,
+    },
+    /// 单次几何更新超过归属区块数或载荷预算。
+    GeometryBudget,
     /// 已达到驻留 Chunk 数量上限。
     ResidentLimit {
         /// 本次未被安装的 Chunk。
@@ -115,6 +124,10 @@ impl fmt::Display for ResidencyError {
             Self::PublicationConflict { key } => {
                 write!(formatter, "发布目标 {key:?} 的前置状态已变化")
             }
+            Self::Geometry { key, error } => {
+                write!(formatter, "Chunk {key:?} 的交互几何准备失败：{error}")
+            }
+            Self::GeometryBudget => formatter.write_str("交互几何批次超出归属区块或载荷预算"),
             Self::ResidentLimit { key } => write!(formatter, "驻留数量预算不足，未安装 {key:?}"),
             Self::PayloadLimit {
                 key,
@@ -133,6 +146,7 @@ impl std::error::Error for ResidencyError {
             Self::Space(error) => Some(error),
             Self::State(error) => Some(error),
             Self::Generation { error, .. } => Some(error),
+            Self::Geometry { error, .. } => Some(error),
             _ => None,
         }
     }

@@ -11,7 +11,10 @@ use worldgen::Generator;
 
 use crate::{
     ChunkReplacement, EditPublishError, InterestId, PublishedCommit, ResidencyError,
-    interest::Interest, publication, task::RunScope,
+    geometry::{self, GeometryBatch, GeometryCache},
+    interest::Interest,
+    publication,
+    task::RunScope,
 };
 
 use super::{
@@ -39,6 +42,7 @@ pub struct Residency<G: Generator + 'static> {
     pub(super) interest_work: usize,
     pub(super) slots: SlotTable,
     pub(super) in_flight: HashMap<u64, ChunkKey>,
+    pub(crate) geometry: GeometryCache,
     #[cfg(test)]
     pub(super) check_work: CheckWork,
 }
@@ -111,6 +115,7 @@ impl<G: Generator + 'static> Residency<G> {
             interest_work: 0,
             slots: SlotTable::default(),
             in_flight: HashMap::new(),
+            geometry: GeometryCache::default(),
             #[cfg(test)]
             check_work: CheckWork::default(),
         }
@@ -229,11 +234,16 @@ impl<G: Generator + 'static> Residency<G> {
             self.check_residency_budget(self.interests.values(), &snapshots)?;
             let planned = self.slots.plan_replace_batch(snapshots, self.limits)?;
             let commit_snapshots = planned.snapshots();
+            let geometry = self.prepare_interaction(&commit_snapshots)?;
             let ticket = reserve(at, &commit_snapshots).map_err(EditPublishError::Reservation)?;
             let published_keys = self.slots.apply_planned_batch(planned);
+            self.geometry.apply(&geometry);
             self.published = at;
             self.register_interest_changes(published_keys);
-            Ok(Some((PublishedCommit::new(at, commit_snapshots), ticket)))
+            Ok(Some((
+                PublishedCommit::new(at, commit_snapshots, geometry),
+                ticket,
+            )))
         })();
         #[cfg(feature = "profiling")]
         match &result {
@@ -259,6 +269,35 @@ impl<G: Generator + 'static> Residency<G> {
             ),
         }
         result
+    }
+
+    fn prepare_interaction(
+        &self,
+        snapshots: &[ChunkSnapshot],
+    ) -> Result<GeometryBatch, ResidencyError> {
+        let roots = geometry::roots(
+            snapshots
+                .iter()
+                .map(|snapshot| (snapshot.key(), geometry::solid_mask(snapshot))),
+            |key| self.desired.contains_key(&key),
+            |key| matches!(self.snapshot_ref(key), Lookup::Known(_)),
+        )?;
+        let updates: HashMap<_, _> = snapshots
+            .iter()
+            .map(|snapshot| (snapshot.key(), snapshot))
+            .collect();
+        let lookup = |key| {
+            updates
+                .get(&key)
+                .map_or_else(|| self.snapshot_ref(key), |&snap| Lookup::Known(snap))
+        };
+        GeometryBatch::prepare(&roots, lookup, |key| self.geometry.get(key))
+    }
+
+    /// 读取最近一次配套安装的权威交互几何。未准备、缺少输入或退出需求时返回 `None`。
+    #[must_use]
+    pub fn interaction(&self, key: ChunkKey) -> Option<&Arc<mesh::InteractionGeometry>> {
+        self.geometry.get(key)
     }
 
     /// 采纳存储确认的完整前缀，供后续兴趣准入和卸载使用。

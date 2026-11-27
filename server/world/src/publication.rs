@@ -2,21 +2,33 @@ use content::ContentChunk;
 use space::ChunkKey;
 use world_state::{ChunkSnapshot, ColumnVersion, CommitPoint};
 
-use crate::ResidencyError;
+use crate::{ResidencyError, geometry::GeometryBatch};
 
 /// 单次权威发布产生的不可变提交包，供复制与存储消费同一份已生效事实。
 #[derive(Debug, Clone)]
 pub struct PublishedCommit {
     point: CommitPoint,
     chunks: Box<[ChunkSnapshot]>,
+    geometry: GeometryBatch,
 }
 
 impl PublishedCommit {
-    pub(crate) fn new(point: CommitPoint, chunks: Vec<ChunkSnapshot>) -> Self {
+    pub(crate) fn new(
+        point: CommitPoint,
+        chunks: Vec<ChunkSnapshot>,
+        geometry: GeometryBatch,
+    ) -> Self {
         Self {
             point,
             chunks: chunks.into_boxed_slice(),
+            geometry,
         }
+    }
+
+    /// 本次与体素配套安装的按需交互几何，含依赖变化导致更新的相邻归属区块。
+    #[must_use]
+    pub fn interaction(&self) -> &[(ChunkKey, std::sync::Arc<mesh::InteractionGeometry>)] {
+        self.geometry.entries()
     }
 
     /// 本次发布推进到的世界提交切点。

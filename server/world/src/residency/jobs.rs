@@ -373,6 +373,7 @@ impl<G: Generator + 'static> Residency<G> {
         }
         evicted.sort_unstable_by_key(order);
         self.slots.evict(&evicted)?;
+        self.geometry.remove_inputs(&evicted);
         self.register_interest_changes(evicted.iter().copied());
         Ok(evicted)
     }

@@ -5,6 +5,7 @@
 
 mod edit;
 mod error;
+mod geometry;
 #[cfg(feature = "profiling")]
 mod identity;
 mod interest;

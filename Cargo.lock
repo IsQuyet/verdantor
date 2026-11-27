@@ -6060,6 +6060,7 @@ dependencies = [
  "blake3",
  "content",
  "edit",
+ "mesh",
  "proptest",
  "space",
  "tracing",
