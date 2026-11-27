@@ -119,11 +119,11 @@ impl Session {
             .as_ref()
             .is_some_and(|(last, previous)| *last == fact && *previous == control)
         {
-            if let Err(error) = self.check_batch_deadlines(limits, clock()) {
-                #[cfg(feature = "profiling")]
-                trace_fact_result(id, fact, profile_batch, "timed_out");
-                return Err(error);
-            }
+            let deadline = self.check_batch_deadlines(limits, clock());
+            #[cfg(feature = "profiling")]
+            let deadline =
+                deadline.inspect_err(|_| trace_fact_result(id, fact, profile_batch, "timed_out"));
+            deadline?;
             #[cfg(feature = "profiling")]
             trace_fact_result(id, fact, profile_batch, "duplicate_receipt");
             return Ok(());
@@ -178,11 +178,11 @@ impl Session {
             trace_fact_result(id, fact, profile_batch, "invalid_discarded_members");
             return Err(DisconnectReason::InvalidRequest);
         }
-        if let Err(error) = self.check_batch_deadlines(limits, clock()) {
-            #[cfg(feature = "profiling")]
-            trace_fact_result(id, fact, profile_batch, "timed_out");
-            return Err(error);
-        }
+        let deadline = self.check_batch_deadlines(limits, clock());
+        #[cfg(feature = "profiling")]
+        let deadline =
+            deadline.inspect_err(|_| trace_fact_result(id, fact, profile_batch, "timed_out"));
+        deadline?;
         let subscription = self
             .subscriptions
             .get_mut(&id.serial().get())
@@ -191,18 +191,18 @@ impl Session {
             ClientControl::Installed {
                 batch, discarded, ..
             } => {
-                if let Err(error) = subscription.reconciliation.acknowledge(
+                let acknowledged = subscription.reconciliation.acknowledge(
                     *batch,
                     subscription.delivery.is_some(),
                     discarded,
                     limits.held_chunks_per_subscription.get(),
                     limits.batch_max_age,
                     clock,
-                ) {
-                    #[cfg(feature = "profiling")]
-                    trace_fact_error(id, fact, profile_batch, &error);
-                    return Err(error);
-                }
+                );
+                #[cfg(feature = "profiling")]
+                let acknowledged = acknowledged
+                    .inspect_err(|error| trace_fact_error(id, fact, profile_batch, error));
+                acknowledged?;
             }
             ClientControl::Discarded { keys, .. } => subscription.reconciliation.discard(keys),
             _ => return Err(DisconnectReason::InvalidRequest),
