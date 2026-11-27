@@ -93,17 +93,26 @@ fn wait_for_snapshot(
 ) -> world_state::ChunkSnapshot {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        while let Ok(chunk) = client.try_receive_chunk(receive_limits()) {
-            if chunk.update.key() == target_key
-                && let UpdateResolution::Ready(snapshot) = chunk.update.resolve(None).unwrap()
-            {
-                return snapshot;
+        match client.try_receive_chunk(receive_limits()) {
+            Ok(chunk) => {
+                if chunk.update.key() == target_key
+                    && let UpdateResolution::Ready(snapshot) = chunk.update.resolve(None).unwrap()
+                {
+                    return snapshot;
+                }
+            }
+            Err(ReceiveError::Empty) => {}
+            Err(ReceiveError::Disconnected) => panic!("等待区域快照时服务端意外断开"),
+            Err(error) => panic!("接收区域快照失败：{error:?}"),
+        }
+        loop {
+            match client.try_receive_control(receive_limits()) {
+                Ok(_) => {}
+                Err(ReceiveError::Empty) => break,
+                Err(ReceiveError::Disconnected) => panic!("等待区域快照时控制通道意外断开"),
+                Err(error) => panic!("接收控制消息失败：{error:?}"),
             }
         }
-        while !matches!(
-            client.try_receive_control(receive_limits()),
-            Err(ReceiveError::Empty)
-        ) {}
         assert!(Instant::now() < deadline, "等待区域快照超时");
         thread::sleep(Duration::from_millis(2));
     }
@@ -260,12 +269,16 @@ fn unconfirmed_read_defers_other_chunk_and_unregistered_space_is_rejected() {
             request: request(key2),
         })
         .unwrap();
-    thread::sleep(Duration::from_millis(50));
+    wait_until(
+        "等待暂缓加载槽位在确认前实际触发超时",
+        || host.deferred_loads() > 0,
+    );
 
     *probe.released.lock().unwrap() = true;
     probe.cv.notify_all();
     let snap2 = wait_for_snapshot(&mut client, key2);
     assert_eq!(snap2.key(), key2);
+    assert_eq!(host.deferred_loads(), 0);
     drop(client);
     assert!(matches!(
         host.shutdown().wait().unwrap().reason,
@@ -279,6 +292,41 @@ fn wait_until(msg: &str, mut predicate: impl FnMut() -> bool) {
         assert!(Instant::now() < deadline, "{msg}");
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+fn assert_reopened_blocks(
+    dir: &std::path::Path,
+    world_id: WorldId,
+    mut config: host::ServerConfig,
+    compute_pool: Arc<rayon::ThreadPool>,
+    key: ChunkKey,
+    positions: &[WorldPos],
+    expected: voxel::BlockId,
+) {
+    let (generator2, _) = source(None, false);
+    let opened2 = open_with_probe(dir, world_id, &generator2, None);
+    assert_eq!(
+        opened2.published.seq(),
+        CommitSeq::new(positions.len() as u64)
+    );
+    config.run = opened2.run;
+    let host2 = spawn_persistent_server(config, generator2, compute_pool, opened2).unwrap();
+    let (client2, _, restored) = connect_first_chunk(&host2, key);
+    for &pos in positions {
+        assert_eq!(
+            restored
+                .data()
+                .data()
+                .get(ChunkIndex::containing(pos))
+                .block,
+            expected
+        );
+    }
+    drop(client2);
+    assert!(matches!(
+        host2.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
 }
 
 // BeforeCommit 保存故障后宿主暴露故障并拒绝新写，经 ServerHandle::retry_save 原批恢复落盘。
@@ -351,29 +399,37 @@ fn save_fault_halts_writes_and_recovers_via_handle_retry() {
             status.fault.is_none() && status.saved.point().seq() == CommitSeq::new(1)
         })
     });
+    let target2 = WorldPos::new(SpaceId(1), [3, 2, 2]);
+    let op3 = op2.next().unwrap();
+    client
+        .try_send(ClientControl::SubmitEdit(EditCommand::place_voxel(
+            op3,
+            target2,
+            EditContent::Block(stone),
+            Precondition::None,
+        )))
+        .unwrap();
+    wait_until("等待恢复后第二笔编辑生效超时", || {
+        matches!(
+            client.try_receive_control(receive_limits()),
+            Ok(ServerControl::EditOutcome {
+                op_id,
+                outcome: EditOutcome::Applied { .. },
+            }) if op_id == op3
+        )
+    });
     drop(client);
     assert!(matches!(
         host.shutdown().wait().unwrap().reason,
         ServerExitReason::Stopped
     ));
-
-    let (generator2, _) = source(None, false);
-    let opened2 = open_with_probe(dir.path(), world_id, &generator2, None);
-    assert_eq!(opened2.published.seq(), CommitSeq::new(1));
-    config.run = opened2.run;
-    let host2 = spawn_persistent_server(config, generator2, compute_pool, opened2).unwrap();
-    let (client2, _, restored) = connect_first_chunk(&host2, key);
-    assert_eq!(
-        restored
-            .data()
-            .data()
-            .get(ChunkIndex::containing(target))
-            .block,
-        stone
+    assert_reopened_blocks(
+        dir.path(),
+        world_id,
+        config,
+        compute_pool,
+        key,
+        &[target, target2],
+        stone,
     );
-    drop(client2);
-    assert!(matches!(
-        host2.shutdown().wait().unwrap().reason,
-        ServerExitReason::Stopped
-    ));
 }

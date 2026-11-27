@@ -12,6 +12,6 @@ pub use generation::{
     GenerationEvent, GenerationExecutor, GenerationFault, GenerationShutdown, SubmitRejected,
 };
 pub use lifecycle::{
-    ServerExit, ServerExitReason, ServerHandle, ServerShutdown, spawn_persistent_server,
-    spawn_server,
+    DrainStatus, ServerExit, ServerExitReason, ServerHandle, ServerShutdown,
+    spawn_persistent_server, spawn_server,
 };

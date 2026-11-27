@@ -1,8 +1,8 @@
 use std::{
     fmt,
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::Instant,
@@ -15,6 +15,79 @@ use storage::{OpenedWorld, SaveHandle, SaveStatus};
 use worldgen::Generator;
 
 use crate::{ServerConfig, ServerFault, StartError};
+
+/// 关闭或切世界前的非破坏性刷盘排空状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainStatus {
+    /// 未发起排空。
+    Idle,
+    /// 已暂停新编辑，正在等待全部已发布编辑落盘确认。
+    Draining,
+    /// 全部已发布编辑均已耐久落盘，可安全关闭。
+    Drained,
+    /// 排空期间或之前遇到保存故障，世界与原待保存批次仍在位等待重试或显式放弃。
+    Fault,
+}
+
+#[derive(Debug)]
+struct DrainInner {
+    active: bool,
+    epoch: u64,
+    status: DrainStatus,
+}
+
+pub(crate) struct DrainControl(Mutex<DrainInner>);
+
+impl DrainControl {
+    fn new() -> Self {
+        Self(Mutex::new(DrainInner {
+            active: false,
+            epoch: 0,
+            status: DrainStatus::Idle,
+        }))
+    }
+
+    fn begin(&self, persistent: bool) {
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if !inner.active {
+            inner.active = true;
+            inner.epoch = inner.epoch.wrapping_add(1);
+            inner.status = if persistent {
+                DrainStatus::Draining
+            } else {
+                DrainStatus::Drained
+            };
+        }
+    }
+
+    fn cancel(&self) {
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.active = false;
+        inner.status = DrainStatus::Idle;
+    }
+
+    fn status(&self) -> DrainStatus {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).status
+    }
+
+    pub(crate) fn active_epoch(&self) -> Option<u64> {
+        let inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.active.then_some(inner.epoch)
+    }
+
+    pub(crate) fn report(&self, epoch: u64, status: DrainStatus) {
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.active && inner.epoch == epoch {
+            inner.status = status;
+        }
+    }
+}
+
+pub(crate) struct RuntimeHandles {
+    pub(crate) ticks: Arc<AtomicU64>,
+    pub(crate) drain: Arc<DrainControl>,
+    pub(crate) deferred_count: Arc<AtomicUsize>,
+}
 
 /// 整个世界运行的结束原因，连接故障通过各自回执发布。
 #[derive(Debug)]
@@ -59,6 +132,8 @@ pub struct ServerHandle {
     pool: Arc<ThreadPool>,
     ticks: Arc<AtomicU64>,
     save: Option<SaveHandle>,
+    drain: Arc<DrainControl>,
+    deferred_count: Arc<AtomicUsize>,
 }
 
 impl ServerHandle {
@@ -88,7 +163,37 @@ impl ServerHandle {
     /// 请求持久化宿主重新刷盘保留的原故障批次；无待重试故障或非持久化宿主返回 `false`。
     #[must_use]
     pub fn retry_save(&self) -> bool {
-        self.save.as_ref().is_some_and(SaveHandle::retry)
+        let retried = self.save.as_ref().is_some_and(SaveHandle::retry);
+        if retried {
+            self.join.thread().unpark();
+        }
+        retried
+    }
+
+    /// 当前因存储未确认切点暂缓恢复的驻留槽位数。
+    #[must_use]
+    pub fn deferred_loads(&self) -> usize {
+        self.deferred_count.load(Ordering::Acquire)
+    }
+
+    /// 关闭前发起非破坏性排空：暂停接纳新编辑并唤醒后台写线程刷盘，同时保持世界与存储所有者在位。
+    pub fn begin_drain(&self) {
+        self.drain.begin(self.save.is_some());
+        if let Some(save) = &self.save {
+            save.flush();
+        }
+        self.join.thread().unpark();
+    }
+
+    /// 取消未完成的排空请求，恢复编辑接纳（若当前存在保存故障仍由存储层阻止新写）。
+    pub fn cancel_drain(&self) {
+        self.drain.cancel();
+    }
+
+    /// 读取当前非破坏性排空进度，用于判断能否安全退役或需提示保存故障。
+    #[must_use]
+    pub fn drain_status(&self) -> DrainStatus {
+        self.drain.status()
     }
 
     /// 请求停止并移交可在池外等待的关闭凭证。
@@ -99,6 +204,8 @@ impl ServerHandle {
             pool,
             ticks,
             save: _,
+            drain: _,
+            deferred_count: _,
         } = self;
         drop(stop);
         ServerShutdown { join, pool, ticks }
@@ -211,20 +318,20 @@ where
     let control = admission.control();
     let save = opened.as_ref().map(|world| world.save.clone());
     let ticks = Arc::new(AtomicU64::new(0));
+    let drain = Arc::new(DrainControl::new());
+    let deferred_count = Arc::new(AtomicUsize::new(0));
     let worker_ticks = Arc::clone(&ticks);
     let worker_pool = Arc::clone(&pool);
+    let handles = RuntimeHandles {
+        ticks: Arc::clone(&ticks),
+        drain: Arc::clone(&drain),
+        deferred_count: Arc::clone(&deferred_count),
+    };
     let join = thread::Builder::new()
         .name("verdantor-simulation".to_owned())
         .spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::runtime::run(
-                    &config,
-                    generator,
-                    worker_pool,
-                    opened,
-                    &admission,
-                    &worker_ticks,
-                )
+                crate::runtime::run(&config, generator, worker_pool, opened, &admission, handles)
             }));
             admission.close();
             outcome.unwrap_or_else(|payload| ServerExit {
@@ -240,5 +347,7 @@ where
         pool,
         ticks,
         save,
+        drain,
+        deferred_count,
     })
 }

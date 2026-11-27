@@ -1,8 +1,7 @@
 use std::{
-    collections::HashSet,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -20,15 +19,15 @@ use rayon::ThreadPool;
 use replication::{
     AdmissionControl, AdmissionGuard, DisconnectReason, ServerSessions, map_edit_publish_error,
 };
-use space::ChunkKey;
 use storage::{CommitPackage, OpenedWorld, ReserveError, SaveHandle, WorldStore};
 use world::{InstallOutcome, Residency, ResidencyError};
 use world_state::SavedWatermark;
 use worldgen::Generator;
 
 use crate::{
-    GenerationEvent, GenerationExecutor, ServerConfig, ServerExit, ServerExitReason, ServerFault,
-    SubmitRejected,
+    DrainStatus, GenerationEvent, GenerationExecutor, ServerConfig, ServerExit, ServerExitReason,
+    ServerFault, SubmitRejected,
+    lifecycle::{DrainControl, RuntimeHandles},
 };
 
 struct Persistence {
@@ -45,7 +44,8 @@ where
     config: ServerConfig,
     executor: Option<GenerationExecutor<G>>,
     persistence: Option<Persistence>,
-    deferred_loads: HashSet<ChunkKey>,
+    drain: Arc<DrainControl>,
+    deferred_count: Arc<AtomicUsize>,
     sessions: ServerSessions,
     control: AdmissionControl,
     failure: Option<ServerFault>,
@@ -78,30 +78,63 @@ impl<G: Generator + 'static> Runtime<G>
 where
     G::Scratch: Send,
 {
+    fn sync_persistence(&mut self, residency: &mut Residency<G>, drain_epoch: Option<u64>) {
+        let Some(persistence) = &mut self.persistence else {
+            if let Some(epoch) = drain_epoch {
+                self.drain.report(epoch, DrainStatus::Drained);
+            }
+            return;
+        };
+        if drain_epoch.is_some() {
+            persistence.save.flush();
+        }
+        let status = persistence.save.status();
+        if status.saved.point() != persistence.saved.point() {
+            persistence.saved = status.saved;
+            self.sessions.set_watermark(status.saved);
+        }
+        // 未确认读引起的暂缓加载仅在无未决故障时按预算重新入队，绝不阻塞共享计算池。
+        if status.fault.is_none() && residency.deferred_count() > 0 {
+            let _ = residency.resume_deferred(self.config.tick.generation_requests.get());
+        }
+        if let Some(epoch) = drain_epoch {
+            let next = if status.fault.is_some() {
+                DrainStatus::Fault
+            } else if status
+                .saved
+                .covers(residency.published_at())
+                .unwrap_or(false)
+            {
+                DrainStatus::Drained
+            } else {
+                DrainStatus::Draining
+            };
+            self.drain.report(epoch, next);
+        }
+    }
+
     fn advance(&mut self, residency: &mut Residency<G>) -> Result<(), ServerFault> {
         let mut clock = Instant::now;
-        if let Some(persistence) = &mut self.persistence {
-            let status = persistence.save.status();
-            if status.saved.point() != persistence.saved.point() {
-                persistence.saved = status.saved;
-                self.sessions.set_watermark(status.saved);
-            }
-            // 未确认读引起的暂缓加载在无未决故障时重新入队，绝不阻塞共享计算池。
-            if !self.deferred_loads.is_empty() && status.fault.is_none() {
-                for key in self.deferred_loads.drain() {
-                    let _ = residency.retry(key);
-                }
-            }
-        }
+        let drain_epoch = self.drain.active_epoch();
+        self.sync_persistence(residency, drain_epoch);
         self.sessions.accept_queued(&self.control);
         if let Some(persistence) = &self.persistence {
-            let save = &persistence.save;
-            self.sessions.receive_requests_with_edits(
-                residency,
-                self.config.tick.requests_per_connection.get(),
-                &mut clock,
-                |residency, command| apply_persistent_edit(residency, command, save),
-            );
+            if drain_epoch.is_some() {
+                self.sessions.receive_requests_with_edits(
+                    residency,
+                    self.config.tick.requests_per_connection.get(),
+                    &mut clock,
+                    |_residency, _command| EditOutcome::Rejected(EditRejectReason::Backpressure),
+                );
+            } else {
+                let save = &persistence.save;
+                self.sessions.receive_requests_with_edits(
+                    residency,
+                    self.config.tick.requests_per_connection.get(),
+                    &mut clock,
+                    |residency, command| apply_persistent_edit(residency, command, save),
+                );
+            }
         } else {
             self.sessions.receive_requests(
                 residency,
@@ -117,10 +150,7 @@ where
                 Ok(GenerationEvent::Completed(completion)) => {
                     let key = completion.key();
                     match residency.complete(completion) {
-                        Ok(InstallOutcome::Deferred) => {
-                            self.deferred_loads.insert(key);
-                        }
-                        Ok(_) => {}
+                        Ok(InstallOutcome::Deferred | _) => {}
                         Err(
                             ResidencyError::PayloadLimit { .. }
                             | ResidencyError::ResidentLimit { .. },
@@ -168,6 +198,9 @@ where
             self.config.tick.sends_per_connection.get(),
             &mut clock,
         );
+        self.deferred_count
+            .store(residency.deferred_count(), Ordering::Release);
+        self.sync_persistence(residency, self.drain.active_epoch());
         Ok(())
     }
 }
@@ -192,62 +225,94 @@ where
     });
 }
 
+struct RuntimeParts<G: Generator + 'static>
+where
+    G::Scratch: Send,
+{
+    residency: Residency<G>,
+    executor: GenerationExecutor<G>,
+    persistence: Option<Persistence>,
+}
+
+fn build_runtime_state<G: Generator + 'static>(
+    config: &ServerConfig,
+    generator: Arc<G>,
+    pool: Arc<ThreadPool>,
+    opened: Option<OpenedWorld>,
+    sessions: &mut ServerSessions,
+) -> Result<RuntimeParts<G>, ServerFault>
+where
+    G::Scratch: Send,
+{
+    let Some(opened) = opened else {
+        return Ok(RuntimeParts {
+            residency: Residency::new(config.run, generator, config.residency),
+            executor: GenerationExecutor::<G>::new(config.run, pool, config.generation_capacity),
+            persistence: None,
+        });
+    };
+    let mut residency =
+        Residency::new_at(config.run, opened.published, generator, config.residency)
+            .map_err(ServerFault::World)?;
+    residency.set_allowed_spaces(opened.spaces().iter().map(|space| space.id));
+    sessions.set_watermark(opened.saved);
+    let executor = GenerationExecutor::<G>::with_loader(
+        config.run,
+        pool,
+        config.generation_capacity,
+        opened.load,
+    );
+    let persistence = Persistence {
+        store: opened.store,
+        save: opened.save,
+        saved: opened.saved,
+    };
+    Ok(RuntimeParts {
+        residency,
+        executor,
+        persistence: Some(persistence),
+    })
+}
+
 pub(crate) fn run<G: Generator + 'static>(
     config: &ServerConfig,
     generator: Arc<G>,
     pool: Arc<ThreadPool>,
     opened: Option<OpenedWorld>,
     admission: &AdmissionGuard,
-    ticks: &AtomicU64,
+    handles: RuntimeHandles,
 ) -> ServerExit
 where
     G::Scratch: Send,
 {
+    let RuntimeHandles {
+        ticks,
+        drain,
+        deferred_count,
+    } = handles;
+    let ticks = ticks.as_ref();
     let mut app = App::new();
     let mut sessions = ServerSessions::new(config.sessions);
-    let (residency, executor, persistence) = match opened {
-        Some(opened) => {
-            let mut residency = match Residency::new_at(
-                config.run,
-                opened.published,
-                generator,
-                config.residency,
-            ) {
-                Ok(residency) => residency,
-                Err(error) => {
-                    return ServerExit {
-                        reason: ServerExitReason::Failed(ServerFault::World(error)),
-                        ticks: 0,
-                    };
-                }
+    let RuntimeParts {
+        residency,
+        executor,
+        persistence,
+    } = match build_runtime_state(config, generator, pool, opened, &mut sessions) {
+        Ok(parts) => parts,
+        Err(error) => {
+            return ServerExit {
+                reason: ServerExitReason::Failed(error),
+                ticks: 0,
             };
-            residency.set_allowed_spaces(opened.spaces().iter().map(|space| space.id));
-            sessions.set_watermark(opened.saved);
-            let executor = GenerationExecutor::<G>::with_loader(
-                config.run,
-                pool,
-                config.generation_capacity,
-                opened.load,
-            );
-            let persistence = Persistence {
-                store: opened.store,
-                save: opened.save,
-                saved: opened.saved,
-            };
-            (residency, executor, Some(persistence))
         }
-        None => (
-            Residency::new(config.run, generator, config.residency),
-            GenerationExecutor::<G>::new(config.run, pool, config.generation_capacity),
-            None,
-        ),
     };
     app.insert_resource(residency);
     app.insert_resource(Runtime {
         config: *config,
         executor: Some(executor),
         persistence,
-        deferred_loads: HashSet::new(),
+        drain,
+        deferred_count,
         sessions,
         control: admission.control(),
         failure: None,
