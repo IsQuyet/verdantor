@@ -96,12 +96,19 @@ impl SaveProbe for GatedCommitProbe {
         }
         *phase = GatePhase::Waiting;
         self.cv.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(15);
         let fail = loop {
             if let GatePhase::Released(fail) = *phase {
                 *phase = GatePhase::Idle;
                 break fail;
             }
-            phase = self.cv.wait(phase).unwrap();
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                *phase = GatePhase::Idle;
+                return Err(StorageError::Io(std::io::Error::other("测试门闩等待超时")));
+            }
+            let (next, _) = self.cv.wait_timeout(phase, left).unwrap();
+            phase = next;
         };
         if fail {
             Err(StorageError::Io(std::io::Error::other("模拟磁盘满")))
@@ -255,9 +262,10 @@ fn window_close_and_f8_catch_first_fault_during_drain_and_recover_via_f9() {
         .unwrap_or_else(PoisonError::into_inner);
     let dir = tempfile::tempdir().unwrap();
     let gate = GatedCommitProbe::new(true);
-    let _release = ReleaseProbeOnDrop(Arc::clone(&gate));
     let probe: Arc<dyn SaveProbe> = gate.clone();
     let (mut app, owner, completed, window) = setup_persistent_app(dir.path(), &probe);
+    // 释放守卫在 app 与 owner 之后声明，确保展开时先唤醒探针再关闭宿主。
+    let _release = ReleaseProbeOnDrop(Arc::clone(&gate));
     let pos1 = WorldPos::new(SpaceId(1), [2, 12, 2]);
     let pos2 = WorldPos::new(SpaceId(1), [3, 12, 2]);
     let stone = wait_stone_and_place(&mut app, pos1, 1);

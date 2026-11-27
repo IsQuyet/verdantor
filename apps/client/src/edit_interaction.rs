@@ -145,6 +145,7 @@ fn handle_edit_input(
 ) {
     let runtime = runtime.into_inner();
     if runtime.smoke_active()
+        || runtime.has_fault()
         || !allows_world_controls(input.phase.map(Res::into_inner))
         || session.status() != ConnectionStatus::Online
     {
