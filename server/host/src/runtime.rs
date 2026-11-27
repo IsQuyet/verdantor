@@ -78,7 +78,12 @@ impl<G: Generator + 'static> Runtime<G>
 where
     G::Scratch: Send,
 {
-    fn sync_persistence(&mut self, residency: &mut Residency<G>, drain_epoch: Option<u64>) {
+    fn sync_persistence(
+        &mut self,
+        residency: &mut Residency<G>,
+        drain_epoch: Option<u64>,
+        resume_deferred: bool,
+    ) {
         let Some(persistence) = &mut self.persistence else {
             if let Some(epoch) = drain_epoch {
                 self.drain.report(epoch, DrainStatus::Drained);
@@ -93,8 +98,8 @@ where
             persistence.saved = status.saved;
             self.sessions.set_watermark(status.saved);
         }
-        // 未确认读引起的暂缓加载仅在无未决故障时按预算重新入队，绝不阻塞共享计算池。
-        if status.fault.is_none() && residency.deferred_count() > 0 {
+        // 每 tick 最多按一次预算将未确认读暂缓项重新入队，避免单 tick 超预算重排。
+        if resume_deferred && status.fault.is_none() && residency.deferred_count() > 0 {
             let _ = residency.resume_deferred(self.config.tick.generation_requests.get());
         }
         if let Some(epoch) = drain_epoch {
@@ -116,25 +121,24 @@ where
     fn advance(&mut self, residency: &mut Residency<G>) -> Result<(), ServerFault> {
         let mut clock = Instant::now;
         let drain_epoch = self.drain.active_epoch();
-        self.sync_persistence(residency, drain_epoch);
+        self.sync_persistence(residency, drain_epoch, true);
         self.sessions.accept_queued(&self.control);
-        if let Some(persistence) = &self.persistence {
-            if drain_epoch.is_some() {
-                self.sessions.receive_requests_with_edits(
-                    residency,
-                    self.config.tick.requests_per_connection.get(),
-                    &mut clock,
-                    |_residency, _command| EditOutcome::Rejected(EditRejectReason::Backpressure),
-                );
-            } else {
-                let save = &persistence.save;
-                self.sessions.receive_requests_with_edits(
-                    residency,
-                    self.config.tick.requests_per_connection.get(),
-                    &mut clock,
-                    |residency, command| apply_persistent_edit(residency, command, save),
-                );
-            }
+        if drain_epoch.is_some() {
+            // 排空期间无论持久化或临时宿主均停止接纳新编辑，确保 Drained 契约一致。
+            self.sessions.receive_requests_with_edits(
+                residency,
+                self.config.tick.requests_per_connection.get(),
+                &mut clock,
+                |_residency, _command| EditOutcome::Rejected(EditRejectReason::Backpressure),
+            );
+        } else if let Some(persistence) = &self.persistence {
+            let save = &persistence.save;
+            self.sessions.receive_requests_with_edits(
+                residency,
+                self.config.tick.requests_per_connection.get(),
+                &mut clock,
+                |residency, command| apply_persistent_edit(residency, command, save),
+            );
         } else {
             self.sessions.receive_requests(
                 residency,
@@ -200,7 +204,7 @@ where
         );
         self.deferred_count
             .store(residency.deferred_count(), Ordering::Release);
-        self.sync_persistence(residency, self.drain.active_epoch());
+        self.sync_persistence(residency, self.drain.active_epoch(), false);
         Ok(())
     }
 }

@@ -47,16 +47,12 @@ impl DrainControl {
         }))
     }
 
-    fn begin(&self, persistent: bool) {
+    fn begin(&self) {
         let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if !inner.active {
             inner.active = true;
             inner.epoch = inner.epoch.wrapping_add(1);
-            inner.status = if persistent {
-                DrainStatus::Draining
-            } else {
-                DrainStatus::Drained
-            };
+            inner.status = DrainStatus::Draining;
         }
     }
 
@@ -178,7 +174,7 @@ impl ServerHandle {
 
     /// 关闭前发起非破坏性排空：暂停接纳新编辑并唤醒后台写线程刷盘，同时保持世界与存储所有者在位。
     pub fn begin_drain(&self) {
-        self.drain.begin(self.save.is_some());
+        self.drain.begin();
         if let Some(save) = &self.save {
             save.flush();
         }
