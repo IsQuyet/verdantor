@@ -185,7 +185,14 @@ impl Session {
                 {
                     return None;
                 }
-                let head = subscription.delivery.as_ref()?.head()?;
+                let delivery = subscription.delivery.as_ref()?;
+                if delivery
+                    .manifest_target()
+                    .is_some_and(|target| self.edit.blocks_manifest(target))
+                {
+                    return None;
+                }
+                let head = delivery.head()?;
                 (ItemIdentity::Delivery(head), head.channel)
             }
         };

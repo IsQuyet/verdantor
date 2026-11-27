@@ -3,7 +3,7 @@ use std::{cmp::Ordering, collections::VecDeque};
 use edit::{EditCommand, OpId, RevalidateError};
 use net::{EditOutcome, EditRejectReason, SendRejected, ServerControl, ServerTransport, SessionId};
 use world::{EditPublishError, Residency, ResidencyError};
-use world_state::SavedWatermark;
+use world_state::{CommitPoint, SavedWatermark};
 use worldgen::Generator;
 
 use crate::DisconnectReason;
@@ -146,6 +146,18 @@ impl EditState {
         self.pending_outcomes
             .front()
             .and_then(|(op_id, outcome)| outcome.map(|_| *op_id))
+    }
+
+    // 发往编辑者的有序控制流先通知生效点，随后交付覆盖该点的清单。
+    // 这样完整采用时能直接移除已覆盖的预测，避免把本次操作再次重放到自己的结果上。
+    pub(super) fn blocks_manifest(&self, target: CommitPoint) -> bool {
+        self.pending_outcomes.iter().any(|&(_, outcome)| {
+            if let Some(EditOutcome::Applied { at }) = outcome {
+                at.compare(target).is_ok_and(Ordering::is_le)
+            } else {
+                false
+            }
+        })
     }
 
     pub(super) const fn pending_watermark(&self) -> Option<SavedWatermark> {

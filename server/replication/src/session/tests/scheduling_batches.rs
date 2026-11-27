@@ -52,6 +52,48 @@ fn connection_reservation_is_shared_across_subscriptions_and_reused_after_instal
     assert!(session.pending_payload_bytes().unwrap() <= limits.pending_payload_bytes.get());
 }
 
+// 发送游标偏向清单时，覆盖本次编辑的完整批次仍须等生效回执进入同一有序控制流。
+#[test]
+fn manifest_covering_an_edit_waits_for_the_edit_outcome() {
+    let (mut world, mut session, limits, state, now) = two_subscriptions();
+    session.supply(&mut world, limits, 8, now).unwrap();
+    let mut fact = 0;
+    acknowledge_all(&mut session, &mut world, limits, &state, now, &mut fact);
+    let key = ChunkKey::new(SpaceId(1), [0, 32, 0]).unwrap();
+    let Lookup::Known(snapshot) = world.snapshot(key) else {
+        panic!("真实驻留事实");
+    };
+    let at = world
+        .publish(vec![edited_update(&snapshot, 200)])
+        .unwrap()
+        .unwrap();
+    let command = edit::EditCommand {
+        op_id: edit::OpId::FIRST,
+        shape: edit::EditShape::Voxel(key.origin()),
+        mode: edit::EditMode::Remove(voxel::ColumnKind::Natural),
+        precondition: edit::Precondition::None,
+    };
+    let outcome = net::EditOutcome::Applied { at };
+    session
+        .edit
+        .push_dispatch(command, crate::EditDispatch::Ready(outcome));
+    session.scheduler.after = Some(OwnerSlot::Interest(1));
+    session.supply(&mut world, limits, 1, now).unwrap();
+    let (controls, _) = drain(&mut state.lock().unwrap());
+    assert_eq!(
+        controls,
+        [ServerControl::EditOutcome {
+            op_id: command.op_id,
+            outcome
+        }]
+    );
+    session.supply(&mut world, limits, 1, now).unwrap();
+    let (controls, _) = drain(&mut state.lock().unwrap());
+    assert!(
+        matches!(controls.as_slice(), [ServerControl::Manifest(manifest)] if manifest.change().target() == at)
+    );
+}
+
 // 同订阅的旧 manifest 已接纳；可靠兴趣结果遇到 Control Full 时，旧批 Chunk 仍使用独立通道。
 #[test]
 fn blocked_interest_result_does_not_hide_the_same_subscriptions_inflight_chunk() {

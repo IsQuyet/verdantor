@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use net::{BatchId, BatchManifest, ChunkResult, SendRejected, ServerControl, ServerTransport};
 use space::ChunkKey;
-use world_state::ChunkTarget;
+use world_state::{ChunkTarget, CommitPoint};
 
 use crate::{DisconnectReason, allocation::ExactVec};
 
@@ -152,6 +152,13 @@ impl Delivery {
 
     pub(crate) fn owned_bytes(&self) -> usize {
         size_of::<Self>() + self.initial.capacity() * size_of::<DeliveryItem>() + self.heap_bytes
+    }
+
+    pub(super) fn manifest_target(&self) -> Option<CommitPoint> {
+        match &self.initial.front()?.message {
+            InitialMessage::Manifest(manifest) => Some(manifest.change().target()),
+            _ => None,
+        }
     }
 
     pub(super) fn head(&self) -> Option<DeliveryHead> {
