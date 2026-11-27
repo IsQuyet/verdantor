@@ -7,28 +7,30 @@ use divan::{Bencher, black_box};
 use space::{ChunkKey, RegionId, SpaceId, WorldPos};
 use worldgen::{Generator, Scratch, TerrainBindings, TerrainGenerator, TerrainParameters};
 
+#[cfg(not(feature = "tracy"))]
+fn main() {
+    divan::main();
+}
+
+#[cfg(feature = "tracy")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(feature = "tracy")]
-    {
-        use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant};
+    use tracing_subscriber::layer::SubscriberExt;
 
-        use tracing_subscriber::layer::SubscriberExt;
+    let subscriber =
+        tracing_subscriber::registry().with(tracing_tracy::TracyLayer::new(TracyConfig::default()));
+    tracing::subscriber::set_global_default(subscriber)?;
 
-        let subscriber = tracing_subscriber::registry()
-            .with(tracing_tracy::TracyLayer::new(TracyConfig::default()));
-        tracing::subscriber::set_global_default(subscriber)?;
-
-        let started = Instant::now();
-        while !tracing_tracy::client::Client::is_connected() {
-            if started.elapsed() >= Duration::from_secs(30) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "等待 Tracy collector 连接超过 30 秒",
-                )
-                .into());
-            }
-            std::thread::sleep(Duration::from_millis(10));
+    let started = Instant::now();
+    while !tracing_tracy::client::Client::is_connected() {
+        if started.elapsed() >= Duration::from_secs(30) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "等待 Tracy collector 连接超过 30 秒",
+            )
+            .into());
         }
+        std::thread::sleep(Duration::from_millis(10));
     }
 
     divan::main();
