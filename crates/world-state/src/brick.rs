@@ -43,6 +43,19 @@ impl BrickChanges {
         Self(Storage::Uniform(sequence))
     }
 
+    /// 从三列的完整空间槽位变化号恢复记录，相同值采用均匀表示。
+    ///
+    /// 记录属于其所属的区域快照，由快照构造负责核对变化序号的上界。
+    #[must_use]
+    pub fn from_sequences(values: [[CommitSeq; BRICKS_PER_CHUNK]; 3]) -> Self {
+        let first = values[0][0];
+        if values.iter().flatten().all(|&sequence| sequence == first) {
+            Self::uniform(first)
+        } else {
+            Self(Storage::Detailed(Arc::new(values)))
+        }
+    }
+
     /// 取得指定列及空间槽位的最后变化号。
     #[must_use]
     pub fn at(&self, column: ColumnKind, position: BrickPosition) -> CommitSeq {
@@ -140,6 +153,24 @@ mod tests {
 
     use super::{BrickChanges, Storage};
     use crate::CommitSeq;
+
+    // 从持久层恢复精确三列历史，并在所有槽位同号时复用均匀表示。
+    #[test]
+    fn restored_sequences_preserve_exact_slots_and_collapse_uniform_history() {
+        let point = CommitSeq::new(9);
+        let mut values = [[point; BRICKS_PER_CHUNK]; 3];
+        assert!(
+            matches!(BrickChanges::from_sequences(values).0, Storage::Uniform(seq) if seq == point)
+        );
+        let brick = voxel::BrickPosition::all().last().unwrap();
+        values[voxel::ColumnKind::Block.index()][brick.linear()] = CommitSeq::new(10);
+        let restored = BrickChanges::from_sequences(values);
+        assert_eq!(
+            restored.at(voxel::ColumnKind::Block, brick),
+            CommitSeq::new(10)
+        );
+        assert_eq!(restored.since(point), [0, 1 << brick.linear(), 0]);
+    }
 
     // 记录相等取决于空间槽位的逻辑值，不取决于压缩存储形态。
     #[test]
