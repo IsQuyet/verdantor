@@ -1,13 +1,22 @@
 use space::{ChunkKey, ChunkRange, SpaceError, WorldPos};
 use voxel::{BlockId, ColumnKind, LiquidId, NaturalId, VoxelSample};
 
-use crate::{EditError, OpId};
+use crate::{EditError, OpId, SphereBrush, shape::Footprint};
 
 /// 编辑命令作用的几何范围。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditShape {
     /// 单个世界格。
     Voxel(WorldPos),
+    /// 沿格轴对齐的盒，最小角是 `min` 格原点。
+    Box {
+        /// 盒的最小格。
+        min: WorldPos,
+        /// 各轴格数，求值前检查非零、范围及体积。
+        size: [u32; 3],
+    },
+    /// 格心处求值的解析球。
+    Sphere(SphereBrush),
 }
 
 impl EditShape {
@@ -15,7 +24,8 @@ impl EditShape {
     #[must_use]
     pub const fn anchor(self) -> WorldPos {
         match self {
-            Self::Voxel(pos) => pos,
+            Self::Voxel(pos) | Self::Box { min: pos, .. } => pos,
+            Self::Sphere(sphere) => sphere.center(),
         }
     }
 }
@@ -52,6 +62,14 @@ impl EditContent {
         }
     }
 
+    pub(crate) const fn empty_at(self, sample: VoxelSample) -> bool {
+        match self {
+            Self::Natural(_) => !sample.natural.is_inside(),
+            Self::Block(_) => sample.block.0 == 0,
+            Self::Liquid(_) => sample.liquid.0 == 0,
+        }
+    }
+
     pub(crate) const fn matches_sample(self, sample: VoxelSample) -> bool {
         match self {
             Self::Natural(id) => sample.natural.material().0 == id.0,
@@ -70,6 +88,18 @@ pub enum EditMode {
     Place(EditContent),
     /// 仅移除目标列内容，同格其余两列保持不变。
     Remove(ColumnKind),
+    /// 仅更换已有自然内部采样的材料，保持密度。
+    Paint(NaturalId),
+    /// 与笔刷的补集求交；保留仍在内部的材料。
+    CarveSmooth,
+    /// 与笔刷求并；新进入内部的格心采用指定材料。
+    FillSmooth(NaturalId),
+}
+
+impl EditMode {
+    pub(crate) const fn smooth(self) -> bool {
+        matches!(self, Self::CarveSmooth | Self::FillSmooth(_))
+    }
 }
 
 /// 编辑生效前须满足的世界状态前置条件。
@@ -104,9 +134,16 @@ pub struct EditCommand {
 pub struct EditScope {
     targets: Option<ChunkRange>,
     precondition: Option<ChunkKey>,
+    samples: u32,
 }
 
 impl EditScope {
+    /// 扫描盒内的格心数，包含平滑笔刷的窄带，用于估算编辑工作量。
+    #[must_use]
+    pub const fn samples(&self) -> u32 {
+        self.samples
+    }
+
     /// 枚举读取或可能改动的全部区域，重复的前置条件区域只返回一次。
     pub fn chunks(&self) -> impl Iterator<Item = ChunkKey> + '_ {
         self.targets
@@ -135,15 +172,20 @@ impl EditCommand {
     ///
     /// # Errors
     ///
-    /// 显式前置坐标不属于目标空间时拒绝。
+    /// 形状非法、范围超出世界或体积预算、显式前置坐标不属于目标空间时拒绝。
     pub fn scope(&self) -> Result<EditScope, EditError> {
+        let footprint = self.footprint()?;
         Ok(EditScope {
-            targets: Some(ChunkRange::around(
-                ChunkKey::containing(self.shape.anchor()),
-                0,
-            )),
+            targets: footprint
+                .as_ref()
+                .map(|area| ChunkRange::from_box(area.bounds)),
             precondition: self.condition_chunk()?,
+            samples: footprint.map_or(0, |area| area.volume),
         })
+    }
+
+    pub(crate) fn footprint(&self) -> Result<Option<Footprint>, EditError> {
+        Footprint::new(self.shape, self.mode.smooth())
     }
 
     /// 构造单格放置命令。

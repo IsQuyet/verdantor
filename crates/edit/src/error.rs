@@ -11,6 +11,10 @@ pub enum EditError {
     CounterExhausted,
     /// 编辑范围或前置坐标违反空间约束。
     Space(SpaceError),
+    /// 笔刷几何参数无效。
+    InvalidShape,
+    /// 笔刷扫描范围超出单命令体积预算。
+    VolumeLimit,
     /// 读取目标或前置条件所在区域未驻留，不能将未知区域视作空气。
     NotResident(ChunkKey),
     /// 区域载荷绑定的内容身份与本次编辑上下文不一致。
@@ -71,6 +75,8 @@ impl EditError {
             Self::ContentMismatch { .. } => EditErrorKind::ContentMismatch,
             Self::CounterExhausted
             | Self::Space(_)
+            | Self::InvalidShape
+            | Self::VolumeLimit
             | Self::InvalidContent(_)
             | Self::EmptyPlacement(_) => EditErrorKind::InvalidCommand,
             Self::TargetOccupied { .. } => EditErrorKind::TargetOccupied,
@@ -85,6 +91,8 @@ impl fmt::Display for EditError {
         match self {
             Self::CounterExhausted => formatter.write_str("编辑操作号计数耗尽"),
             Self::Space(error) => write!(formatter, "编辑空间不合法：{error}"),
+            Self::InvalidShape => formatter.write_str("笔刷几何参数不合法"),
+            Self::VolumeLimit => formatter.write_str("笔刷扫描范围超过体积预算"),
             Self::NotResident(key) => write!(formatter, "区域 {key:?} 未驻留"),
             Self::ContentMismatch { expected, actual } => {
                 write!(
