@@ -36,6 +36,7 @@ pub fn evaluate_command(
     content: &Arc<CompiledContent>,
     source: &impl ChunkSource,
 ) -> Result<EditPreparation, EditError> {
+    command.condition_chunk()?;
     validate_command_content(command, content)?;
 
     let mut session = EditSession::new(content, source);

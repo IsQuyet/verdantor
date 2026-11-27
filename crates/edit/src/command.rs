@@ -1,7 +1,7 @@
-use space::WorldPos;
+use space::{ChunkKey, ChunkRange, SpaceError, WorldPos};
 use voxel::{BlockId, ColumnKind, LiquidId, NaturalId, VoxelSample};
 
-use crate::OpId;
+use crate::{EditError, OpId};
 
 /// 编辑命令作用的几何范围。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,7 +99,53 @@ pub struct EditCommand {
     pub precondition: Precondition,
 }
 
+/// 执行前可确定的体素区域访问范围，包含显式前置条件的读取。
+#[derive(Debug, Clone)]
+pub struct EditScope {
+    targets: Option<ChunkRange>,
+    precondition: Option<ChunkKey>,
+}
+
+impl EditScope {
+    /// 枚举读取或可能改动的全部区域，重复的前置条件区域只返回一次。
+    pub fn chunks(&self) -> impl Iterator<Item = ChunkKey> + '_ {
+        self.targets
+            .iter()
+            .flat_map(ChunkRange::keys)
+            .chain(self.precondition.filter(|&key| {
+                self.targets
+                    .as_ref()
+                    .is_none_or(|range| !range.contains(key))
+            }))
+    }
+}
+
 impl EditCommand {
+    pub(crate) fn condition_chunk(&self) -> Result<Option<ChunkKey>, EditError> {
+        match self.precondition {
+            Precondition::None => Ok(None),
+            Precondition::Expect { pos, .. } if pos.space == self.shape.anchor().space => {
+                Ok(Some(ChunkKey::containing(pos)))
+            }
+            Precondition::Expect { .. } => Err(EditError::Space(SpaceError::SpaceMismatch)),
+        }
+    }
+
+    /// 获取可用于驻留与权限预检的区域访问范围，不读取世界内容。
+    ///
+    /// # Errors
+    ///
+    /// 显式前置坐标不属于目标空间时拒绝。
+    pub fn scope(&self) -> Result<EditScope, EditError> {
+        Ok(EditScope {
+            targets: Some(ChunkRange::around(
+                ChunkKey::containing(self.shape.anchor()),
+                0,
+            )),
+            precondition: self.condition_chunk()?,
+        })
+    }
+
     /// 构造单格放置命令。
     #[must_use]
     pub const fn place_voxel(

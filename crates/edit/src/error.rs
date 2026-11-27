@@ -1,7 +1,7 @@
 use std::fmt;
 
 use content::{ContentId, ContentRuleError};
-use space::{ChunkKey, WorldPos};
+use space::{ChunkKey, SpaceError, WorldPos};
 use voxel::{BrickPosition, ChunkIndex, ColumnKind};
 
 /// 候选计算阶段因目标缺失、内容非法或放置规则冲突导致的拒绝原因。
@@ -9,6 +9,8 @@ use voxel::{BrickPosition, ChunkIndex, ColumnKind};
 pub enum EditError {
     /// 操作号计数耗尽。
     CounterExhausted,
+    /// 编辑范围或前置坐标违反空间约束。
+    Space(SpaceError),
     /// 读取目标或前置条件所在区域未驻留，不能将未知区域视作空气。
     NotResident(ChunkKey),
     /// 区域载荷绑定的内容身份与本次编辑上下文不一致。
@@ -67,9 +69,10 @@ impl EditError {
         match *self {
             Self::NotResident(key) => EditErrorKind::NotResident(key),
             Self::ContentMismatch { .. } => EditErrorKind::ContentMismatch,
-            Self::CounterExhausted | Self::InvalidContent(_) | Self::EmptyPlacement(_) => {
-                EditErrorKind::InvalidCommand
-            }
+            Self::CounterExhausted
+            | Self::Space(_)
+            | Self::InvalidContent(_)
+            | Self::EmptyPlacement(_) => EditErrorKind::InvalidCommand,
             Self::TargetOccupied { .. } => EditErrorKind::TargetOccupied,
             Self::CoexistenceConflict { .. } => EditErrorKind::CoexistenceConflict,
             Self::PreconditionFailed { .. } => EditErrorKind::PreconditionFailed,
@@ -81,6 +84,7 @@ impl fmt::Display for EditError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::CounterExhausted => formatter.write_str("编辑操作号计数耗尽"),
+            Self::Space(error) => write!(formatter, "编辑空间不合法：{error}"),
             Self::NotResident(key) => write!(formatter, "区域 {key:?} 未驻留"),
             Self::ContentMismatch { expected, actual } => {
                 write!(
@@ -107,6 +111,7 @@ impl std::error::Error for EditError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::InvalidContent(reason) | Self::CoexistenceConflict { reason, .. } => Some(reason),
+            Self::Space(reason) => Some(reason),
             _ => None,
         }
     }

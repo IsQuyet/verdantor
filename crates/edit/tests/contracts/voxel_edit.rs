@@ -165,6 +165,43 @@ fn placing_solid_keeps_compatible_liquid_and_clears_incompatible_liquid() {
     assert_eq!(world.sample(p).liquid, water);
 }
 
+// 预检包含同空间的显式前置读取，跨空间请求不进入世界访问。
+#[test]
+fn edit_scope_includes_precondition_and_rejects_another_space() {
+    let origin = pos(0, 0, 0);
+    let remote = pos(-512, 0, 0);
+    let condition = |pos| Precondition::Expect {
+        pos,
+        content: EditContent::Block(BlockId(0)),
+    };
+    let command = |precondition| {
+        EditCommand::remove_voxel(OpId::FIRST, origin, ColumnKind::Block, precondition)
+    };
+    let scope = command(condition(remote)).scope().unwrap();
+    assert_eq!(
+        scope.chunks().collect::<Vec<_>>(),
+        [ChunkKey::containing(origin), ChunkKey::containing(remote)]
+    );
+    assert_eq!(
+        command(condition(origin)).scope().unwrap().chunks().count(),
+        1
+    );
+
+    let cross = command(condition(space::WorldPos::new(
+        space::SpaceId(1),
+        remote.coords,
+    )));
+    let world = TestWorld::new();
+    assert_eq!(
+        cross.scope().unwrap_err(),
+        EditError::Space(space::SpaceError::SpaceMismatch)
+    );
+    assert_eq!(
+        evaluate_command(&cross, &world.content, &world).unwrap_err(),
+        EditError::Space(space::SpaceError::SpaceMismatch)
+    );
+}
+
 // 移除空列或自然外部详细密度格返回无变化，且不擦除邻域外部密度。
 #[test]
 fn remove_empty_or_outside_density_returns_no_change() {
