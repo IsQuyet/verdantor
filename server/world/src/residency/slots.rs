@@ -42,6 +42,8 @@ pub(super) struct SlotTable {
     pub(super) resident: ResidentUsage,
     // 仅索引 entries 中的 Queued，状态转换在本所有者内同步维护。
     pub(super) queued: HashSet<ChunkKey>,
+    // 仅索引 entries 中的 Deferred，状态转换与移除在本所有者内同步维护。
+    pub(super) deferred: HashSet<ChunkKey>,
 }
 
 #[derive(Debug)]
@@ -68,7 +70,7 @@ impl SlotTable {
         }
     }
 
-    // 不暴露可变状态引用，所有非驻留转换都同步更新派发索引。
+    // 不暴露可变状态引用，所有非驻留转换都同步更新派发与暂缓索引。
     pub(super) fn set_pending(&mut self, key: ChunkKey, state: WorkState) -> bool {
         let Some(Slot::Pending(previous)) = self.entries.get_mut(&key) else {
             return false;
@@ -78,6 +80,11 @@ impl SlotTable {
             self.queued.insert(key);
         } else {
             self.queued.remove(&key);
+        }
+        if state == WorkState::Deferred {
+            self.deferred.insert(key);
+        } else {
+            self.deferred.remove(&key);
         }
         true
     }
@@ -93,6 +100,7 @@ impl SlotTable {
         if matches!(self.entries.get(&key), Some(Slot::Pending(_))) {
             self.entries.remove(&key);
             self.queued.remove(&key);
+            self.deferred.remove(&key);
         }
     }
 
@@ -117,6 +125,7 @@ impl SlotTable {
             }),
         );
         self.queued.remove(&key);
+        self.deferred.remove(&key);
         self.resident = resident;
         Ok(())
     }
