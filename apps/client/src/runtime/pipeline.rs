@@ -11,6 +11,7 @@ use crate::{
     camera::CameraFrame,
     config::{MESHERS, UPLOAD_BYTES},
     diagnostics::CpuStage,
+    edit_interaction::EditInteractionState,
     smoke::SmokeRun,
 };
 
@@ -22,6 +23,7 @@ use super::{
 pub(super) fn adopt(
     mut session: ResMut<'_, ClientSession>,
     mut runtime: ResMut<'_, ClientRuntime>,
+    mut edit_state: Option<ResMut<'_, EditInteractionState>>,
 ) {
     if runtime.fault.is_some() || session.status() != ConnectionStatus::Online {
         return;
@@ -33,9 +35,19 @@ pub(super) fn adopt(
     let now = Instant::now();
     loop {
         let result = session.prepare(GROUP, now).and_then(|candidate| {
-            candidate
-                .map(|candidate| session.adopt(GROUP, candidate, now))
-                .transpose()
+            let Some(candidate) = candidate else {
+                return Ok(None);
+            };
+            let at = candidate.view().at();
+            let interaction = runtime.interaction.prepare_confirmation(candidate.view());
+            let result = session.adopt(GROUP, candidate, Instant::now())?;
+            if matches!(result, AdoptOutcome::Applied(_)) {
+                runtime.interaction.install_confirmation(interaction);
+                if let Some(state) = &mut edit_state {
+                    state.note_adoption(at);
+                }
+            }
+            Ok(Some(result))
         });
         match result {
             Ok(Some(AdoptOutcome::Applied(batch))) => {

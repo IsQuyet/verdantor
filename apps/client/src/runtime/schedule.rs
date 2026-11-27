@@ -10,7 +10,7 @@ use replica::{ClientSession, ClientSet, ConnectionStatus};
 use crate::{config::window_title, recovery::ConnectionLifecycle, smoke::SmokeRun};
 
 use super::{
-    demand::demand,
+    demand::{apply_approved_targets, capture_view_changes, demand},
     pipeline::{adopt, geometry, select_mesher, upload},
     smoke_gate::{scripted_navigation, smoke_ready, verify_capture},
     state::{ClientRuntime, ClientWork, GROUP},
@@ -67,6 +67,7 @@ pub(crate) fn install(app: &mut App) {
                 ClientWork::Navigate,
                 ClientSet::Receive,
                 ClientSet::Adopt,
+                ClientWork::Edit,
                 ClientWork::Demand,
                 ClientWork::Geometry,
                 ClientWork::Upload,
@@ -122,6 +123,14 @@ fn recover_connection(
     }
     let now = Instant::now();
     let status = session.status();
+    // 在会话可能被替换前交付旧会话的预测撤销，过渡期只显示旧确认状态。
+    if status != ConnectionStatus::Online {
+        capture_view_changes(&mut session, &mut runtime);
+        if let Err(error) = apply_approved_targets(&mut session, &mut runtime) {
+            runtime.fail(error.to_string());
+            return;
+        }
+    }
     if let Err(error) = runtime.observe_connection(status, now) {
         runtime.fail(error.to_string());
         return;
@@ -284,18 +293,19 @@ pub(super) fn monitor(
 )]
 fn update_window_title(
     runtime: Res<ClientRuntime>,
-    edit_state: Option<Res<crate::edit_interaction::EditInteractionState>>,
+    mut edit_state: Option<ResMut<crate::edit_interaction::EditInteractionState>>,
     phase: Option<Res<crate::world_switch::WorldSwitch>>,
     owner: Option<NonSend<crate::world_owner::WorldOwner>>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
 ) {
     let runtime = runtime.into_inner();
-    let edit_state = edit_state.map(Res::into_inner);
     let phase = phase.map(Res::into_inner);
     let persistent = owner
         .as_deref()
         .is_some_and(crate::world_owner::WorldOwner::is_persistent);
-    let title = if let Some(notice) = phase.and_then(|phase| phase.notice(persistent)) {
+    let notice = phase.and_then(|phase| phase.notice(persistent));
+    let shows_edit_status = notice.is_none();
+    let title = if let Some(notice) = notice {
         format!("Verdantor — {notice}")
     } else if let Some(display) = runtime.display() {
         let mut title = window_title(display.mode());
@@ -306,14 +316,16 @@ fn update_window_title(
         {
             title.push_str(" — 正在重新连接");
         }
-        if let Some(suffix) = edit_state.and_then(|state| state.title_suffix(persistent)) {
+        if let Some(suffix) = edit_state
+            .as_deref()
+            .and_then(|state| state.title_suffix(persistent))
+        {
             title.push_str(" — ");
             title.push_str(&suffix);
         }
         if phase.is_some() && !runtime.smoke_active() {
             use crate::world_switch::RESTART_KEY;
             use std::fmt::Write as _;
-            title.push_str(" — 左键拆 / F 放石块");
             let action = if persistent {
                 "重开存档"
             } else {
@@ -325,9 +337,17 @@ fn update_window_title(
     } else {
         return;
     };
+    let mut published = false;
     for mut window in &mut windows {
         if window.title != title {
             window.title.clone_from(&title);
+            published = true;
         }
+    }
+    if published
+        && shows_edit_status
+        && let Some(state) = &mut edit_state
+    {
+        state.note_feedback();
     }
 }

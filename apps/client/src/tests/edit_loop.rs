@@ -119,7 +119,7 @@ fn integrated_place_and_remove_block_updates_confirmed_view() {
         frame,
         Vec3::new(0.5 * cell, 12.5 * cell, 2.5 * cell),
         Dir3::X,
-        replica.confirmed(),
+        |key| replica.confirmed().snapshot(key),
         12.0,
     )
     .expect("视线拾取应命中刚放置的石块");

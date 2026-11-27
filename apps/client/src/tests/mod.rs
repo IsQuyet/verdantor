@@ -11,6 +11,7 @@ mod persistent_close;
 #[cfg(feature = "profiling")]
 mod profiling;
 mod reconnection;
+mod smooth_edit;
 mod support;
 pub(crate) mod terrain;
 mod waiting;

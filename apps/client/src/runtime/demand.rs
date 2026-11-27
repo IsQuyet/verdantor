@@ -1,8 +1,6 @@
-use std::sync::Arc;
-
 use bevy::prelude::*;
 use net::InterestApproval;
-use replica::{ClientError, ClientSession, ConfirmedView, ConnectionStatus, ViewChangeScope};
+use replica::{ClientError, ClientSession, ConnectionStatus, PresentationView, ViewChangeScope};
 use space::{ChunkKey, ChunkRange};
 
 use crate::{
@@ -16,7 +14,7 @@ use super::state::{ClientRuntime, DISPLAY_GROUP, GROUP};
 
 #[derive(Debug)]
 pub(super) struct PendingView {
-    pub(super) view: Arc<ConfirmedView>,
+    pub(super) view: PresentationView,
     pub(super) scope: ViewChangeScope,
 }
 
@@ -26,15 +24,21 @@ pub(super) fn demand(
     frame: Res<'_, CameraFrame>,
     camera: Single<'_, '_, &Transform, With<FlyCamera>>,
 ) {
-    if runtime.fault.is_some() || session.status() != ConnectionStatus::Online {
+    if runtime.fault.is_some() {
         return;
     }
-    if let Err(error) = update_targets(
-        &mut session,
-        &mut runtime,
-        frame.into_inner().0,
-        camera.into_inner().translation,
-    ) {
+    let result = if session.status() == ConnectionStatus::Online {
+        update_targets(
+            &mut session,
+            &mut runtime,
+            frame.into_inner().0,
+            camera.into_inner().translation,
+        )
+    } else {
+        capture_view_changes(&mut session, &mut runtime);
+        apply_approved_targets(&mut session, &mut runtime)
+    };
+    if let Err(error) = result {
         runtime.fail(error.to_string());
     }
 }
@@ -87,16 +91,29 @@ fn request_interest(
 }
 
 pub(super) fn capture_view_changes(session: &mut ClientSession, runtime: &mut ClientRuntime) {
-    if let Some(changes) = session.take_changes(GROUP) {
-        let (view, scope) = changes.into_parts();
-        let scope = if runtime.pending_view.is_some() {
-            ViewChangeScope::Reset
-        } else {
-            scope
-        };
+    if let Some(changes) = session.take_presentation_changes(GROUP) {
+        let (view, mut scope) = changes.into_parts();
+        if let Some(pending) = runtime.pending_view.take() {
+            scope = merge_scopes(pending.scope, scope, runtime.view_distance.input_chunks());
+        }
+        runtime.interaction.refresh_prediction(&view);
         runtime.pending_view = Some(PendingView { view, scope });
         runtime.ready_nonempty = None;
     }
+}
+
+fn merge_scopes(previous: ViewChangeScope, next: ViewChangeScope, limit: usize) -> ViewChangeScope {
+    let (ViewChangeScope::Keys(mut previous), ViewChangeScope::Keys(next)) = (previous, next)
+    else {
+        return ViewChangeScope::Reset;
+    };
+    for key in next {
+        previous.insert(key);
+        if previous.len() > limit {
+            return ViewChangeScope::Reset;
+        }
+    }
+    ViewChangeScope::Keys(previous)
 }
 
 pub(super) fn apply_approved_targets(
@@ -123,17 +140,16 @@ pub(super) fn apply_approved_targets(
     let view = runtime
         .pending_view
         .as_ref()
-        .map(|pending| Arc::clone(&pending.view))
-        .or_else(|| {
-            session
-                .replica(GROUP)
-                .map(|replica| Arc::clone(replica.confirmed()))
-        });
+        .map(|pending| pending.view.clone())
+        .or_else(|| session.presentation(GROUP));
     let Some(view) = view else {
         return Ok(());
     };
     // 新会话的初始空 Reset 尚无采用切点，旧表现继续消费自己绑定的确认输入。
-    if switching_session && (view.subscription().session() != session.id() || view.at().is_none()) {
+    let confirmed = view.confirmed();
+    if switching_session
+        && (confirmed.subscription().session() != session.id() || confirmed.at().is_none())
+    {
         return Ok(());
     }
     let target_changed = runtime
@@ -147,13 +163,13 @@ pub(super) fn apply_approved_targets(
             &approved_range(approval),
             runtime.view_distance.display_chunks(),
         )?;
-        display.set_targets(DISPLAY_GROUP, approval.center(), &targets, view)?;
+        display.set_presentation_targets(DISPLAY_GROUP, approval.center(), &targets, view)?;
         runtime.ready_nonempty = None;
     } else if switching_session {
-        display.apply_view_changes(DISPLAY_GROUP, &view, &ViewChangeScope::Reset)?;
+        display.apply_presentation_changes(DISPLAY_GROUP, &view, &ViewChangeScope::Reset)?;
         runtime.ready_nonempty = None;
     } else if let Some(pending) = &runtime.pending_view {
-        display.apply_view_changes(DISPLAY_GROUP, &pending.view, &pending.scope)?;
+        display.apply_presentation_changes(DISPLAY_GROUP, &pending.view, &pending.scope)?;
         runtime.ready_nonempty = None;
     }
     runtime.applied_approval = Some(approval);

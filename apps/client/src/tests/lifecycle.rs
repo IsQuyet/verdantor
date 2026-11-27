@@ -90,6 +90,17 @@ fn app_unwinding_preserves_the_shutdown_receipt_for_external_waiting() {
     assert!(shutdown.wait().unwrap().fault.is_none());
 }
 
+fn assert_mesher_title(app: &mut App, mode: NaturalView) {
+    let mut windows = app
+        .world_mut()
+        .query_filtered::<&Window, With<PrimaryWindow>>();
+    let tool = crate::edit_tool::EditTool::Cell.label();
+    assert_eq!(
+        windows.single(app.world()).unwrap().title,
+        format!("{} — {tool}", window_title(mode))
+    );
+}
+
 // 正式系统按热键切换三种真实显示载荷，并保持已确认世界的身份。
 #[test]
 fn hotkeys_switch_real_display_payloads_and_preserve_the_confirmed_world() {
@@ -156,13 +167,7 @@ fn hotkeys_switch_real_display_payloads_and_preserve_the_confirmed_world() {
                 .mode(),
             mode
         );
-        let mut windows = app
-            .world_mut()
-            .query_filtered::<&Window, With<PrimaryWindow>>();
-        assert_eq!(
-            windows.single(app.world()).unwrap().title,
-            window_title(mode)
-        );
+        assert_mesher_title(&mut app, mode);
         assert!(
             old_groups
                 .iter()

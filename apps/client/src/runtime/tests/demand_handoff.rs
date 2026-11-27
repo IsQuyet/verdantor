@@ -324,7 +324,7 @@ fn incremental_failure_retries_and_movement_without_changes_rebinds_current_view
             .confirmed(),
     );
     app.world_mut().resource_mut::<ClientRuntime>().pending_view = Some(PendingView {
-        view: Arc::clone(&view),
+        view: replica::PresentationView::from_confirmed(Arc::clone(&view)),
         scope: ViewChangeScope::Keys(std::collections::HashSet::new()),
     });
     app.world_mut()

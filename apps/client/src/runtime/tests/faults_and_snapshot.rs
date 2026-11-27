@@ -81,7 +81,7 @@ fn oversized_old_approval_is_rejected_before_display_allocation() {
             .confirmed(),
     );
     app.world_mut().resource_mut::<ClientRuntime>().pending_view = Some(PendingView {
-        view: Arc::clone(&view),
+        view: replica::PresentationView::from_confirmed(Arc::clone(&view)),
         scope: ViewChangeScope::Reset,
     });
 
@@ -98,7 +98,7 @@ fn oversized_old_approval_is_rejected_before_display_allocation() {
     let runtime = app.world().resource::<ClientRuntime>();
     assert!(runtime.applied_approval.is_none());
     let pending = runtime.pending_view.as_ref().unwrap();
-    assert!(Arc::ptr_eq(&pending.view, &view));
+    assert!(Arc::ptr_eq(pending.view.confirmed(), &view));
     assert!(matches!(pending.scope, ViewChangeScope::Reset));
     assert_eq!(runtime.display().unwrap().stats().targets, 0);
 }

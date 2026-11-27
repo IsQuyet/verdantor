@@ -11,6 +11,7 @@ use bevy::{
     asset::RenderAssetUsages,
     camera::RenderTarget,
     core_pipeline::tonemapping::Tonemapping,
+    input::keyboard::Key,
     log::LogPlugin,
     prelude::*,
     render::{
@@ -22,17 +23,20 @@ use bevy::{
         renderer::RenderDevice,
         view::screenshot::{Screenshot, ScreenshotCaptured},
     },
-    window::ExitCondition,
+    window::{ExitCondition, PrimaryWindow},
     winit::WinitPlugin,
 };
 use render::{
     ContentGpuLimits, NaturalChunk, NaturalScene, ShadingMode, TerrainPlugin, TerrainResources,
 };
 use replica::{ClientSession, install_client};
+use space::ChunkKey;
 use world_state::WorldRun;
 
 use super::{
     headless::APPLICATION_RUN,
+    lifecycle_support::{await_mode, await_position, lifecycle_options},
+    smooth_edit::{aim_at_seam, await_saved_display, presentation, press_left, tap},
     waiting::{WaitGuard, WaitState},
 };
 use crate::{
@@ -108,6 +112,10 @@ impl RestartGpu {
             shading: ShadingMode::Geometry,
             ..Options::parse([]).unwrap().unwrap()
         };
+        Self::with_options(&options)
+    }
+
+    fn with_options(options: &Options) -> Self {
         let (
             factory,
             Integrated {
@@ -117,7 +125,7 @@ impl RestartGpu {
                 host,
                 ..
             },
-        ) = start(&options).unwrap();
+        ) = start(options).unwrap();
         let mut app = offscreen_app();
         let device_limits = app.world().resource::<RenderDevice>().limits();
         let limits = ContentGpuLimits::new(
@@ -126,10 +134,10 @@ impl RestartGpu {
             &device_limits,
         )
         .unwrap();
-        let settings = WorldScene::new(&options).unwrap();
+        let settings = WorldScene::new(options).unwrap();
         app.insert_resource(settings.create(&display));
         let (runtime, completed) =
-            ClientRuntime::new_connected(display, &options, connector, connection.receipt);
+            ClientRuntime::new_connected(display, options, connector, connection.receipt);
         app.insert_resource(runtime)
             .insert_resource(TerrainResources::new(limits))
             .insert_resource(ClearColor(Color::BLACK))
@@ -355,6 +363,74 @@ fn world_restart_retires_real_gpu_assets_before_new_world_draws() {
         replacement.nonblack,
         confirmed_run(&gpu.app).unwrap()
     );
+    drop(gpu.app);
+    assert!(finish_shutdown(gpu.owner, &gpu.completed).is_ok());
+}
+
+#[cfg(feature = "profiling")]
+fn capture_edit_timings() {
+    use tracing_subscriber::{Layer as _, layer::SubscriberExt as _};
+
+    let stream = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_test_writer()
+        .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+            metadata.is_event()
+                && matches!(
+                    metadata.target(),
+                    "verdantor::edit_timing" | "verdantor::profiling"
+                )
+        }));
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(stream)).unwrap();
+}
+
+// 固定相机和光照，跨区填充与挖除各自在真实渲染设备上产生不同的稳定读回。
+#[test]
+#[ignore = "需要真实 GPU；与窗口重开离屏验收分别运行"]
+fn smooth_brush_changes_offscreen_pixels_after_fill_and_carve() {
+    let _application = APPLICATION_RUN.lock().unwrap();
+    #[cfg(feature = "profiling")]
+    capture_edit_timings();
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = lifecycle_options(render::NaturalView::default());
+    options.world = Some(dir.path().to_path_buf());
+    options.shading = ShadingMode::Geometry;
+    let mut gpu = RestartGpu::with_options(&options);
+    // 输入仍经正式焦点路由；渲染相机始终指向纹理，无系统窗口。
+    gpu.app
+        .world_mut()
+        .spawn((Window::default(), PrimaryWindow));
+    await_position(&mut gpu.app, [0; 3]);
+    let anchor = aim_at_seam(&mut gpu.app);
+    let other = anchor.checked_offset([1, 2, 0]).unwrap();
+    let keys = [ChunkKey::containing(anchor), ChunkKey::containing(other)];
+    assert_ne!(keys[0], keys[1]);
+    await_mode(&mut gpu.app, options.mesher);
+    let start = presentation(gpu.app.world())
+        .unwrap()
+        .confirmed()
+        .at()
+        .unwrap();
+    let baseline = gpu.capture_when("编辑前地形", |_, pixels| pixels.nonblack > 50);
+    let stable = gpu.capture_when("固定视角重复读回", |_, pixels| pixels.nonblack > 50);
+    assert_eq!(stable, baseline);
+
+    tap(&mut gpu.app, KeyCode::KeyB, Key::Character("b".into()));
+    tap(&mut gpu.app, KeyCode::KeyF, Key::Character("f".into()));
+    let filled_at = await_saved_display(&mut gpu.app, start, keys);
+    await_mode(&mut gpu.app, options.mesher);
+    let filled = gpu.capture_when("平滑填充后的地形", |_, pixels| {
+        pixels.nonblack > 50 && pixels.digest != baseline.digest
+    });
+
+    press_left(&mut gpu.app);
+    await_saved_display(&mut gpu.app, filled_at, keys);
+    await_mode(&mut gpu.app, options.mesher);
+    let carved = gpu.capture_when("平滑挖除后的地形", |_, pixels| {
+        pixels.nonblack > 50 && pixels.digest != filled.digest
+    });
+    eprintln!("离屏编辑回读：编辑前 {baseline:?}；填充后 {filled:?}；挖除后 {carved:?}");
+    gpu.release_cpu.send(()).unwrap();
     drop(gpu.app);
     assert!(finish_shutdown(gpu.owner, &gpu.completed).is_ok());
 }

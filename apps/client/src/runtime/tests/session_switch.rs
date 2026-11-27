@@ -72,10 +72,10 @@ fn absent_display_and_new_adoption_preserve_latest_reset_obligation() {
     let runtime = app.world().resource::<ClientRuntime>();
     let pending = runtime.pending_view.as_ref().unwrap();
     assert!(matches!(pending.scope, ViewChangeScope::Reset));
-    assert_eq!(pending.view.at(), Some(at));
-    assert!(!Arc::ptr_eq(&pending.view, &old));
+    assert_eq!(pending.view.confirmed().at(), Some(at));
+    assert!(!Arc::ptr_eq(pending.view.confirmed(), &old));
     assert!(Arc::ptr_eq(
-        &pending.view,
+        pending.view.confirmed(),
         app.world()
             .resource::<ClientSession>()
             .replica(GROUP)
@@ -239,7 +239,16 @@ fn a_new_session_waits_for_adoption_before_rebinding_the_old_projection() {
         let runtime = app.world().resource::<ClientRuntime>();
         assert_eq!(runtime.applied_approval, Some(old_approval));
         assert_eq!(runtime.display().unwrap().stats().targets, 27);
-        assert!(runtime.pending_view.as_ref().unwrap().view.at().is_none());
+        assert!(
+            runtime
+                .pending_view
+                .as_ref()
+                .unwrap()
+                .view
+                .confirmed()
+                .at()
+                .is_none()
+        );
         assert!(old_view.upgrade().is_some());
 
         let batch = BatchId::new(subscription, NonZeroU64::MIN);

@@ -1,9 +1,10 @@
 use std::{path::PathBuf, sync::mpsc, time::Instant};
 
 use bevy::prelude::*;
+use edit::EditScope;
 use net::InterestApproval;
 use render::{DisplayGroupId, DisplayShutdown, NaturalDisplay, SceneStats};
-use replica::{ConnectionStatus, GroupId};
+use replica::{ConnectionStatus, GroupId, PresentationView};
 use space::ChunkKey;
 
 use crate::{
@@ -15,7 +16,7 @@ use crate::{
     startup::ClientConnector,
 };
 
-use super::demand::PendingView;
+use super::{demand::PendingView, interaction::InteractionState};
 
 pub(crate) const GROUP: GroupId = GroupId(0);
 pub(super) const DISPLAY_GROUP: DisplayGroupId = DisplayGroupId(0);
@@ -24,6 +25,7 @@ pub(super) const DISPLAY_GROUP: DisplayGroupId = DisplayGroupId(0);
 pub(crate) enum ClientWork {
     InWorld,
     Navigate,
+    Edit,
     Demand,
     Geometry,
     Upload,
@@ -48,6 +50,7 @@ pub(crate) struct ClientRuntime {
     pub(super) interest_retry_pending: bool,
     pub(super) applied_approval: Option<InterestApproval>,
     pub(super) pending_view: Option<PendingView>,
+    pub(super) interaction: InteractionState,
     pub(super) view_distance: ViewDistance,
     pub(super) smoke: Option<SmokeRun>,
     pub(super) smoke_image: Option<PathBuf>,
@@ -77,6 +80,7 @@ impl ClientRuntime {
                 interest_retry_pending: false,
                 applied_approval: None,
                 pending_view: None,
+                interaction: InteractionState::default(),
                 view_distance: options.view_distance,
                 smoke: options
                     .smoke_frames
@@ -103,6 +107,14 @@ impl ClientRuntime {
         (runtime, completed)
     }
 
+    pub(crate) fn prepare_edit_geometry(
+        &mut self,
+        scope: &EditScope,
+        view: &PresentationView,
+    ) -> bool {
+        self.interaction.select(scope, view)
+    }
+
     pub(super) fn observe_connection(
         &mut self,
         status: ConnectionStatus,
@@ -112,7 +124,6 @@ impl ClientRuntime {
             return Err(RecoveryError::Sync(fault));
         }
         if status == ConnectionStatus::Disconnected {
-            self.pending_view = None;
             self.ready_nonempty = None;
             if self.smoke.is_some() {
                 return Err(RecoveryError::SmokeInterrupted);
@@ -160,6 +171,7 @@ impl ClientRuntime {
         self.interest_retry_pending = false;
         self.applied_approval = None;
         self.pending_view = None;
+        self.interaction = InteractionState::default();
         self.ready_nonempty = None;
         self.scene_installed = false;
         self.capture_verified = false;
