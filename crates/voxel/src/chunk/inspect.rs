@@ -66,6 +66,43 @@ impl ChunkData {
         }
     }
 
+    /// 返回选定槽位中首个无法证明共享不可变来源的 Brick。
+    ///
+    /// 均匀槽比较完整值，混合槽比较引用身份。表示不同的等值 Brick 也可能被报告；
+    /// 不解码、不分配、不检查掩码之外的槽。
+    #[must_use]
+    pub fn first_unshared_brick(
+        &self,
+        other: &Self,
+        masks: [u64; 3],
+    ) -> Option<(ColumnKind, BrickPosition)> {
+        for (column, mask) in [ColumnKind::Natural, ColumnKind::Block, ColumnKind::Liquid]
+            .into_iter()
+            .zip(masks)
+        {
+            if mask == 0 || self.shares_column(other, column) {
+                continue;
+            }
+            for position in BrickPosition::all().filter(|pos| mask & (1 << pos.linear()) != 0) {
+                let same = match column {
+                    ColumnKind::Natural => {
+                        shared(self.natural_brick(position), other.natural_brick(position))
+                    }
+                    ColumnKind::Block => {
+                        shared(self.block_brick(position), other.block_brick(position))
+                    }
+                    ColumnKind::Liquid => {
+                        shared(self.liquid_brick(position), other.liquid_brick(position))
+                    }
+                };
+                if !same {
+                    return Some((column, position));
+                }
+            }
+        }
+        None
+    }
+
     /// 比较三列最终逻辑采样，返回各列内容不同的空间 Brick 位。
     ///
     /// 顺序为自然、方块、液体，与编辑器的触碰集合不同。共享存储仅用于证明
@@ -185,6 +222,14 @@ impl ChunkData {
     }
 }
 
+fn shared<V: Eq, B>(left: BrickView<'_, V, B>, right: BrickView<'_, V, B>) -> bool {
+    match (left, right) {
+        (BrickView::Uniform(a), BrickView::Uniform(b)) => a == b,
+        (BrickView::Mixed(a), BrickView::Mixed(b)) => std::ptr::eq(a, b),
+        _ => false,
+    }
+}
+
 fn equal_bricks<B: Brick>(
     left: BrickView<'_, B::Value, B>,
     right: BrickView<'_, B::Value, B>,
@@ -206,6 +251,39 @@ fn equal_bricks<B: Brick>(
 mod tests {
     use super::*;
     use crate::BlockId;
+
+    // 掩码之外的变更不影响来源证明，独立重建等值混合 Brick 也不能冒充共享来源。
+    #[test]
+    fn brick_source_proofs_only_inspect_selected_slots() {
+        let base = ChunkData::uniform(VoxelSample::AIR);
+        let first = ChunkIndex::new(0).unwrap();
+        let second =
+            ChunkIndex::from_brick(BrickPosition::new(1).unwrap(), BrickIndex::new(0).unwrap());
+        let mut patch = base.edit();
+        patch.set_block(first, BlockId(1));
+        let first_edit = patch.finish();
+        let mut patch = first_edit.edit();
+        patch.set_block(second, BlockId(2));
+        let second_edit = patch.finish();
+        assert_eq!(
+            first_edit.first_unshared_brick(&second_edit, [0, 1, 0]),
+            None
+        );
+        assert_eq!(
+            first_edit.first_unshared_brick(&second_edit, [0, 2, 0]),
+            Some((ColumnKind::Block, second.split().0))
+        );
+        assert_eq!(
+            base.first_unshared_brick(&second_edit, [u64::MAX, 0, u64::MAX]),
+            None
+        );
+        let rebuilt = ChunkData::from_fn(|index| first_edit.get(index));
+        assert_eq!(first_edit.differing_bricks(&rebuilt), [0; 3]);
+        assert_eq!(
+            first_edit.first_unshared_brick(&rebuilt, [0, 1, 0]),
+            Some((ColumnKind::Block, first.split().0))
+        );
+    }
 
     // 内容校验复用均匀值的证明但仍定位非法混合格。
     #[test]
