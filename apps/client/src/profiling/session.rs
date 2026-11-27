@@ -39,7 +39,7 @@ impl CaptureSession {
         #[cfg(feature = "profiling")]
         self.finish_enabled(succeeded);
         #[cfg(not(feature = "profiling"))]
-        let _ = succeeded;
+        let _ = (self, succeeded);
     }
 
     #[cfg(feature = "profiling")]
