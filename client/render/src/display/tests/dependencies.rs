@@ -17,7 +17,7 @@ use crate::{
         group::WorkState,
         tests::{
             harness::{advance_wait_step, assert_index, assert_wait_guard, owner},
-            support::{confirmed, confirmed_snapshots, record},
+            support::{confirmed, confirmed_snapshots, record, record_sample_data},
         },
     },
     task::MeshTask,
@@ -189,6 +189,59 @@ fn speculative_mesh_retires_when_its_numbers_collide_with_confirmed_sources() {
         .unwrap();
     assert!(matches!(display.displayed(root), Lookup::NotResident));
     assert!(matches!(display.entries[&root].work, WorkState::Idle));
+    assert_index(&display);
+}
+
+// 确认载荷独立分配混合 Brick 时，实读样本一致即可更新来源，不换票号或网格。
+#[test]
+fn equal_mixed_bricks_rebind_speculative_mesh_without_replacing_it() {
+    let mut display = owner();
+    let root = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+    let mut old = record(NaturalView::RawCubes, true);
+    old.speculative = true;
+    let snapshots: Vec<_> = old
+        .sources()
+        .chunk_keys()
+        .map(|key| {
+            let content = old.sources().content();
+            ChunkSnapshot::baseline(
+                display.run,
+                key,
+                GenerationId::from_hash(blake3::hash(b"memory-breakdown")),
+                ContentChunk::new(
+                    Arc::clone(content),
+                    record_sample_data(content, key == root),
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    let confirmed = confirmed_snapshots(&snapshots);
+    assert!(!old.sources().matches_payload(|key| confirmed.snapshot(key)));
+    let group = DisplayGroupId(0);
+    let retained = old.clone();
+    display
+        .set_targets(group, root, &[root], Arc::clone(&confirmed))
+        .unwrap();
+    display.update_entry(root, |entry, _| entry.displayed = Some(old));
+    display
+        .apply_view_changes(group, &confirmed, &ViewChangeScope::Reset)
+        .unwrap();
+    let Lookup::Known(current) = display.displayed(root) else {
+        panic!("应继续持有原网格");
+    };
+    assert_eq!(current.ticket(), retained.ticket());
+    assert!(Arc::ptr_eq(current.mesh(), retained.mesh()));
+    assert!(!current.speculative);
+    assert!(
+        current
+            .sources()
+            .matches_payload(|key| confirmed.snapshot(key))
+    );
+    assert_eq!(
+        current.memory_breakdown().memory_usage(),
+        current.memory_usage()
+    );
     assert_index(&display);
 }
 

@@ -116,9 +116,20 @@ impl Entry {
         keys
     }
 
-    pub(super) fn refresh(&mut self, view: &PresentationView) {
-        let fresh = self.displayed.as_ref().is_some_and(|displayed| {
-            source::matches(displayed.sources(), displayed.speculative, view)
+    pub(super) fn refresh(&mut self, view: &PresentationView, free_bytes: usize) {
+        let fresh = self.displayed.as_mut().is_some_and(|displayed| {
+            match source::check(displayed.sources(), displayed.speculative, view) {
+                source::Check::Unchanged => true,
+                source::Check::Rebound {
+                    sources,
+                    speculative,
+                } => displayed.rebind_sources(
+                    sources,
+                    speculative,
+                    free_bytes + displayed.memory_usage().total_bytes(),
+                ),
+                source::Check::Stale => false,
+            }
         });
         if !fresh
             && self.displayed.as_ref().is_some_and(|displayed| {

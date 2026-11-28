@@ -4,7 +4,7 @@ use crate::{
     task::{MeshCompletion, MeshScratch, MeshTask},
 };
 use compute::ComputeTask;
-use content::{ContentChunk, PackSource};
+use content::{CompiledContent, ContentChunk, PackSource};
 use space::{ChunkKey, SpaceId};
 use std::{num::NonZeroU64, sync::Arc};
 use voxel::{ChunkData, ChunkIndex, Lookup, NaturalSample, VoxelSample};
@@ -136,18 +136,7 @@ pub(in crate::display) fn record(mode: NaturalView, occupied: bool) -> DisplayRe
         world: WorldId::new(uuid::Uuid::from_u128(1)),
         epoch: RunEpoch::FIRST,
     };
-    let mut data = ChunkData::uniform(VoxelSample::AIR).edit();
-    if occupied {
-        data.set_natural(
-            ChunkIndex::from_coords([8; 3]).unwrap(),
-            NaturalSample::saturated(content.natural_id("test:rock").unwrap()),
-        );
-        data.set_block(
-            ChunkIndex::from_coords([24; 3]).unwrap(),
-            content.block_id("test:cube").unwrap(),
-        );
-    }
-    let data = data.finish();
+    let data = record_sample_data(&content, occupied);
     let task = MeshTask::gather(root, mode, usize::MAX, |key| {
         Lookup::Known(ChunkSnapshot::baseline(
             run,
@@ -177,4 +166,19 @@ pub(in crate::display) fn record(mode: NaturalView, occupied: bool) -> DisplayRe
         speculative: false,
         usage: build.usage,
     }
+}
+
+pub(super) fn record_sample_data(content: &CompiledContent, occupied: bool) -> ChunkData {
+    let mut data = ChunkData::uniform(VoxelSample::AIR).edit();
+    if occupied {
+        data.set_natural(
+            ChunkIndex::from_coords([8; 3]).unwrap(),
+            NaturalSample::saturated(content.natural_id("test:rock").unwrap()),
+        );
+        data.set_block(
+            ChunkIndex::from_coords([24; 3]).unwrap(),
+            content.block_id("test:cube").unwrap(),
+        );
+    }
+    data.finish()
 }

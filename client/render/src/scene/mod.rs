@@ -5,6 +5,7 @@ mod candidates;
 mod config;
 mod error;
 mod limits;
+mod prune;
 pub(crate) mod release;
 mod retirement;
 mod state;

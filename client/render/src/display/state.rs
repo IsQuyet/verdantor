@@ -166,7 +166,8 @@ impl NaturalDisplay {
         {
             self.refresh_count += 1;
         }
-        self.update_entry(key, Entry::refresh);
+        let free_bytes = self.limits.max_mesh_bytes.get() - self.output_usage().1;
+        self.update_entry(key, |entry, view| entry.refresh(view, free_bytes));
     }
 
     pub(super) fn remove_entry(&mut self, key: ChunkKey) {

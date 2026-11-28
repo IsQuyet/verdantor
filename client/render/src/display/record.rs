@@ -67,6 +67,24 @@ impl DisplayRecord {
         Arc::clone(&self.sources)
     }
 
+    pub(super) fn rebind_sources(
+        &mut self,
+        sources: SourceManifest,
+        speculative: bool,
+        available: usize,
+    ) -> bool {
+        let Some(usage) = Self::rebound_usage(self.usage, &self.sources, &sources)
+            .filter(|usage| usage.total_bytes() <= available)
+        else {
+            return false;
+        };
+        // 保留构建产物及其构建时来源；记录清单负责后续兼容性与替换。
+        self.sources = Arc::new(sources);
+        self.speculative = speculative;
+        self.usage = usage;
+        true
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.mesh.is_empty() && self.blocks.quads().is_empty()
     }
@@ -98,6 +116,18 @@ impl DisplayRecord {
     #[must_use]
     pub const fn memory_usage(&self) -> MemoryUsage {
         self.usage
+    }
+
+    pub(super) fn rebound_usage(
+        usage: MemoryUsage,
+        previous: &SourceManifest,
+        current: &SourceManifest,
+    ) -> Option<MemoryUsage> {
+        Some(MemoryUsage {
+            inline_bytes: usage.inline_bytes,
+            heap_bytes: (usage.heap_bytes - previous.memory_usage().total_bytes())
+                .checked_add(current.memory_usage().total_bytes())?,
+        })
     }
 
     pub(crate) fn layout_usage(

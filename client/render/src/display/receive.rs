@@ -196,8 +196,8 @@ impl NaturalDisplay {
     fn install(
         &mut self,
         tag: TaskKey,
-        build: DisplayBuild,
-        speculative: bool,
+        mut build: DisplayBuild,
+        mut speculative: bool,
         progress: &mut DisplayProgress,
     ) {
         #[cfg(feature = "profiling")]
@@ -209,8 +209,21 @@ impl NaturalDisplay {
                 .displayed
                 .as_ref()
                 .map(|record| record.memory_usage().total_bytes());
+            let fresh = match source::check(&build.sources, speculative, view) {
+                source::Check::Unchanged => true,
+                source::Check::Rebound { sources, speculative: predicted } => {
+                    let Some(rebound) = DisplayRecord::rebound_usage(build.usage, &build.sources, &sources) else {
+                        progress.stale += 1;
+                        return;
+                    };
+                    build.sources = sources;
+                    build.usage = rebound;
+                    speculative = predicted;
+                    true
+                }
+                source::Check::Stale => false,
+            };
             let required = build.usage.total_bytes();
-            let fresh = source::matches(&build.sources, speculative, view);
             if speculative && !fresh {
                 #[cfg(feature = "profiling")]
                 profile_result(tag, "stale_prediction");

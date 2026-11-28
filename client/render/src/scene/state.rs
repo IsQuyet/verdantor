@@ -36,15 +36,15 @@ pub(super) struct Rendered {
 
 pub(super) struct Entry {
     pub(super) ticket: DisplayTicket,
-    mode: NaturalView,
-    sources: Arc<SourceManifest>,
-    speculative: bool,
+    pub(super) mode: NaturalView,
+    pub(super) sources: Arc<SourceManifest>,
+    pub(super) speculative: bool,
     pub(super) rendered: Option<Rendered>,
 }
 
-struct Pending {
-    record: DisplayRecord,
-    asset: PreparedTerrainMesh,
+pub(super) struct Pending {
+    pub(super) record: DisplayRecord,
+    pub(super) asset: PreparedTerrainMesh,
     replacing: bool,
 }
 pub(super) struct Blocked {
@@ -65,7 +65,7 @@ pub struct NaturalScene {
     root: Option<Entity>,
     pub(super) entries: HashMap<ChunkKey, Entry>,
     retired: VecDeque<AssetGroup>,
-    pending: Option<Pending>,
+    pub(super) pending: Option<Pending>,
     pub(super) blocked: HashMap<ChunkKey, Blocked>,
 }
 
@@ -278,7 +278,7 @@ impl NaturalScene {
         }
     }
 
-    fn reclaim(
+    pub(super) fn reclaim(
         &mut self,
         assets: &mut SceneAssets<'_>,
         resources: &TerrainResources,
@@ -292,47 +292,6 @@ impl NaturalScene {
             group.remove(assets, resources.gpu_releases());
             *removals -= 1;
             progress.removed += 1;
-        }
-    }
-
-    fn prune(&mut self, display: &NaturalDisplay, commands: &mut Commands<'_, '_>) {
-        let stale: Vec<_> = self
-            .entries
-            .iter()
-            .filter_map(|(&key, entry)| {
-                (entry.mode != display.mode()
-                    || matches!(
-                        display.source_status(key, &entry.sources, entry.speculative),
-                        None | Some(ContextStatus::Changed)
-                    ))
-                .then_some(key)
-            })
-            .collect();
-        for key in stale {
-            if let Some(entry) = self.entries.remove(&key) {
-                #[cfg(feature = "profiling")]
-                tracing::info!(target: "verdantor::profiling", key = ?key, ticket = entry.ticket.value(), mode = ?entry.mode, "render.scene.stale");
-                if let Some(rendered) = entry.rendered {
-                    self.retire(rendered, commands);
-                }
-            }
-        }
-        self.blocked.retain(|key, blocked| matches!(display.displayed(*key), Lookup::Known(record) if record.ticket() == blocked.ticket));
-        if self.pending.as_ref().is_some_and(|pending| {
-            let key = pending.asset.key();
-            pending.record.mesh().mode() != display.mode()
-                || display.source_status(key, pending.record.sources(), pending.record.speculative)
-                    != Some(ContextStatus::Compatible)
-                || self
-                    .entries
-                    .get(&key)
-                    .is_some_and(|entry| entry.ticket.value() >= pending.record.ticket().value())
-        }) {
-            #[cfg(feature = "profiling")]
-            if let Some(pending) = &self.pending {
-                profile_result(&pending.record, "stale_pending");
-            }
-            self.pending = None;
         }
     }
 
@@ -396,7 +355,7 @@ impl NaturalScene {
             .fold((0, 0), |(count, bytes), size| (count + 1, bytes + size))
     }
 
-    fn retire(&mut self, rendered: Rendered, commands: &mut Commands<'_, '_>) {
+    pub(super) fn retire(&mut self, rendered: Rendered, commands: &mut Commands<'_, '_>) {
         commands.entity(rendered.entity).despawn();
         self.retired.push_back(rendered.group);
     }
@@ -491,7 +450,7 @@ impl NaturalScene {
 }
 
 #[cfg(feature = "profiling")]
-fn profile_result(record: &DisplayRecord, result: &'static str) {
+pub(super) fn profile_result(record: &DisplayRecord, result: &'static str) {
     tracing::info!(target: "verdantor::profiling", key = ?record.mesh().key(), ticket = record.ticket().value(), mode = ?record.mesh().mode(), result, "render.scene.result");
 }
 
