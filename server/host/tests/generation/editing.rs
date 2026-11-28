@@ -6,8 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use edit::{EditCommand, EditMode, EditShape, OpId, Precondition, SphereBrush};
-use host::{DrainStatus, ServerExitReason, spawn_persistent_server};
+use edit::{EditCommand, EditContent, EditMode, EditShape, OpId, Precondition, SphereBrush};
+use host::{DrainStatus, ServerExitReason, ServerHandle, spawn_persistent_server, spawn_server};
 use net::{
     BatchManifest, ClientControl, ClientTransport, EditOutcome, InterestCapacity, InterestRequest,
     InterestVersion, LocalClient, ReceiveError, ServerControl, SubscriptionId,
@@ -110,21 +110,137 @@ fn wait_for_interest_while_blocked(client: &mut LocalClient, version: InterestVe
     });
 }
 
-fn wait_for_applied(client: &mut LocalClient, expected: OpId) -> world_state::CommitPoint {
+fn wait_for_outcome(client: &mut LocalClient, expected: OpId) -> EditOutcome {
     wait_for(|| {
         let mut applied = None;
         drain_controls(client, |message| {
             if let ServerControl::EditOutcome { op_id, outcome } = message
                 && op_id == expected
             {
-                let EditOutcome::Applied { at } = outcome else {
-                    panic!("笔刷失败：{outcome:?}")
-                };
-                applied = Some(at);
+                applied = Some(outcome);
             }
         });
         applied
     })
+}
+
+fn wait_for_applied(client: &mut LocalClient, op: OpId) -> world_state::CommitPoint {
+    let result = wait_for_outcome(client, op);
+    let EditOutcome::Applied { at } = result else {
+        panic!("编辑未生效：{result:?}")
+    };
+    at
+}
+
+fn wait_ticks(host: &ServerHandle, count: u64) {
+    let target = host.completed_ticks() + count;
+    wait_for(|| (host.completed_ticks() >= target).then_some(()));
+}
+
+fn edit_request(key: ChunkKey, version: u64, radius: u32, capacity: u64) -> InterestRequest {
+    InterestRequest::new(
+        InterestVersion::new(NonZeroU64::new(version).unwrap()),
+        key,
+        radius,
+        0,
+        0,
+        0,
+        InterestCapacity::new(capacity, capacity, capacity),
+    )
+}
+
+fn subscribe_single(host: &ServerHandle, key: ChunkKey) -> (LocalClient, SubscriptionId) {
+    let (mut client, server) = connection();
+    let accepted = host.acceptor().accept(server).unwrap();
+    let subscription = SubscriptionId::new(accepted.session(), NonZeroU64::MIN);
+    client
+        .try_send(ClientControl::Subscribe {
+            subscription,
+            request: edit_request(key, 1, 0, 1),
+        })
+        .unwrap();
+    install_initial_range(&mut client, 1);
+    (client, subscription)
+}
+
+// 双会话交错：后台前置拒绝若仍成立则返回原原因，另一会话解除时须重试并发布。
+#[test]
+fn a_frozen_precondition_rejection_is_retried_only_after_current_state_changes() {
+    for remove_occupant in [false, true] {
+        let (generator, _) = source(None, false);
+        let stone = generator
+            .content()
+            .block_id("verdantor:stone_cube")
+            .unwrap();
+        let material = generator.content().natural_id("verdantor:rock").unwrap();
+        let compute = pool(1);
+        let mut config = server_config();
+        config.sessions.connections = NonZeroUsize::new(2).unwrap();
+        let host = spawn_server(config, generator, Arc::clone(&compute)).unwrap();
+        let target = WorldPos::new(SpaceId(1), [12; 3]);
+        let key = ChunkKey::containing(target);
+        let (mut a, subscription) = subscribe_single(&host, key);
+        let (mut b, _) = subscribe_single(&host, key);
+        b.try_send(ClientControl::SubmitEdit(EditCommand::place_voxel(
+            OpId::FIRST,
+            target,
+            EditContent::Block(stone),
+            Precondition::None,
+        )))
+        .unwrap();
+        assert_eq!(
+            wait_for_applied(&mut b, OpId::FIRST).seq(),
+            CommitSeq::new(1)
+        );
+
+        let release = block_pool(&compute);
+        a.try_send(ClientControl::SubmitEdit(EditCommand {
+            op_id: OpId::FIRST,
+            shape: EditShape::Sphere(SphereBrush::new(target, [0.5; 3], 5.0).unwrap()),
+            mode: EditMode::FillSmooth(material),
+            precondition: Precondition::Expect {
+                pos: target,
+                content: EditContent::Block(voxel::BlockId(0)),
+            },
+        }))
+        .unwrap();
+        let request = edit_request(key, 2, 0, 1);
+        a.try_send(ClientControl::UpdateInterest {
+            subscription,
+            request,
+        })
+        .unwrap();
+        wait_for_interest_while_blocked(&mut a, request.version());
+        if remove_occupant {
+            let op = OpId::FIRST.next().unwrap();
+            b.try_send(ClientControl::SubmitEdit(EditCommand::remove_voxel(
+                op,
+                target,
+                voxel::ColumnKind::Block,
+                Precondition::None,
+            )))
+            .unwrap();
+            assert_eq!(wait_for_applied(&mut b, op).seq(), CommitSeq::new(2));
+        }
+        wait_ticks(&host, 2);
+        drop(release);
+        if remove_occupant {
+            assert_eq!(
+                wait_for_applied(&mut a, OpId::FIRST).seq(),
+                CommitSeq::new(3)
+            );
+        } else {
+            assert_eq!(
+                wait_for_outcome(&mut a, OpId::FIRST),
+                EditOutcome::Rejected(net::EditRejectReason::PreconditionFailed)
+            );
+        }
+        drop((a, b));
+        assert!(matches!(
+            host.shutdown().wait().unwrap().reason,
+            ServerExitReason::Stopped
+        ));
+    }
 }
 
 // 计算池被门闩占用时，宿主仍处理兴趣请求；排空须等候跨区笔刷发布并确认，重开后两侧均有数据。
