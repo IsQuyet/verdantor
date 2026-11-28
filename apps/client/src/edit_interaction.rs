@@ -3,7 +3,6 @@
 use std::time::Instant;
 
 use bevy::{ecs::system::SystemParam, prelude::*};
-use edit::EditCommand;
 use net::{EditOutcome, EditRejectReason};
 use replica::{ClientSession, ClientSet, ConnectionStatus};
 use space::{CELL_EDGE_METERS, ChunkKey, Frame, LocalVoxel, WorldPos};
@@ -51,8 +50,16 @@ impl EditInteractionState {
         self.last_applied
     }
 
+    #[cfg(test)]
+    pub(crate) const fn timing_events(
+        &self,
+    ) -> &std::collections::VecDeque<crate::edit_timing::TimingEvent> {
+        self.timing.events()
+    }
+
     pub(crate) fn reset_for_world(&mut self, run: WorldRun) {
         self.run = Some(run);
+        self.timing = EditTiming::default();
         self.last_applied = None;
         self.last_status = None;
         self.saved_watermark = None;
@@ -89,7 +96,7 @@ impl EditInteractionState {
     }
 
     pub(crate) fn note_adoption(&mut self, at: Option<CommitPoint>) {
-        self.timing.observe(at, None, Instant::now());
+        self.timing.observe_adoption(at, Instant::now());
     }
 
     pub(crate) fn title_suffix(&self, persistent: bool) -> Option<String> {
@@ -222,22 +229,20 @@ fn handle_edit_input(
             return;
         }
     };
-    match session.submit_predicted_edit(GROUP, request.shape, request.mode, request.precondition) {
-        Ok(op_id) => {
-            state.last_status = Some(format!("编辑 #{} 已提交", op_id.value()));
-            state.timing.submitted(op_id, started);
-            let command = EditCommand {
-                op_id,
-                shape: request.shape,
-                mode: request.mode,
-                precondition: request.precondition,
-            };
-            let ready = command
-                .scope()
-                .ok()
-                .zip(session.presentation(GROUP))
-                .is_some_and(|(scope, view)| runtime.prepare_edit_geometry(&scope, &view));
-            state.timing.prepared(op_id, ready);
+    match session.submit_edit_with_prediction(
+        GROUP,
+        request.shape,
+        request.mode,
+        request.precondition,
+    ) {
+        Ok(submission) => {
+            let op = submission.op;
+            state.last_status = Some(format!("编辑 #{} 已提交", op.value()));
+            state.timing.submitted(op, started);
+            let geometry = submission
+                .prediction
+                .map(|proof| runtime.prepare_edit_geometry(&proof));
+            state.timing.prepared(op, geometry);
         }
         Err(error) => {
             warn!("提交编辑失败：{error}");
@@ -262,9 +267,13 @@ fn poll_edit_outcomes(
     if state.run != Some(run) {
         state.reset_for_world(run);
     }
-    // 同运行重连前保留已知水位，不以新会话尚未到达初值时的 None 倒退展示。
+    let persistent = owner.as_deref().is_some_and(WorldOwner::is_persistent);
+    state.timing.set_session(run, session.id(), persistent);
+    let now = Instant::now();
+    // 展示在同运行重连时保留水位；计时只采样本会话收到的进度。
     if let Some(watermark) = session.saved_watermark() {
         state.saved_watermark = Some(watermark);
+        state.timing.observe_watermark(watermark, now);
     }
     if let Some(owner) = owner.as_deref() {
         if let Some(fault) = owner.storage_status().and_then(|status| status.fault) {
@@ -281,10 +290,6 @@ fn poll_edit_outcomes(
             state.exit_abandon_armed = false;
         }
     }
-    let persistent = owner.as_deref().is_some_and(WorldOwner::is_persistent);
-    state.timing.set_session(session.id(), persistent);
-    let saved = state.saved_watermark;
-    let now = Instant::now();
     for (op_id, outcome) in session.drain_edit_outcomes() {
         state.timing.receipt(op_id, outcome, now);
         match outcome {
@@ -307,7 +312,6 @@ fn poll_edit_outcomes(
             }
         }
     }
-    state.timing.observe(None, saved, now);
 }
 
 const fn reject_label(reason: EditRejectReason) -> &'static str {

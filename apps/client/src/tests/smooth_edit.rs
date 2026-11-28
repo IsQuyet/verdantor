@@ -96,7 +96,7 @@ fn sample(view: &PresentationView, pos: WorldPos) -> Option<NaturalSample> {
     )
 }
 
-fn camera(app: &mut App) -> Transform {
+pub(super) fn camera(app: &mut App) -> Transform {
     *app.world_mut()
         .query_filtered::<&Transform, With<FlyCamera>>()
         .single(app.world())
@@ -131,7 +131,11 @@ pub(super) fn aim_at_seam(app: &mut App) -> WorldPos {
 }
 
 #[track_caller]
-fn advance_until<T>(app: &mut App, label: &str, ready: impl Fn(&World) -> Option<T>) -> T {
+pub(super) fn advance_until<T>(
+    app: &mut App,
+    label: &str,
+    mut ready: impl FnMut(&World) -> Option<T>,
+) -> T {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(result) = ready(app.world()) {
@@ -174,7 +178,7 @@ pub(super) fn await_saved_display(
 }
 
 #[derive(Resource, Default)]
-struct HoldReceive(bool);
+pub(super) struct HoldReceive(pub(super) bool);
 
 fn receiving(hold: Res<HoldReceive>) -> bool {
     !hold.into_inner().0
@@ -196,7 +200,7 @@ impl SaveProbe for FailFirstWrite {
     }
 }
 
-fn start_persistent(directory: &Path, probe: Option<&Arc<dyn SaveProbe>>) -> App {
+pub(super) fn start_persistent(directory: &Path, probe: Option<&Arc<dyn SaveProbe>>) -> App {
     let mut options = lifecycle_options(render::NaturalView::default());
     let args = ["--world".into(), directory.as_os_str().to_owned()];
     options.world = Options::parse(args).unwrap().unwrap().world;
@@ -216,7 +220,11 @@ fn start_persistent(directory: &Path, probe: Option<&Arc<dyn SaveProbe>>) -> App
     app
 }
 
-fn await_reopened(app: &mut App, old: WorldRun, expected: CommitPoint) -> PresentationView {
+pub(super) fn await_reopened(
+    app: &mut App,
+    old: WorldRun,
+    expected: CommitPoint,
+) -> PresentationView {
     advance_until(app, "F8 重开并采用持久副本", |world| {
         let session = world.get_resource::<ClientSession>()?;
         let view = presentation(world)?;
@@ -229,7 +237,7 @@ fn await_reopened(app: &mut App, old: WorldRun, expected: CommitPoint) -> Presen
     })
 }
 
-fn durable_at_host(world: &World) -> Option<CommitPoint> {
+pub(super) fn durable_at_host(world: &World) -> Option<CommitPoint> {
     Some(
         world
             .get_non_send::<WorldOwner>()?

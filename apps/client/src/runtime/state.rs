@@ -1,10 +1,9 @@
 use std::{path::PathBuf, sync::mpsc, time::Instant};
 
 use bevy::prelude::*;
-use edit::EditScope;
 use net::InterestApproval;
 use render::{DisplayGroupId, DisplayShutdown, NaturalDisplay, SceneStats};
-use replica::{ConnectionStatus, GroupId, PresentationView};
+use replica::{ConnectionStatus, GroupId, PredictedChange};
 use space::ChunkKey;
 
 use crate::{
@@ -107,12 +106,8 @@ impl ClientRuntime {
         (runtime, completed)
     }
 
-    pub(crate) fn prepare_edit_geometry(
-        &mut self,
-        scope: &EditScope,
-        view: &PresentationView,
-    ) -> bool {
-        self.interaction.select(scope, view)
+    pub(crate) fn prepare_edit_geometry(&mut self, prediction: &PredictedChange) -> bool {
+        self.interaction.select(prediction)
     }
 
     pub(super) fn observe_connection(

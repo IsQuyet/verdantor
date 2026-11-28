@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
-use edit::EditScope;
 use mesh::{InteractionGeometry, InteractionScratch};
-use replica::{ConfirmedView, PresentationView};
+use replica::{ConfirmedView, PredictedChange, PresentationView};
 use space::ChunkKey;
 use voxel::Lookup;
 use world_state::ChunkSnapshot;
@@ -31,21 +30,20 @@ impl InteractionState {
         self.confirmed = geometry;
     }
 
-    pub(super) fn select(&mut self, scope: &EditScope, view: &PresentationView) -> bool {
-        let roots: Vec<_> = scope.chunks().take(MAX_ROOTS + 1).collect();
+    pub(super) fn select(&mut self, prediction: &PredictedChange) -> bool {
+        let roots = prediction.changed();
         if roots.len() > MAX_ROOTS {
             return false;
         }
+        let view = prediction.view();
         if roots != self.roots {
-            self.roots = roots;
+            self.roots = roots.to_vec();
             self.confirmed = self.prepare_confirmation(view.confirmed());
         }
         self.refresh_prediction(view);
-        self.roots.iter().any(|&key| view.predicts(key))
-            && self
-                .roots
-                .iter()
-                .all(|key| self.predicted.0.iter().any(|(root, _)| root == key))
+        self.roots
+            .iter()
+            .all(|key| self.predicted.0.iter().any(|(root, _)| root == key))
     }
 
     pub(super) fn refresh_prediction(&mut self, view: &PresentationView) {
