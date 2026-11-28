@@ -7,7 +7,6 @@ use bevy::log::{info, warn};
 use edit::OpId;
 use net::{EditOutcome, SessionId, SubscriptionId};
 use replica::PredictionMiss;
-use space::ChunkKey;
 use world_state::{CommitPoint, SavedWatermark, WorldRun};
 
 const MAX_TRACKED_EDITS: usize = 128;
@@ -120,10 +119,7 @@ struct TrackedEdit {
 #[derive(Debug)]
 enum PredictionProgress {
     Uncovered,
-    Waiting {
-        subscription: SubscriptionId,
-        roots: Box<[ChunkKey]>,
-    },
+    Waiting(SubscriptionId),
     Ready,
     Settled,
 }
@@ -186,23 +182,14 @@ impl EditTiming {
         }
     }
 
-    pub(crate) fn predicted(
-        &mut self,
-        op: OpId,
-        subscription: SubscriptionId,
-        roots: &[ChunkKey],
-        ready: bool,
-    ) {
+    pub(crate) fn predicted(&mut self, op: OpId, subscription: SubscriptionId, ready: bool) {
         if let Some(edit) = self.tracked.iter_mut().find(|edit| edit.op == op)
             && matches!(edit.prediction, PredictionProgress::Uncovered)
         {
             edit.prediction = if ready {
                 PredictionProgress::Ready
             } else {
-                PredictionProgress::Waiting {
-                    subscription,
-                    roots: roots.into(),
-                }
+                PredictionProgress::Waiting(subscription)
             };
             self.events
                 .record(edit, Stage::Prediction(Ok(ready)), Instant::now());
@@ -212,22 +199,18 @@ impl EditTiming {
     pub(crate) fn retry_predictions(
         &mut self,
         confirmed: Option<(SubscriptionId, CommitPoint)>,
-        mut prepare: impl FnMut(&[ChunkKey]) -> bool,
+        mut prepare: impl FnMut(OpId) -> bool,
     ) {
         for edit in &mut self.tracked {
-            let PredictionProgress::Waiting {
-                subscription: covered,
-                roots,
-            } = &edit.prediction
-            else {
+            let PredictionProgress::Waiting(covered) = edit.prediction else {
                 continue;
             };
             // 确认切点也可能先于回执到达；回执一旦给出提交号就可结清。
             if confirmed.is_none_or(|(subscription, confirmed)| {
-                subscription != *covered || edit.at.is_some_and(|at| covers(confirmed, at))
+                subscription != covered || edit.at.is_some_and(|at| covers(confirmed, at))
             }) {
                 edit.prediction = PredictionProgress::Settled;
-            } else if prepare(roots) {
+            } else if prepare(edit.op) {
                 edit.prediction = PredictionProgress::Ready;
                 self.events
                     .record(edit, Stage::Prediction(Ok(true)), Instant::now());
@@ -404,7 +387,6 @@ mod tests {
         let session = SessionId::new(uuid::Uuid::from_u128(1));
         timing.set_session(run, session, true);
         let sub = SubscriptionId::new(session, NonZeroU64::MIN);
-        let root = ChunkKey::new(space::SpaceId(1), [0; 3]).unwrap();
         let at = CommitPoint::baseline(run).next().unwrap();
         let rejected = OpId::FIRST;
         let unchanged = rejected.next().unwrap();
@@ -419,7 +401,7 @@ mod tests {
             cancelled,
         ] {
             timing.submitted(op, now);
-            timing.predicted(op, sub, &[root], false);
+            timing.predicted(op, sub, false);
         }
         timing.receipt(
             rejected,
@@ -431,8 +413,8 @@ mod tests {
         timing.observe_adoption(Some(at), now);
         timing.receipt(receipt_after_adoption, EditOutcome::Applied { at }, now);
         let mut attempts = 0;
-        timing.retry_predictions(Some((sub, at)), |roots| {
-            assert_eq!(roots, [root]);
+        timing.retry_predictions(Some((sub, at)), |op| {
+            assert_eq!(op, cancelled);
             attempts += 1;
             false
         });
@@ -467,8 +449,7 @@ mod tests {
         timing.set_session(run, session, true);
         timing.submitted(first, now);
         let subscription = SubscriptionId::new(session, NonZeroU64::MIN);
-        let root = ChunkKey::new(space::SpaceId(1), [0; 3]).unwrap();
-        timing.predicted(first, subscription, &[root], true);
+        timing.predicted(first, subscription, true);
         timing.submitted(second, now);
         timing.prediction_missed(second, PredictionMiss::NoChange);
         for seq in 1..=u64::try_from(MAX_WATERMARKS).unwrap() + 1 {

@@ -164,9 +164,13 @@ pub(super) fn prepare_edit_predictions(
         runtime.interaction.install_confirmation(confirmed);
         runtime.interaction.refresh_prediction(view);
     }
-    edit_state.retry_predictions(confirmed, |roots| {
-        view.as_ref()
-            .is_some_and(|view| runtime.interaction.retry_prediction(roots, view))
+    edit_state.retry_predictions(confirmed, |op| {
+        let Some(view) = &view else {
+            return false;
+        };
+        session
+            .active_prediction_roots(GROUP, op)
+            .is_some_and(|roots| runtime.interaction.retry_prediction(roots, view))
     });
 }
 

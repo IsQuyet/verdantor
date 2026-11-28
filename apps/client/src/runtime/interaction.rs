@@ -57,7 +57,7 @@ impl InteractionState {
     }
 
     pub(super) fn retry_prediction(&mut self, roots: &[ChunkKey], view: &PresentationView) -> bool {
-        if roots.len() > MAX_ROOTS || !roots.iter().all(|&key| view.predicts(key)) {
+        if roots.is_empty() || roots.len() > MAX_ROOTS {
             return false;
         }
         let predicted = self.predicted.prepare(roots, |key| view.snapshot(key));

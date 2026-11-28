@@ -103,18 +103,14 @@ impl EditInteractionState {
         runtime: &mut ClientRuntime,
     ) {
         let ready = runtime.prepare_edit_geometry(proof);
-        self.timing.predicted(
-            op,
-            proof.view().confirmed().subscription(),
-            proof.changed(),
-            ready,
-        );
+        self.timing
+            .predicted(op, proof.view().confirmed().subscription(), ready);
     }
 
     pub(crate) fn retry_predictions(
         &mut self,
         confirmed: Option<(SubscriptionId, CommitPoint)>,
-        prepare: impl FnMut(&[ChunkKey]) -> bool,
+        prepare: impl FnMut(OpId) -> bool,
     ) {
         self.timing.retry_predictions(confirmed, prepare);
     }
@@ -518,6 +514,23 @@ mod tests {
                 ClientControl::Installed { batch: installed, .. } if installed == batch
             ));
         }
+
+        fn assert_submitted(&mut self, ops: impl IntoIterator<Item = OpId>) {
+            for op in ops {
+                assert!(
+                    matches!(self.server.try_receive(self.receive).unwrap(), ClientControl::SubmitEdit(command) if command.op_id == op)
+                );
+            }
+        }
+
+        fn reject(&mut self, op_id: OpId) {
+            self.server
+                .try_send_control(ServerControl::EditOutcome {
+                    op_id,
+                    outcome: EditOutcome::Rejected(EditRejectReason::Backpressure),
+                })
+                .unwrap();
+        }
     }
 
     fn replay_connection(
@@ -640,16 +653,16 @@ mod tests {
         app
     }
 
-    fn submit_replay_fixture_edit(
+    fn submit_fixture_cell(
         app: &mut App,
-        shape: EditShape,
+        pos: WorldPos,
         mode: EditMode,
         condition: Precondition,
     ) -> OpId {
         let world = app.world_mut();
         let submission = world
             .resource_mut::<ClientSession>()
-            .submit_edit_with_prediction(GROUP, shape, mode, condition)
+            .submit_edit_with_prediction(GROUP, EditShape::Voxel(pos), mode, condition)
             .unwrap();
         let op = submission.op;
         world.resource_scope(|world, mut state: Mut<EditInteractionState>| {
@@ -678,6 +691,10 @@ mod tests {
         (content, mode)
     }
 
+    fn replay_session(app: &App) -> &ClientSession {
+        app.world().resource::<ClientSession>()
+    }
+
     fn events_for(app: &App, op: OpId) -> Vec<Stage> {
         app.world()
             .resource::<EditInteractionState>()
@@ -699,23 +716,23 @@ mod tests {
         let (first_root, second_root) = (ChunkKey::containing(first), ChunkKey::containing(second));
         assert_ne!(first_root, second_root);
         let mut peer = replay_connection(&mut app, &content, first_root, None);
-        let a =
-            submit_replay_fixture_edit(&mut app, EditShape::Voxel(first), mode, Precondition::None);
-        let b = submit_replay_fixture_edit(
+        let a = submit_fixture_cell(&mut app, first, mode, Precondition::None);
+        let b = submit_fixture_cell(
             &mut app,
-            EditShape::Voxel(second),
+            second,
             mode,
             Precondition::Expect {
                 pos: first,
                 content: EditContent::Natural(NaturalId(0)),
             },
         );
-        let c =
-            submit_replay_fixture_edit(&mut app, EditShape::Voxel(third), mode, Precondition::None);
-        assert_eq!(
-            events_for(&app, a),
-            [Stage::Input, Stage::Prediction(Ok(true))]
-        );
+        let c = submit_fixture_cell(&mut app, third, mode, Precondition::None);
+        for op in [a, c] {
+            assert_eq!(
+                events_for(&app, op),
+                [Stage::Input, Stage::Prediction(Ok(true))]
+            );
+        }
         assert_eq!(
             events_for(&app, b),
             [
@@ -723,28 +740,11 @@ mod tests {
                 Stage::Prediction(Err(PredictionMiss::StateRejected))
             ]
         );
-        assert_eq!(
-            events_for(&app, c),
-            [Stage::Input, Stage::Prediction(Ok(true))]
-        );
         app.update();
-        for op in [a, b, c] {
-            assert!(
-                matches!(peer.server.try_receive(peer.receive).unwrap(), ClientControl::SubmitEdit(command) if command.op_id == op)
-            );
-        }
-        peer.server
-            .try_send_control(ServerControl::EditOutcome {
-                op_id: a,
-                outcome: EditOutcome::Rejected(EditRejectReason::Backpressure),
-            })
-            .unwrap();
+        peer.assert_submitted([a, b, c]);
+        peer.reject(a);
         app.update();
-        let view = app
-            .world()
-            .resource::<ClientSession>()
-            .presentation(GROUP)
-            .unwrap();
+        let view = replay_session(&app).presentation(GROUP).unwrap();
         assert!(view.predicts(second_root));
         let expected = [
             Stage::Input,
@@ -757,7 +757,7 @@ mod tests {
         let batch = peer.batch(2, BatchChange::Delta { base, target }, vec![]);
         app.update();
         peer.assert_installed(batch);
-        let session = app.world().resource::<ClientSession>();
+        let session = replay_session(&app);
         assert_eq!(session.status(), ConnectionStatus::Online);
         let replayed = session.presentation(GROUP).unwrap();
         assert_eq!(replayed.confirmed().at(), Some(target));
@@ -780,14 +780,8 @@ mod tests {
             let root = ChunkKey::containing(pos);
             let neighbor = root.checked_offset([1, 0, 0]).unwrap();
             let mut peer = replay_connection(&mut app, &content, root, Some(neighbor));
-            let blocker = replay.then(|| {
-                submit_replay_fixture_edit(
-                    &mut app,
-                    EditShape::Voxel(blocker_pos),
-                    mode,
-                    Precondition::None,
-                )
-            });
+            let blocker = replay
+                .then(|| submit_fixture_cell(&mut app, blocker_pos, mode, Precondition::None));
             let condition = if replay {
                 Precondition::Expect {
                     pos: blocker_pos,
@@ -796,7 +790,7 @@ mod tests {
             } else {
                 Precondition::None
             };
-            let op = submit_replay_fixture_edit(&mut app, EditShape::Voxel(pos), mode, condition);
+            let op = submit_fixture_cell(&mut app, pos, mode, condition);
             let mut expected = vec![Stage::Input];
             expected.push(Stage::Prediction(if replay {
                 Err(PredictionMiss::StateRejected)
@@ -805,26 +799,13 @@ mod tests {
             }));
             assert_eq!(events_for(&app, op), expected);
             app.update();
-            for sent in blocker.into_iter().chain([op]) {
-                assert!(
-                    matches!(peer.server.try_receive(peer.receive).unwrap(), ClientControl::SubmitEdit(command) if command.op_id == sent)
-                );
-            }
+            peer.assert_submitted(blocker.into_iter().chain([op]));
             if let Some(blocker) = blocker {
-                peer.server
-                    .try_send_control(ServerControl::EditOutcome {
-                        op_id: blocker,
-                        outcome: EditOutcome::Rejected(EditRejectReason::Backpressure),
-                    })
-                    .unwrap();
+                peer.reject(blocker);
                 app.update();
                 expected.push(Stage::Prediction(Ok(false)));
             }
-            let view = app
-                .world()
-                .resource::<ClientSession>()
-                .presentation(GROUP)
-                .unwrap();
+            let view = replay_session(&app).presentation(GROUP).unwrap();
             assert!(view.predicts(root));
             assert!(matches!(view.snapshot(neighbor), Lookup::NotResident));
             assert_eq!(events_for(&app, op), expected);
@@ -833,7 +814,7 @@ mod tests {
             let added = peer.batch(2, BatchChange::Range { base, target: base }, vec![neighbor]);
             app.update();
             peer.assert_installed(added);
-            let session = app.world().resource::<ClientSession>();
+            let session = replay_session(&app);
             assert_eq!(session.status(), ConnectionStatus::Online);
             let view = session.presentation(GROUP).unwrap();
             assert!(view.predicts(root));
@@ -847,6 +828,68 @@ mod tests {
             peer.assert_installed(again);
             assert_eq!(events_for(&app, op), expected);
         }
+    }
+
+    // B 失配后，同根块保留的 C 覆盖只能在补齐邻块时为 C 记录几何就绪。
+    #[test]
+    fn delayed_geometry_ready_belongs_only_to_the_active_same_root_edit() {
+        let mut app = replay_app();
+        let (content, mode) = replay_material();
+        let a_pos = WorldPos::new(SpaceId(1), [8; 3]);
+        let b_pos = a_pos.checked_offset([32, 0, 0]).unwrap();
+        let c_pos = b_pos.checked_offset([0, 2, 0]).unwrap();
+        let root = ChunkKey::containing(b_pos);
+        let neighbor = root.checked_offset([1, 0, 0]).unwrap();
+        let mut peer = replay_connection(&mut app, &content, root, Some(neighbor));
+        let a = submit_fixture_cell(&mut app, a_pos, mode, Precondition::None);
+        let b = submit_fixture_cell(
+            &mut app,
+            b_pos,
+            mode,
+            Precondition::Expect {
+                pos: a_pos,
+                content: EditContent::Natural(content.natural_id("test:rock").unwrap()),
+            },
+        );
+        let c = submit_fixture_cell(&mut app, c_pos, mode, Precondition::None);
+        let waiting = [Stage::Input, Stage::Prediction(Ok(false))];
+        for op in [b, c] {
+            assert_eq!(events_for(&app, op), waiting);
+            assert_eq!(
+                replay_session(&app).active_prediction_roots(GROUP, op),
+                Some(&[root][..])
+            );
+        }
+        app.update();
+        peer.assert_submitted([a, b, c]);
+        peer.reject(a);
+        app.update();
+        let session = replay_session(&app);
+        let view = session.presentation(GROUP).unwrap();
+        assert!(matches!(view.snapshot(neighbor), Lookup::NotResident));
+        let base = view.confirmed().at().unwrap();
+        let batch = peer.batch(2, BatchChange::Range { base, target: base }, vec![neighbor]);
+        app.update();
+        peer.assert_installed(batch);
+        let session = replay_session(&app);
+        assert_eq!(session.status(), ConnectionStatus::Online);
+        let view = session.presentation(GROUP).unwrap();
+        assert!(view.predicts(root));
+        assert_eq!(session.active_prediction_roots(GROUP, b), Some(&[][..]));
+        assert_eq!(session.active_prediction_roots(GROUP, c), Some(&[root][..]));
+        assert_eq!(
+            events_for(&app, c),
+            [
+                Stage::Input,
+                Stage::Prediction(Ok(false)),
+                Stage::Prediction(Ok(true))
+            ]
+        );
+        assert_eq!(
+            events_for(&app, b),
+            waiting,
+            "C 的几何不能记给仍在途但没有生效覆盖的 B"
+        );
     }
 
     // 切换世界运行会清理旧提交与故障展示，保存故障下退出需二次确认且旧提交不遮挡新拒绝。
