@@ -20,46 +20,12 @@ Verdantor 是一款通过 Rust 实现的体素沙盒游戏，围绕探索、改�
 
 持久数据和外部协议使用自身定义的身份与格式，不以 Bevy 运行时实体或资源句柄充当持久身份。内部接口可以直接使用 Bevy 类型，例如渲染与资源模块之间传递 `Entity`、`Handle<Mesh>`。能独立表达的规则与算法直接接收所需数据，需要 ECS 状态的运行逻辑直接使用 ECS，不为隐藏 Bevy 预建包装、镜像模型或通用后端。
 
-## Rust 组织
+## Rust 组织与风格
 
-模块入口和测试位置采用统一结构，让理解方式能跨模块复用，避免项目增长时每个模块都带来一套新的组织习惯。
+仓库内所有 Rust 代码的布局、命名、导入、所有权、错误处理、文档与测试约定统一由根目录的 `STYLE.md` 定义（含门禁、推荐与例外梯度）。编写或审查 Rust 代码前应以 `STYLE.md` 为准。
 
-### 清单与共享定义
-
-Cargo 清单节顺序采用固定版本 cargo-sort 的默认输出，缺省的节不补空节。依赖项及 `workspace.members`、`workspace.exclude` 按名称字母序排列。版本约束写完整三段，不因此改为精确版本锁定。有独立 bench 的库显式设置 lib 的 `bench = false`。
-
-Chunk 尺寸等空间派生常量由 space 提供实际需要的类型版本。格式版本从对应格式的权威常量取得，不在测试中独立手写。着色器与 Rust 的结构布局、绑定号和顶点位置通过自动检查保持一致。
-
-### 模块入口
-
-多文件模块使用目录与 `mod.rs`，不新建 `foo.rs` 与 `foo/` 并存的布局。`mod.rs` 负责模块声明、公共表面的组织与精确重导出，`lib.rs` 同样维护 crate 公共边界，二者不承载业务实现。每个 `mod.rs` 有 `//!` 模块说明，条件编译和必要属性属于入口职责。
-
-小而完整的单文件模块可以使用 `foo.rs`，不强制建目录。实现放在职责明确的模块中，不为缩短入口创建万能实现文件或毫无信息量的机械透传。文件按职责组织，优先保证高内聚，不因行数单独搬移代码或生硬切碎同一状态机；`cargo xtask source-loc` 扫描 workspace packages 中的 Rust 源文件，`cargo xtask source-loc -p <package>` 可限定到单个 workspace package。扫描忽略 `.git` 与构建输出，按物理行数分别统计非测试代码与测试代码，空行和注释也计入。测试 target、bench target、`tests/` 目录、`#[cfg(test)]` 项及测试属性标记项计入测试代码，其余计入非测试代码。每类 300 行及以下不提示，301–500 行仅提醒，超过 500 行须在 `rust-source-loc.toml` 为对应路径和类别添加带理由的精确白名单。提醒不要求拆分；超限时根据职责边界判断是否拆分，高内聚单一职责文件保留时在白名单说明理由。
-
-### 可见性与文档
-
-公开能力必须有明确、实际的用途，只暴露完成该用途所需的能力。消费者可以在后续任务接入，不要求同次改动完成整个系统或调用链。`pub(crate)` 可以用于正常模块协作，不要求跨越状态所有者。不为假想需求或仅为测试方便扩大可见性。
-
-文档类 lint 按其提示处理。发现接口被无意公开时先修正可见性，不为消除警告补写没有实际用途的公共文档，也不在每次补 Rustdoc 时重新审查接口是否应该存在。
-
-### 类型归属与错误
-
-单一职责的 crate 将错误类型、限额与身份定义分别集中在根目录的 `error.rs`、`limits.rs`、`identity.rs`；按独立子领域分目录组织的大 crate，允许各子领域在自身目录内维护各自的 `error.rs`、`limits.rs`、`identity.rs`，其中需对外公开的类型由 crate 入口统一重导出。名为 `XxxError` 的类型必须实现 `std::error::Error`。`Fault` 表示任务域的终止性故障，背压退还的载荷不以 `Error` 命名。应用内部返回具体错误类型，`Box<dyn Error>` 只用于 `main` 的最终错误出口。统计类型跟随其所有者。
-
-### 测试位置
-
-所有 Rust 函数、方法和测试函数（含存量与新增）使用 ASCII `snake_case`；rustc lint 检查命名形式，ast-grep 按 Rust AST 可识别的函数名检查 ASCII 字符。宏 DSL 中的函数声明同样遵守命名约定，此门禁不覆盖。测试函数上方用中文说明被验证的不变量；ast-grep 检查 `#[test]` 属性前存在中文说明，不判断说明是否准确，宏 DSL 中的说明由人工核对。为减少测试二进制重复链接并共享夹具，每个 package 默认使用一个按主题分模块的多文件黑盒目标；需要真实设备、独立功能纵切或独立验收节奏的目标可以另设。同一目标共享夹具，跨 package 的共同夹具可放入仅供测试使用的支持 crate。共享构造与运行支持，不把各测试的关键动作和断言藏进通用夹具。
-
-- 单元测试放在被测 `.rs` 末尾的 `#[cfg(test)] mod tests`，不新增旁挂 `foo_tests.rs`、单文件 `tests.rs` 或 `#[path]` 测试；ast-grep 检查测试模块名、测试路径属性及 `src` 下文件名以 `tests.rs` 结尾的旁挂形式，Clippy 检查测试模块尾部位置。
-- 跨文件状态机、组件或任务生命周期测试放在模块 `tests/`，由 `tests/mod.rs` 仅负责装配。
-- crate 黑盒测试放在 package 根 `tests/`，仅使用公共 API。单文件 target 使用 `tests/<target>.rs`，多文件整体迁为 `tests/<target>/mod.rs` 并显式登记 `[[test]]`。
-- Workspace 级测试只承载真正跨 package 或系统级证据。
-
-### 静态检查与排版
-
-属性测试宏内只保留策略声明与普通检查函数调用，实际检查放在普通函数中，使 rustfmt 能覆盖。顶层项之间空一行，代码、注释与程序输出不携带里程碑编号或协作过程信息。
-
-按职责和正确性模型处理 lint，不通过新增 `allow` 或 `expect` 规避结构问题。SDK 固定签名确实需要的局部抑制保留明确原因。可机械检查的约定纳入仓库检查，并验证无默认 feature 的构建。仓库静态约定（清单排序、清单规则、Rust AST 规则回归与扫描、Rust 文件行数、格式与差异检查）可通过 `cargo xtask static-check` 全量执行，或使用 `cargo xtask static-check -p <package>` 限定到单个 workspace package；完整静态约定纳入 CI。各单项仍可单独运行（如 `cargo xtask source-loc [-p <package>]`、`cargo xtask ast-grep [-p <package>]`）；Rust 文件行数的计数范围、测试代码分类与超限白名单由 `source-loc` 与 `rust-source-loc.toml` 管理。
+- 公开能力须有明确、实际的用途，只暴露完成该用途所需的能力；消费者可在后续任务接入，不要求同次改动打通整条调用链，不为假想需求或测试方便扩大可见性。补 Rustdoc 时优先修正无意公开的可见性，不在每次补文档时顺带重新审查接口存废。
+- 仓库静态约定（清单排序、清单规则、Rust AST 规则回归与扫描、Rust 文件行数、格式与差异检查）统一通过 `cargo xtask static-check`（或 `-p <package>`）执行并纳入 CI；各单项可单独运行（如 `cargo xtask source-loc [-p <package>]`、`cargo xtask ast-grep [-p <package>]`），文件行数超限白名单由 `rust-source-loc.toml` 管理。
 
 ## 修改与审查
 
