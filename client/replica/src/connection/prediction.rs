@@ -281,23 +281,7 @@ impl Group {
 }
 
 impl ClientSession {
-    /// 提交编辑并尝试在指定组立即计算本地表现。预测的容量或输入不足时仍提交原命令。
-    ///
-    /// # Errors
-    ///
-    /// 与 [`Self::submit_edit`] 的连接和队列拒绝条件相同。
-    pub fn submit_predicted_edit(
-        &mut self,
-        id: GroupId,
-        shape: EditShape,
-        mode: EditMode,
-        precondition: Precondition,
-    ) -> Result<OpId, ClientError> {
-        self.submit_edit_with_prediction(id, shape, mode, precondition)
-            .map(|submission| submission.op)
-    }
-
-    /// 提交编辑并交回该操作独立的预测结果与冻结表现凭证。
+    /// 提交编辑并交回该操作独立的预测结果与冻结表现凭证；预测未接纳时仍提交原命令。
     ///
     /// # Errors
     ///

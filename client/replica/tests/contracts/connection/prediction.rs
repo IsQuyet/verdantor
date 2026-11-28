@@ -141,8 +141,9 @@ impl Scene {
 
     fn submit(&mut self, shape: EditShape, mode: EditMode) -> OpId {
         self.client()
-            .submit_predicted_edit(GROUP, shape, mode, Precondition::None)
+            .submit_edit_with_prediction(GROUP, shape, mode, Precondition::None)
             .unwrap()
+            .op
     }
 
     fn receive_outcome(&mut self, expected: OpId, outcome: EditOutcome) {
