@@ -7,8 +7,8 @@ use voxel::{
 };
 
 use crate::{
-    EditCandidate, EditCommand, EditContent, EditError, EditMode, EditPreparation, EditShape,
-    Precondition, session::EditSession,
+    CheckedEdit, EditCandidate, EditCommand, EditContent, EditError, EditMode, EditPreparation,
+    EditShape, Precondition, session::EditSession,
 };
 
 /// 供编辑候选计算与复核读取绑定内容区域快照的窄接口。
@@ -47,6 +47,22 @@ pub fn prepare_command(
     content: &CompiledContent,
     source: &impl ChunkSource,
 ) -> Result<EditCandidate, EditError> {
+    match prepare_checked_command(command, content, source)? {
+        CheckedEdit::Candidate(candidate) => Ok(candidate),
+        CheckedEdit::Rejected { reason, .. } => Err(reason),
+    }
+}
+
+/// 计算候选，或保留前置失配、单格占用与共存拒绝所依赖的读集。
+///
+/// # Errors
+///
+/// 命令非法、输入未驻留或内容身份不符时返回错误，无可发布结论。
+pub fn prepare_checked_command(
+    command: &EditCommand,
+    content: &CompiledContent,
+    source: &impl ChunkSource,
+) -> Result<CheckedEdit, EditError> {
     command.condition_chunk()?;
     let footprint = command.footprint()?;
     let mode = Mode::validate(command.mode, content)?;
@@ -59,7 +75,10 @@ pub fn prepare_command(
         validate_known_content(expected, content)?;
         let actual = session.read(pos, &[expected.column()])?;
         if !expected.matches_sample(actual.sample) {
-            return Err(EditError::PreconditionFailed { pos });
+            return Ok(CheckedEdit::Rejected {
+                reason: EditError::PreconditionFailed { pos },
+                reads: session.finish_reads(command.op_id),
+            });
         }
     }
 
@@ -70,18 +89,27 @@ pub fn prepare_command(
                 continue;
             };
             let current = session.read(pos, action.dependencies())?;
-            let updated =
-                match action.apply(pos, current.sample, content) {
-                    Ok(updated) => updated,
-                    Err(
-                        EditError::TargetOccupied { .. } | EditError::CoexistenceConflict { .. },
-                    ) if region => continue,
-                    Err(error) => return Err(error),
-                };
+            let updated = match action.apply(pos, current.sample, content) {
+                Ok(updated) => updated,
+                Err(
+                    reason @ (EditError::TargetOccupied { .. }
+                    | EditError::CoexistenceConflict { .. }),
+                ) => {
+                    if region {
+                        continue;
+                    }
+                    // 拒绝整条命令；即使已暂存窄带写入也只保留读取证据。
+                    return Ok(CheckedEdit::Rejected {
+                        reason,
+                        reads: session.finish_reads(command.op_id),
+                    });
+                }
+                Err(error) => return Err(error),
+            };
             current.stage(updated);
         }
     }
-    Ok(session.finish(command.op_id))
+    Ok(CheckedEdit::Candidate(session.finish(command.op_id)))
 }
 
 fn validate_known_content(value: EditContent, content: &CompiledContent) -> Result<(), EditError> {
@@ -132,8 +160,10 @@ impl Mode {
 
     fn action(self, distance: f64) -> Option<Action> {
         match self {
-            Self::Carve => brush_density(distance)
-                .map(|brush| Action::Carve(u8::MAX - brush.saturating_sub(1))),
+            Self::Carve => {
+                let density = NaturalSample::encode_distance(-distance);
+                (density != 0).then_some(Action::Carve(density))
+            }
             Self::Fill(material) => {
                 brush_density(distance).map(|density| Action::Fill { density, material })
             }
@@ -147,7 +177,7 @@ impl Mode {
 
 fn brush_density(distance: f64) -> Option<u8> {
     let brush = NaturalSample::encode_distance(distance);
-    // 饱和外部没有笔刷贡献，包括包围盒角落；避免 -127 扰动饱和内部 -128。
+    // 填充使用 min；正向饱和不改变已有密度。
     (brush < u8::MAX).then_some(brush)
 }
 

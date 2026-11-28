@@ -4,7 +4,7 @@ use content::{CompiledContent, ContentChunk, ContentId};
 use space::ChunkKey;
 use voxel::{ChunkData, ChunkPatch};
 
-use crate::{ChunkSource, OpId, RevalidateError};
+use crate::{ChunkSource, EditError, OpId, RevalidateError};
 
 /// 候选计算的输出结果。
 #[derive(Debug)]
@@ -13,6 +13,20 @@ pub enum EditPreparation {
     NoChange,
     /// 产生了受读写集保护的待发布候选。
     Candidate(EditCandidate),
+}
+
+/// 保留状态性拒绝证据的求值结果，供后台结果在发布前复核。
+#[derive(Debug)]
+pub enum CheckedEdit {
+    /// 命令通过求值，可能没有净变化。
+    Candidate(EditCandidate),
+    /// 冻结状态下拒绝；`reads` 只包含支持拒绝的读取，不含任何写入。
+    Rejected {
+        /// 求值时观察到的状态性拒绝。
+        reason: EditError,
+        /// 用当前区域复核该拒绝的读取证据。
+        reads: EditCandidate,
+    },
 }
 
 /// 复核通过并将写集贴回当前区域后的可发布结果。

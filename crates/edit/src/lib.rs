@@ -12,10 +12,10 @@ mod limits;
 mod session;
 mod shape;
 
-pub use candidate::{EditCandidate, EditPreparation, MergedChunk};
+pub use candidate::{CheckedEdit, EditCandidate, EditPreparation, MergedChunk};
 pub use command::{EditCommand, EditContent, EditMode, EditScope, EditShape, Precondition};
 pub use error::{EditError, EditErrorKind, RevalidateError};
-pub use evaluate::{ChunkSource, evaluate_command, prepare_command};
+pub use evaluate::{ChunkSource, evaluate_command, prepare_checked_command, prepare_command};
 pub use identity::OpId;
 pub use limits::MAX_EDIT_VOXELS;
 pub use shape::SphereBrush;

@@ -85,11 +85,19 @@ impl<'a, S: ChunkSource> EditSession<'a, S> {
     }
 
     pub(crate) fn finish(self, op_id: OpId) -> EditCandidate {
+        self.into_candidate(op_id, true)
+    }
+
+    pub(crate) fn finish_reads(self, op_id: OpId) -> EditCandidate {
+        self.into_candidate(op_id, false)
+    }
+
+    fn into_candidate(self, op_id: OpId, accept_writes: bool) -> EditCandidate {
         let mut inputs = HashMap::with_capacity(self.inputs.len());
         let mut reads = HashMap::with_capacity(self.inputs.len());
         let mut writes = HashMap::new();
         for (key, input) in self.inputs {
-            if !input.edits.is_empty() {
+            if accept_writes && !input.edits.is_empty() {
                 let mut editor = input.data.data().edit();
                 for (brick, edits) in input.edits {
                     edits.apply(brick, &mut editor);

@@ -144,7 +144,9 @@ impl EditScope {
         self.samples
     }
 
-    /// 枚举读取或可能改动的全部区域，重复的前置条件区域只返回一次。
+    /// 枚举保守扫描盒覆盖的区域，再补入盒外的显式前置条件区域。
+    ///
+    /// 球体的轴向相切格心在非平滑模式中排除；斜角仍由扫描盒保守覆盖。
     pub fn chunks(&self) -> impl Iterator<Item = ChunkKey> + '_ {
         self.targets
             .iter()

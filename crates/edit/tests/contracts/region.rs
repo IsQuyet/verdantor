@@ -100,6 +100,96 @@ fn sphere_carve_uses_cell_centers_and_preserves_the_remaining_material() {
     );
 }
 
+// 冻结占用只产生读取证据；撤除原方块后，同一证据必须判断为冲突。
+#[test]
+fn checked_rejection_retains_the_brick_that_proved_occupancy() {
+    let mut world = TestWorld::new();
+    let target = pos(8, 8, 8);
+    let stone = world.stone();
+    world.set_sample(
+        target,
+        VoxelSample {
+            block: stone,
+            ..VoxelSample::AIR
+        },
+    );
+    let request = EditCommand::place_voxel(
+        OpId::FIRST,
+        target,
+        EditContent::Block(stone),
+        Precondition::None,
+    );
+    let edit::CheckedEdit::Rejected { reason, reads } =
+        edit::prepare_checked_command(&request, &world.content, &world).unwrap()
+    else {
+        panic!("占用必须产生带读集的拒绝");
+    };
+    assert!(matches!(reason, EditError::TargetOccupied { .. }));
+    assert!(
+        reads
+            .verify_and_merge(&world.content, &world)
+            .unwrap()
+            .is_empty()
+    );
+    world.set_sample(target, VoxelSample::AIR);
+    assert!(matches!(
+        reads.verify_and_merge(&world.content, &world),
+        Err(edit::RevalidateError::BrickConflict {
+            column: ColumnKind::Block,
+            ..
+        })
+    ));
+}
+
+// 挖除在正距离量化为 255 时仍保留负距离的有效一档贡献。
+#[test]
+fn carve_uses_negative_distance_before_saturation() {
+    let mut world = TestWorld::new();
+    let center = pos(12, 12, 12);
+    let inner = pos(15, 12, 12);
+    world.set_sample(
+        inner,
+        VoxelSample {
+            natural: NaturalSample::saturated(world.rock()),
+            ..VoxelSample::AIR
+        },
+    );
+    let shape = EditShape::Sphere(SphereBrush::new(center, [0.5; 3], 65.0 / 64.0).unwrap());
+    let candidate = prepare_command(
+        &command(shape, EditMode::CarveSmooth),
+        &world.content,
+        &world,
+    )
+    .unwrap();
+    let merged = candidate.verify_and_merge(&world.content, &world).unwrap();
+    let actual = merged[0].data.data().get(ChunkIndex::containing(inner));
+    assert_eq!(actual.natural, NaturalSample::new(world.rock(), 1).unwrap());
+}
+
+// 非平滑笔刷排除轴向相切的外侧 Chunk，仍纳入紧邻的内部格。
+#[test]
+fn strict_sphere_scope_omits_the_axially_tangent_chunk() {
+    let mut world = TestWorld::new();
+    let center = pos(1, 8, 8);
+    let key = ChunkKey::containing(center);
+    world.insert_air(key);
+    let shape = EditShape::Sphere(SphereBrush::new(center, [0.5; 3], 2.0).unwrap());
+    let mode = EditMode::Place(EditContent::Block(world.stone()));
+    let edit = command(shape, mode);
+    assert_eq!(edit.scope().unwrap().chunks().collect::<Vec<_>>(), [key]);
+    assert_eq!(edit.scope().unwrap().samples(), 27);
+    let candidate = prepare_command(&edit, &world.content, &world).unwrap();
+    let merged = candidate.verify_and_merge(&world.content, &world).unwrap();
+    assert_eq!(
+        merged[0]
+            .data
+            .data()
+            .get(ChunkIndex::containing(pos(0, 8, 8)))
+            .block,
+        world.stone()
+    );
+}
+
 // 平滑填充保留已有内部材料和不共存方块，只为新进入内部的采样选材并清除冲突液体。
 #[test]
 fn smooth_fill_updates_density_and_clears_liquid_with_the_natural_patch() {

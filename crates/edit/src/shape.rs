@@ -101,11 +101,21 @@ impl Footprint {
                 let offset = sphere.offset().map(f64::from);
                 let radius = f64::from(sphere.radius());
                 let reach = radius + f64::from(halo);
-                (
-                    offset.map(|v| cell_delta((v - reach - 0.5).ceil())),
-                    offset.map(|v| cell_delta((v + reach - 0.5).floor())),
-                    Brush::Sphere { offset, radius },
-                )
+                let low = offset.map(|v| v - reach - 0.5);
+                let high = offset.map(|v| v + reach - 0.5);
+                // 非平滑求值只访问严格内侧的格心，轴向相切面不用进入驻留范围。
+                let (min, max) = if smooth {
+                    (
+                        low.map(|v| cell_delta(v.ceil())),
+                        high.map(|v| cell_delta(v.floor())),
+                    )
+                } else {
+                    (
+                        low.map(|v| cell_delta(v.floor()) + 1),
+                        high.map(|v| cell_delta(v.ceil()) - 1),
+                    )
+                };
+                (min, max, Brush::Sphere { offset, radius })
             }
         };
         let Some(volume) = scan_volume(min, max)? else {
