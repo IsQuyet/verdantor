@@ -94,6 +94,24 @@ pub enum ResidencyError {
     },
 }
 
+impl ResidencyError {
+    /// 是否因驻留或交互几何容量不足而拒绝编辑。
+    #[must_use]
+    pub const fn is_edit_capacity(&self) -> bool {
+        matches!(
+            self,
+            Self::ResidencyBudget { .. }
+                | Self::GeometryBudget
+                | Self::Geometry {
+                    error: mesh::MeshError::OutputBytes { .. },
+                    ..
+                }
+                | Self::ResidentLimit { .. }
+                | Self::PayloadLimit { .. }
+        )
+    }
+}
+
 impl fmt::Display for ResidencyError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

@@ -25,6 +25,26 @@ fn authority() -> Residency<SharedGenerator> {
     world
 }
 
+// 单根输出超限和整批超限同属编辑容量，保留具体预算诊断。
+#[test]
+fn interaction_output_budget_is_an_edit_capacity_failure() {
+    let error = world::ResidencyError::Geometry {
+        key: accounting_key(0),
+        error: mesh::MeshError::OutputBytes {
+            required: 8192,
+            limit: 4096,
+        },
+    };
+    assert!(error.is_edit_capacity());
+    assert!(world::ResidencyError::GeometryBudget.is_edit_capacity());
+    assert!(
+        !world::ResidencyError::NotResident {
+            key: accounting_key(0)
+        }
+        .is_edit_capacity()
+    );
+}
+
 // 有完整边带的编辑把本块和邻块几何配套发布，预留失败时整组事实保持原状。
 #[test]
 fn publication_reserves_before_installing_voxels_and_adjacent_geometry() {
