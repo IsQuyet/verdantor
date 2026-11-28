@@ -1,7 +1,10 @@
 use std::{collections::HashMap, sync::Arc};
 
 use content::{CompiledContent, ContentChunk};
-use edit::{ChunkSource, EditCandidate, EditCommand, EditError, prepare_command};
+use edit::{
+    CheckedEdit, ChunkSource, EditCandidate, EditCommand, EditError, prepare_checked_command,
+    prepare_command,
+};
 use space::ChunkKey;
 use voxel::Lookup;
 use world_state::{ChunkRevisionId, ChunkSnapshot, CommitPoint, StateError};
@@ -26,6 +29,7 @@ pub struct WorldEditCandidate {
 struct PreparedEdit {
     geometry: GeometryBatch,
     overlay: HashMap<ChunkKey, (ChunkRevisionId, ChunkSnapshot)>,
+    rejection: Option<EditError>,
 }
 
 impl WorldEditCandidate {
@@ -85,8 +89,13 @@ impl FrozenWorldEdit {
     ///
     /// 编辑规则不满足、切点耗尽或几何预算不足时拒绝候选。
     pub fn prepare(self) -> Result<WorldEditCandidate, EditPublishError> {
-        let inner = prepare_command(&self.command, &self.content, &self)?;
-        let prepared = self.prepare_geometry(&inner)?;
+        let (inner, rejection) = match prepare_checked_command(&self.command, &self.content, &self)?
+        {
+            CheckedEdit::Candidate(candidate) => (candidate, None),
+            CheckedEdit::Rejected { reason, reads } => (reads, Some(reason)),
+        };
+        let mut prepared = self.prepare_geometry(&inner)?;
+        prepared.rejection = rejection;
         Ok(WorldEditCandidate {
             owner: self.owner,
             inner,
@@ -132,7 +141,11 @@ impl FrozenWorldEdit {
             },
             |key| self.geometry.get(&key).and_then(Option::as_ref),
         )?;
-        Ok(PreparedEdit { geometry, overlay })
+        Ok(PreparedEdit {
+            geometry,
+            overlay,
+            rejection: None,
+        })
     }
 }
 
@@ -245,6 +258,13 @@ impl<G: Generator + 'static> Residency<G> {
         let merged = candidate
             .inner
             .verify_and_merge(self.generator.content(), self)?;
+        if let Some(reason) = candidate
+            .prepared
+            .as_ref()
+            .and_then(|draft| draft.rejection)
+        {
+            return Err(reason.into());
+        }
         let mut updates = Vec::with_capacity(merged.len());
         for item in merged {
             let Lookup::Known(current) = self.snapshot_ref(item.key) else {

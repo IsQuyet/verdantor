@@ -158,6 +158,50 @@ fn frozen_noop_is_revalidated_after_an_edit_changes_its_read_brick() {
     assert!(matches!(world.sample(pos), Lookup::Known(read) if read.sample().block == stone));
 }
 
+// 后台拒绝只有实读仍一致时成立；移除冲突占用后需重试原命令。
+#[test]
+fn frozen_rejection_checks_current_occupancy_before_returning_the_reason() {
+    let mut world = shared_directory(2, 1_000_000, false);
+    let bounds = accounting_bounds(0, 0);
+    world
+        .set_interest(
+            InterestId(1),
+            bounds,
+            bounds,
+            0,
+            InterestOrder::RangeMidpoint,
+        )
+        .unwrap();
+    fill_residents(&mut world);
+    let key = accounting_key(0);
+    let target = chunk_pos(key, [1, 2, 3]);
+    let stone = world.content().block_id("verdantor:stone_cube").unwrap();
+    let place = EditCommand::place_voxel(
+        OpId::FIRST,
+        target,
+        EditContent::Block(stone),
+        Precondition::None,
+    );
+    let reserve = |_, _: &[world_state::ChunkSnapshot]| Ok::<_, std::convert::Infallible>(());
+    world.apply_edit(&place, reserve).unwrap().unwrap();
+    let candidate = world.freeze_edit(place).unwrap().prepare().unwrap();
+    assert!(matches!(
+        world.publish_candidate(&candidate, reserve),
+        Err(EditPublishError::Evaluation(
+            EditError::TargetOccupied { .. }
+        ))
+    ));
+    let remove =
+        EditCommand::remove_voxel(OpId::FIRST, target, ColumnKind::Block, Precondition::None);
+    world.apply_edit(&remove, reserve).unwrap().unwrap();
+    assert!(
+        matches!(world.publish_candidate(&candidate, reserve), Err(EditPublishError::Revalidate(RevalidateError::BrickConflict { key: found, .. })) if found == key)
+    );
+    let retry = world.freeze_edit(place).unwrap().prepare().unwrap();
+    world.publish_candidate(&retry, reserve).unwrap().unwrap();
+    assert!(matches!(world.sample(target), Lookup::Known(read) if read.sample().block == stone));
+}
+
 // 同一 Chunk 内无关 Brick 并发修改后，候选写集复核通过且保留另一 Brick 的修改与历史。
 #[test]
 fn publish_candidate_merges_disjoint_brick_preserving_concurrent_changes() {
