@@ -100,22 +100,12 @@ impl Footprint {
             EditShape::Sphere(sphere) => {
                 let offset = sphere.offset().map(f64::from);
                 let radius = f64::from(sphere.radius());
-                let reach = radius + f64::from(halo);
-                let low = offset.map(|v| v - reach - 0.5);
-                let high = offset.map(|v| v + reach - 0.5);
-                // 非平滑求值只访问严格内侧的格心，轴向相切面不用进入驻留范围。
-                let (min, max) = if smooth {
-                    (
-                        low.map(|v| cell_delta(v.ceil())),
-                        high.map(|v| cell_delta(v.floor())),
-                    )
-                } else {
-                    (
-                        low.map(|v| cell_delta(v.floor()) + 1),
-                        high.map(|v| cell_delta(v.ceil()) - 1),
-                    )
-                };
-                (min, max, Brush::Sphere { offset, radius })
+                let axes = offset.map(|axis| sphere_axis_bounds(axis, radius, halo));
+                (
+                    axes.map(|(min, _)| min),
+                    axes.map(|(_, max)| max),
+                    Brush::Sphere { offset, radius },
+                )
             }
         };
         let Some(volume) = scan_volume(min, max)? else {
@@ -149,9 +139,7 @@ impl Footprint {
                     let coords = std::array::from_fn(|axis| {
                         self.anchor.coords[axis] + i64::from(cell[axis])
                     });
-                    let distance = self
-                        .brush
-                        .distance(cell.map(|value| f64::from(value) + 0.5));
+                    let distance = self.brush.distance(cell.map(cell_center));
                     (WorldPos::new(self.anchor.space, coords), distance)
                 })
             })
@@ -162,10 +150,10 @@ impl Footprint {
 impl Brush {
     fn distance(self, cell: [f64; 3]) -> f64 {
         match self {
-            Self::Sphere { offset, radius } => {
-                let [x, y, z] = std::array::from_fn(|axis| cell[axis] - offset[axis]);
-                (x * x + y * y + z * z).sqrt() - radius
-            }
+            Self::Sphere { offset, radius } => sphere_distance(
+                std::array::from_fn(|axis| cell[axis] - offset[axis]),
+                radius,
+            ),
             Self::Box { half } => {
                 let q: [f64; 3] =
                     std::array::from_fn(|axis| (cell[axis] - half[axis]).abs() - half[axis]);
@@ -174,6 +162,35 @@ impl Brush {
             }
         }
     }
+}
+
+fn sphere_axis_bounds(offset: f64, radius: f64, halo: i32) -> (i32, i32) {
+    let reach = radius + f64::from(halo);
+    let low = offset - reach - 0.5;
+    let high = offset + reach - 0.5;
+    if halo != 0 {
+        return (cell_delta(low.ceil()), cell_delta(high.floor()));
+    }
+
+    // 先向外取候选端点，再用同一距离公式判定严格内侧；极小半径的连续端点可能舍入到同一个格心。
+    let mut min = cell_delta(low.floor());
+    let mut max = cell_delta(high.ceil());
+    let inside = |cell| sphere_distance([cell_center(cell) - offset, 0.0, 0.0], radius) < 0.0;
+    while min <= max && !inside(min) {
+        min += 1;
+    }
+    while min <= max && !inside(max) {
+        max -= 1;
+    }
+    (min, max)
+}
+
+fn sphere_distance([x, y, z]: [f64; 3], radius: f64) -> f64 {
+    (x * x + y * y + z * z).sqrt() - radius
+}
+
+fn cell_center(cell: i32) -> f64 {
+    f64::from(cell) + 0.5
 }
 
 #[expect(

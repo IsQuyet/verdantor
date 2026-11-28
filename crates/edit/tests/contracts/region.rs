@@ -166,6 +166,60 @@ fn carve_uses_negative_distance_before_saturation() {
     assert_eq!(actual.natural, NaturalSample::new(world.rock(), 1).unwrap());
 }
 
+// 挖除先取距离负值；外侧半档边界 +1/128 格按现有量化落在等值面，并清除材料。
+#[test]
+fn carve_negative_half_step_encodes_the_outside_surface() {
+    let mut world = TestWorld::new();
+    let center = pos(12, 12, 12);
+    let target = pos(13, 12, 12);
+    world.set_sample(
+        target,
+        VoxelSample {
+            natural: NaturalSample::saturated(world.rock()),
+            ..VoxelSample::AIR
+        },
+    );
+    let shape = EditShape::Sphere(SphereBrush::new(center, [0.5; 3], 127.0 / 128.0).unwrap());
+    let candidate = prepare_command(
+        &command(shape, EditMode::CarveSmooth),
+        &world.content,
+        &world,
+    )
+    .unwrap();
+    let merged = candidate.verify_and_merge(&world.content, &world).unwrap();
+    let sample = merged[0]
+        .data
+        .data()
+        .get(ChunkIndex::containing(target))
+        .natural;
+    assert_eq!((sample.density(), sample.material()), (128, NaturalId(0)));
+    assert!(!sample.is_inside());
+}
+
+// 极小正半径的连续端点即使舍入成球心，严格内侧仍包含该格心并产生编辑。
+#[test]
+fn strict_sphere_with_rounded_endpoints_contains_its_center_cell() {
+    let mut world = TestWorld::new();
+    let center = pos((1_i64 << 60) + 16, 8, 8);
+    let key = ChunkKey::containing(center);
+    world.insert_air(key);
+    let shape = EditShape::Sphere(SphereBrush::new(center, [0.5; 3], 2.0_f32.powi(-56)).unwrap());
+    let edit = command(shape, EditMode::Place(EditContent::Block(world.stone())));
+    let scope = edit.scope().unwrap();
+    assert_eq!(scope.samples(), 1);
+    assert_eq!(scope.chunks().collect::<Vec<_>>(), [key]);
+    let candidate = prepare_command(&edit, &world.content, &world).unwrap();
+    let merged = candidate.verify_and_merge(&world.content, &world).unwrap();
+    assert_eq!(
+        merged[0]
+            .data
+            .data()
+            .get(ChunkIndex::containing(center))
+            .block,
+        world.stone()
+    );
+}
+
 // 非平滑笔刷排除轴向相切的外侧 Chunk，仍纳入紧邻的内部格。
 #[test]
 fn strict_sphere_scope_omits_the_axially_tangent_chunk() {
