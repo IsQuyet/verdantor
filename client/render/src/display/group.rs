@@ -140,13 +140,24 @@ impl Entry {
         {
             self.displayed = None;
         }
-        match &self.work {
+        match &mut self.work {
             WorkState::Loading { .. } => return,
             WorkState::BlockedMesh {
                 sources,
                 speculative,
                 ..
-            } if source::matches(sources, *speculative, view) => return,
+            } => match source::check(sources, *speculative, view) {
+                source::Check::Unchanged => return,
+                source::Check::Rebound {
+                    sources: rebound,
+                    speculative: predicted,
+                } => {
+                    *sources = Arc::new(rebound);
+                    *speculative = predicted;
+                    return;
+                }
+                source::Check::Stale => {}
+            },
             // 编码载荷压缩不改变 Brick 历史，相关重查仍须重新 gather 与计费。
             WorkState::BlockedInput { .. } => {
                 self.work = WorkState::Idle;

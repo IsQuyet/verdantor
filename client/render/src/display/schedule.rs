@@ -4,6 +4,7 @@ use compute::{SubmitRejected, TaskInput};
 use mesh::MeshError;
 use space::ChunkKey;
 use voxel::Lookup;
+use world_state::SourceManifest;
 
 use crate::{
     DisplayError, DisplayLimits,
@@ -107,9 +108,7 @@ impl NaturalDisplay {
                 .as_ref()
                 .map(|record| record.memory_usage().total_bytes());
             if let Some(issue) = output_issue(self.limits, usage, old, None) {
-                let source_read_predicted =
-                    source::uses_prediction(input.wake_sources(), &group.view);
-                self.defer_output(key, &input, source_read_predicted, issue);
+                self.defer_output(key, input.wake_sources(), speculative, issue);
                 continue;
             }
             if bytes > input_available {
@@ -127,15 +126,20 @@ impl NaturalDisplay {
     fn defer_output(
         &mut self,
         key: ChunkKey,
-        input: &MeshTask,
+        sources: &SourceManifest,
         speculative: bool,
         issue: DisplayIssue,
     ) {
         #[cfg(feature = "profiling")]
         tracing::info!(target: "verdantor::profiling", key = ?key, mode = ?self.mode, issue = ?issue, "render.display.blocked_capacity");
-        self.update_entry(key, |entry, _| {
+        self.update_entry(key, |entry, view| {
+            let Some((sources, speculative)) = source::check(sources, speculative, view)
+                .resolve_with(|| sources.clone(), speculative)
+            else {
+                return;
+            };
             entry.work = WorkState::BlockedMesh {
-                sources: Arc::new(input.wake_sources().clone()),
+                sources: Arc::new(sources),
                 speculative,
                 required: None,
                 issue,

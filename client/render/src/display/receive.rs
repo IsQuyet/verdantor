@@ -112,19 +112,21 @@ impl NaturalDisplay {
                     profile_result(tag, "invalid_identity");
                     return Err(DisplayError::ResultSource { key: tag.key });
                 }
-                if self.source_status(tag.key, &sources, false) != Some(ContextStatus::Compatible)
-                    || !self
-                        .entries
-                        .get(&tag.key)
-                        .and_then(|entry| self.groups.get(&entry.group))
-                        .is_some_and(|group| source::matches(&sources, speculative, &group.view))
-                {
+                let checked = self
+                    .entries
+                    .get(&tag.key)
+                    .and_then(|entry| self.groups.get(&entry.group))
+                    .map_or(source::Check::Stale, |group| {
+                        source::check(&sources, speculative, &group.view)
+                    });
+                let Some((sources, speculative)) = checked.resolve_with(|| sources, speculative)
+                else {
                     // 超限只证明旧输入不能构建，不约束已经到达的较新输入。
                     #[cfg(feature = "profiling")]
                     profile_result(tag, "stale_sources");
                     progress.stale += 1;
                     return Ok(());
-                }
+                };
                 if limit < self.limits.max_mesh_bytes.get() {
                     #[cfg(feature = "profiling")]
                     profile_result(tag, "blocked_build");
