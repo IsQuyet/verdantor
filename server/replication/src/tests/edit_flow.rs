@@ -370,7 +370,7 @@ fn deferred_receipts_preserve_order_and_recheck_interest() {
             .unwrap();
     }
     let mut ticket = None;
-    sessions.receive_requests_with_dispatch(&mut world, 8, &mut || now, |_, next, _| {
+    sessions.receive_requests_with_dispatch(&mut world, 8, &mut || now, None, |_, next, _| {
         assert!(ticket.replace(next).is_none());
         EditDispatch::Deferred
     });
@@ -434,7 +434,7 @@ fn deferred_ticket_cannot_publish_after_connection_retirement() {
         )))
         .unwrap();
     let mut ticket = None;
-    sessions.receive_requests_with_dispatch(&mut world, 8, &mut || now, |_, next, _| {
+    sessions.receive_requests_with_dispatch(&mut world, 8, &mut || now, None, |_, next, _| {
         ticket = Some(next);
         crate::EditDispatch::Deferred
     });

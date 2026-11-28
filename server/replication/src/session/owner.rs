@@ -86,6 +86,10 @@ impl Session {
         }
     }
 
+    pub(crate) const fn id(&self) -> SessionId {
+        self.id
+    }
+
     pub(crate) fn queue_watermark(&mut self, watermark: SavedWatermark) {
         if self.connection.is_some() {
             self.edit.queue_watermark(watermark);

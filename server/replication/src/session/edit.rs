@@ -18,6 +18,14 @@ pub struct EditTicket {
     pub(crate) op_id: OpId,
 }
 
+impl EditTicket {
+    /// 原始操作所属的会话，用于宿主安排后续接纳顺序。
+    #[must_use]
+    pub const fn session(self) -> SessionId {
+        self.session
+    }
+}
+
 /// 编辑调度接手后的状态；延迟完成保留原操作对应的唯一回执槽。
 #[derive(Debug, Clone, Copy)]
 pub enum EditDispatch {

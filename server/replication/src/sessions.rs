@@ -1,7 +1,7 @@
 use std::{any::Any, cmp::Ordering, time::Instant};
 
 use edit::EditCommand;
-use net::EditOutcome;
+use net::{EditOutcome, SessionId};
 use space::ChunkKey;
 use world::Residency;
 use world_state::SavedWatermark;
@@ -91,23 +91,31 @@ impl ServerSessions {
             residency,
             budget_per_connection,
             clock,
+            None,
             |world, _, command| EditDispatch::Ready(handle_edit(world, command)),
         );
     }
 
     /// 接纳编辑并提供后台回报凭证；返回延迟时为本操作保留有界回执槽。
+    ///
+    /// `after` 指定本轮从该会话的下一位开始；该会话已移出会话表或未指定时沿用普通轮转。
+    /// 每个会话仍按原控制消息顺序处理，普通轮转从本轮起点的下一位接续。
     pub fn receive_requests_with_dispatch<G: Generator + 'static>(
         &mut self,
         residency: &mut Residency<G>,
         budget_per_connection: usize,
         clock: &mut impl FnMut() -> Instant,
+        after: Option<SessionId>,
         mut handle_edit: impl FnMut(&mut Residency<G>, EditTicket, &EditCommand) -> EditDispatch,
     ) {
         let count = self.sessions.len();
         if count == 0 {
             return;
         }
-        let start = self.request_start % count;
+        let start = after
+            .and_then(|id| self.sessions.iter().position(|session| session.id() == id))
+            .map_or(self.request_start, |index| index + 1)
+            % count;
         self.request_start = (start + 1) % count;
         let (before, after) = self.sessions.split_at_mut(start);
         for session in after.iter_mut().chain(before) {

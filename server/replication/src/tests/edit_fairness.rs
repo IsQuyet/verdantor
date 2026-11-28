@@ -50,7 +50,7 @@ fn saturated_edit_budget_rotates_among_active_sessions() {
             next = next.next().unwrap();
         }
         let mut remaining = 8;
-        sessions.receive_requests_with_dispatch(&mut world, 4, &mut || now, |_, _, _| {
+        sessions.receive_requests_with_dispatch(&mut world, 4, &mut || now, None, |_, _, _| {
             EditDispatch::Ready(if remaining == 0 {
                 EditOutcome::Rejected(EditRejectReason::Backpressure)
             } else {

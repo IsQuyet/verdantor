@@ -119,6 +119,7 @@ where
             residency,
             self.config.tick.requests_per_connection.get(),
             &mut clock,
+            None,
             |world, ticket, command| {
                 if drain_epoch.is_some() {
                     EditDispatch::Ready(EditOutcome::Rejected(EditRejectReason::Backpressure))
