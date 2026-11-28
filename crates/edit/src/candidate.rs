@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use content::{CompiledContent, ContentChunk, ContentId};
 use space::ChunkKey;
-use voxel::{ChunkData, ChunkPatch};
+use voxel::{ChunkData, ChunkPatch, ColumnKind};
 
 use crate::{ChunkSource, EditError, OpId, RevalidateError};
 
@@ -116,6 +116,22 @@ impl EditCandidate {
         current_content: &Arc<CompiledContent>,
         source: &impl ChunkSource,
     ) -> Result<Vec<MergedChunk>, RevalidateError> {
+        let verified = self.verify(current_content, source)?;
+        self.write_chunks()
+            .map(|key| verified.merge(key).map(|data| MergedChunk { key, data }))
+            .collect()
+    }
+
+    /// 只复核读写集并冻结当前写目标；不会贴回补丁或重新执行内容校验。
+    ///
+    /// # Errors
+    ///
+    /// 内容身份、驻留或任一读写 Brick 来源不一致时返回错误。
+    pub fn verify<'a>(
+        &'a self,
+        current_content: &Arc<CompiledContent>,
+        source: &impl ChunkSource,
+    ) -> Result<VerifiedEdit<'a>, RevalidateError> {
         if current_content.id() != self.content_id {
             return Err(RevalidateError::ContentChanged {
                 expected: self.content_id,
@@ -143,21 +159,49 @@ impl EditCandidate {
             }
         }
 
-        let mut merged = Vec::with_capacity(self.writes.len());
-        for (&key, patch) in &self.writes {
-            let current = live_chunks
-                .get(&key)
-                .ok_or(RevalidateError::NotResident(key))?;
-            let data = patch.apply(current.data());
-            let validated = ContentChunk::new(Arc::clone(current_content), data).map_err(
-                |(index, reason)| RevalidateError::InvalidMergedChunk { key, index, reason },
-            )?;
-            merged.push(MergedChunk {
-                key,
-                data: validated,
-            });
-        }
-        Ok(merged)
+        Ok(VerifiedEdit {
+            candidate: self,
+            content: Arc::clone(current_content),
+            live_chunks,
+        })
+    }
+}
+
+/// 已复核的读写集以及本次复核用到的写目标载荷。
+pub struct VerifiedEdit<'a> {
+    candidate: &'a EditCandidate,
+    content: Arc<CompiledContent>,
+    live_chunks: HashMap<ChunkKey, ContentChunk>,
+}
+
+impl VerifiedEdit<'_> {
+    /// 返回复核时冻结的目标，以及其三列是否仍共享原输入的存储。
+    #[must_use]
+    pub fn target(&self, key: ChunkKey) -> Option<(&ContentChunk, bool)> {
+        let live = self.live_chunks.get(&key)?;
+        let base = self.candidate.inputs.get(&key)?;
+        let unchanged = [ColumnKind::Natural, ColumnKind::Block, ColumnKind::Liquid]
+            .into_iter()
+            .all(|column| base.data().shares_column(live.data(), column));
+        Some((live, unchanged))
+    }
+
+    /// 将该目标的写集贴回已复核载荷并校验合并结果。
+    ///
+    /// # Errors
+    ///
+    /// 键不属于写集或合并载荷不符合内容规则时返回错误。
+    pub fn merge(&self, key: ChunkKey) -> Result<ContentChunk, RevalidateError> {
+        let patch = self
+            .candidate
+            .write_patch(key)
+            .ok_or(RevalidateError::NotResident(key))?;
+        let current = self
+            .live_chunks
+            .get(&key)
+            .ok_or(RevalidateError::NotResident(key))?;
+        ContentChunk::new(Arc::clone(&self.content), patch.apply(current.data()))
+            .map_err(|(index, reason)| RevalidateError::InvalidMergedChunk { key, index, reason })
     }
 }
 

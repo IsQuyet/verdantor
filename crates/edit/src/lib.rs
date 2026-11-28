@@ -12,7 +12,7 @@ mod limits;
 mod session;
 mod shape;
 
-pub use candidate::{CheckedEdit, EditCandidate, EditPreparation, MergedChunk};
+pub use candidate::{CheckedEdit, EditCandidate, EditPreparation, MergedChunk, VerifiedEdit};
 pub use command::{EditCommand, EditContent, EditMode, EditScope, EditShape, Precondition};
 pub use error::{EditError, EditErrorKind, RevalidateError};
 pub use evaluate::{ChunkSource, evaluate_command, prepare_checked_command, prepare_command};
