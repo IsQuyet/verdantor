@@ -150,7 +150,16 @@ fn edit_request(key: ChunkKey, version: u64, radius: u32, capacity: u64) -> Inte
 }
 
 fn subscribe_single(host: &ServerHandle, key: ChunkKey) -> (LocalClient, SubscriptionId) {
-    let (mut client, server) = connection();
+    let (client, server) = connection();
+    subscribe_single_with(host, key, client, server)
+}
+
+fn subscribe_single_with(
+    host: &ServerHandle,
+    key: ChunkKey,
+    mut client: LocalClient,
+    server: net::LocalServer,
+) -> (LocalClient, SubscriptionId) {
     let accepted = host.acceptor().accept(server).unwrap();
     let subscription = SubscriptionId::new(accepted.session(), NonZeroU64::MIN);
     client
@@ -303,10 +312,10 @@ fn cross_chunk_brush_yields_to_ticks_and_drain_waits_for_durable_results() {
         .unwrap();
     wait_for_interest_while_blocked(&mut client, request(2).version());
     host.begin_drain();
-    wait_for(|| match host.drain_status() {
-        DrainStatus::Draining => Some(()),
-        DrainStatus::Drained => panic!("已接纳的编辑尚未准备"),
-        _ => None,
+    wait_ticks(&host, 3);
+    assert_eq!(host.drain_status(), DrainStatus::Draining);
+    drain_controls(&mut client, |message| {
+        assert!(!matches!(message, ServerControl::EditOutcome { .. }));
     });
     drop(release);
     let published = wait_for_applied(&mut client, OpId::FIRST);
@@ -348,4 +357,129 @@ fn cross_chunk_brush_yields_to_ticks_and_drain_waits_for_durable_results() {
         assert_eq!(data.changed_at().seq(), published.seq());
     }
     reopened.store.shutdown().unwrap();
+}
+
+// 排空期间新编辑被拒；取消后，同一连接可继续提交并获得首个提交号。
+#[test]
+fn cancelling_drain_restores_edit_admission() {
+    let (generator, _) = source(None, false);
+    let stone = generator
+        .content()
+        .block_id("verdantor:stone_cube")
+        .unwrap();
+    let host = spawn_server(server_config(), generator, pool(1)).unwrap();
+    let target = WorldPos::new(SpaceId(1), [12; 3]);
+    let (mut client, _) = subscribe_single(&host, ChunkKey::containing(target));
+    let submit = |client: &mut LocalClient, op| {
+        client
+            .try_send(ClientControl::SubmitEdit(EditCommand::place_voxel(
+                op,
+                target,
+                EditContent::Block(stone),
+                Precondition::None,
+            )))
+            .unwrap();
+    };
+    host.begin_drain();
+    wait_ticks(&host, 2);
+    assert_eq!(host.drain_status(), DrainStatus::Drained);
+    submit(&mut client, OpId::FIRST);
+    assert_eq!(
+        wait_for_outcome(&mut client, OpId::FIRST),
+        EditOutcome::Rejected(net::EditRejectReason::Backpressure)
+    );
+    host.cancel_drain();
+    let next = OpId::FIRST.next().unwrap();
+    submit(&mut client, next);
+    assert_eq!(wait_for_applied(&mut client, next).seq(), CommitSeq::new(1));
+    assert_eq!(host.drain_status(), DrainStatus::Idle);
+    drop(client);
+    assert!(matches!(
+        host.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
+}
+
+// 后台编辑在控制通道满时已经发布并保存；腾出通道后，生效回执先于第一个覆盖清单。
+#[test]
+fn deferred_edit_receipt_precedes_covering_manifest_after_control_backpressure() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = WorldId::new(uuid::Uuid::from_u128(81));
+    let (generator, _) = source(None, false);
+    let material = generator.content().natural_id("verdantor:rock").unwrap();
+    let opened = open_air_world(dir.path(), id, &generator, true);
+    let mut config = server_config();
+    config.run = opened.run;
+    let compute = pool(1);
+    let host = spawn_persistent_server(config, generator, Arc::clone(&compute), opened).unwrap();
+    let center = WorldPos::new(SpaceId(1), [12; 3]);
+    let key = ChunkKey::containing(center);
+    let queue = net::QueueLimits {
+        messages: NonZeroUsize::new(8).unwrap(),
+        bytes: NonZeroUsize::new(1_000_000).unwrap(),
+    };
+    let (client, server) = net::local_connection(net::LocalLimits {
+        requests: queue,
+        control: net::QueueLimits {
+            messages: NonZeroUsize::MIN,
+            ..queue
+        },
+        chunks: queue,
+    });
+    let (mut client, subscription) = subscribe_single_with(&host, key, client, server);
+    let release = block_pool(&compute);
+    client
+        .try_send(ClientControl::SubmitEdit(EditCommand {
+            op_id: OpId::FIRST,
+            shape: EditShape::Sphere(SphereBrush::new(center, [0.5; 3], 5.0).unwrap()),
+            mode: EditMode::FillSmooth(material),
+            precondition: Precondition::None,
+        }))
+        .unwrap();
+    let request = edit_request(key, 2, 0, 1);
+    client
+        .try_send(ClientControl::UpdateInterest {
+            subscription,
+            request,
+        })
+        .unwrap();
+    // 兴趣回执占唯一控制槽；保持客户端不收，等保存水位证明后台编辑已发布。
+    wait_ticks(&host, 3);
+    drop(release);
+    wait_for(|| {
+        (host.storage_status().unwrap().saved.point().seq() == CommitSeq::new(1)).then_some(())
+    });
+    wait_ticks(&host, 2);
+    assert!(
+        matches!(client.try_receive_control(receive_limits()).unwrap(),
+        ServerControl::InterestResult(result) if result.processed_version() == request.version())
+    );
+    let mut applied = None;
+    wait_for(|| {
+        let mut covered = false;
+        drain_controls(&mut client, |control| match control {
+            ServerControl::EditOutcome {
+                op_id,
+                outcome: EditOutcome::Applied { at },
+            } => {
+                assert_eq!(op_id, OpId::FIRST);
+                assert_eq!(at.seq(), CommitSeq::new(1));
+                assert!(applied.replace(at).is_none());
+            }
+            ServerControl::Manifest(manifest)
+                if manifest.change().target().seq() == CommitSeq::new(1) =>
+            {
+                assert_eq!(applied, Some(manifest.change().target()));
+                assert!(manifest.required().contains(&key));
+                covered = true;
+            }
+            _ => {}
+        });
+        covered.then_some(())
+    });
+    drop(client);
+    assert!(matches!(
+        host.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
 }
