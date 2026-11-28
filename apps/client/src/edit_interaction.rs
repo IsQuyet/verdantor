@@ -3,8 +3,9 @@
 use std::time::Instant;
 
 use bevy::{ecs::system::SystemParam, prelude::*};
+use edit::OpId;
 use net::{EditOutcome, EditRejectReason};
-use replica::{ClientSession, ClientSet, ConnectionStatus};
+use replica::{ClientSession, ClientSet, ConnectionStatus, PredictedSubmission, PredictionMiss};
 use space::{CELL_EDGE_METERS, ChunkKey, Frame, LocalVoxel, WorldPos};
 use voxel::{ChunkIndex, Lookup};
 use world_state::{ChunkSnapshot, CommitPoint, SavedWatermark, WorldRun};
@@ -93,6 +94,25 @@ impl EditInteractionState {
 
     pub(crate) fn note_feedback(&mut self) {
         self.timing.feedback();
+    }
+
+    pub(crate) fn note_prediction(&mut self, op: OpId, geometry: Result<bool, PredictionMiss>) {
+        self.timing.prepared(op, geometry);
+    }
+
+    fn note_submission(
+        &mut self,
+        submission: PredictedSubmission,
+        runtime: &mut ClientRuntime,
+        started: Instant,
+    ) {
+        let op = submission.op;
+        self.last_status = Some(format!("编辑 #{} 已提交", op.value()));
+        self.timing.submitted(op, started);
+        let geometry = submission
+            .prediction
+            .map(|proof| runtime.prepare_edit_geometry(&proof));
+        self.note_prediction(op, geometry);
     }
 
     pub(crate) fn note_adoption(&mut self, at: Option<CommitPoint>) {
@@ -235,15 +255,7 @@ fn handle_edit_input(
         request.mode,
         request.precondition,
     ) {
-        Ok(submission) => {
-            let op = submission.op;
-            state.last_status = Some(format!("编辑 #{} 已提交", op.value()));
-            state.timing.submitted(op, started);
-            let geometry = submission
-                .prediction
-                .map(|proof| runtime.prepare_edit_geometry(&proof));
-            state.timing.prepared(op, geometry);
-        }
+        Ok(submission) => state.note_submission(submission, &mut runtime, started),
         Err(error) => {
             warn!("提交编辑失败：{error}");
             state.last_status = Some(format!("提交失败：{error}"));
@@ -417,14 +429,286 @@ fn axis_initial_t(coord: f64, cell_floor: f64, component: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        num::{NonZeroU64, NonZeroUsize},
+        sync::Arc,
+        time::Duration,
+    };
+
+    use content::{CompiledContent, ContentChunk, PackSource};
+    use edit::{EditContent, EditMode, EditShape, Precondition};
+    use net::{
+        BatchChange, BatchId, BatchManifest, ChunkResult, ClientControl, InterestApproval,
+        LocalLimits, LocalServer, QueueLimits, ReceiveLimits, ServerControl, ServerTransport,
+        SessionId,
+    };
+    use render::{DisplayLimits, NaturalDisplay};
+    use replica::{ClientAuditLimits, ClientLimits, ReplicaLimits};
+    use space::{ChunkRange, SpaceId};
+    use voxel::{ChunkData, NaturalId, VoxelSample};
+    use world_state::{ChunkUpdate, CommitSeq, GenerationId, RunEpoch, WorldId};
+
+    use crate::{config::Options, edit_timing::Stage};
+
     use super::*;
-    use world_state::{CommitSeq, RunEpoch, WorldId};
 
     fn run(epoch: u64) -> WorldRun {
         WorldRun {
             world: WorldId::new(uuid::Uuid::from_u128(1)),
             epoch: RunEpoch::new(std::num::NonZeroU64::new(epoch).unwrap()),
         }
+    }
+
+    fn replay_connection(
+        app: &mut App,
+        content: &Arc<CompiledContent>,
+        center: ChunkKey,
+    ) -> (LocalServer, ReceiveLimits) {
+        let keys: Vec<_> = ChunkRange::around(center, 2).keys().collect();
+        let slots = NonZeroUsize::new(keys.len()).unwrap();
+        let bytes = NonZeroUsize::new(8 * 1024 * 1024).unwrap();
+        let queue = QueueLimits {
+            messages: slots,
+            bytes,
+        };
+        let (client, mut server) = net::local_connection(LocalLimits {
+            requests: queue,
+            control: queue,
+            chunks: queue,
+        });
+        let replica = ReplicaLimits {
+            pending_batches: NonZeroUsize::MIN,
+            chunks_per_batch: slots,
+            staged_chunks: slots,
+            staged_bytes: bytes,
+            rebuild_bytes: bytes,
+            confirmed_chunks: slots,
+            confirmed_bytes: bytes,
+            max_wait: Duration::from_secs(5),
+        };
+        let receive = ReceiveLimits {
+            owned_bytes: bytes,
+            construction_extra_bytes: 0,
+        };
+        let limits = ClientLimits {
+            audit: ClientAuditLimits::for_replica(replica).unwrap(),
+            groups: NonZeroUsize::MIN,
+            pending_facts: slots,
+            pending_fact_bytes: bytes,
+            receive,
+            receive_control: slots,
+            receive_chunks: slots,
+            send_control: slots,
+            resync_attempts: NonZeroUsize::MIN,
+            replica,
+        };
+        let run = run(1);
+        let mut session = ClientSession::new(
+            run,
+            Arc::clone(content),
+            SessionId::new(uuid::Uuid::from_u128(2)),
+            limits,
+            client,
+        )
+        .unwrap();
+        let subscription = session.request(GROUP, center, 2, 0, 0, 0).unwrap();
+        replica::install_client(app, session).unwrap();
+        app.update();
+        let ClientControl::Subscribe { request, .. } = server.try_receive(receive).unwrap() else {
+            panic!("初次更新必须发出订阅");
+        };
+        let approval = InterestApproval::from_request(subscription, request, 2, 0).unwrap();
+        let batch = BatchId::new(subscription, NonZeroU64::MIN);
+        server
+            .try_send_control(ServerControl::Manifest(
+                BatchManifest::new(
+                    batch,
+                    BatchChange::Snapshot {
+                        at: CommitPoint::baseline(run),
+                    },
+                    approval,
+                    keys.clone(),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        let air =
+            ContentChunk::new(Arc::clone(content), ChunkData::uniform(VoxelSample::AIR)).unwrap();
+        let generation = GenerationId::from_hash(blake3::hash(b"app-edit-replay"));
+        for key in keys {
+            server
+                .try_send_chunk(ChunkResult {
+                    batch,
+                    update: ChunkUpdate::full(ChunkSnapshot::baseline(
+                        run,
+                        key,
+                        generation,
+                        air.clone(),
+                    )),
+                })
+                .unwrap();
+        }
+        app.update();
+        assert!(
+            matches!(server.try_receive(receive).unwrap(), ClientControl::Installed { batch: installed, .. } if installed == batch)
+        );
+        (server, receive)
+    }
+
+    fn replay_app() -> App {
+        let mut app = App::new();
+        let one = NonZeroUsize::MIN;
+        let bytes = NonZeroUsize::new(8 * 1024 * 1024).unwrap();
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap(),
+        );
+        let display = NaturalDisplay::new(
+            run(1),
+            pool,
+            DisplayLimits {
+                max_targets: one,
+                max_in_flight: one,
+                max_input_bytes: bytes,
+                max_meshes: one,
+                max_mesh_bytes: bytes,
+                max_build_bytes: bytes,
+            },
+        );
+        let (runtime, _completion) =
+            ClientRuntime::new(display, &Options::parse([]).unwrap().unwrap());
+        app.insert_resource(runtime)
+            .init_resource::<ButtonInput<KeyCode>>();
+        crate::runtime::install(&mut app);
+        // 使用正式接收、确认和几何阶段；测试只控制命令和远端回执，无需窗口或 GPU。
+        app.configure_sets(
+            Update,
+            (
+                ClientWork::Navigate.run_if(|| false),
+                ClientWork::Edit.run_if(|| false),
+                ClientWork::Demand.run_if(|| false),
+                ClientWork::Upload.run_if(|| false),
+            ),
+        );
+        app
+    }
+
+    fn submit_replay_fixture_edit(
+        app: &mut App,
+        shape: EditShape,
+        mode: EditMode,
+        condition: Precondition,
+    ) -> OpId {
+        let world = app.world_mut();
+        let submission = world
+            .resource_mut::<ClientSession>()
+            .submit_edit_with_prediction(GROUP, shape, mode, condition)
+            .unwrap();
+        let op = submission.op;
+        world.resource_scope(|world, mut state: Mut<EditInteractionState>| {
+            state.note_submission(
+                submission,
+                &mut world.resource_mut::<ClientRuntime>(),
+                Instant::now(),
+            );
+        });
+        op
+    }
+
+    // B 首次前置失配；A 被拒后，B 的首次覆盖在另一根块准备几何并只记一次就绪。
+    #[test]
+    fn replay_records_first_geometry_ready_for_an_edit_on_a_new_root() {
+        let mut app = replay_app();
+        let pack = PackSource::parse(
+            &format!(
+                r#"{{"format_version":{},"id":"test","dependencies":[]}}"#,
+                content::SOURCE_FORMAT_VERSION
+            ),
+            r#"[{"operation":"define","id":"test:rock","definition":{"kind":"natural"}}]"#,
+        )
+        .unwrap();
+        let content = Arc::new(content::compile(&[pack]).unwrap());
+        let first = WorldPos::new(SpaceId(1), [8; 3]);
+        let second = first.checked_offset([32, 0, 0]).unwrap();
+        let third = first.checked_offset([0, 2, 0]).unwrap();
+        let (first_root, second_root) = (ChunkKey::containing(first), ChunkKey::containing(second));
+        assert_ne!(first_root, second_root);
+        let (mut server, receive) = replay_connection(&mut app, &content, first_root);
+        let mode = EditMode::Place(EditContent::Natural(
+            content.natural_id("test:rock").unwrap(),
+        ));
+        let a =
+            submit_replay_fixture_edit(&mut app, EditShape::Voxel(first), mode, Precondition::None);
+        let b = submit_replay_fixture_edit(
+            &mut app,
+            EditShape::Voxel(second),
+            mode,
+            Precondition::Expect {
+                pos: first,
+                content: EditContent::Natural(NaturalId(0)),
+            },
+        );
+        let c =
+            submit_replay_fixture_edit(&mut app, EditShape::Voxel(third), mode, Precondition::None);
+        let events_for = |app: &App, op| {
+            app.world()
+                .resource::<EditInteractionState>()
+                .timing_events()
+                .iter()
+                .filter(|event| event.op == op)
+                .map(|event| event.stage)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            events_for(&app, a),
+            [Stage::Input, Stage::Prediction(Ok(true))]
+        );
+        assert_eq!(
+            events_for(&app, b),
+            [
+                Stage::Input,
+                Stage::Prediction(Err(PredictionMiss::StateRejected))
+            ]
+        );
+        assert_eq!(
+            events_for(&app, c),
+            [Stage::Input, Stage::Prediction(Ok(true))]
+        );
+        app.update();
+        for op in [a, b, c] {
+            assert!(
+                matches!(server.try_receive(receive).unwrap(), ClientControl::SubmitEdit(command) if command.op_id == op)
+            );
+        }
+        server
+            .try_send_control(ServerControl::EditOutcome {
+                op_id: a,
+                outcome: EditOutcome::Rejected(EditRejectReason::Backpressure),
+            })
+            .unwrap();
+        app.update();
+        let view = app
+            .world()
+            .resource::<ClientSession>()
+            .presentation(GROUP)
+            .unwrap();
+        assert!(view.predicts(second_root));
+        let expected = [
+            Stage::Input,
+            Stage::Prediction(Err(PredictionMiss::StateRejected)),
+            Stage::Prediction(Ok(true)),
+        ];
+        assert_eq!(events_for(&app, b), expected);
+        server
+            .try_send_control(ServerControl::EditOutcome {
+                op_id: c,
+                outcome: EditOutcome::Rejected(EditRejectReason::Backpressure),
+            })
+            .unwrap();
+        app.update();
+        assert_eq!(events_for(&app, b), expected);
     }
 
     // 切换世界运行会清理旧提交与故障展示，保存故障下退出需二次确认且旧提交不遮挡新拒绝。

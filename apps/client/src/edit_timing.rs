@@ -113,6 +113,7 @@ struct TrackedEdit {
     at: Option<CommitPoint>,
     adopted: bool,
     durable: bool,
+    prediction_ready: bool,
 }
 
 impl EditTiming {
@@ -150,6 +151,7 @@ impl EditTiming {
             at: None,
             adopted: false,
             durable: !self.persistent,
+            prediction_ready: false,
         };
         self.events.record(&edit, Stage::Input, start);
         self.tracked.push_back(edit);
@@ -166,7 +168,10 @@ impl EditTiming {
     }
 
     pub(crate) fn prepared(&mut self, op: OpId, result: Result<bool, PredictionMiss>) {
-        if let Some(edit) = self.tracked.back().filter(|edit| edit.op == op) {
+        if let Some(edit) = self.tracked.iter_mut().find(|edit| edit.op == op)
+            && !edit.prediction_ready
+        {
+            edit.prediction_ready = result == Ok(true);
             self.events
                 .record(edit, Stage::Prediction(result), Instant::now());
         }

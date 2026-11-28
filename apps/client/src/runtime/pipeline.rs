@@ -126,6 +126,30 @@ pub(super) fn select_mesher(
     }
 }
 
+pub(super) fn prepare_replayed_edit_geometry(
+    mut session: ResMut<'_, ClientSession>,
+    mut runtime: ResMut<'_, ClientRuntime>,
+    mut edit_state: ResMut<'_, EditInteractionState>,
+) {
+    if runtime.fault.is_some() {
+        return;
+    }
+    let replays = session.take_replayed_predictions(GROUP);
+    if replays.is_empty() {
+        return;
+    }
+    for (op, proof) in replays {
+        let ready = runtime.prepare_edit_geometry(&proof);
+        edit_state.note_prediction(op, Ok(ready));
+    }
+    // 本帧可能已采用更新的基底；根块由凭证选择，两层几何最终都绑定最新输入。
+    if let Some(view) = session.presentation(GROUP) {
+        let confirmed = runtime.interaction.prepare_confirmation(view.confirmed());
+        runtime.interaction.install_confirmation(confirmed);
+        runtime.interaction.refresh_prediction(&view);
+    }
+}
+
 pub(super) fn geometry(mut runtime: ResMut<'_, ClientRuntime>) {
     if runtime.fault.is_some() {
         return;
