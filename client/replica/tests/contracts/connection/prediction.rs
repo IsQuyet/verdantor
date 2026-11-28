@@ -251,6 +251,10 @@ fn dormant_predictions_replay_after_the_edit_that_suppressed_them_is_rejected() 
             .submit_edit_with_prediction(GROUP, brush, mode, condition)
             .unwrap();
         assert_eq!(second.prediction.unwrap_err(), expected);
+        assert_eq!(
+            scene.client().active_prediction_roots(GROUP, second.op),
+            Some(&[][..])
+        );
         assert!(scene.client().take_replayed_predictions(GROUP).is_empty());
         scene.app.update();
         scene.receive_outcome(
@@ -267,6 +271,10 @@ fn dormant_predictions_replay_after_the_edit_that_suppressed_them_is_rejected() 
         assert!(replayed.next().is_none());
         assert_eq!(op, second.op);
         assert_eq!(replay.changed(), change.changed());
+        assert_eq!(
+            scene.client().active_prediction_roots(GROUP, op),
+            Some(replay.changed())
+        );
         assert_eq!(replay.view().confirmed().at(), Some(at(0)));
         assert_eq!(
             sample(replay.view(), other).natural.material(),
@@ -277,12 +285,79 @@ fn dormant_predictions_replay_after_the_edit_that_suppressed_them_is_rejected() 
             second.op,
             EditOutcome::Rejected(EditRejectReason::Backpressure),
         );
+        assert_eq!(scene.client().active_prediction_roots(GROUP, op), None);
         assert_eq!(sample(&scene.view(), other), VoxelSample::AIR);
         assert_eq!(
             sample(replay.view(), other).natural.material(),
             scene.rock()
         );
     }
+}
+
+// 同根块的命令各自报告本轮写入；已失配的操作仍在途，前置恢复后可再次写入。
+#[test]
+fn active_prediction_roots_follow_each_operation_through_rebase() {
+    let mut scene = Scene::new();
+    let b_pos = CENTER.checked_offset([2, 0, 0]).unwrap();
+    let c_pos = CENTER.checked_offset([4, 0, 0]).unwrap();
+    let root = ChunkKey::containing(b_pos);
+    let rock = scene.rock();
+    let place = EditMode::Place(EditContent::Natural(rock));
+    let a = scene.submit(EditShape::Voxel(CENTER), place);
+    let b = scene
+        .client()
+        .submit_edit_with_prediction(
+            GROUP,
+            EditShape::Voxel(b_pos),
+            place,
+            Precondition::Expect {
+                pos: CENTER,
+                content: EditContent::Natural(rock),
+            },
+        )
+        .unwrap()
+        .op;
+    let c = scene.submit(EditShape::Voxel(c_pos), place);
+    for op in [b, c] {
+        assert_eq!(
+            scene.client().active_prediction_roots(GROUP, op),
+            Some(&[root][..])
+        );
+    }
+    scene.app.update();
+    scene.receive_outcome(a, EditOutcome::Rejected(EditRejectReason::Backpressure));
+    assert_eq!(scene.client().active_prediction_roots(GROUP, a), None);
+    assert_eq!(
+        scene.client().active_prediction_roots(GROUP, b),
+        Some(&[][..])
+    );
+    assert_eq!(
+        scene.client().active_prediction_roots(GROUP, c),
+        Some(&[root][..])
+    );
+    let view = scene.view();
+    assert!(view.predicts(root));
+    assert_eq!(sample(&view, b_pos), VoxelSample::AIR);
+    assert_eq!(sample(&view, c_pos).natural.material(), rock);
+
+    let a_root = ChunkKey::containing(CENTER);
+    let id = scene.manifest(
+        2,
+        BatchChange::Delta {
+            base: at(0),
+            target: at(1),
+        },
+        vec![a_root],
+    );
+    scene.send_chunk(id, a_root, 1, rock);
+    scene.app.update();
+    scene.adopt(id);
+    assert_eq!(
+        scene.client().active_prediction_roots(GROUP, b),
+        Some(&[root][..])
+    );
+    assert_eq!(sample(&scene.view(), b_pos).natural.material(), rock);
+    assert!(scene.client().take_replayed_predictions(GROUP).is_empty());
 }
 
 // 首条命令被拒时，只撤掉这条命令的投影并重放后续操作；断开后撤掉仍待确认的投影。

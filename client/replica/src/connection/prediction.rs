@@ -27,6 +27,7 @@ struct PendingEdit {
     command: EditCommand,
     samples: u32,
     applied: Option<CommitPoint>,
+    active_roots: Vec<ChunkKey>,
     first_cover: FirstCover,
 }
 
@@ -72,29 +73,31 @@ impl Prediction {
             return Err(PredictionMiss::Unavailable);
         }
         let at = local_point(confirmed, self.pending.len()).ok_or(PredictionMiss::Unavailable)?;
-        let prepared = prepare(&self.overlay, confirmed, content, &command, at);
-        if matches!(prepared, Err(PredictionMiss::Unavailable)) {
-            return Err(PredictionMiss::Unavailable);
-        }
+        let result: Result<Vec<_>, _> =
+            match prepare(&self.overlay, confirmed, content, &command, at) {
+                Ok(changed) if changed.is_empty() => Err(PredictionMiss::NoChange),
+                Ok(changed) => {
+                    let keys: Vec<_> = changed.iter().map(ChunkSnapshot::key).collect();
+                    self.changes.record(keys.iter().copied(), limit);
+                    install(Arc::make_mut(&mut self.overlay), changed);
+                    Ok(keys)
+                }
+                Err(PredictionMiss::Unavailable) => return Err(PredictionMiss::Unavailable),
+                Err(miss) => Err(miss),
+            };
         // 是否记录在途命令，与当前输入能否产生覆盖分开。
         self.pending.push(PendingEdit {
             command,
             samples,
             applied: None,
-            first_cover: if prepared.as_ref().is_ok_and(|changed| !changed.is_empty()) {
+            active_roots: result.as_deref().unwrap_or_default().to_vec(),
+            first_cover: if result.is_ok() {
                 FirstCover::Covered(None)
             } else {
                 FirstCover::Waiting
             },
         });
-        let changed = prepared?;
-        if changed.is_empty() {
-            return Err(PredictionMiss::NoChange);
-        }
-        let keys: Vec<_> = changed.iter().map(ChunkSnapshot::key).collect();
-        self.changes.record(keys.iter().copied(), limit);
-        install(Arc::make_mut(&mut self.overlay), changed);
-        Ok(keys)
+        result
     }
 
     pub(super) fn receive(
@@ -143,8 +146,9 @@ impl Prediction {
         }
         let mut next = Arc::new(Overlay::new());
         for (index, edit) in self.pending.iter_mut().enumerate() {
+            edit.active_roots.clear();
             let Some(at) = local_point(confirmed, index) else {
-                break;
+                continue;
             };
             let Ok(changed) = prepare(&next, confirmed, content, &edit.command, at) else {
                 continue;
@@ -152,16 +156,16 @@ impl Prediction {
             if changed.is_empty() {
                 continue;
             }
-            let first = matches!(edit.first_cover, FirstCover::Waiting)
-                .then(|| changed.iter().map(ChunkSnapshot::key).collect());
+            edit.active_roots
+                .extend(changed.iter().map(ChunkSnapshot::key));
             install(Arc::make_mut(&mut next), changed);
-            if let Some(changed) = first {
+            if matches!(edit.first_cover, FirstCover::Waiting) {
                 edit.first_cover = FirstCover::Covered(Some(PredictedChange {
                     view: PresentationView {
                         confirmed: Arc::clone(confirmed),
                         overlay: Arc::clone(&next),
                     },
-                    changed,
+                    changed: edit.active_roots.clone(),
                 }));
             }
         }
@@ -387,6 +391,24 @@ impl ClientSession {
             view: group.presentation(),
             scope,
         })
+    }
+
+    /// 获取该操作在当前预测中实际改变的根块，按提交或本轮重放的结果更新。
+    ///
+    /// `Some(&[])` 表示操作仍在预测队列中，但本轮没有写入；`None` 表示该组当前
+    /// 没有追踪此操作的预测。该结果与首次覆盖的冻结凭证各自独立。
+    #[must_use]
+    pub fn active_prediction_roots(&self, id: GroupId, op: OpId) -> Option<&[ChunkKey]> {
+        let group = self
+            .groups
+            .get(&id)
+            .filter(|group| group.prediction_active())?;
+        group
+            .prediction
+            .pending
+            .iter()
+            .find(|edit| edit.command.op_id == op)
+            .map(|edit| edit.active_roots.as_slice())
     }
 
     /// 取走仍在途、在重放时首次产生覆盖的操作凭证，按重放顺序交接。
