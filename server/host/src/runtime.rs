@@ -13,11 +13,8 @@ use bevy_ecs::{
 };
 use compute::panic_message;
 use crossbeam_channel::TryRecvError;
-use net::{EditOutcome, EditRejectReason};
 use rayon::ThreadPool;
-use replication::{
-    AdmissionControl, AdmissionGuard, DisconnectReason, EditDispatch, ServerSessions,
-};
+use replication::{AdmissionControl, AdmissionGuard, DisconnectReason, ServerSessions};
 use storage::{OpenedWorld, SaveHandle, WorldStore};
 use world::{InstallOutcome, Residency, ResidencyError};
 use world_state::SavedWatermark;
@@ -26,7 +23,7 @@ use worldgen::Generator;
 use crate::{
     DrainStatus, GenerationEvent, GenerationExecutor, ServerConfig, ServerExit, ServerExitReason,
     ServerFault, SubmitRejected,
-    editing::{EditScheduler, EditTick},
+    editing::EditScheduler,
     lifecycle::{DrainControl, RuntimeHandles},
 };
 
@@ -114,20 +111,13 @@ where
             .persistence
             .as_ref()
             .map(|persistence| &persistence.save);
-        let mut edit_tick = EditTick::default();
-        self.sessions.receive_requests_with_dispatch(
+        self.edits.receive_requests(
+            &mut self.sessions,
             residency,
             self.config.tick.requests_per_connection.get(),
             &mut clock,
-            None,
-            |world, ticket, command| {
-                if drain_epoch.is_some() {
-                    EditDispatch::Ready(EditOutcome::Rejected(EditRejectReason::Backpressure))
-                } else {
-                    self.edits
-                        .dispatch(world, ticket, command, save, &mut edit_tick)
-                }
-            },
+            save,
+            drain_epoch.is_some(),
         );
         // 先消费控制流中的取消与兴趣变化，再尝试发布同一 tick 收到的后台回报。
         self.edits
