@@ -7,7 +7,7 @@ use edit::{
 };
 use space::ChunkKey;
 use voxel::Lookup;
-use world_state::{ChunkRevisionId, ChunkSnapshot, CommitPoint, StateError};
+use world_state::{ChunkSnapshot, CommitPoint, StateError};
 use worldgen::Generator;
 
 use crate::{
@@ -28,7 +28,7 @@ pub struct WorldEditCandidate {
 #[derive(Debug, Default, Clone)]
 struct PreparedEdit {
     geometry: GeometryBatch,
-    overlay: HashMap<ChunkKey, (ChunkRevisionId, ChunkSnapshot)>,
+    overlay: HashMap<ChunkKey, ChunkSnapshot>,
     rejection: Option<EditError>,
 }
 
@@ -104,7 +104,7 @@ impl FrozenWorldEdit {
     }
 
     fn prepare_geometry(&self, inner: &EditCandidate) -> Result<PreparedEdit, EditPublishError> {
-        if self.geometry.is_empty() || inner.write_chunks().next().is_none() {
+        if inner.write_chunks().next().is_none() {
             return Ok(PreparedEdit::default());
         }
         let at = self.base.next().map_err(ResidencyError::from)?;
@@ -120,13 +120,13 @@ impl FrozenWorldEdit {
                 data: merged.data,
             };
             if let Some(change) = publication::prepare(previous, update)? {
-                overlay.insert(merged.key, (previous.revision_id(), change.finish(at)?));
+                overlay.insert(merged.key, change.finish(at)?);
             }
         }
         let roots = geometry::roots(
             overlay
                 .values()
-                .map(|(_, snapshot)| (snapshot.key(), geometry::solid_mask(snapshot))),
+                .map(|snapshot| (snapshot.key(), geometry::solid_mask(snapshot))),
             |key| self.geometry.contains_key(&key),
             |_| true,
         )?;
@@ -135,7 +135,6 @@ impl FrozenWorldEdit {
             |key| {
                 overlay
                     .get(&key)
-                    .map(|(_, snapshot)| snapshot)
                     .or_else(|| self.chunks.get(&key))
                     .map_or(Lookup::NotResident, Lookup::Known)
             },
@@ -255,37 +254,49 @@ impl<G: Generator + 'static> Residency<G> {
         if !Arc::ptr_eq(&self.owner, &candidate.owner) {
             return Err(ResidencyError::from(StateError::RunMismatch).into());
         }
-        let merged = candidate
-            .inner
-            .verify_and_merge(self.generator.content(), self)?;
-        if let Some(reason) = candidate
-            .prepared
-            .as_ref()
-            .and_then(|draft| draft.rejection)
-        {
+        let verified = candidate.inner.verify(self.content(), self)?;
+        let prepared = candidate.prepared.as_deref();
+        if let Some(reason) = prepared.and_then(|draft| draft.rejection) {
             return Err(reason.into());
         }
-        let mut updates = Vec::with_capacity(merged.len());
-        for item in merged {
-            let Lookup::Known(current) = self.snapshot_ref(item.key) else {
-                return Err(EditPublishError::Revalidate(
-                    edit::RevalidateError::NotResident(item.key),
-                ));
+        let mut updates = Vec::new();
+        for key in candidate.inner.write_chunks() {
+            let Lookup::Known(current) = self.snapshot_ref(key) else {
+                return Err(edit::RevalidateError::NotResident(key).into());
             };
-            // 基底完全相同时沿用后台载荷，让重新盖正式序号保留同一份 Brick 引用。
-            let data = candidate
-                .prepared
-                .as_ref()
-                .and_then(|draft| draft.overlay.get(&item.key))
-                .filter(|(base, _)| *base == current.revision_id())
-                .map_or(item.data, |(_, snapshot)| snapshot.data().clone());
+            let data = match prepared.and_then(|draft| draft.overlay.get(&key)) {
+                Some(draft) => {
+                    let (live, unchanged) = verified
+                        .target(key)
+                        .ok_or(edit::RevalidateError::NotResident(key))?;
+                    if unchanged {
+                        draft.data().clone()
+                    } else {
+                        // 只贴回写集，保留后台几何刚验证过的同一批混合槽引用。
+                        let masks = candidate
+                            .inner
+                            .write_patch(key)
+                            .ok_or(edit::RevalidateError::NotResident(key))?
+                            .masks();
+                        let data = live.data().overlay_bricks(draft.data().data(), masks);
+                        ContentChunk::new(Arc::clone(self.content()), data).map_err(
+                            |(index, reason)| edit::RevalidateError::InvalidMergedChunk {
+                                key,
+                                index,
+                                reason,
+                            },
+                        )?
+                    }
+                }
+                None => verified.merge(key)?,
+            };
             updates.push(ChunkReplacement {
-                key: item.key,
+                key,
                 base: current.changed_at(),
                 data,
             });
         }
-        let geometry = candidate.prepared.as_ref().map(|draft| &draft.geometry);
+        let geometry = prepared.map(|draft| &draft.geometry);
         self.publish_prepared_with_reservation(updates, geometry, reserve)
     }
 

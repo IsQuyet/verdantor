@@ -188,6 +188,55 @@ fn prepared_geometry_rebinds_after_an_unrelated_publish() {
     );
 }
 
+// 同块不相交液体编辑不会让后台固体候选误报几何冲突，正式硬来源含两笔变化。
+#[test]
+fn prepared_geometry_can_publish_across_an_unrelated_liquid_edit_in_the_same_chunk() {
+    let mut world = authority();
+    let root = accounting_key(0);
+    let solid = root.origin().checked_offset([3; 3]).unwrap();
+    let fluid = root.origin().checked_offset([24; 3]).unwrap();
+    let stone = world.content().block_id("verdantor:stone_cube").unwrap();
+    let water = world
+        .content()
+        .liquid_id(&content::LiquidState {
+            kind: content::StableName::new("verdantor:water").unwrap(),
+            form: content::LiquidForm::Source,
+        })
+        .unwrap();
+    let place =
+        |pos, content| EditCommand::place_voxel(OpId::FIRST, pos, content, Precondition::None);
+    let candidate = world
+        .freeze_edit(place(solid, EditContent::Block(stone)))
+        .unwrap()
+        .prepare()
+        .unwrap();
+    world
+        .apply_edit(&place(fluid, EditContent::Liquid(water)), |_, _| {
+            Ok::<_, Infallible>(())
+        })
+        .unwrap()
+        .unwrap();
+    let next = world.published_at().next().unwrap();
+    let (commit, ()) = world
+        .publish_candidate(&candidate, |_, _| Ok::<_, Infallible>(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(commit.point(), next);
+    assert!(matches!(world.sample(solid), Lookup::Known(cell) if cell.sample().block == stone));
+    assert!(matches!(world.sample(fluid), Lookup::Known(cell) if cell.sample().liquid == water));
+    let geometry = world.interaction(root).unwrap();
+    assert_eq!(
+        geometry.hard_source().revision_id(),
+        commit.chunks()[0].revision_id()
+    );
+    assert!(
+        geometry
+            .natural()
+            .sources()
+            .matches(|key| world.snapshot_ref(key))
+    );
+}
+
 // 几何的额外读取独立于纯编辑读集；相邻硬形状变化使整批发布冲突。
 #[test]
 fn prepared_geometry_checks_reads_outside_the_edit_scope() {
