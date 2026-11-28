@@ -137,6 +137,116 @@ fn returning_to_baseline_removes_delta_and_retains_state() {
     world.store.shutdown().unwrap();
 }
 
+// 物理差异列少于或多于状态声明时，同世代读取与保存前置校验均拒绝。
+#[test]
+fn missing_or_unexpected_delta_rejects_reads_and_writes() {
+    for unexpected in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let content = compiled(false);
+        let mut world = open(temp.path(), true, &content);
+        let key = key(SPACE_A);
+        let first = world.published.next().unwrap();
+        let changed = edit(&world, &content, key, first);
+        publish(&world, first, vec![changed.clone()]);
+        assert!(world.save.wait_for(first, WAIT).unwrap());
+        let db = Connection::open(temp.path().join("world.store")).unwrap();
+        let previous = if unexpected {
+            let record: Vec<u8> = db
+                .query_row(
+                    "SELECT record FROM chunk_delta WHERE column_kind=0",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let second = first.next().unwrap();
+            let restored = ChunkSnapshot::new(
+                key,
+                changed.generation(),
+                baseline(&content),
+                [ColumnVersion::from_commit(second.seq()); 3],
+                second,
+                BrickChanges::uniform(second.seq()),
+            )
+            .unwrap();
+            publish(&world, second, vec![restored]);
+            assert!(world.save.wait_for(second, WAIT).unwrap());
+            db.execute(
+                "INSERT INTO chunk_delta SELECT space_id,cx,cy,cz,0,?1 FROM chunk_state",
+                [record],
+            )
+            .unwrap();
+            second
+        } else {
+            assert_eq!(
+                db.execute("DELETE FROM chunk_delta WHERE column_kind=0", [])
+                    .unwrap(),
+                1
+            );
+            first
+        };
+        assert!(matches!(
+            world
+                .load
+                .load(key, changed.generation(), baseline(&content)),
+            Err(StorageError::Invalid("差异列存在位图不匹配"))
+        ));
+        let next = previous.next().unwrap();
+        publish(&world, next, vec![edit(&world, &content, key, next)]);
+        assert!(world.save.wait_for(next, WAIT).is_err());
+        let status = world.save.status();
+        assert_eq!(status.saved.point(), previous);
+        assert!(matches!(
+            status.fault.unwrap().source,
+            StorageError::Invalid("差异列存在位图不匹配")
+        ));
+        drop(db);
+        world.store.shutdown().unwrap_err();
+    }
+}
+
+// 只交换已编码历史的槽位掩码，保留长度与所有序号，摘要仍能识别损坏。
+#[test]
+fn valid_width_history_with_the_wrong_brick_slot_is_rejected() {
+    let temp = tempfile::tempdir().unwrap();
+    let content = compiled(false);
+    let mut world = open(temp.path(), true, &content);
+    let key = key(SPACE_A);
+    let first = world.published.next().unwrap();
+    let payload = edit(&world, &content, key, first);
+    let history = BrickChanges::BASELINE
+        .advanced(first.seq(), [1; 3])
+        .unwrap();
+    let changed = ChunkSnapshot::new(
+        key,
+        payload.generation(),
+        payload.data().clone(),
+        payload.column_versions(),
+        first,
+        history,
+    )
+    .unwrap();
+    publish(&world, first, vec![changed]);
+    assert!(world.save.wait_for(first, WAIT).unwrap());
+    let db = Connection::open(temp.path().join("world.store")).unwrap();
+    let mut bytes: Vec<u8> = db
+        .query_row("SELECT brick_history FROM chunk_state", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(bytes[8], 1);
+    bytes[8] = 2;
+    db.execute("UPDATE chunk_state SET brick_history=?1", [bytes])
+        .unwrap();
+    drop(db);
+    assert!(matches!(
+        world
+            .load
+            .load(key, payload.generation(), baseline(&content)),
+        Err(StorageError::Invalid("Chunk 状态完整性摘要不匹配"))
+    ));
+    world.store.shutdown().unwrap();
+}
+
 // 新内容改变运行时编号，已有覆盖仍解析到相同稳定状态，新增编号从持久表尾部追加。
 #[test]
 fn new_content_appends_without_reinterpreting_existing_numbers() {

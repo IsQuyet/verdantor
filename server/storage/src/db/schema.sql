@@ -51,6 +51,8 @@ CREATE TABLE chunk_state (
     base_hash BLOB NOT NULL CHECK (length(base_hash) = 32),
     history_epoch BLOB NOT NULL CHECK (length(history_epoch) = 8),
     brick_history BLOB NOT NULL,
+    delta_presence INTEGER NOT NULL CHECK (delta_presence BETWEEN 0 AND 7),
+    state_hash BLOB NOT NULL CHECK (length(state_hash) = 32),
     PRIMARY KEY (space_id, cx, cy, cz)
 ) WITHOUT ROWID, STRICT;
 

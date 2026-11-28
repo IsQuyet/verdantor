@@ -26,6 +26,24 @@ struct RowState {
     baseline: [u8; 32],
     epoch: RunEpoch,
     history: BrickChanges,
+    presence: u8,
+}
+
+const STATE_DOMAIN: &[u8] = b"Verdantor.WorldStorage.ChunkState.v2\0";
+
+pub(super) fn update_schema(hash: &mut blake3::Hasher) {
+    hash.update(STATE_DOMAIN);
+}
+
+fn presence_mask(present: [bool; 3]) -> u8 {
+    u8::from(present[0]) | (u8::from(present[1]) << 1) | (u8::from(present[2]) << 2)
+}
+
+fn verify_presence(state: Option<&RowState>, actual: u8) -> Result<(), StorageError> {
+    if actual != state.map_or(0, |row| row.presence) {
+        return Err(StorageError::Invalid("差异列存在位图不匹配"));
+    }
+    Ok(())
 }
 
 pub(crate) fn load(
@@ -53,11 +71,9 @@ pub(crate) fn load(
         let bytes = row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
         *dest = Some(unseal(bytes)?);
     }
-    let presence = columns.each_ref().map(Option::is_some);
+    let presence = presence_mask(columns.each_ref().map(Option::is_some));
+    verify_presence(state.as_ref(), presence)?;
     let Some(state) = state else {
-        if presence != [false; 3] {
-            return Err(StorageError::Invalid("差异缺少 Chunk 状态"));
-        }
         return Ok(ChunkSnapshot::baseline(
             observed.run(),
             key,
@@ -65,20 +81,12 @@ pub(crate) fn load(
             baseline,
         ));
     };
-    if state.changed > observed.seq().value()
-        || state.epoch.value() > observed.run().epoch.value()
-        || state
-            .versions
-            .into_iter()
-            .zip(presence)
-            .any(|(version, delta)| delta && version == 0)
+    if state.changed > observed.seq().value() || state.epoch.value() > observed.run().epoch.value()
     {
-        return Err(StorageError::Invalid(
-            "Chunk 状态越过水位或差异列缺少发布版本",
-        ));
+        return Err(StorageError::Invalid("Chunk 状态越过水位"));
     }
     verify_baseline(numbers, key, &baseline, &state)?;
-    let data = if presence == [false; 3] {
+    let data = if presence == 0 {
         baseline
     } else {
         let data = apply_columns(
@@ -115,7 +123,9 @@ pub(super) fn verify_existing(
     provider: &impl BaselineProvider,
     point: CommitPoint,
 ) -> Result<(), StorageError> {
-    let mut stmt = db.prepare("SELECT space_id, cx, cy, cz FROM chunk_state")?;
+    let mut stmt = db.prepare(
+        "SELECT space_id,cx,cy,cz FROM chunk_state UNION SELECT space_id,cx,cy,cz FROM chunk_delta",
+    )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let id = SpaceId(row.get(0)?);
@@ -140,7 +150,7 @@ fn key_params(key: ChunkKey) -> [i64; 4] {
 }
 
 fn state(db: &Connection, key: ChunkKey) -> Result<Option<RowState>, StorageError> {
-    let mut stmt = db.prepare_cached("SELECT natural_version,block_version,liquid_version,changed,base_hash,history_epoch,brick_history FROM chunk_state WHERE space_id=?1 AND cx=?2 AND cy=?3 AND cz=?4")?;
+    let mut stmt = db.prepare_cached("SELECT natural_version,block_version,liquid_version,changed,base_hash,history_epoch,brick_history,delta_presence,state_hash FROM chunk_state WHERE space_id=?1 AND cx=?2 AND cy=?3 AND cz=?4")?;
     let mut rows = stmt.query(key_params(key))?;
     let Some(row) = rows.next()? else {
         return Ok(None);
@@ -154,17 +164,74 @@ fn state(db: &Connection, key: ChunkKey) -> Result<Option<RowState>, StorageErro
     if changed == 0 || versions.iter().any(|&version| version > changed) {
         return Err(StorageError::Invalid("非法 Chunk 状态序号"));
     }
+    let baseline = row.get(4)?;
     let epoch = NonZeroU64::new(u64::from_le_bytes(row.get(5)?))
         .map(RunEpoch::new)
         .ok_or(StorageError::Invalid("非法区块历史世代"))?;
     let history = row.get_ref(6)?.as_blob().map_err(rusqlite::Error::from)?;
+    let presence = row.get::<_, u8>(7)?;
+    if presence > 7
+        || COLUMNS
+            .into_iter()
+            .any(|col| presence & (1 << col.index()) != 0 && versions[col.index()] == 0)
+    {
+        return Err(StorageError::Invalid("非法差异列存在位图或缺少发布版本"));
+    }
+    if row.get::<_, [u8; 32]>(8)?
+        != state_hash(key, versions, changed, &baseline, epoch, presence, history)
+    {
+        return Err(StorageError::Invalid("Chunk 状态完整性摘要不匹配"));
+    }
     Ok(Some(RowState {
         versions,
         changed,
-        baseline: row.get(4)?,
+        baseline,
         epoch,
         history: decode_history(history, changed)?,
+        presence,
     }))
+}
+
+fn state_hash(
+    key: ChunkKey,
+    versions: [u64; 3],
+    changed: u64,
+    baseline: &[u8; 32],
+    epoch: RunEpoch,
+    presence: u8,
+    history: &[u8],
+) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(STATE_DOMAIN);
+    hash.update(&key.space().0.to_le_bytes());
+    for coordinate in key.coords() {
+        hash.update(&coordinate.to_le_bytes());
+    }
+    for version in versions {
+        hash.update(&version.to_le_bytes());
+    }
+    hash.update(&changed.to_le_bytes());
+    hash.update(baseline);
+    hash.update(&epoch.value().to_le_bytes());
+    hash.update(&[presence]);
+    hash.update(history);
+    *hash.finalize().as_bytes()
+}
+
+fn delta_presence(db: &Connection, key: ChunkKey) -> Result<u8, StorageError> {
+    let mut stmt = db.prepare_cached(
+        "SELECT column_kind FROM chunk_delta WHERE space_id=?1 AND cx=?2 AND cy=?3 AND cz=?4",
+    )?;
+    let mut rows = stmt.query(key_params(key))?;
+    let mut presence = 0;
+    while let Some(row) = rows.next()? {
+        let column = row.get::<_, u8>(0)?;
+        if column >= 3 {
+            return Err(StorageError::Invalid("未知差异列"));
+        }
+        presence |= 1 << column;
+    }
+    Ok(presence)
 }
 
 fn baseline_hash(numbers: &Numbers, baseline: &ContentChunk) -> Result<[u8; 32], StorageError> {
@@ -228,16 +295,13 @@ pub(crate) fn save_batch(
     cut: SaveCut,
     before_commit: impl FnOnce() -> Result<(), StorageError>,
 ) -> Result<(), StorageError> {
-    let mut prepared = Vec::with_capacity(drafts.len());
-    for snapshot in drafts.values() {
-        prepared.push(prepare(db, source, numbers, provider, snapshot)?);
-    }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let actual = read_point(&tx)?;
     if actual != cut.previous && actual != cut.through {
         return Err(StorageError::Invalid("保存切点与已知前缀不一致"));
     }
-    for row in prepared {
+    for snapshot in drafts.values() {
+        let row = prepare(&tx, source, numbers, provider, snapshot)?;
         write_row(&tx, row)?;
     }
     set_saved(&tx, cut.through)?;
@@ -260,6 +324,8 @@ fn prepare(
         return Err(StorageError::SourceMismatch(key));
     }
     let previous = state(db, key)?;
+    let previous_presence = delta_presence(db, key)?;
+    verify_presence(previous.as_ref(), previous_presence)?;
     let fingerprint = baseline_hash(numbers, &baseline)?;
     if previous.as_ref().is_some_and(|prior| {
         prior.baseline != fingerprint
@@ -270,13 +336,18 @@ fn prepare(
     }
     let delta = Delta::between(baseline.data(), snapshot.data().data());
     let versions = snapshot.column_versions().map(ColumnVersion::value);
+    let presence = presence_mask(delta.masks.map(|mask| mask != 0));
     let mut deltas = std::array::from_fn(|_| DeltaWrite::Keep);
     for column in COLUMNS {
         let i = column.index();
         let old = previous.as_ref().map_or(0, |s| s.versions[i]);
-        if delta.masks[i] == 0 {
+        let bit = 1 << i;
+        if old == versions[i] && (previous_presence ^ presence) & bit != 0 {
+            return Err(StorageError::Invalid("差异列存在状态变化但发布版本未变化"));
+        }
+        if presence & bit == 0 {
             // 覆盖行只保存载荷差异；列发布版本和历史在状态行原样保留。
-            if old != 0 {
+            if previous_presence & bit != 0 {
                 deltas[i] = DeltaWrite::Remove;
             }
         } else {
@@ -299,6 +370,7 @@ fn prepare(
             baseline: fingerprint,
             epoch: snapshot.changed_at().run().epoch,
             history: snapshot.brick_changes().clone(),
+            presence,
         },
         deltas,
     })
@@ -306,10 +378,21 @@ fn prepare(
 
 fn write_row(tx: &Transaction<'_>, row: Prepared) -> Result<(), StorageError> {
     let [space, cx, cy, cz] = key_params(row.key);
-    let [natural, block, liquid] = row.state.versions.map(u64::to_le_bytes);
-    tx.prepare_cached("INSERT INTO chunk_state (space_id,cx,cy,cz,natural_version,block_version,liquid_version,changed,base_hash,history_epoch,brick_history) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
-        ON CONFLICT(space_id,cx,cy,cz) DO UPDATE SET natural_version=excluded.natural_version,block_version=excluded.block_version,liquid_version=excluded.liquid_version,changed=excluded.changed,history_epoch=excluded.history_epoch,brick_history=excluded.brick_history")?
-        .execute(params![space,cx,cy,cz,natural,block,liquid,row.state.changed.to_le_bytes(),row.state.baseline,row.state.epoch.value().to_le_bytes(),encode_history(&row.state.history)])?;
+    let state = row.state;
+    let [natural, block, liquid] = state.versions.map(u64::to_le_bytes);
+    let history = encode_history(&state.history);
+    let digest = state_hash(
+        row.key,
+        state.versions,
+        state.changed,
+        &state.baseline,
+        state.epoch,
+        state.presence,
+        &history,
+    );
+    tx.prepare_cached("INSERT INTO chunk_state (space_id,cx,cy,cz,natural_version,block_version,liquid_version,changed,base_hash,history_epoch,brick_history,delta_presence,state_hash) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+        ON CONFLICT(space_id,cx,cy,cz) DO UPDATE SET natural_version=excluded.natural_version,block_version=excluded.block_version,liquid_version=excluded.liquid_version,changed=excluded.changed,history_epoch=excluded.history_epoch,brick_history=excluded.brick_history,delta_presence=excluded.delta_presence,state_hash=excluded.state_hash")?
+        .execute(params![space,cx,cy,cz,natural,block,liquid,state.changed.to_le_bytes(),state.baseline,state.epoch.value().to_le_bytes(),history,state.presence,digest])?;
     for (i, change) in (0_u8..).zip(row.deltas) {
         match change {
             DeltaWrite::Keep => {}

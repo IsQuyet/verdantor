@@ -24,6 +24,7 @@ fn format_fingerprint() -> [u8; 32] {
     hash.update(&FORMAT_VERSION.to_le_bytes());
     hash.update(include_bytes!("schema.sql"));
     crate::codec::update_schema(&mut hash);
+    region::update_schema(&mut hash);
     *hash.finalize().as_bytes()
 }
 
@@ -236,7 +237,7 @@ mod tests {
             blake3::Hash::from_bytes(format_fingerprint())
                 .to_hex()
                 .as_str(),
-            "fc20f1b1ba6fbeaadc8085f8cb1f7f64d7ef2bf4588b73f1281fea0bb0bb700d"
+            "2217ba8834d011ff1194ac94c64f32d7fe99a4f122c2ef3576fd040da1a37868"
         );
     }
 }
