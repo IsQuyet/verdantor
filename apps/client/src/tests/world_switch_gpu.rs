@@ -55,18 +55,18 @@ const HEIGHT: u32 = 128;
 const GPU_WAIT: Duration = Duration::from_secs(45);
 
 #[derive(Debug, PartialEq, Eq)]
-struct FramePixels {
-    nonblack: usize,
-    digest: blake3::Hash,
+pub(super) struct FramePixels {
+    pub(super) nonblack: usize,
+    pub(super) digest: blake3::Hash,
 }
 
 #[derive(Resource, Default)]
 struct PendingImage(Option<FramePixels>);
 
-struct RestartGpu {
+pub(super) struct RestartGpu {
     // 断言展开时先打开回收器屏障，再析构 App 和外层所有者。
     release_cpu: mpsc::Sender<()>,
-    app: App,
+    pub(super) app: App,
     owner: WorldOwner,
     completed: mpsc::Receiver<ShutdownReport>,
     target: Handle<Image>,
@@ -115,7 +115,7 @@ impl RestartGpu {
         Self::with_options(&options)
     }
 
-    fn with_options(options: &Options) -> Self {
+    pub(super) fn with_options(options: &Options) -> Self {
         let (
             factory,
             Integrated {
@@ -192,9 +192,18 @@ impl RestartGpu {
         }
     }
 
-    fn capture_when(
+    pub(super) fn capture_when(
         &mut self,
         label: &'static str,
+        accepts: impl Fn(&App, &FramePixels) -> bool,
+    ) -> FramePixels {
+        self.capture_checked(label, |_| {}, accepts)
+    }
+
+    pub(super) fn capture_checked(
+        &mut self,
+        label: &'static str,
+        mut check: impl FnMut(&App),
         accepts: impl Fn(&App, &FramePixels) -> bool,
     ) -> FramePixels {
         let mut wait = WaitGuard::new(label, GPU_WAIT);
@@ -204,7 +213,9 @@ impl RestartGpu {
                 .spawn(Screenshot::image(self.target.clone()))
                 .observe(store_pixels);
             loop {
+                check(&self.app);
                 self.app.update();
+                check(&self.app);
                 self.assert_renderer_healthy();
                 let frame = self.app.world_mut().resource_mut::<PendingImage>().0.take();
                 if let Some(frame) = frame {
@@ -222,6 +233,15 @@ impl RestartGpu {
                 thread::sleep(Duration::from_millis(1));
             }
         }
+    }
+
+    pub(super) fn resume_retirement(&self) {
+        self.release_cpu.send(()).unwrap();
+    }
+
+    pub(super) fn shutdown(self) {
+        drop(self.app);
+        assert!(finish_shutdown(self.owner, &self.completed).is_ok());
     }
 
     fn assert_renderer_healthy(&self) {
@@ -294,7 +314,7 @@ fn confirmed_run(app: &App) -> Option<WorldRun> {
     )
 }
 
-fn mesh_is_uploaded(app: &App, id: AssetId<Mesh>) -> bool {
+pub(super) fn mesh_is_uploaded(app: &App, id: AssetId<Mesh>) -> bool {
     app.sub_app(RenderApp)
         .world()
         .resource::<RenderAssets<RenderMesh>>()

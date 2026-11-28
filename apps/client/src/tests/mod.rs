@@ -9,6 +9,7 @@ mod headless_metrics;
 mod lifecycle;
 mod lifecycle_support;
 mod persistent_close;
+mod prediction_gpu;
 #[cfg(feature = "profiling")]
 mod profiling;
 mod reconnection;
