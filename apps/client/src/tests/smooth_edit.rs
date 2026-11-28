@@ -105,13 +105,26 @@ pub(super) fn camera(app: &mut App) -> Transform {
 }
 
 pub(super) fn aim_at_seam(app: &mut App) -> WorldPos {
+    aim_at(app, 15.75, |view, pos| {
+        pos.checked_offset([1, 2, 0])
+            .ok()
+            .and_then(|other| sample(view, other))
+            .is_some_and(|sample| !sample.is_inside())
+    })
+}
+
+fn aim_at(
+    app: &mut App,
+    x: f32,
+    accepts: impl Fn(&PresentationView, WorldPos) -> bool,
+) -> WorldPos {
     let view = presentation(app.world()).unwrap();
     let frame = app.world().resource::<CameraFrame>().0;
     let (pose, hit) = [5.75, 0.75, 10.75, -4.25, 15.75]
         .into_iter()
         .flat_map(|y| (6_u8..26).map(move |z| (y, z)))
         .find_map(|(y, z)| {
-            let pose = Transform::from_xyz(15.75, y, f32::from(z) * 0.5 + 0.25)
+            let pose = Transform::from_xyz(x, y, f32::from(z) * 0.5 + 0.25)
                 .looking_to(Vec3::NEG_Y, Vec3::Z);
             let hit = pick_voxel(
                 frame,
@@ -120,10 +133,9 @@ pub(super) fn aim_at_seam(app: &mut App) -> WorldPos {
                 |key| view.snapshot(key),
                 12.0,
             )?;
-            let other = hit.place?.checked_offset([1, 2, 0]).ok()?;
-            (!sample(&view, other)?.is_inside()).then_some((pose, hit))
+            accepts(&view, hit.place?).then_some((pose, hit))
         })
-        .expect("预期地形夹具在 Chunk 接缝附近有可填表面");
+        .expect("预期地形夹具在指定位置有可填表面");
     *app.world_mut()
         .query_filtered::<&mut Transform, With<FlyCamera>>()
         .single_mut(app.world_mut())
@@ -328,9 +340,9 @@ fn smooth_input_edits_the_chunk_seam_and_survives_f8_reopen() {
     );
 }
 
-// 运行故障与保存故障并存时，保持世界和待保存批次，同时撤下仍在位的预测资产。
+// 双故障时撤下真正依赖预测的资产；覆盖期间首次构建的等价边带仍保留同一 Mesh。
 #[test]
-fn runtime_fault_retires_speculative_assets_while_persistent_world_waits_for_retry() {
+fn runtime_fault_retires_only_assets_that_read_changed_prediction_bricks() {
     let _guard = APPLICATION_RUN
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
@@ -339,40 +351,61 @@ fn runtime_fault_retires_speculative_assets_while_persistent_world_waits_for_ret
     let probe: Arc<dyn SaveProbe> = writes.clone();
     let mut app = start_persistent(dir.path(), Some(&probe));
     await_position(&mut app, [0; 3]);
-    let anchor = aim_at_seam(&mut app);
+    let anchor = aim_at(&mut app, 7.75, |_, _| true);
     let root = ChunkKey::containing(anchor);
-    super::lifecycle_support::await_mode(&mut app, render::NaturalView::default());
-    let mut query = app.world_mut().query::<(&NaturalChunk, &Mesh3d)>();
-    let before = advance_until(&mut app, "编辑前资产", |world| {
-        query
-            .iter(world)
-            .find_map(|(chunk, mesh)| (chunk.0 == root).then_some(mesh.id()))
-    });
+    let neighbor = root.checked_offset([1, 0, 0]).unwrap();
     let baseline = presentation(app.world()).unwrap().confirmed().at().unwrap();
     tap(&mut app, KeyCode::KeyB, Key::Character("b".into()));
     app.world_mut().resource_mut::<HoldReceive>().0 = true;
     tap(&mut app, KeyCode::KeyF, Key::Character("f".into()));
-    let (speculative, failed) = advance_until(
-        &mut app,
-        "预测资产在位且原批保存失败",
-        |world| {
-            let view = presentation(world)?;
-            if !view.predicts(root)
-                || view.confirmed().at() != Some(baseline)
-                || !displayed(world, &view, [root; 2])
-            {
-                return None;
-            }
-            world
-                .get_non_send::<WorldOwner>()?
-                .storage_status()?
-                .fault?;
-            let failed = *writes.0.lock().unwrap().first()?;
-            query.iter(world).find_map(|(chunk, mesh)| {
-                (chunk.0 == root && mesh.id() != before).then_some((mesh.id(), failed))
-            })
-        },
-    );
+    let view = presentation(app.world()).unwrap();
+    assert!(view.predicts(root));
+    assert!(!view.predicts(neighbor));
+    // 切换网格算法，确保邻块的当前资产在覆盖已经存在后首次构建和安装。
+    tap(&mut app, KeyCode::Digit2, Key::Character("2".into()));
+    let mode = render::NaturalView::Surface(mesh::NaturalMethod::MarchingCubes);
+    super::lifecycle_support::await_mode(&mut app, mode);
+    let mut query = app.world_mut().query::<(&NaturalChunk, &Mesh3d)>();
+    let mut mesh_id = |world: &World, key| {
+        query
+            .iter(world)
+            .find_map(|(chunk, mesh)| (chunk.0 == key).then_some(mesh.id()))
+    };
+    let world = app.world();
+    let speculative = mesh_id(world, root).expect("编辑块的预测资产已安装");
+    let retained = mesh_id(world, neighbor).expect("邻块的等价资产已安装");
+    let display = world.resource::<ClientRuntime>().display().unwrap();
+    for (key, equivalent) in [(root, false), (neighbor, true)] {
+        let Lookup::Known(record) = display.displayed(key) else {
+            panic!("缺少 {key:?} 的显示记录");
+        };
+        assert!(record.sources().chunk_keys().any(|source| source == root));
+        let same_samples =
+            |left: &world_state::ChunkSnapshot, right: &world_state::ChunkSnapshot, masks| {
+                left.data()
+                    .data()
+                    .differing_bricks_in(right.data().data(), masks)
+                    == [0; 3]
+            };
+        let visible = record
+            .sources()
+            .rebound_using(|source| view.snapshot(source), same_samples)
+            .expect("当前资产与冻结表现输入等价");
+        assert_eq!(
+            visible
+                .rebound_using(|source| view.confirmed().snapshot(source), same_samples)
+                .is_some(),
+            equivalent,
+            "{key:?} 的实读 Brick 与确认基底等价性"
+        );
+    }
+    let failed = advance_until(&mut app, "原批保存失败", |world| {
+        world
+            .get_non_send::<WorldOwner>()?
+            .storage_status()?
+            .fault?;
+        writes.0.lock().unwrap().first().copied()
+    });
     app.world_mut()
         .resource_mut::<ClientRuntime>()
         .fail("测试运行故障".into());
@@ -384,7 +417,9 @@ fn runtime_fault_retires_speculative_assets_while_persistent_world_waits_for_ret
     ));
     assert!(app.should_exit().is_none());
     assert!(presentation(world).unwrap().predicts(root));
-    assert!(!query.iter(world).any(|(chunk, _)| chunk.0 == root));
+    assert_eq!(mesh_id(world, root), None);
+    assert_eq!(mesh_id(world, neighbor), Some(retained));
+    assert!(world.resource::<Assets<Mesh>>().contains(retained));
     assert_eq!(durable_at_host(world), Some(baseline));
     assert_eq!(*writes.0.lock().unwrap(), [failed]);
     advance_until(&mut app, "预测资产按预算回收", |world| {
