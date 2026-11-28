@@ -217,6 +217,57 @@ fn cross_chunk_prediction_stays_until_complete_adoption() {
     assert_eq!(sample(&adopted, other).natural.material(), rock);
 }
 
+// 后一笔在旧覆盖上无变化或前置失配时仍留在途；前一笔被拒后可在基底上重新产生覆盖。
+#[test]
+fn dormant_predictions_replay_after_the_edit_that_suppressed_them_is_rejected() {
+    use replica::PredictionMiss;
+    for (condition, expected) in [
+        (Precondition::None, PredictionMiss::NoChange),
+        (
+            Precondition::Expect {
+                pos: CENTER,
+                content: EditContent::Natural(NaturalId(0)),
+            },
+            PredictionMiss::StateRejected,
+        ),
+    ] {
+        let mut scene = Scene::new();
+        let other = CENTER.checked_offset([2, 0, 0]).unwrap();
+        let brush = EditShape::Sphere(SphereBrush::new(CENTER, [0.5; 3], 5.0).unwrap());
+        let mode = EditMode::FillSmooth(scene.rock());
+        let first = scene
+            .client()
+            .submit_edit_with_prediction(GROUP, brush, mode, Precondition::None)
+            .unwrap();
+        let change = first.prediction.unwrap();
+        assert!(change.changed().contains(&ChunkKey::containing(other)));
+        assert_eq!(
+            sample(change.view(), other).natural.material(),
+            scene.rock()
+        );
+        let second = scene
+            .client()
+            .submit_edit_with_prediction(GROUP, brush, mode, condition)
+            .unwrap();
+        assert_eq!(second.prediction.unwrap_err(), expected);
+        scene.app.update();
+        scene.receive_outcome(
+            first.op,
+            EditOutcome::Rejected(EditRejectReason::Backpressure),
+        );
+        assert_eq!(scene.view().confirmed().at(), Some(at(0)));
+        assert_eq!(
+            sample(&scene.view(), other).natural.material(),
+            scene.rock()
+        );
+        scene.receive_outcome(
+            second.op,
+            EditOutcome::Rejected(EditRejectReason::Backpressure),
+        );
+        assert_eq!(sample(&scene.view(), other), VoxelSample::AIR);
+    }
+}
+
 // 首条命令被拒时，只撤掉这条命令的投影并重放后续操作；断开后撤掉仍待确认的投影。
 #[test]
 fn rejected_prediction_replays_remaining_edits_and_disconnect_clears_them() {

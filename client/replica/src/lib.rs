@@ -25,5 +25,7 @@ pub use driver::{ClientSet, install_client};
 pub use error::{CacheError, ClientError, ClientFault, ReplicaError};
 pub use identity::GroupId;
 pub use limits::{ClientAuditLimits, ClientCacheLimits, ClientLimits, ReplicaLimits};
-pub use presentation::{PresentationChanges, PresentationView};
+pub use presentation::{
+    PredictedChange, PredictedSubmission, PredictionMiss, PresentationChanges, PresentationView,
+};
 pub use view::{ConfirmedView, PreparedBatch};

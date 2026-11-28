@@ -1,5 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
+use edit::OpId;
 use space::ChunkKey;
 use voxel::Lookup;
 use world_state::ChunkSnapshot;
@@ -47,6 +48,49 @@ impl PresentationView {
     pub fn predicts(&self, key: ChunkKey) -> bool {
         self.overlay.contains_key(&key)
     }
+}
+
+/// 已提交的操作与仅属于本次命令的预测结果。
+#[derive(Debug)]
+pub struct PredictedSubmission {
+    /// 会话内分配的操作号。
+    pub op: OpId,
+    /// 当次尝试的结果，不代表服务端回执。
+    pub prediction: Result<PredictedChange, PredictionMiss>,
+}
+
+/// 本次命令产生的覆盖范围和相应的冻结表现输入。
+#[derive(Debug)]
+pub struct PredictedChange {
+    pub(crate) view: PresentationView,
+    pub(crate) changed: Vec<ChunkKey>,
+}
+
+impl PredictedChange {
+    /// 获取该次命令实际变更的区块，而非此前操作累积的覆盖范围。
+    #[must_use]
+    pub fn changed(&self) -> &[ChunkKey] {
+        &self.changed
+    }
+
+    /// 读取同一次覆盖安装时冻结的表现输入。
+    #[must_use]
+    pub const fn view(&self) -> &PresentationView {
+        &self.view
+    }
+}
+
+/// 本次命令没有增加本地覆盖的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PredictionMiss {
+    /// 当前输入上没有净变化，命令仍可随基底重放。
+    NoChange,
+    /// 当前前置或共存条件失败，命令仍可随基底重放。
+    StateRejected,
+    /// 达到命令、扫描或覆盖预算。覆盖超限时已接纳的命令仍可重放。
+    Budget,
+    /// 当前订阅、输入或命令不支持计算本地预测。
+    Unavailable,
 }
 
 /// 最新表现输入及其合并重查义务，同批覆盖变化在交接中一起发布。

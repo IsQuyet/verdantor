@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use content::{CompiledContent, ContentChunk};
-use edit::{ChunkSource, EditCommand, EditMode, EditShape, OpId, Precondition, prepare_command};
+use edit::{
+    CheckedEdit, ChunkSource, EditCommand, EditMode, EditShape, OpId, Precondition,
+    prepare_checked_command,
+};
 use net::EditOutcome;
 use space::ChunkKey;
 use voxel::Lookup;
@@ -9,7 +12,8 @@ use world_state::{ChunkSnapshot, ColumnVersion, CommitPoint};
 
 use super::session::{ClientSession, Group};
 use crate::{
-    ClientError, ConfirmedView, GroupId, PresentationChanges, PresentationView, SyncState,
+    ClientError, ConfirmedView, GroupId, PredictedChange, PredictedSubmission, PredictionMiss,
+    PresentationChanges, PresentationView, SyncState,
     changes::PendingChanges,
     presentation::{Overlay, combine_scope},
 };
@@ -48,35 +52,38 @@ impl Prediction {
         confirmed: &ConfirmedView,
         content: &Arc<CompiledContent>,
         limit: usize,
-    ) {
-        let Ok(scope) = command.scope() else {
-            return;
-        };
+    ) -> Result<Vec<ChunkKey>, PredictionMiss> {
+        let scope = command.scope().map_err(|_| PredictionMiss::Unavailable)?;
         let total: u32 = self.pending.iter().map(|edit| edit.samples).sum();
         let samples = scope.samples();
-        if self.pending.len() == MAX_PREDICTED_EDITS
-            || total + samples > MAX_PREDICTED_SAMPLES
-            || !scope
-                .chunks()
-                .all(|key| matches!(confirmed.snapshot(key), Lookup::Known(_)))
-        {
-            return;
+        if self.pending.len() == MAX_PREDICTED_EDITS || total + samples > MAX_PREDICTED_SAMPLES {
+            return Err(PredictionMiss::Budget);
         }
-        let Some(at) = local_point(confirmed, self.pending.len()) else {
-            return;
-        };
-        if let Some(changed) = prepare(&self.overlay, confirmed, content, &command, at)
-            && !changed.is_empty()
+        if !scope
+            .chunks()
+            .all(|key| matches!(confirmed.snapshot(key), Lookup::Known(_)))
         {
-            self.changes
-                .record(changed.iter().map(ChunkSnapshot::key), limit);
-            install(Arc::make_mut(&mut self.overlay), changed);
-            self.pending.push(PendingEdit {
-                command,
-                samples,
-                applied: None,
-            });
+            return Err(PredictionMiss::Unavailable);
         }
+        let at = local_point(confirmed, self.pending.len()).ok_or(PredictionMiss::Unavailable)?;
+        let prepared = prepare(&self.overlay, confirmed, content, &command, at);
+        if matches!(prepared, Err(PredictionMiss::Unavailable)) {
+            return Err(PredictionMiss::Unavailable);
+        }
+        // 是否记录在途命令，与当前输入能否产生覆盖分开。
+        self.pending.push(PendingEdit {
+            command,
+            samples,
+            applied: None,
+        });
+        let changed = prepared?;
+        if changed.is_empty() {
+            return Err(PredictionMiss::NoChange);
+        }
+        let keys: Vec<_> = changed.iter().map(ChunkSnapshot::key).collect();
+        self.changes.record(keys.iter().copied(), limit);
+        install(Arc::make_mut(&mut self.overlay), changed);
+        Ok(keys)
     }
 
     pub(super) fn receive(
@@ -128,7 +135,7 @@ impl Prediction {
             let Some(at) = local_point(confirmed, index) else {
                 break;
             };
-            if let Some(changed) = prepare(&next, confirmed, content, &edit.command, at) {
+            if let Ok(changed) = prepare(&next, confirmed, content, &edit.command, at) {
                 install(&mut next, changed);
             }
         }
@@ -183,15 +190,28 @@ fn prepare(
     content: &Arc<CompiledContent>,
     command: &EditCommand,
     at: CommitPoint,
-) -> Option<Vec<ChunkSnapshot>> {
+) -> Result<Vec<ChunkSnapshot>, PredictionMiss> {
     let source = PredictionSource { overlay, confirmed };
-    let candidate = prepare_command(command, content, &source).ok()?;
+    let candidate = match prepare_checked_command(command, content, &source)
+        .map_err(|_| PredictionMiss::Unavailable)?
+    {
+        CheckedEdit::Candidate(candidate) => candidate,
+        CheckedEdit::Rejected { .. } => return Err(PredictionMiss::StateRejected),
+    };
     let mut chunks = overlay.len();
     let mut bytes = overlay.values().map(snapshot_bytes).sum::<usize>();
     let mut result = Vec::new();
-    for update in candidate.verify_and_merge(content, &source).ok()? {
-        let previous = source.snapshot(update.key)?;
-        let masks = candidate.write_patch(update.key)?.masks();
+    for update in candidate
+        .verify_and_merge(content, &source)
+        .map_err(|_| PredictionMiss::Unavailable)?
+    {
+        let previous = source
+            .snapshot(update.key)
+            .ok_or(PredictionMiss::Unavailable)?;
+        let masks = candidate
+            .write_patch(update.key)
+            .ok_or(PredictionMiss::Unavailable)?
+            .masks();
         let mut columns = previous.column_versions();
         for (column, mask) in columns.iter_mut().zip(masks) {
             if mask != 0 {
@@ -204,9 +224,12 @@ fn prepare(
             update.data,
             columns,
             at,
-            previous.brick_changes().advanced(at.seq(), masks).ok()?,
+            previous
+                .brick_changes()
+                .advanced(at.seq(), masks)
+                .map_err(|_| PredictionMiss::Unavailable)?,
         )
-        .ok()?;
+        .map_err(|_| PredictionMiss::Unavailable)?;
         if let Some(replaced) = overlay.get(&update.key) {
             bytes -= snapshot_bytes(replaced);
         } else {
@@ -215,7 +238,10 @@ fn prepare(
         bytes += snapshot_bytes(&snapshot);
         result.push(snapshot);
     }
-    (chunks <= MAX_OVERLAY_CHUNKS && bytes <= MAX_OVERLAY_BYTES).then_some(result)
+    if chunks > MAX_OVERLAY_CHUNKS || bytes > MAX_OVERLAY_BYTES {
+        return Err(PredictionMiss::Budget);
+    }
+    Ok(result)
 }
 
 fn snapshot_bytes(snapshot: &ChunkSnapshot) -> usize {
@@ -267,27 +293,54 @@ impl ClientSession {
         mode: EditMode,
         precondition: Precondition,
     ) -> Result<OpId, ClientError> {
+        self.submit_edit_with_prediction(id, shape, mode, precondition)
+            .map(|submission| submission.op)
+    }
+
+    /// 提交编辑并交回该操作独立的预测结果与冻结表现凭证。
+    ///
+    /// # Errors
+    ///
+    /// 与 [`Self::submit_edit`] 的连接和队列拒绝条件相同。
+    pub fn submit_edit_with_prediction(
+        &mut self,
+        id: GroupId,
+        shape: EditShape,
+        mode: EditMode,
+        precondition: Precondition,
+    ) -> Result<PredictedSubmission, ClientError> {
         let op_id = self.submit_edit(shape, mode, precondition)?;
-        if let Some(group) = self
+        let prediction = if let Some(group) = self
             .groups
             .get_mut(&id)
             .filter(|group| group.prediction_active())
         {
             #[cfg(feature = "profiling")]
             let _span = tracing::info_span!(target: "verdantor::profiling", "replica.edit.predict", op = ?op_id).entered();
-            group.prediction.append(
-                EditCommand {
-                    op_id,
-                    shape,
-                    mode,
-                    precondition,
-                },
-                group.replica.confirmed(),
-                &self.content,
-                self.limits.replica.confirmed_chunks.get(),
-            );
-        }
-        Ok(op_id)
+            group
+                .prediction
+                .append(
+                    EditCommand {
+                        op_id,
+                        shape,
+                        mode,
+                        precondition,
+                    },
+                    group.replica.confirmed(),
+                    &self.content,
+                    self.limits.replica.confirmed_chunks.get(),
+                )
+                .map(|changed| PredictedChange {
+                    view: group.presentation(),
+                    changed,
+                })
+        } else {
+            Err(PredictionMiss::Unavailable)
+        };
+        Ok(PredictedSubmission {
+            op: op_id,
+            prediction,
+        })
     }
 
     /// 获取本组当前的冻结表现输入，包含该组仍有效的本地预测。
