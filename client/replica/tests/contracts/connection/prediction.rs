@@ -270,7 +270,11 @@ fn dormant_predictions_replay_after_the_edit_that_suppressed_them_is_rejected() 
         let (op, replay) = replayed.next().unwrap();
         assert!(replayed.next().is_none());
         assert_eq!(op, second.op);
-        assert_eq!(replay.changed(), change.changed());
+        let roots = [ChunkKey::containing(CENTER), ChunkKey::containing(other)];
+        for changed in [change.changed(), replay.changed()] {
+            assert_eq!(changed.len(), roots.len());
+            assert!(roots.iter().all(|key| changed.contains(key)));
+        }
         assert_eq!(
             scene.client().active_prediction_roots(GROUP, op),
             Some(replay.changed())
