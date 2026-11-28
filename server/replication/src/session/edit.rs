@@ -45,10 +45,7 @@ pub fn map_edit_publish_error<R>(
             ResidencyError::NotResident { key } => EditRejectReason::NotResident(*key),
             ResidencyError::SourceMismatch { .. } => EditRejectReason::ContentMismatch,
             ResidencyError::PublicationConflict { .. } => EditRejectReason::Conflict,
-            ResidencyError::ResidencyBudget { .. }
-            | ResidencyError::GeometryBudget
-            | ResidencyError::ResidentLimit { .. }
-            | ResidencyError::PayloadLimit { .. } => EditRejectReason::Capacity,
+            error if error.is_edit_capacity() => EditRejectReason::Capacity,
             _ => EditRejectReason::InvalidContent,
         },
         EditPublishError::Reservation(reason) => map_reservation(reason),
