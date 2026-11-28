@@ -24,7 +24,7 @@ use crate::{
     SessionLimits,
 };
 
-struct AirGenerator {
+pub(super) struct AirGenerator {
     content: Arc<CompiledContent>,
 }
 
@@ -83,7 +83,7 @@ fn session_limits() -> SessionLimits {
     }
 }
 
-fn transport_limits() -> LocalLimits {
+pub(super) fn transport_limits() -> LocalLimits {
     let queue = QueueLimits {
         messages: NonZeroUsize::new(32).unwrap(),
         bytes: NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
@@ -95,7 +95,7 @@ fn transport_limits() -> LocalLimits {
     }
 }
 
-fn edit_fixture() -> (
+pub(super) fn edit_fixture() -> (
     WorldRun,
     voxel::BlockId,
     Residency<AirGenerator>,

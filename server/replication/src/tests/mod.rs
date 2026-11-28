@@ -6,6 +6,7 @@ mod audit_lifecycle;
 mod audit_support;
 mod cache;
 mod cache_lifecycle;
+mod edit_fairness;
 mod edit_flow;
 mod holding;
 mod incremental_scale;

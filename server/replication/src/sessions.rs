@@ -16,6 +16,7 @@ use crate::{
 pub struct ServerSessions {
     sessions: Vec<Session>,
     next_interest: u64,
+    request_start: usize,
     limits: SessionLimits,
     watermark: Option<SavedWatermark>,
 }
@@ -27,6 +28,7 @@ impl ServerSessions {
         Self {
             sessions: Vec::with_capacity(limits.connections.get()),
             next_interest: 0,
+            request_start: 0,
             limits,
             watermark: None,
         }
@@ -101,7 +103,14 @@ impl ServerSessions {
         clock: &mut impl FnMut() -> Instant,
         mut handle_edit: impl FnMut(&mut Residency<G>, EditTicket, &EditCommand) -> EditDispatch,
     ) {
-        for session in &mut self.sessions {
+        let count = self.sessions.len();
+        if count == 0 {
+            return;
+        }
+        let start = self.request_start % count;
+        self.request_start = (start + 1) % count;
+        let (before, after) = self.sessions.split_at_mut(start);
+        for session in after.iter_mut().chain(before) {
             if let Err(reason) = session.requests_with_edits(
                 residency,
                 &mut self.next_interest,
@@ -175,8 +184,19 @@ impl ServerSessions {
                 session.disconnect(reason, residency);
             }
         }
-        self.sessions
-            .retain(|session| !session.retirement_complete());
+        let mut index = 0;
+        let start = self.request_start;
+        self.sessions.retain(|session| {
+            let keep = !session.retirement_complete();
+            if !keep && index < start {
+                self.request_start -= 1;
+            }
+            index += 1;
+            keep
+        });
+        if self.request_start >= self.sessions.len() {
+            self.request_start = 0;
+        }
     }
 
     /// 在独立 panic 防护内逐条结束全部活跃及退役中的会话，确保所有连接均完成清理。
