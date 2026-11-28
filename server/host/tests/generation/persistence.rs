@@ -267,7 +267,23 @@ fn move_interest(client: &mut net::LocalClient, sub: SubscriptionId, key: ChunkK
         .unwrap();
 }
 
-// 单槽持久宿主移出后必须卸载本世代编辑；重新进入仍能用原精确基底解析空补丁。
+fn edit_and_adopt(
+    client: &mut net::LocalClient,
+    next_fact: &mut u64,
+    command: EditCommand,
+    previous: &AdoptedChunk,
+) -> AdoptedChunk {
+    client.try_send(ClientControl::SubmitEdit(command)).unwrap();
+    adopt_single_chunk(
+        client,
+        previous.snapshot.key(),
+        next_fact,
+        Some(previous),
+        true,
+    )
+}
+
+// 单槽持久宿主卸载含多列不同版本的 Chunk；方块回基线后重载仍可用原快照解空补丁。
 #[test]
 fn persistent_host_can_evict_an_edited_chunk_and_reenter_with_exact_patch() {
     let dir = tempfile::tempdir().unwrap();
@@ -289,8 +305,16 @@ fn persistent_host_can_evict_an_edited_chunk_and_reenter_with_exact_patch() {
         .content()
         .block_id("verdantor:stone_cube")
         .unwrap();
+    let water = generator
+        .content()
+        .liquid_id(&content::LiquidState {
+            kind: content::StableName::new("verdantor:water").unwrap(),
+            form: content::LiquidForm::Source,
+        })
+        .unwrap();
     let host = spawn_persistent_server(config, generator, pool(1), opened).unwrap();
     let target = WorldPos::new(SpaceId(1), [3, 4, 5]);
+    let water_target = WorldPos::new(SpaceId(1), [20, 21, 22]);
     let key = ChunkKey::containing(target);
     let other = ChunkKey::new(SpaceId(1), [1, 0, 0]).unwrap();
 
@@ -305,25 +329,40 @@ fn persistent_host_can_evict_an_edited_chunk_and_reenter_with_exact_patch() {
         .unwrap();
     let mut next_fact = 1;
     let baseline = adopt_single_chunk(&mut client, key, &mut next_fact, None, false);
-    client
-        .try_send(ClientControl::SubmitEdit(EditCommand::place_voxel(
+    let second = OpId::FIRST.next().unwrap();
+    let mut edited = baseline;
+    for command in [
+        EditCommand::place_voxel(
             OpId::FIRST,
             target,
             EditContent::Block(stone),
             Precondition::None,
-        )))
-        .unwrap();
-    let edited = adopt_single_chunk(&mut client, key, &mut next_fact, Some(&baseline), true);
+        ),
+        EditCommand::place_voxel(
+            second,
+            water_target,
+            EditContent::Liquid(water),
+            Precondition::None,
+        ),
+        EditCommand::remove_voxel(
+            second.next().unwrap(),
+            target,
+            ColumnKind::Block,
+            Precondition::None,
+        ),
+    ] {
+        edited = edit_and_adopt(&mut client, &mut next_fact, command, &edited);
+    }
     assert_eq!(
         edited
             .snapshot
-            .data()
-            .data()
-            .get(ChunkIndex::containing(target))
-            .block,
-        stone
+            .column_versions()
+            .map(world_state::ColumnVersion::value),
+        [0, 3, 2]
     );
-    assert_eq!(edited.snapshot.changed_at().seq(), CommitSeq::new(1));
+    let data = edited.snapshot.data().data();
+    assert_eq!(data.get(ChunkIndex::containing(target)).block, BlockId(0));
+    assert_eq!(data.get(ChunkIndex::containing(water_target)).liquid, water);
 
     move_interest(&mut client, sub, other, 2);
     adopt_single_chunk(&mut client, other, &mut next_fact, None, false);
