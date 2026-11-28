@@ -251,6 +251,7 @@ fn dormant_predictions_replay_after_the_edit_that_suppressed_them_is_rejected() 
             .submit_edit_with_prediction(GROUP, brush, mode, condition)
             .unwrap();
         assert_eq!(second.prediction.unwrap_err(), expected);
+        assert!(scene.client().take_replayed_predictions(GROUP).is_empty());
         scene.app.update();
         scene.receive_outcome(
             first.op,
@@ -261,11 +262,26 @@ fn dormant_predictions_replay_after_the_edit_that_suppressed_them_is_rejected() 
             sample(&scene.view(), other).natural.material(),
             scene.rock()
         );
+        let mut replayed = scene.client().take_replayed_predictions(GROUP).into_iter();
+        let (op, replay) = replayed.next().unwrap();
+        assert!(replayed.next().is_none());
+        assert_eq!(op, second.op);
+        assert_eq!(replay.changed(), change.changed());
+        assert_eq!(replay.view().confirmed().at(), Some(at(0)));
+        assert_eq!(
+            sample(replay.view(), other).natural.material(),
+            scene.rock()
+        );
+        assert!(scene.client().take_replayed_predictions(GROUP).is_empty());
         scene.receive_outcome(
             second.op,
             EditOutcome::Rejected(EditRejectReason::Backpressure),
         );
         assert_eq!(sample(&scene.view(), other), VoxelSample::AIR);
+        assert_eq!(
+            sample(replay.view(), other).natural.material(),
+            scene.rock()
+        );
     }
 }
 

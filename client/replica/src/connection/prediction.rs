@@ -23,11 +23,17 @@ const MAX_PREDICTED_SAMPLES: u32 = 32_768;
 const MAX_OVERLAY_CHUNKS: usize = 32;
 const MAX_OVERLAY_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Clone, Copy)]
 struct PendingEdit {
     command: EditCommand,
     samples: u32,
     applied: Option<CommitPoint>,
+    first_cover: FirstCover,
+}
+
+// 证明与在途命令共存，每笔至多冻结一份；采用、拒绝或退出订阅时一并释放。
+enum FirstCover {
+    Waiting,
+    Covered(Option<PredictedChange>),
 }
 
 #[derive(Default)]
@@ -75,6 +81,11 @@ impl Prediction {
             command,
             samples,
             applied: None,
+            first_cover: if prepared.as_ref().is_ok_and(|changed| !changed.is_empty()) {
+                FirstCover::Covered(None)
+            } else {
+                FirstCover::Waiting
+            },
         });
         let changed = prepared?;
         if changed.is_empty() {
@@ -90,7 +101,7 @@ impl Prediction {
         &mut self,
         op_id: OpId,
         outcome: EditOutcome,
-        confirmed: &ConfirmedView,
+        confirmed: &Arc<ConfirmedView>,
         content: &Arc<CompiledContent>,
         limit: usize,
     ) {
@@ -114,7 +125,7 @@ impl Prediction {
 
     pub(super) fn rebase(
         &mut self,
-        confirmed: &ConfirmedView,
+        confirmed: &Arc<ConfirmedView>,
         content: &Arc<CompiledContent>,
         limit: usize,
     ) {
@@ -130,19 +141,46 @@ impl Prediction {
             self.clear(limit);
             return;
         }
-        let mut next = Overlay::new();
-        for (index, edit) in self.pending.iter().enumerate() {
+        let mut next = Arc::new(Overlay::new());
+        for (index, edit) in self.pending.iter_mut().enumerate() {
             let Some(at) = local_point(confirmed, index) else {
                 break;
             };
-            if let Ok(changed) = prepare(&next, confirmed, content, &edit.command, at) {
-                install(&mut next, changed);
+            let Ok(changed) = prepare(&next, confirmed, content, &edit.command, at) else {
+                continue;
+            };
+            if changed.is_empty() {
+                continue;
+            }
+            let first = matches!(edit.first_cover, FirstCover::Waiting)
+                .then(|| changed.iter().map(ChunkSnapshot::key).collect());
+            install(Arc::make_mut(&mut next), changed);
+            if let Some(changed) = first {
+                edit.first_cover = FirstCover::Covered(Some(PredictedChange {
+                    view: PresentationView {
+                        confirmed: Arc::clone(confirmed),
+                        overlay: Arc::clone(&next),
+                    },
+                    changed,
+                }));
             }
         }
         // 同一个暂定序号可在重放后代表不同的内容，因此重查新旧覆盖键的并集。
         self.changes
             .record(self.overlay.keys().chain(next.keys()).copied(), limit);
-        self.overlay = Arc::new(next);
+        self.overlay = next;
+    }
+
+    fn take_replays(&mut self) -> Vec<(OpId, PredictedChange)> {
+        self.pending
+            .iter_mut()
+            .filter_map(|edit| {
+                let FirstCover::Covered(replay) = &mut edit.first_cover else {
+                    return None;
+                };
+                replay.take().map(|change| (edit.command.op_id, change))
+            })
+            .collect()
     }
 }
 
@@ -349,6 +387,16 @@ impl ClientSession {
             view: group.presentation(),
             scope,
         })
+    }
+
+    /// 取走仍在途、在重放时首次产生覆盖的操作凭证，按重放顺序交接。
+    ///
+    /// 凭证冻结在该笔覆盖安装时，后续命令写入与同帧合并重查均不改变它。
+    /// 每笔最多交接一次；命令先终止或预测组退出时丢弃尚未取走的凭证。
+    pub fn take_replayed_predictions(&mut self, id: GroupId) -> Vec<(OpId, PredictedChange)> {
+        self.groups
+            .get_mut(&id)
+            .map_or_else(Vec::new, |group| group.prediction.take_replays())
     }
 
     pub(super) fn receive_edit_outcome(
