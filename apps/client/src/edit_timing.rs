@@ -5,8 +5,9 @@ use std::{
 
 use bevy::log::{info, warn};
 use edit::OpId;
-use net::{EditOutcome, SessionId};
+use net::{EditOutcome, SessionId, SubscriptionId};
 use replica::PredictionMiss;
+use space::ChunkKey;
 use world_state::{CommitPoint, SavedWatermark, WorldRun};
 
 const MAX_TRACKED_EDITS: usize = 128;
@@ -113,7 +114,18 @@ struct TrackedEdit {
     at: Option<CommitPoint>,
     adopted: bool,
     durable: bool,
-    prediction_ready: bool,
+    prediction: PredictionProgress,
+}
+
+#[derive(Debug)]
+enum PredictionProgress {
+    Uncovered,
+    Waiting {
+        subscription: SubscriptionId,
+        roots: Box<[ChunkKey]>,
+    },
+    Ready,
+    Settled,
 }
 
 impl EditTiming {
@@ -151,7 +163,7 @@ impl EditTiming {
             at: None,
             adopted: false,
             durable: !self.persistent,
-            prediction_ready: false,
+            prediction: PredictionProgress::Uncovered,
         };
         self.events.record(&edit, Stage::Input, start);
         self.tracked.push_back(edit);
@@ -167,13 +179,59 @@ impl EditTiming {
         }
     }
 
-    pub(crate) fn prepared(&mut self, op: OpId, result: Result<bool, PredictionMiss>) {
-        if let Some(edit) = self.tracked.iter_mut().find(|edit| edit.op == op)
-            && !edit.prediction_ready
-        {
-            edit.prediction_ready = result == Ok(true);
+    pub(crate) fn prediction_missed(&mut self, op: OpId, miss: PredictionMiss) {
+        if let Some(edit) = self.tracked.iter().find(|edit| edit.op == op) {
             self.events
-                .record(edit, Stage::Prediction(result), Instant::now());
+                .record(edit, Stage::Prediction(Err(miss)), Instant::now());
+        }
+    }
+
+    pub(crate) fn predicted(
+        &mut self,
+        op: OpId,
+        subscription: SubscriptionId,
+        roots: &[ChunkKey],
+        ready: bool,
+    ) {
+        if let Some(edit) = self.tracked.iter_mut().find(|edit| edit.op == op)
+            && matches!(edit.prediction, PredictionProgress::Uncovered)
+        {
+            edit.prediction = if ready {
+                PredictionProgress::Ready
+            } else {
+                PredictionProgress::Waiting {
+                    subscription,
+                    roots: roots.into(),
+                }
+            };
+            self.events
+                .record(edit, Stage::Prediction(Ok(ready)), Instant::now());
+        }
+    }
+
+    pub(crate) fn retry_predictions(
+        &mut self,
+        confirmed: Option<(SubscriptionId, CommitPoint)>,
+        mut prepare: impl FnMut(&[ChunkKey]) -> bool,
+    ) {
+        for edit in &mut self.tracked {
+            let PredictionProgress::Waiting {
+                subscription: covered,
+                roots,
+            } = &edit.prediction
+            else {
+                continue;
+            };
+            // 确认切点也可能先于回执到达；回执一旦给出提交号就可结清。
+            if confirmed.is_none_or(|(subscription, confirmed)| {
+                subscription != *covered || edit.at.is_some_and(|at| covers(confirmed, at))
+            }) {
+                edit.prediction = PredictionProgress::Settled;
+            } else if prepare(roots) {
+                edit.prediction = PredictionProgress::Ready;
+                self.events
+                    .record(edit, Stage::Prediction(Ok(true)), Instant::now());
+            }
         }
     }
 
@@ -230,12 +288,11 @@ impl EditTiming {
             let Some(at) = edit.at else {
                 return true;
             };
-            if !edit.adopted
-                && confirmed
-                    .and_then(|observed| observed.compare(at).ok())
-                    .is_some_and(std::cmp::Ordering::is_ge)
-            {
+            if !edit.adopted && confirmed.is_some_and(|observed| covers(observed, at)) {
                 edit.adopted = true;
+                if !matches!(edit.prediction, PredictionProgress::Ready) {
+                    edit.prediction = PredictionProgress::Settled;
+                }
                 self.events.record(edit, Stage::Adoption, now);
             }
             if !edit.durable {
@@ -261,6 +318,12 @@ impl EditTiming {
     pub(crate) const fn events(&self) -> &VecDeque<TimingEvent> {
         &self.events.recorded
     }
+}
+
+fn covers(confirmed: CommitPoint, applied: CommitPoint) -> bool {
+    confirmed
+        .compare(applied)
+        .is_ok_and(std::cmp::Ordering::is_ge)
 }
 
 #[cfg(test)]
@@ -332,6 +395,65 @@ mod tests {
         assert_eq!(timing.events()[0].elapsed, Duration::ZERO);
     }
 
+    // 拒绝、无变化、完整采用和订阅退出都结清待就绪；持久保存计时可独立继续。
+    #[test]
+    fn settled_predictions_are_not_retried() {
+        let mut timing = EditTiming::default();
+        let run = run(1);
+        let now = Instant::now();
+        let session = SessionId::new(uuid::Uuid::from_u128(1));
+        timing.set_session(run, session, true);
+        let sub = SubscriptionId::new(session, NonZeroU64::MIN);
+        let root = ChunkKey::new(space::SpaceId(1), [0; 3]).unwrap();
+        let at = CommitPoint::baseline(run).next().unwrap();
+        let rejected = OpId::FIRST;
+        let unchanged = rejected.next().unwrap();
+        let applied = unchanged.next().unwrap();
+        let receipt_after_adoption = applied.next().unwrap();
+        let cancelled = receipt_after_adoption.next().unwrap();
+        for op in [
+            rejected,
+            unchanged,
+            applied,
+            receipt_after_adoption,
+            cancelled,
+        ] {
+            timing.submitted(op, now);
+            timing.predicted(op, sub, &[root], false);
+        }
+        timing.receipt(
+            rejected,
+            EditOutcome::Rejected(net::EditRejectReason::Backpressure),
+            now,
+        );
+        timing.receipt(unchanged, EditOutcome::NoChange, now);
+        timing.receipt(applied, EditOutcome::Applied { at }, now);
+        timing.observe_adoption(Some(at), now);
+        timing.receipt(receipt_after_adoption, EditOutcome::Applied { at }, now);
+        let mut attempts = 0;
+        timing.retry_predictions(Some((sub, at)), |roots| {
+            assert_eq!(roots, [root]);
+            attempts += 1;
+            false
+        });
+        assert_eq!(attempts, 1);
+        timing.retry_predictions(None, |_| panic!("已退订的覆盖不得重试"));
+        timing.retry_predictions(Some((sub, at)), |_| panic!("已结清的待就绪不得恢复"));
+        timing.observe_watermark(SavedWatermark::from_confirmed(at), now);
+        assert!(
+            timing
+                .events()
+                .iter()
+                .any(|event| event.op == applied && event.stage == Stage::Durable)
+        );
+        assert!(
+            !timing
+                .events()
+                .iter()
+                .any(|event| event.stage == Stage::Prediction(Ok(true)))
+        );
+    }
+
     // 历史淘汰后不伪造耐久延迟；另一笔未预测也不复用第一笔的几何事件。
     #[test]
     fn history_eviction_and_prediction_miss_have_distinct_stages() {
@@ -341,11 +463,14 @@ mod tests {
         let first = OpId::FIRST;
         let second = first.next().unwrap();
         let at = |seq| CommitPoint::new(run, CommitSeq::new(seq));
-        timing.set_session(run, SessionId::new(uuid::Uuid::from_u128(1)), true);
+        let session = SessionId::new(uuid::Uuid::from_u128(1));
+        timing.set_session(run, session, true);
         timing.submitted(first, now);
-        timing.prepared(first, Ok(true));
+        let subscription = SubscriptionId::new(session, NonZeroU64::MIN);
+        let root = ChunkKey::new(space::SpaceId(1), [0; 3]).unwrap();
+        timing.predicted(first, subscription, &[root], true);
         timing.submitted(second, now);
-        timing.prepared(second, Err(PredictionMiss::NoChange));
+        timing.prediction_missed(second, PredictionMiss::NoChange);
         for seq in 1..=u64::try_from(MAX_WATERMARKS).unwrap() + 1 {
             timing.observe_watermark(SavedWatermark::from_confirmed(at(seq)), now);
         }

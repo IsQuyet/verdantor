@@ -12,7 +12,7 @@ use crate::{config::window_title, recovery::ConnectionLifecycle, smoke::SmokeRun
 use super::{
     demand::{apply_approved_targets, capture_view_changes, demand},
     pipeline::{
-        adopt, geometry, prepare_replayed_edit_geometry, retire_faulted_predictions, select_mesher,
+        adopt, geometry, prepare_edit_predictions, retire_faulted_predictions, select_mesher,
         upload,
     },
     smoke_gate::{scripted_navigation, smoke_ready, verify_capture},
@@ -98,7 +98,7 @@ pub(crate) fn install(app: &mut App) {
     );
     app.add_systems(
         Update,
-        (prepare_replayed_edit_geometry, geometry)
+        (prepare_edit_predictions, geometry)
             .chain()
             .in_set(ClientWork::Geometry),
     );

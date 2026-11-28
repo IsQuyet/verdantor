@@ -15,6 +15,7 @@ pub(super) struct InteractionState {
     roots: Vec<ChunkKey>,
     confirmed: GeometryLayer,
     predicted: GeometryLayer,
+    view_changed: bool,
 }
 
 #[derive(Default)]
@@ -44,6 +45,31 @@ impl InteractionState {
         self.roots
             .iter()
             .all(|key| self.predicted.0.iter().any(|(root, _)| root == key))
+    }
+
+    pub(super) fn capture_view_change(&mut self, view: &PresentationView) {
+        self.refresh_prediction(view);
+        self.view_changed = true;
+    }
+
+    pub(super) fn take_view_changed(&mut self) -> bool {
+        std::mem::take(&mut self.view_changed)
+    }
+
+    pub(super) fn retry_prediction(&mut self, roots: &[ChunkKey], view: &PresentationView) -> bool {
+        if roots.len() > MAX_ROOTS || !roots.iter().all(|&key| view.predicts(key)) {
+            return false;
+        }
+        let predicted = self.predicted.prepare(roots, |key| view.snapshot(key));
+        if predicted.0.len() != roots.len() {
+            return false;
+        }
+        if self.roots != roots {
+            self.roots = roots.to_vec();
+            self.confirmed = self.prepare_confirmation(view.confirmed());
+        }
+        self.predicted = predicted;
+        true
     }
 
     pub(super) fn refresh_prediction(&mut self, view: &PresentationView) {

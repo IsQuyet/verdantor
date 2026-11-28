@@ -5,7 +5,7 @@ use render::{
     DisplayBudget, NaturalDisplay, NaturalScene, SceneAssets, SceneBudget, TerrainMaterial,
     TerrainResources,
 };
-use replica::{AdoptOutcome, ClientSession, ConnectionStatus};
+use replica::{AdoptOutcome, ClientSession, ConnectionStatus, SyncState};
 
 use crate::{
     camera::CameraFrame,
@@ -126,7 +126,7 @@ pub(super) fn select_mesher(
     }
 }
 
-pub(super) fn prepare_replayed_edit_geometry(
+pub(super) fn prepare_edit_predictions(
     mut session: ResMut<'_, ClientSession>,
     mut runtime: ResMut<'_, ClientRuntime>,
     mut edit_state: ResMut<'_, EditInteractionState>,
@@ -134,20 +134,40 @@ pub(super) fn prepare_replayed_edit_geometry(
     if runtime.fault.is_some() {
         return;
     }
+    let confirmed = session
+        .replica(GROUP)
+        .filter(|replica| {
+            session.status() == ConnectionStatus::Online
+                && replica.state() == SyncState::Following
+                && replica.subscription() == replica.confirmed().subscription()
+        })
+        .and_then(|replica| {
+            replica
+                .confirmed()
+                .at()
+                .map(|at| (replica.subscription(), at))
+        });
     let replays = session.take_replayed_predictions(GROUP);
-    if replays.is_empty() {
-        return;
-    }
+    let replayed = !replays.is_empty();
     for (op, proof) in replays {
-        let ready = runtime.prepare_edit_geometry(&proof);
-        edit_state.note_prediction(op, Ok(ready));
+        edit_state.prepare_prediction(op, &proof, &mut runtime);
     }
-    // 本帧可能已采用更新的基底；根块由凭证选择，两层几何最终都绑定最新输入。
-    if let Some(view) = session.presentation(GROUP) {
+    let changed = runtime.interaction.take_view_changed();
+    let view = if confirmed.is_some() && (changed || replayed) {
+        session.presentation(GROUP)
+    } else {
+        None
+    };
+    // 冻结凭证可能早于本帧最新采用；重试只使用当前订阅下的最新输入。
+    if replayed && let Some(view) = &view {
         let confirmed = runtime.interaction.prepare_confirmation(view.confirmed());
         runtime.interaction.install_confirmation(confirmed);
-        runtime.interaction.refresh_prediction(&view);
+        runtime.interaction.refresh_prediction(view);
     }
+    edit_state.retry_predictions(confirmed, |roots| {
+        view.as_ref()
+            .is_some_and(|view| runtime.interaction.retry_prediction(roots, view))
+    });
 }
 
 pub(super) fn geometry(mut runtime: ResMut<'_, ClientRuntime>) {

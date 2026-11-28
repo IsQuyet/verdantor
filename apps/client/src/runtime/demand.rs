@@ -96,7 +96,7 @@ pub(super) fn capture_view_changes(session: &mut ClientSession, runtime: &mut Cl
         if let Some(pending) = runtime.pending_view.take() {
             scope = merge_scopes(pending.scope, scope, runtime.view_distance.input_chunks());
         }
-        runtime.interaction.refresh_prediction(&view);
+        runtime.interaction.capture_view_change(&view);
         runtime.pending_view = Some(PendingView { view, scope });
         runtime.ready_nonempty = None;
     }
