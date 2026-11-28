@@ -112,6 +112,26 @@ impl ChunkData {
         }
     }
 
+    /// 以另一份载荷的选定 Brick 覆盖本载荷，保留两侧未重新编码的不可变槽位。
+    ///
+    /// 掩码按自然、方块、液体排列。调用方须另行校验跨列内容规则。
+    #[must_use]
+    pub fn overlay_bricks(&self, source: &Self, masks: [u64; 3]) -> Self {
+        if masks == [0; 3] {
+            return self.clone();
+        }
+        let to_columns = |data: &Self| match &data.payload {
+            Payload::Uniform(value) => Chunk::uniform(*value),
+            Payload::Mixed(chunk) => Chunk::clone(chunk),
+        };
+        let mut base = to_columns(self);
+        let source = to_columns(source);
+        base.natural.overlay(&source.natural, masks[0]);
+        base.block.overlay(&source.block, masks[1]);
+        base.liquid.overlay(&source.liquid, masks[2]);
+        Self::from_chunk(base)
+    }
+
     /// 读取单格完整结果，不将缺失驻留数据伪装成空气。
     ///
     /// 本类型本身已是一份完整载荷。是否驻留由外层查询决定。

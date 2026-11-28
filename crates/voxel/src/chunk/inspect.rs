@@ -109,12 +109,21 @@ impl ChunkData {
     /// 内容相同，存储不同仍逐样本核对，因此整理和改后改回不会产生净差异。
     #[must_use]
     pub fn differing_bricks(&self, other: &Self) -> [u64; 3] {
+        self.differing_bricks_in(other, [u64::MAX; 3])
+    }
+
+    /// 只比较选定 Brick 的逻辑采样；共享混合槽跳过解码。
+    #[must_use]
+    pub fn differing_bricks_in(&self, other: &Self, masks: [u64; 3]) -> [u64; 3] {
         let mut differences = [0; 3];
-        for column in [ColumnKind::Natural, ColumnKind::Block, ColumnKind::Liquid] {
-            if self.shares_column(other, column) {
+        for (column, mask) in [ColumnKind::Natural, ColumnKind::Block, ColumnKind::Liquid]
+            .into_iter()
+            .zip(masks)
+        {
+            if mask == 0 || self.shares_column(other, column) {
                 continue;
             }
-            for position in BrickPosition::all() {
+            for position in BrickPosition::all().filter(|pos| mask & (1 << pos.linear()) != 0) {
                 let equal = match column {
                     ColumnKind::Natural => {
                         equal_bricks(self.natural_brick(position), other.natural_brick(position))
@@ -282,6 +291,32 @@ mod tests {
         assert_eq!(
             first_edit.first_unshared_brick(&rebuilt, [0, 1, 0]),
             Some((ColumnKind::Block, first.split().0))
+        );
+    }
+
+    // 覆盖选定槽后，两侧不同列的混合槽保持共享，逻辑比较只检查选中的槽位。
+    #[test]
+    fn overlay_preserves_both_sources_and_masked_comparison_checks_only_selected_slots() {
+        use crate::LiquidId;
+        let air = ChunkData::uniform(VoxelSample::AIR);
+        let first = ChunkIndex::FIRST;
+        let second = ChunkIndex::from_brick(BrickPosition::new(2).unwrap(), BrickIndex::FIRST);
+        let mut solids = air.edit();
+        solids.set_block(first, BlockId(1));
+        let solids = solids.finish();
+        let mut fluids = air.edit();
+        fluids.set_liquid(second, LiquidId(1));
+        let fluids = fluids.finish();
+        let merged = fluids.overlay_bricks(&solids, [0, 1, 0]);
+        assert_eq!(merged.first_unshared_brick(&solids, [0, 1, 0]), None);
+        assert_eq!(merged.first_unshared_brick(&fluids, [0, 0, u64::MAX]), None);
+        assert_eq!(merged.get(first).block, BlockId(1));
+        assert_eq!(merged.get(second).liquid, LiquidId(1));
+        let rebuilt = ChunkData::from_fn(|index| merged.get(index));
+        assert_eq!(rebuilt.differing_bricks_in(&solids, [0, 1, 0]), [0; 3]);
+        assert_eq!(
+            rebuilt.differing_bricks_in(&solids, [0, 0, 1 << 2]),
+            [0, 0, 1 << 2]
         );
     }
 

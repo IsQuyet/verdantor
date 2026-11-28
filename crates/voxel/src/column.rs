@@ -200,9 +200,27 @@ impl<B: Brick> Column<B> {
     }
 
     pub(crate) fn replace(&mut self, position: BrickPosition, brick: B) {
+        self.replace_slot(position, Slot::from_brick(brick));
+    }
+
+    pub(crate) fn overlay(&mut self, source: &Self, mask: u64) {
+        if mask == u64::MAX {
+            self.clone_from(source);
+        } else {
+            for position in BrickPosition::all().filter(|pos| mask & (1 << pos.linear()) != 0) {
+                let slot = if source.present & (1 << position.linear()) == 0 {
+                    Slot::Uniform(source.default)
+                } else {
+                    source.slots[source.rank(position)].clone()
+                };
+                self.replace_slot(position, slot);
+            }
+        }
+    }
+
+    fn replace_slot(&mut self, position: BrickPosition, slot: Slot<B>) {
         let rank = self.rank(position);
         let bit = 1 << position.linear();
-        let slot = Slot::from_brick(brick);
         let is_default = matches!(&slot, Slot::Uniform(value) if *value == self.default);
         if self.present & bit != 0 {
             if is_default {
