@@ -4,14 +4,14 @@ use bevy::{
     ecs::schedule::common_conditions::resource_exists, prelude::*,
     render::view::screenshot::Screenshot, window::PrimaryWindow,
 };
-use render::NaturalDisplay;
+use render::{NaturalDisplay, NaturalScene};
 use replica::{ClientSession, ClientSet, ConnectionStatus};
 
 use crate::{config::window_title, recovery::ConnectionLifecycle, smoke::SmokeRun};
 
 use super::{
     demand::{apply_approved_targets, capture_view_changes, demand},
-    pipeline::{adopt, geometry, select_mesher, upload},
+    pipeline::{adopt, geometry, retire_faulted_predictions, select_mesher, upload},
     smoke_gate::{scripted_navigation, smoke_ready, verify_capture},
     state::{ClientRuntime, ClientWork, GROUP},
 };
@@ -31,6 +31,13 @@ pub(crate) fn install(app: &mut App) {
         begin_frame.after(devtools::DiagnosticsSet::BeginFrame),
     );
     app.add_systems(Last, end_frame.in_set(devtools::DiagnosticsSet::EndFrame));
+    // 即使持久世界因保存故障继续留在前台，提取前也撤下运行故障后的预测。
+    app.add_systems(
+        Last,
+        retire_faulted_predictions
+            .after(devtools::DiagnosticsSet::EndFrame)
+            .run_if(resource_exists::<NaturalScene>),
+    );
     app.add_systems(Update, scripted_navigation.in_set(ClientWork::Navigate));
     app.add_systems(
         Update,

@@ -14,6 +14,7 @@ use bevy::{
     prelude::*,
     window::PrimaryWindow,
 };
+use render::NaturalChunk;
 use replica::{ClientSession, ClientSet, PresentationView};
 use space::{ChunkKey, WorldPos};
 use storage::{SaveProbe, SaveProbePoint, StorageError};
@@ -325,6 +326,80 @@ fn smooth_input_edits_the_chunk_seam_and_survives_f8_reopen() {
         positions.map(|pos| sample(&reopened, pos).unwrap()),
         samples
     );
+}
+
+// 运行故障与保存故障并存时，保持世界和待保存批次，同时撤下仍在位的预测资产。
+#[test]
+fn runtime_fault_retires_speculative_assets_while_persistent_world_waits_for_retry() {
+    let _guard = APPLICATION_RUN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let writes = Arc::new(FailFirstWrite::default());
+    let probe: Arc<dyn SaveProbe> = writes.clone();
+    let mut app = start_persistent(dir.path(), Some(&probe));
+    await_position(&mut app, [0; 3]);
+    let anchor = aim_at_seam(&mut app);
+    let root = ChunkKey::containing(anchor);
+    super::lifecycle_support::await_mode(&mut app, render::NaturalView::default());
+    let mut query = app.world_mut().query::<(&NaturalChunk, &Mesh3d)>();
+    let before = advance_until(&mut app, "编辑前资产", |world| {
+        query
+            .iter(world)
+            .find_map(|(chunk, mesh)| (chunk.0 == root).then_some(mesh.id()))
+    });
+    let baseline = presentation(app.world()).unwrap().confirmed().at().unwrap();
+    tap(&mut app, KeyCode::KeyB, Key::Character("b".into()));
+    app.world_mut().resource_mut::<HoldReceive>().0 = true;
+    tap(&mut app, KeyCode::KeyF, Key::Character("f".into()));
+    let (speculative, failed) = advance_until(
+        &mut app,
+        "预测资产在位且原批保存失败",
+        |world| {
+            let view = presentation(world)?;
+            if !view.predicts(root)
+                || view.confirmed().at() != Some(baseline)
+                || !displayed(world, &view, [root; 2])
+            {
+                return None;
+            }
+            world
+                .get_non_send::<WorldOwner>()?
+                .storage_status()?
+                .fault?;
+            let failed = *writes.0.lock().unwrap().first()?;
+            query.iter(world).find_map(|(chunk, mesh)| {
+                (chunk.0 == root && mesh.id() != before).then_some((mesh.id(), failed))
+            })
+        },
+    );
+    app.world_mut()
+        .resource_mut::<ClientRuntime>()
+        .fail("测试运行故障".into());
+    app.update();
+    let world = app.world();
+    assert!(matches!(
+        world.resource::<WorldSwitch>(),
+        WorldSwitch::Active
+    ));
+    assert!(app.should_exit().is_none());
+    assert!(presentation(world).unwrap().predicts(root));
+    assert!(!query.iter(world).any(|(chunk, _)| chunk.0 == root));
+    assert_eq!(durable_at_host(world), Some(baseline));
+    assert_eq!(*writes.0.lock().unwrap(), [failed]);
+    advance_until(&mut app, "预测资产按预算回收", |world| {
+        assert!(matches!(
+            world.resource::<WorldSwitch>(),
+            WorldSwitch::Active
+        ));
+        (!world.resource::<Assets<Mesh>>().contains(speculative)).then_some(())
+    });
+
+    tap(&mut app, KeyCode::F9, Key::F9);
+    advance_until(&mut app, "原批 F9 耐久", |world| {
+        (durable_at_host(world) == Some(failed)).then_some(())
+    });
+    assert_eq!(*writes.0.lock().unwrap(), [failed, failed]);
 }
 
 // 保存失败保留已发布凸面；下一笔挖除的预测回退，F9 耐久确认原批且不产生新提交。

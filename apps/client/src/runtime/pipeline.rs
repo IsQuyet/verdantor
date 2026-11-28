@@ -180,6 +180,25 @@ impl SceneAssetResources<'_> {
     }
 }
 
+pub(super) fn retire_faulted_predictions(
+    mut commands: Commands<'_, '_>,
+    mut runtime: ResMut<'_, ClientRuntime>,
+    mut scene: ResMut<'_, NaturalScene>,
+    resources: Option<ResMut<'_, TerrainResources>>,
+    mut assets: SceneAssetResources<'_>,
+) {
+    if runtime.fault.is_none() {
+        return;
+    }
+    let mut assets = assets.assets();
+    scene.retire_predictions(
+        &mut commands,
+        resources.map(|resources| (&mut assets, resources.into_inner())),
+        8,
+    );
+    runtime.stats = Some(scene.stats());
+}
+
 pub(super) fn upload(
     mut commands: Commands<'_, '_>,
     mut runtime: ResMut<'_, ClientRuntime>,
