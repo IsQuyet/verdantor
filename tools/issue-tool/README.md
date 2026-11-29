@@ -5,7 +5,7 @@
 ## 编写和发布文稿
 
 1. 从仓库运行 `cargo issue template > issue.md` 生成独立文稿。已有 Backlog 任务时，直接使用任务的 `.md` 文件，保留原文件头和公开区域标记，在 **Description** 中填写同样的表单章节。
-2. 执行 `cargo issue prepare --input issue.md` 离线预览。工具按当前 GitHub 表单核对必填项和下拉选项，输出实际发布的标题、类型和正文，并单独列出待发布的优先级。相对路径从运行命令的目录解析，也可传入仓库外的绝对路径；表单始终取自当前工作树。
+2. 执行 `cargo issue prepare --input issue.md` 离线预览。工具按当前 GitHub 表单核对必填项和下拉选项，输出实际发布的标题、类型和正文，并单独列出待发布的优先级。省略或留空的可选章节保留标题，正文显示 `_No response_`，与 GitHub 网页表单一致。相对路径从运行命令的目录解析，也可传入仓库外的绝对路径；表单始终取自当前工作树。
 3. 执行 `cargo issue search --input issue.md` 查重。确定新建时运行 `cargo issue create --input issue.md`。工具会再次查重；有候选且核对后仍要新建时加 `--new`。已有远端事项可用 `cargo issue link --input issue.md --url <Issue URL>` 关联。
 4. `created_and_verified` 表示创建和回读核验均已成功。用 `cargo issue status --input issue.md` 查看本地事务状态和已知的 GitHub URL；关联后的事项状态在 GitHub 管理。
 

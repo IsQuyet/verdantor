@@ -8,7 +8,7 @@ fn preview_works_without_backlog_or_remote() {
     let fixture = Fixture::new("ok");
     let hash = fixture.git(&["rev-parse", "HEAD"]);
     fixture.git(&["remote", "remove", "origin"]);
-    let body = format!("{DESCRIPTION}\n## 相关版本\n\ncommit: {hash}\n");
+    let body = format!("{DESCRIPTION}\n## 相关版本\n\ncommit: {hash}\n\n## 平台\n");
     let path = fixture.tools.join("公开 稿件.md");
     let cwd = fixture.repository.join("nested");
     fs::create_dir(&cwd).unwrap();
@@ -33,6 +33,8 @@ fn preview_works_without_backlog_or_remote() {
     assert!(rendered.contains(&hash));
     assert!(rendered.contains("## 只是代码围栏里的标题"));
     assert!(rendered.contains("<!-- SECTION:DESCRIPTION:END -->"));
+    assert!(rendered.contains("### 条件与步骤\n\n_No response_\n\n"));
+    assert!(rendered.contains("### 平台\n\n_No response_\n\n"));
     assert!(!rendered.contains("DONOTEXPORT"));
 
     for (invalid, diagnostic) in [

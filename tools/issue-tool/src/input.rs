@@ -83,15 +83,12 @@ impl Input {
             body.push_str(&escape_label(&field.attributes.label));
             body.push_str("\n\n");
             let value = self.fields.get(&field.id).map_or("", String::as_str);
-            // 引用层将输入 Markdown 限定在当前表单节，保留日志与代码块的原始内容。
-            quote(
-                &mut body,
-                if value.trim().is_empty() {
-                    "未提供"
-                } else {
-                    value
-                },
-            );
+            if value.trim().is_empty() {
+                body.push_str("_No response_\n");
+            } else {
+                // 引用层将输入 Markdown 限定在当前表单节，保留日志与代码块的原始内容。
+                quote(&mut body, value);
+            }
             body.push('\n');
         }
         body
