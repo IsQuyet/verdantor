@@ -1,0 +1,33 @@
+{
+  "scanners": [
+    {
+      "id": "rust",
+      "source": "@groma/scanner-rust@0.2.5",
+      "include": [
+        "/Cargo.toml",
+        "/apps/client/Cargo.toml",
+        "/apps/client/src/main.rs",
+        "/apps/client/src/runtime/pipeline.rs",
+        "/apps/client/src/runtime/demand.rs",
+        "/client/replica/Cargo.toml",
+        "/client/replica/src/lib.rs",
+        "/client/replica/src/connection/adopt.rs",
+        "/client/render/Cargo.toml",
+        "/client/render/src/lib.rs",
+        "/client/render/src/display/targets.rs"
+      ],
+      "exclude": [
+        "target/",
+        "vendor/"
+      ]
+    }
+  ],
+  "workSources": [
+    {
+      "id": "backlog",
+      "version": "1.57.4"
+    }
+  ],
+  "automaticUpdates": false,
+  "webHost": "127.0.0.1"
+}

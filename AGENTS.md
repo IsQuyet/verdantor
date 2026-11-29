@@ -97,8 +97,9 @@ mdbook build verdantor-book && pagefind --site target/mdbook/verdantor-book
 ## 可选开发工具
 
 - **Backlog.md** 用于管理本地事项。已安装时，新会话先运行 `backlog instructions overview`；创建、执行或收尾任务前，按操作类型阅读对应指南，并用 `backlog` 命令维护任务及其元数据。新工作树通过 `cargo issue backlog init` 接入共享目录；未启用本地工作流时，沿用本仓库的 Issues 协作规则。
+- **Groma** 用于浏览和维护架构地图。已安装时，在扫描、查看或整理地图，以及为 Backlog 任务修改文件前，运行 `groma agent-instructions` 并阅读对应指南。首次扫描后由用户决定是否整理地图；涉及组件职责、关系和流程时，按实际源码核对，并用 Groma 命令维护地图。
 
-工具生成的原生说明保留原文与标记；仓库补充说明写在区块之外。
+下面两段是工具生成的原生说明，保留原文与标记；仓库补充说明写在区块之外。
 
 <!-- BACKLOG.MD GUIDELINES START -->
 <!-- backlog.md-instructions-version: 1.57.4 -->
@@ -123,3 +124,9 @@ Do not edit Backlog task, draft, document, decision, or milestone markdown files
 
 </CRITICAL_INSTRUCTION>
 <!-- BACKLOG.MD GUIDELINES END -->
+
+<!-- groma:start -->
+## Groma
+
+This project uses Groma. Before you scan, inspect, or curate architecture, or change files for a Backlog task, run `groma agent-instructions` and read the guide it names for that job. When it reports a first scan, ask the user whether they want you to curate the architecture. Do not edit Groma-owned architecture files directly.
+<!-- groma:end -->
