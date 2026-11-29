@@ -1,4 +1,5 @@
 /target/
+/.backlog
 /issues/*
 !/issues/README.md
 

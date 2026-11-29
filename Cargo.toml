@@ -21,6 +21,7 @@ members = [
     "server/worldgen",
     "tests/runtime-tests",
     "tools/content-build",
+    "tools/issue-tool",
     "tools/manifest-check",
     "tools/xtask",
 ]

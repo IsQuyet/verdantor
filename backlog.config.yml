@@ -1,0 +1,16 @@
+project_name: Verdantor
+backlog_directory: .backlog
+filesystem_only: true
+remote_operations: false
+check_active_branches: false
+auto_commit: false
+auto_open_browser: false
+browser_hostname: 127.0.0.1
+statuses: ["To Do", "In Progress", "Done"]
+labels: []
+date_format: "yyyy-mm-dd"
+max_column_width: 80
+default_port: 6420
+bypass_git_hooks: false
+active_branch_days: 30
+task_prefix: task

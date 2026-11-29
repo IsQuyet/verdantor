@@ -3,3 +3,4 @@ linker = "rust-lld.exe"
 
 [alias]
 xtask = "run --locked --package xtask --"
+issue = "run --locked --package issue-tool --"
