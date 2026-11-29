@@ -23,6 +23,7 @@ members = [
     "tools/content-build",
     "tools/issue-tool",
     "tools/manifest-check",
+    "tools/profiling-tool",
     "tools/xtask",
 ]
 

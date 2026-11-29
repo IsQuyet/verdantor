@@ -106,7 +106,7 @@ impl Fixture {
         paths.extend(std::env::split_paths(
             &std::env::var_os("PATH").unwrap_or_default(),
         ));
-        let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_profiling-tool"));
         command.env_remove("RUST_LOG").env(
             "XTASK_FIXTURE_UNRELATED_SECRET",
             "do-not-archive-this-fixture-secret",
@@ -116,7 +116,7 @@ impl Fixture {
         }
         command
             .env("PATH", std::env::join_paths(paths).unwrap())
-            .args(["profile", "run", "--output"])
+            .args(["run", "--output"])
             .arg(&self.output)
             .arg("--capture-tool")
             .arg(executable(&self.tools, "capture"))
@@ -135,7 +135,7 @@ impl Fixture {
                 "1",
             ])
             .args(extra);
-        process_watchdog::Running::spawn(&mut command, "xtask profile run")
+        process_watchdog::Running::spawn(&mut command, "cargo profile run")
             .unwrap_or_else(|error| panic!("failed to start profiling CLI watchdog: {error}"))
             .finish(Duration::from_mins(2))
             .unwrap_or_else(|error| panic!("profiling CLI watchdog failed: {error}"))

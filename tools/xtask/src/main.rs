@@ -1,9 +1,8 @@
-//! Verdantor 项目级开发任务入口。
+//! Verdantor 仓库验证入口：静态门禁与 package 定向验收。
 
 mod ast_grep;
 mod command;
 mod error;
-mod profiling;
 mod source_loc;
 mod workspace_package;
 

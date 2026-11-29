@@ -316,7 +316,7 @@ fn assert_measured_sources(app: &App) {
 
 // 真实离屏绘制、具名原生 GPU 区间和精确源帧样本来自同一次独立进程运行。
 #[test]
-#[ignore = "由 xtask profile 独立进程采集真实离屏GPU，不创建窗口"]
+#[ignore = "由 cargo profile 独立进程采集真实离屏GPU，不创建窗口"]
 fn offscreen_tracy_and_source_frames() {
     let options = crate::config::Options::parse([]).unwrap().unwrap();
     let (app, capture) = crate::profiling::initialize(&options).unwrap();

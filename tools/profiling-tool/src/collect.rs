@@ -146,6 +146,7 @@ pub(super) fn collect(
 fn record_target_log_filter(output: &Path, mode: Mode) -> Result<(), TaskError> {
     let setting = if mode == Mode::Run {
         let value = std::env::var_os("RUST_LOG");
+        // 沿用命令迁移前的来源标记，便于按同一字段比较历史采集产物。
         serde_json::json!({
             "name": "RUST_LOG", "source": "inherited_from_xtask_environment_without_override",
             "is_set": value.is_some(), "value": value.as_deref().map(record_filter_value)
@@ -374,7 +375,7 @@ mod tests {
         command
             .args([
                 "--exact",
-                "profiling::collect::tests::sleep_and_exit_fixture",
+                "collect::tests::sleep_and_exit_fixture",
                 "--ignored",
                 "--nocapture",
                 "--test-threads=1",

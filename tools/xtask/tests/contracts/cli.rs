@@ -1,6 +1,6 @@
 use std::process::Command;
 
-// 项目任务入口应向使用者列出两个可执行工作流。
+// 验证入口列出检查命令，剖析由独立工具提供。
 #[test]
 fn help_lists_available_tasks() {
     let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
@@ -14,6 +14,7 @@ fn help_lists_available_tasks() {
     assert!(stdout.contains("static-check"));
     assert!(stdout.contains("ast-grep"));
     assert!(stdout.contains("source-loc"));
+    assert!(!stdout.contains("profile"));
 }
 
 // package 验收缺少变更路径时应在启动子命令前拒绝输入。

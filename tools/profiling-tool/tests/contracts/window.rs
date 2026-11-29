@@ -18,10 +18,10 @@ fn bounded_capture_preserves_the_existing_application() {
     paths.extend(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     ));
-    let result = Command::new(env!("CARGO_BIN_EXE_xtask"))
+    let result = Command::new(env!("CARGO_BIN_EXE_profiling-tool"))
         .env("PATH", std::env::join_paths(paths).unwrap())
         .env("RUST_LOG", "tool-filter-value-not-target")
-        .args(["profile", "capture", "--output"])
+        .args(["capture", "--output"])
         .arg(&fixture.output)
         .arg("--exe")
         .arg(executable(&fixture.tools, "app"))
@@ -95,8 +95,8 @@ fn output_capacity_limit_stops_collection() {
 fn insufficient_free_disk_fails_before_subprocesses() {
     let fixture = Fixture::new("success");
     // 此用例直接调用CLI以替换夹具默认的磁盘阈值。
-    let result = Command::new(env!("CARGO_BIN_EXE_xtask"))
-        .args(["profile", "run", "--output"])
+    let result = Command::new(env!("CARGO_BIN_EXE_profiling-tool"))
+        .args(["run", "--output"])
         .arg(&fixture.output)
         .args(["--min-free-bytes", &u64::MAX.to_string()])
         .output()

@@ -261,7 +261,7 @@ fn assess(options: &Options, session: Session, evidence: Evidence) -> Report {
         hash_algorithm: "BLAKE3",
         lifecycle_complete: options.mode == Mode::Run && lifecycle_complete,
         window_complete,
-        pipeline_coverage: "not asserted by xtask; integration acceptance compares owner stages, task associations and named GPU passes with the frozen source",
+        pipeline_coverage: "not asserted by the profiling tool; integration acceptance compares owner stages, task associations and named GPU passes with the frozen source",
         allocation_evidence: if options.memory {
             "compiled; allocation events not verified by the native CSV exporter"
         } else {

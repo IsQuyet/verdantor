@@ -296,8 +296,8 @@ pub(super) fn hash(path: &Path) -> Result<String, TaskError> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::cli;
     use super::*;
+    use crate::cli;
 
     fn fixture() -> (tempfile::TempDir, Budget) {
         let root = tempfile::tempdir().unwrap();
@@ -338,7 +338,7 @@ mod tests {
         let mut fixture = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "profiling::process::tests::short_command_cleanup_fixture",
+                "process::tests::short_command_cleanup_fixture",
                 "--ignored",
                 "--nocapture",
                 "--test-threads=1",

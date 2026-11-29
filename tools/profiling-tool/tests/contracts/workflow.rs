@@ -1,4 +1,4 @@
-use std::{ffi::OsString, fs, process::Command, thread, time::Duration};
+use std::{fs, process::Command, thread, time::Duration};
 
 use serde_json::Value;
 
@@ -192,8 +192,8 @@ fn outer_watchdog_bounds_hung_process_and_reports_context() {
 // 帮助列出可执行场景和相互独立的资源限额。
 #[test]
 fn profiling_help_lists_bounded_capture_and_scenarios() {
-    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
-        .args([OsString::from("profile"), "--help".into()])
+    let output = Command::new(env!("CARGO_BIN_EXE_profiling-tool"))
+        .arg("--help")
         .output()
         .unwrap();
     assert!(output.status.success());

@@ -4089,6 +4089,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "profiling-tool"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "csv",
+ "fs2",
+ "libc",
+ "process-wrap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml_edit",
+ "uuid",
+]
+
+[[package]]
 name = "proptest"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6200,18 +6216,11 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 name = "xtask"
 version = "0.1.0"
 dependencies = [
- "blake3",
- "csv",
- "fs2",
- "libc",
  "proc-macro2",
- "process-wrap",
- "serde",
  "serde_json",
  "syn 2.0.119",
  "tempfile",
  "toml_edit",
- "uuid",
 ]
 
 [[package]]

@@ -12,7 +12,7 @@ use crate::{config::Options, runtime::ClientRuntime, startup::start};
 
 // 默认128m真实流水必须完整采用当前来源并退出所有领域；无头场景只证明CPU能力。
 #[test]
-#[ignore = "由 xtask profile 独立进程执行128m真实流水采集"]
+#[ignore = "由 cargo profile 独立进程执行128m真实流水采集"]
 fn cpu_128m_pipeline() {
     let _application = APPLICATION_RUN.lock().unwrap();
     let options = Options::parse([]).unwrap().unwrap();
