@@ -10,6 +10,75 @@ const URL: &str = "https://github.com/fixture-owner/fixture-repo/issues/17";
 const EXISTING: &str = "https://github.com/fixture-owner/fixture-repo/issues/9";
 const RECORD: &str = ".git/xtask/issues/v2/backlog/TASK-1.json";
 
+// Backlog 的小写优先级进入原生字段，并由工具按 GitHub 的实际选项回读核验。
+#[test]
+fn native_priority_is_previewed_created_and_verified() {
+    let fixture = Fixture::new("known-with-errors");
+    let path = write_with_priority(&fixture, "high");
+    let before = fs::read(&path).unwrap();
+    let preview = output_json(&run(&fixture, "prepare", &path, &[]));
+    assert_eq!(preview["priority"], "high");
+    assert!(!preview["body"].as_str().unwrap().contains("Priority"));
+    assert!(fixture.calls().is_empty());
+    let published = output_json(&run(&fixture, "create", &path, &[]));
+    assert_eq!(published["status"], "created_and_verified");
+    assert_eq!(published["issue"]["priority"], "High");
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(sends(&fixture), 1);
+}
+
+// 无匹配选项或无可读原生字段时，工具在创建前报错，保留 Pending。
+#[test]
+fn unsupported_priority_stops_before_create() {
+    for (mode, value, diagnostic) in [
+        ("ok", "not-configured", "Priority 没有这个选项"),
+        (
+            "priority-unavailable",
+            "high",
+            "没有可读的原生单选字段 Priority",
+        ),
+    ] {
+        let fixture = Fixture::new(mode);
+        let path = write_with_priority(&fixture, value);
+        let result = run(&fixture, "create", &path, &[]);
+        assert!(!result.status.success());
+        assert!(stderr(&result).contains(diagnostic), "{}", stderr(&result));
+        assert_eq!(
+            output_json(&run(&fixture, "status", &path, &[]))["status"],
+            "pending"
+        );
+        assert_eq!(sends(&fixture), 0);
+    }
+}
+
+// Priority 回读不一致时保留远端身份，并拒绝再次创建同一事项。
+#[test]
+fn mismatched_priority_retains_the_issue_identity_without_resending() {
+    let fixture = Fixture::new("priority-mismatched");
+    let path = write_with_priority(&fixture, "high");
+    let result = run(&fixture, "create", &path, &[]);
+    assert!(!result.status.success());
+    assert!(stderr(&result).contains("实际 Priority 缺失或与请求不一致"));
+    let status = output_json(&run(&fixture, "status", &path, &[]));
+    assert_eq!(status["status"], "publishing");
+    assert_eq!(status["issue"]["url"], URL);
+    let retry = run(&fixture, "create", &path, &["--confirmed-not-created"]);
+    assert!(!retry.status.success());
+    assert!(stderr(&retry).contains("已有远端身份"));
+    assert_eq!(sends(&fixture), 1);
+}
+
+fn write_with_priority(fixture: &Fixture, priority: &str) -> PathBuf {
+    let path = fixture.tools.join("priority.md");
+    let text = document("Terrain", DESCRIPTION, CREATED).replacen(
+        "type: bug\n",
+        &format!("type: bug\npriority: '{priority}'\n"),
+        1,
+    );
+    fs::write(&path, text).unwrap();
+    path
+}
+
 // 文件查重与显式关联只依赖选中的文稿和 GitHub，候选存在时默认不创建。
 #[test]
 fn search_and_link_an_existing_issue_from_a_file() {

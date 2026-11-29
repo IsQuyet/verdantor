@@ -88,7 +88,7 @@ fn act(root: &Path, draft: &Manuscript, action: Action) -> Result<(), IssueError
     match action {
         Action::Prepare => print_json(&json!({
             "status":"prepared", "id":name, "title":input.title, "type":input.issue_type,
-            "type_verified":false, "version_mode":version.mode(), "version_remote_verified":false,
+            "type_verified":false, "priority":draft.priority, "version_mode":version.mode(), "version_remote_verified":false,
             "body":input.render(&form)
         })),
         Action::Search => {
@@ -110,6 +110,7 @@ fn act(root: &Path, draft: &Manuscript, action: Action) -> Result<(), IssueError
                     title: input.title.clone(),
                     issue_type: input.issue_type.clone(),
                     body: input.render(&form),
+                    priority: draft.priority.clone(),
                 },
                 version: &version,
                 choose_new,

@@ -21,6 +21,10 @@ impl Repository {
         Self::try_from(path.strip_suffix(".git").unwrap_or(path).to_owned())
     }
 
+    pub(super) fn components(&self) -> (&str, &str) {
+        (&self.owner, &self.name)
+    }
+
     pub(super) fn slug(&self) -> String {
         format!("{}/{}", self.owner, self.name)
     }

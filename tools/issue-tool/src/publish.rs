@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use super::{
-    github::{Candidate, Created, Github},
+    github::{Candidate, Github},
+    github_create::{Created, Destination, Sent},
     identity::{IssueIdentity, Repository},
     input::{Input, Submission},
     local::{LockedRecord, State},
@@ -30,7 +31,7 @@ pub(super) fn create(
 ) -> Result<Decision, IssueError> {
     ensure_publishable(&record, request.confirmed_not_created)?;
     let github = Github::new(root, repository);
-    github.check_create(&request.submission.issue_type)?;
+    let destination = github.destination(&request.submission)?;
     if let Some(commit) = request.version.remote_commit() {
         github.check_commit(commit)?;
     }
@@ -49,7 +50,7 @@ pub(super) fn create(
     if let Err(error) = request.version.verify_before_send(root) {
         return Err(restore_pending(&mut record, &error.to_string()));
     }
-    match github.send(&request.submission) {
+    match github.send(&destination, &request.submission) {
         Err(IssueCreateError::NotStarted { detail }) => Err(restore_pending(&mut record, &detail)),
         Err(IssueCreateError::Uncertain { mut detail }) => {
             if let Err(error) = record.remember_publication(None, Some(detail.clone())) {
@@ -61,8 +62,8 @@ pub(super) fn create(
             &mut record,
             &github,
             &request.submission,
-            sent.issue,
-            sent.diagnostic,
+            &destination,
+            sent,
         )
         .map(Decision::Created),
     }
@@ -107,18 +108,19 @@ fn verify_and_link(
     record: &mut LockedRecord,
     github: &Github<'_>,
     submission: &Submission,
-    issue: IssueIdentity,
-    transport_diagnostic: Option<String>,
+    destination: &Destination,
+    sent: Sent,
 ) -> Result<Created, IssueError> {
+    let Sent { issue, diagnostic } = sent;
     record
-        .remember_publication(Some(issue.clone()), transport_diagnostic)
+        .remember_publication(Some(issue.clone()), diagnostic)
         .map_err(|error| IssueError::IssueCreatedUnverified {
             number: issue.number,
             url: issue.url.clone(),
             detail: format!("远端身份已取得，本地保存身份失败：{error}；请用 link 恢复"),
         })?;
     // 先保存可靠身份再发起回读；回读期间中断也保留 URL 并阻止重发。
-    let created = match github.verify(issue.number, &issue.url, submission) {
+    let created = match github.verify(&issue, submission, destination) {
         Ok(created) => created,
         Err(error) => {
             let mut detail = error.to_string();

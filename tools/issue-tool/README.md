@@ -5,11 +5,13 @@
 ## 编写和发布文稿
 
 1. 从仓库运行 `cargo issue template > issue.md` 生成独立文稿。已有 Backlog 任务时，直接使用任务的 `.md` 文件，保留原文件头和公开区域标记，在 **Description** 中填写同样的表单章节。
-2. 执行 `cargo issue prepare --input issue.md` 离线预览。工具按当前 GitHub 表单核对必填项和下拉选项，输出实际发布的标题、类型与正文。相对路径从运行命令的目录解析，也可传入仓库外的绝对路径；表单始终取自当前工作树。
+2. 执行 `cargo issue prepare --input issue.md` 离线预览。工具按当前 GitHub 表单核对必填项和下拉选项，输出实际发布的标题、类型和正文，并单独列出待发布的优先级。相对路径从运行命令的目录解析，也可传入仓库外的绝对路径；表单始终取自当前工作树。
 3. 执行 `cargo issue search --input issue.md` 查重。确定新建时运行 `cargo issue create --input issue.md`。工具会再次查重；有候选且核对后仍要新建时加 `--new`。已有远端事项可用 `cargo issue link --input issue.md --url <Issue URL>` 关联。
 4. `created_and_verified` 表示创建和回读核验均已成功。用 `cargo issue status --input issue.md` 查看本地事务状态和已知的 GitHub URL；关联后的事项状态在 GitHub 管理。
 
 文件使用 UTF-8。YAML 文件头中的 `title` 和 `type` 分别提供发布标题和类型，类型可选 `bug`、`feature`、`task`。`id` 用于识别同一份稿件：独立稿保留模板生成的 `DRAFT-…` 标识；Backlog 任务保留原 `id` 和 `created_date`。改名或移动文件时保留这些值。创建另一份独立稿时重新生成模板。
+
+文件头的 `priority` 可省略或留空。填写时（例如 Backlog 的 `priority: high`），发布工具按目标仓库启用的原生 `Priority` 单选项匹配，英文大小写不限，并在创建后回读核验。已有 Issue 的优先级由 GitHub 管理。
 
 工具只提取 `## Description` 标题下 `<!-- SECTION:DESCRIPTION:BEGIN -->` 和 `<!-- SECTION:DESCRIPTION:END -->` 之间的公开表单章节。评论、实施笔记、引用与最终总结留在公开区域之外。协作者需要的材料应写入公开章节，以便脱离本地记录独立理解和复核。
 
@@ -31,5 +33,5 @@
 
 - **浏览和编辑**：运行 `backlog browser`，打开它显示的本机地址；也可运行 `backlog board` 查看终端看板。使用 Web 表单或 CLI 修改可保留元数据并启用并发检查。
 - **登记**：先用 `backlog search <关键词>` 查已有事项，再用 `backlog task create <标题> --type bug --description <Markdown>` 新建；登记时可留空尚未查明的信息。
-- **收录手写稿**：将标题、公开正文章节及适用的类型传给 `backlog task create`。Backlog 会生成任务 ID、创建时间和原生 Markdown 文件；独立稿的 `DRAFT-…` 只用于发布追踪。若原稿已发布，用 `cargo issue link --input <Backlog 任务文件> --url <已有 Issue URL>` 保存新任务与已有 Issue 的关联。
+- **收录手写稿**：将标题、公开正文章节及适用的类型和优先级传给 `backlog task create`。Backlog 会生成任务 ID、创建时间和原生 Markdown 文件；独立稿的 `DRAFT-…` 只用于发布追踪。若原稿已发布，用 `cargo issue link --input <Backlog 任务文件> --url <已有 Issue URL>` 保存新任务与已有 Issue 的关联。
 - **留档**：使用 Backlog 的评论功能记录发现者与会话恢复线索，验收结论放在最终总结或评论。评论区可由 Backlog 在写入评论时生成，生成独立稿时无须预建。已解决事项可标为 `Done` 或归档，原任务身份继续用于查询发布事务。

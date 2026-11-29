@@ -21,6 +21,7 @@ struct Header {
     #[serde(rename = "type")]
     issue_type: String,
     created_date: Option<String>,
+    priority: Option<String>,
 }
 
 pub(super) struct Manuscript {
@@ -28,12 +29,13 @@ pub(super) struct Manuscript {
     pub(super) created_at: String,
     pub(super) title: String,
     pub(super) issue_type: String,
+    pub(super) priority: Option<String>,
     pub(super) description: String,
 }
 
 pub(super) fn template(form: &Form) -> String {
     format!(
-        "---\nid: {}\ntitle: ''\ntype: task\n---\n\n{DESCRIPTION}\n\n{BEGIN}\n{}{END}\n",
+        "---\nid: {}\ntitle: ''\ntype: task\npriority: ''\n---\n\n{DESCRIPTION}\n\n{BEGIN}\n{}{END}\n",
         ManuscriptId::new().as_str(),
         sections::template(form)
     )
@@ -70,11 +72,16 @@ fn parse(document: &str) -> Result<Manuscript, IssueError> {
             ));
         }
     };
+    let priority = header.priority.filter(|value| !value.trim().is_empty());
+    if let Some(value) = &priority {
+        form::single_line(value, "priority")?;
+    }
     Ok(Manuscript {
         id,
         created_at,
         title: header.title,
         issue_type: header.issue_type,
+        priority,
         description: description(content)?.into(),
     })
 }

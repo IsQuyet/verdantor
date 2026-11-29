@@ -20,6 +20,8 @@ pub(super) struct Submission {
     pub(super) title: String,
     pub(super) issue_type: String,
     pub(super) body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) priority: Option<String>,
 }
 
 #[derive(Clone, Serialize)]

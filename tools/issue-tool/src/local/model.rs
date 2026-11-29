@@ -61,6 +61,9 @@ impl Record {
                 single_line(&submission.title, "冻结 title")?;
                 single_line(&submission.issue_type, "冻结 type")?;
                 text(&submission.body, "冻结 body")?;
+                if let Some(priority) = &submission.priority {
+                    single_line(priority, "冻结 priority")?;
+                }
                 if let Some(issue) = known {
                     issue.validate()?;
                     if issue.repository != *repository {
