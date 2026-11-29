@@ -1,6 +1,6 @@
 use std::fs;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use serde::Deserialize;
@@ -15,22 +15,34 @@ const BEGIN: &str = "<!-- SECTION:DESCRIPTION:BEGIN -->";
 const END: &str = "<!-- SECTION:DESCRIPTION:END -->";
 
 #[derive(Deserialize)]
-struct Header {
-    id: String,
+struct PublicHeader {
     title: String,
     #[serde(rename = "type")]
     issue_type: String,
-    created_date: Option<String>,
     priority: Option<String>,
 }
 
-pub(super) struct Manuscript {
-    pub(super) id: ManuscriptId,
-    pub(super) created_at: String,
+#[derive(Deserialize)]
+struct IdentityHeader {
+    id: String,
+    created_date: Option<String>,
+}
+
+pub(super) struct Document {
+    path: PathBuf,
+    markdown: String,
+}
+
+pub(super) struct PublicDraft<'a> {
     pub(super) title: String,
     pub(super) issue_type: String,
     pub(super) priority: Option<String>,
-    pub(super) description: String,
+    pub(super) description: &'a str,
+}
+
+pub(super) struct PublicationIdentity {
+    pub(super) id: ManuscriptId,
+    pub(super) created_at: String,
 }
 
 pub(super) fn template(form: &Form) -> String {
@@ -41,19 +53,57 @@ pub(super) fn template(form: &Form) -> String {
     )
 }
 
-pub(super) fn read(path: &Path) -> Result<Manuscript, IssueError> {
-    let document = fs::read_to_string(path).map_err(|error| {
-        IssueError::Issue(format!("读取事项文稿 {} 失败：{error}", path.display()))
-    })?;
-    parse(document.trim_start_matches('\u{feff}'))
-        .map_err(|error| IssueError::Issue(format!("事项文稿 {} 无效：{error}", path.display())))
+impl Document {
+    pub(super) fn read(path: &Path) -> Result<Self, IssueError> {
+        let markdown = fs::read_to_string(path).map_err(|error| {
+            IssueError::Issue(format!("读取事项文稿 {} 失败：{error}", path.display()))
+        })?;
+        Ok(Self {
+            path: path.into(),
+            markdown,
+        })
+    }
+
+    pub(super) fn public_draft(&self) -> Result<PublicDraft<'_>, IssueError> {
+        self.parts()
+            .and_then(|(yaml, content)| public_draft(yaml, content))
+            .map_err(|error| self.invalid(&error))
+    }
+
+    pub(super) fn publication_identity(&self) -> Result<PublicationIdentity, IssueError> {
+        self.parts()
+            .and_then(|(yaml, _)| publication_identity(yaml))
+            .map_err(|error| self.invalid(&error))
+    }
+
+    fn parts(&self) -> Result<(&str, &str), IssueError> {
+        frontmatter(self.markdown.trim_start_matches('\u{feff}'))
+    }
+
+    fn invalid(&self, error: &IssueError) -> IssueError {
+        IssueError::Issue(format!("事项文稿 {} 无效：{error}", self.path.display()))
+    }
 }
 
-fn parse(document: &str) -> Result<Manuscript, IssueError> {
-    let (yaml, content) = frontmatter(document)?;
-    let header: Header = serde_saphyr::from_str(yaml).map_err(|_| {
-        IssueError::Issue("YAML 文件头无效，请检查 id、title、type 和 created_date".into())
+fn public_draft<'a>(yaml: &str, content: &'a str) -> Result<PublicDraft<'a>, IssueError> {
+    let header: PublicHeader = serde_saphyr::from_str(yaml).map_err(|_| {
+        IssueError::Issue("公开字段的 YAML 无效，请检查 title、type 和 priority".into())
     })?;
+    let priority = header.priority.filter(|value| !value.trim().is_empty());
+    if let Some(value) = &priority {
+        form::single_line(value, "priority")?;
+    }
+    Ok(PublicDraft {
+        title: header.title,
+        issue_type: header.issue_type,
+        priority,
+        description: description(content)?,
+    })
+}
+
+fn publication_identity(yaml: &str) -> Result<PublicationIdentity, IssueError> {
+    let header: IdentityHeader = serde_saphyr::from_str(yaml)
+        .map_err(|_| IssueError::Issue("发布身份的 YAML 无效，请检查 id 和 created_date".into()))?;
     let id = ManuscriptId::parse(&header.id)?;
     let created_at = match (header.created_date, id.is_generated()) {
         (None, true) => String::new(),
@@ -72,18 +122,7 @@ fn parse(document: &str) -> Result<Manuscript, IssueError> {
             ));
         }
     };
-    let priority = header.priority.filter(|value| !value.trim().is_empty());
-    if let Some(value) = &priority {
-        form::single_line(value, "priority")?;
-    }
-    Ok(Manuscript {
-        id,
-        created_at,
-        title: header.title,
-        issue_type: header.issue_type,
-        priority,
-        description: description(content)?.into(),
-    })
+    Ok(PublicationIdentity { id, created_at })
 }
 
 fn frontmatter(document: &str) -> Result<(&str, &str), IssueError> {

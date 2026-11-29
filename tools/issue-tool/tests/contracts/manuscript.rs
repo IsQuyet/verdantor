@@ -58,6 +58,63 @@ fn preview_works_without_backlog_or_remote() {
     assert!(fixture.calls().is_empty());
 }
 
+// 预览和查重只消费公开稿，写入或查询发布事务时仍要求有效身份。
+#[test]
+fn preview_and_search_do_not_require_publication_identity() {
+    let fixture = Fixture::new("ok");
+    let path = fixture.tools.join("identity.md");
+    let original = document("Terrain", DESCRIPTION, CREATED);
+    let no_date = original.replace(&format!("created_date: '{CREATED}'\n"), "");
+    let run = |action: &str, flags: &[&str]| {
+        fixture
+            .command()
+            .args([action, "--input"])
+            .arg(&path)
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    for (text, diagnostic) in [
+        (
+            no_date.replace("id: TASK-1\n", ""),
+            "请检查 id 和 created_date",
+        ),
+        (no_date, "必须保留原始 created_date"),
+        (
+            original.replace("id: TASK-1", "id: [invalid]"),
+            "请检查 id 和 created_date",
+        ),
+    ] {
+        fs::write(&path, text).unwrap();
+        let preview = output_json(&run("prepare", &[]));
+        assert_eq!(preview["status"], "prepared");
+        assert!(preview.get("id").is_none());
+        assert!(!preview["body"].as_str().unwrap().contains("DONOTEXPORT"));
+        let search = output_json(&run("search", &[]));
+        assert_eq!(search["status"], "searched");
+        assert!(search.get("id").is_none());
+        let read_calls = fixture.calls().len();
+        for (action, flags) in [
+            ("create", [].as_slice()),
+            ("status", [].as_slice()),
+            (
+                "link",
+                [
+                    "--url",
+                    "https://github.com/fixture-owner/fixture-repo/issues/9",
+                ]
+                .as_slice(),
+            ),
+        ] {
+            let result = run(action, flags);
+            assert!(!result.status.success());
+            assert!(stderr(&result).contains(diagnostic), "{}", stderr(&result));
+        }
+        assert_eq!(fixture.calls().len(), read_calls);
+        assert!(!fixture.repository.join(".git/xtask").exists());
+    }
+}
+
 // 缺少真实闭合标记、重复标记或边界越过私有评论区时，整份公开稿被拒绝。
 #[test]
 fn malformed_public_region_fails_closed() {
@@ -128,13 +185,15 @@ fn standalone_template_is_a_fillable_manuscript() {
         )
     };
     let preview = run("prepare");
-    assert_eq!(preview["id"], id);
+    assert!(preview.get("id").is_none());
     assert_eq!(preview["title"], "独立文稿");
     assert_eq!(preview["type"], "Task");
     let preview_body = preview["body"].as_str().unwrap();
     assert!(preview_body.contains("手写内容。"));
     assert!(!preview_body.contains("DONOTEXPORT"));
-    assert_eq!(run("status")["status"], "pending");
+    let pending = run("status");
+    assert_eq!(pending["id"], id);
+    assert_eq!(pending["status"], "pending");
     assert!(!fixture.repository.join(".git/xtask").exists());
     let published = run("create");
     assert_eq!(published["status"], "created_and_verified");

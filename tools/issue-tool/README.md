@@ -9,7 +9,7 @@
 3. 执行 `cargo issue search --input issue.md` 查重。确定新建时运行 `cargo issue create --input issue.md`。工具会再次查重；有候选且核对后仍要新建时加 `--new`。已有远端事项可用 `cargo issue link --input issue.md --url <Issue URL>` 关联。
 4. `created_and_verified` 表示创建和回读核验均已成功。用 `cargo issue status --input issue.md` 查看本地事务状态和已知的 GitHub URL；关联后的事项状态在 GitHub 管理。
 
-文件使用 UTF-8。YAML 文件头中的 `title` 和 `type` 分别提供发布标题和类型，类型可选 `bug`、`feature`、`task`。`id` 用于识别同一份稿件：独立稿保留模板生成的 `DRAFT-…` 标识；Backlog 任务保留原 `id` 和 `created_date`。改名或移动文件时保留这些值。创建另一份独立稿时重新生成模板。
+文件使用 UTF-8。YAML 文件头中的 `title` 和 `type` 分别提供发布标题和类型，类型可选 `bug`、`feature`、`task`。预览和查重只读取公开字段，不要求 `id` 或 `created_date`，输出也不包含稿件标识。创建、按文稿查询发布状态或关联 Issue 时需要发布身份：独立稿保留模板生成的 `DRAFT-…` 标识，Backlog 任务保留原 `id` 和 `created_date`。改名或移动文件时保留这些值。创建另一份独立稿时重新生成模板。
 
 文件头的 `priority` 可省略或留空。填写时（例如 Backlog 的 `priority: high`），发布工具按目标仓库启用的原生 `Priority` 单选项匹配，英文大小写不限，并在创建后回读核验。已有 Issue 的优先级由 GitHub 管理。
 

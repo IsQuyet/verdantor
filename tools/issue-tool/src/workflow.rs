@@ -11,7 +11,7 @@ use crate::identity::{ManuscriptId, Repository};
 use crate::input::{Input, Submission};
 use crate::limits::SEARCH_LIMIT;
 use crate::local::{self, LockedRecord, State};
-use crate::manuscript::{self, Manuscript};
+use crate::manuscript::{self, Document};
 use crate::{backlog, git, publish, sections};
 
 pub(super) fn run(directory: &Path, args: &[OsString]) -> Result<(), IssueError> {
@@ -40,13 +40,13 @@ pub(super) fn run(directory: &Path, args: &[OsString]) -> Result<(), IssueError>
             Ok(())
         }
         Command::Manuscript { path, action } => {
-            act(&root, &manuscript::read(&directory.join(path))?, action)
+            act(&root, &Document::read(&directory.join(path))?, action)
         }
         Command::State { source, url } => {
             let (id, created_at) = match source {
                 IdentitySource::File(path) => {
-                    let draft = manuscript::read(&directory.join(path))?;
-                    (draft.id, Some(draft.created_at))
+                    let identity = Document::read(&directory.join(path))?.publication_identity()?;
+                    (identity.id, Some(identity.created_at))
                 }
                 IdentitySource::Id(id) => (ManuscriptId::parse(id)?, None),
             };
@@ -78,16 +78,16 @@ fn publication_state(
     print_json(&json!({"id":name, "status":status, "issue":issue}))
 }
 
-fn act(root: &Path, draft: &Manuscript, action: Action) -> Result<(), IssueError> {
-    let name = draft.id.as_str();
+fn act(root: &Path, document: &Document, action: Action) -> Result<(), IssueError> {
+    let draft = document.public_draft()?;
     let form = Form::load(root)?;
     let (fields, mode) =
-        sections::public_fields(&form, &draft.title, &draft.issue_type, &draft.description)?;
+        sections::public_fields(&form, &draft.title, &draft.issue_type, draft.description)?;
     let version = mode.resolve(root, fields.version_field())?;
     let input = Input::from_fields(&fields, &form, &version)?;
     match action {
         Action::Prepare => print_json(&json!({
-            "status":"prepared", "id":name, "title":input.title, "type":input.issue_type,
+            "status":"prepared", "title":input.title, "type":input.issue_type,
             "type_verified":false, "priority":draft.priority, "version_mode":version.mode(), "version_remote_verified":false,
             "body":input.render(&form)
         })),
@@ -95,7 +95,7 @@ fn act(root: &Path, draft: &Manuscript, action: Action) -> Result<(), IssueError
             let repository = git::repository(root)?;
             let candidates = Github::new(root, &repository).search(&input)?;
             print_json(&json!({
-                "status":"searched", "id":name, "repository":repository.slug(),
+                "status":"searched", "repository":repository.slug(),
                 "candidates":candidates, "limit":SEARCH_LIMIT, "scope":"open_and_closed"
             }))
         }
@@ -103,6 +103,7 @@ fn act(root: &Path, draft: &Manuscript, action: Action) -> Result<(), IssueError
             choose_new,
             confirmed_not_created,
         } => {
+            let identity = document.publication_identity()?;
             let repository = git::repository(root)?;
             let request = publish::Request {
                 input: &input,
@@ -116,12 +117,9 @@ fn act(root: &Path, draft: &Manuscript, action: Action) -> Result<(), IssueError
                 choose_new,
                 confirmed_not_created,
             };
-            let record = LockedRecord::open(root, &draft.id, Some(&draft.created_at))?;
-            report_created(
-                publish::create(root, &repository, record, &request)?,
-                name,
-                &repository,
-            )
+            let record = LockedRecord::open(root, &identity.id, Some(&identity.created_at))?;
+            let decision = publish::create(root, &repository, record, &request)?;
+            report_created(decision, identity.id.as_str(), &repository)
         }
     }
 }
