@@ -10,7 +10,7 @@ Verdantor 是一款用 Rust 实现的体素沙盒游戏，围绕探索、改造�
 cargo run --locked -p client
 ```
 
-要查看启动参数，用 `cargo run --locked -p client -- --help`。验证改动时，按受影响的包依次执行 `cargo xtask verify-package -p <包> --path <仓库相对路径>`；涉及静态约定时，再执行 `cargo xtask static-check [-p <包>]`。
+要查看启动参数，用 `cargo run --locked -p client -- --help`。验证改动时，按受影响的包依次执行 `cargo xtask verify-package -p <package> --path <workspace-relative-path>`；涉及静态约定时，再执行 `cargo xtask static-check [-p <package>]`。
 
 仓库约定与协作规范见 [AGENTS.md](AGENTS.md)。公开事项可直接填写 GitHub Issue 表单，也可用 `cargo issue` 预览、查重和发布 Markdown 文稿。
 
