@@ -93,3 +93,33 @@ mdbook build verdantor-book && pagefind --site target/mdbook/verdantor-book
 完成并验证的原子单元按已授权范围本地提交；提交前确认暂存区仅包含该单元，并执行 `git diff --cached --check`。实现者提交自己负责的单元，主代理提交自己负责的跨单元集成单元。提交授权不包含 push、PR 或发布；三者分别授权和执行，不串成一条命令。提交采用 Conventional Commits，description 使用中文。
 
 程序与项目书分别管理版本。只在用户进入提交准备阶段时，按完整提交差异整理版本与变更日志。`0.x` 阶段设计变更提升次版本，文字与链接修正提升修订号。项目书日志只保留当前确定版本的变更，历次变化由 Git 保存。
+
+## 可选开发工具
+
+- **Backlog.md** 用于管理本地事项。已安装时，新会话先运行 `backlog instructions overview`；创建、执行或收尾任务前，按操作类型阅读对应指南，并用 `backlog` 命令维护任务及其元数据。新工作树通过 `cargo issue backlog init` 接入共享目录；未启用本地工作流时，沿用本仓库的 Issues 协作规则。
+
+工具生成的原生说明保留原文与标记；仓库补充说明写在区块之外。
+
+<!-- BACKLOG.MD GUIDELINES START -->
+<!-- backlog.md-instructions-version: 1.57.4 -->
+<CRITICAL_INSTRUCTION>
+
+## Backlog.md Workflow
+
+This project uses Backlog.md for task and project management.
+
+**At the beginning of each conversation in this project, run `backlog instructions overview` before answering or taking action. Re-read it only if you have not read it yet in the current conversation.**
+
+Use the overview to decide whether to search, read, create, or update Backlog tasks.
+
+Before task lifecycle actions, read the matching detailed guide:
+- `backlog instructions task-creation` before creating or splitting tasks
+- `backlog instructions task-execution` before planning, changing status or assignee, adding a plan or implementation notes, or implementing task work
+- `backlog instructions task-finalization` before checking acceptance criteria, writing final summaries, or moving tasks to terminal statuses
+
+Use `backlog <command> --help` before running unfamiliar commands. Help shows options, fields, and examples.
+
+Do not edit Backlog task, draft, document, decision, or milestone markdown files directly. Use the `backlog` CLI so metadata, relationships, and history stay consistent.
+
+</CRITICAL_INSTRUCTION>
+<!-- BACKLOG.MD GUIDELINES END -->
