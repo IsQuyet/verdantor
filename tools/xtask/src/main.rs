@@ -3,7 +3,6 @@
 mod ast_grep;
 mod command;
 mod error;
-mod issues;
 mod profiling;
 mod source_loc;
 mod workspace_package;

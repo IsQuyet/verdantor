@@ -85,39 +85,6 @@ impl Running {
         Ok(output)
     }
 
-    pub(crate) fn terminate_root(&mut self, timeout: Duration) -> Result<ExitStatus, String> {
-        if let Some(status) = self.try_wait().map_err(|error| self.failure(&error))? {
-            return Ok(status);
-        }
-        // 测试要模拟父 CLI 中断后外部发送继续完成；仅终止根进程，保留外层整树所有权供 finish/Drop 回收。
-        if let Err(error) = self.child.inner_mut().start_kill() {
-            if let Some(status) = self
-                .try_wait()
-                .map_err(|wait_error| self.failure(&wait_error))?
-            {
-                return Ok(status);
-            }
-            return Err(self.failure(&error));
-        }
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(status) = self.try_wait().map_err(|error| self.failure(&error))? {
-                return Ok(status);
-            }
-            if Instant::now() >= deadline {
-                let (stdout, stderr) = self.read_output();
-                return Err(format!(
-                    "{} root did not exit within {timeout:?}; command: {}; stdout: {}; stderr: {}",
-                    self.stage,
-                    self.command,
-                    String::from_utf8_lossy(&stdout),
-                    String::from_utf8_lossy(&stderr)
-                ));
-            }
-            thread::sleep(POLL_INTERVAL);
-        }
-    }
-
     fn output(&self, status: ExitStatus) -> Output {
         let (stdout, stderr) = self.read_output();
         Output {

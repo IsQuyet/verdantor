@@ -6,7 +6,7 @@ use std::{
 
 use crate::error::TaskError;
 
-const USAGE: &str = "cargo xtask verify-package -p <package> --path <workspace-relative-path>...\ncargo xtask static-check [-p|--package <package>]\ncargo xtask ast-grep [-p|--package <package>]\ncargo xtask source-loc [-p|--package <package>]\ncargo xtask profile doctor|run|capture --help\ncargo xtask issue export|index|close|reopen|prepare|search|create|link --help";
+const USAGE: &str = "cargo xtask verify-package -p <package> --path <workspace-relative-path>...\ncargo xtask static-check [-p|--package <package>]\ncargo xtask ast-grep [-p|--package <package>]\ncargo xtask source-loc [-p|--package <package>]\ncargo xtask profile doctor|run|capture --help";
 
 #[derive(Debug, Eq, PartialEq)]
 struct CommandSpec {
@@ -24,7 +24,6 @@ enum Task {
     AstGrep(Option<OsString>),
     SourceLoc(Option<OsString>),
     Profile(Vec<OsString>),
-    Issue(Vec<OsString>),
 }
 
 pub(super) fn run(args: &[OsString]) -> Result<(), TaskError> {
@@ -46,12 +45,6 @@ pub(super) fn run(args: &[OsString]) -> Result<(), TaskError> {
         Task::SourceLoc(package) => crate::source_loc::run(&workspace_root(), package.as_deref())
             .map_err(TaskError::SourceLoc),
         Task::Profile(args) => crate::profiling::run(&workspace_root(), &args),
-        Task::Issue(args) => {
-            let directory = std::env::current_dir().map_err(|error| {
-                TaskError::Issue(format!("读取 Issue 命令的当前目录失败：{error}"))
-            })?;
-            crate::issues::run(&directory, &args)
-        }
     }
 }
 
@@ -81,7 +74,6 @@ fn parse(args: &[OsString]) -> Result<Task, TaskError> {
         Some("verify-package") => parse_verify_package(&args[1..]),
         Some("static-check") => parse_optional_package(&args[1..], Task::StaticCheck),
         Some("profile") => Ok(Task::Profile(args[1..].to_vec())),
-        Some("issue") => Ok(Task::Issue(args[1..].to_vec())),
         Some("ast-grep") => parse_optional_package(&args[1..], Task::AstGrep),
         Some("source-loc") => parse_optional_package(&args[1..], Task::SourceLoc),
         _ => Err(TaskError::InvalidInput(USAGE)),
