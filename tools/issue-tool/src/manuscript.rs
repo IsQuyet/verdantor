@@ -35,7 +35,7 @@ pub(super) struct Manuscript {
 
 pub(super) fn template(form: &Form) -> String {
     format!(
-        "---\nid: {}\ntitle: ''\ntype: task\npriority: ''\n---\n\n{DESCRIPTION}\n\n{BEGIN}\n{}{END}\n",
+        "---\nid: {}\ntitle: ''\ntype: task\npriority: ''\n---\n\n{DESCRIPTION}\n\n{BEGIN}\n{}{END}\n\n## 本地记录\n\n",
         ManuscriptId::new().as_str(),
         sections::template(form)
     )

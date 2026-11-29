@@ -87,7 +87,7 @@ fn malformed_public_region_fails_closed() {
     }
 }
 
-// 生成的独立稿具有不同的稳定 ID，填入表单项后可预览、发布并按该 ID 查到关联。
+// 独立稿可按稳定 ID 发布和查询，模板预留的本地记录始终留在原稿。
 #[test]
 fn standalone_template_is_a_fillable_manuscript() {
     let fixture = Fixture::new("ok");
@@ -105,13 +105,16 @@ fn standalone_template_is_a_fillable_manuscript() {
         .unwrap();
     assert!(id.starts_with("DRAFT-"));
     assert_ne!(template.lines().nth(1), generate().lines().nth(1));
+    assert!(template.ends_with("\n## 本地记录\n\n"));
+    assert!(!template.contains("<!-- COMMENTS:"));
     let filled = template
         .replace("title: ''", "title: '独立文稿'")
         .replace("## 发现方式\n\n", "## 发现方式\n\n代码检查\n\n")
         .replace("## 验证程度\n\n", "## 验证程度\n\n已稳定复现或确认\n\n")
         .replace("## 描述\n\n", "## 描述\n\n手写内容。\n\n");
+    let filled = format!("{filled}- 恢复线索：DONOTEXPORT\n");
     let path = fixture.tools.join("standalone.md");
-    fs::write(&path, filled).unwrap();
+    fs::write(&path, &filled).unwrap();
     let run = |action: &str| {
         output_json(
             &fixture
@@ -126,11 +129,16 @@ fn standalone_template_is_a_fillable_manuscript() {
     assert_eq!(preview["id"], id);
     assert_eq!(preview["title"], "独立文稿");
     assert_eq!(preview["type"], "Task");
-    assert!(preview["body"].as_str().unwrap().contains("手写内容。"));
+    let preview_body = preview["body"].as_str().unwrap();
+    assert!(preview_body.contains("手写内容。"));
+    assert!(!preview_body.contains("DONOTEXPORT"));
     assert_eq!(run("status")["status"], "pending");
     assert!(!fixture.repository.join(".git/xtask").exists());
     let published = run("create");
     assert_eq!(published["status"], "created_and_verified");
+    let sent_body = fs::read_to_string(fixture.tools.join("body")).unwrap();
+    assert!(!sent_body.contains("DONOTEXPORT"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), filled);
     let linked = fixture
         .command()
         .args(["status", "--id", id])

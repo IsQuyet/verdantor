@@ -13,7 +13,7 @@
 
 文件头的 `priority` 可省略或留空。填写时（例如 Backlog 的 `priority: high`），发布工具按目标仓库启用的原生 `Priority` 单选项匹配，英文大小写不限，并在创建后回读核验。已有 Issue 的优先级由 GitHub 管理。
 
-工具只提取 `## Description` 标题下 `<!-- SECTION:DESCRIPTION:BEGIN -->` 和 `<!-- SECTION:DESCRIPTION:END -->` 之间的公开表单章节。评论、实施笔记、引用与最终总结留在公开区域之外。协作者需要的材料应写入公开章节，以便脱离本地记录独立理解和复核。
+工具只提取 `## Description` 标题下 `<!-- SECTION:DESCRIPTION:BEGIN -->` 和 `<!-- SECTION:DESCRIPTION:END -->` 之间的公开表单章节。独立稿在结束标记之后预留「本地记录」，可写发现者、恢复线索等，也可以留空。评论、实施笔记、引用与最终总结同样留在公开区域之外。协作者需要的材料应写入公开章节，以便脱离本地记录独立理解和复核。
 
 源码或测试事项在「相关版本」填写 `commit: <完整提交哈希>`；程序或构建版本填写 `actual: <版本>`；无版本关联时留空。查重、发布和关联需要已登录且具备相应权限的 GitHub CLI，并以当前仓库的 `origin` 为目标。发布前还会核验目标仓库能取得关联提交。
 
@@ -33,5 +33,5 @@
 
 - **浏览和编辑**：运行 `backlog browser`，打开它显示的本机地址；也可运行 `backlog board` 查看终端看板。使用 Web 表单或 CLI 修改可保留元数据并启用并发检查。
 - **登记**：先用 `backlog search <关键词>` 查已有事项，再用 `backlog task create <标题> --type bug --description <Markdown>` 新建；登记时可留空尚未查明的信息。
-- **收录手写稿**：将标题、公开正文章节及适用的类型和优先级传给 `backlog task create`。Backlog 会生成任务 ID、创建时间和原生 Markdown 文件；独立稿的 `DRAFT-…` 只用于发布追踪。若原稿已发布，用 `cargo issue link --input <Backlog 任务文件> --url <已有 Issue URL>` 保存新任务与已有 Issue 的关联。
+- **收录手写稿**：将标题、公开正文章节及适用的类型和优先级传给 `backlog task create`。Backlog 会生成任务 ID、创建时间和原生 Markdown 文件；独立稿的 `DRAFT-…` 只用于发布追踪。「本地记录」有内容时，用 `backlog task edit <任务 ID> --comment <本地记录>` 转存，由 Backlog 记录评论的实际写入时间；原发现时间如需保留，写在评论正文里。若原稿已发布，用 `cargo issue link --input <Backlog 任务文件> --url <已有 Issue URL>` 保存新任务与已有 Issue 的关联。
 - **留档**：使用 Backlog 的评论功能记录发现者与会话恢复线索，验收结论放在最终总结或评论。评论区可由 Backlog 在写入评论时生成，生成独立稿时无须预建。已解决事项可标为 `Done` 或归档，原任务身份继续用于查询发布事务。
