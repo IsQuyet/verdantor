@@ -4,4 +4,4 @@ mod model;
 mod store;
 
 pub(super) use model::State;
-pub(super) use store::{LockedRecord, backlog_state};
+pub(super) use store::{LockedRecord, state};

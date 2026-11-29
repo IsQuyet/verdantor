@@ -11,13 +11,6 @@ fn main() {
     let executable = env::current_exe().unwrap();
     let root = executable.parent().unwrap();
     let args: Vec<_> = env::args().skip(1).collect();
-    if executable.file_stem().unwrap() == "backlog" {
-        assert_eq!(args, ["task", "view", "TASK-1", "--json"]);
-        assert!(env::var_os("BACKLOG_CWD").is_none());
-        assert!(Path::new("backlog.config.yml").is_file());
-        print!("{}", fs::read_to_string(root.join("task-view.json")).unwrap());
-        return;
-    }
     let mode = fs::read_to_string(root.join("mode")).unwrap();
     if executable.file_stem().unwrap() == "git" {
         proxy_git(root, &args, &mode);

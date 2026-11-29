@@ -1,0 +1,156 @@
+use std::fs;
+use std::ops::Range;
+use std::path::Path;
+
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use serde::Deserialize;
+
+use crate::error::IssueError;
+use crate::form::{self, Form};
+use crate::identity::ManuscriptId;
+use crate::sections;
+
+const DESCRIPTION: &str = "## Description";
+const BEGIN: &str = "<!-- SECTION:DESCRIPTION:BEGIN -->";
+const END: &str = "<!-- SECTION:DESCRIPTION:END -->";
+
+#[derive(Deserialize)]
+struct Header {
+    id: String,
+    title: String,
+    #[serde(rename = "type")]
+    issue_type: String,
+    created_date: Option<String>,
+}
+
+pub(super) struct Manuscript {
+    pub(super) id: ManuscriptId,
+    pub(super) created_at: String,
+    pub(super) title: String,
+    pub(super) issue_type: String,
+    pub(super) description: String,
+}
+
+pub(super) fn template(form: &Form) -> String {
+    format!(
+        "---\nid: {}\ntitle: ''\ntype: task\n---\n\n{DESCRIPTION}\n\n{BEGIN}\n{}{END}\n",
+        ManuscriptId::new().as_str(),
+        sections::template(form)
+    )
+}
+
+pub(super) fn read(path: &Path) -> Result<Manuscript, IssueError> {
+    let document = fs::read_to_string(path).map_err(|error| {
+        IssueError::Issue(format!("读取事项文稿 {} 失败：{error}", path.display()))
+    })?;
+    parse(document.trim_start_matches('\u{feff}'))
+        .map_err(|error| IssueError::Issue(format!("事项文稿 {} 无效：{error}", path.display())))
+}
+
+fn parse(document: &str) -> Result<Manuscript, IssueError> {
+    let (yaml, content) = frontmatter(document)?;
+    let header: Header = serde_saphyr::from_str(yaml).map_err(|_| {
+        IssueError::Issue("YAML 文件头无效，请检查 id、title、type 和 created_date".into())
+    })?;
+    let id = ManuscriptId::parse(&header.id)?;
+    let created_at = match (header.created_date, id.is_generated()) {
+        (None, true) => String::new(),
+        (Some(value), false) => {
+            form::single_line(&value, "created_date")?;
+            value
+        }
+        (None, false) => {
+            return Err(IssueError::Issue(
+                "任务 ID 必须保留原始 created_date".into(),
+            ));
+        }
+        (Some(_), true) => {
+            return Err(IssueError::Issue(
+                "模板生成的文稿 ID 不使用 created_date".into(),
+            ));
+        }
+    };
+    Ok(Manuscript {
+        id,
+        created_at,
+        title: header.title,
+        issue_type: header.issue_type,
+        description: description(content)?.into(),
+    })
+}
+
+fn frontmatter(document: &str) -> Result<(&str, &str), IssueError> {
+    let invalid = || IssueError::Issue("文件必须以完整的 `---` YAML 文件头开始".into());
+    let (first, rest) = document.split_once('\n').ok_or_else(invalid)?;
+    if first.trim_end_matches('\r') != "---" {
+        return Err(invalid());
+    }
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end_matches(['\r', '\n']) == "---" {
+            return Ok((&rest[..offset], &rest[offset + line.len()..]));
+        }
+        offset += line.len();
+    }
+    Err(invalid())
+}
+
+fn description(content: &str) -> Result<&str, IssueError> {
+    let mut depth = 0;
+    let mut heading = None;
+    let mut begin = None;
+    let mut end = None;
+    // 只认 Markdown 顶层标记。代码围栏、引用和列表中的相同文本都属于正文。
+    for (event, span) in Parser::new(content).into_offset_iter() {
+        match event {
+            Event::Start(Tag::HtmlBlock) | Event::End(TagEnd::HtmlBlock) => {}
+            Event::Start(tag) => {
+                if depth == 0
+                    && matches!(tag, Tag::Heading { .. })
+                    && content[span.clone()].trim_end_matches(['\r', '\n']) == DESCRIPTION
+                {
+                    unique(&mut heading, span)?;
+                }
+                depth += 1;
+            }
+            Event::End(_) => depth -= 1,
+            Event::Html(_) if depth == 0 => {
+                match content[span.clone()].trim_end_matches(['\r', '\n']) {
+                    BEGIN => unique(&mut begin, span)?,
+                    END => unique(&mut end, span)?,
+                    comment
+                        if begin.is_some()
+                            && end.is_none()
+                            && (comment.starts_with("<!-- SECTION:")
+                                || comment.starts_with("<!-- COMMENTS:")) =>
+                    {
+                        return Err(IssueError::Issue(
+                            "公开 Description 包含其他区域的标记".into(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if let (Some(heading), Some(begin), Some(end)) = (heading, begin, end)
+        && heading.end <= begin.start
+        && begin.end <= end.start
+        && content[heading.end..begin.start].trim().is_empty()
+    {
+        return Ok(&content[begin.end..end.start]);
+    }
+    Err(IssueError::Issue(
+        "需要一个边界完整的 `## Description` 公开区域；请使用 `cargo issue template`".into(),
+    ))
+}
+
+fn unique(slot: &mut Option<Range<usize>>, span: Range<usize>) -> Result<(), IssueError> {
+    if slot.replace(span).is_some() {
+        return Err(IssueError::Issue(
+            "公开 Description 的标题或边界重复".into(),
+        ));
+    }
+    Ok(())
+}

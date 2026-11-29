@@ -13,7 +13,7 @@ cargo xtask verify-package -p <package> --path <workspace-relative-path>
 ```
 
 - 仓库约定与协作规范见 [AGENTS.md](AGENTS.md)。
-- 本地 Issue 用 Backlog.md 管理；运行 `cargo issue --help` 查看工作树接入与 GitHub 发布命令。
+- 公开事项可直接使用 GitHub Issue 表单。运行 `cargo issue --help` 查看 Markdown 校验与发布命令；需要本地看板时可选用 Backlog.md。
 
 ## 项目书构建
 

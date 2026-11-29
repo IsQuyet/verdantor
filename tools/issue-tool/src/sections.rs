@@ -32,7 +32,7 @@ pub(super) fn public_fields(
     let prefix_end = ranges.first().map_or(markdown.len(), |range| range.start);
     if !markdown[..prefix_end].trim().is_empty() {
         return Err(IssueError::Issue(
-            "Backlog 描述须从公开表单章节开始；可用 issue backlog template 生成章节".into(),
+            "Description 须从公开表单章节开始；可用 cargo issue template 生成".into(),
         ));
     }
     for (i, range) in ranges.iter().enumerate() {
@@ -53,7 +53,7 @@ pub(super) fn public_fields(
         let value = markdown[range.end..end].trim_matches(['\r', '\n']);
         let value = if value.trim().is_empty() { "" } else { value };
         if sections.insert(field.id.clone(), value.into()).is_some() {
-            return Err(IssueError::Issue(format!("Backlog 公开章节重复：{label}")));
+            return Err(IssueError::Issue(format!("公开章节重复：{label}")));
         }
     }
     let mode = match sections.get_mut("version") {
@@ -79,7 +79,7 @@ fn headings(markdown: &str) -> Result<Vec<Range<usize>>, IssueError> {
                     match level {
                         HeadingLevel::H1 => {
                             return Err(IssueError::Issue(
-                                "Backlog 描述的公开章节使用二级标题；章节内可用三级或更深标题"
+                                "Description 的公开章节使用二级标题；章节内可用三级或更深标题"
                                     .into(),
                             ));
                         }
@@ -102,7 +102,7 @@ fn public_type(value: &str) -> Result<&'static str, IssueError> {
         "feature" => Ok("Feature"),
         "task" => Ok("Task"),
         _ => Err(IssueError::Issue(
-            "公开事项的 Backlog Type 请选 bug、feature 或 task".into(),
+            "公开事项的 type 请选 bug、feature 或 task".into(),
         )),
     }
 }

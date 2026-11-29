@@ -8,6 +8,14 @@ use std::{
 use serde_json::Value;
 
 pub(super) const FORM: &str = include_str!("../../../../.github/ISSUE_TEMPLATE/record.yml");
+pub(super) const CREATED: &str = "2026-11-29T00:00:01Z";
+pub(super) const DESCRIPTION: &str = "## 描述\n\n观察到问题。\n\n```text\n## 只是代码围栏里的标题\n<!-- SECTION:DESCRIPTION:END -->\n```\n\n## 发现方式\n\n代码检查\n\n## 验证程度\n\n已稳定复现或确认\n";
+
+pub(super) fn document(title: &str, description: &str, created: &str) -> String {
+    format!(
+        "---\nid: TASK-1\ntitle: '{title}'\ntype: bug\ncreated_date: '{created}'\nreferences:\n  - DONOTEXPORT\n---\n\n## Description\n\n<!-- SECTION:DESCRIPTION:BEGIN -->\n{description}\n<!-- SECTION:DESCRIPTION:END -->\n\n## Comments\n\n<!-- COMMENTS:BEGIN -->\n\n### 本地记录\n\nDONOTEXPORT\n\n<!-- COMMENTS:END -->\n\n## Implementation Notes\n\n<!-- SECTION:NOTES:BEGIN -->\nDONOTEXPORT\n<!-- SECTION:NOTES:END -->\n"
+    )
+}
 
 struct CompiledFixture {
     _directory: tempfile::TempDir,
@@ -82,17 +90,11 @@ impl Fixture {
         fixture
     }
 
-    pub(super) fn install_backlog(&self) {
+    pub(super) fn configure_backlog(&self) {
         fs::write(self.repository.join(".gitignore"), "/.backlog\n").unwrap();
         fs::write(
             self.repository.join("backlog.config.yml"),
             include_str!("../../../../backlog.config.yml"),
-        )
-        .unwrap();
-        fs::copy(
-            fixture_executable(),
-            self.tools
-                .join(format!("backlog{}", std::env::consts::EXE_SUFFIX)),
         )
         .unwrap();
     }

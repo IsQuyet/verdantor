@@ -63,16 +63,6 @@ pub(crate) fn detach(root: &Path) -> Result<Paths, IssueError> {
     Ok(paths)
 }
 
-pub(crate) fn require_link(root: &Path) -> Result<(), IssueError> {
-    let paths = paths(root)?;
-    if !linked(&paths)? {
-        return Err(IssueError::Issue(
-            "当前工作树尚未连接 Backlog 共享目录，请执行 cargo issue init".into(),
-        ));
-    }
-    Ok(())
-}
-
 fn paths(root: &Path) -> Result<Paths, IssueError> {
     let config = root.join("backlog.config.yml");
     let bytes =

@@ -1,92 +1,98 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::cli::{Action, Command};
-use super::{cli, client, sections, setup};
+use crate::cli::{self, Action, Command, IdentitySource};
 use crate::error::IssueError;
 use crate::form::Form;
 use crate::github::Github;
-use crate::identity::BacklogId;
+use crate::identity::{ManuscriptId, Repository};
 use crate::input::{Input, Submission};
 use crate::limits::SEARCH_LIMIT;
 use crate::local::{self, LockedRecord, State};
-use crate::{git, publish};
+use crate::manuscript::{self, Manuscript};
+use crate::{backlog, git, publish, sections};
 
-pub(crate) fn run(directory: &Path, args: &[OsString]) -> Result<(), IssueError> {
-    match cli::parse(args)? {
-        Command::Help => {
-            println!("{}", cli::USAGE);
-            Ok(())
-        }
-        Command::Init => {
-            let paths = setup::initialize(&git::root(directory)?)?;
+pub(super) fn run(directory: &Path, args: &[OsString]) -> Result<(), IssueError> {
+    let command = cli::parse(args)?;
+    if matches!(command, Command::Help) {
+        println!("{}", cli::USAGE);
+        return Ok(());
+    }
+    let root = git::root(directory)?;
+    match command {
+        Command::Help => Ok(()),
+        Command::BacklogInit => {
+            let paths = backlog::initialize(&root)?;
             print_json(
                 &json!({"status":"initialized", "checkout":paths.checkout, "shared":paths.shared}),
             )
         }
-        Command::Detach => {
-            let paths = setup::detach(&git::root(directory)?)?;
+        Command::BacklogDetach => {
+            let paths = backlog::detach(&root)?;
             print_json(
                 &json!({"status":"detached", "checkout":paths.checkout, "shared":paths.shared}),
             )
         }
         Command::Template => {
-            let form = Form::load(&git::root(directory)?)?;
-            print!("{}", sections::template(&form));
+            print!("{}", manuscript::template(&Form::load(&root)?));
             Ok(())
         }
-        Command::Task { id, action } => {
-            task(&git::root(directory)?, &BacklogId::parse(id)?, action)
+        Command::Manuscript { path, action } => {
+            act(&root, &manuscript::read(&directory.join(path))?, action)
+        }
+        Command::State { source, url } => {
+            let (id, created_at) = match source {
+                IdentitySource::File(path) => {
+                    let draft = manuscript::read(&directory.join(path))?;
+                    (draft.id, Some(draft.created_at))
+                }
+                IdentitySource::Id(id) => (ManuscriptId::parse(id)?, None),
+            };
+            publication_state(&root, &id, created_at.as_deref(), url)
         }
     }
 }
 
-fn task(root: &Path, id: &BacklogId, action: Action<'_>) -> Result<(), IssueError> {
-    let task = client::view(root, id)?;
+fn publication_state(
+    root: &Path,
+    id: &ManuscriptId,
+    created_at: Option<&str>,
+    url: Option<&str>,
+) -> Result<(), IssueError> {
     let name = id.as_str();
-    let created_at = &task.created_at;
-    if matches!(action, Action::Status) {
-        let state = local::backlog_state(root, id, created_at)?;
-        let (status, issue) = match &state {
-            State::Pending => ("pending", None),
-            State::Publishing { known, .. } => ("publishing", known.as_ref()),
-            State::Linked { issue } => ("linked", Some(issue)),
-        };
-        return print_json(
-            &json!({"id":name, "status":status, "issue":issue, "archived":task.archived}),
-        );
-    }
-    let repository = git::repository(root)?;
-    if let Action::Link(url) = action {
+    if let Some(url) = url {
+        let repository = git::repository(root)?;
         repository.issue_number(url)?;
-        let record = LockedRecord::open_backlog(root, id, created_at)?;
+        let record = LockedRecord::open(root, id, created_at)?;
         let issue = publish::link(root, &repository, record, url)?;
         return print_json(&json!({"status":"linked", "id":name, "issue":issue}));
     }
-    if task.archived && matches!(action, Action::Create { .. }) {
-        return Err(IssueError::Issue(
-            "Backlog 事项已归档，请先恢复再发布".into(),
-        ));
-    }
+    let state = local::state(root, id, created_at)?;
+    let (status, issue) = match &state {
+        State::Pending => ("pending", None),
+        State::Publishing { known, .. } => ("publishing", known.as_ref()),
+        State::Linked { issue } => ("linked", Some(issue)),
+    };
+    print_json(&json!({"id":name, "status":status, "issue":issue}))
+}
+
+fn act(root: &Path, draft: &Manuscript, action: Action) -> Result<(), IssueError> {
+    let name = draft.id.as_str();
     let form = Form::load(root)?;
-    let (fields, mode) = sections::public_fields(
-        &form,
-        &task.title,
-        task.issue_type.as_deref().unwrap_or_default(),
-        &task.description,
-    )?;
+    let (fields, mode) =
+        sections::public_fields(&form, &draft.title, &draft.issue_type, &draft.description)?;
     let version = mode.resolve(root, fields.version_field())?;
     let input = Input::from_fields(&fields, &form, &version)?;
     match action {
         Action::Prepare => print_json(&json!({
-            "status":"prepared", "id":name, "repository":repository.slug(),
-            "title":input.title, "type":input.issue_type, "type_verified":false,
-            "version_mode":version.mode(), "version_remote_verified":false,
+            "status":"prepared", "id":name, "title":input.title, "type":input.issue_type,
+            "type_verified":false, "version_mode":version.mode(), "version_remote_verified":false,
             "body":input.render(&form)
         })),
         Action::Search => {
+            let repository = git::repository(root)?;
             let candidates = Github::new(root, &repository).search(&input)?;
             print_json(&json!({
                 "status":"searched", "id":name, "repository":repository.slug(),
@@ -97,6 +103,7 @@ fn task(root: &Path, id: &BacklogId, action: Action<'_>) -> Result<(), IssueErro
             choose_new,
             confirmed_not_created,
         } => {
+            let repository = git::repository(root)?;
             let request = publish::Request {
                 input: &input,
                 submission: Submission {
@@ -108,18 +115,20 @@ fn task(root: &Path, id: &BacklogId, action: Action<'_>) -> Result<(), IssueErro
                 choose_new,
                 confirmed_not_created,
             };
-            let record = LockedRecord::open_backlog(root, id, created_at)?;
-            let result = publish::create(root, &repository, record, &request)?;
-            report_created(result, name, &repository)
+            let record = LockedRecord::open(root, &draft.id, Some(&draft.created_at))?;
+            report_created(
+                publish::create(root, &repository, record, &request)?,
+                name,
+                &repository,
+            )
         }
-        Action::Status | Action::Link(_) => unreachable!("本地状态和关联在解析正文前处理"),
     }
 }
 
 fn report_created(
     decision: publish::Decision,
     id: &str,
-    repository: &crate::identity::Repository,
+    repository: &Repository,
 ) -> Result<(), IssueError> {
     match decision {
         publish::Decision::Candidates(candidates) => {
@@ -136,7 +145,7 @@ fn report_created(
     }
 }
 
-fn print_json(value: &serde_json::Value) -> Result<(), IssueError> {
+fn print_json(value: &Value) -> Result<(), IssueError> {
     let json = serde_json::to_string_pretty(value)
         .map_err(|error| IssueError::Issue(format!("序列化 Issue 结果失败：{error}")))?;
     println!("{json}");

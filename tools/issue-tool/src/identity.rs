@@ -83,11 +83,26 @@ impl IssueIdentity {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct BacklogId(String);
+pub(super) struct ManuscriptId(String);
 
-impl BacklogId {
+impl ManuscriptId {
+    pub(super) fn new() -> Self {
+        Self(format!("DRAFT-{:X}", uuid::Uuid::new_v4().simple()))
+    }
+
+    pub(super) fn is_generated(&self) -> bool {
+        self.0
+            .strip_prefix("DRAFT-")
+            .is_some_and(|suffix| suffix.len() == 32 && uuid::Uuid::try_parse(suffix).is_ok())
+    }
+
     pub(super) fn parse(value: &str) -> Result<Self, IssueError> {
-        if let Some((prefix, number)) = value.split_once('-')
+        let id = Self(value.to_ascii_uppercase());
+        if id.is_generated() {
+            return Ok(id);
+        }
+        if value.len() <= 96
+            && let Some((prefix, number)) = value.split_once('-')
             && !prefix.is_empty()
             && prefix.bytes().all(|byte| byte.is_ascii_alphabetic())
             && number.split('.').all(|part| {
@@ -96,10 +111,10 @@ impl BacklogId {
                     && part.bytes().any(|byte| byte != b'0')
             })
         {
-            return Ok(Self(value.to_ascii_uppercase()));
+            return Ok(id);
         }
         Err(IssueError::Issue(
-            "请使用完整 Backlog 任务 ID，例如 TASK-12".into(),
+            "事项标识无效，请使用模板生成的标识或完整任务 ID，例如 TASK-12".into(),
         ))
     }
 

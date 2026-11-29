@@ -8,11 +8,11 @@ use fs2::FileExt;
 
 use super::{
     State,
-    model::{BacklogStamp, FORMAT_VERSION, Record},
+    model::{FORMAT_VERSION, ManuscriptStamp, Record},
 };
 use crate::error::IssueError;
 use crate::git;
-use crate::identity::{BacklogId, IssueIdentity};
+use crate::identity::{IssueIdentity, ManuscriptId};
 
 pub(crate) struct LockedRecord {
     path: PathBuf,
@@ -22,25 +22,31 @@ pub(crate) struct LockedRecord {
 }
 
 impl LockedRecord {
-    pub(crate) fn open_backlog(
+    pub(crate) fn open(
         root: &Path,
-        id: &BacklogId,
-        created_at: &str,
+        id: &ManuscriptId,
+        created_at: Option<&str>,
     ) -> Result<Self, IssueError> {
-        let directory = backlog_directory(root)?;
+        let directory = journal_directory(root)?;
         create_directory(&directory)?;
         let lock = lock(&directory, id.as_str())?;
-        let path = backlog_path(&directory, id);
-        let record = if let Some(record) = read_backlog(&path, id, created_at)? {
+        let path = journal_path(&directory, id);
+        let record = if let Some(record) = read_record(&path, id, created_at)? {
             record
         } else {
-            let stamp = BacklogStamp {
-                task_id: id.as_str().into(),
+            let created_at = created_at.ok_or_else(|| {
+                IssueError::Issue(format!(
+                    "事项 {} 没有既有发布事务；首次关联请传入 --input",
+                    id.as_str()
+                ))
+            })?;
+            let stamp = ManuscriptStamp {
+                id: id.as_str().into(),
                 created_at: created_at.into(),
             };
             let record = Record {
                 format_version: FORMAT_VERSION,
-                backlog: stamp,
+                manuscript: stamp,
                 state: State::Pending,
             };
             save(&directory, &path, &record)?;
@@ -85,7 +91,7 @@ impl LockedRecord {
     pub(crate) fn replace(&mut self, state: State) -> Result<(), IssueError> {
         let next = Record {
             format_version: FORMAT_VERSION,
-            backlog: self.record.backlog.clone(),
+            manuscript: self.record.manuscript.clone(),
             state,
         };
         next.validate()?;
@@ -95,44 +101,54 @@ impl LockedRecord {
     }
 }
 
-pub(crate) fn backlog_state(
+pub(crate) fn state(
     root: &Path,
-    id: &BacklogId,
-    created_at: &str,
+    id: &ManuscriptId,
+    created_at: Option<&str>,
 ) -> Result<State, IssueError> {
-    let path = backlog_path(&backlog_directory(root)?, id);
-    Ok(read_backlog(&path, id, created_at)?.map_or(State::Pending, |record| record.state))
+    let path = journal_path(&journal_directory(root)?, id);
+    match read_record(&path, id, created_at)? {
+        Some(record) => Ok(record.state),
+        None if created_at.is_some() => Ok(State::Pending),
+        None => Err(IssueError::Issue(format!(
+            "事项 {} 没有既有发布事务",
+            id.as_str()
+        ))),
+    }
 }
 
-fn backlog_directory(root: &Path) -> Result<PathBuf, IssueError> {
+fn journal_directory(root: &Path) -> Result<PathBuf, IssueError> {
+    // 沿用已发布事项的事务路径；名称不会参与文稿发现或目录检查。
     Ok(storage_directory(root)?.join("backlog"))
 }
 
-fn backlog_path(directory: &Path, id: &BacklogId) -> PathBuf {
+fn journal_path(directory: &Path, id: &ManuscriptId) -> PathBuf {
     directory.join(format!("{}.json", id.as_str()))
 }
 
-fn read_backlog(
+fn read_record(
     path: &Path,
-    id: &BacklogId,
-    created_at: &str,
+    id: &ManuscriptId,
+    created_at: Option<&str>,
 ) -> Result<Option<Record>, IssueError> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(IssueError::Issue(format!(
-                "读取 Backlog 发布事务 {} 失败：{error}",
+                "读取事项发布事务 {} 失败：{error}",
                 id.as_str()
             )));
         }
     };
     let record: Record = serde_json::from_slice(&bytes).map_err(|error| {
-        IssueError::Issue(format!("Backlog 发布事务 {} 损坏：{error}", id.as_str()))
+        IssueError::Issue(format!("事项发布事务 {} 损坏：{error}", id.as_str()))
     })?;
-    if record.backlog.task_id != id.as_str() || record.backlog.created_at != created_at {
+    if record.manuscript.id != id.as_str()
+        || created_at.is_some_and(|value| record.manuscript.created_at != value)
+    {
         return Err(IssueError::Issue(format!(
-            "Backlog 任务 {} 与原发布身份不一致，已保留原事务，请使用新的任务 ID",
+            "事项 {} 与原发布身份不一致，已保留原事务",
             id.as_str()
         )));
     }
@@ -198,7 +214,7 @@ fn save(directory: &Path, path: &Path, record: &Record) -> Result<(), IssueError
     result.map_err(|error| {
         IssueError::Issue(format!(
             "原子保存发布事务 {} 失败：{error}",
-            record.backlog.task_id
+            record.manuscript.id
         ))
     })
 }

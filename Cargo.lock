@@ -2954,6 +2954,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "tempfile",
+ "uuid",
 ]
 
 [[package]]

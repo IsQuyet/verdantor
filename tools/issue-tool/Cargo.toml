@@ -17,6 +17,7 @@ serde.workspace = true
 serde-saphyr = "2.2.0"
 serde_json.workspace = true
 tempfile.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 
 [[test]]
 name = "contracts"

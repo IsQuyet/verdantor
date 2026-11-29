@@ -26,8 +26,9 @@ pub(crate) enum State {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct BacklogStamp {
-    pub(super) task_id: String,
+pub(super) struct ManuscriptStamp {
+    #[serde(rename = "task_id")]
+    pub(super) id: String,
     pub(super) created_at: String,
 }
 
@@ -35,7 +36,9 @@ pub(super) struct BacklogStamp {
 #[serde(deny_unknown_fields)]
 pub(super) struct Record {
     pub(super) format_version: u32,
-    pub(super) backlog: BacklogStamp,
+    // 保持原记录在换用文件入口后仍能拦截重复发送。
+    #[serde(rename = "backlog")]
+    pub(super) manuscript: ManuscriptStamp,
     pub(super) state: State,
 }
 
