@@ -13,12 +13,12 @@ parry3d-f64.workspace = true
 space = { path = "../space" }
 thiserror.workspace = true
 voxel = { path = "../voxel" }
+world-state = { path = "../world-state" }
 
 [dev-dependencies]
 blake3.workspace = true
 content = { path = "../content" }
 uuid.workspace = true
-world-state = { path = "../world-state" }
 
 [lints]
 workspace = true

@@ -7,7 +7,8 @@ use parry3d_f64::{
     shape::{Cuboid, Shape, TriMesh},
 };
 use space::{CHUNK_EDGE_I32, ChunkKey};
-use voxel::ChunkIndex;
+use voxel::{ChunkIndex, ColumnKind, Lookup};
+use world_state::ChunkSnapshot;
 
 use crate::{
     Contact, Hit, QueryError, Surface,
@@ -80,6 +81,27 @@ impl TerrainChunk {
     #[must_use]
     pub fn is_prepared_from(&self, source: &InteractionGeometry) -> bool {
         std::ptr::eq(self.source.as_ref(), source)
+    }
+
+    /// 核对本索引依赖的完整方块列和曲面实际读取，使用同一运行中已确认的快照版本。
+    ///
+    /// 调用方须提供权威或已确认版本，不能给预测编辑后的私有快照套用正式版本号。
+    #[must_use]
+    pub fn matches_confirmed<'a>(
+        &self,
+        mut lookup: impl FnMut(ChunkKey) -> Lookup<&'a ChunkSnapshot>,
+    ) -> bool {
+        let hard = self.source.hard_source();
+        let Lookup::Known(current) = lookup(hard.key()) else {
+            return false;
+        };
+        let block = ColumnKind::Block.index();
+        current.key() == hard.key()
+            && current.changed_at().run() == hard.changed_at().run()
+            && current.generation() == hard.generation()
+            && current.data().content().id() == hard.data().content().id()
+            && current.column_versions()[block] == hard.column_versions()[block]
+            && self.source.natural().sources().matches(lookup)
     }
 
     pub(crate) fn cast(
