@@ -7,6 +7,7 @@ mod generation;
 mod lifecycle;
 mod motion_runtime;
 mod movement;
+mod picking;
 mod runtime;
 
 pub use config::{ServerConfig, TickBudget};

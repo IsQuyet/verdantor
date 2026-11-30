@@ -5,12 +5,16 @@ use crossbeam_channel::TryRecvError;
 use edit::EditCommand;
 use net::{EditOutcome, EditRejectReason, SessionId};
 use rayon::ThreadPool;
-use replication::{EditDispatch, EditTicket, ServerSessions, map_edit_publish_error};
+use replication::{EditDispatch, EditTicket, PickDispatch, ServerSessions, map_edit_publish_error};
 use storage::{CommitPackage, ReserveError, SaveHandle};
 use world::{EditPublishError, FrozenWorldEdit, Residency, WorldEditCandidate};
 use worldgen::Generator;
 
-use crate::ServerFault;
+use crate::{
+    ServerFault,
+    motion_runtime::MotionRuntime,
+    picking::{FrozenPick, PickProof},
+};
 
 const QUEUE: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 const INPUT_BYTES: usize = 64 << 20;
@@ -22,29 +26,42 @@ struct Work {
     frozen: FrozenWorldEdit,
     ticket: EditTicket,
     retried: bool,
+    selection: Option<SelectionWork>,
     #[cfg(test)]
     gate: Option<tests::WorkerGate>,
+}
+
+enum SelectionWork {
+    Verify(Box<FrozenPick>),
+    Recheck(PickProof),
 }
 
 struct Prepared {
     result: Result<WorldEditCandidate, EditPublishError>,
     retried: bool,
+    pick: Option<PickProof>,
 }
 
 impl ComputeTask for Work {
     type Scratch = ();
-    type Output = Option<Prepared>;
+    type Output = Option<Result<Prepared, EditRejectReason>>;
 
     fn execute(self, (): &mut ()) -> Self::Output {
-        let result = prepare(self.frozen, self.ticket, "worker", self.retried);
+        let proof = match self.selection {
+            Some(SelectionWork::Verify(frozen)) => frozen.verify().map(Some),
+            Some(SelectionWork::Recheck(proof)) => Ok(Some(proof)),
+            None => Ok(None),
+        };
+        let prepared = proof.map(|pick| Prepared {
+            result: prepare(self.frozen, self.ticket, "worker", self.retried),
+            retried: self.retried,
+            pick,
+        });
         #[cfg(test)]
         if let Some(gate) = self.gate {
             gate.before_report(self.ticket);
         }
-        Some(Prepared {
-            result,
-            retried: self.retried,
-        })
+        Some(prepared)
     }
 
     fn cancel(self) -> Self::Output {
@@ -57,6 +74,12 @@ pub(crate) struct EditScheduler {
     last_admitted: Option<SessionId>,
     #[cfg(test)]
     gate: Option<tests::WorkerGate>,
+}
+
+pub(crate) struct EditGate<'a> {
+    pub(crate) save: Option<&'a SaveHandle>,
+    pub(crate) motion: &'a MotionRuntime,
+    pub(crate) draining: bool,
 }
 
 struct EditTick {
@@ -93,27 +116,26 @@ impl EditScheduler {
         world: &mut Residency<G>,
         budget: usize,
         clock: &mut impl FnMut() -> Instant,
-        save: Option<&SaveHandle>,
-        draining: bool,
+        gate: &EditGate<'_>,
     ) {
         // 满载时，普通轮转继续分配请求预算；后台优先次序留到确有空位的轮次。
         // 优先权只使用一次：若本轮没有后台接纳，下一轮从普通请求起点继续扫描。
-        let after = if !draining && self.executor.remaining() > 0 {
+        let after = if !gate.draining && self.executor.remaining() > 0 {
             self.last_admitted.take()
         } else {
             None
         };
         let mut tick = EditTick::default();
-        sessions.receive_requests_with_dispatch(
+        sessions.receive_requests_with_picks(
             world,
             budget,
             clock,
             after,
-            |world, ticket, command| {
-                if draining {
+            |world, ticket, command, picked| {
+                if gate.draining {
                     rejected(EditRejectReason::Backpressure)
                 } else {
-                    self.dispatch(world, ticket, command, save, &mut tick)
+                    self.dispatch(world, ticket, command, picked.as_ref(), gate, &mut tick)
                 }
             },
         );
@@ -124,16 +146,28 @@ impl EditScheduler {
         world: &mut Residency<G>,
         ticket: EditTicket,
         command: &EditCommand,
-        save: Option<&SaveHandle>,
+        picked: Option<&PickDispatch<'_>>,
+        gate: &EditGate<'_>,
         tick: &mut EditTick,
     ) -> EditDispatch {
         if tick.requests == 0 {
             return rejected(EditRejectReason::Backpressure);
         }
         tick.requests -= 1;
-        if save.is_some_and(|save| save.status().fault.is_some()) {
+        if gate.save.is_some_and(|save| save.status().fault.is_some()) {
             return rejected(EditRejectReason::SaveFault);
         }
+        let selection = if let Some(picked) = picked {
+            if self.executor.remaining() == 0 {
+                return rejected(EditRejectReason::Backpressure);
+            }
+            match FrozenPick::capture(world, gate.motion, ticket.session(), picked) {
+                Ok(frozen) => Some(SelectionWork::Verify(Box::new(frozen))),
+                Err(reason) => return rejected(reason),
+            }
+        } else {
+            None
+        };
         let frozen = match world.freeze_edit(*command) {
             Ok(frozen) => frozen,
             Err(error) => return rejected(error.kind().into()),
@@ -141,16 +175,20 @@ impl EditScheduler {
         let (samples, roots) = frozen.work_upper_bound();
         let samples = samples.max(1);
         // 任一完整邻域可能需要接触裁剪，即使只写一格也交给计算池。
-        if roots == 0 && samples <= SYNC_SAMPLES_PER_EDIT && samples <= tick.sync_samples {
+        if selection.is_none()
+            && roots == 0
+            && samples <= SYNC_SAMPLES_PER_EDIT
+            && samples <= tick.sync_samples
+        {
             tick.sync_samples -= samples;
             EditDispatch::Ready(publish(
                 world,
                 prepare(frozen, ticket, "owner", false),
-                save,
+                gate.save,
                 ticket,
             ))
         } else {
-            let dispatch = self.submit(ticket, frozen, false);
+            let dispatch = self.submit(ticket, frozen, false, selection);
             if matches!(dispatch, EditDispatch::Deferred) {
                 self.last_admitted = Some(ticket.session());
             }
@@ -158,8 +196,18 @@ impl EditScheduler {
         }
     }
 
-    fn submit(&self, ticket: EditTicket, frozen: FrozenWorldEdit, retried: bool) -> EditDispatch {
-        if frozen.payload_bytes() > INPUT_BYTES {
+    fn submit(
+        &self,
+        ticket: EditTicket,
+        frozen: FrozenWorldEdit,
+        retried: bool,
+        selection: Option<SelectionWork>,
+    ) -> EditDispatch {
+        let pick_bytes = match &selection {
+            Some(SelectionWork::Verify(frozen)) => frozen.payload_bytes(),
+            Some(SelectionWork::Recheck(_)) | None => 0,
+        };
+        if frozen.payload_bytes().saturating_add(pick_bytes) > INPUT_BYTES {
             return rejected(EditRejectReason::Capacity);
         }
         let task = TaskInput::new(
@@ -168,6 +216,7 @@ impl EditScheduler {
                 frozen,
                 ticket,
                 retried,
+                selection,
                 #[cfg(test)]
                 gate: self.gate.clone(),
             },
@@ -188,17 +237,39 @@ impl EditScheduler {
     ) -> Result<(), ServerFault> {
         match self.executor.try_receive() {
             Ok(TaskEvent::Completed { key, output }) => {
+                let pick_current = match output.as_ref() {
+                    Some(Ok(prepared)) => prepared.pick.as_ref().is_none_or(|pick| {
+                        pick.is_current(world, |source| sessions.edit_allows(key, source))
+                    }),
+                    _ => true,
+                };
                 sessions.complete_edit(key, world, |world, command| {
-                    let Some(Prepared { result, retried }) = output else {
-                        return rejected(EditRejectReason::Backpressure);
+                    let Prepared {
+                        result,
+                        retried,
+                        pick,
+                    } = match output {
+                        Some(Ok(prepared)) => prepared,
+                        Some(Err(reason)) => return rejected(reason),
+                        None => return rejected(EditRejectReason::Backpressure),
                     };
+                    if !pick_current {
+                        return rejected(EditRejectReason::PreconditionFailed);
+                    }
                     let outcome = publish(world, result, save, key);
                     if !draining
                         && !retried
                         && outcome == EditOutcome::Rejected(EditRejectReason::Conflict)
                     {
                         match world.freeze_edit(*command) {
-                            Ok(frozen) => return self.submit(key, frozen, true),
+                            Ok(frozen) => {
+                                return self.submit(
+                                    key,
+                                    frozen,
+                                    true,
+                                    pick.map(SelectionWork::Recheck),
+                                );
+                            }
                             Err(error) => return rejected(error.kind().into()),
                         }
                     }
@@ -291,16 +362,18 @@ mod tests {
 
     use content::{CompiledContent, ContentChunk, ContentRuleError, PackSource, compile};
     use crossbeam_channel::{Receiver, Sender, bounded};
-    use edit::{EditMode, EditShape, OpId, Precondition, SphereBrush};
+    use edit::{EditContent, EditMode, EditShape, OpId, Precondition, SphereBrush};
+    use interaction::Action;
     use net::{
-        ClientControl, ClientTransport, InterestCapacity, InterestRequest, InterestVersion,
-        LocalClient, LocalLimits, QueueLimits, ReceiveLimits, ServerControl, SubscriptionId,
-        local_connection,
+        ClientControl, ClientTransport, EditAim, InterestCapacity, InterestRequest,
+        InterestVersion, LocalClient, LocalLimits, PickIntent, QueueLimits, ReceiveLimits,
+        ServerControl, SubscriptionId, local_connection,
     };
+    use query::{PickedContent, VoxelPick};
     use rayon::ThreadPoolBuilder;
     use replication::{AdmissionGuard, AuditLimits, CacheLimits, InterestLimits, SessionLimits};
-    use space::{ChunkKey, RegionId, SpaceId, WorldPos};
-    use voxel::{ChunkData, ChunkIndex, VoxelSample};
+    use space::{ChunkKey, Frame, RegionId, SpaceId, WorldPos};
+    use voxel::{ChunkData, ChunkIndex, ColumnKind, Lookup, VoxelSample};
     use world::ResidencyLimits;
     use world_state::{GenerationId, RunEpoch, WorldId, WorldRun};
     use worldgen::DensityBounds;
@@ -395,18 +468,59 @@ mod tests {
         }
     }
 
+    fn subscribe(peer: &mut Peer, radius: u32, halo: u32, chunks: u64) {
+        peer.client
+            .try_send(ClientControl::Subscribe {
+                subscription: SubscriptionId::new(peer.id, NonZeroU64::MIN),
+                request: InterestRequest::new(
+                    InterestVersion::new(NonZeroU64::MIN),
+                    ChunkKey::containing(peer.center),
+                    radius,
+                    halo,
+                    0,
+                    0,
+                    InterestCapacity::new(chunks, chunks, chunks),
+                ),
+            })
+            .unwrap();
+    }
+
+    fn local_limits(bytes: NonZeroUsize) -> LocalLimits {
+        let queue = QueueLimits {
+            messages: NonZeroUsize::new(32).unwrap(),
+            bytes,
+        };
+        LocalLimits {
+            requests: queue,
+            control: queue,
+            chunks: queue,
+        }
+    }
+
+    fn test_content() -> Arc<CompiledContent> {
+        let pack = PackSource::parse(
+            include_str!("../../../content/verdantor.base/manifest.json"),
+            include_str!("../../../content/verdantor.base/definitions.json"),
+        )
+        .unwrap();
+        Arc::new(compile(&[pack]).unwrap())
+    }
+
+    fn open_gate(motion: &MotionRuntime) -> EditGate<'_> {
+        EditGate {
+            save: None,
+            motion,
+            draining: false,
+        }
+    }
+
     fn connected_world() -> (
         Residency<Air>,
         Arc<CompiledContent>,
         ServerSessions,
         [Peer; 3],
     ) {
-        let pack = PackSource::parse(
-            include_str!("../../../content/verdantor.base/manifest.json"),
-            include_str!("../../../content/verdantor.base/definitions.json"),
-        )
-        .unwrap();
-        let content = Arc::new(compile(&[pack]).unwrap());
+        let content = test_content();
         let run = WorldRun {
             world: WorldId::new(uuid::Uuid::from_u128(1)),
             epoch: RunEpoch::FIRST,
@@ -442,32 +556,12 @@ mod tests {
         let admission = AdmissionGuard::new(three).unwrap();
         let acceptor = admission.acceptor();
         let peers = [12, 140, 268].map(|x| {
-            let queue = QueueLimits {
-                messages: NonZeroUsize::new(32).unwrap(),
-                bytes: RECEIVE.owned_bytes,
-            };
-            let (mut client, server) = local_connection(LocalLimits {
-                requests: queue,
-                control: queue,
-                chunks: queue,
-            });
+            let (client, server) = local_connection(local_limits(RECEIVE.owned_bytes));
             let id = acceptor.accept(server).unwrap().session();
             let center = WorldPos::new(SpaceId(1), [x, 12, 12]);
-            client
-                .try_send(ClientControl::Subscribe {
-                    subscription: SubscriptionId::new(id, NonZeroU64::MIN),
-                    request: InterestRequest::new(
-                        InterestVersion::new(NonZeroU64::MIN),
-                        ChunkKey::containing(center),
-                        0,
-                        0,
-                        0,
-                        0,
-                        InterestCapacity::new(1, 1, 1),
-                    ),
-                })
-                .unwrap();
-            Peer { client, id, center }
+            let mut peer = Peer { client, id, center };
+            subscribe(&mut peer, 0, 0, 1);
+            peer
         });
         sessions.accept_queued(&admission.control());
         for _ in 0..3 {
@@ -481,11 +575,172 @@ mod tests {
         (world, content, sessions, peers)
     }
 
+    fn player_world(center: ChunkKey) -> (Residency<Air>, ServerSessions, Peer) {
+        let run = WorldRun {
+            world: WorldId::new(uuid::Uuid::from_u128(2)),
+            epoch: RunEpoch::FIRST,
+        };
+        let count = NonZeroUsize::new(125).unwrap();
+        let bytes = NonZeroUsize::new(64 << 20).unwrap();
+        let one = NonZeroUsize::MIN;
+        let mut world = Residency::new(
+            run,
+            Arc::new(Air(test_content())),
+            ResidencyLimits {
+                max_interest_work: count,
+                max_in_flight: count,
+                max_resident_chunks: count,
+                max_resident_bytes: bytes,
+            },
+        );
+        let mut sessions = ServerSessions::new(SessionLimits {
+            connections: one,
+            subscriptions_per_connection: one,
+            interest: InterestLimits {
+                max_display_radius: 1,
+                max_retention_extra: 0,
+                max_input_halo: 1,
+            },
+            held_chunks_per_subscription: count,
+            receive: RECEIVE,
+            pending_payload_bytes: bytes,
+            batch_max_age: WAIT,
+            audit: AuditLimits::for_capacity(count, WAIT).unwrap(),
+            cache: CacheLimits::for_capacity(count, WAIT).unwrap(),
+        });
+        let admission = AdmissionGuard::new(one).unwrap();
+        let (client, server) = local_connection(local_limits(bytes));
+        let id = admission
+            .acceptor()
+            .accept_local_player(server)
+            .unwrap()
+            .session();
+        sessions.accept_queued(&admission.control());
+        let mut peer = Peer {
+            client,
+            id,
+            center: center.origin(),
+        };
+        subscribe(&mut peer, 1, 1, 125);
+        sessions.receive_requests(&mut world, 8, &mut Instant::now);
+        let jobs = world.load_requests(count.get()).unwrap();
+        assert_eq!(jobs.len(), count.get());
+        for job in jobs {
+            world.complete(job.run(&mut ())).unwrap();
+        }
+        (world, sessions, peer)
+    }
+
+    fn wait_for_outcome(
+        scheduler: &EditScheduler,
+        world: &mut Residency<Air>,
+        sessions: &mut ServerSessions,
+        peer: &mut Peer,
+    ) -> EditOutcome {
+        let start = Instant::now();
+        loop {
+            scheduler.finish_one(sessions, world, None, false).unwrap();
+            sessions.supply(world, 16, &mut Instant::now);
+            if let Some((_, outcome)) = peer.outcomes().first() {
+                return *outcome;
+            }
+            assert!(start.elapsed() < WAIT, "宿主没有回报权威选取结果");
+            std::thread::yield_now();
+        }
+    }
+
+    // 背景准备时另一块新增的遮挡必须使旧点击失效，清除遮挡后同一视线可以正常编辑。
+    #[test]
+    fn picked_edit_rechecks_occlusion_before_the_publication_barrier() {
+        let target = WorldPos::new(SpaceId(1), [20, 16, 16]);
+        let occluder = WorldPos::new(SpaceId(1), [33, 16, 16]);
+        let root = ChunkKey::containing(target);
+        let (mut world, mut sessions, mut peer) = player_world(root);
+        let (mut scheduler, ready, release) = gated_scheduler();
+        let motion = MotionRuntime::new(world.run_id(), None);
+        let gate = open_gate(&motion);
+        let stone = world.content().block_id("verdantor:stone_cube").unwrap();
+        let place = |pos| {
+            EditCommand::place_voxel(
+                OpId::FIRST,
+                pos,
+                EditContent::Block(stone),
+                Precondition::None,
+            )
+        };
+        let reserve = |_, _: &[_]| Ok::<_, std::convert::Infallible>(());
+        world.apply_edit(&place(target), reserve).unwrap().unwrap();
+        let click = |op_id| ClientControl::SubmitPickedEdit {
+            op_id,
+            intent: Box::new(PickIntent {
+                aim: EditAim::LocalCamera {
+                    frame: Frame::from(root),
+                    eye: [34.5, 16.5, 16.5],
+                    direction: [-1.0, 0.0, 0.0],
+                },
+                expected: VoxelPick {
+                    target,
+                    content: PickedContent::Block(stone),
+                    place: Some(target.checked_offset([1, 0, 0]).unwrap()),
+                },
+                action: Action::RemoveCell,
+            }),
+        };
+        peer.client.try_send(click(OpId::FIRST)).unwrap();
+        scheduler.receive_requests(&mut sessions, &mut world, 8, &mut Instant::now, &gate);
+        assert_eq!(ready.recv_timeout(WAIT).unwrap().session(), peer.id);
+        world
+            .apply_edit(&place(occluder), reserve)
+            .unwrap()
+            .unwrap();
+        let at = world.published_at();
+        release.send_timeout((), WAIT).unwrap();
+        assert_eq!(
+            wait_for_outcome(&scheduler, &mut world, &mut sessions, &mut peer),
+            EditOutcome::Rejected(EditRejectReason::PreconditionFailed)
+        );
+        assert_eq!(world.published_at(), at);
+        assert!(
+            matches!(world.sample(target), Lookup::Known(sample) if sample.sample().block == stone)
+        );
+        assert!(
+            matches!(world.sample(occluder), Lookup::Known(sample) if sample.sample().block == stone)
+        );
+        world
+            .apply_edit(
+                &EditCommand::remove_voxel(
+                    OpId::FIRST,
+                    occluder,
+                    ColumnKind::Block,
+                    Precondition::None,
+                ),
+                reserve,
+            )
+            .unwrap()
+            .unwrap();
+        peer.client
+            .try_send(click(OpId::FIRST.next().unwrap()))
+            .unwrap();
+        scheduler.receive_requests(&mut sessions, &mut world, 8, &mut Instant::now, &gate);
+        assert_eq!(ready.recv_timeout(WAIT).unwrap().session(), peer.id);
+        release.send_timeout((), WAIT).unwrap();
+        assert!(matches!(
+            wait_for_outcome(&scheduler, &mut world, &mut sessions, &mut peer),
+            EditOutcome::Applied { .. }
+        ));
+        assert!(
+            matches!(world.sample(target), Lookup::Known(sample) if sample.sample() == VoxelSample::AIR)
+        );
+        scheduler.shutdown().unwrap();
+    }
+
     // 容量为二且每三 tick 只回收一份回报时，持续重试的第三个会话须拿到下一空位。
     #[test]
     fn periodic_worker_completions_admit_the_third_session() {
         let (mut world, content, mut sessions, mut peers) = connected_world();
         let (mut scheduler, ready, release) = gated_scheduler();
+        let motion = MotionRuntime::new(world.run_id(), None);
+        let gate = open_gate(&motion);
         let ids = peers.each_ref().map(|peer| peer.id);
         let mut op_id = OpId::FIRST;
         let mut first_c_grant = None;
@@ -494,14 +749,7 @@ mod tests {
             for peer in &mut peers {
                 peer.brush(&content, op_id);
             }
-            scheduler.receive_requests(
-                &mut sessions,
-                &mut world,
-                8,
-                &mut Instant::now,
-                None,
-                false,
-            );
+            scheduler.receive_requests(&mut sessions, &mut world, 8, &mut Instant::now, &gate);
             assert_eq!(scheduler.executor.accepted(), 2, "tick {tick}");
             assert_eq!(scheduler.executor.remaining(), 0, "tick {tick}");
             if tick == 0 {
@@ -549,14 +797,15 @@ mod tests {
     fn a_vacant_slot_does_not_pin_the_request_budget_to_a_sync_sender() {
         let (mut world, content, mut sessions, [mut a, mut b, mut c]) = connected_world();
         let (mut scheduler, ready, release) = gated_scheduler();
+        let motion = MotionRuntime::new(world.run_id(), None);
+        let gate = open_gate(&motion);
         let mut receive = |scheduler: &mut EditScheduler| {
             scheduler.receive_requests(
                 &mut sessions,
                 &mut world,
                 REQUESTS_PER_TICK,
                 &mut Instant::now,
-                None,
-                false,
+                &gate,
             );
             sessions.supply(&mut world, 16, &mut Instant::now);
         };

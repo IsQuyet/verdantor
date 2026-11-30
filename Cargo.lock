@@ -2893,6 +2893,8 @@ dependencies = [
  "content",
  "crossbeam-channel",
  "edit",
+ "interaction",
+ "mesh",
  "net",
  "query",
  "rayon",

@@ -24,7 +24,7 @@ use worldgen::Generator;
 use crate::{
     DrainStatus, GenerationEvent, GenerationExecutor, ServerConfig, ServerExit, ServerExitReason,
     ServerFault, SubmitRejected,
-    editing::EditScheduler,
+    editing::{EditGate, EditScheduler},
     lifecycle::{DrainControl, RuntimeHandles},
     motion_runtime::MotionRuntime,
 };
@@ -120,8 +120,11 @@ where
             residency,
             self.config.tick.requests_per_connection.get(),
             &mut clock,
-            save,
-            drain_epoch.is_some(),
+            &EditGate {
+                save,
+                motion: &self.motion,
+                draining: drain_epoch.is_some(),
+            },
         );
         // 先消费控制流中的取消与兴趣变化，再尝试发布同一 tick 收到的后台回报。
         self.edits

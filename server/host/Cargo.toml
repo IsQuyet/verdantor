@@ -29,6 +29,8 @@ character = { path = "../../crates/character" }
 compute = { path = "../../crates/compute" }
 crossbeam-channel.workspace = true
 edit = { path = "../../crates/edit" }
+interaction = { path = "../../crates/interaction" }
+mesh = { path = "../../crates/mesh" }
 net = { path = "../../crates/net" }
 query = { path = "../../crates/query" }
 rayon.workspace = true
@@ -37,6 +39,7 @@ space = { path = "../../crates/space" }
 storage = { path = "../storage" }
 thiserror.workspace = true
 tracing = { workspace = true, optional = true }
+voxel = { path = "../../crates/voxel" }
 world = { path = "../world" }
 world-state = { path = "../../crates/world-state" }
 worldgen = { path = "../worldgen" }
@@ -47,7 +50,6 @@ content = { path = "../../crates/content" }
 tempfile.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
-voxel = { path = "../../crates/voxel" }
 
 [[test]]
 name = "generation"

@@ -67,6 +67,18 @@ impl MotionRuntime {
         }
     }
 
+    pub(crate) const fn enabled(&self) -> bool {
+        self.setup.is_some()
+    }
+
+    pub(crate) fn adopted_pose(&self, session: SessionId) -> Option<Pose> {
+        self.actors
+            .get(&session)?
+            .state
+            .latest()
+            .map(|snapshot| snapshot.pose)
+    }
+
     pub(crate) fn advance<G: Generator + 'static>(
         &mut self,
         sessions: &mut ServerSessions,
