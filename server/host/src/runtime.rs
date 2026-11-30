@@ -1,4 +1,5 @@
 use std::{
+    num::NonZeroU64,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -25,6 +26,7 @@ use crate::{
     ServerFault, SubmitRejected,
     editing::EditScheduler,
     lifecycle::{DrainControl, RuntimeHandles},
+    motion_runtime::MotionRuntime,
 };
 
 struct Persistence {
@@ -38,6 +40,8 @@ where
     G::Scratch: Send,
 {
     config: ServerConfig,
+    tick: NonZeroU64,
+    motion: MotionRuntime,
     executor: Option<GenerationExecutor<G>>,
     edits: EditScheduler,
     persistence: Option<Persistence>,
@@ -169,11 +173,15 @@ where
                 }
             }
         }
+        // 在本 tick 的编辑发布与区块安装完成后，按同一权威地形切点推进运动。
+        self.motion
+            .advance(&mut self.sessions, residency, self.tick);
         self.sessions.supply(
             residency,
             self.config.tick.sends_per_connection.get(),
             &mut clock,
         );
+        self.motion.retain_active(&self.sessions);
         self.deferred_count
             .store(residency.deferred_count(), Ordering::Release);
         self.sync_persistence(residency, self.drain.active_epoch(), false)?;
@@ -264,6 +272,7 @@ where
         ticks,
         drain,
         deferred_count,
+        motion,
     } = handles;
     let ticks = ticks.as_ref();
     let mut app = App::new();
@@ -284,6 +293,8 @@ where
     app.insert_resource(residency);
     app.insert_resource(Runtime {
         config: *config,
+        tick: NonZeroU64::MIN,
+        motion: MotionRuntime::new(config.run, motion),
         executor: Some(executor),
         edits: EditScheduler::new(pool),
         persistence,
@@ -304,14 +315,19 @@ where
                     ServerExitReason::Stopped
                 };
             }
+            let Some(next_tick) = ticks
+                .load(Ordering::Relaxed)
+                .checked_add(1)
+                .and_then(NonZeroU64::new)
+            else {
+                return ServerExitReason::Failed(ServerFault::ClockExhausted);
+            };
+            app.world_mut().resource_mut::<Runtime<G>>().tick = next_tick;
             app.update();
             if let Some(error) = app.world_mut().resource_mut::<Runtime<G>>().failure.take() {
                 return ServerExitReason::Failed(error);
             }
-            let Some(next_tick) = ticks.load(Ordering::Relaxed).checked_add(1) else {
-                return ServerExitReason::Failed(ServerFault::ClockExhausted);
-            };
-            ticks.store(next_tick, Ordering::Release);
+            ticks.store(next_tick.get(), Ordering::Release);
             let now = Instant::now();
             let Some(next) = deadline.checked_add(config.tick_interval) else {
                 return ServerExitReason::Failed(ServerFault::ClockExhausted);

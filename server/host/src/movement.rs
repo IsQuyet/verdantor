@@ -1,33 +1,12 @@
 use std::num::NonZeroU64;
 
 use character::{MoveError, Pose, WalkIntent, WalkOutcome, Walker};
+use net::{MotionInput, MotionSnapshot};
 use query::TerrainChunk;
 use space::ChunkKey;
 use world::Residency;
-use world_state::{CommitPoint, WorldRun};
+use world_state::WorldRun;
 use worldgen::Generator;
-
-/// 一条待采用的行走输入。编号在角色生命期内从 1 起连续递增。
-#[derive(Debug, Clone, Copy)]
-pub struct MotionInput {
-    /// 用于确认和预测回放的输入编号，不充当模拟 tick。
-    pub sequence: NonZeroU64,
-    /// 已校验的平面行走意图；位置和速度始终由权威姿势决定。
-    pub intent: WalkIntent,
-}
-
-/// 一次成功采用的权威角色运动。
-#[derive(Debug, Clone, Copy)]
-pub struct MotionSnapshot {
-    /// 移动采用后的姿势与落地状态。
-    pub pose: Pose,
-    /// 采用本次姿势的模拟 tick。
-    pub tick: NonZeroU64,
-    /// 已处理输入的连续前缀。自主或空闲步保持此前缀。
-    pub through_input: Option<NonZeroU64>,
-    /// 本步查询使用的权威地形切点；与耐久水位无关。
-    pub terrain_at: CommitPoint,
-}
 
 /// 角色在当前 tick 的推进结果。
 #[derive(Debug, Clone, Copy)]

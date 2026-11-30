@@ -5,6 +5,7 @@ mod editing;
 mod error;
 mod generation;
 mod lifecycle;
+mod motion_runtime;
 mod movement;
 mod runtime;
 
@@ -15,6 +16,8 @@ pub use generation::{
 };
 pub use lifecycle::{
     DrainStatus, ServerExit, ServerExitReason, ServerHandle, ServerShutdown,
-    spawn_persistent_server, spawn_server,
+    spawn_persistent_server, spawn_server, spawn_server_with_motion,
 };
-pub use movement::{MotionAuthority, MotionError, MotionInput, MotionSnapshot, MotionStep};
+pub use motion_runtime::MotionConfig;
+pub use movement::{MotionAuthority, MotionError, MotionStep};
+pub use net::{MotionInput, MotionSnapshot};

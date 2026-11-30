@@ -14,7 +14,7 @@ use replication::{AdmissionControl, AdmissionGuard, ServerAcceptor};
 use storage::{OpenedWorld, SaveHandle, SaveStatus};
 use worldgen::Generator;
 
-use crate::{ServerConfig, ServerFault, StartError};
+use crate::{MotionConfig, ServerConfig, ServerFault, StartError, motion_runtime::MotionSetup};
 
 /// 关闭或切世界前的非破坏性刷盘排空状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +83,7 @@ pub(crate) struct RuntimeHandles {
     pub(crate) ticks: Arc<AtomicU64>,
     pub(crate) drain: Arc<DrainControl>,
     pub(crate) deferred_count: Arc<AtomicUsize>,
+    pub(crate) motion: Option<MotionSetup>,
 }
 
 /// 整个世界运行的结束原因，连接故障通过各自回执发布。
@@ -266,7 +267,28 @@ pub fn spawn_server<G: Generator + 'static>(
 where
     G::Scratch: Send,
 {
-    spawn_inner(&config, generator, pool, None)
+    spawn_inner(&config, generator, pool, None, None)
+}
+
+/// 运行启用了会话角色的临时服务端。出生姿势由宿主指定，客户端只提交行走意图。
+///
+/// 每连接同一时刻保留一条运动请求。收到权威回执后，下一条可提交行走或静止意图。
+/// 尚未获准所需空间时拒绝请求；等待已获准的几何准备期间保留该请求。
+///
+/// # Errors
+///
+/// 宿主或行走配置无效、行走步长与 tick 间隔不符、或无法启动模拟线程时返回错误。
+pub fn spawn_server_with_motion<G: Generator + 'static>(
+    config: ServerConfig,
+    generator: Arc<G>,
+    pool: Arc<ThreadPool>,
+    motion: MotionConfig,
+) -> Result<ServerHandle, StartError>
+where
+    G::Scratch: Send,
+{
+    let motion = MotionSetup::new(motion, config.tick_interval)?;
+    spawn_inner(&config, generator, pool, None, Some(motion))
 }
 
 /// 在独立模拟线程内运行持久化服务端，接入已打开的世界存档与后台单写者保存队列。
@@ -291,7 +313,7 @@ where
     {
         return Err(StartError::InvalidConfiguration);
     }
-    spawn_inner(&config, generator, pool, Some(opened))
+    spawn_inner(&config, generator, pool, Some(opened), None)
 }
 
 fn spawn_inner<G: Generator + 'static>(
@@ -299,6 +321,7 @@ fn spawn_inner<G: Generator + 'static>(
     generator: Arc<G>,
     pool: Arc<ThreadPool>,
     opened: Option<OpenedWorld>,
+    motion: Option<MotionSetup>,
 ) -> Result<ServerHandle, StartError>
 where
     G::Scratch: Send,
@@ -322,6 +345,7 @@ where
         ticks: Arc::clone(&ticks),
         drain: Arc::clone(&drain),
         deferred_count: Arc::clone(&deferred_count),
+        motion,
     };
     let join = thread::Builder::new()
         .name("verdantor-simulation".to_owned())
