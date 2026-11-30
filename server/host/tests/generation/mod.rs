@@ -3,6 +3,7 @@
 mod connections;
 mod editing;
 mod executor;
+mod movement;
 mod persistence;
 mod persistence_drain;
 mod persistence_faults;

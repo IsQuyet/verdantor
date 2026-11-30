@@ -5,6 +5,7 @@ mod editing;
 mod error;
 mod generation;
 mod lifecycle;
+mod movement;
 mod runtime;
 
 pub use config::{ServerConfig, TickBudget};
@@ -16,3 +17,4 @@ pub use lifecycle::{
     DrainStatus, ServerExit, ServerExitReason, ServerHandle, ServerShutdown,
     spawn_persistent_server, spawn_server,
 };
+pub use movement::{MotionAuthority, MotionError, MotionInput, MotionSnapshot, MotionStep};
