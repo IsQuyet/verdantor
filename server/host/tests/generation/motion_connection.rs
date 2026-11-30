@@ -7,7 +7,10 @@ use std::{
 
 use character::{Config, Controller, Pose, WalkConfig, WalkIntent};
 use edit::{EditCommand, EditContent, EditMode, EditShape, OpId, Precondition};
-use host::{MotionConfig, ServerConfig, ServerExitReason, spawn_server_with_motion};
+use host::{
+    MotionConfig, ServerConfig, ServerExitReason, spawn_persistent_server_with_motion,
+    spawn_server_with_motion,
+};
 use net::{
     ClientControl, ClientTransport, EditOutcome, InterestCapacity, InterestRequest,
     InterestVersion, LocalClient, MotionInput, MotionRejection, MotionResponse, MotionSnapshot,
@@ -17,6 +20,7 @@ use space::{ChunkKey, Frame, SpaceId, WorldPos};
 use world_state::CommitPoint;
 use worldgen::Generator;
 
+use super::persistence::open_air_world;
 use super::support::{Gate, Release, connection, floor_source, pool, server_config, source};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -175,6 +179,42 @@ fn running_host_waits_for_geometry_and_reclaims_disconnected_character() {
     ));
 }
 
+fn publish_spawn_obstacle(
+    client: &mut LocalClient,
+    limits: ReceiveLimits,
+    stone: voxel::BlockId,
+) -> CommitPoint {
+    let obstruction = WorldPos::new(SpaceId(1), [12, 20, 12]);
+    client
+        .try_send(ClientControl::SubmitEdit(EditCommand {
+            op_id: OpId::FIRST,
+            shape: EditShape::Box {
+                min: obstruction.checked_offset([-1, 0, -1]).unwrap(),
+                size: [3, 1, 3],
+            },
+            mode: EditMode::Place(EditContent::Block(stone)),
+            precondition: Precondition::None,
+        }))
+        .unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match client.try_receive_control(limits) {
+            Ok(ServerControl::EditOutcome {
+                outcome: EditOutcome::Applied { at },
+                ..
+            }) => break at,
+            Ok(ServerControl::EditOutcome { outcome, .. }) => {
+                panic!("障碍物编辑被拒绝：{outcome:?}")
+            }
+            Ok(_) | Err(ReceiveError::Empty) => {}
+            Err(error) => panic!("等待编辑回执：{error:?}"),
+        }
+        while client.try_receive_chunk(limits).is_ok() {}
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 // 方块占据旧出生胶囊后，重连应在当前世界的安全地面采用新角色，保留已生效编辑。
 #[test]
 fn reconnect_lands_safely_after_edit_occupies_the_preferred_spawn() {
@@ -192,35 +232,8 @@ fn reconnect_lands_safely_after_edit_occupies_the_preferred_spawn() {
     // 等待几何准备与首个角色输入，确保后续编辑在已加载的权威区域进行。
     send(&mut client, 1);
     let _ = applied(&mut client, config.sessions.receive);
-    let obstruction = WorldPos::new(SpaceId(1), [12, 20, 12]);
-    client
-        .try_send(ClientControl::SubmitEdit(EditCommand {
-            op_id: OpId::FIRST,
-            shape: EditShape::Box {
-                min: obstruction.checked_offset([-1, 0, -1]).unwrap(),
-                size: [3, 1, 3],
-            },
-            mode: EditMode::Place(EditContent::Block(stone)),
-            precondition: Precondition::None,
-        }))
-        .unwrap();
+    let edit_at = publish_spawn_obstacle(&mut client, config.sessions.receive, stone);
     let deadline = Instant::now() + WAIT;
-    let edit_at = loop {
-        match client.try_receive_control(config.sessions.receive) {
-            Ok(ServerControl::EditOutcome {
-                outcome: EditOutcome::Applied { at },
-                ..
-            }) => break at,
-            Ok(ServerControl::EditOutcome { outcome, .. }) => {
-                panic!("障碍物编辑被拒绝：{outcome:?}")
-            }
-            Ok(_) | Err(ReceiveError::Empty) => {}
-            Err(error) => panic!("等待编辑回执：{error:?}"),
-        }
-        while client.try_receive_chunk(config.sessions.receive).is_ok() {}
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(1));
-    };
     drop(client);
     while receipt.end().is_none() {
         assert!(Instant::now() < deadline);
@@ -294,6 +307,59 @@ fn spawn_search_exhaustion_has_a_distinct_response() {
     );
     assert!(matches!(
         handle.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
+}
+
+// 持久宿主重开后选择的是磁盘恢复的权威地形上的落点，且首次输入属于新运行。
+#[test]
+fn reopening_persistent_host_lands_on_the_saved_edit() {
+    let (mut config, motion) = configuration();
+    let (generator, _) = floor_source(None);
+    let stone = generator
+        .content()
+        .block_id("verdantor:stone_cube")
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let world = config.run.world;
+    let opened = open_air_world(dir.path(), world, &generator, true);
+    config.run = opened.run;
+    let host = spawn_persistent_server_with_motion(
+        config,
+        Arc::clone(&generator),
+        pool(1),
+        opened,
+        motion,
+    )
+    .unwrap();
+    let (mut client, receipt) = reconnect(&host.acceptor());
+    subscribe(&mut client, receipt.session());
+    send(&mut client, 1);
+    let first = applied(&mut client, config.sessions.receive);
+    let edited = publish_spawn_obstacle(&mut client, config.sessions.receive, stone);
+    assert!(matches!(
+        host.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
+
+    let opened = open_air_world(dir.path(), world, &generator, false);
+    config.run = opened.run;
+    let restored = opened.published;
+    assert_eq!(restored.seq(), edited.seq());
+    assert_ne!(restored.run(), edited.run());
+    let host =
+        spawn_persistent_server_with_motion(config, generator, pool(1), opened, motion).unwrap();
+    let (mut client, reopened) = reconnect(&host.acceptor());
+    subscribe(&mut client, reopened.session());
+    send(&mut client, 1);
+    let landing = applied(&mut client, config.sessions.receive);
+    assert_ne!(reopened.session(), receipt.session());
+    assert_eq!(landing.terrain_at, restored);
+    assert_eq!(landing.through_input, Some(NonZeroU64::MIN));
+    assert!(landing.pose.ground_normal().is_some());
+    assert!(landing.pose.center()[1] > first.pose.center()[1] + 3.0);
+    assert!(matches!(
+        host.shutdown().wait().unwrap().reason,
         ServerExitReason::Stopped
     ));
 }

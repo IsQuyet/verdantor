@@ -18,7 +18,8 @@ pub use generation::{
 };
 pub use lifecycle::{
     DrainStatus, ServerExit, ServerExitReason, ServerHandle, ServerShutdown,
-    spawn_persistent_server, spawn_server, spawn_server_with_motion,
+    spawn_persistent_server, spawn_persistent_server_with_motion, spawn_server,
+    spawn_server_with_motion,
 };
 pub use motion_runtime::MotionConfig;
 pub use movement::{MotionAuthority, MotionError, MotionStep};

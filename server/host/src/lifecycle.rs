@@ -307,13 +307,48 @@ pub fn spawn_persistent_server<G: Generator + 'static>(
 where
     G::Scratch: Send,
 {
+    spawn_persistent(&config, generator, pool, opened, None)
+}
+
+/// 运行持久化服务端并启用会话角色。出生与行走使用已恢复和后续发布的权威地形。
+///
+/// 启动时的参考姿势应来自与存档匹配的世界配置。每次连接仍需先取得有效兴趣，
+/// 最终出生姿势由宿主在已驻留的当前地形中选择。
+///
+/// # Errors
+///
+/// 配置无效、存档身份不符、行走步长不匹配 tick 或宿主启动失败时返回错误。
+pub fn spawn_persistent_server_with_motion<G: Generator + 'static>(
+    config: ServerConfig,
+    generator: Arc<G>,
+    pool: Arc<ThreadPool>,
+    opened: OpenedWorld,
+    motion: MotionConfig,
+) -> Result<ServerHandle, StartError>
+where
+    G::Scratch: Send,
+{
+    let motion = MotionSetup::new(motion, config.tick_interval)?;
+    spawn_persistent(&config, generator, pool, opened, Some(motion))
+}
+
+fn spawn_persistent<G: Generator + 'static>(
+    config: &ServerConfig,
+    generator: Arc<G>,
+    pool: Arc<ThreadPool>,
+    opened: OpenedWorld,
+    motion: Option<MotionSetup>,
+) -> Result<ServerHandle, StartError>
+where
+    G::Scratch: Send,
+{
     if config.run != opened.run
         || opened.published.run() != config.run
         || opened.saved.point().run() != config.run
     {
         return Err(StartError::InvalidConfiguration);
     }
-    spawn_inner(&config, generator, pool, Some(opened), None)
+    spawn_inner(config, generator, pool, Some(opened), motion)
 }
 
 fn spawn_inner<G: Generator + 'static>(
