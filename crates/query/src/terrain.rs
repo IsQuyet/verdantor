@@ -74,6 +74,14 @@ impl TerrainChunk {
         self.source.hard_source().key()
     }
 
+    /// 检查求交索引是否仍绑定到指定的那份不可变交互几何。
+    ///
+    /// 即使归属和形状相同，重新绑定过快照的几何也会返回 `false`。
+    #[must_use]
+    pub fn is_prepared_from(&self, source: &InteractionGeometry) -> bool {
+        std::ptr::eq(self.source.as_ref(), source)
+    }
+
     pub(crate) fn cast(
         &self,
         probe: Probe,
