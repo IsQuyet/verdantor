@@ -12,9 +12,13 @@ pub(crate) struct CameraFrame(pub Frame);
 pub(crate) struct FlyCamera;
 
 pub(crate) fn install(app: &mut App) {
-    app.insert_resource(initial_frame());
+    let (frame, _) = world_start(spawn_in(app.world()));
+    app.insert_resource(frame);
     app.add_systems(Startup, setup);
-    app.add_systems(Update, fly.in_set(crate::runtime::ClientWork::Navigate));
+    app.add_systems(
+        Update,
+        navigate.in_set(crate::runtime::ClientWork::Navigate),
+    );
 }
 
 fn initial_frame() -> CameraFrame {
@@ -28,48 +32,67 @@ fn initial_pose() -> Transform {
     Transform::from_xyz(12.0, 18.0, 26.0).looking_at(Vec3::ZERO, Vec3::Y)
 }
 
+fn spawn_in(world: &World) -> Option<character::Pose> {
+    world
+        .get_resource::<crate::runtime::ClientRuntime>()
+        .and_then(crate::runtime::ClientRuntime::walking_spawn)
+}
+
+fn world_start(spawn: Option<character::Pose>) -> (CameraFrame, Transform) {
+    match spawn {
+        Some(spawn) => (
+            CameraFrame(spawn.frame()),
+            Transform::from_translation(crate::walk::eye(spawn)),
+        ),
+        None => (initial_frame(), initial_pose()),
+    }
+}
+
 pub(crate) fn reset_for_new_world(world: &mut World) {
-    *world.resource_mut::<CameraFrame>() = initial_frame();
+    let (frame, start) = world_start(spawn_in(world));
+    *world.resource_mut::<CameraFrame>() = frame;
     for mut pose in world
         .query_filtered::<&mut Transform, With<FlyCamera>>()
         .iter_mut(world)
     {
-        *pose = initial_pose();
+        *pose = start;
     }
     if let Some(mut motion) = world.get_resource_mut::<AccumulatedMouseMotion>() {
         motion.delta = Vec2::ZERO;
     }
 }
 
-fn setup(mut commands: Commands<'_, '_>) {
+fn setup(mut commands: Commands<'_, '_>, runtime: Option<Res<'_, crate::runtime::ClientRuntime>>) {
+    let (_, pose) = world_start(runtime.and_then(|runtime| runtime.walking_spawn()));
     commands.spawn((
         FlyCamera,
         devtools::PrimaryGameCamera,
         Camera3d::default(),
         Tonemapping::AcesFitted,
-        initial_pose(),
+        pose,
     ));
 }
 
 #[derive(SystemParam)]
-struct FlightInput<'w> {
+struct NavigationInput<'w> {
     keys: Res<'w, ButtonInput<KeyCode>>,
     buttons: Res<'w, ButtonInput<MouseButton>>,
     motion: Res<'w, AccumulatedMouseMotion>,
     policy: Res<'w, crate::input::GameInputPolicy>,
 }
 
-fn fly(
-    input: FlightInput<'_>,
+fn navigate(
+    input: NavigationInput<'_>,
     time: Res<'_, Time>,
     mut camera: Single<'_, '_, &mut Transform, With<FlyCamera>>,
     mut frame: ResMut<'_, CameraFrame>,
     runtime: Res<'_, crate::runtime::ClientRuntime>,
 ) {
-    if runtime.into_inner().smoke_active() {
+    let runtime = runtime.into_inner();
+    if runtime.smoke_active() {
         return;
     }
-    let FlightInput {
+    let NavigationInput {
         keys,
         buttons,
         motion,
@@ -89,7 +112,7 @@ fn fly(
             0.0,
         );
     }
-    if !policy.movement {
+    if !policy.movement || runtime.walking_spawn().is_some() {
         return;
     }
     let mut direction = Vec3::ZERO;

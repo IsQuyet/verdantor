@@ -9,7 +9,8 @@ use worldgen::{TerrainBindings, TerrainGenerator, TerrainParameters};
 
 use crate::{
     config::{ContentInput, Options, ThreadBudget, required_input_halo_chunks},
-    startup::{ClientConnector, ConnectAttempt, Integrated},
+    connection::{ClientConnector, ConnectAttempt},
+    startup::Integrated,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -65,6 +66,7 @@ pub(super) fn short_batch_integrated(
             chunks: queue,
         },
         client_limits(),
+        None,
     );
     let ConnectAttempt::Accepted(connection) = connector.accept(connector.begin()).unwrap() else {
         panic!("首次连接应接纳");

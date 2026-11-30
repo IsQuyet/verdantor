@@ -4,9 +4,9 @@ use replica::{ClientSession, ConnectionStatus};
 use replication::{ConnectionEnd, ConnectionReceipt};
 
 use crate::{
+    connection::{ClientConnector, ConnectAttempt, PendingConnection},
     error::RecoveryError,
     limits::{MAX_RECOVERY_ACCEPTS, RECOVERY_TIMEOUT},
-    startup::{ClientConnector, ConnectAttempt, PendingConnection},
 };
 
 struct RecoveryRound {

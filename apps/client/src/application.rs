@@ -20,10 +20,11 @@ use crate::{
         CONTENT_GPU_BYTES, CONTENT_GPU_VERSIONS, DISPLAY_BUILD_BYTES, DISPLAY_MESH_BYTES, MAX_WAIT,
         Options, SCENE_ASSET_BYTES, ThreadBudget, window_title,
     },
+    connection::ConnectedClient,
     error::StartupError,
     retirement::RetirementWorker,
     runtime::{ClientRuntime, ShutdownReport},
-    startup::{ConnectedClient, Integrated, start},
+    startup::{Integrated, start},
     world_owner::WorldOwner,
     world_switch::{self, WorldScene},
 };
@@ -163,8 +164,13 @@ fn build_and_run(
     info!(
         "显式逻辑载荷上限：CPU 显示总量 {DISPLAY_MESH_BYTES} 字节，单任务构建 {DISPLAY_BUILD_BYTES} 字节，场景独占资产 {SCENE_ASSET_BYTES} 字节，不预先分配，不表示物理内存或显存占用"
     );
+    let controls = if options.walk {
+        "WASD 行走"
+    } else {
+        "WASD 飞行，Q/E 升降"
+    };
     info!(
-        "工作线程预算：共享生成与网格 {}，Bevy {}，显示模式 {mode:?}，着色 {shading:?}。WASD/QE 移动，按住右键转向，Esc 退出",
+        "工作线程预算：共享生成与网格 {}，Bevy {}，显示模式 {mode:?}，着色 {shading:?}。{controls}，按住右键转向，Esc 退出",
         threads.shared, threads.bevy
     );
     run_app(app, report_receipt)

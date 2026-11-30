@@ -9,6 +9,7 @@ mod snapshot;
 mod state;
 #[cfg(test)]
 mod tests;
+mod walking;
 
 pub(crate) use pipeline::SceneAssetResources;
 pub(crate) use schedule::install;

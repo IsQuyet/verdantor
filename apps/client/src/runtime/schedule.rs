@@ -17,6 +17,7 @@ use super::{
     },
     smoke_gate::{scripted_navigation, smoke_ready, verify_capture},
     state::{ClientRuntime, ClientWork, GROUP},
+    walking,
 };
 
 pub(crate) fn install(app: &mut App) {
@@ -92,6 +93,15 @@ pub(crate) fn install(app: &mut App) {
         ),
     );
     app.add_systems(Update, adopt.in_set(ClientSet::Adopt));
+    app.add_systems(
+        Update,
+        walking::drive
+            .in_set(ClientWork::InWorld)
+            .after(ClientSet::Adopt)
+            .before(ClientWork::Edit)
+            .run_if(walking::enabled)
+            .run_if(crate::world_switch::world_controls),
+    );
     app.add_systems(
         Update,
         (select_mesher, demand).chain().in_set(ClientWork::Demand),

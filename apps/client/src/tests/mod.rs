@@ -17,5 +17,6 @@ mod smooth_edit;
 mod support;
 pub(crate) mod terrain;
 mod waiting;
+mod walking;
 mod world_switch;
 mod world_switch_gpu;

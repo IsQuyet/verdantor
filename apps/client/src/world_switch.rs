@@ -17,10 +17,10 @@ use replica::ClientSession;
 
 use crate::{
     config::{Options, SCENE_ASSET_BYTES},
+    connection::ConnectedClient,
     input::GameInputPolicy,
     limits::{RESTART_LOAD_TIMEOUT, SCENE_RETIREMENT_BUDGET},
     runtime::{ClientRuntime, SceneAssetResources},
-    startup::ConnectedClient,
     world_owner::{WorldClient, WorldOwner},
 };
 

@@ -17,6 +17,7 @@ use super::{
 pub(crate) struct Options {
     pub content: ContentInput,
     pub world: Option<PathBuf>,
+    pub walk: bool,
     pub smoke_frames: Option<NonZeroU32>,
     pub smoke_image: Option<PathBuf>,
     pub smoke_scenario: SmokeScenario,
@@ -35,6 +36,7 @@ impl Options {
         let mut packs = Vec::new();
         let mut compiled = None;
         let mut world = None;
+        let mut walk = false;
         let mut shading = None;
         let mut smoke = SmokeArguments::default();
         let mut diagnostics = DiagnosticsArguments::default();
@@ -62,6 +64,12 @@ impl Options {
                         return Err("--world 不能重复指定".to_owned());
                     }
                     world = Some(PathBuf::from(option_value(&mut args, "--world")?));
+                }
+                Some("--walk") => {
+                    if walk {
+                        return Err("--walk 不能重复指定".to_owned());
+                    }
+                    walk = true;
                 }
                 Some("--shading") => {
                     if shading.is_some() {
@@ -103,16 +111,12 @@ impl Options {
             }
         }
         smoke.validate()?;
-        if diagnostics.workspace && smoke.frames.is_some() {
-            return Err(
-                "--debug-ui 不能与 --smoke-frames 同时使用，网格回读验收不包含调试 UI 像素"
-                    .to_owned(),
-            );
-        }
+        validate_modes(walk, world.is_some(), &smoke, &diagnostics)?;
         let content = resolve_content(packs, compiled)?;
         Ok(Some(Self {
             content,
             world,
+            walk,
             smoke_frames: smoke.frames,
             smoke_image: smoke.image,
             smoke_scenario: smoke.scenario.unwrap_or_default(),
@@ -124,6 +128,23 @@ impl Options {
             shading: shading.unwrap_or_default(),
         }))
     }
+}
+
+fn validate_modes(
+    walk: bool,
+    persistent: bool,
+    smoke: &SmokeArguments,
+    diagnostics: &DiagnosticsArguments,
+) -> Result<(), String> {
+    if walk && (persistent || smoke.frames.is_some()) {
+        return Err("--walk 用于交互式临时世界，不能与 --world 或 --smoke-frames 同用".to_owned());
+    }
+    if diagnostics.workspace && smoke.frames.is_some() {
+        return Err(
+            "--debug-ui 不能与 --smoke-frames 同时使用，网格回读验收不包含调试 UI 像素".to_owned(),
+        );
+    }
+    Ok(())
 }
 
 /// 诊断启动控制独立解析，不让工作区 feature 限制渗入游戏与内容参数。
@@ -214,6 +235,29 @@ pub(super) fn option_value(
 mod tests {
     use super::*;
 
+    // 交互行走唯有显式选择才启用，并保留飞行冒烟和存档入口的既有行为。
+    #[test]
+    fn walking_is_an_explicit_temporary_world_mode() {
+        assert!(!Options::parse([]).unwrap().unwrap().walk);
+        assert!(
+            Options::parse([OsString::from("--walk")])
+                .unwrap()
+                .unwrap()
+                .walk
+        );
+        for args in [
+            vec!["--walk", "--world", "world"],
+            vec!["--walk", "--smoke-frames", "1"],
+            vec!["--walk", "--walk"],
+        ] {
+            assert!(
+                Options::parse(args.into_iter().map(OsString::from))
+                    .unwrap_err()
+                    .contains("--walk")
+            );
+        }
+    }
+
     // 未知或重复的显示模式参数返回明确诊断。
     #[test]
     fn unknown_or_duplicate_mesher_arguments_are_rejected() {
@@ -299,6 +343,7 @@ mod tests {
             Options {
                 content: ContentInput::Packs(vec![PathBuf::from("content/verdantor.base")]),
                 world: None,
+                walk: false,
                 smoke_frames: None,
                 smoke_image: None,
                 smoke_scenario: SmokeScenario::Stationary,

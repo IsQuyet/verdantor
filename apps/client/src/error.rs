@@ -91,6 +91,8 @@ pub(crate) enum StartupError {
     Capacity(std::num::TryFromIntError),
     Content(content_io::LoadError),
     Terrain(worldgen::MissingContent),
+    Motion(character::MoveError),
+    SpawnUnavailable,
     Io(std::io::Error),
     Pool(rayon::ThreadPoolBuildError),
     ServerConfig(ServerConfigError),
@@ -116,6 +118,8 @@ impl fmt::Display for StartupError {
             Self::Capacity(error) => write!(formatter, "启动容量无法表示：{error}"),
             Self::Content(error) => write!(formatter, "内容加载失败：{error}"),
             Self::Terrain(error) => write!(formatter, "地形装配失败：{error}"),
+            Self::Motion(error) => write!(formatter, "角色装配失败：{error}"),
+            Self::SpawnUnavailable => formatter.write_str("预定出生区域未找到地表"),
             Self::Io(error) => write!(formatter, "计算线程预算不可用：{error}"),
             Self::Pool(error) => write!(formatter, "共享计算池创建失败：{error}"),
             Self::ServerConfig(error) => write!(formatter, "宿主配置失败：{error}"),
@@ -142,6 +146,7 @@ impl std::error::Error for StartupError {
             Self::Capacity(error) => Some(error),
             Self::Content(error) => Some(error),
             Self::Terrain(error) => Some(error),
+            Self::Motion(error) => Some(error),
             Self::Io(error) | Self::RetirementWorker(error) => Some(error),
             Self::Pool(error) => Some(error),
             Self::ServerConfig(error) => Some(error),
@@ -149,7 +154,7 @@ impl std::error::Error for StartupError {
             Self::Host(error) => Some(error),
             Self::Storage(error) => Some(error),
             Self::Display(error) => Some(error),
-            Self::ConnectionFull | Self::ConnectionClosed => None,
+            Self::SpawnUnavailable | Self::ConnectionFull | Self::ConnectionClosed => None,
             Self::Shutdown { cause, .. } | Self::ShutdownContext { cause } => Some(cause),
         }
     }
@@ -158,6 +163,12 @@ impl std::error::Error for StartupError {
 impl From<std::num::TryFromIntError> for StartupError {
     fn from(error: std::num::TryFromIntError) -> Self {
         Self::Capacity(error)
+    }
+}
+
+impl From<character::MoveError> for StartupError {
+    fn from(error: character::MoveError) -> Self {
+        Self::Motion(error)
     }
 }
 
@@ -243,6 +254,7 @@ pub(crate) enum ClientConfigError {
     Capacity(std::num::TryFromIntError),
     ReceiveLimitOverflow,
     Replica(replica::ClientError),
+    Motion(replica::MotionQueueError),
 }
 
 impl fmt::Display for ClientConfigError {
@@ -251,6 +263,7 @@ impl fmt::Display for ClientConfigError {
             Self::Capacity(error) => write!(formatter, "客户端容量无法表示：{error}"),
             Self::ReceiveLimitOverflow => formatter.write_str("客户端接收额度总量溢出"),
             Self::Replica(error) => write!(formatter, "客户端审计预算不适用：{error}"),
+            Self::Motion(error) => write!(formatter, "会话运动装配失败：{error}"),
         }
     }
 }
@@ -261,6 +274,7 @@ impl std::error::Error for ClientConfigError {
             Self::Capacity(error) => Some(error),
             Self::ReceiveLimitOverflow => None,
             Self::Replica(error) => Some(error),
+            Self::Motion(error) => Some(error),
         }
     }
 }

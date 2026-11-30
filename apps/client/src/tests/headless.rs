@@ -49,7 +49,7 @@ pub(super) fn headless_integrated(
         host,
         threads,
     } = integrated;
-    let crate::startup::ConnectedClient { session, receipt } = connection;
+    let crate::connection::ConnectedClient { session, receipt } = connection;
     let bevy_workers = bevy::tasks::IoTaskPool::get().thread_num()
         + bevy::tasks::AsyncComputeTaskPool::get().thread_num()
         + bevy::tasks::ComputeTaskPool::get().thread_num();
@@ -71,10 +71,17 @@ pub(super) fn headless_integrated(
     app.insert_resource(Assets::<Image>::default());
     app.insert_resource(TerrainResources::new(gpu_limits()));
     app.insert_resource(ButtonInput::<KeyCode>::default());
-    app.insert_resource(CameraFrame(Frame::from(
-        ChunkKey::new(SpaceId(1), [0; 3]).unwrap(),
-    )));
-    app.world_mut().spawn((FlyCamera, Transform::default()));
+    if options.walk {
+        app.init_resource::<Time>();
+        app.init_resource::<ButtonInput<MouseButton>>();
+        app.init_resource::<bevy::input::mouse::AccumulatedMouseMotion>();
+        crate::camera::install(&mut app);
+    } else {
+        app.insert_resource(CameraFrame(Frame::from(
+            ChunkKey::new(SpaceId(1), [0; 3]).unwrap(),
+        )));
+        app.world_mut().spawn((FlyCamera, Transform::default()));
+    }
     app.world_mut().spawn((
         Window {
             title: window_title(options.mesher),

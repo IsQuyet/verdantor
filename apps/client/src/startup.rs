@@ -3,7 +3,6 @@ use std::{
     path::PathBuf,
     sync::Arc,
     thread,
-    time::Duration,
 };
 
 use rayon::ThreadPoolBuilder;
@@ -11,14 +10,14 @@ use uuid::Uuid;
 
 use content::CompiledContent;
 use content_io::{LoadLimits, load_artifact, load_packs};
-use host::{ServerConfig, ServerHandle, TickBudget, spawn_persistent_server, spawn_server};
-use net::{LocalClient, LocalLimits, LocalServer, QueueLimits, ReceiveLimits, local_connection};
-use render::{DisplayLimits, NaturalDisplay, NaturalView};
-use replica::{ClientLimits, ClientSession, ReplicaLimits};
-use replication::{
-    AcceptRejected, AuditLimits, CacheLimits, ConnectionReceipt, InterestLimits, ServerAcceptor,
-    SessionLimits,
+use host::{
+    ServerConfig, ServerHandle, TickBudget, spawn_persistent_server, spawn_server,
+    spawn_server_with_motion,
 };
+use net::{LocalLimits, QueueLimits, ReceiveLimits};
+use render::{DisplayLimits, NaturalDisplay, NaturalView};
+use replica::{ClientLimits, ReplicaLimits};
+use replication::{AuditLimits, CacheLimits, InterestLimits, SessionLimits};
 use world::ResidencyLimits;
 use world_state::{RunEpoch, WorldId, WorldRun};
 use worldgen::{Generator, TerrainBindings, TerrainGenerator, TerrainParameters};
@@ -28,7 +27,11 @@ use crate::config::{
     Options, ThreadBudget, ViewDistance, required_input_halo_chunks,
 };
 
-use crate::error::StartupError;
+use crate::{
+    connection::{ClientConnector, ConnectAttempt, ConnectedClient},
+    error::StartupError,
+    walk,
+};
 
 const MIB: usize = 1024 * 1024;
 
@@ -41,82 +44,6 @@ pub(crate) struct Integrated {
     pub threads: ThreadBudget,
 }
 
-/// 已由宿主接纳并绑定身份的一次客户端连接。
-pub(crate) struct ConnectedClient {
-    pub session: ClientSession,
-    pub receipt: ConnectionReceipt,
-}
-
-/// 一次接纳尝试所持有的本地端点对；Full 时原样保留并重试。
-pub(crate) struct PendingConnection {
-    client: LocalClient,
-    server: LocalServer,
-}
-
-/// 运行期建立新会话所需的长期不可变上下文。
-pub(crate) struct ClientConnector {
-    run: WorldRun,
-    content: Arc<CompiledContent>,
-    acceptor: ServerAcceptor,
-    local_limits: LocalLimits,
-    client_limits: ClientLimits,
-}
-
-pub(crate) enum ConnectAttempt {
-    Accepted(Box<ConnectedClient>),
-    Full(PendingConnection),
-    Closed,
-}
-
-impl ClientConnector {
-    pub(crate) fn new(
-        run: WorldRun,
-        content: Arc<CompiledContent>,
-        acceptor: ServerAcceptor,
-        local_limits: LocalLimits,
-        client_limits: ClientLimits,
-    ) -> Self {
-        Self {
-            run,
-            content,
-            acceptor,
-            local_limits,
-            client_limits,
-        }
-    }
-
-    pub(crate) fn begin(&self) -> PendingConnection {
-        let (client, server) = local_connection(self.local_limits);
-        PendingConnection { client, server }
-    }
-
-    pub(crate) fn accept(
-        &self,
-        pending: PendingConnection,
-    ) -> Result<ConnectAttempt, crate::error::ClientConfigError> {
-        match self.acceptor.accept(pending.server) {
-            Ok(receipt) => {
-                let session = ClientSession::new(
-                    self.run,
-                    Arc::clone(&self.content),
-                    receipt.session(),
-                    self.client_limits,
-                    pending.client,
-                )?;
-                Ok(ConnectAttempt::Accepted(Box::new(ConnectedClient {
-                    session,
-                    receipt,
-                })))
-            }
-            Err(AcceptRejected::Full(server)) => Ok(ConnectAttempt::Full(PendingConnection {
-                client: pending.client,
-                server,
-            })),
-            Err(AcceptRejected::Closed(_server)) => Ok(ConnectAttempt::Closed),
-        }
-    }
-}
-
 enum WorldGenerator {
     Terrain(Arc<TerrainGenerator>),
     #[cfg(test)]
@@ -124,6 +51,14 @@ enum WorldGenerator {
 }
 
 impl WorldGenerator {
+    fn walking(&self) -> Result<walk::Setup, StartupError> {
+        match self {
+            Self::Terrain(generator) => walk::Setup::new(generator.as_ref()),
+            #[cfg(test)]
+            Self::Step(generator) => walk::Setup::new(generator.as_ref()),
+        }
+    }
+
     fn content(&self) -> &Arc<CompiledContent> {
         match self {
             Self::Terrain(generator) => generator.content(),
@@ -139,6 +74,7 @@ impl WorldGenerator {
 pub(crate) struct WorldFactory {
     generator: WorldGenerator,
     world_dir: Option<PathBuf>,
+    walking: Option<Arc<walk::Setup>>,
     terrain_parameters: TerrainParameters,
     shared: Arc<rayon::ThreadPool>,
     threads: ThreadBudget,
@@ -171,6 +107,10 @@ impl WorldFactory {
         };
         let parameters = TerrainParameters::default();
         let generator = generator(content, parameters)?;
+        let walking = options
+            .walk
+            .then(|| generator.walking().map(Arc::new))
+            .transpose()?;
         let threads = ThreadBudget::from_parallelism(
             thread::available_parallelism().map_err(StartupError::Io)?,
         );
@@ -188,6 +128,7 @@ impl WorldFactory {
         Ok(Self {
             generator,
             world_dir: options.world.clone(),
+            walking,
             terrain_parameters: parameters,
             shared,
             threads,
@@ -217,6 +158,22 @@ impl WorldFactory {
     /// 在共享池外装配。接纳失败时先完成新宿主的关闭，再交回错误。
     pub(crate) fn launch(&self, mode: NaturalView) -> Result<Integrated, StartupError> {
         self.launch_inner(mode, None)
+    }
+
+    fn launch_temporary<G: Generator + 'static>(
+        &self,
+        config: &ServerConfig,
+        generator: &Arc<G>,
+    ) -> Result<ServerHandle, host::StartError>
+    where
+        G::Scratch: Send,
+    {
+        let pool = Arc::clone(&self.shared);
+        let generator = Arc::clone(generator);
+        match &self.walking {
+            Some(setup) => spawn_server_with_motion(*config, generator, pool, setup.host),
+            None => spawn_server(*config, generator, pool),
+        }
     }
 
     fn launch_inner(
@@ -269,13 +226,9 @@ impl WorldFactory {
             let config = server_config(run, self.task_capacity, self.view_distance)
                 .map_err(StartupError::ServerConfig)?;
             let host = match &self.generator {
-                WorldGenerator::Terrain(generator) => {
-                    spawn_server(config, Arc::clone(generator), Arc::clone(&self.shared))
-                }
+                WorldGenerator::Terrain(generator) => self.launch_temporary(&config, generator),
                 #[cfg(test)]
-                WorldGenerator::Step(generator) => {
-                    spawn_server(config, Arc::clone(generator), Arc::clone(&self.shared))
-                }
+                WorldGenerator::Step(generator) => self.launch_temporary(&config, generator),
             }
             .map_err(StartupError::Host)?;
             (run, host)
@@ -300,6 +253,7 @@ impl WorldFactory {
             host.acceptor(),
             self.local_limits,
             self.client_limits,
+            self.walking.clone(),
         );
         let (host, connection) = connect_first(host, &connector)?;
         Ok(Integrated {
@@ -410,7 +364,7 @@ fn server_config(
             max_resident_bytes: NonZeroUsize::try_from(128 * MIB)?,
         },
         generation_capacity: task_capacity,
-        tick_interval: Duration::from_millis(20),
+        tick_interval: walk::STEP,
         tick: TickBudget {
             requests_per_connection: NonZeroUsize::try_from(4_usize)?,
             generation_results: task_capacity,
@@ -506,14 +460,15 @@ fn load_content(input: &ContentInput) -> Result<Arc<CompiledContent>, content_io
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use content::{PackSource, compile};
-    use net::{ClientControl, ClientTransport, ReceiveError, ServerTransport, SubscriptionId};
     use replica::ConnectionStatus;
-    use std::{num::NonZeroU64, time::Instant};
+    use std::time::Duration;
 
-    fn connector_fixture() -> (ClientConnector, ServerHandle) {
+    pub(crate) fn connector_fixture(
+        limits: Option<ClientLimits>,
+    ) -> (ClientConnector, ServerHandle) {
         let source = PackSource::parse(
             include_str!("../../../content/verdantor.base/manifest.json"),
             include_str!("../../../content/verdantor.base/definitions.json"),
@@ -550,7 +505,8 @@ mod tests {
                 control: queue,
                 chunks: queue,
             },
-            client_limits(distance).unwrap(),
+            limits.unwrap_or_else(|| client_limits(distance).unwrap()),
+            None,
         );
         (connector, host)
     }
@@ -567,10 +523,10 @@ mod tests {
             ..Options::parse([]).unwrap().unwrap()
         };
         let (worlds, first) = start(&options).unwrap();
-        let first_run = first.connector.run;
+        let first_run = first.connection.session.run();
         let first_session = first.connection.session.id();
         assert!(Arc::ptr_eq(
-            &first.connector.content,
+            first.connector.content(),
             worlds.generator.content()
         ));
         drop(first.connection.session);
@@ -581,15 +537,15 @@ mod tests {
         ));
 
         let next = worlds.launch(NaturalView::RawCubes).unwrap();
-        assert_ne!(next.connector.run.world, first_run.world);
-        assert_eq!(next.connector.run.epoch, RunEpoch::FIRST);
+        assert_ne!(next.connection.session.run().world, first_run.world);
+        assert_eq!(next.connection.session.run().epoch, RunEpoch::FIRST);
         assert_ne!(next.connection.session.id(), first_session);
         assert_eq!(
             next.connection.session.id(),
             next.connection.receipt.session()
         );
         assert!(Arc::ptr_eq(
-            &next.connector.content,
+            next.connector.content(),
             worlds.generator.content()
         ));
         assert_eq!(next.display.mode(), NaturalView::RawCubes);
@@ -603,7 +559,7 @@ mod tests {
     // 首次装配消费真实接纳回执，客户端身份由同一宿主分配，关闭后回执仍可读。
     #[test]
     fn first_connection_binds_the_accepted_host_session() {
-        let (connector, host) = connector_fixture();
+        let (connector, host) = connector_fixture(None);
         let (host, connection) = connect_first(host, &connector).unwrap();
         assert_eq!(connection.session.id(), connection.receipt.session());
         assert_eq!(connection.session.status(), ConnectionStatus::Online);
@@ -618,59 +574,10 @@ mod tests {
         ));
     }
 
-    // Full 原样保留同一 Local 队列，旧连接退役后重试得到新的宿主身份。
-    #[test]
-    fn full_admission_preserves_the_pending_local_pair_for_retry() {
-        let (connector, host) = connector_fixture();
-        let ConnectAttempt::Accepted(mut first) = connector.accept(connector.begin()).unwrap()
-        else {
-            panic!("空宿主应接纳首条连接");
-        };
-        let sub = SubscriptionId::new(first.receipt.session(), NonZeroU64::MIN);
-        let mut pending = connector.begin();
-        pending.client.try_send(ClientControl::Cancel(sub)).unwrap();
-        let ConnectAttempt::Full(mut pending) = connector.accept(pending).unwrap() else {
-            panic!("唯一责任槽应由首条连接持有");
-        };
-        assert!(
-            matches!(pending.server.try_receive(connector.client_limits.receive),
-            Ok(ClientControl::Cancel(actual)) if actual == sub)
-        );
-        assert_eq!(
-            pending
-                .client
-                .try_receive_control(connector.client_limits.receive),
-            Err(ReceiveError::Empty)
-        );
-        first.session.disconnect();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let next = loop {
-            match connector.accept(pending).unwrap() {
-                ConnectAttempt::Accepted(connection) => break connection,
-                ConnectAttempt::Full(returned) => pending = returned,
-                ConnectAttempt::Closed => panic!("仍在运行的宿主应继续接纳"),
-            }
-            assert!(Instant::now() < deadline, "退役连接未归还责任槽");
-            thread::sleep(Duration::from_millis(1));
-        };
-        assert_ne!(next.receipt.session(), first.receipt.session());
-        assert_eq!(next.session.id(), next.receipt.session());
-        assert!(matches!(
-            first.receipt.end(),
-            Some(replication::ConnectionEnd::Disconnected(
-                replication::DisconnectReason::PeerClosed
-            ))
-        ));
-        assert!(matches!(
-            host.shutdown().wait().unwrap().reason,
-            host::ServerExitReason::Stopped
-        ));
-    }
-
     // 首次容量拒绝关闭整个新启动宿主，保留具体拒绝原因并完成已接纳连接的终态。
     #[test]
     fn a_full_first_connection_closes_the_host_before_returning_failure() {
-        let (connector, host) = connector_fixture();
+        let (connector, host) = connector_fixture(None);
         let ConnectAttempt::Accepted(first) = connector.accept(connector.begin()).unwrap() else {
             panic!("首条连接应接纳");
         };
@@ -691,7 +598,7 @@ mod tests {
     // 接纳入口已关闭时首次装配返回明确原因，并等待宿主退出完成。
     #[test]
     fn a_closed_first_connection_reports_the_admission_failure() {
-        let (connector, host) = connector_fixture();
+        let (connector, host) = connector_fixture(None);
         host.request_stop();
         assert!(matches!(
             connect_first(host, &connector),
@@ -706,9 +613,10 @@ mod tests {
     // 接纳后的客户端构造失败仍回收端点并关闭宿主，保留配置错误的具体类型。
     #[test]
     fn failed_session_construction_closes_the_host_and_preserves_the_cause() {
-        let (mut connector, host) = connector_fixture();
-        connector.client_limits.receive.owned_bytes = NonZeroUsize::new(usize::MAX).unwrap();
-        connector.client_limits.receive.construction_extra_bytes = 1;
+        let mut limits = client_limits(ViewDistance::new(16.0).unwrap()).unwrap();
+        limits.receive.owned_bytes = NonZeroUsize::new(usize::MAX).unwrap();
+        limits.receive.construction_extra_bytes = 1;
+        let (connector, host) = connector_fixture(Some(limits));
         assert!(matches!(
             connect_first(host, &connector),
             Err(StartupError::ClientConfig(

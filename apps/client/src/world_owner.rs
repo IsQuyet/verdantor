@@ -5,9 +5,10 @@ use host::ServerHandle;
 use render::{DisplayShutdown, NaturalDisplay, NaturalView};
 
 use crate::{
+    connection::{ClientConnector, ConnectedClient},
     retirement::{CpuRetirement, PendingLaunch, RetirementWorker, uninstalled_world},
     runtime::ClientRuntime,
-    startup::{ClientConnector, ConnectedClient, Integrated, WorldFactory},
+    startup::{Integrated, WorldFactory},
 };
 
 /// 进程外层和窗口调度共享 CPU 任务域的所有权；runner 结束后仍可收尾。

@@ -4,6 +4,7 @@ mod application;
 mod camera;
 mod capture;
 mod config;
+mod connection;
 mod diagnostics;
 mod edit_interaction;
 mod edit_timing;
@@ -20,6 +21,7 @@ mod retirement;
 mod runtime;
 mod smoke;
 mod startup;
+mod walk;
 mod world_owner;
 mod world_storage;
 mod world_switch;
@@ -47,7 +49,7 @@ fn launch() -> Result<(), Box<dyn Error>> {
     let Some(options) = config::Options::parse(args)? else {
         println!(
             "Verdantor\n\
-             用法：verdantor [--pack <内容包目录>]... [--content <编译产物>] [--world <存档目录>] [--mesher <{}>] [--shading <{}>] [--smoke-frames <正整数>] [--smoke-image <输出.png>] [--smoke-scenario <stationary|fly-switch>] [--view-distance <米数>] [--diagnostics] [--diagnostics-report <输出.json>] [--debug-ui]\n\
+             用法：verdantor [--pack <内容包目录>]... [--content <编译产物>] [--world <存档目录>] [--walk] [--mesher <{}>] [--shading <{}>] [--smoke-frames <正整数>] [--smoke-image <输出.png>] [--smoke-scenario <stationary|fly-switch>] [--view-distance <米数>] [--diagnostics] [--diagnostics-report <输出.json>] [--debug-ui]\n\
              --profiling-contract 独立导出当前产物的剖析工具合同 JSON，不启动宿主或窗口。\n\
              --pack 与 --content 互斥，未指定时读取 content/verdantor.base。\n\
              --world 指定本地世界存档目录，未存在时自动创建 world.store，重开同目录恢复已保存修改；未指定时启动临时内存世界。\n\
@@ -62,9 +64,10 @@ fn launch() -> Result<(), Box<dyn Error>> {
              --debug-ui 启动时打开可停靠开发工作区，默认关闭，F3 切换。Esc 先交给弹层或键盘焦点，再关闭工作区，最后退出游戏。Panels 菜单重开标签，Workspace 菜单重置布局。\n\
              调试工作区需要 devtools feature，默认构建已启用。冒烟模式不安装工作区，不能同时使用 --debug-ui，避免 UI 像素干扰网格回读验收。\n\
              冒烟每阶段最多等待 120s，该终止边界不是性能目标，也不代表长期稳定。冒烟期间禁用手动相机与模式输入，Esc 仍可退出。\n\
-             操作：WASD 移动，Q/E 或空格升降，Shift 加速，按住鼠标右键转向，左键移除命中格，F 或中键放置石块，Esc 退出。\n\
+             操作：WASD 移动，按住鼠标右键转向，左键移除命中格，F 或中键放置石块，Esc 退出。默认自由飞行，Q/E 或空格升降，Shift 加速。\n\
+             --walk 在交互式临时世界启用第一人称行走、重力与地形碰撞；不能与 --world 或 --smoke-frames 同用。\n\
              {:?} 重开世界，Enter 确认切换，Esc 取消。\n\
-             当前支持单格方块放置/移除与本地世界存档，尚未接入角色碰撞。",
+             当前支持单格方块放置/移除与本地世界存档。",
             config::mesher_names(),
             config::shading_names(),
             render::NaturalView::default(),

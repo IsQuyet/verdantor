@@ -8,14 +8,14 @@ use space::ChunkKey;
 
 use crate::{
     config::{Options, ViewDistance},
+    connection::ClientConnector,
     diagnostics::{CpuStage, RunDiagnostics},
     error::RecoveryError,
     recovery::ConnectionLifecycle,
     smoke::SmokeRun,
-    startup::ClientConnector,
 };
 
-use super::{demand::PendingView, interaction::InteractionState};
+use super::{demand::PendingView, interaction::InteractionState, walking::Walking};
 
 pub(crate) const GROUP: GroupId = GroupId(0);
 pub(super) const DISPLAY_GROUP: DisplayGroupId = DisplayGroupId(0);
@@ -50,6 +50,7 @@ pub(crate) struct ClientRuntime {
     pub(super) applied_approval: Option<InterestApproval>,
     pub(super) pending_view: Option<PendingView>,
     pub(super) interaction: InteractionState,
+    pub(super) walking: Option<Walking>,
     pub(super) view_distance: ViewDistance,
     pub(super) smoke: Option<SmokeRun>,
     pub(super) smoke_image: Option<PathBuf>,
@@ -80,6 +81,7 @@ impl ClientRuntime {
                 applied_approval: None,
                 pending_view: None,
                 interaction: InteractionState::default(),
+                walking: None,
                 view_distance: options.view_distance,
                 smoke: options
                     .smoke_frames
@@ -102,6 +104,7 @@ impl ClientRuntime {
         receipt: replication::ConnectionReceipt,
     ) -> (Self, mpsc::Receiver<ShutdownReport>) {
         let (mut runtime, completed) = Self::new(display, options);
+        runtime.walking = connector.spawn_pose().map(Walking::new);
         runtime.connection = Some(ConnectionLifecycle::new(connector, receipt));
         (runtime, completed)
     }
@@ -131,6 +134,10 @@ impl ClientRuntime {
         }
     }
 
+    pub(crate) fn walking_spawn(&self) -> Option<character::Pose> {
+        self.walking.as_ref().map(|walking| walking.spawn)
+    }
+
     pub(crate) fn display(&self) -> Option<&NaturalDisplay> {
         self.display.as_ref()
     }
@@ -143,6 +150,7 @@ impl ClientRuntime {
         receipt: replication::ConnectionReceipt,
     ) {
         self.display = Some(display);
+        self.walking = connector.spawn_pose().map(Walking::new);
         self.connection = Some(ConnectionLifecycle::new(connector, receipt));
     }
 
@@ -162,6 +170,7 @@ impl ClientRuntime {
     /// 交还显示关闭凭证，并释放所有只对本世界有效的确认与恢复状态。
     pub(crate) fn retire_world(&mut self) -> Option<DisplayShutdown> {
         self.connection = None;
+        self.walking = None;
         self.last_center = None;
         self.interest_retry_pending = false;
         self.applied_approval = None;
