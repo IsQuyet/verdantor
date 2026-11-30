@@ -13,6 +13,7 @@ pub(super) const CAPTURE_END: &str = "profiling.capture.end";
 pub(super) const CAPTURE_IDENTITY: &str = "profiling.capture.identity";
 pub(super) const IDENTITY_INTERVAL_MS: u64 = 1_000;
 pub(super) const CPU_SCENARIO: &str = "tests::profiling::cpu::cpu_128m_pipeline";
+const WALK_SCENARIO: &str = "tests::profiling::walking::walking_128m_pipeline";
 
 #[derive(Serialize)]
 struct Contract {
@@ -24,6 +25,7 @@ struct Contract {
     markers: Markers,
     identity_interval_ms: u64,
     cpu_scenario_test: &'static str,
+    walk_scenario_test: &'static str,
     gpu_scenario_test: Option<&'static str>,
     gpu_timeline_alignment: &'static str,
 }
@@ -60,6 +62,7 @@ fn describe() -> Contract {
         },
         identity_interval_ms: IDENTITY_INTERVAL_MS,
         cpu_scenario_test: CPU_SCENARIO,
+        walk_scenario_test: WALK_SCENARIO,
         gpu_scenario_test: cfg!(all(feature = "profiling", feature = "telemetry"))
             .then_some("tests::profiling::gpu::offscreen_tracy_and_source_frames"),
         gpu_timeline_alignment: "Bevy RenderQueue uses approximate CPU/GPU frame alignment; source-frame identity is provided by the telemetry report",
@@ -94,6 +97,7 @@ mod tests {
         );
         let json = serde_json::to_value(description).unwrap();
         assert_eq!(json["cpu_scenario_test"], CPU_SCENARIO);
+        assert_eq!(json["walk_scenario_test"], WALK_SCENARIO);
     }
 
     // 合同导出仅接收独立开关，混合参数继续由正式命令行解析器判断。

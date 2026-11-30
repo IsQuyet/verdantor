@@ -120,22 +120,41 @@ impl Walking {
                 return Err("角色预测所需区块超过索引容量".to_owned());
             }
         }
-        let result = InteractionGeometry::build(
-            key,
-            |source| match view.snapshot(source) {
-                Lookup::Known(snapshot) => Lookup::Known(snapshot.clone()),
-                Lookup::NotResident => Lookup::NotResident,
-            },
-            &mut InteractionScratch::default(),
-            BUILD_BYTES,
-        );
+        let result = {
+            #[cfg(feature = "profiling")]
+            let _geometry =
+                tracing::info_span!(target: "verdantor::profiling", "app.motion.geometry",
+                root = ?key, terrain_at = ?view.at())
+                .entered();
+            InteractionGeometry::build(
+                key,
+                |source| match view.snapshot(source) {
+                    Lookup::Known(snapshot) => Lookup::Known(snapshot.clone()),
+                    Lookup::NotResident => Lookup::NotResident,
+                },
+                &mut InteractionScratch::default(),
+                BUILD_BYTES,
+            )
+        };
         let source = match result {
             Ok(source) => source,
-            Err(MeshError::MissingChunk { .. }) => return Ok(()),
+            Err(MeshError::MissingChunk { key }) => {
+                #[cfg(feature = "profiling")]
+                tracing::info!(target: "verdantor::profiling", missing = ?key, "app.motion.wait_terrain");
+                #[cfg(not(feature = "profiling"))]
+                let _ = key;
+                return Ok(());
+            }
             Err(error) => return Err(format!("角色碰撞几何准备失败：{error}")),
         };
-        let terrain = TerrainChunk::build(Arc::new(source))
-            .map_err(|error| format!("角色碰撞索引准备失败：{error}"))?;
+        let terrain = {
+            #[cfg(feature = "profiling")]
+            let _index = tracing::info_span!(target: "verdantor::profiling", "app.motion.index",
+                root = ?key, source_bytes = source.retained_bytes())
+            .entered();
+            TerrainChunk::build(Arc::new(source))
+                .map_err(|error| format!("角色碰撞索引准备失败：{error}"))?
+        };
         self.terrain.insert(key, terrain);
         Ok(())
     }
@@ -195,6 +214,10 @@ pub(super) fn drive(
     } else {
         WalkIntent::IDLE
     };
+    #[cfg(feature = "profiling")]
+    let _walk = tracing::info_span!(target: "verdantor::profiling", "app.motion.update",
+        session = ?session.id(), cached_indexes = walking.terrain.len())
+    .entered();
     match walking.update(&mut session, time.into_inner().delta(), input) {
         Ok(pose) => {
             frame.0 = pose.frame();
