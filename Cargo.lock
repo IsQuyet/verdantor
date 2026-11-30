@@ -3535,6 +3535,8 @@ dependencies = [
  "content",
  "crossbeam-channel",
  "edit",
+ "interaction",
+ "query",
  "space",
  "uuid",
  "voxel",

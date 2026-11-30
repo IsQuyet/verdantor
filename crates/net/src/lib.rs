@@ -26,8 +26,9 @@ pub use inventory::{HoldingInventory, HoldingInventoryBuilder};
 pub use limits::{LocalLimits, QueueLimits, ReceiveLimits};
 pub use local::{LocalClient, LocalServer, local_connection};
 pub use message::{
-    BatchChange, BatchManifest, ChunkResult, ClientControl, EditOutcome, EditRejectReason,
+    BatchChange, BatchManifest, ChunkResult, ClientControl, EditAim, EditOutcome, EditRejectReason,
     InterestApproval, InterestCapacity, InterestOutcome, InterestRejection, InterestRequest,
-    InterestResponse, MotionInput, MotionRejection, MotionResponse, MotionSnapshot, ServerControl,
+    InterestResponse, MotionInput, MotionRejection, MotionResponse, MotionSnapshot, PickIntent,
+    ServerControl,
 };
 pub use transport::{ClientTransport, PayloadSharing, SendRejected, ServerTransport};

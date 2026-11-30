@@ -1,15 +1,49 @@
 //! 编辑命令与已保存水位控制消息在进程内传输上的顺序与容量合同测试。
 
 use edit::{EditCommand, EditContent, OpId, Precondition};
+use interaction::Action;
 use net::{
-    ClientControl, ClientTransport, EditOutcome, EditRejectReason, ServerControl, ServerTransport,
-    local_connection,
+    ClientControl, ClientTransport, EditAim, EditOutcome, EditRejectReason, PickIntent,
+    SendRejected, ServerControl, ServerTransport, local_connection,
 };
-use space::{SpaceId, WorldPos};
+use query::{PickedContent, VoxelPick};
+use space::{ChunkKey, Frame, SpaceId, WorldPos};
 use voxel::BlockId;
 use world_state::{CommitPoint, CommitSeq, RunEpoch, SavedWatermark, WorldId, WorldRun};
 
 use super::fixtures::{limits, receive_limits};
+
+// 选取请求完整穿过本地传输，队列额度包含盒内的实际选取和视线。
+#[test]
+fn picked_edit_round_trips_and_charges_for_its_owned_payload() {
+    let target = WorldPos::new(SpaceId(1), [31, 3, 4]);
+    let request = ClientControl::SubmitPickedEdit {
+        op_id: OpId::FIRST,
+        intent: Box::new(PickIntent {
+            aim: EditAim::LocalCamera {
+                frame: Frame::from(ChunkKey::containing(target)),
+                eye: [32.5, 3.5, 4.5],
+                direction: [-1.0, 0.0, 0.0],
+            },
+            expected: VoxelPick {
+                target,
+                content: PickedContent::Block(BlockId(7)),
+                place: None,
+            },
+            action: Action::RemoveCell,
+        }),
+    };
+    let (mut small, _server) = local_connection(limits(8, size_of::<ClientControl>()));
+    assert!(
+        matches!(small.try_send(request.clone()), Err(SendRejected::TooLarge(returned)) if returned == request)
+    );
+    let (mut client, mut server) = local_connection(limits(
+        8,
+        size_of::<ClientControl>() + size_of::<PickIntent>(),
+    ));
+    client.try_send(request.clone()).unwrap();
+    assert_eq!(server.try_receive(receive_limits()), Ok(request));
+}
 
 // 编辑命令、权威生效/拒绝回执与已保存水位通知通过可靠控制流按序传递。
 #[test]

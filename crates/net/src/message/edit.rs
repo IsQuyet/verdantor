@@ -1,6 +1,38 @@
 use edit::EditErrorKind;
-use space::ChunkKey;
+use interaction::Action;
+use query::VoxelPick;
+use space::{ChunkKey, Frame};
 use world_state::CommitPoint;
+
+/// 玩家点击时的视线输入，方向以世界轴表示，长度由宿主规则确定。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EditAim {
+    /// 以宿主当前的权威角色眼位为起点。
+    Character {
+        /// 客户端瞄准方向，宿主在求交前校验并归一化。
+        direction: [f64; 3],
+    },
+    /// 使用本地应用相机的眼位；仅限宿主显式接纳的进程内飞行模式。
+    LocalCamera {
+        /// 眼位所用的区块参考系。
+        frame: Frame,
+        /// 相对参考系原点的眼位，单位为 L0 格。
+        eye: [f64; 3],
+        /// 客户端瞄准方向，宿主在求交前校验并归一化。
+        direction: [f64; 3],
+    },
+}
+
+/// 玩家点击时的工具意图与选取依据，宿主重算后才生成权威命令。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PickIntent {
+    /// 可由宿主校验的视线输入。
+    pub aim: EditAim,
+    /// 客户端当前高亮所依据的命中，不能作为权威地形事实。
+    pub expected: VoxelPick,
+    /// 施加于该命中的工具意图。
+    pub action: Action,
+}
 
 /// 服务端拒绝一条编辑命令的协议级原因，不暴露内部运行层错误类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -21,6 +21,7 @@ impl Message for ClientControl {
             Self::Discarded { keys, .. } => size_of_val(keys.as_ref()),
             Self::AuditPage { entries, .. } => size_of_val(entries.as_ref()),
             Self::CachePage { entries, .. } => size_of_val(entries.as_ref()),
+            Self::SubmitPickedEdit { intent, .. } => size_of_val(intent.as_ref()),
             Self::CacheOffer { .. }
             | Self::Subscribe { .. }
             | Self::UpdateInterest { .. }

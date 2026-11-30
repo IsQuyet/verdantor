@@ -13,6 +13,8 @@ character = { path = "../character" }
 content = { path = "../content" }
 crossbeam-channel.workspace = true
 edit = { path = "../edit" }
+interaction = { path = "../interaction" }
+query = { path = "../query" }
 space = { path = "../space" }
 uuid.workspace = true
 world-state = { path = "../world-state" }

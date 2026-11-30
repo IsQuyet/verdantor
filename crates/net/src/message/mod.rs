@@ -8,7 +8,7 @@ mod motion;
 
 pub use batch::{BatchChange, BatchManifest, ChunkResult};
 pub use control::{ClientControl, ServerControl};
-pub use edit::{EditOutcome, EditRejectReason};
+pub use edit::{EditAim, EditOutcome, EditRejectReason, PickIntent};
 pub use interest::{
     InterestApproval, InterestCapacity, InterestOutcome, InterestRejection, InterestRequest,
     InterestResponse,

@@ -8,7 +8,7 @@ use world_state::{ChunkRevisionId, ChunkTarget, SavedWatermark, WorldId};
 use crate::{
     AuditEnd, AuditId, AuditOutcome, BatchId, BatchManifest, CacheEntry, EditOutcome,
     HoldingBoundary, HoldingDigest, HoldingEntry, InterestRequest, InterestResponse, MotionInput,
-    MotionResponse, SubscriptionId,
+    MotionResponse, PickIntent, SubscriptionId,
 };
 
 /// 客户端通过可靠控制流提出的基础区域需求。
@@ -117,6 +117,13 @@ pub enum ClientControl {
     Resync(SubscriptionId),
     /// 提交一条离散体素编辑命令，由服务端权威校验、发布并回报生效结果。
     SubmitEdit(EditCommand),
+    /// 提交由视线选取得到的玩家编辑意图，宿主须复核原命中。
+    SubmitPickedEdit {
+        /// 会话内唯一并有序的操作号，与普通编辑共用序列。
+        op_id: OpId,
+        /// 原点击的工具意图与视线依据。
+        intent: Box<PickIntent>,
+    },
     /// 请求一个固定角色步；上一条运动回执到达后才能发送下一条。
     MoveCharacter(MotionInput),
 }
