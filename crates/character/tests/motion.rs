@@ -30,6 +30,13 @@ fn config() -> Config {
 }
 
 fn scene(sample: impl Fn(&CompiledContent, [i64; 3]) -> VoxelSample) -> TerrainChunk {
+    scene_at(root(), sample)
+}
+
+fn scene_at(
+    key: ChunkKey,
+    sample: impl Fn(&CompiledContent, [i64; 3]) -> VoxelSample,
+) -> TerrainChunk {
     let pack = PackSource::parse(
         include_str!("../../../content/verdantor.base/manifest.json"),
         include_str!("../../../content/verdantor.base/definitions.json"),
@@ -42,7 +49,7 @@ fn scene(sample: impl Fn(&CompiledContent, [i64; 3]) -> VoxelSample) -> TerrainC
     };
     let generation = GenerationId::from_hash(blake3::hash(b"motion-test"));
     let geometry = InteractionGeometry::build(
-        root(),
+        key,
         |key| {
             let origin = key.origin().coords;
             let data = ChunkData::from_fn(|index| {
@@ -229,4 +236,148 @@ fn movement_waits_for_missing_neighbor_geometry() {
             key: root().checked_offset([1, 0, 0]).unwrap()
         }
     );
+}
+
+fn walker() -> character::Walker {
+    character::Walker::new(
+        Controller::new(config()).unwrap(),
+        character::WalkConfig {
+            speed: 4.0,
+            gravity: 20.0,
+            max_fall_speed: 30.0,
+            step: std::time::Duration::from_millis(50),
+        },
+    )
+    .unwrap()
+}
+
+// 有限但越出允许范围的行走分量报告专属输入错误。
+#[test]
+fn walk_intent_rejects_out_of_range_finite_components() {
+    assert!(matches!(
+        character::WalkIntent::new([1.01, 0.0]),
+        Err(character::MoveError::InvalidWalkIntent)
+    ));
+}
+
+// 固定步长决定每步位移，归一化斜向输入不会提高水平速度。
+#[test]
+fn fixed_step_and_diagonal_intent_preserve_speed() {
+    let terrain = scene(|_, _| VoxelSample::AIR);
+    let frame = Frame::from(root());
+    let start = character::Pose::new(frame, [12.0, 12.0, 12.0]).unwrap();
+    let forward = walker()
+        .step(
+            start,
+            character::WalkIntent::new([1.0, 0.0]).unwrap(),
+            |_| Some(&terrain),
+        )
+        .unwrap();
+    let diagonal = walker()
+        .step(
+            start,
+            character::WalkIntent::new([1.0, 1.0]).unwrap(),
+            |_| Some(&terrain),
+        )
+        .unwrap();
+    let character::WalkOutcome::Resolved(forward) = forward else {
+        panic!("场景应完成固定步进");
+    };
+    let character::WalkOutcome::Resolved(diagonal) = diagonal else {
+        panic!("场景应完成斜向固定步进");
+    };
+    let forward_delta = forward.center()[0] - start.center()[0];
+    let diagonal_delta = [
+        diagonal.center()[0] - start.center()[0],
+        diagonal.center()[2] - start.center()[2],
+    ];
+    assert!((forward_delta - 0.2).abs() < 1e-9);
+    assert!((diagonal_delta[0].hypot(diagonal_delta[1]) - forward_delta).abs() < 1e-9);
+}
+
+// 半隐式重力持续增加下落速度，接触地面后将速度归零。
+#[test]
+fn falling_pose_lands_and_resets_vertical_speed() {
+    let terrain = hard_scene(|[_, y, _]| (y == 7).then_some("verdantor:stone_cube"));
+    let start = character::Pose::new(Frame::from(root()), [12.0, 10.0, 12.0]).unwrap();
+    let mut pose = start;
+    for _ in 0..20 {
+        let result = walker()
+            .step(pose, character::WalkIntent::IDLE, |_| Some(&terrain))
+            .unwrap();
+        let character::WalkOutcome::Resolved(next) = result else {
+            panic!("下落过程中地形应保持可用");
+        };
+        pose = next;
+        if pose.ground_normal().is_some() {
+            break;
+        }
+    }
+    assert!(pose.ground_normal().is_some());
+    assert!(pose.vertical_speed().abs() < f64::EPSILON);
+    assert!((pose.center()[1] - STANDING).abs() < 1e-4);
+}
+
+// 缺少本步所需地形时返回缺失区块，不产生可采用的新姿势。
+#[test]
+fn missing_terrain_returns_not_ready_without_a_partial_pose() {
+    let terrain = hard_scene(|[_, y, _]| (y == 7).then_some("verdantor:stone_cube"));
+    let pose = character::Pose::new(Frame::from(root()), [31.7, STANDING, 12.0]).unwrap();
+    let result = walker()
+        .step(
+            pose,
+            character::WalkIntent::new([1.0, 0.0]).unwrap(),
+            |key| (key == root()).then_some(&terrain),
+        )
+        .unwrap();
+    assert_eq!(
+        result,
+        character::WalkOutcome::NotReady {
+            key: root().checked_offset([1, 0, 0]).unwrap()
+        }
+    );
+    let center = pose.center();
+    assert!((center[0] - 31.7).abs() < 1e-9);
+    assert!((center[1] - STANDING).abs() < 1e-9);
+    assert!((center[2] - 12.0).abs() < 1e-9);
+}
+
+// 跨越 Chunk 边界时姿势换锚，且新旧局部表示对应同一连续世界位置。
+#[test]
+fn crossing_chunk_rebases_pose_without_changing_world_position() {
+    let east = root().checked_offset([1, 0, 0]).unwrap();
+    let floor = |key| {
+        scene_at(key, |content, [_, y, _]| VoxelSample {
+            block: if y == 7 {
+                blocks(content, "verdantor:stone_cube")
+            } else {
+                BlockId(0)
+            },
+            ..VoxelSample::AIR
+        })
+    };
+    let west_terrain = floor(root());
+    let east_terrain = floor(east);
+    let start = character::Pose::new(Frame::from(root()), [31.9, STANDING, 12.0]).unwrap();
+    let result = walker()
+        .step(
+            start,
+            character::WalkIntent::new([1.0, 0.0]).unwrap(),
+            |key| match key {
+                key if key == root() => Some(&west_terrain),
+                key if key == east => Some(&east_terrain),
+                _ => None,
+            },
+        )
+        .unwrap();
+    let character::WalkOutcome::Resolved(end) = result else {
+        panic!("相邻区块就绪时应完成跨块移动");
+    };
+    assert_eq!(end.frame().anchor().coords, [32, 0, 0]);
+    assert!((end.center()[0] - 0.1).abs() < 1e-8, "{:?}", end.center());
+    let start_world_x =
+        f64::from(i32::try_from(start.frame().anchor().coords[0]).unwrap()) + start.center()[0];
+    let end_world_x =
+        f64::from(i32::try_from(end.frame().anchor().coords[0]).unwrap()) + end.center()[0];
+    assert!((end_world_x - start_world_x - 0.2).abs() < 1e-8);
 }

@@ -3,6 +3,8 @@
 mod controller;
 mod error;
 mod resolve;
+mod walker;
 
 pub use controller::{Config, Controller, MoveOutcome};
 pub use error::MoveError;
+pub use walker::{Pose, WalkConfig, WalkIntent, WalkOutcome, Walker};
