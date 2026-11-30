@@ -38,6 +38,8 @@ pub enum MotionRejection {
     OutsideInterest,
     /// 为这次行走准备的地形达到工作预算。
     Capacity,
+    /// 在出生点附近的完整权威地形中未找到安全的站立位置。
+    NoSafeSpawn,
 }
 
 /// 对发起方的行走回执；等待已获准但尚未就绪的地形时不提前回执。

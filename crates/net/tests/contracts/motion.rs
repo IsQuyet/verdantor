@@ -25,7 +25,7 @@ fn motion_uses_existing_control_queues_and_counts_boxed_response() {
     );
     let response = ServerControl::CharacterMotion(Box::new(MotionResponse::Rejected {
         sequence: input.sequence,
-        reason: MotionRejection::OutsideInterest,
+        reason: MotionRejection::NoSafeSpawn,
     }));
     server.try_send_control(response.clone()).unwrap();
     assert!(matches!(
