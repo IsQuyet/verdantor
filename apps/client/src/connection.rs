@@ -28,6 +28,8 @@ pub(crate) struct ClientConnector {
     local_limits: LocalLimits,
     client_limits: ClientLimits,
     walking: Option<Arc<walk::Setup>>,
+    #[cfg(test)]
+    programmatic: bool,
 }
 
 pub(crate) enum ConnectAttempt {
@@ -52,7 +54,15 @@ impl ClientConnector {
             local_limits,
             client_limits,
             walking,
+            #[cfg(test)]
+            programmatic: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn with_programmatic_edits(mut self, enabled: bool) -> Self {
+        self.programmatic = enabled;
+        self
     }
 
     #[cfg(test)]
@@ -73,7 +83,7 @@ impl ClientConnector {
         &self,
         pending: PendingConnection,
     ) -> Result<ConnectAttempt, ClientConfigError> {
-        match self.acceptor.accept(pending.server) {
+        match self.admit(pending.server) {
             Ok(receipt) => {
                 let mut session = ClientSession::new(
                     self.run,
@@ -98,6 +108,14 @@ impl ClientConnector {
             })),
             Err(AcceptRejected::Closed(_server)) => Ok(ConnectAttempt::Closed),
         }
+    }
+
+    fn admit(&self, server: LocalServer) -> Result<ConnectionReceipt, AcceptRejected<LocalServer>> {
+        #[cfg(test)]
+        if self.programmatic {
+            return self.acceptor.accept(server);
+        }
+        self.acceptor.accept_local_player(server)
     }
 }
 

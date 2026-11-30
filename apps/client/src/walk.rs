@@ -9,7 +9,6 @@ use crate::error::StartupError;
 
 pub(crate) const STEP: Duration = Duration::from_millis(20);
 pub(crate) const INPUT_WINDOW: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
-const EYE_FROM_CENTER_METERS: f64 = 0.65;
 
 /// 一次应用装配同时确定权威和预测的规则，出生样本只取自临时世界的生成器。
 pub(crate) struct Setup {
@@ -76,7 +75,6 @@ fn spawn(generator: &impl Generator) -> Result<Pose, StartupError> {
 }
 
 pub(crate) fn eye(pose: Pose) -> bevy::math::Vec3 {
-    let mut eye = bevy::math::DVec3::from_array(pose.center()) * CELL_EDGE_METERS;
-    eye.y += EYE_FROM_CENTER_METERS;
-    eye.as_vec3()
+    (bevy::math::DVec3::from_array(interaction::character_eye(pose.center())) * CELL_EDGE_METERS)
+        .as_vec3()
 }

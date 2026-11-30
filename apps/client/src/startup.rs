@@ -83,6 +83,8 @@ pub(crate) struct WorldFactory {
     client_limits: ClientLimits,
     display_limits: DisplayLimits,
     local_limits: LocalLimits,
+    #[cfg(test)]
+    programmatic: bool,
     #[cfg(feature = "profiling")]
     seed: u64,
 }
@@ -150,6 +152,8 @@ impl WorldFactory {
                     bytes: NonZeroUsize::try_from(16 * MIB)?,
                 },
             },
+            #[cfg(test)]
+            programmatic: false,
             #[cfg(feature = "profiling")]
             seed: parameters.seed,
         })
@@ -255,6 +259,8 @@ impl WorldFactory {
             self.client_limits,
             self.walking.clone(),
         );
+        #[cfg(test)]
+        let connector = connector.with_programmatic_edits(self.programmatic);
         let (host, connection) = connect_first(host, &connector)?;
         Ok(Integrated {
             connection,
@@ -291,12 +297,30 @@ pub(crate) fn start_with_save_probe(
     options: &Options,
     probe: &Arc<dyn storage::SaveProbe>,
 ) -> Result<(WorldFactory, Integrated), StartupError> {
-    let worlds = WorldFactory::prepare(options, |content, parameters| {
+    start_save_fixture(options, Some(probe), false)
+}
+
+#[cfg(test)]
+pub(crate) fn start_programmatic(
+    options: &Options,
+    probe: Option<&Arc<dyn storage::SaveProbe>>,
+) -> Result<(WorldFactory, Integrated), StartupError> {
+    start_save_fixture(options, probe, true)
+}
+
+#[cfg(test)]
+fn start_save_fixture(
+    options: &Options,
+    probe: Option<&Arc<dyn storage::SaveProbe>>,
+    programmatic: bool,
+) -> Result<(WorldFactory, Integrated), StartupError> {
+    let mut worlds = WorldFactory::prepare(options, |content, parameters| {
         TerrainGenerator::new(content, parameters, &TerrainBindings::default())
             .map(|terrain| WorldGenerator::Terrain(Arc::new(terrain)))
             .map_err(StartupError::Terrain)
     })?;
-    let integrated = worlds.launch_inner(options.mesher, Some(probe))?;
+    worlds.programmatic = programmatic;
+    let integrated = worlds.launch_inner(options.mesher, probe)?;
     Ok((worlds, integrated))
 }
 

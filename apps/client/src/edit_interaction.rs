@@ -1,17 +1,19 @@
-//! 客户端网格步进拾取、编辑工具输入和确认状态展示。
+//! 客户端选取、编辑工具输入和确认状态展示。
 
 use std::time::Instant;
 
 use bevy::{ecs::system::SystemParam, prelude::*};
 use edit::OpId;
-use net::{EditOutcome, EditRejectReason, SubscriptionId};
+use net::{EditAim, EditOutcome, EditRejectReason, PickIntent, SubscriptionId};
+use query::{PickRay, PickResult};
 use replica::{ClientSession, ClientSet, ConnectionStatus, PredictedChange, PredictedSubmission};
-use space::{CELL_EDGE_METERS, ChunkKey, Frame, LocalVoxel, WorldPos};
-use voxel::{ChunkIndex, Lookup};
-use world_state::{ChunkSnapshot, CommitPoint, SavedWatermark, WorldRun};
+use space::ChunkKey;
+use voxel::Lookup;
+use world_state::{CommitPoint, SavedWatermark, WorldRun};
 
 use crate::{
     camera::{CameraFrame, FlyCamera},
+    edit_pick::{self, EditPick, Preview},
     edit_timing::EditTiming,
     edit_tool::EditTool,
     input::GameInputPolicy,
@@ -19,18 +21,6 @@ use crate::{
     world_owner::WorldOwner,
     world_switch::{WorldSwitch, allows_world_controls},
 };
-
-/// 单格编辑视线拾取的最大距离（米）。
-const PICK_REACH_METERS: f64 = 12.0;
-
-/// 视线命中结果，包含命中实心格及放置所用的前一个相邻空格。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct VoxelHit {
-    pub(crate) hit: WorldPos,
-    pub(crate) place: Option<WorldPos>,
-    pub(crate) has_block: bool,
-    pub(crate) has_natural: bool,
-}
 
 /// 客户端窗口栏展示的编辑生效、保存故障与保存水位状态。
 #[derive(Debug, Default, Resource)]
@@ -174,6 +164,7 @@ impl EditInteractionState {
 
 pub(crate) fn install(app: &mut App) {
     app.init_resource::<EditInteractionState>()
+        .init_resource::<EditPick>()
         .add_systems(
             Update,
             poll_edit_outcomes
@@ -185,90 +176,144 @@ pub(crate) fn install(app: &mut App) {
 }
 
 #[derive(SystemParam)]
-struct EditInput<'w> {
+pub(crate) struct EditInput<'w> {
     keys: Option<Res<'w, ButtonInput<KeyCode>>>,
     buttons: Option<Res<'w, ButtonInput<MouseButton>>>,
     policy: Res<'w, GameInputPolicy>,
     phase: Option<Res<'w, WorldSwitch>>,
 }
 
-fn handle_edit_input(
+impl EditInput<'_> {
+    fn wants_tool_toggle(&self) -> bool {
+        self.policy.shortcuts
+            && self
+                .keys
+                .as_deref()
+                .is_some_and(|keys| keys.just_pressed(KeyCode::KeyB))
+    }
+
+    fn action_pressed(&self) -> Option<usize> {
+        let mouse = |button| {
+            self.policy.look
+                && self
+                    .buttons
+                    .as_deref()
+                    .is_some_and(|buttons| buttons.just_pressed(button))
+        };
+        if mouse(MouseButton::Left) {
+            Some(0)
+        } else if mouse(MouseButton::Middle)
+            || (self.policy.shortcuts
+                && self
+                    .keys
+                    .as_deref()
+                    .is_some_and(|keys| keys.just_pressed(KeyCode::KeyF)))
+        {
+            Some(1)
+        } else {
+            None
+        }
+    }
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Bevy 按值注入组合 SystemParam"
+)]
+pub(crate) fn handle_edit_input(
     input: EditInput<'_>,
     camera: Single<'_, '_, &Transform, With<FlyCamera>>,
     frame: Res<'_, CameraFrame>,
     mut runtime: ResMut<'_, ClientRuntime>,
     mut session: ResMut<'_, ClientSession>,
     mut state: ResMut<'_, EditInteractionState>,
+    mut picking: ResMut<'_, EditPick>,
 ) {
+    picking.preview = None;
     if runtime.smoke_active()
         || runtime.has_fault()
-        || !allows_world_controls(input.phase.map(Res::into_inner))
+        || !allows_world_controls(input.phase.as_deref())
         || session.status() != ConnectionStatus::Online
     {
         return;
     }
-    let policy = input.policy.into_inner();
-    if policy.shortcuts
-        && input
-            .keys
-            .as_deref()
-            .is_some_and(|keys| keys.just_pressed(KeyCode::KeyB))
-    {
+    if input.wants_tool_toggle() {
         state.tool = state.tool.toggle();
         state.last_status = None;
     }
-    let remove_pressed = policy.look
-        && input
-            .buttons
-            .as_deref()
-            .is_some_and(|buttons| buttons.just_pressed(MouseButton::Left));
-    let place_pressed = (policy.shortcuts
-        && input
-            .keys
-            .as_deref()
-            .is_some_and(|keys| keys.just_pressed(KeyCode::KeyF)))
-        || (policy.look
-            && input
-                .buttons
-                .as_deref()
-                .is_some_and(|buttons| buttons.just_pressed(MouseButton::Middle)));
-    if !remove_pressed && !place_pressed {
+    if !input.policy.look && !input.policy.shortcuts {
         return;
     }
-    let started = Instant::now();
+    let click = input.action_pressed().map(|index| (Instant::now(), index));
     let Some(view) = session.presentation(GROUP) else {
-        state.last_status = Some("等待区域同步".to_owned());
+        if click.is_some() {
+            state.last_status = Some("等待区域同步".to_owned());
+        }
         return;
     };
-    let camera = camera.into_inner();
-    let Some(hit) = pick_voxel(
-        frame.into_inner().0,
-        camera.translation,
-        camera.forward(),
-        |key| view.snapshot(key),
-        PICK_REACH_METERS,
-    ) else {
-        state.last_status = Some("视线内没有可编辑体素".to_owned());
+    let frame = frame.into_inner().0;
+    let (eye, direction) = edit_pick::sight(camera.into_inner());
+    let aim = if runtime.walking_spawn().is_some() {
+        if session.motion_authority().is_none() {
+            return;
+        }
+        EditAim::Character { direction }
+    } else {
+        EditAim::LocalCamera {
+            frame,
+            eye,
+            direction,
+        }
+    };
+    let selection = PickRay::new(frame, eye, direction)
+        .map_err(|error| error.to_string())
+        .and_then(|ray| picking.select(&view, &ray));
+    let pick = match selection {
+        Ok(PickResult::Picked(pick)) => pick,
+        other => {
+            if click.is_some() {
+                state.last_status = Some(match other {
+                    Ok(PickResult::NoTarget) => "视线内没有可编辑体素".to_owned(),
+                    Ok(_) => "选取地形正在准备".to_owned(),
+                    Err(error) => format!("选取失败：{error}"),
+                });
+            }
+            return;
+        }
+    };
+    let Lookup::Known(snapshot) = view.snapshot(ChunkKey::containing(pick.target)) else {
         return;
     };
-    let Lookup::Known(snapshot) = view.snapshot(ChunkKey::containing(hit.hit)) else {
+    let actions = [true, false].map(|remove| state.tool.action(remove, snapshot.data().content()));
+    let anchors = actions.map(|action| action.ok().and_then(|action| action.anchor(&pick)));
+    picking.preview = Some(Preview {
+        frame,
+        #[cfg(test)]
+        pick,
+        anchors,
+        smooth: state.tool == EditTool::Smooth,
+    });
+    let Some((started, index)) = click else {
         return;
     };
-    let request = match state
-        .tool
-        .request(remove_pressed, hit, snapshot.data().content())
-    {
-        Ok(request) => request,
-        Err(reason) => {
+    let action = match (actions[index], anchors[index]) {
+        (Ok(action), Some(_)) => action,
+        (Ok(_), None) => {
+            state.last_status = Some("没有可用于放置或填充的相邻空格".to_owned());
+            return;
+        }
+        (Err(reason), _) => {
             state.last_status = Some(reason.to_owned());
             return;
         }
     };
-    match session.submit_edit_with_prediction(
+    match session.submit_picked_edit_with_prediction(
         GROUP,
-        request.shape,
-        request.mode,
-        request.precondition,
+        PickIntent {
+            aim,
+            expected: pick,
+            action,
+        },
     ) {
         Ok(submission) => state.note_submission(submission, &mut runtime, started),
         Err(error) => {
@@ -347,98 +392,12 @@ const fn reject_label(reason: EditRejectReason) -> &'static str {
         EditRejectReason::InvalidContent => "内容非法",
         EditRejectReason::TargetOccupied => "目标格已占用",
         EditRejectReason::CoexistenceConflict => "共存规则冲突",
-        EditRejectReason::PreconditionFailed => "前置状态已变",
+        EditRejectReason::PreconditionFailed => "选取目标或前置状态已变",
         EditRejectReason::Conflict => "并发修改冲突",
         EditRejectReason::Capacity => "驻留预算不足",
         EditRejectReason::Backpressure => "保存队列背压",
         EditRejectReason::SaveFault => "保存故障停写",
         EditRejectReason::ContentMismatch => "内容版本不符",
-    }
-}
-
-/// 沿相机视线在同一冻结输入上做三维网格步进（DDA），遇未驻留区域立即停止。
-pub(crate) fn pick_voxel<'a>(
-    frame: Frame,
-    origin: Vec3,
-    direction: Dir3,
-    mut lookup: impl FnMut(ChunkKey) -> Lookup<&'a ChunkSnapshot>,
-    max_meters: f64,
-) -> Option<VoxelHit> {
-    let dir = direction.as_dvec3();
-    let max_cells = max_meters / CELL_EDGE_METERS;
-    if !max_cells.is_finite() || max_cells <= 0.0 || !origin.is_finite() {
-        return None;
-    }
-    let start = origin.as_dvec3() / CELL_EDGE_METERS;
-    let floored = start.floor();
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "相机局部坐标经 rebase 限制在 1000m 内，格坐标远在 i32 范围内"
-    )]
-    let mut cell = [floored.x as i32, floored.y as i32, floored.z as i32];
-    let step = [
-        if dir.x >= 0.0 { 1_i32 } else { -1_i32 },
-        if dir.y >= 0.0 { 1_i32 } else { -1_i32 },
-        if dir.z >= 0.0 { 1_i32 } else { -1_i32 },
-    ];
-    let delta = [axis_delta(dir.x), axis_delta(dir.y), axis_delta(dir.z)];
-    let mut t_max = [
-        axis_initial_t(start.x, floored.x, dir.x),
-        axis_initial_t(start.y, floored.y, dir.y),
-        axis_initial_t(start.z, floored.z, dir.z),
-    ];
-
-    let mut previous_air = None;
-    let max_steps = 256_usize;
-    for _ in 0..max_steps {
-        let pos = frame.to_world_voxel(LocalVoxel(cell)).ok()?;
-        let Lookup::Known(snapshot) = lookup(ChunkKey::containing(pos)) else {
-            return None;
-        };
-        let sample = snapshot.data().data().get(ChunkIndex::containing(pos));
-        let has_block = sample.block.0 != 0;
-        let has_natural = sample.natural.is_inside();
-        if has_block || has_natural {
-            return Some(VoxelHit {
-                hit: pos,
-                place: previous_air,
-                has_block,
-                has_natural,
-            });
-        }
-        previous_air = Some(pos);
-
-        let axis = if t_max[0] <= t_max[1] && t_max[0] <= t_max[2] {
-            0
-        } else if t_max[1] <= t_max[2] {
-            1
-        } else {
-            2
-        };
-        if t_max[axis] > max_cells {
-            break;
-        }
-        cell[axis] = cell[axis].checked_add(step[axis])?;
-        t_max[axis] += delta[axis];
-    }
-    None
-}
-
-fn axis_delta(component: f64) -> f64 {
-    if component.abs() < 1e-12 {
-        f64::INFINITY
-    } else {
-        (1.0 / component).abs()
-    }
-}
-
-fn axis_initial_t(coord: f64, cell_floor: f64, component: f64) -> f64 {
-    if component > 1e-12 {
-        (cell_floor + 1.0 - coord) / component
-    } else if component < -1e-12 {
-        (coord - cell_floor) / -component
-    } else {
-        f64::INFINITY
     }
 }
 
@@ -459,9 +418,9 @@ mod tests {
     };
     use render::{DisplayLimits, NaturalDisplay};
     use replica::{ClientAuditLimits, ClientLimits, PredictionMiss, ReplicaLimits};
-    use space::{ChunkRange, SpaceId};
+    use space::{ChunkRange, SpaceId, WorldPos};
     use voxel::{ChunkData, NaturalId, VoxelSample};
-    use world_state::{ChunkUpdate, CommitSeq, GenerationId, RunEpoch, WorldId};
+    use world_state::{ChunkSnapshot, ChunkUpdate, CommitSeq, GenerationId, RunEpoch, WorldId};
 
     use crate::{config::Options, edit_timing::Stage};
 

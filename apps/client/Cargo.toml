@@ -78,6 +78,7 @@ devtools = { path = "../../client/devtools" }
 edit = { path = "../../crates/edit" }
 host = { path = "../../server/host" }
 image.workspace = true
+interaction = { path = "../../crates/interaction" }
 mesh = { path = "../../crates/mesh" }
 net = { path = "../../crates/net" }
 query = { path = "../../crates/query" }

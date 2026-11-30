@@ -138,6 +138,9 @@ fn build_and_run(
         .map(|path| devtools::install_exit_report(&mut app, path))
         .transpose()?;
     let interactive = !app.world().resource::<ClientRuntime>().smoke_active();
+    if interactive {
+        crate::edit_preview::install(&mut app);
+    }
     devtools::install_graphics(&mut app, debug_ui, interactive);
     app.add_plugins(TerrainPlugin);
     let scene = app

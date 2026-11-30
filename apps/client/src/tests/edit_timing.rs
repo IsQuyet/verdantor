@@ -67,6 +67,10 @@ fn f8_reopen_separates_timing_for_reused_operation_ids() {
         .query_filtered::<&mut Transform, With<FlyCamera>>()
         .single_mut(app.world_mut())
         .unwrap() = edit_pose;
+    advance_until(&mut app, "新运行已重建视线选取", |world| {
+        let preview = world.resource::<crate::edit_pick::EditPick>().preview?;
+        preview.anchors[1]
+    });
     tap(&mut app, KeyCode::KeyF, Key::Character("f".into()));
     let new = app
         .world()

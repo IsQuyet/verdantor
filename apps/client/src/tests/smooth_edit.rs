@@ -24,7 +24,8 @@ use world_state::{CommitPoint, WorldRun};
 use crate::{
     camera::{CameraFrame, FlyCamera},
     config::Options,
-    edit_interaction::{EditInteractionState, pick_voxel},
+    edit_interaction::EditInteractionState,
+    edit_pick::EditPick,
     retirement::RetirementWorker,
     runtime::{ClientRuntime, GROUP},
     startup::{start, start_with_save_probe},
@@ -120,19 +121,14 @@ fn aim_at(
 ) -> WorldPos {
     let view = presentation(app.world()).unwrap();
     let frame = app.world().resource::<CameraFrame>().0;
+    let mut picking = EditPick::default();
     let (pose, hit) = [5.75, 0.75, 10.75, -4.25, 15.75]
         .into_iter()
         .flat_map(|y| (6_u8..26).map(move |z| (y, z)))
         .find_map(|(y, z)| {
             let pose = Transform::from_xyz(x, y, f32::from(z) * 0.5 + 0.25)
                 .looking_to(Vec3::NEG_Y, Vec3::Z);
-            let hit = pick_voxel(
-                frame,
-                pose.translation,
-                pose.forward(),
-                |key| view.snapshot(key),
-                12.0,
-            )?;
+            let hit = picking.select_ready_for_test(&view, frame, &pose)?;
             accepts(&view, hit.place?).then_some((pose, hit))
         })
         .expect("预期地形夹具在指定位置有可填表面");
@@ -140,6 +136,10 @@ fn aim_at(
         .query_filtered::<&mut Transform, With<FlyCamera>>()
         .single_mut(app.world_mut())
         .unwrap() = pose;
+    advance_until(app, "共享选取已生成放置预览", |world| {
+        let preview = world.resource::<EditPick>().preview?;
+        (preview.pick == hit && preview.anchors[1] == hit.place).then_some(())
+    });
     hit.place.unwrap()
 }
 
@@ -271,15 +271,14 @@ fn await_speculative_display(app: &mut App, keys: [ChunkKey; 2]) {
 fn pick_raised(app: &mut App, view: &PresentationView) -> WorldPos {
     let pose = camera(app);
     let frame = app.world().resource::<CameraFrame>().0;
-    pick_voxel(
-        frame,
-        pose.translation,
-        pose.forward(),
-        |key| view.snapshot(key),
-        12.0,
-    )
-    .unwrap()
-    .hit
+    let hit = EditPick::default()
+        .select_ready_for_test(view, frame, &pose)
+        .unwrap();
+    advance_until(app, "预测曲面的编辑预览", |world| {
+        let preview = world.resource::<EditPick>().preview?;
+        (preview.pick == hit && preview.smooth && preview.anchors[0] == Some(hit.target))
+            .then_some(hit.target)
+    })
 }
 
 // 第二笔键鼠编辑在第一笔尚未确认时拾取预测凸面；两侧显示收敛且 F8 同档重开保持样本。

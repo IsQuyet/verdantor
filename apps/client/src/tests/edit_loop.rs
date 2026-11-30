@@ -20,7 +20,7 @@ use world_state::{CommitPoint, CommitSeq};
 use crate::{edit_interaction::EditInteractionState, runtime::GROUP};
 
 use super::{
-    headless::APPLICATION_RUN,
+    headless::{APPLICATION_RUN, headless_integrated},
     lifecycle_support::{headless_options, lifecycle_options},
 };
 
@@ -85,7 +85,8 @@ fn integrated_place_and_remove_block_updates_confirmed_view() {
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let options = lifecycle_options(NaturalView::Surface(NaturalMethod::SurfaceNets));
-    let (mut app, host, completed) = headless_options(&options);
+    let (_, integrated) = crate::startup::start_programmatic(&options, None).unwrap();
+    let (mut app, host, completed) = headless_integrated(App::new(), &options, integrated);
 
     let target = WorldPos::new(SpaceId(1), [2, 12, 2]);
     let target_key = ChunkKey::containing(target);
@@ -105,27 +106,6 @@ fn integrated_place_and_remove_block_updates_confirmed_view() {
         )
         .expect("提交放置命令成功");
     let placed_at = wait_confirmed_block(&mut app, target_key, target_index, stone, None);
-
-    // 同时验证视线网格拾取能命中刚放置的石块并给出相邻空格。
-    let frame = app.world().resource::<crate::camera::CameraFrame>().0;
-    let session = app.world().resource::<ClientSession>();
-    let replica = session.replica(GROUP).expect("主空间副本已存在");
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "测试坐标远在 f32 精确范围内"
-    )]
-    let cell = space::CELL_EDGE_METERS as f32;
-    let hit = crate::edit_interaction::pick_voxel(
-        frame,
-        Vec3::new(0.5 * cell, 12.5 * cell, 2.5 * cell),
-        Dir3::X,
-        |key| replica.confirmed().snapshot(key),
-        12.0,
-    )
-    .expect("视线拾取应命中刚放置的石块");
-    assert_eq!(hit.hit, target);
-    assert!(hit.has_block);
-    assert_eq!(hit.place, Some(WorldPos::new(SpaceId(1), [1, 12, 2])));
 
     // 再提交移除方块，确认副本恢复为空方块列。
     app.world_mut()
@@ -170,7 +150,8 @@ fn persistent_world_preserves_placed_block_across_client_restarts() {
     let target_index = ChunkIndex::containing(target);
 
     // 首次进入：放置石块并等待客户端收到覆盖该提交的耐久水位。
-    let (mut app, host, completed) = headless_options(&options);
+    let (_, integrated) = crate::startup::start_programmatic(&options, None).unwrap();
+    let (mut app, host, completed) = headless_integrated(App::new(), &options, integrated);
     let stone = wait_initial_stone(&mut app, target_key, target_index);
     app.world_mut()
         .resource_mut::<ClientSession>()

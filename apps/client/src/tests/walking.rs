@@ -3,9 +3,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bevy::prelude::*;
+use bevy::{input::InputPlugin, prelude::*};
 use host::ServerExitReason;
-use net::MotionSnapshot;
+use interaction::Action;
+use net::{EditAim, MotionSnapshot, PickIntent};
+use query::PickedContent;
 use render::NaturalView;
 use replica::ClientSession;
 use space::CELL_EDGE_METERS;
@@ -14,8 +16,10 @@ use crate::{
     application::finish_shutdown,
     camera::{CameraFrame, FlyCamera},
     config::Options,
+    edit_interaction::EditInteractionState,
+    edit_pick::{self, EditPick},
     retirement::RetirementWorker,
-    runtime::ClientRuntime,
+    runtime::{ClientRuntime, GROUP},
     startup::{start, start_with_step_terrain},
     walk,
     world_owner::WorldOwner,
@@ -25,6 +29,7 @@ use crate::{
 use super::{
     headless::{APPLICATION_RUN, headless_integrated},
     lifecycle_support::{LIFECYCLE_WAIT, lifecycle_options, wait_state},
+    smooth_edit::{advance_until, camera, presentation, press_left},
     waiting::{WaitGuard, WaitState},
 };
 
@@ -158,6 +163,96 @@ fn walking_stops_at_terrain_and_restarts_from_spawn_after_session_changes() {
     assert_camera(&mut app);
     drop(app);
     assert!(finish_shutdown(owner, &completed).is_ok());
+}
+
+// 行走会话只能从权威角色眼位编辑；同一高亮目标经真实输入确认后移除命中的自然列。
+#[test]
+fn walking_edits_from_the_authoritative_character_eye() {
+    let _application = APPLICATION_RUN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let options = options();
+    let (_, integrated) = start_with_step_terrain(&options).unwrap();
+    let mut base = App::new();
+    base.add_plugins(InputPlugin);
+    let (mut app, host, completed) = headless_integrated(base, &options, integrated);
+    await_pose(&mut app, "角色落地准备选取", |state| {
+        state.pose.ground_normal().is_some()
+    });
+    let pose = camera(&mut app).looking_to(Vec3::NEG_Y, Vec3::Z);
+    *app.world_mut()
+        .query_filtered::<&mut Transform, With<FlyCamera>>()
+        .single_mut(app.world_mut())
+        .unwrap() = pose;
+    let preview = advance_until(&mut app, "行走视线命中脚下自然面", |world| {
+        world.resource::<EditPick>().preview
+    });
+    let pick = preview.pick;
+    assert!(matches!(pick.content, PickedContent::Natural(_)));
+    assert_eq!(preview.anchors[0], Some(pick.target));
+    let (eye, direction) = edit_pick::sight(&pose);
+    app.world_mut()
+        .resource_mut::<ClientSession>()
+        .submit_picked_edit_with_prediction(
+            GROUP,
+            PickIntent {
+                aim: EditAim::LocalCamera {
+                    frame: preview.frame,
+                    eye,
+                    direction,
+                },
+                expected: pick,
+                action: Action::RemoveCell,
+            },
+        )
+        .unwrap();
+    advance_until(&mut app, "行走会话拒绝相机眼位", |world| {
+        let state = world.resource::<EditInteractionState>();
+        state
+            .title_suffix(false)?
+            .contains("拒绝：内容非法")
+            .then_some(())
+    });
+    assert!(
+        app.world()
+            .resource::<EditInteractionState>()
+            .last_applied()
+            .is_none()
+    );
+    advance_until(&mut app, "拒绝后原高亮恢复", |world| {
+        (world.resource::<EditPick>().preview?.pick == pick).then_some(())
+    });
+    press_left(&mut app);
+    advance_until(&mut app, "权威自然列移除并采用", |world| {
+        let at = world.resource::<EditInteractionState>().last_applied()?;
+        let view = presentation(world)?;
+        let voxel::Lookup::Known(snapshot) = view
+            .confirmed()
+            .snapshot(space::ChunkKey::containing(pick.target))
+        else {
+            return None;
+        };
+        (snapshot.changed_at() == at
+            && !snapshot
+                .data()
+                .data()
+                .get(voxel::ChunkIndex::containing(pick.target))
+                .natural
+                .is_inside())
+        .then_some(())
+    });
+    drop(app);
+    assert!(
+        completed
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .fault
+            .is_none()
+    );
+    assert!(matches!(
+        host.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
 }
 
 // 原生地形的真实启动种子也具备可落脚的出生区和完整客户端预测姿势。

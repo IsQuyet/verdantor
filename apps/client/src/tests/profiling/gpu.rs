@@ -188,7 +188,7 @@ impl OffscreenGpuFixture {
         }
     }
 
-    fn capture_image(&mut self, target: Handle<Image>) {
+    fn capture_image(&mut self, target: Handle<Image>, pixel_matches: fn(&[u8]) -> bool) -> usize {
         self.app
             .world_mut()
             .resource_mut::<CapturedImage>()
@@ -197,7 +197,7 @@ impl OffscreenGpuFixture {
             .world_mut()
             .spawn(Screenshot::image(target))
             .observe(
-                |event: On<ScreenshotCaptured>, mut captured: ResMut<CapturedImage>| {
+                move |event: On<ScreenshotCaptured>, mut captured: ResMut<CapturedImage>| {
                     let image = &event.image;
                     captured.colored_pixels = Some(
                         if image.texture_descriptor.format == TextureFormat::Rgba8UnormSrgb {
@@ -208,9 +208,7 @@ impl OffscreenGpuFixture {
                                 .map(|pixels| {
                                     pixels
                                         .chunks_exact(4)
-                                        .filter(|pixel| {
-                                            pixel[0] > 16 || pixel[1] > 16 || pixel[2] > 16
-                                        })
+                                        .filter(|pixel| pixel_matches(pixel))
                                         .count()
                                 })
                         } else {
@@ -235,7 +233,7 @@ impl OffscreenGpuFixture {
             .unwrap()
             .as_ref()
             .unwrap_or_else(|error| panic!("真实截图回读失败：{error}"));
-        assert!(*colored > 0, "只有黑色清屏，没有观察到实际 Mesh 绘制像素");
+        *colored
     }
 }
 
@@ -314,6 +312,70 @@ fn assert_measured_sources(app: &App) {
     }
 }
 
+fn amber(pixel: &[u8]) -> bool {
+    pixel[0] > 180 && pixel[1] > 150 && pixel[2] < 120
+}
+
+fn teal(pixel: &[u8]) -> bool {
+    pixel[0] < 125 && pixel[1] > 160 && pixel[2] > 145
+}
+
+// 单格和平滑预览均在真实离屏设备上产生各自操作色；清空目标后两色都消失。
+#[test]
+#[ignore = "需要实际 GPU，离屏运行不创建窗口"]
+fn edit_preview_draws_and_clears_real_outline_pixels() {
+    use query::{PickedContent, VoxelPick};
+    use space::{ChunkKey, Frame, SpaceId, WorldPos};
+
+    use crate::edit_pick::{EditPick, Preview};
+
+    let options =
+        super::super::lifecycle_support::lifecycle_options(render::NaturalView::default());
+    let (_, integrated) = crate::startup::start(&options).unwrap();
+    let mut fixture = OffscreenGpuFixture::from_app(App::new());
+    fixture
+        .app
+        .insert_resource(integrated.connection.session)
+        .init_resource::<EditPick>();
+    crate::edit_preview::install(&mut fixture.app);
+    let remove = WorldPos::new(SpaceId(1), [2, 0, 0]);
+    let place = WorldPos::new(SpaceId(1), [0, 0, 2]);
+    let frame = Frame::from(ChunkKey::containing(remove));
+    let pick = VoxelPick {
+        target: remove,
+        content: PickedContent::Block(voxel::BlockId(1)),
+        place: Some(place),
+    };
+    for smooth in [false, true] {
+        fixture.app.world_mut().resource_mut::<EditPick>().preview = Some(Preview {
+            frame,
+            pick,
+            anchors: [Some(remove), Some(place)],
+            smooth,
+        });
+        // 先让预览完成主世界调度、资产提取与管线准备，再请求 GPU 回读。
+        for _ in 0..4 {
+            fixture.app.update();
+        }
+        let removed = fixture.capture_image(fixture.target.clone(), amber);
+        let placed = fixture.capture_image(fixture.target.clone(), teal);
+        assert!(
+            removed > 0 && placed > 0,
+            "smooth={smooth} amber={removed} teal={placed}"
+        );
+        println!("edit_preview_pixels smooth={smooth} amber={removed} teal={placed}");
+    }
+    fixture.app.world_mut().resource_mut::<EditPick>().preview = None;
+    let remaining =
+        fixture.capture_image(fixture.target.clone(), |pixel| amber(pixel) || teal(pixel));
+    assert_eq!(remaining, 0);
+    drop(fixture);
+    assert!(matches!(
+        integrated.host.shutdown().wait().unwrap().reason,
+        host::ServerExitReason::Stopped
+    ));
+}
+
 // 真实离屏绘制、具名原生 GPU 区间和精确源帧样本来自同一次独立进程运行。
 #[test]
 #[ignore = "由 cargo profile 独立进程采集真实离屏GPU，不创建窗口"]
@@ -326,7 +388,10 @@ fn offscreen_tracy_and_source_frames() {
             measured_samples(app) >= REQUIRED_SAMPLES
         });
         assert_measured_sources(&fixture.app);
-        fixture.capture_image(fixture.target.clone());
+        let rendered = fixture.capture_image(fixture.target.clone(), |pixel| {
+            pixel[0] > 16 || pixel[1] > 16 || pixel[2] > 16
+        });
+        assert!(rendered > 0, "黑色清屏中未观察到实际 Mesh 像素");
         let samples = measured_samples(&fixture.app);
         let adapter = fixture.app.world().resource::<RenderAdapterInfo>();
         tracing::info!(

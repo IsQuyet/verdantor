@@ -27,7 +27,7 @@ use crate::{
     edit_interaction::EditInteractionState,
     retirement::RetirementWorker,
     runtime::{ClientRuntime, GROUP},
-    startup::start_with_save_probe,
+    startup::start_programmatic,
     world_owner::WorldOwner,
     world_switch::{self, FlushIntent, RestartConfirmed, WorldScene, WorldSwitch},
 };
@@ -157,7 +157,7 @@ fn setup_persistent_app(
 ) {
     let mut options = lifecycle_options(NaturalView::Surface(NaturalMethod::SurfaceNets));
     options.world = Some(save_dir.to_path_buf());
-    let (factory, integrated) = start_with_save_probe(&options, probe).unwrap();
+    let (factory, integrated) = start_programmatic(&options, Some(probe)).unwrap();
     let (mut app, host, completed) = headless_integrated(App::new(), &options, integrated);
     let worker = RetirementWorker::start().unwrap();
     let owner = WorldOwner::new(host, factory, worker);

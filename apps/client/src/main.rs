@@ -7,6 +7,8 @@ mod config;
 mod connection;
 mod diagnostics;
 mod edit_interaction;
+mod edit_pick;
+mod edit_preview;
 mod edit_timing;
 mod edit_tool;
 mod error;
