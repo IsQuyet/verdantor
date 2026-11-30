@@ -2981,6 +2981,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "interaction"
+version = "0.1.0"
+dependencies = [
+ "edit",
+ "query",
+ "space",
+ "voxel",
+]
+
+[[package]]
 name = "inventory"
 version = "0.3.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"

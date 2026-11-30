@@ -1,0 +1,17 @@
+[package]
+name = "interaction"
+description = "Verdantor 玩家视线目标与编辑意图的共享规则"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+edit = { path = "../edit" }
+query = { path = "../query" }
+space = { path = "../space" }
+voxel = { path = "../voxel" }
+
+[lints]
+workspace = true
