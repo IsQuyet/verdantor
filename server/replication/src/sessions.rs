@@ -1,7 +1,7 @@
 use std::{any::Any, cmp::Ordering, time::Instant};
 
 use edit::EditCommand;
-use net::{EditOutcome, SessionId};
+use net::{EditOutcome, MotionInput, MotionResponse, SessionId};
 use space::ChunkKey;
 use world::Residency;
 use world_state::SavedWatermark;
@@ -17,6 +17,7 @@ pub struct ServerSessions {
     sessions: Vec<Session>,
     next_interest: u64,
     request_start: usize,
+    motion_start: usize,
     limits: SessionLimits,
     watermark: Option<SavedWatermark>,
 }
@@ -29,6 +30,7 @@ impl ServerSessions {
             sessions: Vec::with_capacity(limits.connections.get()),
             next_interest: 0,
             request_start: 0,
+            motion_start: 0,
             limits,
             watermark: None,
         }
@@ -45,6 +47,48 @@ impl ServerSessions {
                 session.queue_watermark(watermark);
             }
             self.sessions.push(session);
+        }
+    }
+
+    /// 按会话注册顺序枚举仍持有活连接的身份。
+    pub fn active_session_ids(&self) -> impl Iterator<Item = SessionId> + '_ {
+        self.sessions
+            .iter()
+            .filter(|session| session.is_active())
+            .map(Session::id)
+    }
+
+    /// 逐活跃会话最多推进一个待处理运动输入，并保存准备完成的响应。
+    ///
+    /// `advance` 返回 `None` 时原输入保持在会话槽中等待后续地形就绪。范围谓词只对
+    /// 会话当前获准且未退役的订阅范围返回 true，其中包含批准的输入 halo。每次调用
+    /// 从上次之后的会话开始轮转，避免共享准备预算长期偏向固定会话。
+    pub fn advance_motion(
+        &mut self,
+        mut advance: impl FnMut(
+            SessionId,
+            MotionInput,
+            &dyn Fn(ChunkKey) -> bool,
+        ) -> Option<MotionResponse>,
+    ) {
+        let count = self.sessions.len();
+        if count == 0 {
+            return;
+        }
+        let cursor = self.motion_start % count;
+        let Some(start) = (0..count)
+            .map(|offset| (cursor + offset) % count)
+            .find(|&index| self.sessions[index].is_active())
+        else {
+            self.motion_start = (cursor + 1) % count;
+            return;
+        };
+        self.motion_start = (start + 1) % count;
+        let (before, after) = self.sessions.split_at_mut(start);
+        for session in after.iter_mut().chain(before) {
+            if session.is_active() {
+                session.advance_motion(&mut advance);
+            }
         }
     }
 
@@ -193,17 +237,26 @@ impl ServerSessions {
             }
         }
         let mut index = 0;
-        let start = self.request_start;
+        let request_start = self.request_start;
+        let motion_start = self.motion_start;
         self.sessions.retain(|session| {
             let keep = !session.retirement_complete();
-            if !keep && index < start {
-                self.request_start -= 1;
+            if !keep {
+                if index < request_start {
+                    self.request_start -= 1;
+                }
+                if index < motion_start {
+                    self.motion_start -= 1;
+                }
             }
             index += 1;
             keep
         });
         if self.request_start >= self.sessions.len() {
             self.request_start = 0;
+        }
+        if self.motion_start >= self.sessions.len() {
+            self.motion_start = 0;
         }
     }
 
@@ -526,5 +579,64 @@ mod tests {
                 .iter()
                 .all(|receipt| matches!(receipt.end(), Some(ConnectionEnd::HostEnded)))
         );
+    }
+
+    // 每次共享地形准备遍历都从上一轮后继会话开始，活跃身份排除已断开的连接。
+    #[test]
+    fn advance_motion_rotates_live_session_order_and_skips_disconnected_sessions() {
+        let mut residency = test_residency();
+        let limits = test_limits(2);
+        let guard = AdmissionGuard::new(limits.connections).unwrap();
+        let control = guard.control();
+        let acceptor = guard.acceptor();
+        let queue = net::QueueLimits {
+            messages: NonZeroUsize::new(4).unwrap(),
+            bytes: NonZeroUsize::new(1_000_000).unwrap(),
+        };
+        let mut clients = Vec::new();
+        for _ in 0..2 {
+            let (mut client, server) = net::local_connection(net::LocalLimits {
+                requests: queue,
+                control: queue,
+                chunks: queue,
+            });
+            net::ClientTransport::try_send(
+                &mut client,
+                ClientControl::MoveCharacter(net::MotionInput {
+                    sequence: NonZeroU64::MIN,
+                    intent: character::WalkIntent::IDLE,
+                }),
+            )
+            .unwrap();
+            acceptor.accept(server).unwrap();
+            clients.push(client);
+        }
+
+        let mut sessions = ServerSessions::new(limits);
+        sessions.accept_queued(&control);
+        let expected = sessions.active_session_ids().collect::<Vec<_>>();
+        assert_eq!(expected.len(), 2);
+        let now = Instant::now();
+        sessions.receive_requests(&mut residency, 1, &mut || now);
+        let mut first_visit = Vec::new();
+        sessions.advance_motion(|session, _, _| {
+            first_visit.push(session);
+            None
+        });
+        let mut second_visit = Vec::new();
+        sessions.advance_motion(|session, _, _| {
+            second_visit.push(session);
+            None
+        });
+        assert_eq!(first_visit, expected);
+        assert_eq!(second_visit, [expected[1], expected[0]]);
+
+        drop(clients.remove(0));
+        sessions.receive_requests(&mut residency, 1, &mut || now);
+        assert_eq!(
+            sessions.active_session_ids().collect::<Vec<_>>(),
+            [expected[1]]
+        );
+        sessions.finish(&mut residency).unwrap();
     }
 }

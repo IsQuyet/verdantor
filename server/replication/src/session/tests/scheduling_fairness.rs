@@ -276,8 +276,8 @@ fn expired_audit_read_token_cannot_send_a_new_control_generation() {
             let mut samples = 0;
             let mut clock = || {
                 samples += 1;
-                // 两个兴趣结果与编辑回执/水位 owner 各增加一次空槽探查，失效仍发生在 Audit 的实际尝试点。
-                if samples < 13 {
+                // 两个兴趣结果与编辑回执/运动回执/水位 owner 各增加一次空槽探查，失效仍发生在 Audit 的实际尝试点。
+                if samples < 14 {
                     now
                 } else {
                     now + limits.audit.max_duration
@@ -286,7 +286,12 @@ fn expired_audit_read_token_cannot_send_a_new_control_generation() {
             session
                 .supply_with_clock(&mut world, limits, 1, &mut clock)
                 .unwrap();
-            assert!(state.lock().unwrap().controls.is_empty());
+            let queue = state.lock().unwrap();
+            assert!(
+                queue.controls.is_empty(),
+                "unexpected controls: {:?}",
+                queue.controls
+            );
         }
         session
             .supply(&mut world, limits, 1, now + limits.audit.max_duration)

@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    num::NonZeroU64,
     ops::Bound::{Excluded, Unbounded},
     time::Instant,
 };
@@ -22,6 +23,7 @@ pub(super) enum OwnerSlot {
     Cache,
     Audit,
     EditOutcome,
+    Motion,
     Watermark,
     Interest(u64),
     Subscription(u64),
@@ -32,6 +34,7 @@ pub(super) enum ItemIdentity {
     Cache(CacheControlId),
     Audit(AuditId, AuditControlId),
     EditOutcome(OpId),
+    Motion(NonZeroU64),
     Watermark(SavedWatermark),
     Delivery(DeliveryHead),
     Interest(InterestResponse),
@@ -167,6 +170,10 @@ impl Session {
                 ItemIdentity::EditOutcome(self.edit.head_outcome()?),
                 Channel::Control,
             ),
+            OwnerSlot::Motion => (
+                ItemIdentity::Motion(self.motion_sequence()?),
+                Channel::Control,
+            ),
             OwnerSlot::Watermark => (
                 ItemIdentity::Watermark(self.edit.pending_watermark()?),
                 Channel::Control,
@@ -227,7 +234,7 @@ impl Session {
             .interests
             .len()
             .checked_mul(2)
-            .and_then(|slots| slots.checked_add(4))
+            .and_then(|slots| slots.checked_add(5))
             .ok_or(DisconnectReason::DeliveryInvariant("发送探查数量溢出"))?;
         let mut previous = self.scheduler.after;
         for _ in 0..probes {
@@ -298,6 +305,11 @@ impl Session {
                     *budget -= 1;
                 }
             }
+            OwnerSlot::Motion => {
+                if Session::send_motion(&mut self.motion, connection.as_mut())? {
+                    *budget -= 1;
+                }
+            }
             OwnerSlot::Watermark => {
                 if self.edit.send_watermark(connection.as_mut())? {
                     *budget -= 1;
@@ -350,7 +362,8 @@ fn next_owner(
         None => OwnerSlot::Cache,
         Some(OwnerSlot::Cache) => OwnerSlot::Audit,
         Some(OwnerSlot::Audit) => OwnerSlot::EditOutcome,
-        Some(OwnerSlot::EditOutcome) => OwnerSlot::Watermark,
+        Some(OwnerSlot::EditOutcome) => OwnerSlot::Motion,
+        Some(OwnerSlot::Motion) => OwnerSlot::Watermark,
         Some(OwnerSlot::Watermark) => interests
             .first_key_value()
             .map_or(OwnerSlot::Cache, |(&key, _)| OwnerSlot::Interest(key)),

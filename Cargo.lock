@@ -4527,6 +4527,7 @@ version = "0.1.0"
 dependencies = [
  "bevy_app",
  "blake3",
+ "character",
  "content",
  "edit",
  "imbl",

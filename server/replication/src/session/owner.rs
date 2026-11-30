@@ -55,6 +55,7 @@ pub(crate) struct Session {
     pub(super) draining_audit: Option<SubscriptionId>,
     pub(super) cache: CacheExchange,
     pub(super) edit: EditState,
+    pub(super) motion: Option<super::motion::MotionSlot>,
     pub(super) scheduler: SendScheduler,
     pub(super) prepare_serial: Option<NonZeroU64>,
     // 唯一终态写入方及槽位最后析构，早先字段的自有资源清完后才归还接纳容量。
@@ -80,6 +81,7 @@ impl Session {
             draining_audit: None,
             cache: CacheExchange::new(),
             edit: EditState::default(),
+            motion: None,
             scheduler: SendScheduler::new(),
             prepare_serial: Some(NonZeroU64::MIN),
             responsibility,
@@ -88,6 +90,10 @@ impl Session {
 
     pub(crate) const fn id(&self) -> SessionId {
         self.id
+    }
+
+    pub(crate) const fn is_active(&self) -> bool {
+        self.connection.is_some()
     }
 
     pub(crate) fn queue_watermark(&mut self, watermark: SavedWatermark) {
@@ -124,6 +130,7 @@ impl Session {
         self.last_fact = None;
         self.cache.disconnect();
         self.edit.clear();
+        self.motion = None;
         self.scheduler.clear();
         self.interests.clear();
         for subscription in std::mem::take(&mut self.subscriptions).into_values() {
@@ -219,6 +226,13 @@ impl Session {
                     handle_edit(residency, ticket, &command)
                 };
                 self.edit.push_dispatch(command, dispatch);
+                continue;
+            }
+            if let ClientControl::MoveCharacter(input) = control {
+                if self.motion.is_some() {
+                    return Err(DisconnectReason::InvalidRequest);
+                }
+                self.motion = Some(super::motion::MotionSlot::Request(input));
                 continue;
             }
             let now = clock();

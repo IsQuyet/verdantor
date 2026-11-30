@@ -8,6 +8,7 @@ mod fixtures;
 mod interest_admission;
 mod interest_fixtures;
 mod interest_lifecycle;
+mod motion;
 mod owner_lifecycle;
 mod owner_repair;
 mod preparation;
