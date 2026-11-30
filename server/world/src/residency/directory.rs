@@ -247,9 +247,14 @@ impl<G: Generator + 'static> Residency<G> {
             self.check_residency_budget(self.interests.values(), &snapshots)?;
             let planned = self.slots.plan_replace_batch(snapshots, self.limits)?;
             let commit_snapshots = planned.snapshots();
+            let geometry_changes = commit_snapshots
+                .iter()
+                .map(|snapshot| (snapshot.key(), geometry::solid_mask(snapshot)))
+                .collect::<Vec<_>>();
             let geometry = self.prepare_interaction(&commit_snapshots, draft)?;
             let ticket = reserve(at, &commit_snapshots).map_err(EditPublishError::Reservation)?;
             let published_keys = self.slots.apply_planned_batch(planned);
+            self.geometry.remove_changed(geometry_changes);
             self.geometry.apply(&geometry);
             self.published = at;
             self.register_interest_changes(published_keys);
@@ -317,7 +322,48 @@ impl<G: Generator + 'static> Residency<G> {
                 .all(|source| matches!(self.snapshot_ref(source), Lookup::Known(_)))
     }
 
-    /// 读取最近一次配套安装的权威交互几何。未准备、缺少输入或退出需求时返回 `None`。
+    /// 按需准备已驻留区块的交互几何，并安装到当前世界的派生缓存。
+    ///
+    /// 不改变驻留需求、快照、发布切点或 I/O 状态。可寻址世界边界之外的来源沿用
+    /// 几何构建器定义的合法延拓；其余邻域来源必须全部已驻留。
+    ///
+    /// # Errors
+    ///
+    /// 归属区块或必需邻域未驻留、几何构建失败或载荷超出缓存预算时拒绝，且不安装
+    /// 部分结果。
+    ///
+    /// # Panics
+    ///
+    /// 仅当单根几何批次违反其内部“每个请求根恰有一个结果”的不变量时触发。
+    pub fn prepare_interaction_geometry(
+        &mut self,
+        key: ChunkKey,
+    ) -> Result<Arc<mesh::InteractionGeometry>, ResidencyError> {
+        if matches!(self.snapshot_ref(key), Lookup::NotResident) {
+            return Err(ResidencyError::NotResident { key });
+        }
+        for source in geometry::neighborhood(key).filter(|&source| source != key) {
+            if matches!(self.snapshot_ref(source), Lookup::NotResident) {
+                return Err(ResidencyError::NotResident { key: source });
+            }
+        }
+        let batch = GeometryBatch::prepare(
+            &[key],
+            |source| self.snapshot_ref(source),
+            |root| self.geometry.get(root),
+        )?;
+        let geometry = Arc::clone(
+            &batch
+                .entries()
+                .first()
+                .expect("单根几何批次包含请求归属区块")
+                .1,
+        );
+        self.geometry.apply(&batch);
+        Ok(geometry)
+    }
+
+    /// 读取最近一次配套安装的权威交互几何。未准备或已失效时返回 `None`。
     #[must_use]
     pub fn interaction(&self, key: ChunkKey) -> Option<&Arc<mesh::InteractionGeometry>> {
         self.geometry.get(key)

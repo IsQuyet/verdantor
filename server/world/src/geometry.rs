@@ -40,6 +40,15 @@ impl GeometryCache {
         }
     }
 
+    pub(crate) fn remove_changed(&mut self, changes: impl IntoIterator<Item = (ChunkKey, u64)>) {
+        for root in changes
+            .into_iter()
+            .flat_map(|(key, mask)| affected_roots(key, mask))
+        {
+            self.remove(root);
+        }
+    }
+
     // 容量预检只针对整批结果；已驻留旧几何可按缓存规则淘汰，不会截断本批。
     pub(crate) fn apply(&mut self, batch: &GeometryBatch) {
         for (key, _) in &batch.entries {

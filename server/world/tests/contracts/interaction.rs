@@ -1,7 +1,7 @@
 use std::{convert::Infallible, sync::Arc};
 
 use edit::{EditCommand, EditContent, EditMode, EditShape, OpId, Precondition};
-use space::{RegionId, VoxelBox};
+use space::{ChunkKey, RegionId, SpaceId, VoxelBox, WorldPos};
 use voxel::{ChunkIndex, Lookup};
 use world::{EditPublishError, InterestId, InterestOrder, Residency};
 
@@ -291,4 +291,132 @@ fn prepared_geometry_checks_reads_outside_the_edit_scope() {
     );
     assert_eq!(world.published_at(), previous);
     assert!(matches!(world.sample(target), Lookup::Known(cell) if cell.sample().block.0 == 0));
+}
+
+// 已驻留且邻域完整的区块可在没有加载兴趣时准备并缓存交互几何。
+#[test]
+fn on_demand_interaction_geometry_prepares_non_desired_resident_root() {
+    let mut world = authority();
+    let root = accounting_key(0);
+    assert!(world.remove_interest(InterestId(1)));
+    let desired = world.desired_len();
+    let prepared = world.prepare_interaction_geometry(root).unwrap();
+    let cached = world.interaction(root).unwrap();
+    assert!(Arc::ptr_eq(&prepared, cached));
+    assert_eq!(world.desired_len(), desired);
+    assert!(
+        prepared
+            .natural()
+            .sources()
+            .matches(|key| world.snapshot_ref(key))
+    );
+}
+
+// 任一合法邻域来源未驻留时按需准备失败，且不留下部分几何缓存。
+#[test]
+fn on_demand_interaction_geometry_rejects_missing_neighborhood() {
+    let mut world = Residency::new(run(), shared_generator(false), limits(4, 4, 4, 1 << 20));
+    let root = accounting_key(0);
+    let bounds = VoxelBox::new(root.origin(), RegionId::from(root).max_inclusive()).unwrap();
+    world
+        .set_interest(
+            InterestId(1),
+            bounds,
+            bounds,
+            0,
+            InterestOrder::RangeMidpoint,
+        )
+        .unwrap();
+    fill_residents(&mut world);
+
+    assert!(matches!(
+        world.prepare_interaction_geometry(root),
+        Err(world::ResidencyError::NotResident { key }) if key != root
+    ));
+    assert!(world.interaction(root).is_none());
+}
+
+// 世界边界外的来源沿用几何邻域对不可寻址区块的合法延拓。
+#[test]
+fn on_demand_interaction_geometry_accepts_world_boundary_extension() {
+    let mut world = Residency::new(run(), shared_generator(false), limits(16, 16, 16, 1 << 20));
+    let root = ChunkKey::containing(WorldPos::new(SpaceId(1), [i64::MAX; 3]));
+    let minimum = root.checked_offset([-1; 3]).unwrap();
+    let bounds = VoxelBox::new(minimum.origin(), RegionId::from(root).max_inclusive()).unwrap();
+    world
+        .set_interest(
+            InterestId(1),
+            bounds,
+            bounds,
+            0,
+            InterestOrder::RangeMidpoint,
+        )
+        .unwrap();
+    fill_residents(&mut world);
+
+    assert!(world.prepare_interaction_geometry(root).is_ok());
+}
+
+// 固体实际差异使命中来源缓存失效，邻域之外的缓存继续保持原 Arc。
+#[test]
+fn solid_publish_invalidates_only_affected_on_demand_geometry() {
+    let mut world = authority();
+    let root = accounting_key(0);
+    let unaffected = accounting_key(1);
+    assert!(world.remove_interest(InterestId(1)));
+    let old_root = world.prepare_interaction_geometry(root).unwrap();
+    let old_unaffected = world.prepare_interaction_geometry(unaffected).unwrap();
+    let stone = world.content().block_id("verdantor:stone_cube").unwrap();
+    let edit = EditCommand::place_voxel(
+        OpId::FIRST,
+        root.origin().checked_offset([16; 3]).unwrap(),
+        EditContent::Block(stone),
+        Precondition::None,
+    );
+
+    world
+        .apply_edit(&edit, |_, _| Ok::<_, Infallible>(()))
+        .unwrap()
+        .unwrap();
+
+    assert!(world.interaction(root).is_none());
+    assert!(Arc::ptr_eq(
+        &old_unaffected,
+        world.interaction(unaffected).unwrap()
+    ));
+    assert!(!Arc::ptr_eq(
+        &old_root,
+        &world.prepare_interaction_geometry(root).unwrap()
+    ));
+}
+
+// 邻块边带固体变化会失效非需求根，重新准备后来源清单绑定当前快照。
+#[test]
+fn adjacent_solid_publish_invalidates_non_desired_interaction_geometry() {
+    let mut world = authority();
+    let root = accounting_key(0);
+    let neighbor = accounting_key(1);
+    assert!(world.remove_interest(InterestId(1)));
+    let previous = world.prepare_interaction_geometry(root).unwrap();
+    let stone = world.content().block_id("verdantor:stone_cube").unwrap();
+    let edit = EditCommand::place_voxel(
+        OpId::FIRST,
+        neighbor.origin().checked_offset([0, 16, 16]).unwrap(),
+        EditContent::Block(stone),
+        Precondition::None,
+    );
+    world
+        .apply_edit(&edit, |_, _| Ok::<_, Infallible>(()))
+        .unwrap()
+        .unwrap();
+
+    assert!(world.interaction(root).is_none());
+    let current = world.prepare_interaction_geometry(root).unwrap();
+    assert!(!Arc::ptr_eq(&previous, &current));
+    assert!(
+        current
+            .natural()
+            .sources()
+            .matches(|key| world.snapshot_ref(key))
+    );
 }
