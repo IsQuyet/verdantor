@@ -12,9 +12,11 @@ autolib = false
 bevy_app.workspace = true
 bevy_ecs.workspace = true
 content = { path = "../../crates/content" }
+edit = { path = "../../crates/edit" }
 host = { path = "../../server/host" }
 mesh = { path = "../../crates/mesh" }
 net = { path = "../../crates/net" }
+query = { path = "../../crates/query" }
 rayon.workspace = true
 render = { path = "../../client/render" }
 replica = { path = "../../client/replica" }
