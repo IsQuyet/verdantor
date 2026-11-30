@@ -297,7 +297,7 @@ where
     app.insert_resource(Runtime {
         config: *config,
         tick: NonZeroU64::MIN,
-        motion: MotionRuntime::new(config.run, motion),
+        motion: MotionRuntime::new(motion),
         executor: Some(executor),
         edits: EditScheduler::new(pool),
         persistence,

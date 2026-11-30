@@ -53,6 +53,7 @@ pub(super) struct AirGenerator {
     started: mpsc::Sender<()>,
     gate: Option<Arc<Gate>>,
     panic: bool,
+    floor: Option<(i64, VoxelSample)>,
 }
 impl Generator for AirGenerator {
     type Scratch = Vec<u8>;
@@ -64,17 +65,22 @@ impl Generator for AirGenerator {
         hash.update(b"host-test-air-v1\0");
         hash.update(&space.0.to_le_bytes());
         hash.update(&self.content.id().bytes());
+        if let Some((y, _)) = self.floor {
+            hash.update(&y.to_le_bytes());
+        }
         GenerationId::from_hash(hash.finalize())
     }
-    fn point(&self, _pos: WorldPos) -> VoxelSample {
-        VoxelSample::AIR
+    fn point(&self, pos: WorldPos) -> VoxelSample {
+        self.floor
+            .filter(|(y, _)| *y == pos.coords[1])
+            .map_or(VoxelSample::AIR, |(_, sample)| sample)
     }
     fn bounds(&self, _region: RegionId) -> DensityBounds {
         DensityBounds { min: 255, max: 255 }
     }
     fn chunk(
         &self,
-        _key: ChunkKey,
+        key: ChunkKey,
         scratch: &mut Vec<u8>,
     ) -> Result<ContentChunk, (ChunkIndex, ContentRuleError)> {
         self.threads.lock().unwrap().insert(thread::current().id());
@@ -85,10 +91,23 @@ impl Generator for AirGenerator {
         }
         scratch.resize(64, 1);
         assert!(!self.panic, "生成器故障注入");
-        ContentChunk::new(
-            Arc::clone(&self.content),
-            ChunkData::uniform(VoxelSample::AIR),
-        )
+        let floor = self.floor.filter(|(y, _)| {
+            let [x, _, z] = key.origin().coords;
+            ChunkKey::containing(WorldPos::new(key.space(), [x, *y, z])) == key
+        });
+        let data = floor.map_or_else(
+            || ChunkData::uniform(VoxelSample::AIR),
+            |(y, sample)| {
+                ChunkData::from_fn(|index| {
+                    if key.origin().coords[1] + i64::from(index.coords()[1]) == y {
+                        sample
+                    } else {
+                        VoxelSample::AIR
+                    }
+                })
+            },
+        );
+        ContentChunk::new(Arc::clone(&self.content), data)
     }
 }
 
@@ -110,10 +129,25 @@ pub(super) fn source(
             started,
             gate,
             panic,
+            floor: None,
         }),
         receiver,
     )
 }
+
+pub(super) fn floor_source(gate: Option<Arc<Gate>>) -> (Arc<AirGenerator>, mpsc::Receiver<()>) {
+    let (mut generator, receiver) = source(gate, false);
+    let unique = Arc::get_mut(&mut generator).unwrap();
+    unique.floor = Some((
+        16,
+        VoxelSample {
+            block: unique.content.block_id("verdantor:stone_cube").unwrap(),
+            ..VoxelSample::AIR
+        },
+    ));
+    (generator, receiver)
+}
+
 pub(super) fn pool(threads: usize) -> Arc<ThreadPool> {
     Arc::new(
         ThreadPoolBuilder::new()

@@ -9,6 +9,7 @@ mod motion_runtime;
 mod movement;
 mod picking;
 mod runtime;
+mod spawn;
 
 pub use config::{ServerConfig, TickBudget};
 pub use error::{ServerFault, StartError};

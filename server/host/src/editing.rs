@@ -657,7 +657,7 @@ mod tests {
         let root = ChunkKey::containing(target);
         let (mut world, mut sessions, mut peer) = player_world(root);
         let (mut scheduler, ready, release) = gated_scheduler();
-        let motion = MotionRuntime::new(world.run_id(), None);
+        let motion = MotionRuntime::new(None);
         let gate = open_gate(&motion);
         let stone = world.content().block_id("verdantor:stone_cube").unwrap();
         let place = |pos| {
@@ -739,7 +739,7 @@ mod tests {
     fn periodic_worker_completions_admit_the_third_session() {
         let (mut world, content, mut sessions, mut peers) = connected_world();
         let (mut scheduler, ready, release) = gated_scheduler();
-        let motion = MotionRuntime::new(world.run_id(), None);
+        let motion = MotionRuntime::new(None);
         let gate = open_gate(&motion);
         let ids = peers.each_ref().map(|peer| peer.id);
         let mut op_id = OpId::FIRST;
@@ -797,7 +797,7 @@ mod tests {
     fn a_vacant_slot_does_not_pin_the_request_budget_to_a_sync_sender() {
         let (mut world, content, mut sessions, [mut a, mut b, mut c]) = connected_world();
         let (mut scheduler, ready, release) = gated_scheduler();
-        let motion = MotionRuntime::new(world.run_id(), None);
+        let motion = MotionRuntime::new(None);
         let gate = open_gate(&motion);
         let mut receive = |scheduler: &mut EditScheduler| {
             scheduler.receive_requests(

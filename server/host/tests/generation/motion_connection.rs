@@ -6,16 +6,18 @@ use std::{
 };
 
 use character::{Config, Controller, Pose, WalkConfig, WalkIntent};
+use edit::{EditCommand, EditContent, EditMode, EditShape, OpId, Precondition};
 use host::{MotionConfig, ServerConfig, ServerExitReason, spawn_server_with_motion};
 use net::{
-    ClientControl, ClientTransport, InterestCapacity, InterestRequest, InterestVersion,
-    LocalClient, MotionInput, MotionRejection, MotionResponse, MotionSnapshot, ReceiveError,
-    ReceiveLimits, ServerControl, SessionId, SubscriptionId,
+    ClientControl, ClientTransport, EditOutcome, InterestCapacity, InterestRequest,
+    InterestVersion, LocalClient, MotionInput, MotionRejection, MotionResponse, MotionSnapshot,
+    ReceiveError, ReceiveLimits, ServerControl, SessionId, SubscriptionId,
 };
-use space::{ChunkKey, Frame, SpaceId};
+use space::{ChunkKey, Frame, SpaceId, WorldPos};
 use world_state::CommitPoint;
+use worldgen::Generator;
 
-use super::support::{Gate, Release, connection, pool, server_config, source};
+use super::support::{Gate, Release, connection, floor_source, pool, server_config, source};
 
 const WAIT: Duration = Duration::from_secs(5);
 const SPAWN: [f64; 3] = [12.0, 20.0, 12.0];
@@ -104,14 +106,31 @@ fn applied(client: &mut LocalClient, limits: ReceiveLimits) -> MotionSnapshot {
     snapshot
 }
 
+fn reconnect(
+    acceptor: &replication::ServerAcceptor,
+) -> (LocalClient, replication::ConnectionReceipt) {
+    let (fresh, mut transport) = connection();
+    let deadline = Instant::now() + WAIT;
+    let new_receipt = loop {
+        match acceptor.accept(transport) {
+            Ok(receipt) => break receipt,
+            Err(replication::AcceptRejected::Full(returned)) => transport = returned,
+            Err(other) => panic!("宿主在角色断开后应继续接纳：{other:?}"),
+        }
+        assert!(Instant::now() < deadline, "断开的会话未释放接纳槽位");
+        thread::sleep(Duration::from_millis(1));
+    };
+    (fresh, new_receipt)
+}
+
 // 已批准但尚未生成的地形不提前确认请求；重连以新会话角色和输入前缀从出生姿势开始。
 #[test]
 fn running_host_waits_for_geometry_and_reclaims_disconnected_character() {
     let (config, motion) = configuration();
     let gate = Arc::new(Gate::default());
-    let release = Release(Arc::clone(&gate));
-    let (generator, started) = source(Some(gate), false);
+    let (generator, started) = floor_source(Some(Arc::clone(&gate)));
     let handle = spawn_server_with_motion(config, generator, pool(1), motion).unwrap();
+    let release = Release(gate);
     let acceptor = handle.acceptor();
     let (mut client, transport) = connection();
     let receipt = acceptor.accept(transport).unwrap();
@@ -143,17 +162,7 @@ fn running_host_waits_for_geometry_and_reclaims_disconnected_character() {
     assert!((second.pose.center()[0] - SPAWN[0] - 1.0).abs() < 1e-9);
     drop(client);
 
-    let (mut fresh, mut transport) = connection();
-    let deadline = Instant::now() + WAIT;
-    let new_receipt = loop {
-        match acceptor.accept(transport) {
-            Ok(receipt) => break receipt,
-            Err(replication::AcceptRejected::Full(returned)) => transport = returned,
-            Err(other) => panic!("宿主在角色断开后应继续接纳：{other:?}"),
-        }
-        assert!(Instant::now() < deadline, "断开的会话未释放接纳槽位");
-        thread::sleep(Duration::from_millis(1));
-    };
+    let (mut fresh, new_receipt) = reconnect(&acceptor);
     assert_ne!(new_receipt.session(), receipt.session());
     subscribe(&mut fresh, new_receipt.session());
     send(&mut fresh, 1);
@@ -166,11 +175,75 @@ fn running_host_waits_for_geometry_and_reclaims_disconnected_character() {
     ));
 }
 
+// 方块占据旧出生胶囊后，重连应在当前世界的安全地面采用新角色，保留已生效编辑。
+#[test]
+fn reconnect_lands_safely_after_edit_occupies_the_preferred_spawn() {
+    let (config, motion) = configuration();
+    let (generator, _) = floor_source(None);
+    let stone = generator
+        .content()
+        .block_id("verdantor:stone_cube")
+        .unwrap();
+    let handle = spawn_server_with_motion(config, generator, pool(1), motion).unwrap();
+    let acceptor = handle.acceptor();
+    let (mut client, transport) = connection();
+    let receipt = acceptor.accept(transport).unwrap();
+    subscribe(&mut client, receipt.session());
+    // 等待几何准备与首个角色输入，确保后续编辑在已加载的权威区域进行。
+    send(&mut client, 1);
+    let _ = applied(&mut client, config.sessions.receive);
+    let obstruction = WorldPos::new(SpaceId(1), [12, 20, 12]);
+    client
+        .try_send(ClientControl::SubmitEdit(EditCommand {
+            op_id: OpId::FIRST,
+            shape: EditShape::Box {
+                min: obstruction.checked_offset([-1, 0, -1]).unwrap(),
+                size: [3, 1, 3],
+            },
+            mode: EditMode::Place(EditContent::Block(stone)),
+            precondition: Precondition::None,
+        }))
+        .unwrap();
+    let deadline = Instant::now() + WAIT;
+    let edit_at = loop {
+        match client.try_receive_control(config.sessions.receive) {
+            Ok(ServerControl::EditOutcome {
+                outcome: EditOutcome::Applied { at },
+                ..
+            }) => break at,
+            Ok(ServerControl::EditOutcome { outcome, .. }) => {
+                panic!("障碍物编辑被拒绝：{outcome:?}")
+            }
+            Ok(_) | Err(ReceiveError::Empty) => {}
+            Err(error) => panic!("等待编辑回执：{error:?}"),
+        }
+        while client.try_receive_chunk(config.sessions.receive).is_ok() {}
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    };
+    drop(client);
+    while receipt.end().is_none() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let (mut fresh, receipt) = reconnect(&acceptor);
+    subscribe(&mut fresh, receipt.session());
+    send(&mut fresh, 1);
+    let result = applied(&mut fresh, config.sessions.receive);
+    assert_eq!(result.terrain_at, edit_at);
+    assert!(result.pose.ground_normal().is_some());
+    assert!(result.pose.center()[1] > SPAWN[1]);
+    assert!(matches!(
+        handle.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
+}
+
 // 未批准地形时明确拒绝，连接仍可建立兴趣后重送同一输入。
 #[test]
 fn running_host_rejects_motion_before_interest_without_consuming_input() {
     let (config, motion) = configuration();
-    let (generator, _) = source(None, false);
+    let (generator, _) = floor_source(None);
     let handle = spawn_server_with_motion(config, generator, pool(1), motion).unwrap();
     let (mut client, transport) = connection();
     let receipt = handle.acceptor().accept(transport).unwrap();
@@ -187,6 +260,37 @@ fn running_host_rejects_motion_before_interest_without_consuming_input() {
     assert_eq!(
         applied(&mut client, config.sessions.receive).through_input,
         Some(NonZeroU64::MIN)
+    );
+    assert!(matches!(
+        handle.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
+}
+
+// 完整地形内没有可用支撑时回报明确的出生失败，输入保持未采用。
+#[test]
+fn spawn_search_exhaustion_has_a_distinct_response() {
+    let (config, motion) = configuration();
+    let (generator, _) = source(None, false);
+    let handle = spawn_server_with_motion(config, generator, pool(1), motion).unwrap();
+    let (mut client, transport) = connection();
+    let receipt = handle.acceptor().accept(transport).unwrap();
+    subscribe(&mut client, receipt.session());
+    send(&mut client, 1);
+    assert_eq!(
+        next_motion(&mut client, config.sessions.receive),
+        MotionResponse::Rejected {
+            sequence: NonZeroU64::MIN,
+            reason: MotionRejection::NoSafeSpawn,
+        }
+    );
+    send(&mut client, 2);
+    assert_eq!(
+        next_motion(&mut client, config.sessions.receive),
+        MotionResponse::Rejected {
+            sequence: NonZeroU64::new(2).unwrap(),
+            reason: MotionRejection::InputOrder,
+        }
     );
     assert!(matches!(
         handle.shutdown().wait().unwrap().reason,
