@@ -20,8 +20,8 @@ pub use contact::{ContactScratch, contact_surface};
 pub use cube::{CubeFace, CubeMesh, CubeNeighborhood, CubeQuad, CubeScratch, greedy_cubes};
 pub use error::MeshError;
 pub use geometry::{
-    LocalBounds, NaturalMesh, NaturalMeshMemoryBreakdown, NaturalMethod, NaturalVertex,
-    SurfaceGeometry,
+    LocalBounds, NaturalFaceSource, NaturalMesh, NaturalMeshMemoryBreakdown, NaturalMethod,
+    NaturalVertex, SurfaceGeometry,
 };
 pub use interaction::{InteractionGeometry, InteractionScratch};
 pub use marching_cubes::{MarchingScratch, marching_cubes};

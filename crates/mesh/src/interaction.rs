@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use content::CompiledShape;
 use space::ChunkKey;
 use voxel::{BlockId, BrickIndex, BrickView, ChunkIndex, ColumnKind, Lookup, NaturalSample};
@@ -5,7 +7,8 @@ use world_state::ChunkSnapshot;
 
 use crate::{
     BlockNeighborhood, ChunkNeighborhood, ContactScratch, MeshError, NaturalMesh, SurfaceScratch,
-    contact_surface, neighborhood::read_snapshot, surface_nets,
+    contact::contact_surface_with_faces, geometry::NaturalFaceSource, neighborhood::read_snapshot,
+    surface_nets::surface_nets_with_faces,
 };
 
 /// 一次交互几何准备可复用的私有缓冲，供权威和预测调用同一构建规则。
@@ -22,6 +25,7 @@ pub struct InteractionScratch {
 #[derive(Debug, Clone)]
 pub struct InteractionGeometry {
     natural: NaturalMesh,
+    faces: Arc<Vec<NaturalFaceSource>>,
     hard: ChunkSnapshot,
 }
 
@@ -49,12 +53,7 @@ impl InteractionGeometry {
     ) -> Result<Self, MeshError> {
         let hard = read_snapshot(key, &mut lookup)?;
         let hard_bytes = hard.memory_usage().total_bytes();
-        let contact_budget = max_bytes
-            .checked_sub(hard_bytes)
-            .ok_or(MeshError::OutputBytes {
-                required: hard_bytes,
-                limit: max_bytes,
-            })?;
+        let _ = remaining_budget(max_bytes, hard_bytes)?;
         let mut lookup = |source| {
             if source == key {
                 Lookup::Known(hard.clone())
@@ -70,22 +69,30 @@ impl InteractionGeometry {
                 .cloned()
                 .map_or(Lookup::NotResident, Lookup::Known)
         })?;
-        let surface = surface_nets(&natural, &mut scratch.surface)?;
-        let natural = contact_surface(
+        let (surface, faces) = surface_nets_with_faces(&natural, &mut scratch.surface)?;
+        // 裁剪期间输入与新输出的来源数组可以同时在位；输出容量由裁剪构建器计入。
+        let fixed_bytes = hard_bytes.saturating_add(face_bytes(faces.capacity()));
+        let contact_budget = remaining_budget(max_bytes, fixed_bytes)?;
+        let (natural, clipped_faces) = contact_surface_with_faces(
             &natural,
             &blocks,
             &surface,
+            &faces,
             &mut scratch.contact,
             contact_budget,
         )
         .map_err(|error| match error {
             MeshError::OutputBytes { required, .. } => MeshError::OutputBytes {
-                required: required.saturating_add(hard_bytes),
+                required: required.saturating_add(fixed_bytes),
                 limit: max_bytes,
             },
             error => error,
         })?;
-        Ok(Self { natural, hard })
+        Ok(Self {
+            natural,
+            faces: Arc::new(clipped_faces.unwrap_or(faces)),
+            hard,
+        })
     }
 
     /// 在采用屏障重绑定正式快照，沿用已准备的接触几何载荷。
@@ -146,6 +153,7 @@ impl InteractionGeometry {
         )?;
         Some(Self {
             natural: self.natural.with_sources(sources),
+            faces: Arc::clone(&self.faces),
             hard: hard.clone(),
         })
     }
@@ -154,6 +162,14 @@ impl InteractionGeometry {
     #[must_use]
     pub const fn natural(&self) -> &NaturalMesh {
         &self.natural
+    }
+
+    /// 取得裁剪后索引数组中指定三角面序号的跨阈值采样边。
+    ///
+    /// 碎片继承原面的采样边；序号越界时返回 `None`。
+    #[must_use]
+    pub fn natural_face(&self, triangle: u32) -> Option<NaturalFaceSource> {
+        self.faces.get(usize::try_from(triangle).ok()?).copied()
     }
 
     /// 冻结的硬形状来源，查询只使用其中的方块列以及它绑定的内容解释。
@@ -185,7 +201,21 @@ impl InteractionGeometry {
             .memory_usage()
             .total_bytes()
             .saturating_add(self.hard.memory_usage().total_bytes())
+            .saturating_add(face_bytes(self.faces.capacity()))
     }
+}
+
+fn remaining_budget(limit: usize, used: usize) -> Result<usize, MeshError> {
+    limit.checked_sub(used).ok_or(MeshError::OutputBytes {
+        required: used,
+        limit,
+    })
+}
+
+fn face_bytes(capacity: usize) -> usize {
+    size_of::<Vec<NaturalFaceSource>>()
+        + 2 * size_of::<usize>()
+        + capacity * size_of::<NaturalFaceSource>()
 }
 
 fn same_shape(previous: &ChunkSnapshot, current: &ChunkSnapshot, mut masks: [u64; 3]) -> bool {

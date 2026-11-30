@@ -2,7 +2,7 @@ use world_state::SourceReadSession;
 
 use crate::{
     BlockNeighborhood, ChunkNeighborhood, LocalBounds, MeshError, NaturalMesh, NaturalVertex,
-    geometry::MeshBuilder,
+    geometry::{MeshBuilder, NaturalFaceSource},
 };
 
 use super::{
@@ -54,14 +54,62 @@ pub(super) fn contact_surface_with<const AIR_PROOF: bool, const COUNT_WORK: bool
     scratch: &mut ContactScratch,
     max_output_bytes: usize,
 ) -> Result<NaturalMesh, MeshError> {
+    contact_with_faces::<AIR_PROOF, COUNT_WORK>(
+        natural,
+        blocks,
+        mesh,
+        None,
+        scratch,
+        max_output_bytes,
+    )
+    .map(|(mesh, _)| mesh)
+}
+
+pub(crate) fn contact_surface_with_faces(
+    natural: &ChunkNeighborhood,
+    blocks: &BlockNeighborhood,
+    mesh: &NaturalMesh,
+    faces: &[NaturalFaceSource],
+    scratch: &mut ContactScratch,
+    max_output_bytes: usize,
+) -> Result<(NaturalMesh, Option<Vec<NaturalFaceSource>>), MeshError> {
+    // 输入来源数组与原三角形索引一同生成。
+    if faces.len() != mesh.geometry().indices().len() / 3 {
+        return Err(MeshError::MissingFaceSource);
+    }
+    contact_with_faces::<true, false>(
+        natural,
+        blocks,
+        mesh,
+        Some(faces),
+        scratch,
+        max_output_bytes,
+    )
+}
+
+fn contact_with_faces<const AIR_PROOF: bool, const COUNT_WORK: bool>(
+    natural: &ChunkNeighborhood,
+    blocks: &BlockNeighborhood,
+    mesh: &NaturalMesh,
+    faces: Option<&[NaturalFaceSource]>,
+    scratch: &mut ContactScratch,
+    max_output_bytes: usize,
+) -> Result<(NaturalMesh, Option<Vec<NaturalFaceSource>>), MeshError> {
     #[cfg(feature = "profiling")]
     let _span = tracing::info_span!(target: "verdantor::profiling", "mesh.contact", key = ?natural.key(), method = ?mesh.method(), max_output_bytes).entered();
     let result = scratch.reclaim_on_budget(|scratch| {
-        contact_attempt::<AIR_PROOF, COUNT_WORK>(natural, blocks, mesh, scratch, max_output_bytes)
+        contact_attempt::<AIR_PROOF, COUNT_WORK>(
+            natural,
+            blocks,
+            mesh,
+            faces,
+            scratch,
+            max_output_bytes,
+        )
     });
     #[cfg(feature = "profiling")]
     match &result {
-        Ok(mesh) => {
+        Ok((mesh, _)) => {
             tracing::info!(target: "verdantor::profiling", key = ?natural.key(), empty = mesh.geometry().indices().is_empty(), "mesh.contact.complete");
         }
         Err(error) => {
@@ -75,9 +123,10 @@ fn contact_attempt<const AIR_PROOF: bool, const COUNT_WORK: bool>(
     natural: &ChunkNeighborhood,
     blocks: &BlockNeighborhood,
     mesh: &NaturalMesh,
+    faces: Option<&[NaturalFaceSource]>,
     scratch: &mut ContactScratch,
     max_output_bytes: usize,
-) -> Result<NaturalMesh, MeshError> {
+) -> Result<(NaturalMesh, Option<Vec<NaturalFaceSource>>), MeshError> {
     let key = natural.key();
     for actual in [blocks.key(), mesh.geometry().key()] {
         if actual != key {
@@ -128,14 +177,14 @@ fn contact_attempt<const AIR_PROOF: bool, const COUNT_WORK: bool>(
                 .saturating_add(budget.reads),
             max_output_bytes,
         )?;
-        return Ok(result);
+        return Ok((result, None));
     }
 
     #[cfg(feature = "profiling")]
     let _fill_span =
         tracing::info_span!(target: "verdantor::profiling", "mesh.contact.fill", key = ?key)
             .entered();
-    let mut output = MeshBuilder::default();
+    let mut output = MeshBuilder::with_face_sources(faces.is_some());
     let count = mesh.geometry().vertices().len();
     budget.check(
         scratch,
@@ -145,8 +194,9 @@ fn contact_attempt<const AIR_PROOF: bool, const COUNT_WORK: bool>(
     scratch.vertices.reserve_exact(count);
     scratch.vertices.resize(count, None);
 
-    for indices in mesh.geometry().indices().chunks_exact(3) {
+    for (ordinal, indices) in mesh.geometry().indices().chunks_exact(3).enumerate() {
         let triangle = original_triangle(mesh, indices)?;
+        let face = faces.map(|faces| faces[ordinal]);
         collect_boxes::<AIR_PROOF, COUNT_WORK>(
             blocks,
             triangle,
@@ -175,10 +225,10 @@ fn contact_attempt<const AIR_PROOF: bool, const COUNT_WORK: bool>(
         }
         for index in 0..scratch.fragments.len() {
             let fragment = scratch.fragments[index];
-            emit_triangle(mesh, triangle, fragment, scratch, budget, &mut output)?;
+            emit_triangle(mesh, triangle, fragment, face, scratch, budget, &mut output)?;
         }
     }
-    Ok(output.finish(key, mesh.method(), sources))
+    Ok(output.finish_with_faces(key, mesh.method(), sources))
 }
 
 fn scan_contacts<'input, const AIR_PROOF: bool, const COUNT_WORK: bool>(
@@ -360,6 +410,7 @@ fn emit_triangle(
     mesh: &NaturalMesh,
     original: Triangle,
     fragment: Triangle,
+    face: Option<NaturalFaceSource>,
     scratch: &mut ContactScratch,
     budget: Budget,
     output: &mut MeshBuilder,
@@ -395,7 +446,7 @@ fn emit_triangle(
             output.vertex(vertex)?
         };
     }
-    output.triangle(indices)
+    output.triangle_from(indices, face)
 }
 
 fn interpolated_normal(

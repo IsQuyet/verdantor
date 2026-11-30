@@ -2,7 +2,7 @@ use voxel::NaturalSample;
 
 use crate::{
     ChunkNeighborhood, MeshError, NATURAL_HALO, NaturalMesh, NaturalMethod, NaturalVertex,
-    geometry::MeshBuilder,
+    geometry::{MeshBuilder, NaturalFaceSource},
 };
 
 use super::{
@@ -24,6 +24,22 @@ pub fn surface_nets(
     neighborhood: &ChunkNeighborhood,
     scratch: &mut SurfaceScratch,
 ) -> Result<NaturalMesh, MeshError> {
+    extract(neighborhood, scratch, MeshBuilder::default()).map(|(mesh, _)| mesh)
+}
+
+pub(crate) fn surface_nets_with_faces(
+    neighborhood: &ChunkNeighborhood,
+    scratch: &mut SurfaceScratch,
+) -> Result<(NaturalMesh, Vec<NaturalFaceSource>), MeshError> {
+    let (mesh, faces) = extract(neighborhood, scratch, MeshBuilder::with_face_sources(true))?;
+    Ok((mesh, faces.ok_or(MeshError::MissingFaceSource)?))
+}
+
+fn extract(
+    neighborhood: &ChunkNeighborhood,
+    scratch: &mut SurfaceScratch,
+    mesh: MeshBuilder,
+) -> Result<(NaturalMesh, Option<Vec<NaturalFaceSource>>), MeshError> {
     #[cfg(feature = "profiling")]
     let _span = tracing::info_span!(target: "verdantor::profiling", "mesh.surface_nets", key = ?neighborhood.key()).entered();
     let mut sources = neighborhood.new_sources();
@@ -32,10 +48,7 @@ pub fn surface_nets(
         let _span = tracing::info_span!(target: "verdantor::profiling", "mesh.surface_nets.prepare", key = ?neighborhood.key()).entered();
         scratch.prepare(neighborhood, &mut sources)?
     };
-    let mut extractor = Extractor {
-        scratch,
-        mesh: MeshBuilder::default(),
-    };
+    let mut extractor = Extractor { scratch, mesh };
     if may_cross {
         #[cfg(feature = "profiling")]
         let _span = tracing::info_span!(target: "verdantor::profiling", "mesh.surface_nets.fill", key = ?neighborhood.key()).entered();
@@ -49,12 +62,13 @@ pub fn surface_nets(
             }
         }
     }
-    let mesh = extractor
-        .mesh
-        .finish(neighborhood.key(), NaturalMethod::SurfaceNets, sources);
+    let (mesh, faces) =
+        extractor
+            .mesh
+            .finish_with_faces(neighborhood.key(), NaturalMethod::SurfaceNets, sources);
     #[cfg(feature = "profiling")]
     tracing::info!(target: "verdantor::profiling", key = ?neighborhood.key(), empty = mesh.geometry().indices().is_empty(), "mesh.surface_nets.complete");
-    Ok(mesh)
+    Ok((mesh, faces))
 }
 
 struct Extractor<'a> {
@@ -63,7 +77,8 @@ struct Extractor<'a> {
 }
 
 impl Extractor<'_> {
-    fn edge(&mut self, min: [u8; 3], axis: usize) -> Result<(), MeshError> {
+    fn edge(&mut self, min: [u8; 3], direction: u8) -> Result<(), MeshError> {
+        let axis = usize::from(direction);
         let lower = min.map(|value| usize::from(value) + usize::from(NATURAL_HALO));
         let mut upper = lower;
         upper[axis] += 1;
@@ -91,7 +106,8 @@ impl Extractor<'_> {
         for (target, cell) in face.iter_mut().zip(cells) {
             *target = self.vertex(cell)?;
         }
-        self.mesh.quad(face)
+        self.mesh
+            .quad(face, NaturalFaceSource::new(min, direction, inside))
     }
 
     fn vertex(&mut self, cell: [u8; 3]) -> Result<u32, MeshError> {

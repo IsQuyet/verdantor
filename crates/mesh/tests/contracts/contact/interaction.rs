@@ -2,6 +2,7 @@ use std::{collections::HashSet, sync::Arc};
 
 use content::{ContentChunk, QuarterTurn};
 use mesh::{InteractionGeometry, InteractionScratch, MeshError, NaturalMethod};
+use space::ChunkKey;
 use voxel::{ChunkIndex, Lookup, NaturalSample};
 use world_state::{BrickChanges, ChunkSnapshot, ColumnVersion};
 
@@ -160,6 +161,82 @@ fn shape_reuse_keeps_new_material_and_same_shape_block_identity() {
     ));
     assert_eq!(reused.block(block), alternate);
     assert!(reused.natural().sources().matches(lookup));
+}
+
+// 曲面落在相邻块的空材料格。窗口框只减去部分面积，裁剪碎片保留原采样边。
+#[test]
+fn clipped_seam_face_retains_its_actual_inside_and_outside_samples() {
+    let key = root();
+    let scene = Scene::new(
+        key,
+        [8, 0, 0],
+        518,
+        vec![Placed::new([32, 15, 15], "window")],
+    );
+    let lookup = |source| Lookup::Known(scene.snapshots[&source].clone());
+    let mut scratch = InteractionScratch::default();
+    let original = extract(&scene.natural(key), NaturalMethod::SurfaceNets);
+    let result = InteractionGeometry::build(key, lookup, &mut scratch, usize::MAX).unwrap();
+    let mesh = result.natural().geometry();
+    assert!(mesh.indices().len() > original.geometry().indices().len());
+    let origin = key.origin().coords;
+    for (ordinal, indices) in mesh.indices().chunks_exact(3).enumerate() {
+        let [inside, outside] = result
+            .natural_face(u32::try_from(ordinal).unwrap())
+            .and_then(|face| face.samples(key))
+            .unwrap();
+        assert_eq!(inside.coords[0] - origin[0], 31);
+        assert_eq!(outside, inside.checked_offset([1, 0, 0]).unwrap());
+        assert_ne!(ChunkKey::containing(inside), ChunkKey::containing(outside));
+        for (point, expected) in [(inside, true), (outside, false)] {
+            let sample = scene.snapshots[&ChunkKey::containing(point)]
+                .data()
+                .data()
+                .get(ChunkIndex::containing(point))
+                .natural;
+            assert_eq!(sample.is_inside(), expected);
+        }
+        let start = std::array::from_fn::<_, 2, _>(|i| {
+            f64::from(i32::try_from(inside.coords[i + 1] - origin[i + 1]).unwrap())
+        });
+        for &index in indices {
+            let [x, y, z] = mesh.vertices()[usize::try_from(index).unwrap()].position();
+            assert!((x - 32.375).abs() < 1e-9);
+            for (value, min) in [y, z].into_iter().zip(start) {
+                assert!((min - 1e-9..=min + 1.0 + 1e-9).contains(&value));
+            }
+        }
+    }
+    let triangles = mesh.indices().len() / 3;
+    assert!(
+        result
+            .natural_face(u32::try_from(triangles).unwrap())
+            .is_none()
+    );
+    let geometry_bytes = result.natural().memory_usage().total_bytes()
+        + result.hard_source().memory_usage().total_bytes();
+    assert!(result.retained_bytes() >= geometry_bytes + 4 * triangles);
+    assert!(matches!(
+        InteractionGeometry::build(key, lookup, &mut scratch, geometry_bytes),
+        Err(MeshError::OutputBytes { .. })
+    ));
+}
+
+// 负向外法线的跨阈值边仍按内部、外部返回，不把最小端点当成编辑目标。
+#[test]
+fn face_samples_keep_the_inside_first_for_negative_orientation() {
+    let key = root();
+    let scene = Scene::new(key, [-8, 0, 0], -518, vec![]);
+    let result = InteractionGeometry::build(
+        key,
+        |source| Lookup::Known(scene.snapshots[&source].clone()),
+        &mut InteractionScratch::default(),
+        usize::MAX,
+    )
+    .unwrap();
+    let [inside, outside] = result.natural_face(0).unwrap().samples(key).unwrap();
+    assert_eq!(inside.coords[0] - key.origin().coords[0], 32);
+    assert_eq!(outside, inside.checked_offset([-1, 0, 0]).unwrap());
 }
 
 // 合法邻域缺失与载荷超限均拒绝交付半份交互几何。

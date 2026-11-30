@@ -5,24 +5,39 @@ use world_state::SourceManifest;
 
 use crate::MeshError;
 
-use super::{NaturalMesh, NaturalMethod, NaturalVertex, has_triangle_area};
+use super::{NaturalFaceSource, NaturalMesh, NaturalMethod, NaturalVertex, has_triangle_area};
 
 #[derive(Default)]
 pub(crate) struct MeshBuilder {
     vertices: Vec<NaturalVertex>,
     indices: Vec<u32>,
+    faces: Option<Vec<NaturalFaceSource>>,
 }
 
 impl MeshBuilder {
+    pub(crate) fn with_face_sources(track: bool) -> Self {
+        Self {
+            faces: track.then(Vec::new),
+            ..Self::default()
+        }
+    }
+
     /// 接触裁剪先合并核算工作集，再精确预留，后续 push 不触发几何倍增分配。
     pub(crate) fn reserve_exact(&mut self, vertices: usize, indices: usize) {
         self.vertices.reserve_exact(vertices);
         self.indices.reserve_exact(indices);
+        if let Some(faces) = &mut self.faces {
+            faces.reserve_exact(indices / 3);
+        }
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
         self.vertices.capacity() * size_of::<NaturalVertex>()
             + self.indices.capacity() * size_of::<u32>()
+            + self
+                .faces
+                .as_ref()
+                .map_or(0, |faces| faces.capacity() * size_of::<NaturalFaceSource>())
     }
 
     pub(crate) fn additional_bytes(&self, vertices: usize, indices: usize) -> usize {
@@ -30,6 +45,10 @@ impl MeshBuilder {
             * size_of::<NaturalVertex>()
             + (self.indices.len() + indices).saturating_sub(self.indices.capacity())
                 * size_of::<u32>()
+            + self.faces.as_ref().map_or(0, |faces| {
+                (faces.len() + indices / 3).saturating_sub(faces.capacity())
+                    * size_of::<NaturalFaceSource>()
+            })
     }
 
     pub(crate) fn vertex(&mut self, vertex: NaturalVertex) -> Result<u32, MeshError> {
@@ -38,12 +57,24 @@ impl MeshBuilder {
         Ok(id)
     }
 
-    pub(crate) fn quad(&mut self, [a, b, c, d]: [u32; 4]) -> Result<(), MeshError> {
-        self.triangle([a, b, c])?;
-        self.triangle([a, c, d])
+    pub(crate) fn quad(
+        &mut self,
+        [a, b, c, d]: [u32; 4],
+        source: NaturalFaceSource,
+    ) -> Result<(), MeshError> {
+        self.triangle_from([a, b, c], Some(source))?;
+        self.triangle_from([a, c, d], Some(source))
     }
 
     pub(crate) fn triangle(&mut self, indices: [u32; 3]) -> Result<(), MeshError> {
+        self.triangle_from(indices, None)
+    }
+
+    pub(crate) fn triangle_from(
+        &mut self,
+        indices: [u32; 3],
+        source: Option<NaturalFaceSource>,
+    ) -> Result<(), MeshError> {
         let positions = indices.map(|index| {
             usize::try_from(index)
                 .map(|index| self.vertices[index].position())
@@ -51,21 +82,39 @@ impl MeshBuilder {
         });
         let [a, b, c] = positions;
         if has_triangle_area([a?, b?, c?]) {
+            if let Some(faces) = &mut self.faces {
+                let Some(source) = source else {
+                    return Err(MeshError::MissingFaceSource);
+                };
+                faces.push(source);
+            }
             self.indices.extend_from_slice(&indices);
         }
         Ok(())
     }
 
     pub(crate) fn finish(
-        mut self,
+        self,
         key: ChunkKey,
         method: NaturalMethod,
         sources: SourceManifest,
     ) -> NaturalMesh {
+        self.finish_with_faces(key, method, sources).0
+    }
+
+    pub(crate) fn finish_with_faces(
+        mut self,
+        key: ChunkKey,
+        method: NaturalMethod,
+        sources: SourceManifest,
+    ) -> (NaturalMesh, Option<Vec<NaturalFaceSource>>) {
         if self.indices.is_empty() {
             self.vertices.clear();
         }
-        NaturalMesh::from_parts(key, method, self.vertices, self.indices, sources)
+        (
+            NaturalMesh::from_parts(key, method, self.vertices, self.indices, sources),
+            self.faces,
+        )
     }
 }
 

@@ -71,6 +71,8 @@ pub enum MeshError {
     },
     /// 输出顶点数量超过索引格式可表示范围。
     VertexLimit,
+    /// 一个交互三角面缺少生成它的格心采样边。
+    MissingFaceSource,
     /// 受检空间运算失败。
     Space(SpaceError),
 }
@@ -113,6 +115,7 @@ impl fmt::Display for MeshError {
                 )
             }
             Self::VertexLimit => formatter.write_str("几何顶点数量超出索引范围"),
+            Self::MissingFaceSource => formatter.write_str("交互曲面缺少生成采样边"),
             Self::Space(error) => write!(formatter, "几何输入空间运算失败：{error}"),
         }
     }

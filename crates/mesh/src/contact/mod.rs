@@ -8,4 +8,5 @@ mod scratch;
 mod tests;
 
 pub use extract::contact_surface;
+pub(crate) use extract::contact_surface_with_faces;
 pub use scratch::ContactScratch;
