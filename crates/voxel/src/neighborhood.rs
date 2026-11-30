@@ -125,29 +125,43 @@ impl InterpolationCell {
     ///
     /// 坐标不在有限的 [0, 1] 闭区间内时返回错误，不夹取输入。
     pub fn density_at(&self, fraction: [f64; 3]) -> Result<f64, VoxelError> {
+        self.density_and_gradient_at(fraction)
+            .map(|(value, _)| value)
+    }
+
+    /// 计算同一个三线性标量及其 X/Y/Z 解析梯度，单位分别为编码密度及编码密度每格。
+    ///
+    /// 位于单元边界时，梯度为本单元一侧的导数。
+    ///
+    /// # Errors
+    ///
+    /// 坐标不在有限的 [0, 1] 闭区间内时返回错误。
+    pub fn density_and_gradient_at(
+        &self,
+        fraction: [f64; 3],
+    ) -> Result<(f64, [f64; 3]), VoxelError> {
         if fraction.iter().any(|value| !(0.0..=1.0).contains(value)) {
             return Err(VoxelError::InvalidInterpolation);
         }
-        let value = self
-            .samples
-            .iter()
-            .enumerate()
-            .map(|(corner, sample)| {
-                let weight = fraction
-                    .iter()
-                    .enumerate()
-                    .map(|(axis, fraction)| {
-                        if corner & (1 << axis) == 0 {
-                            1.0 - fraction
-                        } else {
-                            *fraction
-                        }
-                    })
-                    .product::<f64>();
-                weight * f64::from(sample.density())
-            })
-            .sum();
-        Ok(value)
+        let mut value = 0.0;
+        let mut gradient = [0.0; 3];
+        for (corner, sample) in self.samples.iter().enumerate() {
+            let high = |axis| corner & (1_usize << axis) != 0;
+            let [x, y, z] = std::array::from_fn(|axis| {
+                if high(axis) {
+                    fraction[axis]
+                } else {
+                    1.0 - fraction[axis]
+                }
+            });
+            let density = f64::from(sample.density());
+            value += x * y * z * density;
+            for (axis, other_weights) in [y * z, x * z, x * y].into_iter().enumerate() {
+                let sign = if high(axis) { 1.0 } else { -1.0 };
+                gradient[axis] += sign * other_weights * density;
+            }
+        }
+        Ok((value, gradient))
     }
 
     /// 把跨面单元保守覆盖到与其相交的合法格盒。
@@ -179,6 +193,35 @@ mod tests {
 
     use super::*;
     use crate::NaturalId;
+
+    // 梯度来自同一三线性多项式，混合项使三个分量随其他轴的坐标变化。
+    #[test]
+    fn analytic_gradient_includes_mixed_density_terms() {
+        let chunk = ChunkKey::containing(WorldPos::new(SpaceId(1), [0; 3]));
+        let cell = InterpolationCell::gather(chunk, [0; 3], |pos| {
+            let [x, y, z] = pos.coords.map(|axis| u8::try_from(axis).unwrap());
+            let density = 64 + 48 * x + 16 * y + 8 * z + 32 * x * y * z;
+            Lookup::Known(
+                NaturalSample::new(
+                    NaturalId(u16::from(density < NaturalSample::SURFACE)),
+                    density,
+                )
+                .unwrap(),
+            )
+        })
+        .unwrap();
+        let fraction = [0.25, 0.5, 0.75];
+        let (value, gradient) = cell.density_and_gradient_at(fraction).unwrap();
+        assert_eq!(value.to_bits(), 93.0_f64.to_bits());
+        assert_eq!(
+            gradient.map(f64::to_bits),
+            [60.0_f64, 22.0, 12.0].map(f64::to_bits)
+        );
+        assert_eq!(
+            cell.density_at(fraction).unwrap().to_bits(),
+            value.to_bits()
+        );
+    }
 
     // 解析平面在格心采样之间回到准确表面且覆盖零材料格。
     #[test]
