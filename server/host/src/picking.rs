@@ -30,6 +30,10 @@ impl FrozenPick {
         session: SessionId,
         pick: &PickDispatch<'_>,
     ) -> Result<Self, EditRejectReason> {
+        #[cfg(feature = "profiling")]
+        let _capture =
+            tracing::info_span!(target: "verdantor::profiling", "host.edit.pick.capture", ?session)
+                .entered();
         let ray = aim(motion, session, pick.intent().aim)?;
         let mut snapshots = HashMap::new();
         let mut cached = HashMap::new();
@@ -70,6 +74,8 @@ impl FrozenPick {
     }
 
     pub(crate) fn verify(self) -> Result<PickProof, EditRejectReason> {
+        #[cfg(feature = "profiling")]
+        let _verify = tracing::info_span!(target: "verdantor::profiling", "host.edit.pick.verify", sources = self.snapshots.len(), cached_geometry = self.cached.len()).entered();
         let mut indexes = HashMap::new();
         let mut scratch = InteractionScratch::default();
         for key in self.ray.required_chunks() {
@@ -145,6 +151,8 @@ impl PickProof {
         world: &Residency<G>,
         allows: impl Fn(ChunkKey) -> bool,
     ) -> bool {
+        #[cfg(feature = "profiling")]
+        let _recheck = tracing::info_span!(target: "verdantor::profiling", "host.edit.pick.recheck", indexes = self.indexes.len()).entered();
         self.indexes.values().all(|terrain| {
             terrain.matches_confirmed(|key| {
                 if allows(key) {
