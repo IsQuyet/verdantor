@@ -2,7 +2,7 @@
 
 use std::{num::NonZeroU16, sync::Arc};
 
-use character::{Config, Controller, MoveOutcome};
+use character::{Config, Controller, LandingOutcome, MoveOutcome, Pose};
 use content::{
     BlockState, CompiledContent, ContentChunk, PackSource, QuarterTurn, StableName, compile,
 };
@@ -249,6 +249,43 @@ fn walker() -> character::Walker {
         },
     )
     .unwrap()
+}
+
+// 出生落点与正常站立共用胶囊间隙和可行走支撑，移动前的速度为零。
+#[test]
+fn landing_returns_the_same_standing_clearance_as_walking() {
+    let terrain = hard_scene(|[_, y, _]| (y == 7).then_some("verdantor:stone_cube"));
+    let start = Pose::new(Frame::from(root()), [12.0, 13.0, 12.0]).unwrap();
+    let LandingOutcome::Supported(landed) =
+        walker().landing(start, 8.0, |_| Some(&terrain)).unwrap()
+    else {
+        panic!("应在平整地面采用安全姿势");
+    };
+    assert!((landed.center()[1] - STANDING).abs() < 1e-6);
+    assert!(
+        landed
+            .ground_normal()
+            .is_some_and(|normal| normal[1] > 0.99)
+    );
+    assert_eq!(landed.vertical_speed().to_bits(), 0.0_f64.to_bits());
+}
+
+// 缺少任何必要交互几何时保留等待，已证实被占据或没有支撑时排除候选。
+#[test]
+fn landing_distinguishes_unknown_terrain_from_unavailable_candidates() {
+    let start = Pose::new(Frame::from(root()), [12.5; 3]).unwrap();
+    assert_eq!(
+        walker().landing(start, 4.0, |_| None).unwrap(),
+        LandingOutcome::NotReady { key: root() }
+    );
+    let air = scene(|_, _| VoxelSample::AIR);
+    let blocked = hard_scene(|pos| (pos == [12; 3]).then_some("verdantor:stone_cube"));
+    for terrain in [&air, &blocked] {
+        assert_eq!(
+            walker().landing(start, 4.0, |_| Some(terrain)).unwrap(),
+            LandingOutcome::Unavailable
+        );
+    }
 }
 
 // 有限但越出允许范围的行走分量报告专属输入错误。

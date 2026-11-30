@@ -7,4 +7,4 @@ mod walker;
 
 pub use controller::{Config, Controller, MoveOutcome};
 pub use error::MoveError;
-pub use walker::{Pose, WalkConfig, WalkIntent, WalkOutcome, Walker};
+pub use walker::{LandingOutcome, Pose, WalkConfig, WalkIntent, WalkOutcome, Walker};

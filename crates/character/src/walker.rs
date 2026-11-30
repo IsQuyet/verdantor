@@ -4,7 +4,7 @@ use glam::DVec3;
 use query::TerrainChunk;
 use space::{CHUNK_EDGE_I32, ChunkKey, Frame, LocalChunk};
 
-use crate::{Controller, MoveError, MoveOutcome};
+use crate::{Controller, MoveError, MoveOutcome, resolve};
 
 /// 无时钟固定步行规则的参数，长度使用 L0 格，速度使用格/秒，加速度使用格/秒²。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -117,6 +117,20 @@ pub enum WalkOutcome {
     InitiallyIntersecting,
 }
 
+/// 从给定起点沿竖直方向寻找可行走支撑的结果。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LandingOutcome {
+    /// 胶囊落在允许的坡度上，保留接触间隙，速度为零。
+    Supported(Pose),
+    /// 起点与几何相交，或向下的第一处接触没有可行走支撑。
+    Unavailable,
+    /// 探测还需要一块未准备好的交互几何。
+    NotReady {
+        /// 缺少的几何归属。
+        key: ChunkKey,
+    },
+}
+
 /// 由胶囊控制器和固定步行参数组成的无时钟运动规则。
 #[derive(Debug, Clone, Copy)]
 pub struct Walker {
@@ -152,6 +166,51 @@ impl Walker {
             return Err(MoveError::InvalidWalkConfig);
         }
         Ok(Self { controller, config })
+    }
+
+    /// 让胶囊从候选中心沿竖直方向探测 `depth` 个 L0 格，取得第一个支撑面上的姿势。
+    ///
+    /// 接触间隙与允许的坡度沿用行走规则。调用方须保证探测起点位于自然实体外；
+    /// 地形碰撞使用曲面，完全包在实体内的胶囊可能没有初始曲面接触。
+    ///
+    /// # Errors
+    ///
+    /// 深度非正或非有限，或者地形查询、坐标换锚失败时返回错误。
+    pub fn landing<'a>(
+        &self,
+        start: Pose,
+        depth: f64,
+        mut lookup: impl FnMut(ChunkKey) -> Option<&'a TerrainChunk>,
+    ) -> Result<LandingOutcome, MoveError> {
+        if !depth.is_finite() || depth <= 0.0 {
+            return Err(MoveError::InvalidMotion);
+        }
+        let result = resolve::landing(
+            self.controller,
+            start.center.into(),
+            depth,
+            |origin, delta| {
+                self.controller
+                    .sweep(start.frame, origin, delta)?
+                    .execute(&mut lookup)
+            },
+        )?;
+        match result {
+            MoveOutcome::Resolved {
+                center,
+                ground_normal: Some(normal),
+            } => {
+                let mut landed = Pose::new(start.frame, center)?;
+                landed.ground_normal = Some(normal);
+                Ok(LandingOutcome::Supported(landed))
+            }
+            MoveOutcome::InitiallyIntersecting
+            | MoveOutcome::Resolved {
+                ground_normal: None,
+                ..
+            } => Ok(LandingOutcome::Unavailable),
+            MoveOutcome::NotReady { key } => Ok(LandingOutcome::NotReady { key }),
+        }
     }
 
     /// 以固定时长积分一次输入，并在同一冻结地形视图中求解胶囊运动。

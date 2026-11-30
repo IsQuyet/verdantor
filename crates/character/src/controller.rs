@@ -96,14 +96,22 @@ impl Controller {
             return Err(MoveError::InvalidMotion);
         }
         resolve::translate(*self, center, displacement, |origin, delta| {
-            Query::sweep_capsule(
-                frame,
-                origin.to_array(),
-                delta.to_array(),
-                self.config.half_segment,
-                self.config.radius,
-            )?
-            .execute(&mut lookup)
+            self.sweep(frame, origin, delta)?.execute(&mut lookup)
         })
+    }
+
+    pub(crate) fn sweep(
+        &self,
+        frame: Frame,
+        origin: DVec3,
+        displacement: DVec3,
+    ) -> Result<Query, query::QueryError> {
+        Query::sweep_capsule(
+            frame,
+            origin.to_array(),
+            displacement.to_array(),
+            self.config.half_segment,
+            self.config.radius,
+        )
     }
 }

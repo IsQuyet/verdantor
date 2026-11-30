@@ -51,7 +51,32 @@ pub(crate) fn translate(
     cast: impl FnMut(DVec3, DVec3) -> Result<QueryResult, QueryError>,
 ) -> Result<MoveOutcome, MoveError> {
     let mut solver = Solver { controller, cast };
-    match solver.translate(center, desired) {
+    finish(solver.translate(center, desired))
+}
+
+pub(crate) fn landing(
+    controller: Controller,
+    center: DVec3,
+    depth: f64,
+    cast: impl FnMut(DVec3, DVec3) -> Result<QueryResult, QueryError>,
+) -> Result<MoveOutcome, MoveError> {
+    let mut solver = Solver { controller, cast };
+    finish(solver.support(center, depth).map(|support| {
+        support.map_or(
+            MoveOutcome::Resolved {
+                center: center.to_array(),
+                ground_normal: None,
+            },
+            |support| MoveOutcome::Resolved {
+                center: support.center.to_array(),
+                ground_normal: Some(support.normal.to_array()),
+            },
+        )
+    }))
+}
+
+fn finish(outcome: Result<MoveOutcome, Stop>) -> Result<MoveOutcome, MoveError> {
+    match outcome {
         Ok(moved) => Ok(moved),
         Err(Stop::Missing(key)) => Ok(MoveOutcome::NotReady { key }),
         Err(Stop::Intersecting) => Ok(MoveOutcome::InitiallyIntersecting),
