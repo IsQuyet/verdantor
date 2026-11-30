@@ -3519,6 +3519,7 @@ name = "net"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "character",
  "content",
  "crossbeam-channel",
  "edit",

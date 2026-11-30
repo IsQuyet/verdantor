@@ -7,12 +7,12 @@ use world_state::{ChunkRevisionId, ChunkTarget, SavedWatermark, WorldId};
 
 use crate::{
     AuditEnd, AuditId, AuditOutcome, BatchId, BatchManifest, CacheEntry, EditOutcome,
-    HoldingBoundary, HoldingDigest, HoldingEntry, InterestRequest, InterestResponse,
-    SubscriptionId,
+    HoldingBoundary, HoldingDigest, HoldingEntry, InterestRequest, InterestResponse, MotionInput,
+    MotionResponse, SubscriptionId,
 };
 
 /// 客户端通过可靠控制流提出的基础区域需求。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ClientControl {
     /// 在首条订阅之前声明本连接唯一一次可选缓存报价，无候选时可省略。
     ///
@@ -117,10 +117,12 @@ pub enum ClientControl {
     Resync(SubscriptionId),
     /// 提交一条离散体素编辑命令，由服务端权威校验、发布并回报生效结果。
     SubmitEdit(EditCommand),
+    /// 请求一个固定角色步；上一条运动回执到达后才能发送下一条。
+    MoveCharacter(MotionInput),
 }
 
 /// 服务端可靠有序的完整性控制消息，区域载荷走独立通道。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ServerControl {
     /// 请求缓存完整清单的下一页，任一时刻只有一个未结清 credit。
     CacheRead {
@@ -189,4 +191,6 @@ pub enum ServerControl {
     },
     /// 服务端已确认耐久的完整提交前缀，新会话先发当前初值、后续单调推进。
     SavedWatermark(SavedWatermark),
+    /// 发起方的权威运动回执，与区域事实通过同一可靠控制流交付。
+    CharacterMotion(Box<MotionResponse>),
 }

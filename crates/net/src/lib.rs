@@ -28,6 +28,6 @@ pub use local::{LocalClient, LocalServer, local_connection};
 pub use message::{
     BatchChange, BatchManifest, ChunkResult, ClientControl, EditOutcome, EditRejectReason,
     InterestApproval, InterestCapacity, InterestOutcome, InterestRejection, InterestRequest,
-    InterestResponse, ServerControl,
+    InterestResponse, MotionInput, MotionRejection, MotionResponse, MotionSnapshot, ServerControl,
 };
 pub use transport::{ClientTransport, PayloadSharing, SendRejected, ServerTransport};

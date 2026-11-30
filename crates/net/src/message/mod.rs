@@ -4,6 +4,7 @@ mod batch;
 mod control;
 mod edit;
 mod interest;
+mod motion;
 
 pub use batch::{BatchChange, BatchManifest, ChunkResult};
 pub use control::{ClientControl, ServerControl};
@@ -12,3 +13,4 @@ pub use interest::{
     InterestApproval, InterestCapacity, InterestOutcome, InterestRejection, InterestRequest,
     InterestResponse,
 };
+pub use motion::{MotionInput, MotionRejection, MotionResponse, MotionSnapshot};

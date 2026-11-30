@@ -84,6 +84,7 @@ impl ClientSession {
             ServerControl::SavedWatermark(watermark) => {
                 self.edit.receive_watermark(self.run, watermark)
             }
+            ServerControl::CharacterMotion(_) => Err(ClientFault::UnexpectedMotion),
             control => {
                 let subscription = match &control {
                     ServerControl::Manifest(manifest) => manifest.id().subscription(),

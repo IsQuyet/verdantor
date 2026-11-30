@@ -8,5 +8,6 @@ mod interest;
 mod inventory;
 mod lifecycle;
 mod manifest;
+mod motion;
 mod transport;
 mod updates;

@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 blake3.workspace = true
+character = { path = "../character" }
 content = { path = "../content" }
 crossbeam-channel.workspace = true
 edit = { path = "../edit" }

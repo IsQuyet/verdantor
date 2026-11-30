@@ -183,6 +183,8 @@ pub enum ClientFault {
     InterestProtocol,
     /// 编辑回执或耐久水位违反同运行或单调前进合同。
     EditProtocol,
+    /// 当前连接没有运动请求，却收到了权威运动回执。
+    UnexpectedMotion,
     /// 审计结束握手未能在固定期限内完成。
     AuditTimedOut,
     /// 接收消息或发送消息超过传输上限，可靠流必须终止。
