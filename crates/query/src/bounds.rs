@@ -95,7 +95,7 @@ impl Window {
     }
 }
 
-fn grid(coords: Vector) -> Result<[i32; 3], QueryError> {
+pub(crate) fn grid(coords: Vector) -> Result<[i32; 3], QueryError> {
     let floored = coords.floor();
     if !floored.is_finite()
         || floored.min_element() < f64::from(i32::MIN)
