@@ -77,8 +77,13 @@ impl MotionRuntime {
             sessions.advance_motion(|_, input, _| Some(reject(input, MotionRejection::Disabled)));
             return;
         };
+        #[cfg(feature = "profiling")]
+        let _motion_tick = tracing::info_span!(target: "verdantor::profiling", "host.motion.tick", tick = tick.get()).entered();
         let mut prepares = setup.preparations_per_tick.get();
         sessions.advance_motion(|id, input, allows| {
+            #[cfg(feature = "profiling")]
+            let _attempt = tracing::info_span!(target: "verdantor::profiling", "host.motion.input",
+                session = ?id, sequence = input.sequence.get(), tick = tick.get(), terrain_at = ?world.published_at()).entered();
             let actor = self.actors.entry(id).or_insert_with(|| Actor {
                 state: MotionAuthority::new(self.run, setup.walker, setup.spawn),
                 terrain: HashMap::new(),
@@ -117,11 +122,18 @@ impl Actor {
                     .is_some_and(|source| chunk.is_prepared_from(source))
         });
         let mut read = HashSet::new();
-        let reason = match self.state.advance(world, tick, Some(input), |key| {
-            let chunk = allows(key).then(|| self.terrain.get(&key)).flatten()?;
-            read.insert(key);
-            Some(chunk)
-        }) {
+        let step = {
+            #[cfg(feature = "profiling")]
+            let _solve = tracing::info_span!(target: "verdantor::profiling", "host.motion.solve",
+                sequence = input.sequence.get(), cached_indexes = self.terrain.len())
+            .entered();
+            self.state.advance(world, tick, Some(input), |key| {
+                let chunk = allows(key).then(|| self.terrain.get(&key)).flatten()?;
+                read.insert(key);
+                Some(chunk)
+            })
+        };
+        let reason = match step {
             Ok(MotionStep::Applied(snapshot)) => return Some(MotionResponse::Applied(snapshot)),
             Ok(MotionStep::NotReady { key }) => {
                 return self.prepare(world, input, key, allows, prepares, &read);
@@ -154,14 +166,31 @@ impl Actor {
             }
         }
         if *prepares == 0 {
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", sequence = input.sequence.get(),
+                root = ?key, reason = "budget", "host.motion.wait");
             return None;
         }
         *prepares -= 1;
-        let source = match world.interaction(key) {
-            Some(source) => std::sync::Arc::clone(source),
-            None => match world.prepare_interaction_geometry(key) {
+        let source = if let Some(source) = world.interaction(key) {
+            std::sync::Arc::clone(source)
+        } else {
+            let geometry = {
+                #[cfg(feature = "profiling")]
+                let _geometry =
+                    tracing::info_span!(target: "verdantor::profiling", "host.motion.geometry",
+                    sequence = input.sequence.get(), root = ?key)
+                    .entered();
+                world.prepare_interaction_geometry(key)
+            };
+            match geometry {
                 Ok(source) => source,
-                Err(ResidencyError::NotResident { key }) if allows(key) => return None,
+                Err(ResidencyError::NotResident { key }) if allows(key) => {
+                    #[cfg(feature = "profiling")]
+                    tracing::info!(target: "verdantor::profiling", sequence = input.sequence.get(),
+                        root = ?key, reason = "terrain", "host.motion.wait");
+                    return None;
+                }
                 Err(ResidencyError::NotResident { .. }) => {
                     return Some(reject(input, MotionRejection::OutsideInterest));
                 }
@@ -169,8 +198,12 @@ impl Actor {
                     return Some(reject(input, MotionRejection::Capacity));
                 }
                 Err(_) => return Some(reject(input, MotionRejection::Blocked)),
-            },
+            }
         };
+        #[cfg(feature = "profiling")]
+        let _index = tracing::info_span!(target: "verdantor::profiling", "host.motion.index",
+            sequence = input.sequence.get(), root = ?key, source_bytes = source.retained_bytes())
+        .entered();
         match TerrainChunk::build(source) {
             Ok(geometry) => {
                 self.terrain.insert(key, geometry);
