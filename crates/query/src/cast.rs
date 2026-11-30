@@ -1,6 +1,6 @@
-use mesh::InteractionGeometry;
+use mesh::{InteractionGeometry, NaturalFaceSource};
 use parry3d_f64::{math::Vector, shape::Capsule};
-use space::{CHUNK_EDGE_I32, ChunkKey, Frame, LocalChunk, SpaceError};
+use space::{CHUNK_EDGE_I32, ChunkKey, Frame, LocalChunk, SpaceError, WorldPos};
 use voxel::{BlockId, ChunkIndex};
 
 use crate::{
@@ -47,6 +47,17 @@ pub struct Hit {
     pub surface: Surface,
     /// 接触信息或初始相交。
     pub contact: Contact,
+    pub(crate) natural_face: Option<NaturalFaceSource>,
+}
+
+impl Hit {
+    /// 返回自然面射线命中对应的格心采样，依次为自然内部、外部。
+    ///
+    /// 采样可分属两个 Chunk。硬形状命中或胶囊扫掠不提供自然采样边。
+    #[must_use]
+    pub fn natural_face_samples(self) -> Option<[WorldPos; 2]> {
+        self.natural_face?.samples(self.owner)
+    }
 }
 
 /// 地形查询结果。需要完整的保守覆盖才能确定最近命中或畅通。

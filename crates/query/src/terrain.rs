@@ -54,6 +54,7 @@ impl TerrainChunk {
                 .map(|vertex| vertex.position().into())
                 .collect();
             let indices = geometry.indices().as_chunks::<3>().0.to_vec();
+            // 默认构造不删改或重排索引；射线的 subshape 仍是交互三角面里的序号。
             let shape =
                 TriMesh::new(vertices, indices).map_err(|error| QueryError::InvalidSurface {
                     key,
@@ -113,7 +114,7 @@ impl TerrainChunk {
     ) -> Result<Option<Hit>, QueryError> {
         let mut closest = None;
         let cast = Cast {
-            key: self.key(),
+            terrain: self,
             probe,
             origin,
             displacement,
@@ -167,14 +168,14 @@ impl TerrainChunk {
     }
 }
 
-struct Cast {
-    key: ChunkKey,
+struct Cast<'a> {
+    terrain: &'a TerrainChunk,
     probe: Probe,
     origin: Vector,
     displacement: Vector,
 }
 
-impl Cast {
+impl Cast<'_> {
     fn hit(
         &self,
         pose: &Pose,
@@ -182,25 +183,34 @@ impl Cast {
         surface: Surface,
         natural: Option<&TriMesh>,
     ) -> Result<Option<Hit>, QueryError> {
-        let error = || QueryError::UnreliableCast { key: self.key };
-        let (fraction, contact) = match self.probe {
+        let key = self.terrain.key();
+        let error = || QueryError::UnreliableCast { key };
+        let (fraction, contact, natural_face) = match self.probe {
             Probe::Ray => {
                 let ray = Ray::new(self.origin, self.displacement);
                 let Some(hit) = shape.cast_ray_and_get_normal(pose, &ray, 1.0, natural.is_none())
                 else {
                     return Ok(None);
                 };
-                let normal = if let Some(natural) = natural {
-                    natural.triangle_normal(hit.subshape).ok_or_else(error)?
+                let (normal, natural_face) = if let Some(natural) = natural {
+                    let face = self
+                        .terrain
+                        .source
+                        .natural_face(hit.subshape)
+                        .ok_or_else(error)?;
+                    (
+                        natural.triangle_normal(hit.subshape).ok_or_else(error)?,
+                        Some(face),
+                    )
                 } else {
-                    hit.normal
+                    (hit.normal, None)
                 };
                 let contact = if normal == Vector::ZERO && hit.time_of_impact == 0.0 {
                     Contact::InitiallyIntersecting
                 } else {
                     self.boundary(ray.point_at(hit.time_of_impact), normal)?
                 };
-                (hit.time_of_impact, contact)
+                (hit.time_of_impact, contact, natural_face)
             }
             Probe::Capsule(capsule) => {
                 let start = Pose::from_translation(self.origin);
@@ -229,23 +239,26 @@ impl Cast {
                         return Err(error());
                     }
                 };
-                (hit.time_of_impact, contact)
+                (hit.time_of_impact, contact, None)
             }
         };
         if !(0.0..=1.0).contains(&fraction) {
             return Err(error());
         }
         Ok(Some(Hit {
-            owner: self.key,
+            owner: key,
             fraction,
             surface,
             contact,
+            natural_face,
         }))
     }
 
     fn boundary(&self, point: Vector, normal: Vector) -> Result<Contact, QueryError> {
         let Some(normal) = normal.try_normalize().filter(|_| point.is_finite()) else {
-            return Err(QueryError::UnreliableCast { key: self.key });
+            return Err(QueryError::UnreliableCast {
+                key: self.terrain.key(),
+            });
         };
         Ok(Contact::Boundary {
             point: point.to_array(),

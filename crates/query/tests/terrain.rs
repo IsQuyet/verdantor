@@ -5,7 +5,7 @@ use std::{collections::HashMap, num::NonZeroU16, sync::Arc};
 use content::{BlockState, ContentChunk, PackSource, QuarterTurn, StableName, compile};
 use mesh::{InteractionGeometry, InteractionScratch};
 use query::{Contact, Hit, Query, QueryError, QueryResult, Surface, TerrainChunk};
-use space::{CHUNK_EDGE, ChunkKey, Frame, SpaceId};
+use space::{CHUNK_EDGE, ChunkKey, Frame, SpaceId, WorldPos};
 use voxel::{ChunkData, ChunkIndex, Lookup, NaturalSample, VoxelSample};
 use world_state::{ChunkSnapshot, GenerationId, RunEpoch, WorldId, WorldRun};
 
@@ -158,7 +158,7 @@ fn capsule_respects_window_aperture_width() {
     );
 }
 
-fn plane_scene(query: &Query) -> HashMap<ChunkKey, TerrainChunk> {
+fn plane_scene(query: &Query, window: Option<[i64; 3]>) -> HashMap<ChunkKey, TerrainChunk> {
     let pack = PackSource::parse(
         include_str!("../../../content/verdantor.base/manifest.json"),
         include_str!("../../../content/verdantor.base/definitions.json"),
@@ -166,8 +166,16 @@ fn plane_scene(query: &Query) -> HashMap<ChunkKey, TerrainChunk> {
     .unwrap();
     let content = compile(&[pack]).unwrap();
     let rock = NonZeroU16::new(content.natural_id("verdantor:rock").unwrap().0).unwrap();
+    let block = window.map(|position| (position, window_block()));
+    let (axis, outside) = if window.is_some() { (2, 132) } else { (0, 160) };
     scene(query, |at| VoxelSample {
-        natural: NaturalSample::from_density(if at[0] < CHUNK_EDGE { 32 } else { 160 }, rock),
+        natural: NaturalSample::from_density(
+            if at[axis] < CHUNK_EDGE { 32 } else { outside },
+            rock,
+        ),
+        block: block
+            .filter(|(position, _)| *position == at)
+            .map_or(voxel::BlockId(0), |(_, id)| id),
         ..VoxelSample::AIR
     })
 }
@@ -182,11 +190,15 @@ fn ray_wholly_outside_the_owner_cell_box_hits_its_natural_surface() {
         [-0.25, 0.0, 0.0],
     )
     .unwrap();
-    let terrain = plane_scene(&ray);
+    let terrain = plane_scene(&ray, None);
     let hit = hit(&ray, &terrain);
     assert_eq!(hit.owner, root());
     assert_eq!(hit.surface, Surface::Natural);
     assert!((hit.fraction - 0.5).abs() < 1e-12);
+    assert_eq!(
+        hit.natural_face_samples(),
+        Some([[31, 12, 12], [32, 12, 12]].map(|coords| WorldPos::new(SpaceId(1), coords)))
+    );
     assert_eq!(
         hit.contact,
         Contact::Boundary {
@@ -194,6 +206,24 @@ fn ray_wholly_outside_the_owner_cell_box_hits_its_natural_surface() {
             normal: [1.0, 0.0, 0.0]
         }
     );
+}
+
+// 射线穿过窗口开口后命中裁剪碎片，从同一原面取得采样边；窗框自身保留硬格身份。
+#[test]
+fn ray_through_window_opening_gets_clipped_natural_face_source() {
+    let frame = Frame::from(root());
+    let opening = Query::ray(frame, [12.5, 12.25, 33.25], [0.0, 0.0, -1.5]).unwrap();
+    let frame_bar = Query::ray(frame, [12.5, 12.0625, 33.25], [0.0, 0.0, -1.5]).unwrap();
+    let terrain = plane_scene(&opening, Some([12, 12, 32]));
+    let natural = hit(&opening, &terrain);
+    assert_eq!(natural.surface, Surface::Natural);
+    assert_eq!(
+        natural.natural_face_samples(),
+        Some([[12, 12, 31], [12, 12, 32]].map(|coords| WorldPos::new(SpaceId(1), coords)))
+    );
+    let bar = hit(&frame_bar, &terrain);
+    assert!(matches!(bar.surface, Surface::Block { id, .. } if id == window_block()));
+    assert!(bar.natural_face_samples().is_none());
 }
 
 // 胶囊只扫掠邻区块时也要考虑原归属区块的曲面边带。
@@ -207,7 +237,8 @@ fn capsule_hits_natural_overhang_from_the_neighbor_chunk() {
         0.125,
     )
     .unwrap();
-    let hit = hit(&sweep, &plane_scene(&sweep));
+    let hit = hit(&sweep, &plane_scene(&sweep, None));
+    assert!(hit.natural_face_samples().is_none());
     assert_eq!(hit.owner, root());
     assert_eq!(hit.surface, Surface::Natural);
     assert!((hit.fraction - 0.9375).abs() < 1e-4);
@@ -226,7 +257,7 @@ fn missing_overhang_owner_cannot_yield_clear_even_with_the_containing_chunk() {
         [-0.25, 0.0, 0.0],
     )
     .unwrap();
-    let mut terrain = plane_scene(&ray);
+    let mut terrain = plane_scene(&ray, None);
     assert!(terrain.remove(&root()).is_some());
     assert_eq!(
         ray.execute(|key| terrain.get(&key)).unwrap(),
