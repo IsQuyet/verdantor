@@ -6,4 +6,5 @@ mod faults_and_shutdown;
 mod fixtures;
 mod interest_and_audit;
 mod lifecycle;
+mod movement;
 mod transports;
