@@ -13,10 +13,38 @@ use crate::{ClientError, ClientFault};
 const MAX_QUEUED_EDITS: usize = 32;
 const MAX_RECORDED_OUTCOMES: usize = 64;
 
+#[derive(Debug, Clone)]
+pub(super) enum OutboundEdit {
+    Direct(EditCommand),
+    Picked {
+        op_id: OpId,
+        intent: Box<net::PickIntent>,
+    },
+}
+
+impl OutboundEdit {
+    fn op_id(&self) -> OpId {
+        match self {
+            Self::Direct(command) => command.op_id,
+            Self::Picked { op_id, .. } => *op_id,
+        }
+    }
+
+    fn control(&self) -> ClientControl {
+        match self {
+            Self::Direct(command) => ClientControl::SubmitEdit(*command),
+            Self::Picked { op_id, intent } => ClientControl::SubmitPickedEdit {
+                op_id: *op_id,
+                intent: Box::clone(intent),
+            },
+        }
+    }
+}
+
 /// 客户端单连接的编辑提交、在途操作号追踪、回执与耐久水位状态。
 pub(super) struct EditClientState {
     next_op_id: Option<OpId>,
-    outbound: VecDeque<EditCommand>,
+    outbound: VecDeque<OutboundEdit>,
     in_flight: VecDeque<OpId>,
     outcomes: VecDeque<(OpId, EditOutcome)>,
     saved_watermark: Option<SavedWatermark>,
@@ -97,6 +125,22 @@ impl ClientSession {
         mode: EditMode,
         precondition: Precondition,
     ) -> Result<OpId, ClientError> {
+        self.submit_outbound_edit(|op_id| {
+            let command = EditCommand {
+                op_id,
+                shape,
+                mode,
+                precondition,
+            };
+            Ok((OutboundEdit::Direct(command), command))
+        })
+        .map(|(op_id, _)| op_id)
+    }
+
+    pub(super) fn submit_outbound_edit(
+        &mut self,
+        build: impl FnOnce(OpId) -> Result<(OutboundEdit, EditCommand), ClientError>,
+    ) -> Result<(OpId, EditCommand), ClientError> {
         if self.status() != ConnectionStatus::Online {
             return Err(ClientError::ConnectionClosed);
         }
@@ -107,14 +151,10 @@ impl ClientSession {
             return Err(ClientError::EditQueueFull);
         }
         let op_id = self.edit.next_op_id.ok_or(ClientError::CounterExhausted)?;
+        let (outbound, command) = build(op_id)?;
         self.edit.next_op_id = op_id.next().ok();
-        self.edit.outbound.push_back(EditCommand {
-            op_id,
-            shape,
-            mode,
-            precondition,
-        });
-        Ok(op_id)
+        self.edit.outbound.push_back(outbound);
+        Ok((op_id, command))
     }
 
     /// 取出已收到的全部服务端编辑回执，按接收顺序返回。
@@ -137,24 +177,21 @@ impl ClientSession {
     }
 
     pub(super) fn send_edit(&mut self) -> Result<SendProgress, ClientFault> {
-        let Some(command) = self.edit.outbound.pop_front() else {
+        let Some(outbound) = self.edit.outbound.front() else {
             return Ok(SendProgress::Idle);
         };
-        let op_id = command.op_id;
+        let op_id = outbound.op_id();
+        let control = outbound.control();
         let Link::Online(transport) = &mut self.link else {
-            self.edit.outbound.push_front(command);
             return Ok(SendProgress::Blocked);
         };
-        match transport.try_send(ClientControl::SubmitEdit(command)) {
+        match transport.try_send(control) {
             Ok(()) => {
+                self.edit.outbound.pop_front();
                 self.edit.in_flight.push_back(op_id);
                 Ok(SendProgress::Sent)
             }
-            Err(SendRejected::Full(ClientControl::SubmitEdit(command))) => {
-                self.edit.outbound.push_front(command);
-                Ok(SendProgress::Blocked)
-            }
-            Err(SendRejected::Full(_)) => Err(ClientFault::EditProtocol),
+            Err(SendRejected::Full(_)) => Ok(SendProgress::Blocked),
             Err(SendRejected::TooLarge(_)) => Err(ClientFault::MessageTooLarge),
             Err(SendRejected::Disconnected(_)) => {
                 self.link = Link::Disconnected;

@@ -33,6 +33,7 @@ world-state = { path = "../../crates/world-state" }
 [dev-dependencies]
 blake3.workspace = true
 divan.workspace = true
+interaction = { path = "../../crates/interaction" }
 mesh = { path = "../../crates/mesh" }
 proptest.workspace = true
 tracing-subscriber.workspace = true

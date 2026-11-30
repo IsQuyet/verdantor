@@ -336,6 +336,43 @@ impl ClientSession {
         precondition: Precondition,
     ) -> Result<PredictedSubmission, ClientError> {
         let op_id = self.submit_edit(shape, mode, precondition)?;
+        let command = EditCommand {
+            op_id,
+            shape,
+            mode,
+            precondition,
+        };
+        Ok(self.predicted_submission(id, command))
+    }
+
+    /// 将玩家选取意图排队发送，并用同一解析命令生成本地预测。
+    ///
+    /// # Errors
+    ///
+    /// 连接或编辑队列不可用、操作号耗尽、选取不满足工具目标要求或命令参数非法时返回错误。
+    pub fn submit_picked_edit_with_prediction(
+        &mut self,
+        id: GroupId,
+        intent: net::PickIntent,
+    ) -> Result<PredictedSubmission, ClientError> {
+        let (op_id, command) = self.submit_outbound_edit(|op_id| {
+            let command = intent
+                .action
+                .command(op_id, &intent.expected)
+                .map_err(ClientError::PickedEdit)?
+                .ok_or(ClientError::PickedEditTargetMissing)?;
+            let outbound = super::edit::OutboundEdit::Picked {
+                op_id,
+                intent: Box::new(intent),
+            };
+            Ok((outbound, command))
+        })?;
+        debug_assert_eq!(op_id, command.op_id);
+        Ok(self.predicted_submission(id, command))
+    }
+
+    fn predicted_submission(&mut self, id: GroupId, command: EditCommand) -> PredictedSubmission {
+        let op_id = command.op_id;
         let prediction = if let Some(group) = self
             .groups
             .get_mut(&id)
@@ -346,12 +383,7 @@ impl ClientSession {
             group
                 .prediction
                 .append(
-                    EditCommand {
-                        op_id,
-                        shape,
-                        mode,
-                        precondition,
-                    },
+                    command,
                     group.replica.confirmed(),
                     &self.content,
                     self.limits.replica.confirmed_chunks.get(),
@@ -363,10 +395,10 @@ impl ClientSession {
         } else {
             Err(PredictionMiss::Unavailable)
         };
-        Ok(PredictedSubmission {
+        PredictedSubmission {
             op: op_id,
             prediction,
-        })
+        }
     }
 
     /// 获取本组当前的冻结表现输入，包含该组仍有效的本地预测。

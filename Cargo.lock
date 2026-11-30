@@ -4525,6 +4525,7 @@ dependencies = [
  "divan",
  "edit",
  "imbl",
+ "interaction",
  "mesh",
  "net",
  "proptest",

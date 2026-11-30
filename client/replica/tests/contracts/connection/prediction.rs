@@ -20,15 +20,15 @@ use super::fixtures::{connection, limits, session};
 const GROUP: GroupId = GroupId(0);
 const CENTER: WorldPos = WorldPos::new(SpaceId(1), [i64::MIN + 31, i64::MIN + 16, i64::MIN + 16]);
 
-struct Scene {
-    app: App,
-    server: LocalServer,
+pub(super) struct Scene {
+    pub(super) app: App,
+    pub(super) server: LocalServer,
     content: Arc<CompiledContent>,
     approval: InterestApproval,
 }
 
 impl Scene {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let pack = PackSource::parse(
             &format!(
                 r#"{{"format_version":{SOURCE_FORMAT_VERSION},"id":"test","dependencies":[]}}"#
@@ -76,7 +76,7 @@ impl Scene {
         scene
     }
 
-    fn client(&mut self) -> bevy_ecs::prelude::Mut<'_, ClientSession> {
+    pub(super) fn client(&mut self) -> bevy_ecs::prelude::Mut<'_, ClientSession> {
         self.app.world_mut().resource_mut::<ClientSession>()
     }
 
@@ -127,11 +127,11 @@ impl Scene {
         );
     }
 
-    fn rock(&self) -> NaturalId {
+    pub(super) fn rock(&self) -> NaturalId {
         self.content.natural_id("test:rock").unwrap()
     }
 
-    fn view(&self) -> PresentationView {
+    pub(super) fn view(&self) -> PresentationView {
         self.app
             .world()
             .resource::<ClientSession>()
@@ -160,7 +160,7 @@ impl Scene {
     }
 }
 
-fn sample(view: &PresentationView, pos: WorldPos) -> VoxelSample {
+pub(super) fn sample(view: &PresentationView, pos: WorldPos) -> VoxelSample {
     let Lookup::Known(snapshot) = view.snapshot(ChunkKey::containing(pos)) else {
         panic!("应有体素载荷");
     };
