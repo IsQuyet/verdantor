@@ -1,0 +1,225 @@
+use std::sync::Arc;
+
+use mesh::InteractionGeometry;
+use parry3d_f64::{
+    math::{Pose, Vector},
+    query::{Ray, ShapeCastOptions, ShapeCastStatus, cast_shapes},
+    shape::{Cuboid, Shape, TriMesh},
+};
+use space::{CHUNK_EDGE_I32, ChunkKey};
+use voxel::ChunkIndex;
+
+use crate::{
+    Contact, Hit, QueryError, Surface,
+    bounds::Bounds,
+    cast::{Probe, keep_closer},
+};
+
+struct Natural {
+    shape: TriMesh,
+    bounds: Bounds,
+}
+
+/// 一个归属 Chunk 的可复用查询几何，与原交互快照绑定。
+///
+/// 只为自然三角形创建碰撞索引。硬形状从同一版冻结方块列与编译内容中按需读取，
+/// 不把每个方块展开存入碰撞索引。
+pub struct TerrainChunk {
+    source: Arc<InteractionGeometry>,
+    natural: Option<Natural>,
+}
+
+impl TerrainChunk {
+    /// 准备自然曲面的求交索引，保留源几何的所有权和版本绑定。
+    ///
+    /// # Errors
+    ///
+    /// 曲面超出保守覆盖范围，或碰撞库拒绝构建网格时返回错误。
+    pub fn build(source: Arc<InteractionGeometry>) -> Result<Self, QueryError> {
+        let geometry = source.natural().geometry();
+        let natural = if let Some(bounds) = geometry.bounds() {
+            let key = geometry.key();
+            let min = Vector::from(bounds.min());
+            let max = Vector::from(bounds.max());
+            let padding = InteractionGeometry::MAX_OVERHANG;
+            if min.min_element() < -padding
+                || max.max_element() > f64::from(CHUNK_EDGE_I32) + padding
+            {
+                return Err(QueryError::SurfaceOutsideEnvelope { key });
+            }
+            let vertices = geometry
+                .vertices()
+                .iter()
+                .map(|vertex| vertex.position().into())
+                .collect();
+            let indices = geometry.indices().as_chunks::<3>().0.to_vec();
+            let shape =
+                TriMesh::new(vertices, indices).map_err(|error| QueryError::InvalidSurface {
+                    key,
+                    error: error.to_string(),
+                })?;
+            Some(Natural {
+                shape,
+                bounds: Bounds { min, max },
+            })
+        } else {
+            None
+        };
+        Ok(Self { source, natural })
+    }
+
+    /// 这份几何的归属身份。
+    #[must_use]
+    pub fn key(&self) -> ChunkKey {
+        self.source.hard_source().key()
+    }
+
+    pub(crate) fn cast(
+        &self,
+        probe: Probe,
+        origin: Vector,
+        displacement: Vector,
+        bounds: Bounds,
+    ) -> Result<Option<Hit>, QueryError> {
+        let mut closest = None;
+        let cast = Cast {
+            key: self.key(),
+            probe,
+            origin,
+            displacement,
+        };
+        if let Some(window) = bounds.hard_window() {
+            for coords in window.iter() {
+                // 硬形状窗口已被裁到 Chunk 内的合法格索引。
+                let [x, y, z] = coords.map(u8::try_from);
+                let (Ok(x), Ok(y), Ok(z)) = (x, y, z) else {
+                    unreachable!("硬形状窗口始终位于区块内部");
+                };
+                let cell = ChunkIndex::from_coords([x, y, z]);
+                let Ok(cell) = cell else {
+                    unreachable!("硬形状窗口的格必须可寻址");
+                };
+                let Some(compiled) = self.source.hard_shape(cell) else {
+                    continue;
+                };
+                let offset = Vector::from(coords.map(f64::from));
+                let surface = Surface::Block {
+                    cell,
+                    id: self.source.block(cell),
+                };
+                for shape in compiled.boxes() {
+                    let min = offset + Vector::from(shape.min);
+                    let max = offset + Vector::from(shape.max);
+                    if !bounds.overlaps(Bounds { min, max }) {
+                        continue;
+                    }
+                    let pose = Pose::from_translation(min.midpoint(max));
+                    let cuboid =
+                        Cuboid::new(0.5 * (Vector::from(shape.max) - Vector::from(shape.min)));
+                    if let Some(hit) = cast.hit(&pose, &cuboid, surface, None)? {
+                        keep_closer(&mut closest, hit);
+                    }
+                }
+            }
+        }
+        if let Some(natural) = &self.natural
+            && bounds.overlaps(natural.bounds)
+            && let Some(hit) = cast.hit(
+                &Pose::IDENTITY,
+                &natural.shape,
+                Surface::Natural,
+                Some(&natural.shape),
+            )?
+        {
+            keep_closer(&mut closest, hit);
+        }
+        Ok(closest)
+    }
+}
+
+struct Cast {
+    key: ChunkKey,
+    probe: Probe,
+    origin: Vector,
+    displacement: Vector,
+}
+
+impl Cast {
+    fn hit(
+        &self,
+        pose: &Pose,
+        shape: &dyn Shape,
+        surface: Surface,
+        natural: Option<&TriMesh>,
+    ) -> Result<Option<Hit>, QueryError> {
+        let error = || QueryError::UnreliableCast { key: self.key };
+        let (fraction, contact) = match self.probe {
+            Probe::Ray => {
+                let ray = Ray::new(self.origin, self.displacement);
+                let Some(hit) = shape.cast_ray_and_get_normal(pose, &ray, 1.0, natural.is_none())
+                else {
+                    return Ok(None);
+                };
+                let normal = if let Some(natural) = natural {
+                    natural.triangle_normal(hit.subshape).ok_or_else(error)?
+                } else {
+                    hit.normal
+                };
+                let contact = if normal == Vector::ZERO && hit.time_of_impact == 0.0 {
+                    Contact::InitiallyIntersecting
+                } else {
+                    self.boundary(ray.point_at(hit.time_of_impact), normal)?
+                };
+                (hit.time_of_impact, contact)
+            }
+            Probe::Capsule(capsule) => {
+                let start = Pose::from_translation(self.origin);
+                let options = ShapeCastOptions::with_max_time_of_impact(1.0);
+                let Some(hit) = cast_shapes(
+                    pose,
+                    Vector::ZERO,
+                    shape,
+                    &start,
+                    self.displacement,
+                    &capsule,
+                    options,
+                )
+                .map_err(|_| error())?
+                else {
+                    return Ok(None);
+                };
+                let contact = match hit.status {
+                    ShapeCastStatus::Converged => {
+                        self.boundary(*pose * hit.witness1, pose.rotation * hit.normal1)?
+                    }
+                    ShapeCastStatus::PenetratingOrWithinTargetDist => {
+                        Contact::InitiallyIntersecting
+                    }
+                    ShapeCastStatus::OutOfIterations | ShapeCastStatus::Failed => {
+                        return Err(error());
+                    }
+                };
+                (hit.time_of_impact, contact)
+            }
+        };
+        if !(0.0..=1.0).contains(&fraction) {
+            return Err(error());
+        }
+        Ok(Some(Hit {
+            owner: self.key,
+            fraction,
+            surface,
+            contact,
+        }))
+    }
+
+    fn boundary(&self, point: Vector, normal: Vector) -> Result<Contact, QueryError> {
+        let Some(normal) = normal.try_normalize().filter(|_| point.is_finite()) else {
+            return Err(QueryError::UnreliableCast { key: self.key });
+        };
+        Ok(Contact::Boundary {
+            point: point.to_array(),
+            normal: normal.to_array(),
+        })
+    }
+}

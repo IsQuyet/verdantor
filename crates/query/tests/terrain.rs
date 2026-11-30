@@ -1,0 +1,249 @@
+//! 用实际内容包和冻结邻域验证地形求交合同。
+
+use std::{collections::HashMap, num::NonZeroU16, sync::Arc};
+
+use content::{BlockState, ContentChunk, PackSource, QuarterTurn, StableName, compile};
+use mesh::{InteractionGeometry, InteractionScratch};
+use query::{Contact, Hit, Query, QueryError, QueryResult, Surface, TerrainChunk};
+use space::{CHUNK_EDGE, ChunkKey, Frame, SpaceId};
+use voxel::{ChunkData, ChunkIndex, Lookup, NaturalSample, VoxelSample};
+use world_state::{ChunkSnapshot, GenerationId, RunEpoch, WorldId, WorldRun};
+
+fn root() -> ChunkKey {
+    ChunkKey::new(SpaceId(1), [0; 3]).unwrap()
+}
+
+fn scene(
+    query: &Query,
+    mut sample: impl FnMut([i64; 3]) -> VoxelSample,
+) -> HashMap<ChunkKey, TerrainChunk> {
+    let source = PackSource::parse(
+        include_str!("../../../content/verdantor.base/manifest.json"),
+        include_str!("../../../content/verdantor.base/definitions.json"),
+    )
+    .unwrap();
+    let content = Arc::new(compile(&[source]).unwrap());
+    let run = WorldRun {
+        world: WorldId::new(uuid::Uuid::from_u128(1)),
+        epoch: RunEpoch::FIRST,
+    };
+    let generation = GenerationId::from_hash(blake3::hash(b"query-generation"));
+    let mut snapshots = HashMap::new();
+    for root in query.required_chunks() {
+        for z in -1..=1 {
+            for y in -1..=1 {
+                for x in -1..=1 {
+                    let Ok(key) = root.checked_offset([x, y, z]) else {
+                        continue;
+                    };
+                    snapshots.entry(key).or_insert_with(|| {
+                        let data = ChunkData::from_fn(|index| {
+                            let coords = index.coords();
+                            sample(std::array::from_fn(|axis| {
+                                key.origin().coords[axis] + i64::from(coords[axis])
+                            }))
+                        });
+                        ChunkSnapshot::baseline(
+                            run,
+                            key,
+                            generation,
+                            ContentChunk::new(Arc::clone(&content), data).unwrap(),
+                        )
+                    });
+                }
+            }
+        }
+    }
+    let mut scratch = InteractionScratch::default();
+    query
+        .required_chunks()
+        .map(|key| {
+            let geometry = InteractionGeometry::build(
+                key,
+                |source| {
+                    snapshots
+                        .get(&source)
+                        .map_or(Lookup::NotResident, |value| Lookup::Known(value.clone()))
+                },
+                &mut scratch,
+                16 << 20,
+            )
+            .unwrap();
+            (key, TerrainChunk::build(Arc::new(geometry)).unwrap())
+        })
+        .collect()
+}
+
+fn hit(query: &Query, terrain: &HashMap<ChunkKey, TerrainChunk>) -> Hit {
+    let QueryResult::Hit(hit) = query.execute(|key| terrain.get(&key)).unwrap() else {
+        panic!("场景应产生可靠命中");
+    };
+    hit
+}
+
+fn window_block() -> voxel::BlockId {
+    let pack = PackSource::parse(
+        include_str!("../../../content/verdantor.base/manifest.json"),
+        include_str!("../../../content/verdantor.base/definitions.json"),
+    )
+    .unwrap();
+    let content = compile(&[pack]).unwrap();
+    content
+        .block_state_id(&BlockState {
+            kind: StableName::new("verdantor:stone_window_frame").unwrap(),
+            rotation: QuarterTurn::R0,
+        })
+        .unwrap()
+}
+
+fn window_scene(query: &Query) -> HashMap<ChunkKey, TerrainChunk> {
+    let block = window_block();
+    scene(query, |at| VoxelSample {
+        block: if at == [12; 3] {
+            block
+        } else {
+            voxel::BlockId(0)
+        },
+        ..VoxelSample::AIR
+    })
+}
+
+// 方块状态占格时，模板开口仍允许射线穿过。
+#[test]
+fn ray_through_actual_window_opening_is_clear() {
+    let ray = Query::ray(Frame::from(root()), [12.5, 12.5, 10.0], [0.0, 0.0, 4.0]).unwrap();
+    let terrain = window_scene(&ray);
+    assert_eq!(
+        ray.execute(|key| terrain.get(&key)).unwrap(),
+        QueryResult::Clear
+    );
+}
+
+// 射线命中的是模板真实外表面，同时保留方块格与状态身份。
+#[test]
+fn ray_hits_window_frame_at_its_thickness() {
+    let ray = Query::ray(Frame::from(root()), [12.0625, 12.5, 10.0], [0.0, 0.0, 4.0]).unwrap();
+    let hit = hit(&ray, &window_scene(&ray));
+    assert_eq!(
+        hit.surface,
+        Surface::Block {
+            cell: ChunkIndex::from_coords([12; 3]).unwrap(),
+            id: window_block()
+        }
+    );
+    assert!((hit.fraction - 0.609_375).abs() < 1e-12);
+    assert_eq!(
+        hit.contact,
+        Contact::Boundary {
+            point: [12.0625, 12.5, 12.4375],
+            normal: [0.0, 0.0, -1.0]
+        }
+    );
+}
+
+// 使用同一条路径时，开口能否通行由胶囊实际体积决定。
+#[test]
+fn capsule_respects_window_aperture_width() {
+    let frame = Frame::from(root());
+    let center = [12.5, 12.5, 10.0];
+    let displacement = [0.0, 0.0, 4.0];
+    let wide = Query::sweep_capsule(frame, center, displacement, 0.1, 0.4).unwrap();
+    let narrow = Query::sweep_capsule(frame, center, displacement, 0.1, 0.15).unwrap();
+    let terrain = window_scene(&wide);
+    let contact = hit(&wide, &terrain);
+    assert!(matches!(contact.surface, Surface::Block { .. }));
+    assert_eq!(
+        narrow.execute(|key| terrain.get(&key)).unwrap(),
+        QueryResult::Clear
+    );
+}
+
+fn plane_scene(query: &Query) -> HashMap<ChunkKey, TerrainChunk> {
+    let pack = PackSource::parse(
+        include_str!("../../../content/verdantor.base/manifest.json"),
+        include_str!("../../../content/verdantor.base/definitions.json"),
+    )
+    .unwrap();
+    let content = compile(&[pack]).unwrap();
+    let rock = NonZeroU16::new(content.natural_id("verdantor:rock").unwrap().0).unwrap();
+    scene(query, |at| VoxelSample {
+        natural: NaturalSample::from_density(if at[0] < CHUNK_EDGE { 32 } else { 160 }, rock),
+        ..VoxelSample::AIR
+    })
+}
+
+// 即使射线全在空材料的邻格内，也必须命中越出归属格盒的自然曲面。
+#[test]
+fn ray_wholly_outside_the_owner_cell_box_hits_its_natural_surface() {
+    // x=32 的格材料为空；格心 31.5 和 32.5 之间的插值面位于 32.25。
+    let ray = Query::ray(
+        Frame::from(root()),
+        [32.375, 12.25, 12.125],
+        [-0.25, 0.0, 0.0],
+    )
+    .unwrap();
+    let terrain = plane_scene(&ray);
+    let hit = hit(&ray, &terrain);
+    assert_eq!(hit.owner, root());
+    assert_eq!(hit.surface, Surface::Natural);
+    assert!((hit.fraction - 0.5).abs() < 1e-12);
+    assert_eq!(
+        hit.contact,
+        Contact::Boundary {
+            point: [32.25, 12.25, 12.125],
+            normal: [1.0, 0.0, 0.0]
+        }
+    );
+}
+
+// 胶囊只扫掠邻区块时也要考虑原归属区块的曲面边带。
+#[test]
+fn capsule_hits_natural_overhang_from_the_neighbor_chunk() {
+    let sweep = Query::sweep_capsule(
+        Frame::from(root()),
+        [32.75, 12.25, 12.125],
+        [-0.4, 0.0, 0.0],
+        0.1,
+        0.125,
+    )
+    .unwrap();
+    let hit = hit(&sweep, &plane_scene(&sweep));
+    assert_eq!(hit.owner, root());
+    assert_eq!(hit.surface, Surface::Natural);
+    assert!((hit.fraction - 0.9375).abs() < 1e-4);
+    let Contact::Boundary { normal, .. } = hit.contact else {
+        panic!("从曲面外进入应有接触法线");
+    };
+    assert!(normal[0] > 0.99);
+}
+
+// 缺少邻侧可能越过边界的形状时，当前区块即使无命中也不能判为畅通。
+#[test]
+fn missing_overhang_owner_cannot_yield_clear_even_with_the_containing_chunk() {
+    let ray = Query::ray(
+        Frame::from(root()),
+        [32.375, 12.25, 12.125],
+        [-0.25, 0.0, 0.0],
+    )
+    .unwrap();
+    let mut terrain = plane_scene(&ray);
+    assert!(terrain.remove(&root()).is_some());
+    assert_eq!(
+        ray.execute(|key| terrain.get(&key)).unwrap(),
+        QueryResult::NotReady { key: root() }
+    );
+}
+
+// 无法计算的坐标和超预算覆盖在访问任何地形之前被拒绝。
+#[test]
+fn rejects_non_finite_query_or_unbounded_candidate_window() {
+    let frame = Frame::from(root());
+    assert!(matches!(
+        Query::ray(frame, [f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        Err(QueryError::InvalidInput)
+    ));
+    assert!(matches!(
+        Query::ray(frame, [16.0; 3], [4096.0, 0.0, 0.0]),
+        Err(QueryError::CoverageBudget)
+    ));
+}

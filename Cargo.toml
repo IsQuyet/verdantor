@@ -11,6 +11,7 @@ members = [
     "crates/edit",
     "crates/mesh",
     "crates/net",
+    "crates/query",
     "crates/space",
     "crates/voxel",
     "crates/world-state",
@@ -66,6 +67,7 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 imbl = "7.0.2"
 libc = "0.2.191"
 naga = { version = "30.0.2", features = ["wgsl-in"] }
+parry3d-f64 = { version = "0.31.1", default-features = false, features = ["alloc", "required-features", "std"] }
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 process-wrap = { version = "10.0.1", default-features = false, features = ["std", "job-object", "process-group"] }
 proptest = "1.12.0"

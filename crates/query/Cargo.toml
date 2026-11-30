@@ -1,0 +1,24 @@
+[package]
+name = "query"
+description = "Verdantor 基于冻结地形几何的空间查询"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mesh = { path = "../mesh" }
+parry3d-f64.workspace = true
+space = { path = "../space" }
+thiserror.workspace = true
+voxel = { path = "../voxel" }
+
+[dev-dependencies]
+blake3.workspace = true
+content = { path = "../content" }
+uuid.workspace = true
+world-state = { path = "../world-state" }
+
+[lints]
+workspace = true
