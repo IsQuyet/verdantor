@@ -5,6 +5,7 @@ members = [
     "client/devtools",
     "client/render",
     "client/replica",
+    "crates/character",
     "crates/compute",
     "crates/content",
     "crates/content-io",
@@ -63,6 +64,7 @@ divan = "0.1.21"
 egui_dock = { version = "0.21.1", default-features = false }
 egui_plot = { version = "0.37.0", default-features = false }
 fs2 = "0.4.3"
+glam = "0.33.12"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 imbl = "7.0.2"
 libc = "0.2.191"

@@ -1636,6 +1636,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "character"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "content",
+ "glam",
+ "mesh",
+ "query",
+ "space",
+ "thiserror 2.0.21",
+ "uuid",
+ "voxel",
+ "world-state",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
