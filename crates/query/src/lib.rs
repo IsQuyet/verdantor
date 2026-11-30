@@ -4,9 +4,11 @@ mod bounds;
 mod cast;
 mod density;
 mod error;
+mod picking;
 mod terrain;
 
 pub use cast::{Contact, Hit, Query, QueryResult, Surface};
 pub use density::{DensityResult, sample_density};
 pub use error::QueryError;
+pub use picking::{PICK_REACH_METERS, PickRay, PickResult, PickedContent, VoxelPick};
 pub use terrain::TerrainChunk;

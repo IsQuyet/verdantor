@@ -4,9 +4,12 @@ use std::{collections::HashMap, num::NonZeroU16, sync::Arc};
 
 use content::{BlockState, ContentChunk, PackSource, QuarterTurn, StableName, compile};
 use mesh::{InteractionGeometry, InteractionScratch};
-use query::{Contact, Hit, Query, QueryError, QueryResult, Surface, TerrainChunk};
+use query::{
+    Contact, Hit, PickRay, PickResult, PickedContent, Query, QueryError, QueryResult, Surface,
+    TerrainChunk, VoxelPick,
+};
 use space::{CHUNK_EDGE, ChunkKey, Frame, SpaceId, WorldPos};
-use voxel::{ChunkData, ChunkIndex, Lookup, NaturalSample, VoxelSample};
+use voxel::{BlockId, ChunkData, ChunkIndex, Lookup, NaturalSample, VoxelSample};
 use world_state::{ChunkSnapshot, GenerationId, RunEpoch, WorldId, WorldRun};
 
 fn root() -> ChunkKey {
@@ -14,9 +17,10 @@ fn root() -> ChunkKey {
 }
 
 fn scene(
-    query: &Query,
+    roots: impl Iterator<Item = ChunkKey>,
     mut sample: impl FnMut([i64; 3]) -> VoxelSample,
 ) -> HashMap<ChunkKey, TerrainChunk> {
+    let roots: Vec<_> = roots.collect();
     let source = PackSource::parse(
         include_str!("../../../content/verdantor.base/manifest.json"),
         include_str!("../../../content/verdantor.base/definitions.json"),
@@ -29,7 +33,7 @@ fn scene(
     };
     let generation = GenerationId::from_hash(blake3::hash(b"query-generation"));
     let mut snapshots = HashMap::new();
-    for root in query.required_chunks() {
+    for &root in &roots {
         for z in -1..=1 {
             for y in -1..=1 {
                 for x in -1..=1 {
@@ -55,8 +59,8 @@ fn scene(
         }
     }
     let mut scratch = InteractionScratch::default();
-    query
-        .required_chunks()
+    roots
+        .into_iter()
         .map(|key| {
             let geometry = InteractionGeometry::build(
                 key,
@@ -98,7 +102,7 @@ fn window_block() -> voxel::BlockId {
 
 fn window_scene(query: &Query) -> HashMap<ChunkKey, TerrainChunk> {
     let block = window_block();
-    scene(query, |at| VoxelSample {
+    scene(query.required_chunks(), |at| VoxelSample {
         block: if at == [12; 3] {
             block
         } else {
@@ -168,7 +172,7 @@ fn plane_scene(query: &Query, window: Option<[i64; 3]>) -> HashMap<ChunkKey, Ter
     let rock = NonZeroU16::new(content.natural_id("verdantor:rock").unwrap().0).unwrap();
     let block = window.map(|position| (position, window_block()));
     let (axis, outside) = if window.is_some() { (2, 132) } else { (0, 160) };
-    scene(query, |at| VoxelSample {
+    scene(query.required_chunks(), |at| VoxelSample {
         natural: NaturalSample::from_density(
             if at[axis] < CHUNK_EDGE { 32 } else { outside },
             rock,
@@ -224,6 +228,145 @@ fn ray_through_window_opening_gets_clipped_natural_face_source() {
     let bar = hit(&frame_bar, &terrain);
     assert!(matches!(bar.surface, Surface::Block { id, .. } if id == window_block()));
     assert!(bar.natural_face_samples().is_none());
+}
+
+// 视线穿过模板开口时选中实际自然样本；窗框选的是另一个格和列。
+#[test]
+fn picking_distinguishes_a_window_bar_from_the_curve_in_its_opening() {
+    let frame = Frame::from(root());
+    let pick = |y| PickRay::new(frame, [12.5, y, 33.25], [0.0, 0.0, -1.0]).unwrap();
+    let opening = pick(12.25);
+    let bar = pick(12.0625);
+    let window = window_block();
+    let rock = NonZeroU16::new(1).unwrap();
+    let inside = NaturalSample::from_density(32, rock);
+    let sample = |at: [i64; 3]| VoxelSample {
+        natural: if at[2] < 32 {
+            inside
+        } else {
+            NaturalSample::from_density(132, rock)
+        },
+        block: if at == [12, 12, 32] {
+            window
+        } else {
+            BlockId(0)
+        },
+        ..VoxelSample::AIR
+    };
+    let terrain = scene(opening.required_chunks(), sample);
+    let execute = |ray: PickRay| {
+        ray.execute(
+            |key| terrain.get(&key),
+            |pos| Lookup::Known(sample(pos.coords)),
+        )
+        .unwrap()
+    };
+    let pos = |z| WorldPos::new(SpaceId(1), [12, 12, z]);
+    assert_eq!(
+        execute(opening),
+        PickResult::Picked(VoxelPick {
+            target: pos(31),
+            content: PickedContent::Natural(inside),
+            place: None,
+        })
+    );
+    assert_eq!(
+        execute(bar),
+        PickResult::Picked(VoxelPick {
+            target: pos(32),
+            content: PickedContent::Block(window),
+            place: Some(pos(33)),
+        })
+    );
+}
+
+// 越出归属格的曲面依然用真实跨阈值边；任一端点缺失时报告其位置。
+#[test]
+fn picking_reads_both_samples_of_the_cross_chunk_surface() {
+    let ray = PickRay::new(
+        Frame::from(root()),
+        [32.375, 12.25, 12.125],
+        [-1.0, 0.0, 0.0],
+    )
+    .unwrap();
+    let rock = NonZeroU16::new(1).unwrap();
+    let sample = |at: [i64; 3]| VoxelSample {
+        natural: NaturalSample::from_density(if at[0] < CHUNK_EDGE { 32 } else { 160 }, rock),
+        ..VoxelSample::AIR
+    };
+    let terrain = scene(ray.required_chunks(), sample);
+    let pos = |x| WorldPos::new(SpaceId(1), [x, 12, 12]);
+    let (target, neighbor) = (pos(31), pos(32));
+    assert_eq!(
+        ray.execute(|key| terrain.get(&key), |p| Lookup::Known(sample(p.coords)))
+            .unwrap(),
+        PickResult::Picked(VoxelPick {
+            target,
+            content: PickedContent::Natural(sample(target.coords).natural),
+            place: Some(neighbor),
+        })
+    );
+    assert_eq!(
+        ray.execute(
+            |key| terrain.get(&key),
+            |p| {
+                if p == neighbor {
+                    Lookup::NotResident
+                } else {
+                    Lookup::Known(sample(p.coords))
+                }
+            }
+        )
+        .unwrap(),
+        PickResult::MissingSample(voxel::MissingSample { source: neighbor })
+    );
+}
+
+// 起点与实心窗框重叠时不存在可靠的选取面，也不应读取编辑样本。
+#[test]
+fn picking_from_inside_a_hard_shape_has_no_target() {
+    let ray = PickRay::new(Frame::from(root()), [12.0625, 12.5, 12.5], [0.0, 0.0, -1.0]).unwrap();
+    let window = window_block();
+    let terrain = scene(ray.required_chunks(), |at| VoxelSample {
+        block: if at == [12; 3] { window } else { BlockId(0) },
+        ..VoxelSample::AIR
+    });
+    assert_eq!(
+        ray.execute(|key| terrain.get(&key), |_| panic!("无表面时无需采样"))
+            .unwrap(),
+        PickResult::NoTarget
+    );
+}
+
+// 世界边缘可以选中合法的模板内缩面；外侧的放置格无法寻址。
+#[test]
+fn picking_an_inset_face_at_the_world_edge_has_no_placement_cell() {
+    let target = WorldPos::new(SpaceId(1), [12, 12, i64::MIN]);
+    let frame = Frame::from(ChunkKey::containing(target));
+    let ray = PickRay::new(frame, [12.0625, 12.5, 0.25], [0.0, 0.0, 1.0]).unwrap();
+    let window = window_block();
+    let sample = |pos: WorldPos| VoxelSample {
+        block: if pos == target { window } else { BlockId(0) },
+        ..VoxelSample::AIR
+    };
+    let terrain = scene(ray.required_chunks(), |at| {
+        sample(WorldPos::new(SpaceId(1), at))
+    });
+    assert_eq!(
+        ray.execute(
+            |key| terrain.get(&key),
+            |pos| {
+                assert_eq!(pos, target);
+                Lookup::Known(sample(pos))
+            }
+        )
+        .unwrap(),
+        PickResult::Picked(VoxelPick {
+            target,
+            content: PickedContent::Block(window),
+            place: None
+        }),
+    );
 }
 
 // 胶囊只扫掠邻区块时也要考虑原归属区块的曲面边带。
