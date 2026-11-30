@@ -4,7 +4,7 @@ use crate::error::TaskError;
 
 use super::limits;
 
-pub(super) const USAGE: &str = "cargo profile doctor [options]\ncargo profile run --output <new-directory> [--scenario app|cpu-128m|gpu-offscreen] [options] [-- <app-arguments>...]\ncargo profile capture --output <new-directory> --exe <running-executable> --pid <pid> --capture-id <uuid> --port <port> [options]\n\noptions:\n  --capture-tool <path> --csvexport-tool <path>\n  --profile <cargo-profile> (default: profiling)\n  --default-features --memory --detailed\n  --connect-seconds <n> (30) --run-seconds <n> (300)\n  --finish-seconds <n> (30) --build-seconds <n> (1800)\n  --seconds <n> (capture window: 60; run collector upper bound: run-seconds)\n  --memory-percent <1..100> (25) --max-bytes <n> (8589934592)\n  --min-free-bytes <n> (1073741824) --plot <name> (repeatable)\n  --port <1..65535> (run: automatically selects an unused loopback port)\n  --output <new-directory> (doctor: generated under target/profiles)\n\nrun app default arguments: --smoke-frames 120 --view-distance 128\ncapture verifies a bounded window and leaves the existing application running.";
+pub(super) const USAGE: &str = "cargo profile doctor [options]\ncargo profile run --output <new-directory> [--scenario app|cpu-128m|walk-128m|gpu-offscreen] [options] [-- <app-arguments>...]\ncargo profile capture --output <new-directory> --exe <running-executable> --pid <pid> --capture-id <uuid> --port <port> [options]\n\noptions:\n  --capture-tool <path> --csvexport-tool <path>\n  --profile <cargo-profile> (default: profiling)\n  --default-features --memory --detailed\n  --connect-seconds <n> (30) --run-seconds <n> (300)\n  --finish-seconds <n> (30) --build-seconds <n> (1800)\n  --seconds <n> (capture window: 60; run collector upper bound: run-seconds)\n  --memory-percent <1..100> (25) --max-bytes <n> (8589934592)\n  --min-free-bytes <n> (1073741824) --plot <name> (repeatable)\n  --port <1..65535> (run: automatically selects an unused loopback port)\n  --output <new-directory> (doctor: generated under target/profiles)\n\nrun app default arguments: --smoke-frames 120 --view-distance 128\ncapture verifies a bounded window and leaves the existing application running.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Mode {
@@ -17,6 +17,7 @@ pub(super) enum Mode {
 pub(super) enum Scenario {
     App,
     Cpu128m,
+    Walk128m,
     GpuOffscreen,
 }
 
@@ -140,6 +141,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<Option<Options>, TaskError> {
                         options.scenario = match text()? {
                             "app" => Scenario::App,
                             "cpu-128m" => Scenario::Cpu128m,
+                            "walk-128m" => Scenario::Walk128m,
                             "gpu-offscreen" => Scenario::GpuOffscreen,
                             _ => return Err(TaskError::InvalidInput(USAGE)),
                         }
@@ -193,7 +195,7 @@ fn validate(options: &Options) -> Result<(), TaskError> {
     }
     if options.scenario != Scenario::App && !options.app_args.is_empty() {
         return Err(TaskError::Profiling(
-            "cpu-128m 场景使用实际产物声明的精确测试路径，不接收 app 参数".into(),
+            "测试场景使用实际产物声明的精确测试路径，不接收 app 参数".into(),
         ));
     }
     if mode == Mode::Run

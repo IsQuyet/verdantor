@@ -91,30 +91,34 @@ fn existing_output_is_rejected_before_any_subprocess() {
 // CPU场景使用实际合同路径及标准harness参数，并记录独立测试产物。
 #[test]
 fn cpu_scenario_uses_the_actual_contract_test_path() {
-    let fixture = Fixture::new("success");
-    let result = fixture.run(&["--scenario", "cpu-128m"]);
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let command: Value =
-        serde_json::from_slice(&fs::read(fixture.output.join("application.command.json")).unwrap())
-            .unwrap();
-    assert_eq!(
-        command["args"],
-        serde_json::json!([
-            "fixture::cpu",
-            "--exact",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1"
-        ])
-    );
-    let artifact: Value =
-        serde_json::from_slice(&fs::read(fixture.output.join("scenario-artifact.json")).unwrap())
-            .unwrap();
-    assert_eq!(artifact["compiler_profile"]["test"], true);
+    for (scenario, test) in [("cpu-128m", "fixture::cpu"), ("walk-128m", "fixture::walk")] {
+        let fixture = Fixture::new("success");
+        let result = fixture.run(&["--scenario", scenario]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let command: Value = serde_json::from_slice(
+            &fs::read(fixture.output.join("application.command.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            command["args"],
+            serde_json::json!([
+                test,
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1"
+            ])
+        );
+        let artifact: Value = serde_json::from_slice(
+            &fs::read(fixture.output.join("scenario-artifact.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(artifact["compiler_profile"]["test"], true);
+    }
 }
 
 // 合同场景名必须出现在实际harness清单，避免零测试成功延迟到末尾才发现。

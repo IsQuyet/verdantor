@@ -202,7 +202,7 @@ fn start_application(
                     command.args(&options.app_args);
                 }
             }
-            Scenario::Cpu128m | Scenario::GpuOffscreen => {
+            Scenario::Cpu128m | Scenario::Walk128m | Scenario::GpuOffscreen => {
                 command.args([
                     contract.scenario_test(options.scenario)?,
                     "--exact",

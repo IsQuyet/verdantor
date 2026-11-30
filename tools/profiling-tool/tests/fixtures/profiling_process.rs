@@ -137,7 +137,7 @@ fn cargo(root: &Path, args: &[String], mode: &str) {
 fn app(root: &Path, args: &[String], mode: &str) {
     if args == ["--profiling-contract"] {
         println!(
-            "{{\"schema_version\":1,\"profiling_compiled\":true,\"memory_compiled\":false,\"detailed_compiled\":false,\"environment\":{{\"capture_id\":\"FIXTURE_CAPTURE_ID\",\"connect_wait_ms\":\"FIXTURE_CONNECT_WAIT\",\"max_connect_wait_ms\":60000}},\"markers\":{{\"begin\":\"fixture.begin\",\"end\":\"fixture.end\",\"identity\":\"fixture.identity\"}},\"identity_interval_ms\":100,\"cpu_scenario_test\":\"fixture::cpu\",\"gpu_scenario_test\":\"fixture::gpu\",\"gpu_timeline_alignment\":\"fixture\"}}"
+            "{{\"schema_version\":1,\"profiling_compiled\":true,\"memory_compiled\":false,\"detailed_compiled\":false,\"environment\":{{\"capture_id\":\"FIXTURE_CAPTURE_ID\",\"connect_wait_ms\":\"FIXTURE_CONNECT_WAIT\",\"max_connect_wait_ms\":60000}},\"markers\":{{\"begin\":\"fixture.begin\",\"end\":\"fixture.end\",\"identity\":\"fixture.identity\"}},\"identity_interval_ms\":100,\"cpu_scenario_test\":\"fixture::cpu\",\"walk_scenario_test\":\"fixture::walk\",\"gpu_scenario_test\":\"fixture::gpu\",\"gpu_timeline_alignment\":\"fixture\"}}"
         );
         return;
     }
@@ -145,7 +145,7 @@ fn app(root: &Path, args: &[String], mode: &str) {
         if mode == "missing-scenario-test" {
             println!("fixture::other: test");
         } else {
-            println!("fixture::cpu: test\nfixture::gpu: test");
+            println!("fixture::cpu: test\nfixture::gpu: test\nfixture::walk: test");
         }
         return;
     }

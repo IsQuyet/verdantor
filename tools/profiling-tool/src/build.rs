@@ -24,6 +24,7 @@ pub(super) struct Contract {
     pub markers: Markers,
     pub identity_interval_ms: u64,
     pub cpu_scenario_test: String,
+    pub walk_scenario_test: Option<String>,
     pub gpu_scenario_test: Option<String>,
     pub gpu_timeline_alignment: String,
 }
@@ -32,6 +33,11 @@ impl Contract {
     pub fn scenario_test(&self, scenario: Scenario) -> Result<&str, TaskError> {
         match scenario {
             Scenario::Cpu128m => Ok(&self.cpu_scenario_test),
+            Scenario::Walk128m => self
+                .walk_scenario_test
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| TaskError::Profiling("实际产物未提供 walk_scenario_test".into())),
             Scenario::GpuOffscreen => self
                 .gpu_scenario_test
                 .as_deref()
@@ -483,6 +489,9 @@ pub(super) fn contract(
         return Err(TaskError::Profiling(
             "实际产物未提供 gpu_scenario_test（需要 telemetry）".into(),
         ));
+    }
+    if options.scenario == Scenario::Walk128m {
+        contract.scenario_test(options.scenario)?;
     }
     process::write_json(&output.join("application-contract.json"), &contract)?;
     Ok(contract)
