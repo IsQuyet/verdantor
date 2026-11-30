@@ -11,6 +11,7 @@ use world_state::WorldRun;
 use super::{
     edit::EditClientState,
     interest::{Interest, InterestState},
+    motion::Motion,
     prediction::Prediction,
 };
 use crate::{
@@ -76,6 +77,7 @@ pub struct ClientSession {
     pub(super) latest_audit: u64,
     pub(super) last_closed_audit: Option<(AuditId, AuditOutcome)>,
     pub(super) edit: EditClientState,
+    pub(super) motion: Option<Motion>,
     pub(super) send_class: u8,
     pub(super) group_cursor: usize,
 }
@@ -122,6 +124,7 @@ impl ClientSession {
             latest_audit: 0,
             last_closed_audit: None,
             edit: EditClientState::default(),
+            motion: None,
             send_class: 0,
             group_cursor: 0,
         })
@@ -221,6 +224,7 @@ impl ClientSession {
             self.link = Link::Disconnected;
         }
         self.edit.clear_outbound();
+        self.clear_motion();
         for group in self.groups.values_mut() {
             group.replica.invalidate();
             group
@@ -232,6 +236,7 @@ impl ClientSession {
     pub(super) fn fail(&mut self, fault: ClientFault) {
         self.link = Link::Failed(fault);
         self.edit.clear_outbound();
+        self.clear_motion();
         for group in self.groups.values_mut() {
             group.replica.invalidate();
             group

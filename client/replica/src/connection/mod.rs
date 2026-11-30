@@ -4,6 +4,7 @@ mod adopt;
 mod edit;
 mod group_control;
 mod interest;
+mod motion;
 mod outbound;
 mod prediction;
 mod receive;
@@ -13,4 +14,5 @@ mod session;
 #[cfg(test)]
 mod tests;
 
+pub use motion::{MotionQueueError, MotionReplay};
 pub use session::{ClientSession, ConnectionStatus};

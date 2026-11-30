@@ -91,28 +91,30 @@ impl ClientSession {
     }
 
     fn send_latest(&mut self) -> Result<(), ClientFault> {
+        const CLASSES: u8 = 5;
         if self.cache.as_ref().is_some_and(|cache| !cache.ready()) {
             self.send_cache()?;
             return Ok(());
         }
         let mut sent = 0;
         let mut idle = 0;
-        while sent < self.limits.send_control.get() && idle < 4 {
+        while sent < self.limits.send_control.get() && idle < CLASSES {
             let class = self.send_class;
             let progress = match class {
                 0 => self.send_fact(Instant::now())?,
                 1 => self.send_page(Instant::now())?,
                 2 => self.send_edit()?,
-                _ => self.send_group_control()?,
+                3 => self.send_group_control()?,
+                _ => self.send_motion()?,
             };
             match progress {
                 SendProgress::Sent => {
-                    self.send_class = (class + 1) % 4;
+                    self.send_class = (class + 1) % CLASSES;
                     sent += 1;
                     idle = 0;
                 }
                 SendProgress::Idle => {
-                    self.send_class = (class + 1) % 4;
+                    self.send_class = (class + 1) % CLASSES;
                     idle += 1;
                 }
                 // 字节背压保留本类的服务责任，后到小消息不能抢走正在积累的空间。

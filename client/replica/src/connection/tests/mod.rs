@@ -7,4 +7,5 @@ mod facts;
 mod fixtures;
 mod interest_protocol;
 mod interest_versions;
+mod motion;
 mod receive_limits;

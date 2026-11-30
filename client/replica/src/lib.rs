@@ -20,7 +20,7 @@ mod view;
 pub use assembly::{AdoptOutcome, ExitPolicy, ReceiveOutcome, Replica, ReplicaStats, SyncState};
 pub use cache::CachedChunks;
 pub use changes::{ViewChangeScope, ViewChanges};
-pub use connection::{ClientSession, ConnectionStatus};
+pub use connection::{ClientSession, ConnectionStatus, MotionQueueError, MotionReplay};
 pub use driver::{ClientSet, install_client};
 pub use error::{CacheError, ClientError, ClientFault, ReplicaError};
 pub use identity::GroupId;
