@@ -8,7 +8,7 @@ use std::{
     thread::Thread,
 };
 
-use net::ServerTransport;
+use net::{LocalServer, ServerTransport};
 
 use super::receipt::{AcceptedConnection, ConnectionReceipt, ConnectionResponsibility, Slots};
 use crate::{AcceptRejected, AdmissionError, identity::SessionSequence};
@@ -80,12 +80,36 @@ impl ServerAcceptor {
     /// 移交一条已建立的端点，成功时宿主承担其安装或终结责任。
     ///
     /// 接纳与停止由同一临界区排序。返回的身份可以立即用于客户端装配，
-    /// 已接纳但尚未安装的连接也会在宿主结束时发布终态。
+    /// 已接纳但尚未安装的连接也会在宿主结束时发布终态。此入口用于受信的程序化
+    /// 会话，允许离散编辑命令。游戏窗口使用显式的本地玩家接纳。
     ///
     /// # Errors
     ///
     /// 槽位已满时 Full、宿主已结束接纳或身份耗尽时 Closed，均退还原始端点。
     pub fn accept<T>(&self, transport: T) -> Result<ConnectionReceipt, AcceptRejected<T>>
+    where
+        T: ServerTransport + Send + Sync + 'static,
+    {
+        self.accept_with(transport, false)
+    }
+
+    /// 接纳进程内玩家连接。地形编辑必须携带选取意图，离散命令入口保持封闭。
+    ///
+    /// # Errors
+    ///
+    /// 槽位已满或接纳已关闭时退还原始本地端点，行为与常规接纳一致。
+    pub fn accept_local_player(
+        &self,
+        transport: LocalServer,
+    ) -> Result<ConnectionReceipt, AcceptRejected<LocalServer>> {
+        self.accept_with(transport, true)
+    }
+
+    fn accept_with<T>(
+        &self,
+        transport: T,
+        local_player: bool,
+    ) -> Result<ConnectionReceipt, AcceptRejected<T>>
     where
         T: ServerTransport + Send + Sync + 'static,
     {
@@ -114,6 +138,7 @@ impl ServerAcceptor {
         // 队列预留至槽位上限；此处只移动端点，不调用外部实现或触发其析构。
         state.queued.push_back(AcceptedConnection {
             transport: Box::new(transport),
+            local_player,
             responsibility,
         });
         drop(state);

@@ -1,9 +1,9 @@
 use std::{collections::BTreeMap, num::NonZeroU64, time::Instant};
 
-use edit::EditCommand;
+use edit::{EditCommand, OpId};
 use net::{
-    AuditId, ClientControl, EditOutcome, EditRejectReason, ReceiveError, ServerTransport,
-    SessionId, SubscriptionId,
+    AuditId, ClientControl, EditOutcome, EditRejectReason, PickIntent, ReceiveError,
+    ServerTransport, SessionId, SubscriptionId,
 };
 use space::{ChunkKey, ChunkRange, VoxelBox};
 use world::{InterestId, Residency};
@@ -14,7 +14,7 @@ use worldgen::Generator;
 use super::edit::apply_default_edit;
 use super::{
     delivery::Delivery,
-    edit::{EditDispatch, EditState, EditTicket},
+    edit::{EditDispatch, EditState, EditTicket, PickDispatch},
     interest::InterestState,
     preparation::PreparationTicket,
     scheduling::SendScheduler,
@@ -55,6 +55,7 @@ pub(crate) struct Session {
     pub(super) draining_audit: Option<SubscriptionId>,
     pub(super) cache: CacheExchange,
     pub(super) edit: EditState,
+    local_player: bool,
     pub(super) motion: Option<super::motion::MotionSlot>,
     pub(super) scheduler: SendScheduler,
     pub(super) prepare_serial: Option<NonZeroU64>,
@@ -66,6 +67,7 @@ impl Session {
     pub(crate) fn new(connection: AcceptedConnection) -> Self {
         let AcceptedConnection {
             transport,
+            local_player,
             responsibility,
         } = connection;
         Self {
@@ -81,6 +83,7 @@ impl Session {
             draining_audit: None,
             cache: CacheExchange::new(),
             edit: EditState::default(),
+            local_player,
             motion: None,
             scheduler: SendScheduler::new(),
             prepare_serial: Some(NonZeroU64::MIN),
@@ -157,7 +160,7 @@ impl Session {
             limits,
             budget,
             clock,
-            &mut |world, _, command| EditDispatch::Ready(apply_default_edit(world, command)),
+            &mut |world, _, command, _| EditDispatch::Ready(apply_default_edit(world, command)),
         )
     }
 
@@ -168,7 +171,12 @@ impl Session {
         limits: SessionLimits,
         budget: usize,
         clock: &mut impl FnMut() -> Instant,
-        handle_edit: &mut impl FnMut(&mut Residency<G>, EditTicket, &EditCommand) -> EditDispatch,
+        handle_edit: &mut impl FnMut(
+            &mut Residency<G>,
+            EditTicket,
+            &EditCommand,
+            Option<PickDispatch<'_>>,
+        ) -> EditDispatch,
     ) -> Result<(), DisconnectReason> {
         if self.connection.is_none() {
             return Ok(());
@@ -208,26 +216,29 @@ impl Session {
                 self.missing_base(batch, key, target, limits, clock)?;
                 continue;
             }
-            if let ClientControl::SubmitEdit(command) = control {
-                if !self.edit.can_accept_outcome() {
-                    return Err(DisconnectReason::Capacity);
+            let control = match control {
+                ClientControl::SubmitEdit(command) => {
+                    let command_result = (!self.local_player)
+                        .then_some(command)
+                        .ok_or(EditRejectReason::InvalidContent);
+                    self.route_edit(residency, command.op_id, command_result, None, handle_edit)?;
+                    continue;
                 }
-                self.edit.accept_op(command.op_id)?;
-                let ticket = EditTicket {
-                    session: self.id,
-                    op_id: command.op_id,
-                };
-                let dispatch = if let Some(reason) = self.edit_rejection(&command) {
-                    EditDispatch::Ready(EditOutcome::Rejected(reason))
-                } else if self.edit.in_progress().is_some() {
-                    // 同会话后续操作不得越过未完成的操作，其拒绝回执仍按顺序排队。
-                    EditDispatch::Ready(EditOutcome::Rejected(EditRejectReason::Backpressure))
-                } else {
-                    handle_edit(residency, ticket, &command)
-                };
-                self.edit.push_dispatch(command, dispatch);
-                continue;
-            }
+                ClientControl::SubmitPickedEdit { op_id, intent } => {
+                    let command_result = if self.local_player {
+                        intent
+                            .action
+                            .command(op_id, &intent.expected)
+                            .map_err(|error| error.kind().into())
+                            .and_then(|command| command.ok_or(EditRejectReason::PreconditionFailed))
+                    } else {
+                        Err(EditRejectReason::InvalidContent)
+                    };
+                    self.route_edit(residency, op_id, command_result, Some(&intent), handle_edit)?;
+                    continue;
+                }
+                other => other,
+            };
             if let ClientControl::MoveCharacter(input) = control {
                 if self.motion.is_some() {
                     return Err(DisconnectReason::InvalidRequest);
@@ -238,6 +249,51 @@ impl Session {
             let now = clock();
             self.check_batch_deadlines(limits, now)?;
             self.interest_control(&control, residency, next_interest, limits, now)?;
+        }
+        Ok(())
+    }
+
+    fn route_edit<G: Generator + 'static>(
+        &mut self,
+        residency: &mut Residency<G>,
+        op_id: OpId,
+        command: Result<EditCommand, EditRejectReason>,
+        intent: Option<&PickIntent>,
+        handle: &mut impl FnMut(
+            &mut Residency<G>,
+            EditTicket,
+            &EditCommand,
+            Option<PickDispatch<'_>>,
+        ) -> EditDispatch,
+    ) -> Result<(), DisconnectReason> {
+        if !self.edit.can_accept_outcome() {
+            return Err(DisconnectReason::Capacity);
+        }
+        self.edit.accept_op(op_id)?;
+        let command = match command {
+            Ok(command) => command,
+            Err(reason) => {
+                self.edit.reject(op_id, reason);
+                return Ok(());
+            }
+        };
+        if let Some(reason) = self.edit_rejection(&command) {
+            self.edit.reject(op_id, reason);
+        } else if self.edit.in_progress().is_some() {
+            // 同会话后续操作不得越过未完成的操作，拒绝回执仍按顺序排队。
+            self.edit.reject(op_id, EditRejectReason::Backpressure);
+        } else {
+            let ticket = EditTicket {
+                session: self.id,
+                op_id,
+            };
+            let allows = |key| self.wants_active(key);
+            let picked = intent.map(|intent| PickDispatch {
+                intent,
+                allows: &allows,
+            });
+            let dispatch = handle(residency, ticket, &command, picked);
+            self.edit.push_dispatch(command, dispatch);
         }
         Ok(())
     }
@@ -398,7 +454,7 @@ impl Session {
             .any(|subscription| subscription.range.contains(key))
     }
 
-    pub(super) fn wants_active(&self, key: ChunkKey) -> bool {
+    pub(crate) fn wants_active(&self, key: ChunkKey) -> bool {
         self.subscriptions
             .values()
             .any(|subscription| !subscription.retiring && subscription.range.contains(key))

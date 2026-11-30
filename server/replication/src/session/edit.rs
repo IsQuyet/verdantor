@@ -1,7 +1,11 @@
 use std::{cmp::Ordering, collections::VecDeque};
 
 use edit::{EditCommand, OpId, RevalidateError};
-use net::{EditOutcome, EditRejectReason, SendRejected, ServerControl, ServerTransport, SessionId};
+use net::{
+    EditOutcome, EditRejectReason, PickIntent, SendRejected, ServerControl, ServerTransport,
+    SessionId,
+};
+use space::ChunkKey;
 use world::{EditPublishError, Residency, ResidencyError};
 use world_state::{CommitPoint, SavedWatermark};
 use worldgen::Generator;
@@ -33,6 +37,26 @@ pub enum EditDispatch {
     Ready(EditOutcome),
     /// 操作由后台准备，回报须通过原凭证进入发布屏障。
     Deferred,
+}
+
+/// 本地玩家编辑的原意图及接纳时的会话范围。
+pub struct PickDispatch<'a> {
+    pub(super) intent: &'a PickIntent,
+    pub(super) allows: &'a dyn Fn(ChunkKey) -> bool,
+}
+
+impl PickDispatch<'_> {
+    /// 原客户端意图；宿主仍须复核视线与地形。
+    #[must_use]
+    pub const fn intent(&self) -> &PickIntent {
+        self.intent
+    }
+
+    /// 检查一个查询依赖是否在当前获准的订阅范围内。
+    #[must_use]
+    pub fn allows(&self, key: ChunkKey) -> bool {
+        (self.allows)(key)
+    }
 }
 
 /// 将权威世界编辑发布错误映射为协议级拒绝原因。
@@ -96,6 +120,11 @@ impl EditState {
         }
         self.last_op_id = Some(op_id);
         Ok(())
+    }
+
+    pub(super) fn reject(&mut self, op_id: OpId, reason: EditRejectReason) {
+        self.pending_outcomes
+            .push_back((op_id, Some(EditOutcome::Rejected(reason))));
     }
 
     pub(super) fn push_dispatch(&mut self, command: EditCommand, dispatch: EditDispatch) {

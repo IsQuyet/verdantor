@@ -122,6 +122,7 @@ impl Drop for ConnectionResponsibility {
 /// 端点先于终结凭证析构；凭证随后发布终态并归还尚未安装项的槽位。
 pub(crate) struct AcceptedConnection {
     pub(crate) transport: Box<dyn ServerTransport + Send + Sync>,
+    pub(crate) local_player: bool,
     pub(crate) responsibility: ConnectionResponsibility,
 }
 
@@ -135,6 +136,7 @@ impl AcceptedConnection {
         let (_, responsibility) = ConnectionResponsibility::new(session, slot);
         Self {
             transport: Box::new(transport),
+            local_player: false,
             responsibility,
         }
     }

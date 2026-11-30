@@ -1,14 +1,14 @@
 use std::{any::Any, cmp::Ordering, time::Instant};
 
 use edit::EditCommand;
-use net::{EditOutcome, MotionInput, MotionResponse, SessionId};
+use net::{EditOutcome, EditRejectReason, MotionInput, MotionResponse, SessionId};
 use space::ChunkKey;
 use world::Residency;
 use world_state::SavedWatermark;
 use worldgen::Generator;
 
 use crate::{
-    AdmissionControl, DisconnectReason, EditDispatch, EditTicket, SessionLimits,
+    AdmissionControl, DisconnectReason, EditDispatch, EditTicket, PickDispatch, SessionLimits,
     session::{Session, apply_default_edit},
 };
 
@@ -152,6 +152,38 @@ impl ServerSessions {
         after: Option<SessionId>,
         mut handle_edit: impl FnMut(&mut Residency<G>, EditTicket, &EditCommand) -> EditDispatch,
     ) {
+        self.receive_requests_with_picks(
+            residency,
+            budget_per_connection,
+            clock,
+            after,
+            |world, ticket, command, picked| {
+                if picked.is_some() {
+                    EditDispatch::Ready(EditOutcome::Rejected(EditRejectReason::InvalidContent))
+                } else {
+                    handle_edit(world, ticket, command)
+                }
+            },
+        );
+    }
+
+    /// 接纳普通编辑和选取编辑，由宿主实现原视线的地形复核。
+    ///
+    /// 提供 `PickDispatch` 时，命令仅用于预检编辑范围，尚未经权威地形验证。
+    /// 该回调必须先验证命中，才可执行或准备影响世界的操作。
+    pub fn receive_requests_with_picks<G: Generator + 'static>(
+        &mut self,
+        residency: &mut Residency<G>,
+        budget_per_connection: usize,
+        clock: &mut impl FnMut() -> Instant,
+        after: Option<SessionId>,
+        mut handle_edit: impl FnMut(
+            &mut Residency<G>,
+            EditTicket,
+            &EditCommand,
+            Option<PickDispatch<'_>>,
+        ) -> EditDispatch,
+    ) {
         let count = self.sessions.len();
         if count == 0 {
             return;
@@ -174,6 +206,14 @@ impl ServerSessions {
                 session.disconnect(reason, residency);
             }
         }
+    }
+
+    /// 核对仍持有后台操作的会话当前能否读取指定区块。
+    #[must_use]
+    pub fn edit_allows(&self, ticket: EditTicket, key: ChunkKey) -> bool {
+        self.sessions
+            .iter()
+            .any(|session| session.holds_edit(ticket) && session.wants_active(key))
     }
 
     /// 在模拟线程按原会话和操作凭证完成后台编辑。

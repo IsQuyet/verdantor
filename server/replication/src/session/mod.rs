@@ -15,7 +15,7 @@ mod tests;
 
 pub(crate) use delivery::{Delivery, DeliveryItem};
 pub(crate) use edit::apply_default_edit;
-pub use edit::{EditDispatch, EditTicket, map_edit_publish_error};
+pub use edit::{EditDispatch, EditTicket, PickDispatch, map_edit_publish_error};
 pub(crate) use owner::Session;
 
 #[cfg(test)]

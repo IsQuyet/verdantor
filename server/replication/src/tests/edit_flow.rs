@@ -123,6 +123,35 @@ pub(super) fn edit_fixture() -> (
     (run, stone, residency, sessions, guard)
 }
 
+// 本地玩家须走选取复核，不能用受信离散命令入口直接修改地形。
+#[test]
+fn local_player_cannot_dispatch_a_direct_edit() {
+    let (_, stone, mut world, mut sessions, guard) = edit_fixture();
+    let (mut client, server) = local_connection(transport_limits());
+    guard.acceptor().accept_local_player(server).unwrap();
+    sessions.accept_queued(&guard.control());
+    let target = WorldPos::new(SpaceId(0), [0; 3]);
+    client
+        .try_send(ClientControl::SubmitEdit(EditCommand::place_voxel(
+            OpId::FIRST,
+            target,
+            EditContent::Block(stone),
+            Precondition::None,
+        )))
+        .unwrap();
+    sessions.receive_requests_with_picks(&mut world, 8, &mut Instant::now, None, |_, _, _, _| {
+        panic!("本地玩家的离散命令在接纳层拒绝")
+    });
+    sessions.supply(&mut world, 8, &mut Instant::now);
+    assert_eq!(
+        client.try_receive_control(RECEIVE_LIMITS).unwrap(),
+        ServerControl::EditOutcome {
+            op_id: OpId::FIRST,
+            outcome: EditOutcome::Rejected(EditRejectReason::InvalidContent),
+        }
+    );
+}
+
 // 服务端接收编辑指令后回报权威生效结果、拒绝未订阅会话越权编辑，且新连接立即取得当前耐久水位初值。
 #[test]
 fn edit_request_returns_outcome_and_new_session_receives_current_watermark() {
