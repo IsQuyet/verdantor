@@ -249,20 +249,52 @@ impl ClientSession {
                 && group.replica.subscription() == view.subscription())
             .then_some(view)
         });
-        motion.replay(view.and_then(|view| view.at()), |key| {
+        let terrain_at = view.and_then(|view| view.at());
+        #[cfg(feature = "profiling")]
+        let _replay = tracing::info_span!(target: "verdantor::profiling", "replica.motion.replay",
+            session = ?self.session, pending = motion.intents.len(), terrain_at = ?terrain_at,
+            through_input = ?motion.authority.and_then(|authority| authority.through_input))
+        .entered();
+        let result = motion.replay(terrain_at, |key| {
             let view = view?;
             let terrain = lookup(key)?;
             terrain
                 .matches_confirmed(|source| view.snapshot(source))
                 .then_some(terrain)
-        })
+        });
+        #[cfg(feature = "profiling")]
+        match &result {
+            Ok(MotionReplay::AwaitingTerrain(required)) => {
+                tracing::info!(target: "verdantor::profiling", session = ?self.session,
+                    required = ?required, reason = "confirmation", "replica.motion.wait");
+            }
+            Ok(MotionReplay::NotReady(key)) => {
+                tracing::info!(target: "verdantor::profiling", session = ?self.session,
+                    root = ?key, reason = "index", "replica.motion.wait");
+            }
+            _ => {}
+        }
+        result
     }
 
     pub(super) fn receive_motion(&mut self, response: MotionResponse) -> Result<(), ClientFault> {
         self.motion
             .as_mut()
             .ok_or(ClientFault::UnexpectedMotion)?
-            .receive(self.run, response)
+            .receive(self.run, response)?;
+        #[cfg(feature = "profiling")]
+        match response {
+            MotionResponse::Applied(state) => {
+                tracing::info!(target: "verdantor::profiling", session = ?self.session,
+                    sequence = ?state.through_input, tick = state.tick.get(),
+                    terrain_at = ?state.terrain_at, "replica.motion.ack");
+            }
+            MotionResponse::Rejected { sequence, reason } => {
+                tracing::info!(target: "verdantor::profiling", session = ?self.session,
+                    sequence = sequence.get(), ?reason, "replica.motion.reject");
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn clear_motion(&mut self) {
@@ -284,6 +316,9 @@ impl ClientSession {
         match transport.try_send(ClientControl::MoveCharacter(input)) {
             Ok(()) => {
                 motion.on_wire = true;
+                #[cfg(feature = "profiling")]
+                tracing::info!(target: "verdantor::profiling", session = ?self.session,
+                    sequence = input.sequence.get(), "replica.motion.sent");
                 Ok(SendProgress::Sent)
             }
             Err(SendRejected::Full(_)) => Ok(SendProgress::Blocked),
