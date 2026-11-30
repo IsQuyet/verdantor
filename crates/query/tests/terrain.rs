@@ -16,11 +16,10 @@ fn root() -> ChunkKey {
     ChunkKey::new(SpaceId(1), [0; 3]).unwrap()
 }
 
-fn scene(
-    roots: impl Iterator<Item = ChunkKey>,
+fn snapshots(
+    roots: &[ChunkKey],
     mut sample: impl FnMut([i64; 3]) -> VoxelSample,
-) -> HashMap<ChunkKey, TerrainChunk> {
-    let roots: Vec<_> = roots.collect();
+) -> HashMap<ChunkKey, ChunkSnapshot> {
     let source = PackSource::parse(
         include_str!("../../../content/verdantor.base/manifest.json"),
         include_str!("../../../content/verdantor.base/definitions.json"),
@@ -33,7 +32,7 @@ fn scene(
     };
     let generation = GenerationId::from_hash(blake3::hash(b"query-generation"));
     let mut snapshots = HashMap::new();
-    for &root in &roots {
+    for &root in roots {
         for z in -1..=1 {
             for y in -1..=1 {
                 for x in -1..=1 {
@@ -58,6 +57,15 @@ fn scene(
             }
         }
     }
+    snapshots
+}
+
+fn scene(
+    roots: impl Iterator<Item = ChunkKey>,
+    sample: impl FnMut([i64; 3]) -> VoxelSample,
+) -> HashMap<ChunkKey, TerrainChunk> {
+    let roots: Vec<_> = roots.collect();
+    let snapshots = snapshots(&roots, sample);
     let mut scratch = InteractionScratch::default();
     roots
         .into_iter()
@@ -367,6 +375,45 @@ fn picking_an_inset_face_at_the_world_edge_has_no_placement_cell() {
             place: None
         }),
     );
+}
+
+// 预测工作序号即使相同，硬列实际载荷变化也会使旧求交索引失配。
+#[test]
+fn payload_matching_rejects_an_altered_hard_column_with_the_same_versions() {
+    let key = root();
+    let mut inputs = snapshots(&[key], |_| VoxelSample::AIR);
+    let tree = InteractionGeometry::build(
+        key,
+        |key| {
+            inputs
+                .get(&key)
+                .cloned()
+                .map_or(Lookup::NotResident, Lookup::Known)
+        },
+        &mut InteractionScratch::default(),
+        16 << 20,
+    )
+    .unwrap();
+    let terrain = TerrainChunk::build(Arc::new(tree)).unwrap();
+    assert!(
+        terrain.matches_payload(|key| inputs.get(&key).map_or(Lookup::NotResident, Lookup::Known))
+    );
+    let original = &inputs[&key];
+    let mut data = original.data().data().edit();
+    data.set_block(ChunkIndex::from_coords([12; 3]).unwrap(), window_block());
+    let edited = ChunkSnapshot::baseline(
+        original.changed_at().run(),
+        key,
+        original.generation(),
+        ContentChunk::new(Arc::clone(original.data().content()), data.finish()).unwrap(),
+    );
+    inputs.insert(key, edited);
+    let lookup = |key| inputs.get(&key).map_or(Lookup::NotResident, Lookup::Known);
+    assert!(
+        terrain.matches_confirmed(lookup),
+        "预测工作序号复用了同一正式版本的数字"
+    );
+    assert!(!terrain.matches_payload(lookup));
 }
 
 // 胶囊只扫掠邻区块时也要考虑原归属区块的曲面边带。

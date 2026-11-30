@@ -92,17 +92,44 @@ impl TerrainChunk {
         &self,
         mut lookup: impl FnMut(ChunkKey) -> Lookup<&'a ChunkSnapshot>,
     ) -> bool {
+        self.matches_hard(&mut lookup, |current, hard| {
+            let column = ColumnKind::Block.index();
+            current.column_versions()[column] == hard.column_versions()[column]
+        }) && self.source.natural().sources().matches(lookup)
+    }
+
+    /// 检查完整硬列与自然曲面实读载荷。预测快照的工作序号可能复用，因此以共享
+    /// Brick 核对实际体素数据，不以形式上的提交号代替载荷身份。
+    #[must_use]
+    pub fn matches_payload<'a>(
+        &self,
+        mut lookup: impl FnMut(ChunkKey) -> Lookup<&'a ChunkSnapshot>,
+    ) -> bool {
+        self.matches_hard(&mut lookup, |current, hard| {
+            let mut masks = [0; 3];
+            masks[ColumnKind::Block.index()] = u64::MAX;
+            current
+                .data()
+                .data()
+                .first_unshared_brick(hard.data().data(), masks)
+                .is_none()
+        }) && self.source.natural().sources().matches_payload(lookup)
+    }
+
+    fn matches_hard<'a>(
+        &self,
+        lookup: &mut impl FnMut(ChunkKey) -> Lookup<&'a ChunkSnapshot>,
+        same_block: impl FnOnce(&ChunkSnapshot, &ChunkSnapshot) -> bool,
+    ) -> bool {
         let hard = self.source.hard_source();
         let Lookup::Known(current) = lookup(hard.key()) else {
             return false;
         };
-        let block = ColumnKind::Block.index();
         current.key() == hard.key()
             && current.changed_at().run() == hard.changed_at().run()
             && current.generation() == hard.generation()
             && current.data().content().id() == hard.data().content().id()
-            && current.column_versions()[block] == hard.column_versions()[block]
-            && self.source.natural().sources().matches(lookup)
+            && same_block(current, hard)
     }
 
     pub(crate) fn cast(
