@@ -15,6 +15,7 @@ use crate::{DisconnectReason, SessionLimits, audit::AuditControlId, cache::Cache
 
 use super::{
     delivery::{Channel, DeliveryHead, SendOutcome},
+    motion::MotionResponsibility,
     owner::Session,
 };
 
@@ -35,6 +36,7 @@ pub(super) enum ItemIdentity {
     Audit(AuditId, AuditControlId),
     EditOutcome(OpId),
     Motion(NonZeroU64),
+    MotionStream(MotionResponsibility),
     Watermark(SavedWatermark),
     Delivery(DeliveryHead),
     Interest(InterestResponse),
@@ -170,10 +172,14 @@ impl Session {
                 ItemIdentity::EditOutcome(self.edit.head_outcome()?),
                 Channel::Control,
             ),
-            OwnerSlot::Motion => (
-                ItemIdentity::Motion(self.motion_sequence()?),
-                Channel::Control,
-            ),
+            OwnerSlot::Motion => {
+                let responsibility = self.motion_responsibility()?;
+                let identity = match responsibility {
+                    MotionResponsibility::Legacy(sequence) => ItemIdentity::Motion(sequence),
+                    stream => ItemIdentity::MotionStream(stream),
+                };
+                (identity, Channel::Control)
+            }
             OwnerSlot::Watermark => (
                 ItemIdentity::Watermark(self.edit.pending_watermark()?),
                 Channel::Control,

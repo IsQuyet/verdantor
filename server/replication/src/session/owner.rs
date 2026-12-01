@@ -239,13 +239,27 @@ impl Session {
                 }
                 other => other,
             };
-            if let ClientControl::MoveCharacter(input) = control {
-                if self.motion.is_some() {
-                    return Err(DisconnectReason::InvalidRequest);
+            let control = match control {
+                ClientControl::MoveCharacter(input) => {
+                    if !matches!(
+                        &self.motion,
+                        None | Some(super::motion::MotionSlot::LegacyReady)
+                    ) {
+                        return Err(DisconnectReason::InvalidRequest);
+                    }
+                    self.motion = Some(super::motion::MotionSlot::LegacyRequest(input));
+                    continue;
                 }
-                self.motion = Some(super::motion::MotionSlot::Request(input));
-                continue;
-            }
+                ClientControl::SpawnCharacter => {
+                    self.request_spawn()?;
+                    continue;
+                }
+                ClientControl::MoveCharacterBatch(batch) => {
+                    self.ingest_motion_batch(&batch)?;
+                    continue;
+                }
+                other => other,
+            };
             let now = clock();
             self.check_batch_deadlines(limits, now)?;
             self.interest_control(&control, residency, next_interest, limits, now)?;

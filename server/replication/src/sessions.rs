@@ -1,7 +1,10 @@
-use std::{any::Any, cmp::Ordering, time::Instant};
+use std::{any::Any, cmp::Ordering, num::NonZeroU64, time::Instant};
 
 use edit::EditCommand;
-use net::{EditOutcome, EditRejectReason, MotionInput, MotionResponse, SessionId};
+use net::{
+    EditOutcome, EditRejectReason, MotionInput, MotionPose, MotionRejection, MotionResponse,
+    SessionId,
+};
 use space::ChunkKey;
 use world::Residency;
 use world_state::SavedWatermark;
@@ -9,7 +12,7 @@ use worldgen::Generator;
 
 use crate::{
     AdmissionControl, DisconnectReason, EditDispatch, EditTicket, PickDispatch, SessionLimits,
-    session::{Session, apply_default_edit},
+    session::{MotionWork, Session, apply_default_edit},
 };
 
 /// 逐连接同步、对账、缓存报价与持有账审计的聚合会话表。
@@ -88,6 +91,37 @@ impl ServerSessions {
         for session in after.iter_mut().chain(before) {
             if session.is_active() {
                 session.advance_motion(&mut advance);
+            }
+        }
+    }
+
+    /// 在宿主固定 tick 接纳出生请求并结束已出生会话的输入槽。
+    ///
+    /// 每个不同的实际宿主 tick 对每个流最多调用一次 `step`。出生等待以 `None`
+    /// 表示；出生拒绝和成功分别产生明确结果。已出生流每 tick 都调用 `Step`，其中
+    /// `None` 意图表示该槽没有输入，回调未成功推进时仍会生成处理进度。输入批只保留
+    /// 当前已结束 tick 之后、`future_ticks` 窗口以内的首个目标意图。范围谓词只允许
+    /// 当前获准且未退役的订阅区域读取。
+    pub fn advance_motion_stream(
+        &mut self,
+        tick: NonZeroU64,
+        future_ticks: NonZeroU64,
+        mut step: impl FnMut(
+            SessionId,
+            MotionWork,
+            &dyn Fn(ChunkKey) -> bool,
+        ) -> Option<Result<MotionPose, MotionRejection>>,
+    ) {
+        let count = self.sessions.len();
+        if count == 0 {
+            return;
+        }
+        let cursor = self.motion_start % count;
+        self.motion_start = (cursor + 1) % count;
+        let (before, after) = self.sessions.split_at_mut(cursor);
+        for session in after.iter_mut().chain(before) {
+            if session.is_active() {
+                session.advance_motion_stream(tick, future_ticks, &mut step);
             }
         }
     }

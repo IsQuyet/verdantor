@@ -24,6 +24,7 @@ profiling-detailed = [
 ]
 
 [dependencies]
+character = { path = "../../crates/character" }
 content = { path = "../../crates/content" }
 edit = { path = "../../crates/edit" }
 imbl.workspace = true
@@ -39,7 +40,6 @@ worldgen = { path = "../worldgen" }
 [dev-dependencies]
 bevy_app.workspace = true
 blake3.workspace = true
-character = { path = "../../crates/character" }
 replica = { path = "../../client/replica" }
 tracing-subscriber.workspace = true
 
