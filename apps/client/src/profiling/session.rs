@@ -42,8 +42,9 @@ impl CaptureSession {
         let _ = (self, succeeded);
     }
 
+    /// 为共用本采集会话的应用实例安装进程身份心跳。
     #[cfg(feature = "profiling")]
-    pub(super) fn install_identity(&self, app: &mut bevy::prelude::App) {
+    pub(crate) fn install_identity(&self, app: &mut bevy::prelude::App) {
         app.insert_resource(IdentityHeartbeat {
             id: self.id,
             previous: None,
