@@ -84,7 +84,6 @@ impl ClientSession {
             ServerControl::SavedWatermark(watermark) => {
                 self.edit.receive_watermark(self.run, watermark)
             }
-            ServerControl::CharacterMotion(_) => Err(ClientFault::UnexpectedMotion),
             ServerControl::CharacterStream(update) => self.receive_motion_stream(*update),
             control => {
                 let subscription = match &control {

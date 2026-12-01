@@ -240,7 +240,6 @@ impl Session {
                 other => other,
             };
             let control = match control {
-                ClientControl::MoveCharacter(_) => return Err(DisconnectReason::InvalidRequest),
                 ClientControl::SpawnCharacter => {
                     self.request_spawn()?;
                     continue;

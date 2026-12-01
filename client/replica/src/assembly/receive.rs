@@ -30,7 +30,6 @@ impl Replica {
             | ServerControl::AuditClosed { .. }
             | ServerControl::EditOutcome { .. }
             | ServerControl::SavedWatermark(_)
-            | ServerControl::CharacterMotion(_)
             | ServerControl::CharacterStream(_) => return Err(ReplicaError::InvalidManifest),
         };
         #[cfg(feature = "profiling")]
@@ -75,7 +74,6 @@ impl Replica {
             | ServerControl::AuditClosed { .. }
             | ServerControl::EditOutcome { .. }
             | ServerControl::SavedWatermark(_)
-            | ServerControl::CharacterMotion(_)
             | ServerControl::CharacterStream(_) => Err(ReplicaError::InvalidManifest),
         };
         if result.is_err() {

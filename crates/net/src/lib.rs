@@ -29,7 +29,7 @@ pub use local::{LocalClient, LocalServer, local_connection};
 pub use message::{
     BatchChange, BatchManifest, ChunkResult, ClientControl, EditAim, EditOutcome, EditRejectReason,
     InterestApproval, InterestCapacity, InterestOutcome, InterestRejection, InterestRequest,
-    InterestResponse, MotionBatch, MotionInput, MotionPose, MotionProgress, MotionRejection,
-    MotionResponse, MotionSnapshot, MotionStream, PickIntent, ServerControl,
+    InterestResponse, MotionBatch, MotionPose, MotionProgress, MotionRejection, MotionStream,
+    PickIntent, ServerControl,
 };
 pub use transport::{ClientTransport, PayloadSharing, SendRejected, ServerTransport};
