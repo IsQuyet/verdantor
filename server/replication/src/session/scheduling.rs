@@ -1,6 +1,5 @@
 use std::{
     collections::BTreeMap,
-    num::NonZeroU64,
     ops::Bound::{Excluded, Unbounded},
     time::Instant,
 };
@@ -35,8 +34,7 @@ pub(super) enum ItemIdentity {
     Cache(CacheControlId),
     Audit(AuditId, AuditControlId),
     EditOutcome(OpId),
-    Motion(NonZeroU64),
-    MotionStream(MotionResponsibility),
+    Motion(MotionResponsibility),
     Watermark(SavedWatermark),
     Delivery(DeliveryHead),
     Interest(InterestResponse),
@@ -172,14 +170,10 @@ impl Session {
                 ItemIdentity::EditOutcome(self.edit.head_outcome()?),
                 Channel::Control,
             ),
-            OwnerSlot::Motion => {
-                let responsibility = self.motion_responsibility()?;
-                let identity = match responsibility {
-                    MotionResponsibility::Legacy(sequence) => ItemIdentity::Motion(sequence),
-                    stream => ItemIdentity::MotionStream(stream),
-                };
-                (identity, Channel::Control)
-            }
+            OwnerSlot::Motion => (
+                ItemIdentity::Motion(self.motion_responsibility()?),
+                Channel::Control,
+            ),
             OwnerSlot::Watermark => (
                 ItemIdentity::Watermark(self.edit.pending_watermark()?),
                 Channel::Control,

@@ -1,10 +1,7 @@
 use std::{any::Any, cmp::Ordering, num::NonZeroU64, time::Instant};
 
 use edit::EditCommand;
-use net::{
-    EditOutcome, EditRejectReason, MotionInput, MotionPose, MotionRejection, MotionResponse,
-    SessionId,
-};
+use net::{EditOutcome, EditRejectReason, MotionPose, MotionRejection, SessionId};
 use space::ChunkKey;
 use world::Residency;
 use world_state::SavedWatermark;
@@ -61,47 +58,13 @@ impl ServerSessions {
             .map(Session::id)
     }
 
-    /// 逐活跃会话最多推进一个待处理运动输入，并保存准备完成的响应。
-    ///
-    /// `advance` 返回 `None` 时原输入保持在会话槽中等待后续地形就绪。范围谓词只对
-    /// 会话当前获准且未退役的订阅范围返回 true，其中包含批准的输入 halo。每次调用
-    /// 从上次之后的会话开始轮转，避免共享准备预算长期偏向固定会话。
-    pub fn advance_motion(
-        &mut self,
-        mut advance: impl FnMut(
-            SessionId,
-            MotionInput,
-            &dyn Fn(ChunkKey) -> bool,
-        ) -> Option<MotionResponse>,
-    ) {
-        let count = self.sessions.len();
-        if count == 0 {
-            return;
-        }
-        let cursor = self.motion_start % count;
-        let Some(start) = (0..count)
-            .map(|offset| (cursor + offset) % count)
-            .find(|&index| self.sessions[index].is_active())
-        else {
-            self.motion_start = (cursor + 1) % count;
-            return;
-        };
-        self.motion_start = (start + 1) % count;
-        let (before, after) = self.sessions.split_at_mut(start);
-        for session in after.iter_mut().chain(before) {
-            if session.is_active() {
-                session.advance_motion(&mut advance);
-            }
-        }
-    }
-
     /// 在宿主固定 tick 接纳出生请求并结束已出生会话的输入槽。
     ///
     /// 每个不同的实际宿主 tick 对每个流最多调用一次 `step`。出生等待以 `None`
     /// 表示；出生拒绝和成功分别产生明确结果。已出生流每 tick 都调用 `Step`，其中
     /// `None` 意图表示该槽没有输入，回调未成功推进时仍会生成处理进度。输入批只保留
     /// 当前已结束 tick 之后、`future_ticks` 窗口以内的首个目标意图。范围谓词只允许
-    /// 当前获准且未退役的订阅区域读取。
+    /// 当前获准且未退役的订阅区域读取。从上次之后的会话开始轮转，平分共享准备机会。
     pub fn advance_motion_stream(
         &mut self,
         tick: NonZeroU64,
@@ -657,7 +620,7 @@ mod tests {
 
     // 每次共享地形准备遍历都从上一轮后继会话开始，活跃身份排除已断开的连接。
     #[test]
-    fn advance_motion_rotates_live_session_order_and_skips_disconnected_sessions() {
+    fn motion_stream_rotates_live_session_order_and_skips_disconnected_sessions() {
         let mut residency = test_residency();
         let limits = test_limits(2);
         let guard = AdmissionGuard::new(limits.connections).unwrap();
@@ -674,14 +637,7 @@ mod tests {
                 control: queue,
                 chunks: queue,
             });
-            net::ClientTransport::try_send(
-                &mut client,
-                ClientControl::MoveCharacter(net::MotionInput {
-                    sequence: NonZeroU64::MIN,
-                    intent: character::WalkIntent::IDLE,
-                }),
-            )
-            .unwrap();
+            net::ClientTransport::try_send(&mut client, ClientControl::SpawnCharacter).unwrap();
             acceptor.accept(server).unwrap();
             clients.push(client);
         }
@@ -693,15 +649,21 @@ mod tests {
         let now = Instant::now();
         sessions.receive_requests(&mut residency, 1, &mut || now);
         let mut first_visit = Vec::new();
-        sessions.advance_motion(|session, _, _| {
+        sessions.advance_motion_stream(NonZeroU64::MIN, NonZeroU64::MIN, |session, work, _| {
+            assert_eq!(work, crate::MotionWork::Spawn);
             first_visit.push(session);
             None
         });
         let mut second_visit = Vec::new();
-        sessions.advance_motion(|session, _, _| {
-            second_visit.push(session);
-            None
-        });
+        sessions.advance_motion_stream(
+            NonZeroU64::MIN.saturating_add(1),
+            NonZeroU64::MIN,
+            |session, work, _| {
+                assert_eq!(work, crate::MotionWork::Spawn);
+                second_visit.push(session);
+                None
+            },
+        );
         assert_eq!(first_visit, expected);
         assert_eq!(second_visit, [expected[1], expected[0]]);
 

@@ -56,7 +56,7 @@ pub(crate) struct Session {
     pub(super) cache: CacheExchange,
     pub(super) edit: EditState,
     local_player: bool,
-    pub(super) motion: Option<super::motion::MotionSlot>,
+    pub(super) motion: Option<Box<super::motion::StreamState>>,
     pub(super) scheduler: SendScheduler,
     pub(super) prepare_serial: Option<NonZeroU64>,
     // 唯一终态写入方及槽位最后析构，早先字段的自有资源清完后才归还接纳容量。
@@ -240,16 +240,7 @@ impl Session {
                 other => other,
             };
             let control = match control {
-                ClientControl::MoveCharacter(input) => {
-                    if !matches!(
-                        &self.motion,
-                        None | Some(super::motion::MotionSlot::LegacyReady)
-                    ) {
-                        return Err(DisconnectReason::InvalidRequest);
-                    }
-                    self.motion = Some(super::motion::MotionSlot::LegacyRequest(input));
-                    continue;
-                }
+                ClientControl::MoveCharacter(_) => return Err(DisconnectReason::InvalidRequest),
                 ClientControl::SpawnCharacter => {
                     self.request_spawn()?;
                     continue;

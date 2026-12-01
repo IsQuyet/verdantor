@@ -4,23 +4,13 @@ use std::{collections::BTreeMap, num::NonZeroU64};
 
 use character::WalkIntent;
 use net::{
-    MotionBatch, MotionInput, MotionPose, MotionProgress, MotionRejection, MotionResponse,
-    MotionStream, SendRejected, ServerControl, ServerTransport, SessionId,
+    MotionBatch, MotionPose, MotionProgress, MotionRejection, MotionStream, SendRejected,
+    ServerControl, ServerTransport, SessionId,
 };
 use space::ChunkKey;
 
 use super::owner::Session;
 use crate::DisconnectReason;
-
-pub(super) enum MotionSlot {
-    LegacyReady,
-    LegacyRequest(MotionInput),
-    LegacyResponse {
-        sequence: NonZeroU64,
-        response: Box<MotionResponse>,
-    },
-    Stream(Box<StreamState>),
-}
 
 pub(super) struct StreamState {
     phase: StreamPhase,
@@ -41,7 +31,6 @@ enum StreamPhase {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MotionResponsibility {
-    Legacy(NonZeroU64),
     Spawn,
     Progress,
 }
@@ -170,14 +159,9 @@ impl StreamState {
         }
     }
 
-    fn responsibility(&self) -> Option<MotionResponsibility> {
-        if self.pending_spawn.is_some() {
-            Some(MotionResponsibility::Spawn)
-        } else if self.pending_progress.is_some() {
-            Some(MotionResponsibility::Progress)
-        } else {
-            None
-        }
+    fn pending(&self) -> Option<MotionStream> {
+        self.pending_spawn
+            .or(self.pending_progress.map(MotionStream::Progress))
     }
 }
 
@@ -192,45 +176,12 @@ pub enum MotionWork {
 
 impl Session {
     pub(super) fn motion_responsibility(&self) -> Option<MotionResponsibility> {
-        match self.motion.as_ref()? {
-            MotionSlot::LegacyResponse { sequence, .. } => {
-                Some(MotionResponsibility::Legacy(*sequence))
+        Some(match self.motion.as_ref()?.pending()? {
+            MotionStream::Progress(_) => MotionResponsibility::Progress,
+            MotionStream::Spawned { .. } | MotionStream::SpawnRejected(_) => {
+                MotionResponsibility::Spawn
             }
-            MotionSlot::Stream(state) => state.responsibility(),
-            MotionSlot::LegacyReady | MotionSlot::LegacyRequest(_) => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn motion_sequence(&self) -> Option<NonZeroU64> {
-        match &self.motion {
-            Some(MotionSlot::LegacyResponse { sequence, .. }) => Some(*sequence),
-            Some(
-                MotionSlot::LegacyReady | MotionSlot::LegacyRequest(_) | MotionSlot::Stream(_),
-            )
-            | None => None,
-        }
-    }
-
-    pub(crate) fn advance_motion(
-        &mut self,
-        advance: &mut impl FnMut(
-            SessionId,
-            MotionInput,
-            &dyn Fn(ChunkKey) -> bool,
-        ) -> Option<MotionResponse>,
-    ) {
-        let Some(MotionSlot::LegacyRequest(input)) = self.motion.as_ref() else {
-            return;
-        };
-        let input = *input;
-        let Some(response) = advance(self.id, input, &|key| self.wants_active(key)) else {
-            return;
-        };
-        self.motion = Some(MotionSlot::LegacyResponse {
-            sequence: input.sequence,
-            response: Box::new(response),
-        });
+        })
     }
 
     pub(crate) fn advance_motion_stream(
@@ -244,7 +195,7 @@ impl Session {
         ) -> Option<Result<MotionPose, MotionRejection>>,
     ) {
         let subscriptions = &self.subscriptions;
-        if let Some(MotionSlot::Stream(state)) = &mut self.motion {
+        if let Some(state) = &mut self.motion {
             state.advance(self.id, tick, future_ticks, advance, &|key| {
                 subscriptions
                     .values()
@@ -254,90 +205,38 @@ impl Session {
     }
 
     pub(super) fn send_motion(
-        motion: &mut Option<MotionSlot>,
+        motion: &mut Option<Box<StreamState>>,
         connection: &mut dyn ServerTransport,
     ) -> Result<bool, DisconnectReason> {
-        match motion.take() {
-            Some(MotionSlot::LegacyResponse { sequence, response }) => {
-                match connection.try_send_control(ServerControl::CharacterMotion(response)) {
-                    Ok(()) => {
-                        *motion = Some(MotionSlot::LegacyReady);
-                        Ok(true)
-                    }
-                    Err(SendRejected::Full(ServerControl::CharacterMotion(response))) => {
-                        *motion = Some(MotionSlot::LegacyResponse { sequence, response });
-                        Ok(false)
-                    }
-                    Err(SendRejected::Full(_)) => Err(DisconnectReason::DeliveryInvariant(
-                        "传输归还错误的运动回执类型",
-                    )),
-                    Err(SendRejected::TooLarge(_)) => Err(DisconnectReason::MessageTooLarge),
-                    Err(SendRejected::Disconnected(_)) => Err(DisconnectReason::PeerClosed),
-                }
-            }
-            Some(MotionSlot::Stream(mut state)) => {
-                if let Some(message) = state.pending_spawn {
-                    match connection
-                        .try_send_control(ServerControl::CharacterStream(Box::new(message)))
-                    {
-                        Ok(()) => {
-                            state.pending_spawn = None;
-                            if matches!(message, MotionStream::SpawnRejected(_)) {
-                                *motion = None;
-                            } else {
-                                *motion = Some(MotionSlot::Stream(state));
-                            }
-                            Ok(true)
-                        }
-                        Err(SendRejected::Full(ServerControl::CharacterStream(returned)))
-                            if *returned == message =>
-                        {
-                            *motion = Some(MotionSlot::Stream(state));
-                            Ok(false)
-                        }
-                        Err(SendRejected::Full(_)) => Err(DisconnectReason::DeliveryInvariant(
-                            "传输归还错误的角色出生回执",
-                        )),
-                        Err(SendRejected::TooLarge(_)) => Err(DisconnectReason::MessageTooLarge),
-                        Err(SendRejected::Disconnected(_)) => Err(DisconnectReason::PeerClosed),
-                    }
-                } else if let Some(progress) = state.pending_progress {
-                    match connection.try_send_control(ServerControl::CharacterStream(Box::new(
-                        MotionStream::Progress(progress),
-                    ))) {
-                        Ok(()) => {
-                            state.pending_progress = None;
-                            *motion = Some(MotionSlot::Stream(state));
-                            Ok(true)
-                        }
-                        Err(SendRejected::Full(ServerControl::CharacterStream(returned)))
-                            if *returned == MotionStream::Progress(progress) =>
-                        {
-                            *motion = Some(MotionSlot::Stream(state));
-                            Ok(false)
-                        }
-                        Err(SendRejected::Full(_)) => Err(DisconnectReason::DeliveryInvariant(
-                            "传输归还错误的角色进度回执",
-                        )),
-                        Err(SendRejected::TooLarge(_)) => Err(DisconnectReason::MessageTooLarge),
-                        Err(SendRejected::Disconnected(_)) => Err(DisconnectReason::PeerClosed),
-                    }
-                } else {
-                    *motion = Some(MotionSlot::Stream(state));
-                    Err(DisconnectReason::DeliveryInvariant(
-                        "发送空角色运动流所有者",
-                    ))
-                }
-            }
-            Some(slot @ (MotionSlot::LegacyReady | MotionSlot::LegacyRequest(_))) => {
-                *motion = Some(slot);
-                Err(DisconnectReason::DeliveryInvariant(
-                    "发送运动回执所有者缺失",
-                ))
-            }
-            None => Err(DisconnectReason::DeliveryInvariant(
+        let Some(state) = motion.as_mut() else {
+            return Err(DisconnectReason::DeliveryInvariant(
                 "发送运动回执所有者缺失",
+            ));
+        };
+        let Some(message) = state.pending() else {
+            return Err(DisconnectReason::DeliveryInvariant(
+                "发送空角色运动流所有者",
+            ));
+        };
+        match connection.try_send_control(ServerControl::CharacterStream(Box::new(message))) {
+            Ok(()) => {
+                match message {
+                    MotionStream::SpawnRejected(_) => *motion = None,
+                    MotionStream::Spawned { .. } => state.pending_spawn = None,
+                    MotionStream::Progress(_) => state.pending_progress = None,
+                }
+                Ok(true)
+            }
+            Err(SendRejected::Full(ServerControl::CharacterStream(returned)))
+                if *returned == message =>
+            {
+                Ok(false)
+            }
+            Err(SendRejected::Full(_)) => Err(DisconnectReason::DeliveryInvariant(
+                "传输归还错误的角色运动回执",
             )),
+            Err(SendRejected::TooLarge(_)) => Err(DisconnectReason::MessageTooLarge),
+            Err(SendRejected::Disconnected(_)) => Err(DisconnectReason::PeerClosed),
         }
     }
 
@@ -345,22 +244,17 @@ impl Session {
         &mut self,
         batch: &MotionBatch,
     ) -> Result<(), DisconnectReason> {
-        match self.motion.as_mut() {
-            Some(MotionSlot::Stream(state)) => state.ingest(batch),
-            Some(
-                MotionSlot::LegacyReady
-                | MotionSlot::LegacyRequest(_)
-                | MotionSlot::LegacyResponse { .. },
-            )
-            | None => Err(DisconnectReason::InvalidRequest),
-        }
+        self.motion
+            .as_mut()
+            .ok_or(DisconnectReason::InvalidRequest)?
+            .ingest(batch)
     }
 
     pub(super) fn request_spawn(&mut self) -> Result<(), DisconnectReason> {
         if self.motion.is_some() {
             return Err(DisconnectReason::InvalidRequest);
         }
-        self.motion = Some(MotionSlot::Stream(Box::new(StreamState::new())));
+        self.motion = Some(Box::new(StreamState::new()));
         Ok(())
     }
 }
