@@ -6,8 +6,12 @@ use std::{
 };
 
 use bevy::{
-    input::{InputPlugin, keyboard::Key},
+    input::{
+        ButtonState, InputPlugin,
+        keyboard::{Key, KeyboardInput},
+    },
     prelude::*,
+    window::PrimaryWindow,
 };
 use net::MotionPose;
 use replica::{ClientSession, ConnectionStatus};
@@ -67,7 +71,12 @@ fn paired(
     capture.install_identity(&mut uncapped_app);
     let uncapped = trial(uncapped_app, options, &directory.join("uncapped"), 0, false)?;
     verify_pair(&first, &second)?;
-    verify_pair(&first, &uncapped)
+    verify_pair(&first, &uncapped)?;
+    if [first, second, uncapped].iter().all(|route| route.taps_ok) {
+        Ok(())
+    } else {
+        Err("至少一次同帧短按的权威位移偏离一个固定步，详见短按标记".to_owned())
+    }
 }
 
 fn trial(
@@ -103,6 +112,7 @@ fn trial(
 struct Route {
     start: MotionPose,
     end: MotionPose,
+    taps_ok: bool,
 }
 
 fn verify_pair(first: &Route, second: &Route) -> Result<(), String> {
@@ -129,11 +139,56 @@ fn measure(app: &mut App, frame_hz: u32, edits: bool) -> Result<Route, String> {
     tracing::info!(target: "verdantor::profiling", frame_hz, frames, elapsed_ms = millis(held),
         first_tick = warm.tick.get(), release_tick = release.tick.get(), last_tick = end.tick.get(),
         distance_m = -z, dx = x, dy = y, dz = z, "profiling.walk.paired");
-    let route = Route { start: warm, end };
     if edits {
         edit_and_reopen(app, &mut clock, frame_hz)?;
     }
-    Ok(route)
+    let taps_ok = sample_taps(app, &mut clock, frame_hz)?;
+    Ok(Route {
+        start: warm,
+        end,
+        taps_ok,
+    })
+}
+
+fn sample_taps(app: &mut App, clock: &mut FrameClock, frame_hz: u32) -> Result<bool, String> {
+    let world = app.world_mut();
+    let window = world
+        .query_filtered::<Entity, With<PrimaryWindow>>()
+        .single(world)
+        .map_err(|error| error.to_string())?;
+    let directions = [(KeyCode::KeyW, "w", -1.0), (KeyCode::KeyS, "s", 1.0)];
+    let mut all_moved_once = true;
+    // 正反交替，使一组短按始终使用同一处预热地形；任何一次失败仍保留余下样本。
+    for (sample, (key_code, key, sign)) in directions.into_iter().cycle().take(8).enumerate() {
+        let _phase = tracing::info_span!(target: "verdantor::profiling", "app.motion.sample_phase", phase = "tap", frame_hz, sample).entered();
+        let from = authority(app.world()).ok_or_else(|| "短按前无权威姿势".to_owned())?;
+        tracing::info!(target: "verdantor::profiling", sample, tick = from.tick.get(), "profiling.walk.tap_input");
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            app.world_mut().write_message(KeyboardInput {
+                key_code,
+                logical_key: Key::Character(key.into()),
+                state,
+                text: None,
+                repeat: false,
+                window,
+            });
+        }
+        let to = clock.until(
+            app,
+            frame_hz,
+            STEP_WAIT,
+            "短按后的权威与空槽结束",
+            |app| {
+                let state = authority(app.world())?;
+                (state.tick.get() >= from.tick.get() + 10).then_some(state)
+            },
+        )?;
+        let distance = sign * displacement(from, to)[2];
+        let moved_once = (0.06..=0.10).contains(&distance);
+        tracing::info!(target: "verdantor::profiling", sample, tick = to.tick.get(), distance_m = distance, moved_once, "profiling.walk.tap_result");
+        all_moved_once &= moved_once;
+    }
+    Ok(all_moved_once)
 }
 
 fn authority(world: &World) -> Option<MotionPose> {
