@@ -13,8 +13,9 @@ use host::{
 };
 use net::{
     ClientControl, ClientTransport, EditOutcome, InterestCapacity, InterestRequest,
-    InterestVersion, LocalClient, MotionInput, MotionRejection, MotionResponse, MotionSnapshot,
-    ReceiveError, ReceiveLimits, ServerControl, SessionId, SubscriptionId,
+    InterestVersion, LocalClient, MotionBatch, MotionInput, MotionRejection, MotionResponse,
+    MotionSnapshot, MotionStream, ReceiveError, ReceiveLimits, ServerControl, SessionId,
+    SubscriptionId,
 };
 use space::{ChunkKey, Frame, SpaceId, WorldPos};
 use world_state::CommitPoint;
@@ -98,6 +99,28 @@ fn next_motion(client: &mut LocalClient, limits: ReceiveLimits) -> MotionRespons
         }
         while client.try_receive_chunk(limits).is_ok() {}
         assert!(Instant::now() < deadline, "等待权威运动回执超时");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn await_stream<T>(
+    client: &mut LocalClient,
+    limits: ReceiveLimits,
+    accept: impl Fn(MotionStream) -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match client.try_receive_control(limits) {
+            Ok(ServerControl::CharacterStream(update)) => {
+                if let Some(result) = accept(*update) {
+                    return result;
+                }
+            }
+            Ok(_) | Err(ReceiveError::Empty) => {}
+            other => panic!("权威运动流未能交付：{other:?}"),
+        }
+        while client.try_receive_chunk(limits).is_ok() {}
+        assert!(Instant::now() < deadline, "等待权威运动流超时");
         thread::sleep(Duration::from_millis(1));
     }
 }
@@ -248,6 +271,99 @@ fn reconnect_lands_safely_after_edit_occupies_the_preferred_spawn() {
     assert!(result.pose.center()[1] > SPAWN[1]);
     assert!(matches!(
         handle.shutdown().wait().unwrap().reason,
+        ServerExitReason::Stopped
+    ));
+}
+
+// 两个意图在收到任何采用回执前到达，分别在所属 tick 生效；错过的输入不追赶。
+#[test]
+fn timed_input_is_consumed_once_in_each_target_tick() {
+    let (mut config, mut motion) = configuration();
+    config.tick_interval = Duration::from_millis(20);
+    motion.walk.step = config.tick_interval;
+    motion.walk.speed = 25.0;
+    let (generator, _) = floor_source(None);
+    let host = spawn_server_with_motion(config, generator, pool(1), motion).unwrap();
+    let (mut client, receipt) = reconnect(&host.acceptor());
+    let limits = config.sessions.receive;
+    subscribe(&mut client, receipt.session());
+    client.try_send(ClientControl::SpawnCharacter).unwrap();
+    let (spawn, capacity) = await_stream(&mut client, limits, |update| match update {
+        MotionStream::Spawned {
+            sampled,
+            future_ticks,
+        } => Some((sampled, future_ticks)),
+        MotionStream::SpawnRejected(reason) => panic!("地面夹具应成功出生：{reason:?}"),
+        MotionStream::Progress(_) => panic!("首个流回执应当是出生"),
+    });
+    assert!(spawn.pose.ground_normal().is_some());
+    let first = NonZeroU64::new(host.completed_ticks() + capacity.get() / 2).unwrap();
+    let second = first.checked_add(1).unwrap();
+    let forward = WalkIntent::new([1.0, 0.0]).unwrap();
+    let reverse = WalkIntent::new([-1.0, 0.0]).unwrap();
+    for (tick, intent) in [(first, forward), (second, forward), (second, reverse)] {
+        client
+            .try_send(ClientControl::MoveCharacterBatch(
+                MotionBatch::new(tick, Box::new([intent])).unwrap(),
+            ))
+            .unwrap();
+    }
+    let progress = |update, tick| match update {
+        MotionStream::Progress(progress) if progress.through_tick() >= tick => {
+            Some(progress.sampled())
+        }
+        _ => None,
+    };
+    let stepped_once = await_stream(&mut client, limits, |update| progress(update, first));
+    let stepped_twice = await_stream(&mut client, limits, |update| progress(update, second));
+    assert_eq!(stepped_once.tick, first);
+    assert_eq!(stepped_twice.tick, second);
+    // 接触求解在格缝可能产生微小浮点位移误差；阈值应远小于半格输入。
+    let tolerance = 1e-5;
+    assert!((stepped_once.pose.center()[0] - spawn.pose.center()[0] - 0.5).abs() < tolerance);
+    assert!(
+        (stepped_twice.pose.center()[0] - spawn.pose.center()[0] - 1.0).abs() < tolerance,
+        "第二条输入应在目标 tick 推进半格：{spawn:?} → {stepped_once:?} → {stepped_twice:?}"
+    );
+
+    client
+        .try_send(ClientControl::MoveCharacterBatch(
+            MotionBatch::new(first, Box::new([reverse])).unwrap(),
+        ))
+        .unwrap();
+    let idle = await_stream(&mut client, limits, |update| {
+        progress(update, second.checked_add(3).unwrap())
+    });
+    assert!((idle.pose.center()[0] - stepped_twice.pose.center()[0]).abs() < tolerance);
+
+    // 从角色脚下移除支撑，之后不再提交任何运动输入。宿主仍按新发布地形推进重力。
+    client
+        .try_send(ClientControl::SubmitEdit(EditCommand {
+            op_id: OpId::FIRST,
+            shape: EditShape::Box {
+                min: WorldPos::new(SpaceId(1), [11, 16, 10]),
+                size: [5, 1, 5],
+            },
+            mode: EditMode::Remove(voxel::ColumnKind::Block),
+            precondition: Precondition::None,
+        }))
+        .unwrap();
+    let falling = await_stream(&mut client, limits, |update| match update {
+        MotionStream::Progress(progress) => {
+            let sampled = progress.sampled();
+            (sampled
+                .terrain_at
+                .compare(idle.terrain_at)
+                .is_ok_and(std::cmp::Ordering::is_gt)
+                && sampled.pose.center()[1] < idle.pose.center()[1] - 0.01)
+                .then_some(sampled)
+        }
+        _ => None,
+    });
+    assert!(falling.pose.ground_normal().is_none());
+    assert!((falling.pose.center()[0] - idle.pose.center()[0]).abs() < tolerance);
+    assert!(matches!(
+        host.shutdown().wait().unwrap().reason,
         ServerExitReason::Stopped
     ));
 }

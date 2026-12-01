@@ -4,10 +4,10 @@ use std::{
     time::Duration,
 };
 
-use character::{Controller, Pose, WalkConfig, Walker};
-use net::{MotionInput, MotionRejection, MotionResponse, SessionId};
+use character::{Controller, Pose, WalkConfig, WalkIntent, Walker};
+use net::{MotionInput, MotionPose, MotionRejection, MotionResponse, MotionSnapshot, SessionId};
 use query::TerrainChunk;
-use replication::ServerSessions;
+use replication::{MotionWork, ServerSessions};
 use space::ChunkKey;
 use world::{Residency, ResidencyError};
 use worldgen::Generator;
@@ -18,6 +18,8 @@ use crate::{
 };
 
 const MAX_INDEXES_PER_ACTOR: usize = 16;
+// 宿主以此限制每连接能占用的未来槽位；客户端所用预测提前量另按响应时序确定。
+const FUTURE_TICKS_LIMIT: NonZeroU64 = NonZeroU64::MIN.saturating_add(7);
 
 /// 启用会话角色运动的服务端配置。宿主在给定位置附近寻找安全的首次站立姿势。
 #[derive(Debug, Clone, Copy)]
@@ -88,6 +90,9 @@ impl MotionRuntime {
     ) {
         let Some(setup) = self.setup else {
             sessions.advance_motion(|_, input, _| Some(reject(input, MotionRejection::Disabled)));
+            sessions.advance_motion_stream(tick, FUTURE_TICKS_LIMIT, |_, _, _| {
+                Some(Err(MotionRejection::Disabled))
+            });
             return;
         };
         #[cfg(feature = "profiling")]
@@ -100,6 +105,20 @@ impl MotionRuntime {
             let actor = self.actors.entry(id).or_default();
             actor.advance(world, &setup, tick, input, allows, &mut prepares)
         });
+        sessions.advance_motion_stream(tick, FUTURE_TICKS_LIMIT, |id, work, allows| {
+            let intent = match work {
+                MotionWork::Spawn => None,
+                MotionWork::Step(intent) => intent,
+            };
+            self.actors.entry(id).or_default().advance_timed(
+                world,
+                &setup,
+                tick,
+                intent,
+                allows,
+                &mut prepares,
+            )
+        });
     }
 
     pub(crate) fn retain_active(&mut self, sessions: &ServerSessions) {
@@ -109,6 +128,13 @@ impl MotionRuntime {
         let live = sessions.active_session_ids().collect::<HashSet<_>>();
         self.actors.retain(|id, _| live.contains(id));
     }
+}
+
+// 在客户端切换完成前，两种会话输入由同一权威角色求解路径承接。
+#[derive(Clone, Copy)]
+enum Drive {
+    Request(MotionInput),
+    Timed(WalkIntent),
 }
 
 #[derive(Default)]
@@ -127,6 +153,47 @@ impl Actor {
         allows: &dyn Fn(ChunkKey) -> bool,
         prepares: &mut usize,
     ) -> Option<MotionResponse> {
+        match self.solve(world, setup, tick, Drive::Request(input), allows, prepares) {
+            Ok(Some(pose)) => Some(MotionResponse::Applied(pose)),
+            Ok(None) => None,
+            Err(reason) => Some(reject(input, reason)),
+        }
+    }
+
+    fn advance_timed<G: Generator + 'static>(
+        &mut self,
+        world: &mut Residency<G>,
+        setup: &MotionSetup,
+        tick: NonZeroU64,
+        intent: Option<WalkIntent>,
+        allows: &dyn Fn(ChunkKey) -> bool,
+        prepares: &mut usize,
+    ) -> Option<Result<MotionPose, MotionRejection>> {
+        let drive = Drive::Timed(intent.unwrap_or(WalkIntent::IDLE));
+        let result = self.solve(world, setup, tick, drive, allows, prepares);
+        #[cfg(feature = "profiling")]
+        tracing::info!(target: "verdantor::profiling", tick = tick.get(), input = intent.is_some(),
+            adopted = matches!(result, Ok(Some(_))), "host.motion.stream_step");
+        result
+            .map(|sampled| {
+                sampled.map(|sampled| MotionPose {
+                    pose: sampled.pose,
+                    tick: sampled.tick,
+                    terrain_at: sampled.terrain_at,
+                })
+            })
+            .transpose()
+    }
+
+    fn solve<G: Generator + 'static>(
+        &mut self,
+        world: &mut Residency<G>,
+        setup: &MotionSetup,
+        tick: NonZeroU64,
+        drive: Drive,
+        allows: &dyn Fn(ChunkKey) -> bool,
+        prepares: &mut usize,
+    ) -> Result<Option<MotionSnapshot>, MotionRejection> {
         self.terrain.retain(|&key, chunk| {
             allows(key)
                 && world
@@ -137,49 +204,46 @@ impl Actor {
         let step = {
             #[cfg(feature = "profiling")]
             let _solve = tracing::info_span!(target: "verdantor::profiling", "host.motion.solve",
-                sequence = input.sequence.get(), cached_indexes = self.terrain.len())
+                tick = tick.get(), cached_indexes = self.terrain.len())
             .entered();
-            step(&mut self.state, world, setup, tick, input, allows, |key| {
+            step(&mut self.state, world, setup, tick, drive, allows, |key| {
                 let chunk = allows(key).then(|| self.terrain.get(&key)).flatten()?;
                 read.insert(key);
                 Some(chunk)
             })
-        };
-        let reason = match step {
-            Ok(MotionStep::Applied(snapshot)) => return Some(MotionResponse::Applied(snapshot)),
-            Ok(MotionStep::NotReady { key }) => {
-                return self.prepare(world, input, key, allows, prepares, &read);
+        }?;
+        match step {
+            MotionStep::Applied(snapshot) => Ok(Some(snapshot)),
+            MotionStep::NotReady { key } => {
+                self.prepare(world, key, allows, prepares, &read)?;
+                Ok(None)
             }
-            Ok(MotionStep::InitiallyIntersecting) => MotionRejection::Blocked,
-            Err(reason) => reason,
-        };
-        Some(reject(input, reason))
+            MotionStep::InitiallyIntersecting => Err(MotionRejection::Blocked),
+        }
     }
 
     fn prepare<G: Generator + 'static>(
         &mut self,
         world: &mut Residency<G>,
-        input: MotionInput,
         key: ChunkKey,
         allows: &dyn Fn(ChunkKey) -> bool,
         prepares: &mut usize,
         read: &HashSet<ChunkKey>,
-    ) -> Option<MotionResponse> {
+    ) -> Result<(), MotionRejection> {
         if !allows(key) {
-            return Some(reject(input, MotionRejection::OutsideInterest));
+            return Err(MotionRejection::OutsideInterest);
         }
         if self.terrain.len() == MAX_INDEXES_PER_ACTOR {
             // 保留已证实为本次求解必需的前缀，容量不足时显式拒绝，避免反复淘汰和重建。
             self.terrain.retain(|key, _| read.contains(key));
             if self.terrain.len() == MAX_INDEXES_PER_ACTOR {
-                return Some(reject(input, MotionRejection::Capacity));
+                return Err(MotionRejection::Capacity);
             }
         }
         if *prepares == 0 {
             #[cfg(feature = "profiling")]
-            tracing::info!(target: "verdantor::profiling", sequence = input.sequence.get(),
-                root = ?key, reason = "budget", "host.motion.wait");
-            return None;
+            tracing::info!(target: "verdantor::profiling", root = ?key, reason = "budget", "host.motion.wait");
+            return Ok(());
         }
         *prepares -= 1;
         let source = if let Some(source) = world.interaction(key) {
@@ -189,7 +253,7 @@ impl Actor {
                 #[cfg(feature = "profiling")]
                 let _geometry =
                     tracing::info_span!(target: "verdantor::profiling", "host.motion.geometry",
-                    sequence = input.sequence.get(), root = ?key)
+                    root = ?key)
                     .entered();
                 world.prepare_interaction_geometry(key)
             };
@@ -197,30 +261,23 @@ impl Actor {
                 Ok(source) => source,
                 Err(ResidencyError::NotResident { key }) if allows(key) => {
                     #[cfg(feature = "profiling")]
-                    tracing::info!(target: "verdantor::profiling", sequence = input.sequence.get(),
-                        root = ?key, reason = "terrain", "host.motion.wait");
-                    return None;
+                    tracing::info!(target: "verdantor::profiling", root = ?key, reason = "terrain", "host.motion.wait");
+                    return Ok(());
                 }
                 Err(ResidencyError::NotResident { .. }) => {
-                    return Some(reject(input, MotionRejection::OutsideInterest));
+                    return Err(MotionRejection::OutsideInterest);
                 }
-                Err(error) if error.is_edit_capacity() => {
-                    return Some(reject(input, MotionRejection::Capacity));
-                }
-                Err(_) => return Some(reject(input, MotionRejection::Blocked)),
+                Err(error) if error.is_edit_capacity() => return Err(MotionRejection::Capacity),
+                Err(_) => return Err(MotionRejection::Blocked),
             }
         };
         #[cfg(feature = "profiling")]
         let _index = tracing::info_span!(target: "verdantor::profiling", "host.motion.index",
-            sequence = input.sequence.get(), root = ?key, source_bytes = source.retained_bytes())
+            root = ?key, source_bytes = source.retained_bytes())
         .entered();
-        match TerrainChunk::build(source) {
-            Ok(geometry) => {
-                self.terrain.insert(key, geometry);
-                None
-            }
-            Err(_) => Some(reject(input, MotionRejection::Blocked)),
-        }
+        let geometry = TerrainChunk::build(source).map_err(|_| MotionRejection::Blocked)?;
+        self.terrain.insert(key, geometry);
+        Ok(())
     }
 }
 
@@ -229,16 +286,23 @@ fn step<'a, G: Generator + 'static>(
     world: &Residency<G>,
     setup: &MotionSetup,
     tick: NonZeroU64,
-    input: MotionInput,
+    drive: Drive,
     allows: &dyn Fn(ChunkKey) -> bool,
     mut lookup: impl FnMut(ChunkKey) -> Option<&'a TerrainChunk>,
 ) -> Result<MotionStep, MotionRejection> {
+    let adopt = |state: &mut MotionAuthority, lookup| {
+        match drive {
+            Drive::Request(input) => state.advance(world, tick, Some(input), lookup),
+            Drive::Timed(intent) => state.advance_intent(world, tick, intent, lookup),
+        }
+        .map_err(|error| motion_rejection(&error))
+    };
     if let Some(state) = state {
-        return state
-            .advance(world, tick, Some(input), lookup)
-            .map_err(|error| motion_rejection(&error));
+        return adopt(state, lookup);
     }
-    if input.sequence != NonZeroU64::MIN {
+    if let Drive::Request(input) = drive
+        && input.sequence != NonZeroU64::MIN
+    {
         return Err(MotionRejection::InputOrder);
     }
     let result = spawn::choose(world, &setup.walker, setup.spawn, allows, &mut lookup)
@@ -249,9 +313,7 @@ fn step<'a, G: Generator + 'static>(
         Search::Exhausted => return Err(MotionRejection::NoSafeSpawn),
     };
     let mut starting = MotionAuthority::new(world.run_id(), setup.walker, pose);
-    let step = starting
-        .advance(world, tick, Some(input), lookup)
-        .map_err(|error| motion_rejection(&error))?;
+    let step = adopt(&mut starting, lookup)?;
     // 只有首次姿势、输入前缀和地形切点都就绪时才建立角色。
     if matches!(step, MotionStep::Applied(_)) {
         *state = Some(starting);

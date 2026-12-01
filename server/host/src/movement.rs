@@ -111,21 +111,10 @@ impl MotionAuthority {
         world: &Residency<G>,
         tick: NonZeroU64,
         input: Option<MotionInput>,
-        mut lookup: impl FnMut(ChunkKey) -> Option<&'a TerrainChunk>,
+        lookup: impl FnMut(ChunkKey) -> Option<&'a TerrainChunk>,
     ) -> Result<MotionStep, MotionError> {
-        if world.run_id() != self.run {
-            return Err(MotionError::WorldRunMismatch);
-        }
-        let latest = self.latest();
-        if let Some(snapshot) = latest
-            && tick <= snapshot.tick
-        {
-            return Err(MotionError::TickOrder {
-                previous: snapshot.tick,
-                received: tick,
-            });
-        }
-        let prior = latest.and_then(|snapshot| snapshot.through_input);
+        self.check_step(world, tick)?;
+        let prior = self.latest().and_then(|snapshot| snapshot.through_input);
         let (intent, through_input) = if let Some(input) = input {
             let expected = match prior {
                 Some(sequence) => sequence.checked_add(1).ok_or(MotionError::InputExhausted)?,
@@ -141,6 +130,48 @@ impl MotionAuthority {
         } else {
             (WalkIntent::IDLE, prior)
         };
+        self.solve(world, tick, intent, through_input, lookup)
+    }
+
+    pub(crate) fn advance_intent<'a, G: Generator + 'static>(
+        &mut self,
+        world: &Residency<G>,
+        tick: NonZeroU64,
+        intent: WalkIntent,
+        lookup: impl FnMut(ChunkKey) -> Option<&'a TerrainChunk>,
+    ) -> Result<MotionStep, MotionError> {
+        self.check_step(world, tick)?;
+        // 定时流由会话层结束 tick 槽；运动所有者只采用成功求解的姿势。
+        self.solve(world, tick, intent, None, lookup)
+    }
+
+    fn check_step<G: Generator + 'static>(
+        &self,
+        world: &Residency<G>,
+        tick: NonZeroU64,
+    ) -> Result<(), MotionError> {
+        if world.run_id() != self.run {
+            return Err(MotionError::WorldRunMismatch);
+        }
+        if let Some(snapshot) = self.latest()
+            && tick <= snapshot.tick
+        {
+            return Err(MotionError::TickOrder {
+                previous: snapshot.tick,
+                received: tick,
+            });
+        }
+        Ok(())
+    }
+
+    fn solve<'a, G: Generator + 'static>(
+        &mut self,
+        world: &Residency<G>,
+        tick: NonZeroU64,
+        intent: WalkIntent,
+        through_input: Option<NonZeroU64>,
+        mut lookup: impl FnMut(ChunkKey) -> Option<&'a TerrainChunk>,
+    ) -> Result<MotionStep, MotionError> {
         let pose = match self.walker.step(self.pose(), intent, |key| {
             let current = world.interaction(key)?;
             let chunk = lookup(key)?;
