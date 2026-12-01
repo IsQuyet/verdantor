@@ -6,6 +6,8 @@ use crate::{
     task::{MeshCompletion, TaskKey},
 };
 
+use super::state::DisplayCache;
+
 /// 本目标当前不能准备或安装新显示的原因，不把它解释为空世界。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayIssue {
@@ -76,11 +78,14 @@ pub struct DisplayEnd {
     pub fault: Option<DisplayError>,
 }
 
-/// 已请求停止的显示任务域，直接析构不等待工作。
-#[must_use = "有序结束显示计算需要在共享计算池外等待"]
+/// 已请求停止的显示任务域与待释放的 CPU 缓存。
+///
+/// 有序退役应移交池外等待。直接析构会在调用线程释放缓存，不等待任务结束。
+#[must_use = "有序结束显示计算及释放缓存需要在共享计算池外等待"]
 pub struct DisplayShutdown {
     pub(super) inner: ComputeShutdown<TaskKey, MeshCompletion>,
     pub(super) fault: Option<Box<DisplayError>>,
+    pub(super) cache: Box<DisplayCache>,
 }
 
 impl std::fmt::Debug for DisplayShutdown {
@@ -93,7 +98,7 @@ impl std::fmt::Debug for DisplayShutdown {
 }
 
 impl DisplayShutdown {
-    /// 池外等待并释放全部未消费几何，任务域已结束，不再安装结果。
+    /// 池外结算任务并释放未消费几何与 CPU 缓存，关闭后不再安装结果。
     ///
     /// # Errors
     ///
@@ -105,6 +110,7 @@ impl DisplayShutdown {
                 return Err(Self {
                     inner,
                     fault: self.fault,
+                    cache: self.cache,
                 });
             }
         };
@@ -123,6 +129,13 @@ impl DisplayShutdown {
             if self.fault.is_none() {
                 self.fault = fault.map(Box::new);
             }
+        }
+        {
+            #[cfg(feature = "profiling")]
+            let _release =
+                tracing::info_span!(target: "verdantor::profiling", "render.display.release_cache")
+                    .entered();
+            drop(self.cache);
         }
         Ok(DisplayEnd {
             fault: self.fault.map(|fault| *fault),

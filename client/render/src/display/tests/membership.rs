@@ -76,21 +76,24 @@ fn membership_shrink_reclaims_group_index_high_watermarks() {
         assert_index(&display);
     }
     let capacity: usize = display
+        .cache
         .groups
         .values()
         .map(|group| group.dependents.capacity())
         .sum();
     let len: usize = display
+        .cache
         .groups
         .values()
         .map(|group| group.dependents.len())
         .sum();
     assert!(
-        capacity <= len * 4 + display.groups.len() * 3,
+        capacity <= len * 4 + display.cache.groups.len() * 3,
         "依赖表容量 {capacity}，当前来源 {len}"
     );
     assert!(
         display
+            .cache
             .groups
             .values()
             .all(|group| group.keys.capacity() <= group.keys.len() * 4 + 3)
@@ -126,7 +129,7 @@ fn membership_shrink_reclaims_shared_source_bucket_high_watermarks() {
             requests: keys.len(),
         })
         .unwrap();
-    let before = display.groups[&DisplayGroupId(0)].dependents[&root].capacity();
+    let before = display.cache.groups[&DisplayGroupId(0)].dependents[&root].capacity();
     assert!(before > 7);
     let extra = root.checked_offset([10, 0, 0]).unwrap();
     display
@@ -145,14 +148,14 @@ fn membership_shrink_reclaims_shared_source_bucket_high_watermarks() {
         })
         .unwrap();
     assert!(matches!(
-        display.entries[&root].work,
+        display.cache.entries[&root].work,
         WorkState::BlockedMesh { .. }
     ));
     display
         .set_targets(DisplayGroupId(0), root, &[root], view)
         .unwrap();
     assert_index(&display);
-    let group = &display.groups[&DisplayGroupId(0)];
+    let group = &display.cache.groups[&DisplayGroupId(0)];
     assert!(
         group
             .dependents
@@ -167,7 +170,12 @@ fn membership_shrink_reclaims_shared_source_bucket_high_watermarks() {
         })
         .unwrap();
     display.set_mode(NaturalView::RawCubes).unwrap();
-    assert_eq!(display.groups[&DisplayGroupId(0)].dependents.capacity(), 0);
+    assert_eq!(
+        display.cache.groups[&DisplayGroupId(0)]
+            .dependents
+            .capacity(),
+        0
+    );
 }
 
 // 故障冻结所有组变更入口，重复调用未知删除也保留已有状态与索引。

@@ -65,6 +65,20 @@ impl PartialOrd for ReadyTarget {
     }
 }
 
+// 随显示所有者一次移交的 CPU 目录、网格和工作索引。计算任务域及场景资产各自关闭。
+#[derive(Default)]
+pub(super) struct DisplayCache {
+    pub(super) groups: HashMap<DisplayGroupId, DisplayGroup>,
+    pub(super) entries: HashMap<ChunkKey, Entry>,
+    pub(super) in_flight: HashMap<DisplayTicket, InFlight>,
+    pub(super) contribution: EntryContribution,
+    pub(super) in_flight_bytes: usize,
+    pub(super) ready: BTreeSet<ReadyTarget>,
+    pub(super) capacity_blocked: HashSet<ChunkKey>,
+    pub(super) capacity_dirty: HashSet<ChunkKey>,
+    pub(super) capacity_observation: (usize, usize),
+}
+
 /// 单个世界运行中的自然显示派生所有者，不阻塞客户端线程等待工作。
 ///
 /// 数据来源版本只判等，显示先后用取快照票号。上下文仍适用的新票号结果即使已落后于
@@ -76,15 +90,7 @@ pub struct NaturalDisplay {
     pub(super) mode: NaturalView,
     pub(super) limits: DisplayLimits,
     pub(super) next_ticket: Option<NonZeroU64>,
-    pub(super) groups: HashMap<DisplayGroupId, DisplayGroup>,
-    pub(super) entries: HashMap<ChunkKey, Entry>,
-    pub(super) in_flight: HashMap<DisplayTicket, InFlight>,
-    pub(super) contribution: EntryContribution,
-    pub(super) in_flight_bytes: usize,
-    pub(super) ready: BTreeSet<ReadyTarget>,
-    pub(super) capacity_blocked: HashSet<ChunkKey>,
-    pub(super) capacity_dirty: HashSet<ChunkKey>,
-    pub(super) capacity_observation: (usize, usize),
+    pub(super) cache: DisplayCache,
     pub(super) executor: ComputeExecutor<TaskKey, MeshTask>,
     pub(super) fault: Option<DisplayError>,
     #[cfg(test)]
@@ -105,15 +111,7 @@ impl NaturalDisplay {
             mode: NaturalView::default(),
             limits,
             next_ticket: Some(NonZeroU64::MIN),
-            groups: HashMap::new(),
-            entries: HashMap::new(),
-            in_flight: HashMap::new(),
-            contribution: EntryContribution::default(),
-            in_flight_bytes: 0,
-            ready: BTreeSet::new(),
-            capacity_blocked: HashSet::new(),
-            capacity_dirty: HashSet::new(),
-            capacity_observation: (0, 0),
+            cache: DisplayCache::default(),
             executor: ComputeExecutor::new(pool, limits.max_in_flight),
             fault: None,
             #[cfg(test)]
@@ -137,10 +135,10 @@ impl NaturalDisplay {
         key: ChunkKey,
         update: impl FnOnce(&mut Entry, &PresentationView),
     ) {
-        let Some(entry) = self.entries.get_mut(&key) else {
+        let Some(entry) = self.cache.entries.get_mut(&key) else {
             return;
         };
-        let Some(group) = self.groups.get_mut(&entry.group) else {
+        let Some(group) = self.cache.groups.get_mut(&entry.group) else {
             return;
         };
         let old = entry.dependencies();
@@ -148,13 +146,14 @@ impl NaturalDisplay {
         let old_capacity = entry.capacity_condition();
         let ready = ReadyTarget::new(group.center, key);
         if matches!(entry.work, WorkState::Idle) {
-            self.ready.remove(&ready);
+            self.cache.ready.remove(&ready);
         }
         update(entry, &group.view);
-        self.contribution
+        self.cache
+            .contribution
             .replace(old_contribution, entry.contribution());
         if matches!(entry.work, WorkState::Idle) {
-            self.ready.insert(ready);
+            self.cache.ready.insert(ready);
         }
         let new_capacity = entry.capacity_condition();
         group.reindex(key, &old, &entry.dependencies());
@@ -171,12 +170,15 @@ impl NaturalDisplay {
     }
 
     pub(super) fn remove_entry(&mut self, key: ChunkKey) {
-        if let Some(entry) = self.entries.remove(&key) {
-            self.contribution
+        if let Some(entry) = self.cache.entries.remove(&key) {
+            self.cache
+                .contribution
                 .replace(entry.contribution(), EntryContribution::default());
-            if let Some(group) = self.groups.get_mut(&entry.group) {
+            if let Some(group) = self.cache.groups.get_mut(&entry.group) {
                 if matches!(entry.work, WorkState::Idle) {
-                    self.ready.remove(&ReadyTarget::new(group.center, key));
+                    self.cache
+                        .ready
+                        .remove(&ReadyTarget::new(group.center, key));
                 }
                 group.reindex(key, &entry.dependencies(), &HashSet::new());
                 group.keys.remove(&key);
@@ -192,18 +194,18 @@ impl NaturalDisplay {
         new: Option<CapacityCondition>,
     ) {
         if new.is_some() {
-            self.capacity_blocked.insert(key);
+            self.cache.capacity_blocked.insert(key);
             if old != new {
-                self.capacity_dirty.insert(key);
+                self.cache.capacity_dirty.insert(key);
             }
         } else {
-            self.capacity_blocked.remove(&key);
-            self.capacity_dirty.remove(&key);
-            if self.capacity_blocked.is_empty() {
-                self.capacity_blocked = HashSet::new();
+            self.cache.capacity_blocked.remove(&key);
+            self.cache.capacity_dirty.remove(&key);
+            if self.cache.capacity_blocked.is_empty() {
+                self.cache.capacity_blocked = HashSet::new();
             }
-            if self.capacity_dirty.is_empty() {
-                self.capacity_dirty = HashSet::new();
+            if self.cache.capacity_dirty.is_empty() {
+                self.cache.capacity_dirty = HashSet::new();
             }
         }
     }
@@ -211,15 +213,15 @@ impl NaturalDisplay {
     // 物理输入独立于目标生命周期，只随接纳与回报消费增减。
     pub(super) fn insert_in_flight(&mut self, ticket: DisplayTicket, task: InFlight) {
         let bytes = task.input_bytes;
-        if let Some(old) = self.in_flight.insert(ticket, task) {
-            self.in_flight_bytes -= old.input_bytes;
+        if let Some(old) = self.cache.in_flight.insert(ticket, task) {
+            self.cache.in_flight_bytes -= old.input_bytes;
         }
-        self.in_flight_bytes += bytes;
+        self.cache.in_flight_bytes += bytes;
     }
 
     pub(super) fn remove_in_flight(&mut self, ticket: DisplayTicket) -> Option<InFlight> {
-        let task = self.in_flight.remove(&ticket)?;
-        self.in_flight_bytes -= task.input_bytes;
+        let task = self.cache.in_flight.remove(&ticket)?;
+        self.cache.in_flight_bytes -= task.input_bytes;
         Some(task)
     }
 
@@ -228,7 +230,7 @@ impl NaturalDisplay {
     }
 
     pub(crate) fn scene_keys(&self) -> impl Iterator<Item = ChunkKey> + '_ {
-        self.entries.keys().copied()
+        self.cache.entries.keys().copied()
     }
 
     pub(crate) fn source_status(
@@ -237,8 +239,8 @@ impl NaturalDisplay {
         sources: &SourceManifest,
         speculative: bool,
     ) -> Option<ContextStatus> {
-        self.entries.get(&key).and_then(|entry| {
-            let view = &self.groups.get(&entry.group)?.view;
+        self.cache.entries.get(&key).and_then(|entry| {
+            let view = &self.cache.groups.get(&entry.group)?.view;
             Some({
                 // Fresh 已证明当前结果与整份不可变视图匹配。只复用同一来源对象的结论，
                 // 旧票号或视图变更后的结果仍走完整上下文检查。
@@ -259,9 +261,10 @@ impl NaturalDisplay {
     }
 
     pub(crate) fn priority(&self, key: ChunkKey) -> (u128, u32, [i64; 3]) {
-        self.entries
+        self.cache
+            .entries
             .get(&key)
-            .and_then(|entry| self.groups.get(&entry.group))
+            .and_then(|entry| self.cache.groups.get(&entry.group))
             .map_or((u128::MAX, key.space().0, key.coords()), |group| {
                 ReadyTarget::new(group.center, key).priority()
             })
@@ -270,7 +273,8 @@ impl NaturalDisplay {
     /// 取得已安装显示。`Known` 的零三角形结果与尚未准备好的 `NotResident` 不同。
     #[must_use]
     pub fn displayed(&self, key: ChunkKey) -> Lookup<&DisplayRecord> {
-        self.entries
+        self.cache
+            .entries
             .get(&key)
             .and_then(|entry| entry.displayed.as_ref())
             .map_or(Lookup::NotResident, Lookup::Known)
@@ -279,7 +283,7 @@ impl NaturalDisplay {
     /// 当前目标的等待或容量原因，不输出伪造的空网格。
     #[must_use]
     pub fn issue(&self, key: ChunkKey) -> Option<DisplayIssue> {
-        match &self.entries.get(&key)?.work {
+        match &self.cache.entries.get(&key)?.work {
             WorkState::Waiting { key, .. } => Some(DisplayIssue::MissingInput { key: *key }),
             WorkState::BlockedInput { issue, .. } | WorkState::BlockedMesh { issue, .. } => {
                 Some(*issue)
@@ -319,11 +323,14 @@ impl NaturalDisplay {
     }
 
     pub(super) const fn output_usage(&self) -> (usize, usize) {
-        (self.contribution.output_slots, self.contribution.mesh_bytes)
+        (
+            self.cache.contribution.output_slots,
+            self.cache.contribution.mesh_bytes,
+        )
     }
 
     pub(super) const fn input_bytes(&self) -> usize {
-        self.in_flight_bytes
+        self.cache.in_flight_bytes
     }
 
     /// 汇总所有仍被本所有者持有的显示结果，包含暂未展示的旧模式缓存。
@@ -332,7 +339,8 @@ impl NaturalDisplay {
     /// 保持逐结果可达载荷口径，不跨外部共享扣重，不含在途输入及工作线程 scratch。
     #[must_use]
     pub fn memory_breakdown(&self) -> DisplayMemoryBreakdown {
-        self.entries
+        self.cache
+            .entries
             .values()
             .filter_map(|entry| entry.displayed.as_ref())
             .map(DisplayRecord::memory_breakdown)
@@ -348,21 +356,22 @@ impl NaturalDisplay {
     #[must_use]
     pub fn stats(&self) -> DisplayStats {
         DisplayStats {
-            targets: self.entries.len(),
-            in_flight: self.in_flight.len(),
-            meshes: self.contribution.meshes,
+            targets: self.cache.entries.len(),
+            in_flight: self.cache.in_flight.len(),
+            meshes: self.cache.contribution.meshes,
             input_bytes: self.input_bytes(),
-            mesh_bytes: self.contribution.mesh_bytes,
-            waiting: self.contribution.waiting,
-            blocked: self.contribution.blocked,
+            mesh_bytes: self.cache.contribution.mesh_bytes,
+            waiting: self.cache.contribution.waiting,
+            blocked: self.cache.contribution.blocked,
         }
     }
 
-    /// 结束显示所有者并移交池外等待凭证，不在客户端线程同步等待。
+    /// 立即请求停止显示计算，将任务结算和 CPU 缓存释放一并移交池外。
     pub fn shutdown(self) -> DisplayShutdown {
         DisplayShutdown {
             inner: self.executor.shutdown(),
             fault: self.fault.map(Box::new),
+            cache: Box::new(self.cache),
         }
     }
 }

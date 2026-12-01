@@ -29,6 +29,7 @@ impl NaturalDisplay {
     ) -> Result<(), DisplayError> {
         // 本轮只尝试开始时的前 B 项；临时输入压力同样消耗一次候选预算。
         let candidates: Vec<_> = self
+            .cache
             .ready
             .iter()
             .take(budget)
@@ -42,10 +43,10 @@ impl NaturalDisplay {
             self.dispatch_attempts.push(key);
             let usage = self.output_usage();
             let input_available = self.limits.max_input_bytes.get() - self.input_bytes();
-            let Some(entry) = self.entries.get(&key) else {
+            let Some(entry) = self.cache.entries.get(&key) else {
                 continue;
             };
-            let Some(group) = self.groups.get(&entry.group) else {
+            let Some(group) = self.cache.groups.get(&entry.group) else {
                 continue;
             };
             #[cfg(feature = "profiling")]
@@ -201,16 +202,16 @@ impl NaturalDisplay {
     pub(super) fn retry_capacity(&mut self) {
         let usage = self.output_usage();
         let limits = self.limits;
-        let changed = self.capacity_observation != usage;
-        if !changed && self.capacity_dirty.is_empty() {
+        let changed = self.cache.capacity_observation != usage;
+        if !changed && self.cache.capacity_dirty.is_empty() {
             return;
         }
         let keys: Vec<_> = if changed {
-            self.capacity_observation = usage;
-            self.capacity_dirty = HashSet::new();
-            self.capacity_blocked.iter().copied().collect()
+            self.cache.capacity_observation = usage;
+            self.cache.capacity_dirty = HashSet::new();
+            self.cache.capacity_blocked.iter().copied().collect()
         } else {
-            std::mem::take(&mut self.capacity_dirty)
+            std::mem::take(&mut self.cache.capacity_dirty)
                 .into_iter()
                 .collect()
         };

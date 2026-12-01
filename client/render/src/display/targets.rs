@@ -28,7 +28,7 @@ impl NaturalDisplay {
         }
         if self.mode != mode {
             self.mode = mode;
-            let keys: Vec<_> = self.entries.keys().copied().collect();
+            let keys: Vec<_> = self.cache.entries.keys().copied().collect();
             for key in keys {
                 self.update_entry(key, |entry, _| {
                     entry.displayed = None;
@@ -69,8 +69,12 @@ impl NaturalDisplay {
         view: PresentationView,
     ) -> Result<(), DisplayError> {
         self.check_view(view.confirmed())?;
-        let previous = self.groups.get(&group).map_or(0, |group| group.keys.len());
-        if keys.len() > self.limits.max_targets.get() - (self.entries.len() - previous) {
+        let previous = self
+            .cache
+            .groups
+            .get(&group)
+            .map_or(0, |group| group.keys.len());
+        if keys.len() > self.limits.max_targets.get() - (self.cache.entries.len() - previous) {
             return Err(DisplayError::TargetLimit {
                 limit: self.limits.max_targets.get(),
             });
@@ -80,7 +84,7 @@ impl NaturalDisplay {
             if !unique.insert(key) {
                 return Err(DisplayError::DuplicateTarget { key });
             }
-            if let Some(entry) = self.entries.get(&key)
+            if let Some(entry) = self.cache.entries.get(&key)
                 && entry.group != group
             {
                 return Err(DisplayError::TargetConflict {
@@ -93,6 +97,7 @@ impl NaturalDisplay {
             return self.remove_group(group);
         }
         let removed: Vec<_> = self
+            .cache
             .groups
             .get(&group)
             .into_iter()
@@ -101,39 +106,47 @@ impl NaturalDisplay {
         for key in removed {
             self.remove_entry(key);
         }
-        if let Some(input) = self.groups.get(&group)
+        if let Some(input) = self.cache.groups.get(&group)
             && input.center != center
         {
             for &key in &input.keys {
-                if matches!(self.entries[&key].work, WorkState::Idle) {
-                    self.ready.remove(&ReadyTarget::new(input.center, key));
+                if matches!(self.cache.entries[&key].work, WorkState::Idle) {
+                    self.cache
+                        .ready
+                        .remove(&ReadyTarget::new(input.center, key));
                 }
             }
         }
-        let input = self.groups.entry(group).or_insert_with(|| DisplayGroup {
-            view: view.clone(),
-            center,
-            keys: HashSet::new(),
-            dependents: HashMap::new(),
-        });
+        let input = self
+            .cache
+            .groups
+            .entry(group)
+            .or_insert_with(|| DisplayGroup {
+                view: view.clone(),
+                center,
+                keys: HashSet::new(),
+                dependents: HashMap::new(),
+            });
         input.view = view;
         input.center = center;
         input.keys = unique;
         for &key in keys {
-            if let std::collections::hash_map::Entry::Vacant(entry) = self.entries.entry(key) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.cache.entries.entry(key)
+            {
                 let inserted = entry.insert(Entry {
                     group,
                     work: WorkState::Idle,
                     displayed: None,
                 });
-                self.contribution
+                self.cache
+                    .contribution
                     .replace(EntryContribution::default(), inserted.contribution());
-                self.ready.insert(ReadyTarget::new(center, key));
+                self.cache.ready.insert(ReadyTarget::new(center, key));
             } else {
                 self.refresh_entry(key);
             }
         }
-        if let Some(input) = self.groups.get_mut(&group) {
+        if let Some(input) = self.cache.groups.get_mut(&group) {
             input.reclaim_membership_capacity();
         }
         self.retry_capacity();
@@ -175,6 +188,7 @@ impl NaturalDisplay {
     ) -> Result<(), DisplayError> {
         self.check_view(view.confirmed())?;
         let input = self
+            .cache
             .groups
             .get_mut(&group)
             .ok_or(DisplayError::UnknownGroup { group })?;
@@ -206,12 +220,12 @@ impl NaturalDisplay {
         if let Some(fault) = &self.fault {
             return Err(fault.clone());
         }
-        if let Some(input) = self.groups.get(&group) {
+        if let Some(input) = self.cache.groups.get(&group) {
             let keys: Vec<_> = input.keys.iter().copied().collect();
             for key in keys {
                 self.remove_entry(key);
             }
-            self.groups.remove(&group);
+            self.cache.groups.remove(&group);
             self.retry_capacity();
         }
         Ok(())

@@ -49,6 +49,30 @@ fn unknown_input_waits_for_view_changes_before_building() {
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
+// 移交关闭凭证时不释放缓存；池内拒收仍保留同一份待退役的所有权。
+#[test]
+fn display_cache_survives_handoff_until_shutdown_finishes_outside_the_pool() {
+    let shared = pool();
+    let mut display = NaturalDisplay::new(run(), Arc::clone(&shared), limits());
+    let full = view(run(), Some(16), 0, 1, true, 0);
+    let cached_view = Arc::downgrade(&full);
+    display
+        .set_targets(DisplayGroupId(0), key(0), &[key(0)], full)
+        .unwrap();
+    await_mesh(&mut display, key(0));
+    let cached_mesh = Arc::downgrade(record(&display, key(0)).mesh());
+
+    let receipt = display.shutdown();
+    assert!(cached_view.upgrade().is_some());
+    assert!(cached_mesh.upgrade().is_some());
+    let receipt = shared.install(move || receipt.wait()).unwrap_err();
+    assert!(cached_view.upgrade().is_some());
+    assert!(cached_mesh.upgrade().is_some());
+    assert!(receipt.wait().unwrap().fault.is_none());
+    assert!(cached_view.upgrade().is_none());
+    assert!(cached_mesh.upgrade().is_none());
+}
+
 // 确认自然输入可异步产生带原解释上下文的曲面。
 #[test]
 fn confirmed_input_builds_a_surface_with_its_original_context_asynchronously() {

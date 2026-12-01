@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use compute::TaskEvent;
 use crossbeam_channel::TryRecvError;
+use voxel::Lookup;
 use world_state::ContextStatus;
 
 use crate::{
@@ -68,7 +69,7 @@ impl NaturalDisplay {
                 progress.stale += 1;
                 continue;
             }
-            let Some(entry) = self.entries.get_mut(&tag.key) else {
+            let Some(entry) = self.cache.entries.get_mut(&tag.key) else {
                 #[cfg(feature = "profiling")]
                 profile_result(tag, "stale_target");
                 progress.stale += 1;
@@ -113,9 +114,10 @@ impl NaturalDisplay {
                     return Err(DisplayError::ResultSource { key: tag.key });
                 }
                 let checked = self
+                    .cache
                     .entries
                     .get(&tag.key)
-                    .and_then(|entry| self.groups.get(&entry.group))
+                    .and_then(|entry| self.cache.groups.get(&entry.group))
                     .map_or(source::Check::Stale, |group| {
                         source::check(&sources, speculative, &group.view)
                     });
@@ -141,7 +143,7 @@ impl NaturalDisplay {
                     return Ok(());
                 }
                 let usage = self.output_usage();
-                let Some(entry) = self.entries.get(&tag.key) else {
+                let Some(entry) = self.cache.entries.get(&tag.key) else {
                     return Ok(());
                 };
                 let old = entry
@@ -178,11 +180,8 @@ impl NaturalDisplay {
                 }
                 if self.source_status(tag.key, &build.sources, false)
                     != Some(ContextStatus::Compatible)
-                    || self
-                        .entries
-                        .get(&tag.key)
-                        .and_then(|entry| entry.displayed.as_ref())
-                        .is_some_and(|displayed| displayed.ticket.value() >= tag.ticket.value())
+                    || matches!(self.displayed(tag.key), Lookup::Known(record)
+                        if record.ticket().value() >= tag.ticket.value())
                 {
                     #[cfg(feature = "profiling")]
                     profile_result(tag, "stale_sources_or_ticket");

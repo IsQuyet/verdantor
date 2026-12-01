@@ -68,7 +68,7 @@ fn indexed_changes_skip_unrelated_keys_and_deduplicate_refreshes() {
         .unwrap();
     assert_eq!(display.refresh_count, before);
     assert!(Arc::ptr_eq(
-        display.groups[&DisplayGroupId(0)].view.confirmed(),
+        display.cache.groups[&DisplayGroupId(0)].view.confirmed(),
         &latest
     ));
     display
@@ -81,8 +81,8 @@ fn indexed_changes_skip_unrelated_keys_and_deduplicate_refreshes() {
     assert_eq!(display.refresh_count, before + 1);
     assert_index(&display);
     display.remove_group(DisplayGroupId(0)).unwrap();
-    assert!(display.groups.is_empty());
-    assert!(display.entries.is_empty());
+    assert!(display.cache.groups.is_empty());
+    assert!(display.cache.entries.is_empty());
     assert_eq!(display.stats().in_flight, 1);
 }
 
@@ -114,14 +114,14 @@ fn index_keeps_old_display_sources_and_current_work_until_they_retire() {
             requests: 1,
         })
         .unwrap();
-    let WorkState::Waiting { key: missing, keys } = &display.entries[&root].work else {
+    let WorkState::Waiting { key: missing, keys } = &display.cache.entries[&root].work else {
         panic!("新输入缺失应等待");
     };
     let missing = *missing;
     let work = keys.clone();
     let old_only = old_sources.difference(&work).copied().next().unwrap();
     let expected: HashSet<_> = old_sources.union(&work).copied().collect();
-    assert_eq!(display.entries[&root].dependencies(), expected);
+    assert_eq!(display.cache.entries[&root].dependencies(), expected);
     assert_index(&display);
     let mut snapshots: Vec<_> = old_sources.iter().copied().map(original).collect();
     let initial = confirmed_snapshots(&snapshots);
@@ -147,10 +147,14 @@ fn index_keeps_old_display_sources_and_current_work_until_they_retire() {
             &ViewChangeScope::Keys([old_only].into()),
         )
         .unwrap();
-    assert!(display.entries[&root].displayed.is_none());
-    assert!(matches!(display.entries[&root].work, WorkState::Idle));
+    assert!(display.cache.entries[&root].displayed.is_none());
+    assert!(matches!(display.cache.entries[&root].work, WorkState::Idle));
     assert_index(&display);
-    assert!(display.groups[&DisplayGroupId(0)].dependents.is_empty());
+    assert!(
+        display.cache.groups[&DisplayGroupId(0)]
+            .dependents
+            .is_empty()
+    );
     assert_ne!(missing, root);
 }
 
@@ -188,7 +192,7 @@ fn speculative_mesh_retires_when_its_numbers_collide_with_confirmed_sources() {
         .apply_view_changes(group, &current, &ViewChangeScope::Reset)
         .unwrap();
     assert!(matches!(display.displayed(root), Lookup::NotResident));
-    assert!(matches!(display.entries[&root].work, WorkState::Idle));
+    assert!(matches!(display.cache.entries[&root].work, WorkState::Idle));
     assert_index(&display);
 }
 
@@ -326,7 +330,7 @@ fn work_index_tracks_gather_then_actual_sources_and_clears_on_mode_change() {
             requests: 1,
         })
         .unwrap();
-    let WorkState::BlockedInput { keys: blocked, .. } = &display.entries[&root].work else {
+    let WorkState::BlockedInput { keys: blocked, .. } = &display.cache.entries[&root].work else {
         panic!("输入预算必须阻塞");
     };
     assert_eq!(blocked, &requested);
@@ -345,7 +349,7 @@ fn work_index_tracks_gather_then_actual_sources_and_clears_on_mode_change() {
             requests: 1,
         })
         .unwrap();
-    let WorkState::Loading { keys: loading, .. } = &display.entries[&root].work else {
+    let WorkState::Loading { keys: loading, .. } = &display.cache.entries[&root].work else {
         panic!("必须提交物理任务");
     };
     assert_eq!(loading, &requested);
@@ -360,23 +364,30 @@ fn work_index_tracks_gather_then_actual_sources_and_clears_on_mode_change() {
         assert_wait_guard(&display, root, site, started, timeout, &mut history);
         std::thread::yield_now();
     }
-    assert!(matches!(display.entries[&root].work, WorkState::Fresh));
-    let actual = display.entries[&root]
+    assert!(matches!(
+        display.cache.entries[&root].work,
+        WorkState::Fresh
+    ));
+    let actual = display.cache.entries[&root]
         .displayed
         .as_ref()
         .unwrap()
         .sources()
         .chunk_keys()
         .collect();
-    assert_eq!(display.entries[&root].dependencies(), actual);
+    assert_eq!(display.cache.entries[&root].dependencies(), actual);
     assert_index(&display);
     display.set_mode(NaturalView::RawCubes).unwrap();
-    assert!(display.groups[&DisplayGroupId(0)].dependents.is_empty());
+    assert!(
+        display.cache.groups[&DisplayGroupId(0)]
+            .dependents
+            .is_empty()
+    );
     assert_index(&display);
     display
         .set_targets(DisplayGroupId(0), root, &[], view)
         .unwrap();
-    assert!(display.groups.is_empty());
+    assert!(display.cache.groups.is_empty());
 }
 
 // 已知容量阻塞的工作贡献来自其 sources，容量唤醒回到 Idle 后同步移除旧贡献。
@@ -399,10 +410,14 @@ fn blocked_mesh_dependencies_retire_when_capacity_wakes_the_target() {
             issue: DisplayIssue::MeshCount,
         }
     });
-    assert_eq!(display.entries[&root].dependencies(), expected);
+    assert_eq!(display.cache.entries[&root].dependencies(), expected);
     assert_index(&display);
     display.retry_capacity();
-    assert!(matches!(display.entries[&root].work, WorkState::Idle));
-    assert!(display.groups[&DisplayGroupId(0)].dependents.is_empty());
+    assert!(matches!(display.cache.entries[&root].work, WorkState::Idle));
+    assert!(
+        display.cache.groups[&DisplayGroupId(0)]
+            .dependents
+            .is_empty()
+    );
     assert_index(&display);
 }

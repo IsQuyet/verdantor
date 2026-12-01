@@ -40,30 +40,35 @@ pub(super) fn owner() -> NaturalDisplay {
 
 pub(super) fn recompute_stats(display: &NaturalDisplay) -> DisplayStats {
     DisplayStats {
-        targets: display.entries.len(),
-        in_flight: display.in_flight.len(),
+        targets: display.cache.entries.len(),
+        in_flight: display.cache.in_flight.len(),
         meshes: display
+            .cache
             .entries
             .values()
             .filter(|entry| entry.displayed.is_some())
             .count(),
         input_bytes: display
+            .cache
             .in_flight
             .values()
             .map(|task| task.input_bytes)
             .sum(),
         mesh_bytes: display
+            .cache
             .entries
             .values()
             .filter_map(|entry| entry.displayed.as_ref())
             .map(|record| record.memory_usage().total_bytes())
             .sum(),
         waiting: display
+            .cache
             .entries
             .values()
             .filter(|entry| matches!(entry.work, WorkState::Waiting { .. }))
             .count(),
         blocked: display
+            .cache
             .entries
             .values()
             .filter(|entry| {
@@ -80,6 +85,7 @@ pub(super) fn assert_index(display: &NaturalDisplay) {
     let expected = recompute_stats(display);
     assert_eq!(display.stats(), expected);
     let slots = display
+        .cache
         .entries
         .values()
         .filter(|entry| {
@@ -88,6 +94,7 @@ pub(super) fn assert_index(display: &NaturalDisplay) {
         .count();
     assert_eq!(display.output_usage(), (slots, expected.mesh_bytes));
     let mut expected_ready: Vec<_> = display
+        .cache
         .entries
         .iter()
         .filter(|(_, entry)| matches!(entry.work, WorkState::Idle))
@@ -95,12 +102,14 @@ pub(super) fn assert_index(display: &NaturalDisplay) {
         .collect();
     expected_ready.sort_unstable_by_key(|(priority, _)| *priority);
     let actual_ready: Vec<_> = display
+        .cache
         .ready
         .iter()
         .map(|target| (target.priority(), target.key))
         .collect();
     assert_eq!(actual_ready, expected_ready);
     let expected_blocked: HashSet<_> = display
+        .cache
         .entries
         .iter()
         .filter_map(|(&key, entry)| {
@@ -109,13 +118,13 @@ pub(super) fn assert_index(display: &NaturalDisplay) {
             .then_some(key)
         })
         .collect();
-    assert_eq!(display.capacity_blocked, expected_blocked);
-    assert!(display.capacity_dirty.is_subset(&expected_blocked));
-    for (&id, group) in &display.groups {
+    assert_eq!(display.cache.capacity_blocked, expected_blocked);
+    assert!(display.cache.capacity_dirty.is_subset(&expected_blocked));
+    for (&id, group) in &display.cache.groups {
         assert!(!group.keys.is_empty());
         let mut expected: HashMap<ChunkKey, HashSet<ChunkKey>> = HashMap::new();
         for &target in &group.keys {
-            let entry = &display.entries[&target];
+            let entry = &display.cache.entries[&target];
             assert_eq!(entry.group, id);
             for source in entry.dependencies() {
                 expected.entry(source).or_default().insert(target);
@@ -123,8 +132,8 @@ pub(super) fn assert_index(display: &NaturalDisplay) {
         }
         assert_eq!(group.dependents, expected);
     }
-    assert!(display.groups.len() <= display.entries.len());
-    assert!(display.entries.len() <= display.limits.max_targets.get());
+    assert!(display.cache.groups.len() <= display.cache.entries.len());
+    assert!(display.cache.entries.len() <= display.limits.max_targets.get());
 }
 
 pub(super) fn advance_wait_step(

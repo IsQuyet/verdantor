@@ -82,8 +82,11 @@ fn ready_snapshot_preserves_attempt_budget_and_rebinds_group_priority() {
     assert_eq!(progress.submitted, 0);
     assert_eq!(display.dispatch_attempts, [root, far]);
     assert_eq!(display.stats().waiting, 1);
-    assert!(matches!(display.entries[&far].work, WorkState::Idle));
-    assert!(matches!(display.entries[&middle].work, WorkState::Idle));
+    assert!(matches!(display.cache.entries[&far].work, WorkState::Idle));
+    assert!(matches!(
+        display.cache.entries[&middle].work,
+        WorkState::Idle
+    ));
     assert_index(&display);
     display
         .set_targets(DisplayGroupId(0), middle, &[root, middle], missing)
@@ -97,7 +100,7 @@ fn ready_snapshot_preserves_attempt_budget_and_rebinds_group_priority() {
         })
         .unwrap();
     assert_eq!(display.dispatch_attempts, [middle, far]);
-    assert!(matches!(display.entries[&root].work, WorkState::Idle));
+    assert!(matches!(display.cache.entries[&root].work, WorkState::Idle));
     assert_index(&display);
     display.remove_in_flight(ticket).unwrap();
     display.set_mode(NaturalView::RawCubes).unwrap();
@@ -247,6 +250,7 @@ fn indexed_scheduling_local_measurement() {
             for _ in 0..1000 {
                 black_box(
                     black_box(&display)
+                        .cache
                         .entries
                         .values()
                         .filter(|entry| matches!(entry.work, WorkState::Idle))
@@ -256,10 +260,10 @@ fn indexed_scheduling_local_measurement() {
             let scan = start.elapsed().as_secs_f64() * 1_000_000.0;
             eprintln!(
                 "scheduling targets={count} sample={sample} unchanged_advance_ns={indexed:.2} full_idle_scan_ns={scan:.2} ready={} capacity_blocked={} blocked_capacity={} dirty_capacity={} ready_item_bytes={}",
-                display.ready.len(),
-                display.capacity_blocked.len(),
-                display.capacity_blocked.capacity(),
-                display.capacity_dirty.capacity(),
+                display.cache.ready.len(),
+                display.cache.capacity_blocked.len(),
+                display.cache.capacity_blocked.capacity(),
+                display.cache.capacity_dirty.capacity(),
                 size_of::<ReadyTarget>()
             );
         }
