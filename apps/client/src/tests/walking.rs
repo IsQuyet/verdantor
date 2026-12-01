@@ -158,11 +158,38 @@ fn walking_stops_at_terrain_and_restarts_from_spawn_after_session_changes() {
     assert_ne!(session.id(), old_session);
     assert!((x(reconnected) - x(grounded)).abs() < 1e-6);
     let previous_run = session.run();
+    let previous_id = session.id();
+    let local_window = u64::try_from(walk::INPUT_WINDOW.get()).unwrap();
+    let window = local_window.min(session.motion_stream_window().unwrap().get());
+    let target = session
+        .motion_stream_progress()
+        .unwrap()
+        .through_tick()
+        .checked_add(window)
+        .unwrap();
+    // 留下尚未发送的运动槽，在下一帧重开世界，验证它没有从旧连接迁入新角色。
+    app.world_mut()
+        .resource_mut::<ClientSession>()
+        .queue_motion_at(target, character::WalkIntent::new([1.0, 0.0]).unwrap())
+        .unwrap();
     app.world_mut().write_message(RestartConfirmed).unwrap();
     let reopened = await_pose(&mut app, "重开后新世界角色落地", |state| {
         state.terrain_at.run() != previous_run && state.pose.ground_normal().is_some()
     });
+    let settled = await_pose(
+        &mut app,
+        "新连接在空输入下继续固定步",
+        |state| {
+            state.terrain_at.run() == reopened.terrain_at.run()
+                && state.tick.get() >= reopened.tick.get() + window * 2
+        },
+    );
+    assert_ne!(app.world().resource::<ClientSession>().id(), previous_id);
     assert!((x(reopened) - x(grounded)).abs() < 1e-6);
+    assert!(
+        (x(settled) - x(reopened)).abs() < 1e-6,
+        "旧连接的待发步进入新世界：{reopened:?} → {settled:?}"
+    );
     assert_camera(&mut app);
     drop(app);
     assert!(finish_shutdown(owner, &completed).is_ok());
