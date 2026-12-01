@@ -102,6 +102,43 @@ mod tests {
         entries
     }
 
+    // 在立即交付的固定节拍模型中，只改变采样帧率和初相，检查可采用的主动槽数。
+    #[test]
+    fn held_input_covers_the_same_number_of_host_ticks_at_different_frame_rates() {
+        let intent = WalkIntent::new([1.0, 0.0]).unwrap();
+        let held = Sample {
+            held: Some(intent),
+            tap: None,
+        };
+        let duration = Duration::from_secs(1);
+        let expected = usize::try_from(duration.as_nanos() / walk::STEP.as_nanos()).unwrap();
+        let phase_count = u64::try_from(walk::STEP.as_millis()).unwrap();
+        for hz in [30, 60, 500] {
+            for phase_ms in 0..phase_count {
+                let phase = Duration::from_millis(phase_ms);
+                let mut steps = InputSteps::default();
+                let mut previous = Duration::ZERO;
+                let mut ticks = Vec::new();
+                for frame in 1..=hz {
+                    let now = duration * frame / hz;
+                    let through = 10
+                        + u64::try_from((now + phase).as_nanos() / walk::STEP.as_nanos()).unwrap();
+                    let delta = now.checked_sub(previous).unwrap();
+                    let batch = collect(&mut steps, through, delta, held);
+                    assert!(
+                        batch
+                            .iter()
+                            .all(|&(target, sample)| target > through && sample == intent)
+                    );
+                    ticks.extend(batch.into_iter().map(|(tick, _)| tick));
+                    previous = now;
+                }
+                assert_eq!(ticks.len(), expected, "{hz} FPS，相位 {phase:?}");
+                assert!(ticks.windows(2).all(|pair| pair[0] < pair[1]));
+            }
+        }
+    }
+
     // 两个固定步可在一次应用更新中产生；卡顿后只产生新步，之后的松键不续排输入。
     #[test]
     fn fixed_steps_batch_without_replaying_time_spent_in_a_stall() {
