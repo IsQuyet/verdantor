@@ -258,9 +258,12 @@ pub(super) fn drive(
 mod tests {
     use std::{convert::Infallible, num::NonZeroU64};
 
-    use bevy::input::{
-        ButtonState, InputPlugin,
-        keyboard::{Key, KeyboardInput},
+    use bevy::{
+        ecs::schedule::{Schedules, SingleThreadedExecutor},
+        input::{
+            ButtonState, InputPlugin,
+            keyboard::{Key, KeyboardInput},
+        },
     };
 
     use super::*;
@@ -270,6 +273,10 @@ mod tests {
     fn keyboard_edges_in_one_frame_queue_one_walk_intent() {
         let mut app = App::new();
         app.add_plugins(InputPlugin);
+        // 这组键沿只需要串行投影，让正式运行夹具负责初始化全局线程池。
+        for (_, schedule) in app.world_mut().resource_mut::<Schedules>().iter_mut() {
+            schedule.set_executor(SingleThreadedExecutor::new());
+        }
         let world = app.world_mut();
         let window = world.spawn_empty().id();
         for state in [ButtonState::Pressed, ButtonState::Released] {
