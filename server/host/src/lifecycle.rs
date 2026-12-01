@@ -395,7 +395,8 @@ where
             })
         })
         .map_err(StartError::Thread)?;
-    control.bind_thread(join.thread().clone());
+    let worker = join.thread().clone();
+    control.bind_wake(move || worker.unpark());
     Ok(ServerHandle {
         stop: StopOnDrop { control },
         join,

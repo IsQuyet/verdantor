@@ -37,6 +37,31 @@ fn rejected_admission_returns_the_original_transport_without_dropping_it() {
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
 
+// 接纳和停止发布后通知宿主，背压退还无需唤醒；通知本身不承担连接终结。
+#[test]
+fn accepted_connections_and_stop_notify_the_host() {
+    let guard = AdmissionGuard::new(NonZeroUsize::MIN).unwrap();
+    let control = guard.control();
+    let (sent, notified) = mpsc::channel();
+    control.bind_wake(move || {
+        let _ = sent.send(());
+    });
+    let acceptor = guard.acceptor();
+    let receipt = acceptor.accept(ProbeTransport::new()).unwrap();
+    assert!(notified.try_recv().is_ok());
+    assert!(matches!(
+        acceptor.accept(ProbeTransport::new()),
+        Err(AcceptRejected::Full(_))
+    ));
+    assert_eq!(notified.try_recv(), Err(mpsc::TryRecvError::Empty));
+    control.stop();
+    assert!(guard.stopped());
+    assert!(notified.try_recv().is_ok());
+    assert!(receipt.end().is_none());
+    guard.close();
+    assert!(matches!(receipt.end(), Some(ConnectionEnd::HostEnded)));
+}
+
 // 保留终态读端不会占连接槽，排队项与已安装项析构都各自归还一次。
 #[test]
 fn receipts_outlive_slots_and_new_admissions_receive_fresh_identities() {

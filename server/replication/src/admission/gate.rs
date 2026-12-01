@@ -5,7 +5,6 @@ use std::{
         Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    thread::Thread,
 };
 
 use net::{LocalServer, ServerTransport};
@@ -29,7 +28,7 @@ struct Shared {
     state: Mutex<State>,
     slots: Arc<Slots>,
     stopped: AtomicBool,
-    thread: OnceLock<Thread>,
+    wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Shared {
@@ -59,13 +58,9 @@ impl Shared {
         state.queued.pop_front()
     }
 
-    fn bind_thread(&self, thread: Thread) {
-        self.thread.get_or_init(|| thread);
-    }
-
     fn wake(&self) {
-        if let Some(thread) = self.thread.get() {
-            thread.unpark();
+        if let Some(wake) = self.wake.get() {
+            wake();
         }
     }
 }
@@ -147,7 +142,7 @@ impl ServerAcceptor {
     }
 }
 
-/// 宿主侧的接纳控制句柄，持有停止与唤醒线程绑定权，不对外分发给连接提交方。
+/// 宿主侧的接纳控制句柄，持有停止与唤醒通知绑定权，不对外分发给连接提交方。
 pub struct AdmissionControl {
     shared: Arc<Shared>,
 }
@@ -166,9 +161,10 @@ impl AdmissionControl {
         self.shared.stop();
     }
 
-    /// 绑定工作线程句柄，接纳新连接或停止时用于及时唤醒。
-    pub fn bind_thread(&self, thread: Thread) {
-        self.shared.bind_thread(thread);
+    /// 在发布接纳入口前绑定宿主的唤醒通知。只保留首次绑定；通知在接纳锁外调用，
+    /// 应立即返回且不得 panic。接纳和停止仍由接纳状态统一排序。
+    pub fn bind_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
+        self.shared.wake.get_or_init(|| Box::new(wake));
     }
 
     pub(crate) fn take_connection(&self) -> Option<AcceptedConnection> {
@@ -201,7 +197,7 @@ impl AdmissionGuard {
                 }),
                 slots: Slots::new(limit),
                 stopped: AtomicBool::new(false),
-                thread: OnceLock::new(),
+                wake: OnceLock::new(),
             }),
         })
     }
