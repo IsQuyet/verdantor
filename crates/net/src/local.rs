@@ -22,6 +22,7 @@ impl Message for ClientControl {
             Self::AuditPage { entries, .. } => size_of_val(entries.as_ref()),
             Self::CachePage { entries, .. } => size_of_val(entries.as_ref()),
             Self::SubmitPickedEdit { intent, .. } => size_of_val(intent.as_ref()),
+            Self::MoveCharacterBatch(batch) => size_of_val(batch.intents()),
             Self::CacheOffer { .. }
             | Self::Subscribe { .. }
             | Self::UpdateInterest { .. }
@@ -31,6 +32,7 @@ impl Message for ClientControl {
             | Self::Cancel(_)
             | Self::Resync(_)
             | Self::SubmitEdit(_)
+            | Self::SpawnCharacter
             | Self::MoveCharacter(_) => 0,
         };
         size_of::<Self>().checked_add(extra)
@@ -43,6 +45,7 @@ impl Message for ServerControl {
             Self::Manifest(manifest) => manifest.heap_bytes(),
             Self::InterestResult(response) => size_of_val(response.as_ref()),
             Self::CharacterMotion(response) => size_of_val(response.as_ref()),
+            Self::CharacterStream(update) => size_of_val(update.as_ref()),
             Self::CachedTarget { target, .. } => {
                 let usage = target.memory_usage();
                 usage.inline_bytes.checked_add(usage.heap_bytes)?

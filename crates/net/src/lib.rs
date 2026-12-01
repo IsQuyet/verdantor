@@ -16,7 +16,8 @@ mod transport;
 pub use audit::{AuditEnd, AuditOutcome, AuditStop};
 pub use cache::CacheEntry;
 pub use error::{
-    HoldingError, InterestApprovalError, InterestResponseError, ManifestError, ReceiveError,
+    HoldingError, InterestApprovalError, InterestResponseError, ManifestError, MotionBatchError,
+    ReceiveError,
 };
 pub use holding::{
     HOLDING_DIGEST_VERSION, HoldingBoundary, HoldingDigest, HoldingDigestBuilder, HoldingEntry,
@@ -28,7 +29,7 @@ pub use local::{LocalClient, LocalServer, local_connection};
 pub use message::{
     BatchChange, BatchManifest, ChunkResult, ClientControl, EditAim, EditOutcome, EditRejectReason,
     InterestApproval, InterestCapacity, InterestOutcome, InterestRejection, InterestRequest,
-    InterestResponse, MotionInput, MotionRejection, MotionResponse, MotionSnapshot, PickIntent,
-    ServerControl,
+    InterestResponse, MotionBatch, MotionInput, MotionPose, MotionProgress, MotionRejection,
+    MotionResponse, MotionSnapshot, MotionStream, PickIntent, ServerControl,
 };
 pub use transport::{ClientTransport, PayloadSharing, SendRejected, ServerTransport};

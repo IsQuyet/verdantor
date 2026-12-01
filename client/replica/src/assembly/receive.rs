@@ -30,7 +30,8 @@ impl Replica {
             | ServerControl::AuditClosed { .. }
             | ServerControl::EditOutcome { .. }
             | ServerControl::SavedWatermark(_)
-            | ServerControl::CharacterMotion(_) => return Err(ReplicaError::InvalidManifest),
+            | ServerControl::CharacterMotion(_)
+            | ServerControl::CharacterStream(_) => return Err(ReplicaError::InvalidManifest),
         };
         #[cfg(feature = "profiling")]
         let _span = tracing::info_span!(
@@ -74,7 +75,8 @@ impl Replica {
             | ServerControl::AuditClosed { .. }
             | ServerControl::EditOutcome { .. }
             | ServerControl::SavedWatermark(_)
-            | ServerControl::CharacterMotion(_) => Err(ReplicaError::InvalidManifest),
+            | ServerControl::CharacterMotion(_)
+            | ServerControl::CharacterStream(_) => Err(ReplicaError::InvalidManifest),
         };
         if result.is_err() {
             self.invalidate();

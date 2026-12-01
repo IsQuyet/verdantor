@@ -130,6 +130,26 @@ impl fmt::Display for HoldingError {
 
 impl std::error::Error for HoldingError {}
 
+/// 连续固定步输入的边界无效。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotionBatchError {
+    /// 输入批没有要提交的固定步。
+    Empty,
+    /// 最后一个目标 tick 超出编号范围。
+    TickOverflow,
+}
+
+impl fmt::Display for MotionBatchError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Empty => "运动输入批为空",
+            Self::TickOverflow => "运动输入批越出 tick 编号范围",
+        })
+    }
+}
+
+impl std::error::Error for MotionBatchError {}
+
 /// 非阻塞接收状态，不把空队列、断开与额度故障混为一谈。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiveError {
