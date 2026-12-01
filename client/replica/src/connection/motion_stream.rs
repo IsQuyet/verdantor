@@ -38,7 +38,7 @@ struct Entry {
     sent: bool,
 }
 
-pub(super) struct TimedMotion {
+pub(super) struct MotionState {
     walker: Walker,
     capacity: NonZeroUsize,
     phase: Phase,
@@ -47,7 +47,7 @@ pub(super) struct TimedMotion {
     rejection: Option<MotionRejection>,
 }
 
-impl TimedMotion {
+impl MotionState {
     fn new(walker: Walker, capacity: NonZeroUsize) -> Self {
         Self {
             walker,
@@ -122,9 +122,6 @@ impl TimedMotion {
                 .is_some_and(|entry| entry.tick >= target)
         {
             return Err(MotionQueueError::TargetTick);
-        }
-        if self.entries.len() >= self.capacity.get() {
-            return Err(MotionQueueError::Full);
         }
         self.entries.push_back(Entry {
             tick: target,
@@ -208,19 +205,6 @@ impl TimedMotion {
         self.prediction = Some(pose);
         Ok(MotionReplay::Resolved(pose))
     }
-
-    pub(super) const fn prediction(&self) -> Option<Pose> {
-        self.prediction
-    }
-
-    pub(super) fn take_rejection(&mut self) -> Option<MotionRejection> {
-        self.rejection.take()
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.entries.clear();
-        self.prediction = self.progress().map(|progress| progress.sampled().pose);
-    }
 }
 
 fn progresses(previous: MotionProgress, next: MotionProgress) -> bool {
@@ -236,11 +220,29 @@ fn progresses(previous: MotionProgress, next: MotionProgress) -> bool {
 }
 
 impl ClientSession {
+    /// 最近成功回放的完整姿势。断开后保留最近权威姿势。
+    #[must_use]
+    pub fn motion_prediction(&self) -> Option<Pose> {
+        self.motion.as_ref()?.prediction
+    }
+
+    /// 取走最近一次权威出生拒绝原因。
+    pub fn take_motion_rejection(&mut self) -> Option<MotionRejection> {
+        self.motion.as_mut()?.rejection.take()
+    }
+
+    pub(super) fn clear_motion(&mut self) {
+        if let Some(motion) = &mut self.motion {
+            motion.entries.clear();
+            motion.prediction = motion.progress().map(|progress| progress.sampled().pose);
+        }
+    }
+
     /// 启用宿主 tick 编号的有界运动流，暂不发出出生请求。
     ///
     /// # Errors
     ///
-    /// 连接不在线或已经选择运动模式时返回错误。
+    /// 连接不在线或已经启用运动流时返回错误。
     pub fn enable_motion_stream(
         &mut self,
         walker: Walker,
@@ -249,10 +251,10 @@ impl ClientSession {
         if self.status() != ConnectionStatus::Online {
             return Err(MotionQueueError::Closed);
         }
-        if self.motion.is_some() || self.timed_motion.is_some() {
+        if self.motion.is_some() {
             return Err(MotionQueueError::AlreadyEnabled);
         }
-        self.timed_motion = Some(TimedMotion::new(walker, capacity));
+        self.motion = Some(MotionState::new(walker, capacity));
         Ok(())
     }
 
@@ -265,10 +267,7 @@ impl ClientSession {
         if self.status() != ConnectionStatus::Online {
             return Err(MotionQueueError::Closed);
         }
-        let motion = self
-            .timed_motion
-            .as_mut()
-            .ok_or(MotionQueueError::NotEnabled)?;
+        let motion = self.motion.as_mut().ok_or(MotionQueueError::NotEnabled)?;
         if matches!(motion.phase, Phase::Dormant) {
             motion.phase = Phase::SendSpawn;
         }
@@ -279,7 +278,7 @@ impl ClientSession {
     ///
     /// # Errors
     ///
-    /// 连接不可用、尚未出生、目标越界或本地窗口已满时拒绝。
+    /// 连接不可用、尚未出生、目标越过宿主或本地窗口、顺序无效时拒绝。
     pub fn queue_motion_at(
         &mut self,
         target: NonZeroU64,
@@ -288,7 +287,7 @@ impl ClientSession {
         if self.status() != ConnectionStatus::Online {
             return Err(MotionQueueError::Closed);
         }
-        self.timed_motion
+        self.motion
             .as_mut()
             .ok_or(MotionQueueError::NotEnabled)?
             .queue(target, intent)
@@ -297,13 +296,13 @@ impl ClientSession {
     /// 最近验证的权威进度，可用于计划之后仍开放的输入槽。
     #[must_use]
     pub fn motion_stream_progress(&self) -> Option<MotionProgress> {
-        self.timed_motion.as_ref()?.progress()
+        self.motion.as_ref()?.progress()
     }
 
     /// 宿主接纳窗口；客户端可根据呈现与模拟节拍选择更短的提前量。
     #[must_use]
     pub fn motion_stream_window(&self) -> Option<NonZeroU64> {
-        match self.timed_motion.as_ref()?.phase {
+        match self.motion.as_ref()?.phase {
             Phase::Running { window, .. } => Some(window),
             _ => None,
         }
@@ -319,7 +318,7 @@ impl ClientSession {
         group: GroupId,
         mut lookup: impl FnMut(ChunkKey) -> Option<&'a TerrainChunk>,
     ) -> Result<MotionReplay, MoveError> {
-        let Some(motion) = &mut self.timed_motion else {
+        let Some(motion) = &mut self.motion else {
             return Ok(MotionReplay::AwaitingAuthority);
         };
         let view = self.groups.get(&group).and_then(|group| {
@@ -341,7 +340,7 @@ impl ClientSession {
         &mut self,
         update: MotionStream,
     ) -> Result<(), ClientFault> {
-        self.timed_motion
+        self.motion
             .as_mut()
             .ok_or(ClientFault::UnexpectedMotion)?
             .receive(self.run, update)?;
@@ -355,7 +354,7 @@ impl ClientSession {
     }
 
     pub(super) fn send_motion_stream(&mut self) -> Result<SendProgress, ClientFault> {
-        let Some(motion) = &mut self.timed_motion else {
+        let Some(motion) = &mut self.motion else {
             return Ok(SendProgress::Idle);
         };
         let Some(control) = motion.outbound()? else {

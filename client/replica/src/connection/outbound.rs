@@ -105,7 +105,7 @@ impl ClientSession {
                 1 => self.send_page(Instant::now())?,
                 2 => self.send_edit()?,
                 3 => self.send_group_control()?,
-                _ => self.send_motion()?,
+                _ => self.send_motion_stream()?,
             };
             match progress {
                 SendProgress::Sent => {
