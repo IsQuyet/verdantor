@@ -22,5 +22,3 @@ pub use lifecycle::{
     spawn_server_with_motion,
 };
 pub use motion_runtime::MotionConfig;
-pub use movement::{MotionAuthority, MotionError, MotionStep};
-pub use net::{MotionInput, MotionSnapshot};

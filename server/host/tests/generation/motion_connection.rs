@@ -13,9 +13,8 @@ use host::{
 };
 use net::{
     ClientControl, ClientTransport, EditOutcome, InterestCapacity, InterestRequest,
-    InterestVersion, LocalClient, MotionBatch, MotionInput, MotionRejection, MotionResponse,
-    MotionSnapshot, MotionStream, ReceiveError, ReceiveLimits, ServerControl, SessionId,
-    SubscriptionId,
+    InterestVersion, LocalClient, MotionBatch, MotionRejection, MotionStream, ReceiveError,
+    ReceiveLimits, ServerControl, SessionId, SubscriptionId,
 };
 use space::{ChunkKey, Frame, SpaceId, WorldPos};
 use world_state::CommitPoint;
@@ -80,29 +79,6 @@ fn subscribe(client: &mut LocalClient, session: SessionId) {
         .unwrap();
 }
 
-fn send(client: &mut LocalClient, seq: u64) {
-    client
-        .try_send(ClientControl::MoveCharacter(MotionInput {
-            sequence: NonZeroU64::new(seq).unwrap(),
-            intent: WalkIntent::new([1.0, 0.0]).unwrap(),
-        }))
-        .unwrap();
-}
-
-fn next_motion(client: &mut LocalClient, limits: ReceiveLimits) -> MotionResponse {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        match client.try_receive_control(limits) {
-            Ok(ServerControl::CharacterMotion(response)) => return *response,
-            Ok(_) | Err(ReceiveError::Empty) => {}
-            other => panic!("权威运动回执未能交付：{other:?}"),
-        }
-        while client.try_receive_chunk(limits).is_ok() {}
-        assert!(Instant::now() < deadline, "等待权威运动回执超时");
-        thread::sleep(Duration::from_millis(1));
-    }
-}
-
 fn await_stream<T>(
     client: &mut LocalClient,
     limits: ReceiveLimits,
@@ -125,14 +101,6 @@ fn await_stream<T>(
     }
 }
 
-fn applied(client: &mut LocalClient, limits: ReceiveLimits) -> MotionSnapshot {
-    let result = next_motion(client, limits);
-    let MotionResponse::Applied(snapshot) = result else {
-        panic!("应采用角色步，实际为 {result:?}");
-    };
-    snapshot
-}
-
 fn reconnect(
     acceptor: &replication::ServerAcceptor,
 ) -> (LocalClient, replication::ConnectionReceipt) {
@@ -150,9 +118,9 @@ fn reconnect(
     (fresh, new_receipt)
 }
 
-// 已批准但尚未生成的地形不提前确认请求；重连以新会话角色和输入前缀从出生姿势开始。
+// 出生所需地形未生成时不发布姿势；断开后新会话从安全出生状态开始。
 #[test]
-fn running_host_waits_for_geometry_and_reclaims_disconnected_character() {
+fn running_host_waits_for_spawn_geometry_and_retires_disconnected_character() {
     let (config, motion) = configuration();
     let gate = Arc::new(Gate::default());
     let (generator, started) = floor_source(Some(Arc::clone(&gate)));
@@ -162,7 +130,7 @@ fn running_host_waits_for_geometry_and_reclaims_disconnected_character() {
     let (mut client, transport) = connection();
     let receipt = acceptor.accept(transport).unwrap();
     subscribe(&mut client, receipt.session());
-    send(&mut client, 1);
+    client.try_send(ClientControl::SpawnCharacter).unwrap();
     started.recv_timeout(WAIT).unwrap();
     let target_tick = handle.completed_ticks() + 3;
     let deadline = Instant::now() + WAIT;
@@ -172,30 +140,35 @@ fn running_host_waits_for_geometry_and_reclaims_disconnected_character() {
     }
     while let Ok(message) = client.try_receive_control(config.sessions.receive) {
         assert!(
-            !matches!(message, ServerControl::CharacterMotion(_)),
-            "几何尚未就绪时不可确认"
+            !matches!(message, ServerControl::CharacterStream(update) if matches!(*update, MotionStream::Spawned { .. })),
+            "几何尚未就绪时不可发布出生姿势"
         );
     }
     drop(release);
 
-    let first = applied(&mut client, config.sessions.receive);
-    assert_eq!(first.through_input, Some(NonZeroU64::MIN));
+    let first = await_stream(
+        &mut client,
+        config.sessions.receive,
+        |update| match update {
+            MotionStream::Spawned { sampled, .. } => Some(sampled),
+            MotionStream::SpawnRejected(reason) => panic!("地形生成后应安全出生：{reason:?}"),
+            MotionStream::Progress(_) => panic!("首个流回执应当是出生"),
+        },
+    );
     assert_eq!(first.terrain_at, CommitPoint::baseline(config.run));
-    assert!((first.pose.center()[0] - SPAWN[0] - 0.5).abs() < 1e-9);
-    send(&mut client, 2);
-    let second = applied(&mut client, config.sessions.receive);
-    assert_eq!(second.through_input.map(NonZeroU64::get), Some(2));
-    assert!(second.tick > first.tick);
-    assert!((second.pose.center()[0] - SPAWN[0] - 1.0).abs() < 1e-9);
+    assert!((first.pose.center()[0] - SPAWN[0]).abs() < 1e-9);
     drop(client);
 
     let (mut fresh, new_receipt) = reconnect(&acceptor);
     assert_ne!(new_receipt.session(), receipt.session());
     subscribe(&mut fresh, new_receipt.session());
-    send(&mut fresh, 1);
-    let restarted = applied(&mut fresh, config.sessions.receive);
+    fresh.try_send(ClientControl::SpawnCharacter).unwrap();
+    let restarted = await_stream(&mut fresh, config.sessions.receive, |update| match update {
+        MotionStream::Spawned { sampled, .. } => Some(sampled),
+        MotionStream::SpawnRejected(reason) => panic!("新会话应能安全出生：{reason:?}"),
+        MotionStream::Progress(_) => panic!("首个流回执应当是出生"),
+    });
     assert_eq!(restarted.pose, first.pose);
-    assert_eq!(restarted.through_input, first.through_input);
     assert!(matches!(
         handle.shutdown().wait().unwrap().reason,
         ServerExitReason::Stopped
@@ -252,9 +225,17 @@ fn reconnect_lands_safely_after_edit_occupies_the_preferred_spawn() {
     let (mut client, transport) = connection();
     let receipt = acceptor.accept(transport).unwrap();
     subscribe(&mut client, receipt.session());
-    // 等待几何准备与首个角色输入，确保后续编辑在已加载的权威区域进行。
-    send(&mut client, 1);
-    let _ = applied(&mut client, config.sessions.receive);
+    // 等待地形几何准备与首个安全出生，确保后续编辑在已加载的权威区域进行。
+    client.try_send(ClientControl::SpawnCharacter).unwrap();
+    let _ = await_stream(
+        &mut client,
+        config.sessions.receive,
+        |update| match update {
+            MotionStream::Spawned { sampled, .. } => Some(sampled),
+            MotionStream::SpawnRejected(reason) => panic!("出生应成功：{reason:?}"),
+            MotionStream::Progress(_) => panic!("首个流回执应当是出生"),
+        },
+    );
     let edit_at = publish_spawn_obstacle(&mut client, config.sessions.receive, stone);
     let deadline = Instant::now() + WAIT;
     drop(client);
@@ -264,8 +245,12 @@ fn reconnect_lands_safely_after_edit_occupies_the_preferred_spawn() {
     }
     let (mut fresh, receipt) = reconnect(&acceptor);
     subscribe(&mut fresh, receipt.session());
-    send(&mut fresh, 1);
-    let result = applied(&mut fresh, config.sessions.receive);
+    fresh.try_send(ClientControl::SpawnCharacter).unwrap();
+    let result = await_stream(&mut fresh, config.sessions.receive, |update| match update {
+        MotionStream::Spawned { sampled, .. } => Some(sampled),
+        MotionStream::SpawnRejected(reason) => panic!("当前地形应能安全出生：{reason:?}"),
+        MotionStream::Progress(_) => panic!("首个流回执应当是出生"),
+    });
     assert_eq!(result.terrain_at, edit_at);
     assert!(result.pose.ground_normal().is_some());
     assert!(result.pose.center()[1] > SPAWN[1]);
@@ -368,35 +353,45 @@ fn timed_input_is_consumed_once_in_each_target_tick() {
     ));
 }
 
-// 未批准地形时明确拒绝，连接仍可建立兴趣后重送同一输入。
+// 未批准地形时出生被拒绝；建立兴趣后同一会话可重新请求并成功出生。
 #[test]
-fn running_host_rejects_motion_before_interest_without_consuming_input() {
+fn running_host_rejects_spawn_before_interest_and_recovers_after_subscription() {
     let (config, motion) = configuration();
     let (generator, _) = floor_source(None);
     let handle = spawn_server_with_motion(config, generator, pool(1), motion).unwrap();
     let (mut client, transport) = connection();
     let receipt = handle.acceptor().accept(transport).unwrap();
-    send(&mut client, 1);
+    client.try_send(ClientControl::SpawnCharacter).unwrap();
     assert_eq!(
-        next_motion(&mut client, config.sessions.receive),
-        MotionResponse::Rejected {
-            sequence: NonZeroU64::MIN,
-            reason: MotionRejection::OutsideInterest
-        }
+        await_stream(
+            &mut client,
+            config.sessions.receive,
+            |update| match update {
+                MotionStream::SpawnRejected(reason) => Some(reason),
+                _ => None,
+            }
+        ),
+        MotionRejection::OutsideInterest
     );
     subscribe(&mut client, receipt.session());
-    send(&mut client, 1);
-    assert_eq!(
-        applied(&mut client, config.sessions.receive).through_input,
-        Some(NonZeroU64::MIN)
+    client.try_send(ClientControl::SpawnCharacter).unwrap();
+    let sampled = await_stream(
+        &mut client,
+        config.sessions.receive,
+        |update| match update {
+            MotionStream::Spawned { sampled, .. } => Some(sampled),
+            MotionStream::SpawnRejected(reason) => panic!("建立兴趣后应能出生：{reason:?}"),
+            MotionStream::Progress(_) => panic!("应先收到出生回执"),
+        },
     );
+    assert_eq!(sampled.terrain_at, CommitPoint::baseline(config.run));
     assert!(matches!(
         handle.shutdown().wait().unwrap().reason,
         ServerExitReason::Stopped
     ));
 }
 
-// 完整地形内没有可用支撑时回报明确的出生失败，输入保持未采用。
+// 完整地形内没有可用支撑时回报明确的出生失败，且不会创建角色进度。
 #[test]
 fn spawn_search_exhaustion_has_a_distinct_response() {
     let (config, motion) = configuration();
@@ -405,21 +400,17 @@ fn spawn_search_exhaustion_has_a_distinct_response() {
     let (mut client, transport) = connection();
     let receipt = handle.acceptor().accept(transport).unwrap();
     subscribe(&mut client, receipt.session());
-    send(&mut client, 1);
+    client.try_send(ClientControl::SpawnCharacter).unwrap();
     assert_eq!(
-        next_motion(&mut client, config.sessions.receive),
-        MotionResponse::Rejected {
-            sequence: NonZeroU64::MIN,
-            reason: MotionRejection::NoSafeSpawn,
-        }
-    );
-    send(&mut client, 2);
-    assert_eq!(
-        next_motion(&mut client, config.sessions.receive),
-        MotionResponse::Rejected {
-            sequence: NonZeroU64::new(2).unwrap(),
-            reason: MotionRejection::InputOrder,
-        }
+        await_stream(
+            &mut client,
+            config.sessions.receive,
+            |update| match update {
+                MotionStream::SpawnRejected(reason) => Some(reason),
+                _ => None,
+            }
+        ),
+        MotionRejection::NoSafeSpawn
     );
     assert!(matches!(
         handle.shutdown().wait().unwrap().reason,
@@ -450,8 +441,16 @@ fn reopening_persistent_host_lands_on_the_saved_edit() {
     .unwrap();
     let (mut client, receipt) = reconnect(&host.acceptor());
     subscribe(&mut client, receipt.session());
-    send(&mut client, 1);
-    let first = applied(&mut client, config.sessions.receive);
+    client.try_send(ClientControl::SpawnCharacter).unwrap();
+    let first = await_stream(
+        &mut client,
+        config.sessions.receive,
+        |update| match update {
+            MotionStream::Spawned { sampled, .. } => Some(sampled),
+            MotionStream::SpawnRejected(reason) => panic!("出生应成功：{reason:?}"),
+            MotionStream::Progress(_) => panic!("应先收到出生回执"),
+        },
+    );
     let edited = publish_spawn_obstacle(&mut client, config.sessions.receive, stone);
     assert!(matches!(
         host.shutdown().wait().unwrap().reason,
@@ -467,11 +466,18 @@ fn reopening_persistent_host_lands_on_the_saved_edit() {
         spawn_persistent_server_with_motion(config, generator, pool(1), opened, motion).unwrap();
     let (mut client, reopened) = reconnect(&host.acceptor());
     subscribe(&mut client, reopened.session());
-    send(&mut client, 1);
-    let landing = applied(&mut client, config.sessions.receive);
+    client.try_send(ClientControl::SpawnCharacter).unwrap();
+    let landing = await_stream(
+        &mut client,
+        config.sessions.receive,
+        |update| match update {
+            MotionStream::Spawned { sampled, .. } => Some(sampled),
+            MotionStream::SpawnRejected(reason) => panic!("恢复地形上应能出生：{reason:?}"),
+            MotionStream::Progress(_) => panic!("应先收到出生回执"),
+        },
+    );
     assert_ne!(reopened.session(), receipt.session());
     assert_eq!(landing.terrain_at, restored);
-    assert_eq!(landing.through_input, Some(NonZeroU64::MIN));
     assert!(landing.pose.ground_normal().is_some());
     assert!(landing.pose.center()[1] > first.pose.center()[1] + 3.0);
     assert!(matches!(
