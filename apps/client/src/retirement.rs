@@ -19,6 +19,8 @@ impl CpuRetirement {
     fn wait(self) -> Vec<String> {
         let mut failures = Vec::new();
         if let Some(display) = self.display {
+            #[cfg(feature = "profiling")]
+            let _wait = tracing::info_span!(target: "verdantor::profiling", "app.world_switch.wait_display_cpu").entered();
             match display.wait() {
                 Ok(end) => {
                     if let Some(fault) = end.fault {
@@ -28,7 +30,12 @@ impl CpuRetirement {
                 Err(_receipt) => failures.push("当前线程不能等待显示任务域关闭".to_owned()),
             }
         }
-        match self.host.wait() {
+        let host = {
+            #[cfg(feature = "profiling")]
+            let _wait = tracing::info_span!(target: "verdantor::profiling", "app.world_switch.wait_host_cpu").entered();
+            self.host.wait()
+        };
+        match host {
             Ok(end) => {
                 if let ServerExitReason::Failed(fault) = end.reason {
                     failures.push(format!("服务端运行失败：{fault}"));
@@ -259,6 +266,8 @@ fn retire_worlds(requests: mpsc::Receiver<WorkerRequest>) {
         // 每一轮独享一个结果槽；接收方即使正在退出，发送也无需等待取件。
         match request {
             WorkerRequest::Retire { receipts, complete } => {
+                #[cfg(feature = "profiling")]
+                let _retire = tracing::info_span!(target: "verdantor::profiling", "app.world_switch.retire_worker").entered();
                 let _ = complete.send(receipts.wait());
             }
             WorkerRequest::Launch {
@@ -266,7 +275,11 @@ fn retire_worlds(requests: mpsc::Receiver<WorkerRequest>) {
                 mode,
                 complete,
             } => {
-                let result = factory.launch(mode).map_err(|error| error.to_string());
+                let result = {
+                    #[cfg(feature = "profiling")]
+                    let _launch = tracing::info_span!(target: "verdantor::profiling", "app.world_switch.launch_worker").entered();
+                    factory.launch(mode).map_err(|error| error.to_string())
+                };
                 if let Err(mpsc::SendError(Ok(world))) = complete.send(result) {
                     let _ = uninstalled_world(world).wait();
                 }

@@ -185,6 +185,8 @@ fn advance_flushing(world: &mut World, intent: FlushIntent) {
                 world.write_message(AppExit::error());
             }
             FlushIntent::Restart => {
+                #[cfg(feature = "profiling")]
+                tracing::info!(target: "verdantor::profiling", "app.world_switch.drain_ready");
                 let mode = world
                     .resource::<ClientRuntime>()
                     .display()

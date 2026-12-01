@@ -169,17 +169,23 @@ impl ClientRuntime {
 
     /// 交还显示关闭凭证，并释放所有只对本世界有效的确认与恢复状态。
     pub(crate) fn retire_world(&mut self) -> Option<DisplayShutdown> {
-        self.connection = None;
-        self.walking = None;
-        self.last_center = None;
-        self.interest_retry_pending = false;
-        self.applied_approval = None;
-        self.pending_view = None;
-        self.interaction = InteractionState::default();
-        self.ready_nonempty = None;
-        self.scene_installed = false;
-        self.capture_verified = false;
-        self.stats = None;
+        {
+            #[cfg(feature = "profiling")]
+            let _reset = tracing::info_span!(target: "verdantor::profiling", "app.world_switch.reset_runtime").entered();
+            self.connection = None;
+            self.walking = None;
+            self.last_center = None;
+            self.interest_retry_pending = false;
+            self.applied_approval = None;
+            self.pending_view = None;
+            self.interaction = InteractionState::default();
+            self.ready_nonempty = None;
+            self.scene_installed = false;
+            self.capture_verified = false;
+            self.stats = None;
+        }
+        #[cfg(feature = "profiling")]
+        let _shutdown = tracing::info_span!(target: "verdantor::profiling", "app.world_switch.shutdown_display").entered();
         self.display.take().map(NaturalDisplay::shutdown)
     }
 

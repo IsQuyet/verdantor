@@ -133,10 +133,19 @@ impl WorldOwner {
                 return Err("退役时缺少在位宿主");
             }
         };
+        let host = {
+            #[cfg(feature = "profiling")]
+            let _stop = tracing::info_span!(target: "verdantor::profiling", "app.world_switch.request_host_stop").entered();
+            host.shutdown()
+        };
         let receipts = CpuRetirement {
-            host: host.shutdown(),
+            host,
             display: runtime.retire_world(),
         };
+        #[cfg(feature = "profiling")]
+        let _enqueue =
+            tracing::info_span!(target: "verdantor::profiling", "app.world_switch.enqueue_retire")
+                .entered();
         owner.worker.begin(receipts).map_err(|rejected| {
             owner.slot = CpuSlot::Rejected(rejected.receipts);
             rejected.reason

@@ -24,6 +24,7 @@ use crate::{
     config::{Options, ViewDistance},
     edit_interaction::EditInteractionState,
     edit_pick::EditPick,
+    input::GameInputPolicy,
     profiling::CaptureSession,
     retirement::RetirementWorker,
     runtime::{ClientRuntime, GROUP},
@@ -213,7 +214,8 @@ fn load(
     saved: Option<CommitPoint>,
 ) -> Result<MotionPose, String> {
     let start = Instant::now();
-    clock.until(
+    let mut playable = false;
+    let pose = clock.until(
         app,
         frame_hz,
         LOAD_WAIT,
@@ -230,13 +232,23 @@ fn load(
             if !matches!(world.resource::<WorldSwitch>(), WorldSwitch::Active) {
                 return None;
             }
+            // 首个可操作帧具备输入许可、落地权威姿势和客户端预测，完整视距另计。
+            if !playable && saved.is_some() && world.resource::<GameInputPolicy>().movement {
+                playable = true;
+                tracing::info!(target: "verdantor::profiling", tick = state.tick.get(),
+                    run = ?state.terrain_at.run(), render_device = false, "profiling.walk.reopen_playable");
+            }
             let inventory = settled_memory_inventory(app)?;
             tracing::info!(target: "verdantor::profiling", elapsed_ms = millis(start.elapsed()),
             input_chunks = inventory.confirmed_chunks, display_records = inventory.records,
             reopened = saved.is_some(), render_device = false, "profiling.walk.ready");
             Some(state)
         },
-    )
+    )?;
+    if saved.is_some() && !playable {
+        return Err("F8 后完整视距已恢复，但没有观察到可行走状态".to_owned());
+    }
+    Ok(pose)
 }
 
 fn warm(app: &mut App, clock: &mut FrameClock, initial: MotionPose) -> Result<MotionPose, String> {
@@ -355,14 +367,21 @@ fn edit_and_reopen(app: &mut App, clock: &mut FrameClock, frame_hz: u32) -> Resu
     )?;
     tracing::info!(target: "verdantor::profiling", elapsed_ms = millis(started.elapsed()), commit = saved.seq().value(), "profiling.walk.edit_saved");
     let started = Instant::now();
-    tap(app, KeyCode::F8, Key::F8);
+    {
+        let _frame = tracing::info_span!(target: "verdantor::profiling", "app.cpu.frame").entered();
+        tap(app, KeyCode::F8, Key::F8);
+    }
     if !matches!(
         app.world().resource::<WorldSwitch>(),
         WorldSwitch::Confirming
     ) {
         return Err("F8 未进入重开确认".to_owned());
     }
-    tap(app, KeyCode::Enter, Key::Enter);
+    {
+        let _frame = tracing::info_span!(target: "verdantor::profiling", "app.cpu.frame").entered();
+        tracing::info!(target: "verdantor::profiling", "profiling.walk.reopen_confirmed");
+        tap(app, KeyCode::Enter, Key::Enter);
+    }
     let reopened = load(app, clock, frame_hz, Some(saved))?;
     if !removed(app.world(), target) || reopened.terrain_at.run().world != saved.run().world {
         return Err("F8 后世界身份或已保存样本不符".to_owned());

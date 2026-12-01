@@ -210,7 +210,11 @@ fn transition(world: &mut World) {
         WorldSwitch::Retired(mode) => {
             let owner = world.non_send::<WorldOwner>();
             Some(match owner.begin_launch(*mode) {
-                Ok(()) => WorldSwitch::Starting,
+                Ok(()) => {
+                    #[cfg(feature = "profiling")]
+                    tracing::info!(target: "verdantor::profiling", "app.world_switch.launch_requested");
+                    WorldSwitch::Starting
+                }
                 Err(reason) => failed(owner, reason.to_owned()),
             })
         }
@@ -246,6 +250,8 @@ fn begin_confirmed(world: &mut World) -> Option<WorldSwitch> {
     }
     if persistent {
         if world.non_send::<WorldOwner>().begin_drain() {
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", "app.world_switch.drain_requested");
             return Some(WorldSwitch::Flushing(FlushIntent::Restart));
         }
         return None;
@@ -266,7 +272,11 @@ fn finish_loading(world: &mut World, started: Instant, now: Instant) -> Option<W
         now.duration_since(started),
     )?;
     Some(match outcome {
-        Ok(()) => WorldSwitch::Active,
+        Ok(()) => {
+            #[cfg(feature = "profiling")]
+            tracing::info!(target: "verdantor::profiling", "app.world_switch.controls_open");
+            WorldSwitch::Active
+        }
         Err(reason) => retire_world(world, Err(reason)),
     })
 }
@@ -294,17 +304,53 @@ pub(crate) fn retire_world(
     world: &mut World,
     mut outcome: Result<NaturalView, String>,
 ) -> WorldSwitch {
-    drop(world.remove_resource::<ClientSession>());
-    let scene = world
-        .remove_resource::<NaturalScene>()
-        .map(|scene| scene.begin_retirement(&mut world.commands()));
-    // 当帧的世界调度与渲染提取都只看到已经隐藏的旧场景。
-    world.flush();
+    #[cfg(feature = "profiling")]
+    let _retire =
+        tracing::info_span!(target: "verdantor::profiling", "app.world_switch.retire_main")
+            .entered();
+    let session = {
+        #[cfg(feature = "profiling")]
+        let _remove =
+            tracing::info_span!(target: "verdantor::profiling", "app.world_switch.remove_session")
+                .entered();
+        world.remove_resource::<ClientSession>()
+    };
+    {
+        #[cfg(feature = "profiling")]
+        let _drop =
+            tracing::info_span!(target: "verdantor::profiling", "app.world_switch.drop_session")
+                .entered();
+        drop(session);
+    }
+    let scene = {
+        #[cfg(feature = "profiling")]
+        let _hide =
+            tracing::info_span!(target: "verdantor::profiling", "app.world_switch.hide_scene")
+                .entered();
+        world
+            .remove_resource::<NaturalScene>()
+            .map(|scene| scene.begin_retirement(&mut world.commands()))
+    };
+    {
+        #[cfg(feature = "profiling")]
+        let _flush =
+            tracing::info_span!(target: "verdantor::profiling", "app.world_switch.flush_scene")
+                .entered();
+        // 当帧的世界调度与渲染提取都只看到已经隐藏的旧场景。
+        world.flush();
+    }
     let owner = world.non_send::<WorldOwner>().clone();
     if let Err(reason) = &outcome {
         owner.fail(reason.clone());
     }
-    let waiting_cpu = match owner.begin_retirement(&mut world.resource_mut::<ClientRuntime>()) {
+    let cpu = {
+        #[cfg(feature = "profiling")]
+        let _handoff =
+            tracing::info_span!(target: "verdantor::profiling", "app.world_switch.retire_handoff")
+                .entered();
+        owner.begin_retirement(&mut world.resource_mut::<ClientRuntime>())
+    };
+    let waiting_cpu = match cpu {
         Ok(()) => true,
         Err(reason) => {
             record_failure(&owner, &mut outcome, reason.to_owned());
@@ -338,6 +384,10 @@ fn attach_launched_world(world: &mut World) -> Option<WorldSwitch> {
         Ok(None) => return None,
         Err(reason) => return Some(failed(owner, reason)),
     };
+    #[cfg(feature = "profiling")]
+    let _attach =
+        tracing::info_span!(target: "verdantor::profiling", "app.world_switch.attach_main")
+            .entered();
     let ConnectedClient { session, receipt } = connection;
     let new_run = session.run();
     let scene = world.resource::<WorldScene>().create(&display);
@@ -402,18 +452,29 @@ fn advance(
     let owner = owner.into_inner();
     if *waiting_cpu && let Some(failures) = owner.poll_retirement() {
         *waiting_cpu = false;
+        #[cfg(feature = "profiling")]
+        tracing::info!(target: "verdantor::profiling", "app.world_switch.cpu_released");
         if !failures.is_empty() {
             record_failure(owner, outcome, failures.join("\n"));
         }
     }
     if let Some(scene_retirement) = scene {
-        match scene_retirement.advance(
-            &mut assets.assets(),
-            &mut terrain,
-            &mut commands,
-            SCENE_RETIREMENT_BUDGET,
-        ) {
-            Ok(true) => *scene = None,
+        let reclaimed = {
+            #[cfg(feature = "profiling")]
+            let _step = tracing::info_span!(target: "verdantor::profiling", "app.world_switch.release_scene_step").entered();
+            scene_retirement.advance(
+                &mut assets.assets(),
+                &mut terrain,
+                &mut commands,
+                SCENE_RETIREMENT_BUDGET,
+            )
+        };
+        match reclaimed {
+            Ok(true) => {
+                *scene = None;
+                #[cfg(feature = "profiling")]
+                tracing::info!(target: "verdantor::profiling", "app.world_switch.scene_released");
+            }
             Ok(false) => {}
             Err(error) => {
                 let reason = error.to_string();
