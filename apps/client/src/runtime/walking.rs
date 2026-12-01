@@ -62,6 +62,9 @@ impl Walking {
             return Ok(session.motion_prediction().unwrap_or(self.spawn));
         }
         if let Some(reason) = session.take_motion_rejection() {
+            if reason == MotionRejection::NoSafeSpawn {
+                return Err("出生点附近没有可安全站立的位置".to_owned());
+            }
             if self.rejection != Some(reason) {
                 warn!("宿主暂未采用角色输入：{reason:?}");
             }
@@ -77,14 +80,15 @@ impl Walking {
             self.elapsed = Duration::ZERO;
             return Ok(session.motion_prediction().unwrap_or(self.spawn));
         };
-        // 首次用静止步取得可信出生；之后每个固定步都推进重力，窗口满时丢弃积压时间。
-        let first = session.motion_authority().is_none();
-        if first {
+        // 首次用静止步取得可信出生。先在对应确认视图采用这个姿势，再允许排队普通输入，
+        // 以免未准备的预测几何让相机继续停在搜索参考点。
+        if session.motion_prediction().is_none() {
             self.elapsed = Duration::ZERO;
-            if !self.bootstrap_queued {
+            if session.motion_authority().is_none() && !self.bootstrap_queued {
                 self.bootstrap_queued = queue(session, WalkIntent::IDLE)?;
             }
         } else {
+            // 每个固定步推进重力，窗口满时丢弃积压时间。
             self.elapsed = self.elapsed.saturating_add(delta.min(walk::STEP * 2));
             while self.elapsed >= walk::STEP {
                 self.elapsed -= walk::STEP;

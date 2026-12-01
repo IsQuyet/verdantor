@@ -67,7 +67,7 @@ fn launch() -> Result<(), Box<dyn Error>> {
              调试工作区需要 devtools feature，默认构建已启用。冒烟模式不安装工作区，不能同时使用 --debug-ui，避免 UI 像素干扰网格回读验收。\n\
              冒烟每阶段最多等待 120s，该终止边界不是性能目标，也不代表长期稳定。冒烟期间禁用手动相机与模式输入，Esc 仍可退出。\n\
              操作：WASD 移动，按住鼠标右键转向，左键移除命中格，F 或中键放置石块，Esc 退出。默认自由飞行，Q/E 或空格升降，Shift 加速。\n\
-             --walk 在交互式临时世界启用第一人称行走、重力与地形碰撞；不能与 --world 或 --smoke-frames 同用。\n\
+             --walk 启用第一人称行走、重力与地形碰撞；可与 --world 同用，不能与 --smoke-frames 同用。\n\
              {:?} 重开世界，Enter 确认切换，Esc 取消。\n\
              当前支持单格方块放置/移除与本地世界存档。",
             config::mesher_names(),

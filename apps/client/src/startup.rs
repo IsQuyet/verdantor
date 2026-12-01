@@ -1,6 +1,6 @@
 use std::{
     num::{NonZeroUsize, TryFromIntError},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     thread,
 };
@@ -11,8 +11,8 @@ use uuid::Uuid;
 use content::CompiledContent;
 use content_io::{LoadLimits, load_artifact, load_packs};
 use host::{
-    ServerConfig, ServerHandle, TickBudget, spawn_persistent_server, spawn_server,
-    spawn_server_with_motion,
+    ServerConfig, ServerHandle, TickBudget, spawn_persistent_server,
+    spawn_persistent_server_with_motion, spawn_server, spawn_server_with_motion,
 };
 use net::{LocalLimits, QueueLimits, ReceiveLimits};
 use render::{DisplayLimits, NaturalDisplay, NaturalView};
@@ -51,14 +51,6 @@ enum WorldGenerator {
 }
 
 impl WorldGenerator {
-    fn walking(&self) -> Result<walk::Setup, StartupError> {
-        match self {
-            Self::Terrain(generator) => walk::Setup::new(generator.as_ref()),
-            #[cfg(test)]
-            Self::Step(generator) => walk::Setup::new(generator.as_ref()),
-        }
-    }
-
     fn content(&self) -> &Arc<CompiledContent> {
         match self {
             Self::Terrain(generator) => generator.content(),
@@ -68,13 +60,19 @@ impl WorldGenerator {
     }
 }
 
-/// 跨临时世界复用的内容解释、生成配置及共享计算池。
+struct HostedWorld {
+    run: WorldRun,
+    host: ServerHandle,
+    walking: Option<Arc<walk::Setup>>,
+}
+
+/// 跨世界运行复用的内容解释、生成配置及共享计算池。
 ///
 /// 每次装配都创建独立运行身份、宿主、连接和显示任务域。
 pub(crate) struct WorldFactory {
     generator: WorldGenerator,
     world_dir: Option<PathBuf>,
-    walking: Option<Arc<walk::Setup>>,
+    walk_enabled: bool,
     terrain_parameters: TerrainParameters,
     shared: Arc<rayon::ThreadPool>,
     threads: ThreadBudget,
@@ -109,10 +107,6 @@ impl WorldFactory {
         };
         let parameters = TerrainParameters::default();
         let generator = generator(content, parameters)?;
-        let walking = options
-            .walk
-            .then(|| generator.walking().map(Arc::new))
-            .transpose()?;
         let threads = ThreadBudget::from_parallelism(
             thread::available_parallelism().map_err(StartupError::Io)?,
         );
@@ -130,7 +124,7 @@ impl WorldFactory {
         Ok(Self {
             generator,
             world_dir: options.world.clone(),
-            walking,
+            walk_enabled: options.walk,
             terrain_parameters: parameters,
             shared,
             threads,
@@ -164,20 +158,86 @@ impl WorldFactory {
         self.launch_inner(mode, None)
     }
 
+    fn walking_setup(
+        &self,
+        generator: &impl Generator,
+    ) -> Result<Option<Arc<walk::Setup>>, StartupError> {
+        self.walk_enabled
+            .then(|| walk::Setup::new(generator).map(Arc::new))
+            .transpose()
+    }
+
     fn launch_temporary<G: Generator + 'static>(
         &self,
-        config: &ServerConfig,
         generator: &Arc<G>,
-    ) -> Result<ServerHandle, host::StartError>
+    ) -> Result<HostedWorld, StartupError>
     where
         G::Scratch: Send,
     {
+        let run = WorldRun {
+            world: WorldId::new(Uuid::new_v4()),
+            epoch: RunEpoch::FIRST,
+        };
+        let config = server_config(run, self.task_capacity, self.view_distance)
+            .map_err(StartupError::ServerConfig)?;
+        let walking = self.walking_setup(generator.as_ref())?;
         let pool = Arc::clone(&self.shared);
         let generator = Arc::clone(generator);
-        match &self.walking {
-            Some(setup) => spawn_server_with_motion(*config, generator, pool, setup.host),
-            None => spawn_server(*config, generator, pool),
+        let host = match &walking {
+            Some(setup) => spawn_server_with_motion(config, generator, pool, setup.host),
+            None => spawn_server(config, generator, pool),
         }
+        .map_err(StartupError::Host)?;
+        Ok(HostedWorld { run, host, walking })
+    }
+
+    fn launch_persistent(
+        &self,
+        world_dir: &Path,
+        content: &Arc<CompiledContent>,
+        probe: Option<&Arc<dyn storage::SaveProbe>>,
+    ) -> Result<HostedWorld, StartupError> {
+        #[cfg(test)]
+        let opened_pair = match probe {
+            Some(probe) => crate::world_storage::open_terrain_world_with_probe(
+                world_dir,
+                Arc::clone(content),
+                self.terrain_parameters,
+                &TerrainBindings::default(),
+                Arc::clone(probe),
+            ),
+            None => crate::world_storage::open_terrain_world(
+                world_dir,
+                Arc::clone(content),
+                self.terrain_parameters,
+                &TerrainBindings::default(),
+            ),
+        };
+        #[cfg(not(test))]
+        let opened_pair = {
+            let _ = probe;
+            crate::world_storage::open_terrain_world(
+                world_dir,
+                Arc::clone(content),
+                self.terrain_parameters,
+                &TerrainBindings::default(),
+            )
+        };
+        let (opened, terrain) = opened_pair.map_err(StartupError::Storage)?;
+        let run = opened.run;
+        let config = server_config(run, self.task_capacity, self.view_distance)
+            .map_err(StartupError::ServerConfig)?;
+        // 打开存档后才确定搜索参考点，使用本次恢复出的实际生成规格。
+        let walking = self.walking_setup(terrain.as_ref())?;
+        let pool = Arc::clone(&self.shared);
+        let host = match &walking {
+            Some(setup) => {
+                spawn_persistent_server_with_motion(config, terrain, pool, opened, setup.host)
+            }
+            None => spawn_persistent_server(config, terrain, pool, opened),
+        }
+        .map_err(StartupError::Host)?;
+        Ok(HostedWorld { run, host, walking })
     }
 
     fn launch_inner(
@@ -186,57 +246,12 @@ impl WorldFactory {
         probe: Option<&Arc<dyn storage::SaveProbe>>,
     ) -> Result<Integrated, StartupError> {
         let content = self.generator.content();
-        let (run, host) = if let (Some(world_dir), WorldGenerator::Terrain(_)) =
-            (&self.world_dir, &self.generator)
-        {
+        let HostedWorld { run, host, walking } = match (&self.world_dir, &self.generator) {
+            (Some(dir), WorldGenerator::Terrain(_)) => self.launch_persistent(dir, content, probe),
+            (None, WorldGenerator::Terrain(generator)) => self.launch_temporary(generator),
             #[cfg(test)]
-            let opened_pair = match probe {
-                Some(probe) => crate::world_storage::open_terrain_world_with_probe(
-                    world_dir,
-                    Arc::clone(content),
-                    self.terrain_parameters,
-                    &TerrainBindings::default(),
-                    Arc::clone(probe),
-                ),
-                None => crate::world_storage::open_terrain_world(
-                    world_dir,
-                    Arc::clone(content),
-                    self.terrain_parameters,
-                    &TerrainBindings::default(),
-                ),
-            };
-            #[cfg(not(test))]
-            let opened_pair = {
-                let _ = probe;
-                crate::world_storage::open_terrain_world(
-                    world_dir,
-                    Arc::clone(content),
-                    self.terrain_parameters,
-                    &TerrainBindings::default(),
-                )
-            };
-            let (opened, terrain) = opened_pair.map_err(StartupError::Storage)?;
-            let run = opened.run;
-            let config = server_config(run, self.task_capacity, self.view_distance)
-                .map_err(StartupError::ServerConfig)?;
-            let host = spawn_persistent_server(config, terrain, Arc::clone(&self.shared), opened)
-                .map_err(StartupError::Host)?;
-            (run, host)
-        } else {
-            let run = WorldRun {
-                world: WorldId::new(Uuid::new_v4()),
-                epoch: RunEpoch::FIRST,
-            };
-            let config = server_config(run, self.task_capacity, self.view_distance)
-                .map_err(StartupError::ServerConfig)?;
-            let host = match &self.generator {
-                WorldGenerator::Terrain(generator) => self.launch_temporary(&config, generator),
-                #[cfg(test)]
-                WorldGenerator::Step(generator) => self.launch_temporary(&config, generator),
-            }
-            .map_err(StartupError::Host)?;
-            (run, host)
-        };
+            (_, WorldGenerator::Step(generator)) => self.launch_temporary(generator),
+        }?;
         let mut display = NaturalDisplay::new(run, Arc::clone(&self.shared), self.display_limits);
         if let Err(error) = display.set_mode(mode) {
             return Err(close_host_after_start_failure(
@@ -257,7 +272,7 @@ impl WorldFactory {
             host.acceptor(),
             self.local_limits,
             self.client_limits,
-            self.walking.clone(),
+            walking,
         );
         #[cfg(test)]
         let connector = connector.with_programmatic_edits(self.programmatic);
@@ -272,7 +287,7 @@ impl WorldFactory {
     }
 }
 
-/// 准备进程共享资源并启动首个临时世界。
+/// 准备进程共享资源并启动按选项指定的世界。
 pub(crate) fn start(options: &Options) -> Result<(WorldFactory, Integrated), StartupError> {
     start_with_generator(options, |content, parameters| {
         TerrainGenerator::new(content, parameters, &TerrainBindings::default())

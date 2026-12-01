@@ -59,7 +59,7 @@ fn update(app: &mut App, previous: &mut Instant) {
 }
 
 #[track_caller]
-fn await_pose(
+pub(super) fn await_pose(
     app: &mut App,
     label: &'static str,
     ready: impl Fn(MotionSnapshot) -> bool,

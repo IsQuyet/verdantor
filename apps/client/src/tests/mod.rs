@@ -18,5 +18,6 @@ mod support;
 pub(crate) mod terrain;
 mod waiting;
 mod walking;
+mod walking_saved;
 mod world_switch;
 mod world_switch_gpu;

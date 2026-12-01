@@ -10,7 +10,7 @@ use crate::error::StartupError;
 pub(crate) const STEP: Duration = Duration::from_millis(20);
 pub(crate) const INPUT_WINDOW: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
 
-/// 一次应用装配同时确定权威和预测的规则，出生样本只取自临时世界的生成器。
+/// 一次应用装配同时确定双端行走规则，生成器只决定权威出生搜索的参考点。
 pub(crate) struct Setup {
     pub host: MotionConfig,
     pub walker: Walker,
@@ -63,7 +63,7 @@ fn spawn(generator: &impl Generator) -> Result<Pose, StartupError> {
         .filter(|&y| y < 64)
         .ok_or(StartupError::SpawnUnavailable)?;
     let root = ChunkKey::containing(WorldPos::new(space, [0; 3]));
-    // 先从地面上方开始，实际落脚位置交给同一套权威胶囊求解。
+    // 以生成地面上方为搜索参考点，最终落脚位置取决于宿主当前地形。
     Ok(Pose::new(
         Frame::from(root),
         [

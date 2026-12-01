@@ -111,7 +111,7 @@ impl Options {
             }
         }
         smoke.validate()?;
-        validate_modes(walk, world.is_some(), &smoke, &diagnostics)?;
+        validate_modes(walk, &smoke, &diagnostics)?;
         let content = resolve_content(packs, compiled)?;
         Ok(Some(Self {
             content,
@@ -132,12 +132,11 @@ impl Options {
 
 fn validate_modes(
     walk: bool,
-    persistent: bool,
     smoke: &SmokeArguments,
     diagnostics: &DiagnosticsArguments,
 ) -> Result<(), String> {
-    if walk && (persistent || smoke.frames.is_some()) {
-        return Err("--walk 用于交互式临时世界，不能与 --world 或 --smoke-frames 同用".to_owned());
+    if walk && smoke.frames.is_some() {
+        return Err("--walk 用于交互式世界，不能与 --smoke-frames 同用".to_owned());
     }
     if diagnostics.workspace && smoke.frames.is_some() {
         return Err(
@@ -237,7 +236,7 @@ mod tests {
 
     // 交互行走唯有显式选择才启用，并保留飞行冒烟和存档入口的既有行为。
     #[test]
-    fn walking_is_an_explicit_temporary_world_mode() {
+    fn walking_is_an_explicit_mode_for_temporary_and_saved_worlds() {
         assert!(!Options::parse([]).unwrap().unwrap().walk);
         assert!(
             Options::parse([OsString::from("--walk")])
@@ -245,8 +244,12 @@ mod tests {
                 .unwrap()
                 .walk
         );
+        let saved = Options::parse(["--walk", "--world", "world"].map(OsString::from))
+            .unwrap()
+            .unwrap();
+        assert!(saved.walk);
+        assert_eq!(saved.world.as_deref(), Some(std::path::Path::new("world")));
         for args in [
-            vec!["--walk", "--world", "world"],
             vec!["--walk", "--smoke-frames", "1"],
             vec!["--walk", "--walk"],
         ] {
