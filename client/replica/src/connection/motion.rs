@@ -33,6 +33,12 @@ pub enum MotionQueueError {
     /// 待确认输入窗口已经满了。
     #[error("待确认运动输入已达窗口上限")]
     Full,
+    /// 正等待当前连接的权威出生。
+    #[error("尚未取得权威出生")]
+    AwaitingSpawn,
+    /// 目标槽已结束、超过窗口或未严格递增。
+    #[error("目标运动 tick 不在可接纳窗口或顺序无效")]
+    TargetTick,
     /// 输入编号已耗尽。
     #[error("运动输入编号已耗尽")]
     Exhausted,
@@ -188,7 +194,7 @@ impl ClientSession {
         if self.status() != ConnectionStatus::Online {
             return Err(MotionQueueError::Closed);
         }
-        if self.motion.is_some() {
+        if self.motion.is_some() || self.timed_motion.is_some() {
             return Err(MotionQueueError::AlreadyEnabled);
         }
         self.motion = Some(Motion::new(walker, capacity));
@@ -219,12 +225,18 @@ impl ClientSession {
     /// 最近成功回放的完整姿势；拒绝和断开时回到最后权威姿势。
     #[must_use]
     pub fn motion_prediction(&self) -> Option<Pose> {
-        self.motion.as_ref()?.prediction
+        match &self.timed_motion {
+            Some(motion) => motion.prediction(),
+            None => self.motion.as_ref()?.prediction,
+        }
     }
 
     /// 取走最近一次拒绝原因。拒绝丢弃此前缀之后的本地预期输入。
     pub fn take_motion_rejection(&mut self) -> Option<MotionRejection> {
-        self.motion.as_mut()?.rejected.take()
+        match &mut self.timed_motion {
+            Some(motion) => motion.take_rejection(),
+            None => self.motion.as_mut()?.rejected.take(),
+        }
     }
 
     /// 在当前组已确认、且不早于权威切点的地形上，重放所有尚未确认的输入。
@@ -298,12 +310,18 @@ impl ClientSession {
     }
 
     pub(super) fn clear_motion(&mut self) {
+        if let Some(motion) = &mut self.timed_motion {
+            motion.clear();
+        }
         if let Some(motion) = &mut self.motion {
             motion.clear_unconfirmed();
         }
     }
 
     pub(super) fn send_motion(&mut self) -> Result<SendProgress, ClientFault> {
+        if self.timed_motion.is_some() {
+            return self.send_motion_stream();
+        }
         let Some(motion) = &mut self.motion else {
             return Ok(SendProgress::Idle);
         };

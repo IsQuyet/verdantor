@@ -5,6 +5,7 @@ mod edit;
 mod group_control;
 mod interest;
 mod motion;
+mod motion_stream;
 mod outbound;
 mod prediction;
 mod receive;

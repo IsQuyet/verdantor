@@ -12,6 +12,7 @@ use super::{
     edit::EditClientState,
     interest::{Interest, InterestState},
     motion::Motion,
+    motion_stream::TimedMotion,
     prediction::Prediction,
 };
 use crate::{
@@ -78,6 +79,7 @@ pub struct ClientSession {
     pub(super) last_closed_audit: Option<(AuditId, AuditOutcome)>,
     pub(super) edit: EditClientState,
     pub(super) motion: Option<Motion>,
+    pub(super) timed_motion: Option<TimedMotion>,
     pub(super) send_class: u8,
     pub(super) group_cursor: usize,
 }
@@ -125,6 +127,7 @@ impl ClientSession {
             last_closed_audit: None,
             edit: EditClientState::default(),
             motion: None,
+            timed_motion: None,
             send_class: 0,
             group_cursor: 0,
         })

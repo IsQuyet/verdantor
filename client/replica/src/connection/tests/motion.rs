@@ -9,8 +9,8 @@ use content::ContentChunk;
 use mesh::{InteractionGeometry, InteractionScratch};
 use net::{
     BatchChange, BatchId, BatchManifest, ChunkResult, ClientControl, LocalServer, MotionInput,
-    MotionRejection, MotionResponse, MotionSnapshot, ReceiveError, ServerControl, ServerTransport,
-    SessionId,
+    MotionPose, MotionProgress, MotionRejection, MotionResponse, MotionSnapshot, MotionStream,
+    ReceiveError, ServerControl, ServerTransport, SessionId,
 };
 use query::TerrainChunk;
 use space::{ChunkRange, Frame};
@@ -151,6 +151,92 @@ fn rejection_clears_speculative_inputs_and_preserves_the_next_sequence() {
     );
 }
 
+fn stream_tick(value: u64) -> NonZeroU64 {
+    NonZeroU64::new(value).unwrap()
+}
+
+fn receive_stream(client: &mut ClientSession, server: &mut LocalServer, update: MotionStream) {
+    server
+        .try_send_control(ServerControl::CharacterStream(Box::new(update)))
+        .unwrap();
+    client.receive(Instant::now());
+}
+
+fn spawn_stream(client: &mut ClientSession, server: &mut LocalServer) -> MotionPose {
+    client
+        .enable_motion_stream(walker(), NonZeroUsize::new(4).unwrap())
+        .unwrap();
+    client.request_motion_spawn().unwrap();
+    client.send();
+    assert_eq!(
+        server.try_receive(receive_limits()).unwrap(),
+        ClientControl::SpawnCharacter
+    );
+    let sampled = MotionPose {
+        tick: stream_tick(10),
+        pose: pose(12.0),
+        terrain_at: CommitPoint::baseline(client.run()),
+    };
+    receive_stream(
+        client,
+        server,
+        MotionStream::Spawned {
+            sampled,
+            future_ticks: stream_tick(8),
+        },
+    );
+    sampled
+}
+
+// 批次连续交付时不等回执；跳过的槽也随宿主处理进度结束，背压未交付的旧槽不再重发。
+#[test]
+fn sends_timed_batches_without_waiting_and_retires_ended_slots() {
+    let (mut client, mut server, _, _) = established_client();
+    let sampled = spawn_stream(&mut client, &mut server);
+    let movement = WalkIntent::new([1.0, 0.0]).unwrap();
+    for tick in [11, 12] {
+        client.queue_motion_at(stream_tick(tick), movement).unwrap();
+    }
+    client.send();
+    let ClientControl::MoveCharacterBatch(first) = server.try_receive(receive_limits()).unwrap()
+    else {
+        panic!("应交付同帧准备的两步");
+    };
+    assert_eq!(
+        (first.first_tick(), first.last_tick()),
+        (stream_tick(11), stream_tick(12))
+    );
+    assert_eq!(first.intents(), [movement; 2]);
+    client.queue_motion_at(stream_tick(13), movement).unwrap();
+    client.send();
+    let ClientControl::MoveCharacterBatch(second) = server.try_receive(receive_limits()).unwrap()
+    else {
+        panic!("第二批不等待第一批回执");
+    };
+    assert_eq!(second.first_tick(), stream_tick(13));
+    assert_eq!(
+        client.queue_motion_at(stream_tick(15), movement),
+        Err(MotionQueueError::TargetTick)
+    );
+    client.queue_motion_at(stream_tick(14), movement).unwrap();
+    receive_stream(
+        &mut client,
+        &mut server,
+        MotionStream::Progress(MotionProgress::new(stream_tick(14), sampled).unwrap()),
+    );
+    assert_eq!(client.motion_stream_progress().unwrap().sampled(), sampled);
+    client.send();
+    assert_eq!(
+        server.try_receive(receive_limits()),
+        Err(ReceiveError::Empty)
+    );
+    assert_eq!(
+        client.queue_motion_at(stream_tick(14), movement),
+        Err(MotionQueueError::TargetTick)
+    );
+    client.queue_motion_at(stream_tick(15), movement).unwrap();
+}
+
 fn confirmed_neighborhood() -> (ClientSession, LocalServer) {
     let run = WorldRun {
         world: WorldId::new(uuid::Uuid::from_u128(1)),
@@ -251,6 +337,45 @@ fn terrain(client: &ClientSession, different_generation: bool) -> TerrainChunk {
     )
     .unwrap();
     TerrainChunk::build(Arc::new(geometry)).unwrap()
+}
+
+// 从实际采用的姿势开始，跳过已经结束的槽；未来空槽按静止意图推进重力。
+#[test]
+fn timed_replay_skips_ended_slots_but_resolves_future_idle_gaps() {
+    let (mut client, mut server) = confirmed_neighborhood();
+    let sampled = spawn_stream(&mut client, &mut server);
+    let walking = WalkIntent::new([1.0, 0.0]).unwrap();
+    client.queue_motion_at(stream_tick(11), walking).unwrap();
+    client.queue_motion_at(stream_tick(14), walking).unwrap();
+    receive_stream(
+        &mut client,
+        &mut server,
+        MotionStream::Progress(MotionProgress::new(stream_tick(12), sampled).unwrap()),
+    );
+    let stale = terrain(&client, true);
+    assert_eq!(
+        client
+            .replay_motion_stream(GROUP, |_| Some(&stale))
+            .unwrap(),
+        MotionReplay::NotReady(test_key(0))
+    );
+    assert_eq!(client.motion_prediction(), None);
+    let current = terrain(&client, false);
+    let mut expected = sampled.pose;
+    for intent in [WalkIntent::IDLE, walking] {
+        let WalkOutcome::Resolved(pose) =
+            walker().step(expected, intent, |_| Some(&current)).unwrap()
+        else {
+            panic!("确认几何覆盖完整预测");
+        };
+        expected = pose;
+    }
+    assert_eq!(
+        client
+            .replay_motion_stream(GROUP, |_| Some(&current))
+            .unwrap(),
+        MotionReplay::Resolved(expected)
+    );
 }
 
 // 从校正位置只重放未确认后缀；旧索引和更早的确认地形都不能发布部分姿势。
