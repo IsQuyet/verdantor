@@ -1,6 +1,7 @@
 //! 用恢复的生成规格和真实玩家输入验收持久世界中的角色、选取与编辑。
 
 use std::{
+    ops::Range,
     path::Path,
     sync::Arc,
     thread,
@@ -193,26 +194,6 @@ fn pick(app: &mut App, accepts: impl Fn(VoxelPick) -> bool) -> VoxelPick {
     }
 }
 
-fn walk_until(app: &mut App, key: KeyCode, ticks: u64) -> MotionPose {
-    let first = app
-        .world()
-        .resource::<ClientSession>()
-        .motion_stream_progress()
-        .unwrap()
-        .through_tick()
-        .get();
-    app.world_mut()
-        .resource_mut::<ButtonInput<KeyCode>>()
-        .press(key);
-    let end = await_pose(app, "持续输入被权威角色采用", |state| {
-        state.tick.get() >= first + ticks
-    });
-    app.world_mut()
-        .resource_mut::<ButtonInput<KeyCode>>()
-        .reset(key);
-    end
-}
-
 fn settled_spawn(app: &mut App, ready: impl Fn(MotionPose) -> bool) -> MotionPose {
     let first = await_pose(app, "权威角色出生落地", |state| {
         ready(state) && state.pose.ground_normal().is_some()
@@ -225,30 +206,38 @@ fn settled_spawn(app: &mut App, ready: impl Fn(MotionPose) -> bool) -> MotionPos
     })
 }
 
-fn assert_thin_wall(app: &mut App) {
-    orient(app, Vec3::NEG_Z);
+fn assert_held_motion_stops(app: &mut App, key: KeyCode, axis: usize, boundary: Range<f64>) {
     app.world_mut()
         .resource_mut::<ButtonInput<KeyCode>>()
-        .press(KeyCode::KeyD);
-    let reached = await_pose(app, "角色抵达石板前", |state| {
-        coordinate(state, 0) > -2.31
+        .press(key);
+    // 先确认实际抵达，再持续按住比较位置；宿主静止 tick 不代表角色已走到障碍。
+    let reached = await_pose(app, "角色实际抵达障碍物前", |state| {
+        coordinate(state, axis) >= boundary.start
     });
-    let stopped = await_pose(app, "持续行走被石板阻挡", |state| {
+    let stopped = await_pose(app, "持续行走被几何阻挡", |state| {
         state.tick.get() >= reached.tick.get() + 12
     });
-    let later = await_pose(app, "继续按住仍停在石板前", |state| {
+    let later = await_pose(app, "继续按住仍停在障碍物前", |state| {
         state.tick.get() >= stopped.tick.get() + 12
     });
     app.world_mut()
         .resource_mut::<ButtonInput<KeyCode>>()
-        .reset(KeyCode::KeyD);
-    let x = coordinate(later, 0);
-    // 石板负 X 面位于 -1.5625 格；整格碰撞会在约 -2.62 格提前停下。
+        .reset(key);
+    let position = coordinate(later, axis);
     assert!(
-        (-2.3..-2.1).contains(&x),
-        "角色未停在石板真实几何：{later:?}"
+        boundary.contains(&position),
+        "角色未停在实际几何前：{later:?}"
     );
-    assert!((x - coordinate(stopped, 0)).abs() * CELL_EDGE_METERS < 0.02);
+    assert!(
+        (position - coordinate(stopped, axis)).abs() * CELL_EDGE_METERS < 0.02,
+        "按住期间仍在穿越障碍物：{stopped:?} → {later:?}"
+    );
+}
+
+fn assert_thin_wall(app: &mut App) {
+    orient(app, Vec3::NEG_Z);
+    // 石板负 X 面位于 -1.5625 格；整格碰撞会在约 -2.62 格提前停下。
+    assert_held_motion_stops(app, KeyCode::KeyD, 0, -2.3..-2.1);
 }
 
 fn edit_applied(app: &mut App, after: CommitPoint) -> CommitPoint {
@@ -280,16 +269,17 @@ fn edit_through_window(
     press_left(app);
     let edited = edit_applied(app, before);
     orient(app, Vec3::Z);
-    let reached = walk_until(app, KeyCode::KeyW, 28);
-    let stopped = walk_until(app, KeyCode::KeyW, 12);
-    let z = coordinate(stopped, 2);
-    assert!(
-        (9.9..11.0).contains(&z),
-        "胶囊未走到窗前或穿过了窄洞：{stopped:?}"
-    );
-    assert!((z - coordinate(reached, 2)).abs() < 0.04);
+    assert_held_motion_stops(app, KeyCode::KeyW, 2, 9.9..11.0);
     // 退到可从初始区选取接缝的范围，继续使用同一个角色会话。
-    walk_until(app, KeyCode::KeyS, 13);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::KeyS);
+    await_pose(app, "后退到接缝编辑范围", |state| {
+        coordinate(state, 2) < 8.7
+    });
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .reset(KeyCode::KeyS);
     // 接缝编辑从静止眼位发起：松键时此前安排的目标槽仍能被宿主采用。
     let progress = app
         .world()
