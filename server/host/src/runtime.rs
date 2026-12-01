@@ -24,6 +24,7 @@ use worldgen::Generator;
 use crate::{
     DrainStatus, GenerationEvent, GenerationExecutor, ServerConfig, ServerExit, ServerExitReason,
     ServerFault, SubmitRejected,
+    cadence::TickCadence,
     editing::{EditGate, EditScheduler},
     lifecycle::{DrainControl, RuntimeHandles},
     motion_runtime::MotionRuntime,
@@ -330,11 +331,10 @@ fn drive<G: Generator + 'static>(
 where
     G::Scratch: Send,
 {
-    let mut deadline = Instant::now();
+    let first = Instant::now();
+    let mut cadence = TickCadence::new(first, config.tick_interval);
     #[cfg(feature = "profiling")]
-    let origin = deadline;
-    #[cfg(feature = "profiling")]
-    let mut woke_at = deadline;
+    let mut woke_at = first;
     loop {
         if admission.stopped() {
             return if admission.identity_exhausted() {
@@ -357,26 +357,22 @@ where
         }
         ticks.store(next_tick.get(), Ordering::Release);
         let now = Instant::now();
-        let Some(next) = deadline.checked_add(config.tick_interval) else {
-            return ServerExitReason::Failed(ServerFault::ClockExhausted);
-        };
         #[cfg(feature = "profiling")]
-        let scheduled = deadline;
-        deadline = if next > now {
-            next
-        } else if let Some(next) = now.checked_add(config.tick_interval) {
-            next
-        } else {
+        let scheduled = cadence.deadline();
+        let Some(nominal) = cadence.complete(now) else {
             return ServerExitReason::Failed(ServerFault::ClockExhausted);
         };
-        // 统一使用本次运行的单调时钟原点，区分唤醒迟到、工作耗时和截止时刻重排。
+        #[cfg(not(feature = "profiling"))]
+        let _ = nominal;
+        let deadline = cadence.deadline();
+        // 统一使用本次运行的单调时钟原点，区分唤醒迟到、工作耗时、补跑和重锚。
         #[cfg(feature = "profiling")]
         tracing::info!(target: "verdantor::profiling", tick = next_tick.get(),
-                scheduled_ns = %scheduled.duration_since(origin).as_nanos(),
-                woke_ns = %woke_at.duration_since(origin).as_nanos(),
-                finished_ns = %now.duration_since(origin).as_nanos(),
-                nominal_next_ns = %next.duration_since(origin).as_nanos(),
-                scheduled_next_ns = %deadline.duration_since(origin).as_nanos(),
+                scheduled_ns = %scheduled.duration_since(first).as_nanos(),
+                woke_ns = %woke_at.duration_since(first).as_nanos(),
+                finished_ns = %now.duration_since(first).as_nanos(),
+                nominal_next_ns = %nominal.duration_since(first).as_nanos(),
+                scheduled_next_ns = %deadline.duration_since(first).as_nanos(),
                 world_run = ?config.run, "host.tick.timing");
         while !admission.stopped() {
             let now = Instant::now();
