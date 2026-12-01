@@ -9,9 +9,7 @@ use character::{Pose, WalkIntent};
 use mesh::{InteractionGeometry, InteractionScratch, MeshError};
 use net::{MotionRejection, SessionId};
 use query::TerrainChunk;
-use replica::{
-    ClientSession, ConfirmedView, ConnectionStatus, MotionQueueError, MotionReplay, SyncState,
-};
+use replica::{ClientSession, ConfirmedView, ConnectionStatus, MotionReplay, SyncState};
 use space::ChunkKey;
 use voxel::Lookup;
 
@@ -19,9 +17,13 @@ use crate::{
     camera::{CameraFrame, FlyCamera},
     input::GameInputPolicy,
     walk,
+    world_switch::{self, WorldSwitch},
 };
 
-use super::state::{ClientRuntime, GROUP};
+use super::{
+    state::{ClientRuntime, GROUP},
+    walk_input::{InputSteps, Sample},
+};
 
 const INDEX_LIMIT: usize = 16;
 const BUILD_BYTES: usize = 4 * 1024 * 1024;
@@ -29,10 +31,9 @@ const BUILD_BYTES: usize = 4 * 1024 * 1024;
 pub(super) struct Walking {
     pub(super) spawn: Pose,
     session: Option<SessionId>,
-    elapsed: Duration,
+    input_steps: InputSteps,
     terrain: HashMap<ChunkKey, TerrainChunk>,
     rejection: Option<MotionRejection>,
-    bootstrap_queued: bool,
 }
 
 impl Walking {
@@ -40,10 +41,9 @@ impl Walking {
         Self {
             spawn,
             session: None,
-            elapsed: Duration::ZERO,
+            input_steps: InputSteps::default(),
             terrain: HashMap::new(),
             rejection: None,
-            bootstrap_queued: false,
         }
     }
 
@@ -51,14 +51,14 @@ impl Walking {
         &mut self,
         session: &mut ClientSession,
         delta: Duration,
-        input: WalkIntent,
+        input: Option<Sample>,
     ) -> Result<Pose, String> {
         if self.session != Some(session.id()) {
             *self = Self::new(self.spawn);
             self.session = Some(session.id());
         }
         if session.status() != ConnectionStatus::Online {
-            self.elapsed = Duration::ZERO;
+            self.input_steps.skip_sampling();
             return Ok(session.motion_prediction().unwrap_or(self.spawn));
         }
         if let Some(reason) = session.take_motion_rejection() {
@@ -66,10 +66,9 @@ impl Walking {
                 return Err("出生点附近没有可安全站立的位置".to_owned());
             }
             if self.rejection != Some(reason) {
-                warn!("宿主暂未采用角色输入：{reason:?}");
+                warn!("宿主暂未采用角色出生：{reason:?}");
             }
             self.rejection = Some(reason);
-            self.bootstrap_queued = false;
         }
         let Some(view) = session.replica(GROUP).and_then(|replica| {
             let view = replica.confirmed();
@@ -77,30 +76,34 @@ impl Walking {
                 && replica.subscription() == view.subscription())
             .then(|| Arc::clone(view))
         }) else {
-            self.elapsed = Duration::ZERO;
+            self.input_steps.skip_sampling();
             return Ok(session.motion_prediction().unwrap_or(self.spawn));
         };
-        // 首次用静止步取得可信出生。先在对应确认视图采用这个姿势，再允许排队普通输入，
-        // 以免未准备的预测几何让相机继续停在搜索参考点。
-        if session.motion_prediction().is_none() {
-            self.elapsed = Duration::ZERO;
-            if session.motion_authority().is_none() && !self.bootstrap_queued {
-                self.bootstrap_queued = queue(session, WalkIntent::IDLE)?;
-            }
+        session
+            .request_motion_spawn()
+            .map_err(|error| format!("角色出生请求失败：{error}"))?;
+        // 先采用对应确认视图上的出生姿势，再从当前连接的开放槽开始采样。
+        if let (Some(input), Some(progress), Some(window), Some(_)) = (
+            input,
+            session.motion_stream_progress(),
+            session.motion_stream_window(),
+            session.motion_prediction(),
+        ) {
+            self.input_steps
+                .queue(
+                    progress.through_tick(),
+                    window,
+                    delta,
+                    input,
+                    |tick, intent| session.queue_motion_at(tick, intent),
+                )
+                .map_err(|error| format!("角色输入提交失败：{error}"))?;
         } else {
-            // 每个固定步推进重力，窗口满时丢弃积压时间。
-            self.elapsed = self.elapsed.saturating_add(delta.min(walk::STEP * 2));
-            while self.elapsed >= walk::STEP {
-                self.elapsed -= walk::STEP;
-                if !queue(session, input)? {
-                    self.elapsed = Duration::ZERO;
-                    break;
-                }
-            }
+            self.input_steps.skip_sampling();
         }
         let mut read = HashSet::new();
         let outcome = session
-            .replay_motion(GROUP, |key| {
+            .replay_motion_stream(GROUP, |key| {
                 read.insert(key);
                 self.terrain.get(&key)
             })
@@ -164,28 +167,44 @@ impl Walking {
     }
 }
 
-fn queue(session: &mut ClientSession, intent: WalkIntent) -> Result<bool, String> {
-    match session.queue_motion(intent) {
-        Ok(()) => Ok(true),
-        Err(MotionQueueError::Full) => Ok(false),
-        Err(error) => Err(format!("角色输入提交失败：{error}")),
+fn intent(
+    mut pressed: impl FnMut(KeyCode) -> bool,
+    yaw: f32,
+) -> Result<Option<WalkIntent>, character::MoveError> {
+    let forward = f32::from(i8::from(pressed(KeyCode::KeyW)) - i8::from(pressed(KeyCode::KeyS)));
+    let right = f32::from(i8::from(pressed(KeyCode::KeyD)) - i8::from(pressed(KeyCode::KeyA)));
+    let axes = Vec2::new(right, -forward);
+    if axes == Vec2::ZERO {
+        return Ok(None);
     }
-}
-
-fn intent(keys: &ButtonInput<KeyCode>, rotation: Quat) -> Result<WalkIntent, character::MoveError> {
-    let (yaw, _, _) = rotation.to_euler(EulerRot::YXZ);
-    let forward =
-        f32::from(i8::from(keys.pressed(KeyCode::KeyW)) - i8::from(keys.pressed(KeyCode::KeyS)));
-    let right =
-        f32::from(i8::from(keys.pressed(KeyCode::KeyD)) - i8::from(keys.pressed(KeyCode::KeyA)));
-    let axes = Vec2::new(right, -forward)
-        .normalize_or_zero()
-        .rotate(Vec2::from_angle(-yaw));
     WalkIntent::new(
-        axes.clamp(Vec2::NEG_ONE, Vec2::ONE)
+        axes.normalize()
+            .rotate(Vec2::from_angle(-yaw))
+            .clamp(Vec2::NEG_ONE, Vec2::ONE)
             .to_array()
             .map(f64::from),
     )
+    .map(Some)
+}
+
+fn sample(keys: &ButtonInput<KeyCode>, rotation: Quat) -> Result<Sample, character::MoveError> {
+    let (yaw, _, _) = rotation.to_euler(EulerRot::YXZ);
+    let held = intent(|key| keys.pressed(key), yaw)?;
+    // Bevy 可在一帧内同时报告下沿和上沿；保留已经松开的短按。
+    let tapped = |key| !keys.pressed(key) && keys.just_pressed(key) && keys.just_released(key);
+    let mut has_tap = false;
+    let tap = intent(
+        |key| {
+            let tap = tapped(key);
+            has_tap |= tap;
+            keys.pressed(key) || tap
+        },
+        yaw,
+    )?;
+    Ok(Sample {
+        held,
+        tap: tap.filter(|_| has_tap),
+    })
 }
 
 pub(super) fn enabled(runtime: Res<'_, ClientRuntime>) -> bool {
@@ -197,7 +216,7 @@ pub(super) fn drive(
     mut session: ResMut<'_, ClientSession>,
     time: Res<'_, Time>,
     keys: Res<'_, ButtonInput<KeyCode>>,
-    policy: Res<'_, GameInputPolicy>,
+    (policy, phase): (Res<'_, GameInputPolicy>, Option<Res<'_, WorldSwitch>>),
     mut frame: ResMut<'_, CameraFrame>,
     mut camera: Single<'_, '_, &mut Transform, With<FlyCamera>>,
 ) {
@@ -207,16 +226,20 @@ pub(super) fn drive(
     let Some(walking) = &mut runtime.walking else {
         return;
     };
+    if !world_switch::allows_world_controls(phase.as_deref()) {
+        walking.input_steps.skip_sampling();
+        return;
+    }
     let input = if policy.into_inner().movement {
-        match intent(keys.into_inner(), camera.rotation) {
-            Ok(input) => input,
+        match sample(keys.into_inner(), camera.rotation) {
+            Ok(input) => Some(input),
             Err(error) => {
                 runtime.fail(format!("角色输入无效：{error}"));
                 return;
             }
         }
     } else {
-        WalkIntent::IDLE
+        None
     };
     #[cfg(feature = "profiling")]
     let _walk = tracing::info_span!(target: "verdantor::profiling", "app.motion.update",
@@ -228,5 +251,58 @@ pub(super) fn drive(
             camera.translation = walk::eye(pose);
         }
         Err(error) => runtime.fail(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{convert::Infallible, num::NonZeroU64};
+
+    use bevy::input::{
+        ButtonState, InputPlugin,
+        keyboard::{Key, KeyboardInput},
+    };
+
+    use super::*;
+
+    // Bevy 同帧投影的两个键沿只产生一个未来运动槽，后续空输入不会再次发送。
+    #[test]
+    fn keyboard_edges_in_one_frame_queue_one_walk_intent() {
+        let mut app = App::new();
+        app.add_plugins(InputPlugin);
+        let world = app.world_mut();
+        let window = world.spawn_empty().id();
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            world.write_message(KeyboardInput {
+                key_code: KeyCode::KeyD,
+                logical_key: Key::Character("d".into()),
+                state,
+                text: None,
+                repeat: false,
+                window,
+            });
+        }
+        let mut steps = InputSteps::default();
+        let mut sent = Vec::new();
+        let through = NonZeroU64::new(10).unwrap();
+        let window = NonZeroU64::new(8).unwrap();
+        for (through, delta) in [
+            (through, walk::STEP / 2),
+            (through.saturating_add(1), walk::STEP * 2),
+        ] {
+            app.update();
+            let input = sample(
+                app.world().resource::<ButtonInput<KeyCode>>(),
+                Quat::IDENTITY,
+            )
+            .unwrap();
+            steps
+                .queue(through, window, delta, input, |tick, intent| {
+                    sent.push((tick.get(), intent));
+                    Ok::<_, Infallible>(())
+                })
+                .unwrap();
+        }
+        assert_eq!(sent, [(13, WalkIntent::new([1.0, 0.0]).unwrap())]);
     }
 }

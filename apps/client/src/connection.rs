@@ -94,7 +94,7 @@ impl ClientConnector {
                 )?;
                 if let Some(setup) = &self.walking {
                     session
-                        .enable_motion(setup.walker, walk::INPUT_WINDOW)
+                        .enable_motion_stream(setup.walker, walk::INPUT_WINDOW)
                         .map_err(ClientConfigError::Motion)?;
                 }
                 Ok(ConnectAttempt::Accepted(Box::new(ConnectedClient {

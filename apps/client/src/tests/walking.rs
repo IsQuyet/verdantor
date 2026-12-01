@@ -6,7 +6,7 @@ use std::{
 use bevy::{input::InputPlugin, prelude::*};
 use host::ServerExitReason;
 use interaction::Action;
-use net::{EditAim, MotionSnapshot, PickIntent};
+use net::{EditAim, MotionPose, PickIntent};
 use query::PickedContent;
 use render::NaturalView;
 use replica::ClientSession;
@@ -40,13 +40,9 @@ fn options() -> Options {
     }
 }
 
-fn x(snapshot: MotionSnapshot) -> f64 {
+fn x(snapshot: MotionPose) -> f64 {
     let anchor = i32::try_from(snapshot.pose.frame().anchor().coords[0]).unwrap();
     f64::from(anchor) + snapshot.pose.center()[0]
-}
-
-fn serial(snapshot: MotionSnapshot) -> u64 {
-    snapshot.through_input.unwrap().get()
 }
 
 fn update(app: &mut App, previous: &mut Instant) {
@@ -62,15 +58,22 @@ fn update(app: &mut App, previous: &mut Instant) {
 pub(super) fn await_pose(
     app: &mut App,
     label: &'static str,
-    ready: impl Fn(MotionSnapshot) -> bool,
-) -> MotionSnapshot {
+    ready: impl Fn(MotionPose) -> bool,
+) -> MotionPose {
     let mut wait = WaitGuard::new(label, LIFECYCLE_WAIT);
     let mut previous = Instant::now();
     loop {
         update(app, &mut previous);
         let session = app.world().get_resource::<ClientSession>();
-        let authority = session.and_then(ClientSession::motion_authority);
-        if let Some(snapshot) = authority.filter(|&snapshot| ready(snapshot)) {
+        let authority = session
+            .and_then(ClientSession::motion_stream_progress)
+            .map(|progress| progress.sampled());
+        if let Some(snapshot) = authority.filter(|&snapshot| {
+            session.is_some_and(|session| {
+                session.status() == replica::ConnectionStatus::Online
+                    && session.motion_prediction().is_some()
+            }) && ready(snapshot)
+        }) {
             return snapshot;
         }
         let state = match app.world().get_resource::<WorldSwitch>() {
@@ -128,14 +131,14 @@ fn walking_stops_at_terrain_and_restarts_from_spawn_after_session_changes() {
     let blocked = await_pose(
         &mut app,
         "持续输入撞到高出可跨高度的阶面",
-        |state| serial(state) >= serial(reached) + 24,
+        |state| state.tick.get() >= reached.tick.get() + 24,
     );
     assert!(x(blocked) > x(reached));
     assert!(x(blocked) < 0.0, "胶囊进入高阶：{blocked:?}");
     let later = await_pose(
         &mut app,
         "按键保持期间角色仍由地形阻挡",
-        |state| serial(state) >= serial(blocked) + 12,
+        |state| state.tick.get() >= blocked.tick.get() + 12,
     );
     assert!(
         ((x(later) - x(blocked)) * CELL_EDGE_METERS).abs() < 0.02,

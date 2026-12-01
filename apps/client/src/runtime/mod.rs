@@ -9,6 +9,7 @@ mod snapshot;
 mod state;
 #[cfg(test)]
 mod tests;
+mod walk_input;
 mod walking;
 
 pub(crate) use pipeline::SceneAssetResources;

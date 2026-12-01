@@ -8,7 +8,7 @@ use worldgen::Generator;
 use crate::error::StartupError;
 
 pub(crate) const STEP: Duration = Duration::from_millis(20);
-pub(crate) const INPUT_WINDOW: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
+pub(crate) const INPUT_WINDOW: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
 
 /// 一次应用装配同时确定双端行走规则，生成器只决定权威出生搜索的参考点。
 pub(crate) struct Setup {

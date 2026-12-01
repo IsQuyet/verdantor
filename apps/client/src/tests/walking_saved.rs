@@ -13,7 +13,7 @@ use bevy::{
 };
 use content_io::{LoadLimits, load_packs};
 use edit::{EditContent, EditMode, EditShape, Precondition};
-use net::MotionSnapshot;
+use net::MotionPose;
 use query::{PickedContent, VoxelPick};
 use render::NaturalView;
 use replica::{ClientSession, PresentationView};
@@ -136,7 +136,7 @@ fn prepare_save(directory: &Path, options: &Options) -> (BlockId, BlockId) {
     (window, stone)
 }
 
-fn coordinate(snapshot: MotionSnapshot, axis: usize) -> f64 {
+fn coordinate(snapshot: MotionPose, axis: usize) -> f64 {
     f64::from(i32::try_from(snapshot.pose.frame().anchor().coords[axis]).unwrap())
         + snapshot.pose.center()[axis]
 }
@@ -153,7 +153,8 @@ fn aim(app: &mut App, target: [f32; 3]) {
     let adopted = app
         .world()
         .resource::<ClientSession>()
-        .motion_authority()
+        .motion_stream_progress()
+        .map(|progress| progress.sampled())
         .unwrap()
         .pose;
     let origin = adopted
@@ -180,7 +181,10 @@ fn pick(app: &mut App, accepts: impl Fn(VoxelPick) -> bool) -> VoxelPick {
         if wait.check(Instant::now(), wait_state(app, picked.is_some()), || {
             (
                 preview.map(|p| (p.pick, p.anchors)),
-                world.resource::<ClientSession>().motion_authority(),
+                world
+                    .resource::<ClientSession>()
+                    .motion_stream_progress()
+                    .map(|progress| progress.sampled()),
             )
         }) {
             return picked.unwrap().pick;
@@ -189,19 +193,19 @@ fn pick(app: &mut App, accepts: impl Fn(VoxelPick) -> bool) -> VoxelPick {
     }
 }
 
-fn walk_until(app: &mut App, key: KeyCode, ticks: u64) -> MotionSnapshot {
-    let sequence = |state: MotionSnapshot| state.through_input.unwrap().get();
-    let first = sequence(
-        app.world()
-            .resource::<ClientSession>()
-            .motion_authority()
-            .unwrap(),
-    );
+fn walk_until(app: &mut App, key: KeyCode, ticks: u64) -> MotionPose {
+    let first = app
+        .world()
+        .resource::<ClientSession>()
+        .motion_stream_progress()
+        .unwrap()
+        .through_tick()
+        .get();
     app.world_mut()
         .resource_mut::<ButtonInput<KeyCode>>()
         .press(key);
     let end = await_pose(app, "持续输入被权威角色采用", |state| {
-        sequence(state) >= first + ticks
+        state.tick.get() >= first + ticks
     });
     app.world_mut()
         .resource_mut::<ButtonInput<KeyCode>>()
@@ -209,17 +213,42 @@ fn walk_until(app: &mut App, key: KeyCode, ticks: u64) -> MotionSnapshot {
     end
 }
 
+fn settled_spawn(app: &mut App, ready: impl Fn(MotionPose) -> bool) -> MotionPose {
+    let first = await_pose(app, "权威角色出生落地", |state| {
+        ready(state) && state.pose.ground_normal().is_some()
+    });
+    // 出生姿势和后续静止步都可能成为客户端首个样本；统一比较接触求解稳定后的落脚点。
+    await_pose(app, "出生后的静止接触稳定", |state| {
+        ready(state)
+            && state.tick.get() >= first.tick.get() + 4
+            && state.pose.ground_normal().is_some()
+    })
+}
+
 fn assert_thin_wall(app: &mut App) {
     orient(app, Vec3::NEG_Z);
-    let reached = walk_until(app, KeyCode::KeyD, 36);
-    let stopped = walk_until(app, KeyCode::KeyD, 12);
-    let x = coordinate(stopped, 0);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::KeyD);
+    let reached = await_pose(app, "角色抵达石板前", |state| {
+        coordinate(state, 0) > -2.31
+    });
+    let stopped = await_pose(app, "持续行走被石板阻挡", |state| {
+        state.tick.get() >= reached.tick.get() + 12
+    });
+    let later = await_pose(app, "继续按住仍停在石板前", |state| {
+        state.tick.get() >= stopped.tick.get() + 12
+    });
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .reset(KeyCode::KeyD);
+    let x = coordinate(later, 0);
     // 石板负 X 面位于 -1.5625 格；整格碰撞会在约 -2.62 格提前停下。
     assert!(
         (-2.3..-2.1).contains(&x),
-        "角色未停在石板真实几何：{stopped:?}"
+        "角色未停在石板真实几何：{later:?}"
     );
-    assert!((x - coordinate(reached, 0)).abs() * CELL_EDGE_METERS < 0.02);
+    assert!((x - coordinate(stopped, 0)).abs() * CELL_EDGE_METERS < 0.02);
 }
 
 fn edit_applied(app: &mut App, after: CommitPoint) -> CommitPoint {
@@ -260,7 +289,18 @@ fn edit_through_window(
     );
     assert!((z - coordinate(reached, 2)).abs() < 0.04);
     // 退到可从初始区选取接缝的范围，继续使用同一个角色会话。
-    let back = walk_until(app, KeyCode::KeyS, 13);
+    walk_until(app, KeyCode::KeyS, 13);
+    // 接缝编辑从静止眼位发起：松键时此前安排的目标槽仍能被宿主采用。
+    let progress = app
+        .world()
+        .resource::<ClientSession>()
+        .motion_stream_progress()
+        .unwrap();
+    let last_possible =
+        progress.through_tick().get() + u64::try_from(crate::walk::INPUT_WINDOW.get()).unwrap();
+    let back = await_pose(app, "松键后接缝编辑眼位稳定", |state| {
+        state.tick.get() >= last_possible && state.pose.ground_normal().is_some()
+    });
     assert!(coordinate(back, 2) < 9.0);
     edited
 }
@@ -269,7 +309,8 @@ fn carve_seam(
     app: &mut App,
     before: CommitPoint,
 ) -> (CommitPoint, [WorldPos; 2], [VoxelSample; 2]) {
-    aim(app, [0.0, 18.0, 2.5]);
+    // 瞄准接缝旁的列内部；验证跨区编辑范围，避免让视线恰好落在两列的边界上。
+    aim(app, [0.25, 18.0, 2.5]);
     let hit = pick(app, |hit| {
         matches!(hit.content, PickedContent::Natural(_)) && (-1..=0).contains(&hit.target.coords[0])
     });
@@ -286,6 +327,21 @@ fn carve_seam(
     );
     tap(app, KeyCode::KeyB, Key::Character("b".into()));
     press_left(app);
+    advance_until(app, "跨区编辑取得权威回执", |world| {
+        let state = world.resource::<EditInteractionState>();
+        let status = state.title_suffix(true);
+        assert!(
+            !status
+                .as_deref()
+                .is_some_and(|status| status.contains("拒绝")),
+            "跨区编辑未采用：{status:?}；目标：{hit:?}；预览：{:?}",
+            world
+                .resource::<EditPick>()
+                .preview
+                .map(|preview| preview.pick)
+        );
+        state.last_applied().filter(|at| at != &before)
+    });
     let at = await_saved_display(app, before, keys);
     let edited = presentation(app.world()).unwrap();
     let samples = positions.map(|pos| cell(&edited, pos));
@@ -310,9 +366,7 @@ fn saved_walking_preserves_collision_and_picked_edits_after_f8() {
     let (mut app, host, completed) = headless_integrated(base, &options, integrated);
     let owner = WorldOwner::new(host, factory, RetirementWorker::start().unwrap());
     world_switch::install(&mut app, owner.clone(), WorldScene::new(&options).unwrap());
-    let first = await_pose(&mut app, "角色在存档平面落地", |state| {
-        state.pose.ground_normal().is_some()
-    });
+    let first = settled_spawn(&mut app, |_| true);
     let requested = app
         .world()
         .resource::<ClientRuntime>()
@@ -333,11 +387,16 @@ fn saved_walking_preserves_collision_and_picked_edits_after_f8() {
     let reopened = await_reopened(&mut app, first.terrain_at.run(), edited);
     assert_eq!(positions.map(|pos| cell(&reopened, pos)), samples);
     assert_eq!(cell(&reopened, pos(BACKSTOP)).block, BlockId(0));
-    let landed = await_pose(&mut app, "重开后在已恢复切点出生", |state| {
-        state.terrain_at.run() != first.terrain_at.run() && state.pose.ground_normal().is_some()
+    let landed = settled_spawn(&mut app, |state| {
+        state.terrain_at.run() != first.terrain_at.run()
     });
     assert_eq!(landed.terrain_at.seq(), edited.seq());
-    assert!((coordinate(landed, 1) - coordinate(first, 1)).abs() < 1e-6);
+    for axis in 0..3 {
+        assert!(
+            (coordinate(landed, axis) - coordinate(first, axis)).abs() < 1e-6,
+            "重开后落脚位置漂移：{first:?} → {landed:?}"
+        );
+    }
     aim(&mut app, [-5.07, 21.5, 11.5]);
     pick(&mut app, |hit| {
         hit.target == pos(WINDOW) && hit.content == PickedContent::Block(window)

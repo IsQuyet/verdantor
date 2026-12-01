@@ -254,7 +254,7 @@ pub(crate) fn handle_edit_input(
     let frame = frame.into_inner().0;
     let (eye, direction) = edit_pick::sight(camera.into_inner());
     let aim = if runtime.walking_spawn().is_some() {
-        if session.motion_authority().is_none() {
+        if session.motion_stream_progress().is_none() || session.motion_prediction().is_none() {
             return;
         }
         EditAim::Character { direction }

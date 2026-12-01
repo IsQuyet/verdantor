@@ -99,8 +99,7 @@ pub(crate) fn install(app: &mut App) {
             .in_set(ClientWork::InWorld)
             .after(ClientSet::Adopt)
             .before(ClientWork::Edit)
-            .run_if(walking::enabled)
-            .run_if(crate::world_switch::world_controls),
+            .run_if(walking::enabled),
     );
     app.add_systems(
         Update,

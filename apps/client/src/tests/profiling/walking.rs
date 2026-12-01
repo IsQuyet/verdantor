@@ -9,7 +9,7 @@ use bevy::{
     input::{InputPlugin, keyboard::Key},
     prelude::*,
 };
-use net::MotionSnapshot;
+use net::MotionPose;
 use replica::{ClientSession, ConnectionStatus};
 use space::{CELL_EDGE_METERS, ChunkKey, WorldPos};
 use world_state::CommitPoint;
@@ -35,11 +35,11 @@ use super::super::{
 
 const LOAD_WAIT: Duration = Duration::from_mins(3);
 const STEP_WAIT: Duration = Duration::from_secs(20);
-// 从默认出生点沿 -Z 前进，目标仍在出生区块内，让两档使用相同的已热碰撞索引。
-const ROUTE_METERS: f64 = 2.5;
+// 从默认出生点沿 -Z 定时行走，路线保留在出生区块内，三档复用同样的预热条件。
+const HOLD: Duration = Duration::from_millis(760);
 const WARM_STEPS: u64 = 12;
 
-// 两档各运行一次默认地形完整加载，在相同起点、朝向和预热条件下比较；第二档接着采集存档闭环。
+// 三档用同一生成规格、朝向和按键时长；30 FPS 档接着采集存档闭环。
 #[test]
 #[ignore = "由 cargo profile 独立进程采集 128m 同路线行走与存档闭环"]
 fn walking_128m_pipeline() {
@@ -63,7 +63,11 @@ fn paired(
     let mut second_app = App::new();
     capture.install_identity(&mut second_app);
     let second = trial(second_app, options, &directory.join("hz30"), 30, true)?;
-    verify_pair(&first, &second)
+    let mut uncapped_app = App::new();
+    capture.install_identity(&mut uncapped_app);
+    let uncapped = trial(uncapped_app, options, &directory.join("uncapped"), 0, false)?;
+    verify_pair(&first, &second)?;
+    verify_pair(&first, &uncapped)
 }
 
 fn trial(
@@ -97,14 +101,19 @@ fn trial(
 
 #[derive(Clone, Copy, Debug)]
 struct Route {
-    start: MotionSnapshot,
-    end: MotionSnapshot,
-    distance: f64,
+    start: MotionPose,
+    end: MotionPose,
 }
 
 fn verify_pair(first: &Route, second: &Route) -> Result<(), String> {
-    // 两档必须从同一姿势出发，终点沿同一方向最多相差一个普通固定步。
-    if first.start.pose != second.start.pose || (first.distance - second.distance).abs() > 0.09 {
+    // 自然坡地静止时允许毫米级漂移；两次输入采样落在不同帧，允许两个固定步的位移差。
+    let difference =
+        displacement(first.start, first.end)[2] - displacement(second.start, second.end)[2];
+    if displacement(first.start, second.start)
+        .into_iter()
+        .any(|axis| axis.abs() > 0.01)
+        || difference.abs() > 0.16
+    {
         return Err(format!("配对路线不一致：{first:?} / {second:?}"));
     }
     Ok(())
@@ -114,23 +123,26 @@ fn measure(app: &mut App, frame_hz: u32, edits: bool) -> Result<Route, String> {
     let mut clock = FrameClock::new();
     let start = load(app, &mut clock, 60, None)?;
     let warm = warm(app, &mut clock, start)?;
-    let route = traverse(app, &mut clock, warm, frame_hz)?;
-    rest(app, &mut clock, route.end, frame_hz)?;
+    let (release, frames, held) = traverse(app, &mut clock, warm, frame_hz)?;
+    let end = rest(app, &mut clock, release, frame_hz)?;
+    let [x, y, z] = displacement(warm, end);
+    tracing::info!(target: "verdantor::profiling", frame_hz, frames, elapsed_ms = millis(held),
+        first_tick = warm.tick.get(), release_tick = release.tick.get(), last_tick = end.tick.get(),
+        distance_m = -z, dx = x, dy = y, dz = z, "profiling.walk.paired");
+    let route = Route { start: warm, end };
     if edits {
         edit_and_reopen(app, &mut clock, frame_hz)?;
     }
     Ok(route)
 }
 
-fn authority(world: &World) -> Option<MotionSnapshot> {
-    world.get_resource::<ClientSession>()?.motion_authority()
+fn authority(world: &World) -> Option<MotionPose> {
+    let session = world.get_resource::<ClientSession>()?;
+    session.motion_prediction()?;
+    Some(session.motion_stream_progress()?.sampled())
 }
 
-fn sequence(state: MotionSnapshot) -> u64 {
-    state.through_input.map_or(0, std::num::NonZeroU64::get)
-}
-
-fn displacement(from: MotionSnapshot, to: MotionSnapshot) -> [f64; 3] {
+fn displacement(from: MotionPose, to: MotionPose) -> [f64; 3] {
     let a = from.pose.frame().anchor().coords;
     let b = to.pose.frame().anchor().coords;
     std::array::from_fn(|axis| {
@@ -144,11 +156,9 @@ fn load(
     clock: &mut FrameClock,
     frame_hz: u32,
     saved: Option<CommitPoint>,
-) -> Result<MotionSnapshot, String> {
+) -> Result<MotionPose, String> {
     let start = Instant::now();
-    // 等待地形时只允许首次静止出生，固定后续预热实际采用的步数。
-    clock.paused = true;
-    let result = clock.until(
+    clock.until(
         app,
         frame_hz,
         LOAD_WAIT,
@@ -171,16 +181,10 @@ fn load(
             reopened = saved.is_some(), render_device = false, "profiling.walk.ready");
             Some(state)
         },
-    );
-    clock.paused = false;
-    result
+    )
 }
 
-fn warm(
-    app: &mut App,
-    clock: &mut FrameClock,
-    initial: MotionSnapshot,
-) -> Result<MotionSnapshot, String> {
+fn warm(app: &mut App, clock: &mut FrameClock, initial: MotionPose) -> Result<MotionPose, String> {
     let _phase = tracing::info_span!(target: "verdantor::profiling", "app.motion.sample_phase", phase = "warm").entered();
     let world = app.world_mut();
     world
@@ -196,7 +200,7 @@ fn warm(
         |app| {
             let world = app.world();
             let state = authority(world)?;
-            (sequence(state) >= sequence(initial) + WARM_STEPS
+            (state.tick.get() >= initial.tick.get() + WARM_STEPS
                 && state.pose.ground_normal().is_some()
                 && world.resource::<EditPick>().preview.is_some())
             .then_some(state)
@@ -207,53 +211,52 @@ fn warm(
 fn traverse(
     app: &mut App,
     clock: &mut FrameClock,
-    from: MotionSnapshot,
+    from: MotionPose,
     frame_hz: u32,
-) -> Result<Route, String> {
+) -> Result<(MotionPose, u64, Duration), String> {
     let _phase = tracing::info_span!(target: "verdantor::profiling", "app.motion.sample_phase", phase = "paired_route", frame_hz).entered();
+    let start = Instant::now();
+    let start_frame = clock.frames;
     app.world_mut()
         .resource_mut::<ButtonInput<KeyCode>>()
         .press(KeyCode::KeyW);
-    let start = Instant::now();
-    let start_frame = clock.frames;
-    let result = clock.until(
-        app,
-        frame_hz,
-        STEP_WAIT,
-        "权威角色通过同一距离终点",
-        |app| {
-            let to = authority(app.world())?;
-            let [_, _, z] = displacement(from, to);
-            (-z >= ROUTE_METERS).then_some(Route {
-                start: from,
-                end: to,
-                distance: -z,
-            })
-        },
-    );
+    let deadline = start + HOLD;
+    let mut first_response = None;
+    while clock.next_frame(frame_hz) < deadline && Instant::now() < deadline {
+        clock.advance(app, frame_hz)?;
+        if first_response.is_none()
+            && let Some(sampled) = authority(app.world())
+            && displacement(from, sampled)[2] < -0.02
+        {
+            first_response = Some(start.elapsed());
+            tracing::info!(target: "verdantor::profiling", response_ms = millis(start.elapsed()),
+                tick = sampled.tick.get(), "profiling.walk.response");
+        }
+    }
+    // 在同一个实际按键时长松键，下一帧看到已松开；无需把按键延长到下一次呈现。
+    if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        thread::sleep(remaining);
+    }
     app.world_mut()
         .resource_mut::<ButtonInput<KeyCode>>()
         .reset(KeyCode::KeyW);
-    let route = result?;
-    let frames = clock.frames - start_frame;
-    let applied = sequence(route.end) - sequence(route.start);
-    let ticks = route.end.tick.get() - route.start.tick.get();
-    let [x, y, z] = displacement(route.start, route.end);
-    tracing::info!(target: "verdantor::profiling", frame_hz, frames, elapsed_ms = millis(start.elapsed()),
-        applied, ticks, distance_m = route.distance, dx = x, dy = y, dz = z, "profiling.walk.paired");
-    Ok(route)
+    if first_response.is_none() {
+        return Err("定时输入期间未观察到权威位移".to_owned());
+    }
+    let release = authority(app.world()).ok_or_else(|| "松键时权威姿势不可用".to_owned())?;
+    Ok((release, clock.frames - start_frame, start.elapsed()))
 }
 
 fn rest(
     app: &mut App,
     clock: &mut FrameClock,
-    stopped: MotionSnapshot,
+    stopped: MotionPose,
     frame_hz: u32,
-) -> Result<(), String> {
+) -> Result<MotionPose, String> {
     let _phase = tracing::info_span!(target: "verdantor::profiling", "app.motion.sample_phase", phase = "stop", frame_hz).entered();
     let wait = |app: &App, steps| {
         let state = authority(app.world())?;
-        (sequence(state) >= sequence(stopped) + steps).then_some(state)
+        (state.tick.get() >= stopped.tick.get() + steps).then_some(state)
     };
     let first = clock.until(
         app,
@@ -267,13 +270,14 @@ fn rest(
     })?;
     let [_, _, motion] = displacement(stopped, end);
     tracing::info!(target: "verdantor::profiling", remaining_distance_m = -motion, "profiling.walk.stop");
-    // 容许两个有界队列内的未确认步；斜坡上静止胶囊有毫米级切向漂移。
-    if motion.abs() > 0.17 || displacement(first, end)[2].abs() > 0.01 {
+    // 松键时已经交付的槽按原计划结束；后续静止只容许坡地的毫米级切向漂移。
+    let window_metres = f64::from(u32::try_from(crate::walk::INPUT_WINDOW.get()).unwrap()) * 0.08;
+    if motion.abs() > window_metres + 0.01 || displacement(first, end)[2].abs() > 0.01 {
         return Err(format!(
             "停止按键后仍发生位移：{motion}m / {first:?} / {end:?}"
         ));
     }
-    Ok(())
+    Ok(end)
 }
 
 fn edit_and_reopen(app: &mut App, clock: &mut FrameClock, frame_hz: u32) -> Result<(), String> {
@@ -336,7 +340,6 @@ fn saved_edit(world: &World, before: CommitPoint, target: WorldPos) -> Option<Co
 struct FrameClock {
     previous: Instant,
     frames: u64,
-    paused: bool,
 }
 
 impl FrameClock {
@@ -344,7 +347,6 @@ impl FrameClock {
         Self {
             previous: Instant::now(),
             frames: 0,
-            paused: false,
         }
     }
 
@@ -371,20 +373,23 @@ impl FrameClock {
         }
     }
 
+    fn next_frame(&self, frame_hz: u32) -> Instant {
+        Duration::from_secs(1)
+            .checked_div(frame_hz)
+            .map_or_else(Instant::now, |period| self.previous + period)
+    }
+
     fn advance(&mut self, app: &mut App, frame_hz: u32) -> Result<(), String> {
-        let period = Duration::from_secs(1) / frame_hz;
-        let remaining = period.saturating_sub(self.previous.elapsed());
-        if !remaining.is_zero() {
+        if let Some(remaining) = self
+            .next_frame(frame_hz)
+            .checked_duration_since(Instant::now())
+        {
             thread::sleep(remaining);
         }
         let now = Instant::now();
         app.world_mut()
             .resource_mut::<Time>()
-            .advance_by(if self.paused {
-                Duration::ZERO
-            } else {
-                now.duration_since(self.previous)
-            });
+            .advance_by(now.duration_since(self.previous));
         self.previous = now;
         self.frames += 1;
         {
