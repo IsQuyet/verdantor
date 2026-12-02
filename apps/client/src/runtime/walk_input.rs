@@ -24,6 +24,11 @@ pub(super) struct InputSteps {
 }
 
 impl InputSteps {
+    #[cfg(all(test, feature = "profiling"))]
+    pub(super) const fn latest_target(&self) -> Option<NonZeroU64> {
+        self.last
+    }
+
     pub(super) fn skip_sampling(&mut self) {
         self.elapsed = Duration::ZERO;
         self.was_held = false;

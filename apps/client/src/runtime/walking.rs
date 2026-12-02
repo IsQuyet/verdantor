@@ -216,6 +216,13 @@ fn sample(keys: &ButtonInput<KeyCode>, rotation: Quat) -> Result<Sample, charact
     })
 }
 
+#[cfg(all(test, feature = "profiling"))]
+impl ClientRuntime {
+    pub(crate) fn latest_walk_input_target(&self) -> Option<std::num::NonZeroU64> {
+        self.walking.as_ref()?.input_steps.latest_target()
+    }
+}
+
 pub(super) fn enabled(runtime: Res<'_, ClientRuntime>) -> bool {
     runtime.into_inner().walking.is_some()
 }

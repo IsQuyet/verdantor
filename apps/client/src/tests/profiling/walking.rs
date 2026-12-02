@@ -6,12 +6,8 @@ use std::{
 };
 
 use bevy::{
-    input::{
-        ButtonState, InputPlugin,
-        keyboard::{Key, KeyboardInput},
-    },
+    input::{InputPlugin, keyboard::Key},
     prelude::*,
-    window::PrimaryWindow,
 };
 use net::MotionPose;
 use replica::{ClientSession, ConnectionStatus};
@@ -33,13 +29,16 @@ use crate::{
     world_switch::{self, WorldScene, WorldSwitch},
 };
 
-use super::super::{
-    headless::{APPLICATION_RUN, headless_integrated, settled_memory_inventory},
-    smooth_edit::{presentation, press_left, tap},
+use super::{
+    super::{
+        headless::{APPLICATION_RUN, headless_integrated, settled_memory_inventory},
+        smooth_edit::{presentation, press_left, tap},
+    },
+    walking_taps::sample_taps,
 };
 
 const LOAD_WAIT: Duration = Duration::from_mins(3);
-const STEP_WAIT: Duration = Duration::from_secs(20);
+pub(super) const STEP_WAIT: Duration = Duration::from_secs(20);
 // 从默认出生点沿 -Z 定时行走，路线保留在出生区块内，三档复用同样的预热条件。
 const HOLD: Duration = Duration::from_millis(760);
 const WARM_STEPS: u64 = 12;
@@ -151,54 +150,13 @@ fn measure(app: &mut App, frame_hz: u32, edits: bool) -> Result<Route, String> {
     })
 }
 
-fn sample_taps(app: &mut App, clock: &mut FrameClock, frame_hz: u32) -> Result<bool, String> {
-    let world = app.world_mut();
-    let window = world
-        .query_filtered::<Entity, With<PrimaryWindow>>()
-        .single(world)
-        .map_err(|error| error.to_string())?;
-    let directions = [(KeyCode::KeyW, "w", -1.0), (KeyCode::KeyS, "s", 1.0)];
-    let mut all_moved_once = true;
-    // 正反交替，使一组短按始终使用同一处预热地形；任何一次失败仍保留余下样本。
-    for (sample, (key_code, key, sign)) in directions.into_iter().cycle().take(8).enumerate() {
-        let _phase = tracing::info_span!(target: "verdantor::profiling", "app.motion.sample_phase", phase = "tap", frame_hz, sample).entered();
-        let from = authority(app.world()).ok_or_else(|| "短按前无权威姿势".to_owned())?;
-        tracing::info!(target: "verdantor::profiling", sample, tick = from.tick.get(), "profiling.walk.tap_input");
-        for state in [ButtonState::Pressed, ButtonState::Released] {
-            app.world_mut().write_message(KeyboardInput {
-                key_code,
-                logical_key: Key::Character(key.into()),
-                state,
-                text: None,
-                repeat: false,
-                window,
-            });
-        }
-        let to = clock.until(
-            app,
-            frame_hz,
-            STEP_WAIT,
-            "短按后的权威与空槽结束",
-            |app| {
-                let state = authority(app.world())?;
-                (state.tick.get() >= from.tick.get() + 10).then_some(state)
-            },
-        )?;
-        let distance = sign * displacement(from, to)[2];
-        let moved_once = (0.06..=0.10).contains(&distance);
-        tracing::info!(target: "verdantor::profiling", sample, tick = to.tick.get(), distance_m = distance, moved_once, "profiling.walk.tap_result");
-        all_moved_once &= moved_once;
-    }
-    Ok(all_moved_once)
-}
-
-fn authority(world: &World) -> Option<MotionPose> {
+pub(super) fn authority(world: &World) -> Option<MotionPose> {
     let session = world.get_resource::<ClientSession>()?;
     session.motion_prediction()?;
     Some(session.motion_stream_progress()?.sampled())
 }
 
-fn displacement(from: MotionPose, to: MotionPose) -> [f64; 3] {
+pub(super) fn displacement(from: MotionPose, to: MotionPose) -> [f64; 3] {
     let a = from.pose.frame().anchor().coords;
     let b = to.pose.frame().anchor().coords;
     std::array::from_fn(|axis| {
@@ -411,7 +369,7 @@ fn saved_edit(world: &World, before: CommitPoint, target: WorldPos) -> Option<Co
         .then_some(at)
 }
 
-struct FrameClock {
+pub(super) struct FrameClock {
     previous: Instant,
     frames: u64,
 }
@@ -424,7 +382,7 @@ impl FrameClock {
         }
     }
 
-    fn until<T>(
+    pub(super) fn until<T>(
         &mut self,
         app: &mut App,
         frame_hz: u32,

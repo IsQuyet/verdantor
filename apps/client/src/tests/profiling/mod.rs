@@ -4,3 +4,4 @@ mod cpu;
 #[cfg(all(feature = "profiling", feature = "telemetry"))]
 mod gpu;
 mod walking;
+mod walking_taps;
