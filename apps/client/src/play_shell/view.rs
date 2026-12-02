@@ -12,7 +12,7 @@ use bevy_egui::{
 };
 
 use crate::{controls::Action, edit_tool::ToolIntent};
-use devtools::{CollectDeveloperInput, UiInputRouting};
+use devtools::{CollectDeveloperInput, PrimaryGameCamera, UiInputRouting};
 
 use super::contract::{
     CaptureStatus, MenuIntent, MovementMode, Overlay, Panel, SaveStatus, WorldKind,
@@ -89,6 +89,7 @@ pub(super) fn button_intents(
         With<PlayerUiCamera>,
     >,
     windows: Query<&Window, With<PrimaryWindow>>,
+    game_camera: Query<&Camera, With<PrimaryGameCamera>>,
     overlay: Option<Res<Overlay>>,
     developer: Option<Res<UiInputRouting>>,
     mut intents: MessageWriter<MenuIntent>,
@@ -122,7 +123,13 @@ pub(super) fn button_intents(
             return;
         }
         if overlay.panel == Panel::Closed {
-            draw_hud(root.ctx(), overlay, font.0);
+            let ctx = root.ctx();
+            if let Ok(camera) = game_camera.single()
+                && camera.is_active
+            {
+                draw_crosshair(ctx, game_viewport(ctx, camera));
+            }
+            draw_hud(ctx, overlay, font.0);
         } else {
             draw_panel(root.ctx(), overlay, font.0, &mut intents);
         }
@@ -130,19 +137,39 @@ pub(super) fn button_intents(
     **output = Some(output_frame);
 }
 
+fn game_viewport(ctx: &egui::Context, camera: &Camera) -> egui::Rect {
+    camera.viewport.as_ref().map_or_else(
+        || ctx.viewport_rect(),
+        |viewport| {
+            let pixels_per_point = ctx.pixels_per_point();
+            let min = viewport.physical_position.as_vec2() / pixels_per_point;
+            let size = viewport.physical_size.as_vec2() / pixels_per_point;
+            egui::Rect::from_min_size(egui::pos2(min.x, min.y), egui::vec2(size.x, size.y))
+        },
+    )
+}
+
+fn draw_crosshair(ctx: &egui::Context, viewport: egui::Rect) {
+    let painter = ctx
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("player_crosshair"),
+        ))
+        .with_clip_rect(viewport);
+    let center = viewport.center();
+    let stroke = egui::Stroke::new(2.0, egui::Color32::LIGHT_GREEN);
+    // 瞄点对应相机正前方；直接在视口中心绘制，不参与文字布局。
+    for arm in [egui::vec2(8.0, 0.0), egui::vec2(0.0, 8.0)] {
+        painter.line_segment([center - arm, center + arm], stroke);
+    }
+}
+
 fn draw_hud(ctx: &egui::Context, overlay: &Overlay, cjk: bool) {
     egui::Area::new(egui::Id::new("player_hud"))
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -20.0))
         .interactable(false)
         .show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    egui::RichText::new("+")
-                        .size(30.0)
-                        .color(egui::Color32::LIGHT_GREEN),
-                );
-                draw_status_text(ui, overlay, cjk);
-            });
+            draw_status_text(ui, overlay, cjk);
         });
 }
 
@@ -527,6 +554,112 @@ mod tests {
         }
         clear_output(&mut app, camera);
         assert_eq!(app.world().resource::<SeenIntents>().0, [MenuIntent::Help]);
+    }
+
+    // 回读实际绘制的两条线；HUD 内容、窗口大小和视口变化只影响各自布局。
+    #[test]
+    fn crosshair_is_drawn_at_the_active_game_viewport_center() {
+        use bevy::{camera::Viewport, window::WindowResolution};
+        use devtools::UiInputCapture;
+
+        let mut app = App::new();
+        app.add_message::<MenuIntent>()
+            .init_resource::<Overlay>()
+            .init_resource::<UiInputRouting>()
+            .add_systems(PreUpdate, (button_intents, discard_texture_deltas).chain());
+        let window = app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow))
+            .id();
+        let game_camera = app
+            .world_mut()
+            .spawn((Camera::default(), PrimaryGameCamera))
+            .id();
+        let ui_camera = app
+            .world_mut()
+            .spawn((
+                PlayerUiCamera,
+                PlayerUiFont(false),
+                EguiContext::default(),
+                EguiInput::default(),
+                EguiFullOutput::default(),
+            ))
+            .id();
+
+        for (size, viewport, overlay, center) in [
+            (
+                (1000, 800),
+                None,
+                Overlay::default(),
+                egui::pos2(500.0, 400.0),
+            ),
+            (
+                (1200, 600),
+                None,
+                Overlay {
+                    capture: CaptureStatus::Grabbed,
+                    notice: Some("Status from the running world".to_owned()),
+                    ..default()
+                },
+                egui::pos2(600.0, 300.0),
+            ),
+            (
+                (1200, 600),
+                Some(Viewport {
+                    physical_position: UVec2::new(40, 60),
+                    physical_size: UVec2::new(600, 360),
+                    ..default()
+                }),
+                Overlay {
+                    save: SaveStatus::Fault,
+                    ..default()
+                },
+                egui::pos2(340.0, 240.0),
+            ),
+        ] {
+            let world = app.world_mut();
+            world.get_mut::<Window>(window).unwrap().resolution =
+                WindowResolution::new(size.0, size.1);
+            world.get_mut::<Camera>(game_camera).unwrap().viewport = viewport;
+            world.insert_resource(overlay);
+            app.update();
+            let lines = crosshair_lines(app.world(), ui_camera);
+            assert_eq!(lines.len(), 2);
+            for [start, end] in lines {
+                assert_eq!(start.lerp(end, 0.5), center);
+            }
+        }
+
+        app.world_mut().resource_mut::<Overlay>().panel = Panel::Menu;
+        app.update();
+        assert!(crosshair_lines(app.world(), ui_camera).is_empty());
+
+        app.world_mut().resource_mut::<Overlay>().panel = Panel::Closed;
+        app.world_mut().resource_mut::<UiInputRouting>().0 = Some(UiInputCapture {
+            game_view_visible: true,
+            keyboard_captured: false,
+            look_allowed: false,
+        });
+        app.update();
+        assert!(crosshair_lines(app.world(), ui_camera).is_empty());
+    }
+
+    fn crosshair_lines(world: &World, camera: Entity) -> Vec<[egui::Pos2; 2]> {
+        world
+            .get::<EguiFullOutput>(camera)
+            .and_then(|output| output.as_ref())
+            .unwrap()
+            .shapes
+            .iter()
+            .filter_map(|shape| match shape.shape {
+                egui::Shape::LineSegment { points, stroke }
+                    if stroke.color == egui::Color32::LIGHT_GREEN =>
+                {
+                    Some(points)
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     // 操作说明覆盖菜单要求的所有行动，且攻击意图保持攻击语义。
