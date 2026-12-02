@@ -21,12 +21,13 @@ use super::{
 use crate::{
     application::finish_shutdown,
     config::{ContentInput, Options, ViewDistance},
+    controls::Action,
     error::StartupError,
     retirement::RetirementWorker,
     runtime::{ClientRuntime, ClientWork, GROUP, ShutdownReport},
     startup::{Integrated, WorldFactory, start, start_with_step_terrain},
     world_owner::WorldOwner,
-    world_switch::{self, RESTART_KEY, RestartConfirmed, WorldScene, WorldSwitch},
+    world_switch::{self, RestartRequest, WorldScene, WorldSwitch},
 };
 
 fn fixture(
@@ -56,7 +57,9 @@ fn fixture(
 }
 
 fn confirm(app: &mut App) {
-    app.world_mut().write_message(RestartConfirmed).unwrap();
+    app.world_mut()
+        .write_message(RestartRequest::Confirm)
+        .unwrap();
 }
 
 fn tap(app: &mut App, key: KeyCode) {
@@ -162,7 +165,7 @@ fn confirmed_restart_pauses_navigation_and_replaces_the_world_in_the_same_app() 
     let old_session = session.id();
     let old_run = session.replica(GROUP).unwrap().run_id();
 
-    tap(&mut app, RESTART_KEY);
+    tap(&mut app, Action::Restart.primary_key().unwrap());
     assert!(title(&mut app).contains("Enter 确认 / Esc 取消"));
     tap(&mut app, KeyCode::Escape);
     assert!(app.should_exit().is_none());
@@ -175,7 +178,7 @@ fn confirmed_restart_pauses_navigation_and_replaces_the_world_in_the_same_app() 
     assert_eq!(confirmed_run(app.world()), Some(old_run));
     assert!(app.world().resource::<NavigationFrames>().0 > 0);
 
-    tap(&mut app, RESTART_KEY);
+    tap(&mut app, Action::Restart.primary_key().unwrap());
     let before_confirm = app.world().resource::<NavigationFrames>().0;
     tap(&mut app, KeyCode::Enter);
     assert_eq!(app.world().resource::<NavigationFrames>().0, before_confirm);

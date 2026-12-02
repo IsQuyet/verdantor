@@ -39,6 +39,7 @@ pub(crate) fn install(app: &mut App) {
 fn project_game_input(
     windows: Query<&Window, With<PrimaryWindow>>,
     routing: Res<UiInputRouting>,
+    play: Option<Res<crate::play_shell::PlayInput>>,
     mut policy: ResMut<GameInputPolicy>,
 ) {
     let focus = windows
@@ -50,7 +51,18 @@ fn project_game_input(
                 PrimaryInputFocus::Unfocused
             }
         });
-    *policy = project(focus, routing.into_inner().0);
+    *policy = match play {
+        Some(play) => {
+            let active = focus == PrimaryInputFocus::Focused && play.accepting;
+            GameInputPolicy {
+                focus,
+                movement: active,
+                look: active,
+                shortcuts: active,
+            }
+        }
+        None => project(focus, routing.into_inner().0),
+    };
 }
 
 fn project(focus: PrimaryInputFocus, capture: Option<UiInputCapture>) -> GameInputPolicy {
@@ -108,6 +120,24 @@ mod tests {
         app.world_mut().despawn(window);
         app.update();
         assert!(!app.world().resource::<GameInputPolicy>().window_focused());
+    }
+
+    // 试玩输入在显式捕获鼠标前保持关闭，接管后再开放导航与快捷键。
+    #[test]
+    fn play_input_waits_for_explicit_cursor_capture() {
+        let mut app = projection_app();
+        app.insert_resource(crate::play_shell::PlayInput::default());
+        app.world_mut().spawn((Window::default(), PrimaryWindow));
+        app.update();
+        let policy = app.world().resource::<GameInputPolicy>();
+        assert!(!policy.movement && !policy.look && !policy.shortcuts);
+
+        app.world_mut()
+            .resource_mut::<crate::play_shell::PlayInput>()
+            .accepting = true;
+        app.update();
+        let policy = app.world().resource::<GameInputPolicy>();
+        assert!(policy.movement && policy.look && policy.shortcuts);
     }
 
     // UI 捕获键盘时保留窗口焦点事实，导航关闭，释放捕获后恢复导航。

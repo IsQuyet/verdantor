@@ -13,9 +13,10 @@ use world_state::{CommitPoint, SavedWatermark, WorldRun};
 
 use crate::{
     camera::{CameraFrame, FlyCamera},
+    controls::Action,
     edit_pick::{self, EditPick, Preview},
     edit_timing::EditTiming,
-    edit_tool::EditTool,
+    edit_tool::{EditTool, ToolIntent},
     input::GameInputPolicy,
     runtime::{ClientRuntime, ClientWork, GROUP},
     world_owner::WorldOwner,
@@ -56,6 +57,25 @@ impl EditInteractionState {
         self.saved_watermark = None;
         self.save_fault = None;
         self.exit_abandon_armed = false;
+    }
+
+    pub(crate) const fn tool(&self) -> EditTool {
+        self.tool
+    }
+
+    pub(crate) const fn has_save_fault(&self) -> bool {
+        self.save_fault.is_some()
+    }
+
+    pub(crate) const fn abandon_armed(&self) -> bool {
+        self.exit_abandon_armed
+    }
+
+    pub(crate) fn retry_save(&mut self, owner: &WorldOwner) {
+        if self.has_save_fault() && owner.retry_save() {
+            self.last_status = Some("已发起原批重试保存".to_owned());
+            self.exit_abandon_armed = false;
+        }
     }
 
     pub(crate) fn set_status(&mut self, status: String) {
@@ -127,15 +147,20 @@ impl EditInteractionState {
     pub(crate) fn title_suffix(&self, persistent: bool) -> Option<String> {
         let mut parts = Vec::new();
         if self.run.is_some() {
-            parts.push(self.tool.label());
+            parts.push(self.tool.label().to_owned());
         }
         if let Some(fault) = &self.save_fault {
             if self.exit_abandon_armed {
                 parts.push(format!(
-                    "保存故障（F9 重试 / 再次 Esc 或关闭窗口强制放弃退出）：{fault}"
+                    "保存故障（{} 重试 / 再次 {} 或关闭窗口强制放弃退出）：{fault}",
+                    Action::RetrySave.hint(),
+                    Action::Menu.hint()
                 ));
             } else {
-                parts.push(format!("保存故障（F9 重试）：{fault}"));
+                parts.push(format!(
+                    "保存故障（{} 重试）：{fault}",
+                    Action::RetrySave.hint()
+                ));
             }
         }
         if let Some(at) = self.last_applied {
@@ -184,35 +209,22 @@ pub(crate) struct EditInput<'w> {
 }
 
 impl EditInput<'_> {
-    fn wants_tool_toggle(&self) -> bool {
-        self.policy.shortcuts
-            && self
-                .keys
-                .as_deref()
-                .is_some_and(|keys| keys.just_pressed(KeyCode::KeyB))
-    }
-
-    fn action_pressed(&self) -> Option<usize> {
-        let mouse = |button| {
-            self.policy.look
-                && self
-                    .buttons
-                    .as_deref()
-                    .is_some_and(|buttons| buttons.just_pressed(button))
-        };
-        if mouse(MouseButton::Left) {
-            Some(0)
-        } else if mouse(MouseButton::Middle)
-            || (self.policy.shortcuts
-                && self
-                    .keys
-                    .as_deref()
-                    .is_some_and(|keys| keys.just_pressed(KeyCode::KeyF)))
-        {
-            Some(1)
+    fn selected_tool(&self) -> Option<EditTool> {
+        let keys = self.keys.as_deref().filter(|_| self.policy.shortcuts)?;
+        if Action::SelectCell.key_pressed(keys) {
+            Some(EditTool::Cell)
+        } else if Action::SelectSmooth.key_pressed(keys) {
+            Some(EditTool::Smooth)
         } else {
             None
         }
+    }
+
+    fn tool_intent(&self) -> Option<ToolIntent> {
+        let buttons = self.buttons.as_deref().filter(|_| self.policy.look)?;
+        ToolIntent::ALL
+            .into_iter()
+            .find(|&intent| Action::Tool(intent).mouse_pressed(buttons))
     }
 }
 
@@ -237,14 +249,14 @@ pub(crate) fn handle_edit_input(
     {
         return;
     }
-    if input.wants_tool_toggle() {
-        state.tool = state.tool.toggle();
+    if let Some(tool) = input.selected_tool() {
+        state.tool = tool;
         state.last_status = None;
     }
     if !input.policy.look && !input.policy.shortcuts {
         return;
     }
-    let click = input.action_pressed().map(|index| (Instant::now(), index));
+    let click = input.tool_intent().map(|intent| (Instant::now(), intent));
     let Some(view) = session.presentation(GROUP) else {
         if click.is_some() {
             state.last_status = Some("等待区域同步".to_owned());
@@ -284,7 +296,8 @@ pub(crate) fn handle_edit_input(
     let Lookup::Known(snapshot) = view.snapshot(ChunkKey::containing(pick.target)) else {
         return;
     };
-    let actions = [true, false].map(|remove| state.tool.action(remove, snapshot.data().content()));
+    let actions =
+        ToolIntent::ALL.map(|intent| state.tool.action(intent, snapshot.data().content()));
     let anchors = actions.map(|action| action.ok().and_then(|action| action.anchor(&pick)));
     picking.preview = Some(Preview {
         frame,
@@ -293,9 +306,10 @@ pub(crate) fn handle_edit_input(
         anchors,
         smooth: state.tool == EditTool::Smooth,
     });
-    let Some((started, index)) = click else {
+    let Some((started, intent)) = click else {
         return;
     };
+    let index = intent.index();
     let action = match (actions[index], anchors[index]) {
         (Ok(action), Some(_)) => action,
         (Ok(_), None) => {
@@ -351,11 +365,9 @@ fn poll_edit_outcomes(
         if let Some(fault) = owner.storage_status().and_then(|status| status.fault) {
             state.save_fault = Some(fault.to_string());
             if policy.into_inner().shortcuts
-                && keys.is_some_and(|keys| keys.just_pressed(KeyCode::F9))
-                && owner.retry_save()
+                && keys.is_some_and(|keys| Action::RetrySave.key_pressed(keys))
             {
-                state.last_status = Some("已发起原批重试保存".to_owned());
-                state.exit_abandon_armed = false;
+                state.retry_save(owner);
             }
         } else {
             state.save_fault = None;
@@ -884,7 +896,10 @@ mod tests {
 
         state.reset_for_world(r2);
         assert_eq!(state.last_applied(), None);
-        assert_eq!(state.title_suffix(true), Some(EditTool::Cell.label()));
+        assert_eq!(
+            state.title_suffix(true),
+            Some(EditTool::Cell.label().to_owned())
+        );
         assert!(state.confirm_exit_on_save_fault());
     }
 }

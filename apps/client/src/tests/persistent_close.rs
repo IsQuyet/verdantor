@@ -29,7 +29,7 @@ use crate::{
     runtime::{ClientRuntime, GROUP},
     startup::start_programmatic,
     world_owner::WorldOwner,
-    world_switch::{self, FlushIntent, RestartConfirmed, WorldScene, WorldSwitch},
+    world_switch::{self, FlushIntent, RestartRequest, WorldScene, WorldSwitch},
 };
 
 use super::{
@@ -300,7 +300,9 @@ fn window_close_and_f8_catch_first_fault_during_drain_and_recover_via_f9() {
     // 2. 重新武装门闩提交第二笔编辑，F8 先进入 Flushing(Restart) 后再放行首次故障。
     gate.arm();
     let _ = wait_stone_and_place(&mut app, pos2, 2);
-    app.world_mut().write_message(RestartConfirmed).unwrap();
+    app.world_mut()
+        .write_message(RestartRequest::Confirm)
+        .unwrap();
     app.update();
     assert!(matches!(
         app.world().resource::<WorldSwitch>(),

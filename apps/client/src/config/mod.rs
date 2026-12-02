@@ -11,7 +11,7 @@ pub(crate) use budget::{
     SCENE_ASSET_BYTES, ThreadBudget, UPLOAD_BYTES,
 };
 pub(crate) use choices::{
-    ContentInput, MESHERS, SmokeScenario, mesher_keys, mesher_names, shading_names, window_title,
+    ContentInput, MESHERS, SmokeScenario, mesher_names, shading_names, window_title,
 };
 pub(crate) use cli::Options;
 pub(crate) use view::{

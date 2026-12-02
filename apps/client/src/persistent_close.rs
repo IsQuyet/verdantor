@@ -7,6 +7,7 @@ use bevy::{
 use render::NaturalDisplay;
 
 use crate::{
+    controls::Action,
     edit_interaction::EditInteractionState,
     input::GameInputPolicy,
     runtime::ClientRuntime,
@@ -40,9 +41,7 @@ pub(crate) fn step_persistent_close(world: &mut World) -> bool {
     let close_requested = drain_primary_close_requested(world);
     let policy = *world.resource::<GameInputPolicy>();
     let esc_pressed = policy.window_focused()
-        && world
-            .resource::<ButtonInput<KeyCode>>()
-            .just_pressed(KeyCode::Escape);
+        && Action::Menu.key_pressed(world.resource::<ButtonInput<KeyCode>>());
     let runtime_fault = world
         .get_resource::<ClientRuntime>()
         .is_some_and(ClientRuntime::has_fault);
@@ -51,16 +50,12 @@ pub(crate) fn step_persistent_close(world: &mut World) -> bool {
         && !runtime_fault
         && matches!(world.resource::<WorldSwitch>(), WorldSwitch::Confirming)
     {
-        world
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .clear_just_pressed(KeyCode::Escape);
+        Action::Menu.clear_key_press(&mut world.resource_mut::<ButtonInput<KeyCode>>());
         *world.resource_mut::<WorldSwitch>() = WorldSwitch::Active;
         return true;
     }
     if close_requested || esc_pressed {
-        world
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .clear_just_pressed(KeyCode::Escape);
+        Action::Menu.clear_key_press(&mut world.resource_mut::<ButtonInput<KeyCode>>());
         handle_persistent_exit(world, runtime_fault);
         if let WorldSwitch::Flushing(intent) = *world.resource::<WorldSwitch>() {
             advance_flushing(world, intent);
@@ -208,7 +203,10 @@ fn advance_flushing(world: &mut World, intent: FlushIntent) {
                     matches!(intent, FlushIntent::Exit | FlushIntent::ExitError),
                 );
                 if intent == FlushIntent::Restart {
-                    edit.set_status("关闭刷盘遇到保存故障，已中止重开，请按 F9 重试".to_owned());
+                    edit.set_status(format!(
+                        "关闭刷盘遇到保存故障，已中止重开，请按 {} 重试",
+                        Action::RetrySave.hint()
+                    ));
                 }
             }
             *world.resource_mut::<WorldSwitch>() = WorldSwitch::Active;

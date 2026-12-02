@@ -15,6 +15,7 @@ use voxel::Lookup;
 
 use crate::{
     camera::{CameraFrame, FlyCamera},
+    controls::Action,
     input::GameInputPolicy,
     walk,
     world_switch::{self, WorldSwitch},
@@ -171,8 +172,14 @@ fn intent(
     mut pressed: impl FnMut(KeyCode) -> bool,
     yaw: f32,
 ) -> Result<Option<WalkIntent>, character::MoveError> {
-    let forward = f32::from(i8::from(pressed(KeyCode::KeyW)) - i8::from(pressed(KeyCode::KeyS)));
-    let right = f32::from(i8::from(pressed(KeyCode::KeyD)) - i8::from(pressed(KeyCode::KeyA)));
+    let forward = f32::from(
+        i8::from(Action::Forward.any_key(&mut pressed))
+            - i8::from(Action::Backward.any_key(&mut pressed)),
+    );
+    let right = f32::from(
+        i8::from(Action::StrafeRight.any_key(&mut pressed))
+            - i8::from(Action::StrafeLeft.any_key(&mut pressed)),
+    );
     let axes = Vec2::new(right, -forward);
     if axes == Vec2::ZERO {
         return Ok(None);

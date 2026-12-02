@@ -66,19 +66,27 @@ pub(super) fn tap(app: &mut App, key_code: KeyCode, logical_key: Key) {
     });
 }
 
-pub(super) fn press_left(app: &mut App) {
+pub(super) fn press_mouse(app: &mut App, button: MouseButton) {
     let window = window(app);
     app.world_mut().write_message(MouseButtonInput {
-        button: MouseButton::Left,
+        button,
         state: ButtonState::Pressed,
         window,
     });
     app.update();
     app.world_mut().write_message(MouseButtonInput {
-        button: MouseButton::Left,
+        button,
         state: ButtonState::Released,
         window,
     });
+}
+
+pub(super) fn press_left(app: &mut App) {
+    press_mouse(app, MouseButton::Left);
+}
+
+pub(super) fn press_right(app: &mut App) {
+    press_mouse(app, MouseButton::Right);
 }
 
 pub(super) fn presentation(world: &World) -> Option<PresentationView> {
@@ -228,6 +236,7 @@ pub(super) fn start_persistent(directory: &Path, probe: Option<&Arc<dyn SaveProb
         .init_resource::<HoldReceive>()
         .configure_sets(Update, ClientSet::Receive.run_if(receiving));
     let (mut app, host, _) = headless_integrated(app, &options, integrated);
+    super::lifecycle_support::install_mesher_selection(&mut app);
     let owner = WorldOwner::new(host, factory, RetirementWorker::start().unwrap());
     world_switch::install(&mut app, owner, WorldScene::new(&options).unwrap());
     app
@@ -297,9 +306,9 @@ fn smooth_input_edits_the_chunk_seam_and_survives_f8_reopen() {
     let baseline = presentation(app.world()).unwrap();
     assert!(!sample(&baseline, other).unwrap().is_inside());
     let at = baseline.confirmed().at().unwrap();
-    tap(&mut app, KeyCode::KeyB, Key::Character("b".into()));
+    tap(&mut app, KeyCode::Digit2, Key::Character("2".into()));
     app.world_mut().resource_mut::<HoldReceive>().0 = true;
-    tap(&mut app, KeyCode::KeyF, Key::Character("f".into()));
+    press_right(&mut app);
     let prediction = presentation(app.world()).unwrap();
     assert!(keys.into_iter().all(|key| prediction.predicts(key)));
     assert_eq!(prediction.confirmed().at(), Some(at));
@@ -354,15 +363,17 @@ fn runtime_fault_retires_only_assets_that_read_changed_prediction_bricks() {
     let root = ChunkKey::containing(anchor);
     let neighbor = root.checked_offset([1, 0, 0]).unwrap();
     let baseline = presentation(app.world()).unwrap().confirmed().at().unwrap();
-    tap(&mut app, KeyCode::KeyB, Key::Character("b".into()));
+    tap(&mut app, KeyCode::Digit2, Key::Character("2".into()));
     app.world_mut().resource_mut::<HoldReceive>().0 = true;
-    tap(&mut app, KeyCode::KeyF, Key::Character("f".into()));
+    press_right(&mut app);
     let view = presentation(app.world()).unwrap();
     assert!(view.predicts(root));
     assert!(!view.predicts(neighbor));
     // 切换网格算法，确保邻块的当前资产在覆盖已经存在后首次构建和安装。
-    tap(&mut app, KeyCode::Digit2, Key::Character("2".into()));
     let mode = render::NaturalView::Surface(mesh::NaturalMethod::MarchingCubes);
+    app.world_mut()
+        .resource_mut::<devtools::MeshSelection>()
+        .request(mode);
     super::lifecycle_support::await_mode(&mut app, mode);
     let mut query = app.world_mut().query::<(&NaturalChunk, &Mesh3d)>();
     let mut mesh_id = |world: &World, key| {
@@ -451,8 +462,8 @@ fn smooth_save_fault_rewinds_rejection_and_f9_retries_the_original_batch() {
     let other = anchor.checked_offset([1, 2, 0]).unwrap();
     let keys = [ChunkKey::containing(anchor), ChunkKey::containing(other)];
     let baseline = presentation(app.world()).unwrap().confirmed().at().unwrap();
-    tap(&mut app, KeyCode::KeyB, Key::Character("b".into()));
-    tap(&mut app, KeyCode::KeyF, Key::Character("f".into()));
+    tap(&mut app, KeyCode::Digit2, Key::Character("2".into()));
+    press_right(&mut app);
     let (applied, filled) =
         advance_until(&mut app, "已发布并显示、但保存故障", |world| {
             let owner = world.get_non_send::<WorldOwner>()?;

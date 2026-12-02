@@ -137,11 +137,15 @@ fn build_and_run(
     let report_receipt = diagnostics_report
         .map(|path| devtools::install_exit_report(&mut app, path))
         .transpose()?;
+    app.insert_resource(devtools::MeshSelection::new(
+        crate::config::MESHERS.map(|choice| (choice.name, choice.mode)),
+    ));
     let interactive = !app.world().resource::<ClientRuntime>().smoke_active();
+    devtools::install_graphics(&mut app, debug_ui, interactive);
     if interactive {
         crate::edit_preview::install(&mut app);
+        crate::play_shell::install(&mut app);
     }
-    devtools::install_graphics(&mut app, debug_ui, interactive);
     app.add_plugins(TerrainPlugin);
     let scene = app
         .world()
@@ -167,13 +171,8 @@ fn build_and_run(
     info!(
         "显式逻辑载荷上限：CPU 显示总量 {DISPLAY_MESH_BYTES} 字节，单任务构建 {DISPLAY_BUILD_BYTES} 字节，场景独占资产 {SCENE_ASSET_BYTES} 字节，不预先分配，不表示物理内存或显存占用"
     );
-    let controls = if options.walk {
-        "WASD 行走"
-    } else {
-        "WASD 飞行，Q/E 升降"
-    };
     info!(
-        "工作线程预算：共享生成与网格 {}，Bevy {}，显示模式 {mode:?}，着色 {shading:?}。{controls}，按住右键转向，Esc 退出",
+        "工作线程预算：共享生成与网格 {}，Bevy {}，显示模式 {mode:?}，着色 {shading:?}",
         threads.shared, threads.bevy
     );
     run_app(app, report_receipt)

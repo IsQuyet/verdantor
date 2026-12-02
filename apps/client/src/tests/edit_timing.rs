@@ -10,7 +10,7 @@ use super::{
     lifecycle_support::await_position,
     smooth_edit::{
         HoldReceive, advance_until, aim_at_seam, await_reopened, camera, durable_at_host,
-        presentation, start_persistent, tap,
+        presentation, press_right, start_persistent, tap,
     },
 };
 
@@ -26,9 +26,9 @@ fn f8_reopen_separates_timing_for_reused_operation_ids() {
     aim_at_seam(&mut app);
     let start = presentation(app.world()).unwrap().confirmed().at().unwrap();
     let edit_pose = camera(&mut app);
-    tap(&mut app, KeyCode::KeyB, Key::Character("b".into()));
+    tap(&mut app, KeyCode::Digit2, Key::Character("2".into()));
     app.world_mut().resource_mut::<HoldReceive>().0 = true;
-    tap(&mut app, KeyCode::KeyF, Key::Character("f".into()));
+    press_right(&mut app);
     let saved = advance_until(
         &mut app,
         "旧运行保存但客户端尚未接收回执",
@@ -71,7 +71,7 @@ fn f8_reopen_separates_timing_for_reused_operation_ids() {
         let preview = world.resource::<crate::edit_pick::EditPick>().preview?;
         preview.anchors[1]
     });
-    tap(&mut app, KeyCode::KeyF, Key::Character("f".into()));
+    press_right(&mut app);
     let new = app
         .world()
         .resource::<EditInteractionState>()

@@ -74,6 +74,12 @@ pub(super) fn lifecycle_options(mesher: NaturalView) -> Options {
     }
 }
 
+pub(super) fn install_mesher_selection(app: &mut App) {
+    app.insert_resource(devtools::MeshSelection::new(
+        crate::config::MESHERS.map(|choice| (choice.name, choice.mode)),
+    ));
+}
+
 pub(super) fn headless_options(
     options: &Options,
 ) -> (App, ServerHandle, mpsc::Receiver<ShutdownReport>) {

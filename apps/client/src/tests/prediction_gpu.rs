@@ -11,7 +11,7 @@ use voxel::Lookup;
 use super::{
     headless::APPLICATION_RUN,
     lifecycle_support::{await_mode, await_position, lifecycle_options},
-    smooth_edit::{aim_at_seam, presentation, tap},
+    smooth_edit::{aim_at_seam, presentation, press_right, tap},
     world_switch_gpu::{FramePixels, RestartGpu, mesh_is_uploaded},
 };
 use crate::{runtime::ClientRuntime, world_switch::WorldSwitch};
@@ -86,9 +86,9 @@ impl VisiblePrediction {
         let before = presentation(gpu.app.world()).unwrap();
         let at = before.confirmed().at().unwrap();
 
-        tap(&mut gpu.app, KeyCode::KeyB, Key::Character("b".into()));
+        tap(&mut gpu.app, KeyCode::Digit2, Key::Character("2".into()));
         hold_receive(&mut gpu.app, true);
-        tap(&mut gpu.app, KeyCode::KeyF, Key::Character("f".into()));
+        press_right(&mut gpu.app);
         let view = presentation(gpu.app.world()).unwrap();
         assert_eq!(view.confirmed().at(), Some(at));
         assert!(keys.into_iter().all(|key| view.predicts(key)));

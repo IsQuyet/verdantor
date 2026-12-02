@@ -101,9 +101,9 @@ fn assert_mesher_title(app: &mut App, mode: NaturalView) {
     );
 }
 
-// 正式系统按热键切换三种真实显示载荷，并保持已确认世界的身份。
+// 开发工作区请求切换三种真实显示载荷，并保持已确认世界的身份。
 #[test]
-fn hotkeys_switch_real_display_payloads_and_preserve_the_confirmed_world() {
+fn developer_ui_requests_switch_real_display_payloads_and_preserve_the_confirmed_world() {
     let _application = APPLICATION_RUN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -118,6 +118,7 @@ fn hotkeys_switch_real_display_payloads_and_preserve_the_confirmed_world() {
     let (mut app, host, completed) = headless_options(&options);
     await_position(&mut app, [0; 3]);
     await_mode(&mut app, NaturalView::RawCubes);
+    install_mesher_selection(&mut app);
     assert_scene_assets(&mut app, NaturalView::RawCubes);
     let confirmed = Arc::clone(
         app.world()
@@ -129,36 +130,19 @@ fn hotkeys_switch_real_display_payloads_and_preserve_the_confirmed_world() {
     let released_view = Arc::downgrade(&confirmed);
     let released_content = Arc::downgrade(confirmed.chunks().next().unwrap().data().content());
     // 从 cubes 启动，覆盖三种模式之间全部六个有向切换。
-    for (key, mode) in [
-        (
-            KeyCode::Digit1,
-            NaturalView::Surface(NaturalMethod::SurfaceNets),
-        ),
-        (
-            KeyCode::Digit2,
-            NaturalView::Surface(NaturalMethod::MarchingCubes),
-        ),
-        (KeyCode::Digit3, NaturalView::RawCubes),
-        (
-            KeyCode::Digit2,
-            NaturalView::Surface(NaturalMethod::MarchingCubes),
-        ),
-        (
-            KeyCode::Digit1,
-            NaturalView::Surface(NaturalMethod::SurfaceNets),
-        ),
-        (KeyCode::Digit3, NaturalView::RawCubes),
+    for mode in [
+        NaturalView::Surface(NaturalMethod::SurfaceNets),
+        NaturalView::Surface(NaturalMethod::MarchingCubes),
+        NaturalView::RawCubes,
+        NaturalView::Surface(NaturalMethod::MarchingCubes),
+        NaturalView::Surface(NaturalMethod::SurfaceNets),
+        NaturalView::RawCubes,
     ] {
         let old_groups = scene_groups(&mut app);
         app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(key);
+            .resource_mut::<devtools::MeshSelection>()
+            .request(mode);
         app.update();
-        {
-            let mut input = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-            input.release(key);
-            input.clear();
-        }
         assert_eq!(
             app.world()
                 .resource::<ClientRuntime>()

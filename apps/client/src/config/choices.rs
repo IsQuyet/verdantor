@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 
-use bevy::input::keyboard::KeyCode;
 use mesh::NaturalMethod;
 use render::{NaturalView, ShadingMode};
 
@@ -34,24 +33,20 @@ pub(crate) enum ContentInput {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MesherChoice {
     pub name: &'static str,
-    pub key: KeyCode,
     pub mode: NaturalView,
 }
 
 pub(crate) const MESHERS: [MesherChoice; 3] = [
     MesherChoice {
         name: "sn",
-        key: KeyCode::Digit1,
         mode: NaturalView::Surface(NaturalMethod::SurfaceNets),
     },
     MesherChoice {
         name: "mc",
-        key: KeyCode::Digit2,
         mode: NaturalView::Surface(NaturalMethod::MarchingCubes),
     },
     MesherChoice {
         name: "cubes",
-        key: KeyCode::Digit3,
         mode: NaturalView::RawCubes,
     },
 ];
@@ -68,14 +63,6 @@ pub(crate) fn mesher_names() -> String {
         .join("|")
 }
 
-pub(crate) fn mesher_keys() -> String {
-    MESHERS
-        .iter()
-        .map(|choice| format!("{:?}={}", choice.key, choice.name))
-        .collect::<Vec<_>>()
-        .join("，")
-}
-
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
@@ -83,41 +70,31 @@ mod tests {
     use super::*;
     use crate::config::Options;
 
-    // 显示模式参数、名称和热键共享同一份无重复的选择定义。
+    // 命令行仍能选择显示模式，选项由同一份互异列表产生。
     #[test]
-    fn mesher_arguments_and_hotkeys_share_unique_choices() {
+    fn mesher_arguments_share_unique_choices() {
         for (index, choice) in MESHERS.iter().enumerate() {
             let options = Options::parse(["--mesher", choice.name].map(OsString::from))
                 .unwrap()
                 .unwrap();
             assert_eq!(options.mesher, choice.mode);
             assert!(mesher_names().contains(choice.name));
-            assert!(mesher_keys().contains(&format!("{:?}={}", choice.key, choice.name)));
             for other in &MESHERS[index + 1..] {
                 assert_ne!(choice.name, other.name);
-                assert_ne!(choice.key, other.key);
                 assert_ne!(choice.mode, other.mode);
             }
         }
     }
 
-    // 三种显示模式保持各自约定的命令行名称和热键。
+    // 玩家数字键用于操作工具；网格算法保持独立命令行选择事实。
     #[test]
-    fn mesher_modes_keep_their_cli_names_and_hotkeys() {
+    fn mesher_modes_keep_their_cli_names() {
         assert_eq!(
-            MESHERS.map(|choice| (choice.name, choice.key, choice.mode)),
+            MESHERS.map(|choice| (choice.name, choice.mode)),
             [
-                (
-                    "sn",
-                    KeyCode::Digit1,
-                    NaturalView::Surface(NaturalMethod::SurfaceNets),
-                ),
-                (
-                    "mc",
-                    KeyCode::Digit2,
-                    NaturalView::Surface(NaturalMethod::MarchingCubes),
-                ),
-                ("cubes", KeyCode::Digit3, NaturalView::RawCubes),
+                ("sn", NaturalView::Surface(NaturalMethod::SurfaceNets)),
+                ("mc", NaturalView::Surface(NaturalMethod::MarchingCubes)),
+                ("cubes", NaturalView::RawCubes),
             ]
         );
     }

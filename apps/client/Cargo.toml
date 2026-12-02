@@ -65,6 +65,7 @@ bevy_app.workspace = true
 bevy_asset.workspace = true
 bevy_core_pipeline.workspace = true
 bevy_ecs.workspace = true
+bevy_egui.workspace = true
 bevy_extract.workspace = true
 bevy_log.workspace = true
 bevy_pbr.workspace = true

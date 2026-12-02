@@ -8,11 +8,8 @@ use render::{
 use replica::{AdoptOutcome, ClientSession, ConnectionStatus, SyncState};
 
 use crate::{
-    camera::CameraFrame,
-    config::{MESHERS, UPLOAD_BYTES},
-    diagnostics::CpuStage,
-    edit_interaction::EditInteractionState,
-    smoke::SmokeRun,
+    camera::CameraFrame, config::UPLOAD_BYTES, diagnostics::CpuStage,
+    edit_interaction::EditInteractionState, smoke::SmokeRun,
 };
 
 use super::{
@@ -88,27 +85,29 @@ pub(super) fn adopt(
 }
 
 pub(super) fn select_mesher(
-    keys: Res<'_, ButtonInput<KeyCode>>,
-    policy: Res<'_, crate::input::GameInputPolicy>,
+    mut selection: Option<ResMut<'_, devtools::MeshSelection>>,
     mut runtime: ResMut<'_, ClientRuntime>,
     phase: Option<Res<'_, crate::world_switch::WorldSwitch>>,
 ) {
+    let Some(current) = runtime.display().map(NaturalDisplay::mode) else {
+        return;
+    };
     if runtime.fault.is_some()
         || !crate::world_switch::allows_world_controls(phase.map(Res::into_inner))
     {
+        if let Some(selection) = &mut selection {
+            selection.publish(Some(current));
+        }
         return;
     }
-    let keys = keys.into_inner();
-    let policy = policy.into_inner();
-    let mode = runtime.smoke.as_ref().map(SmokeRun::mode).or_else(|| {
-        if !policy.shortcuts {
-            return None;
-        }
-        MESHERS
-            .iter()
-            .find(|choice| keys.just_pressed(choice.key))
-            .map(|choice| choice.mode)
-    });
+    let mode = if let Some(smoke) = runtime.smoke.as_ref() {
+        Some(SmokeRun::mode(smoke))
+    } else {
+        selection.as_mut().and_then(|selection| {
+            selection.publish(Some(current));
+            selection.take_request()
+        })
+    };
     let Some(mode) = mode else {
         return;
     };
@@ -119,6 +118,9 @@ pub(super) fn select_mesher(
     if let Err(error) = display.set_mode(mode) {
         runtime.fail(error.to_string());
         return;
+    }
+    if let Some(selection) = &mut selection {
+        selection.publish(Some(mode));
     }
     if changed {
         runtime.ready_nonempty = None;

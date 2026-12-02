@@ -36,7 +36,7 @@ use world_state::WorldRun;
 use super::{
     headless::APPLICATION_RUN,
     lifecycle_support::{await_mode, await_position, lifecycle_options},
-    smooth_edit::{aim_at_seam, await_saved_display, presentation, press_left, tap},
+    smooth_edit::{aim_at_seam, await_saved_display, presentation, press_left, press_right, tap},
     waiting::{WaitGuard, WaitState},
 };
 use crate::{
@@ -47,7 +47,7 @@ use crate::{
     runtime::{self, ClientRuntime, ClientWork, GROUP, ShutdownReport},
     startup::{Integrated, start},
     world_owner::WorldOwner,
-    world_switch::{self, RestartConfirmed, WorldScene, WorldSwitch},
+    world_switch::{self, RestartRequest, WorldScene, WorldSwitch},
 };
 
 const WIDTH: u32 = 128;
@@ -343,7 +343,10 @@ fn world_restart_retires_real_gpu_assets_before_new_world_draws() {
         .unwrap()
         .clone();
     let mesh_id = held.id();
-    gpu.app.world_mut().write_message(RestartConfirmed).unwrap();
+    gpu.app
+        .world_mut()
+        .write_message(RestartRequest::Confirm)
+        .unwrap();
     gpu.app.update();
     assert!(!gpu.app.world().contains_resource::<ClientSession>());
     let blank = gpu.capture_when("确认后隐藏旧世界", |_, pixels| pixels.nonblack == 0);
@@ -435,8 +438,8 @@ fn smooth_brush_changes_offscreen_pixels_after_fill_and_carve() {
     let stable = gpu.capture_when("固定视角重复读回", |_, pixels| pixels.nonblack > 50);
     assert_eq!(stable, baseline);
 
-    tap(&mut gpu.app, KeyCode::KeyB, Key::Character("b".into()));
-    tap(&mut gpu.app, KeyCode::KeyF, Key::Character("f".into()));
+    tap(&mut gpu.app, KeyCode::Digit2, Key::Character("2".into()));
+    press_right(&mut gpu.app);
     let filled_at = await_saved_display(&mut gpu.app, start, keys);
     await_mode(&mut gpu.app, options.mesher);
     let filled = gpu.capture_when("平滑填充后的地形", |_, pixels| {

@@ -315,7 +315,7 @@ fn carve_seam(
             .iter()
             .all(|sample| sample.natural.is_inside())
     );
-    tap(app, KeyCode::KeyB, Key::Character("b".into()));
+    tap(app, KeyCode::Digit2, Key::Character("2".into()));
     press_left(app);
     advance_until(app, "跨区编辑取得权威回执", |world| {
         let state = world.resource::<EditInteractionState>();

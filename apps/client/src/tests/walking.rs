@@ -23,7 +23,7 @@ use crate::{
     startup::{start, start_with_step_terrain},
     walk,
     world_owner::WorldOwner,
-    world_switch::{self, RestartConfirmed, WorldScene, WorldSwitch},
+    world_switch::{self, RestartRequest, WorldScene, WorldSwitch},
 };
 
 use super::{
@@ -172,7 +172,9 @@ fn walking_stops_at_terrain_and_restarts_from_spawn_after_session_changes() {
         .resource_mut::<ClientSession>()
         .queue_motion_at(target, character::WalkIntent::new([1.0, 0.0]).unwrap())
         .unwrap();
-    app.world_mut().write_message(RestartConfirmed).unwrap();
+    app.world_mut()
+        .write_message(RestartRequest::Confirm)
+        .unwrap();
     let reopened = await_pose(&mut app, "重开后新世界角色落地", |state| {
         state.terrain_at.run() != previous_run && state.pose.ground_normal().is_some()
     });

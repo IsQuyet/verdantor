@@ -4,6 +4,8 @@ use bevy::{
 };
 use space::{CELL_EDGE_METERS, ChunkKey, Frame, LocalVoxel, SpaceError, SpaceId, WorldPos};
 
+use crate::controls::Action;
+
 /// 相机 Transform 的解释参考系，与跨任务的 Chunk 世界身份分开。
 #[derive(Resource)]
 pub(crate) struct CameraFrame(pub Frame);
@@ -76,7 +78,6 @@ fn setup(mut commands: Commands<'_, '_>, runtime: Option<Res<'_, crate::runtime:
 #[derive(SystemParam)]
 struct NavigationInput<'w> {
     keys: Res<'w, ButtonInput<KeyCode>>,
-    buttons: Res<'w, ButtonInput<MouseButton>>,
     motion: Res<'w, AccumulatedMouseMotion>,
     policy: Res<'w, crate::input::GameInputPolicy>,
 }
@@ -94,16 +95,14 @@ fn navigate(
     }
     let NavigationInput {
         keys,
-        buttons,
         motion,
         policy,
     } = input;
     let policy = policy.into_inner();
     let keys = keys.into_inner();
-    let buttons = buttons.into_inner();
     let motion = motion.into_inner();
     let time = time.into_inner();
-    if policy.look && buttons.pressed(MouseButton::Right) {
+    if policy.look && motion.delta != Vec2::ZERO {
         let (yaw, pitch, _) = camera.rotation.to_euler(EulerRot::YXZ);
         camera.rotation = Quat::from_euler(
             EulerRot::YXZ,
@@ -116,24 +115,19 @@ fn navigate(
         return;
     }
     let mut direction = Vec3::ZERO;
-    for (key, vector) in [
-        (KeyCode::KeyW, *camera.forward()),
-        (KeyCode::KeyS, -*camera.forward()),
-        (KeyCode::KeyD, *camera.right()),
-        (KeyCode::KeyA, -*camera.right()),
-        (KeyCode::KeyE, Vec3::Y),
-        (KeyCode::Space, Vec3::Y),
-        (KeyCode::KeyQ, Vec3::NEG_Y),
+    for (action, vector) in [
+        (Action::Forward, *camera.forward()),
+        (Action::Backward, -*camera.forward()),
+        (Action::StrafeRight, *camera.right()),
+        (Action::StrafeLeft, -*camera.right()),
+        (Action::Ascend, Vec3::Y),
+        (Action::Descend, Vec3::NEG_Y),
     ] {
-        if keys.pressed(key) {
+        if action.held(keys) {
             direction += vector;
         }
     }
-    let speed = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
-        48.0
-    } else {
-        12.0
-    };
+    let speed = if Action::Boost.held(keys) { 48.0 } else { 12.0 };
     let next =
         camera.translation + direction.normalize_or_zero() * speed * time.delta_secs().min(0.1);
     match rebase(frame.0, next) {

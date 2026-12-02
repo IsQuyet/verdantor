@@ -7,7 +7,9 @@ use bevy::{
 use render::{NaturalDisplay, NaturalScene};
 use replica::{ClientSession, ClientSet, ConnectionStatus};
 
-use crate::{config::window_title, recovery::ConnectionLifecycle, smoke::SmokeRun};
+use crate::{
+    config::window_title, controls::Action, recovery::ConnectionLifecycle, smoke::SmokeRun,
+};
 
 use super::{
     demand::{apply_approved_targets, capture_view_changes, demand},
@@ -252,7 +254,7 @@ pub(super) fn monitor(
         .as_deref()
         .is_some_and(crate::world_owner::WorldOwner::is_persistent);
     let policy = input.policy.into_inner();
-    if policy.window_focused() && input.keys.into_inner().just_pressed(KeyCode::Escape) {
+    if policy.window_focused() && Action::Menu.key_pressed(input.keys.into_inner()) {
         let allow_exit = edit_state
             .as_deref_mut()
             .is_none_or(crate::edit_interaction::EditInteractionState::confirm_exit_on_save_fault);
@@ -348,14 +350,15 @@ fn update_window_title(
             title.push_str(&suffix);
         }
         if phase.is_some() && !runtime.smoke_active() {
-            use crate::world_switch::RESTART_KEY;
             use std::fmt::Write as _;
+
+            let restart = crate::controls::Action::Restart.hint();
             let action = if persistent {
                 "重开存档"
             } else {
                 "重开临时世界"
             };
-            let _ = write!(title, " — {RESTART_KEY:?} {action}");
+            let _ = write!(title, " — {restart} {action}");
         }
         title
     } else {
