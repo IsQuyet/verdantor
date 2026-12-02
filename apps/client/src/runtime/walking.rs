@@ -28,6 +28,8 @@ use super::{
 
 const INDEX_LIMIT: usize = 16;
 const BUILD_BYTES: usize = 4 * 1024 * 1024;
+// 即使松键，也在权威水位前方保留少量纯本地预测，连续推进下落。
+const IDLE_PREDICTION_TICKS: u64 = 2;
 
 pub(super) struct Walking {
     pub(super) spawn: Pose,
@@ -104,7 +106,7 @@ impl Walking {
         }
         let mut read = HashSet::new();
         let outcome = session
-            .replay_motion_stream(GROUP, |key| {
+            .replay_motion_stream(GROUP, IDLE_PREDICTION_TICKS, |key| {
                 read.insert(key);
                 self.terrain.get(&key)
             })

@@ -170,9 +170,10 @@ impl MotionState {
     fn replay<'a>(
         &mut self,
         terrain_at: Option<CommitPoint>,
+        idle_lookahead: u64,
         mut lookup: impl FnMut(ChunkKey) -> Option<&'a TerrainChunk>,
     ) -> Result<MotionReplay, MoveError> {
-        let Some(progress) = self.progress() else {
+        let Phase::Running { progress, window } = self.phase else {
             return Ok(MotionReplay::AwaitingAuthority);
         };
         let base = progress.sampled();
@@ -183,24 +184,26 @@ impl MotionState {
             return Ok(MotionReplay::AwaitingTerrain(base.terrain_at));
         }
         let mut pose = base.pose;
-        // 已结束但没有成功求解的槽不补积分；只模拟水位后的有效槽和其中的静止间隔。
-        let mut cursor = progress.through_tick().get();
-        for entry in &self.entries {
-            for tick in cursor + 1..=entry.tick.get() {
-                let intent = if tick == entry.tick.get() {
-                    entry.intent
-                } else {
-                    WalkIntent::IDLE
-                };
-                pose = match self.walker.step(pose, intent, &mut lookup)? {
-                    WalkOutcome::Resolved(pose) => pose,
-                    WalkOutcome::NotReady { key } => return Ok(MotionReplay::NotReady(key)),
-                    WalkOutcome::InitiallyIntersecting => {
-                        return Ok(MotionReplay::InitiallyIntersecting);
-                    }
-                };
-            }
-            cursor = entry.tick.get();
+        // 结束水位之前没有成功求解的槽不补积分。未来无输入的槽与宿主一样用空意图推进。
+        let through = progress.through_tick();
+        let bounded_lead = idle_lookahead
+            .min(window.get())
+            .min(u64::try_from(self.capacity.get()).unwrap_or(u64::MAX));
+        let frontier = through
+            .saturating_add(bounded_lead)
+            .max(self.entries.back().map_or(through, |entry| entry.tick));
+        let mut entries = self.entries.iter().peekable();
+        for completed in through.get()..frontier.get() {
+            let intent = entries
+                .next_if(|entry| entry.tick.get() == completed + 1)
+                .map_or(WalkIntent::IDLE, |entry| entry.intent);
+            pose = match self.walker.step(pose, intent, &mut lookup)? {
+                WalkOutcome::Resolved(pose) => pose,
+                WalkOutcome::NotReady { key } => return Ok(MotionReplay::NotReady(key)),
+                WalkOutcome::InitiallyIntersecting => {
+                    return Ok(MotionReplay::InitiallyIntersecting);
+                }
+            };
         }
         self.prediction = Some(pose);
         Ok(MotionReplay::Resolved(pose))
@@ -310,12 +313,16 @@ impl ClientSession {
 
     /// 在一个确认切点上预测尚有效的固定步；缺少几何时保留此前完整结果。
     ///
+    /// 回放覆盖在途输入，且至少从权威水位向前推演 `idle_lookahead` 步（受双方输入窗口限制）。
+    /// 无输入的未来步采用空意图，只供本地预测，不进入传输队列。
+    ///
     /// # Errors
     ///
     /// 共享行走规则未能求解时返回原诊断。
     pub fn replay_motion_stream<'a>(
         &mut self,
         group: GroupId,
+        idle_lookahead: u64,
         mut lookup: impl FnMut(ChunkKey) -> Option<&'a TerrainChunk>,
     ) -> Result<MotionReplay, MoveError> {
         let Some(motion) = &mut self.motion else {
@@ -327,7 +334,7 @@ impl ClientSession {
                 && group.replica.subscription() == view.subscription())
             .then_some(view)
         });
-        motion.replay(view.and_then(|view| view.at()), |key| {
+        motion.replay(view.and_then(|view| view.at()), idle_lookahead, |key| {
             let view = view?;
             let terrain = lookup(key)?;
             terrain

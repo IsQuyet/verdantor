@@ -299,7 +299,7 @@ fn timed_replay_skips_ended_slots_but_resolves_future_idle_gaps() {
     let stale = terrain(&client, true);
     assert_eq!(
         client
-            .replay_motion_stream(GROUP, |_| Some(&stale))
+            .replay_motion_stream(GROUP, 0, |_| Some(&stale))
             .unwrap(),
         MotionReplay::NotReady(test_key(0))
     );
@@ -316,9 +316,61 @@ fn timed_replay_skips_ended_slots_but_resolves_future_idle_gaps() {
     }
     assert_eq!(
         client
-            .replay_motion_stream(GROUP, |_| Some(&current))
+            .replay_motion_stream(GROUP, 0, |_| Some(&current))
             .unwrap(),
         MotionReplay::Resolved(expected)
+    );
+}
+
+// 离地松键后仍按空意图预测；不补已经关闭的槽，也不将预测空步发给宿主。
+#[test]
+fn released_airborne_input_keeps_predicting_idle_ticks_within_the_window() {
+    let (mut client, mut server) = confirmed_neighborhood();
+    let sampled = spawn_stream(&mut client, &mut server);
+    client
+        .queue_motion_at(stream_tick(11), WalkIntent::new([1.0, 0.0]).unwrap())
+        .unwrap();
+    let closed = stream_tick(12);
+    receive_stream(
+        &mut client,
+        &mut server,
+        MotionStream::Progress(MotionProgress::new(closed, sampled).unwrap()),
+    );
+    let current = terrain(&client, false);
+    let advance = |count| {
+        (0..count).fold(sampled.pose, |pose, _| {
+            let WalkOutcome::Resolved(next) = walker()
+                .step(pose, WalkIntent::IDLE, |_| Some(&current))
+                .unwrap()
+            else {
+                panic!("已确认的空气区应支持下落预测");
+            };
+            next
+        })
+    };
+    let expected = advance(2);
+    assert!(expected.center()[1] < sampled.pose.center()[1]);
+    assert_eq!(
+        client
+            .replay_motion_stream(GROUP, 2, |_| Some(&current))
+            .unwrap(),
+        MotionReplay::Resolved(expected)
+    );
+    assert_eq!(
+        client.replay_motion_stream(GROUP, 2, |_| None).unwrap(),
+        MotionReplay::NotReady(test_key(0))
+    );
+    assert_eq!(client.motion_prediction(), Some(expected));
+    assert_eq!(
+        client
+            .replay_motion_stream(GROUP, u64::MAX, |_| Some(&current))
+            .unwrap(),
+        MotionReplay::Resolved(advance(4))
+    );
+    client.send();
+    assert_eq!(
+        server.try_receive(receive_limits()),
+        Err(ReceiveError::Empty)
     );
 }
 
@@ -331,7 +383,7 @@ fn newer_pose_cut_keeps_the_previous_prediction_until_the_terrain_is_confirmed()
     client.queue_motion_at(stream_tick(11), walking).unwrap();
     let current = terrain(&client, false);
     let MotionReplay::Resolved(previous) = client
-        .replay_motion_stream(GROUP, |_| Some(&current))
+        .replay_motion_stream(GROUP, 0, |_| Some(&current))
         .unwrap()
     else {
         panic!("确认几何应能完整回放");
@@ -349,7 +401,7 @@ fn newer_pose_cut_keeps_the_previous_prediction_until_the_terrain_is_confirmed()
     );
     assert_eq!(
         client
-            .replay_motion_stream(GROUP, |_| panic!("采用切点前不得查询几何"))
+            .replay_motion_stream(GROUP, 0, |_| panic!("采用切点前不得查询几何"))
             .unwrap(),
         MotionReplay::AwaitingTerrain(ahead)
     );
