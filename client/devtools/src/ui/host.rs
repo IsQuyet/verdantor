@@ -12,7 +12,10 @@ use bevy_egui::{
 
 use super::super::{
     clock::{DiagnosticsControl, FrameClock},
-    contract::{PrimaryGameCamera, ProjectGameInput, UiInputCapture, UiInputRouting},
+    contract::{
+        CollectDeveloperInput, MeshSelection, PrimaryGameCamera, ProjectGameInput, UiInputCapture,
+        UiInputRouting,
+    },
     model::Telemetry,
     observation::UiObservation,
     state::{PointerOrigin, SavedGameCamera, UiActions, WorkspaceState},
@@ -45,6 +48,7 @@ pub(crate) fn install(app: &mut App, initially_open: bool) {
         .add_systems(
             PreUpdate,
             update_workspace
+                .in_set(CollectDeveloperInput)
                 .after(EguiPreUpdateSet::BeginPass)
                 .before(ProjectGameInput),
         );
@@ -106,6 +110,7 @@ struct WorkspaceParams<'w, 's> {
     routing: ResMut<'w, UiInputRouting>,
     failure: Local<'s, Option<&'static str>>,
     actions: ResMut<'w, UiActions>,
+    mesh: Option<ResMut<'w, MeshSelection>>,
     control: ResMut<'w, DiagnosticsControl>,
 }
 
@@ -176,6 +181,7 @@ fn update_workspace_inner(params: &mut WorkspaceParams<'_, '_>) -> Option<bool> 
         &mut params.state,
         &mut params.telemetry,
         &mut params.actions,
+        params.mesh.as_deref_mut(),
     ));
     if window.focused {
         route_escape(
@@ -240,6 +246,7 @@ fn render_workspace_frame(
     state: &mut WorkspaceState,
     telemetry: &mut Telemetry,
     actions: &mut UiActions,
+    mesh: Option<&mut MeshSelection>,
 ) -> egui::FullOutput {
     let mut frame_actions = FrameActions::default();
     let output = ctx.run_ui(input, |root| {
@@ -247,10 +254,13 @@ fn render_workspace_frame(
         state.game_rect = None;
         state.game_press = None;
         if state.open {
-            draw_workspace(root, state, telemetry, &mut frame_actions);
+            draw_workspace(root, state, telemetry, mesh.as_deref(), &mut frame_actions);
         }
     });
     apply_frame_actions(state, telemetry, actions, &frame_actions);
+    if let (Some(mesh), Some(mode)) = (mesh, frame_actions.mesh) {
+        mesh.request(mode);
+    }
     output
 }
 

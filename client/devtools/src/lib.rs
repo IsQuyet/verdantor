@@ -20,7 +20,8 @@ mod ui;
 
 pub use clock::{DiagnosticsSet, FrameStamp};
 pub use contract::{
-    PrimaryGameCamera, ProjectGameInput, TelemetrySource, UiInputCapture, UiInputRouting,
+    CollectDeveloperInput, MeshSelection, PrimaryGameCamera, ProjectGameInput, TelemetrySource,
+    UiInputCapture, UiInputRouting,
 };
 pub use model::{
     ContextFact, CpuFrame, CpuMetric, FRAME_HISTORY, FlowSnapshot, FrameContext, FrameId,

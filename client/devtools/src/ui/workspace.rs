@@ -1,7 +1,9 @@
 use bevy_egui::egui;
 use egui_dock::{DockArea, TabViewer};
+use render::NaturalView;
 
 use super::super::{
+    contract::MeshSelection,
     model::{CpuMetric, Reading, Telemetry, Unavailable},
     state::{ToolTab, UiActions, WorkspaceState},
 };
@@ -19,6 +21,7 @@ pub(super) struct FrameActions {
     pub open_tab: Option<ToolTab>,
     pub close: bool,
     pub export_report: bool,
+    pub mesh: Option<NaturalView>,
 }
 
 pub(super) fn apply_frame_actions(
@@ -51,6 +54,7 @@ pub(super) fn draw_workspace(
     root: &mut egui::Ui,
     state: &mut WorkspaceState,
     telemetry: &Telemetry,
+    mesh: Option<&MeshSelection>,
     actions: &mut FrameActions,
 ) {
     egui::Panel::top("developer_menu").show(root, |ui| {
@@ -74,6 +78,18 @@ pub(super) fn draw_workspace(
                     }
                 }
             });
+            if let Some(mesh) = mesh {
+                ui.menu_button("Mesher", |ui| {
+                    ui.add_enabled_ui(mesh.current.is_some(), |ui| {
+                        for &(label, mode) in &mesh.choices {
+                            if ui.selectable_label(mesh.current == Some(mode), label).clicked() {
+                                actions.mesh = Some(mode);
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+            }
             ui.menu_button("Telemetry", |ui| {
                 let mut frozen = state.frozen.is_some();
                 if ui
@@ -257,7 +273,7 @@ mod tests {
         ctx.run_ui(test_raw_input(pointer), |root| {
             state.game_rect = None;
             state.game_press = None;
-            draw_workspace(root, state, telemetry, actions);
+            draw_workspace(root, state, telemetry, None, actions);
         })
     }
 
@@ -299,7 +315,7 @@ mod tests {
         let mut frame_actions = FrameActions::default();
         let mut passes = 0;
         let output = ctx.run_ui(test_raw_input(egui::Pos2::ZERO), |root| {
-            draw_workspace(root, &mut state, &telemetry, &mut frame_actions);
+            draw_workspace(root, &mut state, &telemetry, None, &mut frame_actions);
             frame_actions.freeze = true;
             frame_actions.export_report = true;
             passes += 1;
