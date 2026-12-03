@@ -1,5 +1,5 @@
 use parry3d_f64::math::Vector;
-use space::{CHUNK_EDGE_I32, Frame, LocalChunk, SpaceError};
+use space::{CHUNK_EDGE_I32, Frame, LocalChunk, floor_to_i32};
 
 use crate::QueryError;
 
@@ -96,16 +96,5 @@ impl Window {
 }
 
 pub(crate) fn grid(coords: Vector) -> Result<[i32; 3], QueryError> {
-    let floored = coords.floor();
-    if !floored.is_finite()
-        || floored.min_element() < f64::from(i32::MIN)
-        || floored.max_element() > f64::from(i32::MAX)
-    {
-        return Err(SpaceError::LocalOutOfRange.into());
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "分量已经取整并已核对 i32 范围"
-    )]
-    Ok(floored.to_array().map(|value| value as i32))
+    floor_to_i32(coords.to_array()).map_err(QueryError::Space)
 }

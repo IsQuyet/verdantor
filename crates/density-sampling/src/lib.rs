@@ -1,7 +1,35 @@
-use space::{ChunkKey, Frame, LocalVoxel, WorldPos};
-use voxel::{ChunkIndex, InterpolationCell, Lookup, MissingSample, NaturalSample};
+//! 在冻结自然场中按空间坐标读取密度与解析梯度。
 
-use crate::{QueryError, bounds};
+use std::fmt;
+
+use space::{ChunkKey, Frame, LocalVoxel, SpaceError, WorldPos, floor_to_i32};
+use voxel::{InterpolationCell, Lookup, MissingSample, NaturalSample};
+
+/// 自然场采样的输入或空间转换失败。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DensitySamplingError {
+    /// 插值输入不满足体素插值合同。
+    InvalidInput,
+    /// 局部格超出整数范围或对应世界位置越界。
+    Space(SpaceError),
+}
+
+impl fmt::Display for DensitySamplingError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput => formatter.write_str("无效的自然场采样输入"),
+            Self::Space(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for DensitySamplingError {}
+
+impl From<SpaceError> for DensitySamplingError {
+    fn from(error: SpaceError) -> Self {
+        Self::Space(error)
+    }
+}
 
 /// 在冻结自然场中查询位置的结果。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,16 +52,17 @@ pub enum DensityResult {
 ///
 /// # Errors
 ///
-/// 位置非有限，或所属格在参考系或世界范围外时返回错误。
+/// 位置非有限或超出 `i32` 局部格范围、所属格在世界范围外时返回空间错误；
+/// 插值输入不符合体素合同则返回 [`DensitySamplingError::InvalidInput`]。
 pub fn sample_density(
     frame: Frame,
     point: [f64; 3],
     lookup: impl FnMut(WorldPos) -> Lookup<NaturalSample>,
-) -> Result<DensityResult, QueryError> {
-    let voxel = bounds::grid(point.into())?;
+) -> Result<DensityResult, DensitySamplingError> {
+    let voxel = floor_to_i32(point)?;
     let world = frame.to_world_voxel(LocalVoxel(voxel))?;
     let root = ChunkKey::containing(world);
-    let relative = ChunkIndex::containing(world).coords().map(i32::from);
+    let relative = voxel::ChunkIndex::containing(world).coords().map(i32::from);
     // 先用整数确定合法格和 Chunk，剩余分数才参与格心换算。
     let centered =
         std::array::from_fn::<_, 3, _>(|axis| point[axis] - f64::from(voxel[axis]) - 0.5);
@@ -45,6 +74,6 @@ pub fn sample_density(
     };
     let (density, gradient) = cell
         .density_and_gradient_at(fraction)
-        .map_err(|_| QueryError::InvalidInput)?;
+        .map_err(|_| DensitySamplingError::InvalidInput)?;
     Ok(DensityResult::Sampled { density, gradient })
 }

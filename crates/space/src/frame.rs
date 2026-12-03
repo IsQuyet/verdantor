@@ -1,5 +1,24 @@
 use crate::{ChunkKey, Coord, SpaceError, WorldPos};
 
+/// 对三个坐标分别向下取整，并在结果超出 `i32` 时拒绝转换。
+///
+/// # Errors
+///
+/// 任一坐标取整后非有限或超出 `i32` 范围时返回 [`SpaceError::LocalOutOfRange`]。
+pub fn floor_to_i32(coords: [f64; 3]) -> Result<[i32; 3], SpaceError> {
+    let floored = coords.map(f64::floor);
+    if floored.iter().any(|value| {
+        !value.is_finite() || *value < f64::from(i32::MIN) || *value > f64::from(i32::MAX)
+    }) {
+        return Err(SpaceError::LocalOutOfRange);
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "分量已经取整并已核对 i32 范围"
+    )]
+    Ok(floored.map(|value| value as i32))
+}
+
 /// 某个参考系内的格坐标，单位是 L0 格。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LocalVoxel(pub [i32; 3]);
@@ -187,6 +206,24 @@ mod tests {
         assert_eq!(
             a.rebase_chunk(LocalChunk([0; 3]), b),
             Err(SpaceError::SpaceMismatch)
+        );
+    }
+
+    // 通用坐标转换向下取整并拒绝非有限或超出 i32 范围的结果。
+    #[test]
+    fn floor_to_i32_checks_the_floored_coordinate_range() {
+        assert_eq!(floor_to_i32([-0.25, 1.99, 0.0]), Ok([-1, 1, 0]));
+        assert_eq!(
+            floor_to_i32([f64::from(i32::MIN), f64::from(i32::MAX), 0.0]),
+            Ok([i32::MIN, i32::MAX, 0])
+        );
+        assert_eq!(
+            floor_to_i32([f64::from(i32::MAX) + 1.0, 0.0, 0.0]),
+            Err(SpaceError::LocalOutOfRange)
+        );
+        assert_eq!(
+            floor_to_i32([0.0, f64::INFINITY, 0.0]),
+            Err(SpaceError::LocalOutOfRange)
         );
     }
 

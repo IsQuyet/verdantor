@@ -1,6 +1,6 @@
-//! 自然场连续采样的跨区块、参考系与世界边界合同。
+//! 冻结自然场连续采样的跨区块、参考系与世界边界合同。
 
-use query::{DensityResult, QueryError, sample_density};
+use density_sampling::{DensityResult, DensitySamplingError, sample_density};
 use space::{ChunkKey, Frame, SpaceError, SpaceId, WorldPos};
 use voxel::{Lookup, MissingSample, NaturalId, NaturalSample};
 
@@ -73,12 +73,12 @@ fn world_edge_extension_flattens_only_the_normal_derivative() {
     })
     .unwrap();
     assert_density(result, 112.0, [0.0, 64.0, 0.0]);
-    assert!(matches!(
+    assert_eq!(
         sample_density(frame, [-0.25, 0.75, 0.75], |_| panic!(
             "非法位置不得读取自然场"
         )),
-        Err(QueryError::Space(SpaceError::CoordinateOverflow))
-    ));
+        Err(DensitySamplingError::Space(SpaceError::CoordinateOverflow))
+    );
 }
 
 // 格心处由正轴一侧求导，非有限坐标在调用世界读取前被拒绝。
@@ -95,5 +95,14 @@ fn exact_lattice_plane_uses_the_positive_side_derivative() {
     })
     .unwrap();
     assert_density(result, 96.0, [64.0, 0.0, 0.0]);
-    assert!(sample_density(frame, [0.0, f64::NAN, 0.0], |_| panic!("无效输入不得采样")).is_err());
+    assert_eq!(
+        sample_density(frame, [0.0, f64::NAN, 0.0], |_| panic!("无效输入不得采样")),
+        Err(DensitySamplingError::Space(SpaceError::LocalOutOfRange))
+    );
+    assert_eq!(
+        sample_density(frame, [f64::from(i32::MAX) + 1.0, 0.0, 0.0], |_| panic!(
+            "超出局部格范围不得采样"
+        )),
+        Err(DensitySamplingError::Space(SpaceError::LocalOutOfRange))
+    );
 }

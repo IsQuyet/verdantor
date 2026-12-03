@@ -11,6 +11,7 @@ members = [
     "crates/compute",
     "crates/content",
     "crates/content-io",
+    "crates/density-sampling",
     "crates/edit",
     "crates/interaction",
     "crates/mesh",

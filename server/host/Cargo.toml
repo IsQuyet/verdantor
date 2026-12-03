@@ -28,6 +28,7 @@ bevy_ecs.workspace = true
 character = { path = "../../crates/character" }
 compute = { path = "../../crates/compute" }
 crossbeam-channel.workspace = true
+density-sampling = { path = "../../crates/density-sampling" }
 edit = { path = "../../crates/edit" }
 interaction = { path = "../../crates/interaction" }
 mesh = { path = "../../crates/mesh" }

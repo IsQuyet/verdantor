@@ -1,0 +1,15 @@
+[package]
+name = "density-sampling"
+description = "Verdantor 冻结自然场的密度与梯度采样"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+space = { path = "../space" }
+voxel = { path = "../voxel" }
+
+[lints]
+workspace = true

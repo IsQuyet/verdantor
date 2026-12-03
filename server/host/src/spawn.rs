@@ -1,5 +1,6 @@
 use character::{LandingOutcome, MoveError, Pose, Walker};
-use query::{DensityResult, QueryError, TerrainChunk, sample_density};
+use density_sampling::{DensityResult, DensitySamplingError, sample_density};
+use query::{QueryError, TerrainChunk};
 use space::ChunkKey;
 use voxel::{Lookup, NaturalSample};
 use world::Residency;
@@ -87,7 +88,7 @@ fn density<G: Generator + 'static>(
     world: &Residency<G>,
     pose: &Pose,
     allows: &dyn Fn(ChunkKey) -> bool,
-) -> Result<DensityResult, QueryError> {
+) -> Result<DensityResult, MoveError> {
     sample_density(pose.frame(), pose.center(), |pos| {
         if !allows(ChunkKey::containing(pos)) {
             return Lookup::NotResident;
@@ -96,5 +97,9 @@ fn density<G: Generator + 'static>(
             Lookup::Known(sample) => Lookup::Known(sample.sample().natural),
             Lookup::NotResident => Lookup::NotResident,
         }
+    })
+    .map_err(|error| match error {
+        DensitySamplingError::InvalidInput => MoveError::Terrain(QueryError::InvalidInput),
+        DensitySamplingError::Space(error) => MoveError::Terrain(QueryError::Space(error)),
     })
 }
