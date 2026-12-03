@@ -4,6 +4,7 @@ use std::{
     num::NonZeroUsize,
     sync::{Arc, Condvar, Mutex, PoisonError, mpsc},
     thread::{self, ThreadId},
+    time::Instant,
 };
 
 use compute::{ComputeExecutor, ComputeTask, SubmitRejected, TaskEvent, TaskInput};
@@ -124,7 +125,17 @@ fn execution_and_unconsumed_results_hold_capacity_and_rejection_preserves_input(
     assert_eq!(input.key(), 22);
     assert_eq!(input.into_task().id, 2);
     assert_eq!(executor.accepted(), 1);
+    assert_eq!(executor.queued_results(), 0);
     drop(release);
+    let started = Instant::now();
+    while executor.queued_results() == 0 {
+        assert!(
+            started.elapsed() < COMPLETION_TIMEOUT,
+            "任务完成后应出现未消费的回报"
+        );
+        thread::yield_now();
+    }
+    assert_eq!(executor.queued_results(), 1);
     assert_eq!(executor.remaining(), 0);
     let TaskEvent::Completed { key, output } = receive(&executor) else {
         panic!("正常计算");
@@ -134,6 +145,7 @@ fn execution_and_unconsumed_results_hold_capacity_and_rejection_preserves_input(
     assert!(!output.cancelled);
     assert_ne!(output.thread, thread::current().id());
     assert_eq!(executor.accepted(), 0);
+    assert_eq!(executor.queued_results(), 0);
     executor.try_submit(TaskInput::new(33, job(3))).unwrap();
     let TaskEvent::Completed { output, .. } = receive(&executor) else {
         panic!("缓冲复用");

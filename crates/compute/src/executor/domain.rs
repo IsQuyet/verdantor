@@ -152,6 +152,12 @@ impl<K: Copy + Send + 'static, T: ComputeTask> ComputeExecutor<K, T> {
         self.state.accepted()
     }
 
+    /// 此刻已进入回报队列、尚待消费的数量，用于区分计算与交付积压。
+    #[must_use]
+    pub fn queued_results(&self) -> usize {
+        self.receiver.len()
+    }
+
     /// 当前可接纳任务数，致命故障后为零。
     #[must_use]
     pub fn remaining(&self) -> usize {
