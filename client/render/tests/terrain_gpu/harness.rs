@@ -328,7 +328,19 @@ impl GpuHarness {
         }
         await_display(&mut self.app, root, view);
         let ticket = display_record(&self.app, root).ticket();
-        let progress = advance_scene(&mut self.app, Frame::from(root), scene_budget());
+        let deadline = Instant::now() + GPU_WAIT;
+        let progress = loop {
+            let progress = advance_scene(&mut self.app, Frame::from(root), scene_budget());
+            if progress.installed != 0 {
+                break progress;
+            }
+            let stats = self.app.world().resource::<NaturalScene>().stats();
+            assert!(
+                Instant::now() < deadline,
+                "自然场景打包或安装超时：{stats:?}"
+            );
+            thread::sleep(Duration::from_millis(1));
+        };
         assert_eq!(progress.installed, 1, "自然场景必须安装当前 CPU 网格");
         assert_eq!(
             self.app
