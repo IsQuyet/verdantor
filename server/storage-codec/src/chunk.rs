@@ -6,10 +6,13 @@ use voxel::{
 use super::{CodecError, Result, density, palette, wire::Reader};
 
 const VERSION: u8 = 1;
-pub(crate) const COLUMNS: [ColumnKind; 3] =
-    [ColumnKind::Natural, ColumnKind::Block, ColumnKind::Liquid];
+/// 存档中按固定顺序编码的三种差异列。
+pub const COLUMNS: [ColumnKind; 3] = [ColumnKind::Natural, ColumnKind::Block, ColumnKind::Liquid];
 
-pub(crate) fn update_schema(hash: &mut blake3::Hasher) {
+/// 将差异列编码规则纳入存档格式指纹。
+///
+/// 调用方应在格式指纹中保持固定调用顺序，并负责其余存档模式的版本管理。
+pub fn update_schema(hash: &mut blake3::Hasher) {
     hash.update(b"chunk-column:version-u8,mask-u64le,brick-xyz-fastest;natural-only-density;record:blake3,zstd\0");
     hash.update(&[VERSION, space::CHUNK_LEVEL, space::BRICK_LEVEL]);
     for column in COLUMNS {
@@ -20,22 +23,35 @@ pub(crate) fn update_schema(hash: &mut blake3::Hasher) {
     hash.update(super::history::SCHEMA);
 }
 
-pub(crate) trait Numbering {
+/// 在运行时列编号与持久化编号之间转换。
+pub trait Numbering {
+    /// 返回运行时编号对应的持久化编号。
     fn persistent(&self, column: ColumnKind, runtime: u16) -> Option<u32>;
+
+    /// 返回持久化编号对应的运行时编号。
     fn runtime(&self, column: ColumnKind, persistent: u32) -> Option<u16>;
 }
 
-pub(crate) struct Delta<'a> {
-    pub(crate) masks: [u64; 3],
+/// 基线与当前区块之间的三列差异视图。
+pub struct Delta<'a> {
+    masks: [u64; 3],
     after: &'a ChunkData,
 }
 
 impl<'a> Delta<'a> {
-    pub(crate) fn between(base: &ChunkData, after: &'a ChunkData) -> Self {
+    /// 根据当前数据相对于基线计算差异列掩码。
+    #[must_use]
+    pub fn between(base: &ChunkData, after: &'a ChunkData) -> Self {
         Self {
             masks: after.differing_bricks(base),
             after,
         }
+    }
+
+    /// 返回自然、方块、液体三列各自的差异 Brick 位图。
+    #[must_use]
+    pub const fn masks(&self) -> [u64; 3] {
+        self.masks
     }
 
     #[cfg(test)]
@@ -55,7 +71,14 @@ impl<'a> Delta<'a> {
         encode_column(self.after, column, self.masks[column.index()], numbering)
     }
 
-    pub(crate) fn column(
+    /// 编码指定列的差异载荷；该列与基线相同时返回 `None`。
+    ///
+    /// 编码字节包含版本前缀，编号不可映射时返回相应错误。
+    ///
+    /// # Errors
+    ///
+    /// 当前区块中的编号无法映射为持久化编号时返回错误。
+    pub fn column(
         &self,
         column: ColumnKind,
         numbering: &impl Numbering,
@@ -71,7 +94,15 @@ impl<'a> Delta<'a> {
     }
 }
 
-pub(crate) fn apply_columns(
+/// 将最多三列的差异载荷应用到基线，并拒绝非规范编码。
+///
+/// 每个载荷均须包含受支持的列版本。输入顺序固定为 [`COLUMNS`] 的顺序，
+/// 缺失列保持基线内容。
+///
+/// # Errors
+///
+/// 当载荷截断、字段多余、版本不受支持、编号缺失或编码不规范时返回错误。
+pub fn apply_columns(
     base: &ChunkData,
     columns: [Option<&[u8]>; 3],
     numbering: &impl Numbering,
@@ -225,7 +256,7 @@ fn decode_brick(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::{seal, unseal};
+    use crate::{seal, unseal};
     use voxel::{BrickIndex, ChunkIndex, IdEncoding, VoxelSample};
 
     struct Numbers;

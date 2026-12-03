@@ -5,12 +5,10 @@ use std::{
 
 use content::{BlockState, CompiledContent, LiquidForm, LiquidState, QuarterTurn, StableName};
 use rusqlite::{Transaction, params};
+use storage_codec::{COLUMNS, Numbering};
 use voxel::{ColumnKind, LiquidId};
 
-use crate::{
-    StorageError,
-    codec::{COLUMNS, Numbering},
-};
+use crate::StorageError;
 
 const TURNS: [QuarterTurn; 4] = [
     QuarterTurn::R0,

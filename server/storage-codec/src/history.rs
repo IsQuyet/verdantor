@@ -6,7 +6,8 @@ use super::{COLUMNS, CodecError, Result, wire::Reader};
 pub(super) const SCHEMA: &[u8] =
     b"history:min-u64le,three-u64le-masks,selected-u64le-column-slot-order";
 
-pub(crate) fn encode(changes: &BrickChanges) -> Vec<u8> {
+/// 将逐列 Brick 提交历史编码为规范字节。
+pub fn encode(changes: &BrickChanges) -> Vec<u8> {
     let values = COLUMNS.map(|column| {
         let mut values = [0; BRICKS_PER_CHUNK];
         for (value, brick) in values.iter_mut().zip(BrickPosition::all()) {
@@ -38,7 +39,12 @@ pub(crate) fn encode(changes: &BrickChanges) -> Vec<u8> {
     bytes
 }
 
-pub(crate) fn decode(bytes: &[u8], changed: u64) -> Result<BrickChanges> {
+/// 解码历史并校验其所有序号均不超过已确认的变化切点。
+///
+/// # Errors
+///
+/// 输入截断、尾随字节、非规范掩码或超出切点的序号会返回错误。
+pub fn decode(bytes: &[u8], changed: u64) -> Result<BrickChanges> {
     let mut reader = Reader::new(bytes);
     let minimum = u64::from_le_bytes(reader.array()?);
     let mut masks = [0; 3];

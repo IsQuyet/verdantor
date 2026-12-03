@@ -8,13 +8,11 @@ use world_state::{
     BrickChanges, ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch,
 };
 
-use crate::{
-    BaselineProvider, StorageError,
-    codec::{
-        COLUMNS, Delta, Numbering, apply_columns, decode_history, encode_history, seal, unseal,
-    },
-    identity::Source,
+use storage_codec::{
+    COLUMNS, Delta, Numbering, apply_columns, decode_history, encode_history, seal, unseal,
 };
+
+use crate::{BaselineProvider, StorageError, identity::Source};
 
 use super::{Numbers, read_point, set_saved};
 
@@ -336,7 +334,7 @@ fn prepare(
     }
     let delta = Delta::between(baseline.data(), snapshot.data().data());
     let versions = snapshot.column_versions().map(ColumnVersion::value);
-    let presence = presence_mask(delta.masks.map(|mask| mask != 0));
+    let presence = presence_mask(delta.masks().map(|mask| mask != 0));
     let mut deltas = std::array::from_fn(|_| DeltaWrite::Keep);
     for column in COLUMNS {
         let i = column.index();

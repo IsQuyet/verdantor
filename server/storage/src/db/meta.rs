@@ -23,7 +23,7 @@ fn format_fingerprint() -> [u8; 32] {
     hash.update(b"Verdantor.WorldStore.Format\0");
     hash.update(&FORMAT_VERSION.to_le_bytes());
     hash.update(include_bytes!("schema.sql"));
-    crate::codec::update_schema(&mut hash);
+    storage_codec::update_schema(&mut hash);
     region::update_schema(&mut hash);
     *hash.finalize().as_bytes()
 }

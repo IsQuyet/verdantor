@@ -92,11 +92,13 @@ pub enum StorageError {
     CheckpointBusy,
 }
 
-impl From<crate::codec::CodecError> for StorageError {
-    fn from(error: crate::codec::CodecError) -> Self {
+impl From<storage_codec::CodecError> for StorageError {
+    fn from(error: storage_codec::CodecError) -> Self {
         match error {
-            crate::codec::CodecError::Compression(error) => Self::Io(error),
-            crate::codec::CodecError::Version { found } => Self::UnsupportedColumnVersion { found },
+            storage_codec::CodecError::Compression(error) => Self::Io(error),
+            storage_codec::CodecError::Version { found } => {
+                Self::UnsupportedColumnVersion { found }
+            }
             other => Self::InvalidColumn(other.to_string()),
         }
     }

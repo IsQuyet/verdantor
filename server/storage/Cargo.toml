@@ -12,6 +12,7 @@ blake3.workspace = true
 content = { path = "../../crates/content" }
 rusqlite.workspace = true
 space = { path = "../../crates/space" }
+storage-codec = { path = "../storage-codec" }
 thiserror.workspace = true
 uuid.workspace = true
 voxel = { path = "../../crates/voxel" }

@@ -1,6 +1,5 @@
 //! 世界级 `SQLite` 耐久存档、从生成基线恢复的体素列，以及异步单写者。
 
-mod codec;
 mod db;
 mod error;
 mod identity;

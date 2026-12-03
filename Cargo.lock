@@ -5040,9 +5040,22 @@ dependencies = [
  "content",
  "rusqlite",
  "space",
+ "storage-codec",
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
+ "voxel",
+ "world-state",
+ "zstd",
+]
+
+[[package]]
+name = "storage-codec"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "space",
+ "thiserror 2.0.21",
  "voxel",
  "world-state",
  "zstd",
