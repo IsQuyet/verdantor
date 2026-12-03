@@ -13,7 +13,7 @@ use terrain_display::NaturalDisplay;
 
 use crate::{
     camera::FlyCamera,
-    config::{ContentInput, Options},
+    config::{ContentInput, MESHERS, Options},
     runtime::ClientRuntime,
 };
 
@@ -91,14 +91,26 @@ fn sampled_nanoseconds(values: &[u64]) -> serde_json::Value {
     })
 }
 
-// 固定墙钟时隙，不用 update+sleep(1ms) 冒充实时帧率，也不在超期后突发补帧。
+// 备选 MC 仍能独立完成固定路线采样并按顺序关闭流水。
 #[test]
 #[ignore = "显式运行128m MC固定节奏无头采样，成功仅表示测量完成，不表示性能达标"]
+fn headless_128m_mc_paced_flow() {
+    sample_paced_flow(Some("mc"));
+}
+
+// 默认 SN 沿同一轨迹、视距和采样合同完成流水观测。
+#[test]
+#[ignore = "显式运行128m默认 SN 固定节奏无头采样，成功仅表示测量完成，不表示性能达标"]
+fn headless_128m_sn_paced_flow() {
+    sample_paced_flow(None);
+}
+
+// 固定墙钟时隙，不用 update+sleep(1ms) 冒充实时帧率，也不在超期后突发补帧。
 #[expect(
     clippy::too_many_lines,
     reason = "同一应用的四段时隙采样与池外关闭保留在一个测试作用域，避免失败清理顺序分散"
 )]
-fn headless_128m_mc_paced_flow() {
+fn sample_paced_flow(mesher: Option<&str>) {
     use devtools::{CpuMetric, Telemetry, WorkTotals, WorkWindow};
 
     let parameter = |name: &str, default: u64| -> u64 {
@@ -120,10 +132,16 @@ fn headless_128m_mc_paced_flow() {
     let _application = APPLICATION_RUN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut options =
-        Options::parse(["--view-distance", "128", "--mesher", "mc"].map(OsString::from))
-            .unwrap()
-            .unwrap();
+    let args = ["--view-distance", "128"]
+        .into_iter()
+        .chain(mesher.into_iter().flat_map(|name| ["--mesher", name]));
+    let mut options = Options::parse(args.map(OsString::from)).unwrap().unwrap();
+    let mode = MESHERS
+        .iter()
+        .find(|choice| choice.mode == options.mesher)
+        .unwrap()
+        .name;
+    assert_eq!(mode, mesher.unwrap_or("sn"));
     options.content = ContentInput::Packs(vec![
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../content/verdantor.base"),
     ]);
@@ -244,7 +262,7 @@ fn headless_128m_mc_paced_flow() {
     println!(
         "DEVTOOLS_PACED_FLOW {}",
         serde_json::json!({
-            "schema_version": 1, "kind": "paced_headless_flow", "mode": "mc", "meters": 128,
+            "schema_version": 1, "kind": "paced_headless_flow", "mode": mode, "meters": 128,
             "target_hz": hz, "speed_meters_per_second": 12, "elapsed_seconds": elapsed.as_secs_f64(),
             "render_device": false, "gpu_time": null, "vram": null,
             "scope": "real host/replica/display/CPU scene-asset pipeline; no GPU/present; completion is not a performance pass",
