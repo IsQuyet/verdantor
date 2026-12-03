@@ -139,7 +139,7 @@ fn client_predicts_buffered_steps_and_converges_to_the_running_host() {
             session.queue_motion_at(tick, intent).unwrap();
         }
         let replay = session
-            .replay_motion_stream(VIEW_GROUP, |key| (key == root).then_some(&terrain))
+            .replay_motion_stream(VIEW_GROUP, 0, |key| (key == root).then_some(&terrain))
             .unwrap();
         let MotionReplay::Resolved(pose) = replay else {
             panic!("已确认地形应能完成预测：{replay:?}");
@@ -160,7 +160,7 @@ fn client_predicts_buffered_steps_and_converges_to_the_running_host() {
     let mut session = app.world_mut().resource_mut::<ClientSession>();
     assert_eq!(
         session
-            .replay_motion_stream(VIEW_GROUP, |_| panic!("无有效未来输入时不应查询新几何"))
+            .replay_motion_stream(VIEW_GROUP, 0, |_| panic!("无有效未来输入时不应查询新几何"))
             .unwrap(),
         MotionReplay::Resolved(sampled.pose)
     );
