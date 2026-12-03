@@ -13,6 +13,8 @@ mod prediction_gpu;
 #[cfg(feature = "profiling")]
 mod profiling;
 mod reconnection;
+#[cfg(all(windows, feature = "telemetry"))]
+mod resource_usage;
 mod smooth_edit;
 mod support;
 pub(crate) mod terrain;

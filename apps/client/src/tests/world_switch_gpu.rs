@@ -21,6 +21,7 @@ use bevy::{
         render_asset::RenderAssets,
         render_resource::{CachedPipelineState, PipelineCache, TextureFormat},
         renderer::RenderDevice,
+        settings::RenderCreation,
         view::screenshot::{Screenshot, ScreenshotCaptured},
     },
     window::{ExitCondition, PrimaryWindow},
@@ -72,7 +73,7 @@ pub(super) struct RestartGpu {
     target: Handle<Image>,
 }
 
-fn offscreen_app() -> App {
+pub(super) fn offscreen_app(render_creation: RenderCreation) -> App {
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
@@ -82,6 +83,7 @@ fn offscreen_app() -> App {
                 ..default()
             })
             .set(RenderPlugin {
+                render_creation,
                 synchronous_pipeline_compilation: true,
                 ..default()
             })
@@ -126,7 +128,7 @@ impl RestartGpu {
                 ..
             },
         ) = start(options).unwrap();
-        let mut app = offscreen_app();
+        let mut app = offscreen_app(RenderCreation::default());
         let device_limits = app.world().resource::<RenderDevice>().limits();
         let limits = ContentGpuLimits::new(
             NonZeroUsize::try_from(CONTENT_GPU_BYTES).unwrap(),

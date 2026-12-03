@@ -211,7 +211,7 @@ fn run_app(
     }
 }
 
-fn prepare_content_gpu(
+pub(crate) fn prepare_content_gpu(
     mut commands: Commands<'_, '_>,
     device: Res<'_, RenderDevice>,
     mut runtime: ResMut<'_, ClientRuntime>,
@@ -237,7 +237,7 @@ fn prepare_content_gpu(
     }
 }
 
-fn lighting(mut commands: Commands<'_, '_>) {
+pub(crate) fn lighting(mut commands: Commands<'_, '_>) {
     commands.spawn((
         DirectionalLight {
             illuminance: 15_000.0,
