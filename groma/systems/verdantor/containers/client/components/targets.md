@@ -1,14 +1,16 @@
 ---
 type: C4 Component
-title: 显示目标消费
+title: CPU 地形显示
 status: stable
 groma:
   id: targets
   parent: client
   code:
     - scanner: rust
-      file: client/render/src/display/targets.rs
-description: 替换显示组输入并刷新受影响的显示条目。
+      file: client/terrain-display/src/display/targets.rs
+    - scanner: rust
+      file: client/terrain-display/src/lib.rs
+description: 按区块需求和冻结视图派生可提交的地形记录。
 ---
 
-校验退役故障和会话运行身份。全量重查覆盖整个显示组；局部变化通过反向依赖索引定位受影响的目标。
+接收已获准的显示范围、确认数据与预测覆盖。局部变化按记录的实际邻域依赖使显示结果失效；有界后台工作交回带票号和来源的几何。场景采用前还会核对显示实例与当前来源。

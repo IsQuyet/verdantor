@@ -18,3 +18,4 @@ description: 把视图变化交给获准的显示范围。
 | Source | Target | Description | Technology |
 | --- | --- | --- | --- |
 | [apps/client/src/runtime/demand.rs](../../../../../../apps/client/src/runtime/demand.rs) | [client/render/src/display/targets.rs](../../../../../../client/render/src/display/targets.rs) | 交接显示输入和目标 | NaturalDisplay |
+| [apps/client/src/runtime/demand.rs](../../../../../../apps/client/src/runtime/demand.rs) | [client/terrain-display/src/display/targets.rs](../../../../../../client/terrain-display/src/display/targets.rs) | 交接显示输入和目标 | NaturalDisplay |
