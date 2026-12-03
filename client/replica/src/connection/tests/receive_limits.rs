@@ -18,6 +18,113 @@ use super::fixtures::{
 };
 use crate::{ClientError, ClientFault, ClientLimits, GroupId, ReplicaLimits};
 
+struct ControlsDuringChunk {
+    client: net::LocalClient,
+    server: net::LocalServer,
+    delayed: Option<[ServerControl; 2]>,
+}
+
+impl ClientTransport for ControlsDuringChunk {
+    fn payload_sharing(&self) -> net::PayloadSharing {
+        self.client.payload_sharing()
+    }
+
+    fn try_send(
+        &mut self,
+        message: net::ClientControl,
+    ) -> Result<(), net::SendRejected<net::ClientControl>> {
+        self.client.try_send(message)
+    }
+
+    fn try_receive_control(
+        &mut self,
+        limits: net::ReceiveLimits,
+    ) -> Result<ServerControl, ReceiveError> {
+        self.client.try_receive_control(limits)
+    }
+
+    fn try_receive_chunk(
+        &mut self,
+        limits: net::ReceiveLimits,
+    ) -> Result<net::ChunkResult, ReceiveError> {
+        let chunk = self.client.try_receive_chunk(limits)?;
+        if let Some(delayed) = self.delayed.take() {
+            for control in delayed {
+                self.server.try_send_control(control).unwrap();
+            }
+        }
+        Ok(chunk)
+    }
+}
+
+// 区块接收期间到达的控制事实同帧可见，但前后两次控制接收共用一个上限。
+#[test]
+fn controls_arriving_during_chunks_use_only_the_remaining_frame_budget() {
+    let queue = net::QueueLimits {
+        messages: NonZeroUsize::new(3).unwrap(),
+        bytes: NonZeroUsize::new(1_000_000).unwrap(),
+    };
+    let (client, mut server) = net::local_connection(net::LocalLimits {
+        requests: queue,
+        control: queue,
+        chunks: queue,
+    });
+    let run = WorldRun {
+        world: WorldId::new(uuid::Uuid::from_u128(1)),
+        epoch: RunEpoch::FIRST,
+    };
+    let session = SessionId::new(uuid::Uuid::from_u128(2));
+    let content = Arc::new(content::compile(&[]).unwrap());
+    let watermark = |sequence| {
+        world_state::SavedWatermark::from_confirmed(world_state::CommitPoint::new(
+            run,
+            world_state::CommitSeq::new(sequence),
+        ))
+    };
+    server
+        .try_send_control(ServerControl::SavedWatermark(watermark(1)))
+        .unwrap();
+    server
+        .try_send_chunk(net::ChunkResult {
+            batch: net::BatchId::new(
+                net::SubscriptionId::new(session, NonZeroU64::MIN),
+                NonZeroU64::MIN,
+            ),
+            update: world_state::ChunkUpdate::full(world_state::ChunkSnapshot::baseline(
+                run,
+                ChunkKey::new(SpaceId(1), [0; 3]).unwrap(),
+                world_state::GenerationId::from_hash(blake3::hash(b"queued chunk")),
+                content::ContentChunk::new(
+                    Arc::clone(&content),
+                    voxel::ChunkData::uniform(voxel::VoxelSample::AIR),
+                )
+                .unwrap(),
+            )),
+        })
+        .unwrap();
+    let mut limits = receive_session_limits(receive_limits());
+    limits.receive_control = NonZeroUsize::new(2).unwrap();
+    let mut session = ClientSession::new(
+        run,
+        content,
+        session,
+        limits,
+        ControlsDuringChunk {
+            client,
+            server,
+            delayed: Some(
+                [2, 3].map(|sequence| ServerControl::SavedWatermark(watermark(sequence))),
+            ),
+        },
+    )
+    .unwrap();
+
+    session.receive(Instant::now());
+    assert_eq!(session.saved_watermark(), Some(watermark(2)));
+    session.receive(Instant::now());
+    assert_eq!(session.saved_watermark(), Some(watermark(3)));
+}
+
 // 连接构造以同一 checked E+D 模型拒绝溢出，且接纳前不调用任何接收入口。
 #[test]
 fn constructor_rejects_unrepresentable_receive_limits_before_transport_reads() {

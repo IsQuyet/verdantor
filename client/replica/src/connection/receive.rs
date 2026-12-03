@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::{ops::ControlFlow, time::Instant};
 
 use net::{AuditId, AuditStop, ReceiveError, ServerControl};
 
@@ -187,29 +187,11 @@ impl ClientSession {
     }
 
     pub(crate) fn receive(&mut self, now: Instant) {
-        for _ in 0..self.limits.receive_control.get() {
-            let incoming = match &mut self.link {
-                Link::Online(transport) => transport.try_receive_control(self.limits.receive),
-                _ => return,
-            };
-            match incoming {
-                Ok(control) => {
-                    if let Err(fault) = self.receive_control(control, now) {
-                        self.fail(fault);
-                        return;
-                    }
-                }
-                Err(ReceiveError::Empty) => break,
-                Err(ReceiveError::Disconnected) => {
-                    self.disconnect();
-                    return;
-                }
-                Err(ReceiveError::TooLarge) => {
-                    self.fail(ClientFault::MessageTooLarge);
-                    return;
-                }
-            }
+        let mut controls_left = self.limits.receive_control.get();
+        if self.drain_controls(now, &mut controls_left).is_break() {
+            return;
         }
+        let mut received_chunk = false;
         for _ in 0..self.limits.receive_chunks.get() {
             let incoming = match &mut self.link {
                 Link::Online(transport) => transport.try_receive_chunk(self.limits.receive),
@@ -217,6 +199,7 @@ impl ClientSession {
             };
             match incoming {
                 Ok(result) => {
+                    received_chunk = true;
                     if let Some(id) = self.group_for(result.batch.subscription())
                         && let Some(group) = self.groups.get_mut(&id)
                         && let Err(error) = group.replica.receive_chunk(result, now)
@@ -235,6 +218,10 @@ impl ClientSession {
                 }
             }
         }
+        // 完整区块校验期间宿主仍可能推进；用本轮余量接收这段时间到达的控制事实。
+        if received_chunk && self.drain_controls(now, &mut controls_left).is_break() {
+            return;
+        }
         for group in self.groups.values_mut() {
             if group.replica.expire(now) {
                 group
@@ -242,5 +229,33 @@ impl ClientSession {
                     .clear(self.limits.replica.confirmed_chunks.get());
             }
         }
+    }
+
+    fn drain_controls(&mut self, now: Instant, remaining: &mut usize) -> ControlFlow<()> {
+        while *remaining > 0 {
+            let incoming = match &mut self.link {
+                Link::Online(transport) => transport.try_receive_control(self.limits.receive),
+                _ => return ControlFlow::Break(()),
+            };
+            match incoming {
+                Ok(control) => {
+                    *remaining -= 1;
+                    if let Err(fault) = self.receive_control(control, now) {
+                        self.fail(fault);
+                        return ControlFlow::Break(());
+                    }
+                }
+                Err(ReceiveError::Empty) => break,
+                Err(ReceiveError::Disconnected) => {
+                    self.disconnect();
+                    return ControlFlow::Break(());
+                }
+                Err(ReceiveError::TooLarge) => {
+                    self.fail(ClientFault::MessageTooLarge);
+                    return ControlFlow::Break(());
+                }
+            }
+        }
+        ControlFlow::Continue(())
     }
 }
