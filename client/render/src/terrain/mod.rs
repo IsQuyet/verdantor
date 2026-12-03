@@ -4,6 +4,7 @@ mod abi;
 mod content;
 mod distributions;
 mod error;
+mod layout;
 mod limits;
 mod material;
 mod mesh;
@@ -16,9 +17,11 @@ mod tests;
 
 pub use content::{ContentGpuAssets, ContentGpuPlan};
 pub use error::TerrainError;
+pub use layout::TerrainLayout;
 pub use limits::ContentGpuLimits;
 pub use material::{ShadingMode, TerrainExtension, TerrainMaterial, TerrainPlugin};
-pub use mesh::{PreparedTerrainMesh, prepare_terrain_mesh};
+pub use mesh::{PackedTerrainMesh, PreparedTerrainMesh, pack_terrain_mesh, prepare_terrain_mesh};
 pub use resources::TerrainResources;
 
-pub(crate) use abi::{GpuInfluence, GpuNatural, GpuSurface, GpuTexture, TerrainUniform};
+pub use abi::TerrainInfluence;
+pub(crate) use abi::{GpuNatural, GpuSurface, GpuTexture, TerrainUniform};

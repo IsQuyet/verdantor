@@ -30,8 +30,8 @@ pub use scene::{
     SceneRetirement, SceneStats,
 };
 pub use terrain::{
-    ContentGpuAssets, ContentGpuLimits, ContentGpuPlan, PreparedTerrainMesh, ShadingMode,
-    TerrainError, TerrainExtension, TerrainMaterial, TerrainPlugin, TerrainResources,
-    prepare_terrain_mesh,
+    ContentGpuAssets, ContentGpuLimits, ContentGpuPlan, PackedTerrainMesh, PreparedTerrainMesh,
+    ShadingMode, TerrainError, TerrainExtension, TerrainInfluence, TerrainLayout, TerrainMaterial,
+    TerrainPlugin, TerrainResources, pack_terrain_mesh, prepare_terrain_mesh,
 };
 pub use view::{DisplayMemoryBreakdown, DisplayMesh, NaturalView};

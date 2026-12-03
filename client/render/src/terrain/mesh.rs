@@ -10,8 +10,8 @@ use space::ChunkKey;
 use crate::{DisplayRecord, prepare_display_mesh};
 
 use super::{
-    ContentGpuAssets, GpuInfluence, TerrainError, TerrainExtension, TerrainMaterial,
-    TerrainUniform,
+    ContentGpuAssets, TerrainError, TerrainExtension, TerrainInfluence, TerrainLayout,
+    TerrainMaterial, TerrainUniform,
     distributions::SourceDistributions,
     packing::{
         MaterialSpans, PackingBudget, TerrainVertex, TerrainVertices, check_budget,
@@ -30,16 +30,73 @@ pub(crate) const ATTRIBUTE_BARYCENTRIC: MeshVertexAttribute = MeshVertexAttribut
     VertexFormat::Float32x3,
 );
 
-/// 尚未注册的完整不可变网格资产组，包含真实来源绑定与准确逻辑计费。
+/// 设备无关的已打包 Chunk 网格、材质影响项与冻结行布局。
+pub struct PackedTerrainMesh {
+    key: ChunkKey,
+    mesh: Mesh,
+    influences: Vec<TerrainInfluence>,
+    layout: Arc<TerrainLayout>,
+    bytes: usize,
+}
+
+impl PackedTerrainMesh {
+    /// 精确世界归属，几何仍使用 Chunk-local 米坐标。
+    #[must_use]
+    pub const fn key(&self) -> ChunkKey {
+        self.key
+    }
+
+    /// 已打包标准三角网格，资产尚未注册至图形设备。
+    #[must_use]
+    pub const fn mesh(&self) -> &Mesh {
+        &self.mesh
+    }
+
+    /// 按照冻结布局材料行编码的顶点影响项。
+    #[must_use]
+    pub fn influences(&self) -> &[TerrainInfluence] {
+        &self.influences
+    }
+
+    /// 顶点、索引、参数块和材质影响项的总逻辑字节。
+    #[must_use]
+    pub const fn asset_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// 构建与打包时共用的设备无关材质布局。
+    #[must_use]
+    pub const fn layout(&self) -> &Arc<TerrainLayout> {
+        &self.layout
+    }
+}
+
+/// 已关联共享图形内容版本、可交给现有场景安装流程的网格资产组。
 pub struct PreparedTerrainMesh {
     pub(super) key: ChunkKey,
     pub(super) mesh: Mesh,
-    pub(super) influences: Vec<GpuInfluence>,
+    pub(super) influences: Vec<TerrainInfluence>,
     pub(crate) content: Arc<ContentGpuAssets>,
     pub(super) bytes: usize,
 }
 
 impl PreparedTerrainMesh {
+    pub(crate) fn bind(
+        packed: PackedTerrainMesh,
+        content: Arc<ContentGpuAssets>,
+    ) -> Result<Self, TerrainError> {
+        if !Arc::ptr_eq(packed.layout(), content.layout()) {
+            return Err(TerrainError::InvalidContent("打包结果与 GPU 内容布局不同"));
+        }
+        Ok(Self {
+            key: packed.key,
+            mesh: packed.mesh,
+            influences: packed.influences,
+            content,
+            bytes: packed.bytes,
+        })
+    }
+
     /// 精确世界归属，几何仍使用 Chunk-local 米坐标。
     #[must_use]
     pub const fn key(&self) -> ChunkKey {
@@ -59,7 +116,7 @@ impl PreparedTerrainMesh {
     }
 
     pub(crate) fn buffer_bytes(&self) -> usize {
-        self.influences.len() * size_of::<GpuInfluence>()
+        self.influences.len() * size_of::<TerrainInfluence>()
     }
 
     pub(crate) fn into_assets(
@@ -75,7 +132,7 @@ impl PreparedTerrainMesh {
             },
             extension: TerrainExtension {
                 uniform: TerrainUniform {
-                    mode: content.mode.shader_value(),
+                    mode: content.mode().shader_value(),
                     ..Default::default()
                 },
                 image: content.image.clone(),
@@ -106,19 +163,40 @@ impl PreparedTerrainMesh {
 /// # Errors
 ///
 /// 来源不符、源映射或分布无效、缺少实际外观、计费溢出或超过单结果预算时拒绝准备。
-#[expect(
-    clippy::too_many_lines,
-    reason = "一次受限投影同时维护三角形拆点、来源和完整材料区间的不变量"
-)]
 pub fn prepare_terrain_mesh(
     record: &DisplayRecord,
     content: Arc<ContentGpuAssets>,
     max_bytes: usize,
 ) -> Result<PreparedTerrainMesh, TerrainError> {
-    #[cfg(feature = "profiling")]
-    let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.pack", key = ?record.mesh().key(), ticket = record.ticket().value(), mode = ?record.mesh().mode(), max_bytes).entered();
     if !Arc::ptr_eq(record.sources().content(), content.content()) {
         return Err(TerrainError::InvalidContent("显示结果与共享资源来源不同"));
+    }
+    let packed = pack_terrain_mesh(record, Arc::clone(content.layout()), max_bytes)?;
+    PreparedTerrainMesh::bind(packed, content)
+}
+
+/// 在没有 `RenderDevice` 或 Bevy 场景资产的条件下，打包冻结显示记录。
+///
+/// 输出绑定不可变 [`TerrainLayout`]，包括 Chunk-local Mesh 属性、材质影响项和完整逻辑字节；
+/// 调用方可以随后把同一布局交给 [`ContentGpuAssets`](super::ContentGpuAssets) 注册 GPU 表。
+/// 该函数与现有设备资产准备共用唯一投影算法。
+///
+/// # Errors
+///
+/// 来源、几何或材质分布非法、预算不足及可表示尺寸溢出均返回 [`TerrainError`]。
+#[expect(
+    clippy::too_many_lines,
+    reason = "纯地形打包需在同次预算内维护三角形、材质跨度与来源关系"
+)]
+pub fn pack_terrain_mesh(
+    record: &DisplayRecord,
+    layout: Arc<TerrainLayout>,
+    max_bytes: usize,
+) -> Result<PackedTerrainMesh, TerrainError> {
+    #[cfg(feature = "profiling")]
+    let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.pack", key = ?record.mesh().key(), ticket = record.ticket().value(), mode = ?record.mesh().mode(), max_bytes).entered();
+    if !Arc::ptr_eq(record.sources().content(), layout.content()) {
+        return Err(TerrainError::InvalidContent("显示结果与打包布局来源不同"));
     }
     let asset = prepare_display_mesh(record.mesh())?;
     let key = asset.key();
@@ -142,11 +220,11 @@ pub fn prepare_terrain_mesh(
     }
     if record.is_empty() {
         let mesh = TerrainVertices::default().finish();
-        return Ok(PreparedTerrainMesh {
+        return Ok(PackedTerrainMesh {
             key,
             mesh,
             influences: Vec::new(),
-            content,
+            layout,
             bytes: 0,
         });
     }
@@ -180,7 +258,7 @@ pub fn prepare_terrain_mesh(
             identities,
             &distributions,
             record,
-            &content,
+            &layout,
             output.positions.len(),
             budget,
         )?;
@@ -208,7 +286,7 @@ pub fn prepare_terrain_mesh(
             )?;
         }
     }
-    output.blocks(record.blocks(), &content, budget, spans.influences.len())?;
+    output.blocks(record.blocks(), &layout, budget, spans.influences.len())?;
     #[cfg(feature = "profiling")]
     {
         let [sources, unique, coefficients] = distributions.counts();
@@ -227,16 +305,20 @@ pub fn prepare_terrain_mesh(
         .get_vertex_buffer_size()
         .checked_add(mesh.get_index_buffer_bytes().map_or(0, <[u8]>::len))
         .and_then(|bytes| {
-            bytes.checked_add(influences.len().checked_mul(size_of::<GpuInfluence>())?)
+            bytes.checked_add(
+                influences
+                    .len()
+                    .checked_mul(size_of::<TerrainInfluence>())?,
+            )
         })
         .and_then(|bytes| bytes.checked_add(budget.parameters))
         .ok_or(TerrainError::SizeOverflow)?;
     check_budget(bytes, max_bytes)?;
-    Ok(PreparedTerrainMesh {
+    Ok(PackedTerrainMesh {
         key,
         mesh,
         influences,
-        content,
+        layout,
         bytes,
     })
 }

@@ -16,8 +16,9 @@ use space::CELL_EDGE_METERS;
 use crate::DisplayRecord;
 
 use super::{
-    ContentGpuAssets, GpuInfluence, ShadingMode, TerrainError, TerrainUniform,
+    ShadingMode, TerrainError, TerrainInfluence, TerrainUniform,
     distributions::{DistributionId, SourceDistributions},
+    layout::TerrainLayout,
     mesh::{ATTRIBUTE_BARYCENTRIC, ATTRIBUTE_MATERIAL_SPAN},
     texture::texture_rate,
 };
@@ -38,17 +39,27 @@ impl PackingBudget {
         })
     }
 
-    pub(super) fn check(self, vertices: usize, influences: usize) -> Result<(), TerrainError> {
-        let required = self
-            .indices
+    pub(super) fn required(
+        self,
+        vertices: usize,
+        influences: usize,
+    ) -> Result<usize, TerrainError> {
+        self.indices
             .checked_mul(size_of::<u32>())
             .and_then(|bytes| bytes.checked_add(vertices.checked_mul(size_of::<TerrainVertex>())?))
             .and_then(|bytes| {
-                bytes.checked_add(influences.max(1).checked_mul(size_of::<GpuInfluence>())?)
+                bytes.checked_add(
+                    influences
+                        .max(1)
+                        .checked_mul(size_of::<TerrainInfluence>())?,
+                )
             })
             .and_then(|bytes| bytes.checked_add(self.parameters))
-            .ok_or(TerrainError::SizeOverflow)?;
-        check_budget(required, self.limit)
+            .ok_or(TerrainError::SizeOverflow)
+    }
+
+    pub(super) fn check(self, vertices: usize, influences: usize) -> Result<(), TerrainError> {
+        check_budget(self.required(vertices, influences)?, self.limit)
     }
 }
 
@@ -63,7 +74,7 @@ pub(super) struct MaterialSpan {
 #[derive(Default)]
 pub(super) struct MaterialSpans {
     pub(super) entries: HashMap<[DistributionId; 3], MaterialSpan>,
-    pub(super) influences: Vec<GpuInfluence>,
+    pub(super) influences: Vec<TerrainInfluence>,
 }
 
 impl MaterialSpans {
@@ -72,7 +83,7 @@ impl MaterialSpans {
         identities: [DistributionId; 3],
         distributions: &SourceDistributions,
         record: &DisplayRecord,
-        content: &ContentGpuAssets,
+        layout: &TerrainLayout,
         vertices: usize,
         budget: PackingBudget,
     ) -> Result<MaterialSpan, TerrainError> {
@@ -81,7 +92,7 @@ impl MaterialSpans {
         }
         let identity = next_identity(self.entries.len())?;
         let mut shader = [0; 2];
-        if content.mode == ShadingMode::Content {
+        if layout.mode() == ShadingMode::Content {
             let union = distributions.union(identities)?;
             let length = union.clone().count();
             let count = self
@@ -96,9 +107,9 @@ impl MaterialSpans {
             ];
             self.influences.reserve_exact(length);
             for (id, weights) in union {
-                let row = content.material_row(id)?;
-                let phase = texture_phase(record.mesh().key().origin().coords, content.period(id)?);
-                self.influences.push(GpuInfluence {
+                let row = layout.material_row(id)?;
+                let phase = texture_phase(record.mesh().key().origin().coords, layout.period(id)?);
+                self.influences.push(TerrainInfluence {
                     weights: Vec4::new(weights[0], weights[1], weights[2], 0.0),
                     material: UVec4::new(row, 0, 0, 0),
                     phase: Vec4::new(phase[0], phase[1], phase[2], 0.0),
@@ -114,9 +125,9 @@ impl MaterialSpans {
         Ok(span)
     }
 
-    pub(super) fn into_influences(mut self) -> Vec<GpuInfluence> {
+    pub(super) fn into_influences(mut self) -> Vec<TerrainInfluence> {
         if self.influences.is_empty() {
-            self.influences.push(GpuInfluence::default());
+            self.influences.push(TerrainInfluence::default());
         }
         self.influences
     }
@@ -261,13 +272,13 @@ impl TerrainVertices {
     pub(super) fn blocks(
         &mut self,
         blocks: &mesh::BlockMesh,
-        content: &ContentGpuAssets,
+        layout: &TerrainLayout,
         budget: PackingBudget,
         influences: usize,
     ) -> Result<(), TerrainError> {
         for quad in blocks.quads() {
             let surface = quad.surface();
-            if content.content().surface(surface).is_none() {
+            if layout.content().surface(surface).is_none() {
                 return Err(TerrainError::InvalidContent("Cube 表面引用越界"));
             }
             let row = u32::try_from(surface.index()).map_err(|_| TerrainError::SizeOverflow)?;

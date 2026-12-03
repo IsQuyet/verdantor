@@ -8,7 +8,7 @@ use content::TexturePeriod;
 use voxel::NaturalId;
 
 use crate::terrain::{
-    GpuInfluence, TerrainError,
+    TerrainError, TerrainInfluence,
     distributions::SourceDistributions,
     packing::{
         PackingBudget, TerrainVertex, TerrainVertices, material_parameter_bytes, texture_phase,
@@ -148,7 +148,7 @@ fn charges_unique_vertices_and_all_indices_before_growing() {
     let required = parameters
         + 6 * size_of::<u32>()
         + 3 * size_of::<TerrainVertex>()
-        + size_of::<GpuInfluence>();
+        + size_of::<TerrainInfluence>();
     let budget = PackingBudget::new(6, required).unwrap();
     let mut output = TerrainVertices::default();
     for point in triangle.into_iter().cycle().take(6) {

@@ -100,6 +100,11 @@ pub(super) fn packing_gpu(
 }
 
 pub(super) fn projection_fixture(mixed: bool) -> (NaturalDisplay, Arc<ContentGpuAssets>) {
+    let (display, content) = projection_display(mixed);
+    (display, packing_gpu(content, ShadingMode::Content))
+}
+
+pub(super) fn projection_display(mixed: bool) -> (NaturalDisplay, Arc<content::CompiledContent>) {
     let content = packing_content();
     let run = WorldRun {
         world: WorldId::new(uuid::Uuid::from_u128(71)),
@@ -187,7 +192,7 @@ pub(super) fn projection_fixture(mixed: bool) -> (NaturalDisplay, Arc<ContentGpu
         )
         .unwrap();
     await_projection(&mut display, root);
-    (display, packing_gpu(content, ShadingMode::Content))
+    (display, content)
 }
 
 #[track_caller]

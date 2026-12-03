@@ -145,13 +145,11 @@ impl NaturalScene {
                     continue;
                 }
                 let key = record.mesh().key();
+                let layout = resources
+                    .layout_for(record.sources().content(), self.shading)
+                    .map_err(|error| SceneError::Terrain { key, error })?;
                 let content = resources
-                    .ensure(
-                        record.sources().content(),
-                        self.shading,
-                        assets.images,
-                        assets.buffers,
-                    )
+                    .ensure_layout(&layout, assets.images, assets.buffers)
                     .map_err(|error| SceneError::Terrain { key, error })?;
                 let Some(content) = content else {
                     #[cfg(feature = "profiling")]

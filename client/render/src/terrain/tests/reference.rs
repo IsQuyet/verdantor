@@ -12,7 +12,8 @@ use voxel::NaturalId;
 use crate::{
     DisplayRecord, prepare_display_mesh,
     terrain::{
-        ContentGpuAssets, GpuInfluence, PreparedTerrainMesh, ShadingMode, TerrainError,
+        ContentGpuAssets, PreparedTerrainMesh, ShadingMode, TerrainError, TerrainInfluence,
+        TerrainLayout,
         mesh::{ATTRIBUTE_BARYCENTRIC, ATTRIBUTE_MATERIAL_SPAN},
         packing::{
             MaterialSpan, PackingBudget, TerrainVertex, TerrainVertices, material_parameter_bytes,
@@ -84,7 +85,7 @@ where
 pub(super) struct ReferenceSpans {
     buckets: HashMap<u64, usize>,
     entries: Vec<([u32; 3], MaterialSpan, Option<usize>)>,
-    pub(super) influences: Vec<GpuInfluence>,
+    pub(super) influences: Vec<TerrainInfluence>,
     pub(super) union_builds: usize,
 }
 
@@ -93,7 +94,7 @@ impl ReferenceSpans {
         &mut self,
         sources: [u32; 3],
         record: &DisplayRecord,
-        content: &ContentGpuAssets,
+        content: &TerrainLayout,
         vertices: usize,
         budget: PackingBudget,
     ) -> MaterialSpan {
@@ -138,12 +139,12 @@ impl ReferenceSpans {
 fn reference_influences(
     union: &BTreeMap<NaturalId, [f32; 3]>,
     record: &DisplayRecord,
-    content: &ContentGpuAssets,
-    influences: &mut Vec<GpuInfluence>,
+    content: &TerrainLayout,
+    influences: &mut Vec<TerrainInfluence>,
     vertices: usize,
     budget: PackingBudget,
 ) -> [u32; 2] {
-    if content.mode != ShadingMode::Content {
+    if content.mode() != ShadingMode::Content {
         return [0; 2];
     }
     budget
@@ -160,7 +161,7 @@ fn reference_influences(
             record.mesh().key().origin().coords,
             content.period(id).unwrap(),
         );
-        influences.push(GpuInfluence {
+        influences.push(TerrainInfluence {
             weights: Vec4::new(weights[0], weights[1], weights[2], 0.0),
             material: UVec4::new(row, 0, 0, 0),
             phase: Vec4::new(phase[0], phase[1], phase[2], 0.0),
@@ -193,7 +194,13 @@ pub(super) fn reference_projection(
     let mut spans = ReferenceSpans::default();
     for triangle in indices.chunks_exact(3) {
         let sources = std::array::from_fn(|corner| original.source_vertices()[triangle[corner]]);
-        let span = spans.intern(sources, record, &content, output.positions.len(), budget);
+        let span = spans.intern(
+            sources,
+            record,
+            content.layout(),
+            output.positions.len(),
+            budget,
+        );
         for (corner, &index) in triangle.iter().enumerate() {
             let mut barycentric = [0.0; 3];
             barycentric[if span.constant { 0 } else { corner }] = 1.0;
@@ -214,15 +221,20 @@ pub(super) fn reference_projection(
         }
     }
     output
-        .blocks(record.blocks(), &content, budget, spans.influences.len())
+        .blocks(
+            record.blocks(),
+            content.layout(),
+            budget,
+            spans.influences.len(),
+        )
         .unwrap();
     if spans.influences.is_empty() {
-        spans.influences.push(GpuInfluence::default());
+        spans.influences.push(TerrainInfluence::default());
     }
     let mesh = output.finish();
     let bytes = mesh.get_vertex_buffer_size()
         + mesh.get_index_buffer_bytes().unwrap().len()
-        + spans.influences.len() * size_of::<GpuInfluence>()
+        + spans.influences.len() * size_of::<TerrainInfluence>()
         + material_parameter_bytes().unwrap();
     PreparedTerrainMesh {
         key: original.key(),
@@ -265,8 +277,8 @@ pub(super) fn assert_projection_bits(actual: &PreparedTerrainMesh, expected: &Pr
     }
     assert_eq!(actual.mesh.indices(), expected.mesh.indices());
     assert_eq!(
-        bytemuck::cast_slice::<GpuInfluence, u8>(&actual.influences),
-        bytemuck::cast_slice::<GpuInfluence, u8>(&expected.influences)
+        bytemuck::cast_slice::<TerrainInfluence, u8>(&actual.influences),
+        bytemuck::cast_slice::<TerrainInfluence, u8>(&expected.influences)
     );
     assert_eq!(actual.asset_bytes(), expected.asset_bytes());
 }

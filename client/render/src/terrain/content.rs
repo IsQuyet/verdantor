@@ -1,7 +1,4 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeSet, sync::Arc};
 
 use bevy_asset::{Assets, Handle, RenderAssetUsages, UntypedAssetId};
 use bevy_image::Image;
@@ -12,11 +9,11 @@ use bevy_render::{
     },
     storage::ShaderBuffer,
 };
-use content::{CompiledContent, TexturePeriod, TransitionMode};
-use voxel::NaturalId;
+use content::{CompiledContent, TransitionMode};
 
 use super::{
     GpuNatural, GpuSurface, GpuTexture, ShadingMode, TerrainError,
+    layout::TerrainLayout,
     limits::{ContentGpuLimits, shared_bytes},
     texture::{TextureLayout, mip_count, texture_rate},
 };
@@ -25,25 +22,21 @@ use super::{
 ///
 /// 像素保持原生尺寸，在物理数组的各 mip 中仅补存储空白，不重采样。
 pub struct ContentGpuPlan {
-    pub(super) content: Arc<CompiledContent>,
-    pub(super) mode: ShadingMode,
+    pub(super) layout: Arc<TerrainLayout>,
     image: Image,
     surfaces: Vec<GpuSurface>,
     naturals: Vec<GpuNatural>,
     hard_neighbors: Vec<u32>,
-    material_rows: BTreeMap<NaturalId, u32>,
     bytes: usize,
 }
 
 /// 某一冻结内容快照的共享 GPU 资产，由资源所有者统一计费与回收。
 pub struct ContentGpuAssets {
-    pub(crate) content: Arc<CompiledContent>,
-    pub(crate) mode: ShadingMode,
+    pub(super) layout: Arc<TerrainLayout>,
     pub(crate) image: Handle<Image>,
     pub(crate) surfaces: Handle<ShaderBuffer>,
     pub(crate) naturals: Handle<ShaderBuffer>,
     pub(crate) hard_neighbors: Handle<ShaderBuffer>,
-    material_rows: BTreeMap<NaturalId, u32>,
     bytes: usize,
 }
 
@@ -58,36 +51,43 @@ impl ContentGpuAssets {
         mode: ShadingMode,
         limits: &ContentGpuLimits,
     ) -> Result<ContentGpuPlan, TerrainError> {
-        ContentGpuPlan::build(content, mode, limits)
+        Self::plan_for_layout(Arc::new(TerrainLayout::new(content, mode)?), limits)
+    }
+
+    /// 为工作线程准备、内容表和打包器共用的不可变布局建立 GPU 表。
+    ///
+    /// # Errors
+    ///
+    /// 冻结内容的表、设备能力、整数尺寸或共享预算不合法时返回 [`TerrainError`]。
+    pub fn plan_for_layout(
+        layout: Arc<TerrainLayout>,
+        limits: &ContentGpuLimits,
+    ) -> Result<ContentGpuPlan, TerrainError> {
+        ContentGpuPlan::build(layout, limits)
     }
 
     /// 本资产解释的唯一冻结内容来源。
     #[must_use]
     pub fn content(&self) -> &Arc<CompiledContent> {
-        &self.content
+        self.layout.content()
+    }
+
+    /// 本资产采用的设备无关材料行布局。
+    #[must_use]
+    pub fn layout(&self) -> &Arc<TerrainLayout> {
+        &self.layout
+    }
+
+    /// 本资产的当前着色模式。
+    #[must_use]
+    pub fn mode(&self) -> ShadingMode {
+        self.layout.mode()
     }
 
     /// 所有者应计入的实际纹理及描述表逻辑字节，不含驱动开销。
     #[must_use]
     pub const fn asset_bytes(&self) -> usize {
         self.bytes
-    }
-
-    pub(crate) fn material_row(&self, id: NaturalId) -> Result<u32, TerrainError> {
-        self.material_rows.get(&id).copied().ok_or_else(|| {
-            if self.content.natural_name(id).is_some() {
-                TerrainError::MissingAppearance(id)
-            } else {
-                TerrainError::UnknownMaterial(id)
-            }
-        })
-    }
-
-    pub(crate) fn period(&self, id: NaturalId) -> Result<TexturePeriod, TerrainError> {
-        self.content
-            .natural_appearance(id)
-            .map(|appearance| appearance.period())
-            .ok_or(TerrainError::MissingAppearance(id))
     }
 
     pub(super) fn remove(
@@ -107,6 +107,18 @@ impl ContentGpuAssets {
 }
 
 impl ContentGpuPlan {
+    /// 计划解释的唯一冻结内容来源。
+    #[must_use]
+    pub fn content(&self) -> &Arc<CompiledContent> {
+        self.layout.content()
+    }
+
+    /// 计划采用的设备无关材料布局。
+    #[must_use]
+    pub fn layout(&self) -> &Arc<TerrainLayout> {
+        &self.layout
+    }
+
     /// 完整共享载荷的逻辑字节。
     #[must_use]
     pub const fn asset_bytes(&self) -> usize {
@@ -121,8 +133,7 @@ impl ContentGpuPlan {
         buffers: &mut Assets<ShaderBuffer>,
     ) -> ContentGpuAssets {
         ContentGpuAssets {
-            content: self.content,
-            mode: self.mode,
+            layout: self.layout,
             image: images.add(self.image),
             surfaces: buffers.add(ShaderBuffer::new(
                 self.surfaces,
@@ -136,13 +147,12 @@ impl ContentGpuPlan {
                 self.hard_neighbors,
                 RenderAssetUsages::RENDER_WORLD,
             )),
-            material_rows: self.material_rows,
             bytes: self.bytes,
         }
     }
 
     pub(crate) fn matches(&self, content: &Arc<CompiledContent>, mode: ShadingMode) -> bool {
-        Arc::ptr_eq(&self.content, content) && self.mode == mode
+        self.layout.matches(content, mode)
     }
 
     #[expect(
@@ -150,32 +160,29 @@ impl ContentGpuPlan {
         reason = "完整内容投影先统一校验预算，再装配相互引用的类型表"
     )]
     pub(crate) fn build(
-        content: Arc<CompiledContent>,
-        mode: ShadingMode,
+        terrain_layout: Arc<TerrainLayout>,
         limits: &ContentGpuLimits,
     ) -> Result<Self, TerrainError> {
-        if mode == ShadingMode::Geometry {
-            return Self::geometry(content, limits);
+        let content = Arc::clone(terrain_layout.content());
+        if terrain_layout.mode() == ShadingMode::Geometry {
+            return Self::geometry(terrain_layout, limits);
         }
-        let layout = TextureLayout::checked(&content, limits)?;
+        let texture_layout = TextureLayout::checked(&content, limits)?;
         let texture_count = content.textures().len().max(1);
         let surface_count = content.surfaces().len().max(1);
-        let natural_count = content
-            .natural_materials()
-            .filter(|(id, _)| content.natural_appearance(*id).is_some())
-            .count();
+        let natural_count = terrain_layout.rows().len();
         let hard_count = content
             .transitions()
             .filter(|(a, b, mode)| {
                 *mode == TransitionMode::Hard
-                    && content.natural_appearance(*a).is_some()
-                    && content.natural_appearance(*b).is_some()
+                    && terrain_layout.row(*a).is_some()
+                    && terrain_layout.row(*b).is_some()
             })
             .count()
             .checked_mul(2)
             .ok_or(TerrainError::SizeOverflow)?;
         let bytes = shared_bytes(
-            layout.bytes,
+            texture_layout.bytes,
             surface_count,
             natural_count.max(1),
             hard_count.max(1),
@@ -237,12 +244,10 @@ impl ContentGpuPlan {
             };
         }
         let mut naturals = Vec::with_capacity(natural_count.max(1));
-        let mut material_rows = BTreeMap::new();
-        for (id, _) in content.natural_materials() {
-            let Some(appearance) = content.natural_appearance(id) else {
-                continue;
-            };
-            let row = u32::try_from(naturals.len()).map_err(|_| TerrainError::SizeOverflow)?;
+        for (id, _) in terrain_layout.rows() {
+            let appearance = content
+                .natural_appearance(id)
+                .ok_or(TerrainError::MissingAppearance(id))?;
             let surface_indices =
                 [appearance.sides(), appearance.top(), appearance.bottom()].map(|surface| {
                     if content.surface(surface).is_none() {
@@ -263,14 +268,13 @@ impl ContentGpuPlan {
                 ),
                 hard_neighbors: UVec4::ZERO,
             });
-            material_rows.insert(id, row);
         }
         let mut adjacency = vec![BTreeSet::new(); naturals.len()];
         for (a, b, transition) in content.transitions() {
             if transition != TransitionMode::Hard {
                 continue;
             }
-            let (Some(&a), Some(&b)) = (material_rows.get(&a), material_rows.get(&b)) else {
+            let (Some(a), Some(b)) = (terrain_layout.row(a), terrain_layout.row(b)) else {
                 continue;
             };
             adjacency[usize::try_from(a).map_err(|_| TerrainError::SizeOverflow)?].insert(b);
@@ -292,21 +296,19 @@ impl ContentGpuPlan {
         if hard_neighbors.is_empty() {
             hard_neighbors.push(0);
         }
-        let image = layout.pack(&content)?;
+        let image = texture_layout.pack(&content)?;
         Ok(Self {
-            content,
-            mode,
+            layout: terrain_layout,
             image,
             surfaces,
             naturals,
             hard_neighbors,
-            material_rows,
             bytes,
         })
     }
 
     fn geometry(
-        content: Arc<CompiledContent>,
+        terrain_layout: Arc<TerrainLayout>,
         limits: &ContentGpuLimits,
     ) -> Result<Self, TerrainError> {
         let bytes = shared_bytes(4, 1, 1, 1, limits)?;
@@ -326,13 +328,11 @@ impl ContentGpuPlan {
             ..Default::default()
         });
         Ok(Self {
-            content,
-            mode: ShadingMode::Geometry,
+            layout: terrain_layout,
             image,
             surfaces: vec![GpuSurface::default()],
             naturals: vec![GpuNatural::default()],
             hard_neighbors: vec![0],
-            material_rows: BTreeMap::new(),
             bytes,
         })
     }
@@ -444,8 +444,9 @@ mod tests {
             &limits(1_000_000, &WgpuLimits::default()),
         )
         .unwrap();
+        let layout = TerrainLayout::new(Arc::clone(&content), ShadingMode::Content).unwrap();
         let rows = ["test:a", "test:b", "test:c"]
-            .map(|name| plan.material_rows[&content.natural_id(name).unwrap()]);
+            .map(|name| layout.row(content.natural_id(name).unwrap()).unwrap());
         for (index, &row) in rows.iter().enumerate() {
             let range = plan.naturals[usize::try_from(row).unwrap()].hard_neighbors;
             let begin = usize::try_from(range.x).unwrap();
@@ -479,7 +480,7 @@ mod tests {
         let mut buffers = Assets::<ShaderBuffer>::default();
         let assets = plan.install(&mut images, &mut buffers);
         assert_eq!(
-            assets.material_row(semantic),
+            assets.layout().material_row(semantic),
             Err(TerrainError::MissingAppearance(semantic))
         );
         let debug = ContentGpuAssets::plan(
@@ -488,8 +489,8 @@ mod tests {
             &limits(1_000_000, &WgpuLimits::default()),
         )
         .unwrap();
-        assert_eq!(debug.mode, ShadingMode::Geometry);
-        assert!(debug.material_rows.is_empty());
+        assert_eq!(debug.layout().mode(), ShadingMode::Geometry);
+        assert!(debug.layout().rows().next().is_none());
     }
 
     // 实际设备尺寸层数及完整共享字节超限均拒绝而不裁切。
