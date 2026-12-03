@@ -9,12 +9,12 @@ use bevy_math::Vec3;
 use bevy_mesh::Mesh;
 use bevy_pbr::MeshMaterial3d;
 use bevy_transform::components::Transform;
-use render::{DisplayBudget, DisplayGroupId, NaturalDisplay};
 use render::{
     SceneBudget, SceneError, SceneProgress, SceneStats, TerrainMaterial, chunk_translation,
 };
 use replica::ViewChangeScope;
 use space::Frame;
+use terrain_display::{DisplayBudget, DisplayGroupId, NaturalDisplay};
 use voxel::Lookup;
 use world_state::ContextStatus;
 

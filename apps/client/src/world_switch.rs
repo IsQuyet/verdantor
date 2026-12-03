@@ -9,11 +9,9 @@ use bevy::{
     window::{ClosingWindow, PrimaryWindow, WindowCloseRequested, close_when_requested},
 };
 use devtools::ProjectGameInput;
-use render::{
-    NaturalDisplay, NaturalScene, NaturalView, SceneLimits, SceneRetirement, ShadingMode,
-    TerrainResources,
-};
+use render::{NaturalScene, SceneLimits, SceneRetirement, ShadingMode, TerrainResources};
 use replica::ClientSession;
+use terrain_display::{NaturalDisplay, NaturalView};
 
 use crate::{
     config::{Options, SCENE_ASSET_BYTES},

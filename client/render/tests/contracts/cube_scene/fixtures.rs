@@ -22,12 +22,12 @@ use render::{
     ContentGpuLimits, NaturalChunk, NaturalScene, SceneAssets, SceneBudget, SceneError,
     SceneLimits, SceneProgress, ShadingMode, TerrainMaterial, TerrainResources,
 };
-use render::{
+use replica::{ConfirmedView, Replica, ReplicaLimits};
+use space::{ChunkKey, Frame, SpaceId};
+use terrain_display::{
     DisplayBudget, DisplayGroupId, DisplayLimits, DisplayMesh, DisplayRecord, NaturalDisplay,
     NaturalView,
 };
-use replica::{ConfirmedView, Replica, ReplicaLimits};
-use space::{ChunkKey, Frame, SpaceId};
 use uuid::Uuid;
 use voxel::{BlockId, ChunkData, LiquidId, Lookup, VoxelSample};
 use world_state::{

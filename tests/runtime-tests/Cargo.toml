@@ -23,6 +23,7 @@ render = { path = "../../client/render" }
 replica = { path = "../../client/replica" }
 replication = { path = "../../server/replication" }
 space = { path = "../../crates/space" }
+terrain-display = { path = "../../client/terrain-display" }
 uuid.workspace = true
 voxel = { path = "../../crates/voxel" }
 world = { path = "../../server/world" }

@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use render::NaturalView;
+use terrain_display::NaturalView;
 
 use crate::config::{MESHERS, SmokeScenario};
 

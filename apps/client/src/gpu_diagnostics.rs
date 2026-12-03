@@ -508,7 +508,7 @@ mod tests {
             window::{ClosingWindow, WindowCloseRequested, WindowPlugin},
         };
         use rayon::ThreadPoolBuilder;
-        use render::{DisplayLimits, NaturalDisplay};
+        use terrain_display::{DisplayLimits, NaturalDisplay};
         use world_state::{RunEpoch, WorldId, WorldRun};
 
         let display = NaturalDisplay::new(

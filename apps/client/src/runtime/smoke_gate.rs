@@ -80,8 +80,10 @@ pub(super) fn smoke_ready(
                 return Ok(false);
             }
             let natural_empty = match record.mesh().as_ref() {
-                render::DisplayMesh::Surface(surface) => surface.geometry().indices().is_empty(),
-                render::DisplayMesh::RawCubes(raw) => raw.geometry().indices().is_empty(),
+                terrain_display::DisplayMesh::Surface(surface) => {
+                    surface.geometry().indices().is_empty()
+                }
+                terrain_display::DisplayMesh::RawCubes(raw) => raw.geometry().indices().is_empty(),
             };
             if !natural_empty || !record.blocks().quads().is_empty() {
                 count += 1;
@@ -170,7 +172,7 @@ mod tests {
             view::screenshot::Screenshot,
         },
     };
-    use render::NaturalDisplay;
+    use terrain_display::NaturalDisplay;
 
     use super::*;
     use crate::{config::Options, runtime::ShutdownReport};
@@ -191,8 +193,8 @@ mod tests {
 
     // 只装配真实结果观察者与关闭所有权，不启动 Winit 或创建 GPU 设备。
     fn capture_app(path: Option<PathBuf>) -> (App, Entity, mpsc::Receiver<ShutdownReport>) {
-        use render::DisplayLimits;
         use std::num::NonZeroUsize;
+        use terrain_display::DisplayLimits;
         use world_state::{RunEpoch, WorldId, WorldRun};
 
         let display = NaturalDisplay::new(

@@ -7,7 +7,8 @@ use bevy_pbr::StandardMaterial;
 use bevy_render::{render_resource::VertexFormat, storage::ShaderBuffer};
 use space::ChunkKey;
 
-use crate::{DisplayMesh, DisplayRecord, prepare_display_mesh};
+use crate::prepare_display_mesh;
+use terrain_display::{DisplayMesh, DisplayRecord};
 
 use super::{
     ContentGpuAssets, TerrainError, TerrainExtension, TerrainInfluence, TerrainLayout,

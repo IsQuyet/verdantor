@@ -415,7 +415,7 @@ fn smooth_brush_changes_offscreen_pixels_after_fill_and_carve() {
     #[cfg(feature = "profiling")]
     capture_edit_timings();
     let dir = tempfile::tempdir().unwrap();
-    let mut options = lifecycle_options(render::NaturalView::default());
+    let mut options = lifecycle_options(terrain_display::NaturalView::default());
     options.world = Some(dir.path().to_path_buf());
     options.shading = ShadingMode::Geometry;
     let mut gpu = RestartGpu::with_options(&options);

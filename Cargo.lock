@@ -1726,6 +1726,7 @@ dependencies = [
  "space",
  "storage",
  "tempfile",
+ "terrain-display",
  "tracing",
  "tracing-subscriber",
  "tracing-tracy",
@@ -2082,6 +2083,7 @@ dependencies = [
  "serde_json",
  "system-memory",
  "tempfile",
+ "terrain-display",
  "wgpu",
 ]
 
@@ -4504,6 +4506,7 @@ dependencies = [
  "replica",
  "serde_json",
  "space",
+ "terrain-display",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -4614,6 +4617,7 @@ dependencies = [
  "replica",
  "replication",
  "space",
+ "terrain-display",
  "uuid",
  "voxel",
  "world",
@@ -5106,6 +5110,27 @@ checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix 1.1.6",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "terrain-display"
+version = "0.1.0"
+dependencies = [
+ "bevy_ecs",
+ "blake3",
+ "compute",
+ "content",
+ "crossbeam-channel",
+ "mesh",
+ "net",
+ "rayon",
+ "replica",
+ "space",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "voxel",
+ "world-state",
 ]
 
 [[package]]

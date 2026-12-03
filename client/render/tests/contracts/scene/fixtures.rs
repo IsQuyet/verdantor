@@ -23,11 +23,11 @@ use render::{
     SceneAssets, SceneBudget, SceneError, SceneLimits, SceneProgress, ShadingMode, TerrainMaterial,
     TerrainResources, prepare_terrain_mesh,
 };
-use render::{
-    DisplayBudget, DisplayGroupId, DisplayLimits, DisplayRecord, NaturalDisplay, NaturalView,
-};
 use replica::{ConfirmedView, Replica, ReplicaLimits};
 use space::{ChunkKey, Frame, SpaceId};
+use terrain_display::{
+    DisplayBudget, DisplayGroupId, DisplayLimits, DisplayRecord, NaturalDisplay, NaturalView,
+};
 use voxel::{ChunkData, Lookup, NaturalSample, VoxelSample};
 use world_state::{
     ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch, WorldId, WorldRun,

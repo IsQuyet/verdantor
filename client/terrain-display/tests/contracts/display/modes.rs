@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use render::{DisplayBudget, DisplayGroupId, NaturalDisplay, NaturalView};
+use terrain_display::{DisplayBudget, DisplayGroupId, NaturalDisplay, NaturalView};
 use voxel::Lookup;
 
 use super::fixtures::{MODES, await_mesh, budget, face_keys, key, limits, pool, record, run, view};

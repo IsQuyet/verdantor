@@ -13,7 +13,7 @@ use content::{PackSource, compile};
 use host::{ServerConfig, ServerExitReason, ServerHandle, TickBudget, spawn_server};
 use net::{LocalLimits, QueueLimits, local_connection};
 use rayon::ThreadPoolBuilder;
-use render::{DisplayBudget, DisplayGroupId, DisplayLimits, NaturalDisplay, prepare_natural_mesh};
+use render::prepare_natural_mesh;
 use replica::{
     ClientLimits, ClientSession, ClientSet, ConnectionStatus, GroupId, ReplicaLimits, SyncState,
     install_client,
@@ -22,6 +22,7 @@ use replication::{
     AuditLimits, CacheLimits, ConnectionEnd, ConnectionReceipt, InterestLimits, SessionLimits,
 };
 use space::{CHUNK_EDGE_U8, ChunkKey, ChunkRange, SpaceId};
+use terrain_display::{DisplayBudget, DisplayGroupId, DisplayLimits, NaturalDisplay};
 use voxel::Lookup;
 use world::ResidencyLimits;
 use world_state::{RunEpoch, WorldId, WorldRun};

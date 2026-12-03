@@ -9,8 +9,10 @@ use bevy_math::{UVec4, Vec4};
 use bevy_mesh::{Mesh, VertexAttributeValues};
 use voxel::NaturalId;
 
+use terrain_display::DisplayRecord;
+
 use crate::{
-    DisplayRecord, prepare_display_mesh,
+    prepare_display_mesh,
     terrain::{
         ContentGpuAssets, PreparedTerrainMesh, ShadingMode, TerrainError, TerrainInfluence,
         TerrainLayout,

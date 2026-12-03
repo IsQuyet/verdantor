@@ -9,12 +9,10 @@ use bevy::{
     window::PrimaryWindow,
 };
 use host::ServerHandle;
-use render::{
-    ContentGpuLimits, DisplayMemoryBreakdown, DisplayMesh, NaturalScene, SceneLimits,
-    TerrainMaterial, TerrainResources,
-};
+use render::{ContentGpuLimits, NaturalScene, SceneLimits, TerrainMaterial, TerrainResources};
 use replica::{ClientSession, GroupId, install_client};
 use space::{ChunkKey, Frame, SpaceId};
+use terrain_display::{DisplayMemoryBreakdown, DisplayMesh};
 
 use crate::{
     camera::{CameraFrame, FlyCamera},

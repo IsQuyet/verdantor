@@ -8,9 +8,9 @@ use host::ServerExitReason;
 use interaction::Action;
 use net::{EditAim, MotionPose, PickIntent};
 use query::PickedContent;
-use render::NaturalView;
 use replica::ClientSession;
 use space::CELL_EDGE_METERS;
+use terrain_display::NaturalView;
 
 use crate::{
     application::finish_shutdown,

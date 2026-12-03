@@ -3,8 +3,10 @@ use std::{hint::black_box, mem::size_of, sync::Arc, time::Instant};
 use bevy_mesh::{Mesh, VertexAttributeValues};
 use space::{ChunkKey, SpaceId};
 
+use terrain_display::{DisplayRecord, NaturalView};
+
 use crate::{
-    DisplayRecord, NaturalView, prepare_display_mesh,
+    prepare_display_mesh,
     terrain::{
         ContentGpuAssets, PreparedTerrainMesh, ShadingMode, TerrainError, TerrainInfluence,
         TerrainLayout,

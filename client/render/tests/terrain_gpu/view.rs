@@ -22,13 +22,13 @@ use content::{CompiledContent, ContentChunk};
 use net::{
     BatchChange, BatchId, BatchManifest, ChunkResult, ServerControl, SessionId, SubscriptionId,
 };
-use render::{DisplayBudget, DisplayRecord, NaturalDisplay};
 use render::{
     NaturalChunk, NaturalScene, SceneAssets, SceneBudget, SceneProgress, TerrainMaterial,
     TerrainResources,
 };
 use replica::{Replica, ReplicaLimits};
 use space::{CHUNK_EDGE, ChunkKey, Frame, SpaceId};
+use terrain_display::{DisplayBudget, DisplayRecord, NaturalDisplay};
 use uuid::Uuid;
 use voxel::{BlockId, ChunkData, Lookup, NaturalId, NaturalSample, VoxelSample};
 use world_state::{

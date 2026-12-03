@@ -7,8 +7,8 @@ use space::{ChunkKey, Frame};
 use voxel::Lookup;
 use world_state::ContextStatus;
 
-use crate::NaturalDisplay;
 use crate::terrain::{PreparedTerrainMesh, TerrainResources};
+use terrain_display::NaturalDisplay;
 
 use super::{
     NaturalScene, SceneAssets, SceneBudget, SceneError, SceneProgress,
@@ -34,7 +34,7 @@ impl NaturalScene {
         commands: &mut Commands<'_, '_>,
         budget: SceneBudget,
     ) -> Result<SceneProgress, SceneError> {
-        if !std::sync::Weak::ptr_eq(&self.owner, &Arc::downgrade(display.identity())) {
+        if !display.matches_owner(&self.owner) {
             return Err(SceneError::WrongDisplay);
         }
         self.prune(display, commands);
@@ -43,7 +43,7 @@ impl NaturalScene {
             mode == self.shading && display.scene_keys().any(|key| {
                 matches!(display.displayed(key), Lookup::Known(record)
                     if Arc::ptr_eq(record.sources().content(), content)
-                        && display.source_status(key, record.sources(), record.speculative) == Some(ContextStatus::Compatible))
+                        && display.source_status(key, record.sources(), record.is_speculative()) == Some(ContextStatus::Compatible))
             })
         });
         let mut progress = SceneProgress::default();

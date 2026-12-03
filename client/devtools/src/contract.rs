@@ -1,5 +1,5 @@
 use bevy::prelude::*;
-use render::NaturalView;
+use terrain_display::NaturalView;
 
 use crate::{
     clock::FrameStamp,
@@ -83,7 +83,7 @@ pub trait TelemetrySource: Resource {
         scene: Option<&render::NaturalScene>,
     ) -> Option<FlowSnapshot>;
     /// 返回当前活跃世界对应的显示域只读引用；世界退役期间为 `None`。
-    fn display(&self) -> Option<&render::NaturalDisplay>;
+    fn display(&self) -> Option<&terrain_display::NaturalDisplay>;
     /// 返回确认副本主视图分组。
     fn replica_group(&self) -> replica::GroupId;
 }

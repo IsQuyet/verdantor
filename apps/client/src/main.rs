@@ -83,7 +83,7 @@ fn launch() -> Result<(), Box<dyn Error>> {
              当前支持单格及平滑地形工具与本地世界存档。",
             config::mesher_names(),
             config::shading_names(),
-            render::NaturalView::default(),
+            terrain_display::NaturalView::default(),
             render::ShadingMode::default(),
             config::MAX_VIEW_METERS,
             config::ViewDistance::default().meters(),

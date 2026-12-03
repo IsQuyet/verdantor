@@ -25,8 +25,9 @@ use devtools::{
     CpuFrame, CpuMetric, DiagnosticsSet, FlowSnapshot, FrameStamp, PrimaryGameCamera, Telemetry,
     TelemetrySource, install_core, install_graphics,
 };
-use render::{NaturalDisplay, NaturalScene};
+use render::NaturalScene;
 use replica::{ClientSession, GroupId};
+use terrain_display::NaturalDisplay;
 
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(45);
 const FRAME_PAUSE: Duration = Duration::from_millis(1);
@@ -330,7 +331,7 @@ fn edit_preview_draws_and_clears_real_outline_pixels() {
     use crate::edit_pick::{EditPick, Preview};
 
     let options =
-        super::super::lifecycle_support::lifecycle_options(render::NaturalView::default());
+        super::super::lifecycle_support::lifecycle_options(terrain_display::NaturalView::default());
     let (_, integrated) = crate::startup::start(&options).unwrap();
     let mut fixture = OffscreenGpuFixture::from_app(App::new());
     fixture

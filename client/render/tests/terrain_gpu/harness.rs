@@ -28,8 +28,8 @@ use bevy::{
 use mesh::NaturalMethod;
 use rayon::ThreadPoolBuilder;
 use render::{ContentGpuLimits, NaturalScene, SceneLimits, ShadingMode, TerrainResources};
-use render::{DisplayGroupId, DisplayLimits, DisplayTicket, NaturalDisplay, NaturalView};
 use space::{ChunkKey, Frame};
+use terrain_display::{DisplayGroupId, DisplayLimits, DisplayTicket, NaturalDisplay, NaturalView};
 
 use super::view::{
     advance_scene, await_display, display_record, make_active_materials_unlit, nonzero,

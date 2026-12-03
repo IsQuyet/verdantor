@@ -4,10 +4,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use render::{
+use replica::ViewChangeScope;
+use terrain_display::{
     DisplayBudget, DisplayError, DisplayGroupId, DisplayIssue, DisplayLimits, NaturalDisplay,
 };
-use replica::ViewChangeScope;
 use voxel::Lookup;
 use world_state::{ContextStatus, WorldRun};
 

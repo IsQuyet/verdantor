@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use bevy::{input::keyboard::Key, prelude::*, window::PrimaryWindow};
-use render::{DisplayRecord, NaturalChunk, NaturalScene, NaturalView, ShadingMode};
+use render::{NaturalChunk, NaturalScene, ShadingMode};
 use replica::{ClientSession, ClientSet, PresentationView};
 use space::ChunkKey;
+use terrain_display::{DisplayRecord, NaturalView};
 use voxel::Lookup;
 
 use super::{

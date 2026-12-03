@@ -7,8 +7,9 @@ use bevy::{
     prelude::*,
     render::{renderer::RenderDevice, storage::ShaderBuffer},
 };
-use render::{DisplayMemoryBreakdown, NaturalScene, TerrainMaterial, TerrainResources};
+use render::{NaturalScene, TerrainMaterial, TerrainResources};
 use replica::ClientSession;
+use terrain_display::DisplayMemoryBreakdown;
 
 #[cfg(feature = "telemetry")]
 use super::model::GpuAllocationGroup;

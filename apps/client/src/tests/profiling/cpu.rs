@@ -5,7 +5,8 @@ use std::{
 
 use bevy::prelude::*;
 use host::ServerExitReason;
-use render::{NaturalDisplay, NaturalScene, NaturalView};
+use render::NaturalScene;
+use terrain_display::{NaturalDisplay, NaturalView};
 
 use super::super::headless::{APPLICATION_RUN, headless_integrated, settled_memory_inventory};
 use crate::{config::Options, runtime::ClientRuntime, startup::start};
@@ -67,7 +68,10 @@ fn cpu_128m_pipeline() {
             if let Some(fault) = report.fault {
                 failures.push(fault);
             }
-            match report.display_shutdown.map(render::DisplayShutdown::wait) {
+            match report
+                .display_shutdown
+                .map(terrain_display::DisplayShutdown::wait)
+            {
                 Some(Ok(end)) => {
                     if let Some(fault) = end.fault {
                         failures.push(format!("显示任务域关闭失败：{fault}"));

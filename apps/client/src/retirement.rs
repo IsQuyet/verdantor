@@ -5,7 +5,7 @@ use std::{
 };
 
 use host::{ServerExitReason, ServerShutdown};
-use render::{DisplayShutdown, NaturalView};
+use terrain_display::{DisplayShutdown, NaturalView};
 
 use crate::startup::{Integrated, WorldFactory};
 

@@ -5,11 +5,11 @@ use std::{
 };
 
 use content::{PackSource, compile};
-use render::{
-    DisplayBudget, DisplayGroupId, DisplayIssue, DisplayLimits, NaturalDisplay, NaturalView,
-};
 use replica::ViewChangeScope;
 use space::{ChunkKey, SpaceId};
+use terrain_display::{
+    DisplayBudget, DisplayGroupId, DisplayIssue, DisplayLimits, NaturalDisplay, NaturalView,
+};
 use voxel::{
     BrickIndex, BrickPosition, ChunkData, ChunkIndex, Lookup, NaturalId, NaturalSample, VoxelSample,
 };

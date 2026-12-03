@@ -2,9 +2,10 @@ use std::{path::PathBuf, sync::mpsc, time::Instant};
 
 use bevy::prelude::*;
 use net::InterestApproval;
-use render::{DisplayGroupId, DisplayShutdown, NaturalDisplay, SceneStats};
+use render::SceneStats;
 use replica::{ConnectionStatus, GroupId, PredictedChange};
 use space::ChunkKey;
+use terrain_display::{DisplayGroupId, DisplayShutdown, NaturalDisplay};
 
 use crate::{
     config::{Options, ViewDistance},

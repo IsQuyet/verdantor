@@ -100,7 +100,7 @@ pub(crate) enum StartupError {
     Host(host::StartError),
     Storage(storage::StorageError),
     RetirementWorker(std::io::Error),
-    Display(render::DisplayError),
+    Display(terrain_display::DisplayError),
     ConnectionFull,
     ConnectionClosed,
     Shutdown {
@@ -298,7 +298,7 @@ pub(crate) enum DemandError {
     TargetRangeExceedsLimit { limit: usize },
     Space(space::SpaceError),
     Session(replica::ClientError),
-    Display(render::DisplayError),
+    Display(terrain_display::DisplayError),
 }
 
 impl fmt::Display for DemandError {
@@ -348,8 +348,8 @@ impl From<replica::ClientError> for DemandError {
     }
 }
 
-impl From<render::DisplayError> for DemandError {
-    fn from(error: render::DisplayError) -> Self {
+impl From<terrain_display::DisplayError> for DemandError {
+    fn from(error: terrain_display::DisplayError) -> Self {
         Self::Display(error)
     }
 }

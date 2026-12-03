@@ -15,12 +15,12 @@ use space::ChunkKey;
 use voxel::Lookup;
 use world_state::{ContextStatus, SourceManifest};
 
-use crate::config::DownstreamWork;
 use crate::terrain::{
     PackedTerrainMesh, TerrainError, TerrainLayout, pack_terrain_mesh, packing_reservation,
 };
-use crate::{DisplayRecord, NaturalDisplay};
-use crate::{DisplayTicket, NaturalView};
+use terrain_display::DownstreamWork;
+use terrain_display::{DisplayRecord, NaturalDisplay};
+use terrain_display::{DisplayTicket, NaturalView};
 
 use super::SceneError;
 
@@ -46,7 +46,7 @@ impl PackSource {
                 mode: record.mesh().mode(),
             },
             sources: record.shared_sources(),
-            speculative: record.speculative,
+            speculative: record.is_speculative(),
         }
     }
 
@@ -63,7 +63,7 @@ impl PackSource {
         {
             // 相同票号的确认回绑只替换来源凭证，网格保持原样。
             self.sources = record.shared_sources();
-            self.speculative = record.speculative;
+            self.speculative = record.is_speculative();
         }
         self.tag.mode == display.mode()
             && display.source_status(key, &self.sources, self.speculative)

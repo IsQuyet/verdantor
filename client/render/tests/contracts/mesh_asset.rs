@@ -10,8 +10,9 @@ use mesh::{
     ChunkNeighborhood, NaturalMesh, RawNaturalMesh, RawNeighborhood, RawScratch, SurfaceScratch,
     raw_natural_cubes, surface_nets,
 };
-use render::{DisplayMesh, chunk_translation, prepare_display_mesh, prepare_natural_mesh};
+use render::{chunk_translation, prepare_display_mesh, prepare_natural_mesh};
 use space::{ChunkKey, Frame, SpaceError, SpaceId, WorldPos};
+use terrain_display::DisplayMesh;
 use voxel::{ChunkData, Lookup, NaturalId, NaturalSample, VoxelSample};
 use world_state::{ChunkSnapshot, GenerationId, RunEpoch, WorldId, WorldRun};
 

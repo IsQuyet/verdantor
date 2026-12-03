@@ -3,9 +3,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use render::NaturalView;
 use render::SceneBudget;
 use space::Frame;
+use terrain_display::NaturalView;
 use tracing_subscriber::fmt::format::FmtSpan;
 
 use super::fixtures::{Fixture, SceneFixture, budget, key, upload_bytes};

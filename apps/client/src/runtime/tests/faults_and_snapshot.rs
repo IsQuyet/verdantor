@@ -220,7 +220,7 @@ fn smoke_interruption_is_reported_before_starting_recovery() {
     runtime.smoke = Some(SmokeRun::new(
         crate::config::SmokeScenario::Stationary,
         std::num::NonZeroU32::MIN,
-        render::NaturalView::default(),
+        terrain_display::NaturalView::default(),
     ));
     session.disconnect();
     assert!(matches!(

@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use bevy::prelude::*;
 use net::{InterestApproval, ServerTransport};
-use render::NaturalDisplay;
 use replica::{ClientSession, ClientSet};
 use space::{ChunkKey, SpaceId};
+use terrain_display::NaturalDisplay;
 
 use crate::{
     config::{Options, ViewDistance},
@@ -91,7 +91,7 @@ pub(super) fn demand_state_for_session(
                 .build()
                 .unwrap(),
         ),
-        render::DisplayLimits {
+        terrain_display::DisplayLimits {
             max_targets: count(max_targets),
             max_in_flight: count(1),
             max_input_bytes: count(1_000_000),

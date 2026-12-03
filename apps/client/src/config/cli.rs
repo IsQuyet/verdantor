@@ -4,7 +4,8 @@ use std::{
     path::PathBuf,
 };
 
-use render::{NaturalView, ShadingMode};
+use render::ShadingMode;
+use terrain_display::NaturalView;
 
 use super::{
     choices::{ContentInput, MESHERS, SHADINGS, SmokeScenario},

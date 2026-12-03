@@ -63,7 +63,9 @@ impl DisplayRecord {
         &self.sources
     }
 
-    pub(crate) fn shared_sources(&self) -> Arc<SourceManifest> {
+    /// 持有本条记录的来源凭证，以便在异步准备结束后复核。
+    #[must_use]
+    pub fn shared_sources(&self) -> Arc<SourceManifest> {
         Arc::clone(&self.sources)
     }
 
@@ -85,7 +87,15 @@ impl DisplayRecord {
         true
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    /// 当前来源是否包含本地预测覆盖。
+    #[must_use]
+    pub const fn is_speculative(&self) -> bool {
+        self.speculative
+    }
+
+    /// 自然几何和硬面均为空。调用方应和仍无有效记录的情况分别处理。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
         self.mesh.is_empty() && self.blocks.quads().is_empty()
     }
 

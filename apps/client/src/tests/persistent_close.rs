@@ -15,10 +15,10 @@ use bevy::{
 };
 use edit::{EditContent, EditMode, EditShape, Precondition};
 use mesh::NaturalMethod;
-use render::NaturalView;
 use replica::ClientSession;
 use space::{ChunkKey, SpaceId, WorldPos};
 use storage::{SaveProbe, SaveProbePoint, StorageError};
+use terrain_display::NaturalView;
 use voxel::{BlockId, ChunkIndex, Lookup};
 use world_state::{CommitPoint, CommitSeq};
 

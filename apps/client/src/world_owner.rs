@@ -2,7 +2,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use bevy::log::error;
 use host::ServerHandle;
-use render::{DisplayShutdown, NaturalDisplay, NaturalView};
+use terrain_display::{DisplayShutdown, NaturalDisplay, NaturalView};
 
 use crate::{
     connection::{ClientConnector, ConnectedClient},

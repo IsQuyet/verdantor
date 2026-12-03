@@ -1,7 +1,8 @@
 use devtools::{CpuFrame, FlowSnapshot, FrameStamp, RecoveryStage, TelemetrySource};
-use render::{NaturalDisplay, NaturalScene};
+use render::NaturalScene;
 use replica::{ClientSession, ConnectionStatus, GroupId};
 use space::ChunkKey;
+use terrain_display::NaturalDisplay;
 
 use crate::{diagnostics::RunDiagnostics, recovery::ConnectionLifecycle};
 

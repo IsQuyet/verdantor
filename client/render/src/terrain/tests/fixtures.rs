@@ -14,10 +14,11 @@ use space::{ChunkKey, SpaceId};
 use voxel::{ChunkData, Lookup, NaturalSample, VoxelSample};
 use world_state::{ChunkSnapshot, CommitPoint, GenerationId, RunEpoch, WorldId, WorldRun};
 
-use crate::{
+use terrain_display::{
     DisplayBudget, DisplayGroupId, DisplayLimits, DisplayRecord, NaturalDisplay,
-    terrain::{ContentGpuAssets, ContentGpuLimits, ShadingMode},
 };
+
+use crate::terrain::{ContentGpuAssets, ContentGpuLimits, ShadingMode};
 
 fn approval(subscription: SubscriptionId, center: ChunkKey) -> InterestApproval {
     let request = InterestRequest::new(

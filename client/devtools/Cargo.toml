@@ -21,6 +21,7 @@ replica = { path = "../replica" }
 serde.workspace = true
 serde_json.workspace = true
 system-memory = { path = "../system-memory", default-features = false }
+terrain-display = { path = "../terrain-display" }
 wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]

@@ -13,7 +13,7 @@ use bevy_render::render_resource::ShaderType;
 use content::TexturePeriod;
 use space::CELL_EDGE_METERS;
 
-use crate::DisplayRecord;
+use terrain_display::DisplayRecord;
 
 use super::{
     ShadingMode, TerrainError, TerrainInfluence, TerrainUniform,

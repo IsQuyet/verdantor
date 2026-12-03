@@ -7,8 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use render::{DisplayBudget, DisplayStats, NaturalDisplay};
 use space::ChunkKey;
+use terrain_display::{DisplayBudget, DisplayStats, NaturalDisplay};
 
 const HISTORY_LIMIT: usize = 8;
 
@@ -35,7 +35,7 @@ fn decision(ready: bool, faulted: bool, elapsed: Duration, timeout: Duration) ->
 struct Observation {
     elapsed: Duration,
     stats: DisplayStats,
-    issues: Vec<(ChunkKey, Option<render::DisplayIssue>)>,
+    issues: Vec<(ChunkKey, Option<terrain_display::DisplayIssue>)>,
     fault: Option<String>,
 }
 

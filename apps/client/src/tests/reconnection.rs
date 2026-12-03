@@ -7,8 +7,9 @@ use std::{
 
 use bevy::{prelude::*, window::PrimaryWindow};
 use host::ServerExitReason;
-use render::{NaturalScene, NaturalView};
+use render::NaturalScene;
 use replica::{ClientSession, GroupId};
+use terrain_display::NaturalView;
 
 use crate::{
     camera::FlyCamera,

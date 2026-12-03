@@ -1,11 +1,9 @@
 use std::time::Instant;
 
 use bevy::{ecs::system::SystemParam, prelude::*, render::storage::ShaderBuffer};
-use render::{
-    DisplayBudget, NaturalDisplay, NaturalScene, SceneAssets, SceneBudget, TerrainMaterial,
-    TerrainResources,
-};
+use render::{NaturalScene, SceneAssets, SceneBudget, TerrainMaterial, TerrainResources};
 use replica::{AdoptOutcome, ClientSession, ConnectionStatus, SyncState};
+use terrain_display::{DisplayBudget, NaturalDisplay};
 
 use crate::{
     camera::CameraFrame, config::UPLOAD_BYTES, diagnostics::CpuStage,

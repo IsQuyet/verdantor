@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use render::{
+use terrain_display::{
     DisplayBudget, DisplayGroupId, DisplayIssue, DisplayLimits, DisplayMesh, DisplayRecord,
     NaturalDisplay, NaturalView,
 };

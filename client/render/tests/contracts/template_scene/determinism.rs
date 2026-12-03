@@ -11,10 +11,10 @@ use bevy_render::{
 };
 use content::{QuarterTurn, ShapeBox};
 use mesh::NaturalMethod;
-use render::{DisplayRecord, NaturalView};
 use render::{ShadingMode, TerrainMaterial};
 use replica::ConfirmedView;
 use space::{ChunkKey, Frame};
+use terrain_display::{DisplayRecord, NaturalView};
 use voxel::LiquidId;
 use world_state::ColumnVersion;
 

@@ -99,7 +99,7 @@ fn build_and_run(
     let diagnostics_report = options.diagnostics_report.as_deref();
     let mode = runtime
         .display()
-        .map(render::NaturalDisplay::mode)
+        .map(terrain_display::NaturalDisplay::mode)
         .ok_or("显示任务域在图形装配前已关闭")?;
     let view_distance = runtime.view_distance();
     let settings = WorldScene::new(options)?;

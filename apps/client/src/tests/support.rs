@@ -72,10 +72,10 @@ pub(super) fn short_batch_integrated(
         panic!("首次连接应接纳");
     };
     let receipt = connection.receipt.clone();
-    let mut display = render::NaturalDisplay::new(
+    let mut display = terrain_display::NaturalDisplay::new(
         run,
         pool,
-        render::DisplayLimits {
+        terrain_display::DisplayLimits {
             max_targets: count(options.view_distance.display_chunks()),
             max_in_flight: tasks,
             max_input_bytes: count(64 * MIB),

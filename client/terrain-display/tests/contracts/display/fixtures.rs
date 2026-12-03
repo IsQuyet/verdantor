@@ -10,12 +10,12 @@ use net::{
     BatchChange, BatchId, BatchManifest, ChunkResult, ServerControl, SessionId, SubscriptionId,
 };
 use rayon::{ThreadPool, ThreadPoolBuilder};
-use render::{
+use replica::{ConfirmedView, Replica, ReplicaLimits};
+use space::{ChunkKey, SpaceId};
+use terrain_display::{
     DisplayBudget, DisplayGroupId, DisplayIssue, DisplayLimits, DisplayRecord, NaturalDisplay,
     NaturalView,
 };
-use replica::{ConfirmedView, Replica, ReplicaLimits};
-use space::{ChunkKey, SpaceId};
 use voxel::{BrickPosition, ChunkData, Lookup, NaturalSample, VoxelSample};
 use world_state::{
     ChunkSnapshot, ColumnVersion, CommitPoint, CommitSeq, GenerationId, RunEpoch, WorldId, WorldRun,

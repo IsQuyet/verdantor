@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use mesh::NaturalMethod;
-use render::{NaturalView, ShadingMode};
+use render::ShadingMode;
+use terrain_display::NaturalView;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SmokeScenario {

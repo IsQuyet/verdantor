@@ -4,8 +4,8 @@ use bevy_mesh::Mesh;
 use content::{CompiledBlock, QuarterTurn, ShapeBox};
 use mesh::CubeFace;
 use render::ShadingMode;
-use render::{DisplayRecord, NaturalView};
 use space::Frame;
+use terrain_display::{DisplayRecord, NaturalView};
 use voxel::{BlockId, ChunkIndex, LiquidId, Lookup};
 use world_state::ColumnVersion;
 

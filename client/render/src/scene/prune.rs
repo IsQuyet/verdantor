@@ -3,8 +3,8 @@ use space::ChunkKey;
 use voxel::Lookup;
 use world_state::ContextStatus;
 
-use crate::NaturalDisplay;
 use crate::TerrainResources;
+use terrain_display::NaturalDisplay;
 
 use super::{NaturalScene, SceneAssets, SceneProgress};
 
@@ -52,7 +52,7 @@ impl NaturalScene {
                 {
                     // 同票号只变更来源证明，保留现有实体和资产组。
                     entry.sources = record.shared_sources();
-                    entry.speculative = record.speculative;
+                    entry.speculative = record.is_speculative();
                 }
                 (entry.mode != display.mode()
                     || matches!(

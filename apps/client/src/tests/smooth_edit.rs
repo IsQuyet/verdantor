@@ -222,7 +222,7 @@ impl SaveProbe for FailFirstWrite {
 }
 
 pub(super) fn start_persistent(directory: &Path, probe: Option<&Arc<dyn SaveProbe>>) -> App {
-    let mut options = lifecycle_options(render::NaturalView::default());
+    let mut options = lifecycle_options(terrain_display::NaturalView::default());
     let args = ["--world".into(), directory.as_os_str().to_owned()];
     options.world = Options::parse(args).unwrap().unwrap().world;
     let (factory, integrated) = probe
@@ -370,7 +370,7 @@ fn runtime_fault_retires_only_assets_that_read_changed_prediction_bricks() {
     assert!(view.predicts(root));
     assert!(!view.predicts(neighbor));
     // 切换网格算法，确保邻块的当前资产在覆盖已经存在后首次构建和安装。
-    let mode = render::NaturalView::Surface(mesh::NaturalMethod::MarchingCubes);
+    let mode = terrain_display::NaturalView::Surface(mesh::NaturalMethod::MarchingCubes);
     app.world_mut()
         .resource_mut::<devtools::MeshSelection>()
         .request(mode);

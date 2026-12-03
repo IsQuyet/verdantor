@@ -3,8 +3,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use render::{DisplayProgress, DisplayStats, SceneProgress, SceneStats};
+use render::{SceneProgress, SceneStats};
 use replica::ReplicaStats;
+use terrain_display::{DisplayProgress, DisplayStats};
 
 const SAMPLE_CAPACITY: usize = 256;
 const REPORT_FRAMES: u64 = 240;

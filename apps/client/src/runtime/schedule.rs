@@ -4,8 +4,9 @@ use bevy::{
     ecs::schedule::common_conditions::resource_exists, prelude::*,
     render::view::screenshot::Screenshot, window::PrimaryWindow,
 };
-use render::{NaturalDisplay, NaturalScene};
+use render::NaturalScene;
 use replica::{ClientSession, ClientSet, ConnectionStatus};
+use terrain_display::NaturalDisplay;
 
 use crate::{
     config::window_title, controls::Action, recovery::ConnectionLifecycle, smoke::SmokeRun,

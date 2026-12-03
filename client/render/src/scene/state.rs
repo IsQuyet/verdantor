@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Weak},
+    sync::Arc,
 };
 
 use bevy_camera::{primitives::Aabb, visibility::Visibility};
@@ -16,7 +16,8 @@ use world_state::SourceManifest;
 
 use crate::chunk_translation;
 use crate::terrain::{PreparedTerrainMesh, ShadingMode, TerrainResources};
-use crate::{DisplayRecord, DisplayTicket, NaturalDisplay, NaturalView};
+use terrain_display::DisplayOwner;
+use terrain_display::{DisplayRecord, DisplayTicket, NaturalDisplay, NaturalView};
 
 use super::{
     SceneAssets, SceneError, SceneLimits, SceneProgress, SceneRetirement, SceneStats,
@@ -56,7 +57,7 @@ pub(super) struct Blocked {
 /// 等回收预算推进后再安装新组，不要求永久保留双份容量。
 #[derive(Resource)]
 pub struct NaturalScene {
-    pub(super) owner: Weak<()>,
+    pub(super) owner: DisplayOwner,
     pub(super) shading: ShadingMode,
     pub(super) limits: SceneLimits,
     pub(super) packing: PackingQueue,
@@ -74,7 +75,7 @@ impl NaturalScene {
     pub fn new(display: &NaturalDisplay, shading: ShadingMode, limits: SceneLimits) -> Self {
         let output = limits.max_prepared_bytes.min(limits.max_asset_bytes);
         Self {
-            owner: Arc::downgrade(display.identity()),
+            owner: display.owner(),
             shading,
             limits,
             packing: PackingQueue::new(
@@ -125,7 +126,7 @@ impl NaturalScene {
                 ticket: record.ticket(),
                 mode: record.mesh().mode(),
                 sources: record.shared_sources(),
-                speculative: record.speculative,
+                speculative: record.is_speculative(),
                 rendered: None,
             },
         );
@@ -374,7 +375,7 @@ mod tests {
                     .build()
                     .unwrap(),
             ),
-            crate::DisplayLimits {
+            terrain_display::DisplayLimits {
                 max_targets: NonZeroUsize::MIN,
                 max_in_flight: NonZeroUsize::MIN,
                 max_input_bytes: NonZeroUsize::MIN,

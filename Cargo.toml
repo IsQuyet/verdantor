@@ -6,6 +6,7 @@ members = [
     "client/render",
     "client/replica",
     "client/system-memory",
+    "client/terrain-display",
     "crates/character",
     "crates/compute",
     "crates/content",

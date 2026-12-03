@@ -1,10 +1,10 @@
 use std::{collections::HashSet, sync::Arc};
 
 use mesh::NaturalMethod;
-use render::{
+use replica::ViewChangeScope;
+use terrain_display::{
     DisplayBudget, DisplayError, DisplayGroupId, DisplayIssue, NaturalDisplay, NaturalView,
 };
-use replica::ViewChangeScope;
 use voxel::BrickPosition;
 
 use super::fixtures::{

@@ -2,7 +2,7 @@ use space::ChunkKey;
 use voxel::Lookup;
 use world_state::ContextStatus;
 
-use crate::{DisplayRecord, NaturalDisplay};
+use terrain_display::{DisplayRecord, NaturalDisplay};
 
 use super::NaturalScene;
 
@@ -56,7 +56,7 @@ impl NaturalScene {
         }
         #[cfg(feature = "profiling")]
         let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.validate", key = ?key, ticket = record.ticket().value(), mode = ?record.mesh().mode()).entered();
-        (display.source_status(key, record.sources(), record.speculative)
+        (display.source_status(key, record.sources(), record.is_speculative())
             == Some(ContextStatus::Compatible))
         .then_some(record)
     }

@@ -11,11 +11,12 @@ use bevy::{asset::Asset, prelude::*, reflect::structs::Struct, render::storage::
 use host::ServerHandle;
 use rayon::ThreadPoolBuilder;
 use render::{
-    ContentGpuAssets, DisplayLimits, DisplayMesh, NaturalChunk, NaturalDisplay, NaturalScene,
-    NaturalView, ShadingMode, TerrainMaterial, TerrainResources, prepare_terrain_mesh,
+    ContentGpuAssets, NaturalChunk, NaturalScene, ShadingMode, TerrainMaterial, TerrainResources,
+    prepare_terrain_mesh,
 };
 use replica::{ClientSession, GroupId, SyncState};
 use space::{CELL_EDGE_METERS, CHUNK_EDGE_U8, ChunkKey, ChunkRange, SpaceId};
+use terrain_display::{DisplayLimits, DisplayMesh, NaturalDisplay, NaturalView};
 use world_state::{RunEpoch, WorldId, WorldRun};
 
 use crate::{

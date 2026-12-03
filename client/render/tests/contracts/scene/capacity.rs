@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use bevy_mesh::Mesh3d;
 use bevy_pbr::MeshMaterial3d;
-use render::DisplayGroupId;
 use render::{NaturalScene, SceneBudget, SceneLimits, SceneProgress, ShadingMode, TerrainMaterial};
 use space::Frame;
+use terrain_display::DisplayGroupId;
 
 use super::fixtures::{
     Fixture, MODES, SceneFixture, await_meshes, budget, count, key, upload_bytes,

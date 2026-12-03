@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use render::{DisplayGroupId, NaturalView};
 use render::{NaturalScene, SceneBudget, SceneLimits, SceneProgress, ShadingMode};
 use space::Frame;
+use terrain_display::{DisplayGroupId, NaturalView};
 
 use super::fixtures::{
     Fixture, SceneFixture, await_meshes, budget, count, key, record, upload_bytes,

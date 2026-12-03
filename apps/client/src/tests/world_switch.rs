@@ -10,8 +10,9 @@ use bevy::{
     prelude::*,
     window::{ClosingWindow, PrimaryWindow, WindowCloseRequested},
 };
-use render::{NaturalScene, NaturalView};
+use render::NaturalScene;
 use replica::ClientSession;
+use terrain_display::NaturalView;
 use world_state::{RunEpoch, WorldRun};
 
 use super::{
@@ -112,7 +113,9 @@ fn await_switch(app: &mut App, label: &'static str, ready: impl Fn(&World) -> bo
             (
                 phase.notice(false).map(std::borrow::Cow::into_owned),
                 replica.map(|r| (r.run_id(), r.confirmed().len())),
-                runtime.display().map(render::NaturalDisplay::stats),
+                runtime
+                    .display()
+                    .map(terrain_display::NaturalDisplay::stats),
                 scene.map(NaturalScene::stats),
             )
         }) {

@@ -17,6 +17,7 @@ use crate::{
     DisplayBudget, DisplayError, DisplayGroupId, DisplayLimits, DisplayMemoryBreakdown,
     NaturalView,
     config::DownstreamWork,
+    identity::DisplayOwner,
     task::{MeshTask, TaskKey},
 };
 
@@ -228,13 +229,21 @@ impl NaturalDisplay {
         Some(task)
     }
 
-    pub(crate) const fn identity(&self) -> &Arc<()> {
-        &self.identity
+    /// 取得用于绑定下游场景的弱身份，不延长本实例生命周期。
+    #[must_use]
+    pub fn owner(&self) -> DisplayOwner {
+        DisplayOwner::new(&self.identity)
+    }
+
+    /// 核对下游场景当前是否仍绑定本实例。
+    #[must_use]
+    pub fn matches_owner(&self, owner: &DisplayOwner) -> bool {
+        owner.matches(&self.identity)
     }
 
     /// 从现有显示配置派生下游 CPU 周转的输入上限和槽位，复用同一计算池。
     #[must_use]
-    pub(crate) fn downstream_work(&self) -> DownstreamWork {
+    pub fn downstream_work(&self) -> DownstreamWork {
         DownstreamWork {
             pool: Arc::clone(&self.pool),
             max_in_flight: self.limits.max_in_flight,
@@ -242,11 +251,14 @@ impl NaturalDisplay {
         }
     }
 
-    pub(crate) fn scene_keys(&self) -> impl Iterator<Item = ChunkKey> + '_ {
+    /// 枚举当前目标，含等待输入的目标。迭代顺序不表示优先级。
+    pub fn scene_keys(&self) -> impl Iterator<Item = ChunkKey> + '_ {
         self.cache.entries.keys().copied()
     }
 
-    pub(crate) fn source_status(
+    /// 按当前有效输入复核持有的来源。目标已撤下时返回 `None`。
+    #[must_use]
+    pub fn source_status(
         &self,
         key: ChunkKey,
         sources: &SourceManifest,
@@ -273,7 +285,9 @@ impl NaturalDisplay {
         })
     }
 
-    pub(crate) fn priority(&self, key: ChunkKey) -> (u128, u32, [i64; 3]) {
+    /// 提供稳定的下游派活顺序，依次比较距离、空间身份与坐标。
+    #[must_use]
+    pub fn priority(&self, key: ChunkKey) -> (u128, u32, [i64; 3]) {
         self.cache
             .entries
             .get(&key)

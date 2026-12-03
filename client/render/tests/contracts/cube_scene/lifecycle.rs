@@ -3,8 +3,8 @@ use std::sync::Arc;
 use bevy_mesh::Mesh;
 use mesh::CubeFace;
 use render::SceneBudget;
-use render::{DisplayBudget, DisplayGroupId};
 use space::Frame;
+use terrain_display::{DisplayBudget, DisplayGroupId};
 use voxel::{LiquidId, Lookup};
 use world_state::{ColumnVersion, CommitSeq};
 

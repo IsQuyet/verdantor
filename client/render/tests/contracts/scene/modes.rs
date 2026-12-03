@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use bevy_mesh::Mesh;
-use render::DisplayGroupId;
 use render::{SceneBudget, SceneProgress};
 use space::Frame;
+use terrain_display::DisplayGroupId;
 use world_state::ContextStatus;
 
 use super::fixtures::{

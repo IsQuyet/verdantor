@@ -4,7 +4,7 @@ use bevy_mesh::{Indices, Mesh, PrimitiveTopology};
 use mesh::{MeshError, SurfaceGeometry};
 use space::{CELL_EDGE_METERS, ChunkKey, Frame, SpaceError};
 
-use crate::DisplayMesh;
+use terrain_display::DisplayMesh;
 
 /// 可交给 Bevy 资源系统的自然形状，位置相对 Chunk 原点，单位为米。
 ///

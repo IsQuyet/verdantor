@@ -9,9 +9,10 @@ use std::{
 use bevy::{prelude::*, window::PrimaryWindow};
 use host::ServerExitReason;
 use mesh::NaturalMethod;
-use render::{DisplayMesh, NaturalChunk, NaturalScene, NaturalView, ShadingMode};
+use render::{NaturalChunk, NaturalScene, ShadingMode};
 use replica::{ClientSession, GroupId};
 use space::{ChunkKey, ChunkRange, SpaceId};
+use terrain_display::{DisplayMesh, NaturalView};
 
 use crate::{
     camera::FlyCamera,
@@ -359,7 +360,10 @@ fn camera_movement_updates_scenes_from_confirmed_data_in_the_same_subscription()
     assert!(released_content.upgrade().is_none());
 }
 
-fn confirmed_display_ticket(world: &World, key: ChunkKey) -> Option<render::DisplayTicket> {
+fn confirmed_display_ticket(
+    world: &World,
+    key: ChunkKey,
+) -> Option<terrain_display::DisplayTicket> {
     let display = world.resource::<ClientRuntime>().display()?;
     let confirmed = world
         .resource::<ClientSession>()
@@ -413,7 +417,7 @@ fn stationary_discard_and_refill_reuse_the_confirmed_display() {
         assert_eq!(record.ticket(), ticket);
         assert_eq!(
             display.issue(discarded),
-            Some(render::DisplayIssue::MissingInput { key: discarded })
+            Some(terrain_display::DisplayIssue::MissingInput { key: discarded })
         );
     }
     await_client_checkpoint(&mut app, "中心区块同源回填", |world| {

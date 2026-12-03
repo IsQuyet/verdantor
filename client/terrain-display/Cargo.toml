@@ -1,0 +1,51 @@
+[package]
+name = "terrain-display"
+description = "Verdantor 客户端地形显示的有界 CPU 派生"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+profiling = [
+    "compute/profiling",
+    "content/profiling",
+    "dep:tracing",
+    "mesh/profiling",
+    "replica/profiling",
+    "voxel/profiling",
+]
+profiling-detailed = [
+    "content/profiling-detailed",
+    "mesh/profiling-detailed",
+    "profiling",
+    "replica/profiling-detailed",
+    "voxel/profiling-detailed",
+]
+
+[dependencies]
+bevy_ecs.workspace = true
+compute = { path = "../../crates/compute" }
+content = { path = "../../crates/content" }
+crossbeam-channel.workspace = true
+mesh = { path = "../../crates/mesh" }
+rayon.workspace = true
+replica = { path = "../replica" }
+space = { path = "../../crates/space" }
+tracing = { workspace = true, optional = true }
+voxel = { path = "../../crates/voxel" }
+world-state = { path = "../../crates/world-state" }
+
+[dev-dependencies]
+blake3.workspace = true
+net = { path = "../../crates/net" }
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[[test]]
+name = "contracts"
+path = "tests/contracts/mod.rs"
+
+[lints]
+workspace = true

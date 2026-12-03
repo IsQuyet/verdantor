@@ -4,9 +4,9 @@ use bevy_mesh::{Mesh, VertexAttributeValues};
 use bevy_transform::components::Transform;
 use content::QuarterTurn;
 use mesh::NaturalMethod;
-use render::{DisplayBudget, DisplayGroupId};
 use render::{SceneProgress, ShadingMode, chunk_translation};
 use space::Frame;
+use terrain_display::{DisplayBudget, DisplayGroupId};
 use voxel::{ChunkIndex, ColumnKind, LiquidId, Lookup};
 use world_state::{ColumnVersion, CommitSeq};
 

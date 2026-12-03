@@ -15,9 +15,9 @@ use host::{
     spawn_persistent_server_with_motion, spawn_server, spawn_server_with_motion,
 };
 use net::{LocalLimits, QueueLimits, ReceiveLimits};
-use render::{DisplayLimits, NaturalDisplay, NaturalView};
 use replica::{ClientLimits, ReplicaLimits};
 use replication::{AuditLimits, CacheLimits, InterestLimits, SessionLimits};
+use terrain_display::{DisplayLimits, NaturalDisplay, NaturalView};
 use world::ResidencyLimits;
 use world_state::{RunEpoch, WorldId, WorldRun};
 use worldgen::{Generator, TerrainBindings, TerrainGenerator, TerrainParameters};

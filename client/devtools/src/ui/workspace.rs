@@ -1,6 +1,6 @@
 use bevy_egui::egui;
 use egui_dock::{DockArea, TabViewer};
-use render::NaturalView;
+use terrain_display::NaturalView;
 
 use super::super::{
     contract::MeshSelection,

@@ -4,7 +4,7 @@ use bevy::{
     prelude::*,
     window::{PrimaryWindow, WindowCloseRequested},
 };
-use render::NaturalDisplay;
+use terrain_display::NaturalDisplay;
 
 use crate::{
     controls::Action,

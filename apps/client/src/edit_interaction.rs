@@ -428,9 +428,9 @@ mod tests {
         LocalLimits, LocalServer, QueueLimits, ReceiveLimits, ServerControl, ServerTransport,
         SessionId,
     };
-    use render::{DisplayLimits, NaturalDisplay};
     use replica::{ClientAuditLimits, ClientLimits, PredictionMiss, ReplicaLimits};
     use space::{ChunkRange, SpaceId, WorldPos};
+    use terrain_display::{DisplayLimits, NaturalDisplay};
     use voxel::{ChunkData, NaturalId, VoxelSample};
     use world_state::{ChunkSnapshot, ChunkUpdate, CommitSeq, GenerationId, RunEpoch, WorldId};
 

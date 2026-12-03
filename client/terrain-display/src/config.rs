@@ -3,7 +3,7 @@ use std::{num::NonZeroUsize, sync::Arc};
 use rayon::ThreadPool;
 
 /// 下游打包复用的计算池和现有额度。下游独立记账，不从显示任务扣减槽位。
-pub(crate) struct DownstreamWork {
+pub struct DownstreamWork {
     /// 与网格重建共用的池，调用者负责自己任务域的关闭。
     pub pool: Arc<ThreadPool>,
     /// 下游任务域同时承接的最多任务数。
