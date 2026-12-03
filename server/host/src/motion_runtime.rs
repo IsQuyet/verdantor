@@ -145,7 +145,9 @@ impl Actor {
         let result = self.solve(world, setup, tick, intent, allows, prepares);
         #[cfg(feature = "profiling")]
         tracing::info!(target: "verdantor::profiling", tick = tick.get(), input = has_input,
-            adopted = matches!(result, Ok(Some(_))), "host.motion.stream_step");
+            adopted = matches!(result, Ok(Some(_))),
+            vertical_speed = ?result.as_ref().ok().and_then(|sampled| sampled.as_ref()).map(|sampled| sampled.pose.vertical_speed()),
+            "host.motion.stream_step");
         result
             .map(|sampled| {
                 sampled.map(|sampled| MotionPose {
