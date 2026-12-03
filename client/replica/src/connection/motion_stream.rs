@@ -65,8 +65,8 @@ impl MotionState {
         matches!(self.phase, Phase::Running { .. })
     }
 
-    fn is_flying(&self) -> bool {
-        matches!(self.phase, Phase::Flying)
+    fn can_request_walk_near(&self) -> bool {
+        matches!(self.phase, Phase::Dormant | Phase::Flying)
     }
 
     fn prepare_switch(&mut self) {
@@ -294,7 +294,7 @@ impl ClientSession {
         let motion = self.motion.as_mut().ok_or(MotionQueueError::NotEnabled)?;
         let allowed = match request {
             MovementSwitch::Fly => motion.is_walking(),
-            MovementSwitch::WalkNear { .. } => motion.is_flying(),
+            MovementSwitch::WalkNear { .. } => motion.can_request_walk_near(),
         };
         if !allowed {
             return Err(MotionQueueError::InvalidSwitch);
@@ -463,7 +463,11 @@ impl ClientSession {
                 .ok_or(ClientFault::UnexpectedMotion)?
                 .enter_walking(self.run, sampled, future_ticks)?,
             (MovementSwitch::WalkNear { .. }, MovementSwitchOutcome::WalkRejected(_)) => {
-                if !self.motion.as_ref().is_some_and(MotionState::is_flying) {
+                if !self
+                    .motion
+                    .as_ref()
+                    .is_some_and(MotionState::can_request_walk_near)
+                {
                     return Err(ClientFault::UnexpectedMotion);
                 }
             }

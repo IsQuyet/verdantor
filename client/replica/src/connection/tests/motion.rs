@@ -382,6 +382,101 @@ fn walking_switch_installs_only_authoritative_state_and_rejection_keeps_flying()
     );
 }
 
+// Dormant 表示尚无角色，与宿主无运动状态一致，因此可以直接请求安全落脚。
+#[test]
+fn dormant_flight_mode_can_request_walk_near_and_accept_authoritative_outcome() {
+    let (mut client, mut server, _, _) = established_client();
+    client
+        .enable_motion_stream(walker(), NonZeroUsize::new(4).unwrap())
+        .unwrap();
+    assert_eq!(client.motion_stream_progress(), None);
+
+    let request = MovementSwitch::WalkNear {
+        frame: Frame::from(test_key(0)),
+        eye: [12.0, 12.0, 12.0],
+    };
+    client.request_movement_switch(request).unwrap();
+    client.send();
+    assert_eq!(
+        server.try_receive(receive_limits()).unwrap(),
+        ClientControl::SwitchMovement(request)
+    );
+
+    let sampled = MotionPose {
+        tick: stream_tick(3),
+        pose: pose(14.0),
+        terrain_at: CommitPoint::baseline(client.run()),
+    };
+    let outcome = MovementSwitchOutcome::Walking {
+        sampled,
+        future_ticks: stream_tick(5),
+    };
+    server
+        .try_send_control(ServerControl::MovementSwitched(Box::new(outcome)))
+        .unwrap();
+    client.receive(Instant::now());
+    assert_eq!(client.motion_stream_progress().unwrap().sampled(), sampled);
+    assert_eq!(client.motion_stream_window(), Some(stream_tick(5)));
+    assert_eq!(client.take_movement_switch_outcome(), Some(outcome));
+}
+
+// Dormant 发出的 WalkNear 被拒绝时继续保持无角色，仍可再次请求安全落脚。
+#[test]
+fn rejected_dormant_walk_near_preserves_flight_without_a_role() {
+    let (mut client, mut server, _, _) = established_client();
+    client
+        .enable_motion_stream(walker(), NonZeroUsize::new(4).unwrap())
+        .unwrap();
+    let request = MovementSwitch::WalkNear {
+        frame: Frame::from(test_key(0)),
+        eye: [12.0, 12.0, 12.0],
+    };
+    client.request_movement_switch(request).unwrap();
+    client.send();
+    assert_eq!(
+        server.try_receive(receive_limits()).unwrap(),
+        ClientControl::SwitchMovement(request)
+    );
+
+    let rejected = MovementSwitchOutcome::WalkRejected(net::MotionRejection::NoSafeSpawn);
+    server
+        .try_send_control(ServerControl::MovementSwitched(Box::new(rejected)))
+        .unwrap();
+    client.receive(Instant::now());
+    assert!(client.motion_stream_progress().is_none());
+    assert_eq!(client.take_movement_switch_outcome(), Some(rejected));
+
+    client.request_movement_switch(request).unwrap();
+    assert!(client.movement_switch_pending());
+}
+
+// 等待出生请求或出生回执期间尚无权威飞行态，不接受安全落脚请求。
+#[test]
+fn spawn_pending_phases_reject_walk_near() {
+    let request = MovementSwitch::WalkNear {
+        frame: Frame::from(test_key(0)),
+        eye: [12.0, 12.0, 12.0],
+    };
+    let (mut client, mut server, _, _) = established_client();
+    client
+        .enable_motion_stream(walker(), NonZeroUsize::new(4).unwrap())
+        .unwrap();
+    client.request_motion_spawn().unwrap();
+    assert_eq!(
+        client.request_movement_switch(request),
+        Err(MotionQueueError::InvalidSwitch)
+    );
+    client.send();
+    assert_eq!(
+        server.try_receive(receive_limits()).unwrap(),
+        ClientControl::SpawnCharacter
+    );
+    assert_eq!(
+        client.request_movement_switch(request),
+        Err(MotionQueueError::InvalidSwitch)
+    );
+}
+
 // 未请求或方向不匹配的运动切换终态按既有运动协议故障结束连接。
 #[test]
 fn unexpected_movement_switch_outcome_fails_the_connection() {
