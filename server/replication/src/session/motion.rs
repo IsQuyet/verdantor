@@ -244,10 +244,17 @@ impl Session {
         &mut self,
         batch: &MotionBatch,
     ) -> Result<(), DisconnectReason> {
-        self.motion
+        let motion = self
+            .motion
             .as_mut()
-            .ok_or(DisconnectReason::InvalidRequest)?
-            .ingest(batch)
+            .ok_or(DisconnectReason::InvalidRequest)?;
+        #[cfg(feature = "profiling")]
+        if let StreamPhase::Running { through_tick, .. } = &motion.phase {
+            tracing::info!(target: "verdantor::profiling", session = ?self.id,
+                first_tick = batch.first_tick().get(), last_tick = batch.last_tick().get(),
+                through_tick = through_tick.get(), "host.motion.stream_received");
+        }
+        motion.ingest(batch)
     }
 
     pub(super) fn request_spawn(&mut self) -> Result<(), DisconnectReason> {
