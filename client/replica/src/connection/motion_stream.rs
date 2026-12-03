@@ -7,7 +7,8 @@ use std::{
 
 use character::{MoveError, Pose, WalkIntent, WalkOutcome, Walker};
 use net::{
-    ClientControl, MotionBatch, MotionProgress, MotionRejection, MotionStream, SendRejected,
+    ClientControl, MotionBatch, MotionPose, MotionProgress, MotionRejection, MotionStream,
+    MovementSwitch, MovementSwitchOutcome, SendRejected,
 };
 use query::TerrainChunk;
 use space::ChunkKey;
@@ -16,7 +17,7 @@ use world_state::{CommitPoint, WorldRun};
 use super::{
     motion::{MotionQueueError, MotionReplay},
     outbound::SendProgress,
-    session::{ClientSession, ConnectionStatus, Link},
+    session::{ClientSession, ConnectionStatus, Link, PendingMovementSwitch},
 };
 use crate::{ClientFault, GroupId, SyncState};
 
@@ -26,6 +27,7 @@ enum Phase {
     Dormant,
     SendSpawn,
     AwaitSpawn,
+    Flying,
     Running {
         progress: MotionProgress,
         window: NonZeroU64,
@@ -57,6 +59,44 @@ impl MotionState {
             prediction: None,
             rejection: None,
         }
+    }
+
+    fn is_walking(&self) -> bool {
+        matches!(self.phase, Phase::Running { .. })
+    }
+
+    fn is_flying(&self) -> bool {
+        matches!(self.phase, Phase::Flying)
+    }
+
+    fn prepare_switch(&mut self) {
+        self.entries.clear();
+        self.prediction = None;
+        self.rejection = None;
+    }
+
+    fn enter_flying(&mut self) {
+        self.prepare_switch();
+        self.phase = Phase::Flying;
+    }
+
+    fn enter_walking(
+        &mut self,
+        run: WorldRun,
+        sampled: MotionPose,
+        future_ticks: NonZeroU64,
+    ) -> Result<(), ClientFault> {
+        if sampled.terrain_at.run() != run {
+            return Err(ClientFault::UnexpectedMotion);
+        }
+        let progress =
+            MotionProgress::new(sampled.tick, sampled).ok_or(ClientFault::UnexpectedMotion)?;
+        self.prepare_switch();
+        self.phase = Phase::Running {
+            progress,
+            window: future_ticks,
+        };
+        Ok(())
     }
 
     fn receive(&mut self, run: WorldRun, update: MotionStream) -> Result<(), ClientFault> {
@@ -234,6 +274,50 @@ impl ClientSession {
         self.motion.as_mut()?.rejection.take()
     }
 
+    /// 请求在同一连接内切换运动方式，旧编辑入可靠控制流后才发送切换请求。
+    ///
+    /// 每个请求必须与当前权威模式匹配；上一切换结果取走前不接纳下一请求。
+    ///
+    /// # Errors
+    ///
+    /// 连接已结束、运动流未启用、切换尚未完成或请求方向与当前模式不符时返回错误。
+    pub fn request_movement_switch(
+        &mut self,
+        request: MovementSwitch,
+    ) -> Result<(), MotionQueueError> {
+        if self.status() != ConnectionStatus::Online {
+            return Err(MotionQueueError::Closed);
+        }
+        if self.movement_switch.is_some() || self.movement_switch_outcome.is_some() {
+            return Err(MotionQueueError::SwitchPending);
+        }
+        let motion = self.motion.as_mut().ok_or(MotionQueueError::NotEnabled)?;
+        let allowed = match request {
+            MovementSwitch::Fly => motion.is_walking(),
+            MovementSwitch::WalkNear { .. } => motion.is_flying(),
+        };
+        if !allowed {
+            return Err(MotionQueueError::InvalidSwitch);
+        }
+        motion.prepare_switch();
+        self.movement_switch = Some(PendingMovementSwitch {
+            request,
+            sent: false,
+        });
+        Ok(())
+    }
+
+    /// 当前是否仍在等待宿主完成运动方式切换。
+    #[must_use]
+    pub fn movement_switch_pending(&self) -> bool {
+        self.movement_switch.is_some()
+    }
+
+    /// 一次性取走宿主对最近一次运动方式切换的终态结果。
+    pub fn take_movement_switch_outcome(&mut self) -> Option<MovementSwitchOutcome> {
+        self.movement_switch_outcome.take()
+    }
+
     pub(super) fn clear_motion(&mut self) {
         if let Some(motion) = &mut self.motion {
             motion.entries.clear();
@@ -270,6 +354,9 @@ impl ClientSession {
         if self.status() != ConnectionStatus::Online {
             return Err(MotionQueueError::Closed);
         }
+        if self.movement_switch.is_some() {
+            return Err(MotionQueueError::SwitchPending);
+        }
         let motion = self.motion.as_mut().ok_or(MotionQueueError::NotEnabled)?;
         if matches!(motion.phase, Phase::Dormant) {
             motion.phase = Phase::SendSpawn;
@@ -289,6 +376,9 @@ impl ClientSession {
     ) -> Result<(), MotionQueueError> {
         if self.status() != ConnectionStatus::Online {
             return Err(MotionQueueError::Closed);
+        }
+        if self.movement_switch.is_some() {
+            return Err(MotionQueueError::SwitchPending);
         }
         self.motion
             .as_mut()
@@ -325,6 +415,9 @@ impl ClientSession {
         idle_lookahead: u64,
         mut lookup: impl FnMut(ChunkKey) -> Option<&'a TerrainChunk>,
     ) -> Result<MotionReplay, MoveError> {
+        if self.movement_switch.is_some() {
+            return Ok(MotionReplay::AwaitingAuthority);
+        }
         let Some(motion) = &mut self.motion else {
             return Ok(MotionReplay::AwaitingAuthority);
         };
@@ -341,6 +434,44 @@ impl ClientSession {
                 .matches_confirmed(|source| view.snapshot(source))
                 .then_some(terrain)
         })
+    }
+
+    pub(super) fn receive_movement_switch(
+        &mut self,
+        outcome: MovementSwitchOutcome,
+    ) -> Result<(), ClientFault> {
+        let pending = self
+            .movement_switch
+            .as_ref()
+            .filter(|pending| pending.sent)
+            .ok_or(ClientFault::UnexpectedMotion)?;
+        match (pending.request, outcome) {
+            (MovementSwitch::Fly, MovementSwitchOutcome::Flying) => self
+                .motion
+                .as_mut()
+                .ok_or(ClientFault::UnexpectedMotion)?
+                .enter_flying(),
+            (
+                MovementSwitch::WalkNear { .. },
+                MovementSwitchOutcome::Walking {
+                    sampled,
+                    future_ticks,
+                },
+            ) => self
+                .motion
+                .as_mut()
+                .ok_or(ClientFault::UnexpectedMotion)?
+                .enter_walking(self.run, sampled, future_ticks)?,
+            (MovementSwitch::WalkNear { .. }, MovementSwitchOutcome::WalkRejected(_)) => {
+                if !self.motion.as_ref().is_some_and(MotionState::is_flying) {
+                    return Err(ClientFault::UnexpectedMotion);
+                }
+            }
+            _ => return Err(ClientFault::UnexpectedMotion),
+        }
+        self.movement_switch = None;
+        self.movement_switch_outcome = Some(outcome);
+        Ok(())
     }
 
     pub(super) fn receive_motion_stream(
@@ -361,6 +492,9 @@ impl ClientSession {
     }
 
     pub(super) fn send_motion_stream(&mut self) -> Result<SendProgress, ClientFault> {
+        if self.movement_switch.is_some() {
+            return Ok(SendProgress::Idle);
+        }
         let Some(motion) = &mut self.motion else {
             return Ok(SendProgress::Idle);
         };

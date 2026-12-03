@@ -91,7 +91,7 @@ impl ClientSession {
     }
 
     fn send_latest(&mut self) -> Result<(), ClientFault> {
-        const CLASSES: u8 = 5;
+        const CLASSES: u8 = 6;
         if self.cache.as_ref().is_some_and(|cache| !cache.ready()) {
             self.send_cache()?;
             return Ok(());
@@ -105,7 +105,8 @@ impl ClientSession {
                 1 => self.send_page(Instant::now())?,
                 2 => self.send_edit()?,
                 3 => self.send_group_control()?,
-                _ => self.send_motion_stream()?,
+                4 => self.send_motion_stream()?,
+                _ => self.send_movement_switch()?,
             };
             match progress {
                 SendProgress::Sent => {
@@ -122,6 +123,27 @@ impl ClientSession {
             }
         }
         Ok(())
+    }
+
+    fn send_movement_switch(&mut self) -> Result<SendProgress, ClientFault> {
+        let Some(pending) = self.movement_switch.as_ref() else {
+            return Ok(SendProgress::Idle);
+        };
+        if pending.sent || !self.edit.outbound_is_empty() {
+            return Ok(SendProgress::Idle);
+        }
+        let control = ClientControl::SwitchMovement(pending.request);
+        if send_one(&mut self.link, control)? {
+            self.movement_switch
+                .as_mut()
+                .ok_or(ClientFault::UnexpectedMotion)?
+                .sent = true;
+            Ok(SendProgress::Sent)
+        } else if self.status() == ConnectionStatus::Online {
+            Ok(SendProgress::Blocked)
+        } else {
+            Ok(SendProgress::Idle)
+        }
     }
 
     fn send_cache(&mut self) -> Result<(), ClientFault> {

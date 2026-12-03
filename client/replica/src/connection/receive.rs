@@ -85,6 +85,7 @@ impl ClientSession {
                 self.edit.receive_watermark(self.run, watermark)
             }
             ServerControl::CharacterStream(update) => self.receive_motion_stream(*update),
+            ServerControl::MovementSwitched(outcome) => self.receive_movement_switch(*outcome),
             control => {
                 let subscription = match &control {
                     ServerControl::Manifest(manifest) => manifest.id().subscription(),

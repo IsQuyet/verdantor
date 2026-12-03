@@ -22,6 +22,12 @@ pub enum MotionQueueError {
     /// 目标槽已结束、超过窗口或未严格递增。
     #[error("目标运动 tick 不在可接纳窗口或顺序无效")]
     TargetTick,
+    /// 当前连接已有尚未完成或尚未取走结果的运动方式切换。
+    #[error("运动方式切换仍待处理")]
+    SwitchPending,
+    /// 请求的运动方式与当前权威运动状态不符。
+    #[error("当前运动状态不允许此切换")]
+    InvalidSwitch,
 }
 
 /// 执行一次完整预测回放的状态。

@@ -6,14 +6,15 @@ use std::{
 
 use character::{Config, Controller, Pose, WalkConfig, WalkIntent, WalkOutcome, Walker};
 use content::ContentChunk;
+use edit::{EditMode, EditShape, Precondition};
 use mesh::{InteractionGeometry, InteractionScratch};
 use net::{
-    BatchChange, BatchId, BatchManifest, ChunkResult, ClientControl, LocalServer, MotionPose,
-    MotionProgress, MotionStream, ReceiveError, SendRejected, ServerControl, ServerTransport,
-    SessionId,
+    BatchChange, BatchId, BatchManifest, ChunkResult, ClientControl, EditOutcome, LocalServer,
+    MotionPose, MotionProgress, MotionStream, MovementSwitch, MovementSwitchOutcome, ReceiveError,
+    SendRejected, ServerControl, ServerTransport, SessionId,
 };
 use query::TerrainChunk;
-use space::{ChunkRange, Frame};
+use space::{ChunkRange, Frame, SpaceId, WorldPos};
 use voxel::{ChunkData, Lookup, VoxelSample};
 use world_state::{
     ChunkSnapshot, ChunkUpdate, CommitPoint, CommitSeq, GenerationId, RunEpoch, WorldId, WorldRun,
@@ -180,6 +181,222 @@ fn transport_backpressure_retries_only_the_unexpired_slots() {
         server.try_receive(receive_limits()),
         Err(ReceiveError::Empty)
     );
+}
+
+// 背压下编辑先进入可靠队列；等待期间拒绝新输入但仍接收旧进度和编辑耐久事实，切换只由权威回执完成。
+#[test]
+fn movement_switch_waits_for_edits_and_rebuilds_authoritative_modes() {
+    let (mut client, mut server, _, _) = established_client();
+    let sampled = spawn_stream(&mut client, &mut server);
+    let op_id = client
+        .submit_edit(
+            EditShape::Voxel(WorldPos::new(SpaceId(1), [0, 12, 0])),
+            EditMode::CarveSmooth,
+            Precondition::None,
+        )
+        .unwrap();
+    let walking = WalkIntent::new([1.0, 0.0]).unwrap();
+    client.queue_motion_at(stream_tick(11), walking).unwrap();
+    client.request_movement_switch(MovementSwitch::Fly).unwrap();
+    assert!(client.movement_switch_pending());
+
+    let super::super::session::Link::Online(transport) = &mut client.link else {
+        panic!("夹具应保持在线");
+    };
+    for _ in 0..8 {
+        transport.try_send(ClientControl::SpawnCharacter).unwrap();
+    }
+    client.send();
+    assert_eq!(
+        client.submit_edit(
+            EditShape::Voxel(WorldPos::new(SpaceId(1), [1, 12, 0])),
+            EditMode::CarveSmooth,
+            Precondition::None,
+        ),
+        Err(crate::ClientError::MovementSwitchPending)
+    );
+    assert_eq!(
+        client.queue_motion_at(stream_tick(12), walking),
+        Err(MotionQueueError::SwitchPending)
+    );
+    assert_eq!(
+        client.request_movement_switch(MovementSwitch::Fly),
+        Err(MotionQueueError::SwitchPending)
+    );
+
+    assert_eq!(
+        server.try_receive(receive_limits()).unwrap(),
+        ClientControl::SpawnCharacter
+    );
+    client.send();
+    for _ in 0..7 {
+        assert_eq!(
+            server.try_receive(receive_limits()).unwrap(),
+            ClientControl::SpawnCharacter
+        );
+    }
+    assert!(matches!(
+        server.try_receive(receive_limits()).unwrap(),
+        ClientControl::SubmitEdit(command) if command.op_id == op_id
+    ));
+    client.send();
+    assert_eq!(
+        server.try_receive(receive_limits()).unwrap(),
+        ClientControl::SwitchMovement(MovementSwitch::Fly)
+    );
+    assert_eq!(
+        server.try_receive(receive_limits()),
+        Err(ReceiveError::Empty)
+    );
+
+    let watermark = world_state::SavedWatermark::baseline(client.run());
+    server
+        .try_send_control(ServerControl::EditOutcome {
+            op_id,
+            outcome: EditOutcome::NoChange,
+        })
+        .unwrap();
+    server
+        .try_send_control(ServerControl::SavedWatermark(watermark))
+        .unwrap();
+    server
+        .try_send_control(ServerControl::CharacterStream(Box::new(
+            MotionStream::Progress(MotionProgress::new(stream_tick(11), sampled).unwrap()),
+        )))
+        .unwrap();
+    client.receive(Instant::now());
+    assert_eq!(
+        client.drain_edit_outcomes().collect::<Vec<_>>(),
+        [(op_id, EditOutcome::NoChange)]
+    );
+    assert_eq!(client.saved_watermark(), Some(watermark));
+    assert_eq!(
+        client.motion_stream_progress().unwrap().through_tick(),
+        stream_tick(11)
+    );
+    assert_eq!(client.motion_prediction(), None);
+    assert!(client.movement_switch_pending());
+
+    server
+        .try_send_control(ServerControl::MovementSwitched(Box::new(
+            MovementSwitchOutcome::Flying,
+        )))
+        .unwrap();
+    client.receive(Instant::now());
+    assert!(!client.movement_switch_pending());
+    assert_eq!(client.motion_stream_progress(), None);
+    assert_eq!(
+        client.take_movement_switch_outcome(),
+        Some(MovementSwitchOutcome::Flying)
+    );
+    assert_eq!(client.take_movement_switch_outcome(), None);
+}
+
+// 行走确认才安装新窗口；Fly 成功清空运动流，WalkRejected 维持飞行模式。
+#[test]
+fn walking_switch_installs_only_authoritative_state_and_rejection_keeps_flying() {
+    let (mut client, mut server, _, _) = established_client();
+    spawn_stream(&mut client, &mut server);
+    client.request_movement_switch(MovementSwitch::Fly).unwrap();
+    client.send();
+    assert_eq!(
+        server.try_receive(receive_limits()).unwrap(),
+        ClientControl::SwitchMovement(MovementSwitch::Fly)
+    );
+    server
+        .try_send_control(ServerControl::MovementSwitched(Box::new(
+            MovementSwitchOutcome::Flying,
+        )))
+        .unwrap();
+    client.receive(Instant::now());
+    assert_eq!(
+        client.take_movement_switch_outcome(),
+        Some(MovementSwitchOutcome::Flying)
+    );
+    assert!(client.motion_stream_progress().is_none());
+
+    let walk_request = MovementSwitch::WalkNear {
+        frame: Frame::from(test_key(0)),
+        eye: [12.0, 12.0, 12.0],
+    };
+    client.request_movement_switch(walk_request).unwrap();
+    client.send();
+    assert_eq!(
+        server.try_receive(receive_limits()).unwrap(),
+        ClientControl::SwitchMovement(walk_request)
+    );
+    let walking_sample = MotionPose {
+        tick: stream_tick(20),
+        pose: pose(15.0),
+        terrain_at: CommitPoint::baseline(client.run()),
+    };
+    let walking_outcome = MovementSwitchOutcome::Walking {
+        sampled: walking_sample,
+        future_ticks: stream_tick(6),
+    };
+    server
+        .try_send_control(ServerControl::MovementSwitched(Box::new(walking_outcome)))
+        .unwrap();
+    client.receive(Instant::now());
+    assert_eq!(
+        client.motion_stream_progress().unwrap().sampled(),
+        walking_sample
+    );
+    assert_eq!(client.motion_stream_window(), Some(stream_tick(6)));
+    assert_eq!(client.take_movement_switch_outcome(), Some(walking_outcome));
+
+    client.request_movement_switch(MovementSwitch::Fly).unwrap();
+    client.send();
+    assert_eq!(
+        server.try_receive(receive_limits()).unwrap(),
+        ClientControl::SwitchMovement(MovementSwitch::Fly)
+    );
+    server
+        .try_send_control(ServerControl::MovementSwitched(Box::new(
+            MovementSwitchOutcome::Flying,
+        )))
+        .unwrap();
+    client.receive(Instant::now());
+    assert_eq!(
+        client.take_movement_switch_outcome(),
+        Some(MovementSwitchOutcome::Flying)
+    );
+    assert!(client.motion_stream_progress().is_none());
+
+    client.request_movement_switch(walk_request).unwrap();
+    client.send();
+    assert_eq!(
+        server.try_receive(receive_limits()).unwrap(),
+        ClientControl::SwitchMovement(walk_request)
+    );
+    let rejected = MovementSwitchOutcome::WalkRejected(net::MotionRejection::NoSafeSpawn);
+    server
+        .try_send_control(ServerControl::MovementSwitched(Box::new(rejected)))
+        .unwrap();
+    client.receive(Instant::now());
+    assert!(client.motion_stream_progress().is_none());
+    assert_eq!(client.take_movement_switch_outcome(), Some(rejected));
+    assert_eq!(
+        client.request_movement_switch(MovementSwitch::Fly),
+        Err(MotionQueueError::InvalidSwitch)
+    );
+}
+
+// 未请求或方向不匹配的运动切换终态按既有运动协议故障结束连接。
+#[test]
+fn unexpected_movement_switch_outcome_fails_the_connection() {
+    let (mut client, mut server, _, _) = established_client();
+    server
+        .try_send_control(ServerControl::MovementSwitched(Box::new(
+            MovementSwitchOutcome::Flying,
+        )))
+        .unwrap();
+    client.receive(Instant::now());
+    assert_eq!(
+        client.status(),
+        crate::ConnectionStatus::Failed(crate::ClientFault::UnexpectedMotion)
+    );
+    assert_eq!(client.take_movement_switch_outcome(), None);
 }
 
 fn confirmed_neighborhood() -> (ClientSession, LocalServer) {

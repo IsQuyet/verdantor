@@ -129,6 +129,8 @@ pub enum ClientError {
     AuditCapacity,
     /// 待发编辑命令队列已满，原命令未入队。
     EditQueueFull,
+    /// 运动方式切换进行中，编辑命令未入队。
+    MovementSwitchPending,
     /// 玩家工具依赖的外侧目标格不存在。
     PickedEditTargetMissing,
     /// 玩家工具无法解析为有效编辑命令。
@@ -157,6 +159,9 @@ impl fmt::Display for ClientError {
             Self::AuditRetiring => formatter.write_str("旧审计订阅正在退役，请稍后重试需求"),
             Self::AuditCapacity => formatter.write_str("审计元数据预算无法容纳本轮状态"),
             Self::EditQueueFull => formatter.write_str("客户端待发编辑队列已满"),
+            Self::MovementSwitchPending => {
+                formatter.write_str("运动方式切换进行中，编辑命令未入队")
+            }
             Self::PickedEditTargetMissing => formatter.write_str("玩家工具没有可用的选取目标"),
             Self::PickedEdit(error) => write!(formatter, "玩家工具编辑命令无效：{error}"),
             Self::CounterExhausted => formatter.write_str("客户端订阅序号耗尽"),

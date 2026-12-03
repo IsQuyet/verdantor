@@ -63,6 +63,10 @@ impl Default for EditClientState {
 }
 
 impl EditClientState {
+    pub(super) fn outbound_is_empty(&self) -> bool {
+        self.outbound.is_empty()
+    }
+
     pub(super) fn clear_outbound(&mut self) {
         self.outbound.clear();
         // 断线后已发出但未收到回执的操作结果未知，不随重连自动重放。
@@ -143,6 +147,9 @@ impl ClientSession {
     ) -> Result<(OpId, EditCommand), ClientError> {
         if self.status() != ConnectionStatus::Online {
             return Err(ClientError::ConnectionClosed);
+        }
+        if self.movement_switch.is_some() {
+            return Err(ClientError::MovementSwitchPending);
         }
         if self.edit.outbound.len() + self.edit.in_flight.len() >= MAX_QUEUED_EDITS
             || self.edit.outcomes.len() + self.edit.in_flight.len() + self.edit.outbound.len()

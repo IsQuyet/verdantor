@@ -3,8 +3,8 @@ use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
 use bevy_ecs::prelude::Resource;
 use content::CompiledContent;
 use net::{
-    AuditId, AuditOutcome, ClientTransport, InterestApproval, InterestCapacity, SessionId,
-    SubscriptionId,
+    AuditId, AuditOutcome, ClientTransport, InterestApproval, InterestCapacity, MovementSwitch,
+    MovementSwitchOutcome, SessionId, SubscriptionId,
 };
 use world_state::WorldRun;
 
@@ -45,6 +45,11 @@ pub(super) enum Retirement {
     DeferredRecovery,
 }
 
+pub(super) struct PendingMovementSwitch {
+    pub(super) request: MovementSwitch,
+    pub(super) sent: bool,
+}
+
 pub(super) struct Group {
     pub(super) replica: Replica,
     pub(super) desired: Option<Interest>,
@@ -78,6 +83,8 @@ pub struct ClientSession {
     pub(super) last_closed_audit: Option<(AuditId, AuditOutcome)>,
     pub(super) edit: EditClientState,
     pub(super) motion: Option<MotionState>,
+    pub(super) movement_switch: Option<PendingMovementSwitch>,
+    pub(super) movement_switch_outcome: Option<MovementSwitchOutcome>,
     pub(super) send_class: u8,
     pub(super) group_cursor: usize,
 }
@@ -125,6 +132,8 @@ impl ClientSession {
             last_closed_audit: None,
             edit: EditClientState::default(),
             motion: None,
+            movement_switch: None,
+            movement_switch_outcome: None,
             send_class: 0,
             group_cursor: 0,
         })
@@ -224,6 +233,7 @@ impl ClientSession {
             self.link = Link::Disconnected;
         }
         self.edit.clear_outbound();
+        self.movement_switch = None;
         self.clear_motion();
         for group in self.groups.values_mut() {
             group.replica.invalidate();
@@ -236,6 +246,7 @@ impl ClientSession {
     pub(super) fn fail(&mut self, fault: ClientFault) {
         self.link = Link::Failed(fault);
         self.edit.clear_outbound();
+        self.movement_switch = None;
         self.clear_motion();
         for group in self.groups.values_mut() {
             group.replica.invalidate();
