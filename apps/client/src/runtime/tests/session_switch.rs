@@ -26,11 +26,11 @@ fn absent_display_and_new_adoption_preserve_latest_reset_obligation() {
     use std::num::NonZeroU64;
 
     let (mut session, mut runtime, mut server) = demand_state(128);
-    let display = runtime.display.take();
+    let display = runtime.world.display.take();
     let center = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
     let frame = space::Frame::from(center);
     update_targets(&mut session, &mut runtime, frame, Vec3::ZERO).unwrap();
-    assert!(runtime.pending_view.is_some());
+    assert!(runtime.world.pending_view.is_some());
     let mut app = App::new();
     replica::install_client(&mut app, session).unwrap();
     app.insert_resource(runtime);
@@ -70,7 +70,7 @@ fn absent_display_and_new_adoption_preserve_latest_reset_obligation() {
     app.update();
 
     let runtime = app.world().resource::<ClientRuntime>();
-    let pending = runtime.pending_view.as_ref().unwrap();
+    let pending = runtime.world.pending_view.as_ref().unwrap();
     assert!(matches!(pending.scope, ViewChangeScope::Reset));
     assert_eq!(pending.view.confirmed().at(), Some(at));
     assert!(!Arc::ptr_eq(pending.view.confirmed(), &old));
@@ -97,13 +97,13 @@ fn absent_display_and_new_adoption_preserve_latest_reset_obligation() {
     let next_center = crate::camera::world_chunk(frame, moved).unwrap();
     {
         let mut runtime = app.world_mut().resource_mut::<ClientRuntime>();
-        runtime.display = display;
+        runtime.world.display = display;
     }
     run_demand(&mut app, frame, moved).unwrap();
     let runtime = app.world().resource::<ClientRuntime>();
-    assert!(runtime.pending_view.is_none());
-    assert_eq!(runtime.last_center, Some(next_center));
-    assert_eq!(runtime.applied_approval, Some(approval));
+    assert!(runtime.world.pending_view.is_none());
+    assert_eq!(runtime.world.last_center, Some(next_center));
+    assert_eq!(runtime.world.applied_approval, Some(approval));
 }
 
 // 正式需求系统在审计退役时暂缓且继续发送，回到原中心仍保留新生命周期重试。
@@ -144,6 +144,7 @@ fn demand_retries_audit_retirement_after_returning_to_the_old_center() {
     assert!(
         app.world()
             .resource::<ClientRuntime>()
+            .world
             .interest_retry_pending
     );
     assert_eq!(
@@ -159,12 +160,13 @@ fn demand_retries_audit_retirement_after_returning_to_the_old_center() {
         .translation = Vec3::ZERO;
     app.update();
     assert_eq!(
-        app.world().resource::<ClientRuntime>().last_center,
+        app.world().resource::<ClientRuntime>().world.last_center,
         Some(center)
     );
     assert!(
         app.world()
             .resource::<ClientRuntime>()
+            .world
             .interest_retry_pending
     );
     server
@@ -187,7 +189,7 @@ fn demand_retries_audit_retirement_after_returning_to_the_old_center() {
     };
     assert_ne!(next, subscription);
     let runtime = app.world().resource::<ClientRuntime>();
-    assert!(!runtime.interest_retry_pending);
+    assert!(!runtime.world.interest_retry_pending);
     assert!(runtime.fault.is_none());
 }
 
@@ -199,7 +201,7 @@ fn a_new_session_waits_for_adoption_before_rebinding_the_old_projection() {
 
     for translation in [Vec3::ZERO, Vec3::new(16.0, 0.0, 0.0)] {
         let (mut app, mut runtime, _old_server, frame, boundary) = confirmed_demand_state();
-        let old_approval = runtime.applied_approval.unwrap();
+        let old_approval = runtime.world.applied_approval.unwrap();
         let old_view = Arc::downgrade(
             app.world()
                 .resource::<ClientSession>()
@@ -210,12 +212,15 @@ fn a_new_session_waits_for_adoption_before_rebinding_the_old_projection() {
         let identity = net::SessionId::new(uuid::Uuid::from_u128(3));
         let (next, _unused, mut server) = demand_state_for_session(128, identity);
         *app.world_mut().resource_mut::<ClientSession>() = next;
-        runtime.last_center = None;
-        runtime.pending_view = None;
+        runtime.world.last_center = None;
+        runtime.world.pending_view = None;
         app.insert_resource(runtime);
         run_demand(&mut app, frame, translation).unwrap();
         assert_eq!(
-            app.world().resource::<ClientRuntime>().applied_approval,
+            app.world()
+                .resource::<ClientRuntime>()
+                .world
+                .applied_approval,
             Some(old_approval)
         );
         assert!(old_view.upgrade().is_some());
@@ -237,10 +242,11 @@ fn a_new_session_waits_for_adoption_before_rebinding_the_old_projection() {
             radius,
         );
         let runtime = app.world().resource::<ClientRuntime>();
-        assert_eq!(runtime.applied_approval, Some(old_approval));
+        assert_eq!(runtime.world.applied_approval, Some(old_approval));
         assert_eq!(runtime.display().unwrap().stats().targets, 27);
         assert!(
             runtime
+                .world
                 .pending_view
                 .as_ref()
                 .unwrap()
@@ -266,8 +272,8 @@ fn a_new_session_waits_for_adoption_before_rebinding_the_old_projection() {
         app.update();
         run_demand(&mut app, frame, translation).unwrap();
         let runtime = app.world().resource::<ClientRuntime>();
-        assert_eq!(runtime.applied_approval, Some(approval));
-        assert!(runtime.pending_view.is_none());
+        assert_eq!(runtime.world.applied_approval, Some(approval));
+        assert!(runtime.world.pending_view.is_none());
         assert_eq!(
             runtime.display().unwrap().stats().targets,
             approved_range(approval).keys().count()
@@ -295,6 +301,6 @@ fn losing_approval_in_the_same_session_still_removes_the_display_group() {
     assert_eq!(session.id(), identity);
     assert!(session.interest_approval(GROUP).is_none());
     apply_approved_targets(&mut session, &mut runtime).unwrap();
-    assert!(runtime.applied_approval.is_none());
+    assert!(runtime.world.applied_approval.is_none());
     assert_eq!(runtime.display().unwrap().stats().targets, 0);
 }

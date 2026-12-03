@@ -112,8 +112,8 @@ fn stationary_camera_reconfigures_targets_without_a_manifest() {
     let runtime = app.world().resource::<ClientRuntime>();
     assert_eq!(session.interest_approval(GROUP), Some(approval2));
     assert_ne!(approval1, approval2);
-    assert_eq!(runtime.applied_approval, Some(approval2));
-    assert_eq!(runtime.last_center, Some(current_center));
+    assert_eq!(runtime.world.applied_approval, Some(approval2));
+    assert_eq!(runtime.world.last_center, Some(current_center));
     assert_eq!(runtime.display().unwrap().stats().targets, 1);
     assert_eq!(
         server.try_receive(receive_limits()),
@@ -210,9 +210,9 @@ fn adopted_old_manifest_does_not_revert_the_current_display_targets() {
 
     run_demand(&mut app, frame, moved).unwrap();
     let runtime = app.world().resource::<ClientRuntime>();
-    assert!(runtime.pending_view.is_none());
-    assert_eq!(runtime.applied_approval, Some(approval2));
-    assert_eq!(runtime.last_center, Some(current_center));
+    assert!(runtime.world.pending_view.is_none());
+    assert_eq!(runtime.world.applied_approval, Some(approval2));
+    assert_eq!(runtime.world.last_center, Some(current_center));
     assert_eq!(runtime.display().unwrap().stats().targets, 1);
     assert_eq!(runtime.display().unwrap().issue(old_required), None);
 }
@@ -248,23 +248,27 @@ fn rejected_display_update_preserves_handoff_until_successful_retry() {
             .is_none()
     );
     assert!(matches!(
-        app.world().resource::<ClientRuntime>().pending_view,
+        app.world().resource::<ClientRuntime>().world.pending_view,
         Some(PendingView {
             scope: ViewChangeScope::Reset,
             ..
         })
     ));
     assert_eq!(
-        app.world().resource::<ClientRuntime>().last_center,
+        app.world().resource::<ClientRuntime>().world.last_center,
         Some(center)
     );
 
     let (_, mut replacement, _replacement_server) = demand_state(128);
-    app.world_mut().resource_mut::<ClientRuntime>().display = replacement.display.take();
+    app.world_mut()
+        .resource_mut::<ClientRuntime>()
+        .world
+        .display = replacement.world.display.take();
     run_demand(&mut app, frame, Vec3::ZERO).unwrap();
     assert!(
         app.world()
             .resource::<ClientRuntime>()
+            .world
             .pending_view
             .is_none()
     );
@@ -281,6 +285,7 @@ fn rejected_display_update_preserves_handoff_until_successful_retry() {
     assert!(
         app.world()
             .resource::<ClientRuntime>()
+            .world
             .pending_view
             .is_none()
     );
@@ -323,12 +328,16 @@ fn incremental_failure_retries_and_movement_without_changes_rebinds_current_view
             .unwrap()
             .confirmed(),
     );
-    app.world_mut().resource_mut::<ClientRuntime>().pending_view = Some(PendingView {
+    app.world_mut()
+        .resource_mut::<ClientRuntime>()
+        .world
+        .pending_view = Some(PendingView {
         view: replica::PresentationView::from_confirmed(Arc::clone(&view)),
         scope: ViewChangeScope::Keys(std::collections::HashSet::new()),
     });
     app.world_mut()
         .resource_mut::<ClientRuntime>()
+        .world
         .display
         .as_mut()
         .unwrap()
@@ -338,12 +347,14 @@ fn incremental_failure_retries_and_movement_without_changes_rebinds_current_view
     assert!(
         app.world()
             .resource::<ClientRuntime>()
+            .world
             .pending_view
             .is_some()
     );
     let keys: Vec<_> = approved_range(approval).keys().collect();
     app.world_mut()
         .resource_mut::<ClientRuntime>()
+        .world
         .display
         .as_mut()
         .unwrap()
@@ -353,6 +364,7 @@ fn incremental_failure_retries_and_movement_without_changes_rebinds_current_view
     assert!(
         app.world()
             .resource::<ClientRuntime>()
+            .world
             .pending_view
             .is_none()
     );
@@ -366,8 +378,8 @@ fn incremental_failure_retries_and_movement_without_changes_rebinds_current_view
     let next_center = crate::camera::world_chunk(frame, moved).unwrap();
     run_demand(&mut app, frame, moved).unwrap();
     let runtime = app.world().resource::<ClientRuntime>();
-    assert_eq!(runtime.last_center, Some(next_center));
-    assert_eq!(runtime.applied_approval, Some(approval));
-    assert!(runtime.pending_view.is_none());
+    assert_eq!(runtime.world.last_center, Some(next_center));
+    assert_eq!(runtime.world.applied_approval, Some(approval));
+    assert!(runtime.world.pending_view.is_none());
     assert_eq!(runtime.display().unwrap().stats().targets, 27);
 }

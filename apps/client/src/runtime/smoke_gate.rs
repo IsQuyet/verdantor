@@ -52,7 +52,7 @@ pub(super) fn smoke_ready(
     if !range_matches_count(&input_range, replica.confirmed().len()) {
         return Ok(false);
     }
-    let Some(display) = &runtime.display else {
+    let Some(display) = &runtime.world.display else {
         return Ok(false);
     };
     let targets = approved_range(approval);
@@ -65,7 +65,7 @@ pub(super) fn smoke_ready(
     {
         return Ok(false);
     }
-    let expected = if let Some(count) = runtime.ready_nonempty {
+    let expected = if let Some(count) = runtime.world.ready_nonempty {
         count
     } else {
         let mut count = 0;
@@ -87,10 +87,10 @@ pub(super) fn smoke_ready(
                 count += 1;
             }
         }
-        runtime.ready_nonempty = Some(count);
+        runtime.world.ready_nonempty = Some(count);
         count
     };
-    Ok(runtime.stats.is_some_and(|scene| {
+    Ok(runtime.world.stats.is_some_and(|scene| {
         scene.visible_meshes == expected
             && scene.meshes == expected
             && scene.retired == 0
@@ -118,7 +118,7 @@ pub(super) fn verify_capture(
                 .transpose();
             match saved {
                 Ok(_) => {
-                    runtime.capture_verified = true;
+                    runtime.world.capture_verified = true;
                     info!(
                         "图形冒烟 GPU 回读通过：{}×{}，RGB 和跨度 {contrast}，不是单色空窗口，PNG 输出 {:?}",
                         captured.image.width(),
@@ -241,7 +241,7 @@ mod tests {
         let retiring = {
             let mut runtime = app.world_mut().resource_mut::<ClientRuntime>();
             runtime.fail("临时世界切换失败".to_owned());
-            runtime.display.take().unwrap().shutdown()
+            runtime.world.display.take().unwrap().shutdown()
         };
         drop(app);
 
@@ -267,7 +267,7 @@ mod tests {
                 image: image([[0, 0, 0, 255], [255; 4]]),
             });
             let runtime = app.world().resource::<ClientRuntime>();
-            assert!(runtime.capture_verified);
+            assert!(runtime.world.capture_verified);
             assert!(runtime.fault.is_none());
             assert_eq!(path.exists(), requested_file);
             drop(app);
@@ -294,7 +294,7 @@ mod tests {
             image: image([[0, 0, 0, 255], [255; 4]]),
         });
         let runtime = app.world().resource::<ClientRuntime>();
-        assert!(!runtime.capture_verified);
+        assert!(!runtime.world.capture_verified);
         assert!(runtime.fault.as_ref().unwrap().contains("不能新建诊断 PNG"));
         assert_eq!(std::fs::read(path).unwrap(), original);
         drop(app);
@@ -318,7 +318,7 @@ mod tests {
             image: image([[64, 64, 64, 255]; 2]),
         });
         let runtime = app.world().resource::<ClientRuntime>();
-        assert!(!runtime.capture_verified);
+        assert!(!runtime.world.capture_verified);
         assert!(runtime.fault.is_some());
         assert!(!path.exists());
         drop(app);

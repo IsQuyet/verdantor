@@ -243,6 +243,37 @@ fn attach_replacement(app: &mut App, owner: &WorldOwner, release: &mpsc::Sender<
     ));
 }
 
+// 同一进程连续重开时，每一轮都要等待自己的首个场景结果，且使用新的世界身份。
+#[test]
+fn successive_restarts_each_wait_for_their_own_scene_result() {
+    let _application = APPLICATION_RUN.lock().unwrap();
+    let (mut app, owner, completed, release) = fixture(start);
+    await_switch(&mut app, "初始世界出现画面", has_visible_scene);
+    let mut previous = confirmed_run(app.world()).unwrap();
+    for round in 0..2 {
+        confirm(&mut app);
+        app.update();
+        assert!(matches!(
+            app.world().resource::<WorldSwitch>(),
+            WorldSwitch::Retiring(_)
+        ));
+        assert!(!app.world().resource::<ClientRuntime>().has_scene_result());
+        // 测试回收器只在第一轮关闭前暂停一次，第二轮沿用正常关闭路径。
+        if round == 0 {
+            release.send(()).unwrap();
+        }
+        await_switch(&mut app, "新世界获得自己的场景结果", |world| {
+            matches!(world.resource::<WorldSwitch>(), WorldSwitch::Active)
+        });
+        assert!(app.world().resource::<ClientRuntime>().has_scene_result());
+        let current = confirmed_run(app.world()).unwrap();
+        assert_ne!(current.world, previous.world);
+        previous = current;
+    }
+    drop(app);
+    assert!(finish_shutdown(owner, &completed).is_ok());
+}
+
 fn aim_at_empty_sky(phase: Res<WorldSwitch>, mut frame: ResMut<crate::camera::CameraFrame>) {
     if matches!(phase.into_inner(), WorldSwitch::Loading { .. }) {
         frame.0 = space::Frame::from(space::ChunkKey::containing(space::WorldPos::new(

@@ -36,13 +36,14 @@ impl ClientRuntime {
         session: &ClientSession,
         scene: Option<&NaturalScene>,
     ) -> Option<FlowSnapshot> {
-        let stats = self.display.as_ref()?.stats();
+        let stats = self.world.display.as_ref()?.stats();
         let replica = session.replica(GROUP);
         let scene = scene.map(NaturalScene::stats);
         Some(FlowSnapshot {
             current_session: session.id().uuid().to_string(),
             recovery_stage: self.recovery_stage(session.status()),
             applied_projection_session: self
+                .world
                 .applied_approval
                 .map(|approval| approval.subscription().session().uuid().to_string()),
             requested_subscription: replica.map(|replica| replica.subscription().serial().get()),
@@ -52,9 +53,9 @@ impl ClientRuntime {
                     .at()
                     .map(|_| replica.confirmed().subscription().serial().get())
             }),
-            center: self.last_center.map(ChunkKey::coords),
+            center: self.world.last_center.map(ChunkKey::coords),
             requested_meters: self.view_distance.meters(),
-            mesher: format!("{:?}", self.display.as_ref()?.mode()),
+            mesher: format!("{:?}", self.world.display.as_ref()?.mode()),
             display_targets: stats.targets,
             confirmed_chunks: replica.map_or(0, |replica| replica.confirmed().len()),
             staged_chunks: replica.map_or(0, |replica| replica.stats().staged_chunks),
@@ -78,12 +79,13 @@ impl ClientRuntime {
             return RecoveryStage::Ended;
         }
         match status {
-            ConnectionStatus::Disconnected if self.connection.is_some() => {
+            ConnectionStatus::Disconnected if self.world.connection.is_some() => {
                 RecoveryStage::WaitingForSlot
             }
             ConnectionStatus::Failed(_) | ConnectionStatus::Disconnected => RecoveryStage::Ended,
             ConnectionStatus::Online
                 if self
+                    .world
                     .connection
                     .as_ref()
                     .is_some_and(ConnectionLifecycle::is_recovering) =>

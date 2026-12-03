@@ -36,10 +36,13 @@ pub(super) fn adopt(
                 return Ok(None);
             };
             let at = candidate.view().at();
-            let interaction = runtime.interaction.prepare_confirmation(candidate.view());
+            let interaction = runtime
+                .world
+                .interaction
+                .prepare_confirmation(candidate.view());
             let result = session.adopt(GROUP, candidate, Instant::now())?;
             if matches!(result, AdoptOutcome::Applied(_)) {
-                runtime.interaction.install_confirmation(interaction);
+                runtime.world.interaction.install_confirmation(interaction);
                 if let Some(state) = &mut edit_state {
                     state.note_adoption(at);
                 }
@@ -111,7 +114,7 @@ pub(super) fn select_mesher(
     let Some(mode) = mode else {
         return;
     };
-    let Some(display) = runtime.display.as_mut() else {
+    let Some(display) = runtime.world.display.as_mut() else {
         return;
     };
     let changed = display.mode() != mode;
@@ -123,7 +126,7 @@ pub(super) fn select_mesher(
         selection.publish(Some(mode));
     }
     if changed {
-        runtime.ready_nonempty = None;
+        runtime.world.ready_nonempty = None;
         info!("自然显示模式切换为 {mode:?}");
     }
 }
@@ -154,7 +157,7 @@ pub(super) fn prepare_edit_predictions(
     for (op, proof) in replays {
         edit_state.prepare_prediction(op, &proof, &mut runtime);
     }
-    let changed = runtime.interaction.take_view_changed();
+    let changed = runtime.world.interaction.take_view_changed();
     let view = if confirmed.is_some() && (changed || replayed) {
         session.presentation(GROUP)
     } else {
@@ -162,9 +165,12 @@ pub(super) fn prepare_edit_predictions(
     };
     // 冻结凭证可能早于本帧最新采用；重试只使用当前订阅下的最新输入。
     if replayed && let Some(view) = &view {
-        let confirmed = runtime.interaction.prepare_confirmation(view.confirmed());
-        runtime.interaction.install_confirmation(confirmed);
-        runtime.interaction.refresh_prediction(view);
+        let confirmed = runtime
+            .world
+            .interaction
+            .prepare_confirmation(view.confirmed());
+        runtime.world.interaction.install_confirmation(confirmed);
+        runtime.world.interaction.refresh_prediction(view);
     }
     edit_state.retry_predictions(confirmed, |op| {
         let Some(view) = &view else {
@@ -172,7 +178,7 @@ pub(super) fn prepare_edit_predictions(
         };
         session
             .active_prediction_roots(GROUP, op)
-            .is_some_and(|roots| runtime.interaction.retry_prediction(roots, view))
+            .is_some_and(|roots| runtime.world.interaction.retry_prediction(roots, view))
     });
 }
 
@@ -184,7 +190,7 @@ pub(super) fn geometry(mut runtime: ResMut<'_, ClientRuntime>) {
     let _advance =
         tracing::info_span!(target: "verdantor::profiling", "app.mesh.advance").entered();
     let started = runtime.diagnostic_clock();
-    let result = runtime.display.as_mut().map(|display| {
+    let result = runtime.world.display.as_mut().map(|display| {
         display.advance(DisplayBudget {
             results: 8,
             requests: 4,
@@ -195,7 +201,7 @@ pub(super) fn geometry(mut runtime: ResMut<'_, ClientRuntime>) {
         Some(Ok(progress)) => {
             let stats = runtime
                 .console_diagnostics()
-                .then(|| runtime.display.as_ref().map(NaturalDisplay::stats))
+                .then(|| runtime.world.display.as_ref().map(NaturalDisplay::stats))
                 .flatten();
             if let Some(diagnostics) = &mut runtime.diagnostics {
                 diagnostics.mesh_progress(progress, stats);
@@ -246,7 +252,7 @@ pub(super) fn retire_faulted_predictions(
         resources.map(|resources| (&mut assets, resources.into_inner())),
         8,
     );
-    runtime.stats = Some(scene.stats());
+    runtime.world.stats = Some(scene.stats());
 }
 
 pub(super) fn upload(
@@ -268,7 +274,7 @@ pub(super) fn upload(
     let _advance =
         tracing::info_span!(target: "verdantor::profiling", "app.scene.advance").entered();
     let started = runtime.diagnostic_clock();
-    let result = runtime.display.as_ref().map(|display| {
+    let result = runtime.world.display.as_ref().map(|display| {
         scene.advance(
             display,
             frame.into_inner().0,
@@ -284,10 +290,10 @@ pub(super) fn upload(
     });
     runtime.record_cpu(CpuStage::SceneAdvance, started);
     let stats = scene.stats();
-    runtime.stats = Some(stats);
+    runtime.world.stats = Some(stats);
     match result {
         Some(Ok(progress)) => {
-            runtime.scene_installed |= progress.installed != 0;
+            runtime.world.scene_installed |= progress.installed != 0;
             if let Some(diagnostics) = &mut runtime.diagnostics {
                 diagnostics.scene_progress(progress, stats, resources.asset_bytes());
             }

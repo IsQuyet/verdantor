@@ -80,7 +80,10 @@ fn oversized_old_approval_is_rejected_before_display_allocation() {
             .unwrap()
             .confirmed(),
     );
-    app.world_mut().resource_mut::<ClientRuntime>().pending_view = Some(PendingView {
+    app.world_mut()
+        .resource_mut::<ClientRuntime>()
+        .world
+        .pending_view = Some(PendingView {
         view: replica::PresentationView::from_confirmed(Arc::clone(&view)),
         scope: ViewChangeScope::Reset,
     });
@@ -96,8 +99,8 @@ fn oversized_old_approval_is_rejected_before_display_allocation() {
     );
     assert!(std::error::Error::source(&error).is_none());
     let runtime = app.world().resource::<ClientRuntime>();
-    assert!(runtime.applied_approval.is_none());
-    let pending = runtime.pending_view.as_ref().unwrap();
+    assert!(runtime.world.applied_approval.is_none());
+    let pending = runtime.world.pending_view.as_ref().unwrap();
     assert!(Arc::ptr_eq(pending.view.confirmed(), &view));
     assert!(matches!(pending.scope, ViewChangeScope::Reset));
     assert_eq!(runtime.display().unwrap().stats().targets, 0);
@@ -121,8 +124,8 @@ fn disconnection_observed_during_receive_skips_adoption_and_demand() {
     );
     let runtime = app.world().resource::<ClientRuntime>();
     assert!(runtime.fault.is_none());
-    assert!(runtime.last_center.is_none());
-    assert!(runtime.pending_view.is_none());
+    assert!(runtime.world.last_center.is_none());
+    assert!(runtime.world.pending_view.is_none());
 }
 
 // 完整 UUID 以文本进入 JSON，当前会话与仍显示的旧投影身份保持独立。
@@ -133,8 +136,8 @@ fn flow_snapshot_preserves_full_session_and_projection_identities_in_json() {
     let identity = net::SessionId::new(uuid::Uuid::from_u128(u128::MAX));
     let (next, _unused, _next_server) = demand_state_for_session(128, identity);
     *app.world_mut().resource_mut::<ClientSession>() = next;
-    runtime.last_center = None;
-    runtime.pending_view = None;
+    runtime.world.last_center = None;
+    runtime.world.pending_view = None;
     app.insert_resource(runtime);
     run_demand(&mut app, frame, Vec3::ZERO).unwrap();
     let session = app.world().resource::<ClientSession>();
@@ -206,7 +209,7 @@ fn a_receive_protocol_failure_ends_the_application_without_replacing_the_session
     );
     let runtime = app.world().resource::<ClientRuntime>();
     assert!(runtime.fault.as_ref().unwrap().contains("CacheProtocol"));
-    assert!(runtime.connection.is_none());
+    assert!(runtime.world.connection.is_none());
     assert!(app.should_exit().is_some_and(|exit| exit.is_error()));
 }
 
@@ -224,5 +227,5 @@ fn smoke_interruption_is_reported_before_starting_recovery() {
         runtime.observe_connection(session.status(), Instant::now()),
         Err(RecoveryError::SmokeInterrupted)
     ));
-    assert!(runtime.connection.is_none());
+    assert!(runtime.world.connection.is_none());
 }

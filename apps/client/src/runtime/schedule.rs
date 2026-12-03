@@ -161,16 +161,16 @@ fn recover_connection(
         runtime.fail(error.to_string());
         return;
     }
-    let Some(connection) = &mut runtime.connection else {
+    let Some(connection) = &mut runtime.world.connection else {
         return;
     };
     match connection.advance(status, now) {
         Ok(Some(next)) => {
             *session = next;
-            runtime.last_center = None;
-            runtime.interest_retry_pending = false;
-            runtime.pending_view = None;
-            runtime.ready_nonempty = None;
+            runtime.world.last_center = None;
+            runtime.world.interest_retry_pending = false;
+            runtime.world.pending_view = None;
+            runtime.world.ready_nonempty = None;
         }
         Ok(_) => {}
         Err(error) => runtime.fail(error.to_string()),
@@ -181,12 +181,13 @@ fn finish_recovery(session: Res<'_, ClientSession>, mut runtime: ResMut<'_, Clie
     let session = session.into_inner();
     if runtime.fault.is_some()
         || session.status() != ConnectionStatus::Online
-        || runtime.pending_view.is_some()
-        || runtime.display.is_none()
+        || runtime.world.pending_view.is_some()
+        || runtime.world.display.is_none()
     {
         return;
     }
     let applied = runtime
+        .world
         .applied_approval
         .is_some_and(|approval| approval.subscription().session() == session.id());
     let confirmed = session.replica(GROUP).is_some_and(|replica| {
@@ -195,7 +196,7 @@ fn finish_recovery(session: Res<'_, ClientSession>, mut runtime: ResMut<'_, Clie
     });
     if applied
         && confirmed
-        && let Some(connection) = &mut runtime.connection
+        && let Some(connection) = &mut runtime.world.connection
         && let Err(error) = connection.complete(Instant::now())
     {
         runtime.fail(error.to_string());
@@ -293,15 +294,18 @@ pub(super) fn monitor(
                     runtime.view_distance.meters(),
                     runtime.view_distance.display_chunks(),
                     runtime.view_distance.input_chunks(),
-                    runtime.stats,
+                    runtime.world.stats,
                 );
                 commands
                     .spawn(Screenshot::primary_window())
                     .observe(verify_capture);
             }
             Some(Err(error)) => {
-                let display = runtime.display.as_ref().map(NaturalDisplay::stats);
-                let message = format!("{error}，display={display:?}，scene={:?}", runtime.stats);
+                let display = runtime.world.display.as_ref().map(NaturalDisplay::stats);
+                let message = format!(
+                    "{error}，display={display:?}，scene={:?}",
+                    runtime.world.stats
+                );
                 runtime.fail(message);
             }
             _ => {}
@@ -336,6 +340,7 @@ fn update_window_title(
     } else if let Some(display) = runtime.display() {
         let mut title = window_title(display.mode());
         if runtime
+            .world
             .connection
             .as_ref()
             .is_some_and(ConnectionLifecycle::is_recovering)

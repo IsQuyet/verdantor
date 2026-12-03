@@ -219,12 +219,12 @@ fn sample(keys: &ButtonInput<KeyCode>, rotation: Quat) -> Result<Sample, charact
 #[cfg(all(test, feature = "profiling"))]
 impl ClientRuntime {
     pub(crate) fn latest_walk_input_target(&self) -> Option<std::num::NonZeroU64> {
-        self.walking.as_ref()?.input_steps.latest_target()
+        self.world.walking.as_ref()?.input_steps.latest_target()
     }
 }
 
 pub(super) fn enabled(runtime: Res<'_, ClientRuntime>) -> bool {
-    runtime.into_inner().walking.is_some()
+    runtime.into_inner().world.walking.is_some()
 }
 
 pub(super) fn drive(
@@ -239,7 +239,7 @@ pub(super) fn drive(
     if runtime.has_fault() {
         return;
     }
-    let Some(walking) = &mut runtime.walking else {
+    let Some(walking) = &mut runtime.world.walking else {
         return;
     };
     if !world_switch::allows_world_controls(phase.as_deref()) {

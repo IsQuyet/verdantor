@@ -60,7 +60,7 @@ fn request_interest(
     runtime: &mut ClientRuntime,
     center: ChunkKey,
 ) -> Result<(), DemandError> {
-    if runtime.last_center == Some(center) && !runtime.interest_retry_pending {
+    if runtime.world.last_center == Some(center) && !runtime.world.interest_retry_pending {
         return Ok(());
     }
     let display_radius =
@@ -74,8 +74,8 @@ fn request_interest(
         0,
     ) {
         Ok(subscription) => {
-            runtime.interest_retry_pending = false;
-            runtime.last_center = Some(center);
+            runtime.world.interest_retry_pending = false;
+            runtime.world.last_center = Some(center);
             if runtime.console_diagnostics() {
                 info!(
                     "M5_TRACE interest_requested subscription_serial={} center={:?}",
@@ -84,7 +84,7 @@ fn request_interest(
                 );
             }
         }
-        Err(ClientError::AuditRetiring) => runtime.interest_retry_pending = true,
+        Err(ClientError::AuditRetiring) => runtime.world.interest_retry_pending = true,
         Err(error) => return Err(error.into()),
     }
     Ok(())
@@ -93,12 +93,12 @@ fn request_interest(
 pub(super) fn capture_view_changes(session: &mut ClientSession, runtime: &mut ClientRuntime) {
     if let Some(changes) = session.take_presentation_changes(GROUP) {
         let (view, mut scope) = changes.into_parts();
-        if let Some(pending) = runtime.pending_view.take() {
+        if let Some(pending) = runtime.world.pending_view.take() {
             scope = merge_scopes(pending.scope, scope, runtime.view_distance.input_chunks());
         }
-        runtime.interaction.capture_view_change(&view);
-        runtime.pending_view = Some(PendingView { view, scope });
-        runtime.ready_nonempty = None;
+        runtime.world.interaction.capture_view_change(&view);
+        runtime.world.pending_view = Some(PendingView { view, scope });
+        runtime.world.ready_nonempty = None;
     }
 }
 
@@ -122,22 +122,25 @@ pub(super) fn apply_approved_targets(
 ) -> Result<(), DemandError> {
     let Some(approval) = session.interest_approval(GROUP) else {
         if runtime
+            .world
             .applied_approval
             .is_some_and(|previous| previous.subscription().session() == session.id())
         {
-            let Some(display) = runtime.display.as_mut() else {
+            let Some(display) = runtime.world.display.as_mut() else {
                 return Ok(());
             };
             display.remove_group(DISPLAY_GROUP)?;
-            runtime.applied_approval = None;
-            runtime.ready_nonempty = None;
+            runtime.world.applied_approval = None;
+            runtime.world.ready_nonempty = None;
         }
         return Ok(());
     };
     let switching_session = runtime
+        .world
         .applied_approval
         .is_some_and(|previous| previous.subscription().session() != session.id());
     let view = runtime
+        .world
         .pending_view
         .as_ref()
         .map(|pending| pending.view.clone())
@@ -153,9 +156,10 @@ pub(super) fn apply_approved_targets(
         return Ok(());
     }
     let target_changed = runtime
+        .world
         .applied_approval
         .is_none_or(|previous| !same_display_range(previous, approval));
-    let Some(display) = runtime.display.as_mut() else {
+    let Some(display) = runtime.world.display.as_mut() else {
         return Ok(());
     };
     if target_changed {
@@ -164,16 +168,16 @@ pub(super) fn apply_approved_targets(
             runtime.view_distance.display_chunks(),
         )?;
         display.set_presentation_targets(DISPLAY_GROUP, approval.center(), &targets, view)?;
-        runtime.ready_nonempty = None;
+        runtime.world.ready_nonempty = None;
     } else if switching_session {
         display.apply_presentation_changes(DISPLAY_GROUP, &view, &ViewChangeScope::Reset)?;
-        runtime.ready_nonempty = None;
-    } else if let Some(pending) = &runtime.pending_view {
+        runtime.world.ready_nonempty = None;
+    } else if let Some(pending) = &runtime.world.pending_view {
         display.apply_presentation_changes(DISPLAY_GROUP, &pending.view, &pending.scope)?;
-        runtime.ready_nonempty = None;
+        runtime.world.ready_nonempty = None;
     }
-    runtime.applied_approval = Some(approval);
-    runtime.pending_view = None;
+    runtime.world.applied_approval = Some(approval);
+    runtime.world.pending_view = None;
     Ok(())
 }
 
