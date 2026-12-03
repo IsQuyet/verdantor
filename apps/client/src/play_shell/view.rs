@@ -192,7 +192,7 @@ fn draw_panel(
             ui.add_space(8.0);
             match overlay.panel {
                 Panel::Menu => draw_menu(ui, overlay, cjk, intents),
-                Panel::Help => draw_help(ui, cjk, intents),
+                Panel::Help => draw_help(ui, overlay.movement, cjk, intents),
                 Panel::ConfirmRestart => draw_restart_confirmation(ui, overlay, cjk, intents),
                 Panel::Status => draw_status(ui, overlay, cjk, intents),
                 Panel::Closed => {}
@@ -222,11 +222,26 @@ fn draw_menu(
     draw_retry_save(ui, overlay, cjk, intents);
 }
 
-fn draw_help(ui: &mut egui::Ui, cjk: bool, intents: &mut MessageWriter<MenuIntent>) {
+fn draw_help(
+    ui: &mut egui::Ui,
+    movement: MovementMode,
+    cjk: bool,
+    intents: &mut MessageWriter<MenuIntent>,
+) {
     egui::ScrollArea::vertical()
         .max_height(420.0)
         .show(ui, |ui| {
             for (action, chinese, english) in HELP_ROWS {
+                let available = match action {
+                    Action::Jump => movement == MovementMode::Walking,
+                    Action::Ascend | Action::Descend | Action::Boost => {
+                        movement == MovementMode::FreeFlight
+                    }
+                    _ => true,
+                };
+                if !available {
+                    continue;
+                }
                 ui.horizontal(|ui| {
                     ui.label(action_hint(action, cjk));
                     ui.label(label(cjk, chinese, english));
@@ -330,7 +345,7 @@ fn panel_title(panel: Panel, cjk: bool) -> &'static str {
     }
 }
 
-const HELP_ROWS: [(Action, &str, &str); 13] = [
+const HELP_ROWS: [(Action, &str, &str); 14] = [
     (Action::Forward, "前进", "Forward"),
     (Action::Backward, "后退", "Backward"),
     (Action::StrafeLeft, "左移", "Strafe left"),
@@ -341,6 +356,7 @@ const HELP_ROWS: [(Action, &str, &str); 13] = [
     (Action::Restart, "重开", "Restart"),
     (Action::SelectCell, "选择单格工具", "Select cell tool"),
     (Action::SelectSmooth, "选择平滑工具", "Select smooth tool"),
+    (Action::Jump, "跳跃", "Jump"),
     (Action::Ascend, "上升", "Ascend"),
     (Action::Descend, "下降", "Descend"),
     (Action::Boost, "加速", "Boost"),
@@ -676,6 +692,7 @@ mod tests {
             "Restart",
             "Select cell tool",
             "Select smooth tool",
+            "Jump",
             "Ascend",
             "Descend",
             "Boost",

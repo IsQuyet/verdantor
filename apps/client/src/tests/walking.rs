@@ -1,9 +1,13 @@
 use std::{
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
-use bevy::{input::InputPlugin, prelude::*};
+use bevy::{
+    input::{InputPlugin, keyboard::Key},
+    prelude::*,
+};
 use host::ServerExitReason;
 use interaction::Action;
 use net::{EditAim, MotionPose, PickIntent};
@@ -19,7 +23,7 @@ use crate::{
     edit_interaction::EditInteractionState,
     edit_pick::{self, EditPick},
     retirement::RetirementWorker,
-    runtime::{ClientRuntime, GROUP},
+    runtime::{ClientRuntime, ClientWork, GROUP},
     startup::{start, start_with_step_terrain},
     walk,
     world_owner::WorldOwner,
@@ -29,7 +33,7 @@ use crate::{
 use super::{
     headless::{APPLICATION_RUN, headless_integrated},
     lifecycle_support::{LIFECYCLE_WAIT, lifecycle_options, wait_state},
-    smooth_edit::{advance_until, camera, presentation, press_left},
+    smooth_edit::{advance_until, camera, presentation, press_left, tap},
     waiting::{WaitGuard, WaitState},
 };
 
@@ -86,6 +90,12 @@ pub(super) fn await_pose(
                 session.map(ClientSession::status),
                 authority,
                 session.and_then(ClientSession::motion_prediction),
+                session
+                    .and_then(ClientSession::motion_stream_progress)
+                    .map(|progress| progress.through_tick()),
+                app.world()
+                    .resource::<ClientRuntime>()
+                    .latest_walk_input_target(),
             )
         });
         thread::sleep(Duration::from_millis(2));
@@ -105,6 +115,153 @@ fn assert_camera(app: &mut App) {
         .unwrap();
     assert_eq!(frame, predicted.frame());
     assert!((camera.translation - walk::eye(predicted)).length() < f32::EPSILON);
+}
+
+// 场景上传长帧不挡住已采到的空格；权威起跳，空中再按后仍落回原地。
+#[test]
+fn walking_space_tap_jumps_through_the_host_and_lands() {
+    jump_with_stage_pause(ClientWork::Upload);
+}
+
+// 把同一次空格挡在发送之前，目标步结束后交付也不补跳。
+#[cfg(feature = "profiling")]
+#[test]
+#[ignore = "独立进程对照跳跃提交早晚，记录同一目标步的时序"]
+fn jumping_after_the_target_tick_is_not_replayed() {
+    jump_with_stage_pause(ClientWork::Demand);
+}
+
+fn jump_with_stage_pause(stage: ClientWork) {
+    #[cfg(feature = "profiling")]
+    if std::env::var_os("VERDANTOR_JUMP_TRACE").is_some() {
+        tracing_subscriber::fmt()
+            .with_timer(tracing_subscriber::fmt::time::uptime())
+            .with_ansi(false)
+            .try_init()
+            .unwrap();
+    }
+    let _application = APPLICATION_RUN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let options = options();
+    let (_, integrated) = start_with_step_terrain(&options).unwrap();
+    let mut base = App::new();
+    base.add_plugins(InputPlugin);
+    let (mut app, host, completed) = headless_integrated(base, &options, integrated);
+    let grounded = await_pose(&mut app, "角色在地面准备跳跃", |state| {
+        state.pose.ground_normal().is_some()
+    });
+    let start = await_pose(&mut app, "起跳前完成贴地", |state| {
+        state.tick.get() >= grounded.tick.get() + 4 && state.pose.ground_normal().is_some()
+    });
+    let host = Arc::new(host);
+    let clock = Arc::clone(&host);
+    // 在指定阶段等到实际目标步完成，分别对照发送前和发送后的卡顿。
+    app.add_systems(
+        Update,
+        (move |runtime: Res<'_, ClientRuntime>, mut paused: Local<'_, bool>| {
+            if *paused {
+                return;
+            }
+            let Some(target) = runtime.into_inner().latest_walk_input_target() else {
+                return;
+            };
+            *paused = true;
+            let target = target.get();
+            let before = clock.completed_ticks();
+            assert!(
+                before < target,
+                "暂停前目标步须仍可采用：{before} → {target}"
+            );
+            let mut wait = WaitGuard::new("长帧跨过宿主目标步", LIFECYCLE_WAIT);
+            loop {
+                let through = clock.completed_ticks();
+                let readiness = if through >= target {
+                    WaitState::Ready
+                } else {
+                    WaitState::Pending
+                };
+                if wait.check(Instant::now(), readiness, || {
+                    (stage, target, before, through)
+                }) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        })
+        .in_set(stage),
+    );
+    app.world_mut()
+        .resource_mut::<Time>()
+        .advance_by(walk::STEP);
+    tap(&mut app, KeyCode::Space, Key::Space);
+    let target = app
+        .world()
+        .resource::<ClientRuntime>()
+        .latest_walk_input_target()
+        .unwrap();
+    assert!(
+        host.completed_ticks() >= target.get(),
+        "场景长帧须跨过目标步 {target}"
+    );
+    if stage == ClientWork::Upload {
+        assert_jump_and_land(&mut app, start);
+    } else {
+        let after = await_pose(&mut app, "宿主处理迟到空格后的姿势", |state| {
+            state.tick.get() >= target.get() + 4
+        });
+        assert_eq!(after.pose, start.pose, "迟到的输入不得改变站姿");
+    }
+    drop(app);
+    let report = completed.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(report.fault.is_none());
+    assert!(
+        report
+            .display_shutdown
+            .unwrap()
+            .wait()
+            .unwrap()
+            .fault
+            .is_none()
+    );
+    assert!(matches!(
+        Arc::into_inner(host)
+            .unwrap()
+            .shutdown()
+            .wait()
+            .unwrap()
+            .reason,
+        ServerExitReason::Stopped
+    ));
+}
+
+fn assert_jump_and_land(app: &mut App, start: MotionPose) {
+    let airborne = await_pose(app, "宿主采用空格起跳", |state| {
+        state.tick > start.tick && state.pose.vertical_speed() > 0.0
+    });
+    assert_eq!(airborne.pose.frame(), start.pose.frame());
+    assert!(airborne.pose.center()[1] > start.pose.center()[1]);
+    assert!(airborne.pose.ground_normal().is_none());
+    assert_camera(app);
+
+    tap(app, KeyCode::Space, Key::Space);
+    let landed = await_pose(app, "空中再次按键后仍落回地面", |state| {
+        state.tick > airborne.tick && state.pose.ground_normal().is_some()
+    });
+    assert!(landed.tick.get() - airborne.tick.get() < 60);
+    assert!(landed.pose.vertical_speed().abs() < f64::EPSILON);
+    // 首次探测到支撑可能先于下一步的贴地，比较两端已稳定的站姿。
+    let settled = await_pose(app, "落地后完成贴地", |state| {
+        state.tick.get() >= landed.tick.get() + 4 && state.pose.ground_normal().is_some()
+    });
+    assert_eq!(settled.pose.frame(), start.pose.frame());
+    assert!(
+        (settled.pose.center()[1] - start.pose.center()[1]).abs() < 1e-6,
+        "起跳 {:?}，首次落地 {:?}，贴地 {:?}",
+        start.pose,
+        landed.pose,
+        settled.pose
+    );
 }
 
 // 从实际键盘调度走向自然阶面，墙阻止持续移动；重连和重开均用新角色出生。

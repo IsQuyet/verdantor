@@ -213,10 +213,11 @@ fn sample(keys: &ButtonInput<KeyCode>, rotation: Quat) -> Result<Sample, charact
     Ok(Sample {
         held,
         tap: tap.filter(|_| has_tap),
+        jump: Action::Jump.key_pressed(keys),
     })
 }
 
-#[cfg(all(test, feature = "profiling"))]
+#[cfg(test)]
 impl ClientRuntime {
     pub(crate) fn latest_walk_input_target(&self) -> Option<std::num::NonZeroU64> {
         self.world.walking.as_ref()?.input_steps.latest_target()
@@ -284,7 +285,7 @@ mod tests {
 
     use super::*;
 
-    // Bevy 同帧投影的两个键沿只产生一个未来运动槽，后续空输入不会再次发送。
+    // Bevy 同帧投影的移动和跳跃短按合成一个未来槽，后续空输入不重发。
     #[test]
     fn keyboard_edges_in_one_frame_queue_one_walk_intent() {
         let mut app = App::new();
@@ -295,15 +296,20 @@ mod tests {
         }
         let world = app.world_mut();
         let window = world.spawn_empty().id();
-        for state in [ButtonState::Pressed, ButtonState::Released] {
-            world.write_message(KeyboardInput {
-                key_code: KeyCode::KeyD,
-                logical_key: Key::Character("d".into()),
-                state,
-                text: None,
-                repeat: false,
-                window,
-            });
+        for (key_code, logical_key) in [
+            (KeyCode::KeyD, Key::Character("d".into())),
+            (KeyCode::Space, Key::Space),
+        ] {
+            for state in [ButtonState::Pressed, ButtonState::Released] {
+                world.write_message(KeyboardInput {
+                    key_code,
+                    logical_key: logical_key.clone(),
+                    state,
+                    text: None,
+                    repeat: false,
+                    window,
+                });
+            }
         }
         let mut steps = InputSteps::default();
         let mut sent = Vec::new();
@@ -326,6 +332,21 @@ mod tests {
                 })
                 .unwrap();
         }
-        assert_eq!(sent, [(13, WalkIntent::new([1.0, 0.0]).unwrap())]);
+        assert_eq!(
+            sent,
+            [(13, WalkIntent::new([1.0, 0.0]).unwrap().with_jump())]
+        );
+    }
+
+    // 按住空格时只有下沿请求起跳，连发按压消息不产生第二个下沿。
+    #[test]
+    fn holding_space_only_requests_jump_on_the_press_edge() {
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::Space);
+        assert!(sample(&keys, Quat::IDENTITY).unwrap().jump);
+        keys.clear_just_pressed(KeyCode::Space);
+        keys.press(KeyCode::Space);
+        assert!(keys.pressed(KeyCode::Space));
+        assert!(!sample(&keys, Quat::IDENTITY).unwrap().jump);
     }
 }

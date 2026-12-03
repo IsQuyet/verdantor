@@ -58,7 +58,7 @@ pub(crate) fn install(app: &mut App) {
         finish_recovery
             .in_set(ClientWork::InWorld)
             .after(ClientWork::Demand)
-            .before(ClientWork::Geometry),
+            .before(ClientSet::Send),
     );
     app.add_systems(
         Update,
@@ -83,9 +83,10 @@ pub(crate) fn install(app: &mut App) {
                 ClientSet::Adopt,
                 ClientWork::Edit,
                 ClientWork::Demand,
+                // 固定步输入和本帧请求已经排队，先交给传输，再准备显示资源。
+                ClientSet::Send,
                 ClientWork::Geometry,
                 ClientWork::Upload,
-                ClientSet::Send,
             )
                 .chain()
                 .in_set(ClientWork::InWorld),
