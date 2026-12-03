@@ -115,6 +115,23 @@ debug = "line-tables-only"
 debug = false
 opt-level = 2
 
+# 保持客户端入口与开发工作区可单步查看局部变量。
+[profile.dev.package.client]
+debug = "full"
+
+[profile.dev.package.devtools]
+debug = "full"
+
+# 加速地形生成、网格提取与场景打包，沿用 dev 的运行时检查。
+[profile.dev.package.mesh]
+opt-level = 1
+
+[profile.dev.package.render]
+opt-level = 1
+
+[profile.dev.package.worldgen]
+opt-level = 1
+
 [profile.profiling]
 inherits = "release"
 debug = "line-tables-only"
