@@ -10,8 +10,8 @@ pub use reading::{
     UiState, Unavailable, ViewportContext, WindowContext,
 };
 pub use snapshot::{
-    FlowSnapshot, GpuAdapterMemory, GpuAllocationGroup, GpuAllocatorMemory, MemoryBasis,
-    MemoryLine, PayloadMemory, ProcessMemory, RecoveryStage, WorkTotals, WorkWindow,
+    FlowSnapshot, GpuAllocationGroup, GpuAllocatorMemory, MemoryBasis, MemoryLine, PayloadMemory,
+    RecoveryStage, WorkTotals, WorkWindow,
 };
 pub use telemetry::Telemetry;
 pub use timing::{CpuFrame, CpuMetric, GpuFrame, GpuPass, GpuSampling, GpuScope};

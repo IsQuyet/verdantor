@@ -5,18 +5,17 @@ use bevy::{
     render::renderer::RenderDevice,
 };
 
-use super::{
-    super::{
-        clock::{DiagnosticsControl, DiagnosticsSet, FrameClock},
-        model::{Reading, Telemetry, Unavailable},
-    },
-    worker::{SampleMode, ShutdownHandle, Worker},
+use system_memory::{Measurement, MemorySampler, SampleError, SampleMode, ShutdownHandle};
+
+use crate::{
+    clock::{DiagnosticsControl, DiagnosticsSet, FrameClock},
+    model::{Observed, Reading, Telemetry, Unavailable},
 };
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Resource)]
-struct SystemSampler(Worker);
+struct SystemSampler(MemorySampler);
 
 /// 为应用注册一个低频 OS 采样器，并移交 ECS 外的唯一线程关闭句柄。
 ///
@@ -35,16 +34,7 @@ pub fn install(app: &mut App) -> Option<ShutdownHandle> {
         .init_resource::<DiagnosticsControl>()
         .init_resource::<Telemetry>();
     let origin = app.world().resource::<FrameClock>().origin();
-    #[cfg(windows)]
-    let mut worker = Worker::spawn(
-        origin,
-        SAMPLE_INTERVAL,
-        super::windows::WindowsProvider::connect,
-    );
-    #[cfg(not(windows))]
-    let mut worker = Worker::spawn(origin, SAMPLE_INTERVAL, || {
-        Ok(super::unsupported::UnsupportedProvider)
-    });
+    let mut worker = MemorySampler::spawn(origin, SAMPLE_INTERVAL);
     let shutdown = worker.take_shutdown_handle();
     app.insert_resource(SystemSampler(worker))
         .add_systems(Update, collect.in_set(DiagnosticsSet::Publish));
@@ -84,16 +74,33 @@ fn collect(
     }
     match sampler.0.latest() {
         Ok(Some(snapshot)) => {
-            telemetry.process = snapshot.process;
-            telemetry.gpu_process = snapshot.gpu;
+            telemetry.process = reading(snapshot.process);
+            telemetry.gpu_process = snapshot
+                .gpu
+                .map_or(Reading::Unavailable(Unavailable::NotSampled), reading);
         }
         Ok(None) => {}
-        Err(reason) => {
+        Err(error) => {
+            let reason = unavailable(error);
             telemetry.process = Reading::Unavailable(reason.clone());
             telemetry.gpu_process = Reading::Unavailable(reason);
         }
     }
     if device.is_none() {
         telemetry.gpu_process = Reading::Unavailable(Unavailable::NoRenderDevice);
+    }
+}
+
+fn reading<T>(sample: Result<Measurement<T>, SampleError>) -> Reading<Observed<T>> {
+    match sample {
+        Ok(Measurement { at, value }) => Reading::Value(Observed { at, value }),
+        Err(error) => Reading::Unavailable(unavailable(error)),
+    }
+}
+
+fn unavailable(error: SampleError) -> Unavailable {
+    match error {
+        SampleError::Unsupported(reason) => Unavailable::Unsupported(reason),
+        SampleError::Failed(reason) => Unavailable::Failed(reason),
     }
 }

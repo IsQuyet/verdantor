@@ -2080,9 +2080,9 @@ dependencies = [
  "replica",
  "serde",
  "serde_json",
+ "system-memory",
  "tempfile",
  "wgpu",
- "wmi",
 ]
 
 [[package]]
@@ -5064,6 +5064,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "system-memory"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "wmi",
 ]
 
 [[package]]

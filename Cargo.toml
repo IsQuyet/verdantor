@@ -5,6 +5,7 @@ members = [
     "client/devtools",
     "client/render",
     "client/replica",
+    "client/system-memory",
     "crates/character",
     "crates/compute",
     "crates/content",

@@ -3,10 +3,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use wmi::{FilterValue, WMIConnection, build_query};
 
-use super::{
-    super::model::{GpuAdapterMemory, ProcessMemory, Reading, Unavailable},
-    worker::Provider,
-};
+use crate::{GpuAdapterMemory, ProcessMemory, SampleError, worker::Provider};
 
 /// 连接只在采样线程中构造、使用和析构，不能移动到主线程或 ECS 资源。
 pub(super) struct WindowsProvider {
@@ -17,12 +14,12 @@ pub(super) struct WindowsProvider {
 }
 
 impl WindowsProvider {
-    pub(super) fn connect() -> Result<Self, Unavailable> {
+    pub(super) fn connect() -> Result<Self, SampleError> {
         let pid = std::process::id();
         let process_query = process_query(pid)?;
         let gpu_query = gpu_query(pid)?;
         let connection = WMIConnection::new()
-            .map_err(|error| Unavailable::Failed(format!("WMI connection failed: {error}")))?;
+            .map_err(|error| SampleError::Failed(format!("WMI connection failed: {error}")))?;
         Ok(Self {
             connection,
             pid,
@@ -33,32 +30,28 @@ impl WindowsProvider {
 }
 
 impl Provider for WindowsProvider {
-    fn process_memory(&mut self) -> Reading<ProcessMemory> {
-        let result = self
-            .connection
+    fn process_memory(&mut self) -> Result<ProcessMemory, SampleError> {
+        self.connection
             .raw_query::<ProcessRow>(&self.process_query)
             .map_err(|error| {
-                Unavailable::Failed(format!(
+                SampleError::Failed(format!(
                     "WMI process memory query for PID {} failed: {error}",
                     self.pid
                 ))
             })
-            .and_then(|rows| decode_process(&rows, self.pid));
-        reading(result)
+            .and_then(|rows| decode_process(&rows, self.pid))
     }
 
-    fn gpu_memory(&mut self) -> Reading<Vec<GpuAdapterMemory>> {
-        let result = self
-            .connection
+    fn gpu_memory(&mut self) -> Result<Vec<GpuAdapterMemory>, SampleError> {
+        self.connection
             .raw_query::<GpuRow>(&self.gpu_query)
             .map_err(|error| {
-                Unavailable::Failed(format!(
+                SampleError::Failed(format!(
                     "WMI WDDM process memory query for PID {} failed: {error}",
                     self.pid
                 ))
             })
-            .and_then(|rows| decode_gpu(rows, self.pid));
-        reading(result)
+            .and_then(|rows| decode_gpu(rows, self.pid))
     }
 }
 
@@ -89,33 +82,33 @@ struct GpuRow {
     shared_usage: u64,
 }
 
-fn process_query(pid: u32) -> Result<String, Unavailable> {
+fn process_query(pid: u32) -> Result<String, SampleError> {
     let filters = HashMap::from([("IDProcess".to_owned(), FilterValue::Number(i64::from(pid)))]);
     build_query::<ProcessRow>(Some(&filters)).map_err(|error| {
-        Unavailable::Failed(format!("WMI process query construction failed: {error}"))
+        SampleError::Failed(format!("WMI process query construction failed: {error}"))
     })
 }
 
-fn gpu_query(pid: u32) -> Result<String, Unavailable> {
+fn gpu_query(pid: u32) -> Result<String, SampleError> {
     // WQL LIKE 中下划线是通配符，[_] 才能精确限定 pid_ 与 PID 后的分隔符。
     let filters = HashMap::from([(
         "Name".to_owned(),
         FilterValue::StringLike(format!("pid[_]{pid}[_]%")),
     )]);
     build_query::<GpuRow>(Some(&filters)).map_err(|error| {
-        Unavailable::Failed(format!("WMI WDDM query construction failed: {error}"))
+        SampleError::Failed(format!("WMI WDDM query construction failed: {error}"))
     })
 }
 
-fn decode_process(rows: &[ProcessRow], pid: u32) -> Result<ProcessMemory, Unavailable> {
+fn decode_process(rows: &[ProcessRow], pid: u32) -> Result<ProcessMemory, SampleError> {
     let [row] = rows else {
-        return Err(Unavailable::Failed(format!(
+        return Err(SampleError::Failed(format!(
             "Expected one OS process memory instance for PID {pid}, received {}",
             rows.len()
         )));
     };
     if row.id_process != pid {
-        return Err(Unavailable::Failed(format!(
+        return Err(SampleError::Failed(format!(
             "WMI returned PID {} for the restricted PID {pid} query",
             row.id_process
         )));
@@ -129,16 +122,16 @@ fn decode_process(rows: &[ProcessRow], pid: u32) -> Result<ProcessMemory, Unavai
     })
 }
 
-fn decode_gpu(mut rows: Vec<GpuRow>, pid: u32) -> Result<Vec<GpuAdapterMemory>, Unavailable> {
+fn decode_gpu(mut rows: Vec<GpuRow>, pid: u32) -> Result<Vec<GpuAdapterMemory>, SampleError> {
     if rows.is_empty() {
-        return Err(Unavailable::Unsupported(format!(
+        return Err(SampleError::Unsupported(format!(
             "No WDDM GPU process memory instance is available for PID {pid}"
         )));
     }
     let prefix = format!("pid_{pid}_");
     for row in &rows {
         if row.name.strip_prefix(&prefix).is_none_or(str::is_empty) {
-            return Err(Unavailable::Failed(format!(
+            return Err(SampleError::Failed(format!(
                 "WMI returned instance {:?} outside the restricted PID {pid} GPU query",
                 row.name
             )));
@@ -146,7 +139,7 @@ fn decode_gpu(mut rows: Vec<GpuRow>, pid: u32) -> Result<Vec<GpuAdapterMemory>, 
     }
     rows.sort_unstable_by(|left, right| left.name.cmp(&right.name));
     if let Some(pair) = rows.windows(2).find(|pair| pair[0].name == pair[1].name) {
-        return Err(Unavailable::Failed(format!(
+        return Err(SampleError::Failed(format!(
             "WMI returned duplicate WDDM process memory instance {:?}",
             pair[0].name
         )));
@@ -160,13 +153,6 @@ fn decode_gpu(mut rows: Vec<GpuRow>, pid: u32) -> Result<Vec<GpuAdapterMemory>, 
             shared: row.shared_usage,
         })
         .collect())
-}
-
-fn reading<T>(result: Result<T, Unavailable>) -> Reading<T> {
-    match result {
-        Ok(value) => Reading::Value(value),
-        Err(reason) => Reading::Unavailable(reason),
-    }
 }
 
 #[cfg(test)]
@@ -240,7 +226,7 @@ mod tests {
     fn missing_process_instance_is_unavailable() {
         assert!(matches!(
             decode_process(&[], 99),
-            Err(Unavailable::Failed(_))
+            Err(SampleError::Failed(_))
         ));
     }
 
@@ -249,7 +235,7 @@ mod tests {
     fn duplicate_process_instances_are_rejected() {
         assert!(matches!(
             decode_process(&[process_row(99), process_row(99)], 99),
-            Err(Unavailable::Failed(_))
+            Err(SampleError::Failed(_))
         ));
     }
 
@@ -258,7 +244,7 @@ mod tests {
     fn mismatched_process_pid_is_rejected() {
         assert!(matches!(
             decode_process(&[process_row(100)], 99),
-            Err(Unavailable::Failed(_))
+            Err(SampleError::Failed(_))
         ));
     }
 
@@ -306,7 +292,7 @@ mod tests {
     fn missing_gpu_instances_are_unavailable_instead_of_an_empty_success() {
         assert!(matches!(
             decode_gpu(vec![], 99),
-            Err(Unavailable::Unsupported(_))
+            Err(SampleError::Unsupported(_))
         ));
     }
 
@@ -333,7 +319,7 @@ mod tests {
         for instance in ["pid_990_luid_a", "pidX99Yluid_a", "pid_99_"] {
             assert!(matches!(
                 decode_gpu(vec![gpu_row(instance, 1, 2)], 99),
-                Err(Unavailable::Failed(_))
+                Err(SampleError::Failed(_))
             ));
         }
     }
@@ -344,7 +330,7 @@ mod tests {
         let instance = "pid_99_luid_0x0_0x1_phys_0";
         assert!(matches!(
             decode_gpu(vec![gpu_row(instance, 1, 2), gpu_row(instance, 3, 4)], 99),
-            Err(Unavailable::Failed(_))
+            Err(SampleError::Failed(_))
         ));
     }
 }

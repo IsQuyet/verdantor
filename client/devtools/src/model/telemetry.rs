@@ -2,13 +2,11 @@ use std::{collections::VecDeque, time::Duration};
 
 use bevy::prelude::Resource;
 use serde::Serialize;
+use system_memory::{GpuAdapterMemory, ProcessMemory};
 
 use super::{
     reading::{FRAME_HISTORY, Observed, Reading, Unavailable},
-    snapshot::{
-        FlowSnapshot, GpuAdapterMemory, GpuAllocatorMemory, MemoryLine, PayloadMemory,
-        ProcessMemory, WorkWindow,
-    },
+    snapshot::{FlowSnapshot, GpuAllocatorMemory, MemoryLine, PayloadMemory, WorkWindow},
     timing::{CpuFrame, GpuFrame, GpuPass, GpuSampling},
 };
 

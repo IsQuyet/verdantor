@@ -1,14 +1,9 @@
-//! 本进程操作系统内存的低频采样，不参与游戏状态与业务预算。
+//! 将 OS 内存采样安装到 Bevy 并投影到诊断模型。
 
 mod sampler;
-#[cfg(not(windows))]
-mod unsupported;
-#[cfg(windows)]
-mod windows;
-mod worker;
 
 #[cfg(test)]
 mod tests;
 
 pub use sampler::install;
-pub use worker::{ShutdownHandle, ShutdownStatus};
+pub use system_memory::{ShutdownHandle, ShutdownStatus};

@@ -25,10 +25,9 @@ pub use contract::{
 };
 pub use model::{
     ContextFact, CpuFrame, CpuMetric, FRAME_HISTORY, FlowSnapshot, FrameContext, FrameId,
-    GameCameraContext, GpuAdapterMemory, GpuAllocationGroup, GpuAllocatorMemory, GpuFrame, GpuPass,
-    GpuSampling, GpuScope, MemoryBasis, MemoryLine, Observed, PayloadMemory, ProcessMemory,
-    Reading, RecoveryStage, Telemetry, UiState, Unavailable, ViewportContext, WindowContext,
-    WorkTotals, WorkWindow,
+    GameCameraContext, GpuAllocationGroup, GpuAllocatorMemory, GpuFrame, GpuPass, GpuSampling,
+    GpuScope, MemoryBasis, MemoryLine, Observed, PayloadMemory, Reading, RecoveryStage, Telemetry,
+    UiState, Unavailable, ViewportContext, WindowContext, WorkTotals, WorkWindow,
 };
 pub use plugin::{install_core, install_graphics};
 pub use report::{ExitReportReceipt, install_exit_report};

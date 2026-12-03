@@ -142,8 +142,10 @@ fn default_layout() -> DockState<ToolTab> {
 mod tests {
     use std::time::Duration;
 
+    use system_memory::ProcessMemory;
+
     use super::*;
-    use crate::model::{CpuFrame, FrameId, Observed, ProcessMemory, Reading};
+    use crate::model::{CpuFrame, FrameId, Observed, Reading};
 
     // 未请求工作区时初始状态保持关闭。
     #[test]
