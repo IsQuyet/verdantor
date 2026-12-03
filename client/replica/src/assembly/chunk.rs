@@ -80,6 +80,8 @@ impl PendingChunk {
         available_staged_bytes: usize,
     ) -> Result<Self, ReplicaError> {
         let key = update.key();
+        #[cfg(feature = "profiling-detailed")]
+        let _span = tracing::info_span!(target: "verdantor::profiling", "replica.receive.rebuild_full", ?key).entered();
         ensure_planning_budget(limits)?;
         let plan = update
             .plan_resolve(None)
@@ -92,9 +94,13 @@ impl PendingChunk {
             prepared.memory_usage().heap_bytes,
             available_staged_bytes,
         )?;
-        let snapshot = prepared
-            .finish(limits.rebuild_bytes.get())
-            .map_err(|error| update_error(key, error))?;
+        let snapshot = {
+            #[cfg(feature = "profiling-detailed")]
+            let _span = tracing::info_span!(target: "verdantor::profiling", "replica.receive.finish_full", ?key).entered();
+            prepared
+                .finish(limits.rebuild_bytes.get())
+                .map_err(|error| update_error(key, error))?
+        };
         Ok(Self::full(update.into_target(), snapshot))
     }
 
