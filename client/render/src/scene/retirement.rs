@@ -50,23 +50,53 @@ impl SceneRetirement {
         if let Some(fence) = &self.fence {
             return fence.completed();
         }
-        for _ in 0..budget {
-            if let Some(group) = self.retired.pop_front() {
-                group.remove(assets, resources.gpu_releases());
-            } else if let Some(entry) = self.entries.next() {
-                if let Some(rendered) = entry.rendered {
-                    commands.entity(rendered.entity).despawn();
-                    rendered.group.remove(assets, resources.gpu_releases());
+        {
+            #[cfg(feature = "profiling-detailed")]
+            let _span =
+                tracing::info_span!(target: "verdantor::profiling", "render.scene.retire_entries")
+                    .entered();
+            for _ in 0..budget {
+                if let Some(group) = self.retired.pop_front() {
+                    group.remove(assets, resources.gpu_releases());
+                } else if let Some(entry) = self.entries.next() {
+                    if let Some(rendered) = entry.rendered {
+                        {
+                            #[cfg(feature = "profiling-detailed")]
+                            let _span = tracing::info_span!(
+                                target: "verdantor::profiling",
+                                "render.scene.retire_enqueue_despawn"
+                            )
+                            .entered();
+                            commands.entity(rendered.entity).despawn();
+                        }
+                        rendered.group.remove(assets, resources.gpu_releases());
+                    }
+                    // 场景移除后释放该条目持有的区块来源，顺序与隐式析构相同。
+                    #[cfg(feature = "profiling-detailed")]
+                    {
+                        let _span = tracing::info_span!(
+                            target: "verdantor::profiling",
+                            "render.scene.retire_drop_sources"
+                        )
+                        .entered();
+                        drop(entry.sources);
+                    }
+                } else {
+                    break;
                 }
-            } else {
-                break;
             }
         }
         let finished = self.retired.is_empty() && self.entries.len() == 0;
         if finished && let Some(root) = self.root.take() {
             commands.entity(root).despawn();
         }
-        resources.collect_unused(assets.images, assets.buffers);
+        {
+            #[cfg(feature = "profiling-detailed")]
+            let _span =
+                tracing::info_span!(target: "verdantor::profiling", "render.scene.retire_content")
+                    .entered();
+            resources.collect_unused(assets.images, assets.buffers);
+        }
         if !finished {
             return Ok(false);
         }
