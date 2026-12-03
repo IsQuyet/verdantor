@@ -245,6 +245,7 @@ fn walker() -> character::Walker {
             speed: 4.0,
             gravity: 20.0,
             max_fall_speed: 30.0,
+            jump_speed: 8.0,
             step: std::time::Duration::from_millis(50),
         },
     )
@@ -353,6 +354,85 @@ fn falling_pose_lands_and_resets_vertical_speed() {
     assert!(pose.ground_normal().is_some());
     assert!(pose.vertical_speed().abs() < f64::EPSILON);
     assert!((pose.center()[1] - STANDING).abs() < 1e-4);
+}
+
+fn standing(walker: character::Walker, terrain: &TerrainChunk) -> Pose {
+    let probe = Pose::new(Frame::from(root()), [12.0, 9.0, 12.0]).unwrap();
+    let LandingOutcome::Supported(pose) = walker.landing(probe, 1.0, |_| Some(terrain)).unwrap()
+    else {
+        panic!("应获得有支撑的起跳姿势");
+    };
+    pose
+}
+
+fn step_on(
+    walker: character::Walker,
+    pose: Pose,
+    intent: character::WalkIntent,
+    terrain: &TerrainChunk,
+) -> Pose {
+    let character::WalkOutcome::Resolved(next) =
+        walker.step(pose, intent, |_| Some(terrain)).unwrap()
+    else {
+        panic!("应得到完整的固定步姿势");
+    };
+    next
+}
+
+// 地面跳跃可同时前进；空中再按与空意图产生同一竖直轨迹，最后落回地面。
+#[test]
+fn a_grounded_jump_keeps_horizontal_input_and_cannot_launch_again_in_the_air() {
+    use character::WalkIntent;
+
+    let floor = hard_scene(|[_, y, _]| (y == 7).then_some("verdantor:stone_cube"));
+    let walker = walker();
+    let start = standing(walker, &floor);
+    let jump = WalkIntent::new([1.0, 0.0]).unwrap().with_jump();
+    let airborne = step_on(walker, start, jump, &floor);
+    assert!((airborne.center()[0] - start.center()[0] - 0.2).abs() < 1e-9);
+    assert!(airborne.center()[1] > start.center()[1]);
+    assert!(airborne.ground_normal().is_none());
+    assert_eq!(
+        step_on(walker, airborne, WalkIntent::IDLE.with_jump(), &floor),
+        step_on(walker, airborne, WalkIntent::IDLE, &floor)
+    );
+    let landed = (0..20).fold(airborne, |pose, _| {
+        step_on(walker, pose, WalkIntent::IDLE, &floor)
+    });
+    assert!(landed.ground_normal().is_some());
+    assert!((landed.center()[1] - start.center()[1]).abs() < 1e-6);
+}
+
+// 上升扫掠命中低顶即清除向上速度，下一步从接触位置下落。
+#[test]
+fn a_low_ceiling_stops_jump_velocity_at_contact() {
+    use character::WalkIntent;
+
+    let room = hard_scene(|[_, y, _]| matches!(y, 7 | 10).then_some("verdantor:stone_cube"));
+    let walker = walker();
+    let start = standing(walker, &room);
+    let bump = step_on(walker, start, WalkIntent::IDLE.with_jump(), &room);
+    assert!(bump.center()[1] > start.center()[1] && bump.center()[1] < 9.3);
+    // 地面到低顶仍有余量，第二步才撞顶。
+    let bump = step_on(walker, bump, WalkIntent::IDLE, &room);
+    assert!((bump.center()[1] - 9.28).abs() < 1e-6);
+    assert!(bump.vertical_speed().abs() < f64::EPSILON);
+    assert!(step_on(walker, bump, WalkIntent::IDLE, &room).vertical_speed() < 0.0);
+}
+
+// 起跳依据本步地形：刚被移除的地面无法借力，未知地形返回等待而非新姿势。
+#[test]
+fn jumping_rechecks_support_in_the_current_terrain() {
+    let floor = hard_scene(|[_, y, _]| (y == 7).then_some("verdantor:stone_cube"));
+    let air = scene(|_, _| VoxelSample::AIR);
+    let walker = walker();
+    let start = standing(walker, &floor);
+    let jump = character::WalkIntent::IDLE.with_jump();
+    assert!(step_on(walker, start, jump, &air).vertical_speed() < 0.0);
+    assert_eq!(
+        walker.step(start, jump, |_| None).unwrap(),
+        character::WalkOutcome::NotReady { key: root() }
+    );
 }
 
 // 缺少本步所需地形时返回缺失区块，不产生可采用的新姿势。

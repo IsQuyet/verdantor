@@ -50,6 +50,7 @@ fn configuration() -> (ServerConfig, MotionConfig) {
             speed: 100.0,
             gravity: 10.0,
             max_fall_speed: 20.0,
+            jump_speed: 0.0,
             step: config.tick_interval,
         },
         spawn: Pose::new(Frame::from(root()), SPAWN).unwrap(),

@@ -94,6 +94,7 @@ fn client_predicts_buffered_steps_and_converges_to_the_running_host() {
         speed: 5.0,
         gravity: 10.0,
         max_fall_speed: 20.0,
+        jump_speed: 0.0,
         step: cfg.tick_interval,
     };
     // 搜索深度含胶囊边界；起点和落点均留在已批准的根区块中。

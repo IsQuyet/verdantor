@@ -15,19 +15,25 @@ pub struct WalkConfig {
     pub gravity: f64,
     /// 下落速度的最大绝对值，单位为格/秒。
     pub max_fall_speed: f64,
+    /// 起跳瞬间的向上速度，单位为格/秒；零时不允许起跳。
+    pub jump_speed: f64,
     /// 每次步进的固定时长。
     pub step: Duration,
 }
 
-/// X、Z 平面上的归一化行走输入。
+/// 一个固定步的归一化水平输入与可选的起跳请求。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WalkIntent {
     axes: [f64; 2],
+    jump: bool,
 }
 
 impl WalkIntent {
-    /// 无水平移动的输入。
-    pub const IDLE: Self = Self { axes: [0.0; 2] };
+    /// 无水平移动、无起跳请求的输入。
+    pub const IDLE: Self = Self {
+        axes: [0.0; 2],
+        jump: false,
+    };
 
     /// 校验并构造输入；斜向长度超过一时按单位圆归一化。
     ///
@@ -47,7 +53,14 @@ impl WalkIntent {
         } else {
             axes
         };
-        Ok(Self { axes })
+        Ok(Self { axes, jump: false })
+    }
+
+    /// 在该固定步加入一次起跳请求，保留现有水平输入。
+    #[must_use]
+    pub const fn with_jump(mut self) -> Self {
+        self.jump = true;
+        self
     }
 }
 
@@ -141,7 +154,7 @@ pub struct Walker {
 impl Walker {
     /// 验证并创建固定步行规则。
     ///
-    /// 速度可为零；重力和最大下落速度必须为正，固定步长必须非零。
+    /// 水平速度与起跳速度可为零；重力和最大下落速度必须为正，固定步长必须非零。
     ///
     /// # Errors
     ///
@@ -153,6 +166,8 @@ impl Walker {
             || config.gravity <= 0.0
             || !config.max_fall_speed.is_finite()
             || config.max_fall_speed <= 0.0
+            || !config.jump_speed.is_finite()
+            || config.jump_speed < 0.0
             || config.step.is_zero()
         {
             return Err(MoveError::InvalidWalkConfig);
@@ -162,6 +177,7 @@ impl Walker {
             || !(config.gravity * seconds).is_finite()
             || !(config.gravity * seconds * seconds).is_finite()
             || !(config.max_fall_speed * seconds).is_finite()
+            || !(config.jump_speed * seconds).is_finite()
         {
             return Err(MoveError::InvalidWalkConfig);
         }
@@ -228,17 +244,29 @@ impl Walker {
         mut lookup: impl FnMut(ChunkKey) -> Option<&'a TerrainChunk>,
     ) -> Result<WalkOutcome, MoveError> {
         let seconds = self.config.step.as_secs_f64();
+        let mut initial_speed = pose.vertical_speed;
+        if intent.jump && pose.ground_normal.is_some() && self.config.jump_speed > 0.0 {
+            // 脚下可能刚被编辑；以上一步的支撑为候选，在本步的冻结地形上重新检查。
+            match self.landing(pose, self.controller.support_probe(), &mut lookup)? {
+                LandingOutcome::Supported(_) => initial_speed = self.config.jump_speed,
+                LandingOutcome::Unavailable => {}
+                LandingOutcome::NotReady { key } => return Ok(WalkOutcome::NotReady { key }),
+            }
+        }
         let vertical_speed =
-            (pose.vertical_speed - self.config.gravity * seconds).max(-self.config.max_fall_speed);
+            (initial_speed - self.config.gravity * seconds).max(-self.config.max_fall_speed);
         let displacement = [
             intent.axes[0] * self.config.speed * seconds,
             vertical_speed * seconds,
             intent.axes[1] * self.config.speed * seconds,
         ];
-        match self
-            .controller
-            .translate(pose.frame, pose.center, displacement, &mut lookup)?
-        {
+        let (outcome, hit_ceiling) = self.controller.translate_with_ceiling(
+            pose.frame,
+            pose.center,
+            displacement,
+            &mut lookup,
+        )?;
+        match outcome {
             MoveOutcome::NotReady { key } => Ok(WalkOutcome::NotReady { key }),
             MoveOutcome::InitiallyIntersecting => Ok(WalkOutcome::InitiallyIntersecting),
             MoveOutcome::Resolved {
@@ -250,7 +278,11 @@ impl Walker {
                 Ok(WalkOutcome::Resolved(Pose {
                     frame,
                     center: center.to_array(),
-                    vertical_speed: if landed { 0.0 } else { vertical_speed },
+                    vertical_speed: if landed || (vertical_speed > 0.0 && hit_ceiling) {
+                        0.0
+                    } else {
+                        vertical_speed
+                    },
                     ground_normal,
                 }))
             }

@@ -279,6 +279,7 @@ mod tests {
                 speed: 16.0,
                 gravity: 1.0,
                 max_fall_speed: 4.0,
+                jump_speed: 0.0,
                 step: Duration::from_millis(250),
             },
         )

@@ -30,6 +30,7 @@ impl Setup {
             speed: 4.0 / CELL_EDGE_METERS,
             gravity: 9.81 / CELL_EDGE_METERS,
             max_fall_speed: 30.0 / CELL_EDGE_METERS,
+            jump_speed: 4.5 / CELL_EDGE_METERS,
             step: STEP,
         };
         let spawn = spawn(generator)?;

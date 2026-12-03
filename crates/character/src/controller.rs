@@ -88,8 +88,19 @@ impl Controller {
         frame: Frame,
         center: [f64; 3],
         displacement: [f64; 3],
-        mut lookup: impl FnMut(ChunkKey) -> Option<&'a TerrainChunk>,
+        lookup: impl FnMut(ChunkKey) -> Option<&'a TerrainChunk>,
     ) -> Result<MoveOutcome, MoveError> {
+        self.translate_with_ceiling(frame, center, displacement, lookup)
+            .map(|(outcome, _)| outcome)
+    }
+
+    pub(crate) fn translate_with_ceiling<'a>(
+        &self,
+        frame: Frame,
+        center: [f64; 3],
+        displacement: [f64; 3],
+        mut lookup: impl FnMut(ChunkKey) -> Option<&'a TerrainChunk>,
+    ) -> Result<(MoveOutcome, bool), MoveError> {
         let center = DVec3::from_array(center);
         let displacement = DVec3::from_array(displacement);
         if !center.is_finite() || !displacement.length_squared().is_finite() {
@@ -98,6 +109,11 @@ impl Controller {
         resolve::translate(*self, center, displacement, |origin, delta| {
             self.sweep(frame, origin, delta)?.execute(&mut lookup)
         })
+    }
+
+    pub(crate) fn support_probe(self) -> f64 {
+        // 斜面上的垂直间隙大于法线间隙，以允许的最陡坡度确定探测长度。
+        2.0 * (self.config.clearance / self.min_ground_y)
     }
 
     pub(crate) fn sweep(

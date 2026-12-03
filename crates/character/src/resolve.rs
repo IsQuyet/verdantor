@@ -29,6 +29,7 @@ impl Impact {
 struct Slide {
     center: DVec3,
     side_blocked: bool,
+    hit_ceiling: bool,
 }
 
 struct Support {
@@ -49,9 +50,12 @@ pub(crate) fn translate(
     center: DVec3,
     desired: DVec3,
     cast: impl FnMut(DVec3, DVec3) -> Result<QueryResult, QueryError>,
-) -> Result<MoveOutcome, MoveError> {
+) -> Result<(MoveOutcome, bool), MoveError> {
     let mut solver = Solver { controller, cast };
-    finish(solver.translate(center, desired))
+    match solver.translate(center, desired) {
+        Ok(result) => Ok(result),
+        Err(stop) => finish(Err(stop)).map(|outcome| (outcome, false)),
+    }
 }
 
 pub(crate) fn landing(
@@ -93,10 +97,9 @@ impl<F> Solver<F>
 where
     F: FnMut(DVec3, DVec3) -> Result<QueryResult, QueryError>,
 {
-    fn translate(&mut self, center: DVec3, desired: DVec3) -> Result<MoveOutcome, Stop> {
+    fn translate(&mut self, center: DVec3, desired: DVec3) -> Result<(MoveOutcome, bool), Stop> {
         let config = self.controller.config;
-        // 斜面上的垂直间隙大于法线间隙，以允许的最陡坡度确定探测长度。
-        let support_probe = 2.0 * (config.clearance / self.controller.min_ground_y);
+        let support_probe = self.controller.support_probe();
         let start_support = if desired.y <= 0.0 {
             self.support(center, support_probe)?
         } else {
@@ -142,14 +145,18 @@ where
                     }
                 })
         };
-        Ok(MoveOutcome::Resolved {
-            center: end.to_array(),
-            ground_normal: ground,
-        })
+        Ok((
+            MoveOutcome::Resolved {
+                center: end.to_array(),
+                ground_normal: ground,
+            },
+            slide.hit_ceiling,
+        ))
     }
 
     fn slide(&mut self, mut center: DVec3, mut remaining: DVec3) -> Result<Slide, Stop> {
         let mut side_blocked = false;
+        let mut hit_ceiling = false;
         let slope = self.controller.min_ground_y;
         for _ in 0..MAX_SLIDES {
             if remaining.length() <= MIN_REMAINDER {
@@ -163,6 +170,7 @@ where
             center += remaining * safe;
             let normal = impact.normal;
             let mut rest = remaining * (1.0 - safe);
+            hit_ceiling |= remaining.y > 0.0 && normal.y < -CONTACT_TOLERANCE;
             side_blocked |= normal.y.abs() < slope && rest.with_y(0.0).dot(normal) < 0.0;
             if normal.y > 0.0 && normal.y < slope && rest.y <= 0.0 {
                 // 陡坡只消除横向入坡分量，避免将步行输入沿坡面投影为上升。
@@ -179,6 +187,7 @@ where
         Ok(Slide {
             center,
             side_blocked,
+            hit_ceiling,
         })
     }
 
