@@ -4,4 +4,4 @@ mod action;
 mod sight;
 
 pub use action::Action;
-pub use sight::character_eye;
+pub use sight::{character_center, character_eye};
