@@ -8,7 +8,7 @@ use world_state::{ChunkRevisionId, ChunkTarget, SavedWatermark, WorldId};
 use crate::{
     AuditEnd, AuditId, AuditOutcome, BatchId, BatchManifest, CacheEntry, EditOutcome,
     HoldingBoundary, HoldingDigest, HoldingEntry, InterestRequest, InterestResponse, MotionBatch,
-    MotionStream, PickIntent, SubscriptionId,
+    MotionStream, MovementSwitch, MovementSwitchOutcome, PickIntent, SubscriptionId,
 };
 
 /// 客户端通过可靠控制流提出的基础区域需求。
@@ -128,6 +128,8 @@ pub enum ClientControl {
     SpawnCharacter,
     /// 交付一段未来固定步输入；后续批次无需等待前一批回执。
     MoveCharacterBatch(MotionBatch),
+    /// 本地玩家在此前编辑请求之后发出切换；收到终态回执前暂停新的移动和编辑。
+    SwitchMovement(MovementSwitch),
 }
 
 /// 服务端可靠有序的完整性控制消息，区域载荷走独立通道。
@@ -202,4 +204,6 @@ pub enum ServerControl {
     SavedWatermark(SavedWatermark),
     /// 会话角色的出生结果或固定步运动进度，与区域事实同序交付。
     CharacterStream(Box<MotionStream>),
+    /// 同一会话内当前切换的终态；若建立新行走流，本消息先于其后续进度。
+    MovementSwitched(Box<MovementSwitchOutcome>),
 }

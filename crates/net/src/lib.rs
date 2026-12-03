@@ -30,6 +30,6 @@ pub use message::{
     BatchChange, BatchManifest, ChunkResult, ClientControl, EditAim, EditOutcome, EditRejectReason,
     InterestApproval, InterestCapacity, InterestOutcome, InterestRejection, InterestRequest,
     InterestResponse, MotionBatch, MotionPose, MotionProgress, MotionRejection, MotionStream,
-    PickIntent, ServerControl,
+    MovementSwitch, MovementSwitchOutcome, PickIntent, ServerControl,
 };
 pub use transport::{ClientTransport, PayloadSharing, SendRejected, ServerTransport};

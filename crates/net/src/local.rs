@@ -32,7 +32,8 @@ impl Message for ClientControl {
             | Self::Cancel(_)
             | Self::Resync(_)
             | Self::SubmitEdit(_)
-            | Self::SpawnCharacter => 0,
+            | Self::SpawnCharacter
+            | Self::SwitchMovement(_) => 0,
         };
         size_of::<Self>().checked_add(extra)
     }
@@ -44,6 +45,7 @@ impl Message for ServerControl {
             Self::Manifest(manifest) => manifest.heap_bytes(),
             Self::InterestResult(response) => size_of_val(response.as_ref()),
             Self::CharacterStream(update) => size_of_val(update.as_ref()),
+            Self::MovementSwitched(outcome) => size_of_val(outcome.as_ref()),
             Self::CachedTarget { target, .. } => {
                 let usage = target.memory_usage();
                 usage.inline_bytes.checked_add(usage.heap_bytes)?

@@ -13,4 +13,7 @@ pub use interest::{
     InterestApproval, InterestCapacity, InterestOutcome, InterestRejection, InterestRequest,
     InterestResponse,
 };
-pub use motion::{MotionBatch, MotionPose, MotionProgress, MotionRejection, MotionStream};
+pub use motion::{
+    MotionBatch, MotionPose, MotionProgress, MotionRejection, MotionStream, MovementSwitch,
+    MovementSwitchOutcome,
+};

@@ -1,6 +1,7 @@
 use std::num::NonZeroU64;
 
 use character::{Pose, WalkIntent};
+use space::Frame;
 use world_state::CommitPoint;
 
 use crate::MotionBatchError;
@@ -120,6 +121,36 @@ pub enum MotionStream {
     SpawnRejected(MotionRejection),
     /// 已出生角色的新处理水位和最近有效姿势。
     Progress(MotionProgress),
+}
+
+/// 已接纳本地玩家在当前会话内请求改变运动方式。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MovementSwitch {
+    /// 结束当前角色的行走流，进入自由飞行；客户端保留当前相机眼位和视角。
+    Fly,
+    /// 在当前自由相机附近请求安全站立。宿主验证眼位，只将其用作搜索偏好。
+    WalkNear {
+        /// 相机眼位的区块参考系。
+        frame: Frame,
+        /// 相对参考系原点的眼位，单位为 L0 格。
+        eye: [f64; 3],
+    },
+}
+
+/// 对唯一在途运动方式切换的终态回执，随可靠控制流交付。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MovementSwitchOutcome {
+    /// 自由飞行已接管，此前的角色与输入槽均已结束。
+    Flying,
+    /// 权威地形上的安全站立已接管，开启新的行走窗口。
+    Walking {
+        /// 初始权威姿势、对应地形和已结束的首个宿主 tick。
+        sampled: MotionPose,
+        /// 相对于最新已结束 tick 可接纳的最大提前步数。
+        future_ticks: NonZeroU64,
+    },
+    /// 未能建立安全站立，仍处于自由飞行。
+    WalkRejected(MotionRejection),
 }
 
 /// 角色出生或运动求解未能完成的原因。
