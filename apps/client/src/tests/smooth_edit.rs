@@ -26,6 +26,7 @@ use crate::{
     config::Options,
     edit_interaction::EditInteractionState,
     edit_pick::EditPick,
+    edit_tool::EditTool,
     retirement::RetirementWorker,
     runtime::{ClientRuntime, GROUP},
     startup::{start, start_with_save_probe},
@@ -144,9 +145,8 @@ fn aim_at(
         .query_filtered::<&mut Transform, With<FlyCamera>>()
         .single_mut(app.world_mut())
         .unwrap() = pose;
-    advance_until(app, "共享选取已生成放置预览", |world| {
-        let preview = world.resource::<EditPick>().preview?;
-        (preview.pick == hit && preview.anchors[1] == hit.place).then_some(())
+    advance_until(app, "当前视线已选中可填表面", |world| {
+        (world.resource::<EditPick>().preview?.pick == hit).then_some(())
     });
     hit.place.unwrap()
 }
@@ -283,9 +283,9 @@ fn pick_raised(app: &mut App, view: &PresentationView) -> WorldPos {
     let hit = EditPick::default()
         .select_ready_for_test(view, frame, &pose)
         .unwrap();
-    advance_until(app, "预测曲面的编辑预览", |world| {
+    advance_until(app, "平滑刷选中预测曲面", |world| {
         let preview = world.resource::<EditPick>().preview?;
-        (preview.pick == hit && preview.smooth && preview.anchors[0] == Some(hit.target))
+        (preview.pick == hit && world.resource::<EditInteractionState>().tool() == EditTool::Smooth)
             .then_some(hit.target)
     })
 }

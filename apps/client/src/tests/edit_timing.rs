@@ -69,7 +69,7 @@ fn f8_reopen_separates_timing_for_reused_operation_ids() {
         .unwrap() = edit_pose;
     advance_until(&mut app, "新运行已重建视线选取", |world| {
         let preview = world.resource::<crate::edit_pick::EditPick>().preview?;
-        preview.anchors[1]
+        preview.pick.place
     });
     press_right(&mut app);
     let new = app

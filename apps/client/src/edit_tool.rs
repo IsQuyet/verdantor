@@ -10,13 +10,6 @@ pub(crate) enum ToolIntent {
 
 impl ToolIntent {
     pub(crate) const ALL: [Self; 2] = [Self::Attack, Self::Use];
-
-    pub(crate) const fn index(self) -> usize {
-        match self {
-            Self::Attack => 0,
-            Self::Use => 1,
-        }
-    }
 }
 
 const PLACE_BLOCK_NAME: &str = "verdantor:stone_cube";

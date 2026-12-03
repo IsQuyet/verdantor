@@ -378,7 +378,6 @@ fn walking_edits_from_the_authoritative_character_eye() {
     });
     let pick = preview.pick;
     assert!(matches!(pick.content, PickedContent::Natural(_)));
-    assert_eq!(preview.anchors[0], Some(pick.target));
     let (eye, direction) = edit_pick::sight(&pose);
     app.world_mut()
         .resource_mut::<ClientSession>()

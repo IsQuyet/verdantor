@@ -293,34 +293,24 @@ pub(crate) fn handle_edit_input(
             return;
         }
     };
-    let Lookup::Known(snapshot) = view.snapshot(ChunkKey::containing(pick.target)) else {
-        return;
-    };
-    let actions =
-        ToolIntent::ALL.map(|intent| state.tool.action(intent, snapshot.data().content()));
-    let anchors = actions.map(|action| action.ok().and_then(|action| action.anchor(&pick)));
-    picking.preview = Some(Preview {
-        frame,
-        #[cfg(test)]
-        pick,
-        anchors,
-        smooth: state.tool == EditTool::Smooth,
-    });
+    picking.preview = Some(Preview { frame, pick });
     let Some((started, intent)) = click else {
         return;
     };
-    let index = intent.index();
-    let action = match (actions[index], anchors[index]) {
-        (Ok(action), Some(_)) => action,
-        (Ok(_), None) => {
-            state.last_status = Some("没有可用于放置或填充的相邻空格".to_owned());
-            return;
-        }
-        (Err(reason), _) => {
+    let Lookup::Known(snapshot) = view.snapshot(ChunkKey::containing(pick.target)) else {
+        return;
+    };
+    let action = match state.tool.action(intent, snapshot.data().content()) {
+        Ok(action) => action,
+        Err(reason) => {
             state.last_status = Some(reason.to_owned());
             return;
         }
     };
+    if action.anchor(&pick).is_none() {
+        state.last_status = Some("没有可用于放置或填充的相邻空格".to_owned());
+        return;
+    }
     match session.submit_picked_edit_with_prediction(
         GROUP,
         PickIntent {

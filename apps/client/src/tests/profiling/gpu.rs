@@ -317,14 +317,11 @@ fn amber(pixel: &[u8]) -> bool {
     pixel[0] > 180 && pixel[1] > 150 && pixel[2] < 120
 }
 
-fn teal(pixel: &[u8]) -> bool {
-    pixel[0] < 125 && pixel[1] > 160 && pixel[2] > 145
-}
-
-// 单格和平滑预览均在真实离屏设备上产生各自操作色；清空目标后两色都消失。
+// 命中格只生成一个轮廓，有无相邻空格时均绘制在原目标，清空命中后像素消失。
 #[test]
 #[ignore = "需要实际 GPU，离屏运行不创建窗口"]
 fn edit_preview_draws_and_clears_real_outline_pixels() {
+    use bevy::light::NotShadowCaster;
     use query::{PickedContent, VoxelPick};
     use space::{ChunkKey, Frame, SpaceId, WorldPos};
 
@@ -339,36 +336,37 @@ fn edit_preview_draws_and_clears_real_outline_pixels() {
         .insert_resource(integrated.connection.session)
         .init_resource::<EditPick>();
     crate::edit_preview::install(&mut fixture.app);
-    let remove = WorldPos::new(SpaceId(1), [2, 0, 0]);
-    let place = WorldPos::new(SpaceId(1), [0, 0, 2]);
-    let frame = Frame::from(ChunkKey::containing(remove));
-    let pick = VoxelPick {
-        target: remove,
-        content: PickedContent::Block(voxel::BlockId(1)),
-        place: Some(place),
-    };
-    for smooth in [false, true] {
-        fixture.app.world_mut().resource_mut::<EditPick>().preview = Some(Preview {
-            frame,
-            pick,
-            anchors: [Some(remove), Some(place)],
-            smooth,
-        });
+    let target = WorldPos::new(SpaceId(1), [2, 0, 0]);
+    let adjacent = target.checked_offset([0, 1, 0]).unwrap();
+    let frame = Frame::from(ChunkKey::containing(target));
+    let mut first_pixels = None;
+    for place in [Some(adjacent), None] {
+        let pick = VoxelPick {
+            target,
+            content: PickedContent::Block(voxel::BlockId(1)),
+            place,
+        };
+        fixture.app.world_mut().resource_mut::<EditPick>().preview = Some(Preview { frame, pick });
         // 先让预览完成主世界调度、资产提取与管线准备，再请求 GPU 回读。
         for _ in 0..4 {
             fixture.app.update();
         }
-        let removed = fixture.capture_image(fixture.target.clone(), amber);
-        let placed = fixture.capture_image(fixture.target.clone(), teal);
-        assert!(
-            removed > 0 && placed > 0,
-            "smooth={smooth} amber={removed} teal={placed}"
-        );
-        println!("edit_preview_pixels smooth={smooth} amber={removed} teal={placed}");
+        let world = fixture.app.world_mut();
+        let mut outlines =
+            world.query_filtered::<(&Transform, &Visibility), With<NotShadowCaster>>();
+        let (transform, visibility) = outlines.single(world).unwrap();
+        assert_eq!(transform.translation, Vec3::new(1.25, 0.25, 0.25));
+        assert_eq!(*visibility, Visibility::Visible);
+        let pixels = fixture.capture_image(fixture.target.clone(), amber);
+        assert!(pixels > 0, "place={place:?}");
+        if let Some(first) = first_pixels {
+            assert_eq!(pixels, first);
+        }
+        first_pixels = Some(pixels);
+        println!("edit_target_pixels place={place:?} count={pixels}");
     }
     fixture.app.world_mut().resource_mut::<EditPick>().preview = None;
-    let remaining =
-        fixture.capture_image(fixture.target.clone(), |pixel| amber(pixel) || teal(pixel));
+    let remaining = fixture.capture_image(fixture.target.clone(), amber);
     assert_eq!(remaining, 0);
     drop(fixture);
     assert!(matches!(

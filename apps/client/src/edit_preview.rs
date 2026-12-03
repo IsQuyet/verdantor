@@ -1,22 +1,16 @@
-//! 将选取结果的编辑锚点绘制为单格轮廓或平滑笔刷预览。
-
-use std::f32::consts::TAU;
+//! 将视线命中格绘制为单一轮廓。
 
 use bevy::{
     asset::RenderAssetUsages, light::NotShadowCaster, math::DVec3, mesh::PrimitiveTopology,
     prelude::*,
 };
-use interaction::SMOOTH_RADIUS;
 use replica::ClientSession;
 use space::CELL_EDGE_METERS;
 
 use crate::{edit_interaction::handle_edit_input, edit_pick::EditPick};
 
 #[derive(Component)]
-struct Outline {
-    action: usize,
-    smooth: bool,
-}
+struct Outline;
 
 pub(crate) fn install(app: &mut App) {
     app.add_systems(Startup, setup)
@@ -28,60 +22,38 @@ fn setup(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    let outlines = [
-        meshes.add(lines(box_edges())),
-        meshes.add(lines(sphere_edges())),
-    ];
-    for (action, color) in [Color::srgb(1.0, 0.75, 0.2), Color::srgb(0.2, 0.95, 0.8)]
-        .into_iter()
-        .enumerate()
-    {
-        let material = materials.add(StandardMaterial {
-            base_color: color,
+    commands.spawn((
+        Outline,
+        Mesh3d(meshes.add(lines(box_edges()))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(1.0, 0.75, 0.2),
             unlit: true,
             ..default()
-        });
-        for (shape, mesh) in outlines.iter().enumerate() {
-            commands.spawn((
-                Outline {
-                    action,
-                    smooth: shape == 1,
-                },
-                Mesh3d(mesh.clone()),
-                MeshMaterial3d(material.clone()),
-                Transform::default(),
-                Visibility::Hidden,
-                NotShadowCaster,
-            ));
-        }
-    }
+        })),
+        Transform::default(),
+        Visibility::Hidden,
+        NotShadowCaster,
+    ));
 }
 
 fn sync(
     pick: Res<EditPick>,
     session: Option<Res<ClientSession>>,
-    mut outlines: Query<(&Outline, &mut Transform, &mut Visibility)>,
+    outline: Single<(&mut Transform, &mut Visibility), With<Outline>>,
 ) {
-    let preview = session.and(pick.into_inner().preview);
-    for (outline, mut transform, mut visibility) in &mut outlines {
-        let center = preview
-            .filter(|preview| preview.smooth == outline.smooth)
-            .and_then(|preview| {
-                let local = preview
-                    .frame
-                    .to_local_voxel(preview.anchors[outline.action]?)
-                    .ok()?;
-                let center = local
-                    .0
-                    .map(|value| (f64::from(value) + 0.5) * CELL_EDGE_METERS);
-                Some(DVec3::from_array(center).as_vec3())
-            });
-        if let Some(center) = center {
-            transform.translation = center;
-            *visibility = Visibility::Visible;
-        } else {
-            *visibility = Visibility::Hidden;
-        }
+    let (mut transform, mut visibility) = outline.into_inner();
+    let center = session.and(pick.into_inner().preview).and_then(|preview| {
+        let local = preview.frame.to_local_voxel(preview.pick.target).ok()?;
+        let center = local
+            .0
+            .map(|value| (f64::from(value) + 0.5) * CELL_EDGE_METERS);
+        Some(DVec3::from_array(center).as_vec3())
+    });
+    if let Some(center) = center {
+        transform.translation = center;
+        *visibility = Visibility::Visible;
+    } else {
+        *visibility = Visibility::Hidden;
     }
 }
 
@@ -114,25 +86,6 @@ fn box_edges() -> Vec<[f32; 3]> {
                         })
                     })
                 })
-        })
-        .collect()
-}
-
-#[expect(clippy::cast_possible_truncation, reason = "笔刷使用可表示的短距离")]
-fn sphere_edges() -> Vec<[f32; 3]> {
-    const SEGMENTS: u16 = 48;
-    let radius = SMOOTH_RADIUS * CELL_EDGE_METERS as f32;
-    (0..3)
-        .flat_map(|axis| {
-            (0..SEGMENTS).flat_map(move |segment| {
-                [segment, segment + 1].map(|index| {
-                    let (sin, cos) = (f32::from(index) * TAU / f32::from(SEGMENTS)).sin_cos();
-                    let mut position = [0.0; 3];
-                    position[(axis + 1) % 3] = cos * radius;
-                    position[(axis + 2) % 3] = sin * radius;
-                    position
-                })
-            })
         })
         .collect()
 }

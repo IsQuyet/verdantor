@@ -3,5 +3,5 @@
 mod action;
 mod sight;
 
-pub use action::{Action, SMOOTH_RADIUS};
+pub use action::Action;
 pub use sight::character_eye;

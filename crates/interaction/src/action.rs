@@ -6,7 +6,7 @@ use space::WorldPos;
 use voxel::{BlockId, ColumnKind, NaturalId};
 
 /// 玩家平滑笔刷的半径，以 L0 格为单位。
-pub const SMOOTH_RADIUS: f32 = 5.0;
+const SMOOTH_RADIUS: f32 = 5.0;
 
 /// 相对于一次视线选取的玩家工具意图。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +22,7 @@ pub enum Action {
 }
 
 impl Action {
-    /// 返回操作预览与实际命令共用的参考格；放置和填充要求存在外侧空格。
+    /// 返回实际编辑命令的参考格；放置和填充要求存在外侧空格。
     #[must_use]
     pub const fn anchor(self, pick: &VoxelPick) -> Option<WorldPos> {
         match self {

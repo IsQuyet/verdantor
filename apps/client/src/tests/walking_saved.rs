@@ -178,10 +178,10 @@ fn pick(app: &mut App, accepts: impl Fn(VoxelPick) -> bool) -> VoxelPick {
         app.update();
         let world = app.world();
         let preview = world.resource::<EditPick>().preview;
-        let picked = preview.filter(|p| accepts(p.pick) && p.anchors[0] == Some(p.pick.target));
+        let picked = preview.filter(|p| accepts(p.pick));
         if wait.check(Instant::now(), wait_state(app, picked.is_some()), || {
             (
-                preview.map(|p| (p.pick, p.anchors)),
+                preview.map(|p| p.pick),
                 world
                     .resource::<ClientSession>()
                     .motion_stream_progress()

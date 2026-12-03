@@ -4,11 +4,9 @@ use std::{collections::HashMap, sync::Arc};
 
 use bevy::prelude::*;
 use mesh::{InteractionGeometry, InteractionScratch, MeshError};
-#[cfg(test)]
-use query::VoxelPick;
-use query::{PickRay, PickResult, TerrainChunk};
+use query::{PickRay, PickResult, TerrainChunk, VoxelPick};
 use replica::PresentationView;
-use space::{CELL_EDGE_METERS, ChunkKey, Frame, WorldPos};
+use space::{CELL_EDGE_METERS, ChunkKey, Frame};
 use voxel::{ChunkIndex, Lookup};
 
 const BUILD_BYTES: usize = 4 << 20;
@@ -22,10 +20,7 @@ pub(crate) struct EditPick {
 #[derive(Clone, Copy)]
 pub(crate) struct Preview {
     pub(crate) frame: Frame,
-    #[cfg(test)]
     pub(crate) pick: VoxelPick,
-    pub(crate) anchors: [Option<WorldPos>; 2],
-    pub(crate) smooth: bool,
 }
 
 pub(crate) fn sight(camera: &Transform) -> ([f64; 3], [f64; 3]) {
