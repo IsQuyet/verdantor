@@ -1,7 +1,10 @@
 use std::num::NonZeroU64;
 
 use character::{Pose, WalkIntent};
-use net::{ClientControl, MotionBatch, MotionPose, MotionRejection, MotionStream, ServerControl};
+use net::{
+    ClientControl, EditAim, MotionBatch, MotionPose, MotionRejection, MotionStream, MovementSwitch,
+    MovementSwitchOutcome, ServerControl,
+};
 use space::{Frame, WorldPos};
 use world_state::CommitPoint;
 
@@ -263,6 +266,93 @@ fn motion_stream_rejects_pre_spawn_batches_and_allows_spawn_retry_after_rejectio
         [ServerControl::CharacterStream(response)]
             if matches!(response.as_ref(), MotionStream::Spawned { sampled, .. } if sampled.tick == tick)
     ));
+}
+
+// 切换回执在背压时形成模式屏障，旧输入与旧进度不可越过这个边界。
+#[test]
+fn movement_switch_retires_old_inputs_and_orders_the_new_progress() {
+    let (mut world, mut session, limits, state, now) = two_subscriptions();
+    session.supply(&mut world, limits, 16, now).unwrap();
+    drain(&mut state.lock().unwrap());
+    let tick = |value| NonZeroU64::new(value).unwrap();
+    let frame = pose(&world, 1).pose.frame();
+    let camera = EditAim::LocalCamera {
+        frame,
+        eye: [1.0, 5.0, 1.0],
+        direction: [0.0, -1.0, 0.0],
+    };
+    let character = EditAim::Character {
+        direction: [0.0, -1.0, 0.0],
+    };
+    let walk = MovementSwitch::WalkNear {
+        frame,
+        eye: [1.0, 5.0, 1.0],
+    };
+    assert!(session.allows_player_aim(camera));
+    session.request_spawn().unwrap();
+    session.advance_motion_stream(tick(1), tick(8), &mut |_, _, _| Some(Ok(pose(&world, 1))));
+    session.supply(&mut world, limits, 8, now).unwrap();
+    drain(&mut state.lock().unwrap());
+    assert!(session.allows_player_aim(character));
+    assert!(!session.allows_player_aim(camera));
+
+    session
+        .ingest_motion_batch(&batch(6, vec![WalkIntent::new([1.0, 0.0]).unwrap()]))
+        .unwrap();
+    session.advance_motion_stream(tick(2), tick(8), &mut |_, _, _| Some(Ok(pose(&world, 2))));
+    state.lock().unwrap().block_control = true;
+    session.supply(&mut world, limits, 8, now).unwrap();
+    session
+        .request_movement_switch(MovementSwitch::Fly)
+        .unwrap();
+    assert!(!session.allows_player_aim(character));
+    for time in [3, 4] {
+        session.advance_motion_stream(tick(time), tick(8), &mut |_, _, _| {
+            panic!("切飞后不可再推进旧角色")
+        });
+    }
+    assert!(!session.needs_motion_actor());
+    assert!(!session.allows_player_aim(camera));
+    assert!(session.request_movement_switch(walk).is_err());
+    state.lock().unwrap().block_control = false;
+    session.supply(&mut world, limits, 8, now).unwrap();
+    assert_eq!(
+        drain(&mut state.lock().unwrap()).0,
+        [ServerControl::MovementSwitched(Box::new(
+            MovementSwitchOutcome::Flying
+        ))]
+    );
+    assert!(session.allows_player_aim(camera));
+
+    session.request_movement_switch(walk).unwrap();
+    assert!(!session.allows_player_aim(camera));
+    session.advance_motion_stream(tick(5), tick(8), &mut |_, work, _| {
+        assert_eq!(
+            work,
+            crate::MotionWork::LandNear {
+                frame,
+                eye: [1.0, 5.0, 1.0]
+            }
+        );
+        Some(Ok(pose(&world, 5)))
+    });
+    session.advance_motion_stream(tick(6), tick(8), &mut |_, work, _| {
+        assert_eq!(
+            work,
+            crate::MotionWork::Step(None),
+            "不得沿用前一个窗口的 tick 6 输入"
+        );
+        Some(Ok(pose(&world, 6)))
+    });
+    session.supply(&mut world, limits, 8, now).unwrap();
+    let (controls, _) = drain(&mut state.lock().unwrap());
+    assert!(matches!(
+        controls.as_slice(),
+        [ServerControl::MovementSwitched(switched), ServerControl::CharacterStream(progress)]
+            if matches!(switched.as_ref(), MovementSwitchOutcome::Walking { sampled, .. } if sampled.tick == tick(5))
+            && matches!(progress.as_ref(), MotionStream::Progress(progress) if progress.through_tick() == tick(6))
+    ));
+    assert!(session.allows_player_aim(character));
 }
 
 // 出生采样必须属于当前 tick，旧姿势的成功回调不会覆盖最近一次有效姿势。

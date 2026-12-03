@@ -26,7 +26,7 @@ use super::support::{Gate, Release, connection, floor_source, pool, server_confi
 const WAIT: Duration = Duration::from_secs(5);
 const SPAWN: [f64; 3] = [12.0, 20.0, 12.0];
 
-fn configuration() -> (ServerConfig, MotionConfig) {
+pub(super) fn configuration() -> (ServerConfig, MotionConfig) {
     let mut config = server_config();
     let count = |n| NonZeroUsize::new(n).unwrap();
     config.tick_interval = Duration::from_millis(5);
@@ -63,7 +63,7 @@ fn root() -> ChunkKey {
     ChunkKey::new(SpaceId(1), [0; 3]).unwrap()
 }
 
-fn subscribe(client: &mut LocalClient, session: SessionId) {
+pub(super) fn subscribe(client: &mut LocalClient, session: SessionId) {
     client
         .try_send(ClientControl::Subscribe {
             subscription: SubscriptionId::new(session, NonZeroU64::MIN),
@@ -80,7 +80,7 @@ fn subscribe(client: &mut LocalClient, session: SessionId) {
         .unwrap();
 }
 
-fn await_stream<T>(
+pub(super) fn await_stream<T>(
     client: &mut LocalClient,
     limits: ReceiveLimits,
     accept: impl Fn(MotionStream) -> Option<T>,

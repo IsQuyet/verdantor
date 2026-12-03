@@ -188,8 +188,7 @@ fn aim(
             frame,
             eye,
             direction,
-        } if !motion.enabled() => PickRay::new(frame, eye, direction),
-        EditAim::LocalCamera { .. } => return Err(EditRejectReason::InvalidContent),
+        } => PickRay::new(frame, eye, direction),
     };
     ray.map_err(|_| EditRejectReason::InvalidContent)
 }

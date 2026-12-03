@@ -70,10 +70,6 @@ impl MotionRuntime {
         }
     }
 
-    pub(crate) const fn enabled(&self) -> bool {
-        self.setup.is_some()
-    }
-
     pub(crate) fn adopted_pose(&self, session: SessionId) -> Option<Pose> {
         self.actors
             .get(&session)?
@@ -99,15 +95,11 @@ impl MotionRuntime {
         let _motion_tick = tracing::info_span!(target: "verdantor::profiling", "host.motion.tick", tick = tick.get()).entered();
         let mut prepares = setup.preparations_per_tick.get();
         sessions.advance_motion_stream(tick, FUTURE_TICKS_LIMIT, |id, work, allows| {
-            let intent = match work {
-                MotionWork::Spawn => None,
-                MotionWork::Step(intent) => intent,
-            };
             self.actors.entry(id).or_default().advance_timed(
                 world,
                 &setup,
                 tick,
-                intent,
+                work,
                 allows,
                 &mut prepares,
             )
@@ -118,7 +110,7 @@ impl MotionRuntime {
         if self.actors.is_empty() {
             return;
         }
-        let live = sessions.active_session_ids().collect::<HashSet<_>>();
+        let live = sessions.motion_actor_ids().collect::<HashSet<_>>();
         self.actors.retain(|id, _| live.contains(id));
     }
 }
@@ -135,14 +127,13 @@ impl Actor {
         world: &mut Residency<G>,
         setup: &MotionSetup,
         tick: NonZeroU64,
-        intent: Option<WalkIntent>,
+        work: MotionWork,
         allows: &dyn Fn(ChunkKey) -> bool,
         prepares: &mut usize,
     ) -> Option<Result<MotionPose, MotionRejection>> {
         #[cfg(feature = "profiling")]
-        let has_input = intent.is_some();
-        let intent = intent.unwrap_or(WalkIntent::IDLE);
-        let result = self.solve(world, setup, tick, intent, allows, prepares);
+        let has_input = matches!(work, MotionWork::Step(Some(_)));
+        let result = self.solve(world, setup, tick, work, allows, prepares);
         #[cfg(feature = "profiling")]
         tracing::info!(target: "verdantor::profiling", tick = tick.get(), input = has_input,
             adopted = matches!(result, Ok(Some(_))),
@@ -164,7 +155,7 @@ impl Actor {
         world: &mut Residency<G>,
         setup: &MotionSetup,
         tick: NonZeroU64,
-        intent: WalkIntent,
+        work: MotionWork,
         allows: &dyn Fn(ChunkKey) -> bool,
         prepares: &mut usize,
     ) -> Result<Option<MotionPose>, MotionRejection> {
@@ -180,7 +171,7 @@ impl Actor {
             let _solve = tracing::info_span!(target: "verdantor::profiling", "host.motion.solve",
                 tick = tick.get(), cached_indexes = self.terrain.len())
             .entered();
-            step(&mut self.state, world, setup, tick, intent, allows, |key| {
+            step(&mut self.state, world, setup, tick, work, allows, |key| {
                 let chunk = allows(key).then(|| self.terrain.get(&key)).flatten()?;
                 read.insert(key);
                 Some(chunk)
@@ -189,7 +180,13 @@ impl Actor {
         match step {
             MotionStep::Applied(snapshot) => Ok(Some(snapshot)),
             MotionStep::NotReady { key } => {
-                self.prepare(world, key, allows, prepares, &read)?;
+                let preparation = self.prepare(world, key, allows, prepares, &read)?;
+                if matches!(
+                    (work, preparation),
+                    (MotionWork::LandNear { .. }, Preparation::Missing)
+                ) {
+                    return Err(MotionRejection::Blocked);
+                }
                 Ok(None)
             }
             MotionStep::InitiallyIntersecting => Err(MotionRejection::Blocked),
@@ -203,7 +200,7 @@ impl Actor {
         allows: &dyn Fn(ChunkKey) -> bool,
         prepares: &mut usize,
         read: &HashSet<ChunkKey>,
-    ) -> Result<(), MotionRejection> {
+    ) -> Result<Preparation, MotionRejection> {
         if !allows(key) {
             return Err(MotionRejection::OutsideInterest);
         }
@@ -217,7 +214,7 @@ impl Actor {
         if *prepares == 0 {
             #[cfg(feature = "profiling")]
             tracing::info!(target: "verdantor::profiling", root = ?key, reason = "budget", "host.motion.wait");
-            return Ok(());
+            return Ok(Preparation::Retry);
         }
         *prepares -= 1;
         let source = if let Some(source) = world.interaction(key) {
@@ -236,7 +233,7 @@ impl Actor {
                 Err(ResidencyError::NotResident { key }) if allows(key) => {
                     #[cfg(feature = "profiling")]
                     tracing::info!(target: "verdantor::profiling", root = ?key, reason = "terrain", "host.motion.wait");
-                    return Ok(());
+                    return Ok(Preparation::Missing);
                 }
                 Err(ResidencyError::NotResident { .. }) => {
                     return Err(MotionRejection::OutsideInterest);
@@ -251,8 +248,14 @@ impl Actor {
         .entered();
         let geometry = TerrainChunk::build(source).map_err(|_| MotionRejection::Blocked)?;
         self.terrain.insert(key, geometry);
-        Ok(())
+        Ok(Preparation::Retry)
     }
+}
+
+// 区分几何准备的正常重试与缺少权威区块。手动落脚可在后者发生时保留飞行并反馈。
+enum Preparation {
+    Retry,
+    Missing,
 }
 
 fn step<'a, G: Generator + 'static>(
@@ -260,16 +263,23 @@ fn step<'a, G: Generator + 'static>(
     world: &Residency<G>,
     setup: &MotionSetup,
     tick: NonZeroU64,
-    intent: WalkIntent,
+    work: MotionWork,
     allows: &dyn Fn(ChunkKey) -> bool,
     mut lookup: impl FnMut(ChunkKey) -> Option<&'a TerrainChunk>,
 ) -> Result<MotionStep, MotionRejection> {
-    if let Some(state) = state {
-        return state
-            .advance(world, tick, intent, lookup)
-            .map_err(|error| motion_rejection(&error));
-    }
-    let result = spawn::choose(world, &setup.walker, setup.spawn, allows, &mut lookup)
+    let preferred = match work {
+        MotionWork::Step(intent) => {
+            return state
+                .as_mut()
+                .ok_or(MotionRejection::Blocked)?
+                .advance(world, tick, intent.unwrap_or(WalkIntent::IDLE), lookup)
+                .map_err(|error| motion_rejection(&error));
+        }
+        MotionWork::Spawn => setup.spawn,
+        MotionWork::LandNear { frame, eye } => Pose::new(frame, interaction::character_center(eye))
+            .map_err(|_| MotionRejection::Blocked)?,
+    };
+    let result = spawn::choose(world, &setup.walker, preferred, allows, &mut lookup)
         .map_err(|_| MotionRejection::Blocked)?;
     let pose = match result {
         Search::Found(pose) => pose,
@@ -278,7 +288,7 @@ fn step<'a, G: Generator + 'static>(
     };
     let mut starting = MotionAuthority::new(world.run_id(), setup.walker, pose);
     let step = starting
-        .advance(world, tick, intent, lookup)
+        .advance(world, tick, WalkIntent::IDLE, lookup)
         .map_err(|error| motion_rejection(&error))?;
     // 只有首次姿势和地形切点都就绪时才建立角色。
     if matches!(step, MotionStep::Applied(_)) {

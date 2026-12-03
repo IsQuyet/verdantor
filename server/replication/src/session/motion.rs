@@ -4,10 +4,10 @@ use std::{collections::BTreeMap, num::NonZeroU64};
 
 use character::WalkIntent;
 use net::{
-    MotionBatch, MotionPose, MotionProgress, MotionRejection, MotionStream, SendRejected,
-    ServerControl, ServerTransport, SessionId,
+    EditAim, MotionBatch, MotionPose, MotionProgress, MotionRejection, MotionStream,
+    MovementSwitch, MovementSwitchOutcome, SendRejected, ServerControl, ServerTransport, SessionId,
 };
-use space::ChunkKey;
+use space::{ChunkKey, Frame};
 
 use super::owner::Session;
 use crate::DisconnectReason;
@@ -16,32 +16,74 @@ pub(super) struct StreamState {
     phase: StreamPhase,
     last_advance_tick: Option<NonZeroU64>,
     intents: BTreeMap<u64, WalkIntent>,
-    pending_spawn: Option<MotionStream>,
+    boundary: Option<MotionControl>,
     pending_progress: Option<MotionProgress>,
 }
 
+#[derive(Clone, Copy)]
+enum StartSource {
+    Initial,
+    NearCamera { frame: Frame, eye: [f64; 3] },
+}
+
 enum StreamPhase {
-    PendingSpawn,
+    Starting(StartSource),
     Running {
         future_ticks: NonZeroU64,
         through_tick: NonZeroU64,
         sampled: MotionPose,
     },
+    Stopping,
+    Finished,
+}
+
+#[derive(Clone, Copy)]
+enum MotionControl {
+    Stream(MotionStream),
+    Switch(MovementSwitchOutcome),
+}
+
+impl MotionControl {
+    fn control(self) -> ServerControl {
+        match self {
+            Self::Stream(update) => ServerControl::CharacterStream(Box::new(update)),
+            Self::Switch(outcome) => ServerControl::MovementSwitched(Box::new(outcome)),
+        }
+    }
+
+    fn matches(self, returned: &ServerControl) -> bool {
+        match (self, returned) {
+            (Self::Stream(sent), ServerControl::CharacterStream(returned)) => sent == **returned,
+            (Self::Switch(sent), ServerControl::MovementSwitched(returned)) => sent == **returned,
+            _ => false,
+        }
+    }
+
+    fn responsibility(self) -> MotionResponsibility {
+        match self {
+            Self::Stream(MotionStream::Progress(_)) => MotionResponsibility::Progress,
+            Self::Stream(MotionStream::Spawned { .. } | MotionStream::SpawnRejected(_)) => {
+                MotionResponsibility::Spawn
+            }
+            Self::Switch(_) => MotionResponsibility::Switch,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MotionResponsibility {
     Spawn,
+    Switch,
     Progress,
 }
 
 impl StreamState {
-    fn new() -> Self {
+    fn new(source: StartSource) -> Self {
         Self {
-            phase: StreamPhase::PendingSpawn,
+            phase: StreamPhase::Starting(source),
             last_advance_tick: None,
             intents: BTreeMap::new(),
-            pending_spawn: None,
+            boundary: None,
             pending_progress: None,
         }
     }
@@ -55,6 +97,9 @@ impl StreamState {
         else {
             return Err(DisconnectReason::InvalidRequest);
         };
+        if matches!(self.boundary, Some(MotionControl::Switch(_))) {
+            return Err(DisconnectReason::InvalidRequest);
+        }
         let through = through_tick.get();
         let Some(first_future_tick) = through.checked_add(1) else {
             return Ok(());
@@ -105,34 +150,31 @@ impl StreamState {
             return;
         }
         self.last_advance_tick = Some(tick);
-        if matches!(&self.phase, StreamPhase::PendingSpawn) {
-            if self.pending_spawn.is_some() {
-                return;
-            }
-            let Some(result) = step(id, MotionWork::Spawn, allows) else {
-                return;
-            };
-            match result {
-                Ok(sampled) if sampled.tick == tick => {
-                    self.phase = StreamPhase::Running {
-                        future_ticks,
-                        through_tick: tick,
-                        sampled,
-                    };
-                    self.pending_spawn = Some(MotionStream::Spawned {
-                        sampled,
-                        future_ticks,
+        match self.phase {
+            StreamPhase::Starting(source) => {
+                let work = match source {
+                    StartSource::Initial => MotionWork::Spawn,
+                    StartSource::NearCamera { frame, eye } => MotionWork::LandNear { frame, eye },
+                };
+                if let Some(result) = step(id, work, allows) {
+                    let result = result.and_then(|sampled| {
+                        (sampled.tick == tick)
+                            .then_some(sampled)
+                            .ok_or(MotionRejection::Blocked)
                     });
+                    self.finish_start(source, result, future_ticks);
                 }
-                Ok(_) => {
-                    self.pending_spawn =
-                        Some(MotionStream::SpawnRejected(MotionRejection::Blocked));
-                }
-                Err(reason) => {
-                    self.pending_spawn = Some(MotionStream::SpawnRejected(reason));
-                }
+                return;
             }
-            return;
+            StreamPhase::Stopping => {
+                self.intents.clear();
+                self.pending_progress = None;
+                self.phase = StreamPhase::Finished;
+                self.boundary = Some(MotionControl::Switch(MovementSwitchOutcome::Flying));
+                return;
+            }
+            StreamPhase::Finished => return,
+            StreamPhase::Running { .. } => {}
         }
         let StreamPhase::Running {
             through_tick,
@@ -159,9 +201,44 @@ impl StreamState {
         }
     }
 
-    fn pending(&self) -> Option<MotionStream> {
-        self.pending_spawn
-            .or(self.pending_progress.map(MotionStream::Progress))
+    fn finish_start(
+        &mut self,
+        source: StartSource,
+        result: Result<MotionPose, MotionRejection>,
+        future_ticks: NonZeroU64,
+    ) {
+        self.phase = match result {
+            Ok(sampled) => StreamPhase::Running {
+                future_ticks,
+                through_tick: sampled.tick,
+                sampled,
+            },
+            Err(_) => StreamPhase::Finished,
+        };
+        self.boundary = Some(match (source, result) {
+            (StartSource::Initial, Ok(sampled)) => MotionControl::Stream(MotionStream::Spawned {
+                sampled,
+                future_ticks,
+            }),
+            (StartSource::Initial, Err(reason)) => {
+                MotionControl::Stream(MotionStream::SpawnRejected(reason))
+            }
+            (StartSource::NearCamera { .. }, Ok(sampled)) => {
+                MotionControl::Switch(MovementSwitchOutcome::Walking {
+                    sampled,
+                    future_ticks,
+                })
+            }
+            (StartSource::NearCamera { .. }, Err(reason)) => {
+                MotionControl::Switch(MovementSwitchOutcome::WalkRejected(reason))
+            }
+        });
+    }
+
+    fn pending(&self) -> Option<MotionControl> {
+        self.boundary.or(self
+            .pending_progress
+            .map(|progress| MotionControl::Stream(MotionStream::Progress(progress))))
     }
 }
 
@@ -170,18 +247,39 @@ impl StreamState {
 pub enum MotionWork {
     /// 在批准的权威地形中为会话寻找安全出生点。
     Spawn,
+    /// 为正在自由飞行的本地会话在相机附近寻找安全站姿。
+    LandNear {
+        /// 相机眼位所在的区块参考系。
+        frame: Frame,
+        /// 相对参考系原点的相机眼位，单位为 L0 格。
+        eye: [f64; 3],
+    },
     /// 结束当前 tick 的输入槽；无输入时传入 `None`。
     Step(Option<WalkIntent>),
 }
 
 impl Session {
     pub(super) fn motion_responsibility(&self) -> Option<MotionResponsibility> {
-        Some(match self.motion.as_ref()?.pending()? {
-            MotionStream::Progress(_) => MotionResponsibility::Progress,
-            MotionStream::Spawned { .. } | MotionStream::SpawnRejected(_) => {
-                MotionResponsibility::Spawn
-            }
-        })
+        self.motion
+            .as_ref()?
+            .pending()
+            .map(MotionControl::responsibility)
+    }
+
+    pub(crate) fn needs_motion_actor(&self) -> bool {
+        self.motion
+            .as_ref()
+            .is_some_and(|state| !matches!(state.phase, StreamPhase::Finished))
+    }
+
+    pub(super) fn allows_player_aim(&self, aim: EditAim) -> bool {
+        match aim {
+            EditAim::LocalCamera { .. } => self.motion.is_none(),
+            EditAim::Character { .. } => self.motion.as_ref().is_some_and(|state| {
+                matches!(state.phase, StreamPhase::Running { .. })
+                    && !matches!(state.boundary, Some(MotionControl::Switch(_)))
+            }),
+        }
     }
 
     pub(crate) fn advance_motion_stream(
@@ -218,20 +316,18 @@ impl Session {
                 "发送空角色运动流所有者",
             ));
         };
-        match connection.try_send_control(ServerControl::CharacterStream(Box::new(message))) {
+        match connection.try_send_control(message.control()) {
             Ok(()) => {
-                match message {
-                    MotionStream::SpawnRejected(_) => *motion = None,
-                    MotionStream::Spawned { .. } => state.pending_spawn = None,
-                    MotionStream::Progress(_) => state.pending_progress = None,
+                if matches!(state.phase, StreamPhase::Finished) {
+                    *motion = None;
+                } else if state.boundary.is_some() {
+                    state.boundary = None;
+                } else {
+                    state.pending_progress = None;
                 }
                 Ok(true)
             }
-            Err(SendRejected::Full(ServerControl::CharacterStream(returned)))
-                if *returned == message =>
-            {
-                Ok(false)
-            }
+            Err(SendRejected::Full(returned)) if message.matches(&returned) => Ok(false),
             Err(SendRejected::Full(_)) => Err(DisconnectReason::DeliveryInvariant(
                 "传输归还错误的角色运动回执",
             )),
@@ -261,7 +357,34 @@ impl Session {
         if self.motion.is_some() {
             return Err(DisconnectReason::InvalidRequest);
         }
-        self.motion = Some(Box::new(StreamState::new()));
+        self.motion = Some(Box::new(StreamState::new(StartSource::Initial)));
+        Ok(())
+    }
+
+    pub(super) fn request_movement_switch(
+        &mut self,
+        request: MovementSwitch,
+    ) -> Result<(), DisconnectReason> {
+        match request {
+            MovementSwitch::Fly => {
+                let state = self
+                    .motion
+                    .as_mut()
+                    .filter(|state| {
+                        matches!(state.phase, StreamPhase::Running { .. })
+                            && state.boundary.is_none()
+                    })
+                    .ok_or(DisconnectReason::InvalidRequest)?;
+                state.phase = StreamPhase::Stopping;
+            }
+            MovementSwitch::WalkNear { frame, eye } if self.motion.is_none() => {
+                self.motion = Some(Box::new(StreamState::new(StartSource::NearCamera {
+                    frame,
+                    eye,
+                })));
+            }
+            MovementSwitch::WalkNear { .. } => return Err(DisconnectReason::InvalidRequest),
+        }
         Ok(())
     }
 }

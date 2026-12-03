@@ -58,7 +58,15 @@ impl ServerSessions {
             .map(Session::id)
     }
 
-    /// 在宿主固定 tick 接纳出生请求并结束已出生会话的输入槽。
+    /// 按会话注册顺序枚举仍需要角色或落脚搜索资源的活跃连接。
+    pub fn motion_actor_ids(&self) -> impl Iterator<Item = SessionId> + '_ {
+        self.sessions
+            .iter()
+            .filter(|session| session.is_active() && session.needs_motion_actor())
+            .map(Session::id)
+    }
+
+    /// 在宿主固定 tick 处理出生、运动方式切换并结束行走输入槽。
     ///
     /// 每个不同的实际宿主 tick 对每个流最多调用一次 `step`。出生等待以 `None`
     /// 表示；出生拒绝和成功分别产生明确结果。已出生流每 tick 都调用 `Step`，其中

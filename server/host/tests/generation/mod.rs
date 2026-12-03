@@ -4,6 +4,7 @@ mod connections;
 mod editing;
 mod executor;
 mod motion_connection;
+mod motion_switch;
 mod persistence;
 mod persistence_drain;
 mod persistence_faults;

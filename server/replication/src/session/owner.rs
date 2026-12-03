@@ -225,7 +225,8 @@ impl Session {
                     continue;
                 }
                 ClientControl::SubmitPickedEdit { op_id, intent } => {
-                    let command_result = if self.local_player {
+                    let command_result = if self.local_player && self.allows_player_aim(intent.aim)
+                    {
                         intent
                             .action
                             .command(op_id, &intent.expected)
@@ -246,6 +247,13 @@ impl Session {
                 }
                 ClientControl::MoveCharacterBatch(batch) => {
                     self.ingest_motion_batch(&batch)?;
+                    continue;
+                }
+                ClientControl::SwitchMovement(request) => {
+                    if !self.local_player {
+                        return Err(DisconnectReason::InvalidRequest);
+                    }
+                    self.request_movement_switch(request)?;
                     continue;
                 }
                 other => other,
