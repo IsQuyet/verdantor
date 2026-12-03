@@ -178,7 +178,7 @@ pub(super) fn await_mode(app: &mut App, mode: NaturalView) {
             && scene.visible_meshes == nonempty
             && scene.meshes == nonempty
             && scene.retired == 0
-            && !scene.pending
+            && scene.preparation_idle()
             && scene.blocked == 0
             && query.iter(world).count() == nonempty
             && query.iter(world).all(|(chunk, mesh, material)| {

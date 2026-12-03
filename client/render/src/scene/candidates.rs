@@ -33,33 +33,31 @@ impl NaturalScene {
         keys.into_iter().map(|(_, key)| key).collect()
     }
 
-    pub(super) fn candidate(
+    pub(super) fn candidate<'a>(
         &self,
-        display: &NaturalDisplay,
-        keys: &[ChunkKey],
+        display: &'a NaturalDisplay,
+        key: ChunkKey,
         upload_bytes: usize,
-    ) -> Option<DisplayRecord> {
-        keys.iter().copied().find_map(|key| {
-            let Lookup::Known(record) = display.displayed(key) else {
-                return None;
-            };
-            if self
-                .entries
-                .get(&key)
-                .is_some_and(|entry| entry.ticket.value() >= record.ticket().value())
-                || {
-                    #[cfg(feature = "profiling")]
-                    let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.validate", key = ?key, ticket = record.ticket().value(), mode = ?record.mesh().mode()).entered();
-                    display.source_status(key, record.sources(), record.speculative) != Some(ContextStatus::Compatible)
-                }
-                || self.blocked.get(&key).is_some_and(|blocked| {
-                    blocked.ticket == record.ticket()
-                        && !self.fits_without_old(key, blocked.bytes, upload_bytes)
-                })
-            {
-                return None;
-            }
-            Some(record.clone())
-        })
+    ) -> Option<&'a DisplayRecord> {
+        let Lookup::Known(record) = display.displayed(key) else {
+            return None;
+        };
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.ticket.value() >= record.ticket().value())
+            || self.blocked.get(&key).is_some_and(|blocked| {
+                blocked.ticket == record.ticket()
+                    && (blocked.bytes > self.limits.max_prepared_bytes.get()
+                        || !self.fits_without_old(key, blocked.bytes, upload_bytes))
+            })
+        {
+            return None;
+        }
+        #[cfg(feature = "profiling")]
+        let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.validate", key = ?key, ticket = record.ticket().value(), mode = ?record.mesh().mode()).entered();
+        (display.source_status(key, record.sources(), record.speculative)
+            == Some(ContextStatus::Compatible))
+        .then_some(record)
     }
 }

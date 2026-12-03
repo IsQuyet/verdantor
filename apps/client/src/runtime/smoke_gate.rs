@@ -94,7 +94,7 @@ pub(super) fn smoke_ready(
         scene.visible_meshes == expected
             && scene.meshes == expected
             && scene.retired == 0
-            && !scene.pending
+            && scene.preparation_idle()
             && scene.blocked == 0
     }))
 }

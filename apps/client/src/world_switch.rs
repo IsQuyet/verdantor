@@ -39,6 +39,7 @@ impl WorldScene {
             limits: SceneLimits {
                 max_meshes: NonZeroUsize::try_from(options.view_distance.display_chunks())?,
                 max_asset_bytes: NonZeroUsize::try_from(SCENE_ASSET_BYTES)?,
+                max_prepared_bytes: NonZeroUsize::try_from(crate::config::UPLOAD_BYTES)?,
             },
         })
     }

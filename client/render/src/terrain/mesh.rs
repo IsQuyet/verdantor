@@ -7,7 +7,7 @@ use bevy_pbr::StandardMaterial;
 use bevy_render::{render_resource::VertexFormat, storage::ShaderBuffer};
 use space::ChunkKey;
 
-use crate::{DisplayRecord, prepare_display_mesh};
+use crate::{DisplayMesh, DisplayRecord, prepare_display_mesh};
 
 use super::{
     ContentGpuAssets, TerrainError, TerrainExtension, TerrainInfluence, TerrainLayout,
@@ -115,10 +115,6 @@ impl PreparedTerrainMesh {
         &self.mesh
     }
 
-    pub(crate) fn buffer_bytes(&self) -> usize {
-        self.influences.len() * size_of::<TerrainInfluence>()
-    }
-
     pub(crate) fn into_assets(
         self,
         influence_handle: bevy_asset::Handle<ShaderBuffer>,
@@ -151,6 +147,48 @@ impl PreparedTerrainMesh {
             RenderAssetUsages::RENDER_WORLD,
         )
     }
+}
+
+/// 为显示记录计算保守的逻辑资产周转上界，并按调用方剩余额度截断。
+///
+/// 合法投影的拆点数不超过自然三角形索引数与硬面四边形数乘六之和；
+/// 每个自然三角形至多贡献布局中的全部材料行。无法安全计算时返回完整额度。
+pub(crate) fn packing_reservation(
+    record: &DisplayRecord,
+    layout: &TerrainLayout,
+    ceiling: usize,
+) -> usize {
+    if record.is_empty() {
+        return 0;
+    }
+
+    let index_count = match record.mesh().as_ref() {
+        DisplayMesh::Surface(mesh) => mesh.geometry().indices().len(),
+        DisplayMesh::RawCubes(mesh) => mesh.geometry().indices().len(),
+    };
+    if !index_count.is_multiple_of(3) {
+        return ceiling;
+    }
+    let Some(hard_face_indices) = record.blocks().quads().len().checked_mul(6) else {
+        return ceiling;
+    };
+    let Some(max_indices) = index_count.checked_add(hard_face_indices) else {
+        return ceiling;
+    };
+    let max_influences = if layout.mode() == super::ShadingMode::Content {
+        let Some(influences) = (index_count / 3).checked_mul(layout.rows().len()) else {
+            return ceiling;
+        };
+        influences
+    } else {
+        0
+    };
+    let Ok(budget) = PackingBudget::new(max_indices, ceiling) else {
+        return ceiling;
+    };
+    budget
+        .required(max_indices, max_influences)
+        .map_or(ceiling, |required| required.min(ceiling))
 }
 
 /// 将显示结果与其冻结材料分布投影到同一个标准 Mesh 材质组。

@@ -22,9 +22,10 @@ use content::{CompiledContent, ContentChunk};
 use net::{
     BatchChange, BatchId, BatchManifest, ChunkResult, ServerControl, SessionId, SubscriptionId,
 };
+use render::{DisplayBudget, DisplayRecord, NaturalDisplay};
 use render::{
-    DisplayBudget, DisplayRecord, NaturalChunk, NaturalDisplay, NaturalScene, SceneAssets,
-    SceneBudget, SceneProgress, TerrainMaterial, TerrainResources,
+    NaturalChunk, NaturalScene, SceneAssets, SceneBudget, SceneProgress, TerrainMaterial,
+    TerrainResources,
 };
 use replica::{Replica, ReplicaLimits};
 use space::{CHUNK_EDGE, ChunkKey, Frame, SpaceId};

@@ -1,10 +1,12 @@
 //! 自然场景的状态、配置与错误定义。
 
+mod advance;
 mod assets;
 mod candidates;
 mod config;
 mod error;
 mod limits;
+mod packing;
 mod prune;
 pub(crate) mod release;
 mod retirement;

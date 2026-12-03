@@ -10,7 +10,8 @@ use crate::{
         TerrainLayout,
         distributions::{DistributionId, SourceDistributions},
         mesh::{
-            ATTRIBUTE_BARYCENTRIC, ATTRIBUTE_MATERIAL_SPAN, pack_terrain_mesh, prepare_terrain_mesh,
+            ATTRIBUTE_BARYCENTRIC, ATTRIBUTE_MATERIAL_SPAN, pack_terrain_mesh, packing_reservation,
+            prepare_terrain_mesh,
         },
         packing::{
             MaterialSpan, MaterialSpans, PackingBudget, material_parameter_bytes,
@@ -74,6 +75,30 @@ fn packs_complete_mesh_and_influences_without_gpu_assets() {
         assert!(display.shutdown().wait().unwrap().fault.is_none());
         assert!(other_display.shutdown().wait().unwrap().fault.is_none());
     }
+}
+
+// 保守预留覆盖实际打包字节，并受剩余额度上限约束。
+#[test]
+fn packing_reservation_covers_legal_mesh_and_respects_ceiling() {
+    let (display, content) = projection_fixture(true);
+    let record = display_record(&display);
+    for mode in [ShadingMode::Content, ShadingMode::Geometry] {
+        let layout = TerrainLayout::new(Arc::clone(content.content()), mode).unwrap();
+        let prepared = prepare_terrain_mesh(
+            record,
+            packing_gpu(Arc::clone(content.content()), mode),
+            usize::MAX,
+        )
+        .unwrap();
+        let exact_ceiling = prepared.asset_bytes();
+        assert_eq!(
+            packing_reservation(record, &layout, exact_ceiling),
+            exact_ceiling
+        );
+        assert!(packing_reservation(record, &layout, usize::MAX) >= exact_ceiling);
+        assert_eq!(packing_reservation(record, &layout, 1), 1);
+    }
+    assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
 // 三种自然表示、常量与混合场、两种着色模式的全部输出位模式均保持原投影。

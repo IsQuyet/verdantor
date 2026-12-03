@@ -22,9 +22,11 @@ use net::{
 };
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use render::{
-    ContentGpuLimits, DisplayBudget, DisplayGroupId, DisplayLimits, DisplayRecord, NaturalChunk,
-    NaturalDisplay, NaturalScene, NaturalView, SceneAssets, SceneBudget, SceneLimits,
+    ContentGpuLimits, NaturalChunk, NaturalScene, SceneAssets, SceneBudget, SceneLimits,
     SceneProgress, ShadingMode, TerrainMaterial, TerrainResources,
+};
+use render::{
+    DisplayBudget, DisplayGroupId, DisplayLimits, DisplayRecord, NaturalDisplay, NaturalView,
 };
 use replica::{ConfirmedView, Replica, ReplicaLimits};
 use space::{CHUNK_EDGE, ChunkKey, Frame, SpaceId};
@@ -368,6 +370,7 @@ impl SceneFixture {
                 SceneLimits {
                     max_meshes: count(4),
                     max_asset_bytes: count(BYTES),
+                    max_prepared_bytes: count(BYTES),
                 },
             ),
             assets: Assets::default(),
@@ -387,23 +390,35 @@ impl SceneFixture {
         frame: Frame,
         budget: SceneBudget,
     ) -> SceneProgress {
+        crate::support::advance_scene(
+            self,
+            budget,
+            |fixture| fixture.scene.stats(),
+            |fixture, frame_budget| fixture.advance_frame(display, frame, frame_budget),
+        )
+        .unwrap()
+    }
+
+    fn advance_frame(
+        &mut self,
+        display: &NaturalDisplay,
+        frame: Frame,
+        budget: SceneBudget,
+    ) -> Result<SceneProgress, render::SceneError> {
         let mut queue = CommandQueue::default();
-        let progress = self
-            .scene
-            .advance(
-                display,
-                frame,
-                &mut SceneAssets {
-                    meshes: &mut self.assets,
-                    materials: &mut self.materials,
-                    buffers: &mut self.buffers,
-                    images: &mut self.images,
-                },
-                &mut self.resources,
-                &mut Commands::new(&mut queue, &self.world),
-                budget,
-            )
-            .unwrap();
+        let progress = self.scene.advance(
+            display,
+            frame,
+            &mut SceneAssets {
+                meshes: &mut self.assets,
+                materials: &mut self.materials,
+                buffers: &mut self.buffers,
+                images: &mut self.images,
+            },
+            &mut self.resources,
+            &mut Commands::new(&mut queue, &self.world),
+            budget,
+        );
         queue.apply(&mut self.world);
         progress
     }

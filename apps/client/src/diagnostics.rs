@@ -433,6 +433,10 @@ mod tests {
             asset_bytes: 100,
             retired: 0,
             pending: false,
+            packing: 0,
+            packing_reports: 0,
+            prepared: 0,
+            preparation_bytes: 0,
             blocked: 0,
         };
         for bytes in [100, 0, 25] {

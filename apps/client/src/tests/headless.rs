@@ -60,6 +60,7 @@ pub(super) fn headless_integrated(
         SceneLimits {
             max_meshes: NonZeroUsize::new(options.view_distance.display_chunks()).unwrap(),
             max_asset_bytes: NonZeroUsize::new(SCENE_ASSET_BYTES).unwrap(),
+            max_prepared_bytes: NonZeroUsize::new(crate::config::UPLOAD_BYTES).unwrap(),
         },
     );
     let (runtime, completed) = ClientRuntime::new_connected(display, options, connector, receipt);
@@ -161,7 +162,7 @@ pub(super) fn settled_memory_inventory(app: &App) -> Option<MemoryInventory> {
         || scene.meshes != inventory.nonempty
         || scene.visible_meshes != inventory.nonempty
         || scene.retired != 0
-        || scene.pending
+        || !scene.preparation_idle()
         || scene.blocked != 0
     {
         return None;

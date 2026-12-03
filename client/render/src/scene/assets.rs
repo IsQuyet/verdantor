@@ -28,7 +28,7 @@ pub(super) struct AssetGroup {
     pub(super) content: Arc<ContentGpuAssets>,
     pub(super) bytes: usize,
     #[cfg(feature = "profiling")]
-    pub(super) profiling_tag: crate::task::TaskKey,
+    pub(super) profiling_tag: super::packing::PackKey,
 }
 
 impl AssetGroup {

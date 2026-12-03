@@ -20,6 +20,7 @@ pub use error::TerrainError;
 pub use layout::TerrainLayout;
 pub use limits::ContentGpuLimits;
 pub use material::{ShadingMode, TerrainExtension, TerrainMaterial, TerrainPlugin};
+pub(crate) use mesh::packing_reservation;
 pub use mesh::{PackedTerrainMesh, PreparedTerrainMesh, pack_terrain_mesh, prepare_terrain_mesh};
 pub use resources::TerrainResources;
 

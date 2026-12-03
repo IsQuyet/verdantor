@@ -3,7 +3,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use render::{NaturalView, SceneBudget};
+use render::NaturalView;
+use render::SceneBudget;
 use space::Frame;
 use tracing_subscriber::fmt::format::FmtSpan;
 

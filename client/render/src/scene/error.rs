@@ -16,6 +16,13 @@ pub enum SceneError {
         /// 原诊断。
         error: TerrainError,
     },
+    /// 后台打包无法可靠完成或交回已接纳的工作。
+    Packing {
+        /// 可定位到具体区块时保留其身份。
+        key: Option<ChunkKey>,
+        /// 工作域诊断。
+        message: String,
+    },
     /// 场景放置不能由当前参考系表达。
     Space(SpaceError),
     /// 退役过程中渲染设备或卸载观测不可用。
@@ -33,6 +40,9 @@ impl fmt::Display for SceneError {
             Self::Terrain { key, error } => {
                 write!(formatter, "区域 {key:?} 的自然材质资源准备失败：{error}")
             }
+            Self::Packing { key, message } => {
+                write!(formatter, "自然场景后台打包失败 {key:?}：{message}")
+            }
             Self::Space(error) => write!(formatter, "场景参考系放置失败：{error}"),
             Self::GpuReleaseUnavailable => formatter.write_str("渲染设备或场景卸载观测不可用"),
             Self::GpuReleaseCapacity => formatter.write_str("GPU 待卸载资产超出跟踪额度"),
@@ -47,6 +57,7 @@ impl std::error::Error for SceneError {
             Self::Terrain { error, .. } => Some(error),
             Self::Space(error) => Some(error),
             Self::WrongDisplay
+            | Self::Packing { .. }
             | Self::GpuReleaseUnavailable
             | Self::GpuReleaseCapacity
             | Self::GpuReleaseBusy => None,

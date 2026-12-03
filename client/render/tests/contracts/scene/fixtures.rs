@@ -19,10 +19,12 @@ use net::{
 };
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use render::{
-    ContentGpuAssets, ContentGpuLimits, DisplayBudget, DisplayGroupId, DisplayLimits,
-    DisplayRecord, NaturalChunk, NaturalDisplay, NaturalScene, NaturalView, PreparedTerrainMesh,
+    ContentGpuAssets, ContentGpuLimits, NaturalChunk, NaturalScene, PreparedTerrainMesh,
     SceneAssets, SceneBudget, SceneError, SceneLimits, SceneProgress, ShadingMode, TerrainMaterial,
     TerrainResources, prepare_terrain_mesh,
+};
+use render::{
+    DisplayBudget, DisplayGroupId, DisplayLimits, DisplayRecord, NaturalDisplay, NaturalView,
 };
 use replica::{ConfirmedView, Replica, ReplicaLimits};
 use space::{ChunkKey, Frame, SpaceId};
@@ -269,6 +271,7 @@ impl SceneFixture {
                 SceneLimits {
                     max_meshes: count(max_meshes),
                     max_asset_bytes: count(256_000_000),
+                    max_prepared_bytes: count(256_000_000),
                 },
             ),
             assets: Assets::<Mesh>::default(),
@@ -281,6 +284,20 @@ impl SceneFixture {
     }
 
     pub(super) fn advance(
+        &mut self,
+        display: &NaturalDisplay,
+        frame: Frame,
+        budget: SceneBudget,
+    ) -> Result<SceneProgress, SceneError> {
+        crate::support::advance_scene(
+            self,
+            budget,
+            |fixture| fixture.scene.stats(),
+            |fixture, frame_budget| fixture.advance_frame(display, frame, frame_budget),
+        )
+    }
+
+    pub(super) fn advance_frame(
         &mut self,
         display: &NaturalDisplay,
         frame: Frame,

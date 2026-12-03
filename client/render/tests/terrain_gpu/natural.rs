@@ -7,7 +7,8 @@ use bevy::{
     mesh::Mesh,
 };
 use content::CompiledContent;
-use render::{DisplayTicket, NaturalScene, TerrainMaterial, chunk_translation};
+use render::DisplayTicket;
+use render::{NaturalScene, TerrainMaterial, chunk_translation};
 use space::{ChunkKey, Frame};
 use voxel::NaturalId;
 

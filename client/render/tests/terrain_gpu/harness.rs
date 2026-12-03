@@ -27,10 +27,8 @@ use bevy::{
 };
 use mesh::NaturalMethod;
 use rayon::ThreadPoolBuilder;
-use render::{
-    ContentGpuLimits, DisplayGroupId, DisplayLimits, DisplayTicket, NaturalDisplay, NaturalScene,
-    NaturalView, SceneLimits, ShadingMode, TerrainResources,
-};
+use render::{ContentGpuLimits, NaturalScene, SceneLimits, ShadingMode, TerrainResources};
+use render::{DisplayGroupId, DisplayLimits, DisplayTicket, NaturalDisplay, NaturalView};
 use space::{ChunkKey, Frame};
 
 use super::view::{
@@ -176,6 +174,7 @@ impl GpuHarness {
             SceneLimits {
                 max_meshes: nonzero(4),
                 max_asset_bytes: nonzero(TEST_MESH_BUDGET),
+                max_prepared_bytes: nonzero(TEST_MESH_BUDGET),
             },
         );
         app.world_mut().insert_resource(display);

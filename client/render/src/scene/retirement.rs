@@ -5,7 +5,10 @@ use space::ChunkKey;
 
 use crate::terrain::TerrainResources;
 
-use super::{SceneAssets, SceneError, assets::AssetGroup, release::ReleaseFence, state::Entry};
+use super::{
+    SceneAssets, SceneError, assets::AssetGroup, packing::PackingQueue, release::ReleaseFence,
+    state::Entry,
+};
 
 /// 已隐藏的自然场景及其尚待释放的资源。
 ///
@@ -16,6 +19,7 @@ pub struct SceneRetirement {
     entries: IntoValues<ChunkKey, Entry>,
     retired: VecDeque<AssetGroup>,
     fence: Option<ReleaseFence>,
+    packing: PackingQueue,
 }
 
 impl SceneRetirement {
@@ -23,24 +27,44 @@ impl SceneRetirement {
         root: Option<Entity>,
         entries: IntoValues<ChunkKey, Entry>,
         retired: VecDeque<AssetGroup>,
+        packing: PackingQueue,
     ) -> Self {
         Self {
             root,
             entries,
             retired,
             fence: None,
+            packing,
         }
     }
 
     /// 逐项释放主世界场景。每个空条目、有效网格或已撤下资产组各消耗一个工作额度。
     ///
     /// 同一退役过程沿用原场景的资源所有者，并在渲染提取前应用命令。
-    /// `true` 表示主世界已排空；若渲染器已经接入，也已确认资产卸载和在途提交完成。
+    /// `true` 表示主世界和后台打包均已排空；若渲染器已接入，也已确认资产卸载和在途提交完成。
     ///
     /// # Errors
     ///
-    /// 卸载跟踪超限、设备更换或当前资源所有者另有退役等待提交时返回错误。
+    /// 打包回报故障、卸载跟踪超限、设备更换或当前资源所有者另有退役等待提交时返回错误。
     pub fn advance(
+        &mut self,
+        assets: &mut SceneAssets<'_>,
+        resources: &mut TerrainResources,
+        commands: &mut Commands<'_, '_>,
+        budget: usize,
+    ) -> Result<bool, SceneError> {
+        let cpu_complete = {
+            #[cfg(feature = "profiling-detailed")]
+            let _span =
+                tracing::info_span!(target: "verdantor::profiling", "render.scene.retire_packing")
+                    .entered();
+            self.packing.drain(budget)?
+        };
+        self.advance_assets(assets, resources, commands, budget)
+            .map(|gpu_complete| cpu_complete && gpu_complete)
+    }
+
+    fn advance_assets(
         &mut self,
         assets: &mut SceneAssets<'_>,
         resources: &mut TerrainResources,

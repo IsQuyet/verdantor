@@ -3,27 +3,25 @@ use space::ChunkKey;
 use voxel::Lookup;
 use world_state::ContextStatus;
 
-use crate::{NaturalDisplay, TerrainResources};
+use crate::NaturalDisplay;
+use crate::TerrainResources;
 
 use super::{NaturalScene, SceneAssets, SceneProgress};
 
 impl NaturalScene {
     /// 撤下所有依赖本地预测的实体并丢弃对应待上传结果，保留已确认表现。
     ///
-    /// 当正常显示推进停止时仍可调用。设备资源在位时按预算回收退役组。
+    /// 用于正常推进已经停止的故障状态，同时停止后台打包并丢弃未安装的结果。
+    /// 设备资源在位时按预算回收退役组。
     pub fn retire_predictions(
         &mut self,
         commands: &mut Commands<'_, '_>,
         resources: Option<(&mut SceneAssets<'_>, &mut TerrainResources)>,
         mut removals: usize,
     ) {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.record.speculative)
-        {
-            self.pending = None;
-        }
+        // 客户端故障后不会再产生上传；停止接纳，已派发工作仍由场景退役排空。
+        self.packing.stop();
+        self.pending = None;
         let keys: Vec<_> = self
             .entries
             .iter()
@@ -68,25 +66,19 @@ impl NaturalScene {
             self.retire_entry(key, commands);
         }
         self.blocked.retain(|key, blocked| matches!(display.displayed(*key), Lookup::Known(record) if record.ticket() == blocked.ticket));
-        if self.pending.as_mut().is_some_and(|pending| {
-            let key = pending.asset.key();
-            if let Lookup::Known(record) = display.displayed(key)
-                && record.ticket() == pending.record.ticket()
-                && !std::ptr::eq(record.sources(), pending.record.sources())
-            {
-                pending.record = record.clone();
-            }
-            pending.record.mesh().mode() != display.mode()
-                || display.source_status(key, pending.record.sources(), pending.record.speculative)
-                    != Some(ContextStatus::Compatible)
-                || self
-                    .entries
-                    .get(&key)
-                    .is_some_and(|entry| entry.ticket.value() >= pending.record.ticket().value())
-        }) {
+        let entries = &self.entries;
+        let mut still_current = |source: &mut super::packing::PackSource| {
+            super::advance::current(entries.get(&source.tag.key), source, display)
+        };
+        self.packing.invalidate(&mut still_current);
+        if self
+            .pending
+            .as_mut()
+            .is_some_and(|pending| !still_current(&mut pending.job.source))
+        {
             #[cfg(feature = "profiling")]
             if let Some(pending) = &self.pending {
-                super::state::profile_result(&pending.record, "stale_pending");
+                super::state::profile_packing(pending.job.source.tag, "stale_pending");
             }
             self.pending = None;
         }

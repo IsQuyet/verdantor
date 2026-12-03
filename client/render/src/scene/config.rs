@@ -9,12 +9,14 @@ pub struct SceneLimits {
     ///
     /// 包含退役旧组。共享内容图像和表由 `TerrainResources` 单独计费。
     pub max_asset_bytes: NonZeroUsize,
+    /// 背景打包的预留与等待安装的成品合计上限，按逻辑资产字节计。
+    pub max_prepared_bytes: NonZeroUsize,
 }
 
 /// 单次客户端推进的资源工作量，零预算允许独立推进其他阶段。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SceneBudget {
-    /// 准备或采用结果的最大次数，空结果和预算拒绝的准备也计入。
+    /// 接纳、回报消费和场景采用各自每次推进的工作数上限。
     pub updates: usize,
     /// 本次提交给资源系统的完整每网格资产组字节，不承诺同帧完成上传。
     pub upload_bytes: usize,
@@ -25,7 +27,7 @@ pub struct SceneBudget {
 /// 场景推进的实际工作量，不以提交资源表示已经完成绘制。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SceneProgress {
-    /// 本次完整网格资产准备次数。
+    /// 本次收到的有效准备结果和当场采用的空结果数。
     pub prepared: usize,
     /// 本次采用的结果数，包含确认没有三角形的结果。
     pub installed: usize,
@@ -48,6 +50,22 @@ pub struct SceneStats {
     pub retired: usize,
     /// 等待上传额度或旧组回收的单个受限准备结果。
     pub pending: bool,
+    /// 排队、执行或尚未消费回报的后台打包任务数。
+    pub packing: usize,
+    /// 打包任务中已经进入回报队列的数量。
+    pub packing_reports: usize,
+    /// 已完成但尚未安装的 CPU 网格数，包含单独等待容量的结果。
+    pub prepared: usize,
+    /// 在途预留与已完成网格合计占用的逻辑字节。
+    pub preparation_bytes: usize,
     /// 已知容量或单次上传额度不足的目标数，不逐帧重复准备。
     pub blocked: usize,
+}
+
+impl SceneStats {
+    /// 所有打包和待采用结果均已离开 CPU 周转区。
+    #[must_use]
+    pub const fn preparation_idle(self) -> bool {
+        self.packing == 0 && self.prepared == 0
+    }
 }

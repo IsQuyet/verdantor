@@ -1,4 +1,16 @@
-use std::num::NonZeroUsize;
+use std::{num::NonZeroUsize, sync::Arc};
+
+use rayon::ThreadPool;
+
+/// 下游打包复用的计算池和现有额度。下游独立记账，不从显示任务扣减槽位。
+pub(crate) struct DownstreamWork {
+    /// 与网格重建共用的池，调用者负责自己任务域的关闭。
+    pub pool: Arc<ThreadPool>,
+    /// 下游任务域同时承接的最多任务数。
+    pub max_in_flight: NonZeroUsize,
+    /// 下游最多强持有的原始显示记录总字节数，含共享载荷的保守计费。
+    pub max_input_bytes: NonZeroUsize,
+}
 
 /// 单个显示几何所有者的有界目录、任务与载荷预算。
 #[derive(Debug, Clone, Copy)]

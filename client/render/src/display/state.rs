@@ -16,6 +16,7 @@ use world_state::{ContextStatus, SourceManifest, WorldRun};
 use crate::{
     DisplayBudget, DisplayError, DisplayGroupId, DisplayLimits, DisplayMemoryBreakdown,
     NaturalView,
+    config::DownstreamWork,
     task::{MeshTask, TaskKey},
 };
 
@@ -86,6 +87,7 @@ pub(super) struct DisplayCache {
 #[derive(Resource)]
 pub struct NaturalDisplay {
     identity: Arc<()>,
+    pool: Arc<ThreadPool>,
     pub(super) run: WorldRun,
     pub(super) mode: NaturalView,
     pub(super) limits: DisplayLimits,
@@ -107,6 +109,7 @@ impl NaturalDisplay {
     pub fn new(run: WorldRun, pool: Arc<ThreadPool>, limits: DisplayLimits) -> Self {
         Self {
             identity: Arc::new(()),
+            pool: Arc::clone(&pool),
             run,
             mode: NaturalView::default(),
             limits,
@@ -227,6 +230,16 @@ impl NaturalDisplay {
 
     pub(crate) const fn identity(&self) -> &Arc<()> {
         &self.identity
+    }
+
+    /// 从现有显示配置派生下游 CPU 周转的输入上限和槽位，复用同一计算池。
+    #[must_use]
+    pub(crate) fn downstream_work(&self) -> DownstreamWork {
+        DownstreamWork {
+            pool: Arc::clone(&self.pool),
+            max_in_flight: self.limits.max_in_flight,
+            max_input_bytes: self.limits.max_mesh_bytes,
+        }
     }
 
     pub(crate) fn scene_keys(&self) -> impl Iterator<Item = ChunkKey> + '_ {

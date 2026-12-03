@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use bevy_mesh::Mesh;
-use render::{DisplayGroupId, SceneBudget, SceneProgress};
+use render::DisplayGroupId;
+use render::{SceneBudget, SceneProgress};
 use space::Frame;
 use world_state::ContextStatus;
 
@@ -166,17 +167,19 @@ fn compatible_prepared_results_install_before_newer_cpu_results_in_all_modes() {
                 expected_old.mesh().attribute(attribute)
             );
         }
-        let caught_up = scene
-            .advance(
-                &display,
-                frame,
-                SceneBudget {
-                    removals: 2,
-                    ..budget()
-                },
-            )
-            .unwrap();
-        assert_eq!((caught_up.prepared, caught_up.installed), (2, 2));
+        let catch_up = SceneBudget {
+            removals: 2,
+            ..budget()
+        };
+        let [first, second] =
+            [catch_up; 2].map(|budget| scene.advance(&display, frame, budget).unwrap());
+        assert_eq!(
+            (
+                first.prepared + second.prepared,
+                first.installed + second.installed
+            ),
+            (2, 2)
+        );
         let current_entity = scene.entity(key(1));
         let current_handle = scene.handle(current_entity);
         assert_ne!(current_handle, handle);

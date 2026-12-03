@@ -64,7 +64,7 @@ impl ClientRuntime {
             waiting: stats.waiting,
             blocked: stats.blocked,
             retired_groups: scene.map_or(0, |stats| stats.retired),
-            pending_scene: scene.is_some_and(|stats| stats.pending),
+            pending_scene: scene.is_some_and(|stats| !stats.preparation_idle()),
             scene_blocked: scene.map_or(0, |stats| stats.blocked),
             totals: self
                 .diagnostics

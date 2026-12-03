@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
-use render::{
-    DisplayGroupId, NaturalScene, NaturalView, SceneBudget, SceneLimits, SceneProgress, ShadingMode,
-};
+use render::{DisplayGroupId, NaturalView};
+use render::{NaturalScene, SceneBudget, SceneLimits, SceneProgress, ShadingMode};
 use space::Frame;
 
 use super::fixtures::{
@@ -141,6 +140,7 @@ fn raw_cube_scene_byte_limits_include_retired_assets_and_block_repeated_work() {
         SceneLimits {
             max_meshes: count(2),
             max_asset_bytes: count(required),
+            max_prepared_bytes: count(2 * required),
         },
     );
     let frame = Frame::from(key(0));

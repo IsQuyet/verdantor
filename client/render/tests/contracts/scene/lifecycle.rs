@@ -9,9 +9,9 @@ use bevy_math::Vec3;
 use bevy_mesh::Mesh;
 use bevy_pbr::MeshMaterial3d;
 use bevy_transform::components::Transform;
+use render::{DisplayBudget, DisplayGroupId, NaturalDisplay};
 use render::{
-    DisplayBudget, DisplayGroupId, NaturalDisplay, SceneBudget, SceneError, SceneProgress,
-    SceneStats, TerrainMaterial, chunk_translation,
+    SceneBudget, SceneError, SceneProgress, SceneStats, TerrainMaterial, chunk_translation,
 };
 use replica::ViewChangeScope;
 use space::Frame;
@@ -196,6 +196,10 @@ fn target_removal_retires_entities_and_charges_assets_until_reclaimed() {
                 asset_bytes: bytes,
                 retired: 1,
                 pending: false,
+                packing: 0,
+                packing_reports: 0,
+                prepared: 0,
+                preparation_bytes: 0,
                 blocked: 0,
             }
         );

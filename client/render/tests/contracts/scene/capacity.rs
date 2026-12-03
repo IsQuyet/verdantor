@@ -2,15 +2,100 @@ use std::sync::Arc;
 
 use bevy_mesh::Mesh3d;
 use bevy_pbr::MeshMaterial3d;
-use render::{
-    DisplayGroupId, NaturalScene, SceneBudget, SceneLimits, SceneProgress, ShadingMode,
-    TerrainMaterial,
-};
+use render::DisplayGroupId;
+use render::{NaturalScene, SceneBudget, SceneLimits, SceneProgress, ShadingMode, TerrainMaterial};
 use space::Frame;
 
 use super::fixtures::{
     Fixture, MODES, SceneFixture, await_meshes, budget, count, key, upload_bytes,
 };
+
+// 周转区满时停止派活；旧目标作废只在实际回报消费后释放预留。
+#[test]
+fn preparation_window_holds_capacity_until_an_invalid_result_is_consumed() {
+    let fixture = Fixture::new();
+    let view = fixture.view(8, 1, 1);
+    let roots = [key(0), key(1)];
+    let mut display = fixture.display(&view, &roots);
+    let bytes = upload_bytes(&display, roots[0]);
+    assert_eq!(upload_bytes(&display, roots[1]), bytes);
+    let frame = Frame::from(roots[0]);
+    let mut scene = SceneFixture::new(&display, 2);
+    scene.scene = NaturalScene::new(
+        &display,
+        ShadingMode::Geometry,
+        SceneLimits {
+            max_meshes: count(2),
+            max_asset_bytes: count(2 * bytes),
+            max_prepared_bytes: count(bytes),
+        },
+    );
+    let dispatched = scene.advance_frame(&display, frame, budget()).unwrap();
+    assert_eq!(dispatched, SceneProgress::default());
+    assert_eq!(scene.scene.stats().packing, 1);
+    assert_eq!(scene.scene.stats().preparation_bytes, bytes);
+    crate::support::wait_packing_reports(|| scene.scene.stats());
+    display
+        .set_targets(DisplayGroupId(0), roots[1], &roots[1..], Arc::clone(&view))
+        .unwrap();
+    scene
+        .advance_frame(&display, frame, SceneBudget::default())
+        .unwrap();
+    assert_eq!(scene.scene.stats().packing_reports, 1);
+    assert_eq!(scene.scene.stats().preparation_bytes, bytes);
+    assert!(scene.assets.is_empty());
+
+    let discarded = scene.advance_frame(&display, frame, budget()).unwrap();
+    assert_eq!(discarded.installed, 0);
+    assert_eq!(scene.scene.stats().packing, 1);
+    crate::support::wait_packing_reports(|| scene.scene.stats());
+    let adopted = scene.advance_frame(&display, frame, budget()).unwrap();
+    assert_eq!(adopted.installed, 1);
+    assert_eq!(adopted.uploaded_bytes, bytes);
+    assert_eq!(scene.scene.stats().preparation_bytes, 0);
+    assert_eq!(scene.scene.stats().visible_meshes, 1);
+    let _ = scene.entity(roots[1]);
+    assert!(display.shutdown().wait().unwrap().fault.is_none());
+}
+
+// 重开时即使场景还未安装任何资产，也要消费旧世界已经排队的打包回报。
+#[test]
+fn retirement_waits_for_packing_reports_even_without_installed_assets() {
+    use bevy_ecs::{prelude::Commands, world::CommandQueue};
+    use render::SceneAssets;
+
+    let fixture = Fixture::new();
+    let view = fixture.view(8, 1, 1);
+    let display = fixture.display(&view, &[key(0)]);
+    let mut scene = SceneFixture::new(&display, 1);
+    let frame = Frame::from(key(0));
+    let dispatched = scene.advance_frame(&display, frame, budget()).unwrap();
+    assert_eq!(dispatched.installed, 0);
+    assert_eq!(scene.scene.stats().packing, 1);
+    crate::support::wait_packing_reports(|| scene.scene.stats());
+    let mut queue = CommandQueue::default();
+    let mut commands = Commands::new(&mut queue, &scene.world);
+    let mut retirement = scene.scene.begin_retirement(&mut commands);
+    let mut assets = SceneAssets {
+        meshes: &mut scene.assets,
+        materials: &mut scene.materials,
+        buffers: &mut scene.buffers,
+        images: &mut scene.images,
+    };
+    assert!(
+        !retirement
+            .advance(&mut assets, &mut scene.resources, &mut commands, 0)
+            .unwrap()
+    );
+    assert!(
+        retirement
+            .advance(&mut assets, &mut scene.resources, &mut commands, 1)
+            .unwrap()
+    );
+    assert!(assets.meshes.is_empty());
+    assert!(assets.buffers.is_empty());
+    assert!(display.shutdown().wait().unwrap().fault.is_none());
+}
 
 // 三种模式的单资源槽都只准备一次且须回收旧资源才能继续。
 #[test]
@@ -255,6 +340,7 @@ fn single_group_byte_capacity_reclaims_the_old_group_before_installing() {
             SceneLimits {
                 max_meshes: count(2),
                 max_asset_bytes: count(bytes),
+                max_prepared_bytes: count(bytes),
             },
         );
         let frame = Frame::from(key(0));

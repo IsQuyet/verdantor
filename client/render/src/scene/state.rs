@@ -12,17 +12,16 @@ use bevy_mesh::Mesh3d;
 use bevy_pbr::MeshMaterial3d;
 use bevy_transform::components::Transform;
 use space::{ChunkKey, Frame};
-use voxel::Lookup;
-use world_state::{ContextStatus, SourceManifest};
+use world_state::SourceManifest;
 
-use crate::terrain::{
-    PreparedTerrainMesh, ShadingMode, TerrainError, TerrainResources, prepare_terrain_mesh,
-};
-use crate::{DisplayRecord, DisplayTicket, NaturalDisplay, NaturalView, chunk_translation};
+use crate::chunk_translation;
+use crate::terrain::{PreparedTerrainMesh, ShadingMode, TerrainResources};
+use crate::{DisplayRecord, DisplayTicket, NaturalDisplay, NaturalView};
 
 use super::{
-    SceneAssets, SceneBudget, SceneError, SceneLimits, SceneProgress, SceneRetirement, SceneStats,
+    SceneAssets, SceneError, SceneLimits, SceneProgress, SceneRetirement, SceneStats,
     assets::AssetGroup,
+    packing::{PackSource, PackedJob, PackingQueue},
 };
 
 /// 自然显示实体的精确世界归属，不把实体身份写回世界数据。
@@ -43,9 +42,8 @@ pub(super) struct Entry {
 }
 
 pub(super) struct Pending {
-    pub(super) record: DisplayRecord,
-    pub(super) asset: PreparedTerrainMesh,
-    replacing: bool,
+    pub(super) job: PackedJob,
+    pub(super) replacing: bool,
 }
 pub(super) struct Blocked {
     pub(super) ticket: DisplayTicket,
@@ -58,9 +56,10 @@ pub(super) struct Blocked {
 /// 等回收预算推进后再安装新组，不要求永久保留双份容量。
 #[derive(Resource)]
 pub struct NaturalScene {
-    owner: Weak<()>,
-    shading: ShadingMode,
-    limits: SceneLimits,
+    pub(super) owner: Weak<()>,
+    pub(super) shading: ShadingMode,
+    pub(super) limits: SceneLimits,
+    pub(super) packing: PackingQueue,
     frame: Option<Frame>,
     root: Option<Entity>,
     pub(super) entries: HashMap<ChunkKey, Entry>,
@@ -73,10 +72,16 @@ impl NaturalScene {
     /// 绑定显示所有者、显式着色方式和独占资源预算。
     #[must_use]
     pub fn new(display: &NaturalDisplay, shading: ShadingMode, limits: SceneLimits) -> Self {
+        let output = limits.max_prepared_bytes.min(limits.max_asset_bytes);
         Self {
             owner: Arc::downgrade(display.identity()),
             shading,
             limits,
+            packing: PackingQueue::new(
+                display.downstream_work(),
+                limits.max_prepared_bytes,
+                output,
+            ),
             frame: None,
             root: None,
             entries: HashMap::new(),
@@ -87,154 +92,24 @@ impl NaturalScene {
     }
 
     /// 在渲染提取前隐藏旧地形，将此场景及剩余资产的清理责任交给退役流程。
-    pub fn begin_retirement(self, commands: &mut Commands<'_, '_>) -> SceneRetirement {
+    pub fn begin_retirement(mut self, commands: &mut Commands<'_, '_>) -> SceneRetirement {
         if let Some(root) = self.root {
             commands.entity(root).insert(Visibility::Hidden);
         }
-        SceneRetirement::new(self.root, self.entries.into_values(), self.retired)
+        self.packing.stop();
+        SceneRetirement::new(
+            self.root,
+            self.entries.into_values(),
+            self.retired,
+            self.packing,
+        )
     }
 
-    /// 撤下失效表现、原子重定位、回收旧组，再准备与安装受限新组。
-    ///
-    /// 应在客户端显示推进之后调用，Commands 必须在渲染提取前应用。
-    /// 同上下文的较早票号可以先采用，再追上最新 CPU 结果。
-    ///
-    /// # Errors
-    ///
-    /// 显示所有者不符、材质语义或设备能力不满足，或参考系不能放置时返回诊断。
-    #[expect(
-        clippy::too_many_lines,
-        reason = "同一次有界推进需按顺序协调回收、容量让位、pending 与原子安装"
-    )]
-    pub fn advance(
+    pub(super) fn install_empty(
         &mut self,
-        display: &NaturalDisplay,
-        frame: Frame,
-        assets: &mut SceneAssets<'_>,
-        resources: &mut TerrainResources,
+        record: &DisplayRecord,
         commands: &mut Commands<'_, '_>,
-        budget: SceneBudget,
-    ) -> Result<SceneProgress, SceneError> {
-        if !Weak::ptr_eq(&self.owner, &Arc::downgrade(display.identity())) {
-            return Err(SceneError::WrongDisplay);
-        }
-        self.prune(display, commands);
-        self.rebase(frame, commands)?;
-        resources.retain_pending(|content, mode| {
-            mode == self.shading && display.scene_keys().any(|key| {
-                matches!(display.displayed(key), Lookup::Known(record)
-                    if Arc::ptr_eq(record.sources().content(), content)
-                        && display.source_status(key, record.sources(), record.speculative) == Some(ContextStatus::Compatible))
-            })
-        });
-        let mut progress = SceneProgress::default();
-        let mut removals = budget.removals;
-        self.reclaim(assets, resources, &mut removals, &mut progress);
-        let candidates = self.candidate_keys(display);
-        for _ in 0..budget.updates {
-            let mut pending = if let Some(pending) = self.pending.take() {
-                pending
-            } else {
-                let Some(record) = self.candidate(display, &candidates, budget.upload_bytes) else {
-                    break;
-                };
-                if record.is_empty() {
-                    self.install_empty(&record, commands);
-                    progress.prepared += 1;
-                    progress.installed += 1;
-                    continue;
-                }
-                let key = record.mesh().key();
-                let layout = resources
-                    .layout_for(record.sources().content(), self.shading)
-                    .map_err(|error| SceneError::Terrain { key, error })?;
-                let content = resources
-                    .ensure_layout(&layout, assets.images, assets.buffers)
-                    .map_err(|error| SceneError::Terrain { key, error })?;
-                let Some(content) = content else {
-                    #[cfg(feature = "profiling")]
-                    profile_result(&record, "waiting_content");
-                    break;
-                };
-                progress.prepared += 1;
-                let limit = self.limits.max_asset_bytes.get().min(budget.upload_bytes);
-                let asset = match prepare_terrain_mesh(&record, content, limit) {
-                    Ok(asset) => asset,
-                    Err(TerrainError::Budget { required, .. }) => {
-                        #[cfg(feature = "profiling")]
-                        tracing::info!(target: "verdantor::profiling", key = ?key, ticket = record.ticket().value(), mode = ?record.mesh().mode(), required, limit, "render.scene.oversize");
-                        self.blocked.insert(
-                            key,
-                            Blocked {
-                                ticket: record.ticket(),
-                                bytes: required,
-                            },
-                        );
-                        continue;
-                    }
-                    Err(error) => {
-                        #[cfg(feature = "profiling")]
-                        profile_result(&record, "pack_fault");
-                        return Err(SceneError::Terrain { key, error });
-                    }
-                };
-                resources
-                    .check_mesh_buffer(asset.buffer_bytes())
-                    .map_err(|error| SceneError::Terrain { key, error })?;
-                Pending {
-                    record,
-                    asset,
-                    replacing: false,
-                }
-            };
-            let key = pending.asset.key();
-            let bytes = pending.asset.asset_bytes();
-            if !self.fits_now(bytes, budget.upload_bytes) {
-                if self.fits_without_old(key, bytes, budget.upload_bytes)
-                    && let Some(old) = self
-                        .entries
-                        .get_mut(&key)
-                        .and_then(|entry| entry.rendered.take())
-                {
-                    self.retire(old, commands);
-                    pending.replacing = true;
-                    self.reclaim(assets, resources, &mut removals, &mut progress);
-                }
-                if !self.fits_now(bytes, budget.upload_bytes) {
-                    if pending.replacing {
-                        #[cfg(feature = "profiling")]
-                        profile_result(&pending.record, "waiting_reclaim");
-                        self.pending = Some(pending);
-                        break;
-                    }
-                    #[cfg(feature = "profiling")]
-                    profile_result(&pending.record, "blocked_capacity");
-                    self.blocked.insert(
-                        key,
-                        Blocked {
-                            ticket: pending.record.ticket(),
-                            bytes,
-                        },
-                    );
-                    continue;
-                }
-            }
-            if bytes > budget.upload_bytes - progress.uploaded_bytes {
-                #[cfg(feature = "profiling")]
-                profile_result(&pending.record, "waiting_upload");
-                self.pending = Some(pending);
-                break;
-            }
-            progress.uploaded_bytes += bytes;
-            self.install(pending, frame, assets, commands)?;
-            progress.installed += 1;
-        }
-        // 未被任何有效、退役或 pending 组持有的内容版本才可回收。
-        resources.collect_unused(assets.images, assets.buffers);
-        Ok(progress)
-    }
-
-    fn install_empty(&mut self, record: &DisplayRecord, commands: &mut Commands<'_, '_>) {
+    ) {
         #[cfg(feature = "profiling")]
         let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.install_empty", key = ?record.mesh().key(), ticket = record.ticket().value(), mode = ?record.mesh().mode()).entered();
         let key = record.mesh().key();
@@ -262,6 +137,7 @@ impl NaturalScene {
     #[must_use]
     pub fn stats(&self) -> SceneStats {
         let (meshes, asset_bytes) = self.usage();
+        let (packing, prepared, bytes) = self.packing.used();
         SceneStats {
             visible_meshes: self
                 .entries
@@ -272,6 +148,14 @@ impl NaturalScene {
             asset_bytes,
             retired: self.retired.len(),
             pending: self.pending.is_some(),
+            packing,
+            packing_reports: self.packing.queued_results(),
+            prepared: prepared + usize::from(self.pending.is_some()),
+            preparation_bytes: bytes
+                + self
+                    .pending
+                    .as_ref()
+                    .map_or(0, |pending| pending.job.mesh.asset_bytes()),
             blocked: self.blocked.len(),
         }
     }
@@ -293,7 +177,11 @@ impl NaturalScene {
         }
     }
 
-    fn rebase(&mut self, frame: Frame, commands: &mut Commands<'_, '_>) -> Result<(), SceneError> {
+    pub(super) fn rebase(
+        &mut self,
+        frame: Frame,
+        commands: &mut Commands<'_, '_>,
+    ) -> Result<(), SceneError> {
         if self.frame != Some(frame) {
             let transforms = self
                 .entries
@@ -314,7 +202,7 @@ impl NaturalScene {
         Ok(())
     }
 
-    fn fits_now(&self, bytes: usize, upload_bytes: usize) -> bool {
+    pub(super) fn fits_now(&self, bytes: usize, upload_bytes: usize) -> bool {
         if bytes == 0 {
             return true;
         }
@@ -358,18 +246,19 @@ impl NaturalScene {
         self.retired.push_back(rendered.group);
     }
 
-    fn install(
+    pub(super) fn install(
         &mut self,
-        mut pending: Pending,
+        source: PackSource,
+        mut asset: PreparedTerrainMesh,
         frame: Frame,
         assets: &mut SceneAssets<'_>,
         commands: &mut Commands<'_, '_>,
     ) -> Result<(), SceneError> {
         #[cfg(feature = "profiling")]
-        let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.install", key = ?pending.asset.key(), ticket = pending.record.ticket().value(), mode = ?pending.record.mesh().mode()).entered();
-        let key = pending.asset.key();
+        let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.install", key = ?asset.key(), ticket = source.tag.ticket.value(), mode = ?source.tag.mode).entered();
+        let key = asset.key();
         let transform = Transform::from_translation(chunk_translation(frame, key)?);
-        let bytes = pending.asset.asset_bytes();
+        let bytes = asset.asset_bytes();
         let old = self
             .entries
             .get_mut(&key)
@@ -380,9 +269,9 @@ impl NaturalScene {
             }
             None
         } else {
-            let content = Arc::clone(&pending.asset.content);
-            let buffer = assets.buffers.add(pending.asset.take_buffer());
-            let (mesh, material) = pending.asset.into_assets(buffer.clone());
+            let content = Arc::clone(&asset.content);
+            let buffer = assets.buffers.add(asset.take_buffer());
+            let (mesh, material) = asset.into_assets(buffer.clone());
             let mesh = assets.meshes.add(mesh);
             let material = assets.materials.add(material);
             let entity = if let Some(old) = old {
@@ -422,10 +311,10 @@ impl NaturalScene {
                     content,
                     bytes,
                     #[cfg(feature = "profiling")]
-                    profiling_tag: crate::task::TaskKey {
+                    profiling_tag: super::packing::PackKey {
                         key,
-                        ticket: pending.record.ticket(),
-                        mode: pending.record.mesh().mode(),
+                        ticket: source.tag.ticket,
+                        mode: source.tag.mode,
                     },
                 },
             })
@@ -434,17 +323,22 @@ impl NaturalScene {
         self.entries.insert(
             key,
             Entry {
-                ticket: pending.record.ticket(),
-                mode: pending.record.mesh().mode(),
-                sources: pending.record.shared_sources(),
-                speculative: pending.record.speculative,
+                ticket: source.tag.ticket,
+                mode: source.tag.mode,
+                sources: source.sources,
+                speculative: source.speculative,
                 rendered,
             },
         );
         #[cfg(feature = "profiling")]
-        profile_result(&pending.record, "installed");
+        profile_packing(source.tag, "installed");
         Ok(())
     }
+}
+
+#[cfg(feature = "profiling")]
+pub(super) fn profile_packing(tag: super::packing::PackKey, result: &'static str) {
+    tracing::info!(target: "verdantor::profiling", key = ?tag.key, ticket = tag.ticket.value(), mode = ?tag.mode, result, "render.scene.result");
 }
 
 #[cfg(feature = "profiling")]
@@ -469,20 +363,36 @@ mod tests {
     fn retirement_hides_and_removes_an_empty_scene_root() {
         let mut world = World::new();
         let root = world.spawn(Visibility::Inherited).id();
-        let scene = NaturalScene {
-            owner: Weak::new(),
-            shading: ShadingMode::Geometry,
-            limits: SceneLimits {
+        let display = NaturalDisplay::new(
+            world_state::WorldRun {
+                world: world_state::WorldId::new(uuid::Uuid::nil()),
+                epoch: world_state::RunEpoch::FIRST,
+            },
+            Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .unwrap(),
+            ),
+            crate::DisplayLimits {
+                max_targets: NonZeroUsize::MIN,
+                max_in_flight: NonZeroUsize::MIN,
+                max_input_bytes: NonZeroUsize::MIN,
+                max_meshes: NonZeroUsize::MIN,
+                max_mesh_bytes: NonZeroUsize::MIN,
+                max_build_bytes: NonZeroUsize::MIN,
+            },
+        );
+        let mut scene = NaturalScene::new(
+            &display,
+            ShadingMode::Geometry,
+            SceneLimits {
                 max_meshes: NonZeroUsize::MIN,
                 max_asset_bytes: NonZeroUsize::MIN,
+                max_prepared_bytes: NonZeroUsize::MIN,
             },
-            frame: None,
-            root: Some(root),
-            entries: HashMap::new(),
-            retired: VecDeque::new(),
-            pending: None,
-            blocked: HashMap::new(),
-        };
+        );
+        scene.root = Some(root);
         let mut queue = CommandQueue::default();
         let mut retirement = scene.begin_retirement(&mut Commands::new(&mut queue, &world));
         queue.apply(&mut world);
