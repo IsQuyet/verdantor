@@ -11,8 +11,8 @@ use uuid::Uuid;
 use content::CompiledContent;
 use content_io::{LoadLimits, load_artifact, load_packs};
 use host::{
-    ServerConfig, ServerHandle, TickBudget, spawn_persistent_server,
-    spawn_persistent_server_with_motion, spawn_server, spawn_server_with_motion,
+    ServerConfig, ServerHandle, TickBudget, spawn_persistent_server_with_motion,
+    spawn_server_with_motion,
 };
 use net::{LocalLimits, QueueLimits, ReceiveLimits};
 use replica::{ClientLimits, ReplicaLimits};
@@ -63,7 +63,7 @@ impl WorldGenerator {
 struct HostedWorld {
     run: WorldRun,
     host: ServerHandle,
-    walking: Option<Arc<walk::Setup>>,
+    walking: Arc<walk::Setup>,
 }
 
 /// 跨世界运行复用的内容解释、生成配置及共享计算池。
@@ -72,7 +72,7 @@ struct HostedWorld {
 pub(crate) struct WorldFactory {
     generator: WorldGenerator,
     world_dir: Option<PathBuf>,
-    walk_enabled: bool,
+    start_walking: bool,
     terrain_parameters: TerrainParameters,
     shared: Arc<rayon::ThreadPool>,
     threads: ThreadBudget,
@@ -124,7 +124,7 @@ impl WorldFactory {
         Ok(Self {
             generator,
             world_dir: options.world.clone(),
-            walk_enabled: options.walk,
+            start_walking: options.walk,
             terrain_parameters: parameters,
             shared,
             threads,
@@ -158,13 +158,8 @@ impl WorldFactory {
         self.launch_inner(mode, None)
     }
 
-    fn walking_setup(
-        &self,
-        generator: &impl Generator,
-    ) -> Result<Option<Arc<walk::Setup>>, StartupError> {
-        self.walk_enabled
-            .then(|| walk::Setup::new(generator).map(Arc::new))
-            .transpose()
+    fn walking_setup(&self, generator: &impl Generator) -> Result<Arc<walk::Setup>, StartupError> {
+        walk::Setup::new(generator, self.start_walking).map(Arc::new)
     }
 
     fn launch_temporary<G: Generator + 'static>(
@@ -183,11 +178,8 @@ impl WorldFactory {
         let walking = self.walking_setup(generator.as_ref())?;
         let pool = Arc::clone(&self.shared);
         let generator = Arc::clone(generator);
-        let host = match &walking {
-            Some(setup) => spawn_server_with_motion(config, generator, pool, setup.host),
-            None => spawn_server(config, generator, pool),
-        }
-        .map_err(StartupError::Host)?;
+        let host = spawn_server_with_motion(config, generator, pool, walking.host)
+            .map_err(StartupError::Host)?;
         Ok(HostedWorld { run, host, walking })
     }
 
@@ -230,13 +222,8 @@ impl WorldFactory {
         // 打开存档后才确定搜索参考点，使用本次恢复出的实际生成规格。
         let walking = self.walking_setup(terrain.as_ref())?;
         let pool = Arc::clone(&self.shared);
-        let host = match &walking {
-            Some(setup) => {
-                spawn_persistent_server_with_motion(config, terrain, pool, opened, setup.host)
-            }
-            None => spawn_persistent_server(config, terrain, pool, opened),
-        }
-        .map_err(StartupError::Host)?;
+        let host = spawn_persistent_server_with_motion(config, terrain, pool, opened, walking.host)
+            .map_err(StartupError::Host)?;
         Ok(HostedWorld { run, host, walking })
     }
 
@@ -272,7 +259,7 @@ impl WorldFactory {
             host.acceptor(),
             self.local_limits,
             self.client_limits,
-            walking,
+            Some(walking),
         );
         #[cfg(test)]
         let connector = connector.with_programmatic_edits(self.programmatic);
@@ -530,7 +517,7 @@ pub(crate) mod tests {
         let mut config = server_config(run, NonZeroUsize::MIN, distance).unwrap();
         config.sessions.connections = NonZeroUsize::MIN;
         let pool = Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap());
-        let host = spawn_server(config, generator, pool).unwrap();
+        let host = host::spawn_server(config, generator, pool).unwrap();
         let queue = QueueLimits {
             messages: NonZeroUsize::new(4).unwrap(),
             bytes: NonZeroUsize::new(MIB).unwrap(),

@@ -79,7 +79,7 @@ fn launch() -> Result<(), Box<dyn Error>> {
              调试工作区需要 devtools feature，默认构建已启用。冒烟模式不安装工作区，不能同时使用 --debug-ui，避免 UI 像素干扰网格回读验收。\n\
              冒烟每阶段最多等待 120s，该终止边界不是性能目标，也不代表长期稳定。冒烟期间禁用手动相机与模式输入，Esc 仍可退出。\n\
              点击游戏画面接管鼠标，WASD 移动，移动鼠标转向。{attack}攻击，{use_tool}使用；{menu} 打开游戏菜单。\n\
-             --walk 启用第一人称行走、重力与地形碰撞，{jump} 跳跃；可与 --world 同用，不能与 --smoke-frames 同用。\n\
+             默认以自由飞行开始，游戏菜单可切换行走与飞行。--walk 选择以行走开始，{jump} 跳跃；可与 --world 同用，不能与 --smoke-frames 同用。\n\
              {restart} 重开世界，{confirm} 确认，{menu} 取消。\n\
              当前支持单格及平滑地形工具与本地世界存档。",
             config::mesher_names(),

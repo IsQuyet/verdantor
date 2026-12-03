@@ -99,11 +99,14 @@ pub(crate) fn install(app: &mut App) {
     app.add_systems(Update, adopt.in_set(ClientSet::Adopt));
     app.add_systems(
         Update,
-        walking::drive
+        (
+            walking::apply_switch,
+            walking::drive.run_if(walking::enabled),
+        )
+            .chain()
             .in_set(ClientWork::InWorld)
             .after(ClientSet::Adopt)
-            .before(ClientWork::Edit)
-            .run_if(walking::enabled),
+            .before(ClientWork::Edit),
     );
     app.add_systems(
         Update,
@@ -169,6 +172,7 @@ fn recover_connection(
     match connection.advance(status, now) {
         Ok(Some(next)) => {
             *session = next;
+            walking::session_replaced(&mut runtime);
             runtime.world.last_center = None;
             runtime.world.interest_retry_pending = false;
             runtime.world.pending_view = None;

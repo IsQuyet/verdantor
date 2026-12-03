@@ -5,10 +5,13 @@ use bevy::{
     window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowCloseRequested},
 };
 use devtools::{CollectDeveloperInput, PrimaryGameCamera, ProjectGameInput, UiInputRouting};
+use replica::ClientSession;
 
 use crate::{
+    camera::CameraFrame,
     controls::Action,
     edit_interaction::EditInteractionState,
+    edit_pick,
     edit_tool::ToolIntent,
     runtime::ClientRuntime,
     world_owner::WorldOwner,
@@ -16,7 +19,10 @@ use crate::{
 };
 
 use super::{
-    contract::{CaptureStatus, MenuIntent, MovementMode, Overlay, Panel, SaveStatus, WorldKind},
+    contract::{
+        CaptureStatus, MenuIntent, MovementMode, MovementSwitchStatus, Overlay, Panel, SaveStatus,
+        WorldKind,
+    },
     view,
 };
 
@@ -38,6 +44,11 @@ pub(crate) struct PlayInput {
 }
 
 pub(crate) fn install(app: &mut App) {
+    install_routing(app);
+    view::install(app);
+}
+
+pub(crate) fn install_routing(app: &mut App) {
     app.init_resource::<Overlay>()
         .init_resource::<PlayInput>()
         .add_message::<MenuIntent>()
@@ -55,7 +66,6 @@ pub(crate) fn install(app: &mut App) {
                 .before(ProjectGameInput),
         )
         .add_systems(PostUpdate, project_overlay);
-    view::install(app);
 }
 
 // 重开确认和游戏菜单优先消费 Esc；工作区独立持有自己的焦点退出规则。
@@ -96,7 +106,10 @@ fn escape(
 struct Routing<'w, 's> {
     windows: Query<'w, 's, (Entity, &'static Window), With<PrimaryWindow>>,
     cursor: Query<'w, 's, &'static mut CursorOptions, With<PrimaryWindow>>,
-    cameras: Query<'w, 's, &'static Camera, With<PrimaryGameCamera>>,
+    cameras: Query<'w, 's, (&'static Camera, &'static Transform), With<PrimaryGameCamera>>,
+    camera_frame: Option<Res<'w, CameraFrame>>,
+    runtime: ResMut<'w, ClientRuntime>,
+    session: Option<ResMut<'w, ClientSession>>,
     keys: Res<'w, ButtonInput<KeyCode>>,
     buttons: Res<'w, ButtonInput<MouseButton>>,
     developer: Res<'w, UiInputRouting>,
@@ -121,12 +134,18 @@ fn route(mut p: Routing<'_, '_>) {
     p.input.developer_open = developer.is_some();
     let can_play = settings.focused
         && matches!(*p.phase, WorldSwitch::Active)
+        && !p
+            .session
+            .as_deref()
+            .is_some_and(ClientSession::movement_switch_pending)
         && developer.is_none_or(|ui| ui.game_view_visible && !ui.keyboard_captured);
     let clicked_in_game = can_play
         && ToolIntent::ALL
             .into_iter()
             .any(|intent| Action::Tool(intent).mouse_pressed(&p.buttons))
-        && developer.is_none_or(|_| in_game_viewport(settings, p.cameras.single().ok()));
+        && developer.is_none_or(|_| {
+            in_game_viewport(settings, p.cameras.single().ok().map(|(camera, _)| camera))
+        });
 
     let keyboard = key_intent(&p, settings.focused);
     // 一帧只执行一个可见操作；键盘意图优先，丢弃同帧其他按钮事件。
@@ -194,7 +213,7 @@ fn menu_intent_context(
             matches!(phase, WorldSwitch::Confirming)
         }
         MenuIntent::Exit | MenuIntent::RetrySave => true,
-        MenuIntent::Help | MenuIntent::Resume => {
+        MenuIntent::Help | MenuIntent::Resume | MenuIntent::SwitchMovement => {
             matches!(phase, WorldSwitch::Active) && screen == Screen::Menu
         }
         MenuIntent::Back => matches!(phase, WorldSwitch::Active) && screen == Screen::Help,
@@ -213,6 +232,19 @@ fn apply(intent: Option<MenuIntent>, window: Entity, p: &mut Routing<'_, '_>, ma
         }
         MenuIntent::Help => p.input.screen = Screen::Help,
         MenuIntent::Back => p.input.screen = Screen::Menu,
+        MenuIntent::SwitchMovement => {
+            if let (Some(session), Some(frame), Ok((_, camera))) = (
+                p.session.as_deref_mut(),
+                p.camera_frame.as_deref(),
+                p.cameras.single(),
+            ) && p.runtime.can_switch_movement(session)
+            {
+                let (eye, _) = edit_pick::sight(camera);
+                if let Err(error) = p.runtime.request_movement_switch(session, frame.0, eye) {
+                    warn!("未发起运动方式切换：{error}");
+                }
+            }
+        }
         MenuIntent::Restart => {
             p.restart.write(RestartRequest::Open);
         }
@@ -255,6 +287,7 @@ fn project_overlay(
     input: Res<PlayInput>,
     phase: Res<WorldSwitch>,
     runtime: Res<ClientRuntime>,
+    session: Option<Res<ClientSession>>,
     state: Res<EditInteractionState>,
     owner: NonSend<WorldOwner>,
 ) {
@@ -283,6 +316,13 @@ fn project_overlay(
             MovementMode::Walking
         } else {
             MovementMode::FreeFlight
+        },
+        movement_switch: match session.as_deref() {
+            Some(session) if session.movement_switch_pending() => MovementSwitchStatus::Waiting,
+            Some(session) if runtime.can_switch_movement(session) => {
+                MovementSwitchStatus::Ready(runtime.movement_rejection())
+            }
+            _ => MovementSwitchStatus::Unavailable,
         },
         world: if persistent {
             WorldKind::Persistent

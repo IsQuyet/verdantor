@@ -8,6 +8,7 @@ mod headless;
 mod headless_metrics;
 mod lifecycle;
 mod lifecycle_support;
+mod movement_switch;
 mod persistent_close;
 mod prediction_gpu;
 #[cfg(feature = "profiling")]

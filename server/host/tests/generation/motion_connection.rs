@@ -53,7 +53,7 @@ pub(super) fn configuration() -> (ServerConfig, MotionConfig) {
             jump_speed: 0.0,
             step: config.tick_interval,
         },
-        spawn: Pose::new(Frame::from(root()), SPAWN).unwrap(),
+        spawn: Some(Pose::new(Frame::from(root()), SPAWN).unwrap()),
         preparations_per_tick: NonZeroUsize::MIN,
     };
     (config, motion)

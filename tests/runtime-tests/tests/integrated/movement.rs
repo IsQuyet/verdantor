@@ -106,7 +106,7 @@ fn client_predicts_buffered_steps_and_converges_to_the_running_host() {
         MotionConfig {
             controller,
             walk,
-            spawn,
+            spawn: Some(spawn),
             preparations_per_tick: count(1),
         },
     )

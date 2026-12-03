@@ -1,13 +1,15 @@
 use bevy::prelude::{Message, Resource};
+use net::MotionRejection;
 
 use crate::edit_tool::EditTool;
 
-/// 面板只发送操作意图；宿主流程拥有保存、重开和退出状态。
+/// 面板只发送操作意图；世界流程拥有运动切换、保存、重开与退出状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
 pub(crate) enum MenuIntent {
     Resume,
     Help,
     Back,
+    SwitchMovement,
     Restart,
     ConfirmRestart,
     CancelRestart,
@@ -40,6 +42,14 @@ pub(crate) enum MovementMode {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MovementSwitchStatus {
+    #[default]
+    Unavailable,
+    Ready(Option<MotionRejection>),
+    Waiting,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorldKind {
     Persistent,
     #[default]
@@ -66,6 +76,7 @@ pub(crate) struct Overlay {
     pub(crate) panel: Panel,
     pub(crate) capture: CaptureStatus,
     pub(crate) movement: MovementMode,
+    pub(crate) movement_switch: MovementSwitchStatus,
     pub(crate) world: WorldKind,
     pub(crate) tool: EditTool,
     pub(crate) notice: Option<String>,

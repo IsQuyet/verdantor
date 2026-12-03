@@ -88,9 +88,10 @@ fn navigate(
     mut camera: Single<'_, '_, &mut Transform, With<FlyCamera>>,
     mut frame: ResMut<'_, CameraFrame>,
     runtime: Res<'_, crate::runtime::ClientRuntime>,
+    session: Res<'_, replica::ClientSession>,
 ) {
     let runtime = runtime.into_inner();
-    if runtime.smoke_active() {
+    if runtime.smoke_active() || session.into_inner().movement_switch_pending() {
         return;
     }
     let NavigationInput {

@@ -14,8 +14,9 @@ use bevy_egui::{
 use crate::{controls::Action, edit_tool::ToolIntent};
 use devtools::{CollectDeveloperInput, PrimaryGameCamera, UiInputRouting};
 
-use super::contract::{
-    CaptureStatus, MenuIntent, MovementMode, Overlay, Panel, SaveStatus, WorldKind,
+use super::{
+    contract::{CaptureStatus, MenuIntent, MovementMode, Overlay, Panel, SaveStatus, WorldKind},
+    movement_view,
 };
 
 #[derive(Component)]
@@ -210,6 +211,7 @@ fn draw_menu(
     if menu_button(ui, label(cjk, "继续游戏", "Resume")) {
         intents.write(MenuIntent::Resume);
     }
+    movement_view::switch_button(ui, overlay, cjk, intents);
     if menu_button(ui, label(cjk, "操作说明", "Controls")) {
         intents.write(MenuIntent::Help);
     }
@@ -378,6 +380,9 @@ fn action_hint(action: Action, cjk: bool) -> &'static str {
 }
 
 fn draw_status_text(ui: &mut egui::Ui, overlay: &Overlay, cjk: bool) {
+    if let Some(notice) = movement_view::notice(overlay.movement_switch, cjk) {
+        ui.label(notice);
+    }
     if overlay.save.retry_available() {
         ui.label(save_failure_message(cjk));
         return;
@@ -457,12 +462,13 @@ fn exit_label(overlay: &Overlay, cjk: bool) -> &'static str {
     }
 }
 
-const fn label(cjk: bool, chinese: &'static str, english: &'static str) -> &'static str {
+pub(super) const fn label(cjk: bool, chinese: &'static str, english: &'static str) -> &'static str {
     if cjk { chinese } else { english }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::contract::MovementSwitchStatus;
     use super::*;
 
     #[derive(Resource, Default)]
@@ -504,15 +510,10 @@ mod tests {
         }
     }
 
-    // 离屏菜单按钮点击会生成对应意图，覆盖实际 egui 布局与事件处理。
-    #[test]
-    fn menu_button_emits_its_intent_after_a_pointer_click() {
+    fn menu_app(overlay: Overlay) -> (App, Entity) {
         let mut app = App::new();
         app.add_message::<MenuIntent>()
-            .insert_resource(Overlay {
-                panel: Panel::Menu,
-                ..default()
-            })
+            .insert_resource(overlay)
             .init_resource::<SeenIntents>()
             .add_systems(
                 PreUpdate,
@@ -535,6 +536,10 @@ mod tests {
             .query_filtered::<Entity, With<PlayerUiCamera>>()
             .single(app.world())
             .unwrap();
+        (app, camera)
+    }
+
+    fn click_menu_button(app: &mut App, camera: Entity, label: &str) {
         let (position, shapes) = {
             let output = app
                 .world()
@@ -545,13 +550,13 @@ mod tests {
                 output
                     .shapes
                     .iter()
-                    .find_map(|shape| text_rect(&shape.shape, "Controls"))
+                    .find_map(|shape| text_rect(&shape.shape, label))
                     .map(|rect| rect.center()),
                 format!("{:#?}", output.shapes),
             )
         };
-        clear_output(&mut app, camera);
-        let position = position.unwrap_or_else(|| panic!("控制按钮文字未离屏布局：{shapes}"));
+        clear_output(app, camera);
+        let position = position.unwrap_or_else(|| panic!("按钮 {label} 文字未离屏布局：{shapes}"));
         for pressed in [true, false] {
             app.world_mut()
                 .get_mut::<EguiInput>(camera)
@@ -568,8 +573,40 @@ mod tests {
                 ]);
             app.update();
         }
-        clear_output(&mut app, camera);
+        clear_output(app, camera);
+    }
+
+    // 离屏菜单按钮点击会生成对应意图，覆盖实际 egui 布局与事件处理。
+    #[test]
+    fn menu_button_emits_its_intent_after_a_pointer_click() {
+        let (mut app, camera) = menu_app(Overlay {
+            panel: Panel::Menu,
+            ..default()
+        });
+        click_menu_button(&mut app, camera, "Controls");
         assert_eq!(app.world().resource::<SeenIntents>().0, [MenuIntent::Help]);
+    }
+
+    // 同一模式按钮在等待宿主时仍显示，但点击不发送第二条切换请求。
+    #[test]
+    fn movement_button_only_sends_an_intent_when_ready() {
+        for (status, expected) in [
+            (
+                MovementSwitchStatus::Ready(None),
+                Some(MenuIntent::SwitchMovement),
+            ),
+            (MovementSwitchStatus::Waiting, None),
+        ] {
+            let (mut app, camera) = menu_app(Overlay {
+                panel: Panel::Menu,
+                movement: MovementMode::Walking,
+                movement_switch: status,
+                ..default()
+            });
+            click_menu_button(&mut app, camera, "Switch to free flight");
+            let seen = &app.world().resource::<SeenIntents>().0;
+            assert!(seen.iter().copied().eq(expected));
+        }
     }
 
     // 回读实际绘制的两条线；HUD 内容、窗口大小和视口变化只影响各自布局。

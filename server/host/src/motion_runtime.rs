@@ -29,8 +29,8 @@ pub struct MotionConfig {
     pub controller: Controller,
     /// 行走与重力参数；步长必须等于宿主 tick 间隔。
     pub walk: WalkConfig,
-    /// 出生搜索的可信参考姿势；实际落点由权威地形决定。
-    pub spawn: Pose,
+    /// 初次出生的可选参考姿势。缺省时仍可从本地飞行请求在相机附近落脚。
+    pub spawn: Option<Pose>,
     /// 所有会话共享的每 tick 几何准备次数。
     pub preparations_per_tick: NonZeroUsize,
 }
@@ -38,7 +38,7 @@ pub struct MotionConfig {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MotionSetup {
     walker: Walker,
-    spawn: Pose,
+    spawn: Option<Pose>,
     preparations_per_tick: NonZeroUsize,
 }
 
@@ -275,7 +275,7 @@ fn step<'a, G: Generator + 'static>(
                 .advance(world, tick, intent.unwrap_or(WalkIntent::IDLE), lookup)
                 .map_err(|error| motion_rejection(&error));
         }
-        MotionWork::Spawn => setup.spawn,
+        MotionWork::Spawn => setup.spawn.ok_or(MotionRejection::Disabled)?,
         MotionWork::LandNear { frame, eye } => Pose::new(frame, interaction::character_center(eye))
             .map_err(|_| MotionRejection::Blocked)?,
     };

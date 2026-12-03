@@ -49,15 +49,15 @@ use super::{
 
 const FLOOR: i32 = 18;
 const WINDOW: [i32; 3] = [-6, 21, 11];
-const BACKSTOP: [i32; 3] = [-6, 21, 14];
+pub(super) const BACKSTOP: [i32; 3] = [-6, 21, 14];
 const BEHIND: [i32; 3] = [-6, 21, 17];
 const THIN_WALL: [i32; 3] = [-2, 18, 6];
 
-fn pos(coords: [i32; 3]) -> WorldPos {
+pub(super) fn pos(coords: [i32; 3]) -> WorldPos {
     WorldPos::new(SpaceId(1), coords.map(i64::from))
 }
 
-fn cell(view: &PresentationView, pos: WorldPos) -> VoxelSample {
+pub(super) fn cell(view: &PresentationView, pos: WorldPos) -> VoxelSample {
     let Lookup::Known(snapshot) = view.confirmed().snapshot(ChunkKey::containing(pos)) else {
         panic!("已采用视图缺少 {pos:?}");
     };
@@ -89,7 +89,7 @@ fn place_fixture(app: &mut App, name: &str, min: [i32; 3], size: [u32; 3], seq: 
     block
 }
 
-fn prepare_save(directory: &Path, options: &Options) -> (BlockId, BlockId) {
+pub(super) fn prepare_save(directory: &Path, options: &Options) -> (BlockId, BlockId) {
     let ContentInput::Packs(packs) = &options.content else {
         panic!("夹具使用正式内容包");
     };
@@ -150,7 +150,7 @@ fn orient(app: &mut App, direction: Vec3) {
         .unwrap() = pose;
 }
 
-fn aim(app: &mut App, target: [f32; 3]) {
+pub(super) fn aim(app: &mut App, target: [f32; 3]) {
     let adopted = app
         .world()
         .resource::<ClientSession>()
@@ -172,7 +172,7 @@ fn aim(app: &mut App, target: [f32; 3]) {
 }
 
 #[track_caller]
-fn pick(app: &mut App, accepts: impl Fn(VoxelPick) -> bool) -> VoxelPick {
+pub(super) fn pick(app: &mut App, accepts: impl Fn(VoxelPick) -> bool) -> VoxelPick {
     let mut wait = WaitGuard::new("采用当前眼位的精确选取", LIFECYCLE_WAIT);
     loop {
         app.update();
@@ -194,7 +194,7 @@ fn pick(app: &mut App, accepts: impl Fn(VoxelPick) -> bool) -> VoxelPick {
     }
 }
 
-fn settled_spawn(app: &mut App, ready: impl Fn(MotionPose) -> bool) -> MotionPose {
+pub(super) fn settled_spawn(app: &mut App, ready: impl Fn(MotionPose) -> bool) -> MotionPose {
     let first = await_pose(app, "权威角色出生落地", |state| {
         ready(state) && state.pose.ground_normal().is_some()
     });
@@ -240,7 +240,7 @@ fn assert_thin_wall(app: &mut App) {
     assert_held_motion_stops(app, KeyCode::KeyD, 0, -2.3..-2.1);
 }
 
-fn edit_applied(app: &mut App, after: CommitPoint) -> CommitPoint {
+pub(super) fn edit_applied(app: &mut App, after: CommitPoint) -> CommitPoint {
     advance_until(app, "当前编辑经宿主采用并耐久落盘", |world| {
         let at = world.resource::<EditInteractionState>().last_applied()?;
         (at.compare(after).is_ok_and(std::cmp::Ordering::is_gt)

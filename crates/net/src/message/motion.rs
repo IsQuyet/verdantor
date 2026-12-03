@@ -156,7 +156,7 @@ pub enum MovementSwitchOutcome {
 /// 角色出生或运动求解未能完成的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MotionRejection {
-    /// 该宿主未启用角色运动。
+    /// 该宿主未启用所请求的角色运动入口。
     Disabled,
     /// 地形相交或无法产生可靠的运动结果。
     Blocked,

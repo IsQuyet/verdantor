@@ -101,10 +101,11 @@ fn programmatic_connection_cannot_request_a_local_camera_landing() {
     let host = spawn_server_with_motion(config, generator, pool(1), motion).unwrap();
     let (mut client, transport) = connection();
     let receipt = host.acceptor().accept(transport).unwrap();
+    let spawn = motion.spawn.unwrap();
     client
         .try_send(ClientControl::SwitchMovement(MovementSwitch::WalkNear {
-            frame: motion.spawn.frame(),
-            eye: interaction::character_eye(motion.spawn.center()),
+            frame: spawn.frame(),
+            eye: interaction::character_eye(spawn.center()),
         }))
         .unwrap();
     let deadline = Instant::now() + WAIT;

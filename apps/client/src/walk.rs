@@ -17,7 +17,10 @@ pub(crate) struct Setup {
 }
 
 impl Setup {
-    pub(crate) fn new(generator: &impl Generator) -> Result<Self, StartupError> {
+    pub(crate) fn new(
+        generator: &impl Generator,
+        start_walking: bool,
+    ) -> Result<Self, StartupError> {
         let controller = Controller::new(Config {
             half_segment: 0.55 / CELL_EDGE_METERS,
             radius: 0.30 / CELL_EDGE_METERS,
@@ -33,7 +36,7 @@ impl Setup {
             jump_speed: 4.5 / CELL_EDGE_METERS,
             step: STEP,
         };
-        let spawn = spawn(generator)?;
+        let spawn = start_walking.then(|| spawn(generator)).transpose()?;
         Ok(Self {
             host: MotionConfig {
                 controller,

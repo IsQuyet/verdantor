@@ -1,10 +1,10 @@
 use std::{path::PathBuf, sync::mpsc, time::Instant};
 
 use bevy::prelude::*;
-use net::InterestApproval;
+use net::{InterestApproval, MotionRejection, MovementSwitch};
 use render::SceneStats;
-use replica::{ConnectionStatus, GroupId, PredictedChange};
-use space::ChunkKey;
+use replica::{ClientSession, ConnectionStatus, GroupId, MotionQueueError, PredictedChange};
+use space::{ChunkKey, Frame};
 use terrain_display::{DisplayGroupId, DisplayShutdown, NaturalDisplay};
 
 use crate::{
@@ -39,6 +39,15 @@ pub(crate) struct ShutdownReport {
     pub stats: Option<SceneStats>,
 }
 
+#[derive(Default)]
+enum MovementAvailability {
+    #[default]
+    Unavailable,
+    Available {
+        rejection: Option<MotionRejection>,
+    },
+}
+
 /// 同一轮世界的本地运行状态。重开时整体交出，连接恢复只更新会话相关部分。
 #[derive(Default)]
 pub(super) struct WorldRuntime {
@@ -50,6 +59,7 @@ pub(super) struct WorldRuntime {
     pub(super) pending_view: Option<PendingView>,
     pub(super) interaction: InteractionState,
     pub(super) walking: Option<Walking>,
+    movement: MovementAvailability,
     pub(super) ready_nonempty: Option<usize>,
     pub(super) scene_installed: bool,
     pub(super) capture_verified: bool,
@@ -65,6 +75,11 @@ impl WorldRuntime {
         Self {
             display: Some(display),
             walking: connector.spawn_pose().map(Walking::new),
+            movement: if connector.supports_movement_switch() {
+                MovementAvailability::Available { rejection: None }
+            } else {
+                MovementAvailability::Unavailable
+            },
             connection: Some(ConnectionLifecycle::new(connector, receipt)),
             ..Self::default()
         }
@@ -161,6 +176,47 @@ impl ClientRuntime {
 
     pub(crate) fn walking_spawn(&self) -> Option<character::Pose> {
         self.world.walking.as_ref().map(|walking| walking.spawn)
+    }
+
+    pub(crate) fn can_switch_movement(&self, session: &ClientSession) -> bool {
+        matches!(self.world.movement, MovementAvailability::Available { .. })
+            && !self.has_fault()
+            && !self.smoke_active()
+            && session.status() == ConnectionStatus::Online
+            && !session.movement_switch_pending()
+            && (self.world.walking.is_none() || session.motion_stream_progress().is_some())
+    }
+
+    pub(crate) const fn movement_rejection(&self) -> Option<MotionRejection> {
+        match self.world.movement {
+            MovementAvailability::Unavailable => None,
+            MovementAvailability::Available { rejection } => rejection,
+        }
+    }
+
+    pub(super) fn set_movement_rejection(&mut self, next: Option<MotionRejection>) {
+        if let MovementAvailability::Available { rejection } = &mut self.world.movement {
+            *rejection = next;
+        }
+    }
+
+    pub(crate) fn request_movement_switch(
+        &mut self,
+        session: &mut ClientSession,
+        frame: Frame,
+        eye: [f64; 3],
+    ) -> Result<(), MotionQueueError> {
+        if !self.can_switch_movement(session) {
+            return Err(MotionQueueError::InvalidSwitch);
+        }
+        let request = if self.world.walking.is_some() {
+            MovementSwitch::Fly
+        } else {
+            MovementSwitch::WalkNear { frame, eye }
+        };
+        session.request_movement_switch(request)?;
+        self.set_movement_rejection(None);
+        Ok(())
     }
 
     pub(crate) fn display(&self) -> Option<&NaturalDisplay> {

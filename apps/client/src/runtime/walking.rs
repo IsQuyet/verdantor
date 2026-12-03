@@ -7,7 +7,7 @@ use std::{
 use bevy::prelude::*;
 use character::{Pose, WalkIntent};
 use mesh::{InteractionGeometry, InteractionScratch, MeshError};
-use net::{MotionRejection, SessionId};
+use net::{MotionRejection, MovementSwitchOutcome, SessionId};
 use query::TerrainChunk;
 use replica::{ClientSession, ConfirmedView, ConnectionStatus, MotionReplay, SyncState};
 use space::ChunkKey;
@@ -34,6 +34,7 @@ const IDLE_PREDICTION_TICKS: u64 = 2;
 pub(super) struct Walking {
     pub(super) spawn: Pose,
     session: Option<SessionId>,
+    switched: bool,
     input_steps: InputSteps,
     terrain: HashMap<ChunkKey, TerrainChunk>,
     rejection: Option<MotionRejection>,
@@ -44,6 +45,7 @@ impl Walking {
         Self {
             spawn,
             session: None,
+            switched: false,
             input_steps: InputSteps::default(),
             terrain: HashMap::new(),
             rejection: None,
@@ -224,6 +226,50 @@ impl ClientRuntime {
     }
 }
 
+pub(super) fn session_replaced(runtime: &mut ClientRuntime) {
+    runtime.set_movement_rejection(None);
+    if runtime
+        .world
+        .walking
+        .as_ref()
+        .is_some_and(|walking| walking.switched)
+    {
+        // 手动落脚只对原会话成立。新会话从飞行接管当前相机，可重新请求落脚。
+        runtime.world.walking = None;
+    }
+}
+
+pub(super) fn apply_switch(
+    mut session: ResMut<'_, ClientSession>,
+    mut runtime: ResMut<'_, ClientRuntime>,
+    frame: Option<ResMut<'_, CameraFrame>>,
+    camera: Option<Single<'_, '_, &mut Transform, With<FlyCamera>>>,
+) {
+    // 只在相机可接管时消费回执；无相机的局部运行可继续处理连接和地形。
+    let (Some(mut frame), Some(mut camera)) = (frame, camera) else {
+        return;
+    };
+    match session.take_movement_switch_outcome() {
+        Some(MovementSwitchOutcome::Flying) => {
+            runtime.world.walking = None;
+            runtime.set_movement_rejection(None);
+        }
+        Some(MovementSwitchOutcome::Walking { sampled, .. }) => {
+            let mut walking = Walking::new(sampled.pose);
+            walking.session = Some(session.id());
+            walking.switched = true;
+            runtime.world.walking = Some(walking);
+            runtime.set_movement_rejection(None);
+            frame.0 = sampled.pose.frame();
+            camera.translation = walk::eye(sampled.pose);
+        }
+        Some(MovementSwitchOutcome::WalkRejected(reason)) => {
+            runtime.set_movement_rejection(Some(reason));
+        }
+        None => {}
+    }
+}
+
 pub(super) fn enabled(runtime: Res<'_, ClientRuntime>) -> bool {
     runtime.into_inner().world.walking.is_some()
 }
@@ -243,7 +289,7 @@ pub(super) fn drive(
     let Some(walking) = &mut runtime.world.walking else {
         return;
     };
-    if !world_switch::allows_world_controls(phase.as_deref()) {
+    if session.movement_switch_pending() || !world_switch::allows_world_controls(phase.as_deref()) {
         walking.input_steps.skip_sampling();
         return;
     }

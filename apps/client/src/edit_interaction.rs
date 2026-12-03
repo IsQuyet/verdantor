@@ -246,6 +246,7 @@ pub(crate) fn handle_edit_input(
         || runtime.has_fault()
         || !allows_world_controls(input.phase.as_deref())
         || session.status() != ConnectionStatus::Online
+        || session.movement_switch_pending()
     {
         return;
     }

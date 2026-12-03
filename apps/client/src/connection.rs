@@ -71,7 +71,15 @@ impl ClientConnector {
     }
 
     pub(crate) fn spawn_pose(&self) -> Option<character::Pose> {
-        self.walking.as_ref().map(|setup| setup.host.spawn)
+        self.walking.as_ref().and_then(|setup| setup.host.spawn)
+    }
+
+    pub(crate) fn supports_movement_switch(&self) -> bool {
+        #[cfg(test)]
+        if self.programmatic {
+            return false;
+        }
+        self.walking.is_some()
     }
 
     pub(crate) fn begin(&self) -> PendingConnection {
