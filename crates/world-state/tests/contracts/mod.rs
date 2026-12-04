@@ -5,6 +5,8 @@ mod fingerprint;
 mod snapshot;
 mod source;
 mod source_equivalence;
+#[cfg(feature = "memory-inventory")]
+mod source_inventory;
 mod support;
 mod update;
 mod version;

@@ -311,6 +311,24 @@ impl SourceManifest {
         self.chunks.is_empty()
     }
 
+    /// 盘点清单实际强持有的体素堆载荷，包含所在区块中未被读取的 Brick。
+    ///
+    /// 来访者可跳过已访问子项；具体字节和身份沿用体素层口径。清单容器、
+    /// 变更历史和内容解释表另行计量。
+    #[cfg(feature = "memory-inventory")]
+    pub fn visit_payload_allocations<'a>(
+        &'a self,
+        mut visit: impl FnMut(voxel::PayloadAllocation<'a>) -> bool,
+    ) {
+        for source in &self.chunks {
+            source
+                .snapshot
+                .data()
+                .data()
+                .visit_payload_allocations(&mut visit);
+        }
+    }
+
     /// 清单容器和强持有冻结来源的可达载荷，不跨快照扣除共享，不包含共享内容表。
     #[must_use]
     pub fn memory_usage(&self) -> MemoryUsage {
