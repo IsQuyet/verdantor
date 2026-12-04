@@ -40,6 +40,7 @@ use crate::{
 
 use super::{
     headless::{APPLICATION_RUN, settled_memory_inventory},
+    resource_frame_trace::FrameTrace,
     waiting::{WaitGuard, WaitState},
     world_switch_gpu::offscreen_app_with_debug,
 };
@@ -87,6 +88,7 @@ fn default_surface_resource_usage() {
     let (policy, memory_hints) = memory_policy();
     let main_draw_probe = std::env::var_os("VERDANTOR_MAIN_DRAW_PROBE").is_some();
     let mut app = resource_app(memory_hints, main_draw_probe);
+    samples.frame_trace = FrameTrace::install(&mut app, main_draw_probe || retention);
     let adapter = app.world().resource::<RenderAdapterInfo>();
     samples.write(&json!({
         "kind": "configuration", "pid": std::process::id(), "meters": options.view_distance.meters(),
@@ -95,6 +97,7 @@ fn default_surface_resource_usage() {
         "target": [1280, 720], "native_window": false, "pipelined_rendering": false,
         "gpu_policy": policy, "source_retention": retention, "persistent_edit": edit,
         "fixed_movement_steps": edit && !retention, "main_draw_probe": main_draw_probe,
+        "frame_trace": samples.frame_trace.is_some(),
     }));
     let target = app
         .world_mut()
@@ -139,6 +142,7 @@ fn default_surface_resource_usage() {
     samples.retention = retention;
     samples.main_draw_probe = main_draw_probe;
     measure_lifecycle(&mut app, &mut samples, edit);
+    samples.finish_frame_trace(&app);
     drop(app);
     let status = system_worker.shutdown();
     let result = finish_shutdown(owner, &completion);
@@ -244,6 +248,9 @@ fn measure_lifecycle(app: &mut App, samples: &mut Samples, edit: bool) {
 fn measure_persistent_edit(app: &mut App, samples: &mut Samples) -> u64 {
     let started = Instant::now();
     let saved = super::source_retention::measure_edit(app, |app, stage| {
+        if let Some(trace) = &mut samples.frame_trace {
+            trace.mark_edit(app, stage);
+        }
         samples.record(app, stage);
         if samples.retention {
             samples.record_sources(app, stage);
@@ -287,6 +294,7 @@ struct Samples {
     update_times: Vec<Duration>,
     retention: bool,
     main_draw_probe: bool,
+    frame_trace: Option<FrameTrace>,
 }
 
 impl Samples {
@@ -297,6 +305,13 @@ impl Samples {
             update_times: Vec::new(),
             retention: false,
             main_draw_probe: false,
+            frame_trace: None,
+        }
+    }
+
+    fn finish_frame_trace(&mut self, app: &App) {
+        if let Some(trace) = &mut self.frame_trace {
+            trace.finish(app);
         }
     }
 
@@ -399,7 +414,11 @@ impl Samples {
     fn step(&mut self, app: &mut App, stage: &str) {
         let started = Instant::now();
         app.update();
-        self.update_times.push(started.elapsed());
+        let update = started.elapsed();
+        self.update_times.push(update);
+        if let Some(trace) = &mut self.frame_trace {
+            trace.record(app, stage, world_phase(app.world()), update);
+        }
         assert!(
             app.should_exit().is_none(),
             "{stage}：离屏客户端提前请求退出"

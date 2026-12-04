@@ -19,6 +19,8 @@ mod prediction_gpu;
 mod profiling;
 mod reconnection;
 #[cfg(all(windows, feature = "telemetry"))]
+mod resource_frame_trace;
+#[cfg(all(windows, feature = "telemetry"))]
 mod resource_usage;
 mod smooth_edit;
 #[cfg(all(windows, feature = "telemetry", feature = "memory-inventory"))]
