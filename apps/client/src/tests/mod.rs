@@ -10,6 +10,8 @@ mod headless_metrics;
 mod input_events;
 mod lifecycle;
 mod lifecycle_support;
+#[cfg(all(windows, feature = "telemetry"))]
+mod main_draw_probe;
 mod movement_switch;
 mod persistent_close;
 mod prediction_gpu;

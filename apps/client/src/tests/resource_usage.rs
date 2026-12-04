@@ -13,7 +13,7 @@ use bevy::{
     camera::RenderTarget,
     prelude::*,
     render::{
-        RenderApp,
+        RenderApp, RenderDebugFlags,
         render_resource::{CachedPipelineState, PipelineCache, TextureFormat},
         renderer::{RenderAdapterInfo, RenderDevice},
         settings::{MemoryHints, RenderCreation, WgpuSettings},
@@ -41,7 +41,7 @@ use crate::{
 use super::{
     headless::{APPLICATION_RUN, settled_memory_inventory},
     waiting::{WaitGuard, WaitState},
-    world_switch_gpu::offscreen_app,
+    world_switch_gpu::offscreen_app_with_debug,
 };
 
 const SAMPLE_PERIOD: Duration = Duration::from_millis(250);
@@ -85,10 +85,8 @@ fn default_surface_resource_usage() {
         ClientRuntime::new_connected(display, &options, connector, connection.receipt);
 
     let (policy, memory_hints) = memory_policy();
-    let mut app = offscreen_app(RenderCreation::from(WgpuSettings {
-        memory_hints,
-        ..default()
-    }));
+    let main_draw_probe = std::env::var_os("VERDANTOR_MAIN_DRAW_PROBE").is_some();
+    let mut app = resource_app(memory_hints, main_draw_probe);
     let adapter = app.world().resource::<RenderAdapterInfo>();
     samples.write(&json!({
         "kind": "configuration", "pid": std::process::id(), "meters": options.view_distance.meters(),
@@ -96,7 +94,7 @@ fn default_surface_resource_usage() {
         "adapter": &adapter.name, "backend": format!("{:?}", adapter.backend),
         "target": [1280, 720], "native_window": false, "pipelined_rendering": false,
         "gpu_policy": policy, "source_retention": retention, "persistent_edit": edit,
-        "fixed_movement_steps": edit && !retention,
+        "fixed_movement_steps": edit && !retention, "main_draw_probe": main_draw_probe,
     }));
     let target = app
         .world_mut()
@@ -139,6 +137,7 @@ fn default_surface_resource_usage() {
     let mut system_worker = devtools::install_system(&mut app).unwrap();
 
     samples.retention = retention;
+    samples.main_draw_probe = main_draw_probe;
     measure_lifecycle(&mut app, &mut samples, edit);
     drop(app);
     let status = system_worker.shutdown();
@@ -169,6 +168,21 @@ fn resource_options(world: Option<&Path>) -> Options {
         NaturalView::Surface(mesh::NaturalMethod::SurfaceNets)
     );
     options
+}
+
+fn resource_app(memory_hints: MemoryHints, main_draw_probe: bool) -> App {
+    let mut debug_flags = RenderDebugFlags::empty();
+    debug_flags.set(
+        RenderDebugFlags::ALLOW_COPIES_FROM_INDIRECT_PARAMETERS,
+        main_draw_probe,
+    );
+    offscreen_app_with_debug(
+        RenderCreation::from(WgpuSettings {
+            memory_hints,
+            ..default()
+        }),
+        debug_flags,
+    )
 }
 
 fn memory_policy() -> (&'static str, MemoryHints) {
@@ -272,6 +286,7 @@ struct Samples {
     since_sample: Instant,
     update_times: Vec<Duration>,
     retention: bool,
+    main_draw_probe: bool,
 }
 
 impl Samples {
@@ -281,6 +296,7 @@ impl Samples {
             since_sample: Instant::now(),
             update_times: Vec::new(),
             retention: false,
+            main_draw_probe: false,
         }
     }
 
@@ -297,7 +313,11 @@ impl Samples {
         self.update_times.clear();
     }
 
-    fn gpu_blocks(&mut self, app: &App, stage: &str) {
+    fn gpu_blocks(&mut self, app: &mut App, stage: &str) {
+        if self.main_draw_probe {
+            let measured = super::main_draw_probe::capture(app);
+            self.write(&json!({"kind": "main_draw_probe", "stage": stage, "counts": measured}));
+        }
         let device = app.world().resource::<RenderDevice>();
         let Some(report) = device.wgpu_device().generate_allocator_report() else {
             self.write(&json!({"kind": "gpu_blocks", "stage": stage, "reason": "allocator report unavailable"}));

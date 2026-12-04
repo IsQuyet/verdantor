@@ -13,9 +13,10 @@ use bevy::{
     core_pipeline::tonemapping::Tonemapping,
     input::keyboard::Key,
     log::LogPlugin,
+    pbr::PbrPlugin,
     prelude::*,
     render::{
-        RenderApp, RenderPlugin,
+        RenderApp, RenderDebugFlags, RenderPlugin,
         mesh::RenderMesh,
         pipelined_rendering::PipelinedRenderingPlugin,
         render_asset::RenderAssets,
@@ -75,6 +76,13 @@ pub(super) struct RestartGpu {
 }
 
 pub(super) fn offscreen_app(render_creation: RenderCreation) -> App {
+    offscreen_app_with_debug(render_creation, RenderDebugFlags::empty())
+}
+
+pub(super) fn offscreen_app_with_debug(
+    render_creation: RenderCreation,
+    debug_flags: RenderDebugFlags,
+) -> App {
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
@@ -86,6 +94,10 @@ pub(super) fn offscreen_app(render_creation: RenderCreation) -> App {
             .set(RenderPlugin {
                 render_creation,
                 synchronous_pipeline_compilation: true,
+                debug_flags,
+            })
+            .set(PbrPlugin {
+                debug_flags,
                 ..default()
             })
             .disable::<WinitPlugin>()
