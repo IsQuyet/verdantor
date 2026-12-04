@@ -35,6 +35,12 @@ impl PresentationView {
         &self.confirmed
     }
 
+    /// 枚举当前冻结视图的本地覆盖，不重复遍历确认基底。
+    #[cfg(feature = "memory-inventory")]
+    pub fn predicted_chunks(&self) -> impl Iterator<Item = &ChunkSnapshot> {
+        self.overlay.values()
+    }
+
     /// 优先读取本地覆盖，其他区域读取同一确认基底。
     #[must_use]
     pub fn snapshot(&self, key: ChunkKey) -> Lookup<&ChunkSnapshot> {
