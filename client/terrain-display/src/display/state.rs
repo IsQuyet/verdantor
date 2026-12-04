@@ -377,6 +377,23 @@ impl NaturalDisplay {
             })
     }
 
+    /// 来访仍缓存的显示记录所持有的来源清单，覆盖当前绑定和产物的构建来源。
+    ///
+    /// 包含旧模式记录；尚未采用的任务、输入与回报不在此目录中。
+    #[cfg(feature = "memory-inventory")]
+    pub fn visit_cached_sources<'a>(&'a self, mut visit: impl FnMut(&'a SourceManifest)) {
+        for record in self
+            .cache
+            .entries
+            .values()
+            .filter_map(|entry| entry.displayed.as_ref())
+        {
+            visit(record.sources());
+            visit(record.mesh().sources());
+            visit(record.blocks().sources());
+        }
+    }
+
     /// 有界目录和在途载荷统计，不把源数据缺失计为已安装空结果。
     ///
     /// 从目标状态变更及物理任务接纳、消费时维护的汇总读取，查询成本与目录大小无关。
