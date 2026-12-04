@@ -1,0 +1,17 @@
+[package]
+name = "player-controls"
+description = "Verdantor 玩家操作、键位冲突规则与用户配置格式"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bevy_input.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
