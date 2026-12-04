@@ -4,7 +4,7 @@ use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
     io::{BufWriter, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -61,20 +61,13 @@ fn default_surface_resource_usage() {
         .open(output)
         .unwrap();
     let mut samples = Samples::new(output);
-    let pack = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../content/verdantor.base");
-    let mut args = vec![
-        OsString::from("--diagnostics"),
-        OsString::from("--pack"),
-        pack.into_os_string(),
-    ];
-    if let Some(meters) = std::env::var_os("VERDANTOR_MEMORY_METERS") {
-        args.extend([OsString::from("--view-distance"), meters]);
-    }
-    let options = Options::parse(args).unwrap().unwrap();
-    assert_eq!(
-        options.mesher,
-        NaturalView::Surface(mesh::NaturalMethod::SurfaceNets)
+    let retention = std::env::var_os("VERDANTOR_SOURCE_RETENTION").is_some();
+    assert!(
+        !retention || cfg!(feature = "memory-inventory"),
+        "来源盘点需要 memory-inventory"
     );
+    let retention_world = retention.then(|| tempfile::tempdir().unwrap());
+    let options = resource_options(retention_world.as_ref().map(tempfile::TempDir::path));
     let (factory, integrated) = start(&options).unwrap();
     let Integrated {
         connection,
@@ -105,7 +98,7 @@ fn default_surface_resource_usage() {
         "mesher": format!("{:?}", options.mesher), "shading": format!("{:?}", options.shading),
         "adapter": &adapter.name, "backend": format!("{:?}", adapter.backend),
         "target": [1280, 720], "native_window": false, "pipelined_rendering": false,
-        "gpu_policy": policy.as_deref().unwrap_or("performance"),
+        "gpu_policy": policy.as_deref().unwrap_or("performance"), "source_retention": retention,
     }));
     let target = app
         .world_mut()
@@ -147,6 +140,7 @@ fn default_surface_resource_usage() {
     world_switch::install(&mut app, owner.clone(), settings);
     let mut system_worker = devtools::install_system(&mut app).unwrap();
 
+    samples.retention = retention;
     measure_lifecycle(&mut app, &mut samples, policy.is_none());
     drop(app);
     let status = system_worker.shutdown();
@@ -158,10 +152,38 @@ fn default_surface_resource_usage() {
     assert!(result.is_ok(), "{result:?}");
 }
 
+fn resource_options(world: Option<&Path>) -> Options {
+    let pack = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../content/verdantor.base");
+    let mut args = vec![
+        OsString::from("--diagnostics"),
+        OsString::from("--pack"),
+        pack.into_os_string(),
+    ];
+    if let Some(meters) = std::env::var_os("VERDANTOR_MEMORY_METERS") {
+        args.extend([OsString::from("--view-distance"), meters]);
+    }
+    if let Some(world) = world {
+        args.extend([OsString::from("--world"), world.as_os_str().into()]);
+    }
+    let options = Options::parse(args).unwrap().unwrap();
+    assert_eq!(
+        options.mesher,
+        NaturalView::Surface(mesh::NaturalMethod::SurfaceNets)
+    );
+    options
+}
+
 fn measure_lifecycle(app: &mut App, samples: &mut Samples, reopen: bool) {
     samples.ready(app, "cold_load");
     samples.hold(app, "stable", REST);
     samples.gpu_blocks(app, "stable");
+    #[cfg(feature = "memory-inventory")]
+    if samples.retention {
+        let saved = super::source_retention::measure_edit(app, |app, stage| {
+            samples.record_sources(app, stage);
+        });
+        samples.write(&json!({"kind": "source_edit_saved", "sequence": saved.seq().value()}));
+    }
     let run = app.world().resource::<ClientSession>().run();
     let before = center(app);
     app.world_mut()
@@ -177,6 +199,10 @@ fn measure_lifecycle(app: &mut App, samples: &mut Samples, reopen: bool) {
         "移动应跨区块：{before:?} → {after:?}"
     );
     samples.ready(app, "settling_after_move");
+    #[cfg(feature = "memory-inventory")]
+    if samples.retention {
+        samples.record_sources(app, "settled_after_move");
+    }
     samples.gpu_blocks(app, "settled_after_move");
     if !reopen {
         return;
@@ -214,6 +240,7 @@ struct Samples {
     sink: BufWriter<File>,
     since_sample: Instant,
     update_times: Vec<Duration>,
+    retention: bool,
 }
 
 impl Samples {
@@ -222,6 +249,7 @@ impl Samples {
             sink: BufWriter::new(sink),
             since_sample: Instant::now(),
             update_times: Vec::new(),
+            retention: false,
         }
     }
 
@@ -281,6 +309,13 @@ impl Samples {
         self.sink.flush().unwrap();
     }
 
+    #[cfg(feature = "memory-inventory")]
+    fn record_sources(&mut self, app: &App, stage: &str) {
+        if let Some(row) = super::source_retention::snapshot(app, stage) {
+            self.write(&row);
+        }
+    }
+
     fn record(&mut self, app: &App, stage: &str) {
         self.since_sample = Instant::now();
         let world = app.world();
@@ -299,6 +334,15 @@ impl Samples {
             "payload": &telemetry.payload, "gpu_allocator": &telemetry.gpu_allocator,
             "gpu_logical": &telemetry.gpu_logical,
         }));
+        #[cfg(feature = "memory-inventory")]
+        if self.retention
+            && matches!(
+                stage,
+                "stable" | "moving" | "settling_after_move" | "reopened_stable"
+            )
+        {
+            self.record_sources(app, stage);
+        }
     }
 
     fn step(&mut self, app: &mut App, stage: &str) {

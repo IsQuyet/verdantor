@@ -19,6 +19,8 @@ mod reconnection;
 #[cfg(all(windows, feature = "telemetry"))]
 mod resource_usage;
 mod smooth_edit;
+#[cfg(all(windows, feature = "telemetry", feature = "memory-inventory"))]
+mod source_retention;
 mod support;
 pub(crate) mod terrain;
 mod waiting;

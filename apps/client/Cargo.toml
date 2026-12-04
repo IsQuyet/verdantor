@@ -14,6 +14,12 @@ path = "src/main.rs"
 [features]
 default = ["devtools"]
 devtools = ["devtools/ui", "telemetry"]
+memory-inventory = [
+    "render/memory-inventory",
+    "replica/memory-inventory",
+    "terrain-display/memory-inventory",
+    "world-state/memory-inventory",
+]
 # 总 trace 特性引用未发布的可选组件；按当前实际组件启用，覆盖关系由工具检查。
 profiling = [
     "bevy/debug",
