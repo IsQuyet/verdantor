@@ -1,4 +1,4 @@
-use std::{mem::size_of, sync::Arc};
+use std::{mem::size_of, ops::Deref, sync::Arc};
 
 use crate::{
     BRICK_VOLUME, BlockId, BrickIndex, BrickPosition, BrickView, ChunkIndex, LiquidId, MemoryUsage,
@@ -30,10 +30,42 @@ impl Chunk {
     }
 }
 
+/// 只读列与其冻结时的实际堆费用在同一分配中共享。
+#[derive(Debug)]
+pub(crate) struct FrozenChunk {
+    columns: Chunk,
+    heap_bytes: usize,
+}
+
+impl FrozenChunk {
+    fn new(columns: Chunk) -> Self {
+        let heap_bytes = ChunkData::MIXED_OWNER_BYTES
+            + columns.natural.heap_bytes()
+            + columns.block.heap_bytes()
+            + columns.liquid.heap_bytes();
+        Self {
+            columns,
+            heap_bytes,
+        }
+    }
+
+    pub(super) fn edit_columns(&self) -> Chunk {
+        self.columns.clone()
+    }
+}
+
+impl Deref for FrozenChunk {
+    type Target = Chunk;
+
+    fn deref(&self) -> &Self::Target {
+        &self.columns
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum Payload {
     Uniform(VoxelSample),
-    Mixed(Arc<Chunk>),
+    Mixed(Arc<FrozenChunk>),
 }
 
 /// 不可变三列 Chunk 载荷，发布版本与内容解释身份由上层记录绑定。
@@ -100,14 +132,16 @@ impl ChunkData {
         Self::from_chunk(chunk)
     }
 
-    pub(crate) const MIXED_OWNER_BYTES: usize = 2 * size_of::<usize>() + size_of::<Chunk>();
+    pub(crate) const MIXED_FREEZE_TEMP_BYTES: usize = size_of::<FrozenChunk>();
+    pub(crate) const MIXED_OWNER_BYTES: usize =
+        2 * size_of::<usize>() + Self::MIXED_FREEZE_TEMP_BYTES;
 
     pub(crate) fn from_chunk(chunk: Chunk) -> Self {
         if let Some(value) = chunk.uniform_value() {
             Self::uniform(value)
         } else {
             Self {
-                payload: Payload::Mixed(Arc::new(chunk)),
+                payload: Payload::Mixed(Arc::new(FrozenChunk::new(chunk))),
             }
         }
     }
@@ -122,7 +156,7 @@ impl ChunkData {
         }
         let to_columns = |data: &Self| match &data.payload {
             Payload::Uniform(value) => Chunk::uniform(*value),
-            Payload::Mixed(chunk) => Chunk::clone(chunk),
+            Payload::Mixed(chunk) => chunk.edit_columns(),
         };
         let mut base = to_columns(self);
         let source = to_columns(source);
@@ -192,7 +226,7 @@ impl ChunkData {
         let Payload::Mixed(chunk) = &self.payload else {
             return self.clone();
         };
-        let mut output = (**chunk).clone();
+        let mut output = chunk.edit_columns();
         if bricks[0] != 0 {
             output.natural.compact(bricks[0]);
         }
@@ -214,17 +248,12 @@ impl ChunkData {
         }
     }
 
-    /// 统计单个快照可达的 Rust 数据内存，不累加旧快照。
+    /// 读取单个不可变快照的可达 Rust 数据内存，不重新遍历 Brick 或累加旧快照。
     #[must_use]
     pub fn memory_usage(&self) -> MemoryUsage {
         let heap_bytes = match &self.payload {
             Payload::Uniform(_) => 0,
-            Payload::Mixed(chunk) => {
-                Self::MIXED_OWNER_BYTES
-                    + chunk.natural.heap_bytes()
-                    + chunk.block.heap_bytes()
-                    + chunk.liquid.heap_bytes()
-            }
+            Payload::Mixed(chunk) => chunk.heap_bytes,
         };
         MemoryUsage {
             inline_bytes: size_of::<Self>(),
@@ -236,6 +265,36 @@ impl ChunkData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 改变编码后用新 owner 的实际布局计费，旧快照与其共享句柄保留原费用。
+    #[test]
+    fn frozen_usage_tracks_each_published_layout() {
+        let index = ChunkIndex::new(0).unwrap();
+        let mut initial = ChunkData::uniform(VoxelSample::AIR).edit();
+        initial.set_natural(index, NaturalSample::new(crate::NaturalId(1), 64).unwrap());
+        let old = initial.finish();
+        let old_bytes = old.memory_usage();
+        let shared = old.clone();
+        let mut editor = old.edit();
+        editor.set_block(index, BlockId(1));
+        editor.set_liquid(index, LiquidId(1));
+        let new = editor.finish();
+
+        let Payload::Mixed(chunk) = &new.payload else {
+            panic!("非均匀候选必须冻结为共享载荷");
+        };
+        assert_eq!(old.memory_usage(), old_bytes);
+        assert_eq!(shared.memory_usage(), old_bytes);
+        assert!(new.memory_usage().heap_bytes > old_bytes.heap_bytes);
+        assert_eq!(
+            new.memory_usage().heap_bytes,
+            2 * size_of::<usize>()
+                + size_of_val(chunk.as_ref())
+                + chunk.natural.heap_bytes()
+                + chunk.block.heap_bytes()
+                + chunk.liquid.heap_bytes()
+        );
+    }
 
     // 整理能恢复均匀空气但不能删除外部详细密度。
     #[test]

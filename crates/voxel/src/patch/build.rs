@@ -208,11 +208,15 @@ fn quote(
     let total_bytes = add(memory_usage.inline_bytes, heap_bytes)?;
     let mut scratch = size_of::<PreparedPatchApply<'_>>();
     if matches!(plan.output, ApplyOutput::Mixed) {
-        // Arc 内的 Chunk、目录与编码属于 O；这里仅计构造时额外的栈上值。
+        // 最终 Arc、目录与编码属于 O。额外的栈上值取组装列与冻结混合 owner 两阶段的峰值。
         let column_scratch = column_build_scratch::<NaturalBrick>()
             .max(column_build_scratch::<PaletteBrick<BlockId>>())
             .max(column_build_scratch::<PaletteBrick<LiquidId>>());
-        scratch = add(scratch, add(size_of::<Chunk>(), column_scratch)?)?;
+        let build_scratch = add(size_of::<Chunk>(), column_scratch)?;
+        scratch = add(
+            scratch,
+            build_scratch.max(ChunkData::MIXED_FREEZE_TEMP_BYTES),
+        )?;
     }
     Ok((
         memory_usage,

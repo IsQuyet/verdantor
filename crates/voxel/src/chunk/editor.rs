@@ -30,7 +30,7 @@ impl ChunkEditor {
         self.working
             .get_or_insert_with(|| match &self.data.payload {
                 Payload::Uniform(value) => Chunk::uniform(*value),
-                Payload::Mixed(chunk) => (**chunk).clone(),
+                Payload::Mixed(chunk) => chunk.edit_columns(),
             })
     }
 

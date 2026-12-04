@@ -41,7 +41,7 @@ fn independent_output_bytes(data: &ChunkData) -> usize {
             Payload::Uniform(_) => 0,
             Payload::Mixed(chunk) => {
                 2 * size_of::<usize>()
-                    + size_of::<Chunk>()
+                    + size_of_val(chunk.as_ref())
                     + independent_column_bytes(&chunk.natural)
                     + independent_column_bytes(&chunk.block)
                     + independent_column_bytes(&chunk.liquid)
@@ -119,17 +119,17 @@ fn independent_peak_recount_matches_actual_capacities_and_full_owned_output() {
     let prepared = plan.prepare(layout).unwrap();
     let peak = prepared.peak_bytes();
     let output = prepared.memory_usage().total_bytes();
-    let scratch = size_of::<PreparedPatchApply<'_>>()
-        + size_of::<Chunk>()
-        + independent_column_scratch::<NaturalBrick>()
-            .max(independent_column_scratch::<PaletteBrick<BlockId>>())
-            .max(independent_column_scratch::<PaletteBrick<LiquidId>>());
-    assert_eq!(peak, layout.max(output + scratch));
     let result = prepared.finish(peak).unwrap();
     assert_eq!(independent_output_bytes(&result), output);
     let Payload::Mixed(chunk) = &result.payload else {
         panic!("混合输出");
     };
+    let build = size_of::<Chunk>()
+        + independent_column_scratch::<NaturalBrick>()
+            .max(independent_column_scratch::<PaletteBrick<BlockId>>())
+            .max(independent_column_scratch::<PaletteBrick<LiquidId>>());
+    let scratch = size_of::<PreparedPatchApply<'_>>() + build.max(size_of_val(chunk.as_ref()));
+    assert_eq!(peak, layout.max(output + scratch));
     assert_eq!(chunk.natural.slots.capacity(), crate::BRICKS_PER_CHUNK);
     assert_eq!(chunk.block.slots.capacity(), crate::BRICKS_PER_CHUNK);
     assert_eq!(chunk.liquid.slots.capacity(), crate::BRICKS_PER_CHUNK);
@@ -156,9 +156,12 @@ fn uniform_to_mixed_quotes_empty_column_wrappers_and_exact_compacted_capacity() 
     let quoted = prepared.memory_usage();
     let peak = prepared.peak_bytes();
     let result = prepared.finish(peak).unwrap();
+    let Payload::Mixed(chunk) = &result.payload else {
+        panic!("混合输出");
+    };
     let expected = size_of::<ChunkData>()
         + 2 * size_of::<usize>()
-        + size_of::<Chunk>()
+        + size_of_val(chunk.as_ref())
         + 3 * (2 * size_of::<usize>() + size_of::<Vec<Slot<PaletteBrick<BlockId>>>>())
         + size_of::<Slot<PaletteBrick<BlockId>>>()
         + 2 * size_of::<usize>()
