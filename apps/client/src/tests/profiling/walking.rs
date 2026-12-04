@@ -32,7 +32,8 @@ use crate::{
 use super::{
     super::{
         headless::{APPLICATION_RUN, headless_integrated, settled_memory_inventory},
-        smooth_edit::{presentation, press_left, tap},
+        input_events::{press_left, tap},
+        smooth_edit::presentation,
     },
     walking_taps::sample_taps,
 };

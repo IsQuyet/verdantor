@@ -5,14 +5,15 @@ use bevy::{
     window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowCloseRequested},
 };
 use devtools::{CollectDeveloperInput, PrimaryGameCamera, ProjectGameInput, UiInputRouting};
+use player_controls::Action;
 use replica::ClientSession;
 
 use crate::{
     camera::CameraFrame,
-    controls::Action,
+    control_config::ControlConfig,
+    controls::Controls,
     edit_interaction::EditInteractionState,
     edit_pick,
-    edit_tool::ToolIntent,
     runtime::ClientRuntime,
     world_owner::WorldOwner,
     world_switch::{RestartRequest, WorldSwitch},
@@ -23,6 +24,7 @@ use super::{
         CaptureStatus, MenuIntent, MovementMode, MovementSwitchStatus, Overlay, Panel, SaveStatus,
         WorldKind,
     },
+    control_settings::ControlSettings,
     view,
 };
 
@@ -32,6 +34,7 @@ enum Screen {
     Game,
     Menu,
     Help,
+    Settings,
 }
 
 /// 已安装试玩界面时，游戏移动、视角和编辑还需得到本帧接管许可。
@@ -41,6 +44,21 @@ pub(crate) struct PlayInput {
     grabbed: bool,
     developer_open: bool,
     pub(crate) accepting: bool,
+    keyboard: PlayerKeyboard,
+    pub(super) settings: ControlSettings,
+}
+
+#[derive(Default)]
+enum PlayerKeyboard {
+    #[default]
+    Normal,
+    Settings,
+}
+
+impl PlayInput {
+    pub(crate) fn settings_owns_keys(&self) -> bool {
+        matches!(self.keyboard, PlayerKeyboard::Settings)
+    }
 }
 
 pub(crate) fn install(app: &mut App) {
@@ -51,16 +69,17 @@ pub(crate) fn install(app: &mut App) {
 pub(crate) fn install_routing(app: &mut App) {
     app.init_resource::<Overlay>()
         .init_resource::<PlayInput>()
+        .init_resource::<ControlConfig>()
         .add_message::<MenuIntent>()
         .add_systems(
             PreUpdate,
-            escape.after(CollectDeveloperInput).after(InputSystems),
+            menu_key.after(CollectDeveloperInput).after(InputSystems),
         )
         .add_systems(
             PreUpdate,
             route
                 .after(InputSystems)
-                .after(escape)
+                .after(menu_key)
                 .after(CollectDeveloperInput)
                 .after(view::button_intents)
                 .before(ProjectGameInput),
@@ -68,38 +87,41 @@ pub(crate) fn install_routing(app: &mut App) {
         .add_systems(PostUpdate, project_overlay);
 }
 
-// 重开确认和游戏菜单优先消费 Esc；工作区独立持有自己的焦点退出规则。
-fn escape(
+// 玩家菜单键在工作区焦点处理之后、全局退出之前消费。
+fn menu_key(
     window: Query<&Window, With<PrimaryWindow>>,
     phase: Res<WorldSwitch>,
+    controls: Res<Controls>,
+    developer: Res<UiInputRouting>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut input: ResMut<PlayInput>,
     mut intents: MessageWriter<MenuIntent>,
 ) {
-    if !window.single().is_ok_and(|window| window.focused) || !Action::Menu.key_pressed(&keys) {
+    let bindings = &controls.into_inner().0;
+    if input.screen == Screen::Settings
+        || input.settings.busy()
+        || !window.single().is_ok_and(|window| window.focused)
+        || !bindings.just_pressed(Action::Menu, Some(&keys), None)
+    {
         return;
     }
-    let phase = phase.into_inner();
-    if matches!(phase, WorldSwitch::Confirming) {
-        intents.write(MenuIntent::CancelRestart);
-    } else if !matches!(phase, WorldSwitch::Active) {
-        Action::Menu.clear_key_press(&mut keys);
-        return;
-    } else if input.screen != Screen::Game {
-        input.screen = if input.screen == Screen::Help {
-            Screen::Menu
-        } else {
-            Screen::Game
-        };
-    } else if input.developer_open {
-        if !input.grabbed {
-            return;
+    bindings.clear_key_press(Action::Menu, &mut keys);
+    if let Some(workspace) = developer.into_inner().0 {
+        // 工作区仍用自身的 Esc/F3 规则。改绑的字母键在工作区里不退出客户端。
+        if !workspace.keyboard_captured {
+            input.grabbed = false;
         }
-    } else {
-        input.screen = Screen::Menu;
+        return;
+    }
+    match (phase.into_inner(), input.screen) {
+        (WorldSwitch::Confirming, _) => {
+            intents.write(MenuIntent::CancelRestart);
+        }
+        (WorldSwitch::Active, Screen::Game | Screen::Help) => input.screen = Screen::Menu,
+        (WorldSwitch::Active, Screen::Menu) => input.screen = Screen::Game,
+        _ => return,
     }
     input.grabbed = false;
-    Action::Menu.clear_key_press(&mut keys);
 }
 
 #[derive(SystemParam)]
@@ -110,6 +132,8 @@ struct Routing<'w, 's> {
     camera_frame: Option<Res<'w, CameraFrame>>,
     runtime: ResMut<'w, ClientRuntime>,
     session: Option<ResMut<'w, ClientSession>>,
+    controls: ResMut<'w, Controls>,
+    config: ResMut<'w, ControlConfig>,
     keys: Res<'w, ButtonInput<KeyCode>>,
     buttons: Res<'w, ButtonInput<MouseButton>>,
     developer: Res<'w, UiInputRouting>,
@@ -124,6 +148,7 @@ struct Routing<'w, 's> {
 
 fn route(mut p: Routing<'_, '_>) {
     p.input.accepting = false;
+    p.input.keyboard = PlayerKeyboard::Normal;
     let Ok((window, settings)) = p.windows.single() else {
         p.input.grabbed = false;
         p.intents.clear();
@@ -140,17 +165,34 @@ fn route(mut p: Routing<'_, '_>) {
             .is_some_and(ClientSession::movement_switch_pending)
         && developer.is_none_or(|ui| ui.game_view_visible && !ui.keyboard_captured);
     let clicked_in_game = can_play
-        && ToolIntent::ALL
-            .into_iter()
-            .any(|intent| Action::Tool(intent).mouse_pressed(&p.buttons))
+        && p.buttons
+            .any_just_pressed([MouseButton::Left, MouseButton::Right])
         && developer.is_none_or(|_| {
             in_game_viewport(settings, p.cameras.single().ok().map(|(camera, _)| camera))
         });
 
-    let keyboard = key_intent(&p, settings.focused);
+    let settings_panel =
+        p.input.screen == Screen::Settings && matches!(*p.phase, WorldSwitch::Active);
+    let settings_active = settings_panel && settings.focused && developer.is_none();
+    let draining = p.input.settings.step(
+        settings_active,
+        &p.keys,
+        &p.buttons,
+        &mut p.controls,
+        &mut p.config,
+    );
+    let keyboard = if draining {
+        None
+    } else if settings_panel {
+        (settings_active && p.controls.0.just_pressed(Action::Menu, Some(&p.keys), None))
+            .then_some(MenuIntent::Back)
+    } else {
+        key_intent(&p, settings.focused)
+    };
     // 一帧只执行一个可见操作；键盘意图优先，丢弃同帧其他按钮事件。
     let button = p.intents.read().last().copied();
-    let intent = settings.focused.then_some(keyboard.or(button)).flatten();
+    let allow_intent = settings.focused && !draining && (!settings_panel || settings_active);
+    let intent = allow_intent.then_some(keyboard.or(button)).flatten();
     let may_grab = can_play && !changed_workspace;
     if !may_grab || p.input.screen != Screen::Game {
         p.input.grabbed = false;
@@ -162,13 +204,19 @@ fn route(mut p: Routing<'_, '_>) {
             &mut p,
             may_grab,
         );
-    } else if p.input.screen == Screen::Game && may_grab {
+    } else if p.input.screen == Screen::Game && may_grab && !draining {
         if p.input.grabbed {
             p.input.accepting = true;
         } else if clicked_in_game {
             // 用于接管的点击仅改变捕获状态，本帧不交给移动、攻击或使用。
             p.input.grabbed = true;
         }
+    }
+    if settings_panel
+        || draining
+        || p.input.screen == Screen::Settings && matches!(*p.phase, WorldSwitch::Active)
+    {
+        p.input.keyboard = PlayerKeyboard::Settings;
     }
     let grab_mode = if p.input.grabbed {
         CursorGrabMode::Locked
@@ -184,20 +232,18 @@ fn route(mut p: Routing<'_, '_>) {
 }
 
 fn key_intent(p: &Routing<'_, '_>, focused: bool) -> Option<MenuIntent> {
-    if !focused {
+    if !focused || p.developer.0.is_some_and(|ui| ui.keyboard_captured) {
         return None;
     }
-    let keys = &p.keys;
-    if matches!(*p.phase, WorldSwitch::Confirming) && Action::Confirm.key_pressed(keys) {
+    let keys = Some(&*p.keys);
+    let pressed = |action| p.controls.0.just_pressed(action, keys, None);
+    if matches!(*p.phase, WorldSwitch::Confirming) && pressed(Action::Confirm) {
         return Some(MenuIntent::ConfirmRestart);
     }
-    if p.edit.has_save_fault() && Action::RetrySave.key_pressed(keys) {
+    if p.edit.has_save_fault() && pressed(Action::RetrySave) {
         return Some(MenuIntent::RetrySave);
     }
-    if p.input.screen == Screen::Game
-        && p.developer.0.is_none_or(|ui| !ui.keyboard_captured)
-        && Action::Restart.key_pressed(keys)
-    {
+    if p.input.screen == Screen::Game && pressed(Action::Restart) {
         return Some(MenuIntent::Restart);
     }
     None
@@ -213,11 +259,22 @@ fn menu_intent_context(
             matches!(phase, WorldSwitch::Confirming)
         }
         MenuIntent::Exit | MenuIntent::RetrySave => true,
-        MenuIntent::Help | MenuIntent::Resume | MenuIntent::SwitchMovement => {
+        MenuIntent::Help
+        | MenuIntent::Settings
+        | MenuIntent::Resume
+        | MenuIntent::SwitchMovement => {
             matches!(phase, WorldSwitch::Active) && screen == Screen::Menu
         }
-        MenuIntent::Back => matches!(phase, WorldSwitch::Active) && screen == Screen::Help,
-        MenuIntent::Restart => matches!(phase, WorldSwitch::Active) && screen != Screen::Help,
+        MenuIntent::Back => {
+            matches!(phase, WorldSwitch::Active)
+                && matches!(screen, Screen::Help | Screen::Settings)
+        }
+        MenuIntent::Control(_) => {
+            matches!(phase, WorldSwitch::Active) && screen == Screen::Settings
+        }
+        MenuIntent::Restart => {
+            matches!(phase, WorldSwitch::Active) && matches!(screen, Screen::Game | Screen::Menu)
+        }
     };
     permitted.then_some(intent)
 }
@@ -231,7 +288,18 @@ fn apply(intent: Option<MenuIntent>, window: Entity, p: &mut Routing<'_, '_>, ma
             p.input.grabbed = may_grab;
         }
         MenuIntent::Help => p.input.screen = Screen::Help,
-        MenuIntent::Back => p.input.screen = Screen::Menu,
+        MenuIntent::Settings => p.input.screen = Screen::Settings,
+        MenuIntent::Control(intent) => {
+            p.input
+                .settings
+                .apply(intent, &mut p.controls, &mut p.config);
+        }
+        MenuIntent::Back => {
+            if p.input.screen == Screen::Settings {
+                p.input.settings.leave();
+            }
+            p.input.screen = Screen::Menu;
+        }
         MenuIntent::SwitchMovement => {
             if let (Some(session), Some(frame), Ok((_, camera))) = (
                 p.session.as_deref_mut(),
@@ -284,7 +352,7 @@ fn in_game_viewport(window: &Window, camera: Option<&Camera>) -> bool {
 )]
 fn project_overlay(
     mut overlay: ResMut<Overlay>,
-    input: Res<PlayInput>,
+    (controls, input): (Res<Controls>, Res<PlayInput>),
     phase: Res<WorldSwitch>,
     runtime: Res<ClientRuntime>,
     session: Option<Res<ClientSession>>,
@@ -296,15 +364,16 @@ fn project_overlay(
             Screen::Game => Panel::Closed,
             Screen::Menu => Panel::Menu,
             Screen::Help => Panel::Help,
+            Screen::Settings => Panel::Settings,
         },
         WorldSwitch::Confirming => Panel::ConfirmRestart,
         _ => Panel::Status,
     };
     let persistent = owner.is_persistent();
     let notice = phase
-        .notice(persistent)
+        .notice(persistent, &controls.0)
         .map(std::borrow::Cow::into_owned)
-        .or_else(|| state.title_suffix(persistent));
+        .or_else(|| state.title_suffix(persistent, &controls.0));
     overlay.set_if_neq(Overlay {
         panel,
         capture: if input.grabbed {

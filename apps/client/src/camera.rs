@@ -4,7 +4,9 @@ use bevy::{
 };
 use space::{CELL_EDGE_METERS, ChunkKey, Frame, LocalVoxel, SpaceError, SpaceId, WorldPos};
 
-use crate::controls::Action;
+use player_controls::Action;
+
+use crate::controls::Controls;
 
 /// 相机 Transform 的解释参考系，与跨任务的 Chunk 世界身份分开。
 #[derive(Resource)]
@@ -77,6 +79,7 @@ fn setup(mut commands: Commands<'_, '_>, runtime: Option<Res<'_, crate::runtime:
 
 #[derive(SystemParam)]
 struct NavigationInput<'w> {
+    controls: Res<'w, Controls>,
     keys: Res<'w, ButtonInput<KeyCode>>,
     motion: Res<'w, AccumulatedMouseMotion>,
     policy: Res<'w, crate::input::GameInputPolicy>,
@@ -95,12 +98,14 @@ fn navigate(
         return;
     }
     let NavigationInput {
+        controls,
         keys,
         motion,
         policy,
     } = input;
     let policy = policy.into_inner();
     let keys = keys.into_inner();
+    let bindings = &controls.into_inner().0;
     let motion = motion.into_inner();
     let time = time.into_inner();
     if policy.look && motion.delta != Vec2::ZERO {
@@ -124,11 +129,15 @@ fn navigate(
         (Action::Ascend, Vec3::Y),
         (Action::Descend, Vec3::NEG_Y),
     ] {
-        if action.held(keys) {
+        if bindings.any_key(action, |key| keys.pressed(key)) {
             direction += vector;
         }
     }
-    let speed = if Action::Boost.held(keys) { 48.0 } else { 12.0 };
+    let speed = if bindings.any_key(Action::Boost, |key| keys.pressed(key)) {
+        48.0
+    } else {
+        12.0
+    };
     let next =
         camera.translation + direction.normalize_or_zero() * speed * time.delta_secs().min(0.1);
     match rebase(frame.0, next) {

@@ -1,11 +1,13 @@
 //! 客户端跨模块生命周期合同测试入口，仅装配主题模块。
 
+mod control_settings;
 #[cfg(feature = "devtools")]
 mod devtools_input;
 mod edit_loop;
 mod edit_timing;
 mod headless;
 mod headless_metrics;
+mod input_events;
 mod lifecycle;
 mod lifecycle_support;
 mod movement_switch;

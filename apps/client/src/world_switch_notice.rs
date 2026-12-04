@@ -2,9 +2,9 @@
 
 use std::borrow::Cow;
 
-use crate::controls::Action;
+use player_controls::{Action, Bindings};
 
-pub(crate) fn confirmation(persistent: bool) -> Cow<'static, str> {
+pub(crate) fn confirmation(persistent: bool, bindings: &Bindings) -> Cow<'static, str> {
     let description = if persistent {
         "重新打开当前世界存档"
     } else {
@@ -12,18 +12,21 @@ pub(crate) fn confirmation(persistent: bool) -> Cow<'static, str> {
     };
     Cow::Owned(format!(
         "{description} — {} 确认 / {} 取消",
-        Action::Confirm.hint(),
-        Action::Menu.hint()
+        bindings.hint(Action::Confirm, true),
+        bindings.hint(Action::Menu, true)
     ))
 }
 
-pub(crate) fn exit(status: &str) -> Cow<'static, str> {
-    Cow::Owned(format!("{status} — {} 退出", Action::Menu.hint()))
+pub(crate) fn exit(status: &str, bindings: &Bindings) -> Cow<'static, str> {
+    Cow::Owned(format!(
+        "{status} — {} 退出",
+        bindings.hint(Action::Menu, true)
+    ))
 }
 
-pub(crate) fn failure(reason: &str) -> Cow<'_, str> {
+pub(crate) fn failure(reason: &str, bindings: &Bindings) -> Cow<'static, str> {
     Cow::Owned(format!(
         "重开失败 — {} 退出 — {reason}",
-        Action::Menu.hint()
+        bindings.hint(Action::Menu, true)
     ))
 }

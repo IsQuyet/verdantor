@@ -3,11 +3,15 @@ use net::MotionRejection;
 
 use crate::edit_tool::EditTool;
 
+use super::control_settings::ControlIntent;
+
 /// 面板只发送操作意图；世界流程拥有运动切换、保存、重开与退出状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
 pub(crate) enum MenuIntent {
     Resume,
     Help,
+    Settings,
+    Control(ControlIntent),
     Back,
     SwitchMovement,
     Restart,
@@ -23,6 +27,7 @@ pub(crate) enum Panel {
     Closed,
     Menu,
     Help,
+    Settings,
     ConfirmRestart,
     Status,
 }

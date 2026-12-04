@@ -36,8 +36,9 @@ use world_state::WorldRun;
 
 use super::{
     headless::APPLICATION_RUN,
+    input_events::{press_left, press_right, tap},
     lifecycle_support::{await_mode, await_position, lifecycle_options},
-    smooth_edit::{aim_at_seam, await_saved_display, presentation, press_left, press_right, tap},
+    smooth_edit::{aim_at_seam, await_saved_display, presentation},
     waiting::{WaitGuard, WaitState},
 };
 use crate::{
@@ -251,7 +252,12 @@ impl RestartGpu {
             self.app.should_exit().is_none(),
             "离屏客户端在回读前已请求退出"
         );
-        if let Some(notice) = self.app.world().resource::<WorldSwitch>().notice(false) {
+        if let Some(notice) = self
+            .app
+            .world()
+            .resource::<WorldSwitch>()
+            .notice(false, &player_controls::Bindings::default())
+        {
             assert!(
                 !matches!(
                     self.app.world().resource::<WorldSwitch>(),

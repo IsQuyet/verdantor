@@ -6,13 +6,8 @@ use std::{
 };
 
 use bevy::{
-    input::{
-        ButtonState, InputPlugin,
-        keyboard::{Key, KeyboardInput},
-        mouse::MouseButtonInput,
-    },
+    input::{InputPlugin, keyboard::Key},
     prelude::*,
-    window::PrimaryWindow,
 };
 use render::NaturalChunk;
 use replica::{ClientSession, ClientSet, PresentationView};
@@ -24,6 +19,7 @@ use world_state::{CommitPoint, WorldRun};
 use crate::{
     camera::{CameraFrame, FlyCamera},
     config::Options,
+    controls::Controls,
     edit_interaction::EditInteractionState,
     edit_pick::EditPick,
     edit_tool::EditTool,
@@ -36,59 +32,9 @@ use crate::{
 
 use super::{
     headless::{APPLICATION_RUN, headless_integrated},
+    input_events::{press_left, press_right, tap},
     lifecycle_support::{await_position, lifecycle_options},
 };
-
-fn window(app: &mut App) -> Entity {
-    app.world_mut()
-        .query_filtered::<Entity, With<PrimaryWindow>>()
-        .single(app.world())
-        .unwrap()
-}
-
-pub(super) fn tap(app: &mut App, key_code: KeyCode, logical_key: Key) {
-    let window = window(app);
-    app.world_mut().write_message(KeyboardInput {
-        key_code,
-        logical_key: logical_key.clone(),
-        state: ButtonState::Pressed,
-        text: None,
-        repeat: false,
-        window,
-    });
-    app.update();
-    app.world_mut().write_message(KeyboardInput {
-        key_code,
-        logical_key,
-        state: ButtonState::Released,
-        text: None,
-        repeat: false,
-        window,
-    });
-}
-
-pub(super) fn press_mouse(app: &mut App, button: MouseButton) {
-    let window = window(app);
-    app.world_mut().write_message(MouseButtonInput {
-        button,
-        state: ButtonState::Pressed,
-        window,
-    });
-    app.update();
-    app.world_mut().write_message(MouseButtonInput {
-        button,
-        state: ButtonState::Released,
-        window,
-    });
-}
-
-pub(super) fn press_left(app: &mut App) {
-    press_mouse(app, MouseButton::Left);
-}
-
-pub(super) fn press_right(app: &mut App) {
-    press_mouse(app, MouseButton::Right);
-}
 
 pub(super) fn presentation(world: &World) -> Option<PresentationView> {
     world.get_resource::<ClientSession>()?.presentation(GROUP)
@@ -487,7 +433,9 @@ fn smooth_save_fault_rewinds_rejection_and_f9_retries_the_original_batch() {
     advance_until(&mut app, "停写拒绝并恢复确认显示", |world| {
         let view = presentation(world)?;
         let state = world.resource::<EditInteractionState>();
-        (state.title_suffix(true)?.contains("拒绝：保存故障停写")
+        (state
+            .title_suffix(true, &world.resource::<Controls>().0)?
+            .contains("拒绝：保存故障停写")
             && keys.into_iter().all(|key| !view.predicts(key))
             && sample(&view, raised)?.is_inside()
             && displayed(world, &view, keys))

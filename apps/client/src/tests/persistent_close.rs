@@ -362,7 +362,7 @@ fn window_close_requires_second_confirmation_on_existing_save_fault() {
     assert!(
         app.world()
             .resource::<EditInteractionState>()
-            .title_suffix(true)
+            .title_suffix(true, &player_controls::Bindings::default())
             .is_some_and(|text| text.contains("再次 Esc 或关闭窗口强制放弃退出"))
     );
 

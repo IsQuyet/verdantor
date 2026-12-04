@@ -39,10 +39,9 @@ use crate::{
 
 use super::{
     headless::{APPLICATION_RUN, headless_integrated},
+    input_events::{press_left, tap},
     lifecycle_support::{LIFECYCLE_WAIT, lifecycle_options, wait_state},
-    smooth_edit::{
-        advance_until, await_reopened, await_saved_display, camera, presentation, press_left, tap,
-    },
+    smooth_edit::{advance_until, await_reopened, await_saved_display, camera, presentation},
     waiting::WaitGuard,
     walking::await_pose,
 };
@@ -319,7 +318,7 @@ fn carve_seam(
     press_left(app);
     advance_until(app, "跨区编辑取得权威回执", |world| {
         let state = world.resource::<EditInteractionState>();
-        let status = state.title_suffix(true);
+        let status = state.title_suffix(true, &player_controls::Bindings::default());
         assert!(
             !status
                 .as_deref()

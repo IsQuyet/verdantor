@@ -143,6 +143,7 @@ fn build_and_run(
     let interactive = !app.world().resource::<ClientRuntime>().smoke_active();
     devtools::install_graphics(&mut app, debug_ui, interactive);
     if interactive {
+        crate::control_config::ControlConfig::install(&mut app);
         crate::edit_preview::install(&mut app);
         crate::play_shell::install(&mut app);
     }

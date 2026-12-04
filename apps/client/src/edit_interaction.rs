@@ -5,6 +5,7 @@ use std::time::Instant;
 use bevy::{ecs::system::SystemParam, prelude::*};
 use edit::OpId;
 use net::{EditAim, EditOutcome, EditRejectReason, PickIntent, SubscriptionId};
+use player_controls::{Action, Bindings};
 use query::{PickRay, PickResult};
 use replica::{ClientSession, ClientSet, ConnectionStatus, PredictedChange, PredictedSubmission};
 use space::ChunkKey;
@@ -13,7 +14,7 @@ use world_state::{CommitPoint, SavedWatermark, WorldRun};
 
 use crate::{
     camera::{CameraFrame, FlyCamera},
-    controls::Action,
+    controls::Controls,
     edit_pick::{self, EditPick, Preview},
     edit_timing::EditTiming,
     edit_tool::{EditTool, ToolIntent},
@@ -144,7 +145,7 @@ impl EditInteractionState {
         self.timing.observe_adoption(at, Instant::now());
     }
 
-    pub(crate) fn title_suffix(&self, persistent: bool) -> Option<String> {
+    pub(crate) fn title_suffix(&self, persistent: bool, bindings: &Bindings) -> Option<String> {
         let mut parts = Vec::new();
         if self.run.is_some() {
             parts.push(self.tool.label().to_owned());
@@ -153,13 +154,13 @@ impl EditInteractionState {
             if self.exit_abandon_armed {
                 parts.push(format!(
                     "保存故障（{} 重试 / 再次 {} 或关闭窗口强制放弃退出）：{fault}",
-                    Action::RetrySave.hint(),
-                    Action::Menu.hint()
+                    bindings.hint(Action::RetrySave, true),
+                    bindings.hint(Action::Menu, true)
                 ));
             } else {
                 parts.push(format!(
                     "保存故障（{} 重试）：{fault}",
-                    Action::RetrySave.hint()
+                    bindings.hint(Action::RetrySave, true)
                 ));
             }
         }
@@ -202,6 +203,7 @@ pub(crate) fn install(app: &mut App) {
 
 #[derive(SystemParam)]
 pub(crate) struct EditInput<'w> {
+    controls: Res<'w, Controls>,
     keys: Option<Res<'w, ButtonInput<KeyCode>>>,
     buttons: Option<Res<'w, ButtonInput<MouseButton>>>,
     policy: Res<'w, GameInputPolicy>,
@@ -211,9 +213,17 @@ pub(crate) struct EditInput<'w> {
 impl EditInput<'_> {
     fn selected_tool(&self) -> Option<EditTool> {
         let keys = self.keys.as_deref().filter(|_| self.policy.shortcuts)?;
-        if Action::SelectCell.key_pressed(keys) {
+        if self
+            .controls
+            .0
+            .just_pressed(Action::SelectCell, Some(keys), None)
+        {
             Some(EditTool::Cell)
-        } else if Action::SelectSmooth.key_pressed(keys) {
+        } else if self
+            .controls
+            .0
+            .just_pressed(Action::SelectSmooth, Some(keys), None)
+        {
             Some(EditTool::Smooth)
         } else {
             None
@@ -221,10 +231,13 @@ impl EditInput<'_> {
     }
 
     fn tool_intent(&self) -> Option<ToolIntent> {
-        let buttons = self.buttons.as_deref().filter(|_| self.policy.look)?;
-        ToolIntent::ALL
-            .into_iter()
-            .find(|&intent| Action::Tool(intent).mouse_pressed(buttons))
+        let buttons = self.buttons.as_deref().filter(|_| self.policy.look);
+        let keys = self.keys.as_deref().filter(|_| self.policy.shortcuts);
+        ToolIntent::ALL.into_iter().find(|&intent| {
+            self.controls
+                .0
+                .just_pressed(intent.binding(), keys, buttons)
+        })
     }
 }
 
@@ -337,6 +350,7 @@ fn poll_edit_outcomes(
     mut state: ResMut<'_, EditInteractionState>,
     keys: Option<Res<'_, ButtonInput<KeyCode>>>,
     policy: Res<'_, GameInputPolicy>,
+    controls: Res<'_, Controls>,
     owner: Option<NonSend<'_, WorldOwner>>,
 ) {
     let keys = keys.map(Res::into_inner);
@@ -356,7 +370,10 @@ fn poll_edit_outcomes(
         if let Some(fault) = owner.storage_status().and_then(|status| status.fault) {
             state.save_fault = Some(fault.to_string());
             if policy.into_inner().shortcuts
-                && keys.is_some_and(|keys| Action::RetrySave.key_pressed(keys))
+                && controls
+                    .into_inner()
+                    .0
+                    .just_pressed(Action::RetrySave, keys, None)
             {
                 state.retry_save(owner);
             }
@@ -865,12 +882,12 @@ mod tests {
         state.last_applied = Some(at1);
         state.saved_watermark = Some(SavedWatermark::from_confirmed(at1));
         state.set_status("拒绝：目标格已占用".to_owned());
-        let suffix = state.title_suffix(true).unwrap();
+        let suffix = state.title_suffix(true, &Bindings::default()).unwrap();
         assert!(suffix.contains("提交 #1（已保存）"));
         assert!(suffix.contains("拒绝：目标格已占用"));
         assert!(
             state
-                .title_suffix(false)
+                .title_suffix(false, &Bindings::default())
                 .unwrap()
                 .contains("提交 #1（已生效（临时世界））")
         );
@@ -879,7 +896,7 @@ mod tests {
         assert!(!state.confirm_exit_on_save_fault());
         assert!(
             state
-                .title_suffix(true)
+                .title_suffix(true, &Bindings::default())
                 .unwrap()
                 .contains("再次 Esc 或关闭窗口强制放弃退出")
         );
@@ -888,7 +905,7 @@ mod tests {
         state.reset_for_world(r2);
         assert_eq!(state.last_applied(), None);
         assert_eq!(
-            state.title_suffix(true),
+            state.title_suffix(true, &Bindings::default()),
             Some(EditTool::Cell.label().to_owned())
         );
         assert!(state.confirm_exit_on_save_fault());

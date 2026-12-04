@@ -9,6 +9,13 @@ pub(crate) enum ToolIntent {
 }
 
 impl ToolIntent {
+    pub(crate) const fn binding(self) -> player_controls::Action {
+        match self {
+            Self::Attack => player_controls::Action::Attack,
+            Self::Use => player_controls::Action::Use,
+        }
+    }
+
     pub(crate) const ALL: [Self; 2] = [Self::Attack, Self::Use];
 }
 

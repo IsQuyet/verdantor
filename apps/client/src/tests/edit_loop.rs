@@ -176,7 +176,7 @@ fn persistent_world_preserves_placed_block_across_client_restarts() {
         let suffix = app
             .world()
             .resource::<EditInteractionState>()
-            .title_suffix(true);
+            .title_suffix(true, &player_controls::Bindings::default());
         if saved
             && suffix
                 .as_deref()

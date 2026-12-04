@@ -4,12 +4,13 @@ use bevy::{
     ecs::schedule::common_conditions::resource_exists, prelude::*,
     render::view::screenshot::Screenshot, window::PrimaryWindow,
 };
+use player_controls::Action;
 use render::NaturalScene;
 use replica::{ClientSession, ClientSet, ConnectionStatus};
 use terrain_display::NaturalDisplay;
 
 use crate::{
-    config::window_title, controls::Action, recovery::ConnectionLifecycle, smoke::SmokeRun,
+    config::window_title, controls::Controls, recovery::ConnectionLifecycle, smoke::SmokeRun,
 };
 
 use super::{
@@ -226,6 +227,7 @@ fn end_receive(session: Res<'_, ClientSession>, mut runtime: ResMut<'_, ClientRu
 
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct MonitorInput<'w> {
+    controls: Res<'w, Controls>,
     keys: Res<'w, ButtonInput<KeyCode>>,
     policy: Res<'w, crate::input::GameInputPolicy>,
     phase: Option<Res<'w, crate::world_switch::WorldSwitch>>,
@@ -261,7 +263,13 @@ pub(super) fn monitor(
         .as_deref()
         .is_some_and(crate::world_owner::WorldOwner::is_persistent);
     let policy = input.policy.into_inner();
-    if policy.window_focused() && Action::Menu.key_pressed(input.keys.into_inner()) {
+    if policy.allows_menu_key()
+        && input.controls.into_inner().0.just_pressed(
+            Action::Menu,
+            Some(input.keys.into_inner()),
+            None,
+        )
+    {
         let allow_exit = edit_state
             .as_deref_mut()
             .is_none_or(crate::edit_interaction::EditInteractionState::confirm_exit_on_save_fault);
@@ -328,6 +336,7 @@ pub(super) fn monitor(
     reason = "Bevy 系统按值注入 Option<NonSend> 参数"
 )]
 fn update_window_title(
+    controls: Res<Controls>,
     runtime: Res<ClientRuntime>,
     mut edit_state: Option<ResMut<crate::edit_interaction::EditInteractionState>>,
     phase: Option<Res<crate::world_switch::WorldSwitch>>,
@@ -339,7 +348,8 @@ fn update_window_title(
     let persistent = owner
         .as_deref()
         .is_some_and(crate::world_owner::WorldOwner::is_persistent);
-    let notice = phase.and_then(|phase| phase.notice(persistent));
+    let bindings = &controls.into_inner().0;
+    let notice = phase.and_then(|phase| phase.notice(persistent, bindings));
     let shows_edit_status = notice.is_none();
     let title = if let Some(notice) = notice {
         format!("Verdantor — {notice}")
@@ -355,7 +365,7 @@ fn update_window_title(
         }
         if let Some(suffix) = edit_state
             .as_deref()
-            .and_then(|state| state.title_suffix(persistent))
+            .and_then(|state| state.title_suffix(persistent, bindings))
         {
             title.push_str(" — ");
             title.push_str(&suffix);
@@ -363,7 +373,7 @@ fn update_window_title(
         if phase.is_some() && !runtime.smoke_active() {
             use std::fmt::Write as _;
 
-            let restart = crate::controls::Action::Restart.hint();
+            let restart = bindings.hint(Action::Restart, true);
             let action = if persistent {
                 "重开存档"
             } else {

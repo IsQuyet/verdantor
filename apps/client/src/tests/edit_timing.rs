@@ -7,10 +7,11 @@ use crate::{camera::FlyCamera, edit_interaction::EditInteractionState, edit_timi
 
 use super::{
     headless::APPLICATION_RUN,
+    input_events::{press_right, tap},
     lifecycle_support::await_position,
     smooth_edit::{
         HoldReceive, advance_until, aim_at_seam, await_reopened, camera, durable_at_host,
-        presentation, press_right, start_persistent, tap,
+        presentation, start_persistent,
     },
 };
 

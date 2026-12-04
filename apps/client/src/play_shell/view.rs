@@ -11,12 +11,16 @@ use bevy_egui::{
     EguiPreUpdateSet, EguiStartupSet, egui,
 };
 
-use crate::{controls::Action, edit_tool::ToolIntent};
+use player_controls::{Action, Bindings};
+
+use crate::{control_config::ControlConfig, controls::Controls};
 use devtools::{CollectDeveloperInput, PrimaryGameCamera, UiInputRouting};
 
 use super::{
     contract::{CaptureStatus, MenuIntent, MovementMode, Overlay, Panel, SaveStatus, WorldKind},
     movement_view,
+    routing::PlayInput,
+    settings_view,
 };
 
 #[derive(Component)]
@@ -92,12 +96,14 @@ pub(super) fn button_intents(
     windows: Query<&Window, With<PrimaryWindow>>,
     game_camera: Query<&Camera, With<PrimaryGameCamera>>,
     overlay: Option<Res<Overlay>>,
+    controls: (Res<Controls>, Res<PlayInput>, Res<ControlConfig>),
     developer: Option<Res<UiInputRouting>>,
     mut intents: MessageWriter<MenuIntent>,
 ) {
     let Ok((mut context, mut input, mut output, font)) = contexts.single_mut() else {
         return;
     };
+    let (controls, play, config) = controls;
     let ctx = context.get_mut();
     let mut raw_input = input.take();
     let zoom = ctx.zoom_factor();
@@ -113,6 +119,15 @@ pub(super) fn button_intents(
         egui::Pos2::ZERO,
         egui::vec2(window_size.x, window_size.y),
     ));
+    if play.settings.busy() {
+        // 捕获读取 Bevy 的物理键沿；同一个键不再驱动 egui 的焦点和按钮。
+        raw_input.events.retain(|event| {
+            !matches!(
+                event,
+                egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_)
+            )
+        });
+    }
     let output_frame = ctx.run_ui(raw_input, |root| {
         let Some(overlay) = overlay.as_deref() else {
             return;
@@ -130,9 +145,17 @@ pub(super) fn button_intents(
             {
                 draw_crosshair(ctx, game_viewport(ctx, camera));
             }
-            draw_hud(ctx, overlay, font.0);
+            draw_hud(ctx, overlay, &controls.0, font.0);
         } else {
-            draw_panel(root.ctx(), overlay, font.0, &mut intents);
+            draw_panel(
+                root.ctx(),
+                overlay,
+                &controls.0,
+                &play,
+                &config,
+                font.0,
+                &mut intents,
+            );
         }
     });
     **output = Some(output_frame);
@@ -165,18 +188,21 @@ fn draw_crosshair(ctx: &egui::Context, viewport: egui::Rect) {
     }
 }
 
-fn draw_hud(ctx: &egui::Context, overlay: &Overlay, cjk: bool) {
+fn draw_hud(ctx: &egui::Context, overlay: &Overlay, bindings: &Bindings, cjk: bool) {
     egui::Area::new(egui::Id::new("player_hud"))
         .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -20.0))
         .interactable(false)
         .show(ctx, |ui| {
-            draw_status_text(ui, overlay, cjk);
+            draw_status_text(ui, overlay, bindings, cjk);
         });
 }
 
 fn draw_panel(
     ctx: &egui::Context,
     overlay: &Overlay,
+    bindings: &Bindings,
+    play: &PlayInput,
+    config: &ControlConfig,
     cjk: bool,
     intents: &mut MessageWriter<MenuIntent>,
 ) {
@@ -192,9 +218,19 @@ fn draw_panel(
             ui.heading(title);
             ui.add_space(8.0);
             match overlay.panel {
-                Panel::Menu => draw_menu(ui, overlay, cjk, intents),
-                Panel::Help => draw_help(ui, overlay.movement, cjk, intents),
-                Panel::ConfirmRestart => draw_restart_confirmation(ui, overlay, cjk, intents),
+                Panel::Menu => draw_menu(ui, overlay, bindings, cjk, intents),
+                Panel::Help => draw_help(ui, overlay.movement, bindings, cjk, intents),
+                Panel::Settings => settings_view::draw(
+                    ui,
+                    bindings,
+                    &play.settings,
+                    config.load_issue(),
+                    cjk,
+                    intents,
+                ),
+                Panel::ConfirmRestart => {
+                    draw_restart_confirmation(ui, overlay, bindings, cjk, intents);
+                }
                 Panel::Status => draw_status(ui, overlay, cjk, intents),
                 Panel::Closed => {}
             }
@@ -204,14 +240,18 @@ fn draw_panel(
 fn draw_menu(
     ui: &mut egui::Ui,
     overlay: &Overlay,
+    bindings: &Bindings,
     cjk: bool,
     intents: &mut MessageWriter<MenuIntent>,
 ) {
-    draw_status_text(ui, overlay, cjk);
+    draw_status_text(ui, overlay, bindings, cjk);
     if menu_button(ui, label(cjk, "继续游戏", "Resume")) {
         intents.write(MenuIntent::Resume);
     }
     movement_view::switch_button(ui, overlay, cjk, intents);
+    if menu_button(ui, label(cjk, "操作设置", "Control settings")) {
+        intents.write(MenuIntent::Settings);
+    }
     if menu_button(ui, label(cjk, "操作说明", "Controls")) {
         intents.write(MenuIntent::Help);
     }
@@ -227,27 +267,20 @@ fn draw_menu(
 fn draw_help(
     ui: &mut egui::Ui,
     movement: MovementMode,
+    bindings: &Bindings,
     cjk: bool,
     intents: &mut MessageWriter<MenuIntent>,
 ) {
     egui::ScrollArea::vertical()
         .max_height(420.0)
         .show(ui, |ui| {
-            for (action, chinese, english) in HELP_ROWS {
-                let available = match action {
-                    Action::Jump => movement == MovementMode::Walking,
-                    Action::Ascend | Action::Descend | Action::Boost => {
-                        movement == MovementMode::FreeFlight
-                    }
-                    _ => true,
-                };
-                if !available {
-                    continue;
+            for &action in Action::ALL {
+                if action.available_in_game(movement == MovementMode::Walking) {
+                    ui.horizontal(|ui| {
+                        ui.label(bindings.hint(action, cjk));
+                        ui.label(action.label(cjk));
+                    });
                 }
-                ui.horizontal(|ui| {
-                    ui.label(action_hint(action, cjk));
-                    ui.label(label(cjk, chinese, english));
-                });
             }
         });
     if menu_button(ui, label(cjk, "返回", "Back")) {
@@ -258,15 +291,20 @@ fn draw_help(
 fn draw_restart_confirmation(
     ui: &mut egui::Ui,
     overlay: &Overlay,
+    bindings: &Bindings,
     cjk: bool,
     intents: &mut MessageWriter<MenuIntent>,
 ) {
     if let Some(notice) = notice_text(overlay.notice.as_deref(), cjk) {
-        ui.label(if cjk {
-            notice
+        if cjk {
+            ui.label(notice);
         } else {
-            "Review the restart notice, then confirm or cancel."
-        });
+            ui.label(format!(
+                "{} to confirm / {} to cancel",
+                bindings.hint(Action::Confirm, cjk),
+                bindings.hint(Action::Menu, cjk)
+            ));
+        }
     }
     if menu_button(ui, label(cjk, "确认重开", "Confirm restart")) {
         intents.write(MenuIntent::ConfirmRestart);
@@ -341,50 +379,20 @@ fn panel_title(panel: Panel, cjk: bool) -> &'static str {
     match panel {
         Panel::Menu => label(cjk, "游戏菜单", "Game menu"),
         Panel::Help => label(cjk, "操作说明", "Controls"),
+        Panel::Settings => label(cjk, "操作设置", "Control settings"),
         Panel::ConfirmRestart => label(cjk, "重开世界", "Restart world"),
         Panel::Status => label(cjk, "当前状态", "Status"),
         Panel::Closed => "",
     }
 }
 
-const HELP_ROWS: [(Action, &str, &str); 14] = [
-    (Action::Forward, "前进", "Forward"),
-    (Action::Backward, "后退", "Backward"),
-    (Action::StrafeLeft, "左移", "Strafe left"),
-    (Action::StrafeRight, "右移", "Strafe right"),
-    (Action::Tool(ToolIntent::Attack), "攻击", "Attack"),
-    (Action::Tool(ToolIntent::Use), "使用", "Use"),
-    (Action::Menu, "菜单", "Menu"),
-    (Action::Restart, "重开", "Restart"),
-    (Action::SelectCell, "选择单格工具", "Select cell tool"),
-    (Action::SelectSmooth, "选择平滑工具", "Select smooth tool"),
-    (Action::Jump, "跳跃", "Jump"),
-    (Action::Ascend, "上升", "Ascend"),
-    (Action::Descend, "下降", "Descend"),
-    (Action::Boost, "加速", "Boost"),
-];
-
-fn action_hint(action: Action, cjk: bool) -> &'static str {
-    let hint = action.hint();
-    if cjk {
-        return hint;
-    }
-    match hint {
-        "鼠标左键" => "Left mouse",
-        "鼠标右键" => "Right mouse",
-        "鼠标中键" => "Middle mouse",
-        "鼠标键" => "Mouse button",
-        "按键" => "Key",
-        _ => hint,
-    }
-}
-
-fn draw_status_text(ui: &mut egui::Ui, overlay: &Overlay, cjk: bool) {
+fn draw_status_text(ui: &mut egui::Ui, overlay: &Overlay, bindings: &Bindings, cjk: bool) {
     if let Some(notice) = movement_view::notice(overlay.movement_switch, cjk) {
         ui.label(notice);
     }
     if overlay.save.retry_available() {
         ui.label(save_failure_message(cjk));
+        ui.label(bindings.hint(Action::RetrySave, cjk));
         return;
     }
     if overlay.capture == CaptureStatus::Awaiting {
@@ -413,10 +421,10 @@ fn draw_status_text(ui: &mut egui::Ui, overlay: &Overlay, cjk: bool) {
         ui.label(tool_label(overlay, cjk));
     });
     ui.horizontal_wrapped(|ui| {
-        ui.label(action_hint(Action::Tool(ToolIntent::Attack), cjk));
+        ui.label(bindings.hint(Action::Attack, cjk));
         ui.label(label(cjk, "攻击", "Attack"));
         ui.label("/");
-        ui.label(action_hint(Action::Tool(ToolIntent::Use), cjk));
+        ui.label(bindings.hint(Action::Use, cjk));
         ui.label(label(cjk, "使用", "Use"));
     });
     if let Some(notice) = notice_text(overlay.notice.as_deref(), cjk) {
@@ -512,7 +520,10 @@ mod tests {
 
     fn menu_app(overlay: Overlay) -> (App, Entity) {
         let mut app = App::new();
-        app.add_message::<MenuIntent>()
+        app.init_resource::<Controls>()
+            .init_resource::<PlayInput>()
+            .init_resource::<ControlConfig>()
+            .add_message::<MenuIntent>()
             .insert_resource(overlay)
             .init_resource::<SeenIntents>()
             .add_systems(
@@ -587,6 +598,44 @@ mod tests {
         assert_eq!(app.world().resource::<SeenIntents>().0, [MenuIntent::Help]);
     }
 
+    // 设置入口、指定槽位和恢复默认都通过实际离屏按钮发送明确意图。
+    #[test]
+    fn settings_buttons_send_the_selected_binding_operation() {
+        use super::super::control_settings::{ControlIntent, Slot, Target};
+
+        let (mut app, camera) = menu_app(Overlay {
+            panel: Panel::Menu,
+            ..default()
+        });
+        click_menu_button(&mut app, camera, "Control settings");
+        assert_eq!(
+            app.world().resource::<SeenIntents>().0,
+            [MenuIntent::Settings]
+        );
+
+        let (mut app, camera) = menu_app(Overlay {
+            panel: Panel::Settings,
+            ..default()
+        });
+        let forward = app
+            .world()
+            .resource::<Controls>()
+            .0
+            .hint(Action::Forward, false);
+        click_menu_button(&mut app, camera, &forward);
+        click_menu_button(&mut app, camera, "Restore defaults");
+        assert_eq!(
+            app.world().resource::<SeenIntents>().0,
+            [
+                MenuIntent::Control(ControlIntent::Capture(Slot {
+                    action: Action::Forward,
+                    target: Target::Replace(0)
+                })),
+                MenuIntent::Control(ControlIntent::Reset),
+            ]
+        );
+    }
+
     // 同一模式按钮在等待宿主时仍显示，但点击不发送第二条切换请求。
     #[test]
     fn movement_button_only_sends_an_intent_when_ready() {
@@ -616,7 +665,10 @@ mod tests {
         use devtools::UiInputCapture;
 
         let mut app = App::new();
-        app.add_message::<MenuIntent>()
+        app.init_resource::<Controls>()
+            .init_resource::<PlayInput>()
+            .init_resource::<ControlConfig>()
+            .add_message::<MenuIntent>()
             .init_resource::<Overlay>()
             .init_resource::<UiInputRouting>()
             .add_systems(PreUpdate, (button_intents, discard_texture_deltas).chain());
@@ -715,35 +767,47 @@ mod tests {
             .collect()
     }
 
-    // 操作说明覆盖菜单要求的所有行动，且攻击意图保持攻击语义。
+    // 离屏操作说明读取已生效键位，并按当前运行方式显示动作。
     #[test]
-    fn help_lists_all_actions_and_keeps_attack_semantics() {
-        for expected in [
-            "Forward",
-            "Backward",
-            "Strafe left",
-            "Strafe right",
-            "Attack",
-            "Use",
-            "Menu",
-            "Restart",
-            "Select cell tool",
-            "Select smooth tool",
-            "Jump",
-            "Ascend",
-            "Descend",
-            "Boost",
-        ] {
-            assert!(HELP_ROWS.iter().any(|(_, _, english)| *english == expected));
+    fn help_uses_current_bindings_and_movement_mode() {
+        let (mut app, camera) = menu_app(Overlay {
+            panel: Panel::Help,
+            movement: MovementMode::Walking,
+            ..default()
+        });
+        let mut controls = app.world_mut().resource_mut::<Controls>();
+        controls.0 = controls
+            .0
+            .replacing(
+                Action::Attack,
+                &[player_controls::Trigger::Key(KeyCode::KeyX)],
+            )
+            .unwrap();
+        app.update();
+        let output = app
+            .world()
+            .get::<EguiFullOutput>(camera)
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        for expected in ["Jump", "Attack", "X"] {
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|shape| text_rect(&shape.shape, expected).is_some()),
+                "未绘制 {expected}"
+            );
         }
-        assert!(HELP_ROWS.iter().any(|(action, _, english)| {
-            *action == Action::Tool(ToolIntent::Attack) && *english == "Attack"
-        }));
-        assert!(
-            !HELP_ROWS
-                .iter()
-                .any(|(_, _, english)| english.contains("Mine"))
-        );
+        for removed in ["Ascend", "Left mouse"] {
+            assert!(
+                !output
+                    .shapes
+                    .iter()
+                    .any(|shape| text_rect(&shape.shape, removed).is_some()),
+                "绘制了 {removed}"
+            );
+        }
     }
 
     // 保存失败状态同时提示重试路径，避免错误状态只留下退出操作。

@@ -11,8 +11,9 @@ use voxel::Lookup;
 
 use super::{
     headless::APPLICATION_RUN,
+    input_events::{press_right, tap},
     lifecycle_support::{await_mode, await_position, lifecycle_options},
-    smooth_edit::{aim_at_seam, presentation, press_right, tap},
+    smooth_edit::{aim_at_seam, presentation},
     world_switch_gpu::{FramePixels, RestartGpu, mesh_is_uploaded},
 };
 use crate::{runtime::ClientRuntime, world_switch::WorldSwitch};

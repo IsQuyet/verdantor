@@ -9,6 +9,7 @@ use bevy::{
     window::{ClosingWindow, PrimaryWindow, WindowCloseRequested, close_when_requested},
 };
 use devtools::ProjectGameInput;
+use player_controls::{Action, Bindings};
 use render::{NaturalScene, SceneLimits, SceneRetirement, ShadingMode, TerrainResources};
 use replica::ClientSession;
 use terrain_display::{NaturalDisplay, NaturalView};
@@ -16,7 +17,7 @@ use terrain_display::{NaturalDisplay, NaturalView};
 use crate::{
     config::{Options, SCENE_ASSET_BYTES},
     connection::ConnectedClient,
-    controls::Action,
+    controls::{self, Controls},
     input::GameInputPolicy,
     limits::{RESTART_LOAD_TIMEOUT, SCENE_RETIREMENT_BUDGET},
     runtime::{ClientRuntime, SceneAssetResources},
@@ -81,26 +82,24 @@ pub(crate) enum WorldSwitch {
 }
 
 impl WorldSwitch {
-    pub(crate) fn notice(&self, persistent: bool) -> Option<Cow<'_, str>> {
-        let notice = match self {
+    pub(crate) fn notice(&self, persistent: bool, bindings: &Bindings) -> Option<Cow<'_, str>> {
+        let exit = |status| world_switch_notice::exit(status, bindings);
+        Some(match self {
             Self::Active => return None,
-            Self::Confirming => return Some(world_switch_notice::confirmation(persistent)),
-            Self::Flushing(FlushIntent::Restart) => "正在保存并重开存档 — 请稍候",
-            Self::Flushing(FlushIntent::Exit) => "正在保存并退出 — 请稍候",
+            Self::Confirming => world_switch_notice::confirmation(persistent, bindings),
+            Self::Flushing(FlushIntent::Restart) => "正在保存并重开存档 — 请稍候".into(),
+            Self::Flushing(FlushIntent::Exit) => "正在保存并退出 — 请稍候".into(),
             Self::Flushing(FlushIntent::ExitError) => {
-                "客户端故障，正在保存已生效修改后退出 — 请稍候"
+                "客户端故障，正在保存已生效修改后退出 — 请稍候".into()
             }
             Self::Retiring(retiring) => match &retiring.outcome {
-                Ok(_) => return Some(world_switch_notice::exit("正在关闭旧世界")),
-                Err(reason) => return Some(world_switch_notice::failure(reason)),
+                Ok(_) => exit("正在关闭旧世界"),
+                Err(reason) => world_switch_notice::failure(reason, bindings),
             },
-            Self::Retired(_) | Self::Starting => {
-                return Some(world_switch_notice::exit("正在启动新世界"));
-            }
-            Self::Loading { .. } => return Some(world_switch_notice::exit("正在加载新世界")),
-            Self::Failed { reason, .. } => return Some(world_switch_notice::failure(reason)),
-        };
-        Some(Cow::Borrowed(notice))
+            Self::Retired(_) | Self::Starting => exit("正在启动新世界"),
+            Self::Loading { .. } => exit("正在加载新世界"),
+            Self::Failed { reason, .. } => world_switch_notice::failure(reason, bindings),
+        })
     }
 }
 
@@ -179,17 +178,18 @@ fn transition(world: &mut World) {
         );
     let phase = world.resource::<WorldSwitch>();
     let policy = *world.resource::<GameInputPolicy>();
-    let keys = world.resource::<ButtonInput<KeyCode>>();
-    let open = open || (policy.shortcuts && Action::Restart.key_pressed(keys));
+    let keys = Some(world.resource::<ButtonInput<KeyCode>>());
+    let bindings = &world.resource::<Controls>().0;
+    let open = open || (policy.shortcuts && bindings.just_pressed(Action::Restart, keys, None));
     if matches!(phase, WorldSwitch::Active) && !confirmed && !open {
         return;
     }
     if window_exit_requested(world) {
         return;
     }
-    if cancelled || (policy.window_focused() && Action::Menu.key_pressed(keys)) {
+    if cancelled || (policy.allows_menu_key() && bindings.just_pressed(Action::Menu, keys, None)) {
         if matches!(phase, WorldSwitch::Confirming) {
-            Action::Menu.clear_key_press(&mut world.resource_mut::<ButtonInput<KeyCode>>());
+            controls::consume_menu(world);
             *world.resource_mut::<WorldSwitch>() = WorldSwitch::Active;
         }
         return;
@@ -199,7 +199,9 @@ fn transition(world: &mut World) {
         WorldSwitch::Active if open && !world.resource::<ClientRuntime>().smoke_active() => {
             Some(WorldSwitch::Confirming)
         }
-        WorldSwitch::Confirming if policy.shortcuts && Action::Confirm.key_pressed(keys) => {
+        WorldSwitch::Confirming
+            if policy.shortcuts && bindings.just_pressed(Action::Confirm, keys, None) =>
+        {
             begin_confirmed(world)
         }
         WorldSwitch::Retired(mode) => {
@@ -235,10 +237,7 @@ fn begin_confirmed(world: &mut World) -> Option<WorldSwitch> {
             world.get_resource_mut::<crate::edit_interaction::EditInteractionState>()
         {
             edit.record_save_fault(fault.to_string(), false);
-            edit.set_status(format!(
-                "存在未落盘保存故障，请先按 {} 重试保存",
-                Action::RetrySave.hint()
-            ));
+            edit.set_status("存在未落盘保存故障，请先重试保存".to_owned());
         }
         return Some(WorldSwitch::Active);
     }

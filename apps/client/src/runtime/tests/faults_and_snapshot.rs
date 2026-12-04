@@ -194,6 +194,7 @@ fn flow_snapshot_distinguishes_absent_projection_and_terminal_states() {
 fn a_receive_protocol_failure_ends_the_application_without_replacing_the_session() {
     let (mut app, mut server, _frame) = demand_app(128);
     let original = app.world().resource::<ClientSession>().id();
+    app.init_resource::<crate::controls::Controls>();
     app.init_resource::<crate::input::GameInputPolicy>();
     app.init_resource::<ButtonInput<KeyCode>>();
     app.add_systems(Update, monitor.after(ClientSet::Send));

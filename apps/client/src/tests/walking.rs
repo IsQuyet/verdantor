@@ -32,8 +32,9 @@ use crate::{
 
 use super::{
     headless::{APPLICATION_RUN, headless_integrated},
+    input_events::{press_left, tap},
     lifecycle_support::{LIFECYCLE_WAIT, lifecycle_options, wait_state},
-    smooth_edit::{advance_until, camera, presentation, press_left, tap},
+    smooth_edit::{advance_until, camera, presentation},
     waiting::{WaitGuard, WaitState},
 };
 
@@ -397,7 +398,7 @@ fn walking_edits_from_the_authoritative_character_eye() {
     advance_until(&mut app, "行走会话拒绝相机眼位", |world| {
         let state = world.resource::<EditInteractionState>();
         state
-            .title_suffix(false)?
+            .title_suffix(false, &player_controls::Bindings::default())?
             .contains("拒绝：内容非法")
             .then_some(())
     });

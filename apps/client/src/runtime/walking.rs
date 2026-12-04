@@ -8,6 +8,7 @@ use bevy::prelude::*;
 use character::{Pose, WalkIntent};
 use mesh::{InteractionGeometry, InteractionScratch, MeshError};
 use net::{MotionRejection, MovementSwitchOutcome, SessionId};
+use player_controls::{Action, Bindings};
 use query::TerrainChunk;
 use replica::{ClientSession, ConfirmedView, ConnectionStatus, MotionReplay, SyncState};
 use space::ChunkKey;
@@ -15,7 +16,7 @@ use voxel::Lookup;
 
 use crate::{
     camera::{CameraFrame, FlyCamera},
-    controls::Action,
+    controls::Controls,
     input::GameInputPolicy,
     walk,
     world_switch::{self, WorldSwitch},
@@ -173,17 +174,12 @@ impl Walking {
 }
 
 fn intent(
-    mut pressed: impl FnMut(KeyCode) -> bool,
+    mut active: impl FnMut(Action) -> bool,
     yaw: f32,
 ) -> Result<Option<WalkIntent>, character::MoveError> {
-    let forward = f32::from(
-        i8::from(Action::Forward.any_key(&mut pressed))
-            - i8::from(Action::Backward.any_key(&mut pressed)),
-    );
-    let right = f32::from(
-        i8::from(Action::StrafeRight.any_key(&mut pressed))
-            - i8::from(Action::StrafeLeft.any_key(&mut pressed)),
-    );
+    let forward = f32::from(i8::from(active(Action::Forward)) - i8::from(active(Action::Backward)));
+    let right =
+        f32::from(i8::from(active(Action::StrafeRight)) - i8::from(active(Action::StrafeLeft)));
     let axes = Vec2::new(right, -forward);
     if axes == Vec2::ZERO {
         return Ok(None);
@@ -198,24 +194,33 @@ fn intent(
     .map(Some)
 }
 
-fn sample(keys: &ButtonInput<KeyCode>, rotation: Quat) -> Result<Sample, character::MoveError> {
+fn sample(
+    bindings: &Bindings,
+    keys: &ButtonInput<KeyCode>,
+    rotation: Quat,
+) -> Result<Sample, character::MoveError> {
     let (yaw, _, _) = rotation.to_euler(EulerRot::YXZ);
-    let held = intent(|key| keys.pressed(key), yaw)?;
-    // Bevy 可在一帧内同时报告下沿和上沿；保留已经松开的短按。
-    let tapped = |key| !keys.pressed(key) && keys.just_pressed(key) && keys.just_released(key);
+    let is_held = |action| bindings.any_key(action, |key| keys.pressed(key));
+    let held = intent(is_held, yaw)?;
+    // 同帧松开的短按可以加入方向；同一动作已有任一键按住时无需再排短按。
     let mut has_tap = false;
     let tap = intent(
-        |key| {
-            let tap = tapped(key);
-            has_tap |= tap;
-            keys.pressed(key) || tap
+        |action| {
+            if is_held(action) {
+                return true;
+            }
+            let tapped = bindings.any_key(action, |key| {
+                keys.just_pressed(key) && keys.just_released(key)
+            });
+            has_tap |= tapped;
+            tapped
         },
         yaw,
     )?;
     Ok(Sample {
         held,
         tap: tap.filter(|_| has_tap),
-        jump: Action::Jump.key_pressed(keys),
+        jump: bindings.just_pressed(Action::Jump, Some(keys), None),
     })
 }
 
@@ -279,7 +284,11 @@ pub(super) fn drive(
     mut session: ResMut<'_, ClientSession>,
     time: Res<'_, Time>,
     keys: Res<'_, ButtonInput<KeyCode>>,
-    (policy, phase): (Res<'_, GameInputPolicy>, Option<Res<'_, WorldSwitch>>),
+    (policy, phase, controls): (
+        Res<'_, GameInputPolicy>,
+        Option<Res<'_, WorldSwitch>>,
+        Res<'_, Controls>,
+    ),
     mut frame: ResMut<'_, CameraFrame>,
     mut camera: Single<'_, '_, &mut Transform, With<FlyCamera>>,
 ) {
@@ -294,7 +303,7 @@ pub(super) fn drive(
         return;
     }
     let input = if policy.into_inner().movement {
-        match sample(keys.into_inner(), camera.rotation) {
+        match sample(&controls.into_inner().0, keys.into_inner(), camera.rotation) {
             Ok(input) => Some(input),
             Err(error) => {
                 runtime.fail(format!("角色输入无效：{error}"));
@@ -330,6 +339,28 @@ mod tests {
     };
 
     use super::*;
+
+    // 同方向的备用键短按保持现有持续移动，不额外排步，也不依赖绑定顺序。
+    #[test]
+    fn tapping_an_alternate_key_does_not_repeat_a_held_direction() {
+        use player_controls::Trigger::Key;
+
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::KeyW);
+        keys.press(KeyCode::KeyE);
+        keys.release(KeyCode::KeyE);
+        for pair in [
+            [KeyCode::KeyE, KeyCode::KeyW],
+            [KeyCode::KeyW, KeyCode::KeyE],
+        ] {
+            let bindings = Bindings::default()
+                .replacing(Action::Forward, &pair.map(Key))
+                .unwrap();
+            let input = sample(&bindings, &keys, Quat::IDENTITY).unwrap();
+            assert!(input.held.is_some());
+            assert!(input.tap.is_none());
+        }
+    }
 
     // Bevy 同帧投影的移动和跳跃短按合成一个未来槽，后续空输入不重发。
     #[test]
@@ -367,6 +398,7 @@ mod tests {
         ] {
             app.update();
             let input = sample(
+                &Bindings::default(),
                 app.world().resource::<ButtonInput<KeyCode>>(),
                 Quat::IDENTITY,
             )
@@ -389,10 +421,18 @@ mod tests {
     fn holding_space_only_requests_jump_on_the_press_edge() {
         let mut keys = ButtonInput::<KeyCode>::default();
         keys.press(KeyCode::Space);
-        assert!(sample(&keys, Quat::IDENTITY).unwrap().jump);
+        assert!(
+            sample(&Bindings::default(), &keys, Quat::IDENTITY)
+                .unwrap()
+                .jump
+        );
         keys.clear_just_pressed(KeyCode::Space);
         keys.press(KeyCode::Space);
         assert!(keys.pressed(KeyCode::Space));
-        assert!(!sample(&keys, Quat::IDENTITY).unwrap().jump);
+        assert!(
+            !sample(&Bindings::default(), &keys, Quat::IDENTITY)
+                .unwrap()
+                .jump
+        );
     }
 }

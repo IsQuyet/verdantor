@@ -24,12 +24,13 @@ use crate::{
 
 use super::{
     headless::{APPLICATION_RUN, headless_integrated},
+    input_events::{press_left, tap},
     lifecycle_support::{await_position, lifecycle_options},
-    smooth_edit::{advance_until, camera, presentation, press_left, tap},
+    smooth_edit::{advance_until, camera, presentation},
     walking_saved::{BACKSTOP, aim, cell, edit_applied, pick, pos, prepare_save, settled_spawn},
 };
 
-fn fixture_camera(app: &mut App) {
+pub(super) fn fixture_camera(app: &mut App) {
     let point = pos([-6, 22, 8]);
     let frame = Frame::from(ChunkKey::containing(point));
     app.world_mut().resource_mut::<CameraFrame>().0 = frame;
@@ -49,7 +50,7 @@ fn fixture_camera(app: &mut App) {
     ));
 }
 
-fn menu_intent(app: &mut App, intent: MenuIntent) {
+pub(super) fn menu_intent(app: &mut App, intent: MenuIntent) {
     app.world_mut().write_message(intent);
     app.update();
 }

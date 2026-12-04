@@ -5,6 +5,7 @@ mod camera;
 mod capture;
 mod config;
 mod connection;
+mod control_config;
 mod controls;
 mod diagnostics;
 mod edit_interaction;
@@ -52,15 +53,27 @@ fn launch() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     let Some(options) = config::Options::parse(args)? else {
-        use controls::Action;
-        use edit_tool::ToolIntent;
+        use player_controls::{Action, Bindings};
 
-        let attack = Action::Tool(ToolIntent::Attack).hint();
-        let use_tool = Action::Tool(ToolIntent::Use).hint();
-        let menu = Action::Menu.hint();
-        let restart = Action::Restart.hint();
-        let confirm = Action::Confirm.hint();
-        let jump = Action::Jump.hint();
+        let bindings = Bindings::default();
+        let hint = |action| bindings.hint(action, true);
+        let [attack, use_tool, menu, restart, confirm, jump] = [
+            Action::Attack,
+            Action::Use,
+            Action::Menu,
+            Action::Restart,
+            Action::Confirm,
+            Action::Jump,
+        ]
+        .map(hint);
+        let movement = [
+            Action::Forward,
+            Action::StrafeLeft,
+            Action::Backward,
+            Action::StrafeRight,
+        ]
+        .map(hint)
+        .join(" / ");
         println!(
             "Verdantor\n\
              用法：verdantor [--pack <内容包目录>]... [--content <编译产物>] [--world <存档目录>] [--walk] [--mesher <{}>] [--shading <{}>] [--smoke-frames <正整数>] [--smoke-image <输出.png>] [--smoke-scenario <stationary|fly-switch>] [--view-distance <米数>] [--diagnostics] [--diagnostics-report <输出.json>] [--debug-ui]\n\
@@ -78,7 +91,7 @@ fn launch() -> Result<(), Box<dyn Error>> {
              --debug-ui 启动时打开可停靠开发工作区，默认关闭，F3 切换。Esc 先交给弹层或键盘焦点，再关闭工作区，最后退出游戏。Panels 菜单重开标签，Workspace 菜单重置布局。\n\
              调试工作区需要 devtools feature，默认构建已启用。冒烟模式不安装工作区，不能同时使用 --debug-ui，避免 UI 像素干扰网格回读验收。\n\
              冒烟每阶段最多等待 120s，该终止边界不是性能目标，也不代表长期稳定。冒烟期间禁用手动相机与模式输入，Esc 仍可退出。\n\
-             点击游戏画面接管鼠标，WASD 移动，移动鼠标转向。{attack}攻击，{use_tool}使用；{menu} 打开游戏菜单。\n\
+             默认操作：点击游戏画面接管鼠标，{movement} 移动，移动鼠标转向。{attack}攻击，{use_tool}使用；{menu} 打开游戏菜单。\n\
              默认以自由飞行开始，游戏菜单可切换行走与飞行。--walk 选择以行走开始，{jump} 跳跃；可与 --world 同用，不能与 --smoke-frames 同用。\n\
              {restart} 重开世界，{confirm} 确认，{menu} 取消。\n\
              当前支持单格及平滑地形工具与本地世界存档。",

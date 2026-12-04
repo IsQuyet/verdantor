@@ -7,6 +7,7 @@ enum PrimaryInputFocus {
     Unavailable,
     Unfocused,
     Focused,
+    Settings,
 }
 
 /// 游戏输入的最终路由结果。窗口焦点与可选 UI 捕获由同一个系统投影。
@@ -21,12 +22,21 @@ pub(crate) struct GameInputPolicy {
 impl GameInputPolicy {
     /// 全局退出等操作不依赖游戏区悬停或 UI 组件是否成功创建。
     pub(crate) fn window_focused(self) -> bool {
-        self.focus == PrimaryInputFocus::Focused
+        matches!(
+            self.focus,
+            PrimaryInputFocus::Focused | PrimaryInputFocus::Settings
+        )
+    }
+
+    /// 设置界面和释放守卫对全局菜单键同样有优先权。
+    pub(crate) fn allows_menu_key(self) -> bool {
+        self.window_focused() && self.focus != PrimaryInputFocus::Settings
     }
 }
 
 pub(crate) fn install(app: &mut App) {
-    app.init_resource::<GameInputPolicy>()
+    app.init_resource::<crate::controls::Controls>()
+        .init_resource::<GameInputPolicy>()
         .init_resource::<UiInputRouting>()
         .add_systems(
             PreUpdate,
@@ -53,6 +63,11 @@ fn project_game_input(
         });
     *policy = match play {
         Some(play) => {
+            let focus = if focus == PrimaryInputFocus::Focused && play.settings_owns_keys() {
+                PrimaryInputFocus::Settings
+            } else {
+                focus
+            };
             let active = focus == PrimaryInputFocus::Focused && play.accepting;
             GameInputPolicy {
                 focus,
