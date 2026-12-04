@@ -34,6 +34,7 @@ use super::{
         input_events::{press_left, tap},
         smooth_edit::presentation,
     },
+    walking_etw::{self, CaptureWindow},
     walking_start::{self, PreparedStart, START_TOLERANCE_METRES},
     walking_taps::sample_taps,
 };
@@ -144,7 +145,7 @@ fn verify_pair(first: &Route, second: &Route) -> Result<(), String> {
 
 fn measure(app: &mut App, frame_hz: u32, edits: bool) -> Result<Route, String> {
     let mut clock = FrameClock::new();
-    let cold = load(app, &mut clock, 60, None)?;
+    let cold = load(app, &mut clock, 60, None, None)?;
     let start = walking_start::prepare(app, &mut clock, cold)?;
     let warm = start.warm;
     let (release, frames, held) = traverse(app, &mut clock, warm, frame_hz)?;
@@ -184,6 +185,7 @@ fn load(
     clock: &mut FrameClock,
     frame_hz: u32,
     saved: Option<CommitPoint>,
+    recording: Option<&CaptureWindow>,
 ) -> Result<MotionPose, String> {
     let start = Instant::now();
     let mut playable = false;
@@ -209,14 +211,19 @@ fn load(
                 playable = true;
                 tracing::info!(target: "verdantor::profiling", tick = state.tick.get(),
                     run = ?state.terrain_at.run(), render_device = false, "profiling.walk.reopen_playable");
+                if let Some(recording) = recording
+                    && let Err(error) = recording.finish()
+                {
+                    return Some(Err(error));
+                }
             }
             let inventory = settled_memory_inventory(app)?;
             tracing::info!(target: "verdantor::profiling", elapsed_ms = millis(start.elapsed()),
             input_chunks = inventory.confirmed_chunks, display_records = inventory.records,
             reopened = saved.is_some(), render_device = false, "profiling.walk.ready");
-            Some(state)
+            Some(Ok(state))
         },
-    )?;
+    )??;
     if saved.is_some() && !playable {
         return Err("F8 后完整视距已恢复，但没有观察到可行走状态".to_owned());
     }
@@ -314,6 +321,7 @@ fn edit_and_reopen(app: &mut App, clock: &mut FrameClock, frame_hz: u32) -> Resu
         |app| saved_edit(app.world(), before, target),
     )?;
     tracing::info!(target: "verdantor::profiling", elapsed_ms = millis(started.elapsed()), commit = saved.seq().value(), "profiling.walk.edit_saved");
+    let recording = CaptureWindow::request(app, clock, frame_hz)?;
     let started = Instant::now();
     {
         let _frame = tracing::info_span!(target: "verdantor::profiling", "app.cpu.frame").entered();
@@ -325,12 +333,15 @@ fn edit_and_reopen(app: &mut App, clock: &mut FrameClock, frame_hz: u32) -> Resu
     ) {
         return Err("F8 未进入重开确认".to_owned());
     }
+    if recording.is_some() {
+        walking_etw::anchor("confirm")?;
+    }
     {
         let _frame = tracing::info_span!(target: "verdantor::profiling", "app.cpu.frame").entered();
         tracing::info!(target: "verdantor::profiling", "profiling.walk.reopen_confirmed");
         tap(app, KeyCode::Enter, Key::Enter);
     }
-    let reopened = load(app, clock, frame_hz, Some(saved))?;
+    let reopened = load(app, clock, frame_hz, Some(saved), recording.as_ref())?;
     if !removed(app.world(), target) || reopened.terrain_at.run().world != saved.run().world {
         return Err("F8 后世界身份或已保存样本不符".to_owned());
     }
