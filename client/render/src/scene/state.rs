@@ -92,6 +92,16 @@ impl NaturalScene {
         }
     }
 
+    /// 来访已安装的场景条目所持有的来源，包含已采用的空几何结果。
+    ///
+    /// 打包任务、未安装成品和退役批次分别持有资源，不在本目录内。
+    #[cfg(feature = "memory-inventory")]
+    pub fn visit_installed_sources<'a>(&'a self, mut visit: impl FnMut(&'a SourceManifest)) {
+        for entry in self.entries.values() {
+            visit(&entry.sources);
+        }
+    }
+
     /// 在渲染提取前隐藏旧地形，将此场景及剩余资产的清理责任交给退役流程。
     pub fn begin_retirement(mut self, commands: &mut Commands<'_, '_>) -> SceneRetirement {
         if let Some(root) = self.root {
