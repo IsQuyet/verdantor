@@ -1,5 +1,5 @@
 use content::QuarterTurn;
-use mesh::{ContactScratch, MeshError, NaturalMethod, NaturalVertex, contact_surface};
+use mesh::{ContactScratch, MeshError, NaturalMethod, contact_surface};
 
 use super::super::fixtures::{Placed, TURNS, root};
 use super::oracle::{
@@ -151,7 +151,6 @@ fn non_binary_box_intersections_preserve_positions_without_reconstructing_from_f
         (f64::from(cut.cell()[0]) + 0.5 + cut.fraction()[0]).to_bits(),
         cut.position()[0].to_bits()
     );
-    assert_eq!(size_of::<NaturalVertex>(), 96);
 }
 
 // 极薄但可表示的剩余自然片不能因面积平方下溢被吞掉。

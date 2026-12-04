@@ -20,19 +20,17 @@ pub enum NaturalMethod {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NaturalVertex {
     position: [f64; 3],
-    pub(crate) fraction: [f64; 3],
-    pub(crate) normal: Option<[f64; 3]>,
-    pub(crate) cell: [i32; 3],
+    fraction: [f64; 3],
+    normal: [f64; 3],
+    cell: [i32; 3],
+    // 存在位与单元坐标共用尾部对齐空间，保留法线三个分量的原精度。
+    has_normal: bool,
 }
 
 impl NaturalVertex {
     pub(crate) fn from_cell(cell: [i32; 3], fraction: [f64; 3], normal: Option<[f64; 3]>) -> Self {
-        Self {
-            position: std::array::from_fn(|axis| f64::from(cell[axis]) + 0.5 + fraction[axis]),
-            fraction,
-            normal,
-            cell,
-        }
+        let position = std::array::from_fn(|axis| f64::from(cell[axis]) + 0.5 + fraction[axis]);
+        Self::from_parts(position, fraction, normal, cell)
     }
 
     /// 调用方提供已由本 Chunk 实际三角形裁出的有限位置，不把盒交线重新量化为小数坐标。
@@ -43,11 +41,21 @@ impl NaturalVertex {
     pub(crate) fn from_position(position: [f64; 3], normal: Option<[f64; 3]>) -> Self {
         let cell = position.map(|value| (value - 0.5).floor() as i32);
         let fraction = std::array::from_fn(|axis| position[axis] - (f64::from(cell[axis]) + 0.5));
+        Self::from_parts(position, fraction, normal, cell)
+    }
+
+    fn from_parts(
+        position: [f64; 3],
+        fraction: [f64; 3],
+        normal: Option<[f64; 3]>,
+        cell: [i32; 3],
+    ) -> Self {
         Self {
             position,
             fraction,
-            normal,
+            normal: normal.unwrap_or([0.0; 3]),
             cell,
+            has_normal: normal.is_some(),
         }
     }
 
@@ -66,7 +74,11 @@ impl NaturalVertex {
     /// 朝自然外部的单位梯度方向，奇点没有唯一方向时为 None，不伪造默认法线。
     #[must_use]
     pub const fn normal(&self) -> Option<[f64; 3]> {
-        self.normal
+        if self.has_normal {
+            Some(self.normal)
+        } else {
+            None
+        }
     }
 
     /// 产生该顶点的局部插值单元最小采样索引，不是体素格位置。
@@ -266,5 +278,31 @@ impl NaturalMesh {
     #[must_use]
     pub fn memory_usage(&self) -> MemoryUsage {
         self.memory_breakdown().memory_usage()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NaturalVertex;
+
+    // 法线存在位共用尾部空间，同时完整保留 f64 位值和无有效方向的状态。
+    #[test]
+    fn natural_vertex_normal_round_trips_in_the_compact_layout() {
+        assert_eq!(size_of::<NaturalVertex>(), 88);
+        let cell = [-1, 31, 0];
+        let fraction = [f64::EPSILON, 0.7, 1.0];
+        let position = std::array::from_fn(|axis| f64::from(cell[axis]) + 0.5 + fraction[axis]);
+        let normal = Some([-0.0, 1.0, f64::EPSILON]);
+        let bits = |vector: [f64; 3]| vector.map(f64::to_bits);
+        let sampled = NaturalVertex::from_cell(cell, fraction, normal);
+        assert_eq!(sampled.cell(), cell);
+        assert_eq!(bits(sampled.fraction()), bits(fraction));
+        assert_eq!(bits(sampled.position()), bits(position));
+        assert_eq!(sampled.normal().map(bits), normal.map(bits));
+
+        let edge = [-f64::EPSILON, 0.45, 32.0];
+        let clipped = NaturalVertex::from_position(edge, None);
+        assert_eq!(bits(clipped.position()), bits(edge));
+        assert_eq!(clipped.normal(), None);
     }
 }
