@@ -11,6 +11,7 @@ publish.workspace = true
 bench = false
 
 [features]
+memory-inventory = []
 profiling = ["dep:tracing"]
 profiling-detailed = ["profiling"]
 tracy = ["profiling", "tracing-tracy/enable", "tracing-tracy/ondemand"]

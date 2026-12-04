@@ -1,5 +1,7 @@
 use std::{mem::size_of, sync::Arc};
 
+#[cfg(feature = "memory-inventory")]
+use crate::PayloadAllocation;
 use crate::{
     BRICKS_PER_CHUNK, BrickIndex, BrickPosition, ColumnId, NaturalBrick, NaturalSample,
     PaletteBrick,
@@ -300,10 +302,29 @@ impl<B: Brick> Column<B> {
     pub(crate) const DIRECTORY_OWNER_BYTES: usize =
         2 * size_of::<usize>() + size_of::<Vec<Slot<B>>>();
 
+    fn directory_heap_bytes(&self) -> usize {
+        Self::DIRECTORY_OWNER_BYTES + self.slots.capacity() * size_of::<Slot<B>>()
+    }
+
     pub(crate) fn heap_bytes(&self) -> usize {
-        Self::DIRECTORY_OWNER_BYTES
-            + self.slots.capacity() * size_of::<Slot<B>>()
-            + self.slots.iter().map(Slot::heap_bytes).sum::<usize>()
+        self.directory_heap_bytes() + self.slots.iter().map(Slot::heap_bytes).sum::<usize>()
+    }
+
+    #[cfg(feature = "memory-inventory")]
+    pub(crate) fn visit_payload_allocations<'a>(
+        &'a self,
+        visit: &mut impl FnMut(PayloadAllocation<'a>) -> bool,
+    ) {
+        if visit(PayloadAllocation::of(
+            &self.slots,
+            self.directory_heap_bytes(),
+        )) {
+            for slot in self.slots.iter() {
+                if let Slot::Shared(brick) = slot {
+                    visit(PayloadAllocation::of(brick, slot.heap_bytes()));
+                }
+            }
+        }
     }
 }
 

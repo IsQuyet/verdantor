@@ -29,6 +29,8 @@ pub use index::{
 pub use lookup::Lookup;
 pub use mask::ColumnMask;
 pub use memory::MemoryUsage;
+#[cfg(feature = "memory-inventory")]
+pub use memory::{PayloadAllocation, PayloadAllocationId};
 pub use natural::NaturalBrick;
 pub use neighborhood::{ExtendedSample, InterpolationCell, sample_extended};
 pub use palette::{IdEncoding, PaletteBrick};
