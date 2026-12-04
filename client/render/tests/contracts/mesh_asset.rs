@@ -155,9 +155,7 @@ fn plane_upload_uses_meters_and_preserves_winding_normals_and_source_mapping() {
 fn singular_vertices_split_with_face_normals_and_preserve_source_mapping() {
     let natural = natural(root(), Field::Singular);
     let singular = natural
-        .geometry()
         .vertices()
-        .iter()
         .position(|vertex| vertex.cell() == [15; 3])
         .unwrap();
     assert_eq!(natural.geometry().vertices()[singular].normal(), None);
@@ -319,7 +317,7 @@ fn raw_cube_upload_preserves_half_meter_corners_normals_indices_and_materials() 
 fn surface_display_adapter_preserves_singular_splits_and_source_mapping() {
     let natural = natural(root(), Field::Singular);
     let direct = prepare_natural_mesh(natural.geometry()).unwrap();
-    let asset = prepare_display_mesh(&DisplayMesh::Surface(natural)).unwrap();
+    let asset = prepare_display_mesh(&DisplayMesh::Surface(natural.into_surface())).unwrap();
     assert_eq!(positions(asset.mesh()), positions(direct.mesh()));
     assert_eq!(normals(asset.mesh()), normals(direct.mesh()));
     assert_eq!(asset.source_vertices(), direct.source_vertices());

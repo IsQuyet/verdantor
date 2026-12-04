@@ -38,10 +38,10 @@ impl AppearanceScratch {
         if mesh.geometry().vertices().is_empty() {
             return result.finish();
         }
-        for (index, vertex) in mesh.geometry().vertices().iter().enumerate() {
+        for (index, sample) in mesh.samples().iter().enumerate() {
             self.vertex(
-                vertex.cell(),
-                vertex.fraction(),
+                sample.cell(),
+                sample.fraction(),
                 u32::try_from(index).map_err(|_| AppearanceError::IndexLimit)?,
                 &mut result,
             )?;

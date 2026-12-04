@@ -434,7 +434,7 @@ fn emit_triangle(
             if let Some(vertex) = scratch.vertices[index] {
                 vertex
             } else {
-                let vertex = output.vertex(mesh.geometry().vertices()[index])?;
+                let vertex = output.vertex(mesh.vertex(index))?;
                 scratch.vertices[index] = Some(vertex);
                 vertex
             }

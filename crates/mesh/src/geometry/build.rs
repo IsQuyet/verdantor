@@ -5,11 +5,15 @@ use world_state::SourceManifest;
 
 use crate::MeshError;
 
-use super::{NaturalFaceSource, NaturalMesh, NaturalMethod, NaturalVertex, has_triangle_area};
+use super::{
+    NaturalFaceSource, NaturalMesh, NaturalMethod, NaturalVertex, SurfaceSample, SurfaceVertex,
+    has_triangle_area,
+};
 
 #[derive(Default)]
 pub(crate) struct MeshBuilder {
-    vertices: Vec<NaturalVertex>,
+    vertices: Vec<SurfaceVertex>,
+    samples: Vec<SurfaceSample>,
     indices: Vec<u32>,
     faces: Option<Vec<NaturalFaceSource>>,
 }
@@ -25,6 +29,7 @@ impl MeshBuilder {
     /// 接触裁剪先合并核算工作集，再精确预留，后续 push 不触发几何倍增分配。
     pub(crate) fn reserve_exact(&mut self, vertices: usize, indices: usize) {
         self.vertices.reserve_exact(vertices);
+        self.samples.reserve_exact(vertices);
         self.indices.reserve_exact(indices);
         if let Some(faces) = &mut self.faces {
             faces.reserve_exact(indices / 3);
@@ -32,7 +37,8 @@ impl MeshBuilder {
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.vertices.capacity() * size_of::<NaturalVertex>()
+        self.vertices.capacity() * size_of::<SurfaceVertex>()
+            + self.samples.capacity() * size_of::<SurfaceSample>()
             + self.indices.capacity() * size_of::<u32>()
             + self
                 .faces
@@ -42,7 +48,9 @@ impl MeshBuilder {
 
     pub(crate) fn additional_bytes(&self, vertices: usize, indices: usize) -> usize {
         (self.vertices.len() + vertices).saturating_sub(self.vertices.capacity())
-            * size_of::<NaturalVertex>()
+            * size_of::<SurfaceVertex>()
+            + (self.samples.len() + vertices).saturating_sub(self.samples.capacity())
+                * size_of::<SurfaceSample>()
             + (self.indices.len() + indices).saturating_sub(self.indices.capacity())
                 * size_of::<u32>()
             + self.faces.as_ref().map_or(0, |faces| {
@@ -53,7 +61,9 @@ impl MeshBuilder {
 
     pub(crate) fn vertex(&mut self, vertex: NaturalVertex) -> Result<u32, MeshError> {
         let id = u32::try_from(self.vertices.len()).map_err(|_| MeshError::VertexLimit)?;
+        let (vertex, sample) = vertex.split();
         self.vertices.push(vertex);
+        self.samples.push(sample);
         Ok(id)
     }
 
@@ -110,9 +120,17 @@ impl MeshBuilder {
     ) -> (NaturalMesh, Option<Vec<NaturalFaceSource>>) {
         if self.indices.is_empty() {
             self.vertices.clear();
+            self.samples.clear();
         }
         (
-            NaturalMesh::from_parts(key, method, self.vertices, self.indices, sources),
+            NaturalMesh::from_parts(
+                key,
+                method,
+                self.vertices,
+                self.samples,
+                self.indices,
+                sources,
+            ),
             self.faces,
         )
     }
@@ -129,6 +147,7 @@ mod tests {
     use super::MeshBuilder;
     use crate::{
         NaturalMesh, NaturalMeshMemoryBreakdown, NaturalMethod, NaturalVertex, SurfaceGeometry,
+        SurfaceSample, SurfaceVertex,
     };
 
     fn sources() -> SourceManifest {
@@ -160,7 +179,9 @@ mod tests {
                 vertices_bytes: 0,
                 indices_bytes: 0,
                 sources_bytes: expected_sources,
-                structure_bytes: size_of::<SurfaceGeometry>() + 4 * size_of::<usize>(),
+                structure_bytes: size_of::<SurfaceGeometry>()
+                    + size_of::<Box<[SurfaceSample]>>()
+                    + 6 * size_of::<usize>(),
             }
         );
         assert_eq!(breakdown.memory_usage().total_bytes(), expected_fixed);
@@ -187,14 +208,19 @@ mod tests {
             sources(),
         );
         let breakdown = mesh.memory_breakdown();
-        assert_eq!(breakdown.vertices_bytes, 3 * size_of::<NaturalVertex>());
+        assert_eq!(
+            breakdown.vertices_bytes,
+            3 * (size_of::<SurfaceVertex>() + size_of::<SurfaceSample>())
+        );
         assert_eq!(breakdown.indices_bytes, 3 * size_of::<u32>());
         assert_eq!(
             breakdown.memory_usage(),
             MemoryUsage {
                 inline_bytes: size_of::<NaturalMesh>(),
                 heap_bytes: size_of::<SurfaceGeometry>()
-                    + 4 * size_of::<usize>()
+                    + size_of::<Box<[SurfaceSample]>>()
+                    + 6 * size_of::<usize>()
+                    + size_of_val(mesh.samples())
                     + size_of_val(mesh.geometry().vertices())
                     + size_of_val(mesh.geometry().indices())
                     + mesh.sources().memory_usage().total_bytes(),
@@ -203,5 +229,11 @@ mod tests {
         let clone = mesh.clone();
         assert!(Arc::ptr_eq(mesh.geometry(), clone.geometry()));
         assert_eq!(clone.memory_breakdown(), breakdown);
+        let surface = mesh.into_surface();
+        assert!(Arc::ptr_eq(surface.geometry(), clone.geometry()));
+        assert!(std::ptr::eq(surface.sources(), clone.sources()));
+        let published = surface.memory_breakdown();
+        assert_eq!(published.vertices_bytes, 3 * size_of::<SurfaceVertex>());
+        assert_eq!(published.indices_bytes, breakdown.indices_bytes);
     }
 }

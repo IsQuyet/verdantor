@@ -140,9 +140,7 @@ fn non_binary_box_intersections_preserve_positions_without_reconstructing_from_f
     )
     .unwrap();
     let cut = after
-        .geometry()
         .vertices()
-        .iter()
         .find(|vertex| vertex.position()[0] == 0.1)
         .unwrap();
     assert_eq!(cut.position()[0].to_bits(), 0.1_f64.to_bits());

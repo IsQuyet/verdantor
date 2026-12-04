@@ -19,12 +19,50 @@ pub enum NaturalMethod {
 /// 一个规范单元产生的 Chunk 本地顶点，单位是 L0 格。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NaturalVertex {
+    shape: SurfaceVertex,
+    sample: SurfaceSample,
+}
+
+/// 发布后使用的精确局部形状。梯度奇点保留缺少唯一法线的状态。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceVertex {
     position: [f64; 3],
-    fraction: [f64; 3],
-    normal: [f64; 3],
+    normal: Option<[f64; 3]>,
+}
+
+impl SurfaceVertex {
+    /// 相对归属 Chunk 原点的精确位置，单位是 L0 格。
+    #[must_use]
+    pub const fn position(&self) -> [f64; 3] {
+        self.position
+    }
+
+    /// 朝自然外部的单位梯度方向，奇点没有唯一方向时为 None。
+    #[must_use]
+    pub const fn normal(&self) -> Option<[f64; 3]> {
+        self.normal
+    }
+}
+
+/// 顶点原有的材料采样位置，保留边带规范小数，独立于精确裁剪位置。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceSample {
     cell: [i32; 3],
-    // 存在位与单元坐标共用尾部对齐空间，保留法线三个分量的原精度。
-    has_normal: bool,
+    fraction: [f64; 3],
+}
+
+impl SurfaceSample {
+    /// 局部插值单元最小采样索引。
+    #[must_use]
+    pub const fn cell(&self) -> [i32; 3] {
+        self.cell
+    }
+
+    /// 单元内的精确小数坐标。
+    #[must_use]
+    pub const fn fraction(&self) -> [f64; 3] {
+        self.fraction
+    }
 }
 
 impl NaturalVertex {
@@ -51,40 +89,41 @@ impl NaturalVertex {
         cell: [i32; 3],
     ) -> Self {
         Self {
-            position,
-            fraction,
-            normal: normal.unwrap_or([0.0; 3]),
-            cell,
-            has_normal: normal.is_some(),
+            shape: SurfaceVertex { position, normal },
+            sample: SurfaceSample { cell, fraction },
         }
     }
 
     /// 相对归属 Chunk 原点的位置，可因边带复算而超出该 Chunk 的格盒。
     #[must_use]
     pub const fn position(&self) -> [f64; 3] {
-        self.position
+        self.shape.position()
     }
 
     /// 在所属单元内的坐标，保留共享边带复算的规范小数，不先加 Chunk 原点。
     #[must_use]
     pub const fn fraction(&self) -> [f64; 3] {
-        self.fraction
+        self.sample.fraction()
     }
 
     /// 朝自然外部的单位梯度方向，奇点没有唯一方向时为 None，不伪造默认法线。
     #[must_use]
     pub const fn normal(&self) -> Option<[f64; 3]> {
-        if self.has_normal {
-            Some(self.normal)
-        } else {
-            None
-        }
+        self.shape.normal()
     }
 
     /// 产生该顶点的局部插值单元最小采样索引，不是体素格位置。
     #[must_use]
     pub const fn cell(&self) -> [i32; 3] {
-        self.cell
+        self.sample.cell()
+    }
+
+    pub(super) const fn split(self) -> (SurfaceVertex, SurfaceSample) {
+        (self.shape, self.sample)
+    }
+
+    fn join(shape: SurfaceVertex, sample: SurfaceSample) -> Self {
+        Self { shape, sample }
     }
 }
 
@@ -126,7 +165,7 @@ impl LocalBounds {
 #[derive(Debug)]
 pub struct SurfaceGeometry {
     key: ChunkKey,
-    vertices: Box<[NaturalVertex]>,
+    vertices: Box<[SurfaceVertex]>,
     indices: Box<[u32]>,
     bounds: Option<LocalBounds>,
 }
@@ -140,7 +179,7 @@ impl SurfaceGeometry {
 
     /// 本地顶点，索引缓冲只引用这里的合法元素。
     #[must_use]
-    pub fn vertices(&self) -> &[NaturalVertex] {
+    pub fn vertices(&self) -> &[SurfaceVertex] {
         &self.vertices
     }
 
@@ -159,14 +198,14 @@ impl SurfaceGeometry {
 
 /// 单个自然曲面结果的可达 Rust 载荷分项，所有字段均以字节计。
 ///
-/// 分项互不重叠，合计与 [`NaturalMesh::memory_usage`] 一致。共享载荷按本结果完整计入，
+/// 分项互不重叠，合计与对应曲面结果的内存费用一致。共享载荷按本结果完整计入，
 /// 不跨外部共享扣重，不包含共享内容表、分配器元数据、RSS 或物理 GPU 占用。
-/// 本值按需计算，不存入网格，也不改变原有布局或预算口径。
+/// 本值按需计算，不存入网格。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NaturalMeshMemoryBreakdown {
-    /// `NaturalMesh` 句柄本身的大小。
+    /// 曲面结果句柄本身的大小。
     pub inline_bytes: usize,
-    /// 完整自然顶点数组，包含位置、单元坐标、分数位置与可选法线。
+    /// 精确形状顶点数组，以及仅在构建结果中存在的采样数组。
     pub vertices_bytes: usize,
     /// 三角形索引数组。
     pub indices_bytes: usize,
@@ -190,26 +229,23 @@ impl NaturalMeshMemoryBreakdown {
     }
 }
 
-/// 一次提取的不可变形状与读取来源，两者不能分别错配。
-///
-/// 顶点保留所属单元和单元内坐标，材料解释由外观阶段从绑定的冻结邻域派生。
-/// 后续来源复核可共享未变形状，不在提取器内决定内容的材质混合规则。
+/// 发布后的不可变精确曲面与构建来源，独立于材质采样坐标的寿命。
 #[derive(Debug, Clone)]
-pub struct NaturalMesh {
+pub struct SurfaceMesh {
     method: NaturalMethod,
     geometry: Arc<SurfaceGeometry>,
     sources: Arc<SourceManifest>,
 }
 
-impl NaturalMesh {
-    pub(super) fn from_parts(
+impl SurfaceMesh {
+    fn from_parts(
         key: ChunkKey,
         method: NaturalMethod,
-        vertices: Vec<NaturalVertex>,
+        vertices: Vec<SurfaceVertex>,
         indices: Vec<u32>,
         sources: SourceManifest,
     ) -> Self {
-        let bounds = LocalBounds::from_positions(vertices.iter().map(NaturalVertex::position));
+        let bounds = LocalBounds::from_positions(vertices.iter().map(SurfaceVertex::position));
         Self {
             method,
             geometry: Arc::new(SurfaceGeometry {
@@ -258,12 +294,6 @@ impl NaturalMesh {
         }
     }
 
-    pub(crate) fn fixed_bytes(sources: &SourceManifest) -> usize {
-        Self::fixed_memory_breakdown(sources)
-            .memory_usage()
-            .total_bytes()
-    }
-
     /// 按字节拆分本结果的可达载荷，不跨外部共享扣重，不创建载荷副本。
     #[must_use]
     pub fn memory_breakdown(&self) -> NaturalMeshMemoryBreakdown {
@@ -281,14 +311,132 @@ impl NaturalMesh {
     }
 }
 
+#[derive(Debug)]
+struct SurfaceSampling {
+    coordinates: Box<[SurfaceSample]>,
+}
+
+/// 一次自然曲面构建的精确形状、来源与逐顶点采样位置。
+#[derive(Debug, Clone)]
+pub struct NaturalMesh {
+    surface: SurfaceMesh,
+    sampling: Arc<SurfaceSampling>,
+}
+
+impl NaturalMesh {
+    pub(super) fn from_parts(
+        key: ChunkKey,
+        method: NaturalMethod,
+        vertices: Vec<SurfaceVertex>,
+        samples: Vec<SurfaceSample>,
+        indices: Vec<u32>,
+        sources: SourceManifest,
+    ) -> Self {
+        debug_assert_eq!(vertices.len(), samples.len());
+        Self {
+            surface: SurfaceMesh::from_parts(key, method, vertices, indices, sources),
+            sampling: Arc::new(SurfaceSampling {
+                coordinates: samples.into_boxed_slice(),
+            }),
+        }
+    }
+
+    /// 产生本结果的提取方式。
+    #[must_use]
+    pub const fn method(&self) -> NaturalMethod {
+        self.surface.method()
+    }
+
+    /// 精确形状和索引。采样坐标另按相同顶点顺序保存。
+    #[must_use]
+    pub const fn geometry(&self) -> &Arc<SurfaceGeometry> {
+        self.surface.geometry()
+    }
+
+    /// 构建时绑定的实际读取来源。
+    #[must_use]
+    pub fn sources(&self) -> &SourceManifest {
+        self.surface.sources()
+    }
+
+    /// 和几何顶点逐一对应的材料采样坐标。
+    #[must_use]
+    pub fn samples(&self) -> &[SurfaceSample] {
+        &self.sampling.coordinates
+    }
+
+    /// 按索引顺序读取带采样位置的完整自然顶点，不构造额外数组。
+    #[must_use]
+    pub fn vertices(
+        &self,
+    ) -> impl ExactSizeIterator<Item = NaturalVertex> + DoubleEndedIterator + '_ {
+        self.geometry()
+            .vertices()
+            .iter()
+            .copied()
+            .zip(self.samples().iter().copied())
+            .map(|(vertex, sample)| NaturalVertex::join(vertex, sample))
+    }
+
+    pub(crate) fn vertex(&self, index: usize) -> NaturalVertex {
+        NaturalVertex::join(self.geometry().vertices()[index], self.samples()[index])
+    }
+
+    /// 消费构建结果，仅移交精确几何和来源，不复制顶点或索引。
+    #[must_use]
+    pub fn into_surface(self) -> SurfaceMesh {
+        self.surface
+    }
+
+    pub(crate) fn with_sources(&self, sources: SourceManifest) -> Self {
+        Self {
+            surface: self.surface.with_sources(sources),
+            sampling: Arc::clone(&self.sampling),
+        }
+    }
+
+    fn fixed_memory_breakdown(sources: &SourceManifest) -> NaturalMeshMemoryBreakdown {
+        let surface = SurfaceMesh::fixed_memory_breakdown(sources);
+        NaturalMeshMemoryBreakdown {
+            inline_bytes: size_of::<Self>(),
+            structure_bytes: surface.structure_bytes
+                + size_of::<SurfaceSampling>()
+                + 2 * size_of::<usize>(),
+            ..surface
+        }
+    }
+
+    pub(crate) fn fixed_bytes(sources: &SourceManifest) -> usize {
+        Self::fixed_memory_breakdown(sources)
+            .memory_usage()
+            .total_bytes()
+    }
+
+    /// 几何和仍活跃的构建采样均计入可达载荷。
+    #[must_use]
+    pub fn memory_breakdown(&self) -> NaturalMeshMemoryBreakdown {
+        NaturalMeshMemoryBreakdown {
+            vertices_bytes: size_of_val(self.geometry().vertices()) + size_of_val(self.samples()),
+            indices_bytes: size_of_val(self.geometry().indices()),
+            ..Self::fixed_memory_breakdown(self.sources())
+        }
+    }
+
+    /// 可达 Rust 载荷，不跨外部共享扣重或估计分配器成本。
+    #[must_use]
+    pub fn memory_usage(&self) -> MemoryUsage {
+        self.memory_breakdown().memory_usage()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::NaturalVertex;
+    use super::{NaturalVertex, SurfaceVertex};
 
-    // 法线存在位共用尾部空间，同时完整保留 f64 位值和无有效方向的状态。
+    // 形状与采样拆合保留全部 f64 位值和无有效方向的状态。
     #[test]
-    fn natural_vertex_normal_round_trips_in_the_compact_layout() {
-        assert_eq!(size_of::<NaturalVertex>(), 88);
+    fn splitting_a_vertex_preserves_exact_shape_and_sample() {
+        assert_eq!(size_of::<SurfaceVertex>(), 56);
         let cell = [-1, 31, 0];
         let fraction = [f64::EPSILON, 0.7, 1.0];
         let position = std::array::from_fn(|axis| f64::from(cell[axis]) + 0.5 + fraction[axis]);
@@ -297,8 +445,11 @@ mod tests {
         let sampled = NaturalVertex::from_cell(cell, fraction, normal);
         assert_eq!(sampled.cell(), cell);
         assert_eq!(bits(sampled.fraction()), bits(fraction));
-        assert_eq!(bits(sampled.position()), bits(position));
-        assert_eq!(sampled.normal().map(bits), normal.map(bits));
+        let (shape, sample) = sampled.split();
+        assert_eq!(bits(shape.position()), bits(position));
+        assert_eq!(shape.normal().map(bits), normal.map(bits));
+        let joined = NaturalVertex::join(shape, sample);
+        assert_eq!(bits(joined.fraction()), bits(fraction));
 
         let edge = [-f64::EPSILON, 0.45, 32.0];
         let clipped = NaturalVertex::from_position(edge, None);

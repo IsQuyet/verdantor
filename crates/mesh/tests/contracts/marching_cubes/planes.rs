@@ -106,7 +106,7 @@ fn density_128_is_outside_and_endpoint_intersections_keep_the_half_cell_offset()
             let mesh = marching_cubes(&input, &mut scratch).unwrap();
             assert_valid(&mesh, &input);
             assert_eq!(mesh.geometry().indices().len(), 32 * 32 * 6);
-            for vertex in mesh.geometry().vertices() {
+            for vertex in mesh.vertices() {
                 assert_eq!(vertex.position()[axis].to_bits(), 16.5_f64.to_bits());
                 assert_eq!(vertex.cell()[axis], if sign > 0 { 15 } else { 16 });
                 assert!((vertex.normal().unwrap()[axis] - f64::from(sign)).abs() < 1e-12);
@@ -167,12 +167,7 @@ fn material_changes_preserve_geometry_bits_and_scratch_reuse_preserves_old_meshe
     assert_eq!(first.geometry().vertices(), second.geometry().vertices());
     assert_eq!(first.geometry().indices(), second.geometry().indices());
     assert_eq!(first.geometry().bounds(), second.geometry().bounds());
-    for (old, new) in first
-        .geometry()
-        .vertices()
-        .iter()
-        .zip(second.geometry().vertices())
-    {
+    for (old, new) in first.vertices().zip(second.vertices()) {
         assert_eq!(
             old.position().map(f64::to_bits),
             new.position().map(f64::to_bits)

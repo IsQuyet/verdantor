@@ -6,7 +6,7 @@ use voxel::{BlockId, BrickIndex, BrickView, ChunkIndex, ColumnKind, Lookup, Natu
 use world_state::ChunkSnapshot;
 
 use crate::{
-    BlockNeighborhood, ChunkNeighborhood, ContactScratch, MeshError, NaturalMesh, SurfaceScratch,
+    BlockNeighborhood, ChunkNeighborhood, ContactScratch, MeshError, SurfaceMesh, SurfaceScratch,
     contact::contact_surface_with_faces, geometry::NaturalFaceSource, neighborhood::read_snapshot,
     surface_nets::surface_nets_with_faces,
 };
@@ -24,7 +24,7 @@ pub struct InteractionScratch {
 /// 编译形状，保留各自的状态编号，不为每格展开盒或渲染网格。
 #[derive(Debug, Clone)]
 pub struct InteractionGeometry {
-    natural: NaturalMesh,
+    natural: SurfaceMesh,
     faces: Arc<Vec<NaturalFaceSource>>,
     hard: ChunkSnapshot,
 }
@@ -89,7 +89,7 @@ impl InteractionGeometry {
             error => error,
         })?;
         Ok(Self {
-            natural,
+            natural: natural.into_surface(),
             faces: Arc::new(clipped_faces.unwrap_or(faces)),
             hard,
         })
@@ -160,7 +160,7 @@ impl InteractionGeometry {
 
     /// 归属区块局部坐标下的已裁剪自然曲面及其实际读取清单。
     #[must_use]
-    pub const fn natural(&self) -> &NaturalMesh {
+    pub const fn natural(&self) -> &SurfaceMesh {
         &self.natural
     }
 

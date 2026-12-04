@@ -118,12 +118,7 @@ fn scratch_reuse_preserves_old_meshes_and_material_changes_preserve_geometry_bit
     assert_eq!(scratch.memory_usage(), memory);
     assert_eq!(first.geometry().vertices(), second.geometry().vertices());
     assert_eq!(first.geometry().indices(), second.geometry().indices());
-    for (old, new) in first
-        .geometry()
-        .vertices()
-        .iter()
-        .zip(second.geometry().vertices())
-    {
+    for (old, new) in first.vertices().zip(second.vertices()) {
         assert_eq!(
             old.position().map(f64::to_bits),
             new.position().map(f64::to_bits)
@@ -159,9 +154,7 @@ fn zero_gradient_singularities_keep_normals_undefined_instead_of_inventing_a_dir
     .unwrap();
     assert_valid(&mesh);
     let vertex = mesh
-        .geometry()
         .vertices()
-        .iter()
         .find(|vertex| vertex.cell() == [15; 3])
         .unwrap();
     assert_eq!(vertex.normal(), None);

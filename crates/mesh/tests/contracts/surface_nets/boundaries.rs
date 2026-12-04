@@ -11,10 +11,8 @@ use voxel::NaturalSample;
 use super::super::fixtures::root;
 use super::fixtures::{assert_valid, plane, sparse};
 
-fn cells(mesh: &NaturalMesh) -> BTreeMap<[i128; 3], &mesh::NaturalVertex> {
-    mesh.geometry()
-        .vertices()
-        .iter()
+fn cells(mesh: &NaturalMesh) -> BTreeMap<[i128; 3], mesh::NaturalVertex> {
+    mesh.vertices()
         .map(|vertex| {
             let cell = std::array::from_fn(|axis| {
                 i128::from(mesh.geometry().key().origin().coords[axis])
@@ -31,7 +29,7 @@ fn triangle_cells(mesh: &NaturalMesh) -> BTreeSet<[[i128; 3]; 3]> {
         .chunks_exact(3)
         .map(|triangle| {
             let mut keys: [[i128; 3]; 3] = std::array::from_fn(|i| {
-                let vertex = mesh.geometry().vertices()[usize::try_from(triangle[i]).unwrap()];
+                let vertex = mesh.samples()[usize::try_from(triangle[i]).unwrap()];
                 std::array::from_fn(|axis| {
                     i128::from(mesh.geometry().key().origin().coords[axis])
                         + i128::from(vertex.cell()[axis])

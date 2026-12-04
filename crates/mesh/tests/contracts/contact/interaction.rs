@@ -1,7 +1,10 @@
 use std::{collections::HashSet, sync::Arc};
 
 use content::{ContentChunk, QuarterTurn};
-use mesh::{InteractionGeometry, InteractionScratch, MeshError, NaturalMethod};
+use mesh::{
+    ContactScratch, InteractionGeometry, InteractionScratch, MeshError, NaturalMethod,
+    contact_surface,
+};
 use space::ChunkKey;
 use voxel::{ChunkIndex, Lookup, NaturalSample};
 use world_state::{BrickChanges, ChunkSnapshot, ColumnVersion};
@@ -42,8 +45,26 @@ fn interaction_geometry_reuses_contact_surface_and_compiled_shape() {
         scene.content.block_shape(id).unwrap()
     ));
     assert!(result.hard_shape(ChunkIndex::new(0).unwrap()).is_none());
-    let before = extract(&scene.natural(key), NaturalMethod::SurfaceNets);
-    assert_surface_contract(&before, result.natural(), &scene.boxes(), [0.0, 1.0, 0.0]);
+    let input = scene.natural(key);
+    let before = extract(&input, NaturalMethod::SurfaceNets);
+    let clipped = contact_surface(
+        &input,
+        &scene.blocks(key),
+        &before,
+        &mut ContactScratch::default(),
+        usize::MAX,
+    )
+    .unwrap();
+    assert_surface_contract(&before, &clipped, &scene.boxes(), [0.0, 1.0, 0.0]);
+    assert_eq!(result.natural().method(), clipped.method());
+    assert_eq!(
+        result.natural().geometry().vertices(),
+        clipped.geometry().vertices()
+    );
+    assert_eq!(
+        result.natural().geometry().indices(),
+        clipped.geometry().indices()
+    );
     assert!(
         result
             .natural()

@@ -64,8 +64,9 @@ fn edges(mesh: &NaturalMesh, anchor: ChunkKey) -> BTreeMap<EdgeKey, [[f64; 3]; 2
     for indices in mesh.geometry().indices().chunks_exact(3) {
         for edge in 0..3 {
             let vertices = [indices[edge], indices[(edge + 1) % 3]]
-                .map(|index| mesh.geometry().vertices()[usize::try_from(index).unwrap()]);
-            let mut key = vertices.map(|vertex| {
+                .map(|index| usize::try_from(index).unwrap());
+            let mut key = vertices.map(|index| {
+                let vertex = mesh.samples()[index];
                 (
                     std::array::from_fn(|axis| {
                         i128::from(vertex.cell()[axis] + shift[axis])
@@ -81,7 +82,8 @@ fn edges(mesh: &NaturalMesh, anchor: ChunkKey) -> BTreeMap<EdgeKey, [[f64; 3]; 2
                 )
             });
             key.sort_unstable();
-            let positions = vertices.map(|vertex| {
+            let positions = vertices.map(|index| {
+                let vertex = mesh.geometry().vertices()[index];
                 std::array::from_fn(|axis| vertex.position()[axis] + f64::from(shift[axis]))
             });
             result.insert(key, positions);

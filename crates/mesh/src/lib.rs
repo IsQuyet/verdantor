@@ -21,7 +21,7 @@ pub use cube::{CubeFace, CubeMesh, CubeNeighborhood, CubeQuad, CubeScratch, gree
 pub use error::MeshError;
 pub use geometry::{
     LocalBounds, NaturalFaceSource, NaturalMesh, NaturalMeshMemoryBreakdown, NaturalMethod,
-    NaturalVertex, SurfaceGeometry,
+    NaturalVertex, SurfaceGeometry, SurfaceMesh, SurfaceSample, SurfaceVertex,
 };
 pub use interaction::{InteractionGeometry, InteractionScratch};
 pub use marching_cubes::{MarchingScratch, marching_cubes};

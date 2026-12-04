@@ -1,4 +1,4 @@
-use mesh::{NaturalMesh, NaturalMethod, RawNaturalMesh};
+use mesh::{NaturalMethod, RawNaturalMesh, SurfaceMesh};
 use space::ChunkKey;
 use voxel::MemoryUsage;
 use world_state::SourceManifest;
@@ -77,8 +77,8 @@ impl Default for NaturalView {
 /// 已构建的自然显示载荷，各表示保留自己的真实顶点与材料语义。
 #[derive(Debug, Clone)]
 pub enum DisplayMesh {
-    /// 曲面顶点绑定产生它的插值单元，材料由外观阶段从冻结邻域派生。
-    Surface(NaturalMesh),
+    /// 曲面保留精确形状与来源，外观阶段已独立构建材质分布。
+    Surface(SurfaceMesh),
     /// 整数格盒顶点直接绑定占据格的自然材料编号。
     RawCubes(RawNaturalMesh),
 }
@@ -119,7 +119,7 @@ impl DisplayMesh {
 
     /// 自然曲面的真实载荷，原始格盒不会伪装成带插值单元的结果。
     #[must_use]
-    pub const fn surface(&self) -> Option<&NaturalMesh> {
+    pub const fn surface(&self) -> Option<&SurfaceMesh> {
         match self {
             Self::Surface(mesh) => Some(mesh),
             Self::RawCubes(_) => None,

@@ -176,7 +176,7 @@ fn assert_vertex_geometry(
         .iter()
         .map(|vertex| vertex.position().map(f64::to_bits))
         .collect();
-    for vertex in after.geometry().vertices() {
+    for vertex in after.vertices() {
         let position = vertex.position();
         assert!(position.into_iter().all(f64::is_finite));
         if !old_positions.contains(&position.map(f64::to_bits)) {

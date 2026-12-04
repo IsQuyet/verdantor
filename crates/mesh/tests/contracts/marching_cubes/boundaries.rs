@@ -40,7 +40,7 @@ fn interior_cells_belong_to_minimum_sample_indices_without_physical_chunk_clippi
             assert!(other.geometry().indices().is_empty());
             assert_eq!(owner.geometry().indices().len(), 32 * 32 * 6);
             let local_position: f64 = position - if owner_is_next { 32.0 } else { 0.0 };
-            for vertex in owner.geometry().vertices() {
+            for vertex in owner.vertices() {
                 assert_eq!(vertex.position()[axis].to_bits(), local_position.to_bits());
                 assert_eq!(vertex.cell()[axis], if owner_is_next { 0 } else { 31 });
             }

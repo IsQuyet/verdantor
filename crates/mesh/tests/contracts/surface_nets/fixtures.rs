@@ -127,7 +127,7 @@ pub(super) fn sparse(root: ChunkKey, start: u8, densities: &[u8; 64]) -> ChunkNe
 pub(super) fn assert_valid(mesh: &NaturalMesh) {
     let geometry = mesh.geometry();
     assert_eq!(geometry.indices().len() % 3, 0);
-    for vertex in geometry.vertices() {
+    for vertex in mesh.vertices() {
         assert!(vertex.position().into_iter().all(f64::is_finite));
         assert!(
             vertex

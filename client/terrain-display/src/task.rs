@@ -213,7 +213,7 @@ impl MeshTask {
                     .appearance
                     .surface(&mesh, budget)
                     .map_err(BuildFailure::Appearance)?;
-                (DisplayMesh::Surface(mesh), materials)
+                (DisplayMesh::Surface(mesh.into_surface()), materials)
             }
             NaturalTask::RawCubes(input) => {
                 let mesh = raw_natural_cubes(&input, &mut scratch.raw_cubes)

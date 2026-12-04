@@ -168,7 +168,7 @@ pub(super) fn assert_valid(mesh: &NaturalMesh, input: &ChunkNeighborhood) {
     assert_eq!(mesh.sources().run_id(), run());
     assert!(Arc::ptr_eq(mesh.sources().content(), input.content(),));
     let (min, max) = coverage(input.key());
-    for vertex in geometry.vertices() {
+    for vertex in mesh.vertices() {
         let position = vertex.position();
         assert!(position.into_iter().all(f64::is_finite));
         assert!(

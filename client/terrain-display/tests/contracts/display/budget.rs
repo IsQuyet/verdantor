@@ -152,7 +152,7 @@ fn smaller_mesh_keeps_mesh_count_blocking_when_the_slot_is_full() {
 #[test]
 fn insufficient_released_bytes_keep_known_uninstallable_meshes_blocked() {
     let large = view(run(), Some(24), 0, 1, true, 0);
-    let smaller = view(run(), Some(23), 1, 1, true, 0);
+    let smaller = view(run(), Some(8), 1, 1, true, 0);
     let root_b = ChunkKey::new(SpaceId(2), [0; 3]).unwrap();
     let Lookup::Known(data) = large.snapshot(key(0)) else {
         panic!("原输入");

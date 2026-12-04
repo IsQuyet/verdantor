@@ -9,6 +9,6 @@ pub(crate) use build::MeshBuilder;
 pub use face_source::NaturalFaceSource;
 pub use output::{
     LocalBounds, NaturalMesh, NaturalMeshMemoryBreakdown, NaturalMethod, NaturalVertex,
-    SurfaceGeometry,
+    SurfaceGeometry, SurfaceMesh, SurfaceSample, SurfaceVertex,
 };
 pub(crate) use triangle::has_triangle_area;
