@@ -15,8 +15,8 @@ use super::{
     TerrainMaterial, TerrainUniform,
     distributions::SourceDistributions,
     packing::{
-        Barycentric, MaterialSpans, PackingBudget, TerrainVertex, TerrainVertices, check_budget,
-        record_distributions,
+        Barycentric, IndexFormat, MaterialSpans, PackingBudget, TerrainVertex, TerrainVertices,
+        check_budget, record_distributions,
     },
 };
 
@@ -258,7 +258,8 @@ pub fn pack_terrain_mesh(
         return Err(TerrainError::InvalidMesh("索引不是完整三角形"));
     }
     if record.is_empty() {
-        let mesh = TerrainVertices::default().finish();
+        let format = IndexFormat::for_index_count(0);
+        let mesh = TerrainVertices::with_index_capacity(0, format).finish();
         return Ok(PackedTerrainMesh {
             key,
             mesh,
@@ -276,7 +277,7 @@ pub fn pack_terrain_mesh(
         .ok_or(TerrainError::SizeOverflow)?;
     let budget = PackingBudget::new(count, max_bytes)?;
     budget.check(0, 0)?;
-    let mut output = TerrainVertices::with_index_capacity(count);
+    let mut output = TerrainVertices::with_index_capacity(count, budget.index_format);
     let mut spans = MaterialSpans::default();
     let mut distributions = SourceDistributions::default();
     let mut source_triangles = source_indices.iter();

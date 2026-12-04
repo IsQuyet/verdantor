@@ -11,8 +11,8 @@ use crate::terrain::{
     TerrainError, TerrainInfluence,
     distributions::SourceDistributions,
     packing::{
-        Barycentric, PackingBudget, TerrainVertex, TerrainVertices, material_parameter_bytes,
-        texture_phase,
+        Barycentric, IndexFormat, PackingBudget, TerrainVertex, TerrainVertices,
+        material_parameter_bytes, texture_phase,
     },
     tests::reference::{constant_distribution, same_distribution, triangle_union},
 };
@@ -97,6 +97,47 @@ fn vertex() -> TerrainVertex {
     }
 }
 
+// 以索引数上界选择唯一位宽，覆盖 16 位可表示顶点数的临界值。
+#[test]
+fn selects_index_format_from_maximum_index_count() {
+    assert_eq!(IndexFormat::for_index_count(65_536), IndexFormat::U16);
+    assert_eq!(IndexFormat::for_index_count(65_537), IndexFormat::U32);
+}
+
+// 窄索引写入拒绝超出 u16 可表示范围的真实顶点编号。
+#[test]
+fn rejects_index_outside_u16_range() {
+    let mut indices = TerrainVertices::with_index_capacity(1, IndexFormat::U16);
+    assert_eq!(
+        indices.push_index(65_536),
+        Err(TerrainError::InvalidMesh("u16 索引超出可表示范围"))
+    );
+}
+
+// 超过 u16 索引域时实际打包保留 65,536 号顶点并输出 u32。
+#[test]
+fn writes_large_vertex_index_as_u32() {
+    let count = 65_537;
+    let budget = PackingBudget::new(count, usize::MAX).unwrap();
+    assert_eq!(budget.index_format, IndexFormat::U32);
+    let mut output = TerrainVertices::with_index_capacity(count, budget.index_format);
+    let identity = NonZeroU32::new(1);
+    for index in 0..count {
+        let mut point = vertex();
+        if index == 65_536 {
+            point.position[2] = 1.0;
+        } else {
+            point.position[0] = f32::from(u16::try_from(index).unwrap());
+        }
+        output.push(point, identity, budget, 1).unwrap();
+    }
+
+    let mesh = output.finish();
+    let indices = mesh.indices().unwrap();
+    assert!(matches!(indices, bevy_mesh::Indices::U32(_)));
+    assert_eq!(indices.iter().last(), Some(65_536));
+}
+
 // 顶点只在完整属性位模式和材料语义都相同时共享，保留所有 seam。
 #[test]
 fn shares_vertices_only_when_all_attributes_and_semantic_seams_match() {
@@ -118,7 +159,15 @@ fn shares_vertices_only_when_all_attributes_and_semantic_seams_match() {
         .unwrap();
     output.push(original, None, budget, 1).unwrap();
     assert_eq!(output.positions.len(), 8);
-    assert_eq!(output.indices, [0, 0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(
+        output
+            .finish()
+            .indices()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        [0, 0, 1, 2, 3, 4, 5, 6, 7]
+    );
 }
 
 // 哈希碰撞必须继续核对全部属性，不能把指纹当作身份。
@@ -135,8 +184,16 @@ fn checks_vertex_hash_collisions_against_complete_attributes() {
         .insert(changed.fingerprint(None), NonZeroU32::new(1).unwrap());
     output.push(changed, None, budget, 1).unwrap();
     output.push(changed, None, budget, 1).unwrap();
-    assert_eq!(output.indices, [0, 1, 1]);
     assert_eq!(output.positions.len(), 2);
+    assert_eq!(
+        output
+            .finish()
+            .indices()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        [0, 1, 1]
+    );
 }
 
 // 按实际唯一顶点和完整索引收费，差一个字节时在新增前拒绝。
@@ -148,25 +205,29 @@ fn charges_unique_vertices_and_all_indices_before_growing() {
     triangle[2].position[2] = 1.0;
     let parameters = material_parameter_bytes().unwrap();
     let required = parameters
-        + 6 * size_of::<u32>()
+        + 6 * size_of::<u16>()
         + 3 * size_of::<TerrainVertex>()
         + size_of::<TerrainInfluence>();
     let budget = PackingBudget::new(6, required).unwrap();
-    let mut output = TerrainVertices::default();
+    let mut output = TerrainVertices::with_index_capacity(6, budget.index_format);
     for point in triangle.into_iter().cycle().take(6) {
         output.push(point, None, budget, 1).unwrap();
     }
-    assert_eq!(output.indices, [0, 1, 2, 0, 1, 2]);
     let mesh = output.finish();
+    assert!(matches!(mesh.indices(), Some(bevy_mesh::Indices::U16(_))));
+    assert_eq!(
+        mesh.indices().unwrap().iter().collect::<Vec<_>>(),
+        [0, 1, 2, 0, 1, 2]
+    );
     assert_eq!(
         mesh.get_vertex_buffer_size(),
         3 * size_of::<TerrainVertex>()
     );
     assert_eq!(
         mesh.get_index_buffer_bytes().unwrap().len(),
-        6 * size_of::<u32>()
+        6 * size_of::<u16>()
     );
-    let mut limited = TerrainVertices::default();
+    let mut limited = TerrainVertices::with_index_capacity(6, budget.index_format);
     let budget = PackingBudget::new(6, required - 1).unwrap();
     limited.push(triangle[0], None, budget, 1).unwrap();
     limited.push(triangle[1], None, budget, 1).unwrap();
@@ -178,7 +239,7 @@ fn charges_unique_vertices_and_all_indices_before_growing() {
         })
     );
     assert_eq!(limited.positions.len(), 2);
-    assert_eq!(limited.indices.len(), 2);
+    assert_eq!(limited.index_count(), 2);
 }
 
 // 常量场要求完整分布的三个角逐位相同，不吞掉一位系数变化。

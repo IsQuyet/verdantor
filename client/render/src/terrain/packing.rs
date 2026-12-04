@@ -23,9 +23,33 @@ use super::{
     texture::texture_rate,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IndexFormat {
+    U16,
+    U32,
+}
+
+impl IndexFormat {
+    pub(super) fn for_index_count(index_count: usize) -> Self {
+        if index_count <= usize::from(u16::MAX) + 1 {
+            Self::U16
+        } else {
+            Self::U32
+        }
+    }
+
+    const fn element_bytes(self) -> usize {
+        match self {
+            Self::U16 => size_of::<u16>(),
+            Self::U32 => size_of::<u32>(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct PackingBudget {
     pub(super) indices: usize,
+    pub(super) index_format: IndexFormat,
     pub(super) parameters: usize,
     limit: usize,
 }
@@ -34,6 +58,7 @@ impl PackingBudget {
     pub(super) fn new(indices: usize, limit: usize) -> Result<Self, TerrainError> {
         Ok(Self {
             indices,
+            index_format: IndexFormat::for_index_count(indices),
             parameters: material_parameter_bytes()?,
             limit,
         })
@@ -45,7 +70,7 @@ impl PackingBudget {
         influences: usize,
     ) -> Result<usize, TerrainError> {
         self.indices
-            .checked_mul(size_of::<u32>())
+            .checked_mul(self.index_format.element_bytes())
             .and_then(|bytes| bytes.checked_add(vertices.checked_mul(size_of::<TerrainVertex>())?))
             .and_then(|bytes| {
                 bytes.checked_add(
@@ -214,25 +239,88 @@ impl TerrainVertex {
 
 /// 属性数组本身是顶点事实，目录只持有哈希链，不再复制一份完整浮点顶点 key。
 /// 首次出现顺序决定输出编号，哈希表的随机布局及碰撞不会影响结果或跨 seam 合并。
-#[derive(Default)]
+enum PackedIndices {
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+}
+
+impl PackedIndices {
+    fn with_capacity(format: IndexFormat, capacity: usize) -> Self {
+        match format {
+            IndexFormat::U16 => Self::U16(Vec::with_capacity(capacity)),
+            IndexFormat::U32 => Self::U32(Vec::with_capacity(capacity)),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::U16(indices) => indices.len(),
+            Self::U32(indices) => indices.len(),
+        }
+    }
+
+    fn push(&mut self, index: u32) -> Result<(), TerrainError> {
+        match self {
+            Self::U16(indices) => indices.push(
+                u16::try_from(index)
+                    .map_err(|_| TerrainError::InvalidMesh("u16 索引超出可表示范围"))?,
+            ),
+            Self::U32(indices) => indices.push(index),
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Indices {
+        match self {
+            Self::U16(indices) => Indices::U16(indices),
+            Self::U32(indices) => Indices::U32(indices),
+        }
+    }
+}
+
 pub(super) struct TerrainVertices {
     pub(super) positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     spans: Vec<[u32; 2]>,
     barycentrics: Vec<[u8; 4]>,
     uvs: Vec<[f32; 2]>,
-    pub(super) indices: Vec<u32>,
+    indices: PackedIndices,
     pub(super) buckets: HashMap<u64, NonZeroU32>,
     next: Vec<Option<NonZeroU32>>,
     identities: Vec<Option<NonZeroU32>>,
 }
 
-impl TerrainVertices {
-    pub(super) fn with_index_capacity(count: usize) -> Self {
+impl Default for TerrainVertices {
+    fn default() -> Self {
         Self {
-            indices: Vec::with_capacity(count),
+            positions: Vec::new(),
+            normals: Vec::new(),
+            spans: Vec::new(),
+            barycentrics: Vec::new(),
+            uvs: Vec::new(),
+            indices: PackedIndices::with_capacity(IndexFormat::U32, 0),
+            buckets: HashMap::new(),
+            next: Vec::new(),
+            identities: Vec::new(),
+        }
+    }
+}
+
+impl TerrainVertices {
+    pub(super) fn with_index_capacity(count: usize, format: IndexFormat) -> Self {
+        Self {
+            indices: PackedIndices::with_capacity(format, count),
             ..Self::default()
         }
+    }
+
+    pub(super) fn push_index(&mut self, index: u32) -> Result<(), TerrainError> {
+        self.indices.push(index)
+    }
+
+    #[cfg(test)]
+    pub(super) fn index_count(&self) -> usize {
+        self.indices.len()
     }
 
     fn vertex(&self, index: usize) -> TerrainVertex {
@@ -260,7 +348,7 @@ impl TerrainVertices {
         while let Some(previous) = candidate {
             let index = identity_index(previous)?;
             if self.identities[index] == identity && self.vertex(index).bits() == vertex.bits() {
-                self.indices.push(previous.get() - 1);
+                self.push_index(previous.get() - 1)?;
                 return Ok(());
             }
             candidate = self.next[index];
@@ -280,8 +368,7 @@ impl TerrainVertices {
         self.identities.push(identity);
         self.next.push(self.buckets.get(&hash).copied());
         self.buckets.insert(hash, index);
-        self.indices.push(index.get() - 1);
-        Ok(())
+        self.push_index(index.get() - 1)
     }
 
     pub(super) fn blocks(
@@ -354,7 +441,7 @@ impl TerrainVertices {
             VertexAttributeValues::Unorm8x4(self.barycentrics),
         )
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs)
-        .with_inserted_indices(Indices::U32(self.indices))
+        .with_inserted_indices(self.indices.finish())
     }
 }
 
