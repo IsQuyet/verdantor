@@ -23,6 +23,11 @@ pub enum SceneError {
         /// 工作域诊断。
         message: String,
     },
+    /// 场景释放区块来源的后台回收未能完成。
+    SourceRetirement {
+        /// 后台回收诊断。
+        message: String,
+    },
     /// 场景放置不能由当前参考系表达。
     Space(SpaceError),
     /// 退役过程中渲染设备或卸载观测不可用。
@@ -43,6 +48,7 @@ impl fmt::Display for SceneError {
             Self::Packing { key, message } => {
                 write!(formatter, "自然场景后台打包失败 {key:?}：{message}")
             }
+            Self::SourceRetirement { message } => write!(formatter, "场景来源回收失败：{message}"),
             Self::Space(error) => write!(formatter, "场景参考系放置失败：{error}"),
             Self::GpuReleaseUnavailable => formatter.write_str("渲染设备或场景卸载观测不可用"),
             Self::GpuReleaseCapacity => formatter.write_str("GPU 待卸载资产超出跟踪额度"),
@@ -58,6 +64,7 @@ impl std::error::Error for SceneError {
             Self::Space(error) => Some(error),
             Self::WrongDisplay
             | Self::Packing { .. }
+            | Self::SourceRetirement { .. }
             | Self::GpuReleaseUnavailable
             | Self::GpuReleaseCapacity
             | Self::GpuReleaseBusy => None,

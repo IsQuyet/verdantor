@@ -10,6 +10,7 @@ mod packing;
 mod prune;
 pub(crate) mod release;
 mod retirement;
+mod source_retirement;
 mod state;
 
 pub use assets::SceneAssets;
