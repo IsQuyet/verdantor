@@ -249,19 +249,34 @@ impl ChunkTarget {
     pub(super) fn rebuild(&self, data: ChunkData) -> Result<ChunkSnapshot, UpdateError> {
         let data = ContentChunk::new(Arc::clone(&self.content), data)
             .map_err(|(index, source)| UpdateError::InvalidContent { index, source })?;
-        let snapshot = ChunkSnapshot::new(
-            self.key,
-            self.generation,
-            data,
-            self.columns,
-            self.changed,
-            self.bricks.clone(),
-        )?;
-        let content_id = snapshot.content_id();
+        let snapshot = {
+            #[cfg(feature = "profiling-detailed")]
+            let _span =
+                tracing::info_span!(target: "verdantor::profiling", "world_state.update.snapshot")
+                    .entered();
+            ChunkSnapshot::new(
+                self.key,
+                self.generation,
+                data,
+                self.columns,
+                self.changed,
+                self.bricks.clone(),
+            )?
+        };
+        let content_id = {
+            #[cfg(feature = "profiling-detailed")]
+            let _span = tracing::info_span!(target: "verdantor::profiling", "world_state.update.content_id").entered();
+            snapshot.content_id()
+        };
         if content_id != self.content_id {
             return Err(UpdateError::ContentMismatch);
         }
-        if snapshot.revision_with_content_id(content_id) != self.revision {
+        let revision = {
+            #[cfg(feature = "profiling-detailed")]
+            let _span = tracing::info_span!(target: "verdantor::profiling", "world_state.update.revision_id").entered();
+            snapshot.revision_with_content_id(content_id)
+        };
+        if revision != self.revision {
             return Err(UpdateError::RevisionMismatch);
         }
         Ok(snapshot)

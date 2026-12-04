@@ -6405,6 +6405,7 @@ dependencies = [
  "blake3",
  "content",
  "space",
+ "tracing",
  "uuid",
  "voxel",
 ]

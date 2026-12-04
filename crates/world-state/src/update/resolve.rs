@@ -212,7 +212,11 @@ impl PreparedChunkResolve<'_> {
         check_rebuild_budget(self.peak_bytes, max_bytes)?;
         #[cfg(test)]
         let active_before = PREPARED_RESOLVE_ACTIVE.with(std::cell::Cell::get);
-        let (target, data) = self.into_rebuild_parts(max_bytes)?;
+        let (target, data) = {
+            #[cfg(feature = "profiling-detailed")]
+            let _span = tracing::info_span!(target: "verdantor::profiling", "world_state.update.materialize").entered();
+            self.into_rebuild_parts(max_bytes)?
+        };
         #[cfg(test)]
         assert_prepared_wrapper_dropped(active_before);
         target.rebuild(data)
