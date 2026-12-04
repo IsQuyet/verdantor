@@ -7,7 +7,7 @@ use std::{
 
 use bevy_asset::RenderAssetUsages;
 use bevy_math::{DVec3, I64Vec3, IVec3, UVec4, Vec4};
-use bevy_mesh::{Indices, Mesh, PrimitiveTopology};
+use bevy_mesh::{Indices, Mesh, PrimitiveTopology, VertexAttributeValues};
 use bevy_pbr::StandardMaterialUniform;
 use bevy_render::render_resource::ShaderType;
 use content::TexturePeriod;
@@ -165,7 +165,22 @@ fn identity_index(identity: NonZeroU32) -> Result<usize, TerrainError> {
     usize::try_from(identity.get() - 1).map_err(|_| TerrainError::SizeOverflow)
 }
 
-type VertexBits = ([u32; 3], [u32; 3], [u32; 2], [u32; 3], [u32; 2]);
+/// 自然曲面顶点只来自三个角之一，硬几何不参与自然材料混合。
+/// Unorm8 在顶点获取时把两个端点精确还原为 0.0 与 1.0，第四分量恒为零。
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Barycentric([u8; 4]);
+
+impl Barycentric {
+    pub(super) const UNUSED: Self = Self([0; 4]);
+    pub(super) const CORNERS: [Self; 3] = [
+        Self([255, 0, 0, 0]),
+        Self([0, 255, 0, 0]),
+        Self([0, 0, 255, 0]),
+    ];
+}
+
+type VertexBits = ([u32; 3], [u32; 3], [u32; 2], Barycentric, [u32; 2]);
 
 /// 字段恰好对应标准 Mesh 的五个紧凑属性，repr(C) 让预算的大小不依赖 Rust 字段重排。
 #[repr(C)]
@@ -174,7 +189,7 @@ pub(super) struct TerrainVertex {
     pub(super) position: [f32; 3],
     pub(super) normal: [f32; 3],
     pub(super) span: [u32; 2],
-    pub(super) barycentric: [f32; 3],
+    pub(super) barycentric: Barycentric,
     pub(super) uv: [f32; 2],
 }
 
@@ -184,7 +199,7 @@ impl TerrainVertex {
             self.position.map(f32::to_bits),
             self.normal.map(f32::to_bits),
             self.span,
-            self.barycentric.map(f32::to_bits),
+            self.barycentric,
             self.uv.map(f32::to_bits),
         )
     }
@@ -204,7 +219,7 @@ pub(super) struct TerrainVertices {
     pub(super) positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     spans: Vec<[u32; 2]>,
-    barycentrics: Vec<[f32; 3]>,
+    barycentrics: Vec<[u8; 4]>,
     uvs: Vec<[f32; 2]>,
     pub(super) indices: Vec<u32>,
     pub(super) buckets: HashMap<u64, NonZeroU32>,
@@ -225,7 +240,7 @@ impl TerrainVertices {
             position: self.positions[index],
             normal: self.normals[index],
             span: self.spans[index],
-            barycentric: self.barycentrics[index],
+            barycentric: Barycentric(self.barycentrics[index]),
             uv: self.uvs[index],
         }
     }
@@ -260,7 +275,7 @@ impl TerrainVertices {
         self.positions.push(vertex.position);
         self.normals.push(vertex.normal);
         self.spans.push(vertex.span);
-        self.barycentrics.push(vertex.barycentric);
+        self.barycentrics.push(vertex.barycentric.0);
         self.uvs.push(vertex.uv);
         self.identities.push(identity);
         self.next.push(self.buckets.get(&hash).copied());
@@ -314,7 +329,7 @@ impl TerrainVertices {
                             .to_array(),
                         normal,
                         span: [row, 0],
-                        barycentric: [0.0; 3],
+                        barycentric: Barycentric::UNUSED,
                         uv,
                     },
                     None,
@@ -334,7 +349,10 @@ impl TerrainVertices {
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
         .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals)
         .with_inserted_attribute(ATTRIBUTE_MATERIAL_SPAN, self.spans)
-        .with_inserted_attribute(ATTRIBUTE_BARYCENTRIC, self.barycentrics)
+        .with_inserted_attribute(
+            ATTRIBUTE_BARYCENTRIC,
+            VertexAttributeValues::Unorm8x4(self.barycentrics),
+        )
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs)
         .with_inserted_indices(Indices::U32(self.indices))
     }

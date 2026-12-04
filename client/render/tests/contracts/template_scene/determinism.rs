@@ -53,28 +53,37 @@ fn mesh_sections(mesh: &Mesh) -> ByteSections {
         mesh.count_vertices()
     );
     let mut offset = 0;
+    let mut formats = Vec::new();
     for (attribute, values) in mesh.attributes() {
         assert_eq!(
             values.len(),
             mesh.count_vertices(),
             "不能接受被 Bevy 截短的属性"
         );
-        assert!(matches!(
-            values,
+        let native_words = match values {
             VertexAttributeValues::Float32x2(_)
-                | VertexAttributeValues::Float32x3(_)
-                | VertexAttributeValues::Uint32x2(_)
-        ));
+            | VertexAttributeValues::Float32x3(_)
+            | VertexAttributeValues::Uint32x2(_) => true,
+            VertexAttributeValues::Unorm8x4(_) => false,
+            _ => panic!("未登记的地形顶点属性格式：{:?}", attribute.format),
+        };
         writeln!(
             layout,
             "{} {:?} {:?} offset={offset}",
             attribute.name, attribute.id, attribute.format
         )
         .unwrap();
-        offset += attribute.format.size();
+        let size = usize::try_from(attribute.format.size()).unwrap();
+        formats.push((offset..offset + size, native_words));
+        offset += size;
+        let bytes = values.get_bytes();
         sections.insert(
             format!("attribute/{}", attribute.name),
-            canonical_words(values.get_bytes()),
+            if native_words {
+                canonical_words(bytes)
+            } else {
+                bytes.to_vec()
+            },
         );
     }
     assert_eq!(sections.len(), 5, "正式地形的五类属性必须全部导出");
@@ -82,8 +91,21 @@ fn mesh_sections(mesh: &Mesh) -> ByteSections {
     assert!(matches!(mesh.indices(), Some(bevy_mesh::Indices::U32(_))));
     let vertices = mesh.create_packed_vertex_buffer_data();
     assert_eq!(vertices.len(), mesh.get_vertex_buffer_size());
+    assert_eq!(vertices.len(), offset * mesh.count_vertices());
+    let mut packed = Vec::with_capacity(vertices.len());
+    for vertex in vertices.chunks_exact(offset) {
+        for (range, native_words) in &formats {
+            let bytes = &vertex[range.clone()];
+            if *native_words {
+                packed.extend(canonical_words(bytes));
+            } else {
+                // 归一化字节是按通道排列的，保持顺序而不按机器字节序转换。
+                packed.extend_from_slice(bytes);
+            }
+        }
+    }
     sections.insert("mesh/layout".into(), layout.into_bytes());
-    sections.insert("mesh/vertices".into(), canonical_words(&vertices));
+    sections.insert("mesh/vertices".into(), packed);
     sections.insert(
         "mesh/indices".into(),
         canonical_words(mesh.get_index_buffer_bytes().unwrap()),

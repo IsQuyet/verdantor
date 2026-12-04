@@ -17,7 +17,7 @@ struct TerrainVertex {
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(8) material_span: vec2<u32>,
-    @location(9) barycentric: vec3<f32>,
+    @location(9) barycentric: vec4<f32>,
 }
 
 struct TerrainVertexOutput {
@@ -44,7 +44,7 @@ fn vertex(in: TerrainVertex) -> TerrainVertexOutput {
     @if(VISIBILITY_RANGE_DITHER)
     out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(in.instance_index, world_from_local[3]);
     out.local_cells = in.position * 2.0;
-    out.barycentric = in.barycentric;
+    out.barycentric = in.barycentric.xyz;
     out.material_span = in.material_span;
     out.uv = in.uv;
     return out;

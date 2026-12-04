@@ -149,7 +149,7 @@ fn assert_projected_distribution(record: &DisplayRecord, prepared: &PreparedTerr
     else {
         panic!("区间属性")
     };
-    let VertexAttributeValues::Float32x3(barycentrics) =
+    let VertexAttributeValues::Unorm8x4(barycentrics) =
         prepared.mesh.attribute(ATTRIBUTE_BARYCENTRIC).unwrap()
     else {
         panic!("重心属性")
@@ -172,6 +172,10 @@ fn assert_projected_distribution(record: &DisplayRecord, prepared: &PreparedTerr
                 positions[source_triangle[corner]].map(f32::to_bits)
             );
             assert_eq!(spans[triangle[corner]], spans[triangle[0]]);
+            let [x, y, z, spare] = barycentrics[triangle[corner]];
+            assert_eq!(spare, 0);
+            assert_eq!(u16::from(x) + u16::from(y) + u16::from(z), 255);
+            assert!([x, y, z].into_iter().all(|axis| axis == 0 || axis == 255));
         }
         for ((&id, weights), influence) in
             union.iter().zip(&prepared.influences[begin..begin + count])
@@ -190,7 +194,8 @@ fn assert_projected_distribution(record: &DisplayRecord, prepared: &PreparedTerr
                 let mut basis = [0.0; 3];
                 for corner in 0..3 {
                     for (axis, value) in basis.iter_mut().enumerate() {
-                        *value += point[corner] * f64::from(barycentrics[triangle[corner]][axis]);
+                        *value += point[corner]
+                            * (f64::from(barycentrics[triangle[corner]][axis]) / 255.0);
                     }
                 }
                 let actual = basis

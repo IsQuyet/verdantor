@@ -11,7 +11,8 @@ use crate::terrain::{
     TerrainError, TerrainInfluence,
     distributions::SourceDistributions,
     packing::{
-        PackingBudget, TerrainVertex, TerrainVertices, material_parameter_bytes, texture_phase,
+        Barycentric, PackingBudget, TerrainVertex, TerrainVertices, material_parameter_bytes,
+        texture_phase,
     },
     tests::reference::{constant_distribution, same_distribution, triangle_union},
 };
@@ -91,7 +92,7 @@ fn vertex() -> TerrainVertex {
         position: [0.0; 3],
         normal: [0.0, 1.0, 0.0],
         span: [0, 1],
-        barycentric: [1.0, 0.0, 0.0],
+        barycentric: Barycentric::CORNERS[0],
         uv: [0.0; 2],
     }
 }
@@ -104,7 +105,7 @@ fn shares_vertices_only_when_all_attributes_and_semantic_seams_match() {
     variants[0].position[0] = f32::from_bits(1);
     variants[1].normal[1] = -1.0;
     variants[2].span[0] = 1;
-    variants[3].barycentric = [0.0, 1.0, 0.0];
+    variants[3].barycentric = Barycentric::CORNERS[1];
     variants[4].uv[0] = -0.0;
     let mut output = TerrainVertices::default();
     let budget = PackingBudget::new(9, usize::MAX).unwrap();
@@ -141,6 +142,7 @@ fn checks_vertex_hash_collisions_against_complete_attributes() {
 // 按实际唯一顶点和完整索引收费，差一个字节时在新增前拒绝。
 #[test]
 fn charges_unique_vertices_and_all_indices_before_growing() {
+    assert_eq!(size_of::<TerrainVertex>(), 44);
     let mut triangle = [vertex(); 3];
     triangle[1].position[0] = 1.0;
     triangle[2].position[2] = 1.0;
