@@ -18,11 +18,12 @@ use bevy::{
         renderer::{RenderAdapterInfo, RenderDevice},
         settings::{MemoryHints, RenderCreation, WgpuSettings},
     },
+    time::TimeUpdateStrategy,
     window::PrimaryWindow,
 };
 use devtools::{Reading, ShutdownStatus, Telemetry};
 use render::NaturalScene;
-use replica::{ClientSession, install_client};
+use replica::{ClientSession, GroupId, install_client};
 use serde_json::json;
 use terrain_display::NaturalView;
 
@@ -62,12 +63,13 @@ fn default_surface_resource_usage() {
         .unwrap();
     let mut samples = Samples::new(output);
     let retention = std::env::var_os("VERDANTOR_SOURCE_RETENTION").is_some();
+    let edit = retention || std::env::var_os("VERDANTOR_MEMORY_EDIT").is_some();
     assert!(
-        !retention || cfg!(feature = "memory-inventory"),
-        "来源盘点需要 memory-inventory"
+        !edit || cfg!(feature = "memory-inventory"),
+        "编辑专项夹具需要 memory-inventory"
     );
-    let retention_world = retention.then(|| tempfile::tempdir().unwrap());
-    let options = resource_options(retention_world.as_ref().map(tempfile::TempDir::path));
+    let persistent_world = edit.then(|| tempfile::tempdir().unwrap());
+    let options = resource_options(persistent_world.as_ref().map(tempfile::TempDir::path));
     let (factory, integrated) = start(&options).unwrap();
     let Integrated {
         connection,
@@ -82,12 +84,7 @@ fn default_surface_resource_usage() {
     let (runtime, completion) =
         ClientRuntime::new_connected(display, &options, connector, connection.receipt);
 
-    let policy = std::env::var("VERDANTOR_GPU_POLICY").ok();
-    let memory_hints = match policy.as_deref() {
-        None | Some("performance") => MemoryHints::Performance,
-        Some("memory") => MemoryHints::MemoryUsage,
-        Some(value) => panic!("未知 GPU 策略：{value}"),
-    };
+    let (policy, memory_hints) = memory_policy();
     let mut app = offscreen_app(RenderCreation::from(WgpuSettings {
         memory_hints,
         ..default()
@@ -98,7 +95,8 @@ fn default_surface_resource_usage() {
         "mesher": format!("{:?}", options.mesher), "shading": format!("{:?}", options.shading),
         "adapter": &adapter.name, "backend": format!("{:?}", adapter.backend),
         "target": [1280, 720], "native_window": false, "pipelined_rendering": false,
-        "gpu_policy": policy.as_deref().unwrap_or("performance"), "source_retention": retention,
+        "gpu_policy": policy, "source_retention": retention, "persistent_edit": edit,
+        "fixed_movement_steps": edit && !retention,
     }));
     let target = app
         .world_mut()
@@ -141,7 +139,7 @@ fn default_surface_resource_usage() {
     let mut system_worker = devtools::install_system(&mut app).unwrap();
 
     samples.retention = retention;
-    measure_lifecycle(&mut app, &mut samples, policy.is_none());
+    measure_lifecycle(&mut app, &mut samples, edit);
     drop(app);
     let status = system_worker.shutdown();
     let result = finish_shutdown(owner, &completion);
@@ -173,23 +171,31 @@ fn resource_options(world: Option<&Path>) -> Options {
     options
 }
 
-fn measure_lifecycle(app: &mut App, samples: &mut Samples, reopen: bool) {
+fn memory_policy() -> (&'static str, MemoryHints) {
+    match std::env::var("VERDANTOR_GPU_POLICY").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("performance") => {
+            ("performance", MemoryHints::Performance)
+        }
+        Ok("memory") => ("memory", MemoryHints::MemoryUsage),
+        other => panic!("未知 GPU 策略：{other:?}"),
+    }
+}
+
+fn measure_lifecycle(app: &mut App, samples: &mut Samples, edit: bool) {
     samples.ready(app, "cold_load");
     samples.hold(app, "stable", REST);
     samples.gpu_blocks(app, "stable");
-    #[cfg(feature = "memory-inventory")]
-    if samples.retention {
-        let saved = super::source_retention::measure_edit(app, |app, stage| {
-            samples.record_sources(app, stage);
-        });
-        samples.write(&json!({"kind": "source_edit_saved", "sequence": saved.seq().value()}));
-    }
+    let saved = edit.then(|| measure_persistent_edit(app, samples));
     let run = app.world().resource::<ClientSession>().run();
     let before = center(app);
     app.world_mut()
         .resource_mut::<ButtonInput<KeyCode>>()
         .press(KeyCode::KeyD);
-    samples.hold(app, "moving", MOVE);
+    if edit && !samples.retention {
+        samples.move_fixed_steps(app);
+    } else {
+        samples.hold(app, "moving", MOVE);
+    }
     app.world_mut()
         .resource_mut::<ButtonInput<KeyCode>>()
         .reset(KeyCode::KeyD);
@@ -204,16 +210,41 @@ fn measure_lifecycle(app: &mut App, samples: &mut Samples, reopen: bool) {
         samples.record_sources(app, "settled_after_move");
     }
     samples.gpu_blocks(app, "settled_after_move");
-    if !reopen {
-        return;
-    }
     app.world_mut()
         .write_message(RestartRequest::Confirm)
         .unwrap();
     samples.ready(app, "reopen");
-    assert_ne!(app.world().resource::<ClientSession>().run(), run);
+    let session = app.world().resource::<ClientSession>();
+    assert_ne!(session.run(), run);
+    if let Some(saved) = saved {
+        let confirmed = session.replica(GroupId(0)).unwrap().confirmed();
+        let restored = confirmed.at().unwrap().seq().value();
+        assert_eq!(restored, saved, "重开必须恢复实际编辑的耐久提交");
+        samples.write(&json!({"kind": "reopen_edit_restored", "sequence": restored}));
+    }
     samples.hold(app, "reopened_stable", REST);
     samples.gpu_blocks(app, "reopened_stable");
+}
+
+#[cfg(feature = "memory-inventory")]
+fn measure_persistent_edit(app: &mut App, samples: &mut Samples) -> u64 {
+    let started = Instant::now();
+    let saved = super::source_retention::measure_edit(app, |app, stage| {
+        samples.record(app, stage);
+        if samples.retention {
+            samples.record_sources(app, stage);
+        }
+    });
+    let sequence = saved.seq().value();
+    samples.write(&json!({
+        "kind": "source_edit_saved", "sequence": sequence, "elapsed_us": started.elapsed().as_micros(),
+    }));
+    sequence
+}
+
+#[cfg(not(feature = "memory-inventory"))]
+fn measure_persistent_edit(_: &mut App, _: &mut Samples) -> u64 {
+    unreachable!("编辑专项夹具需要 memory-inventory")
 }
 
 fn center(app: &App) -> Option<[i64; 3]> {
@@ -391,6 +422,22 @@ impl Samples {
                 )
             });
         }
+    }
+
+    fn move_fixed_steps(&mut self, app: &mut App) {
+        let previous = std::mem::replace(
+            &mut *app.world_mut().resource_mut::<TimeUpdateStrategy>(),
+            TimeUpdateStrategy::ManualDuration(FRAME_PERIOD),
+        );
+        self.record(app, "moving");
+        // 配对时让同一段输入推进相同的模拟距离；app.update 仍按实际墙钟计时。
+        let frames = MOVE.as_nanos().div_ceil(FRAME_PERIOD.as_nanos());
+        for _ in 0..frames {
+            self.step(app, "moving");
+        }
+        self.record(app, "moving");
+        self.timing("moving");
+        app.insert_resource(previous);
     }
 
     fn hold(&mut self, app: &mut App, stage: &str, duration: Duration) {
