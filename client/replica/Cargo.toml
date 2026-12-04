@@ -13,7 +13,12 @@ bench = false
 [features]
 memory-inventory = []
 profiling = ["content/profiling", "dep:tracing", "voxel/profiling"]
-profiling-detailed = ["content/profiling-detailed", "profiling", "voxel/profiling-detailed"]
+profiling-detailed = [
+    "content/profiling-detailed",
+    "profiling",
+    "voxel/profiling-detailed",
+    "world-state/profiling-detailed",
+]
 tracy = ["profiling", "tracing-tracy/enable", "tracing-tracy/ondemand"]
 
 [dependencies]
