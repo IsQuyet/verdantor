@@ -16,7 +16,6 @@ use world_state::CommitPoint;
 
 use crate::{
     application::finish_shutdown,
-    camera::FlyCamera,
     config::{Options, ViewDistance},
     edit_interaction::EditInteractionState,
     edit_pick::EditPick,
@@ -35,6 +34,7 @@ use super::{
         input_events::{press_left, tap},
         smooth_edit::presentation,
     },
+    walking_start::{self, PreparedStart, START_TOLERANCE_METRES},
     walking_taps::sample_taps,
 };
 
@@ -42,7 +42,6 @@ const LOAD_WAIT: Duration = Duration::from_mins(3);
 pub(super) const STEP_WAIT: Duration = Duration::from_secs(20);
 // 从默认出生点沿 -Z 定时行走，路线保留在出生区块内，三档复用同样的预热条件。
 const HOLD: Duration = Duration::from_millis(760);
-const WARM_STEPS: u64 = 12;
 
 // 三档用同一生成规格、朝向和按键时长；30 FPS 档接着采集存档闭环。
 #[test]
@@ -73,6 +72,7 @@ fn paired(
     let uncapped = trial(uncapped_app, options, &directory.join("uncapped"), 0, false)?;
     verify_pair(&first, &second)?;
     verify_pair(&first, &uncapped)?;
+    verify_start(&second.start, &uncapped.start)?;
     if [first, second, uncapped].iter().all(|route| route.taps_ok) {
         Ok(())
     } else {
@@ -111,20 +111,32 @@ fn trial(
 
 #[derive(Clone, Copy, Debug)]
 struct Route {
-    start: MotionPose,
+    start: PreparedStart,
     end: MotionPose,
     taps_ok: bool,
 }
 
-fn verify_pair(first: &Route, second: &Route) -> Result<(), String> {
-    // 自然坡地静止时允许毫米级漂移；两次输入采样落在不同帧，允许两个固定步的位移差。
-    let difference =
-        displacement(first.start, first.end)[2] - displacement(second.start, second.end)[2];
-    if displacement(first.start, second.start)
+fn verify_start(first: &PreparedStart, second: &PreparedStart) -> Result<(), String> {
+    if first.landed != second.landed {
+        return Err(format!("权威落脚姿势不一致：{first:?} / {second:?}"));
+    }
+    let delta = displacement(first.warm, second.warm);
+    // 自然坡地有毫米级漂移；比较的是实际按键前观察到的三轴权威起点。
+    if delta
         .into_iter()
-        .any(|axis| axis.abs() > 0.01)
-        || difference.abs() > 0.16
+        .any(|axis| axis.abs() > START_TOLERANCE_METRES)
     {
+        return Err(format!("配对起点相差 {delta:?}m：{first:?} / {second:?}"));
+    }
+    Ok(())
+}
+
+fn verify_pair(first: &Route, second: &Route) -> Result<(), String> {
+    verify_start(&first.start, &second.start)?;
+    // 两档采样落在不同帧，行走距离保留两个固定步的原容差。
+    let difference = displacement(first.start.warm, first.end)[2]
+        - displacement(second.start.warm, second.end)[2];
+    if difference.abs() > 0.16 {
         return Err(format!("配对路线不一致：{first:?} / {second:?}"));
     }
     Ok(())
@@ -132,8 +144,9 @@ fn verify_pair(first: &Route, second: &Route) -> Result<(), String> {
 
 fn measure(app: &mut App, frame_hz: u32, edits: bool) -> Result<Route, String> {
     let mut clock = FrameClock::new();
-    let start = load(app, &mut clock, 60, None)?;
-    let warm = warm(app, &mut clock, start)?;
+    let cold = load(app, &mut clock, 60, None)?;
+    let start = walking_start::prepare(app, &mut clock, cold)?;
+    let warm = start.warm;
     let (release, frames, held) = traverse(app, &mut clock, warm, frame_hz)?;
     let end = rest(app, &mut clock, release, frame_hz)?;
     let [x, y, z] = displacement(warm, end);
@@ -145,7 +158,7 @@ fn measure(app: &mut App, frame_hz: u32, edits: bool) -> Result<Route, String> {
     }
     let taps_ok = sample_taps(app, &mut clock, frame_hz)?;
     Ok(Route {
-        start: warm,
+        start,
         end,
         taps_ok,
     })
@@ -208,30 +221,6 @@ fn load(
         return Err("F8 后完整视距已恢复，但没有观察到可行走状态".to_owned());
     }
     Ok(pose)
-}
-
-fn warm(app: &mut App, clock: &mut FrameClock, initial: MotionPose) -> Result<MotionPose, String> {
-    let _phase = tracing::info_span!(target: "verdantor::profiling", "app.motion.sample_phase", phase = "warm").entered();
-    let world = app.world_mut();
-    world
-        .query_filtered::<&mut Transform, With<FlyCamera>>()
-        .single_mut(world)
-        .map_err(|error| error.to_string())?
-        .rotation = Quat::from_rotation_x(-0.95);
-    clock.until(
-        app,
-        60,
-        STEP_WAIT,
-        "同起点预热运动、显示和选取",
-        |app| {
-            let world = app.world();
-            let state = authority(world)?;
-            (state.tick.get() >= initial.tick.get() + WARM_STEPS
-                && state.pose.ground_normal().is_some()
-                && world.resource::<EditPick>().preview.is_some())
-            .then_some(state)
-        },
-    )
 }
 
 fn traverse(
