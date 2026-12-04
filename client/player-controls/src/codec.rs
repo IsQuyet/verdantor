@@ -82,6 +82,7 @@ mod tests {
     use super::*;
     use crate::BindingError;
 
+    // 保存并恢复更改过的触发器，未覆盖动作继续使用完整默认绑定。
     #[test]
     fn encoded_overrides_round_trip_and_keep_default_alternates() {
         let bindings = Bindings::default()
@@ -106,6 +107,7 @@ mod tests {
         assert_eq!(encode(&restored).unwrap(), encoded);
     }
 
+    // 文件中的两项修改作为一个快照校验，互换键位不经过冲突中间态。
     #[test]
     fn complete_override_can_swap_two_keys_without_an_intermediate_conflict() {
         let bytes = br#"{"version":1,"bindings":[
@@ -123,6 +125,7 @@ mod tests {
         );
     }
 
+    // 重复动作、重合动作和拼写错误都使整份配置被拒绝。
     #[test]
     fn malformed_or_conflicting_changes_reject_the_entire_file() {
         let repeated = br#"{"version":1,"bindings":[
@@ -145,6 +148,7 @@ mod tests {
         ));
     }
 
+    // 过大文档不解析，未知版本的内容不按当前版本解释。
     #[test]
     fn checks_size_and_version_before_interpreting_bindings() {
         let big = vec![b' '; MAX_CONFIG_BYTES + 1];

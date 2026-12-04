@@ -132,6 +132,7 @@ impl Bindings {
 mod tests {
     use super::*;
 
+    // 默认快照通过同一套校验，空格按互斥的运动方式分别触发。
     #[test]
     fn defaults_are_valid_and_share_space_only_between_modes() {
         let defaults = Bindings::default();
@@ -145,6 +146,7 @@ mod tests {
         assert!(Action::Ascend.available_in_game(false));
     }
 
+    // 同时可用的动作争用同一个键时，拒绝候选并保留原快照。
     #[test]
     fn overlapping_action_conflict_preserves_the_active_snapshot() {
         let defaults = Bindings::default();
@@ -163,6 +165,7 @@ mod tests {
         );
     }
 
+    // 重开确认与游戏角色移动互斥，可独立使用同一物理键。
     #[test]
     fn disjoint_recovery_panel_can_reuse_a_game_input() {
         let trigger = Trigger::Key(KeyCode::KeyW);
@@ -175,6 +178,7 @@ mod tests {
         );
     }
 
+    // 编辑动作的键盘和鼠标边沿均来自有效快照，提示显示全部绑定。
     #[test]
     fn editing_accepts_both_devices_and_reports_all_active_inputs() {
         let mut keys = ButtonInput::default();
@@ -197,6 +201,7 @@ mod tests {
         assert!(!bindings.just_pressed(Action::Attack, Some(&keys), None));
     }
 
+    // 菜单须始终可通过键盘访问，保留键和不适用的设备应被拒绝。
     #[test]
     fn cannot_remove_the_only_menu_binding_or_capture_reserved_inputs() {
         let defaults = Bindings::default();
