@@ -1,5 +1,7 @@
 //! 客户端跨模块生命周期合同测试入口，仅装配主题模块。
 
+#[cfg(all(windows, feature = "telemetry"))]
+mod batch_probe;
 mod control_settings;
 #[cfg(feature = "devtools")]
 mod devtools_input;

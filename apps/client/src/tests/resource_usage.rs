@@ -332,6 +332,8 @@ impl Samples {
         if self.main_draw_probe {
             let measured = super::main_draw_probe::capture(app);
             self.write(&json!({"kind": "main_draw_probe", "stage": stage, "counts": measured}));
+            let views = super::batch_probe::capture(app.sub_app(RenderApp).world());
+            self.write(&json!({"kind": "scene_batch_probe", "stage": stage, "views": views}));
         }
         let device = app.world().resource::<RenderDevice>();
         let Some(report) = device.wgpu_device().generate_allocator_report() else {
