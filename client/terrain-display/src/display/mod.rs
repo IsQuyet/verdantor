@@ -12,6 +12,6 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub use record::{DisplayRecord, DisplayTicket};
+pub use record::{DisplayPayload, DisplayRecord, DisplayTicket};
 pub use state::NaturalDisplay;
 pub use types::{DisplayEnd, DisplayIssue, DisplayProgress, DisplayShutdown, DisplayStats};

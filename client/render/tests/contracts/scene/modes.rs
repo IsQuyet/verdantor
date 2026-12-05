@@ -74,7 +74,7 @@ fn mode_changes_retire_old_entities_and_discard_prepared_payloads() {
         assert_eq!(scene.assets.len(), 2);
         for root in roots {
             let current = record(&display, root);
-            assert_eq!(current.mesh().mode(), new_mode);
+            assert_eq!(current.mode(), new_mode);
             let expected = prepared_geometry(current);
             let entity = scene.entity(root);
             let handle = scene.handle(entity);
@@ -134,13 +134,12 @@ fn compatible_prepared_results_install_before_newer_cpu_results_in_all_modes() {
         await_meshes(&mut display, &roots);
         let current = record(&display, key(1)).clone();
         assert!(current.ticket().value() > old.ticket().value());
+        let old_sources = old.payload().unwrap().mesh().sources();
         assert_eq!(
-            old.mesh()
-                .sources()
-                .context_status(|key| updated.snapshot(key)),
+            old_sources.context_status(|key| updated.snapshot(key)),
             ContextStatus::Compatible
         );
-        assert!(!old.mesh().sources().matches(|key| updated.snapshot(key)));
+        assert!(!old_sources.matches(|key| updated.snapshot(key)));
         let expected_new = prepared_geometry(&current);
         assert_ne!(
             expected_old.mesh().attribute(Mesh::ATTRIBUTE_POSITION),

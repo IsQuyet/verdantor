@@ -13,6 +13,7 @@ use super::source;
 
 pub(super) enum WorkState {
     Idle,
+    Rebuild,
     Fresh,
     Loading {
         ticket: DisplayTicket,
@@ -32,6 +33,12 @@ pub(super) enum WorkState {
         required: Option<usize>,
         issue: DisplayIssue,
     },
+}
+
+impl WorkState {
+    pub(super) const fn is_queued(&self) -> bool {
+        matches!(self, Self::Idle | Self::Rebuild)
+    }
 }
 
 pub(super) struct Entry {
@@ -111,7 +118,7 @@ impl Entry {
             | WorkState::Waiting { keys: work, .. }
             | WorkState::BlockedInput { keys: work, .. } => keys.extend(work),
             WorkState::BlockedMesh { sources, .. } => keys.extend(sources.chunk_keys()),
-            WorkState::Idle | WorkState::Fresh => {}
+            WorkState::Idle | WorkState::Rebuild | WorkState::Fresh => {}
         }
         keys
     }
@@ -165,7 +172,9 @@ impl Entry {
             }
             _ => {}
         }
-        self.work = if fresh {
+        self.work = if fresh && matches!(self.work, WorkState::Rebuild) {
+            WorkState::Rebuild
+        } else if fresh {
             WorkState::Fresh
         } else {
             WorkState::Idle

@@ -24,11 +24,22 @@ fn assert_natural_contact(
     hole: &ShapeBox,
     cell: &ShapeBox,
 ) {
-    let geometry = record.mesh().surface().unwrap().geometry();
+    let geometry = record
+        .payload()
+        .unwrap()
+        .mesh()
+        .surface()
+        .unwrap()
+        .geometry();
     assert!(!geometry.indices().is_empty());
-    assert_eq!(record.materials().len(), geometry.vertices().len());
-    for vertex in 0..record.materials().len() {
+    assert_eq!(
+        record.payload().unwrap().materials().len(),
+        geometry.vertices().len()
+    );
+    for vertex in 0..record.payload().unwrap().materials().len() {
         let influences = record
+            .payload()
+            .unwrap()
             .materials()
             .vertex(u32::try_from(vertex).unwrap())
             .unwrap();
@@ -79,21 +90,30 @@ fn assert_template_surfaces(record: &DisplayRecord, block: BlockId, hole_interio
     let CompiledBlock::Template(template) = content.block(block).unwrap() else {
         panic!("必须解释为 Template");
     };
-    assert_eq!(record.blocks().quads().len(), shape.surface_patches().len());
+    assert_eq!(
+        record.payload().unwrap().blocks().quads().len(),
+        shape.surface_patches().len()
+    );
     for patch in shape.surface_patches() {
         let face = CubeFace::ALL[2 * patch.axis + usize::from(patch.positive)];
         let [u, v] = face.axes();
         let origin: [f64; 3] = std::array::from_fn(|axis| patch.min[axis] + f64::from(CELL[axis]));
         let size = [patch.max[u] - patch.min[u], patch.max[v] - patch.min[v]];
         assert!(
-            record.blocks().quads().iter().any(|quad| {
-                quad.face() == face && quad.origin() == origin && quad.size() == size
-            }),
+            record
+                .payload()
+                .unwrap()
+                .blocks()
+                .quads()
+                .iter()
+                .any(|quad| {
+                    quad.face() == face && quad.origin() == origin && quad.size() == size
+                }),
             "场景硬几何遗漏实际外露面：{patch:?}"
         );
     }
     let mut face_areas = [0.0; 6];
-    for quad in record.blocks().quads() {
+    for quad in record.payload().unwrap().blocks().quads() {
         let face = CubeFace::ALL
             .iter()
             .position(|&face| face == quad.face())
@@ -174,15 +194,16 @@ fn natural_template_contact_preserves_openings_and_scene_geometry_in_both_method
         let current = record(&display, root);
         assert!(current.sources().matches(|chunk| view.snapshot(chunk)));
         assert!(Arc::ptr_eq(current.sources().content(), &fixture.content));
-        assert_eq!(current.mesh().mode(), NaturalView::Surface(method));
-        let geometry = current.mesh().surface().unwrap().geometry();
+        assert_eq!(current.mode(), NaturalView::Surface(method));
+        let payload = current.payload().unwrap();
+        let geometry = payload.mesh().surface().unwrap().geometry();
         assert_natural_contact(current, &solids, &hole, &cell);
         assert_template_surfaces(current, block, &hole_interior);
         let natural_positions = triangles(geometry)
             .flatten()
             .map(local_meters)
             .collect::<Vec<_>>();
-        let hard_positions = current
+        let hard_positions = payload
             .blocks()
             .quads()
             .iter()

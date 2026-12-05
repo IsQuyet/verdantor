@@ -110,7 +110,7 @@ impl NaturalDisplay {
             && input.center != center
         {
             for &key in &input.keys {
-                if matches!(self.cache.entries[&key].work, WorkState::Idle) {
+                if self.cache.entries[&key].work.is_queued() {
                     self.cache
                         .ready
                         .remove(&ReadyTarget::new(input.center, key));

@@ -20,8 +20,8 @@ use net::{
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use render::{
     ContentGpuAssets, ContentGpuLimits, NaturalChunk, NaturalScene, PreparedTerrainMesh,
-    SceneAssets, SceneBudget, SceneError, SceneLimits, SceneProgress, ShadingMode, TerrainMaterial,
-    TerrainResources, prepare_terrain_mesh,
+    SceneAdvance, SceneAssets, SceneBudget, SceneError, SceneLimits, SceneProgress, ShadingMode,
+    TerrainMaterial, TerrainResources, prepare_terrain_mesh,
 };
 use replica::{ConfirmedView, Replica, ReplicaLimits};
 use space::{ChunkKey, Frame, SpaceId};
@@ -239,7 +239,7 @@ pub(super) fn prepared_geometry(record: &DisplayRecord) -> PreparedTerrainMesh {
     let mut images = Assets::<Image>::default();
     let mut buffers = Assets::<ShaderBuffer>::default();
     let shared = ContentGpuAssets::plan(
-        Arc::clone(record.mesh().sources().content()),
+        Arc::clone(record.sources().content()),
         ShadingMode::Geometry,
         &gpu_limits(),
     )
@@ -303,6 +303,16 @@ impl SceneFixture {
         frame: Frame,
         budget: SceneBudget,
     ) -> Result<SceneProgress, SceneError> {
+        self.advance_effects(display, frame, budget)
+            .map(|advance| advance.progress())
+    }
+
+    pub(super) fn advance_effects(
+        &mut self,
+        display: &NaturalDisplay,
+        frame: Frame,
+        budget: SceneBudget,
+    ) -> Result<SceneAdvance, SceneError> {
         let mut queue = CommandQueue::default();
         let result = self.scene.advance(
             display,

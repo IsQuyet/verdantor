@@ -3,6 +3,7 @@
 mod budget;
 mod fixtures;
 mod groups;
+mod handoff;
 mod lifecycle;
 mod modes;
 #[cfg(feature = "profiling")]

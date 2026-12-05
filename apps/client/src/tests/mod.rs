@@ -9,6 +9,7 @@ mod headless;
 mod headless_metrics;
 mod input_events;
 mod lifecycle;
+mod lifecycle_reference;
 mod lifecycle_support;
 #[cfg(all(windows, feature = "telemetry"))]
 mod main_draw_probe;

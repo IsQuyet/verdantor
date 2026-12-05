@@ -157,15 +157,7 @@ pub(in crate::display) fn record(mode: NaturalView, occupied: bool) -> DisplayRe
     let MeshCompletion::Built(Ok(build)) = task.execute(&mut MeshScratch::default()) else {
         panic!("内存分项测试应构建完整显示结果");
     };
-    DisplayRecord {
-        ticket: DisplayTicket(NonZeroU64::MIN),
-        mesh: Arc::new(build.mesh),
-        materials: Arc::new(build.materials),
-        blocks: Arc::new(build.blocks),
-        sources: Arc::new(build.sources),
-        speculative: false,
-        usage: build.usage,
-    }
+    DisplayRecord::new(DisplayTicket(NonZeroU64::MIN), build, false)
 }
 
 pub(super) fn record_sample_data(content: &CompiledContent, occupied: bool) -> ChunkData {

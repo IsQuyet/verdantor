@@ -248,15 +248,7 @@ impl NaturalDisplay {
                 };
                 return;
             }
-            entry.displayed = Some(DisplayRecord {
-                ticket: tag.ticket,
-                mesh: Arc::new(build.mesh),
-                materials: Arc::new(build.materials),
-                blocks: Arc::new(build.blocks),
-                sources: Arc::new(build.sources),
-                speculative,
-                usage: build.usage,
-            });
+            entry.displayed = Some(DisplayRecord::new(tag.ticket, build, speculative));
             entry.work = if fresh {
                 WorkState::Fresh
             } else {

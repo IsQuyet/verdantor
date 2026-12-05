@@ -101,6 +101,7 @@ impl DisplayMesh {
         }
     }
 
+    #[cfg(feature = "profiling")]
     pub(crate) fn is_empty(&self) -> bool {
         match self {
             Self::Surface(mesh) => mesh.geometry().indices().is_empty(),

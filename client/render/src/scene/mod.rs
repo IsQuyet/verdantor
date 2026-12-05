@@ -13,6 +13,7 @@ mod retirement;
 mod source_retirement;
 mod state;
 
+pub use advance::SceneAdvance;
 pub use assets::SceneAssets;
 pub use config::{SceneBudget, SceneLimits, SceneProgress, SceneStats};
 pub use error::SceneError;

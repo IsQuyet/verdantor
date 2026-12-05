@@ -272,19 +272,21 @@ pub(super) fn upload(
     let _advance =
         tracing::info_span!(target: "verdantor::profiling", "app.scene.advance").entered();
     let started = runtime.diagnostic_clock();
-    let result = runtime.world.display.as_ref().map(|display| {
-        scene.advance(
-            display,
-            frame.into_inner().0,
-            &mut assets.assets(),
-            &mut resources,
-            &mut commands,
-            SceneBudget {
-                updates: 4,
-                upload_bytes: UPLOAD_BYTES,
-                removals: 8,
-            },
-        )
+    let result = runtime.world.display.as_mut().map(|display| {
+        scene
+            .advance(
+                display,
+                frame.into_inner().0,
+                &mut assets.assets(),
+                &mut resources,
+                &mut commands,
+                SceneBudget {
+                    updates: 4,
+                    upload_bytes: UPLOAD_BYTES,
+                    removals: 8,
+                },
+            )
+            .map(|advance| advance.apply(display))
     });
     runtime.record_cpu(CpuStage::SceneAdvance, started);
     let stats = scene.stats();

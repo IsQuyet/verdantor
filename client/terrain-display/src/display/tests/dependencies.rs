@@ -235,7 +235,10 @@ fn equal_mixed_bricks_rebind_speculative_mesh_without_replacing_it() {
         panic!("应继续持有原网格");
     };
     assert_eq!(current.ticket(), retained.ticket());
-    assert!(Arc::ptr_eq(current.mesh(), retained.mesh()));
+    assert!(Arc::ptr_eq(
+        current.payload().unwrap(),
+        retained.payload().unwrap()
+    ));
     assert!(!current.speculative);
     assert!(
         current

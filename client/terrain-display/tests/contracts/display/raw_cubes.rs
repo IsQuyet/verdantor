@@ -40,7 +40,7 @@ fn raw_cubes_build_without_diagonal_neighbors_while_surfaces_wait() {
             NaturalView::RawCubes => {
                 await_mesh(&mut display, key(0));
                 let current = record(&display, key(0));
-                let raw = current.mesh().raw_cubes().unwrap();
+                let raw = current.payload().unwrap().mesh().raw_cubes().unwrap();
                 assert!(!raw.geometry().indices().is_empty());
                 let unread = key(0).checked_offset([0, 1, 0]).unwrap();
                 assert!(raw.sources().matches(|source| if source == unread {
@@ -55,7 +55,14 @@ fn raw_cubes_build_without_diagonal_neighbors_while_surfaces_wait() {
                         input.snapshot(source)
                     }));
                 }
-                assert!(current.mesh().sources().matches(|key| input.snapshot(key)));
+                assert!(
+                    current
+                        .payload()
+                        .unwrap()
+                        .mesh()
+                        .sources()
+                        .matches(|key| input.snapshot(key))
+                );
                 assert_eq!(display.stats().waiting, 0);
                 assert_eq!(display.issue(key(0)), None);
             }
@@ -101,6 +108,8 @@ fn raw_cubes_wait_for_each_missing_legal_face_neighbor() {
         await_mesh(&mut display, key(0));
         assert!(
             !record(&display, key(0))
+                .payload()
+                .unwrap()
                 .mesh()
                 .raw_cubes()
                 .unwrap()
@@ -153,7 +162,7 @@ fn raw_cube_input_charges_seven_chunks_and_mode_change_releases_surface_blocking
     assert_eq!(display.stats().input_bytes, raw_bytes);
     await_mesh(&mut display, key(0));
     assert_eq!(
-        record(&display, key(0)).mesh().mode(),
+        record(&display, key(0)).payload().unwrap().mesh().mode(),
         NaturalView::RawCubes
     );
     assert_eq!(display.stats().input_bytes, 0);
@@ -213,14 +222,15 @@ fn raw_cube_results_charge_actual_payload_and_release_owner_budget_on_removal() 
         .unwrap();
     await_mesh(&mut display, key(0));
     let held = record(&display, key(0)).clone();
-    let raw = held.mesh().raw_cubes().unwrap();
+    let payload = held.payload().unwrap();
+    let raw = payload.mesh().raw_cubes().unwrap();
     assert_eq!(
-        held.mesh().memory_usage().total_bytes(),
+        payload.mesh().memory_usage().total_bytes(),
         size_of::<DisplayMesh>() + raw.memory_usage().heap_bytes
     );
-    assert_eq!(held.materials().len(), raw.materials().len());
+    assert_eq!(payload.materials().len(), raw.materials().len());
     for (vertex, &material) in raw.materials().iter().enumerate() {
-        let influences = held
+        let influences = payload
             .materials()
             .vertex(u32::try_from(vertex).unwrap())
             .unwrap();
@@ -231,10 +241,11 @@ fn raw_cube_results_charge_actual_payload_and_release_owner_budget_on_removal() 
     assert_eq!(
         held.memory_usage().total_bytes(),
         size_of::<DisplayRecord>()
-            + size_of::<[usize; 8]>()
-            + held.mesh().memory_usage().total_bytes()
-            + held.materials().memory_usage().total_bytes()
-            + held.blocks().memory_usage().total_bytes()
+            + size_of::<[usize; 4]>()
+            + size_of::<terrain_display::DisplayPayload>()
+            + payload.mesh().memory_usage().heap_bytes
+            + payload.materials().memory_usage().heap_bytes
+            + payload.blocks().memory_usage().heap_bytes
             + held.sources().memory_usage().total_bytes()
     );
     assert_eq!(
@@ -243,14 +254,6 @@ fn raw_cube_results_charge_actual_payload_and_release_owner_budget_on_removal() 
     );
     display.remove_group(DisplayGroupId(0)).unwrap();
     assert_eq!((display.stats().meshes, display.stats().mesh_bytes), (0, 0));
-    assert!(
-        !held
-            .mesh()
-            .raw_cubes()
-            .unwrap()
-            .geometry()
-            .indices()
-            .is_empty()
-    );
+    assert!(!raw.geometry().indices().is_empty());
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }

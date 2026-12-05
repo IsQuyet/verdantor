@@ -420,7 +420,7 @@ impl SceneFixture {
             budget,
         );
         queue.apply(&mut self.world);
-        progress
+        progress.map(|advance| advance.progress())
     }
 
     pub(super) fn reclaim_one(

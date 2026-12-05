@@ -31,17 +31,33 @@ fn confirmed_input_supports_all_modes_and_repeated_mode_keeps_the_mesh() {
             assert!(record(&display, key(0)).ticket().value() > previous_ticket.value());
         }
         let current = record(&display, key(0)).clone();
-        assert_eq!(current.mesh().mode(), mode);
-        assert_eq!(current.mesh().key(), key(0));
-        assert!(current.mesh().sources().matches(|key| input.snapshot(key)));
+        assert_eq!(current.payload().unwrap().mesh().mode(), mode);
+        assert_eq!(current.payload().unwrap().mesh().key(), key(0));
+        assert!(
+            current
+                .payload()
+                .unwrap()
+                .mesh()
+                .sources()
+                .matches(|key| input.snapshot(key))
+        );
         match mode {
             NaturalView::Surface(method) => {
-                assert_eq!(current.mesh().surface().unwrap().method(), method);
-                assert!(current.mesh().raw_cubes().is_none());
+                assert_eq!(
+                    current
+                        .payload()
+                        .unwrap()
+                        .mesh()
+                        .surface()
+                        .unwrap()
+                        .method(),
+                    method
+                );
+                assert!(current.payload().unwrap().mesh().raw_cubes().is_none());
             }
             NaturalView::RawCubes => {
-                assert!(current.mesh().surface().is_none());
-                let raw = current.mesh().raw_cubes().unwrap();
+                assert!(current.payload().unwrap().mesh().surface().is_none());
+                let raw = current.payload().unwrap().mesh().raw_cubes().unwrap();
                 assert!(!raw.geometry().indices().is_empty());
                 // y<8 的根块占据仅触及 -Y，不读取 +Y，其余四个面和根块都有实读。
                 let unread = key(0).checked_offset([0, 1, 0]).unwrap();
@@ -63,11 +79,21 @@ fn confirmed_input_supports_all_modes_and_repeated_mode_keeps_the_mesh() {
         assert_eq!(display.advance(budget()).unwrap().submitted, 0);
         let unchanged = record(&display, key(0));
         assert_eq!(unchanged.ticket(), current.ticket());
-        assert!(Arc::ptr_eq(unchanged.mesh(), current.mesh()));
+        assert!(Arc::ptr_eq(
+            unchanged.payload().unwrap(),
+            current.payload().unwrap()
+        ));
         previous_ticket = current.ticket();
     }
-    assert_eq!(first.mesh().mode(), MODES[0]);
-    assert!(first.mesh().sources().matches(|key| input.snapshot(key)));
+    assert_eq!(first.payload().unwrap().mesh().mode(), MODES[0]);
+    assert!(
+        first
+            .payload()
+            .unwrap()
+            .mesh()
+            .sources()
+            .matches(|key| input.snapshot(key))
+    );
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
@@ -138,7 +164,7 @@ fn mode_changes_keep_in_flight_charges_and_reject_late_results() {
         assert!(matches!(display.displayed(key(0)), Lookup::NotResident));
         await_mesh(&mut display, key(0));
         let current = record(&display, key(0));
-        assert_eq!(current.mesh().mode(), new_mode);
+        assert_eq!(current.payload().unwrap().mesh().mode(), new_mode);
         assert!(current.ticket().value() > 1);
         assert!(display.shutdown().wait().unwrap().fault.is_none());
     }
@@ -196,7 +222,10 @@ fn returning_to_the_original_mode_rejects_invalidated_tickets() {
         assert_eq!(stale, 1);
         assert!(matches!(display.displayed(key(0)), Lookup::NotResident));
         await_mesh(&mut display, key(0));
-        assert_eq!(record(&display, key(0)).mesh().mode(), original);
+        assert_eq!(
+            record(&display, key(0)).payload().unwrap().mesh().mode(),
+            original
+        );
         assert!(record(&display, key(0)).ticket().value() > 1);
         assert!(display.shutdown().wait().unwrap().fault.is_none());
     }

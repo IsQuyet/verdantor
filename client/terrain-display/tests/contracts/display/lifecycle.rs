@@ -38,6 +38,8 @@ fn unknown_input_waits_for_view_changes_before_building() {
     await_mesh(&mut display, key(0));
     assert!(
         record(&display, key(0))
+            .payload()
+            .unwrap()
             .mesh()
             .surface()
             .unwrap()
@@ -60,7 +62,7 @@ fn display_cache_survives_handoff_until_shutdown_finishes_outside_the_pool() {
         .set_targets(DisplayGroupId(0), key(0), &[key(0)], full)
         .unwrap();
     await_mesh(&mut display, key(0));
-    let cached_mesh = Arc::downgrade(record(&display, key(0)).mesh());
+    let cached_mesh = Arc::downgrade(record(&display, key(0)).payload().unwrap());
 
     let receipt = display.shutdown();
     assert!(cached_view.upgrade().is_some());
@@ -85,6 +87,8 @@ fn confirmed_input_builds_a_surface_with_its_original_context_asynchronously() {
     let current = record(&display, key(0));
     assert!(
         !current
+            .payload()
+            .unwrap()
             .mesh()
             .surface()
             .unwrap()
@@ -92,9 +96,26 @@ fn confirmed_input_builds_a_surface_with_its_original_context_asynchronously() {
             .indices()
             .is_empty()
     );
-    assert!(current.mesh().sources().matches(|key| full.snapshot(key)));
-    assert_eq!(current.mesh().surface().unwrap().geometry().key(), key(0));
-    assert_eq!(current.mesh().sources().run_id(), run());
+    assert!(
+        current
+            .payload()
+            .unwrap()
+            .mesh()
+            .sources()
+            .matches(|key| full.snapshot(key))
+    );
+    assert_eq!(
+        current
+            .payload()
+            .unwrap()
+            .mesh()
+            .surface()
+            .unwrap()
+            .geometry()
+            .key(),
+        key(0)
+    );
+    assert_eq!(current.payload().unwrap().mesh().sources().run_id(), run());
     let ticket = current.ticket();
     display
         .set_targets(DisplayGroupId(0), key(1), &[key(0)], Arc::clone(&full))
@@ -146,12 +167,21 @@ fn compatible_intermediate_result_installs_before_catching_up_to_latest_columns(
     let first = record(&display, key(0));
     assert_eq!(
         first
+            .payload()
+            .unwrap()
             .mesh()
             .sources()
             .context_status(|key| latest.snapshot(key)),
         ContextStatus::Compatible
     );
-    assert!(!first.mesh().sources().matches(|key| latest.snapshot(key)));
+    assert!(
+        !first
+            .payload()
+            .unwrap()
+            .mesh()
+            .sources()
+            .matches(|key| latest.snapshot(key))
+    );
     let first_ticket = first.ticket();
     assert_eq!(
         display
@@ -179,6 +209,8 @@ fn compatible_intermediate_result_installs_before_catching_up_to_latest_columns(
     assert!(record(&display, key(0)).ticket().value() > first_ticket.value());
     assert!(
         record(&display, key(0))
+            .payload()
+            .unwrap()
             .mesh()
             .sources()
             .matches(|key| latest.snapshot(key))
@@ -230,12 +262,16 @@ fn generation_context_changes_retire_old_display_and_reject_in_flight_results() 
     await_mesh(&mut display, key(0));
     assert!(
         record(&display, key(0))
+            .payload()
+            .unwrap()
             .mesh()
             .sources()
             .matches(|key| redefined.snapshot(key))
     );
     assert!(
         !held
+            .payload()
+            .unwrap()
             .mesh()
             .surface()
             .unwrap()
@@ -335,6 +371,8 @@ fn result_capacity_keeps_old_display_until_unloading_resumes_blocked_work() {
     await_mesh(&mut display, key(1));
     assert!(
         record(&display, key(1))
+            .payload()
+            .unwrap()
             .mesh()
             .surface()
             .unwrap()
@@ -344,6 +382,8 @@ fn result_capacity_keeps_old_display_until_unloading_resumes_blocked_work() {
     );
     assert!(
         !held
+            .payload()
+            .unwrap()
             .mesh()
             .surface()
             .unwrap()
@@ -442,6 +482,8 @@ fn invalid_target_preflight_preserves_existing_demand_and_display() {
     assert_eq!(display.stats(), before);
     assert!(
         record(&display, key(0))
+            .payload()
+            .unwrap()
             .mesh()
             .surface()
             .unwrap()

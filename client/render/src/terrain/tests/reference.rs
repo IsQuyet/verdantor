@@ -30,6 +30,8 @@ pub(super) fn record_union(
 ) -> Result<BTreeMap<NaturalId, [f32; 3]>, TerrainError> {
     triangle_union(sources, |source| {
         record
+            .payload()
+            .unwrap()
             .materials()
             .vertex(source)
             .map(|items| items.iter().map(|item| (item.material(), item.weight())))
@@ -159,10 +161,7 @@ fn reference_influences(
     influences.reserve_exact(union.len());
     for (&id, weights) in union {
         let row = content.material_row(id).unwrap();
-        let phase = texture_phase(
-            record.mesh().key().origin().coords,
-            content.period(id).unwrap(),
-        );
+        let phase = texture_phase(record.key().origin().coords, content.period(id).unwrap());
         influences.push(TerrainInfluence {
             weights: Vec4::new(weights[0], weights[1], weights[2], 0.0),
             material: UVec4::new(row, 0, 0, 0),
@@ -176,7 +175,7 @@ pub(super) fn reference_projection(
     record: &DisplayRecord,
     content: Arc<ContentGpuAssets>,
 ) -> PreparedTerrainMesh {
-    let original = prepare_display_mesh(record.mesh()).unwrap();
+    let original = prepare_display_mesh(record.payload().unwrap().mesh()).unwrap();
     let positions = original
         .mesh()
         .attribute(Mesh::ATTRIBUTE_POSITION)
@@ -190,7 +189,7 @@ pub(super) fn reference_projection(
         .as_float3()
         .unwrap();
     let indices: Vec<_> = original.mesh().indices().unwrap().iter().collect();
-    let count = indices.len() + record.blocks().quads().len() * 6;
+    let count = indices.len() + record.payload().unwrap().blocks().quads().len() * 6;
     let budget = PackingBudget::new(count, usize::MAX).unwrap();
     let mut output = TerrainVertices::with_index_capacity(count);
     let mut spans = ReferenceSpans::default();
@@ -224,7 +223,7 @@ pub(super) fn reference_projection(
     }
     output
         .blocks(
-            record.blocks(),
+            record.payload().unwrap().blocks(),
             content.layout(),
             budget,
             spans.influences.len(),

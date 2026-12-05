@@ -41,9 +41,9 @@ impl PackSource {
     pub(super) fn from_record(record: &DisplayRecord) -> Self {
         Self {
             tag: PackKey {
-                key: record.mesh().key(),
+                key: record.key(),
                 ticket: record.ticket(),
-                mode: record.mesh().mode(),
+                mode: record.mode(),
             },
             sources: record.shared_sources(),
             speculative: record.is_speculative(),
@@ -145,7 +145,7 @@ impl PackingQueue {
         layout: Arc<TerrainLayout>,
         pending_bytes: Option<usize>,
     ) -> Result<bool, SceneError> {
-        let key = record.mesh().key();
+        let key = record.key();
         let input = record.memory_usage().total_bytes();
         let reserved = packing_reservation(record, &layout, self.single_limit.get());
         if self.stopped.load(Ordering::Acquire)

@@ -11,9 +11,9 @@ use bevy_mesh::{Indices, Mesh, PrimitiveTopology};
 use bevy_pbr::StandardMaterialUniform;
 use bevy_render::render_resource::ShaderType;
 use content::TexturePeriod;
-use space::CELL_EDGE_METERS;
+use space::{CELL_EDGE_METERS, ChunkKey};
 
-use terrain_display::DisplayRecord;
+use terrain_display::DisplayPayload;
 
 use super::{
     ShadingMode, TerrainError, TerrainInfluence, TerrainUniform,
@@ -82,7 +82,7 @@ impl MaterialSpans {
         &mut self,
         identities: [DistributionId; 3],
         distributions: &SourceDistributions,
-        record: &DisplayRecord,
+        key: ChunkKey,
         layout: &TerrainLayout,
         vertices: usize,
         budget: PackingBudget,
@@ -108,7 +108,7 @@ impl MaterialSpans {
             self.influences.reserve_exact(length);
             for (id, weights) in union {
                 let row = layout.material_row(id)?;
-                let phase = texture_phase(record.mesh().key().origin().coords, layout.period(id)?);
+                let phase = texture_phase(key.origin().coords, layout.period(id)?);
                 self.influences.push(TerrainInfluence {
                     weights: Vec4::new(weights[0], weights[1], weights[2], 0.0),
                     material: UVec4::new(row, 0, 0, 0),
@@ -133,14 +133,14 @@ impl MaterialSpans {
     }
 }
 
-pub(super) fn record_distributions(
-    record: &DisplayRecord,
+pub(super) fn source_distributions(
+    payload: &DisplayPayload,
     sources: [u32; 3],
     distributions: &mut SourceDistributions,
 ) -> Result<[DistributionId; 3], TerrainError> {
     let mut intern = |source| {
         distributions.intern(source, || {
-            record
+            payload
                 .materials()
                 .vertex(source)
                 .map(|items| items.iter().map(|item| (item.material(), item.weight())))

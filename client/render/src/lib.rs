@@ -11,8 +11,8 @@ pub use mesh_asset::{
     NaturalMeshAsset, chunk_translation, prepare_display_mesh, prepare_natural_mesh,
 };
 pub use scene::{
-    NaturalChunk, NaturalScene, SceneAssets, SceneBudget, SceneError, SceneLimits, SceneProgress,
-    SceneRetirement, SceneStats,
+    NaturalChunk, NaturalScene, SceneAdvance, SceneAssets, SceneBudget, SceneError, SceneLimits,
+    SceneProgress, SceneRetirement, SceneStats,
 };
 pub use terrain::{
     ContentGpuAssets, ContentGpuLimits, ContentGpuPlan, PackedTerrainMesh, PreparedTerrainMesh,

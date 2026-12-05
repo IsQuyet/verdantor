@@ -17,7 +17,7 @@ use crate::{
         },
         packing::{
             MaterialSpan, MaterialSpans, PackingBudget, material_parameter_bytes,
-            record_distributions,
+            source_distributions,
         },
         tests::{
             fixtures::{
@@ -48,7 +48,7 @@ fn packs_complete_mesh_and_influences_without_gpu_assets() {
             let layout = Arc::new(TerrainLayout::new(Arc::clone(&content), mode).unwrap());
             let packed = pack_terrain_mesh(record, Arc::clone(&layout), usize::MAX).unwrap();
             assert!(Arc::ptr_eq(packed.layout(), &layout));
-            assert_eq!(packed.key(), record.mesh().key());
+            assert_eq!(packed.key(), record.key());
             assert!(!packed.mesh().indices().unwrap().is_empty());
             assert_eq!(
                 packed.asset_bytes(),
@@ -129,7 +129,7 @@ fn canonical_projection_matches_reference_for_all_display_and_shading_modes() {
 }
 
 fn assert_projected_distribution(record: &DisplayRecord, prepared: &PreparedTerrainMesh) {
-    let original = prepare_display_mesh(record.mesh()).unwrap();
+    let original = prepare_display_mesh(record.payload().unwrap().mesh()).unwrap();
     let positions = original
         .mesh()
         .attribute(Mesh::ATTRIBUTE_POSITION)
@@ -272,7 +272,13 @@ fn preserves_real_mixture_interpolation_and_exact_packed_budget() {
 fn verifies_canonical_spans_and_keeps_packing_deterministic() {
     let (display, content) = projection_fixture(true);
     let record = display_record(&display);
-    let geometry = record.mesh().surface().unwrap().geometry();
+    let geometry = record
+        .payload()
+        .unwrap()
+        .mesh()
+        .surface()
+        .unwrap()
+        .geometry();
     let first: [u32; 3] = geometry.indices()[..3].try_into().unwrap();
     let first_union = record_union(record, first).unwrap();
     let second: [u32; 3] = geometry
@@ -287,18 +293,40 @@ fn verifies_canonical_spans_and_keeps_packing_deterministic() {
     let budget = PackingBudget::new(6, usize::MAX).unwrap();
     let mut cache = MaterialSpans::default();
     let mut distributions = SourceDistributions::default();
-    let first = record_distributions(record, first, &mut distributions).unwrap();
-    let second = record_distributions(record, second, &mut distributions).unwrap();
+    let first = source_distributions(record.payload().unwrap(), first, &mut distributions).unwrap();
+    let second =
+        source_distributions(record.payload().unwrap(), second, &mut distributions).unwrap();
     let original = cache
-        .intern(first, &distributions, record, content.layout(), 0, budget)
+        .intern(
+            first,
+            &distributions,
+            record.key(),
+            content.layout(),
+            0,
+            budget,
+        )
         .unwrap();
     let different = cache
-        .intern(second, &distributions, record, content.layout(), 0, budget)
+        .intern(
+            second,
+            &distributions,
+            record.key(),
+            content.layout(),
+            0,
+            budget,
+        )
         .unwrap();
     assert_ne!(different.identity, original.identity);
     assert_eq!(
         cache
-            .intern(second, &distributions, record, content.layout(), 0, budget)
+            .intern(
+                second,
+                &distributions,
+                record.key(),
+                content.layout(),
+                0,
+                budget
+            )
             .unwrap()
             .identity,
         different.identity
@@ -330,7 +358,7 @@ fn verifies_canonical_spans_and_keeps_packing_deterministic() {
 }
 
 fn projection_workload(record: &DisplayRecord, content: &ContentGpuAssets) -> String {
-    let original = prepare_display_mesh(record.mesh()).unwrap();
+    let original = prepare_display_mesh(record.payload().unwrap().mesh()).unwrap();
     let indices: Vec<_> = original.mesh().indices().unwrap().iter().collect();
     let budget = PackingBudget::new(indices.len(), usize::MAX).unwrap();
     let mut pool = SourceDistributions::default();
@@ -338,9 +366,9 @@ fn projection_workload(record: &DisplayRecord, content: &ContentGpuAssets) -> St
     let mut reference = ReferenceSpans::default();
     for triangle in indices.chunks_exact(3) {
         let sources = std::array::from_fn(|corner| original.source_vertices()[triangle[corner]]);
-        let ids = record_distributions(record, sources, &mut pool).unwrap();
+        let ids = source_distributions(record.payload().unwrap(), sources, &mut pool).unwrap();
         let actual = spans
-            .intern(ids, &pool, record, content.layout(), 0, budget)
+            .intern(ids, &pool, record.key(), content.layout(), 0, budget)
             .unwrap();
         let expected = reference.intern(sources, record, content.layout(), 0, budget);
         assert_eq!(actual.identity, expected.identity);

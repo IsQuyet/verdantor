@@ -202,6 +202,8 @@ fn known_empty_raw_cubes_retire_nonempty_assets_and_reclaim_within_budget() {
     await_meshes(&mut display, &[key(0)]);
     assert!(
         record(&display, key(0))
+            .payload()
+            .unwrap()
             .mesh()
             .raw_cubes()
             .unwrap()

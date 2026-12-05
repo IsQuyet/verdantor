@@ -34,8 +34,8 @@ fn template_rotation_rebuilds_preserves_old_arcs_and_ignores_liquid_changes() {
     );
     let mut display = fixture.display(root, &original, NaturalMethod::SurfaceNets);
     let old = Arc::new(record(&display, root).clone());
-    let old_quads = old.blocks().quads().to_vec();
-    let old_mesh = Arc::clone(old.mesh());
+    let old_quads = old.payload().unwrap().blocks().quads().to_vec();
+    let old_mesh = Arc::clone(old.payload().unwrap());
     let mut scene = SceneFixture::new(&display, ShadingMode::Content);
     scene.advance(&display, Frame::from(root), budget());
     let entity = scene.entity(root);
@@ -81,7 +81,9 @@ fn template_rotation_rebuilds_preserves_old_arcs_and_ignores_liquid_changes() {
     assert!(!initial_chunk.same_column(rotated_chunk, ColumnKind::Block));
     assert!(!old.sources().matches(|chunk| rotated.snapshot(chunk)));
     assert!(
-        old.mesh()
+        old.payload()
+            .unwrap()
+            .mesh()
             .surface()
             .unwrap()
             .geometry()
@@ -89,12 +91,16 @@ fn template_rotation_rebuilds_preserves_old_arcs_and_ignores_liquid_changes() {
             .is_empty()
     );
     assert!(
-        old.mesh()
+        old.payload()
+            .unwrap()
+            .mesh()
             .sources()
             .matches(|chunk| rotated.snapshot(chunk))
     );
     assert!(
-        !old.blocks()
+        !old.payload()
+            .unwrap()
+            .blocks()
             .sources()
             .matches(|chunk| rotated.snapshot(chunk))
     );
@@ -106,12 +112,12 @@ fn template_rotation_rebuilds_preserves_old_arcs_and_ignores_liquid_changes() {
     assert!(current.ticket().value() > old.ticket().value());
     assert!(current.sources().matches(|chunk| rotated.snapshot(chunk)));
     assert!(!current.sources().matches(|chunk| original.snapshot(chunk)));
-    assert_ne!(current.blocks().quads(), old_quads);
-    assert_eq!(old.blocks().quads(), old_quads);
-    assert!(Arc::ptr_eq(old.mesh(), &old_mesh));
+    assert_ne!(current.payload().unwrap().blocks().quads(), old_quads);
+    assert_eq!(old.payload().unwrap().blocks().quads(), old_quads);
+    assert!(Arc::ptr_eq(old.payload().unwrap(), &old_mesh));
     assert!(old.sources().matches(|chunk| original.snapshot(chunk)));
     let ticket = current.ticket();
-    let quads = current.blocks().quads().to_vec();
+    let quads = current.payload().unwrap().blocks().quads().to_vec();
     scene.advance(&display, Frame::from(root), budget());
     let (rotated_asset, rotated_material) = scene.handles(entity);
     assert_ne!(rotated_asset, old_asset);
@@ -172,7 +178,10 @@ fn template_rotation_rebuilds_preserves_old_arcs_and_ignores_liquid_changes() {
     assert_eq!(progress.submitted, 0);
     assert_eq!(display.stats().in_flight, 0);
     assert_eq!(record(&display, root).ticket(), ticket);
-    assert_eq!(record(&display, root).blocks().quads(), quads);
+    assert_eq!(
+        record(&display, root).payload().unwrap().blocks().quads(),
+        quads
+    );
     assert_eq!(
         scene.advance(&display, Frame::from(root), budget()),
         SceneProgress::default()
@@ -198,7 +207,14 @@ fn template_rotation_rebuilds_preserves_old_arcs_and_ignores_liquid_changes() {
         .set_targets(DisplayGroupId(0), root, &[root], Arc::clone(&removed))
         .unwrap();
     await_record(&mut display, root, &removed);
-    assert!(record(&display, root).blocks().quads().is_empty());
+    assert!(
+        record(&display, root)
+            .payload()
+            .unwrap()
+            .blocks()
+            .quads()
+            .is_empty()
+    );
     assert!(record(&display, root).ticket().value() > ticket.value());
     assert_eq!(
         scene
@@ -229,7 +245,7 @@ fn template_rotation_rebuilds_preserves_old_arcs_and_ignores_liquid_changes() {
         ),
         (0, 0, 0)
     );
-    assert_eq!(old.blocks().quads(), old_quads);
+    assert_eq!(old.payload().unwrap().blocks().quads(), old_quads);
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
@@ -274,18 +290,11 @@ fn far_template_reanchoring_only_changes_transforms_and_preserves_world_uv_phase
         .iter()
         .map(|index| uvs[index])
         .collect();
-    assert_eq!(
-        expanded.len(),
-        record(&display, root).blocks().quads().len() * 6
-    );
+    let quads = record(&display, root).payload().unwrap().blocks().quads();
+    assert_eq!(expanded.len(), quads.len() * 6);
     assert!(!uvs.is_empty());
     assert!(uvs.len() < expanded.len());
-    for (quad, actual) in record(&display, root)
-        .blocks()
-        .quads()
-        .iter()
-        .zip(expanded.chunks_exact(6))
-    {
+    for (quad, actual) in quads.iter().zip(expanded.chunks_exact(6)) {
         let texture_axes = quad.axes();
         for (point, uv) in quad_positions(quad).into_iter().zip(actual) {
             for component in 0..2 {

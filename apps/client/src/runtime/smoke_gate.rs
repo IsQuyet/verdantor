@@ -79,13 +79,7 @@ pub(super) fn smoke_ready(
             {
                 return Ok(false);
             }
-            let natural_empty = match record.mesh().as_ref() {
-                terrain_display::DisplayMesh::Surface(surface) => {
-                    surface.geometry().indices().is_empty()
-                }
-                terrain_display::DisplayMesh::RawCubes(raw) => raw.geometry().indices().is_empty(),
-            };
-            if !natural_empty || !record.blocks().quads().is_empty() {
+            if !record.is_empty() {
                 count += 1;
             }
         }

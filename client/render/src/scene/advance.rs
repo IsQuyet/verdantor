@@ -8,13 +8,51 @@ use voxel::Lookup;
 use world_state::ContextStatus;
 
 use crate::terrain::{PreparedTerrainMesh, TerrainResources};
-use terrain_display::NaturalDisplay;
+use terrain_display::{DisplayOwner, DisplayTicket, NaturalDisplay};
 
 use super::{
     NaturalScene, SceneAssets, SceneBudget, SceneError, SceneProgress,
     packing::PackSource,
     state::{Blocked, Entry, Pending},
 };
+
+#[derive(Debug)]
+enum DisplayAction {
+    Release(ChunkKey, DisplayTicket),
+    Rebuild(ChunkKey, DisplayTicket),
+}
+
+/// 一轮场景推进的计数与显示交接。运行层应在本轮推进后应用交接。
+#[must_use = "需将场景接管和重建请求交还显示所有者"]
+#[derive(Debug)]
+pub struct SceneAdvance {
+    progress: SceneProgress,
+    owner: DisplayOwner,
+    actions: Vec<DisplayAction>,
+}
+
+impl SceneAdvance {
+    /// 取得本轮场景工作计数；仅检查场景本身时可独立读取。
+    #[must_use]
+    pub const fn progress(&self) -> SceneProgress {
+        self.progress
+    }
+
+    /// 将同一实例的接管确认与重建请求交还显示层，并返回本轮计数。
+    pub fn apply(self, display: &mut NaturalDisplay) -> SceneProgress {
+        for action in self.actions {
+            match action {
+                DisplayAction::Release(key, ticket) => {
+                    display.release_payload(&self.owner, key, ticket);
+                }
+                DisplayAction::Rebuild(key, ticket) => {
+                    display.request_payload(&self.owner, key, ticket);
+                }
+            }
+        }
+        self.progress
+    }
+}
 
 impl NaturalScene {
     /// 撤下失效表现、重定位、回收旧组，并在预算内安装网格和派发后台打包。
@@ -33,7 +71,7 @@ impl NaturalScene {
         resources: &mut TerrainResources,
         commands: &mut Commands<'_, '_>,
         budget: SceneBudget,
-    ) -> Result<SceneProgress, SceneError> {
+    ) -> Result<SceneAdvance, SceneError> {
         if !display.matches_owner(&self.owner) {
             return Err(SceneError::WrongDisplay);
         }
@@ -47,31 +85,10 @@ impl NaturalScene {
             })
         });
         let mut progress = SceneProgress::default();
+        let mut actions = Vec::new();
         let mut removals = budget.removals;
         self.reclaim(assets, resources, &mut removals, &mut progress);
-        let entries = &self.entries;
-        let blocked = &mut self.blocked;
-        #[cfg(feature = "profiling")]
-        let limit = self
-            .limits
-            .max_prepared_bytes
-            .min(self.limits.max_asset_bytes)
-            .get();
-        progress.prepared = self.packing.poll(
-            budget.updates,
-            |source| current(entries.get(&source.tag.key), source, display),
-            |tag, required| {
-                #[cfg(feature = "profiling")]
-                tracing::info!(target: "verdantor::profiling", key = ?tag.key, ticket = tag.ticket.value(), mode = ?tag.mode, required, limit, "render.scene.oversize");
-                blocked.insert(
-                    tag.key,
-                    Blocked {
-                        ticket: tag.ticket,
-                        bytes: required,
-                    },
-                );
-            },
-        )?;
+        progress.prepared = self.poll_packing(display, budget.updates)?;
         let candidates = self.candidate_keys(display);
         let mut empty_keys = candidates
             .iter()
@@ -104,6 +121,9 @@ impl NaturalScene {
                 {
                     empty_keys.next();
                     self.install_empty(record, commands);
+                    if record.payload().is_some() {
+                        actions.push(DisplayAction::Release(record.key(), record.ticket()));
+                    }
                     progress.prepared += 1;
                     progress.installed += 1;
                     continue;
@@ -116,6 +136,8 @@ impl NaturalScene {
                     replacing: false,
                 }
             };
+            let tag = pending.job.source.tag;
+            let installed = progress.installed;
             if let Some(pending) = self.adopt_packed(
                 pending,
                 frame,
@@ -129,10 +151,47 @@ impl NaturalScene {
                 self.pending = Some(pending);
                 break;
             }
+            if progress.installed != installed {
+                actions.push(DisplayAction::Release(tag.key, tag.ticket));
+            }
         }
-        self.dispatch_packing(display, &candidates, resources, budget)?;
+        self.dispatch_packing(display, &candidates, resources, budget, &mut actions)?;
         resources.collect_unused(assets.images, assets.buffers);
-        Ok(progress)
+        Ok(SceneAdvance {
+            progress,
+            owner: display.owner(),
+            actions,
+        })
+    }
+
+    fn poll_packing(
+        &mut self,
+        display: &NaturalDisplay,
+        updates: usize,
+    ) -> Result<usize, SceneError> {
+        let entries = &self.entries;
+        let blocked = &mut self.blocked;
+        #[cfg(feature = "profiling")]
+        let limit = self
+            .limits
+            .max_prepared_bytes
+            .min(self.limits.max_asset_bytes)
+            .get();
+        self.packing.poll(
+            updates,
+            |source| current(entries.get(&source.tag.key), source, display),
+            |tag, required| {
+                #[cfg(feature = "profiling")]
+                tracing::info!(target: "verdantor::profiling", key = ?tag.key, ticket = tag.ticket.value(), mode = ?tag.mode, required, limit, "render.scene.oversize");
+                blocked.insert(
+                    tag.key,
+                    Blocked {
+                        ticket: tag.ticket,
+                        bytes: required,
+                    },
+                );
+            },
+        )
     }
 
     fn dispatch_packing(
@@ -141,6 +200,7 @@ impl NaturalScene {
         candidates: &[ChunkKey],
         resources: &mut TerrainResources,
         budget: SceneBudget,
+        actions: &mut Vec<DisplayAction>,
     ) -> Result<(), SceneError> {
         let waiting = self.pending.as_ref();
         let pending_bytes = waiting.map(|pending| pending.job.mesh.asset_bytes());
@@ -159,6 +219,13 @@ impl NaturalScene {
             else {
                 continue;
             };
+            if record.payload().is_none() {
+                if display.needs_payload(key, record.ticket()) {
+                    actions.push(DisplayAction::Rebuild(key, record.ticket()));
+                    admitted += 1;
+                }
+                continue;
+            }
             let layout = resources
                 .layout_for(record.sources().content(), self.shading)
                 .map_err(|error| SceneError::Terrain { key, error })?;

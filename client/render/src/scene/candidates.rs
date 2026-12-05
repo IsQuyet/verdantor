@@ -55,7 +55,7 @@ impl NaturalScene {
             return None;
         }
         #[cfg(feature = "profiling")]
-        let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.validate", key = ?key, ticket = record.ticket().value(), mode = ?record.mesh().mode()).entered();
+        let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.validate", key = ?key, ticket = record.ticket().value(), mode = ?record.mode()).entered();
         (display.source_status(key, record.sources(), record.is_speculative())
             == Some(ContextStatus::Compatible))
         .then_some(record)

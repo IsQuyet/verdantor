@@ -121,10 +121,7 @@ pub(super) fn await_display(app: &mut App, root: ChunkKey, view: &Arc<replica::C
                 })
                 .unwrap_or_else(|error| panic!("推进 CPU 自然网格失败：{error}"));
             if let Lookup::Known(record) = display.displayed(root)
-                && record
-                    .mesh()
-                    .sources()
-                    .matches(|source| view.snapshot(source))
+                && record.sources().matches(|source| view.snapshot(source))
             {
                 return;
             }
@@ -186,7 +183,9 @@ pub(super) fn advance_scene(app: &mut App, frame: Frame, budget: SceneBudget) ->
         )
     };
     state.apply(world);
-    result.unwrap_or_else(|error| panic!("自然场景 GPU 资产组推进失败：{error}"))
+    result
+        .unwrap_or_else(|error| panic!("自然场景 GPU 资产组推进失败：{error}"))
+        .progress()
 }
 
 pub(super) fn make_active_materials_unlit(app: &mut App) {

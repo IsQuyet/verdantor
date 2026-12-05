@@ -12,8 +12,8 @@ mod view;
 pub use appearance::{AppearanceError, MaterialInfluence, MaterialMixtures};
 pub use config::{DisplayBudget, DisplayLimits, DownstreamWork};
 pub use display::{
-    DisplayEnd, DisplayIssue, DisplayProgress, DisplayRecord, DisplayShutdown, DisplayStats,
-    DisplayTicket, NaturalDisplay,
+    DisplayEnd, DisplayIssue, DisplayPayload, DisplayProgress, DisplayRecord, DisplayShutdown,
+    DisplayStats, DisplayTicket, NaturalDisplay,
 };
 pub use error::DisplayError;
 pub use identity::{DisplayGroupId, DisplayOwner};

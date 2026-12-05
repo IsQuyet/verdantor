@@ -8,7 +8,7 @@ use bevy_render::{render_resource::VertexFormat, storage::ShaderBuffer};
 use space::ChunkKey;
 
 use crate::prepare_display_mesh;
-use terrain_display::{DisplayMesh, DisplayRecord};
+use terrain_display::DisplayRecord;
 
 use super::{
     ContentGpuAssets, TerrainError, TerrainExtension, TerrainInfluence, TerrainLayout,
@@ -16,7 +16,7 @@ use super::{
     distributions::SourceDistributions,
     packing::{
         MaterialSpans, PackingBudget, TerrainVertex, TerrainVertices, check_budget,
-        record_distributions,
+        source_distributions,
     },
 };
 
@@ -163,14 +163,11 @@ pub(crate) fn packing_reservation(
         return 0;
     }
 
-    let index_count = match record.mesh().as_ref() {
-        DisplayMesh::Surface(mesh) => mesh.geometry().indices().len(),
-        DisplayMesh::RawCubes(mesh) => mesh.geometry().indices().len(),
-    };
+    let (_, index_count) = record.natural_counts();
     if !index_count.is_multiple_of(3) {
         return ceiling;
     }
-    let Some(hard_face_indices) = record.blocks().quads().len().checked_mul(6) else {
+    let Some(hard_face_indices) = record.block_quads().checked_mul(6) else {
         return ceiling;
     };
     let Some(max_indices) = index_count.checked_add(hard_face_indices) else {
@@ -233,11 +230,14 @@ pub fn pack_terrain_mesh(
     max_bytes: usize,
 ) -> Result<PackedTerrainMesh, TerrainError> {
     #[cfg(feature = "profiling")]
-    let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.pack", key = ?record.mesh().key(), ticket = record.ticket().value(), mode = ?record.mesh().mode(), max_bytes).entered();
+    let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.pack", key = ?record.key(), ticket = record.ticket().value(), mode = ?record.mode(), max_bytes).entered();
     if !Arc::ptr_eq(record.sources().content(), layout.content()) {
         return Err(TerrainError::InvalidContent("显示结果与打包布局来源不同"));
     }
-    let asset = prepare_display_mesh(record.mesh())?;
+    let payload = record
+        .payload()
+        .ok_or(TerrainError::InvalidMesh("显示成品已由场景接管"))?;
+    let asset = prepare_display_mesh(payload.mesh())?;
     let key = asset.key();
     let (source_mesh, source_vertices) = asset.into_parts();
     let positions = source_mesh
@@ -267,7 +267,7 @@ pub fn pack_terrain_mesh(
             bytes: 0,
         });
     }
-    let count = record
+    let count = payload
         .blocks()
         .quads()
         .len()
@@ -292,11 +292,11 @@ pub fn pack_terrain_mesh(
                 .ok_or(TerrainError::InvalidMesh("三角形源映射越界"))?;
         }
         // 两种着色共用冻结分布的规范身份，不能因 Geometry 不上传影响项而改变拓扑。
-        let identities = record_distributions(record, sources, &mut distributions)?;
+        let identities = source_distributions(payload, sources, &mut distributions)?;
         let span = spans.intern(
             identities,
             &distributions,
-            record,
+            key,
             &layout,
             output.positions.len(),
             budget,
@@ -325,7 +325,7 @@ pub fn pack_terrain_mesh(
             )?;
         }
     }
-    output.blocks(record.blocks(), &layout, budget, spans.influences.len())?;
+    output.blocks(payload.blocks(), &layout, budget, spans.influences.len())?;
     #[cfg(feature = "profiling")]
     {
         let [sources, unique, coefficients] = distributions.counts();

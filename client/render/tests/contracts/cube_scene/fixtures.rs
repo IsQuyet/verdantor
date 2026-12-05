@@ -381,7 +381,7 @@ impl SceneFixture {
             budget,
         );
         queue.apply(&mut self.world);
-        result
+        result.map(|advance| advance.progress())
     }
 
     pub(super) fn entity(&mut self, key: ChunkKey) -> Entity {

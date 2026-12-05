@@ -106,7 +106,7 @@ fn new_geometry_atomically_replaces_asset_groups_and_removes_old_bounds() {
 
         let progress = scene.advance(&display, frame, budget()).unwrap();
 
-        assert_eq!(record(&display, key(0)).mesh().mode(), mode);
+        assert_eq!(record(&display, key(0)).mode(), mode);
         assert_ne!(record(&display, key(0)).ticket(), ticket);
         assert_eq!((progress.prepared, progress.installed), (1, 1));
         assert_eq!(scene.entity(key(0)), entity);
@@ -240,12 +240,16 @@ fn column_advances_keep_entities_and_context_changes_retire_them_immediately() {
     let newer_columns = fixture.view(12, 2, 1);
     assert!(
         !old_record
+            .payload()
+            .unwrap()
             .mesh()
             .sources()
             .matches(|key| newer_columns.snapshot(key))
     );
     assert_eq!(
         old_record
+            .payload()
+            .unwrap()
             .mesh()
             .sources()
             .context_status(|key| newer_columns.snapshot(key)),
@@ -270,6 +274,8 @@ fn column_advances_keep_entities_and_context_changes_retire_them_immediately() {
     let new_generation = fixture.view(12, 3, 2);
     assert_eq!(
         old_record
+            .payload()
+            .unwrap()
             .mesh()
             .sources()
             .context_status(|key| new_generation.snapshot(key)),
@@ -388,5 +394,95 @@ fn failed_reanchoring_preserves_all_entity_transforms() {
                 "第 {round} 次目录排列在失败后留下了部分新参考系变换"
             );
         }
+    }
+}
+
+#[test]
+fn scene_keeps_uninstalled_input_and_rebuilds_a_taken_payload_for_a_new_scene() {
+    let fixture = Fixture::new();
+    let view = fixture.view(8, 1, 1);
+    let root = key(0);
+    let frame = Frame::from(root);
+    let mut display = fixture.display(&view, &[root]);
+    let original = record(&display, root).ticket();
+    let mut scene = SceneFixture::new(&display, 1);
+    let budget = budget();
+    let dispatched = scene
+        .advance_effects(&display, frame, budget)
+        .unwrap()
+        .apply(&mut display);
+    assert_eq!(dispatched.installed, 0);
+    crate::support::wait_packing_reports(|| scene.scene.stats());
+    let blocked = scene
+        .advance_effects(
+            &display,
+            frame,
+            SceneBudget {
+                upload_bytes: 0,
+                ..budget
+            },
+        )
+        .unwrap()
+        .apply(&mut display);
+    assert_eq!(blocked.installed, 0);
+    assert!(record(&display, root).payload().is_some());
+    scene
+        .advance_effects(&display, frame, budget)
+        .unwrap()
+        .apply(&mut display);
+    crate::support::wait_packing_reports(|| scene.scene.stats());
+    let installed = scene
+        .advance_effects(&display, frame, budget)
+        .unwrap()
+        .apply(&mut display);
+    assert_eq!(installed.installed, 1);
+    assert!(record(&display, root).payload().is_none());
+    let entity = scene.entity(root);
+    let original_asset = scene.assets.get(&scene.handle(entity)).unwrap().clone();
+    drop(scene);
+
+    let mut replacement = SceneFixture::new(&display, 1);
+    let requested = replacement
+        .advance_effects(&display, frame, budget)
+        .unwrap()
+        .apply(&mut display);
+    assert_eq!(requested.installed, 0);
+    assert_eq!(
+        display
+            .advance(DisplayBudget {
+                requests: 1,
+                results: 0
+            })
+            .unwrap()
+            .submitted,
+        1
+    );
+    await_meshes(&mut display, &[root]);
+    let rebuilt = record(&display, root);
+    assert!(rebuilt.ticket().value() > original.value());
+    assert!(rebuilt.payload().is_some());
+    replacement
+        .advance_effects(&display, frame, budget)
+        .unwrap()
+        .apply(&mut display);
+    crate::support::wait_packing_reports(|| replacement.scene.stats());
+    let installed = replacement
+        .advance_effects(&display, frame, budget)
+        .unwrap()
+        .apply(&mut display);
+    assert_eq!(installed.installed, 1);
+    assert!(record(&display, root).payload().is_none());
+    let entity = replacement.entity(root);
+    let rebuilt_asset = replacement.assets.get(&replacement.handle(entity)).unwrap();
+    assert_eq!(
+        rebuilt_asset.get_index_buffer_bytes(),
+        original_asset.get_index_buffer_bytes()
+    );
+    assert_eq!(
+        rebuilt_asset.attributes().count(),
+        original_asset.attributes().count()
+    );
+    for (attribute, data) in original_asset.attributes() {
+        assert_eq!(rebuilt_asset.attribute(attribute.id), Some(data));
     }
 }

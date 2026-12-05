@@ -149,14 +149,14 @@ impl NaturalDisplay {
         let old_contribution = entry.contribution();
         let old_capacity = entry.capacity_condition();
         let ready = ReadyTarget::new(group.center, key);
-        if matches!(entry.work, WorkState::Idle) {
+        if entry.work.is_queued() {
             self.cache.ready.remove(&ready);
         }
         update(entry, &group.view);
         self.cache
             .contribution
             .replace(old_contribution, entry.contribution());
-        if matches!(entry.work, WorkState::Idle) {
+        if entry.work.is_queued() {
             self.cache.ready.insert(ready);
         }
         let new_capacity = entry.capacity_condition();
@@ -179,7 +179,7 @@ impl NaturalDisplay {
                 .contribution
                 .replace(entry.contribution(), EntryContribution::default());
             if let Some(group) = self.cache.groups.get_mut(&entry.group) {
-                if matches!(entry.work, WorkState::Idle) {
+                if entry.work.is_queued() {
                     self.cache
                         .ready
                         .remove(&ReadyTarget::new(group.center, key));
@@ -307,6 +307,38 @@ impl NaturalDisplay {
             .map_or(Lookup::NotResident, Lookup::Known)
     }
 
+    /// 场景已接管对应票号时归还 CPU 成品；共享者仍在读取时保持原成品与费用。
+    pub fn release_payload(&mut self, owner: &DisplayOwner, key: ChunkKey, ticket: DisplayTicket) {
+        if !self.matches_owner(owner) {
+            return;
+        }
+        self.update_entry(key, |entry, _| {
+            if let Some(record) = &mut entry.displayed
+                && record.ticket() == ticket
+            {
+                record.release_payload();
+            }
+        });
+    }
+
+    /// 当前票号的非空成品已归还，且尚无替换或重建工作。
+    #[must_use]
+    pub fn needs_payload(&self, key: ChunkKey, ticket: DisplayTicket) -> bool {
+        self.cache.entries.get(&key).is_some_and(|entry| {
+            matches!(entry.work, WorkState::Fresh)
+                && entry.displayed.as_ref().is_some_and(|record| {
+                    record.ticket() == ticket && !record.is_empty() && record.payload().is_none()
+                })
+        })
+    }
+
+    /// 场景缺少已归还的非空成品时，安排从当前输入重建，由后续推进预算派发新票号。
+    pub fn request_payload(&mut self, owner: &DisplayOwner, key: ChunkKey, ticket: DisplayTicket) {
+        if self.matches_owner(owner) && self.needs_payload(key, ticket) {
+            self.update_entry(key, |entry, _| entry.work = WorkState::Rebuild);
+        }
+    }
+
     /// 当前目标的等待或容量原因，不输出伪造的空网格。
     #[must_use]
     pub fn issue(&self, key: ChunkKey) -> Option<DisplayIssue> {
@@ -389,8 +421,10 @@ impl NaturalDisplay {
             .filter_map(|entry| entry.displayed.as_ref())
         {
             visit(record.sources());
-            visit(record.mesh().sources());
-            visit(record.blocks().sources());
+            if let Some(payload) = record.payload() {
+                visit(payload.mesh().sources());
+                visit(payload.blocks().sources());
+            }
         }
     }
 

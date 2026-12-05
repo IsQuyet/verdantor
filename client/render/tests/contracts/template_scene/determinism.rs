@@ -178,13 +178,24 @@ fn assert_same_bytes(label: &str, expected: &[u8], actual: &[u8]) {
 fn assert_mixed_contact(record: &DisplayRecord) {
     let content = record.sources().content();
     let block = content.block_state_id(&state(QuarterTurn::R0)).unwrap();
-    let geometry = record.mesh().surface().unwrap().geometry();
+    let geometry = record
+        .payload()
+        .unwrap()
+        .mesh()
+        .surface()
+        .unwrap()
+        .geometry();
     assert!(!geometry.indices().is_empty());
-    assert!(!record.blocks().quads().is_empty());
-    assert_eq!(record.materials().len(), geometry.vertices().len());
+    assert!(!record.payload().unwrap().blocks().quads().is_empty());
+    assert_eq!(
+        record.payload().unwrap().materials().len(),
+        geometry.vertices().len()
+    );
     assert!(
-        (0..record.materials().len()).any(|vertex| {
+        (0..record.payload().unwrap().materials().len()).any(|vertex| {
             record
+                .payload()
+                .unwrap()
                 .materials()
                 .vertex(u32::try_from(vertex).unwrap())
                 .unwrap()
@@ -228,7 +239,7 @@ fn byte_snapshots(
 ) -> Vec<ByteSnapshot> {
     let display = fixture.display(root, view, method);
     let current = record(&display, root);
-    assert_eq!(current.mesh().mode(), NaturalView::Surface(method));
+    assert_eq!(current.mode(), NaturalView::Surface(method));
     assert_mixed_contact(current);
     let mut snapshots = Vec::new();
     for shading in [ShadingMode::Content, ShadingMode::Geometry] {

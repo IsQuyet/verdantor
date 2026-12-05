@@ -72,6 +72,8 @@ fn worker_and_adoption_keep_identity_and_empty_result() {
         assert_eq!(record(&display, key(0)).ticket().value(), 1);
         assert!(
             record(&display, key(0))
+                .payload()
+                .unwrap()
                 .mesh()
                 .surface()
                 .unwrap()

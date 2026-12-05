@@ -43,24 +43,24 @@ fn cube_only_geometry_survives_natural_mode_changes_and_installs_scene_meshes() 
         display.set_mode(mode).unwrap();
         await_record(&mut display, root, &view);
         let current = record(&display, root);
-        assert_natural_empty(current.mesh());
-        assert_eq!(current.blocks().quads().len(), 6);
+        assert_natural_empty(current.payload().unwrap().mesh());
+        assert_eq!(current.payload().unwrap().blocks().quads().len(), 6);
         let cube = fixture
             .content
             .cube(fixture.content.block_id("test:cube").unwrap())
             .unwrap();
         for (index, (face, quad)) in CubeFace::ALL
             .into_iter()
-            .zip(current.blocks().quads())
+            .zip(current.payload().unwrap().blocks().quads())
             .enumerate()
         {
             assert_eq!(quad.face(), face);
             assert_eq!(quad.surface(), cube.faces()[index]);
         }
         if let Some(reference) = &reference_quads {
-            assert_eq!(current.blocks().quads(), reference);
+            assert_eq!(current.payload().unwrap().blocks().quads(), reference);
         } else {
-            reference_quads = Some(current.blocks().quads().to_vec());
+            reference_quads = Some(current.payload().unwrap().blocks().quads().to_vec());
         }
     }
 
@@ -73,7 +73,10 @@ fn cube_only_geometry_survives_natural_mode_changes_and_installs_scene_meshes() 
     let entity = scene.entity(root);
     let handle = scene.mesh_handle(entity);
     let gpu_mesh = scene.assets.get(&handle).unwrap();
-    assert_indexed_cube(gpu_mesh, record(&display, root).blocks().quads());
+    assert_indexed_cube(
+        gpu_mesh,
+        record(&display, root).payload().unwrap().blocks().quads(),
+    );
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 
@@ -136,7 +139,7 @@ fn block_column_changes_rebuild_cubes_while_liquid_changes_reuse_results() {
     );
     let mut display = fixture.display(root, &original);
     let old = record(&display, root).clone();
-    let old_quads = old.blocks().quads().to_vec();
+    let old_quads = old.payload().unwrap().blocks().quads().to_vec();
 
     let block_changed = confirmed_view(
         root,
@@ -156,7 +159,7 @@ fn block_column_changes_rebuild_cubes_while_liquid_changes_reuse_results() {
     await_record(&mut display, root, &block_changed);
     let changed = record(&display, root);
     assert!(changed.ticket().value() > old.ticket().value());
-    assert_ne!(changed.blocks().quads(), old_quads);
+    assert_ne!(changed.payload().unwrap().blocks().quads(), old_quads);
     assert!(changed.sources().matches(|key| block_changed.snapshot(key)));
 
     let liquid_changed = confirmed_view(
@@ -172,7 +175,7 @@ fn block_column_changes_rebuild_cubes_while_liquid_changes_reuse_results() {
         LiquidId(1),
     );
     let ticket = changed.ticket();
-    let quads = changed.blocks().quads().to_vec();
+    let quads = changed.payload().unwrap().blocks().quads().to_vec();
     display
         .set_targets(
             DisplayGroupId(0),
@@ -190,7 +193,10 @@ fn block_column_changes_rebuild_cubes_while_liquid_changes_reuse_results() {
         .unwrap();
     assert_eq!(display.stats().in_flight, 0);
     assert_eq!(record(&display, root).ticket(), ticket);
-    assert_eq!(record(&display, root).blocks().quads(), quads);
+    assert_eq!(
+        record(&display, root).payload().unwrap().blocks().quads(),
+        quads
+    );
     assert!(display.shutdown().wait().unwrap().fault.is_none());
 }
 

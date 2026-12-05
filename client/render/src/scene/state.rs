@@ -122,8 +122,8 @@ impl NaturalScene {
         commands: &mut Commands<'_, '_>,
     ) {
         #[cfg(feature = "profiling")]
-        let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.install_empty", key = ?record.mesh().key(), ticket = record.ticket().value(), mode = ?record.mesh().mode()).entered();
-        let key = record.mesh().key();
+        let _span = tracing::info_span!(target: "verdantor::profiling", "render.scene.install_empty", key = ?record.key(), ticket = record.ticket().value(), mode = ?record.mode()).entered();
+        let key = record.key();
         if let Some(entry) = self.entries.remove(&key)
             && let Some(old) = entry.rendered
         {
@@ -134,7 +134,7 @@ impl NaturalScene {
             key,
             Entry {
                 ticket: record.ticket(),
-                mode: record.mesh().mode(),
+                mode: record.mode(),
                 sources: record.shared_sources(),
                 speculative: record.is_speculative(),
                 rendered: None,
@@ -354,7 +354,7 @@ pub(super) fn profile_packing(tag: super::packing::PackKey, result: &'static str
 
 #[cfg(feature = "profiling")]
 pub(super) fn profile_result(record: &DisplayRecord, result: &'static str) {
-    tracing::info!(target: "verdantor::profiling", key = ?record.mesh().key(), ticket = record.ticket().value(), mode = ?record.mesh().mode(), result, "render.scene.result");
+    tracing::info!(target: "verdantor::profiling", key = ?record.key(), ticket = record.ticket().value(), mode = ?record.mode(), result, "render.scene.result");
 }
 
 #[cfg(test)]

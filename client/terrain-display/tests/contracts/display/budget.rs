@@ -254,7 +254,10 @@ fn build_byte_limit_keeps_old_display_and_blocks_until_sources_change() {
         Some(DisplayIssue::BuildBytes { required, limit })
     );
     assert_eq!(record(&display, key(0)).ticket(), old.ticket());
-    assert!(Arc::ptr_eq(record(&display, key(0)).mesh(), old.mesh()));
+    assert!(Arc::ptr_eq(
+        record(&display, key(0)).payload().unwrap(),
+        old.payload().unwrap()
+    ));
     assert_eq!(display.stats().mesh_bytes, old.memory_usage().total_bytes());
     for _ in 0..4 {
         display
@@ -278,6 +281,8 @@ fn build_byte_limit_keeps_old_display_and_blocks_until_sources_change() {
     }
     assert!(
         record(&display, key(0))
+            .payload()
+            .unwrap()
             .mesh()
             .raw_cubes()
             .unwrap()
@@ -351,6 +356,8 @@ fn stale_oversize_results_leave_new_buildable_input_unblocked() {
         await_mesh(&mut display, key(0));
         assert!(
             record(&display, key(0))
+                .payload()
+                .unwrap()
                 .mesh()
                 .raw_cubes()
                 .unwrap()

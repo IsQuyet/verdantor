@@ -120,7 +120,10 @@ fn groups_isolate_changes_and_reject_invalid_rebinds_atomically() {
         1
     );
     assert_eq!(record(&display, key(1)).ticket(), second.ticket());
-    assert!(Arc::ptr_eq(record(&display, key(1)).mesh(), second.mesh()));
+    assert!(Arc::ptr_eq(
+        record(&display, key(1)).payload().unwrap(),
+        second.payload().unwrap()
+    ));
     display
         .set_targets(DisplayGroupId(0), key(0), &[], Arc::clone(&original))
         .unwrap();
@@ -199,8 +202,8 @@ fn waiting_reuses_display_when_identical_sources_return() {
     assert_eq!(display.issue(key(0)), None);
     assert_eq!(record(&display, key(0)).ticket(), original.ticket());
     assert!(Arc::ptr_eq(
-        record(&display, key(0)).mesh(),
-        original.mesh()
+        record(&display, key(0)).payload().unwrap(),
+        original.payload().unwrap()
     ));
 }
 
@@ -249,7 +252,10 @@ fn display_rebuilds_only_when_actual_brick_dependencies_change() {
             );
             if !rebuild {
                 assert_eq!(record(&display, key(0)).ticket(), first.ticket());
-                assert!(Arc::ptr_eq(record(&display, key(0)).mesh(), first.mesh()));
+                assert!(Arc::ptr_eq(
+                    record(&display, key(0)).payload().unwrap(),
+                    first.payload().unwrap()
+                ));
             }
             assert!(display.shutdown().wait().unwrap().fault.is_none());
         }

@@ -12,7 +12,7 @@ use mesh::NaturalMethod;
 use render::{NaturalChunk, NaturalScene, ShadingMode};
 use replica::{ClientSession, GroupId};
 use space::{ChunkKey, ChunkRange, SpaceId};
-use terrain_display::{DisplayMesh, NaturalView};
+use terrain_display::NaturalView;
 
 use crate::{
     camera::FlyCamera,
@@ -372,11 +372,7 @@ fn confirmed_display_ticket(
     let voxel::Lookup::Known(record) = display.displayed(key) else {
         return None;
     };
-    let nonempty = match record.mesh().as_ref() {
-        DisplayMesh::Surface(mesh) => !mesh.geometry().indices().is_empty(),
-        DisplayMesh::RawCubes(mesh) => !mesh.geometry().indices().is_empty(),
-    };
-    (nonempty
+    (record.natural_counts().1 != 0
         && record.sources().matches(|key| confirmed.snapshot(key))
         && display.issue(key).is_none())
     .then(|| record.ticket())

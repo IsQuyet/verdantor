@@ -97,7 +97,7 @@ pub(super) fn assert_index(display: &NaturalDisplay) {
         .cache
         .entries
         .iter()
-        .filter(|(_, entry)| matches!(entry.work, WorkState::Idle))
+        .filter(|(_, entry)| entry.work.is_queued())
         .map(|(&key, _)| (display.priority(key), key))
         .collect();
     expected_ready.sort_unstable_by_key(|(priority, _)| *priority);

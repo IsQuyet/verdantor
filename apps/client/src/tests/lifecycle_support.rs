@@ -30,6 +30,7 @@ use crate::{
 
 use super::{
     headless::{gpu_limits, headless_integrated},
+    lifecycle_reference::rebuild_reference_display,
     waiting::{WaitGuard, WaitState},
 };
 
@@ -158,10 +159,7 @@ pub(super) fn await_mode(app: &mut App, mode: NaturalView) {
         let nonempty = confirmed
             .chunks()
             .filter(|snapshot| match display.displayed(snapshot.key()) {
-                voxel::Lookup::Known(record) => match record.mesh().as_ref() {
-                    DisplayMesh::Surface(surface) => !surface.geometry().indices().is_empty(),
-                    DisplayMesh::RawCubes(raw) => !raw.geometry().indices().is_empty(),
-                },
+                voxel::Lookup::Known(record) => !record.is_empty(),
                 voxel::Lookup::NotResident => false,
             })
             .count();
@@ -185,7 +183,7 @@ pub(super) fn await_mode(app: &mut App, mode: NaturalView) {
             && query.iter(world).all(|(chunk, mesh, material)| {
                 matches!(
                     display.displayed(chunk.0),
-                    voxel::Lookup::Known(record) if record.mesh().mode() == mode
+                    voxel::Lookup::Known(record) if record.mode() == mode
                 ) && meshes.get(&mesh.0).is_some()
                     && materials.get(&material.0).is_some()
             });
@@ -324,32 +322,44 @@ pub(super) fn assert_scene_assets(app: &mut App, mode: NaturalView) {
     expected_tables.sort_unstable();
     assert_eq!(actual_tables, expected_tables);
 
+    let reference = rebuild_reference_display(world.resource::<ClientSession>(), display, mode);
     let mut asset_bytes = 0;
     for (chunk, mesh, material) in query.iter(world) {
         let voxel::Lookup::Known(record) = display.displayed(chunk.0) else {
             panic!("场景实体没有对应的显示载荷");
         };
-        let payload = record.mesh();
+        assert_eq!(record.mode(), mode);
+        assert!(record.payload().is_none());
+        assert!(record.sources().matches(|key| confirmed.snapshot(key)));
+        let voxel::Lookup::Known(reference_record) = reference.displayed(chunk.0) else {
+            panic!("冻结输入没有产生参考网格");
+        };
+        let reference_payload = reference_record.payload().unwrap();
+        let payload = reference_payload.mesh();
         assert!(Arc::ptr_eq(payload.sources().content(), content));
         assert!(payload.sources().matches(|key| confirmed.snapshot(key)));
-        match (mode, payload.as_ref()) {
+        match (mode, payload) {
             (NaturalView::Surface(method), DisplayMesh::Surface(surface)) => {
                 assert_eq!(surface.method(), method);
                 assert!(payload.raw_cubes().is_none());
                 assert_eq!(
                     surface.geometry().vertices().len(),
-                    record.materials().len()
+                    reference_payload.materials().len()
                 );
             }
             (NaturalView::RawCubes, DisplayMesh::RawCubes(raw)) => {
                 assert!(payload.surface().is_none());
                 assert_eq!(raw.geometry().vertices().len(), raw.materials().len());
-                assert_eq!(raw.materials().len(), record.materials().len());
+                assert_eq!(raw.materials().len(), reference_payload.materials().len());
             }
             _ => panic!("显示模式与真实载荷不符：{mode:?}，{payload:?}"),
         }
-        let expected =
-            prepare_terrain_mesh(record, Arc::clone(&expected_content), SCENE_ASSET_BYTES).unwrap();
+        let expected = prepare_terrain_mesh(
+            reference_record,
+            Arc::clone(&expected_content),
+            SCENE_ASSET_BYTES,
+        )
+        .unwrap();
         let actual = meshes.get(&mesh.0).unwrap();
         assert_eq!(expected.key(), chunk.0);
         assert_eq!(

@@ -12,7 +12,7 @@ use host::ServerHandle;
 use render::{ContentGpuLimits, NaturalScene, SceneLimits, TerrainMaterial, TerrainResources};
 use replica::{ClientSession, GroupId, install_client};
 use space::{ChunkKey, Frame, SpaceId};
-use terrain_display::{DisplayMemoryBreakdown, DisplayMesh};
+use terrain_display::DisplayMemoryBreakdown;
 
 use crate::{
     camera::{CameraFrame, FlyCamera},
@@ -141,19 +141,10 @@ pub(super) fn settled_memory_inventory(app: &App) -> Option<MemoryInventory> {
         }
         inventory.parts += record.memory_breakdown();
         inventory.records += 1;
-        let (vertices, indices) = match record.mesh().as_ref() {
-            DisplayMesh::Surface(mesh) => (
-                mesh.geometry().vertices().len(),
-                mesh.geometry().indices().len(),
-            ),
-            DisplayMesh::RawCubes(mesh) => (
-                mesh.geometry().vertices().len(),
-                mesh.geometry().indices().len(),
-            ),
-        };
+        let (vertices, indices) = record.natural_counts();
         inventory.vertices += vertices;
         inventory.indices += indices;
-        inventory.nonempty += usize::from(indices != 0 || !record.blocks().quads().is_empty());
+        inventory.nonempty += usize::from(!record.is_empty());
     }
     let scene = world.resource::<NaturalScene>().stats();
     if inventory.records != runtime.view_distance().display_chunks()
