@@ -1,9 +1,7 @@
 use std::{mem::size_of, sync::Arc};
 
 use bevy_asset::RenderAssetUsages;
-use bevy_material::OpaqueRendererMethod;
 use bevy_mesh::{Mesh, MeshVertexAttribute};
-use bevy_pbr::StandardMaterial;
 use bevy_render::{render_resource::VertexFormat, storage::ShaderBuffer};
 use space::ChunkKey;
 
@@ -14,6 +12,7 @@ use super::{
     ContentGpuAssets, TerrainError, TerrainExtension, TerrainInfluence, TerrainLayout,
     TerrainMaterial, TerrainUniform,
     distributions::SourceDistributions,
+    opaque_pbr::OpaqueTerrainPbr,
     packing::{
         MaterialSpans, PackingBudget, TerrainVertex, TerrainVertices, check_budget,
         source_distributions,
@@ -122,11 +121,7 @@ impl PreparedTerrainMesh {
     ) -> (Mesh, TerrainMaterial) {
         let content = &self.content;
         let material = TerrainMaterial {
-            base: StandardMaterial {
-                perceptual_roughness: 0.95,
-                opaque_render_method: OpaqueRendererMethod::Forward,
-                ..Default::default()
-            },
+            base: OpaqueTerrainPbr::terrain(),
             extension: TerrainExtension {
                 uniform: TerrainUniform {
                     mode: content.mode().shader_value(),

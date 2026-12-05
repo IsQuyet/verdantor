@@ -8,6 +8,7 @@ mod layout;
 mod limits;
 mod material;
 mod mesh;
+mod opaque_pbr;
 mod packing;
 mod resources;
 mod texture;

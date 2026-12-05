@@ -4,7 +4,7 @@ use bevy_image::Image;
 use bevy_mesh::{Mesh, MeshVertexBufferLayoutRef};
 use bevy_pbr::{
     ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline,
-    MaterialPlugin, StandardMaterial,
+    MaterialPlugin,
 };
 use bevy_reflect::Reflect;
 use bevy_render::{
@@ -16,6 +16,7 @@ use bevy_shader::{ShaderDefVal, ShaderRef, load_shader_library};
 use super::{
     TerrainUniform,
     mesh::{ATTRIBUTE_BARYCENTRIC, ATTRIBUTE_MATERIAL_SPAN},
+    opaque_pbr::OpaqueTerrainPbr,
 };
 
 /// 同一自然材质管线的求值方式，不把缺失内容外观当作几何检查。
@@ -39,9 +40,9 @@ impl ShadingMode {
 
 /// 自然地表沿用标准 PBR 灯光、阴影和场景网格管线。
 ///
-/// 当前能力为不透明、无位移、无法线贴图的前向表面，标准 prepass 与 shadow
-/// 只处理同一几何。不能通过修改 base 的 alpha 或 renderer method 宣称其他路径已接入。
-pub type TerrainMaterial = ExtendedMaterial<StandardMaterial, TerrainExtension>;
+/// 当前为不透明、无位移、无法线贴图的前向表面。主通道读取地表外观，
+/// 预通道与阴影沿用 Bevy 对相同几何的默认深度处理。
+pub type TerrainMaterial = ExtendedMaterial<OpaqueTerrainPbr, TerrainExtension>;
 
 /// 自然地表的实际资源绑定，由受检准备结果构造。
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]

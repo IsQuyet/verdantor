@@ -3,7 +3,8 @@ use std::{collections::BTreeMap, fmt::Write as _, sync::Arc};
 use bevy_asset::{Handle, RenderAssetUsages};
 use bevy_image::Image;
 use bevy_mesh::{Mesh, VertexAttributeValues};
-use bevy_reflect::{PartialReflect, ReflectRef};
+use bevy_pbr::{StandardMaterial, StandardMaterialUniform};
+use bevy_reflect::{PartialReflect, ReflectRef, tuple_struct::TupleStruct};
 use bevy_render::{
     render_asset::RenderAssets,
     render_resource::{AsBindGroupShaderType, encase},
@@ -94,10 +95,13 @@ fn mesh_sections(mesh: &Mesh) -> ByteSections {
 fn material_sections(scene: &SceneFixture, material: &TerrainMaterial) -> ByteSections {
     let mut sections = ByteSections::new();
     let mut base = encase::UniformBuffer::new(Vec::new());
-    base.write::<bevy_pbr::StandardMaterialUniform>(
-        &material
-            .base
-            .as_bind_group_shader_type(&RenderAssets::default()),
+    let standard = material
+        .base
+        .field(0)
+        .and_then(|base| base.try_downcast_ref::<StandardMaterial>())
+        .expect("材质应持有用于真实绑定的标准 PBR 参数");
+    base.write::<StandardMaterialUniform>(
+        &standard.as_bind_group_shader_type(&RenderAssets::default()),
     )
     .unwrap();
     sections.insert(

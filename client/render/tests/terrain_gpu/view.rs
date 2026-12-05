@@ -15,9 +15,10 @@ use bevy::{
     },
     image::Image,
     mesh::{Mesh, Mesh3d},
-    pbr::MeshMaterial3d,
+    pbr::{MeshMaterial3d, StandardMaterial},
     render::storage::ShaderBuffer,
 };
+use bevy_reflect::tuple_struct::TupleStruct;
 use content::{CompiledContent, ContentChunk};
 use net::{
     BatchChange, BatchId, BatchManifest, ChunkResult, ServerControl, SessionId, SubscriptionId,
@@ -200,14 +201,26 @@ pub(super) fn make_active_materials_unlit(app: &mut App) {
     let world = app.world_mut();
     let mut materials = world.resource_mut::<Assets<TerrainMaterial>>();
     for handle in handles {
-        let needs_update = materials
-            .get(&handle)
-            .is_some_and(|material| !material.base.unlit);
-        if needs_update {
-            materials
-                .get_mut(&handle)
-                .expect("自然场景实体必须引用已安装材质")
+        let needs_update = materials.get(&handle).is_some_and(|material| {
+            // 颜色校验暂时关闭灯光；只在夹具中通过反射访问实际 PBR 参数。
+            !material
                 .base
+                .field(0)
+                .unwrap()
+                .try_downcast_ref::<StandardMaterial>()
+                .unwrap()
+                .unlit
+        });
+        if needs_update {
+            let mut material = materials
+                .get_mut(&handle)
+                .expect("自然场景实体必须引用已安装材质");
+            material
+                .base
+                .field_mut(0)
+                .unwrap()
+                .try_downcast_mut::<StandardMaterial>()
+                .unwrap()
                 .unlit = true;
         }
     }
