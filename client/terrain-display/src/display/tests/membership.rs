@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use replica::ViewChangeScope;
+use replica::{PresentationView, ViewChangeScope};
 use space::{ChunkKey, SpaceId};
 
 use crate::{
@@ -17,6 +17,110 @@ use crate::{
         },
     },
 };
+
+#[test]
+fn changing_targets_refreshes_only_dependents_and_moves_the_ready_order() {
+    let root = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+    let keep = root.checked_offset([8, 0, 0]).unwrap();
+    let removed = root.checked_offset([-8, 0, 0]).unwrap();
+    let added = root.checked_offset([9, 0, 0]).unwrap();
+    let group = DisplayGroupId(0);
+    let mut display = owner();
+    display
+        .set_targets(group, root, &[root, keep, removed], confirmed(&[root], 1))
+        .unwrap();
+    display
+        .advance(DisplayBudget {
+            results: 0,
+            requests: 1,
+        })
+        .unwrap();
+    let WorkState::Waiting { key: missing, .. } = display.cache.entries[&root].work else {
+        panic!("最近目标应等待缺失邻块");
+    };
+    assert_ne!(missing, root);
+    let latest = confirmed(&[root, missing], 1);
+    let before = display.refresh_count;
+    display
+        .set_presentation_targets_with_changes(
+            group,
+            keep,
+            &[root, keep, added],
+            PresentationView::from_confirmed(Arc::clone(&latest)),
+            &ViewChangeScope::Keys([root, missing].into()),
+        )
+        .unwrap();
+    assert_eq!(display.refresh_count, before + 1);
+    assert!(matches!(display.cache.entries[&root].work, WorkState::Idle));
+    assert!(!display.cache.entries.contains_key(&removed));
+    assert!(Arc::ptr_eq(
+        display.cache.groups[&group].view.confirmed(),
+        &latest
+    ));
+    assert_eq!(
+        display
+            .cache
+            .ready
+            .iter()
+            .map(|target| target.key)
+            .collect::<Vec<_>>(),
+        [keep, added, root]
+    );
+    assert_index(&display);
+}
+
+#[test]
+fn resetting_retained_targets_retries_waiting_work_after_an_empty_change_scope() {
+    let root = ChunkKey::new(SpaceId(1), [0; 3]).unwrap();
+    let next = root.checked_offset([8, 0, 0]).unwrap();
+    let group = DisplayGroupId(0);
+    let mut display = owner();
+    display
+        .set_targets(group, root, &[root], confirmed(&[root], 1))
+        .unwrap();
+    display
+        .advance(DisplayBudget {
+            results: 0,
+            requests: 1,
+        })
+        .unwrap();
+    assert!(matches!(
+        display.cache.entries[&root].work,
+        WorkState::Waiting { .. }
+    ));
+    let latest = confirmed(&[root], 1);
+    let before = display.refresh_count;
+    display
+        .set_presentation_targets_with_changes(
+            group,
+            next,
+            &[root, next],
+            PresentationView::from_confirmed(Arc::clone(&latest)),
+            &ViewChangeScope::Keys(Default::default()),
+        )
+        .unwrap();
+    assert_eq!(display.refresh_count, before);
+    assert!(Arc::ptr_eq(
+        display.cache.groups[&group].view.confirmed(),
+        &latest
+    ));
+    assert!(matches!(
+        display.cache.entries[&root].work,
+        WorkState::Waiting { .. }
+    ));
+    display
+        .set_presentation_targets_with_changes(
+            group,
+            next,
+            &[root, next],
+            PresentationView::from_confirmed(latest),
+            &ViewChangeScope::Reset,
+        )
+        .unwrap();
+    assert_eq!(display.refresh_count, before + 2);
+    assert!(matches!(display.cache.entries[&root].work, WorkState::Idle));
+    assert_index(&display);
+}
 
 // 多组依次占满剩余额度后缩至一项，来源外表容量随当前贡献收敛，空图通过真实 Waiting 建索引。
 #[test]

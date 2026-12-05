@@ -68,31 +68,35 @@ impl NaturalDisplay {
         keys: &[ChunkKey],
         view: PresentationView,
     ) -> Result<(), DisplayError> {
+        self.set_presentation_targets_with_changes(
+            group,
+            center,
+            keys,
+            view,
+            &ViewChangeScope::Reset,
+        )
+    }
+
+    /// 一次交接新目标、调度中心和最新表现视图，按来源变化复查保留目标。
+    ///
+    /// `Keys` 须覆盖本组自上次成功交接以来的全部确认和预测输入变化，
+    /// 包括退出、丢弃与恢复的来源。空 `Keys` 仍更新视图、中心及目标；
+    /// `Reset` 复查全部保留目标。增删成员与已派工作票号的合同同 [`Self::set_targets`]。
+    ///
+    /// # Errors
+    ///
+    /// 目标数量、归属、运行或任务域不满足时，保留原组与工作状态；
+    /// 调用方继续保留未完成的来源复查义务。
+    pub fn set_presentation_targets_with_changes(
+        &mut self,
+        group: DisplayGroupId,
+        center: ChunkKey,
+        keys: &[ChunkKey],
+        view: PresentationView,
+        scope: &ViewChangeScope,
+    ) -> Result<(), DisplayError> {
         self.check_view(view.confirmed())?;
-        let previous = self
-            .cache
-            .groups
-            .get(&group)
-            .map_or(0, |group| group.keys.len());
-        if keys.len() > self.limits.max_targets.get() - (self.cache.entries.len() - previous) {
-            return Err(DisplayError::TargetLimit {
-                limit: self.limits.max_targets.get(),
-            });
-        }
-        let mut unique = HashSet::new();
-        for &key in keys {
-            if !unique.insert(key) {
-                return Err(DisplayError::DuplicateTarget { key });
-            }
-            if let Some(entry) = self.cache.entries.get(&key)
-                && entry.group != group
-            {
-                return Err(DisplayError::TargetConflict {
-                    key,
-                    owner: entry.group,
-                });
-            }
-        }
+        let unique = self.validate_targets(group, keys)?;
         if unique.is_empty() {
             return self.remove_group(group);
         }
@@ -106,17 +110,16 @@ impl NaturalDisplay {
         for key in removed {
             self.remove_entry(key);
         }
-        if let Some(input) = self.cache.groups.get(&group)
-            && input.center != center
-        {
-            for &key in &input.keys {
-                if self.cache.entries[&key].work.is_queued() {
-                    self.cache
-                        .ready
-                        .remove(&ReadyTarget::new(input.center, key));
-                }
-            }
-        }
+        let affected = match scope {
+            ViewChangeScope::Reset => None,
+            ViewChangeScope::Keys(sources) => Some(
+                self.cache
+                    .groups
+                    .get(&group)
+                    .map_or_else(HashSet::new, |input| input.targets_using(sources)),
+            ),
+        };
+        let center_changed = self.remove_old_priorities(group, center);
         let input = self
             .cache
             .groups
@@ -142,8 +145,13 @@ impl NaturalDisplay {
                     .contribution
                     .replace(EntryContribution::default(), inserted.contribution());
                 self.cache.ready.insert(ReadyTarget::new(center, key));
-            } else {
+            } else if affected
+                .as_ref()
+                .is_none_or(|targets| targets.contains(&key))
+            {
                 self.refresh_entry(key);
+            } else if center_changed && self.cache.entries[&key].work.is_queued() {
+                self.cache.ready.insert(ReadyTarget::new(center, key));
             }
         }
         if let Some(input) = self.cache.groups.get_mut(&group) {
@@ -151,6 +159,58 @@ impl NaturalDisplay {
         }
         self.retry_capacity();
         Ok(())
+    }
+
+    fn validate_targets(
+        &self,
+        group: DisplayGroupId,
+        keys: &[ChunkKey],
+    ) -> Result<HashSet<ChunkKey>, DisplayError> {
+        let previous = self
+            .cache
+            .groups
+            .get(&group)
+            .map_or(0, |group| group.keys.len());
+        if keys.len() > self.limits.max_targets.get() - (self.cache.entries.len() - previous) {
+            return Err(DisplayError::TargetLimit {
+                limit: self.limits.max_targets.get(),
+            });
+        }
+        let mut unique = HashSet::new();
+        for &key in keys {
+            if !unique.insert(key) {
+                return Err(DisplayError::DuplicateTarget { key });
+            }
+            if let Some(entry) = self.cache.entries.get(&key)
+                && entry.group != group
+            {
+                return Err(DisplayError::TargetConflict {
+                    key,
+                    owner: entry.group,
+                });
+            }
+        }
+        Ok(unique)
+    }
+
+    // 待派工作按旧中心入队。新中心生效前移除旧键，未重查的目标也须重新排队。
+    fn remove_old_priorities(&mut self, group: DisplayGroupId, center: ChunkKey) -> bool {
+        let Some(input) = self
+            .cache
+            .groups
+            .get(&group)
+            .filter(|input| input.center != center)
+        else {
+            return false;
+        };
+        for &key in &input.keys {
+            if self.cache.entries[&key].work.is_queued() {
+                self.cache
+                    .ready
+                    .remove(&ReadyTarget::new(input.center, key));
+            }
+        }
+        true
     }
 
     /// 接收本组最新视图，并按来源索引去重重查受影响目标。
@@ -193,14 +253,9 @@ impl NaturalDisplay {
             .get_mut(&group)
             .ok_or(DisplayError::UnknownGroup { group })?;
         input.view = view.clone();
-        let candidates: HashSet<_> = match scope {
+        let candidates = match scope {
             ViewChangeScope::Reset => input.keys.clone(),
-            ViewChangeScope::Keys(keys) => keys
-                .iter()
-                .filter_map(|key| input.dependents.get(key))
-                .flatten()
-                .copied()
-                .collect(),
+            ViewChangeScope::Keys(sources) => input.targets_using(sources),
         };
         for key in candidates {
             // 重查义务自身触发输入重试，同一 Arc 的补交与 Reset 也须完成。

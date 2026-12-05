@@ -190,6 +190,15 @@ pub(super) struct DisplayGroup {
 }
 
 impl DisplayGroup {
+    pub(super) fn targets_using(&self, sources: &HashSet<ChunkKey>) -> HashSet<ChunkKey> {
+        sources
+            .iter()
+            .filter_map(|key| self.dependents.get(key))
+            .flatten()
+            .copied()
+            .collect()
+    }
+
     pub(super) fn reindex(
         &mut self,
         target: ChunkKey,
