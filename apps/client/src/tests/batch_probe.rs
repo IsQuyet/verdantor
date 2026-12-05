@@ -1,10 +1,10 @@
-//! 在已完成的离屏渲染帧读取分箱工作与主通道批次键，不改变调度。
+//! 在已完成的离屏渲染帧读取分箱工作与批次键，不改变调度。
 
-use std::{any::TypeId, collections::HashSet};
+use std::{any::TypeId, collections::HashSet, hash::Hash};
 
 use bevy::{
     core_pipeline::core_3d::Opaque3d,
-    pbr::Shadow,
+    pbr::{PrepassPipeline, Shadow},
     prelude::World,
     render::{
         batching::gpu_preprocessing::{SceneUnpackingBuffers, SceneUnpackingJob},
@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 pub(super) fn capture(world: &World) -> Value {
     let buffers = world.resource::<SceneUnpackingBuffers>();
     let opaque = world.resource::<ViewBinnedRenderPhases<Opaque3d>>();
+    let shadows = world.resource::<ViewBinnedRenderPhases<Shadow>>();
+    let prepass = world.resource::<PrepassPipeline>();
     let mut views = Vec::new();
     for (key, buffers) in &buffers.view_phase_buffers {
         let jobs = buffers
@@ -26,25 +28,15 @@ pub(super) fn capture(world: &World) -> Value {
             continue;
         }
         let (phase, material_split) = if key.phase == TypeId::of::<Opaque3d>() {
-            let sets = &opaque[&key.view].multidrawable_meshes;
-            let mut groups = HashSet::new();
-            let mut without_material = HashSet::new();
-            for key in sets.keys() {
-                groups.insert(key.material_bind_group_index);
-                let mut key = key.clone();
-                key.material_bind_group_index = None;
-                without_material.insert(key);
-            }
-            (
-                "main_opaque",
-                Some(json!({
-                    "directory_sets": sets.len(),
-                    "distinct_material_bindings": groups.len(),
-                    "sets_without_material_in_key": without_material.len(),
-                })),
-            )
+            let split = material_split(opaque[&key.view].multidrawable_meshes.keys(), |key| {
+                &mut key.material_bind_group_index
+            });
+            ("main_opaque", Some(split))
         } else if key.phase == TypeId::of::<Shadow>() {
-            ("shadow", None)
+            let split = material_split(shadows[&key.view].multidrawable_meshes.keys(), |key| {
+                &mut key.material_bind_group_index
+            });
+            ("shadow", Some(split))
         } else {
             ("other", None)
         };
@@ -63,12 +55,38 @@ pub(super) fn capture(world: &World) -> Value {
                 "instances": counts.instances,
                 "uniform_allocation_workgroups": counts.allocation_workgroups,
                 "material_split": material_split,
+                "native_depth_clip_control": prepass.depth_clip_control_supported,
             }),
         ));
     }
     assert!(views.iter().any(|view| view.0 == "main_opaque"));
     views.sort_unstable_by_key(|view| (view.0, view.1, view.2));
     Value::Array(views.into_iter().map(|view| view.3).collect())
+}
+
+fn material_split<'a, K: Clone + Eq + Hash + 'a>(
+    keys: impl ExactSizeIterator<Item = &'a K>,
+    material_binding: impl Fn(&mut K) -> &mut Option<u32>,
+) -> Value {
+    let set_count = keys.len();
+    let mut unbound_sets = 0;
+    let mut groups = HashSet::new();
+    let mut without_material = HashSet::new();
+    for key in keys {
+        let mut key = key.clone();
+        if let Some(group) = material_binding(&mut key).take() {
+            groups.insert(group);
+        } else {
+            unbound_sets += 1;
+        }
+        without_material.insert(key);
+    }
+    json!({
+        "directory_sets": set_count,
+        "sets_without_a_material_binding": unbound_sets,
+        "distinct_material_bindings": groups.len(),
+        "sets_without_material_in_key": without_material.len(),
+    })
 }
 
 #[derive(Default)]
