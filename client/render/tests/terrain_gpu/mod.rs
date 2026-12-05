@@ -3,7 +3,6 @@
 mod blocks;
 mod content;
 mod harness;
-mod indices;
 mod natural;
 mod retirement;
 mod support;

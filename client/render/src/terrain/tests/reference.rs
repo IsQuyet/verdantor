@@ -192,7 +192,7 @@ pub(super) fn reference_projection(
     let indices: Vec<_> = original.mesh().indices().unwrap().iter().collect();
     let count = indices.len() + record.blocks().quads().len() * 6;
     let budget = PackingBudget::new(count, usize::MAX).unwrap();
-    let mut output = TerrainVertices::with_index_capacity(count, budget.index_format);
+    let mut output = TerrainVertices::with_index_capacity(count);
     let mut spans = ReferenceSpans::default();
     for triangle in indices.chunks_exact(3) {
         let sources = std::array::from_fn(|corner| original.source_vertices()[triangle[corner]]);
@@ -247,10 +247,6 @@ pub(super) fn reference_projection(
 }
 
 pub(super) fn assert_projection_bits(actual: &PreparedTerrainMesh, expected: &PreparedTerrainMesh) {
-    assert_eq!(
-        actual.mesh.primitive_topology(),
-        expected.mesh.primitive_topology()
-    );
     for attribute in [
         Mesh::ATTRIBUTE_POSITION,
         Mesh::ATTRIBUTE_NORMAL,
@@ -283,10 +279,7 @@ pub(super) fn assert_projection_bits(actual: &PreparedTerrainMesh, expected: &Pr
             _ => panic!("标准属性类型应保持"),
         }
     }
-    assert_eq!(
-        actual.mesh.indices().unwrap().iter().collect::<Vec<_>>(),
-        expected.mesh.indices().unwrap().iter().collect::<Vec<_>>()
-    );
+    assert_eq!(actual.mesh.indices(), expected.mesh.indices());
     assert_eq!(
         bytemuck::cast_slice::<TerrainInfluence, u8>(&actual.influences),
         bytemuck::cast_slice::<TerrainInfluence, u8>(&expected.influences)

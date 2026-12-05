@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, fmt::Write as _, sync::Arc};
 
 use bevy_asset::{Handle, RenderAssetUsages};
 use bevy_image::Image;
-use bevy_mesh::{Indices, Mesh, VertexAttributeValues};
+use bevy_mesh::{Mesh, VertexAttributeValues};
 use bevy_reflect::{PartialReflect, ReflectRef};
 use bevy_render::{
     render_asset::RenderAssets,
@@ -32,25 +32,6 @@ fn canonical_words(bytes: &[u8]) -> Vec<u8> {
         .chunks_exact(4)
         .flat_map(|word| u32::from_ne_bytes(word.try_into().unwrap()).to_le_bytes())
         .collect()
-}
-
-fn canonical_indices(indices: &Indices) -> (&'static str, Vec<u8>) {
-    match indices {
-        Indices::U16(indices) => (
-            "Uint16",
-            indices
-                .iter()
-                .flat_map(|index| index.to_le_bytes())
-                .collect(),
-        ),
-        Indices::U32(indices) => (
-            "Uint32",
-            indices
-                .iter()
-                .flat_map(|index| index.to_le_bytes())
-                .collect(),
-        ),
-    }
 }
 
 fn reflected_field<'a>(value: &'a dyn PartialReflect, name: &str) -> &'a dyn PartialReflect {
@@ -106,8 +87,8 @@ fn mesh_sections(mesh: &Mesh) -> ByteSections {
         );
     }
     assert_eq!(sections.len(), 5, "正式地形的五类属性必须全部导出");
-    let (index_format, index_bytes) = canonical_indices(mesh.indices().unwrap());
-    writeln!(layout, "stride={offset}\nindices={index_format}").unwrap();
+    writeln!(layout, "stride={offset}\nindices=Uint32").unwrap();
+    assert!(matches!(mesh.indices(), Some(bevy_mesh::Indices::U32(_))));
     let vertices = mesh.create_packed_vertex_buffer_data();
     assert_eq!(vertices.len(), mesh.get_vertex_buffer_size());
     assert_eq!(vertices.len(), offset * mesh.count_vertices());
@@ -125,7 +106,10 @@ fn mesh_sections(mesh: &Mesh) -> ByteSections {
     }
     sections.insert("mesh/layout".into(), layout.into_bytes());
     sections.insert("mesh/vertices".into(), packed);
-    sections.insert("mesh/indices".into(), index_bytes);
+    sections.insert(
+        "mesh/indices".into(),
+        canonical_words(mesh.get_index_buffer_bytes().unwrap()),
+    );
     sections
 }
 
