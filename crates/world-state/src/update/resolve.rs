@@ -1,4 +1,4 @@
-use content::{CompiledContent, ContentChunk};
+use content::{CompiledContent, ContentChunk, VerifiedChunkPayload};
 use space::ChunkKey;
 use voxel::{
     BrickPosition, ChunkData, ColumnKind, MemoryUsage, PatchApplyPlan, PreparedPatchApply,
@@ -48,7 +48,7 @@ fn assert_prepared_wrapper_dropped(active_before: usize) {
 #[derive(Debug)]
 pub(super) enum ResolveInput<'a> {
     Full {
-        data: &'a ChunkData,
+        data: &'a VerifiedChunkPayload,
     },
     Patch {
         base: &'a ChunkSnapshot,
@@ -71,10 +71,7 @@ pub struct ChunkResolvePlan<'a> {
 #[derive(Debug)]
 pub struct PreparedChunkResolve<'a> {
     target: &'a ChunkTarget,
-    data: &'a ChunkData,
-    base: Option<&'a ChunkSnapshot>,
-    apply: Option<PreparedPatchApply<'a>>,
-    kind: PreparedKind,
+    input: PreparedInput<'a>,
     memory_usage: MemoryUsage,
     peak_bytes: usize,
     domain_layout_peak: usize,
@@ -82,11 +79,23 @@ pub struct PreparedChunkResolve<'a> {
     _drop_probe: PreparedResolveDropProbe,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum PreparedKind {
-    Full,
-    Patch,
-    Cached,
+#[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Patch 的准备态沿用有界内联工作区，每块重建无需额外堆分配"
+)]
+enum PreparedInput<'a> {
+    Full(&'a VerifiedChunkPayload),
+    Patch {
+        base: &'a ChunkSnapshot,
+        apply: PreparedPatchApply<'a>,
+    },
+    Cached(&'a ChunkData),
+}
+
+enum RebuildData {
+    Full(VerifiedChunkPayload),
+    Raw(ChunkData),
 }
 
 /// 区域更新完成验证后的解析结果，不修改调用方已有快照。
@@ -147,24 +156,22 @@ impl<'a> ChunkResolvePlan<'a> {
     /// 许可不足或费用无法表示时，在重 Brick 克隆及 Snapshot 输出构造前返回错误。
     pub fn prepare(self, max_bytes: usize) -> Result<PreparedChunkResolve<'a>, UpdateError> {
         check_rebuild_budget(self.domain_layout_peak, max_bytes)?;
-        let (data, base, apply, kind) = match self.input {
-            ResolveInput::Full { data } => (data, None, None, PreparedKind::Full),
-            ResolveInput::Cached { data } => (data, None, None, PreparedKind::Cached),
-            ResolveInput::Patch { base, apply } => (
-                base.data().data(),
-                Some(base),
-                Some(apply.prepare(max_bytes)?),
-                PreparedKind::Patch,
-            ),
+        let input = match self.input {
+            ResolveInput::Full { data } => PreparedInput::Full(data),
+            ResolveInput::Cached { data } => PreparedInput::Cached(data),
+            ResolveInput::Patch { base, apply } => PreparedInput::Patch {
+                base,
+                apply: apply.prepare(max_bytes)?,
+            },
         };
-        let (memory_usage, peak_bytes) = quote_resolution(self.target, data, apply.as_ref(), kind)?;
-        let peak_bytes = peak_bytes.max(self.domain_layout_peak);
+        let (memory_usage, peak_bytes) = quote_resolution(self.target, &input)?;
+        // 接收方在解析前已按共同的规划额度预检；完整报价须覆盖这一入口门槛。
+        let peak_bytes = peak_bytes
+            .max(self.domain_layout_peak)
+            .max(crate::fingerprint::planning_extra_bytes());
         Ok(PreparedChunkResolve {
             target: self.target,
-            data,
-            base,
-            apply,
-            kind,
+            input,
             memory_usage,
             peak_bytes,
             domain_layout_peak: self.domain_layout_peak,
@@ -187,8 +194,10 @@ impl PreparedChunkResolve<'_> {
     /// 其中 `Ev = Pv - Ov`，外层剩余字段、引用、许可和 nested 调用值计入 `W_nested`；
     /// 列差异核对另计仍存活的 wrapper 与遍历临时值。Full/Cached 克隆期间计入仍存活的
     /// Prepared wrapper 布局。统一校验期间计入 `W_validate`，包括实际哈希 Hasher/缓冲区、
-    /// 目标引用和身份临时值。最终为 `max(P_layout, Os + max(各阶段 transient))`，`Os` 是
-    /// 最终 Snapshot owner 的完整费用。输入 owners 另由调用方计费。
+    /// 目标引用和身份临时值。Full 已携带同一快照的受检内容，按克隆期间的 Prepared
+    /// 布局报价。最终为 `max(P_planning, P_layout, Os + max(各阶段 transient))`，其中
+    /// `P_planning` 是解析前的公共额度下界，`Os` 是最终 Snapshot owner 的完整费用。
+    /// 输入 owners 另由调用方计费。
     #[must_use]
     pub const fn peak_bytes(&self) -> usize {
         self.peak_bytes
@@ -202,8 +211,8 @@ impl PreparedChunkResolve<'_> {
 
     /// 核验最终许可并材化快照；失败不会修改任何输入 owner。
     ///
-    /// Patch 的重 Brick 克隆前再次核验许可。随后统一执行内容规则、完整内容指纹
-    /// 和版本身份校验；同版本列与历史冲突在此之前保持原有错误语义。
+    /// Full 复用同一不可变快照携带的受检内容。Patch 和 Cached 对实际重建结果
+    /// 校验内容规则、完整内容指纹和版本身份；重 Brick 克隆和输出构造前核验许可。
     ///
     /// # Errors
     ///
@@ -219,7 +228,10 @@ impl PreparedChunkResolve<'_> {
         };
         #[cfg(test)]
         assert_prepared_wrapper_dropped(active_before);
-        target.rebuild(data)
+        match data {
+            RebuildData::Full(payload) => target.rebuild_full(payload),
+            RebuildData::Raw(data) => target.rebuild(data),
+        }
     }
 }
 
@@ -227,25 +239,20 @@ impl<'a> PreparedChunkResolve<'a> {
     fn into_rebuild_parts(
         self,
         max_bytes: usize,
-    ) -> Result<(&'a ChunkTarget, ChunkData), UpdateError> {
-        match self {
-            Self {
-                target,
-                data,
-                kind: PreparedKind::Full | PreparedKind::Cached,
-                ..
-            } => {
+    ) -> Result<(&'a ChunkTarget, RebuildData), UpdateError> {
+        let Self { target, input, .. } = self;
+        let data = match input {
+            PreparedInput::Full(data) => {
                 #[cfg(test)]
                 PREPARED_CLONE_CALLS.with(|calls| calls.set(calls.get() + 1));
-                Ok((target, data.clone()))
+                RebuildData::Full(data.clone())
             }
-            Self {
-                target,
-                base: Some(base),
-                apply: Some(apply),
-                kind: PreparedKind::Patch,
-                ..
-            } => {
+            PreparedInput::Cached(data) => {
+                #[cfg(test)]
+                PREPARED_CLONE_CALLS.with(|calls| calls.set(calls.get() + 1));
+                RebuildData::Raw(data.clone())
+            }
+            PreparedInput::Patch { base, apply } => {
                 #[cfg(test)]
                 PATCH_FINISH_CALLS.with(|calls| calls.set(calls.get() + 1));
                 let data = apply.finish(max_bytes)?;
@@ -257,54 +264,51 @@ impl<'a> PreparedChunkResolve<'a> {
                         return Err(UpdateError::ColumnConflict { column });
                     }
                 }
-                Ok((target, data))
+                RebuildData::Raw(data)
             }
-            _ => Err(arithmetic_overflow()),
-        }
+        };
+        Ok((target, data))
     }
 }
 
 fn quote_resolution(
     target: &ChunkTarget,
-    data: &ChunkData,
-    apply: Option<&PreparedPatchApply<'_>>,
-    kind: PreparedKind,
+    input: &PreparedInput<'_>,
 ) -> Result<(MemoryUsage, usize), UpdateError> {
-    let (data_heap, voxel_peak, voxel_output) = match (kind, apply) {
-        (PreparedKind::Patch, Some(apply)) => {
+    let clone_work = size_of::<PreparedChunkResolve<'_>>();
+    let (data_heap, transient) = match input {
+        PreparedInput::Full(data) => (data.data().memory_usage().heap_bytes, clone_work),
+        PreparedInput::Cached(data) => (
+            data.memory_usage().heap_bytes,
+            clone_work.max(validation_work_bytes()?),
+        ),
+        PreparedInput::Patch { apply, .. } => {
             let usage = apply.memory_usage();
-            (usage.heap_bytes, apply.peak_bytes(), usage.total_bytes())
+            let voxel_extra = apply
+                .peak_bytes()
+                .checked_sub(usage.total_bytes())
+                .ok_or_else(arithmetic_overflow)?;
+            let wrapper = prepared_wrapper_residual_bytes()?;
+            let nested_finish = checked_sum([voxel_extra, wrapper, nested_binding_bytes()?])?;
+            let column_validation = checked_add(wrapper, column_validation_work_bytes()?)?;
+            (
+                usage.heap_bytes,
+                nested_finish
+                    .max(column_validation)
+                    .max(validation_work_bytes()?),
+            )
         }
-        (PreparedKind::Patch, None) => return Err(arithmetic_overflow()),
-        (PreparedKind::Full | PreparedKind::Cached, _) => (data.memory_usage().heap_bytes, 0, 0),
     };
     let history_heap = target.bricks.memory_usage().heap_bytes;
     let memory_usage = MemoryUsage {
         inline_bytes: size_of::<ChunkSnapshot>(),
         heap_bytes: checked_add(data_heap, history_heap)?,
     };
-    let output_bytes = checked_add(memory_usage.inline_bytes, memory_usage.heap_bytes)?;
-    let ev = voxel_peak
-        .checked_sub(voxel_output)
-        .ok_or_else(arithmetic_overflow)?;
-    let (nested_finish_extra, column_validation_work, clone_work) =
-        if matches!(kind, PreparedKind::Patch) {
-            let wrapper_residual = prepared_wrapper_residual_bytes()?;
-            (
-                checked_add(ev, checked_add(wrapper_residual, nested_binding_bytes()?)?)?,
-                checked_add(wrapper_residual, column_validation_work_bytes()?)?,
-                0,
-            )
-        } else {
-            // 克隆输出期间源 Prepared 仍在消费作用域内；哈希阶段则在 helper 返回后执行。
-            (0, 0, size_of::<PreparedChunkResolve<'_>>())
-        };
-    let validation_work = validation_work_bytes()?;
-    let transient = nested_finish_extra
-        .max(column_validation_work)
-        .max(clone_work)
-        .max(validation_work);
-    let peak = output_bytes.max(checked_add(output_bytes, transient)?);
+    let peak = checked_sum([
+        memory_usage.inline_bytes,
+        memory_usage.heap_bytes,
+        transient,
+    ])?;
     Ok((memory_usage, peak))
 }
 
@@ -556,14 +560,13 @@ mod tests {
         let prepared = plan.prepare(layout).unwrap();
         let usage = prepared.memory_usage();
         let peak = prepared.peak_bytes();
-        let validation = validation_work_oracle();
-        let transient = clone_work_oracle().max(validation);
-        assert!(
-            validation > layout,
-            "hash validation work should dominate small layout"
+        let expected_peak = usage.total_bytes() + clone_work_oracle();
+        assert_eq!(
+            peak,
+            expected_peak
+                .max(layout)
+                .max(ChunkUpdate::planning_extra_bytes())
         );
-        let expected_peak = usage.total_bytes() + transient;
-        assert_eq!(peak, expected_peak.max(layout));
         assert_eq!(usage, target.memory_usage());
         PREPARED_CLONE_CALLS.with(|calls| calls.set(0));
         assert!(matches!(
@@ -589,7 +592,11 @@ mod tests {
         PREPARED_CLONE_CALLS.with(|calls| assert_eq!(calls.get(), 1));
         assert_eq!(result.memory_usage(), usage);
         assert_eq!(result.payload_bytes(), target.payload_bytes());
-        assert_eq!(crate::fingerprint::content_fingerprint_calls(), 1);
+        assert_eq!(
+            result.data().data().differing_bricks(target.data().data()),
+            [0; 3]
+        );
+        assert_eq!(crate::fingerprint::content_fingerprint_calls(), 0);
     }
 
     fn assert_patch_rebuild_budget(
@@ -612,7 +619,7 @@ mod tests {
                 voxel::PatchApplyError::CapacityExceeded { .. }
             ))
         ));
-        let nested = match &patch.storage {
+        let nested = match patch.storage() {
             Storage::Patch { payload, .. } => payload
                 .plan_apply(base.data().data())
                 .unwrap()
@@ -746,7 +753,7 @@ mod tests {
         let patch = full
             .as_patch(ChunkBase::new(&base, base.changed_at()).unwrap())
             .unwrap();
-        let Storage::Patch { payload, .. } = &patch.storage else {
+        let Storage::Patch { payload, .. } = patch.storage() else {
             unreachable!()
         };
         let voxel_plan = payload.plan_apply(base.data().data()).unwrap();
@@ -782,9 +789,9 @@ mod tests {
         );
     }
 
-    // Uniform Full/Cached 的 payload/history heap 为零时，哈希工作区与仍存活身份临时值主导峰值。
+    // 均匀 Full 复用已绑定内容；Cached 仍需为实际载荷的哈希和规则校验报价。
     #[test]
-    fn uniform_full_and_cached_hash_workspace_dominates_peak_quote() {
+    fn uniform_full_excludes_hash_workspace_while_cached_keeps_it() {
         let snapshot = baseline();
         assert_eq!(snapshot.data().data().memory_usage().heap_bytes, 0);
         assert_eq!(snapshot.brick_changes().memory_usage().heap_bytes, 0);
@@ -797,8 +804,13 @@ mod tests {
         let usage = prepared.memory_usage();
         assert_eq!(usage, snapshot.memory_usage());
         let peak = prepared.peak_bytes();
-        assert_eq!(peak, usage.total_bytes() + validation);
-        assert!(peak > layout);
+        assert_eq!(
+            peak,
+            (usage.total_bytes() + clone_work_oracle())
+                .max(layout)
+                .max(ChunkUpdate::planning_extra_bytes())
+        );
+        assert!(peak < usage.total_bytes() + validation);
         assert!(matches!(
             full.plan_resolve(None)
                 .unwrap()

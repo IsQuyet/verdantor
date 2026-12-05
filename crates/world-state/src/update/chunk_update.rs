@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use content::CompiledContent;
+use content::{CompiledContent, VerifiedChunkPayload};
 use space::ChunkKey;
-use voxel::{ChunkData, ChunkPatch, MemoryUsage};
+use voxel::{ChunkPatch, MemoryUsage};
 
 use super::resolve::{ChunkResolvePlan, ResolveInput, UpdateResolution};
 use super::target::{ChunkBase, ChunkTarget};
@@ -17,14 +17,14 @@ pub enum ChunkUpdateKind {
     Patch,
 }
 
-/// 一个冻结目标的完整或增量更新，不持有源区域快照。
+/// 一个冻结目标的完整或增量更新。
 ///
-/// 目标描述符只有一个私有构造入口。补丁仅保留选中的完整 Brick 编码，
-/// 不通过源 Chunk 的共享句柄把未传输载荷留在内存中。
+/// 完整更新从同一不可变快照取得受检内容和目标身份。补丁仅保留选中的
+/// 完整 Brick 编码，不通过源 Chunk 的共享句柄留住未传输的载荷。
 #[derive(Debug, Clone)]
 pub struct ChunkUpdate {
-    pub(super) target: ChunkTarget,
-    pub(super) storage: Storage,
+    target: ChunkTarget,
+    storage: Storage,
 }
 
 /// 借用已有快照的更新预检结果，可在同步准备阶段复用已计算的目标身份。
@@ -39,7 +39,7 @@ pub struct ChunkUpdatePlan<'a> {
 
 #[derive(Debug, Clone)]
 pub(super) enum Storage {
-    Full(ChunkData),
+    Full(VerifiedChunkPayload),
     Patch {
         base: ChunkBase,
         payload: ChunkPatch,
@@ -64,15 +64,15 @@ impl ChunkUpdate {
     pub fn full(snapshot: ChunkSnapshot) -> Self {
         let plan = Self::plan(&snapshot);
         let target = ChunkTarget::from_snapshot_ids(&snapshot, plan.content_id, plan.revision);
-        let data = snapshot.into_data().data().clone();
-        Self::from_target_and_data(target, data)
-    }
-
-    fn from_target_and_data(target: ChunkTarget, data: ChunkData) -> Self {
         Self {
             target,
-            storage: Storage::Full(data),
+            storage: Storage::Full(snapshot.into_data().into_verified_payload()),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn storage(&self) -> &Storage {
+        &self.storage
     }
 
     /// 建立接收解析计划前要求的暂态预算下界。
@@ -156,7 +156,7 @@ impl ChunkUpdate {
             storage: Storage::Patch {
                 base,
                 payload: ChunkPatch::from_chunk(
-                    data,
+                    data.data(),
                     self.target.bricks.since(base.observed.seq()),
                 ),
             },
@@ -288,7 +288,7 @@ impl ChunkUpdate {
     #[must_use]
     pub fn memory_usage(&self) -> MemoryUsage {
         let payload_heap = match &self.storage {
-            Storage::Full(data) => data.memory_usage().heap_bytes,
+            Storage::Full(data) => data.data().memory_usage().heap_bytes,
             Storage::Patch { payload, .. } => payload.memory_usage().heap_bytes,
         };
         MemoryUsage {
@@ -297,9 +297,10 @@ impl ChunkUpdate {
         }
     }
 
-    /// 在私有候选中重建目标，校验内容规则、历史与完整目标身份。
+    /// 核对目标描述符，在私有候选中取得可交付的已验证快照。
     ///
-    /// 补丁仅接受真实基底的观察切点与完整版本精确匹配，缺失或不符返回
+    /// 完整更新复用冻结时已验证的内容。补丁按实际重建内容验证规则和身份，
+    /// 并要求真实基底的观察切点与完整版本精确匹配，缺失或不符返回
     /// [`UpdateResolution::MissingBase`]，不修改旧状态。完整更新不依赖基底，
     /// 与已有状态之间的替换历史合同继续由上层安装方验证。
     ///
@@ -325,7 +326,7 @@ impl PartialEq for ChunkUpdate {
         self.same_target(other)
             && match (&self.storage, &other.storage) {
                 (Storage::Full(left), Storage::Full(right)) => {
-                    left.differing_bricks(right) == [0; 3]
+                    left.data().differing_bricks(right.data()) == [0; 3]
                 }
                 (
                     Storage::Patch {
@@ -367,8 +368,10 @@ impl<'a> ChunkUpdatePlan<'a> {
     #[must_use]
     pub fn into_full(self) -> ChunkUpdate {
         let target = ChunkTarget::from_snapshot_ids(self.snapshot, self.content_id, self.revision);
-        let data = self.snapshot.data().data().clone();
-        ChunkUpdate::from_target_and_data(target, data)
+        ChunkUpdate {
+            target,
+            storage: Storage::Full(self.snapshot.data().verified_payload()),
+        }
     }
 }
 
@@ -465,19 +468,17 @@ mod tests {
         ));
     }
 
-    // Full 与匹配基底的 Patch 都核对实际采样及目标摘要，不信任私有存储被篡改后的声明。
+    // 未绑定的载荷仍须校验实际规则与内容摘要，已绑定 Full 仍须核对目标版本。
     #[test]
-    fn full_and_patch_validate_payload_rules_content_and_revision() {
+    fn raw_payload_and_patch_validate_rules_and_full_checks_target_revision() {
         let snapshot = baseline();
         let full = ChunkUpdate::full(snapshot.clone());
-        let mut corrupted = full.clone();
         let invalid = ChunkData::uniform(VoxelSample {
             block: BlockId(99),
             ..VoxelSample::AIR
         });
-        corrupted.storage = Storage::Full(invalid);
         assert!(matches!(
-            corrupted.resolve(None),
+            full.target().rebuild(invalid),
             Err(UpdateError::InvalidContent {
                 index,
                 source: ContentRuleError::UnknownBlock(BlockId(99))
@@ -495,7 +496,9 @@ mod tests {
             incorrect_content.target.content_id,
         );
         assert!(matches!(
-            incorrect_content.resolve(None),
+            incorrect_content
+                .target()
+                .rebuild(snapshot.data().data().clone()),
             Err(UpdateError::ContentMismatch)
         ));
         let mut incorrect_revision = full;
@@ -568,10 +571,17 @@ mod tests {
         let snapshot = baseline();
         let full = ChunkUpdate::full(snapshot.clone());
         let mut different = full.clone();
-        different.storage = Storage::Full(ChunkData::uniform(VoxelSample {
-            block: BlockId(99),
-            ..VoxelSample::AIR
-        }));
+        different.storage = Storage::Full(
+            ContentChunk::new(
+                Arc::clone(snapshot.data().content()),
+                ChunkData::uniform(VoxelSample {
+                    natural: voxel::NaturalSample::new(voxel::NaturalId(0), 144).unwrap(),
+                    ..VoxelSample::AIR
+                }),
+            )
+            .unwrap()
+            .into_verified_payload(),
+        );
         assert!(full.same_target(&different));
         assert_ne!(full, different);
         let base = ChunkBase::new(&snapshot, snapshot.changed_at()).unwrap();

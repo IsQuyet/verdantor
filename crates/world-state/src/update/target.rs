@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use content::{CompiledContent, ContentChunk};
+use content::{CompiledContent, ContentChunk, VerifiedChunkPayload};
 use space::ChunkKey;
 use voxel::{BrickPosition, ChunkData, ColumnKind, MemoryUsage};
 
@@ -246,23 +246,39 @@ impl ChunkTarget {
         Ok(())
     }
 
+    // Full 的目标身份与规则证明同源；恢复内容绑定时再次核对内容解释身份。
+    pub(super) fn rebuild_full(
+        &self,
+        payload: VerifiedChunkPayload,
+    ) -> Result<ChunkSnapshot, UpdateError> {
+        let data = payload
+            .bind(&self.content)
+            .ok_or(UpdateError::SourceMismatch)?;
+        self.snapshot_from_bound_content(data)
+    }
+
+    fn snapshot_from_bound_content(
+        &self,
+        data: ContentChunk,
+    ) -> Result<ChunkSnapshot, UpdateError> {
+        #[cfg(feature = "profiling-detailed")]
+        let _span =
+            tracing::info_span!(target: "verdantor::profiling", "world_state.update.snapshot")
+                .entered();
+        Ok(ChunkSnapshot::new(
+            self.key,
+            self.generation,
+            data,
+            self.columns,
+            self.changed,
+            self.bricks.clone(),
+        )?)
+    }
+
     pub(super) fn rebuild(&self, data: ChunkData) -> Result<ChunkSnapshot, UpdateError> {
         let data = ContentChunk::new(Arc::clone(&self.content), data)
             .map_err(|(index, source)| UpdateError::InvalidContent { index, source })?;
-        let snapshot = {
-            #[cfg(feature = "profiling-detailed")]
-            let _span =
-                tracing::info_span!(target: "verdantor::profiling", "world_state.update.snapshot")
-                    .entered();
-            ChunkSnapshot::new(
-                self.key,
-                self.generation,
-                data,
-                self.columns,
-                self.changed,
-                self.bricks.clone(),
-            )?
-        };
+        let snapshot = self.snapshot_from_bound_content(data)?;
         let content_id = {
             #[cfg(feature = "profiling-detailed")]
             let _span = tracing::info_span!(target: "verdantor::profiling", "world_state.update.content_id").entered();
