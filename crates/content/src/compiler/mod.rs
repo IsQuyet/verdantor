@@ -14,7 +14,7 @@ pub use artifact::compiled_schema;
 pub use build::{
     compile, compile_with_limits, compile_with_resources, compile_with_resources_and_limits,
 };
-pub use chunk::ContentChunk;
+pub use chunk::{ContentChunk, VerifiedChunkPayload};
 pub use content::CompiledContent;
 pub use error::CompileError;
 pub use model::{

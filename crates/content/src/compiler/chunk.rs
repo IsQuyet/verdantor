@@ -4,7 +4,7 @@ use voxel::{ChunkData, ChunkIndex};
 
 use crate::ContentRuleError;
 
-use super::CompiledContent;
+use super::{CompiledContent, ContentId};
 
 /// 不可分地交接载荷与解释它的不可变内容快照。
 #[derive(Debug, Clone)]
@@ -48,6 +48,84 @@ impl ContentChunk {
     #[must_use]
     pub const fn data(&self) -> &ChunkData {
         &self.data
+    }
+
+    /// 复用已检查的三列载荷，解释上下文由接收方另外持有。
+    #[must_use]
+    pub fn verified_payload(&self) -> VerifiedChunkPayload {
+        VerifiedChunkPayload {
+            content_id: self.content.id(),
+            data: self.data.clone(),
+        }
+    }
+
+    /// 转交已检查的三列载荷，释放本对象持有的解释上下文。
+    #[must_use]
+    pub fn into_verified_payload(self) -> VerifiedChunkPayload {
+        VerifiedChunkPayload {
+            content_id: self.content.id(),
+            data: self.data,
+        }
+    }
+}
+
+/// 同一内容解释版本下已通过规则校验的不可变三列载荷。
+///
+/// 它只由受检的 `ContentChunk` 产生，不保留内容表的引用。接收方交回同一编译内容
+/// 身份时，可直接恢复为 `ContentChunk`。位置、历史和传输目标不属于本证明。
+#[derive(Debug, Clone)]
+pub struct VerifiedChunkPayload {
+    content_id: ContentId,
+    data: ChunkData,
+}
+
+impl VerifiedChunkPayload {
+    /// 借用实际载荷计算占用、身份或提取选中的 Brick。
+    #[must_use]
+    pub const fn data(&self) -> &ChunkData {
+        &self.data
+    }
+
+    /// 与同一内容身份重新绑定，复用已有规则校验；内容身份不匹配时返回 `None`。
+    #[must_use]
+    pub fn bind(self, content: &Arc<CompiledContent>) -> Option<ContentChunk> {
+        (self.content_id == content.id()).then(|| ContentChunk {
+            content: Arc::clone(content),
+            data: self.data,
+        })
+    }
+}
+
+#[cfg(test)]
+mod payload_tests {
+    use std::sync::Arc;
+
+    use voxel::{ChunkData, VoxelSample};
+
+    use super::ContentChunk;
+    use crate::{PackSource, compile};
+
+    #[test]
+    fn verified_payload_rebinds_by_content_identity_without_retaining_the_context() {
+        let source = PackSource::parse(
+            r#"{"format_version":4,"id":"base","dependencies":[]}"#,
+            r#"[{"operation":"define","id":"base:rock","definition":{"kind":"natural"}}]"#,
+        )
+        .unwrap();
+        let original = Arc::new(compile(std::slice::from_ref(&source)).unwrap());
+        let equivalent = Arc::new(compile(&[source]).unwrap());
+        let other = Arc::new(compile(&[]).unwrap());
+        assert_ne!(other.id(), equivalent.id());
+        let old = Arc::downgrade(&original);
+        let chunk = ContentChunk::new(original, ChunkData::uniform(VoxelSample::AIR)).unwrap();
+        let borrowed = chunk.verified_payload();
+        assert_eq!(old.strong_count(), 1);
+        let moved = chunk.into_verified_payload();
+        assert_eq!(old.strong_count(), 0);
+        assert!(moved.clone().bind(&other).is_none());
+        let rebound = moved.bind(&equivalent).unwrap();
+        assert!(Arc::ptr_eq(rebound.content(), &equivalent));
+        assert_eq!(rebound.data().differing_bricks(borrowed.data()), [0; 3]);
     }
 }
 

@@ -27,8 +27,8 @@ pub use compiler::{
     COMPILED_FORMAT_VERSION, CompileError, CompiledBlock, CompiledContent, CompiledCube,
     CompiledShape, CompiledSurface, CompiledTemplate, CompiledTexture, CompiledTextureArray,
     CompiledTextureLayer, ContentChunk, ContentId, NaturalAppearance, ShapeId, SurfaceId,
-    TextureArrayId, TextureId, compile, compile_with_limits, compile_with_resources,
-    compile_with_resources_and_limits, compiled_schema,
+    TextureArrayId, TextureId, VerifiedChunkPayload, compile, compile_with_limits,
+    compile_with_resources, compile_with_resources_and_limits, compiled_schema,
 };
 pub use identity::{NameError, PackId, StableName};
 pub use limits::ContentLimits;
