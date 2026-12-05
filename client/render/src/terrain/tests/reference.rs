@@ -18,8 +18,8 @@ use crate::{
         TerrainLayout,
         mesh::{ATTRIBUTE_BARYCENTRIC, ATTRIBUTE_MATERIAL_SPAN},
         packing::{
-            Barycentric, MaterialSpan, PackingBudget, TerrainVertex, TerrainVertices,
-            material_parameter_bytes, next_identity, texture_phase,
+            MaterialSpan, PackingBudget, TerrainVertex, TerrainVertices, material_parameter_bytes,
+            next_identity, texture_phase,
         },
     },
 };
@@ -204,7 +204,8 @@ pub(super) fn reference_projection(
             budget,
         );
         for (corner, &index) in triangle.iter().enumerate() {
-            let barycentric = Barycentric::CORNERS[if span.constant { 0 } else { corner }];
+            let mut barycentric = [0.0; 3];
+            barycentric[if span.constant { 0 } else { corner }] = 1.0;
             output
                 .push(
                     TerrainVertex {
@@ -271,9 +272,6 @@ pub(super) fn assert_projection_bits(actual: &PreparedTerrainMesh, expected: &Pr
                 );
             }
             (VertexAttributeValues::Uint32x2(a), VertexAttributeValues::Uint32x2(b)) => {
-                assert_eq!(a, b);
-            }
-            (VertexAttributeValues::Unorm8x4(a), VertexAttributeValues::Unorm8x4(b)) => {
                 assert_eq!(a, b);
             }
             _ => panic!("标准属性类型应保持"),

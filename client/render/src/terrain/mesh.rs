@@ -15,7 +15,7 @@ use super::{
     TerrainMaterial, TerrainUniform,
     distributions::SourceDistributions,
     packing::{
-        Barycentric, MaterialSpans, PackingBudget, TerrainVertex, TerrainVertices, check_budget,
+        MaterialSpans, PackingBudget, TerrainVertex, TerrainVertices, check_budget,
         record_distributions,
     },
 };
@@ -28,7 +28,7 @@ pub(crate) const ATTRIBUTE_MATERIAL_SPAN: MeshVertexAttribute = MeshVertexAttrib
 pub(crate) const ATTRIBUTE_BARYCENTRIC: MeshVertexAttribute = MeshVertexAttribute::new(
     "TerrainBarycentric",
     0xf241_ba39_107a_8d02,
-    VertexFormat::Unorm8x4,
+    VertexFormat::Float32x3,
 );
 
 /// 设备无关的已打包 Chunk 网格、材质影响项与冻结行布局。
@@ -308,8 +308,9 @@ pub fn pack_terrain_mesh(
             let normal = *normals
                 .get(index)
                 .ok_or(TerrainError::InvalidMesh("三角形法线越界"))?;
+            let mut barycentric = [0.0; 3];
             // 三个角的完整分布相等时，整个三角形的仿射材料场就是常量。
-            let barycentric = Barycentric::CORNERS[if span.constant { 0 } else { corner }];
+            barycentric[if span.constant { 0 } else { corner }] = 1.0;
             output.push(
                 TerrainVertex {
                     position,
