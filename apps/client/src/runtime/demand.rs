@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use bevy::prelude::*;
 use net::InterestApproval;
 use replica::{ClientError, ClientSession, ConnectionStatus, PresentationView, ViewChangeScope};
@@ -167,7 +169,24 @@ pub(super) fn apply_approved_targets(
             &approved_range(approval),
             runtime.view_distance.display_chunks(),
         )?;
-        display.set_presentation_targets(DISPLAY_GROUP, approval.center(), &targets, view)?;
+        let unchanged = ViewChangeScope::Keys(HashSet::new());
+        let scope = if switching_session || runtime.world.applied_approval.is_none() {
+            &ViewChangeScope::Reset
+        } else {
+            // 已绑定同会话视图时，只有尚未交接的来源变化需要复查；批准可单独到达。
+            runtime
+                .world
+                .pending_view
+                .as_ref()
+                .map_or(&unchanged, |pending| &pending.scope)
+        };
+        display.set_presentation_targets_with_changes(
+            DISPLAY_GROUP,
+            approval.center(),
+            &targets,
+            view,
+            scope,
+        )?;
         runtime.world.ready_nonempty = None;
     } else if switching_session {
         display.apply_presentation_changes(DISPLAY_GROUP, &view, &ViewChangeScope::Reset)?;

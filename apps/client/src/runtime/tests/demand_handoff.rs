@@ -383,3 +383,78 @@ fn incremental_failure_retries_and_movement_without_changes_rebinds_current_view
     assert!(runtime.world.pending_view.is_none());
     assert_eq!(runtime.display().unwrap().stats().targets, 27);
 }
+
+#[test]
+fn approved_movement_delivers_pending_sources_without_waking_unrelated_targets() {
+    let (mut app, mut server, frame) = demand_app(128);
+    run_demand(&mut app, frame, Vec3::ZERO).unwrap();
+    app.update();
+    let (subscription, request) = receive_interest_request(&mut server);
+    accept_interest(
+        &mut app,
+        &mut server,
+        frame,
+        Vec3::ZERO,
+        subscription,
+        request,
+        request.display_radius(),
+    );
+    let moved = Vec3::new(16.0, 0.0, 0.0);
+    let center = crate::camera::world_chunk(frame, moved).unwrap();
+    let affected = center.checked_offset([0, 1, 1]).unwrap();
+    let unrelated = center.checked_offset([-1, -1, -1]).unwrap();
+    let missing = {
+        let mut runtime = app.world_mut().resource_mut::<ClientRuntime>();
+        let display = runtime.world.display.as_mut().unwrap();
+        display
+            .advance(terrain_display::DisplayBudget {
+                results: 0,
+                requests: 27,
+            })
+            .unwrap();
+        assert_eq!(display.stats().waiting, 27);
+        let Some(terrain_display::DisplayIssue::MissingInput { key }) = display.issue(affected)
+        else {
+            panic!("目标应等待来源");
+        };
+        key
+    };
+    run_demand(&mut app, frame, moved).unwrap();
+    app.update();
+    let (subscription, request) = receive_interest_request(&mut server);
+    let view = app
+        .world()
+        .resource::<ClientSession>()
+        .presentation(GROUP)
+        .unwrap();
+    app.world_mut()
+        .resource_mut::<ClientRuntime>()
+        .world
+        .pending_view = Some(PendingView {
+        view,
+        scope: ViewChangeScope::Keys([missing].into()),
+    });
+    let approval = accept_interest(
+        &mut app,
+        &mut server,
+        frame,
+        moved,
+        subscription,
+        request,
+        request.display_radius(),
+    );
+
+    let runtime = app.world().resource::<ClientRuntime>();
+    assert_eq!(runtime.world.applied_approval, Some(approval));
+    assert!(runtime.world.pending_view.is_none());
+    let display = runtime.display().unwrap();
+    assert_eq!(display.issue(affected), None);
+    assert!(matches!(
+        display.issue(unrelated),
+        Some(terrain_display::DisplayIssue::MissingInput { .. })
+    ));
+    let keys = display
+        .scene_keys()
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(keys, approved_range(approval).keys().collect());
+}
