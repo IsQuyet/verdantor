@@ -1,0 +1,16 @@
+[package]
+name = "world"
+description = "Verdantor 确定性地形生成与单一权威 Rayon 流式加载调度器"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mesher = { path = "../mesher" }
+rayon.workspace = true
+voxel = { path = "../voxel" }
+
+[lints]
+workspace = true
