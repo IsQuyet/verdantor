@@ -3,10 +3,10 @@ use voxel::{
     NaturalSample,
 };
 
-pub(crate) const HALO: usize = 2;
-pub(crate) const FIELD_EDGE: usize = CHUNK_EDGE_USIZE + 2 * HALO;
-pub(crate) const FIELD_EDGE2: usize = FIELD_EDGE * FIELD_EDGE;
-pub(crate) const FIELD_VOLUME: usize = FIELD_EDGE * FIELD_EDGE * FIELD_EDGE;
+pub const HALO: usize = 2;
+pub const FIELD_EDGE: usize = CHUNK_EDGE_USIZE + 2 * HALO;
+pub const FIELD_EDGE2: usize = FIELD_EDGE * FIELD_EDGE;
+pub const FIELD_VOLUME: usize = FIELD_EDGE * FIELD_EDGE * FIELD_EDGE;
 
 const BRICK_EDGE_USIZE: usize = BRICK_EDGE as usize;
 const OFFSETS: [i8; 3] = [-1, 0, 1];

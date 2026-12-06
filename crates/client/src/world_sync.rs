@@ -155,7 +155,13 @@ impl StreamerHost {
         let generator = TerrainGenerator::new(TerrainConfig::default());
         let (pack_tx, pack_rx) = mpsc::channel();
         Self {
-            streamer: WorldStreamer::new(generator, StreamerConfig::default()),
+            streamer: WorldStreamer::new(
+                generator,
+                StreamerConfig {
+                    max_lod: 0,
+                    ..StreamerConfig::default()
+                },
+            ),
             pack_tx,
             pack_rx,
         }
@@ -177,17 +183,7 @@ impl WorldSyncState {
             installed: HashMap::new(),
             candidates: Vec::with_capacity(512),
             last_focus: None,
-            last_stats: WorldStats {
-                loaded_chunks: 0,
-                uniform_chunks: 0,
-                mixed_chunks: 0,
-                pending_gen: 0,
-                in_flight_gen: 0,
-                pending_mesh: 0,
-                in_flight_mesh: 0,
-                total_chunk_bytes: 0,
-                bytes_per_voxel: 0.0,
-            },
+            last_stats: WorldStats::default(),
             streamer_idle: false,
             total_input_vertices: 0,
             total_output_vertices: 0,
@@ -329,7 +325,8 @@ fn drive_world_streaming(
 
     for ev in events.drain(..) {
         match ev {
-            WorldEvent::MeshReady { coord, geometry } => {
+            WorldEvent::MeshReady { coord, geometry } if coord.level == 0 => {
+                let coord = coord.coord;
                 cancel_pending_pack(&mut sync, coord);
                 if geometry.is_empty() {
                     remove_installed_chunk(&mut sync, coord);
@@ -340,11 +337,13 @@ fn drive_world_streaming(
                     }
                 }
             }
-            WorldEvent::ChunkUnloaded(coord) => {
+            WorldEvent::MeshUnloaded(coord) if coord.level == 0 => {
+                let coord = coord.coord;
                 cancel_pending_pack(&mut sync, coord);
                 remove_installed_chunk(&mut sync, coord);
                 sync.chunks_unloaded_total += 1;
             }
+            WorldEvent::MeshReady { .. } | WorldEvent::MeshUnloaded(_) => {}
         }
     }
     sync.events = events;

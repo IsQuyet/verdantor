@@ -51,6 +51,13 @@ impl SurfaceGeometry {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BoundaryEdge {
+    lo: u32,
+    hi: u32,
+    dir: i8,
+}
+
 /// 可跨 Chunk 复用的 SurfaceNets 私有工作缓冲。
 #[derive(Debug, Default)]
 pub struct SurfaceScratch {
@@ -58,6 +65,8 @@ pub struct SurfaceScratch {
     materials: Vec<NaturalId>,
     cell_vertices: Vec<u32>,
     mat_accum: Vec<(NaturalId, f32)>,
+    boundary_edges: Vec<BoundaryEdge>,
+    skirt_remap: Vec<u32>,
 }
 
 impl SurfaceScratch {
@@ -67,6 +76,17 @@ impl SurfaceScratch {
             + self.materials.capacity() * size_of::<NaturalId>()
             + self.cell_vertices.capacity() * size_of::<u32>()
             + self.mat_accum.capacity() * size_of::<(NaturalId, f32)>()
+            + self.boundary_edges.capacity() * size_of::<BoundaryEdge>()
+            + self.skirt_remap.capacity() * size_of::<u32>()
+    }
+
+    /// 准备并返回可写的 36³ 密度与材料边带缓冲，供 LOD 粗采样直接填充。
+    pub fn halo_buffers_mut(&mut self) -> (&mut [u8], &mut [NaturalId]) {
+        if self.densities.len() != FIELD_VOLUME {
+            self.densities.resize(FIELD_VOLUME, u8::MAX);
+            self.materials.resize(FIELD_VOLUME, NaturalId(0));
+        }
+        (&mut self.densities, &mut self.materials)
     }
 
     /// 仅解包 36³ 自然边带到复用缓冲；若邻域处于等值面同侧则 O(1) 早退并返回 `false`。
@@ -83,8 +103,15 @@ impl SurfaceScratch {
 
     /// 从已解包的边带缓冲提取自然曲面到 `out`（会先清空 `out`）。
     pub fn extract_decoded(&mut self, out: &mut SurfaceGeometry) {
+        self.extract_decoded_with_skirt(out, 0.0);
+    }
+
+    /// 从已解包或按步长直接填充的 36³ 边带提取自然曲面；`skirt_depth > 0.0` 时沿 6 个边界面轮廓追加防缝裙边。
+    pub fn extract_decoded_with_skirt(&mut self, out: &mut SurfaceGeometry, skirt_depth: f32) {
         out.vertices.clear();
         out.indices.clear();
+        let emit_skirt = skirt_depth.is_finite() && skirt_depth > 0.0;
+        self.boundary_edges.clear();
 
         if self.cell_vertices.len() != CELL_VOLUME {
             self.cell_vertices.resize(CELL_VOLUME, INVALID_VERTEX);
@@ -112,6 +139,8 @@ impl SurfaceScratch {
             materials,
             cell_vertices,
             mat_accum: &mut self.mat_accum,
+            boundary_edges: &mut self.boundary_edges,
+            emit_skirt,
             out,
         };
 
@@ -146,6 +175,16 @@ impl SurfaceScratch {
 
         if ctx.out.indices.is_empty() {
             ctx.out.vertices.clear();
+            return;
+        }
+
+        if emit_skirt && !self.boundary_edges.is_empty() {
+            append_boundary_skirts(
+                out,
+                &mut self.boundary_edges,
+                &mut self.skirt_remap,
+                skirt_depth,
+            );
         }
     }
 }
@@ -155,6 +194,8 @@ struct ExtractCtx<'a> {
     materials: &'a [NaturalId; FIELD_VOLUME],
     cell_vertices: &'a mut [u32; CELL_VOLUME],
     mat_accum: &'a mut Vec<(NaturalId, f32)>,
+    boundary_edges: &'a mut Vec<BoundaryEdge>,
+    emit_skirt: bool,
     out: &'a mut SurfaceGeometry,
 }
 
@@ -192,6 +233,34 @@ impl ExtractCtx<'_> {
         }
         if has_triangle_area(p0, p2, p3) {
             self.out.indices.extend_from_slice(&[v0, v2, v3]);
+        }
+
+        if self.emit_skirt {
+            let masks = cells.map(cell_boundary_mask);
+            if (masks[0] | masks[1] | masks[2] | masks[3]) != 0 {
+                let verts = [v0, v1, v2, v3];
+                for i in 0..4 {
+                    let j = (i + 1) & 3;
+                    if (masks[i] & masks[j]) != 0 {
+                        let va = verts[i];
+                        let vb = verts[j];
+                        let edge = if va < vb {
+                            BoundaryEdge {
+                                lo: va,
+                                hi: vb,
+                                dir: 1,
+                            }
+                        } else {
+                            BoundaryEdge {
+                                lo: vb,
+                                hi: va,
+                                dir: -1,
+                            }
+                        };
+                        self.boundary_edges.push(edge);
+                    }
+                }
+            }
         }
     }
 
@@ -421,12 +490,102 @@ pub fn extract_surface_into(
     scratch: &mut SurfaceScratch,
     out: &mut SurfaceGeometry,
 ) {
+    extract_surface_with_skirt_into(neighborhood, scratch, 0.0, out);
+}
+
+/// 复用目标 `SurfaceGeometry` 容量提取自然曲面并在 `skirt_depth > 0.0` 时生成边界裙边。
+pub fn extract_surface_with_skirt_into(
+    neighborhood: &ChunkNeighborhood<'_>,
+    scratch: &mut SurfaceScratch,
+    skirt_depth: f32,
+    out: &mut SurfaceGeometry,
+) {
     out.vertices.clear();
     out.indices.clear();
     if !scratch.decode_halo(neighborhood) {
         return;
     }
-    scratch.extract_decoded(out);
+    scratch.extract_decoded_with_skirt(out, skirt_depth);
+}
+
+#[inline]
+const fn cell_boundary_mask(cell: [usize; 3]) -> u8 {
+    ((cell[0] == 0) as u8)
+        | (((cell[0] == CHUNK_EDGE_USIZE) as u8) << 1)
+        | (((cell[1] == 0) as u8) << 2)
+        | (((cell[1] == CHUNK_EDGE_USIZE) as u8) << 3)
+        | (((cell[2] == 0) as u8) << 4)
+        | (((cell[2] == CHUNK_EDGE_USIZE) as u8) << 5)
+}
+
+fn append_boundary_skirts(
+    out: &mut SurfaceGeometry,
+    boundary_edges: &mut [BoundaryEdge],
+    skirt_remap: &mut Vec<u32>,
+    skirt_depth: f32,
+) {
+    boundary_edges.sort_unstable_by(|a, b| a.lo.cmp(&b.lo).then_with(|| a.hi.cmp(&b.hi)));
+    let orig_len = out.vertices.len();
+    skirt_remap.clear();
+    skirt_remap.resize(orig_len, INVALID_VERTEX);
+
+    let mut idx = 0_usize;
+    while idx < boundary_edges.len() {
+        let lo = boundary_edges[idx].lo;
+        let hi = boundary_edges[idx].hi;
+        let mut net = i32::from(boundary_edges[idx].dir);
+        idx += 1;
+        while idx < boundary_edges.len()
+            && boundary_edges[idx].lo == lo
+            && boundary_edges[idx].hi == hi
+        {
+            net += i32::from(boundary_edges[idx].dir);
+            idx += 1;
+        }
+        if net == 0 {
+            continue;
+        }
+
+        let (va, vb) = if net > 0 { (lo, hi) } else { (hi, lo) };
+        let va_drop = get_or_push_skirt_vertex(va, skirt_depth, &mut out.vertices, skirt_remap);
+        let vb_drop = get_or_push_skirt_vertex(vb, skirt_depth, &mut out.vertices, skirt_remap);
+
+        let pa = out.vertices[va as usize].position;
+        let pb = out.vertices[vb as usize].position;
+        let pad = out.vertices[va_drop as usize].position;
+        let pbd = out.vertices[vb_drop as usize].position;
+
+        if has_triangle_area(pa, pad, pb) {
+            out.indices.extend_from_slice(&[va, va_drop, vb]);
+        }
+        if has_triangle_area(pb, pad, pbd) {
+            out.indices.extend_from_slice(&[vb, va_drop, vb_drop]);
+        }
+    }
+}
+
+#[inline]
+fn get_or_push_skirt_vertex(
+    orig_idx: u32,
+    skirt_depth: f32,
+    vertices: &mut Vec<SurfaceVertex>,
+    skirt_remap: &mut [u32],
+) -> u32 {
+    let slot = &mut skirt_remap[orig_idx as usize];
+    if *slot != INVALID_VERTEX {
+        return *slot;
+    }
+    let src = vertices[orig_idx as usize];
+    let mut dropped = src;
+    dropped.position = [
+        src.position[0] - skirt_depth * src.normal[0],
+        src.position[1] - skirt_depth * src.normal[1],
+        src.position[2] - skirt_depth * src.normal[2],
+    ];
+    let id = u32::try_from(vertices.len()).expect("单 Chunk 顶点数不超过 u32 上限");
+    vertices.push(dropped);
+    *slot = id;
+    id
 }
 
 #[inline]
@@ -495,7 +654,7 @@ mod tests {
         raw.clamp(0, 255) as u8
     }
 
-    fn assert_valid_geometry(mesh: &SurfaceGeometry) {
+    fn assert_valid_geometry_in_bounds(mesh: &SurfaceGeometry, margin: f32) {
         assert!(mesh.indices.len().is_multiple_of(3));
         for tri in mesh.indices.chunks_exact(3) {
             let a = mesh.vertices[tri[0] as usize];
@@ -505,7 +664,7 @@ mod tests {
         }
         for v in &mesh.vertices {
             for c in v.position {
-                assert!(c.is_finite() && (-0.5..=32.5).contains(&c));
+                assert!(c.is_finite() && (-0.5 - margin..=32.5 + margin).contains(&c));
             }
             let n_len =
                 (v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2])
@@ -518,6 +677,10 @@ mod tests {
                 assert!(v.weights[i] >= 0.0);
             }
         }
+    }
+
+    fn assert_valid_geometry(mesh: &SurfaceGeometry) {
+        assert_valid_geometry_in_bounds(mesh, 0.0);
     }
 
     #[test]
@@ -714,5 +877,80 @@ mod tests {
         let four_way = mesh.vertices.iter().filter(|v| v.weights[3] > 0.0).count();
         assert!(blended > 0);
         assert!(four_way > 0);
+    }
+
+    #[test]
+    fn boundary_skirt_adds_outward_perimeter_and_matches_direct_halo_fill() {
+        let mut scratch = SurfaceScratch::default();
+        let mut direct_scratch = SurfaceScratch::default();
+        let mat = NonZeroU16::new(1).unwrap();
+
+        let rock = ChunkData::uniform(VoxelSample {
+            natural: NaturalSample::saturated(NaturalId(1)),
+            ..VoxelSample::AIR
+        });
+        let air = ChunkData::uniform(VoxelSample::AIR);
+        let center = chunk_from_world([0, 0, 0], |[wx, wy, wz]| {
+            NaturalSample::from_density(plane_density(wx, wy, wz, [0, 32, 0], 1024), mat)
+        });
+        let mut nb = ChunkNeighborhood::new(&center);
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                nb.set_neighbor(dx, -1, dz, &rock);
+                nb.set_neighbor(dx, 1, dz, &air);
+                if dx != 0 || dz != 0 {
+                    nb.set_neighbor(dx, 0, dz, &center);
+                }
+            }
+        }
+
+        let mut base = SurfaceGeometry::default();
+        extract_surface_into(&nb, &mut scratch, &mut base);
+        assert_eq!(base.vertex_count(), 33 * 33);
+        assert_eq!(base.triangle_count(), 32 * 32 * 2);
+
+        let depth = 0.75_f32;
+        let mut skirted = SurfaceGeometry::default();
+        extract_surface_with_skirt_into(&nb, &mut scratch, depth, &mut skirted);
+        assert_valid_geometry_in_bounds(&skirted, depth);
+        // 平面四周共 4 * 32 = 128 个独立边界顶点与 128 条边界轮廓边（每边 2 个三角形）。
+        assert_eq!(skirted.vertex_count(), base.vertex_count() + 128);
+        assert_eq!(skirted.triangle_count(), base.triangle_count() + 256);
+
+        // 验证直接填充 36³ 边带缓冲的结果与邻域解包完全一致。
+        let (densities, materials) = direct_scratch.halo_buffers_mut();
+        for fz in 0..FIELD_EDGE {
+            let wz = fz as i32 - HALO as i32;
+            for fy in 0..FIELD_EDGE {
+                let wy = fy as i32 - HALO as i32;
+                let row = FIELD_EDGE * (fy + FIELD_EDGE * fz);
+                for fx in 0..FIELD_EDGE {
+                    let wx = fx as i32 - HALO as i32;
+                    let s = NaturalSample::from_density(
+                        plane_density(wx, wy, wz, [0, 32, 0], 1024),
+                        mat,
+                    );
+                    densities[row + fx] = s.density();
+                    materials[row + fx] = s.material();
+                }
+            }
+        }
+        let mut direct_geom = SurfaceGeometry::default();
+        direct_scratch.extract_decoded_with_skirt(&mut direct_geom, depth);
+        assert_eq!(direct_geom, skirted);
+
+        // 验证边界上的裙边三角形法线向外指向水平边界面外侧（y 分量为 0）。
+        for tri in skirted.indices[base.indices.len()..].chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| skirted.vertices[tri[i] as usize].position);
+            let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let cross = [
+                ab[1] * ac[2] - ab[2] * ac[1],
+                ab[2] * ac[0] - ab[0] * ac[2],
+                ab[0] * ac[1] - ab[1] * ac[0],
+            ];
+            assert!(cross[1].abs() < 1e-5);
+            assert!(cross[0] * (a[0] - 16.0) + cross[2] * (a[2] - 16.0) > 0.0);
+        }
     }
 }
