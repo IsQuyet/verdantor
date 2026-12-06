@@ -1,10 +1,11 @@
 use std::{collections::HashMap, hint::black_box, sync::Arc, time::Instant};
 
 use mesher::{ChunkNeighborhood, SurfaceGeometry, SurfaceScratch, extract_surface_into};
-use voxel::{ChunkCoord, ChunkData};
+use voxel::{ChunkCoord, ChunkData, NaturalId};
 use world::{
-    LOD_LEVEL_COUNT, LodCoord, StreamerConfig, TerrainConfig, TerrainGenerator, WorldEvent,
-    WorldStreamer, WorldgenScratch,
+    BLOCK_AIR, BLOCK_BRICK, CharacterInput, CharacterState, ChunkCollider, LOD_LEVEL_COUNT,
+    LodCoord, MAT_ROCK, StreamerConfig, TerrainConfig, TerrainGenerator, WorldEvent, WorldStreamer,
+    WorldgenScratch, step_character,
 };
 
 const WARMUP: usize = 10;
@@ -249,4 +250,203 @@ fn main() {
         stats_lod.total_chunk_bytes
     );
     println!("bytes_per_voxel : {:.4} B/voxel", stats_lod.bytes_per_voxel);
+
+    println!();
+    println!(
+        "=== M3.2 Direct COW Edit & Shared Collision Benchmark (warmup={WARMUP}, samples={SAMPLES}) ==="
+    );
+    bench_m3_2(&generator);
+}
+
+fn bench_m3_2(generator: &TerrainGenerator) {
+    let mut streamer = WorldStreamer::new(
+        *generator,
+        StreamerConfig {
+            max_lod: 0,
+            ..StreamerConfig::default()
+        },
+    );
+    streamer.update_focus(ChunkCoord::new(0, 0, 0), 2);
+    let mut init_events = Vec::with_capacity(125);
+    streamer.wait_until_idle(&mut init_events);
+
+    // 1. 单块 ChunkCollider BVH 构建基准（真实地表块，复用已有 Arc<SurfaceGeometry>）。
+    let surface_coord = ChunkCoord::new(0, 0, 0);
+    let surface_geom = Arc::clone(streamer.collider().get(surface_coord).unwrap().geometry());
+    for _ in 0..WARMUP {
+        black_box(ChunkCollider::new(Arc::clone(&surface_geom)));
+    }
+    let mut bvh_times = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let start = Instant::now();
+        let col = ChunkCollider::new(Arc::clone(&surface_geom));
+        bvh_times.push(start.elapsed().as_secs_f64() * 1_000_000.0);
+        black_box(col);
+    }
+    let bvh_med = median_us(bvh_times);
+    println!(
+        "bvh_build (surface, {} tris) | median={:.4} ms ({bvh_med:.2} us)",
+        surface_geom.triangle_count(),
+        bvh_med / 1000.0
+    );
+
+    // 2. 单格内部硬方块编辑（COW + 重构网 + BVH 更新，仅 1 个脏块）。
+    let center_hit = streamer
+        .collider()
+        .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
+        .expect("中心地表命中");
+    let interior_voxel = [16, center_hit.place_voxel[1].clamp(1, 28), 16];
+    for i in 0..WARMUP {
+        let b = if i % 2 == 0 { BLOCK_BRICK } else { BLOCK_AIR };
+        black_box(streamer.edit_block(interior_voxel, b));
+    }
+    let mut interior_times = Vec::with_capacity(SAMPLES);
+    let mut interior_dirty = 0;
+    for i in 0..SAMPLES {
+        let b = if i % 2 == 0 { BLOCK_BRICK } else { BLOCK_AIR };
+        let start = Instant::now();
+        let out = streamer.edit_block(black_box(interior_voxel), b);
+        interior_times.push(start.elapsed().as_secs_f64() * 1_000_000.0);
+        interior_dirty = out.dirty_chunks.len();
+        black_box(out);
+    }
+    let interior_med = median_us(interior_times);
+    println!(
+        "edit_block_interior ({interior_dirty} dirty) | median={:.4} ms ({interior_med:.2} us)",
+        interior_med / 1000.0
+    );
+
+    // 3. 跨块边界硬方块编辑（2 块面边界 & 4 块棱边界并行重构 + BVH 更新）。
+    let face_hit = streamer
+        .collider()
+        .raycast([15.75, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
+        .expect("面边界地表命中");
+    let face_voxel = [31, face_hit.place_voxel[1].clamp(1, 28), 16];
+    for i in 0..WARMUP {
+        let b = if i % 2 == 0 { BLOCK_BRICK } else { BLOCK_AIR };
+        black_box(streamer.edit_block(face_voxel, b));
+    }
+    let mut face_times = Vec::with_capacity(SAMPLES);
+    let mut face_dirty = 0;
+    for i in 0..SAMPLES {
+        let b = if i % 2 == 0 { BLOCK_BRICK } else { BLOCK_AIR };
+        let start = Instant::now();
+        let out = streamer.edit_block(black_box(face_voxel), b);
+        face_times.push(start.elapsed().as_secs_f64() * 1_000_000.0);
+        face_dirty = out.dirty_chunks.len();
+        black_box(out);
+    }
+    let face_med = median_us(face_times);
+    println!(
+        "edit_block_face     ({face_dirty} dirty) | median={:.4} ms ({face_med:.2} us)",
+        face_med / 1000.0
+    );
+
+    let edge_hit = streamer
+        .collider()
+        .raycast([15.75, 24.0, 15.75], [0.0, -1.0, 0.0], 32.0)
+        .expect("棱边界地表命中");
+    let edge_voxel = [31, edge_hit.place_voxel[1].clamp(1, 28), 31];
+    for i in 0..WARMUP {
+        let b = if i % 2 == 0 { BLOCK_BRICK } else { BLOCK_AIR };
+        black_box(streamer.edit_block(edge_voxel, b));
+    }
+    let mut edge_times = Vec::with_capacity(SAMPLES);
+    let mut edge_dirty = 0;
+    for i in 0..SAMPLES {
+        let b = if i % 2 == 0 { BLOCK_BRICK } else { BLOCK_AIR };
+        let start = Instant::now();
+        let out = streamer.edit_block(black_box(edge_voxel), b);
+        edge_times.push(start.elapsed().as_secs_f64() * 1_000_000.0);
+        edge_dirty = out.dirty_chunks.len();
+        black_box(out);
+    }
+    let edge_med = median_us(edge_times);
+    println!(
+        "edit_block_edge     ({edge_dirty} dirty) | median={:.4} ms ({edge_med:.2} us)",
+        edge_med / 1000.0
+    );
+
+    // 4. 平滑球形雕刻（r = 1.5 m & r = 2.0 m）。
+    for radius in [1.5_f32, 2.0_f32] {
+        let sphere_center = [
+            center_hit.point_m[0],
+            center_hit.point_m[1] - 0.25,
+            center_hit.point_m[2],
+        ];
+        for _ in 0..WARMUP {
+            black_box(streamer.edit_natural_sphere(sphere_center, radius, -255, MAT_ROCK));
+            black_box(streamer.edit_natural_sphere(sphere_center, radius, 255, NaturalId(0)));
+        }
+        let mut sphere_times = Vec::with_capacity(SAMPLES);
+        let mut sphere_dirty = 0;
+        let mut sphere_voxels = 0;
+        for _ in 0..SAMPLES {
+            black_box(streamer.edit_natural_sphere(sphere_center, radius, -255, MAT_ROCK));
+            let start = Instant::now();
+            let out =
+                streamer.edit_natural_sphere(black_box(sphere_center), radius, 255, NaturalId(0));
+            sphere_times.push(start.elapsed().as_secs_f64() * 1_000_000.0);
+            sphere_dirty = out.dirty_chunks.len();
+            sphere_voxels = out.modified_voxels;
+            black_box(out);
+        }
+        let sphere_med = median_us(sphere_times);
+        println!(
+            "edit_sphere (r={radius:.1}m, {sphere_dirty} dirty, {sphere_voxels} vox) | median={:.4} ms ({sphere_med:.2} us)",
+            sphere_med / 1000.0
+        );
+    }
+
+    // 5. raycast (32 m) 与 step_character 单步耗时。
+    let collider = streamer.collider();
+    let mut ray_times = Vec::with_capacity(SAMPLES);
+    for i in 0..WARMUP + SAMPLES {
+        let angle = (i as f32) * 0.13;
+        let dir = [angle.cos() * 0.55, -0.75, angle.sin() * 0.55];
+        let start = Instant::now();
+        let hit = collider.raycast(black_box([8.0, 14.0, 8.0]), black_box(dir), 32.0);
+        if i >= WARMUP {
+            ray_times.push(start.elapsed().as_secs_f64() * 1_000_000.0);
+        }
+        black_box(hit);
+    }
+    let ray_med = median_us(ray_times);
+    println!(
+        "raycast (32m)       | median={:.4} ms ({ray_med:.2} us)",
+        ray_med / 1000.0
+    );
+
+    let spawn_hit = collider
+        .raycast([4.0, 24.0, 4.0], [0.0, -1.0, 0.0], 32.0)
+        .expect("角色出生点地表");
+    let mut char_state = CharacterState::new([4.0, spawn_hit.point_m[1] + 0.05, 4.0]);
+    for _ in 0..20 {
+        step_character(
+            &mut char_state,
+            CharacterInput::default(),
+            1.0 / 60.0,
+            collider,
+        );
+    }
+    let mut char_times = Vec::with_capacity(SAMPLES);
+    for i in 0..WARMUP + SAMPLES {
+        let angle = (i as f32) * 0.05;
+        let input = CharacterInput {
+            move_xz: [angle.cos(), angle.sin()],
+            sprint: false,
+            jump: false,
+        };
+        let start = Instant::now();
+        step_character(&mut char_state, black_box(input), 1.0 / 60.0, collider);
+        if i >= WARMUP {
+            char_times.push(start.elapsed().as_secs_f64() * 1_000_000.0);
+        }
+        black_box(&char_state);
+    }
+    let char_med = median_us(char_times);
+    println!(
+        "step_character      | median={:.4} ms ({char_med:.2} us)",
+        char_med / 1000.0
+    );
 }
