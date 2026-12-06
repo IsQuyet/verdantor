@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "mesher"
+version = "0.1.0"
+dependencies = [
+ "voxel",
+]
+
+[[package]]
 name = "voxel"
 version = "0.1.0"
