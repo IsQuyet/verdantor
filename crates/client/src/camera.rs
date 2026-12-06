@@ -7,8 +7,8 @@ use voxel::ChunkCoord;
 
 use crate::mesh_pack::CHUNK_SIZE_METERS;
 
-const BASE_SPEED_MPS: f32 = 16.0;
-const BOOST_SPEED_MPS: f32 = 48.0;
+const BASE_SPEED_MPS: f32 = 24.0;
+const BOOST_SPEED_MPS: f32 = 96.0;
 const LOOK_SENSITIVITY: f32 = 0.0025;
 const REBASE_LIMIT_METERS: f32 = 1024.0;
 
@@ -55,11 +55,16 @@ impl CameraState {
 #[derive(Resource, Clone, Copy)]
 pub struct ViewConfig {
     pub radius_chunks: i64,
+    pub lod_max: u8,
 }
 
 impl ViewConfig {
-    pub fn radius_meters(self) -> f32 {
+    pub fn l0_radius_meters(self) -> f32 {
         self.radius_chunks as f32 * CHUNK_SIZE_METERS
+    }
+
+    pub fn effective_radius_meters(self) -> f32 {
+        self.l0_radius_meters() * (1_u32 << self.lod_max) as f32
     }
 }
 
@@ -79,7 +84,12 @@ fn setup_camera(
     mut cursor: Query<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
     let rotation = Quat::from_euler(EulerRot::YXZ, state.yaw, state.pitch, 0.0);
-    let radius_m = view_config.radius_meters();
+    let radius_m = view_config.effective_radius_meters();
+    let (fog_start, fog_end) = if view_config.lod_max == 0 {
+        (radius_m * 0.68, radius_m * 1.02)
+    } else {
+        (radius_m * 0.58, radius_m * 0.98)
+    };
 
     commands.spawn((
         FlyCamera,
@@ -87,15 +97,15 @@ fn setup_camera(
         Projection::Perspective(PerspectiveProjection {
             fov: std::f32::consts::FRAC_PI_4,
             near: 0.25,
-            far: (radius_m * 4.0).max(1024.0),
+            far: (radius_m * 2.5).max(2048.0),
             ..default()
         }),
         Tonemapping::AcesFitted,
         DistanceFog {
-            color: Color::srgb(0.62, 0.77, 0.90),
+            color: Color::srgb(0.54, 0.73, 0.90),
             falloff: FogFalloff::Linear {
-                start: radius_m * 0.68,
-                end: radius_m * 1.02,
+                start: fog_start,
+                end: fog_end,
             },
             ..default()
         },
@@ -159,7 +169,7 @@ fn control_camera(
     }
 
     if dir != Vec3::ZERO {
-        let speed = if keys.pressed(KeyCode::ShiftLeft) {
+        let speed = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
             BOOST_SPEED_MPS
         } else {
             BASE_SPEED_MPS
