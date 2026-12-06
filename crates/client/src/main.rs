@@ -12,6 +12,8 @@ use bevy::light::{CascadeShadowConfigBuilder, GlobalAmbientLight};
 use bevy::prelude::*;
 use bevy::window::{PresentMode, WindowResolution};
 
+use world::MAX_LOD_LEVEL;
+
 use crate::bench::BenchPlugin;
 use crate::camera::{CameraPlugin, CameraState, ViewConfig};
 use crate::hud::HudPlugin;
@@ -20,12 +22,16 @@ use crate::world_sync::WorldSyncPlugin;
 
 struct CliOptions {
     radius_chunks: i64,
+    lod_max: u8,
     bench_scene: bool,
+    bench_speed_mps: Option<f32>,
 }
 
 fn parse_args() -> Result<Option<CliOptions>, String> {
     let mut radius_chunks = 8_i64;
+    let mut lod_max = MAX_LOD_LEVEL;
     let mut bench_scene = false;
+    let mut bench_speed_mps = None;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -33,9 +39,11 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
             "--help" | "-h" => {
                 println!(
                     "Verdantor 体素地形客户端\n\
-                     用法: verdantor [--radius <chunks>] [--bench-scene]\n\
-                     --radius <chunks>   视距半径（Chunk 数，默认 8 = 128m，支持 16 = 256m）\n\
-                     --bench-scene       运行固定路线真实 GPU 基准并输出结构化报告"
+                     用法: verdantor [--radius <chunks>] [--lod-max <0..=3>] [--bench-scene] [--speed <mps>]\n\
+                     --radius <chunks>   基础视距半径（L0 Chunk 数，默认 8；L0-L3 有效半径 1024m）\n\
+                     --lod-max <0..=3>   最大 LOD 层级（默认 3 = L0-L3 1024m，0 = M1 纯 L0）\n\
+                     --bench-scene       运行固定路线真实 GPU 基准并输出结构化报告\n\
+                     --speed <mps>       基准移动阶段飞行速度（m/s，L0-L3 默认 48.0，纯 L0 默认 24.0）"
                 );
                 return Ok(None);
             }
@@ -54,6 +62,30 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
                 }
                 radius_chunks = parsed;
             }
+            "--lod-max" => {
+                let Some(val) = args.next() else {
+                    return Err("--lod-max 缺少数值参数".to_owned());
+                };
+                let parsed: u8 = val
+                    .parse()
+                    .map_err(|e| format!("--lod-max 参数 '{val}' 无效: {e}"))?;
+                if parsed > MAX_LOD_LEVEL {
+                    return Err(format!("--lod-max 必须在 0..={MAX_LOD_LEVEL} 之间"));
+                }
+                lod_max = parsed;
+            }
+            "--speed" => {
+                let Some(val) = args.next() else {
+                    return Err("--speed 缺少数值参数".to_owned());
+                };
+                let parsed: f32 = val
+                    .parse()
+                    .map_err(|e| format!("--speed 参数 '{val}' 无效: {e}"))?;
+                if !parsed.is_finite() || parsed <= 0.0 {
+                    return Err("--speed 必须为正数".to_owned());
+                }
+                bench_speed_mps = Some(parsed);
+            }
             other => {
                 return Err(format!("未知参数 '{other}'，使用 --help 查看说明"));
             }
@@ -62,12 +94,18 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
 
     Ok(Some(CliOptions {
         radius_chunks,
+        lod_max,
         bench_scene,
+        bench_speed_mps,
     }))
 }
 
 fn setup_lighting(mut commands: Commands, view_config: Res<ViewConfig>) {
-    let shadow_dist = (view_config.radius_meters() * 0.85).clamp(96.0, 224.0);
+    let shadow_dist = if view_config.lod_max == 0 {
+        (view_config.effective_radius_meters() * 0.85).clamp(96.0, 224.0)
+    } else {
+        (view_config.effective_radius_meters() * 0.22).clamp(180.0, 240.0)
+    };
     commands.spawn((
         DirectionalLight {
             illuminance: 16_000.0,
@@ -103,12 +141,22 @@ fn main() -> ExitCode {
         (PresentMode::AutoVsync, WindowResolution::new(1280, 720))
     };
 
+    let view_config = ViewConfig {
+        radius_chunks: opts.radius_chunks,
+        lod_max: opts.lod_max,
+    };
+    let lod_tag = if opts.lod_max == 0 {
+        "L0".to_owned()
+    } else {
+        format!("L0-L{}", opts.lod_max)
+    };
+
     let mut app = App::new();
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
             title: format!(
-                "Verdantor ({}m)",
-                opts.radius_chunks * voxel::CHUNK_EDGE as i64 / 2
+                "Verdantor ({:.0}m, {lod_tag})",
+                view_config.effective_radius_meters()
             ),
             resolution,
             present_mode,
@@ -116,19 +164,18 @@ fn main() -> ExitCode {
         }),
         ..default()
     }))
-    .insert_resource(ClearColor(Color::srgb(0.52, 0.72, 0.90)))
+    .insert_resource(ClearColor(Color::srgb(0.54, 0.73, 0.90)))
     .insert_resource(GlobalAmbientLight {
         brightness: 260.0,
         ..default()
     })
-    .insert_resource(ViewConfig {
-        radius_chunks: opts.radius_chunks,
-    })
+    .insert_resource(view_config)
     .insert_resource(CameraState::new(!opts.bench_scene))
     .add_plugins((
         TerrainPlugin,
         WorldSyncPlugin {
             burst_load_budget: opts.bench_scene,
+            lod_max: opts.lod_max,
         },
         CameraPlugin,
         HudPlugin,
@@ -136,8 +183,12 @@ fn main() -> ExitCode {
     .add_systems(Startup, setup_lighting);
 
     if opts.bench_scene {
+        let speed_mps = opts
+            .bench_speed_mps
+            .unwrap_or(if opts.lod_max > 0 { 48.0 } else { 24.0 });
         app.add_plugins(BenchPlugin {
             pipelined_rendering: true,
+            speed_mps,
         });
     }
 

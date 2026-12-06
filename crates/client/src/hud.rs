@@ -92,21 +92,29 @@ fn update_hud(
         sources.sync.cpu_mesh_cache_bytes(render.gpu_geom_bytes) as f64 / (1024.0 * 1024.0);
     let pos = sources.cam_state.world_meters(sources.camera.translation);
 
+    let lod_meshes = sources.sync.lod_mesh_counts();
+    let lod_label = if sources.view_config.lod_max == 0 {
+        "L0".to_owned()
+    } else {
+        format!("L0-L{}", sources.view_config.lod_max)
+    };
+
     hud.buffer.clear();
     let _ = writeln!(
         hud.buffer,
-        "FPS: {fps:5.1} ({ema_ms:.2} ms) | Radius: {} chunks ({:.0} m)",
+        "FPS: {fps:5.1} ({ema_ms:.2} ms) | LOD: {lod_label} ({:.0} m, r={})",
+        sources.view_config.effective_radius_meters(),
         sources.view_config.radius_chunks,
-        sources.view_config.radius_meters(),
     );
     let _ = writeln!(
         hud.buffer,
-        "Chunks: {} loaded ({} uni / {} mix) | Meshes: {} ({} GPU)",
+        "Chunks: {} loaded ({} uni / {} mix) | Meshes: {} ({} GPU) {:?}",
         stats.loaded_chunks,
         stats.uniform_chunks,
         stats.mixed_chunks,
         sources.sync.visible_mesh_count(),
         render.gpu_ready_meshes,
+        lod_meshes,
     );
     let _ = writeln!(
         hud.buffer,
@@ -130,7 +138,7 @@ fn update_hud(
     );
     let _ = write!(
         hud.buffer,
-        "Pos: ({:.1}, {:.1}, {:.1}) [Esc: cursor lock]",
+        "Pos: ({:.1}, {:.1}, {:.1}) [Shift: 96 m/s | Esc: cursor]",
         pos[0], pos[1], pos[2],
     );
     text.0.clone_from(&hud.buffer);

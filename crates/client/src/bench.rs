@@ -4,15 +4,18 @@ use bevy::app::AppExit;
 use bevy::prelude::*;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 
+use world::LOD_LEVEL_COUNT;
+
 use crate::camera::{FlyCamera, ViewConfig};
 use crate::world_sync::{RenderSnapshot, SharedRenderTelemetry, WorldSyncState};
 
 const WARMUP_FRAMES: usize = 20;
 const STABLE_FRAMES: usize = 180;
-const MOVING_MIN_FRAMES: usize = 180;
+const MOVING_MIN_FRAMES_L0: usize = 180;
+const MOVING_MIN_FRAMES_LOD: usize = 240;
 const MOVING_MAX_FRAMES: usize = 600;
-const MOVING_MIN_DISTANCE_M: f32 = 64.0;
-const MOVING_SPEED_MPS: f32 = 24.0;
+const MOVING_MIN_DISTANCE_L0_M: f32 = 64.0;
+const MOVING_MIN_DISTANCE_LOD_M: f32 = 128.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BenchPhase {
@@ -31,6 +34,8 @@ struct ColdLoadReport {
     uniform_chunks: usize,
     mixed_chunks: usize,
     non_empty_meshes: usize,
+    lod_chunks: [usize; LOD_LEVEL_COUNT],
+    lod_meshes: [usize; LOD_LEVEL_COUNT],
     input_vertices: usize,
     gpu_vertices: usize,
     triangles: usize,
@@ -46,6 +51,7 @@ struct BenchRunner {
     started_at: Instant,
     last_frame_at: Option<Instant>,
     warmup_left: usize,
+    speed_mps: f32,
     cold: ColdLoadReport,
     stable_ms: Vec<f64>,
     moving_ms: Vec<f64>,
@@ -56,6 +62,8 @@ struct BenchRunner {
     moving_shadow_batches_max: usize,
     moving_gpu_geom_max_bytes: usize,
     moving_cpu_cache_max_bytes: usize,
+    moving_superseded_max: usize,
+    moving_pending_despawn_max: usize,
     moving_install_start: u64,
     moving_unload_start: u64,
     stable_render: Option<RenderSnapshot>,
@@ -65,12 +73,13 @@ struct BenchRunner {
 }
 
 impl BenchRunner {
-    fn new(pipelined_rendering: bool) -> Self {
+    fn new(pipelined_rendering: bool, speed_mps: f32) -> Self {
         Self {
             phase: BenchPhase::ColdLoad,
             started_at: Instant::now(),
             last_frame_at: None,
             warmup_left: WARMUP_FRAMES,
+            speed_mps,
             cold: ColdLoadReport::default(),
             stable_ms: Vec::with_capacity(STABLE_FRAMES),
             moving_ms: Vec::with_capacity(MOVING_MAX_FRAMES),
@@ -81,6 +90,8 @@ impl BenchRunner {
             moving_shadow_batches_max: 0,
             moving_gpu_geom_max_bytes: 0,
             moving_cpu_cache_max_bytes: 0,
+            moving_superseded_max: 0,
+            moving_pending_despawn_max: 0,
             moving_install_start: 0,
             moving_unload_start: 0,
             stable_render: None,
@@ -93,13 +104,14 @@ impl BenchRunner {
 
 pub struct BenchPlugin {
     pub pipelined_rendering: bool,
+    pub speed_mps: f32,
 }
 
 impl Plugin for BenchPlugin {
     fn build(&self, app: &mut App) {
         let pipelined =
             self.pipelined_rendering && app.is_plugin_added::<PipelinedRenderingPlugin>();
-        app.insert_resource(BenchRunner::new(pipelined))
+        app.insert_resource(BenchRunner::new(pipelined, self.speed_mps))
             .add_systems(Last, step_benchmark);
     }
 }
@@ -143,6 +155,8 @@ fn step_benchmark(
                     uniform_chunks: stats.uniform_chunks,
                     mixed_chunks: stats.mixed_chunks,
                     non_empty_meshes: visible,
+                    lod_chunks: stats.lod_chunks,
+                    lod_meshes: sync.lod_mesh_counts(),
                     input_vertices: sync.total_input_vertices,
                     gpu_vertices: sync.total_output_vertices,
                     triangles: sync.total_triangles,
@@ -185,7 +199,7 @@ fn step_benchmark(
             }
         }
         BenchPhase::MovingWarmup => {
-            advance_bench_flight(&mut camera, frame_ms);
+            advance_bench_flight(&mut camera, runner.speed_mps, frame_ms);
             if runner.warmup_left == 0 {
                 runner.phase = BenchPhase::MovingMeasure;
             } else {
@@ -193,7 +207,7 @@ fn step_benchmark(
             }
         }
         BenchPhase::MovingMeasure => {
-            let step = advance_bench_flight(&mut camera, frame_ms);
+            let step = advance_bench_flight(&mut camera, runner.speed_mps, frame_ms);
             runner.moving_distance_m += step;
             if let Some(ms) = frame_ms {
                 runner.moving_ms.push(ms);
@@ -208,9 +222,19 @@ fn step_benchmark(
             runner.moving_cpu_cache_max_bytes = runner
                 .moving_cpu_cache_max_bytes
                 .max(sync.cpu_mesh_cache_bytes(render.gpu_geom_bytes));
+            runner.moving_superseded_max =
+                runner.moving_superseded_max.max(sync.superseded_count());
+            runner.moving_pending_despawn_max = runner
+                .moving_pending_despawn_max
+                .max(sync.pending_despawn_count());
 
-            let done_frames = runner.moving_ms.len() >= MOVING_MIN_FRAMES
-                && runner.moving_distance_m >= MOVING_MIN_DISTANCE_M;
+            let (min_frames, min_dist) = if view_config.lod_max > 0 {
+                (MOVING_MIN_FRAMES_LOD, MOVING_MIN_DISTANCE_LOD_M)
+            } else {
+                (MOVING_MIN_FRAMES_L0, MOVING_MIN_DISTANCE_L0_M)
+            };
+            let done_frames =
+                runner.moving_ms.len() >= min_frames && runner.moving_distance_m >= min_dist;
             if done_frames || runner.moving_ms.len() >= MOVING_MAX_FRAMES {
                 let (width, height) = windows
                     .single()
@@ -224,10 +248,10 @@ fn step_benchmark(
     }
 }
 
-fn advance_bench_flight(camera: &mut Transform, frame_ms: Option<f64>) -> f32 {
+fn advance_bench_flight(camera: &mut Transform, speed_mps: f32, frame_ms: Option<f64>) -> f32 {
     let dt = frame_ms.map_or(1.0 / 120.0, |ms| (ms as f32 / 1000.0).min(0.05));
     let forward = Vec3::new(0.25, 0.0, -0.968_245_8).normalize();
-    let dist = MOVING_SPEED_MPS * dt;
+    let dist = speed_mps * dt;
     camera.translation += forward * dist;
     dist
 }
@@ -300,9 +324,14 @@ fn print_report(
 
     println!("=== Verdantor Client GPU Benchmark ===");
     println!(
-        "radius              : {} chunks ({:.0} m)",
+        "lod_max             : {} ({:.0} m effective)",
+        view_config.lod_max,
+        view_config.effective_radius_meters()
+    );
+    println!(
+        "radius              : {} chunks (L0 {:.0} m)",
         view_config.radius_chunks,
-        view_config.radius_meters()
+        view_config.l0_radius_meters()
     );
     println!("window_resolution   : {}x{}", resolution.0, resolution.1);
     println!("gpu_adapter         : {gpu_name} ({backend})");
@@ -318,7 +347,11 @@ fn print_report(
         "chunks_loaded       : {} ({} uniform / {} mixed)",
         runner.cold.loaded_chunks, runner.cold.uniform_chunks, runner.cold.mixed_chunks
     );
-    println!("non_empty_meshes    : {}", runner.cold.non_empty_meshes);
+    println!("lod_active_chunks   : {:?}", runner.cold.lod_chunks);
+    println!(
+        "non_empty_meshes    : {} {:?}",
+        runner.cold.non_empty_meshes, runner.cold.lod_meshes
+    );
     println!(
         "vertices            : {} input -> {} gpu (inflation={inflation:.4}x)",
         runner.cold.input_vertices, runner.cold.gpu_vertices
@@ -353,7 +386,7 @@ fn print_report(
     println!();
     println!(
         "[moving] (frames={}, speed={:.1} m/s, distance={:.1} m)",
-        moving.samples, MOVING_SPEED_MPS, runner.moving_distance_m
+        moving.samples, runner.speed_mps, runner.moving_distance_m
     );
     println!(
         "frame_time_ms       : mean={:.3} | p50={:.3} | p95={:.3} | p99={:.3} | max={:.3}",
@@ -366,6 +399,12 @@ fn print_report(
     println!(
         "streamed_chunks     : installed={} | unloaded={}",
         installed_during_move, unloaded_during_move
+    );
+    println!(
+        "moving_meshes_end   : {:?} (superseded_max={}, pending_despawn_max={})",
+        sync.lod_mesh_counts(),
+        runner.moving_superseded_max,
+        runner.moving_pending_despawn_max
     );
     println!(
         "main_opaque_batches : max={} | shadow_batches max={}",
