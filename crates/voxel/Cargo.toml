@@ -1,0 +1,11 @@
+[package]
+name = "voxel"
+description = "Verdantor 的 32³ Chunk / 8³ Brick 三列压缩体素内核"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
