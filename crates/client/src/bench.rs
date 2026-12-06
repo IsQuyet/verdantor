@@ -1,13 +1,16 @@
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use bevy::app::AppExit;
 use bevy::prelude::*;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 
-use world::LOD_LEVEL_COUNT;
+use voxel::{BlockId, NaturalId};
+use world::{BLOCK_AIR, BLOCK_BRICK, BLOCK_STONE, BLOCK_WOOD, LOD_LEVEL_COUNT, MAT_ROCK};
 
-use crate::camera::{FlyCamera, ViewConfig};
-use crate::world_sync::{RenderSnapshot, SharedRenderTelemetry, WorldSyncState};
+use crate::camera::{CameraState, ClientStep, FlyCamera, ViewConfig};
+use crate::material::SharedTerrainMaterial;
+use crate::world_sync::{RenderSnapshot, SharedRenderTelemetry, StreamerHost, WorldSyncState};
 
 const WARMUP_FRAMES: usize = 20;
 const STABLE_FRAMES: usize = 180;
@@ -246,6 +249,437 @@ fn step_benchmark(
         }
         BenchPhase::Done => {}
     }
+}
+
+const EDIT_BENCH_WARMUP_FRAMES: usize = 60;
+const EDIT_BENCH_INTERVAL_FRAMES: usize = 10;
+const EDIT_BENCH_SCULPT_RADIUS_M: f32 = 1.5;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditBenchPhase {
+    ColdLoad,
+    Warmup,
+    BlockEdits,
+    WaitBlockBatches,
+    SculptEdits,
+    WaitFinish,
+    Done,
+}
+
+struct PendingEditSample {
+    seq: u64,
+    frame_begin_ns: u64,
+    cpu_edit_ms: f64,
+    gpu_pack_swap_ms: f64,
+    is_block: bool,
+}
+
+#[derive(Clone, Copy)]
+struct EditBenchSample {
+    cpu_edit_ms: f64,
+    gpu_pack_swap_ms: f64,
+    e2e_frame_ms: f64,
+}
+
+#[derive(Resource)]
+struct EditBenchRunner {
+    phase: EditBenchPhase,
+    pipelined_rendering: bool,
+    settled_ticks: usize,
+    warmup_left: usize,
+    cooldown_left: usize,
+    frame_begin_ns: u64,
+    block_ops: Vec<([i64; 3], BlockId)>,
+    block_idx: usize,
+    sculpt_ops: Vec<([f32; 3], i16, NaturalId)>,
+    sculpt_idx: usize,
+    pending: Option<PendingEditSample>,
+    block_samples: Vec<EditBenchSample>,
+    sculpt_samples: Vec<EditBenchSample>,
+    block_main_batches: usize,
+    block_shadow_batches: usize,
+    edit_main_batches_max: usize,
+    edit_shadow_batches_max: usize,
+}
+
+impl EditBenchRunner {
+    fn new(pipelined_rendering: bool) -> Self {
+        Self {
+            phase: EditBenchPhase::ColdLoad,
+            pipelined_rendering,
+            settled_ticks: 0,
+            warmup_left: EDIT_BENCH_WARMUP_FRAMES,
+            cooldown_left: 0,
+            frame_begin_ns: 0,
+            block_ops: Vec::with_capacity(12),
+            block_idx: 0,
+            sculpt_ops: Vec::with_capacity(6),
+            sculpt_idx: 0,
+            pending: None,
+            block_samples: Vec::with_capacity(12),
+            sculpt_samples: Vec::with_capacity(6),
+            block_main_batches: 0,
+            block_shadow_batches: 0,
+            edit_main_batches_max: 0,
+            edit_shadow_batches_max: 0,
+        }
+    }
+}
+
+pub struct EditBenchPlugin {
+    pub pipelined_rendering: bool,
+}
+
+impl Plugin for EditBenchPlugin {
+    fn build(&self, app: &mut App) {
+        let pipelined =
+            self.pipelined_rendering && app.is_plugin_added::<PipelinedRenderingPlugin>();
+        app.insert_resource(EditBenchRunner::new(pipelined))
+            .add_systems(First, mark_edit_frame_begin)
+            .add_systems(Update, step_edit_bench_update.in_set(ClientStep::Edit))
+            .add_systems(Last, step_edit_bench_collect);
+    }
+}
+
+fn mark_edit_frame_begin(
+    mut runner: ResMut<EditBenchRunner>,
+    telemetry: Res<SharedRenderTelemetry>,
+) {
+    runner.frame_begin_ns = telemetry.0.elapsed_ns();
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "基准步进系统需在同一帧协调世界流、编辑与 GPU 替换"
+)]
+fn step_edit_bench_update(
+    mut commands: Commands,
+    mut runner: ResMut<EditBenchRunner>,
+    cam_state: Res<CameraState>,
+    shared_mat: Res<SharedTerrainMaterial>,
+    telemetry: Res<SharedRenderTelemetry>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut streamer_host: NonSendMut<StreamerHost>,
+    mut sync: ResMut<WorldSyncState>,
+    mut camera: Single<&mut Transform, With<FlyCamera>>,
+) {
+    let render = telemetry.0.snapshot();
+    match runner.phase {
+        EditBenchPhase::ColdLoad => {
+            let visible = sync.visible_mesh_count();
+            if sync.is_settled()
+                && visible > 0
+                && render.gpu_ready_meshes >= visible
+                && render.main_opaque_batches > 0
+            {
+                runner.settled_ticks += 1;
+            } else {
+                runner.settled_ticks = 0;
+            }
+
+            if runner.settled_ticks >= 3 {
+                sync.burst_load_budget = false;
+                let collider = streamer_host.streamer.collider();
+                let center_hit = collider
+                    .raycast([8.25, 24.0, 2.25], [0.0, -1.0, 0.0], 32.0)
+                    .expect("近景地表命中以构建编辑基准目标");
+                let vx = center_hit.place_voxel[0];
+                let vz = center_hit.place_voxel[2];
+                let mut col_y = [center_hit.place_voxel[1]; 3];
+                for (i, dx) in [-1_i64, 0, 1].into_iter().enumerate() {
+                    let rx = (vx + dx) as f32 * 0.5 + 0.25;
+                    let rz = vz as f32 * 0.5 + 0.25;
+                    if let Some(h) = collider.raycast([rx, 24.0, rz], [0.0, -1.0, 0.0], 32.0) {
+                        col_y[i] = h.place_voxel[1];
+                    }
+                }
+                runner.block_ops = vec![
+                    ([vx - 1, col_y[0], vz], BLOCK_BRICK),
+                    ([vx, col_y[1], vz], BLOCK_BRICK),
+                    ([vx + 1, col_y[2], vz], BLOCK_BRICK),
+                    ([vx - 1, col_y[0] + 1, vz], BLOCK_BRICK),
+                    ([vx, col_y[1] + 1, vz], BLOCK_STONE),
+                    ([vx + 1, col_y[2] + 1, vz], BLOCK_BRICK),
+                    ([vx - 1, col_y[0] + 2, vz], BLOCK_WOOD),
+                    ([vx, col_y[1] + 2, vz], BLOCK_STONE),
+                    ([vx, col_y[1] + 1, vz], BLOCK_AIR),
+                    ([vx - 1, col_y[0] + 2, vz], BLOCK_AIR),
+                    ([vx + 1, col_y[2] + 2, vz], BLOCK_WOOD),
+                    ([vx + 1, col_y[2] + 3, vz], BLOCK_BRICK),
+                ];
+
+                let sculpt_hit = collider
+                    .raycast(
+                        [center_hit.point_m[0] - 3.0, 24.0, center_hit.point_m[2]],
+                        [0.0, -1.0, 0.0],
+                        32.0,
+                    )
+                    .unwrap_or(center_hit);
+                let sp = sculpt_hit.point_m;
+                runner.sculpt_ops = vec![
+                    (sp, 255, NaturalId(0)),
+                    ([sp[0], sp[1] - 0.5, sp[2]], 255, NaturalId(0)),
+                    ([sp[0], sp[1] - 0.5, sp[2]], -255, MAT_ROCK),
+                    (sp, -255, MAT_ROCK),
+                    ([sp[0], sp[1] + 0.5, sp[2]], -255, MAT_ROCK),
+                    ([sp[0], sp[1] + 0.5, sp[2]], 255, NaturalId(0)),
+                ];
+
+                let look_target = cam_state.local_from_world([
+                    center_hit.point_m[0] - 1.2,
+                    center_hit.point_m[1] + 0.35,
+                    center_hit.point_m[2],
+                ]);
+                let cam_pos = cam_state.local_from_world([
+                    center_hit.point_m[0] - 0.5,
+                    center_hit.point_m[1] + 3.8,
+                    center_hit.point_m[2] + 7.2,
+                ]);
+                **camera = Transform::from_translation(cam_pos).looking_at(look_target, Vec3::Y);
+
+                runner.phase = EditBenchPhase::Warmup;
+                runner.warmup_left = EDIT_BENCH_WARMUP_FRAMES;
+            }
+        }
+        EditBenchPhase::Warmup => {
+            if runner.warmup_left > 0 {
+                runner.warmup_left -= 1;
+            } else if sync.is_settled() {
+                runner.phase = EditBenchPhase::BlockEdits;
+                runner.cooldown_left = 0;
+            }
+        }
+        EditBenchPhase::BlockEdits => {
+            if runner.pending.is_some() {
+                return;
+            }
+            if runner.cooldown_left > 0 {
+                runner.cooldown_left -= 1;
+                return;
+            }
+            if runner.block_idx < runner.block_ops.len() {
+                let (voxel, block) = runner.block_ops[runner.block_idx];
+                runner.block_idx += 1;
+                submit_bench_edit(
+                    &mut commands,
+                    &mut runner,
+                    &cam_state,
+                    &shared_mat,
+                    &telemetry,
+                    &mut meshes,
+                    &mut streamer_host,
+                    &mut sync,
+                    true,
+                    |s| s.edit_block(voxel, block),
+                );
+            } else {
+                runner.phase = EditBenchPhase::WaitBlockBatches;
+                runner.cooldown_left = 4;
+            }
+        }
+        EditBenchPhase::WaitBlockBatches => {
+            if runner.cooldown_left > 0 {
+                runner.cooldown_left -= 1;
+            } else {
+                runner.block_main_batches = render.main_opaque_batches;
+                runner.block_shadow_batches = render.shadow_batches;
+                runner.phase = EditBenchPhase::SculptEdits;
+                runner.cooldown_left = 0;
+            }
+        }
+        EditBenchPhase::SculptEdits => {
+            if runner.pending.is_some() {
+                return;
+            }
+            if runner.cooldown_left > 0 {
+                runner.cooldown_left -= 1;
+                return;
+            }
+            if runner.sculpt_idx < runner.sculpt_ops.len() {
+                let (center, delta, mat) = runner.sculpt_ops[runner.sculpt_idx];
+                runner.sculpt_idx += 1;
+                submit_bench_edit(
+                    &mut commands,
+                    &mut runner,
+                    &cam_state,
+                    &shared_mat,
+                    &telemetry,
+                    &mut meshes,
+                    &mut streamer_host,
+                    &mut sync,
+                    false,
+                    |s| s.edit_natural_sphere(center, EDIT_BENCH_SCULPT_RADIUS_M, delta, mat),
+                );
+            } else {
+                runner.phase = EditBenchPhase::WaitFinish;
+                runner.cooldown_left = 6;
+            }
+        }
+        EditBenchPhase::WaitFinish => {
+            if runner.cooldown_left > 0 {
+                runner.cooldown_left -= 1;
+            }
+        }
+        EditBenchPhase::Done => {}
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "共享编辑基准执行与当帧同步替换计时助手"
+)]
+fn submit_bench_edit(
+    commands: &mut Commands,
+    runner: &mut EditBenchRunner,
+    cam_state: &CameraState,
+    shared_mat: &SharedTerrainMaterial,
+    telemetry: &SharedRenderTelemetry,
+    meshes: &mut Assets<Mesh>,
+    streamer_host: &mut StreamerHost,
+    sync: &mut WorldSyncState,
+    is_block: bool,
+    op: impl FnOnce(&mut world::WorldStreamer) -> world::EditOutcome,
+) {
+    let t0 = Instant::now();
+    let outcome = op(&mut streamer_host.streamer);
+    let cpu_edit_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert!(outcome.modified_voxels > 0, "编辑基准操作必须真实修改体素");
+    let t1 = Instant::now();
+    sync.apply_edit_meshes_immediately(
+        &mut streamer_host.streamer,
+        &outcome.updated_meshes,
+        commands,
+        meshes,
+        shared_mat,
+        cam_state.anchor,
+    );
+    let gpu_pack_swap_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let seq = telemetry
+        .0
+        .submitted_edit_seq
+        .fetch_add(1, Ordering::Release)
+        + 1;
+    runner.pending = Some(PendingEditSample {
+        seq,
+        frame_begin_ns: runner.frame_begin_ns,
+        cpu_edit_ms,
+        gpu_pack_swap_ms,
+        is_block,
+    });
+    runner.cooldown_left = EDIT_BENCH_INTERVAL_FRAMES;
+}
+
+fn step_edit_bench_collect(
+    mut runner: ResMut<EditBenchRunner>,
+    telemetry: Res<SharedRenderTelemetry>,
+    view_config: Res<ViewConfig>,
+    windows: Query<&Window>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let render = telemetry.0.snapshot();
+    if matches!(
+        runner.phase,
+        EditBenchPhase::BlockEdits
+            | EditBenchPhase::WaitBlockBatches
+            | EditBenchPhase::SculptEdits
+            | EditBenchPhase::WaitFinish
+    ) {
+        runner.edit_main_batches_max = runner.edit_main_batches_max.max(render.main_opaque_batches);
+        runner.edit_shadow_batches_max = runner.edit_shadow_batches_max.max(render.shadow_batches);
+    }
+
+    if let Some(pending) = &runner.pending
+        && telemetry.0.rendered_edit_seq.load(Ordering::Acquire) >= pending.seq
+    {
+        let done_ns = telemetry.0.rendered_edit_ns.load(Ordering::Acquire);
+        let e2e_frame_ms = done_ns.saturating_sub(pending.frame_begin_ns) as f64 / 1_000_000.0;
+        let sample = EditBenchSample {
+            cpu_edit_ms: pending.cpu_edit_ms,
+            gpu_pack_swap_ms: pending.gpu_pack_swap_ms,
+            e2e_frame_ms,
+        };
+        if pending.is_block {
+            runner.block_samples.push(sample);
+        } else {
+            runner.sculpt_samples.push(sample);
+        }
+        runner.pending = None;
+    }
+
+    if runner.phase == EditBenchPhase::WaitFinish
+        && runner.cooldown_left == 0
+        && runner.pending.is_none()
+    {
+        let (width, height) = windows
+            .single()
+            .map_or((1280, 720), |w| (w.physical_width(), w.physical_height()));
+        print_edit_report(&runner, &render, *view_config, (width, height));
+        runner.phase = EditBenchPhase::Done;
+        exit.write(AppExit::Success);
+    }
+}
+
+fn print_edit_report(
+    runner: &EditBenchRunner,
+    render: &RenderSnapshot,
+    view_config: ViewConfig,
+    resolution: (u32, u32),
+) {
+    let (gpu_name, backend) = render
+        .adapter
+        .as_ref()
+        .map_or(("unknown", "unknown"), |(n, b)| (n.as_str(), b.as_str()));
+    println!("=== Verdantor Client Edit Latency Benchmark ===");
+    println!(
+        "lod_max             : {} ({:.0} m effective, radius={})",
+        view_config.lod_max,
+        view_config.effective_radius_meters(),
+        view_config.radius_chunks
+    );
+    println!("window_resolution   : {}x{}", resolution.0, resolution.1);
+    println!("gpu_adapter         : {gpu_name} ({backend})");
+    println!("pipelined_rendering : {}", runner.pipelined_rendering);
+    println!();
+
+    print_edit_group("block_edits", &runner.block_samples);
+    println!(
+        "block_wall_batches  : main_opaque_batches={} (max={}) | shadow_batches={} (max={})",
+        runner.block_main_batches,
+        runner.edit_main_batches_max,
+        runner.block_shadow_batches,
+        runner.edit_shadow_batches_max
+    );
+    println!();
+    print_edit_group("sculpt_edits", &runner.sculpt_samples);
+    println!(
+        "post_edit_batches   : main_opaque_batches={} (bins={}) | shadow_batches={} ({} views)",
+        render.main_opaque_batches,
+        render.main_opaque_bins,
+        render.shadow_batches,
+        render.shadow_views
+    );
+}
+
+fn print_edit_group(name: &str, samples: &[EditBenchSample]) {
+    let cpu: Vec<f64> = samples.iter().map(|s| s.cpu_edit_ms).collect();
+    let swap: Vec<f64> = samples.iter().map(|s| s.gpu_pack_swap_ms).collect();
+    let e2e: Vec<f64> = samples.iter().map(|s| s.e2e_frame_ms).collect();
+    let cpu_s = summarize(&cpu);
+    let swap_s = summarize(&swap);
+    let e2e_s = summarize(&e2e);
+    println!("[{name}] (ops={})", samples.len());
+    println!(
+        "cpu_edit_ms         : median={:.3} | p95={:.3} | max={:.3}",
+        cpu_s.p50_ms, cpu_s.p95_ms, cpu_s.max_ms
+    );
+    println!(
+        "gpu_pack_swap_ms    : median={:.3} | p95={:.3} | max={:.3}",
+        swap_s.p50_ms, swap_s.p95_ms, swap_s.max_ms
+    );
+    println!(
+        "e2e_frame_ms        : median={:.3} | p95={:.3} | max={:.3}",
+        e2e_s.p50_ms, e2e_s.p95_ms, e2e_s.max_ms
+    );
 }
 
 fn advance_bench_flight(camera: &mut Transform, speed_mps: f32, frame_ms: Option<f64>) -> f32 {

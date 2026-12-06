@@ -4,7 +4,9 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::text::FontSize;
 
-use crate::camera::{CameraState, FlyCamera, ViewConfig};
+use crate::camera::{CameraState, ClientStep, FlyCamera, ViewConfig};
+use crate::editing::{EditState, EditTool};
+use crate::player::{MoveMode, PlayerState};
 use crate::world_sync::{SharedRenderTelemetry, WorldSyncState};
 
 #[derive(Component)]
@@ -14,6 +16,8 @@ struct HudText;
 struct HudSources<'w, 's> {
     view_config: Res<'w, ViewConfig>,
     cam_state: Res<'w, CameraState>,
+    player: Res<'w, PlayerState>,
+    edit: Res<'w, EditState>,
     camera: Single<'w, 's, &'static Transform, With<FlyCamera>>,
     sync: Res<'w, WorldSyncState>,
     telemetry: Res<'w, SharedRenderTelemetry>,
@@ -42,7 +46,7 @@ impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<HudState>()
             .add_systems(Startup, spawn_hud)
-            .add_systems(Update, update_hud);
+            .add_systems(Update, update_hud.in_set(ClientStep::Hud));
     }
 }
 
@@ -136,10 +140,28 @@ fn update_hud(
         "Mem: voxel {mib:.2} MiB ({:.4} B/vox) | GPU geom {gpu_geom_mib:.2} MiB | CPU cache {cpu_cache_mib:.2} MiB",
         stats.bytes_per_voxel,
     );
+    let mode_str = match sources.player.mode {
+        MoveMode::Fly => "Fly",
+        MoveMode::Walk if sources.player.waiting_collider => "Walk [Wait L0]",
+        MoveMode::Walk if sources.player.character.grounded => "Walk [Grounded]",
+        MoveMode::Walk => "Walk [Air]",
+    };
+    let tool_str = match sources.edit.tool {
+        EditTool::Block => format!("[1] Block: {}", sources.edit.selected_block().1),
+        EditTool::Sculpt => format!("[2] Sculpt ({:.1}m)", sources.edit.sculpt_radius_m()),
+    };
+    let edit_str = match sources.edit.last_edit_ms {
+        Some(ms) => format!("{ms:.2} ms ({} vox)", sources.edit.last_edit_voxels),
+        None => "--".to_owned(),
+    };
+    let _ = writeln!(
+        hud.buffer,
+        "Pos: ({:.1}, {:.1}, {:.1}) | Mode: {mode_str} | Tool: {tool_str} | Last Edit: {edit_str}",
+        pos[0], pos[1], pos[2],
+    );
     let _ = write!(
         hud.buffer,
-        "Pos: ({:.1}, {:.1}, {:.1}) [Shift: 96 m/s | Esc: cursor]",
-        pos[0], pos[1], pos[2],
+        "Keys: F: Walk/Fly | 1/2: Tool | Q/E: Mat | LMB/RMB: Edit | Esc: Cursor"
     );
     text.0.clone_from(&hud.buffer);
 }

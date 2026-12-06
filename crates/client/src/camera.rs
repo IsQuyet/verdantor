@@ -7,10 +7,18 @@ use voxel::ChunkCoord;
 
 use crate::mesh_pack::CHUNK_SIZE_METERS;
 
-const BASE_SPEED_MPS: f32 = 24.0;
-const BOOST_SPEED_MPS: f32 = 96.0;
 const LOOK_SENSITIVITY: f32 = 0.0025;
 const REBASE_LIMIT_METERS: f32 = 1024.0;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ClientStep {
+    Look,
+    Move,
+    Rebase,
+    Stream,
+    Edit,
+    Hud,
+}
 
 #[derive(Component)]
 pub struct FlyCamera;
@@ -23,6 +31,7 @@ pub struct CameraState {
     pub pitch: f32,
     pub cursor_locked: bool,
     pub interactive: bool,
+    pub just_locked_this_frame: bool,
 }
 
 impl CameraState {
@@ -33,6 +42,7 @@ impl CameraState {
             pitch: -0.22,
             cursor_locked: interactive,
             interactive,
+            just_locked_this_frame: false,
         }
     }
 
@@ -42,6 +52,19 @@ impl CameraState {
             self.anchor.y as f64 * f64::from(CHUNK_SIZE_METERS) + f64::from(local.y),
             self.anchor.z as f64 * f64::from(CHUNK_SIZE_METERS) + f64::from(local.z),
         ]
+    }
+
+    pub fn world_meters_f32(&self, local: Vec3) -> [f32; 3] {
+        let w = self.world_meters(local);
+        [w[0] as f32, w[1] as f32, w[2] as f32]
+    }
+
+    pub fn local_from_world(&self, world_m: [f32; 3]) -> Vec3 {
+        Vec3::new(
+            (f64::from(world_m[0]) - self.anchor.x as f64 * f64::from(CHUNK_SIZE_METERS)) as f32,
+            (f64::from(world_m[1]) - self.anchor.y as f64 * f64::from(CHUNK_SIZE_METERS)) as f32,
+            (f64::from(world_m[2]) - self.anchor.z as f64 * f64::from(CHUNK_SIZE_METERS)) as f32,
+        )
     }
 
     pub fn chunk_coord(&self, local: Vec3) -> ChunkCoord {
@@ -72,8 +95,20 @@ pub struct CameraPlugin;
 
 impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, setup_camera)
-            .add_systems(Update, control_camera);
+        app.configure_sets(
+            Update,
+            (
+                ClientStep::Look,
+                ClientStep::Move,
+                ClientStep::Rebase,
+                ClientStep::Stream,
+                ClientStep::Edit,
+                ClientStep::Hud,
+            )
+                .chain(),
+        )
+        .add_systems(Startup, setup_camera)
+        .add_systems(Update, control_look.in_set(ClientStep::Look));
     }
 }
 
@@ -117,15 +152,15 @@ fn setup_camera(
     }
 }
 
-fn control_camera(
+fn control_look(
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
-    time: Res<Time>,
     mut state: ResMut<CameraState>,
     mut camera: Single<&mut Transform, With<FlyCamera>>,
     mut cursor: Query<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
+    state.just_locked_this_frame = false;
     if !state.interactive {
         return;
     }
@@ -137,6 +172,7 @@ fn control_camera(
         }
     } else if !state.cursor_locked && mouse_buttons.just_pressed(MouseButton::Left) {
         state.cursor_locked = true;
+        state.just_locked_this_frame = true;
         if let Ok(mut options) = cursor.single_mut() {
             apply_cursor_lock(&mut options, true);
         }
@@ -146,36 +182,6 @@ fn control_camera(
         state.yaw -= motion.delta.x * LOOK_SENSITIVITY;
         state.pitch = (state.pitch - motion.delta.y * LOOK_SENSITIVITY).clamp(-1.54, 1.54);
         camera.rotation = Quat::from_euler(EulerRot::YXZ, state.yaw, state.pitch, 0.0);
-    }
-
-    let mut dir = Vec3::ZERO;
-    if keys.pressed(KeyCode::KeyW) {
-        dir += *camera.forward();
-    }
-    if keys.pressed(KeyCode::KeyS) {
-        dir -= *camera.forward();
-    }
-    if keys.pressed(KeyCode::KeyD) {
-        dir += *camera.right();
-    }
-    if keys.pressed(KeyCode::KeyA) {
-        dir -= *camera.right();
-    }
-    if keys.pressed(KeyCode::Space) {
-        dir += Vec3::Y;
-    }
-    if keys.pressed(KeyCode::ControlLeft) {
-        dir -= Vec3::Y;
-    }
-
-    if dir != Vec3::ZERO {
-        let speed = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
-            BOOST_SPEED_MPS
-        } else {
-            BASE_SPEED_MPS
-        };
-        let dt = time.delta_secs().min(0.1);
-        camera.translation += dir.normalize() * speed * dt;
     }
 }
 
