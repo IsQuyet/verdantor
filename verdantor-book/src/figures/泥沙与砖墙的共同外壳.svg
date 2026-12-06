@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="808" viewBox="0 0 640 808" role="img" aria-labelledby="figure-title figure-desc">
+  <title id="figure-title">泥沙与砖墙的共同外壳</title>
+  <desc id="figure-desc">局部二维截面。泥沙外表面以曲线接到砖墙左侧，墙面在交界以上保持竖直并在顶部形成硬角。交界以下的砖面埋在实体内部，以虚线表示，不属于并集的外部边界。查询射线从空气进入泥沙，先在实心圆处命中外表面，几何延长线之后才经过埋藏砖面。空心菱形标记泥沙与外露砖面的共同交界。图只表达共同外壳应满足的结果，不预先选择统一提取或分别提取后裁切连接。</desc>
+  <defs>
+    <marker id="ray-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M1 1L8 5L1 9" fill="none" stroke="#222222" stroke-width="2"/>
+    </marker>
+  </defs>
+  <rect width="640" height="808" fill="#ffffff"/>
+  <g font-family="sans-serif" fill="#222222" font-size="24">
+    <text x="32" y="42">泥沙与砖墙，共同形成外壳</text>
+    <text x="32" y="78" font-size="22" fill="#595959">局部二维截面，未画完整体积</text>
+
+    <text x="48" y="130" font-size="22">查询射线</text>
+    <text x="350" y="130" font-size="22">外露砖面保留硬边</text>
+    <path d="M505 140L520 160V170" fill="none" stroke="#595959" stroke-width="2"/>
+    <text x="210" y="200" font-size="22" fill="#595959">空气</text>
+    <text x="120" y="420">泥沙</text>
+
+    <g fill="none" stroke="#cccccc" stroke-width="2">
+      <path d="M360 250H520 M360 330H520 M360 410H520"/>
+      <path d="M440 170V250 M400 250V330 M480 250V330 M440 330V410 M400 410V490 M480 410V490"/>
+    </g>
+    <path d="M80 250Q220 250 360 370" fill="none" stroke="#222222" stroke-width="2"/>
+    <path d="M360 370V170H520V490" fill="none" stroke="#222222" stroke-width="2"/>
+    <path d="M360 378V490" fill="none" stroke="#222222" stroke-width="2" stroke-dasharray="8 6"/>
+
+    <path d="M100 160L212 272" fill="none" stroke="#222222" stroke-width="2" marker-end="url(#ray-arrow)"/>
+    <path d="M228 288L420 480" fill="none" stroke="#595959" stroke-width="2" stroke-dasharray="2 7"/>
+    <circle cx="220" cy="280" r="7" fill="#ffffff"/>
+    <circle cx="220" cy="280" r="5" fill="#222222"/>
+    <path d="M360 362L368 370L360 378L352 370Z" fill="#ffffff" stroke="#222222" stroke-width="2"/>
+
+    <circle cx="44" cy="546" r="5" fill="#222222"/>
+    <text x="64" y="554" font-size="22">首次命中：泥沙外表面</text>
+    <path d="M44 582L52 590L44 598L36 590Z" fill="#ffffff" stroke="#222222" stroke-width="2"/>
+    <text x="64" y="598" font-size="22">共同交界：两类表面在此相接</text>
+    <path d="M32 634H66" fill="none" stroke="#222222" stroke-width="2" stroke-dasharray="8 6"/>
+    <text x="82" y="642" font-size="22">埋藏砖面：不是外部首次命中</text>
+    <path d="M32 678H66" fill="none" stroke="#595959" stroke-width="2" stroke-dasharray="2 7"/>
+    <text x="82" y="686" font-size="22">点线仅示意射线在实体内的延长</text>
+
+    <text x="32" y="734" font-size="22" fill="#595959">泥沙先被命中，埋藏砖面不再是外部首次命中。</text>
+    <text x="32" y="770" font-size="22" fill="#595959">只约束共同外壳，不指定提取或裁切路线。</text>
+  </g>
+</svg>

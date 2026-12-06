@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="1220" viewBox="0 0 640 1220" role="img" aria-labelledby="figure-title figure-desc">
+  <title id="figure-title">玩法格、采样格、连续边界与显示顶点</title>
+  <desc id="figure-desc">三个纵向排列的二维示意。第一幅用一个实线方框标出可整体放置或移除的玩法格。第二幅在玩法格背景上放置圆形样本，用虚线方框表示由相邻样本围成的采样格截面，此处以中心布局举例，不固定实际布局。第三幅用连续曲线表示规范边界，用虚线折线及菱形顶点表示一种显示近似。样本与显示顶点都不是新的可挖实例，示意不规定场构造或曲面提取算法。</desc>
+  <rect width="640" height="1220" fill="#ffffff"/>
+  <g font-family="sans-serif" fill="#222222" font-size="24">
+    <text x="32" y="42">可挖的格，不等于显示的点</text>
+    <text x="32" y="78" font-size="22" fill="#595959">二维关系示意，不指定采样或提取算法</text>
+
+    <text x="32" y="132">玩法格：一格是一个编辑单位</text>
+    <g fill="none" stroke="#cccccc" stroke-width="2">
+      <rect x="80" y="160" width="480" height="160"/>
+      <path d="M160 160V320 M240 160V320 M320 160V320 M400 160V320 M480 160V320 M80 240H560"/>
+    </g>
+    <rect x="240" y="160" width="80" height="80" fill="none" stroke="#222222" stroke-width="2"/>
+    <text x="80" y="364" font-size="22" fill="#595959">黑框是一格玩法实例，可整体放置或移除。</text>
+
+    <text x="32" y="432">采样点与采样格：组织位置处的场值</text>
+    <g fill="none" stroke="#cccccc" stroke-width="2">
+      <rect x="80" y="470" width="480" height="160"/>
+      <path d="M160 470V630 M240 470V630 M320 470V630 M400 470V630 M480 470V630 M80 550H560"/>
+    </g>
+    <rect x="280" y="510" width="80" height="80" fill="none" stroke="#222222" stroke-width="2" stroke-dasharray="8 6"/>
+    <g fill="#222222">
+      <circle cx="120" cy="510" r="4"/>
+      <circle cx="200" cy="510" r="4"/>
+      <circle cx="280" cy="510" r="4"/>
+      <circle cx="360" cy="510" r="4"/>
+      <circle cx="440" cy="510" r="4"/>
+      <circle cx="520" cy="510" r="4"/>
+      <circle cx="120" cy="590" r="4"/>
+      <circle cx="200" cy="590" r="4"/>
+      <circle cx="280" cy="590" r="4"/>
+      <circle cx="360" cy="590" r="4"/>
+      <circle cx="440" cy="590" r="4"/>
+      <circle cx="520" cy="590" r="4"/>
+    </g>
+    <text x="80" y="674" font-size="22" fill="#595959">圆点是样本，虚线框是一个采样格截面。</text>
+    <text x="80" y="708" font-size="22" fill="#595959">此处仅以中心布局举例，采样位置可另定。</text>
+
+    <text x="32" y="788">连续边界与显示顶点：形状与近似</text>
+    <g fill="none" stroke="#cccccc" stroke-width="2">
+      <rect x="80" y="826" width="480" height="160"/>
+      <path d="M160 826V986 M240 826V986 M320 826V986 M400 826V986 M480 826V986 M80 906H560"/>
+    </g>
+    <path d="M80 842Q320 842 560 966" fill="none" stroke="#222222" stroke-width="2"/>
+    <path d="M80 842L320 873L560 966" fill="none" stroke="#595959" stroke-width="2" stroke-dasharray="8 6"/>
+    <g fill="#ffffff" stroke="#222222" stroke-width="2">
+      <path d="M80 835L87 842L80 849L73 842Z"/>
+      <path d="M320 866L327 873L320 880L313 873Z"/>
+      <path d="M560 959L567 966L560 973L553 966Z"/>
+    </g>
+    <path d="M32 1044Q52 1032 72 1044" fill="none" stroke="#222222" stroke-width="2"/>
+    <text x="90" y="1052">实线：连续边界</text>
+    <path d="M32 1088L52 1080L72 1088" fill="none" stroke="#595959" stroke-width="2" stroke-dasharray="8 6"/>
+    <text x="90" y="1096">折线：显示近似</text>
+    <path d="M44 1123L51 1130L44 1137L37 1130Z" fill="#ffffff" stroke="#222222" stroke-width="2"/>
+    <text x="90" y="1138" font-size="22">菱形：显示顶点，不是新的可挖实例</text>
+    <text x="32" y="1186" font-size="22" fill="#595959">网格可以重建，玩法实例仍按整格寻址。</text>
+  </g>
+</svg>

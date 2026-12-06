@@ -1,0 +1,24 @@
+[book]
+title = "Verdantor Book"
+src = "src"
+language = "zh-CN"
+
+[build]
+create-missing = false
+build-dir = "../target/mdbook/verdantor-book"
+
+[preprocessor.mermaid]
+command = "mdbook-mermaid"
+
+[output.html]
+no-section-label = false
+additional-js = ["mermaid.min.js", "mermaid-init.js", "mermaid-auto-theme.js", "searcher.js"]
+additional-css = ["mermaid.css"]
+
+[output.html.search]
+enable = true
+copy-js = false
+
+[output.html.fold]
+enable = true
+level = 1
