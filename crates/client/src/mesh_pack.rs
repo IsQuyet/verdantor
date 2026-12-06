@@ -29,6 +29,7 @@ pub struct VertexPackStats {
     pub input_vertices: usize,
     pub output_vertices: usize,
     pub triangle_count: usize,
+    pub gpu_bytes: usize,
 }
 
 /// 准备上传 GPU 的紧凑地形网格及精确包围盒。
@@ -127,10 +128,17 @@ pub fn pack_terrain_mesh(
         return None;
     }
 
+    let gpu_bytes = positions.len() * std::mem::size_of::<[f32; 3]>()
+        + normals.len() * std::mem::size_of::<[f32; 3]>()
+        + mat_ids.len() * std::mem::size_of::<[u32; 2]>()
+        + mat_weights.len() * std::mem::size_of::<[f32; 4]>()
+        + indices.len() * std::mem::size_of::<u32>();
+
     let stats = VertexPackStats {
         input_vertices: input_count,
         output_vertices: positions.len(),
         triangle_count: indices.len() / 3,
+        gpu_bytes,
     };
 
     let mut mesh = Mesh::new(

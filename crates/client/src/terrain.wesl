@@ -56,28 +56,72 @@ fn vertex(in: TerrainVertex) -> TerrainVertexOutput {
     return out;
 }
 
-fn hash21(p: vec2<f32>) -> f32 {
-    let q = fract(p * vec2<f32>(123.34, 456.21));
-    let r = q + dot(q, q + 45.32);
-    return fract(r.x * r.y);
+fn hash22_grad(p: vec2<i32>) -> vec2<f32> {
+    var h = ((bitcast<u32>(p.x) * 0x9E3779B1u) ^ (bitcast<u32>(p.y) * 0x85EBCA77u)) + 0x27D4EB2Du;
+    h ^= h >> 15u;
+    h *= 0x2C1B3C6Du;
+    h ^= h >> 12u;
+    h *= 0x297A2D39u;
+    h ^= h >> 15u;
+    let b0 = f32(h & 1u) * 2.0 - 1.0;
+    let b1 = f32((h >> 1u) & 1u) * 2.0 - 1.0;
+    let diag = (h & 4u) != 0u;
+    let swap = (h & 8u) != 0u;
+    let card = select(vec2<f32>(b0, 0.0), vec2<f32>(0.0, b0), swap);
+    let dvec = vec2<f32>(b0, b1) * 0.70710678;
+    return select(card, dvec, diag);
 }
 
-fn value_noise2(p: vec2<f32>) -> f32 {
-    let i = floor(p);
-    let f = fract(p);
-    let u = f * f * (3.0 - 2.0 * f);
-    let a = hash21(i);
-    let b = hash21(i + vec2<f32>(1.0, 0.0));
-    let c = hash21(i + vec2<f32>(0.0, 1.0));
-    let d = hash21(i + vec2<f32>(1.0, 1.0));
-    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+fn quintic(t: vec2<f32>) -> vec2<f32> {
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
 }
 
-fn triplanar_noise(pos: vec3<f32>, tri_w: vec3<f32>, scale: f32) -> f32 {
-    let nx = value_noise2(pos.yz * scale);
-    let ny = value_noise2(pos.xz * scale);
-    let nz = value_noise2(pos.xy * scale);
-    return nx * tri_w.x + ny * tri_w.y + nz * tri_w.z;
+fn perlin_noise2(p: vec2<f32>) -> f32 {
+    let fl = floor(p);
+    let f = p - fl;
+    let i = vec2<i32>(fl);
+    let u = quintic(f);
+
+    let g00 = hash22_grad(i);
+    let g10 = hash22_grad(i + vec2<i32>(1, 0));
+    let g01 = hash22_grad(i + vec2<i32>(0, 1));
+    let g11 = hash22_grad(i + vec2<i32>(1, 1));
+
+    let d00 = dot(g00, f);
+    let d10 = dot(g10, f - vec2<f32>(1.0, 0.0));
+    let d01 = dot(g01, f - vec2<f32>(0.0, 1.0));
+    let d11 = dot(g11, f - vec2<f32>(1.0, 1.0));
+
+    let nx0 = mix(d00, d10, u.x);
+    let nx1 = mix(d01, d11, u.x);
+    return clamp(0.5 + 0.65 * mix(nx0, nx1, u.y), 0.0, 1.0);
+}
+
+fn fbm_noise2(p: vec2<f32>) -> f32 {
+    let n0 = perlin_noise2(p);
+    let p1 = vec2<f32>(0.8 * p.x - 0.6 * p.y, 0.6 * p.x + 0.8 * p.y) * 2.13 + vec2<f32>(17.3, -29.1);
+    let n1 = perlin_noise2(p1);
+    return n0 * 0.68 + n1 * 0.32;
+}
+
+fn triplanar_noise(pos: vec3<f32>, tri_w: vec3<f32>, scale: f32, multi_octave: bool) -> f32 {
+    var acc = 0.0;
+    if tri_w.x > 0.0005 {
+        let uv = pos.yz * scale;
+        let sample = select(perlin_noise2(uv), fbm_noise2(uv), multi_octave);
+        acc += sample * tri_w.x;
+    }
+    if tri_w.y > 0.0005 {
+        let uv = pos.xz * scale;
+        let sample = select(perlin_noise2(uv), fbm_noise2(uv), multi_octave);
+        acc += sample * tri_w.y;
+    }
+    if tri_w.z > 0.0005 {
+        let uv = pos.xy * scale;
+        let sample = select(perlin_noise2(uv), fbm_noise2(uv), multi_octave);
+        acc += sample * tri_w.z;
+    }
+    return acc;
 }
 
 fn eval_material(
@@ -111,9 +155,10 @@ fn eval_material(
         return vec4<f32>(detail, mix(0.84, 0.72, micro_n));
     }
     if mat_id == 4u {
-        // MAT_SAND: 暖沙色配合风积波纹
-        let ripple = 0.5 + 0.5 * sin((pos.x + pos.z) * 3.8 + macro_n * 2.8);
-        let base = mix(vec3<f32>(0.68, 0.60, 0.42), vec3<f32>(0.78, 0.70, 0.50), ripple * 0.5 + micro_n * 0.5);
+        // MAT_SAND: 暖沙色配合柔和风积沙丘与细沙颗粒变化（无周期性平行条纹）
+        let dune = smoothstep(0.22, 0.78, macro_n);
+        let grain = mix(0.95, 1.04, micro_n);
+        let base = mix(vec3<f32>(0.69, 0.61, 0.43), vec3<f32>(0.77, 0.69, 0.49), dune) * grain;
         return vec4<f32>(base, 0.90);
     }
     return vec4<f32>(0.45, 0.45, 0.45, 0.92);
@@ -139,8 +184,8 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
     let tri_w = sharp / (sharp.x + sharp.y + sharp.z);
 
     let world_pos = in.world_position.xyz + terrain_uniform.world_offset.xyz;
-    let macro_n = triplanar_noise(world_pos, tri_w, 0.18);
-    let micro_n = triplanar_noise(world_pos, tri_w, 1.35);
+    let macro_n = triplanar_noise(world_pos, tri_w, 0.18, true);
+    let micro_n = triplanar_noise(world_pos, tri_w, 1.35, false);
 
     let ids = vec4<u32>(
         in.mat_ids.x & 0xffffu,

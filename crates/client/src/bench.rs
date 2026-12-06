@@ -36,6 +36,8 @@ struct ColdLoadReport {
     triangles: usize,
     chunk_mib: f64,
     bytes_per_voxel: f64,
+    gpu_geom_mib: f64,
+    cpu_cache_mib: f64,
 }
 
 #[derive(Resource)]
@@ -52,6 +54,8 @@ struct BenchRunner {
     stable_shadow_batches_max: usize,
     moving_main_batches_max: usize,
     moving_shadow_batches_max: usize,
+    moving_gpu_geom_max_bytes: usize,
+    moving_cpu_cache_max_bytes: usize,
     moving_install_start: u64,
     moving_unload_start: u64,
     stable_render: Option<RenderSnapshot>,
@@ -75,6 +79,8 @@ impl BenchRunner {
             stable_shadow_batches_max: 0,
             moving_main_batches_max: 0,
             moving_shadow_batches_max: 0,
+            moving_gpu_geom_max_bytes: 0,
+            moving_cpu_cache_max_bytes: 0,
             moving_install_start: 0,
             moving_unload_start: 0,
             stable_render: None,
@@ -142,6 +148,9 @@ fn step_benchmark(
                     triangles: sync.total_triangles,
                     chunk_mib: stats.total_chunk_bytes as f64 / (1024.0 * 1024.0),
                     bytes_per_voxel: stats.bytes_per_voxel,
+                    gpu_geom_mib: render.gpu_geom_bytes as f64 / (1024.0 * 1024.0),
+                    cpu_cache_mib: sync.cpu_mesh_cache_bytes(render.gpu_geom_bytes) as f64
+                        / (1024.0 * 1024.0),
                 };
                 // 稳态与移动阶段恢复常规安装预算，真实反映运行时每帧流式预算。
                 sync.burst_load_budget = false;
@@ -194,6 +203,11 @@ fn step_benchmark(
                 .max(render.main_opaque_batches);
             runner.moving_shadow_batches_max =
                 runner.moving_shadow_batches_max.max(render.shadow_batches);
+            runner.moving_gpu_geom_max_bytes =
+                runner.moving_gpu_geom_max_bytes.max(render.gpu_geom_bytes);
+            runner.moving_cpu_cache_max_bytes = runner
+                .moving_cpu_cache_max_bytes
+                .max(sync.cpu_mesh_cache_bytes(render.gpu_geom_bytes));
 
             let done_frames = runner.moving_ms.len() >= MOVING_MIN_FRAMES
                 && runner.moving_distance_m >= MOVING_MIN_DISTANCE_M;
@@ -314,6 +328,8 @@ fn print_report(
         "voxel_memory        : {:.2} MiB ({:.4} B/voxel)",
         runner.cold.chunk_mib, runner.cold.bytes_per_voxel
     );
+    println!("gpu_geom_memory     : {:.2} MiB", runner.cold.gpu_geom_mib);
+    println!("cpu_mesh_cache      : {:.2} MiB", runner.cold.cpu_cache_mib);
     println!();
     println!("[stable] (frames={})", stable.samples);
     println!(
@@ -354,5 +370,11 @@ fn print_report(
     println!(
         "main_opaque_batches : max={} | shadow_batches max={}",
         runner.moving_main_batches_max, runner.moving_shadow_batches_max
+    );
+    let moving_gpu_mib = render.gpu_geom_bytes as f64 / (1024.0 * 1024.0);
+    let moving_gpu_peak_mib = runner.moving_gpu_geom_max_bytes as f64 / (1024.0 * 1024.0);
+    let moving_cpu_peak_mib = runner.moving_cpu_cache_max_bytes as f64 / (1024.0 * 1024.0);
+    println!(
+        "gpu_geom_memory     : {moving_gpu_mib:.2} MiB (peak={moving_gpu_peak_mib:.2} MiB) | cpu_mesh_cache peak={moving_cpu_peak_mib:.2} MiB"
     );
 }

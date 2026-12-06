@@ -87,6 +87,9 @@ fn update_hud(
     let stats = sources.sync.stats();
     let render = sources.telemetry.0.snapshot();
     let mib = stats.total_chunk_bytes as f64 / (1024.0 * 1024.0);
+    let gpu_geom_mib = render.gpu_geom_bytes as f64 / (1024.0 * 1024.0);
+    let cpu_cache_mib =
+        sources.sync.cpu_mesh_cache_bytes(render.gpu_geom_bytes) as f64 / (1024.0 * 1024.0);
     let pos = sources.cam_state.world_meters(sources.camera.translation);
 
     hud.buffer.clear();
@@ -122,7 +125,7 @@ fn update_hud(
     );
     let _ = writeln!(
         hud.buffer,
-        "Voxel Mem: {mib:.2} MiB ({:.4} B/voxel)",
+        "Mem: voxel {mib:.2} MiB ({:.4} B/vox) | GPU geom {gpu_geom_mib:.2} MiB | CPU cache {cpu_cache_mib:.2} MiB",
         stats.bytes_per_voxel,
     );
     let _ = write!(

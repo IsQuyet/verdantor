@@ -85,6 +85,7 @@ pub struct WorldStreamer {
     pending_gen: Vec<(i128, ChunkCoord)>,
     in_flight_gen: HashMap<ChunkCoord, u64>,
     needs_mesh: HashSet<ChunkCoord>,
+    ready_mesh: HashSet<ChunkCoord>,
     in_flight_mesh: HashMap<ChunkCoord, u64>,
     meshed_coords: HashSet<ChunkCoord>,
     pending_events: Vec<WorldEvent>,
@@ -113,6 +114,7 @@ impl WorldStreamer {
             pending_gen: Vec::new(),
             in_flight_gen: HashMap::new(),
             needs_mesh: HashSet::new(),
+            ready_mesh: HashSet::new(),
             in_flight_mesh: HashMap::new(),
             meshed_coords: HashSet::new(),
             pending_events: Vec::new(),
@@ -132,11 +134,18 @@ impl WorldStreamer {
         &self.chunks
     }
 
+    /// 动态调整后台并发任务上限（冷加载高并发，移动态保留主线程/渲染核余量；`max_mesh = 0` 可暂停构网背压）。
+    pub fn set_in_flight_limits(&mut self, max_gen: usize, max_mesh: usize) {
+        self.config.max_in_flight_gen = max_gen.max(1);
+        self.config.max_in_flight_mesh = max_mesh;
+    }
+
     #[must_use]
     pub fn is_idle(&self) -> bool {
         self.pending_gen.is_empty()
             && self.in_flight_gen.is_empty()
             && self.needs_mesh.is_empty()
+            && self.ready_mesh.is_empty()
             && self.in_flight_mesh.is_empty()
             && self.pending_events.is_empty()
     }
@@ -160,7 +169,7 @@ impl WorldStreamer {
             mixed_chunks: self.mixed_chunks,
             pending_gen: self.pending_gen.len(),
             in_flight_gen: self.in_flight_gen.len(),
-            pending_mesh: self.needs_mesh.len(),
+            pending_mesh: self.needs_mesh.len() + self.ready_mesh.len(),
             in_flight_mesh: self.in_flight_mesh.len(),
             total_chunk_bytes: self.total_chunk_bytes,
             bytes_per_voxel,
@@ -171,55 +180,166 @@ impl WorldStreamer {
     pub fn update_focus(&mut self, center: ChunkCoord, load_radius: i64) {
         let load_radius = load_radius.max(0);
         let unload_radius = load_radius.saturating_add(self.config.unload_hysteresis);
+        let prev_focus = self.focus;
         self.focus = Some((center, load_radius));
 
-        let to_unload: Vec<ChunkCoord> = self
-            .chunks
-            .keys()
-            .copied()
-            .filter(|&coord| !within_radius(center, unload_radius, coord))
-            .collect();
-        for coord in to_unload {
-            self.remove_chunk(coord);
-            self.in_flight_mesh.remove(&coord);
-            self.needs_mesh.remove(&coord);
-            self.meshed_coords.remove(&coord);
-            self.pending_events.push(WorldEvent::ChunkUnloaded(coord));
-        }
+        let mut dropped_chunks: Vec<Arc<ChunkData>> = Vec::new();
+        let can_incremental = prev_focus.is_some_and(|(prev_center, prev_radius)| {
+            prev_radius == load_radius && max_axis_delta(prev_center, center) <= 2
+        });
 
-        self.in_flight_gen
-            .retain(|&coord, _| within_radius(center, unload_radius, coord));
-        self.in_flight_mesh
-            .retain(|&coord, _| within_radius(center, unload_radius, coord));
-        self.needs_mesh
-            .retain(|&coord| within_radius(center, load_radius, coord));
+        if let Some((prev_center, _)) = prev_focus
+            && can_incremental
+        {
+            if prev_center != center {
+                let mut unload_coords = Vec::new();
+                for_each_box_diff(prev_center, center, unload_radius, |coord| {
+                    if self.chunks.contains_key(&coord) {
+                        unload_coords.push(coord);
+                    }
+                });
+                for coord in unload_coords {
+                    if let Some(prev) = self.remove_chunk(coord) {
+                        dropped_chunks.push(prev);
+                    }
+                    self.in_flight_mesh.remove(&coord);
+                    self.needs_mesh.remove(&coord);
+                    self.ready_mesh.remove(&coord);
+                    self.meshed_coords.remove(&coord);
+                    self.pending_events.push(WorldEvent::ChunkUnloaded(coord));
+                }
 
-        for &coord in self.chunks.keys() {
-            if within_radius(center, load_radius, coord)
-                && !self.meshed_coords.contains(&coord)
-                && !self.in_flight_mesh.contains_key(&coord)
-            {
-                self.needs_mesh.insert(coord);
-            }
-        }
+                self.in_flight_gen
+                    .retain(|&coord, _| within_radius(center, unload_radius, coord));
+                self.in_flight_mesh
+                    .retain(|&coord, _| within_radius(center, unload_radius, coord));
+                self.needs_mesh
+                    .retain(|&coord| within_radius(center, load_radius, coord));
+                self.ready_mesh
+                    .retain(|&coord| within_radius(center, load_radius, coord));
 
-        self.pending_gen.clear();
-        for dz in -load_radius..=load_radius {
-            for dy in -load_radius..=load_radius {
-                for dx in -load_radius..=load_radius {
-                    let Some(coord) = center.offset(dx, dy, dz) else {
-                        continue;
-                    };
-                    if !self.chunks.contains_key(&coord) && !self.in_flight_gen.contains_key(&coord)
+                // 原先处于旧外缘的 ready 块进入内部后，可能依赖新进入加载盒的邻块。
+                let demote: Vec<ChunkCoord> = self
+                    .ready_mesh
+                    .iter()
+                    .copied()
+                    .filter(|&c| max_axis_delta(prev_center, c) >= i128::from(load_radius))
+                    .filter(|&c| !self.is_ready_to_mesh(c, center, load_radius))
+                    .collect();
+                for c in demote {
+                    self.ready_mesh.remove(&c);
+                    self.needs_mesh.insert(c);
+                }
+
+                // 原先受缺失邻块阻塞的 needs_mesh 若现在位于新外缘，外侧邻块不再阻塞。
+                let promote: Vec<ChunkCoord> = self
+                    .needs_mesh
+                    .iter()
+                    .copied()
+                    .filter(|&c| max_axis_delta(center, c) == i128::from(load_radius))
+                    .filter(|&c| self.is_ready_to_mesh(c, center, load_radius))
+                    .collect();
+                for c in promote {
+                    self.needs_mesh.remove(&c);
+                    self.ready_mesh.insert(c);
+                }
+
+                self.pending_gen.retain_mut(|(dist2, coord)| {
+                    if within_radius(center, load_radius, *coord)
+                        && !self.chunks.contains_key(coord)
+                        && !self.in_flight_gen.contains_key(coord)
                     {
-                        let dist2 = i128::from(dx) * i128::from(dx)
-                            + i128::from(dy) * i128::from(dy)
-                            + i128::from(dz) * i128::from(dz);
-                        self.pending_gen.push((dist2, coord));
+                        *dist2 = distance_sq(center, *coord);
+                        true
+                    } else {
+                        false
+                    }
+                });
+
+                let mut newly_entered = Vec::new();
+                for_each_box_diff(center, prev_center, load_radius, |coord| {
+                    newly_entered.push(coord);
+                });
+                for coord in newly_entered {
+                    if self.chunks.contains_key(&coord) {
+                        if !self.meshed_coords.contains(&coord)
+                            && !self.in_flight_mesh.contains_key(&coord)
+                        {
+                            self.enqueue_mesh(coord, center, load_radius);
+                        }
+                    } else if !self.in_flight_gen.contains_key(&coord) {
+                        self.pending_gen.push((distance_sq(center, coord), coord));
+                    }
+                }
+            }
+        } else {
+            let to_unload: Vec<ChunkCoord> = self
+                .chunks
+                .keys()
+                .copied()
+                .filter(|&coord| !within_radius(center, unload_radius, coord))
+                .collect();
+            dropped_chunks.reserve(to_unload.len());
+            for coord in to_unload {
+                if let Some(prev) = self.remove_chunk(coord) {
+                    dropped_chunks.push(prev);
+                }
+                self.in_flight_mesh.remove(&coord);
+                self.needs_mesh.remove(&coord);
+                self.ready_mesh.remove(&coord);
+                self.meshed_coords.remove(&coord);
+                self.pending_events.push(WorldEvent::ChunkUnloaded(coord));
+            }
+
+            self.in_flight_gen
+                .retain(|&coord, _| within_radius(center, unload_radius, coord));
+            self.in_flight_mesh
+                .retain(|&coord, _| within_radius(center, unload_radius, coord));
+            self.needs_mesh
+                .retain(|&coord| within_radius(center, load_radius, coord));
+            self.ready_mesh
+                .retain(|&coord| within_radius(center, load_radius, coord));
+
+            for &coord in self.chunks.keys() {
+                if within_radius(center, load_radius, coord)
+                    && !self.meshed_coords.contains(&coord)
+                    && !self.in_flight_mesh.contains_key(&coord)
+                {
+                    self.needs_mesh.insert(coord);
+                }
+            }
+            let all_needs: Vec<ChunkCoord> = self.needs_mesh.iter().copied().collect();
+            for coord in all_needs {
+                if self.is_ready_to_mesh(coord, center, load_radius) {
+                    self.needs_mesh.remove(&coord);
+                    self.ready_mesh.insert(coord);
+                }
+            }
+
+            self.pending_gen.clear();
+            for dz in -load_radius..=load_radius {
+                for dy in -load_radius..=load_radius {
+                    for dx in -load_radius..=load_radius {
+                        let Some(coord) = center.offset(dx, dy, dz) else {
+                            continue;
+                        };
+                        if !self.chunks.contains_key(&coord)
+                            && !self.in_flight_gen.contains_key(&coord)
+                        {
+                            let dist2 = i128::from(dx) * i128::from(dx)
+                                + i128::from(dy) * i128::from(dy)
+                                + i128::from(dz) * i128::from(dz);
+                            self.pending_gen.push((dist2, coord));
+                        }
                     }
                 }
             }
         }
+
+        if !dropped_chunks.is_empty() {
+            rayon::spawn(move || drop(dropped_chunks));
+        }
+
         // 降序排列，使 pop() 始终弹出最近区块。
         self.pending_gen
             .sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
@@ -277,7 +397,7 @@ impl WorldStreamer {
 
                 self.insert_chunk(coord, Arc::new(data));
                 if within_radius(center, load_radius, coord) {
-                    self.needs_mesh.insert(coord);
+                    self.enqueue_mesh(coord, center, load_radius);
                 }
                 for dz in -1_i64..=1 {
                     for dy in -1_i64..=1 {
@@ -290,8 +410,9 @@ impl WorldStreamer {
                             };
                             if self.chunks.contains_key(&nb)
                                 && within_radius(center, load_radius, nb)
+                                && !self.ready_mesh.contains(&nb)
                             {
-                                self.needs_mesh.insert(nb);
+                                self.enqueue_mesh(nb, center, load_radius);
                             }
                         }
                     }
@@ -323,7 +444,7 @@ impl WorldStreamer {
     }
 
     fn dispatch_pending(&mut self) {
-        let Some((center, load_radius)) = self.focus else {
+        let Some((center, _load_radius)) = self.focus else {
             return;
         };
 
@@ -359,23 +480,25 @@ impl WorldStreamer {
             .config
             .max_in_flight_mesh
             .saturating_sub(self.in_flight_mesh.len());
-        if mesh_slots == 0 || self.needs_mesh.is_empty() {
+        if mesh_slots == 0 || self.ready_mesh.is_empty() {
             return;
         }
 
         let mut ready: Vec<(i128, ChunkCoord)> = self
-            .needs_mesh
+            .ready_mesh
             .iter()
             .copied()
-            .filter(|&coord| self.is_ready_to_mesh(coord, center, load_radius))
             .map(|coord| (distance_sq(center, coord), coord))
             .collect();
-        if ready.is_empty() {
-            return;
+        if ready.len() > mesh_slots {
+            let nth = mesh_slots - 1;
+            ready.select_nth_unstable_by_key(nth, |entry| entry.0);
+            ready.truncate(mesh_slots);
         }
         ready.sort_unstable_by_key(|entry| entry.0);
 
-        for (_, coord) in ready.into_iter().take(mesh_slots) {
+        for (_, coord) in ready {
+            self.ready_mesh.remove(&coord);
             self.needs_mesh.remove(&coord);
             self.next_ticket += 1;
             let ticket = self.next_ticket;
@@ -404,6 +527,18 @@ impl WorldStreamer {
                     geometry: payload,
                 });
             });
+        }
+    }
+
+    fn enqueue_mesh(&mut self, coord: ChunkCoord, center: ChunkCoord, load_radius: i64) {
+        if self.in_flight_mesh.contains_key(&coord) {
+            return;
+        }
+        if self.is_ready_to_mesh(coord, center, load_radius) {
+            self.needs_mesh.remove(&coord);
+            self.ready_mesh.insert(coord);
+        } else {
+            self.needs_mesh.insert(coord);
         }
     }
 
@@ -450,10 +585,10 @@ impl WorldStreamer {
         self.add_chunk_stats(&chunk);
     }
 
-    fn remove_chunk(&mut self, coord: ChunkCoord) {
-        if let Some(prev) = self.chunks.remove(&coord) {
-            self.sub_chunk_stats(&prev);
-        }
+    fn remove_chunk(&mut self, coord: ChunkCoord) -> Option<Arc<ChunkData>> {
+        let prev = self.chunks.remove(&coord)?;
+        self.sub_chunk_stats(&prev);
+        Some(prev)
     }
 
     fn add_chunk_stats(&mut self, chunk: &ChunkData) {
@@ -495,6 +630,78 @@ fn within_radius(center: ChunkCoord, radius: i64, coord: ChunkCoord) -> bool {
     let dy = (i128::from(coord.y) - i128::from(center.y)).abs();
     let dz = (i128::from(coord.z) - i128::from(center.z)).abs();
     dx.max(dy).max(dz) <= r
+}
+
+#[inline]
+fn max_axis_delta(a: ChunkCoord, b: ChunkCoord) -> i128 {
+    let dx = (i128::from(a.x) - i128::from(b.x)).abs();
+    let dy = (i128::from(a.y) - i128::from(b.y)).abs();
+    let dz = (i128::from(a.z) - i128::from(b.z)).abs();
+    dx.max(dy).max(dz)
+}
+
+fn axis_split(
+    r: i128,
+    shift: i128,
+) -> (
+    [std::ops::RangeInclusive<i128>; 2],
+    std::ops::RangeInclusive<i128>,
+) {
+    let low = (-r)..=(r.min(shift - r - 1));
+    let high = ((-r).max(shift + r + 1))..=r;
+    let inside = ((-r).max(shift - r))..=(r.min(shift + r));
+    ([low, high], inside)
+}
+
+/// 仅遍历 `box(from_c, radius) \ box(avoid_c, radius)` 的精确边界壳体，避免每次跨块全表扫描。
+fn for_each_box_diff(
+    from_c: ChunkCoord,
+    avoid_c: ChunkCoord,
+    radius: i64,
+    mut f: impl FnMut(ChunkCoord),
+) {
+    let r = i128::from(radius);
+    let sx = i128::from(avoid_c.x) - i128::from(from_c.x);
+    let sy = i128::from(avoid_c.y) - i128::from(from_c.y);
+    let sz = i128::from(avoid_c.z) - i128::from(from_c.z);
+
+    let (z_out, z_in) = axis_split(r, sz);
+    let (y_out, y_in) = axis_split(r, sy);
+    let (x_out, _) = axis_split(r, sx);
+
+    let mut emit = |dx: i128, dy: i128, dz: i128| {
+        if let (Ok(dx), Ok(dy), Ok(dz)) = (i64::try_from(dx), i64::try_from(dy), i64::try_from(dz))
+            && let Some(coord) = from_c.offset(dx, dy, dz)
+        {
+            f(coord);
+        }
+    };
+
+    for z_range in z_out {
+        for dz in z_range {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    emit(dx, dy, dz);
+                }
+            }
+        }
+    }
+    for dz in z_in {
+        for y_range in y_out.clone() {
+            for dy in y_range {
+                for dx in -r..=r {
+                    emit(dx, dy, dz);
+                }
+            }
+        }
+        for dy in y_in.clone() {
+            for x_range in x_out.clone() {
+                for dx in x_range {
+                    emit(dx, dy, dz);
+                }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -592,5 +799,69 @@ mod tests {
         let after = streamer.stats();
         assert_eq!(after.loaded_chunks, 27);
         assert!(after.total_chunk_bytes > 0 && before_bytes > 0);
+    }
+
+    #[test]
+    fn incremental_focus_steps_match_exact_loaded_and_meshed_sets() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        for hysteresis in [0, 1] {
+            let mut streamer = WorldStreamer::new(
+                generator,
+                StreamerConfig {
+                    max_in_flight_gen: 16,
+                    max_in_flight_mesh: 16,
+                    unload_hysteresis: hysteresis,
+                },
+            );
+
+            let steps = [
+                ChunkCoord::new(0, 0, 0),
+                ChunkCoord::new(1, 0, 0),
+                ChunkCoord::new(2, 0, -1),
+                ChunkCoord::new(2, 1, -2),
+                ChunkCoord::new(1, 0, -1),
+            ];
+            let mut active_meshes = HashSet::new();
+            for center in steps {
+                streamer.update_focus(center, 1);
+                for ev in drive_with_timeout(&mut streamer, Duration::from_secs(5)) {
+                    match ev {
+                        WorldEvent::MeshReady { coord, .. } => {
+                            active_meshes.insert(coord);
+                        }
+                        WorldEvent::ChunkUnloaded(coord) => {
+                            active_meshes.remove(&coord);
+                        }
+                    }
+                }
+            }
+
+            let last = *steps.last().unwrap();
+            let unload_r = 1 + hysteresis;
+            for dz in -1..=1 {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let coord = last.offset(dx, dy, dz).unwrap();
+                        assert!(active_meshes.contains(&coord));
+                        assert!(streamer.chunk(coord).is_some());
+                    }
+                }
+            }
+            assert!(
+                active_meshes
+                    .iter()
+                    .all(|&c| within_radius(last, unload_r, c))
+            );
+            assert!(
+                streamer
+                    .chunks()
+                    .keys()
+                    .all(|&c| within_radius(last, unload_r, c))
+            );
+            if hysteresis == 0 {
+                assert_eq!(active_meshes.len(), 27);
+                assert_eq!(streamer.stats().loaded_chunks, 27);
+            }
+        }
     }
 }
