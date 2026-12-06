@@ -1,124 +1,16 @@
 //! 用实际内容包和冻结邻域验证地形求交合同。
 
-use std::{collections::HashMap, num::NonZeroU16, sync::Arc};
+use std::sync::Arc;
 
-use content::{BlockState, ContentChunk, PackSource, QuarterTurn, StableName, compile};
+use content::ContentChunk;
 use mesh::{InteractionGeometry, InteractionScratch};
 use query::{
-    Contact, Hit, PickRay, PickResult, PickedContent, Query, QueryError, QueryResult, Surface,
+    Contact, PickRay, PickResult, PickedContent, Query, QueryError, QueryResult, Surface,
     TerrainChunk, VoxelPick,
 };
-use space::{CHUNK_EDGE, ChunkKey, Frame, SpaceId, WorldPos};
-use voxel::{BlockId, ChunkData, ChunkIndex, Lookup, NaturalSample, VoxelSample};
-use world_state::{ChunkSnapshot, GenerationId, RunEpoch, WorldId, WorldRun};
-
-fn root() -> ChunkKey {
-    ChunkKey::new(SpaceId(1), [0; 3]).unwrap()
-}
-
-fn snapshots(
-    roots: &[ChunkKey],
-    mut sample: impl FnMut([i64; 3]) -> VoxelSample,
-) -> HashMap<ChunkKey, ChunkSnapshot> {
-    let source = PackSource::parse(
-        include_str!("../../../content/verdantor.base/manifest.json"),
-        include_str!("../../../content/verdantor.base/definitions.json"),
-    )
-    .unwrap();
-    let content = Arc::new(compile(&[source]).unwrap());
-    let run = WorldRun {
-        world: WorldId::new(uuid::Uuid::from_u128(1)),
-        epoch: RunEpoch::FIRST,
-    };
-    let generation = GenerationId::from_hash(blake3::hash(b"query-generation"));
-    let mut snapshots = HashMap::new();
-    for &root in roots {
-        for z in -1..=1 {
-            for y in -1..=1 {
-                for x in -1..=1 {
-                    let Ok(key) = root.checked_offset([x, y, z]) else {
-                        continue;
-                    };
-                    snapshots.entry(key).or_insert_with(|| {
-                        let data = ChunkData::from_fn(|index| {
-                            let coords = index.coords();
-                            sample(std::array::from_fn(|axis| {
-                                key.origin().coords[axis] + i64::from(coords[axis])
-                            }))
-                        });
-                        ChunkSnapshot::baseline(
-                            run,
-                            key,
-                            generation,
-                            ContentChunk::new(Arc::clone(&content), data).unwrap(),
-                        )
-                    });
-                }
-            }
-        }
-    }
-    snapshots
-}
-
-fn scene(
-    roots: impl Iterator<Item = ChunkKey>,
-    sample: impl FnMut([i64; 3]) -> VoxelSample,
-) -> HashMap<ChunkKey, TerrainChunk> {
-    let roots: Vec<_> = roots.collect();
-    let snapshots = snapshots(&roots, sample);
-    let mut scratch = InteractionScratch::default();
-    roots
-        .into_iter()
-        .map(|key| {
-            let geometry = InteractionGeometry::build(
-                key,
-                |source| {
-                    snapshots
-                        .get(&source)
-                        .map_or(Lookup::NotResident, |value| Lookup::Known(value.clone()))
-                },
-                &mut scratch,
-                16 << 20,
-            )
-            .unwrap();
-            (key, TerrainChunk::build(Arc::new(geometry)).unwrap())
-        })
-        .collect()
-}
-
-fn hit(query: &Query, terrain: &HashMap<ChunkKey, TerrainChunk>) -> Hit {
-    let QueryResult::Hit(hit) = query.execute(|key| terrain.get(&key)).unwrap() else {
-        panic!("场景应产生可靠命中");
-    };
-    hit
-}
-
-fn window_block() -> voxel::BlockId {
-    let pack = PackSource::parse(
-        include_str!("../../../content/verdantor.base/manifest.json"),
-        include_str!("../../../content/verdantor.base/definitions.json"),
-    )
-    .unwrap();
-    let content = compile(&[pack]).unwrap();
-    content
-        .block_state_id(&BlockState {
-            kind: StableName::new("verdantor:stone_window_frame").unwrap(),
-            rotation: QuarterTurn::R0,
-        })
-        .unwrap()
-}
-
-fn window_scene(query: &Query) -> HashMap<ChunkKey, TerrainChunk> {
-    let block = window_block();
-    scene(query.required_chunks(), |at| VoxelSample {
-        block: if at == [12; 3] {
-            block
-        } else {
-            voxel::BlockId(0)
-        },
-        ..VoxelSample::AIR
-    })
-}
+use space::{ChunkKey, Frame, SpaceId, WorldPos};
+use voxel::{BlockId, ChunkIndex, Lookup, NaturalSample, VoxelSample};
+use world_state::ChunkSnapshot;
 
 // 方块状态占格时，模板开口仍允许射线穿过。
 #[test]
@@ -130,6 +22,8 @@ fn ray_through_actual_window_opening_is_clear() {
         QueryResult::Clear
     );
 }
+
+use super::fixture::{hit, plane_scene, root, scene, snapshots, window_block, window_scene};
 
 // 射线命中的是模板真实外表面，同时保留方块格与状态身份。
 #[test]
@@ -168,28 +62,6 @@ fn capsule_respects_window_aperture_width() {
         narrow.execute(|key| terrain.get(&key)).unwrap(),
         QueryResult::Clear
     );
-}
-
-fn plane_scene(query: &Query, window: Option<[i64; 3]>) -> HashMap<ChunkKey, TerrainChunk> {
-    let pack = PackSource::parse(
-        include_str!("../../../content/verdantor.base/manifest.json"),
-        include_str!("../../../content/verdantor.base/definitions.json"),
-    )
-    .unwrap();
-    let content = compile(&[pack]).unwrap();
-    let rock = NonZeroU16::new(content.natural_id("verdantor:rock").unwrap().0).unwrap();
-    let block = window.map(|position| (position, window_block()));
-    let (axis, outside) = if window.is_some() { (2, 132) } else { (0, 160) };
-    scene(query.required_chunks(), |at| VoxelSample {
-        natural: NaturalSample::from_density(
-            if at[axis] < CHUNK_EDGE { 32 } else { outside },
-            rock,
-        ),
-        block: block
-            .filter(|(position, _)| *position == at)
-            .map_or(voxel::BlockId(0), |(_, id)| id),
-        ..VoxelSample::AIR
-    })
 }
 
 // 即使射线全在空材料的邻格内，也必须命中越出归属格盒的自然曲面。

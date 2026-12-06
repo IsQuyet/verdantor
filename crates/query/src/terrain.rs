@@ -76,6 +76,27 @@ impl TerrainChunk {
         self.source.hard_source().key()
     }
 
+    /// 在冻结视图中证明几何形状等价后，绑定新来源并保留自然曲面的求交索引。
+    ///
+    /// `lookup` 提供同一视图内的来源快照。成功后硬形状查询读取新方块状态，
+    /// 自然三角面及其采样边身份保持不变。缺少来源或无法证明等价时返回 `false`，
+    /// 并保留当前绑定。
+    #[must_use]
+    pub fn rebind_equivalent_shape<'a>(
+        &mut self,
+        lookup: impl FnMut(ChunkKey) -> Lookup<&'a ChunkSnapshot>,
+    ) -> bool {
+        let Some(source) = self.source.reuse_shape(lookup) else {
+            return false;
+        };
+        debug_assert!(Arc::ptr_eq(
+            self.source.natural().geometry(),
+            source.natural().geometry()
+        ));
+        self.source = Arc::new(source);
+        true
+    }
+
     /// 检查求交索引是否仍绑定到指定的那份不可变交互几何。
     ///
     /// 即使归属和形状相同，重新绑定过快照的几何也会返回 `false`。
