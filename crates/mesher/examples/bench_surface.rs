@@ -1,6 +1,9 @@
 use std::{hint::black_box, num::NonZeroU16, time::Instant};
 
-use mesher::{ChunkNeighborhood, SurfaceGeometry, SurfaceScratch, extract_surface};
+use mesher::{
+    ChunkNeighborhood, SurfaceGeometry, SurfaceScratch, extract_surface,
+    extract_surface_with_skirt_into,
+};
 use voxel::{ChunkData, NaturalId, NaturalSample, VoxelSample};
 
 const WARMUP: usize = 20;
@@ -99,7 +102,12 @@ fn median_us(mut samples: Vec<f64>) -> f64 {
     samples[samples.len() / 2]
 }
 
-fn bench_fixture(name: &str, grid: &[ChunkData; 27], missing_default: NaturalSample) {
+fn bench_fixture(
+    name: &str,
+    grid: &[ChunkData; 27],
+    missing_default: NaturalSample,
+    skirt_depth: f32,
+) {
     let refs: [Option<&ChunkData>; 27] = std::array::from_fn(|i| Some(&grid[i]));
     let nb = ChunkNeighborhood::from_grid(refs)
         .unwrap()
@@ -107,13 +115,26 @@ fn bench_fixture(name: &str, grid: &[ChunkData; 27], missing_default: NaturalSam
     let mut scratch = SurfaceScratch::default();
 
     for _ in 0..WARMUP {
-        black_box(extract_surface(black_box(&nb), black_box(&mut scratch)));
+        let mut g = SurfaceGeometry::default();
+        extract_surface_with_skirt_into(
+            black_box(&nb),
+            black_box(&mut scratch),
+            skirt_depth,
+            &mut g,
+        );
+        black_box(g);
     }
 
     let mut e2e_times = Vec::with_capacity(SAMPLES);
     for _ in 0..SAMPLES {
         let start = Instant::now();
-        let geom = extract_surface(black_box(&nb), black_box(&mut scratch));
+        let mut geom = SurfaceGeometry::default();
+        extract_surface_with_skirt_into(
+            black_box(&nb),
+            black_box(&mut scratch),
+            skirt_depth,
+            &mut geom,
+        );
         e2e_times.push(start.elapsed().as_secs_f64() * 1_000_000.0);
         black_box(geom);
     }
@@ -132,14 +153,19 @@ fn bench_fixture(name: &str, grid: &[ChunkData; 27], missing_default: NaturalSam
     if may_cross {
         for _ in 0..SAMPLES {
             let start = Instant::now();
-            scratch.extract_decoded(black_box(&mut geom));
+            scratch.extract_decoded_with_skirt(black_box(&mut geom), skirt_depth);
             extract_times.push(start.elapsed().as_secs_f64() * 1_000_000.0);
         }
     } else {
         extract_times.resize(SAMPLES, 0.0);
     }
 
-    let final_geom = extract_surface(&nb, &mut scratch);
+    let mut final_geom = SurfaceGeometry::default();
+    if skirt_depth <= 0.0 {
+        final_geom = extract_surface(&nb, &mut scratch);
+    } else {
+        extract_surface_with_skirt_into(&nb, &mut scratch, skirt_depth, &mut final_geom);
+    }
     let active_influences: usize = final_geom
         .vertices
         .iter()
@@ -170,17 +196,20 @@ fn main() {
         "SurfaceNets benchmark (warmup={WARMUP}, samples={SAMPLES}, median us, sizeof(SurfaceVertex)={}):",
         std::mem::size_of::<mesher::SurfaceVertex>()
     );
-    bench_fixture("air", &air_grid, NaturalSample::AIR);
+    bench_fixture("air", &air_grid, NaturalSample::AIR, 0.0);
     bench_fixture(
         "uniform_rock",
         &rock_grid,
         NaturalSample::saturated(NaturalId(1)),
+        0.0,
     );
-    bench_fixture("plane", &plane_grid, NaturalSample::AIR);
+    bench_fixture("plane", &plane_grid, NaturalSample::AIR, 0.0);
     bench_fixture(
         "cavity",
         &cavity_grid,
         NaturalSample::saturated(NaturalId(1)),
+        0.0,
     );
-    bench_fixture("hills_multi_mat", &hills_grid, NaturalSample::AIR);
+    bench_fixture("hills_multi_mat", &hills_grid, NaturalSample::AIR, 0.0);
+    bench_fixture("hills_skirt", &hills_grid, NaturalSample::AIR, 0.75);
 }

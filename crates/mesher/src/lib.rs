@@ -3,7 +3,8 @@
 mod neighborhood;
 mod surface_nets;
 
-pub use neighborhood::ChunkNeighborhood;
+pub use neighborhood::{ChunkNeighborhood, FIELD_EDGE, FIELD_EDGE2, FIELD_VOLUME, HALO};
 pub use surface_nets::{
     SurfaceGeometry, SurfaceScratch, SurfaceVertex, extract_surface, extract_surface_into,
+    extract_surface_with_skirt_into,
 };
