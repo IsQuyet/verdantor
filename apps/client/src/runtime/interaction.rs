@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use mesh::{InteractionGeometry, InteractionScratch};
-use replica::{ConfirmedView, PredictedChange, PresentationView};
+use replica::{PredictedChange, PresentationView};
 use space::ChunkKey;
 use voxel::Lookup;
 use world_state::ChunkSnapshot;
@@ -13,24 +13,14 @@ const MAX_ROOT_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Default)]
 pub(super) struct InteractionState {
     roots: Vec<ChunkKey>,
-    confirmed: GeometryLayer,
     predicted: GeometryLayer,
     view_changed: bool,
 }
 
 #[derive(Default)]
-pub(super) struct GeometryLayer(Vec<(ChunkKey, Arc<InteractionGeometry>)>);
+struct GeometryLayer(Vec<(ChunkKey, Arc<InteractionGeometry>)>);
 
 impl InteractionState {
-    pub(super) fn prepare_confirmation(&self, view: &ConfirmedView) -> GeometryLayer {
-        self.confirmed
-            .prepare(&self.roots, |key| view.snapshot(key))
-    }
-
-    pub(super) fn install_confirmation(&mut self, geometry: GeometryLayer) {
-        self.confirmed = geometry;
-    }
-
     pub(super) fn select(&mut self, prediction: &PredictedChange) -> bool {
         let roots = prediction.changed();
         if roots.len() > MAX_ROOTS {
@@ -39,7 +29,6 @@ impl InteractionState {
         let view = prediction.view();
         if roots != self.roots {
             self.roots = roots.to_vec();
-            self.confirmed = self.prepare_confirmation(view.confirmed());
         }
         self.refresh_prediction(view);
         self.roots
@@ -66,7 +55,6 @@ impl InteractionState {
         }
         if self.roots != roots {
             self.roots = roots.to_vec();
-            self.confirmed = self.prepare_confirmation(view.confirmed());
         }
         self.predicted = predicted;
         true

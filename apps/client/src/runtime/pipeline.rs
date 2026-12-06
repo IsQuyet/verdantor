@@ -34,16 +34,11 @@ pub(super) fn adopt(
                 return Ok(None);
             };
             let at = candidate.view().at();
-            let interaction = runtime
-                .world
-                .interaction
-                .prepare_confirmation(candidate.view());
             let result = session.adopt(GROUP, candidate, Instant::now())?;
-            if matches!(result, AdoptOutcome::Applied(_)) {
-                runtime.world.interaction.install_confirmation(interaction);
-                if let Some(state) = &mut edit_state {
-                    state.note_adoption(at);
-                }
+            if matches!(result, AdoptOutcome::Applied(_))
+                && let Some(state) = &mut edit_state
+            {
+                state.note_adoption(at);
             }
             Ok(Some(result))
         });
@@ -163,11 +158,6 @@ pub(super) fn prepare_edit_predictions(
     };
     // 冻结凭证可能早于本帧最新采用；重试只使用当前订阅下的最新输入。
     if replayed && let Some(view) = &view {
-        let confirmed = runtime
-            .world
-            .interaction
-            .prepare_confirmation(view.confirmed());
-        runtime.world.interaction.install_confirmation(confirmed);
         runtime.world.interaction.refresh_prediction(view);
     }
     edit_state.retry_predictions(confirmed, |op| {
