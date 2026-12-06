@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/voxel", "crates/mesher", "crates/world"]
+members = ["crates/voxel", "crates/mesher", "crates/world", "crates/client"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +10,7 @@ license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+bevy = { version = "=0.20.0", default-features = false, features = ["async_executor", "bevy_pbr", "bevy_winit", "bevy_log", "bevy_text", "bevy_ui", "bevy_ui_render", "default_font", "multi_threaded", "keyboard", "mouse", "x11"] }
 rayon = "1.12"
 
 [workspace.lints.rust]

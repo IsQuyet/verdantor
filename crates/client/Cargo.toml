@@ -1,0 +1,21 @@
+[package]
+name = "client"
+description = "Verdantor 极速单材质 GPU 合批地形客户端与性能基准入口"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "verdantor"
+path = "src/main.rs"
+
+[dependencies]
+bevy.workspace = true
+mesher = { path = "../mesher" }
+voxel = { path = "../voxel" }
+world = { path = "../world" }
+
+[lints]
+workspace = true
