@@ -4,7 +4,7 @@ use mesher::{
     ChunkNeighborhood, SurfaceGeometry, SurfaceScratch, extract_surface,
     extract_surface_with_skirt_into,
 };
-use voxel::{ChunkData, NaturalId, NaturalSample, VoxelSample};
+use voxel::{BlockId, ChunkData, NaturalId, NaturalSample, VoxelSample};
 
 const WARMUP: usize = 20;
 const SAMPLES: usize = 201;
@@ -97,6 +97,108 @@ fn build_hills_multi_mat_grid() -> [ChunkData; 27] {
     })
 }
 
+fn build_block_wall_grid() -> [ChunkData; 27] {
+    let wall = ChunkData::from_fn(|index| {
+        let [x, y, z] = index.coords();
+        let block = if (2..30).contains(&x) && (2..22).contains(&y) && (14..18).contains(&z) {
+            if y < 6 { BlockId(2) } else { BlockId(1) }
+        } else {
+            BlockId(0)
+        };
+        VoxelSample {
+            block,
+            ..VoxelSample::AIR
+        }
+    });
+    let air = air_chunk();
+    std::array::from_fn(|slot| {
+        if slot == ChunkNeighborhood::CENTER_SLOT {
+            wall.clone()
+        } else {
+            air.clone()
+        }
+    })
+}
+
+fn build_block_checker_grid() -> [ChunkData; 27] {
+    let checker = ChunkData::from_fn(|index| {
+        let [x, y, z] = index.coords();
+        let block = if ((x + y + z) & 1) == 0 {
+            BlockId(1)
+        } else {
+            BlockId(0)
+        };
+        VoxelSample {
+            block,
+            ..VoxelSample::AIR
+        }
+    });
+    let air = air_chunk();
+    std::array::from_fn(|slot| {
+        if slot == ChunkNeighborhood::CENTER_SLOT {
+            checker.clone()
+        } else {
+            air.clone()
+        }
+    })
+}
+
+fn build_contact_solid_grid() -> [ChunkData; 27] {
+    let mat = NonZeroU16::new(1).unwrap();
+    let make_slope = |cx: i32, cy: i32, cz: i32| {
+        ChunkData::from_fn(|index| {
+            let [lx, ly, lz] = index.coords().map(i32::from);
+            let wx = cx * 32 + lx;
+            let wy = cy * 32 + ly;
+            let wz = cz * 32 + lz;
+            let raw = (128 + 4 * (2 * wx + 1) + 32 * (2 * wy + 1) + 4 * (2 * wz + 1) - 1280)
+                .clamp(0, 255) as u8;
+            let is_center = cx == 0 && cy == 0 && cz == 0;
+            let block = if is_center && (10..22).contains(&wy) && (wz & 1) == 0 {
+                BlockId(1)
+            } else {
+                BlockId(0)
+            };
+            VoxelSample {
+                natural: NaturalSample::from_density(raw, mat),
+                block,
+                ..VoxelSample::AIR
+            }
+        })
+    };
+    std::array::from_fn(|slot| {
+        let cx = (slot % 3) as i32 - 1;
+        let cy = ((slot / 3) % 3) as i32 - 1;
+        let cz = (slot / 9) as i32 - 1;
+        make_slope(cx, cy, cz)
+    })
+}
+
+fn build_mixed_house_grid() -> [ChunkData; 27] {
+    let mut grid = build_hills_multi_mat_grid();
+    let base = grid[ChunkNeighborhood::CENTER_SLOT].clone();
+    grid[ChunkNeighborhood::CENTER_SLOT] = ChunkData::from_fn(|index| {
+        let [x, y, z] = index.coords();
+        let sample = base.get(index);
+        let in_footprint = (8..24).contains(&x) && (8..24).contains(&z);
+        let on_wall = in_footprint && (x == 8 || x == 23 || z == 8 || z == 23);
+        let door = z == 8 && (14..18).contains(&x) && (17..21).contains(&y);
+        let window = (x == 8 || x == 23) && (13..19).contains(&z) && (19..21).contains(&y);
+        let roof = (7..25).contains(&x) && (7..25).contains(&z) && y == 23;
+        let block = if in_footprint && (10..17).contains(&y) {
+            BlockId(3)
+        } else if on_wall && (17..23).contains(&y) && !door && !window {
+            BlockId(2)
+        } else if roof {
+            BlockId(4)
+        } else {
+            BlockId(0)
+        };
+        VoxelSample { block, ..sample }
+    });
+    grid
+}
+
 fn median_us(mut samples: Vec<f64>) -> f64 {
     samples.sort_by(f64::total_cmp);
     samples[samples.len() / 2]
@@ -185,12 +287,83 @@ fn bench_fixture(
     );
 }
 
+fn bench_block_fixture(name: &str, grid: &[ChunkData; 27]) {
+    let refs: [Option<&ChunkData>; 27] = std::array::from_fn(|i| Some(&grid[i]));
+    let nb = ChunkNeighborhood::from_grid(refs).unwrap();
+    let mut scratch = SurfaceScratch::default();
+
+    for _ in 0..WARMUP {
+        let mut g = SurfaceGeometry::default();
+        extract_surface_with_skirt_into(black_box(&nb), black_box(&mut scratch), 0.0, &mut g);
+        black_box(g);
+    }
+
+    let mut e2e_times = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let start = Instant::now();
+        let mut geom = SurfaceGeometry::default();
+        extract_surface_with_skirt_into(black_box(&nb), black_box(&mut scratch), 0.0, &mut geom);
+        e2e_times.push(start.elapsed().as_secs_f64() * 1_000_000.0);
+        black_box(geom);
+    }
+
+    let mut blk_dec_times = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let start = Instant::now();
+        black_box(scratch.decode_block_halo(black_box(&nb)));
+        blk_dec_times.push(start.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+
+    let mut nat_base = SurfaceGeometry::default();
+    if scratch.decode_halo(&nb) {
+        scratch.extract_decoded(&mut nat_base);
+    }
+    let nat_tris = nat_base.triangle_count();
+
+    let mut contact_times = Vec::with_capacity(SAMPLES);
+    let mut clipped_tris = 0_usize;
+    for _ in 0..SAMPLES {
+        let mut geom = nat_base.clone();
+        let start = Instant::now();
+        scratch.clip_contact_decoded(black_box(&mut geom));
+        contact_times.push(start.elapsed().as_secs_f64() * 1_000_000.0);
+        clipped_tris = geom.triangle_count();
+        black_box(geom);
+    }
+
+    let mut block_times = Vec::with_capacity(SAMPLES);
+    let mut block_geom = SurfaceGeometry::default();
+    for _ in 0..SAMPLES {
+        block_geom.vertices.clear();
+        block_geom.indices.clear();
+        let start = Instant::now();
+        scratch.append_block_mesh_decoded(black_box(&mut block_geom));
+        block_times.push(start.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    black_box(block_geom);
+
+    let final_geom = extract_surface(&nb, &mut scratch);
+    println!(
+        "{name:<16} | e2e={e2e:8.2} us | blk_dec={bdec:7.2} us | contact={cnt:7.2} us | block={blk:7.2} us | verts={verts:6} | tris={tris:6} (nat {nat_tris}->{clipped_tris})",
+        e2e = median_us(e2e_times),
+        bdec = median_us(blk_dec_times),
+        cnt = median_us(contact_times),
+        blk = median_us(block_times),
+        verts = final_geom.vertex_count(),
+        tris = final_geom.triangle_count(),
+    );
+}
+
 fn main() {
     let air_grid = std::array::from_fn(|_| air_chunk());
     let rock_grid = std::array::from_fn(|_| rock_chunk());
     let plane_grid = build_plane_grid();
     let cavity_grid = build_cavity_grid();
     let hills_grid = build_hills_multi_mat_grid();
+    let wall_grid = build_block_wall_grid();
+    let checker_grid = build_block_checker_grid();
+    let contact_grid = build_contact_solid_grid();
+    let house_grid = build_mixed_house_grid();
 
     println!(
         "SurfaceNets benchmark (warmup={WARMUP}, samples={SAMPLES}, median us, sizeof(SurfaceVertex)={}):",
@@ -212,4 +385,9 @@ fn main() {
     );
     bench_fixture("hills_multi_mat", &hills_grid, NaturalSample::AIR, 0.0);
     bench_fixture("hills_skirt", &hills_grid, NaturalSample::AIR, 0.75);
+    println!("--- BlockMesh + ContactSurface fixtures ---");
+    bench_block_fixture("block_wall", &wall_grid);
+    bench_block_fixture("block_checker", &checker_grid);
+    bench_block_fixture("contact_solid", &contact_grid);
+    bench_block_fixture("mixed_house", &house_grid);
 }

@@ -1,13 +1,17 @@
 use std::mem::size_of;
 
-use voxel::{CHUNK_EDGE_USIZE, NaturalId, NaturalSample};
+use voxel::{BlockId, CHUNK_EDGE_USIZE, NaturalId, NaturalSample};
 
-use crate::neighborhood::{ChunkNeighborhood, FIELD_EDGE, FIELD_EDGE2, FIELD_VOLUME, HALO};
+use crate::block_mesh::append_block_mesh;
+use crate::contact_surface::{ClipTriangle, SolidBox, clip_contact_surface};
+use crate::neighborhood::{
+    BLOCK_VOLUME, ChunkNeighborhood, FIELD_EDGE, FIELD_EDGE2, FIELD_VOLUME, HALO,
+};
 
 const CELL_EDGE: usize = CHUNK_EDGE_USIZE + 1;
 const CELL_EDGE2: usize = CELL_EDGE * CELL_EDGE;
 const CELL_VOLUME: usize = CELL_EDGE * CELL_EDGE * CELL_EDGE;
-const INVALID_VERTEX: u32 = u32::MAX;
+pub(crate) const INVALID_VERTEX: u32 = u32::MAX;
 const SURFACE_F32: f32 = NaturalSample::SURFACE as f32;
 
 /// 零拆点紧凑地形顶点（48 字节，与 WGSL `StorageBuffer` 1:1 字节对齐，渲染与碰撞共享）。
@@ -58,7 +62,7 @@ struct BoundaryEdge {
     dir: i8,
 }
 
-/// 可跨 Chunk 复用的 SurfaceNets 私有工作缓冲。
+/// 可跨 Chunk 复用的 SurfaceNets / BlockMesh / ContactSurface 私有工作缓冲。
 #[derive(Debug, Default)]
 pub struct SurfaceScratch {
     densities: Vec<u8>,
@@ -67,6 +71,15 @@ pub struct SurfaceScratch {
     mat_accum: Vec<(NaturalId, f32)>,
     boundary_edges: Vec<BoundaryEdge>,
     skirt_remap: Vec<u32>,
+    blocks: Vec<BlockId>,
+    center_has_blocks: bool,
+    halo_has_blocks: bool,
+    nat_vertices: Vec<SurfaceVertex>,
+    nat_indices: Vec<u32>,
+    contact_remap: Vec<u32>,
+    contact_boxes: Vec<SolidBox>,
+    contact_fragments: Vec<ClipTriangle>,
+    contact_next: Vec<ClipTriangle>,
 }
 
 impl SurfaceScratch {
@@ -78,6 +91,13 @@ impl SurfaceScratch {
             + self.mat_accum.capacity() * size_of::<(NaturalId, f32)>()
             + self.boundary_edges.capacity() * size_of::<BoundaryEdge>()
             + self.skirt_remap.capacity() * size_of::<u32>()
+            + self.blocks.capacity() * size_of::<BlockId>()
+            + self.nat_vertices.capacity() * size_of::<SurfaceVertex>()
+            + self.nat_indices.capacity() * size_of::<u32>()
+            + self.contact_remap.capacity() * size_of::<u32>()
+            + self.contact_boxes.capacity() * size_of::<SolidBox>()
+            + self.contact_fragments.capacity() * size_of::<ClipTriangle>()
+            + self.contact_next.capacity() * size_of::<ClipTriangle>()
     }
 
     /// 准备并返回可写的 36³ 密度与材料边带缓冲，供 LOD 粗采样直接填充。
@@ -99,6 +119,55 @@ impl SurfaceScratch {
             self.materials.resize(FIELD_VOLUME, NaturalId(0));
         }
         neighborhood.decode_halo(&mut self.densities, &mut self.materials)
+    }
+
+    /// 解包 34³ 硬方块边带到复用缓冲；若中心与 1 格邻域均无硬方块则 O(1) 早退并返回 `false`。
+    pub fn decode_block_halo(&mut self, neighborhood: &ChunkNeighborhood<'_>) -> bool {
+        if !neighborhood.any_potential_blocks() {
+            self.center_has_blocks = false;
+            self.halo_has_blocks = false;
+            return false;
+        }
+        if self.blocks.len() != BLOCK_VOLUME {
+            self.blocks.resize(BLOCK_VOLUME, BlockId(0));
+        }
+        let (center_has, halo_has) = neighborhood.decode_block_halo(&mut self.blocks);
+        self.center_has_blocks = center_has;
+        self.halo_has_blocks = halo_has;
+        halo_has
+    }
+
+    /// 使用已解包的 34³ 方块边带对 `out` 中的自然曲面执行交界裁剪。
+    pub fn clip_contact_decoded(&mut self, out: &mut SurfaceGeometry) {
+        if !self.halo_has_blocks || out.indices.is_empty() {
+            return;
+        }
+        let Ok(blocks): Result<&[BlockId; BLOCK_VOLUME], _> = self.blocks.as_slice().try_into()
+        else {
+            return;
+        };
+        clip_contact_surface(
+            blocks,
+            out,
+            &mut self.nat_vertices,
+            &mut self.nat_indices,
+            &mut self.contact_remap,
+            &mut self.contact_boxes,
+            &mut self.contact_fragments,
+            &mut self.contact_next,
+        );
+    }
+
+    /// 从已解包的 34³ 方块边带执行单遍贪心合面，将外露硬方块面追加进 `out`。
+    pub fn append_block_mesh_decoded(&mut self, out: &mut SurfaceGeometry) {
+        if !self.center_has_blocks {
+            return;
+        }
+        let Ok(blocks): Result<&[BlockId; BLOCK_VOLUME], _> = self.blocks.as_slice().try_into()
+        else {
+            return;
+        };
+        append_block_mesh(blocks, out);
     }
 
     /// 从已解包的边带缓冲提取自然曲面到 `out`（会先清空 `out`）。
@@ -493,7 +562,7 @@ pub fn extract_surface_into(
     extract_surface_with_skirt_into(neighborhood, scratch, 0.0, out);
 }
 
-/// 复用目标 `SurfaceGeometry` 容量提取自然曲面并在 `skirt_depth > 0.0` 时生成边界裙边。
+/// 复用目标 `SurfaceGeometry` 容量提取自然曲面与硬方块统一几何，并在 `skirt_depth > 0.0` 时生成边界裙边。
 pub fn extract_surface_with_skirt_into(
     neighborhood: &ChunkNeighborhood<'_>,
     scratch: &mut SurfaceScratch,
@@ -502,10 +571,26 @@ pub fn extract_surface_with_skirt_into(
 ) {
     out.vertices.clear();
     out.indices.clear();
-    if !scratch.decode_halo(neighborhood) {
+
+    let center_has_blocks = neighborhood.center_has_potential_blocks();
+    let any_potential_blocks = center_has_blocks || neighborhood.any_potential_blocks();
+
+    if scratch.decode_halo(neighborhood) {
+        scratch.extract_decoded_with_skirt(out, skirt_depth);
+    }
+
+    if !any_potential_blocks || (out.indices.is_empty() && !center_has_blocks) {
         return;
     }
-    scratch.extract_decoded_with_skirt(out, skirt_depth);
+
+    if scratch.decode_block_halo(neighborhood) {
+        if !out.indices.is_empty() {
+            scratch.clip_contact_decoded(out);
+        }
+        if scratch.center_has_blocks {
+            scratch.append_block_mesh_decoded(out);
+        }
+    }
 }
 
 #[inline]
@@ -614,7 +699,7 @@ fn bspline_weights(f: f32) -> [f32; 4] {
 }
 
 #[inline]
-fn has_triangle_area(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> bool {
+pub(crate) fn has_triangle_area(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> bool {
     let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
     let cx = ab[1] * ac[2] - ab[2] * ac[1];
@@ -952,5 +1037,32 @@ mod tests {
             assert!(cross[1].abs() < 1e-5);
             assert!(cross[0] * (a[0] - 16.0) + cross[2] * (a[2] - 16.0) > 0.0);
         }
+    }
+
+    #[test]
+    fn pure_natural_terrain_matches_pure_surface_nets_bit_for_bit() {
+        let mut scratch = SurfaceScratch::default();
+        let mat = NonZeroU16::new(2).unwrap();
+        let center = chunk_from_world([0, 0, 0], |[wx, wy, wz]| {
+            NaturalSample::from_density(plane_density(wx, wy, wz, [8, 24, 12], 1408), mat)
+        });
+        let nb = ChunkNeighborhood::new(&center);
+        let unified = extract_surface(&nb, &mut scratch);
+        let mem_before_block_check = scratch.memory_bytes();
+
+        let mut pure = SurfaceGeometry::default();
+        assert!(scratch.decode_halo(&nb));
+        scratch.extract_decoded(&mut pure);
+
+        assert_eq!(unified.vertices.len(), pure.vertices.len());
+        assert_eq!(unified.indices, pure.indices);
+        for (a, b) in unified.vertices.iter().zip(&pure.vertices) {
+            assert_eq!(a.position.map(f32::to_bits), b.position.map(f32::to_bits));
+            assert_eq!(a.normal.map(f32::to_bits), b.normal.map(f32::to_bits));
+            assert_eq!(a.materials, b.materials);
+            assert_eq!(a.weights.map(f32::to_bits), b.weights.map(f32::to_bits));
+        }
+        assert!(!scratch.decode_block_halo(&nb));
+        assert_eq!(scratch.memory_bytes(), mem_before_block_check);
     }
 }
