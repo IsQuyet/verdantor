@@ -1,0 +1,134 @@
+use std::fmt::Write;
+
+use bevy::ecs::system::SystemParam;
+use bevy::prelude::*;
+use bevy::text::FontSize;
+
+use crate::camera::{CameraState, FlyCamera, ViewConfig};
+use crate::world_sync::{SharedRenderTelemetry, WorldSyncState};
+
+#[derive(Component)]
+struct HudText;
+
+#[derive(SystemParam)]
+struct HudSources<'w, 's> {
+    view_config: Res<'w, ViewConfig>,
+    cam_state: Res<'w, CameraState>,
+    camera: Single<'w, 's, &'static Transform, With<FlyCamera>>,
+    sync: Res<'w, WorldSyncState>,
+    telemetry: Res<'w, SharedRenderTelemetry>,
+}
+
+#[derive(Resource)]
+struct HudState {
+    timer: Timer,
+    ema_ms: f64,
+    buffer: String,
+}
+
+impl Default for HudState {
+    fn default() -> Self {
+        Self {
+            timer: Timer::from_seconds(0.1, TimerMode::Repeating),
+            ema_ms: 8.0,
+            buffer: String::with_capacity(512),
+        }
+    }
+}
+
+pub struct HudPlugin;
+
+impl Plugin for HudPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<HudState>()
+            .add_systems(Startup, spawn_hud)
+            .add_systems(Update, update_hud);
+    }
+}
+
+fn spawn_hud(mut commands: Commands) {
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(10.0),
+                left: Val::Px(10.0),
+                padding: UiRect::axes(Val::Px(10.0), Val::Px(8.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.05, 0.08, 0.12, 0.72)),
+        ))
+        .with_child((
+            HudText,
+            Text::new("Verdantor initializing..."),
+            TextFont::from_font_size(FontSize::Px(14.0)),
+            TextColor(Color::srgb(0.92, 0.96, 0.99)),
+        ));
+}
+
+fn update_hud(
+    time: Res<Time>,
+    sources: HudSources,
+    mut hud: ResMut<HudState>,
+    mut text: Single<&mut Text, With<HudText>>,
+) {
+    let dt_ms = f64::from(time.delta_secs()) * 1000.0;
+    if dt_ms > 0.0 {
+        hud.ema_ms = hud.ema_ms * 0.9 + dt_ms * 0.1;
+    }
+
+    hud.timer.tick(time.delta());
+    if !hud.timer.just_finished() {
+        return;
+    }
+
+    let ema_ms = hud.ema_ms;
+    let fps = if ema_ms > 0.0 { 1000.0 / ema_ms } else { 0.0 };
+    let stats = sources.sync.stats();
+    let render = sources.telemetry.0.snapshot();
+    let mib = stats.total_chunk_bytes as f64 / (1024.0 * 1024.0);
+    let pos = sources.cam_state.world_meters(sources.camera.translation);
+
+    hud.buffer.clear();
+    let _ = writeln!(
+        hud.buffer,
+        "FPS: {fps:5.1} ({ema_ms:.2} ms) | Radius: {} chunks ({:.0} m)",
+        sources.view_config.radius_chunks,
+        sources.view_config.radius_meters(),
+    );
+    let _ = writeln!(
+        hud.buffer,
+        "Chunks: {} loaded ({} uni / {} mix) | Meshes: {} ({} GPU)",
+        stats.loaded_chunks,
+        stats.uniform_chunks,
+        stats.mixed_chunks,
+        sources.sync.visible_mesh_count(),
+        render.gpu_ready_meshes,
+    );
+    let _ = writeln!(
+        hud.buffer,
+        "Geom: {} verts -> {} GPU | {} tris",
+        sources.sync.total_input_vertices,
+        sources.sync.total_output_vertices,
+        sources.sync.total_triangles,
+    );
+    let _ = writeln!(
+        hud.buffer,
+        "Batches: main {} (bins {}) | shadow {} ({} views)",
+        render.main_opaque_batches,
+        render.main_opaque_bins,
+        render.shadow_batches,
+        render.shadow_views,
+    );
+    let _ = writeln!(
+        hud.buffer,
+        "Voxel Mem: {mib:.2} MiB ({:.4} B/voxel)",
+        stats.bytes_per_voxel,
+    );
+    let _ = write!(
+        hud.buffer,
+        "Pos: ({:.1}, {:.1}, {:.1}) [Esc: cursor lock]",
+        pos[0], pos[1], pos[2],
+    );
+    text.0.clone_from(&hud.buffer);
+}

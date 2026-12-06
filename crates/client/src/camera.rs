@@ -1,0 +1,192 @@
+use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::input::mouse::AccumulatedMouseMotion;
+use bevy::pbr::{DistanceFog, FogFalloff};
+use bevy::prelude::*;
+use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
+use voxel::ChunkCoord;
+
+use crate::mesh_pack::CHUNK_SIZE_METERS;
+
+const BASE_SPEED_MPS: f32 = 16.0;
+const BOOST_SPEED_MPS: f32 = 48.0;
+const LOOK_SENSITIVITY: f32 = 0.0025;
+const REBASE_LIMIT_METERS: f32 = 1024.0;
+
+#[derive(Component)]
+pub struct FlyCamera;
+
+/// 相机导航与世界锚点状态。
+#[derive(Resource)]
+pub struct CameraState {
+    pub anchor: ChunkCoord,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub cursor_locked: bool,
+    pub interactive: bool,
+}
+
+impl CameraState {
+    pub fn new(interactive: bool) -> Self {
+        Self {
+            anchor: ChunkCoord::new(0, 0, 0),
+            yaw: -0.25,
+            pitch: -0.22,
+            cursor_locked: interactive,
+            interactive,
+        }
+    }
+
+    pub fn world_meters(&self, local: Vec3) -> [f64; 3] {
+        [
+            self.anchor.x as f64 * f64::from(CHUNK_SIZE_METERS) + f64::from(local.x),
+            self.anchor.y as f64 * f64::from(CHUNK_SIZE_METERS) + f64::from(local.y),
+            self.anchor.z as f64 * f64::from(CHUNK_SIZE_METERS) + f64::from(local.z),
+        ]
+    }
+
+    pub fn chunk_coord(&self, local: Vec3) -> ChunkCoord {
+        let dx = (local.x / CHUNK_SIZE_METERS).floor() as i64;
+        let dy = (local.y / CHUNK_SIZE_METERS).floor() as i64;
+        let dz = (local.z / CHUNK_SIZE_METERS).floor() as i64;
+        self.anchor.offset(dx, dy, dz).unwrap_or(self.anchor)
+    }
+}
+
+#[derive(Resource, Clone, Copy)]
+pub struct ViewConfig {
+    pub radius_chunks: i64,
+}
+
+impl ViewConfig {
+    pub fn radius_meters(self) -> f32 {
+        self.radius_chunks as f32 * CHUNK_SIZE_METERS
+    }
+}
+
+pub struct CameraPlugin;
+
+impl Plugin for CameraPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(Startup, setup_camera)
+            .add_systems(Update, control_camera);
+    }
+}
+
+fn setup_camera(
+    mut commands: Commands,
+    state: Res<CameraState>,
+    view_config: Res<ViewConfig>,
+    mut cursor: Query<&mut CursorOptions, With<PrimaryWindow>>,
+) {
+    let rotation = Quat::from_euler(EulerRot::YXZ, state.yaw, state.pitch, 0.0);
+    let radius_m = view_config.radius_meters();
+
+    commands.spawn((
+        FlyCamera,
+        Camera3d::default(),
+        Projection::Perspective(PerspectiveProjection {
+            fov: std::f32::consts::FRAC_PI_4,
+            near: 0.25,
+            far: (radius_m * 4.0).max(1024.0),
+            ..default()
+        }),
+        Tonemapping::AcesFitted,
+        DistanceFog {
+            color: Color::srgb(0.62, 0.77, 0.90),
+            falloff: FogFalloff::Linear {
+                start: radius_m * 0.68,
+                end: radius_m * 1.02,
+            },
+            ..default()
+        },
+        Transform::from_xyz(8.0, 15.5, 8.0).with_rotation(rotation),
+    ));
+
+    if let Ok(mut options) = cursor.single_mut() {
+        apply_cursor_lock(&mut options, state.cursor_locked);
+    }
+}
+
+fn control_camera(
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    motion: Res<AccumulatedMouseMotion>,
+    time: Res<Time>,
+    mut state: ResMut<CameraState>,
+    mut camera: Single<&mut Transform, With<FlyCamera>>,
+    mut cursor: Query<&mut CursorOptions, With<PrimaryWindow>>,
+) {
+    if !state.interactive {
+        return;
+    }
+
+    if keys.just_pressed(KeyCode::Escape) {
+        state.cursor_locked = !state.cursor_locked;
+        if let Ok(mut options) = cursor.single_mut() {
+            apply_cursor_lock(&mut options, state.cursor_locked);
+        }
+    } else if !state.cursor_locked && mouse_buttons.just_pressed(MouseButton::Left) {
+        state.cursor_locked = true;
+        if let Ok(mut options) = cursor.single_mut() {
+            apply_cursor_lock(&mut options, true);
+        }
+    }
+
+    if state.cursor_locked && motion.delta != Vec2::ZERO {
+        state.yaw -= motion.delta.x * LOOK_SENSITIVITY;
+        state.pitch = (state.pitch - motion.delta.y * LOOK_SENSITIVITY).clamp(-1.54, 1.54);
+        camera.rotation = Quat::from_euler(EulerRot::YXZ, state.yaw, state.pitch, 0.0);
+    }
+
+    let mut dir = Vec3::ZERO;
+    if keys.pressed(KeyCode::KeyW) {
+        dir += *camera.forward();
+    }
+    if keys.pressed(KeyCode::KeyS) {
+        dir -= *camera.forward();
+    }
+    if keys.pressed(KeyCode::KeyD) {
+        dir += *camera.right();
+    }
+    if keys.pressed(KeyCode::KeyA) {
+        dir -= *camera.right();
+    }
+    if keys.pressed(KeyCode::Space) {
+        dir += Vec3::Y;
+    }
+    if keys.pressed(KeyCode::ControlLeft) {
+        dir -= Vec3::Y;
+    }
+
+    if dir != Vec3::ZERO {
+        let speed = if keys.pressed(KeyCode::ShiftLeft) {
+            BOOST_SPEED_MPS
+        } else {
+            BASE_SPEED_MPS
+        };
+        let dt = time.delta_secs().min(0.1);
+        camera.translation += dir.normalize() * speed * dt;
+    }
+}
+
+/// 当相机离锚点过远时整块平移坐标系，确保 `f32` 局部顶点永远保持高精度。
+pub fn should_rebase(translation: Vec3) -> Option<[i64; 3]> {
+    if translation.abs().max_element() <= REBASE_LIMIT_METERS {
+        return None;
+    }
+    Some([
+        (translation.x / CHUNK_SIZE_METERS).floor() as i64,
+        (translation.y / CHUNK_SIZE_METERS).floor() as i64,
+        (translation.z / CHUNK_SIZE_METERS).floor() as i64,
+    ])
+}
+
+fn apply_cursor_lock(options: &mut CursorOptions, locked: bool) {
+    if locked {
+        options.grab_mode = CursorGrabMode::Locked;
+        options.visible = false;
+    } else {
+        options.grab_mode = CursorGrabMode::None;
+        options.visible = true;
+    }
+}
