@@ -1,7 +1,7 @@
 use std::any::TypeId;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -28,7 +28,7 @@ use world::{
     WorldEvent, WorldStats, WorldStreamer,
 };
 
-use crate::camera::{CameraState, FlyCamera, ViewConfig, should_rebase};
+use crate::camera::{CameraState, ClientStep, FlyCamera, ViewConfig, should_rebase};
 use crate::material::{SharedTerrainMaterial, TerrainMaterial};
 use crate::mesh_pack::{CHUNK_SIZE_METERS, MeshPackScratch, PackedTerrainMesh, pack_terrain_mesh};
 
@@ -63,9 +63,19 @@ pub struct RenderTelemetry {
     pub preprocessing_mode: AtomicU8,
     pub multi_draw_indirect_count: AtomicBool,
     pub adapter_info: OnceLock<(String, String)>,
+    pub clock_epoch: OnceLock<Instant>,
+    pub submitted_edit_seq: AtomicU64,
+    pub rendered_edit_seq: AtomicU64,
+    pub rendered_edit_ns: AtomicU64,
 }
 
 impl RenderTelemetry {
+    pub fn elapsed_ns(&self) -> u64 {
+        self.clock_epoch
+            .get()
+            .map_or(0, |t| t.elapsed().as_nanos() as u64)
+    }
+
     pub fn snapshot(&self) -> RenderSnapshot {
         RenderSnapshot {
             gpu_ready_meshes: self.gpu_ready_meshes.load(Ordering::Relaxed),
@@ -98,7 +108,10 @@ pub struct RenderSnapshot {
 pub struct SharedRenderTelemetry(pub Arc<RenderTelemetry>);
 
 #[derive(Resource, Default)]
-struct ExtractedTerrainMeshes(Vec<AssetId<Mesh>>);
+struct ExtractedTerrainMeshes {
+    meshes: Vec<AssetId<Mesh>>,
+    edit_seq: u64,
+}
 
 struct InstalledChunk {
     entity: Entity,
@@ -148,8 +161,8 @@ pub struct WorldSyncState {
     pub burst_load_budget: bool,
 }
 
-struct StreamerHost {
-    streamer: WorldStreamer,
+pub(crate) struct StreamerHost {
+    pub(crate) streamer: WorldStreamer,
     pack_tx: Sender<PackDone>,
     pack_rx: Receiver<PackDone>,
 }
@@ -246,10 +259,17 @@ pub struct WorldSyncPlugin {
 impl Plugin for WorldSyncPlugin {
     fn build(&self, app: &mut App) {
         let telemetry = Arc::new(RenderTelemetry::default());
+        telemetry.clock_epoch.get_or_init(Instant::now);
         app.insert_resource(SharedRenderTelemetry(Arc::clone(&telemetry)))
             .insert_resource(WorldSyncState::new(self.burst_load_budget))
             .insert_non_send(StreamerHost::new(self.lod_max))
-            .add_systems(Update, (rebase_world_origin, drive_world_streaming).chain());
+            .add_systems(
+                Update,
+                (
+                    rebase_world_origin.in_set(ClientStep::Rebase),
+                    drive_world_streaming.in_set(ClientStep::Stream),
+                ),
+            );
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
@@ -258,7 +278,10 @@ impl Plugin for WorldSyncPlugin {
                 .add_systems(ExtractSchedule, extract_terrain_meshes)
                 .add_systems(
                     Render,
-                    collect_render_metrics.in_set(RenderSystems::PrepareBindGroups),
+                    (
+                        collect_render_metrics.in_set(RenderSystems::PrepareBindGroups),
+                        record_render_done.in_set(RenderSystems::PostCleanup),
+                    ),
                 );
         }
     }
@@ -403,14 +426,7 @@ fn drive_world_streaming(
             let tx = streamer_host.pack_tx.clone();
             AsyncComputeTaskPool::get()
                 .spawn(async move {
-                    let packed = PACK_SCRATCH.with(|cell| {
-                        if let Ok(mut scratch) = cell.try_borrow_mut() {
-                            pack_terrain_mesh(&geometry, &mut scratch)
-                        } else {
-                            let mut fallback = MeshPackScratch::default();
-                            pack_terrain_mesh(&geometry, &mut fallback)
-                        }
-                    });
+                    let packed = pack_with_tls(&geometry);
                     let _ = tx.send(PackDone {
                         coord,
                         ticket,
@@ -619,18 +635,8 @@ impl WorldSyncState {
             }
         }
 
-        if installed_this_frame > 0 && !self.superseded.is_empty() {
-            let resolved: Vec<LodCoord> = self
-                .superseded
-                .keys()
-                .copied()
-                .filter(|&s| !self.has_pending_overlap(s))
-                .collect();
-            for s in resolved {
-                if let Some(old) = self.superseded.remove(&s) {
-                    self.despawn_chunk_immediately(commands, meshes, s, old);
-                }
-            }
+        if installed_this_frame > 0 {
+            self.retire_resolved_superseded(commands, meshes);
         }
 
         candidates.clear();
@@ -673,11 +679,7 @@ impl WorldSyncState {
         }
         let entity = entity_cmds.id();
 
-        self.total_input_vertices += packed.stats.input_vertices;
-        self.total_output_vertices += packed.stats.output_vertices;
-        self.total_triangles += packed.stats.triangle_count;
-        self.total_installed_geom_bytes += packed.stats.gpu_bytes;
-        self.installed_by_level[level as usize] += 1;
+        self.add_installed_stats(level, &packed.stats);
         self.chunks_installed_total += 1;
 
         self.installed.insert(
@@ -691,6 +693,132 @@ impl WorldSyncState {
                 gpu_bytes: packed.stats.gpu_bytes,
             },
         );
+    }
+
+    fn add_installed_stats(&mut self, level: u8, stats: &crate::mesh_pack::VertexPackStats) {
+        self.total_input_vertices += stats.input_vertices;
+        self.total_output_vertices += stats.output_vertices;
+        self.total_triangles += stats.triangle_count;
+        self.total_installed_geom_bytes += stats.gpu_bytes;
+        self.installed_by_level[level as usize] += 1;
+    }
+
+    /// 当帧同步打包并立即替换编辑产生的脏 L0 网格，同时取消并使在途旧异步打包任务失效。
+    pub(crate) fn apply_edit_meshes_immediately(
+        &mut self,
+        streamer: &mut WorldStreamer,
+        updated_meshes: &[(LodCoord, Arc<SurfaceGeometry>)],
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        shared_mat: &SharedTerrainMaterial,
+        anchor: ChunkCoord,
+    ) {
+        let mut events = std::mem::take(&mut self.events);
+        events.clear();
+        streamer.poll(&mut events);
+        self.last_stats = streamer.stats();
+        self.streamer_idle = streamer.is_idle();
+        for ev in events.drain(..) {
+            if let WorldEvent::MeshReady { coord, .. } = &ev
+                && updated_meshes.iter().any(|(c, _)| c == coord)
+            {
+                continue;
+            }
+            self.apply_world_event(ev);
+        }
+        self.events = events;
+
+        for (coord, geometry) in updated_meshes {
+            self.cancel_pending_pack(*coord);
+            if self.has_installed_ancestor(*coord) {
+                continue;
+            }
+            let packed = (!geometry.is_empty())
+                .then(|| pack_with_tls(geometry))
+                .flatten();
+            if let Some(packed_mesh) = packed {
+                self.replace_or_install_immediate(
+                    commands,
+                    meshes,
+                    shared_mat,
+                    anchor,
+                    *coord,
+                    packed_mesh,
+                );
+            } else {
+                self.despawn_live_immediately(commands, meshes, *coord);
+            }
+        }
+        self.retire_resolved_superseded(commands, meshes);
+    }
+
+    fn despawn_live_immediately(
+        &mut self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        coord: LodCoord,
+    ) {
+        if let Some(prev) = self.installed.remove(&coord) {
+            self.despawn_chunk_immediately(commands, meshes, coord, prev);
+        } else if let Some(prev) = self.superseded.remove(&coord) {
+            self.despawn_chunk_immediately(commands, meshes, coord, prev);
+        }
+    }
+
+    fn retire_resolved_superseded(&mut self, commands: &mut Commands, meshes: &mut Assets<Mesh>) {
+        if self.superseded.is_empty() {
+            return;
+        }
+        let resolved: Vec<LodCoord> = self
+            .superseded
+            .keys()
+            .copied()
+            .filter(|&s| !self.has_pending_overlap(s))
+            .collect();
+        for s in resolved {
+            if let Some(old) = self.superseded.remove(&s) {
+                self.despawn_chunk_immediately(commands, meshes, s, old);
+            }
+        }
+    }
+
+    fn replace_or_install_immediate(
+        &mut self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        shared_mat: &SharedTerrainMaterial,
+        anchor: ChunkCoord,
+        coord: LodCoord,
+        packed: PackedTerrainMesh,
+    ) {
+        if let Some(mut prev) = self.installed.remove(&coord) {
+            self.subtract_installed_stats(coord, &prev);
+            meshes.remove(&prev.mesh);
+            let handle = meshes.add(packed.mesh);
+            commands
+                .entity(prev.entity)
+                .insert((Mesh3d(handle.clone()), packed.aabb));
+            self.add_installed_stats(coord.level, &packed.stats);
+            prev.mesh = handle;
+            prev.input_vertices = packed.stats.input_vertices;
+            prev.output_vertices = packed.stats.output_vertices;
+            prev.triangles = packed.stats.triangle_count;
+            prev.gpu_bytes = packed.stats.gpu_bytes;
+            self.installed.insert(coord, prev);
+            return;
+        }
+        self.install_single_mesh(commands, meshes, shared_mat, anchor, coord, packed);
+    }
+
+    fn has_installed_ancestor(&self, lod: LodCoord) -> bool {
+        let mut cur = lod;
+        while cur.level < MAX_LOD_LEVEL {
+            cur = cur.parent();
+            if self.installed.contains_key(&cur) {
+                return true;
+            }
+        }
+        false
     }
 
     fn subtract_installed_stats(&mut self, coord: LodCoord, prev: &InstalledChunk) {
@@ -758,6 +886,18 @@ impl WorldSyncState {
 }
 
 #[inline]
+fn pack_with_tls(geometry: &SurfaceGeometry) -> Option<PackedTerrainMesh> {
+    PACK_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            pack_terrain_mesh(geometry, &mut scratch)
+        } else {
+            let mut fallback = MeshPackScratch::default();
+            pack_terrain_mesh(geometry, &mut fallback)
+        }
+    })
+}
+
+#[inline]
 const fn lod_overlaps(a: LodCoord, b: LodCoord) -> bool {
     a.has_ancestor(b) || b.has_ancestor(a)
 }
@@ -780,10 +920,26 @@ fn lod_dist_sq(focus_l0: ChunkCoord, lod: LodCoord) -> i128 {
 
 fn extract_terrain_meshes(
     query: Extract<Query<&Mesh3d, With<TerrainChunk>>>,
+    telemetry: Res<SharedRenderTelemetry>,
     mut extracted: ResMut<ExtractedTerrainMeshes>,
 ) {
-    extracted.0.clear();
-    extracted.0.extend(query.iter().map(|m| m.0.id()));
+    extracted.meshes.clear();
+    extracted.meshes.extend(query.iter().map(|m| m.0.id()));
+    extracted.edit_seq = telemetry.0.submitted_edit_seq.load(Ordering::Acquire);
+}
+
+fn record_render_done(
+    telemetry: Res<SharedRenderTelemetry>,
+    extracted: Res<ExtractedTerrainMeshes>,
+) {
+    let seq = extracted.edit_seq;
+    if seq > telemetry.0.rendered_edit_seq.load(Ordering::Relaxed) {
+        telemetry
+            .0
+            .rendered_edit_ns
+            .store(telemetry.0.elapsed_ns(), Ordering::Relaxed);
+        telemetry.0.rendered_edit_seq.store(seq, Ordering::Release);
+    }
 }
 
 #[derive(SystemParam)]
@@ -830,7 +986,7 @@ fn collect_render_metrics(
 
     let mut ready = 0_usize;
     let mut geom_bytes = 0_usize;
-    for id in &extracted.0 {
+    for id in &extracted.meshes {
         if let Some(mesh) = render_meshes.get(*id) {
             ready += 1;
             let vertex_bytes =
@@ -1075,5 +1231,72 @@ mod tests {
         assert_eq!(sync.pending_despawn_count(), 0);
         assert_eq!(sync.lod_mesh_counts(), [0, 1, 0, 0]);
         assert_eq!(world.resource::<Assets<Mesh>>().len(), 1);
+    }
+
+    #[test]
+    fn immediate_edit_replaces_mesh_and_invalidates_stale_async_pack() {
+        let mut world = World::new();
+        world.insert_resource(Assets::<Mesh>::default());
+        let mat = SharedTerrainMaterial(Handle::default());
+        let mut sync = WorldSyncState::new(false);
+        let mut streamer = WorldStreamer::new(
+            TerrainGenerator::new(TerrainConfig::default()),
+            StreamerConfig {
+                max_lod: 0,
+                ..StreamerConfig::default()
+            },
+        );
+
+        let coord = LodCoord::l0(ChunkCoord::new(0, 0, 0));
+        sync.in_flight_pack.insert(coord, 1);
+        sync.apply_pack_done(PackDone {
+            coord,
+            ticket: 1,
+            packed: Some(sample_packed()),
+        });
+        step_ecs(&mut world, &mut sync, &mat);
+        assert_eq!(sync.total_triangles, 1);
+
+        // 模拟存在在途旧异步打包票据 99。
+        sync.in_flight_pack.insert(coord, 99);
+        let v = |pos: [f32; 3]| SurfaceVertex {
+            position: pos,
+            normal: [0.0, 1.0, 0.0],
+            materials: [NaturalId(1), NaturalId(0), NaturalId(0), NaturalId(0)],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        };
+        let edited_geom = Arc::new(SurfaceGeometry {
+            vertices: vec![
+                v([0.0, 0.0, 0.0]),
+                v([1.0, 0.0, 0.0]),
+                v([1.0, 0.0, 1.0]),
+                v([0.0, 0.0, 1.0]),
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        });
+
+        let mut state: SystemState<(Commands, ResMut<Assets<Mesh>>)> = SystemState::new(&mut world);
+        let (mut commands, mut meshes) = state.get_mut(&mut world).unwrap();
+        sync.apply_edit_meshes_immediately(
+            &mut streamer,
+            &[(coord, edited_geom)],
+            &mut commands,
+            &mut meshes,
+            &mat,
+            ChunkCoord::default(),
+        );
+        state.apply(&mut world);
+
+        assert_eq!(sync.total_triangles, 2);
+        assert!(sync.in_flight_pack.is_empty());
+
+        // 滞后的旧异步打包结果到达必须被丢弃，不能覆写编辑结果。
+        sync.apply_pack_done(PackDone {
+            coord,
+            ticket: 99,
+            packed: Some(sample_packed()),
+        });
+        assert_eq!(sync.total_triangles, 2);
+        assert!(sync.pending_install.is_empty());
     }
 }

@@ -124,13 +124,131 @@ fn triplanar_noise(pos: vec3<f32>, tri_w: vec3<f32>, scale: f32, multi_octave: b
     return acc;
 }
 
+const BLOCK_MATERIAL_FLAG: u32 = 0x8000u;
+const BLOCK_BRICK: u32 = 1u;
+const BLOCK_STONE: u32 = 2u;
+const BLOCK_WOOD: u32 = 3u;
+
+fn hash21_block(p: vec2<i32>) -> f32 {
+    var h = ((bitcast<u32>(p.x) * 0x9E3779B1u) ^ (bitcast<u32>(p.y) * 0x85EBCA77u)) + 0x27D4EB2Du;
+    h ^= h >> 15u;
+    h *= 0x2C1B3C6Du;
+    h ^= h >> 12u;
+    h *= 0x297A2D39u;
+    h ^= h >> 15u;
+    return f32(h & 0xFFFFu) / 65535.0;
+}
+
+fn eval_block_material(
+    block_id: u32,
+    pos: vec3<f32>,
+    n: vec3<f32>,
+    micro_n: f32,
+    fw: vec3<f32>,
+) -> vec4<f32> {
+    let bp = pos * 2.0;
+    let an = abs(n);
+    var uv: vec2<f32>;
+    var px: f32;
+    if an.y >= an.x && an.y >= an.z {
+        uv = bp.xz;
+        px = max(fw.x, fw.z) * 2.0;
+    } else if an.x >= an.z {
+        uv = vec2<f32>(bp.z, bp.y);
+        px = max(fw.z, fw.y) * 2.0;
+    } else {
+        uv = vec2<f32>(bp.x, bp.y);
+        px = max(fw.x, fw.y) * 2.0;
+    }
+
+    let detail_fade = 1.0 - smoothstep(0.18, 0.52, px);
+    let block_edge = fract(uv);
+    let edge_d = min(min(block_edge.x, 1.0 - block_edge.x), min(block_edge.y, 1.0 - block_edge.y));
+    let block_bevel = mix(0.92, 1.02, smoothstep(0.0, 0.08, edge_d));
+
+    if block_id == BLOCK_BRICK {
+        var st = uv * vec2<f32>(2.0, 4.0);
+        let row = floor(st.y);
+        st.x += (row - 2.0 * floor(row * 0.5)) * 0.5;
+        let cell = vec2<i32>(floor(st));
+        let f = fract(st);
+        let aa_x = clamp(px * 2.0, 0.015, 0.45);
+        let aa_y = clamp(px * 4.0, 0.025, 0.45);
+        let mx = smoothstep(0.065 - aa_x, 0.065 + aa_x, min(f.x, 1.0 - f.x));
+        let my = smoothstep(0.13 - aa_y, 0.13 + aa_y, min(f.y, 1.0 - f.y));
+        let mask = mx * my;
+        let h = hash21_block(cell + vec2<i32>(i32(an.x > 0.5) * 19, i32(an.y > 0.5) * 37));
+        let brick_col = mix(vec3<f32>(0.36, 0.10, 0.06), vec3<f32>(0.55, 0.19, 0.10), h);
+        let grit = mix(0.90, 1.10, micro_n);
+        let mortar_col = vec3<f32>(0.48, 0.44, 0.39);
+        let avg_col = mix(mortar_col, brick_col, 0.78);
+        let raw_col = mix(mortar_col, brick_col * grit * block_bevel, mask);
+        let albedo = mix(avg_col, raw_col, detail_fade);
+        let roughness = mix(0.94, 0.84, mask * detail_fade);
+        return vec4<f32>(albedo, roughness);
+    }
+
+    if block_id == BLOCK_STONE {
+        var st = uv * vec2<f32>(1.0, 2.0);
+        let row = floor(st.y);
+        st.x += (row - 2.0 * floor(row * 0.5)) * 0.5;
+        let cell = vec2<i32>(floor(st));
+        let f = fract(st);
+        let aa_x = clamp(px * 1.0, 0.012, 0.45);
+        let aa_y = clamp(px * 2.0, 0.020, 0.45);
+        let mx = smoothstep(0.040 - aa_x, 0.040 + aa_x, min(f.x, 1.0 - f.x));
+        let my = smoothstep(0.080 - aa_y, 0.080 + aa_y, min(f.y, 1.0 - f.y));
+        let mask = mx * my;
+        let h = hash21_block(cell + vec2<i32>(71 + i32(an.z > 0.5) * 23, 13));
+        let stone_col = mix(vec3<f32>(0.33, 0.36, 0.40), vec3<f32>(0.47, 0.50, 0.54), h);
+        let speck = perlin_noise2(uv * 5.5);
+        let grain = mix(0.89, 1.09, micro_n * 0.6 + speck * 0.4);
+        let seam_col = vec3<f32>(0.19, 0.21, 0.24);
+        let avg_col = mix(seam_col, stone_col, 0.86);
+        let raw_col = mix(seam_col, stone_col * grain * block_bevel, mask);
+        let albedo = mix(avg_col, raw_col, detail_fade);
+        let roughness = mix(0.92, 0.78, mask * detail_fade);
+        return vec4<f32>(albedo, roughness);
+    }
+
+    if block_id == BLOCK_WOOD {
+        var st = vec2<f32>(uv.x * 0.5, uv.y * 2.0);
+        let row = floor(st.y);
+        st.x += (row - 2.0 * floor(row * 0.5)) * 0.5;
+        let cell = vec2<i32>(floor(st));
+        let f = fract(st);
+        let aa_x = clamp(px * 0.5, 0.010, 0.45);
+        let aa_y = clamp(px * 2.0, 0.020, 0.45);
+        let mx = smoothstep(0.022 - aa_x, 0.022 + aa_x, min(f.x, 1.0 - f.x));
+        let my = smoothstep(0.065 - aa_y, 0.065 + aa_y, min(f.y, 1.0 - f.y));
+        let mask = mx * my;
+        let h = hash21_block(cell + vec2<i32>(43, 97));
+        let grain_n = perlin_noise2(vec2<f32>(uv.x * 1.4, uv.y * 9.5 + h * 7.0));
+        let ring = 0.5 + 0.5 * sin(uv.y * 18.0 + grain_n * 5.0 + h * 6.283);
+        let base = mix(vec3<f32>(0.36, 0.20, 0.09), vec3<f32>(0.50, 0.30, 0.14), h);
+        let wood_col = base * mix(0.84, 1.12, ring * 0.65 + grain_n * 0.35);
+        let seam_col = vec3<f32>(0.14, 0.08, 0.03);
+        let avg_col = mix(seam_col, base, 0.88);
+        let raw_col = mix(seam_col, wood_col * block_bevel, mask);
+        let albedo = mix(avg_col, raw_col, detail_fade);
+        let roughness = mix(0.90, 0.74, mask * detail_fade);
+        return vec4<f32>(albedo, roughness);
+    }
+
+    return vec4<f32>(0.55, 0.52, 0.48, 0.85);
+}
+
 fn eval_material(
     mat_id: u32,
     pos: vec3<f32>,
     n: vec3<f32>,
     macro_n: f32,
     micro_n: f32,
+    fw: vec3<f32>,
 ) -> vec4<f32> {
+    if (mat_id & BLOCK_MATERIAL_FLAG) != 0u {
+        return eval_block_material(mat_id & 0x7FFFu, pos, n, micro_n, fw);
+    }
     if mat_id == 1u {
         // MAT_GRASS: 草顶与坡缘自然过渡，带微细叶斑变化
         let top_factor = smoothstep(0.42, 0.78, n.y);
@@ -166,6 +284,9 @@ fn eval_material(
 
 @fragment
 fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> forward_io::FragmentOutput {
+    let world_pos = in.world_position.xyz + terrain_uniform.world_offset.xyz;
+    let fw = fwidth(world_pos);
+
     @if(VISIBILITY_RANGE_DITHER)
     visibility_range_dither(in.position, in.visibility_range_dither);
 
@@ -183,7 +304,6 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
     let sharp = pow(abs_n / max(max(abs_n.x, abs_n.y), max(abs_n.z, 1e-5)), vec3<f32>(4.0));
     let tri_w = sharp / (sharp.x + sharp.y + sharp.z);
 
-    let world_pos = in.world_position.xyz + terrain_uniform.world_offset.xyz;
     let macro_n = triplanar_noise(world_pos, tri_w, 0.18, true);
     let micro_n = triplanar_noise(world_pos, tri_w, 1.35, false);
 
@@ -202,7 +322,7 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
         let weight = w[slot];
         let mat_id = ids[slot];
         if weight > 0.0001 && mat_id != 0u {
-            let sample = eval_material(mat_id, world_pos, n, macro_n, micro_n);
+            let sample = eval_material(mat_id, world_pos, n, macro_n, micro_n, fw);
             albedo += sample.rgb * weight;
             roughness += sample.a * weight;
         }

@@ -1,8 +1,10 @@
 mod bench;
 mod camera;
+mod editing;
 mod hud;
 mod material;
 mod mesh_pack;
+mod player;
 mod world_sync;
 
 use std::env;
@@ -14,16 +16,19 @@ use bevy::window::{PresentMode, WindowResolution};
 
 use world::MAX_LOD_LEVEL;
 
-use crate::bench::BenchPlugin;
+use crate::bench::{BenchPlugin, EditBenchPlugin};
 use crate::camera::{CameraPlugin, CameraState, ViewConfig};
+use crate::editing::EditingPlugin;
 use crate::hud::HudPlugin;
 use crate::material::TerrainPlugin;
+use crate::player::PlayerPlugin;
 use crate::world_sync::WorldSyncPlugin;
 
 struct CliOptions {
     radius_chunks: i64,
     lod_max: u8,
     bench_scene: bool,
+    bench_edit: bool,
     bench_speed_mps: Option<f32>,
 }
 
@@ -31,6 +36,7 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
     let mut radius_chunks = 8_i64;
     let mut lod_max = MAX_LOD_LEVEL;
     let mut bench_scene = false;
+    let mut bench_edit = false;
     let mut bench_speed_mps = None;
 
     let mut args = env::args().skip(1);
@@ -39,16 +45,20 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
             "--help" | "-h" => {
                 println!(
                     "Verdantor 体素地形客户端\n\
-                     用法: verdantor [--radius <chunks>] [--lod-max <0..=3>] [--bench-scene] [--speed <mps>]\n\
+                     用法: verdantor [--radius <chunks>] [--lod-max <0..=3>] [--bench-scene] [--bench-edit] [--speed <mps>]\n\
                      --radius <chunks>   基础视距半径（L0 Chunk 数，默认 8；L0-L3 有效半径 1024m）\n\
                      --lod-max <0..=3>   最大 LOD 层级（默认 3 = L0-L3 1024m，0 = M1 纯 L0）\n\
                      --bench-scene       运行固定路线真实 GPU 基准并输出结构化报告\n\
+                     --bench-edit        运行真机 GPU 编辑端到端延迟与砖墙合批基准\n\
                      --speed <mps>       基准移动阶段飞行速度（m/s，L0-L3 默认 48.0，纯 L0 默认 24.0）"
                 );
                 return Ok(None);
             }
             "--bench-scene" => {
                 bench_scene = true;
+            }
+            "--bench-edit" => {
+                bench_edit = true;
             }
             "--radius" => {
                 let Some(val) = args.next() else {
@@ -92,10 +102,15 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
         }
     }
 
+    if bench_scene && bench_edit {
+        return Err("--bench-scene 与 --bench-edit 不能同时指定".to_owned());
+    }
+
     Ok(Some(CliOptions {
         radius_chunks,
         lod_max,
         bench_scene,
+        bench_edit,
         bench_speed_mps,
     }))
 }
@@ -132,7 +147,8 @@ fn main() -> ExitCode {
         }
     };
 
-    let (present_mode, resolution) = if opts.bench_scene {
+    let is_bench = opts.bench_scene || opts.bench_edit;
+    let (present_mode, resolution) = if is_bench {
         (
             PresentMode::AutoNoVsync,
             WindowResolution::new(1280, 720).with_scale_factor_override(1.0),
@@ -170,14 +186,16 @@ fn main() -> ExitCode {
         ..default()
     })
     .insert_resource(view_config)
-    .insert_resource(CameraState::new(!opts.bench_scene))
+    .insert_resource(CameraState::new(!is_bench))
     .add_plugins((
         TerrainPlugin,
         WorldSyncPlugin {
-            burst_load_budget: opts.bench_scene,
+            burst_load_budget: is_bench,
             lod_max: opts.lod_max,
         },
         CameraPlugin,
+        PlayerPlugin,
+        EditingPlugin,
         HudPlugin,
     ))
     .add_systems(Startup, setup_lighting);
@@ -189,6 +207,10 @@ fn main() -> ExitCode {
         app.add_plugins(BenchPlugin {
             pipelined_rendering: true,
             speed_mps,
+        });
+    } else if opts.bench_edit {
+        app.add_plugins(EditBenchPlugin {
+            pipelined_rendering: true,
         });
     }
 
