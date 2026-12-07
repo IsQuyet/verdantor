@@ -1,4 +1,8 @@
-use std::{cell::RefCell, collections::HashMap, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
 
 use mesher::{SurfaceGeometry, is_block_material};
 use voxel::{CHUNK_EDGE, ChunkCoord};
@@ -10,6 +14,7 @@ pub const CHUNK_SIZE_METERS: f32 = CHUNK_EDGE as f32 * VOXEL_SIZE_METERS;
 
 const INV_VOXEL_SIZE: f32 = 1.0 / VOXEL_SIZE_METERS;
 const OVERHANG_METERS: f32 = 0.26;
+const CHUNK_PAD_VOX: f32 = OVERHANG_METERS * INV_VOXEL_SIZE + 0.08;
 const BVH_LEAF_MAX_TRIS: usize = 8;
 const BVH_STACK_CAP: usize = 64;
 const HIT_VOXEL_EPS: f32 = 0.5;
@@ -330,10 +335,40 @@ struct TriSample {
     normal: [f32; 3],
 }
 
-/// 近场 L0 共享几何碰撞管理与空间查询。
+#[derive(Debug)]
+pub(crate) struct ColliderSlot {
+    geometry: Arc<SurfaceGeometry>,
+    bvh: OnceLock<ChunkCollider>,
+}
+
+impl ColliderSlot {
+    #[inline]
+    fn new(geometry: Arc<SurfaceGeometry>) -> Self {
+        Self {
+            geometry,
+            bvh: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn with_collider(collider: ChunkCollider) -> Self {
+        let geometry = Arc::clone(collider.geometry());
+        let bvh = OnceLock::new();
+        let _ = bvh.set(collider);
+        Self { geometry, bvh }
+    }
+
+    #[inline]
+    fn get_or_build(&self) -> &ChunkCollider {
+        self.bvh
+            .get_or_init(|| ChunkCollider::new(Arc::clone(&self.geometry)))
+    }
+}
+
+/// 近场 L0 共享几何碰撞管理与空间查询（默认仅存 `Arc<SurfaceGeometry>`，首次触及再按需懒建 BVH）。
 #[derive(Debug, Default)]
 pub struct WorldCollider {
-    chunks: HashMap<ChunkCoord, ChunkCollider>,
+    chunks: HashMap<ChunkCoord, ColliderSlot>,
 }
 
 impl WorldCollider {
@@ -344,12 +379,27 @@ impl WorldCollider {
         }
     }
 
-    /// 插入或更新 L0 区块共享碰撞体；空网格自动移除旧碰撞体。
+    /// 插入或更新 L0 区块共享碰撞体（仅记录共享几何并重置懒建槽位）；空网格自动移除旧碰撞体。
     pub fn upsert(&mut self, coord: ChunkCoord, geometry: Arc<SurfaceGeometry>) {
         if geometry.is_empty() {
             self.chunks.remove(&coord);
         } else {
-            self.chunks.insert(coord, ChunkCollider::new(geometry));
+            self.chunks.insert(coord, ColliderSlot::new(geometry));
+        }
+    }
+
+    pub(crate) fn upsert_deferred(
+        &mut self,
+        coord: ChunkCoord,
+        geometry: Arc<SurfaceGeometry>,
+        dropped: &mut Vec<ColliderSlot>,
+    ) {
+        if geometry.is_empty() {
+            if let Some(prev) = self.chunks.remove(&coord) {
+                dropped.push(prev);
+            }
+        } else if let Some(prev) = self.chunks.insert(coord, ColliderSlot::new(geometry)) {
+            dropped.push(prev);
         }
     }
 
@@ -357,12 +407,21 @@ impl WorldCollider {
         if collider.is_empty() {
             self.chunks.remove(&coord);
         } else {
-            self.chunks.insert(coord, collider);
+            self.chunks
+                .insert(coord, ColliderSlot::with_collider(collider));
         }
     }
 
     pub fn remove(&mut self, coord: ChunkCoord) -> Option<ChunkCollider> {
-        self.chunks.remove(&coord)
+        self.chunks
+            .remove(&coord)
+            .and_then(|slot| slot.bvh.into_inner())
+    }
+
+    pub(crate) fn remove_deferred(&mut self, coord: ChunkCoord, dropped: &mut Vec<ColliderSlot>) {
+        if let Some(prev) = self.chunks.remove(&coord) {
+            dropped.push(prev);
+        }
     }
 
     pub fn clear(&mut self) {
@@ -374,8 +433,21 @@ impl WorldCollider {
     }
 
     #[must_use]
+    pub fn contains(&self, coord: ChunkCoord) -> bool {
+        self.chunks.contains_key(&coord)
+    }
+
+    #[must_use]
     pub fn get(&self, coord: ChunkCoord) -> Option<&ChunkCollider> {
-        self.chunks.get(&coord)
+        self.chunks.get(&coord).map(ColliderSlot::get_or_build)
+    }
+
+    #[must_use]
+    pub fn built_bvh_count(&self) -> usize {
+        self.chunks
+            .values()
+            .filter(|slot| slot.bvh.get().is_some())
+            .count()
     }
 
     #[must_use]
@@ -479,13 +551,29 @@ impl WorldCollider {
                             continue;
                         }
                         tested.push(coord);
-                        if let Some(collider) = self.chunks.get(&coord)
-                            && let Some(hit) =
+                        if let Some(slot) = self.chunks.get(&coord) {
+                            let ro = world_m_to_local_vox(coord, origin_m);
+                            let best_t_vox = best_dist * INV_VOXEL_SIZE;
+                            if ray_aabb(
+                                ro,
+                                dir,
+                                inv_dir,
+                                [-CHUNK_PAD_VOX; 3],
+                                [CHUNK_EDGE as f32 + CHUNK_PAD_VOX; 3],
+                                best_t_vox,
+                            )
+                            .is_none()
+                            {
+                                continue;
+                            }
+                            let collider = slot.get_or_build();
+                            if let Some(hit) =
                                 collider.raycast_local(coord, origin_m, dir, inv_dir, best_dist)
-                            && hit.distance < best_dist
-                        {
-                            best_dist = hit.distance;
-                            best_hit = Some(hit);
+                                && hit.distance < best_dist
+                            {
+                                best_dist = hit.distance;
+                                best_hit = Some(hit);
+                            }
                         }
                     }
                 }
@@ -671,9 +759,10 @@ impl WorldCollider {
             for cy in min_c[1]..=max_c[1] {
                 for cx in min_c[0]..=max_c[0] {
                     let coord = ChunkCoord::new(cx, cy, cz);
-                    let Some(collider) = self.chunks.get(&coord) else {
+                    let Some(slot) = self.chunks.get(&coord) else {
                         continue;
                     };
+                    let collider = slot.get_or_build();
                     let lmin = world_m_to_local_vox(coord, qmin);
                     let lmax = world_m_to_local_vox(coord, qmax);
                     let ox = coord.x as f64 * f64::from(CHUNK_SIZE_METERS);
@@ -1281,5 +1370,47 @@ mod tests {
         assert_eq!(hit.normal, [0.0, 1.0, 0.0]);
         assert_eq!(hit.hit_voxel, [4, 5, 6]);
         assert_eq!(hit.place_voxel, [4, 6, 6]);
+    }
+
+    #[test]
+    fn lazy_bvh_builds_only_for_touched_chunks_and_resets_on_upsert_or_remove() {
+        let mut edit = ChunkData::uniform(VoxelSample::AIR).edit();
+        edit.set_block(LocalPos::new(16, 16, 16).unwrap().index(), BlockId(1));
+        let chunk = edit.finish();
+        let mut scratch = SurfaceScratch::default();
+        let geom = Arc::new(extract_surface(
+            &ChunkNeighborhood::new(&chunk),
+            &mut scratch,
+        ));
+
+        let mut world = WorldCollider::new();
+        let c0 = ChunkCoord::new(0, 0, 0);
+        let c1 = ChunkCoord::new(3, 0, 0);
+        let c2 = ChunkCoord::new(0, 3, 0);
+        world.upsert(c0, Arc::clone(&geom));
+        world.upsert(c1, Arc::clone(&geom));
+        world.upsert(c2, Arc::clone(&geom));
+        assert_eq!(world.len(), 3);
+        assert_eq!(world.built_bvh_count(), 0);
+
+        // 射线仅穿过 c0：只懒建 c0 的 BVH，未触及的 c1/c2 保持零构建。
+        let hit = world
+            .raycast([8.25, 12.0, 8.25], [0.0, -1.0, 0.0], 8.0)
+            .expect("应命中 c0 内硬方块");
+        assert!(hit.is_block);
+        assert_eq!(world.built_bvh_count(), 1);
+
+        // 替换 c0 几何体后立即重置其懒建槽位，不再沿用旧 BVH。
+        world.upsert(c0, Arc::clone(&geom));
+        assert_eq!(world.built_bvh_count(), 0);
+
+        // 胶囊重叠仅触及 c1：只懒建 c1 的 BVH。
+        let (push, _) = world.resolve_capsule_overlaps([56.25, 8.3, 8.25], [56.25, 9.5, 8.25], 0.3);
+        assert!(push[1] > 0.0);
+        assert_eq!(world.built_bvh_count(), 1);
+
+        assert!(world.remove(c1).is_some());
+        assert_eq!(world.built_bvh_count(), 0);
+        assert_eq!(world.len(), 2);
     }
 }

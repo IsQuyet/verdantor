@@ -12,15 +12,13 @@ use rayon::prelude::*;
 use voxel::{BlockId, CHUNK_VOLUME, ChunkCoord, ChunkData, LocalPos, NaturalId};
 
 use crate::{
-    collision::{ChunkCollider, WorldCollider},
+    collision::{ColliderSlot, WorldCollider},
     edit::{self, EditOutcome},
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
     worldgen::{TerrainGenerator, WorldgenScratch},
 };
 
 const LOD_SKIRT_DEPTH: f32 = 0.75;
-const NEAR_COLLIDER_RADIUS: i64 = 3;
-const NEAR_COLLIDER_HYSTERESIS: i64 = 1;
 
 thread_local! {
     static GEN_SCRATCH: RefCell<WorldgenScratch> = RefCell::new(WorldgenScratch::default());
@@ -82,7 +80,6 @@ enum WorkerDone {
         coord: ChunkCoord,
         ticket: u64,
         geometry: Option<Arc<SurfaceGeometry>>,
-        collider: Option<ChunkCollider>,
     },
     LodMesh {
         coord: LodCoord,
@@ -166,6 +163,34 @@ impl AxisBox {
             }
         }
     }
+
+    #[inline]
+    fn for_each_outside(self, skip: Self, mut f: impl FnMut(ChunkCoord)) {
+        if !self.overlaps_box(skip) {
+            self.for_each(f);
+            return;
+        }
+        for z in self.min[2]..=self.max[2] {
+            let z_in = z >= skip.min[2] && z <= skip.max[2];
+            for y in self.min[1]..=self.max[1] {
+                let zy_in = z_in && y >= skip.min[1] && y <= skip.max[1];
+                if zy_in {
+                    let left_end = skip.min[0].min(self.max[0].saturating_add(1));
+                    for x in self.min[0]..left_end {
+                        f(ChunkCoord::new(x, y, z));
+                    }
+                    let right_start = skip.max[0].saturating_add(1).max(self.min[0]);
+                    for x in right_start..=self.max[0] {
+                        f(ChunkCoord::new(x, y, z));
+                    }
+                } else {
+                    for x in self.min[0]..=self.max[0] {
+                        f(ChunkCoord::new(x, y, z));
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +213,28 @@ impl LevelBox {
             }
         });
     }
+
+    /// 仅遍历属于 `self` 但不属于 `other` 的差集坐标（与 `self` 全扫结果完全一致，避免共享内部无效遍历）。
+    #[inline]
+    fn for_each_diff(self, other: Self, mut f: impl FnMut(ChunkCoord)) {
+        self.outer.for_each_outside(other.outer, |c| {
+            if !matches!(self.hole, Some(h) if h.contains(c)) {
+                f(c);
+            }
+        });
+        if let Some(other_hole) = other.hole {
+            let visit = |c| {
+                if other.outer.contains(c) && self.contains(c) {
+                    f(c);
+                }
+            };
+            if let Some(self_hole) = self.hole {
+                other_hole.for_each_outside(self_hole, visit);
+            } else {
+                other_hole.for_each(visit);
+            }
+        }
+    }
 }
 
 /// 单一权威内存驻留与 Rayon 异步流式加载/构网调度器（L0–L3 同心分层 LOD）。
@@ -209,15 +256,13 @@ pub struct WorldStreamer {
     in_flight_mesh: HashMap<ChunkCoord, u64>,
     pending_lod: Vec<(i128, LodCoord)>,
     in_flight_lod: HashMap<LodCoord, u64>,
-    delivered: HashSet<LodCoord>,
-    delivered_counts: [usize; LOD_LEVEL_COUNT],
+    delivered: [HashSet<ChunkCoord>; LOD_LEVEL_COUNT],
     staged_meshes: HashMap<LodCoord, Arc<SurfaceGeometry>>,
-    staged_colliders: HashMap<LodCoord, ChunkCollider>,
-    l0_meshes: HashMap<ChunkCoord, Arc<SurfaceGeometry>>,
     stale_delivered: HashSet<LodCoord>,
     priority_events: Vec<WorldEvent>,
     pending_events: Vec<WorldEvent>,
     collider: WorldCollider,
+    dropped_colliders: Vec<ColliderSlot>,
     empty_geometry: Arc<SurfaceGeometry>,
     done_tx: Sender<WorkerDone>,
     done_rx: Receiver<WorkerDone>,
@@ -250,15 +295,13 @@ impl WorldStreamer {
             in_flight_mesh: HashMap::new(),
             pending_lod: Vec::new(),
             in_flight_lod: HashMap::new(),
-            delivered: HashSet::new(),
-            delivered_counts: [0; LOD_LEVEL_COUNT],
+            delivered: std::array::from_fn(|_| HashSet::new()),
             staged_meshes: HashMap::new(),
-            staged_colliders: HashMap::new(),
-            l0_meshes: HashMap::new(),
             stale_delivered: HashSet::new(),
             priority_events: Vec::new(),
             pending_events: Vec::new(),
             collider: WorldCollider::new(),
+            dropped_colliders: Vec::new(),
             empty_geometry: Arc::new(SurfaceGeometry::default()),
             done_tx,
             done_rx,
@@ -377,63 +420,39 @@ impl WorldStreamer {
             if !self.chunks.contains_key(&coord) {
                 continue;
             }
-            if self.focus.is_some() && !self.is_desired(lod) && !self.delivered.contains(&lod) {
+            if self.focus.is_some() && !self.is_desired(lod) && !self.is_delivered(lod) {
                 continue;
             }
             self.in_flight_mesh.remove(&coord);
             self.needs_mesh.remove(&coord);
             self.ready_mesh.remove(&coord);
             self.staged_meshes.remove(&lod);
-            self.staged_colliders.remove(&lod);
             targets.push(coord);
         }
         if targets.is_empty() {
             return Vec::new();
         }
 
-        let built: Vec<(ChunkCoord, Arc<SurfaceGeometry>, Option<ChunkCollider>)> = if targets.len()
-            == 1
-        {
+        let built: Vec<(ChunkCoord, Arc<SurfaceGeometry>)> = if targets.len() == 1 {
             let coord = targets[0];
             let slots = self.collect_neighborhood_arcs(coord);
-            let build_col = is_near_focus(self.focus, coord, NEAR_COLLIDER_RADIUS)
-                || self.collider.get(coord).is_some();
-            vec![build_l0_mesh_and_collider(
-                coord,
-                &slots,
-                &self.empty_geometry,
-                build_col,
-            )]
+            vec![build_l0_mesh(coord, &slots, &self.empty_geometry)]
         } else {
-            struct RebuildJob {
-                coord: ChunkCoord,
-                slots: [Option<Arc<ChunkData>>; 27],
-                need_col: bool,
-            }
-            let focus = self.focus;
-            let jobs: Vec<RebuildJob> = targets
+            let jobs: Vec<(ChunkCoord, [Option<Arc<ChunkData>>; 27])> = targets
                 .iter()
-                .map(|&coord| RebuildJob {
-                    coord,
-                    slots: self.collect_neighborhood_arcs(coord),
-                    need_col: is_near_focus(focus, coord, NEAR_COLLIDER_RADIUS)
-                        || self.collider.get(coord).is_some(),
-                })
+                .map(|&coord| (coord, self.collect_neighborhood_arcs(coord)))
                 .collect();
             let empty = &self.empty_geometry;
             jobs.into_par_iter()
-                .map(|job| build_l0_mesh_and_collider(job.coord, &job.slots, empty, job.need_col))
+                .map(|(coord, slots)| build_l0_mesh(coord, &slots, empty))
                 .collect()
         };
 
         let mut updated_meshes = Vec::with_capacity(built.len());
-        for (coord, geom, col) in built {
+        for (coord, geom) in built {
             let lod = LodCoord::l0(coord);
             if let Some(anc) = self.find_delivered_ancestor(lod) {
                 self.staged_meshes.insert(lod, Arc::clone(&geom));
-                if let Some(c) = col {
-                    self.staged_colliders.insert(lod, c);
-                }
                 if self.are_desired_descendants_ready(anc) {
                     let mut priority = std::mem::take(&mut self.priority_events);
                     self.release_refinement(anc, &mut priority);
@@ -444,13 +463,14 @@ impl WorldStreamer {
                 self.stale_delivered.remove(&lod);
                 self.insert_delivered(lod);
                 if geom.is_empty() {
-                    self.l0_meshes.remove(&coord);
-                    self.collider.remove(coord);
+                    self.collider
+                        .remove_deferred(coord, &mut self.dropped_colliders);
                 } else {
-                    self.l0_meshes.insert(coord, Arc::clone(&geom));
-                    if let Some(c) = col {
-                        self.collider.insert_collider(coord, c);
-                    }
+                    self.collider.upsert_deferred(
+                        coord,
+                        Arc::clone(&geom),
+                        &mut self.dropped_colliders,
+                    );
                 }
                 self.priority_events.retain(
                     |ev| !matches!(ev, WorldEvent::MeshReady { coord: c, .. } if *c == lod),
@@ -469,10 +489,9 @@ impl WorldStreamer {
             updated_meshes.push((lod, geom));
         }
 
+        self.flush_dropped_colliders();
         updated_meshes
     }
-
-    #[must_use]
     pub fn chunk(&self, coord: ChunkCoord) -> Option<&Arc<ChunkData>> {
         self.chunks.get(&coord)
     }
@@ -524,7 +543,7 @@ impl WorldStreamer {
             in_flight_mesh: self.in_flight_mesh.len() + self.in_flight_lod.len(),
             total_chunk_bytes: self.total_chunk_bytes,
             bytes_per_voxel,
-            lod_chunks: self.delivered_counts,
+            lod_chunks: std::array::from_fn(|i| self.delivered[i].len()),
         }
     }
 
@@ -588,10 +607,27 @@ impl WorldStreamer {
                     self.needs_mesh.remove(&coord);
                     self.ready_mesh.remove(&coord);
                     self.staged_meshes.remove(&lod);
-                    self.staged_colliders.remove(&lod);
                     self.stale_delivered.remove(&lod);
                     if self.remove_delivered(lod) {
                         self.emit_mesh_unloaded_pending(lod);
+                    }
+                }
+            }
+        } else if let Some(prev_l0) = prev_boxes[0]
+            .filter(|_| self.config.max_lod > 0)
+            .map(|b| b.outer)
+        {
+            if prev_l0 != l0_data_keep {
+                let mut to_unload = Vec::new();
+                prev_l0.for_each_outside(l0_data_keep, |coord| {
+                    if self.chunks.contains_key(&coord) {
+                        to_unload.push(coord);
+                    }
+                });
+                dropped_chunks.reserve(to_unload.len());
+                for coord in to_unload {
+                    if let Some(prev) = self.remove_chunk(coord) {
+                        dropped_chunks.push(prev);
                     }
                 }
             }
@@ -627,29 +663,75 @@ impl WorldStreamer {
             .retain(|&lod, _| is_desired_in(desired_boxes, lod));
         self.staged_meshes
             .retain(|&lod, _| is_desired_in(desired_boxes, lod));
-        self.staged_colliders
-            .retain(|&lod, _| self.staged_meshes.contains_key(&lod));
 
-        // 审查不再属于目标区的已交付区块：
+        // 审查不再属于目标区的已交付区块（按层只扫描离开前一次活跃盒的差集与既有 stale_delivered）：
         // - 若存在目标祖先（粗化）或与目标区重叠的粗块（细化），保留在 stale_delivered 中等待原位原子替换；
         // - M1 滞回圈内保留；
         // - 否则已完全离开视距，立即卸载。
         let mut immediate_unloads = Vec::new();
-        let delivered_snapshot: Vec<LodCoord> = self.delivered.iter().copied().collect();
-        for lod in delivered_snapshot {
-            if is_desired_in(&self.desired_boxes, lod) {
+        if !self.stale_delivered.is_empty() {
+            let mut drop_stale = Vec::new();
+            for &lod in &self.stale_delivered {
+                if !self.is_delivered(lod) || is_desired_in(&self.desired_boxes, lod) {
+                    drop_stale.push(lod);
+                    continue;
+                }
+                let has_replacement = find_desired_ancestor_in(&self.desired_boxes, max_lod, lod)
+                    .is_some()
+                    || (lod.level > 0 && self.overlaps_desired_space(lod));
+                if !has_replacement {
+                    drop_stale.push(lod);
+                    immediate_unloads.push(lod);
+                }
+            }
+            for lod in drop_stale {
+                self.stale_delivered.remove(&lod);
+            }
+        }
+        for (lvl, &prev_opt) in prev_boxes.iter().enumerate().take(max_lod as usize + 1) {
+            if prev_opt == self.desired_boxes[lvl] {
                 continue;
             }
-            if max_lod == 0 && lod.level == 0 && l0_data_keep.contains(lod.coord) {
-                continue;
-            }
-            let has_replacement = find_desired_ancestor_in(&self.desired_boxes, max_lod, lod)
-                .is_some()
-                || (lod.level > 0 && self.overlaps_desired_space(lod));
-            if has_replacement {
-                self.stale_delivered.insert(lod);
+            let level = lvl as u8;
+            let desired_opt = self.desired_boxes[lvl];
+            if max_lod > 0
+                && let (Some(prev_box), Some(new_box)) = (prev_opt, desired_opt)
+            {
+                let mut exited = Vec::new();
+                prev_box.for_each_diff(new_box, |coord| {
+                    if self.delivered[lvl].contains(&coord) {
+                        exited.push(coord);
+                    }
+                });
+                for coord in exited {
+                    let lod = LodCoord::new(level, coord);
+                    let has_replacement =
+                        find_desired_ancestor_in(&self.desired_boxes, max_lod, lod).is_some()
+                            || (level > 0 && self.overlaps_desired_space(lod));
+                    if has_replacement {
+                        self.stale_delivered.insert(lod);
+                    } else {
+                        immediate_unloads.push(lod);
+                    }
+                }
             } else {
-                immediate_unloads.push(lod);
+                for &coord in &self.delivered[lvl] {
+                    if desired_opt.is_some_and(|b| b.contains(coord)) {
+                        continue;
+                    }
+                    if max_lod == 0 && level == 0 && l0_data_keep.contains(coord) {
+                        continue;
+                    }
+                    let lod = LodCoord::new(level, coord);
+                    let has_replacement =
+                        find_desired_ancestor_in(&self.desired_boxes, max_lod, lod).is_some()
+                            || (level > 0 && self.overlaps_desired_space(lod));
+                    if has_replacement {
+                        self.stale_delivered.insert(lod);
+                    } else {
+                        immediate_unloads.push(lod);
+                    }
+                }
             }
         }
         for lod in immediate_unloads {
@@ -657,19 +739,6 @@ impl WorldStreamer {
             if self.remove_delivered(lod) {
                 self.emit_mesh_unloaded_pending(lod);
             }
-        }
-        let mut drop_stale = Vec::new();
-        for &lod in &self.stale_delivered {
-            let keep = self.delivered.contains(&lod)
-                && !is_desired_in(&self.desired_boxes, lod)
-                && (find_desired_ancestor_in(&self.desired_boxes, max_lod, lod).is_some()
-                    || (lod.level > 0 && self.overlaps_desired_space(lod)));
-            if !keep {
-                drop_stale.push(lod);
-            }
-        }
-        for lod in drop_stale {
-            self.stale_delivered.remove(&lod);
         }
 
         // 刷新 L0 区域内待构网与待生成队列。
@@ -682,7 +751,7 @@ impl WorldStreamer {
         let desired_boxes = &self.desired_boxes;
         self.pending_lod.retain_mut(|(dist2, lod)| {
             if is_desired_in(desired_boxes, *lod)
-                && !delivered.contains(lod)
+                && !delivered[lod.level as usize].contains(&lod.coord)
                 && !staged_meshes.contains_key(lod)
                 && !in_flight_lod.contains_key(lod)
             {
@@ -692,39 +761,53 @@ impl WorldStreamer {
                 false
             }
         });
-        let queued_lod: HashSet<LodCoord> = self.pending_lod.iter().map(|&(_, l)| l).collect();
-        for level in 1..=self.config.max_lod {
-            let Some(new_box) = new_boxes[level as usize] else {
-                continue;
-            };
-            let prev_opt = prev_boxes[level as usize];
-            if prev_opt == Some(new_box) {
-                continue;
-            }
-            new_box.for_each(|coord| {
-                let lod = LodCoord::new(level, coord);
-                if !self.delivered.contains(&lod)
-                    && !self.staged_meshes.contains_key(&lod)
-                    && !self.in_flight_lod.contains_key(&lod)
-                    && !queued_lod.contains(&lod)
-                {
-                    self.pending_lod.push((world_distance_sq(center, lod), lod));
+        let any_lod_box_changed = (1..=self.config.max_lod).any(|lvl| {
+            let i = lvl as usize;
+            new_boxes[i].is_some() && prev_boxes[i] != new_boxes[i]
+        });
+        if any_lod_box_changed {
+            let queued_lod: HashSet<LodCoord> = self.pending_lod.iter().map(|&(_, l)| l).collect();
+            for level in 1..=self.config.max_lod {
+                let Some(new_box) = new_boxes[level as usize] else {
+                    continue;
+                };
+                let prev_opt = prev_boxes[level as usize];
+                if prev_opt == Some(new_box) {
+                    continue;
                 }
-            });
+                let visit_lod = |coord| {
+                    let lod = LodCoord::new(level, coord);
+                    if !self.is_delivered(lod)
+                        && !self.staged_meshes.contains_key(&lod)
+                        && !self.in_flight_lod.contains_key(&lod)
+                        && !queued_lod.contains(&lod)
+                    {
+                        self.pending_lod.push((world_distance_sq(center, lod), lod));
+                    }
+                };
+                if let Some(prev_box) = prev_opt {
+                    new_box.for_each_diff(prev_box, visit_lod);
+                } else {
+                    new_box.for_each(visit_lod);
+                }
+            }
         }
 
         // 降序排列，使 pop() 始终弹出距焦点最近的区块。
-        self.pending_gen
-            .sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
-        self.pending_lod
-            .sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
+        if !self.pending_gen.is_empty() {
+            self.pending_gen
+                .sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
+        }
+        if !self.pending_lod.is_empty() {
+            self.pending_lod
+                .sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
+        }
 
         let mut flushed = std::mem::take(&mut self.pending_events);
         self.flush_ready_transitions(&mut flushed);
         self.pending_events = flushed;
 
-        self.sync_near_field_colliders(center);
-
+        self.flush_dropped_colliders();
         self.dispatch_pending();
     }
 
@@ -768,10 +851,10 @@ impl WorldStreamer {
         });
         let queued_gen: HashSet<ChunkCoord> = self.pending_gen.iter().map(|&(_, c)| c).collect();
 
-        l0_box.for_each(|coord| {
+        let visit_l0 = |coord| {
             let lod = LodCoord::l0(coord);
             if self.chunks.contains_key(&coord) {
-                if !self.delivered.contains(&lod)
+                if !self.is_delivered(lod)
                     && !self.staged_meshes.contains_key(&lod)
                     && !self.in_flight_mesh.contains_key(&coord)
                 {
@@ -780,7 +863,12 @@ impl WorldStreamer {
             } else if !self.in_flight_gen.contains_key(&coord) && !queued_gen.contains(&coord) {
                 self.pending_gen.push((distance_sq(center, coord), coord));
             }
-        });
+        };
+        if let Some(prev_box) = prev_l0 {
+            l0_box.for_each_outside(prev_box, visit_l0);
+        } else {
+            l0_box.for_each(visit_l0);
+        }
     }
 
     /// 非阻塞收集已完成区块与网格事件，并继续补齐后台在途任务。
@@ -791,9 +879,14 @@ impl WorldStreamer {
         if !self.pending_events.is_empty() {
             events.append(&mut self.pending_events);
         }
+        let mut need_transition_flush = false;
         while let Ok(done) = self.done_rx.try_recv() {
-            self.handle_done(done, events);
+            need_transition_flush |= self.handle_done(done, events);
         }
+        if need_transition_flush {
+            self.flush_ready_transitions(events);
+        }
+        self.flush_dropped_colliders();
         self.dispatch_pending();
     }
 
@@ -810,15 +903,19 @@ impl WorldStreamer {
             let Ok(done) = self.done_rx.recv() else {
                 break;
             };
-            self.handle_done(done, events);
+            let mut need_transition_flush = self.handle_done(done, events);
             while let Ok(more) = self.done_rx.try_recv() {
-                self.handle_done(more, events);
+                need_transition_flush |= self.handle_done(more, events);
             }
+            if need_transition_flush {
+                self.flush_ready_transitions(events);
+            }
+            self.flush_dropped_colliders();
             self.dispatch_pending();
         }
     }
 
-    fn handle_done(&mut self, done: WorkerDone, events: &mut Vec<WorldEvent>) {
+    fn handle_done(&mut self, done: WorkerDone, events: &mut Vec<WorldEvent>) -> bool {
         match done {
             WorkerDone::Gen {
                 coord,
@@ -826,11 +923,11 @@ impl WorldStreamer {
                 data,
             } => {
                 if self.in_flight_gen.get(&coord) != Some(&ticket) {
-                    return;
+                    return false;
                 }
                 self.in_flight_gen.remove(&coord);
                 let Some((center, load_radius)) = self.focus else {
-                    return;
+                    return false;
                 };
                 let l0_box = self.desired_boxes[0].expect("L0 盒体存在").outer;
                 let keep = if self.config.max_lod == 0 {
@@ -842,7 +939,7 @@ impl WorldStreamer {
                     l0_box
                 };
                 if !keep.contains(coord) {
-                    return;
+                    return false;
                 }
 
                 self.insert_chunk(coord, Arc::new(data));
@@ -867,23 +964,23 @@ impl WorldStreamer {
                         }
                     }
                 }
+                false
             }
             WorkerDone::Mesh {
                 coord,
                 ticket,
                 geometry,
-                collider,
             } => {
                 if self.in_flight_mesh.get(&coord) != Some(&ticket) {
-                    return;
+                    return false;
                 }
                 self.in_flight_mesh.remove(&coord);
                 let lod = LodCoord::l0(coord);
                 if !self.chunks.contains_key(&coord) || !self.is_desired(lod) {
-                    return;
+                    return false;
                 }
                 let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
-                self.deliver_mesh(lod, geom, collider, events);
+                self.deliver_mesh(lod, geom, events)
             }
             WorkerDone::LodMesh {
                 coord,
@@ -891,14 +988,14 @@ impl WorldStreamer {
                 geometry,
             } => {
                 if self.in_flight_lod.get(&coord) != Some(&ticket) {
-                    return;
+                    return false;
                 }
                 self.in_flight_lod.remove(&coord);
                 if !self.is_desired(coord) {
-                    return;
+                    return false;
                 }
                 let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
-                self.deliver_mesh(coord, geom, None, events);
+                self.deliver_mesh(coord, geom, events)
             }
         }
     }
@@ -907,74 +1004,75 @@ impl WorldStreamer {
         &mut self,
         lod: LodCoord,
         geom: Arc<SurfaceGeometry>,
-        collider: Option<ChunkCollider>,
         events: &mut Vec<WorldEvent>,
-    ) {
+    ) -> bool {
         if let Some(anc) = self.find_delivered_ancestor(lod) {
             self.staged_meshes.insert(lod, geom);
-            if let Some(col) = collider {
-                self.staged_colliders.insert(lod, col);
-            } else {
-                self.staged_colliders.remove(&lod);
-            }
             if self.are_desired_descendants_ready(anc) {
                 self.release_refinement(anc, events);
-                self.flush_ready_transitions(events);
+                return true;
             }
+            false
         } else {
             self.staged_meshes.remove(&lod);
-            self.staged_colliders.remove(&lod);
             self.stale_delivered.remove(&lod);
             self.insert_delivered(lod);
-            self.push_mesh_ready_event(lod, geom, collider, events);
+            self.push_mesh_ready_event(lod, geom, events);
             self.unload_stale_descendants(lod, events);
+            false
         }
     }
 
     fn flush_ready_transitions(&mut self, events: &mut Vec<WorldEvent>) {
+        if self.staged_meshes.is_empty() && self.stale_delivered.is_empty() {
+            return;
+        }
         loop {
             let mut progressed = false;
 
-            let ready_staged: Vec<LodCoord> = self
-                .staged_meshes
-                .keys()
-                .copied()
-                .filter(|&lod| self.find_delivered_ancestor(lod).is_none())
-                .collect();
-            for lod in ready_staged {
-                if let Some(geom) = self.staged_meshes.remove(&lod) {
-                    let collider = self.staged_colliders.remove(&lod);
-                    self.stale_delivered.remove(&lod);
-                    self.insert_delivered(lod);
-                    self.push_mesh_ready_event(lod, geom, collider, events);
-                    self.unload_stale_descendants(lod, events);
-                    progressed = true;
+            if !self.staged_meshes.is_empty() {
+                let ready_staged: Vec<LodCoord> = self
+                    .staged_meshes
+                    .keys()
+                    .copied()
+                    .filter(|&lod| self.find_delivered_ancestor(lod).is_none())
+                    .collect();
+                for lod in ready_staged {
+                    if let Some(geom) = self.staged_meshes.remove(&lod) {
+                        self.stale_delivered.remove(&lod);
+                        self.insert_delivered(lod);
+                        self.push_mesh_ready_event(lod, geom, events);
+                        self.unload_stale_descendants(lod, events);
+                        progressed = true;
+                    }
                 }
             }
 
-            let stale_snapshot: Vec<LodCoord> = self.stale_delivered.iter().copied().collect();
-            for stale in stale_snapshot {
-                if !self.stale_delivered.contains(&stale) {
-                    continue;
-                }
-                if let Some(anc) = self.find_desired_ancestor(stale) {
-                    if self.delivered.contains(&anc) {
+            if !self.stale_delivered.is_empty() {
+                let stale_snapshot: Vec<LodCoord> = self.stale_delivered.iter().copied().collect();
+                for stale in stale_snapshot {
+                    if !self.stale_delivered.contains(&stale) {
+                        continue;
+                    }
+                    if let Some(anc) = self.find_desired_ancestor(stale) {
+                        if self.is_delivered(anc) {
+                            self.stale_delivered.remove(&stale);
+                            if self.remove_delivered(stale) {
+                                self.push_mesh_unloaded_event(stale, events);
+                                progressed = true;
+                            }
+                        }
+                    } else if stale.level > 0 && self.overlaps_desired_space(stale) {
+                        if self.are_desired_descendants_ready(stale) {
+                            self.release_refinement(stale, events);
+                            progressed = true;
+                        }
+                    } else {
                         self.stale_delivered.remove(&stale);
                         if self.remove_delivered(stale) {
                             self.push_mesh_unloaded_event(stale, events);
                             progressed = true;
                         }
-                    }
-                } else if stale.level > 0 && self.overlaps_desired_space(stale) {
-                    if self.are_desired_descendants_ready(stale) {
-                        self.release_refinement(stale, events);
-                        progressed = true;
-                    }
-                } else {
-                    self.stale_delivered.remove(&stale);
-                    if self.remove_delivered(stale) {
-                        self.push_mesh_unloaded_event(stale, events);
-                        progressed = true;
                     }
                 }
             }
@@ -996,10 +1094,9 @@ impl WorldStreamer {
     fn release_staged_descendants(&mut self, lod: LodCoord, events: &mut Vec<WorldEvent>) {
         if self.is_desired(lod) {
             if let Some(geom) = self.staged_meshes.remove(&lod) {
-                let collider = self.staged_colliders.remove(&lod);
                 self.stale_delivered.remove(&lod);
                 self.insert_delivered(lod);
-                self.push_mesh_ready_event(lod, geom, collider, events);
+                self.push_mesh_ready_event(lod, geom, events);
                 self.unload_stale_descendants(lod, events);
             }
             return;
@@ -1014,6 +1111,14 @@ impl WorldStreamer {
 
     fn unload_stale_descendants(&mut self, anc: LodCoord, events: &mut Vec<WorldEvent>) {
         if self.stale_delivered.is_empty() || anc.level == 0 {
+            return;
+        }
+        if anc.level == 1 {
+            for child in anc.children() {
+                if self.stale_delivered.remove(&child) && self.remove_delivered(child) {
+                    self.push_mesh_unloaded_event(child, events);
+                }
+            }
             return;
         }
         let descendants: Vec<LodCoord> = self
@@ -1034,24 +1139,18 @@ impl WorldStreamer {
         &mut self,
         lod: LodCoord,
         geom: Arc<SurfaceGeometry>,
-        collider: Option<ChunkCollider>,
         events: &mut Vec<WorldEvent>,
     ) {
         if lod.level == 0 {
             if geom.is_empty() {
-                self.l0_meshes.remove(&lod.coord);
-                self.collider.remove(lod.coord);
+                self.collider
+                    .remove_deferred(lod.coord, &mut self.dropped_colliders);
             } else {
-                self.l0_meshes.insert(lod.coord, Arc::clone(&geom));
-                if is_near_focus(self.focus, lod.coord, NEAR_COLLIDER_RADIUS) {
-                    if let Some(col) = collider {
-                        self.collider.insert_collider(lod.coord, col);
-                    } else {
-                        self.collider.upsert(lod.coord, Arc::clone(&geom));
-                    }
-                } else {
-                    self.collider.remove(lod.coord);
-                }
+                self.collider.upsert_deferred(
+                    lod.coord,
+                    Arc::clone(&geom),
+                    &mut self.dropped_colliders,
+                );
             }
         }
         events.push(WorldEvent::MeshReady {
@@ -1062,61 +1161,35 @@ impl WorldStreamer {
 
     fn push_mesh_unloaded_event(&mut self, lod: LodCoord, events: &mut Vec<WorldEvent>) {
         if lod.level == 0 {
-            self.l0_meshes.remove(&lod.coord);
-            self.collider.remove(lod.coord);
+            self.collider
+                .remove_deferred(lod.coord, &mut self.dropped_colliders);
         }
         events.push(WorldEvent::MeshUnloaded(lod));
     }
 
     fn emit_mesh_unloaded_pending(&mut self, lod: LodCoord) {
         if lod.level == 0 {
-            self.l0_meshes.remove(&lod.coord);
-            self.collider.remove(lod.coord);
+            self.collider
+                .remove_deferred(lod.coord, &mut self.dropped_colliders);
         }
         self.pending_events.push(WorldEvent::MeshUnloaded(lod));
     }
 
-    fn sync_near_field_colliders(&mut self, center: ChunkCoord) {
-        let keep_r = NEAR_COLLIDER_RADIUS + NEAR_COLLIDER_HYSTERESIS;
-        self.collider
-            .retain(|coord| max_axis_delta(center, coord) <= i128::from(keep_r));
-
-        let mut to_build: Vec<(ChunkCoord, Arc<SurfaceGeometry>)> = Vec::new();
-        for dz in -NEAR_COLLIDER_RADIUS..=NEAR_COLLIDER_RADIUS {
-            for dy in -NEAR_COLLIDER_RADIUS..=NEAR_COLLIDER_RADIUS {
-                for dx in -NEAR_COLLIDER_RADIUS..=NEAR_COLLIDER_RADIUS {
-                    let Some(coord) = center.offset(dx, dy, dz) else {
-                        continue;
-                    };
-                    if self.collider.get(coord).is_none()
-                        && let Some(geom) = self.l0_meshes.get(&coord)
-                        && !geom.is_empty()
-                    {
-                        to_build.push((coord, Arc::clone(geom)));
-                    }
-                }
-            }
-        }
-        if to_build.is_empty() {
+    fn flush_dropped_colliders(&mut self) {
+        if self.dropped_colliders.is_empty() {
             return;
         }
-        if to_build.len() == 1 {
-            let (coord, geom) = to_build.pop().expect("len == 1");
-            self.collider.upsert(coord, geom);
+        if self.dropped_colliders.len() >= 4 {
+            let batch = std::mem::take(&mut self.dropped_colliders);
+            rayon::spawn(move || drop(batch));
         } else {
-            let built: Vec<(ChunkCoord, ChunkCollider)> = to_build
-                .into_par_iter()
-                .map(|(coord, geom)| (coord, ChunkCollider::new(geom)))
-                .collect();
-            for (coord, col) in built {
-                self.collider.insert_collider(coord, col);
-            }
+            self.dropped_colliders.clear();
         }
     }
 
     fn are_desired_descendants_ready(&self, lod: LodCoord) -> bool {
         if self.is_desired(lod) {
-            return self.delivered.contains(&lod) || self.staged_meshes.contains_key(&lod);
+            return self.is_delivered(lod) || self.staged_meshes.contains_key(&lod);
         }
         if lod.level == 0 || !self.overlaps_desired_space(lod) {
             return true;
@@ -1209,8 +1282,15 @@ impl WorldStreamer {
             return;
         }
 
-        // L0 优先占槽，剩余构网并发槽立即用于 L1–L3，兼顾近景低延迟与远景吞吐。
-        let l0_budget = mesh_slots.min(self.ready_mesh.len());
+        // L0 优先占槽；若存在待粗化/远景 LOD 队列则为其保底 2 槽，避免大视距移动时远景粗化被 L0 饿死。
+        let lod_reserve = if !self.pending_lod.is_empty() && mesh_slots >= 4 {
+            2
+        } else {
+            0
+        };
+        let l0_budget = mesh_slots
+            .saturating_sub(lod_reserve)
+            .min(self.ready_mesh.len());
         if l0_budget > 0 {
             let mut ready: Vec<(i128, ChunkCoord)> = self
                 .ready_mesh
@@ -1234,16 +1314,13 @@ impl WorldStreamer {
                 let slots = self.collect_neighborhood_arcs(coord);
                 let tx = self.done_tx.clone();
                 let empty = Arc::clone(&self.empty_geometry);
-                let need_col = is_near_focus(self.focus, coord, NEAR_COLLIDER_RADIUS);
                 rayon::spawn(move || {
-                    let (_, geom, collider) =
-                        build_l0_mesh_and_collider(coord, &slots, &empty, need_col);
+                    let (_, geom) = build_l0_mesh(coord, &slots, &empty);
                     let geometry = if geom.is_empty() { None } else { Some(geom) };
                     let _ = tx.send(WorkerDone::Mesh {
                         coord,
                         ticket,
                         geometry,
-                        collider,
                     });
                 });
             }
@@ -1256,7 +1333,7 @@ impl WorldStreamer {
                 break;
             };
             if !self.is_desired(coord)
-                || self.delivered.contains(&coord)
+                || self.is_delivered(coord)
                 || self.staged_meshes.contains_key(&coord)
                 || self.in_flight_lod.contains_key(&coord)
             {
@@ -1316,11 +1393,16 @@ impl WorldStreamer {
         is_desired_in(&self.desired_boxes, lod)
     }
 
+    #[inline]
+    fn is_delivered(&self, lod: LodCoord) -> bool {
+        self.delivered[lod.level as usize].contains(&lod.coord)
+    }
+
     fn find_delivered_ancestor(&self, lod: LodCoord) -> Option<LodCoord> {
         let mut cur = lod;
         while cur.level < self.config.max_lod {
             cur = cur.parent();
-            if self.delivered.contains(&cur) {
+            if self.is_delivered(cur) {
                 return Some(cur);
             }
         }
@@ -1332,18 +1414,11 @@ impl WorldStreamer {
     }
 
     fn insert_delivered(&mut self, lod: LodCoord) {
-        if self.delivered.insert(lod) {
-            self.delivered_counts[lod.level as usize] += 1;
-        }
+        self.delivered[lod.level as usize].insert(lod.coord);
     }
 
     fn remove_delivered(&mut self, lod: LodCoord) -> bool {
-        if self.delivered.remove(&lod) {
-            self.delivered_counts[lod.level as usize] -= 1;
-            true
-        } else {
-            false
-        }
+        self.delivered[lod.level as usize].remove(&lod.coord)
     }
 
     fn enqueue_mesh(&mut self, coord: ChunkCoord, l0_box: AxisBox) {
@@ -1575,12 +1650,11 @@ fn extract_chunk_mesh(
     mesher::extract_surface_into(&nb, scratch, out);
 }
 
-fn build_l0_mesh_and_collider(
+fn build_l0_mesh(
     coord: ChunkCoord,
     slots: &[Option<Arc<ChunkData>>; 27],
     empty: &Arc<SurfaceGeometry>,
-    build_collider: bool,
-) -> (ChunkCoord, Arc<SurfaceGeometry>, Option<ChunkCollider>) {
+) -> (ChunkCoord, Arc<SurfaceGeometry>) {
     let geometry = MESH_SCRATCH.with(|cell| {
         let mut out = SurfaceGeometry::default();
         if let Ok(mut scratch) = cell.try_borrow_mut() {
@@ -1592,19 +1666,9 @@ fn build_l0_mesh_and_collider(
         out
     });
     if geometry.is_empty() {
-        (coord, Arc::clone(empty), None)
+        (coord, Arc::clone(empty))
     } else {
-        let geom = Arc::new(geometry);
-        let collider = build_collider.then(|| ChunkCollider::new(Arc::clone(&geom)));
-        (coord, geom, collider)
-    }
-}
-
-#[inline]
-fn is_near_focus(focus: Option<(ChunkCoord, i64)>, coord: ChunkCoord, radius: i64) -> bool {
-    match focus {
-        Some((center, _)) => max_axis_delta(center, coord) <= i128::from(radius),
-        None => true,
+        (coord, Arc::new(geometry))
     }
 }
 
@@ -1944,36 +2008,50 @@ mod tests {
         );
         streamer.update_focus(ChunkCoord::new(0, 0, 0), 2);
         let mut live: HashSet<LodCoord> = HashSet::new();
+        let mut live_non_empty_l0: HashSet<ChunkCoord> = HashSet::new();
 
-        let apply_events = |events: Vec<WorldEvent>, live: &mut HashSet<LodCoord>| {
-            for ev in events {
-                match ev {
-                    WorldEvent::MeshReady { coord, .. } => {
-                        live.insert(coord);
-                    }
-                    WorldEvent::MeshUnloaded(coord) => {
-                        assert!(live.remove(&coord), "不能重复卸载不存在的 {coord:?}");
+        let apply_events =
+            |events: Vec<WorldEvent>,
+             live: &mut HashSet<LodCoord>,
+             live_non_empty_l0: &mut HashSet<ChunkCoord>| {
+                for ev in events {
+                    match ev {
+                        WorldEvent::MeshReady { coord, geometry } => {
+                            live.insert(coord);
+                            if coord.level == 0 {
+                                if geometry.is_empty() {
+                                    live_non_empty_l0.remove(&coord.coord);
+                                } else {
+                                    live_non_empty_l0.insert(coord.coord);
+                                }
+                            }
+                        }
+                        WorldEvent::MeshUnloaded(coord) => {
+                            assert!(live.remove(&coord), "不能重复卸载不存在的 {coord:?}");
+                            if coord.level == 0 {
+                                live_non_empty_l0.remove(&coord.coord);
+                            }
+                        }
                     }
                 }
-            }
-            // 每帧轮询后都不得同时存在覆盖相同空间的已交付父子对。
-            for &node in live.iter() {
-                let mut p = node;
-                while p.level < MAX_LOD_LEVEL {
-                    p = p.parent();
-                    assert!(
-                        !live.contains(&p),
-                        "帧内出现父子双层重叠: child={node:?}, parent={p:?}"
-                    );
+                // 每帧轮询后都不得同时存在覆盖相同空间的已交付父子对。
+                for &node in live.iter() {
+                    let mut p = node;
+                    while p.level < MAX_LOD_LEVEL {
+                        p = p.parent();
+                        assert!(
+                            !live.contains(&p),
+                            "帧内出现父子双层重叠: child={node:?}, parent={p:?}"
+                        );
+                    }
                 }
-            }
-        };
+            };
 
         let mut ev = Vec::new();
         while !streamer.is_idle() {
             ev.clear();
             streamer.poll(&mut ev);
-            apply_events(std::mem::take(&mut ev), &mut live);
+            apply_events(std::mem::take(&mut ev), &mut live, &mut live_non_empty_l0);
             if !streamer.is_idle() {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -2017,7 +2095,7 @@ mod tests {
         while !streamer.is_idle() {
             ev.clear();
             streamer.poll(&mut ev);
-            apply_events(std::mem::take(&mut ev), &mut live);
+            apply_events(std::mem::take(&mut ev), &mut live, &mut live_non_empty_l0);
             verify_no_holes(&live, same_l3_l0);
             if !streamer.is_idle() {
                 std::thread::sleep(Duration::from_millis(1));
@@ -2029,7 +2107,7 @@ mod tests {
             while !streamer.is_idle() {
                 ev.clear();
                 streamer.poll(&mut ev);
-                apply_events(std::mem::take(&mut ev), &mut live);
+                apply_events(std::mem::take(&mut ev), &mut live, &mut live_non_empty_l0);
                 if !streamer.is_idle() {
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -2043,6 +2121,13 @@ mod tests {
             assert!(streamer.stale_delivered.is_empty());
             assert_eq!(live.len(), stats.lod_chunks.iter().sum::<usize>());
             assert_eq!(stats.loaded_chunks, 216);
+            assert_eq!(streamer.collider().len(), live_non_empty_l0.len());
+            assert!(
+                live_non_empty_l0
+                    .iter()
+                    .all(|&c| streamer.collider().contains(c))
+            );
+            assert_eq!(streamer.collider().built_bvh_count(), 0);
         }
     }
 
@@ -2052,6 +2137,8 @@ mod tests {
         let mut streamer = WorldStreamer::new(generator, m1_config(64, 1));
         streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
         let _ = drive_with_timeout(&mut streamer, Duration::from_secs(5));
+        assert!(streamer.collider().len() > 1);
+        assert_eq!(streamer.collider().built_bvh_count(), 0);
 
         // 1. 从空中垂直向下拾取自然地表，得到紧邻地表的放置体素。
         let first_hit = streamer
@@ -2059,6 +2146,8 @@ mod tests {
             .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
             .expect("应击中初始自然地形");
         assert!(!first_hit.is_block);
+        let after_first_ray = streamer.collider().built_bvh_count();
+        assert!(after_first_ray > 0 && after_first_ray < streamer.collider().len());
 
         // 放置单格硬砖后立即被 raycast 命中且 is_block == true，拆除后完全恢复原地形高度。
         let target = first_hit.place_voxel;

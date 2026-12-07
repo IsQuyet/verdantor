@@ -32,8 +32,8 @@ use crate::camera::{CameraState, ClientStep, FlyCamera, ViewConfig, should_rebas
 use crate::material::{SharedTerrainMaterial, TerrainMaterial};
 use crate::mesh_pack::{CHUNK_SIZE_METERS, MeshPackScratch, PackedTerrainMesh, pack_terrain_mesh};
 
-const INTERACTIVE_INSTALL_COUNT_BUDGET: usize = 4;
-const INTERACTIVE_INSTALL_BYTES_BUDGET: usize = 640 * 1024;
+const INTERACTIVE_INSTALL_COUNT_BUDGET: usize = 3;
+const INTERACTIVE_INSTALL_BYTES_BUDGET: usize = 480 * 1024;
 const INTERACTIVE_DESPAWN_CAP: usize = 12;
 const INTERACTIVE_DESPAWN_PRESSURE_CAP: usize = 24;
 const INTERACTIVE_FRAME_BUDGET_MS: f64 = 1.2;
@@ -42,7 +42,7 @@ const INTERACTIVE_MAX_IN_FLIGHT_PACK: usize = 6;
 const INTERACTIVE_MAX_PENDING_INSTALL: usize = 24;
 const COLD_LOAD_INSTALL_BATCH: usize = 128;
 const COLD_LOAD_MAX_IN_FLIGHT_PACK: usize = 64;
-const COLD_LOAD_IN_FLIGHT_GEN_MESH: usize = 128;
+const COLD_LOAD_IN_FLIGHT_GEN_MESH: usize = 224;
 
 thread_local! {
     static PACK_SCRATCH: RefCell<MeshPackScratch> = RefCell::new(MeshPackScratch::default());
@@ -146,6 +146,8 @@ pub struct WorldSyncState {
     superseded: HashMap<LodCoord, InstalledChunk>,
     pending_despawn: VecDeque<PendingDespawn>,
     pending_despawn_bytes: usize,
+    pending_mesh_drops: VecDeque<(Handle<Mesh>, usize)>,
+    prev_heavy_refinement: bool,
     installed: HashMap<LodCoord, InstalledChunk>,
     installed_by_level: [usize; LOD_LEVEL_COUNT],
     candidates: Vec<(i128, LodCoord)>,
@@ -198,6 +200,8 @@ impl WorldSyncState {
             superseded: HashMap::new(),
             pending_despawn: VecDeque::new(),
             pending_despawn_bytes: 0,
+            pending_mesh_drops: VecDeque::new(),
+            prev_heavy_refinement: false,
             installed: HashMap::new(),
             installed_by_level: [0; LOD_LEVEL_COUNT],
             candidates: Vec::with_capacity(512),
@@ -227,7 +231,7 @@ impl WorldSyncState {
     }
 
     pub fn pending_despawn_count(&self) -> usize {
-        self.pending_despawn.len()
+        self.pending_despawn.len() + self.pending_mesh_drops.len()
     }
 
     pub fn superseded_count(&self) -> usize {
@@ -248,6 +252,7 @@ impl WorldSyncState {
             && self.pending_install.is_empty()
             && self.superseded.is_empty()
             && self.pending_despawn.is_empty()
+            && self.pending_mesh_drops.is_empty()
     }
 }
 
@@ -337,8 +342,8 @@ fn drive_world_streaming(
 ) {
     let frame_start = Instant::now();
     let radius_u = env.view_config.radius_chunks.max(1) as usize;
-    let interactive_gen = (radius_u * 2).clamp(12, 32);
-    let interactive_mesh = (radius_u + 4).clamp(10, 16);
+    let interactive_gen = (radius_u + 4).clamp(10, 14);
+    let interactive_mesh = (radius_u + 2).clamp(10, 14);
     let pack_backlog =
         sync.pending_pack.len() + sync.in_flight_pack.len() + sync.pending_install.len();
     let (gen_limit, mesh_limit) = if sync.burst_load_budget {
@@ -437,7 +442,14 @@ fn drive_world_streaming(
         }
     }
 
-    sync.flush_pending_despawns(&mut commands, &mut meshes, frame_start);
+    let despawned = sync.flush_pending_despawns(&mut commands, &mut meshes, frame_start);
+    let immediate_drop_budget = if sync.burst_load_budget {
+        usize::MAX
+    } else if despawned <= 6 {
+        4
+    } else {
+        2
+    };
     sync.install_ready_meshes(
         &mut commands,
         &mut meshes,
@@ -445,6 +457,8 @@ fn drive_world_streaming(
         env.camera_state.anchor,
         focus,
         frame_start,
+        immediate_drop_budget,
+        despawned,
     );
 }
 
@@ -531,11 +545,12 @@ impl WorldSyncState {
         commands: &mut Commands,
         meshes: &mut Assets<Mesh>,
         frame_start: Instant,
-    ) {
+    ) -> usize {
         // 先分帧释放离开视距的旧网格，让 GPU SlabAllocator 优先复用空闲槽位，同时严控主线程帧时间。
+        let total_pending = self.pending_despawn.len() + self.pending_mesh_drops.len();
         let despawn_cap = if self.burst_load_budget {
             usize::MAX
-        } else if self.pending_despawn.len() > 256 {
+        } else if total_pending > 96 {
             INTERACTIVE_DESPAWN_PRESSURE_CAP
         } else {
             INTERACTIVE_DESPAWN_CAP
@@ -548,6 +563,12 @@ impl WorldSyncState {
             {
                 break;
             }
+            if let Some((mesh, gpu_bytes)) = self.pending_mesh_drops.pop_front() {
+                self.pending_despawn_bytes -= gpu_bytes;
+                meshes.remove(&mesh);
+                despawned += 1;
+                continue;
+            }
             let Some(old) = self.pending_despawn.pop_front() else {
                 break;
             };
@@ -556,8 +577,13 @@ impl WorldSyncState {
             meshes.remove(&old.mesh);
             despawned += 1;
         }
+        despawned
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "单帧安装同时协调 ECS 命令、网格资产、帧预算与残余释放上限"
+    )]
     fn install_ready_meshes(
         &mut self,
         commands: &mut Commands,
@@ -566,7 +592,11 @@ impl WorldSyncState {
         anchor: ChunkCoord,
         focus: ChunkCoord,
         frame_start: Instant,
+        immediate_drop_budget: usize,
+        despawned_this_frame: usize,
     ) {
+        let heavy_refinement_cooldown = !self.burst_load_budget && self.prev_heavy_refinement;
+        self.prev_heavy_refinement = false;
         if self.pending_install.is_empty() {
             return;
         }
@@ -589,7 +619,10 @@ impl WorldSyncState {
                 candidates.push((lod_dist_sq(focus, coord), coord));
             }
         }
-        candidates.sort_unstable_by_key(|&(dist, _)| dist);
+        candidates.sort_unstable_by_key(|&(dist, coord)| {
+            let not_coarsen = !(coord.level > 0 && self.overlaps_any_superseded(coord));
+            (not_coarsen, dist)
+        });
 
         let mut installed_this_frame = 0_usize;
         let mut installed_bytes = 0_usize;
@@ -604,7 +637,8 @@ impl WorldSyncState {
                     break;
                 }
                 if !self.burst_load_budget
-                    && (installed_bytes >= INTERACTIVE_INSTALL_BYTES_BUDGET
+                    && (despawned_this_frame >= 8
+                        || installed_bytes >= INTERACTIVE_INSTALL_BYTES_BUDGET
                         || frame_start.elapsed().as_secs_f64() * 1000.0
                             >= INTERACTIVE_FRAME_BUDGET_MS)
                 {
@@ -614,6 +648,11 @@ impl WorldSyncState {
 
             group.clear();
             if let Some(root_anc) = self.root_superseded_ancestor(coord) {
+                if !self.burst_load_budget
+                    && (heavy_refinement_cooldown || installed_this_frame > 0)
+                {
+                    continue;
+                }
                 group.extend(
                     self.pending_install
                         .keys()
@@ -624,19 +663,25 @@ impl WorldSyncState {
                 group.push(coord);
             }
 
+            let group_len = group.len();
+            let mut group_bytes = 0_usize;
             for &item in &group {
                 let Some(packed) = self.pending_install.remove(&item) else {
                     continue;
                 };
                 self.pending_install_bytes -= packed.stats.gpu_bytes;
                 installed_bytes += packed.stats.gpu_bytes;
+                group_bytes += packed.stats.gpu_bytes;
                 self.install_single_mesh(commands, meshes, shared_mat, anchor, item, packed);
                 installed_this_frame += 1;
+            }
+            if !self.burst_load_budget && (group_len >= 5 || group_bytes >= 768 * 1024) {
+                self.prev_heavy_refinement = true;
             }
         }
 
         if installed_this_frame > 0 {
-            self.retire_resolved_superseded(commands, meshes);
+            self.retire_resolved_superseded(commands, meshes, immediate_drop_budget);
         }
 
         candidates.clear();
@@ -749,7 +794,7 @@ impl WorldSyncState {
                 self.despawn_live_immediately(commands, meshes, *coord);
             }
         }
-        self.retire_resolved_superseded(commands, meshes);
+        self.retire_resolved_superseded(commands, meshes, usize::MAX);
     }
 
     fn despawn_live_immediately(
@@ -765,7 +810,12 @@ impl WorldSyncState {
         }
     }
 
-    fn retire_resolved_superseded(&mut self, commands: &mut Commands, meshes: &mut Assets<Mesh>) {
+    fn retire_resolved_superseded(
+        &mut self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        immediate_drop_budget: usize,
+    ) {
         if self.superseded.is_empty() {
             return;
         }
@@ -775,9 +825,16 @@ impl WorldSyncState {
             .copied()
             .filter(|&s| !self.has_pending_overlap(s))
             .collect();
-        for s in resolved {
+        for (idx, s) in resolved.into_iter().enumerate() {
             if let Some(old) = self.superseded.remove(&s) {
-                self.despawn_chunk_immediately(commands, meshes, s, old);
+                if idx < immediate_drop_budget || self.burst_load_budget {
+                    self.despawn_chunk_immediately(commands, meshes, s, old);
+                } else {
+                    self.subtract_installed_stats(s, &old);
+                    commands.entity(old.entity).despawn();
+                    self.pending_despawn_bytes += old.gpu_bytes;
+                    self.pending_mesh_drops.push_back((old.mesh, old.gpu_bytes));
+                }
             }
         }
     }
@@ -1090,7 +1147,12 @@ mod tests {
         let (mut commands, mut meshes) = state.get_mut(world).unwrap();
         let now = Instant::now();
         sync.retire_orphaned_superseded();
-        sync.flush_pending_despawns(&mut commands, &mut meshes, now);
+        let despawned = sync.flush_pending_despawns(&mut commands, &mut meshes, now);
+        let immediate_drop_budget = if sync.burst_load_budget {
+            usize::MAX
+        } else {
+            INTERACTIVE_DESPAWN_CAP.saturating_sub(despawned).min(2)
+        };
         sync.install_ready_meshes(
             &mut commands,
             &mut meshes,
@@ -1098,6 +1160,8 @@ mod tests {
             ChunkCoord::default(),
             ChunkCoord::default(),
             now,
+            immediate_drop_budget,
+            despawned,
         );
         state.apply(world);
     }
