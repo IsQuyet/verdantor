@@ -11,8 +11,8 @@ use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use voxel::{BlockId, ChunkCoord, LocalPos, NaturalId, NaturalSample};
 use world::{
     BLOCK_AIR, BLOCK_BRICK, BLOCK_STONE, BLOCK_WOOD, CHARACTER_EYE_HEIGHT, CharacterState,
-    MAX_LOD_LEVEL, StreamerConfig, TerrainConfig, TerrainGenerator, VOXEL_SIZE_METERS, WorldEvent,
-    WorldMeta, WorldStorage, WorldStreamer,
+    LodCoord, MAX_LOD_LEVEL, StreamerConfig, TerrainConfig, TerrainGenerator, VOXEL_SIZE_METERS,
+    WorldEvent, WorldMeta, WorldStorage, WorldStreamer,
 };
 
 use crate::bench::{EditBenchSample, print_edit_group};
@@ -688,6 +688,38 @@ pub(crate) fn verify_persist_stage_b(
     );
     let mut events = Vec::with_capacity(256);
 
+    // 0. 冷重启后未踏入 L0 范围前，先从远景 L1 直接加载并验证已存硬方块编辑可见。
+    let mut l1_verified = false;
+    if lod_max >= 1 {
+        let probe_v = expectation.brick_ray_checks[0].2;
+        let brick_chunk = ChunkCoord::from_world_voxel(probe_v[0], probe_v[1], probe_v[2]);
+        let l1_coord = LodCoord::l0(brick_chunk).parent();
+        let l1_focus = brick_chunk.offset(6, 0, 0).expect("L1 远景焦点不得溢出");
+        streamer.update_focus(l1_focus, 3);
+        streamer.wait_until_idle(&mut events);
+        assert!(
+            streamer.chunk(brick_chunk).is_none(),
+            "冷重启 L1 远景视角不应加载目标 L0 块"
+        );
+        let l1_geom = events
+            .iter()
+            .rev()
+            .find_map(|ev| match ev {
+                WorldEvent::MeshReady { coord, geometry } if *coord == l1_coord => Some(geometry),
+                _ => None,
+            })
+            .expect("冷重启 L1 远景必须产出包含存档改造的粗网格");
+        assert!(
+            l1_geom
+                .vertices
+                .iter()
+                .any(|v| mesher::is_block_material(v.materials[0])),
+            "冷重启 L1 远景网格必须直接显现存档中的硬方块"
+        );
+        l1_verified = true;
+        events.clear();
+    }
+
     // 1. 重启恢复加载并验证全部体素、非空网格与射线拾取。
     let t_reload = Instant::now();
     streamer.update_focus(expectation.focus_chunk, 3);
@@ -746,7 +778,7 @@ pub(crate) fn verify_persist_stage_b(
         reload_ms, reenter_ms
     );
     println!(
-        "verified_invariants : bricks={} | brick_rays={} | sculpt_voxels={} | non_empty_meshes={}",
+        "verified_invariants : bricks={} | brick_rays={} | sculpt_voxels={} | non_empty_meshes={} | cold_l1_overlay={l1_verified}",
         expectation.brick_checks.len(),
         expectation.brick_ray_checks.len(),
         expectation.sculpt_voxel_samples.len(),
