@@ -1,3 +1,4 @@
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use voxel::ChunkCoord;
@@ -7,6 +8,7 @@ use world::{
 };
 
 use crate::camera::{CameraState, ClientStep, FlyCamera};
+use crate::menu::PauseMenuState;
 use crate::mesh_pack::CHUNK_SIZE_METERS;
 use crate::world_sync::StreamerHost;
 
@@ -60,16 +62,26 @@ impl Plugin for PlayerPlugin {
     }
 }
 
+#[derive(SystemParam)]
+struct PlayerMoveInput<'w, 's> {
+    keys: Res<'w, ButtonInput<KeyCode>>,
+    time: Res<'w, Time>,
+    cam_state: Res<'w, CameraState>,
+    menu: Option<Res<'w, PauseMenuState>>,
+    primary: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+}
+
 fn control_player_movement(
-    keys: Res<ButtonInput<KeyCode>>,
-    time: Res<Time>,
-    cam_state: Res<CameraState>,
+    input: PlayerMoveInput,
     streamer_host: NonSend<StreamerHost>,
-    primary: Query<&Window, With<PrimaryWindow>>,
     mut player: ResMut<PlayerState>,
     mut camera: Single<&mut Transform, With<FlyCamera>>,
 ) {
-    if !cam_state.interactive || primary.single().is_ok_and(|w| !w.focused) {
+    let keys = &input.keys;
+    let cam_state = &input.cam_state;
+    let playing = input.menu.as_deref().is_none_or(PauseMenuState::is_playing);
+    let window_focused = input.primary.single().is_ok_and(|w| w.focused);
+    if !cam_state.interactive || !playing || !window_focused || !cam_state.cursor_locked {
         return;
     }
 
@@ -89,7 +101,7 @@ fn control_player_movement(
         }
     }
 
-    let dt = time.delta_secs().min(0.1);
+    let dt = input.time.delta_secs().min(0.1);
     match player.mode {
         MoveMode::Fly => {
             let mut dir = Vec3::ZERO;
@@ -132,13 +144,13 @@ fn control_player_movement(
             }
             player.waiting_collider = false;
 
-            let move_xz = horizontal_wish_xz(&keys, cam_state.yaw);
-            let input = CharacterInput {
+            let move_xz = horizontal_wish_xz(keys, cam_state.yaw);
+            let char_input = CharacterInput {
                 move_xz,
                 sprint: keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight),
                 jump: keys.pressed(KeyCode::Space),
             };
-            step_character(&mut player.character, input, dt, collider);
+            step_character(&mut player.character, char_input, dt, collider);
             camera.translation = cam_state.local_from_world(player.character.eye_pos());
         }
     }
