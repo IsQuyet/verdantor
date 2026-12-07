@@ -194,7 +194,7 @@ fn is_walk_collider_ready(
                     return false;
                 };
                 if chunk.uniform_value().is_none()
-                    && collider.get(coord).is_none()
+                    && !collider.contains(coord)
                     && !streamer.is_idle()
                 {
                     return false;
