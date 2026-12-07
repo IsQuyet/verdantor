@@ -6,18 +6,17 @@ mod material;
 mod mesh_pack;
 mod persist;
 mod player;
+mod window_throttle;
 mod world_sync;
 
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use bevy::light::{CascadeShadowConfigBuilder, GlobalAmbientLight};
 use bevy::prelude::*;
 use bevy::window::{PresentMode, WindowResolution};
-use bevy::winit::{UpdateMode, WinitSettings};
 use world::MAX_LOD_LEVEL;
 
 use crate::bench::{BenchPlugin, EditBenchPlugin};
@@ -30,6 +29,9 @@ use crate::persist::{
 };
 use crate::player::PlayerPlugin;
 use crate::player::PlayerState;
+use crate::window_throttle::{
+    WindowThrottlePlugin, interactive_frame_latency, winit_settings_for_mode,
+};
 use crate::world_sync::WorldSyncPlugin;
 
 struct CliOptions {
@@ -189,17 +191,6 @@ const fn resolve_present_mode(vsync: Option<bool>, is_bench: bool) -> PresentMod
     }
 }
 
-fn winit_settings_for_mode(is_bench: bool) -> WinitSettings {
-    if is_bench {
-        WinitSettings::continuous()
-    } else {
-        WinitSettings {
-            focused_mode: UpdateMode::Continuous,
-            unfocused_mode: UpdateMode::reactive_low_power(Duration::from_millis(50)),
-        }
-    }
-}
-
 fn setup_lighting(mut commands: Commands, view_config: Res<ViewConfig>) {
     let shadow_dist = if view_config.lod_max == 0 {
         (view_config.effective_radius_meters() * 0.85).clamp(96.0, 224.0)
@@ -301,6 +292,7 @@ fn main() -> ExitCode {
             ),
             resolution,
             present_mode,
+            desired_maximum_frame_latency: interactive_frame_latency(is_bench),
             ..default()
         }),
         ..default()
@@ -329,6 +321,10 @@ fn main() -> ExitCode {
         },
     ))
     .add_systems(Startup, setup_lighting);
+
+    if !is_bench {
+        app.add_plugins(WindowThrottlePlugin);
+    }
 
     if storage.is_some() {
         app.add_plugins(PersistExitPlugin);
@@ -420,15 +416,5 @@ mod tests {
 
         assert!(parse_args_from(["--vsync"]).is_err());
         assert!(parse_args_from(["--vsync", "adaptive"]).is_err());
-
-        let interactive_winit = winit_settings_for_mode(false);
-        assert_eq!(interactive_winit.focused_mode, UpdateMode::Continuous);
-        assert_eq!(
-            interactive_winit.unfocused_mode,
-            UpdateMode::reactive_low_power(Duration::from_millis(50))
-        );
-        let bench_winit = winit_settings_for_mode(true);
-        assert_eq!(bench_winit.focused_mode, UpdateMode::Continuous);
-        assert_eq!(bench_winit.unfocused_mode, UpdateMode::Continuous);
     }
 }
