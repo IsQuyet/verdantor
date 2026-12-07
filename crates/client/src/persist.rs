@@ -1,0 +1,900 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use bevy::app::{AppExit, OnAppExitSystems};
+use bevy::prelude::*;
+use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
+use voxel::{BlockId, ChunkCoord, LocalPos, NaturalId, NaturalSample};
+use world::{
+    BLOCK_AIR, BLOCK_BRICK, BLOCK_STONE, BLOCK_WOOD, CHARACTER_EYE_HEIGHT, CharacterState,
+    MAX_LOD_LEVEL, StreamerConfig, TerrainConfig, TerrainGenerator, VOXEL_SIZE_METERS, WorldEvent,
+    WorldMeta, WorldStorage, WorldStreamer,
+};
+
+use crate::bench::{EditBenchSample, print_edit_group};
+use crate::camera::{CameraState, ClientStep, FlyCamera};
+use crate::material::{SharedTerrainMaterial, TerrainMaterial};
+use crate::mesh_pack::CHUNK_SIZE_METERS;
+use crate::player::{MoveMode, PlayerState};
+use crate::world_sync::{SharedRenderTelemetry, StreamerHost, WorldSyncState};
+
+const PERSIST_WARMUP_FRAMES: usize = 30;
+const PERSIST_EDIT_INTERVAL_FRAMES: usize = 6;
+const PERSIST_SCULPT_RADIUS_M: f32 = 1.5;
+
+pub(crate) fn open_world_storage(dir: &Path) -> Result<(Arc<WorldStorage>, WorldMeta), String> {
+    let storage = WorldStorage::open(dir, TerrainConfig::default().seed)
+        .map_err(|e| format!("打开世界目录 '{}' 失败: {e}", dir.display()))?;
+    let meta = storage.meta();
+    Ok((Arc::new(storage), meta))
+}
+
+pub(crate) struct TempWorldDir {
+    path: PathBuf,
+    cleanup: bool,
+}
+
+impl TempWorldDir {
+    pub(crate) fn prepare(explicit: Option<&Path>) -> Result<Self, String> {
+        if let Some(dir) = explicit {
+            if dir.join("world.meta").exists() || dir.join("chunks.log").exists() {
+                return Err(format!(
+                    "--bench-persist 需要全新空目录，目标 '{}' 已存在存档文件",
+                    dir.display()
+                ));
+            }
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("创建持久化目录 '{}' 失败: {e}", dir.display()))?;
+            return Ok(Self {
+                path: dir.to_path_buf(),
+                cleanup: false,
+            });
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "verdantor_persist_bench_{}_{nanos}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("创建临时持久化目录 '{}' 失败: {e}", dir.display()))?;
+        Ok(Self {
+            path: dir,
+            cleanup: true,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempWorldDir {
+    fn drop(&mut self) {
+        if self.cleanup {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+#[derive(Resource, Default)]
+struct PersistExitGuard {
+    flushed: bool,
+}
+
+/// 持久化生命周期插件：启动时对齐世界锚点材质偏移，退出时保存最新 `world.meta` 并阻塞排空脏块。
+pub(crate) struct PersistExitPlugin;
+
+impl Plugin for PersistExitPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<PersistExitGuard>()
+            .add_systems(Startup, sync_initial_world_offset)
+            .add_systems(Last, flush_and_save_on_exit.in_set(OnAppExitSystems));
+    }
+}
+
+fn sync_initial_world_offset(
+    cam_state: Res<CameraState>,
+    shared_mat: Res<SharedTerrainMaterial>,
+    mut materials: ResMut<Assets<TerrainMaterial>>,
+) {
+    if cam_state.anchor == ChunkCoord::default() {
+        return;
+    }
+    if let Some(mut mat) = materials.get_mut(&shared_mat.0) {
+        mat.extension.uniform.world_offset = Vec4::new(
+            cam_state.anchor.x as f32 * CHUNK_SIZE_METERS,
+            cam_state.anchor.y as f32 * CHUNK_SIZE_METERS,
+            cam_state.anchor.z as f32 * CHUNK_SIZE_METERS,
+            0.0,
+        );
+    }
+}
+
+fn flush_and_save_on_exit(
+    mut exits: MessageReader<AppExit>,
+    cam_state: Res<CameraState>,
+    player: Res<PlayerState>,
+    camera: Query<&Transform, With<FlyCamera>>,
+    streamer_host: NonSend<StreamerHost>,
+    mut guard: ResMut<PersistExitGuard>,
+) {
+    if guard.flushed || exits.read().next().is_none() {
+        return;
+    }
+    guard.flushed = true;
+    let Some(storage) = streamer_host.streamer.storage() else {
+        return;
+    };
+    let prev_meta = storage.meta();
+    let player_pos = camera.single().map_or(prev_meta.player_pos, |tf| {
+        cam_state.world_meters_f32(tf.translation)
+    });
+    let updated_meta = WorldMeta {
+        format_version: prev_meta.format_version,
+        seed: prev_meta.seed,
+        player_pos,
+        player_yaw_pitch: [cam_state.yaw, cam_state.pitch],
+        walk_mode: player.mode == MoveMode::Walk,
+    };
+    if let Err(err) = storage.save_meta(updated_meta) {
+        eprintln!("verdantor: 保存 world.meta 失败: {err}");
+    }
+    if let Err(err) = streamer_host.streamer.shutdown_storage() {
+        eprintln!("verdantor: 退出排空持久化写队列失败: {err}");
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct PersistExpectation {
+    pub(crate) meta: WorldMeta,
+    pub(crate) focus_chunk: ChunkCoord,
+    pub(crate) brick_checks: Vec<([i64; 3], BlockId)>,
+    pub(crate) brick_ray_checks: Vec<([f32; 3], [f32; 3], [i64; 3])>,
+    pub(crate) sculpt_voxel_samples: Vec<([i64; 3], NaturalSample)>,
+    pub(crate) sculpt_ray_check: ([f32; 3], [f32; 3], [f32; 3]),
+    pub(crate) expected_non_empty_meshes: HashMap<ChunkCoord, (usize, usize)>,
+    pub(crate) target_chunks: Vec<ChunkCoord>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PersistPhase {
+    ColdLoad,
+    Warmup,
+    BlockEdits,
+    SculptEdit,
+    WaitFinish,
+    Done,
+}
+
+struct PendingSample {
+    seq: u64,
+    frame_begin_ns: u64,
+    cpu_edit_ms: f64,
+    gpu_pack_swap_ms: f64,
+    is_block: bool,
+}
+
+#[derive(Resource)]
+struct PersistBenchRunner {
+    phase: PersistPhase,
+    pipelined_rendering: bool,
+    settled_ticks: usize,
+    warmup_left: usize,
+    cooldown_left: usize,
+    frame_begin_ns: u64,
+    block_ops: Vec<([i64; 3], BlockId)>,
+    block_idx: usize,
+    brick_ray_probes: Vec<([f32; 3], [f32; 3], [i64; 3])>,
+    sculpt_center: [f32; 3],
+    sculpt_ray_origin: [f32; 3],
+    sculpt_before_dist: f32,
+    final_blocks: HashMap<[i64; 3], BlockId>,
+    target_chunks: HashSet<ChunkCoord>,
+    mesh_dims: HashMap<ChunkCoord, (usize, usize)>,
+    pending: Option<PendingSample>,
+    block_samples: Vec<EditBenchSample>,
+    sculpt_samples: Vec<EditBenchSample>,
+    max_main_batches: usize,
+    max_shadow_batches: usize,
+    out: Arc<Mutex<Option<PersistExpectation>>>,
+}
+
+pub(crate) struct PersistBenchPlugin {
+    pub(crate) pipelined_rendering: bool,
+    pub(crate) out: Arc<Mutex<Option<PersistExpectation>>>,
+}
+
+impl Plugin for PersistBenchPlugin {
+    fn build(&self, app: &mut App) {
+        let pipelined =
+            self.pipelined_rendering && app.is_plugin_added::<PipelinedRenderingPlugin>();
+        app.insert_resource(PersistBenchRunner {
+            phase: PersistPhase::ColdLoad,
+            pipelined_rendering: pipelined,
+            settled_ticks: 0,
+            warmup_left: PERSIST_WARMUP_FRAMES,
+            cooldown_left: 0,
+            frame_begin_ns: 0,
+            block_ops: Vec::new(),
+            block_idx: 0,
+            brick_ray_probes: Vec::new(),
+            sculpt_center: [0.0; 3],
+            sculpt_ray_origin: [0.0; 3],
+            sculpt_before_dist: 0.0,
+            final_blocks: HashMap::new(),
+            target_chunks: HashSet::new(),
+            mesh_dims: HashMap::new(),
+            pending: None,
+            block_samples: Vec::new(),
+            sculpt_samples: Vec::new(),
+            max_main_batches: 0,
+            max_shadow_batches: 0,
+            out: Arc::clone(&self.out),
+        })
+        .add_systems(First, mark_persist_frame_begin)
+        .add_systems(Update, step_persist_bench_update.in_set(ClientStep::Edit))
+        .add_systems(Last, step_persist_bench_collect.before(OnAppExitSystems));
+    }
+}
+
+fn mark_persist_frame_begin(
+    mut runner: ResMut<PersistBenchRunner>,
+    telemetry: Res<SharedRenderTelemetry>,
+) {
+    runner.frame_begin_ns = telemetry.0.elapsed_ns();
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "持久化阶段 A 真机基准需协调相机姿态、流式网格与共享碰撞查询"
+)]
+fn step_persist_bench_update(
+    mut commands: Commands,
+    mut runner: ResMut<PersistBenchRunner>,
+    mut cam_state: ResMut<CameraState>,
+    mut player: ResMut<PlayerState>,
+    shared_mat: Res<SharedTerrainMaterial>,
+    telemetry: Res<SharedRenderTelemetry>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut streamer_host: NonSendMut<StreamerHost>,
+    mut sync: ResMut<WorldSyncState>,
+    mut camera: Single<&mut Transform, With<FlyCamera>>,
+) {
+    let render = telemetry.0.snapshot();
+    match runner.phase {
+        PersistPhase::ColdLoad => {
+            let visible = sync.visible_mesh_count();
+            if sync.is_settled()
+                && visible > 0
+                && render.gpu_ready_meshes >= visible
+                && render.main_opaque_batches > 0
+            {
+                runner.settled_ticks += 1;
+            } else {
+                runner.settled_ticks = 0;
+            }
+
+            if runner.settled_ticks >= 3 {
+                sync.burst_load_budget = false;
+                let collider = streamer_host.streamer.collider();
+                let center_hit = collider
+                    .raycast([8.25, 24.0, 2.25], [0.0, -1.0, 0.0], 32.0)
+                    .expect("持久化阶段 A 必须命中近景地表");
+                let vx = center_hit.place_voxel[0];
+                let vz = center_hit.place_voxel[2];
+                let mut col_y = [center_hit.place_voxel[1]; 3];
+                for (i, dx) in [-1_i64, 0, 1].into_iter().enumerate() {
+                    let rx = (vx + dx) as f32 * VOXEL_SIZE_METERS + 0.25;
+                    let rz = vz as f32 * VOXEL_SIZE_METERS + 0.25;
+                    if let Some(h) = collider.raycast([rx, 24.0, rz], [0.0, -1.0, 0.0], 32.0) {
+                        col_y[i] = h.place_voxel[1];
+                    }
+                }
+                runner.block_ops = vec![
+                    ([vx - 1, col_y[0], vz], BLOCK_BRICK),
+                    ([vx, col_y[1], vz], BLOCK_BRICK),
+                    ([vx + 1, col_y[2], vz], BLOCK_BRICK),
+                    ([vx - 1, col_y[0] + 1, vz], BLOCK_WOOD),
+                    ([vx, col_y[1] + 1, vz], BLOCK_STONE),
+                    ([vx + 1, col_y[2] + 1, vz], BLOCK_BRICK),
+                    ([vx, col_y[1] + 2, vz], BLOCK_STONE),
+                    ([vx + 1, col_y[2] + 2, vz], BLOCK_BRICK),
+                    ([vx, col_y[1] + 2, vz], BLOCK_AIR),
+                ];
+                let top_left = [vx - 1, col_y[0] + 1, vz];
+                let top_mid = [vx, col_y[1] + 1, vz];
+                let top_right = [vx + 1, col_y[2] + 2, vz];
+                runner.brick_ray_probes = [top_left, top_mid, top_right]
+                    .into_iter()
+                    .map(|v| {
+                        let cx = (v[0] as f32 + 0.5) * VOXEL_SIZE_METERS;
+                        let cy = (v[1] as f32 + 0.5) * VOXEL_SIZE_METERS;
+                        let cz = (v[2] as f32 + 0.5) * VOXEL_SIZE_METERS;
+                        ([cx, cy + 4.0, cz], [0.0, -1.0, 0.0], v)
+                    })
+                    .collect();
+
+                let sculpt_hit = collider
+                    .raycast(
+                        [center_hit.point_m[0] - 3.5, 24.0, center_hit.point_m[2]],
+                        [0.0, -1.0, 0.0],
+                        32.0,
+                    )
+                    .unwrap_or(center_hit);
+                let sp = sculpt_hit.point_m;
+                let ray_origin = [sp[0], sp[1] + 4.0, sp[2]];
+                let before = collider
+                    .raycast(ray_origin, [0.0, -1.0, 0.0], 24.0)
+                    .expect("雕刻前射线必须命中地表");
+                runner.sculpt_center = sp;
+                runner.sculpt_ray_origin = ray_origin;
+                runner.sculpt_before_dist = before.distance;
+
+                // 站定在操作点旁边的地表上并切为 Walk 模式，测试世界元数据中非默认位置/视角/行走模式持久化。
+                let stand_hit = collider
+                    .raycast(
+                        [
+                            center_hit.point_m[0] + 1.5,
+                            24.0,
+                            center_hit.point_m[2] + 6.5,
+                        ],
+                        [0.0, -1.0, 0.0],
+                        32.0,
+                    )
+                    .unwrap_or(center_hit);
+                let eye_pos = [
+                    stand_hit.point_m[0],
+                    stand_hit.point_m[1] + CHARACTER_EYE_HEIGHT,
+                    stand_hit.point_m[2],
+                ];
+                cam_state.yaw = 0.28;
+                cam_state.pitch = -0.24;
+                player.mode = MoveMode::Walk;
+                player.waiting_collider = false;
+                player.character = CharacterState::new([
+                    eye_pos[0],
+                    eye_pos[1] - CHARACTER_EYE_HEIGHT,
+                    eye_pos[2],
+                ]);
+                player.character.grounded = true;
+                camera.translation = cam_state.local_from_world(eye_pos);
+                camera.rotation =
+                    Quat::from_euler(EulerRot::YXZ, cam_state.yaw, cam_state.pitch, 0.0);
+
+                runner.phase = PersistPhase::Warmup;
+                runner.warmup_left = PERSIST_WARMUP_FRAMES;
+            }
+        }
+        PersistPhase::Warmup => {
+            if runner.warmup_left > 0 {
+                runner.warmup_left -= 1;
+            } else if sync.is_settled() {
+                runner.phase = PersistPhase::BlockEdits;
+                runner.cooldown_left = 0;
+            }
+        }
+        PersistPhase::BlockEdits => {
+            if runner.pending.is_some() {
+                return;
+            }
+            if runner.cooldown_left > 0 {
+                runner.cooldown_left -= 1;
+                return;
+            }
+            if runner.block_idx < runner.block_ops.len() {
+                let (voxel, block) = runner.block_ops[runner.block_idx];
+                runner.block_idx += 1;
+                runner.final_blocks.insert(voxel, block);
+                submit_persist_edit(
+                    &mut commands,
+                    &mut runner,
+                    &cam_state,
+                    &shared_mat,
+                    &telemetry,
+                    &mut meshes,
+                    &mut streamer_host,
+                    &mut sync,
+                    true,
+                    PERSIST_EDIT_INTERVAL_FRAMES,
+                    |s| s.edit_block(voxel, block),
+                );
+            } else {
+                runner.phase = PersistPhase::SculptEdit;
+                runner.cooldown_left = 0;
+            }
+        }
+        PersistPhase::SculptEdit => {
+            if runner.pending.is_some() {
+                return;
+            }
+            if runner.cooldown_left > 0 {
+                runner.cooldown_left -= 1;
+                return;
+            }
+            let center = runner.sculpt_center;
+            submit_persist_edit(
+                &mut commands,
+                &mut runner,
+                &cam_state,
+                &shared_mat,
+                &telemetry,
+                &mut meshes,
+                &mut streamer_host,
+                &mut sync,
+                false,
+                4,
+                |s| s.edit_natural_sphere(center, PERSIST_SCULPT_RADIUS_M, 255, NaturalId(0)),
+            );
+            runner.phase = PersistPhase::WaitFinish;
+        }
+        PersistPhase::WaitFinish => {
+            if runner.cooldown_left > 0 {
+                runner.cooldown_left -= 1;
+            }
+        }
+        PersistPhase::Done => {}
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "共享持久化编辑阶段 A 的同步测时、脏块跟踪与 GPU 替换助手"
+)]
+fn submit_persist_edit(
+    commands: &mut Commands,
+    runner: &mut PersistBenchRunner,
+    cam_state: &CameraState,
+    shared_mat: &SharedTerrainMaterial,
+    telemetry: &SharedRenderTelemetry,
+    meshes: &mut Assets<Mesh>,
+    streamer_host: &mut StreamerHost,
+    sync: &mut WorldSyncState,
+    is_block: bool,
+    cooldown: usize,
+    op: impl FnOnce(&mut WorldStreamer) -> world::EditOutcome,
+) {
+    let t0 = Instant::now();
+    let outcome = op(&mut streamer_host.streamer);
+    let cpu_edit_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert!(outcome.modified_voxels > 0, "阶段 A 编辑操作必须修改体素");
+    for &c in &outcome.dirty_chunks {
+        runner.target_chunks.insert(c);
+    }
+    for (lod, geom) in &outcome.updated_meshes {
+        runner
+            .mesh_dims
+            .insert(lod.coord, (geom.vertices.len(), geom.indices.len()));
+    }
+    let t1 = Instant::now();
+    sync.apply_edit_meshes_immediately(
+        &mut streamer_host.streamer,
+        &outcome.updated_meshes,
+        commands,
+        meshes,
+        shared_mat,
+        cam_state.anchor,
+    );
+    let gpu_pack_swap_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let seq = telemetry
+        .0
+        .submitted_edit_seq
+        .fetch_add(1, Ordering::Release)
+        + 1;
+    runner.pending = Some(PendingSample {
+        seq,
+        frame_begin_ns: runner.frame_begin_ns,
+        cpu_edit_ms,
+        gpu_pack_swap_ms,
+        is_block,
+    });
+    runner.cooldown_left = cooldown;
+}
+
+fn step_persist_bench_collect(
+    mut runner: ResMut<PersistBenchRunner>,
+    telemetry: Res<SharedRenderTelemetry>,
+    cam_state: Res<CameraState>,
+    player: Res<PlayerState>,
+    camera: Single<&Transform, With<FlyCamera>>,
+    streamer_host: NonSend<StreamerHost>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let render = telemetry.0.snapshot();
+    if matches!(
+        runner.phase,
+        PersistPhase::BlockEdits | PersistPhase::SculptEdit | PersistPhase::WaitFinish
+    ) {
+        runner.max_main_batches = runner.max_main_batches.max(render.main_opaque_batches);
+        runner.max_shadow_batches = runner.max_shadow_batches.max(render.shadow_batches);
+    }
+
+    if let Some(pending) = &runner.pending
+        && telemetry.0.rendered_edit_seq.load(Ordering::Acquire) >= pending.seq
+    {
+        let done_ns = telemetry.0.rendered_edit_ns.load(Ordering::Acquire);
+        let e2e_frame_ms = done_ns.saturating_sub(pending.frame_begin_ns) as f64 / 1_000_000.0;
+        let sample = EditBenchSample {
+            cpu_edit_ms: pending.cpu_edit_ms,
+            gpu_pack_swap_ms: pending.gpu_pack_swap_ms,
+            e2e_frame_ms,
+        };
+        if pending.is_block {
+            runner.block_samples.push(sample);
+        } else {
+            runner.sculpt_samples.push(sample);
+        }
+        runner.pending = None;
+    }
+
+    if runner.phase == PersistPhase::WaitFinish
+        && runner.cooldown_left == 0
+        && runner.pending.is_none()
+    {
+        let streamer = &streamer_host.streamer;
+        let collider = streamer.collider();
+        let storage = streamer
+            .storage()
+            .expect("持久化阶段 A 必须绑定 WorldStorage");
+
+        let mut brick_ray_checks = Vec::with_capacity(runner.brick_ray_probes.len());
+        for &(origin, dir, expected_voxel) in &runner.brick_ray_probes {
+            let hit = collider
+                .raycast(origin, dir, 24.0)
+                .expect("阶段 A 硬砖块顶部射线必须命中");
+            assert!(hit.is_block, "命中必须识别为硬方块");
+            assert_eq!(hit.hit_voxel, expected_voxel, "命中体素必须匹配所砌硬方块");
+            brick_ray_checks.push((origin, dir, expected_voxel));
+        }
+
+        let sculpt_after = collider
+            .raycast(runner.sculpt_ray_origin, [0.0, -1.0, 0.0], 24.0)
+            .expect("阶段 A 雕刻坑射线必须命中坑底自然表面");
+        assert!(!sculpt_after.is_block, "雕刻坑底必须保持自然表面属性");
+        assert!(
+            sculpt_after.distance > runner.sculpt_before_dist + 0.25,
+            "雕刻后坑底深度必须明显加深: before={}, after={}",
+            runner.sculpt_before_dist,
+            sculpt_after.distance
+        );
+
+        let sc_vox = [
+            (runner.sculpt_center[0] / VOXEL_SIZE_METERS).floor() as i64,
+            (runner.sculpt_center[1] / VOXEL_SIZE_METERS).floor() as i64,
+            (runner.sculpt_center[2] / VOXEL_SIZE_METERS).floor() as i64,
+        ];
+        let mut sculpt_voxel_samples = Vec::new();
+        for dz in -1_i64..=1 {
+            for dy in -1_i64..=1 {
+                for dx in -1_i64..=1 {
+                    let wv = [sc_vox[0] + dx, sc_vox[1] + dy, sc_vox[2] + dz];
+                    let cc = ChunkCoord::from_world_voxel(wv[0], wv[1], wv[2]);
+                    let lp = LocalPos::from_world_voxel(wv[0], wv[1], wv[2]);
+                    if let Some(chunk) = streamer.chunk(cc) {
+                        sculpt_voxel_samples.push((wv, chunk.get(lp.index()).natural));
+                    }
+                }
+            }
+        }
+        assert!(
+            !sculpt_voxel_samples.is_empty(),
+            "阶段 A 必须采集到雕刻球心周边自然体素样本"
+        );
+
+        let expected_non_empty_meshes: HashMap<ChunkCoord, (usize, usize)> = runner
+            .mesh_dims
+            .iter()
+            .filter(|&(_, &(verts, indices))| verts > 0 && indices > 0)
+            .map(|(&c, &dims)| (c, dims))
+            .collect();
+        assert!(
+            !expected_non_empty_meshes.is_empty(),
+            "阶段 A 至少必须有非空编辑网格"
+        );
+
+        let base_meta = storage.meta();
+        let expected_meta = WorldMeta {
+            format_version: base_meta.format_version,
+            seed: base_meta.seed,
+            player_pos: cam_state.world_meters_f32(camera.translation),
+            player_yaw_pitch: [cam_state.yaw, cam_state.pitch],
+            walk_mode: player.mode == MoveMode::Walk,
+        };
+        let focus_chunk = cam_state.chunk_coord(camera.translation);
+
+        *runner.out.lock().expect("expectation lock") = Some(PersistExpectation {
+            meta: expected_meta,
+            focus_chunk,
+            brick_checks: runner.final_blocks.iter().map(|(&k, &v)| (k, v)).collect(),
+            brick_ray_checks,
+            sculpt_voxel_samples,
+            sculpt_ray_check: (
+                runner.sculpt_ray_origin,
+                [0.0, -1.0, 0.0],
+                sculpt_after.point_m,
+            ),
+            expected_non_empty_meshes,
+            target_chunks: runner.target_chunks.iter().copied().collect(),
+        });
+
+        println!(
+            "=== Verdantor M4 Persistence E2E Stage A (GPU / pipelined={}) ===",
+            runner.pipelined_rendering
+        );
+        print_edit_group("persist_block_edits", &runner.block_samples);
+        print_edit_group("persist_sculpt_edit", &runner.sculpt_samples);
+        println!(
+            "stage_a_batches     : main_opaque_batches_max={} | shadow_batches_max={}",
+            runner.max_main_batches, runner.max_shadow_batches
+        );
+        assert_eq!(
+            runner.max_main_batches, 1,
+            "持久化开启下编辑主通道批次必须保持 1"
+        );
+
+        runner.phase = PersistPhase::Done;
+        exit.write(AppExit::Success);
+    }
+}
+
+pub(crate) fn verify_persist_stage_b(
+    dir: &Path,
+    lod_max: u8,
+    expectation: &PersistExpectation,
+) -> Result<(), String> {
+    let t_open = Instant::now();
+    // 故意传入不同的默认 seed，确保恢复逻辑严格读取 world.meta 中保存的 seed。
+    let storage = Arc::new(
+        WorldStorage::open(dir, expectation.meta.seed ^ 0xA5A5_5A5A_1234_5678)
+            .map_err(|e| format!("阶段 B 重新打开 WorldStorage 失败: {e}"))?,
+    );
+    let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+    let recovered_meta = storage.meta();
+    assert_eq!(
+        recovered_meta, expectation.meta,
+        "阶段 B 恢复的 WorldMeta 必须与阶段 A 退出前完全一致"
+    );
+
+    let stats_after_open = storage.stats();
+    assert!(
+        stats_after_open.saved_chunks > 0,
+        "阶段 A 退出后 chunks.log 必须至少持久化 1 个脏区块"
+    );
+    assert_eq!(
+        stats_after_open.pending_dirty, 0,
+        "阶段 A 退出排空后重开 pending_dirty 必须为 0"
+    );
+
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: recovered_meta.seed,
+        ..TerrainConfig::default()
+    });
+    let mut streamer = WorldStreamer::with_storage(
+        generator,
+        StreamerConfig {
+            max_lod: lod_max.min(MAX_LOD_LEVEL),
+            ..StreamerConfig::default()
+        },
+        Arc::clone(&storage),
+    );
+    let mut events = Vec::with_capacity(256);
+
+    // 1. 重启恢复加载并验证全部体素、非空网格与射线拾取。
+    let t_reload = Instant::now();
+    streamer.update_focus(expectation.focus_chunk, 3);
+    streamer.wait_until_idle(&mut events);
+    let reload_ms = t_reload.elapsed().as_secs_f64() * 1000.0;
+    let reload_meshes = collect_l0_mesh_dims(&events);
+    verify_world_matches(&streamer, &reload_meshes, expectation, "reboot_reload");
+
+    // 2. 移出 256m+（320m = 20 chunks）触发目标区块彻底卸载。
+    events.clear();
+    let far_focus = expectation
+        .focus_chunk
+        .offset(24, 0, 0)
+        .expect("远距卸载焦点不得溢出");
+    streamer.update_focus(far_focus, 3);
+    streamer.wait_until_idle(&mut events);
+    for &coord in &expectation.target_chunks {
+        assert!(
+            streamer.chunk(coord).is_none(),
+            "移出 384m 后目标区块 {coord:?} 必须从内存中彻底卸载"
+        );
+        assert!(
+            !streamer.collider().contains(coord),
+            "移出 384m 后目标区块 {coord:?} 的碰撞体必须彻底卸载"
+        );
+    }
+
+    // 3. 移回原焦点重新从 chunks.log 重载并再次全量验证。
+    events.clear();
+    let t_reenter = Instant::now();
+    streamer.update_focus(expectation.focus_chunk, 3);
+    streamer.wait_until_idle(&mut events);
+    let reenter_ms = t_reenter.elapsed().as_secs_f64() * 1000.0;
+    let reenter_meshes = collect_l0_mesh_dims(&events);
+    verify_world_matches(&streamer, &reenter_meshes, expectation, "evict_and_reload");
+
+    streamer
+        .shutdown_storage()
+        .map_err(|e| format!("阶段 B 关闭存储失败: {e}"))?;
+
+    println!();
+    println!("=== Verdantor M4 Persistence E2E Stage B (Cold Reopen + 384m Evict/Reload) ===");
+    println!(
+        "storage_reopen      : {:.2} ms | saved_chunks={} | log_bytes={}",
+        open_ms, stats_after_open.saved_chunks, stats_after_open.log_bytes
+    );
+    println!(
+        "meta_restored       : seed=0x{:016x} | pos={:?} | yaw_pitch={:?} | walk_mode={}",
+        recovered_meta.seed,
+        recovered_meta.player_pos,
+        recovered_meta.player_yaw_pitch,
+        recovered_meta.walk_mode
+    );
+    println!(
+        "reboot_reload_ms    : {:.2} ms | evict_384m_reload_ms={:.2} ms",
+        reload_ms, reenter_ms
+    );
+    println!(
+        "verified_invariants : bricks={} | brick_rays={} | sculpt_voxels={} | non_empty_meshes={}",
+        expectation.brick_checks.len(),
+        expectation.brick_ray_checks.len(),
+        expectation.sculpt_voxel_samples.len(),
+        expectation.expected_non_empty_meshes.len()
+    );
+    Ok(())
+}
+
+fn collect_l0_mesh_dims(events: &[WorldEvent]) -> HashMap<ChunkCoord, (usize, usize)> {
+    let mut dims = HashMap::new();
+    for ev in events {
+        match ev {
+            WorldEvent::MeshReady { coord, geometry } if coord.level == 0 => {
+                if geometry.is_empty() {
+                    dims.remove(&coord.coord);
+                } else {
+                    dims.insert(
+                        coord.coord,
+                        (geometry.vertices.len(), geometry.indices.len()),
+                    );
+                }
+            }
+            WorldEvent::MeshUnloaded(coord) if coord.level == 0 => {
+                dims.remove(&coord.coord);
+            }
+            _ => {}
+        }
+    }
+    dims
+}
+
+fn verify_world_matches(
+    streamer: &WorldStreamer,
+    meshes: &HashMap<ChunkCoord, (usize, usize)>,
+    expectation: &PersistExpectation,
+    stage: &str,
+) {
+    for &(wv, expected_block) in &expectation.brick_checks {
+        let cc = ChunkCoord::from_world_voxel(wv[0], wv[1], wv[2]);
+        let lp = LocalPos::from_world_voxel(wv[0], wv[1], wv[2]);
+        let chunk = streamer
+            .chunk(cc)
+            .unwrap_or_else(|| panic!("[{stage}] 目标方块区块 {cc:?} 未加载"));
+        assert_eq!(
+            chunk.get(lp.index()).block,
+            expected_block,
+            "[{stage}] 方块 {wv:?} 持久化恢复不匹配"
+        );
+    }
+
+    for &(wv, expected_nat) in &expectation.sculpt_voxel_samples {
+        let cc = ChunkCoord::from_world_voxel(wv[0], wv[1], wv[2]);
+        let lp = LocalPos::from_world_voxel(wv[0], wv[1], wv[2]);
+        let chunk = streamer
+            .chunk(cc)
+            .unwrap_or_else(|| panic!("[{stage}] 目标雕刻区块 {cc:?} 未加载"));
+        assert_eq!(
+            chunk.get(lp.index()).natural,
+            expected_nat,
+            "[{stage}] 雕刻体素 {wv:?} 持久化恢复不匹配"
+        );
+    }
+
+    for (&cc, &expected_dims) in &expectation.expected_non_empty_meshes {
+        let actual = meshes
+            .get(&cc)
+            .copied()
+            .unwrap_or_else(|| panic!("[{stage}] 目标块 {cc:?} 未产出非空 SurfaceGeometry"));
+        assert!(
+            actual.0 > 0 && actual.1 > 0,
+            "[{stage}] 目标块 {cc:?} 几何为空"
+        );
+        assert_eq!(
+            actual, expected_dims,
+            "[{stage}] 目标块 {cc:?} 几何顶点数/索引数不一致"
+        );
+        assert!(
+            streamer.collider().contains(cc),
+            "[{stage}] 目标块 {cc:?} 碰撞体缺失"
+        );
+    }
+
+    let collider = streamer.collider();
+    for &(origin, dir, expected_voxel) in &expectation.brick_ray_checks {
+        let hit = collider
+            .raycast(origin, dir, 24.0)
+            .unwrap_or_else(|| panic!("[{stage}] 硬砖块射线 {origin:?} 未命中"));
+        assert!(hit.is_block, "[{stage}] 砖块碰撞必须识别为硬方块");
+        assert_eq!(
+            hit.hit_voxel, expected_voxel,
+            "[{stage}] 硬砖块射线命中体素不一致"
+        );
+    }
+
+    let (sc_origin, sc_dir, sc_point) = expectation.sculpt_ray_check;
+    let sc_hit = collider
+        .raycast(sc_origin, sc_dir, 24.0)
+        .unwrap_or_else(|| panic!("[{stage}] 雕刻坑射线未命中"));
+    assert!(!sc_hit.is_block, "[{stage}] 雕刻坑底必须为自然曲面");
+    let diff = Vec3::from_array(sc_hit.point_m).distance(Vec3::from_array(sc_point));
+    assert!(
+        diff < 1e-3,
+        "[{stage}] 雕刻坑碰撞命中点偏差过大: expected={sc_point:?}, actual={:?}",
+        sc_hit.point_m
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_world_dir_auto_cleans_on_drop() {
+        let path = {
+            let guard = TempWorldDir::prepare(None).expect("应能创建唯一临时目录");
+            assert!(guard.path().exists());
+            guard.path().to_path_buf()
+        };
+        assert!(!path.exists(), "临时目录必须在 Drop 后自动清理");
+    }
+
+    #[test]
+    fn distant_saved_pose_computes_local_anchor_and_roundtrips_meta() {
+        let dir = TempWorldDir::prepare(None).expect("temp dir");
+        let custom_meta = WorldMeta {
+            format_version: 1,
+            seed: 0xDEAD_BEEF_CAFE_0001,
+            player_pos: [2408.5, 42.25, -1812.75],
+            player_yaw_pitch: [1.12, -0.34],
+            walk_mode: true,
+        };
+        {
+            let (storage, _) = open_world_storage(dir.path()).expect("open");
+            storage.save_meta(custom_meta).expect("save meta");
+            storage.flush_and_shutdown().expect("shutdown");
+        }
+
+        let (reopened, restored) = open_world_storage(dir.path()).expect("reopen");
+        assert_eq!(restored, custom_meta);
+        let cam = CameraState::from_pose(
+            true,
+            restored.player_pos,
+            restored.player_yaw_pitch[0],
+            restored.player_yaw_pitch[1],
+        );
+        assert_ne!(cam.anchor, ChunkCoord::default());
+        let local = cam.local_from_world(restored.player_pos);
+        assert!(local.abs().max_element() < CHUNK_SIZE_METERS + 1e-4);
+        reopened.flush_and_shutdown().expect("shutdown");
+    }
+}

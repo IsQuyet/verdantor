@@ -9,11 +9,17 @@ use crate::editing::{EditState, EditTool};
 use crate::player::{MoveMode, PlayerState};
 use crate::world_sync::{SharedRenderTelemetry, WorldSyncState};
 
+const HUD_REFRESH_INTERVAL_SECS: f32 = 0.18;
+
+#[derive(Component)]
+struct HudPanel;
+
 #[derive(Component)]
 struct HudText;
 
 #[derive(SystemParam)]
 struct HudSources<'w, 's> {
+    keys: Res<'w, ButtonInput<KeyCode>>,
     view_config: Res<'w, ViewConfig>,
     cam_state: Res<'w, CameraState>,
     player: Res<'w, PlayerState>,
@@ -27,32 +33,45 @@ struct HudSources<'w, 's> {
 struct HudState {
     timer: Timer,
     ema_ms: f64,
+    visible: bool,
+    force_refresh: bool,
     buffer: String,
 }
 
-impl Default for HudState {
-    fn default() -> Self {
+impl HudState {
+    fn new(visible: bool) -> Self {
         Self {
-            timer: Timer::from_seconds(0.1, TimerMode::Repeating),
+            timer: Timer::from_seconds(HUD_REFRESH_INTERVAL_SECS, TimerMode::Repeating),
             ema_ms: 8.0,
+            visible,
+            force_refresh: visible,
             buffer: String::with_capacity(512),
         }
     }
 }
 
-pub struct HudPlugin;
+pub struct HudPlugin {
+    pub enabled: bool,
+}
 
 impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<HudState>()
+        app.insert_resource(HudState::new(self.enabled))
             .add_systems(Startup, spawn_hud)
             .add_systems(Update, update_hud.in_set(ClientStep::Hud));
     }
 }
 
-fn spawn_hud(mut commands: Commands) {
+fn spawn_hud(mut commands: Commands, hud: Res<HudState>) {
+    let visibility = if hud.visible {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
     commands
         .spawn((
+            HudPanel,
+            visibility,
             Node {
                 position_type: PositionType::Absolute,
                 top: Val::Px(10.0),
@@ -74,6 +93,7 @@ fn update_hud(
     time: Res<Time>,
     sources: HudSources,
     mut hud: ResMut<HudState>,
+    mut panel_vis: Single<&mut Visibility, With<HudPanel>>,
     mut text: Single<&mut Text, With<HudText>>,
 ) {
     let dt_ms = f64::from(time.delta_secs()) * 1000.0;
@@ -81,10 +101,28 @@ fn update_hud(
         hud.ema_ms = hud.ema_ms * 0.9 + dt_ms * 0.1;
     }
 
-    hud.timer.tick(time.delta());
-    if !hud.timer.just_finished() {
+    if sources.keys.just_pressed(KeyCode::F3) {
+        hud.visible = !hud.visible;
+        **panel_vis = if hud.visible {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if hud.visible {
+            hud.force_refresh = true;
+            hud.timer.reset();
+        }
+    }
+
+    if !hud.visible {
         return;
     }
+
+    hud.timer.tick(time.delta());
+    if !hud.force_refresh && !hud.timer.just_finished() {
+        return;
+    }
+    hud.force_refresh = false;
 
     let ema_ms = hud.ema_ms;
     let fps = if ema_ms > 0.0 { 1000.0 / ema_ms } else { 0.0 };
@@ -92,76 +130,80 @@ fn update_hud(
     let render = sources.telemetry.0.snapshot();
     let mib = stats.total_chunk_bytes as f64 / (1024.0 * 1024.0);
     let gpu_geom_mib = render.gpu_geom_bytes as f64 / (1024.0 * 1024.0);
-    let cpu_cache_mib =
-        sources.sync.cpu_mesh_cache_bytes(render.gpu_geom_bytes) as f64 / (1024.0 * 1024.0);
     let pos = sources.cam_state.world_meters(sources.camera.translation);
-
     let lod_meshes = sources.sync.lod_mesh_counts();
-    let lod_label = if sources.view_config.lod_max == 0 {
-        "L0".to_owned()
-    } else {
-        format!("L0-L{}", sources.view_config.lod_max)
-    };
+    let lod_max = sources.view_config.lod_max;
 
     hud.buffer.clear();
-    let _ = writeln!(
-        hud.buffer,
-        "FPS: {fps:5.1} ({ema_ms:.2} ms) | LOD: {lod_label} ({:.0} m, r={})",
-        sources.view_config.effective_radius_meters(),
-        sources.view_config.radius_chunks,
-    );
-    let _ = writeln!(
-        hud.buffer,
-        "Chunks: {} loaded ({} uni / {} mix) | Meshes: {} ({} GPU) {:?}",
-        stats.loaded_chunks,
-        stats.uniform_chunks,
-        stats.mixed_chunks,
-        sources.sync.visible_mesh_count(),
-        render.gpu_ready_meshes,
-        lod_meshes,
-    );
-    let _ = writeln!(
-        hud.buffer,
-        "Geom: {} verts -> {} GPU | {} tris",
-        sources.sync.total_input_vertices,
-        sources.sync.total_output_vertices,
-        sources.sync.total_triangles,
-    );
-    let _ = writeln!(
-        hud.buffer,
-        "Batches: main {} (bins {}) | shadow {} ({} views)",
-        render.main_opaque_batches,
-        render.main_opaque_bins,
-        render.shadow_batches,
-        render.shadow_views,
-    );
-    let _ = writeln!(
-        hud.buffer,
-        "Mem: voxel {mib:.2} MiB ({:.4} B/vox) | GPU geom {gpu_geom_mib:.2} MiB | CPU cache {cpu_cache_mib:.2} MiB",
-        stats.bytes_per_voxel,
-    );
+    let _ = if lod_max == 0 {
+        writeln!(
+            hud.buffer,
+            "FPS: {fps:5.1} ({ema_ms:.2} ms) | View: {:.0}m (L0, r={}) | Batches: main {} / shadow {}",
+            sources.view_config.effective_radius_meters(),
+            sources.view_config.radius_chunks,
+            render.main_opaque_batches,
+            render.shadow_batches,
+        )
+    } else {
+        writeln!(
+            hud.buffer,
+            "FPS: {fps:5.1} ({ema_ms:.2} ms) | View: {:.0}m (L0-L{lod_max}, r={}) | Batches: main {} / shadow {}",
+            sources.view_config.effective_radius_meters(),
+            sources.view_config.radius_chunks,
+            render.main_opaque_batches,
+            render.shadow_batches,
+        )
+    };
+
     let mode_str = match sources.player.mode {
         MoveMode::Fly => "Fly",
         MoveMode::Walk if sources.player.waiting_collider => "Walk [Wait L0]",
         MoveMode::Walk if sources.player.character.grounded => "Walk [Grounded]",
         MoveMode::Walk => "Walk [Air]",
     };
-    let tool_str = match sources.edit.tool {
-        EditTool::Block => format!("[1] Block: {}", sources.edit.selected_block().1),
-        EditTool::Sculpt => format!("[2] Sculpt ({:.1}m)", sources.edit.sculpt_radius_m()),
-    };
-    let edit_str = match sources.edit.last_edit_ms {
-        Some(ms) => format!("{ms:.2} ms ({} vox)", sources.edit.last_edit_voxels),
-        None => "--".to_owned(),
-    };
-    let _ = writeln!(
-        hud.buffer,
-        "Pos: ({:.1}, {:.1}, {:.1}) | Mode: {mode_str} | Tool: {tool_str} | Last Edit: {edit_str}",
-        pos[0], pos[1], pos[2],
-    );
     let _ = write!(
         hud.buffer,
-        "Keys: F: Walk/Fly | 1/2: Tool | Q/E: Mat | LMB/RMB: Edit | Esc: Cursor"
+        "Pos: ({:.1}, {:.1}, {:.1}) | Mode: {mode_str} | Tool: ",
+        pos[0], pos[1], pos[2],
+    );
+    let _ = match sources.edit.tool {
+        EditTool::Block => writeln!(hud.buffer, "Build [{}]", sources.edit.selected_block().1),
+        EditTool::Sculpt => writeln!(
+            hud.buffer,
+            "Sculpt ({:.1}m)",
+            sources.edit.sculpt_radius_m()
+        ),
+    };
+
+    let _ = writeln!(
+        hud.buffer,
+        "World: {} chunks / {} meshes {:?} | Mem: {mib:.1} MiB ({:.3} B/v) | GPU: {gpu_geom_mib:.1} MiB",
+        stats.loaded_chunks,
+        sources.sync.visible_mesh_count(),
+        lod_meshes,
+        stats.bytes_per_voxel,
+    );
+
+    let _ = match sources.sync.storage_stats() {
+        Some(s) => write!(
+            hud.buffer,
+            "Persist: World (saved={}, pending={}) | Edit: ",
+            s.saved_chunks, s.pending_dirty
+        ),
+        None => write!(hud.buffer, "Persist: Memory | Edit: "),
+    };
+    let _ = match sources.edit.last_edit_ms {
+        Some(ms) => writeln!(
+            hud.buffer,
+            "{ms:.2} ms ({} vox)",
+            sources.edit.last_edit_voxels
+        ),
+        None => writeln!(hud.buffer, "--"),
+    };
+
+    let _ = write!(
+        hud.buffer,
+        "Keys: [F3] HUD | [F] Walk/Fly | [1/2] Tool | [Q/E] Mat | [LMB/RMB] Edit | [Esc] Cursor"
     );
     text.0.clone_from(&hud.buffer);
 }
