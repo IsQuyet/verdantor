@@ -4,6 +4,7 @@ mod character;
 mod collision;
 mod edit;
 mod lod;
+mod lod_overlay;
 mod storage;
 mod streamer;
 mod worldgen;

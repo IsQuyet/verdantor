@@ -1,4 +1,5 @@
 use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
 use voxel::ChunkCoord;
 use world::{
     CHARACTER_EYE_HEIGHT, CHARACTER_RADIUS, CharacterInput, CharacterState, WorldCollider,
@@ -64,10 +65,11 @@ fn control_player_movement(
     time: Res<Time>,
     cam_state: Res<CameraState>,
     streamer_host: NonSend<StreamerHost>,
+    primary: Query<&Window, With<PrimaryWindow>>,
     mut player: ResMut<PlayerState>,
     mut camera: Single<&mut Transform, With<FlyCamera>>,
 ) {
-    if !cam_state.interactive {
+    if !cam_state.interactive || primary.single().is_ok_and(|w| !w.focused) {
         return;
     }
 

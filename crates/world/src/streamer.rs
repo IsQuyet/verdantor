@@ -2,7 +2,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     sync::{
-        Arc,
+        Arc, OnceLock,
         mpsc::{self, Receiver, Sender},
     },
 };
@@ -15,6 +15,7 @@ use crate::{
     collision::{ColliderSlot, WorldCollider},
     edit::{self, EditOutcome},
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
+    lod_overlay::{LodOverlay, LodOverlayJob},
     storage::{StorageStats, WorldStorage},
     worldgen::{TerrainGenerator, WorldgenScratch},
 };
@@ -266,6 +267,7 @@ pub struct WorldStreamer {
     collider: WorldCollider,
     dropped_colliders: Vec<ColliderSlot>,
     empty_geometry: Arc<SurfaceGeometry>,
+    lod_overlay: LodOverlay,
     done_tx: Sender<WorkerDone>,
     done_rx: Receiver<WorkerDone>,
 }
@@ -306,6 +308,7 @@ impl WorldStreamer {
             collider: WorldCollider::new(),
             dropped_colliders: Vec::new(),
             empty_geometry: Arc::new(SurfaceGeometry::default()),
+            lod_overlay: LodOverlay::default(),
             done_tx,
             done_rx,
         }
@@ -318,6 +321,9 @@ impl WorldStreamer {
         storage: Arc<WorldStorage>,
     ) -> Self {
         let mut streamer = Self::new(generator, config);
+        streamer
+            .lod_overlay
+            .register_stored_coords(&storage.dirty_coords(), streamer.config.max_lod);
         streamer.storage = Some(storage);
         streamer
     }
@@ -373,6 +379,7 @@ impl WorldStreamer {
         editor.set_block(local.index(), block);
         let updated = Arc::new(editor.finish());
         self.insert_chunk(center, Arc::clone(&updated));
+        self.record_dirty_l0_chunks(&[(center, Arc::clone(&updated))]);
         if let Some(storage) = &self.storage {
             storage.mark_dirty(center, updated);
         }
@@ -431,6 +438,7 @@ impl WorldStreamer {
         if modified_voxels == 0 {
             return EditOutcome::default();
         }
+        self.record_dirty_l0_chunks(&modified_chunks);
         for (coord, chunk) in modified_chunks {
             self.insert_chunk(coord, Arc::clone(&chunk));
             if let Some(storage) = &self.storage {
@@ -483,9 +491,11 @@ impl WorldStreamer {
                 .map(|&coord| (coord, self.collect_neighborhood_arcs(coord)))
                 .collect();
             let empty = &self.empty_geometry;
-            jobs.into_par_iter()
-                .map(|(coord, slots)| build_l0_mesh(coord, &slots, empty))
-                .collect()
+            streamer_pool().install(|| {
+                jobs.into_par_iter()
+                    .map(|(coord, slots)| build_l0_mesh(coord, &slots, empty))
+                    .collect()
+            })
         };
 
         let mut updated_meshes = Vec::with_capacity(built.len());
@@ -531,6 +541,33 @@ impl WorldStreamer {
 
         self.flush_dropped_colliders();
         updated_meshes
+    }
+
+    fn record_dirty_l0_chunks(&mut self, dirty: &[(ChunkCoord, Arc<ChunkData>)]) {
+        let affected = self
+            .lod_overlay
+            .upsert_dirty_batch(dirty, self.config.max_lod);
+        let Some((center, _)) = self.focus else {
+            return;
+        };
+        let mut queued = 0_usize;
+        for lod in affected {
+            if !self.is_desired(lod) {
+                continue;
+            }
+            let force_push = self.in_flight_lod.remove(&lod).is_some()
+                || self.staged_meshes.remove(&lod).is_some()
+                || self.is_delivered(lod)
+                || !self.pending_lod.iter().any(|&(_, c)| c == lod);
+            if self.lod_overlay.mark_refresh(lod) && force_push {
+                self.pending_lod.push((world_distance_sq(center, lod), lod));
+                queued += 1;
+            }
+        }
+        if queued > 0 {
+            self.pending_lod
+                .sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
+        }
     }
     pub fn chunk(&self, coord: ChunkCoord) -> Option<&Arc<ChunkData>> {
         self.chunks.get(&coord)
@@ -687,7 +724,7 @@ impl WorldStreamer {
         }
 
         if !dropped_chunks.is_empty() {
-            rayon::spawn(move || drop(dropped_chunks));
+            streamer_pool().spawn(move || drop(dropped_chunks));
         }
 
         // 清理已移出新目标区的多级队列与在途票据。
@@ -789,15 +826,18 @@ impl WorldStreamer {
         let staged_meshes = &self.staged_meshes;
         let in_flight_lod = &self.in_flight_lod;
         let desired_boxes = &self.desired_boxes;
+        let lod_overlay = &mut self.lod_overlay;
         self.pending_lod.retain_mut(|(dist2, lod)| {
             if is_desired_in(desired_boxes, *lod)
-                && !delivered[lod.level as usize].contains(&lod.coord)
+                && (!delivered[lod.level as usize].contains(&lod.coord)
+                    || lod_overlay.has_refresh(*lod))
                 && !staged_meshes.contains_key(lod)
                 && !in_flight_lod.contains_key(lod)
             {
                 *dist2 = world_distance_sq(center, *lod);
                 true
             } else {
+                lod_overlay.clear_refresh(*lod);
                 false
             }
         });
@@ -1221,7 +1261,7 @@ impl WorldStreamer {
         }
         if self.dropped_colliders.len() >= 4 {
             let batch = std::mem::take(&mut self.dropped_colliders);
-            rayon::spawn(move || drop(batch));
+            streamer_pool().spawn(move || drop(batch));
         } else {
             self.dropped_colliders.clear();
         }
@@ -1298,7 +1338,7 @@ impl WorldStreamer {
             let generator = self.generator;
             let storage = self.storage.clone();
             let tx = self.done_tx.clone();
-            rayon::spawn(move || {
+            streamer_pool().spawn(move || {
                 let data = load_or_generate_chunk(storage.as_deref(), &generator, coord);
                 let _ = tx.send(WorkerDone::Gen {
                     coord,
@@ -1349,7 +1389,7 @@ impl WorldStreamer {
                 let slots = self.collect_neighborhood_arcs(coord);
                 let tx = self.done_tx.clone();
                 let empty = Arc::clone(&self.empty_geometry);
-                rayon::spawn(move || {
+                streamer_pool().spawn(move || {
                     let (_, geom) = build_l0_mesh(coord, &slots, &empty);
                     let geometry = if geom.is_empty() { None } else { Some(geom) };
                     let _ = tx.send(WorkerDone::Mesh {
@@ -1367,8 +1407,9 @@ impl WorldStreamer {
             let Some((_, coord)) = self.pending_lod.pop() else {
                 break;
             };
+            let force_refresh = self.lod_overlay.take_refresh(coord);
             if !self.is_desired(coord)
-                || self.is_delivered(coord)
+                || (self.is_delivered(coord) && !force_refresh)
                 || self.staged_meshes.contains_key(&coord)
                 || self.in_flight_lod.contains_key(&coord)
             {
@@ -1379,32 +1420,31 @@ impl WorldStreamer {
             self.in_flight_lod.insert(coord, ticket);
             dispatched_lod += 1;
             let generator = self.generator;
+            let overlay_job = self
+                .lod_overlay
+                .prepare_lod_job(coord, self.storage.as_ref());
             let tx = self.done_tx.clone();
-            rayon::spawn(move || {
+            streamer_pool().spawn(move || {
                 let geometry = GEN_SCRATCH.with(|gen_cell| {
                     MESH_SCRATCH.with(|mesh_cell| {
                         let mut out = SurfaceGeometry::default();
+                        let build = |gs: &mut WorldgenScratch, ms: &mut SurfaceScratch| {
+                            LodOverlayJob::run_or_procedural(
+                                overlay_job,
+                                &generator,
+                                coord,
+                                gs,
+                                ms,
+                                LOD_SKIRT_DEPTH,
+                                &mut out,
+                            );
+                        };
                         match (gen_cell.try_borrow_mut(), mesh_cell.try_borrow_mut()) {
-                            (Ok(mut gs), Ok(mut ms)) => {
-                                generator.generate_lod_mesh_into(
-                                    coord,
-                                    &mut gs,
-                                    &mut ms,
-                                    LOD_SKIRT_DEPTH,
-                                    &mut out,
-                                );
-                            }
-                            _ => {
-                                let mut gs = WorldgenScratch::default();
-                                let mut ms = SurfaceScratch::default();
-                                generator.generate_lod_mesh_into(
-                                    coord,
-                                    &mut gs,
-                                    &mut ms,
-                                    LOD_SKIRT_DEPTH,
-                                    &mut out,
-                                );
-                            }
+                            (Ok(mut gs), Ok(mut ms)) => build(&mut gs, &mut ms),
+                            _ => build(
+                                &mut WorldgenScratch::default(),
+                                &mut SurfaceScratch::default(),
+                            ),
                         }
                         out
                     })
@@ -1534,6 +1574,28 @@ impl WorldStreamer {
             self.mixed_chunks -= 1;
         }
     }
+}
+
+fn streamer_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let avail = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+        let env = std::env::var("RAYON_NUM_THREADS").ok();
+        let threads = resolve_worker_threads(env.as_deref(), avail);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("verdantor-world-{i}"))
+            .build()
+            .expect("初始化世界流式工作线程池")
+    })
+}
+
+#[inline]
+fn resolve_worker_threads(env_val: Option<&str>, available_cpus: usize) -> usize {
+    env_val
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| available_cpus.saturating_sub(2).max(2))
 }
 
 fn load_or_generate_chunk(
@@ -2256,5 +2318,14 @@ mod tests {
         let mut drained = Vec::new();
         streamer.poll(&mut drained);
         assert!(!drained.is_empty(), "高优先级通道应即时产出编辑网格事件");
+    }
+
+    #[test]
+    fn worker_thread_count_reserves_two_cores_unless_env_overrides() {
+        assert_eq!(resolve_worker_threads(None, 16), 14);
+        assert_eq!(resolve_worker_threads(None, 4), 2);
+        assert_eq!(resolve_worker_threads(None, 2), 2);
+        assert_eq!(resolve_worker_threads(Some("6"), 16), 6);
+        assert_eq!(resolve_worker_threads(Some("0"), 16), 14);
     }
 }

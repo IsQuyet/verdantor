@@ -273,8 +273,37 @@ impl TerrainGenerator {
         scratch: &mut WorldgenScratch,
         surf_scratch: &mut SurfaceScratch,
     ) -> bool {
+        self.fill_lod_halo_impl(lod, scratch, surf_scratch, false)
+    }
+
+    /// 始终将 36³ 密度与材料边带填充为确定性程序化基线（即使处于纯天空/深岩早退区也会写入均匀值，供稀疏脏块覆写）。
+    pub(crate) fn fill_lod_halo_full(
+        &self,
+        lod: LodCoord,
+        scratch: &mut WorldgenScratch,
+        surf_scratch: &mut SurfaceScratch,
+    ) {
+        let _ = self.fill_lod_halo_impl(lod, scratch, surf_scratch, true);
+    }
+
+    fn fill_lod_halo_impl(
+        &self,
+        lod: LodCoord,
+        scratch: &mut WorldgenScratch,
+        surf_scratch: &mut SurfaceScratch,
+        fill_uniform: bool,
+    ) -> bool {
+        let fill_uniform_state = |surf: &mut SurfaceScratch, density: u8, mat: NaturalId| {
+            if fill_uniform {
+                let (densities, materials) = surf.halo_buffers_mut();
+                densities.fill(density);
+                materials.fill(mat);
+            }
+            false
+        };
+
         let Some([ox, oy, oz]) = lod.origin_voxel() else {
-            return false;
+            return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
         };
         let step = lod.step();
         let step_f = step as f32;
@@ -299,11 +328,11 @@ impl TerrainGenerator {
 
         let rock_margin = 0.5 * step_f * self.max_normalizer;
         if min_y_f >= base_f + self.max_relief + 0.5 {
-            return false;
+            return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
         }
         let deep_below_surface = max_y_f <= base_f - self.max_relief - rock_margin;
         if !in_cave_band && deep_below_surface {
-            return false;
+            return fill_uniform_state(surf_scratch, 0, MAT_ROCK);
         }
 
         let (min_h, _max_h) = if deep_below_surface {
@@ -312,10 +341,10 @@ impl TerrainGenerator {
             let (min_h, max_h, _) = self
                 .eval_height_columns_grid(halo_ox, halo_oz, step, half_voxel, FIELD_EDGE, scratch);
             if min_y_f >= max_h + 0.5 {
-                return false;
+                return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
             }
             if !in_cave_band && max_y_f <= min_h - rock_margin {
-                return false;
+                return fill_uniform_state(surf_scratch, 0, MAT_ROCK);
             }
             (min_h, max_h)
         };
@@ -330,10 +359,13 @@ impl TerrainGenerator {
                 LOD_CAVE_EDGE,
                 scratch,
             );
-            if (deep_below_surface || max_y_f <= min_h - rock_margin)
-                && (c_max <= -2.2 || c_min >= 2.2)
-            {
-                return false;
+            if deep_below_surface || max_y_f <= min_h - rock_margin {
+                if c_max <= -2.2 {
+                    return fill_uniform_state(surf_scratch, 0, MAT_ROCK);
+                }
+                if c_min >= 2.2 {
+                    return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
+                }
             }
             cave_active = c_max > -2.2;
         }
@@ -690,7 +722,7 @@ fn sample_coarse_trilinear(
     clippy::cast_sign_loss,
     reason = "显式四舍五入并 clamp 到 u8 值域后量化"
 )]
-fn encode_distance_f32(dist: f32) -> u8 {
+pub(crate) fn encode_distance_f32(dist: f32) -> u8 {
     (f32::from(NaturalSample::SURFACE) + f32::from(NaturalSample::UNITS_PER_VOXEL) * dist)
         .round()
         .clamp(0.0, 255.0) as u8

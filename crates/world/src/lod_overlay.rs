@@ -1,0 +1,1082 @@
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, RwLock},
+};
+
+use mesher::{
+    BLOCK_EDGE, BLOCK_EDGE2, BLOCK_HALO, FIELD_EDGE, HALO, SurfaceGeometry, SurfaceScratch,
+};
+use voxel::{
+    BRICK_EDGE, BRICK_VOLUME, BRICKS_PER_AXIS, BlockId, BrickIndex, BrickView, ChunkCoord,
+    ChunkData, ColumnKind, NaturalId, NaturalSample, VoxelSample,
+};
+
+use crate::{
+    lod::{LodCoord, MAX_LOD_LEVEL},
+    storage::WorldStorage,
+    worldgen::{TerrainGenerator, WorldgenScratch, encode_distance_f32},
+};
+
+const BRICK_EDGE_USIZE: usize = BRICK_EDGE as usize;
+const BRICK_EDGE2_USIZE: usize = BRICK_EDGE_USIZE * BRICK_EDGE_USIZE;
+static EMPTY_BLOCK_CHUNK: ChunkData = ChunkData::uniform(VoxelSample::AIR);
+
+/// 稀疏 L0 脏块到 L1–L3 远景粗块的按需叠加索引与共享数据缓存。
+///
+/// 未被任何脏 L0 块（含 1 格粗 halo 边界）触及的远景块保持 `O(1)` 零额外开销快路径。
+#[derive(Default)]
+pub(crate) struct LodOverlay {
+    dirty_l0: HashSet<ChunkCoord>,
+    lod_to_dirty: HashMap<LodCoord, Vec<ChunkCoord>>,
+    chunk_cache: Arc<RwLock<HashMap<ChunkCoord, Arc<ChunkData>>>>,
+    refresh_pending: HashSet<LodCoord>,
+}
+
+/// 传给后台 Rayon 构网线程的只读叠加任务快照。
+pub(crate) struct LodOverlayJob {
+    coord: LodCoord,
+    dirty_coords: Vec<ChunkCoord>,
+    cached: Vec<Option<Arc<ChunkData>>>,
+    cache: Arc<RwLock<HashMap<ChunkCoord, Arc<ChunkData>>>>,
+    storage: Option<Arc<WorldStorage>>,
+}
+
+impl LodOverlay {
+    /// 启动时从 `WorldStorage` 注册已有脏 L0 坐标集合（不立即读盘体素载荷）。
+    pub(crate) fn register_stored_coords(&mut self, coords: &[ChunkCoord], max_lod: u8) {
+        for &coord in coords {
+            self.register_coord(coord, max_lod);
+        }
+    }
+
+    /// 批量记录在内存修改的 L0 脏块，返回受影响的去重 `LodCoord`（`1..=max_lod`）。
+    pub(crate) fn upsert_dirty_batch(
+        &mut self,
+        dirty: &[(ChunkCoord, Arc<ChunkData>)],
+        max_lod: u8,
+    ) -> Vec<LodCoord> {
+        let mut affected = Vec::new();
+        if let Ok(mut guard) = self.chunk_cache.write() {
+            for (coord, chunk) in dirty {
+                guard.insert(*coord, Arc::clone(chunk));
+            }
+        }
+        for (coord, _) in dirty {
+            self.register_coord(*coord, max_lod);
+            for_each_affected_lod(*coord, max_lod, |lod| {
+                if !affected.contains(&lod) {
+                    affected.push(lod);
+                }
+            });
+        }
+        affected
+    }
+
+    #[inline]
+    pub(crate) fn mark_refresh(&mut self, lod: LodCoord) -> bool {
+        self.refresh_pending.insert(lod)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_refresh(&self, lod: LodCoord) -> bool {
+        self.refresh_pending.contains(&lod)
+    }
+
+    #[inline]
+    pub(crate) fn take_refresh(&mut self, lod: LodCoord) -> bool {
+        self.refresh_pending.remove(&lod)
+    }
+
+    #[inline]
+    pub(crate) fn clear_refresh(&mut self, lod: LodCoord) {
+        self.refresh_pending.remove(&lod);
+    }
+
+    /// 若 `lod` 与任何脏 L0 块相交则返回叠加任务；未命中时返回 `None`（零堆分配）。
+    pub(crate) fn prepare_lod_job(
+        &self,
+        lod: LodCoord,
+        storage: Option<&Arc<WorldStorage>>,
+    ) -> Option<LodOverlayJob> {
+        if self.lod_to_dirty.is_empty() {
+            return None;
+        }
+        let dirty = self.lod_to_dirty.get(&lod)?;
+        let cache_guard = self.chunk_cache.read().ok();
+        let cached = dirty
+            .iter()
+            .map(|c| cache_guard.as_ref().and_then(|m| m.get(c).cloned()))
+            .collect();
+        Some(LodOverlayJob {
+            coord: lod,
+            dirty_coords: dirty.clone(),
+            cached,
+            cache: Arc::clone(&self.chunk_cache),
+            storage: storage.cloned(),
+        })
+    }
+
+    fn register_coord(&mut self, coord: ChunkCoord, max_lod: u8) {
+        if !self.dirty_l0.insert(coord) {
+            return;
+        }
+        for_each_affected_lod(coord, max_lod, |lod| {
+            self.lod_to_dirty.entry(lod).or_default().push(coord);
+        });
+    }
+}
+
+impl LodOverlayJob {
+    /// 按可选叠加任务生成 LOD 网格；无叠加任务时直走纯程序化零开销快路径。
+    pub(crate) fn run_or_procedural(
+        job: Option<Self>,
+        generator: &TerrainGenerator,
+        coord: LodCoord,
+        gen_scratch: &mut WorldgenScratch,
+        surf_scratch: &mut SurfaceScratch,
+        skirt_depth: f32,
+        out: &mut SurfaceGeometry,
+    ) {
+        match job {
+            Some(job) => job.generate_into(generator, gen_scratch, surf_scratch, skirt_depth, out),
+            None => {
+                generator.generate_lod_mesh_into(coord, gen_scratch, surf_scratch, skirt_depth, out)
+            }
+        }
+    }
+
+    /// 生成带稀疏脏块降采样覆写的 L1–L3 统一网格（含自然地形 + 硬方块 + 接触裁剪 + 防缝裙边）。
+    pub(crate) fn generate_into(
+        self,
+        generator: &TerrainGenerator,
+        gen_scratch: &mut WorldgenScratch,
+        surf_scratch: &mut SurfaceScratch,
+        skirt_depth: f32,
+        out: &mut SurfaceGeometry,
+    ) {
+        out.vertices.clear();
+        out.indices.clear();
+        let Some(lod_origin) = self.coord.origin_voxel() else {
+            return;
+        };
+
+        let mut resolved = Vec::with_capacity(self.dirty_coords.len());
+        for (coord, cached_opt) in self
+            .dirty_coords
+            .iter()
+            .copied()
+            .zip(self.cached.iter().cloned())
+        {
+            if let Some(chunk) = self.resolve_dirty_chunk(coord, cached_opt) {
+                resolved.push((coord, chunk));
+            }
+        }
+        if resolved.is_empty() {
+            generator.generate_lod_mesh_into(
+                self.coord,
+                gen_scratch,
+                surf_scratch,
+                skirt_depth,
+                out,
+            );
+            return;
+        }
+
+        generator.fill_lod_halo_full(self.coord, gen_scratch, surf_scratch);
+
+        let any_blocks = resolved
+            .iter()
+            .any(|(_, chunk)| !chunk.shares_column(&EMPTY_BLOCK_CHUNK, ColumnKind::Block));
+        let mut center_has_blocks = false;
+        let mut halo_has_blocks = false;
+        if any_blocks {
+            let blocks = surf_scratch.block_halo_buffer_mut();
+            blocks.fill(BlockId(0));
+            for &(c_coord, ref chunk) in &resolved {
+                if !chunk.shares_column(&EMPTY_BLOCK_CHUNK, ColumnKind::Block) {
+                    apply_block_chunk(
+                        self.coord,
+                        lod_origin,
+                        c_coord,
+                        chunk,
+                        blocks,
+                        &mut center_has_blocks,
+                        &mut halo_has_blocks,
+                    );
+                }
+            }
+        }
+
+        {
+            let (densities, materials) = surf_scratch.halo_buffers_mut();
+            for &(c_coord, ref chunk) in &resolved {
+                apply_natural_chunk(self.coord, lod_origin, c_coord, chunk, densities, materials);
+            }
+        }
+
+        if halo_has_surface(surf_scratch.halo_buffers_mut().0) {
+            surf_scratch.extract_decoded_with_skirt(out, skirt_depth);
+        }
+        if halo_has_blocks {
+            surf_scratch.apply_block_halo_to_surface(center_has_blocks, halo_has_blocks, out);
+        }
+    }
+
+    fn resolve_dirty_chunk(
+        &self,
+        coord: ChunkCoord,
+        cached_opt: Option<Arc<ChunkData>>,
+    ) -> Option<Arc<ChunkData>> {
+        if let Some(chunk) = cached_opt {
+            return Some(chunk);
+        }
+        if let Ok(guard) = self.cache.read()
+            && let Some(chunk) = guard.get(&coord)
+        {
+            return Some(Arc::clone(chunk));
+        }
+        let storage = self.storage.as_deref()?;
+        let loaded = match storage.load_chunk(coord) {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => return None,
+            Err(err) => {
+                eprintln!("verdantor lod_overlay load failed for {coord:?}: {err}");
+                return None;
+            }
+        };
+        if let Ok(mut guard) = self.cache.write() {
+            return Some(Arc::clone(guard.entry(coord).or_insert(loaded)));
+        }
+        Some(loaded)
+    }
+}
+
+/// 枚举 `36³`（自然）与 `34³`（方块）边带可能与指定 L0 块相交的全部 `1..=max_lod` 父级 `LodCoord`。
+fn for_each_affected_lod(coord: ChunkCoord, max_lod: u8, mut f: impl FnMut(LodCoord)) {
+    let limit = max_lod.min(MAX_LOD_LEVEL);
+    for level in 1..=limit {
+        let step = 1_i64 << level;
+        let x0 = (coord.x - 1).div_euclid(step);
+        let x1 = (coord.x + 1).div_euclid(step);
+        let y0 = (coord.y - 1).div_euclid(step);
+        let y1 = (coord.y + 1).div_euclid(step);
+        let z0 = (coord.z - 1).div_euclid(step);
+        let z1 = (coord.z + 1).div_euclid(step);
+        for pz in z0..=z1 {
+            for py in y0..=y1 {
+                for px in x0..=x1 {
+                    f(LodCoord::new(level, ChunkCoord::new(px, py, pz)));
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn halo_has_surface(densities: &[u8]) -> bool {
+    let mut or_acc = 0_u8;
+    let mut and_acc = u8::MAX;
+    for &d in densities {
+        or_acc |= d;
+        and_acc &= d;
+        if (and_acc & 0x80) == 0 && (or_acc & 0x80) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+const fn block_threshold_for_level(level: u8) -> u16 {
+    match level {
+        1 => 1,
+        2 => 8,
+        _ => 32,
+    }
+}
+
+#[inline]
+fn accum_id(counts: &mut [(u16, u16); 16], len: &mut usize, id: u16) {
+    for entry in &mut counts[..*len] {
+        if entry.0 == id {
+            entry.1 = entry.1.saturating_add(1);
+            return;
+        }
+    }
+    if *len < counts.len() {
+        counts[*len] = (id, 1);
+        *len += 1;
+    }
+}
+
+#[inline]
+fn majority_id(counts: &[(u16, u16)]) -> u16 {
+    let mut best_id = 0_u16;
+    let mut best_cnt = 0_u16;
+    for &(id, cnt) in counts {
+        if cnt > best_cnt || (cnt == best_cnt && id < best_id) {
+            best_id = id;
+            best_cnt = cnt;
+        }
+    }
+    best_id
+}
+
+#[inline]
+fn brick_cell_overlap(
+    base_cell: i64,
+    brick_axis: u8,
+    cells_per_brick: usize,
+    edge: usize,
+) -> (i64, usize, usize) {
+    let f0 = base_cell + i64::from(brick_axis) * (cells_per_brick as i64);
+    let lo = (0_i64).max(-f0) as usize;
+    let hi = (cells_per_brick as i64).min(edge as i64 - f0).max(0) as usize;
+    (f0, lo, hi)
+}
+
+fn apply_natural_chunk(
+    lod: LodCoord,
+    lod_origin: [i64; 3],
+    chunk_coord: ChunkCoord,
+    chunk: &ChunkData,
+    densities: &mut [u8],
+    materials: &mut [NaturalId],
+) {
+    let Some(c_origin) = chunk_coord.origin_voxel() else {
+        return;
+    };
+    let step = 1_usize << lod.level;
+    let step_i = step as i64;
+    let step_f = step as f32;
+    let cells_per_brick = BRICK_EDGE_USIZE / step;
+    let n_voxels = (step * step * step) as u32;
+    let max_sat_solid = encode_distance_f32(-2.0 / step_f);
+    let min_sat_air = encode_distance_f32((127.0 / 64.0) / step_f);
+
+    let base_fx = (c_origin[0] - lod_origin[0]).div_euclid(step_i) + HALO as i64;
+    let base_fy = (c_origin[1] - lod_origin[1]).div_euclid(step_i) + HALO as i64;
+    let base_fz = (c_origin[2] - lod_origin[2]).div_euclid(step_i) + HALO as i64;
+
+    let mut nat_buf = [NaturalSample::AIR; BRICK_VOLUME];
+
+    for bz in 0..BRICKS_PER_AXIS {
+        let (fz0, cz_lo, cz_hi) = brick_cell_overlap(base_fz, bz, cells_per_brick, FIELD_EDGE);
+        if cz_lo >= cz_hi {
+            continue;
+        }
+        for by in 0..BRICKS_PER_AXIS {
+            let (fy0, cy_lo, cy_hi) = brick_cell_overlap(base_fy, by, cells_per_brick, FIELD_EDGE);
+            if cy_lo >= cy_hi {
+                continue;
+            }
+            for bx in 0..BRICKS_PER_AXIS {
+                let (fx0, cx_lo, cx_hi) =
+                    brick_cell_overlap(base_fx, bx, cells_per_brick, FIELD_EDGE);
+                if cx_lo >= cx_hi {
+                    continue;
+                }
+                let brick =
+                    BrickIndex::from_coords(bx, by, bz).expect("Brick 坐标位于 0..4 合法范围内");
+
+                match chunk.natural_brick(brick) {
+                    BrickView::Uniform(sample) => {
+                        let d = sample.density();
+                        let mat = sample.material();
+                        for cz in cz_lo..cz_hi {
+                            let fz = (fz0 + cz as i64) as usize;
+                            for cy in cy_lo..cy_hi {
+                                let fy = (fy0 + cy as i64) as usize;
+                                let row = FIELD_EDGE * (fy + FIELD_EDGE * fz);
+                                for cx in cx_lo..cx_hi {
+                                    let fx = (fx0 + cx as i64) as usize;
+                                    let dst = row + fx;
+                                    if d == 0 {
+                                        if densities[dst] > max_sat_solid {
+                                            densities[dst] = max_sat_solid;
+                                            materials[dst] = mat;
+                                        }
+                                    } else if d == u8::MAX {
+                                        if densities[dst] < min_sat_air {
+                                            densities[dst] = min_sat_air;
+                                            materials[dst] = NaturalId(0);
+                                        }
+                                    } else {
+                                        let cd = encode_distance_f32(
+                                            ((f32::from(d) - 128.0) / 64.0) / step_f,
+                                        );
+                                        densities[dst] = cd;
+                                        materials[dst] = if cd < NaturalSample::SURFACE {
+                                            mat
+                                        } else {
+                                            NaturalId(0)
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    BrickView::Mixed(mixed) => {
+                        mixed.decode_into(&mut nat_buf);
+                        for cz in cz_lo..cz_hi {
+                            let fz = (fz0 + cz as i64) as usize;
+                            let lz0 = cz * step;
+                            for cy in cy_lo..cy_hi {
+                                let fy = (fy0 + cy as i64) as usize;
+                                let ly0 = cy * step;
+                                let row = FIELD_EDGE * (fy + FIELD_EDGE * fz);
+                                for cx in cx_lo..cx_hi {
+                                    let fx = (fx0 + cx as i64) as usize;
+                                    let lx0 = cx * step;
+                                    let dst = row + fx;
+
+                                    let mut sum_d = 0_u32;
+                                    let mut counts = [(0_u16, 0_u16); 16];
+                                    let mut count_len = 0_usize;
+                                    for sz in lz0..lz0 + step {
+                                        let z_off = sz * BRICK_EDGE2_USIZE;
+                                        for sy in ly0..ly0 + step {
+                                            let s_row = z_off + sy * BRICK_EDGE_USIZE;
+                                            for sx in lx0..lx0 + step {
+                                                let s = nat_buf[s_row + sx];
+                                                sum_d += u32::from(s.density());
+                                                let m = s.material().0;
+                                                if m != 0 {
+                                                    accum_id(&mut counts, &mut count_len, m);
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if sum_d == 0 {
+                                        if densities[dst] > max_sat_solid {
+                                            densities[dst] = max_sat_solid;
+                                            materials[dst] =
+                                                NaturalId(majority_id(&counts[..count_len]));
+                                        }
+                                    } else if sum_d == 255 * n_voxels {
+                                        if densities[dst] < min_sat_air {
+                                            densities[dst] = min_sat_air;
+                                            materials[dst] = NaturalId(0);
+                                        }
+                                    } else {
+                                        let avg_d_l0 =
+                                            (sum_d as f32 / n_voxels as f32 - 128.0) / 64.0;
+                                        let cd = encode_distance_f32(avg_d_l0 / step_f);
+                                        densities[dst] = cd;
+                                        materials[dst] = if cd < NaturalSample::SURFACE {
+                                            NaturalId(majority_id(&counts[..count_len]))
+                                        } else {
+                                            NaturalId(0)
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn apply_block_chunk(
+    lod: LodCoord,
+    lod_origin: [i64; 3],
+    chunk_coord: ChunkCoord,
+    chunk: &ChunkData,
+    blocks: &mut [BlockId],
+    center_has_blocks: &mut bool,
+    halo_has_blocks: &mut bool,
+) {
+    let Some(c_origin) = chunk_coord.origin_voxel() else {
+        return;
+    };
+    let step = 1_usize << lod.level;
+    let step_i = step as i64;
+    let cells_per_brick = BRICK_EDGE_USIZE / step;
+    let threshold = block_threshold_for_level(lod.level);
+
+    let base_mx = (c_origin[0] - lod_origin[0]).div_euclid(step_i) + BLOCK_HALO as i64;
+    let base_my = (c_origin[1] - lod_origin[1]).div_euclid(step_i) + BLOCK_HALO as i64;
+    let base_mz = (c_origin[2] - lod_origin[2]).div_euclid(step_i) + BLOCK_HALO as i64;
+
+    let mut blk_buf = [BlockId(0); BRICK_VOLUME];
+
+    for bz in 0..BRICKS_PER_AXIS {
+        let (mz0, cz_lo, cz_hi) = brick_cell_overlap(base_mz, bz, cells_per_brick, BLOCK_EDGE);
+        if cz_lo >= cz_hi {
+            continue;
+        }
+        for by in 0..BRICKS_PER_AXIS {
+            let (my0, cy_lo, cy_hi) = brick_cell_overlap(base_my, by, cells_per_brick, BLOCK_EDGE);
+            if cy_lo >= cy_hi {
+                continue;
+            }
+            for bx in 0..BRICKS_PER_AXIS {
+                let (mx0, cx_lo, cx_hi) =
+                    brick_cell_overlap(base_mx, bx, cells_per_brick, BLOCK_EDGE);
+                if cx_lo >= cx_hi {
+                    continue;
+                }
+                let brick =
+                    BrickIndex::from_coords(bx, by, bz).expect("Brick 坐标位于 0..4 合法范围内");
+
+                match chunk.block_brick(brick) {
+                    BrickView::Uniform(BlockId(0)) => {}
+                    BrickView::Uniform(block) => {
+                        *halo_has_blocks = true;
+                        for cz in cz_lo..cz_hi {
+                            let mz = (mz0 + cz as i64) as usize;
+                            let z_in = (1..BLOCK_EDGE - 1).contains(&mz);
+                            for cy in cy_lo..cy_hi {
+                                let my = (my0 + cy as i64) as usize;
+                                let yz_in = z_in && (1..BLOCK_EDGE - 1).contains(&my);
+                                let row = my * BLOCK_EDGE + mz * BLOCK_EDGE2;
+                                for cx in cx_lo..cx_hi {
+                                    let mx = (mx0 + cx as i64) as usize;
+                                    blocks[row + mx] = block;
+                                    if yz_in && (1..BLOCK_EDGE - 1).contains(&mx) {
+                                        *center_has_blocks = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    BrickView::Mixed(mixed) => {
+                        if mixed.mask().is_empty() {
+                            continue;
+                        }
+                        mixed.decode_into(&mut blk_buf);
+                        for cz in cz_lo..cz_hi {
+                            let mz = (mz0 + cz as i64) as usize;
+                            let lz0 = cz * step;
+                            let z_in = (1..BLOCK_EDGE - 1).contains(&mz);
+                            for cy in cy_lo..cy_hi {
+                                let my = (my0 + cy as i64) as usize;
+                                let ly0 = cy * step;
+                                let yz_in = z_in && (1..BLOCK_EDGE - 1).contains(&my);
+                                let row = my * BLOCK_EDGE + mz * BLOCK_EDGE2;
+                                for cx in cx_lo..cx_hi {
+                                    let mx = (mx0 + cx as i64) as usize;
+                                    let lx0 = cx * step;
+
+                                    let mut total = 0_u16;
+                                    let mut counts = [(0_u16, 0_u16); 16];
+                                    let mut count_len = 0_usize;
+                                    for sz in lz0..lz0 + step {
+                                        let z_off = sz * BRICK_EDGE2_USIZE;
+                                        for sy in ly0..ly0 + step {
+                                            let s_row = z_off + sy * BRICK_EDGE_USIZE;
+                                            for sx in lx0..lx0 + step {
+                                                let id = blk_buf[s_row + sx].0;
+                                                if id != 0 {
+                                                    total += 1;
+                                                    accum_id(&mut counts, &mut count_len, id);
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if total >= threshold {
+                                        blocks[row + mx] =
+                                            BlockId(majority_id(&counts[..count_len]));
+                                        *halo_has_blocks = true;
+                                        if yz_in && (1..BLOCK_EDGE - 1).contains(&mx) {
+                                            *center_has_blocks = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use mesher::{decode_block_material, is_block_material};
+    use voxel::CHUNK_EDGE;
+
+    use super::*;
+    use crate::{BLOCK_BRICK, MAT_ROCK, StreamerConfig, TerrainConfig, WorldEvent, WorldStreamer};
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "verdantor_lod_overlay_{tag}_{}_{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn collect_meshes(events: Vec<WorldEvent>, out: &mut HashMap<LodCoord, Arc<SurfaceGeometry>>) {
+        for ev in events {
+            match ev {
+                WorldEvent::MeshReady { coord, geometry } => {
+                    out.insert(coord, geometry);
+                }
+                WorldEvent::MeshUnloaded(coord) => {
+                    out.remove(&coord);
+                }
+            }
+        }
+    }
+
+    fn build_tower_and_pit(streamer: &mut WorldStreamer) -> (ChunkCoord, [i64; 3], [f32; 3]) {
+        let hit = streamer
+            .collider()
+            .raycast([8.25, 28.0, 8.25], [0.0, -1.0, 0.0], 40.0)
+            .expect("近景地表必命中");
+        let base_v = hit.place_voxel;
+        // 砌一座 4×8×4 硬砖塔（世界尺度 2m × 4m × 2m），确保在 L1 与 L2 均清晰显形。
+        for dy in 0..8_i64 {
+            for dz in 0..4_i64 {
+                for dx in 0..4_i64 {
+                    let outcome = streamer.edit_block(
+                        [base_v[0] + dx, base_v[1] + dy, base_v[2] + dz],
+                        BLOCK_BRICK,
+                    );
+                    assert!(outcome.modified_voxels > 0);
+                }
+            }
+        }
+
+        // 在砖塔旁偏移 10m 处挖一个 r=4m 的大矿坑。
+        let pit_hit = streamer
+            .collider()
+            .raycast([18.25, 28.0, 8.25], [0.0, -1.0, 0.0], 40.0)
+            .expect("矿坑位置地表必命中");
+        let pit_center = pit_hit.point_m;
+        let sculpt = streamer.edit_natural_sphere(pit_center, 4.0, 255, NaturalId(0));
+        assert!(sculpt.modified_voxels > 50, "大矿坑应雕刻大量体素");
+
+        let tower_chunk = ChunkCoord::from_world_voxel(base_v[0], base_v[1], base_v[2]);
+        (tower_chunk, base_v, pit_center)
+    }
+
+    fn assert_valid_geom(geom: &SurfaceGeometry) {
+        assert!(geom.indices.len().is_multiple_of(3));
+        for v in &geom.vertices {
+            assert!(v.position.iter().all(|c| c.is_finite()));
+            assert!(v.normal.iter().all(|n| n.is_finite()));
+        }
+    }
+
+    fn check_tower_and_pit_in_coarse(
+        level: u8,
+        tower_lod: LodCoord,
+        pit_lods: &[LodCoord],
+        edited_map: &HashMap<LodCoord, Arc<SurfaceGeometry>>,
+        generator: &TerrainGenerator,
+        tower_base_v: [i64; 3],
+        pit_center_m: [f32; 3],
+    ) {
+        let mut gs = WorldgenScratch::default();
+        let mut ss = SurfaceScratch::default();
+
+        let edited_tower = edited_map
+            .get(&tower_lod)
+            .unwrap_or_else(|| panic!("L{level} 砖塔粗块 {tower_lod:?} 必须存在"));
+        assert_valid_geom(edited_tower);
+        let mut base_tower = SurfaceGeometry::default();
+        generator.generate_lod_mesh_into(tower_lod, &mut gs, &mut ss, 0.75, &mut base_tower);
+        assert_ne!(
+            (edited_tower.vertices.len(), edited_tower.indices.len()),
+            (base_tower.vertices.len(), base_tower.indices.len()),
+            "L{level} 砖塔粗块网格必须与纯程序化基线产生几何差异"
+        );
+
+        let world_pos = |lod: LodCoord, local: [f32; 3]| -> [f32; 3] {
+            let origin_v = lod.origin_voxel().unwrap();
+            let scale_m = lod.step() as f32 * 0.5;
+            [
+                origin_v[0] as f32 * 0.5 + local[0] * scale_m,
+                origin_v[1] as f32 * 0.5 + local[1] * scale_m,
+                origin_v[2] as f32 * 0.5 + local[2] * scale_m,
+            ]
+        };
+
+        // 1. 验证砖塔高处新增硬方块材质顶点。
+        let tower_top_y_m = (tower_base_v[1] + 6) as f32 * 0.5;
+        let tower_brick_verts = edited_tower
+            .vertices
+            .iter()
+            .filter(|v| {
+                decode_block_material(v.materials[0]) == Some(BLOCK_BRICK)
+                    && world_pos(tower_lod, v.position)[1] >= tower_top_y_m - 1.5
+            })
+            .count();
+        assert!(
+            tower_brick_verts >= 4,
+            "L{level} 粗块必须包含高处砖塔硬方块顶点 (found {tower_brick_verts})"
+        );
+        assert!(
+            base_tower
+                .vertices
+                .iter()
+                .all(|v| !is_block_material(v.materials[0])),
+            "未修改基线不应包含硬方块材质"
+        );
+
+        // 2. 验证 r=4m 大坑范围内（限定地表高度带，避开 -30m 深层地下洞穴）最低表面顶点明显下陷。
+        let y_lo = pit_center_m[1] - 6.0;
+        let y_hi = pit_center_m[1] + 4.0;
+        let mut edited_pit_min = f32::INFINITY;
+        let mut base_pit_min = f32::INFINITY;
+        for &lod in pit_lods {
+            if let Some(g) = edited_map.get(&lod) {
+                assert_valid_geom(g);
+                for v in g
+                    .vertices
+                    .iter()
+                    .filter(|v| !is_block_material(v.materials[0]))
+                {
+                    let p = world_pos(lod, v.position);
+                    let dx = p[0] - pit_center_m[0];
+                    let dz = p[2] - pit_center_m[2];
+                    if dx * dx + dz * dz <= 3.5 * 3.5 && (y_lo..=y_hi).contains(&p[1]) {
+                        edited_pit_min = edited_pit_min.min(p[1]);
+                    }
+                }
+            }
+            let mut bg = SurfaceGeometry::default();
+            generator.generate_lod_mesh_into(lod, &mut gs, &mut ss, 0.75, &mut bg);
+            for v in &bg.vertices {
+                let p = world_pos(lod, v.position);
+                let dx = p[0] - pit_center_m[0];
+                let dz = p[2] - pit_center_m[2];
+                if dx * dx + dz * dz <= 3.5 * 3.5 && (y_lo..=y_hi).contains(&p[1]) {
+                    base_pit_min = base_pit_min.min(p[1]);
+                }
+            }
+        }
+        assert!(
+            edited_pit_min < base_pit_min - 1.2,
+            "L{level} 矿坑区域表面顶点必须明显下陷: edited={edited_pit_min}, base={base_pit_min}"
+        );
+    }
+
+    #[test]
+    fn unmodified_region_has_o1_miss_and_bit_exact_baseline() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut overlay = LodOverlay::default();
+        let mut gs = WorldgenScratch::default();
+        let mut ss = SurfaceScratch::default();
+
+        let untouched_l1 = LodCoord::new(1, ChunkCoord::new(3, 0, -2));
+        assert!(!overlay.lod_to_dirty.contains_key(&untouched_l1));
+        assert!(overlay.prepare_lod_job(untouched_l1, None).is_none());
+
+        // 即使在别处存在脏块，未命中区域仍保持 O(1) 返回 None 且与纯程序化比特级一致。
+        let far_dirty = ChunkData::uniform(VoxelSample {
+            natural: NaturalSample::saturated(MAT_ROCK),
+            block: BLOCK_BRICK,
+            liquid: voxel::LiquidId(0),
+        });
+        let affected =
+            overlay.upsert_dirty_batch(&[(ChunkCoord::new(-20, 0, -20), Arc::new(far_dirty))], 3);
+        assert!(!affected.is_empty());
+        assert!(!overlay.lod_to_dirty.contains_key(&untouched_l1));
+        assert!(overlay.prepare_lod_job(untouched_l1, None).is_none());
+
+        let mut base = SurfaceGeometry::default();
+        let mut fast = SurfaceGeometry::default();
+        generator.generate_lod_mesh_into(untouched_l1, &mut gs, &mut ss, 0.75, &mut base);
+        LodOverlayJob::run_or_procedural(
+            overlay.prepare_lod_job(untouched_l1, None),
+            &generator,
+            untouched_l1,
+            &mut gs,
+            &mut ss,
+            0.75,
+            &mut fast,
+        );
+        assert_eq!(base, fast);
+    }
+
+    #[test]
+    fn brick_tower_and_pit_survive_l0_unload_and_cold_storage_restart() {
+        let dir = TempDir::new("e2e");
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let seed = generator.config().seed;
+        let cfg = StreamerConfig {
+            max_in_flight_gen: 64,
+            max_in_flight_mesh: 64,
+            unload_hysteresis: 1,
+            max_lod: 3,
+        };
+
+        let (tower_chunk, tower_base_v, pit_center_m) = {
+            let storage = Arc::new(WorldStorage::open(&dir.path, seed).expect("open storage"));
+            let mut streamer = WorldStreamer::with_storage(generator, cfg, Arc::clone(&storage));
+            let mut events = Vec::new();
+            streamer.update_focus(ChunkCoord::new(0, 0, 0), 2);
+            streamer.wait_until_idle(&mut events);
+
+            let (tower_chunk, tower_base_v, pit_center_m) = build_tower_and_pit(&mut streamer);
+            let pit_chunk = ChunkCoord::from_world_voxel(
+                (pit_center_m[0] * 2.0).floor() as i64,
+                (pit_center_m[1] * 2.0).floor() as i64,
+                (pit_center_m[2] * 2.0).floor() as i64,
+            );
+
+            // 1. 飞远至 L1 视野（L0 完全卸载），验证内存中已卸载 L0 的改造仍在 L1 精确保留。
+            events.clear();
+            let l1_focus = tower_chunk.offset(6, 0, 0).unwrap();
+            streamer.update_focus(l1_focus, 3);
+            streamer.wait_until_idle(&mut events);
+            assert!(
+                streamer.chunk(tower_chunk).is_none() && streamer.chunk(pit_chunk).is_none(),
+                "飞远后目标 L0 块必须已从内存卸载"
+            );
+
+            let mut meshes = HashMap::new();
+            collect_meshes(events, &mut meshes);
+            let l1_coord = LodCoord::l0(tower_chunk).parent();
+            let l1_pit_col = [
+                LodCoord::new(1, ChunkCoord::new(l1_coord.coord.x, 0, l1_coord.coord.z)),
+                LodCoord::new(1, ChunkCoord::new(l1_coord.coord.x, -1, l1_coord.coord.z)),
+            ];
+            check_tower_and_pit_in_coarse(
+                1,
+                l1_coord,
+                &l1_pit_col,
+                &meshes,
+                &generator,
+                tower_base_v,
+                pit_center_m,
+            );
+
+            // 验证邻近 halo 接缝粗块也可正确构网且无异常顶点。
+            let neighbor_l1 = LodCoord::new(1, l1_coord.coord.offset(1, 0, 0).unwrap());
+            if let Some(nb_geom) = meshes.get(&neighbor_l1) {
+                assert_valid_geom(nb_geom);
+            }
+
+            // 2. 再飞远至 L2 视野，验证 L2 同样清晰呈现砖塔与大矿坑。
+            let mut l2_events = Vec::new();
+            let l2_focus = tower_chunk.offset(14, 0, 0).unwrap();
+            streamer.update_focus(l2_focus, 3);
+            streamer.wait_until_idle(&mut l2_events);
+            collect_meshes(l2_events, &mut meshes);
+            let l2_coord = l1_coord.parent();
+            let l2_pit_col = [
+                LodCoord::new(2, ChunkCoord::new(l2_coord.coord.x, 0, l2_coord.coord.z)),
+                LodCoord::new(2, ChunkCoord::new(l2_coord.coord.x, -1, l2_coord.coord.z)),
+            ];
+            check_tower_and_pit_in_coarse(
+                2,
+                l2_coord,
+                &l2_pit_col,
+                &meshes,
+                &generator,
+                tower_base_v,
+                pit_center_m,
+            );
+
+            streamer.shutdown_storage().expect("flush storage");
+            (tower_chunk, tower_base_v, pit_center_m)
+        };
+
+        // 3. 冷重启新建 WorldStorage & WorldStreamer，从未踏入 L0 范围直接加载远景 L1/L2。
+        let storage2 = Arc::new(WorldStorage::open(&dir.path, seed).expect("reopen storage"));
+        assert!(!storage2.dirty_coords().is_empty());
+        let mut streamer2 = WorldStreamer::with_storage(generator, cfg, storage2);
+
+        let mut cold_l1_events = Vec::new();
+        streamer2.update_focus(tower_chunk.offset(6, 0, 0).unwrap(), 3);
+        streamer2.wait_until_idle(&mut cold_l1_events);
+        assert!(
+            streamer2.chunk(tower_chunk).is_none(),
+            "冷重启远距视角不应加载目标 L0"
+        );
+        let mut cold_meshes = HashMap::new();
+        collect_meshes(cold_l1_events, &mut cold_meshes);
+        let l1_coord = LodCoord::l0(tower_chunk).parent();
+        let l1_pit_col = [
+            LodCoord::new(1, ChunkCoord::new(l1_coord.coord.x, 0, l1_coord.coord.z)),
+            LodCoord::new(1, ChunkCoord::new(l1_coord.coord.x, -1, l1_coord.coord.z)),
+        ];
+        check_tower_and_pit_in_coarse(
+            1,
+            l1_coord,
+            &l1_pit_col,
+            &cold_meshes,
+            &generator,
+            tower_base_v,
+            pit_center_m,
+        );
+
+        let mut cold_l2_events = Vec::new();
+        streamer2.update_focus(tower_chunk.offset(14, 0, 0).unwrap(), 3);
+        streamer2.wait_until_idle(&mut cold_l2_events);
+        collect_meshes(cold_l2_events, &mut cold_meshes);
+        let l2_coord = l1_coord.parent();
+        let l2_pit_col = [
+            LodCoord::new(2, ChunkCoord::new(l2_coord.coord.x, 0, l2_coord.coord.z)),
+            LodCoord::new(2, ChunkCoord::new(l2_coord.coord.x, -1, l2_coord.coord.z)),
+        ];
+        check_tower_and_pit_in_coarse(
+            2,
+            l2_coord,
+            &l2_pit_col,
+            &cold_meshes,
+            &generator,
+            tower_base_v,
+            pit_center_m,
+        );
+
+        // 验证纯内存（无 storage）时 L0 卸载后依然在 L1 保留修改。
+        let mut mem_only = WorldStreamer::new(generator, cfg);
+        let mut mem_events = Vec::new();
+        mem_only.update_focus(ChunkCoord::new(0, 0, 0), 2);
+        mem_only.wait_until_idle(&mut mem_events);
+        let (mem_tc, mem_bv, mem_pit) = build_tower_and_pit(&mut mem_only);
+        mem_events.clear();
+        mem_only.update_focus(mem_tc.offset(6, 0, 0).unwrap(), 3);
+        mem_only.wait_until_idle(&mut mem_events);
+        assert!(mem_only.chunk(mem_tc).is_none());
+        let mut mem_meshes = HashMap::new();
+        collect_meshes(mem_events, &mut mem_meshes);
+        let mem_l1 = LodCoord::l0(mem_tc).parent();
+        let mem_pit_col = [
+            LodCoord::new(1, ChunkCoord::new(mem_l1.coord.x, 0, mem_l1.coord.z)),
+            LodCoord::new(1, ChunkCoord::new(mem_l1.coord.x, -1, mem_l1.coord.z)),
+        ];
+        check_tower_and_pit_in_coarse(
+            1,
+            mem_l1,
+            &mem_pit_col,
+            &mem_meshes,
+            &generator,
+            mem_bv,
+            mem_pit,
+        );
+    }
+
+    #[test]
+    fn live_edit_touching_active_l1_halo_triggers_async_refresh() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let cfg = StreamerConfig {
+            max_in_flight_gen: 64,
+            max_in_flight_mesh: 64,
+            unload_hysteresis: 1,
+            max_lod: 2,
+        };
+        let mut streamer = WorldStreamer::new(generator, cfg);
+        let mut events = Vec::new();
+        streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+        streamer.wait_until_idle(&mut events);
+        let mut meshes = HashMap::new();
+        collect_meshes(events, &mut meshes);
+
+        // 在 r=1 时，L0 覆盖 [-2..=1]，相邻 L1 块 (1, cy/2, 0) [x ∈ 32..64m] 已在 L1 活跃。
+        // 在 L0 边缘 x=31.75m 处向下雕刻，影响 target_l1 的 36³ 自然边带并触发异步重生成。
+        let edge_chunk = ChunkCoord::new(1, 0, 0);
+        let origin = edge_chunk.origin_voxel().unwrap();
+        let hit = streamer
+            .collider()
+            .raycast(
+                [
+                    (origin[0] + 31) as f32 * 0.5 + 0.25,
+                    28.0,
+                    (origin[2] + 8) as f32 * 0.5 + 0.25,
+                ],
+                [0.0, -1.0, 0.0],
+                48.0,
+            )
+            .expect("边缘块地表必命中");
+        let hit_chunk =
+            ChunkCoord::from_world_voxel(hit.hit_voxel[0], hit.hit_voxel[1], hit.hit_voxel[2]);
+        let target_l1 = LodCoord::new(1, ChunkCoord::new(1, hit_chunk.y.div_euclid(2), 0));
+        let before_l1 = meshes
+            .get(&target_l1)
+            .cloned()
+            .expect("目标 L1 块初始已交付");
+
+        let outcome = streamer.edit_natural_sphere(hit.point_m, 2.0, 255, NaturalId(0));
+        assert!(outcome.modified_voxels > 0);
+        // 同步编辑只输出 L0，不阻塞做 L1 重构。
+        assert!(outcome.updated_meshes.iter().all(|(c, _)| c.level == 0));
+
+        let mut refresh_events = Vec::new();
+        streamer.wait_until_idle(&mut refresh_events);
+        assert!(
+            refresh_events
+                .iter()
+                .any(|ev| matches!(ev, WorldEvent::MeshReady { coord, .. } if *coord == target_l1)),
+            "L0 边界编辑必须触发受影响活跃 L1 粗块异步重生成"
+        );
+        collect_meshes(refresh_events, &mut meshes);
+        let after_l1 = meshes.get(&target_l1).unwrap();
+        assert_ne!(after_l1.as_ref(), before_l1.as_ref());
+    }
+
+    #[test]
+    fn sky_tower_extends_above_procedural_sky_early_exit() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let cfg = StreamerConfig {
+            max_in_flight_gen: 64,
+            max_in_flight_mesh: 64,
+            unload_hysteresis: 1,
+            max_lod: 2,
+        };
+        let mut streamer = WorldStreamer::new(generator, cfg);
+        let mut events = Vec::new();
+        // 天空块 cy=2 (y >= 32m, 高于地形最大高度 ~28m)，纯程序化基线在 L1 必为空。
+        let sky_chunk = ChunkCoord::new(0, 2, 0);
+        streamer.update_focus(sky_chunk, 1);
+        streamer.wait_until_idle(&mut events);
+        let origin = sky_chunk.origin_voxel().unwrap();
+        for dy in 0..4_i64 {
+            for dz in 0..2_i64 {
+                for dx in 0..2_i64 {
+                    streamer.edit_block(
+                        [origin[0] + dx, origin[1] + dy, origin[2] + dz],
+                        BLOCK_BRICK,
+                    );
+                }
+            }
+        }
+        events.clear();
+        streamer.update_focus(sky_chunk.offset(6, 0, 0).unwrap(), 3);
+        streamer.wait_until_idle(&mut events);
+        let mut meshes = HashMap::new();
+        collect_meshes(events, &mut meshes);
+        let sky_l1 = LodCoord::l0(sky_chunk).parent();
+        let geom = meshes.get(&sky_l1).expect("天空区新建砖块必须在 L1 显形");
+        assert!(!geom.is_empty());
+        assert!(
+            geom.vertices
+                .iter()
+                .any(|v| is_block_material(v.materials[0]))
+        );
+        let _ = CHUNK_EDGE;
+    }
+}

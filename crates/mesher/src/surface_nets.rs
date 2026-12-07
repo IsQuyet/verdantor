@@ -109,6 +109,34 @@ impl SurfaceScratch {
         (&mut self.densities, &mut self.materials)
     }
 
+    /// 准备并返回可写的 34³ 硬方块边带缓冲，供粗层或自定义采样直接填充。
+    pub fn block_halo_buffer_mut(&mut self) -> &mut [BlockId] {
+        if self.blocks.len() != BLOCK_VOLUME {
+            self.blocks.resize(BLOCK_VOLUME, BlockId(0));
+        }
+        &mut self.blocks
+    }
+
+    /// 应用已填充的 34³ 硬方块边带缓冲：先裁剪自然接触面，再追加中心区贪心硬方块网格。
+    pub fn apply_block_halo_to_surface(
+        &mut self,
+        center_has_blocks: bool,
+        halo_has_blocks: bool,
+        out: &mut SurfaceGeometry,
+    ) {
+        self.center_has_blocks = center_has_blocks;
+        self.halo_has_blocks = halo_has_blocks;
+        if !halo_has_blocks {
+            return;
+        }
+        if !out.indices.is_empty() {
+            self.clip_contact_decoded(out);
+        }
+        if center_has_blocks {
+            self.append_block_mesh_decoded(out);
+        }
+    }
+
     /// 仅解包 36³ 自然边带到复用缓冲；若邻域处于等值面同侧则 O(1) 早退并返回 `false`。
     pub fn decode_halo(&mut self, neighborhood: &ChunkNeighborhood<'_>) -> bool {
         if neighborhood.all_uniform_same_side() {

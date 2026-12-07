@@ -2,6 +2,7 @@ use std::time::Instant;
 
 use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
 use voxel::{BlockId, CHUNK_EDGE, ChunkCoord, NaturalId};
 use world::{
     BLOCK_AIR, BLOCK_BRICK, BLOCK_STONE, BLOCK_WOOD, CHARACTER_RADIUS, CharacterState, MAT_ROCK,
@@ -132,9 +133,10 @@ fn handle_editing(
     mut streamer_host: NonSendMut<StreamerHost>,
     mut sync: ResMut<WorldSyncState>,
     mut edit_state: ResMut<EditState>,
+    primary: Query<&Window, With<PrimaryWindow>>,
     mut gizmos: Gizmos,
 ) {
-    if !cam_state.interactive {
+    if !cam_state.interactive || primary.single().is_ok_and(|w| !w.focused) {
         wheel.clear();
         return;
     }

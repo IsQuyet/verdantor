@@ -423,6 +423,24 @@ impl WorldStorage {
         self.shared.lock().map(|s| s.pending.len()).unwrap_or(0)
     }
 
+    /// 返回当前已持久化或待落盘的全部脏 L0 区块坐标集合（零负载读取）。
+    #[must_use]
+    pub fn dirty_coords(&self) -> Vec<ChunkCoord> {
+        let mut coords: Vec<ChunkCoord> = self
+            .disk
+            .read()
+            .map(|d| d.index.keys().copied().collect())
+            .unwrap_or_default();
+        if let Ok(state) = self.shared.lock()
+            && !state.pending.is_empty()
+        {
+            coords.extend(state.pending.keys().copied());
+            coords.sort_unstable();
+            coords.dedup();
+        }
+        coords
+    }
+
     #[must_use]
     pub fn stats(&self) -> StorageStats {
         let pending_dirty = self.pending_dirty_count();

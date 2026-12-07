@@ -12,10 +12,12 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bevy::light::{CascadeShadowConfigBuilder, GlobalAmbientLight};
 use bevy::prelude::*;
 use bevy::window::{PresentMode, WindowResolution};
+use bevy::winit::{UpdateMode, WinitSettings};
 use world::MAX_LOD_LEVEL;
 
 use crate::bench::{BenchPlugin, EditBenchPlugin};
@@ -39,9 +41,18 @@ struct CliOptions {
     bench_speed_mps: Option<f32>,
     world_dir: Option<PathBuf>,
     no_hud: bool,
+    vsync: Option<bool>,
 }
 
 fn parse_args() -> Result<Option<CliOptions>, String> {
+    parse_args_from(env::args().skip(1))
+}
+
+fn parse_args_from<I, S>(args: I) -> Result<Option<CliOptions>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     let mut radius_chunks = 8_i64;
     let mut lod_max = MAX_LOD_LEVEL;
     let mut bench_scene = false;
@@ -50,17 +61,20 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
     let mut bench_speed_mps = None;
     let mut world_dir = None;
     let mut no_hud = false;
+    let mut vsync = None;
 
-    let mut args = env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
+    let mut args = args.into_iter();
+    while let Some(raw) = args.next() {
+        let arg = raw.as_ref();
+        match arg {
             "--help" | "-h" => {
                 println!(
                     "Verdantor 体素地形客户端\n\
-                     用法: verdantor [--world <dir>] [--radius <chunks>] [--lod-max <0..=3>] [--no-hud] [--bench-scene | --bench-edit | --bench-persist] [--speed <mps>]\n\
+                     用法: verdantor [--world <dir>] [--radius <chunks>] [--lod-max <0..=3>] [--vsync <on|off>] [--no-hud] [--bench-scene | --bench-edit | --bench-persist] [--speed <mps>]\n\
                      --world <dir>       持久化世界目录（存在 world.meta 则恢复种子与姿态，否则新建；未传则纯内存零 I/O）\n\
                      --radius <chunks>   基础视距半径（L0 Chunk 数，默认 8；L0-L3 有效半径 1024m）\n\
                      --lod-max <0..=3>   最大 LOD 层级（默认 3 = L0-L3 1024m，0 = M1 纯 L0）\n\
+                     --vsync <on|off>    垂直同步开关（交互默认 on，--bench-* 默认 off）\n\
                      --no-hud            启动时默认隐藏调试 HUD（仍可按 F3 切换显隐）\n\
                      --bench-scene       运行固定路线真实 GPU 基准并输出结构化报告\n\
                      --bench-edit        运行真机 GPU 编辑端到端延迟与砖墙合批基准\n\
@@ -73,10 +87,22 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
                 let Some(val) = args.next() else {
                     return Err("--world 缺少目录路径参数".to_owned());
                 };
-                world_dir = Some(PathBuf::from(val));
+                world_dir = Some(PathBuf::from(val.as_ref()));
             }
             "--no-hud" => {
                 no_hud = true;
+            }
+            "--vsync" => {
+                let Some(val) = args.next() else {
+                    return Err("--vsync 缺少开关参数（应为 on 或 off）".to_owned());
+                };
+                vsync = Some(match val.as_ref() {
+                    "on" => true,
+                    "off" => false,
+                    other => {
+                        return Err(format!("--vsync 参数 '{other}' 无效（应为 on 或 off）"));
+                    }
+                });
             }
             "--bench-scene" => {
                 bench_scene = true;
@@ -92,8 +118,9 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
                     return Err("--radius 缺少数值参数".to_owned());
                 };
                 let parsed: i64 = val
+                    .as_ref()
                     .parse()
-                    .map_err(|e| format!("--radius 参数 '{val}' 无效: {e}"))?;
+                    .map_err(|e| format!("--radius 参数 '{}' 无效: {e}", val.as_ref()))?;
                 if parsed < 1 {
                     return Err("--radius 必须 >= 1".to_owned());
                 }
@@ -104,8 +131,9 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
                     return Err("--lod-max 缺少数值参数".to_owned());
                 };
                 let parsed: u8 = val
+                    .as_ref()
                     .parse()
-                    .map_err(|e| format!("--lod-max 参数 '{val}' 无效: {e}"))?;
+                    .map_err(|e| format!("--lod-max 参数 '{}' 无效: {e}", val.as_ref()))?;
                 if parsed > MAX_LOD_LEVEL {
                     return Err(format!("--lod-max 必须在 0..={MAX_LOD_LEVEL} 之间"));
                 }
@@ -116,8 +144,9 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
                     return Err("--speed 缺少数值参数".to_owned());
                 };
                 let parsed: f32 = val
+                    .as_ref()
                     .parse()
-                    .map_err(|e| format!("--speed 参数 '{val}' 无效: {e}"))?;
+                    .map_err(|e| format!("--speed 参数 '{}' 无效: {e}", val.as_ref()))?;
                 if !parsed.is_finite() || parsed <= 0.0 {
                     return Err("--speed 必须为正数".to_owned());
                 }
@@ -143,7 +172,32 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
         bench_speed_mps,
         world_dir,
         no_hud,
+        vsync,
     }))
+}
+
+#[inline]
+const fn resolve_present_mode(vsync: Option<bool>, is_bench: bool) -> PresentMode {
+    let enabled = match vsync {
+        Some(explicit) => explicit,
+        None => !is_bench,
+    };
+    if enabled {
+        PresentMode::AutoVsync
+    } else {
+        PresentMode::AutoNoVsync
+    }
+}
+
+fn winit_settings_for_mode(is_bench: bool) -> WinitSettings {
+    if is_bench {
+        WinitSettings::continuous()
+    } else {
+        WinitSettings {
+            focused_mode: UpdateMode::Continuous,
+            unfocused_mode: UpdateMode::reactive_low_power(Duration::from_millis(50)),
+        }
+    }
 }
 
 fn setup_lighting(mut commands: Commands, view_config: Res<ViewConfig>) {
@@ -207,13 +261,11 @@ fn main() -> ExitCode {
     };
 
     let is_bench = opts.bench_scene || opts.bench_edit || opts.bench_persist;
-    let (present_mode, resolution) = if is_bench {
-        (
-            PresentMode::AutoNoVsync,
-            WindowResolution::new(1280, 720).with_scale_factor_override(1.0),
-        )
+    let present_mode = resolve_present_mode(opts.vsync, is_bench);
+    let resolution = if is_bench {
+        WindowResolution::new(1280, 720).with_scale_factor_override(1.0)
     } else {
-        (PresentMode::AutoVsync, WindowResolution::new(1280, 720))
+        WindowResolution::new(1280, 720)
     };
 
     let view_config = ViewConfig {
@@ -253,6 +305,7 @@ fn main() -> ExitCode {
         }),
         ..default()
     }))
+    .insert_resource(winit_settings_for_mode(is_bench))
     .insert_resource(ClearColor(Color::srgb(0.54, 0.73, 0.90)))
     .insert_resource(GlobalAmbientLight {
         brightness: 260.0,
@@ -329,4 +382,53 @@ fn main() -> ExitCode {
     }
 
     exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vsync_cli_parses_defaults_and_overrides() {
+        let interactive_default = parse_args_from(["--radius", "6"]).unwrap().unwrap();
+        assert_eq!(interactive_default.vsync, None);
+        assert_eq!(
+            resolve_present_mode(interactive_default.vsync, false),
+            PresentMode::AutoVsync
+        );
+
+        let interactive_off = parse_args_from(["--vsync", "off"]).unwrap().unwrap();
+        assert_eq!(interactive_off.vsync, Some(false));
+        assert_eq!(
+            resolve_present_mode(interactive_off.vsync, false),
+            PresentMode::AutoNoVsync
+        );
+
+        let bench_default = parse_args_from(["--bench-scene"]).unwrap().unwrap();
+        assert_eq!(
+            resolve_present_mode(bench_default.vsync, true),
+            PresentMode::AutoNoVsync
+        );
+
+        let bench_on = parse_args_from(["--bench-persist", "--vsync", "on"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolve_present_mode(bench_on.vsync, true),
+            PresentMode::AutoVsync
+        );
+
+        assert!(parse_args_from(["--vsync"]).is_err());
+        assert!(parse_args_from(["--vsync", "adaptive"]).is_err());
+
+        let interactive_winit = winit_settings_for_mode(false);
+        assert_eq!(interactive_winit.focused_mode, UpdateMode::Continuous);
+        assert_eq!(
+            interactive_winit.unfocused_mode,
+            UpdateMode::reactive_low_power(Duration::from_millis(50))
+        );
+        let bench_winit = winit_settings_for_mode(true);
+        assert_eq!(bench_winit.focused_mode, UpdateMode::Continuous);
+        assert_eq!(bench_winit.unfocused_mode, UpdateMode::Continuous);
+    }
 }

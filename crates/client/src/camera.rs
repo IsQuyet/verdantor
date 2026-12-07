@@ -2,7 +2,7 @@ use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
-use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
+use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowFocused};
 use voxel::ChunkCoord;
 
 use crate::mesh_pack::CHUNK_SIZE_METERS;
@@ -181,24 +181,44 @@ fn control_look(
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
+    mut focus_events: MessageReader<WindowFocused>,
     mut state: ResMut<CameraState>,
     mut camera: Single<&mut Transform, With<FlyCamera>>,
-    mut cursor: Query<&mut CursorOptions, With<PrimaryWindow>>,
+    mut primary: Query<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
 ) {
     state.just_locked_this_frame = false;
     if !state.interactive {
+        focus_events.clear();
+        return;
+    }
+
+    let mut lost_focus = false;
+    for ev in focus_events.read() {
+        if !ev.focused {
+            lost_focus = true;
+        }
+    }
+
+    let window_focused = primary.single().map_or(true, |(w, _)| w.focused);
+    if lost_focus || !window_focused {
+        if state.cursor_locked {
+            state.cursor_locked = false;
+            if let Ok((_, mut options)) = primary.single_mut() {
+                apply_cursor_lock(&mut options, false);
+            }
+        }
         return;
     }
 
     if keys.just_pressed(KeyCode::Escape) {
         state.cursor_locked = !state.cursor_locked;
-        if let Ok(mut options) = cursor.single_mut() {
+        if let Ok((_, mut options)) = primary.single_mut() {
             apply_cursor_lock(&mut options, state.cursor_locked);
         }
     } else if !state.cursor_locked && mouse_buttons.just_pressed(MouseButton::Left) {
         state.cursor_locked = true;
         state.just_locked_this_frame = true;
-        if let Ok(mut options) = cursor.single_mut() {
+        if let Ok((_, mut options)) = primary.single_mut() {
             apply_cursor_lock(&mut options, true);
         }
     }
