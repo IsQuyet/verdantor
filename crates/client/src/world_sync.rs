@@ -24,8 +24,8 @@ use bevy::tasks::AsyncComputeTaskPool;
 use mesher::SurfaceGeometry;
 use voxel::ChunkCoord;
 use world::{
-    LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL, StreamerConfig, TerrainConfig, TerrainGenerator,
-    WorldEvent, WorldStats, WorldStreamer,
+    LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL, StorageStats, StreamerConfig, TerrainConfig,
+    TerrainGenerator, WorldEvent, WorldStats, WorldStorage, WorldStreamer,
 };
 
 use crate::camera::{CameraState, ClientStep, FlyCamera, ViewConfig, should_rebase};
@@ -153,6 +153,7 @@ pub struct WorldSyncState {
     candidates: Vec<(i128, LodCoord)>,
     pub last_focus: Option<ChunkCoord>,
     last_stats: WorldStats,
+    last_storage_stats: Option<StorageStats>,
     streamer_idle: bool,
     pub total_input_vertices: usize,
     pub total_output_vertices: usize,
@@ -170,17 +171,25 @@ pub(crate) struct StreamerHost {
 }
 
 impl StreamerHost {
-    fn new(lod_max: u8) -> Self {
-        let generator = TerrainGenerator::new(TerrainConfig::default());
+    fn new(lod_max: u8, storage: Option<Arc<WorldStorage>>) -> Self {
+        let seed = storage
+            .as_ref()
+            .map_or_else(|| TerrainConfig::default().seed, |s| s.meta().seed);
+        let generator = TerrainGenerator::new(TerrainConfig {
+            seed,
+            ..TerrainConfig::default()
+        });
+        let config = StreamerConfig {
+            max_lod: lod_max.min(MAX_LOD_LEVEL),
+            ..StreamerConfig::default()
+        };
         let (pack_tx, pack_rx) = mpsc::channel();
+        let streamer = match storage {
+            Some(storage) => WorldStreamer::with_storage(generator, config, storage),
+            None => WorldStreamer::new(generator, config),
+        };
         Self {
-            streamer: WorldStreamer::new(
-                generator,
-                StreamerConfig {
-                    max_lod: lod_max.min(MAX_LOD_LEVEL),
-                    ..StreamerConfig::default()
-                },
-            ),
+            streamer,
             pack_tx,
             pack_rx,
         }
@@ -207,6 +216,7 @@ impl WorldSyncState {
             candidates: Vec::with_capacity(512),
             last_focus: None,
             last_stats: WorldStats::default(),
+            last_storage_stats: None,
             streamer_idle: false,
             total_input_vertices: 0,
             total_output_vertices: 0,
@@ -220,6 +230,10 @@ impl WorldSyncState {
 
     pub fn stats(&self) -> WorldStats {
         self.last_stats
+    }
+
+    pub fn storage_stats(&self) -> Option<StorageStats> {
+        self.last_storage_stats
     }
 
     pub fn visible_mesh_count(&self) -> usize {
@@ -259,6 +273,7 @@ impl WorldSyncState {
 pub struct WorldSyncPlugin {
     pub burst_load_budget: bool,
     pub lod_max: u8,
+    pub storage: Option<Arc<WorldStorage>>,
 }
 
 impl Plugin for WorldSyncPlugin {
@@ -267,7 +282,7 @@ impl Plugin for WorldSyncPlugin {
         telemetry.clock_epoch.get_or_init(Instant::now);
         app.insert_resource(SharedRenderTelemetry(Arc::clone(&telemetry)))
             .insert_resource(WorldSyncState::new(self.burst_load_budget))
-            .insert_non_send(StreamerHost::new(self.lod_max))
+            .insert_non_send(StreamerHost::new(self.lod_max, self.storage.clone()))
             .add_systems(
                 Update,
                 (
@@ -369,6 +384,7 @@ fn drive_world_streaming(
     events.clear();
     streamer_host.streamer.poll(&mut events);
     sync.last_stats = streamer_host.streamer.stats();
+    sync.last_storage_stats = streamer_host.streamer.storage_stats();
     sync.streamer_idle = streamer_host.streamer.is_idle();
 
     for ev in events.drain(..) {
@@ -762,6 +778,7 @@ impl WorldSyncState {
         events.clear();
         streamer.poll(&mut events);
         self.last_stats = streamer.stats();
+        self.last_storage_stats = streamer.storage_stats();
         self.streamer_idle = streamer.is_idle();
         for ev in events.drain(..) {
             if let WorldEvent::MeshReady { coord, .. } = &ev

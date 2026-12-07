@@ -27,6 +27,7 @@ pub struct FlyCamera;
 #[derive(Resource)]
 pub struct CameraState {
     pub anchor: ChunkCoord,
+    pub initial_pos: [f32; 3],
     pub yaw: f32,
     pub pitch: f32,
     pub cursor_locked: bool,
@@ -35,11 +36,34 @@ pub struct CameraState {
 }
 
 impl CameraState {
+    pub const DEFAULT_SPAWN_POS: [f32; 3] = [8.0, 15.5, 8.0];
+    pub const DEFAULT_YAW: f32 = -0.25;
+    pub const DEFAULT_PITCH: f32 = -0.22;
+
     pub fn new(interactive: bool) -> Self {
+        Self::from_pose(
+            interactive,
+            Self::DEFAULT_SPAWN_POS,
+            Self::DEFAULT_YAW,
+            Self::DEFAULT_PITCH,
+        )
+    }
+
+    pub fn from_pose(interactive: bool, initial_pos: [f32; 3], yaw: f32, pitch: f32) -> Self {
+        let anchor = if initial_pos.iter().any(|v| v.abs() > REBASE_LIMIT_METERS) {
+            ChunkCoord::new(
+                (initial_pos[0] / CHUNK_SIZE_METERS).floor() as i64,
+                (initial_pos[1] / CHUNK_SIZE_METERS).floor() as i64,
+                (initial_pos[2] / CHUNK_SIZE_METERS).floor() as i64,
+            )
+        } else {
+            ChunkCoord::new(0, 0, 0)
+        };
         Self {
-            anchor: ChunkCoord::new(0, 0, 0),
-            yaw: -0.25,
-            pitch: -0.22,
+            anchor,
+            initial_pos,
+            yaw,
+            pitch,
             cursor_locked: interactive,
             interactive,
             just_locked_this_frame: false,
@@ -126,6 +150,7 @@ fn setup_camera(
         (radius_m * 0.58, radius_m * 0.98)
     };
 
+    let local_pos = state.local_from_world(state.initial_pos);
     commands.spawn((
         FlyCamera,
         Camera3d::default(),
@@ -144,7 +169,7 @@ fn setup_camera(
             },
             ..default()
         },
-        Transform::from_xyz(8.0, 15.5, 8.0).with_rotation(rotation),
+        Transform::from_translation(local_pos).with_rotation(rotation),
     ));
 
     if let Ok(mut options) = cursor.single_mut() {

@@ -26,13 +26,27 @@ pub struct PlayerState {
     pub waiting_collider: bool,
 }
 
+impl PlayerState {
+    pub fn from_meta(eye_pos: [f32; 3], walk_mode: bool) -> Self {
+        Self {
+            mode: if walk_mode {
+                MoveMode::Walk
+            } else {
+                MoveMode::Fly
+            },
+            character: CharacterState::new([
+                eye_pos[0],
+                eye_pos[1] - CHARACTER_EYE_HEIGHT,
+                eye_pos[2],
+            ]),
+            waiting_collider: walk_mode,
+        }
+    }
+}
+
 impl Default for PlayerState {
     fn default() -> Self {
-        Self {
-            mode: MoveMode::Fly,
-            character: CharacterState::new([8.0, 15.5 - CHARACTER_EYE_HEIGHT, 8.0]),
-            waiting_collider: false,
-        }
+        Self::from_meta(crate::camera::CameraState::DEFAULT_SPAWN_POS, false)
     }
 }
 

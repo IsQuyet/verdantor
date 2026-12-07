@@ -1,7 +1,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use bevy::app::AppExit;
+use bevy::app::{AppExit, OnAppExitSystems};
 use bevy::prelude::*;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 
@@ -115,7 +115,7 @@ impl Plugin for BenchPlugin {
         let pipelined =
             self.pipelined_rendering && app.is_plugin_added::<PipelinedRenderingPlugin>();
         app.insert_resource(BenchRunner::new(pipelined, self.speed_mps))
-            .add_systems(Last, step_benchmark);
+            .add_systems(Last, step_benchmark.before(OnAppExitSystems));
     }
 }
 
@@ -275,10 +275,10 @@ struct PendingEditSample {
 }
 
 #[derive(Clone, Copy)]
-struct EditBenchSample {
-    cpu_edit_ms: f64,
-    gpu_pack_swap_ms: f64,
-    e2e_frame_ms: f64,
+pub(crate) struct EditBenchSample {
+    pub(crate) cpu_edit_ms: f64,
+    pub(crate) gpu_pack_swap_ms: f64,
+    pub(crate) e2e_frame_ms: f64,
 }
 
 #[derive(Resource)]
@@ -337,7 +337,7 @@ impl Plugin for EditBenchPlugin {
         app.insert_resource(EditBenchRunner::new(pipelined))
             .add_systems(First, mark_edit_frame_begin)
             .add_systems(Update, step_edit_bench_update.in_set(ClientStep::Edit))
-            .add_systems(Last, step_edit_bench_collect);
+            .add_systems(Last, step_edit_bench_collect.before(OnAppExitSystems));
     }
 }
 
@@ -660,7 +660,7 @@ fn print_edit_report(
     );
 }
 
-fn print_edit_group(name: &str, samples: &[EditBenchSample]) {
+pub(crate) fn print_edit_group(name: &str, samples: &[EditBenchSample]) {
     let cpu: Vec<f64> = samples.iter().map(|s| s.cpu_edit_ms).collect();
     let swap: Vec<f64> = samples.iter().map(|s| s.gpu_pack_swap_ms).collect();
     let e2e: Vec<f64> = samples.iter().map(|s| s.e2e_frame_ms).collect();
@@ -690,18 +690,18 @@ fn advance_bench_flight(camera: &mut Transform, speed_mps: f32, frame_ms: Option
     dist
 }
 
-struct FrameSummary {
-    samples: usize,
-    mean_ms: f64,
-    p50_ms: f64,
-    p95_ms: f64,
-    p99_ms: f64,
-    max_ms: f64,
-    fps_p50: f64,
-    fps_mean: f64,
+pub(crate) struct FrameSummary {
+    pub(crate) samples: usize,
+    pub(crate) mean_ms: f64,
+    pub(crate) p50_ms: f64,
+    pub(crate) p95_ms: f64,
+    pub(crate) p99_ms: f64,
+    pub(crate) max_ms: f64,
+    pub(crate) fps_p50: f64,
+    pub(crate) fps_mean: f64,
 }
 
-fn summarize(samples: &[f64]) -> FrameSummary {
+pub(crate) fn summarize(samples: &[f64]) -> FrameSummary {
     let mut sorted = samples.to_vec();
     sorted.sort_unstable_by(f64::total_cmp);
     let len = sorted.len();
