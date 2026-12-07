@@ -11,6 +11,7 @@ use world::{
 
 use crate::camera::{CameraState, ClientStep, FlyCamera};
 use crate::material::SharedTerrainMaterial;
+use crate::menu::PauseMenuState;
 use crate::player::{MoveMode, PlayerState};
 use crate::world_sync::{StreamerHost, WorldSyncState};
 
@@ -59,6 +60,9 @@ impl EditState {
     }
 }
 
+#[derive(Component)]
+pub(crate) struct CrosshairRoot;
+
 pub struct EditingPlugin;
 
 impl Plugin for EditingPlugin {
@@ -74,14 +78,22 @@ fn spawn_crosshair(mut commands: Commands, cam_state: Res<CameraState>) {
         return;
     }
     commands
-        .spawn(Node {
-            position_type: PositionType::Absolute,
-            width: Val::Percent(100.0),
-            height: Val::Percent(100.0),
-            justify_content: JustifyContent::Center,
-            align_items: AlignItems::Center,
-            ..default()
-        })
+        .spawn((
+            CrosshairRoot,
+            if cam_state.cursor_locked {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            },
+            Node {
+                position_type: PositionType::Absolute,
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+        ))
         .with_children(|parent| {
             parent
                 .spawn(Node {
@@ -126,6 +138,7 @@ fn handle_editing(
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut wheel: MessageReader<MouseWheel>,
     cam_state: Res<CameraState>,
+    menu: Option<Res<PauseMenuState>>,
     player: Res<PlayerState>,
     camera: Single<&Transform, With<FlyCamera>>,
     shared_mat: Res<SharedTerrainMaterial>,
@@ -134,9 +147,23 @@ fn handle_editing(
     mut sync: ResMut<WorldSyncState>,
     mut edit_state: ResMut<EditState>,
     primary: Query<&Window, With<PrimaryWindow>>,
+    mut crosshair: Query<&mut Visibility, With<CrosshairRoot>>,
     mut gizmos: Gizmos,
 ) {
-    if !cam_state.interactive || primary.single().is_ok_and(|w| !w.focused) {
+    let playing = menu.as_deref().is_none_or(PauseMenuState::is_playing);
+    let window_focused = primary.single().is_ok_and(|w| w.focused);
+    let active = cam_state.interactive && playing && window_focused && cam_state.cursor_locked;
+    if let Ok(mut vis) = crosshair.single_mut() {
+        let next = if active {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if *vis != next {
+            *vis = next;
+        }
+    }
+    if !active {
         wheel.clear();
         return;
     }
@@ -209,7 +236,7 @@ fn handle_editing(
         }
     }
 
-    if !cam_state.cursor_locked || cam_state.just_locked_this_frame {
+    if cam_state.just_locked_this_frame {
         return;
     }
 

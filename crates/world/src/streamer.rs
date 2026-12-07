@@ -584,6 +584,27 @@ impl WorldStreamer {
         self.config.max_in_flight_mesh = max_mesh;
     }
 
+    /// 返回当前生效的最大 LOD 层级。
+    #[must_use]
+    pub const fn max_lod(&self) -> u8 {
+        self.config.max_lod
+    }
+
+    /// 运行时切换最大 LOD 层级，并立即按当前焦点重新协调各层活跃区与脏块叠加。
+    pub fn set_max_lod(&mut self, max_lod: u8) {
+        let clamped = max_lod.min(MAX_LOD_LEVEL);
+        if self.config.max_lod == clamped {
+            return;
+        }
+        if clamped > self.config.max_lod {
+            self.lod_overlay.expand_max_lod(clamped);
+        }
+        self.config.max_lod = clamped;
+        if let Some((center, load_radius)) = self.focus {
+            self.reconcile_focus(center, load_radius, true);
+        }
+    }
+
     #[must_use]
     pub fn is_idle(&self) -> bool {
         self.pending_gen.is_empty()
@@ -626,16 +647,21 @@ impl WorldStreamer {
 
     /// 更新关注中心与基础半径（L0 块数），计算 2×2×2 对齐的多级分层活跃区并原子调度父子切换。
     pub fn update_focus(&mut self, center: ChunkCoord, load_radius: i64) {
+        self.reconcile_focus(center, load_radius, false);
+    }
+
+    fn reconcile_focus(&mut self, center: ChunkCoord, load_radius: i64, lod_changed: bool) {
         let load_radius = load_radius.max(0);
-        if self.focus == Some((center, load_radius)) {
+        if !lod_changed && self.focus == Some((center, load_radius)) {
             return;
         }
 
         let prev_focus = self.focus;
         let prev_boxes = self.desired_boxes;
-        let can_hysteresis = prev_focus.is_some_and(|(prev_center, prev_radius)| {
-            prev_radius == load_radius && max_axis_delta(prev_center, center) <= 4
-        });
+        let can_hysteresis = !lod_changed
+            && prev_focus.is_some_and(|(prev_center, prev_radius)| {
+                prev_radius == load_radius && max_axis_delta(prev_center, center) <= 4
+            });
 
         let (anchors, new_boxes) = compute_level_boxes(
             center,
@@ -658,7 +684,8 @@ impl WorldStreamer {
             l0_box
         };
 
-        let can_incremental_l0 = self.config.max_lod == 0
+        let can_incremental_l0 = !lod_changed
+            && self.config.max_lod == 0
             && prev_focus.is_some_and(|(prev_center, prev_radius)| {
                 prev_radius == load_radius && max_axis_delta(prev_center, center) <= 2
             });
@@ -691,7 +718,7 @@ impl WorldStreamer {
                 }
             }
         } else if let Some(prev_l0) = prev_boxes[0]
-            .filter(|_| self.config.max_lod > 0)
+            .filter(|_| !lod_changed && self.config.max_lod > 0)
             .map(|b| b.outer)
         {
             if prev_l0 != l0_data_keep {
@@ -765,7 +792,7 @@ impl WorldStreamer {
                 self.stale_delivered.remove(&lod);
             }
         }
-        for (lvl, &prev_opt) in prev_boxes.iter().enumerate().take(max_lod as usize + 1) {
+        for (lvl, &prev_opt) in prev_boxes.iter().enumerate() {
             if prev_opt == self.desired_boxes[lvl] {
                 continue;
             }
@@ -1475,7 +1502,7 @@ impl WorldStreamer {
 
     fn find_delivered_ancestor(&self, lod: LodCoord) -> Option<LodCoord> {
         let mut cur = lod;
-        while cur.level < self.config.max_lod {
+        while cur.level < MAX_LOD_LEVEL {
             cur = cur.parent();
             if self.is_delivered(cur) {
                 return Some(cur);
@@ -2327,5 +2354,82 @@ mod tests {
         assert_eq!(resolve_worker_threads(None, 2), 2);
         assert_eq!(resolve_worker_threads(Some("6"), 16), 6);
         assert_eq!(resolve_worker_threads(Some("0"), 16), 14);
+    }
+
+    #[test]
+    fn runtime_set_max_lod_transitions_cleanly_without_overlap_or_leaks() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut streamer = WorldStreamer::new(
+            generator,
+            StreamerConfig {
+                max_in_flight_gen: 16,
+                max_in_flight_mesh: 16,
+                unload_hysteresis: 2,
+                max_lod: MAX_LOD_LEVEL,
+            },
+        );
+        streamer.update_focus(ChunkCoord::new(0, 0, 0), 2);
+        let mut live: HashSet<LodCoord> = HashSet::new();
+        let mut ev = Vec::new();
+
+        let step_until_idle = |streamer: &mut WorldStreamer,
+                               live: &mut HashSet<LodCoord>,
+                               ev: &mut Vec<WorldEvent>| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !streamer.is_idle() {
+                assert!(Instant::now() < deadline, "set_max_lod 流式切换未收敛");
+                ev.clear();
+                streamer.poll(ev);
+                for event in ev.drain(..) {
+                    match event {
+                        WorldEvent::MeshReady { coord, .. } => {
+                            live.insert(coord);
+                        }
+                        WorldEvent::MeshUnloaded(coord) => {
+                            assert!(live.remove(&coord), "不得卸载未交付节点 {coord:?}");
+                        }
+                    }
+                }
+                for &node in live.iter() {
+                    let mut p = node;
+                    while p.level < MAX_LOD_LEVEL {
+                        p = p.parent();
+                        assert!(
+                            !live.contains(&p),
+                            "运行时切换 max_lod 期间出现父子重叠: child={node:?}, parent={p:?}"
+                        );
+                    }
+                }
+                if !streamer.is_idle() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+
+        step_until_idle(&mut streamer, &mut live, &mut ev);
+        assert_eq!(streamer.max_lod(), 3);
+        assert!(streamer.stats().lod_chunks[3] > 0);
+
+        for target_lod in [1_u8, 3, 0, 2] {
+            streamer.set_max_lod(target_lod);
+            assert_eq!(streamer.max_lod(), target_lod);
+            step_until_idle(&mut streamer, &mut live, &mut ev);
+            let stats = streamer.stats();
+            assert!(streamer.staged_meshes.is_empty());
+            assert!(streamer.stale_delivered.is_empty());
+            assert_eq!(live.len(), stats.lod_chunks.iter().sum::<usize>());
+            for lvl in ((target_lod as usize) + 1)..LOD_LEVEL_COUNT {
+                assert_eq!(
+                    stats.lod_chunks[lvl], 0,
+                    "切换到 max_lod={target_lod} 后更高层级 L{lvl} 必须清空"
+                );
+            }
+            if target_lod > 0 {
+                assert!(
+                    stats.lod_chunks[target_lod as usize] > 0,
+                    "切换到 max_lod={target_lod} 后该层级应存在活跃网格"
+                );
+            }
+        }
     }
 }

@@ -3,20 +3,23 @@ mod camera;
 mod editing;
 mod hud;
 mod material;
+mod menu;
 mod mesh_pack;
 mod persist;
 mod player;
-mod window_throttle;
 mod world_sync;
 
 use std::env;
+use std::num::NonZero;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bevy::light::{CascadeShadowConfigBuilder, GlobalAmbientLight};
 use bevy::prelude::*;
 use bevy::window::{PresentMode, WindowResolution};
+use bevy::winit::{UpdateMode, WinitSettings};
 use world::MAX_LOD_LEVEL;
 
 use crate::bench::{BenchPlugin, EditBenchPlugin};
@@ -24,14 +27,12 @@ use crate::camera::{CameraPlugin, CameraState, ViewConfig};
 use crate::editing::EditingPlugin;
 use crate::hud::HudPlugin;
 use crate::material::TerrainPlugin;
+use crate::menu::MenuPlugin;
 use crate::persist::{
     PersistBenchPlugin, PersistExitPlugin, TempWorldDir, open_world_storage, verify_persist_stage_b,
 };
 use crate::player::PlayerPlugin;
 use crate::player::PlayerState;
-use crate::window_throttle::{
-    WindowThrottlePlugin, interactive_frame_latency, winit_settings_for_mode,
-};
 use crate::world_sync::WorldSyncPlugin;
 
 struct CliOptions {
@@ -191,6 +192,28 @@ const fn resolve_present_mode(vsync: Option<bool>, is_bench: bool) -> PresentMod
     }
 }
 
+#[inline]
+const fn desired_frame_latency_for_mode(_is_bench: bool) -> Option<NonZero<u32>> {
+    // 交互与基准统一保持默认三缓冲流水并行，禁止设置 Some(1) 破坏 PipelinedRenderingPlugin 吞吐。
+    None
+}
+
+fn winit_settings_for_mode(is_bench: bool) -> WinitSettings {
+    if is_bench {
+        WinitSettings::continuous()
+    } else {
+        WinitSettings {
+            focused_mode: UpdateMode::Continuous,
+            unfocused_mode: UpdateMode::Reactive {
+                wait: Duration::from_millis(50),
+                react_to_device_events: false,
+                react_to_user_events: true,
+                react_to_window_events: false,
+            },
+        }
+    }
+}
+
 fn setup_lighting(mut commands: Commands, view_config: Res<ViewConfig>) {
     let shadow_dist = if view_config.lod_max == 0 {
         (view_config.effective_radius_meters() * 0.85).clamp(96.0, 224.0)
@@ -263,11 +286,6 @@ fn main() -> ExitCode {
         radius_chunks: opts.radius_chunks,
         lod_max: opts.lod_max,
     };
-    let lod_tag = if opts.lod_max == 0 {
-        "L0".to_owned()
-    } else {
-        format!("L0-L{}", opts.lod_max)
-    };
 
     let camera_state = match initial_meta {
         Some(meta) => CameraState::from_pose(
@@ -286,13 +304,10 @@ fn main() -> ExitCode {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
-            title: format!(
-                "Verdantor ({:.0}m, {lod_tag})",
-                view_config.effective_radius_meters()
-            ),
+            title: view_config.window_title(),
             resolution,
             present_mode,
-            desired_maximum_frame_latency: interactive_frame_latency(is_bench),
+            desired_maximum_frame_latency: desired_frame_latency_for_mode(is_bench),
             ..default()
         }),
         ..default()
@@ -323,7 +338,7 @@ fn main() -> ExitCode {
     .add_systems(Startup, setup_lighting);
 
     if !is_bench {
-        app.add_plugins(WindowThrottlePlugin);
+        app.add_plugins(MenuPlugin);
     }
 
     if storage.is_some() {
@@ -416,5 +431,27 @@ mod tests {
 
         assert!(parse_args_from(["--vsync"]).is_err());
         assert!(parse_args_from(["--vsync", "adaptive"]).is_err());
+    }
+
+    #[test]
+    fn interactive_and_bench_share_default_frame_latency_and_clean_winit_modes() {
+        assert_eq!(desired_frame_latency_for_mode(false), None);
+        assert_eq!(desired_frame_latency_for_mode(true), None);
+
+        let interactive = winit_settings_for_mode(false);
+        assert_eq!(interactive.focused_mode, UpdateMode::Continuous);
+        assert_eq!(
+            interactive.unfocused_mode,
+            UpdateMode::Reactive {
+                wait: Duration::from_millis(50),
+                react_to_device_events: false,
+                react_to_user_events: true,
+                react_to_window_events: false,
+            }
+        );
+
+        let bench = winit_settings_for_mode(true);
+        assert_eq!(bench.focused_mode, UpdateMode::Continuous);
+        assert_eq!(bench.unfocused_mode, UpdateMode::Continuous);
     }
 }

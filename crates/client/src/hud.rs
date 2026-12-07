@@ -203,7 +203,7 @@ fn update_hud(
 
     let _ = write!(
         hud.buffer,
-        "Keys: [F3] HUD | [F] Walk/Fly | [1/2] Tool | [Q/E] Mat | [LMB/RMB] Edit | [Esc] Cursor"
+        "Keys: [F3] HUD | [F] Walk/Fly | [1/2] Tool | [Q/E] Mat | [LMB/RMB] Edit | [Esc] Pause"
     );
     text.0.clone_from(&hud.buffer);
 }

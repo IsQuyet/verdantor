@@ -2,16 +2,18 @@ use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
-use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowFocused};
+use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use voxel::ChunkCoord;
 
+use crate::menu::PauseMenuState;
 use crate::mesh_pack::CHUNK_SIZE_METERS;
 
-const LOOK_SENSITIVITY: f32 = 0.0025;
+pub const DEFAULT_LOOK_SENSITIVITY: f32 = 0.0025;
 const REBASE_LIMIT_METERS: f32 = 1024.0;
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ClientStep {
+    Menu,
     Look,
     Move,
     Rebase,
@@ -30,6 +32,7 @@ pub struct CameraState {
     pub initial_pos: [f32; 3],
     pub yaw: f32,
     pub pitch: f32,
+    pub look_sensitivity: f32,
     pub cursor_locked: bool,
     pub interactive: bool,
     pub just_locked_this_frame: bool,
@@ -64,7 +67,9 @@ impl CameraState {
             initial_pos,
             yaw,
             pitch,
-            cursor_locked: interactive,
+            look_sensitivity: DEFAULT_LOOK_SENSITIVITY,
+            // 交互模式冷启动进入 Paused (Main)，绝不自动强抢鼠标；仅在进入 Playing 时锁定。
+            cursor_locked: false,
             interactive,
             just_locked_this_frame: false,
         }
@@ -113,6 +118,35 @@ impl ViewConfig {
     pub fn effective_radius_meters(self) -> f32 {
         self.l0_radius_meters() * (1_u32 << self.lod_max) as f32
     }
+
+    pub fn radius_for_lod(self, lod_max: u8) -> f32 {
+        self.l0_radius_meters() * (1_u32 << lod_max) as f32
+    }
+
+    pub fn fog_bounds(self) -> (f32, f32) {
+        let radius_m = self.effective_radius_meters();
+        if self.lod_max == 0 {
+            (radius_m * 0.68, radius_m * 1.02)
+        } else {
+            (radius_m * 0.58, radius_m * 0.98)
+        }
+    }
+
+    pub fn far_clip(self) -> f32 {
+        (self.effective_radius_meters() * 2.5).max(2048.0)
+    }
+
+    pub fn window_title(self) -> String {
+        let lod_tag = if self.lod_max == 0 {
+            "L0".to_owned()
+        } else {
+            format!("L0-L{}", self.lod_max)
+        };
+        format!(
+            "Verdantor ({:.0}m, {lod_tag})",
+            self.effective_radius_meters()
+        )
+    }
 }
 
 pub struct CameraPlugin;
@@ -122,6 +156,7 @@ impl Plugin for CameraPlugin {
         app.configure_sets(
             Update,
             (
+                ClientStep::Menu,
                 ClientStep::Look,
                 ClientStep::Move,
                 ClientStep::Rebase,
@@ -132,7 +167,16 @@ impl Plugin for CameraPlugin {
                 .chain(),
         )
         .add_systems(Startup, setup_camera)
-        .add_systems(Update, control_look.in_set(ClientStep::Look));
+        .add_systems(
+            Update,
+            (
+                control_look.in_set(ClientStep::Look),
+                sync_view_config_changes
+                    .run_if(resource_changed::<ViewConfig>)
+                    .after(ClientStep::Menu)
+                    .before(ClientStep::Stream),
+            ),
+        );
     }
 }
 
@@ -143,12 +187,7 @@ fn setup_camera(
     mut cursor: Query<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
     let rotation = Quat::from_euler(EulerRot::YXZ, state.yaw, state.pitch, 0.0);
-    let radius_m = view_config.effective_radius_meters();
-    let (fog_start, fog_end) = if view_config.lod_max == 0 {
-        (radius_m * 0.68, radius_m * 1.02)
-    } else {
-        (radius_m * 0.58, radius_m * 0.98)
-    };
+    let (fog_start, fog_end) = view_config.fog_bounds();
 
     let local_pos = state.local_from_world(state.initial_pos);
     commands.spawn((
@@ -157,7 +196,7 @@ fn setup_camera(
         Projection::Perspective(PerspectiveProjection {
             fov: std::f32::consts::FRAC_PI_4,
             near: 0.25,
-            far: (radius_m * 2.5).max(2048.0),
+            far: view_config.far_clip(),
             ..default()
         }),
         Tonemapping::AcesFitted,
@@ -177,55 +216,59 @@ fn setup_camera(
     }
 }
 
+fn sync_view_config_changes(
+    view_config: Res<ViewConfig>,
+    mut prev: Local<Option<(i64, u8)>>,
+    mut camera: Query<(&mut DistanceFog, &mut Projection), With<FlyCamera>>,
+    mut primary: Query<&mut Window, With<PrimaryWindow>>,
+) {
+    let key = (view_config.radius_chunks, view_config.lod_max);
+    if *prev == Some(key) {
+        return;
+    }
+    let is_initial = prev.is_none();
+    *prev = Some(key);
+    if is_initial {
+        return;
+    }
+
+    let (fog_start, fog_end) = view_config.fog_bounds();
+    let far = view_config.far_clip();
+    if let Ok((mut fog, mut proj)) = camera.single_mut() {
+        fog.falloff = FogFalloff::Linear {
+            start: fog_start,
+            end: fog_end,
+        };
+        if let Projection::Perspective(perspective) = &mut *proj {
+            perspective.far = far;
+        }
+    }
+    if let Ok(mut window) = primary.single_mut() {
+        window.title = view_config.window_title();
+    }
+}
+
 fn control_look(
-    keys: Res<ButtonInput<KeyCode>>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
-    mut focus_events: MessageReader<WindowFocused>,
+    menu: Option<Res<PauseMenuState>>,
     mut state: ResMut<CameraState>,
     mut camera: Single<&mut Transform, With<FlyCamera>>,
-    mut primary: Query<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
+    primary: Query<&Window, With<PrimaryWindow>>,
 ) {
-    state.just_locked_this_frame = false;
-    if !state.interactive {
-        focus_events.clear();
+    let playing = menu.as_deref().is_none_or(PauseMenuState::is_playing);
+    let window_focused = primary.single().is_ok_and(|w| w.focused);
+    if !state.interactive
+        || !playing
+        || !window_focused
+        || !state.cursor_locked
+        || state.just_locked_this_frame
+    {
         return;
     }
 
-    let mut lost_focus = false;
-    for ev in focus_events.read() {
-        if !ev.focused {
-            lost_focus = true;
-        }
-    }
-
-    let window_focused = primary.single().map_or(true, |(w, _)| w.focused);
-    if lost_focus || !window_focused {
-        if state.cursor_locked {
-            state.cursor_locked = false;
-            if let Ok((_, mut options)) = primary.single_mut() {
-                apply_cursor_lock(&mut options, false);
-            }
-        }
-        return;
-    }
-
-    if keys.just_pressed(KeyCode::Escape) {
-        state.cursor_locked = !state.cursor_locked;
-        if let Ok((_, mut options)) = primary.single_mut() {
-            apply_cursor_lock(&mut options, state.cursor_locked);
-        }
-    } else if !state.cursor_locked && mouse_buttons.just_pressed(MouseButton::Left) {
-        state.cursor_locked = true;
-        state.just_locked_this_frame = true;
-        if let Ok((_, mut options)) = primary.single_mut() {
-            apply_cursor_lock(&mut options, true);
-        }
-    }
-
-    if state.cursor_locked && motion.delta != Vec2::ZERO {
-        state.yaw -= motion.delta.x * LOOK_SENSITIVITY;
-        state.pitch = (state.pitch - motion.delta.y * LOOK_SENSITIVITY).clamp(-1.54, 1.54);
+    if motion.delta != Vec2::ZERO {
+        state.yaw -= motion.delta.x * state.look_sensitivity;
+        state.pitch = (state.pitch - motion.delta.y * state.look_sensitivity).clamp(-1.54, 1.54);
         camera.rotation = Quat::from_euler(EulerRot::YXZ, state.yaw, state.pitch, 0.0);
     }
 }
@@ -242,12 +285,16 @@ pub fn should_rebase(translation: Vec3) -> Option<[i64; 3]> {
     ])
 }
 
-fn apply_cursor_lock(options: &mut CursorOptions, locked: bool) {
-    if locked {
-        options.grab_mode = CursorGrabMode::Locked;
-        options.visible = false;
+pub(crate) fn apply_cursor_lock(options: &mut CursorOptions, locked: bool) {
+    let (target_grab, target_visible) = if locked {
+        (CursorGrabMode::Locked, false)
     } else {
-        options.grab_mode = CursorGrabMode::None;
-        options.visible = true;
+        (CursorGrabMode::None, true)
+    };
+    if options.grab_mode != target_grab {
+        options.grab_mode = target_grab;
+    }
+    if options.visible != target_visible {
+        options.visible = target_visible;
     }
 }

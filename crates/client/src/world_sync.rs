@@ -152,6 +152,7 @@ pub struct WorldSyncState {
     installed_by_level: [usize; LOD_LEVEL_COUNT],
     candidates: Vec<(i128, LodCoord)>,
     pub last_focus: Option<ChunkCoord>,
+    pub last_lod_max: Option<u8>,
     last_stats: WorldStats,
     last_storage_stats: Option<StorageStats>,
     streamer_idle: bool,
@@ -171,6 +172,16 @@ pub(crate) struct StreamerHost {
 }
 
 impl StreamerHost {
+    #[cfg(test)]
+    pub(crate) fn from_streamer(streamer: WorldStreamer) -> Self {
+        let (pack_tx, pack_rx) = mpsc::channel();
+        Self {
+            streamer,
+            pack_tx,
+            pack_rx,
+        }
+    }
+
     fn new(lod_max: u8, storage: Option<Arc<WorldStorage>>) -> Self {
         let seed = storage
             .as_ref()
@@ -215,6 +226,7 @@ impl WorldSyncState {
             installed_by_level: [0; LOD_LEVEL_COUNT],
             candidates: Vec::with_capacity(512),
             last_focus: None,
+            last_lod_max: None,
             last_stats: WorldStats::default(),
             last_storage_stats: None,
             streamer_idle: false,
@@ -373,12 +385,7 @@ fn drive_world_streaming(
         .set_in_flight_limits(gen_limit, mesh_limit);
 
     let focus = env.camera_state.chunk_coord(env.camera.translation);
-    if sync.last_focus != Some(focus) {
-        sync.last_focus = Some(focus);
-        streamer_host
-            .streamer
-            .update_focus(focus, env.view_config.radius_chunks);
-    }
+    sync.sync_streamer_view(&mut streamer_host.streamer, *env.view_config, focus);
 
     let mut events = std::mem::take(&mut sync.events);
     events.clear();
@@ -479,6 +486,23 @@ fn drive_world_streaming(
 }
 
 impl WorldSyncState {
+    pub(crate) fn sync_streamer_view(
+        &mut self,
+        streamer: &mut WorldStreamer,
+        view_config: ViewConfig,
+        focus: ChunkCoord,
+    ) {
+        let lod_max = view_config.lod_max.min(MAX_LOD_LEVEL);
+        if self.last_lod_max != Some(lod_max) {
+            self.last_lod_max = Some(lod_max);
+            streamer.set_max_lod(lod_max);
+        }
+        if self.last_focus != Some(focus) {
+            self.last_focus = Some(focus);
+            streamer.update_focus(focus, view_config.radius_chunks);
+        }
+    }
+
     fn apply_world_event(&mut self, ev: WorldEvent) {
         match ev {
             WorldEvent::MeshReady { coord, geometry } => {
@@ -1379,5 +1403,52 @@ mod tests {
         });
         assert_eq!(sync.total_triangles, 2);
         assert!(sync.pending_install.is_empty());
+    }
+
+    #[test]
+    fn runtime_view_config_lod_max_syncs_world_streamer_without_reset() {
+        let mut streamer = WorldStreamer::new(
+            TerrainGenerator::new(TerrainConfig::default()),
+            StreamerConfig {
+                max_lod: 3,
+                ..StreamerConfig::default()
+            },
+        );
+        let mut sync = WorldSyncState::new(false);
+        let focus = ChunkCoord::new(0, 0, 0);
+
+        sync.sync_streamer_view(
+            &mut streamer,
+            ViewConfig {
+                radius_chunks: 2,
+                lod_max: 3,
+            },
+            focus,
+        );
+        assert_eq!(streamer.max_lod(), 3);
+        assert_eq!(sync.last_lod_max, Some(3));
+        assert_eq!(sync.last_focus, Some(focus));
+
+        sync.sync_streamer_view(
+            &mut streamer,
+            ViewConfig {
+                radius_chunks: 2,
+                lod_max: 1,
+            },
+            focus,
+        );
+        assert_eq!(streamer.max_lod(), 1);
+        assert_eq!(sync.last_lod_max, Some(1));
+
+        sync.sync_streamer_view(
+            &mut streamer,
+            ViewConfig {
+                radius_chunks: 2,
+                lod_max: 2,
+            },
+            focus,
+        );
+        assert_eq!(streamer.max_lod(), 2);
+        assert_eq!(sync.last_lod_max, Some(2));
     }
 }

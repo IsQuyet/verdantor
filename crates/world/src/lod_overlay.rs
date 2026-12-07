@@ -30,6 +30,7 @@ pub(crate) struct LodOverlay {
     lod_to_dirty: HashMap<LodCoord, Vec<ChunkCoord>>,
     chunk_cache: Arc<RwLock<HashMap<ChunkCoord, Arc<ChunkData>>>>,
     refresh_pending: HashSet<LodCoord>,
+    max_registered_lod: u8,
 }
 
 /// 传给后台 Rayon 构网线程的只读叠加任务快照。
@@ -44,9 +45,26 @@ pub(crate) struct LodOverlayJob {
 impl LodOverlay {
     /// 启动时从 `WorldStorage` 注册已有脏 L0 坐标集合（不立即读盘体素载荷）。
     pub(crate) fn register_stored_coords(&mut self, coords: &[ChunkCoord], max_lod: u8) {
+        let target_lod = max_lod.min(MAX_LOD_LEVEL).max(self.max_registered_lod);
+        self.max_registered_lod = target_lod;
         for &coord in coords {
-            self.register_coord(coord, max_lod);
+            self.register_coord(coord, target_lod);
         }
+    }
+
+    /// 运行时提升最大 LOD 层级时，为既有的稀疏脏 L0 坐标补全高层级映射。
+    pub(crate) fn expand_max_lod(&mut self, max_lod: u8) {
+        let target_lod = max_lod.min(MAX_LOD_LEVEL);
+        if target_lod <= self.max_registered_lod {
+            return;
+        }
+        let start = self.max_registered_lod.saturating_add(1).max(1);
+        for &coord in &self.dirty_l0 {
+            for_each_affected_lod_range(coord, start, target_lod, |lod| {
+                self.lod_to_dirty.entry(lod).or_default().push(coord);
+            });
+        }
+        self.max_registered_lod = target_lod;
     }
 
     /// 批量记录在内存修改的 L0 脏块，返回受影响的去重 `LodCoord`（`1..=max_lod`）。
@@ -56,13 +74,15 @@ impl LodOverlay {
         max_lod: u8,
     ) -> Vec<LodCoord> {
         let mut affected = Vec::new();
+        let target_lod = max_lod.min(MAX_LOD_LEVEL).max(self.max_registered_lod);
+        self.max_registered_lod = target_lod;
         if let Ok(mut guard) = self.chunk_cache.write() {
             for (coord, chunk) in dirty {
                 guard.insert(*coord, Arc::clone(chunk));
             }
         }
         for (coord, _) in dirty {
-            self.register_coord(*coord, max_lod);
+            self.register_coord(*coord, target_lod);
             for_each_affected_lod(*coord, max_lod, |lod| {
                 if !affected.contains(&lod) {
                     affected.push(lod);
@@ -253,9 +273,19 @@ impl LodOverlayJob {
 }
 
 /// 枚举 `36³`（自然）与 `34³`（方块）边带可能与指定 L0 块相交的全部 `1..=max_lod` 父级 `LodCoord`。
-fn for_each_affected_lod(coord: ChunkCoord, max_lod: u8, mut f: impl FnMut(LodCoord)) {
+fn for_each_affected_lod(coord: ChunkCoord, max_lod: u8, f: impl FnMut(LodCoord)) {
+    for_each_affected_lod_range(coord, 1, max_lod, f);
+}
+
+fn for_each_affected_lod_range(
+    coord: ChunkCoord,
+    min_lod: u8,
+    max_lod: u8,
+    mut f: impl FnMut(LodCoord),
+) {
+    let start = min_lod.max(1);
     let limit = max_lod.min(MAX_LOD_LEVEL);
-    for level in 1..=limit {
+    for level in start..=limit {
         let step = 1_i64 << level;
         let x0 = (coord.x - 1).div_euclid(step);
         let x1 = (coord.x + 1).div_euclid(step);
@@ -1078,5 +1108,41 @@ mod tests {
                 .any(|v| is_block_material(v.materials[0]))
         );
         let _ = CHUNK_EDGE;
+    }
+
+    #[test]
+    fn expand_max_lod_backfills_higher_levels_without_duplicates() {
+        let mut overlay = LodOverlay::default();
+        let dirty_chunk = ChunkData::uniform(VoxelSample {
+            natural: NaturalSample::AIR,
+            block: BLOCK_BRICK,
+            liquid: voxel::LiquidId(0),
+        });
+        let coord = ChunkCoord::new(0, 0, 0);
+        let affected_l1 = overlay.upsert_dirty_batch(&[(coord, Arc::new(dirty_chunk))], 1);
+        assert!(affected_l1.iter().all(|l| l.level == 1));
+        let l2_coord = LodCoord::l0(coord).parent().parent();
+        let l3_coord = l2_coord.parent();
+        assert!(overlay.prepare_lod_job(l2_coord, None).is_none());
+        assert!(overlay.prepare_lod_job(l3_coord, None).is_none());
+
+        overlay.expand_max_lod(3);
+        let job_l2 = overlay
+            .prepare_lod_job(l2_coord, None)
+            .expect("expand_max_lod 必须补全 L2 脏块映射");
+        let job_l3 = overlay
+            .prepare_lod_job(l3_coord, None)
+            .expect("expand_max_lod 必须补全 L3 脏块映射");
+        assert_eq!(job_l2.dirty_coords, vec![coord]);
+        assert_eq!(job_l3.dirty_coords, vec![coord]);
+
+        overlay.expand_max_lod(3);
+        assert_eq!(
+            overlay
+                .prepare_lod_job(l2_coord, None)
+                .unwrap()
+                .dirty_coords,
+            vec![coord]
+        );
     }
 }
