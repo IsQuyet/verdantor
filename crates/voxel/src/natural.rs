@@ -1,6 +1,10 @@
+use std::io;
+
 use crate::{
     BRICK_VOLUME, BrickVoxel, ColumnMask, DensityEncoding, IdEncoding, NaturalId, NaturalSample,
-    PaletteBrick, density::DensityPayload,
+    PaletteBrick,
+    codec::{ByteReader, invalid_data},
+    density::DensityPayload,
 };
 
 /// 不可变自然列 Brick：调色板材料编号 + 4 档按需密度载荷。
@@ -173,6 +177,63 @@ impl NaturalBrick {
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
         self.ids.heap_bytes() + self.density.heap_bytes()
+    }
+
+    pub(crate) fn encode_bytes(&self, out: &mut Vec<u8>) {
+        self.ids.encode_tagged(out, |id| id.0);
+        self.density.encode_bytes(out);
+    }
+
+    pub(crate) fn decode_bytes(reader: &mut ByteReader<'_>) -> io::Result<Self> {
+        let ids = PaletteBrick::<NaturalId>::decode_tagged(reader, NaturalId)?;
+        let density = DensityPayload::decode_bytes(reader)?;
+        match &density {
+            DensityPayload::Default => {}
+            DensityPayload::Constant(d) => {
+                let expect_air = *d >= NaturalSample::SURFACE;
+                let valid = if expect_air {
+                    ids.mask().is_empty()
+                } else {
+                    usize::from(ids.mask().count()) == BRICK_VOLUME
+                };
+                if !valid {
+                    return Err(invalid_data(
+                        "natural constant density violates material invariant",
+                    ));
+                }
+            }
+            DensityPayload::Bitmap { present, values } => {
+                let mut cursor = 0;
+                for (word_idx, &word) in present.iter().enumerate() {
+                    let mut bits = word;
+                    let base = word_idx * 64;
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let mat = ids.get_linear(base + tz);
+                        let den = values[cursor];
+                        if (mat.0 == 0) != (den >= NaturalSample::SURFACE) {
+                            return Err(invalid_data(
+                                "natural bitmap density violates material invariant",
+                            ));
+                        }
+                        cursor += 1;
+                    }
+                }
+            }
+            DensityPayload::Dense(densities) => {
+                let mut materials = [NaturalId(0); BRICK_VOLUME];
+                ids.decode_into(&mut materials);
+                for (&mat, &den) in materials.iter().zip(densities.iter()) {
+                    if (mat.0 == 0) != (den >= NaturalSample::SURFACE) {
+                        return Err(invalid_data(
+                            "natural dense density violates material invariant",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(Self { ids, density })
     }
 }
 

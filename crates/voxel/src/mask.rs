@@ -43,6 +43,16 @@ impl ColumnMask {
         }
     }
 
+    #[inline]
+    pub(crate) fn set_linear(&mut self, linear: usize) {
+        let word = &mut self.words[linear / 64];
+        let bit = 1_u64 << (linear % 64);
+        if (*word & bit) == 0 {
+            *word |= bit;
+            self.count += 1;
+        }
+    }
+
     /// 每个 z 切片对应一个字，位顺序为 `x + 8y`。
     #[must_use]
     pub const fn words(&self) -> &[u64; BRICK_VOLUME / 64] {

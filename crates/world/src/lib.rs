@@ -4,6 +4,7 @@ mod character;
 mod collision;
 mod edit;
 mod lod;
+mod storage;
 mod streamer;
 mod worldgen;
 
@@ -17,6 +18,7 @@ pub use collision::{
 };
 pub use edit::{BLOCK_AIR, BLOCK_BRICK, BLOCK_STONE, BLOCK_WOOD, EditOutcome};
 pub use lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL};
+pub use storage::{StorageStats, WorldMeta, WorldStorage};
 pub use streamer::{StreamerConfig, WorldEvent, WorldStats, WorldStreamer};
 pub use worldgen::{
     MAT_GRASS, MAT_ROCK, MAT_SAND, MAT_SOIL, TerrainConfig, TerrainGenerator, WorldgenScratch,

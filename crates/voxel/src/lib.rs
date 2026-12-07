@@ -1,6 +1,7 @@
 //! 32³ Chunk / 8³ Brick 三列压缩体素存储内核。
 
 mod chunk;
+mod codec;
 mod column;
 mod coords;
 mod density;

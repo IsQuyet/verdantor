@@ -1,10 +1,14 @@
-use std::{mem::size_of, sync::Arc};
+use std::{io, mem::size_of, sync::Arc};
 
 use crate::{
     BRICK_EDGE, BRICK_VOLUME, BlockId, BrickIndex, BrickView, BrickVoxel, CHUNK_EDGE_USIZE,
     CHUNK_VOLUME, ChunkIndex, LiquidId, NaturalBrick, NaturalSample, PaletteBrick, VoxelSample,
+    codec::{ByteReader, invalid_data, write_natural_sample, write_u16},
     column::Column,
 };
+
+const CHUNK_MAGIC: &[u8; 4] = b"VDCH";
+const CHUNK_FORMAT_VERSION: u8 = 1;
 
 /// 单个不可变 Chunk 快照的可达内存统计（字节）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,6 +366,67 @@ impl ChunkData {
             changed: [0; 3],
         }
     }
+
+    /// 将当前三列压缩表示直接追加编码为紧凑小端二进制字节流。
+    pub fn encode_bytes(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(CHUNK_MAGIC);
+        out.push(CHUNK_FORMAT_VERSION);
+        match &self.payload {
+            Payload::Uniform(value) => {
+                out.reserve(8);
+                out.push(0);
+                write_natural_sample(out, value.natural);
+                write_u16(out, value.block.0);
+                write_u16(out, value.liquid.0);
+            }
+            Payload::Mixed(chunk) => {
+                out.reserve(4096);
+                out.push(1);
+                chunk.columns.natural.encode_bytes(out);
+                chunk.columns.block.encode_bytes(out);
+                chunk.columns.liquid.encode_bytes(out);
+            }
+        }
+    }
+
+    /// 从紧凑二进制字节流解码还原 `ChunkData`，校验魔数、版本、长度与自然采样不变量。
+    pub fn decode_bytes(bytes: &[u8]) -> io::Result<Self> {
+        let mut reader = ByteReader::new(bytes);
+        if reader.take(CHUNK_MAGIC.len())? != CHUNK_MAGIC {
+            return Err(invalid_data("invalid chunk binary magic"));
+        }
+        if reader.read_u8()? != CHUNK_FORMAT_VERSION {
+            return Err(invalid_data("unsupported chunk binary format version"));
+        }
+        let kind = reader.read_u8()?;
+        let chunk = match kind {
+            0 => {
+                let natural = reader.read_natural_sample()?;
+                let block = BlockId(reader.read_u16()?);
+                let liquid = LiquidId(reader.read_u16()?);
+                Self::uniform(VoxelSample {
+                    natural,
+                    block,
+                    liquid,
+                })
+            }
+            1 => {
+                let natural = Column::<NaturalBrick>::decode_bytes(&mut reader)?;
+                let block = Column::<PaletteBrick<BlockId>>::decode_bytes(&mut reader)?;
+                let liquid = Column::<PaletteBrick<LiquidId>>::decode_bytes(&mut reader)?;
+                Self::from_chunk(Chunk {
+                    natural,
+                    block,
+                    liquid,
+                })
+            }
+            _ => return Err(invalid_data("invalid chunk payload kind")),
+        };
+        if !reader.is_empty() {
+            return Err(invalid_data("trailing bytes after chunk payload"));
+        }
+        Ok(chunk)
+    }
 }
 
 /// 私有写时复制编辑缓冲，完成后冻结为新的不可变 [`ChunkData`]。
@@ -520,5 +585,152 @@ mod tests {
         let restored = revert.finish().compacted();
         assert_eq!(restored.uniform_value(), Some(VoxelSample::AIR));
         assert_eq!(restored.memory_usage().heap_bytes, 0);
+    }
+
+    fn assert_chunk_round_trip(chunk: &ChunkData, check_exact_bytes: bool) {
+        let mut encoded = Vec::new();
+        chunk.encode_bytes(&mut encoded);
+        let decoded = ChunkData::decode_bytes(&encoded).expect("合法编码应解码成功");
+        assert_eq!(decoded.uniform_value(), chunk.uniform_value());
+        assert_eq!(decoded.summary(), chunk.summary());
+        if check_exact_bytes {
+            assert_eq!(decoded.memory_usage(), chunk.memory_usage());
+        } else {
+            assert!(decoded.memory_usage().total_bytes() <= chunk.memory_usage().total_bytes());
+        }
+        for i in ChunkIndex::all() {
+            assert_eq!(decoded.get(i), chunk.get(i), "voxel mismatch at {i:?}");
+        }
+    }
+
+    #[test]
+    fn binary_codec_round_trips_uniform_mixed_natural_and_blocks() {
+        let uniform_air = ChunkData::uniform(VoxelSample::AIR);
+        let mut air_bytes = Vec::new();
+        uniform_air.encode_bytes(&mut air_bytes);
+        assert_eq!(air_bytes.len(), 13);
+        assert_chunk_round_trip(&uniform_air, true);
+
+        let uniform_rock = ChunkData::uniform(VoxelSample {
+            natural: NaturalSample::saturated(NaturalId(3)),
+            block: BlockId(0),
+            liquid: LiquidId(0),
+        });
+        assert_chunk_round_trip(&uniform_rock, true);
+
+        // 多材质混合自然地形（含草/土/岩/沙、渐变密度与水体）。
+        let multi_natural = ChunkData::from_fn(|idx| {
+            let [x, y, z] = idx.coords().map(i32::from);
+            let density = (128 + (y - 14) * 48 + ((x + z) % 3) * 8).clamp(0, 255) as u8;
+            let mat = if density >= NaturalSample::SURFACE {
+                NaturalId(0)
+            } else if y <= 4 {
+                NaturalId(3)
+            } else if x % 5 == 0 {
+                NaturalId(4)
+            } else if y < 12 {
+                NaturalId(2)
+            } else {
+                NaturalId(1)
+            };
+            VoxelSample {
+                natural: NaturalSample::new(mat, density).unwrap(),
+                block: BlockId(0),
+                liquid: LiquidId(u16::from(density >= NaturalSample::SURFACE && y < 12)),
+            }
+        });
+        assert_chunk_round_trip(&multi_natural, true);
+
+        // 含硬方块（涵盖 1/2/4/8-bit Palette 与 Direct 砖槽）的 Mixed 区块。
+        let mixed_blocks = ChunkData::from_fn(|idx| {
+            let [x, y, z] = idx.coords();
+            let block = match (x / 8, y / 8, z / 8) {
+                (0, 0, 0) => BlockId((idx.linear() % 2) as u16),
+                (1, 0, 0) => BlockId((idx.linear() % 4) as u16),
+                (2, 0, 0) => BlockId((idx.linear() % 13) as u16),
+                (3, 0, 0) => BlockId(1 + (idx.linear() % 24) as u16),
+                (0, 1, 0) => BlockId(1 + (idx.linear() % 300) as u16),
+                _ => BlockId(0),
+            };
+            let density = if y < 8 { 0 } else { 255 };
+            VoxelSample {
+                natural: NaturalSample::from_density(
+                    density,
+                    std::num::NonZeroU16::new(2).unwrap(),
+                ),
+                block,
+                liquid: LiquidId(0),
+            }
+        });
+        assert_chunk_round_trip(&mixed_blocks, true);
+
+        // 模拟运行期未手动 compact 的局部 COW 编辑（存在 dead palette 条目）。
+        let mut editor = mixed_blocks.edit();
+        let target = ChunkIndex::from_coords(10, 2, 10).unwrap();
+        editor.set_natural(target, NaturalSample::new(NaturalId(1), 64).unwrap());
+        editor.set_natural(target, NaturalSample::AIR);
+        editor.set_block(target, BlockId(2));
+        let edited = editor.finish();
+        assert_chunk_round_trip(&edited, false);
+    }
+
+    #[test]
+    fn binary_codec_rejects_truncated_and_corrupted_inputs() {
+        let sample = ChunkData::from_fn(|idx| {
+            let [x, y, z] = idx.coords();
+            VoxelSample {
+                natural: NaturalSample::from_density(
+                    if y < 16 { 64 } else { 200 },
+                    std::num::NonZeroU16::new(1 + u16::from((x + z) % 2)).unwrap(),
+                ),
+                block: BlockId(u16::from(x == 3 && y == 16)),
+                liquid: LiquidId(0),
+            }
+        });
+        let mut bytes = Vec::new();
+        sample.encode_bytes(&mut bytes);
+
+        // 任意长度截断均返回 InvalidData。
+        for len in 0..bytes.len() {
+            let err = ChunkData::decode_bytes(&bytes[..len]).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        // 尾随多余字节报错。
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert_eq!(
+            ChunkData::decode_bytes(&trailing).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // 错误魔数 / 版本 / payload kind。
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(
+            ChunkData::decode_bytes(&bad_magic).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut bad_ver = bytes.clone();
+        bad_ver[4] = 99;
+        assert_eq!(
+            ChunkData::decode_bytes(&bad_ver).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut bad_kind = bytes.clone();
+        bad_kind[5] = 7;
+        assert_eq!(
+            ChunkData::decode_bytes(&bad_kind).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // 非法 NaturalSample（材料 0 却密度 < 128）。
+        let mut bad_uniform = Vec::new();
+        ChunkData::uniform(VoxelSample::AIR).encode_bytes(&mut bad_uniform);
+        bad_uniform[8] = 10;
+        assert_eq!(
+            ChunkData::decode_bytes(&bad_uniform).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }
