@@ -1,8 +1,9 @@
-use std::{mem::size_of, sync::Arc};
+use std::{io, mem::size_of, sync::Arc};
 
 use crate::{
     BRICK_VOLUME, BRICKS_PER_CHUNK, BrickIndex, BrickVoxel, NaturalBrick, NaturalSample,
     PaletteBrick,
+    codec::{BrickId, ByteReader, invalid_data, write_natural_sample, write_u16, write_u64},
 };
 
 pub(crate) trait Brick: Clone + std::fmt::Debug {
@@ -16,9 +17,13 @@ pub(crate) trait Brick: Clone + std::fmt::Debug {
     fn occupied(&self) -> u16;
     fn heap_bytes(&self) -> usize;
     fn value_occupied(value: Self::Value) -> bool;
+    fn encode_value(value: Self::Value, out: &mut Vec<u8>);
+    fn decode_value(reader: &mut ByteReader<'_>) -> io::Result<Self::Value>;
+    fn encode_slot(slot: &Slot<Self>, out: &mut Vec<u8>);
+    fn decode_slot(reader: &mut ByteReader<'_>) -> io::Result<Slot<Self>>;
 }
 
-impl<Id: Copy + Eq + Default + std::fmt::Debug> Brick for PaletteBrick<Id> {
+impl<Id: BrickId + std::fmt::Debug> Brick for PaletteBrick<Id> {
     type Value = Id;
 
     fn uniform(value: Id) -> Self {
@@ -51,6 +56,37 @@ impl<Id: Copy + Eq + Default + std::fmt::Debug> Brick for PaletteBrick<Id> {
 
     fn value_occupied(value: Id) -> bool {
         value != Id::default()
+    }
+
+    fn encode_value(value: Id, out: &mut Vec<u8>) {
+        write_u16(out, value.to_u16());
+    }
+
+    fn decode_value(reader: &mut ByteReader<'_>) -> io::Result<Id> {
+        Ok(Id::from_u16(reader.read_u16()?))
+    }
+
+    fn encode_slot(slot: &Slot<Self>, out: &mut Vec<u8>) {
+        match slot {
+            Slot::Uniform(value) => {
+                out.push(0);
+                write_u16(out, value.to_u16());
+            }
+            Slot::Shared(brick) => brick.encode_tagged(out, Id::to_u16),
+        }
+    }
+
+    fn decode_slot(reader: &mut ByteReader<'_>) -> io::Result<Slot<Self>> {
+        let tag = reader.read_u8()?;
+        if tag == 0 {
+            Ok(Slot::Uniform(Id::from_u16(reader.read_u16()?)))
+        } else {
+            Ok(Slot::Shared(Arc::new(Self::decode_with_tag(
+                tag,
+                reader,
+                Id::from_u16,
+            )?)))
+        }
     }
 }
 
@@ -87,6 +123,35 @@ impl Brick for NaturalBrick {
 
     fn value_occupied(value: NaturalSample) -> bool {
         value.is_inside()
+    }
+
+    fn encode_value(value: NaturalSample, out: &mut Vec<u8>) {
+        write_natural_sample(out, value);
+    }
+
+    fn decode_value(reader: &mut ByteReader<'_>) -> io::Result<NaturalSample> {
+        reader.read_natural_sample()
+    }
+
+    fn encode_slot(slot: &Slot<Self>, out: &mut Vec<u8>) {
+        match slot {
+            Slot::Uniform(value) => {
+                out.push(0);
+                write_natural_sample(out, *value);
+            }
+            Slot::Shared(brick) => {
+                out.push(1);
+                brick.encode_bytes(out);
+            }
+        }
+    }
+
+    fn decode_slot(reader: &mut ByteReader<'_>) -> io::Result<Slot<Self>> {
+        match reader.read_u8()? {
+            0 => Ok(Slot::Uniform(reader.read_natural_sample()?)),
+            1 => Ok(Slot::Shared(Arc::new(Self::decode_bytes(reader)?))),
+            _ => Err(invalid_data("invalid natural slot tag")),
+        }
     }
 }
 
@@ -318,6 +383,9 @@ impl<B: Brick> Column<B> {
                 }
             }
         }
+        if let Some(slots) = self.slots.as_mut() {
+            Arc::make_mut(slots).shrink_to_fit();
+        }
         let Some(first) = (match self.view(BrickIndex::new(0).expect("0 < 64")) {
             BrickView::Uniform(value) => Some(value),
             BrickView::Mixed(_) => None,
@@ -326,9 +394,6 @@ impl<B: Brick> Column<B> {
         };
         for brick in BrickIndex::all().skip(1) {
             if !matches!(self.view(brick), BrickView::Uniform(v) if v == first) {
-                if let Some(slots) = self.slots.as_mut() {
-                    Arc::make_mut(slots).shrink_to_fit();
-                }
                 return;
             }
         }
@@ -378,6 +443,39 @@ impl<B: Brick> Column<B> {
                     + slots.iter().map(Slot::heap_bytes).sum::<usize>()
             }
         }
+    }
+
+    pub(crate) fn encode_bytes(&self, out: &mut Vec<u8>) {
+        B::encode_value(self.default, out);
+        write_u64(out, self.present);
+        if let Some(slots) = &self.slots {
+            debug_assert_eq!(slots.len(), self.present.count_ones() as usize);
+            for slot in slots.iter() {
+                B::encode_slot(slot, out);
+            }
+        }
+    }
+
+    pub(crate) fn decode_bytes(reader: &mut ByteReader<'_>) -> io::Result<Self> {
+        let default = B::decode_value(reader)?;
+        let present = reader.read_u64()?;
+        if present == 0 {
+            return Ok(Self {
+                default,
+                present: 0,
+                slots: None,
+            });
+        }
+        let count = present.count_ones() as usize;
+        let mut slots = Vec::with_capacity(count);
+        for _ in 0..count {
+            slots.push(B::decode_slot(reader)?);
+        }
+        Ok(Self {
+            default,
+            present,
+            slots: Some(Arc::new(slots)),
+        })
     }
 }
 

@@ -1,11 +1,11 @@
-use std::{collections::HashMap, hint::black_box, sync::Arc, time::Instant};
+use std::{collections::HashMap, fs, hint::black_box, path::PathBuf, sync::Arc, time::Instant};
 
 use mesher::{ChunkNeighborhood, SurfaceGeometry, SurfaceScratch, extract_surface_into};
-use voxel::{ChunkCoord, ChunkData, NaturalId};
+use voxel::{BlockId, CHUNK_VOLUME, ChunkCoord, ChunkData, ChunkIndex, NaturalId};
 use world::{
     BLOCK_AIR, BLOCK_BRICK, CharacterInput, CharacterState, ChunkCollider, LOD_LEVEL_COUNT,
-    LodCoord, MAT_ROCK, StreamerConfig, TerrainConfig, TerrainGenerator, WorldEvent, WorldStreamer,
-    WorldgenScratch, step_character,
+    LodCoord, MAT_ROCK, StreamerConfig, TerrainConfig, TerrainGenerator, WorldEvent, WorldStorage,
+    WorldStreamer, WorldgenScratch, step_character,
 };
 
 const WARMUP: usize = 10;
@@ -256,6 +256,10 @@ fn main() {
         "=== M3.2 Direct COW Edit & Shared Collision Benchmark (warmup={WARMUP}, samples={SAMPLES}) ==="
     );
     bench_m3_2(&generator);
+
+    println!();
+    println!("=== M4.1 Dirty-Chunk Persistence Benchmark (warmup={WARMUP}, samples={SAMPLES}) ===");
+    bench_m4_1(&generator);
 }
 
 fn bench_m3_2(generator: &TerrainGenerator) {
@@ -449,4 +453,210 @@ fn bench_m3_2(generator: &TerrainGenerator) {
         "step_character      | median={:.4} ms ({char_med:.2} us)",
         char_med / 1000.0
     );
+}
+
+struct BenchTempDir(PathBuf);
+
+impl BenchTempDir {
+    fn new(name: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("verdantor_bench_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create bench temp dir");
+        Self(path)
+    }
+}
+
+impl Drop for BenchTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn bench_m4_1(generator: &TerrainGenerator) {
+    // 1. 单块 ChunkData 紧凑二进制编解码（真实地表块）与 100 个脏块平均编码体积。
+    let surface_chunk = generator.generate_chunk(ChunkCoord::new(1, 0, -1));
+    let mut scratch_buf = Vec::with_capacity(8192);
+    for _ in 0..WARMUP {
+        scratch_buf.clear();
+        surface_chunk.encode_bytes(&mut scratch_buf);
+        black_box(ChunkData::decode_bytes(&scratch_buf).unwrap());
+    }
+
+    let mut enc_times = Vec::with_capacity(SAMPLES);
+    let mut dec_times = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        scratch_buf.clear();
+        let t0 = Instant::now();
+        surface_chunk.encode_bytes(black_box(&mut scratch_buf));
+        enc_times.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+
+        let t1 = Instant::now();
+        let decoded = ChunkData::decode_bytes(black_box(&scratch_buf)).unwrap();
+        dec_times.push(t1.elapsed().as_secs_f64() * 1_000_000.0);
+        black_box(decoded);
+    }
+    let enc_med = median_us(enc_times);
+    let dec_med = median_us(dec_times);
+    let surf_encoded_bytes = scratch_buf.len();
+    let surf_b_per_voxel = surf_encoded_bytes as f64 / CHUNK_VOLUME as f64;
+
+    // 构造 100 个覆盖地表/洞穴且带方块修改的真实脏块。
+    let mut dirty_chunks: Vec<(ChunkCoord, Arc<ChunkData>)> = Vec::with_capacity(100);
+    let edit_idx = ChunkIndex::from_coords(16, 16, 16).unwrap();
+    for i in 0..100_i64 {
+        let cx = (i % 10) - 5;
+        let cz = (i / 10) - 5;
+        let cy = if i % 3 == 0 { -1 } else { 0 };
+        let coord = ChunkCoord::new(cx, cy, cz);
+        let mut edit = generator.generate_chunk(coord).edit();
+        edit.set_block(edit_idx, BlockId((i % 3 + 1) as u16));
+        dirty_chunks.push((coord, Arc::new(edit.finish())));
+    }
+    let mut total_encoded_bytes = 0_usize;
+    for (_, chunk) in &dirty_chunks {
+        scratch_buf.clear();
+        chunk.encode_bytes(&mut scratch_buf);
+        total_encoded_bytes += scratch_buf.len();
+    }
+    let avg_chunk_bytes = total_encoded_bytes as f64 / dirty_chunks.len() as f64;
+    let avg_b_per_voxel = avg_chunk_bytes / CHUNK_VOLUME as f64;
+    println!(
+        "chunk_encode (surf) | median={:.4} ms ({enc_med:.2} us) | surf={surf_encoded_bytes} B ({surf_b_per_voxel:.4} B/v) | avg_100={avg_chunk_bytes:.1} B ({avg_b_per_voxel:.4} B/v)",
+        enc_med / 1000.0
+    );
+    println!(
+        "chunk_decode (surf) | median={:.4} ms ({dec_med:.2} us)",
+        dec_med / 1000.0
+    );
+
+    // 2. 100 脏块异步 mark_dirty + 批量刷盘耗时，以及冷启动扫描索引耗时。
+    let temp = BenchTempDir::new("m4_1");
+    let trials = 7_usize;
+    let mut mark_100_times = Vec::with_capacity(trials);
+    let mut flush_100_times = Vec::with_capacity(trials);
+    let mut scan_100_times = Vec::with_capacity(trials);
+    let mut log_bytes = 0_u64;
+
+    for t in 0..trials {
+        let sub = temp.0.join(format!("trial_{t}"));
+        let storage = WorldStorage::open(&sub, generator.config().seed).unwrap();
+        let t_mark = Instant::now();
+        for (coord, chunk) in &dirty_chunks {
+            storage.mark_dirty(*coord, Arc::clone(chunk));
+        }
+        mark_100_times.push(t_mark.elapsed().as_secs_f64() * 1_000_000.0);
+
+        let t_flush = Instant::now();
+        storage.flush_and_shutdown().unwrap();
+        flush_100_times.push(t_flush.elapsed().as_secs_f64() * 1_000_000.0);
+        drop(storage);
+
+        let t_scan = Instant::now();
+        let reopened = WorldStorage::open(&sub, 0).unwrap();
+        scan_100_times.push(t_scan.elapsed().as_secs_f64() * 1_000_000.0);
+        log_bytes = reopened.stats().log_bytes;
+        reopened.flush_and_shutdown().unwrap();
+    }
+
+    let mark_100_med = median_us(mark_100_times);
+    let flush_100_med = median_us(flush_100_times);
+    let scan_100_med = median_us(scan_100_times);
+    println!(
+        "mark_dirty (100x)   | median={:.4} ms ({mark_100_med:.2} us, {:.2} us/chunk)",
+        mark_100_med / 1000.0,
+        mark_100_med / 100.0
+    );
+    println!(
+        "batch_flush (100)   | median={:.4} ms ({flush_100_med:.2} us) | log_bytes={log_bytes} B",
+        flush_100_med / 1000.0
+    );
+    println!(
+        "cold_open_scan(100) | median={:.4} ms ({scan_100_med:.2} us)",
+        scan_100_med / 1000.0
+    );
+
+    // 3. 单块磁盘读取 + CRC32 + 解码恢复耗时（与未修改块 O(1) miss 对比）。
+    let read_dir = temp.0.join("trial_0");
+    let read_storage = Arc::new(WorldStorage::open(&read_dir, 0).unwrap());
+    for i in 0..WARMUP {
+        let (c, _) = &dirty_chunks[i % dirty_chunks.len()];
+        black_box(read_storage.load_chunk(*c).unwrap());
+    }
+    let mut disk_read_times = Vec::with_capacity(SAMPLES);
+    for i in 0..SAMPLES {
+        let (c, _) = &dirty_chunks[i % dirty_chunks.len()];
+        let t0 = Instant::now();
+        let loaded = read_storage.load_chunk(black_box(*c)).unwrap();
+        disk_read_times.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+        black_box(loaded);
+    }
+    let disk_read_med = median_us(disk_read_times);
+    println!(
+        "disk_load_chunk     | median={:.4} ms ({disk_read_med:.2} us)",
+        disk_read_med / 1000.0
+    );
+
+    // 4. 开启持久化后单格方块编辑与球形雕刻 CPU 中位耗时。
+    let edit_dir = temp.0.join("live_edit");
+    let live_storage = Arc::new(WorldStorage::open(&edit_dir, generator.config().seed).unwrap());
+    let mut streamer = WorldStreamer::with_storage(
+        *generator,
+        StreamerConfig {
+            max_lod: 0,
+            ..StreamerConfig::default()
+        },
+        live_storage,
+    );
+    streamer.update_focus(ChunkCoord::new(0, 0, 0), 2);
+    let mut init_events = Vec::with_capacity(125);
+    streamer.wait_until_idle(&mut init_events);
+
+    let center_hit = streamer
+        .collider()
+        .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
+        .expect("中心地表命中");
+    let interior_voxel = [16, center_hit.place_voxel[1].clamp(1, 28), 16];
+    for i in 0..WARMUP {
+        let b = if i % 2 == 0 { BLOCK_BRICK } else { BLOCK_AIR };
+        black_box(streamer.edit_block(interior_voxel, b));
+    }
+    let mut persisted_block_times = Vec::with_capacity(SAMPLES);
+    for i in 0..SAMPLES {
+        let b = if i % 2 == 0 { BLOCK_BRICK } else { BLOCK_AIR };
+        let t0 = Instant::now();
+        let out = streamer.edit_block(black_box(interior_voxel), b);
+        persisted_block_times.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+        black_box(out);
+    }
+    let persisted_block_med = median_us(persisted_block_times);
+    println!(
+        "edit_block+persist  | median={:.4} ms ({persisted_block_med:.2} us)",
+        persisted_block_med / 1000.0
+    );
+
+    let sphere_center = [
+        center_hit.point_m[0],
+        center_hit.point_m[1] - 0.25,
+        center_hit.point_m[2],
+    ];
+    for _ in 0..WARMUP {
+        black_box(streamer.edit_natural_sphere(sphere_center, 1.5, -255, MAT_ROCK));
+        black_box(streamer.edit_natural_sphere(sphere_center, 1.5, 255, NaturalId(0)));
+    }
+    let mut persisted_sphere_times = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        black_box(streamer.edit_natural_sphere(sphere_center, 1.5, -255, MAT_ROCK));
+        let t0 = Instant::now();
+        let out = streamer.edit_natural_sphere(black_box(sphere_center), 1.5, 255, NaturalId(0));
+        persisted_sphere_times.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+        black_box(out);
+    }
+    let persisted_sphere_med = median_us(persisted_sphere_times);
+    println!(
+        "edit_sphere+persist | median={:.4} ms ({persisted_sphere_med:.2} us)",
+        persisted_sphere_med / 1000.0
+    );
+
+    streamer.shutdown_storage().unwrap();
 }

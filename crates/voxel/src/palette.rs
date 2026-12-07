@@ -1,6 +1,9 @@
-use std::mem::size_of;
+use std::{io, mem::size_of};
 
-use crate::{BRICK_VOLUME, BrickVoxel, ColumnMask};
+use crate::{
+    BRICK_VOLUME, BrickVoxel, ColumnMask,
+    codec::{ByteReader, invalid_data, write_u16, write_u64},
+};
 
 const DIRECT_THRESHOLD: usize = 256;
 const PALETTE_RETURN_THRESHOLD: usize = 128;
@@ -266,6 +269,117 @@ impl<Id: Copy + Eq + Default> PaletteBrick<Id> {
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
         self.storage.heap_bytes()
+    }
+}
+
+impl<Id: Copy + Eq + Default> PaletteBrick<Id> {
+    pub(crate) fn encode_tagged(&self, out: &mut Vec<u8>, to_u16: fn(Id) -> u16) {
+        match &self.storage {
+            Storage::Uniform(value) => {
+                out.push(0);
+                write_u16(out, to_u16(*value));
+            }
+            Storage::Palette {
+                entries,
+                bits,
+                indices,
+                ..
+            } => {
+                debug_assert!(!entries.is_empty() && entries.len() < DIRECT_THRESHOLD);
+                out.push(1);
+                out.push(*bits);
+                out.push(entries.len() as u8);
+                for &entry in entries {
+                    write_u16(out, to_u16(entry));
+                }
+                for &word in indices.iter() {
+                    write_u64(out, word);
+                }
+            }
+            Storage::Direct { ids, .. } => {
+                out.push(2);
+                for &id in ids.iter() {
+                    write_u16(out, to_u16(id));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn decode_tagged(
+        reader: &mut ByteReader<'_>,
+        from_u16: fn(u16) -> Id,
+    ) -> io::Result<Self> {
+        let tag = reader.read_u8()?;
+        Self::decode_with_tag(tag, reader, from_u16)
+    }
+
+    pub(crate) fn decode_with_tag(
+        tag: u8,
+        reader: &mut ByteReader<'_>,
+        from_u16: fn(u16) -> Id,
+    ) -> io::Result<Self> {
+        match tag {
+            0 => Ok(Self::uniform(from_u16(reader.read_u16()?))),
+            1 => {
+                let bits = reader.read_u8()?;
+                if !matches!(bits, 1 | 2 | 4 | 8) {
+                    return Err(invalid_data("invalid palette bit width"));
+                }
+                let entry_count = usize::from(reader.read_u8()?);
+                if entry_count == 0 || entry_count > (1_usize << bits) {
+                    return Err(invalid_data("invalid palette entry count"));
+                }
+                let mut entries = Vec::with_capacity(entry_count);
+                for _ in 0..entry_count {
+                    entries.push(from_u16(reader.read_u16()?));
+                }
+                let word_count = BRICK_VOLUME * usize::from(bits) / 64;
+                let mut indices = Vec::with_capacity(word_count);
+                for _ in 0..word_count {
+                    indices.push(reader.read_u64()?);
+                }
+                let indices = indices.into_boxed_slice();
+                let bits_usize = usize::from(bits);
+                let codes_per_word = 64 / bits_usize;
+                let code_mask = (1_u64 << bits_usize) - 1;
+                let none = Id::default();
+                let mut mask = ColumnMask::uniform(false);
+                for (word_idx, &word) in indices.iter().enumerate() {
+                    let mut w = word;
+                    let base = word_idx * codes_per_word;
+                    for offset in 0..codes_per_word {
+                        let code = (w & code_mask) as usize;
+                        w >>= bits_usize;
+                        let Some(&id) = entries.get(code) else {
+                            return Err(invalid_data("palette code out of bounds"));
+                        };
+                        if id != none {
+                            mask.set_linear(base + offset);
+                        }
+                    }
+                }
+                Ok(Self {
+                    storage: Storage::Palette {
+                        entries,
+                        bits,
+                        indices,
+                        mask,
+                    },
+                })
+            }
+            2 => {
+                let bytes = reader.take(BRICK_VOLUME * 2)?;
+                let mut ids = Box::new([Id::default(); BRICK_VOLUME]);
+                for (dst, pair) in ids.iter_mut().zip(bytes.chunks_exact(2)) {
+                    *dst = from_u16(u16::from_le_bytes([pair[0], pair[1]]));
+                }
+                let mask = ColumnMask::from_ids(&ids);
+                Ok(Self {
+                    storage: Storage::Direct { ids, mask },
+                })
+            }
+            _ => Err(invalid_data("invalid palette brick encoding tag")),
+        }
     }
 }
 

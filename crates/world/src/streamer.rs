@@ -15,6 +15,7 @@ use crate::{
     collision::{ColliderSlot, WorldCollider},
     edit::{self, EditOutcome},
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
+    storage::{StorageStats, WorldStorage},
     worldgen::{TerrainGenerator, WorldgenScratch},
 };
 
@@ -74,7 +75,7 @@ enum WorkerDone {
     Gen {
         coord: ChunkCoord,
         ticket: u64,
-        data: ChunkData,
+        data: Arc<ChunkData>,
     },
     Mesh {
         coord: ChunkCoord,
@@ -241,6 +242,7 @@ impl LevelBox {
 pub struct WorldStreamer {
     generator: TerrainGenerator,
     config: StreamerConfig,
+    storage: Option<Arc<WorldStorage>>,
     chunks: HashMap<ChunkCoord, Arc<ChunkData>>,
     uniform_chunks: usize,
     mixed_chunks: usize,
@@ -280,6 +282,7 @@ impl WorldStreamer {
                 unload_hysteresis: config.unload_hysteresis.max(0),
                 max_lod: config.max_lod.min(MAX_LOD_LEVEL),
             },
+            storage: None,
             chunks: HashMap::new(),
             uniform_chunks: 0,
             mixed_chunks: 0,
@@ -309,6 +312,37 @@ impl WorldStreamer {
     }
 
     #[must_use]
+    pub fn with_storage(
+        generator: TerrainGenerator,
+        config: StreamerConfig,
+        storage: Arc<WorldStorage>,
+    ) -> Self {
+        let mut streamer = Self::new(generator, config);
+        streamer.storage = Some(storage);
+        streamer
+    }
+
+    #[must_use]
+    pub fn storage(&self) -> Option<&Arc<WorldStorage>> {
+        self.storage.as_ref()
+    }
+
+    #[must_use]
+    pub fn storage_stats(&self) -> Option<StorageStats> {
+        self.storage.as_deref().map(WorldStorage::stats)
+    }
+
+    pub fn flush_storage(&self) -> std::io::Result<()> {
+        self.storage.as_deref().map_or(Ok(()), WorldStorage::flush)
+    }
+
+    pub fn shutdown_storage(&self) -> std::io::Result<()> {
+        self.storage
+            .as_deref()
+            .map_or(Ok(()), WorldStorage::flush_and_shutdown)
+    }
+
+    #[must_use]
     pub fn collider(&self) -> &WorldCollider {
         &self.collider
     }
@@ -325,8 +359,8 @@ impl WorldStreamer {
             && self.desired_boxes[0].is_some_and(|b| b.outer.contains(center))
         {
             self.in_flight_gen.remove(&center);
-            let generated = self.generator.generate_chunk(center);
-            self.insert_chunk(center, Arc::new(generated));
+            let loaded = load_or_generate_chunk(self.storage.as_deref(), &self.generator, center);
+            self.insert_chunk(center, loaded);
         }
         let Some(chunk) = self.chunks.get(&center) else {
             return EditOutcome::default();
@@ -338,7 +372,10 @@ impl WorldStreamer {
         let mut editor = chunk.edit();
         editor.set_block(local.index(), block);
         let updated = Arc::new(editor.finish());
-        self.insert_chunk(center, updated);
+        self.insert_chunk(center, Arc::clone(&updated));
+        if let Some(storage) = &self.storage {
+            storage.mark_dirty(center, updated);
+        }
 
         let dirty_chunks: Vec<ChunkCoord> = edit::block_dirty_chunks(center, local)
             .into_iter()
@@ -395,7 +432,10 @@ impl WorldStreamer {
             return EditOutcome::default();
         }
         for (coord, chunk) in modified_chunks {
-            self.insert_chunk(coord, chunk);
+            self.insert_chunk(coord, Arc::clone(&chunk));
+            if let Some(storage) = &self.storage {
+                storage.mark_dirty(coord, chunk);
+            }
         }
 
         let dirty_chunks: Vec<ChunkCoord> = dirty_set
@@ -942,7 +982,7 @@ impl WorldStreamer {
                     return false;
                 }
 
-                self.insert_chunk(coord, Arc::new(data));
+                self.insert_chunk(coord, data);
                 if l0_box.contains(coord) {
                     self.enqueue_mesh(coord, l0_box);
                 }
@@ -1256,15 +1296,10 @@ impl WorldStreamer {
             let ticket = self.next_ticket;
             self.in_flight_gen.insert(coord, ticket);
             let generator = self.generator;
+            let storage = self.storage.clone();
             let tx = self.done_tx.clone();
             rayon::spawn(move || {
-                let data = GEN_SCRATCH.with(|cell| {
-                    if let Ok(mut scratch) = cell.try_borrow_mut() {
-                        generator.generate_chunk_with(coord, &mut scratch)
-                    } else {
-                        generator.generate_chunk(coord)
-                    }
-                });
+                let data = load_or_generate_chunk(storage.as_deref(), &generator, coord);
                 let _ = tx.send(WorkerDone::Gen {
                     coord,
                     ticket,
@@ -1499,6 +1534,28 @@ impl WorldStreamer {
             self.mixed_chunks -= 1;
         }
     }
+}
+
+fn load_or_generate_chunk(
+    storage: Option<&WorldStorage>,
+    generator: &TerrainGenerator,
+    coord: ChunkCoord,
+) -> Arc<ChunkData> {
+    if let Some(storage) = storage {
+        match storage.load_chunk(coord) {
+            Ok(Some(chunk)) => return chunk,
+            Ok(None) => {}
+            Err(err) => eprintln!("verdantor storage load failed for {coord:?}: {err}"),
+        }
+    }
+    let data = GEN_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            generator.generate_chunk_with(coord, &mut scratch)
+        } else {
+            generator.generate_chunk(coord)
+        }
+    });
+    Arc::new(data)
 }
 
 fn compute_level_boxes(
