@@ -11,6 +11,7 @@ use world::{BLOCK_AIR, ContentRegistry, LOD_LEVEL_COUNT, TerrainPalette};
 
 use crate::camera::{CameraState, ClientStep, FlyCamera, ViewConfig};
 use crate::material::SharedTerrainMaterial;
+use crate::pbr_atlas::PbrAtlasStats;
 use crate::world_sync::{RenderSnapshot, SharedRenderTelemetry, StreamerHost, WorldSyncState};
 
 const WARMUP_FRAMES: usize = 20;
@@ -120,10 +121,15 @@ impl Plugin for BenchPlugin {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "基准步进系统需在单帧读取世界同步、GPU 遥测、PBR 图集与相机状态"
+)]
 fn step_benchmark(
     mut runner: ResMut<BenchRunner>,
     mut sync: ResMut<WorldSyncState>,
     telemetry: Res<SharedRenderTelemetry>,
+    pbr_stats: Option<Res<PbrAtlasStats>>,
     view_config: Res<ViewConfig>,
     mut camera: Single<&mut Transform, With<FlyCamera>>,
     windows: Query<&Window>,
@@ -243,7 +249,13 @@ fn step_benchmark(
                 let (width, height) = windows
                     .single()
                     .map_or((1280, 720), |w| (w.physical_width(), w.physical_height()));
-                print_report(&runner, &sync, *view_config, (width, height));
+                print_report(
+                    &runner,
+                    &sync,
+                    *view_config,
+                    (width, height),
+                    pbr_stats.as_deref().copied(),
+                );
                 runner.phase = BenchPhase::Done;
                 exit.write(AppExit::Success);
             }
@@ -745,6 +757,7 @@ fn print_report(
     sync: &WorldSyncState,
     view_config: ViewConfig,
     resolution: (u32, u32),
+    pbr_stats: Option<PbrAtlasStats>,
 ) {
     let stable = summarize(&runner.stable_ms);
     let moving = summarize(&runner.moving_ms);
@@ -817,6 +830,18 @@ fn print_report(
     );
     println!("gpu_geom_memory     : {:.2} MiB", runner.cold.gpu_geom_mib);
     println!("cpu_mesh_cache      : {:.2} MiB", runner.cold.cpu_cache_mib);
+    if let Some(pbr) = pbr_stats {
+        println!(
+            "pbr_texture_array   : {}x{} x{} layers ({} mips, maps={}) | vram={:.2} MiB | cpu_build={:.2} ms",
+            pbr.width,
+            pbr.height,
+            pbr.layer_count,
+            pbr.mip_level_count,
+            pbr.loaded_maps,
+            pbr.vram_bytes as f64 / (1024.0 * 1024.0),
+            pbr.build_ms,
+        );
+    }
     println!();
     println!("[stable] (frames={})", stable.samples);
     println!(

@@ -1,6 +1,7 @@
 import bevy_pbr::render::{
     forward_io,
     mesh_functions,
+    mesh_view_bindings::view,
     view_transformations::position_world_to_clip,
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
@@ -14,27 +15,30 @@ struct TerrainUniform {
     world_offset: vec4<f32>,
 }
 
-struct NaturalMaterialParams {
+struct MaterialGpuParams {
     base_color_roughness: vec4<f32>,
-    secondary_color_scale: vec4<f32>,
+    uv_scale: f32,
+    texture_layer: u32,
+    map_flags: u32,
+    _pad: u32,
 }
 
-struct BlockMaterialParams {
-    base_color_roughness: vec4<f32>,
-    edge_color_flags: vec4<f32>,
+struct MaterialTable {
+    entries: array<MaterialGpuParams, 256>,
 }
 
-struct NaturalMaterialTable {
-    entries: array<NaturalMaterialParams, 256>,
-}
-
-struct BlockMaterialTable {
-    entries: array<BlockMaterialParams, 256>,
+struct MaterialSlotMap {
+    natural_to_slot: array<vec4<u32>, 64>,
+    block_to_slot: array<vec4<u32>, 64>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> terrain_uniform: TerrainUniform;
-@group(constants::MATERIAL_BIND_GROUP) @binding(101) var<uniform> natural_materials: NaturalMaterialTable;
-@group(constants::MATERIAL_BIND_GROUP) @binding(102) var<uniform> block_materials: BlockMaterialTable;
+@group(constants::MATERIAL_BIND_GROUP) @binding(101) var<uniform> material_table: MaterialTable;
+@group(constants::MATERIAL_BIND_GROUP) @binding(102) var<uniform> slot_map: MaterialSlotMap;
+@group(constants::MATERIAL_BIND_GROUP) @binding(103) var albedo_array: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(104) var terrain_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(105) var normal_array: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(107) var orm_array: texture_2d_array<f32>;
 
 struct TerrainVertex {
     @builtin(instance_index) instance_index: u32,
@@ -77,111 +81,224 @@ fn vertex(in: TerrainVertex) -> TerrainVertexOutput {
 }
 
 const BLOCK_MATERIAL_FLAG: u32 = 0x8000u;
+const MAT_FLAG_HAS_ALBEDO: u32 = 1u << 0u;
+const MAT_FLAG_HAS_NORMAL: u32 = 1u << 1u;
+const MAT_FLAG_HAS_ROUGHNESS_MAP: u32 = 1u << 2u;
+const MAT_FLAG_HAS_AO_MAP: u32 = 1u << 3u;
+const MAT_FLAG_HAS_ORM: u32 = MAT_FLAG_HAS_ROUGHNESS_MAP | MAT_FLAG_HAS_AO_MAP;
 
-fn quintic3(t: vec3<f32>) -> vec3<f32> {
-    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+struct PbrEval {
+    albedo: vec3<f32>,
+    world_normal: vec3<f32>,
+    roughness: f32,
+    ao: f32,
 }
 
-fn grad3_dot(p: vec3<i32>, d: vec3<f32>) -> f32 {
-    var h = ((bitcast<u32>(p.x) * 0x9E3779B1u)
-        ^ (bitcast<u32>(p.y) * 0x85EBCA77u)
-        ^ (bitcast<u32>(p.z) * 0xC2B2AE3Du))
-        + 0x27D4EB2Du;
-    h ^= h >> 15u;
-    h *= 0x2C1B3C6Du;
-    h ^= h >> 12u;
-    let s0 = f32(h & 1u) * 2.0 - 1.0;
-    let s1 = f32((h >> 1u) & 1u) * 2.0 - 1.0;
-    let axis = (h >> 2u) % 3u;
-    let a = select(select(d.z, d.y, axis == 1u), d.x, axis == 0u);
-    let b = select(select(d.x, d.z, axis == 1u), d.y, axis == 0u);
-    return s0 * a + s1 * b;
+struct PlaneSample {
+    albedo: vec3<f32>,
+    normal_t: vec3<f32>,
+    roughness: f32,
+    ao: f32,
 }
 
-fn noise3(p: vec3<f32>) -> f32 {
-    let fl = floor(p);
-    let f = p - fl;
-    let i = vec3<i32>(fl);
-    let u = quintic3(f);
-
-    let c000 = grad3_dot(i + vec3<i32>(0, 0, 0), f - vec3<f32>(0.0, 0.0, 0.0));
-    let c100 = grad3_dot(i + vec3<i32>(1, 0, 0), f - vec3<f32>(1.0, 0.0, 0.0));
-    let c010 = grad3_dot(i + vec3<i32>(0, 1, 0), f - vec3<f32>(0.0, 1.0, 0.0));
-    let c110 = grad3_dot(i + vec3<i32>(1, 1, 0), f - vec3<f32>(1.0, 1.0, 0.0));
-    let c001 = grad3_dot(i + vec3<i32>(0, 0, 1), f - vec3<f32>(0.0, 0.0, 1.0));
-    let c101 = grad3_dot(i + vec3<i32>(1, 0, 1), f - vec3<f32>(1.0, 0.0, 1.0));
-    let c011 = grad3_dot(i + vec3<i32>(0, 1, 1), f - vec3<f32>(0.0, 1.0, 1.0));
-    let c111 = grad3_dot(i + vec3<i32>(1, 1, 1), f - vec3<f32>(1.0, 1.0, 1.0));
-
-    let x00 = mix(c000, c100, u.x);
-    let x10 = mix(c010, c110, u.x);
-    let x01 = mix(c001, c101, u.x);
-    let x11 = mix(c011, c111, u.x);
-
-    let y0 = mix(x00, x10, u.y);
-    let y1 = mix(x01, x11, u.y);
-    return clamp(0.5 + 0.65 * mix(y0, y1, u.z), 0.0, 1.0);
+fn select_uvec4_lane(v: vec4<u32>, lane: u32) -> u32 {
+    let lo = select(v.x, v.y, (lane & 1u) != 0u);
+    let hi = select(v.z, v.w, (lane & 1u) != 0u);
+    return select(lo, hi, (lane & 2u) != 0u);
 }
 
-fn hash31_voxel(cell: vec3<i32>) -> f32 {
-    var h = ((bitcast<u32>(cell.x) * 0x9E3779B1u)
-        ^ (bitcast<u32>(cell.y) * 0x85EBCA77u)
-        ^ (bitcast<u32>(cell.z) * 0xC2B2AE3Du))
-        + 0x27D4EB2Du;
-    h ^= h >> 15u;
-    h *= 0x2C1B3C6Du;
-    h ^= h >> 12u;
-    return f32(h & 0xFFFFu) / 65535.0;
+fn lookup_natural_slot(nat_id: u32) -> u32 {
+    let clamped = select(0u, nat_id, nat_id < 256u);
+    return select_uvec4_lane(slot_map.natural_to_slot[clamped >> 2u], clamped & 3u);
 }
 
-fn eval_block_material(
-    block_id: u32,
-    vp: vec3<f32>,
-    fw: vec3<f32>,
+fn lookup_block_slot(block_id: u32) -> u32 {
+    let clamped = select(0u, block_id, block_id < 256u);
+    return select_uvec4_lane(slot_map.block_to_slot[clamped >> 2u], clamped & 3u);
+}
+
+fn sample_plane_pbr(
+    params: MaterialGpuParams,
+    uv: vec2<f32>,
+    ddx_uv: vec2<f32>,
+    ddy_uv: vec2<f32>,
+    sample_normal: bool,
+) -> PlaneSample {
+    var albedo = params.base_color_roughness.rgb;
+    if (params.map_flags & MAT_FLAG_HAS_ALBEDO) != 0u {
+        albedo = textureSampleGrad(
+            albedo_array,
+            terrain_sampler,
+            uv,
+            params.texture_layer,
+            ddx_uv,
+            ddy_uv,
+        ).rgb;
+    }
+
+    var roughness = params.base_color_roughness.a;
+    var ao = 1.0;
+    if (params.map_flags & MAT_FLAG_HAS_ORM) != 0u {
+        let orm = textureSampleGrad(
+            orm_array,
+            terrain_sampler,
+            uv,
+            params.texture_layer,
+            ddx_uv,
+            ddy_uv,
+        );
+        ao = orm.r;
+        roughness = orm.g;
+    }
+
+    var normal_t = vec3<f32>(0.0, 0.0, 1.0);
+    if sample_normal && (params.map_flags & MAT_FLAG_HAS_NORMAL) != 0u {
+        let raw_n = textureSampleGrad(
+            normal_array,
+            terrain_sampler,
+            uv,
+            params.texture_layer,
+            ddx_uv,
+            ddy_uv,
+        ).xyz;
+        normal_t = raw_n * 2.0 - 1.0;
+    }
+
+    return PlaneSample(albedo, normal_t, roughness, ao);
+}
+
+fn sample_x_plane(
+    params: MaterialGpuParams,
+    world_pos: vec3<f32>,
+    dpdx_w: vec3<f32>,
+    dpdy_w: vec3<f32>,
     n: vec3<f32>,
-) -> vec4<f32> {
-    let slot = select(0u, block_id, block_id < 256u);
-    let params = block_materials.entries[slot];
-    let base_col = params.base_color_roughness.rgb;
-    let roughness = params.base_color_roughness.a;
-    let edge_col = params.edge_color_flags.rgb;
-
-    let an = abs(n);
-    let is_normal_axis = an > vec3<f32>(0.5);
-    let f = fract(vp);
-    let edge_axis = min(f, 1.0 - f);
-    let face_dist = select(edge_axis, vec3<f32>(1.0), is_normal_axis);
-    let edge_dist = min(face_dist.x, min(face_dist.y, face_dist.z));
-
-    let face_fw = select(fw, vec3<f32>(0.0), is_normal_axis);
-    let px = max(face_fw.x, max(face_fw.y, face_fw.z));
-    let aa = clamp(px * 1.15, 0.008, 0.25);
-    let line_half = 0.045;
-    let inner_mask = smoothstep(line_half - aa, line_half + aa, edge_dist);
-    let far_fade = 1.0 - smoothstep(0.18, 0.45, px);
-    let edge_blend = (1.0 - inner_mask) * far_fade;
-
-    let cell = vec3<i32>(floor(vp - n * 0.25));
-    let cell_tint = mix(0.95, 1.05, hash31_voxel(cell));
-    let albedo = mix(base_col * cell_tint, edge_col, edge_blend);
-    let final_rough = clamp(mix(roughness, min(roughness + 0.08, 1.0), edge_blend), 0.04, 1.0);
-    return vec4<f32>(albedo, final_rough);
+    sample_normal: bool,
+) -> PbrEval {
+    let sx = select(-1.0, 1.0, n.x >= 0.0);
+    let scale = params.uv_scale;
+    let uv = vec2<f32>(world_pos.z * (-sx), -world_pos.y) * scale;
+    let ddx_uv = vec2<f32>(dpdx_w.z * (-sx), -dpdx_w.y) * scale;
+    let ddy_uv = vec2<f32>(dpdy_w.z * (-sx), -dpdy_w.y) * scale;
+    let s = sample_plane_pbr(params, uv, ddx_uv, ddy_uv, sample_normal);
+    let wn = vec3<f32>(n.x * s.normal_t.z, n.y + s.normal_t.y, n.z - sx * s.normal_t.x);
+    return PbrEval(s.albedo, wn, s.roughness, s.ao);
 }
 
-fn eval_natural_material(mat_id: u32, world_pos: vec3<f32>, slope: f32) -> vec4<f32> {
-    let slot = select(0u, mat_id, mat_id < 256u);
-    let params = natural_materials.entries[slot];
-    let base_col = params.base_color_roughness.rgb;
-    let roughness = params.base_color_roughness.a;
-    let sec_col = params.secondary_color_scale.rgb;
-    let detail_scale = params.secondary_color_scale.a;
+fn sample_y_plane(
+    params: MaterialGpuParams,
+    world_pos: vec3<f32>,
+    dpdx_w: vec3<f32>,
+    dpdy_w: vec3<f32>,
+    n: vec3<f32>,
+    sample_normal: bool,
+) -> PbrEval {
+    let sy = select(-1.0, 1.0, n.y >= 0.0);
+    let scale = params.uv_scale;
+    let uv = vec2<f32>(world_pos.x, world_pos.z * sy) * scale;
+    let ddx_uv = vec2<f32>(dpdx_w.x, dpdx_w.z * sy) * scale;
+    let ddy_uv = vec2<f32>(dpdy_w.x, dpdy_w.z * sy) * scale;
+    let s = sample_plane_pbr(params, uv, ddx_uv, ddy_uv, sample_normal);
+    let wn = vec3<f32>(n.x + s.normal_t.x, n.y * s.normal_t.z, n.z - sy * s.normal_t.y);
+    return PbrEval(s.albedo, wn, s.roughness, s.ao);
+}
 
-    let n_val = noise3(world_pos * detail_scale);
-    let blend_t = clamp(n_val * 0.68 + slope * 0.52 - 0.10, 0.0, 1.0);
-    let shade = mix(0.90, 1.10, n_val);
-    let albedo = mix(base_col, sec_col, blend_t) * shade;
-    let final_rough = clamp(roughness + (0.5 - n_val) * 0.06, 0.04, 1.0);
-    return vec4<f32>(albedo, final_rough);
+fn sample_z_plane(
+    params: MaterialGpuParams,
+    world_pos: vec3<f32>,
+    dpdx_w: vec3<f32>,
+    dpdy_w: vec3<f32>,
+    n: vec3<f32>,
+    sample_normal: bool,
+) -> PbrEval {
+    let sz = select(-1.0, 1.0, n.z >= 0.0);
+    let scale = params.uv_scale;
+    let uv = vec2<f32>(world_pos.x * sz, -world_pos.y) * scale;
+    let ddx_uv = vec2<f32>(dpdx_w.x * sz, -dpdx_w.y) * scale;
+    let ddy_uv = vec2<f32>(dpdy_w.x * sz, -dpdy_w.y) * scale;
+    let s = sample_plane_pbr(params, uv, ddx_uv, ddy_uv, sample_normal);
+    let wn = vec3<f32>(n.x + sz * s.normal_t.x, n.y + s.normal_t.y, n.z * s.normal_t.z);
+    return PbrEval(s.albedo, wn, s.roughness, s.ao);
+}
+
+fn eval_material_box(
+    slot: u32,
+    world_pos: vec3<f32>,
+    dpdx_w: vec3<f32>,
+    dpdy_w: vec3<f32>,
+    n: vec3<f32>,
+    an: vec3<f32>,
+    sample_normal: bool,
+) -> PbrEval {
+    let params = material_table.entries[slot];
+    if an.y >= an.x && an.y >= an.z {
+        return sample_y_plane(params, world_pos, dpdx_w, dpdy_w, n, sample_normal);
+    } else if an.x >= an.z {
+        return sample_x_plane(params, world_pos, dpdx_w, dpdy_w, n, sample_normal);
+    } else {
+        return sample_z_plane(params, world_pos, dpdx_w, dpdy_w, n, sample_normal);
+    }
+}
+
+fn eval_material_triplanar(
+    slot: u32,
+    world_pos: vec3<f32>,
+    dpdx_w: vec3<f32>,
+    dpdy_w: vec3<f32>,
+    n: vec3<f32>,
+    an: vec3<f32>,
+    cam_dist: f32,
+    sample_normal: bool,
+) -> PbrEval {
+    // 远景（>= 112m）退化为单主轴采样 + 硬件 Mipmap，压低 1,024m 纹理带宽。
+    if cam_dist >= 112.0 {
+        return eval_material_box(slot, world_pos, dpdx_w, dpdy_w, n, an, sample_normal);
+    }
+
+    let params = material_table.entries[slot];
+    if params.map_flags == 0u {
+        return PbrEval(
+            params.base_color_roughness.rgb,
+            n,
+            params.base_color_roughness.a,
+            1.0,
+        );
+    }
+
+    let sharpness = mix(4.0, 24.0, smoothstep(76.0, 112.0, cam_dist));
+    var tw = pow(an, vec3<f32>(sharpness));
+    tw = tw / max(tw.x + tw.y + tw.z, 1e-5);
+    tw = select(vec3<f32>(0.0), tw, tw >= vec3<f32>(0.08));
+    tw = tw / max(tw.x + tw.y + tw.z, 1e-5);
+
+    var albedo = vec3<f32>(0.0);
+    var wn = vec3<f32>(0.0);
+    var roughness = 0.0;
+    var ao = 0.0;
+
+    if tw.x > 0.0 {
+        let sx = sample_x_plane(params, world_pos, dpdx_w, dpdy_w, n, sample_normal);
+        albedo += sx.albedo * tw.x;
+        wn += sx.world_normal * tw.x;
+        roughness += sx.roughness * tw.x;
+        ao += sx.ao * tw.x;
+    }
+    if tw.y > 0.0 {
+        let sy = sample_y_plane(params, world_pos, dpdx_w, dpdy_w, n, sample_normal);
+        albedo += sy.albedo * tw.y;
+        wn += sy.world_normal * tw.y;
+        roughness += sy.roughness * tw.y;
+        ao += sy.ao * tw.y;
+    }
+    if tw.z > 0.0 {
+        let sz = sample_z_plane(params, world_pos, dpdx_w, dpdy_w, n, sample_normal);
+        albedo += sz.albedo * tw.z;
+        wn += sz.world_normal * tw.z;
+        roughness += sz.roughness * tw.z;
+        ao += sz.ao * tw.z;
+    }
+
+    return PbrEval(albedo, normalize(wn), roughness, ao);
 }
 
 @fragment
@@ -189,19 +306,20 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
     @if(VISIBILITY_RANGE_DITHER)
     visibility_range_dither(in.position, in.visibility_range_dither);
 
-    let n = normalize(in.world_normal);
+    let geom_n = normalize(in.world_normal);
+    let an = abs(geom_n);
     let world_pos = in.world_position.xyz + terrain_uniform.world_offset.xyz;
-    let vp = world_pos * 2.0;
-    let fw = fwidth(vp);
+    let dpdx_w = dpdx(world_pos);
+    let dpdy_w = dpdy(world_pos);
+    let cam_dist = length(view.world_position.xyz - in.world_position.xyz);
+    let sample_normal = cam_dist < 192.0;
+    let normal_strength = 1.0 - smoothstep(128.0, 192.0, cam_dist);
 
-    var albedo = vec3<f32>(0.0);
-    var roughness = 0.0;
+    var eval: PbrEval;
     if (in.mat_ids.x & BLOCK_MATERIAL_FLAG) != 0u {
-        let sample = eval_block_material(in.mat_ids.x & 0x7FFFu, vp, fw, n);
-        albedo = sample.rgb;
-        roughness = sample.a;
+        let slot = lookup_block_slot(in.mat_ids.x & 0x7FFFu);
+        eval = eval_material_box(slot, world_pos, dpdx_w, dpdy_w, geom_n, an, sample_normal);
     } else {
-        let slope = 1.0 - smoothstep(0.45, 0.82, n.y);
         let ids = vec4<u32>(
             in.mat_ids.x & 0xffffu,
             in.mat_ids.x >> 16u,
@@ -211,14 +329,61 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
         let w_sum = max(dot(in.mat_weights, vec4<f32>(1.0)), 1e-5);
         let w = in.mat_weights / w_sum;
 
-        for (var slot = 0u; slot < 4u; slot += 1u) {
-            let weight = w[slot];
-            let mat_id = ids[slot];
-            if weight > 0.0001 && mat_id != 0u {
-                let sample = eval_natural_material(mat_id, world_pos, slope);
-                albedo += sample.rgb * weight;
-                roughness += sample.a * weight;
+        // 仅取权重前 2 大的自然材质并跳过微小权重，控制三平面采样带宽。
+        var best0_id = 0u;
+        var best0_w = 0.0;
+        var best1_id = 0u;
+        var best1_w = 0.0;
+        for (var i = 0u; i < 4u; i += 1u) {
+            let id = ids[i];
+            let wi = w[i];
+            if id != 0u && wi > 0.0 {
+                if wi > best0_w {
+                    best1_id = best0_id;
+                    best1_w = best0_w;
+                    best0_id = id;
+                    best0_w = wi;
+                } else if wi > best1_w {
+                    best1_id = id;
+                    best1_w = wi;
+                }
             }
+        }
+
+        let slot0 = lookup_natural_slot(best0_id);
+        let e0 = eval_material_triplanar(
+            slot0,
+            world_pos,
+            dpdx_w,
+            dpdy_w,
+            geom_n,
+            an,
+            cam_dist,
+            sample_normal,
+        );
+        if best1_id != 0u && best1_w >= 0.04 {
+            let slot1 = lookup_natural_slot(best1_id);
+            let e1 = eval_material_triplanar(
+                slot1,
+                world_pos,
+                dpdx_w,
+                dpdy_w,
+                geom_n,
+                an,
+                cam_dist,
+                sample_normal,
+            );
+            let inv_w = 1.0 / (best0_w + best1_w);
+            let w0 = best0_w * inv_w;
+            let w1 = best1_w * inv_w;
+            eval = PbrEval(
+                e0.albedo * w0 + e1.albedo * w1,
+                normalize(e0.world_normal * w0 + e1.world_normal * w1),
+                e0.roughness * w0 + e1.roughness * w1,
+                e0.ao * w0 + e1.ao * w1,
+            );
+        } else {
+            eval = e0;
         }
     }
 
@@ -231,9 +396,14 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
     standard.visibility_range_dither = in.visibility_range_dither;
 
     var pbr = pbr_input_from_standard_material(standard, is_front);
-    pbr.material.base_color = vec4<f32>(albedo, 1.0);
-    pbr.material.perceptual_roughness = clamp(roughness, 0.089, 1.0);
+    pbr.material.base_color = vec4<f32>(eval.albedo, 1.0);
+    pbr.material.perceptual_roughness = clamp(eval.roughness, 0.089, 1.0);
     pbr.material.metallic = 0.0;
+    pbr.diffuse_occlusion = vec3<f32>(eval.ao);
+    pbr.specular_occlusion = mix(0.45, 1.0, eval.ao);
+    if sample_normal {
+        pbr.N = normalize(mix(geom_n, normalize(eval.world_normal), normal_strength));
+    }
 
     pbr.material.base_color = alpha_discard(
         pbr.material.flags,

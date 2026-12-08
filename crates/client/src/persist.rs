@@ -977,10 +977,8 @@ mod tests {
 
         let pack_toml = include_str!("../../../packs/core/pack.toml");
         let mats_toml = include_str!("../../../packs/core/materials.toml");
-        let default_blocks_toml = include_str!("../../../packs/core/blocks.toml");
         fs::write(pack_dir.path().join("pack.toml"), pack_toml).unwrap();
         fs::write(pack_dir.path().join("materials.toml"), mats_toml).unwrap();
-        fs::write(pack_dir.path().join("blocks.toml"), default_blocks_toml).unwrap();
 
         let (brick_vox, wood_vox) = {
             let reg_v1 = ContentRegistry::load_from_dir(pack_dir.path()).expect("load v1");
@@ -1023,57 +1021,104 @@ mod tests {
             (brick_vox, wood_vox)
         };
 
-        // 倒置 blocks.toml 声明顺序，并追加第 4 种方块 core:copper。
-        let reordered_blocks_toml = r#"
-[[blocks]]
+        // 倒置 materials.toml 中硬方块声明顺序，并追加 core:copper。
+        let reordered_materials_toml = r#"
+[[materials]]
+id = "core:grass"
+display_name = "Grass"
+forms = ["natural"]
+hardness = 0.6
+base_color = [0.23, 0.40, 0.13]
+roughness = 0.86
+uv_scale = 0.5
+
+[[materials]]
+id = "core:soil"
+display_name = "Soil"
+forms = ["natural"]
+hardness = 0.8
+base_color = [0.24, 0.16, 0.10]
+roughness = 0.94
+uv_scale = 0.5
+
+[[materials]]
+id = "core:rock"
+display_name = "Rock"
+forms = ["natural", "block"]
+hardness = 2.5
+base_color = [0.29, 0.30, 0.32]
+roughness = 0.78
+uv_scale = 0.5
+
+[[materials]]
+id = "core:sand"
+display_name = "Sand"
+forms = ["natural"]
+hardness = 0.5
+base_color = [0.68, 0.60, 0.42]
+roughness = 0.90
+uv_scale = 0.5
+
+[[materials]]
 id = "core:wood"
 display_name = "Wood"
+forms = ["block"]
 hardness = 1.5
 base_color = [0.44, 0.26, 0.12]
-edge_color = [0.20, 0.11, 0.04]
 roughness = 0.74
+uv_scale = 1.0
 
-[[blocks]]
+[[materials]]
 id = "core:stone"
 display_name = "Stone"
+forms = ["block"]
 hardness = 3.0
 base_color = [0.40, 0.43, 0.47]
-edge_color = [0.20, 0.22, 0.26]
 roughness = 0.78
+uv_scale = 1.0
 
-[[blocks]]
+[[materials]]
 id = "core:brick"
 display_name = "Brick"
+forms = ["block"]
 hardness = 2.0
 base_color = [0.47, 0.15, 0.08]
-edge_color = [0.62, 0.57, 0.50]
 roughness = 0.84
+uv_scale = 1.0
 
-[[blocks]]
+[[materials]]
 id = "core:copper"
 display_name = "Copper"
+forms = ["block"]
 hardness = 2.5
 base_color = [0.76, 0.42, 0.22]
-edge_color = [0.35, 0.18, 0.09]
 roughness = 0.45
+uv_scale = 1.0
 "#;
-        fs::write(pack_dir.path().join("blocks.toml"), reordered_blocks_toml).unwrap();
+        fs::write(
+            pack_dir.path().join("materials.toml"),
+            reordered_materials_toml,
+        )
+        .unwrap();
 
         let reg_v2 = ContentRegistry::load_from_dir(pack_dir.path()).expect("load v2");
         assert_eq!(reg_v2.block_id_by_name("core:wood"), Some(BlockId(1)));
         assert_eq!(reg_v2.block_id_by_name("core:brick"), Some(BlockId(3)));
         assert_eq!(reg_v2.block_id_by_name("core:copper"), Some(BlockId(4)));
+        assert_eq!(reg_v2.block_id_by_name("core:rock"), Some(BlockId(5)));
 
         let (storage2, meta2, bound_v2) =
             open_world_storage(world_dir.path(), &reg_v2).expect("reopen v2 world");
-        // 绑定世界调色板后：brick 必须仍占 1、wood 仍占 3、copper 占空闲槽位 4。
+        // 绑定世界调色板后：brick 仍占 1、stone 仍占 2、wood 仍占 3、rock 仍占 4，新增 copper 占空闲槽位 5。
         assert_eq!(bound_v2.block_id_by_name("core:brick"), Some(BlockId(1)));
         assert_eq!(bound_v2.block_id_by_name("core:stone"), Some(BlockId(2)));
         assert_eq!(bound_v2.block_id_by_name("core:wood"), Some(BlockId(3)));
-        assert_eq!(bound_v2.block_id_by_name("core:copper"), Some(BlockId(4)));
+        assert_eq!(bound_v2.block_id_by_name("core:rock"), Some(BlockId(4)));
+        assert_eq!(bound_v2.block_id_by_name("core:copper"), Some(BlockId(5)));
         assert_eq!(bound_v2.block(BlockId(1)).unwrap().id, "core:brick");
         assert_eq!(bound_v2.block(BlockId(3)).unwrap().id, "core:wood");
-        assert_eq!(bound_v2.block(BlockId(4)).unwrap().id, "core:copper");
+        assert_eq!(bound_v2.block(BlockId(4)).unwrap().id, "core:rock");
+        assert_eq!(bound_v2.block(BlockId(5)).unwrap().id, "core:copper");
 
         let gen2 = TerrainGenerator::from_registry(
             TerrainConfig {
@@ -1108,12 +1153,12 @@ roughness = 0.45
 
         // 再建新增的 copper 并校验重启后依旧精确恢复。
         let copper_vox = [brick_vox[0], brick_vox[1] + 1, brick_vox[2]];
-        let copper_out = streamer2.edit_block(copper_vox, BlockId(4));
+        let copper_out = streamer2.edit_block(copper_vox, BlockId(5));
         assert_eq!(copper_out.modified_voxels, 1);
         assert!(copper_out.updated_meshes.iter().any(|(_, g)| {
             g.vertices
                 .iter()
-                .any(|v| mesher::decode_block_material(v.materials[0]) == Some(BlockId(4)))
+                .any(|v| mesher::decode_block_material(v.materials[0]) == Some(BlockId(5)))
         }));
         streamer2.shutdown_storage().expect("flush v2");
 
@@ -1125,14 +1170,15 @@ roughness = 0.45
                 (1, "core:brick".to_owned()),
                 (2, "core:stone".to_owned()),
                 (3, "core:wood".to_owned()),
-                (4, "core:copper".to_owned()),
+                (4, "core:rock".to_owned()),
+                (5, "core:copper".to_owned()),
             ]
         );
         let c_cc = ChunkCoord::from_world_voxel(copper_vox[0], copper_vox[1], copper_vox[2]);
         let c_lp = LocalPos::from_world_voxel(copper_vox[0], copper_vox[1], copper_vox[2]);
         let reloaded_copper = storage3.load_chunk(c_cc).unwrap().unwrap();
-        assert_eq!(reloaded_copper.get(c_lp.index()).block, BlockId(4));
-        assert_eq!(bound_v3.block(BlockId(4)).unwrap().id, "core:copper");
+        assert_eq!(reloaded_copper.get(c_lp.index()).block, BlockId(5));
+        assert_eq!(bound_v3.block(BlockId(5)).unwrap().id, "core:copper");
         storage3.flush_and_shutdown().unwrap();
     }
 
@@ -1154,7 +1200,8 @@ roughness = 0.45
         assert_eq!(bound.block_id_by_name("core:brick"), Some(BlockId(1)));
         assert_eq!(bound.block_id_by_name("core:stone"), Some(BlockId(2)));
         assert_eq!(bound.block_id_by_name("core:wood"), Some(BlockId(3)));
-        assert_eq!(meta.block_palette.len(), 3);
+        assert_eq!(bound.block_id_by_name("core:rock"), Some(BlockId(4)));
+        assert_eq!(meta.block_palette.len(), 4);
         storage.flush_and_shutdown().unwrap();
     }
 }
