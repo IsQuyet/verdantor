@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -6,7 +7,7 @@ use bevy::prelude::*;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 
 use voxel::{BlockId, NaturalId};
-use world::{BLOCK_AIR, BLOCK_BRICK, BLOCK_STONE, BLOCK_WOOD, LOD_LEVEL_COUNT, MAT_ROCK};
+use world::{BLOCK_AIR, ContentRegistry, LOD_LEVEL_COUNT, TerrainPalette};
 
 use crate::camera::{CameraState, ClientStep, FlyCamera, ViewConfig};
 use crate::material::SharedTerrainMaterial;
@@ -285,6 +286,7 @@ pub(crate) struct EditBenchSample {
 struct EditBenchRunner {
     phase: EditBenchPhase,
     pipelined_rendering: bool,
+    content: Arc<ContentRegistry>,
     settled_ticks: usize,
     warmup_left: usize,
     cooldown_left: usize,
@@ -303,10 +305,11 @@ struct EditBenchRunner {
 }
 
 impl EditBenchRunner {
-    fn new(pipelined_rendering: bool) -> Self {
+    fn new(pipelined_rendering: bool, content: Arc<ContentRegistry>) -> Self {
         Self {
             phase: EditBenchPhase::ColdLoad,
             pipelined_rendering,
+            content,
             settled_ticks: 0,
             warmup_left: EDIT_BENCH_WARMUP_FRAMES,
             cooldown_left: 0,
@@ -328,13 +331,14 @@ impl EditBenchRunner {
 
 pub struct EditBenchPlugin {
     pub pipelined_rendering: bool,
+    pub content: Arc<ContentRegistry>,
 }
 
 impl Plugin for EditBenchPlugin {
     fn build(&self, app: &mut App) {
         let pipelined =
             self.pipelined_rendering && app.is_plugin_added::<PipelinedRenderingPlugin>();
-        app.insert_resource(EditBenchRunner::new(pipelined))
+        app.insert_resource(EditBenchRunner::new(pipelined, Arc::clone(&self.content)))
             .add_systems(First, mark_edit_frame_begin)
             .add_systems(Update, step_edit_bench_update.in_set(ClientStep::Edit))
             .add_systems(Last, step_edit_bench_collect.before(OnAppExitSystems));
@@ -393,19 +397,35 @@ fn step_edit_bench_update(
                         col_y[i] = h.place_voxel[1];
                     }
                 }
+                let brick = runner
+                    .content
+                    .block_id_by_name("core:brick")
+                    .expect("内容包必须包含 core:brick");
+                let stone = runner
+                    .content
+                    .block_id_by_name("core:stone")
+                    .expect("内容包必须包含 core:stone");
+                let wood = runner
+                    .content
+                    .block_id_by_name("core:wood")
+                    .expect("内容包必须包含 core:wood");
+                let rock = TerrainPalette::from_registry(&runner.content)
+                    .expect("内容包必须包含基础岩石材质")
+                    .rock;
+
                 runner.block_ops = vec![
-                    ([vx - 1, col_y[0], vz], BLOCK_BRICK),
-                    ([vx, col_y[1], vz], BLOCK_BRICK),
-                    ([vx + 1, col_y[2], vz], BLOCK_BRICK),
-                    ([vx - 1, col_y[0] + 1, vz], BLOCK_BRICK),
-                    ([vx, col_y[1] + 1, vz], BLOCK_STONE),
-                    ([vx + 1, col_y[2] + 1, vz], BLOCK_BRICK),
-                    ([vx - 1, col_y[0] + 2, vz], BLOCK_WOOD),
-                    ([vx, col_y[1] + 2, vz], BLOCK_STONE),
+                    ([vx - 1, col_y[0], vz], brick),
+                    ([vx, col_y[1], vz], brick),
+                    ([vx + 1, col_y[2], vz], brick),
+                    ([vx - 1, col_y[0] + 1, vz], brick),
+                    ([vx, col_y[1] + 1, vz], stone),
+                    ([vx + 1, col_y[2] + 1, vz], brick),
+                    ([vx - 1, col_y[0] + 2, vz], wood),
+                    ([vx, col_y[1] + 2, vz], stone),
                     ([vx, col_y[1] + 1, vz], BLOCK_AIR),
                     ([vx - 1, col_y[0] + 2, vz], BLOCK_AIR),
-                    ([vx + 1, col_y[2] + 2, vz], BLOCK_WOOD),
-                    ([vx + 1, col_y[2] + 3, vz], BLOCK_BRICK),
+                    ([vx + 1, col_y[2] + 2, vz], wood),
+                    ([vx + 1, col_y[2] + 3, vz], brick),
                 ];
 
                 let sculpt_hit = collider
@@ -419,9 +439,9 @@ fn step_edit_bench_update(
                 runner.sculpt_ops = vec![
                     (sp, 255, NaturalId(0)),
                     ([sp[0], sp[1] - 0.5, sp[2]], 255, NaturalId(0)),
-                    ([sp[0], sp[1] - 0.5, sp[2]], -255, MAT_ROCK),
-                    (sp, -255, MAT_ROCK),
-                    ([sp[0], sp[1] + 0.5, sp[2]], -255, MAT_ROCK),
+                    ([sp[0], sp[1] - 0.5, sp[2]], -255, rock),
+                    (sp, -255, rock),
+                    ([sp[0], sp[1] + 0.5, sp[2]], -255, rock),
                     ([sp[0], sp[1] + 0.5, sp[2]], 255, NaturalId(0)),
                 ];
 

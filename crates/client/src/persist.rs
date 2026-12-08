@@ -10,9 +10,9 @@ use bevy::prelude::*;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use voxel::{BlockId, ChunkCoord, LocalPos, NaturalId, NaturalSample};
 use world::{
-    BLOCK_AIR, BLOCK_BRICK, BLOCK_STONE, BLOCK_WOOD, CHARACTER_EYE_HEIGHT, CharacterState,
-    LodCoord, MAX_LOD_LEVEL, StreamerConfig, TerrainConfig, TerrainGenerator, VOXEL_SIZE_METERS,
-    WorldEvent, WorldMeta, WorldStorage, WorldStreamer,
+    BLOCK_AIR, CHARACTER_EYE_HEIGHT, CharacterState, ContentRegistry, LodCoord, MAX_LOD_LEVEL,
+    StreamerConfig, TerrainConfig, TerrainGenerator, TerrainPalette, VOXEL_SIZE_METERS, WorldEvent,
+    WorldMeta, WorldStorage, WorldStreamer,
 };
 
 use crate::bench::{EditBenchSample, print_edit_group};
@@ -26,11 +26,24 @@ const PERSIST_WARMUP_FRAMES: usize = 30;
 const PERSIST_EDIT_INTERVAL_FRAMES: usize = 6;
 const PERSIST_SCULPT_RADIUS_M: f32 = 1.5;
 
-pub(crate) fn open_world_storage(dir: &Path) -> Result<(Arc<WorldStorage>, WorldMeta), String> {
+pub(crate) fn open_world_storage(
+    dir: &Path,
+    base_registry: &ContentRegistry,
+) -> Result<(Arc<WorldStorage>, WorldMeta, ContentRegistry), String> {
     let storage = WorldStorage::open(dir, TerrainConfig::default().seed)
         .map_err(|e| format!("打开世界目录 '{}' 失败: {e}", dir.display()))?;
-    let meta = storage.meta();
-    Ok((Arc::new(storage), meta))
+    let mut meta = storage.meta();
+    let bound = base_registry.bind_world_palette(&meta.natural_palette, &meta.block_palette)?;
+    if meta.natural_palette != bound.natural_palette()
+        || meta.block_palette != bound.block_palette()
+    {
+        meta.natural_palette = bound.natural_palette().to_vec();
+        meta.block_palette = bound.block_palette().to_vec();
+        storage
+            .save_meta(meta.clone())
+            .map_err(|e| format!("保存世界调色板到 '{}' 失败: {e}", dir.display()))?;
+    }
+    Ok((Arc::new(storage), meta, bound))
 }
 
 pub(crate) struct TempWorldDir {
@@ -140,11 +153,10 @@ fn flush_and_save_on_exit(
         cam_state.world_meters_f32(tf.translation)
     });
     let updated_meta = WorldMeta {
-        format_version: prev_meta.format_version,
-        seed: prev_meta.seed,
         player_pos,
         player_yaw_pitch: [cam_state.yaw, cam_state.pitch],
         walk_mode: player.mode == MoveMode::Walk,
+        ..prev_meta
     };
     if let Err(err) = storage.save_meta(updated_meta) {
         eprintln!("verdantor: 保存 world.meta 失败: {err}");
@@ -188,6 +200,7 @@ struct PendingSample {
 struct PersistBenchRunner {
     phase: PersistPhase,
     pipelined_rendering: bool,
+    content: Arc<ContentRegistry>,
     settled_ticks: usize,
     warmup_left: usize,
     cooldown_left: usize,
@@ -211,6 +224,7 @@ struct PersistBenchRunner {
 
 pub(crate) struct PersistBenchPlugin {
     pub(crate) pipelined_rendering: bool,
+    pub(crate) content: Arc<ContentRegistry>,
     pub(crate) out: Arc<Mutex<Option<PersistExpectation>>>,
 }
 
@@ -221,6 +235,7 @@ impl Plugin for PersistBenchPlugin {
         app.insert_resource(PersistBenchRunner {
             phase: PersistPhase::ColdLoad,
             pipelined_rendering: pipelined,
+            content: Arc::clone(&self.content),
             settled_ticks: 0,
             warmup_left: PERSIST_WARMUP_FRAMES,
             cooldown_left: 0,
@@ -300,15 +315,27 @@ fn step_persist_bench_update(
                         col_y[i] = h.place_voxel[1];
                     }
                 }
+                let brick = runner
+                    .content
+                    .block_id_by_name("core:brick")
+                    .expect("内容包必须包含 core:brick");
+                let stone = runner
+                    .content
+                    .block_id_by_name("core:stone")
+                    .expect("内容包必须包含 core:stone");
+                let wood = runner
+                    .content
+                    .block_id_by_name("core:wood")
+                    .expect("内容包必须包含 core:wood");
                 runner.block_ops = vec![
-                    ([vx - 1, col_y[0], vz], BLOCK_BRICK),
-                    ([vx, col_y[1], vz], BLOCK_BRICK),
-                    ([vx + 1, col_y[2], vz], BLOCK_BRICK),
-                    ([vx - 1, col_y[0] + 1, vz], BLOCK_WOOD),
-                    ([vx, col_y[1] + 1, vz], BLOCK_STONE),
-                    ([vx + 1, col_y[2] + 1, vz], BLOCK_BRICK),
-                    ([vx, col_y[1] + 2, vz], BLOCK_STONE),
-                    ([vx + 1, col_y[2] + 2, vz], BLOCK_BRICK),
+                    ([vx - 1, col_y[0], vz], brick),
+                    ([vx, col_y[1], vz], brick),
+                    ([vx + 1, col_y[2], vz], brick),
+                    ([vx - 1, col_y[0] + 1, vz], wood),
+                    ([vx, col_y[1] + 1, vz], stone),
+                    ([vx + 1, col_y[2] + 1, vz], brick),
+                    ([vx, col_y[1] + 2, vz], stone),
+                    ([vx + 1, col_y[2] + 2, vz], brick),
                     ([vx, col_y[1] + 2, vz], BLOCK_AIR),
                 ];
                 let top_left = [vx - 1, col_y[0] + 1, vz];
@@ -603,11 +630,10 @@ fn step_persist_bench_collect(
 
         let base_meta = storage.meta();
         let expected_meta = WorldMeta {
-            format_version: base_meta.format_version,
-            seed: base_meta.seed,
             player_pos: cam_state.world_meters_f32(camera.translation),
             player_yaw_pitch: [cam_state.yaw, cam_state.pitch],
             walk_mode: player.mode == MoveMode::Walk,
+            ..base_meta
         };
         let focus_chunk = cam_state.chunk_coord(camera.translation);
 
@@ -649,6 +675,7 @@ fn step_persist_bench_collect(
 pub(crate) fn verify_persist_stage_b(
     dir: &Path,
     lod_max: u8,
+    base_registry: &ContentRegistry,
     expectation: &PersistExpectation,
 ) -> Result<(), String> {
     let t_open = Instant::now();
@@ -664,6 +691,11 @@ pub(crate) fn verify_persist_stage_b(
         "阶段 B 恢复的 WorldMeta 必须与阶段 A 退出前完全一致"
     );
 
+    let bound_registry = base_registry.bind_world_palette(
+        &recovered_meta.natural_palette,
+        &recovered_meta.block_palette,
+    )?;
+
     let stats_after_open = storage.stats();
     assert!(
         stats_after_open.saved_chunks > 0,
@@ -674,10 +706,14 @@ pub(crate) fn verify_persist_stage_b(
         "阶段 A 退出排空后重开 pending_dirty 必须为 0"
     );
 
-    let generator = TerrainGenerator::new(TerrainConfig {
-        seed: recovered_meta.seed,
-        ..TerrainConfig::default()
-    });
+    let generator = TerrainGenerator::from_registry(
+        TerrainConfig {
+            seed: recovered_meta.seed,
+            ..TerrainConfig::default()
+        },
+        &bound_registry,
+    )?;
+    let _ = TerrainPalette::from_registry(&bound_registry)?;
     let mut streamer = WorldStreamer::with_storage(
         generator,
         StreamerConfig {
@@ -903,20 +939,24 @@ mod tests {
     #[test]
     fn distant_saved_pose_computes_local_anchor_and_roundtrips_meta() {
         let dir = TempWorldDir::prepare(None).expect("temp dir");
-        let custom_meta = WorldMeta {
-            format_version: 1,
-            seed: 0xDEAD_BEEF_CAFE_0001,
-            player_pos: [2408.5, 42.25, -1812.75],
-            player_yaw_pitch: [1.12, -0.34],
-            walk_mode: true,
-        };
-        {
-            let (storage, _) = open_world_storage(dir.path()).expect("open");
-            storage.save_meta(custom_meta).expect("save meta");
+        let base_reg = ContentRegistry::builtin_core();
+        let custom_meta = {
+            let (storage, initial_meta, _) =
+                open_world_storage(dir.path(), base_reg).expect("open");
+            let updated = WorldMeta {
+                format_version: 1,
+                seed: 0xDEAD_BEEF_CAFE_0001,
+                player_pos: [2408.5, 42.25, -1812.75],
+                player_yaw_pitch: [1.12, -0.34],
+                walk_mode: true,
+                ..initial_meta
+            };
+            storage.save_meta(updated.clone()).expect("save meta");
             storage.flush_and_shutdown().expect("shutdown");
-        }
+            updated
+        };
 
-        let (reopened, restored) = open_world_storage(dir.path()).expect("reopen");
+        let (reopened, restored, _) = open_world_storage(dir.path(), base_reg).expect("reopen");
         assert_eq!(restored, custom_meta);
         let cam = CameraState::from_pose(
             true,
@@ -928,5 +968,193 @@ mod tests {
         let local = cam.local_from_world(restored.player_pos);
         assert!(local.abs().max_element() < CHUNK_SIZE_METERS + 1e-4);
         reopened.flush_and_shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn reordered_and_extended_blocks_preserve_saved_world_ids_without_corruption() {
+        let pack_dir = TempWorldDir::prepare(None).expect("pack temp dir");
+        let world_dir = TempWorldDir::prepare(None).expect("world temp dir");
+
+        let pack_toml = include_str!("../../../packs/core/pack.toml");
+        let mats_toml = include_str!("../../../packs/core/materials.toml");
+        let default_blocks_toml = include_str!("../../../packs/core/blocks.toml");
+        fs::write(pack_dir.path().join("pack.toml"), pack_toml).unwrap();
+        fs::write(pack_dir.path().join("materials.toml"), mats_toml).unwrap();
+        fs::write(pack_dir.path().join("blocks.toml"), default_blocks_toml).unwrap();
+
+        let (brick_vox, wood_vox) = {
+            let reg_v1 = ContentRegistry::load_from_dir(pack_dir.path()).expect("load v1");
+            let (storage, meta, bound_v1) =
+                open_world_storage(world_dir.path(), &reg_v1).expect("open v1 world");
+            let brick_id = bound_v1.block_id_by_name("core:brick").unwrap();
+            let wood_id = bound_v1.block_id_by_name("core:wood").unwrap();
+            assert_eq!(brick_id, BlockId(1));
+            assert_eq!(wood_id, BlockId(3));
+
+            let generator = TerrainGenerator::from_registry(
+                TerrainConfig {
+                    seed: meta.seed,
+                    ..TerrainConfig::default()
+                },
+                &bound_v1,
+            )
+            .unwrap();
+            let mut streamer = WorldStreamer::with_storage(
+                generator,
+                StreamerConfig {
+                    max_lod: 0,
+                    ..StreamerConfig::default()
+                },
+                Arc::clone(&storage),
+            );
+            streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+            let mut ev = Vec::new();
+            streamer.wait_until_idle(&mut ev);
+
+            let hit = streamer
+                .collider()
+                .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
+                .expect("初始地表命中");
+            let brick_vox = hit.place_voxel;
+            let wood_vox = [brick_vox[0] + 1, brick_vox[1], brick_vox[2]];
+            assert_eq!(streamer.edit_block(brick_vox, brick_id).modified_voxels, 1);
+            assert_eq!(streamer.edit_block(wood_vox, wood_id).modified_voxels, 1);
+            streamer.shutdown_storage().expect("flush v1");
+            (brick_vox, wood_vox)
+        };
+
+        // 倒置 blocks.toml 声明顺序，并追加第 4 种方块 core:copper。
+        let reordered_blocks_toml = r#"
+[[blocks]]
+id = "core:wood"
+display_name = "Wood"
+hardness = 1.5
+base_color = [0.44, 0.26, 0.12]
+edge_color = [0.20, 0.11, 0.04]
+roughness = 0.74
+
+[[blocks]]
+id = "core:stone"
+display_name = "Stone"
+hardness = 3.0
+base_color = [0.40, 0.43, 0.47]
+edge_color = [0.20, 0.22, 0.26]
+roughness = 0.78
+
+[[blocks]]
+id = "core:brick"
+display_name = "Brick"
+hardness = 2.0
+base_color = [0.47, 0.15, 0.08]
+edge_color = [0.62, 0.57, 0.50]
+roughness = 0.84
+
+[[blocks]]
+id = "core:copper"
+display_name = "Copper"
+hardness = 2.5
+base_color = [0.76, 0.42, 0.22]
+edge_color = [0.35, 0.18, 0.09]
+roughness = 0.45
+"#;
+        fs::write(pack_dir.path().join("blocks.toml"), reordered_blocks_toml).unwrap();
+
+        let reg_v2 = ContentRegistry::load_from_dir(pack_dir.path()).expect("load v2");
+        assert_eq!(reg_v2.block_id_by_name("core:wood"), Some(BlockId(1)));
+        assert_eq!(reg_v2.block_id_by_name("core:brick"), Some(BlockId(3)));
+        assert_eq!(reg_v2.block_id_by_name("core:copper"), Some(BlockId(4)));
+
+        let (storage2, meta2, bound_v2) =
+            open_world_storage(world_dir.path(), &reg_v2).expect("reopen v2 world");
+        // 绑定世界调色板后：brick 必须仍占 1、wood 仍占 3、copper 占空闲槽位 4。
+        assert_eq!(bound_v2.block_id_by_name("core:brick"), Some(BlockId(1)));
+        assert_eq!(bound_v2.block_id_by_name("core:stone"), Some(BlockId(2)));
+        assert_eq!(bound_v2.block_id_by_name("core:wood"), Some(BlockId(3)));
+        assert_eq!(bound_v2.block_id_by_name("core:copper"), Some(BlockId(4)));
+        assert_eq!(bound_v2.block(BlockId(1)).unwrap().id, "core:brick");
+        assert_eq!(bound_v2.block(BlockId(3)).unwrap().id, "core:wood");
+        assert_eq!(bound_v2.block(BlockId(4)).unwrap().id, "core:copper");
+
+        let gen2 = TerrainGenerator::from_registry(
+            TerrainConfig {
+                seed: meta2.seed,
+                ..TerrainConfig::default()
+            },
+            &bound_v2,
+        )
+        .unwrap();
+        let mut streamer2 = WorldStreamer::with_storage(
+            gen2,
+            StreamerConfig {
+                max_lod: 0,
+                ..StreamerConfig::default()
+            },
+            storage2,
+        );
+        streamer2.update_focus(ChunkCoord::new(0, 0, 0), 1);
+        let mut ev2 = Vec::new();
+        streamer2.wait_until_idle(&mut ev2);
+
+        let b_cc = ChunkCoord::from_world_voxel(brick_vox[0], brick_vox[1], brick_vox[2]);
+        let b_lp = LocalPos::from_world_voxel(brick_vox[0], brick_vox[1], brick_vox[2]);
+        let w_cc = ChunkCoord::from_world_voxel(wood_vox[0], wood_vox[1], wood_vox[2]);
+        let w_lp = LocalPos::from_world_voxel(wood_vox[0], wood_vox[1], wood_vox[2]);
+        let loaded_brick_id = streamer2.chunk(b_cc).unwrap().get(b_lp.index()).block;
+        let loaded_wood_id = streamer2.chunk(w_cc).unwrap().get(w_lp.index()).block;
+        assert_eq!(loaded_brick_id, BlockId(1));
+        assert_eq!(loaded_wood_id, BlockId(3));
+        assert_eq!(bound_v2.block(loaded_brick_id).unwrap().id, "core:brick");
+        assert_eq!(bound_v2.block(loaded_wood_id).unwrap().id, "core:wood");
+
+        // 再建新增的 copper 并校验重启后依旧精确恢复。
+        let copper_vox = [brick_vox[0], brick_vox[1] + 1, brick_vox[2]];
+        let copper_out = streamer2.edit_block(copper_vox, BlockId(4));
+        assert_eq!(copper_out.modified_voxels, 1);
+        assert!(copper_out.updated_meshes.iter().any(|(_, g)| {
+            g.vertices
+                .iter()
+                .any(|v| mesher::decode_block_material(v.materials[0]) == Some(BlockId(4)))
+        }));
+        streamer2.shutdown_storage().expect("flush v2");
+
+        let (storage3, meta3, bound_v3) =
+            open_world_storage(world_dir.path(), &reg_v2).expect("reopen v3");
+        assert_eq!(
+            meta3.block_palette,
+            vec![
+                (1, "core:brick".to_owned()),
+                (2, "core:stone".to_owned()),
+                (3, "core:wood".to_owned()),
+                (4, "core:copper".to_owned()),
+            ]
+        );
+        let c_cc = ChunkCoord::from_world_voxel(copper_vox[0], copper_vox[1], copper_vox[2]);
+        let c_lp = LocalPos::from_world_voxel(copper_vox[0], copper_vox[1], copper_vox[2]);
+        let reloaded_copper = storage3.load_chunk(c_cc).unwrap().unwrap();
+        assert_eq!(reloaded_copper.get(c_lp.index()).block, BlockId(4));
+        assert_eq!(bound_v3.block(BlockId(4)).unwrap().id, "core:copper");
+        storage3.flush_and_shutdown().unwrap();
+    }
+
+    #[test]
+    fn legacy_world_meta_without_palette_opens_and_upgrades_seamlessly() {
+        let dir = TempWorldDir::prepare(None).expect("legacy dir");
+        // 先用无 palette 的 WorldStorage::open 生成严格 41 字节的旧版 world.meta。
+        {
+            let storage = WorldStorage::open(dir.path(), 0x1234_5678).unwrap();
+            storage.flush_and_shutdown().unwrap();
+        }
+        let raw_bytes = fs::read(dir.path().join("world.meta")).unwrap();
+        assert_eq!(raw_bytes.len(), 41);
+
+        let (storage, meta, bound) =
+            open_world_storage(dir.path(), ContentRegistry::builtin_core())
+                .expect("老版无 palette world.meta 必须无缝打开");
+        assert_eq!(meta.seed, 0x1234_5678);
+        assert_eq!(bound.block_id_by_name("core:brick"), Some(BlockId(1)));
+        assert_eq!(bound.block_id_by_name("core:stone"), Some(BlockId(2)));
+        assert_eq!(bound.block_id_by_name("core:wood"), Some(BlockId(3)));
+        assert_eq!(meta.block_palette.len(), 3);
+        storage.flush_and_shutdown().unwrap();
     }
 }

@@ -2,6 +2,7 @@
 
 mod character;
 mod collision;
+mod content;
 mod edit;
 mod lod;
 mod lod_overlay;
@@ -17,10 +18,9 @@ pub use collision::{
     BvhNode, CHUNK_SIZE_METERS, CapsuleHit, ChunkCollider, RaycastHit, VOXEL_SIZE_METERS,
     WorldCollider,
 };
-pub use edit::{BLOCK_AIR, BLOCK_BRICK, BLOCK_STONE, BLOCK_WOOD, EditOutcome};
+pub use content::{BlockDef, ContentRegistry, MAX_BLOCK_ID, MAX_NATURAL_ID, NaturalDef, PackMeta};
+pub use edit::{BLOCK_AIR, EditOutcome};
 pub use lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL};
 pub use storage::{StorageStats, WorldMeta, WorldStorage};
 pub use streamer::{StreamerConfig, WorldEvent, WorldStats, WorldStreamer};
-pub use worldgen::{
-    MAT_GRASS, MAT_ROCK, MAT_SAND, MAT_SOIL, TerrainConfig, TerrainGenerator, WorldgenScratch,
-};
+pub use worldgen::{TerrainConfig, TerrainGenerator, TerrainPalette, WorldgenScratch};

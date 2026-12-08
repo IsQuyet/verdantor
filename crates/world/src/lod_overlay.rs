@@ -639,7 +639,19 @@ mod tests {
     use voxel::CHUNK_EDGE;
 
     use super::*;
-    use crate::{BLOCK_BRICK, MAT_ROCK, StreamerConfig, TerrainConfig, WorldEvent, WorldStreamer};
+    use crate::{ContentRegistry, StreamerConfig, TerrainConfig, WorldEvent, WorldStreamer};
+
+    fn core_brick() -> BlockId {
+        ContentRegistry::builtin_core()
+            .block_id_by_name("core:brick")
+            .expect("core:brick")
+    }
+
+    fn core_rock() -> NaturalId {
+        ContentRegistry::builtin_core()
+            .natural_id_by_name("core:rock")
+            .expect("core:rock")
+    }
 
     struct TempDir {
         path: PathBuf,
@@ -690,7 +702,7 @@ mod tests {
                 for dx in 0..4_i64 {
                     let outcome = streamer.edit_block(
                         [base_v[0] + dx, base_v[1] + dy, base_v[2] + dz],
-                        BLOCK_BRICK,
+                        core_brick(),
                     );
                     assert!(outcome.modified_voxels > 0);
                 }
@@ -758,7 +770,7 @@ mod tests {
             .vertices
             .iter()
             .filter(|v| {
-                decode_block_material(v.materials[0]) == Some(BLOCK_BRICK)
+                decode_block_material(v.materials[0]) == Some(core_brick())
                     && world_pos(tower_lod, v.position)[1] >= tower_top_y_m - 1.5
             })
             .count();
@@ -825,8 +837,8 @@ mod tests {
 
         // 即使在别处存在脏块，未命中区域仍保持 O(1) 返回 None 且与纯程序化比特级一致。
         let far_dirty = ChunkData::uniform(VoxelSample {
-            natural: NaturalSample::saturated(MAT_ROCK),
-            block: BLOCK_BRICK,
+            natural: NaturalSample::saturated(core_rock()),
+            block: core_brick(),
             liquid: voxel::LiquidId(0),
         });
         let affected =
@@ -1089,7 +1101,7 @@ mod tests {
                 for dx in 0..2_i64 {
                     streamer.edit_block(
                         [origin[0] + dx, origin[1] + dy, origin[2] + dz],
-                        BLOCK_BRICK,
+                        core_brick(),
                     );
                 }
             }
@@ -1115,7 +1127,7 @@ mod tests {
         let mut overlay = LodOverlay::default();
         let dirty_chunk = ChunkData::uniform(VoxelSample {
             natural: NaturalSample::AIR,
-            block: BLOCK_BRICK,
+            block: core_brick(),
             liquid: voxel::LiquidId(0),
         });
         let coord = ChunkCoord::new(0, 0, 0);

@@ -24,8 +24,8 @@ use bevy::tasks::AsyncComputeTaskPool;
 use mesher::SurfaceGeometry;
 use voxel::ChunkCoord;
 use world::{
-    LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL, StorageStats, StreamerConfig, TerrainConfig,
-    TerrainGenerator, WorldEvent, WorldStats, WorldStorage, WorldStreamer,
+    ContentRegistry, LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL, StorageStats, StreamerConfig,
+    TerrainConfig, TerrainGenerator, WorldEvent, WorldStats, WorldStorage, WorldStreamer,
 };
 
 use crate::camera::{CameraState, ClientStep, FlyCamera, ViewConfig, should_rebase};
@@ -182,14 +182,18 @@ impl StreamerHost {
         }
     }
 
-    fn new(lod_max: u8, storage: Option<Arc<WorldStorage>>) -> Self {
+    fn new(lod_max: u8, storage: Option<Arc<WorldStorage>>, content: &ContentRegistry) -> Self {
         let seed = storage
             .as_ref()
             .map_or_else(|| TerrainConfig::default().seed, |s| s.meta().seed);
-        let generator = TerrainGenerator::new(TerrainConfig {
-            seed,
-            ..TerrainConfig::default()
-        });
+        let generator = TerrainGenerator::from_registry(
+            TerrainConfig {
+                seed,
+                ..TerrainConfig::default()
+            },
+            content,
+        )
+        .expect("内容包必须包含基础地形自然材质");
         let config = StreamerConfig {
             max_lod: lod_max.min(MAX_LOD_LEVEL),
             ..StreamerConfig::default()
@@ -286,6 +290,7 @@ pub struct WorldSyncPlugin {
     pub burst_load_budget: bool,
     pub lod_max: u8,
     pub storage: Option<Arc<WorldStorage>>,
+    pub content: Arc<ContentRegistry>,
 }
 
 impl Plugin for WorldSyncPlugin {
@@ -294,7 +299,11 @@ impl Plugin for WorldSyncPlugin {
         telemetry.clock_epoch.get_or_init(Instant::now);
         app.insert_resource(SharedRenderTelemetry(Arc::clone(&telemetry)))
             .insert_resource(WorldSyncState::new(self.burst_load_budget))
-            .insert_non_send(StreamerHost::new(self.lod_max, self.storage.clone()))
+            .insert_non_send(StreamerHost::new(
+                self.lod_max,
+                self.storage.clone(),
+                &self.content,
+            ))
             .add_systems(
                 Update,
                 (

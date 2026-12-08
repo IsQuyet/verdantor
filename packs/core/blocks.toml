@@ -1,0 +1,26 @@
+[[blocks]]
+id = "core:brick"
+display_name = "Brick"
+hardness = 2.0
+base_color = [0.47, 0.15, 0.08]
+edge_color = [0.62, 0.57, 0.50]
+roughness = 0.84
+texture = ""
+
+[[blocks]]
+id = "core:stone"
+display_name = "Stone"
+hardness = 3.0
+base_color = [0.40, 0.43, 0.47]
+edge_color = [0.20, 0.22, 0.26]
+roughness = 0.78
+texture = ""
+
+[[blocks]]
+id = "core:wood"
+display_name = "Wood"
+hardness = 1.5
+base_color = [0.44, 0.26, 0.12]
+edge_color = [0.20, 0.11, 0.04]
+roughness = 0.74
+texture = ""

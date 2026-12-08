@@ -842,7 +842,7 @@ mod tests {
     use bevy::input::mouse::{AccumulatedMouseMotion, MouseScrollUnit, MouseWheel};
     use bevy::input::touch::TouchPhase;
     use bevy::window::{CursorGrabMode, WindowResolution};
-    use world::{BLOCK_BRICK, TerrainConfig, TerrainGenerator, WorldStorage, WorldStreamer};
+    use world::{ContentRegistry, TerrainConfig, TerrainGenerator, WorldStorage, WorldStreamer};
 
     use super::*;
     use crate::camera::{CameraPlugin, FlyCamera};
@@ -1003,6 +1003,7 @@ mod tests {
             keys.press(KeyCode::KeyW);
             keys.press(KeyCode::Space);
             keys.press(KeyCode::KeyF);
+            keys.press(KeyCode::Tab);
             keys.press(KeyCode::Digit2);
             keys.press(KeyCode::KeyE);
         }
@@ -1284,8 +1285,10 @@ mod tests {
     #[test]
     fn save_and_quit_flushes_dirty_chunks_and_player_pose_and_exits() {
         let temp_dir = TempWorldDir::prepare(None).expect("temp dir");
+        let base_reg = ContentRegistry::builtin_core();
+        let brick = base_reg.block_id_by_name("core:brick").unwrap();
         {
-            let (storage, _) = open_world_storage(temp_dir.path()).expect("open");
+            let (storage, _, _) = open_world_storage(temp_dir.path(), base_reg).expect("open");
             let (mut app, _) = setup_interactive_test_app(PresentMode::AutoVsync, Some(storage));
 
             // 模拟修改位姿、行走模式与一块脏方块。
@@ -1297,7 +1300,7 @@ mod tests {
                 let mut cam_q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
                 cam_q.single_mut(world).unwrap().translation = Vec3::new(11.5, 21.0, -5.25);
                 let mut host = world.non_send_mut::<StreamerHost>();
-                let out = host.streamer.edit_block([2, 20, 2], BLOCK_BRICK);
+                let out = host.streamer.edit_block([2, 20, 2], brick);
                 assert_eq!(out.modified_voxels, 1);
             }
 
@@ -1305,7 +1308,7 @@ mod tests {
             assert_eq!(app.should_exit(), Some(AppExit::Success));
         }
 
-        let (reopened, meta) = open_world_storage(temp_dir.path()).expect("reopen");
+        let (reopened, meta, _) = open_world_storage(temp_dir.path(), base_reg).expect("reopen");
         assert_eq!(meta.player_pos, [11.5, 21.0, -5.25]);
         assert_eq!(meta.player_yaw_pitch, [0.77, -0.33]);
         assert!(meta.walk_mode);

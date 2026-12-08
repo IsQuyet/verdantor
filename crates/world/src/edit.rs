@@ -6,16 +6,10 @@ use voxel::{
     ChunkData, LocalPos, NaturalId, NaturalSample,
 };
 
-use crate::{collision::VOXEL_SIZE_METERS, lod::LodCoord, worldgen::MAT_ROCK};
+use crate::{collision::VOXEL_SIZE_METERS, lod::LodCoord};
 
 /// 空方块（空气）。
 pub const BLOCK_AIR: BlockId = BlockId(0);
-/// 砌砖硬方块。
-pub const BLOCK_BRICK: BlockId = BlockId(1);
-/// 加工石砖硬方块。
-pub const BLOCK_STONE: BlockId = BlockId(2);
-/// 原木硬方块。
-pub const BLOCK_WOOD: BlockId = BlockId(3);
 
 const NATURAL_HALO_REACH: u8 = 2;
 
@@ -80,6 +74,7 @@ pub(crate) fn apply_sphere_to_chunk(
     radius_m: f32,
     delta_density: i16,
     material: NaturalId,
+    default_material: NaturalId,
 ) -> Option<(ChunkData, [u8; 3], [u8; 3], usize)> {
     let origin = coord.origin_voxel()?;
     let inv = 1.0 / VOXEL_SIZE_METERS;
@@ -113,7 +108,7 @@ pub(crate) fn apply_sphere_to_chunk(
     let fill_mat = NonZeroU16::new(if material.0 != 0 {
         material.0
     } else {
-        MAT_ROCK.0
+        default_material.0
     })
     .expect("填充材料编号非零");
 
