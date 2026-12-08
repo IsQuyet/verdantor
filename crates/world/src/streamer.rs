@@ -329,6 +329,11 @@ impl WorldStreamer {
     }
 
     #[must_use]
+    pub const fn generator(&self) -> &TerrainGenerator {
+        &self.generator
+    }
+
+    #[must_use]
     pub fn storage(&self) -> Option<&Arc<WorldStorage>> {
         self.storage.as_ref()
     }
@@ -412,6 +417,7 @@ impl WorldStreamer {
         let mut dirty_set = HashSet::new();
         let mut modified_voxels = 0_usize;
 
+        let default_material = self.generator.palette().rock;
         for cz in min_c[2]..=max_c[2] {
             for cy in min_c[1]..=max_c[1] {
                 for cx in min_c[0]..=max_c[0] {
@@ -426,6 +432,7 @@ impl WorldStreamer {
                         radius_m,
                         delta_density,
                         material,
+                        default_material,
                     ) {
                         modified_voxels += count;
                         modified_chunks.push((coord, Arc::new(updated)));
@@ -2304,7 +2311,10 @@ mod tests {
             .raycast([ray_x, 24.0, ray_z], [0.0, -1.0, 0.0], 32.0)
             .expect("目标列下方应存在自然地表");
 
-        let place_out = streamer.edit_block(target, edit::BLOCK_BRICK);
+        let brick = crate::ContentRegistry::builtin_core()
+            .block_id_by_name("core:brick")
+            .unwrap();
+        let place_out = streamer.edit_block(target, brick);
         assert_eq!(place_out.modified_voxels, 1);
         assert!(!place_out.updated_meshes.is_empty());
 

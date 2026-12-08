@@ -11,7 +11,7 @@ mod world_sync;
 
 use std::env;
 use std::num::NonZero;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,11 +20,11 @@ use bevy::light::{CascadeShadowConfigBuilder, GlobalAmbientLight};
 use bevy::prelude::*;
 use bevy::window::{PresentMode, WindowResolution};
 use bevy::winit::{UpdateMode, WinitSettings};
-use world::MAX_LOD_LEVEL;
+use world::{ContentRegistry, MAX_LOD_LEVEL};
 
 use crate::bench::{BenchPlugin, EditBenchPlugin};
 use crate::camera::{CameraPlugin, CameraState, ViewConfig};
-use crate::editing::EditingPlugin;
+use crate::editing::{EditState, EditingPlugin};
 use crate::hud::HudPlugin;
 use crate::material::TerrainPlugin;
 use crate::menu::MenuPlugin;
@@ -43,6 +43,7 @@ struct CliOptions {
     bench_persist: bool,
     bench_speed_mps: Option<f32>,
     world_dir: Option<PathBuf>,
+    pack_dir: Option<PathBuf>,
     no_hud: bool,
     vsync: Option<bool>,
 }
@@ -63,6 +64,7 @@ where
     let mut bench_persist = false;
     let mut bench_speed_mps = None;
     let mut world_dir = None;
+    let mut pack_dir = None;
     let mut no_hud = false;
     let mut vsync = None;
 
@@ -73,8 +75,9 @@ where
             "--help" | "-h" => {
                 println!(
                     "Verdantor 体素地形客户端\n\
-                     用法: verdantor [--world <dir>] [--radius <chunks>] [--lod-max <0..=3>] [--vsync <on|off>] [--no-hud] [--bench-scene | --bench-edit | --bench-persist] [--speed <mps>]\n\
+                     用法: verdantor [--world <dir>] [--pack <dir>] [--radius <chunks>] [--lod-max <0..=3>] [--vsync <on|off>] [--no-hud] [--bench-scene | --bench-edit | --bench-persist] [--speed <mps>]\n\
                      --world <dir>       持久化世界目录（存在 world.meta 则恢复种子与姿态，否则新建；未传则纯内存零 I/O）\n\
+                     --pack <dir>        覆盖官方内容包目录（默认查找 ./packs/core，不存在则回退内嵌核心包）\n\
                      --radius <chunks>   基础视距半径（L0 Chunk 数，默认 8；L0-L3 有效半径 1024m）\n\
                      --lod-max <0..=3>   最大 LOD 层级（默认 3 = L0-L3 1024m，0 = M1 纯 L0）\n\
                      --vsync <on|off>    垂直同步开关（交互默认 on，--bench-* 默认 off）\n\
@@ -91,6 +94,12 @@ where
                     return Err("--world 缺少目录路径参数".to_owned());
                 };
                 world_dir = Some(PathBuf::from(val.as_ref()));
+            }
+            "--pack" => {
+                let Some(val) = args.next() else {
+                    return Err("--pack 缺少内容包目录路径参数".to_owned());
+                };
+                pack_dir = Some(PathBuf::from(val.as_ref()));
             }
             "--no-hud" => {
                 no_hud = true;
@@ -174,9 +183,18 @@ where
         bench_persist,
         bench_speed_mps,
         world_dir,
+        pack_dir,
         no_hud,
         vsync,
     }))
+}
+
+fn load_base_content(pack_dir: Option<&Path>) -> Result<ContentRegistry, String> {
+    match pack_dir {
+        Some(dir) => ContentRegistry::load_from_dir(dir),
+        None if Path::new("packs/core").is_dir() => ContentRegistry::load_from_dir("packs/core"),
+        None => Ok(ContentRegistry::builtin_core().clone()),
+    }
 }
 
 #[inline]
@@ -246,6 +264,14 @@ fn main() -> ExitCode {
         }
     };
 
+    let base_registry = match load_base_content(opts.pack_dir.as_deref()) {
+        Ok(reg) => reg,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let persist_temp_guard = if opts.bench_persist {
         match TempWorldDir::prepare(opts.world_dir.as_deref()) {
             Ok(guard) => Some(guard),
@@ -263,15 +289,15 @@ fn main() -> ExitCode {
         .map(|g| g.path().to_path_buf())
         .or_else(|| opts.world_dir.clone());
 
-    let (storage, initial_meta) = match effective_world_dir.as_deref() {
-        Some(dir) => match open_world_storage(dir) {
-            Ok((storage, meta)) => (Some(storage), Some(meta)),
+    let (storage, initial_meta, content) = match effective_world_dir.as_deref() {
+        Some(dir) => match open_world_storage(dir, &base_registry) {
+            Ok((storage, meta, bound)) => (Some(storage), Some(meta), Arc::new(bound)),
             Err(err) => {
                 eprintln!("{err}");
                 return ExitCode::FAILURE;
             }
         },
-        None => (None, None),
+        None => (None, None, Arc::new(base_registry.clone())),
     };
 
     let is_bench = opts.bench_scene || opts.bench_edit || opts.bench_persist;
@@ -288,7 +314,7 @@ fn main() -> ExitCode {
     };
 
     let camera_state = match initial_meta {
-        Some(meta) => CameraState::from_pose(
+        Some(ref meta) => CameraState::from_pose(
             !is_bench,
             meta.player_pos,
             meta.player_yaw_pitch[0],
@@ -297,7 +323,7 @@ fn main() -> ExitCode {
         None => CameraState::new(!is_bench),
     };
     let player_state = match initial_meta {
-        Some(meta) => PlayerState::from_meta(meta.player_pos, meta.walk_mode),
+        Some(ref meta) => PlayerState::from_meta(meta.player_pos, meta.walk_mode),
         None => PlayerState::default(),
     };
 
@@ -321,12 +347,16 @@ fn main() -> ExitCode {
     .insert_resource(view_config)
     .insert_resource(camera_state)
     .insert_resource(player_state)
+    .insert_resource(EditState::from_registry(Arc::clone(&content)))
     .add_plugins((
-        TerrainPlugin,
+        TerrainPlugin {
+            content: Arc::clone(&content),
+        },
         WorldSyncPlugin {
             burst_load_budget: is_bench,
             lod_max: opts.lod_max,
             storage: storage.clone(),
+            content: Arc::clone(&content),
         },
         CameraPlugin,
         PlayerPlugin,
@@ -357,10 +387,12 @@ fn main() -> ExitCode {
     } else if opts.bench_edit {
         app.add_plugins(EditBenchPlugin {
             pipelined_rendering: true,
+            content: Arc::clone(&content),
         });
     } else if opts.bench_persist {
         app.add_plugins(PersistBenchPlugin {
             pipelined_rendering: true,
+            content: Arc::clone(&content),
             out: Arc::clone(&persist_out),
         });
     }
@@ -386,7 +418,7 @@ fn main() -> ExitCode {
             .as_ref()
             .expect("持久化基准目录必须存在")
             .path();
-        if let Err(err) = verify_persist_stage_b(dir, opts.lod_max, &expectation) {
+        if let Err(err) = verify_persist_stage_b(dir, opts.lod_max, &base_registry, &expectation) {
             eprintln!("{err}");
             return ExitCode::FAILURE;
         }
@@ -431,6 +463,10 @@ mod tests {
 
         assert!(parse_args_from(["--vsync"]).is_err());
         assert!(parse_args_from(["--vsync", "adaptive"]).is_err());
+
+        let with_pack = parse_args_from(["--pack", "custom_pack"]).unwrap().unwrap();
+        assert_eq!(with_pack.pack_dir, Some(PathBuf::from("custom_pack")));
+        assert!(parse_args_from(["--pack"]).is_err());
     }
 
     #[test]

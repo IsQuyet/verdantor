@@ -167,7 +167,10 @@ fn update_hud(
         pos[0], pos[1], pos[2],
     );
     let _ = match sources.edit.tool {
-        EditTool::Block => writeln!(hud.buffer, "Build [{}]", sources.edit.selected_block().1),
+        EditTool::Block => match sources.edit.selected_block() {
+            Some((_, name)) => writeln!(hud.buffer, "Build [{name}]"),
+            None => writeln!(hud.buffer, "Build [None]"),
+        },
         EditTool::Sculpt => writeln!(
             hud.buffer,
             "Sculpt ({:.1}m)",
@@ -203,7 +206,7 @@ fn update_hud(
 
     let _ = write!(
         hud.buffer,
-        "Keys: [F3] HUD | [F] Walk/Fly | [1/2] Tool | [Q/E] Mat | [LMB/RMB] Edit | [Esc] Pause"
+        "Keys: [F3] HUD | [F] Walk/Fly | [Tab] Tool | [1-9/Q/E] Block | [LMB/RMB] Edit | [Esc] Pause"
     );
     text.0.clone_from(&hud.buffer);
 }

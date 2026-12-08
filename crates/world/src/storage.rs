@@ -18,6 +18,7 @@ const LOG_FILE: &str = "chunks.log";
 const LOG_TMP_FILE: &str = "chunks.log.tmp";
 
 const META_MAGIC: &[u8; 4] = b"VDMT";
+const PALETTE_MAGIC: &[u8; 4] = b"VDPL";
 const META_FORMAT_VERSION: u32 = 1;
 const META_SIZE: usize = 41;
 
@@ -69,14 +70,16 @@ fn lock_poisoned() -> io::Error {
     io::Error::other("storage mutex poisoned")
 }
 
-/// 极简世界元数据（种子、玩家位置/朝向与移动模式）。
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// 极简世界元数据（种子、玩家位置/朝向、移动模式与向后兼容的世界调色板）。
+#[derive(Debug, Clone, PartialEq)]
 pub struct WorldMeta {
     pub format_version: u32,
     pub seed: u64,
     pub player_pos: [f32; 3],
     pub player_yaw_pitch: [f32; 2],
     pub walk_mode: bool,
+    pub natural_palette: Vec<(u16, String)>,
+    pub block_palette: Vec<(u16, String)>,
 }
 
 impl Default for WorldMeta {
@@ -87,6 +90,8 @@ impl Default for WorldMeta {
             player_pos: [8.0, 15.5, 8.0],
             player_yaw_pitch: [-0.25, -0.22],
             walk_mode: false,
+            natural_palette: Vec::new(),
+            block_palette: Vec::new(),
         }
     }
 }
@@ -100,7 +105,7 @@ impl WorldMeta {
         }
     }
 
-    fn encode(&self) -> io::Result<[u8; META_SIZE]> {
+    fn encode(&self) -> io::Result<Vec<u8>> {
         if self.format_version != META_FORMAT_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -115,7 +120,7 @@ impl WorldMeta {
                 "world meta contains non-finite camera/player coordinates",
             ));
         }
-        let mut buf = [0_u8; META_SIZE];
+        let mut buf = vec![0_u8; META_SIZE];
         buf[0..4].copy_from_slice(META_MAGIC);
         buf[4..8].copy_from_slice(&self.format_version.to_le_bytes());
         buf[8..16].copy_from_slice(&self.seed.to_le_bytes());
@@ -128,11 +133,19 @@ impl WorldMeta {
         buf[36] = u8::from(self.walk_mode);
         let sum = crc32(&buf[0..37]);
         buf[37..41].copy_from_slice(&sum.to_le_bytes());
+
+        if !self.natural_palette.is_empty() || !self.block_palette.is_empty() {
+            buf.extend_from_slice(PALETTE_MAGIC);
+            encode_palette_section(&self.natural_palette, &mut buf)?;
+            encode_palette_section(&self.block_palette, &mut buf)?;
+            let trailer_crc = crc32(&buf[META_SIZE..]);
+            buf.extend_from_slice(&trailer_crc.to_le_bytes());
+        }
         Ok(buf)
     }
 
     fn decode(bytes: &[u8]) -> io::Result<Self> {
-        if bytes.len() != META_SIZE {
+        if bytes.len() < META_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid world.meta byte length",
@@ -186,14 +199,117 @@ impl WorldMeta {
                 ));
             }
         };
+
+        let (natural_palette, block_palette) = if bytes.len() == META_SIZE {
+            (Vec::new(), Vec::new())
+        } else {
+            if bytes.len() < META_SIZE + 16 || &bytes[META_SIZE..META_SIZE + 4] != PALETTE_MAGIC {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid world.meta palette trailer",
+                ));
+            }
+            let crc_off = bytes.len() - 4;
+            let stored_trailer_crc = u32::from_le_bytes(
+                bytes[crc_off..bytes.len()]
+                    .try_into()
+                    .expect("4 bytes trailer crc"),
+            );
+            if crc32(&bytes[META_SIZE..crc_off]) != stored_trailer_crc {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "world.meta palette CRC32 mismatch",
+                ));
+            }
+            let mut cursor = &bytes[META_SIZE + 4..crc_off];
+            let nat = decode_palette_section(&mut cursor)?;
+            let blk = decode_palette_section(&mut cursor)?;
+            if !cursor.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "world.meta palette trailer has trailing bytes",
+                ));
+            }
+            (nat, blk)
+        };
+
         Ok(Self {
             format_version,
             seed,
             player_pos,
             player_yaw_pitch,
             walk_mode,
+            natural_palette,
+            block_palette,
         })
     }
+}
+
+fn encode_palette_section(entries: &[(u16, String)], out: &mut Vec<u8>) -> io::Result<()> {
+    let count = u32::try_from(entries.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "palette too large"))?;
+    out.extend_from_slice(&count.to_le_bytes());
+    for (id, name) in entries {
+        if *id == 0 || name.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "world.meta palette contains zero id or empty name",
+            ));
+        }
+        let name_len = u16::try_from(name.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "palette name too long"))?;
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+    }
+    Ok(())
+}
+
+fn decode_palette_section(cursor: &mut &[u8]) -> io::Result<Vec<(u16, String)>> {
+    if cursor.len() < 4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated world.meta palette count",
+        ));
+    }
+    let count = u32::from_le_bytes(cursor[..4].try_into().expect("4 bytes")) as usize;
+    *cursor = &cursor[4..];
+    if count > u16::MAX as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "world.meta palette count out of bounds",
+        ));
+    }
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        if cursor.len() < 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated world.meta palette entry",
+            ));
+        }
+        let id = u16::from_le_bytes([cursor[0], cursor[1]]);
+        let name_len = usize::from(u16::from_le_bytes([cursor[2], cursor[3]]));
+        *cursor = &cursor[4..];
+        if id == 0 || name_len == 0 || cursor.len() < name_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid world.meta palette entry",
+            ));
+        }
+        let name = std::str::from_utf8(&cursor[..name_len])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid palette UTF-8"))?
+            .to_owned();
+        if name.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty world.meta palette name",
+            ));
+        }
+        *cursor = &cursor[name_len..];
+        entries.push((id, name));
+    }
+    Ok(entries)
 }
 
 /// 持久化层只读统计信息（供调试 HUD 与测试读取）。
@@ -338,7 +454,7 @@ impl WorldStorage {
 
     #[must_use]
     pub fn meta(&self) -> WorldMeta {
-        *self.meta.lock().expect("meta lock poisoned")
+        self.meta.lock().expect("meta lock poisoned").clone()
     }
 
     /// 读取指定目录中的 `world.meta`。
@@ -978,8 +1094,14 @@ mod tests {
 
     use super::*;
     use crate::{
-        BLOCK_AIR, BLOCK_BRICK, StreamerConfig, TerrainGenerator, WorldEvent, WorldStreamer,
+        BLOCK_AIR, ContentRegistry, StreamerConfig, TerrainGenerator, WorldEvent, WorldStreamer,
     };
+
+    fn brick_id() -> voxel::BlockId {
+        ContentRegistry::builtin_core()
+            .block_id_by_name("core:brick")
+            .expect("core:brick")
+    }
 
     struct TempWorldDir {
         path: PathBuf,
@@ -1038,14 +1160,51 @@ mod tests {
             player_pos: [-12.5, 42.25, 19.75],
             player_yaw_pitch: [1.35, -0.45],
             walk_mode: true,
+            natural_palette: vec![(1, "core:grass".to_owned()), (3, "core:rock".to_owned())],
+            block_palette: vec![(1, "core:brick".to_owned()), (4, "core:copper".to_owned())],
         };
-        storage.save_meta(updated).expect("save updated meta");
+        storage
+            .save_meta(updated.clone())
+            .expect("save updated meta");
         storage.flush_and_shutdown().expect("shutdown");
 
-        // 重开时即使传入不同默认 seed，也应优先沿用已持久化的 world.meta。
+        // 重开时即使传入不同默认 seed，也应优先沿用已持久化的 world.meta（含调色板）。
         let reopened = WorldStorage::open(&dir.path, 0).expect("reopen world");
         assert_eq!(reopened.meta(), updated);
         assert_eq!(WorldStorage::read_meta(&dir.path).unwrap(), updated);
+
+        // 老版无 palette 的 41 字节 world.meta 无缝解码并绑定默认 core 顺序。
+        let legacy_path = dir.path.join("legacy_only");
+        fs::create_dir_all(&legacy_path).unwrap();
+        let legacy_meta = WorldMeta {
+            format_version: META_FORMAT_VERSION,
+            seed: custom_seed,
+            player_pos: [3.0, 12.0, -4.0],
+            player_yaw_pitch: [0.5, -0.1],
+            walk_mode: false,
+            natural_palette: Vec::new(),
+            block_palette: Vec::new(),
+        };
+        let legacy_bytes = legacy_meta.encode().unwrap();
+        assert_eq!(legacy_bytes.len(), META_SIZE);
+        fs::write(legacy_path.join(META_FILE), &legacy_bytes).unwrap();
+        let loaded_legacy = WorldStorage::read_meta(&legacy_path).expect("读取无 palette 旧存档");
+        assert_eq!(loaded_legacy, legacy_meta);
+        let bound_legacy = ContentRegistry::builtin_core()
+            .bind_world_palette(&loaded_legacy.natural_palette, &loaded_legacy.block_palette)
+            .expect("无 palette 旧存档绑定默认 core 顺序");
+        assert_eq!(
+            bound_legacy.block_id_by_name("core:brick"),
+            Some(voxel::BlockId(1))
+        );
+        assert_eq!(
+            bound_legacy.block_id_by_name("core:stone"),
+            Some(voxel::BlockId(2))
+        );
+        assert_eq!(
+            bound_legacy.block_id_by_name("core:wood"),
+            Some(voxel::BlockId(3))
+        );
     }
 
     #[test]
@@ -1074,7 +1233,7 @@ mod tests {
                 .raycast([brick_rx, 24.0, brick_rz], [0.0, -1.0, 0.0], 32.0)
                 .expect("放置前地表命中");
 
-            let place_out = streamer.edit_block(brick_voxel, BLOCK_BRICK);
+            let place_out = streamer.edit_block(brick_voxel, brick_id());
             assert_eq!(place_out.modified_voxels, 1);
             assert!(place_out.updated_meshes.iter().any(|(_, g)| !g.is_empty()));
 
@@ -1213,9 +1372,7 @@ mod tests {
             .unwrap();
         let target = hit.place_voxel;
         let target_chunk = ChunkCoord::from_world_voxel(target[0], target[1], target[2]);
-        streamer.edit_block(target, BLOCK_BRICK);
-
-        // 1. 不等待后台刷盘，立刻移走焦点触发卸载，再立刻移回重载（走 pending_dirty 一致性）。
+        streamer.edit_block(target, brick_id());
         streamer.update_focus(ChunkCoord::new(60, 0, 0), 1);
         streamer.wait_until_idle(&mut events);
         assert!(streamer.chunk(target_chunk).is_none());
@@ -1227,13 +1384,13 @@ mod tests {
             reloaded_fast
                 .get(voxel::LocalPos::from_world_voxel(target[0], target[1], target[2]).index())
                 .block,
-            BLOCK_BRICK
+            brick_id()
         );
 
         // 2. 拆除后改放新砖并强制刷盘，再卸载重载（走 chunks.log 磁盘索引路径）。
         streamer.edit_block(target, BLOCK_AIR);
         let second = [target[0], target[1] + 1, target[2]];
-        streamer.edit_block(second, BLOCK_BRICK);
+        streamer.edit_block(second, brick_id());
         streamer.flush_storage().expect("显式刷盘");
 
         streamer.update_focus(ChunkCoord::new(-60, 0, 0), 1);
@@ -1253,7 +1410,7 @@ mod tests {
             reloaded_disk
                 .get(voxel::LocalPos::from_world_voxel(second[0], second[1], second[2]).index())
                 .block,
-            BLOCK_BRICK
+            brick_id()
         );
     }
 

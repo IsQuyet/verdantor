@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Instant;
 
 use bevy::input::mouse::MouseWheel;
@@ -5,7 +6,7 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use voxel::{BlockId, CHUNK_EDGE, ChunkCoord, NaturalId};
 use world::{
-    BLOCK_AIR, BLOCK_BRICK, BLOCK_STONE, BLOCK_WOOD, CHARACTER_RADIUS, CharacterState, MAT_ROCK,
+    BLOCK_AIR, BlockDef, CHARACTER_RADIUS, CharacterState, ContentRegistry, TerrainPalette,
     VOXEL_SIZE_METERS,
 };
 
@@ -19,10 +20,16 @@ const MAX_REACH_METERS: f32 = 12.0;
 const SCULPT_RADIUS_M: f32 = 1.5;
 const SCULPT_DELTA_DENSITY: i16 = 255;
 
-const BLOCK_PALETTE: [(BlockId, &str); 3] = [
-    (BLOCK_BRICK, "Brick"),
-    (BLOCK_STONE, "Stone"),
-    (BLOCK_WOOD, "Wood"),
+const NUMBER_KEYS: [KeyCode; 9] = [
+    KeyCode::Digit1,
+    KeyCode::Digit2,
+    KeyCode::Digit3,
+    KeyCode::Digit4,
+    KeyCode::Digit5,
+    KeyCode::Digit6,
+    KeyCode::Digit7,
+    KeyCode::Digit8,
+    KeyCode::Digit9,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,26 +44,56 @@ pub struct EditState {
     pub block_index: usize,
     pub last_edit_ms: Option<f64>,
     pub last_edit_voxels: usize,
+    registry: Arc<ContentRegistry>,
+    sculpt_fill_material: NaturalId,
 }
 
-impl Default for EditState {
-    fn default() -> Self {
+impl EditState {
+    #[must_use]
+    pub fn from_registry(registry: Arc<ContentRegistry>) -> Self {
+        let sculpt_fill_material = TerrainPalette::from_registry(&registry)
+            .map(|p| p.rock)
+            .unwrap_or_else(|_| {
+                registry
+                    .naturals()
+                    .iter()
+                    .find(|d| !d.id.is_empty())
+                    .map_or(NaturalId(0), |d| d.runtime_id)
+            });
         Self {
             tool: EditTool::Block,
             block_index: 0,
             last_edit_ms: None,
             last_edit_voxels: 0,
+            registry,
+            sculpt_fill_material,
         }
+    }
+
+    #[must_use]
+    pub fn placeable_blocks(&self) -> &[BlockDef] {
+        self.registry.placeable_blocks()
+    }
+
+    #[must_use]
+    pub fn selected_block(&self) -> Option<(BlockId, &str)> {
+        let blocks = self.registry.placeable_blocks();
+        if blocks.is_empty() {
+            return None;
+        }
+        let def = &blocks[self.block_index % blocks.len()];
+        Some((def.runtime_id, def.display_name.as_str()))
+    }
+
+    #[must_use]
+    pub fn sculpt_radius_m(&self) -> f32 {
+        SCULPT_RADIUS_M
     }
 }
 
-impl EditState {
-    pub fn selected_block(&self) -> (BlockId, &'static str) {
-        BLOCK_PALETTE[self.block_index % BLOCK_PALETTE.len()]
-    }
-
-    pub fn sculpt_radius_m(&self) -> f32 {
-        SCULPT_RADIUS_M
+impl Default for EditState {
+    fn default() -> Self {
+        Self::from_registry(Arc::new(ContentRegistry::builtin_core().clone()))
     }
 }
 
@@ -168,25 +205,37 @@ fn handle_editing(
         return;
     }
 
-    if keys.just_pressed(KeyCode::Digit1) {
-        edit_state.tool = EditTool::Block;
-    } else if keys.just_pressed(KeyCode::Digit2) {
-        edit_state.tool = EditTool::Sculpt;
+    if keys.just_pressed(KeyCode::Tab) {
+        edit_state.tool = match edit_state.tool {
+            EditTool::Block => EditTool::Sculpt,
+            EditTool::Sculpt => EditTool::Block,
+        };
     }
 
-    let palette_len = BLOCK_PALETTE.len();
-    if keys.just_pressed(KeyCode::KeyQ) {
-        edit_state.block_index = (edit_state.block_index + palette_len - 1) % palette_len;
-    }
-    if keys.just_pressed(KeyCode::KeyE) {
-        edit_state.block_index = (edit_state.block_index + 1) % palette_len;
-    }
-    for ev in wheel.read() {
-        if ev.y > 0.0 {
-            edit_state.block_index = (edit_state.block_index + 1) % palette_len;
-        } else if ev.y < 0.0 {
+    let palette_len = edit_state.placeable_blocks().len();
+    if palette_len > 0 {
+        for (idx, &key) in NUMBER_KEYS.iter().enumerate() {
+            if idx < palette_len && keys.just_pressed(key) {
+                edit_state.block_index = idx;
+                edit_state.tool = EditTool::Block;
+                break;
+            }
+        }
+        if keys.just_pressed(KeyCode::KeyQ) {
             edit_state.block_index = (edit_state.block_index + palette_len - 1) % palette_len;
         }
+        if keys.just_pressed(KeyCode::KeyE) {
+            edit_state.block_index = (edit_state.block_index + 1) % palette_len;
+        }
+        for ev in wheel.read() {
+            if ev.y > 0.0 {
+                edit_state.block_index = (edit_state.block_index + 1) % palette_len;
+            } else if ev.y < 0.0 {
+                edit_state.block_index = (edit_state.block_index + palette_len - 1) % palette_len;
+            }
+        }
+    } else {
+        wheel.clear();
     }
 
     let origin_m = cam_state.world_meters_f32(camera.translation);
@@ -258,7 +307,9 @@ fn handle_editing(
             if blocked_by_player {
                 return;
             }
-            let (block, _) = edit_state.selected_block();
+            let Some((block, _)) = edit_state.selected_block() else {
+                return;
+            };
             streamer_host.streamer.edit_block(hit.place_voxel, block)
         }
         // NaturalSample 密度 convention: 255 = AIR (carve > 0), 0 = SOLID (fill < 0).
@@ -272,7 +323,7 @@ fn handle_editing(
             hit.point_m,
             SCULPT_RADIUS_M,
             -SCULPT_DELTA_DENSITY,
-            MAT_ROCK,
+            edit_state.sculpt_fill_material,
         ),
         _ => return,
     };
@@ -331,7 +382,44 @@ fn voxel_overlaps_capsule(voxel: [i64; 3], character: &CharacterState) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use bevy::gizmos::config::{DefaultGizmoConfigGroup, GizmoConfig, GizmoConfigStore};
+    use bevy::gizmos::gizmos::GizmoStorage;
+    use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+    use bevy::input::touch::TouchPhase;
+    use bevy::window::{CursorOptions, WindowResolution};
+    use mesher::decode_block_material;
+    use world::{StreamerConfig, TerrainConfig, TerrainGenerator, WorldStreamer};
+
     use super::*;
+    use crate::camera::{CameraPlugin, CameraState, ViewConfig};
+    use crate::material::{TerrainExtension, TerrainMaterial};
+    use crate::player::{PlayerPlugin, PlayerState};
+
+    struct TempPackDir(PathBuf);
+
+    impl TempPackDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "verdantor_edit_ext_{tag}_{}_{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempPackDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn placement_guard_blocks_body_overlap_but_allows_floor_below_feet() {
@@ -343,5 +431,170 @@ mod tests {
         assert!(voxel_overlaps_capsule([16, 6, 16], &character));
         // 距离胶囊外侧远处的格允许放置。
         assert!(!voxel_overlaps_capsule([18, 4, 16], &character));
+    }
+
+    #[test]
+    fn fourth_block_added_in_blocks_toml_flows_end_to_end_without_rust_changes() {
+        let pack_dir = TempPackDir::new("copper");
+        fs::write(
+            pack_dir.0.join("pack.toml"),
+            include_str!("../../../packs/core/pack.toml"),
+        )
+        .unwrap();
+        fs::write(
+            pack_dir.0.join("materials.toml"),
+            include_str!("../../../packs/core/materials.toml"),
+        )
+        .unwrap();
+        let blocks_with_copper = format!(
+            "{}\n[[blocks]]\nid = \"core:copper\"\ndisplay_name = \"Copper\"\nhardness = 2.5\nbase_color = [0.76, 0.42, 0.22]\nedge_color = [0.35, 0.18, 0.09]\nroughness = 0.45\n",
+            include_str!("../../../packs/core/blocks.toml")
+        );
+        fs::write(pack_dir.0.join("blocks.toml"), blocks_with_copper).unwrap();
+
+        let registry =
+            Arc::new(ContentRegistry::load_from_dir(&pack_dir.0).expect("加载含 copper 内容包"));
+        let copper_id = registry
+            .block_id_by_name("core:copper")
+            .expect("core:copper");
+        assert_eq!(copper_id, BlockId(4));
+        assert_eq!(registry.placeable_blocks().len(), 4);
+
+        // 1. 验证 GPU 材质表槽位 4 已按数据填充 core:copper 参数。
+        let gpu_ext = TerrainExtension::from_registry(&registry);
+        let gpu_copper = gpu_ext.blocks.entries[usize::from(copper_id.0)];
+        assert_eq!(
+            gpu_copper.base_color_roughness,
+            Vec4::new(0.76, 0.42, 0.22, 0.45)
+        );
+        assert_eq!(
+            gpu_copper.edge_color_flags,
+            Vec4::new(0.35, 0.18, 0.09, 1.0)
+        );
+
+        // 2. 验证 Bevy 交互编辑链路通过数字键 [4] 选块、放置与网格材质编码全链路生效。
+        let mut app = App::new();
+        let mut gizmo_store = GizmoConfigStore::default();
+        gizmo_store.insert(GizmoConfig::default(), DefaultGizmoConfigGroup);
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<bevy::input::mouse::AccumulatedMouseMotion>()
+            .init_resource::<Time>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<TerrainMaterial>>()
+            .insert_resource(gizmo_store)
+            .init_resource::<GizmoStorage<DefaultGizmoConfigGroup, ()>>()
+            .insert_resource(SharedTerrainMaterial(Handle::default()))
+            .add_message::<MouseWheel>()
+            .insert_resource(ViewConfig {
+                radius_chunks: 1,
+                lod_max: 0,
+            });
+        let mut cam_state = CameraState::new(true);
+        cam_state.cursor_locked = true;
+        app.insert_resource(cam_state)
+            .insert_resource(PlayerState::default())
+            .insert_resource(EditState::from_registry(Arc::clone(&registry)));
+
+        let generator =
+            TerrainGenerator::from_registry(TerrainConfig::default(), &registry).unwrap();
+        let mut streamer = WorldStreamer::new(
+            generator,
+            StreamerConfig {
+                max_lod: 0,
+                ..StreamerConfig::default()
+            },
+        );
+        streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+        app.insert_non_send(StreamerHost::from_streamer(streamer));
+        app.insert_resource(WorldSyncState::new(false));
+        let win_entity = app
+            .world_mut()
+            .spawn((
+                PrimaryWindow,
+                Window {
+                    focused: true,
+                    resolution: WindowResolution::new(1280, 720),
+                    ..default()
+                },
+                CursorOptions::default(),
+            ))
+            .id();
+        app.add_plugins((CameraPlugin, PlayerPlugin, EditingPlugin));
+        app.update();
+
+        // 先探明地表精确高度，再将相机置于地表上方 4m 垂直向下对准（使用 NEG_Z 避免与 -Y 共线）。
+        let ground_hit = {
+            let host = app.world().non_send::<StreamerHost>();
+            host.streamer
+                .collider()
+                .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
+                .expect("初始地表必须存在")
+        };
+        {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
+            let mut tf = q.single_mut(world).unwrap();
+            tf.translation = Vec3::new(8.25, ground_hit.point_m[1] + 4.0, 8.25);
+            tf.look_at(Vec3::new(8.25, ground_hit.point_m[1], 8.25), Vec3::NEG_Z);
+        }
+
+        // 按 Digit4 直接选中第 4 种方块 "Copper"。
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Digit4);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        assert_eq!(
+            app.world().resource::<EditState>().selected_block(),
+            Some((copper_id, "Copper"))
+        );
+
+        // 右键放置该方块并验证 SurfaceGeometry 材质编号为 copper_id。
+        let target_voxel = ground_hit.place_voxel;
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Right);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear();
+
+        let host = app.world().non_send::<StreamerHost>();
+        let cc = ChunkCoord::from_world_voxel(target_voxel[0], target_voxel[1], target_voxel[2]);
+        let lp =
+            voxel::LocalPos::from_world_voxel(target_voxel[0], target_voxel[1], target_voxel[2]);
+        assert_eq!(
+            host.streamer.chunk(cc).unwrap().get(lp.index()).block,
+            copper_id
+        );
+        let geom = host.streamer.collider().get(cc).unwrap().geometry();
+        assert!(
+            geom.vertices
+                .iter()
+                .any(|v| decode_block_material(v.materials[0]) == Some(copper_id)),
+            "构网顶点必须编码第 4 种方块 copper 的材质 ID"
+        );
+
+        // 顺带验证滚轮在 4 种方块间循环。
+        app.world_mut().write_message(MouseWheel {
+            unit: MouseScrollUnit::Line,
+            x: 0.0,
+            y: 1.0,
+            window: win_entity,
+            phase: TouchPhase::Moved,
+        });
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<EditState>()
+                .selected_block()
+                .map(|(id, _)| id),
+            Some(BlockId(1))
+        );
     }
 }

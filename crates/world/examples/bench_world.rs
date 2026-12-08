@@ -3,8 +3,8 @@ use std::{collections::HashMap, fs, hint::black_box, path::PathBuf, sync::Arc, t
 use mesher::{ChunkNeighborhood, SurfaceGeometry, SurfaceScratch, extract_surface_into};
 use voxel::{BlockId, CHUNK_VOLUME, ChunkCoord, ChunkData, ChunkIndex, NaturalId};
 use world::{
-    BLOCK_AIR, BLOCK_BRICK, CharacterInput, CharacterState, ChunkCollider, LOD_LEVEL_COUNT,
-    LodCoord, MAT_ROCK, StreamerConfig, TerrainConfig, TerrainGenerator, WorldEvent, WorldStorage,
+    BLOCK_AIR, CharacterInput, CharacterState, ChunkCollider, ContentRegistry, LOD_LEVEL_COUNT,
+    LodCoord, StreamerConfig, TerrainConfig, TerrainGenerator, WorldEvent, WorldStorage,
     WorldStreamer, WorldgenScratch, step_character,
 };
 
@@ -263,6 +263,10 @@ fn main() {
 }
 
 fn bench_m3_2(generator: &TerrainGenerator) {
+    let brick = ContentRegistry::builtin_core()
+        .block_id_by_name("core:brick")
+        .expect("core:brick");
+    let rock = generator.palette().rock;
     let mut streamer = WorldStreamer::new(
         *generator,
         StreamerConfig {
@@ -301,13 +305,13 @@ fn bench_m3_2(generator: &TerrainGenerator) {
         .expect("中心地表命中");
     let interior_voxel = [16, center_hit.place_voxel[1].clamp(1, 28), 16];
     for i in 0..WARMUP {
-        let b = if i % 2 == 0 { BLOCK_BRICK } else { BLOCK_AIR };
+        let b = if i % 2 == 0 { brick } else { BLOCK_AIR };
         black_box(streamer.edit_block(interior_voxel, b));
     }
     let mut interior_times = Vec::with_capacity(SAMPLES);
     let mut interior_dirty = 0;
     for i in 0..SAMPLES {
-        let b = if i % 2 == 0 { BLOCK_BRICK } else { BLOCK_AIR };
+        let b = if i % 2 == 0 { brick } else { BLOCK_AIR };
         let start = Instant::now();
         let out = streamer.edit_block(black_box(interior_voxel), b);
         interior_times.push(start.elapsed().as_secs_f64() * 1_000_000.0);
@@ -327,13 +331,13 @@ fn bench_m3_2(generator: &TerrainGenerator) {
         .expect("面边界地表命中");
     let face_voxel = [31, face_hit.place_voxel[1].clamp(1, 28), 16];
     for i in 0..WARMUP {
-        let b = if i % 2 == 0 { BLOCK_BRICK } else { BLOCK_AIR };
+        let b = if i % 2 == 0 { brick } else { BLOCK_AIR };
         black_box(streamer.edit_block(face_voxel, b));
     }
     let mut face_times = Vec::with_capacity(SAMPLES);
     let mut face_dirty = 0;
     for i in 0..SAMPLES {
-        let b = if i % 2 == 0 { BLOCK_BRICK } else { BLOCK_AIR };
+        let b = if i % 2 == 0 { brick } else { BLOCK_AIR };
         let start = Instant::now();
         let out = streamer.edit_block(black_box(face_voxel), b);
         face_times.push(start.elapsed().as_secs_f64() * 1_000_000.0);
@@ -352,13 +356,13 @@ fn bench_m3_2(generator: &TerrainGenerator) {
         .expect("棱边界地表命中");
     let edge_voxel = [31, edge_hit.place_voxel[1].clamp(1, 28), 31];
     for i in 0..WARMUP {
-        let b = if i % 2 == 0 { BLOCK_BRICK } else { BLOCK_AIR };
+        let b = if i % 2 == 0 { brick } else { BLOCK_AIR };
         black_box(streamer.edit_block(edge_voxel, b));
     }
     let mut edge_times = Vec::with_capacity(SAMPLES);
     let mut edge_dirty = 0;
     for i in 0..SAMPLES {
-        let b = if i % 2 == 0 { BLOCK_BRICK } else { BLOCK_AIR };
+        let b = if i % 2 == 0 { brick } else { BLOCK_AIR };
         let start = Instant::now();
         let out = streamer.edit_block(black_box(edge_voxel), b);
         edge_times.push(start.elapsed().as_secs_f64() * 1_000_000.0);
@@ -379,14 +383,14 @@ fn bench_m3_2(generator: &TerrainGenerator) {
             center_hit.point_m[2],
         ];
         for _ in 0..WARMUP {
-            black_box(streamer.edit_natural_sphere(sphere_center, radius, -255, MAT_ROCK));
+            black_box(streamer.edit_natural_sphere(sphere_center, radius, -255, rock));
             black_box(streamer.edit_natural_sphere(sphere_center, radius, 255, NaturalId(0)));
         }
         let mut sphere_times = Vec::with_capacity(SAMPLES);
         let mut sphere_dirty = 0;
         let mut sphere_voxels = 0;
         for _ in 0..SAMPLES {
-            black_box(streamer.edit_natural_sphere(sphere_center, radius, -255, MAT_ROCK));
+            black_box(streamer.edit_natural_sphere(sphere_center, radius, -255, rock));
             let start = Instant::now();
             let out =
                 streamer.edit_natural_sphere(black_box(sphere_center), radius, 255, NaturalId(0));
@@ -474,6 +478,10 @@ impl Drop for BenchTempDir {
 }
 
 fn bench_m4_1(generator: &TerrainGenerator) {
+    let brick = ContentRegistry::builtin_core()
+        .block_id_by_name("core:brick")
+        .expect("core:brick");
+    let rock = generator.palette().rock;
     // 1. 单块 ChunkData 紧凑二进制编解码（真实地表块）与 100 个脏块平均编码体积。
     let surface_chunk = generator.generate_chunk(ChunkCoord::new(1, 0, -1));
     let mut scratch_buf = Vec::with_capacity(8192);
@@ -618,12 +626,12 @@ fn bench_m4_1(generator: &TerrainGenerator) {
         .expect("中心地表命中");
     let interior_voxel = [16, center_hit.place_voxel[1].clamp(1, 28), 16];
     for i in 0..WARMUP {
-        let b = if i % 2 == 0 { BLOCK_BRICK } else { BLOCK_AIR };
+        let b = if i % 2 == 0 { brick } else { BLOCK_AIR };
         black_box(streamer.edit_block(interior_voxel, b));
     }
     let mut persisted_block_times = Vec::with_capacity(SAMPLES);
     for i in 0..SAMPLES {
-        let b = if i % 2 == 0 { BLOCK_BRICK } else { BLOCK_AIR };
+        let b = if i % 2 == 0 { brick } else { BLOCK_AIR };
         let t0 = Instant::now();
         let out = streamer.edit_block(black_box(interior_voxel), b);
         persisted_block_times.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
@@ -641,12 +649,12 @@ fn bench_m4_1(generator: &TerrainGenerator) {
         center_hit.point_m[2],
     ];
     for _ in 0..WARMUP {
-        black_box(streamer.edit_natural_sphere(sphere_center, 1.5, -255, MAT_ROCK));
+        black_box(streamer.edit_natural_sphere(sphere_center, 1.5, -255, rock));
         black_box(streamer.edit_natural_sphere(sphere_center, 1.5, 255, NaturalId(0)));
     }
     let mut persisted_sphere_times = Vec::with_capacity(SAMPLES);
     for _ in 0..SAMPLES {
-        black_box(streamer.edit_natural_sphere(sphere_center, 1.5, -255, MAT_ROCK));
+        black_box(streamer.edit_natural_sphere(sphere_center, 1.5, -255, rock));
         let t0 = Instant::now();
         let out = streamer.edit_natural_sphere(black_box(sphere_center), 1.5, 255, NaturalId(0));
         persisted_sphere_times.push(t0.elapsed().as_secs_f64() * 1_000_000.0);

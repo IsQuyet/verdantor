@@ -1,0 +1,43 @@
+[[materials]]
+id = "core:grass"
+display_name = "Grass"
+hardness = 0.6
+diggable = true
+base_color = [0.23, 0.40, 0.13]
+secondary_color = [0.27, 0.23, 0.13]
+roughness = 0.86
+detail_scale = 0.45
+texture = ""
+
+[[materials]]
+id = "core:soil"
+display_name = "Soil"
+hardness = 0.8
+diggable = true
+base_color = [0.24, 0.16, 0.10]
+secondary_color = [0.34, 0.24, 0.15]
+roughness = 0.94
+detail_scale = 0.65
+texture = ""
+
+[[materials]]
+id = "core:rock"
+display_name = "Rock"
+hardness = 2.5
+diggable = true
+base_color = [0.29, 0.30, 0.32]
+secondary_color = [0.42, 0.43, 0.45]
+roughness = 0.78
+detail_scale = 0.40
+texture = ""
+
+[[materials]]
+id = "core:sand"
+display_name = "Sand"
+hardness = 0.5
+diggable = true
+base_color = [0.68, 0.60, 0.42]
+secondary_color = [0.78, 0.70, 0.50]
+roughness = 0.90
+detail_scale = 0.30
+texture = ""

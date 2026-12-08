@@ -6,17 +6,56 @@ use voxel::{
     VoxelSample,
 };
 
-use crate::lod::LodCoord;
+use crate::{content::ContentRegistry, lod::LodCoord};
 
-pub const MAT_GRASS: NaturalId = NaturalId(1);
-pub const MAT_SOIL: NaturalId = NaturalId(2);
-pub const MAT_ROCK: NaturalId = NaturalId(3);
-pub const MAT_SAND: NaturalId = NaturalId(4);
+/// 地形生成阶段从 `ContentRegistry` 一次性解析出的紧凑自然材质编号表（热路径零查找开销）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerrainPalette {
+    pub grass: NaturalId,
+    pub soil: NaturalId,
+    pub rock: NaturalId,
+    pub sand: NaturalId,
+}
 
-const NZ_GRASS: NonZeroU16 = NonZeroU16::new(1).expect("非零材料 ID");
-const NZ_SOIL: NonZeroU16 = NonZeroU16::new(2).expect("非零材料 ID");
-const NZ_ROCK: NonZeroU16 = NonZeroU16::new(3).expect("非零材料 ID");
-const NZ_SAND: NonZeroU16 = NonZeroU16::new(4).expect("非零材料 ID");
+impl TerrainPalette {
+    /// 初始化期从只读 [`ContentRegistry`] 解析地形所需的 4 种基础自然材质。
+    pub fn from_registry(registry: &ContentRegistry) -> Result<Self, String> {
+        let resolve = |name: &str| -> Result<NaturalId, String> {
+            registry
+                .natural_id_by_name(name)
+                .filter(|id| id.0 != 0)
+                .ok_or_else(|| format!("内容包缺少地形必需自然材质 '{name}'"))
+        };
+        Ok(Self {
+            grass: resolve("core:grass")?,
+            soil: resolve("core:soil")?,
+            rock: resolve("core:rock")?,
+            sand: resolve("core:sand")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TerrainNz {
+    grass: NonZeroU16,
+    soil: NonZeroU16,
+    rock: NonZeroU16,
+    sand: NonZeroU16,
+}
+
+impl TerrainNz {
+    fn from_palette(palette: TerrainPalette) -> Result<Self, String> {
+        let nz = |name: &str, id: NaturalId| {
+            NonZeroU16::new(id.0).ok_or_else(|| format!("地形材质 '{name}' 编号不能为 0"))
+        };
+        Ok(Self {
+            grass: nz("grass", palette.grass)?,
+            soil: nz("soil", palette.soil)?,
+            rock: nz("rock", palette.rock)?,
+            sand: nz("sand", palette.sand)?,
+        })
+    }
+}
 
 const WATER_ID: LiquidId = LiquidId(1);
 const FIELD_AREA: usize = FIELD_EDGE * FIELD_EDGE;
@@ -104,6 +143,8 @@ impl Default for WorldgenScratch {
 #[derive(Debug, Clone, Copy)]
 pub struct TerrainGenerator {
     config: TerrainConfig,
+    palette: TerrainPalette,
+    nz: TerrainNz,
     max_relief: f32,
     max_normalizer: f32,
 }
@@ -111,6 +152,22 @@ pub struct TerrainGenerator {
 impl TerrainGenerator {
     #[must_use]
     pub fn new(config: TerrainConfig) -> Self {
+        Self::from_registry(config, ContentRegistry::builtin_core())
+            .expect("内置官方 core 内容包必包含地形基础自然材质")
+    }
+
+    /// 从指定 [`ContentRegistry`] 一次性解析地形材质调色板并构造生成器。
+    pub fn from_registry(
+        config: TerrainConfig,
+        registry: &ContentRegistry,
+    ) -> Result<Self, String> {
+        let palette = TerrainPalette::from_registry(registry)?;
+        Self::with_palette(config, palette)
+    }
+
+    /// 使用显式解析后的 [`TerrainPalette`] 构造生成器（热路径零字符串/哈希查询）。
+    pub fn with_palette(config: TerrainConfig, palette: TerrainPalette) -> Result<Self, String> {
+        let nz = TerrainNz::from_palette(palette)?;
         let relief = config.relief.abs();
         // 2D 单位梯度 + 五次平滑核，每层缩放 1.4 后单层幅值严格 < 1.0，保守取 1.05。
         let max_relief = relief * 1.05 + 0.5;
@@ -121,16 +178,28 @@ impl TerrainGenerator {
                 .map(|o| o.weight / f32::from(1_u16 << o.shift))
                 .sum::<f32>();
         let max_normalizer = (1.0 + 2.0 * max_axis_grad * max_axis_grad).sqrt();
-        Self {
+        Ok(Self {
             config,
+            palette,
+            nz,
             max_relief,
             max_normalizer,
-        }
+        })
     }
 
     #[must_use]
     pub const fn config(&self) -> TerrainConfig {
         self.config
+    }
+
+    #[must_use]
+    pub const fn palette(&self) -> TerrainPalette {
+        self.palette
+    }
+
+    #[inline]
+    const fn rock_sample(&self) -> VoxelSample {
+        rock_sample(self.palette.rock)
     }
 
     #[must_use]
@@ -184,7 +253,7 @@ impl TerrainGenerator {
 
         // 局部地表远高于当前块且不在洞穴层：O(1) 深岩快路径。
         if !in_cave_band && (deep_below_surface || max_y_f <= min_h - 4.0 * max_norm) {
-            return ChunkData::uniform(rock_sample());
+            return ChunkData::uniform(self.rock_sample());
         }
 
         let mut cave_active = false;
@@ -192,7 +261,7 @@ impl TerrainGenerator {
             let (c_min, c_max) = self.eval_cave_coarse(ox, oy, oz, scratch);
             if deep_below_surface || max_y_f <= min_h - 4.0 * max_norm {
                 if c_max <= -2.2 {
-                    return ChunkData::uniform(rock_sample());
+                    return ChunkData::uniform(self.rock_sample());
                 }
                 if c_min >= 2.2 {
                     return ChunkData::uniform(VoxelSample::AIR);
@@ -203,6 +272,7 @@ impl TerrainGenerator {
 
         let sea_f = self.config.sea_level as f32;
         let sea_i = self.config.sea_level;
+        let nz_rock = self.nz.rock;
 
         if deep_below_surface {
             return ChunkData::from_fn(|index| {
@@ -218,12 +288,13 @@ impl TerrainGenerator {
                     -4.0
                 };
                 VoxelSample {
-                    natural: NaturalSample::from_density(encode_distance_f32(dist), NZ_ROCK),
+                    natural: NaturalSample::from_density(encode_distance_f32(dist), nz_rock),
                     ..VoxelSample::AIR
                 }
             });
         }
 
+        let nz = self.nz;
         ChunkData::from_fn(|index| {
             let [lx, ly, lz] = index.coords();
             let col = usize::from(lx) + CHUNK_EDGE_USIZE * usize::from(lz);
@@ -246,6 +317,7 @@ impl TerrainGenerator {
 
             let density = encode_distance_f32(dist);
             let mat = classify_material(
+                &nz,
                 terrain_dist,
                 wy_f,
                 sea_f,
@@ -326,13 +398,14 @@ impl TerrainGenerator {
         let in_cave_band =
             allow_caves && rel_max_y >= CAVE_MIN_REL_Y && rel_min_y <= CAVE_MAX_REL_Y;
 
+        let mat_rock = self.palette.rock;
         let rock_margin = 0.5 * step_f * self.max_normalizer;
         if min_y_f >= base_f + self.max_relief + 0.5 {
             return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
         }
         let deep_below_surface = max_y_f <= base_f - self.max_relief - rock_margin;
         if !in_cave_band && deep_below_surface {
-            return fill_uniform_state(surf_scratch, 0, MAT_ROCK);
+            return fill_uniform_state(surf_scratch, 0, mat_rock);
         }
 
         let (min_h, _max_h) = if deep_below_surface {
@@ -344,7 +417,7 @@ impl TerrainGenerator {
                 return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
             }
             if !in_cave_band && max_y_f <= min_h - rock_margin {
-                return fill_uniform_state(surf_scratch, 0, MAT_ROCK);
+                return fill_uniform_state(surf_scratch, 0, mat_rock);
             }
             (min_h, max_h)
         };
@@ -361,7 +434,7 @@ impl TerrainGenerator {
             );
             if deep_below_surface || max_y_f <= min_h - rock_margin {
                 if c_max <= -2.2 {
-                    return fill_uniform_state(surf_scratch, 0, MAT_ROCK);
+                    return fill_uniform_state(surf_scratch, 0, mat_rock);
                 }
                 if c_min >= 2.2 {
                     return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
@@ -389,7 +462,7 @@ impl TerrainGenerator {
                         or_acc |= d;
                         and_acc &= d;
                         densities[row..row + FIELD_EDGE].fill(d);
-                        materials[row..row + FIELD_EDGE].fill(MAT_ROCK);
+                        materials[row..row + FIELD_EDGE].fill(mat_rock);
                         continue;
                     }
                     for fx in 0..FIELD_EDGE {
@@ -406,7 +479,7 @@ impl TerrainGenerator {
                         and_acc &= density;
                         densities[row + fx] = density;
                         materials[row + fx] = if density < NaturalSample::SURFACE {
-                            MAT_ROCK
+                            mat_rock
                         } else {
                             NaturalId(0)
                         };
@@ -446,6 +519,7 @@ impl TerrainGenerator {
                         densities[row + fx] = density;
                         materials[row + fx] = if density < NaturalSample::SURFACE {
                             let nz = classify_material(
+                                &self.nz,
                                 terrain_dist * inv_step,
                                 wy_f,
                                 sea_f,
@@ -501,7 +575,7 @@ impl TerrainGenerator {
         let in_cave_band =
             self.config.caves && rel_max_y >= CAVE_MIN_REL_Y && rel_min_y <= CAVE_MAX_REL_Y;
         if !in_cave_band && max_y <= base - self.max_relief - 4.0 * self.max_normalizer {
-            return Some(rock_sample());
+            return Some(self.rock_sample());
         }
         None
     }
@@ -665,6 +739,7 @@ impl TerrainGenerator {
 
 #[inline]
 const fn classify_material(
+    nz: &TerrainNz,
     terrain_depth: f32,
     wy_f: f32,
     sea_f: f32,
@@ -672,17 +747,17 @@ const fn classify_material(
     cave_wall: bool,
 ) -> NonZeroU16 {
     if terrain_depth <= -3.5 || cave_wall {
-        NZ_ROCK
+        nz.rock
     } else if wy_f <= sea_f + 2.0 {
-        NZ_SAND
+        nz.sand
     } else if inv_norm < 0.64 {
-        NZ_ROCK
+        nz.rock
     } else if terrain_depth <= -1.2 {
-        NZ_SOIL
+        nz.soil
     } else if inv_norm < 0.74 {
-        NZ_ROCK
+        nz.rock
     } else {
-        NZ_GRASS
+        nz.grass
     }
 }
 
@@ -729,9 +804,9 @@ pub(crate) fn encode_distance_f32(dist: f32) -> u8 {
 }
 
 #[inline]
-const fn rock_sample() -> VoxelSample {
+const fn rock_sample(rock_id: NaturalId) -> VoxelSample {
     VoxelSample {
-        natural: NaturalSample::saturated(MAT_ROCK),
+        natural: NaturalSample::saturated(rock_id),
         block: voxel::BlockId(0),
         liquid: LiquidId(0),
     }
@@ -922,7 +997,7 @@ mod tests {
         assert_eq!(sky.memory_usage().heap_bytes, 0);
 
         let rock = generator.generate_chunk(ChunkCoord::new(0, -6, 0));
-        assert_eq!(rock.uniform_value(), Some(rock_sample()));
+        assert_eq!(rock.uniform_value(), Some(generator.rock_sample()));
         assert_eq!(rock.memory_usage().heap_bytes, 0);
     }
 
