@@ -21,10 +21,10 @@ use crate::material::{
     BasePbrAtlasSlots, SharedTerrainMaterial, TerrainMaterial, refresh_terrain_material,
 };
 use crate::menu::{
-    ACCENT_BG, ACCENT_BORDER, ACCENT_HOVER_BG, BTN_BG, BTN_BORDER, BTN_HOVER_BG, BTN_HOVER_BORDER,
-    BTN_PRESS_BG, CARD_BG, CARD_BORDER, GameMode, MenuStep, OVERLAY_BG, PauseMenuState, PausePage,
-    QUIT_BG, QUIT_BORDER, QUIT_HOVER_BG, ROW_BG, SettingsReturn, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_WARN, TitleAvailable, UnloadToTitle, enter_playing,
+    ACCENT_BG, ACCENT_BORDER, BTN_BG, BTN_BORDER, BTN_HOVER_BORDER, ButtonTone, CARD_BG,
+    CARD_BORDER, MenuStep, OVERLAY_BG, PauseMenuState, QUIT_BG, QUIT_BORDER, ROW_BG, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_WARN, TitleAvailable, UiPage, UnloadToTitle, apply_button_style,
+    set_flex_vis, set_text,
 };
 use crate::persist::{open_world_storage, save_and_shutdown_streamer};
 use crate::player::PlayerState;
@@ -55,12 +55,6 @@ impl Default for SavesRoot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TitlePage {
-    List,
-    NewWorld,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InputField {
     Name,
     Seed,
@@ -68,7 +62,6 @@ pub(crate) enum InputField {
 
 #[derive(Resource)]
 pub(crate) struct TitleState {
-    pub(crate) page: TitlePage,
     pub(crate) worlds: Vec<WorldSummary>,
     pub(crate) page_index: usize,
     pub(crate) pending_delete: Option<String>,
@@ -76,13 +69,11 @@ pub(crate) struct TitleState {
     pub(crate) name_input: String,
     pub(crate) seed_input: String,
     pub(crate) error: Option<String>,
-    prev_page: TitlePage,
 }
 
 impl TitleState {
     fn new(saves_root: &Path) -> Self {
         Self {
-            page: TitlePage::List,
             worlds: list_worlds(saves_root),
             page_index: 0,
             pending_delete: None,
@@ -90,7 +81,6 @@ impl TitleState {
             name_input: String::new(),
             seed_input: String::new(),
             error: None,
-            prev_page: TitlePage::List,
         }
     }
 
@@ -109,8 +99,7 @@ impl TitleState {
         self.worlds.get(self.page_index * WORLDS_PER_PAGE + row)
     }
 
-    fn enter_new_world(&mut self, saves_root: &Path) {
-        self.page = TitlePage::NewWorld;
+    fn prepare_new_world(&mut self, saves_root: &Path) {
         self.focused_field = InputField::Name;
         self.name_input = next_default_world_name(saves_root);
         self.seed_input.clear();
@@ -189,18 +178,26 @@ impl Plugin for TitlePlugin {
 }
 
 fn spawn_title_ui(mut commands: Commands, menu: Res<PauseMenuState>) {
-    let initial_vis = if menu.mode == GameMode::Title && menu.page == PausePage::Main {
-        Visibility::Inherited
-    } else {
-        Visibility::Hidden
-    };
+    let active_page = menu.active_page();
+    let show_title = matches!(active_page, Some(UiPage::TitleMain | UiPage::TitleNewWorld));
+    let show_list = active_page == Some(UiPage::TitleMain);
+    let show_new_world = active_page == Some(UiPage::TitleNewWorld);
 
     commands
         .spawn((
             TitleOverlay,
             GlobalZIndex(21),
-            initial_vis,
+            if show_title {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            },
             Node {
+                display: if show_title {
+                    Display::Flex
+                } else {
+                    Display::None
+                },
                 position_type: PositionType::Absolute,
                 width: Val::Percent(100.0),
                 height: Val::Percent(100.0),
@@ -247,8 +244,8 @@ fn spawn_title_ui(mut commands: Commands, menu: Res<PauseMenuState>) {
                     ));
                 });
 
-                spawn_list_page(card);
-                spawn_new_world_page(card);
+                spawn_list_page(card, show_list);
+                spawn_new_world_page(card, show_new_world);
 
                 card.spawn((
                     TitleRegion::ErrorBanner,
@@ -271,12 +268,20 @@ fn spawn_title_ui(mut commands: Commands, menu: Res<PauseMenuState>) {
         });
 }
 
-fn spawn_list_page(card: &mut ChildSpawnerCommands) {
+fn spawn_list_page(card: &mut ChildSpawnerCommands, show_list: bool) {
     card.spawn((
         TitleRegion::ListPage,
-        Visibility::Inherited,
+        if show_list {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        },
         Node {
-            display: Display::Flex,
+            display: if show_list {
+                Display::Flex
+            } else {
+                Display::None
+            },
             flex_direction: FlexDirection::Column,
             align_items: AlignItems::Stretch,
             row_gap: Val::Px(10.0),
@@ -506,12 +511,20 @@ fn spawn_list_page(card: &mut ChildSpawnerCommands) {
     });
 }
 
-fn spawn_new_world_page(card: &mut ChildSpawnerCommands) {
+fn spawn_new_world_page(card: &mut ChildSpawnerCommands, show_new_world: bool) {
     card.spawn((
         TitleRegion::NewWorldPage,
-        Visibility::Hidden,
+        if show_new_world {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        },
         Node {
-            display: Display::None,
+            display: if show_new_world {
+                Display::Flex
+            } else {
+                Display::None
+            },
             flex_direction: FlexDirection::Column,
             align_items: AlignItems::Stretch,
             row_gap: Val::Px(12.0),
@@ -691,9 +704,16 @@ type TitleTextQuery<'w, 's> = Query<
     ),
 >;
 
+type TitleOverlayQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static mut Node, &'static mut Visibility),
+    (With<TitleOverlay>, Without<TitleRegion>),
+>;
+
 #[derive(SystemParam)]
 struct TitleUiNodes<'w, 's> {
-    overlay: Query<'w, 's, &'static mut Visibility, With<TitleOverlay>>,
+    overlay: TitleOverlayQuery<'w, 's>,
     regions: TitleRegionQuery<'w, 's>,
     buttons: TitleButtonQuery<'w, 's>,
     texts: TitleTextQuery<'w, 's>,
@@ -710,6 +730,8 @@ fn drive_title_screen(
     mut unload_events: MessageReader<UnloadToTitle>,
     mut menu: ResMut<PauseMenuState>,
     mut title: ResMut<TitleState>,
+    mut prev_page: Local<Option<UiPage>>,
+    mut last_route_key: Local<Option<(Option<UiPage>, u64)>>,
     mut lifecycle: WorldLifecycleParams,
     mut ui: TitleUiNodes,
     mut exit: MessageWriter<AppExit>,
@@ -720,62 +742,94 @@ fn drive_title_screen(
         return;
     }
 
+    let left_held = mouse_buttons.pressed(MouseButton::Left);
     if unload_events.read().next().is_some() {
         unload_events.clear();
-        unload_world(&mut menu, &mut title, &mut lifecycle);
+        unload_world(&mut menu, &mut title, &mut lifecycle, left_held);
     }
 
-    let show_title = menu.mode == GameMode::Title && menu.page == PausePage::Main;
+    let current_page = menu.active_page();
+    if *prev_page == Some(UiPage::TitleNewWorld) && current_page == Some(UiPage::TitleMain) {
+        title.error = None;
+    }
+    *prev_page = current_page;
+
+    let show_title = matches!(
+        current_page,
+        Some(UiPage::TitleMain | UiPage::TitleNewWorld)
+    );
     if !show_title {
         key_events.clear();
-        sync_title_ui(&title, show_title, false, &mut ui);
+        sync_title_ui(&menu, &title, false, false, &mut last_route_key, &mut ui);
         return;
     }
 
     if !menu.window_unfocused {
-        if title.page == TitlePage::NewWorld {
-            handle_new_world_keys(
-                &keys,
-                &mut key_events,
-                &mut title,
-                &mut menu,
-                &mut lifecycle,
-            );
+        if current_page == Some(UiPage::TitleNewWorld) {
+            if menu.nav.input_consumed_this_frame {
+                key_events.clear();
+            } else {
+                handle_new_world_keys(
+                    &keys,
+                    &mut key_events,
+                    &mut title,
+                    &mut menu,
+                    &mut lifecycle,
+                    left_held,
+                );
+            }
         } else {
             key_events.clear();
-            if keys.just_pressed(KeyCode::Escape) && title.pending_delete.is_some() {
+            if !menu.nav.input_consumed_this_frame
+                && keys.just_pressed(KeyCode::Escape)
+                && title.pending_delete.is_some()
+            {
                 title.pending_delete = None;
+                menu.nav.consume_click();
             }
         }
 
-        if menu.mode == GameMode::Title && mouse_buttons.just_pressed(MouseButton::Left) {
-            let mut triggered = None;
-            for (btn, rel_cursor, _, _, _) in &ui.buttons {
-                if title_action_visible(&title, btn.0) && rel_cursor.cursor_over {
-                    triggered = Some(btn.0);
-                    break;
-                }
-            }
+        if let Some(active_page) = menu.active_page()
+            && matches!(active_page, UiPage::TitleMain | UiPage::TitleNewWorld)
+            && menu.nav.can_process_click(&mouse_buttons)
+        {
+            let triggered = ui
+                .buttons
+                .iter()
+                .find(|(btn, rel_cursor, _, _, _)| {
+                    title_action_visible(active_page, &title, btn.0) && rel_cursor.cursor_over
+                })
+                .map(|(btn, _, _, _, _)| btn.0);
             if let Some(action) = triggered {
-                apply_title_action(action, &mut title, &mut menu, &mut lifecycle, &mut exit);
+                menu.nav.consume_click();
+                apply_title_action(
+                    action,
+                    &mut title,
+                    &mut menu,
+                    &mut lifecycle,
+                    &mut exit,
+                    left_held,
+                );
             }
         }
     } else {
         key_events.clear();
     }
 
-    if title.page != title.prev_page {
-        title.prev_page = title.page;
-        for (_, mut rel_cursor, _, _, _) in &mut ui.buttons {
-            rel_cursor.cursor_over = false;
-        }
+    let now_page = menu.active_page();
+    if *prev_page == Some(UiPage::TitleNewWorld) && now_page == Some(UiPage::TitleMain) {
+        title.error = None;
     }
+    *prev_page = now_page;
 
-    let now_visible = menu.mode == GameMode::Title && menu.page == PausePage::Main;
+    let now_visible = matches!(now_page, Some(UiPage::TitleMain | UiPage::TitleNewWorld));
+    let visual_left_held = left_held && !menu.nav.await_left_release;
     sync_title_ui(
+        &menu,
         &title,
         now_visible,
-        mouse_buttons.pressed(MouseButton::Left),
+        visual_left_held,
+        &mut last_route_key,
         &mut ui,
     );
 }
@@ -786,6 +840,7 @@ fn handle_new_world_keys(
     title: &mut TitleState,
     menu: &mut PauseMenuState,
     lifecycle: &mut WorldLifecycleParams,
+    left_held: bool,
 ) {
     let ctrl_held = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     let mut submit = false;
@@ -838,10 +893,11 @@ fn handle_new_world_keys(
     }
 
     if cancel {
-        title.page = TitlePage::List;
-        title.error = None;
+        if menu.navigate_back(&mut lifecycle.cam_state, None, left_held) {
+            title.error = None;
+        }
     } else if submit {
-        submit_new_world(title, menu, lifecycle);
+        submit_new_world(title, menu, lifecycle, left_held);
     }
 }
 
@@ -862,13 +918,14 @@ fn apply_title_action(
     menu: &mut PauseMenuState,
     lifecycle: &mut WorldLifecycleParams,
     exit: &mut MessageWriter<AppExit>,
+    left_held: bool,
 ) {
     match action {
         TitleAction::PlayRow(row) => {
             if let Some(summary) = title.row_world(row).cloned() {
                 title.pending_delete = None;
                 title.error = None;
-                if let Err(err) = load_world(&summary.path, menu, lifecycle) {
+                if let Err(err) = load_world(&summary.path, menu, lifecycle, left_held) {
                     title.error = Some(err);
                 }
             }
@@ -905,13 +962,13 @@ fn apply_title_action(
             title.pending_delete = None;
         }
         TitleAction::OpenNewWorld => {
-            title.enter_new_world(&lifecycle.saves_root.0);
+            title.prepare_new_world(&lifecycle.saves_root.0);
+            menu.goto_page(UiPage::TitleNewWorld, left_held);
         }
         TitleAction::OpenSettings => {
             title.pending_delete = None;
             title.error = None;
-            menu.page = PausePage::Settings;
-            menu.settings_return = SettingsReturn::Title;
+            menu.goto_page(UiPage::Settings, left_held);
         }
         TitleAction::Quit => {
             exit.write(AppExit::Success);
@@ -920,11 +977,12 @@ fn apply_title_action(
             title.focused_field = field;
         }
         TitleAction::CreateAndPlay => {
-            submit_new_world(title, menu, lifecycle);
+            submit_new_world(title, menu, lifecycle, left_held);
         }
         TitleAction::BackToList => {
-            title.page = TitlePage::List;
-            title.error = None;
+            if menu.navigate_back(&mut lifecycle.cam_state, None, left_held) {
+                title.error = None;
+            }
         }
     }
 }
@@ -933,6 +991,7 @@ fn submit_new_world(
     title: &mut TitleState,
     menu: &mut PauseMenuState,
     lifecycle: &mut WorldLifecycleParams,
+    left_held: bool,
 ) {
     let valid_name = match sanitize_world_name(&title.name_input) {
         Ok(name) => name,
@@ -954,18 +1013,18 @@ fn submit_new_world(
             return;
         }
     };
-    if let Err(err) = load_world(&world_dir, menu, lifecycle) {
+    if let Err(err) = load_world(&world_dir, menu, lifecycle, left_held) {
         title.error = Some(err);
         return;
     }
     title.error = None;
-    title.page = TitlePage::List;
 }
 
 fn load_world(
     world_dir: &Path,
     menu: &mut PauseMenuState,
     lifecycle: &mut WorldLifecycleParams,
+    left_held: bool,
 ) -> Result<(), String> {
     if lifecycle.streamer_host.streamer.is_some() {
         release_active_world(lifecycle);
@@ -1017,15 +1076,8 @@ fn load_world(
         .streamer_host
         .install_new(lifecycle.view_config.lod_max, Some(storage), &bound_arc);
 
-    if let Ok(mut window) = lifecycle.primary.single_mut() {
-        enter_playing(menu, &mut lifecycle.cam_state, &mut window);
-    } else {
-        menu.mode = GameMode::Playing;
-        menu.page = PausePage::Main;
-        menu.settings_return = SettingsReturn::Paused;
-        lifecycle.cam_state.cursor_locked = true;
-        lifecycle.cam_state.just_locked_this_frame = true;
-    }
+    let mut win = lifecycle.primary.single_mut().ok();
+    menu.enter_playing(&mut lifecycle.cam_state, win.as_deref_mut(), left_held);
     Ok(())
 }
 
@@ -1033,15 +1085,13 @@ fn unload_world(
     menu: &mut PauseMenuState,
     title: &mut TitleState,
     lifecycle: &mut WorldLifecycleParams,
+    left_held: bool,
 ) {
     let err = release_active_world(lifecycle);
-    menu.mode = GameMode::Title;
-    menu.page = PausePage::Main;
-    menu.settings_return = SettingsReturn::Title;
+    menu.goto_page(UiPage::TitleMain, left_held);
     lifecycle.cam_state.cursor_locked = false;
     lifecycle.cam_state.just_locked_this_frame = false;
 
-    title.page = TitlePage::List;
     title.pending_delete = None;
     title.error = err;
     title.refresh_worlds(&lifecycle.saves_root.0);
@@ -1113,9 +1163,9 @@ fn release_active_world(lifecycle: &mut WorldLifecycleParams) -> Option<String> 
 }
 
 #[inline]
-fn title_action_visible(title: &TitleState, action: TitleAction) -> bool {
-    match title.page {
-        TitlePage::List => match action {
+fn title_action_visible(page: UiPage, title: &TitleState, action: TitleAction) -> bool {
+    match page {
+        UiPage::TitleMain => match action {
             TitleAction::PlayRow(i) | TitleAction::DeleteRow(i) => title.row_world(i).is_some(),
             TitleAction::PrevPage | TitleAction::NextPage => title.worlds.len() > WORLDS_PER_PAGE,
             TitleAction::ConfirmDelete | TitleAction::CancelDelete => {
@@ -1126,117 +1176,131 @@ fn title_action_visible(title: &TitleState, action: TitleAction) -> bool {
                 false
             }
         },
-        TitlePage::NewWorld => matches!(
+        UiPage::TitleNewWorld => matches!(
             action,
             TitleAction::FocusField(_) | TitleAction::CreateAndPlay | TitleAction::BackToList
         ),
+        UiPage::PauseMain | UiPage::Settings => false,
     }
 }
 
-fn sync_title_ui(title: &TitleState, show_title: bool, left_held: bool, ui: &mut TitleUiNodes) {
-    if let Ok(mut vis) = ui.overlay.single_mut() {
-        let next = if show_title {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-        if *vis != next {
-            *vis = next;
-        }
+fn sync_title_ui(
+    menu: &PauseMenuState,
+    title: &TitleState,
+    show_title: bool,
+    left_held: bool,
+    last_route_key: &mut Option<(Option<UiPage>, u64)>,
+    ui: &mut TitleUiNodes,
+) {
+    let active_page = menu.active_page();
+    let route_key = (active_page, menu.nav.route_epoch);
+    let route_changed = *last_route_key != Some(route_key);
+    *last_route_key = Some(route_key);
+
+    if let Ok((mut node, mut vis)) = ui.overlay.single_mut() {
+        set_flex_vis(&mut node, &mut vis, show_title);
     }
 
     for (region, mut node, mut vis) in &mut ui.regions {
         let active = show_title
             && match *region {
-                TitleRegion::ListPage => title.page == TitlePage::List,
-                TitleRegion::NewWorldPage => title.page == TitlePage::NewWorld,
+                TitleRegion::ListPage => active_page == Some(UiPage::TitleMain),
+                TitleRegion::NewWorldPage => active_page == Some(UiPage::TitleNewWorld),
                 TitleRegion::Row(idx) => {
-                    title.page == TitlePage::List && title.row_world(idx).is_some()
+                    active_page == Some(UiPage::TitleMain) && title.row_world(idx).is_some()
                 }
-                TitleRegion::EmptyHint => title.page == TitlePage::List && title.worlds.is_empty(),
+                TitleRegion::EmptyHint => {
+                    active_page == Some(UiPage::TitleMain) && title.worlds.is_empty()
+                }
                 TitleRegion::Pager => {
-                    title.page == TitlePage::List && title.worlds.len() > WORLDS_PER_PAGE
+                    active_page == Some(UiPage::TitleMain) && title.worlds.len() > WORLDS_PER_PAGE
                 }
                 TitleRegion::ConfirmBar => {
-                    title.page == TitlePage::List && title.pending_delete.is_some()
+                    active_page == Some(UiPage::TitleMain) && title.pending_delete.is_some()
                 }
                 TitleRegion::ErrorBanner => title.error.is_some(),
             };
         set_flex_vis(&mut node, &mut vis, active);
     }
 
-    if !show_title {
-        return;
-    }
-
-    for (slot, mut text, mut color) in &mut ui.texts {
-        match *slot {
-            TitleTextSlot::Subtitle => {
-                let target = match title.page {
-                    TitlePage::List => "Select a world or create a new sandbox",
-                    TitlePage::NewWorld => "Create a new world in ./saves/",
-                };
-                set_text(&mut text, target);
-            }
-            TitleTextSlot::RowName(idx) => {
-                if let Some(w) = title.row_world(idx) {
-                    set_text(&mut text, &w.dir_name);
+    if show_title {
+        for (slot, mut text, mut color) in &mut ui.texts {
+            match *slot {
+                TitleTextSlot::Subtitle => {
+                    let target = if active_page == Some(UiPage::TitleNewWorld) {
+                        "Create a new world in ./saves/"
+                    } else {
+                        "Select a world or create a new sandbox"
+                    };
+                    set_text(&mut text, target);
                 }
-            }
-            TitleTextSlot::RowInfo(idx) => {
-                if let Some(w) = title.row_world(idx) {
-                    let info = format!(
-                        "Seed #{:08x} | {} saved chunks",
-                        (w.seed ^ (w.seed >> 32)) as u32,
-                        w.saved_chunks
-                    );
+                TitleTextSlot::RowName(idx) => {
+                    if let Some(w) = title.row_world(idx) {
+                        set_text(&mut text, &w.dir_name);
+                    }
+                }
+                TitleTextSlot::RowInfo(idx) => {
+                    if let Some(w) = title.row_world(idx) {
+                        let info = format!(
+                            "Seed #{:08x} | {} saved chunks",
+                            (w.seed ^ (w.seed >> 32)) as u32,
+                            w.saved_chunks
+                        );
+                        set_text(&mut text, &info);
+                    }
+                }
+                TitleTextSlot::PageInfo => {
+                    let info = format!("Page {} / {}", title.page_index + 1, title.total_pages());
                     set_text(&mut text, &info);
                 }
-            }
-            TitleTextSlot::PageInfo => {
-                let info = format!("Page {} / {}", title.page_index + 1, title.total_pages());
-                set_text(&mut text, &info);
-            }
-            TitleTextSlot::DeletePrompt => {
-                if let Some(ref name) = title.pending_delete {
-                    set_text(&mut text, &format!("Delete \"{name}\"?"));
+                TitleTextSlot::DeletePrompt => {
+                    if let Some(ref name) = title.pending_delete {
+                        set_text(&mut text, &format!("Delete \"{name}\"?"));
+                    }
                 }
-            }
-            TitleTextSlot::NameField => {
-                let focused = title.focused_field == InputField::Name;
-                if focused {
-                    set_text(&mut text, &format!("{}_", title.name_input));
-                    color.0 = TEXT_PRIMARY;
-                } else if title.name_input.is_empty() {
-                    set_text(&mut text, "Enter world name...");
-                    color.0 = TEXT_MUTED;
-                } else {
-                    set_text(&mut text, &title.name_input);
-                    color.0 = TEXT_PRIMARY;
+                TitleTextSlot::NameField => {
+                    let focused = title.focused_field == InputField::Name;
+                    if focused {
+                        set_text(&mut text, &format!("{}_", title.name_input));
+                        color.0 = TEXT_PRIMARY;
+                    } else if title.name_input.is_empty() {
+                        set_text(&mut text, "Enter world name...");
+                        color.0 = TEXT_MUTED;
+                    } else {
+                        set_text(&mut text, &title.name_input);
+                        color.0 = TEXT_PRIMARY;
+                    }
                 }
-            }
-            TitleTextSlot::SeedField => {
-                let focused = title.focused_field == InputField::Seed;
-                if focused {
-                    set_text(&mut text, &format!("{}_", title.seed_input));
-                    color.0 = TEXT_PRIMARY;
-                } else if title.seed_input.is_empty() {
-                    set_text(&mut text, "Random (time-based)");
-                    color.0 = TEXT_MUTED;
-                } else {
-                    set_text(&mut text, &title.seed_input);
-                    color.0 = TEXT_PRIMARY;
+                TitleTextSlot::SeedField => {
+                    let focused = title.focused_field == InputField::Seed;
+                    if focused {
+                        set_text(&mut text, &format!("{}_", title.seed_input));
+                        color.0 = TEXT_PRIMARY;
+                    } else if title.seed_input.is_empty() {
+                        set_text(&mut text, "Random (time-based)");
+                        color.0 = TEXT_MUTED;
+                    } else {
+                        set_text(&mut text, &title.seed_input);
+                        color.0 = TEXT_PRIMARY;
+                    }
                 }
-            }
-            TitleTextSlot::ErrorText => {
-                if let Some(ref err) = title.error {
-                    set_text(&mut text, err);
+                TitleTextSlot::ErrorText => {
+                    if let Some(ref err) = title.error {
+                        set_text(&mut text, err);
+                    }
                 }
             }
         }
     }
 
-    for (btn, rel_cursor, mut bg, mut border, field_box) in &mut ui.buttons {
+    for (btn, mut rel_cursor, mut bg, mut border, field_box) in &mut ui.buttons {
+        let visible = active_page.is_some_and(|p| title_action_visible(p, title, btn.0));
+        if route_changed || !visible {
+            *rel_cursor = RelativeCursorPosition::default();
+        }
+        if !show_title {
+            continue;
+        }
         if let Some(field) = field_box {
             let active = title.focused_field == field.0;
             let next_border = BorderColor::all(if active {
@@ -1252,70 +1316,18 @@ fn sync_title_ui(title: &TitleState, show_title: bool, left_held: bool, ui: &mut
             continue;
         }
 
-        let hovered = title_action_visible(title, btn.0) && rel_cursor.cursor_over;
+        let hovered = visible && rel_cursor.cursor_over;
         let pressed = hovered && left_held;
-        let is_accent = matches!(
-            btn.0,
-            TitleAction::PlayRow(_) | TitleAction::OpenNewWorld | TitleAction::CreateAndPlay
-        );
-        let is_danger = matches!(
-            btn.0,
-            TitleAction::DeleteRow(_) | TitleAction::ConfirmDelete | TitleAction::Quit
-        );
-        let (next_bg, next_border) = if is_danger {
-            if pressed {
-                (BTN_PRESS_BG, QUIT_BORDER)
-            } else if hovered {
-                (QUIT_HOVER_BG, QUIT_BORDER)
-            } else {
-                (QUIT_BG, QUIT_BORDER)
+        let tone = match btn.0 {
+            TitleAction::DeleteRow(_) | TitleAction::ConfirmDelete | TitleAction::Quit => {
+                ButtonTone::Danger
             }
-        } else if is_accent {
-            if pressed {
-                (BTN_PRESS_BG, ACCENT_BORDER)
-            } else if hovered {
-                (ACCENT_HOVER_BG, ACCENT_BORDER)
-            } else {
-                (ACCENT_BG, ACCENT_BORDER)
+            TitleAction::PlayRow(_) | TitleAction::OpenNewWorld | TitleAction::CreateAndPlay => {
+                ButtonTone::Accent
             }
-        } else if pressed {
-            (BTN_PRESS_BG, BTN_HOVER_BORDER)
-        } else if hovered {
-            (BTN_HOVER_BG, BTN_HOVER_BORDER)
-        } else {
-            (BTN_BG, BTN_BORDER)
+            _ => ButtonTone::Normal,
         };
-        if bg.0 != next_bg {
-            bg.0 = next_bg;
-        }
-        let next_border_all = BorderColor::all(next_border);
-        if *border != next_border_all {
-            *border = next_border_all;
-        }
-    }
-}
-
-#[inline]
-fn set_flex_vis(node: &mut Node, vis: &mut Visibility, active: bool) {
-    let next_display = if active { Display::Flex } else { Display::None };
-    let next_vis = if active {
-        Visibility::Inherited
-    } else {
-        Visibility::Hidden
-    };
-    if node.display != next_display {
-        node.display = next_display;
-    }
-    if *vis != next_vis {
-        *vis = next_vis;
-    }
-}
-
-#[inline]
-fn set_text(text: &mut Text, value: &str) {
-    if text.0 != value {
-        text.0.clear();
-        text.0.push_str(value);
+        apply_button_style(tone, hovered, pressed, &mut bg, &mut border);
     }
 }
 
@@ -1337,7 +1349,9 @@ mod tests {
     use crate::camera::CameraPlugin;
     use crate::editing::{CrosshairRoot, EditingPlugin};
     use crate::hud::{HudPanel, HudPlugin};
-    use crate::menu::{MenuAction, MenuPlugin, PauseBackdropCamera};
+    use crate::menu::{
+        BTN_PRESS_BG, GameMode, MenuAction, MenuButton, MenuPlugin, PauseBackdropCamera,
+    };
     use crate::persist::PersistExitPlugin;
     use crate::player::PlayerPlugin;
     use crate::world_sync::WorldSyncPlugin;
@@ -1441,11 +1455,11 @@ mod tests {
             .reset_all();
     }
 
-    fn click_save_and_title(app: &mut App) {
+    fn click_menu(app: &mut App, action: MenuAction) {
         let world = app.world_mut();
-        let mut q = world.query::<(&crate::menu::MenuButton, &mut RelativeCursorPosition)>();
+        let mut q = world.query::<(&MenuButton, &mut RelativeCursorPosition)>();
         for (btn, mut rel) in q.iter_mut(world) {
-            rel.cursor_over = matches!(btn.0, MenuAction::SaveAndTitle);
+            rel.cursor_over = btn.0 == action;
         }
         world
             .resource_mut::<ButtonInput<MouseButton>>()
@@ -1454,6 +1468,62 @@ mod tests {
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
             .reset_all();
+    }
+
+    fn assert_page_exclusivity(app: &mut App, expected: Option<UiPage>) {
+        let world = app.world_mut();
+        let show_title = matches!(expected, Some(UiPage::TitleMain | UiPage::TitleNewWorld));
+        let show_pause = matches!(expected, Some(UiPage::PauseMain | UiPage::Settings));
+        let (title_node, title_vis) = world
+            .query_filtered::<(&Node, &Visibility), With<TitleOverlay>>()
+            .single(world)
+            .unwrap();
+        assert_eq!(
+            title_node.display,
+            if show_title {
+                Display::Flex
+            } else {
+                Display::None
+            }
+        );
+        assert_eq!(
+            *title_vis,
+            if show_title {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            }
+        );
+
+        let mut list_vis_q = world.query::<(&TitleRegion, &Node, &Visibility)>();
+        for (region, node, vis) in list_vis_q.iter(world) {
+            let active_region = match *region {
+                TitleRegion::ListPage => Some(expected == Some(UiPage::TitleMain)),
+                TitleRegion::NewWorldPage => Some(expected == Some(UiPage::TitleNewWorld)),
+                _ => None,
+            };
+            if let Some(active) = active_region {
+                assert_eq!(
+                    node.display,
+                    if active { Display::Flex } else { Display::None }
+                );
+                assert_eq!(
+                    *vis,
+                    if active {
+                        Visibility::Inherited
+                    } else {
+                        Visibility::Hidden
+                    }
+                );
+            }
+        }
+        assert_eq!(
+            show_pause,
+            matches!(
+                world.resource::<PauseMenuState>().active_page(),
+                Some(UiPage::PauseMain | UiPage::Settings)
+            )
+        );
     }
 
     fn press_key(app: &mut App, key: KeyCode) {
@@ -1547,29 +1617,156 @@ mod tests {
             );
         }
 
-        // Title -> Settings -> Back & Esc 准确回到 Title。
+        // Title -> Settings -> Back 按钮 & Esc 均准确回到 TitleMain，且隐藏页保持 Display::None。
         click_title(&mut app, TitleAction::OpenSettings);
         assert_eq!(
             app.world().resource::<PauseMenuState>().mode,
             GameMode::Title
         );
         assert_eq!(
-            app.world().resource::<PauseMenuState>().page,
-            PausePage::Settings
+            app.world().resource::<PauseMenuState>().active_page(),
+            Some(UiPage::Settings)
         );
         assert_eq!(
             app.world().resource::<PauseMenuState>().settings_return,
-            SettingsReturn::Title
+            UiPage::TitleMain
         );
-        press_key(&mut app, KeyCode::Escape);
+        assert_page_exclusivity(&mut app, Some(UiPage::Settings));
+        assert!(
+            app.world_mut()
+                .query::<(&TitleButton, &RelativeCursorPosition)>()
+                .iter(app.world())
+                .all(|(_, rel)| !rel.cursor_over)
+        );
+
+        click_menu(&mut app, MenuAction::Back);
         assert_eq!(
             app.world().resource::<PauseMenuState>().mode,
             GameMode::Title
         );
         assert_eq!(
-            app.world().resource::<PauseMenuState>().page,
-            PausePage::Main
+            app.world().resource::<PauseMenuState>().active_page(),
+            Some(UiPage::TitleMain)
         );
+        assert_page_exclusivity(&mut app, Some(UiPage::TitleMain));
+
+        // 再次进入 Settings 并通过 Esc 返回，再进 NewWorld 通过 Back/Esc 返回，均走同一回退逻辑。
+        click_title(&mut app, TitleAction::OpenSettings);
+        press_key(&mut app, KeyCode::Escape);
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().active_page(),
+            Some(UiPage::TitleMain)
+        );
+        click_title(&mut app, TitleAction::OpenNewWorld);
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().active_page(),
+            Some(UiPage::TitleNewWorld)
+        );
+        assert_page_exclusivity(&mut app, Some(UiPage::TitleNewWorld));
+        click_title(&mut app, TitleAction::BackToList);
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().active_page(),
+            Some(UiPage::TitleMain)
+        );
+        click_title(&mut app, TitleAction::OpenNewWorld);
+        press_key(&mut app, KeyCode::Escape);
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().active_page(),
+            Some(UiPage::TitleMain)
+        );
+    }
+
+    #[test]
+    fn save_and_title_after_play_row_blocks_same_and_next_frame_click_through() {
+        let guard = TempSavesGuard::new("anti_click_through");
+        let base_reg = Arc::clone(&BaseContentRegistry::default().0);
+        world::create_world_dir(&guard.0, "world-1", 42, &base_reg).unwrap();
+        let (mut app, _) = setup_title_test_app(guard.0.clone());
+
+        // 从世界列表 PlayRow(0) 进入世界，再按 Esc 打开暂停菜单。
+        click_title(&mut app, TitleAction::PlayRow(0));
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Playing
+        );
+        assert!(app.world().non_send::<StreamerHost>().streamer.is_some());
+        press_key(&mut app, KeyCode::Escape);
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().active_page(),
+            Some(UiPage::PauseMain)
+        );
+
+        // 1. 同帧穿透防御：Save & Title 与底下 PlayRow(0) 同时处于悬停并触发点击 -> 稳留 TitleMain。
+        {
+            let world = app.world_mut();
+            let mut m_q = world.query::<(&MenuButton, &mut RelativeCursorPosition)>();
+            for (btn, mut rel) in m_q.iter_mut(world) {
+                rel.cursor_over = btn.0 == MenuAction::SaveAndTitle;
+            }
+            let mut t_q = world.query::<(&TitleButton, &mut RelativeCursorPosition)>();
+            for (btn, mut rel) in t_q.iter_mut(world) {
+                rel.cursor_over = btn.0 == TitleAction::PlayRow(0);
+            }
+            world
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .press(MouseButton::Left);
+        }
+        app.update();
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().active_page(),
+            Some(UiPage::TitleMain)
+        );
+        assert!(app.world().non_send::<StreamerHost>().streamer.is_none());
+        assert_page_exclusivity(&mut app, Some(UiPage::TitleMain));
+
+        // 2. 跨帧长按未松防御：左键仍处于按住态且指针落在 PlayRow(0) -> 不触发且不显示按下高亮。
+        {
+            let world = app.world_mut();
+            world.resource_mut::<ButtonInput<MouseButton>>().clear();
+            let mut t_q = world.query::<(&TitleButton, &mut RelativeCursorPosition)>();
+            for (btn, mut rel) in t_q.iter_mut(world) {
+                rel.cursor_over = btn.0 == TitleAction::PlayRow(0);
+            }
+        }
+        app.update();
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().active_page(),
+            Some(UiPage::TitleMain)
+        );
+        assert!(app.world().non_send::<StreamerHost>().streamer.is_none());
+        let play_bg = app
+            .world_mut()
+            .query::<(&TitleButton, &BackgroundColor)>()
+            .iter(app.world())
+            .find(|(btn, _)| btn.0 == TitleAction::PlayRow(0))
+            .unwrap()
+            .1
+            .0;
+        assert_ne!(play_bg, BTN_PRESS_BG);
+
+        // 3. 松开左键当帧仍留在 TitleMain；直到全新按下才进入世界。
+        {
+            let world = app.world_mut();
+            let mut mb = world.resource_mut::<ButtonInput<MouseButton>>();
+            mb.clear();
+            mb.release(MouseButton::Left);
+        }
+        app.update();
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().active_page(),
+            Some(UiPage::TitleMain)
+        );
+        assert!(app.world().non_send::<StreamerHost>().streamer.is_none());
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .reset_all();
+        click_title(&mut app, TitleAction::PlayRow(0));
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Playing
+        );
+        assert!(app.world().non_send::<StreamerHost>().streamer.is_some());
     }
 
     #[test]
@@ -1632,7 +1829,7 @@ mod tests {
 
         // 2. Esc -> Save & Title：断言零实体、零网格、Streamer 为 None，且世界 A 已落盘。
         press_key(&mut app, KeyCode::Escape);
-        click_save_and_title(&mut app);
+        click_menu(&mut app, MenuAction::SaveAndTitle);
 
         {
             let world = app.world_mut();
@@ -1654,8 +1851,8 @@ mod tests {
         // 3. 创建并进入世界 B (seed="b")，断言不含世界 A 的砖块。
         click_title(&mut app, TitleAction::OpenNewWorld);
         assert_eq!(
-            app.world().resource::<TitleState>().page,
-            TitlePage::NewWorld
+            app.world().resource::<PauseMenuState>().active_page(),
+            Some(UiPage::TitleNewWorld)
         );
         click_title(&mut app, TitleAction::FocusField(InputField::Seed));
         assert_eq!(
@@ -1693,7 +1890,7 @@ mod tests {
 
         // 4. Save & Title -> 重开世界 A，断言砖块与保存的 yaw 无损恢复；同时验证删盘二次确认。
         press_key(&mut app, KeyCode::Escape);
-        click_save_and_title(&mut app);
+        click_menu(&mut app, MenuAction::SaveAndTitle);
 
         let row_world2 = app
             .world()
