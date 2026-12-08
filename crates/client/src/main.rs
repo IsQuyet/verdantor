@@ -482,7 +482,7 @@ mod tests {
         assert_eq!(
             interactive.unfocused_mode,
             UpdateMode::Reactive {
-                wait: Duration::from_millis(50),
+                wait: Duration::from_millis(33),
                 react_to_device_events: false,
                 react_to_user_events: true,
                 react_to_window_events: false,
