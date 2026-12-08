@@ -40,6 +40,7 @@ const TEXT_WARN: Color = Color::srgb(0.96, 0.76, 0.38);
 
 const VIEW_DISTANCE_LODS: [u8; 3] = [1, 2, 3];
 const LIVE_PAUSE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+const ECO_PAUSE_FRAME_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameMode {
@@ -130,14 +131,11 @@ pub(crate) const fn interactive_focused_update_mode(
 ) -> UpdateMode {
     match (mode, bg_mode) {
         (GameMode::Playing, _) => UpdateMode::Continuous,
-        (GameMode::Paused, MenuBgMode::Live30Fps) => UpdateMode::Reactive {
-            wait: LIVE_PAUSE_FRAME_INTERVAL,
-            react_to_device_events: false,
-            react_to_user_events: true,
-            react_to_window_events: false,
-        },
+        (GameMode::Paused, MenuBgMode::Live30Fps) => {
+            interactive_unfocused_update_mode(MenuBgMode::Live30Fps)
+        }
         (GameMode::Paused, MenuBgMode::EcoOff) => UpdateMode::Reactive {
-            wait: Duration::from_millis(100),
+            wait: ECO_PAUSE_FRAME_INTERVAL,
             react_to_device_events: false,
             react_to_user_events: true,
             react_to_window_events: true,
@@ -146,9 +144,13 @@ pub(crate) const fn interactive_focused_update_mode(
 }
 
 #[inline]
-pub(crate) const fn interactive_unfocused_update_mode() -> UpdateMode {
+pub(crate) const fn interactive_unfocused_update_mode(bg_mode: MenuBgMode) -> UpdateMode {
+    let wait = match bg_mode {
+        MenuBgMode::Live30Fps => LIVE_PAUSE_FRAME_INTERVAL,
+        MenuBgMode::EcoOff => ECO_PAUSE_FRAME_INTERVAL,
+    };
     UpdateMode::Reactive {
-        wait: Duration::from_millis(50),
+        wait,
         react_to_device_events: false,
         react_to_user_events: true,
         react_to_window_events: false,
@@ -162,7 +164,7 @@ pub(crate) const fn interactive_winit_settings(
 ) -> WinitSettings {
     WinitSettings {
         focused_mode: interactive_focused_update_mode(mode, bg_mode),
-        unfocused_mode: interactive_unfocused_update_mode(),
+        unfocused_mode: interactive_unfocused_update_mode(bg_mode),
     }
 }
 
@@ -769,7 +771,7 @@ fn sync_camera_and_winit_mode(
     targets: &mut RuntimeModeTargets,
 ) {
     let target_focused = interactive_focused_update_mode(menu.mode, menu.bg_mode);
-    let target_unfocused = interactive_unfocused_update_mode();
+    let target_unfocused = interactive_unfocused_update_mode(menu.bg_mode);
     if targets.winit_settings.focused_mode != target_focused {
         targets.winit_settings.focused_mode = target_focused;
     }
@@ -1677,7 +1679,7 @@ mod tests {
         // 触发 HudPlugin Startup 与 PostUpdate UI 目标相机传播。
         app.update();
 
-        // 1. 冷启动默认：Paused + Live30Fps -> FlyCamera 激活且为唯一 UI 默认相机，33ms 限帧。
+        // 1. 冷启动默认：Paused + Live30Fps -> FlyCamera 激活且为唯一 UI 默认相机，focused/unfocused 统一 33ms (w=F)。
         {
             let menu = app.world().resource::<PauseMenuState>();
             assert_eq!(menu.mode, GameMode::Paused);
@@ -1685,14 +1687,19 @@ mod tests {
             let winit = app.world().resource::<WinitSettings>();
             assert_eq!(
                 winit.focused_mode,
-                interactive_focused_update_mode(GameMode::Paused, MenuBgMode::Live30Fps)
+                UpdateMode::Reactive {
+                    wait: Duration::from_millis(33),
+                    react_to_device_events: false,
+                    react_to_user_events: true,
+                    react_to_window_events: false,
+                }
             );
-            assert_eq!(winit.unfocused_mode, interactive_unfocused_update_mode());
+            assert_eq!(winit.unfocused_mode, winit.focused_mode);
         }
         assert_single_active_ui_camera(&mut app, false);
         assert_eq!(menu_bg_text(&mut app), "Live 30 FPS");
 
-        // 2. Settings 中切换到 Eco (Off)：FlyCamera 停用，PauseBackdropCamera 激活并接管 UI。
+        // 2. Settings 中切换到 Eco (Off)：FlyCamera 停用，PauseBackdropCamera 激活并接管 UI，100ms 周期仅失焦关闭 w。
         click_menu_button(&mut app, MenuAction::OpenSettings);
         click_menu_button(&mut app, MenuAction::ToggleMenuBg);
         {
@@ -1703,14 +1710,27 @@ mod tests {
             let winit = app.world().resource::<WinitSettings>();
             assert_eq!(
                 winit.focused_mode,
-                interactive_focused_update_mode(GameMode::Paused, MenuBgMode::EcoOff)
+                UpdateMode::Reactive {
+                    wait: Duration::from_millis(100),
+                    react_to_device_events: false,
+                    react_to_user_events: true,
+                    react_to_window_events: true,
+                }
             );
-            assert_eq!(winit.unfocused_mode, interactive_unfocused_update_mode());
+            assert_eq!(
+                winit.unfocused_mode,
+                UpdateMode::Reactive {
+                    wait: Duration::from_millis(100),
+                    react_to_device_events: false,
+                    react_to_user_events: true,
+                    react_to_window_events: false,
+                }
+            );
         }
         assert_single_active_ui_camera(&mut app, true);
         assert_eq!(menu_bg_text(&mut app), "Eco (Off)");
 
-        // 3. Back -> Resume 进入 Playing：当帧立即恢复 FlyCamera + Continuous，UI 回到 FlyCamera。
+        // 3. Back -> Resume 进入 Playing：当帧立即恢复 FlyCamera + Continuous，失焦复用 EcoOff 的 100ms (w=F)。
         click_menu_button(&mut app, MenuAction::Back);
         click_menu_button(&mut app, MenuAction::Resume);
         {
@@ -1719,7 +1739,10 @@ mod tests {
             assert_eq!(menu.bg_mode, MenuBgMode::EcoOff);
             let winit = app.world().resource::<WinitSettings>();
             assert_eq!(winit.focused_mode, UpdateMode::Continuous);
-            assert_eq!(winit.unfocused_mode, interactive_unfocused_update_mode());
+            assert_eq!(
+                winit.unfocused_mode,
+                interactive_unfocused_update_mode(MenuBgMode::EcoOff)
+            );
             assert!(
                 app.world()
                     .resource::<PauseFramePacer>()
@@ -1739,9 +1762,13 @@ mod tests {
             app.world().resource::<WinitSettings>().focused_mode,
             interactive_focused_update_mode(GameMode::Paused, MenuBgMode::EcoOff)
         );
+        assert_eq!(
+            app.world().resource::<WinitSettings>().unfocused_mode,
+            interactive_unfocused_update_mode(MenuBgMode::EcoOff)
+        );
         assert_single_active_ui_camera(&mut app, true);
 
-        // 5. Settings 中切回 Live 30 FPS：立即恢复 FlyCamera + 33ms 限帧，且失焦仍保持 50ms。
+        // 5. Settings 中切回 Live 30 FPS：立即恢复 FlyCamera + 33ms 限帧，且失焦同步收口至 33ms (w=F)。
         click_menu_button(&mut app, MenuAction::OpenSettings);
         click_menu_button(&mut app, MenuAction::ToggleMenuBg);
         assert_eq!(
@@ -1753,9 +1780,13 @@ mod tests {
             app.world().resource::<WinitSettings>().focused_mode,
             interactive_focused_update_mode(GameMode::Paused, MenuBgMode::Live30Fps)
         );
+        assert_eq!(
+            app.world().resource::<WinitSettings>().unfocused_mode,
+            interactive_unfocused_update_mode(MenuBgMode::Live30Fps)
+        );
         assert_single_active_ui_camera(&mut app, false);
 
-        // 6. 失焦时清空帧率兜底计时器并保持 unfocused 50ms，重聚焦恢复暂停菜单。
+        // 6. 失焦时清空帧率兜底计时器并保持当前背景模式对应的 unfocused 33ms，重聚焦恢复暂停菜单。
         app.world_mut()
             .entity_mut(window_entity)
             .get_mut::<Window>()
@@ -1774,7 +1805,15 @@ mod tests {
         );
         assert_eq!(
             app.world().resource::<WinitSettings>().unfocused_mode,
-            interactive_unfocused_update_mode()
+            interactive_unfocused_update_mode(MenuBgMode::Live30Fps)
+        );
+
+        // 7. 验证 Playing + Live30Fps 的失焦模式直接复用 33ms (w=F)。
+        let playing_live = interactive_winit_settings(GameMode::Playing, MenuBgMode::Live30Fps);
+        assert_eq!(playing_live.focused_mode, UpdateMode::Continuous);
+        assert_eq!(
+            playing_live.unfocused_mode,
+            interactive_unfocused_update_mode(MenuBgMode::Live30Fps)
         );
     }
 
