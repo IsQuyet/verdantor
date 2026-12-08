@@ -1,2 +1,6 @@
 /target/
 /.local/
+/__pycache__/
+*.py[cod]
+/packs/core/textures/*
+!/packs/core/textures/CREDITS.md

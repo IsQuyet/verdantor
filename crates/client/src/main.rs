@@ -5,6 +5,7 @@ mod hud;
 mod material;
 mod menu;
 mod mesh_pack;
+mod pbr_atlas;
 mod persist;
 mod player;
 mod world_sync;
@@ -27,6 +28,7 @@ use crate::editing::{EditState, EditingPlugin};
 use crate::hud::HudPlugin;
 use crate::material::TerrainPlugin;
 use crate::menu::{GameMode, MenuBgMode, MenuPlugin, interactive_winit_settings};
+use crate::pbr_atlas::DEFAULT_MAX_TEXTURE_SIZE;
 use crate::persist::{
     PersistBenchPlugin, PersistExitPlugin, TempWorldDir, open_world_storage, verify_persist_stage_b,
 };
@@ -43,6 +45,7 @@ struct CliOptions {
     bench_speed_mps: Option<f32>,
     world_dir: Option<PathBuf>,
     pack_dir: Option<PathBuf>,
+    texture_size: Option<u32>,
     no_hud: bool,
     vsync: Option<bool>,
 }
@@ -64,6 +67,7 @@ where
     let mut bench_speed_mps = None;
     let mut world_dir = None;
     let mut pack_dir = None;
+    let mut texture_size = None;
     let mut no_hud = false;
     let mut vsync = None;
 
@@ -74,17 +78,18 @@ where
             "--help" | "-h" => {
                 println!(
                     "Verdantor 体素地形客户端\n\
-                     用法: verdantor [--world <dir>] [--pack <dir>] [--radius <chunks>] [--lod-max <0..=3>] [--vsync <on|off>] [--no-hud] [--bench-scene | --bench-edit | --bench-persist] [--speed <mps>]\n\
-                     --world <dir>       持久化世界目录（存在 world.meta 则恢复种子与姿态，否则新建；未传则纯内存零 I/O）\n\
-                     --pack <dir>        覆盖官方内容包目录（默认查找 ./packs/core，不存在则回退内嵌核心包）\n\
-                     --radius <chunks>   基础视距半径（L0 Chunk 数，默认 8；L0-L3 有效半径 1024m）\n\
-                     --lod-max <0..=3>   最大 LOD 层级（默认 3 = L0-L3 1024m，0 = M1 纯 L0）\n\
-                     --vsync <on|off>    垂直同步开关（交互默认 on，--bench-* 默认 off）\n\
-                     --no-hud            启动时默认隐藏调试 HUD（仍可按 F3 切换显隐）\n\
-                     --bench-scene       运行固定路线真实 GPU 基准并输出结构化报告\n\
-                     --bench-edit        运行真机 GPU 编辑端到端延迟与砖墙合批基准\n\
-                     --bench-persist     运行 M4 持久化端到端闭环（GPU 编辑落盘 -> 重启恢复 -> 384m 卸载重载）\n\
-                     --speed <mps>       基准移动阶段飞行速度（m/s，L0-L3 默认 48.0，纯 L0 默认 24.0）"
+                     用法: verdantor [--world <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=3>] [--vsync <on|off>] [--no-hud] [--bench-scene | --bench-edit | --bench-persist] [--speed <mps>]\n\
+                     --world <dir>        持久化世界目录（存在 world.meta 则恢复种子与姿态，否则新建；未传则纯内存零 I/O）\n\
+                     --pack <dir>         覆盖官方内容包目录（默认查找 ./packs/core，不存在则回退内嵌核心包）\n\
+                     --texture-size <px>  覆盖 PBR Texture2DArray 贴图边长（像素，默认自适应贴图尺寸，上限 1024）\n\
+                     --radius <chunks>    基础视距半径（L0 Chunk 数，默认 8；L0-L3 有效半径 1024m）\n\
+                     --lod-max <0..=3>    最大 LOD 层级（默认 3 = L0-L3 1024m，0 = M1 纯 L0）\n\
+                     --vsync <on|off>     垂直同步开关（交互默认 on，--bench-* 默认 off）\n\
+                     --no-hud             启动时默认隐藏调试 HUD（仍可按 F3 切换显隐）\n\
+                     --bench-scene        运行固定路线真实 GPU 基准并输出结构化报告\n\
+                     --bench-edit         运行真机 GPU 编辑端到端延迟与砖墙合批基准\n\
+                     --bench-persist      运行 M4 持久化端到端闭环（GPU 编辑落盘 -> 重启恢复 -> 384m 卸载重载）\n\
+                     --speed <mps>        基准移动阶段飞行速度（m/s，L0-L3 默认 48.0，纯 L0 默认 24.0）"
                 );
                 return Ok(None);
             }
@@ -99,6 +104,19 @@ where
                     return Err("--pack 缺少内容包目录路径参数".to_owned());
                 };
                 pack_dir = Some(PathBuf::from(val.as_ref()));
+            }
+            "--texture-size" => {
+                let Some(val) = args.next() else {
+                    return Err("--texture-size 缺少像素尺寸参数".to_owned());
+                };
+                let parsed: u32 = val
+                    .as_ref()
+                    .parse()
+                    .map_err(|e| format!("--texture-size 参数 '{}' 无效: {e}", val.as_ref()))?;
+                if parsed == 0 || parsed > 4096 {
+                    return Err("--texture-size 必须在 1..=4096 之间".to_owned());
+                }
+                texture_size = Some(parsed);
             }
             "--no-hud" => {
                 no_hud = true;
@@ -183,6 +201,7 @@ where
         bench_speed_mps,
         world_dir,
         pack_dir,
+        texture_size,
         no_hud,
         vsync,
     }))
@@ -342,6 +361,8 @@ fn main() -> ExitCode {
     .add_plugins((
         TerrainPlugin {
             content: Arc::clone(&content),
+            max_texture_size: DEFAULT_MAX_TEXTURE_SIZE,
+            force_texture_size: opts.texture_size,
         },
         WorldSyncPlugin {
             burst_load_budget: is_bench,
@@ -459,9 +480,14 @@ mod tests {
         assert!(parse_args_from(["--vsync"]).is_err());
         assert!(parse_args_from(["--vsync", "adaptive"]).is_err());
 
-        let with_pack = parse_args_from(["--pack", "custom_pack"]).unwrap().unwrap();
+        let with_pack = parse_args_from(["--pack", "custom_pack", "--texture-size", "512"])
+            .unwrap()
+            .unwrap();
         assert_eq!(with_pack.pack_dir, Some(PathBuf::from("custom_pack")));
+        assert_eq!(with_pack.texture_size, Some(512));
         assert!(parse_args_from(["--pack"]).is_err());
+        assert!(parse_args_from(["--texture-size"]).is_err());
+        assert!(parse_args_from(["--texture-size", "0"]).is_err());
     }
 
     #[test]

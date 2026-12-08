@@ -6,7 +6,7 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use voxel::{BlockId, CHUNK_EDGE, ChunkCoord, NaturalId};
 use world::{
-    BLOCK_AIR, BlockDef, CHARACTER_RADIUS, CharacterState, ContentRegistry, TerrainPalette,
+    BLOCK_AIR, CHARACTER_RADIUS, CharacterState, ContentRegistry, MaterialDef, TerrainPalette,
     VOXEL_SIZE_METERS,
 };
 
@@ -55,10 +55,10 @@ impl EditState {
             .map(|p| p.rock)
             .unwrap_or_else(|_| {
                 registry
-                    .naturals()
+                    .materials()
                     .iter()
-                    .find(|d| !d.id.is_empty())
-                    .map_or(NaturalId(0), |d| d.runtime_id)
+                    .find_map(|d| d.natural_id)
+                    .unwrap_or(NaturalId(0))
             });
         Self {
             tool: EditTool::Block,
@@ -71,7 +71,7 @@ impl EditState {
     }
 
     #[must_use]
-    pub fn placeable_blocks(&self) -> &[BlockDef] {
+    pub fn placeable_blocks(&self) -> &[MaterialDef] {
         self.registry.placeable_blocks()
     }
 
@@ -82,7 +82,8 @@ impl EditState {
             return None;
         }
         let def = &blocks[self.block_index % blocks.len()];
-        Some((def.runtime_id, def.display_name.as_str()))
+        let id = def.block_id?;
+        Some((id, def.display_name.as_str()))
     }
 
     #[must_use]
@@ -434,23 +435,18 @@ mod tests {
     }
 
     #[test]
-    fn fourth_block_added_in_blocks_toml_flows_end_to_end_without_rust_changes() {
+    fn fifth_block_added_in_materials_toml_flows_end_to_end_without_rust_changes() {
         let pack_dir = TempPackDir::new("copper");
         fs::write(
             pack_dir.0.join("pack.toml"),
             include_str!("../../../packs/core/pack.toml"),
         )
         .unwrap();
-        fs::write(
-            pack_dir.0.join("materials.toml"),
-            include_str!("../../../packs/core/materials.toml"),
-        )
-        .unwrap();
-        let blocks_with_copper = format!(
-            "{}\n[[blocks]]\nid = \"core:copper\"\ndisplay_name = \"Copper\"\nhardness = 2.5\nbase_color = [0.76, 0.42, 0.22]\nedge_color = [0.35, 0.18, 0.09]\nroughness = 0.45\n",
-            include_str!("../../../packs/core/blocks.toml")
+        let materials_with_copper = format!(
+            "{}\n[[materials]]\nid = \"core:copper\"\ndisplay_name = \"Copper\"\nforms = [\"block\"]\nhardness = 2.5\nbase_color = [0.76, 0.42, 0.22]\nroughness = 0.45\nuv_scale = 1.0\n",
+            include_str!("../../../packs/core/materials.toml")
         );
-        fs::write(pack_dir.0.join("blocks.toml"), blocks_with_copper).unwrap();
+        fs::write(pack_dir.0.join("materials.toml"), materials_with_copper).unwrap();
 
         let registry =
             Arc::new(ContentRegistry::load_from_dir(&pack_dir.0).expect("加载含 copper 内容包"));
@@ -458,19 +454,21 @@ mod tests {
             .block_id_by_name("core:copper")
             .expect("core:copper");
         assert_eq!(copper_id, BlockId(4));
-        assert_eq!(registry.placeable_blocks().len(), 4);
+        assert_eq!(registry.placeable_blocks().len(), 5);
 
-        // 1. 验证 GPU 材质表槽位 4 已按数据填充 core:copper 参数。
+        // 1. 验证统一 GPU 材质表已按数据填充 core:copper 参数并正确映射 BlockId。
         let gpu_ext = TerrainExtension::from_registry(&registry);
-        let gpu_copper = gpu_ext.blocks.entries[usize::from(copper_id.0)];
+        let copper_slot = gpu_ext.slot_map.block_slot(copper_id) as usize;
+        assert_eq!(
+            copper_slot,
+            usize::from(registry.block(copper_id).unwrap().slot)
+        );
+        let gpu_copper = gpu_ext.materials.entries[copper_slot];
         assert_eq!(
             gpu_copper.base_color_roughness,
             Vec4::new(0.76, 0.42, 0.22, 0.45)
         );
-        assert_eq!(
-            gpu_copper.edge_color_flags,
-            Vec4::new(0.35, 0.18, 0.09, 1.0)
-        );
+        assert_eq!(gpu_copper.uv_scale, 1.0);
 
         // 2. 验证 Bevy 交互编辑链路通过数字键 [4] 选块、放置与网格材质编码全链路生效。
         let mut app = App::new();
@@ -541,7 +539,7 @@ mod tests {
             tf.look_at(Vec3::new(8.25, ground_hit.point_m[1], 8.25), Vec3::NEG_Z);
         }
 
-        // 按 Digit4 直接选中第 4 种方块 "Copper"。
+        // 倒数第二位（Digit4）选中新增方块 "Copper"，最后一位（Digit5）为双形态 "Rock"。
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::Digit4);
@@ -577,10 +575,25 @@ mod tests {
             geom.vertices
                 .iter()
                 .any(|v| decode_block_material(v.materials[0]) == Some(copper_id)),
-            "构网顶点必须编码第 4 种方块 copper 的材质 ID"
+            "构网顶点必须编码新增方块 copper 的材质 ID"
         );
 
-        // 顺带验证滚轮在 4 种方块间循环。
+        // 切换到第 5 种方块 "Rock" 后再验证滚轮在 5 种方块间循环。
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Digit5);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        assert_eq!(
+            app.world()
+                .resource::<EditState>()
+                .selected_block()
+                .map(|(_, name)| name),
+            Some("Rock")
+        );
+
         app.world_mut().write_message(MouseWheel {
             unit: MouseScrollUnit::Line,
             x: 0.0,

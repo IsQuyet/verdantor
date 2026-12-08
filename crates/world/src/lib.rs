@@ -18,7 +18,9 @@ pub use collision::{
     BvhNode, CHUNK_SIZE_METERS, CapsuleHit, ChunkCollider, RaycastHit, VOXEL_SIZE_METERS,
     WorldCollider,
 };
-pub use content::{BlockDef, ContentRegistry, MAX_BLOCK_ID, MAX_NATURAL_ID, NaturalDef, PackMeta};
+pub use content::{
+    ContentRegistry, MAX_BLOCK_ID, MAX_NATURAL_ID, MaterialDef, MaterialForm, PackMeta,
+};
 pub use edit::{BLOCK_AIR, EditOutcome};
 pub use lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL};
 pub use storage::{StorageStats, WorldMeta, WorldStorage};

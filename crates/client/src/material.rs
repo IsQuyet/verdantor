@@ -12,9 +12,12 @@ use bevy::render::render_resource::{
     AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
 };
 use bevy::shader::{ShaderDefVal, ShaderRef, load_shader_library};
+#[cfg(test)]
+use voxel::{BlockId, NaturalId};
 use world::ContentRegistry;
 
 use crate::mesh_pack::{ATTRIBUTE_MAT_IDS, ATTRIBUTE_MAT_WEIGHTS};
+use crate::pbr_atlas::{DEFAULT_MAX_TEXTURE_SIZE, PbrLayerAssignment, build_pbr_atlas};
 
 /// GPU 材质参数查找表槽位上限（槽位 `0` 保留为空气/兜底回退）。
 pub const GPU_MATERIAL_SLOTS: usize = 256;
@@ -31,36 +34,36 @@ pub struct TerrainUniform {
     pub world_offset: Vec4,
 }
 
-/// 严格 16-byte 对齐（32 B）的自然材质 GPU 参数条目。
+/// 严格 16-byte 对齐（32 B）的统一物质 GPU 参数条目。
 #[derive(Clone, Copy, Default, Debug, PartialEq, Reflect, ShaderType)]
-pub struct NaturalMaterialParams {
-    /// `xyz = base_color`, `w = roughness`
+pub struct MaterialGpuParams {
+    /// `xyz = base_color`（无反照率贴图时的线性回退基色）, `w = roughness`
     pub base_color_roughness: Vec4,
-    /// `xyz = secondary_color`, `w = detail_scale`
-    pub secondary_color_scale: Vec4,
+    /// 世界空间贴图平铺密度（repeats / meter）
+    pub uv_scale: f32,
+    /// 对应 `Texture2DArray` 层索引（0 = 中性回退层）
+    pub texture_layer: u32,
+    /// 贴图通道掩码（bit0=albedo, bit1=normal, bit2=roughness, bit3=ao）
+    pub map_flags: u32,
+    /// 对齐填充字段（保持结构体步长为 32 B）
+    pub _pad: u32,
 }
 
-/// 严格 16-byte 对齐（32 B）的硬方块 GPU 参数条目。
-#[derive(Clone, Copy, Default, Debug, PartialEq, Reflect, ShaderType)]
-pub struct BlockMaterialParams {
-    /// `xyz = base_color`, `w = roughness`
-    pub base_color_roughness: Vec4,
-    /// `xyz = edge_color`, `w = active_flag (1.0 / 0.0)`
-    pub edge_color_flags: Vec4,
-}
-
-/// 256 槽自然材质参数查找表（8,192 B，一次性上传 GPU）。
+/// 256 槽统一物质参数查找表（8,192 B，一次性上传 GPU）。
 #[derive(Clone, Copy, Debug, PartialEq, Reflect, ShaderType)]
 #[reflect(opaque)]
-pub struct NaturalMaterialTable {
-    pub entries: [NaturalMaterialParams; GPU_MATERIAL_SLOTS],
+pub struct MaterialTable {
+    pub entries: [MaterialGpuParams; GPU_MATERIAL_SLOTS],
 }
 
-impl Default for NaturalMaterialTable {
+impl Default for MaterialTable {
     fn default() -> Self {
-        let fallback = NaturalMaterialParams {
-            base_color_roughness: Vec4::new(0.45, 0.45, 0.45, 0.92),
-            secondary_color_scale: Vec4::new(0.36, 0.36, 0.36, 0.50),
+        let fallback = MaterialGpuParams {
+            base_color_roughness: Vec4::new(0.45, 0.45, 0.45, 0.90),
+            uv_scale: 0.5,
+            texture_layer: 0,
+            map_flags: 0,
+            _pad: 0,
         };
         Self {
             entries: [fallback; GPU_MATERIAL_SLOTS],
@@ -68,88 +71,138 @@ impl Default for NaturalMaterialTable {
     }
 }
 
-/// 256 槽硬方块参数查找表（8,192 B，一次性上传 GPU）。
+/// 自然形态 ID (`0..=255`) 与硬方块 ID (`0..=255`) 到统一 `MaterialTable` 槽位的扁平查找表。
+/// 使用 `[UVec4; 64]` 打包 256 个 `u32`（每张 1,024 B），满足 WGSL `var<uniform>` 数组 16-byte 步长要求。
 #[derive(Clone, Copy, Debug, PartialEq, Reflect, ShaderType)]
 #[reflect(opaque)]
-pub struct BlockMaterialTable {
-    pub entries: [BlockMaterialParams; GPU_MATERIAL_SLOTS],
+pub struct MaterialSlotMap {
+    pub natural_to_slot: [UVec4; GPU_MATERIAL_SLOTS / 4],
+    pub block_to_slot: [UVec4; GPU_MATERIAL_SLOTS / 4],
 }
 
-impl Default for BlockMaterialTable {
+impl Default for MaterialSlotMap {
     fn default() -> Self {
-        let fallback = BlockMaterialParams {
-            base_color_roughness: Vec4::new(0.55, 0.52, 0.48, 0.85),
-            edge_color_flags: Vec4::new(0.25, 0.24, 0.22, 0.0),
-        };
         Self {
-            entries: [fallback; GPU_MATERIAL_SLOTS],
+            natural_to_slot: [UVec4::ZERO; GPU_MATERIAL_SLOTS / 4],
+            block_to_slot: [UVec4::ZERO; GPU_MATERIAL_SLOTS / 4],
         }
     }
 }
 
-/// 极简地形材质扩展：全局世界锚点偏移 + 启动期一次性上传的自然/硬方块查找表。
+impl MaterialSlotMap {
+    #[inline]
+    fn set_entry(table: &mut [UVec4; GPU_MATERIAL_SLOTS / 4], id: u16, slot: u16) {
+        let idx = usize::from(id);
+        if idx >= GPU_MATERIAL_SLOTS {
+            return;
+        }
+        table[idx >> 2][idx & 3] = u32::from(slot);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    fn get_entry(table: &[UVec4; GPU_MATERIAL_SLOTS / 4], id: u16) -> u32 {
+        let idx = usize::from(id);
+        if idx >= GPU_MATERIAL_SLOTS {
+            return 0;
+        }
+        table[idx >> 2][idx & 3]
+    }
+
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub fn natural_slot(&self, id: NaturalId) -> u32 {
+        Self::get_entry(&self.natural_to_slot, id.0)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub fn block_slot(&self, id: BlockId) -> u32 {
+        Self::get_entry(&self.block_to_slot, id.0)
+    }
+}
+
+/// 统一物质 PBR 地形材质扩展：世界锚点偏移 + 统一参数查找表 + ID 槽位映射 + 三套 `Texture2DArray`。
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
 pub struct TerrainExtension {
     #[uniform(100)]
     pub uniform: TerrainUniform,
     #[uniform(101)]
-    pub naturals: NaturalMaterialTable,
+    pub materials: MaterialTable,
     #[uniform(102)]
-    pub blocks: BlockMaterialTable,
+    pub slot_map: MaterialSlotMap,
+    #[texture(103, dimension = "2d_array")]
+    #[sampler(104)]
+    pub albedo_array: Handle<Image>,
+    #[texture(105, dimension = "2d_array")]
+    pub normal_array: Handle<Image>,
+    #[texture(107, dimension = "2d_array")]
+    pub orm_array: Handle<Image>,
 }
 
 impl TerrainExtension {
-    /// 从已绑定世界调色板的 [`ContentRegistry`] 一次性烘焙 GPU 材质查找表。
+    /// 仅根据 [`ContentRegistry`] 烘焙 GPU 统一材质表（无真实 GPU 纹理句柄，适用于纯数据/单元测试）。
+    #[cfg(test)]
     #[must_use]
     pub fn from_registry(registry: &ContentRegistry) -> Self {
-        let mut naturals = NaturalMaterialTable::default();
-        for def in registry.naturals() {
-            let slot = usize::from(def.runtime_id.0);
-            if slot == 0 || slot >= GPU_MATERIAL_SLOTS || def.id.is_empty() {
-                continue;
-            }
-            naturals.entries[slot] = NaturalMaterialParams {
-                base_color_roughness: Vec4::new(
-                    def.base_color[0],
-                    def.base_color[1],
-                    def.base_color[2],
-                    def.roughness,
-                ),
-                secondary_color_scale: Vec4::new(
-                    def.secondary_color[0],
-                    def.secondary_color[1],
-                    def.secondary_color[2],
-                    def.detail_scale,
-                ),
-            };
-        }
+        Self::from_registry_with_atlas(
+            registry,
+            &[],
+            Handle::default(),
+            Handle::default(),
+            Handle::default(),
+        )
+    }
 
-        let mut blocks = BlockMaterialTable::default();
-        for def in registry.blocks() {
-            let slot = usize::from(def.runtime_id.0);
+    /// 从已绑定世界调色板的 [`ContentRegistry`] 与 `pbr_atlas` 层分配结果一次性烘焙 GPU 材质查找表。
+    #[must_use]
+    pub fn from_registry_with_atlas(
+        registry: &ContentRegistry,
+        atlas_slots: &[PbrLayerAssignment],
+        albedo_array: Handle<Image>,
+        normal_array: Handle<Image>,
+        orm_array: Handle<Image>,
+    ) -> Self {
+        let mut materials = MaterialTable::default();
+        let mut slot_map = MaterialSlotMap::default();
+
+        for def in registry.materials() {
+            let slot = usize::from(def.slot);
             if slot == 0 || slot >= GPU_MATERIAL_SLOTS || def.id.is_empty() {
                 continue;
             }
-            blocks.entries[slot] = BlockMaterialParams {
+            let assign = atlas_slots.get(slot).copied().unwrap_or_default();
+            materials.entries[slot] = MaterialGpuParams {
                 base_color_roughness: Vec4::new(
                     def.base_color[0],
                     def.base_color[1],
                     def.base_color[2],
                     def.roughness,
                 ),
-                edge_color_flags: Vec4::new(
-                    def.edge_color[0],
-                    def.edge_color[1],
-                    def.edge_color[2],
-                    1.0,
-                ),
+                uv_scale: def.uv_scale,
+                texture_layer: assign.texture_layer,
+                map_flags: assign.map_flags,
+                _pad: 0,
             };
+
+            if let Some(nat_id) = def.natural_id {
+                MaterialSlotMap::set_entry(&mut slot_map.natural_to_slot, nat_id.0, def.slot);
+            }
+            if let Some(blk_id) = def.block_id {
+                MaterialSlotMap::set_entry(&mut slot_map.block_to_slot, blk_id.0, def.slot);
+            }
         }
 
         Self {
             uniform: TerrainUniform::default(),
-            naturals,
-            blocks,
+            materials,
+            slot_map,
+            albedo_array,
+            normal_array,
+            orm_array,
         }
     }
 }
@@ -190,15 +243,19 @@ fn terrain_shader() -> ShaderRef {
     )
 }
 
-/// 注册单一全局地形材质插件与内嵌着色器。
+/// 注册单一全局地形 PBR 材质插件、内嵌着色器与启动期 `Texture2DArray` 资产打包。
 pub struct TerrainPlugin {
     pub content: Arc<ContentRegistry>,
+    pub max_texture_size: u32,
+    pub force_texture_size: Option<u32>,
 }
 
 impl Default for TerrainPlugin {
     fn default() -> Self {
         Self {
             content: Arc::new(ContentRegistry::builtin_core().clone()),
+            max_texture_size: DEFAULT_MAX_TEXTURE_SIZE,
+            force_texture_size: None,
         }
     }
 }
@@ -208,7 +265,28 @@ impl Plugin for TerrainPlugin {
         load_shader_library!(app, "terrain.wesl");
         app.add_plugins(MaterialPlugin::<TerrainMaterial>::default());
 
-        let extension = TerrainExtension::from_registry(&self.content);
+        let atlas = build_pbr_atlas(
+            &self.content,
+            self.max_texture_size,
+            self.force_texture_size,
+        );
+        let atlas_stats = atlas.stats;
+        let (albedo_handle, normal_handle, orm_handle) = {
+            let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+            (
+                images.add(atlas.albedo_array),
+                images.add(atlas.normal_array),
+                images.add(atlas.orm_array),
+            )
+        };
+
+        let extension = TerrainExtension::from_registry_with_atlas(
+            &self.content,
+            &atlas.slots,
+            albedo_handle,
+            normal_handle,
+            orm_handle,
+        );
         let material = app
             .world_mut()
             .resource_mut::<Assets<TerrainMaterial>>()
@@ -221,6 +299,7 @@ impl Plugin for TerrainPlugin {
                 extension,
             });
         app.insert_resource(SharedTerrainMaterial(material));
+        app.insert_resource(atlas_stats);
     }
 }
 
@@ -232,32 +311,30 @@ mod tests {
 
     #[test]
     fn gpu_material_tables_match_wgsl_16_byte_alignment_and_sizes() {
-        assert_eq!(std::mem::size_of::<NaturalMaterialParams>(), 32);
-        assert_eq!(std::mem::align_of::<NaturalMaterialParams>(), 16);
-        assert_eq!(NaturalMaterialParams::SHADER_SIZE.get(), 32);
-        assert_eq!(NaturalMaterialParams::METADATA.alignment().get(), 16);
+        assert_eq!(std::mem::size_of::<MaterialGpuParams>(), 32);
+        assert_eq!(std::mem::align_of::<MaterialGpuParams>(), 16);
+        assert_eq!(MaterialGpuParams::SHADER_SIZE.get(), 32);
+        assert_eq!(MaterialGpuParams::METADATA.alignment().get(), 16);
 
-        assert_eq!(std::mem::size_of::<BlockMaterialParams>(), 32);
-        assert_eq!(std::mem::align_of::<BlockMaterialParams>(), 16);
-        assert_eq!(BlockMaterialParams::SHADER_SIZE.get(), 32);
-        assert_eq!(BlockMaterialParams::METADATA.alignment().get(), 16);
+        assert_eq!(std::mem::size_of::<MaterialTable>(), 32 * 256);
+        assert_eq!(MaterialTable::SHADER_SIZE.get(), 32 * 256);
+        assert_eq!(MaterialTable::METADATA.alignment().get(), 16);
 
-        assert_eq!(std::mem::size_of::<NaturalMaterialTable>(), 32 * 256);
-        assert_eq!(NaturalMaterialTable::SHADER_SIZE.get(), 32 * 256);
-        assert_eq!(NaturalMaterialTable::METADATA.alignment().get(), 16);
-
-        assert_eq!(std::mem::size_of::<BlockMaterialTable>(), 32 * 256);
-        assert_eq!(BlockMaterialTable::SHADER_SIZE.get(), 32 * 256);
-        assert_eq!(BlockMaterialTable::METADATA.alignment().get(), 16);
+        assert_eq!(std::mem::size_of::<MaterialSlotMap>(), 2 * 16 * 64);
+        assert_eq!(MaterialSlotMap::SHADER_SIZE.get(), 2 * 16 * 64);
+        assert_eq!(MaterialSlotMap::METADATA.alignment().get(), 16);
     }
 
     #[test]
-    fn terrain_extension_populates_gpu_slots_from_registry() {
+    fn terrain_extension_populates_unified_gpu_slots_and_shares_dual_form_slot() {
         let reg = ContentRegistry::builtin_core();
         let ext = TerrainExtension::from_registry(reg);
+
         let grass = reg.natural_id_by_name("core:grass").unwrap();
         let grass_def = reg.natural(grass).unwrap();
-        let gpu_grass = ext.naturals.entries[usize::from(grass.0)];
+        let grass_slot = ext.slot_map.natural_slot(grass) as usize;
+        assert_eq!(grass_slot, usize::from(grass_def.slot));
+        let gpu_grass = ext.materials.entries[grass_slot];
         assert_eq!(
             gpu_grass.base_color_roughness,
             Vec4::new(
@@ -267,19 +344,13 @@ mod tests {
                 grass_def.roughness,
             )
         );
-        assert_eq!(
-            gpu_grass.secondary_color_scale,
-            Vec4::new(
-                grass_def.secondary_color[0],
-                grass_def.secondary_color[1],
-                grass_def.secondary_color[2],
-                grass_def.detail_scale,
-            )
-        );
+        assert_eq!(gpu_grass.uv_scale, grass_def.uv_scale);
 
         let wood = reg.block_id_by_name("core:wood").unwrap();
         let wood_def = reg.block(wood).unwrap();
-        let gpu_wood = ext.blocks.entries[usize::from(wood.0)];
+        let wood_slot = ext.slot_map.block_slot(wood) as usize;
+        assert_eq!(wood_slot, usize::from(wood_def.slot));
+        let gpu_wood = ext.materials.entries[wood_slot];
         assert_eq!(
             gpu_wood.base_color_roughness,
             Vec4::new(
@@ -289,14 +360,42 @@ mod tests {
                 wood_def.roughness,
             )
         );
+
+        // 双形态物质 core:rock 在自然地形与硬方块中必须映射至同一统一 GPU 材质表槽位。
+        let rock_nat = reg.natural_id_by_name("core:rock").unwrap();
+        let rock_blk = reg.block_id_by_name("core:rock").unwrap();
+        let rock_nat_slot = ext.slot_map.natural_slot(rock_nat);
+        let rock_blk_slot = ext.slot_map.block_slot(rock_blk);
+        assert_ne!(rock_nat_slot, 0);
+        assert_eq!(rock_nat_slot, rock_blk_slot);
         assert_eq!(
-            gpu_wood.edge_color_flags,
-            Vec4::new(
-                wood_def.edge_color[0],
-                wood_def.edge_color[1],
-                wood_def.edge_color[2],
-                1.0,
-            )
+            rock_nat_slot as usize,
+            usize::from(reg.material_by_name("core:rock").unwrap().slot)
         );
+    }
+
+    #[test]
+    fn terrain_wesl_contains_no_hardcoded_material_id_branches() {
+        let shader = include_str!("terrain.wesl");
+        for forbidden in [
+            "core:",
+            "secondary_color",
+            "edge_color",
+            "detail_scale",
+            "== 1u",
+            "== 2u",
+            "== 3u",
+            "== 4u",
+            "== 5u",
+            "== 6u",
+            "== 7u",
+            "natural_materials",
+            "block_materials",
+        ] {
+            assert!(
+                !shader.contains(forbidden),
+                "terrain.wesl 不得包含硬编码业务标识或废弃调试字段 '{forbidden}'"
+            );
+        }
     }
 }

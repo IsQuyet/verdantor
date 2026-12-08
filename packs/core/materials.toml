@@ -1,43 +1,97 @@
 [[materials]]
 id = "core:grass"
 display_name = "Grass"
+forms = ["natural"]
 hardness = 0.6
 diggable = true
 base_color = [0.23, 0.40, 0.13]
-secondary_color = [0.27, 0.23, 0.13]
 roughness = 0.86
-detail_scale = 0.45
-texture = ""
+uv_scale = 0.5
+albedo = "textures/grass_albedo.jpg"
+normal = "textures/grass_normal.jpg"
+roughness_map = "textures/grass_roughness.jpg"
+ao_map = "textures/grass_ao.jpg"
 
 [[materials]]
 id = "core:soil"
 display_name = "Soil"
+forms = ["natural"]
 hardness = 0.8
 diggable = true
 base_color = [0.24, 0.16, 0.10]
-secondary_color = [0.34, 0.24, 0.15]
 roughness = 0.94
-detail_scale = 0.65
-texture = ""
+uv_scale = 0.5
+albedo = "textures/soil_albedo.jpg"
+normal = "textures/soil_normal.jpg"
+roughness_map = "textures/soil_roughness.jpg"
+ao_map = "textures/soil_ao.jpg"
 
 [[materials]]
 id = "core:rock"
 display_name = "Rock"
+forms = ["natural", "block"]
 hardness = 2.5
 diggable = true
 base_color = [0.29, 0.30, 0.32]
-secondary_color = [0.42, 0.43, 0.45]
 roughness = 0.78
-detail_scale = 0.40
-texture = ""
+uv_scale = 0.5
+albedo = "textures/rock_albedo.jpg"
+normal = "textures/rock_normal.jpg"
+roughness_map = "textures/rock_roughness.jpg"
+ao_map = "textures/rock_ao.jpg"
 
 [[materials]]
 id = "core:sand"
 display_name = "Sand"
+forms = ["natural"]
 hardness = 0.5
 diggable = true
 base_color = [0.68, 0.60, 0.42]
-secondary_color = [0.78, 0.70, 0.50]
 roughness = 0.90
-detail_scale = 0.30
-texture = ""
+uv_scale = 0.5
+albedo = "textures/sand_albedo.jpg"
+normal = "textures/sand_normal.jpg"
+roughness_map = "textures/sand_roughness.jpg"
+ao_map = "textures/sand_ao.jpg"
+
+[[materials]]
+id = "core:brick"
+display_name = "Brick"
+forms = ["block"]
+hardness = 2.0
+diggable = true
+base_color = [0.47, 0.15, 0.08]
+roughness = 0.84
+uv_scale = 1.0
+albedo = "textures/brick_albedo.jpg"
+normal = "textures/brick_normal.jpg"
+roughness_map = "textures/brick_roughness.jpg"
+ao_map = "textures/brick_ao.jpg"
+
+[[materials]]
+id = "core:stone"
+display_name = "Stone"
+forms = ["block"]
+hardness = 3.0
+diggable = true
+base_color = [0.40, 0.43, 0.47]
+roughness = 0.78
+uv_scale = 1.0
+albedo = "textures/stone_albedo.jpg"
+normal = "textures/stone_normal.jpg"
+roughness_map = "textures/stone_roughness.jpg"
+ao_map = "textures/stone_ao.jpg"
+
+[[materials]]
+id = "core:wood"
+display_name = "Wood"
+forms = ["block"]
+hardness = 1.5
+diggable = true
+base_color = [0.44, 0.26, 0.12]
+roughness = 0.74
+uv_scale = 1.0
+albedo = "textures/wood_albedo.jpg"
+normal = "textures/wood_normal.jpg"
+roughness_map = "textures/wood_roughness.jpg"
+ao_map = "textures/wood_ao.jpg"
