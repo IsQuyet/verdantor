@@ -5,7 +5,7 @@ use bevy::prelude::*;
 use bevy::text::FontSize;
 
 use crate::camera::{CameraState, ClientStep, FlyCamera, ViewConfig};
-use crate::editing::{EditState, EditTool};
+use crate::editing::EditState;
 use crate::player::{MoveMode, PlayerState};
 use crate::world_sync::{SharedRenderTelemetry, WorldSyncState};
 
@@ -161,22 +161,14 @@ fn update_hud(
         MoveMode::Walk if sources.player.character.grounded => "Walk [Grounded]",
         MoveMode::Walk => "Walk [Air]",
     };
-    let _ = write!(
+    let _ = writeln!(
         hud.buffer,
-        "Pos: ({:.1}, {:.1}, {:.1}) | Mode: {mode_str} | Tool: ",
-        pos[0], pos[1], pos[2],
+        "Pos: ({:.1}, {:.1}, {:.1}) | Mode: {mode_str} | Held: {}",
+        pos[0],
+        pos[1],
+        pos[2],
+        sources.edit.held_label(),
     );
-    let _ = match sources.edit.tool {
-        EditTool::Block => match sources.edit.selected_block() {
-            Some((_, name)) => writeln!(hud.buffer, "Build [{name}]"),
-            None => writeln!(hud.buffer, "Build [None]"),
-        },
-        EditTool::Sculpt => writeln!(
-            hud.buffer,
-            "Sculpt ({:.1}m)",
-            sources.edit.sculpt_radius_m()
-        ),
-    };
 
     let _ = writeln!(
         hud.buffer,
@@ -206,7 +198,7 @@ fn update_hud(
 
     let _ = write!(
         hud.buffer,
-        "Keys: [F3] HUD | [F] Walk/Fly | [Tab] Tool | [1-9/Q/E] Block | [LMB/RMB] Edit | [Esc] Pause"
+        "Keys: [F3] HUD | [F] Walk/Fly | [LMB] Break | [RMB] Place | [1-9/Q/E/Wheel] Select | [Esc] Pause"
     );
     text.0.clone_from(&hud.buffer);
 }

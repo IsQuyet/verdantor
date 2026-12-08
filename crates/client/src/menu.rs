@@ -1091,7 +1091,7 @@ mod tests {
 
     use super::*;
     use crate::camera::{CameraPlugin, FlyCamera};
-    use crate::editing::{CrosshairRoot, EditState, EditTool, EditingPlugin};
+    use crate::editing::{CrosshairRoot, EditState, EditingPlugin};
     use crate::hud::HudPlugin;
     use crate::material::{SharedTerrainMaterial, TerrainMaterial};
     use crate::persist::{PersistExitPlugin, TempWorldDir, open_world_storage};
@@ -1281,8 +1281,8 @@ mod tests {
 
         assert_eq!(app.world().resource::<PlayerState>().mode, MoveMode::Fly);
         let edit_state = app.world().resource::<EditState>();
-        assert_eq!(edit_state.tool, EditTool::Block);
-        assert_eq!(edit_state.block_index, 0);
+        assert_eq!(edit_state.selected_index, 0);
+        assert_eq!(edit_state.mining.progress, 0.0);
         assert!(edit_state.last_edit_ms.is_none());
         let crosshair_vis = *app
             .world_mut()
