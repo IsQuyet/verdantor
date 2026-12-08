@@ -1,15 +1,21 @@
-use bevy::app::AppExit;
+use std::time::{Duration, Instant};
+
+use bevy::app::{AppExit, OnAppExitSystems};
+use bevy::camera::ClearColorConfig;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
+use bevy::render::view::Msaa;
 use bevy::text::FontSize;
 use bevy::ui::RelativeCursorPosition;
 use bevy::window::{CursorOptions, PresentMode, PrimaryWindow, WindowFocused};
+use bevy::winit::{UpdateMode, WinitSettings};
 
 use crate::camera::{
-    CameraState, ClientStep, DEFAULT_LOOK_SENSITIVITY, ViewConfig, apply_cursor_lock,
+    CameraState, ClientStep, DEFAULT_LOOK_SENSITIVITY, FlyCamera, ViewConfig, apply_cursor_lock,
 };
 
 const OVERLAY_BG: Color = Color::srgba(0.03, 0.05, 0.09, 0.64);
+const BACKDROP_BG: Color = Color::srgb(0.06, 0.09, 0.14);
 const CARD_BG: Color = Color::srgba(0.08, 0.11, 0.16, 0.94);
 const CARD_BORDER: Color = Color::srgba(0.32, 0.45, 0.62, 0.78);
 const ROW_BG: Color = Color::srgba(0.11, 0.15, 0.21, 0.85);
@@ -33,6 +39,7 @@ const TEXT_MUTED: Color = Color::srgb(0.72, 0.79, 0.88);
 const TEXT_WARN: Color = Color::srgb(0.96, 0.76, 0.38);
 
 const VIEW_DISTANCE_LODS: [u8; 3] = [1, 2, 3];
+const LIVE_PAUSE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameMode {
@@ -46,10 +53,21 @@ pub enum PausePage {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MenuBgMode {
+    #[default]
+    Live30Fps,
+    EcoOff,
+}
+
+#[derive(Component)]
+pub struct PauseBackdropCamera;
+
 #[derive(Resource, Debug, Clone, Copy, PartialEq)]
 pub struct PauseMenuState {
     pub mode: GameMode,
     pub page: PausePage,
+    pub bg_mode: MenuBgMode,
     pub window_unfocused: bool,
     pub prev_window_focused: bool,
     pub sensitivity_scale: f32,
@@ -60,6 +78,7 @@ impl Default for PauseMenuState {
         Self {
             mode: GameMode::Paused,
             page: PausePage::Main,
+            bg_mode: MenuBgMode::Live30Fps,
             window_unfocused: false,
             prev_window_focused: true,
             sensitivity_scale: 1.0,
@@ -78,12 +97,82 @@ impl PauseMenuState {
     }
 }
 
+#[derive(Resource, Default, Debug, Clone, Copy)]
+struct PauseFramePacer {
+    last_frame_end: Option<Instant>,
+}
+
+impl PauseFramePacer {
+    fn next_sleep(&mut self, should_cap: bool, now: Instant) -> Option<Duration> {
+        if !should_cap {
+            self.last_frame_end = None;
+            return None;
+        }
+        if let Some(prev_end) = self.last_frame_end {
+            let elapsed = now.saturating_duration_since(prev_end);
+            if elapsed < LIVE_PAUSE_FRAME_INTERVAL {
+                return Some(LIVE_PAUSE_FRAME_INTERVAL - elapsed);
+            }
+        }
+        self.last_frame_end = Some(now);
+        None
+    }
+
+    fn mark_frame_end(&mut self, now: Instant) {
+        self.last_frame_end = Some(now);
+    }
+}
+
+#[inline]
+pub(crate) const fn interactive_focused_update_mode(
+    mode: GameMode,
+    bg_mode: MenuBgMode,
+) -> UpdateMode {
+    match (mode, bg_mode) {
+        (GameMode::Playing, _) => UpdateMode::Continuous,
+        (GameMode::Paused, MenuBgMode::Live30Fps) => UpdateMode::Reactive {
+            wait: LIVE_PAUSE_FRAME_INTERVAL,
+            react_to_device_events: false,
+            react_to_user_events: true,
+            react_to_window_events: false,
+        },
+        (GameMode::Paused, MenuBgMode::EcoOff) => UpdateMode::Reactive {
+            wait: Duration::from_millis(100),
+            react_to_device_events: false,
+            react_to_user_events: true,
+            react_to_window_events: true,
+        },
+    }
+}
+
+#[inline]
+pub(crate) const fn interactive_unfocused_update_mode() -> UpdateMode {
+    UpdateMode::Reactive {
+        wait: Duration::from_millis(50),
+        react_to_device_events: false,
+        react_to_user_events: true,
+        react_to_window_events: false,
+    }
+}
+
+#[inline]
+pub(crate) const fn interactive_winit_settings(
+    mode: GameMode,
+    bg_mode: MenuBgMode,
+) -> WinitSettings {
+    WinitSettings {
+        focused_mode: interactive_focused_update_mode(mode, bg_mode),
+        unfocused_mode: interactive_unfocused_update_mode(),
+    }
+}
+
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MenuAction {
     Resume,
     OpenSettings,
     SaveAndQuit,
     ToggleVsync,
+    ToggleMenuBg,
     SensitivityDown,
     SensitivityUp,
     ViewDistance(u8),
@@ -104,6 +193,7 @@ enum MenuTextSlot {
     Title,
     Subtitle,
     Vsync,
+    MenuBg,
     Sensitivity,
     ViewDist,
     ViewOption(u8),
@@ -117,8 +207,12 @@ pub struct MenuPlugin;
 impl Plugin for MenuPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PauseMenuState>()
+            .init_resource::<PauseFramePacer>()
+            .init_resource::<WinitSettings>()
             .add_systems(Startup, spawn_pause_menu)
-            .add_systems(Update, drive_pause_menu.in_set(ClientStep::Menu));
+            .add_systems(PostStartup, sync_initial_runtime_mode)
+            .add_systems(Update, drive_pause_menu.in_set(ClientStep::Menu))
+            .add_systems(Last, pace_live_pause_frames.after(OnAppExitSystems));
     }
 }
 
@@ -145,6 +239,18 @@ fn spawn_pause_menu(
             TEXT_MUTED,
         )
     };
+
+    commands.spawn((
+        PauseBackdropCamera,
+        Camera2d,
+        Msaa::Off,
+        Camera {
+            order: 1,
+            is_active: false,
+            clear_color: ClearColorConfig::Custom(BACKDROP_BG),
+            ..default()
+        },
+    ));
 
     commands
         .spawn((
@@ -259,6 +365,17 @@ fn spawn_pause_menu(
                             MenuAction::ToggleVsync,
                             Val::Px(88.0),
                             MenuTextSlot::Vsync,
+                        );
+                    });
+
+                    // Menu 3D Background row
+                    spawn_setting_row(settings, "Menu 3D Bg", |row| {
+                        spawn_compact_button(
+                            row,
+                            menu_bg_label(menu.bg_mode),
+                            MenuAction::ToggleMenuBg,
+                            Val::Px(120.0),
+                            MenuTextSlot::MenuBg,
                         );
                     });
 
@@ -478,6 +595,26 @@ struct MenuNodes<'w, 's> {
     buttons: MenuButtonQuery<'w, 's>,
 }
 
+type FlyCameraQuery<'w, 's> = Query<
+    'w,
+    's,
+    (Entity, &'static mut Camera, Has<IsDefaultUiCamera>),
+    (With<FlyCamera>, Without<PauseBackdropCamera>),
+>;
+type BackdropCameraQuery<'w, 's> = Query<
+    'w,
+    's,
+    (Entity, &'static mut Camera, Has<IsDefaultUiCamera>),
+    (With<PauseBackdropCamera>, Without<FlyCamera>),
+>;
+
+#[derive(SystemParam)]
+struct RuntimeModeTargets<'w, 's> {
+    winit_settings: ResMut<'w, WinitSettings>,
+    fly_cam: FlyCameraQuery<'w, 's>,
+    backdrop_cam: BackdropCameraQuery<'w, 's>,
+}
+
 #[inline]
 const fn page_matches(page: PausePage, action: MenuAction) -> bool {
     match page {
@@ -488,6 +625,7 @@ const fn page_matches(page: PausePage, action: MenuAction) -> bool {
         PausePage::Settings => matches!(
             action,
             MenuAction::ToggleVsync
+                | MenuAction::ToggleMenuBg
                 | MenuAction::SensitivityDown
                 | MenuAction::SensitivityUp
                 | MenuAction::ViewDistance(_)
@@ -496,11 +634,24 @@ const fn page_matches(page: PausePage, action: MenuAction) -> bool {
     }
 }
 
+fn sync_initial_runtime_mode(
+    mut commands: Commands,
+    cam_state: Res<CameraState>,
+    menu: Res<PauseMenuState>,
+    mut targets: RuntimeModeTargets,
+) {
+    if !cam_state.interactive {
+        return;
+    }
+    sync_camera_and_winit_mode(&mut commands, &menu, &mut targets);
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "菜单状态机在单帧内同步窗口焦点、光标锁定、设置参数与 UI 视图"
+    reason = "菜单状态机在单帧内同步窗口焦点、光标锁定、相机/帧率模式、设置参数与 UI 视图"
 )]
 fn drive_pause_menu(
+    mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut focus_events: MessageReader<WindowFocused>,
@@ -508,6 +659,7 @@ fn drive_pause_menu(
     mut cam_state: ResMut<CameraState>,
     mut view_config: ResMut<ViewConfig>,
     mut primary: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
+    mut targets: RuntimeModeTargets,
     mut nodes: MenuNodes,
     mut texts: Query<(&MenuTextSlot, &mut Text, &mut TextColor)>,
     mut exit: MessageWriter<AppExit>,
@@ -593,6 +745,8 @@ fn drive_pause_menu(
         }
     }
 
+    sync_camera_and_winit_mode(&mut commands, &menu, &mut targets);
+
     // 统一维护 Playing / Paused 下的光标锁定与隐藏不变量。
     let should_lock = menu.mode == GameMode::Playing && can_interact;
     cam_state.cursor_locked = should_lock;
@@ -606,6 +760,70 @@ fn drive_pause_menu(
             &mut nodes,
             &mut texts,
         );
+    }
+}
+
+fn sync_camera_and_winit_mode(
+    commands: &mut Commands,
+    menu: &PauseMenuState,
+    targets: &mut RuntimeModeTargets,
+) {
+    let target_focused = interactive_focused_update_mode(menu.mode, menu.bg_mode);
+    let target_unfocused = interactive_unfocused_update_mode();
+    if targets.winit_settings.focused_mode != target_focused {
+        targets.winit_settings.focused_mode = target_focused;
+    }
+    if targets.winit_settings.unfocused_mode != target_unfocused {
+        targets.winit_settings.unfocused_mode = target_unfocused;
+    }
+
+    let eco_backdrop = menu.mode == GameMode::Paused && menu.bg_mode == MenuBgMode::EcoOff;
+    if let Ok((entity, mut cam, is_default_ui)) = targets.fly_cam.single_mut() {
+        let want_active = !eco_backdrop;
+        if cam.is_active != want_active {
+            cam.is_active = want_active;
+        }
+        if is_default_ui != want_active {
+            if want_active {
+                commands.entity(entity).insert(IsDefaultUiCamera);
+            } else {
+                commands.entity(entity).remove::<IsDefaultUiCamera>();
+            }
+        }
+    }
+    if let Ok((entity, mut cam, is_default_ui)) = targets.backdrop_cam.single_mut() {
+        let want_active = eco_backdrop;
+        if cam.is_active != want_active {
+            cam.is_active = want_active;
+        }
+        if is_default_ui != want_active {
+            if want_active {
+                commands.entity(entity).insert(IsDefaultUiCamera);
+            } else {
+                commands.entity(entity).remove::<IsDefaultUiCamera>();
+            }
+        }
+    }
+}
+
+fn pace_live_pause_frames(
+    cam_state: Res<CameraState>,
+    menu: Res<PauseMenuState>,
+    primary: Query<&Window, With<PrimaryWindow>>,
+    mut exits: MessageReader<AppExit>,
+    mut pacer: ResMut<PauseFramePacer>,
+) {
+    let exiting = !exits.is_empty();
+    exits.clear();
+    let focused = primary.single().is_ok_and(|w| w.focused);
+    let should_cap = !exiting
+        && cam_state.interactive
+        && menu.mode == GameMode::Paused
+        && menu.bg_mode == MenuBgMode::Live30Fps
+        && focused;
+    if let Some(delay) = pacer.next_sleep(should_cap, Instant::now()) {
+        std::thread::sleep(delay);
+        pacer.mark_frame_end(Instant::now());
     }
 }
 
@@ -647,6 +865,12 @@ fn apply_menu_action(
                     PresentMode::AutoVsync
                 };
             }
+        }
+        (PausePage::Settings, MenuAction::ToggleMenuBg) => {
+            menu.bg_mode = match menu.bg_mode {
+                MenuBgMode::Live30Fps => MenuBgMode::EcoOff,
+                MenuBgMode::EcoOff => MenuBgMode::Live30Fps,
+            };
         }
         (PausePage::Settings, MenuAction::SensitivityDown) => {
             step_sensitivity(menu, cam_state, -1.0);
@@ -759,6 +983,13 @@ fn sync_menu_ui(
                     text.0.push_str(vsync_label);
                 }
             }
+            MenuTextSlot::MenuBg if menu.page == PausePage::Settings => {
+                let bg_label = menu_bg_label(menu.bg_mode);
+                if text.0 != bg_label {
+                    text.0.clear();
+                    text.0.push_str(bg_label);
+                }
+            }
             MenuTextSlot::Sensitivity if menu.page == PausePage::Settings => {
                 let sens_label = format!("{:.2}x", menu.sensitivity_scale);
                 if text.0 != sens_label {
@@ -789,6 +1020,7 @@ fn sync_menu_ui(
         let is_accent = match btn.0 {
             MenuAction::Resume => true,
             MenuAction::ToggleVsync => vsync_on,
+            MenuAction::ToggleMenuBg => menu.bg_mode == MenuBgMode::EcoOff,
             MenuAction::ViewDistance(lod) => view_config.lod_max == lod,
             _ => false,
         };
@@ -828,6 +1060,14 @@ fn sync_menu_ui(
     }
 }
 
+#[inline]
+const fn menu_bg_label(bg_mode: MenuBgMode) -> &'static str {
+    match bg_mode {
+        MenuBgMode::Live30Fps => "Live 30 FPS",
+        MenuBgMode::EcoOff => "Eco (Off)",
+    }
+}
+
 fn format_view_distance(view_config: ViewConfig, lod: u8) -> String {
     format!("{:.0}m (L{lod})", view_config.radius_for_lod(lod))
 }
@@ -835,22 +1075,26 @@ fn format_view_distance(view_config: ViewConfig, lod: u8) -> String {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
+    use bevy::app::{HierarchyPropagatePlugin, PropagateSet};
     use bevy::gizmos::config::{DefaultGizmoConfigGroup, GizmoConfig, GizmoConfigStore};
     use bevy::gizmos::gizmos::GizmoStorage;
     use bevy::input::mouse::{AccumulatedMouseMotion, MouseScrollUnit, MouseWheel};
     use bevy::input::touch::TouchPhase;
+    use bevy::ui::update::propagate_ui_target_cameras;
+    use bevy::ui::{ComputedUiRenderTargetInfo, ComputedUiTargetCamera, UiScale, UiSystems};
     use bevy::window::{CursorGrabMode, WindowResolution};
     use world::{ContentRegistry, TerrainConfig, TerrainGenerator, WorldStorage, WorldStreamer};
 
     use super::*;
     use crate::camera::{CameraPlugin, FlyCamera};
     use crate::editing::{CrosshairRoot, EditState, EditTool, EditingPlugin};
+    use crate::hud::HudPlugin;
     use crate::material::{SharedTerrainMaterial, TerrainMaterial};
     use crate::persist::{PersistExitPlugin, TempWorldDir, open_world_storage};
     use crate::player::{MoveMode, PlayerPlugin, PlayerState};
-    use crate::world_sync::{StreamerHost, WorldSyncState};
+    use crate::world_sync::{RenderTelemetry, SharedRenderTelemetry, StreamerHost, WorldSyncState};
 
     fn setup_interactive_test_app(
         vsync: PresentMode,
@@ -1316,5 +1560,255 @@ mod tests {
         assert_eq!(stats.saved_chunks, 1);
         assert_eq!(stats.pending_dirty, 0);
         reopened.flush_and_shutdown().expect("shutdown");
+    }
+
+    fn menu_bg_text(app: &mut App) -> String {
+        let world = app.world_mut();
+        let mut q = world.query::<(&MenuTextSlot, &Text)>();
+        q.iter(world)
+            .find(|(slot, _)| **slot == MenuTextSlot::MenuBg)
+            .map(|(_, text)| text.0.clone())
+            .unwrap()
+    }
+
+    fn attach_ui_target_propagation(app: &mut App) {
+        app.init_resource::<UiScale>()
+            .configure_sets(
+                PostUpdate,
+                (UiSystems::Prepare, UiSystems::Propagate).chain(),
+            )
+            .configure_sets(
+                PostUpdate,
+                PropagateSet::<ComputedUiTargetCamera>::default().in_set(UiSystems::Propagate),
+            )
+            .configure_sets(
+                PostUpdate,
+                PropagateSet::<ComputedUiRenderTargetInfo>::default().in_set(UiSystems::Propagate),
+            )
+            .add_plugins((
+                HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(PostUpdate),
+                HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(PostUpdate),
+            ))
+            .add_systems(
+                PostUpdate,
+                propagate_ui_target_cameras.in_set(UiSystems::Prepare),
+            );
+    }
+
+    fn assert_single_active_ui_camera(app: &mut App, expect_backdrop_active: bool) -> Entity {
+        let world = app.world_mut();
+        let mut fly_q = world.query_filtered::<(Entity, &Camera, Has<IsDefaultUiCamera>), (
+            With<FlyCamera>,
+            Without<PauseBackdropCamera>,
+        )>();
+        let (fly_entity, fly_active, fly_default) = {
+            let (e, cam, d) = fly_q.single(world).unwrap();
+            (e, cam.is_active, d)
+        };
+
+        let mut backdrop_q = world.query_filtered::<(Entity, &Camera, Has<IsDefaultUiCamera>), (
+            With<PauseBackdropCamera>,
+            Without<FlyCamera>,
+        )>();
+        let (backdrop_entity, backdrop_active, backdrop_default) = {
+            let (e, cam, d) = backdrop_q.single(world).unwrap();
+            (e, cam.is_active, d)
+        };
+
+        assert_eq!(fly_active, !expect_backdrop_active);
+        assert_eq!(fly_default, !expect_backdrop_active);
+        assert_eq!(backdrop_active, expect_backdrop_active);
+        assert_eq!(backdrop_default, expect_backdrop_active);
+
+        let default_count = world
+            .query_filtered::<Entity, (With<Camera>, With<IsDefaultUiCamera>)>()
+            .iter(world)
+            .count();
+        assert_eq!(default_count, 1, "始终只能有唯一一个 IsDefaultUiCamera");
+
+        let expected_cam = if expect_backdrop_active {
+            backdrop_entity
+        } else {
+            fly_entity
+        };
+
+        let overlay_cam = world
+            .query_filtered::<&ComputedUiTargetCamera, With<PauseMenuOverlay>>()
+            .single(world)
+            .unwrap()
+            .get();
+        assert_eq!(overlay_cam, Some(expected_cam));
+
+        let button_text_cam = world
+            .query_filtered::<&ComputedUiTargetCamera, With<MenuTextSlot>>()
+            .iter(world)
+            .next()
+            .unwrap()
+            .get();
+        assert_eq!(button_text_cam, Some(expected_cam));
+
+        let crosshair_cam = world
+            .query_filtered::<&ComputedUiTargetCamera, With<CrosshairRoot>>()
+            .single(world)
+            .unwrap()
+            .get();
+        assert_eq!(crosshair_cam, Some(expected_cam));
+
+        let mut node_q = world.query_filtered::<&ComputedUiTargetCamera, With<Node>>();
+        let mut node_count = 0_usize;
+        for target_cam in node_q.iter(world) {
+            assert_eq!(target_cam.get(), Some(expected_cam));
+            node_count += 1;
+        }
+        assert!(
+            node_count > 10,
+            "所有 UI 节点（菜单、准星、HUD）均应完成相机路由"
+        );
+
+        expected_cam
+    }
+
+    #[test]
+    fn menu_camera_winit_and_ui_target_switch_across_playing_live_and_eco_off() {
+        let (mut app, window_entity) = setup_interactive_test_app(PresentMode::AutoVsync, None);
+        app.insert_resource(SharedRenderTelemetry(Arc::new(RenderTelemetry::default())));
+        app.add_plugins(HudPlugin { enabled: true });
+        attach_ui_target_propagation(&mut app);
+        // 触发 HudPlugin Startup 与 PostUpdate UI 目标相机传播。
+        app.update();
+
+        // 1. 冷启动默认：Paused + Live30Fps -> FlyCamera 激活且为唯一 UI 默认相机，33ms 限帧。
+        {
+            let menu = app.world().resource::<PauseMenuState>();
+            assert_eq!(menu.mode, GameMode::Paused);
+            assert_eq!(menu.bg_mode, MenuBgMode::Live30Fps);
+            let winit = app.world().resource::<WinitSettings>();
+            assert_eq!(
+                winit.focused_mode,
+                interactive_focused_update_mode(GameMode::Paused, MenuBgMode::Live30Fps)
+            );
+            assert_eq!(winit.unfocused_mode, interactive_unfocused_update_mode());
+        }
+        assert_single_active_ui_camera(&mut app, false);
+        assert_eq!(menu_bg_text(&mut app), "Live 30 FPS");
+
+        // 2. Settings 中切换到 Eco (Off)：FlyCamera 停用，PauseBackdropCamera 激活并接管 UI。
+        click_menu_button(&mut app, MenuAction::OpenSettings);
+        click_menu_button(&mut app, MenuAction::ToggleMenuBg);
+        {
+            let menu = app.world().resource::<PauseMenuState>();
+            assert_eq!(menu.mode, GameMode::Paused);
+            assert_eq!(menu.page, PausePage::Settings);
+            assert_eq!(menu.bg_mode, MenuBgMode::EcoOff);
+            let winit = app.world().resource::<WinitSettings>();
+            assert_eq!(
+                winit.focused_mode,
+                interactive_focused_update_mode(GameMode::Paused, MenuBgMode::EcoOff)
+            );
+            assert_eq!(winit.unfocused_mode, interactive_unfocused_update_mode());
+        }
+        assert_single_active_ui_camera(&mut app, true);
+        assert_eq!(menu_bg_text(&mut app), "Eco (Off)");
+
+        // 3. Back -> Resume 进入 Playing：当帧立即恢复 FlyCamera + Continuous，UI 回到 FlyCamera。
+        click_menu_button(&mut app, MenuAction::Back);
+        click_menu_button(&mut app, MenuAction::Resume);
+        {
+            let menu = app.world().resource::<PauseMenuState>();
+            assert_eq!(menu.mode, GameMode::Playing);
+            assert_eq!(menu.bg_mode, MenuBgMode::EcoOff);
+            let winit = app.world().resource::<WinitSettings>();
+            assert_eq!(winit.focused_mode, UpdateMode::Continuous);
+            assert_eq!(winit.unfocused_mode, interactive_unfocused_update_mode());
+            assert!(
+                app.world()
+                    .resource::<PauseFramePacer>()
+                    .last_frame_end
+                    .is_none()
+            );
+        }
+        assert_single_active_ui_camera(&mut app, false);
+
+        // 4. Playing 按 Esc 暂停：保留 EcoOff 偏好，立即切到 PauseBackdropCamera + 100ms 响应式。
+        press_key_once(&mut app, KeyCode::Escape);
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Paused
+        );
+        assert_eq!(
+            app.world().resource::<WinitSettings>().focused_mode,
+            interactive_focused_update_mode(GameMode::Paused, MenuBgMode::EcoOff)
+        );
+        assert_single_active_ui_camera(&mut app, true);
+
+        // 5. Settings 中切回 Live 30 FPS：立即恢复 FlyCamera + 33ms 限帧，且失焦仍保持 50ms。
+        click_menu_button(&mut app, MenuAction::OpenSettings);
+        click_menu_button(&mut app, MenuAction::ToggleMenuBg);
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().bg_mode,
+            MenuBgMode::Live30Fps
+        );
+        assert_eq!(menu_bg_text(&mut app), "Live 30 FPS");
+        assert_eq!(
+            app.world().resource::<WinitSettings>().focused_mode,
+            interactive_focused_update_mode(GameMode::Paused, MenuBgMode::Live30Fps)
+        );
+        assert_single_active_ui_camera(&mut app, false);
+
+        // 6. 失焦时清空帧率兜底计时器并保持 unfocused 50ms，重聚焦恢复暂停菜单。
+        app.world_mut()
+            .entity_mut(window_entity)
+            .get_mut::<Window>()
+            .unwrap()
+            .focused = false;
+        app.world_mut().write_message(WindowFocused {
+            window: window_entity,
+            focused: false,
+        });
+        app.update();
+        assert!(
+            app.world()
+                .resource::<PauseFramePacer>()
+                .last_frame_end
+                .is_none()
+        );
+        assert_eq!(
+            app.world().resource::<WinitSettings>().unfocused_mode,
+            interactive_unfocused_update_mode()
+        );
+    }
+
+    #[test]
+    fn pause_frame_pacer_caps_modal_redraws_and_resets_immediately_on_resume() {
+        let mut pacer = PauseFramePacer::default();
+        let t0 = Instant::now();
+
+        // 首帧进入 Paused(Live30Fps)：0ms 休眠。
+        assert_eq!(pacer.next_sleep(true, t0), None);
+        assert_eq!(pacer.last_frame_end, Some(t0));
+
+        // 正常 WaitUntil(33ms) 已等满：0ms 休眠。
+        let t1 = t0 + Duration::from_millis(33);
+        assert_eq!(pacer.next_sleep(true, t1), None);
+        assert_eq!(pacer.last_frame_end, Some(t1));
+
+        // Win32 模态拖拽 WM_PAINT 提前 2ms 重绘：精确补齐剩余 31ms。
+        let t_drag = t1 + Duration::from_millis(2);
+        assert_eq!(
+            pacer.next_sleep(true, t_drag),
+            Some(Duration::from_millis(31))
+        );
+        let t2 = t1 + Duration::from_millis(33);
+        pacer.mark_frame_end(t2);
+        assert_eq!(pacer.last_frame_end, Some(t2));
+
+        // 切回 Playing / EcoOff / 失焦：当帧立即清空计时器且 0ms 休眠。
+        assert_eq!(pacer.next_sleep(false, t2 + Duration::from_millis(1)), None);
+        assert_eq!(pacer.last_frame_end, None);
+
+        // 再次暂停首帧不触发休眠。
+        let t3 = t2 + Duration::from_millis(5);
+        assert_eq!(pacer.next_sleep(true, t3), None);
+        assert_eq!(pacer.last_frame_end, Some(t3));
     }
 }

@@ -14,12 +14,11 @@ use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use bevy::light::{CascadeShadowConfigBuilder, GlobalAmbientLight};
 use bevy::prelude::*;
 use bevy::window::{PresentMode, WindowResolution};
-use bevy::winit::{UpdateMode, WinitSettings};
+use bevy::winit::WinitSettings;
 use world::{ContentRegistry, MAX_LOD_LEVEL};
 
 use crate::bench::{BenchPlugin, EditBenchPlugin};
@@ -27,7 +26,7 @@ use crate::camera::{CameraPlugin, CameraState, ViewConfig};
 use crate::editing::{EditState, EditingPlugin};
 use crate::hud::HudPlugin;
 use crate::material::TerrainPlugin;
-use crate::menu::MenuPlugin;
+use crate::menu::{GameMode, MenuBgMode, MenuPlugin, interactive_winit_settings};
 use crate::persist::{
     PersistBenchPlugin, PersistExitPlugin, TempWorldDir, open_world_storage, verify_persist_stage_b,
 };
@@ -220,15 +219,7 @@ fn winit_settings_for_mode(is_bench: bool) -> WinitSettings {
     if is_bench {
         WinitSettings::continuous()
     } else {
-        WinitSettings {
-            focused_mode: UpdateMode::Continuous,
-            unfocused_mode: UpdateMode::Reactive {
-                wait: Duration::from_millis(50),
-                react_to_device_events: false,
-                react_to_user_events: true,
-                react_to_window_events: false,
-            },
-        }
+        interactive_winit_settings(GameMode::Paused, MenuBgMode::Live30Fps)
     }
 }
 
@@ -429,6 +420,10 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use bevy::winit::UpdateMode;
+
     use super::*;
 
     #[test]
@@ -475,7 +470,15 @@ mod tests {
         assert_eq!(desired_frame_latency_for_mode(true), None);
 
         let interactive = winit_settings_for_mode(false);
-        assert_eq!(interactive.focused_mode, UpdateMode::Continuous);
+        assert_eq!(
+            interactive.focused_mode,
+            UpdateMode::Reactive {
+                wait: Duration::from_millis(33),
+                react_to_device_events: false,
+                react_to_user_events: true,
+                react_to_window_events: false,
+            }
+        );
         assert_eq!(
             interactive.unfocused_mode,
             UpdateMode::Reactive {
