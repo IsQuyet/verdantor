@@ -1,0 +1,1742 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use bevy::app::AppExit;
+use bevy::ecs::system::SystemParam;
+use bevy::input::ButtonState;
+use bevy::input::keyboard::{Key, KeyboardInput};
+use bevy::prelude::*;
+use bevy::text::FontSize;
+use bevy::ui::RelativeCursorPosition;
+use bevy::window::PrimaryWindow;
+use voxel::ChunkCoord;
+use world::{
+    ContentRegistry, WorldSummary, create_world_dir, delete_world_dir, list_worlds,
+    next_default_world_name, parse_seed_input, sanitize_world_name,
+};
+
+use crate::camera::{CameraState, FlyCamera, ViewConfig};
+use crate::editing::EditState;
+use crate::material::{
+    BasePbrAtlasSlots, SharedTerrainMaterial, TerrainMaterial, refresh_terrain_material,
+};
+use crate::menu::{
+    ACCENT_BG, ACCENT_BORDER, ACCENT_HOVER_BG, BTN_BG, BTN_BORDER, BTN_HOVER_BG, BTN_HOVER_BORDER,
+    BTN_PRESS_BG, CARD_BG, CARD_BORDER, GameMode, MenuStep, OVERLAY_BG, PauseMenuState, PausePage,
+    QUIT_BG, QUIT_BORDER, QUIT_HOVER_BG, ROW_BG, SettingsReturn, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_WARN, TitleAvailable, UnloadToTitle, enter_playing,
+};
+use crate::persist::{open_world_storage, save_and_shutdown_streamer};
+use crate::player::PlayerState;
+use crate::world_sync::{SharedRenderTelemetry, StreamerHost, TerrainChunk, WorldSyncState};
+
+const WORLDS_PER_PAGE: usize = 5;
+const MAX_INPUT_CHARS: usize = 48;
+const TEXT_ERROR: Color = Color::srgb(0.96, 0.48, 0.38);
+
+/// 启动期加载的只读基准内容包（永不被单世界调色板污染）。
+#[derive(Resource, Clone)]
+pub struct BaseContentRegistry(pub Arc<ContentRegistry>);
+
+impl Default for BaseContentRegistry {
+    fn default() -> Self {
+        Self(Arc::new(ContentRegistry::builtin_core().clone()))
+    }
+}
+
+/// 多世界存档根目录（默认 `./saves`，支持 `--saves-dir <dir>` 覆盖）。
+#[derive(Resource, Clone)]
+pub struct SavesRoot(pub PathBuf);
+
+impl Default for SavesRoot {
+    fn default() -> Self {
+        Self(PathBuf::from("saves"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TitlePage {
+    List,
+    NewWorld,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputField {
+    Name,
+    Seed,
+}
+
+#[derive(Resource)]
+pub(crate) struct TitleState {
+    pub(crate) page: TitlePage,
+    pub(crate) worlds: Vec<WorldSummary>,
+    pub(crate) page_index: usize,
+    pub(crate) pending_delete: Option<String>,
+    pub(crate) focused_field: InputField,
+    pub(crate) name_input: String,
+    pub(crate) seed_input: String,
+    pub(crate) error: Option<String>,
+    prev_page: TitlePage,
+}
+
+impl TitleState {
+    fn new(saves_root: &Path) -> Self {
+        Self {
+            page: TitlePage::List,
+            worlds: list_worlds(saves_root),
+            page_index: 0,
+            pending_delete: None,
+            focused_field: InputField::Name,
+            name_input: String::new(),
+            seed_input: String::new(),
+            error: None,
+            prev_page: TitlePage::List,
+        }
+    }
+
+    pub(crate) fn refresh_worlds(&mut self, saves_root: &Path) {
+        self.worlds = list_worlds(saves_root);
+        let max_page = self.total_pages().saturating_sub(1);
+        self.page_index = self.page_index.min(max_page);
+    }
+
+    #[inline]
+    fn total_pages(&self) -> usize {
+        self.worlds.len().max(1).div_ceil(WORLDS_PER_PAGE)
+    }
+
+    fn row_world(&self, row: usize) -> Option<&WorldSummary> {
+        self.worlds.get(self.page_index * WORLDS_PER_PAGE + row)
+    }
+
+    fn enter_new_world(&mut self, saves_root: &Path) {
+        self.page = TitlePage::NewWorld;
+        self.focused_field = InputField::Name;
+        self.name_input = next_default_world_name(saves_root);
+        self.seed_input.clear();
+        self.pending_delete = None;
+        self.error = None;
+    }
+
+    fn active_input_mut(&mut self) -> &mut String {
+        match self.focused_field {
+            InputField::Name => &mut self.name_input,
+            InputField::Seed => &mut self.seed_input,
+        }
+    }
+}
+
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TitleAction {
+    PlayRow(usize),
+    DeleteRow(usize),
+    PrevPage,
+    NextPage,
+    ConfirmDelete,
+    CancelDelete,
+    OpenNewWorld,
+    OpenSettings,
+    Quit,
+    FocusField(InputField),
+    CreateAndPlay,
+    BackToList,
+}
+
+#[derive(Component)]
+struct TitleOverlay;
+
+#[derive(Component)]
+struct TitleButton(TitleAction);
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum TitleRegion {
+    ListPage,
+    NewWorldPage,
+    Row(usize),
+    EmptyHint,
+    Pager,
+    ConfirmBar,
+    ErrorBanner,
+}
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum TitleTextSlot {
+    Subtitle,
+    RowName(usize),
+    RowInfo(usize),
+    PageInfo,
+    DeletePrompt,
+    NameField,
+    SeedField,
+    ErrorText,
+}
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+struct TitleFieldBox(InputField);
+
+pub struct TitlePlugin;
+
+impl Plugin for TitlePlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<TitleAvailable>()
+            .init_resource::<BaseContentRegistry>()
+            .init_resource::<SavesRoot>();
+        let saves_root = app.world().resource::<SavesRoot>().0.clone();
+        app.insert_resource(TitleState::new(&saves_root))
+            .add_systems(Startup, spawn_title_ui)
+            .add_systems(Update, drive_title_screen.in_set(MenuStep::HandleTitle));
+    }
+}
+
+fn spawn_title_ui(mut commands: Commands, menu: Res<PauseMenuState>) {
+    let initial_vis = if menu.mode == GameMode::Title && menu.page == PausePage::Main {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+
+    commands
+        .spawn((
+            TitleOverlay,
+            GlobalZIndex(21),
+            initial_vis,
+            Node {
+                position_type: PositionType::Absolute,
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BackgroundColor(OVERLAY_BG),
+        ))
+        .with_children(|root| {
+            root.spawn((
+                Node {
+                    width: Val::Px(560.0),
+                    padding: UiRect::all(Val::Px(24.0)),
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::Stretch,
+                    row_gap: Val::Px(12.0),
+                    border: UiRect::all(Val::Px(1.5)),
+                    border_radius: BorderRadius::all(Val::Px(10.0)),
+                    ..default()
+                },
+                BackgroundColor(CARD_BG),
+                BorderColor::all(CARD_BORDER),
+            ))
+            .with_children(|card| {
+                card.spawn(Node {
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::Center,
+                    row_gap: Val::Px(4.0),
+                    margin: UiRect::bottom(Val::Px(4.0)),
+                    ..default()
+                })
+                .with_children(|header| {
+                    header.spawn((
+                        Text::new("VERDANTOR"),
+                        TextFont::from_font_size(FontSize::Px(28.0)),
+                        TextColor(TEXT_PRIMARY),
+                    ));
+                    header.spawn((
+                        TitleTextSlot::Subtitle,
+                        Text::new("Select a world or create a new sandbox"),
+                        TextFont::from_font_size(FontSize::Px(13.0)),
+                        TextColor(TEXT_MUTED),
+                    ));
+                });
+
+                spawn_list_page(card);
+                spawn_new_world_page(card);
+
+                card.spawn((
+                    TitleRegion::ErrorBanner,
+                    Visibility::Hidden,
+                    Node {
+                        display: Display::None,
+                        padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
+                        border_radius: BorderRadius::all(Val::Px(5.0)),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.28, 0.11, 0.11, 0.85)),
+                ))
+                .with_child((
+                    TitleTextSlot::ErrorText,
+                    Text::new(""),
+                    TextFont::from_font_size(FontSize::Px(13.0)),
+                    TextColor(TEXT_ERROR),
+                ));
+            });
+        });
+}
+
+fn spawn_list_page(card: &mut ChildSpawnerCommands) {
+    card.spawn((
+        TitleRegion::ListPage,
+        Visibility::Inherited,
+        Node {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Stretch,
+            row_gap: Val::Px(10.0),
+            ..default()
+        },
+    ))
+    .with_children(|list_page| {
+        list_page
+            .spawn((Node {
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Stretch,
+                row_gap: Val::Px(8.0),
+                min_height: Val::Px(220.0),
+                ..default()
+            },))
+            .with_children(|rows| {
+                rows.spawn((
+                    TitleRegion::EmptyHint,
+                    Visibility::Hidden,
+                    Node {
+                        display: Display::None,
+                        padding: UiRect::axes(Val::Px(12.0), Val::Px(28.0)),
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        border_radius: BorderRadius::all(Val::Px(6.0)),
+                        ..default()
+                    },
+                    BackgroundColor(ROW_BG),
+                ))
+                .with_child((
+                    Text::new("No saved worlds yet. Click New World to start."),
+                    TextFont::from_font_size(FontSize::Px(14.0)),
+                    TextColor(TEXT_MUTED),
+                ));
+
+                for idx in 0..WORLDS_PER_PAGE {
+                    rows.spawn((
+                        TitleRegion::Row(idx),
+                        Visibility::Hidden,
+                        Node {
+                            display: Display::None,
+                            flex_direction: FlexDirection::Row,
+                            justify_content: JustifyContent::SpaceBetween,
+                            align_items: AlignItems::Center,
+                            padding: UiRect::axes(Val::Px(12.0), Val::Px(8.0)),
+                            border_radius: BorderRadius::all(Val::Px(6.0)),
+                            ..default()
+                        },
+                        BackgroundColor(ROW_BG),
+                    ))
+                    .with_children(|row| {
+                        row.spawn(Node {
+                            flex_direction: FlexDirection::Column,
+                            row_gap: Val::Px(2.0),
+                            ..default()
+                        })
+                        .with_children(|info| {
+                            info.spawn((
+                                TitleTextSlot::RowName(idx),
+                                Text::new(""),
+                                TextFont::from_font_size(FontSize::Px(15.0)),
+                                TextColor(TEXT_PRIMARY),
+                            ));
+                            info.spawn((
+                                TitleTextSlot::RowInfo(idx),
+                                Text::new(""),
+                                TextFont::from_font_size(FontSize::Px(12.0)),
+                                TextColor(TEXT_MUTED),
+                            ));
+                        });
+                        row.spawn(Node {
+                            flex_direction: FlexDirection::Row,
+                            column_gap: Val::Px(8.0),
+                            ..default()
+                        })
+                        .with_children(|btns| {
+                            spawn_title_button(
+                                btns,
+                                "Play",
+                                TitleAction::PlayRow(idx),
+                                Val::Px(68.0),
+                                32.0,
+                                ACCENT_BG,
+                                ACCENT_BORDER,
+                            );
+                            spawn_title_button(
+                                btns,
+                                "Delete",
+                                TitleAction::DeleteRow(idx),
+                                Val::Px(74.0),
+                                32.0,
+                                QUIT_BG,
+                                QUIT_BORDER,
+                            );
+                        });
+                    });
+                }
+            });
+
+        list_page
+            .spawn((
+                TitleRegion::Pager,
+                Visibility::Hidden,
+                Node {
+                    display: Display::None,
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    ..default()
+                },
+            ))
+            .with_children(|pager| {
+                spawn_title_button(
+                    pager,
+                    "< Prev",
+                    TitleAction::PrevPage,
+                    Val::Px(84.0),
+                    30.0,
+                    BTN_BG,
+                    BTN_BORDER,
+                );
+                pager.spawn((
+                    TitleTextSlot::PageInfo,
+                    Text::new("Page 1 / 1"),
+                    TextFont::from_font_size(FontSize::Px(13.0)),
+                    TextColor(TEXT_MUTED),
+                ));
+                spawn_title_button(
+                    pager,
+                    "Next >",
+                    TitleAction::NextPage,
+                    Val::Px(84.0),
+                    30.0,
+                    BTN_BG,
+                    BTN_BORDER,
+                );
+            });
+
+        list_page
+            .spawn((
+                TitleRegion::ConfirmBar,
+                Visibility::Hidden,
+                Node {
+                    display: Display::None,
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    padding: UiRect::axes(Val::Px(12.0), Val::Px(8.0)),
+                    border: UiRect::all(Val::Px(1.0)),
+                    border_radius: BorderRadius::all(Val::Px(6.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.24, 0.12, 0.14, 0.92)),
+                BorderColor::all(QUIT_BORDER),
+            ))
+            .with_children(|bar| {
+                bar.spawn((
+                    TitleTextSlot::DeletePrompt,
+                    Text::new("Delete?"),
+                    TextFont::from_font_size(FontSize::Px(13.0)),
+                    TextColor(TEXT_WARN),
+                ));
+                bar.spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    column_gap: Val::Px(8.0),
+                    ..default()
+                })
+                .with_children(|btns| {
+                    spawn_title_button(
+                        btns,
+                        "Confirm Delete",
+                        TitleAction::ConfirmDelete,
+                        Val::Px(126.0),
+                        30.0,
+                        QUIT_BG,
+                        QUIT_BORDER,
+                    );
+                    spawn_title_button(
+                        btns,
+                        "Cancel",
+                        TitleAction::CancelDelete,
+                        Val::Px(76.0),
+                        30.0,
+                        BTN_BG,
+                        BTN_BORDER,
+                    );
+                });
+            });
+
+        list_page
+            .spawn(Node {
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                column_gap: Val::Px(10.0),
+                margin: UiRect::top(Val::Px(4.0)),
+                ..default()
+            })
+            .with_children(|bar| {
+                spawn_title_button(
+                    bar,
+                    "New World",
+                    TitleAction::OpenNewWorld,
+                    Val::Percent(36.0),
+                    40.0,
+                    ACCENT_BG,
+                    ACCENT_BORDER,
+                );
+                spawn_title_button(
+                    bar,
+                    "Settings",
+                    TitleAction::OpenSettings,
+                    Val::Percent(31.0),
+                    40.0,
+                    BTN_BG,
+                    BTN_BORDER,
+                );
+                spawn_title_button(
+                    bar,
+                    "Quit",
+                    TitleAction::Quit,
+                    Val::Percent(27.0),
+                    40.0,
+                    QUIT_BG,
+                    QUIT_BORDER,
+                );
+            });
+    });
+}
+
+fn spawn_new_world_page(card: &mut ChildSpawnerCommands) {
+    card.spawn((
+        TitleRegion::NewWorldPage,
+        Visibility::Hidden,
+        Node {
+            display: Display::None,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Stretch,
+            row_gap: Val::Px(12.0),
+            ..default()
+        },
+    ))
+    .with_children(|nw| {
+        spawn_input_box(
+            nw,
+            "World Name",
+            InputField::Name,
+            TitleTextSlot::NameField,
+            "world-1",
+        );
+        spawn_input_box(
+            nw,
+            "Seed (optional)",
+            InputField::Seed,
+            TitleTextSlot::SeedField,
+            "Random (time-based)",
+        );
+
+        nw.spawn(Node {
+            flex_direction: FlexDirection::Row,
+            column_gap: Val::Px(10.0),
+            margin: UiRect::top(Val::Px(6.0)),
+            ..default()
+        })
+        .with_children(|btns| {
+            spawn_title_button(
+                btns,
+                "Create & Play",
+                TitleAction::CreateAndPlay,
+                Val::Percent(58.0),
+                42.0,
+                ACCENT_BG,
+                ACCENT_BORDER,
+            );
+            spawn_title_button(
+                btns,
+                "Back",
+                TitleAction::BackToList,
+                Val::Percent(40.0),
+                42.0,
+                BTN_BG,
+                BTN_BORDER,
+            );
+        });
+    });
+}
+
+fn spawn_input_box(
+    parent: &mut ChildSpawnerCommands,
+    label: &str,
+    field: InputField,
+    slot: TitleTextSlot,
+    placeholder: &str,
+) {
+    parent
+        .spawn(Node {
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Stretch,
+            row_gap: Val::Px(6.0),
+            ..default()
+        })
+        .with_children(|col| {
+            col.spawn((
+                Text::new(label),
+                TextFont::from_font_size(FontSize::Px(14.0)),
+                TextColor(TEXT_MUTED),
+            ));
+            col.spawn((
+                TitleButton(TitleAction::FocusField(field)),
+                TitleFieldBox(field),
+                RelativeCursorPosition::default(),
+                Node {
+                    height: Val::Px(38.0),
+                    padding: UiRect::horizontal(Val::Px(12.0)),
+                    align_items: AlignItems::Center,
+                    border: UiRect::all(Val::Px(1.5)),
+                    border_radius: BorderRadius::all(Val::Px(6.0)),
+                    ..default()
+                },
+                BackgroundColor(ROW_BG),
+                BorderColor::all(BTN_BORDER),
+            ))
+            .with_child((
+                slot,
+                Text::new(placeholder),
+                TextFont::from_font_size(FontSize::Px(15.0)),
+                TextColor(TEXT_PRIMARY),
+            ));
+        });
+}
+
+fn spawn_title_button(
+    parent: &mut ChildSpawnerCommands,
+    label: &str,
+    action: TitleAction,
+    width: Val,
+    height_px: f32,
+    bg: Color,
+    border: Color,
+) {
+    parent
+        .spawn((
+            TitleButton(action),
+            RelativeCursorPosition::default(),
+            Node {
+                width,
+                height: Val::Px(height_px),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(6.0)),
+                ..default()
+            },
+            BackgroundColor(bg),
+            BorderColor::all(border),
+        ))
+        .with_child((
+            Text::new(label),
+            TextFont::from_font_size(FontSize::Px(14.0)),
+            TextColor(TEXT_PRIMARY),
+        ));
+}
+
+#[derive(SystemParam)]
+struct WorldLifecycleParams<'w, 's> {
+    commands: Commands<'w, 's>,
+    base_registry: Res<'w, BaseContentRegistry>,
+    atlas_slots: Option<Res<'w, BasePbrAtlasSlots>>,
+    saves_root: Res<'w, SavesRoot>,
+    view_config: Res<'w, ViewConfig>,
+    cam_state: ResMut<'w, CameraState>,
+    player: ResMut<'w, PlayerState>,
+    edit_state: ResMut<'w, EditState>,
+    sync: ResMut<'w, WorldSyncState>,
+    telemetry: Res<'w, SharedRenderTelemetry>,
+    shared_mat: Res<'w, SharedTerrainMaterial>,
+    materials: ResMut<'w, Assets<TerrainMaterial>>,
+    meshes: ResMut<'w, Assets<Mesh>>,
+    streamer_host: NonSendMut<'w, StreamerHost>,
+    fly_cam: Query<'w, 's, &'static mut Transform, With<FlyCamera>>,
+    terrain_entities: Query<'w, 's, Entity, With<TerrainChunk>>,
+    primary: Query<'w, 's, &'static mut Window, With<PrimaryWindow>>,
+}
+
+type TitleRegionQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static TitleRegion,
+        &'static mut Node,
+        &'static mut Visibility,
+    ),
+    Without<TitleOverlay>,
+>;
+type TitleButtonQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static TitleButton,
+        &'static mut RelativeCursorPosition,
+        &'static mut BackgroundColor,
+        &'static mut BorderColor,
+        Option<&'static TitleFieldBox>,
+    ),
+>;
+type TitleTextQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static TitleTextSlot,
+        &'static mut Text,
+        &'static mut TextColor,
+    ),
+>;
+
+#[derive(SystemParam)]
+struct TitleUiNodes<'w, 's> {
+    overlay: Query<'w, 's, &'static mut Visibility, With<TitleOverlay>>,
+    regions: TitleRegionQuery<'w, 's>,
+    buttons: TitleButtonQuery<'w, 's>,
+    texts: TitleTextQuery<'w, 's>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "标题状态机与世界生命周期在单帧内协调键盘输入、点击动作、切世界资源清理与 UI 同步"
+)]
+fn drive_title_screen(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut key_events: MessageReader<KeyboardInput>,
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    mut unload_events: MessageReader<UnloadToTitle>,
+    mut menu: ResMut<PauseMenuState>,
+    mut title: ResMut<TitleState>,
+    mut lifecycle: WorldLifecycleParams,
+    mut ui: TitleUiNodes,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if !lifecycle.cam_state.interactive {
+        key_events.clear();
+        unload_events.clear();
+        return;
+    }
+
+    if unload_events.read().next().is_some() {
+        unload_events.clear();
+        unload_world(&mut menu, &mut title, &mut lifecycle);
+    }
+
+    let show_title = menu.mode == GameMode::Title && menu.page == PausePage::Main;
+    if !show_title {
+        key_events.clear();
+        sync_title_ui(&title, show_title, false, &mut ui);
+        return;
+    }
+
+    if !menu.window_unfocused {
+        if title.page == TitlePage::NewWorld {
+            handle_new_world_keys(
+                &keys,
+                &mut key_events,
+                &mut title,
+                &mut menu,
+                &mut lifecycle,
+            );
+        } else {
+            key_events.clear();
+            if keys.just_pressed(KeyCode::Escape) && title.pending_delete.is_some() {
+                title.pending_delete = None;
+            }
+        }
+
+        if menu.mode == GameMode::Title && mouse_buttons.just_pressed(MouseButton::Left) {
+            let mut triggered = None;
+            for (btn, rel_cursor, _, _, _) in &ui.buttons {
+                if title_action_visible(&title, btn.0) && rel_cursor.cursor_over {
+                    triggered = Some(btn.0);
+                    break;
+                }
+            }
+            if let Some(action) = triggered {
+                apply_title_action(action, &mut title, &mut menu, &mut lifecycle, &mut exit);
+            }
+        }
+    } else {
+        key_events.clear();
+    }
+
+    if title.page != title.prev_page {
+        title.prev_page = title.page;
+        for (_, mut rel_cursor, _, _, _) in &mut ui.buttons {
+            rel_cursor.cursor_over = false;
+        }
+    }
+
+    let now_visible = menu.mode == GameMode::Title && menu.page == PausePage::Main;
+    sync_title_ui(
+        &title,
+        now_visible,
+        mouse_buttons.pressed(MouseButton::Left),
+        &mut ui,
+    );
+}
+
+fn handle_new_world_keys(
+    keys: &ButtonInput<KeyCode>,
+    key_events: &mut MessageReader<KeyboardInput>,
+    title: &mut TitleState,
+    menu: &mut PauseMenuState,
+    lifecycle: &mut WorldLifecycleParams,
+) {
+    let ctrl_held = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+    let mut submit = false;
+    let mut cancel = false;
+
+    for ev in key_events.read() {
+        if ev.state != ButtonState::Pressed {
+            continue;
+        }
+        if ev.logical_key == Key::Escape || ev.key_code == KeyCode::Escape {
+            cancel = true;
+            break;
+        }
+        if ev.logical_key == Key::Enter || ev.key_code == KeyCode::Enter {
+            submit = true;
+            break;
+        }
+        if ev.logical_key == Key::Tab || ev.key_code == KeyCode::Tab {
+            title.focused_field = match title.focused_field {
+                InputField::Name => InputField::Seed,
+                InputField::Seed => InputField::Name,
+            };
+            continue;
+        }
+        if ev.logical_key == Key::Backspace || ev.key_code == KeyCode::Backspace {
+            title.active_input_mut().pop();
+            title.error = None;
+            continue;
+        }
+        if ctrl_held {
+            continue;
+        }
+
+        if let Some(ref text) = ev.text {
+            push_ascii_text(title.active_input_mut(), text);
+            title.error = None;
+        } else {
+            match &ev.logical_key {
+                Key::Character(s) => {
+                    push_ascii_text(title.active_input_mut(), s);
+                    title.error = None;
+                }
+                Key::Space => {
+                    push_ascii_text(title.active_input_mut(), " ");
+                    title.error = None;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if cancel {
+        title.page = TitlePage::List;
+        title.error = None;
+    } else if submit {
+        submit_new_world(title, menu, lifecycle);
+    }
+}
+
+fn push_ascii_text(buf: &mut String, raw: &str) {
+    for ch in raw.chars() {
+        if buf.len() >= MAX_INPUT_CHARS {
+            break;
+        }
+        if ch.is_ascii() && !ch.is_ascii_control() {
+            buf.push(ch);
+        }
+    }
+}
+
+fn apply_title_action(
+    action: TitleAction,
+    title: &mut TitleState,
+    menu: &mut PauseMenuState,
+    lifecycle: &mut WorldLifecycleParams,
+    exit: &mut MessageWriter<AppExit>,
+) {
+    match action {
+        TitleAction::PlayRow(row) => {
+            if let Some(summary) = title.row_world(row).cloned() {
+                title.pending_delete = None;
+                title.error = None;
+                if let Err(err) = load_world(&summary.path, menu, lifecycle) {
+                    title.error = Some(err);
+                }
+            }
+        }
+        TitleAction::DeleteRow(row) => {
+            if let Some(summary) = title.row_world(row) {
+                title.pending_delete = Some(summary.dir_name.clone());
+                title.error = None;
+            }
+        }
+        TitleAction::PrevPage => {
+            title.page_index = title.page_index.saturating_sub(1);
+            title.pending_delete = None;
+        }
+        TitleAction::NextPage => {
+            let max_page = title.total_pages().saturating_sub(1);
+            title.page_index = (title.page_index + 1).min(max_page);
+            title.pending_delete = None;
+        }
+        TitleAction::ConfirmDelete => {
+            if let Some(dir_name) = title.pending_delete.take() {
+                match delete_world_dir(&lifecycle.saves_root.0, &dir_name) {
+                    Ok(()) => {
+                        title.error = None;
+                        title.refresh_worlds(&lifecycle.saves_root.0);
+                    }
+                    Err(err) => {
+                        title.error = Some(err);
+                    }
+                }
+            }
+        }
+        TitleAction::CancelDelete => {
+            title.pending_delete = None;
+        }
+        TitleAction::OpenNewWorld => {
+            title.enter_new_world(&lifecycle.saves_root.0);
+        }
+        TitleAction::OpenSettings => {
+            title.pending_delete = None;
+            title.error = None;
+            menu.page = PausePage::Settings;
+            menu.settings_return = SettingsReturn::Title;
+        }
+        TitleAction::Quit => {
+            exit.write(AppExit::Success);
+        }
+        TitleAction::FocusField(field) => {
+            title.focused_field = field;
+        }
+        TitleAction::CreateAndPlay => {
+            submit_new_world(title, menu, lifecycle);
+        }
+        TitleAction::BackToList => {
+            title.page = TitlePage::List;
+            title.error = None;
+        }
+    }
+}
+
+fn submit_new_world(
+    title: &mut TitleState,
+    menu: &mut PauseMenuState,
+    lifecycle: &mut WorldLifecycleParams,
+) {
+    let valid_name = match sanitize_world_name(&title.name_input) {
+        Ok(name) => name,
+        Err(err) => {
+            title.error = Some(err);
+            return;
+        }
+    };
+    let seed = parse_seed_input(&title.seed_input);
+    let world_dir = match create_world_dir(
+        &lifecycle.saves_root.0,
+        &valid_name,
+        seed,
+        &lifecycle.base_registry.0,
+    ) {
+        Ok(dir) => dir,
+        Err(err) => {
+            title.error = Some(err);
+            return;
+        }
+    };
+    if let Err(err) = load_world(&world_dir, menu, lifecycle) {
+        title.error = Some(err);
+        return;
+    }
+    title.error = None;
+    title.page = TitlePage::List;
+}
+
+fn load_world(
+    world_dir: &Path,
+    menu: &mut PauseMenuState,
+    lifecycle: &mut WorldLifecycleParams,
+) -> Result<(), String> {
+    if lifecycle.streamer_host.streamer.is_some() {
+        release_active_world(lifecycle);
+    }
+
+    let (storage, meta, bound_registry) =
+        open_world_storage(world_dir, &lifecycle.base_registry.0)?;
+    let bound_arc = Arc::new(bound_registry);
+
+    let interactive = lifecycle.cam_state.interactive;
+    let look_sensitivity = lifecycle.cam_state.look_sensitivity;
+    let mut next_cam = CameraState::from_pose(
+        interactive,
+        meta.player_pos,
+        meta.player_yaw_pitch[0],
+        meta.player_yaw_pitch[1],
+    );
+    next_cam.look_sensitivity = look_sensitivity;
+    *lifecycle.cam_state = next_cam;
+
+    if let Ok(mut tf) = lifecycle.fly_cam.single_mut() {
+        tf.translation = lifecycle.cam_state.local_from_world(meta.player_pos);
+        tf.rotation = Quat::from_euler(
+            EulerRot::YXZ,
+            lifecycle.cam_state.yaw,
+            lifecycle.cam_state.pitch,
+            0.0,
+        );
+    }
+
+    *lifecycle.player = PlayerState::from_meta(meta.player_pos, meta.walk_mode);
+    lifecycle.edit_state.set_registry(Arc::clone(&bound_arc));
+
+    let atlas_slots = lifecycle
+        .atlas_slots
+        .as_deref()
+        .map_or(&[][..], |s| s.0.as_slice());
+    refresh_terrain_material(
+        &lifecycle.shared_mat,
+        &mut lifecycle.materials,
+        &bound_arc,
+        atlas_slots,
+        lifecycle.cam_state.anchor,
+    );
+
+    lifecycle.sync.last_focus = None;
+    lifecycle.sync.last_lod_max = None;
+    lifecycle
+        .streamer_host
+        .install_new(lifecycle.view_config.lod_max, Some(storage), &bound_arc);
+
+    if let Ok(mut window) = lifecycle.primary.single_mut() {
+        enter_playing(menu, &mut lifecycle.cam_state, &mut window);
+    } else {
+        menu.mode = GameMode::Playing;
+        menu.page = PausePage::Main;
+        menu.settings_return = SettingsReturn::Paused;
+        lifecycle.cam_state.cursor_locked = true;
+        lifecycle.cam_state.just_locked_this_frame = true;
+    }
+    Ok(())
+}
+
+fn unload_world(
+    menu: &mut PauseMenuState,
+    title: &mut TitleState,
+    lifecycle: &mut WorldLifecycleParams,
+) {
+    let err = release_active_world(lifecycle);
+    menu.mode = GameMode::Title;
+    menu.page = PausePage::Main;
+    menu.settings_return = SettingsReturn::Title;
+    lifecycle.cam_state.cursor_locked = false;
+    lifecycle.cam_state.just_locked_this_frame = false;
+
+    title.page = TitlePage::List;
+    title.pending_delete = None;
+    title.error = err;
+    title.refresh_worlds(&lifecycle.saves_root.0);
+}
+
+fn release_active_world(lifecycle: &mut WorldLifecycleParams) -> Option<String> {
+    let save_err = if let Some(streamer) = lifecycle.streamer_host.take_and_reset_channel() {
+        save_and_shutdown_streamer(
+            streamer,
+            &lifecycle.cam_state,
+            &lifecycle.player,
+            lifecycle.fly_cam.single().ok(),
+        )
+        .err()
+    } else {
+        None
+    };
+
+    lifecycle.sync.clear_all(
+        &mut lifecycle.commands,
+        &mut lifecycle.meshes,
+        &lifecycle.terrain_entities,
+    );
+    lifecycle
+        .telemetry
+        .0
+        .gpu_ready_meshes
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    lifecycle
+        .telemetry
+        .0
+        .gpu_geom_bytes
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+
+    let interactive = lifecycle.cam_state.interactive;
+    let look_sensitivity = lifecycle.cam_state.look_sensitivity;
+    let mut reset_cam = CameraState::new(interactive);
+    reset_cam.look_sensitivity = look_sensitivity;
+    *lifecycle.cam_state = reset_cam;
+    if let Ok(mut tf) = lifecycle.fly_cam.single_mut() {
+        tf.translation = lifecycle
+            .cam_state
+            .local_from_world(CameraState::DEFAULT_SPAWN_POS);
+        tf.rotation = Quat::from_euler(
+            EulerRot::YXZ,
+            CameraState::DEFAULT_YAW,
+            CameraState::DEFAULT_PITCH,
+            0.0,
+        );
+    }
+
+    *lifecycle.player = PlayerState::default();
+    lifecycle
+        .edit_state
+        .set_registry(Arc::clone(&lifecycle.base_registry.0));
+    let atlas_slots = lifecycle
+        .atlas_slots
+        .as_deref()
+        .map_or(&[][..], |s| s.0.as_slice());
+    refresh_terrain_material(
+        &lifecycle.shared_mat,
+        &mut lifecycle.materials,
+        &lifecycle.base_registry.0,
+        atlas_slots,
+        ChunkCoord::default(),
+    );
+
+    save_err
+}
+
+#[inline]
+fn title_action_visible(title: &TitleState, action: TitleAction) -> bool {
+    match title.page {
+        TitlePage::List => match action {
+            TitleAction::PlayRow(i) | TitleAction::DeleteRow(i) => title.row_world(i).is_some(),
+            TitleAction::PrevPage | TitleAction::NextPage => title.worlds.len() > WORLDS_PER_PAGE,
+            TitleAction::ConfirmDelete | TitleAction::CancelDelete => {
+                title.pending_delete.is_some()
+            }
+            TitleAction::OpenNewWorld | TitleAction::OpenSettings | TitleAction::Quit => true,
+            TitleAction::FocusField(_) | TitleAction::CreateAndPlay | TitleAction::BackToList => {
+                false
+            }
+        },
+        TitlePage::NewWorld => matches!(
+            action,
+            TitleAction::FocusField(_) | TitleAction::CreateAndPlay | TitleAction::BackToList
+        ),
+    }
+}
+
+fn sync_title_ui(title: &TitleState, show_title: bool, left_held: bool, ui: &mut TitleUiNodes) {
+    if let Ok(mut vis) = ui.overlay.single_mut() {
+        let next = if show_title {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if *vis != next {
+            *vis = next;
+        }
+    }
+
+    for (region, mut node, mut vis) in &mut ui.regions {
+        let active = show_title
+            && match *region {
+                TitleRegion::ListPage => title.page == TitlePage::List,
+                TitleRegion::NewWorldPage => title.page == TitlePage::NewWorld,
+                TitleRegion::Row(idx) => {
+                    title.page == TitlePage::List && title.row_world(idx).is_some()
+                }
+                TitleRegion::EmptyHint => title.page == TitlePage::List && title.worlds.is_empty(),
+                TitleRegion::Pager => {
+                    title.page == TitlePage::List && title.worlds.len() > WORLDS_PER_PAGE
+                }
+                TitleRegion::ConfirmBar => {
+                    title.page == TitlePage::List && title.pending_delete.is_some()
+                }
+                TitleRegion::ErrorBanner => title.error.is_some(),
+            };
+        set_flex_vis(&mut node, &mut vis, active);
+    }
+
+    if !show_title {
+        return;
+    }
+
+    for (slot, mut text, mut color) in &mut ui.texts {
+        match *slot {
+            TitleTextSlot::Subtitle => {
+                let target = match title.page {
+                    TitlePage::List => "Select a world or create a new sandbox",
+                    TitlePage::NewWorld => "Create a new world in ./saves/",
+                };
+                set_text(&mut text, target);
+            }
+            TitleTextSlot::RowName(idx) => {
+                if let Some(w) = title.row_world(idx) {
+                    set_text(&mut text, &w.dir_name);
+                }
+            }
+            TitleTextSlot::RowInfo(idx) => {
+                if let Some(w) = title.row_world(idx) {
+                    let info = format!(
+                        "Seed #{:08x} | {} saved chunks",
+                        (w.seed ^ (w.seed >> 32)) as u32,
+                        w.saved_chunks
+                    );
+                    set_text(&mut text, &info);
+                }
+            }
+            TitleTextSlot::PageInfo => {
+                let info = format!("Page {} / {}", title.page_index + 1, title.total_pages());
+                set_text(&mut text, &info);
+            }
+            TitleTextSlot::DeletePrompt => {
+                if let Some(ref name) = title.pending_delete {
+                    set_text(&mut text, &format!("Delete \"{name}\"?"));
+                }
+            }
+            TitleTextSlot::NameField => {
+                let focused = title.focused_field == InputField::Name;
+                if focused {
+                    set_text(&mut text, &format!("{}_", title.name_input));
+                    color.0 = TEXT_PRIMARY;
+                } else if title.name_input.is_empty() {
+                    set_text(&mut text, "Enter world name...");
+                    color.0 = TEXT_MUTED;
+                } else {
+                    set_text(&mut text, &title.name_input);
+                    color.0 = TEXT_PRIMARY;
+                }
+            }
+            TitleTextSlot::SeedField => {
+                let focused = title.focused_field == InputField::Seed;
+                if focused {
+                    set_text(&mut text, &format!("{}_", title.seed_input));
+                    color.0 = TEXT_PRIMARY;
+                } else if title.seed_input.is_empty() {
+                    set_text(&mut text, "Random (time-based)");
+                    color.0 = TEXT_MUTED;
+                } else {
+                    set_text(&mut text, &title.seed_input);
+                    color.0 = TEXT_PRIMARY;
+                }
+            }
+            TitleTextSlot::ErrorText => {
+                if let Some(ref err) = title.error {
+                    set_text(&mut text, err);
+                }
+            }
+        }
+    }
+
+    for (btn, rel_cursor, mut bg, mut border, field_box) in &mut ui.buttons {
+        if let Some(field) = field_box {
+            let active = title.focused_field == field.0;
+            let next_border = BorderColor::all(if active {
+                ACCENT_BORDER
+            } else if rel_cursor.cursor_over {
+                BTN_HOVER_BORDER
+            } else {
+                BTN_BORDER
+            });
+            if *border != next_border {
+                *border = next_border;
+            }
+            continue;
+        }
+
+        let hovered = title_action_visible(title, btn.0) && rel_cursor.cursor_over;
+        let pressed = hovered && left_held;
+        let is_accent = matches!(
+            btn.0,
+            TitleAction::PlayRow(_) | TitleAction::OpenNewWorld | TitleAction::CreateAndPlay
+        );
+        let is_danger = matches!(
+            btn.0,
+            TitleAction::DeleteRow(_) | TitleAction::ConfirmDelete | TitleAction::Quit
+        );
+        let (next_bg, next_border) = if is_danger {
+            if pressed {
+                (BTN_PRESS_BG, QUIT_BORDER)
+            } else if hovered {
+                (QUIT_HOVER_BG, QUIT_BORDER)
+            } else {
+                (QUIT_BG, QUIT_BORDER)
+            }
+        } else if is_accent {
+            if pressed {
+                (BTN_PRESS_BG, ACCENT_BORDER)
+            } else if hovered {
+                (ACCENT_HOVER_BG, ACCENT_BORDER)
+            } else {
+                (ACCENT_BG, ACCENT_BORDER)
+            }
+        } else if pressed {
+            (BTN_PRESS_BG, BTN_HOVER_BORDER)
+        } else if hovered {
+            (BTN_HOVER_BG, BTN_HOVER_BORDER)
+        } else {
+            (BTN_BG, BTN_BORDER)
+        };
+        if bg.0 != next_bg {
+            bg.0 = next_bg;
+        }
+        let next_border_all = BorderColor::all(next_border);
+        if *border != next_border_all {
+            *border = next_border_all;
+        }
+    }
+}
+
+#[inline]
+fn set_flex_vis(node: &mut Node, vis: &mut Visibility, active: bool) {
+    let next_display = if active { Display::Flex } else { Display::None };
+    let next_vis = if active {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    if node.display != next_display {
+        node.display = next_display;
+    }
+    if *vis != next_vis {
+        *vis = next_vis;
+    }
+}
+
+#[inline]
+fn set_text(text: &mut Text, value: &str) {
+    if text.0 != value {
+        text.0.clear();
+        text.0.push_str(value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use bevy::app::TaskPoolPlugin;
+    use bevy::gizmos::config::{DefaultGizmoConfigGroup, GizmoConfig, GizmoConfigStore};
+    use bevy::gizmos::gizmos::GizmoStorage;
+    use bevy::input::mouse::MouseWheel;
+    use bevy::window::{CursorOptions, PresentMode, WindowFocused, WindowResolution};
+    use bevy::winit::UpdateMode;
+    use voxel::{BlockId, ChunkCoord, LocalPos};
+
+    use super::*;
+    use crate::camera::CameraPlugin;
+    use crate::editing::{CrosshairRoot, EditingPlugin};
+    use crate::hud::{HudPanel, HudPlugin};
+    use crate::menu::{MenuAction, MenuPlugin, PauseBackdropCamera};
+    use crate::persist::PersistExitPlugin;
+    use crate::player::PlayerPlugin;
+    use crate::world_sync::WorldSyncPlugin;
+
+    struct TempSavesGuard(PathBuf);
+
+    impl TempSavesGuard {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "verdantor_client_title_{tag}_{}_{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempSavesGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn setup_title_test_app(saves_root: PathBuf) -> (App, Entity) {
+        let mut app = App::new();
+        let mut gizmo_store = GizmoConfigStore::default();
+        gizmo_store.insert(GizmoConfig::default(), DefaultGizmoConfigGroup);
+        app.add_plugins(TaskPoolPlugin::default())
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<bevy::input::mouse::AccumulatedMouseMotion>()
+            .init_resource::<Time>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<TerrainMaterial>>()
+            .insert_resource(gizmo_store)
+            .init_resource::<GizmoStorage<DefaultGizmoConfigGroup, ()>>()
+            .insert_resource(SharedTerrainMaterial(Handle::default()))
+            .add_message::<WindowFocused>()
+            .add_message::<MouseWheel>()
+            .add_message::<KeyboardInput>()
+            .add_message::<AppExit>()
+            .insert_resource(ViewConfig {
+                radius_chunks: 1,
+                lod_max: 0,
+            })
+            .insert_resource(CameraState::new(true))
+            .insert_resource(PauseMenuState::for_mode(GameMode::Title))
+            .insert_resource(SavesRoot(saves_root))
+            .insert_resource(BaseContentRegistry::default());
+
+        let window = app
+            .world_mut()
+            .spawn((
+                PrimaryWindow,
+                Window {
+                    focused: true,
+                    present_mode: PresentMode::AutoVsync,
+                    resolution: WindowResolution::new(1280, 720),
+                    ..default()
+                },
+                CursorOptions::default(),
+            ))
+            .id();
+
+        let content = Arc::clone(&app.world().resource::<BaseContentRegistry>().0);
+        app.add_plugins((
+            WorldSyncPlugin {
+                burst_load_budget: false,
+                lod_max: 0,
+                load_initial_world: false,
+                storage: None,
+                content,
+            },
+            CameraPlugin,
+            PlayerPlugin,
+            EditingPlugin,
+            HudPlugin { enabled: true },
+            MenuPlugin,
+            TitlePlugin,
+            PersistExitPlugin,
+        ));
+        app.update();
+        (app, window)
+    }
+
+    fn click_title(app: &mut App, action: TitleAction) {
+        let world = app.world_mut();
+        let mut q = world.query::<(&TitleButton, &mut RelativeCursorPosition)>();
+        for (btn, mut rel) in q.iter_mut(world) {
+            rel.cursor_over = btn.0 == action;
+        }
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .reset_all();
+    }
+
+    fn click_save_and_title(app: &mut App) {
+        let world = app.world_mut();
+        let mut q = world.query::<(&crate::menu::MenuButton, &mut RelativeCursorPosition)>();
+        for (btn, mut rel) in q.iter_mut(world) {
+            rel.cursor_over = matches!(btn.0, MenuAction::SaveAndTitle);
+        }
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .reset_all();
+    }
+
+    fn press_key(app: &mut App, key: KeyCode) {
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(key);
+        app.update();
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.release(key);
+        keys.clear();
+    }
+
+    fn step_until_world_settled(app: &mut App) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            app.update();
+            let sync = app.world().resource::<WorldSyncState>();
+            if sync.is_settled() && sync.visible_mesh_count() > 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let sync = app.world().resource::<WorldSyncState>();
+        panic!(
+            "世界未在超时时间内流式就绪: settled={}, visible={}, stats={:?}",
+            sync.is_settled(),
+            sync.visible_mesh_count(),
+            sync.stats()
+        );
+    }
+
+    #[test]
+    fn title_cold_start_idle_zero_chunks_and_settings_back_returns_to_title() {
+        let guard = TempSavesGuard::new("idle");
+        let (mut app, _) = setup_title_test_app(guard.0.clone());
+
+        {
+            let world = app.world_mut();
+            assert_eq!(world.resource::<PauseMenuState>().mode, GameMode::Title);
+            assert!(world.non_send::<StreamerHost>().streamer.is_none());
+            assert_eq!(
+                world
+                    .query_filtered::<Entity, With<TerrainChunk>>()
+                    .iter(world)
+                    .count(),
+                0
+            );
+            assert_eq!(world.resource::<Assets<Mesh>>().len(), 0);
+            assert!(
+                !world
+                    .query_filtered::<&Camera, With<FlyCamera>>()
+                    .single(world)
+                    .unwrap()
+                    .is_active
+            );
+            let (backdrop_cam, backdrop_default) = world
+                .query_filtered::<(&Camera, Has<IsDefaultUiCamera>), With<PauseBackdropCamera>>()
+                .single(world)
+                .unwrap();
+            assert!(backdrop_cam.is_active);
+            assert!(backdrop_default);
+            assert_eq!(
+                world
+                    .query_filtered::<Entity, (With<Camera>, With<IsDefaultUiCamera>)>()
+                    .iter(world)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                world.resource::<bevy::winit::WinitSettings>().focused_mode,
+                UpdateMode::Reactive {
+                    wait: Duration::from_millis(100),
+                    react_to_device_events: false,
+                    react_to_user_events: true,
+                    react_to_window_events: true,
+                }
+            );
+            assert_eq!(
+                *world
+                    .query_filtered::<&Visibility, With<CrosshairRoot>>()
+                    .single(world)
+                    .unwrap(),
+                Visibility::Hidden
+            );
+            assert_eq!(
+                *world
+                    .query_filtered::<&Visibility, With<HudPanel>>()
+                    .single(world)
+                    .unwrap(),
+                Visibility::Hidden
+            );
+        }
+
+        // Title -> Settings -> Back & Esc 准确回到 Title。
+        click_title(&mut app, TitleAction::OpenSettings);
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Title
+        );
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().page,
+            PausePage::Settings
+        );
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().settings_return,
+            SettingsReturn::Title
+        );
+        press_key(&mut app, KeyCode::Escape);
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Title
+        );
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().page,
+            PausePage::Main
+        );
+    }
+
+    #[test]
+    fn world_switch_clears_all_residues_and_restores_saved_world_losslessly() {
+        let guard = TempSavesGuard::new("switch");
+        let (mut app, window) = setup_title_test_app(guard.0.clone());
+
+        // 1. 创建世界 A (默认 world-1) 并放砖 + 旋转视角。
+        click_title(&mut app, TitleAction::OpenNewWorld);
+        click_title(&mut app, TitleAction::CreateAndPlay);
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Playing
+        );
+        assert!(app.world().resource::<CameraState>().just_locked_this_frame);
+        step_until_world_settled(&mut app);
+
+        let brick_voxel = {
+            let world = app.world_mut();
+            let hit = world
+                .non_send::<StreamerHost>()
+                .streamer
+                .as_ref()
+                .unwrap()
+                .collider()
+                .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
+                .unwrap();
+            let place = hit.place_voxel;
+            world.resource_mut::<CameraState>().yaw = 0.42;
+            let mut tf = world
+                .query_filtered::<&mut Transform, With<FlyCamera>>()
+                .single_mut(world)
+                .unwrap();
+            tf.translation = Vec3::new(8.25, hit.point_m[1] + 4.0, 8.25);
+            tf.look_at(Vec3::new(8.25, hit.point_m[1], 8.25), Vec3::NEG_Z);
+            place
+        };
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Right);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .reset_all();
+
+        let b_cc = ChunkCoord::from_world_voxel(brick_voxel[0], brick_voxel[1], brick_voxel[2]);
+        let b_lp = LocalPos::from_world_voxel(brick_voxel[0], brick_voxel[1], brick_voxel[2]);
+        assert_eq!(
+            app.world()
+                .non_send::<StreamerHost>()
+                .streamer
+                .as_ref()
+                .unwrap()
+                .chunk(b_cc)
+                .unwrap()
+                .get(b_lp.index())
+                .block,
+            BlockId(1)
+        );
+
+        // 2. Esc -> Save & Title：断言零实体、零网格、Streamer 为 None，且世界 A 已落盘。
+        press_key(&mut app, KeyCode::Escape);
+        click_save_and_title(&mut app);
+
+        {
+            let world = app.world_mut();
+            assert_eq!(world.resource::<PauseMenuState>().mode, GameMode::Title);
+            assert!(world.non_send::<StreamerHost>().streamer.is_none());
+            assert_eq!(
+                world
+                    .query_filtered::<Entity, With<TerrainChunk>>()
+                    .iter(world)
+                    .count(),
+                0
+            );
+            assert_eq!(world.resource::<Assets<Mesh>>().len(), 0);
+            assert_eq!(world.resource::<WorldSyncState>().visible_mesh_count(), 0);
+            assert_eq!(world.resource::<TitleState>().worlds[0].dir_name, "world-1");
+            assert!(world.resource::<TitleState>().worlds[0].saved_chunks >= 1);
+        }
+
+        // 3. 创建并进入世界 B (seed="b")，断言不含世界 A 的砖块。
+        click_title(&mut app, TitleAction::OpenNewWorld);
+        assert_eq!(
+            app.world().resource::<TitleState>().page,
+            TitlePage::NewWorld
+        );
+        click_title(&mut app, TitleAction::FocusField(InputField::Seed));
+        assert_eq!(
+            app.world().resource::<TitleState>().focused_field,
+            InputField::Seed
+        );
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::KeyB,
+            logical_key: Key::Character("b".into()),
+            state: ButtonState::Pressed,
+            text: Some("b".into()),
+            repeat: false,
+            window,
+        });
+        click_title(&mut app, TitleAction::CreateAndPlay);
+        assert_eq!(app.world().resource::<TitleState>().error, None);
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Playing
+        );
+        assert!(app.world().non_send::<StreamerHost>().streamer.is_some());
+        step_until_world_settled(&mut app);
+        assert_eq!(
+            app.world()
+                .non_send::<StreamerHost>()
+                .streamer
+                .as_ref()
+                .unwrap()
+                .chunk(b_cc)
+                .unwrap()
+                .get(b_lp.index())
+                .block,
+            BlockId(0)
+        );
+
+        // 4. Save & Title -> 重开世界 A，断言砖块与保存的 yaw 无损恢复；同时验证删盘二次确认。
+        press_key(&mut app, KeyCode::Escape);
+        click_save_and_title(&mut app);
+
+        let row_world2 = app
+            .world()
+            .resource::<TitleState>()
+            .worlds
+            .iter()
+            .position(|w| w.dir_name == "world-2")
+            .unwrap();
+        click_title(&mut app, TitleAction::DeleteRow(row_world2));
+        assert_eq!(
+            app.world()
+                .resource::<TitleState>()
+                .pending_delete
+                .as_deref(),
+            Some("world-2")
+        );
+        click_title(&mut app, TitleAction::CancelDelete);
+        assert!(
+            app.world()
+                .resource::<TitleState>()
+                .pending_delete
+                .is_none()
+        );
+        assert!(guard.0.join("world-2").exists());
+        click_title(&mut app, TitleAction::DeleteRow(row_world2));
+        click_title(&mut app, TitleAction::ConfirmDelete);
+        assert!(!guard.0.join("world-2").exists());
+        assert_eq!(app.world().resource::<TitleState>().worlds.len(), 1);
+
+        click_title(&mut app, TitleAction::PlayRow(0));
+        step_until_world_settled(&mut app);
+        assert_eq!(
+            app.world()
+                .non_send::<StreamerHost>()
+                .streamer
+                .as_ref()
+                .unwrap()
+                .chunk(b_cc)
+                .unwrap()
+                .get(b_lp.index())
+                .block,
+            BlockId(1)
+        );
+        assert!((app.world().resource::<CameraState>().yaw - 0.42).abs() < 1e-5);
+    }
+}

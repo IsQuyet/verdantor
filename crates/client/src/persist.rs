@@ -17,8 +17,7 @@ use world::{
 
 use crate::bench::{EditBenchSample, print_edit_group};
 use crate::camera::{CameraState, ClientStep, FlyCamera};
-use crate::material::{SharedTerrainMaterial, TerrainMaterial};
-use crate::mesh_pack::CHUNK_SIZE_METERS;
+use crate::material::{SharedTerrainMaterial, TerrainMaterial, world_offset_vec4};
 use crate::player::{MoveMode, PlayerState};
 use crate::world_sync::{SharedRenderTelemetry, StreamerHost, WorldSyncState};
 
@@ -124,12 +123,38 @@ fn sync_initial_world_offset(
         return;
     }
     if let Some(mut mat) = materials.get_mut(&shared_mat.0) {
-        mat.extension.uniform.world_offset = Vec4::new(
-            cam_state.anchor.x as f32 * CHUNK_SIZE_METERS,
-            cam_state.anchor.y as f32 * CHUNK_SIZE_METERS,
-            cam_state.anchor.z as f32 * CHUNK_SIZE_METERS,
-            0.0,
-        );
+        mat.extension.uniform.world_offset = world_offset_vec4(cam_state.anchor);
+    }
+}
+
+pub(crate) fn save_and_shutdown_streamer(
+    streamer: WorldStreamer,
+    cam_state: &CameraState,
+    player: &PlayerState,
+    camera_tf: Option<&Transform>,
+) -> Result<(), String> {
+    let mut meta_err = None;
+    if let Some(storage) = streamer.storage() {
+        let prev_meta = storage.meta();
+        let player_pos = camera_tf.map_or(prev_meta.player_pos, |tf| {
+            cam_state.world_meters_f32(tf.translation)
+        });
+        let updated_meta = WorldMeta {
+            player_pos,
+            player_yaw_pitch: [cam_state.yaw, cam_state.pitch],
+            walk_mode: player.mode == MoveMode::Walk,
+            ..prev_meta
+        };
+        if let Err(err) = storage.save_meta(updated_meta) {
+            meta_err = Some(format!("保存 world.meta 失败: {err}"));
+        }
+    }
+    let shutdown_res = streamer
+        .shutdown()
+        .map_err(|err| format!("排空并关闭持久化存储失败: {err}"));
+    match (meta_err, shutdown_res) {
+        (Some(e), _) | (None, Err(e)) => Err(e),
+        (None, Ok(())) => Ok(()),
     }
 }
 
@@ -138,31 +163,20 @@ fn flush_and_save_on_exit(
     cam_state: Res<CameraState>,
     player: Res<PlayerState>,
     camera: Query<&Transform, With<FlyCamera>>,
-    streamer_host: NonSend<StreamerHost>,
+    mut streamer_host: NonSendMut<StreamerHost>,
     mut guard: ResMut<PersistExitGuard>,
 ) {
     if guard.flushed || exits.read().next().is_none() {
         return;
     }
     guard.flushed = true;
-    let Some(storage) = streamer_host.streamer.storage() else {
+    let Some(streamer) = streamer_host.take_and_reset_channel() else {
         return;
     };
-    let prev_meta = storage.meta();
-    let player_pos = camera.single().map_or(prev_meta.player_pos, |tf| {
-        cam_state.world_meters_f32(tf.translation)
-    });
-    let updated_meta = WorldMeta {
-        player_pos,
-        player_yaw_pitch: [cam_state.yaw, cam_state.pitch],
-        walk_mode: player.mode == MoveMode::Walk,
-        ..prev_meta
-    };
-    if let Err(err) = storage.save_meta(updated_meta) {
-        eprintln!("verdantor: 保存 world.meta 失败: {err}");
-    }
-    if let Err(err) = streamer_host.streamer.shutdown_storage() {
-        eprintln!("verdantor: 退出排空持久化写队列失败: {err}");
+    if let Err(err) =
+        save_and_shutdown_streamer(streamer, &cam_state, &player, camera.single().ok())
+    {
+        eprintln!("verdantor: {err}");
     }
 }
 
@@ -301,7 +315,11 @@ fn step_persist_bench_update(
 
             if runner.settled_ticks >= 3 {
                 sync.burst_load_budget = false;
-                let collider = streamer_host.streamer.collider();
+                let collider = streamer_host
+                    .streamer
+                    .as_ref()
+                    .expect("持久化阶段 A 必须存在活跃 WorldStreamer")
+                    .collider();
                 let center_hit = collider
                     .raycast([8.25, 24.0, 2.25], [0.0, -1.0, 0.0], 32.0)
                     .expect("持久化阶段 A 必须命中近景地表");
@@ -491,7 +509,11 @@ fn submit_persist_edit(
     op: impl FnOnce(&mut WorldStreamer) -> world::EditOutcome,
 ) {
     let t0 = Instant::now();
-    let outcome = op(&mut streamer_host.streamer);
+    let streamer = streamer_host
+        .streamer
+        .as_mut()
+        .expect("持久化阶段 A 必须存在活跃 WorldStreamer");
+    let outcome = op(streamer);
     let cpu_edit_ms = t0.elapsed().as_secs_f64() * 1000.0;
     assert!(outcome.modified_voxels > 0, "阶段 A 编辑操作必须修改体素");
     for &c in &outcome.dirty_chunks {
@@ -504,7 +526,7 @@ fn submit_persist_edit(
     }
     let t1 = Instant::now();
     sync.apply_edit_meshes_immediately(
-        &mut streamer_host.streamer,
+        streamer,
         &outcome.updated_meshes,
         commands,
         meshes,
@@ -567,7 +589,10 @@ fn step_persist_bench_collect(
         && runner.cooldown_left == 0
         && runner.pending.is_none()
     {
-        let streamer = &streamer_host.streamer;
+        let streamer = streamer_host
+            .streamer
+            .as_ref()
+            .expect("持久化阶段 A 必须存在活跃 WorldStreamer");
         let collider = streamer.collider();
         let storage = streamer
             .storage()
@@ -924,6 +949,8 @@ fn verify_world_matches(
 
 #[cfg(test)]
 mod tests {
+    use crate::mesh_pack::CHUNK_SIZE_METERS;
+
     use super::*;
 
     #[test]

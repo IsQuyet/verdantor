@@ -6,13 +6,14 @@ use bevy::text::FontSize;
 
 use crate::camera::{CameraState, ClientStep, FlyCamera, ViewConfig};
 use crate::editing::EditState;
+use crate::menu::{GameMode, PauseMenuState};
 use crate::player::{MoveMode, PlayerState};
 use crate::world_sync::{SharedRenderTelemetry, WorldSyncState};
 
 const HUD_REFRESH_INTERVAL_SECS: f32 = 0.18;
 
 #[derive(Component)]
-struct HudPanel;
+pub(crate) struct HudPanel;
 
 #[derive(Component)]
 struct HudText;
@@ -22,6 +23,7 @@ struct HudSources<'w, 's> {
     keys: Res<'w, ButtonInput<KeyCode>>,
     view_config: Res<'w, ViewConfig>,
     cam_state: Res<'w, CameraState>,
+    menu: Option<Res<'w, PauseMenuState>>,
     player: Res<'w, PlayerState>,
     edit: Res<'w, EditState>,
     camera: Single<'w, 's, &'static Transform, With<FlyCamera>>,
@@ -93,9 +95,37 @@ fn update_hud(
     time: Res<Time>,
     sources: HudSources,
     mut hud: ResMut<HudState>,
+    mut was_in_title: Local<bool>,
     mut panel_vis: Single<&mut Visibility, With<HudPanel>>,
     mut text: Single<&mut Text, With<HudText>>,
 ) {
+    let in_title = sources
+        .menu
+        .as_deref()
+        .is_some_and(|m| m.mode == GameMode::Title);
+    if in_title {
+        *was_in_title = true;
+        if **panel_vis != Visibility::Hidden {
+            **panel_vis = Visibility::Hidden;
+        }
+        return;
+    }
+    if *was_in_title {
+        *was_in_title = false;
+        let next = if hud.visible {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if **panel_vis != next {
+            **panel_vis = next;
+        }
+        if hud.visible {
+            hud.force_refresh = true;
+            hud.timer.reset();
+        }
+    }
+
     let dt_ms = f64::from(time.delta_secs()) * 1000.0;
     if dt_ms > 0.0 {
         hud.ema_ms = hud.ema_ms * 0.9 + dt_ms * 0.1;

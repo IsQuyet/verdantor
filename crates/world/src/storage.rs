@@ -463,6 +463,17 @@ impl WorldStorage {
         WorldMeta::decode(&bytes)
     }
 
+    pub(crate) fn write_initial_meta(dir: &Path, meta: &WorldMeta) -> io::Result<()> {
+        write_meta_atomic(dir, meta)
+    }
+
+    pub(crate) fn saved_chunk_count_in_dir(dir: &Path) -> usize {
+        let Ok(mut file) = File::open(dir.join(LOG_FILE)) else {
+            return 0;
+        };
+        scan_log_readonly(&mut file).map_or(0, |(disk, _)| disk.index.len())
+    }
+
     /// 原子覆盖写入 `world.meta`（`world.meta.tmp` -> `sync_all` -> 替换）。
     pub fn save_meta(&self, meta: WorldMeta) -> io::Result<()> {
         let _guard = self.meta_write_lock.lock().map_err(|_| lock_poisoned())?;
@@ -695,6 +706,15 @@ fn parse_record_header(header: &[u8]) -> io::Result<ParsedHeader> {
 }
 
 fn scan_log(file: &mut File) -> io::Result<DiskState> {
+    let (disk, file_len) = scan_log_readonly(file)?;
+    if disk.log_bytes < file_len {
+        file.set_len(disk.log_bytes)?;
+        file.sync_data()?;
+    }
+    Ok(disk)
+}
+
+fn scan_log_readonly(file: &mut File) -> io::Result<(DiskState, u64)> {
     let file_len = file.metadata()?.len();
     file.seek(SeekFrom::Start(0))?;
     let mut index = HashMap::new();
@@ -741,16 +761,14 @@ fn scan_log(file: &mut File) -> io::Result<DiskState> {
         }
     }
 
-    if offset < file_len {
-        file.set_len(offset)?;
-        file.sync_data()?;
-    }
-
-    Ok(DiskState {
-        index,
-        total_records,
-        log_bytes: offset,
-    })
+    Ok((
+        DiskState {
+            index,
+            total_records,
+            log_bytes: offset,
+        },
+        file_len,
+    ))
 }
 
 const fn should_auto_compact(total_records: usize, live_records: usize, log_bytes: u64) -> bool {

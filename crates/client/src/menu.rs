@@ -13,30 +13,31 @@ use bevy::winit::{UpdateMode, WinitSettings};
 use crate::camera::{
     CameraState, ClientStep, DEFAULT_LOOK_SENSITIVITY, FlyCamera, ViewConfig, apply_cursor_lock,
 };
+use crate::world_sync::StreamerHost;
 
-const OVERLAY_BG: Color = Color::srgba(0.03, 0.05, 0.09, 0.64);
-const BACKDROP_BG: Color = Color::srgb(0.06, 0.09, 0.14);
-const CARD_BG: Color = Color::srgba(0.08, 0.11, 0.16, 0.94);
-const CARD_BORDER: Color = Color::srgba(0.32, 0.45, 0.62, 0.78);
-const ROW_BG: Color = Color::srgba(0.11, 0.15, 0.21, 0.85);
+pub(crate) const OVERLAY_BG: Color = Color::srgba(0.03, 0.05, 0.09, 0.64);
+pub(crate) const BACKDROP_BG: Color = Color::srgb(0.06, 0.09, 0.14);
+pub(crate) const CARD_BG: Color = Color::srgba(0.08, 0.11, 0.16, 0.94);
+pub(crate) const CARD_BORDER: Color = Color::srgba(0.32, 0.45, 0.62, 0.78);
+pub(crate) const ROW_BG: Color = Color::srgba(0.11, 0.15, 0.21, 0.85);
 
-const BTN_BG: Color = Color::srgba(0.16, 0.21, 0.29, 0.95);
-const BTN_HOVER_BG: Color = Color::srgba(0.23, 0.30, 0.40, 0.98);
-const BTN_PRESS_BG: Color = Color::srgba(0.12, 0.16, 0.23, 0.98);
-const BTN_BORDER: Color = Color::srgba(0.36, 0.46, 0.60, 0.70);
-const BTN_HOVER_BORDER: Color = Color::srgba(0.58, 0.74, 0.92, 0.95);
+pub(crate) const BTN_BG: Color = Color::srgba(0.16, 0.21, 0.29, 0.95);
+pub(crate) const BTN_HOVER_BG: Color = Color::srgba(0.23, 0.30, 0.40, 0.98);
+pub(crate) const BTN_PRESS_BG: Color = Color::srgba(0.12, 0.16, 0.23, 0.98);
+pub(crate) const BTN_BORDER: Color = Color::srgba(0.36, 0.46, 0.60, 0.70);
+pub(crate) const BTN_HOVER_BORDER: Color = Color::srgba(0.58, 0.74, 0.92, 0.95);
 
-const ACCENT_BG: Color = Color::srgba(0.15, 0.38, 0.48, 0.96);
-const ACCENT_HOVER_BG: Color = Color::srgba(0.20, 0.48, 0.60, 0.98);
-const ACCENT_BORDER: Color = Color::srgba(0.42, 0.82, 0.92, 0.92);
+pub(crate) const ACCENT_BG: Color = Color::srgba(0.15, 0.38, 0.48, 0.96);
+pub(crate) const ACCENT_HOVER_BG: Color = Color::srgba(0.20, 0.48, 0.60, 0.98);
+pub(crate) const ACCENT_BORDER: Color = Color::srgba(0.42, 0.82, 0.92, 0.92);
 
-const QUIT_BG: Color = Color::srgba(0.34, 0.15, 0.17, 0.95);
-const QUIT_HOVER_BG: Color = Color::srgba(0.46, 0.20, 0.22, 0.98);
-const QUIT_BORDER: Color = Color::srgba(0.76, 0.38, 0.40, 0.78);
+pub(crate) const QUIT_BG: Color = Color::srgba(0.34, 0.15, 0.17, 0.95);
+pub(crate) const QUIT_HOVER_BG: Color = Color::srgba(0.46, 0.20, 0.22, 0.98);
+pub(crate) const QUIT_BORDER: Color = Color::srgba(0.76, 0.38, 0.40, 0.78);
 
-const TEXT_PRIMARY: Color = Color::srgb(0.95, 0.97, 1.0);
-const TEXT_MUTED: Color = Color::srgb(0.72, 0.79, 0.88);
-const TEXT_WARN: Color = Color::srgb(0.96, 0.76, 0.38);
+pub(crate) const TEXT_PRIMARY: Color = Color::srgb(0.95, 0.97, 1.0);
+pub(crate) const TEXT_MUTED: Color = Color::srgb(0.72, 0.79, 0.88);
+pub(crate) const TEXT_WARN: Color = Color::srgb(0.96, 0.76, 0.38);
 
 const VIEW_DISTANCE_LODS: [u8; 3] = [1, 2, 3];
 const LIVE_PAUSE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
@@ -44,6 +45,7 @@ const ECO_PAUSE_FRAME_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameMode {
+    Title,
     Playing,
     Paused,
 }
@@ -52,6 +54,13 @@ pub enum GameMode {
 pub enum PausePage {
     Main,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsReturn {
+    #[default]
+    Paused,
+    Title,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -64,26 +73,28 @@ pub enum MenuBgMode {
 #[derive(Component)]
 pub struct PauseBackdropCamera;
 
+#[derive(Resource, Default)]
+pub(crate) struct TitleAvailable;
+
+#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnloadToTitle;
+
 #[derive(Resource, Debug, Clone, Copy, PartialEq)]
 pub struct PauseMenuState {
     pub mode: GameMode,
     pub page: PausePage,
+    pub settings_return: SettingsReturn,
     pub bg_mode: MenuBgMode,
     pub window_unfocused: bool,
     pub prev_window_focused: bool,
     pub sensitivity_scale: f32,
+    pub(crate) prev_mode: GameMode,
+    pub(crate) prev_page: PausePage,
 }
 
 impl Default for PauseMenuState {
     fn default() -> Self {
-        Self {
-            mode: GameMode::Paused,
-            page: PausePage::Main,
-            bg_mode: MenuBgMode::Live30Fps,
-            window_unfocused: false,
-            prev_window_focused: true,
-            sensitivity_scale: 1.0,
-        }
+        Self::for_mode(GameMode::Paused)
     }
 }
 
@@ -91,6 +102,25 @@ impl PauseMenuState {
     pub const MIN_SENSITIVITY_SCALE: f32 = 0.25;
     pub const MAX_SENSITIVITY_SCALE: f32 = 3.0;
     pub const SENSITIVITY_STEP: f32 = 0.25;
+
+    #[must_use]
+    pub const fn for_mode(mode: GameMode) -> Self {
+        let settings_return = match mode {
+            GameMode::Title => SettingsReturn::Title,
+            GameMode::Playing | GameMode::Paused => SettingsReturn::Paused,
+        };
+        Self {
+            mode,
+            page: PausePage::Main,
+            settings_return,
+            bg_mode: MenuBgMode::Live30Fps,
+            window_unfocused: false,
+            prev_window_focused: true,
+            sensitivity_scale: 1.0,
+            prev_mode: mode,
+            prev_page: PausePage::Main,
+        }
+    }
 
     #[inline]
     pub const fn is_playing(&self) -> bool {
@@ -131,15 +161,15 @@ pub(crate) const fn interactive_focused_update_mode(
 ) -> UpdateMode {
     match (mode, bg_mode) {
         (GameMode::Playing, _) => UpdateMode::Continuous,
-        (GameMode::Paused, MenuBgMode::Live30Fps) => {
-            interactive_unfocused_update_mode(MenuBgMode::Live30Fps)
-        }
-        (GameMode::Paused, MenuBgMode::EcoOff) => UpdateMode::Reactive {
+        (GameMode::Title, _) | (GameMode::Paused, MenuBgMode::EcoOff) => UpdateMode::Reactive {
             wait: ECO_PAUSE_FRAME_INTERVAL,
             react_to_device_events: false,
             react_to_user_events: true,
             react_to_window_events: true,
         },
+        (GameMode::Paused, MenuBgMode::Live30Fps) => {
+            interactive_unfocused_update_mode(MenuBgMode::Live30Fps)
+        }
     }
 }
 
@@ -158,13 +188,21 @@ pub(crate) const fn interactive_unfocused_update_mode(bg_mode: MenuBgMode) -> Up
 }
 
 #[inline]
+pub(crate) const fn interactive_unfocused_for(mode: GameMode, bg_mode: MenuBgMode) -> UpdateMode {
+    match mode {
+        GameMode::Title => interactive_unfocused_update_mode(MenuBgMode::EcoOff),
+        GameMode::Playing | GameMode::Paused => interactive_unfocused_update_mode(bg_mode),
+    }
+}
+
+#[inline]
 pub(crate) const fn interactive_winit_settings(
     mode: GameMode,
     bg_mode: MenuBgMode,
 ) -> WinitSettings {
     WinitSettings {
         focused_mode: interactive_focused_update_mode(mode, bg_mode),
-        unfocused_mode: interactive_unfocused_update_mode(bg_mode),
+        unfocused_mode: interactive_unfocused_for(mode, bg_mode),
     }
 }
 
@@ -172,6 +210,7 @@ pub(crate) const fn interactive_winit_settings(
 pub(crate) enum MenuAction {
     Resume,
     OpenSettings,
+    SaveAndTitle,
     SaveAndQuit,
     ToggleVsync,
     ToggleMenuBg,
@@ -183,6 +222,9 @@ pub(crate) enum MenuAction {
 
 #[derive(Component)]
 struct PauseMenuOverlay;
+
+#[derive(Component)]
+struct SaveAndTitleButton;
 
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 enum MenuPageNode {
@@ -201,8 +243,15 @@ enum MenuTextSlot {
     ViewOption(u8),
 }
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum MenuStep {
+    HandleMenu,
+    HandleTitle,
+    Sync,
+}
+
 #[derive(Component)]
-struct MenuButton(MenuAction);
+pub(crate) struct MenuButton(pub(crate) MenuAction);
 
 pub struct MenuPlugin;
 
@@ -211,9 +260,22 @@ impl Plugin for MenuPlugin {
         app.init_resource::<PauseMenuState>()
             .init_resource::<PauseFramePacer>()
             .init_resource::<WinitSettings>()
+            .add_message::<UnloadToTitle>()
+            .configure_sets(
+                Update,
+                (MenuStep::HandleMenu, MenuStep::HandleTitle, MenuStep::Sync)
+                    .chain()
+                    .in_set(ClientStep::Menu),
+            )
             .add_systems(Startup, spawn_pause_menu)
             .add_systems(PostStartup, sync_initial_runtime_mode)
-            .add_systems(Update, drive_pause_menu.in_set(ClientStep::Menu))
+            .add_systems(
+                Update,
+                (
+                    drive_pause_menu.in_set(MenuStep::HandleMenu),
+                    sync_menu_runtime.in_set(MenuStep::Sync),
+                ),
+            )
             .add_systems(Last, pace_live_pause_frames.after(OnAppExitSystems));
     }
 }
@@ -258,7 +320,11 @@ fn spawn_pause_menu(
         .spawn((
             PauseMenuOverlay,
             GlobalZIndex(20),
-            Visibility::Inherited,
+            if menu.mode == GameMode::Paused {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            },
             Node {
                 position_type: PositionType::Absolute,
                 width: Val::Percent(100.0),
@@ -336,6 +402,15 @@ fn spawn_pause_menu(
                         BTN_BORDER,
                         (),
                     );
+                    spawn_action_button(
+                        main_page,
+                        "Save & Title",
+                        MenuAction::SaveAndTitle,
+                        BTN_BG,
+                        BTN_BORDER,
+                        (),
+                    )
+                    .insert(SaveAndTitleButton);
                     spawn_action_button(
                         main_page,
                         "Save & Quit",
@@ -476,37 +551,37 @@ fn spawn_pause_menu(
         });
 }
 
-fn spawn_action_button(
-    parent: &mut ChildSpawnerCommands,
+fn spawn_action_button<'a>(
+    parent: &'a mut ChildSpawnerCommands,
     label: &str,
     action: MenuAction,
     bg: Color,
     border: Color,
     label_marker: impl Bundle,
-) {
-    parent
-        .spawn((
-            MenuButton(action),
-            RelativeCursorPosition::default(),
-            Node {
-                height: Val::Px(42.0),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                border: UiRect::all(Val::Px(1.0)),
-                border_radius: BorderRadius::all(Val::Px(6.0)),
-                ..default()
-            },
-            BackgroundColor(bg),
-            BorderColor::all(border),
-        ))
-        .with_children(|btn| {
-            btn.spawn((
-                Text::new(label),
-                TextFont::from_font_size(FontSize::Px(16.0)),
-                TextColor(TEXT_PRIMARY),
-                label_marker,
-            ));
-        });
+) -> EntityCommands<'a> {
+    let mut cmds = parent.spawn((
+        MenuButton(action),
+        RelativeCursorPosition::default(),
+        Node {
+            height: Val::Px(42.0),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            border: UiRect::all(Val::Px(1.0)),
+            border_radius: BorderRadius::all(Val::Px(6.0)),
+            ..default()
+        },
+        BackgroundColor(bg),
+        BorderColor::all(border),
+    ));
+    cmds.with_children(|btn| {
+        btn.spawn((
+            Text::new(label),
+            TextFont::from_font_size(FontSize::Px(16.0)),
+            TextColor(TEXT_PRIMARY),
+            label_marker,
+        ));
+    });
+    cmds
 }
 
 fn spawn_compact_button(
@@ -590,11 +665,23 @@ type MenuButtonQuery<'w, 's> = Query<
     ),
 >;
 
+type SaveTitleBtnQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static mut Node, &'static mut Visibility),
+    (
+        With<SaveAndTitleButton>,
+        Without<PauseMenuOverlay>,
+        Without<MenuPageNode>,
+    ),
+>;
+
 #[derive(SystemParam)]
 struct MenuNodes<'w, 's> {
     overlay: Query<'w, 's, &'static mut Visibility, With<PauseMenuOverlay>>,
     pages: MenuPageQuery<'w, 's>,
     buttons: MenuButtonQuery<'w, 's>,
+    save_title_btn: SaveTitleBtnQuery<'w, 's>,
 }
 
 type FlyCameraQuery<'w, 's> = Query<
@@ -622,7 +709,10 @@ const fn page_matches(page: PausePage, action: MenuAction) -> bool {
     match page {
         PausePage::Main => matches!(
             action,
-            MenuAction::Resume | MenuAction::OpenSettings | MenuAction::SaveAndQuit
+            MenuAction::Resume
+                | MenuAction::OpenSettings
+                | MenuAction::SaveAndTitle
+                | MenuAction::SaveAndQuit
         ),
         PausePage::Settings => matches!(
             action,
@@ -650,10 +740,9 @@ fn sync_initial_runtime_mode(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "菜单状态机在单帧内同步窗口焦点、光标锁定、相机/帧率模式、设置参数与 UI 视图"
+    reason = "菜单输入处理在单帧内同步窗口焦点、快捷键与设置按钮动作"
 )]
 fn drive_pause_menu(
-    mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut focus_events: MessageReader<WindowFocused>,
@@ -661,9 +750,10 @@ fn drive_pause_menu(
     mut cam_state: ResMut<CameraState>,
     mut view_config: ResMut<ViewConfig>,
     mut primary: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
-    mut targets: RuntimeModeTargets,
-    mut nodes: MenuNodes,
-    mut texts: Query<(&MenuTextSlot, &mut Text, &mut TextColor)>,
+    nodes: Query<(&MenuButton, &RelativeCursorPosition)>,
+    title_available: Option<Res<TitleAvailable>>,
+    streamer_host: NonSend<StreamerHost>,
+    mut unload_to_title: MessageWriter<UnloadToTitle>,
     mut exit: MessageWriter<AppExit>,
 ) {
     cam_state.just_locked_this_frame = false;
@@ -687,13 +777,14 @@ fn drive_pause_menu(
     let regained_focus_now = !lost_focus_now && (saw_gain_focus || !menu.prev_window_focused);
     menu.prev_window_focused = window_focused_flag && !saw_lost_focus;
 
-    let prev_mode = menu.mode;
-    let prev_page = menu.page;
+    menu.prev_mode = menu.mode;
+    menu.prev_page = menu.page;
 
     if lost_focus_now {
         if menu.mode == GameMode::Playing {
             menu.mode = GameMode::Paused;
             menu.page = PausePage::Main;
+            menu.settings_return = SettingsReturn::Paused;
         }
         menu.window_unfocused = true;
     } else if regained_focus_now {
@@ -701,28 +792,41 @@ fn drive_pause_menu(
     }
 
     let can_interact = !lost_focus_now && !menu.window_unfocused;
+    let menu_ui_active = menu.mode == GameMode::Paused
+        || (menu.mode == GameMode::Title && menu.page == PausePage::Settings);
+    let can_return_title = title_available.is_some() && streamer_host.streamer.is_some();
+
     if can_interact {
         if keys.just_pressed(KeyCode::Escape) {
             match (menu.mode, menu.page) {
                 (GameMode::Playing, _) => {
                     menu.mode = GameMode::Paused;
                     menu.page = PausePage::Main;
+                    menu.settings_return = SettingsReturn::Paused;
                 }
-                (GameMode::Paused, PausePage::Settings) => {
+                (GameMode::Paused | GameMode::Title, PausePage::Settings) => {
                     menu.page = PausePage::Main;
+                    menu.mode = match menu.settings_return {
+                        SettingsReturn::Title => GameMode::Title,
+                        SettingsReturn::Paused => GameMode::Paused,
+                    };
                 }
                 (GameMode::Paused, PausePage::Main) => {
                     if let Ok((mut window, _)) = primary.single_mut() {
                         enter_playing(&mut menu, &mut cam_state, &mut window);
                     }
                 }
+                (GameMode::Title, PausePage::Main) => {}
             }
-        } else if menu.mode == GameMode::Paused && !regained_focus_now {
+        } else if menu_ui_active && !regained_focus_now {
             let left_just_pressed = mouse_buttons.just_pressed(MouseButton::Left);
             if left_just_pressed {
                 let mut triggered = None;
-                for (btn, rel_cursor, _, _) in &nodes.buttons {
+                for (btn, rel_cursor) in &nodes {
                     if page_matches(menu.page, btn.0) && rel_cursor.cursor_over {
+                        if btn.0 == MenuAction::SaveAndTitle && !can_return_title {
+                            continue;
+                        }
                         triggered = Some(btn.0);
                         break;
                     }
@@ -734,14 +838,36 @@ fn drive_pause_menu(
                         &mut cam_state,
                         &mut view_config,
                         &mut primary,
+                        &mut unload_to_title,
                         &mut exit,
                     );
                 }
             }
         }
     }
+}
 
-    if menu.mode != prev_mode || menu.page != prev_page {
+#[expect(
+    clippy::too_many_arguments,
+    reason = "菜单同步系统在 Title 与 Menu 均完成后统一收敛相机、帧率策略、光标锁与 UI 显隐"
+)]
+fn sync_menu_runtime(
+    mut commands: Commands,
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    menu: Res<PauseMenuState>,
+    mut cam_state: ResMut<CameraState>,
+    view_config: Res<ViewConfig>,
+    mut primary: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
+    mut targets: RuntimeModeTargets,
+    mut nodes: MenuNodes,
+    mut texts: Query<(&MenuTextSlot, &mut Text, &mut TextColor)>,
+    title_available: Option<Res<TitleAvailable>>,
+    streamer_host: NonSend<StreamerHost>,
+) {
+    if !cam_state.interactive {
+        return;
+    }
+    if menu.mode != menu.prev_mode || menu.page != menu.prev_page {
         for (_, mut rel_cursor, _, _) in &mut nodes.buttons {
             rel_cursor.cursor_over = false;
         }
@@ -749,9 +875,9 @@ fn drive_pause_menu(
 
     sync_camera_and_winit_mode(&mut commands, &menu, &mut targets);
 
-    // 统一维护 Playing / Paused 下的光标锁定与隐藏不变量。
-    let should_lock = menu.mode == GameMode::Playing && can_interact;
+    let should_lock = menu.mode == GameMode::Playing && !menu.window_unfocused;
     cam_state.cursor_locked = should_lock;
+    let can_return_title = title_available.is_some() && streamer_host.streamer.is_some();
     if let Ok((window, mut cursor_options)) = primary.single_mut() {
         apply_cursor_lock(&mut cursor_options, should_lock);
         sync_menu_ui(
@@ -759,6 +885,7 @@ fn drive_pause_menu(
             &view_config,
             window.present_mode == PresentMode::AutoVsync,
             mouse_buttons.pressed(MouseButton::Left),
+            can_return_title,
             &mut nodes,
             &mut texts,
         );
@@ -771,7 +898,7 @@ fn sync_camera_and_winit_mode(
     targets: &mut RuntimeModeTargets,
 ) {
     let target_focused = interactive_focused_update_mode(menu.mode, menu.bg_mode);
-    let target_unfocused = interactive_unfocused_update_mode(menu.bg_mode);
+    let target_unfocused = interactive_unfocused_for(menu.mode, menu.bg_mode);
     if targets.winit_settings.focused_mode != target_focused {
         targets.winit_settings.focused_mode = target_focused;
     }
@@ -779,7 +906,8 @@ fn sync_camera_and_winit_mode(
         targets.winit_settings.unfocused_mode = target_unfocused;
     }
 
-    let eco_backdrop = menu.mode == GameMode::Paused && menu.bg_mode == MenuBgMode::EcoOff;
+    let eco_backdrop = menu.mode == GameMode::Title
+        || (menu.mode == GameMode::Paused && menu.bg_mode == MenuBgMode::EcoOff);
     if let Ok((entity, mut cam, is_default_ui)) = targets.fly_cam.single_mut() {
         let want_active = !eco_backdrop;
         if cam.is_active != want_active {
@@ -829,9 +957,14 @@ fn pace_live_pause_frames(
     }
 }
 
-fn enter_playing(menu: &mut PauseMenuState, cam_state: &mut CameraState, window: &mut Window) {
+pub(crate) fn enter_playing(
+    menu: &mut PauseMenuState,
+    cam_state: &mut CameraState,
+    window: &mut Window,
+) {
     menu.mode = GameMode::Playing;
     menu.page = PausePage::Main;
+    menu.settings_return = SettingsReturn::Paused;
     cam_state.cursor_locked = true;
     cam_state.just_locked_this_frame = true;
     if window.width() > 0.0 && window.height() > 0.0 {
@@ -845,6 +978,7 @@ fn apply_menu_action(
     cam_state: &mut CameraState,
     view_config: &mut ViewConfig,
     primary: &mut Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
+    unload_to_title: &mut MessageWriter<UnloadToTitle>,
     exit: &mut MessageWriter<AppExit>,
 ) {
     match (menu.page, action) {
@@ -855,6 +989,10 @@ fn apply_menu_action(
         }
         (PausePage::Main, MenuAction::OpenSettings) => {
             menu.page = PausePage::Settings;
+            menu.settings_return = SettingsReturn::Paused;
+        }
+        (PausePage::Main, MenuAction::SaveAndTitle) => {
+            unload_to_title.write(UnloadToTitle);
         }
         (PausePage::Main, MenuAction::SaveAndQuit) => {
             exit.write(AppExit::Success);
@@ -885,6 +1023,10 @@ fn apply_menu_action(
         }
         (PausePage::Settings, MenuAction::Back) => {
             menu.page = PausePage::Main;
+            menu.mode = match menu.settings_return {
+                SettingsReturn::Title => GameMode::Title,
+                SettingsReturn::Paused => GameMode::Paused,
+            };
         }
         _ => {}
     }
@@ -904,12 +1046,14 @@ fn sync_menu_ui(
     view_config: &ViewConfig,
     vsync_on: bool,
     left_held: bool,
+    can_return_title: bool,
     nodes: &mut MenuNodes,
     texts: &mut Query<(&MenuTextSlot, &mut Text, &mut TextColor)>,
 ) {
-    let paused = menu.mode == GameMode::Paused;
+    let show_overlay = menu.mode == GameMode::Paused
+        || (menu.mode == GameMode::Title && menu.page == PausePage::Settings);
     if let Ok(mut vis) = nodes.overlay.single_mut() {
-        let next = if paused {
+        let next = if show_overlay {
             Visibility::Inherited
         } else {
             Visibility::Hidden
@@ -919,10 +1063,29 @@ fn sync_menu_ui(
         }
     }
 
+    if let Ok((mut node, mut vis)) = nodes.save_title_btn.single_mut() {
+        let next_display = if can_return_title {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        let next_vis = if can_return_title {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if node.display != next_display {
+            node.display = next_display;
+        }
+        if *vis != next_vis {
+            *vis = next_vis;
+        }
+    }
+
     for (kind, mut node, mut vis) in &mut nodes.pages {
-        let active = paused
+        let active = show_overlay
             && match kind {
-                MenuPageNode::Main => menu.page == PausePage::Main,
+                MenuPageNode::Main => menu.mode == GameMode::Paused && menu.page == PausePage::Main,
                 MenuPageNode::Settings => menu.page == PausePage::Settings,
             };
         let next_display = if active { Display::Flex } else { Display::None };
@@ -939,7 +1102,7 @@ fn sync_menu_ui(
         }
     }
 
-    if !paused {
+    if !show_overlay {
         return;
     }
 
@@ -1546,7 +1709,11 @@ mod tests {
                 let mut cam_q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
                 cam_q.single_mut(world).unwrap().translation = Vec3::new(11.5, 21.0, -5.25);
                 let mut host = world.non_send_mut::<StreamerHost>();
-                let out = host.streamer.edit_block([2, 20, 2], brick);
+                let out = host
+                    .streamer
+                    .as_mut()
+                    .unwrap()
+                    .edit_block([2, 20, 2], brick);
                 assert_eq!(out.modified_voxels, 1);
             }
 

@@ -395,7 +395,11 @@ fn step_edit_bench_update(
 
             if runner.settled_ticks >= 3 {
                 sync.burst_load_budget = false;
-                let collider = streamer_host.streamer.collider();
+                let collider = streamer_host
+                    .streamer
+                    .as_ref()
+                    .expect("编辑基准必须存在活跃 WorldStreamer")
+                    .collider();
                 let center_hit = collider
                     .raycast([8.25, 24.0, 2.25], [0.0, -1.0, 0.0], 32.0)
                     .expect("近景地表命中以构建编辑基准目标");
@@ -573,12 +577,16 @@ fn submit_bench_edit(
     op: impl FnOnce(&mut world::WorldStreamer) -> world::EditOutcome,
 ) {
     let t0 = Instant::now();
-    let outcome = op(&mut streamer_host.streamer);
+    let streamer = streamer_host
+        .streamer
+        .as_mut()
+        .expect("编辑基准必须存在活跃 WorldStreamer");
+    let outcome = op(streamer);
     let cpu_edit_ms = t0.elapsed().as_secs_f64() * 1000.0;
     assert!(outcome.modified_voxels > 0, "编辑基准操作必须真实修改体素");
     let t1 = Instant::now();
     sync.apply_edit_meshes_immediately(
-        &mut streamer_host.streamer,
+        streamer,
         &outcome.updated_meshes,
         commands,
         meshes,

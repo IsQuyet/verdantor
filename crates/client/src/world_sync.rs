@@ -166,9 +166,35 @@ pub struct WorldSyncState {
 }
 
 pub(crate) struct StreamerHost {
-    pub(crate) streamer: WorldStreamer,
+    pub(crate) streamer: Option<WorldStreamer>,
     pack_tx: Sender<PackDone>,
     pack_rx: Receiver<PackDone>,
+}
+
+fn build_world_streamer(
+    lod_max: u8,
+    storage: Option<Arc<WorldStorage>>,
+    content: &ContentRegistry,
+) -> WorldStreamer {
+    let seed = storage
+        .as_ref()
+        .map_or_else(|| TerrainConfig::default().seed, |s| s.meta().seed);
+    let generator = TerrainGenerator::from_registry(
+        TerrainConfig {
+            seed,
+            ..TerrainConfig::default()
+        },
+        content,
+    )
+    .expect("内容包必须包含基础地形自然材质");
+    let config = StreamerConfig {
+        max_lod: lod_max.min(MAX_LOD_LEVEL),
+        ..StreamerConfig::default()
+    };
+    match storage {
+        Some(storage) => WorldStreamer::with_storage(generator, config, storage),
+        None => WorldStreamer::new(generator, config),
+    }
 }
 
 impl StreamerHost {
@@ -176,35 +202,46 @@ impl StreamerHost {
     pub(crate) fn from_streamer(streamer: WorldStreamer) -> Self {
         let (pack_tx, pack_rx) = mpsc::channel();
         Self {
-            streamer,
+            streamer: Some(streamer),
             pack_tx,
             pack_rx,
         }
     }
 
-    fn new(lod_max: u8, storage: Option<Arc<WorldStorage>>, content: &ContentRegistry) -> Self {
-        let seed = storage
-            .as_ref()
-            .map_or_else(|| TerrainConfig::default().seed, |s| s.meta().seed);
-        let generator = TerrainGenerator::from_registry(
-            TerrainConfig {
-                seed,
-                ..TerrainConfig::default()
-            },
-            content,
-        )
-        .expect("内容包必须包含基础地形自然材质");
-        let config = StreamerConfig {
-            max_lod: lod_max.min(MAX_LOD_LEVEL),
-            ..StreamerConfig::default()
-        };
+    pub(crate) fn empty() -> Self {
         let (pack_tx, pack_rx) = mpsc::channel();
-        let streamer = match storage {
-            Some(storage) => WorldStreamer::with_storage(generator, config, storage),
-            None => WorldStreamer::new(generator, config),
-        };
         Self {
-            streamer,
+            streamer: None,
+            pack_tx,
+            pack_rx,
+        }
+    }
+
+    pub(crate) fn install_new(
+        &mut self,
+        lod_max: u8,
+        storage: Option<Arc<WorldStorage>>,
+        content: &ContentRegistry,
+    ) {
+        let (pack_tx, pack_rx) = mpsc::channel();
+        let old_rx = std::mem::replace(&mut self.pack_rx, pack_rx);
+        self.pack_tx = pack_tx;
+        while old_rx.try_recv().is_ok() {}
+        self.streamer = Some(build_world_streamer(lod_max, storage, content));
+    }
+
+    pub(crate) fn take_and_reset_channel(&mut self) -> Option<WorldStreamer> {
+        let (pack_tx, pack_rx) = mpsc::channel();
+        let old_rx = std::mem::replace(&mut self.pack_rx, pack_rx);
+        self.pack_tx = pack_tx;
+        while old_rx.try_recv().is_ok() {}
+        self.streamer.take()
+    }
+
+    fn new(lod_max: u8, storage: Option<Arc<WorldStorage>>, content: &ContentRegistry) -> Self {
+        let (pack_tx, pack_rx) = mpsc::channel();
+        Self {
+            streamer: Some(build_world_streamer(lod_max, storage, content)),
             pack_tx,
             pack_rx,
         }
@@ -284,11 +321,63 @@ impl WorldSyncState {
             && self.pending_despawn.is_empty()
             && self.pending_mesh_drops.is_empty()
     }
+
+    /// 切世界/退回标题页时彻底清空全部已生成实体、网格句柄与同步状态（保留单调 `next_pack_ticket` 防旧任务串台）。
+    pub(crate) fn clear_all(
+        &mut self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        terrain_entities: &Query<Entity, With<TerrainChunk>>,
+    ) {
+        self.events.clear();
+        self.pending_pack.clear();
+        self.pending_pack_bytes = 0;
+        self.in_flight_pack.clear();
+        self.pending_install.clear();
+        self.pending_install_bytes = 0;
+
+        for (_, chunk) in self.installed.drain() {
+            meshes.remove(&chunk.mesh);
+        }
+        for (_, chunk) in self.superseded.drain() {
+            meshes.remove(&chunk.mesh);
+        }
+        for old in self.pending_despawn.drain(..) {
+            meshes.remove(&old.mesh);
+        }
+        for (mesh, _) in self.pending_mesh_drops.drain(..) {
+            meshes.remove(&mesh);
+        }
+        for entity in terrain_entities {
+            commands.entity(entity).despawn();
+        }
+        let remaining_mesh_ids: Vec<_> = meshes.ids().collect();
+        for id in remaining_mesh_ids {
+            meshes.remove(id);
+        }
+
+        self.pending_despawn_bytes = 0;
+        self.prev_heavy_refinement = false;
+        self.installed_by_level = [0; LOD_LEVEL_COUNT];
+        self.candidates.clear();
+        self.last_focus = None;
+        self.last_lod_max = None;
+        self.last_stats = WorldStats::default();
+        self.last_storage_stats = None;
+        self.streamer_idle = false;
+        self.total_input_vertices = 0;
+        self.total_output_vertices = 0;
+        self.total_triangles = 0;
+        self.total_installed_geom_bytes = 0;
+        self.chunks_installed_total = 0;
+        self.chunks_unloaded_total = 0;
+    }
 }
 
 pub struct WorldSyncPlugin {
     pub burst_load_budget: bool,
     pub lod_max: u8,
+    pub load_initial_world: bool,
     pub storage: Option<Arc<WorldStorage>>,
     pub content: Arc<ContentRegistry>,
 }
@@ -297,13 +386,14 @@ impl Plugin for WorldSyncPlugin {
     fn build(&self, app: &mut App) {
         let telemetry = Arc::new(RenderTelemetry::default());
         telemetry.clock_epoch.get_or_init(Instant::now);
+        let host = if self.load_initial_world {
+            StreamerHost::new(self.lod_max, self.storage.clone(), &self.content)
+        } else {
+            StreamerHost::empty()
+        };
         app.insert_resource(SharedRenderTelemetry(Arc::clone(&telemetry)))
             .insert_resource(WorldSyncState::new(self.burst_load_budget))
-            .insert_non_send(StreamerHost::new(
-                self.lod_max,
-                self.storage.clone(),
-                &self.content,
-            ))
+            .insert_non_send(host)
             .add_systems(
                 Update,
                 (
@@ -329,12 +419,16 @@ impl Plugin for WorldSyncPlugin {
 }
 
 fn rebase_world_origin(
+    streamer_host: NonSend<StreamerHost>,
     mut state: ResMut<CameraState>,
     mut camera: Single<&mut Transform, With<FlyCamera>>,
     mut chunks: Query<&mut Transform, (With<TerrainChunk>, Without<FlyCamera>)>,
     shared_mat: Res<SharedTerrainMaterial>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
 ) {
+    if streamer_host.streamer.is_none() {
+        return;
+    }
     let Some([dx, dy, dz]) = should_rebase(camera.translation) else {
         return;
     };
@@ -376,6 +470,16 @@ fn drive_world_streaming(
     mut streamer_host: NonSendMut<StreamerHost>,
     mut sync: ResMut<WorldSyncState>,
 ) {
+    let StreamerHost {
+        streamer,
+        pack_tx,
+        pack_rx,
+    } = &mut *streamer_host;
+    let Some(streamer) = streamer.as_mut() else {
+        while pack_rx.try_recv().is_ok() {}
+        return;
+    };
+
     let frame_start = Instant::now();
     let radius_u = env.view_config.radius_chunks.max(1) as usize;
     let interactive_gen = (radius_u + 4).clamp(10, 14);
@@ -389,26 +493,24 @@ fn drive_world_streaming(
     } else {
         (interactive_gen, interactive_mesh)
     };
-    streamer_host
-        .streamer
-        .set_in_flight_limits(gen_limit, mesh_limit);
+    streamer.set_in_flight_limits(gen_limit, mesh_limit);
 
     let focus = env.camera_state.chunk_coord(env.camera.translation);
-    sync.sync_streamer_view(&mut streamer_host.streamer, *env.view_config, focus);
+    sync.sync_streamer_view(streamer, *env.view_config, focus);
 
     let mut events = std::mem::take(&mut sync.events);
     events.clear();
-    streamer_host.streamer.poll(&mut events);
-    sync.last_stats = streamer_host.streamer.stats();
-    sync.last_storage_stats = streamer_host.streamer.storage_stats();
-    sync.streamer_idle = streamer_host.streamer.is_idle();
+    streamer.poll(&mut events);
+    sync.last_stats = streamer.stats();
+    sync.last_storage_stats = streamer.storage_stats();
+    sync.streamer_idle = streamer.is_idle();
 
     for ev in events.drain(..) {
         sync.apply_world_event(ev);
     }
     sync.events = events;
 
-    while let Ok(done) = streamer_host.pack_rx.try_recv() {
+    while let Ok(done) = pack_rx.try_recv() {
         sync.apply_pack_done(done);
     }
     sync.retire_orphaned_superseded();
@@ -460,7 +562,7 @@ fn drive_world_streaming(
             let ticket = sync.next_pack_ticket;
             sync.in_flight_pack.insert(coord, ticket);
             dispatched += 1;
-            let tx = streamer_host.pack_tx.clone();
+            let tx = pack_tx.clone();
             AsyncComputeTaskPool::get()
                 .spawn(async move {
                     let packed = pack_with_tls(&geometry);
