@@ -128,6 +128,16 @@ impl EditState {
         }
     }
 
+    pub(crate) fn set_registry(&mut self, registry: Arc<ContentRegistry>) {
+        self.placeables = build_placeable_entries(&registry);
+        self.registry = registry;
+        self.selected_index = 0;
+        self.mining = MiningState::default();
+        self.last_edit_ms = None;
+        self.last_edit_voxels = 0;
+        self.last_mined = None;
+    }
+
     #[must_use]
     pub fn placeables(&self) -> &[PlaceableEntry] {
         &self.placeables
@@ -366,6 +376,12 @@ fn handle_editing(
         input.wheel.clear();
         return;
     }
+    let Some(streamer) = streamer_host.streamer.as_mut() else {
+        edit_state.mining.reset();
+        sync_mining_bar(0.0, false, &mut ui);
+        input.wheel.clear();
+        return;
+    };
 
     let keys = &input.keys;
     let palette_len = edit_state.placeables().len();
@@ -396,16 +412,12 @@ fn handle_editing(
 
     let origin_m = input.cam_state.world_meters_f32(input.camera.translation);
     let forward = *input.camera.forward();
-    let hit = streamer_host.streamer.collider().raycast(
+    let hit = streamer.collider().raycast(
         origin_m,
         [forward.x, forward.y, forward.z],
         MAX_REACH_METERS,
     );
-    let picked = hit.and_then(|h| {
-        streamer_host
-            .streamer
-            .pick_natural_break_and_place(h.point_m, h.normal)
-    });
+    let picked = hit.and_then(|h| streamer.pick_natural_break_and_place(h.point_m, h.normal));
 
     let Some(target) = picked else {
         edit_state.mining.reset();
@@ -418,7 +430,7 @@ fn handle_editing(
 
     let can_interact = !input.cam_state.just_locked_this_frame;
     let mining_target = edit_state
-        .target_hardness(&streamer_host.streamer, target)
+        .target_hardness(streamer, target)
         .map(|h| (target.break_coord, h));
     let lmb_held = can_interact && input.mouse_buttons.pressed(MouseButton::Left);
 
@@ -432,10 +444,10 @@ fn handle_editing(
 
     if should_break {
         let reg = Arc::clone(&edit_state.registry);
-        let (outcome, mined) = streamer_host.streamer.break_voxel(target.break_coord, &reg);
+        let (outcome, mined) = streamer.break_voxel(target.break_coord, &reg);
         if outcome.modified_voxels > 0 {
             sync.apply_edit_meshes_immediately(
-                &mut streamer_host.streamer,
+                streamer,
                 &outcome.updated_meshes,
                 &mut commands,
                 &mut meshes,
@@ -453,17 +465,15 @@ fn handle_editing(
     {
         let outcome = match entry.form {
             MaterialForm::Block => entry.block_id.map_or_else(Default::default, |id| {
-                streamer_host.streamer.edit_block(target.place_coord, id)
+                streamer.edit_block(target.place_coord, id)
             }),
             MaterialForm::Natural => entry.natural_id.map_or_else(Default::default, |id| {
-                streamer_host
-                    .streamer
-                    .place_natural_voxel(target.place_coord, id)
+                streamer.place_natural_voxel(target.place_coord, id)
             }),
         };
         if outcome.modified_voxels > 0 {
             sync.apply_edit_meshes_immediately(
-                &mut streamer_host.streamer,
+                streamer,
                 &outcome.updated_meshes,
                 &mut commands,
                 &mut meshes,
@@ -795,13 +805,12 @@ mod tests {
         // 先探明地表精确高度，再将相机置于地表上方 4m 垂直向下对准（使用 NEG_Z 避免与 -Y 共线）。
         let (ground_point, target_voxel) = {
             let host = app.world().non_send::<StreamerHost>();
-            let ground_hit = host
-                .streamer
+            let streamer = host.streamer.as_ref().unwrap();
+            let ground_hit = streamer
                 .collider()
                 .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
                 .expect("初始地表必须存在");
-            let place_coord = host
-                .streamer
+            let place_coord = streamer
                 .pick_natural_break_and_place(ground_hit.point_m, ground_hit.normal)
                 .unwrap()
                 .place_coord;
@@ -849,6 +858,8 @@ mod tests {
             app.world()
                 .non_send::<StreamerHost>()
                 .streamer
+                .as_ref()
+                .unwrap()
                 .chunk(cc)
                 .unwrap()
                 .get(lp.index())
@@ -869,11 +880,9 @@ mod tests {
         }
         {
             let host = app.world().non_send::<StreamerHost>();
-            assert_eq!(
-                host.streamer.chunk(cc).unwrap().get(lp.index()).block,
-                copper_id
-            );
-            let geom = host.streamer.collider().get(cc).unwrap().geometry();
+            let streamer = host.streamer.as_ref().unwrap();
+            assert_eq!(streamer.chunk(cc).unwrap().get(lp.index()).block, copper_id);
+            let geom = streamer.collider().get(cc).unwrap().geometry();
             assert!(
                 geom.vertices
                     .iter()
@@ -902,6 +911,8 @@ mod tests {
             app.world()
                 .non_send::<StreamerHost>()
                 .streamer
+                .as_ref()
+                .unwrap()
                 .chunk(cc)
                 .unwrap()
                 .get(lp.index())
@@ -933,6 +944,8 @@ mod tests {
             app.world()
                 .non_send::<StreamerHost>()
                 .streamer
+                .as_ref()
+                .unwrap()
                 .chunk(cc)
                 .unwrap()
                 .get(lp.index())
@@ -984,6 +997,8 @@ mod tests {
             .world()
             .non_send::<StreamerHost>()
             .streamer
+            .as_ref()
+            .unwrap()
             .chunk(cc)
             .unwrap()
             .get(lp.index())

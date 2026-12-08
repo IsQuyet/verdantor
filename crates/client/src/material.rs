@@ -12,6 +12,7 @@ use bevy::render::render_resource::{
     AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
 };
 use bevy::shader::{ShaderDefVal, ShaderRef, load_shader_library};
+use voxel::ChunkCoord;
 #[cfg(test)]
 use voxel::{BlockId, NaturalId};
 use world::ContentRegistry;
@@ -28,6 +29,40 @@ pub type TerrainMaterial = ExtendedMaterial<StandardMaterial, TerrainExtension>;
 /// 供 `TerrainPlugin` 持有的唯一材质句柄，确保全地形所有 Chunk 自动合批。
 #[derive(Resource, Clone)]
 pub struct SharedTerrainMaterial(pub Handle<TerrainMaterial>);
+
+/// 启动期烘焙的基础 PBR 贴图数组槽位分配（按基准 `ContentRegistry` 槽位索引，跨世界只读复用）。
+#[derive(Resource, Clone, Default)]
+pub struct BasePbrAtlasSlots(pub Vec<PbrLayerAssignment>);
+
+#[inline]
+pub(crate) fn world_offset_vec4(anchor: ChunkCoord) -> Vec4 {
+    Vec4::new(
+        anchor.x as f32 * crate::mesh_pack::CHUNK_SIZE_METERS,
+        anchor.y as f32 * crate::mesh_pack::CHUNK_SIZE_METERS,
+        anchor.z as f32 * crate::mesh_pack::CHUNK_SIZE_METERS,
+        0.0,
+    )
+}
+
+/// 按当前世界绑定调色板与世界锚点刷新全局共享 `TerrainMaterial` 查找表（复用启动期贴图数组句柄）。
+pub(crate) fn refresh_terrain_material(
+    shared_mat: &SharedTerrainMaterial,
+    materials: &mut Assets<TerrainMaterial>,
+    registry: &ContentRegistry,
+    atlas_slots: &[PbrLayerAssignment],
+    anchor: ChunkCoord,
+) {
+    let Some(mut mat) = materials.get_mut(&shared_mat.0) else {
+        return;
+    };
+    let albedo = mat.extension.albedo_array.clone();
+    let normal = mat.extension.normal_array.clone();
+    let orm = mat.extension.orm_array.clone();
+    let mut ext =
+        TerrainExtension::from_registry_with_atlas(registry, atlas_slots, albedo, normal, orm);
+    ext.uniform.world_offset = world_offset_vec4(anchor);
+    mat.extension = ext;
+}
 
 #[derive(Clone, Copy, Default, Debug, Reflect, ShaderType)]
 pub struct TerrainUniform {
@@ -271,6 +306,7 @@ impl Plugin for TerrainPlugin {
             self.force_texture_size,
         );
         let atlas_stats = atlas.stats;
+        let atlas_slots = atlas.slots;
         let (albedo_handle, normal_handle, orm_handle) = {
             let mut images = app.world_mut().resource_mut::<Assets<Image>>();
             (
@@ -282,7 +318,7 @@ impl Plugin for TerrainPlugin {
 
         let extension = TerrainExtension::from_registry_with_atlas(
             &self.content,
-            &atlas.slots,
+            &atlas_slots,
             albedo_handle,
             normal_handle,
             orm_handle,
@@ -299,6 +335,7 @@ impl Plugin for TerrainPlugin {
                 extension,
             });
         app.insert_resource(SharedTerrainMaterial(material));
+        app.insert_resource(BasePbrAtlasSlots(atlas_slots));
         app.insert_resource(atlas_stats);
     }
 }

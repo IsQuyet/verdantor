@@ -354,6 +354,32 @@ impl WorldStreamer {
             .map_or(Ok(()), WorldStorage::flush_and_shutdown)
     }
 
+    /// 清空调度队列、等待全部在途异步任务结束并刷盘关闭持久化存储，确保切世界零句柄/线程残留。
+    pub fn shutdown(mut self) -> std::io::Result<()> {
+        self.focus = None;
+        self.pending_gen.clear();
+        self.needs_mesh.clear();
+        self.ready_mesh.clear();
+        self.pending_lod.clear();
+        self.staged_meshes.clear();
+        self.stale_delivered.clear();
+        self.priority_events.clear();
+        self.pending_events.clear();
+
+        let (dummy_tx, dummy_rx) = mpsc::channel();
+        let done_tx = std::mem::replace(&mut self.done_tx, dummy_tx);
+        let done_rx = std::mem::replace(&mut self.done_rx, dummy_rx);
+        drop(done_tx);
+        while done_rx.recv().is_ok() {}
+
+        let storage = self.storage.take();
+        drop(self);
+        match storage {
+            Some(s) => s.flush_and_shutdown(),
+            None => Ok(()),
+        }
+    }
+
     #[must_use]
     pub fn collider(&self) -> &WorldCollider {
         &self.collider

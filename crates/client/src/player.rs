@@ -134,7 +134,9 @@ fn control_player_movement(
             }
         }
         MoveMode::Walk => {
-            let streamer = &streamer_host.streamer;
+            let Some(streamer) = streamer_host.streamer.as_ref() else {
+                return;
+            };
             let collider = streamer.collider();
             if !is_walk_collider_ready(streamer, collider, &player.character) {
                 player.waiting_collider = true;

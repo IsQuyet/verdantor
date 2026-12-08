@@ -4,3 +4,4 @@
 *.py[cod]
 /packs/core/textures/*
 !/packs/core/textures/CREDITS.md
+/saves/
