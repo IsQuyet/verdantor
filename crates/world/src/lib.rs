@@ -21,7 +21,7 @@ pub use collision::{
 pub use content::{
     ContentRegistry, MAX_BLOCK_ID, MAX_NATURAL_ID, MaterialDef, MaterialForm, PackMeta,
 };
-pub use edit::{BLOCK_AIR, EditOutcome};
+pub use edit::{BLOCK_AIR, EditOutcome, MinedVoxel, PickedVoxel, pick_natural_break_and_place};
 pub use lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL};
 pub use storage::{StorageStats, WorldMeta, WorldStorage};
 pub use streamer::{StreamerConfig, WorldEvent, WorldStats, WorldStreamer};

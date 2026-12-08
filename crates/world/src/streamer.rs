@@ -13,7 +13,8 @@ use voxel::{BlockId, CHUNK_VOLUME, ChunkCoord, ChunkData, LocalPos, NaturalId};
 
 use crate::{
     collision::{ColliderSlot, WorldCollider},
-    edit::{self, EditOutcome},
+    content::ContentRegistry,
+    edit::{self, EditOutcome, MinedVoxel, PickedVoxel},
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
     lod_overlay::{LodOverlay, LodOverlayJob},
     storage::{StorageStats, WorldStorage},
@@ -362,10 +363,7 @@ impl WorldStreamer {
         &mut self.collider
     }
 
-    /// 直接权威 COW 编辑单格硬方块，并立即同步重建受影响 L0 网格与共享碰撞 BVH。
-    pub fn edit_block(&mut self, world_voxel: [i64; 3], block: BlockId) -> EditOutcome {
-        let center = ChunkCoord::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
-        let local = LocalPos::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
+    fn ensure_l0_chunk(&mut self, center: ChunkCoord) -> Option<&Arc<ChunkData>> {
         if !self.chunks.contains_key(&center)
             && self.desired_boxes[0].is_some_and(|b| b.outer.contains(center))
         {
@@ -373,23 +371,21 @@ impl WorldStreamer {
             let loaded = load_or_generate_chunk(self.storage.as_deref(), &self.generator, center);
             self.insert_chunk(center, loaded);
         }
-        let Some(chunk) = self.chunks.get(&center) else {
-            return EditOutcome::default();
-        };
-        if chunk.get(local.index()).block == block {
-            return EditOutcome::default();
-        }
+        self.chunks.get(&center)
+    }
 
-        let mut editor = chunk.edit();
-        editor.set_block(local.index(), block);
-        let updated = Arc::new(editor.finish());
+    fn commit_single_chunk_edit(
+        &mut self,
+        center: ChunkCoord,
+        updated: Arc<ChunkData>,
+        dirty_candidates: Vec<ChunkCoord>,
+    ) -> EditOutcome {
         self.insert_chunk(center, Arc::clone(&updated));
         self.record_dirty_l0_chunks(&[(center, Arc::clone(&updated))]);
         if let Some(storage) = &self.storage {
             storage.mark_dirty(center, updated);
         }
-
-        let dirty_chunks: Vec<ChunkCoord> = edit::block_dirty_chunks(center, local)
+        let dirty_chunks: Vec<ChunkCoord> = dirty_candidates
             .into_iter()
             .filter(|c| self.chunks.contains_key(c))
             .collect();
@@ -399,6 +395,96 @@ impl WorldStreamer {
             dirty_chunks,
             updated_meshes,
         }
+    }
+
+    /// 精准定位射线命中点的破坏目标格与外侧空气放置格（委托给 `edit::pick_natural_break_and_place`）。
+    #[must_use]
+    pub fn pick_natural_break_and_place(
+        &self,
+        hit_point: [f32; 3],
+        hit_normal: [f32; 3],
+    ) -> Option<PickedVoxel> {
+        edit::pick_natural_break_and_place(&self.chunks, hit_point, hit_normal)
+    }
+
+    /// 直接权威 COW 编辑单格硬方块，并立即同步重建受影响 L0 网格与共享碰撞 BVH。
+    pub fn edit_block(&mut self, world_voxel: [i64; 3], block: BlockId) -> EditOutcome {
+        let center = ChunkCoord::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
+        let local = LocalPos::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
+        let Some(chunk) = self.ensure_l0_chunk(center) else {
+            return EditOutcome::default();
+        };
+        if chunk.get(local.index()).block == block {
+            return EditOutcome::default();
+        }
+        let mut editor = chunk.edit();
+        editor.set_block(local.index(), block);
+        let updated = Arc::new(editor.finish());
+        self.commit_single_chunk_edit(center, updated, edit::block_dirty_chunks(center, local))
+    }
+
+    /// 单格自然体素增量放置（仅在目标空气格且无硬方块时生效，绝不覆写原山坡实体）。
+    pub fn place_natural_voxel(
+        &mut self,
+        world_voxel: [i64; 3],
+        material: NaturalId,
+    ) -> EditOutcome {
+        let center = ChunkCoord::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
+        let local = LocalPos::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
+        let Some(chunk) = self.ensure_l0_chunk(center) else {
+            return EditOutcome::default();
+        };
+        let Some(updated) = edit::apply_single_natural_place(chunk, local, material) else {
+            return EditOutcome::default();
+        };
+        self.commit_single_chunk_edit(
+            center,
+            Arc::new(updated),
+            edit::natural_dirty_chunks(center, local),
+        )
+    }
+
+    fn commit_prepared_break(
+        &mut self,
+        world_voxel: [i64; 3],
+        prepare: impl FnOnce(
+            &ChunkData,
+            ChunkCoord,
+            LocalPos,
+        ) -> Option<(ChunkData, MinedVoxel, Vec<ChunkCoord>)>,
+    ) -> (EditOutcome, Option<MinedVoxel>) {
+        let center = ChunkCoord::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
+        let local = LocalPos::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
+        let Some(chunk) = self.ensure_l0_chunk(center) else {
+            return (EditOutcome::default(), None);
+        };
+        let Some((updated, mined, dirty)) = prepare(chunk, center, local) else {
+            return (EditOutcome::default(), None);
+        };
+        let outcome = self.commit_single_chunk_edit(center, Arc::new(updated), dirty);
+        (outcome, Some(mined))
+    }
+
+    /// 单格自然体素原子破坏（检查 `diggable`，推回空气并重建受影响脏块，返回 `MinedVoxel`）。
+    pub fn break_natural_voxel(
+        &mut self,
+        world_voxel: [i64; 3],
+        registry: &ContentRegistry,
+    ) -> (EditOutcome, Option<MinedVoxel>) {
+        self.commit_prepared_break(world_voxel, |chunk, center, local| {
+            edit::prepare_single_natural_break(chunk, center, local, world_voxel, registry)
+        })
+    }
+
+    /// 统一体素格原子破坏入口（硬方块优先，否则破坏自然体素格并返回 `MinedVoxel`）。
+    pub fn break_voxel(
+        &mut self,
+        world_voxel: [i64; 3],
+        registry: &ContentRegistry,
+    ) -> (EditOutcome, Option<MinedVoxel>) {
+        self.commit_prepared_break(world_voxel, |chunk, center, local| {
+            edit::prepare_single_voxel_break(chunk, center, local, world_voxel, registry)
+        })
     }
 
     /// 直接权威 COW 球形雕刻/填充自然地形（同步清理残余密度并更新触及 `HALO = 2` 邻域 L0 脏块）。

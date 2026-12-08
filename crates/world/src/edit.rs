@@ -1,17 +1,33 @@
-use std::{num::NonZeroU16, sync::Arc};
+use std::{collections::HashMap, num::NonZeroU16, sync::Arc};
 
 use mesher::SurfaceGeometry;
 use voxel::{
     BRICK_EDGE, BRICK_VOLUME, BlockId, BrickIndex, BrickView, BrickVoxel, CHUNK_EDGE, ChunkCoord,
-    ChunkData, LocalPos, NaturalId, NaturalSample,
+    ChunkData, LocalPos, NaturalId, NaturalSample, VoxelSample,
 };
 
-use crate::{collision::VOXEL_SIZE_METERS, lod::LodCoord};
+use crate::{
+    collision::VOXEL_SIZE_METERS,
+    content::{ContentRegistry, MaterialForm},
+    lod::LodCoord,
+};
 
 /// 空方块（空气）。
 pub const BLOCK_AIR: BlockId = BlockId(0);
 
 const NATURAL_HALO_REACH: u8 = 2;
+const BLOCK_PROBE_INWARD_M: f64 = 0.05;
+const NATURAL_BREAK_BIAS_M: f64 = 0.25 * VOXEL_SIZE_METERS as f64;
+const NATURAL_PLACE_BIAS_M: f64 = 0.35 * VOXEL_SIZE_METERS as f64;
+
+const CARDINAL_OFFSETS: [[i64; 3]; 6] = [
+    [1, 0, 0],
+    [-1, 0, 0],
+    [0, 1, 0],
+    [0, -1, 0],
+    [0, 0, 1],
+    [0, 0, -1],
+];
 
 /// 单次体素编辑结果（供权威端立即同步网格、碰撞体与客户端优先更新）。
 #[derive(Debug, Clone, Default)]
@@ -21,15 +37,319 @@ pub struct EditOutcome {
     pub updated_meshes: Vec<(LodCoord, Arc<SurfaceGeometry>)>,
 }
 
-/// 精确计算单格硬方块变更触及的 L0 脏块集合（中心块 + 紧贴边界层相邻块，内部 1 块，边界 2–8 块）。
-pub(crate) fn block_dirty_chunks(center: ChunkCoord, local: LocalPos) -> Vec<ChunkCoord> {
-    let max_idx = CHUNK_EDGE - 1;
-    let dx_min = if local.x == 0 { -1 } else { 0 };
-    let dx_max = if local.x == max_idx { 1 } else { 0 };
-    let dy_min = if local.y == 0 { -1 } else { 0 };
-    let dy_max = if local.y == max_idx { 1 } else { 0 };
-    let dz_min = if local.z == 0 { -1 } else { 0 };
-    let dz_max = if local.z == max_idx { 1 } else { 0 };
+/// 单格原子破坏产出的体素物质凭证（零堆分配，供采集与 1:1 掉落复用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MinedVoxel {
+    pub coord: [i64; 3],
+    pub material_index: usize,
+    pub form: MaterialForm,
+    pub block_id: Option<BlockId>,
+    pub natural_id: Option<NaturalId>,
+}
+
+/// 统一射线体素格定位结果（破坏目标格 + 外侧放置格）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PickedVoxel {
+    pub break_coord: [i64; 3],
+    pub place_coord: [i64; 3],
+    pub is_block: bool,
+}
+
+#[inline]
+fn world_m_to_voxel(p_m: [f64; 3]) -> [i64; 3] {
+    let inv = 1.0 / f64::from(VOXEL_SIZE_METERS);
+    [
+        (p_m[0] * inv).floor() as i64,
+        (p_m[1] * inv).floor() as i64,
+        (p_m[2] * inv).floor() as i64,
+    ]
+}
+
+#[inline]
+fn voxel_center_m(v: [i64; 3]) -> [f64; 3] {
+    let size = f64::from(VOXEL_SIZE_METERS);
+    [
+        (v[0] as f64 + 0.5) * size,
+        (v[1] as f64 + 0.5) * size,
+        (v[2] as f64 + 0.5) * size,
+    ]
+}
+
+#[inline]
+fn dist_sq_m(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+#[inline]
+fn normalize_or_up(n: [f32; 3]) -> [f64; 3] {
+    let nx = f64::from(n[0]);
+    let ny = f64::from(n[1]);
+    let nz = f64::from(n[2]);
+    let len_sq = nx * nx + ny * ny + nz * nz;
+    if len_sq.is_finite() && len_sq > 1e-12 {
+        let inv = 1.0 / len_sq.sqrt();
+        [nx * inv, ny * inv, nz * inv]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
+}
+
+#[inline]
+fn dominant_face_step(n: [f64; 3]) -> [i64; 3] {
+    let ax = n[0].abs();
+    let ay = n[1].abs();
+    let az = n[2].abs();
+    if ax >= ay && ax >= az {
+        [if n[0] >= 0.0 { 1 } else { -1 }, 0, 0]
+    } else if ay >= az {
+        [0, if n[1] >= 0.0 { 1 } else { -1 }, 0]
+    } else {
+        [0, 0, if n[2] >= 0.0 { 1 } else { -1 }]
+    }
+}
+
+#[inline]
+pub(crate) fn sample_at(
+    chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
+    world_voxel: [i64; 3],
+) -> Option<VoxelSample> {
+    let cc = ChunkCoord::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
+    let lp = LocalPos::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
+    chunks.get(&cc).map(|c| c.get(lp.index()))
+}
+
+#[inline]
+fn has_air_6neighbor(chunks: &HashMap<ChunkCoord, Arc<ChunkData>>, v: [i64; 3]) -> bool {
+    CARDINAL_OFFSETS.iter().any(|&[dx, dy, dz]| {
+        sample_at(chunks, [v[0] + dx, v[1] + dy, v[2] + dz])
+            .is_some_and(|s| !s.natural.is_inside() && s.block == BLOCK_AIR)
+    })
+}
+
+#[inline]
+fn has_solid_6neighbor(chunks: &HashMap<ChunkCoord, Arc<ChunkData>>, v: [i64; 3]) -> bool {
+    CARDINAL_OFFSETS.iter().any(|&[dx, dy, dz]| {
+        sample_at(chunks, [v[0] + dx, v[1] + dy, v[2] + dz])
+            .is_some_and(|s| s.natural.is_inside() || s.block != BLOCK_AIR)
+    })
+}
+
+/// 精准定位射线命中点的破坏目标格与外侧放置格（硬方块优先，自然曲面锁定暴露实体格与外侧空气格）。
+#[must_use]
+pub fn pick_natural_break_and_place(
+    chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
+    hit_point: [f32; 3],
+    hit_normal: [f32; 3],
+) -> Option<PickedVoxel> {
+    if !hit_point.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let n = normalize_or_up(hit_normal);
+    let hit_m = [
+        f64::from(hit_point[0]),
+        f64::from(hit_point[1]),
+        f64::from(hit_point[2]),
+    ];
+    let probe_m = [
+        hit_m[0] - n[0] * BLOCK_PROBE_INWARD_M,
+        hit_m[1] - n[1] * BLOCK_PROBE_INWARD_M,
+        hit_m[2] - n[2] * BLOCK_PROBE_INWARD_M,
+    ];
+    let probe_vox = world_m_to_voxel(probe_m);
+    if sample_at(chunks, probe_vox).is_some_and(|s| s.block != BLOCK_AIR) {
+        let step = dominant_face_step(n);
+        return Some(PickedVoxel {
+            break_coord: probe_vox,
+            place_coord: [
+                probe_vox[0] + step[0],
+                probe_vox[1] + step[1],
+                probe_vox[2] + step[2],
+            ],
+            is_block: true,
+        });
+    }
+
+    let base_vox = world_m_to_voxel(hit_m);
+    let break_ref = [
+        hit_m[0] - n[0] * NATURAL_BREAK_BIAS_M,
+        hit_m[1] - n[1] * NATURAL_BREAK_BIAS_M,
+        hit_m[2] - n[2] * NATURAL_BREAK_BIAS_M,
+    ];
+    let place_ref = [
+        hit_m[0] + n[0] * NATURAL_PLACE_BIAS_M,
+        hit_m[1] + n[1] * NATURAL_PLACE_BIAS_M,
+        hit_m[2] + n[2] * NATURAL_PLACE_BIAS_M,
+    ];
+
+    let mut best_break: Option<(bool, bool, f64, [i64; 3])> = None;
+    let mut best_place: Option<(bool, f64, [i64; 3])> = None;
+    let mut fallback_block: Option<(f64, [i64; 3])> = None;
+
+    for dz in -1_i64..=1 {
+        for dy in -1_i64..=1 {
+            for dx in -1_i64..=1 {
+                let v = [base_vox[0] + dx, base_vox[1] + dy, base_vox[2] + dz];
+                let Some(sample) = sample_at(chunks, v) else {
+                    continue;
+                };
+                let center = voxel_center_m(v);
+
+                if sample.natural.is_inside() {
+                    let no_block = sample.block == BLOCK_AIR;
+                    let exposed = has_air_6neighbor(chunks, v);
+                    let d2 = dist_sq_m(center, break_ref);
+                    let better = match best_break {
+                        None => true,
+                        Some((best_nb, best_exp, best_d2, _)) => {
+                            (no_block, exposed) > (best_nb, best_exp)
+                                || ((no_block, exposed) == (best_nb, best_exp) && d2 < best_d2)
+                        }
+                    };
+                    if better {
+                        best_break = Some((no_block, exposed, d2, v));
+                    }
+                } else if sample.block == BLOCK_AIR {
+                    let adj_solid = has_solid_6neighbor(chunks, v);
+                    let d2 = dist_sq_m(center, place_ref);
+                    let better = match best_place {
+                        None => true,
+                        Some((best_adj, best_d2, _)) => {
+                            (adj_solid && !best_adj) || (adj_solid == best_adj && d2 < best_d2)
+                        }
+                    };
+                    if better {
+                        best_place = Some((adj_solid, d2, v));
+                    }
+                } else {
+                    let d2 = dist_sq_m(center, probe_m);
+                    if d2 <= 0.35 * 0.35 && fallback_block.is_none_or(|(best_d2, _)| d2 < best_d2) {
+                        fallback_block = Some((d2, v));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((_, _, _, break_coord)) = best_break {
+        let place_coord = best_place.map_or_else(
+            || {
+                let step = dominant_face_step(n);
+                [
+                    break_coord[0] + step[0],
+                    break_coord[1] + step[1],
+                    break_coord[2] + step[2],
+                ]
+            },
+            |(_, _, p)| p,
+        );
+        return Some(PickedVoxel {
+            break_coord,
+            place_coord,
+            is_block: false,
+        });
+    }
+
+    if let Some((_, block_coord)) = fallback_block {
+        let step = dominant_face_step(n);
+        return Some(PickedVoxel {
+            break_coord: block_coord,
+            place_coord: [
+                block_coord[0] + step[0],
+                block_coord[1] + step[1],
+                block_coord[2] + step[2],
+            ],
+            is_block: true,
+        });
+    }
+
+    None
+}
+
+/// 单格自然增量放置（仅在目标格为空气且无硬方块时写入实体密度与材质，绝不覆写已有实体）。
+pub(crate) fn apply_single_natural_place(
+    chunk: &ChunkData,
+    local: LocalPos,
+    material: NaturalId,
+) -> Option<ChunkData> {
+    if material.0 == 0 {
+        return None;
+    }
+    let idx = local.index();
+    let old = chunk.get(idx);
+    if old.block != BLOCK_AIR || old.natural.is_inside() {
+        return None;
+    }
+    let mut editor = chunk.edit();
+    editor.set_natural(idx, NaturalSample::saturated(material));
+    Some(editor.finish())
+}
+
+/// 单格自然原子破坏准备（先校验 `diggable` 再 COW 清除，返回更新块、`MinedVoxel` 与脏块集合）。
+pub(crate) fn prepare_single_natural_break(
+    chunk: &ChunkData,
+    center: ChunkCoord,
+    local: LocalPos,
+    world_voxel: [i64; 3],
+    registry: &ContentRegistry,
+) -> Option<(ChunkData, MinedVoxel, Vec<ChunkCoord>)> {
+    let idx = local.index();
+    let old = chunk.get(idx);
+    if !old.natural.is_inside() {
+        return None;
+    }
+    let nat_id = old.natural.material();
+    let def = registry.natural(nat_id).filter(|d| d.diggable)?;
+    let mut editor = chunk.edit();
+    editor.set_natural(idx, NaturalSample::AIR);
+    let mined = MinedVoxel {
+        coord: world_voxel,
+        material_index: usize::from(def.slot),
+        form: MaterialForm::Natural,
+        block_id: None,
+        natural_id: Some(nat_id),
+    };
+    Some((editor.finish(), mined, natural_dirty_chunks(center, local)))
+}
+
+/// 统一单格原子破坏准备（硬方块优先，否则破坏自然体素格，按 `diggable` 门控并零分配返回凭证）。
+pub(crate) fn prepare_single_voxel_break(
+    chunk: &ChunkData,
+    center: ChunkCoord,
+    local: LocalPos,
+    world_voxel: [i64; 3],
+    registry: &ContentRegistry,
+) -> Option<(ChunkData, MinedVoxel, Vec<ChunkCoord>)> {
+    let idx = local.index();
+    let sample = chunk.get(idx);
+    if sample.block != BLOCK_AIR {
+        let def = registry.block(sample.block).filter(|d| d.diggable)?;
+        let mut editor = chunk.edit();
+        editor.set_block(idx, BLOCK_AIR);
+        let mined = MinedVoxel {
+            coord: world_voxel,
+            material_index: usize::from(def.slot),
+            form: MaterialForm::Block,
+            block_id: Some(sample.block),
+            natural_id: None,
+        };
+        Some((editor.finish(), mined, block_dirty_chunks(center, local)))
+    } else {
+        prepare_single_natural_break(chunk, center, local, world_voxel, registry)
+    }
+}
+
+#[inline]
+fn dirty_chunks_within(center: ChunkCoord, local: LocalPos, reach: u8) -> Vec<ChunkCoord> {
+    let hi_thresh = CHUNK_EDGE - reach;
+    let dx_min = if local.x < reach { -1 } else { 0 };
+    let dx_max = if local.x >= hi_thresh { 1 } else { 0 };
+    let dy_min = if local.y < reach { -1 } else { 0 };
+    let dy_max = if local.y >= hi_thresh { 1 } else { 0 };
+    let dz_min = if local.z < reach { -1 } else { 0 };
+    let dz_max = if local.z >= hi_thresh { 1 } else { 0 };
 
     let mut out = Vec::with_capacity(8);
     for dz in dz_min..=dz_max {
@@ -42,6 +362,16 @@ pub(crate) fn block_dirty_chunks(center: ChunkCoord, local: LocalPos) -> Vec<Chu
         }
     }
     out
+}
+
+/// 精确计算单格硬方块变更触及的 L0 脏块集合（中心块 + 紧贴边界层相邻块，内部 1 块，边界 2–8 块）。
+pub(crate) fn block_dirty_chunks(center: ChunkCoord, local: LocalPos) -> Vec<ChunkCoord> {
+    dirty_chunks_within(center, local, 1)
+}
+
+/// 精确计算单格自然体素变更触及 `HALO = 2` 邻域的 L0 脏块集合。
+pub(crate) fn natural_dirty_chunks(center: ChunkCoord, local: LocalPos) -> Vec<ChunkCoord> {
+    dirty_chunks_within(center, local, NATURAL_HALO_REACH)
 }
 
 /// 计算球形编辑在世界体素空间可能影响的 Chunk 范围。
@@ -272,7 +602,24 @@ pub(crate) fn insert_natural_dirty_neighbors(
 
 #[cfg(test)]
 mod tests {
+    use voxel::ChunkIndex;
+
     use super::*;
+    use crate::{ContentRegistry, StreamerConfig, TerrainConfig, TerrainGenerator, WorldStreamer};
+
+    fn setup_l0_streamer() -> WorldStreamer {
+        let mut streamer = WorldStreamer::new(
+            TerrainGenerator::new(TerrainConfig::default()),
+            StreamerConfig {
+                max_lod: 0,
+                ..StreamerConfig::default()
+            },
+        );
+        streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+        streamer
+    }
 
     #[test]
     fn dirty_block_chunk_set_counts_interior_and_boundary_neighbors() {
@@ -293,5 +640,217 @@ mod tests {
             block_dirty_chunks(c, LocalPos::new(0, 31, 0).unwrap()).len(),
             8
         );
+    }
+
+    #[test]
+    fn natural_incremental_place_preserves_slope_and_break_restores_mined_voxel() {
+        let reg = ContentRegistry::builtin_core();
+        let grass_id = reg.natural_id_by_name("core:grass").unwrap();
+        let rock_id = reg.natural_id_by_name("core:rock").unwrap();
+        let rock_slot = usize::from(reg.natural(rock_id).unwrap().slot);
+
+        let mut streamer = setup_l0_streamer();
+        // 寻找地表草坡命中点，确保 break_coord 为草、place_coord 为紧邻外侧空气格。
+        let (picked, _) = (0..32)
+            .filter_map(|ix| {
+                let rx = (ix as f32 + 0.5) * VOXEL_SIZE_METERS;
+                let hit = streamer
+                    .collider()
+                    .raycast([rx, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)?;
+                let p = streamer.pick_natural_break_and_place(hit.point_m, hit.normal)?;
+                let s = sample_at(streamer.chunks(), p.break_coord)?;
+                (s.natural.material() == grass_id).then_some((p, hit))
+            })
+            .next()
+            .expect("地形中必须存在可命中的草坡采样点");
+
+        let break_cc = ChunkCoord::from_world_voxel(
+            picked.break_coord[0],
+            picked.break_coord[1],
+            picked.break_coord[2],
+        );
+        let original_solid =
+            solid_natural_snapshot(streamer.chunk(break_cc).expect("目标块已加载"));
+
+        // 在已有实体草格上调用增量放置必须直接拒绝，严禁覆写原山坡。
+        assert_eq!(
+            streamer
+                .place_natural_voxel(picked.break_coord, rock_id)
+                .modified_voxels,
+            0
+        );
+
+        let place_out = streamer.place_natural_voxel(picked.place_coord, rock_id);
+        assert_eq!(place_out.modified_voxels, 1);
+        let place_cc = ChunkCoord::from_world_voxel(
+            picked.place_coord[0],
+            picked.place_coord[1],
+            picked.place_coord[2],
+        );
+        assert!(
+            place_out
+                .updated_meshes
+                .iter()
+                .any(|(lod, geom)| lod.coord == place_cc && !geom.is_empty())
+        );
+
+        let placed_sample = sample_at(streamer.chunks(), picked.place_coord).unwrap();
+        assert!(placed_sample.natural.is_inside());
+        assert_eq!(placed_sample.natural.material(), rock_id);
+
+        assert_eq!(
+            solid_natural_snapshot(streamer.chunk(break_cc).unwrap())
+                .into_iter()
+                .filter(|(idx, _)| {
+                    break_cc != place_cc
+                        || *idx
+                            != LocalPos::from_world_voxel(
+                                picked.place_coord[0],
+                                picked.place_coord[1],
+                                picked.place_coord[2],
+                            )
+                            .index()
+                })
+                .collect::<Vec<_>>(),
+            original_solid,
+            "原有草坡实体格点材质与密度必须 100% 零变化"
+        );
+
+        let (break_out, mined) = streamer.break_natural_voxel(picked.place_coord, reg);
+        assert_eq!(break_out.modified_voxels, 1);
+        assert_eq!(
+            mined,
+            Some(MinedVoxel {
+                coord: picked.place_coord,
+                material_index: rock_slot,
+                form: MaterialForm::Natural,
+                block_id: None,
+                natural_id: Some(rock_id),
+            })
+        );
+        let restored = sample_at(streamer.chunks(), picked.place_coord).unwrap();
+        assert!(!restored.natural.is_inside());
+        assert_eq!(
+            solid_natural_snapshot(streamer.chunk(break_cc).unwrap()),
+            original_solid
+        );
+
+        // 统一 break_voxel 同样能破坏硬方块并返回 Block 凭证，且尊重 diggable = false。
+        let brick_id = reg.block_id_by_name("core:brick").unwrap();
+        let brick_slot = usize::from(reg.block(brick_id).unwrap().slot);
+        assert_eq!(
+            streamer
+                .edit_block(picked.place_coord, brick_id)
+                .modified_voxels,
+            1
+        );
+        let (blk_out, blk_mined) = streamer.break_voxel(picked.place_coord, reg);
+        assert_eq!(blk_out.modified_voxels, 1);
+        assert_eq!(
+            blk_mined,
+            Some(MinedVoxel {
+                coord: picked.place_coord,
+                material_index: brick_slot,
+                form: MaterialForm::Block,
+                block_id: Some(brick_id),
+                natural_id: None,
+            })
+        );
+
+        // `diggable = false` 门控：不可挖材质的硬方块与自然体素必须拒绝破坏且零修改。
+        let locked_reg = ContentRegistry::from_toml_strs(
+            include_str!("../../../packs/core/pack.toml"),
+            &include_str!("../../../packs/core/materials.toml")
+                .replace("diggable = true", "diggable = false"),
+        )
+        .unwrap();
+        let (locked_nat_out, locked_nat_mined) =
+            streamer.break_voxel(picked.break_coord, &locked_reg);
+        assert_eq!(locked_nat_out.modified_voxels, 0);
+        assert!(locked_nat_mined.is_none());
+        assert_eq!(
+            streamer
+                .edit_block(picked.place_coord, brick_id)
+                .modified_voxels,
+            1
+        );
+        let (locked_blk_out, locked_blk_mined) =
+            streamer.break_voxel(picked.place_coord, &locked_reg);
+        assert_eq!(locked_blk_out.modified_voxels, 0);
+        assert!(locked_blk_mined.is_none());
+    }
+
+    #[test]
+    fn pick_natural_break_and_place_locks_solid_slope_and_block_faces() {
+        let reg = ContentRegistry::builtin_core();
+        let grass_id = reg.natural_id_by_name("core:grass").unwrap();
+        let brick_id = reg.block_id_by_name("core:brick").unwrap();
+
+        // 1. 构造 45° 自然斜坡（y <= x 为实体草体素）并测试斜坡表面半格偏移拾取不漂移到空气。
+        let cc = ChunkCoord::new(0, 0, 0);
+        let slope_chunk = Arc::new(ChunkData::from_fn(|idx| {
+            let [lx, ly, _] = idx.coords();
+            let dist = f64::from(ly) - f64::from(lx);
+            let density = NaturalSample::encode_distance(dist);
+            let mat = NonZeroU16::new(grass_id.0).unwrap();
+            VoxelSample {
+                natural: NaturalSample::from_density(density, mat),
+                ..VoxelSample::AIR
+            }
+        }));
+        let mut chunks = HashMap::new();
+        chunks.insert(cc, slope_chunk);
+
+        let slope_hit_m = [10.45 * VOXEL_SIZE_METERS, 10.65 * VOXEL_SIZE_METERS, 8.25];
+        let slope_picked = pick_natural_break_and_place(&chunks, slope_hit_m, [-0.707, 0.707, 0.0])
+            .expect("斜坡必须锁定破坏与放置格");
+        assert!(!slope_picked.is_block);
+        assert!(
+            sample_at(&chunks, slope_picked.break_coord)
+                .unwrap()
+                .natural
+                .is_inside()
+        );
+        let place_s = sample_at(&chunks, slope_picked.place_coord).unwrap();
+        assert!(!place_s.natural.is_inside() && place_s.block == BLOCK_AIR);
+
+        // 2. 在表面放置硬方块后，射线命中方块外侧面必须锁定硬方块格并沿法线放置。
+        let mut streamer = setup_l0_streamer();
+        let base_hit = streamer
+            .collider()
+            .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
+            .unwrap();
+        let base_pick = streamer
+            .pick_natural_break_and_place(base_hit.point_m, base_hit.normal)
+            .unwrap();
+        let block_coord = base_pick.place_coord;
+        assert_eq!(
+            streamer.edit_block(block_coord, brick_id).modified_voxels,
+            1
+        );
+
+        let side_hit_m = [
+            (block_coord[0] as f32 + 1.0) * VOXEL_SIZE_METERS,
+            (block_coord[1] as f32 + 0.5) * VOXEL_SIZE_METERS,
+            (block_coord[2] as f32 + 0.5) * VOXEL_SIZE_METERS,
+        ];
+        let block_pick = streamer
+            .pick_natural_break_and_place(side_hit_m, [1.0, 0.0, 0.0])
+            .expect("硬方块侧面必须命中");
+        assert!(block_pick.is_block);
+        assert_eq!(block_pick.break_coord, block_coord);
+        assert_eq!(
+            block_pick.place_coord,
+            [block_coord[0] + 1, block_coord[1], block_coord[2]]
+        );
+    }
+
+    fn solid_natural_snapshot(chunk: &ChunkData) -> Vec<(ChunkIndex, NaturalSample)> {
+        ChunkIndex::all()
+            .filter_map(|idx| {
+                let nat = chunk.get(idx).natural;
+                nat.is_inside().then_some((idx, nat))
+            })
+            .collect()
     }
 }

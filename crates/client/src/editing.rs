@@ -1,13 +1,14 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
-use voxel::{BlockId, CHUNK_EDGE, ChunkCoord, NaturalId};
+use voxel::{BlockId, CHUNK_EDGE, ChunkCoord, LocalPos, NaturalId};
 use world::{
-    BLOCK_AIR, CHARACTER_RADIUS, CharacterState, ContentRegistry, MaterialDef, TerrainPalette,
-    VOXEL_SIZE_METERS,
+    BLOCK_AIR, CHARACTER_RADIUS, CharacterState, ContentRegistry, MaterialForm, MinedVoxel,
+    PickedVoxel, VOXEL_SIZE_METERS, WorldStreamer,
 };
 
 use crate::camera::{CameraState, ClientStep, FlyCamera};
@@ -17,8 +18,7 @@ use crate::player::{MoveMode, PlayerState};
 use crate::world_sync::{StreamerHost, WorldSyncState};
 
 const MAX_REACH_METERS: f32 = 12.0;
-const SCULPT_RADIUS_M: f32 = 1.5;
-const SCULPT_DELTA_DENSITY: i16 = 255;
+const MINING_COOLDOWN_SECS: f32 = 0.12;
 
 const NUMBER_KEYS: [KeyCode; 9] = [
     KeyCode::Digit1,
@@ -32,64 +32,176 @@ const NUMBER_KEYS: [KeyCode; 9] = [
     KeyCode::Digit9,
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EditTool {
-    Block,
-    Sculpt,
+/// 统一可放置体素条目（同时涵盖硬方块与自然形态，供快捷选择与建造复用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceableEntry {
+    pub material_index: usize,
+    pub form: MaterialForm,
+    pub display_name: String,
+    pub block_id: Option<BlockId>,
+    pub natural_id: Option<NaturalId>,
+}
+
+/// 左键按 `hardness` 推进挖掘进度的轻量状态机。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MiningState {
+    pub target: Option<[i64; 3]>,
+    pub progress: f32,
+    pub cooldown_secs: f32,
+}
+
+impl MiningState {
+    pub fn reset(&mut self) {
+        self.target = None;
+        self.progress = 0.0;
+    }
+
+    /// 推进单帧挖掘进度；到达 `1.0` 时清零进度、写入短冷却并返回 `true` 触发单次原子破坏。
+    pub fn step(
+        &mut self,
+        active: bool,
+        lmb_held: bool,
+        target: Option<([i64; 3], f32)>,
+        dt: f32,
+    ) -> bool {
+        let dt = dt.max(0.0);
+        let cooling = self.cooldown_secs > 0.0;
+        if cooling {
+            self.cooldown_secs = (self.cooldown_secs - dt).max(0.0);
+        }
+        if !active || !lmb_held {
+            self.reset();
+            return false;
+        }
+        let Some((coord, hardness)) = target else {
+            self.reset();
+            return false;
+        };
+        if self.target != Some(coord) {
+            self.target = Some(coord);
+            self.progress = 0.0;
+        }
+        if cooling {
+            return false;
+        }
+        let duration = mining_duration_secs(hardness);
+        self.progress = (self.progress + dt / duration).min(1.0);
+        if self.progress >= 1.0 {
+            self.reset();
+            self.cooldown_secs = MINING_COOLDOWN_SECS;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[inline]
+#[must_use]
+pub fn mining_duration_secs(hardness: f32) -> f32 {
+    (hardness * 0.35).clamp(0.15, 2.5)
 }
 
 #[derive(Resource)]
 pub struct EditState {
-    pub tool: EditTool,
-    pub block_index: usize,
+    pub selected_index: usize,
+    pub mining: MiningState,
     pub last_edit_ms: Option<f64>,
     pub last_edit_voxels: usize,
+    pub last_mined: Option<MinedVoxel>,
     registry: Arc<ContentRegistry>,
-    sculpt_fill_material: NaturalId,
+    placeables: Vec<PlaceableEntry>,
 }
 
 impl EditState {
     #[must_use]
     pub fn from_registry(registry: Arc<ContentRegistry>) -> Self {
-        let sculpt_fill_material = TerrainPalette::from_registry(&registry)
-            .map(|p| p.rock)
-            .unwrap_or_else(|_| {
-                registry
-                    .materials()
-                    .iter()
-                    .find_map(|d| d.natural_id)
-                    .unwrap_or(NaturalId(0))
-            });
+        let placeables = build_placeable_entries(&registry);
         Self {
-            tool: EditTool::Block,
-            block_index: 0,
+            selected_index: 0,
+            mining: MiningState::default(),
             last_edit_ms: None,
             last_edit_voxels: 0,
+            last_mined: None,
             registry,
-            sculpt_fill_material,
+            placeables,
         }
     }
 
     #[must_use]
-    pub fn placeable_blocks(&self) -> &[MaterialDef] {
-        self.registry.placeable_blocks()
+    pub fn placeables(&self) -> &[PlaceableEntry] {
+        &self.placeables
     }
 
     #[must_use]
-    pub fn selected_block(&self) -> Option<(BlockId, &str)> {
-        let blocks = self.registry.placeable_blocks();
-        if blocks.is_empty() {
-            return None;
+    pub fn selected_entry(&self) -> Option<&PlaceableEntry> {
+        if self.placeables.is_empty() {
+            None
+        } else {
+            Some(&self.placeables[self.selected_index % self.placeables.len()])
         }
-        let def = &blocks[self.block_index % blocks.len()];
-        let id = def.block_id?;
-        Some((id, def.display_name.as_str()))
     }
 
     #[must_use]
-    pub fn sculpt_radius_m(&self) -> f32 {
-        SCULPT_RADIUS_M
+    pub fn held_label(&self) -> &str {
+        self.selected_entry()
+            .map_or("None", |e| e.display_name.as_str())
     }
+
+    fn target_hardness(&self, streamer: &WorldStreamer, picked: PickedVoxel) -> Option<f32> {
+        let cc = ChunkCoord::from_world_voxel(
+            picked.break_coord[0],
+            picked.break_coord[1],
+            picked.break_coord[2],
+        );
+        let lp = LocalPos::from_world_voxel(
+            picked.break_coord[0],
+            picked.break_coord[1],
+            picked.break_coord[2],
+        );
+        let sample = streamer.chunk(cc)?.get(lp.index());
+        let def = if sample.block != BLOCK_AIR {
+            self.registry.block(sample.block)?
+        } else {
+            self.registry.natural(sample.natural.material())?
+        };
+        def.diggable.then_some(def.hardness)
+    }
+}
+
+fn build_placeable_entries(registry: &ContentRegistry) -> Vec<PlaceableEntry> {
+    let mut entries = Vec::with_capacity(registry.materials().len());
+    for def in registry.placeable_blocks() {
+        let display_name = if def.has_natural {
+            format!("{} [Block]", def.display_name)
+        } else {
+            def.display_name.clone()
+        };
+        entries.push(PlaceableEntry {
+            material_index: usize::from(def.slot),
+            form: MaterialForm::Block,
+            display_name,
+            block_id: def.block_id,
+            natural_id: None,
+        });
+    }
+
+    let mut naturals: Vec<_> = registry
+        .materials()
+        .iter()
+        .filter(|d| d.has_natural && d.natural_id.is_some())
+        .collect();
+    naturals.sort_unstable_by_key(|d| d.natural_id.map_or(0, |id| id.0));
+    for def in naturals {
+        entries.push(PlaceableEntry {
+            material_index: usize::from(def.slot),
+            form: MaterialForm::Natural,
+            display_name: format!("{} [Natural]", def.display_name),
+            block_id: None,
+            natural_id: def.natural_id,
+        });
+    }
+    entries
 }
 
 impl Default for EditState {
@@ -100,6 +212,12 @@ impl Default for EditState {
 
 #[derive(Component)]
 pub(crate) struct CrosshairRoot;
+
+#[derive(Component)]
+pub(crate) struct MiningBarRoot;
+
+#[derive(Component)]
+pub(crate) struct MiningBarFill;
 
 pub struct EditingPlugin;
 
@@ -162,36 +280,77 @@ fn spawn_crosshair(mut commands: Commands, cam_state: Res<CameraState>) {
                         },
                         BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.85)),
                     ));
+                    cross
+                        .spawn((
+                            MiningBarRoot,
+                            Visibility::Hidden,
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: Val::Px(-20.0),
+                                top: Val::Px(24.0),
+                                width: Val::Px(56.0),
+                                height: Val::Px(5.0),
+                                padding: UiRect::all(Val::Px(1.0)),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgba(0.05, 0.08, 0.12, 0.80)),
+                        ))
+                        .with_children(|bar| {
+                            bar.spawn((
+                                MiningBarFill,
+                                Node {
+                                    width: Val::Percent(0.0),
+                                    height: Val::Percent(100.0),
+                                    ..default()
+                                },
+                                BackgroundColor(Color::srgba(0.98, 0.72, 0.22, 0.96)),
+                            ));
+                        });
                 });
         });
 }
 
+#[derive(SystemParam)]
+struct EditInput<'w, 's> {
+    time: Res<'w, Time>,
+    keys: Res<'w, ButtonInput<KeyCode>>,
+    mouse_buttons: Res<'w, ButtonInput<MouseButton>>,
+    wheel: MessageReader<'w, 's, MouseWheel>,
+    cam_state: Res<'w, CameraState>,
+    menu: Option<Res<'w, PauseMenuState>>,
+    player: Res<'w, PlayerState>,
+    camera: Single<'w, 's, &'static Transform, With<FlyCamera>>,
+    primary: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+}
+
+#[derive(SystemParam)]
+struct EditUi<'w, 's> {
+    crosshair:
+        Query<'w, 's, &'static mut Visibility, (With<CrosshairRoot>, Without<MiningBarRoot>)>,
+    bar_root: Query<'w, 's, &'static mut Visibility, (With<MiningBarRoot>, Without<CrosshairRoot>)>,
+    bar_fill: Query<'w, 's, &'static mut Node, With<MiningBarFill>>,
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "Bevy 系统直接声明编辑所需只读输入与独占状态参数"
+    reason = "Bevy 系统直接声明编辑所需输入、UI、网格同步与 Gizmo 参数"
 )]
 fn handle_editing(
     mut commands: Commands,
-    keys: Res<ButtonInput<KeyCode>>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
-    mut wheel: MessageReader<MouseWheel>,
-    cam_state: Res<CameraState>,
-    menu: Option<Res<PauseMenuState>>,
-    player: Res<PlayerState>,
-    camera: Single<&Transform, With<FlyCamera>>,
+    mut input: EditInput,
     shared_mat: Res<SharedTerrainMaterial>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut streamer_host: NonSendMut<StreamerHost>,
     mut sync: ResMut<WorldSyncState>,
     mut edit_state: ResMut<EditState>,
-    primary: Query<&Window, With<PrimaryWindow>>,
-    mut crosshair: Query<&mut Visibility, With<CrosshairRoot>>,
+    mut ui: EditUi,
     mut gizmos: Gizmos,
 ) {
-    let playing = menu.as_deref().is_none_or(PauseMenuState::is_playing);
-    let window_focused = primary.single().is_ok_and(|w| w.focused);
-    let active = cam_state.interactive && playing && window_focused && cam_state.cursor_locked;
-    if let Ok(mut vis) = crosshair.single_mut() {
+    let playing = input.menu.as_deref().is_none_or(PauseMenuState::is_playing);
+    let window_focused = input.primary.single().is_ok_and(|w| w.focused);
+    let active =
+        input.cam_state.interactive && playing && window_focused && input.cam_state.cursor_locked;
+    if let Ok(mut vis) = ui.crosshair.single_mut() {
         let next = if active {
             Visibility::Inherited
         } else {
@@ -202,145 +361,249 @@ fn handle_editing(
         }
     }
     if !active {
-        wheel.clear();
+        edit_state.mining.reset();
+        sync_mining_bar(0.0, false, &mut ui);
+        input.wheel.clear();
         return;
     }
 
-    if keys.just_pressed(KeyCode::Tab) {
-        edit_state.tool = match edit_state.tool {
-            EditTool::Block => EditTool::Sculpt,
-            EditTool::Sculpt => EditTool::Block,
-        };
-    }
-
-    let palette_len = edit_state.placeable_blocks().len();
+    let keys = &input.keys;
+    let palette_len = edit_state.placeables().len();
     if palette_len > 0 {
         for (idx, &key) in NUMBER_KEYS.iter().enumerate() {
             if idx < palette_len && keys.just_pressed(key) {
-                edit_state.block_index = idx;
-                edit_state.tool = EditTool::Block;
+                edit_state.selected_index = idx;
                 break;
             }
         }
         if keys.just_pressed(KeyCode::KeyQ) {
-            edit_state.block_index = (edit_state.block_index + palette_len - 1) % palette_len;
+            edit_state.selected_index = (edit_state.selected_index + palette_len - 1) % palette_len;
         }
         if keys.just_pressed(KeyCode::KeyE) {
-            edit_state.block_index = (edit_state.block_index + 1) % palette_len;
+            edit_state.selected_index = (edit_state.selected_index + 1) % palette_len;
         }
-        for ev in wheel.read() {
+        for ev in input.wheel.read() {
             if ev.y > 0.0 {
-                edit_state.block_index = (edit_state.block_index + 1) % palette_len;
+                edit_state.selected_index = (edit_state.selected_index + 1) % palette_len;
             } else if ev.y < 0.0 {
-                edit_state.block_index = (edit_state.block_index + palette_len - 1) % palette_len;
+                edit_state.selected_index =
+                    (edit_state.selected_index + palette_len - 1) % palette_len;
             }
         }
     } else {
-        wheel.clear();
+        input.wheel.clear();
     }
 
-    let origin_m = cam_state.world_meters_f32(camera.translation);
-    let forward = *camera.forward();
-    let Some(hit) = streamer_host.streamer.collider().raycast(
+    let origin_m = input.cam_state.world_meters_f32(input.camera.translation);
+    let forward = *input.camera.forward();
+    let hit = streamer_host.streamer.collider().raycast(
         origin_m,
         [forward.x, forward.y, forward.z],
         MAX_REACH_METERS,
-    ) else {
+    );
+    let picked = hit.and_then(|h| {
+        streamer_host
+            .streamer
+            .pick_natural_break_and_place(h.point_m, h.normal)
+    });
+
+    let Some(target) = picked else {
+        edit_state.mining.reset();
+        sync_mining_bar(0.0, false, &mut ui);
         return;
     };
 
-    let blocked_by_player =
-        player.mode == MoveMode::Walk && voxel_overlaps_capsule(hit.place_voxel, &player.character);
+    let blocked_by_player = input.player.mode == MoveMode::Walk
+        && voxel_overlaps_capsule(target.place_coord, &input.player.character);
 
-    match edit_state.tool {
-        EditTool::Block => {
-            if hit.is_block {
-                let hit_center = voxel_local_center(cam_state.anchor, hit.hit_voxel);
-                gizmos.cube(
-                    Transform::from_translation(hit_center)
-                        .with_scale(Vec3::splat(VOXEL_SIZE_METERS + 0.008)),
-                    Color::srgba(1.0, 0.85, 0.25, 0.95),
-                );
-            }
-            let place_center = voxel_local_center(cam_state.anchor, hit.place_voxel);
-            let place_color = if blocked_by_player {
-                Color::srgba(0.95, 0.22, 0.20, 0.90)
-            } else {
-                Color::srgba(0.25, 0.95, 0.45, 0.90)
-            };
-            gizmos.cube(
-                Transform::from_translation(place_center)
-                    .with_scale(Vec3::splat(VOXEL_SIZE_METERS + 0.004)),
-                place_color,
-            );
-        }
-        EditTool::Sculpt => {
-            let local_pt = cam_state.local_from_world(hit.point_m);
-            gizmos
-                .sphere(
-                    Isometry3d::from_translation(local_pt),
-                    SCULPT_RADIUS_M,
-                    Color::srgba(0.25, 0.85, 1.0, 0.85),
-                )
-                .resolution(24);
-        }
-    }
-
-    if cam_state.just_locked_this_frame {
-        return;
-    }
-
-    let lmb = mouse_buttons.just_pressed(MouseButton::Left);
-    let rmb = mouse_buttons.just_pressed(MouseButton::Right);
-    if !lmb && !rmb {
-        return;
-    }
+    let can_interact = !input.cam_state.just_locked_this_frame;
+    let mining_target = edit_state
+        .target_hardness(&streamer_host.streamer, target)
+        .map(|h| (target.break_coord, h));
+    let lmb_held = can_interact && input.mouse_buttons.pressed(MouseButton::Left);
 
     let start = Instant::now();
-    let outcome = match (edit_state.tool, lmb, rmb) {
-        (EditTool::Block, true, _) => {
-            if !hit.is_block {
-                return;
-            }
-            streamer_host.streamer.edit_block(hit.hit_voxel, BLOCK_AIR)
-        }
-        (EditTool::Block, false, true) => {
-            if blocked_by_player {
-                return;
-            }
-            let Some((block, _)) = edit_state.selected_block() else {
-                return;
-            };
-            streamer_host.streamer.edit_block(hit.place_voxel, block)
-        }
-        // NaturalSample 密度 convention: 255 = AIR (carve > 0), 0 = SOLID (fill < 0).
-        (EditTool::Sculpt, true, _) => streamer_host.streamer.edit_natural_sphere(
-            hit.point_m,
-            SCULPT_RADIUS_M,
-            SCULPT_DELTA_DENSITY,
-            NaturalId(0),
-        ),
-        (EditTool::Sculpt, false, true) => streamer_host.streamer.edit_natural_sphere(
-            hit.point_m,
-            SCULPT_RADIUS_M,
-            -SCULPT_DELTA_DENSITY,
-            edit_state.sculpt_fill_material,
-        ),
-        _ => return,
-    };
+    let should_break = edit_state.mining.step(
+        can_interact,
+        lmb_held,
+        mining_target,
+        input.time.delta_secs(),
+    );
 
-    if outcome.modified_voxels > 0 {
-        sync.apply_edit_meshes_immediately(
-            &mut streamer_host.streamer,
-            &outcome.updated_meshes,
-            &mut commands,
-            &mut meshes,
-            &shared_mat,
-            cam_state.anchor,
-        );
-        edit_state.last_edit_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
-        edit_state.last_edit_voxels = outcome.modified_voxels;
+    if should_break {
+        let reg = Arc::clone(&edit_state.registry);
+        let (outcome, mined) = streamer_host.streamer.break_voxel(target.break_coord, &reg);
+        if outcome.modified_voxels > 0 {
+            sync.apply_edit_meshes_immediately(
+                &mut streamer_host.streamer,
+                &outcome.updated_meshes,
+                &mut commands,
+                &mut meshes,
+                &shared_mat,
+                input.cam_state.anchor,
+            );
+            edit_state.last_edit_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+            edit_state.last_edit_voxels = outcome.modified_voxels;
+            edit_state.last_mined = mined;
+        }
+    } else if can_interact
+        && input.mouse_buttons.just_pressed(MouseButton::Right)
+        && !blocked_by_player
+        && let Some(entry) = edit_state.selected_entry().cloned()
+    {
+        let outcome = match entry.form {
+            MaterialForm::Block => entry.block_id.map_or_else(Default::default, |id| {
+                streamer_host.streamer.edit_block(target.place_coord, id)
+            }),
+            MaterialForm::Natural => entry.natural_id.map_or_else(Default::default, |id| {
+                streamer_host
+                    .streamer
+                    .place_natural_voxel(target.place_coord, id)
+            }),
+        };
+        if outcome.modified_voxels > 0 {
+            sync.apply_edit_meshes_immediately(
+                &mut streamer_host.streamer,
+                &outcome.updated_meshes,
+                &mut commands,
+                &mut meshes,
+                &shared_mat,
+                input.cam_state.anchor,
+            );
+            edit_state.last_edit_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+            edit_state.last_edit_voxels = outcome.modified_voxels;
+        }
     }
+
+    let bar_progress = if edit_state.mining.target == Some(target.break_coord) {
+        edit_state.mining.progress
+    } else {
+        0.0
+    };
+    sync_mining_bar(bar_progress, true, &mut ui);
+    draw_selection_gizmos(
+        &mut gizmos,
+        input.cam_state.anchor,
+        target,
+        bar_progress,
+        blocked_by_player,
+    );
+}
+
+fn sync_mining_bar(progress: f32, active: bool, ui: &mut EditUi) {
+    let show = active && progress > 0.0;
+    if let Ok(mut vis) = ui.bar_root.single_mut() {
+        let next = if show {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if *vis != next {
+            *vis = next;
+        }
+    }
+    if let Ok(mut node) = ui.bar_fill.single_mut() {
+        let target_width = Val::Percent(if show {
+            (progress * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        });
+        if node.width != target_width {
+            node.width = target_width;
+        }
+    }
+}
+
+fn draw_selection_gizmos(
+    gizmos: &mut Gizmos,
+    anchor: ChunkCoord,
+    target: PickedVoxel,
+    progress: f32,
+    blocked_by_player: bool,
+) {
+    let t = progress.clamp(0.0, 1.0);
+    let break_center = voxel_local_center(anchor, target.break_coord);
+    let place_center = voxel_local_center(anchor, target.place_coord);
+
+    if target.is_block {
+        let break_color = Color::srgba(
+            0.90 + 0.10 * t,
+            0.95 - 0.43 * t,
+            0.86 - 0.74 * t,
+            0.88 + 0.10 * t,
+        );
+        gizmos.cube(
+            Transform::from_translation(break_center)
+                .with_scale(Vec3::splat(VOXEL_SIZE_METERS + 0.008)),
+            break_color,
+        );
+        let delta = Vec3::new(
+            (target.place_coord[0] - target.break_coord[0]) as f32,
+            (target.place_coord[1] - target.break_coord[1]) as f32,
+            (target.place_coord[2] - target.break_coord[2]) as f32,
+        );
+        let face_color = if blocked_by_player {
+            Color::srgba(0.95, 0.24, 0.22, 0.65)
+        } else {
+            Color::srgba(0.32, 0.92, 0.62, 0.42)
+        };
+        draw_face_hint(gizmos, break_center, delta, face_color);
+    } else {
+        let break_color = Color::srgba(
+            0.86 + 0.14 * t,
+            0.95 - 0.45 * t,
+            0.98 - 0.86 * t,
+            0.86 + 0.12 * t,
+        );
+        draw_corner_ticks(
+            gizmos,
+            break_center,
+            VOXEL_SIZE_METERS * 0.5 + 0.004,
+            VOXEL_SIZE_METERS * 0.22,
+            break_color,
+        );
+        let place_color = if blocked_by_player {
+            Color::srgba(0.95, 0.24, 0.22, 0.80)
+        } else {
+            Color::srgba(0.35, 0.95, 0.65, 0.52)
+        };
+        draw_place_cross(gizmos, place_center, VOXEL_SIZE_METERS * 0.16, place_color);
+    }
+}
+
+fn draw_corner_ticks(gizmos: &mut Gizmos, center: Vec3, half: f32, tick: f32, color: Color) {
+    for sx in [-1.0_f32, 1.0] {
+        for sy in [-1.0_f32, 1.0] {
+            for sz in [-1.0_f32, 1.0] {
+                let corner = center + Vec3::new(sx * half, sy * half, sz * half);
+                gizmos.line(corner, corner - Vec3::new(sx * tick, 0.0, 0.0), color);
+                gizmos.line(corner, corner - Vec3::new(0.0, sy * tick, 0.0), color);
+                gizmos.line(corner, corner - Vec3::new(0.0, 0.0, sz * tick), color);
+            }
+        }
+    }
+}
+
+fn draw_face_hint(gizmos: &mut Gizmos, break_center: Vec3, delta: Vec3, color: Color) {
+    let dir = delta.normalize_or(Vec3::Y);
+    let center = break_center + dir * (VOXEL_SIZE_METERS * 0.5 + 0.006);
+    let u = if dir.x.abs() > 0.5 { Vec3::Y } else { Vec3::X };
+    let v = dir.cross(u);
+    let r = VOXEL_SIZE_METERS * 0.34;
+    let c0 = center - u * r - v * r;
+    let c1 = center + u * r - v * r;
+    let c2 = center + u * r + v * r;
+    let c3 = center - u * r + v * r;
+    gizmos.line(c0, c1, color);
+    gizmos.line(c1, c2, color);
+    gizmos.line(c2, c3, color);
+    gizmos.line(c3, c0, color);
+}
+
+fn draw_place_cross(gizmos: &mut Gizmos, center: Vec3, radius: f32, color: Color) {
+    gizmos.line(center - Vec3::X * radius, center + Vec3::X * radius, color);
+    gizmos.line(center - Vec3::Y * radius, center + Vec3::Y * radius, color);
+    gizmos.line(center - Vec3::Z * radius, center + Vec3::Z * radius, color);
 }
 
 #[inline]
@@ -470,7 +733,9 @@ mod tests {
         );
         assert_eq!(gpu_copper.uv_scale, 1.0);
 
-        // 2. 验证 Bevy 交互编辑链路通过数字键 [4] 选块、放置与网格材质编码全链路生效。
+        // 2. 验证 Bevy 统一编辑链路：数字键/滚轮选择硬方块与自然形态、Paused 门控、RMB 放置与 LMB 按 hardness 挖掘。
+        use std::time::Duration;
+
         let mut app = App::new();
         let mut gizmo_store = GizmoConfigStore::default();
         gizmo_store.insert(GizmoConfig::default(), DefaultGizmoConfigGroup);
@@ -492,6 +757,10 @@ mod tests {
         cam_state.cursor_locked = true;
         app.insert_resource(cam_state)
             .insert_resource(PlayerState::default())
+            .insert_resource(PauseMenuState {
+                mode: crate::menu::GameMode::Playing,
+                ..default()
+            })
             .insert_resource(EditState::from_registry(Arc::clone(&registry)));
 
         let generator =
@@ -524,75 +793,203 @@ mod tests {
         app.update();
 
         // 先探明地表精确高度，再将相机置于地表上方 4m 垂直向下对准（使用 NEG_Z 避免与 -Y 共线）。
-        let ground_hit = {
+        let (ground_point, target_voxel) = {
             let host = app.world().non_send::<StreamerHost>();
-            host.streamer
+            let ground_hit = host
+                .streamer
                 .collider()
                 .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
-                .expect("初始地表必须存在")
+                .expect("初始地表必须存在");
+            let place_coord = host
+                .streamer
+                .pick_natural_break_and_place(ground_hit.point_m, ground_hit.normal)
+                .unwrap()
+                .place_coord;
+            (ground_hit.point_m, place_coord)
         };
         {
             let world = app.world_mut();
             let mut q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
             let mut tf = q.single_mut(world).unwrap();
-            tf.translation = Vec3::new(8.25, ground_hit.point_m[1] + 4.0, 8.25);
-            tf.look_at(Vec3::new(8.25, ground_hit.point_m[1], 8.25), Vec3::NEG_Z);
+            tf.translation = Vec3::new(8.25, ground_point[1] + 4.0, 8.25);
+            tf.look_at(Vec3::new(8.25, ground_point[1], 8.25), Vec3::NEG_Z);
         }
 
-        // 倒数第二位（Digit4）选中新增方块 "Copper"，最后一位（Digit5）为双形态 "Rock"。
+        // 选中新增方块 "Copper" (Digit4)；Paused 态下右键不得穿透放置。
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::Digit4);
         app.update();
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .clear();
-        assert_eq!(
-            app.world().resource::<EditState>().selected_block(),
-            Some((copper_id, "Copper"))
-        );
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release(KeyCode::Digit4);
+            keys.clear();
+        }
+        let copper_entry = app
+            .world()
+            .resource::<EditState>()
+            .selected_entry()
+            .unwrap();
+        assert_eq!(copper_entry.block_id, Some(copper_id));
+        assert_eq!(copper_entry.display_name, "Copper");
 
-        // 右键放置该方块并验证 SurfaceGeometry 材质编号为 copper_id。
-        let target_voxel = ground_hit.place_voxel;
+        app.world_mut().resource_mut::<PauseMenuState>().mode = crate::menu::GameMode::Paused;
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
             .press(MouseButton::Right);
         app.update();
+        {
+            let mut mb = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mb.release(MouseButton::Right);
+            mb.clear();
+        }
+        let cc = ChunkCoord::from_world_voxel(target_voxel[0], target_voxel[1], target_voxel[2]);
+        let lp = LocalPos::from_world_voxel(target_voxel[0], target_voxel[1], target_voxel[2]);
+        assert_eq!(
+            app.world()
+                .non_send::<StreamerHost>()
+                .streamer
+                .chunk(cc)
+                .unwrap()
+                .get(lp.index())
+                .block,
+            BlockId(0)
+        );
+
+        // 恢复 Playing 后右键放置 Copper 并验证 SurfaceGeometry 材质编号为 copper_id。
+        app.world_mut().resource_mut::<PauseMenuState>().mode = crate::menu::GameMode::Playing;
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
-            .clear();
+            .press(MouseButton::Right);
+        app.update();
+        {
+            let mut mb = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mb.release(MouseButton::Right);
+            mb.clear();
+        }
+        {
+            let host = app.world().non_send::<StreamerHost>();
+            assert_eq!(
+                host.streamer.chunk(cc).unwrap().get(lp.index()).block,
+                copper_id
+            );
+            let geom = host.streamer.collider().get(cc).unwrap().geometry();
+            assert!(
+                geom.vertices
+                    .iter()
+                    .any(|v| decode_block_material(v.materials[0]) == Some(copper_id)),
+                "构网顶点必须编码新增方块 copper 的材质 ID"
+            );
+        }
 
-        let host = app.world().non_send::<StreamerHost>();
-        let cc = ChunkCoord::from_world_voxel(target_voxel[0], target_voxel[1], target_voxel[2]);
-        let lp =
-            voxel::LocalPos::from_world_voxel(target_voxel[0], target_voxel[1], target_voxel[2]);
+        // 左键按 Copper hardness (2.5 -> 0.875s) 推进挖掘，Paused 清零，重新按住满值破坏并返回 MinedVoxel。
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(450));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        assert!(app.world().resource::<EditState>().mining.progress > 0.45);
+
+        app.world_mut().resource_mut::<PauseMenuState>().mode = crate::menu::GameMode::Paused;
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(900));
+        app.update();
+        assert_eq!(app.world().resource::<EditState>().mining.progress, 0.0);
         assert_eq!(
-            host.streamer.chunk(cc).unwrap().get(lp.index()).block,
+            app.world()
+                .non_send::<StreamerHost>()
+                .streamer
+                .chunk(cc)
+                .unwrap()
+                .get(lp.index())
+                .block,
             copper_id
         );
-        let geom = host.streamer.collider().get(cc).unwrap().geometry();
-        assert!(
-            geom.vertices
-                .iter()
-                .any(|v| decode_block_material(v.materials[0]) == Some(copper_id)),
-            "构网顶点必须编码新增方块 copper 的材质 ID"
+
+        app.world_mut().resource_mut::<PauseMenuState>().mode = crate::menu::GameMode::Playing;
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(900));
+        app.update();
+        {
+            let mut mb = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mb.release(MouseButton::Left);
+            mb.clear();
+        }
+        assert_eq!(
+            app.world().resource::<EditState>().last_mined,
+            Some(MinedVoxel {
+                coord: target_voxel,
+                material_index: copper_slot,
+                form: MaterialForm::Block,
+                block_id: Some(copper_id),
+                natural_id: None,
+            })
+        );
+        assert_eq!(
+            app.world()
+                .non_send::<StreamerHost>()
+                .streamer
+                .chunk(cc)
+                .unwrap()
+                .get(lp.index())
+                .block,
+            BlockId(0)
         );
 
-        // 切换到第 5 种方块 "Rock" 后再验证滚轮在 5 种方块间循环。
+        // 统一持有列表：[5]=Rock [Block], [9]=Sand [Natural] 后滚轮向前循环回到 [1]=Brick。
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::Digit5);
         app.update();
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release(KeyCode::Digit5);
+            keys.clear();
+        }
+        assert_eq!(
+            app.world().resource::<EditState>().held_label(),
+            "Rock [Block]"
+        );
+
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
-            .clear();
+            .press(KeyCode::Digit9);
+        app.update();
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release(KeyCode::Digit9);
+            keys.clear();
+        }
         assert_eq!(
-            app.world()
-                .resource::<EditState>()
-                .selected_block()
-                .map(|(_, name)| name),
-            Some("Rock")
+            app.world().resource::<EditState>().held_label(),
+            "Sand [Natural]"
         );
+
+        // 右键放置自然沙子到空气格，验证客户端自然放置分支生效且保持实体 Sand。
+        let sand_id = registry.natural_id_by_name("core:sand").unwrap();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Right);
+        app.update();
+        {
+            let mut mb = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mb.release(MouseButton::Right);
+            mb.clear();
+        }
+        let placed_nat = app
+            .world()
+            .non_send::<StreamerHost>()
+            .streamer
+            .chunk(cc)
+            .unwrap()
+            .get(lp.index())
+            .natural;
+        assert!(placed_nat.is_inside());
+        assert_eq!(placed_nat.material(), sand_id);
 
         app.world_mut().write_message(MouseWheel {
             unit: MouseScrollUnit::Line,
@@ -605,9 +1002,40 @@ mod tests {
         assert_eq!(
             app.world()
                 .resource::<EditState>()
-                .selected_block()
-                .map(|(id, _)| id),
+                .selected_entry()
+                .and_then(|e| e.block_id),
             Some(BlockId(1))
         );
+    }
+
+    #[test]
+    fn mining_state_machine_tracks_hardness_resets_and_cooldown() {
+        let mut m = MiningState::default();
+        let a = [1, 2, 3];
+        let b = [1, 2, 4];
+
+        // 1. 按 hardness=2.0 (duration=0.70s) 推进，换格或松手立即清零。
+        assert!(!m.step(true, true, Some((a, 2.0)), 0.35));
+        assert!((m.progress - 0.5).abs() < 1e-5);
+        assert!(!m.step(true, true, Some((b, 2.0)), 0.14));
+        assert_eq!(m.target, Some(b));
+        assert!((m.progress - 0.2).abs() < 1e-5);
+        assert!(!m.step(true, false, Some((b, 2.0)), 0.10));
+        assert_eq!(m.progress, 0.0);
+
+        // 2. 满值触发破坏并进入 0.12s 冷却，期间不连续穿挖两格。
+        assert!(!m.step(true, true, Some((b, 2.0)), 0.35));
+        assert!(m.step(true, true, Some((b, 2.0)), 0.40));
+        assert_eq!(m.progress, 0.0);
+        assert!(!m.step(true, true, Some((b, 2.0)), 0.10));
+        assert_eq!(m.progress, 0.0);
+        assert!(!m.step(true, true, Some((b, 2.0)), 0.05));
+        assert!(!m.step(true, true, Some((b, 2.0)), 0.35));
+        assert!((m.progress - 0.5).abs() < 1e-5);
+
+        // 3. 切入 Paused (!active) 立即清零。
+        assert!(!m.step(false, true, Some((b, 2.0)), 0.016));
+        assert_eq!(m.progress, 0.0);
+        assert_eq!(m.target, None);
     }
 }
