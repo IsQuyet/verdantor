@@ -8,8 +8,8 @@ use bevy::window::PrimaryWindow;
 use voxel::{CHUNK_EDGE, ChunkCoord, LocalPos};
 use world::{
     BLOCK_AIR, ContentRegistry, DockSlotStatus, MaterialForm, MinedVoxel, PickedVoxel,
-    PlacementOutcome, PlacementPreview, PlacementRequest, PlayerAabb, VOXEL_SIZE_METERS,
-    WorldStreamer, execute_placement_transaction, preview_placement,
+    PlacementContext, PlacementOutcome, PlacementPreview, PlacementRequest, PlayerAabb,
+    VOXEL_SIZE_METERS, WorldStreamer, execute_placement_transaction, preview_placement,
 };
 
 use crate::camera::{CameraState, ClientStep, FlyCamera};
@@ -95,6 +95,81 @@ pub fn survival_mining_duration_secs(hardness: f32, speed_multiplier: f32) -> f3
     ((hardness * 0.35) / speed_multiplier.max(0.1)).clamp(0.08, 2.5)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreviewKey {
+    anchor: [i64; 3],
+    normal_step: [i8; 3],
+    active_slot: usize,
+    context: PlacementContext,
+    world_edit_epoch: u64,
+    loaded_chunks: usize,
+    chunks_installed_total: u64,
+    chunks_unloaded_total: u64,
+    registry_epoch: u64,
+    player_aabb: Option<[i64; 6]>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PlacementPreviewCache {
+    key: Option<PreviewKey>,
+    item_id: String,
+    preview: PlacementPreview,
+}
+
+impl PlacementPreviewCache {
+    fn clear(&mut self) {
+        self.key = None;
+        self.item_id.clear();
+        self.preview.effective_voxels.clear();
+        self.preview.cost = 0;
+    }
+
+    #[inline]
+    fn matches(&self, key: PreviewKey, item_id: &str) -> bool {
+        self.key == Some(key) && self.item_id == item_id
+    }
+
+    fn store(&mut self, key: PreviewKey, item_id: &str, preview: PlacementPreview) {
+        self.key = Some(key);
+        self.item_id.clear();
+        self.item_id.push_str(item_id);
+        self.preview = preview;
+    }
+}
+
+#[inline]
+fn quantize_normal_step(n: [f32; 3]) -> [i8; 3] {
+    if !n.iter().all(|v| v.is_finite()) {
+        return [0, 1, 0];
+    }
+    let ax = n[0].abs();
+    let ay = n[1].abs();
+    let az = n[2].abs();
+    if ax < 1e-6 && ay < 1e-6 && az < 1e-6 {
+        return [0, 1, 0];
+    }
+    if ax >= ay && ax >= az {
+        [if n[0] >= 0.0 { 1 } else { -1 }, 0, 0]
+    } else if ay >= az {
+        [0, if n[1] >= 0.0 { 1 } else { -1 }, 0]
+    } else {
+        [0, 0, if n[2] >= 0.0 { 1 } else { -1 }]
+    }
+}
+
+#[inline]
+fn quantize_aabb(aabb: PlayerAabb) -> [i64; 6] {
+    let q = |v: f32| (f64::from(v) * 1024.0).round() as i64;
+    [
+        q(aabb.min[0]),
+        q(aabb.min[1]),
+        q(aabb.min[2]),
+        q(aabb.max[0]),
+        q(aabb.max[1]),
+        q(aabb.max[2]),
+    ]
+}
+
 #[derive(Resource)]
 pub struct EditState {
     pub mining: MiningState,
@@ -103,6 +178,9 @@ pub struct EditState {
     pub last_mined: Option<MinedVoxel>,
     pub preview_shortage: Option<(u32, u32)>,
     registry: Arc<ContentRegistry>,
+    registry_epoch: u64,
+    world_edit_epoch: u64,
+    preview_cache: PlacementPreviewCache,
 }
 
 impl EditState {
@@ -115,6 +193,9 @@ impl EditState {
             last_mined: None,
             preview_shortage: None,
             registry,
+            registry_epoch: 0,
+            world_edit_epoch: 0,
+            preview_cache: PlacementPreviewCache::default(),
         }
     }
 
@@ -125,6 +206,15 @@ impl EditState {
         self.last_edit_voxels = 0;
         self.last_mined = None;
         self.preview_shortage = None;
+        self.registry_epoch = self.registry_epoch.wrapping_add(1);
+        self.world_edit_epoch = self.world_edit_epoch.wrapping_add(1);
+        self.preview_cache.clear();
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn registry_epoch(&self) -> u64 {
+        self.registry_epoch
     }
 
     #[must_use]
@@ -314,6 +404,7 @@ fn handle_editing(
     if !active {
         edit_state.mining.reset();
         edit_state.preview_shortage = None;
+        edit_state.preview_cache.clear();
         sync_mining_bar(0.0, false, &mut ui);
         input.wheel.clear();
         return;
@@ -321,6 +412,7 @@ fn handle_editing(
     let Some(streamer) = streamer_host.streamer.as_mut() else {
         edit_state.mining.reset();
         edit_state.preview_shortage = None;
+        edit_state.preview_cache.clear();
         sync_mining_bar(0.0, false, &mut ui);
         input.wheel.clear();
         return;
@@ -392,7 +484,8 @@ fn handle_editing(
     let player_aabb_opt = (input.player.mode == MoveMode::Walk)
         .then(|| PlayerAabb::from_character(&input.player.character));
     let play_mode = input.inventory.profile.play_mode;
-    let place_info = {
+    let active_slot = input.inventory.profile.dock.active_slot();
+    let place_meta = {
         let resolved = input
             .inventory
             .profile
@@ -408,11 +501,35 @@ fn handle_editing(
             {
                 return None;
             }
+            Some((entry.context, resolved.available_count))
+        })
+    };
+    let place_state = place_meta.and_then(|(context, available_count)| {
+        let item_id = input
+            .inventory
+            .profile
+            .dock
+            .entry(active_slot)?
+            .target
+            .item_id();
+        let cache_key = PreviewKey {
+            anchor: target.place_coord,
+            normal_step: quantize_normal_step(hit_normal),
+            active_slot,
+            context,
+            world_edit_epoch: edit_state.world_edit_epoch,
+            loaded_chunks: streamer.chunks().len(),
+            chunks_installed_total: sync.chunks_installed_total,
+            chunks_unloaded_total: sync.chunks_unloaded_total,
+            registry_epoch: edit_state.registry_epoch,
+            player_aabb: player_aabb_opt.map(quantize_aabb),
+        };
+        if !edit_state.preview_cache.matches(cache_key, item_id) {
             let req = PlacementRequest {
-                item_id: entry.target.item_id().to_owned(),
+                item_id: item_id.to_owned(),
                 anchor: target.place_coord,
                 place_normal: hit_normal,
-                context: entry.context,
+                context,
             };
             let preview = preview_placement(
                 streamer.chunks(),
@@ -420,14 +537,18 @@ fn handle_editing(
                 &edit_state.registry,
                 &req,
             );
-            let insufficient = !is_creative && preview.cost > resolved.available_count;
-            Some((req, preview, insufficient, resolved.available_count))
-        })
-    };
-    edit_state.preview_shortage = place_info
-        .as_ref()
-        .filter(|(_, prev, insuff, _)| *insuff && prev.cost > 0)
-        .map(|(_, prev, _, avail)| (prev.cost, *avail));
+            edit_state.preview_cache.store(cache_key, item_id, preview);
+        }
+        let preview_cost = edit_state.preview_cache.preview.cost;
+        let insufficient = !is_creative && preview_cost > available_count;
+        Some((context, insufficient, preview_cost, available_count))
+    });
+    let next_shortage = place_state
+        .filter(|(_, insuff, cost, _)| *insuff && *cost > 0)
+        .map(|(_, _, cost, avail)| (cost, avail));
+    if edit_state.preview_shortage != next_shortage {
+        edit_state.preview_shortage = next_shortage;
+    }
 
     let start = Instant::now();
     let should_break = edit_state.mining.step_with_duration(
@@ -464,11 +585,19 @@ fn handle_editing(
             edit_state.last_edit_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
             edit_state.last_edit_voxels = outcome.modified_voxels;
             edit_state.last_mined = mined;
+            edit_state.world_edit_epoch = edit_state.world_edit_epoch.wrapping_add(1);
         }
     } else if can_interact
         && input.mouse_buttons.just_pressed(MouseButton::Right)
-        && let Some((req, _, _, _)) = place_info.as_ref()
+        && let Some((context, _, _, _)) = place_state
+        && let Some(entry) = input.inventory.profile.dock.active_entry()
     {
+        let req = PlacementRequest {
+            item_id: entry.target.item_id().to_owned(),
+            anchor: target.place_coord,
+            place_normal: hit_normal,
+            context,
+        };
         let reg = Arc::clone(&edit_state.registry);
         match execute_placement_transaction(
             &mut input.inventory.profile.inventory,
@@ -476,7 +605,7 @@ fn handle_editing(
             streamer,
             player_aabb_opt,
             &reg,
-            req,
+            &req,
         ) {
             PlacementOutcome::Placed {
                 voxels_placed,
@@ -493,6 +622,7 @@ fn handle_editing(
                 );
                 edit_state.last_edit_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
                 edit_state.last_edit_voxels = voxels_placed as usize;
+                edit_state.world_edit_epoch = edit_state.world_edit_epoch.wrapping_add(1);
             }
             PlacementOutcome::InsufficientResources { needed, available } => {
                 edit_state.preview_shortage = Some((needed, available));
@@ -514,9 +644,8 @@ fn handle_editing(
         input.cam_state.anchor,
         target,
         bar_progress,
-        place_info
-            .as_ref()
-            .map(|(req, prev, insuff, _)| (req.context.surface, prev, *insuff)),
+        place_state
+            .map(|(ctx, insuff, _, _)| (ctx.surface, &edit_state.preview_cache.preview, insuff)),
     );
 }
 
@@ -665,8 +794,8 @@ mod tests {
     use mesher::decode_block_material;
     use voxel::{BlockId, ChunkData, VoxelSample};
     use world::{
-        CharacterState, PlacementContext, PlacementShape, StreamerConfig, TerrainConfig,
-        TerrainGenerator, WorldStreamer,
+        CharacterState, PlacementShape, StreamerConfig, TerrainConfig, TerrainGenerator,
+        WorldStreamer,
     };
 
     use super::*;

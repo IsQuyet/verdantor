@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use bevy::ecs::system::SystemParam;
@@ -14,9 +15,9 @@ use crate::camera::CameraState;
 use crate::editing::EditState;
 use crate::inventory_ui::{InventoryCell, InventoryUiState, PlayerInventory};
 use crate::menu::{
-    ACCENT_BORDER, BTN_BG, BTN_BORDER, ButtonTone, CARD_BG, CARD_BORDER, MenuStep, OVERLAY_BG,
-    PauseMenuState, ROW_BG, TEXT_MUTED, TEXT_PRIMARY, UiPage, apply_button_style, set_flex_vis,
-    set_text,
+    ACCENT_BORDER, BTN_BG, BTN_BORDER, ButtonTone, CARD_BG, CARD_BORDER, GameMode, MenuStep,
+    OVERLAY_BG, PauseMenuState, ROW_BG, TEXT_MUTED, TEXT_PRIMARY, UiPage, apply_button_style,
+    set_flex_vis, set_text,
 };
 
 const DOCK_KEYS: [KeyCode; DEFAULT_DOCK_SLOTS] = [
@@ -878,13 +879,94 @@ struct DockAndCtxNodes<'w, 's> {
     ctx_texts: CtxTextQ<'w, 's>,
 }
 
+struct DockSyncCache {
+    initialized: bool,
+    route_key: Option<(GameMode, Option<UiPage>, u64)>,
+    registry_epoch: u64,
+    registry_ptr: usize,
+    last_dock_show: bool,
+    last_ctx_show: bool,
+    last_inv_interactive: bool,
+    last_shortage: Option<(u32, u32)>,
+    last_dock_hover_mask: u8,
+    dock_active_slot: usize,
+    dock_is_creative: bool,
+    dock_slot_statuses: [DockSlotStatus; DEFAULT_DOCK_SLOTS],
+    last_ctx_visual_left_held: bool,
+    last_ctx_hover_mask: u32,
+}
+
+impl Default for DockSyncCache {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            route_key: None,
+            registry_epoch: 0,
+            registry_ptr: 0,
+            last_dock_show: false,
+            last_ctx_show: false,
+            last_inv_interactive: false,
+            last_shortage: None,
+            last_dock_hover_mask: 0,
+            dock_active_slot: 0,
+            dock_is_creative: false,
+            dock_slot_statuses: [DockSlotStatus::Empty; DEFAULT_DOCK_SLOTS],
+            last_ctx_visual_left_held: false,
+            last_ctx_hover_mask: 0,
+        }
+    }
+}
+
+#[inline]
+fn reset_rel_if_set(rel: &mut RelativeCursorPosition) {
+    if rel.cursor_over || rel.normalized.is_some() {
+        *rel = RelativeCursorPosition::default();
+    }
+}
+
+#[inline]
+fn apply_dock_button_style(
+    is_active: bool,
+    hovered: bool,
+    status: DockSlotStatus,
+    is_creative: bool,
+    bg: &mut BackgroundColor,
+    border: &mut BorderColor,
+) {
+    let next_bg = if is_active {
+        SLOT_ACTIVE_BG
+    } else if hovered {
+        SLOT_HOVER_BG
+    } else if status == DockSlotStatus::Depleted && !is_creative {
+        SLOT_DEPLETED_BG
+    } else {
+        SLOT_IDLE_BG
+    };
+    let next_border = BorderColor::all(if is_active {
+        ACCENT_BORDER
+    } else if matches!(
+        status,
+        DockSlotStatus::MissingInstance | DockSlotStatus::UnknownItem
+    ) {
+        SLOT_MISSING_BORDER
+    } else {
+        SLOT_IDLE_BORDER
+    });
+    if bg.0 != next_bg {
+        bg.0 = next_bg;
+    }
+    if *border != next_border {
+        *border = next_border;
+    }
+}
+
 fn sync_dock_and_context_ui(
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     cam_state: Res<CameraState>,
     menu: Res<PauseMenuState>,
     edit_state: Res<EditState>,
     inventory: Res<PlayerInventory>,
-    mut last_route_key: Local<Option<(Option<UiPage>, u64)>>,
+    mut cache: Local<DockSyncCache>,
     mut ui: DockAndCtxNodes,
 ) {
     if !cam_state.interactive {
@@ -892,17 +974,31 @@ fn sync_dock_and_context_ui(
     }
 
     let active_page = menu.active_page();
-    let route_key = (active_page, menu.nav.route_epoch);
-    let route_changed = *last_route_key != Some(route_key);
-    *last_route_key = Some(route_key);
+    let route_key = (menu.mode, active_page, menu.nav.route_epoch);
+    let route_changed = cache.route_key != Some(route_key);
+    cache.route_key = Some(route_key);
+
+    let content = edit_state.registry();
+    let registry_epoch = edit_state.registry_epoch();
+    let registry_ptr = Arc::as_ptr(content) as usize;
+    let registry_changed = !cache.initialized
+        || cache.registry_epoch != registry_epoch
+        || cache.registry_ptr != registry_ptr;
+    cache.registry_epoch = registry_epoch;
+    cache.registry_ptr = registry_ptr;
 
     let show_dock = menu.is_playing() || active_page == Some(UiPage::Inventory);
     let show_ctx = active_page == Some(UiPage::ItemContext);
+    let inv_interactive = active_page == Some(UiPage::Inventory);
 
-    if let Ok((mut node, mut vis)) = ui.dock_root.single_mut() {
+    if (!cache.initialized || cache.last_dock_show != show_dock)
+        && let Ok((mut node, mut vis)) = ui.dock_root.single_mut()
+    {
         set_flex_vis(&mut node, &mut vis, show_dock);
     }
-    if let Ok((mut node, mut vis)) = ui.ctx_overlay.single_mut() {
+    if (!cache.initialized || cache.last_ctx_show != show_ctx)
+        && let Ok((mut node, mut vis)) = ui.ctx_overlay.single_mut()
+    {
         set_flex_vis(&mut node, &mut vis, show_ctx);
     }
 
@@ -911,120 +1007,169 @@ fn sync_dock_and_context_ui(
     } else {
         None
     };
-    if let Ok((mut node, mut vis)) = ui.shortage_banner.single_mut() {
+    let shortage_changed =
+        !cache.initialized || cache.last_dock_show != show_dock || cache.last_shortage != shortage;
+    if shortage_changed && let Ok((mut node, mut vis)) = ui.shortage_banner.single_mut() {
         set_flex_vis(&mut node, &mut vis, show_dock && shortage.is_some());
     }
 
-    let content = edit_state.registry();
     let dock = &inventory.profile.dock;
     let bag = &inventory.profile.inventory;
     let is_creative = inventory.is_creative();
-    let visual_left_held = mouse_buttons.pressed(MouseButton::Left) && !menu.nav.await_left_release;
+    let inv_changed = inventory.is_changed();
 
     if !show_dock {
         for (_, mut rel, _, _) in &mut ui.dock_buttons {
-            *rel = RelativeCursorPosition::default();
+            reset_rel_if_set(&mut rel);
         }
+        cache.last_dock_hover_mask = 0;
     } else {
-        let active_slot = dock.active_slot();
-        let inv_interactive = active_page == Some(UiPage::Inventory);
-        for (btn, mut rel, mut bg, mut border) in &mut ui.dock_buttons {
-            if route_changed || !inv_interactive {
-                *rel = RelativeCursorPosition::default();
-            }
-            let r = dock.resolve_slot(btn.0, bag, content);
-            let is_active = btn.0 == active_slot;
-            let hovered = inv_interactive && rel.cursor_over;
-            let next_bg = if is_active {
-                SLOT_ACTIVE_BG
-            } else if hovered {
-                SLOT_HOVER_BG
-            } else if r.status == DockSlotStatus::Depleted && !is_creative {
-                SLOT_DEPLETED_BG
-            } else {
-                SLOT_IDLE_BG
-            };
-            let next_border = BorderColor::all(if is_active {
-                ACCENT_BORDER
-            } else if matches!(
-                r.status,
-                DockSlotStatus::MissingInstance | DockSlotStatus::UnknownItem
-            ) {
-                SLOT_MISSING_BORDER
-            } else {
-                SLOT_IDLE_BORDER
-            });
-            if bg.0 != next_bg {
-                bg.0 = next_bg;
-            }
-            if *border != next_border {
-                *border = next_border;
-            }
-        }
+        let dock_data_dirty = !cache.initialized
+            || !cache.last_dock_show
+            || route_changed
+            || inv_changed
+            || registry_changed
+            || cache.last_inv_interactive != inv_interactive;
 
-        for (swatch, mut bg) in &mut ui.dock_swatches {
-            let r = dock.resolve_slot(swatch.0, bag, content);
-            let next_color = match (r.item_def, r.status) {
-                (Some(def), DockSlotStatus::Depleted) if !is_creative => {
-                    let [r, g, b] = def.swatch_color;
-                    Color::srgba(r * 0.45, g * 0.45, b * 0.45, 0.55)
-                }
-                (Some(def), DockSlotStatus::MissingInstance | DockSlotStatus::UnknownItem) => {
-                    let _ = def;
-                    SLOT_MISSING_BORDER
-                }
-                (Some(def), _) => {
-                    let [r, g, b] = def.swatch_color;
-                    Color::srgba(r * 0.8 + 0.12, g * 0.8 + 0.12, b * 0.8 + 0.12, 0.96)
-                }
-                (None, _) => Color::srgba(0.20, 0.26, 0.34, 0.35),
-            };
-            if bg.0 != next_color {
-                bg.0 = next_color;
+        if dock_data_dirty {
+            let resolved_slots: [ResolvedDockSlot<'_>; DEFAULT_DOCK_SLOTS] =
+                std::array::from_fn(|slot| dock.resolve_slot(slot, bag, content));
+            let active_slot = dock.active_slot();
+            cache.dock_active_slot = active_slot;
+            cache.dock_is_creative = is_creative;
+            for (slot, r) in resolved_slots.iter().enumerate() {
+                cache.dock_slot_statuses[slot] = r.status;
             }
-        }
 
-        for (text_slot, mut text, mut color) in &mut ui.dock_texts {
-            match *text_slot {
-                DockTextSlot::Shortage => {
-                    if let Some((needed, available)) = shortage {
-                        set_text(&mut text, &format!("Need x{needed} (Have x{available})"));
+            let mut hover_mask = 0_u8;
+            for (btn, mut rel, mut bg, mut border) in &mut ui.dock_buttons {
+                if route_changed || !inv_interactive {
+                    reset_rel_if_set(&mut rel);
+                }
+                let r = &resolved_slots[btn.0];
+                let hovered = inv_interactive && rel.cursor_over;
+                if hovered && btn.0 < DEFAULT_DOCK_SLOTS {
+                    hover_mask |= 1_u8 << btn.0;
+                }
+                apply_dock_button_style(
+                    btn.0 == active_slot,
+                    hovered,
+                    r.status,
+                    is_creative,
+                    &mut bg,
+                    &mut border,
+                );
+            }
+            cache.last_dock_hover_mask = hover_mask;
+
+            for (swatch, mut bg) in &mut ui.dock_swatches {
+                let r = &resolved_slots[swatch.0];
+                let next_color = match (r.item_def, r.status) {
+                    (Some(def), DockSlotStatus::Depleted) if !is_creative => {
+                        let [r, g, b] = def.swatch_color;
+                        Color::srgba(r * 0.45, g * 0.45, b * 0.45, 0.55)
+                    }
+                    (Some(_), DockSlotStatus::MissingInstance | DockSlotStatus::UnknownItem) => {
+                        SLOT_MISSING_BORDER
+                    }
+                    (Some(def), _) => {
+                        let [r, g, b] = def.swatch_color;
+                        Color::srgba(r * 0.8 + 0.12, g * 0.8 + 0.12, b * 0.8 + 0.12, 0.96)
+                    }
+                    (None, _) => Color::srgba(0.20, 0.26, 0.34, 0.35),
+                };
+                if bg.0 != next_color {
+                    bg.0 = next_color;
+                }
+            }
+
+            for (text_slot, mut text, mut color) in &mut ui.dock_texts {
+                match *text_slot {
+                    DockTextSlot::Shortage => {
+                        if let Some((needed, available)) = shortage {
+                            set_text(&mut text, &format!("Need x{needed} (Have x{available})"));
+                        }
+                    }
+                    DockTextSlot::Title(slot) => {
+                        let r = &resolved_slots[slot];
+                        let label = match r.item_def {
+                            Some(def) => {
+                                format!("[{}] {}", slot + 1, short_name(&def.display_name))
+                            }
+                            None => match r.entry {
+                                Some(e) => format!("[{}] {}", slot + 1, e.target.item_id()),
+                                None => format!("[{}] Empty", slot + 1),
+                            },
+                        };
+                        set_text(&mut text, &label);
+                        let next_color = match r.status {
+                            DockSlotStatus::Empty => TEXT_MUTED,
+                            DockSlotStatus::Depleted if !is_creative => TEXT_MUTED,
+                            DockSlotStatus::MissingInstance | DockSlotStatus::UnknownItem => {
+                                TEXT_ERR
+                            }
+                            _ => TEXT_PRIMARY,
+                        };
+                        if color.0 != next_color {
+                            color.0 = next_color;
+                        }
+                    }
+                    DockTextSlot::Meta(slot) => {
+                        let r = &resolved_slots[slot];
+                        set_text(&mut text, &format_dock_meta(r));
+                        if color.0 != TEXT_MUTED {
+                            color.0 = TEXT_MUTED;
+                        }
+                    }
+                    DockTextSlot::Qty(slot) => {
+                        let r = &resolved_slots[slot];
+                        let (qty_str, qty_color): (Cow<'static, str>, Color) = match r.status {
+                            DockSlotStatus::Empty => (Cow::Borrowed(""), TEXT_MUTED),
+                            DockSlotStatus::MissingInstance => (Cow::Borrowed("MISS"), TEXT_ERR),
+                            DockSlotStatus::UnknownItem => (Cow::Borrowed("ERR"), TEXT_ERR),
+                            _ if is_creative => (Cow::Borrowed("INF"), TEXT_PRIMARY),
+                            DockSlotStatus::Depleted => (Cow::Borrowed("x0"), TEXT_MUTED),
+                            DockSlotStatus::Ready => {
+                                (Cow::Owned(format!("x{}", r.available_count)), TEXT_PRIMARY)
+                            }
+                        };
+                        set_text(&mut text, &qty_str);
+                        if color.0 != qty_color {
+                            color.0 = qty_color;
+                        }
                     }
                 }
-                DockTextSlot::Title(slot) => {
-                    let r = dock.resolve_slot(slot, bag, content);
-                    let label = match r.item_def {
-                        Some(def) => format!("[{}] {}", slot + 1, short_name(&def.display_name)),
-                        None => match r.entry {
-                            Some(e) => format!("[{}] {}", slot + 1, e.target.item_id()),
-                            None => format!("[{}] Empty", slot + 1),
-                        },
-                    };
-                    set_text(&mut text, &label);
-                    color.0 = match r.status {
-                        DockSlotStatus::Empty => TEXT_MUTED,
-                        DockSlotStatus::Depleted if !is_creative => TEXT_MUTED,
-                        DockSlotStatus::MissingInstance | DockSlotStatus::UnknownItem => TEXT_ERR,
-                        _ => TEXT_PRIMARY,
-                    };
+            }
+        } else {
+            if inv_interactive {
+                let mut hover_mask = 0_u8;
+                for (btn, rel, _, _) in ui.dock_buttons.iter() {
+                    if rel.cursor_over && btn.0 < DEFAULT_DOCK_SLOTS {
+                        hover_mask |= 1_u8 << btn.0;
+                    }
                 }
-                DockTextSlot::Meta(slot) => {
-                    let r = dock.resolve_slot(slot, bag, content);
-                    set_text(&mut text, &format_dock_meta(&r));
-                    color.0 = TEXT_MUTED;
+                if hover_mask != cache.last_dock_hover_mask {
+                    cache.last_dock_hover_mask = hover_mask;
+                    let active_slot = cache.dock_active_slot;
+                    let creative = cache.dock_is_creative;
+                    for (btn, rel, mut bg, mut border) in &mut ui.dock_buttons {
+                        apply_dock_button_style(
+                            btn.0 == active_slot,
+                            rel.cursor_over,
+                            cache.dock_slot_statuses[btn.0],
+                            creative,
+                            &mut bg,
+                            &mut border,
+                        );
+                    }
                 }
-                DockTextSlot::Qty(slot) => {
-                    let r = dock.resolve_slot(slot, bag, content);
-                    let (qty_str, qty_color) = match r.status {
-                        DockSlotStatus::Empty => (String::new(), TEXT_MUTED),
-                        DockSlotStatus::MissingInstance => ("MISS".to_owned(), TEXT_ERR),
-                        DockSlotStatus::UnknownItem => ("ERR".to_owned(), TEXT_ERR),
-                        _ if is_creative => ("INF".to_owned(), TEXT_PRIMARY),
-                        DockSlotStatus::Depleted => ("x0".to_owned(), TEXT_MUTED),
-                        DockSlotStatus::Ready => (format!("x{}", r.available_count), TEXT_PRIMARY),
-                    };
-                    set_text(&mut text, &qty_str);
-                    color.0 = qty_color;
+            }
+            if shortage_changed && let Some((needed, available)) = shortage {
+                for (text_slot, mut text, _) in &mut ui.dock_texts {
+                    if matches!(*text_slot, DockTextSlot::Shortage) {
+                        set_text(&mut text, &format!("Need x{needed} (Have x{available})"));
+                        break;
+                    }
                 }
             }
         }
@@ -1032,194 +1177,248 @@ fn sync_dock_and_context_ui(
 
     if !show_ctx {
         for (_, mut rel, _, _) in &mut ui.ctx_buttons {
-            *rel = RelativeCursorPosition::default();
+            reset_rel_if_set(&mut rel);
         }
-        return;
-    }
-
-    let active_slot = dock.active_slot();
-    let resolved = dock.resolve_slot(active_slot, bag, content);
-    let has_place = resolved.status != DockSlotStatus::MissingInstance
-        && resolved.item_def.is_some_and(|d| d.place.is_some());
-    let has_mine = resolved.status != DockSlotStatus::MissingInstance
-        && resolved.item_def.is_some_and(|d| d.mine.is_some());
-    let show_empty = !has_place && !has_mine;
-
-    for (region, mut node, mut vis) in &mut ui.ctx_regions {
-        let active = match *region {
-            ItemContextRegion::PlaceSection => has_place,
-            ItemContextRegion::MineSection => has_mine,
-            ItemContextRegion::EmptySection => show_empty,
-            ItemContextRegion::UnbindRow => resolved.entry.is_some(),
-        };
-        set_flex_vis(&mut node, &mut vis, active);
-    }
-
-    for (btn, mut rel, mut bg, mut border) in &mut ui.ctx_buttons {
-        if route_changed {
-            *rel = RelativeCursorPosition::default();
-        }
-        let enabled = context_action_enabled(btn.0, &resolved);
-        if !enabled {
-            bg.0 = DISABLED_BG;
-            *border = BorderColor::all(DISABLED_BORDER);
-            continue;
-        }
-        let hovered = rel.cursor_over;
-        let pressed = hovered && visual_left_held;
-        let active_ctx = resolved.entry.map(|e| e.context);
-        let tone = match btn.0 {
-            ItemContextAction::Close => ButtonTone::Accent,
-            ItemContextAction::UnbindActive => ButtonTone::Danger,
-            ItemContextAction::SetSurface(form)
-                if active_ctx.is_some_and(|c| c.surface == form) =>
-            {
-                ButtonTone::Accent
-            }
-            ItemContextAction::SetShape(shape) if active_ctx.is_some_and(|c| c.shape == shape) => {
-                ButtonTone::Accent
-            }
-            ItemContextAction::SetRotation(rot)
-                if active_ctx.is_some_and(|c| c.rotation % 4 == rot) =>
-            {
-                ButtonTone::Accent
-            }
-            _ => ButtonTone::Normal,
-        };
-        apply_button_style(tone, hovered, pressed, &mut bg, &mut border);
-    }
-
-    let item_title = resolved
-        .item_def
-        .map_or("Empty", |d| d.display_name.as_str());
-    let header_str = if resolved.status == DockSlotStatus::MissingInstance {
-        format!(
-            "ITEM CONTEXT - Slot [{}]: {} (MISSING)",
-            active_slot + 1,
-            item_title
-        )
+        cache.last_ctx_hover_mask = 0;
+        cache.last_ctx_visual_left_held = false;
     } else {
-        format!("ITEM CONTEXT - Slot [{}]: {}", active_slot + 1, item_title)
-    };
-
-    let stock_str = if is_creative {
-        "INF".to_owned()
-    } else {
-        format!("x{}", resolved.available_count)
-    };
-    let summary_str = match (resolved.status, resolved.entry, resolved.item_def) {
-        (DockSlotStatus::Empty, _, _) => {
-            "Slot is empty. Open Bag [E] and click or press 1-8 to bind an item.".to_owned()
-        }
-        (DockSlotStatus::MissingInstance, _, _) => {
-            "Bound tool instance was dropped or removed from bag.".to_owned()
-        }
-        (DockSlotStatus::UnknownItem, Some(e), _) => {
-            format!("Item '{}' is missing from active pack.", e.target.item_id())
-        }
-        (_, Some(entry), Some(def)) => {
-            if let Some(mine) = def.mine {
-                format!(
-                    "Tool | Mining Speed: {:.1}x | Stock: {stock_str}",
-                    mine.speed_multiplier
-                )
-            } else {
-                let surf = match entry.context.surface {
-                    MaterialForm::Natural => "Natural",
-                    MaterialForm::Block => "Block",
-                };
-                let shape = match entry.context.shape {
-                    PlacementShape::Single => "Single",
-                    PlacementShape::Wall => "Wall",
-                    PlacementShape::Slab => "Slab",
-                    PlacementShape::Sphere => "Sphere",
-                };
-                format!(
-                    "Surface: {surf} | Shape: {shape} | Size: {} | Rot: {} deg | Stock: {stock_str}",
-                    entry.context.effective_size(),
-                    u16::from(entry.context.rotation % 4) * 90,
-                )
+        let visual_left_held =
+            mouse_buttons.pressed(MouseButton::Left) && !menu.nav.await_left_release;
+        let ctx_data_dirty = !cache.initialized
+            || !cache.last_ctx_show
+            || route_changed
+            || inv_changed
+            || registry_changed;
+        let ctx_hover_mask = if route_changed {
+            0
+        } else {
+            let mut mask = 0_u32;
+            for (idx, (_, rel, _, _)) in ui.ctx_buttons.iter().enumerate() {
+                if rel.cursor_over && idx < 32 {
+                    mask |= 1_u32 << idx;
+                }
             }
-        }
-        _ => String::new(),
-    };
+            mask
+        };
+        let ctx_btns_dirty = ctx_data_dirty
+            || cache.last_ctx_visual_left_held != visual_left_held
+            || cache.last_ctx_hover_mask != ctx_hover_mask;
 
-    let ctx = resolved
-        .entry
-        .map_or_else(PlacementContext::default, |e| e.context);
-    let eff_size = ctx.effective_size();
-    let size_hint = match ctx.shape {
-        PlacementShape::Single => "1x1x1".to_owned(),
-        PlacementShape::Wall => format!("{eff_size}x{eff_size}x1 Wall"),
-        PlacementShape::Slab => format!("{eff_size}x1x{eff_size} Slab"),
-        PlacementShape::Sphere => {
-            let approx = match eff_size {
-                1 => 7,
-                2 => 33,
-                _ => 123,
-            };
-            format!("R={eff_size} (~{approx} vox)")
-        }
-    };
+        if ctx_data_dirty || ctx_btns_dirty {
+            let active_slot = dock.active_slot();
+            let resolved = dock.resolve_slot(active_slot, bag, content);
 
-    for (slot, mut text, mut color) in &mut ui.ctx_texts {
-        match *slot {
-            ItemContextTextSlot::Header => set_text(&mut text, &header_str),
-            ItemContextTextSlot::Summary => {
-                set_text(&mut text, &summary_str);
-                color.0 = if resolved.status == DockSlotStatus::MissingInstance {
-                    TEXT_ERR
-                } else {
-                    TEXT_MUTED
-                };
-            }
-            ItemContextTextSlot::SizeValue => set_text(&mut text, &eff_size.to_string()),
-            ItemContextTextSlot::SizeHint => set_text(&mut text, &size_hint),
-            ItemContextTextSlot::MineSpeed => {
-                let spd = resolved
+            if ctx_data_dirty {
+                let has_place = resolved.status != DockSlotStatus::MissingInstance
+                    && resolved.item_def.is_some_and(|d| d.place.is_some());
+                let has_mine = resolved.status != DockSlotStatus::MissingInstance
+                    && resolved.item_def.is_some_and(|d| d.mine.is_some());
+                let show_empty = !has_place && !has_mine;
+
+                for (region, mut node, mut vis) in &mut ui.ctx_regions {
+                    let active = match *region {
+                        ItemContextRegion::PlaceSection => has_place,
+                        ItemContextRegion::MineSection => has_mine,
+                        ItemContextRegion::EmptySection => show_empty,
+                        ItemContextRegion::UnbindRow => resolved.entry.is_some(),
+                    };
+                    set_flex_vis(&mut node, &mut vis, active);
+                }
+
+                let item_title = resolved
                     .item_def
-                    .and_then(|d| d.mine)
-                    .map_or(1.0, |m| m.speed_multiplier);
-                set_text(&mut text, &format!("Mining Speed: {spd:.1}x"));
-            }
-            ItemContextTextSlot::EmptyHint => {
-                let msg = if resolved.status == DockSlotStatus::MissingInstance {
-                    "Bound tool instance was removed from bag. Unbind or rebind in Bag [E]."
+                    .map_or("Empty", |d| d.display_name.as_str());
+                let header_str = if resolved.status == DockSlotStatus::MissingInstance {
+                    format!(
+                        "ITEM CONTEXT - Slot [{}]: {} (MISSING)",
+                        active_slot + 1,
+                        item_title
+                    )
                 } else {
-                    "Open Bag [E] and click or press 1-8 to bind an item."
+                    format!("ITEM CONTEXT - Slot [{}]: {}", active_slot + 1, item_title)
                 };
-                set_text(&mut text, msg);
+
+                let stock_str: Cow<'static, str> = if is_creative {
+                    Cow::Borrowed("INF")
+                } else {
+                    Cow::Owned(format!("x{}", resolved.available_count))
+                };
+                let summary_str: Cow<'static, str> = match (
+                    resolved.status,
+                    resolved.entry,
+                    resolved.item_def,
+                ) {
+                    (DockSlotStatus::Empty, _, _) => Cow::Borrowed(
+                        "Slot is empty. Open Bag [E] and click or press 1-8 to bind an item.",
+                    ),
+                    (DockSlotStatus::MissingInstance, _, _) => {
+                        Cow::Borrowed("Bound tool instance was dropped or removed from bag.")
+                    }
+                    (DockSlotStatus::UnknownItem, Some(e), _) => Cow::Owned(format!(
+                        "Item '{}' is missing from active pack.",
+                        e.target.item_id()
+                    )),
+                    (_, Some(entry), Some(def)) => {
+                        if let Some(mine) = def.mine {
+                            Cow::Owned(format!(
+                                "Tool | Mining Speed: {:.1}x | Stock: {stock_str}",
+                                mine.speed_multiplier
+                            ))
+                        } else {
+                            let surf = match entry.context.surface {
+                                MaterialForm::Natural => "Natural",
+                                MaterialForm::Block => "Block",
+                            };
+                            let shape = match entry.context.shape {
+                                PlacementShape::Single => "Single",
+                                PlacementShape::Wall => "Wall",
+                                PlacementShape::Slab => "Slab",
+                                PlacementShape::Sphere => "Sphere",
+                            };
+                            Cow::Owned(format!(
+                                "Surface: {surf} | Shape: {shape} | Size: {} | Rot: {} deg | Stock: {stock_str}",
+                                entry.context.effective_size(),
+                                u16::from(entry.context.rotation % 4) * 90,
+                            ))
+                        }
+                    }
+                    _ => Cow::Borrowed(""),
+                };
+
+                let ctx = resolved
+                    .entry
+                    .map_or_else(PlacementContext::default, |e| e.context);
+                let eff_size = ctx.effective_size();
+                let size_hint: Cow<'static, str> = match ctx.shape {
+                    PlacementShape::Single => Cow::Borrowed("1x1x1"),
+                    PlacementShape::Wall => Cow::Owned(format!("{eff_size}x{eff_size}x1 Wall")),
+                    PlacementShape::Slab => Cow::Owned(format!("{eff_size}x1x{eff_size} Slab")),
+                    PlacementShape::Sphere => {
+                        let approx = match eff_size {
+                            1 => 7,
+                            2 => 33,
+                            _ => 123,
+                        };
+                        Cow::Owned(format!("R={eff_size} (~{approx} vox)"))
+                    }
+                };
+
+                for (slot, mut text, mut color) in &mut ui.ctx_texts {
+                    match *slot {
+                        ItemContextTextSlot::Header => set_text(&mut text, &header_str),
+                        ItemContextTextSlot::Summary => {
+                            set_text(&mut text, &summary_str);
+                            let next_color = if resolved.status == DockSlotStatus::MissingInstance {
+                                TEXT_ERR
+                            } else {
+                                TEXT_MUTED
+                            };
+                            if color.0 != next_color {
+                                color.0 = next_color;
+                            }
+                        }
+                        ItemContextTextSlot::SizeValue => {
+                            set_text(&mut text, &eff_size.to_string());
+                        }
+                        ItemContextTextSlot::SizeHint => set_text(&mut text, &size_hint),
+                        ItemContextTextSlot::MineSpeed => {
+                            let spd = resolved
+                                .item_def
+                                .and_then(|d| d.mine)
+                                .map_or(1.0, |m| m.speed_multiplier);
+                            set_text(&mut text, &format!("Mining Speed: {spd:.1}x"));
+                        }
+                        ItemContextTextSlot::EmptyHint => {
+                            let msg = if resolved.status == DockSlotStatus::MissingInstance {
+                                "Bound tool instance was removed from bag. Unbind or rebind in Bag [E]."
+                            } else {
+                                "Open Bag [E] and click or press 1-8 to bind an item."
+                            };
+                            set_text(&mut text, msg);
+                        }
+                    }
+                }
+            }
+
+            if ctx_btns_dirty {
+                let disabled_border = BorderColor::all(DISABLED_BORDER);
+                for (btn, mut rel, mut bg, mut border) in &mut ui.ctx_buttons {
+                    if route_changed {
+                        reset_rel_if_set(&mut rel);
+                    }
+                    let enabled = context_action_enabled(btn.0, &resolved);
+                    if !enabled {
+                        if bg.0 != DISABLED_BG {
+                            bg.0 = DISABLED_BG;
+                        }
+                        if *border != disabled_border {
+                            *border = disabled_border;
+                        }
+                        continue;
+                    }
+                    let hovered = rel.cursor_over;
+                    let pressed = hovered && visual_left_held;
+                    let active_ctx = resolved.entry.map(|e| e.context);
+                    let tone = match btn.0 {
+                        ItemContextAction::Close => ButtonTone::Accent,
+                        ItemContextAction::UnbindActive => ButtonTone::Danger,
+                        ItemContextAction::SetSurface(form)
+                            if active_ctx.is_some_and(|c| c.surface == form) =>
+                        {
+                            ButtonTone::Accent
+                        }
+                        ItemContextAction::SetShape(shape)
+                            if active_ctx.is_some_and(|c| c.shape == shape) =>
+                        {
+                            ButtonTone::Accent
+                        }
+                        ItemContextAction::SetRotation(rot)
+                            if active_ctx.is_some_and(|c| c.rotation % 4 == rot) =>
+                        {
+                            ButtonTone::Accent
+                        }
+                        _ => ButtonTone::Normal,
+                    };
+                    apply_button_style(tone, hovered, pressed, &mut bg, &mut border);
+                }
             }
         }
+        cache.last_ctx_hover_mask = ctx_hover_mask;
+        cache.last_ctx_visual_left_held = visual_left_held;
     }
+
+    cache.initialized = true;
+    cache.last_dock_show = show_dock;
+    cache.last_ctx_show = show_ctx;
+    cache.last_inv_interactive = inv_interactive;
+    cache.last_shortage = shortage;
 }
 
 fn short_name(name: &str) -> &str {
     name.split_whitespace().next().unwrap_or(name)
 }
 
-fn format_dock_meta(resolved: &ResolvedDockSlot<'_>) -> String {
+fn format_dock_meta(resolved: &ResolvedDockSlot<'_>) -> Cow<'static, str> {
     let Some(entry) = resolved.entry else {
-        return "--".to_owned();
+        return Cow::Borrowed("--");
     };
     let Some(def) = resolved.item_def else {
-        return "ERR".to_owned();
+        return Cow::Borrowed("ERR");
     };
     if let Some(mine) = def.mine {
-        return format!("Tool {:.1}x", mine.speed_multiplier);
+        return Cow::Owned(format!("Tool {:.1}x", mine.speed_multiplier));
     }
     let surf = match entry.context.surface {
         MaterialForm::Natural => "Nat",
         MaterialForm::Block => "Blk",
     };
     let s = entry.context.effective_size();
-    let shape = match entry.context.shape {
-        PlacementShape::Single => "1x1".to_owned(),
-        PlacementShape::Wall => format!("Wall{s}"),
-        PlacementShape::Slab => format!("Slab{s}"),
-        PlacementShape::Sphere => format!("Sph{s}"),
-    };
-    format!("{surf} {shape}")
+    match entry.context.shape {
+        PlacementShape::Single => Cow::Owned(format!("{surf} 1x1")),
+        PlacementShape::Wall => Cow::Owned(format!("{surf} Wall{s}")),
+        PlacementShape::Slab => Cow::Owned(format!("{surf} Slab{s}")),
+        PlacementShape::Sphere => Cow::Owned(format!("{surf} Sph{s}")),
+    }
 }
 
 #[cfg(test)]
