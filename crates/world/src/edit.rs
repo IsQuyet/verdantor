@@ -20,7 +20,7 @@ const BLOCK_PROBE_INWARD_M: f64 = 0.05;
 const NATURAL_BREAK_BIAS_M: f64 = 0.25 * VOXEL_SIZE_METERS as f64;
 const NATURAL_PLACE_BIAS_M: f64 = 0.35 * VOXEL_SIZE_METERS as f64;
 
-const CARDINAL_OFFSETS: [[i64; 3]; 6] = [
+pub(crate) const CARDINAL_OFFSETS: [[i64; 3]; 6] = [
     [1, 0, 0],
     [-1, 0, 0],
     [0, 1, 0],

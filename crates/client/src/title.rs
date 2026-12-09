@@ -1187,7 +1187,11 @@ fn title_action_visible(page: UiPage, title: &TitleState, action: TitleAction) -
             action,
             TitleAction::FocusField(_) | TitleAction::CreateAndPlay | TitleAction::BackToList
         ),
-        UiPage::PauseMain | UiPage::Settings | UiPage::Inventory | UiPage::ItemContext => false,
+        UiPage::PauseMain
+        | UiPage::Settings
+        | UiPage::Inventory
+        | UiPage::ItemContext
+        | UiPage::RadialWheel => false,
     }
 }
 

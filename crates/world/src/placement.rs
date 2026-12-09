@@ -1,10 +1,11 @@
 use std::{
     collections::{HashMap, HashSet},
+    num::NonZeroU16,
     sync::Arc,
 };
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use voxel::{BlockId, ChunkCoord, ChunkData, LocalPos, NaturalId, NaturalSample};
+use voxel::{BlockId, ChunkCoord, ChunkData, LocalPos, NaturalId, NaturalSample, VoxelSample};
 
 use crate::{
     character::{CHARACTER_HEIGHT, CHARACTER_RADIUS, CharacterState},
@@ -12,6 +13,7 @@ use crate::{
     content::{ContentRegistry, ItemDef, MaterialForm},
     edit::{BLOCK_AIR, EditOutcome, block_dirty_chunks, natural_dirty_chunks, sample_at},
     inventory::{ItemInstance, PlayMode, SpatialInventory},
+    sculpt::{SculptContext, SculptMode, default_sculpt_radius, default_sculpt_strength},
     streamer::WorldStreamer,
 };
 
@@ -52,6 +54,16 @@ pub enum PlacementShape {
     Sphere,
 }
 
+/// 自然体素放置成形策略（100% 保持 1:1 离散体素计量不变量）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NaturalPlacementMode {
+    #[default]
+    Standard,
+    Adaptive,
+    Flatten,
+}
+
 /// 绑定到单个 Dock 条目的建造上下文预设。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PlacementContext {
@@ -59,6 +71,8 @@ pub struct PlacementContext {
     pub shape: PlacementShape,
     pub size: u8,
     pub rotation: u8,
+    #[serde(default)]
+    pub natural_mode: NaturalPlacementMode,
 }
 
 impl Default for PlacementContext {
@@ -68,6 +82,7 @@ impl Default for PlacementContext {
             shape: PlacementShape::Single,
             size: 1,
             rotation: 0,
+            natural_mode: NaturalPlacementMode::Standard,
         }
     }
 }
@@ -82,13 +97,22 @@ impl PlacementContext {
             shape,
             size: clamp_context_size(shape, size),
             rotation: rotation % 4,
+            natural_mode: NaturalPlacementMode::Standard,
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_natural_mode(mut self, natural_mode: NaturalPlacementMode) -> Self {
+        self.natural_mode = natural_mode;
+        self
     }
 
     #[inline]
     #[must_use]
     pub const fn normalized(self) -> Self {
         Self::new(self.surface, self.shape, self.size, self.rotation)
+            .with_natural_mode(self.natural_mode)
     }
 
     /// 按内容包数据驱动选择物品默认放置上下文（零物品特判）。
@@ -125,11 +149,12 @@ const fn clamp_context_size(shape: PlacementShape, size: u8) -> u8 {
     }
 }
 
-/// 单个快捷栏槽位条目（纯引用 + 独立建造上下文预设）。
+/// 单个快捷栏槽位条目（纯引用 + 独立建造上下文预设 + 塑形参数）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DockEntry {
     pub target: DockTarget,
     pub context: PlacementContext,
+    pub sculpt: SculptContext,
 }
 
 /// Dock 槽位解析状态。
@@ -224,6 +249,7 @@ impl QuickAccessBar {
         self.slots[slot] = Some(DockEntry {
             target: DockTarget::ItemType { item_id },
             context: context.normalized(),
+            sculpt: SculptContext::default(),
         });
         true
     }
@@ -245,6 +271,7 @@ impl QuickAccessBar {
                 item_id,
             },
             context: context.normalized(),
+            sculpt: SculptContext::default(),
         });
         true
     }
@@ -420,6 +447,14 @@ struct RawDockSlot {
     shape: PlacementShape,
     size: u8,
     rotation: u8,
+    #[serde(default)]
+    natural_mode: NaturalPlacementMode,
+    #[serde(default)]
+    sculpt_mode: SculptMode,
+    #[serde(default = "default_sculpt_radius")]
+    sculpt_radius: u8,
+    #[serde(default = "default_sculpt_strength")]
+    sculpt_strength: u8,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -459,6 +494,12 @@ impl Serialize for QuickAccessBar {
                     shape: entry.context.shape,
                     size: entry.context.effective_size(),
                     rotation: entry.context.rotation % 4,
+                    natural_mode: entry.context.natural_mode,
+                    sculpt_mode: entry.sculpt.mode,
+                    sculpt_radius: entry
+                        .sculpt
+                        .effective_radius(crate::sculpt::MAX_SCULPT_RADIUS),
+                    sculpt_strength: entry.sculpt.strength_level(),
                 })
             })
             .collect();
@@ -502,7 +543,13 @@ impl<'de> Deserialize<'de> for QuickAccessBar {
                 )));
             }
             let context =
-                PlacementContext::new(entry.surface, entry.shape, entry.size, entry.rotation);
+                PlacementContext::new(entry.surface, entry.shape, entry.size, entry.rotation)
+                    .with_natural_mode(entry.natural_mode);
+            let sculpt = SculptContext::new(
+                entry.sculpt_mode,
+                entry.sculpt_radius,
+                entry.sculpt_strength,
+            );
             match entry.kind {
                 DockTargetKind::ItemType => {
                     if entry.instance_id.is_some() {
@@ -522,6 +569,9 @@ impl<'de> Deserialize<'de> for QuickAccessBar {
                     };
                     let _ = bar.bind_instance(entry.slot, inst_id, entry.item_id, context);
                 }
+            }
+            if let Some(slot_entry) = bar.entry_mut(entry.slot) {
+                slot_entry.sculpt = sculpt;
             }
         }
         Ok(bar)
@@ -772,7 +822,11 @@ pub fn preview_placement(
 #[derive(Clone, Copy)]
 enum BatchMaterialId {
     Block(BlockId),
-    Natural(NaturalId),
+    Natural {
+        id: NaturalId,
+        anchor: [i64; 3],
+        mode: NaturalPlacementMode,
+    },
 }
 
 struct PreparedBatch {
@@ -781,16 +835,106 @@ struct PreparedBatch {
     modified_voxels: usize,
 }
 
+#[inline]
+fn effective_natural_density(sample: VoxelSample) -> f32 {
+    if sample.block != BLOCK_AIR {
+        0.0
+    } else {
+        f32::from(sample.natural.density())
+    }
+}
+
+fn adaptive_natural_density(chunks: &HashMap<ChunkCoord, Arc<ChunkData>>, coord: [i64; 3]) -> u8 {
+    let mut total_w = 0.0_f32;
+    let mut solid_w = 0.0_f32;
+    let mut weighted_d = 0.0_f32;
+
+    for dz in -1_i64..=1 {
+        for dy in -1_i64..=1 {
+            for dx in -1_i64..=1 {
+                if dx == 0 && dy == 0 && dz == 0 {
+                    continue;
+                }
+                let Some(s) = sample_at(chunks, [coord[0] + dx, coord[1] + dy, coord[2] + dz])
+                else {
+                    continue;
+                };
+                let dist_sq = (dx * dx + dy * dy + dz * dz) as f32;
+                let w = 1.0 / dist_sq.sqrt();
+                let d = effective_natural_density(s);
+                total_w += w;
+                weighted_d += w * d;
+                if s.natural.is_inside() || s.block != BLOCK_AIR {
+                    solid_w += w;
+                }
+            }
+        }
+    }
+
+    if total_w <= 0.0 || solid_w <= 0.0 {
+        // 孤立自然格点保持清晰可见且温和的实体密度，严禁退化为空或不可见微粒。
+        return 64;
+    }
+
+    let solid_ratio = (solid_w / total_w).clamp(0.0, 1.0);
+    let avg_d = weighted_d / total_w;
+    let surface_proximity =
+        (1.0 - (avg_d - f32::from(NaturalSample::SURFACE)).abs() / 128.0).clamp(0.0, 1.0);
+
+    let mut gx = 0.0_f32;
+    let mut gy = 0.0_f32;
+    let mut gz = 0.0_f32;
+    if let (Some(px), Some(nx)) = (
+        sample_at(chunks, [coord[0] + 1, coord[1], coord[2]]),
+        sample_at(chunks, [coord[0] - 1, coord[1], coord[2]]),
+    ) {
+        gx = effective_natural_density(px) - effective_natural_density(nx);
+    }
+    if let (Some(py), Some(ny)) = (
+        sample_at(chunks, [coord[0], coord[1] + 1, coord[2]]),
+        sample_at(chunks, [coord[0], coord[1] - 1, coord[2]]),
+    ) {
+        gy = effective_natural_density(py) - effective_natural_density(ny);
+    }
+    if let (Some(pz), Some(nz)) = (
+        sample_at(chunks, [coord[0], coord[1], coord[2] + 1]),
+        sample_at(chunks, [coord[0], coord[1], coord[2] - 1]),
+    ) {
+        gz = effective_natural_density(pz) - effective_natural_density(nz);
+    }
+    let grad_norm =
+        ((gx * gx + gy * gy + gz * gz).sqrt() / (255.0 * 3.0_f32.sqrt())).clamp(0.0, 1.0);
+
+    let offset = 24.0 + 48.0 * solid_ratio + 20.0 * (1.0 - grad_norm) * surface_proximity;
+    (f32::from(NaturalSample::SURFACE) - offset)
+        .round()
+        .clamp(16.0, 112.0) as u8
+}
+
+#[inline]
+fn flatten_natural_density(coord: [i64; 3], anchor: [i64; 3]) -> u8 {
+    let dy = coord[1] - anchor[1];
+    if dy <= -2 {
+        0
+    } else if dy == -1 {
+        24
+    } else if dy == 0 {
+        96
+    } else {
+        (96 + dy.min(2) * 10) as u8
+    }
+}
+
 fn build_batch_edits(
     chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
     voxels: &[[i64; 3]],
     material: BatchMaterialId,
 ) -> PreparedBatch {
-    let mut grouped: HashMap<ChunkCoord, Vec<LocalPos>> = HashMap::new();
+    let mut grouped: HashMap<ChunkCoord, Vec<(LocalPos, [i64; 3])>> = HashMap::new();
     for &coord in voxels {
         let cc = ChunkCoord::from_world_voxel(coord[0], coord[1], coord[2]);
         let lp = LocalPos::from_world_voxel(coord[0], coord[1], coord[2]);
-        grouped.entry(cc).or_default().push(lp);
+        grouped.entry(cc).or_default().push((lp, coord));
     }
 
     let mut coords: Vec<ChunkCoord> = grouped.keys().copied().collect();
@@ -807,18 +951,18 @@ fn build_batch_edits(
             continue;
         };
         let mut locals = grouped.remove(&cc).unwrap_or_default();
-        locals.sort_unstable_by_key(|lp| lp.index().linear());
+        locals.sort_unstable_by_key(|(lp, _)| lp.index().linear());
 
         let mut editor = chunk.edit();
         let mut chunk_modified = 0_usize;
         let mut i = 0;
 
         while i < locals.len() {
-            let (brick, _) = locals[i].index().split();
+            let (brick, _) = locals[i].0.index().split();
             block_edits.clear();
             nat_edits.clear();
-            while i < locals.len() && locals[i].index().split().0 == brick {
-                let lp = locals[i];
+            while i < locals.len() && locals[i].0.index().split().0 == brick {
+                let (lp, world_coord) = locals[i];
                 let idx = lp.index();
                 let old = chunk.get(idx);
                 if old.block == BLOCK_AIR && !old.natural.is_inside() {
@@ -828,8 +972,21 @@ fn build_batch_edits(
                             block_edits.push((bv, block_id));
                             dirty_set.extend(block_dirty_chunks(cc, lp));
                         }
-                        BatchMaterialId::Natural(nat_id) => {
-                            nat_edits.push((bv, NaturalSample::saturated(nat_id)));
+                        BatchMaterialId::Natural { id, anchor, mode } => {
+                            let sample = match mode {
+                                NaturalPlacementMode::Standard => NaturalSample::saturated(id),
+                                NaturalPlacementMode::Adaptive => {
+                                    let d = adaptive_natural_density(chunks, world_coord);
+                                    let nz = NonZeroU16::new(id.0).expect("有效自然材质编号非零");
+                                    NaturalSample::from_density(d, nz)
+                                }
+                                NaturalPlacementMode::Flatten => {
+                                    let d = flatten_natural_density(world_coord, anchor);
+                                    let nz = NonZeroU16::new(id.0).expect("有效自然材质编号非零");
+                                    NaturalSample::from_density(d, nz)
+                                }
+                            };
+                            nat_edits.push((bv, sample));
                             dirty_set.extend(natural_dirty_chunks(cc, lp));
                         }
                     }
@@ -885,7 +1042,11 @@ pub fn execute_placement_transaction(
             None => return PlacementOutcome::UnsupportedSurface,
         },
         MaterialForm::Natural => match mat.natural_id.filter(|id| id.0 != 0) {
-            Some(id) => BatchMaterialId::Natural(id),
+            Some(id) => BatchMaterialId::Natural {
+                id,
+                anchor: req.anchor,
+                mode: req.context.natural_mode,
+            },
             None => return PlacementOutcome::UnsupportedSurface,
         },
     };
@@ -1412,6 +1573,71 @@ rotated = false
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(reloaded, profile);
 
+        // 2b. M6.3b 旧版 dock TOML（无 natural_mode 与 sculpt_* 字段）必须优雅反序列化为默认值；
+        //     含 Adaptive/Flatten 与 SculptContext 的 M6.3c 档完整往返一致。
+        let legacy_m63b_toml = r#"
+play_mode = "survival"
+width = 10
+height = 8
+next_instance_id = 2
+
+[[instances]]
+instance_id = 1
+item_id = "core:rock"
+count = 15
+x = 0
+y = 0
+rotated = false
+
+[dock]
+active_slot = 0
+
+[[dock.slots]]
+slot = 0
+kind = "item_type"
+item_id = "core:rock"
+surface = "natural"
+shape = "sphere"
+size = 2
+rotation = 1
+"#;
+        let m63b = PlayerProfile::from_toml_str(legacy_m63b_toml, reg).expect("M6.3b compat");
+        let e0 = m63b.dock.entry(0).unwrap();
+        assert_eq!(e0.context.natural_mode, NaturalPlacementMode::Standard);
+        assert_eq!(e0.sculpt, SculptContext::default());
+
+        let mut profile_c = PlayerProfile::default();
+        assert!(
+            profile_c.dock.bind_type(
+                1,
+                "core:soil",
+                PlacementContext::new(MaterialForm::Natural, PlacementShape::Slab, 2, 0)
+                    .with_natural_mode(NaturalPlacementMode::Adaptive),
+            )
+        );
+        assert!(
+            profile_c.dock.bind_type(
+                2,
+                "core:rock",
+                PlacementContext::new(MaterialForm::Natural, PlacementShape::Sphere, 2, 0)
+                    .with_natural_mode(NaturalPlacementMode::Flatten),
+            )
+        );
+        profile_c.inventory.add_item("core:terrain_shaper", 1, reg);
+        let shaper_id = profile_c.inventory.instances()[0].instance_id;
+        assert!(profile_c.dock.bind_instance(
+            4,
+            shaper_id,
+            "core:terrain_shaper",
+            PlacementContext::default(),
+        ));
+        profile_c.dock.entry_mut(4).unwrap().sculpt = SculptContext::new(SculptMode::Sharpen, 2, 2);
+        profile_c.dock.select(4);
+        save_player_profile(&dir, &profile_c).expect("save m63c");
+        let reloaded_c = load_player_profile(&dir, reg).expect("reload m63c");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(reloaded_c, profile_c);
+
         // 3. 损坏/越界/重复 dock TOML 必须拒绝。
         let bad_dock = r#"
 play_mode = "survival"
@@ -1423,5 +1649,168 @@ next_instance_id = 1
 active_slot = 8
 "#;
         assert!(PlayerProfile::from_toml_str(bad_dock, reg).is_err());
+    }
+
+    #[test]
+    fn adaptive_and_flatten_natural_modes_preserve_cost_slope_and_smooth_densities() {
+        let reg = ContentRegistry::builtin_core();
+        let mut streamer = setup_l0_streamer();
+        let grass_id = reg.natural_id_by_name("core:grass").unwrap();
+        let soil_id = reg.natural_id_by_name("core:soil").unwrap();
+        let rock_id = reg.natural_id_by_name("core:rock").unwrap();
+
+        let (picked, hit_normal) = (4..28)
+            .filter_map(|ix| {
+                let rx = (ix as f32 + 0.5) * VOXEL_SIZE_METERS;
+                let hit = streamer
+                    .collider()
+                    .raycast([rx, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)?;
+                let p = streamer.pick_natural_break_and_place(hit.point_m, hit.normal)?;
+                let s = sample_at(streamer.chunks(), p.break_coord)?;
+                (s.natural.material() == grass_id).then_some((p, hit.normal))
+            })
+            .next()
+            .expect("地形中必须存在草坡命中点");
+
+        let break_cc = ChunkCoord::from_world_voxel(
+            picked.break_coord[0],
+            picked.break_coord[1],
+            picked.break_coord[2],
+        );
+        let original_solid = solid_natural_snapshot(streamer.chunk(break_cc).unwrap());
+
+        // 1. Adaptive 坡面贴合：精确按有效空气格 N 1:1 扣料、绝不覆写原草坡、实体密度温和落在 1..SURFACE。
+        let adp_req = PlacementRequest {
+            item_id: "core:soil".to_owned(),
+            anchor: picked.place_coord,
+            place_normal: hit_normal,
+            context: PlacementContext::new(MaterialForm::Natural, PlacementShape::Slab, 2, 0)
+                .with_natural_mode(NaturalPlacementMode::Adaptive),
+        };
+        let adp_preview = preview_placement(streamer.chunks(), None, reg, &adp_req);
+        assert!((1..=4).contains(&adp_preview.cost));
+        let mut inv = SpatialInventory::default();
+        assert_eq!(inv.add_item("core:soil", 16, reg), 0);
+        let adp_out = execute_placement_transaction(
+            &mut inv,
+            PlayMode::Survival,
+            &mut streamer,
+            None,
+            reg,
+            &adp_req,
+        );
+        match adp_out {
+            PlacementOutcome::Placed {
+                voxels_placed,
+                consumed,
+                edit_outcome,
+            } => {
+                assert_eq!(voxels_placed, adp_preview.cost);
+                assert_eq!(consumed, adp_preview.cost);
+                assert!(!edit_outcome.updated_meshes.is_empty());
+            }
+            other => panic!("unexpected adaptive outcome: {other:?}"),
+        }
+        assert_eq!(inv.total_count("core:soil"), 16 - adp_preview.cost);
+        for (idx, nat) in &original_solid {
+            assert_eq!(streamer.chunk(break_cc).unwrap().get(*idx).natural, *nat);
+        }
+        for &v in &adp_preview.effective_voxels {
+            let nat = sample_at(streamer.chunks(), v).unwrap().natural;
+            assert!(nat.is_inside());
+            assert_eq!(nat.material(), soil_id);
+            assert!(
+                (1..NaturalSample::SURFACE).contains(&nat.density()),
+                "Adaptive 贴合坡面应输出温和实体密度而非饱和 0，实际 {}",
+                nat.density()
+            );
+        }
+
+        // 2. 孤立高空 Adaptive 单格也必须产生有效可见实体与非空网格。
+        let iso_coord = [picked.place_coord[0] + 10, 26, picked.place_coord[2]];
+        let iso_req = PlacementRequest {
+            item_id: "core:soil".to_owned(),
+            anchor: iso_coord,
+            place_normal: [0.0, 1.0, 0.0],
+            context: PlacementContext::new(MaterialForm::Natural, PlacementShape::Single, 1, 0)
+                .with_natural_mode(NaturalPlacementMode::Adaptive),
+        };
+        let iso_out = execute_placement_transaction(
+            &mut inv,
+            PlayMode::Survival,
+            &mut streamer,
+            None,
+            reg,
+            &iso_req,
+        );
+        assert!(matches!(
+            iso_out,
+            PlacementOutcome::Placed {
+                voxels_placed: 1,
+                consumed: 1,
+                ref edit_outcome,
+            } if edit_outcome.updated_meshes.iter().any(|(_, g)| !g.is_empty())
+        ));
+        let iso_nat = sample_at(streamer.chunks(), iso_coord).unwrap().natural;
+        assert!(iso_nat.is_inside() && iso_nat.density() < NaturalSample::SURFACE);
+
+        // 3. Flatten 平面成形（空旷区放球体）：下层饱满、anchor[1] 顶面均匀平顺、上层更薄且全部严格 < SURFACE。
+        let flat_anchor = [picked.place_coord[0] + 4, 24, picked.place_coord[2] + 4];
+        let flat_req = PlacementRequest {
+            item_id: "core:rock".to_owned(),
+            anchor: flat_anchor,
+            place_normal: [1.0, 0.0, 0.0],
+            context: PlacementContext::new(MaterialForm::Natural, PlacementShape::Sphere, 1, 0)
+                .with_natural_mode(NaturalPlacementMode::Flatten),
+        };
+        let flat_preview = preview_placement(streamer.chunks(), None, reg, &flat_req);
+        assert_eq!(flat_preview.cost, 7);
+        assert_eq!(inv.add_item("core:rock", 7, reg), 0);
+        assert!(matches!(
+            execute_placement_transaction(
+                &mut inv,
+                PlayMode::Survival,
+                &mut streamer,
+                None,
+                reg,
+                &flat_req,
+            ),
+            PlacementOutcome::Placed {
+                voxels_placed: 7,
+                consumed: 7,
+                ..
+            }
+        ));
+        assert_eq!(inv.total_count("core:rock"), 0);
+        let d_below = sample_at(
+            streamer.chunks(),
+            [flat_anchor[0] + 1, flat_anchor[1] - 1, flat_anchor[2]],
+        )
+        .unwrap()
+        .natural;
+        let d_top = sample_at(
+            streamer.chunks(),
+            [flat_anchor[0] + 1, flat_anchor[1], flat_anchor[2]],
+        )
+        .unwrap()
+        .natural;
+        let d_above = sample_at(
+            streamer.chunks(),
+            [flat_anchor[0] + 1, flat_anchor[1] + 1, flat_anchor[2]],
+        )
+        .unwrap()
+        .natural;
+        for s in [d_below, d_top, d_above] {
+            assert!(s.is_inside() && s.material() == rock_id);
+        }
+        assert!(d_below.density() < d_top.density());
+        assert!(d_top.density() < d_above.density());
+        assert_eq!(
+            sample_at(streamer.chunks(), flat_anchor)
+                .unwrap()
+                .natural
+                .density(),
+            d_top.density()
+        );
     }
 }

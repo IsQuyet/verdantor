@@ -9,7 +9,8 @@ use voxel::{CHUNK_EDGE, ChunkCoord, LocalPos};
 use world::{
     BLOCK_AIR, ContentRegistry, DockSlotStatus, MaterialForm, MinedVoxel, PickedVoxel,
     PlacementContext, PlacementOutcome, PlacementPreview, PlacementRequest, PlayerAabb,
-    VOXEL_SIZE_METERS, WorldStreamer, execute_placement_transaction, preview_placement,
+    SculptContext, SculptMode, VOXEL_SIZE_METERS, WorldStreamer, execute_placement_transaction,
+    execute_sdf_sculpt, preview_placement,
 };
 
 use crate::camera::{CameraState, ClientStep, FlyCamera};
@@ -22,6 +23,7 @@ use crate::world_sync::{StreamerHost, WorldSyncState};
 const MAX_REACH_METERS: f32 = 12.0;
 const MINING_COOLDOWN_SECS: f32 = 0.12;
 const CREATIVE_MINING_DURATION_SECS: f32 = 0.08;
+const SCULPT_COOLDOWN_SECS: f32 = 0.15;
 
 const DOCK_KEYS: [KeyCode; 8] = [
     KeyCode::Digit1,
@@ -173,6 +175,7 @@ fn quantize_aabb(aabb: PlayerAabb) -> [i64; 6] {
 #[derive(Resource)]
 pub struct EditState {
     pub mining: MiningState,
+    pub sculpt_cooldown_secs: f32,
     pub last_edit_ms: Option<f64>,
     pub last_edit_voxels: usize,
     pub last_mined: Option<MinedVoxel>,
@@ -188,6 +191,7 @@ impl EditState {
     pub fn from_registry(registry: Arc<ContentRegistry>) -> Self {
         Self {
             mining: MiningState::default(),
+            sculpt_cooldown_secs: 0.0,
             last_edit_ms: None,
             last_edit_voxels: 0,
             last_mined: None,
@@ -202,6 +206,7 @@ impl EditState {
     pub(crate) fn set_registry(&mut self, registry: Arc<ContentRegistry>) {
         self.registry = registry;
         self.mining = MiningState::default();
+        self.sculpt_cooldown_secs = 0.0;
         self.last_edit_ms = None;
         self.last_edit_voxels = 0;
         self.last_mined = None;
@@ -403,6 +408,7 @@ fn handle_editing(
     }
     if !active {
         edit_state.mining.reset();
+        edit_state.sculpt_cooldown_secs = 0.0;
         edit_state.preview_shortage = None;
         edit_state.preview_cache.clear();
         sync_mining_bar(0.0, false, &mut ui);
@@ -411,12 +417,18 @@ fn handle_editing(
     }
     let Some(streamer) = streamer_host.streamer.as_mut() else {
         edit_state.mining.reset();
+        edit_state.sculpt_cooldown_secs = 0.0;
         edit_state.preview_shortage = None;
         edit_state.preview_cache.clear();
         sync_mining_bar(0.0, false, &mut ui);
         input.wheel.clear();
         return;
     };
+
+    let dt = input.time.delta_secs().max(0.0);
+    if edit_state.sculpt_cooldown_secs > 0.0 {
+        edit_state.sculpt_cooldown_secs = (edit_state.sculpt_cooldown_secs - dt).max(0.0);
+    }
 
     let keys = &input.keys;
     for (idx, &key) in DOCK_KEYS.iter().enumerate() {
@@ -550,13 +562,28 @@ fn handle_editing(
         edit_state.preview_shortage = next_shortage;
     }
 
+    let sculpt_meta = (!target.is_block)
+        .then(|| {
+            let resolved = input
+                .inventory
+                .profile
+                .dock
+                .resolve_active(&input.inventory.profile.inventory, &edit_state.registry);
+            let entry = resolved.entry?;
+            let shape = resolved.item_def?.shape?;
+            let valid = resolved.status == DockSlotStatus::Ready
+                || (is_creative && resolved.status != DockSlotStatus::MissingInstance);
+            valid.then(|| entry.sculpt.normalized(shape.max_radius))
+        })
+        .flatten();
+
     let start = Instant::now();
     let should_break = edit_state.mining.step_with_duration(
         can_interact,
         lmb_held,
         mining_target.map(|(coord, _)| coord),
         mining_duration,
-        input.time.delta_secs(),
+        dt,
     );
 
     if should_break {
@@ -585,6 +612,33 @@ fn handle_editing(
             edit_state.last_edit_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
             edit_state.last_edit_voxels = outcome.modified_voxels;
             edit_state.last_mined = mined;
+            edit_state.world_edit_epoch = edit_state.world_edit_epoch.wrapping_add(1);
+        }
+    } else if can_interact
+        && let Some(sculpt_ctx) = sculpt_meta
+        && (input.mouse_buttons.just_pressed(MouseButton::Right)
+            || (input.mouse_buttons.pressed(MouseButton::Right)
+                && edit_state.sculpt_cooldown_secs <= 0.0))
+    {
+        let outcome = execute_sdf_sculpt(
+            streamer,
+            target.break_coord,
+            sculpt_ctx.mode,
+            sculpt_ctx.radius,
+            sculpt_ctx.strength_f32(),
+        );
+        edit_state.sculpt_cooldown_secs = SCULPT_COOLDOWN_SECS;
+        if outcome.modified_voxels > 0 {
+            sync.apply_edit_meshes_immediately(
+                streamer,
+                &outcome.edit_outcome.updated_meshes,
+                &mut commands,
+                &mut meshes,
+                &shared_mat,
+                input.cam_state.anchor,
+            );
+            edit_state.last_edit_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+            edit_state.last_edit_voxels = outcome.modified_voxels;
             edit_state.world_edit_epoch = edit_state.world_edit_epoch.wrapping_add(1);
         }
     } else if can_interact
@@ -644,6 +698,7 @@ fn handle_editing(
         input.cam_state.anchor,
         target,
         bar_progress,
+        sculpt_meta,
         place_state
             .map(|(ctx, insuff, _, _)| (ctx.surface, &edit_state.preview_cache.preview, insuff)),
     );
@@ -678,6 +733,7 @@ fn draw_selection_gizmos(
     anchor: ChunkCoord,
     target: PickedVoxel,
     progress: f32,
+    sculpt_meta: Option<SculptContext>,
     preview_opt: Option<(MaterialForm, &PlacementPreview, bool)>,
 ) {
     let t = progress.clamp(0.0, 1.0);
@@ -709,6 +765,19 @@ fn draw_selection_gizmos(
             VOXEL_SIZE_METERS * 0.5 + 0.004,
             VOXEL_SIZE_METERS * 0.22,
             break_color,
+        );
+    }
+
+    if let Some(sculpt_ctx) = sculpt_meta {
+        let ring_color = match sculpt_ctx.mode {
+            SculptMode::Smooth => Color::srgba(0.28, 0.85, 0.96, 0.80),
+            SculptMode::Sharpen => Color::srgba(0.98, 0.72, 0.28, 0.84),
+        };
+        let radius_m = (f32::from(sculpt_ctx.radius) + 0.5) * VOXEL_SIZE_METERS;
+        gizmos.sphere(
+            Isometry3d::from_translation(break_center),
+            radius_m,
+            ring_color,
         );
     }
 

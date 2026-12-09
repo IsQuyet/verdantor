@@ -6,6 +6,15 @@ stack_limit = 1
 mining_speed = 2.5
 base_color = [0.56, 0.60, 0.66]
 
+[[tools]]
+id = "core:terrain_shaper"
+display_name = "Terrain Shaper"
+grid_size = [1, 2]
+stack_limit = 1
+mining_speed = 1.0
+shape_radius = 2
+base_color = [0.36, 0.72, 0.78]
+
 [[recipes]]
 id = "core:brick_from_soil"
 output = "core:brick"
@@ -41,3 +50,12 @@ id = "core:stone_pick"
 output = "core:stone_pick"
 output_count = 1
 inputs = [{ item = "core:rock", count = 3 }]
+
+[[recipes]]
+id = "core:terrain_shaper"
+output = "core:terrain_shaper"
+output_count = 1
+inputs = [
+    { item = "core:rock", count = 2 },
+    { item = "core:sand", count = 2 },
+]

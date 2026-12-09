@@ -62,6 +62,7 @@ pub enum UiPage {
     Settings,
     Inventory,
     ItemContext,
+    RadialWheel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -205,12 +206,16 @@ impl PauseMenuState {
         }
         self.mode = match next {
             UiPage::TitleMain | UiPage::TitleNewWorld => GameMode::Title,
-            UiPage::PauseMain | UiPage::Inventory | UiPage::ItemContext => GameMode::Paused,
+            UiPage::PauseMain | UiPage::Inventory | UiPage::ItemContext | UiPage::RadialWheel => {
+                GameMode::Paused
+            }
             UiPage::Settings => match self.settings_return {
                 UiPage::TitleMain | UiPage::TitleNewWorld => GameMode::Title,
-                UiPage::PauseMain | UiPage::Settings | UiPage::Inventory | UiPage::ItemContext => {
-                    GameMode::Paused
-                }
+                UiPage::PauseMain
+                | UiPage::Settings
+                | UiPage::Inventory
+                | UiPage::ItemContext
+                | UiPage::RadialWheel => GameMode::Paused,
             },
         };
         self.page = next;
@@ -250,7 +255,9 @@ impl PauseMenuState {
                 self.goto_page(UiPage::PauseMain, left_held);
                 true
             }
-            Some(UiPage::PauseMain | UiPage::Inventory | UiPage::ItemContext) => {
+            Some(
+                UiPage::PauseMain | UiPage::Inventory | UiPage::ItemContext | UiPage::RadialWheel,
+            ) => {
                 if window.is_some() {
                     self.enter_playing(cam_state, window, left_held);
                     true
@@ -973,9 +980,11 @@ const fn menu_action_visible(
             | MenuAction::SaveAndTitle
             | MenuAction::SaveAndQuit => false,
         },
-        UiPage::TitleMain | UiPage::TitleNewWorld | UiPage::Inventory | UiPage::ItemContext => {
-            false
-        }
+        UiPage::TitleMain
+        | UiPage::TitleNewWorld
+        | UiPage::Inventory
+        | UiPage::ItemContext
+        | UiPage::RadialWheel => false,
     }
 }
 
@@ -1069,6 +1078,17 @@ fn drive_pause_menu(
                 let mut win = primary.single_mut().ok();
                 let win_ref = win.as_mut().map(|(w, _)| &mut **w);
                 let _ = menu.navigate_back(&mut cam_state, win_ref, left_held);
+            }
+        } else if keys.just_pressed(KeyCode::Tab) {
+            if menu.is_playing() && has_active_world {
+                if let Ok((mut win, _)) = primary.single_mut()
+                    && win.width() > 0.0
+                    && win.height() > 0.0
+                {
+                    let center = Vec2::new(win.width() * 0.5, win.height() * 0.5);
+                    win.set_cursor_position(Some(center));
+                }
+                menu.goto_page(UiPage::RadialWheel, left_held);
             }
         } else if let Some(active_page) = menu.active_page()
             && matches!(active_page, UiPage::PauseMain | UiPage::Settings)

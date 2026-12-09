@@ -9,6 +9,7 @@ mod lod;
 mod lod_overlay;
 mod placement;
 mod saves;
+mod sculpt;
 mod storage;
 mod streamer;
 mod worldgen;
@@ -24,6 +25,7 @@ pub use collision::{
 pub use content::{
     ContentRegistry, ItemDef, MAX_BLOCK_ID, MAX_ITEM_GRID_SIZE, MAX_NATURAL_ID, MaterialDef,
     MaterialForm, MineCapability, PackMeta, PlaceCapability, RecipeDef, RecipeIngredient,
+    ShapeCapability,
 };
 pub use edit::{BLOCK_AIR, EditOutcome, MinedVoxel, PickedVoxel, pick_natural_break_and_place};
 pub use inventory::{
@@ -33,13 +35,17 @@ pub use inventory::{
 pub use lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL};
 pub use placement::{
     DEFAULT_DOCK_SLOTS, DockEntry, DockSlotStatus, DockTarget, MAX_PLACEMENT_SIZE,
-    PlacementContext, PlacementOutcome, PlacementPreview, PlacementRequest, PlacementShape,
-    PlayerAabb, QuickAccessBar, ResolvedDockSlot, execute_placement_transaction,
+    NaturalPlacementMode, PlacementContext, PlacementOutcome, PlacementPreview, PlacementRequest,
+    PlacementShape, PlayerAabb, QuickAccessBar, ResolvedDockSlot, execute_placement_transaction,
     generate_shape_voxels, preview_placement,
 };
 pub use saves::{
     WorldSummary, create_world_dir, delete_world_dir, list_worlds, next_default_world_name,
     parse_seed_input, sanitize_world_name,
+};
+pub use sculpt::{
+    MAX_SCULPT_RADIUS, MAX_SCULPT_STRENGTH_LEVEL, SCULPT_STRENGTH_VALUES, SculptContext,
+    SculptMode, SculptOutcome, execute_sdf_sculpt,
 };
 pub use storage::{StorageStats, WorldMeta, WorldStorage};
 pub use streamer::{StreamerConfig, WorldEvent, WorldStats, WorldStreamer};

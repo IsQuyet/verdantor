@@ -1043,7 +1043,9 @@ fn sync_inventory_ui(
             }
             InventoryTextSlot::CreativeLabel(idx) => {
                 if let Some(item) = items.get(idx) {
-                    let kind_tag = if item.mine.is_some() {
+                    let kind_tag = if item.shape.is_some() {
+                        "[Sculpt]"
+                    } else if item.mine.is_some() {
                         "[Tool]"
                     } else {
                         "[Mat]"
