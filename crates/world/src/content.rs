@@ -5,7 +5,7 @@ use std::{
     sync::OnceLock,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use voxel::{BlockId, NaturalId};
 
 /// 自然材质槽位上限（0 保留给空气/无材质，对应 GPU 查找表 1..=255）。
@@ -31,7 +31,7 @@ pub struct PackMeta {
 }
 
 /// 统一物质可表现的体素形态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MaterialForm {
     Natural,

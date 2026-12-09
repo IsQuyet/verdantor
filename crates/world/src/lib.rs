@@ -7,6 +7,7 @@ mod edit;
 mod inventory;
 mod lod;
 mod lod_overlay;
+mod placement;
 mod saves;
 mod storage;
 mod streamer;
@@ -30,6 +31,12 @@ pub use inventory::{
     PlayerProfile, SpatialInventory, load_player_profile, rotated_dims, save_player_profile,
 };
 pub use lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL};
+pub use placement::{
+    DEFAULT_DOCK_SLOTS, DockEntry, DockSlotStatus, DockTarget, MAX_PLACEMENT_SIZE,
+    PlacementContext, PlacementOutcome, PlacementPreview, PlacementRequest, PlacementShape,
+    PlayerAabb, QuickAccessBar, ResolvedDockSlot, execute_placement_transaction,
+    generate_shape_voxels, preview_placement,
+};
 pub use saves::{
     WorldSummary, create_world_dir, delete_world_dir, list_worlds, next_default_world_name,
     parse_seed_input, sanitize_world_name,

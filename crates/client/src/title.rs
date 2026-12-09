@@ -1187,7 +1187,7 @@ fn title_action_visible(page: UiPage, title: &TitleState, action: TitleAction) -
             action,
             TitleAction::FocusField(_) | TitleAction::CreateAndPlay | TitleAction::BackToList
         ),
-        UiPage::PauseMain | UiPage::Settings | UiPage::Inventory => false,
+        UiPage::PauseMain | UiPage::Settings | UiPage::Inventory | UiPage::ItemContext => false,
     }
 }
 
@@ -1792,7 +1792,18 @@ mod tests {
         step_until_world_settled(&mut app);
         {
             let world = app.world_mut();
-            world.resource_mut::<PlayerInventory>().profile.play_mode = PlayMode::Creative;
+            let mut inv = world.resource_mut::<PlayerInventory>();
+            inv.profile.play_mode = PlayMode::Creative;
+            let _ = inv.profile.dock.bind_type(
+                0,
+                "core:grass",
+                world::PlacementContext::new(
+                    world::MaterialForm::Block,
+                    world::PlacementShape::Single,
+                    1,
+                    0,
+                ),
+            );
             world.resource_mut::<PlayerState>().mode = crate::player::MoveMode::Fly;
         }
 

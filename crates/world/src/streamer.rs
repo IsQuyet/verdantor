@@ -554,7 +554,16 @@ impl WorldStreamer {
             }
         }
 
-        if modified_voxels == 0 {
+        self.commit_chunk_batch(modified_chunks, dirty_set, modified_voxels)
+    }
+
+    pub(crate) fn commit_chunk_batch(
+        &mut self,
+        modified_chunks: Vec<(ChunkCoord, Arc<ChunkData>)>,
+        dirty_set: HashSet<ChunkCoord>,
+        modified_voxels: usize,
+    ) -> EditOutcome {
+        if modified_voxels == 0 || modified_chunks.is_empty() {
             return EditOutcome::default();
         }
         self.record_dirty_l0_chunks(&modified_chunks);

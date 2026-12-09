@@ -1,5 +1,6 @@
 mod bench;
 mod camera;
+mod dock_ui;
 mod editing;
 mod hud;
 mod inventory_ui;
@@ -26,6 +27,7 @@ use world::{ContentRegistry, MAX_LOD_LEVEL};
 
 use crate::bench::{BenchPlugin, EditBenchPlugin};
 use crate::camera::{CameraPlugin, CameraState, ViewConfig};
+use crate::dock_ui::DockUiPlugin;
 use crate::editing::{EditState, EditingPlugin};
 use crate::hud::HudPlugin;
 use crate::inventory_ui::{InventoryUiPlugin, PlayerInventory};
@@ -372,7 +374,7 @@ fn main() -> ExitCode {
 
     if !is_bench {
         app.insert_resource(PauseMenuState::for_mode(GameMode::Title))
-            .add_plugins((MenuPlugin, TitlePlugin, InventoryUiPlugin));
+            .add_plugins((MenuPlugin, TitlePlugin, DockUiPlugin, InventoryUiPlugin));
     }
 
     if !is_bench || storage.is_some() {

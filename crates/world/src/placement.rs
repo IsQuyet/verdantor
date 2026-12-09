@@ -1,0 +1,1427 @@
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use voxel::{BlockId, ChunkCoord, ChunkData, LocalPos, NaturalId, NaturalSample};
+
+use crate::{
+    character::{CHARACTER_HEIGHT, CHARACTER_RADIUS, CharacterState},
+    collision::VOXEL_SIZE_METERS,
+    content::{ContentRegistry, ItemDef, MaterialForm},
+    edit::{BLOCK_AIR, EditOutcome, block_dirty_chunks, natural_dirty_chunks, sample_at},
+    inventory::{ItemInstance, PlayMode, SpatialInventory},
+    streamer::WorldStreamer,
+};
+
+/// 默认底部纯引用 Dock 槽位数（对应快捷键 `1..=8`）。
+pub const DEFAULT_DOCK_SLOTS: usize = 8;
+/// 统一建造上下文尺寸上限（`1..=3`，确保多格单帧提交 `< 16 ms`）。
+pub const MAX_PLACEMENT_SIZE: u8 = 3;
+
+const PLAYER_AABB_EPS: f32 = 1e-4;
+
+/// 快捷栏纯引用目标（不拥有额外存储容量，可跨 Dock 与后续轮盘共享）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DockTarget {
+    /// 引用可堆叠物品类型（实时汇总背包同类总数；耗尽归零仍保留引用，补货自动恢复）。
+    ItemType { item_id: String },
+    /// 引用具体不可堆叠实例（如工具；移动或旋转背包位置不影响，丢弃后识别为 `MissingInstance`）。
+    Instance { instance_id: u64, item_id: String },
+}
+
+impl DockTarget {
+    #[inline]
+    #[must_use]
+    pub fn item_id(&self) -> &str {
+        match self {
+            Self::ItemType { item_id } | Self::Instance { item_id, .. } => item_id,
+        }
+    }
+}
+
+/// 统一多形状建造几何模板。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementShape {
+    #[default]
+    Single,
+    Wall,
+    Slab,
+    Sphere,
+}
+
+/// 绑定到单个 Dock 条目的建造上下文预设。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PlacementContext {
+    pub surface: MaterialForm,
+    pub shape: PlacementShape,
+    pub size: u8,
+    pub rotation: u8,
+}
+
+impl Default for PlacementContext {
+    fn default() -> Self {
+        Self {
+            surface: MaterialForm::Block,
+            shape: PlacementShape::Single,
+            size: 1,
+            rotation: 0,
+        }
+    }
+}
+
+impl PlacementContext {
+    /// 构造并规范化建造上下文（`size` 钳制 `1..=3`、`rotation` 模 `4`）。
+    #[inline]
+    #[must_use]
+    pub const fn new(surface: MaterialForm, shape: PlacementShape, size: u8, rotation: u8) -> Self {
+        Self {
+            surface,
+            shape,
+            size: clamp_context_size(shape, size),
+            rotation: rotation % 4,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn normalized(self) -> Self {
+        Self::new(self.surface, self.shape, self.size, self.rotation)
+    }
+
+    /// 按内容包数据驱动选择物品默认放置上下文（零物品特判）。
+    #[must_use]
+    pub fn default_for_item(item_id: &str, content: &ContentRegistry) -> Self {
+        let surface = content
+            .item_by_id(item_id)
+            .and_then(|def| def.place.as_ref())
+            .and_then(|p| p.supported_forms.first().copied())
+            .unwrap_or(MaterialForm::Block);
+        Self::new(surface, PlacementShape::Single, 1, 0)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn effective_size(self) -> u8 {
+        clamp_context_size(self.shape, self.size)
+    }
+
+    #[inline]
+    pub const fn rotate_cw(&mut self) {
+        self.rotation = (self.rotation + 1) % 4;
+    }
+}
+
+#[inline]
+const fn clamp_context_size(shape: PlacementShape, size: u8) -> u8 {
+    if matches!(shape, PlacementShape::Single) || size < 1 {
+        1
+    } else if size > MAX_PLACEMENT_SIZE {
+        MAX_PLACEMENT_SIZE
+    } else {
+        size
+    }
+}
+
+/// 单个快捷栏槽位条目（纯引用 + 独立建造上下文预设）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockEntry {
+    pub target: DockTarget,
+    pub context: PlacementContext,
+}
+
+/// Dock 槽位解析状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockSlotStatus {
+    Empty,
+    Ready,
+    Depleted,
+    MissingInstance,
+    UnknownItem,
+}
+
+/// Dock 槽位实时解析结果（同步背包真实存量与工具挖掘速度）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedDockSlot<'a> {
+    pub slot: usize,
+    pub status: DockSlotStatus,
+    pub entry: Option<&'a DockEntry>,
+    pub item_def: Option<&'a ItemDef>,
+    pub available_count: u32,
+    pub mining_speed: f32,
+}
+
+/// 纯引用快捷访问栏（默认 8 槽，持久化到 `player.toml`，供底部 Dock 与 M6.3c 轮盘共享）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickAccessBar {
+    slots: Vec<Option<DockEntry>>,
+    active_slot: usize,
+}
+
+impl Default for QuickAccessBar {
+    fn default() -> Self {
+        Self::new(DEFAULT_DOCK_SLOTS)
+    }
+}
+
+impl QuickAccessBar {
+    #[must_use]
+    pub fn new(slot_count: usize) -> Self {
+        Self {
+            slots: vec![None; slot_count.max(1)],
+            active_slot: 0,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn active_slot(&self) -> usize {
+        self.active_slot
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn slots(&self) -> &[Option<DockEntry>] {
+        &self.slots
+    }
+
+    #[must_use]
+    pub fn entry(&self, slot: usize) -> Option<&DockEntry> {
+        self.slots.get(slot)?.as_ref()
+    }
+
+    pub fn entry_mut(&mut self, slot: usize) -> Option<&mut DockEntry> {
+        self.slots.get_mut(slot)?.as_mut()
+    }
+
+    #[must_use]
+    pub fn active_entry(&self) -> Option<&DockEntry> {
+        self.entry(self.active_slot)
+    }
+
+    pub fn active_entry_mut(&mut self) -> Option<&mut DockEntry> {
+        self.entry_mut(self.active_slot)
+    }
+
+    pub fn bind_type(
+        &mut self,
+        slot: usize,
+        item_id: impl Into<String>,
+        context: PlacementContext,
+    ) -> bool {
+        let item_id = item_id.into();
+        if slot >= self.slots.len() || item_id.trim().is_empty() {
+            return false;
+        }
+        self.slots[slot] = Some(DockEntry {
+            target: DockTarget::ItemType { item_id },
+            context: context.normalized(),
+        });
+        true
+    }
+
+    pub fn bind_instance(
+        &mut self,
+        slot: usize,
+        instance_id: u64,
+        item_id: impl Into<String>,
+        context: PlacementContext,
+    ) -> bool {
+        let item_id = item_id.into();
+        if slot >= self.slots.len() || instance_id == 0 || item_id.trim().is_empty() {
+            return false;
+        }
+        self.slots[slot] = Some(DockEntry {
+            target: DockTarget::Instance {
+                instance_id,
+                item_id,
+            },
+            context: context.normalized(),
+        });
+        true
+    }
+
+    /// 按物品定义自动建立引用（可堆叠物建 `ItemType`，不可堆叠实例建 `Instance`）。
+    pub fn bind_inventory_item(
+        &mut self,
+        slot: usize,
+        inst: &ItemInstance,
+        content: &ContentRegistry,
+    ) -> bool {
+        let Some(def) = content.item_by_id(&inst.item_id) else {
+            return false;
+        };
+        let context = PlacementContext::default_for_item(&inst.item_id, content);
+        if def.stack_limit <= 1 {
+            self.bind_instance(slot, inst.instance_id, inst.item_id.clone(), context)
+        } else {
+            self.bind_type(slot, inst.item_id.clone(), context)
+        }
+    }
+
+    pub fn unbind(&mut self, slot: usize) -> Option<DockEntry> {
+        self.slots.get_mut(slot)?.take()
+    }
+
+    pub fn select(&mut self, slot: usize) -> bool {
+        if slot < self.slots.len() {
+            self.active_slot = slot;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cycle(&mut self, delta: isize) {
+        let len = self.slots.len() as isize;
+        if len > 0 {
+            self.active_slot = (self.active_slot as isize + delta).rem_euclid(len) as usize;
+        }
+    }
+
+    /// 若当前 Dock 尚无该物品引用且存在空槽，则在首个空槽建立默认快捷引用。
+    pub fn auto_bind_default(
+        &mut self,
+        item_id: &str,
+        instance_id: Option<u64>,
+        content: &ContentRegistry,
+    ) -> Option<usize> {
+        if self
+            .slots
+            .iter()
+            .flatten()
+            .any(|entry| entry.target.item_id() == item_id)
+        {
+            return None;
+        }
+        let def = content.item_by_id(item_id)?;
+        let empty_slot = self.slots.iter().position(Option::is_none)?;
+        let context = PlacementContext::default_for_item(item_id, content);
+        let bound = if def.stack_limit <= 1 {
+            let id = instance_id?;
+            self.bind_instance(empty_slot, id, item_id, context)
+        } else {
+            self.bind_type(empty_slot, item_id, context)
+        };
+        bound.then_some(empty_slot)
+    }
+
+    #[must_use]
+    pub fn resolve_slot<'a>(
+        &'a self,
+        slot: usize,
+        inventory: &SpatialInventory,
+        content: &'a ContentRegistry,
+    ) -> ResolvedDockSlot<'a> {
+        let Some(Some(entry)) = self.slots.get(slot) else {
+            return ResolvedDockSlot {
+                slot,
+                status: DockSlotStatus::Empty,
+                entry: None,
+                item_def: None,
+                available_count: 0,
+                mining_speed: 1.0,
+            };
+        };
+        let Some(item_def) = content.item_by_id(entry.target.item_id()) else {
+            return ResolvedDockSlot {
+                slot,
+                status: DockSlotStatus::UnknownItem,
+                entry: Some(entry),
+                item_def: None,
+                available_count: 0,
+                mining_speed: 1.0,
+            };
+        };
+
+        let (status, available_count) = match &entry.target {
+            DockTarget::ItemType { item_id } => {
+                let count = inventory.total_count(item_id);
+                let st = if count > 0 {
+                    DockSlotStatus::Ready
+                } else {
+                    DockSlotStatus::Depleted
+                };
+                (st, count)
+            }
+            DockTarget::Instance {
+                instance_id,
+                item_id,
+            } => match inventory.instance(*instance_id) {
+                Some(inst) if inst.item_id == *item_id && inst.count > 0 => {
+                    (DockSlotStatus::Ready, inst.count)
+                }
+                _ => (DockSlotStatus::MissingInstance, 0),
+            },
+        };
+
+        let mining_speed = if status == DockSlotStatus::Ready {
+            item_def.mine.map_or(1.0, |m| m.speed_multiplier)
+        } else {
+            1.0
+        };
+
+        ResolvedDockSlot {
+            slot,
+            status,
+            entry: Some(entry),
+            item_def: Some(item_def),
+            available_count,
+            mining_speed,
+        }
+    }
+
+    #[must_use]
+    pub fn resolve_active<'a>(
+        &'a self,
+        inventory: &SpatialInventory,
+        content: &'a ContentRegistry,
+    ) -> ResolvedDockSlot<'a> {
+        self.resolve_slot(self.active_slot, inventory, content)
+    }
+
+    /// 查询当前手持激活 Dock 条目提供的挖掘速度倍率（仅有效工具条目生效，否则返回 `1.0`）。
+    #[must_use]
+    pub fn active_mining_speed(
+        &self,
+        inventory: &SpatialInventory,
+        content: &ContentRegistry,
+    ) -> f32 {
+        self.resolve_active(inventory, content).mining_speed
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawQuickAccessBar {
+    #[serde(default)]
+    active_slot: usize,
+    #[serde(default)]
+    slots: Vec<RawDockSlot>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDockSlot {
+    slot: usize,
+    kind: DockTargetKind,
+    item_id: String,
+    #[serde(default)]
+    instance_id: Option<u64>,
+    surface: MaterialForm,
+    shape: PlacementShape,
+    size: u8,
+    rotation: u8,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DockTargetKind {
+    ItemType,
+    Instance,
+}
+
+impl Serialize for QuickAccessBar {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let slots = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, entry)| {
+                let entry = entry.as_ref()?;
+                let (kind, item_id, instance_id) = match &entry.target {
+                    DockTarget::ItemType { item_id } => {
+                        (DockTargetKind::ItemType, item_id.clone(), None)
+                    }
+                    DockTarget::Instance {
+                        instance_id,
+                        item_id,
+                    } => (
+                        DockTargetKind::Instance,
+                        item_id.clone(),
+                        Some(*instance_id),
+                    ),
+                };
+                Some(RawDockSlot {
+                    slot,
+                    kind,
+                    item_id,
+                    instance_id,
+                    surface: entry.context.surface,
+                    shape: entry.context.shape,
+                    size: entry.context.effective_size(),
+                    rotation: entry.context.rotation % 4,
+                })
+            })
+            .collect();
+        let raw = RawQuickAccessBar {
+            active_slot: self.active_slot.min(self.slots.len().saturating_sub(1)),
+            slots,
+        };
+        raw.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for QuickAccessBar {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawQuickAccessBar::deserialize(deserializer)?;
+        if raw.active_slot >= DEFAULT_DOCK_SLOTS {
+            return Err(de::Error::custom(format!(
+                "player.toml dock active_slot {} out of range 0..{DEFAULT_DOCK_SLOTS}",
+                raw.active_slot
+            )));
+        }
+        let mut bar = Self::new(DEFAULT_DOCK_SLOTS);
+        bar.active_slot = raw.active_slot;
+        let mut seen = HashSet::with_capacity(raw.slots.len());
+        for entry in raw.slots {
+            if entry.slot >= DEFAULT_DOCK_SLOTS {
+                return Err(de::Error::custom(format!(
+                    "player.toml dock slot {} out of range 0..{DEFAULT_DOCK_SLOTS}",
+                    entry.slot
+                )));
+            }
+            if !seen.insert(entry.slot) {
+                return Err(de::Error::custom(format!(
+                    "Duplicate dock slot {} in player.toml",
+                    entry.slot
+                )));
+            }
+            if entry.item_id.trim().is_empty() {
+                return Err(de::Error::custom(format!(
+                    "player.toml dock slot {} has empty item_id",
+                    entry.slot
+                )));
+            }
+            let context =
+                PlacementContext::new(entry.surface, entry.shape, entry.size, entry.rotation);
+            match entry.kind {
+                DockTargetKind::ItemType => {
+                    if entry.instance_id.is_some() {
+                        return Err(de::Error::custom(format!(
+                            "player.toml dock slot {} item_type cannot specify instance_id",
+                            entry.slot
+                        )));
+                    }
+                    let _ = bar.bind_type(entry.slot, entry.item_id, context);
+                }
+                DockTargetKind::Instance => {
+                    let Some(inst_id) = entry.instance_id.filter(|&id| id > 0) else {
+                        return Err(de::Error::custom(format!(
+                            "player.toml dock slot {} instance requires non-zero instance_id",
+                            entry.slot
+                        )));
+                    };
+                    let _ = bar.bind_instance(entry.slot, inst_id, entry.item_id, context);
+                }
+            }
+        }
+        Ok(bar)
+    }
+}
+
+/// 玩家行走碰撞 AABB（米，用于多形状放置防自卡过滤）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerAabb {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+impl PlayerAabb {
+    #[must_use]
+    pub fn from_character(character: &CharacterState) -> Self {
+        let p = character.feet_pos;
+        Self {
+            min: [p[0] - CHARACTER_RADIUS, p[1], p[2] - CHARACTER_RADIUS],
+            max: [
+                p[0] + CHARACTER_RADIUS,
+                p[1] + CHARACTER_HEIGHT,
+                p[2] + CHARACTER_RADIUS,
+            ],
+        }
+    }
+}
+
+/// 统一多形状体素建造请求。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacementRequest {
+    pub item_id: String,
+    pub anchor: [i64; 3],
+    pub place_normal: [f32; 3],
+    pub context: PlacementContext,
+}
+
+/// 统一建造预览结果（客户端 Gizmo 与服务端原子事务共享同一计算结果）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlacementPreview {
+    pub effective_voxels: Vec<[i64; 3]>,
+    pub cost: u32,
+}
+
+/// 原子体素建造事务结果。
+#[derive(Debug, Clone)]
+pub enum PlacementOutcome {
+    Placed {
+        voxels_placed: u32,
+        consumed: u32,
+        edit_outcome: EditOutcome,
+    },
+    InsufficientResources {
+        needed: u32,
+        available: u32,
+    },
+    NothingToPlace,
+    InvalidItem,
+    UnsupportedSurface,
+}
+
+#[inline]
+fn dominant_normal_step(n: [f32; 3]) -> [i64; 3] {
+    if !n.iter().all(|v| v.is_finite()) {
+        return [0, 1, 0];
+    }
+    let ax = n[0].abs();
+    let ay = n[1].abs();
+    let az = n[2].abs();
+    if ax < 1e-6 && ay < 1e-6 && az < 1e-6 {
+        return [0, 1, 0];
+    }
+    if ax >= ay && ax >= az {
+        [if n[0] >= 0.0 { 1 } else { -1 }, 0, 0]
+    } else if ay >= az {
+        [0, if n[1] >= 0.0 { 1 } else { -1 }, 0]
+    } else {
+        [0, 0, if n[2] >= 0.0 { 1 } else { -1 }]
+    }
+}
+
+#[inline]
+const fn add_scaled(base: [i64; 3], a: [i64; 3], sa: i64, b: [i64; 3], sb: i64) -> [i64; 3] {
+    [
+        base[0] + a[0] * sa + b[0] * sb,
+        base[1] + a[1] * sa + b[1] * sb,
+        base[2] + a[2] * sa + b[2] * sb,
+    ]
+}
+
+/// 按统一 `PlacementShape` / `size` / `rotation` 展开候选世界体素坐标（始终贴合 `anchor` 外侧生长，绝不反向捅进墙体）。
+#[must_use]
+pub fn generate_shape_voxels(
+    anchor: [i64; 3],
+    place_normal: [f32; 3],
+    ctx: PlacementContext,
+) -> Vec<[i64; 3]> {
+    let ctx = ctx.normalized();
+    let s = i64::from(ctx.effective_size());
+    let rot = ctx.rotation % 4;
+    let n = dominant_normal_step(place_normal);
+
+    match ctx.shape {
+        PlacementShape::Single => vec![anchor],
+        PlacementShape::Wall => {
+            let (axis_a, axis_b) = if n[1] != 0 {
+                let horiz = match rot {
+                    0 => [1, 0, 0],
+                    1 => [0, 0, 1],
+                    2 => [-1, 0, 0],
+                    _ => [0, 0, -1],
+                };
+                (n, horiz)
+            } else {
+                let horiz_t = [-n[2], 0, n[0]];
+                match rot {
+                    0 => ([0, 1, 0], horiz_t),
+                    1 => (n, [0, 1, 0]),
+                    2 => ([0, 1, 0], [-horiz_t[0], 0, -horiz_t[2]]),
+                    _ => (n, [0, -1, 0]),
+                }
+            };
+            let mut out = Vec::with_capacity((s * s) as usize);
+            for a in 0..s {
+                for b in 0..s {
+                    out.push(add_scaled(anchor, axis_a, a, axis_b, b));
+                }
+            }
+            out
+        }
+        PlacementShape::Slab => {
+            let mut out = Vec::with_capacity((s * s) as usize);
+            if n[1] != 0 {
+                let (sx, sz) = match rot {
+                    0 => (1, 1),
+                    1 => (-1, 1),
+                    2 => (-1, -1),
+                    _ => (1, -1),
+                };
+                for dz in 0..s {
+                    for dx in 0..s {
+                        out.push([anchor[0] + dx * sx, anchor[1], anchor[2] + dz * sz]);
+                    }
+                }
+            } else {
+                let horiz_t = [-n[2], 0, n[0]];
+                let t_sign = if rot.is_multiple_of(2) { 1 } else { -1 };
+                for a in 0..s {
+                    for b in 0..s {
+                        out.push(add_scaled(anchor, n, a, horiz_t, b * t_sign));
+                    }
+                }
+            }
+            out
+        }
+        PlacementShape::Sphere => {
+            let center = [
+                anchor[0] + n[0] * s,
+                anchor[1] + n[1] * s,
+                anchor[2] + n[2] * s,
+            ];
+            let r2 = s * s;
+            let cap = ((2 * s + 1) * (2 * s + 1) * (2 * s + 1)) as usize;
+            let mut out = Vec::with_capacity(cap);
+            for dz in -s..=s {
+                for dy in -s..=s {
+                    for dx in -s..=s {
+                        if dx * dx + dy * dy + dz * dz <= r2 {
+                            out.push([center[0] + dx, center[1] + dy, center[2] + dz]);
+                        }
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+#[inline]
+fn voxel_overlaps_player_aabb(voxel: [i64; 3], aabb: PlayerAabb) -> bool {
+    let bmin = [
+        voxel[0] as f32 * VOXEL_SIZE_METERS,
+        voxel[1] as f32 * VOXEL_SIZE_METERS,
+        voxel[2] as f32 * VOXEL_SIZE_METERS,
+    ];
+    let bmax = [
+        bmin[0] + VOXEL_SIZE_METERS,
+        bmin[1] + VOXEL_SIZE_METERS,
+        bmin[2] + VOXEL_SIZE_METERS,
+    ];
+    bmin[0] < aabb.max[0] - PLAYER_AABB_EPS
+        && bmax[0] > aabb.min[0] + PLAYER_AABB_EPS
+        && bmin[1] < aabb.max[1] - PLAYER_AABB_EPS
+        && bmax[1] > aabb.min[1] + PLAYER_AABB_EPS
+        && bmin[2] < aabb.max[2] - PLAYER_AABB_EPS
+        && bmax[2] > aabb.min[2] + PLAYER_AABB_EPS
+}
+
+#[inline]
+fn is_placeable_air(chunks: &HashMap<ChunkCoord, Arc<ChunkData>>, coord: [i64; 3]) -> bool {
+    sample_at(chunks, coord)
+        .is_some_and(|sample| sample.block == BLOCK_AIR && !sample.natural.is_inside())
+}
+
+/// 预览统一多形状建造：剔除未加载区、已有硬方块、已有自然实体与玩家碰撞重叠格，返回离散逻辑体素成本。
+#[must_use]
+pub fn preview_placement(
+    chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
+    player_aabb_opt: Option<PlayerAabb>,
+    content: &ContentRegistry,
+    req: &PlacementRequest,
+) -> PlacementPreview {
+    let Some(item) = content.item_by_id(&req.item_id) else {
+        return PlacementPreview::default();
+    };
+    let Some(place) = item.place.as_ref() else {
+        return PlacementPreview::default();
+    };
+    if !place.supports(req.context.surface) {
+        return PlacementPreview::default();
+    }
+    let Some(mat) = content.material(place.material_index) else {
+        return PlacementPreview::default();
+    };
+    let valid_id = match req.context.surface {
+        MaterialForm::Block => mat.block_id.is_some_and(|id| id.0 != 0),
+        MaterialForm::Natural => mat.natural_id.is_some_and(|id| id.0 != 0),
+    };
+    if !valid_id {
+        return PlacementPreview::default();
+    }
+
+    let candidates = generate_shape_voxels(req.anchor, req.place_normal, req.context);
+    let effective_voxels: Vec<[i64; 3]> = candidates
+        .into_iter()
+        .filter(|&v| {
+            is_placeable_air(chunks, v)
+                && player_aabb_opt.is_none_or(|aabb| !voxel_overlaps_player_aabb(v, aabb))
+        })
+        .collect();
+    let cost = effective_voxels.len() as u32;
+    PlacementPreview {
+        effective_voxels,
+        cost,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BatchMaterialId {
+    Block(BlockId),
+    Natural(NaturalId),
+}
+
+struct PreparedBatch {
+    modified_chunks: Vec<(ChunkCoord, Arc<ChunkData>)>,
+    dirty_set: HashSet<ChunkCoord>,
+    modified_voxels: usize,
+}
+
+fn build_batch_edits(
+    chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
+    voxels: &[[i64; 3]],
+    material: BatchMaterialId,
+) -> PreparedBatch {
+    let mut grouped: HashMap<ChunkCoord, Vec<LocalPos>> = HashMap::new();
+    for &coord in voxels {
+        let cc = ChunkCoord::from_world_voxel(coord[0], coord[1], coord[2]);
+        let lp = LocalPos::from_world_voxel(coord[0], coord[1], coord[2]);
+        grouped.entry(cc).or_default().push(lp);
+    }
+
+    let mut coords: Vec<ChunkCoord> = grouped.keys().copied().collect();
+    coords.sort_unstable_by_key(|c| (c.z, c.y, c.x));
+
+    let mut modified_chunks = Vec::with_capacity(coords.len());
+    let mut dirty_set = HashSet::new();
+    let mut modified_voxels = 0_usize;
+    let mut block_edits = Vec::new();
+    let mut nat_edits = Vec::new();
+
+    for cc in coords {
+        let Some(chunk) = chunks.get(&cc) else {
+            continue;
+        };
+        let mut locals = grouped.remove(&cc).unwrap_or_default();
+        locals.sort_unstable_by_key(|lp| lp.index().linear());
+
+        let mut editor = chunk.edit();
+        let mut chunk_modified = 0_usize;
+        let mut i = 0;
+
+        while i < locals.len() {
+            let (brick, _) = locals[i].index().split();
+            block_edits.clear();
+            nat_edits.clear();
+            while i < locals.len() && locals[i].index().split().0 == brick {
+                let lp = locals[i];
+                let idx = lp.index();
+                let old = chunk.get(idx);
+                if old.block == BLOCK_AIR && !old.natural.is_inside() {
+                    let bv = idx.split().1;
+                    match material {
+                        BatchMaterialId::Block(block_id) => {
+                            block_edits.push((bv, block_id));
+                            dirty_set.extend(block_dirty_chunks(cc, lp));
+                        }
+                        BatchMaterialId::Natural(nat_id) => {
+                            nat_edits.push((bv, NaturalSample::saturated(nat_id)));
+                            dirty_set.extend(natural_dirty_chunks(cc, lp));
+                        }
+                    }
+                    chunk_modified += 1;
+                }
+                i += 1;
+            }
+            if !block_edits.is_empty() {
+                editor.edit_block_brick(brick, &block_edits);
+            }
+            if !nat_edits.is_empty() {
+                editor.edit_natural_brick(brick, &nat_edits);
+            }
+        }
+
+        if chunk_modified > 0 {
+            modified_chunks.push((cc, Arc::new(editor.finish())));
+            modified_voxels += chunk_modified;
+        }
+    }
+
+    PreparedBatch {
+        modified_chunks,
+        dirty_set,
+        modified_voxels,
+    }
+}
+
+/// 原子执行多形状离散体素建造事务：先全量校验能力、有效空气格与库存，再单批提交世界写入，最后扣减库存。
+pub fn execute_placement_transaction(
+    inventory: &mut SpatialInventory,
+    play_mode: PlayMode,
+    streamer: &mut WorldStreamer,
+    player_aabb_opt: Option<PlayerAabb>,
+    content: &ContentRegistry,
+    req: &PlacementRequest,
+) -> PlacementOutcome {
+    let Some(item) = content.item_by_id(&req.item_id) else {
+        return PlacementOutcome::InvalidItem;
+    };
+    let Some(place) = item.place.as_ref() else {
+        return PlacementOutcome::UnsupportedSurface;
+    };
+    if !place.supports(req.context.surface) {
+        return PlacementOutcome::UnsupportedSurface;
+    }
+    let Some(mat) = content.material(place.material_index) else {
+        return PlacementOutcome::InvalidItem;
+    };
+    let material = match req.context.surface {
+        MaterialForm::Block => match mat.block_id.filter(|id| id.0 != 0) {
+            Some(id) => BatchMaterialId::Block(id),
+            None => return PlacementOutcome::UnsupportedSurface,
+        },
+        MaterialForm::Natural => match mat.natural_id.filter(|id| id.0 != 0) {
+            Some(id) => BatchMaterialId::Natural(id),
+            None => return PlacementOutcome::UnsupportedSurface,
+        },
+    };
+
+    let preview = preview_placement(streamer.chunks(), player_aabb_opt, content, req);
+    if preview.cost == 0 {
+        return PlacementOutcome::NothingToPlace;
+    }
+
+    if play_mode == PlayMode::Survival {
+        let available = inventory.total_count(&req.item_id);
+        if available < preview.cost {
+            return PlacementOutcome::InsufficientResources {
+                needed: preview.cost,
+                available,
+            };
+        }
+    }
+
+    let batch = build_batch_edits(streamer.chunks(), &preview.effective_voxels, material);
+    let edit_outcome = streamer.commit_chunk_batch(
+        batch.modified_chunks,
+        batch.dirty_set,
+        batch.modified_voxels,
+    );
+    let placed = edit_outcome.modified_voxels as u32;
+    if placed == 0 {
+        return PlacementOutcome::NothingToPlace;
+    }
+
+    let consumed = if play_mode == PlayMode::Survival {
+        let ok = inventory.consume_item(&req.item_id, placed);
+        debug_assert!(ok, "预校验库存充足后扣减绝不能失败");
+        placed
+    } else {
+        0
+    };
+
+    PlacementOutcome::Placed {
+        voxels_placed: placed,
+        consumed,
+        edit_outcome,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use voxel::ChunkIndex;
+
+    use super::*;
+    use crate::{
+        MoveOutcome, PlayerProfile, StreamerConfig, TerrainConfig, TerrainGenerator,
+        load_player_profile, save_player_profile,
+    };
+
+    fn setup_l0_streamer() -> WorldStreamer {
+        let mut streamer = WorldStreamer::new(
+            TerrainGenerator::new(TerrainConfig::default()),
+            StreamerConfig {
+                max_lod: 0,
+                ..StreamerConfig::default()
+            },
+        );
+        streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+        streamer
+    }
+
+    fn solid_natural_snapshot(chunk: &ChunkData) -> Vec<(ChunkIndex, NaturalSample)> {
+        ChunkIndex::all()
+            .filter_map(|idx| {
+                let nat = chunk.get(idx).natural;
+                nat.is_inside().then_some((idx, nat))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dock_reference_lifecycle_stack_moves_deplete_restock_drop_tool_and_unbind() {
+        let reg = ContentRegistry::builtin_core();
+        let mut inv = SpatialInventory::default();
+        let mut dock = QuickAccessBar::default();
+        assert_eq!(dock.slot_count(), DEFAULT_DOCK_SLOTS);
+
+        // 1. 同一批 core:rock 分 2 堆叠存放在背包，并绑定 3 个不同上下文预设到槽 0/1/2。
+        assert_eq!(inv.add_item("core:rock", 120, reg), 0);
+        let rock_a = inv.instances()[0].instance_id;
+        let rock_b = inv.instances()[1].instance_id;
+        assert!(dock.bind_type(
+            0,
+            "core:rock",
+            PlacementContext::new(MaterialForm::Natural, PlacementShape::Sphere, 2, 0),
+        ));
+        assert!(dock.bind_type(
+            1,
+            "core:rock",
+            PlacementContext::new(MaterialForm::Block, PlacementShape::Wall, 3, 1),
+        ));
+        assert!(dock.bind_type(
+            2,
+            "core:rock",
+            PlacementContext::new(MaterialForm::Block, PlacementShape::Slab, 2, 2),
+        ));
+
+        // 移动/旋转/拆分背包堆叠，3 个槽位均保持 Ready 且汇总 total_count == 120。
+        assert_eq!(
+            inv.move_or_merge(rock_b, 5, 3, false, reg),
+            MoveOutcome::Moved
+        );
+        let split_id = inv.split_stack(rock_a, 40, reg).expect("split 40");
+        assert_eq!(
+            inv.move_or_merge(split_id, 6, 4, false, reg),
+            MoveOutcome::Moved
+        );
+        for slot in 0..3 {
+            let r = dock.resolve_slot(slot, &inv, reg);
+            assert_eq!(r.status, DockSlotStatus::Ready);
+            assert_eq!(r.available_count, 120);
+            assert!((r.mining_speed - 1.0).abs() < 1e-6);
+        }
+
+        // 2. 消耗归零后仍保留类型引用与预设；补货立即自动恢复可用数量。
+        assert!(inv.consume_item("core:rock", 120));
+        for slot in 0..3 {
+            let r = dock.resolve_slot(slot, &inv, reg);
+            assert_eq!(r.status, DockSlotStatus::Depleted);
+            assert_eq!(r.available_count, 0);
+        }
+        assert_eq!(inv.add_item("core:rock", 25, reg), 0);
+        for slot in 0..3 {
+            let r = dock.resolve_slot(slot, &inv, reg);
+            assert_eq!(r.status, DockSlotStatus::Ready);
+            assert_eq!(r.available_count, 25);
+        }
+        assert_eq!(
+            dock.entry(0).unwrap().context,
+            PlacementContext::new(MaterialForm::Natural, PlacementShape::Sphere, 2, 0)
+        );
+        assert_eq!(
+            dock.entry(1).unwrap().context,
+            PlacementContext::new(MaterialForm::Block, PlacementShape::Wall, 3, 1)
+        );
+        assert_eq!(
+            dock.entry(2).unwrap().context,
+            PlacementContext::new(MaterialForm::Block, PlacementShape::Slab, 2, 2)
+        );
+
+        // 3. 绑定不可堆叠工具实例 core:stone_pick：移动/旋转后依然有效(2.5x)，丢弃后失效 MissingInstance(1.0x)。
+        assert_eq!(inv.add_item("core:stone_pick", 1, reg), 0);
+        let pick_inst = inv
+            .instances()
+            .iter()
+            .find(|i| i.item_id == "core:stone_pick")
+            .unwrap()
+            .clone();
+        assert!(dock.bind_inventory_item(3, &pick_inst, reg));
+        assert!(matches!(
+            dock.entry(3).unwrap().target,
+            DockTarget::Instance { instance_id, .. } if instance_id == pick_inst.instance_id
+        ));
+        assert_eq!(
+            inv.move_or_merge(pick_inst.instance_id, 8, 5, true, reg),
+            MoveOutcome::Moved
+        );
+        dock.select(3);
+        let resolved_pick = dock.resolve_active(&inv, reg);
+        assert_eq!(resolved_pick.status, DockSlotStatus::Ready);
+        assert!((dock.active_mining_speed(&inv, reg) - 2.5).abs() < 1e-6);
+
+        assert!(inv.remove_instance(pick_inst.instance_id).is_some());
+        let missing = dock.resolve_active(&inv, reg);
+        assert_eq!(missing.status, DockSlotStatus::MissingInstance);
+        assert_eq!(missing.available_count, 0);
+        assert!((dock.active_mining_speed(&inv, reg) - 1.0).abs() < 1e-6);
+
+        // 空槽或持有方块时按 1.0x 挖掘。
+        dock.select(0);
+        assert!((dock.active_mining_speed(&inv, reg) - 1.0).abs() < 1e-6);
+        dock.select(7);
+        assert_eq!(dock.resolve_active(&inv, reg).status, DockSlotStatus::Empty);
+        assert!((dock.active_mining_speed(&inv, reg) - 1.0).abs() < 1e-6);
+
+        // 4. 解绑 Dock 槽绝不删除或修改背包物品。
+        assert!(dock.unbind(0).is_some());
+        assert_eq!(
+            dock.resolve_slot(0, &inv, reg).status,
+            DockSlotStatus::Empty
+        );
+        assert_eq!(inv.total_count("core:rock"), 25);
+        assert_eq!(dock.resolve_slot(1, &inv, reg).available_count, 25);
+
+        // 5. 自动绑定默认引用：已有引用不覆盖，有空槽才填；cycle 正反环绕正确。
+        assert_eq!(dock.auto_bind_default("core:rock", None, reg), None);
+        assert_eq!(inv.add_item("core:sand", 4, reg), 0);
+        assert_eq!(dock.auto_bind_default("core:sand", None, reg), Some(0));
+        dock.select(0);
+        dock.cycle(-1);
+        assert_eq!(dock.active_slot(), DEFAULT_DOCK_SLOTS - 1);
+        dock.cycle(1);
+        assert_eq!(dock.active_slot(), 0);
+    }
+
+    #[test]
+    fn shape_expansion_outward_invariants_and_atomic_placement_transaction() {
+        let reg = ContentRegistry::builtin_core();
+
+        // 1. 验证四种形状尺寸、旋转差异及绝对外侧生长不变量 (v - anchor)·n >= 0。
+        let anchor = [10, 20, 30];
+        for normal in [
+            [0.0_f32, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+        ] {
+            let n = dominant_normal_step(normal);
+            for (shape, size, expected_len) in [
+                (PlacementShape::Single, 3, 1_usize),
+                (PlacementShape::Wall, 2, 4),
+                (PlacementShape::Wall, 3, 9),
+                (PlacementShape::Slab, 2, 4),
+                (PlacementShape::Slab, 3, 9),
+                (PlacementShape::Sphere, 1, 7),
+                (PlacementShape::Sphere, 2, 33),
+                (PlacementShape::Sphere, 3, 123),
+            ] {
+                let mut rot_sets = Vec::new();
+                for rot in 0..4 {
+                    let ctx = PlacementContext::new(MaterialForm::Block, shape, size, rot);
+                    let vox = generate_shape_voxels(anchor, normal, ctx);
+                    assert_eq!(vox.len(), expected_len);
+                    let unique: HashSet<[i64; 3]> = vox.iter().copied().collect();
+                    assert_eq!(unique.len(), vox.len());
+                    assert!(unique.contains(&anchor));
+                    for v in &vox {
+                        let dot = (v[0] - anchor[0]) * n[0]
+                            + (v[1] - anchor[1]) * n[1]
+                            + (v[2] - anchor[2]) * n[2];
+                        assert!(
+                            dot >= 0,
+                            "shape {shape:?} poked into wall along {n:?}: {v:?}"
+                        );
+                    }
+                    rot_sets.push(unique);
+                }
+                if shape == PlacementShape::Wall && size >= 2 {
+                    assert_ne!(rot_sets[0], rot_sets[1]);
+                    assert_ne!(rot_sets[0], rot_sets[2]);
+                }
+            }
+        }
+
+        // 2. 真地形流式世界验证：自然 Sphere 不覆写原山坡实体、离散成本 1:1 精确扣料、缺料零修改。
+        let mut streamer = setup_l0_streamer();
+        let grass_id = reg.natural_id_by_name("core:grass").unwrap();
+        let rock_id = reg.natural_id_by_name("core:rock").unwrap();
+        let brick_id = reg.block_id_by_name("core:brick").unwrap();
+
+        let (picked, hit_normal) = (0..32)
+            .filter_map(|ix| {
+                let rx = (ix as f32 + 0.5) * VOXEL_SIZE_METERS;
+                let hit = streamer
+                    .collider()
+                    .raycast([rx, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)?;
+                let p = streamer.pick_natural_break_and_place(hit.point_m, hit.normal)?;
+                let s = sample_at(streamer.chunks(), p.break_coord)?;
+                (s.natural.material() == grass_id).then_some((p, hit.normal))
+            })
+            .next()
+            .expect("地形中必须存在草坡采样点");
+
+        let break_cc = ChunkCoord::from_world_voxel(
+            picked.break_coord[0],
+            picked.break_coord[1],
+            picked.break_coord[2],
+        );
+        let original_solid = solid_natural_snapshot(streamer.chunk(break_cc).unwrap());
+        let original_set: HashSet<ChunkIndex> = original_solid.iter().map(|&(i, _)| i).collect();
+
+        // 在紧邻 place_coord 旁构造一个已存在的实心块，验证预览与提交严禁覆写原实体！
+        let sphere_req = PlacementRequest {
+            item_id: "core:rock".to_owned(),
+            anchor: picked.place_coord,
+            place_normal: hit_normal,
+            context: PlacementContext::new(MaterialForm::Natural, PlacementShape::Sphere, 1, 0),
+        };
+        let preview = preview_placement(streamer.chunks(), None, reg, &sphere_req);
+        assert!(preview.cost >= 1 && preview.cost <= 7);
+        assert_eq!(preview.cost as usize, preview.effective_voxels.len());
+        for &v in &preview.effective_voxels {
+            let s = sample_at(streamer.chunks(), v).unwrap();
+            assert!(!s.natural.is_inside() && s.block == BLOCK_AIR);
+        }
+
+        // 库存比 preview.cost 少 1 -> 严格拒绝，世界 0 改、库存 0 扣。
+        let mut inv = SpatialInventory::default();
+        if preview.cost > 1 {
+            assert_eq!(inv.add_item("core:rock", preview.cost - 1, reg), 0);
+            let denied = execute_placement_transaction(
+                &mut inv,
+                PlayMode::Survival,
+                &mut streamer,
+                None,
+                reg,
+                &sphere_req,
+            );
+            assert!(matches!(
+                denied,
+                PlacementOutcome::InsufficientResources { needed, available }
+                if needed == preview.cost && available == preview.cost - 1
+            ));
+            assert_eq!(inv.total_count("core:rock"), preview.cost - 1);
+            assert_eq!(
+                solid_natural_snapshot(streamer.chunk(break_cc).unwrap()),
+                original_solid
+            );
+            assert_eq!(inv.add_item("core:rock", 6, reg), 0);
+        } else {
+            assert_eq!(inv.add_item("core:rock", 5, reg), 0);
+        }
+
+        let before_count = inv.total_count("core:rock");
+        let placed = execute_placement_transaction(
+            &mut inv,
+            PlayMode::Survival,
+            &mut streamer,
+            None,
+            reg,
+            &sphere_req,
+        );
+        match placed {
+            PlacementOutcome::Placed {
+                voxels_placed,
+                consumed,
+                edit_outcome,
+            } => {
+                assert_eq!(voxels_placed, preview.cost);
+                assert_eq!(consumed, preview.cost);
+                assert_eq!(edit_outcome.modified_voxels, preview.cost as usize);
+                assert!(!edit_outcome.updated_meshes.is_empty());
+            }
+            other => panic!("unexpected placement outcome: {other:?}"),
+        }
+        assert_eq!(inv.total_count("core:rock"), before_count - preview.cost);
+
+        // 原有草坡实体格点 100% 零变化，仅新增空气格变为实心 Rock。
+        for (idx, nat) in original_solid {
+            assert_eq!(streamer.chunk(break_cc).unwrap().get(idx).natural, nat);
+        }
+        for &v in &preview.effective_voxels {
+            let s = sample_at(streamer.chunks(), v).unwrap();
+            assert!(s.natural.is_inside());
+            assert_eq!(s.natural.material(), rock_id);
+        }
+        let after_solid = solid_natural_snapshot(streamer.chunk(break_cc).unwrap());
+        let expected_added = preview
+            .effective_voxels
+            .iter()
+            .filter(|v| ChunkCoord::from_world_voxel(v[0], v[1], v[2]) == break_cc)
+            .count();
+        assert_eq!(after_solid.len(), original_set.len() + expected_added);
+
+        // 3. 硬方块 Wall 玩家碰撞防自卡 + 能力校验（core:brick 不支持 Natural、core:stone_pick 不可放置）。
+        let wall_anchor = [
+            picked.place_coord[0] + 4,
+            picked.place_coord[1] + 8,
+            picked.place_coord[2],
+        ];
+        let block_wall_req = PlacementRequest {
+            item_id: "core:brick".to_owned(),
+            anchor: wall_anchor,
+            place_normal: [0.0, 1.0, 0.0],
+            context: PlacementContext::new(MaterialForm::Block, PlacementShape::Wall, 2, 0),
+        };
+        let char_feet = [
+            wall_anchor[0] as f32 * VOXEL_SIZE_METERS + 0.10,
+            wall_anchor[1] as f32 * VOXEL_SIZE_METERS,
+            wall_anchor[2] as f32 * VOXEL_SIZE_METERS + 0.25,
+        ];
+        let aabb = PlayerAabb::from_character(&CharacterState::new(char_feet));
+        let wall_preview = preview_placement(streamer.chunks(), Some(aabb), reg, &block_wall_req);
+        // 玩家站立在 wall_anchor 处挡住了 2 格高度，仅剩右侧 2 格有效！
+        assert_eq!(wall_preview.cost, 2);
+        assert_eq!(inv.add_item("core:brick", 2, reg), 0);
+        assert!(matches!(
+            execute_placement_transaction(
+                &mut inv,
+                PlayMode::Survival,
+                &mut streamer,
+                Some(aabb),
+                reg,
+                &block_wall_req,
+            ),
+            PlacementOutcome::Placed {
+                voxels_placed: 2,
+                consumed: 2,
+                ..
+            }
+        ));
+        assert_eq!(inv.total_count("core:brick"), 0);
+        for &v in &wall_preview.effective_voxels {
+            assert_eq!(sample_at(streamer.chunks(), v).unwrap().block, brick_id);
+        }
+
+        let unsupported_req = PlacementRequest {
+            item_id: "core:brick".to_owned(),
+            anchor: wall_anchor,
+            place_normal: [0.0, 1.0, 0.0],
+            context: PlacementContext::new(MaterialForm::Natural, PlacementShape::Single, 1, 0),
+        };
+        assert!(matches!(
+            execute_placement_transaction(
+                &mut inv,
+                PlayMode::Creative,
+                &mut streamer,
+                None,
+                reg,
+                &unsupported_req
+            ),
+            PlacementOutcome::UnsupportedSurface
+        ));
+        let tool_req = PlacementRequest {
+            item_id: "core:stone_pick".to_owned(),
+            anchor: wall_anchor,
+            place_normal: [0.0, 1.0, 0.0],
+            context: PlacementContext::default(),
+        };
+        assert!(matches!(
+            execute_placement_transaction(
+                &mut inv,
+                PlayMode::Creative,
+                &mut streamer,
+                None,
+                reg,
+                &tool_req
+            ),
+            PlacementOutcome::UnsupportedSurface
+        ));
+        // Creative 下 Slab 放置多格不消耗库存且精确写入 4 格。
+        let slab_anchor = [wall_anchor[0] + 6, wall_anchor[1], wall_anchor[2]];
+        let slab_req = PlacementRequest {
+            item_id: "core:rock".to_owned(),
+            anchor: slab_anchor,
+            place_normal: [0.0, 1.0, 0.0],
+            context: PlacementContext::new(MaterialForm::Natural, PlacementShape::Slab, 2, 0),
+        };
+        let rock_before = inv.total_count("core:rock");
+        assert!(matches!(
+            execute_placement_transaction(
+                &mut inv,
+                PlayMode::Creative,
+                &mut streamer,
+                None,
+                reg,
+                &slab_req
+            ),
+            PlacementOutcome::Placed {
+                voxels_placed: 4,
+                consumed: 0,
+                ..
+            }
+        ));
+        assert_eq!(inv.total_count("core:rock"), rock_before);
+    }
+
+    #[test]
+    fn player_toml_persists_dock_presets_and_keeps_m63a_backward_compatibility() {
+        let reg = ContentRegistry::builtin_core();
+
+        // 1. M6.3a 无 dock 字段的 player.toml 必须优雅初始化 8 空槽 Dock。
+        let legacy_m63a_toml = r#"
+play_mode = "survival"
+width = 10
+height = 8
+next_instance_id = 2
+
+[[instances]]
+instance_id = 1
+item_id = "core:rock"
+count = 15
+x = 0
+y = 0
+rotated = false
+"#;
+        let legacy = PlayerProfile::from_toml_str(legacy_m63a_toml, reg).expect("M6.3a compat");
+        assert_eq!(legacy.dock, QuickAccessBar::default());
+        assert_eq!(legacy.inventory.total_count("core:rock"), 15);
+
+        // 2. 完整写入多种 Dock 引用与独立预设后落盘往返完全一致。
+        let dir = std::env::temp_dir().join(format!("verdantor_dock_toml_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut profile = PlayerProfile::default();
+        profile.inventory.add_item("core:rock", 40, reg);
+        profile.inventory.add_item("core:stone_pick", 1, reg);
+        let pick_id = profile
+            .inventory
+            .instances()
+            .iter()
+            .find(|i| i.item_id == "core:stone_pick")
+            .unwrap()
+            .instance_id;
+        assert!(profile.dock.bind_type(
+            0,
+            "core:rock",
+            PlacementContext::new(MaterialForm::Natural, PlacementShape::Sphere, 2, 0),
+        ));
+        assert!(profile.dock.bind_type(
+            3,
+            "core:rock",
+            PlacementContext::new(MaterialForm::Block, PlacementShape::Wall, 3, 2),
+        ));
+        assert!(profile.dock.bind_instance(
+            5,
+            pick_id,
+            "core:stone_pick",
+            PlacementContext::default(),
+        ));
+        assert!(profile.dock.select(3));
+
+        save_player_profile(&dir, &profile).expect("save with dock");
+        let reloaded = load_player_profile(&dir, reg).expect("reload with dock");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(reloaded, profile);
+
+        // 3. 损坏/越界/重复 dock TOML 必须拒绝。
+        let bad_dock = r#"
+play_mode = "survival"
+width = 10
+height = 8
+next_instance_id = 1
+
+[dock]
+active_slot = 8
+"#;
+        assert!(PlayerProfile::from_toml_str(bad_dock, reg).is_err());
+    }
+}

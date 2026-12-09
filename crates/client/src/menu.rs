@@ -61,6 +61,7 @@ pub enum UiPage {
     PauseMain,
     Settings,
     Inventory,
+    ItemContext,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -204,10 +205,12 @@ impl PauseMenuState {
         }
         self.mode = match next {
             UiPage::TitleMain | UiPage::TitleNewWorld => GameMode::Title,
-            UiPage::PauseMain | UiPage::Inventory => GameMode::Paused,
+            UiPage::PauseMain | UiPage::Inventory | UiPage::ItemContext => GameMode::Paused,
             UiPage::Settings => match self.settings_return {
                 UiPage::TitleMain | UiPage::TitleNewWorld => GameMode::Title,
-                UiPage::PauseMain | UiPage::Settings | UiPage::Inventory => GameMode::Paused,
+                UiPage::PauseMain | UiPage::Settings | UiPage::Inventory | UiPage::ItemContext => {
+                    GameMode::Paused
+                }
             },
         };
         self.page = next;
@@ -247,7 +250,7 @@ impl PauseMenuState {
                 self.goto_page(UiPage::PauseMain, left_held);
                 true
             }
-            Some(UiPage::PauseMain | UiPage::Inventory) => {
+            Some(UiPage::PauseMain | UiPage::Inventory | UiPage::ItemContext) => {
                 if window.is_some() {
                     self.enter_playing(cam_state, window, left_held);
                     true
@@ -392,6 +395,7 @@ enum MenuTextSlot {
 pub(crate) enum MenuStep {
     HandleMenu,
     HandleTitle,
+    HandleDock,
     HandleInventory,
     Sync,
 }
@@ -412,6 +416,7 @@ impl Plugin for MenuPlugin {
                 (
                     MenuStep::HandleMenu,
                     MenuStep::HandleTitle,
+                    MenuStep::HandleDock,
                     MenuStep::HandleInventory,
                     MenuStep::Sync,
                 )
@@ -968,7 +973,9 @@ const fn menu_action_visible(
             | MenuAction::SaveAndTitle
             | MenuAction::SaveAndQuit => false,
         },
-        UiPage::TitleMain | UiPage::TitleNewWorld | UiPage::Inventory => false,
+        UiPage::TitleMain | UiPage::TitleNewWorld | UiPage::Inventory | UiPage::ItemContext => {
+            false
+        }
     }
 }
 
@@ -1051,6 +1058,14 @@ fn drive_pause_menu(
             if menu.is_playing() && has_active_world {
                 menu.goto_page(UiPage::Inventory, left_held);
             } else if menu.active_page() == Some(UiPage::Inventory) {
+                let mut win = primary.single_mut().ok();
+                let win_ref = win.as_mut().map(|(w, _)| &mut **w);
+                let _ = menu.navigate_back(&mut cam_state, win_ref, left_held);
+            }
+        } else if keys.just_pressed(KeyCode::KeyC) {
+            if menu.is_playing() && has_active_world {
+                menu.goto_page(UiPage::ItemContext, left_held);
+            } else if menu.active_page() == Some(UiPage::ItemContext) {
                 let mut win = primary.single_mut().ok();
                 let win_ref = win.as_mut().map(|(w, _)| &mut **w);
                 let _ = menu.navigate_back(&mut cam_state, win_ref, left_held);
@@ -1703,8 +1718,15 @@ mod tests {
         assert_eq!(cam_after.rotation, initial_cam.rotation);
 
         assert_eq!(app.world().resource::<PlayerState>().mode, MoveMode::Fly);
+        assert_eq!(
+            app.world()
+                .resource::<PlayerInventory>()
+                .profile
+                .dock
+                .active_slot(),
+            0
+        );
         let edit_state = app.world().resource::<EditState>();
-        assert_eq!(edit_state.selected_index, 0);
         assert_eq!(edit_state.mining.progress, 0.0);
         assert!(edit_state.last_edit_ms.is_none());
         let crosshair_vis = *app
