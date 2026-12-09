@@ -4,6 +4,8 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::text::FontSize;
 
+use world::{DockSlotStatus, MaterialForm, PlacementShape};
+
 use crate::camera::{CameraState, ClientStep, FlyCamera, ViewConfig};
 use crate::editing::EditState;
 use crate::inventory_ui::PlayerInventory;
@@ -98,6 +100,7 @@ fn update_hud(
     sources: HudSources,
     mut hud: ResMut<HudState>,
     mut was_in_title: Local<bool>,
+    mut prev_shortage: Local<Option<(u32, u32)>>,
     mut panel_vis: Single<&mut Visibility, With<HudPanel>>,
     mut text: Single<&mut Text, With<HudText>>,
 ) {
@@ -143,6 +146,13 @@ fn update_hud(
         if hud.visible {
             hud.force_refresh = true;
             hud.timer.reset();
+        }
+    }
+
+    if *prev_shortage != sources.edit.preview_shortage {
+        *prev_shortage = sources.edit.preview_shortage;
+        if hud.visible {
+            hud.force_refresh = true;
         }
     }
 
@@ -202,20 +212,57 @@ fn update_hud(
     } else {
         "Survival"
     };
-    let held_qty = match (sources.inventory.as_deref(), sources.edit.selected_entry()) {
-        (Some(inv), _) if inv.is_creative() => "INF".to_owned(),
-        (Some(inv), Some(entry)) => {
-            format!("x{}", inv.profile.inventory.total_count(&entry.item_id))
+    let (held_label, held_qty) = match sources.inventory.as_deref() {
+        Some(inv) => {
+            let resolved = inv
+                .profile
+                .dock
+                .resolve_active(&inv.profile.inventory, sources.edit.registry());
+            let label = match (resolved.item_def, resolved.entry) {
+                (Some(def), Some(entry)) => {
+                    if let Some(mine) = def.mine {
+                        format!("{} [Tool {:.1}x]", def.display_name, mine.speed_multiplier)
+                    } else {
+                        let surf = match entry.context.surface {
+                            MaterialForm::Natural => "Nat",
+                            MaterialForm::Block => "Blk",
+                        };
+                        let shape = match entry.context.shape {
+                            PlacementShape::Single => "1x1".to_owned(),
+                            PlacementShape::Wall => {
+                                format!("Wall{}", entry.context.effective_size())
+                            }
+                            PlacementShape::Slab => {
+                                format!("Slab{}", entry.context.effective_size())
+                            }
+                            PlacementShape::Sphere => {
+                                format!("Sph{}", entry.context.effective_size())
+                            }
+                        };
+                        format!("{} [{surf} {shape}]", def.display_name)
+                    }
+                }
+                _ => "Empty".to_owned(),
+            };
+            let qty = if resolved.status == DockSlotStatus::Empty {
+                "--".to_owned()
+            } else if resolved.status == DockSlotStatus::MissingInstance {
+                "MISS".to_owned()
+            } else if inv.is_creative() {
+                "INF".to_owned()
+            } else if let Some((needed, available)) = sources.edit.preview_shortage {
+                format!("Need x{needed} (Have x{available})")
+            } else {
+                format!("x{}", resolved.available_count)
+            };
+            (label, qty)
         }
-        _ => "x0".to_owned(),
+        None => ("Empty".to_owned(), "--".to_owned()),
     };
     let _ = writeln!(
         hud.buffer,
-        "Pos: ({:.1}, {:.1}, {:.1}) | Mode: {play_mode_str} ({move_str}) | Held: {} ({held_qty})",
-        pos[0],
-        pos[1],
-        pos[2],
-        sources.edit.held_label(),
+        "Pos: ({:.1}, {:.1}, {:.1}) | Mode: {play_mode_str} ({move_str}) | Held: {held_label} ({held_qty})",
+        pos[0], pos[1], pos[2],
     );
 
     let _ = writeln!(
@@ -246,7 +293,7 @@ fn update_hud(
 
     let _ = write!(
         hud.buffer,
-        "Keys: [F3] HUD | [E] Bag | [F] Walk/Fly | [LMB] Break | [RMB] Place | [1-9/Wheel] Select | [Esc] Pause"
+        "Keys: [F3] HUD | [E] Bag | [C] Context | [R] Rotate | [1-8/Wheel] Dock | [Esc] Pause"
     );
     text.0.clone_from(&hud.buffer);
 }

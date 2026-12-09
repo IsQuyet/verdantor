@@ -5,10 +5,11 @@ use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
-use voxel::{BlockId, CHUNK_EDGE, ChunkCoord, LocalPos, NaturalId};
+use voxel::{CHUNK_EDGE, ChunkCoord, LocalPos};
 use world::{
-    BLOCK_AIR, CHARACTER_RADIUS, CharacterState, ContentRegistry, MaterialForm, MinedVoxel,
-    PickedVoxel, VOXEL_SIZE_METERS, WorldStreamer,
+    BLOCK_AIR, ContentRegistry, DockSlotStatus, MaterialForm, MinedVoxel, PickedVoxel,
+    PlacementOutcome, PlacementPreview, PlacementRequest, PlayerAabb, VOXEL_SIZE_METERS,
+    WorldStreamer, execute_placement_transaction, preview_placement,
 };
 
 use crate::camera::{CameraState, ClientStep, FlyCamera};
@@ -22,7 +23,7 @@ const MAX_REACH_METERS: f32 = 12.0;
 const MINING_COOLDOWN_SECS: f32 = 0.12;
 const CREATIVE_MINING_DURATION_SECS: f32 = 0.08;
 
-const NUMBER_KEYS: [KeyCode; 9] = [
+const DOCK_KEYS: [KeyCode; 8] = [
     KeyCode::Digit1,
     KeyCode::Digit2,
     KeyCode::Digit3,
@@ -31,19 +32,7 @@ const NUMBER_KEYS: [KeyCode; 9] = [
     KeyCode::Digit6,
     KeyCode::Digit7,
     KeyCode::Digit8,
-    KeyCode::Digit9,
 ];
-
-/// 统一可放置体素条目（同时涵盖硬方块与自然形态，供快捷选择与建造复用）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlaceableEntry {
-    pub item_id: String,
-    pub material_index: usize,
-    pub form: MaterialForm,
-    pub display_name: String,
-    pub block_id: Option<BlockId>,
-    pub natural_id: Option<NaturalId>,
-}
 
 /// 左键按 `hardness` 推进挖掘进度的轻量状态机。
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -108,63 +97,39 @@ pub fn survival_mining_duration_secs(hardness: f32, speed_multiplier: f32) -> f3
 
 #[derive(Resource)]
 pub struct EditState {
-    pub selected_index: usize,
     pub mining: MiningState,
     pub last_edit_ms: Option<f64>,
     pub last_edit_voxels: usize,
     pub last_mined: Option<MinedVoxel>,
+    pub preview_shortage: Option<(u32, u32)>,
     registry: Arc<ContentRegistry>,
-    placeables: Vec<PlaceableEntry>,
 }
 
 impl EditState {
     #[must_use]
     pub fn from_registry(registry: Arc<ContentRegistry>) -> Self {
-        let placeables = build_placeable_entries(&registry);
         Self {
-            selected_index: 0,
             mining: MiningState::default(),
             last_edit_ms: None,
             last_edit_voxels: 0,
             last_mined: None,
+            preview_shortage: None,
             registry,
-            placeables,
         }
     }
 
     pub(crate) fn set_registry(&mut self, registry: Arc<ContentRegistry>) {
-        self.placeables = build_placeable_entries(&registry);
         self.registry = registry;
-        self.selected_index = 0;
         self.mining = MiningState::default();
         self.last_edit_ms = None;
         self.last_edit_voxels = 0;
         self.last_mined = None;
+        self.preview_shortage = None;
     }
 
     #[must_use]
     pub fn registry(&self) -> &Arc<ContentRegistry> {
         &self.registry
-    }
-
-    #[must_use]
-    pub fn placeables(&self) -> &[PlaceableEntry] {
-        &self.placeables
-    }
-
-    #[must_use]
-    pub fn selected_entry(&self) -> Option<&PlaceableEntry> {
-        if self.placeables.is_empty() {
-            None
-        } else {
-            Some(&self.placeables[self.selected_index % self.placeables.len()])
-        }
-    }
-
-    #[must_use]
-    pub fn held_label(&self) -> &str {
-        self.selected_entry()
-            .map_or("None", |e| e.display_name.as_str())
     }
 
     fn target_hardness(&self, streamer: &WorldStreamer, picked: PickedVoxel) -> Option<f32> {
@@ -186,43 +151,6 @@ impl EditState {
         };
         def.diggable.then_some(def.hardness)
     }
-}
-
-fn build_placeable_entries(registry: &ContentRegistry) -> Vec<PlaceableEntry> {
-    let mut entries = Vec::with_capacity(registry.materials().len());
-    for def in registry.placeable_blocks() {
-        let display_name = if def.has_natural {
-            format!("{} [Block]", def.display_name)
-        } else {
-            def.display_name.clone()
-        };
-        entries.push(PlaceableEntry {
-            item_id: def.id.clone(),
-            material_index: usize::from(def.slot),
-            form: MaterialForm::Block,
-            display_name,
-            block_id: def.block_id,
-            natural_id: None,
-        });
-    }
-
-    let mut naturals: Vec<_> = registry
-        .materials()
-        .iter()
-        .filter(|d| d.has_natural && d.natural_id.is_some())
-        .collect();
-    naturals.sort_unstable_by_key(|d| d.natural_id.map_or(0, |id| id.0));
-    for def in naturals {
-        entries.push(PlaceableEntry {
-            item_id: def.id.clone(),
-            material_index: usize::from(def.slot),
-            form: MaterialForm::Natural,
-            display_name: format!("{} [Natural]", def.display_name),
-            block_id: None,
-            natural_id: def.natural_id,
-        });
-    }
-    entries
 }
 
 impl Default for EditState {
@@ -385,36 +313,37 @@ fn handle_editing(
     }
     if !active {
         edit_state.mining.reset();
+        edit_state.preview_shortage = None;
         sync_mining_bar(0.0, false, &mut ui);
         input.wheel.clear();
         return;
     }
     let Some(streamer) = streamer_host.streamer.as_mut() else {
         edit_state.mining.reset();
+        edit_state.preview_shortage = None;
         sync_mining_bar(0.0, false, &mut ui);
         input.wheel.clear();
         return;
     };
 
     let keys = &input.keys;
-    let palette_len = edit_state.placeables().len();
-    if palette_len > 0 {
-        for (idx, &key) in NUMBER_KEYS.iter().enumerate() {
-            if idx < palette_len && keys.just_pressed(key) {
-                edit_state.selected_index = idx;
-                break;
-            }
+    for (idx, &key) in DOCK_KEYS.iter().enumerate() {
+        if keys.just_pressed(key) {
+            let _ = input.inventory.profile.dock.select(idx);
+            break;
         }
-        for ev in input.wheel.read() {
-            if ev.y > 0.0 {
-                edit_state.selected_index = (edit_state.selected_index + 1) % palette_len;
-            } else if ev.y < 0.0 {
-                edit_state.selected_index =
-                    (edit_state.selected_index + palette_len - 1) % palette_len;
-            }
+    }
+    for ev in input.wheel.read() {
+        if ev.y > 0.0 {
+            input.inventory.profile.dock.cycle(1);
+        } else if ev.y < 0.0 {
+            input.inventory.profile.dock.cycle(-1);
         }
-    } else {
-        input.wheel.clear();
+    }
+    if keys.just_pressed(KeyCode::KeyR)
+        && let Some(entry) = input.inventory.profile.dock.active_entry_mut()
+    {
+        entry.context.rotate_cw();
     }
 
     let origin_m = input.cam_state.world_meters_f32(input.camera.translation);
@@ -424,16 +353,18 @@ fn handle_editing(
         [forward.x, forward.y, forward.z],
         MAX_REACH_METERS,
     );
-    let picked = hit.and_then(|h| streamer.pick_natural_break_and_place(h.point_m, h.normal));
+    let picked = hit.and_then(|h| {
+        streamer
+            .pick_natural_break_and_place(h.point_m, h.normal)
+            .map(|p| (h.normal, p))
+    });
 
-    let Some(target) = picked else {
+    let Some((hit_normal, target)) = picked else {
         edit_state.mining.reset();
+        edit_state.preview_shortage = None;
         sync_mining_bar(0.0, false, &mut ui);
         return;
     };
-
-    let blocked_by_player = input.player.mode == MoveMode::Walk
-        && voxel_overlaps_capsule(target.place_coord, &input.player.character);
 
     let await_release = input
         .menu
@@ -451,12 +382,52 @@ fn handle_editing(
             let speed = input
                 .inventory
                 .profile
-                .inventory
-                .best_mining_speed(&edit_state.registry);
+                .dock
+                .active_mining_speed(&input.inventory.profile.inventory, &edit_state.registry);
             survival_mining_duration_secs(h, speed)
         }
     });
     let lmb_held = can_interact && input.mouse_buttons.pressed(MouseButton::Left);
+
+    let player_aabb_opt = (input.player.mode == MoveMode::Walk)
+        .then(|| PlayerAabb::from_character(&input.player.character));
+    let play_mode = input.inventory.profile.play_mode;
+    let place_info = {
+        let resolved = input
+            .inventory
+            .profile
+            .dock
+            .resolve_active(&input.inventory.profile.inventory, &edit_state.registry);
+        resolved.entry.and_then(|entry| {
+            let def = resolved.item_def?;
+            if resolved.status == DockSlotStatus::MissingInstance
+                || !def
+                    .place
+                    .as_ref()
+                    .is_some_and(|p| p.supports(entry.context.surface))
+            {
+                return None;
+            }
+            let req = PlacementRequest {
+                item_id: entry.target.item_id().to_owned(),
+                anchor: target.place_coord,
+                place_normal: hit_normal,
+                context: entry.context,
+            };
+            let preview = preview_placement(
+                streamer.chunks(),
+                player_aabb_opt,
+                &edit_state.registry,
+                &req,
+            );
+            let insufficient = !is_creative && preview.cost > resolved.available_count;
+            Some((req, preview, insufficient, resolved.available_count))
+        })
+    };
+    edit_state.preview_shortage = place_info
+        .as_ref()
+        .filter(|(_, prev, insuff, _)| *insuff && prev.cost > 0)
+        .map(|(_, prev, _, avail)| (prev.cost, *avail));
 
     let start = Instant::now();
     let should_break = edit_state.mining.step_with_duration(
@@ -476,6 +447,11 @@ fn handle_editing(
                 && let Some(mat) = reg.material(m.material_index as u16)
             {
                 let _ = input.inventory.profile.inventory.add_item(&mat.id, 1, &reg);
+                let _ = input
+                    .inventory
+                    .profile
+                    .dock
+                    .auto_bind_default(&mat.id, None, &reg);
             }
             sync.apply_edit_meshes_immediately(
                 streamer,
@@ -491,42 +467,39 @@ fn handle_editing(
         }
     } else if can_interact
         && input.mouse_buttons.just_pressed(MouseButton::Right)
-        && !blocked_by_player
-        && let Some(entry) = edit_state.selected_entry().cloned()
-        && (is_creative
-            || input
-                .inventory
-                .profile
-                .inventory
-                .total_count(&entry.item_id)
-                >= 1)
+        && let Some((req, _, _, _)) = place_info.as_ref()
     {
-        let outcome = match entry.form {
-            MaterialForm::Block => entry.block_id.map_or_else(Default::default, |id| {
-                streamer.edit_block(target.place_coord, id)
-            }),
-            MaterialForm::Natural => entry.natural_id.map_or_else(Default::default, |id| {
-                streamer.place_natural_voxel(target.place_coord, id)
-            }),
-        };
-        if outcome.modified_voxels > 0 {
-            if !is_creative {
-                let _ = input
-                    .inventory
-                    .profile
-                    .inventory
-                    .consume_item(&entry.item_id, 1);
+        let reg = Arc::clone(&edit_state.registry);
+        match execute_placement_transaction(
+            &mut input.inventory.profile.inventory,
+            play_mode,
+            streamer,
+            player_aabb_opt,
+            &reg,
+            req,
+        ) {
+            PlacementOutcome::Placed {
+                voxels_placed,
+                edit_outcome,
+                ..
+            } => {
+                sync.apply_edit_meshes_immediately(
+                    streamer,
+                    &edit_outcome.updated_meshes,
+                    &mut commands,
+                    &mut meshes,
+                    &shared_mat,
+                    input.cam_state.anchor,
+                );
+                edit_state.last_edit_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+                edit_state.last_edit_voxels = voxels_placed as usize;
             }
-            sync.apply_edit_meshes_immediately(
-                streamer,
-                &outcome.updated_meshes,
-                &mut commands,
-                &mut meshes,
-                &shared_mat,
-                input.cam_state.anchor,
-            );
-            edit_state.last_edit_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
-            edit_state.last_edit_voxels = outcome.modified_voxels;
+            PlacementOutcome::InsufficientResources { needed, available } => {
+                edit_state.preview_shortage = Some((needed, available));
+            }
+            PlacementOutcome::NothingToPlace
+            | PlacementOutcome::InvalidItem
+            | PlacementOutcome::UnsupportedSurface => {}
         }
     }
 
@@ -541,7 +514,9 @@ fn handle_editing(
         input.cam_state.anchor,
         target,
         bar_progress,
-        blocked_by_player,
+        place_info
+            .as_ref()
+            .map(|(req, prev, insuff, _)| (req.context.surface, prev, *insuff)),
     );
 }
 
@@ -574,7 +549,7 @@ fn draw_selection_gizmos(
     anchor: ChunkCoord,
     target: PickedVoxel,
     progress: f32,
-    blocked_by_player: bool,
+    preview_opt: Option<(MaterialForm, &PlacementPreview, bool)>,
 ) {
     let t = progress.clamp(0.0, 1.0);
     let break_center = voxel_local_center(anchor, target.break_coord);
@@ -592,17 +567,6 @@ fn draw_selection_gizmos(
                 .with_scale(Vec3::splat(VOXEL_SIZE_METERS + 0.008)),
             break_color,
         );
-        let delta = Vec3::new(
-            (target.place_coord[0] - target.break_coord[0]) as f32,
-            (target.place_coord[1] - target.break_coord[1]) as f32,
-            (target.place_coord[2] - target.break_coord[2]) as f32,
-        );
-        let face_color = if blocked_by_player {
-            Color::srgba(0.95, 0.24, 0.22, 0.65)
-        } else {
-            Color::srgba(0.32, 0.92, 0.62, 0.42)
-        };
-        draw_face_hint(gizmos, break_center, delta, face_color);
     } else {
         let break_color = Color::srgba(
             0.86 + 0.14 * t,
@@ -617,12 +581,44 @@ fn draw_selection_gizmos(
             VOXEL_SIZE_METERS * 0.22,
             break_color,
         );
-        let place_color = if blocked_by_player {
-            Color::srgba(0.95, 0.24, 0.22, 0.80)
+    }
+
+    if let Some((surface, preview, insufficient)) = preview_opt {
+        let color = if insufficient {
+            Color::srgba(0.96, 0.22, 0.20, 0.90)
         } else {
-            Color::srgba(0.35, 0.95, 0.65, 0.52)
+            Color::srgba(0.32, 0.92, 0.62, 0.65)
         };
-        draw_place_cross(gizmos, place_center, VOXEL_SIZE_METERS * 0.16, place_color);
+        if preview.effective_voxels.is_empty() {
+            draw_place_cross(
+                gizmos,
+                place_center,
+                VOXEL_SIZE_METERS * 0.18,
+                Color::srgba(0.96, 0.22, 0.20, 0.85),
+            );
+            return;
+        }
+        for &v in &preview.effective_voxels {
+            let center = voxel_local_center(anchor, v);
+            match surface {
+                MaterialForm::Block => {
+                    gizmos.cube(
+                        Transform::from_translation(center)
+                            .with_scale(Vec3::splat(VOXEL_SIZE_METERS + 0.004)),
+                        color,
+                    );
+                }
+                MaterialForm::Natural => {
+                    draw_corner_ticks(
+                        gizmos,
+                        center,
+                        VOXEL_SIZE_METERS * 0.48,
+                        VOXEL_SIZE_METERS * 0.18,
+                        color,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -637,22 +633,6 @@ fn draw_corner_ticks(gizmos: &mut Gizmos, center: Vec3, half: f32, tick: f32, co
             }
         }
     }
-}
-
-fn draw_face_hint(gizmos: &mut Gizmos, break_center: Vec3, delta: Vec3, color: Color) {
-    let dir = delta.normalize_or(Vec3::Y);
-    let center = break_center + dir * (VOXEL_SIZE_METERS * 0.5 + 0.006);
-    let u = if dir.x.abs() > 0.5 { Vec3::Y } else { Vec3::X };
-    let v = dir.cross(u);
-    let r = VOXEL_SIZE_METERS * 0.34;
-    let c0 = center - u * r - v * r;
-    let c1 = center + u * r - v * r;
-    let c2 = center + u * r + v * r;
-    let c3 = center - u * r + v * r;
-    gizmos.line(c0, c1, color);
-    gizmos.line(c1, c2, color);
-    gizmos.line(c2, c3, color);
-    gizmos.line(c3, c0, color);
 }
 
 fn draw_place_cross(gizmos: &mut Gizmos, center: Vec3, radius: f32, color: Color) {
@@ -671,34 +651,6 @@ fn voxel_local_center(anchor: ChunkCoord, voxel: [i64; 3]) -> Vec3 {
     )
 }
 
-fn voxel_overlaps_capsule(voxel: [i64; 3], character: &CharacterState) -> bool {
-    let bmin = [
-        voxel[0] as f32 * VOXEL_SIZE_METERS,
-        voxel[1] as f32 * VOXEL_SIZE_METERS,
-        voxel[2] as f32 * VOXEL_SIZE_METERS,
-    ];
-    let bmax = [
-        bmin[0] + VOXEL_SIZE_METERS,
-        bmin[1] + VOXEL_SIZE_METERS,
-        bmin[2] + VOXEL_SIZE_METERS,
-    ];
-    let (seg_a, seg_b) = character.capsule_segment();
-    let x = seg_a[0];
-    let z = seg_a[2];
-    let cx = x.clamp(bmin[0], bmax[0]);
-    let cz = z.clamp(bmin[2], bmax[2]);
-    let dy = if seg_b[1] < bmin[1] {
-        bmin[1] - seg_b[1]
-    } else if seg_a[1] > bmax[1] {
-        seg_a[1] - bmax[1]
-    } else {
-        0.0
-    };
-    let dx = x - cx;
-    let dz = z - cz;
-    dx * dx + dy * dy + dz * dz < CHARACTER_RADIUS * CHARACTER_RADIUS - 1e-4
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -711,7 +663,11 @@ mod tests {
     use bevy::input::touch::TouchPhase;
     use bevy::window::{CursorOptions, WindowResolution};
     use mesher::decode_block_material;
-    use world::{StreamerConfig, TerrainConfig, TerrainGenerator, WorldStreamer};
+    use voxel::{BlockId, ChunkData, VoxelSample};
+    use world::{
+        CharacterState, PlacementContext, PlacementShape, StreamerConfig, TerrainConfig,
+        TerrainGenerator, WorldStreamer,
+    };
 
     use super::*;
     use crate::camera::{CameraPlugin, CameraState, ViewConfig};
@@ -742,14 +698,34 @@ mod tests {
 
     #[test]
     fn placement_guard_blocks_body_overlap_but_allows_floor_below_feet() {
-        let character = CharacterState::new([8.25, 2.0, 8.25]);
+        let reg = ContentRegistry::builtin_core();
+        let aabb = PlayerAabb::from_character(&CharacterState::new([8.25, 2.0, 8.25]));
+        let mut chunks = std::collections::HashMap::new();
+        chunks.insert(
+            ChunkCoord::new(0, 0, 0),
+            Arc::new(ChunkData::uniform(VoxelSample::AIR)),
+        );
+        let check = |anchor: [i64; 3]| -> u32 {
+            preview_placement(
+                &chunks,
+                Some(aabb),
+                reg,
+                &PlacementRequest {
+                    item_id: "core:brick".to_owned(),
+                    anchor,
+                    place_normal: [0.0, 1.0, 0.0],
+                    context: PlacementContext::default(),
+                },
+            )
+            .cost
+        };
         // 脚底下方紧贴的一格 [16, 3, 16] (y ∈ [1.5, 2.0]) 应允许垫脚放置。
-        assert!(!voxel_overlaps_capsule([16, 3, 16], &character));
+        assert_eq!(check([16, 3, 16]), 1);
         // 脚踝/躯干内部 [16, 4, 16] (y ∈ [2.0, 2.5]) 与 [16, 6, 16] (y ∈ [3.0, 3.5]) 必须禁止自卡。
-        assert!(voxel_overlaps_capsule([16, 4, 16], &character));
-        assert!(voxel_overlaps_capsule([16, 6, 16], &character));
-        // 距离胶囊外侧远处的格允许放置。
-        assert!(!voxel_overlaps_capsule([18, 4, 16], &character));
+        assert_eq!(check([16, 4, 16]), 0);
+        assert_eq!(check([16, 6, 16]), 0);
+        // 距离碰撞体外侧远处的格允许放置。
+        assert_eq!(check([18, 4, 16]), 1);
     }
 
     #[test]
@@ -845,10 +821,33 @@ mod tests {
             ))
             .id();
         app.add_plugins((CameraPlugin, PlayerPlugin, EditingPlugin));
+        let block_id_1 = registry.block_id_by_name("core:grass").unwrap();
         {
             let mut inv = app.world_mut().resource_mut::<PlayerInventory>();
             inv.profile.inventory.add_item("core:copper", 1, &registry);
             inv.profile.inventory.add_item("core:sand", 1, &registry);
+            inv.profile.inventory.add_item("core:rock", 1, &registry);
+            inv.profile.inventory.add_item("core:grass", 1, &registry);
+            let _ = inv.profile.dock.bind_type(
+                7,
+                "core:copper",
+                PlacementContext::new(MaterialForm::Block, PlacementShape::Single, 1, 0),
+            );
+            let _ = inv.profile.dock.bind_type(
+                2,
+                "core:rock",
+                PlacementContext::new(MaterialForm::Block, PlacementShape::Single, 1, 0),
+            );
+            let _ = inv.profile.dock.bind_type(
+                1,
+                "core:sand",
+                PlacementContext::new(MaterialForm::Natural, PlacementShape::Single, 1, 0),
+            );
+            let _ = inv.profile.dock.bind_type(
+                0,
+                "core:grass",
+                PlacementContext::new(MaterialForm::Block, PlacementShape::Single, 1, 0),
+            );
         }
         app.update();
 
@@ -882,7 +881,7 @@ mod tests {
             tf.look_at(Vec3::new(8.25, ground_point[1], 8.25), Vec3::NEG_Z);
         }
 
-        // 选中新增方块 "Copper" (Digit8)；Paused 态下右键不得穿透放置。
+        // 选中新增方块 "Copper" (Digit8 -> Dock 槽 7)；Paused 态下右键不得穿透放置。
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::Digit8);
@@ -892,13 +891,17 @@ mod tests {
             keys.release(KeyCode::Digit8);
             keys.clear();
         }
-        let copper_entry = app
-            .world()
-            .resource::<EditState>()
-            .selected_entry()
-            .unwrap();
-        assert_eq!(copper_entry.block_id, Some(copper_id));
-        assert_eq!(copper_entry.display_name, "Copper");
+        assert_eq!(
+            app.world()
+                .resource::<PlayerInventory>()
+                .profile
+                .dock
+                .active_entry()
+                .unwrap()
+                .target
+                .item_id(),
+            "core:copper"
+        );
 
         app.world_mut().resource_mut::<PauseMenuState>().mode = crate::menu::GameMode::Paused;
         app.world_mut()
@@ -1011,7 +1014,7 @@ mod tests {
             BlockId(0)
         );
 
-        // 统一持有列表：[3]=Rock [Block], 末尾=Sand [Natural] 后滚轮向前循环回到 [1]=Grass [Block]。
+        // 切至 Dock 槽 2 ("core:rock" Block) 后再切槽 1 ("core:sand" Natural)，右键放置自然沙子，最后滚轮环绕到槽 0 (BlockId(1))。
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::Digit3);
@@ -1022,21 +1025,36 @@ mod tests {
             keys.clear();
         }
         assert_eq!(
-            app.world().resource::<EditState>().held_label(),
-            "Rock [Block]"
+            app.world()
+                .resource::<PlayerInventory>()
+                .profile
+                .dock
+                .active_entry()
+                .unwrap()
+                .target
+                .item_id(),
+            "core:rock"
         );
 
-        let sand_idx = app
-            .world()
-            .resource::<EditState>()
-            .placeables()
-            .iter()
-            .position(|e| e.item_id == "core:sand" && e.form == MaterialForm::Natural)
-            .unwrap();
-        app.world_mut().resource_mut::<EditState>().selected_index = sand_idx;
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Digit2);
+        app.update();
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release(KeyCode::Digit2);
+            keys.clear();
+        }
         assert_eq!(
-            app.world().resource::<EditState>().held_label(),
-            "Sand [Natural]"
+            app.world()
+                .resource::<PlayerInventory>()
+                .profile
+                .dock
+                .active_entry()
+                .unwrap()
+                .context
+                .surface,
+            MaterialForm::Natural
         );
 
         // 右键放置自然沙子到空气格，验证客户端自然放置分支生效且保持实体 Sand。
@@ -1066,17 +1084,24 @@ mod tests {
         app.world_mut().write_message(MouseWheel {
             unit: MouseScrollUnit::Line,
             x: 0.0,
-            y: 1.0,
+            y: -1.0,
             window: win_entity,
             phase: TouchPhase::Moved,
         });
         app.update();
+        let active_slot_item = app
+            .world()
+            .resource::<PlayerInventory>()
+            .profile
+            .dock
+            .active_entry()
+            .unwrap()
+            .target
+            .item_id()
+            .to_owned();
         assert_eq!(
-            app.world()
-                .resource::<EditState>()
-                .selected_entry()
-                .and_then(|e| e.block_id),
-            Some(BlockId(1))
+            registry.block_id_by_name(&active_slot_item),
+            Some(block_id_1)
         );
     }
 

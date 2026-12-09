@@ -7,7 +7,8 @@ use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 use bevy::window::PrimaryWindow;
 use world::{
     CHARACTER_EYE_HEIGHT, CharacterState, ContentRegistry, DEFAULT_INVENTORY_HEIGHT,
-    DEFAULT_INVENTORY_WIDTH, MoveOutcome, PlayMode, PlayerProfile, RecipeDef, rotated_dims,
+    DEFAULT_INVENTORY_WIDTH, MoveOutcome, PlacementContext, PlayMode, PlayerProfile, RecipeDef,
+    rotated_dims,
 };
 
 use crate::camera::{CameraState, FlyCamera};
@@ -23,6 +24,7 @@ const GRID_COLS: u8 = DEFAULT_INVENTORY_WIDTH;
 const GRID_ROWS: u8 = DEFAULT_INVENTORY_HEIGHT;
 const GRID_SLOTS: usize = (GRID_COLS as usize) * (GRID_ROWS as usize);
 const MAX_RECIPE_SLOTS: usize = 12;
+const MAX_CREATIVE_SLOTS: usize = 16;
 
 const CELL_PX: f32 = 44.0;
 const CELL_GAP: f32 = 2.0;
@@ -86,23 +88,23 @@ pub(crate) fn set_play_mode(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct HeldItem {
-    instance_id: u64,
-    rotated: bool,
+pub(crate) struct HeldItem {
+    pub(crate) instance_id: u64,
+    pub(crate) rotated: bool,
 }
 
 #[derive(Resource, Debug, Default)]
-struct InventoryUiState {
-    holding: Option<HeldItem>,
+pub(crate) struct InventoryUiState {
+    pub(crate) holding: Option<HeldItem>,
 }
 
 #[derive(Component)]
 pub(crate) struct InventoryOverlay;
 
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
-struct InventoryCell {
-    x: u8,
-    y: u8,
+pub(crate) struct InventoryCell {
+    pub(crate) x: u8,
+    pub(crate) y: u8,
 }
 
 #[derive(Component, Clone, Copy)]
@@ -114,6 +116,7 @@ enum InventoryAction {
     ToggleMode,
     DropHeld,
     CraftRecipe(usize),
+    BindCreativeItem(usize),
 }
 
 #[derive(Component)]
@@ -122,14 +125,19 @@ struct InventoryButton(InventoryAction);
 #[derive(Component, Clone, Copy)]
 struct InventoryRecipeRow(usize);
 
+#[derive(Component, Clone, Copy)]
+struct InventoryCreativeRow(usize);
+
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 enum InventoryTextSlot {
     SpaceHeader,
     ModeBtn,
     StatusHint,
+    RightPanelTitle,
     CardLabel(usize),
     RecipeTitle(usize),
     RecipeInputs(usize),
+    CreativeLabel(usize),
 }
 
 pub struct InventoryUiPlugin;
@@ -159,6 +167,7 @@ fn spawn_inventory_ui(mut commands: Commands, menu: Res<PauseMenuState>) {
                 position_type: PositionType::Absolute,
                 width: Val::Percent(100.0),
                 height: Val::Percent(100.0),
+                padding: UiRect::bottom(Val::Px(72.0)),
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
                 ..default()
@@ -237,7 +246,7 @@ fn spawn_inventory_ui(mut commands: Commands, menu: Res<PauseMenuState>) {
                     bar.spawn((
                         InventoryTextSlot::StatusHint,
                         Text::new(
-                            "LMB: Pick Up / Place | R: Rotate | RMB: Split Half / Cancel | X: Drop",
+                            "LMB: Pick/Place | R: Rotate | RMB: Split/Cancel | 1-8/Dock: Bind | X: Drop",
                         ),
                         TextFont::from_font_size(FontSize::Px(13.0)),
                         TextColor(TEXT_MUTED),
@@ -317,7 +326,7 @@ fn spawn_inventory_ui(mut commands: Commands, menu: Res<PauseMenuState>) {
                         }
                     });
 
-                    // Crafting panel
+                    // Crafting / Creative Catalog panel
                     body.spawn((
                         Node {
                             width: Val::Px(300.0),
@@ -335,6 +344,7 @@ fn spawn_inventory_ui(mut commands: Commands, menu: Res<PauseMenuState>) {
                     ))
                     .with_children(|craft| {
                         craft.spawn((
+                            InventoryTextSlot::RightPanelTitle,
                             Text::new("CRAFTING"),
                             TextFont::from_font_size(FontSize::Px(15.0)),
                             TextColor(TEXT_PRIMARY),
@@ -373,6 +383,33 @@ fn spawn_inventory_ui(mut commands: Commands, menu: Res<PauseMenuState>) {
                                         TextColor(TEXT_MUTED),
                                     ));
                                 });
+                        }
+                        for idx in 0..MAX_CREATIVE_SLOTS {
+                            craft
+                                .spawn((
+                                    InventoryCreativeRow(idx),
+                                    InventoryButton(InventoryAction::BindCreativeItem(idx)),
+                                    RelativeCursorPosition::default(),
+                                    Visibility::Hidden,
+                                    Node {
+                                        display: Display::None,
+                                        flex_direction: FlexDirection::Row,
+                                        justify_content: JustifyContent::SpaceBetween,
+                                        align_items: AlignItems::Center,
+                                        padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
+                                        border: UiRect::all(Val::Px(1.0)),
+                                        border_radius: BorderRadius::all(Val::Px(5.0)),
+                                        ..default()
+                                    },
+                                    BackgroundColor(BTN_BG),
+                                    BorderColor::all(BTN_BORDER),
+                                ))
+                                .with_child((
+                                    InventoryTextSlot::CreativeLabel(idx),
+                                    Text::new(""),
+                                    TextFont::from_font_size(FontSize::Px(12.0)),
+                                    TextColor(TEXT_PRIMARY),
+                                ));
                         }
                     });
                 });
@@ -420,6 +457,7 @@ type InvOverlayQ<'w, 's> = Query<
         With<InventoryOverlay>,
         Without<InventoryItemCard>,
         Without<InventoryRecipeRow>,
+        Without<InventoryCreativeRow>,
     ),
 >;
 type InvCellQ<'w, 's> = Query<
@@ -446,6 +484,7 @@ type InvCardQ<'w, 's> = Query<
     (
         Without<InventoryOverlay>,
         Without<InventoryRecipeRow>,
+        Without<InventoryCreativeRow>,
         Without<InventoryCell>,
         Without<InventoryButton>,
     ),
@@ -469,7 +508,25 @@ type InvRecipeRowQ<'w, 's> = Query<
         &'static mut Node,
         &'static mut Visibility,
     ),
-    (Without<InventoryOverlay>, Without<InventoryItemCard>),
+    (
+        Without<InventoryOverlay>,
+        Without<InventoryItemCard>,
+        Without<InventoryCreativeRow>,
+    ),
+>;
+type InvCreativeRowQ<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static InventoryCreativeRow,
+        &'static mut Node,
+        &'static mut Visibility,
+    ),
+    (
+        Without<InventoryOverlay>,
+        Without<InventoryItemCard>,
+        Without<InventoryRecipeRow>,
+    ),
 >;
 type InvTextQ<'w, 's> = Query<
     'w,
@@ -488,6 +545,7 @@ struct InventoryUiNodes<'w, 's> {
     cards: InvCardQ<'w, 's>,
     buttons: InvBtnQ<'w, 's>,
     recipe_rows: InvRecipeRowQ<'w, 's>,
+    creative_rows: InvCreativeRowQ<'w, 's>,
     texts: InvTextQ<'w, 's>,
 }
 
@@ -566,12 +624,17 @@ fn drive_inventory_ui(
         }
 
         if menu.nav.can_process_click(&mouse_buttons) {
+            let is_creative = inventory.is_creative();
             let triggered_btn = ui
                 .buttons
                 .iter()
                 .find(|(btn, rel, _, _)| {
-                    inventory_action_visible(btn.0, ui_state.holding.is_some(), &content)
-                        && rel.cursor_over
+                    inventory_action_visible(
+                        btn.0,
+                        ui_state.holding.is_some(),
+                        is_creative,
+                        &content,
+                    ) && rel.cursor_over
                 })
                 .map(|(btn, _, _, _)| btn.0);
 
@@ -607,14 +670,53 @@ fn drive_inventory_ui(
                     InventoryAction::CraftRecipe(idx) => {
                         if let Some(recipe) = content.recipes().get(idx)
                             && inventory.profile.inventory.craft(recipe, &content)
-                            && let Some(held) = ui_state.holding
-                            && inventory
+                        {
+                            let crafted_inst_id = inventory
                                 .profile
                                 .inventory
-                                .instance(held.instance_id)
-                                .is_none()
-                        {
-                            ui_state.holding = None;
+                                .instances()
+                                .iter()
+                                .rev()
+                                .find(|i| i.item_id == recipe.output_item)
+                                .map(|i| i.instance_id);
+                            let _ = inventory.profile.dock.auto_bind_default(
+                                &recipe.output_item,
+                                crafted_inst_id,
+                                &content,
+                            );
+                            if let Some(held) = ui_state.holding
+                                && inventory
+                                    .profile
+                                    .inventory
+                                    .instance(held.instance_id)
+                                    .is_none()
+                            {
+                                ui_state.holding = None;
+                            }
+                        }
+                    }
+                    InventoryAction::BindCreativeItem(idx) => {
+                        if let Some(item) = content.items().get(idx) {
+                            let slot = inventory.profile.dock.active_slot();
+                            let existing_inst = inventory
+                                .profile
+                                .inventory
+                                .instances()
+                                .iter()
+                                .find(|i| i.item_id == item.id)
+                                .cloned();
+                            if item.stack_limit <= 1
+                                && let Some(inst) = existing_inst
+                            {
+                                let _ = inventory
+                                    .profile
+                                    .dock
+                                    .bind_inventory_item(slot, &inst, &content);
+                            } else {
+                                let ctx = PlacementContext::default_for_item(&item.id, &content);
+                                let _ =
+                                    inventory.profile.dock.bind_type(slot, item.id.clone(), ctx);
+                            }
                         }
                     }
                 }
@@ -695,12 +797,18 @@ fn drive_inventory_ui(
 fn inventory_action_visible(
     action: InventoryAction,
     has_holding: bool,
+    is_creative: bool,
     content: &ContentRegistry,
 ) -> bool {
     match action {
         InventoryAction::Close | InventoryAction::ToggleMode => true,
         InventoryAction::DropHeld => has_holding,
-        InventoryAction::CraftRecipe(idx) => idx < content.recipes().len().min(MAX_RECIPE_SLOTS),
+        InventoryAction::CraftRecipe(idx) => {
+            !is_creative && idx < content.recipes().len().min(MAX_RECIPE_SLOTS)
+        }
+        InventoryAction::BindCreativeItem(idx) => {
+            is_creative && idx < content.items().len().min(MAX_CREATIVE_SLOTS)
+        }
     }
 }
 
@@ -790,15 +898,22 @@ fn sync_inventory_ui(
         });
     }
 
-    // Recipe rows visibility
+    // Recipe & Creative catalog rows visibility
+    let is_creative = inventory.is_creative();
     for (row, mut node, mut vis) in &mut ui.recipe_rows {
-        let active = row.0 < recipes.len();
+        let active = !is_creative && row.0 < recipes.len();
+        set_flex_vis(&mut node, &mut vis, active);
+    }
+    let items = content.items();
+    for (row, mut node, mut vis) in &mut ui.creative_rows {
+        let active = is_creative && row.0 < items.len();
         set_flex_vis(&mut node, &mut vis, active);
     }
 
     // Buttons hover/tone styling
     for (btn, mut rel, mut bg, mut border) in &mut ui.buttons {
-        let visible = inventory_action_visible(btn.0, ui_state.holding.is_some(), content);
+        let visible =
+            inventory_action_visible(btn.0, ui_state.holding.is_some(), is_creative, content);
         if route_changed || !visible {
             *rel = RelativeCursorPosition::default();
         }
@@ -814,8 +929,23 @@ fn sync_inventory_ui(
                     *border = BorderColor::all(RECIPE_DISABLED_BORDER);
                 }
             }
+            InventoryAction::BindCreativeItem(idx) => {
+                let is_bound_active = items.get(idx).is_some_and(|it| {
+                    inventory
+                        .profile
+                        .dock
+                        .active_entry()
+                        .is_some_and(|e| e.target.item_id() == it.id)
+                });
+                let tone = if is_bound_active {
+                    ButtonTone::Accent
+                } else {
+                    ButtonTone::Normal
+                };
+                apply_button_style(tone, hovered, pressed, &mut bg, &mut border);
+            }
             InventoryAction::ToggleMode => {
-                let tone = if inventory.is_creative() {
+                let tone = if is_creative {
                     ButtonTone::Accent
                 } else {
                     ButtonTone::Normal
@@ -848,16 +978,27 @@ fn sync_inventory_ui(
     };
     let status_str = match held_preview {
         Some((_, inst, def, w, h, _)) => format!(
-            "Holding: {} ({}x{}) x{} | [R] Rotate | [LMB] Place/Merge | [RMB] Cancel | [X] Drop",
+            "Holding: {} ({}x{}) x{} | [R] Rotate | [1-8/Click Dock] Bind | [RMB] Cancel | [X] Drop",
             def.display_name, w, h, inst.count
         ),
-        None => "LMB: Pick Up / Place | R: Rotate | RMB: Split Half / Cancel | X: Drop".to_owned(),
+        None => {
+            "LMB: Pick/Place | R: Rotate | RMB: Split/Cancel | 1-8/Dock: Bind | X: Drop".to_owned()
+        }
+    };
+    let right_title = if is_creative {
+        format!(
+            "CREATIVE CATALOG -> SLOT [{}]",
+            inventory.profile.dock.active_slot() + 1
+        )
+    } else {
+        "CRAFTING".to_owned()
     };
 
     for (slot, mut text, mut color) in &mut ui.texts {
         match *slot {
             InventoryTextSlot::SpaceHeader => set_text(&mut text, &space_str),
             InventoryTextSlot::ModeBtn => set_text(&mut text, mode_str),
+            InventoryTextSlot::RightPanelTitle => set_text(&mut text, &right_title),
             InventoryTextSlot::StatusHint => {
                 set_text(&mut text, &status_str);
                 color.0 = if ui_state.holding.is_some() {
@@ -898,6 +1039,16 @@ fn sync_inventory_ui(
             InventoryTextSlot::RecipeInputs(idx) => {
                 if let Some(recipe) = recipes.get(idx) {
                     set_text(&mut text, &format_recipe_inputs(recipe, content));
+                }
+            }
+            InventoryTextSlot::CreativeLabel(idx) => {
+                if let Some(item) = items.get(idx) {
+                    let kind_tag = if item.mine.is_some() {
+                        "[Tool]"
+                    } else {
+                        "[Mat]"
+                    };
+                    set_text(&mut text, &format!("{} {}", item.display_name, kind_tag));
                 }
             }
         }
@@ -1332,7 +1483,12 @@ mod tests {
             .resource_mut::<ButtonInput<MouseButton>>()
             .reset_all();
 
-        // 5. 瞄准地表，选 Stone (Digit6) 建造扣料（2 -> 1），再切 Brick (Digit5, 0 存货) 禁止放置。
+        // 5. 瞄准地表，选 Stone (Digit2，合成后自动绑定至槽2) 建造扣料（2 -> 1），再切 Brick (Digit3, 0 存货) 禁止放置。
+        app.world_mut()
+            .resource_mut::<PlayerInventory>()
+            .profile
+            .dock
+            .bind_type(2, "core:brick", PlacementContext::default());
         let current_place_voxel = |app: &mut App| -> [i64; 3] {
             let world = app.world_mut();
             let (tr, fwd) = {
@@ -1361,7 +1517,7 @@ mod tests {
             tf.look_at(voxel_center(p1) - Vec3::Y * 0.45, Vec3::Y);
         }
         let placed_vox = current_place_voxel(&mut app);
-        press_key(&mut app, KeyCode::Digit6);
+        press_key(&mut app, KeyCode::Digit2);
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
             .press(MouseButton::Right);
@@ -1392,7 +1548,7 @@ mod tests {
             BlockId(6)
         );
         let blocked_vox = current_place_voxel(&mut app);
-        press_key(&mut app, KeyCode::Digit5);
+        press_key(&mut app, KeyCode::Digit3);
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
             .press(MouseButton::Right);

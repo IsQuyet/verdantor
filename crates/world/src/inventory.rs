@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     content::{ContentRegistry, ItemDef, RecipeDef},
+    placement::QuickAccessBar,
     storage::write_atomic_bytes,
 };
 
@@ -508,6 +509,7 @@ impl SpatialInventory {
 pub struct PlayerProfile {
     pub play_mode: PlayMode,
     pub inventory: SpatialInventory,
+    pub dock: QuickAccessBar,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -519,6 +521,8 @@ struct RawPlayerProfile {
     next_instance_id: u64,
     #[serde(default)]
     instances: Vec<ItemInstance>,
+    #[serde(default)]
+    dock: QuickAccessBar,
 }
 
 impl PlayerProfile {
@@ -587,6 +591,7 @@ impl PlayerProfile {
         Ok(Self {
             play_mode: raw.play_mode,
             inventory: inv,
+            dock: raw.dock,
         })
     }
 
@@ -598,6 +603,7 @@ impl PlayerProfile {
             height: self.inventory.height,
             next_instance_id: self.inventory.next_instance_id.max(1),
             instances: self.inventory.instances.clone(),
+            dock: self.dock.clone(),
         };
         toml::to_string_pretty(&raw).map_err(|e| format!("Failed to serialize player.toml: {e}"))
     }
@@ -933,6 +939,7 @@ mod tests {
         let mut profile = PlayerProfile {
             play_mode: PlayMode::Creative,
             inventory: SpatialInventory::default(),
+            dock: QuickAccessBar::default(),
         };
         profile.inventory.add_item("core:brick", 12, reg);
         let id = profile.inventory.instances()[0].instance_id;
