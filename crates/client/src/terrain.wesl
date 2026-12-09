@@ -42,9 +42,9 @@ struct MaterialSlotMap {
 
 struct TerrainVertex {
     @builtin(instance_index) instance_index: u32,
-    @location(0) position: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(8) mat_ids: vec2<u32>,
+    @location(0) packed_pos: vec4<f32>,
+    @location(1) packed_normal: vec2<f32>,
+    @location(8) mat_ids: vec4<u32>,
     @location(9) mat_weights: vec4<f32>,
 }
 
@@ -55,20 +55,32 @@ struct TerrainVertexOutput {
     @location(6) @interpolate(flat) instance_index: u32,
     @if(VISIBILITY_RANGE_DITHER)
     @location(7) @interpolate(flat) visibility_range_dither: i32,
-    @location(8) @interpolate(flat) mat_ids: vec2<u32>,
+    @location(8) @interpolate(flat) mat_ids: vec4<u32>,
     @location(9) mat_weights: vec4<f32>,
+}
+
+const PACKED_POS_MIN: f32 = -1.5;
+const PACKED_POS_SPAN: f32 = 20.0;
+
+fn decode_octahedral_normal(e: vec2<f32>) -> vec3<f32> {
+    var n = vec3<f32>(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    let t = max(-n.z, 0.0);
+    let w = select(vec2<f32>(t), vec2<f32>(-t), n.xy >= vec2<f32>(0.0));
+    return normalize(vec3<f32>(n.xy + w, n.z));
 }
 
 @vertex
 fn vertex(in: TerrainVertex) -> TerrainVertexOutput {
     var out: TerrainVertexOutput;
+    let local_pos = vec3<f32>(PACKED_POS_MIN) + in.packed_pos.xyz * PACKED_POS_SPAN;
+    let local_normal = decode_octahedral_normal(in.packed_normal);
     let world_from_local = mesh_functions::get_world_from_local(in.instance_index);
     out.world_position = mesh_functions::mesh_position_local_to_world(
         world_from_local,
-        vec4<f32>(in.position, 1.0),
+        vec4<f32>(local_pos, 1.0),
     );
     out.position = position_world_to_clip(out.world_position.xyz);
-    out.world_normal = mesh_functions::mesh_normal_local_to_world(in.normal, in.instance_index);
+    out.world_normal = mesh_functions::mesh_normal_local_to_world(local_normal, in.instance_index);
     out.instance_index = in.instance_index;
     @if(VISIBILITY_RANGE_DITHER)
     out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(
@@ -320,12 +332,7 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
         let slot = lookup_block_slot(in.mat_ids.x & 0x7FFFu);
         eval = eval_material_box(slot, world_pos, dpdx_w, dpdy_w, geom_n, an, sample_normal);
     } else {
-        let ids = vec4<u32>(
-            in.mat_ids.x & 0xffffu,
-            in.mat_ids.x >> 16u,
-            in.mat_ids.y & 0xffffu,
-            in.mat_ids.y >> 16u,
-        );
+        let ids = in.mat_ids;
         let w_sum = max(dot(in.mat_weights, vec4<f32>(1.0)), 1e-5);
         let w = in.mat_weights / w_sum;
 

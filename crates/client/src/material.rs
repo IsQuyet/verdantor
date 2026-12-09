@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use bevy::asset::{AssetPath, embedded_path};
 use bevy::material::OpaqueRendererMethod;
-use bevy::mesh::MeshVertexBufferLayoutRef;
+use bevy::mesh::{MeshVertexBufferLayoutRef, VertexAttributeDescriptor};
 use bevy::pbr::{
     ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline,
     MaterialPlugin,
@@ -17,7 +17,9 @@ use voxel::ChunkCoord;
 use voxel::{BlockId, NaturalId};
 use world::ContentRegistry;
 
-use crate::mesh_pack::{ATTRIBUTE_MAT_IDS, ATTRIBUTE_MAT_WEIGHTS};
+use crate::mesh_pack::{
+    ATTRIBUTE_MAT_IDS, ATTRIBUTE_MAT_WEIGHTS, ATTRIBUTE_PACKED_NORMAL, ATTRIBUTE_PACKED_POS,
+};
 use crate::pbr_atlas::{DEFAULT_MAX_TEXTURE_SIZE, PbrLayerAssignment, build_pbr_atlas};
 
 /// GPU 材质参数查找表槽位上限（槽位 `0` 保留为空气/兜底回退）。
@@ -251,22 +253,39 @@ impl MaterialExtension for TerrainExtension {
         terrain_shader()
     }
 
+    fn prepass_vertex_shader() -> ShaderRef {
+        terrain_prepass_shader()
+    }
+
     fn specialize(
         _pipeline: &MaterialExtensionPipeline,
         descriptor: &mut RenderPipelineDescriptor,
         layout: &MeshVertexBufferLayoutRef,
         _key: MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
-        let main_pass = descriptor.vertex.shader_defs.iter().any(|value| {
-            matches!(value, ShaderDefVal::Bool(name, true) if name.as_ref() == "MESH_PIPELINE")
-        });
-        if main_pass {
+        let has_def = |flag: &str| {
+            descriptor.vertex.shader_defs.iter().any(
+                |value| matches!(value, ShaderDefVal::Bool(name, true) if name.as_ref() == flag),
+            )
+        };
+        if has_def("MESH_PIPELINE") {
             descriptor.vertex.buffers = vec![layout.0.get_layout(&[
-                Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
-                Mesh::ATTRIBUTE_NORMAL.at_shader_location(1),
+                ATTRIBUTE_PACKED_POS.at_shader_location(0),
+                ATTRIBUTE_PACKED_NORMAL.at_shader_location(1),
                 ATTRIBUTE_MAT_IDS.at_shader_location(8),
                 ATTRIBUTE_MAT_WEIGHTS.at_shader_location(9),
             ])?];
+        } else if has_def("PREPASS_PIPELINE") {
+            let attrs: &[VertexAttributeDescriptor] =
+                if has_def("NORMAL_PREPASS_OR_DEFERRED_PREPASS") {
+                    &[
+                        ATTRIBUTE_PACKED_POS.at_shader_location(0),
+                        ATTRIBUTE_PACKED_NORMAL.at_shader_location(1),
+                    ]
+                } else {
+                    &[ATTRIBUTE_PACKED_POS.at_shader_location(0)]
+                };
+            descriptor.vertex.buffers = vec![layout.0.get_layout(attrs)?];
         }
         Ok(())
     }
@@ -275,6 +294,12 @@ impl MaterialExtension for TerrainExtension {
 fn terrain_shader() -> ShaderRef {
     ShaderRef::Path(
         AssetPath::from_path_buf(embedded_path!("terrain.wesl")).with_source("embedded"),
+    )
+}
+
+fn terrain_prepass_shader() -> ShaderRef {
+    ShaderRef::Path(
+        AssetPath::from_path_buf(embedded_path!("terrain_prepass.wesl")).with_source("embedded"),
     )
 }
 
@@ -298,6 +323,7 @@ impl Default for TerrainPlugin {
 impl Plugin for TerrainPlugin {
     fn build(&self, app: &mut App) {
         load_shader_library!(app, "terrain.wesl");
+        load_shader_library!(app, "terrain_prepass.wesl");
         app.add_plugins(MaterialPlugin::<TerrainMaterial>::default());
 
         let atlas = build_pbr_atlas(
