@@ -4,7 +4,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::text::FontSize;
 
-use world::{DockSlotStatus, MaterialForm, PlacementShape};
+use world::{DockSlotStatus, MaterialForm, NaturalPlacementMode, PlacementShape, SculptMode};
 
 use crate::camera::{CameraState, ClientStep, FlyCamera, ViewConfig};
 use crate::editing::EditState;
@@ -220,12 +220,24 @@ fn update_hud(
                 .resolve_active(&inv.profile.inventory, sources.edit.registry());
             let label = match (resolved.item_def, resolved.entry) {
                 (Some(def), Some(entry)) => {
-                    if let Some(mine) = def.mine {
+                    if let Some(shape) = def.shape {
+                        let mode_tag = match entry.sculpt.mode {
+                            SculptMode::Smooth => "Smooth",
+                            SculptMode::Sharpen => "Sharpen",
+                        };
+                        format!(
+                            "{} [Sculpt {mode_tag} R={}]",
+                            def.display_name,
+                            entry.sculpt.effective_radius(shape.max_radius),
+                        )
+                    } else if let Some(mine) = def.mine {
                         format!("{} [Tool {:.1}x]", def.display_name, mine.speed_multiplier)
                     } else {
-                        let surf = match entry.context.surface {
-                            MaterialForm::Natural => "Nat",
-                            MaterialForm::Block => "Blk",
+                        let surf = match (entry.context.surface, entry.context.natural_mode) {
+                            (MaterialForm::Natural, NaturalPlacementMode::Standard) => "Nat",
+                            (MaterialForm::Natural, NaturalPlacementMode::Adaptive) => "Nat.Adp",
+                            (MaterialForm::Natural, NaturalPlacementMode::Flatten) => "Nat.Flt",
+                            (MaterialForm::Block, _) => "Blk",
                         };
                         let shape = match entry.context.shape {
                             PlacementShape::Single => "1x1".to_owned(),
@@ -293,7 +305,7 @@ fn update_hud(
 
     let _ = write!(
         hud.buffer,
-        "Keys: [F3] HUD | [E] Bag | [C] Context | [R] Rotate | [1-8/Wheel] Dock | [Esc] Pause"
+        "Keys: [F3] HUD | [Tab] Wheel | [E] Bag | [C] Context | [R] Rotate | [1-8] Dock | [Esc] Pause"
     );
     text.0.clone_from(&hud.buffer);
 }

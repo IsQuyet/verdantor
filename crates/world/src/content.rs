@@ -8,6 +8,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use voxel::{BlockId, NaturalId};
 
+use crate::sculpt::MAX_SCULPT_RADIUS;
+
 /// 自然材质槽位上限（0 保留给空气/无材质，对应 GPU 查找表 1..=255）。
 pub const MAX_NATURAL_ID: usize = 255;
 /// 硬方块逻辑 ID 上限（0 保留给空气，对应 `BlockId(u16)` 非零值域 1..=65535）。
@@ -118,6 +120,12 @@ pub struct MineCapability {
     pub speed_multiplier: f32,
 }
 
+/// 物品可对自然地形执行独立零套利 SDF 塑形的能力描述（纯数据组合，零 Trait）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShapeCapability {
+    pub max_radius: u8,
+}
+
 /// 统一物品定义（物质与工具共用同一表，供背包空间、合成与交互数据驱动查询）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemDef {
@@ -128,6 +136,7 @@ pub struct ItemDef {
     pub swatch_color: [f32; 3],
     pub place: Option<PlaceCapability>,
     pub mine: Option<MineCapability>,
+    pub shape: Option<ShapeCapability>,
 }
 
 /// 加工配方的单条原料需求。
@@ -224,6 +233,8 @@ struct RawTool {
     mining_speed: f32,
     #[serde(default = "default_tool_color")]
     base_color: [f32; 3],
+    #[serde(default)]
+    shape_radius: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -430,6 +441,7 @@ impl ContentRegistry {
                     supported_forms: raw.forms,
                 }),
                 mine: None,
+                shape: None,
             });
 
             let mat = MaterialDef {
@@ -465,6 +477,9 @@ impl ContentRegistry {
             validate_grid_size(&tool.id, tool.grid_size)?;
             validate_stack_limit(&tool.id, tool.stack_limit)?;
             validate_mining_speed(&tool.id, tool.mining_speed)?;
+            if let Some(radius) = tool.shape_radius {
+                validate_shape_radius(&tool.id, radius)?;
+            }
             validate_rgb("base_color", &tool.id, tool.base_color)?;
 
             if item_by_id.contains_key(&tool.id) {
@@ -482,6 +497,9 @@ impl ContentRegistry {
                 mine: Some(MineCapability {
                     speed_multiplier: tool.mining_speed,
                 }),
+                shape: tool
+                    .shape_radius
+                    .map(|max_radius| ShapeCapability { max_radius }),
             });
         }
 
@@ -899,6 +917,15 @@ fn validate_mining_speed(id: &str, speed: f32) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_shape_radius(id: &str, radius: u8) -> Result<(), String> {
+    if radius == 0 || radius > MAX_SCULPT_RADIUS {
+        return Err(format!(
+            "'{id}' shape_radius ({radius}) must be within 1..={MAX_SCULPT_RADIUS}"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_roughness(id: &str, roughness: f32) -> Result<(), String> {
     if !roughness.is_finite() || !(0.04..=1.0).contains(&roughness) {
         return Err(format!(
@@ -991,8 +1018,8 @@ mod tests {
         assert_eq!(disk.materials().len(), 8);
         assert!(disk.material(0).is_none());
         assert_eq!(disk.placeable_blocks().len(), 7);
-        assert_eq!(disk.items().len(), 8);
-        assert_eq!(disk.recipes().len(), 5);
+        assert_eq!(disk.items().len(), 9);
+        assert_eq!(disk.recipes().len(), 6);
 
         assert_eq!(disk.natural_id_by_name("core:grass"), Some(NaturalId(1)));
         assert_eq!(disk.natural_id_by_name("core:soil"), Some(NaturalId(2)));
@@ -1017,6 +1044,22 @@ mod tests {
                 speed_multiplier: 2.5
             })
         );
+        assert!(pick.shape.is_none());
+
+        let shaper = disk
+            .item_by_id("core:terrain_shaper")
+            .expect("terrain_shaper");
+        assert_eq!(shaper.display_name, "Terrain Shaper");
+        assert_eq!(shaper.grid_size, [1, 2]);
+        assert_eq!(shaper.stack_limit, 1);
+        assert!(shaper.place.is_none());
+        assert_eq!(
+            shaper.mine,
+            Some(MineCapability {
+                speed_multiplier: 1.0
+            })
+        );
+        assert_eq!(shaper.shape, Some(ShapeCapability { max_radius: 2 }));
         let brick_item = disk.item_by_id("core:brick").expect("brick item");
         assert_eq!(brick_item.grid_size, [2, 1]);
         assert_eq!(brick_item.stack_limit, 200);
@@ -1092,6 +1135,10 @@ mod tests {
         assert!(ContentRegistry::from_pack_toml_strs(pack, mats, &dup_tool).is_err());
         let bad_speed = recs.replace("mining_speed = 2.5", "mining_speed = 0.0");
         assert!(ContentRegistry::from_pack_toml_strs(pack, mats, &bad_speed).is_err());
+        let zero_shape = recs.replace("shape_radius = 2", "shape_radius = 0");
+        assert!(ContentRegistry::from_pack_toml_strs(pack, mats, &zero_shape).is_err());
+        let huge_shape = recs.replace("shape_radius = 2", "shape_radius = 9");
+        assert!(ContentRegistry::from_pack_toml_strs(pack, mats, &huge_shape).is_err());
         let bad_ref = recs.replace("item = \"core:soil\"", "item = \"core:missing\"");
         assert!(ContentRegistry::from_pack_toml_strs(pack, mats, &bad_ref).is_err());
         let zero_in = recs.replace("count = 2", "count = 0");

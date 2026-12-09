@@ -10,6 +10,7 @@ mod mesh_pack;
 mod pbr_atlas;
 mod persist;
 mod player;
+mod radial_ui;
 mod title;
 mod world_sync;
 
@@ -39,6 +40,7 @@ use crate::persist::{
 };
 use crate::player::PlayerPlugin;
 use crate::player::PlayerState;
+use crate::radial_ui::RadialUiPlugin;
 use crate::title::{BaseContentRegistry, SavesRoot, TitlePlugin};
 use crate::world_sync::WorldSyncPlugin;
 
@@ -374,7 +376,13 @@ fn main() -> ExitCode {
 
     if !is_bench {
         app.insert_resource(PauseMenuState::for_mode(GameMode::Title))
-            .add_plugins((MenuPlugin, TitlePlugin, DockUiPlugin, InventoryUiPlugin));
+            .add_plugins((
+                MenuPlugin,
+                TitlePlugin,
+                DockUiPlugin,
+                RadialUiPlugin,
+                InventoryUiPlugin,
+            ));
     }
 
     if !is_bench || storage.is_some() {

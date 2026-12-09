@@ -7,8 +7,9 @@ use bevy::text::FontSize;
 use bevy::ui::RelativeCursorPosition;
 use bevy::window::PrimaryWindow;
 use world::{
-    ContentRegistry, DEFAULT_DOCK_SLOTS, DockSlotStatus, MAX_PLACEMENT_SIZE, MaterialForm,
-    PlacementContext, PlacementShape, ResolvedDockSlot,
+    ContentRegistry, DEFAULT_DOCK_SLOTS, DockSlotStatus, MAX_PLACEMENT_SIZE, MAX_SCULPT_RADIUS,
+    MaterialForm, NaturalPlacementMode, PlacementContext, PlacementShape, ResolvedDockSlot,
+    SculptMode,
 };
 
 use crate::camera::CameraState;
@@ -31,15 +32,15 @@ const DOCK_KEYS: [KeyCode; DEFAULT_DOCK_SLOTS] = [
     KeyCode::Digit8,
 ];
 
-const SLOT_IDLE_BG: Color = Color::srgba(0.08, 0.11, 0.16, 0.90);
-const SLOT_IDLE_BORDER: Color = Color::srgba(0.32, 0.42, 0.56, 0.72);
-const SLOT_HOVER_BG: Color = Color::srgba(0.14, 0.20, 0.29, 0.94);
-const SLOT_ACTIVE_BG: Color = Color::srgba(0.13, 0.28, 0.37, 0.95);
-const SLOT_DEPLETED_BG: Color = Color::srgba(0.07, 0.09, 0.13, 0.78);
-const SLOT_MISSING_BORDER: Color = Color::srgba(0.90, 0.28, 0.28, 0.92);
+pub(crate) const SLOT_IDLE_BG: Color = Color::srgba(0.08, 0.11, 0.16, 0.90);
+pub(crate) const SLOT_IDLE_BORDER: Color = Color::srgba(0.32, 0.42, 0.56, 0.72);
+pub(crate) const SLOT_HOVER_BG: Color = Color::srgba(0.14, 0.20, 0.29, 0.94);
+pub(crate) const SLOT_ACTIVE_BG: Color = Color::srgba(0.13, 0.28, 0.37, 0.95);
+pub(crate) const SLOT_DEPLETED_BG: Color = Color::srgba(0.07, 0.09, 0.13, 0.78);
+pub(crate) const SLOT_MISSING_BORDER: Color = Color::srgba(0.90, 0.28, 0.28, 0.92);
 const DISABLED_BG: Color = Color::srgba(0.09, 0.12, 0.16, 0.55);
 const DISABLED_BORDER: Color = Color::srgba(0.24, 0.28, 0.35, 0.45);
-const TEXT_ERR: Color = Color::srgb(0.96, 0.38, 0.36);
+pub(crate) const TEXT_ERR: Color = Color::srgb(0.96, 0.38, 0.36);
 
 #[derive(Component)]
 pub(crate) struct DockRoot;
@@ -68,10 +69,14 @@ pub(crate) struct ItemContextOverlay;
 pub(crate) enum ItemContextAction {
     Close,
     SetSurface(MaterialForm),
+    SetNaturalMode(NaturalPlacementMode),
     SetShape(PlacementShape),
     SizeDown,
     SizeUp,
     SetRotation(u8),
+    SetSculptMode(SculptMode),
+    SetSculptRadius(u8),
+    SetSculptStrength(u8),
     UnbindActive,
 }
 
@@ -81,6 +86,8 @@ pub(crate) struct ItemContextButton(pub(crate) ItemContextAction);
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 enum ItemContextRegion {
     PlaceSection,
+    NaturalModeRow,
+    ShapeSection,
     MineSection,
     EmptySection,
     UnbindRow,
@@ -190,7 +197,7 @@ fn spawn_bottom_dock(commands: &mut Commands, show_dock: bool) {
                         DockSlotButton(slot),
                         RelativeCursorPosition::default(),
                         Node {
-                            width: Val::Px(104.0),
+                            width: Val::Px(112.0),
                             height: Val::Px(64.0),
                             padding: UiRect::axes(Val::Px(7.0), Val::Px(5.0)),
                             flex_direction: FlexDirection::Column,
@@ -354,6 +361,50 @@ fn spawn_item_context_panel(commands: &mut Commands, show_ctx: bool) {
                         );
                     });
 
+                    place
+                        .spawn((
+                            ItemContextRegion::NaturalModeRow,
+                            Visibility::Hidden,
+                            Node {
+                                display: Display::None,
+                                flex_direction: FlexDirection::Row,
+                                justify_content: JustifyContent::SpaceBetween,
+                                align_items: AlignItems::Center,
+                                padding: UiRect::axes(Val::Px(12.0), Val::Px(9.0)),
+                                border_radius: BorderRadius::all(Val::Px(6.0)),
+                                ..default()
+                            },
+                            BackgroundColor(ROW_BG),
+                        ))
+                        .with_children(|row| {
+                            row.spawn((
+                                Text::new("Mode"),
+                                TextFont::from_font_size(FontSize::Px(14.0)),
+                                TextColor(TEXT_PRIMARY),
+                            ));
+                            row.spawn(Node {
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                column_gap: Val::Px(6.0),
+                                ..default()
+                            })
+                            .with_children(|ctrl| {
+                                for (label, mode) in [
+                                    ("Standard", NaturalPlacementMode::Standard),
+                                    ("Adaptive", NaturalPlacementMode::Adaptive),
+                                    ("Flatten", NaturalPlacementMode::Flatten),
+                                ] {
+                                    spawn_ctx_btn(
+                                        ctrl,
+                                        label,
+                                        ItemContextAction::SetNaturalMode(mode),
+                                        Val::Px(92.0),
+                                        32.0,
+                                    );
+                                }
+                            });
+                        });
+
                     spawn_ctx_row(place, "Shape", |row| {
                         for (label, shape) in [
                             ("Single", PlacementShape::Single),
@@ -397,6 +448,60 @@ fn spawn_item_context_panel(commands: &mut Commands, show_ctx: bool) {
                                 label,
                                 ItemContextAction::SetRotation(rot),
                                 Val::Px(74.0),
+                                32.0,
+                            );
+                        }
+                    });
+                });
+
+                card.spawn((
+                    ItemContextRegion::ShapeSection,
+                    Visibility::Hidden,
+                    Node {
+                        display: Display::None,
+                        flex_direction: FlexDirection::Column,
+                        align_items: AlignItems::Stretch,
+                        row_gap: Val::Px(10.0),
+                        ..default()
+                    },
+                ))
+                .with_children(|shape| {
+                    spawn_ctx_row(shape, "Sculpt Mode", |row| {
+                        spawn_ctx_btn(
+                            row,
+                            "Smooth",
+                            ItemContextAction::SetSculptMode(SculptMode::Smooth),
+                            Val::Px(110.0),
+                            32.0,
+                        );
+                        spawn_ctx_btn(
+                            row,
+                            "Sharpen",
+                            ItemContextAction::SetSculptMode(SculptMode::Sharpen),
+                            Val::Px(110.0),
+                            32.0,
+                        );
+                    });
+
+                    spawn_ctx_row(shape, "Radius", |row| {
+                        for r in 1..=MAX_SCULPT_RADIUS {
+                            spawn_ctx_btn(
+                                row,
+                                &r.to_string(),
+                                ItemContextAction::SetSculptRadius(r),
+                                Val::Px(64.0),
+                                32.0,
+                            );
+                        }
+                    });
+
+                    spawn_ctx_row(shape, "Strength", |row| {
+                        for (lvl, label) in [(0, "Low"), (1, "Med"), (2, "High")] {
+                            spawn_ctx_btn(
+                                row,
+                                label,
+                                ItemContextAction::SetSculptStrength(lvl),
+                                Val::Px(78.0),
                                 32.0,
                             );
                         }
@@ -687,39 +792,64 @@ fn apply_context_action(
         return;
     }
 
-    let can_place = {
+    let (status_ok, place_cap, shape_cap) = {
         let r =
             inventory
                 .profile
                 .dock
                 .resolve_slot(active_slot, &inventory.profile.inventory, content);
-        r.status != DockSlotStatus::MissingInstance && r.item_def.is_some_and(|d| d.place.is_some())
+        let ok = r.status != DockSlotStatus::MissingInstance;
+        let place = r.item_def.and_then(|d| d.place.clone());
+        let shape = r.item_def.and_then(|d| d.shape);
+        (ok, place, shape)
     };
-    if !can_place {
+    if !status_ok {
         return;
     }
-    let place_cap = inventory
-        .profile
-        .dock
-        .entry(active_slot)
-        .and_then(|e| content.item_by_id(e.target.item_id()))
-        .and_then(|d| d.place.clone());
     let Some(entry) = inventory.profile.dock.active_entry_mut() else {
         return;
     };
 
     match action {
+        ItemContextAction::SetSculptMode(mode) => {
+            if let Some(cap) = shape_cap {
+                entry.sculpt.mode = mode;
+                entry.sculpt = entry.sculpt.normalized(cap.max_radius);
+            }
+        }
+        ItemContextAction::SetSculptRadius(radius) => {
+            if let Some(cap) = shape_cap
+                && radius >= 1
+                && radius <= cap.max_radius.min(MAX_SCULPT_RADIUS)
+            {
+                entry.sculpt.radius = radius;
+                entry.sculpt = entry.sculpt.normalized(cap.max_radius);
+            }
+        }
+        ItemContextAction::SetSculptStrength(level) => {
+            if let Some(cap) = shape_cap {
+                entry.sculpt.strength = level;
+                entry.sculpt = entry.sculpt.normalized(cap.max_radius);
+            }
+        }
         ItemContextAction::SetSurface(form) => {
-            if place_cap.is_some_and(|p| p.supports(form)) {
+            if place_cap.as_ref().is_some_and(|p| p.supports(form)) {
                 entry.context.surface = form;
             }
         }
+        ItemContextAction::SetNaturalMode(mode) => {
+            if place_cap.is_some() && entry.context.surface == MaterialForm::Natural {
+                entry.context.natural_mode = mode;
+            }
+        }
         ItemContextAction::SetShape(shape) => {
-            entry.context.shape = shape;
-            entry.context = entry.context.normalized();
+            if place_cap.is_some() {
+                entry.context.shape = shape;
+                entry.context = entry.context.normalized();
+            }
         }
         ItemContextAction::SizeDown => {
-            if entry.context.shape != PlacementShape::Single {
+            if place_cap.is_some() && entry.context.shape != PlacementShape::Single {
                 entry.context.size = entry
                     .context
                     .size
@@ -728,12 +858,14 @@ fn apply_context_action(
             }
         }
         ItemContextAction::SizeUp => {
-            if entry.context.shape != PlacementShape::Single {
+            if place_cap.is_some() && entry.context.shape != PlacementShape::Single {
                 entry.context.size = (entry.context.size + 1).clamp(1, MAX_PLACEMENT_SIZE);
             }
         }
         ItemContextAction::SetRotation(rot) => {
-            entry.context.rotation = rot % 4;
+            if place_cap.is_some() {
+                entry.context.rotation = rot % 4;
+            }
         }
         ItemContextAction::Close | ItemContextAction::UnbindActive => {}
     }
@@ -750,21 +882,41 @@ fn context_action_enabled(action: ItemContextAction, resolved: &ResolvedDockSlot
             if resolved.status == DockSlotStatus::MissingInstance {
                 return false;
             }
-            let Some(place) = resolved.item_def.and_then(|d| d.place.as_ref()) else {
+            let Some(def) = resolved.item_def else {
                 return false;
             };
             match action {
-                ItemContextAction::SetSurface(form) => place.supports(form),
-                ItemContextAction::SetShape(_) | ItemContextAction::SetRotation(_) => true,
-                ItemContextAction::SizeDown => {
-                    entry.context.shape != PlacementShape::Single
-                        && entry.context.effective_size() > 1
+                ItemContextAction::SetSculptMode(_) | ItemContextAction::SetSculptStrength(_) => {
+                    def.shape.is_some()
                 }
-                ItemContextAction::SizeUp => {
-                    entry.context.shape != PlacementShape::Single
-                        && entry.context.effective_size() < MAX_PLACEMENT_SIZE
+                ItemContextAction::SetSculptRadius(r) => def
+                    .shape
+                    .is_some_and(|s| r >= 1 && r <= s.max_radius.min(MAX_SCULPT_RADIUS)),
+                _ => {
+                    let Some(place) = def.place.as_ref() else {
+                        return false;
+                    };
+                    match action {
+                        ItemContextAction::SetSurface(form) => place.supports(form),
+                        ItemContextAction::SetNaturalMode(_) => {
+                            entry.context.surface == MaterialForm::Natural
+                        }
+                        ItemContextAction::SetShape(_) | ItemContextAction::SetRotation(_) => true,
+                        ItemContextAction::SizeDown => {
+                            entry.context.shape != PlacementShape::Single
+                                && entry.context.effective_size() > 1
+                        }
+                        ItemContextAction::SizeUp => {
+                            entry.context.shape != PlacementShape::Single
+                                && entry.context.effective_size() < MAX_PLACEMENT_SIZE
+                        }
+                        ItemContextAction::Close
+                        | ItemContextAction::UnbindActive
+                        | ItemContextAction::SetSculptMode(_)
+                        | ItemContextAction::SetSculptRadius(_)
+                        | ItemContextAction::SetSculptStrength(_) => false,
+                    }
                 }
-                ItemContextAction::Close | ItemContextAction::UnbindActive => false,
             }
         }
     }
@@ -893,7 +1045,7 @@ struct DockSyncCache {
     dock_is_creative: bool,
     dock_slot_statuses: [DockSlotStatus; DEFAULT_DOCK_SLOTS],
     last_ctx_visual_left_held: bool,
-    last_ctx_hover_mask: u32,
+    last_ctx_hover_mask: u64,
 }
 
 impl Default for DockSyncCache {
@@ -918,7 +1070,7 @@ impl Default for DockSyncCache {
 }
 
 #[inline]
-fn reset_rel_if_set(rel: &mut RelativeCursorPosition) {
+pub(crate) fn reset_rel_if_set(rel: &mut RelativeCursorPosition) {
     if rel.cursor_over || rel.normalized.is_some() {
         *rel = RelativeCursorPosition::default();
     }
@@ -1192,10 +1344,10 @@ fn sync_dock_and_context_ui(
         let ctx_hover_mask = if route_changed {
             0
         } else {
-            let mut mask = 0_u32;
+            let mut mask = 0_u64;
             for (idx, (_, rel, _, _)) in ui.ctx_buttons.iter().enumerate() {
-                if rel.cursor_over && idx < 32 {
-                    mask |= 1_u32 << idx;
+                if rel.cursor_over && idx < 64 {
+                    mask |= 1_u64 << idx;
                 }
             }
             mask
@@ -1211,13 +1363,21 @@ fn sync_dock_and_context_ui(
             if ctx_data_dirty {
                 let has_place = resolved.status != DockSlotStatus::MissingInstance
                     && resolved.item_def.is_some_and(|d| d.place.is_some());
+                let has_shape = resolved.status != DockSlotStatus::MissingInstance
+                    && resolved.item_def.is_some_and(|d| d.shape.is_some());
                 let has_mine = resolved.status != DockSlotStatus::MissingInstance
                     && resolved.item_def.is_some_and(|d| d.mine.is_some());
-                let show_empty = !has_place && !has_mine;
+                let show_nat_mode = has_place
+                    && resolved
+                        .entry
+                        .is_some_and(|e| e.context.surface == MaterialForm::Natural);
+                let show_empty = !has_place && !has_mine && !has_shape;
 
                 for (region, mut node, mut vis) in &mut ui.ctx_regions {
                     let active = match *region {
                         ItemContextRegion::PlaceSection => has_place,
+                        ItemContextRegion::NaturalModeRow => show_nat_mode,
+                        ItemContextRegion::ShapeSection => has_shape,
                         ItemContextRegion::MineSection => has_mine,
                         ItemContextRegion::EmptySection => show_empty,
                         ItemContextRegion::UnbindRow => resolved.entry.is_some(),
@@ -1259,15 +1419,35 @@ fn sync_dock_and_context_ui(
                         e.target.item_id()
                     )),
                     (_, Some(entry), Some(def)) => {
-                        if let Some(mine) = def.mine {
+                        if let Some(shape) = def.shape {
+                            let mode = match entry.sculpt.mode {
+                                SculptMode::Smooth => "Smooth",
+                                SculptMode::Sharpen => "Sharpen",
+                            };
+                            let eff_r = entry.sculpt.effective_radius(shape.max_radius);
+                            Cow::Owned(format!(
+                                "Sculpt Tool | Mode: {mode} | Radius: {eff_r}/{} | Strength: {} ({:.2})",
+                                shape.max_radius,
+                                entry.sculpt.strength_label(),
+                                entry.sculpt.strength_f32(),
+                            ))
+                        } else if let Some(mine) = def.mine {
                             Cow::Owned(format!(
                                 "Tool | Mining Speed: {:.1}x | Stock: {stock_str}",
                                 mine.speed_multiplier
                             ))
                         } else {
-                            let surf = match entry.context.surface {
-                                MaterialForm::Natural => "Natural",
-                                MaterialForm::Block => "Block",
+                            let surf = match (entry.context.surface, entry.context.natural_mode) {
+                                (MaterialForm::Natural, NaturalPlacementMode::Standard) => {
+                                    "Natural (Std)"
+                                }
+                                (MaterialForm::Natural, NaturalPlacementMode::Adaptive) => {
+                                    "Natural (Adaptive)"
+                                }
+                                (MaterialForm::Natural, NaturalPlacementMode::Flatten) => {
+                                    "Natural (Flatten)"
+                                }
+                                (MaterialForm::Block, _) => "Block",
                             };
                             let shape = match entry.context.shape {
                                 PlacementShape::Single => "Single",
@@ -1359,11 +1539,23 @@ fn sync_dock_and_context_ui(
                     let hovered = rel.cursor_over;
                     let pressed = hovered && visual_left_held;
                     let active_ctx = resolved.entry.map(|e| e.context);
+                    let active_sculpt = resolved.entry.map(|e| e.sculpt);
+                    let max_sculpt_r = resolved
+                        .item_def
+                        .and_then(|d| d.shape)
+                        .map_or(MAX_SCULPT_RADIUS, |s| s.max_radius);
                     let tone = match btn.0 {
                         ItemContextAction::Close => ButtonTone::Accent,
                         ItemContextAction::UnbindActive => ButtonTone::Danger,
                         ItemContextAction::SetSurface(form)
                             if active_ctx.is_some_and(|c| c.surface == form) =>
+                        {
+                            ButtonTone::Accent
+                        }
+                        ItemContextAction::SetNaturalMode(mode)
+                            if active_ctx.is_some_and(|c| {
+                                c.surface == MaterialForm::Natural && c.natural_mode == mode
+                            }) =>
                         {
                             ButtonTone::Accent
                         }
@@ -1374,6 +1566,22 @@ fn sync_dock_and_context_ui(
                         }
                         ItemContextAction::SetRotation(rot)
                             if active_ctx.is_some_and(|c| c.rotation % 4 == rot) =>
+                        {
+                            ButtonTone::Accent
+                        }
+                        ItemContextAction::SetSculptMode(mode)
+                            if active_sculpt.is_some_and(|s| s.mode == mode) =>
+                        {
+                            ButtonTone::Accent
+                        }
+                        ItemContextAction::SetSculptRadius(r)
+                            if active_sculpt
+                                .is_some_and(|s| s.effective_radius(max_sculpt_r) == r) =>
+                        {
+                            ButtonTone::Accent
+                        }
+                        ItemContextAction::SetSculptStrength(lvl)
+                            if active_sculpt.is_some_and(|s| s.strength_level() == lvl) =>
                         {
                             ButtonTone::Accent
                         }
@@ -1394,23 +1602,35 @@ fn sync_dock_and_context_ui(
     cache.last_shortage = shortage;
 }
 
-fn short_name(name: &str) -> &str {
+pub(crate) fn short_name(name: &str) -> &str {
     name.split_whitespace().next().unwrap_or(name)
 }
 
-fn format_dock_meta(resolved: &ResolvedDockSlot<'_>) -> Cow<'static, str> {
+pub(crate) fn format_dock_meta(resolved: &ResolvedDockSlot<'_>) -> Cow<'static, str> {
     let Some(entry) = resolved.entry else {
         return Cow::Borrowed("--");
     };
     let Some(def) = resolved.item_def else {
         return Cow::Borrowed("ERR");
     };
+    if let Some(shape) = def.shape {
+        let mode = match entry.sculpt.mode {
+            SculptMode::Smooth => "Sm",
+            SculptMode::Sharpen => "Sh",
+        };
+        return Cow::Owned(format!(
+            "Scl {mode} R{}",
+            entry.sculpt.effective_radius(shape.max_radius)
+        ));
+    }
     if let Some(mine) = def.mine {
         return Cow::Owned(format!("Tool {:.1}x", mine.speed_multiplier));
     }
-    let surf = match entry.context.surface {
-        MaterialForm::Natural => "Nat",
-        MaterialForm::Block => "Blk",
+    let surf = match (entry.context.surface, entry.context.natural_mode) {
+        (MaterialForm::Natural, NaturalPlacementMode::Standard) => "Nat",
+        (MaterialForm::Natural, NaturalPlacementMode::Adaptive) => "Nat.Adp",
+        (MaterialForm::Natural, NaturalPlacementMode::Flatten) => "Nat.Flt",
+        (MaterialForm::Block, _) => "Blk",
     };
     let s = entry.context.effective_size();
     match entry.context.shape {
