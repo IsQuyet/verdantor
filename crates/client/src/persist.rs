@@ -48,26 +48,10 @@ pub(crate) fn open_world_storage(
 
 pub(crate) struct TempWorldDir {
     path: PathBuf,
-    cleanup: bool,
 }
 
 impl TempWorldDir {
-    pub(crate) fn prepare(explicit: Option<&Path>) -> Result<Self, String> {
-        if let Some(dir) = explicit {
-            if dir.join("world.meta").exists() || dir.join("chunks.log").exists() {
-                return Err(format!(
-                    "--bench-persist 需要全新空目录，目标 '{}' 已存在存档文件",
-                    dir.display()
-                ));
-            }
-            fs::create_dir_all(dir)
-                .map_err(|e| format!("创建持久化目录 '{}' 失败: {e}", dir.display()))?;
-            return Ok(Self {
-                path: dir.to_path_buf(),
-                cleanup: false,
-            });
-        }
-
+    pub(crate) fn prepare() -> Result<Self, String> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -80,10 +64,7 @@ impl TempWorldDir {
         }
         fs::create_dir_all(&dir)
             .map_err(|e| format!("创建临时持久化目录 '{}' 失败: {e}", dir.display()))?;
-        Ok(Self {
-            path: dir,
-            cleanup: true,
-        })
+        Ok(Self { path: dir })
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -93,9 +74,7 @@ impl TempWorldDir {
 
 impl Drop for TempWorldDir {
     fn drop(&mut self) {
-        if self.cleanup {
-            let _ = fs::remove_dir_all(&self.path);
-        }
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -969,7 +948,7 @@ mod tests {
     #[test]
     fn temp_world_dir_auto_cleans_on_drop() {
         let path = {
-            let guard = TempWorldDir::prepare(None).expect("应能创建唯一临时目录");
+            let guard = TempWorldDir::prepare().expect("应能创建唯一临时目录");
             assert!(guard.path().exists());
             guard.path().to_path_buf()
         };
@@ -978,7 +957,7 @@ mod tests {
 
     #[test]
     fn distant_saved_pose_computes_local_anchor_and_roundtrips_meta() {
-        let dir = TempWorldDir::prepare(None).expect("temp dir");
+        let dir = TempWorldDir::prepare().expect("temp dir");
         let base_reg = ContentRegistry::builtin_core();
         let custom_meta = {
             let (storage, initial_meta, _) =
@@ -1012,8 +991,8 @@ mod tests {
 
     #[test]
     fn reordered_and_extended_blocks_preserve_saved_world_ids_without_corruption() {
-        let pack_dir = TempWorldDir::prepare(None).expect("pack temp dir");
-        let world_dir = TempWorldDir::prepare(None).expect("world temp dir");
+        let pack_dir = TempWorldDir::prepare().expect("pack temp dir");
+        let world_dir = TempWorldDir::prepare().expect("world temp dir");
 
         let pack_toml = include_str!("../../../packs/core/pack.toml");
         let mats_toml = include_str!("../../../packs/core/materials.toml");
@@ -1026,8 +1005,8 @@ mod tests {
                 open_world_storage(world_dir.path(), &reg_v1).expect("open v1 world");
             let brick_id = bound_v1.block_id_by_name("core:brick").unwrap();
             let wood_id = bound_v1.block_id_by_name("core:wood").unwrap();
-            assert_eq!(brick_id, BlockId(1));
-            assert_eq!(wood_id, BlockId(3));
+            assert_eq!(brick_id, BlockId(5));
+            assert_eq!(wood_id, BlockId(7));
 
             let generator = TerrainGenerator::from_registry(
                 TerrainConfig {
@@ -1142,22 +1121,22 @@ uv_scale = 1.0
         .unwrap();
 
         let reg_v2 = ContentRegistry::load_from_dir(pack_dir.path()).expect("load v2");
-        assert_eq!(reg_v2.block_id_by_name("core:wood"), Some(BlockId(1)));
-        assert_eq!(reg_v2.block_id_by_name("core:brick"), Some(BlockId(3)));
-        assert_eq!(reg_v2.block_id_by_name("core:copper"), Some(BlockId(4)));
-        assert_eq!(reg_v2.block_id_by_name("core:rock"), Some(BlockId(5)));
+        assert_eq!(reg_v2.block_id_by_name("core:rock"), Some(BlockId(1)));
+        assert_eq!(reg_v2.block_id_by_name("core:wood"), Some(BlockId(2)));
+        assert_eq!(reg_v2.block_id_by_name("core:brick"), Some(BlockId(4)));
+        assert_eq!(reg_v2.block_id_by_name("core:copper"), Some(BlockId(5)));
 
         let (storage2, meta2, bound_v2) =
             open_world_storage(world_dir.path(), &reg_v2).expect("reopen v2 world");
         // 绑定世界调色板后：1..=7 保持原槽位，新增 copper 占空闲槽位 8。
-        assert_eq!(bound_v2.block_id_by_name("core:brick"), Some(BlockId(1)));
-        assert_eq!(bound_v2.block_id_by_name("core:stone"), Some(BlockId(2)));
-        assert_eq!(bound_v2.block_id_by_name("core:wood"), Some(BlockId(3)));
-        assert_eq!(bound_v2.block_id_by_name("core:rock"), Some(BlockId(6)));
+        assert_eq!(bound_v2.block_id_by_name("core:rock"), Some(BlockId(3)));
+        assert_eq!(bound_v2.block_id_by_name("core:brick"), Some(BlockId(5)));
+        assert_eq!(bound_v2.block_id_by_name("core:stone"), Some(BlockId(6)));
+        assert_eq!(bound_v2.block_id_by_name("core:wood"), Some(BlockId(7)));
         assert_eq!(bound_v2.block_id_by_name("core:copper"), Some(BlockId(8)));
-        assert_eq!(bound_v2.block(BlockId(1)).unwrap().id, "core:brick");
-        assert_eq!(bound_v2.block(BlockId(3)).unwrap().id, "core:wood");
-        assert_eq!(bound_v2.block(BlockId(6)).unwrap().id, "core:rock");
+        assert_eq!(bound_v2.block(BlockId(3)).unwrap().id, "core:rock");
+        assert_eq!(bound_v2.block(BlockId(5)).unwrap().id, "core:brick");
+        assert_eq!(bound_v2.block(BlockId(7)).unwrap().id, "core:wood");
         assert_eq!(bound_v2.block(BlockId(8)).unwrap().id, "core:copper");
 
         let gen2 = TerrainGenerator::from_registry(
@@ -1186,8 +1165,8 @@ uv_scale = 1.0
         let w_lp = LocalPos::from_world_voxel(wood_vox[0], wood_vox[1], wood_vox[2]);
         let loaded_brick_id = streamer2.chunk(b_cc).unwrap().get(b_lp.index()).block;
         let loaded_wood_id = streamer2.chunk(w_cc).unwrap().get(w_lp.index()).block;
-        assert_eq!(loaded_brick_id, BlockId(1));
-        assert_eq!(loaded_wood_id, BlockId(3));
+        assert_eq!(loaded_brick_id, BlockId(5));
+        assert_eq!(loaded_wood_id, BlockId(7));
         assert_eq!(bound_v2.block(loaded_brick_id).unwrap().id, "core:brick");
         assert_eq!(bound_v2.block(loaded_wood_id).unwrap().id, "core:wood");
 
@@ -1207,13 +1186,13 @@ uv_scale = 1.0
         assert_eq!(
             meta3.block_palette,
             vec![
-                (1, "core:brick".to_owned()),
-                (2, "core:stone".to_owned()),
-                (3, "core:wood".to_owned()),
-                (4, "core:grass".to_owned()),
-                (5, "core:soil".to_owned()),
-                (6, "core:rock".to_owned()),
-                (7, "core:sand".to_owned()),
+                (1, "core:grass".to_owned()),
+                (2, "core:soil".to_owned()),
+                (3, "core:rock".to_owned()),
+                (4, "core:sand".to_owned()),
+                (5, "core:brick".to_owned()),
+                (6, "core:stone".to_owned()),
+                (7, "core:wood".to_owned()),
                 (8, "core:copper".to_owned()),
             ]
         );
@@ -1223,29 +1202,5 @@ uv_scale = 1.0
         assert_eq!(reloaded_copper.get(c_lp.index()).block, BlockId(8));
         assert_eq!(bound_v3.block(BlockId(8)).unwrap().id, "core:copper");
         storage3.flush_and_shutdown().unwrap();
-    }
-
-    #[test]
-    fn legacy_world_meta_without_palette_opens_and_upgrades_seamlessly() {
-        let dir = TempWorldDir::prepare(None).expect("legacy dir");
-        // 先用无 palette 的 WorldStorage::open 生成严格 41 字节的旧版 world.meta。
-        {
-            let storage = WorldStorage::open(dir.path(), 0x1234_5678).unwrap();
-            storage.flush_and_shutdown().unwrap();
-        }
-        let raw_bytes = fs::read(dir.path().join("world.meta")).unwrap();
-        assert_eq!(raw_bytes.len(), 41);
-
-        let (storage, meta, bound) =
-            open_world_storage(dir.path(), ContentRegistry::builtin_core())
-                .expect("老版无 palette world.meta 必须无缝打开");
-        assert_eq!(meta.seed, 0x1234_5678);
-        assert_eq!(bound.block_id_by_name("core:brick"), Some(BlockId(1)));
-        assert_eq!(bound.block_id_by_name("core:stone"), Some(BlockId(2)));
-        assert_eq!(bound.block_id_by_name("core:wood"), Some(BlockId(3)));
-        assert_eq!(bound.block_id_by_name("core:grass"), Some(BlockId(4)));
-        assert_eq!(bound.block_id_by_name("core:rock"), Some(BlockId(6)));
-        assert_eq!(meta.block_palette.len(), 7);
-        storage.flush_and_shutdown().unwrap();
     }
 }

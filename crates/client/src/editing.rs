@@ -771,7 +771,7 @@ mod tests {
         let copper_id = registry
             .block_id_by_name("core:copper")
             .expect("core:copper");
-        assert_eq!(copper_id, BlockId(4));
+        assert_eq!(copper_id, BlockId(8));
         assert_eq!(registry.placeable_blocks().len(), 8);
 
         // 1. 验证统一 GPU 材质表已按数据填充 core:copper 参数并正确映射 BlockId。
@@ -882,14 +882,14 @@ mod tests {
             tf.look_at(Vec3::new(8.25, ground_point[1], 8.25), Vec3::NEG_Z);
         }
 
-        // 选中新增方块 "Copper" (Digit4)；Paused 态下右键不得穿透放置。
+        // 选中新增方块 "Copper" (Digit8)；Paused 态下右键不得穿透放置。
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::Digit4);
+            .press(KeyCode::Digit8);
         app.update();
         {
             let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-            keys.release(KeyCode::Digit4);
+            keys.release(KeyCode::Digit8);
             keys.clear();
         }
         let copper_entry = app
@@ -1011,14 +1011,14 @@ mod tests {
             BlockId(0)
         );
 
-        // 统一持有列表：[7]=Rock [Block], 末尾=Sand [Natural] 后滚轮向前循环回到 [1]=Brick。
+        // 统一持有列表：[3]=Rock [Block], 末尾=Sand [Natural] 后滚轮向前循环回到 [1]=Grass [Block]。
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::Digit7);
+            .press(KeyCode::Digit3);
         app.update();
         {
             let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-            keys.release(KeyCode::Digit7);
+            keys.release(KeyCode::Digit3);
             keys.clear();
         }
         assert_eq!(

@@ -1332,7 +1332,7 @@ mod tests {
             .resource_mut::<ButtonInput<MouseButton>>()
             .reset_all();
 
-        // 5. 瞄准地表，选 Stone (Digit2) 建造扣料（2 -> 1），再切 Brick (0 存货) 禁止放置。
+        // 5. 瞄准地表，选 Stone (Digit6) 建造扣料（2 -> 1），再切 Brick (Digit5, 0 存货) 禁止放置。
         let current_place_voxel = |app: &mut App| -> [i64; 3] {
             let world = app.world_mut();
             let (tr, fwd) = {
@@ -1361,7 +1361,7 @@ mod tests {
             tf.look_at(voxel_center(p1) - Vec3::Y * 0.45, Vec3::Y);
         }
         let placed_vox = current_place_voxel(&mut app);
-        press_key(&mut app, KeyCode::Digit2);
+        press_key(&mut app, KeyCode::Digit6);
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
             .press(MouseButton::Right);
@@ -1389,10 +1389,10 @@ mod tests {
                 .unwrap()
                 .get(b_lp.index())
                 .block,
-            BlockId(2)
+            BlockId(6)
         );
         let blocked_vox = current_place_voxel(&mut app);
-        press_key(&mut app, KeyCode::Digit1);
+        press_key(&mut app, KeyCode::Digit5);
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
             .press(MouseButton::Right);

@@ -22,7 +22,7 @@ use bevy::light::{CascadeShadowConfigBuilder, GlobalAmbientLight};
 use bevy::prelude::*;
 use bevy::window::{PresentMode, WindowResolution};
 use bevy::winit::WinitSettings;
-use world::{ContentRegistry, MAX_LOD_LEVEL, PlayMode, PlayerProfile, load_player_profile};
+use world::{ContentRegistry, MAX_LOD_LEVEL};
 
 use crate::bench::{BenchPlugin, EditBenchPlugin};
 use crate::camera::{CameraPlugin, CameraState, ViewConfig};
@@ -47,7 +47,6 @@ struct CliOptions {
     bench_edit: bool,
     bench_persist: bool,
     bench_speed_mps: Option<f32>,
-    world_dir: Option<PathBuf>,
     saves_dir: Option<PathBuf>,
     pack_dir: Option<PathBuf>,
     texture_size: Option<u32>,
@@ -70,7 +69,6 @@ where
     let mut bench_edit = false;
     let mut bench_persist = false;
     let mut bench_speed_mps = None;
-    let mut world_dir = None;
     let mut saves_dir = None;
     let mut pack_dir = None;
     let mut texture_size = None;
@@ -84,8 +82,7 @@ where
             "--help" | "-h" => {
                 println!(
                     "Verdantor 体素地形客户端\n\
-                     用法: verdantor [--world <dir>] [--saves-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=3>] [--vsync <on|off>] [--no-hud] [--bench-scene | --bench-edit | --bench-persist] [--speed <mps>]\n\
-                     --world <dir>        直进持久化世界目录（存在 world.meta 则恢复种子与姿态，否则新建；未传则进入标题界面）\n\
+                     用法: verdantor [--saves-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=3>] [--vsync <on|off>] [--no-hud] [--bench-scene | --bench-edit | --bench-persist] [--speed <mps>]\n\
                      --saves-dir <dir>    覆盖多世界存档根目录（默认 ./saves）\n\
                      --pack <dir>         覆盖官方内容包目录（默认查找 ./packs/core，不存在则回退内嵌核心包）\n\
                      --texture-size <px>  覆盖 PBR Texture2DArray 贴图边长（像素，默认自适应贴图尺寸，上限 1024）\n\
@@ -99,12 +96,6 @@ where
                      --speed <mps>        基准移动阶段飞行速度（m/s，L0-L3 默认 48.0，纯 L0 默认 24.0）"
                 );
                 return Ok(None);
-            }
-            "--world" => {
-                let Some(val) = args.next() else {
-                    return Err("--world 缺少目录路径参数".to_owned());
-                };
-                world_dir = Some(PathBuf::from(val.as_ref()));
             }
             "--saves-dir" => {
                 let Some(val) = args.next() else {
@@ -212,7 +203,6 @@ where
         bench_edit,
         bench_persist,
         bench_speed_mps,
-        world_dir,
         saves_dir,
         pack_dir,
         texture_size,
@@ -248,11 +238,11 @@ const fn desired_frame_latency_for_mode(_is_bench: bool) -> Option<NonZero<u32>>
     None
 }
 
-fn winit_settings_for_start(is_bench: bool, initial_mode: GameMode) -> WinitSettings {
+fn winit_settings_for_start(is_bench: bool) -> WinitSettings {
     if is_bench {
         WinitSettings::continuous()
     } else {
-        interactive_winit_settings(initial_mode, MenuBgMode::Live30Fps)
+        interactive_winit_settings(GameMode::Title, MenuBgMode::Live30Fps)
     }
 }
 
@@ -297,7 +287,7 @@ fn main() -> ExitCode {
     };
 
     let persist_temp_guard = if opts.bench_persist {
-        match TempWorldDir::prepare(opts.world_dir.as_deref()) {
+        match TempWorldDir::prepare() {
             Ok(guard) => Some(guard),
             Err(err) => {
                 eprintln!("{err}");
@@ -308,40 +298,18 @@ fn main() -> ExitCode {
         None
     };
 
-    let effective_world_dir = persist_temp_guard
-        .as_ref()
-        .map(|g| g.path().to_path_buf())
-        .or_else(|| opts.world_dir.clone());
-
-    let (storage, initial_meta, content) = match effective_world_dir.as_deref() {
-        Some(dir) => match open_world_storage(dir, &base_registry) {
-            Ok((storage, meta, bound)) => (Some(storage), Some(meta), Arc::new(bound)),
+    let (storage, content) = match persist_temp_guard.as_ref() {
+        Some(guard) => match open_world_storage(guard.path(), &base_registry) {
+            Ok((storage, _meta, bound)) => (Some(storage), Arc::new(bound)),
             Err(err) => {
                 eprintln!("{err}");
                 return ExitCode::FAILURE;
             }
         },
-        None => (None, None, Arc::new(base_registry.clone())),
-    };
-
-    let initial_profile = match effective_world_dir.as_deref() {
-        Some(dir) => match load_player_profile(dir, &content) {
-            Ok(profile) => profile,
-            Err(err) => {
-                eprintln!("{err}");
-                return ExitCode::FAILURE;
-            }
-        },
-        None => PlayerProfile::default(),
+        None => (None, Arc::new(base_registry.clone())),
     };
 
     let is_bench = opts.bench_scene || opts.bench_edit || opts.bench_persist;
-    let load_initial_world = is_bench || effective_world_dir.is_some();
-    let initial_mode = if !is_bench && opts.world_dir.is_none() {
-        GameMode::Title
-    } else {
-        GameMode::Paused
-    };
     let present_mode = resolve_present_mode(opts.vsync, is_bench);
     let resolution = if is_bench {
         WindowResolution::new(1280, 720).with_scale_factor_override(1.0)
@@ -352,23 +320,6 @@ fn main() -> ExitCode {
     let view_config = ViewConfig {
         radius_chunks: opts.radius_chunks,
         lod_max: opts.lod_max,
-    };
-
-    let camera_state = match initial_meta {
-        Some(ref meta) => CameraState::from_pose(
-            !is_bench,
-            meta.player_pos,
-            meta.player_yaw_pitch[0],
-            meta.player_yaw_pitch[1],
-        ),
-        None => CameraState::new(!is_bench),
-    };
-    let player_state = match initial_meta {
-        Some(ref meta) => {
-            let walk_mode = meta.walk_mode || initial_profile.play_mode == PlayMode::Survival;
-            PlayerState::from_meta(meta.player_pos, walk_mode)
-        }
-        None => PlayerState::default(),
     };
 
     let mut app = App::new();
@@ -382,7 +333,7 @@ fn main() -> ExitCode {
         }),
         ..default()
     }))
-    .insert_resource(winit_settings_for_start(is_bench, initial_mode))
+    .insert_resource(winit_settings_for_start(is_bench))
     .insert_resource(ClearColor(Color::srgb(0.54, 0.73, 0.90)))
     .insert_resource(GlobalAmbientLight {
         brightness: 260.0,
@@ -393,9 +344,9 @@ fn main() -> ExitCode {
         opts.saves_dir.unwrap_or_else(|| PathBuf::from("saves")),
     ))
     .insert_resource(view_config)
-    .insert_resource(camera_state)
-    .insert_resource(player_state)
-    .insert_resource(PlayerInventory::from_profile(initial_profile))
+    .insert_resource(CameraState::new(!is_bench))
+    .insert_resource(PlayerState::default())
+    .insert_resource(PlayerInventory::default())
     .insert_resource(EditState::from_registry(Arc::clone(&content)))
     .add_plugins((
         TerrainPlugin {
@@ -406,7 +357,7 @@ fn main() -> ExitCode {
         WorldSyncPlugin {
             burst_load_budget: is_bench,
             lod_max: opts.lod_max,
-            load_initial_world,
+            load_initial_world: is_bench,
             storage: storage.clone(),
             content: Arc::clone(&content),
         },
@@ -420,7 +371,7 @@ fn main() -> ExitCode {
     .add_systems(Startup, setup_lighting);
 
     if !is_bench {
-        app.insert_resource(PauseMenuState::for_mode(initial_mode))
+        app.insert_resource(PauseMenuState::for_mode(GameMode::Title))
             .add_plugins((MenuPlugin, TitlePlugin, InventoryUiPlugin));
     }
 
@@ -538,6 +489,7 @@ mod tests {
         assert!(parse_args_from(["--saves-dir"]).is_err());
         assert!(parse_args_from(["--texture-size"]).is_err());
         assert!(parse_args_from(["--texture-size", "0"]).is_err());
+        assert!(parse_args_from(["--world", "saves/w1"]).is_err());
     }
 
     #[test]
@@ -545,27 +497,7 @@ mod tests {
         assert_eq!(desired_frame_latency_for_mode(false), None);
         assert_eq!(desired_frame_latency_for_mode(true), None);
 
-        let interactive = winit_settings_for_start(false, GameMode::Paused);
-        assert_eq!(
-            interactive.focused_mode,
-            UpdateMode::Reactive {
-                wait: Duration::from_millis(33),
-                react_to_device_events: false,
-                react_to_user_events: true,
-                react_to_window_events: false,
-            }
-        );
-        assert_eq!(
-            interactive.unfocused_mode,
-            UpdateMode::Reactive {
-                wait: Duration::from_millis(33),
-                react_to_device_events: false,
-                react_to_user_events: true,
-                react_to_window_events: false,
-            }
-        );
-
-        let title = winit_settings_for_start(false, GameMode::Title);
+        let title = winit_settings_for_start(false);
         assert_eq!(
             title.focused_mode,
             UpdateMode::Reactive {
@@ -575,8 +507,17 @@ mod tests {
                 react_to_window_events: true,
             }
         );
+        assert_eq!(
+            title.unfocused_mode,
+            UpdateMode::Reactive {
+                wait: Duration::from_millis(100),
+                react_to_device_events: false,
+                react_to_user_events: true,
+                react_to_window_events: false,
+            }
+        );
 
-        let bench = winit_settings_for_start(true, GameMode::Paused);
+        let bench = winit_settings_for_start(true);
         assert_eq!(bench.focused_mode, UpdateMode::Continuous);
         assert_eq!(bench.unfocused_mode, UpdateMode::Continuous);
     }
