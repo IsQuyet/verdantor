@@ -8,8 +8,6 @@ use crate::{
 };
 
 const DIRTY_NODE_WEIGHT: f32 = 1.75;
-const OUT_FRUSTUM_WEIGHT: f32 = 0.5;
-const SQRT_3: f32 = 1.732_050_8;
 const TERRAIN_BAND_MIN_Y_M: f32 = -128.0;
 const TERRAIN_BAND_MAX_Y_M: f32 = 255.0;
 
@@ -24,13 +22,13 @@ pub enum LodQuality {
 
 impl LodQuality {
     /// 像素细分阈值（超过该值且存在子节点时裂开）。
-    /// 按客户端默认 `45°` 垂直视场角（~`73°` 横向 FOV）标定，`Medium` 在 720p 正前方约等价 `151m/302m/605m/1209m` 清晰度。
+    /// 按客户端默认 `45°` 垂直视场角、360° 旋转不变 SSE 标定，`Medium` 在 720p 下约等价 `124m/248m/497m/993m` 各向同性细化半径。
     #[must_use]
     pub const fn tau_split_px(self) -> f32 {
         match self {
-            Self::Low => 8.5,
-            Self::Medium => 5.75,
-            Self::High => 3.5,
+            Self::Low => 10.0,
+            Self::Medium => 7.0,
+            Self::High => 4.5,
         }
     }
 
@@ -130,7 +128,7 @@ impl LodViewParams {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RootGridBounds {
     min: [i64; 3],
     max: [i64; 3],
@@ -138,6 +136,16 @@ struct RootGridBounds {
 }
 
 impl RootGridBounds {
+    #[inline]
+    fn contains_coord(self, coord: ChunkCoord) -> bool {
+        coord.x >= self.min[0]
+            && coord.x <= self.max[0]
+            && coord.y >= self.min[1]
+            && coord.y <= self.max[1]
+            && coord.z >= self.min[2]
+            && coord.z <= self.max[2]
+    }
+
     #[inline]
     fn overlaps_from_above(self, lod: LodCoord) -> bool {
         debug_assert!(lod.level > self.level);
@@ -157,16 +165,65 @@ impl RootGridBounds {
     }
 }
 
-struct EvalContext<'a, F> {
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z ^ (z >> 27)
+    }
+}
+
+type FastHashSet<T> = HashSet<T, std::hash::BuildHasherDefault<FastHasher>>;
+
+struct EvalContext<F> {
     camera_pos: [f32; 3],
-    fwd: Option<[f32; 3]>,
-    cos_cone: f32,
     focal_px: f32,
     min_l0_radius_m: f32,
     tau_split: f32,
     tau_merge: f32,
-    prev_split: &'a HashSet<LodCoord>,
+    use_hysteresis: bool,
     has_dirty: F,
+}
+
+/// `LodTree::update` 产出的精确增量叶子变化集。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LodCutDiff {
+    pub added: Vec<LodCoord>,
+    pub removed: Vec<LodCoord>,
+}
+
+impl LodCutDiff {
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
 }
 
 /// 自顶向下八叉树屏幕空间误差（SSE）LOD Cut 选择器。
@@ -176,99 +233,250 @@ struct EvalContext<'a, F> {
 pub struct LodTree {
     desired: HashSet<LodCoord>,
     desired_l0: HashSet<ChunkCoord>,
-    split_nodes: HashSet<LodCoord>,
-    scratch_desired: HashSet<LodCoord>,
-    scratch_split: HashSet<LodCoord>,
+    split_nodes: FastHashSet<LodCoord>,
     roots: Option<RootGridBounds>,
     last_mode: Option<(u8, LodQuality)>,
 }
 
 impl LodTree {
-    /// 根据最新相机视图与脏块查询重新计算八叉树 Cut，返回目标叶子集合是否发生变更。
+    /// 根据最新相机视图与脏块查询增量更新 360° 旋转不变八叉树 Cut，并返回精确增量变化集。
     pub fn update(
         &mut self,
         view: LodViewParams,
         has_dirty: impl Fn(LodCoord) -> bool,
         force_reset_hysteresis: bool,
-    ) -> bool {
+    ) -> LodCutDiff {
         let max_lod = view.max_lod.min(MAX_LOD_LEVEL);
         let mode_key = (max_lod, view.quality);
-        if force_reset_hysteresis || self.last_mode != Some(mode_key) {
-            self.split_nodes.clear();
-            self.last_mode = Some(mode_key);
-        }
+        let mode_changed = self.last_mode != Some(mode_key);
+        let use_hysteresis = !force_reset_hysteresis && !mode_changed;
+        self.last_mode = Some(mode_key);
 
         let bounds = compute_root_bounds(view, max_lod);
+        let prev_roots = self.roots;
         self.roots = Some(bounds);
 
-        self.scratch_desired.clear();
-        self.scratch_split.clear();
-
         if max_lod == 0 {
+            return self.update_l0_only(prev_roots, bounds);
+        }
+
+        let half_fov_y = view.fov_y_rad.clamp(0.1, 2.8) * 0.5;
+        let tan_half_y = half_fov_y.tan().max(1e-4);
+        let focal_px = view.viewport_height_px.max(1.0) / (2.0 * tan_half_y);
+        let ctx = EvalContext {
+            camera_pos: view.camera_pos,
+            focal_px,
+            min_l0_radius_m: view.min_l0_radius_m.max(0.0),
+            tau_split: view.quality.tau_split_px(),
+            tau_merge: view.quality.tau_merge_px(),
+            use_hysteresis,
+            has_dirty,
+        };
+
+        let mut diff = LodCutDiff::default();
+        match prev_roots {
+            Some(prev) if prev.level == max_lod => {
+                if prev != bounds {
+                    for rz in prev.min[2]..=prev.max[2] {
+                        for ry in prev.min[1]..=prev.max[1] {
+                            for rx in prev.min[0]..=prev.max[0] {
+                                let c = ChunkCoord::new(rx, ry, rz);
+                                if !bounds.contains_coord(c) {
+                                    self.remove_existing_subtree(
+                                        LodCoord::new(max_lod, c),
+                                        &mut diff.removed,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                for rz in bounds.min[2]..=bounds.max[2] {
+                    for ry in bounds.min[1]..=bounds.max[1] {
+                        for rx in bounds.min[0]..=bounds.max[0] {
+                            let c = ChunkCoord::new(rx, ry, rz);
+                            let root = LodCoord::new(max_lod, c);
+                            if prev.contains_coord(c) {
+                                self.update_existing_node(root, &ctx, &mut diff);
+                            } else {
+                                self.insert_fresh_node(root, &ctx, Some(&mut diff.added));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                let mut prev_desired = std::mem::take(&mut self.desired);
+                self.desired_l0.clear();
+                self.split_nodes.clear();
+                for rz in bounds.min[2]..=bounds.max[2] {
+                    for ry in bounds.min[1]..=bounds.max[1] {
+                        for rx in bounds.min[0]..=bounds.max[0] {
+                            self.insert_fresh_node(
+                                LodCoord::new(max_lod, ChunkCoord::new(rx, ry, rz)),
+                                &ctx,
+                                None,
+                            );
+                        }
+                    }
+                }
+                for &lod in &self.desired {
+                    if !prev_desired.remove(&lod) {
+                        diff.added.push(lod);
+                    }
+                }
+                diff.removed.extend(prev_desired.drain());
+            }
+        }
+        diff
+    }
+
+    fn update_l0_only(
+        &mut self,
+        prev_roots: Option<RootGridBounds>,
+        bounds: RootGridBounds,
+    ) -> LodCutDiff {
+        self.split_nodes.clear();
+        let mut diff = LodCutDiff::default();
+        if let Some(prev) = prev_roots
+            && prev.level == 0
+        {
+            if prev == bounds {
+                return diff;
+            }
+            for rz in prev.min[2]..=prev.max[2] {
+                for ry in prev.min[1]..=prev.max[1] {
+                    for rx in prev.min[0]..=prev.max[0] {
+                        let c = ChunkCoord::new(rx, ry, rz);
+                        if !bounds.contains_coord(c) {
+                            let lod = LodCoord::l0(c);
+                            if self.desired.remove(&lod) {
+                                self.desired_l0.remove(&c);
+                                diff.removed.push(lod);
+                            }
+                        }
+                    }
+                }
+            }
             for rz in bounds.min[2]..=bounds.max[2] {
                 for ry in bounds.min[1]..=bounds.max[1] {
                     for rx in bounds.min[0]..=bounds.max[0] {
-                        self.scratch_desired
-                            .insert(LodCoord::l0(ChunkCoord::new(rx, ry, rz)));
+                        let c = ChunkCoord::new(rx, ry, rz);
+                        if !prev.contains_coord(c) {
+                            let lod = LodCoord::l0(c);
+                            if self.desired.insert(lod) {
+                                self.desired_l0.insert(c);
+                                diff.added.push(lod);
+                            }
+                        }
                     }
                 }
+            }
+            return diff;
+        }
+
+        let mut prev_desired = std::mem::take(&mut self.desired);
+        self.desired_l0.clear();
+        for rz in bounds.min[2]..=bounds.max[2] {
+            for ry in bounds.min[1]..=bounds.max[1] {
+                for rx in bounds.min[0]..=bounds.max[0] {
+                    let c = ChunkCoord::new(rx, ry, rz);
+                    let lod = LodCoord::l0(c);
+                    self.desired.insert(lod);
+                    self.desired_l0.insert(c);
+                    if !prev_desired.remove(&lod) {
+                        diff.added.push(lod);
+                    }
+                }
+            }
+        }
+        diff.removed.extend(prev_desired.drain());
+        diff
+    }
+
+    fn update_existing_node<F: Fn(LodCoord) -> bool>(
+        &mut self,
+        node: LodCoord,
+        ctx: &EvalContext<F>,
+        diff: &mut LodCutDiff,
+    ) {
+        if node.level == 0 {
+            return;
+        }
+        let was_split = self.split_nodes.contains(&node);
+        let should_split = node_should_split(node, was_split, ctx);
+        match (was_split, should_split) {
+            (false, false) => {}
+            (true, true) => {
+                for child in node.children() {
+                    self.update_existing_node(child, ctx, diff);
+                }
+            }
+            (false, true) => {
+                if self.desired.remove(&node) {
+                    diff.removed.push(node);
+                }
+                self.split_nodes.insert(node);
+                for child in node.children() {
+                    self.insert_fresh_node(child, ctx, Some(&mut diff.added));
+                }
+            }
+            (true, false) => {
+                self.split_nodes.remove(&node);
+                for child in node.children() {
+                    self.remove_existing_subtree(child, &mut diff.removed);
+                }
+                if self.desired.insert(node) {
+                    diff.added.push(node);
+                }
+            }
+        }
+    }
+
+    fn insert_fresh_node<F: Fn(LodCoord) -> bool>(
+        &mut self,
+        node: LodCoord,
+        ctx: &EvalContext<F>,
+        mut added: Option<&mut Vec<LodCoord>>,
+    ) {
+        if node.level == 0 {
+            self.desired.insert(node);
+            self.desired_l0.insert(node.coord);
+            if let Some(out) = added.as_deref_mut() {
+                out.push(node);
+            }
+            return;
+        }
+        if node_should_split(node, false, ctx) {
+            self.split_nodes.insert(node);
+            for child in node.children() {
+                self.insert_fresh_node(child, ctx, added.as_deref_mut());
             }
         } else {
-            let half_fov_y = view.fov_y_rad.clamp(0.1, 2.8) * 0.5;
-            let tan_half_y = half_fov_y.tan().max(1e-4);
-            let focal_px = view.viewport_height_px.max(1.0) / (2.0 * tan_half_y);
-            let cone_half_angle = (tan_half_y * 1.85).atan() + 0.14;
-            let cos_cone = cone_half_angle
-                .clamp(0.05, std::f32::consts::FRAC_PI_2)
-                .cos();
-
-            let ctx = EvalContext {
-                camera_pos: view.camera_pos,
-                fwd: normalize_dir(view.camera_forward),
-                cos_cone,
-                focal_px,
-                min_l0_radius_m: view.min_l0_radius_m.max(0.0),
-                tau_split: view.quality.tau_split_px(),
-                tau_merge: view.quality.tau_merge_px(),
-                prev_split: &self.split_nodes,
-                has_dirty,
-            };
-
-            for rz in bounds.min[2]..=bounds.max[2] {
-                for ry in bounds.min[1]..=bounds.max[1] {
-                    for rx in bounds.min[0]..=bounds.max[0] {
-                        cut_node(
-                            LodCoord::new(max_lod, ChunkCoord::new(rx, ry, rz)),
-                            &ctx,
-                            &mut self.scratch_desired,
-                            &mut self.scratch_split,
-                        );
-                    }
-                }
+            self.desired.insert(node);
+            if let Some(out) = added {
+                out.push(node);
             }
         }
+    }
 
-        std::mem::swap(&mut self.split_nodes, &mut self.scratch_split);
-        let changed = self.scratch_desired != self.desired;
-        if changed {
-            std::mem::swap(&mut self.desired, &mut self.scratch_desired);
-            self.desired_l0.clear();
-            self.desired_l0.extend(
-                self.desired
-                    .iter()
-                    .filter(|l| l.level == 0)
-                    .map(|l| l.coord),
-            );
+    fn remove_existing_subtree(&mut self, node: LodCoord, removed: &mut Vec<LodCoord>) {
+        if node.level > 0 && self.split_nodes.remove(&node) {
+            for child in node.children() {
+                self.remove_existing_subtree(child, removed);
+            }
+        } else if self.desired.remove(&node) {
+            if node.level == 0 {
+                self.desired_l0.remove(&node.coord);
+            }
+            removed.push(node);
         }
-        changed
     }
 
     pub fn clear(&mut self) {
         self.desired.clear();
         self.desired_l0.clear();
         self.split_nodes.clear();
-        self.scratch_desired.clear();
-        self.scratch_split.clear();
         self.roots = None;
         self.last_mode = None;
     }
@@ -325,17 +533,12 @@ impl LodTree {
     }
 }
 
-fn cut_node<F: Fn(LodCoord) -> bool>(
+#[inline]
+fn node_should_split<F: Fn(LodCoord) -> bool>(
     node: LodCoord,
-    ctx: &EvalContext<'_, F>,
-    desired: &mut HashSet<LodCoord>,
-    split_nodes: &mut HashSet<LodCoord>,
-) {
-    if node.level == 0 {
-        desired.insert(node);
-        return;
-    }
-
+    was_split: bool,
+    ctx: &EvalContext<F>,
+) -> bool {
     let size = node.size_meters();
     let min = [
         node.coord.x as f32 * size,
@@ -344,33 +547,21 @@ fn cut_node<F: Fn(LodCoord) -> bool>(
     ];
     let max = [min[0] + size, min[1] + size, min[2] + size];
     let d_min_raw = distance_point_to_aabb(ctx.camera_pos, min, max);
-
-    let should_split = if d_min_raw <= ctx.min_l0_radius_m {
-        true
+    if d_min_raw <= ctx.min_l0_radius_m {
+        return true;
+    }
+    let is_dirty = (ctx.has_dirty)(node);
+    if !is_dirty && (max[1] <= TERRAIN_BAND_MIN_Y_M || min[1] >= TERRAIN_BAND_MAX_Y_M) {
+        return false;
+    }
+    let d_min = d_min_raw.max(0.5);
+    let step_m = VOXEL_SIZE_METERS * (1_u32 << node.level) as f32;
+    let dirty_weight = if is_dirty { DIRTY_NODE_WEIGHT } else { 1.0 };
+    let sse_px = (step_m * dirty_weight * ctx.focal_px) / d_min;
+    if ctx.use_hysteresis && was_split {
+        sse_px >= ctx.tau_merge
     } else {
-        let d_min = d_min_raw.max(0.5);
-        let step_m = VOXEL_SIZE_METERS * (1_u32 << node.level) as f32;
-        let dirty_weight = if (ctx.has_dirty)(node) {
-            DIRTY_NODE_WEIGHT
-        } else {
-            1.0
-        };
-        let frustum_weight = node_frustum_weight(ctx, min, size);
-        let sse_px = (step_m * dirty_weight * frustum_weight * ctx.focal_px) / d_min;
-        if ctx.prev_split.contains(&node) {
-            sse_px >= ctx.tau_merge
-        } else {
-            sse_px > ctx.tau_split
-        }
-    };
-
-    if should_split {
-        split_nodes.insert(node);
-        for child in node.children() {
-            cut_node(child, ctx, desired, split_nodes);
-        }
-    } else {
-        desired.insert(node);
+        sse_px > ctx.tau_split
     }
 }
 
@@ -404,47 +595,6 @@ fn distance_point_to_aabb(p: [f32; 3], min: [f32; 3], max: [f32; 3]) -> f32 {
     let dy = (min[1] - p[1]).max(0.0).max(p[1] - max[1]);
     let dz = (min[2] - p[2]).max(0.0).max(p[2] - max[2]);
     (dx * dx + dy * dy + dz * dz).sqrt()
-}
-
-#[inline]
-fn normalize_dir(v: [f32; 3]) -> Option<[f32; 3]> {
-    let len_sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-    if !len_sq.is_finite() || len_sq < 1e-8 {
-        return None;
-    }
-    let inv = 1.0 / len_sq.sqrt();
-    Some([v[0] * inv, v[1] * inv, v[2] * inv])
-}
-
-#[inline]
-fn node_frustum_weight<F>(ctx: &EvalContext<'_, F>, min: [f32; 3], size: f32) -> f32 {
-    let Some(fwd) = ctx.fwd else {
-        return 1.0;
-    };
-    let half = size * 0.5;
-    let dx = (min[0] + half) - ctx.camera_pos[0];
-    let dy = (min[1] + half) - ctx.camera_pos[1];
-    let dz = (min[2] + half) - ctx.camera_pos[2];
-    let dist_sq = dx * dx + dy * dy + dz * dz;
-    let sphere_r = half * SQRT_3;
-    let r_pad = sphere_r + 1.0;
-    if dist_sq <= r_pad * r_pad {
-        return 1.0;
-    }
-    let dist = dist_sq.sqrt();
-    let cos_center = ((dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / dist).clamp(-1.0, 1.0);
-    if cos_center >= ctx.cos_cone {
-        return 1.0;
-    }
-    let sin_alpha = (sphere_r / dist).min(1.0);
-    let cos_alpha = (1.0 - sin_alpha * sin_alpha).sqrt();
-    let sin_center = (1.0 - cos_center * cos_center).max(0.0).sqrt();
-    let cos_min_edge = cos_center * cos_alpha + sin_center * sin_alpha;
-    if cos_min_edge >= ctx.cos_cone {
-        1.0
-    } else {
-        OUT_FRUSTUM_WEIGHT
-    }
 }
 
 #[cfg(test)]
@@ -577,8 +727,8 @@ mod tests {
     #[test]
     fn hysteresis_deadband_prevents_split_merge_oscillation() {
         // 目标节点 L1(1, 0, 0) 的 AABB 在 x ∈ [32, 64], y ∈ [0, 32], z ∈ [0, 32]。
-        // 720p, 45° FOV 下 f_px ≈ 869.12。Medium: tau_split = 5.75, tau_merge = 4.3125。
-        // L1 step_m = 1.0 => split 边界 d ≈ 151.2m, merge 边界 d ≈ 201.5m。
+        // 720p, 45° FOV 下 f_px ≈ 869.12。Medium: tau_split = 7.0, tau_merge = 5.25。
+        // L1 step_m = 1.0 => split 边界 d ≈ 124.2m, merge 边界 d ≈ 165.5m。
         let node = LodCoord::new(1, ChunkCoord::new(1, 0, 0));
         let mut tree = LodTree::default();
         let make_view = |cam_x: f32| LodViewParams {
@@ -592,33 +742,42 @@ mod tests {
             root_radius: 6,
         };
 
-        // d = 170m (64 + 170 = 234m): sse ≈ 5.11 ∈ [4.3125, 5.75]，初次未裂开 -> 保持 L1。
-        tree.update(make_view(234.0), |_| false, false);
+        // d = 140m (64 + 140 = 204m): sse ≈ 6.21 ∈ [5.25, 7.0]，初次未裂开 -> 保持 L1。
+        tree.update(make_view(204.0), |_| false, false);
         assert!(tree.is_desired(node), "滞回带内初次应保持未裂开 L1");
 
-        // 向前跨入 d = 140m (204m): sse ≈ 6.21 > 5.75 -> 裂开为 L0。
-        tree.update(make_view(204.0), |_| false, false);
+        // 向前跨入 d = 110m (174m): sse ≈ 7.90 > 7.0 -> 裂开为 L0。
+        tree.update(make_view(174.0), |_| false, false);
         assert!(!tree.is_desired(node), "越过 tau_split 后必须裂开");
         assert!(tree.split_nodes.contains(&node));
 
-        // 退回滞回带内部 d = 170m (234m) 并小幅抖动到 185m (249m, sse ≈ 4.70 >= 4.3125): 保持细分！
-        tree.update(make_view(234.0), |_| false, false);
+        // 退回滞回带内部 d = 140m (204m) 并小幅抖动到 155m (219m, sse ≈ 5.61 >= 5.25): 保持细分！
+        tree.update(make_view(204.0), |_| false, false);
         assert!(!tree.is_desired(node), "退回滞回带内不得立刻合并");
-        tree.update(make_view(249.0), |_| false, false);
+        tree.update(make_view(219.0), |_| false, false);
         assert!(!tree.is_desired(node), "仍在 tau_merge 上方应维持细分");
 
-        // 继续远离至 d = 215m (279m, sse ≈ 4.04 < 4.3125): 跌破 tau_merge 才合并回 L1！
-        tree.update(make_view(279.0), |_| false, false);
+        // 继续远离至 d = 180m (244m, sse ≈ 4.83 < 5.25): 跌破 tau_merge 才合并回 L1！
+        tree.update(make_view(244.0), |_| false, false);
         assert!(tree.is_desired(node), "跌破 tau_merge 后应合并回 L1");
     }
 
     #[test]
-    fn frustum_relaxes_behind_camera_while_l0_floor_protects_feet_looking_up() {
+    fn rotation_360_invariance_and_l0_floor_protection() {
         let mut tree = LodTree::default();
-        // 玩家在 [8, 16, 8] 垂直抬头看天 (+Y)，前方正上方较远与脚下/背后对比。
-        let up_view = LodViewParams {
+        let dirs = [
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.577, 0.577, 0.577],
+            [-0.707, -0.408, 0.577],
+        ];
+        let mut view = LodViewParams {
             camera_pos: [8.0, 16.0, 8.0],
-            camera_forward: [0.0, 1.0, 0.0],
+            camera_forward: dirs[0],
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px: 720.0,
             max_lod: 4,
@@ -626,22 +785,111 @@ mod tests {
             quality: LodQuality::Medium,
             root_radius: 8,
         };
-        tree.update(up_view, |_| false, false);
+        let initial = tree.update(view, |_| false, false);
+        assert!(!initial.is_empty());
         assert_strict_partition(&tree);
 
-        // 抬头看天时脚下与身边 72m 内强制保底 L0。
+        // 原地任意 90°/180°/360° 转动朝向，Cut 必须完全零变更。
+        for fwd in dirs {
+            view.camera_forward = fwd;
+            let diff = tree.update(view, |_| false, false);
+            assert!(
+                diff.is_empty(),
+                "原地转向 {fwd:?} 不得产生 added/removed: {diff:?}"
+            );
+        }
+
+        // 脚下 72m 内保底 L0，前后同距处细节完全对称（各向同性）。
         for cz in -2..=2 {
             for cx in -2..=2 {
                 assert!(
                     tree.contains_l0(ChunkCoord::new(cx, 0, cz)),
-                    "抬头看天时脚下周边 ({cx}, 0, {cz}) 必须保持 L0"
+                    "脚下周边 ({cx}, 0, {cz}) 必须保持 L0"
                 );
             }
         }
+        assert_eq!(
+            tree.contains_l0(ChunkCoord::new(0, 0, -7)),
+            tree.contains_l0(ChunkCoord::new(0, 0, 7))
+        );
+    }
 
-        // 水平面朝 -Z 看，比较正前方 100m 与正背后 120m 的细致程度。
-        let horiz_view = LodViewParams {
-            camera_pos: [8.0, 16.0, 8.0],
+    #[test]
+    fn incremental_diff_matches_desired_across_multi_step_moves() {
+        let mut tree = LodTree::default();
+        let mut incremental = HashSet::new();
+        let steps = [
+            ([8.0, 15.5, 8.0], [0.0, 0.0, -1.0], 4_u8, LodQuality::Medium),
+            ([24.0, 15.5, -16.0], [1.0, 0.0, 0.0], 4, LodQuality::Medium),
+            (
+                [128.0, 48.0, -190.0],
+                [-0.5, 0.5, 0.7],
+                4,
+                LodQuality::Medium,
+            ),
+            ([128.0, 48.0, -190.0], [0.0, 1.0, 0.0], 4, LodQuality::High),
+            ([140.0, 48.0, -210.0], [0.0, -1.0, 0.0], 3, LodQuality::Low),
+            ([-80.0, 10.0, 320.0], [0.0, 0.0, 1.0], 0, LodQuality::Medium),
+            (
+                [8.0, 15.5, 8.0],
+                [0.25, -0.22, -0.94],
+                4,
+                LodQuality::Medium,
+            ),
+        ];
+
+        for (pos, fwd, max_lod, quality) in steps {
+            let view = LodViewParams {
+                camera_pos: pos,
+                camera_forward: fwd,
+                fov_y_rad: std::f32::consts::FRAC_PI_4,
+                viewport_height_px: 720.0,
+                max_lod,
+                min_l0_radius_m: 64.0,
+                quality,
+                root_radius: 4,
+            };
+            let diff = tree.update(view, |_| false, false);
+            assert_strict_partition(&tree);
+
+            let added_set: HashSet<LodCoord> = diff.added.iter().copied().collect();
+            let removed_set: HashSet<LodCoord> = diff.removed.iter().copied().collect();
+            assert_eq!(added_set.len(), diff.added.len(), "added 不得重复");
+            assert_eq!(removed_set.len(), diff.removed.len(), "removed 不得重复");
+            assert!(
+                added_set.is_disjoint(&removed_set),
+                "added/removed 必须互斥"
+            );
+
+            for lod in diff.removed {
+                assert!(
+                    incremental.remove(&lod),
+                    "removed 节点 {lod:?} 原本必须存在"
+                );
+            }
+            for lod in diff.added {
+                assert!(incremental.insert(lod), "added 节点 {lod:?} 原本不得存在");
+            }
+            assert_eq!(
+                incremental,
+                *tree.desired(),
+                "增量集合必须与 desired 100% 一致"
+            );
+            assert_eq!(
+                tree.desired()
+                    .iter()
+                    .filter(|l| l.level == 0)
+                    .map(|l| l.coord)
+                    .collect::<HashSet<_>>(),
+                *tree.desired_l0()
+            );
+        }
+    }
+
+    #[test]
+    fn terrain_band_pruning_stops_deep_rock_subdivision_at_l4() {
+        let view = LodViewParams {
+            camera_pos: [8.0, 15.5, 8.0],
             camera_forward: [0.0, 0.0, -1.0],
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px: 720.0,
@@ -650,12 +898,31 @@ mod tests {
             quality: LodQuality::Medium,
             root_radius: 8,
         };
-        tree.update(horiz_view, |_| false, false);
-        // 前方 z ∈ [-112, -96] (d ≈ 104m < 151m): 应精细至 L0。
-        assert!(tree.contains_l0(ChunkCoord::new(0, 0, -7)));
-        // 背后 z ∈ [+128, +144] (d_min = 120m > 72m, 背后 0.5x -> sse ≈ 3.62 < 5.75): 不再保留 L0，由 L1 覆盖。
-        assert!(!tree.contains_l0(ChunkCoord::new(0, 0, 8)));
-        assert!(tree.is_desired(LodCoord::new(1, ChunkCoord::new(0, 0, 4))));
+        let mut clean_tree = LodTree::default();
+        clean_tree.update(view, |_| false, false);
+        assert_strict_partition(&clean_tree);
+
+        // y ∈ [-256, -128] 处于有效地形带之下且无脏块时，绝不能继续拆出 L0/L1/L2 深岩空块。
+        for &leaf in clean_tree.desired() {
+            let max_y = (leaf.coord.y + 1) as f32 * leaf.size_meters();
+            if max_y <= TERRAIN_BAND_MIN_Y_M {
+                assert!(
+                    leaf.level >= 3,
+                    "深岩带外节点 {leaf:?} (max_y={max_y}) 不得细化到 L2 以下"
+                );
+            }
+        }
+
+        // 若该深岩带内存在脏块，则必须允许继续细分以承载玩家编辑。
+        let dirty_l3 = LodCoord::new(3, ChunkCoord::new(0, -2, 0));
+        let dirty_l2 = LodCoord::new(2, ChunkCoord::new(0, -3, 0));
+        let mut dirty_tree = LodTree::default();
+        dirty_tree.update(
+            view,
+            |c| c == dirty_l3 || c == dirty_l2 || dirty_l2.has_ancestor(c),
+            false,
+        );
+        assert!(!dirty_tree.is_desired(dirty_l3));
     }
 
     #[test]
