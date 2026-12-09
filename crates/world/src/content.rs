@@ -283,7 +283,7 @@ impl ContentRegistry {
         let read = |name: &str| -> Result<String, String> {
             let path = dir.join(name);
             fs::read_to_string(&path)
-                .map_err(|e| format!("读取内容包文件 '{}' 失败: {e}", path.display()))
+                .map_err(|e| format!("Failed to read pack file '{}': {e}", path.display()))
         };
         let pack_toml = read("pack.toml")?;
         let materials_toml = read("materials.toml")?;
@@ -293,7 +293,7 @@ impl ContentRegistry {
             Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
             Err(e) => {
                 return Err(format!(
-                    "读取内容包文件 '{}' 失败: {e}",
+                    "Failed to read pack file '{}': {e}",
                     recipes_path.display()
                 ));
             }
@@ -315,16 +315,16 @@ impl ContentRegistry {
         recipes_toml: &str,
     ) -> Result<Self, String> {
         let pack: PackMeta =
-            toml::from_str(pack_toml).map_err(|e| format!("解析 pack.toml 失败: {e}"))?;
+            toml::from_str(pack_toml).map_err(|e| format!("Failed to parse pack.toml: {e}"))?;
         validate_non_empty("pack.id", &pack.id)?;
         validate_non_empty("pack.name", &pack.name)?;
         validate_non_empty("pack.version", &pack.version)?;
 
-        let raw_mats: RawMaterialsFile =
-            toml::from_str(materials_toml).map_err(|e| format!("解析 materials.toml 失败: {e}"))?;
+        let raw_mats: RawMaterialsFile = toml::from_str(materials_toml)
+            .map_err(|e| format!("Failed to parse materials.toml: {e}"))?;
         if raw_mats.materials.len() > MAX_BLOCK_ID {
             return Err(format!(
-                "物质总数 {} 超过上限 {MAX_BLOCK_ID}",
+                "Material count {} exceeds limit {MAX_BLOCK_ID}",
                 raw_mats.materials.len()
             ));
         }
@@ -335,7 +335,8 @@ impl ContentRegistry {
                 recipes: Vec::new(),
             }
         } else {
-            toml::from_str(recipes_toml).map_err(|e| format!("解析 recipes.toml 失败: {e}"))?
+            toml::from_str(recipes_toml)
+                .map_err(|e| format!("Failed to parse recipes.toml: {e}"))?
         };
 
         let mut materials = Vec::with_capacity(raw_mats.materials.len() + 1);
@@ -374,14 +375,17 @@ impl ContentRegistry {
 
             let slot = u16::try_from(idx + 1).expect("物质数量已校验 <= u16::MAX");
             if material_by_name.insert(raw.id.clone(), slot).is_some() {
-                return Err(format!("materials.toml 存在重复物质 ID '{}'", raw.id));
+                return Err(format!(
+                    "Duplicate material ID '{}' in materials.toml",
+                    raw.id
+                ));
             }
 
             let natural_id = if has_natural {
                 let next_nat = natural_palette.len() + 1;
                 if next_nat > MAX_NATURAL_ID {
                     return Err(format!(
-                        "自然形态物质数量 {} 超过上限 {MAX_NATURAL_ID}",
+                        "Natural material count {} exceeds limit {MAX_NATURAL_ID}",
                         next_nat
                     ));
                 }
@@ -399,7 +403,7 @@ impl ContentRegistry {
                 let next_blk = block_palette.len() + 1;
                 if next_blk > MAX_BLOCK_ID {
                     return Err(format!(
-                        "硬方块形态物质数量 {} 超过上限 {MAX_BLOCK_ID}",
+                        "Block material count {} exceeds limit {MAX_BLOCK_ID}",
                         next_blk
                     ));
                 }
@@ -464,7 +468,7 @@ impl ContentRegistry {
             validate_rgb("base_color", &tool.id, tool.base_color)?;
 
             if item_by_id.contains_key(&tool.id) {
-                return Err(format!("存在重复物品 ID '{}'", tool.id));
+                return Err(format!("Duplicate item ID '{}'", tool.id));
             }
             let item_idx = items.len();
             item_by_id.insert(tool.id.clone(), item_idx);
@@ -487,19 +491,22 @@ impl ContentRegistry {
             validate_non_empty("recipe.id", &raw_rec.id)?;
             validate_non_empty(&format!("recipe '{}' output", raw_rec.id), &raw_rec.output)?;
             if recipe_by_id.contains_key(&raw_rec.id) {
-                return Err(format!("recipes.toml 存在重复配方 ID '{}'", raw_rec.id));
+                return Err(format!(
+                    "Duplicate recipe ID '{}' in recipes.toml",
+                    raw_rec.id
+                ));
             }
             if raw_rec.output_count == 0 {
-                return Err(format!("配方 '{}' output_count 不能为 0", raw_rec.id));
+                return Err(format!("Recipe '{}' output_count cannot be 0", raw_rec.id));
             }
             if !item_by_id.contains_key(&raw_rec.output) {
                 return Err(format!(
-                    "配方 '{}' 引用了不存在的输出物品 '{}'",
+                    "Recipe '{}' references unknown output item '{}'",
                     raw_rec.id, raw_rec.output
                 ));
             }
             if raw_rec.inputs.is_empty() {
-                return Err(format!("配方 '{}' inputs 不能为空", raw_rec.id));
+                return Err(format!("Recipe '{}' inputs cannot be empty", raw_rec.id));
             }
             let mut seen_inputs = HashSet::with_capacity(raw_rec.inputs.len());
             let mut inputs = Vec::with_capacity(raw_rec.inputs.len());
@@ -507,19 +514,19 @@ impl ContentRegistry {
                 validate_non_empty(&format!("recipe '{}' input.item", raw_rec.id), &ing.item)?;
                 if ing.count == 0 {
                     return Err(format!(
-                        "配方 '{}' 原料 '{}' 数量不能为 0",
+                        "Recipe '{}' ingredient '{}' count cannot be 0",
                         raw_rec.id, ing.item
                     ));
                 }
                 if !item_by_id.contains_key(&ing.item) {
                     return Err(format!(
-                        "配方 '{}' 引用了不存在的原料物品 '{}'",
+                        "Recipe '{}' references unknown ingredient item '{}'",
                         raw_rec.id, ing.item
                     ));
                 }
                 if !seen_inputs.insert(ing.item.clone()) {
                     return Err(format!(
-                        "配方 '{}' 存在重复原料项 '{}'",
+                        "Recipe '{}' has duplicate ingredient '{}'",
                         raw_rec.id, ing.item
                     ));
                 }
@@ -678,7 +685,7 @@ impl ContentRegistry {
             by_name: nat_map,
             palette: natural_palette,
             ..
-        } = bind_slots("自然材质", MAX_NATURAL_ID, saved_naturals, &active_naturals)?;
+        } = bind_slots("natural", MAX_NATURAL_ID, saved_naturals, &active_naturals)?;
         let natural_by_name: HashMap<String, NaturalId> = nat_map
             .iter()
             .map(|(k, &v)| (k.clone(), NaturalId(v)))
@@ -690,7 +697,7 @@ impl ContentRegistry {
             active_slots: bound_block_order,
             by_name: blk_map,
             palette: block_palette,
-        } = bind_slots("硬方块", MAX_BLOCK_ID, saved_blocks, &active_blocks)?;
+        } = bind_slots("block", MAX_BLOCK_ID, saved_blocks, &active_blocks)?;
         let block_by_name: HashMap<String, BlockId> = blk_map
             .iter()
             .map(|(k, &v)| (k.clone(), BlockId(v)))
@@ -759,18 +766,22 @@ fn bind_slots(
     for (id, name) in saved {
         if *id == 0 || usize::from(*id) > max_id {
             return Err(format!(
-                "world.meta 中{kind}调色板 ID {} 超出合法范围 1..={max_id}",
+                "world.meta {kind} palette ID {} out of range 1..={max_id}",
                 id
             ));
         }
         if name.trim().is_empty() {
-            return Err(format!("world.meta 中{kind}调色板 ID {id} 名称为空"));
+            return Err(format!("world.meta {kind} palette ID {id} has empty name"));
         }
         if !used_ids.insert(*id) {
-            return Err(format!("world.meta 中{kind}调色板存在重复槽位 ID {id}"));
+            return Err(format!(
+                "Duplicate {kind} palette slot ID {id} in world.meta"
+            ));
         }
         if !seen_saved_names.insert(name.as_str()) {
-            return Err(format!("world.meta 中{kind}调色板存在重复名称 '{name}'"));
+            return Err(format!(
+                "Duplicate {kind} palette name '{name}' in world.meta"
+            ));
         }
         max_assigned = max_assigned.max(*id);
     }
@@ -797,7 +808,7 @@ fn bind_slots(
         let next = usize::from(max_assigned) + 1;
         if next > max_id {
             return Err(format!(
-                "绑定世界调色板后{kind}数量超过上限 {max_id}（当前需要槽位 {next}）"
+                "Palette count for {kind} exceeds limit {max_id} after binding (needs slot {next})"
             ));
         }
         let next_u16 = next as u16;
@@ -820,7 +831,7 @@ fn bind_slots(
 
 fn parse_forms(id: &str, forms: &[MaterialForm]) -> Result<(bool, bool), String> {
     if forms.is_empty() {
-        return Err(format!("物质 '{id}' forms 不能为空"));
+        return Err(format!("Material '{id}' forms cannot be empty"));
     }
     let mut has_natural = false;
     let mut has_block = false;
@@ -828,13 +839,13 @@ fn parse_forms(id: &str, forms: &[MaterialForm]) -> Result<(bool, bool), String>
         match form {
             MaterialForm::Natural => {
                 if has_natural {
-                    return Err(format!("物质 '{id}' forms 存在重复项 'natural'"));
+                    return Err(format!("Material '{id}' forms has duplicate 'natural'"));
                 }
                 has_natural = true;
             }
             MaterialForm::Block => {
                 if has_block {
-                    return Err(format!("物质 '{id}' forms 存在重复项 'block'"));
+                    return Err(format!("Material '{id}' forms has duplicate 'block'"));
                 }
                 has_block = true;
             }
@@ -845,14 +856,16 @@ fn parse_forms(id: &str, forms: &[MaterialForm]) -> Result<(bool, bool), String>
 
 fn validate_non_empty(label: &str, value: &str) -> Result<(), String> {
     if value.trim().is_empty() {
-        return Err(format!("{label} 不能为空"));
+        return Err(format!("{label} cannot be empty"));
     }
     Ok(())
 }
 
 fn validate_hardness(id: &str, hardness: f32) -> Result<(), String> {
     if !hardness.is_finite() || hardness < 0.0 {
-        return Err(format!("'{id}' hardness ({hardness}) 必须为非负有限数"));
+        return Err(format!(
+            "'{id}' hardness ({hardness}) must be a non-negative finite number"
+        ));
     }
     Ok(())
 }
@@ -864,7 +877,7 @@ fn validate_grid_size(id: &str, grid_size: [u8; 2]) -> Result<(), String> {
         || grid_size[1] > MAX_ITEM_GRID_SIZE
     {
         return Err(format!(
-            "'{id}' grid_size ({grid_size:?}) 必须在 1..={MAX_ITEM_GRID_SIZE} 范围内"
+            "'{id}' grid_size ({grid_size:?}) must be within 1..={MAX_ITEM_GRID_SIZE}"
         ));
     }
     Ok(())
@@ -872,14 +885,16 @@ fn validate_grid_size(id: &str, grid_size: [u8; 2]) -> Result<(), String> {
 
 fn validate_stack_limit(id: &str, stack_limit: u32) -> Result<(), String> {
     if stack_limit == 0 {
-        return Err(format!("'{id}' stack_limit 不能为 0"));
+        return Err(format!("'{id}' stack_limit cannot be 0"));
     }
     Ok(())
 }
 
 fn validate_mining_speed(id: &str, speed: f32) -> Result<(), String> {
     if !speed.is_finite() || speed <= 0.0 {
-        return Err(format!("'{id}' mining_speed ({speed}) 必须为正有限数"));
+        return Err(format!(
+            "'{id}' mining_speed ({speed}) must be a positive finite number"
+        ));
     }
     Ok(())
 }
@@ -887,7 +902,7 @@ fn validate_mining_speed(id: &str, speed: f32) -> Result<(), String> {
 fn validate_roughness(id: &str, roughness: f32) -> Result<(), String> {
     if !roughness.is_finite() || !(0.04..=1.0).contains(&roughness) {
         return Err(format!(
-            "'{id}' roughness ({roughness}) 必须在 0.04..=1.0 之间"
+            "'{id}' roughness ({roughness}) must be within 0.04..=1.0"
         ));
     }
     Ok(())
@@ -895,7 +910,9 @@ fn validate_roughness(id: &str, roughness: f32) -> Result<(), String> {
 
 fn validate_uv_scale(id: &str, uv_scale: f32) -> Result<(), String> {
     if !uv_scale.is_finite() || uv_scale <= 0.0 {
-        return Err(format!("'{id}' uv_scale ({uv_scale}) 必须为正有限数"));
+        return Err(format!(
+            "'{id}' uv_scale ({uv_scale}) must be a positive finite number"
+        ));
     }
     Ok(())
 }
@@ -906,7 +923,7 @@ fn validate_rgb(field: &str, id: &str, rgb: [f32; 3]) -> Result<(), String> {
         .any(|c| !c.is_finite() || !(0.0..=1.0).contains(c))
     {
         return Err(format!(
-            "'{id}' {field} ({rgb:?}) 每个颜色分量必须在 0.0..=1.0 之间"
+            "'{id}' {field} ({rgb:?}) color components must be within 0.0..=1.0"
         ));
     }
     Ok(())
@@ -923,7 +940,7 @@ fn validate_rel_texture_path(id: &str, field: &str, rel: &str) -> Result<(), Str
         || path.components().any(|c| matches!(c, Component::ParentDir))
     {
         return Err(format!(
-            "'{id}' {field} ('{rel}') 必须为内容包内的安全相对路径"
+            "'{id}' {field} ('{rel}') must be a safe relative path inside the pack"
         ));
     }
     Ok(())
