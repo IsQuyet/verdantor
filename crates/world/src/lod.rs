@@ -1,9 +1,9 @@
 use voxel::{CHUNK_EDGE, ChunkCoord};
 
-pub const MAX_LOD_LEVEL: u8 = 3;
-pub const LOD_LEVEL_COUNT: usize = 4;
+pub const MAX_LOD_LEVEL: u8 = 4;
+pub const LOD_LEVEL_COUNT: usize = 5;
 
-/// 多级同心 LOD 区块坐标（`level ∈ 0..=3`，体素步长 `step = 1 << level`）。
+/// 多级八叉树 LOD 区块坐标（`level ∈ 0..=4`，体素步长 `step = 1 << level`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct LodCoord {
     pub level: u8,

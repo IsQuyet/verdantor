@@ -10,7 +10,7 @@ use world::{
 
 const WARMUP: usize = 10;
 const SAMPLES: usize = 101;
-const LOD_SKIRT_DEPTH: f32 = 0.75;
+const LOD_SKIRT_DEPTH: f32 = 1.5;
 
 fn median_us(mut samples: Vec<f64>) -> f64 {
     samples.sort_by(f64::total_cmp);
@@ -79,7 +79,7 @@ fn bench_single_lod_gen_mesh(generator: &TerrainGenerator) -> [f64; LOD_LEVEL_CO
     }
     medians[0] = median_us(l0_times);
 
-    // L1–L3：按步长直接填充 36³ 边带 + SurfaceNets（含边界裙边）。
+    // L1–L4：按步长直接填充 36³ 边带 + SurfaceNets（含边界裙边）。
     for (level, slot) in medians.iter_mut().enumerate().skip(1) {
         let coord = LodCoord::new(level as u8, ChunkCoord::new(0, 0, 0));
         for _ in 0..WARMUP {
@@ -171,7 +171,7 @@ fn main() {
     println!("bytes_per_voxel : {:.4} B/voxel", stats_m1.bytes_per_voxel);
 
     println!();
-    println!("=== 1024m L0-L3 Cascaded Streaming Benchmark (max_lod=3, radius=8) ===");
+    println!("=== 2048m L0-L4 Octree SSE Streaming Benchmark (max_lod=4, radius=8) ===");
     let single_medians = bench_single_lod_gen_mesh(&generator);
     let start_lod = Instant::now();
     let mut streamer_lod = WorldStreamer::new(generator, StreamerConfig::default());

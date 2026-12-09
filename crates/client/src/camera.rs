@@ -5,6 +5,8 @@ use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use voxel::ChunkCoord;
 
+use world::LodQuality;
+
 use crate::menu::PauseMenuState;
 use crate::mesh_pack::CHUNK_SIZE_METERS;
 
@@ -108,6 +110,17 @@ impl CameraState {
 pub struct ViewConfig {
     pub radius_chunks: i64,
     pub lod_max: u8,
+    pub lod_quality: LodQuality,
+}
+
+impl Default for ViewConfig {
+    fn default() -> Self {
+        Self {
+            radius_chunks: 8,
+            lod_max: world::MAX_LOD_LEVEL,
+            lod_quality: LodQuality::Medium,
+        }
+    }
 }
 
 impl ViewConfig {
@@ -133,7 +146,7 @@ impl ViewConfig {
     }
 
     pub fn far_clip(self) -> f32 {
-        (self.effective_radius_meters() * 2.5).max(2048.0)
+        (self.effective_radius_meters() * 2.5).max(2600.0)
     }
 
     pub fn window_title(self) -> String {

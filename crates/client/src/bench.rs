@@ -803,6 +803,7 @@ fn print_report(
         view_config.lod_max,
         view_config.effective_radius_meters()
     );
+    println!("lod_quality         : {}", view_config.lod_quality.label());
     println!(
         "radius              : {} chunks (L0 {:.0} m)",
         view_config.radius_chunks,

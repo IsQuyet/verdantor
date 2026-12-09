@@ -189,8 +189,9 @@ fn update_hud(
     } else {
         writeln!(
             hud.buffer,
-            "FPS: {fps:5.1} ({ema_ms:.2} ms) | View: {:.0}m (L0-L{lod_max}, r={}) | Batches: main {} / shadow {}",
+            "FPS: {fps:5.1} ({ema_ms:.2} ms) | View: {:.0}m (L0-L{lod_max}, {}, r={}) | Batches: main {} / shadow {}",
             sources.view_config.effective_radius_meters(),
+            sources.view_config.lod_quality.label(),
             sources.view_config.radius_chunks,
             render.main_opaque_batches,
             render.shadow_batches,

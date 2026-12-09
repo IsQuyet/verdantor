@@ -21,11 +21,13 @@ use bevy::render::render_resource::{IndexFormat, WgpuFeatures};
 use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 use bevy::tasks::AsyncComputeTaskPool;
+use bevy::window::PrimaryWindow;
 use mesher::SurfaceGeometry;
 use voxel::ChunkCoord;
 use world::{
-    ContentRegistry, LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL, StorageStats, StreamerConfig,
-    TerrainConfig, TerrainGenerator, WorldEvent, WorldStats, WorldStorage, WorldStreamer,
+    ContentRegistry, LOD_LEVEL_COUNT, LodCoord, LodQuality, LodViewParams, MAX_LOD_LEVEL,
+    StorageStats, StreamerConfig, TerrainConfig, TerrainGenerator, WorldEvent, WorldStats,
+    WorldStorage, WorldStreamer,
 };
 
 use crate::camera::{CameraState, ClientStep, FlyCamera, ViewConfig, should_rebase};
@@ -153,6 +155,8 @@ pub struct WorldSyncState {
     candidates: Vec<(i128, LodCoord)>,
     pub last_focus: Option<ChunkCoord>,
     pub last_lod_max: Option<u8>,
+    pub last_lod_quality: Option<LodQuality>,
+    last_view: Option<LodViewParams>,
     last_stats: WorldStats,
     last_storage_stats: Option<StorageStats>,
     streamer_idle: bool,
@@ -268,6 +272,8 @@ impl WorldSyncState {
             candidates: Vec::with_capacity(512),
             last_focus: None,
             last_lod_max: None,
+            last_lod_quality: None,
+            last_view: None,
             last_stats: WorldStats::default(),
             last_storage_stats: None,
             streamer_idle: false,
@@ -362,6 +368,8 @@ impl WorldSyncState {
         self.candidates.clear();
         self.last_focus = None;
         self.last_lod_max = None;
+        self.last_lod_quality = None;
+        self.last_view = None;
         self.last_stats = WorldStats::default();
         self.last_storage_stats = None;
         self.streamer_idle = false;
@@ -459,7 +467,8 @@ fn rebase_world_origin(
 struct StreamingEnv<'w, 's> {
     camera_state: Res<'w, CameraState>,
     view_config: Res<'w, ViewConfig>,
-    camera: Single<'w, 's, &'static Transform, With<FlyCamera>>,
+    camera: Single<'w, 's, (&'static Transform, &'static Projection), With<FlyCamera>>,
+    primary: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     shared_mat: Res<'w, SharedTerrainMaterial>,
 }
 
@@ -495,8 +504,27 @@ fn drive_world_streaming(
     };
     streamer.set_in_flight_limits(gen_limit, mesh_limit);
 
-    let focus = env.camera_state.chunk_coord(env.camera.translation);
-    sync.sync_streamer_view(streamer, *env.view_config, focus);
+    let (cam_tf, cam_proj) = *env.camera;
+    let focus = env.camera_state.chunk_coord(cam_tf.translation);
+    let camera_pos = env.camera_state.world_meters_f32(cam_tf.translation);
+    let camera_forward = cam_tf.forward().as_vec3().to_array();
+    let fov_y_rad = match *cam_proj {
+        Projection::Perspective(ref p) => p.fov,
+        _ => std::f32::consts::FRAC_PI_4,
+    };
+    let viewport_height_px = env
+        .primary
+        .single()
+        .map_or(720.0, |w| w.height().max(360.0));
+    sync.sync_streamer_view(
+        streamer,
+        *env.view_config,
+        focus,
+        camera_pos,
+        camera_forward,
+        fov_y_rad,
+        viewport_height_px,
+    );
 
     let mut events = std::mem::take(&mut sync.events);
     events.clear();
@@ -597,21 +625,64 @@ fn drive_world_streaming(
 }
 
 impl WorldSyncState {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "单帧内统一对齐八叉树视图参数与防抖刷新阈值"
+    )]
     pub(crate) fn sync_streamer_view(
         &mut self,
         streamer: &mut WorldStreamer,
         view_config: ViewConfig,
         focus: ChunkCoord,
+        camera_pos: [f32; 3],
+        camera_forward: [f32; 3],
+        fov_y_rad: f32,
+        viewport_height_px: f32,
     ) {
         let lod_max = view_config.lod_max.min(MAX_LOD_LEVEL);
-        if self.last_lod_max != Some(lod_max) {
-            self.last_lod_max = Some(lod_max);
-            streamer.set_max_lod(lod_max);
+        let quality = view_config.lod_quality;
+        let radius_chunks = view_config.radius_chunks.max(0);
+        let config_changed = self.last_lod_max != Some(lod_max)
+            || self.last_lod_quality != Some(quality)
+            || self.last_focus.is_none();
+
+        let should_update = if let Some(prev) = self.last_view {
+            config_changed
+                || self.last_focus != Some(focus)
+                || prev.root_radius != radius_chunks
+                || (prev.fov_y_rad - fov_y_rad).abs() > 1e-3
+                || (prev.viewport_height_px - viewport_height_px).abs() > 4.0
+                || pos_dist_sq(prev.camera_pos, camera_pos) >= 4.0
+                || dir_dot(prev.camera_forward, camera_forward) <= 0.9986
+        } else {
+            true
+        };
+
+        if !should_update {
+            return;
         }
-        if self.last_focus != Some(focus) {
-            self.last_focus = Some(focus);
-            streamer.update_focus(focus, view_config.radius_chunks);
-        }
+
+        self.last_lod_max = Some(lod_max);
+        self.last_lod_quality = Some(quality);
+        self.last_focus = Some(focus);
+
+        let min_l0_radius_m = if radius_chunks == 0 {
+            0.0
+        } else {
+            (view_config.l0_radius_meters() * 0.5625).clamp(16.0, 88.0)
+        };
+        let view = LodViewParams {
+            camera_pos,
+            camera_forward,
+            fov_y_rad,
+            viewport_height_px,
+            max_lod: lod_max,
+            min_l0_radius_m,
+            quality,
+            root_radius: radius_chunks,
+        };
+        self.last_view = Some(view);
+        streamer.update_view(view);
     }
 
     fn apply_world_event(&mut self, ev: WorldEvent) {
@@ -1095,6 +1166,19 @@ impl WorldSyncState {
 }
 
 #[inline]
+fn pos_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+#[inline]
+fn dir_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
 fn pack_with_tls(geometry: &SurfaceGeometry) -> Option<PackedTerrainMesh> {
     PACK_SCRATCH.with(|cell| {
         if let Ok(mut scratch) = cell.try_borrow_mut() {
@@ -1297,7 +1381,7 @@ mod tests {
     fn step_ecs(world: &mut World, sync: &mut WorldSyncState, mat: &SharedTerrainMaterial) {
         let mut state: SystemState<(Commands, ResMut<Assets<Mesh>>)> = SystemState::new(world);
         let (mut commands, mut meshes) = state.get_mut(world).unwrap();
-        let now = Instant::now();
+        let now = Instant::now() + std::time::Duration::from_secs(60);
         sync.retire_orphaned_superseded();
         let despawned = sync.flush_pending_despawns(&mut commands, &mut meshes, now);
         let immediate_drop_budget = if sync.burst_load_budget {
@@ -1340,7 +1424,7 @@ mod tests {
         step_ecs(&mut world, &mut sync, &mat);
 
         assert_eq!(sync.visible_mesh_count(), 1);
-        assert_eq!(sync.lod_mesh_counts(), [0, 0, 1, 0]);
+        assert_eq!(sync.lod_mesh_counts(), [0, 0, 1, 0, 0]);
         let anc_entity = sync.installed[&anc].entity;
         assert_eq!(
             world.entity(anc_entity).get::<Transform>().unwrap().scale,
@@ -1392,7 +1476,7 @@ mod tests {
 
         assert!(world.get_entity(anc_entity).is_err());
         assert_eq!(sync.superseded_count(), 0);
-        assert_eq!(sync.lod_mesh_counts(), [0, 3, 0, 0]);
+        assert_eq!(sync.lod_mesh_counts(), [0, 3, 0, 0, 0]);
         assert_eq!(world.resource::<Assets<Mesh>>().len(), 3);
     }
 
@@ -1416,7 +1500,7 @@ mod tests {
             });
         }
         step_ecs(&mut world, &mut sync, &mat);
-        assert_eq!(sync.lod_mesh_counts(), [2, 0, 0, 1]);
+        assert_eq!(sync.lod_mesh_counts(), [2, 0, 0, 1, 0]);
 
         // 粗化替换 c0/c1 -> anc (L1)，同时远景 far 离开视距立即进入常规卸载队列。
         let anc = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
@@ -1445,7 +1529,7 @@ mod tests {
 
         assert_eq!(sync.superseded_count(), 0);
         assert_eq!(sync.pending_despawn_count(), 0);
-        assert_eq!(sync.lod_mesh_counts(), [0, 1, 0, 0]);
+        assert_eq!(sync.lod_mesh_counts(), [0, 1, 0, 0, 0]);
         assert_eq!(world.resource::<Assets<Mesh>>().len(), 1);
     }
 
@@ -1521,23 +1605,32 @@ mod tests {
         let mut streamer = WorldStreamer::new(
             TerrainGenerator::new(TerrainConfig::default()),
             StreamerConfig {
-                max_lod: 3,
+                max_lod: 4,
                 ..StreamerConfig::default()
             },
         );
         let mut sync = WorldSyncState::new(false);
         let focus = ChunkCoord::new(0, 0, 0);
+        let cam_pos = [8.0, 15.5, 8.0];
+        let cam_fwd = [0.0, 0.0, -1.0];
+        let fov = std::f32::consts::FRAC_PI_4;
 
         sync.sync_streamer_view(
             &mut streamer,
             ViewConfig {
                 radius_chunks: 2,
-                lod_max: 3,
+                lod_max: 4,
+                lod_quality: LodQuality::Medium,
             },
             focus,
+            cam_pos,
+            cam_fwd,
+            fov,
+            720.0,
         );
-        assert_eq!(streamer.max_lod(), 3);
-        assert_eq!(sync.last_lod_max, Some(3));
+        assert_eq!(streamer.max_lod(), 4);
+        assert_eq!(streamer.lod_quality(), LodQuality::Medium);
+        assert_eq!(sync.last_lod_max, Some(4));
         assert_eq!(sync.last_focus, Some(focus));
 
         sync.sync_streamer_view(
@@ -1545,10 +1638,16 @@ mod tests {
             ViewConfig {
                 radius_chunks: 2,
                 lod_max: 1,
+                lod_quality: LodQuality::High,
             },
             focus,
+            cam_pos,
+            cam_fwd,
+            fov,
+            720.0,
         );
         assert_eq!(streamer.max_lod(), 1);
+        assert_eq!(streamer.lod_quality(), LodQuality::High);
         assert_eq!(sync.last_lod_max, Some(1));
 
         sync.sync_streamer_view(
@@ -1556,10 +1655,16 @@ mod tests {
             ViewConfig {
                 radius_chunks: 2,
                 lod_max: 2,
+                lod_quality: LodQuality::Low,
             },
             focus,
+            cam_pos,
+            cam_fwd,
+            fov,
+            720.0,
         );
         assert_eq!(streamer.max_lod(), 2);
+        assert_eq!(streamer.lod_quality(), LodQuality::Low);
         assert_eq!(sync.last_lod_max, Some(2));
     }
 }
