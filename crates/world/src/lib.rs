@@ -34,7 +34,7 @@ pub use inventory::{
     PlayerProfile, SpatialInventory, load_player_profile, rotated_dims, save_player_profile,
 };
 pub use lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL};
-pub use lod_tree::{LodQuality, LodTree, LodViewParams};
+pub use lod_tree::{LodCutDiff, LodQuality, LodTree, LodViewParams};
 pub use placement::{
     DEFAULT_DOCK_SLOTS, DockEntry, DockSlotStatus, DockTarget, MAX_PLACEMENT_SIZE,
     NaturalPlacementMode, PlacementContext, PlacementOutcome, PlacementPreview, PlacementRequest,

@@ -117,6 +117,9 @@ impl LodOverlay {
     #[inline]
     #[must_use]
     pub(crate) fn has_dirty_in_node(&self, coord: LodCoord) -> bool {
+        if self.dirty_l0.is_empty() {
+            return false;
+        }
         if coord.level == 0 {
             self.dirty_l0.contains(&coord.coord)
         } else {

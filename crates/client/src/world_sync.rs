@@ -145,7 +145,9 @@ pub struct WorldSyncState {
     next_pack_ticket: u64,
     pending_install: HashMap<LodCoord, PackedTerrainMesh>,
     pending_install_bytes: usize,
+    pending_subtree_counts: HashMap<LodCoord, [u32; 2]>,
     superseded: HashMap<LodCoord, InstalledChunk>,
+    superseded_subtree_counts: HashMap<LodCoord, u32>,
     pending_despawn: VecDeque<PendingDespawn>,
     pending_despawn_bytes: usize,
     pending_mesh_drops: VecDeque<(Handle<Mesh>, usize)>,
@@ -262,7 +264,9 @@ impl WorldSyncState {
             next_pack_ticket: 0,
             pending_install: HashMap::new(),
             pending_install_bytes: 0,
+            pending_subtree_counts: HashMap::new(),
             superseded: HashMap::new(),
+            superseded_subtree_counts: HashMap::new(),
             pending_despawn: VecDeque::new(),
             pending_despawn_bytes: 0,
             pending_mesh_drops: VecDeque::new(),
@@ -341,6 +345,8 @@ impl WorldSyncState {
         self.in_flight_pack.clear();
         self.pending_install.clear();
         self.pending_install_bytes = 0;
+        self.pending_subtree_counts.clear();
+        self.superseded_subtree_counts.clear();
 
         for (_, chunk) in self.installed.drain() {
             meshes.remove(&chunk.mesh);
@@ -582,13 +588,12 @@ fn drive_world_streaming(
                 }
                 normal_used += 1;
             }
-            let Some(geometry) = sync.pending_pack.remove(&coord) else {
+            let Some(geometry) = sync.remove_pending_pack(coord) else {
                 continue;
             };
-            sync.pending_pack_bytes -= geometry.memory_bytes();
             sync.next_pack_ticket += 1;
             let ticket = sync.next_pack_ticket;
-            sync.in_flight_pack.insert(coord, ticket);
+            sync.insert_in_flight_pack(coord, ticket);
             dispatched += 1;
             let tx = pack_tx.clone();
             AsyncComputeTaskPool::get()
@@ -648,12 +653,11 @@ impl WorldSyncState {
 
         let should_update = if let Some(prev) = self.last_view {
             config_changed
-                || self.last_focus != Some(focus)
+                || (lod_max == 0 && self.last_focus != Some(focus))
                 || prev.root_radius != radius_chunks
                 || (prev.fov_y_rad - fov_y_rad).abs() > 1e-3
                 || (prev.viewport_height_px - viewport_height_px).abs() > 4.0
-                || pos_dist_sq(prev.camera_pos, camera_pos) >= 4.0
-                || dir_dot(prev.camera_forward, camera_forward) <= 0.9986
+                || pos_dist_sq(prev.camera_pos, camera_pos) >= 64.0
         } else {
             true
         };
@@ -692,10 +696,7 @@ impl WorldSyncState {
                 if geometry.is_empty() {
                     self.retire_live_chunk(coord);
                 } else {
-                    self.pending_pack_bytes += geometry.memory_bytes();
-                    if let Some(prev) = self.pending_pack.insert(coord, geometry) {
-                        self.pending_pack_bytes -= prev.memory_bytes();
-                    }
+                    self.insert_pending_pack(coord, geometry);
                 }
             }
             WorldEvent::MeshUnloaded(coord) => {
@@ -703,7 +704,7 @@ impl WorldSyncState {
                 self.chunks_unloaded_total += 1;
                 if let Some(chunk) = self.installed.remove(&coord) {
                     if self.has_pending_overlap(coord) {
-                        self.superseded.insert(coord, chunk);
+                        self.insert_superseded(coord, chunk);
                     } else {
                         self.push_pending_despawn(coord, chunk);
                     }
@@ -716,31 +717,24 @@ impl WorldSyncState {
         if self.in_flight_pack.get(&done.coord) != Some(&done.ticket) {
             return;
         }
-        self.in_flight_pack.remove(&done.coord);
+        self.remove_in_flight_pack(done.coord);
         if let Some(packed) = done.packed {
-            self.pending_install_bytes += packed.stats.gpu_bytes;
-            if let Some(prev) = self.pending_install.insert(done.coord, packed) {
-                self.pending_install_bytes -= prev.stats.gpu_bytes;
-            }
+            self.insert_pending_install(done.coord, packed);
         } else {
             self.retire_live_chunk(done.coord);
         }
     }
 
     fn cancel_pending_pack(&mut self, coord: LodCoord) {
-        if let Some(prev_geom) = self.pending_pack.remove(&coord) {
-            self.pending_pack_bytes -= prev_geom.memory_bytes();
-        }
-        self.in_flight_pack.remove(&coord);
-        if let Some(prev) = self.pending_install.remove(&coord) {
-            self.pending_install_bytes -= prev.stats.gpu_bytes;
-        }
+        self.remove_pending_pack(coord);
+        self.remove_in_flight_pack(coord);
+        self.remove_pending_install(coord);
     }
 
     fn retire_live_chunk(&mut self, coord: LodCoord) {
         if let Some(prev) = self.installed.remove(&coord) {
             self.push_pending_despawn(coord, prev);
-        } else if let Some(prev) = self.superseded.remove(&coord) {
+        } else if let Some(prev) = self.remove_superseded(coord) {
             self.push_pending_despawn(coord, prev);
         }
     }
@@ -756,7 +750,7 @@ impl WorldSyncState {
             .filter(|&coord| !self.has_pending_overlap(coord))
             .collect();
         for coord in orphaned {
-            if let Some(chunk) = self.superseded.remove(&coord) {
+            if let Some(chunk) = self.remove_superseded(coord) {
                 self.push_pending_despawn(coord, chunk);
             }
         }
@@ -888,10 +882,9 @@ impl WorldSyncState {
             let group_len = group.len();
             let mut group_bytes = 0_usize;
             for &item in &group {
-                let Some(packed) = self.pending_install.remove(&item) else {
+                let Some(packed) = self.remove_pending_install(item) else {
                     continue;
                 };
-                self.pending_install_bytes -= packed.stats.gpu_bytes;
                 installed_bytes += packed.stats.gpu_bytes;
                 group_bytes += packed.stats.gpu_bytes;
                 self.install_single_mesh(commands, meshes, shared_mat, anchor, item, packed);
@@ -922,7 +915,7 @@ impl WorldSyncState {
         if let Some(prev) = self.installed.remove(&coord) {
             self.despawn_chunk_immediately(commands, meshes, coord, prev);
         }
-        if let Some(prev) = self.superseded.remove(&coord) {
+        if let Some(prev) = self.remove_superseded(coord) {
             self.despawn_chunk_immediately(commands, meshes, coord, prev);
         }
 
@@ -1028,7 +1021,7 @@ impl WorldSyncState {
     ) {
         if let Some(prev) = self.installed.remove(&coord) {
             self.despawn_chunk_immediately(commands, meshes, coord, prev);
-        } else if let Some(prev) = self.superseded.remove(&coord) {
+        } else if let Some(prev) = self.remove_superseded(coord) {
             self.despawn_chunk_immediately(commands, meshes, coord, prev);
         }
     }
@@ -1049,7 +1042,7 @@ impl WorldSyncState {
             .filter(|&s| !self.has_pending_overlap(s))
             .collect();
         for (idx, s) in resolved.into_iter().enumerate() {
-            if let Some(old) = self.superseded.remove(&s) {
+            if let Some(old) = self.remove_superseded(s) {
                 if idx < immediate_drop_budget || self.burst_load_budget {
                     self.despawn_chunk_immediately(commands, meshes, s, old);
                 } else {
@@ -1131,37 +1124,178 @@ impl WorldSyncState {
         meshes.remove(&prev.mesh);
     }
 
+    fn insert_pending_pack(&mut self, coord: LodCoord, geometry: Arc<SurfaceGeometry>) {
+        self.pending_pack_bytes += geometry.memory_bytes();
+        if let Some(prev) = self.pending_pack.insert(coord, geometry) {
+            self.pending_pack_bytes -= prev.memory_bytes();
+        } else {
+            self.adjust_pending_subtree(coord, 0, true);
+        }
+    }
+
+    fn remove_pending_pack(&mut self, coord: LodCoord) -> Option<Arc<SurfaceGeometry>> {
+        let prev = self.pending_pack.remove(&coord)?;
+        self.pending_pack_bytes -= prev.memory_bytes();
+        self.adjust_pending_subtree(coord, 0, false);
+        Some(prev)
+    }
+
+    fn insert_in_flight_pack(&mut self, coord: LodCoord, ticket: u64) {
+        if self.in_flight_pack.insert(coord, ticket).is_none() {
+            self.adjust_pending_subtree(coord, 0, true);
+        }
+    }
+
+    fn remove_in_flight_pack(&mut self, coord: LodCoord) -> Option<u64> {
+        let prev = self.in_flight_pack.remove(&coord)?;
+        self.adjust_pending_subtree(coord, 0, false);
+        Some(prev)
+    }
+
+    fn insert_pending_install(&mut self, coord: LodCoord, packed: PackedTerrainMesh) {
+        self.pending_install_bytes += packed.stats.gpu_bytes;
+        if let Some(prev) = self.pending_install.insert(coord, packed) {
+            self.pending_install_bytes -= prev.stats.gpu_bytes;
+        } else {
+            self.adjust_pending_subtree(coord, 1, true);
+        }
+    }
+
+    fn remove_pending_install(&mut self, coord: LodCoord) -> Option<PackedTerrainMesh> {
+        let prev = self.pending_install.remove(&coord)?;
+        self.pending_install_bytes -= prev.stats.gpu_bytes;
+        self.adjust_pending_subtree(coord, 1, false);
+        Some(prev)
+    }
+
+    fn insert_superseded(&mut self, coord: LodCoord, chunk: InstalledChunk) {
+        if self.superseded.insert(coord, chunk).is_none() {
+            self.adjust_superseded_subtree(coord, true);
+        }
+    }
+
+    fn remove_superseded(&mut self, coord: LodCoord) -> Option<InstalledChunk> {
+        let prev = self.superseded.remove(&coord)?;
+        self.adjust_superseded_subtree(coord, false);
+        Some(prev)
+    }
+
+    fn adjust_pending_subtree(&mut self, coord: LodCoord, slot: usize, add: bool) {
+        let mut cur = coord;
+        loop {
+            if add {
+                self.pending_subtree_counts.entry(cur).or_default()[slot] += 1;
+            } else if let Some(counts) = self.pending_subtree_counts.get_mut(&cur) {
+                counts[slot] = counts[slot].saturating_sub(1);
+                if counts[0] == 0 && counts[1] == 0 {
+                    self.pending_subtree_counts.remove(&cur);
+                }
+            }
+            if cur.level >= MAX_LOD_LEVEL {
+                break;
+            }
+            cur = cur.parent();
+        }
+    }
+
+    fn adjust_superseded_subtree(&mut self, coord: LodCoord, add: bool) {
+        let mut cur = coord;
+        loop {
+            if add {
+                *self.superseded_subtree_counts.entry(cur).or_insert(0) += 1;
+            } else if let Some(count) = self.superseded_subtree_counts.get_mut(&cur) {
+                if *count <= 1 {
+                    self.superseded_subtree_counts.remove(&cur);
+                } else {
+                    *count -= 1;
+                }
+            }
+            if cur.level >= MAX_LOD_LEVEL {
+                break;
+            }
+            cur = cur.parent();
+        }
+    }
+
     fn has_pending_overlap(&self, lod: LodCoord) -> bool {
-        self.pending_pack.keys().any(|&c| lod_overlaps(lod, c))
-            || self.in_flight_pack.keys().any(|&c| lod_overlaps(lod, c))
-            || self.pending_install.keys().any(|&c| lod_overlaps(lod, c))
+        if self.pending_subtree_counts.contains_key(&lod) {
+            return true;
+        }
+        let mut cur = lod;
+        while cur.level < MAX_LOD_LEVEL {
+            cur = cur.parent();
+            if self.pending_pack.contains_key(&cur)
+                || self.in_flight_pack.contains_key(&cur)
+                || self.pending_install.contains_key(&cur)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_packing_overlap(&self, lod: LodCoord) -> bool {
+        if self
+            .pending_subtree_counts
+            .get(&lod)
+            .is_some_and(|&[pack, _]| pack > 0)
+        {
+            return true;
+        }
+        let mut cur = lod;
+        while cur.level < MAX_LOD_LEVEL {
+            cur = cur.parent();
+            if self.pending_pack.contains_key(&cur) || self.in_flight_pack.contains_key(&cur) {
+                return true;
+            }
+        }
+        false
     }
 
     fn overlaps_any_superseded(&self, lod: LodCoord) -> bool {
-        self.superseded.keys().any(|&s| lod_overlaps(lod, s))
+        if self.superseded.is_empty() {
+            return false;
+        }
+        if self.superseded_subtree_counts.contains_key(&lod) {
+            return true;
+        }
+        let mut cur = lod;
+        while cur.level < MAX_LOD_LEVEL {
+            cur = cur.parent();
+            if self.superseded.contains_key(&cur) {
+                return true;
+            }
+        }
+        false
     }
 
     fn is_install_blocked(&self, coord: LodCoord) -> bool {
         if self.superseded.is_empty() {
             return false;
         }
-        self.superseded.keys().any(|&s| {
-            s.level > coord.level
-                && coord.has_ancestor(s)
-                && (self.pending_pack.keys().any(|&p| lod_overlaps(s, p))
-                    || self.in_flight_pack.keys().any(|&p| lod_overlaps(s, p)))
-        })
+        let mut cur = coord;
+        while cur.level < MAX_LOD_LEVEL {
+            cur = cur.parent();
+            if self.superseded.contains_key(&cur) && self.has_packing_overlap(cur) {
+                return true;
+            }
+        }
+        false
     }
 
     fn root_superseded_ancestor(&self, coord: LodCoord) -> Option<LodCoord> {
         if self.superseded.is_empty() {
             return None;
         }
-        self.superseded
-            .keys()
-            .copied()
-            .filter(|&s| s.level > coord.level && coord.has_ancestor(s))
-            .max_by_key(|s| s.level)
+        let mut highest = None;
+        let mut cur = coord;
+        while cur.level < MAX_LOD_LEVEL {
+            cur = cur.parent();
+            if self.superseded.contains_key(&cur) {
+                highest = Some(cur);
+            }
+        }
+        highest
     }
 }
 
@@ -1174,11 +1308,6 @@ fn pos_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 #[inline]
-fn dir_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
 fn pack_with_tls(geometry: &SurfaceGeometry) -> Option<PackedTerrainMesh> {
     PACK_SCRATCH.with(|cell| {
         if let Ok(mut scratch) = cell.try_borrow_mut() {
@@ -1188,11 +1317,6 @@ fn pack_with_tls(geometry: &SurfaceGeometry) -> Option<PackedTerrainMesh> {
             pack_terrain_mesh(geometry, &mut fallback)
         }
     })
-}
-
-#[inline]
-const fn lod_overlaps(a: LodCoord, b: LodCoord) -> bool {
-    a.has_ancestor(b) || b.has_ancestor(a)
 }
 
 #[inline]
@@ -1414,8 +1538,8 @@ mod tests {
             coord: anc,
             geometry: sample_geometry(),
         });
-        sync.pending_pack.remove(&anc);
-        sync.in_flight_pack.insert(anc, 1);
+        sync.remove_pending_pack(anc);
+        sync.insert_in_flight_pack(anc, 1);
         sync.apply_pack_done(PackDone {
             coord: anc,
             ticket: 1,
@@ -1449,9 +1573,9 @@ mod tests {
         assert!(sync.installed.is_empty());
 
         for (idx, c) in children[..2].iter().copied().enumerate() {
-            sync.pending_pack.remove(&c);
+            sync.remove_pending_pack(c);
             let ticket = (idx + 2) as u64;
-            sync.in_flight_pack.insert(c, ticket);
+            sync.insert_in_flight_pack(c, ticket);
             sync.apply_pack_done(PackDone {
                 coord: c,
                 ticket,
@@ -1465,8 +1589,8 @@ mod tests {
         assert_eq!(sync.superseded_count(), 1);
 
         // 最后一个子块完成打包：同一帧原子安装全部子块并即时销毁粗祖先（零白洞、零 Z-fighting）。
-        sync.pending_pack.remove(&children[2]);
-        sync.in_flight_pack.insert(children[2], 4);
+        sync.remove_pending_pack(children[2]);
+        sync.insert_in_flight_pack(children[2], 4);
         sync.apply_pack_done(PackDone {
             coord: children[2],
             ticket: 4,
@@ -1492,7 +1616,7 @@ mod tests {
         let far = LodCoord::new(3, ChunkCoord::new(5, 0, 0));
         for (idx, coord) in [c0, c1, far].into_iter().enumerate() {
             let ticket = (idx + 1) as u64;
-            sync.in_flight_pack.insert(coord, ticket);
+            sync.insert_in_flight_pack(coord, ticket);
             sync.apply_pack_done(PackDone {
                 coord,
                 ticket,
@@ -1518,8 +1642,8 @@ mod tests {
         assert_eq!(sync.pending_despawn_count(), 0);
         assert_eq!(sync.superseded_count(), 2);
 
-        sync.pending_pack.remove(&anc);
-        sync.in_flight_pack.insert(anc, 10);
+        sync.remove_pending_pack(anc);
+        sync.insert_in_flight_pack(anc, 10);
         sync.apply_pack_done(PackDone {
             coord: anc,
             ticket: 10,
@@ -1548,7 +1672,7 @@ mod tests {
         );
 
         let coord = LodCoord::l0(ChunkCoord::new(0, 0, 0));
-        sync.in_flight_pack.insert(coord, 1);
+        sync.insert_in_flight_pack(coord, 1);
         sync.apply_pack_done(PackDone {
             coord,
             ticket: 1,
@@ -1558,7 +1682,7 @@ mod tests {
         assert_eq!(sync.total_triangles, 1);
 
         // 模拟存在在途旧异步打包票据 99。
-        sync.in_flight_pack.insert(coord, 99);
+        sync.insert_in_flight_pack(coord, 99);
         let v = |pos: [f32; 3]| SurfaceVertex {
             position: pos,
             normal: [0.0, 1.0, 0.0],
@@ -1666,5 +1790,24 @@ mod tests {
         assert_eq!(streamer.max_lod(), 2);
         assert_eq!(streamer.lod_quality(), LodQuality::Low);
         assert_eq!(sync.last_lod_max, Some(2));
+
+        // 原地 360° 转向与 8m 死区内微移不得触发 update_view。
+        let before_rot = sync.last_view;
+        for fwd in [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]] {
+            sync.sync_streamer_view(
+                &mut streamer,
+                ViewConfig {
+                    radius_chunks: 2,
+                    lod_max: 2,
+                    lod_quality: LodQuality::Low,
+                },
+                ChunkCoord::new(1, 0, 0),
+                [cam_pos[0] + 7.5, cam_pos[1], cam_pos[2]],
+                fwd,
+                fov,
+                720.0,
+            );
+            assert_eq!(sync.last_view, before_rot);
+        }
     }
 }
