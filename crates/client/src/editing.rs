@@ -981,6 +981,7 @@ mod tests {
             .insert_resource(ViewConfig {
                 radius_chunks: 1,
                 lod_max: 0,
+                ..default()
             });
         let mut cam_state = CameraState::new(true);
         cam_state.cursor_locked = true;

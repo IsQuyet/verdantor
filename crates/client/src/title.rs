@@ -1410,6 +1410,7 @@ mod tests {
             .insert_resource(ViewConfig {
                 radius_chunks: 1,
                 lod_max: 0,
+                ..default()
             })
             .insert_resource(CameraState::new(true))
             .insert_resource(PauseMenuState::for_mode(GameMode::Title))

@@ -21,7 +21,7 @@ const BRICK_EDGE_USIZE: usize = BRICK_EDGE as usize;
 const BRICK_EDGE2_USIZE: usize = BRICK_EDGE_USIZE * BRICK_EDGE_USIZE;
 static EMPTY_BLOCK_CHUNK: ChunkData = ChunkData::uniform(VoxelSample::AIR);
 
-/// 稀疏 L0 脏块到 L1–L3 远景粗块的按需叠加索引与共享数据缓存。
+/// 稀疏 L0 脏块到 L1–L4 远景粗块的按需叠加索引与共享数据缓存。
 ///
 /// 未被任何脏 L0 块（含 1 格粗 halo 边界）触及的远景块保持 `O(1)` 零额外开销快路径。
 #[derive(Default)]
@@ -113,6 +113,17 @@ impl LodOverlay {
         self.refresh_pending.remove(&lod);
     }
 
+    /// O(1) 查询指定 LOD 节点（或其 1 格构网边带）是否包含玩家脏 L0 块。
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_dirty_in_node(&self, coord: LodCoord) -> bool {
+        if coord.level == 0 {
+            self.dirty_l0.contains(&coord.coord)
+        } else {
+            self.lod_to_dirty.contains_key(&coord)
+        }
+    }
+
     /// 若 `lod` 与任何脏 L0 块相交则返回叠加任务；未命中时返回 `None`（零堆分配）。
     pub(crate) fn prepare_lod_job(
         &self,
@@ -166,7 +177,7 @@ impl LodOverlayJob {
         }
     }
 
-    /// 生成带稀疏脏块降采样覆写的 L1–L3 统一网格（含自然地形 + 硬方块 + 接触裁剪 + 防缝裙边）。
+    /// 生成带稀疏脏块降采样覆写的 L1–L4 统一网格（含自然地形 + 硬方块 + 接触裁剪 + 防缝裙边）。
     pub(crate) fn generate_into(
         self,
         generator: &TerrainGenerator,
@@ -322,21 +333,97 @@ const fn block_threshold_for_level(level: u8) -> u16 {
     match level {
         1 => 1,
         2 => 8,
-        _ => 32,
+        3 => 32,
+        _ => 64,
+    }
+}
+
+#[inline]
+fn accum_id_weighted(counts: &mut [(u16, u16); 16], len: &mut usize, id: u16, weight: u16) {
+    for entry in &mut counts[..*len] {
+        if entry.0 == id {
+            entry.1 = entry.1.saturating_add(weight);
+            return;
+        }
+    }
+    if *len < counts.len() {
+        counts[*len] = (id, weight);
+        *len += 1;
     }
 }
 
 #[inline]
 fn accum_id(counts: &mut [(u16, u16); 16], len: &mut usize, id: u16) {
-    for entry in &mut counts[..*len] {
-        if entry.0 == id {
-            entry.1 = entry.1.saturating_add(1);
-            return;
-        }
+    accum_id_weighted(counts, len, id, 1);
+}
+
+#[inline]
+fn thin_natural_preservation(
+    level: u8,
+    step_f: f32,
+    base_d: u8,
+    min_d: u8,
+    solid_count: u32,
+) -> bool {
+    if base_d < NaturalSample::SURFACE || solid_count == 0 {
+        return false;
     }
-    if *len < counts.len() {
-        counts[*len] = (id, 1);
-        *len += 1;
+    match level {
+        1 => {
+            let clearly_air = base_d >= encode_distance_f32(1.15 / step_f);
+            clearly_air || min_d <= 64
+        }
+        2 => {
+            let clearly_air = base_d >= encode_distance_f32(2.6 / step_f);
+            solid_count >= 4 && (clearly_air || min_d <= 32)
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "共享 L1-L4 自然体素下采样密度与材质写入助手"
+)]
+fn write_natural_lod_cell(
+    level: u8,
+    step_f: f32,
+    n_voxels: u32,
+    max_sat_solid: u8,
+    min_sat_air: u8,
+    sum_d: u32,
+    min_d: u8,
+    solid_count: u32,
+    counts: &[(u16, u16)],
+    dst: usize,
+    densities: &mut [u8],
+    materials: &mut [NaturalId],
+) {
+    if sum_d == 0 {
+        if densities[dst] > max_sat_solid {
+            densities[dst] = max_sat_solid;
+            materials[dst] = NaturalId(majority_id(counts));
+        }
+    } else if sum_d == 255 * n_voxels {
+        if densities[dst] < min_sat_air {
+            densities[dst] = min_sat_air;
+            materials[dst] = NaturalId(0);
+        }
+    } else if thin_natural_preservation(level, step_f, densities[dst], min_d, solid_count) {
+        let min_d_l0 = (f32::from(min_d) - 128.0) / 64.0;
+        let cd = encode_distance_f32(min_d_l0 / step_f).min(NaturalSample::SURFACE - 1);
+        densities[dst] = cd;
+        materials[dst] = NaturalId(majority_id(counts));
+    } else {
+        let avg_d_l0 = (sum_d as f32 / n_voxels as f32 - 128.0) / 64.0;
+        let cd = encode_distance_f32(avg_d_l0 / step_f);
+        densities[dst] = cd;
+        materials[dst] = if cd < NaturalSample::SURFACE {
+            NaturalId(majority_id(counts))
+        } else {
+            NaturalId(0)
+        };
     }
 }
 
@@ -380,7 +467,6 @@ fn apply_natural_chunk(
     let step = 1_usize << lod.level;
     let step_i = step as i64;
     let step_f = step as f32;
-    let cells_per_brick = BRICK_EDGE_USIZE / step;
     let n_voxels = (step * step * step) as u32;
     let max_sat_solid = encode_distance_f32(-2.0 / step_f);
     let min_sat_air = encode_distance_f32((127.0 / 64.0) / step_f);
@@ -390,6 +476,98 @@ fn apply_natural_chunk(
     let base_fz = (c_origin[2] - lod_origin[2]).div_euclid(step_i) + HALO as i64;
 
     let mut nat_buf = [NaturalSample::AIR; BRICK_VOLUME];
+
+    if step > BRICK_EDGE_USIZE {
+        let cells_per_chunk = (voxel::CHUNK_EDGE_USIZE / step).max(1);
+        let bricks_per_cell = (step / BRICK_EDGE_USIZE) as u8;
+        for cz in 0..cells_per_chunk {
+            let fz_i = base_fz + cz as i64;
+            if !(0..FIELD_EDGE as i64).contains(&fz_i) {
+                continue;
+            }
+            for cy in 0..cells_per_chunk {
+                let fy_i = base_fy + cy as i64;
+                if !(0..FIELD_EDGE as i64).contains(&fy_i) {
+                    continue;
+                }
+                let row = FIELD_EDGE * (fy_i as usize + FIELD_EDGE * fz_i as usize);
+                for cx in 0..cells_per_chunk {
+                    let fx_i = base_fx + cx as i64;
+                    if !(0..FIELD_EDGE as i64).contains(&fx_i) {
+                        continue;
+                    }
+                    let dst = row + fx_i as usize;
+                    let mut sum_d = 0_u32;
+                    let mut min_d = u8::MAX;
+                    let mut solid_count = 0_u32;
+                    let mut counts = [(0_u16, 0_u16); 16];
+                    let mut count_len = 0_usize;
+                    for bz_off in 0..bricks_per_cell {
+                        let bz = (cz as u8) * bricks_per_cell + bz_off;
+                        for by_off in 0..bricks_per_cell {
+                            let by = (cy as u8) * bricks_per_cell + by_off;
+                            for bx_off in 0..bricks_per_cell {
+                                let bx = (cx as u8) * bricks_per_cell + bx_off;
+                                let brick = BrickIndex::from_coords(bx, by, bz)
+                                    .expect("Brick 坐标位于 0..4 合法范围内");
+                                match chunk.natural_brick(brick) {
+                                    BrickView::Uniform(s) => {
+                                        let d = s.density();
+                                        sum_d += (BRICK_VOLUME as u32) * u32::from(d);
+                                        min_d = min_d.min(d);
+                                        if s.is_inside() {
+                                            solid_count += BRICK_VOLUME as u32;
+                                        }
+                                        let m = s.material().0;
+                                        if m != 0 {
+                                            accum_id_weighted(
+                                                &mut counts,
+                                                &mut count_len,
+                                                m,
+                                                BRICK_VOLUME as u16,
+                                            );
+                                        }
+                                    }
+                                    BrickView::Mixed(mixed) => {
+                                        mixed.decode_into(&mut nat_buf);
+                                        for &s in &nat_buf {
+                                            let d = s.density();
+                                            sum_d += u32::from(d);
+                                            min_d = min_d.min(d);
+                                            if s.is_inside() {
+                                                solid_count += 1;
+                                            }
+                                            let m = s.material().0;
+                                            if m != 0 {
+                                                accum_id(&mut counts, &mut count_len, m);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    write_natural_lod_cell(
+                        lod.level,
+                        step_f,
+                        n_voxels,
+                        max_sat_solid,
+                        min_sat_air,
+                        sum_d,
+                        min_d,
+                        solid_count,
+                        &counts[..count_len],
+                        dst,
+                        densities,
+                        materials,
+                    );
+                }
+            }
+        }
+        return;
+    }
+
+    let cells_per_brick = BRICK_EDGE_USIZE / step;
 
     for bz in 0..BRICKS_PER_AXIS {
         let (fz0, cz_lo, cz_hi) = brick_cell_overlap(base_fz, bz, cells_per_brick, FIELD_EDGE);
@@ -462,6 +640,8 @@ fn apply_natural_chunk(
                                     let dst = row + fx;
 
                                     let mut sum_d = 0_u32;
+                                    let mut min_d = u8::MAX;
+                                    let mut solid_count = 0_u32;
                                     let mut counts = [(0_u16, 0_u16); 16];
                                     let mut count_len = 0_usize;
                                     for sz in lz0..lz0 + step {
@@ -470,7 +650,12 @@ fn apply_natural_chunk(
                                             let s_row = z_off + sy * BRICK_EDGE_USIZE;
                                             for sx in lx0..lx0 + step {
                                                 let s = nat_buf[s_row + sx];
-                                                sum_d += u32::from(s.density());
+                                                let d = s.density();
+                                                sum_d += u32::from(d);
+                                                min_d = min_d.min(d);
+                                                if s.is_inside() {
+                                                    solid_count += 1;
+                                                }
                                                 let m = s.material().0;
                                                 if m != 0 {
                                                     accum_id(&mut counts, &mut count_len, m);
@@ -479,28 +664,20 @@ fn apply_natural_chunk(
                                         }
                                     }
 
-                                    if sum_d == 0 {
-                                        if densities[dst] > max_sat_solid {
-                                            densities[dst] = max_sat_solid;
-                                            materials[dst] =
-                                                NaturalId(majority_id(&counts[..count_len]));
-                                        }
-                                    } else if sum_d == 255 * n_voxels {
-                                        if densities[dst] < min_sat_air {
-                                            densities[dst] = min_sat_air;
-                                            materials[dst] = NaturalId(0);
-                                        }
-                                    } else {
-                                        let avg_d_l0 =
-                                            (sum_d as f32 / n_voxels as f32 - 128.0) / 64.0;
-                                        let cd = encode_distance_f32(avg_d_l0 / step_f);
-                                        densities[dst] = cd;
-                                        materials[dst] = if cd < NaturalSample::SURFACE {
-                                            NaturalId(majority_id(&counts[..count_len]))
-                                        } else {
-                                            NaturalId(0)
-                                        };
-                                    }
+                                    write_natural_lod_cell(
+                                        lod.level,
+                                        step_f,
+                                        n_voxels,
+                                        max_sat_solid,
+                                        min_sat_air,
+                                        sum_d,
+                                        min_d,
+                                        solid_count,
+                                        &counts[..count_len],
+                                        dst,
+                                        densities,
+                                        materials,
+                                    );
                                 }
                             }
                         }
@@ -525,7 +702,6 @@ fn apply_block_chunk(
     };
     let step = 1_usize << lod.level;
     let step_i = step as i64;
-    let cells_per_brick = BRICK_EDGE_USIZE / step;
     let threshold = block_threshold_for_level(lod.level);
 
     let base_mx = (c_origin[0] - lod_origin[0]).div_euclid(step_i) + BLOCK_HALO as i64;
@@ -533,6 +709,83 @@ fn apply_block_chunk(
     let base_mz = (c_origin[2] - lod_origin[2]).div_euclid(step_i) + BLOCK_HALO as i64;
 
     let mut blk_buf = [BlockId(0); BRICK_VOLUME];
+
+    if step > BRICK_EDGE_USIZE {
+        let cells_per_chunk = (voxel::CHUNK_EDGE_USIZE / step).max(1);
+        let bricks_per_cell = (step / BRICK_EDGE_USIZE) as u8;
+        for cz in 0..cells_per_chunk {
+            let mz_i = base_mz + cz as i64;
+            if !(0..BLOCK_EDGE as i64).contains(&mz_i) {
+                continue;
+            }
+            let mz = mz_i as usize;
+            let z_in = (1..BLOCK_EDGE - 1).contains(&mz);
+            for cy in 0..cells_per_chunk {
+                let my_i = base_my + cy as i64;
+                if !(0..BLOCK_EDGE as i64).contains(&my_i) {
+                    continue;
+                }
+                let my = my_i as usize;
+                let yz_in = z_in && (1..BLOCK_EDGE - 1).contains(&my);
+                let row = my * BLOCK_EDGE + mz * BLOCK_EDGE2;
+                for cx in 0..cells_per_chunk {
+                    let mx_i = base_mx + cx as i64;
+                    if !(0..BLOCK_EDGE as i64).contains(&mx_i) {
+                        continue;
+                    }
+                    let mx = mx_i as usize;
+                    let mut total = 0_u16;
+                    let mut counts = [(0_u16, 0_u16); 16];
+                    let mut count_len = 0_usize;
+                    for bz_off in 0..bricks_per_cell {
+                        let bz = (cz as u8) * bricks_per_cell + bz_off;
+                        for by_off in 0..bricks_per_cell {
+                            let by = (cy as u8) * bricks_per_cell + by_off;
+                            for bx_off in 0..bricks_per_cell {
+                                let bx = (cx as u8) * bricks_per_cell + bx_off;
+                                let brick = BrickIndex::from_coords(bx, by, bz)
+                                    .expect("Brick 坐标位于 0..4 合法范围内");
+                                match chunk.block_brick(brick) {
+                                    BrickView::Uniform(BlockId(0)) => {}
+                                    BrickView::Uniform(block) => {
+                                        total = total.saturating_add(BRICK_VOLUME as u16);
+                                        accum_id_weighted(
+                                            &mut counts,
+                                            &mut count_len,
+                                            block.0,
+                                            BRICK_VOLUME as u16,
+                                        );
+                                    }
+                                    BrickView::Mixed(mixed) => {
+                                        if mixed.mask().is_empty() {
+                                            continue;
+                                        }
+                                        mixed.decode_into(&mut blk_buf);
+                                        for &b in &blk_buf {
+                                            if b.0 != 0 {
+                                                total = total.saturating_add(1);
+                                                accum_id(&mut counts, &mut count_len, b.0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if total >= threshold {
+                        blocks[row + mx] = BlockId(majority_id(&counts[..count_len]));
+                        *halo_has_blocks = true;
+                        if yz_in && (1..BLOCK_EDGE - 1).contains(&mx) {
+                            *center_has_blocks = true;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let cells_per_brick = BRICK_EDGE_USIZE / step;
 
     for bz in 0..BRICKS_PER_AXIS {
         let (mz0, cz_lo, cz_hi) = brick_cell_overlap(base_mz, bz, cells_per_brick, BLOCK_EDGE);
@@ -1135,26 +1388,177 @@ mod tests {
         assert!(affected_l1.iter().all(|l| l.level == 1));
         let l2_coord = LodCoord::l0(coord).parent().parent();
         let l3_coord = l2_coord.parent();
+        let l4_coord = l3_coord.parent();
+        assert!(overlay.has_dirty_in_node(LodCoord::l0(coord)));
+        assert!(!overlay.has_dirty_in_node(l2_coord));
         assert!(overlay.prepare_lod_job(l2_coord, None).is_none());
         assert!(overlay.prepare_lod_job(l3_coord, None).is_none());
+        assert!(overlay.prepare_lod_job(l4_coord, None).is_none());
 
-        overlay.expand_max_lod(3);
+        overlay.expand_max_lod(4);
+        assert!(overlay.has_dirty_in_node(l4_coord));
         let job_l2 = overlay
             .prepare_lod_job(l2_coord, None)
             .expect("expand_max_lod 必须补全 L2 脏块映射");
         let job_l3 = overlay
             .prepare_lod_job(l3_coord, None)
             .expect("expand_max_lod 必须补全 L3 脏块映射");
+        let job_l4 = overlay
+            .prepare_lod_job(l4_coord, None)
+            .expect("expand_max_lod 必须补全 L4 脏块映射");
         assert_eq!(job_l2.dirty_coords, vec![coord]);
         assert_eq!(job_l3.dirty_coords, vec![coord]);
+        assert_eq!(job_l4.dirty_coords, vec![coord]);
 
-        overlay.expand_max_lod(3);
+        overlay.expand_max_lod(4);
         assert_eq!(
             overlay
                 .prepare_lod_job(l2_coord, None)
                 .unwrap()
                 .dirty_coords,
             vec![coord]
+        );
+    }
+
+    #[test]
+    fn thin_natural_trunk_survives_l1_without_bulging_untouched_hillside() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut gs = WorldgenScratch::default();
+        let mut ss = SurfaceScratch::default();
+        let rock = core_rock();
+
+        // 1. 未改动的地表/洞穴混合块直接走 LodOverlay 时，与纯程序化 L1 顶点 Y 高度不得出现鼓包偏差。
+        let hill_coord = ChunkCoord::new(0, 0, 0);
+        let hill_chunk = Arc::new(generator.generate_chunk(hill_coord));
+        let mut overlay_clean = LodOverlay::default();
+        overlay_clean.upsert_dirty_batch(&[(hill_coord, hill_chunk)], 4);
+        let l1_coord = LodCoord::l0(hill_coord).parent();
+
+        let mut base_l1 = SurfaceGeometry::default();
+        generator.generate_lod_mesh_into(l1_coord, &mut gs, &mut ss, 1.5, &mut base_l1);
+        let mut dirty_clean_l1 = SurfaceGeometry::default();
+        LodOverlayJob::run_or_procedural(
+            overlay_clean.prepare_lod_job(l1_coord, None),
+            &generator,
+            l1_coord,
+            &mut gs,
+            &mut ss,
+            1.5,
+            &mut dirty_clean_l1,
+        );
+
+        let max_y_for = |geom: &SurfaceGeometry| {
+            geom.vertices
+                .iter()
+                .map(|v| v.position[1])
+                .fold(f32::NEG_INFINITY, f32::max)
+        };
+        assert!(
+            (max_y_for(&dirty_clean_l1) - max_y_for(&base_l1)).abs() < 0.75,
+            "未改动基线山体走脏块聚合不得产生鼓包: overlay_max={}, base_max={}",
+            max_y_for(&dirty_clean_l1),
+            max_y_for(&base_l1)
+        );
+
+        // 2. 在远高出程序化基线的空中（y=20..28 voxel，在 L1 8 格细胞里仅占 1–2 格实体），手搓 1 格宽细自然树干。
+        let mut streamer = WorldStreamer::new(
+            generator,
+            StreamerConfig {
+                max_in_flight_gen: 64,
+                max_in_flight_mesh: 64,
+                unload_hysteresis: 1,
+                max_lod: 2,
+            },
+        );
+        let mut ev = Vec::new();
+        let base_chunk = ChunkCoord::new(0, 0, 0);
+        streamer.update_focus(base_chunk, 1);
+        streamer.wait_until_idle(&mut ev);
+
+        // 在 (lx=8, lz=8) 连续放 1 格宽垂直自然柱（1×10×1 体素 = 0.5m×5m×0.5m），每 2×2×2 L1 细胞最多 2/8 实体。
+        let hit = streamer
+            .collider()
+            .raycast([4.25, 28.0, 4.25], [0.0, -1.0, 0.0], 40.0)
+            .expect("地表必命中");
+        let picked = streamer
+            .pick_natural_break_and_place(hit.point_m, hit.normal)
+            .expect("拾取空位用于放置树干");
+        let vx = picked.place_coord[0];
+        let vy0 = picked.place_coord[1];
+        let vz = picked.place_coord[2];
+        for dy in 0..10_i64 {
+            let out = streamer.place_natural_voxel([vx, vy0 + dy, vz], rock);
+            assert!(out.modified_voxels > 0);
+        }
+
+        // 飞远到 L1 距离，确保 L0 已卸载并检查 L1 粗网格保留了细树干顶点。
+        ev.clear();
+        streamer.update_focus(base_chunk.offset(6, 0, 0).unwrap(), 3);
+        streamer.wait_until_idle(&mut ev);
+        assert!(streamer.chunk(base_chunk).is_none());
+
+        let mut meshes = HashMap::new();
+        collect_meshes(ev, &mut meshes);
+        let trunk_l1 = LodCoord::l0(ChunkCoord::from_world_voxel(vx, vy0 + 8, vz)).parent();
+        let geom = meshes.get(&trunk_l1).expect("L1 树干所在块必须存在");
+        let top_target_y_m = (vy0 + 8) as f32 * 0.5;
+        let trunk_verts = geom
+            .vertices
+            .iter()
+            .filter(|v| {
+                let wy_m = trunk_l1.origin_voxel().unwrap()[1] as f32 * 0.5 + v.position[1] * 1.0;
+                wy_m >= top_target_y_m - 1.0
+            })
+            .count();
+        assert!(
+            trunk_verts >= 4,
+            "1 格宽细自然树干在 L1 不得被 1/8 平均消隐 (found {trunk_verts} high verts)"
+        );
+    }
+
+    #[test]
+    fn dirty_brick_tower_and_natural_edit_survive_at_l4_overlay() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut gs = WorldgenScratch::default();
+        let mut ss = SurfaceScratch::default();
+        let mut overlay = LodOverlay::default();
+
+        // 在 chunk (1, 0, 1) 顶部建造 8×8×8 砖块方体（512 块 > L4 阈值 64），确保 L4 (step=16) 下采样路径正确聚合。
+        let chunk_coord = ChunkCoord::new(1, 0, 1);
+        let mut editor = generator.generate_chunk(chunk_coord).edit();
+        for lz in 4..12_u8 {
+            for ly in 20..28_u8 {
+                for lx in 4..12_u8 {
+                    let idx = voxel::LocalPos::new(lx, ly, lz)
+                        .expect("LocalPos 合法")
+                        .index();
+                    editor.set_block(idx, core_brick());
+                }
+            }
+        }
+        let dirty = Arc::new(editor.finish());
+        let affected = overlay.upsert_dirty_batch(&[(chunk_coord, dirty)], 4);
+        let l4_coord = LodCoord::new(4, ChunkCoord::new(0, 0, 0));
+        assert!(affected.contains(&l4_coord));
+        assert!(overlay.has_dirty_in_node(l4_coord));
+
+        let mut l4_geom = SurfaceGeometry::default();
+        LodOverlayJob::run_or_procedural(
+            overlay.prepare_lod_job(l4_coord, None),
+            &generator,
+            l4_coord,
+            &mut gs,
+            &mut ss,
+            1.5,
+            &mut l4_geom,
+        );
+        assert_valid_geom(&l4_geom);
+        assert!(
+            l4_geom
+                .vertices
+                .iter()
+                .any(|v| decode_block_material(v.materials[0]) == Some(core_brick())),
+            "L4 远景粗块必须保留跨 Brick 聚合后的大型硬方块结构"
         );
     }
 }

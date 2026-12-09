@@ -17,11 +17,12 @@ use crate::{
     edit::{self, EditOutcome, MinedVoxel, PickedVoxel},
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
     lod_overlay::{LodOverlay, LodOverlayJob},
+    lod_tree::{LodQuality, LodTree, LodViewParams},
     storage::{StorageStats, WorldStorage},
     worldgen::{TerrainGenerator, WorldgenScratch},
 };
 
-const LOD_SKIRT_DEPTH: f32 = 0.75;
+const LOD_SKIRT_DEPTH: f32 = 1.5;
 
 thread_local! {
     static GEN_SCRATCH: RefCell<WorldgenScratch> = RefCell::new(WorldgenScratch::default());
@@ -91,156 +92,7 @@ enum WorkerDone {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AxisBox {
-    min: [i64; 3],
-    max: [i64; 3],
-}
-
-impl AxisBox {
-    #[inline]
-    const fn around(center: ChunkCoord, radius: i64) -> Self {
-        Self {
-            min: [
-                center.x.saturating_sub(radius),
-                center.y.saturating_sub(radius),
-                center.z.saturating_sub(radius),
-            ],
-            max: [
-                center.x.saturating_add(radius),
-                center.y.saturating_add(radius),
-                center.z.saturating_add(radius),
-            ],
-        }
-    }
-
-    #[inline]
-    const fn contains(self, c: ChunkCoord) -> bool {
-        c.x >= self.min[0]
-            && c.x <= self.max[0]
-            && c.y >= self.min[1]
-            && c.y <= self.max[1]
-            && c.z >= self.min[2]
-            && c.z <= self.max[2]
-    }
-
-    #[inline]
-    const fn contains_box(self, inner: Self) -> bool {
-        inner.min[0] >= self.min[0]
-            && inner.max[0] <= self.max[0]
-            && inner.min[1] >= self.min[1]
-            && inner.max[1] <= self.max[1]
-            && inner.min[2] >= self.min[2]
-            && inner.max[2] <= self.max[2]
-    }
-
-    #[inline]
-    const fn overlaps_box(self, other: Self) -> bool {
-        self.min[0] <= other.max[0]
-            && self.max[0] >= other.min[0]
-            && self.min[1] <= other.max[1]
-            && self.max[1] >= other.min[1]
-            && self.min[2] <= other.max[2]
-            && self.max[2] >= other.min[2]
-    }
-
-    #[inline]
-    const fn children_box(self) -> Self {
-        Self {
-            min: [self.min[0] * 2, self.min[1] * 2, self.min[2] * 2],
-            max: [
-                self.max[0] * 2 + 1,
-                self.max[1] * 2 + 1,
-                self.max[2] * 2 + 1,
-            ],
-        }
-    }
-
-    #[inline]
-    fn for_each(self, mut f: impl FnMut(ChunkCoord)) {
-        for z in self.min[2]..=self.max[2] {
-            for y in self.min[1]..=self.max[1] {
-                for x in self.min[0]..=self.max[0] {
-                    f(ChunkCoord::new(x, y, z));
-                }
-            }
-        }
-    }
-
-    #[inline]
-    fn for_each_outside(self, skip: Self, mut f: impl FnMut(ChunkCoord)) {
-        if !self.overlaps_box(skip) {
-            self.for_each(f);
-            return;
-        }
-        for z in self.min[2]..=self.max[2] {
-            let z_in = z >= skip.min[2] && z <= skip.max[2];
-            for y in self.min[1]..=self.max[1] {
-                let zy_in = z_in && y >= skip.min[1] && y <= skip.max[1];
-                if zy_in {
-                    let left_end = skip.min[0].min(self.max[0].saturating_add(1));
-                    for x in self.min[0]..left_end {
-                        f(ChunkCoord::new(x, y, z));
-                    }
-                    let right_start = skip.max[0].saturating_add(1).max(self.min[0]);
-                    for x in right_start..=self.max[0] {
-                        f(ChunkCoord::new(x, y, z));
-                    }
-                } else {
-                    for x in self.min[0]..=self.max[0] {
-                        f(ChunkCoord::new(x, y, z));
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LevelBox {
-    outer: AxisBox,
-    hole: Option<AxisBox>,
-}
-
-impl LevelBox {
-    #[inline]
-    const fn contains(self, c: ChunkCoord) -> bool {
-        self.outer.contains(c) && !matches!(self.hole, Some(h) if h.contains(c))
-    }
-
-    #[inline]
-    fn for_each(self, mut f: impl FnMut(ChunkCoord)) {
-        self.outer.for_each(|c| {
-            if !matches!(self.hole, Some(h) if h.contains(c)) {
-                f(c);
-            }
-        });
-    }
-
-    /// 仅遍历属于 `self` 但不属于 `other` 的差集坐标（与 `self` 全扫结果完全一致，避免共享内部无效遍历）。
-    #[inline]
-    fn for_each_diff(self, other: Self, mut f: impl FnMut(ChunkCoord)) {
-        self.outer.for_each_outside(other.outer, |c| {
-            if !matches!(self.hole, Some(h) if h.contains(c)) {
-                f(c);
-            }
-        });
-        if let Some(other_hole) = other.hole {
-            let visit = |c| {
-                if other.outer.contains(c) && self.contains(c) {
-                    f(c);
-                }
-            };
-            if let Some(self_hole) = self.hole {
-                other_hole.for_each_outside(self_hole, visit);
-            } else {
-                other_hole.for_each(visit);
-            }
-        }
-    }
-}
-
-/// 单一权威内存驻留与 Rayon 异步流式加载/构网调度器（L0–L3 同心分层 LOD）。
+/// 单一权威内存驻留与 Rayon 异步流式加载/构网调度器（L0–L4 八叉树 SSE LOD）。
 pub struct WorldStreamer {
     generator: TerrainGenerator,
     config: StreamerConfig,
@@ -249,9 +101,10 @@ pub struct WorldStreamer {
     uniform_chunks: usize,
     mixed_chunks: usize,
     total_chunk_bytes: usize,
-    focus: Option<(ChunkCoord, i64)>,
-    anchors: [ChunkCoord; LOD_LEVEL_COUNT],
-    desired_boxes: [Option<LevelBox>; LOD_LEVEL_COUNT],
+    view: Option<LodViewParams>,
+    focus_chunk: ChunkCoord,
+    lod_quality: LodQuality,
+    lod_tree: LodTree,
     next_ticket: u64,
     pending_gen: Vec<(i128, ChunkCoord)>,
     in_flight_gen: HashMap<ChunkCoord, u64>,
@@ -290,9 +143,10 @@ impl WorldStreamer {
             uniform_chunks: 0,
             mixed_chunks: 0,
             total_chunk_bytes: 0,
-            focus: None,
-            anchors: [ChunkCoord::default(); LOD_LEVEL_COUNT],
-            desired_boxes: [None; LOD_LEVEL_COUNT],
+            view: None,
+            focus_chunk: ChunkCoord::default(),
+            lod_quality: LodQuality::default(),
+            lod_tree: LodTree::default(),
             next_ticket: 0,
             pending_gen: Vec::new(),
             in_flight_gen: HashMap::new(),
@@ -356,7 +210,8 @@ impl WorldStreamer {
 
     /// 清空调度队列、等待全部在途异步任务结束并刷盘关闭持久化存储，确保切世界零句柄/线程残留。
     pub fn shutdown(mut self) -> std::io::Result<()> {
-        self.focus = None;
+        self.view = None;
+        self.lod_tree.clear();
         self.pending_gen.clear();
         self.needs_mesh.clear();
         self.ready_mesh.clear();
@@ -390,9 +245,7 @@ impl WorldStreamer {
     }
 
     fn ensure_l0_chunk(&mut self, center: ChunkCoord) -> Option<&Arc<ChunkData>> {
-        if !self.chunks.contains_key(&center)
-            && self.desired_boxes[0].is_some_and(|b| b.outer.contains(center))
-        {
+        if !self.chunks.contains_key(&center) && self.lod_tree.contains_l0(center) {
             self.in_flight_gen.remove(&center);
             let loaded = load_or_generate_chunk(self.storage.as_deref(), &self.generator, center);
             self.insert_chunk(center, loaded);
@@ -596,7 +449,7 @@ impl WorldStreamer {
             if !self.chunks.contains_key(&coord) {
                 continue;
             }
-            if self.focus.is_some() && !self.is_desired(lod) && !self.is_delivered(lod) {
+            if self.view.is_some() && !self.is_desired(lod) && !self.is_delivered(lod) {
                 continue;
             }
             self.in_flight_mesh.remove(&coord);
@@ -675,9 +528,10 @@ impl WorldStreamer {
         let affected = self
             .lod_overlay
             .upsert_dirty_batch(dirty, self.config.max_lod);
-        let Some((center, _)) = self.focus else {
+        if self.view.is_none() {
             return;
-        };
+        }
+        let center = self.focus_chunk;
         let mut queued = 0_usize;
         for lod in affected {
             if !self.is_desired(lod) {
@@ -718,7 +572,25 @@ impl WorldStreamer {
         self.config.max_lod
     }
 
-    /// 运行时切换最大 LOD 层级，并立即按当前焦点重新协调各层活跃区与脏块叠加。
+    /// 返回当前生效的 LOD 屏幕空间细分质量档位。
+    #[must_use]
+    pub const fn lod_quality(&self) -> LodQuality {
+        self.lod_quality
+    }
+
+    /// 运行时切换 LOD 质量档位，立即重新计算八叉树 SSE Cut。
+    pub fn set_lod_quality(&mut self, quality: LodQuality) {
+        if self.lod_quality == quality {
+            return;
+        }
+        self.lod_quality = quality;
+        if let Some(mut view) = self.view {
+            view.quality = quality;
+            self.reconcile_view(view, true);
+        }
+    }
+
+    /// 运行时切换最大 LOD 层级，并立即按当前视图重新协调八叉树与脏块叠加。
     pub fn set_max_lod(&mut self, max_lod: u8) {
         let clamped = max_lod.min(MAX_LOD_LEVEL);
         if self.config.max_lod == clamped {
@@ -728,8 +600,9 @@ impl WorldStreamer {
             self.lod_overlay.expand_max_lod(clamped);
         }
         self.config.max_lod = clamped;
-        if let Some((center, load_radius)) = self.focus {
-            self.reconcile_focus(center, load_radius, true);
+        if let Some(mut view) = self.view {
+            view.max_lod = clamped;
+            self.reconcile_view(view, true);
         }
     }
 
@@ -773,130 +646,95 @@ impl WorldStreamer {
         }
     }
 
-    /// 更新关注中心与基础半径（L0 块数），计算 2×2×2 对齐的多级分层活跃区并原子调度父子切换。
+    /// 更新关注中心与基础半径（兼容无相机朝向调用），委托给 `update_view` 驱动八叉树 Cut。
     pub fn update_focus(&mut self, center: ChunkCoord, load_radius: i64) {
-        self.reconcile_focus(center, load_radius, false);
+        let view =
+            LodViewParams::from_focus(center, load_radius, self.config.max_lod, self.lod_quality);
+        self.reconcile_view(view, false);
     }
 
-    fn reconcile_focus(&mut self, center: ChunkCoord, load_radius: i64, lod_changed: bool) {
-        let load_radius = load_radius.max(0);
-        if !lod_changed && self.focus == Some((center, load_radius)) {
+    /// 使用完整相机视图参数更新自顶向下八叉树 SSE Cut 并调度异步加载与原子替换。
+    pub fn update_view(&mut self, mut view: LodViewParams) {
+        let clamped_lod = view.max_lod.min(MAX_LOD_LEVEL);
+        let lod_changed = self.config.max_lod != clamped_lod;
+        if clamped_lod > self.config.max_lod {
+            self.lod_overlay.expand_max_lod(clamped_lod);
+        }
+        self.config.max_lod = clamped_lod;
+        self.lod_quality = view.quality;
+        view.max_lod = clamped_lod;
+        self.reconcile_view(view, lod_changed);
+    }
+
+    fn reconcile_view(&mut self, mut view: LodViewParams, force: bool) {
+        view.max_lod = view.max_lod.min(MAX_LOD_LEVEL);
+        view.root_radius = view.root_radius.max(0);
+        if !force && self.view == Some(view) {
             return;
         }
 
-        let prev_focus = self.focus;
-        let prev_boxes = self.desired_boxes;
-        let can_hysteresis = !lod_changed
-            && prev_focus.is_some_and(|(prev_center, prev_radius)| {
-                prev_radius == load_radius && max_axis_delta(prev_center, center) <= 4
-            });
+        let prev_view = self.view;
+        let prev_focus_chunk = self.focus_chunk;
+        let focus_chunk = view.focus_chunk();
+        self.view = Some(view);
+        self.focus_chunk = focus_chunk;
 
-        let (anchors, new_boxes) = compute_level_boxes(
-            center,
-            load_radius,
-            self.config.max_lod,
-            prev_focus.map(|_| self.anchors),
-            can_hysteresis,
-        );
-        self.focus = Some((center, load_radius));
-        self.anchors = anchors;
-        self.desired_boxes = new_boxes;
+        let overlay = &self.lod_overlay;
+        let cut_changed =
+            self.lod_tree
+                .update(view, |coord| overlay.has_dirty_in_node(coord), force);
+        if !cut_changed && !force && prev_view.is_some() && prev_focus_chunk == focus_chunk {
+            return;
+        }
 
-        let l0_box = new_boxes[0].expect("L0 盒体始终存在").outer;
-        let l0_data_keep = if self.config.max_lod == 0 {
-            AxisBox::around(
-                center,
-                load_radius.saturating_add(self.config.unload_hysteresis),
-            )
-        } else {
-            l0_box
-        };
+        let max_lod = self.config.max_lod;
+        let keep_radius = view
+            .root_radius
+            .saturating_add(self.config.unload_hysteresis);
 
-        let can_incremental_l0 = !lod_changed
-            && self.config.max_lod == 0
-            && prev_focus.is_some_and(|(prev_center, prev_radius)| {
-                prev_radius == load_radius && max_axis_delta(prev_center, center) <= 2
-            });
-
-        let mut dropped_chunks: Vec<Arc<ChunkData>> = Vec::new();
-        if let Some((prev_center, _)) = prev_focus
-            && can_incremental_l0
-        {
-            if prev_center != center {
-                let unload_radius = load_radius.saturating_add(self.config.unload_hysteresis);
-                let mut unload_coords = Vec::new();
-                for_each_box_diff(prev_center, center, unload_radius, |coord| {
-                    if self.chunks.contains_key(&coord) {
-                        unload_coords.push(coord);
-                    }
-                });
-                for coord in unload_coords {
-                    if let Some(prev) = self.remove_chunk(coord) {
-                        dropped_chunks.push(prev);
-                    }
-                    let lod = LodCoord::l0(coord);
-                    self.in_flight_mesh.remove(&coord);
-                    self.needs_mesh.remove(&coord);
-                    self.ready_mesh.remove(&coord);
-                    self.staged_meshes.remove(&lod);
-                    self.stale_delivered.remove(&lod);
-                    if self.remove_delivered(lod) {
-                        self.emit_mesh_unloaded_pending(lod);
-                    }
+        let to_unload: Vec<ChunkCoord> = self
+            .chunks
+            .keys()
+            .copied()
+            .filter(|&coord| {
+                if max_lod == 0 {
+                    !within_radius(focus_chunk, keep_radius, coord)
+                } else {
+                    !self.lod_tree.contains_l0(coord)
                 }
-            }
-        } else if let Some(prev_l0) = prev_boxes[0]
-            .filter(|_| !lod_changed && self.config.max_lod > 0)
-            .map(|b| b.outer)
-        {
-            if prev_l0 != l0_data_keep {
-                let mut to_unload = Vec::new();
-                prev_l0.for_each_outside(l0_data_keep, |coord| {
-                    if self.chunks.contains_key(&coord) {
-                        to_unload.push(coord);
-                    }
-                });
-                dropped_chunks.reserve(to_unload.len());
-                for coord in to_unload {
-                    if let Some(prev) = self.remove_chunk(coord) {
-                        dropped_chunks.push(prev);
-                    }
-                }
-            }
-        } else {
-            let to_unload: Vec<ChunkCoord> = self
-                .chunks
-                .keys()
-                .copied()
-                .filter(|&coord| !l0_data_keep.contains(coord))
-                .collect();
-            dropped_chunks.reserve(to_unload.len());
+            })
+            .collect();
+        if !to_unload.is_empty() {
+            let mut dropped_chunks = Vec::with_capacity(to_unload.len());
             for coord in to_unload {
                 if let Some(prev) = self.remove_chunk(coord) {
                     dropped_chunks.push(prev);
                 }
             }
-        }
-
-        if !dropped_chunks.is_empty() {
-            streamer_pool().spawn(move || drop(dropped_chunks));
+            if !dropped_chunks.is_empty() {
+                streamer_pool().spawn(move || drop(dropped_chunks));
+            }
         }
 
         // 清理已移出新目标区的多级队列与在途票据。
-        let max_lod = self.config.max_lod;
-        let desired_boxes = &self.desired_boxes;
-        self.in_flight_gen
-            .retain(|&coord, _| l0_data_keep.contains(coord));
+        let lod_tree = &self.lod_tree;
+        self.in_flight_gen.retain(|&coord, _| {
+            if max_lod == 0 {
+                within_radius(focus_chunk, keep_radius, coord)
+            } else {
+                lod_tree.contains_l0(coord)
+            }
+        });
         self.in_flight_mesh
-            .retain(|&coord, _| l0_box.contains(coord));
-        self.needs_mesh.retain(|&coord| l0_box.contains(coord));
-        self.ready_mesh.retain(|&coord| l0_box.contains(coord));
+            .retain(|&coord, _| lod_tree.contains_l0(coord));
+        self.needs_mesh.retain(|&coord| lod_tree.contains_l0(coord));
+        self.ready_mesh.retain(|&coord| lod_tree.contains_l0(coord));
         self.in_flight_lod
-            .retain(|&lod, _| is_desired_in(desired_boxes, lod));
+            .retain(|&lod, _| lod_tree.is_desired(lod));
         self.staged_meshes
-            .retain(|&lod, _| is_desired_in(desired_boxes, lod));
+            .retain(|&lod, _| lod_tree.is_desired(lod));
 
-        // 审查不再属于目标区的已交付区块（按层只扫描离开前一次活跃盒的差集与既有 stale_delivered）：
+        // 审查不再属于目标区的已交付区块：
         // - 若存在目标祖先（粗化）或与目标区重叠的粗块（细化），保留在 stale_delivered 中等待原位原子替换；
         // - M1 滞回圈内保留；
         // - 否则已完全离开视距，立即卸载。
@@ -904,12 +742,11 @@ impl WorldStreamer {
         if !self.stale_delivered.is_empty() {
             let mut drop_stale = Vec::new();
             for &lod in &self.stale_delivered {
-                if !self.is_delivered(lod) || is_desired_in(&self.desired_boxes, lod) {
+                if !self.is_delivered(lod) || self.is_desired(lod) {
                     drop_stale.push(lod);
                     continue;
                 }
-                let has_replacement = find_desired_ancestor_in(&self.desired_boxes, max_lod, lod)
-                    .is_some()
+                let has_replacement = self.find_desired_ancestor(lod).is_some()
                     || (lod.level > 0 && self.overlaps_desired_space(lod));
                 if !has_replacement {
                     drop_stale.push(lod);
@@ -920,49 +757,22 @@ impl WorldStreamer {
                 self.stale_delivered.remove(&lod);
             }
         }
-        for (lvl, &prev_opt) in prev_boxes.iter().enumerate() {
-            if prev_opt == self.desired_boxes[lvl] {
-                continue;
-            }
+        for lvl in 0..LOD_LEVEL_COUNT {
             let level = lvl as u8;
-            let desired_opt = self.desired_boxes[lvl];
-            if max_lod > 0
-                && let (Some(prev_box), Some(new_box)) = (prev_opt, desired_opt)
-            {
-                let mut exited = Vec::new();
-                prev_box.for_each_diff(new_box, |coord| {
-                    if self.delivered[lvl].contains(&coord) {
-                        exited.push(coord);
-                    }
-                });
-                for coord in exited {
-                    let lod = LodCoord::new(level, coord);
-                    let has_replacement =
-                        find_desired_ancestor_in(&self.desired_boxes, max_lod, lod).is_some()
-                            || (level > 0 && self.overlaps_desired_space(lod));
-                    if has_replacement {
-                        self.stale_delivered.insert(lod);
-                    } else {
-                        immediate_unloads.push(lod);
-                    }
+            for &coord in &self.delivered[lvl] {
+                let lod = LodCoord::new(level, coord);
+                if self.is_desired(lod) {
+                    continue;
                 }
-            } else {
-                for &coord in &self.delivered[lvl] {
-                    if desired_opt.is_some_and(|b| b.contains(coord)) {
-                        continue;
-                    }
-                    if max_lod == 0 && level == 0 && l0_data_keep.contains(coord) {
-                        continue;
-                    }
-                    let lod = LodCoord::new(level, coord);
-                    let has_replacement =
-                        find_desired_ancestor_in(&self.desired_boxes, max_lod, lod).is_some()
-                            || (level > 0 && self.overlaps_desired_space(lod));
-                    if has_replacement {
-                        self.stale_delivered.insert(lod);
-                    } else {
-                        immediate_unloads.push(lod);
-                    }
+                if max_lod == 0 && level == 0 && within_radius(focus_chunk, keep_radius, coord) {
+                    continue;
+                }
+                let has_replacement = self.find_desired_ancestor(lod).is_some()
+                    || (level > 0 && self.overlaps_desired_space(lod));
+                if has_replacement {
+                    self.stale_delivered.insert(lod);
+                } else {
+                    immediate_unloads.push(lod);
                 }
             }
         }
@@ -974,56 +784,39 @@ impl WorldStreamer {
         }
 
         // 刷新 L0 区域内待构网与待生成队列。
-        self.sync_l0_queues(center, prev_boxes[0].map(|b| b.outer), l0_box);
+        self.sync_l0_queues(focus_chunk);
 
-        // 刷新 L1–L3 区域内待采样构网队列。
+        // 刷新 L1–L4 区域内待采样构网队列。
+        let lod_tree = &self.lod_tree;
         let delivered = &self.delivered;
         let staged_meshes = &self.staged_meshes;
         let in_flight_lod = &self.in_flight_lod;
-        let desired_boxes = &self.desired_boxes;
         let lod_overlay = &mut self.lod_overlay;
         self.pending_lod.retain_mut(|(dist2, lod)| {
-            if is_desired_in(desired_boxes, *lod)
+            if lod_tree.is_desired(*lod)
                 && (!delivered[lod.level as usize].contains(&lod.coord)
                     || lod_overlay.has_refresh(*lod))
                 && !staged_meshes.contains_key(lod)
                 && !in_flight_lod.contains_key(lod)
             {
-                *dist2 = world_distance_sq(center, *lod);
+                *dist2 = world_distance_sq(focus_chunk, *lod);
                 true
             } else {
                 lod_overlay.clear_refresh(*lod);
                 false
             }
         });
-        let any_lod_box_changed = (1..=self.config.max_lod).any(|lvl| {
-            let i = lvl as usize;
-            new_boxes[i].is_some() && prev_boxes[i] != new_boxes[i]
-        });
-        if any_lod_box_changed {
+        if cut_changed || force {
             let queued_lod: HashSet<LodCoord> = self.pending_lod.iter().map(|&(_, l)| l).collect();
-            for level in 1..=self.config.max_lod {
-                let Some(new_box) = new_boxes[level as usize] else {
-                    continue;
-                };
-                let prev_opt = prev_boxes[level as usize];
-                if prev_opt == Some(new_box) {
-                    continue;
-                }
-                let visit_lod = |coord| {
-                    let lod = LodCoord::new(level, coord);
-                    if !self.is_delivered(lod)
-                        && !self.staged_meshes.contains_key(&lod)
-                        && !self.in_flight_lod.contains_key(&lod)
-                        && !queued_lod.contains(&lod)
-                    {
-                        self.pending_lod.push((world_distance_sq(center, lod), lod));
-                    }
-                };
-                if let Some(prev_box) = prev_opt {
-                    new_box.for_each_diff(prev_box, visit_lod);
-                } else {
-                    new_box.for_each(visit_lod);
+            for &lod in lod_tree.desired() {
+                if lod.level >= 1
+                    && !delivered[lod.level as usize].contains(&lod.coord)
+                    && !staged_meshes.contains_key(&lod)
+                    && !in_flight_lod.contains_key(&lod)
+                    && !queued_lod.contains(&lod)
+                {
+                    self.pending_lod
+                        .push((world_distance_sq(focus_chunk, lod), lod));
                 }
             }
         }
@@ -1046,17 +839,13 @@ impl WorldStreamer {
         self.dispatch_pending();
     }
 
-    fn sync_l0_queues(&mut self, center: ChunkCoord, prev_l0: Option<AxisBox>, l0_box: AxisBox) {
-        if prev_l0 == Some(l0_box) {
-            return;
-        }
-
+    fn sync_l0_queues(&mut self, center: ChunkCoord) {
         // 已就绪但因新增邻块而缺失边界的块回退到 needs_mesh；到达外缘的新块可立刻构网。
         let demote: Vec<ChunkCoord> = self
             .ready_mesh
             .iter()
             .copied()
-            .filter(|&c| !self.is_ready_to_mesh(c, l0_box))
+            .filter(|&c| !self.is_ready_to_mesh(c))
             .collect();
         for c in demote {
             self.ready_mesh.remove(&c);
@@ -1066,17 +855,20 @@ impl WorldStreamer {
             .needs_mesh
             .iter()
             .copied()
-            .filter(|&c| self.is_ready_to_mesh(c, l0_box))
+            .filter(|&c| self.is_ready_to_mesh(c))
             .collect();
         for c in promote {
             self.needs_mesh.remove(&c);
             self.ready_mesh.insert(c);
         }
 
+        let lod_tree = &self.lod_tree;
+        let chunks = &self.chunks;
+        let in_flight_gen = &self.in_flight_gen;
         self.pending_gen.retain_mut(|(dist2, coord)| {
-            if l0_box.contains(*coord)
-                && !self.chunks.contains_key(coord)
-                && !self.in_flight_gen.contains_key(coord)
+            if lod_tree.contains_l0(*coord)
+                && !chunks.contains_key(coord)
+                && !in_flight_gen.contains_key(coord)
             {
                 *dist2 = distance_sq(center, *coord);
                 true
@@ -1086,23 +878,24 @@ impl WorldStreamer {
         });
         let queued_gen: HashSet<ChunkCoord> = self.pending_gen.iter().map(|&(_, c)| c).collect();
 
-        let visit_l0 = |coord| {
+        for &coord in lod_tree.desired_l0() {
             let lod = LodCoord::l0(coord);
-            if self.chunks.contains_key(&coord) {
-                if !self.is_delivered(lod)
+            if chunks.contains_key(&coord) {
+                if !self.delivered[0].contains(&coord)
                     && !self.staged_meshes.contains_key(&lod)
                     && !self.in_flight_mesh.contains_key(&coord)
+                    && !self.ready_mesh.contains(&coord)
+                    && !self.needs_mesh.contains(&coord)
                 {
-                    self.enqueue_mesh(coord, l0_box);
+                    if is_ready_to_mesh_in(lod_tree, chunks, &self.in_flight_mesh, coord) {
+                        self.ready_mesh.insert(coord);
+                    } else {
+                        self.needs_mesh.insert(coord);
+                    }
                 }
-            } else if !self.in_flight_gen.contains_key(&coord) && !queued_gen.contains(&coord) {
+            } else if !in_flight_gen.contains_key(&coord) && !queued_gen.contains(&coord) {
                 self.pending_gen.push((distance_sq(center, coord), coord));
             }
-        };
-        if let Some(prev_box) = prev_l0 {
-            l0_box.for_each_outside(prev_box, visit_l0);
-        } else {
-            l0_box.for_each(visit_l0);
         }
     }
 
@@ -1161,25 +954,24 @@ impl WorldStreamer {
                     return false;
                 }
                 self.in_flight_gen.remove(&coord);
-                let Some((center, load_radius)) = self.focus else {
+                let Some(view) = self.view else {
                     return false;
                 };
-                let l0_box = self.desired_boxes[0].expect("L0 盒体存在").outer;
+                let keep_radius = view
+                    .root_radius
+                    .saturating_add(self.config.unload_hysteresis);
                 let keep = if self.config.max_lod == 0 {
-                    AxisBox::around(
-                        center,
-                        load_radius.saturating_add(self.config.unload_hysteresis),
-                    )
+                    within_radius(self.focus_chunk, keep_radius, coord)
                 } else {
-                    l0_box
+                    self.lod_tree.contains_l0(coord)
                 };
-                if !keep.contains(coord) {
+                if !keep {
                     return false;
                 }
 
                 self.insert_chunk(coord, data);
-                if l0_box.contains(coord) {
-                    self.enqueue_mesh(coord, l0_box);
+                if self.lod_tree.contains_l0(coord) {
+                    self.enqueue_mesh(coord);
                 }
                 for dz in -1_i64..=1 {
                     for dy in -1_i64..=1 {
@@ -1191,10 +983,10 @@ impl WorldStreamer {
                                 continue;
                             };
                             if self.chunks.contains_key(&nb)
-                                && l0_box.contains(nb)
+                                && self.lod_tree.contains_l0(nb)
                                 && !self.ready_mesh.contains(&nb)
                             {
-                                self.enqueue_mesh(nb, l0_box);
+                                self.enqueue_mesh(nb);
                             }
                         }
                     }
@@ -1439,46 +1231,14 @@ impl WorldStreamer {
 
     #[inline]
     fn overlaps_desired_space(&self, lod: LodCoord) -> bool {
-        let Some(top) = self.desired_boxes[self.config.max_lod as usize] else {
-            return false;
-        };
-        let shift = self.config.max_lod.saturating_sub(lod.level);
-        if lod.level > self.config.max_lod {
-            let factor = 1_i64 << (lod.level - self.config.max_lod);
-            let lod_at_max = AxisBox {
-                min: [
-                    lod.coord.x * factor,
-                    lod.coord.y * factor,
-                    lod.coord.z * factor,
-                ],
-                max: [
-                    (lod.coord.x + 1) * factor - 1,
-                    (lod.coord.y + 1) * factor - 1,
-                    (lod.coord.z + 1) * factor - 1,
-                ],
-            };
-            return top.outer.overlaps_box(lod_at_max);
-        }
-        let scale = 1_i64 << shift;
-        let top_at_lod = AxisBox {
-            min: [
-                top.outer.min[0] * scale,
-                top.outer.min[1] * scale,
-                top.outer.min[2] * scale,
-            ],
-            max: [
-                (top.outer.max[0] + 1) * scale - 1,
-                (top.outer.max[1] + 1) * scale - 1,
-                (top.outer.max[2] + 1) * scale - 1,
-            ],
-        };
-        top_at_lod.contains(lod.coord)
+        self.lod_tree.overlaps_desired_space(lod)
     }
 
     fn dispatch_pending(&mut self) {
-        let Some((center, _load_radius)) = self.focus else {
+        if self.view.is_none() {
             return;
-        };
+        }
+        let center = self.focus_chunk;
 
         while self.in_flight_gen.len() < self.config.max_in_flight_gen {
             let Some((_, coord)) = self.pending_gen.pop() else {
@@ -1620,7 +1380,7 @@ impl WorldStreamer {
 
     #[inline]
     fn is_desired(&self, lod: LodCoord) -> bool {
-        is_desired_in(&self.desired_boxes, lod)
+        self.lod_tree.is_desired(lod)
     }
 
     #[inline]
@@ -1640,7 +1400,8 @@ impl WorldStreamer {
     }
 
     fn find_desired_ancestor(&self, lod: LodCoord) -> Option<LodCoord> {
-        find_desired_ancestor_in(&self.desired_boxes, self.config.max_lod, lod)
+        self.lod_tree
+            .find_desired_ancestor(lod, self.config.max_lod)
     }
 
     fn insert_delivered(&mut self, lod: LodCoord) {
@@ -1651,11 +1412,11 @@ impl WorldStreamer {
         self.delivered[lod.level as usize].remove(&lod.coord)
     }
 
-    fn enqueue_mesh(&mut self, coord: ChunkCoord, l0_box: AxisBox) {
+    fn enqueue_mesh(&mut self, coord: ChunkCoord) {
         if self.in_flight_mesh.contains_key(&coord) {
             return;
         }
-        if self.is_ready_to_mesh(coord, l0_box) {
+        if self.is_ready_to_mesh(coord) {
             self.needs_mesh.remove(&coord);
             self.ready_mesh.insert(coord);
         } else {
@@ -1663,29 +1424,8 @@ impl WorldStreamer {
         }
     }
 
-    fn is_ready_to_mesh(&self, coord: ChunkCoord, l0_box: AxisBox) -> bool {
-        if self.in_flight_mesh.contains_key(&coord)
-            || !self.chunks.contains_key(&coord)
-            || !l0_box.contains(coord)
-        {
-            return false;
-        }
-        for dz in -1_i64..=1 {
-            for dy in -1_i64..=1 {
-                for dx in -1_i64..=1 {
-                    if dx == 0 && dy == 0 && dz == 0 {
-                        continue;
-                    }
-                    let Some(nb) = coord.offset(dx, dy, dz) else {
-                        continue;
-                    };
-                    if l0_box.contains(nb) && !self.chunks.contains_key(&nb) {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
+    fn is_ready_to_mesh(&self, coord: ChunkCoord) -> bool {
+        is_ready_to_mesh_in(&self.lod_tree, &self.chunks, &self.in_flight_mesh, coord)
     }
 
     fn collect_neighborhood_arcs(&self, coord: ChunkCoord) -> [Option<Arc<ChunkData>>; 27] {
@@ -1775,140 +1515,44 @@ fn load_or_generate_chunk(
     Arc::new(data)
 }
 
-fn compute_level_boxes(
-    center: ChunkCoord,
-    load_radius: i64,
-    max_lod: u8,
-    prev_anchors: Option<[ChunkCoord; LOD_LEVEL_COUNT]>,
-    can_hysteresis: bool,
-) -> (
-    [ChunkCoord; LOD_LEVEL_COUNT],
-    [Option<LevelBox>; LOD_LEVEL_COUNT],
-) {
-    let r = load_radius.max(0);
-    let mut anchors = [ChunkCoord::default(); LOD_LEVEL_COUNT];
-    let mut boxes = [None; LOD_LEVEL_COUNT];
-    anchors[0] = center;
-
-    if max_lod == 0 {
-        boxes[0] = Some(LevelBox {
-            outer: AxisBox::around(center, r),
-            hole: None,
-        });
-        return (anchors, boxes);
-    }
-
-    let max_idx = max_lod as usize;
-    let mut level_centers = [ChunkCoord::default(); LOD_LEVEL_COUNT];
-    for (lvl, slot) in level_centers.iter_mut().enumerate().take(max_idx + 1) {
-        *slot = ChunkCoord::new(
-            center.x.div_euclid(1_i64 << lvl),
-            center.y.div_euclid(1_i64 << lvl),
-            center.z.div_euclid(1_i64 << lvl),
-        );
-    }
-
-    let use_deadband = can_hysteresis && r >= 6;
-    for lvl in 1..=max_idx {
-        if use_deadband && let Some(prev) = prev_anchors {
-            let child = level_centers[lvl - 1];
-            let p = prev[lvl];
-            anchors[lvl] = ChunkCoord::new(
-                hysteresis_anchor_axis(child.x, p.x),
-                hysteresis_anchor_axis(child.y, p.y),
-                hysteresis_anchor_axis(child.z, p.z),
-            );
-        } else {
-            anchors[lvl] = level_centers[lvl];
-        }
-    }
-
-    let mut covered = [AxisBox::around(ChunkCoord::default(), 0); LOD_LEVEL_COUNT];
-    for lvl in 1..=max_idx {
-        covered[lvl] = covered_box_for(level_centers[lvl - 1], anchors[lvl], r);
-    }
-
-    let mut outer = [AxisBox::around(ChunkCoord::default(), 0); LOD_LEVEL_COUNT];
-    outer[max_idx] = AxisBox::around(level_centers[max_idx], r);
-    for lvl in (0..max_idx).rev() {
-        if !outer[lvl + 1].contains_box(covered[lvl + 1]) {
-            anchors[lvl + 1] = level_centers[lvl + 1];
-            covered[lvl + 1] = AxisBox::around(level_centers[lvl + 1], (r + 1) / 2);
-        }
-        debug_assert!(outer[lvl + 1].contains_box(covered[lvl + 1]));
-        outer[lvl] = covered[lvl + 1].children_box();
-    }
-
-    boxes[0] = Some(LevelBox {
-        outer: outer[0],
-        hole: None,
-    });
-    for lvl in 1..=max_idx {
-        boxes[lvl] = Some(LevelBox {
-            outer: outer[lvl],
-            hole: Some(covered[lvl]),
-        });
-    }
-    (anchors, boxes)
-}
-
 #[inline]
-const fn hysteresis_anchor_axis(child: i64, prev_anchor: i64) -> i64 {
-    let low = prev_anchor * 2 - 1;
-    let high = prev_anchor * 2 + 2;
-    if child >= low && child <= high {
-        prev_anchor
-    } else {
-        child.div_euclid(2)
-    }
-}
-
-#[inline]
-const fn covered_box_for(child_center: ChunkCoord, anchor: ChunkCoord, r: i64) -> AxisBox {
-    if r >= 6 {
-        AxisBox::around(anchor, (r + 1) / 2)
-    } else {
-        AxisBox {
-            min: [
-                (child_center.x - r).div_euclid(2),
-                (child_center.y - r).div_euclid(2),
-                (child_center.z - r).div_euclid(2),
-            ],
-            max: [
-                (child_center.x + r).div_euclid(2),
-                (child_center.y + r).div_euclid(2),
-                (child_center.z + r).div_euclid(2),
-            ],
-        }
-    }
-}
-
-#[inline]
-const fn is_desired_in(boxes: &[Option<LevelBox>; LOD_LEVEL_COUNT], lod: LodCoord) -> bool {
-    let idx = lod.level as usize;
-    if idx >= LOD_LEVEL_COUNT {
+fn is_ready_to_mesh_in(
+    lod_tree: &LodTree,
+    chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
+    in_flight_mesh: &HashMap<ChunkCoord, u64>,
+    coord: ChunkCoord,
+) -> bool {
+    if in_flight_mesh.contains_key(&coord)
+        || !chunks.contains_key(&coord)
+        || !lod_tree.contains_l0(coord)
+    {
         return false;
     }
-    match boxes[idx] {
-        Some(b) => b.contains(lod.coord),
-        None => false,
+    for dz in -1_i64..=1 {
+        for dy in -1_i64..=1 {
+            for dx in -1_i64..=1 {
+                if dx == 0 && dy == 0 && dz == 0 {
+                    continue;
+                }
+                let Some(nb) = coord.offset(dx, dy, dz) else {
+                    continue;
+                };
+                if lod_tree.contains_l0(nb) && !chunks.contains_key(&nb) {
+                    return false;
+                }
+            }
+        }
     }
+    true
 }
 
 #[inline]
-const fn find_desired_ancestor_in(
-    boxes: &[Option<LevelBox>; LOD_LEVEL_COUNT],
-    max_lod: u8,
-    lod: LodCoord,
-) -> Option<LodCoord> {
-    let mut cur = lod;
-    while cur.level < max_lod {
-        cur = cur.parent();
-        if is_desired_in(boxes, cur) {
-            return Some(cur);
-        }
-    }
-    None
+fn within_radius(center: ChunkCoord, radius: i64, coord: ChunkCoord) -> bool {
+    let r = i128::from(radius);
+    let dx = (i128::from(coord.x) - i128::from(center.x)).abs();
+    let dy = (i128::from(coord.y) - i128::from(center.y)).abs();
+    let dz = (i128::from(coord.z) - i128::from(center.z)).abs();
+    dx.max(dy).max(dz) <= r
 }
 
 fn extract_chunk_mesh(
@@ -1947,78 +1591,6 @@ fn build_l0_mesh(
 }
 
 #[inline]
-fn max_axis_delta(a: ChunkCoord, b: ChunkCoord) -> i128 {
-    let dx = (i128::from(a.x) - i128::from(b.x)).abs();
-    let dy = (i128::from(a.y) - i128::from(b.y)).abs();
-    let dz = (i128::from(a.z) - i128::from(b.z)).abs();
-    dx.max(dy).max(dz)
-}
-
-fn axis_split(
-    r: i128,
-    shift: i128,
-) -> (
-    [std::ops::RangeInclusive<i128>; 2],
-    std::ops::RangeInclusive<i128>,
-) {
-    let low = (-r)..=(r.min(shift - r - 1));
-    let high = ((-r).max(shift + r + 1))..=r;
-    let inside = ((-r).max(shift - r))..=(r.min(shift + r));
-    ([low, high], inside)
-}
-
-/// 仅遍历 `box(from_c, radius) \ box(avoid_c, radius)` 的精确边界壳体，避免每次跨块全表扫描。
-fn for_each_box_diff(
-    from_c: ChunkCoord,
-    avoid_c: ChunkCoord,
-    radius: i64,
-    mut f: impl FnMut(ChunkCoord),
-) {
-    let r = i128::from(radius);
-    let sx = i128::from(avoid_c.x) - i128::from(from_c.x);
-    let sy = i128::from(avoid_c.y) - i128::from(from_c.y);
-    let sz = i128::from(avoid_c.z) - i128::from(from_c.z);
-
-    let (z_out, z_in) = axis_split(r, sz);
-    let (y_out, y_in) = axis_split(r, sy);
-    let (x_out, _) = axis_split(r, sx);
-
-    let mut emit = |dx: i128, dy: i128, dz: i128| {
-        if let (Ok(dx), Ok(dy), Ok(dz)) = (i64::try_from(dx), i64::try_from(dy), i64::try_from(dz))
-            && let Some(coord) = from_c.offset(dx, dy, dz)
-        {
-            f(coord);
-        }
-    };
-
-    for z_range in z_out {
-        for dz in z_range {
-            for dy in -r..=r {
-                for dx in -r..=r {
-                    emit(dx, dy, dz);
-                }
-            }
-        }
-    }
-    for dz in z_in {
-        for y_range in y_out.clone() {
-            for dy in y_range {
-                for dx in -r..=r {
-                    emit(dx, dy, dz);
-                }
-            }
-        }
-        for dy in y_in.clone() {
-            for x_range in x_out.clone() {
-                for dx in x_range {
-                    emit(dx, dy, dz);
-                }
-            }
-        }
-    }
-}
-
-#[inline]
 fn distance_sq(center: ChunkCoord, coord: ChunkCoord) -> i128 {
     let dx = i128::from(coord.x) - i128::from(center.x);
     let dy = i128::from(coord.y) - i128::from(center.y);
@@ -2048,14 +1620,6 @@ mod tests {
 
     use super::*;
     use crate::worldgen::TerrainConfig;
-
-    fn within_radius(center: ChunkCoord, radius: i64, coord: ChunkCoord) -> bool {
-        let r = i128::from(radius);
-        let dx = (i128::from(coord.x) - i128::from(center.x)).abs();
-        let dy = (i128::from(coord.y) - i128::from(center.y)).abs();
-        let dz = (i128::from(coord.z) - i128::from(center.z)).abs();
-        dx.max(dy).max(dz) <= r
-    }
 
     fn drive_with_timeout(streamer: &mut WorldStreamer, timeout: Duration) -> Vec<WorldEvent> {
         let mut events = Vec::new();
@@ -2088,7 +1652,7 @@ mod tests {
         let events = drive_with_timeout(&mut streamer, Duration::from_secs(5));
         let stats = streamer.stats();
         assert_eq!(stats.loaded_chunks, 27);
-        assert_eq!(stats.lod_chunks, [27, 0, 0, 0]);
+        assert_eq!(stats.lod_chunks, [27, 0, 0, 0, 0]);
         assert_eq!(stats.pending_gen, 0);
         assert_eq!(stats.in_flight_gen, 0);
         assert_eq!(stats.pending_mesh, 0);
@@ -2199,76 +1763,6 @@ mod tests {
     }
 
     #[test]
-    fn cascaded_lod_boxes_partition_space_without_gaps_or_overlaps() {
-        // 数学校验所有半径（含默认 r=8）与移动滞回下每级外盒与子覆盖盒严格 2×2×2 对齐。
-        let mut prev_anchors = None;
-        for step in 0..10_i64 {
-            let center = ChunkCoord::new(step, -step / 2, step * 2 - 5);
-            let (anchors, boxes) =
-                compute_level_boxes(center, 8, MAX_LOD_LEVEL, prev_anchors, step > 0);
-            prev_anchors = Some(anchors);
-            for lvl in 0..MAX_LOD_LEVEL as usize {
-                let outer = boxes[lvl].unwrap().outer;
-                let parent = boxes[lvl + 1].unwrap();
-                let hole = parent.hole.unwrap();
-                assert!(parent.outer.contains_box(hole));
-                assert_eq!(outer, hole.children_box());
-            }
-        }
-
-        // 穷举验证小半径完整 L0 网格覆盖无空洞、无双层重叠。
-        for r in [1_i64, 2] {
-            for center in [
-                ChunkCoord::new(0, 0, 0),
-                ChunkCoord::new(1, -1, 2),
-                ChunkCoord::new(-3, 2, -5),
-            ] {
-                let (_, boxes) = compute_level_boxes(center, r, MAX_LOD_LEVEL, None, false);
-                let top = boxes[MAX_LOD_LEVEL as usize].unwrap().outer;
-                let top_span = 1_i64 << MAX_LOD_LEVEL;
-                let mut cover_counts: HashMap<ChunkCoord, usize> = HashMap::new();
-
-                for level in 0..=MAX_LOD_LEVEL {
-                    let b = boxes[level as usize].unwrap();
-                    let factor = 1_i64 << level;
-                    b.for_each(|c| {
-                        for dz in 0..factor {
-                            for dy in 0..factor {
-                                for dx in 0..factor {
-                                    let l0 = ChunkCoord::new(
-                                        c.x * factor + dx,
-                                        c.y * factor + dy,
-                                        c.z * factor + dz,
-                                    );
-                                    *cover_counts.entry(l0).or_insert(0) += 1;
-                                }
-                            }
-                        }
-                    });
-                }
-
-                let expected_l0 = AxisBox {
-                    min: [
-                        top.min[0] * top_span,
-                        top.min[1] * top_span,
-                        top.min[2] * top_span,
-                    ],
-                    max: [
-                        (top.max[0] + 1) * top_span - 1,
-                        (top.max[1] + 1) * top_span - 1,
-                        (top.max[2] + 1) * top_span - 1,
-                    ],
-                };
-                let expected_vol = (expected_l0.max[0] - expected_l0.min[0] + 1)
-                    * (expected_l0.max[1] - expected_l0.min[1] + 1)
-                    * (expected_l0.max[2] - expected_l0.min[2] + 1);
-                assert_eq!(cover_counts.len() as i64, expected_vol);
-                assert!(cover_counts.values().all(|&n| n == 1));
-            }
-        }
-    }
-
-    #[test]
     fn cascaded_focus_shift_performs_atomic_parent_child_swaps_with_no_overlap_or_holes() {
         let generator = TerrainGenerator::new(TerrainConfig::default());
         let mut streamer = WorldStreamer::new(
@@ -2330,10 +1824,12 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        assert_eq!(streamer.stats().lod_chunks, [216, 189, 189, 98]);
+        let init_stats = streamer.stats();
+        assert!(init_stats.lod_chunks[0] > 0 && init_stats.lod_chunks[4] > 0);
+        assert_eq!(init_stats.loaded_chunks, init_stats.lod_chunks[0]);
 
-        // 连续步骤触发同级、细化、粗化与跨级跳转，全程校验任意时刻无父子双层重叠，并在同 L3 盒内校验零空洞。
-        let verify_no_holes = |live: &HashSet<LodCoord>, box_l0: AxisBox| {
+        // 连续步骤触发同级、细化、粗化与跨级跳转，全程校验任意时刻无父子双层重叠，并在共通 L3 盒内校验零空洞。
+        let verify_no_holes = |live: &HashSet<LodCoord>, min: [i64; 3], max: [i64; 3]| {
             let mut counts: HashMap<ChunkCoord, usize> = HashMap::new();
             for &lod in live {
                 let factor = 1_i64 << lod.level;
@@ -2345,32 +1841,41 @@ mod tests {
                                 lod.coord.y * factor + dy,
                                 lod.coord.z * factor + dz,
                             );
-                            if box_l0.contains(c) {
+                            if c.x >= min[0]
+                                && c.x <= max[0]
+                                && c.y >= min[1]
+                                && c.y <= max[1]
+                                && c.z >= min[2]
+                                && c.z <= max[2]
+                            {
                                 *counts.entry(c).or_insert(0) += 1;
                             }
                         }
                     }
                 }
             }
-            box_l0.for_each(|c| {
-                assert_eq!(
-                    counts.get(&c).copied(),
-                    Some(1),
-                    "中间帧出现空洞或重叠 {c:?}"
-                );
-            });
+            for z in min[2]..=max[2] {
+                for y in min[1]..=max[1] {
+                    for x in min[0]..=max[0] {
+                        let c = ChunkCoord::new(x, y, z);
+                        assert_eq!(
+                            counts.get(&c).copied(),
+                            Some(1),
+                            "中间帧出现空洞或重叠 {c:?}"
+                        );
+                    }
+                }
+            }
         };
 
-        let same_l3_l0 = AxisBox {
-            min: [-16, -16, -16],
-            max: [23, 23, 23],
-        };
+        let common_min = [-8, -8, -8];
+        let common_max = [15, 15, 15];
         streamer.update_focus(ChunkCoord::new(2, 0, 0), 2);
         while !streamer.is_idle() {
             ev.clear();
             streamer.poll(&mut ev);
             apply_events(std::mem::take(&mut ev), &mut live, &mut live_non_empty_l0);
-            verify_no_holes(&live, same_l3_l0);
+            verify_no_holes(&live, common_min, common_max);
             if !streamer.is_idle() {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -2394,7 +1899,7 @@ mod tests {
             assert!(streamer.staged_meshes.is_empty());
             assert!(streamer.stale_delivered.is_empty());
             assert_eq!(live.len(), stats.lod_chunks.iter().sum::<usize>());
-            assert_eq!(stats.loaded_chunks, 216);
+            assert_eq!(stats.loaded_chunks, stats.lod_chunks[0]);
             assert_eq!(streamer.collider().len(), live_non_empty_l0.len());
             assert!(
                 live_non_empty_l0
@@ -2538,10 +2043,10 @@ mod tests {
         };
 
         step_until_idle(&mut streamer, &mut live, &mut ev);
-        assert_eq!(streamer.max_lod(), 3);
-        assert!(streamer.stats().lod_chunks[3] > 0);
+        assert_eq!(streamer.max_lod(), 4);
+        assert!(streamer.stats().lod_chunks[4] > 0);
 
-        for target_lod in [1_u8, 3, 0, 2] {
+        for target_lod in [1_u8, 4, 0, 3, 2] {
             streamer.set_max_lod(target_lod);
             assert_eq!(streamer.max_lod(), target_lod);
             step_until_idle(&mut streamer, &mut live, &mut ev);

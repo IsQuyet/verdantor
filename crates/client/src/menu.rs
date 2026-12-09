@@ -9,7 +9,7 @@ use bevy::text::FontSize;
 use bevy::ui::RelativeCursorPosition;
 use bevy::window::{CursorOptions, PresentMode, PrimaryWindow, WindowFocused};
 use bevy::winit::{UpdateMode, WinitSettings};
-use world::PlayMode;
+use world::{LodQuality, PlayMode};
 
 use crate::camera::{
     CameraState, ClientStep, DEFAULT_LOOK_SENSITIVITY, FlyCamera, ViewConfig, apply_cursor_lock,
@@ -42,7 +42,7 @@ pub(crate) const TEXT_PRIMARY: Color = Color::srgb(0.95, 0.97, 1.0);
 pub(crate) const TEXT_MUTED: Color = Color::srgb(0.72, 0.79, 0.88);
 pub(crate) const TEXT_WARN: Color = Color::srgb(0.96, 0.76, 0.38);
 
-const VIEW_DISTANCE_LODS: [u8; 3] = [1, 2, 3];
+const VIEW_DISTANCE_LODS: [u8; 4] = [1, 2, 3, 4];
 const LIVE_PAUSE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const ECO_PAUSE_FRAME_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -368,6 +368,7 @@ pub(crate) enum MenuAction {
     SensitivityDown,
     SensitivityUp,
     ViewDistance(u8),
+    CycleLodQuality,
     Back,
 }
 
@@ -396,6 +397,7 @@ enum MenuTextSlot {
     Sensitivity,
     ViewDist,
     ViewOption(u8),
+    LodQuality,
 }
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
@@ -746,7 +748,7 @@ fn spawn_pause_menu(
                             vd.spawn(Node {
                                 flex_direction: FlexDirection::Row,
                                 justify_content: JustifyContent::SpaceBetween,
-                                column_gap: Val::Px(8.0),
+                                column_gap: Val::Px(6.0),
                                 ..default()
                             })
                             .with_children(|opts| {
@@ -756,12 +758,23 @@ fn spawn_pause_menu(
                                         opts,
                                         &label,
                                         MenuAction::ViewDistance(lod),
-                                        Val::Percent(32.0),
+                                        Val::Percent(24.0),
                                         MenuTextSlot::ViewOption(lod),
                                     );
                                 }
                             });
                         });
+
+                    // LOD Quality row
+                    spawn_setting_row(settings, "LOD Quality", |row| {
+                        spawn_compact_button(
+                            row,
+                            view_config.lod_quality.label(),
+                            MenuAction::CycleLodQuality,
+                            Val::Px(110.0),
+                            MenuTextSlot::LodQuality,
+                        );
+                    });
 
                     spawn_action_button(settings, "Back", MenuAction::Back, BTN_BG, BTN_BORDER, ());
                 });
@@ -828,7 +841,7 @@ fn spawn_compact_button(
         .with_children(|btn| {
             btn.spawn((
                 Text::new(label),
-                TextFont::from_font_size(FontSize::Px(14.0)),
+                TextFont::from_font_size(FontSize::Px(13.0)),
                 TextColor(TEXT_PRIMARY),
                 label_marker,
             ));
@@ -965,6 +978,7 @@ const fn menu_action_visible(
             | MenuAction::SensitivityDown
             | MenuAction::SensitivityUp
             | MenuAction::ViewDistance(_)
+            | MenuAction::CycleLodQuality
             | MenuAction::Back => false,
         },
         UiPage::Settings => match action {
@@ -974,6 +988,7 @@ const fn menu_action_visible(
             | MenuAction::SensitivityDown
             | MenuAction::SensitivityUp
             | MenuAction::ViewDistance(_)
+            | MenuAction::CycleLodQuality
             | MenuAction::Back => true,
             MenuAction::Resume
             | MenuAction::OpenSettings
@@ -1305,6 +1320,9 @@ fn apply_menu_action(
         (Some(UiPage::Settings), MenuAction::ViewDistance(lod)) => {
             view_config.lod_max = lod.min(world::MAX_LOD_LEVEL);
         }
+        (Some(UiPage::Settings), MenuAction::CycleLodQuality) => {
+            view_config.lod_quality = view_config.lod_quality.next();
+        }
         (Some(UiPage::Settings), MenuAction::Back) => {
             let _ = menu.navigate_back(cam_state, None, left_held);
         }
@@ -1380,6 +1398,9 @@ fn sync_menu_ui(
             MenuAction::ToggleVsync if vsync_on => ButtonTone::Accent,
             MenuAction::ToggleMenuBg if menu.bg_mode == MenuBgMode::EcoOff => ButtonTone::Accent,
             MenuAction::ViewDistance(lod) if view_config.lod_max == lod => ButtonTone::Accent,
+            MenuAction::CycleLodQuality if view_config.lod_quality == LodQuality::High => {
+                ButtonTone::Accent
+            }
             _ => ButtonTone::Normal,
         };
         apply_button_style(tone, hovered, pressed, &mut bg, &mut border);
@@ -1444,6 +1465,9 @@ fn sync_menu_ui(
             }
             MenuTextSlot::ViewOption(lod) if active_page == Some(UiPage::Settings) => {
                 set_text(&mut text, &format_view_distance(*view_config, lod));
+            }
+            MenuTextSlot::LodQuality if active_page == Some(UiPage::Settings) => {
+                set_text(&mut text, view_config.lod_quality.label());
             }
             _ => {}
         }
@@ -1578,6 +1602,7 @@ mod tests {
             .insert_resource(ViewConfig {
                 radius_chunks: 2,
                 lod_max: 3,
+                ..default()
             })
             .insert_resource(CameraState::new(true))
             .insert_resource(PlayerState::default());
@@ -1984,13 +2009,31 @@ mod tests {
             far_l1,
             ViewConfig {
                 radius_chunks: 2,
-                lod_max: 1
+                lod_max: 1,
+                ..default()
             }
             .far_clip()
         );
 
         click_menu_button(&mut app, MenuAction::ViewDistance(2));
         assert_eq!(app.world().resource::<ViewConfig>().lod_max, 2);
+        click_menu_button(&mut app, MenuAction::ViewDistance(4));
+        assert_eq!(app.world().resource::<ViewConfig>().lod_max, 4);
+
+        assert_eq!(
+            app.world().resource::<ViewConfig>().lod_quality,
+            LodQuality::Medium
+        );
+        click_menu_button(&mut app, MenuAction::CycleLodQuality);
+        assert_eq!(
+            app.world().resource::<ViewConfig>().lod_quality,
+            LodQuality::High
+        );
+        click_menu_button(&mut app, MenuAction::CycleLodQuality);
+        assert_eq!(
+            app.world().resource::<ViewConfig>().lod_quality,
+            LodQuality::Low
+        );
     }
 
     #[test]

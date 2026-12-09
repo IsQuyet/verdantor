@@ -24,7 +24,7 @@ use bevy::light::{CascadeShadowConfigBuilder, GlobalAmbientLight};
 use bevy::prelude::*;
 use bevy::window::{PresentMode, WindowResolution};
 use bevy::winit::WinitSettings;
-use world::{ContentRegistry, MAX_LOD_LEVEL};
+use world::{ContentRegistry, LodQuality, MAX_LOD_LEVEL};
 
 use crate::bench::{BenchPlugin, EditBenchPlugin};
 use crate::camera::{CameraPlugin, CameraState, ViewConfig};
@@ -47,6 +47,7 @@ use crate::world_sync::WorldSyncPlugin;
 struct CliOptions {
     radius_chunks: i64,
     lod_max: u8,
+    lod_quality: LodQuality,
     bench_scene: bool,
     bench_edit: bool,
     bench_persist: bool,
@@ -69,6 +70,7 @@ where
 {
     let mut radius_chunks = 8_i64;
     let mut lod_max = MAX_LOD_LEVEL;
+    let mut lod_quality = LodQuality::Medium;
     let mut bench_scene = false;
     let mut bench_edit = false;
     let mut bench_persist = false;
@@ -86,12 +88,13 @@ where
             "--help" | "-h" => {
                 println!(
                     "Verdantor 体素地形客户端\n\
-                     用法: verdantor [--saves-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=3>] [--vsync <on|off>] [--no-hud] [--bench-scene | --bench-edit | --bench-persist] [--speed <mps>]\n\
+                     用法: verdantor [--saves-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--no-hud] [--bench-scene | --bench-edit | --bench-persist] [--speed <mps>]\n\
                      --saves-dir <dir>    覆盖多世界存档根目录（默认 ./saves）\n\
                      --pack <dir>         覆盖官方内容包目录（默认查找 ./packs/core，不存在则回退内嵌核心包）\n\
                      --texture-size <px>  覆盖 PBR Texture2DArray 贴图边长（像素，默认自适应贴图尺寸，上限 1024）\n\
-                     --radius <chunks>    基础视距半径（L0 Chunk 数，默认 8；L0-L3 有效半径 1024m）\n\
-                     --lod-max <0..=3>    最大 LOD 层级（默认 3 = L0-L3 1024m，0 = M1 纯 L0）\n\
+                     --radius <chunks>    基础视距半径（根网格半径，默认 8；L0-L4 有效半径 2048m）\n\
+                     --lod-max <0..=4>    最大 LOD 层级（默认 4 = L0-L4 2048m，0 = M1 纯 L0）\n\
+                     --lod-quality <tier> LOD 像素细分质量档位（low | med | high，默认 med）\n\
                      --vsync <on|off>     垂直同步开关（交互默认 on，--bench-* 默认 off）\n\
                      --no-hud             启动时默认隐藏调试 HUD（仍可按 F3 切换显隐）\n\
                      --bench-scene        运行固定路线真实 GPU 基准并输出结构化报告\n\
@@ -176,6 +179,21 @@ where
                 }
                 lod_max = parsed;
             }
+            "--lod-quality" => {
+                let Some(val) = args.next() else {
+                    return Err("--lod-quality 缺少档位参数（应为 low / med / high）".to_owned());
+                };
+                lod_quality = match val.as_ref() {
+                    "low" => LodQuality::Low,
+                    "med" | "medium" => LodQuality::Medium,
+                    "high" => LodQuality::High,
+                    other => {
+                        return Err(format!(
+                            "--lod-quality 参数 '{other}' 无效（应为 low / med / high）"
+                        ));
+                    }
+                };
+            }
             "--speed" => {
                 let Some(val) = args.next() else {
                     return Err("--speed 缺少数值参数".to_owned());
@@ -203,6 +221,7 @@ where
     Ok(Some(CliOptions {
         radius_chunks,
         lod_max,
+        lod_quality,
         bench_scene,
         bench_edit,
         bench_persist,
@@ -324,6 +343,7 @@ fn main() -> ExitCode {
     let view_config = ViewConfig {
         radius_chunks: opts.radius_chunks,
         lod_max: opts.lod_max,
+        lod_quality: opts.lod_quality,
     };
 
     let mut app = App::new();
@@ -500,6 +520,13 @@ mod tests {
         assert!(parse_args_from(["--texture-size"]).is_err());
         assert!(parse_args_from(["--texture-size", "0"]).is_err());
         assert!(parse_args_from(["--world", "saves/w1"]).is_err());
+
+        let lod4_high = parse_args_from(["--lod-max", "4", "--lod-quality", "high"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(lod4_high.lod_max, 4);
+        assert_eq!(lod4_high.lod_quality, LodQuality::High);
+        assert!(parse_args_from(["--lod-quality", "ultra"]).is_err());
     }
 
     #[test]
