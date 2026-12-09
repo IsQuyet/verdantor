@@ -6,6 +6,7 @@ use bevy::text::FontSize;
 
 use crate::camera::{CameraState, ClientStep, FlyCamera, ViewConfig};
 use crate::editing::EditState;
+use crate::inventory_ui::PlayerInventory;
 use crate::menu::{GameMode, PauseMenuState};
 use crate::player::{MoveMode, PlayerState};
 use crate::world_sync::{SharedRenderTelemetry, WorldSyncState};
@@ -26,6 +27,7 @@ struct HudSources<'w, 's> {
     menu: Option<Res<'w, PauseMenuState>>,
     player: Res<'w, PlayerState>,
     edit: Res<'w, EditState>,
+    inventory: Option<Res<'w, PlayerInventory>>,
     camera: Single<'w, 's, &'static Transform, With<FlyCamera>>,
     sync: Res<'w, WorldSyncState>,
     telemetry: Res<'w, SharedRenderTelemetry>,
@@ -185,15 +187,31 @@ fn update_hud(
         )
     };
 
-    let mode_str = match sources.player.mode {
+    let move_str = match sources.player.mode {
         MoveMode::Fly => "Fly",
         MoveMode::Walk if sources.player.waiting_collider => "Walk [Wait L0]",
         MoveMode::Walk if sources.player.character.grounded => "Walk [Grounded]",
         MoveMode::Walk => "Walk [Air]",
     };
+    let play_mode_str = if sources
+        .inventory
+        .as_deref()
+        .is_some_and(PlayerInventory::is_creative)
+    {
+        "Creative"
+    } else {
+        "Survival"
+    };
+    let held_qty = match (sources.inventory.as_deref(), sources.edit.selected_entry()) {
+        (Some(inv), _) if inv.is_creative() => "INF".to_owned(),
+        (Some(inv), Some(entry)) => {
+            format!("x{}", inv.profile.inventory.total_count(&entry.item_id))
+        }
+        _ => "x0".to_owned(),
+    };
     let _ = writeln!(
         hud.buffer,
-        "Pos: ({:.1}, {:.1}, {:.1}) | Mode: {mode_str} | Held: {}",
+        "Pos: ({:.1}, {:.1}, {:.1}) | Mode: {play_mode_str} ({move_str}) | Held: {} ({held_qty})",
         pos[0],
         pos[1],
         pos[2],
@@ -228,7 +246,7 @@ fn update_hud(
 
     let _ = write!(
         hud.buffer,
-        "Keys: [F3] HUD | [F] Walk/Fly | [LMB] Break | [RMB] Place | [1-9/Q/E/Wheel] Select | [Esc] Pause"
+        "Keys: [F3] HUD | [E] Bag | [F] Walk/Fly | [LMB] Break | [RMB] Place | [1-9/Wheel] Select | [Esc] Pause"
     );
     text.0.clone_from(&hud.buffer);
 }

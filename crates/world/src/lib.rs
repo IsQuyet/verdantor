@@ -4,6 +4,7 @@ mod character;
 mod collision;
 mod content;
 mod edit;
+mod inventory;
 mod lod;
 mod lod_overlay;
 mod saves;
@@ -20,9 +21,14 @@ pub use collision::{
     WorldCollider,
 };
 pub use content::{
-    ContentRegistry, MAX_BLOCK_ID, MAX_NATURAL_ID, MaterialDef, MaterialForm, PackMeta,
+    ContentRegistry, ItemDef, MAX_BLOCK_ID, MAX_ITEM_GRID_SIZE, MAX_NATURAL_ID, MaterialDef,
+    MaterialForm, MineCapability, PackMeta, PlaceCapability, RecipeDef, RecipeIngredient,
 };
 pub use edit::{BLOCK_AIR, EditOutcome, MinedVoxel, PickedVoxel, pick_natural_break_and_place};
+pub use inventory::{
+    DEFAULT_INVENTORY_HEIGHT, DEFAULT_INVENTORY_WIDTH, ItemInstance, MoveOutcome, PlayMode,
+    PlayerProfile, SpatialInventory, load_player_profile, rotated_dims, save_player_profile,
+};
 pub use lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL};
 pub use saves::{
     WorldSummary, create_world_dir, delete_world_dir, list_worlds, next_default_world_name,

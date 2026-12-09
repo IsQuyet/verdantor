@@ -11,12 +11,13 @@ use bevy::ui::RelativeCursorPosition;
 use bevy::window::PrimaryWindow;
 use voxel::ChunkCoord;
 use world::{
-    ContentRegistry, WorldSummary, create_world_dir, delete_world_dir, list_worlds,
-    next_default_world_name, parse_seed_input, sanitize_world_name,
+    ContentRegistry, PlayMode, WorldSummary, create_world_dir, delete_world_dir, list_worlds,
+    load_player_profile, next_default_world_name, parse_seed_input, sanitize_world_name,
 };
 
 use crate::camera::{CameraState, FlyCamera, ViewConfig};
 use crate::editing::EditState;
+use crate::inventory_ui::PlayerInventory;
 use crate::material::{
     BasePbrAtlasSlots, SharedTerrainMaterial, TerrainMaterial, refresh_terrain_material,
 };
@@ -135,7 +136,7 @@ pub(crate) enum TitleAction {
 struct TitleOverlay;
 
 #[derive(Component)]
-struct TitleButton(TitleAction);
+pub(crate) struct TitleButton(pub(crate) TitleAction);
 
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 enum TitleRegion {
@@ -661,6 +662,7 @@ struct WorldLifecycleParams<'w, 's> {
     view_config: Res<'w, ViewConfig>,
     cam_state: ResMut<'w, CameraState>,
     player: ResMut<'w, PlayerState>,
+    inventory: ResMut<'w, PlayerInventory>,
     edit_state: ResMut<'w, EditState>,
     sync: ResMut<'w, WorldSyncState>,
     telemetry: Res<'w, SharedRenderTelemetry>,
@@ -1033,6 +1035,7 @@ fn load_world(
     let (storage, meta, bound_registry) =
         open_world_storage(world_dir, &lifecycle.base_registry.0)?;
     let bound_arc = Arc::new(bound_registry);
+    let profile = load_player_profile(world_dir, &bound_arc)?;
 
     let interactive = lifecycle.cam_state.interactive;
     let look_sensitivity = lifecycle.cam_state.look_sensitivity;
@@ -1055,7 +1058,9 @@ fn load_world(
         );
     }
 
-    *lifecycle.player = PlayerState::from_meta(meta.player_pos, meta.walk_mode);
+    let walk_mode = meta.walk_mode || profile.play_mode == PlayMode::Survival;
+    *lifecycle.inventory = PlayerInventory::from_profile(profile);
+    *lifecycle.player = PlayerState::from_meta(meta.player_pos, walk_mode);
     lifecycle.edit_state.set_registry(Arc::clone(&bound_arc));
 
     let atlas_slots = lifecycle
@@ -1104,11 +1109,13 @@ fn release_active_world(lifecycle: &mut WorldLifecycleParams) -> Option<String> 
             &lifecycle.cam_state,
             &lifecycle.player,
             lifecycle.fly_cam.single().ok(),
+            Some(&lifecycle.inventory.profile),
         )
         .err()
     } else {
         None
     };
+    lifecycle.inventory.reset();
 
     lifecycle.sync.clear_all(
         &mut lifecycle.commands,
@@ -1180,7 +1187,7 @@ fn title_action_visible(page: UiPage, title: &TitleState, action: TitleAction) -
             action,
             TitleAction::FocusField(_) | TitleAction::CreateAndPlay | TitleAction::BackToList
         ),
-        UiPage::PauseMain | UiPage::Settings => false,
+        UiPage::PauseMain | UiPage::Settings | UiPage::Inventory => false,
     }
 }
 
@@ -1783,6 +1790,11 @@ mod tests {
         );
         assert!(app.world().resource::<CameraState>().just_locked_this_frame);
         step_until_world_settled(&mut app);
+        {
+            let world = app.world_mut();
+            world.resource_mut::<PlayerInventory>().profile.play_mode = PlayMode::Creative;
+            world.resource_mut::<PlayerState>().mode = crate::player::MoveMode::Fly;
+        }
 
         let brick_voxel = {
             let world = app.world_mut();

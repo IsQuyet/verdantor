@@ -12,6 +12,7 @@ use world::{
 };
 
 use crate::camera::{CameraState, ClientStep, FlyCamera};
+use crate::inventory_ui::PlayerInventory;
 use crate::material::SharedTerrainMaterial;
 use crate::menu::PauseMenuState;
 use crate::player::{MoveMode, PlayerState};
@@ -19,6 +20,7 @@ use crate::world_sync::{StreamerHost, WorldSyncState};
 
 const MAX_REACH_METERS: f32 = 12.0;
 const MINING_COOLDOWN_SECS: f32 = 0.12;
+const CREATIVE_MINING_DURATION_SECS: f32 = 0.08;
 
 const NUMBER_KEYS: [KeyCode; 9] = [
     KeyCode::Digit1,
@@ -35,6 +37,7 @@ const NUMBER_KEYS: [KeyCode; 9] = [
 /// 统一可放置体素条目（同时涵盖硬方块与自然形态，供快捷选择与建造复用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaceableEntry {
+    pub item_id: String,
     pub material_index: usize,
     pub form: MaterialForm,
     pub display_name: String,
@@ -56,12 +59,13 @@ impl MiningState {
         self.progress = 0.0;
     }
 
-    /// 推进单帧挖掘进度；到达 `1.0` 时清零进度、写入短冷却并返回 `true` 触发单次原子破坏。
-    pub fn step(
+    /// 按指定挖掘耗时推进单帧进度；到达 `1.0` 时清零进度、写入短冷却并返回 `true`。
+    pub fn step_with_duration(
         &mut self,
         active: bool,
         lmb_held: bool,
-        target: Option<([i64; 3], f32)>,
+        target_coord: Option<[i64; 3]>,
+        duration_secs: f32,
         dt: f32,
     ) -> bool {
         let dt = dt.max(0.0);
@@ -73,7 +77,7 @@ impl MiningState {
             self.reset();
             return false;
         }
-        let Some((coord, hardness)) = target else {
+        let Some(coord) = target_coord else {
             self.reset();
             return false;
         };
@@ -84,7 +88,7 @@ impl MiningState {
         if cooling {
             return false;
         }
-        let duration = mining_duration_secs(hardness);
+        let duration = duration_secs.max(0.01);
         self.progress = (self.progress + dt / duration).min(1.0);
         if self.progress >= 1.0 {
             self.reset();
@@ -98,8 +102,8 @@ impl MiningState {
 
 #[inline]
 #[must_use]
-pub fn mining_duration_secs(hardness: f32) -> f32 {
-    (hardness * 0.35).clamp(0.15, 2.5)
+pub fn survival_mining_duration_secs(hardness: f32, speed_multiplier: f32) -> f32 {
+    ((hardness * 0.35) / speed_multiplier.max(0.1)).clamp(0.08, 2.5)
 }
 
 #[derive(Resource)]
@@ -136,6 +140,11 @@ impl EditState {
         self.last_edit_ms = None;
         self.last_edit_voxels = 0;
         self.last_mined = None;
+    }
+
+    #[must_use]
+    pub fn registry(&self) -> &Arc<ContentRegistry> {
+        &self.registry
     }
 
     #[must_use]
@@ -188,6 +197,7 @@ fn build_placeable_entries(registry: &ContentRegistry) -> Vec<PlaceableEntry> {
             def.display_name.clone()
         };
         entries.push(PlaceableEntry {
+            item_id: def.id.clone(),
             material_index: usize::from(def.slot),
             form: MaterialForm::Block,
             display_name,
@@ -204,6 +214,7 @@ fn build_placeable_entries(registry: &ContentRegistry) -> Vec<PlaceableEntry> {
     naturals.sort_unstable_by_key(|d| d.natural_id.map_or(0, |id| id.0));
     for def in naturals {
         entries.push(PlaceableEntry {
+            item_id: def.id.clone(),
             material_index: usize::from(def.slot),
             form: MaterialForm::Natural,
             display_name: format!("{} [Natural]", def.display_name),
@@ -234,6 +245,7 @@ pub struct EditingPlugin;
 impl Plugin for EditingPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<EditState>()
+            .init_resource::<PlayerInventory>()
             .add_systems(Startup, spawn_crosshair)
             .add_systems(Update, handle_editing.in_set(ClientStep::Edit));
     }
@@ -329,6 +341,7 @@ struct EditInput<'w, 's> {
     cam_state: Res<'w, CameraState>,
     menu: Option<Res<'w, PauseMenuState>>,
     player: Res<'w, PlayerState>,
+    inventory: ResMut<'w, PlayerInventory>,
     camera: Single<'w, 's, &'static Transform, With<FlyCamera>>,
     primary: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
 }
@@ -392,12 +405,6 @@ fn handle_editing(
                 break;
             }
         }
-        if keys.just_pressed(KeyCode::KeyQ) {
-            edit_state.selected_index = (edit_state.selected_index + palette_len - 1) % palette_len;
-        }
-        if keys.just_pressed(KeyCode::KeyE) {
-            edit_state.selected_index = (edit_state.selected_index + 1) % palette_len;
-        }
         for ev in input.wheel.read() {
             if ev.y > 0.0 {
                 edit_state.selected_index = (edit_state.selected_index + 1) % palette_len;
@@ -428,17 +435,35 @@ fn handle_editing(
     let blocked_by_player = input.player.mode == MoveMode::Walk
         && voxel_overlaps_capsule(target.place_coord, &input.player.character);
 
-    let can_interact = !input.cam_state.just_locked_this_frame;
+    let await_release = input
+        .menu
+        .as_deref()
+        .is_some_and(|m| m.nav.await_left_release);
+    let can_interact = !input.cam_state.just_locked_this_frame && !await_release;
+    let is_creative = input.inventory.is_creative();
     let mining_target = edit_state
         .target_hardness(streamer, target)
         .map(|h| (target.break_coord, h));
+    let mining_duration = mining_target.map_or(1.0, |(_, h)| {
+        if is_creative {
+            CREATIVE_MINING_DURATION_SECS
+        } else {
+            let speed = input
+                .inventory
+                .profile
+                .inventory
+                .best_mining_speed(&edit_state.registry);
+            survival_mining_duration_secs(h, speed)
+        }
+    });
     let lmb_held = can_interact && input.mouse_buttons.pressed(MouseButton::Left);
 
     let start = Instant::now();
-    let should_break = edit_state.mining.step(
+    let should_break = edit_state.mining.step_with_duration(
         can_interact,
         lmb_held,
-        mining_target,
+        mining_target.map(|(coord, _)| coord),
+        mining_duration,
         input.time.delta_secs(),
     );
 
@@ -446,6 +471,12 @@ fn handle_editing(
         let reg = Arc::clone(&edit_state.registry);
         let (outcome, mined) = streamer.break_voxel(target.break_coord, &reg);
         if outcome.modified_voxels > 0 {
+            if !is_creative
+                && let Some(m) = mined
+                && let Some(mat) = reg.material(m.material_index as u16)
+            {
+                let _ = input.inventory.profile.inventory.add_item(&mat.id, 1, &reg);
+            }
             sync.apply_edit_meshes_immediately(
                 streamer,
                 &outcome.updated_meshes,
@@ -462,6 +493,13 @@ fn handle_editing(
         && input.mouse_buttons.just_pressed(MouseButton::Right)
         && !blocked_by_player
         && let Some(entry) = edit_state.selected_entry().cloned()
+        && (is_creative
+            || input
+                .inventory
+                .profile
+                .inventory
+                .total_count(&entry.item_id)
+                >= 1)
     {
         let outcome = match entry.form {
             MaterialForm::Block => entry.block_id.map_or_else(Default::default, |id| {
@@ -472,6 +510,13 @@ fn handle_editing(
             }),
         };
         if outcome.modified_voxels > 0 {
+            if !is_creative {
+                let _ = input
+                    .inventory
+                    .profile
+                    .inventory
+                    .consume_item(&entry.item_id, 1);
+            }
             sync.apply_edit_meshes_immediately(
                 streamer,
                 &outcome.updated_meshes,
@@ -727,7 +772,7 @@ mod tests {
             .block_id_by_name("core:copper")
             .expect("core:copper");
         assert_eq!(copper_id, BlockId(4));
-        assert_eq!(registry.placeable_blocks().len(), 5);
+        assert_eq!(registry.placeable_blocks().len(), 8);
 
         // 1. 验证统一 GPU 材质表已按数据填充 core:copper 参数并正确映射 BlockId。
         let gpu_ext = TerrainExtension::from_registry(&registry);
@@ -800,6 +845,11 @@ mod tests {
             ))
             .id();
         app.add_plugins((CameraPlugin, PlayerPlugin, EditingPlugin));
+        {
+            let mut inv = app.world_mut().resource_mut::<PlayerInventory>();
+            inv.profile.inventory.add_item("core:copper", 1, &registry);
+            inv.profile.inventory.add_item("core:sand", 1, &registry);
+        }
         app.update();
 
         // 先探明地表精确高度，再将相机置于地表上方 4m 垂直向下对准（使用 NEG_Z 避免与 -Y 共线）。
@@ -818,6 +868,14 @@ mod tests {
         };
         {
             let world = app.world_mut();
+            let mut p = world.resource_mut::<PlayerState>();
+            p.mode = MoveMode::Walk;
+            p.waiting_collider = false;
+            p.character = CharacterState::new([
+                8.25,
+                ground_point[1] + 4.0 - world::CHARACTER_EYE_HEIGHT,
+                8.25,
+            ]);
             let mut q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
             let mut tf = q.single_mut(world).unwrap();
             tf.translation = Vec3::new(8.25, ground_point[1] + 4.0, 8.25);
@@ -953,14 +1011,14 @@ mod tests {
             BlockId(0)
         );
 
-        // 统一持有列表：[5]=Rock [Block], [9]=Sand [Natural] 后滚轮向前循环回到 [1]=Brick。
+        // 统一持有列表：[7]=Rock [Block], 末尾=Sand [Natural] 后滚轮向前循环回到 [1]=Brick。
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::Digit5);
+            .press(KeyCode::Digit7);
         app.update();
         {
             let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-            keys.release(KeyCode::Digit5);
+            keys.release(KeyCode::Digit7);
             keys.clear();
         }
         assert_eq!(
@@ -968,15 +1026,14 @@ mod tests {
             "Rock [Block]"
         );
 
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::Digit9);
-        app.update();
-        {
-            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-            keys.release(KeyCode::Digit9);
-            keys.clear();
-        }
+        let sand_idx = app
+            .world()
+            .resource::<EditState>()
+            .placeables()
+            .iter()
+            .position(|e| e.item_id == "core:sand" && e.form == MaterialForm::Natural)
+            .unwrap();
+        app.world_mut().resource_mut::<EditState>().selected_index = sand_idx;
         assert_eq!(
             app.world().resource::<EditState>().held_label(),
             "Sand [Natural]"
@@ -1028,28 +1085,29 @@ mod tests {
         let mut m = MiningState::default();
         let a = [1, 2, 3];
         let b = [1, 2, 4];
+        let dur = survival_mining_duration_secs(2.0, 1.0);
 
         // 1. 按 hardness=2.0 (duration=0.70s) 推进，换格或松手立即清零。
-        assert!(!m.step(true, true, Some((a, 2.0)), 0.35));
+        assert!(!m.step_with_duration(true, true, Some(a), dur, 0.35));
         assert!((m.progress - 0.5).abs() < 1e-5);
-        assert!(!m.step(true, true, Some((b, 2.0)), 0.14));
+        assert!(!m.step_with_duration(true, true, Some(b), dur, 0.14));
         assert_eq!(m.target, Some(b));
         assert!((m.progress - 0.2).abs() < 1e-5);
-        assert!(!m.step(true, false, Some((b, 2.0)), 0.10));
+        assert!(!m.step_with_duration(true, false, Some(b), dur, 0.10));
         assert_eq!(m.progress, 0.0);
 
         // 2. 满值触发破坏并进入 0.12s 冷却，期间不连续穿挖两格。
-        assert!(!m.step(true, true, Some((b, 2.0)), 0.35));
-        assert!(m.step(true, true, Some((b, 2.0)), 0.40));
+        assert!(!m.step_with_duration(true, true, Some(b), dur, 0.35));
+        assert!(m.step_with_duration(true, true, Some(b), dur, 0.40));
         assert_eq!(m.progress, 0.0);
-        assert!(!m.step(true, true, Some((b, 2.0)), 0.10));
+        assert!(!m.step_with_duration(true, true, Some(b), dur, 0.10));
         assert_eq!(m.progress, 0.0);
-        assert!(!m.step(true, true, Some((b, 2.0)), 0.05));
-        assert!(!m.step(true, true, Some((b, 2.0)), 0.35));
+        assert!(!m.step_with_duration(true, true, Some(b), dur, 0.05));
+        assert!(!m.step_with_duration(true, true, Some(b), dur, 0.35));
         assert!((m.progress - 0.5).abs() < 1e-5);
 
         // 3. 切入 Paused (!active) 立即清零。
-        assert!(!m.step(false, true, Some((b, 2.0)), 0.016));
+        assert!(!m.step_with_duration(false, true, Some(b), dur, 0.016));
         assert_eq!(m.progress, 0.0);
         assert_eq!(m.target, None);
     }

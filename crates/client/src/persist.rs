@@ -11,12 +11,13 @@ use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use voxel::{BlockId, ChunkCoord, LocalPos, NaturalId, NaturalSample};
 use world::{
     BLOCK_AIR, CHARACTER_EYE_HEIGHT, CharacterState, ContentRegistry, LodCoord, MAX_LOD_LEVEL,
-    StreamerConfig, TerrainConfig, TerrainGenerator, TerrainPalette, VOXEL_SIZE_METERS, WorldEvent,
-    WorldMeta, WorldStorage, WorldStreamer,
+    PlayerProfile, StreamerConfig, TerrainConfig, TerrainGenerator, TerrainPalette,
+    VOXEL_SIZE_METERS, WorldEvent, WorldMeta, WorldStorage, WorldStreamer, save_player_profile,
 };
 
 use crate::bench::{EditBenchSample, print_edit_group};
 use crate::camera::{CameraState, ClientStep, FlyCamera};
+use crate::inventory_ui::PlayerInventory;
 use crate::material::{SharedTerrainMaterial, TerrainMaterial, world_offset_vec4};
 use crate::player::{MoveMode, PlayerState};
 use crate::world_sync::{SharedRenderTelemetry, StreamerHost, WorldSyncState};
@@ -132,6 +133,7 @@ pub(crate) fn save_and_shutdown_streamer(
     cam_state: &CameraState,
     player: &PlayerState,
     camera_tf: Option<&Transform>,
+    profile: Option<&PlayerProfile>,
 ) -> Result<(), String> {
     let mut meta_err = None;
     if let Some(storage) = streamer.storage() {
@@ -148,6 +150,12 @@ pub(crate) fn save_and_shutdown_streamer(
         if let Err(err) = storage.save_meta(updated_meta) {
             meta_err = Some(format!("保存 world.meta 失败: {err}"));
         }
+        if let Some(profile) = profile
+            && let Err(err) = save_player_profile(storage.dir(), profile)
+            && meta_err.is_none()
+        {
+            meta_err = Some(err);
+        }
     }
     let shutdown_res = streamer
         .shutdown()
@@ -162,6 +170,7 @@ fn flush_and_save_on_exit(
     mut exits: MessageReader<AppExit>,
     cam_state: Res<CameraState>,
     player: Res<PlayerState>,
+    inventory: Option<Res<PlayerInventory>>,
     camera: Query<&Transform, With<FlyCamera>>,
     mut streamer_host: NonSendMut<StreamerHost>,
     mut guard: ResMut<PersistExitGuard>,
@@ -173,9 +182,13 @@ fn flush_and_save_on_exit(
     let Some(streamer) = streamer_host.take_and_reset_channel() else {
         return;
     };
-    if let Err(err) =
-        save_and_shutdown_streamer(streamer, &cam_state, &player, camera.single().ok())
-    {
+    if let Err(err) = save_and_shutdown_streamer(
+        streamer,
+        &cam_state,
+        &player,
+        camera.single().ok(),
+        inventory.as_deref().map(|i| &i.profile),
+    ) {
         eprintln!("verdantor: {err}");
     }
 }
@@ -1136,16 +1149,16 @@ uv_scale = 1.0
 
         let (storage2, meta2, bound_v2) =
             open_world_storage(world_dir.path(), &reg_v2).expect("reopen v2 world");
-        // 绑定世界调色板后：brick 仍占 1、stone 仍占 2、wood 仍占 3、rock 仍占 4，新增 copper 占空闲槽位 5。
+        // 绑定世界调色板后：1..=7 保持原槽位，新增 copper 占空闲槽位 8。
         assert_eq!(bound_v2.block_id_by_name("core:brick"), Some(BlockId(1)));
         assert_eq!(bound_v2.block_id_by_name("core:stone"), Some(BlockId(2)));
         assert_eq!(bound_v2.block_id_by_name("core:wood"), Some(BlockId(3)));
-        assert_eq!(bound_v2.block_id_by_name("core:rock"), Some(BlockId(4)));
-        assert_eq!(bound_v2.block_id_by_name("core:copper"), Some(BlockId(5)));
+        assert_eq!(bound_v2.block_id_by_name("core:rock"), Some(BlockId(6)));
+        assert_eq!(bound_v2.block_id_by_name("core:copper"), Some(BlockId(8)));
         assert_eq!(bound_v2.block(BlockId(1)).unwrap().id, "core:brick");
         assert_eq!(bound_v2.block(BlockId(3)).unwrap().id, "core:wood");
-        assert_eq!(bound_v2.block(BlockId(4)).unwrap().id, "core:rock");
-        assert_eq!(bound_v2.block(BlockId(5)).unwrap().id, "core:copper");
+        assert_eq!(bound_v2.block(BlockId(6)).unwrap().id, "core:rock");
+        assert_eq!(bound_v2.block(BlockId(8)).unwrap().id, "core:copper");
 
         let gen2 = TerrainGenerator::from_registry(
             TerrainConfig {
@@ -1180,12 +1193,12 @@ uv_scale = 1.0
 
         // 再建新增的 copper 并校验重启后依旧精确恢复。
         let copper_vox = [brick_vox[0], brick_vox[1] + 1, brick_vox[2]];
-        let copper_out = streamer2.edit_block(copper_vox, BlockId(5));
+        let copper_out = streamer2.edit_block(copper_vox, BlockId(8));
         assert_eq!(copper_out.modified_voxels, 1);
         assert!(copper_out.updated_meshes.iter().any(|(_, g)| {
             g.vertices
                 .iter()
-                .any(|v| mesher::decode_block_material(v.materials[0]) == Some(BlockId(5)))
+                .any(|v| mesher::decode_block_material(v.materials[0]) == Some(BlockId(8)))
         }));
         streamer2.shutdown_storage().expect("flush v2");
 
@@ -1197,15 +1210,18 @@ uv_scale = 1.0
                 (1, "core:brick".to_owned()),
                 (2, "core:stone".to_owned()),
                 (3, "core:wood".to_owned()),
-                (4, "core:rock".to_owned()),
-                (5, "core:copper".to_owned()),
+                (4, "core:grass".to_owned()),
+                (5, "core:soil".to_owned()),
+                (6, "core:rock".to_owned()),
+                (7, "core:sand".to_owned()),
+                (8, "core:copper".to_owned()),
             ]
         );
         let c_cc = ChunkCoord::from_world_voxel(copper_vox[0], copper_vox[1], copper_vox[2]);
         let c_lp = LocalPos::from_world_voxel(copper_vox[0], copper_vox[1], copper_vox[2]);
         let reloaded_copper = storage3.load_chunk(c_cc).unwrap().unwrap();
-        assert_eq!(reloaded_copper.get(c_lp.index()).block, BlockId(5));
-        assert_eq!(bound_v3.block(BlockId(5)).unwrap().id, "core:copper");
+        assert_eq!(reloaded_copper.get(c_lp.index()).block, BlockId(8));
+        assert_eq!(bound_v3.block(BlockId(8)).unwrap().id, "core:copper");
         storage3.flush_and_shutdown().unwrap();
     }
 
@@ -1227,8 +1243,9 @@ uv_scale = 1.0
         assert_eq!(bound.block_id_by_name("core:brick"), Some(BlockId(1)));
         assert_eq!(bound.block_id_by_name("core:stone"), Some(BlockId(2)));
         assert_eq!(bound.block_id_by_name("core:wood"), Some(BlockId(3)));
-        assert_eq!(bound.block_id_by_name("core:rock"), Some(BlockId(4)));
-        assert_eq!(meta.block_palette.len(), 4);
+        assert_eq!(bound.block_id_by_name("core:grass"), Some(BlockId(4)));
+        assert_eq!(bound.block_id_by_name("core:rock"), Some(BlockId(6)));
+        assert_eq!(meta.block_palette.len(), 7);
         storage.flush_and_shutdown().unwrap();
     }
 }
