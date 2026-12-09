@@ -525,19 +525,19 @@ impl PlayerProfile {
     /// 从 TOML 字符串解析并校验背包坐标与非重叠不变量。
     pub fn from_toml_str(text: &str, content: &ContentRegistry) -> Result<Self, String> {
         let raw: RawPlayerProfile =
-            toml::from_str(text).map_err(|e| format!("解析 player.toml 失败: {e}"))?;
+            toml::from_str(text).map_err(|e| format!("Failed to parse player.toml: {e}"))?;
         if raw.width == 0
             || raw.height == 0
             || raw.width > MAX_PERSISTED_DIM
             || raw.height > MAX_PERSISTED_DIM
         {
             return Err(format!(
-                "player.toml 背包尺寸 {}x{} 非法",
+                "Invalid player.toml inventory dimensions {}x{}",
                 raw.width, raw.height
             ));
         }
         if raw.next_instance_id == 0 {
-            return Err("player.toml next_instance_id 不能为 0".to_owned());
+            return Err("player.toml next_instance_id must be non-zero".to_owned());
         }
 
         let mut inv = SpatialInventory::new(raw.width, raw.height);
@@ -547,16 +547,19 @@ impl PlayerProfile {
         for inst in raw.instances {
             if inst.instance_id == 0 || inst.instance_id >= raw.next_instance_id {
                 return Err(format!(
-                    "player.toml 实例 ID {} 超出合法范围 1..{}",
+                    "player.toml instance ID {} out of range 1..{}",
                     inst.instance_id, raw.next_instance_id
                 ));
             }
             if !seen_ids.insert(inst.instance_id) {
-                return Err(format!("player.toml 存在重复实例 ID {}", inst.instance_id));
+                return Err(format!(
+                    "Duplicate instance ID {} in player.toml",
+                    inst.instance_id
+                ));
             }
             if inst.item_id.trim().is_empty() || inst.count == 0 {
                 return Err(format!(
-                    "player.toml 实例 {} 物品 ID 为空或数量为 0",
+                    "player.toml instance {} has empty item_id or zero count",
                     inst.instance_id
                 ));
             }
@@ -564,7 +567,7 @@ impl PlayerProfile {
                 Some(def) => {
                     if inst.count > def.stack_limit {
                         return Err(format!(
-                            "player.toml 实例 {} ('{}') 数量 {} 超过上限 {}",
+                            "player.toml instance {} ('{}') count {} exceeds limit {}",
                             inst.instance_id, inst.item_id, inst.count, def.stack_limit
                         ));
                     }
@@ -574,7 +577,7 @@ impl PlayerProfile {
             };
             if !inv.can_place_rect(inst.x, inst.y, w, h, None, content) {
                 return Err(format!(
-                    "player.toml 实例 {} ('{}') 在 ({}, {}) 尺寸 {}x{} 越界或重叠",
+                    "player.toml instance {} ('{}') at ({}, {}) size {}x{} is out of bounds or overlaps",
                     inst.instance_id, inst.item_id, inst.x, inst.y, w, h
                 ));
             }
@@ -596,7 +599,7 @@ impl PlayerProfile {
             next_instance_id: self.inventory.next_instance_id.max(1),
             instances: self.inventory.instances.clone(),
         };
-        toml::to_string_pretty(&raw).map_err(|e| format!("序列化 player.toml 失败: {e}"))
+        toml::to_string_pretty(&raw).map_err(|e| format!("Failed to serialize player.toml: {e}"))
     }
 }
 
@@ -609,17 +612,25 @@ pub fn load_player_profile(
     match fs::read_to_string(&path) {
         Ok(text) => PlayerProfile::from_toml_str(&text, content),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(PlayerProfile::default()),
-        Err(err) => Err(format!("读取 '{}' 失败: {err}", path.display())),
+        Err(err) => Err(format!("Failed to read '{}': {err}", path.display())),
     }
 }
 
 /// 原子覆盖写入指定世界目录中的 `player.toml`（`player.toml.tmp` -> `sync_all` -> 替换）。
 pub fn save_player_profile(world_dir: &Path, profile: &PlayerProfile) -> Result<(), String> {
-    fs::create_dir_all(world_dir)
-        .map_err(|e| format!("创建世界目录 '{}' 失败: {e}", world_dir.display()))?;
+    fs::create_dir_all(world_dir).map_err(|e| {
+        format!(
+            "Failed to create world directory '{}': {e}",
+            world_dir.display()
+        )
+    })?;
     let text = profile.to_toml_string()?;
-    write_atomic_bytes(world_dir, PLAYER_TMP_FILE, PLAYER_FILE, text.as_bytes())
-        .map_err(|e| format!("写入 '{}/{PLAYER_FILE}' 失败: {e}", world_dir.display()))
+    write_atomic_bytes(world_dir, PLAYER_TMP_FILE, PLAYER_FILE, text.as_bytes()).map_err(|e| {
+        format!(
+            "Failed to write '{}/{PLAYER_FILE}': {e}",
+            world_dir.display()
+        )
+    })
 }
 
 #[inline]

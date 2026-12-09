@@ -31,7 +31,7 @@ pub(crate) fn open_world_storage(
     base_registry: &ContentRegistry,
 ) -> Result<(Arc<WorldStorage>, WorldMeta, ContentRegistry), String> {
     let storage = WorldStorage::open(dir, TerrainConfig::default().seed)
-        .map_err(|e| format!("打开世界目录 '{}' 失败: {e}", dir.display()))?;
+        .map_err(|e| format!("Failed to open world directory '{}': {e}", dir.display()))?;
     let mut meta = storage.meta();
     let bound = base_registry.bind_world_palette(&meta.natural_palette, &meta.block_palette)?;
     if meta.natural_palette != bound.natural_palette()
@@ -41,7 +41,7 @@ pub(crate) fn open_world_storage(
         meta.block_palette = bound.block_palette().to_vec();
         storage
             .save_meta(meta.clone())
-            .map_err(|e| format!("保存世界调色板到 '{}' 失败: {e}", dir.display()))?;
+            .map_err(|e| format!("Failed to save world palette to '{}': {e}", dir.display()))?;
     }
     Ok((Arc::new(storage), meta, bound))
 }
@@ -62,8 +62,12 @@ impl TempWorldDir {
         if dir.exists() {
             let _ = fs::remove_dir_all(&dir);
         }
-        fs::create_dir_all(&dir)
-            .map_err(|e| format!("创建临时持久化目录 '{}' 失败: {e}", dir.display()))?;
+        fs::create_dir_all(&dir).map_err(|e| {
+            format!(
+                "Failed to create temp persist directory '{}': {e}",
+                dir.display()
+            )
+        })?;
         Ok(Self { path: dir })
     }
 
@@ -127,7 +131,7 @@ pub(crate) fn save_and_shutdown_streamer(
             ..prev_meta
         };
         if let Err(err) = storage.save_meta(updated_meta) {
-            meta_err = Some(format!("保存 world.meta 失败: {err}"));
+            meta_err = Some(format!("Failed to save world.meta: {err}"));
         }
         if let Some(profile) = profile
             && let Err(err) = save_player_profile(storage.dir(), profile)
@@ -138,7 +142,7 @@ pub(crate) fn save_and_shutdown_streamer(
     }
     let shutdown_res = streamer
         .shutdown()
-        .map_err(|err| format!("排空并关闭持久化存储失败: {err}"));
+        .map_err(|err| format!("Failed to flush and close world storage: {err}"));
     match (meta_err, shutdown_res) {
         (Some(e), _) | (None, Err(e)) => Err(e),
         (None, Ok(())) => Ok(()),
@@ -699,7 +703,7 @@ pub(crate) fn verify_persist_stage_b(
     // 故意传入不同的默认 seed，确保恢复逻辑严格读取 world.meta 中保存的 seed。
     let storage = Arc::new(
         WorldStorage::open(dir, expectation.meta.seed ^ 0xA5A5_5A5A_1234_5678)
-            .map_err(|e| format!("阶段 B 重新打开 WorldStorage 失败: {e}"))?,
+            .map_err(|e| format!("Failed to reopen WorldStorage in stage B: {e}"))?,
     );
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
     let recovered_meta = storage.meta();
@@ -811,7 +815,7 @@ pub(crate) fn verify_persist_stage_b(
 
     streamer
         .shutdown_storage()
-        .map_err(|e| format!("阶段 B 关闭存储失败: {e}"))?;
+        .map_err(|e| format!("Failed to close storage in stage B: {e}"))?;
 
     println!();
     println!("=== Verdantor M4 Persistence E2E Stage B (Cold Reopen + 384m Evict/Reload) ===");
