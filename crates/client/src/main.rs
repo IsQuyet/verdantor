@@ -2,6 +2,7 @@ mod bench;
 mod camera;
 mod editing;
 mod hud;
+mod inventory_ui;
 mod material;
 mod menu;
 mod mesh_pack;
@@ -21,12 +22,13 @@ use bevy::light::{CascadeShadowConfigBuilder, GlobalAmbientLight};
 use bevy::prelude::*;
 use bevy::window::{PresentMode, WindowResolution};
 use bevy::winit::WinitSettings;
-use world::{ContentRegistry, MAX_LOD_LEVEL};
+use world::{ContentRegistry, MAX_LOD_LEVEL, PlayMode, PlayerProfile, load_player_profile};
 
 use crate::bench::{BenchPlugin, EditBenchPlugin};
 use crate::camera::{CameraPlugin, CameraState, ViewConfig};
 use crate::editing::{EditState, EditingPlugin};
 use crate::hud::HudPlugin;
+use crate::inventory_ui::{InventoryUiPlugin, PlayerInventory};
 use crate::material::TerrainPlugin;
 use crate::menu::{GameMode, MenuBgMode, MenuPlugin, PauseMenuState, interactive_winit_settings};
 use crate::pbr_atlas::DEFAULT_MAX_TEXTURE_SIZE;
@@ -322,6 +324,17 @@ fn main() -> ExitCode {
         None => (None, None, Arc::new(base_registry.clone())),
     };
 
+    let initial_profile = match effective_world_dir.as_deref() {
+        Some(dir) => match load_player_profile(dir, &content) {
+            Ok(profile) => profile,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => PlayerProfile::default(),
+    };
+
     let is_bench = opts.bench_scene || opts.bench_edit || opts.bench_persist;
     let load_initial_world = is_bench || effective_world_dir.is_some();
     let initial_mode = if !is_bench && opts.world_dir.is_none() {
@@ -351,7 +364,10 @@ fn main() -> ExitCode {
         None => CameraState::new(!is_bench),
     };
     let player_state = match initial_meta {
-        Some(ref meta) => PlayerState::from_meta(meta.player_pos, meta.walk_mode),
+        Some(ref meta) => {
+            let walk_mode = meta.walk_mode || initial_profile.play_mode == PlayMode::Survival;
+            PlayerState::from_meta(meta.player_pos, walk_mode)
+        }
         None => PlayerState::default(),
     };
 
@@ -379,6 +395,7 @@ fn main() -> ExitCode {
     .insert_resource(view_config)
     .insert_resource(camera_state)
     .insert_resource(player_state)
+    .insert_resource(PlayerInventory::from_profile(initial_profile))
     .insert_resource(EditState::from_registry(Arc::clone(&content)))
     .add_plugins((
         TerrainPlugin {
@@ -404,7 +421,7 @@ fn main() -> ExitCode {
 
     if !is_bench {
         app.insert_resource(PauseMenuState::for_mode(initial_mode))
-            .add_plugins((MenuPlugin, TitlePlugin));
+            .add_plugins((MenuPlugin, TitlePlugin, InventoryUiPlugin));
     }
 
     if !is_bench || storage.is_some() {

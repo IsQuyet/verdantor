@@ -9,10 +9,13 @@ use bevy::text::FontSize;
 use bevy::ui::RelativeCursorPosition;
 use bevy::window::{CursorOptions, PresentMode, PrimaryWindow, WindowFocused};
 use bevy::winit::{UpdateMode, WinitSettings};
+use world::PlayMode;
 
 use crate::camera::{
     CameraState, ClientStep, DEFAULT_LOOK_SENSITIVITY, FlyCamera, ViewConfig, apply_cursor_lock,
 };
+use crate::inventory_ui::{PlayerInventory, set_play_mode};
+use crate::player::PlayerState;
 use crate::world_sync::StreamerHost;
 
 pub(crate) const OVERLAY_BG: Color = Color::srgba(0.03, 0.05, 0.09, 0.64);
@@ -57,6 +60,7 @@ pub enum UiPage {
     TitleNewWorld,
     PauseMain,
     Settings,
+    Inventory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -200,10 +204,10 @@ impl PauseMenuState {
         }
         self.mode = match next {
             UiPage::TitleMain | UiPage::TitleNewWorld => GameMode::Title,
-            UiPage::PauseMain => GameMode::Paused,
+            UiPage::PauseMain | UiPage::Inventory => GameMode::Paused,
             UiPage::Settings => match self.settings_return {
                 UiPage::TitleMain | UiPage::TitleNewWorld => GameMode::Title,
-                UiPage::PauseMain | UiPage::Settings => GameMode::Paused,
+                UiPage::PauseMain | UiPage::Settings | UiPage::Inventory => GameMode::Paused,
             },
         };
         self.page = next;
@@ -243,7 +247,7 @@ impl PauseMenuState {
                 self.goto_page(UiPage::PauseMain, left_held);
                 true
             }
-            Some(UiPage::PauseMain) => {
+            Some(UiPage::PauseMain | UiPage::Inventory) => {
                 if window.is_some() {
                     self.enter_playing(cam_state, window, left_held);
                     true
@@ -348,6 +352,7 @@ pub(crate) enum MenuAction {
     OpenSettings,
     SaveAndTitle,
     SaveAndQuit,
+    TogglePlayMode,
     ToggleVsync,
     ToggleMenuBg,
     SensitivityDown,
@@ -362,6 +367,9 @@ struct PauseMenuOverlay;
 #[derive(Component)]
 struct SaveAndTitleButton;
 
+#[derive(Component)]
+struct PlayModeSettingRow;
+
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 enum MenuPageNode {
     Main,
@@ -372,6 +380,7 @@ enum MenuPageNode {
 enum MenuTextSlot {
     Title,
     Subtitle,
+    PlayMode,
     Vsync,
     MenuBg,
     Sensitivity,
@@ -383,6 +392,7 @@ enum MenuTextSlot {
 pub(crate) enum MenuStep {
     HandleMenu,
     HandleTitle,
+    HandleInventory,
     Sync,
 }
 
@@ -399,7 +409,12 @@ impl Plugin for MenuPlugin {
             .add_message::<UnloadToTitle>()
             .configure_sets(
                 Update,
-                (MenuStep::HandleMenu, MenuStep::HandleTitle, MenuStep::Sync)
+                (
+                    MenuStep::HandleMenu,
+                    MenuStep::HandleTitle,
+                    MenuStep::HandleInventory,
+                    MenuStep::Sync,
+                )
                     .chain()
                     .in_set(ClientStep::Menu),
             )
@@ -596,6 +611,35 @@ fn spawn_pause_menu(
                     },
                 ))
                 .with_children(|settings| {
+                    // Play Mode row (shown when a world is active)
+                    settings
+                        .spawn((
+                            PlayModeSettingRow,
+                            Node {
+                                flex_direction: FlexDirection::Row,
+                                justify_content: JustifyContent::SpaceBetween,
+                                align_items: AlignItems::Center,
+                                padding: UiRect::axes(Val::Px(12.0), Val::Px(10.0)),
+                                border_radius: BorderRadius::all(Val::Px(6.0)),
+                                ..default()
+                            },
+                            BackgroundColor(ROW_BG),
+                        ))
+                        .with_children(|row| {
+                            row.spawn((
+                                Text::new("Game Mode"),
+                                TextFont::from_font_size(FontSize::Px(15.0)),
+                                TextColor(TEXT_PRIMARY),
+                            ));
+                            spawn_compact_button(
+                                row,
+                                "Survival",
+                                MenuAction::TogglePlayMode,
+                                Val::Px(110.0),
+                                MenuTextSlot::PlayMode,
+                            );
+                        });
+
                     // VSync row
                     spawn_setting_row(settings, "VSync", |row| {
                         spawn_compact_button(
@@ -835,6 +879,19 @@ type SaveTitleBtnQuery<'w, 's> = Query<
         With<SaveAndTitleButton>,
         Without<PauseMenuOverlay>,
         Without<MenuPageNode>,
+        Without<PlayModeSettingRow>,
+    ),
+>;
+
+type PlayModeRowQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static mut Node, &'static mut Visibility),
+    (
+        With<PlayModeSettingRow>,
+        Without<PauseMenuOverlay>,
+        Without<MenuPageNode>,
+        Without<SaveAndTitleButton>,
     ),
 >;
 
@@ -846,6 +903,7 @@ type MenuOverlayQuery<'w, 's> = Query<
         With<PauseMenuOverlay>,
         Without<MenuPageNode>,
         Without<SaveAndTitleButton>,
+        Without<PlayModeSettingRow>,
     ),
 >;
 
@@ -855,6 +913,7 @@ struct MenuNodes<'w, 's> {
     pages: MenuPageQuery<'w, 's>,
     buttons: MenuButtonQuery<'w, 's>,
     save_title_btn: SaveTitleBtnQuery<'w, 's>,
+    play_mode_row: PlayModeRowQuery<'w, 's>,
 }
 
 type FlyCameraQuery<'w, 's> = Query<
@@ -878,28 +937,38 @@ struct RuntimeModeTargets<'w, 's> {
 }
 
 #[inline]
-const fn menu_action_visible(page: UiPage, can_return_title: bool, action: MenuAction) -> bool {
+const fn menu_action_visible(
+    page: UiPage,
+    can_return_title: bool,
+    has_active_world: bool,
+    action: MenuAction,
+) -> bool {
     match page {
         UiPage::PauseMain => match action {
             MenuAction::SaveAndTitle => can_return_title,
             MenuAction::Resume | MenuAction::OpenSettings | MenuAction::SaveAndQuit => true,
-            MenuAction::ToggleVsync
+            MenuAction::TogglePlayMode
+            | MenuAction::ToggleVsync
             | MenuAction::ToggleMenuBg
             | MenuAction::SensitivityDown
             | MenuAction::SensitivityUp
             | MenuAction::ViewDistance(_)
             | MenuAction::Back => false,
         },
-        UiPage::Settings => matches!(
-            action,
+        UiPage::Settings => match action {
+            MenuAction::TogglePlayMode => has_active_world,
             MenuAction::ToggleVsync
-                | MenuAction::ToggleMenuBg
-                | MenuAction::SensitivityDown
-                | MenuAction::SensitivityUp
-                | MenuAction::ViewDistance(_)
-                | MenuAction::Back
-        ),
-        UiPage::TitleMain | UiPage::TitleNewWorld => false,
+            | MenuAction::ToggleMenuBg
+            | MenuAction::SensitivityDown
+            | MenuAction::SensitivityUp
+            | MenuAction::ViewDistance(_)
+            | MenuAction::Back => true,
+            MenuAction::Resume
+            | MenuAction::OpenSettings
+            | MenuAction::SaveAndTitle
+            | MenuAction::SaveAndQuit => false,
+        },
+        UiPage::TitleMain | UiPage::TitleNewWorld | UiPage::Inventory => false,
     }
 }
 
@@ -926,6 +995,9 @@ fn drive_pause_menu(
     mut menu: ResMut<PauseMenuState>,
     mut cam_state: ResMut<CameraState>,
     mut view_config: ResMut<ViewConfig>,
+    mut inventory: Option<ResMut<PlayerInventory>>,
+    mut player: Option<ResMut<PlayerState>>,
+    fly_cam: Query<&Transform, With<FlyCamera>>,
     mut primary: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
     nodes: Query<(&MenuButton, &RelativeCursorPosition)>,
     title_available: Option<Res<TitleAvailable>>,
@@ -967,13 +1039,22 @@ fn drive_pause_menu(
     }
 
     let can_interact = !lost_focus_now && !menu.window_unfocused;
-    let can_return_title = title_available.is_some() && streamer_host.streamer.is_some();
+    let has_active_world = streamer_host.streamer.is_some();
+    let can_return_title = title_available.is_some() && has_active_world;
 
     if can_interact {
         if keys.just_pressed(KeyCode::Escape) {
             let mut win = primary.single_mut().ok();
             let win_ref = win.as_mut().map(|(w, _)| &mut **w);
             let _ = menu.navigate_back(&mut cam_state, win_ref, left_held);
+        } else if keys.just_pressed(KeyCode::KeyE) {
+            if menu.is_playing() && has_active_world {
+                menu.goto_page(UiPage::Inventory, left_held);
+            } else if menu.active_page() == Some(UiPage::Inventory) {
+                let mut win = primary.single_mut().ok();
+                let win_ref = win.as_mut().map(|(w, _)| &mut **w);
+                let _ = menu.navigate_back(&mut cam_state, win_ref, left_held);
+            }
         } else if let Some(active_page) = menu.active_page()
             && matches!(active_page, UiPage::PauseMain | UiPage::Settings)
             && menu.nav.can_process_click(&mouse_buttons)
@@ -981,7 +1062,7 @@ fn drive_pause_menu(
             let triggered = nodes
                 .iter()
                 .find(|(btn, rel_cursor)| {
-                    menu_action_visible(active_page, can_return_title, btn.0)
+                    menu_action_visible(active_page, can_return_title, has_active_world, btn.0)
                         && rel_cursor.cursor_over
                 })
                 .map(|(btn, _)| btn.0);
@@ -992,6 +1073,9 @@ fn drive_pause_menu(
                     &mut menu,
                     &mut cam_state,
                     &mut view_config,
+                    inventory.as_deref_mut(),
+                    player.as_deref_mut(),
+                    fly_cam.single().ok(),
                     &mut primary,
                     &mut unload_to_title,
                     &mut exit,
@@ -1004,7 +1088,7 @@ fn drive_pause_menu(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "菜单同步系统在 Title 与 Menu 均完成后统一收敛相机、帧率策略、光标锁与 UI 显隐"
+    reason = "菜单同步系统在 Title、Inventory 与 Menu 均完成后统一收敛相机、帧率策略、光标锁与 UI 显隐"
 )]
 fn sync_menu_runtime(
     mut commands: Commands,
@@ -1013,6 +1097,7 @@ fn sync_menu_runtime(
     mut last_route_key: Local<Option<(Option<UiPage>, u64)>>,
     mut cam_state: ResMut<CameraState>,
     view_config: Res<ViewConfig>,
+    inventory: Option<Res<PlayerInventory>>,
     mut primary: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
     mut targets: RuntimeModeTargets,
     mut nodes: MenuNodes,
@@ -1032,16 +1117,22 @@ fn sync_menu_runtime(
 
     let should_lock = menu.mode == GameMode::Playing && !menu.window_unfocused;
     cam_state.cursor_locked = should_lock;
-    let can_return_title = title_available.is_some() && streamer_host.streamer.is_some();
+    let has_active_world = streamer_host.streamer.is_some();
+    let can_return_title = title_available.is_some() && has_active_world;
     let visual_left_held = mouse_buttons.pressed(MouseButton::Left) && !menu.nav.await_left_release;
+    let play_mode = inventory
+        .as_deref()
+        .map_or(PlayMode::Survival, |inv| inv.profile.play_mode);
     if let Ok((window, mut cursor_options)) = primary.single_mut() {
         apply_cursor_lock(&mut cursor_options, should_lock);
         sync_menu_ui(
             &menu,
             &view_config,
+            play_mode,
             window.present_mode == PresentMode::AutoVsync,
             visual_left_held,
             can_return_title,
+            has_active_world,
             route_changed,
             &mut nodes,
             &mut texts,
@@ -1116,13 +1207,16 @@ fn pace_live_pause_frames(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "菜单动作统一分发至状态路由、窗口参数与世界生命周期消息"
+    reason = "菜单动作统一分发至状态路由、窗口参数、游玩模式与世界生命周期消息"
 )]
 fn apply_menu_action(
     action: MenuAction,
     menu: &mut PauseMenuState,
     cam_state: &mut CameraState,
     view_config: &mut ViewConfig,
+    inventory: Option<&mut PlayerInventory>,
+    player: Option<&mut PlayerState>,
+    camera_tf: Option<&Transform>,
     primary: &mut Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
     unload_to_title: &mut MessageWriter<UnloadToTitle>,
     exit: &mut MessageWriter<AppExit>,
@@ -1142,6 +1236,15 @@ fn apply_menu_action(
         }
         (Some(UiPage::PauseMain), MenuAction::SaveAndQuit) => {
             exit.write(AppExit::Success);
+        }
+        (Some(UiPage::Settings), MenuAction::TogglePlayMode) => {
+            if let Some(inv) = inventory {
+                let next = match inv.profile.play_mode {
+                    PlayMode::Survival => PlayMode::Creative,
+                    PlayMode::Creative => PlayMode::Survival,
+                };
+                set_play_mode(inv, next, player, cam_state, camera_tf);
+            }
         }
         (Some(UiPage::Settings), MenuAction::ToggleVsync) => {
             if let Ok((mut window, _)) = primary.single_mut() {
@@ -1190,9 +1293,11 @@ fn step_sensitivity(menu: &mut PauseMenuState, cam_state: &mut CameraState, dir:
 fn sync_menu_ui(
     menu: &PauseMenuState,
     view_config: &ViewConfig,
+    play_mode: PlayMode,
     vsync_on: bool,
     left_held: bool,
     can_return_title: bool,
+    has_active_world: bool,
     route_changed: bool,
     nodes: &mut MenuNodes,
     texts: &mut Query<(&MenuTextSlot, &mut Text, &mut TextColor)>,
@@ -1206,6 +1311,13 @@ fn sync_menu_ui(
     if let Ok((mut node, mut vis)) = nodes.save_title_btn.single_mut() {
         set_flex_vis(&mut node, &mut vis, show_overlay && can_return_title);
     }
+    if let Ok((mut node, mut vis)) = nodes.play_mode_row.single_mut() {
+        set_flex_vis(
+            &mut node,
+            &mut vis,
+            active_page == Some(UiPage::Settings) && has_active_world,
+        );
+    }
 
     for (kind, mut node, mut vis) in &mut nodes.pages {
         let active = match kind {
@@ -1216,7 +1328,8 @@ fn sync_menu_ui(
     }
 
     for (btn, mut rel_cursor, mut bg, mut border) in &mut nodes.buttons {
-        let visible = active_page.is_some_and(|p| menu_action_visible(p, can_return_title, btn.0));
+        let visible = active_page
+            .is_some_and(|p| menu_action_visible(p, can_return_title, has_active_world, btn.0));
         if route_changed || !visible {
             *rel_cursor = RelativeCursorPosition::default();
         }
@@ -1228,6 +1341,7 @@ fn sync_menu_ui(
         let tone = match btn.0 {
             MenuAction::SaveAndQuit => ButtonTone::Danger,
             MenuAction::Resume => ButtonTone::Accent,
+            MenuAction::TogglePlayMode if play_mode == PlayMode::Creative => ButtonTone::Accent,
             MenuAction::ToggleVsync if vsync_on => ButtonTone::Accent,
             MenuAction::ToggleMenuBg if menu.bg_mode == MenuBgMode::EcoOff => ButtonTone::Accent,
             MenuAction::ViewDistance(lod) if view_config.lod_max == lod => ButtonTone::Accent,
@@ -1268,6 +1382,15 @@ fn sync_menu_ui(
                 if color.0 != subtitle_color {
                     color.0 = subtitle_color;
                 }
+            }
+            MenuTextSlot::PlayMode if active_page == Some(UiPage::Settings) => {
+                set_text(
+                    &mut text,
+                    match play_mode {
+                        PlayMode::Survival => "Survival",
+                        PlayMode::Creative => "Creative",
+                    },
+                );
             }
             MenuTextSlot::Vsync if active_page == Some(UiPage::Settings) => {
                 set_text(&mut text, if vsync_on { "ON" } else { "OFF" });

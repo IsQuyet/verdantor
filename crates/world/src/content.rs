@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    fs, io,
     path::{Component, Path, PathBuf},
     sync::OnceLock,
 };
@@ -12,9 +12,12 @@ use voxel::{BlockId, NaturalId};
 pub const MAX_NATURAL_ID: usize = 255;
 /// 硬方块逻辑 ID 上限（0 保留给空气，对应 `BlockId(u16)` 非零值域 1..=65535）。
 pub const MAX_BLOCK_ID: usize = u16::MAX as usize;
+/// 物品在背包网格中允许占用的最大单边尺寸。
+pub const MAX_ITEM_GRID_SIZE: u8 = 8;
 
 const BUILTIN_PACK_TOML: &str = include_str!("../../../packs/core/pack.toml");
 const BUILTIN_MATERIALS_TOML: &str = include_str!("../../../packs/core/materials.toml");
+const BUILTIN_RECIPES_TOML: &str = include_str!("../../../packs/core/recipes.toml");
 
 static BUILTIN_CORE: OnceLock<ContentRegistry> = OnceLock::new();
 
@@ -94,6 +97,55 @@ impl MaterialDef {
     }
 }
 
+/// 物品可放置为世界体素的能力描述（纯数据组合，零 Trait）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceCapability {
+    pub material_index: u16,
+    pub supported_forms: Vec<MaterialForm>,
+}
+
+impl PlaceCapability {
+    #[inline]
+    #[must_use]
+    pub fn supports(&self, form: MaterialForm) -> bool {
+        self.supported_forms.contains(&form)
+    }
+}
+
+/// 物品可加速挖掘世界体素的能力描述（纯数据组合，零 Trait）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MineCapability {
+    pub speed_multiplier: f32,
+}
+
+/// 统一物品定义（物质与工具共用同一表，供背包空间、合成与交互数据驱动查询）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemDef {
+    pub id: String,
+    pub display_name: String,
+    pub grid_size: [u8; 2],
+    pub stack_limit: u32,
+    pub swatch_color: [f32; 3],
+    pub place: Option<PlaceCapability>,
+    pub mine: Option<MineCapability>,
+}
+
+/// 加工配方的单条原料需求。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecipeIngredient {
+    pub item_id: String,
+    pub count: u32,
+}
+
+/// 数据驱动加工配方定义（全部引用统一物品 ID）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecipeDef {
+    pub id: String,
+    pub output_item: String,
+    pub output_count: u32,
+    pub inputs: Vec<RecipeIngredient>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawMaterialsFile {
@@ -105,12 +157,36 @@ const fn default_diggable() -> bool {
     true
 }
 
+const fn default_grid_size() -> [u8; 2] {
+    [1, 1]
+}
+
+const fn default_stack_limit() -> u32 {
+    100
+}
+
+const fn default_tool_stack_limit() -> u32 {
+    1
+}
+
+const fn default_tool_color() -> [f32; 3] {
+    [0.56, 0.60, 0.66]
+}
+
+const fn default_one() -> u32 {
+    1
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawMaterial {
     id: String,
     display_name: String,
     forms: Vec<MaterialForm>,
+    #[serde(default = "default_grid_size")]
+    grid_size: [u8; 2],
+    #[serde(default = "default_stack_limit")]
+    stack_limit: u32,
     hardness: f32,
     #[serde(default = "default_diggable")]
     diggable: bool,
@@ -127,6 +203,46 @@ struct RawMaterial {
     ao_map: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRecipesFile {
+    #[serde(default)]
+    tools: Vec<RawTool>,
+    #[serde(default)]
+    recipes: Vec<RawRecipe>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTool {
+    id: String,
+    display_name: String,
+    #[serde(default = "default_grid_size")]
+    grid_size: [u8; 2],
+    #[serde(default = "default_tool_stack_limit")]
+    stack_limit: u32,
+    mining_speed: f32,
+    #[serde(default = "default_tool_color")]
+    base_color: [f32; 3],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawIngredient {
+    item: String,
+    count: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRecipe {
+    id: String,
+    output: String,
+    #[serde(default = "default_one")]
+    output_count: u32,
+    inputs: Vec<RawIngredient>,
+}
+
 /// 引擎内单一只读统一物质注册表（加载期烘焙为扁平下标表，热路径零字符串比较与零 `HashMap` 查找）。
 #[derive(Debug, Clone)]
 pub struct ContentRegistry {
@@ -141,6 +257,10 @@ pub struct ContentRegistry {
     block_by_name: HashMap<String, BlockId>,
     natural_palette: Vec<(u16, String)>,
     block_palette: Vec<(u16, String)>,
+    items: Vec<ItemDef>,
+    item_by_id: HashMap<String, usize>,
+    recipes: Vec<RecipeDef>,
+    recipe_by_id: HashMap<String, usize>,
 }
 
 impl ContentRegistry {
@@ -148,12 +268,16 @@ impl ContentRegistry {
     #[must_use]
     pub fn builtin_core() -> &'static Self {
         BUILTIN_CORE.get_or_init(|| {
-            Self::from_toml_strs(BUILTIN_PACK_TOML, BUILTIN_MATERIALS_TOML)
-                .expect("内置官方 packs/core 内容包必须合法")
+            Self::from_pack_toml_strs(
+                BUILTIN_PACK_TOML,
+                BUILTIN_MATERIALS_TOML,
+                BUILTIN_RECIPES_TOML,
+            )
+            .expect("内置官方 packs/core 内容包必须合法")
         })
     }
 
-    /// 从磁盘内容包目录加载并校验 `pack.toml` 与唯一 `materials.toml`。
+    /// 从磁盘内容包目录加载并校验 `pack.toml`、`materials.toml` 与可选 `recipes.toml`（缺失时回退空配方）。
     pub fn load_from_dir(dir: impl AsRef<Path>) -> Result<Self, String> {
         let dir = dir.as_ref();
         let read = |name: &str| -> Result<String, String> {
@@ -163,13 +287,33 @@ impl ContentRegistry {
         };
         let pack_toml = read("pack.toml")?;
         let materials_toml = read("materials.toml")?;
-        let mut reg = Self::from_toml_strs(&pack_toml, &materials_toml)?;
+        let recipes_path = dir.join("recipes.toml");
+        let recipes_toml = match fs::read_to_string(&recipes_path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(format!(
+                    "读取内容包文件 '{}' 失败: {e}",
+                    recipes_path.display()
+                ));
+            }
+        };
+        let mut reg = Self::from_pack_toml_strs(&pack_toml, &materials_toml, &recipes_toml)?;
         reg.pack_dir = Some(dir.to_path_buf());
         Ok(reg)
     }
 
-    /// 从 `pack.toml` 与 `materials.toml` 文本解析并校验烘焙统一物质注册表。
+    /// 从 `pack.toml` 与 `materials.toml` 文本解析并校验烘焙统一物质注册表（无配方）。
     pub fn from_toml_strs(pack_toml: &str, materials_toml: &str) -> Result<Self, String> {
+        Self::from_pack_toml_strs(pack_toml, materials_toml, "")
+    }
+
+    /// 从 `pack.toml`、`materials.toml` 与 `recipes.toml` 文本解析并校验统一物质、工具、物品与配方表。
+    pub fn from_pack_toml_strs(
+        pack_toml: &str,
+        materials_toml: &str,
+        recipes_toml: &str,
+    ) -> Result<Self, String> {
         let pack: PackMeta =
             toml::from_str(pack_toml).map_err(|e| format!("解析 pack.toml 失败: {e}"))?;
         validate_non_empty("pack.id", &pack.id)?;
@@ -185,6 +329,15 @@ impl ContentRegistry {
             ));
         }
 
+        let raw_recipes: RawRecipesFile = if recipes_toml.trim().is_empty() {
+            RawRecipesFile {
+                tools: Vec::new(),
+                recipes: Vec::new(),
+            }
+        } else {
+            toml::from_str(recipes_toml).map_err(|e| format!("解析 recipes.toml 失败: {e}"))?
+        };
+
         let mut materials = Vec::with_capacity(raw_mats.materials.len() + 1);
         materials.push(MaterialDef::air());
         let mut material_by_name = HashMap::with_capacity(raw_mats.materials.len());
@@ -193,6 +346,10 @@ impl ContentRegistry {
         let mut natural_by_name = HashMap::new();
         let mut natural_palette = Vec::new();
 
+        let mut items = Vec::with_capacity(raw_mats.materials.len() + raw_recipes.tools.len());
+        let mut item_by_id =
+            HashMap::with_capacity(raw_mats.materials.len() + raw_recipes.tools.len());
+
         for (idx, raw) in raw_mats.materials.into_iter().enumerate() {
             validate_non_empty("material.id", &raw.id)?;
             validate_non_empty(
@@ -200,6 +357,8 @@ impl ContentRegistry {
                 &raw.display_name,
             )?;
             let (has_natural, has_block) = parse_forms(&raw.id, &raw.forms)?;
+            validate_grid_size(&raw.id, raw.grid_size)?;
+            validate_stack_limit(&raw.id, raw.stack_limit)?;
             validate_hardness(&raw.id, raw.hardness)?;
             validate_rgb("base_color", &raw.id, raw.base_color)?;
             validate_roughness(&raw.id, raw.roughness)?;
@@ -232,6 +391,21 @@ impl ContentRegistry {
                 None
             };
 
+            let item_idx = items.len();
+            item_by_id.insert(raw.id.clone(), item_idx);
+            items.push(ItemDef {
+                id: raw.id.clone(),
+                display_name: raw.display_name.clone(),
+                grid_size: raw.grid_size,
+                stack_limit: raw.stack_limit,
+                swatch_color: raw.base_color,
+                place: Some(PlaceCapability {
+                    material_index: slot,
+                    supported_forms: raw.forms,
+                }),
+                mine: None,
+            });
+
             materials.push(MaterialDef {
                 slot,
                 id: raw.id,
@@ -252,8 +426,94 @@ impl ContentRegistry {
             });
         }
 
+        for tool in raw_recipes.tools {
+            validate_non_empty("tool.id", &tool.id)?;
+            validate_non_empty(
+                &format!("tool '{}' display_name", tool.id),
+                &tool.display_name,
+            )?;
+            validate_grid_size(&tool.id, tool.grid_size)?;
+            validate_stack_limit(&tool.id, tool.stack_limit)?;
+            validate_mining_speed(&tool.id, tool.mining_speed)?;
+            validate_rgb("base_color", &tool.id, tool.base_color)?;
+
+            if item_by_id.contains_key(&tool.id) {
+                return Err(format!("存在重复物品 ID '{}'", tool.id));
+            }
+            let item_idx = items.len();
+            item_by_id.insert(tool.id.clone(), item_idx);
+            items.push(ItemDef {
+                id: tool.id,
+                display_name: tool.display_name,
+                grid_size: tool.grid_size,
+                stack_limit: tool.stack_limit,
+                swatch_color: tool.base_color,
+                place: None,
+                mine: Some(MineCapability {
+                    speed_multiplier: tool.mining_speed,
+                }),
+            });
+        }
+
+        let mut recipes = Vec::with_capacity(raw_recipes.recipes.len());
+        let mut recipe_by_id = HashMap::with_capacity(raw_recipes.recipes.len());
+        for raw_rec in raw_recipes.recipes {
+            validate_non_empty("recipe.id", &raw_rec.id)?;
+            validate_non_empty(&format!("recipe '{}' output", raw_rec.id), &raw_rec.output)?;
+            if recipe_by_id.contains_key(&raw_rec.id) {
+                return Err(format!("recipes.toml 存在重复配方 ID '{}'", raw_rec.id));
+            }
+            if raw_rec.output_count == 0 {
+                return Err(format!("配方 '{}' output_count 不能为 0", raw_rec.id));
+            }
+            if !item_by_id.contains_key(&raw_rec.output) {
+                return Err(format!(
+                    "配方 '{}' 引用了不存在的输出物品 '{}'",
+                    raw_rec.id, raw_rec.output
+                ));
+            }
+            if raw_rec.inputs.is_empty() {
+                return Err(format!("配方 '{}' inputs 不能为空", raw_rec.id));
+            }
+            let mut seen_inputs = HashSet::with_capacity(raw_rec.inputs.len());
+            let mut inputs = Vec::with_capacity(raw_rec.inputs.len());
+            for ing in raw_rec.inputs {
+                validate_non_empty(&format!("recipe '{}' input.item", raw_rec.id), &ing.item)?;
+                if ing.count == 0 {
+                    return Err(format!(
+                        "配方 '{}' 原料 '{}' 数量不能为 0",
+                        raw_rec.id, ing.item
+                    ));
+                }
+                if !item_by_id.contains_key(&ing.item) {
+                    return Err(format!(
+                        "配方 '{}' 引用了不存在的原料物品 '{}'",
+                        raw_rec.id, ing.item
+                    ));
+                }
+                if !seen_inputs.insert(ing.item.clone()) {
+                    return Err(format!(
+                        "配方 '{}' 存在重复原料项 '{}'",
+                        raw_rec.id, ing.item
+                    ));
+                }
+                inputs.push(RecipeIngredient {
+                    item_id: ing.item,
+                    count: ing.count,
+                });
+            }
+            let rec_idx = recipes.len();
+            recipe_by_id.insert(raw_rec.id.clone(), rec_idx);
+            recipes.push(RecipeDef {
+                id: raw_rec.id,
+                output_item: raw_rec.output,
+                output_count: raw_rec.output_count,
+                inputs,
+            });
+        }
+
         // 先按声明顺序分配纯硬方块槽位，再分配双形态物质的硬方块槽位，
-        // 确保 `core:brick=1, core:stone=2, core:wood=3, core:rock=4` 与旧无调色板存档完全兼容。
+        // 确保 `core:brick=1, core:stone=2, core:wood=3` 优先，再分配其他双形态硬方块槽位以兼容旧存档。
         let mut block_slots: Vec<u16> = materials
             .iter()
             .filter(|m| m.is_active() && m.has_block && !m.has_natural)
@@ -301,6 +561,10 @@ impl ContentRegistry {
             block_by_name,
             natural_palette,
             block_palette,
+            items,
+            item_by_id,
+            recipes,
+            recipe_by_id,
         })
     }
 
@@ -383,6 +647,32 @@ impl ContentRegistry {
         &self.block_palette
     }
 
+    /// 返回统一物品表切片（含物质与工具，顺序由内容包声明顺序决定）。
+    #[must_use]
+    pub fn items(&self) -> &[ItemDef] {
+        &self.items
+    }
+
+    /// 按统一物品字符串 ID 查询只读物品定义。
+    #[must_use]
+    pub fn item_by_id(&self, id: &str) -> Option<&ItemDef> {
+        let &idx = self.item_by_id.get(id)?;
+        self.items.get(idx)
+    }
+
+    /// 返回加工配方定义切片（无 `recipes.toml` 时为空切片）。
+    #[must_use]
+    pub fn recipes(&self) -> &[RecipeDef] {
+        &self.recipes
+    }
+
+    /// 按配方 ID 查询加工配方定义。
+    #[must_use]
+    pub fn recipe_by_id(&self, id: &str) -> Option<&RecipeDef> {
+        let &idx = self.recipe_by_id.get(id)?;
+        self.recipes.get(idx)
+    }
+
     /// 绑定已有世界的存档 ID 调色板：优先保留 `world.meta` 中旧槽位对应关系，再将新内容包条目追加到后续空闲槽位。
     pub fn bind_world_palette(
         &self,
@@ -452,6 +742,10 @@ impl ContentRegistry {
             block_by_name,
             natural_palette,
             block_palette,
+            items: self.items.clone(),
+            item_by_id: self.item_by_id.clone(),
+            recipes: self.recipes.clone(),
+            recipe_by_id: self.recipe_by_id.clone(),
         })
     }
 }
@@ -574,6 +868,33 @@ fn validate_hardness(id: &str, hardness: f32) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_grid_size(id: &str, grid_size: [u8; 2]) -> Result<(), String> {
+    if grid_size[0] == 0
+        || grid_size[1] == 0
+        || grid_size[0] > MAX_ITEM_GRID_SIZE
+        || grid_size[1] > MAX_ITEM_GRID_SIZE
+    {
+        return Err(format!(
+            "'{id}' grid_size ({grid_size:?}) 必须在 1..={MAX_ITEM_GRID_SIZE} 范围内"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_stack_limit(id: &str, stack_limit: u32) -> Result<(), String> {
+    if stack_limit == 0 {
+        return Err(format!("'{id}' stack_limit 不能为 0"));
+    }
+    Ok(())
+}
+
+fn validate_mining_speed(id: &str, speed: f32) -> Result<(), String> {
+    if !speed.is_finite() || speed <= 0.0 {
+        return Err(format!("'{id}' mining_speed ({speed}) 必须为正有限数"));
+    }
+    Ok(())
+}
+
 fn validate_roughness(id: &str, roughness: f32) -> Result<(), String> {
     if !roughness.is_finite() || !(0.04..=1.0).contains(&roughness) {
         return Err(format!(
@@ -663,7 +984,9 @@ mod tests {
         // 0 = Air + 7 unified materials
         assert_eq!(disk.materials().len(), 8);
         assert!(disk.material(0).is_none());
-        assert_eq!(disk.placeable_blocks().len(), 4);
+        assert_eq!(disk.placeable_blocks().len(), 7);
+        assert_eq!(disk.items().len(), 8);
+        assert_eq!(disk.recipes().len(), 5);
 
         assert_eq!(disk.natural_id_by_name("core:grass"), Some(NaturalId(1)));
         assert_eq!(disk.natural_id_by_name("core:soil"), Some(NaturalId(2)));
@@ -673,13 +996,40 @@ mod tests {
         assert_eq!(disk.block_id_by_name("core:brick"), Some(BlockId(1)));
         assert_eq!(disk.block_id_by_name("core:stone"), Some(BlockId(2)));
         assert_eq!(disk.block_id_by_name("core:wood"), Some(BlockId(3)));
-        assert_eq!(disk.block_id_by_name("core:rock"), Some(BlockId(4)));
+        assert_eq!(disk.block_id_by_name("core:grass"), Some(BlockId(4)));
+        assert_eq!(disk.block_id_by_name("core:soil"), Some(BlockId(5)));
+        assert_eq!(disk.block_id_by_name("core:rock"), Some(BlockId(6)));
+        assert_eq!(disk.block_id_by_name("core:sand"), Some(BlockId(7)));
+
+        let pick = disk.item_by_id("core:stone_pick").expect("stone_pick");
+        assert_eq!(pick.grid_size, [1, 2]);
+        assert_eq!(pick.stack_limit, 1);
+        assert!(pick.place.is_none());
+        assert_eq!(
+            pick.mine,
+            Some(MineCapability {
+                speed_multiplier: 2.5
+            })
+        );
+        let brick_item = disk.item_by_id("core:brick").expect("brick item");
+        assert_eq!(brick_item.grid_size, [2, 1]);
+        assert_eq!(brick_item.stack_limit, 200);
+        assert!(brick_item.mine.is_none());
+        assert!(
+            brick_item
+                .place
+                .as_ref()
+                .unwrap()
+                .supports(MaterialForm::Block)
+        );
 
         assert!(disk.natural(NaturalId(0)).is_none());
         assert!(disk.block(BlockId(0)).is_none());
         assert_eq!(disk.block(BlockId(2)).unwrap().display_name, "Stone");
         assert_eq!(disk.materials(), builtin.materials());
         assert_eq!(disk.placeable_blocks(), builtin.placeable_blocks());
+        assert_eq!(disk.items(), builtin.items());
+        assert_eq!(disk.recipes(), builtin.recipes());
     }
 
     #[test]
@@ -719,11 +1069,29 @@ mod tests {
         let empty_forms = mats.replace("forms = [\"block\"]", "forms = []");
         assert!(ContentRegistry::from_toml_strs(pack, &empty_forms).is_err());
 
-        let dup_forms = mats.replace(
-            "forms = [\"natural\"]",
-            "forms = [\"natural\", \"natural\"]",
-        );
+        let dup_forms = mats.replace("forms = [\"block\"]", "forms = [\"block\", \"block\"]");
         assert!(ContentRegistry::from_toml_strs(pack, &dup_forms).is_err());
+
+        // 3b. grid_size / stack_limit / recipes / tools 严格校验
+        let bad_grid = mats.replace("grid_size = [2, 1]", "grid_size = [0, 1]");
+        assert!(ContentRegistry::from_toml_strs(pack, &bad_grid).is_err());
+        let big_grid = mats.replace("grid_size = [2, 1]", "grid_size = [9, 1]");
+        assert!(ContentRegistry::from_toml_strs(pack, &big_grid).is_err());
+        let zero_stack = mats.replace("stack_limit = 200", "stack_limit = 0");
+        assert!(ContentRegistry::from_toml_strs(pack, &zero_stack).is_err());
+
+        let recs = BUILTIN_RECIPES_TOML;
+        assert!(ContentRegistry::from_pack_toml_strs(pack, mats, "bad = [toml").is_err());
+        let dup_tool = recs.replace("id = \"core:stone_pick\"", "id = \"core:rock\"");
+        assert!(ContentRegistry::from_pack_toml_strs(pack, mats, &dup_tool).is_err());
+        let bad_speed = recs.replace("mining_speed = 2.5", "mining_speed = 0.0");
+        assert!(ContentRegistry::from_pack_toml_strs(pack, mats, &bad_speed).is_err());
+        let bad_ref = recs.replace("item = \"core:soil\"", "item = \"core:missing\"");
+        assert!(ContentRegistry::from_pack_toml_strs(pack, mats, &bad_ref).is_err());
+        let zero_in = recs.replace("count = 2", "count = 0");
+        assert!(ContentRegistry::from_pack_toml_strs(pack, mats, &zero_in).is_err());
+        let empty_rec_id = recs.replace("id = \"core:brick_from_soil\"", "id = \" \"");
+        assert!(ContentRegistry::from_pack_toml_strs(pack, mats, &empty_rec_id).is_err());
 
         // 4. 颜色越界 (> 1.0 或 < 0.0)
         let bad_color = mats.replace(
@@ -852,6 +1220,7 @@ uv_scale = 1.0
         fs::write(dir.path.join("materials.toml"), reordered_materials).unwrap();
 
         let reloaded = ContentRegistry::load_from_dir(&dir.path).expect("加载重排扩展包");
+        assert!(reloaded.recipes().is_empty());
         let saved_nats = vec![
             (1, "core:grass".to_owned()),
             (2, "core:soil".to_owned()),

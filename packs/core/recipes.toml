@@ -1,0 +1,43 @@
+[[tools]]
+id = "core:stone_pick"
+display_name = "Stone Pick"
+grid_size = [1, 2]
+stack_limit = 1
+mining_speed = 2.5
+base_color = [0.56, 0.60, 0.66]
+
+[[recipes]]
+id = "core:brick_from_soil"
+output = "core:brick"
+output_count = 2
+inputs = [{ item = "core:soil", count = 2 }]
+
+[[recipes]]
+id = "core:stone_from_rock"
+output = "core:stone"
+output_count = 2
+inputs = [{ item = "core:rock", count = 2 }]
+
+[[recipes]]
+id = "core:brick_from_sand_soil"
+output = "core:brick"
+output_count = 4
+inputs = [
+    { item = "core:sand", count = 2 },
+    { item = "core:soil", count = 2 },
+]
+
+[[recipes]]
+id = "core:wood_from_grass_soil"
+output = "core:wood"
+output_count = 2
+inputs = [
+    { item = "core:grass", count = 2 },
+    { item = "core:soil", count = 2 },
+]
+
+[[recipes]]
+id = "core:stone_pick"
+output = "core:stone_pick"
+output_count = 1
+inputs = [{ item = "core:rock", count = 3 }]

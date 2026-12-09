@@ -8,6 +8,7 @@ use world::{
 };
 
 use crate::camera::{CameraState, ClientStep, FlyCamera};
+use crate::inventory_ui::PlayerInventory;
 use crate::menu::PauseMenuState;
 use crate::mesh_pack::CHUNK_SIZE_METERS;
 use crate::world_sync::StreamerHost;
@@ -68,6 +69,7 @@ struct PlayerMoveInput<'w, 's> {
     time: Res<'w, Time>,
     cam_state: Res<'w, CameraState>,
     menu: Option<Res<'w, PauseMenuState>>,
+    inventory: Option<Res<'w, PlayerInventory>>,
     primary: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
 }
 
@@ -85,7 +87,18 @@ fn control_player_movement(
         return;
     }
 
-    if keys.just_pressed(KeyCode::KeyF) {
+    let is_creative = input
+        .inventory
+        .as_deref()
+        .is_some_and(PlayerInventory::is_creative);
+    if !is_creative && player.mode == MoveMode::Fly {
+        let eye = cam_state.world_meters_f32(camera.translation);
+        player.character = CharacterState::new([eye[0], eye[1] - CHARACTER_EYE_HEIGHT, eye[2]]);
+        player.mode = MoveMode::Walk;
+        player.waiting_collider = false;
+    }
+
+    if is_creative && keys.just_pressed(KeyCode::KeyF) {
         match player.mode {
             MoveMode::Fly => {
                 let eye = cam_state.world_meters_f32(camera.translation);

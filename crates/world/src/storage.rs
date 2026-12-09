@@ -1060,20 +1060,29 @@ fn compact_log(
     Ok(())
 }
 
-fn write_meta_atomic(dir: &Path, meta: &WorldMeta) -> io::Result<()> {
-    let encoded = meta.encode()?;
-    let tmp_path = dir.join(META_TMP_FILE);
-    let dst_path = dir.join(META_FILE);
+pub(crate) fn write_atomic_bytes(
+    dir: &Path,
+    tmp_name: &str,
+    dst_name: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    let tmp_path = dir.join(tmp_name);
+    let dst_path = dir.join(dst_name);
     {
         let mut tmp = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(&tmp_path)?;
-        tmp.write_all(&encoded)?;
+        tmp.write_all(bytes)?;
         tmp.sync_all()?;
     }
     replace_file(&tmp_path, &dst_path)
+}
+
+fn write_meta_atomic(dir: &Path, meta: &WorldMeta) -> io::Result<()> {
+    let encoded = meta.encode()?;
+    write_atomic_bytes(dir, META_TMP_FILE, META_FILE, &encoded)
 }
 
 fn replace_file(tmp: &Path, dst: &Path) -> io::Result<()> {
