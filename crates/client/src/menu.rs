@@ -1953,7 +1953,7 @@ mod tests {
 
     #[test]
     fn save_and_quit_flushes_dirty_chunks_and_player_pose_and_exits() {
-        let temp_dir = TempWorldDir::prepare(None).expect("temp dir");
+        let temp_dir = TempWorldDir::prepare().expect("temp dir");
         let base_reg = ContentRegistry::builtin_core();
         let brick = base_reg.block_id_by_name("core:brick").unwrap();
         {

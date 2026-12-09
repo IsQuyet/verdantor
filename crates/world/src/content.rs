@@ -345,6 +345,10 @@ impl ContentRegistry {
         let mut natural_to_slot = vec![0_u16];
         let mut natural_by_name = HashMap::new();
         let mut natural_palette = Vec::new();
+        let mut block_to_slot = vec![0_u16];
+        let mut block_by_name = HashMap::new();
+        let mut block_palette = Vec::new();
+        let mut placeable_blocks = Vec::new();
 
         let mut items = Vec::with_capacity(raw_mats.materials.len() + raw_recipes.tools.len());
         let mut item_by_id =
@@ -391,6 +395,24 @@ impl ContentRegistry {
                 None
             };
 
+            let block_id = if has_block {
+                let next_blk = block_palette.len() + 1;
+                if next_blk > MAX_BLOCK_ID {
+                    return Err(format!(
+                        "硬方块形态物质数量 {} 超过上限 {MAX_BLOCK_ID}",
+                        next_blk
+                    ));
+                }
+                let blk_u16 = next_blk as u16;
+                let blk_id = BlockId(blk_u16);
+                block_by_name.insert(raw.id.clone(), blk_id);
+                block_palette.push((blk_u16, raw.id.clone()));
+                block_to_slot.push(slot);
+                Some(blk_id)
+            } else {
+                None
+            };
+
             let item_idx = items.len();
             item_by_id.insert(raw.id.clone(), item_idx);
             items.push(ItemDef {
@@ -406,14 +428,14 @@ impl ContentRegistry {
                 mine: None,
             });
 
-            materials.push(MaterialDef {
+            let mat = MaterialDef {
                 slot,
                 id: raw.id,
                 display_name: raw.display_name,
                 has_natural,
                 has_block,
                 natural_id,
-                block_id: None,
+                block_id,
                 hardness: raw.hardness,
                 diggable: raw.diggable,
                 base_color: raw.base_color,
@@ -423,7 +445,11 @@ impl ContentRegistry {
                 normal: raw.normal,
                 roughness_map: raw.roughness_map,
                 ao_map: raw.ao_map,
-            });
+            };
+            if has_block {
+                placeable_blocks.push(mat.clone());
+            }
+            materials.push(mat);
         }
 
         for tool in raw_recipes.tools {
@@ -510,43 +536,6 @@ impl ContentRegistry {
                 output_count: raw_rec.output_count,
                 inputs,
             });
-        }
-
-        // 先按声明顺序分配纯硬方块槽位，再分配双形态物质的硬方块槽位，
-        // 确保 `core:brick=1, core:stone=2, core:wood=3` 优先，再分配其他双形态硬方块槽位以兼容旧存档。
-        let mut block_slots: Vec<u16> = materials
-            .iter()
-            .filter(|m| m.is_active() && m.has_block && !m.has_natural)
-            .map(|m| m.slot)
-            .collect();
-        block_slots.extend(
-            materials
-                .iter()
-                .filter(|m| m.is_active() && m.has_block && m.has_natural)
-                .map(|m| m.slot),
-        );
-        if block_slots.len() > MAX_BLOCK_ID {
-            return Err(format!(
-                "硬方块形态物质数量 {} 超过上限 {MAX_BLOCK_ID}",
-                block_slots.len()
-            ));
-        }
-
-        let mut block_to_slot = Vec::with_capacity(block_slots.len() + 1);
-        block_to_slot.push(0);
-        let mut placeable_blocks = Vec::with_capacity(block_slots.len());
-        let mut block_by_name = HashMap::with_capacity(block_slots.len());
-        let mut block_palette = Vec::with_capacity(block_slots.len());
-
-        for (idx, slot) in block_slots.into_iter().enumerate() {
-            let num_id = u16::try_from(idx + 1).expect("硬方块数量已校验 <= 65535");
-            let blk_id = BlockId(num_id);
-            let mat = &mut materials[usize::from(slot)];
-            mat.block_id = Some(blk_id);
-            block_to_slot.push(slot);
-            block_by_name.insert(mat.id.clone(), blk_id);
-            block_palette.push((num_id, mat.id.clone()));
-            placeable_blocks.push(mat.clone());
         }
 
         Ok(Self {
@@ -993,13 +982,13 @@ mod tests {
         assert_eq!(disk.natural_id_by_name("core:rock"), Some(NaturalId(3)));
         assert_eq!(disk.natural_id_by_name("core:sand"), Some(NaturalId(4)));
 
-        assert_eq!(disk.block_id_by_name("core:brick"), Some(BlockId(1)));
-        assert_eq!(disk.block_id_by_name("core:stone"), Some(BlockId(2)));
-        assert_eq!(disk.block_id_by_name("core:wood"), Some(BlockId(3)));
-        assert_eq!(disk.block_id_by_name("core:grass"), Some(BlockId(4)));
-        assert_eq!(disk.block_id_by_name("core:soil"), Some(BlockId(5)));
-        assert_eq!(disk.block_id_by_name("core:rock"), Some(BlockId(6)));
-        assert_eq!(disk.block_id_by_name("core:sand"), Some(BlockId(7)));
+        assert_eq!(disk.block_id_by_name("core:grass"), Some(BlockId(1)));
+        assert_eq!(disk.block_id_by_name("core:soil"), Some(BlockId(2)));
+        assert_eq!(disk.block_id_by_name("core:rock"), Some(BlockId(3)));
+        assert_eq!(disk.block_id_by_name("core:sand"), Some(BlockId(4)));
+        assert_eq!(disk.block_id_by_name("core:brick"), Some(BlockId(5)));
+        assert_eq!(disk.block_id_by_name("core:stone"), Some(BlockId(6)));
+        assert_eq!(disk.block_id_by_name("core:wood"), Some(BlockId(7)));
 
         let pick = disk.item_by_id("core:stone_pick").expect("stone_pick");
         assert_eq!(pick.grid_size, [1, 2]);
@@ -1025,7 +1014,7 @@ mod tests {
 
         assert!(disk.natural(NaturalId(0)).is_none());
         assert!(disk.block(BlockId(0)).is_none());
-        assert_eq!(disk.block(BlockId(2)).unwrap().display_name, "Stone");
+        assert_eq!(disk.block(BlockId(6)).unwrap().display_name, "Stone");
         assert_eq!(disk.materials(), builtin.materials());
         assert_eq!(disk.placeable_blocks(), builtin.placeable_blocks());
         assert_eq!(disk.items(), builtin.items());
@@ -1141,7 +1130,7 @@ mod tests {
     }
 
     #[test]
-    fn bind_world_palette_preserves_legacy_slots_across_reordering_and_extensions() {
+    fn bind_world_palette_preserves_slots_across_reordering_and_extensions() {
         let dir = TempPackDir::new("reordered");
         fs::write(dir.path.join("pack.toml"), BUILTIN_PACK_TOML).unwrap();
         let reordered_materials = r#"
@@ -1237,20 +1226,20 @@ uv_scale = 1.0
             .bind_world_palette(&saved_nats, &saved_blocks)
             .expect("绑定调色板成功");
 
-        // 旧条目必须保持原始存档槽位不变，新增的 core:copper 与双形态 core:rock 分配到后续空闲槽位。
+        // 旧条目必须保持原始存档槽位不变，新增的双形态 core:rock 与 core:copper 按声明顺序分配到后续空闲槽位。
         assert_eq!(bound.block_id_by_name("core:brick"), Some(BlockId(1)));
         assert_eq!(bound.block_id_by_name("core:stone"), Some(BlockId(2)));
         assert_eq!(bound.block_id_by_name("core:wood"), Some(BlockId(3)));
-        assert_eq!(bound.block_id_by_name("core:copper"), Some(BlockId(4)));
-        assert_eq!(bound.block_id_by_name("core:rock"), Some(BlockId(5)));
+        assert_eq!(bound.block_id_by_name("core:rock"), Some(BlockId(4)));
+        assert_eq!(bound.block_id_by_name("core:copper"), Some(BlockId(5)));
 
         assert_eq!(bound.block(BlockId(1)).unwrap().id, "core:brick");
         assert_eq!(bound.block(BlockId(3)).unwrap().id, "core:wood");
-        assert_eq!(bound.block(BlockId(4)).unwrap().id, "core:copper");
-        assert_eq!(bound.block(BlockId(5)).unwrap().id, "core:rock");
+        assert_eq!(bound.block(BlockId(4)).unwrap().id, "core:rock");
+        assert_eq!(bound.block(BlockId(5)).unwrap().id, "core:copper");
         assert!(std::ptr::eq(
             bound.natural(NaturalId(3)).unwrap(),
-            bound.block(BlockId(5)).unwrap()
+            bound.block(BlockId(4)).unwrap()
         ));
         assert_eq!(bound.placeable_blocks().len(), 5);
         assert_eq!(
@@ -1259,8 +1248,8 @@ uv_scale = 1.0
                 (1, "core:brick".to_owned()),
                 (2, "core:stone".to_owned()),
                 (3, "core:wood".to_owned()),
-                (4, "core:copper".to_owned()),
-                (5, "core:rock".to_owned()),
+                (4, "core:rock".to_owned()),
+                (5, "core:copper".to_owned()),
             ]
         );
     }

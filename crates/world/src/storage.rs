@@ -70,7 +70,7 @@ fn lock_poisoned() -> io::Error {
     io::Error::other("storage mutex poisoned")
 }
 
-/// 极简世界元数据（种子、玩家位置/朝向、移动模式与向后兼容的世界调色板）。
+/// 极简世界元数据（种子、玩家位置/朝向、移动模式与世界调色板）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorldMeta {
     pub format_version: u32,
@@ -134,13 +134,11 @@ impl WorldMeta {
         let sum = crc32(&buf[0..37]);
         buf[37..41].copy_from_slice(&sum.to_le_bytes());
 
-        if !self.natural_palette.is_empty() || !self.block_palette.is_empty() {
-            buf.extend_from_slice(PALETTE_MAGIC);
-            encode_palette_section(&self.natural_palette, &mut buf)?;
-            encode_palette_section(&self.block_palette, &mut buf)?;
-            let trailer_crc = crc32(&buf[META_SIZE..]);
-            buf.extend_from_slice(&trailer_crc.to_le_bytes());
-        }
+        buf.extend_from_slice(PALETTE_MAGIC);
+        encode_palette_section(&self.natural_palette, &mut buf)?;
+        encode_palette_section(&self.block_palette, &mut buf)?;
+        let trailer_crc = crc32(&buf[META_SIZE..]);
+        buf.extend_from_slice(&trailer_crc.to_le_bytes());
         Ok(buf)
     }
 
@@ -200,38 +198,33 @@ impl WorldMeta {
             }
         };
 
-        let (natural_palette, block_palette) = if bytes.len() == META_SIZE {
-            (Vec::new(), Vec::new())
-        } else {
-            if bytes.len() < META_SIZE + 16 || &bytes[META_SIZE..META_SIZE + 4] != PALETTE_MAGIC {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid world.meta palette trailer",
-                ));
-            }
-            let crc_off = bytes.len() - 4;
-            let stored_trailer_crc = u32::from_le_bytes(
-                bytes[crc_off..bytes.len()]
-                    .try_into()
-                    .expect("4 bytes trailer crc"),
-            );
-            if crc32(&bytes[META_SIZE..crc_off]) != stored_trailer_crc {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "world.meta palette CRC32 mismatch",
-                ));
-            }
-            let mut cursor = &bytes[META_SIZE + 4..crc_off];
-            let nat = decode_palette_section(&mut cursor)?;
-            let blk = decode_palette_section(&mut cursor)?;
-            if !cursor.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "world.meta palette trailer has trailing bytes",
-                ));
-            }
-            (nat, blk)
-        };
+        if bytes.len() < META_SIZE + 16 || &bytes[META_SIZE..META_SIZE + 4] != PALETTE_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing or invalid world.meta VDPL palette section",
+            ));
+        }
+        let crc_off = bytes.len() - 4;
+        let stored_trailer_crc = u32::from_le_bytes(
+            bytes[crc_off..bytes.len()]
+                .try_into()
+                .expect("4 bytes trailer crc"),
+        );
+        if crc32(&bytes[META_SIZE..crc_off]) != stored_trailer_crc {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "world.meta palette CRC32 mismatch",
+            ));
+        }
+        let mut cursor = &bytes[META_SIZE + 4..crc_off];
+        let natural_palette = decode_palette_section(&mut cursor)?;
+        let block_palette = decode_palette_section(&mut cursor)?;
+        if !cursor.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "world.meta palette trailer has trailing bytes",
+            ));
+        }
 
         Ok(Self {
             format_version,
@@ -1200,38 +1193,10 @@ mod tests {
         assert_eq!(reopened.meta(), updated);
         assert_eq!(WorldStorage::read_meta(&dir.path).unwrap(), updated);
 
-        // 老版无 palette 的 41 字节 world.meta 无缝解码并绑定默认 core 顺序。
-        let legacy_path = dir.path.join("legacy_only");
-        fs::create_dir_all(&legacy_path).unwrap();
-        let legacy_meta = WorldMeta {
-            format_version: META_FORMAT_VERSION,
-            seed: custom_seed,
-            player_pos: [3.0, 12.0, -4.0],
-            player_yaw_pitch: [0.5, -0.1],
-            walk_mode: false,
-            natural_palette: Vec::new(),
-            block_palette: Vec::new(),
-        };
-        let legacy_bytes = legacy_meta.encode().unwrap();
-        assert_eq!(legacy_bytes.len(), META_SIZE);
-        fs::write(legacy_path.join(META_FILE), &legacy_bytes).unwrap();
-        let loaded_legacy = WorldStorage::read_meta(&legacy_path).expect("读取无 palette 旧存档");
-        assert_eq!(loaded_legacy, legacy_meta);
-        let bound_legacy = ContentRegistry::builtin_core()
-            .bind_world_palette(&loaded_legacy.natural_palette, &loaded_legacy.block_palette)
-            .expect("无 palette 旧存档绑定默认 core 顺序");
-        assert_eq!(
-            bound_legacy.block_id_by_name("core:brick"),
-            Some(voxel::BlockId(1))
-        );
-        assert_eq!(
-            bound_legacy.block_id_by_name("core:stone"),
-            Some(voxel::BlockId(2))
-        );
-        assert_eq!(
-            bound_legacy.block_id_by_name("core:wood"),
-            Some(voxel::BlockId(3))
-        );
+        // 缺少 VDPL 调色板段的截断 41 字节 world.meta 必须拒绝解码。
+        let encoded = updated.encode().unwrap();
+        let err = WorldMeta::decode(&encoded[..META_SIZE]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
