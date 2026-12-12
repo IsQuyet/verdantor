@@ -6,7 +6,7 @@ use bevy::text::FontSize;
 
 use world::{DockSlotStatus, MaterialForm, NaturalPlacementMode, PlacementShape, SculptMode};
 
-use crate::camera::{CameraState, ClientStep, FlyCamera, ViewConfig};
+use crate::camera::{CameraState, ClientStep, FlyCamera, RenderScalePresenter, ViewConfig};
 use crate::editing::EditState;
 use crate::inventory_ui::PlayerInventory;
 use crate::menu::{GameMode, PauseMenuState};
@@ -25,6 +25,7 @@ struct HudText;
 struct HudSources<'w, 's> {
     keys: Res<'w, ButtonInput<KeyCode>>,
     view_config: Res<'w, ViewConfig>,
+    render_scale: Option<Res<'w, RenderScalePresenter>>,
     cam_state: Res<'w, CameraState>,
     menu: Option<Res<'w, PauseMenuState>>,
     player: Res<'w, PlayerState>,
@@ -167,7 +168,11 @@ fn update_hud(
     hud.force_refresh = false;
 
     let ema_ms = hud.ema_ms;
-    let fps = if ema_ms > 0.0 { 1000.0 / ema_ms } else { 0.0 };
+    let (three_d_disabled, paused_3d_ema_ms) = sources
+        .render_scale
+        .as_deref()
+        .map_or((false, None), |p| (p.three_d_disabled, p.paused_3d_ema_ms));
+    let fps_segment = format_fps_segment(ema_ms, three_d_disabled, paused_3d_ema_ms);
     let stats = sources.sync.stats();
     let render = sources.telemetry.0.snapshot();
     let mib = stats.total_chunk_bytes as f64 / (1024.0 * 1024.0);
@@ -180,7 +185,7 @@ fn update_hud(
     let _ = if lod_max == 0 {
         writeln!(
             hud.buffer,
-            "FPS: {fps:5.1} ({ema_ms:.2} ms) | View: {:.0}m (L0, r={}) | Batches: main {} / shadow {}",
+            "{fps_segment} | View: {:.0}m (L0, r={}) | Batches: main {} / shadow {}",
             sources.view_config.effective_radius_meters(),
             sources.view_config.radius_chunks,
             render.main_opaque_batches,
@@ -189,7 +194,7 @@ fn update_hud(
     } else {
         writeln!(
             hud.buffer,
-            "FPS: {fps:5.1} ({ema_ms:.2} ms) | View: {:.0}m (L0-L{lod_max}, {}, r={}) | Batches: main {} / shadow {}",
+            "{fps_segment} | View: {:.0}m (L0-L{lod_max}, {}, r={}) | Batches: main {} / shadow {}",
             sources.view_config.effective_radius_meters(),
             sources.view_config.lod_quality.label(),
             sources.view_config.radius_chunks,
@@ -309,4 +314,49 @@ fn update_hud(
         "Keys: [F3] HUD | [Tab] Wheel | [E] Bag | [C] Context | [R] Rotate | [1-8] Dock | [Esc] Pause"
     );
     text.0.clone_from(&hud.buffer);
+}
+
+#[must_use]
+fn format_fps_segment(
+    ui_ema_ms: f64,
+    three_d_disabled: bool,
+    paused_3d_ema_ms: Option<f64>,
+) -> String {
+    let ui_fps = if ui_ema_ms > 0.0 {
+        1000.0 / ui_ema_ms
+    } else {
+        0.0
+    };
+    if three_d_disabled {
+        format!("FPS: 3D   OFF / 2D {ui_fps:5.1} ({ui_ema_ms:.2} ms)")
+    } else if let Some(three_d_ms) = paused_3d_ema_ms {
+        let three_d_fps = if three_d_ms > 0.0 {
+            1000.0 / three_d_ms
+        } else {
+            0.0
+        };
+        format!("FPS: 3D {three_d_fps:5.1} / 2D {ui_fps:5.1} ({ui_ema_ms:.2} ms)")
+    } else {
+        format!("FPS: 3D {ui_fps:5.1} / 2D {ui_fps:5.1} ({ui_ema_ms:.2} ms)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hud_formats_3d_and_2d_fps_across_playing_paused_and_eco_states() {
+        let playing = format_fps_segment(6.06, false, None);
+        assert_eq!(playing, "FPS: 3D 165.0 / 2D 165.0 (6.06 ms)");
+        assert!(playing.is_ascii());
+
+        let paused_live = format_fps_segment(6.06, false, Some(33.33));
+        assert_eq!(paused_live, "FPS: 3D  30.0 / 2D 165.0 (6.06 ms)");
+        assert!(paused_live.is_ascii());
+
+        let eco = format_fps_segment(6.06, true, None);
+        assert_eq!(eco, "FPS: 3D   OFF / 2D 165.0 (6.06 ms)");
+        assert!(eco.is_ascii());
+    }
 }

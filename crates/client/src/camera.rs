@@ -56,6 +56,8 @@ pub struct RenderScalePresenter {
     pub offscreen: Option<Handle<Image>>,
     pub allocated_size: (u32, u32),
     pub last_pause_3d_render: Option<Instant>,
+    pub paused_3d_ema_ms: Option<f64>,
+    pub three_d_disabled: bool,
 }
 
 impl RenderScalePresenter {
@@ -66,8 +68,26 @@ impl RenderScalePresenter {
             offscreen: None,
             allocated_size: (0, 0),
             last_pause_3d_render: None,
+            paused_3d_ema_ms: None,
+            three_d_disabled: false,
         }
     }
+}
+
+/// 更新 `Paused + Live30Fps` 离屏 3D 刷新间隔的指数滑动平均（毫秒）。
+#[inline]
+pub(crate) fn update_paused_3d_ema(
+    prev_ema: Option<f64>,
+    prev_render: Option<Instant>,
+    now: Instant,
+) -> f64 {
+    if let Some(prev) = prev_render {
+        let dt_ms = now.saturating_duration_since(prev).as_secs_f64() * 1000.0;
+        if dt_ms > 0.0 {
+            return prev_ema.map_or(dt_ms, |ema| ema * 0.8 + dt_ms * 0.2);
+        }
+    }
+    prev_ema.unwrap_or(PAUSED_LIVE_3D_INTERVAL.as_secs_f64() * 1000.0)
 }
 
 /// 判断 `Paused + Live30Fps` 离屏 3D 背景是否需要在本帧触发一次渲染刷新。
@@ -389,6 +409,8 @@ fn sync_camera_render_pipeline_inner(params: &mut CameraPipelineParams, record_p
 
     if eco_backdrop {
         params.presenter.last_pause_3d_render = None;
+        params.presenter.paused_3d_ema_ms = None;
+        params.presenter.three_d_disabled = true;
         let release_offscreen =
             params.presenter.scale == RenderScale::Scale100 && params.presenter.offscreen.is_some();
         if let Ok((entity, mut cam, mut target, _, is_default_ui)) = params.fly_cam.single_mut() {
@@ -433,8 +455,10 @@ fn sync_camera_render_pipeline_inner(params: &mut CameraPipelineParams, record_p
         let Some(images) = params.images.as_deref_mut() else {
             return;
         };
+        params.presenter.three_d_disabled = false;
         if !paused_live_3d {
             params.presenter.last_pause_3d_render = None;
+            params.presenter.paused_3d_ema_ms = None;
         }
         let (target_w, target_h) = scaled_3d_size(window_phys, params.presenter.scale);
         let (handle, resized) =
@@ -460,6 +484,12 @@ fn sync_camera_render_pipeline_inner(params: &mut CameraPipelineParams, record_p
                     force_refresh,
                 );
                 if should_render && record_pause_render {
+                    let prev_render = params.presenter.last_pause_3d_render;
+                    params.presenter.paused_3d_ema_ms = Some(update_paused_3d_ema(
+                        params.presenter.paused_3d_ema_ms,
+                        prev_render,
+                        now,
+                    ));
                     params.presenter.last_pause_3d_render = Some(now);
                 }
                 should_render
@@ -498,6 +528,8 @@ fn sync_camera_render_pipeline_inner(params: &mut CameraPipelineParams, record_p
     }
 
     params.presenter.last_pause_3d_render = None;
+    params.presenter.paused_3d_ema_ms = None;
+    params.presenter.three_d_disabled = false;
     if let Ok((entity, mut cam, mut target, mut proj, is_default_ui)) = params.fly_cam.single_mut()
     {
         let was_inactive = !cam.is_active;
@@ -919,6 +951,39 @@ mod tests {
         assert!(presenter.offscreen.is_none());
         assert_eq!(presenter.allocated_size, (0, 0));
         assert!(presenter.last_pause_3d_render.is_none());
+        assert!(presenter.paused_3d_ema_ms.is_none());
+        assert!(!presenter.three_d_disabled);
+    }
+
+    #[test]
+    fn paused_3d_rate_telemetry_tracks_live30_eco_and_playing() {
+        let t0 = Instant::now();
+        let initial = update_paused_3d_ema(None, None, t0);
+        assert!((initial - 33.0).abs() < 1e-6);
+        let next = update_paused_3d_ema(Some(initial), Some(t0), t0 + Duration::from_millis(38));
+        assert!((next - 34.0).abs() < 1e-6);
+
+        let mut app = setup_camera_pipeline_test_app(
+            RenderScale::Scale100,
+            GameMode::Paused,
+            MenuBgMode::Live30Fps,
+            true,
+        );
+        let p = app.world().resource::<RenderScalePresenter>();
+        assert!(!p.three_d_disabled);
+        assert!(p.paused_3d_ema_ms.is_some());
+
+        app.world_mut().resource_mut::<PauseMenuState>().bg_mode = MenuBgMode::EcoOff;
+        app.update();
+        let p = app.world().resource::<RenderScalePresenter>();
+        assert!(p.three_d_disabled);
+        assert!(p.paused_3d_ema_ms.is_none());
+
+        app.world_mut().resource_mut::<PauseMenuState>().mode = GameMode::Playing;
+        app.update();
+        let p = app.world().resource::<RenderScalePresenter>();
+        assert!(!p.three_d_disabled);
+        assert!(p.paused_3d_ema_ms.is_none());
     }
 
     #[test]
