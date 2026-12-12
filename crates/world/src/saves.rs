@@ -388,6 +388,10 @@ mod tests {
             .set_modified(t_new)
             .unwrap();
 
+        // 顶层全局文件（如 settings.toml）与非世界子目录必须被 list_worlds 无报错静默忽略。
+        fs::write(root.0.join("settings.toml"), "vsync = true\n").unwrap();
+        fs::write(root.0.join("settings.toml.tmp"), "tmp").unwrap();
+
         let listed = list_worlds(&root.0);
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].dir_name, "world-1");
