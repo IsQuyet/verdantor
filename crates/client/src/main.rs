@@ -28,7 +28,9 @@ use bevy::winit::WinitSettings;
 use world::{ContentRegistry, LodQuality, MAX_LOD_LEVEL};
 
 use crate::bench::{BenchPlugin, EditBenchPlugin};
-use crate::camera::{CameraPlugin, CameraState, DEFAULT_LOOK_SENSITIVITY, ViewConfig};
+use crate::camera::{
+    CameraPlugin, CameraState, DEFAULT_LOOK_SENSITIVITY, RenderScalePresenter, ViewConfig,
+};
 use crate::dock_ui::DockUiPlugin;
 use crate::editing::{EditState, EditingPlugin};
 use crate::hud::HudPlugin;
@@ -42,7 +44,10 @@ use crate::persist::{
 use crate::player::PlayerPlugin;
 use crate::player::PlayerState;
 use crate::radial_ui::RadialUiPlugin;
-use crate::settings::{DisplayMode, SettingsPlugin, UserSettings, parse_resolution_arg};
+use crate::settings::{
+    DisplayMode, RenderScale, SettingsPlugin, UserSettings, parse_render_scale_arg,
+    parse_resolution_arg,
+};
 use crate::title::{BaseContentRegistry, SavesRoot, TitlePlugin};
 use crate::world_sync::WorldSyncPlugin;
 
@@ -60,6 +65,7 @@ struct CliOptions {
     no_hud: bool,
     vsync: Option<bool>,
     resolution: Option<(u32, u32)>,
+    render_scale: Option<RenderScale>,
 }
 
 fn parse_args() -> Result<Option<CliOptions>, String> {
@@ -84,6 +90,7 @@ where
     let mut no_hud = false;
     let mut vsync = None;
     let mut resolution = None;
+    let mut render_scale = None;
 
     let mut args = args.into_iter();
     while let Some(raw) = args.next() {
@@ -92,7 +99,7 @@ where
             "--help" | "-h" => {
                 println!(
                     "Verdantor 体素地形客户端\n\
-                     用法: verdantor [--saves-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--resolution <WxH>] [--no-hud] [--bench-scene | --bench-edit | --bench-persist] [--speed <mps>]\n\
+                     用法: verdantor [--saves-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--no-hud] [--bench-scene | --bench-edit | --bench-persist] [--speed <mps>]\n\
                      --saves-dir <dir>    覆盖多世界存档根目录（默认 ./saves）\n\
                      --pack <dir>         覆盖官方内容包目录（默认查找 ./packs/core，不存在则回退内嵌核心包）\n\
                      --texture-size <px>  覆盖 PBR Texture2DArray 贴图边长（像素，默认自适应贴图尺寸，上限 1024）\n\
@@ -101,6 +108,7 @@ where
                      --lod-quality <tier> LOD 像素细分质量档位（low | med | high，默认 med）\n\
                      --vsync <on|off>     垂直同步开关（交互默认 on，--bench-* 默认 off）\n\
                      --resolution <WxH>   覆盖窗口物理分辨率（例如 1280x720、1920x1080、2560x1440；交互与基准均生效）\n\
+                     --render-scale <pct> 覆盖 3D 渲染缩放比例（50 | 75 | 85 | 100，支持 % 后缀；交互与基准均生效）\n\
                      --no-hud             启动时默认隐藏调试 HUD（仍可按 F3 切换显隐）\n\
                      --bench-scene        运行固定路线真实 GPU 基准并输出结构化报告\n\
                      --bench-edit         运行真机 GPU 编辑端到端延迟与砖墙合批基准\n\
@@ -156,6 +164,12 @@ where
                     );
                 };
                 resolution = Some(parse_resolution_arg(val.as_ref())?);
+            }
+            "--render-scale" => {
+                let Some(val) = args.next() else {
+                    return Err("--render-scale 缺少缩放参数（应为 50、75、85 或 100）".to_owned());
+                };
+                render_scale = Some(parse_render_scale_arg(val.as_ref())?);
             }
             "--bench-scene" => {
                 bench_scene = true;
@@ -245,6 +259,7 @@ where
         no_hud,
         vsync,
         resolution,
+        render_scale,
     }))
 }
 
@@ -312,6 +327,7 @@ struct ResolvedInteractiveStartup {
     window_mode: WindowMode,
     window_resolution: WindowResolution,
     window_position: WindowPosition,
+    window_visible: bool,
 }
 
 fn resolve_interactive_startup(
@@ -330,6 +346,7 @@ fn resolve_interactive_startup(
         display_mode,
         window_width: target_w,
         window_height: target_h,
+        render_scale: opts.render_scale.unwrap_or(disk.render_scale),
         vsync: effective_vsync,
         menu_bg_mode: disk.menu_bg_mode,
         sensitivity_scale: disk.sensitivity_scale,
@@ -339,18 +356,19 @@ fn resolve_interactive_startup(
         lod_quality,
     }
     .clamped();
-    let window_mode = match display_mode {
-        DisplayMode::Windowed => WindowMode::Windowed,
-        DisplayMode::Borderless => WindowMode::BorderlessFullscreen(MonitorSelection::Primary),
+    let (window_mode, window_position, window_visible) = match display_mode {
+        // Windowed 模式首帧先隐藏，待 PostStartup 按显示器安全尺寸与物理像素居中后再显现，避免闪窗。
+        DisplayMode::Windowed => (WindowMode::Windowed, WindowPosition::Automatic, false),
+        DisplayMode::Borderless => (
+            WindowMode::BorderlessFullscreen(MonitorSelection::Primary),
+            WindowPosition::Automatic,
+            true,
+        ),
     };
     let window_resolution = WindowResolution::new(
         effective.window_width.min(1280),
         effective.window_height.min(720),
     );
-    let window_position = match display_mode {
-        DisplayMode::Windowed => WindowPosition::Centered(MonitorSelection::Primary),
-        DisplayMode::Borderless => WindowPosition::Automatic,
-    };
     ResolvedInteractiveStartup {
         effective,
         view_lod_max,
@@ -358,6 +376,7 @@ fn resolve_interactive_startup(
         window_mode,
         window_resolution,
         window_position,
+        window_visible,
     }
 }
 
@@ -412,15 +431,18 @@ fn main() -> ExitCode {
         interactive_settings,
         lod_max,
         lod_quality,
+        render_scale,
         present_mode,
         window_mode,
         resolution,
         window_position,
+        window_visible,
         winit_settings,
         cam_state,
     ) = if is_bench {
         let lod_max = opts.lod_max.unwrap_or(MAX_LOD_LEVEL);
         let lod_quality = opts.lod_quality.unwrap_or(LodQuality::Medium);
+        let render_scale = opts.render_scale.unwrap_or_default();
         let present_mode = resolve_present_mode(opts.vsync, true);
         let (bench_w, bench_h) = opts.resolution.unwrap_or((1280, 720));
         let resolution = WindowResolution::new(bench_w, bench_h).with_scale_factor_override(1.0);
@@ -428,10 +450,12 @@ fn main() -> ExitCode {
             None,
             lod_max,
             lod_quality,
+            render_scale,
             present_mode,
             WindowMode::Windowed,
             resolution,
             WindowPosition::Automatic,
+            true,
             winit_settings_for_start(true),
             CameraState::new(false),
         )
@@ -445,14 +469,17 @@ fn main() -> ExitCode {
         let winit_settings =
             interactive_winit_settings(GameMode::Title, resolved.effective.menu_bg_mode);
         let lod_quality = resolved.effective.lod_quality;
+        let render_scale = resolved.effective.render_scale;
         (
             Some(resolved.effective),
             resolved.view_lod_max,
             lod_quality,
+            render_scale,
             resolved.present_mode,
             resolved.window_mode,
             resolved.window_resolution,
             resolved.window_position,
+            resolved.window_visible,
             winit_settings,
             cam_state,
         )
@@ -472,12 +499,14 @@ fn main() -> ExitCode {
             position: window_position,
             resolution,
             present_mode,
+            visible: window_visible,
             desired_maximum_frame_latency: desired_frame_latency_for_mode(is_bench),
             ..default()
         }),
         ..default()
     }))
     .insert_resource(winit_settings)
+    .insert_resource(RenderScalePresenter::new(render_scale))
     .insert_resource(ClearColor(Color::srgb(0.54, 0.73, 0.90)))
     .insert_resource(GlobalAmbientLight {
         brightness: 260.0,
@@ -687,6 +716,28 @@ mod tests {
             );
         }
         assert!(parse_args_from(["--resolution"]).is_err());
+
+        // --render-scale 解析合法与非法用例。
+        for (arg, expected) in [
+            ("50", RenderScale::Scale50),
+            ("75", RenderScale::Scale75),
+            ("85", RenderScale::Scale85),
+            ("100", RenderScale::Scale100),
+            ("50%", RenderScale::Scale50),
+            ("75%", RenderScale::Scale75),
+            ("85%", RenderScale::Scale85),
+            ("100%", RenderScale::Scale100),
+        ] {
+            let parsed = parse_args_from(["--render-scale", arg]).unwrap().unwrap();
+            assert_eq!(parsed.render_scale, Some(expected));
+        }
+        for bad in ["", "0", "40", "60", "90", "110", "75%%", "abc"] {
+            assert!(
+                parse_args_from(["--render-scale", bad]).is_err(),
+                "must reject render_scale '{bad}'"
+            );
+        }
+        assert!(parse_args_from(["--render-scale"]).is_err());
     }
 
     #[test]
@@ -695,6 +746,7 @@ mod tests {
             display_mode: DisplayMode::Borderless,
             window_width: 1600,
             window_height: 900,
+            render_scale: RenderScale::Scale85,
             vsync: false,
             menu_bg_mode: MenuBgMode::EcoOff,
             sensitivity_scale: 1.5,
@@ -702,21 +754,24 @@ mod tests {
             lod_quality: LodQuality::Low,
         };
 
-        // 无 CLI 覆盖时沿用 settings.toml。
+        // 无 CLI 覆盖时沿用 settings.toml；Borderless 默认直接 visible=true。
         let no_cli = parse_args_from([] as [&str; 0]).unwrap().unwrap();
         let from_disk = resolve_interactive_startup(&no_cli, &disk);
         assert_eq!(from_disk.effective, disk);
         assert_eq!(from_disk.present_mode, PresentMode::AutoNoVsync);
         assert_eq!(from_disk.view_lod_max, 2);
+        assert!(from_disk.window_visible);
         assert_eq!(
             from_disk.window_mode,
             WindowMode::BorderlessFullscreen(MonitorSelection::Primary)
         );
 
-        // 传入 CLI 参数时严格覆盖 settings.toml。
+        // 传入 CLI 参数时严格覆盖 settings.toml；Windowed 启动先 visible=false 防闪窗。
         let with_cli = parse_args_from([
             "--resolution",
             "2560X1334",
+            "--render-scale",
+            "75%",
             "--vsync",
             "on",
             "--lod-max",
@@ -728,6 +783,7 @@ mod tests {
         .unwrap();
         let overridden = resolve_interactive_startup(&with_cli, &disk);
         assert_eq!(overridden.effective.display_mode, DisplayMode::Windowed);
+        assert_eq!(overridden.effective.render_scale, RenderScale::Scale75);
         assert_eq!(
             (
                 overridden.effective.window_width,
@@ -740,6 +796,7 @@ mod tests {
         assert_eq!(overridden.view_lod_max, 0);
         assert_eq!(overridden.effective.lod_quality, LodQuality::High);
         assert_eq!(overridden.window_mode, WindowMode::Windowed);
+        assert!(!overridden.window_visible);
     }
 
     #[test]

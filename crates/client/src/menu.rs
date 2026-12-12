@@ -1,10 +1,8 @@
 use std::time::{Duration, Instant};
 
 use bevy::app::{AppExit, OnAppExitSystems};
-use bevy::camera::ClearColorConfig;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use bevy::render::view::Msaa;
 use bevy::text::FontSize;
 use bevy::ui::RelativeCursorPosition;
 use bevy::window::{
@@ -15,19 +13,19 @@ use world::serde::{Deserialize, Serialize};
 use world::{LodQuality, PlayMode};
 
 use crate::camera::{
-    CameraState, ClientStep, DEFAULT_LOOK_SENSITIVITY, FlyCamera, ViewConfig, apply_cursor_lock,
+    CameraState, ClientStep, DEFAULT_LOOK_SENSITIVITY, FlyCamera, RenderScalePresenter, ViewConfig,
+    apply_cursor_lock,
 };
 use crate::inventory_ui::{PlayerInventory, set_play_mode};
 use crate::player::PlayerState;
 use crate::settings::{
-    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, DisplayMode, SettingsState,
-    apply_cycle_resolution, apply_display_mode_toggle, current_monitor_physical_size,
-    display_mode_from_window, format_resolution_label,
+    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, DisplayMode, RenderScale, SettingsState,
+    apply_display_mode_toggle, current_monitor_physical_size, display_mode_from_window,
+    format_render_scale_label,
 };
 use crate::world_sync::StreamerHost;
 
 pub(crate) const OVERLAY_BG: Color = Color::srgba(0.03, 0.05, 0.09, 0.64);
-pub(crate) const BACKDROP_BG: Color = Color::srgb(0.06, 0.09, 0.14);
 pub(crate) const CARD_BG: Color = Color::srgba(0.08, 0.11, 0.16, 0.94);
 pub(crate) const CARD_BORDER: Color = Color::srgba(0.32, 0.45, 0.62, 0.78);
 pub(crate) const ROW_BG: Color = Color::srgba(0.11, 0.15, 0.21, 0.85);
@@ -87,9 +85,6 @@ pub(crate) enum ButtonTone {
     Accent,
     Danger,
 }
-
-#[derive(Component)]
-pub struct PauseBackdropCamera;
 
 #[derive(Resource, Default)]
 pub(crate) struct TitleAvailable;
@@ -373,7 +368,7 @@ pub(crate) enum MenuAction {
     SaveAndQuit,
     TogglePlayMode,
     ToggleDisplayMode,
-    CycleResolution,
+    CycleRenderScale,
     ToggleVsync,
     ToggleMenuBg,
     SensitivityDown,
@@ -404,7 +399,7 @@ enum MenuTextSlot {
     Subtitle,
     PlayMode,
     DisplayMode,
-    Resolution,
+    RenderScale,
     Vsync,
     MenuBg,
     Sensitivity,
@@ -462,27 +457,27 @@ fn spawn_pause_menu(
     mut commands: Commands,
     view_config: Res<ViewConfig>,
     menu: Res<PauseMenuState>,
+    render_scale: Option<Res<RenderScalePresenter>>,
     primary: Query<&Window, With<PrimaryWindow>>,
 ) {
-    let (vsync_on, initially_unfocused, init_display, init_res_label) = match primary.single() {
+    let cur_scale = render_scale
+        .as_deref()
+        .map_or(RenderScale::Scale100, |p| p.scale);
+    let (vsync_on, initially_unfocused, init_display, init_scale_label) = match primary.single() {
         Ok(w) => {
             let mode = display_mode_from_window(w);
             (
                 w.present_mode == PresentMode::AutoVsync,
                 !w.focused,
                 mode,
-                format_resolution_label(mode, (w.physical_width(), w.physical_height()), None),
+                format_render_scale_label(cur_scale, (w.physical_width(), w.physical_height())),
             )
         }
         Err(_) => (
             false,
             false,
-            DisplayMode::Windowed,
-            format_resolution_label(
-                DisplayMode::Windowed,
-                (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
-                None,
-            ),
+            DisplayMode::Borderless,
+            format_render_scale_label(cur_scale, (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)),
         ),
     };
     let (title, subtitle, subtitle_color) = if initially_unfocused {
@@ -498,18 +493,6 @@ fn spawn_pause_menu(
             TEXT_MUTED,
         )
     };
-
-    commands.spawn((
-        PauseBackdropCamera,
-        Camera2d,
-        Msaa::Off,
-        Camera {
-            order: 1,
-            is_active: false,
-            clear_color: ClearColorConfig::Custom(BACKDROP_BG),
-            ..default()
-        },
-    ));
 
     let active_page = menu.active_page();
     let show_overlay = matches!(active_page, Some(UiPage::PauseMain | UiPage::Settings));
@@ -695,14 +678,14 @@ fn spawn_pause_menu(
                         );
                     });
 
-                    // Physical resolution row
-                    spawn_setting_row(settings, "Resolution", |row| {
+                    // Render Scale row
+                    spawn_setting_row(settings, "Render Scale", |row| {
                         spawn_compact_button(
                             row,
-                            &init_res_label,
-                            MenuAction::CycleResolution,
-                            Val::Px(152.0),
-                            MenuTextSlot::Resolution,
+                            &init_scale_label,
+                            MenuAction::CycleRenderScale,
+                            Val::Px(176.0),
+                            MenuTextSlot::RenderScale,
                         );
                     });
 
@@ -993,26 +976,6 @@ struct MenuNodes<'w, 's> {
     play_mode_row: PlayModeRowQuery<'w, 's>,
 }
 
-type FlyCameraQuery<'w, 's> = Query<
-    'w,
-    's,
-    (Entity, &'static mut Camera, Has<IsDefaultUiCamera>),
-    (With<FlyCamera>, Without<PauseBackdropCamera>),
->;
-type BackdropCameraQuery<'w, 's> = Query<
-    'w,
-    's,
-    (Entity, &'static mut Camera, Has<IsDefaultUiCamera>),
-    (With<PauseBackdropCamera>, Without<FlyCamera>),
->;
-
-#[derive(SystemParam)]
-struct RuntimeModeTargets<'w, 's> {
-    winit_settings: ResMut<'w, WinitSettings>,
-    fly_cam: FlyCameraQuery<'w, 's>,
-    backdrop_cam: BackdropCameraQuery<'w, 's>,
-}
-
 #[inline]
 const fn menu_action_visible(
     page: UiPage,
@@ -1026,7 +989,7 @@ const fn menu_action_visible(
             MenuAction::Resume | MenuAction::OpenSettings | MenuAction::SaveAndQuit => true,
             MenuAction::TogglePlayMode
             | MenuAction::ToggleDisplayMode
-            | MenuAction::CycleResolution
+            | MenuAction::CycleRenderScale
             | MenuAction::ToggleVsync
             | MenuAction::ToggleMenuBg
             | MenuAction::SensitivityDown
@@ -1038,7 +1001,7 @@ const fn menu_action_visible(
         UiPage::Settings => match action {
             MenuAction::TogglePlayMode => has_active_world,
             MenuAction::ToggleDisplayMode
-            | MenuAction::CycleResolution
+            | MenuAction::CycleRenderScale
             | MenuAction::ToggleVsync
             | MenuAction::ToggleMenuBg
             | MenuAction::SensitivityDown
@@ -1060,15 +1023,14 @@ const fn menu_action_visible(
 }
 
 fn sync_initial_runtime_mode(
-    mut commands: Commands,
     cam_state: Res<CameraState>,
     menu: Res<PauseMenuState>,
-    mut targets: RuntimeModeTargets,
+    mut winit_settings: ResMut<WinitSettings>,
 ) {
     if !cam_state.interactive {
         return;
     }
-    sync_camera_and_winit_mode(&mut commands, &menu, &mut targets);
+    sync_winit_update_mode(&menu, &mut winit_settings);
 }
 
 #[derive(SystemParam)]
@@ -1088,6 +1050,7 @@ struct MenuActionTargets<'w, 's> {
     >,
     monitors: Query<'w, 's, (Entity, &'static Monitor, Has<PrimaryMonitor>)>,
     settings: Option<ResMut<'w, SettingsState>>,
+    render_scale: Option<ResMut<'w, RenderScalePresenter>>,
     fallback_windowed_size: Local<'s, Option<(u32, u32)>>,
 }
 
@@ -1208,19 +1171,18 @@ fn drive_pause_menu(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "菜单同步系统在 Title、Inventory 与 Menu 均完成后统一收敛相机、帧率策略、光标锁与 UI 显隐"
+    reason = "菜单同步系统在 Title、Inventory 与 Menu 均完成后统一收敛帧率策略、光标锁与 UI 显隐"
 )]
 fn sync_menu_runtime(
-    mut commands: Commands,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     menu: Res<PauseMenuState>,
     mut last_route_key: Local<Option<(Option<UiPage>, u64)>>,
     mut cam_state: ResMut<CameraState>,
     view_config: Res<ViewConfig>,
+    render_scale: Option<Res<RenderScalePresenter>>,
     inventory: Option<Res<PlayerInventory>>,
-    mut primary: Query<(&mut Window, &mut CursorOptions, Option<&OnMonitor>), With<PrimaryWindow>>,
-    monitors: Query<(Entity, &Monitor, Has<PrimaryMonitor>)>,
-    mut targets: RuntimeModeTargets,
+    mut primary: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
+    mut winit_settings: ResMut<WinitSettings>,
     mut nodes: MenuNodes,
     mut texts: Query<(&MenuTextSlot, &mut Text, &mut TextColor)>,
     title_available: Option<Res<TitleAvailable>>,
@@ -1234,7 +1196,7 @@ fn sync_menu_runtime(
     let route_changed = *last_route_key != Some(route_key);
     *last_route_key = Some(route_key);
 
-    sync_camera_and_winit_mode(&mut commands, &menu, &mut targets);
+    sync_winit_update_mode(&menu, &mut winit_settings);
 
     let should_lock = menu.mode == GameMode::Playing && !menu.window_unfocused;
     cam_state.cursor_locked = should_lock;
@@ -1244,21 +1206,23 @@ fn sync_menu_runtime(
     let play_mode = inventory
         .as_deref()
         .map_or(PlayMode::Survival, |inv| inv.profile.play_mode);
-    if let Ok((window, mut cursor_options, on_monitor)) = primary.single_mut() {
+    let cur_scale = render_scale
+        .as_deref()
+        .map_or(RenderScale::Scale100, |p| p.scale);
+    if let Ok((window, mut cursor_options)) = primary.single_mut() {
         apply_cursor_lock(&mut cursor_options, should_lock);
         let display_mode = display_mode_from_window(&window);
-        let monitor_size = current_monitor_physical_size(on_monitor, &monitors);
-        let res_label = format_resolution_label(
-            display_mode,
+        let scale_label = format_render_scale_label(
+            cur_scale,
             (window.physical_width(), window.physical_height()),
-            monitor_size,
         );
         sync_menu_ui(
             &menu,
             &view_config,
             play_mode,
             display_mode,
-            &res_label,
+            cur_scale,
+            &scale_label,
             window.present_mode == PresentMode::AutoVsync,
             visual_left_held,
             can_return_title,
@@ -1270,47 +1234,14 @@ fn sync_menu_runtime(
     }
 }
 
-fn sync_camera_and_winit_mode(
-    commands: &mut Commands,
-    menu: &PauseMenuState,
-    targets: &mut RuntimeModeTargets,
-) {
+fn sync_winit_update_mode(menu: &PauseMenuState, winit_settings: &mut WinitSettings) {
     let target_focused = interactive_focused_update_mode(menu.mode, menu.bg_mode);
     let target_unfocused = interactive_unfocused_for(menu.mode, menu.bg_mode);
-    if targets.winit_settings.focused_mode != target_focused {
-        targets.winit_settings.focused_mode = target_focused;
+    if winit_settings.focused_mode != target_focused {
+        winit_settings.focused_mode = target_focused;
     }
-    if targets.winit_settings.unfocused_mode != target_unfocused {
-        targets.winit_settings.unfocused_mode = target_unfocused;
-    }
-
-    let eco_backdrop = menu.mode == GameMode::Title
-        || (menu.mode == GameMode::Paused && menu.bg_mode == MenuBgMode::EcoOff);
-    if let Ok((entity, mut cam, is_default_ui)) = targets.fly_cam.single_mut() {
-        let want_active = !eco_backdrop;
-        if cam.is_active != want_active {
-            cam.is_active = want_active;
-        }
-        if is_default_ui != want_active {
-            if want_active {
-                commands.entity(entity).insert(IsDefaultUiCamera);
-            } else {
-                commands.entity(entity).remove::<IsDefaultUiCamera>();
-            }
-        }
-    }
-    if let Ok((entity, mut cam, is_default_ui)) = targets.backdrop_cam.single_mut() {
-        let want_active = eco_backdrop;
-        if cam.is_active != want_active {
-            cam.is_active = want_active;
-        }
-        if is_default_ui != want_active {
-            if want_active {
-                commands.entity(entity).insert(IsDefaultUiCamera);
-            } else {
-                commands.entity(entity).remove::<IsDefaultUiCamera>();
-            }
-        }
+    if winit_settings.unfocused_mode != target_unfocused {
+        winit_settings.unfocused_mode = target_unfocused;
     }
 }
 
@@ -1397,16 +1328,21 @@ fn apply_menu_action(
                 );
             }
         }
-        (Some(UiPage::Settings), MenuAction::CycleResolution) => {
-            if let Ok((mut window, _, on_monitor)) = targets.primary.single_mut() {
-                let monitor_size = current_monitor_physical_size(on_monitor, &targets.monitors);
-                let _ = apply_cycle_resolution(
-                    &mut window,
-                    monitor_size,
-                    targets.settings.as_deref_mut(),
-                    fallback,
-                );
+        (Some(UiPage::Settings), MenuAction::CycleRenderScale) => {
+            let cur_scale = targets
+                .render_scale
+                .as_deref()
+                .map(|p| p.scale)
+                .or_else(|| targets.settings.as_deref().map(|s| s.settings.render_scale))
+                .unwrap_or_default();
+            let next_scale = cur_scale.next();
+            if let Some(presenter) = targets.render_scale.as_deref_mut() {
+                presenter.scale = next_scale;
             }
+            if let Some(state) = targets.settings.as_deref_mut() {
+                state.settings.render_scale = next_scale;
+            }
+            persist_non_display_setting = true;
         }
         (Some(UiPage::Settings), MenuAction::ToggleVsync) => {
             if let Ok((mut window, _, _)) = targets.primary.single_mut() {
@@ -1471,7 +1407,8 @@ fn sync_menu_ui(
     view_config: &ViewConfig,
     play_mode: PlayMode,
     display_mode: DisplayMode,
-    resolution_label: &str,
+    render_scale: RenderScale,
+    render_scale_label: &str,
     vsync_on: bool,
     left_held: bool,
     can_return_title: bool,
@@ -1515,14 +1452,16 @@ fn sync_menu_ui(
         if !show_overlay {
             continue;
         }
-        let disabled_res = btn.0 == MenuAction::CycleResolution && is_borderless;
-        let hovered = visible && !disabled_res && rel_cursor.cursor_over;
+        let hovered = visible && rel_cursor.cursor_over;
         let pressed = hovered && left_held;
         let tone = match btn.0 {
             MenuAction::SaveAndQuit => ButtonTone::Danger,
             MenuAction::Resume => ButtonTone::Accent,
             MenuAction::TogglePlayMode if play_mode == PlayMode::Creative => ButtonTone::Accent,
             MenuAction::ToggleDisplayMode if is_borderless => ButtonTone::Accent,
+            MenuAction::CycleRenderScale if render_scale != RenderScale::Scale100 => {
+                ButtonTone::Accent
+            }
             MenuAction::ToggleVsync if vsync_on => ButtonTone::Accent,
             MenuAction::ToggleMenuBg if menu.bg_mode == MenuBgMode::EcoOff => ButtonTone::Accent,
             MenuAction::ViewDistance(lod) if view_config.lod_max == lod => ButtonTone::Accent,
@@ -1579,15 +1518,10 @@ fn sync_menu_ui(
             MenuTextSlot::DisplayMode if active_page == Some(UiPage::Settings) => {
                 set_text(&mut text, display_mode.label());
             }
-            MenuTextSlot::Resolution if active_page == Some(UiPage::Settings) => {
-                set_text(&mut text, resolution_label);
-                let target_color = if is_borderless {
-                    TEXT_MUTED
-                } else {
-                    TEXT_PRIMARY
-                };
-                if color.0 != target_color {
-                    color.0 = target_color;
+            MenuTextSlot::RenderScale if active_page == Some(UiPage::Settings) => {
+                set_text(&mut text, render_scale_label);
+                if color.0 != TEXT_PRIMARY {
+                    color.0 = TEXT_PRIMARY;
                 }
             }
             MenuTextSlot::Vsync if active_page == Some(UiPage::Settings) => {
@@ -1714,7 +1648,7 @@ mod tests {
     use world::{ContentRegistry, TerrainConfig, TerrainGenerator, WorldStorage, WorldStreamer};
 
     use super::*;
-    use crate::camera::{CameraPlugin, FlyCamera};
+    use crate::camera::{CameraPlugin, FlyCamera, PauseBackdropCamera};
     use crate::editing::{CrosshairRoot, EditState, EditingPlugin};
     use crate::hud::HudPlugin;
     use crate::material::{SharedTerrainMaterial, TerrainMaterial};
@@ -1734,6 +1668,7 @@ mod tests {
             .init_resource::<AccumulatedMouseMotion>()
             .init_resource::<Time>()
             .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<Image>>()
             .init_resource::<Assets<TerrainMaterial>>()
             .insert_resource(gizmo_store)
             .init_resource::<GizmoStorage<DefaultGizmoConfigGroup, ()>>()
@@ -2472,6 +2407,120 @@ mod tests {
     }
 
     #[test]
+    fn scaled_render_pipeline_ui_camera_uniqueness_across_all_modes() {
+        use bevy::camera::RenderTarget;
+        use bevy::window::WindowRef;
+
+        use crate::camera::RenderScaleViewportNode;
+
+        let (mut app, _) = setup_interactive_test_app(PresentMode::AutoVsync, None);
+        app.insert_resource(SharedRenderTelemetry(Arc::new(RenderTelemetry::default())));
+        app.insert_resource(RenderScalePresenter::new(RenderScale::Scale75));
+        app.add_plugins(HudPlugin { enabled: true });
+        attach_ui_target_propagation(&mut app);
+        app.update();
+
+        let assert_scaled_state = |app: &mut App, expect_live_3d: bool, expected_3d: (u32, u32)| {
+            let world = app.world_mut();
+            let mut fly_q = world.query_filtered::<(Entity, &Camera, &RenderTarget, Has<IsDefaultUiCamera>), (
+                With<FlyCamera>,
+                Without<PauseBackdropCamera>,
+            )>();
+            let (fly_active, fly_is_img, fly_default) = {
+                let (_, cam, target, d) = fly_q.single(world).unwrap();
+                (cam.is_active, target.as_image().cloned(), d)
+            };
+
+            let mut backdrop_q = world.query_filtered::<(Entity, &Camera, Has<IsDefaultUiCamera>), (
+                With<PauseBackdropCamera>,
+                Without<FlyCamera>,
+            )>();
+            let (backdrop_entity, backdrop_active, backdrop_default) = {
+                let (e, cam, d) = backdrop_q.single(world).unwrap();
+                (e, cam.is_active, d)
+            };
+
+            assert_eq!(fly_active, expect_live_3d);
+            assert!(!fly_default);
+            assert!(backdrop_active);
+            assert!(backdrop_default);
+            assert_eq!(
+                world
+                    .query_filtered::<Entity, (With<Camera>, With<IsDefaultUiCamera>)>()
+                    .iter(world)
+                    .count(),
+                1
+            );
+
+            let (vp_img, vp_display, vp_vis) = {
+                let mut vp_q = world.query_filtered::<(&ImageNode, &Node, &Visibility), With<RenderScaleViewportNode>>();
+                let (img, node, vis) = vp_q.single(world).unwrap();
+                (img.image.clone(), node.display, *vis)
+            };
+
+            if expect_live_3d {
+                let handle = fly_is_img.expect("live scaled 3D must target offscreen image");
+                assert_eq!(vp_img, handle);
+                assert_eq!(vp_display, Display::Flex);
+                assert_eq!(vp_vis, Visibility::Visible);
+                let img = world.resource::<Assets<Image>>().get(&handle).unwrap();
+                assert_eq!((img.width(), img.height()), expected_3d);
+            } else {
+                assert_eq!(vp_display, Display::None);
+                assert_eq!(vp_vis, Visibility::Hidden);
+            }
+
+            let overlay_cam = world
+                .query_filtered::<&ComputedUiTargetCamera, With<PauseMenuOverlay>>()
+                .single(world)
+                .unwrap()
+                .get();
+            assert_eq!(overlay_cam, Some(backdrop_entity));
+        };
+
+        // 1. Paused(Live30Fps) @ 75% (1280x720 -> 960x540)
+        assert_scaled_state(&mut app, true, (960, 540));
+
+        // 2. Playing @ 75%
+        click_menu_button(&mut app, MenuAction::Resume);
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Playing
+        );
+        assert_scaled_state(&mut app, true, (960, 540));
+
+        // 3. Paused(EcoOff) @ 75% -> 隐藏离屏 ImageNode，仅保留 PauseBackdropCamera
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        click_menu_button(&mut app, MenuAction::OpenSettings);
+        click_menu_button(&mut app, MenuAction::ToggleMenuBg);
+        assert_scaled_state(&mut app, false, (960, 540));
+
+        // 4. Title @ 75% -> 同样隐藏离屏 ImageNode，保持唯一 PauseBackdropCamera
+        app.world_mut().resource_mut::<PauseMenuState>().mode = GameMode::Title;
+        app.update();
+        assert_scaled_state(&mut app, false, (960, 540));
+
+        // 5. 切回 100% Playing -> 恢复 RenderTarget::Window(Primary) 并释放离屏纹理
+        app.world_mut().resource_mut::<PauseMenuState>().mode = GameMode::Playing;
+        app.world_mut().resource_mut::<RenderScalePresenter>().scale = RenderScale::Scale100;
+        app.update();
+        assert_single_active_ui_camera(&mut app, false);
+        let world = app.world_mut();
+        let target = world
+            .query_filtered::<&RenderTarget, With<FlyCamera>>()
+            .single(world)
+            .unwrap();
+        assert!(matches!(target, RenderTarget::Window(WindowRef::Primary)));
+        assert!(world.resource::<RenderScalePresenter>().offscreen.is_none());
+    }
+
+    #[test]
     fn pause_frame_pacer_caps_modal_redraws_and_resets_immediately_on_resume() {
         let mut pacer = PauseFramePacer::default();
         let t0 = Instant::now();
@@ -2506,7 +2555,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_ui_display_resolution_auto_saves_and_uses_pure_ascii() {
+    fn settings_ui_display_and_render_scale_auto_save_and_uses_pure_ascii() {
         use bevy::window::{MonitorSelection, WindowMode};
 
         use crate::settings::{SETTINGS_FILE_NAME, SettingsPlugin, UserSettings};
@@ -2515,8 +2564,10 @@ mod tests {
         let (mut app, window_entity) = setup_interactive_test_app(PresentMode::AutoVsync, None);
         app.add_plugins(SettingsPlugin {
             initial: UserSettings {
-                window_width: 1280,
-                window_height: 720,
+                display_mode: DisplayMode::Borderless,
+                window_width: 1600,
+                window_height: 900,
+                render_scale: RenderScale::Scale100,
                 ..UserSettings::default()
             },
             saves_root: saves_dir.path().to_path_buf(),
@@ -2537,9 +2588,13 @@ mod tests {
                 },
             ))
             .id();
-        app.world_mut()
-            .entity_mut(window_entity)
-            .insert(OnMonitor(mon_entity));
+        {
+            let mut win_ent = app.world_mut().entity_mut(window_entity);
+            win_ent.insert(OnMonitor(mon_entity));
+            let mut win = win_ent.get_mut::<Window>().unwrap();
+            win.mode = WindowMode::BorderlessFullscreen(MonitorSelection::Primary);
+            win.resolution.set_physical_resolution(2560, 1440);
+        }
         app.update();
 
         // 打开 Settings 前尚未改动设置，不得落盘 settings.toml。
@@ -2568,58 +2623,36 @@ mod tests {
                 .unwrap()
         };
 
-        assert_eq!(slot_text(&mut app, MenuTextSlot::DisplayMode).0, "Windowed");
-        assert_eq!(slot_text(&mut app, MenuTextSlot::Resolution).0, "1280x720");
-
-        // 点击 Resolution 在 2560x1440 屏上循环至 1600x900，并自动保存 settings.toml。
-        click_menu_button(&mut app, MenuAction::CycleResolution);
-        assert_eq!(slot_text(&mut app, MenuTextSlot::Resolution).0, "1600x900");
-        assert_eq!(
-            app.world()
-                .entity(window_entity)
-                .get::<Window>()
-                .unwrap()
-                .physical_size(),
-            UVec2::new(1600, 900)
-        );
-        let saved_res = UserSettings::load_or_default(saves_dir.path());
-        assert_eq!(
-            (saved_res.window_width, saved_res.window_height),
-            (1600, 900)
-        );
-
-        // 切换 Display -> Borderless：显示 Native 2560x1440 (muted)，点击 Resolution 为无害空操作。
-        click_menu_button(&mut app, MenuAction::ToggleDisplayMode);
-        assert_eq!(
-            app.world()
-                .entity(window_entity)
-                .get::<Window>()
-                .unwrap()
-                .mode,
-            WindowMode::BorderlessFullscreen(MonitorSelection::Current)
-        );
         assert_eq!(
             slot_text(&mut app, MenuTextSlot::DisplayMode).0,
             "Borderless"
         );
-        let (res_label, res_color) = slot_text(&mut app, MenuTextSlot::Resolution);
-        assert_eq!(res_label, "Native 2560x1440");
-        assert_eq!(res_color, TEXT_MUTED);
-
-        click_menu_button(&mut app, MenuAction::CycleResolution);
         assert_eq!(
-            UserSettings::load_or_default(saves_dir.path()).display_mode,
-            DisplayMode::Borderless
-        );
-        assert_eq!(
-            (
-                UserSettings::load_or_default(saves_dir.path()).window_width,
-                UserSettings::load_or_default(saves_dir.path()).window_height
-            ),
-            (1600, 900)
+            slot_text(&mut app, MenuTextSlot::RenderScale),
+            ("100% (2560x1440)".to_owned(), TEXT_PRIMARY)
         );
 
-        // 切回 Windowed：恢复 1600x900，再改动其他设置（VSync/灵敏度/视距/质量/背景）并校验持久化。
+        // Borderless 下点击 Render Scale（100% -> 85% -> 75% -> 50%），实时更新并落盘 settings.toml。
+        click_menu_button(&mut app, MenuAction::CycleRenderScale);
+        assert_eq!(
+            slot_text(&mut app, MenuTextSlot::RenderScale).0,
+            "85% (2176x1224)"
+        );
+        click_menu_button(&mut app, MenuAction::CycleRenderScale);
+        assert_eq!(
+            slot_text(&mut app, MenuTextSlot::RenderScale).0,
+            "75% (1920x1080)"
+        );
+        assert_eq!(
+            app.world().resource::<RenderScalePresenter>().scale,
+            RenderScale::Scale75
+        );
+        assert_eq!(
+            UserSettings::load_or_default(saves_dir.path()).render_scale,
+            RenderScale::Scale75
+        );
+
+        // 切换 Display -> Windowed：恢复安全/记忆窗口尺寸 1600x900，Render Scale 显示新基准下 75% (1200x676) 且仍可点击。
         click_menu_button(&mut app, MenuAction::ToggleDisplayMode);
         assert_eq!(
             app.world()
@@ -2637,6 +2670,22 @@ mod tests {
                 .physical_size(),
             UVec2::new(1600, 900)
         );
+        assert_eq!(slot_text(&mut app, MenuTextSlot::DisplayMode).0, "Windowed");
+        assert_eq!(
+            slot_text(&mut app, MenuTextSlot::RenderScale),
+            ("75% (1200x676)".to_owned(), TEXT_PRIMARY)
+        );
+
+        click_menu_button(&mut app, MenuAction::CycleRenderScale);
+        assert_eq!(
+            slot_text(&mut app, MenuTextSlot::RenderScale).0,
+            "50% (800x450)"
+        );
+        click_menu_button(&mut app, MenuAction::CycleRenderScale);
+        assert_eq!(
+            slot_text(&mut app, MenuTextSlot::RenderScale).0,
+            "100% (1600x900)"
+        );
 
         click_menu_button(&mut app, MenuAction::ToggleVsync);
         click_menu_button(&mut app, MenuAction::ToggleMenuBg);
@@ -2646,6 +2695,7 @@ mod tests {
 
         let final_saved = UserSettings::load_or_default(saves_dir.path());
         assert_eq!(final_saved.display_mode, DisplayMode::Windowed);
+        assert_eq!(final_saved.render_scale, RenderScale::Scale100);
         assert_eq!(
             (final_saved.window_width, final_saved.window_height),
             (1600, 900)
