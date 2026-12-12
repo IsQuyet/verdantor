@@ -1,7 +1,10 @@
+use std::time::{Duration, Instant};
+
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{CameraUpdateSystems, ClearColorConfig, RenderTarget, ShadowLodOrigin};
 use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::ecs::system::SystemParam;
 use bevy::image::ImageSampler;
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::pbr::{DistanceFog, FogFalloff};
@@ -21,6 +24,7 @@ use crate::settings::{DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, RenderScale, 
 pub const DEFAULT_LOOK_SENSITIVITY: f32 = 0.0025;
 const REBASE_LIMIT_METERS: f32 = 1024.0;
 pub(crate) const BACKDROP_BG: Color = Color::srgb(0.06, 0.09, 0.14);
+pub(crate) const PAUSED_LIVE_3D_INTERVAL: Duration = Duration::from_millis(33);
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ClientStep {
@@ -45,12 +49,13 @@ pub struct PauseBackdropCamera;
 #[derive(Component)]
 pub struct RenderScaleViewportNode;
 
-/// 3D 渲染缩放离屏呈现状态：100% 时零分配直连主窗口；<100% 时将 `FlyCamera` 输出到 `Rgba8UnormSrgb` 离屏纹理。
+/// 3D 渲染缩放与暂停态离屏呈现状态：`Playing` 且 `100%` 时零分配直连主窗口；`<100%` 或 `Paused + Live30Fps` 时将 `FlyCamera` 输出到 `Rgba8UnormSrgb` 离屏纹理。
 #[derive(Resource, Debug, Clone, Default)]
 pub struct RenderScalePresenter {
     pub scale: RenderScale,
     pub offscreen: Option<Handle<Image>>,
     pub allocated_size: (u32, u32),
+    pub last_pause_3d_render: Option<Instant>,
 }
 
 impl RenderScalePresenter {
@@ -60,8 +65,21 @@ impl RenderScalePresenter {
             scale,
             offscreen: None,
             allocated_size: (0, 0),
+            last_pause_3d_render: None,
         }
     }
+}
+
+/// 判断 `Paused + Live30Fps` 离屏 3D 背景是否需要在本帧触发一次渲染刷新。
+#[inline]
+pub(crate) fn should_render_paused_3d(
+    last_render: Option<Instant>,
+    now: Instant,
+    force_refresh: bool,
+) -> bool {
+    force_refresh
+        || last_render
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= PAUSED_LIVE_3D_INTERVAL)
 }
 
 /// 相机导航与世界锚点状态。
@@ -220,21 +238,21 @@ impl Plugin for CameraPlugin {
             .add_systems(Startup, setup_camera)
             .add_systems(
                 PostStartup,
-                sync_camera_render_pipeline
+                sync_camera_render_pipeline_startup
                     .in_set(CameraPostStartupSync)
                     .before(CameraUpdateSystems),
             )
             .add_systems(
                 Update,
                 (
+                    sync_view_config_changes
+                        .run_if(resource_changed::<ViewConfig>)
+                        .after(ClientStep::Menu)
+                        .before(sync_camera_render_pipeline),
                     sync_camera_render_pipeline
                         .after(ClientStep::Menu)
                         .before(ClientStep::Look),
                     control_look.in_set(ClientStep::Look),
-                    sync_view_config_changes
-                        .run_if(resource_changed::<ViewConfig>)
-                        .after(ClientStep::Menu)
-                        .before(ClientStep::Stream),
                 ),
             );
     }
@@ -285,69 +303,110 @@ fn ensure_offscreen_image(
     (handle, true)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Single-owner camera/UI/render-scale reconciler coordinates FlyCamera, PauseBackdropCamera, and offscreen ImageNode atomically"
-)]
-#[allow(
-    clippy::type_complexity,
-    reason = "Disjoint ECS queries keep FlyCamera, PauseBackdropCamera, and RenderScaleViewportNode conflict-free"
-)]
-pub(crate) fn sync_camera_render_pipeline(
-    mut commands: Commands,
-    state: Res<CameraState>,
-    menu: Option<Res<PauseMenuState>>,
-    mut presenter: ResMut<RenderScalePresenter>,
-    mut images: Option<ResMut<Assets<Image>>>,
-    primary: Query<&Window, With<PrimaryWindow>>,
-    mut fly_cam: Query<
-        (
-            Entity,
-            &mut Camera,
-            &mut RenderTarget,
-            &mut Projection,
-            Has<IsDefaultUiCamera>,
-        ),
-        (With<FlyCamera>, Without<PauseBackdropCamera>),
-    >,
-    mut backdrop_cam: Query<
-        (Entity, &mut Camera, Has<IsDefaultUiCamera>),
-        (With<PauseBackdropCamera>, Without<FlyCamera>),
-    >,
-    mut viewport_node: Query<
-        (&mut ImageNode, &mut Node, &mut Visibility),
-        With<RenderScaleViewportNode>,
-    >,
+type FlyCameraPipelineQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut Camera,
+        &'static mut RenderTarget,
+        &'static mut Projection,
+        Has<IsDefaultUiCamera>,
+    ),
+    (With<FlyCamera>, Without<PauseBackdropCamera>),
+>;
+
+type BackdropCameraPipelineQuery<'w, 's> = Query<
+    'w,
+    's,
+    (Entity, &'static mut Camera, Has<IsDefaultUiCamera>),
+    (With<PauseBackdropCamera>, Without<FlyCamera>),
+>;
+
+type ViewportNodePipelineQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut ImageNode,
+        &'static mut Node,
+        &'static mut Visibility,
+    ),
+    With<RenderScaleViewportNode>,
+>;
+
+#[derive(SystemParam)]
+pub(crate) struct CameraPipelineParams<'w, 's> {
+    commands: Commands<'w, 's>,
+    state: Res<'w, CameraState>,
+    menu: Option<Res<'w, PauseMenuState>>,
+    view_config: Option<Res<'w, ViewConfig>>,
+    presenter: ResMut<'w, RenderScalePresenter>,
+    images: Option<ResMut<'w, Assets<Image>>>,
+    primary: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+    fly_cam: FlyCameraPipelineQuery<'w, 's>,
+    backdrop_cam: BackdropCameraPipelineQuery<'w, 's>,
+    viewport_node: ViewportNodePipelineQuery<'w, 's>,
+}
+
+fn set_backdrop_camera(
+    commands: &mut Commands,
+    backdrop_cam: &mut BackdropCameraPipelineQuery,
+    active: bool,
 ) {
-    let eco_backdrop = state.interactive
-        && menu.as_deref().is_some_and(|m| {
+    if let Ok((entity, mut cam, is_default_ui)) = backdrop_cam.single_mut() {
+        if cam.is_active != active {
+            cam.is_active = active;
+        }
+        if active && !is_default_ui {
+            commands.entity(entity).insert(IsDefaultUiCamera);
+        } else if !active && is_default_ui {
+            commands.entity(entity).remove::<IsDefaultUiCamera>();
+        }
+    }
+}
+
+fn sync_camera_render_pipeline_startup(mut params: CameraPipelineParams) {
+    // PostStartup 尚无 GPU Render Pass，不提前消费首帧暂停 3D 渲染配额，确保紧随其后的 Update 首帧稳定绘制。
+    sync_camera_render_pipeline_inner(&mut params, false);
+}
+
+pub(crate) fn sync_camera_render_pipeline(mut params: CameraPipelineParams) {
+    sync_camera_render_pipeline_inner(&mut params, true);
+}
+
+fn sync_camera_render_pipeline_inner(params: &mut CameraPipelineParams, record_pause_render: bool) {
+    let eco_backdrop = params.state.interactive
+        && params.menu.as_deref().is_some_and(|m| {
             m.mode == GameMode::Title
                 || (m.mode == GameMode::Paused && m.bg_mode == MenuBgMode::EcoOff)
         });
-    let window_phys = primary
+    let window_phys = params
+        .primary
         .single()
         .map_or((DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT), |w| {
             (w.physical_width(), w.physical_height())
         });
 
     if eco_backdrop {
-        if let Ok((entity, mut cam, _, _, is_default_ui)) = fly_cam.single_mut() {
+        params.presenter.last_pause_3d_render = None;
+        let release_offscreen =
+            params.presenter.scale == RenderScale::Scale100 && params.presenter.offscreen.is_some();
+        if let Ok((entity, mut cam, mut target, _, is_default_ui)) = params.fly_cam.single_mut() {
             if cam.is_active {
                 cam.is_active = false;
             }
+            if release_offscreen && !matches!(&*target, RenderTarget::Window(WindowRef::Primary)) {
+                *target = RenderTarget::Window(WindowRef::Primary);
+            }
             if is_default_ui {
-                commands.entity(entity).remove::<IsDefaultUiCamera>();
+                params.commands.entity(entity).remove::<IsDefaultUiCamera>();
             }
         }
-        if let Ok((entity, mut cam, is_default_ui)) = backdrop_cam.single_mut() {
-            if !cam.is_active {
-                cam.is_active = true;
+        set_backdrop_camera(&mut params.commands, &mut params.backdrop_cam, true);
+        if let Ok((mut img_node, mut node, mut vis)) = params.viewport_node.single_mut() {
+            if release_offscreen && img_node.image != Handle::default() {
+                img_node.image = Handle::default();
             }
-            if !is_default_ui {
-                commands.entity(entity).insert(IsDefaultUiCamera);
-            }
-        }
-        if let Ok((_, mut node, mut vis)) = viewport_node.single_mut() {
             if node.display != Display::None {
                 node.display = Display::None;
             }
@@ -355,43 +414,76 @@ pub(crate) fn sync_camera_render_pipeline(
                 *vis = Visibility::Hidden;
             }
         }
+        if release_offscreen {
+            params.presenter.offscreen = None;
+            params.presenter.allocated_size = (0, 0);
+        }
         return;
     }
 
-    let use_scaled = presenter.scale != RenderScale::Scale100 && images.is_some();
-    if use_scaled {
-        let Some(images) = images.as_deref_mut() else {
+    let paused_live_3d = params.state.interactive
+        && params
+            .menu
+            .as_deref()
+            .is_some_and(|m| m.mode == GameMode::Paused && m.bg_mode == MenuBgMode::Live30Fps);
+    let use_offscreen = (paused_live_3d || params.presenter.scale != RenderScale::Scale100)
+        && params.images.is_some();
+
+    if use_offscreen {
+        let Some(images) = params.images.as_deref_mut() else {
             return;
         };
-        let (target_w, target_h) = scaled_3d_size(window_phys, presenter.scale);
-        let (handle, resized) = ensure_offscreen_image(&mut presenter, images, target_w, target_h);
+        if !paused_live_3d {
+            params.presenter.last_pause_3d_render = None;
+        }
+        let (target_w, target_h) = scaled_3d_size(window_phys, params.presenter.scale);
+        let (handle, resized) =
+            ensure_offscreen_image(&mut params.presenter, images, target_w, target_h);
 
-        if let Ok((entity, mut cam, mut target, mut proj, is_default_ui)) = fly_cam.single_mut() {
-            let was_inactive = !cam.is_active;
-            if was_inactive {
-                cam.is_active = true;
-            }
+        if let Ok((entity, mut cam, mut target, mut proj, is_default_ui)) =
+            params.fly_cam.single_mut()
+        {
             let rebound = target.as_image().is_none_or(|cur| *cur != handle);
             if rebound {
                 *target = RenderTarget::Image(handle.clone().into());
             }
-            // Bevy 0.20 camera_system 不监听 RenderTarget::is_changed()，切换目标或尺寸时必须标记 Projection 变更。
-            if was_inactive || rebound || resized {
-                proj.set_changed();
+            let view_config_changed = params
+                .view_config
+                .as_ref()
+                .is_some_and(|vc| vc.is_changed());
+            let render_this_frame = if paused_live_3d {
+                let force_refresh = rebound || resized || view_config_changed;
+                let now = Instant::now();
+                let should_render = should_render_paused_3d(
+                    params.presenter.last_pause_3d_render,
+                    now,
+                    force_refresh,
+                );
+                if should_render && record_pause_render {
+                    params.presenter.last_pause_3d_render = Some(now);
+                }
+                should_render
+            } else {
+                true
+            };
+            if render_this_frame {
+                let was_inactive = !cam.is_active;
+                if was_inactive {
+                    cam.is_active = true;
+                }
+                // Bevy 0.20 camera_system 不监听 RenderTarget::is_changed()，切换目标、激活状态或尺寸时必须标记 Projection 变更。
+                if was_inactive || rebound || resized {
+                    proj.set_changed();
+                }
+            } else if cam.is_active {
+                cam.is_active = false;
             }
             if is_default_ui {
-                commands.entity(entity).remove::<IsDefaultUiCamera>();
+                params.commands.entity(entity).remove::<IsDefaultUiCamera>();
             }
         }
-        if let Ok((entity, mut cam, is_default_ui)) = backdrop_cam.single_mut() {
-            if !cam.is_active {
-                cam.is_active = true;
-            }
-            if !is_default_ui {
-                commands.entity(entity).insert(IsDefaultUiCamera);
-            }
-        }
-        if let Ok((mut img_node, mut node, mut vis)) = viewport_node.single_mut() {
+        set_backdrop_camera(&mut params.commands, &mut params.backdrop_cam, true);
+        if let Ok((mut img_node, mut node, mut vis)) = params.viewport_node.single_mut() {
             if img_node.image != handle {
                 img_node.image = handle;
             }
@@ -405,7 +497,9 @@ pub(crate) fn sync_camera_render_pipeline(
         return;
     }
 
-    if let Ok((entity, mut cam, mut target, mut proj, is_default_ui)) = fly_cam.single_mut() {
+    params.presenter.last_pause_3d_render = None;
+    if let Ok((entity, mut cam, mut target, mut proj, is_default_ui)) = params.fly_cam.single_mut()
+    {
         let was_inactive = !cam.is_active;
         if was_inactive {
             cam.is_active = true;
@@ -418,18 +512,11 @@ pub(crate) fn sync_camera_render_pipeline(
             proj.set_changed();
         }
         if !is_default_ui {
-            commands.entity(entity).insert(IsDefaultUiCamera);
+            params.commands.entity(entity).insert(IsDefaultUiCamera);
         }
     }
-    if let Ok((entity, mut cam, is_default_ui)) = backdrop_cam.single_mut() {
-        if cam.is_active {
-            cam.is_active = false;
-        }
-        if is_default_ui {
-            commands.entity(entity).remove::<IsDefaultUiCamera>();
-        }
-    }
-    if let Ok((mut img_node, mut node, mut vis)) = viewport_node.single_mut() {
+    set_backdrop_camera(&mut params.commands, &mut params.backdrop_cam, false);
+    if let Ok((mut img_node, mut node, mut vis)) = params.viewport_node.single_mut() {
         if img_node.image != Handle::default() {
             img_node.image = Handle::default();
         }
@@ -440,9 +527,9 @@ pub(crate) fn sync_camera_render_pipeline(
             *vis = Visibility::Hidden;
         }
     }
-    if presenter.offscreen.is_some() {
-        presenter.offscreen = None;
-        presenter.allocated_size = (0, 0);
+    if params.presenter.offscreen.is_some() {
+        params.presenter.offscreen = None;
+        params.presenter.allocated_size = (0, 0);
     }
 }
 
@@ -598,5 +685,258 @@ pub(crate) fn apply_cursor_lock(options: &mut CursorOptions, locked: bool) {
     }
     if options.visible != target_visible {
         options.visible = target_visible;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use bevy::window::WindowResolution;
+
+    use super::*;
+
+    fn setup_camera_pipeline_test_app(
+        scale: RenderScale,
+        mode: GameMode,
+        bg_mode: MenuBgMode,
+        with_images: bool,
+    ) -> App {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .init_resource::<Time>()
+            .insert_resource(ViewConfig::default())
+            .insert_resource(CameraState::new(true))
+            .insert_resource(RenderScalePresenter::new(scale))
+            .insert_resource({
+                let mut menu = PauseMenuState::for_mode(mode);
+                menu.bg_mode = bg_mode;
+                menu
+            });
+        if with_images {
+            app.init_resource::<Assets<Image>>();
+        }
+        app.world_mut().spawn((
+            PrimaryWindow,
+            Window {
+                focused: true,
+                resolution: WindowResolution::new(1280, 720),
+                ..default()
+            },
+            CursorOptions::default(),
+        ));
+        app.add_plugins(CameraPlugin);
+        app.update();
+        app
+    }
+
+    fn camera_snapshot(
+        app: &mut App,
+    ) -> (
+        bool,
+        Option<Handle<Image>>,
+        bool,
+        bool,
+        bool,
+        Display,
+        Visibility,
+    ) {
+        let world = app.world_mut();
+        let (fly_active, fly_img, fly_default) = {
+            let mut q = world.query_filtered::<
+                (&Camera, &RenderTarget, Has<IsDefaultUiCamera>),
+                (With<FlyCamera>, Without<PauseBackdropCamera>),
+            >();
+            let (cam, target, d) = q.single(world).unwrap();
+            (cam.is_active, target.as_image().cloned(), d)
+        };
+        let (backdrop_active, backdrop_default) = {
+            let mut q = world.query_filtered::<
+                (&Camera, Has<IsDefaultUiCamera>),
+                (With<PauseBackdropCamera>, Without<FlyCamera>),
+            >();
+            let (cam, d) = q.single(world).unwrap();
+            (cam.is_active, d)
+        };
+        let (vp_disp, vp_vis) = {
+            let mut q =
+                world.query_filtered::<(&Node, &Visibility), With<RenderScaleViewportNode>>();
+            let (node, vis) = q.single(world).unwrap();
+            (node.display, *vis)
+        };
+        (
+            fly_active,
+            fly_img,
+            fly_default,
+            backdrop_active,
+            backdrop_default,
+            vp_disp,
+            vp_vis,
+        )
+    }
+
+    #[test]
+    fn should_render_paused_3d_enforces_33ms_cadence_and_force_refresh() {
+        let t0 = Instant::now();
+
+        assert!(should_render_paused_3d(None, t0, false));
+        assert!(!should_render_paused_3d(
+            Some(t0),
+            t0 + Duration::from_millis(16),
+            false
+        ));
+        assert!(!should_render_paused_3d(
+            Some(t0),
+            t0 + Duration::from_millis(32),
+            false
+        ));
+        assert!(should_render_paused_3d(
+            Some(t0),
+            t0 + Duration::from_millis(33),
+            false
+        ));
+        assert!(should_render_paused_3d(
+            Some(t0),
+            t0 + Duration::from_millis(50),
+            false
+        ));
+        assert!(should_render_paused_3d(
+            Some(t0),
+            t0 + Duration::from_millis(1),
+            true
+        ));
+    }
+
+    #[test]
+    fn paused_live_3d_decouples_offscreen_30fps_from_high_rate_ui_across_scales() {
+        for (scale, expected_size) in [
+            (RenderScale::Scale100, (1280, 720)),
+            (RenderScale::Scale75, (960, 540)),
+        ] {
+            let mut app = setup_camera_pipeline_test_app(
+                scale,
+                GameMode::Paused,
+                MenuBgMode::Live30Fps,
+                true,
+            );
+
+            // 1. 首帧进入 Paused + Live30Fps：FlyCamera 激活渲染 1 帧至离屏纹理，PauseBackdropCamera 为唯一默认 UI 相机。
+            let (
+                fly_active,
+                fly_img,
+                fly_default,
+                backdrop_active,
+                backdrop_default,
+                vp_disp,
+                vp_vis,
+            ) = camera_snapshot(&mut app);
+            assert!(fly_active);
+            let handle = fly_img.expect("paused live 3d must render to offscreen image");
+            assert!(!fly_default);
+            assert!(backdrop_active);
+            assert!(backdrop_default);
+            assert_eq!(vp_disp, Display::Flex);
+            assert_eq!(vp_vis, Visibility::Visible);
+            let img = app
+                .world()
+                .resource::<Assets<Image>>()
+                .get(&handle)
+                .unwrap();
+            assert_eq!((img.width(), img.height()), expected_size);
+            assert!(
+                app.world()
+                    .resource::<RenderScalePresenter>()
+                    .last_pause_3d_render
+                    .is_some()
+            );
+
+            // 2. 33ms 窗口内的下一帧（如 UI 悬停/窗口拖拽唤醒）：FlyCamera 休眠 0 3D 渲染开销，UI 相机与离屏画布持续呈现。
+            app.update();
+            let (fly_active_2, fly_img_2, fly_def_2, bd_active_2, bd_def_2, vp_disp_2, vp_vis_2) =
+                camera_snapshot(&mut app);
+            assert!(!fly_active_2);
+            assert_eq!(fly_img_2, Some(handle.clone()));
+            assert!(!fly_def_2);
+            assert!(bd_active_2);
+            assert!(bd_def_2);
+            assert_eq!(vp_disp_2, Display::Flex);
+            assert_eq!(vp_vis_2, Visibility::Visible);
+
+            // 3. 修改 ViewConfig（如切换 View Distance / LOD Quality）：立即唤醒 FlyCamera 刷新 1 帧，随后继续静默。
+            app.world_mut().resource_mut::<ViewConfig>().lod_max = 2;
+            app.update();
+            assert!(camera_snapshot(&mut app).0);
+            app.update();
+            assert!(!camera_snapshot(&mut app).0);
+
+            // 4. 经过 >=33ms 间隔后再次唤醒 FlyCamera 刷新 1 帧。
+            let prev = app
+                .world()
+                .resource::<RenderScalePresenter>()
+                .last_pause_3d_render
+                .unwrap();
+            app.world_mut()
+                .resource_mut::<RenderScalePresenter>()
+                .last_pause_3d_render = Some(prev - PAUSED_LIVE_3D_INTERVAL);
+            app.update();
+            assert!(camera_snapshot(&mut app).0);
+        }
+    }
+
+    #[test]
+    fn resuming_to_playing_at_100_rebinds_fly_camera_to_window_and_drops_offscreen() {
+        let mut app = setup_camera_pipeline_test_app(
+            RenderScale::Scale100,
+            GameMode::Paused,
+            MenuBgMode::Live30Fps,
+            true,
+        );
+        // 第 2 帧确认已进入 3D 休眠态且持有离屏纹理。
+        app.update();
+        assert!(!camera_snapshot(&mut app).0);
+        assert!(
+            app.world()
+                .resource::<RenderScalePresenter>()
+                .offscreen
+                .is_some()
+        );
+
+        // 切回 Playing @ 100%：FlyCamera 当帧直连 Primary 窗口并拿回唯一 IsDefaultUiCamera，释放离屏纹理。
+        app.world_mut().resource_mut::<PauseMenuState>().mode = GameMode::Playing;
+        app.update();
+        let (fly_active, fly_img, fly_default, backdrop_active, backdrop_default, vp_disp, vp_vis) =
+            camera_snapshot(&mut app);
+        assert!(fly_active);
+        assert!(fly_img.is_none());
+        assert!(fly_default);
+        assert!(!backdrop_active);
+        assert!(!backdrop_default);
+        assert_eq!(vp_disp, Display::None);
+        assert_eq!(vp_vis, Visibility::Hidden);
+        let presenter = app.world().resource::<RenderScalePresenter>();
+        assert!(presenter.offscreen.is_none());
+        assert_eq!(presenter.allocated_size, (0, 0));
+        assert!(presenter.last_pause_3d_render.is_none());
+    }
+
+    #[test]
+    fn paused_live_3d_without_image_assets_falls_back_cleanly_to_direct_fly_camera() {
+        let mut app = setup_camera_pipeline_test_app(
+            RenderScale::Scale100,
+            GameMode::Paused,
+            MenuBgMode::Live30Fps,
+            false,
+        );
+        let (fly_active, fly_img, fly_default, backdrop_active, backdrop_default, vp_disp, vp_vis) =
+            camera_snapshot(&mut app);
+        assert!(fly_active);
+        assert!(fly_img.is_none());
+        assert!(fly_default);
+        assert!(!backdrop_active);
+        assert!(!backdrop_default);
+        assert_eq!(vp_disp, Display::None);
+        assert_eq!(vp_vis, Visibility::Hidden);
     }
 }
