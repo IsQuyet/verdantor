@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use serde::{Deserialize, Serialize};
 use voxel::ChunkCoord;
 
 use crate::{
@@ -12,7 +13,8 @@ const TERRAIN_BAND_MIN_Y_M: f32 = -128.0;
 const TERRAIN_BAND_MAX_Y_M: f32 = 255.0;
 
 /// LOD 屏幕空间细分质量档位。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LodQuality {
     Low,
     #[default]
@@ -63,6 +65,9 @@ pub struct LodViewParams {
     pub camera_pos: [f32; 3],
     pub camera_forward: [f32; 3],
     pub fov_y_rad: f32,
+    /// 归一化 SSE 参考视口高度（像素）。
+    /// 客户端固定传入 `720.0`（而非实时窗口像素高度），确保世界空间 LOD 切分半径、
+    /// 活跃区块数量与 GPU 几何显存在 720p / 1080p / 2K / 4K 及窗口缩放、无边框全屏切换间保持不变。
     pub viewport_height_px: f32,
     pub max_lod: u8,
     pub min_l0_radius_m: f32,

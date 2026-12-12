@@ -11,6 +11,7 @@ mod pbr_atlas;
 mod persist;
 mod player;
 mod radial_ui;
+mod settings;
 mod title;
 mod world_sync;
 
@@ -22,12 +23,12 @@ use std::sync::{Arc, Mutex};
 
 use bevy::light::{CascadeShadowConfigBuilder, GlobalAmbientLight};
 use bevy::prelude::*;
-use bevy::window::{PresentMode, WindowResolution};
+use bevy::window::{MonitorSelection, PresentMode, WindowMode, WindowPosition, WindowResolution};
 use bevy::winit::WinitSettings;
 use world::{ContentRegistry, LodQuality, MAX_LOD_LEVEL};
 
 use crate::bench::{BenchPlugin, EditBenchPlugin};
-use crate::camera::{CameraPlugin, CameraState, ViewConfig};
+use crate::camera::{CameraPlugin, CameraState, DEFAULT_LOOK_SENSITIVITY, ViewConfig};
 use crate::dock_ui::DockUiPlugin;
 use crate::editing::{EditState, EditingPlugin};
 use crate::hud::HudPlugin;
@@ -41,13 +42,14 @@ use crate::persist::{
 use crate::player::PlayerPlugin;
 use crate::player::PlayerState;
 use crate::radial_ui::RadialUiPlugin;
+use crate::settings::{DisplayMode, SettingsPlugin, UserSettings, parse_resolution_arg};
 use crate::title::{BaseContentRegistry, SavesRoot, TitlePlugin};
 use crate::world_sync::WorldSyncPlugin;
 
 struct CliOptions {
     radius_chunks: i64,
-    lod_max: u8,
-    lod_quality: LodQuality,
+    lod_max: Option<u8>,
+    lod_quality: Option<LodQuality>,
     bench_scene: bool,
     bench_edit: bool,
     bench_persist: bool,
@@ -57,6 +59,7 @@ struct CliOptions {
     texture_size: Option<u32>,
     no_hud: bool,
     vsync: Option<bool>,
+    resolution: Option<(u32, u32)>,
 }
 
 fn parse_args() -> Result<Option<CliOptions>, String> {
@@ -69,8 +72,8 @@ where
     S: AsRef<str>,
 {
     let mut radius_chunks = 8_i64;
-    let mut lod_max = MAX_LOD_LEVEL;
-    let mut lod_quality = LodQuality::Medium;
+    let mut lod_max = None;
+    let mut lod_quality = None;
     let mut bench_scene = false;
     let mut bench_edit = false;
     let mut bench_persist = false;
@@ -80,6 +83,7 @@ where
     let mut texture_size = None;
     let mut no_hud = false;
     let mut vsync = None;
+    let mut resolution = None;
 
     let mut args = args.into_iter();
     while let Some(raw) = args.next() {
@@ -88,7 +92,7 @@ where
             "--help" | "-h" => {
                 println!(
                     "Verdantor 体素地形客户端\n\
-                     用法: verdantor [--saves-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--no-hud] [--bench-scene | --bench-edit | --bench-persist] [--speed <mps>]\n\
+                     用法: verdantor [--saves-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--resolution <WxH>] [--no-hud] [--bench-scene | --bench-edit | --bench-persist] [--speed <mps>]\n\
                      --saves-dir <dir>    覆盖多世界存档根目录（默认 ./saves）\n\
                      --pack <dir>         覆盖官方内容包目录（默认查找 ./packs/core，不存在则回退内嵌核心包）\n\
                      --texture-size <px>  覆盖 PBR Texture2DArray 贴图边长（像素，默认自适应贴图尺寸，上限 1024）\n\
@@ -96,6 +100,7 @@ where
                      --lod-max <0..=4>    最大 LOD 层级（默认 4 = L0-L4 2048m，0 = M1 纯 L0）\n\
                      --lod-quality <tier> LOD 像素细分质量档位（low | med | high，默认 med）\n\
                      --vsync <on|off>     垂直同步开关（交互默认 on，--bench-* 默认 off）\n\
+                     --resolution <WxH>   覆盖窗口物理分辨率（例如 1280x720、1920x1080、2560x1440；交互与基准均生效）\n\
                      --no-hud             启动时默认隐藏调试 HUD（仍可按 F3 切换显隐）\n\
                      --bench-scene        运行固定路线真实 GPU 基准并输出结构化报告\n\
                      --bench-edit         运行真机 GPU 编辑端到端延迟与砖墙合批基准\n\
@@ -144,6 +149,14 @@ where
                     }
                 });
             }
+            "--resolution" => {
+                let Some(val) = args.next() else {
+                    return Err(
+                        "--resolution 缺少分辨率参数（应为 <W>x<H>，例如 1920x1080）".to_owned(),
+                    );
+                };
+                resolution = Some(parse_resolution_arg(val.as_ref())?);
+            }
             "--bench-scene" => {
                 bench_scene = true;
             }
@@ -177,13 +190,13 @@ where
                 if parsed > MAX_LOD_LEVEL {
                     return Err(format!("--lod-max 必须在 0..={MAX_LOD_LEVEL} 之间"));
                 }
-                lod_max = parsed;
+                lod_max = Some(parsed);
             }
             "--lod-quality" => {
                 let Some(val) = args.next() else {
                     return Err("--lod-quality 缺少档位参数（应为 low / med / high）".to_owned());
                 };
-                lod_quality = match val.as_ref() {
+                lod_quality = Some(match val.as_ref() {
                     "low" => LodQuality::Low,
                     "med" | "medium" => LodQuality::Medium,
                     "high" => LodQuality::High,
@@ -192,7 +205,7 @@ where
                             "--lod-quality 参数 '{other}' 无效（应为 low / med / high）"
                         ));
                     }
-                };
+                });
             }
             "--speed" => {
                 let Some(val) = args.next() else {
@@ -231,6 +244,7 @@ where
         texture_size,
         no_hud,
         vsync,
+        resolution,
     }))
 }
 
@@ -291,6 +305,62 @@ fn setup_lighting(mut commands: Commands, view_config: Res<ViewConfig>) {
     ));
 }
 
+struct ResolvedInteractiveStartup {
+    effective: UserSettings,
+    view_lod_max: u8,
+    present_mode: PresentMode,
+    window_mode: WindowMode,
+    window_resolution: WindowResolution,
+    window_position: WindowPosition,
+}
+
+fn resolve_interactive_startup(
+    opts: &CliOptions,
+    disk: &UserSettings,
+) -> ResolvedInteractiveStartup {
+    let view_lod_max = opts.lod_max.unwrap_or(disk.lod_max).min(MAX_LOD_LEVEL);
+    let lod_quality = opts.lod_quality.unwrap_or(disk.lod_quality);
+    let effective_vsync = opts.vsync.unwrap_or(disk.vsync);
+    let present_mode = resolve_present_mode(Some(effective_vsync), false);
+    let (display_mode, target_w, target_h) = match opts.resolution {
+        Some((w, h)) => (DisplayMode::Windowed, w, h),
+        None => (disk.display_mode, disk.window_width, disk.window_height),
+    };
+    let effective = UserSettings {
+        display_mode,
+        window_width: target_w,
+        window_height: target_h,
+        vsync: effective_vsync,
+        menu_bg_mode: disk.menu_bg_mode,
+        sensitivity_scale: disk.sensitivity_scale,
+        lod_max: opts
+            .lod_max
+            .map_or(disk.lod_max, |l| l.clamp(1, MAX_LOD_LEVEL)),
+        lod_quality,
+    }
+    .clamped();
+    let window_mode = match display_mode {
+        DisplayMode::Windowed => WindowMode::Windowed,
+        DisplayMode::Borderless => WindowMode::BorderlessFullscreen(MonitorSelection::Primary),
+    };
+    let window_resolution = WindowResolution::new(
+        effective.window_width.min(1280),
+        effective.window_height.min(720),
+    );
+    let window_position = match display_mode {
+        DisplayMode::Windowed => WindowPosition::Centered(MonitorSelection::Primary),
+        DisplayMode::Borderless => WindowPosition::Automatic,
+    };
+    ResolvedInteractiveStartup {
+        effective,
+        view_lod_max,
+        present_mode,
+        window_mode,
+        window_resolution,
+        window_position,
+    }
+}
+
 fn main() -> ExitCode {
     let opts = match parse_args() {
         Ok(Some(opts)) => opts,
@@ -333,23 +403,73 @@ fn main() -> ExitCode {
     };
 
     let is_bench = opts.bench_scene || opts.bench_edit || opts.bench_persist;
-    let present_mode = resolve_present_mode(opts.vsync, is_bench);
-    let resolution = if is_bench {
-        WindowResolution::new(1280, 720).with_scale_factor_override(1.0)
+    let saves_root = opts
+        .saves_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("saves"));
+
+    let (
+        interactive_settings,
+        lod_max,
+        lod_quality,
+        present_mode,
+        window_mode,
+        resolution,
+        window_position,
+        winit_settings,
+        cam_state,
+    ) = if is_bench {
+        let lod_max = opts.lod_max.unwrap_or(MAX_LOD_LEVEL);
+        let lod_quality = opts.lod_quality.unwrap_or(LodQuality::Medium);
+        let present_mode = resolve_present_mode(opts.vsync, true);
+        let (bench_w, bench_h) = opts.resolution.unwrap_or((1280, 720));
+        let resolution = WindowResolution::new(bench_w, bench_h).with_scale_factor_override(1.0);
+        (
+            None,
+            lod_max,
+            lod_quality,
+            present_mode,
+            WindowMode::Windowed,
+            resolution,
+            WindowPosition::Automatic,
+            winit_settings_for_start(true),
+            CameraState::new(false),
+        )
     } else {
-        WindowResolution::new(1280, 720)
+        // --bench-* 分支绝不触碰 settings.toml；仅交互模式按 CLI > settings.toml > 默认 优先级加载。
+        let disk = UserSettings::load_or_default(&saves_root);
+        let resolved = resolve_interactive_startup(&opts, &disk);
+        let mut cam_state = CameraState::new(true);
+        cam_state.look_sensitivity =
+            DEFAULT_LOOK_SENSITIVITY * resolved.effective.sensitivity_scale;
+        let winit_settings =
+            interactive_winit_settings(GameMode::Title, resolved.effective.menu_bg_mode);
+        let lod_quality = resolved.effective.lod_quality;
+        (
+            Some(resolved.effective),
+            resolved.view_lod_max,
+            lod_quality,
+            resolved.present_mode,
+            resolved.window_mode,
+            resolved.window_resolution,
+            resolved.window_position,
+            winit_settings,
+            cam_state,
+        )
     };
 
     let view_config = ViewConfig {
         radius_chunks: opts.radius_chunks,
-        lod_max: opts.lod_max,
-        lod_quality: opts.lod_quality,
+        lod_max,
+        lod_quality,
     };
 
     let mut app = App::new();
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
             title: view_config.window_title(),
+            mode: window_mode,
+            position: window_position,
             resolution,
             present_mode,
             desired_maximum_frame_latency: desired_frame_latency_for_mode(is_bench),
@@ -357,18 +477,16 @@ fn main() -> ExitCode {
         }),
         ..default()
     }))
-    .insert_resource(winit_settings_for_start(is_bench))
+    .insert_resource(winit_settings)
     .insert_resource(ClearColor(Color::srgb(0.54, 0.73, 0.90)))
     .insert_resource(GlobalAmbientLight {
         brightness: 260.0,
         ..default()
     })
     .insert_resource(BaseContentRegistry(Arc::new(base_registry.clone())))
-    .insert_resource(SavesRoot(
-        opts.saves_dir.unwrap_or_else(|| PathBuf::from("saves")),
-    ))
+    .insert_resource(SavesRoot(saves_root.clone()))
     .insert_resource(view_config)
-    .insert_resource(CameraState::new(!is_bench))
+    .insert_resource(cam_state)
     .insert_resource(PlayerState::default())
     .insert_resource(PlayerInventory::default())
     .insert_resource(EditState::from_registry(Arc::clone(&content)))
@@ -380,7 +498,7 @@ fn main() -> ExitCode {
         },
         WorldSyncPlugin {
             burst_load_budget: is_bench,
-            lod_max: opts.lod_max,
+            lod_max,
             load_initial_world: is_bench,
             storage: storage.clone(),
             content: Arc::clone(&content),
@@ -394,15 +512,21 @@ fn main() -> ExitCode {
     ))
     .add_systems(Startup, setup_lighting);
 
-    if !is_bench {
-        app.insert_resource(PauseMenuState::for_mode(GameMode::Title))
-            .add_plugins((
-                MenuPlugin,
-                TitlePlugin,
-                DockUiPlugin,
-                RadialUiPlugin,
-                InventoryUiPlugin,
-            ));
+    if let Some(effective_settings) = interactive_settings {
+        let mut menu_state = PauseMenuState::for_mode(GameMode::Title);
+        menu_state.bg_mode = effective_settings.menu_bg_mode;
+        menu_state.sensitivity_scale = effective_settings.sensitivity_scale;
+        app.insert_resource(menu_state).add_plugins((
+            SettingsPlugin {
+                initial: effective_settings,
+                saves_root,
+            },
+            MenuPlugin,
+            TitlePlugin,
+            DockUiPlugin,
+            RadialUiPlugin,
+            InventoryUiPlugin,
+        ));
     }
 
     if !is_bench || storage.is_some() {
@@ -413,7 +537,7 @@ fn main() -> ExitCode {
     if opts.bench_scene {
         let speed_mps = opts
             .bench_speed_mps
-            .unwrap_or(if opts.lod_max > 0 { 48.0 } else { 24.0 });
+            .unwrap_or(if lod_max > 0 { 48.0 } else { 24.0 });
         app.add_plugins(BenchPlugin {
             pipelined_rendering: true,
             speed_mps,
@@ -452,7 +576,7 @@ fn main() -> ExitCode {
             .as_ref()
             .expect("持久化基准目录必须存在")
             .path();
-        if let Err(err) = verify_persist_stage_b(dir, opts.lod_max, &base_registry, &expectation) {
+        if let Err(err) = verify_persist_stage_b(dir, lod_max, &base_registry, &expectation) {
             eprintln!("{err}");
             return ExitCode::FAILURE;
         }
@@ -524,9 +648,98 @@ mod tests {
         let lod4_high = parse_args_from(["--lod-max", "4", "--lod-quality", "high"])
             .unwrap()
             .unwrap();
-        assert_eq!(lod4_high.lod_max, 4);
-        assert_eq!(lod4_high.lod_quality, LodQuality::High);
+        assert_eq!(lod4_high.lod_max, Some(4));
+        assert_eq!(lod4_high.lod_quality, Some(LodQuality::High));
+        assert_eq!(interactive_default.lod_max, None);
+        assert_eq!(interactive_default.lod_quality, None);
+        assert_eq!(interactive_default.resolution, None);
         assert!(parse_args_from(["--lod-quality", "ultra"]).is_err());
+
+        // --resolution 解析合法与非法用例。
+        for (arg, expected) in [
+            ("1280x720", (1280, 720)),
+            ("1920x1080", (1920, 1080)),
+            ("2560x1440", (2560, 1440)),
+            ("2560X1334", (2560, 1334)),
+            ("320x240", (320, 240)),
+            ("7680x4320", (7680, 4320)),
+        ] {
+            let parsed = parse_args_from(["--resolution", arg]).unwrap().unwrap();
+            assert_eq!(parsed.resolution, Some(expected));
+        }
+        for bad in [
+            "",
+            "1920",
+            "1920x",
+            "x1080",
+            "1920x1080x60",
+            "319x720",
+            "7681x720",
+            "1280x239",
+            "1280x4321",
+            "-1280x720",
+            "+1280x720",
+            "abcxdef",
+        ] {
+            assert!(
+                parse_args_from(["--resolution", bad]).is_err(),
+                "must reject '{bad}'"
+            );
+        }
+        assert!(parse_args_from(["--resolution"]).is_err());
+    }
+
+    #[test]
+    fn cli_overrides_settings_toml_over_defaults() {
+        let disk = UserSettings {
+            display_mode: DisplayMode::Borderless,
+            window_width: 1600,
+            window_height: 900,
+            vsync: false,
+            menu_bg_mode: MenuBgMode::EcoOff,
+            sensitivity_scale: 1.5,
+            lod_max: 2,
+            lod_quality: LodQuality::Low,
+        };
+
+        // 无 CLI 覆盖时沿用 settings.toml。
+        let no_cli = parse_args_from([] as [&str; 0]).unwrap().unwrap();
+        let from_disk = resolve_interactive_startup(&no_cli, &disk);
+        assert_eq!(from_disk.effective, disk);
+        assert_eq!(from_disk.present_mode, PresentMode::AutoNoVsync);
+        assert_eq!(from_disk.view_lod_max, 2);
+        assert_eq!(
+            from_disk.window_mode,
+            WindowMode::BorderlessFullscreen(MonitorSelection::Primary)
+        );
+
+        // 传入 CLI 参数时严格覆盖 settings.toml。
+        let with_cli = parse_args_from([
+            "--resolution",
+            "2560X1334",
+            "--vsync",
+            "on",
+            "--lod-max",
+            "0",
+            "--lod-quality",
+            "high",
+        ])
+        .unwrap()
+        .unwrap();
+        let overridden = resolve_interactive_startup(&with_cli, &disk);
+        assert_eq!(overridden.effective.display_mode, DisplayMode::Windowed);
+        assert_eq!(
+            (
+                overridden.effective.window_width,
+                overridden.effective.window_height
+            ),
+            (2560, 1334)
+        );
+        assert!(overridden.effective.vsync);
+        assert_eq!(overridden.present_mode, PresentMode::AutoVsync);
+        assert_eq!(overridden.view_lod_max, 0);
+        assert_eq!(overridden.effective.lod_quality, LodQuality::High);
+        assert_eq!(overridden.window_mode, WindowMode::Windowed);
     }
 
     #[test]

@@ -52,3 +52,6 @@ pub use sculpt::{
 pub use storage::{StorageStats, WorldMeta, WorldStorage};
 pub use streamer::{StreamerConfig, WorldEvent, WorldStats, WorldStreamer};
 pub use worldgen::{TerrainConfig, TerrainGenerator, TerrainPalette, WorldgenScratch};
+
+#[doc(hidden)]
+pub use {serde, toml};

@@ -7,8 +7,11 @@ use bevy::prelude::*;
 use bevy::render::view::Msaa;
 use bevy::text::FontSize;
 use bevy::ui::RelativeCursorPosition;
-use bevy::window::{CursorOptions, PresentMode, PrimaryWindow, WindowFocused};
+use bevy::window::{
+    CursorOptions, Monitor, OnMonitor, PresentMode, PrimaryMonitor, PrimaryWindow, WindowFocused,
+};
 use bevy::winit::{UpdateMode, WinitSettings};
+use world::serde::{Deserialize, Serialize};
 use world::{LodQuality, PlayMode};
 
 use crate::camera::{
@@ -16,6 +19,11 @@ use crate::camera::{
 };
 use crate::inventory_ui::{PlayerInventory, set_play_mode};
 use crate::player::PlayerState;
+use crate::settings::{
+    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, DisplayMode, SettingsState,
+    apply_cycle_resolution, apply_display_mode_toggle, current_monitor_physical_size,
+    display_mode_from_window, format_resolution_label,
+};
 use crate::world_sync::StreamerHost;
 
 pub(crate) const OVERLAY_BG: Color = Color::srgba(0.03, 0.05, 0.09, 0.64);
@@ -65,7 +73,8 @@ pub enum UiPage {
     RadialWheel,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(crate = "world::serde", rename_all = "snake_case")]
 pub enum MenuBgMode {
     #[default]
     Live30Fps,
@@ -363,6 +372,8 @@ pub(crate) enum MenuAction {
     SaveAndTitle,
     SaveAndQuit,
     TogglePlayMode,
+    ToggleDisplayMode,
+    CycleResolution,
     ToggleVsync,
     ToggleMenuBg,
     SensitivityDown,
@@ -392,6 +403,8 @@ enum MenuTextSlot {
     Title,
     Subtitle,
     PlayMode,
+    DisplayMode,
+    Resolution,
     Vsync,
     MenuBg,
     Sensitivity,
@@ -451,10 +464,27 @@ fn spawn_pause_menu(
     menu: Res<PauseMenuState>,
     primary: Query<&Window, With<PrimaryWindow>>,
 ) {
-    let vsync_on = primary
-        .single()
-        .is_ok_and(|w| w.present_mode == PresentMode::AutoVsync);
-    let initially_unfocused = primary.single().is_ok_and(|w| !w.focused);
+    let (vsync_on, initially_unfocused, init_display, init_res_label) = match primary.single() {
+        Ok(w) => {
+            let mode = display_mode_from_window(w);
+            (
+                w.present_mode == PresentMode::AutoVsync,
+                !w.focused,
+                mode,
+                format_resolution_label(mode, (w.physical_width(), w.physical_height()), None),
+            )
+        }
+        Err(_) => (
+            false,
+            false,
+            DisplayMode::Windowed,
+            format_resolution_label(
+                DisplayMode::Windowed,
+                (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
+                None,
+            ),
+        ),
+    };
     let (title, subtitle, subtitle_color) = if initially_unfocused {
         (
             "PAUSED - WINDOW UNFOCUSED",
@@ -514,10 +544,10 @@ fn spawn_pause_menu(
             root.spawn((
                 Node {
                     width: Val::Px(460.0),
-                    padding: UiRect::all(Val::Px(24.0)),
+                    padding: UiRect::axes(Val::Px(24.0), Val::Px(18.0)),
                     flex_direction: FlexDirection::Column,
                     align_items: AlignItems::Stretch,
-                    row_gap: Val::Px(14.0),
+                    row_gap: Val::Px(10.0),
                     border: UiRect::all(Val::Px(1.5)),
                     border_radius: BorderRadius::all(Val::Px(10.0)),
                     ..default()
@@ -620,7 +650,7 @@ fn spawn_pause_menu(
                         },
                         flex_direction: FlexDirection::Column,
                         align_items: AlignItems::Stretch,
-                        row_gap: Val::Px(10.0),
+                        row_gap: Val::Px(7.0),
                         ..default()
                     },
                 ))
@@ -633,7 +663,7 @@ fn spawn_pause_menu(
                                 flex_direction: FlexDirection::Row,
                                 justify_content: JustifyContent::SpaceBetween,
                                 align_items: AlignItems::Center,
-                                padding: UiRect::axes(Val::Px(12.0), Val::Px(10.0)),
+                                padding: UiRect::axes(Val::Px(12.0), Val::Px(7.0)),
                                 border_radius: BorderRadius::all(Val::Px(6.0)),
                                 ..default()
                             },
@@ -653,6 +683,28 @@ fn spawn_pause_menu(
                                 MenuTextSlot::PlayMode,
                             );
                         });
+
+                    // Display mode row
+                    spawn_setting_row(settings, "Display", |row| {
+                        spawn_compact_button(
+                            row,
+                            init_display.label(),
+                            MenuAction::ToggleDisplayMode,
+                            Val::Px(120.0),
+                            MenuTextSlot::DisplayMode,
+                        );
+                    });
+
+                    // Physical resolution row
+                    spawn_setting_row(settings, "Resolution", |row| {
+                        spawn_compact_button(
+                            row,
+                            &init_res_label,
+                            MenuAction::CycleResolution,
+                            Val::Px(152.0),
+                            MenuTextSlot::Resolution,
+                        );
+                    });
 
                     // VSync row
                     spawn_setting_row(settings, "VSync", |row| {
@@ -714,8 +766,8 @@ fn spawn_pause_menu(
                             Node {
                                 flex_direction: FlexDirection::Column,
                                 align_items: AlignItems::Stretch,
-                                row_gap: Val::Px(8.0),
-                                padding: UiRect::axes(Val::Px(12.0), Val::Px(10.0)),
+                                row_gap: Val::Px(6.0),
+                                padding: UiRect::axes(Val::Px(12.0), Val::Px(7.0)),
                                 border_radius: BorderRadius::all(Val::Px(6.0)),
                                 ..default()
                             },
@@ -794,7 +846,7 @@ fn spawn_action_button<'a>(
         MenuButton(action),
         RelativeCursorPosition::default(),
         Node {
-            height: Val::Px(42.0),
+            height: Val::Px(38.0),
             justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
             border: UiRect::all(Val::Px(1.0)),
@@ -828,7 +880,7 @@ fn spawn_compact_button(
             RelativeCursorPosition::default(),
             Node {
                 width,
-                height: Val::Px(34.0),
+                height: Val::Px(32.0),
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
                 border: UiRect::all(Val::Px(1.0)),
@@ -859,7 +911,7 @@ fn spawn_setting_row(
                 flex_direction: FlexDirection::Row,
                 justify_content: JustifyContent::SpaceBetween,
                 align_items: AlignItems::Center,
-                padding: UiRect::axes(Val::Px(12.0), Val::Px(10.0)),
+                padding: UiRect::axes(Val::Px(12.0), Val::Px(7.0)),
                 border_radius: BorderRadius::all(Val::Px(6.0)),
                 ..default()
             },
@@ -973,6 +1025,8 @@ const fn menu_action_visible(
             MenuAction::SaveAndTitle => can_return_title,
             MenuAction::Resume | MenuAction::OpenSettings | MenuAction::SaveAndQuit => true,
             MenuAction::TogglePlayMode
+            | MenuAction::ToggleDisplayMode
+            | MenuAction::CycleResolution
             | MenuAction::ToggleVsync
             | MenuAction::ToggleMenuBg
             | MenuAction::SensitivityDown
@@ -983,7 +1037,9 @@ const fn menu_action_visible(
         },
         UiPage::Settings => match action {
             MenuAction::TogglePlayMode => has_active_world,
-            MenuAction::ToggleVsync
+            MenuAction::ToggleDisplayMode
+            | MenuAction::CycleResolution
+            | MenuAction::ToggleVsync
             | MenuAction::ToggleMenuBg
             | MenuAction::SensitivityDown
             | MenuAction::SensitivityUp
@@ -1015,6 +1071,26 @@ fn sync_initial_runtime_mode(
     sync_camera_and_winit_mode(&mut commands, &menu, &mut targets);
 }
 
+#[derive(SystemParam)]
+struct MenuActionTargets<'w, 's> {
+    inventory: Option<ResMut<'w, PlayerInventory>>,
+    player: Option<ResMut<'w, PlayerState>>,
+    fly_cam: Query<'w, 's, &'static Transform, With<FlyCamera>>,
+    primary: Query<
+        'w,
+        's,
+        (
+            &'static mut Window,
+            &'static mut CursorOptions,
+            Option<&'static OnMonitor>,
+        ),
+        With<PrimaryWindow>,
+    >,
+    monitors: Query<'w, 's, (Entity, &'static Monitor, Has<PrimaryMonitor>)>,
+    settings: Option<ResMut<'w, SettingsState>>,
+    fallback_windowed_size: Local<'s, Option<(u32, u32)>>,
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "菜单输入处理在单帧内同步窗口焦点、快捷键与设置按钮动作"
@@ -1026,10 +1102,7 @@ fn drive_pause_menu(
     mut menu: ResMut<PauseMenuState>,
     mut cam_state: ResMut<CameraState>,
     mut view_config: ResMut<ViewConfig>,
-    mut inventory: Option<ResMut<PlayerInventory>>,
-    mut player: Option<ResMut<PlayerState>>,
-    fly_cam: Query<&Transform, With<FlyCamera>>,
-    mut primary: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
+    mut targets: MenuActionTargets,
     nodes: Query<(&MenuButton, &RelativeCursorPosition)>,
     title_available: Option<Res<TitleAvailable>>,
     streamer_host: NonSend<StreamerHost>,
@@ -1052,7 +1125,7 @@ fn drive_pause_menu(
         }
     }
 
-    let window_focused_flag = primary.single().is_ok_and(|(w, _)| w.focused);
+    let window_focused_flag = targets.primary.single().is_ok_and(|(w, _, _)| w.focused);
     let lost_focus_now = saw_lost_focus || !window_focused_flag;
     let regained_focus_now = !lost_focus_now && (saw_gain_focus || !menu.prev_window_focused);
     menu.prev_window_focused = window_focused_flag && !saw_lost_focus;
@@ -1075,28 +1148,28 @@ fn drive_pause_menu(
 
     if can_interact {
         if keys.just_pressed(KeyCode::Escape) {
-            let mut win = primary.single_mut().ok();
-            let win_ref = win.as_mut().map(|(w, _)| &mut **w);
+            let mut win = targets.primary.single_mut().ok();
+            let win_ref = win.as_mut().map(|(w, _, _)| &mut **w);
             let _ = menu.navigate_back(&mut cam_state, win_ref, left_held);
         } else if keys.just_pressed(KeyCode::KeyE) {
             if menu.is_playing() && has_active_world {
                 menu.goto_page(UiPage::Inventory, left_held);
             } else if menu.active_page() == Some(UiPage::Inventory) {
-                let mut win = primary.single_mut().ok();
-                let win_ref = win.as_mut().map(|(w, _)| &mut **w);
+                let mut win = targets.primary.single_mut().ok();
+                let win_ref = win.as_mut().map(|(w, _, _)| &mut **w);
                 let _ = menu.navigate_back(&mut cam_state, win_ref, left_held);
             }
         } else if keys.just_pressed(KeyCode::KeyC) {
             if menu.is_playing() && has_active_world {
                 menu.goto_page(UiPage::ItemContext, left_held);
             } else if menu.active_page() == Some(UiPage::ItemContext) {
-                let mut win = primary.single_mut().ok();
-                let win_ref = win.as_mut().map(|(w, _)| &mut **w);
+                let mut win = targets.primary.single_mut().ok();
+                let win_ref = win.as_mut().map(|(w, _, _)| &mut **w);
                 let _ = menu.navigate_back(&mut cam_state, win_ref, left_held);
             }
         } else if keys.just_pressed(KeyCode::Tab) {
             if menu.is_playing() && has_active_world {
-                if let Ok((mut win, _)) = primary.single_mut()
+                if let Ok((mut win, _, _)) = targets.primary.single_mut()
                     && win.width() > 0.0
                     && win.height() > 0.0
                 {
@@ -1123,10 +1196,7 @@ fn drive_pause_menu(
                     &mut menu,
                     &mut cam_state,
                     &mut view_config,
-                    inventory.as_deref_mut(),
-                    player.as_deref_mut(),
-                    fly_cam.single().ok(),
-                    &mut primary,
+                    &mut targets,
                     &mut unload_to_title,
                     &mut exit,
                     left_held,
@@ -1148,7 +1218,8 @@ fn sync_menu_runtime(
     mut cam_state: ResMut<CameraState>,
     view_config: Res<ViewConfig>,
     inventory: Option<Res<PlayerInventory>>,
-    mut primary: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
+    mut primary: Query<(&mut Window, &mut CursorOptions, Option<&OnMonitor>), With<PrimaryWindow>>,
+    monitors: Query<(Entity, &Monitor, Has<PrimaryMonitor>)>,
     mut targets: RuntimeModeTargets,
     mut nodes: MenuNodes,
     mut texts: Query<(&MenuTextSlot, &mut Text, &mut TextColor)>,
@@ -1173,12 +1244,21 @@ fn sync_menu_runtime(
     let play_mode = inventory
         .as_deref()
         .map_or(PlayMode::Survival, |inv| inv.profile.play_mode);
-    if let Ok((window, mut cursor_options)) = primary.single_mut() {
+    if let Ok((window, mut cursor_options, on_monitor)) = primary.single_mut() {
         apply_cursor_lock(&mut cursor_options, should_lock);
+        let display_mode = display_mode_from_window(&window);
+        let monitor_size = current_monitor_physical_size(on_monitor, &monitors);
+        let res_label = format_resolution_label(
+            display_mode,
+            (window.physical_width(), window.physical_height()),
+            monitor_size,
+        );
         sync_menu_ui(
             &menu,
             &view_config,
             play_mode,
+            display_mode,
+            &res_label,
             window.present_mode == PresentMode::AutoVsync,
             visual_left_held,
             can_return_title,
@@ -1264,17 +1344,21 @@ fn apply_menu_action(
     menu: &mut PauseMenuState,
     cam_state: &mut CameraState,
     view_config: &mut ViewConfig,
-    inventory: Option<&mut PlayerInventory>,
-    player: Option<&mut PlayerState>,
-    camera_tf: Option<&Transform>,
-    primary: &mut Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
+    targets: &mut MenuActionTargets,
     unload_to_title: &mut MessageWriter<UnloadToTitle>,
     exit: &mut MessageWriter<AppExit>,
     left_held: bool,
 ) {
+    let fallback = targets.fallback_windowed_size.get_or_insert_with(|| {
+        targets.primary.single().map_or(
+            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
+            |(w, _, _)| (w.physical_width(), w.physical_height()),
+        )
+    });
+    let mut persist_non_display_setting = false;
     match (menu.active_page(), action) {
         (Some(UiPage::PauseMain), MenuAction::Resume) => {
-            if let Ok((mut window, _)) = primary.single_mut() {
+            if let Ok((mut window, _, _)) = targets.primary.single_mut() {
                 menu.enter_playing(cam_state, Some(&mut window), left_held);
             }
         }
@@ -1288,21 +1372,50 @@ fn apply_menu_action(
             exit.write(AppExit::Success);
         }
         (Some(UiPage::Settings), MenuAction::TogglePlayMode) => {
-            if let Some(inv) = inventory {
+            if let Some(inv) = targets.inventory.as_deref_mut() {
                 let next = match inv.profile.play_mode {
                     PlayMode::Survival => PlayMode::Creative,
                     PlayMode::Creative => PlayMode::Survival,
                 };
-                set_play_mode(inv, next, player, cam_state, camera_tf);
+                set_play_mode(
+                    inv,
+                    next,
+                    targets.player.as_deref_mut(),
+                    cam_state,
+                    targets.fly_cam.single().ok(),
+                );
+            }
+        }
+        (Some(UiPage::Settings), MenuAction::ToggleDisplayMode) => {
+            if let Ok((mut window, _, on_monitor)) = targets.primary.single_mut() {
+                let monitor_size = current_monitor_physical_size(on_monitor, &targets.monitors);
+                apply_display_mode_toggle(
+                    &mut window,
+                    monitor_size,
+                    targets.settings.as_deref_mut(),
+                    fallback,
+                );
+            }
+        }
+        (Some(UiPage::Settings), MenuAction::CycleResolution) => {
+            if let Ok((mut window, _, on_monitor)) = targets.primary.single_mut() {
+                let monitor_size = current_monitor_physical_size(on_monitor, &targets.monitors);
+                let _ = apply_cycle_resolution(
+                    &mut window,
+                    monitor_size,
+                    targets.settings.as_deref_mut(),
+                    fallback,
+                );
             }
         }
         (Some(UiPage::Settings), MenuAction::ToggleVsync) => {
-            if let Ok((mut window, _)) = primary.single_mut() {
+            if let Ok((mut window, _, _)) = targets.primary.single_mut() {
                 window.present_mode = if window.present_mode == PresentMode::AutoVsync {
                     PresentMode::AutoNoVsync
                 } else {
                     PresentMode::AutoVsync
                 };
+                persist_non_display_setting = true;
             }
         }
         (Some(UiPage::Settings), MenuAction::ToggleMenuBg) => {
@@ -1310,23 +1423,33 @@ fn apply_menu_action(
                 MenuBgMode::Live30Fps => MenuBgMode::EcoOff,
                 MenuBgMode::EcoOff => MenuBgMode::Live30Fps,
             };
+            persist_non_display_setting = true;
         }
         (Some(UiPage::Settings), MenuAction::SensitivityDown) => {
             step_sensitivity(menu, cam_state, -1.0);
+            persist_non_display_setting = true;
         }
         (Some(UiPage::Settings), MenuAction::SensitivityUp) => {
             step_sensitivity(menu, cam_state, 1.0);
+            persist_non_display_setting = true;
         }
         (Some(UiPage::Settings), MenuAction::ViewDistance(lod)) => {
             view_config.lod_max = lod.min(world::MAX_LOD_LEVEL);
+            persist_non_display_setting = true;
         }
         (Some(UiPage::Settings), MenuAction::CycleLodQuality) => {
             view_config.lod_quality = view_config.lod_quality.next();
+            persist_non_display_setting = true;
         }
         (Some(UiPage::Settings), MenuAction::Back) => {
             let _ = menu.navigate_back(cam_state, None, left_held);
         }
         _ => {}
+    }
+
+    if persist_non_display_setting && let Some(state) = targets.settings.as_deref_mut() {
+        let win_ref = targets.primary.single().ok().map(|(w, _, _)| w);
+        state.record_ui_change_and_save(win_ref, menu, view_config);
     }
 }
 
@@ -1347,6 +1470,8 @@ fn sync_menu_ui(
     menu: &PauseMenuState,
     view_config: &ViewConfig,
     play_mode: PlayMode,
+    display_mode: DisplayMode,
+    resolution_label: &str,
     vsync_on: bool,
     left_held: bool,
     can_return_title: bool,
@@ -1380,6 +1505,7 @@ fn sync_menu_ui(
         set_flex_vis(&mut node, &mut vis, active);
     }
 
+    let is_borderless = display_mode == DisplayMode::Borderless;
     for (btn, mut rel_cursor, mut bg, mut border) in &mut nodes.buttons {
         let visible = active_page
             .is_some_and(|p| menu_action_visible(p, can_return_title, has_active_world, btn.0));
@@ -1389,12 +1515,14 @@ fn sync_menu_ui(
         if !show_overlay {
             continue;
         }
-        let hovered = visible && rel_cursor.cursor_over;
+        let disabled_res = btn.0 == MenuAction::CycleResolution && is_borderless;
+        let hovered = visible && !disabled_res && rel_cursor.cursor_over;
         let pressed = hovered && left_held;
         let tone = match btn.0 {
             MenuAction::SaveAndQuit => ButtonTone::Danger,
             MenuAction::Resume => ButtonTone::Accent,
             MenuAction::TogglePlayMode if play_mode == PlayMode::Creative => ButtonTone::Accent,
+            MenuAction::ToggleDisplayMode if is_borderless => ButtonTone::Accent,
             MenuAction::ToggleVsync if vsync_on => ButtonTone::Accent,
             MenuAction::ToggleMenuBg if menu.bg_mode == MenuBgMode::EcoOff => ButtonTone::Accent,
             MenuAction::ViewDistance(lod) if view_config.lod_max == lod => ButtonTone::Accent,
@@ -1447,6 +1575,20 @@ fn sync_menu_ui(
                         PlayMode::Creative => "Creative",
                     },
                 );
+            }
+            MenuTextSlot::DisplayMode if active_page == Some(UiPage::Settings) => {
+                set_text(&mut text, display_mode.label());
+            }
+            MenuTextSlot::Resolution if active_page == Some(UiPage::Settings) => {
+                set_text(&mut text, resolution_label);
+                let target_color = if is_borderless {
+                    TEXT_MUTED
+                } else {
+                    TEXT_PRIMARY
+                };
+                if color.0 != target_color {
+                    color.0 = target_color;
+                }
             }
             MenuTextSlot::Vsync if active_page == Some(UiPage::Settings) => {
                 set_text(&mut text, if vsync_on { "ON" } else { "OFF" });
@@ -2361,5 +2503,157 @@ mod tests {
         let t3 = t2 + Duration::from_millis(5);
         assert_eq!(pacer.next_sleep(true, t3), None);
         assert_eq!(pacer.last_frame_end, Some(t3));
+    }
+
+    #[test]
+    fn settings_ui_display_resolution_auto_saves_and_uses_pure_ascii() {
+        use bevy::window::{MonitorSelection, WindowMode};
+
+        use crate::settings::{SETTINGS_FILE_NAME, SettingsPlugin, UserSettings};
+
+        let saves_dir = TempWorldDir::prepare().expect("temp saves dir");
+        let (mut app, window_entity) = setup_interactive_test_app(PresentMode::AutoVsync, None);
+        app.add_plugins(SettingsPlugin {
+            initial: UserSettings {
+                window_width: 1280,
+                window_height: 720,
+                ..UserSettings::default()
+            },
+            saves_root: saves_dir.path().to_path_buf(),
+        });
+
+        let mon_entity = app
+            .world_mut()
+            .spawn((
+                PrimaryMonitor,
+                Monitor {
+                    name: Some("QHD".to_owned()),
+                    physical_width: 2560,
+                    physical_height: 1440,
+                    physical_position: IVec2::ZERO,
+                    refresh_rate_millihertz: Some(144_000),
+                    scale_factor: 1.5,
+                    video_modes: Vec::new(),
+                },
+            ))
+            .id();
+        app.world_mut()
+            .entity_mut(window_entity)
+            .insert(OnMonitor(mon_entity));
+        app.update();
+
+        // 打开 Settings 前尚未改动设置，不得落盘 settings.toml。
+        assert!(!saves_dir.path().join(SETTINGS_FILE_NAME).exists());
+        click_menu_button(&mut app, MenuAction::OpenSettings);
+
+        // 校验全部菜单文本均为纯 ASCII。
+        {
+            let world = app.world_mut();
+            let mut q = world.query::<&Text>();
+            for text in q.iter(world) {
+                assert!(
+                    text.0.is_ascii(),
+                    "菜单 UI 文本必须为纯 ASCII: {:?}",
+                    text.0
+                );
+            }
+        }
+
+        let slot_text = |app: &mut App, target: MenuTextSlot| -> (String, Color) {
+            let world = app.world_mut();
+            let mut q = world.query::<(&MenuTextSlot, &Text, &TextColor)>();
+            q.iter(world)
+                .find(|(slot, _, _)| **slot == target)
+                .map(|(_, text, color)| (text.0.clone(), color.0))
+                .unwrap()
+        };
+
+        assert_eq!(slot_text(&mut app, MenuTextSlot::DisplayMode).0, "Windowed");
+        assert_eq!(slot_text(&mut app, MenuTextSlot::Resolution).0, "1280x720");
+
+        // 点击 Resolution 在 2560x1440 屏上循环至 1600x900，并自动保存 settings.toml。
+        click_menu_button(&mut app, MenuAction::CycleResolution);
+        assert_eq!(slot_text(&mut app, MenuTextSlot::Resolution).0, "1600x900");
+        assert_eq!(
+            app.world()
+                .entity(window_entity)
+                .get::<Window>()
+                .unwrap()
+                .physical_size(),
+            UVec2::new(1600, 900)
+        );
+        let saved_res = UserSettings::load_or_default(saves_dir.path());
+        assert_eq!(
+            (saved_res.window_width, saved_res.window_height),
+            (1600, 900)
+        );
+
+        // 切换 Display -> Borderless：显示 Native 2560x1440 (muted)，点击 Resolution 为无害空操作。
+        click_menu_button(&mut app, MenuAction::ToggleDisplayMode);
+        assert_eq!(
+            app.world()
+                .entity(window_entity)
+                .get::<Window>()
+                .unwrap()
+                .mode,
+            WindowMode::BorderlessFullscreen(MonitorSelection::Current)
+        );
+        assert_eq!(
+            slot_text(&mut app, MenuTextSlot::DisplayMode).0,
+            "Borderless"
+        );
+        let (res_label, res_color) = slot_text(&mut app, MenuTextSlot::Resolution);
+        assert_eq!(res_label, "Native 2560x1440");
+        assert_eq!(res_color, TEXT_MUTED);
+
+        click_menu_button(&mut app, MenuAction::CycleResolution);
+        assert_eq!(
+            UserSettings::load_or_default(saves_dir.path()).display_mode,
+            DisplayMode::Borderless
+        );
+        assert_eq!(
+            (
+                UserSettings::load_or_default(saves_dir.path()).window_width,
+                UserSettings::load_or_default(saves_dir.path()).window_height
+            ),
+            (1600, 900)
+        );
+
+        // 切回 Windowed：恢复 1600x900，再改动其他设置（VSync/灵敏度/视距/质量/背景）并校验持久化。
+        click_menu_button(&mut app, MenuAction::ToggleDisplayMode);
+        assert_eq!(
+            app.world()
+                .entity(window_entity)
+                .get::<Window>()
+                .unwrap()
+                .mode,
+            WindowMode::Windowed
+        );
+        assert_eq!(
+            app.world()
+                .entity(window_entity)
+                .get::<Window>()
+                .unwrap()
+                .physical_size(),
+            UVec2::new(1600, 900)
+        );
+
+        click_menu_button(&mut app, MenuAction::ToggleVsync);
+        click_menu_button(&mut app, MenuAction::ToggleMenuBg);
+        click_menu_button(&mut app, MenuAction::SensitivityUp);
+        click_menu_button(&mut app, MenuAction::ViewDistance(2));
+        click_menu_button(&mut app, MenuAction::CycleLodQuality);
+
+        let final_saved = UserSettings::load_or_default(saves_dir.path());
+        assert_eq!(final_saved.display_mode, DisplayMode::Windowed);
+        assert_eq!(
+            (final_saved.window_width, final_saved.window_height),
+            (1600, 900)
+        );
+        assert!(!final_saved.vsync);
+        assert_eq!(final_saved.menu_bg_mode, MenuBgMode::EcoOff);
+        assert!((final_saved.sensitivity_scale - 1.25).abs() < 1e-6);
+        assert_eq!(final_saved.lod_max, 2);
+        assert_eq!(final_saved.lod_quality, LodQuality::High);
     }
 }

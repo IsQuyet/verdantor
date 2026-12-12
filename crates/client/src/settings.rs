@@ -1,0 +1,842 @@
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
+
+use bevy::prelude::*;
+use bevy::window::{
+    Monitor, MonitorSelection, OnMonitor, PresentMode, PrimaryMonitor, PrimaryWindow, WindowMode,
+    WindowPosition,
+};
+use world::serde::{Deserialize, Serialize};
+use world::toml;
+use world::{LodQuality, MAX_LOD_LEVEL};
+
+use crate::camera::ViewConfig;
+use crate::menu::{MenuBgMode, MenuStep, PauseMenuState};
+
+pub const SETTINGS_FILE_NAME: &str = "settings.toml";
+const SETTINGS_TMP_FILE_NAME: &str = "settings.toml.tmp";
+
+pub const MIN_WINDOW_WIDTH: u32 = 320;
+pub const MAX_WINDOW_WIDTH: u32 = 7680;
+pub const MIN_WINDOW_HEIGHT: u32 = 240;
+pub const MAX_WINDOW_HEIGHT: u32 = 4320;
+
+pub const DEFAULT_WINDOW_WIDTH: u32 = 1920;
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 1080;
+
+pub const RESOLUTION_PRESETS: [(u32, u32); 5] = [
+    (1280, 720),
+    (1600, 900),
+    (1920, 1080),
+    (2560, 1440),
+    (3840, 2160),
+];
+
+/// 客户端显示模式（持久化至 `<saves_root>/settings.toml`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(crate = "world::serde", rename_all = "lowercase")]
+pub enum DisplayMode {
+    #[default]
+    Windowed,
+    Borderless,
+}
+
+impl DisplayMode {
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Windowed => "Windowed",
+            Self::Borderless => "Borderless",
+        }
+    }
+}
+
+/// 跨世界全局用户设置（持久化至 `<saves_root>/settings.toml`，加载时自动限幅）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(crate = "world::serde", default)]
+pub struct UserSettings {
+    pub display_mode: DisplayMode,
+    pub window_width: u32,
+    pub window_height: u32,
+    pub vsync: bool,
+    pub menu_bg_mode: MenuBgMode,
+    pub sensitivity_scale: f32,
+    pub lod_max: u8,
+    pub lod_quality: LodQuality,
+}
+
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            display_mode: DisplayMode::Windowed,
+            window_width: DEFAULT_WINDOW_WIDTH,
+            window_height: DEFAULT_WINDOW_HEIGHT,
+            vsync: true,
+            menu_bg_mode: MenuBgMode::Live30Fps,
+            sensitivity_scale: 1.0,
+            lod_max: MAX_LOD_LEVEL,
+            lod_quality: LodQuality::Medium,
+        }
+    }
+}
+
+impl UserSettings {
+    /// 对所有数值字段执行安全边界夹紧与非有限数兜底。
+    #[must_use]
+    pub fn clamped(mut self) -> Self {
+        self.window_width = self.window_width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH);
+        self.window_height = self
+            .window_height
+            .clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
+        self.sensitivity_scale = if self.sensitivity_scale.is_finite() {
+            self.sensitivity_scale.clamp(
+                PauseMenuState::MIN_SENSITIVITY_SCALE,
+                PauseMenuState::MAX_SENSITIVITY_SCALE,
+            )
+        } else {
+            1.0
+        };
+        self.lod_max = self.lod_max.clamp(1, MAX_LOD_LEVEL);
+        self
+    }
+
+    /// 从 TOML 文本解析；若格式损坏则返回默认设置且永不 panic。
+    #[must_use]
+    pub fn from_toml_str_or_default(text: &str) -> Self {
+        toml::from_str::<Self>(text)
+            .map(Self::clamped)
+            .unwrap_or_default()
+    }
+
+    /// 从 `<saves_root>/settings.toml` 读取设置；文件缺失或损坏时安全回退默认。
+    #[must_use]
+    pub fn load_or_default(saves_root: &Path) -> Self {
+        let path = saves_root.join(SETTINGS_FILE_NAME);
+        match fs::read_to_string(&path) {
+            Ok(text) => Self::from_toml_str_or_default(&text),
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// 原子写入 `<saves_root>/settings.toml`（必要时自动创建父目录）。
+    pub fn save_to_dir(&self, saves_root: &Path) -> Result<(), String> {
+        fs::create_dir_all(saves_root).map_err(|e| {
+            format!(
+                "Failed to create settings directory '{}': {e}",
+                saves_root.display()
+            )
+        })?;
+        let normalized = self.clone().clamped();
+        let text = toml::to_string_pretty(&normalized)
+            .map_err(|e| format!("Failed to serialize {SETTINGS_FILE_NAME}: {e}"))?;
+        write_atomic_file(
+            saves_root,
+            SETTINGS_TMP_FILE_NAME,
+            SETTINGS_FILE_NAME,
+            text.as_bytes(),
+        )
+        .map_err(|e| {
+            format!(
+                "Failed to write '{}/{SETTINGS_FILE_NAME}': {e}",
+                saves_root.display()
+            )
+        })
+    }
+}
+
+/// 解析 CLI `--resolution <WxH>` 参数（支持大小写 `x`/`X` 并校验物理像素范围）。
+pub fn parse_resolution_arg(raw: &str) -> Result<(u32, u32), String> {
+    let trimmed = raw.trim();
+    let Some((w_str, h_str)) = trimmed.split_once(['x', 'X']) else {
+        return Err(format!(
+            "--resolution 参数 '{raw}' 无效（应为 <W>x<H>，例如 1920x1080）"
+        ));
+    };
+    if w_str.is_empty()
+        || h_str.is_empty()
+        || !w_str.bytes().all(|b| b.is_ascii_digit())
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!(
+            "--resolution 参数 '{raw}' 无效（宽高必须为正整数）"
+        ));
+    }
+    let width: u32 = w_str
+        .parse()
+        .map_err(|e| format!("--resolution 宽度 '{w_str}' 无效: {e}"))?;
+    let height: u32 = h_str
+        .parse()
+        .map_err(|e| format!("--resolution 高度 '{h_str}' 无效: {e}"))?;
+    if !(MIN_WINDOW_WIDTH..=MAX_WINDOW_WIDTH).contains(&width)
+        || !(MIN_WINDOW_HEIGHT..=MAX_WINDOW_HEIGHT).contains(&height)
+    {
+        return Err(format!(
+            "--resolution '{raw}' 超出范围（要求宽度 {MIN_WINDOW_WIDTH}..={MAX_WINDOW_WIDTH}，高度 {MIN_WINDOW_HEIGHT}..={MAX_WINDOW_HEIGHT}）"
+        ));
+    }
+    Ok((width, height))
+}
+
+#[inline]
+#[must_use]
+pub const fn display_mode_from_window(window: &Window) -> DisplayMode {
+    match window.mode {
+        WindowMode::Windowed => DisplayMode::Windowed,
+        WindowMode::BorderlessFullscreen(_) | WindowMode::Fullscreen(_, _) => {
+            DisplayMode::Borderless
+        }
+    }
+}
+
+/// 查询当前窗口所在显示器的物理像素分辨率（依次回退：`OnMonitor` -> `PrimaryMonitor` -> 首个显示器）。
+#[must_use]
+pub fn current_monitor_physical_size(
+    on_monitor: Option<&OnMonitor>,
+    monitors: &Query<(Entity, &Monitor, Has<PrimaryMonitor>)>,
+) -> Option<(u32, u32)> {
+    if let Some(link) = on_monitor
+        && let Ok((_, mon, _)) = monitors.get(link.0)
+        && mon.physical_width > 0
+        && mon.physical_height > 0
+    {
+        return Some((mon.physical_width, mon.physical_height));
+    }
+    if let Some((_, mon, _)) = monitors.iter().find(|(_, mon, is_primary)| {
+        *is_primary && mon.physical_width > 0 && mon.physical_height > 0
+    }) {
+        return Some((mon.physical_width, mon.physical_height));
+    }
+    monitors
+        .iter()
+        .find(|(_, mon, _)| mon.physical_width > 0 && mon.physical_height > 0)
+        .map(|(_, mon, _)| (mon.physical_width, mon.physical_height))
+}
+
+/// 过滤不超过当前显示器物理像素尺寸的窗口分辨率预设（至少保留一项兜底尺寸）。
+#[must_use]
+pub fn valid_presets_for_monitor(monitor_size: Option<(u32, u32)>) -> Vec<(u32, u32)> {
+    let Some((mw, mh)) = monitor_size else {
+        return RESOLUTION_PRESETS.to_vec();
+    };
+    let filtered: Vec<(u32, u32)> = RESOLUTION_PRESETS
+        .iter()
+        .copied()
+        .filter(|&(pw, ph)| pw <= mw && ph <= mh)
+        .collect();
+    if filtered.is_empty() {
+        if mw > 0 && mh > 0 {
+            vec![(
+                mw.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH),
+                mh.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT),
+            )]
+        } else {
+            vec![RESOLUTION_PRESETS[0]]
+        }
+    } else {
+        filtered
+    }
+}
+
+/// 将窗口物理分辨率限制在显示器物理边界内：超界时回退到最大可用预设（如 `<1080p` 屏回退 `1280x720`）。
+#[must_use]
+pub fn clamp_windowed_resolution(
+    width: u32,
+    height: u32,
+    monitor_size: Option<(u32, u32)>,
+) -> (u32, u32) {
+    let w = width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH);
+    let h = height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
+    let Some((mw, mh)) = monitor_size else {
+        return (w, h);
+    };
+    if mw == 0 || mh == 0 {
+        return (w, h);
+    }
+    if w <= mw && h <= mh {
+        return (w, h);
+    }
+    let presets = valid_presets_for_monitor(Some((mw, mh)));
+    presets.last().copied().unwrap_or(RESOLUTION_PRESETS[0])
+}
+
+/// 计算点击 `Resolution` 按钮后的下一档可用物理分辨率（支持从自定义缩放尺寸平滑衔接至更大预设）。
+#[must_use]
+pub fn next_resolution_preset(current: (u32, u32), monitor_size: Option<(u32, u32)>) -> (u32, u32) {
+    let presets = valid_presets_for_monitor(monitor_size);
+    if let Some(idx) = presets.iter().position(|&p| p == current) {
+        return presets[(idx + 1) % presets.len()];
+    }
+    let current_area = u64::from(current.0) * u64::from(current.1);
+    presets
+        .iter()
+        .copied()
+        .find(|&(pw, ph)| u64::from(pw) * u64::from(ph) > current_area)
+        .unwrap_or(presets[0])
+}
+
+/// 格式化 Settings 页面中的 `Resolution` 按钮文本（100% 纯 ASCII）。
+#[must_use]
+pub fn format_resolution_label(
+    mode: DisplayMode,
+    window_physical: (u32, u32),
+    monitor_size: Option<(u32, u32)>,
+) -> String {
+    match mode {
+        DisplayMode::Borderless => {
+            let (w, h) = monitor_size.unwrap_or(window_physical);
+            format!("Native {w}x{h}")
+        }
+        DisplayMode::Windowed => {
+            let (w, h) = window_physical;
+            if RESOLUTION_PRESETS.contains(&(w, h)) {
+                format!("{w}x{h}")
+            } else {
+                format!("Custom {w}x{h}")
+            }
+        }
+    }
+}
+
+#[derive(Resource, Debug, Clone)]
+pub(crate) struct SettingsState {
+    pub(crate) settings: UserSettings,
+    pub(crate) saves_root: PathBuf,
+    pub(crate) startup_applied: bool,
+    pending_windowed_restore: Option<((u32, u32), u8)>,
+}
+
+impl SettingsState {
+    pub(crate) fn new(initial: UserSettings, saves_root: PathBuf) -> Self {
+        Self {
+            settings: initial.clamped(),
+            saves_root,
+            startup_applied: false,
+            pending_windowed_restore: None,
+        }
+    }
+
+    pub(crate) fn save_quietly(&self) {
+        if let Err(err) = self.settings.save_to_dir(&self.saves_root) {
+            eprintln!("verdantor: {err}");
+        }
+    }
+
+    /// 任意非显示类的 Settings UI 修改后同步当前窗口状态并落盘 `settings.toml`。
+    pub(crate) fn record_ui_change_and_save(
+        &mut self,
+        window: Option<&Window>,
+        menu: &PauseMenuState,
+        view_config: &ViewConfig,
+    ) {
+        if let Some(win) = window {
+            self.settings.vsync = win.present_mode == PresentMode::AutoVsync;
+            let mode = display_mode_from_window(win);
+            self.settings.display_mode = mode;
+            if mode == DisplayMode::Windowed && self.startup_applied {
+                let phys = win.physical_size();
+                if phys.x >= MIN_WINDOW_WIDTH && phys.y >= MIN_WINDOW_HEIGHT {
+                    self.settings.window_width = phys.x.min(MAX_WINDOW_WIDTH);
+                    self.settings.window_height = phys.y.min(MAX_WINDOW_HEIGHT);
+                }
+            }
+        }
+        self.settings.menu_bg_mode = menu.bg_mode;
+        self.settings.sensitivity_scale = menu.sensitivity_scale;
+        if view_config.lod_max >= 1 {
+            self.settings.lod_max = view_config.lod_max.min(MAX_LOD_LEVEL);
+        }
+        self.settings.lod_quality = view_config.lod_quality;
+        self.save_quietly();
+    }
+}
+
+/// 在 `Windowed` 与 `Borderless` 间切换，记忆上次窗口物理尺寸并在切回时按物理像素恢复（HiDPI 安全）。
+pub(crate) fn apply_display_mode_toggle(
+    window: &mut Window,
+    monitor_size: Option<(u32, u32)>,
+    settings: Option<&mut SettingsState>,
+    fallback_windowed_size: &mut (u32, u32),
+) {
+    match display_mode_from_window(window) {
+        DisplayMode::Windowed => {
+            let phys = window.physical_size();
+            let remembered = if phys.x >= MIN_WINDOW_WIDTH && phys.y >= MIN_WINDOW_HEIGHT {
+                (
+                    phys.x.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH),
+                    phys.y.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT),
+                )
+            } else {
+                *fallback_windowed_size
+            };
+            *fallback_windowed_size = remembered;
+            window.mode = WindowMode::BorderlessFullscreen(MonitorSelection::Current);
+            if let Some(state) = settings {
+                state.settings.window_width = remembered.0;
+                state.settings.window_height = remembered.1;
+                state.settings.display_mode = DisplayMode::Borderless;
+                state.pending_windowed_restore = None;
+                state.save_quietly();
+            }
+        }
+        DisplayMode::Borderless => {
+            let desired = settings.as_deref().map_or(*fallback_windowed_size, |s| {
+                (s.settings.window_width, s.settings.window_height)
+            });
+            let (w, h) = clamp_windowed_resolution(desired.0, desired.1, monitor_size);
+            *fallback_windowed_size = (w, h);
+            window.mode = WindowMode::Windowed;
+            // 显式写入物理像素，避免 Windows HiDPI 缩放下 WindowResolution::set 误乘 scale_factor。
+            window.resolution.set_physical_resolution(w, h);
+            window.position = WindowPosition::Centered(MonitorSelection::Current);
+            if let Some(state) = settings {
+                state.settings.display_mode = DisplayMode::Windowed;
+                state.settings.window_width = w;
+                state.settings.window_height = h;
+                state.pending_windowed_restore = Some(((w, h), 3));
+                state.save_quietly();
+            }
+        }
+    }
+}
+
+/// 在 `Windowed` 模式下切换至下一个适配当前显示器的物理分辨率预设；`Borderless` 下安全空操作。
+pub(crate) fn apply_cycle_resolution(
+    window: &mut Window,
+    monitor_size: Option<(u32, u32)>,
+    settings: Option<&mut SettingsState>,
+    fallback_windowed_size: &mut (u32, u32),
+) -> bool {
+    if display_mode_from_window(window) != DisplayMode::Windowed {
+        return false;
+    }
+    let current = (window.physical_width(), window.physical_height());
+    let (next_w, next_h) = next_resolution_preset(current, monitor_size);
+    *fallback_windowed_size = (next_w, next_h);
+    window.resolution.set_physical_resolution(next_w, next_h);
+    if let Some(state) = settings {
+        state.settings.display_mode = DisplayMode::Windowed;
+        state.settings.window_width = next_w;
+        state.settings.window_height = next_h;
+        state.pending_windowed_restore = None;
+        state.save_quietly();
+    }
+    true
+}
+
+/// 交互模式全局设置插件：首帧按显示器物理边界应用分辨率、响应全局 `F11` 并自动落盘。
+pub struct SettingsPlugin {
+    pub initial: UserSettings,
+    pub saves_root: PathBuf,
+}
+
+impl Plugin for SettingsPlugin {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(SettingsState::new(
+            self.initial.clone(),
+            self.saves_root.clone(),
+        ))
+        .add_systems(PostStartup, apply_initial_window_settings)
+        .add_systems(
+            Update,
+            (
+                handle_f11_shortcut.in_set(MenuStep::HandleMenu),
+                reconcile_window_state
+                    .in_set(MenuStep::HandleMenu)
+                    .after(handle_f11_shortcut),
+            ),
+        );
+    }
+}
+
+fn apply_initial_window_settings(
+    mut settings: ResMut<SettingsState>,
+    mut primary: Query<(&mut Window, Option<&OnMonitor>), With<PrimaryWindow>>,
+    monitors: Query<(Entity, &Monitor, Has<PrimaryMonitor>)>,
+) {
+    if settings.startup_applied {
+        return;
+    }
+    settings.startup_applied = true;
+    let Ok((mut window, on_monitor)) = primary.single_mut() else {
+        return;
+    };
+    if settings.settings.display_mode != DisplayMode::Windowed {
+        return;
+    }
+    let monitor_size = current_monitor_physical_size(on_monitor, &monitors);
+    let (w, h) = clamp_windowed_resolution(
+        settings.settings.window_width,
+        settings.settings.window_height,
+        monitor_size,
+    );
+    if window.physical_width() != w || window.physical_height() != h {
+        window.resolution.set_physical_resolution(w, h);
+        window.position = WindowPosition::Centered(MonitorSelection::Primary);
+    }
+}
+
+fn handle_f11_shortcut(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut settings: ResMut<SettingsState>,
+    mut primary: Query<(&mut Window, Option<&OnMonitor>), With<PrimaryWindow>>,
+    monitors: Query<(Entity, &Monitor, Has<PrimaryMonitor>)>,
+    mut fallback_size: Local<Option<(u32, u32)>>,
+) {
+    if !keys.just_pressed(KeyCode::F11) {
+        return;
+    }
+    let Ok((mut window, on_monitor)) = primary.single_mut() else {
+        return;
+    };
+    if !window.focused {
+        return;
+    }
+    let monitor_size = current_monitor_physical_size(on_monitor, &monitors);
+    let fallback = fallback_size.get_or_insert((
+        settings.settings.window_width,
+        settings.settings.window_height,
+    ));
+    apply_display_mode_toggle(&mut window, monitor_size, Some(&mut settings), fallback);
+}
+
+fn reconcile_window_state(
+    mut settings: ResMut<SettingsState>,
+    mut primary: Query<&mut Window, With<PrimaryWindow>>,
+) {
+    let Some(((target_w, target_h), frames_left)) = settings.pending_windowed_restore else {
+        return;
+    };
+    let Ok(mut window) = primary.single_mut() else {
+        settings.pending_windowed_restore = None;
+        return;
+    };
+    if display_mode_from_window(&window) == DisplayMode::Windowed
+        && (window.physical_width() != target_w || window.physical_height() != target_h)
+    {
+        window
+            .resolution
+            .set_physical_resolution(target_w, target_h);
+        window.position = WindowPosition::Centered(MonitorSelection::Current);
+    }
+    if frames_left <= 1 {
+        settings.pending_windowed_restore = None;
+    } else {
+        settings.pending_windowed_restore = Some(((target_w, target_h), frames_left - 1));
+    }
+}
+
+fn write_atomic_file(dir: &Path, tmp_name: &str, dst_name: &str, bytes: &[u8]) -> io::Result<()> {
+    let tmp_path = dir.join(tmp_name);
+    let dst_path = dir.join(dst_name);
+    {
+        let mut tmp = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        tmp.write_all(bytes)?;
+        tmp.sync_all()?;
+    }
+    replace_file(&tmp_path, &dst_path)
+}
+
+fn replace_file(tmp: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        for attempt in 0..8 {
+            match fs::rename(tmp, dst) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied && attempt < 7 => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    fs::remove_file(dst)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        fs::rename(tmp, dst)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp, dst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use bevy::window::WindowResolution;
+    use world::list_worlds;
+
+    use super::*;
+
+    struct TempSettingsDir(PathBuf);
+
+    impl TempSettingsDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "verdantor_settings_{tag}_{}_{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempSettingsDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn settings_toml_round_trip_partial_defaults_corrupt_fallback_and_clamping() {
+        let dir = TempSettingsDir::new("roundtrip");
+        let missing_dir = dir.0.join("nested").join("saves");
+        assert_eq!(
+            UserSettings::load_or_default(&missing_dir),
+            UserSettings::default()
+        );
+
+        let custom = UserSettings {
+            display_mode: DisplayMode::Borderless,
+            window_width: 2560,
+            window_height: 1440,
+            vsync: false,
+            menu_bg_mode: MenuBgMode::EcoOff,
+            sensitivity_scale: 1.75,
+            lod_max: 3,
+            lod_quality: LodQuality::High,
+        };
+        custom.save_to_dir(&missing_dir).expect("save settings");
+        let raw_toml = fs::read_to_string(missing_dir.join(SETTINGS_FILE_NAME)).unwrap();
+        assert!(raw_toml.contains("display_mode = \"borderless\""));
+        assert_eq!(UserSettings::load_or_default(&missing_dir), custom);
+
+        // 局部字段配置应按 #[serde(default)] 回填其余默认值，并做边界夹紧。
+        let partial = UserSettings::from_toml_str_or_default(
+            "display_mode = \"windowed\"\nvsync = false\nsensitivity_scale = 9.5\nlod_max = 0\nwindow_width = 100\nwindow_height = 99999\n",
+        );
+        assert_eq!(partial.display_mode, DisplayMode::Windowed);
+        assert!(!partial.vsync);
+        assert_eq!(partial.sensitivity_scale, 3.0);
+        assert_eq!(partial.lod_max, 1);
+        assert_eq!(partial.window_width, MIN_WINDOW_WIDTH);
+        assert_eq!(partial.window_height, MAX_WINDOW_HEIGHT);
+        assert_eq!(partial.menu_bg_mode, MenuBgMode::Live30Fps);
+        assert_eq!(partial.lod_quality, LodQuality::Medium);
+
+        // 非有限浮点数必须安全重置为 1.0。
+        let nan_sens = UserSettings::from_toml_str_or_default("sensitivity_scale = nan\n");
+        assert_eq!(nan_sens.sensitivity_scale, 1.0);
+
+        // 损坏的 TOML 文件必须安全回退默认值，不得 panic。
+        fs::write(missing_dir.join(SETTINGS_FILE_NAME), "not = [valid toml").unwrap();
+        assert_eq!(
+            UserSettings::load_or_default(&missing_dir),
+            UserSettings::default()
+        );
+
+        // 顶层 settings.toml 必须被 world::list_worlds 安全忽略。
+        custom.save_to_dir(&missing_dir).unwrap();
+        assert!(list_worlds(&missing_dir).is_empty());
+    }
+
+    #[test]
+    fn monitor_preset_filtering_clamping_and_cycling() {
+        assert_eq!(
+            valid_presets_for_monitor(Some((1366, 768))),
+            vec![(1280, 720)]
+        );
+        assert_eq!(
+            valid_presets_for_monitor(Some((1920, 1080))),
+            vec![(1280, 720), (1600, 900), (1920, 1080)]
+        );
+        assert_eq!(
+            valid_presets_for_monitor(Some((2560, 1440))),
+            vec![(1280, 720), (1600, 900), (1920, 1080), (2560, 1440)]
+        );
+        assert_eq!(
+            valid_presets_for_monitor(Some((3840, 2160))),
+            RESOLUTION_PRESETS.to_vec()
+        );
+        assert_eq!(
+            valid_presets_for_monitor(Some((1024, 768))),
+            vec![(1024, 768)]
+        );
+
+        // 小屏夹紧：1920x1080 默认值在 1366x768 屏上应回退 1280x720；4K 设置在 1080p 屏上回退 1080p。
+        assert_eq!(
+            clamp_windowed_resolution(1920, 1080, Some((1366, 768))),
+            (1280, 720)
+        );
+        assert_eq!(
+            clamp_windowed_resolution(3840, 2160, Some((1920, 1080))),
+            (1920, 1080)
+        );
+        assert_eq!(
+            clamp_windowed_resolution(1500, 900, Some((2560, 1440))),
+            (1500, 900)
+        );
+
+        // 预设与自定义窗口尺寸循环切换。
+        assert_eq!(
+            next_resolution_preset((1280, 720), Some((1920, 1080))),
+            (1600, 900)
+        );
+        assert_eq!(
+            next_resolution_preset((1920, 1080), Some((1920, 1080))),
+            (1280, 720)
+        );
+        assert_eq!(
+            next_resolution_preset((1500, 900), Some((2560, 1440))),
+            (1600, 900)
+        );
+        assert_eq!(
+            next_resolution_preset((2500, 1420), Some((2560, 1440))),
+            (2560, 1440)
+        );
+        assert_eq!(
+            next_resolution_preset((2560, 1420), Some((1920, 1080))),
+            (1280, 720)
+        );
+
+        assert_eq!(
+            format_resolution_label(DisplayMode::Windowed, (1920, 1080), Some((2560, 1440))),
+            "1920x1080"
+        );
+        assert_eq!(
+            format_resolution_label(DisplayMode::Windowed, (1500, 900), Some((2560, 1440))),
+            "Custom 1500x900"
+        );
+        assert_eq!(
+            format_resolution_label(DisplayMode::Borderless, (1500, 900), Some((2560, 1440))),
+            "Native 2560x1440"
+        );
+    }
+
+    #[test]
+    fn hidpi_150_percent_and_f11_toggle_preserve_exact_physical_pixels_and_save() {
+        let dir = TempSettingsDir::new("hidpi_f11");
+        let initial = UserSettings {
+            window_width: 1920,
+            window_height: 1080,
+            ..UserSettings::default()
+        };
+
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>();
+        app.add_plugins(SettingsPlugin {
+            initial,
+            saves_root: dir.0.clone(),
+        });
+
+        let mut win_res = WindowResolution::new(1280, 720);
+        win_res.set_scale_factor_and_apply_to_physical_size(1.5);
+        assert_eq!(win_res.physical_size(), UVec2::new(1920, 1080));
+
+        let monitor_entity = app
+            .world_mut()
+            .spawn((
+                PrimaryMonitor,
+                Monitor {
+                    name: Some("Test 1440p".to_owned()),
+                    physical_width: 2560,
+                    physical_height: 1440,
+                    physical_position: IVec2::ZERO,
+                    refresh_rate_millihertz: Some(144_000),
+                    scale_factor: 1.5,
+                    video_modes: Vec::new(),
+                },
+            ))
+            .id();
+        let window_entity = app
+            .world_mut()
+            .spawn((
+                PrimaryWindow,
+                OnMonitor(monitor_entity),
+                Window {
+                    focused: true,
+                    resolution: win_res,
+                    ..default()
+                },
+            ))
+            .id();
+
+        app.update();
+        // 启动应用不覆盖磁盘 settings.toml。
+        assert!(!dir.0.join(SETTINGS_FILE_NAME).exists());
+
+        // 模拟 150% DPI 下显式设置 1920x1080 物理像素（逻辑尺寸应为 1280x720，而非 2880x1620）。
+        {
+            let mut win = app.world_mut().entity_mut(window_entity);
+            let mut win = win.get_mut::<Window>().unwrap();
+            win.resolution.set_physical_resolution(1920, 1080);
+            assert_eq!(win.physical_size(), UVec2::new(1920, 1080));
+            assert!((win.width() - 1280.0).abs() < 1e-3);
+            assert!((win.height() - 720.0).abs() < 1e-3);
+            // 模拟用户手动拖拽窗口至自定义物理尺寸。
+            win.resolution.set_physical_resolution(1680, 960);
+        }
+
+        // 首次按 F11：切为 BorderlessFullscreen(Current)，记住 1680x960 并写入 settings.toml。
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F11);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+
+        {
+            let mut win = app.world_mut().entity_mut(window_entity);
+            let mut win = win.get_mut::<Window>().unwrap();
+            assert_eq!(
+                win.mode,
+                WindowMode::BorderlessFullscreen(MonitorSelection::Current)
+            );
+            // 模拟 OS 调整无边框窗口至显示器原生 2560x1440。
+            win.resolution.set_physical_resolution(2560, 1440);
+        }
+        let saved_borderless = UserSettings::load_or_default(&dir.0);
+        assert_eq!(saved_borderless.display_mode, DisplayMode::Borderless);
+        assert_eq!(
+            (
+                saved_borderless.window_width,
+                saved_borderless.window_height
+            ),
+            (1680, 960)
+        );
+
+        // 再次按 F11：恢复 Windowed 与精确 1680x960 物理像素并落盘。
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F11);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+
+        {
+            let win = app.world().entity(window_entity).get::<Window>().unwrap();
+            assert_eq!(win.mode, WindowMode::Windowed);
+            assert_eq!(win.physical_size(), UVec2::new(1680, 960));
+            assert!((win.scale_factor() - 1.5).abs() < 1e-6);
+        }
+        let saved_windowed = UserSettings::load_or_default(&dir.0);
+        assert_eq!(saved_windowed.display_mode, DisplayMode::Windowed);
+        assert_eq!(
+            (saved_windowed.window_width, saved_windowed.window_height),
+            (1680, 960)
+        );
+    }
+}

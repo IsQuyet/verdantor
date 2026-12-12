@@ -21,7 +21,6 @@ use bevy::render::render_resource::{IndexFormat, WgpuFeatures};
 use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 use bevy::tasks::AsyncComputeTaskPool;
-use bevy::window::PrimaryWindow;
 use mesher::SurfaceGeometry;
 use voxel::ChunkCoord;
 use world::{
@@ -45,6 +44,11 @@ const INTERACTIVE_MAX_PENDING_INSTALL: usize = 24;
 const COLD_LOAD_INSTALL_BATCH: usize = 128;
 const COLD_LOAD_MAX_IN_FLIGHT_PACK: usize = 64;
 const COLD_LOAD_IN_FLIGHT_GEN_MESH: usize = 224;
+
+/// 归一化 SSE 参考视口高度（像素）。
+/// 客户端固定使用 `720.0` 作为 LOD SSE 参考高度（仅 `fov_y_rad` 从相机透视投影实时读取），
+/// 使世界空间 LOD 切分半径、活跃区块数与 GPU 几何显存在 720p / 1080p / 2K / 4K 及窗口缩放、无边框全屏切换下完全不变。
+pub(crate) const SSE_REFERENCE_HEIGHT_PX: f32 = 720.0;
 
 thread_local! {
     static PACK_SCRATCH: RefCell<MeshPackScratch> = RefCell::new(MeshPackScratch::default());
@@ -474,7 +478,6 @@ struct StreamingEnv<'w, 's> {
     camera_state: Res<'w, CameraState>,
     view_config: Res<'w, ViewConfig>,
     camera: Single<'w, 's, (&'static Transform, &'static Projection), With<FlyCamera>>,
-    primary: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     shared_mat: Res<'w, SharedTerrainMaterial>,
 }
 
@@ -518,10 +521,6 @@ fn drive_world_streaming(
         Projection::Perspective(ref p) => p.fov,
         _ => std::f32::consts::FRAC_PI_4,
     };
-    let viewport_height_px = env
-        .primary
-        .single()
-        .map_or(720.0, |w| w.height().max(360.0));
     sync.sync_streamer_view(
         streamer,
         *env.view_config,
@@ -529,7 +528,7 @@ fn drive_world_streaming(
         camera_pos,
         camera_forward,
         fov_y_rad,
-        viewport_height_px,
+        SSE_REFERENCE_HEIGHT_PX,
     );
 
     let mut events = std::mem::take(&mut sync.events);
@@ -1808,6 +1807,95 @@ mod tests {
                 720.0,
             );
             assert_eq!(sync.last_view, before_rot);
+        }
+    }
+
+    #[test]
+    fn window_resize_and_borderless_keep_sse_view_and_lod_tree_invariant() {
+        use bevy::app::TaskPoolPlugin;
+        use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode, WindowResolution};
+        use world::LodTree;
+
+        let mut app = App::new();
+        app.add_plugins(TaskPoolPlugin::default())
+            .init_resource::<Assets<Mesh>>()
+            .insert_resource(SharedTerrainMaterial(Handle::default()))
+            .insert_resource(CameraState::new(false))
+            .insert_resource(ViewConfig {
+                radius_chunks: 2,
+                lod_max: 4,
+                lod_quality: LodQuality::Medium,
+            })
+            .insert_resource(WorldSyncState::new(false))
+            .add_systems(Update, drive_world_streaming);
+
+        let streamer = WorldStreamer::new(
+            TerrainGenerator::new(TerrainConfig::default()),
+            StreamerConfig {
+                max_lod: 4,
+                ..StreamerConfig::default()
+            },
+        );
+        app.insert_non_send(StreamerHost::from_streamer(streamer));
+
+        let window_entity = app
+            .world_mut()
+            .spawn((
+                PrimaryWindow,
+                Window {
+                    resolution: WindowResolution::new(1280, 720),
+                    ..default()
+                },
+            ))
+            .id();
+        app.world_mut().spawn((
+            FlyCamera,
+            Transform::from_xyz(8.0, 15.5, 8.0),
+            Projection::Perspective(PerspectiveProjection::default()),
+        ));
+
+        app.update();
+        let baseline_view = app
+            .world()
+            .resource::<WorldSyncState>()
+            .last_view
+            .expect("首帧后必须记录 LodViewParams");
+        assert_eq!(baseline_view.viewport_height_px, SSE_REFERENCE_HEIGHT_PX);
+
+        let mut tree = LodTree::default();
+        let initial_diff = tree.update(baseline_view, |_| false, false);
+        assert!(!initial_diff.is_empty());
+
+        for (w, h, mode) in [
+            (2560, 1334, WindowMode::Windowed),
+            (3840, 2160, WindowMode::Windowed),
+            (
+                2560,
+                1440,
+                WindowMode::BorderlessFullscreen(MonitorSelection::Current),
+            ),
+        ] {
+            {
+                let mut win = app.world_mut().entity_mut(window_entity);
+                let mut win = win.get_mut::<Window>().unwrap();
+                win.mode = mode;
+                win.resolution.set_physical_resolution(w, h);
+            }
+            app.update();
+
+            let current_view = app
+                .world()
+                .resource::<WorldSyncState>()
+                .last_view
+                .expect("view params present");
+            assert_eq!(current_view, baseline_view);
+            assert_eq!(current_view.viewport_height_px, 720.0);
+
+            let diff = tree.update(current_view, |_| false, false);
+            assert!(
+                diff.is_empty(),
+                "窗口缩放到 {w}x{h} 不得触发 LodTree 变更: {diff:?}"
+            );
         }
     }
 }
