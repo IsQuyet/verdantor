@@ -2,18 +2,20 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use bevy::app::{AppExit, OnAppExitSystems};
 use bevy::prelude::*;
+use bevy::ui::UiScale;
 use bevy::window::{
     Monitor, MonitorSelection, OnMonitor, PresentMode, PrimaryMonitor, PrimaryWindow, WindowMode,
     WindowPosition,
 };
-use world::serde::{Deserialize, Serialize};
+use world::serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use world::toml;
 use world::{LodQuality, MAX_LOD_LEVEL};
 
-use crate::camera::ViewConfig;
+use crate::camera::{CameraPostStartupSync, RenderScalePresenter, ViewConfig};
 use crate::menu::{MenuBgMode, MenuStep, PauseMenuState};
 
 pub const SETTINGS_FILE_NAME: &str = "settings.toml";
@@ -24,23 +26,19 @@ pub const MAX_WINDOW_WIDTH: u32 = 7680;
 pub const MIN_WINDOW_HEIGHT: u32 = 240;
 pub const MAX_WINDOW_HEIGHT: u32 = 4320;
 
-pub const DEFAULT_WINDOW_WIDTH: u32 = 1920;
-pub const DEFAULT_WINDOW_HEIGHT: u32 = 1080;
+pub const DEFAULT_WINDOW_WIDTH: u32 = 1600;
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 900;
 
-pub const RESOLUTION_PRESETS: [(u32, u32); 5] = [
-    (1280, 720),
-    (1600, 900),
-    (1920, 1080),
-    (2560, 1440),
-    (3840, 2160),
-];
+const RESIZE_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+pub const UI_SCALE_REF_LOGICAL_HEIGHT: f32 = 680.0;
+pub const MIN_ADAPTIVE_UI_SCALE: f32 = 0.55;
 
 /// 客户端显示模式（持久化至 `<saves_root>/settings.toml`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(crate = "world::serde", rename_all = "lowercase")]
 pub enum DisplayMode {
-    #[default]
     Windowed,
+    #[default]
     Borderless,
 }
 
@@ -55,6 +53,119 @@ impl DisplayMode {
     }
 }
 
+/// 3D 渲染缩放挡位（UI 始终按原生窗口分辨率绘制，仅 3D 主视角离屏缩放并双线性升采样）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderScale {
+    Scale50,
+    Scale75,
+    Scale85,
+    #[default]
+    Scale100,
+}
+
+impl RenderScale {
+    #[inline]
+    #[must_use]
+    pub const fn percent(self) -> u8 {
+        match self {
+            Self::Scale50 => 50,
+            Self::Scale75 => 75,
+            Self::Scale85 => 85,
+            Self::Scale100 => 100,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Scale100 => Self::Scale85,
+            Self::Scale85 => Self::Scale75,
+            Self::Scale75 => Self::Scale50,
+            Self::Scale50 => Self::Scale100,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn from_percent_exact(pct: u8) -> Option<Self> {
+        match pct {
+            50 => Some(Self::Scale50),
+            75 => Some(Self::Scale75),
+            85 => Some(Self::Scale85),
+            100 => Some(Self::Scale100),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for RenderScale {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(self.percent())
+    }
+}
+
+impl<'de> Deserialize<'de> for RenderScale {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RenderScaleVisitor;
+
+        impl de::Visitor<'_> for RenderScaleVisitor {
+            type Value = RenderScale;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a render scale percentage (50, 75, 85, or 100)")
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(u8::try_from(v)
+                    .ok()
+                    .and_then(RenderScale::from_percent_exact)
+                    .unwrap_or_default())
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(u8::try_from(v)
+                    .ok()
+                    .and_then(RenderScale::from_percent_exact)
+                    .unwrap_or_default())
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                if !v.is_finite() {
+                    return Ok(RenderScale::default());
+                }
+                let rounded = v.round();
+                if (v - rounded).abs() > 1e-4 || !(0.0..=255.0).contains(&rounded) {
+                    return Ok(RenderScale::default());
+                }
+                Ok(RenderScale::from_percent_exact(rounded as u8).unwrap_or_default())
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(parse_render_scale_arg(v).unwrap_or_default())
+            }
+        }
+
+        deserializer.deserialize_any(RenderScaleVisitor)
+    }
+}
+
+/// 解析 CLI `--render-scale <50|75|85|100>` 参数（支持可选 `%` 后缀）。
+pub fn parse_render_scale_arg(raw: &str) -> Result<RenderScale, String> {
+    let trimmed = raw.trim();
+    let digits = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "--render-scale 参数 '{raw}' 无效（仅支持 50、75、85 或 100）"
+        ));
+    }
+    let pct: u8 = digits
+        .parse()
+        .map_err(|_| format!("--render-scale 参数 '{raw}' 超出范围（仅支持 50、75、85、100）"))?;
+    RenderScale::from_percent_exact(pct)
+        .ok_or_else(|| format!("--render-scale 参数 '{raw}' 无效（仅支持 50、75、85、100）"))
+}
+
 /// 跨世界全局用户设置（持久化至 `<saves_root>/settings.toml`，加载时自动限幅）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(crate = "world::serde", default)]
@@ -62,6 +173,7 @@ pub struct UserSettings {
     pub display_mode: DisplayMode,
     pub window_width: u32,
     pub window_height: u32,
+    pub render_scale: RenderScale,
     pub vsync: bool,
     pub menu_bg_mode: MenuBgMode,
     pub sensitivity_scale: f32,
@@ -72,9 +184,10 @@ pub struct UserSettings {
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
-            display_mode: DisplayMode::Windowed,
+            display_mode: DisplayMode::Borderless,
             window_width: DEFAULT_WINDOW_WIDTH,
             window_height: DEFAULT_WINDOW_HEIGHT,
+            render_scale: RenderScale::Scale100,
             vsync: true,
             menu_bg_mode: MenuBgMode::Live30Fps,
             sensitivity_scale: 1.0,
@@ -216,32 +329,41 @@ pub fn current_monitor_physical_size(
         .map(|(_, mon, _)| (mon.physical_width, mon.physical_height))
 }
 
-/// 过滤不超过当前显示器物理像素尺寸的窗口分辨率预设（至少保留一项兜底尺寸）。
+/// 计算安全默认窗口物理尺寸（严格小于显示器物理宽高的 88%，避免遮挡 Windows 任务栏或越界）。
 #[must_use]
-pub fn valid_presets_for_monitor(monitor_size: Option<(u32, u32)>) -> Vec<(u32, u32)> {
+pub fn safe_fallback_windowed_size(monitor_size: Option<(u32, u32)>) -> (u32, u32) {
     let Some((mw, mh)) = monitor_size else {
-        return RESOLUTION_PRESETS.to_vec();
+        return (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
     };
-    let filtered: Vec<(u32, u32)> = RESOLUTION_PRESETS
-        .iter()
-        .copied()
-        .filter(|&(pw, ph)| pw <= mw && ph <= mh)
-        .collect();
-    if filtered.is_empty() {
-        if mw > 0 && mh > 0 {
-            vec![(
-                mw.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH),
-                mh.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT),
-            )]
-        } else {
-            vec![RESOLUTION_PRESETS[0]]
-        }
-    } else {
-        filtered
+    if mw == 0 || mh == 0 {
+        return (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
     }
+    let cap_w = ((mw * 85) / 100).max(MIN_WINDOW_WIDTH.min(mw));
+    let cap_h = ((mh * 85) / 100).max(MIN_WINDOW_HEIGHT.min(mh));
+    if DEFAULT_WINDOW_WIDTH <= cap_w && DEFAULT_WINDOW_HEIGHT <= cap_h {
+        return (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+    }
+    let w_from_h = (u64::from(cap_h) * u64::from(DEFAULT_WINDOW_WIDTH)
+        / u64::from(DEFAULT_WINDOW_HEIGHT)) as u32;
+    let (raw_w, raw_h) = if w_from_h <= cap_w {
+        (w_from_h, cap_h)
+    } else {
+        let h_from_w = (u64::from(cap_w) * u64::from(DEFAULT_WINDOW_HEIGHT)
+            / u64::from(DEFAULT_WINDOW_WIDTH)) as u32;
+        (cap_w, h_from_w)
+    };
+    let round_even = |raw: u32, max_bound: u32, min_bound: u32| -> u32 {
+        let even = raw & !1;
+        let clamped = even.clamp(min_bound.min(max_bound), max_bound);
+        clamped.clamp(MIN_WINDOW_HEIGHT.min(min_bound), MAX_WINDOW_WIDTH)
+    };
+    (
+        round_even(raw_w, mw, MIN_WINDOW_WIDTH),
+        round_even(raw_h, mh, MIN_WINDOW_HEIGHT),
+    )
 }
 
-/// 将窗口物理分辨率限制在显示器物理边界内：超界时回退到最大可用预设（如 `<1080p` 屏回退 `1280x720`）。
+/// 将记忆的窗口物理分辨率限制在显示器安全工作区间内；超界或铺满屏幕时回退至安全居中尺寸。
 #[must_use]
 pub fn clamp_windowed_resolution(
     width: u32,
@@ -256,48 +378,56 @@ pub fn clamp_windowed_resolution(
     if mw == 0 || mh == 0 {
         return (w, h);
     }
-    if w <= mw && h <= mh {
+    if w <= mw && h <= mh && !(w == mw && h == mh) {
         return (w, h);
     }
-    let presets = valid_presets_for_monitor(Some((mw, mh)));
-    presets.last().copied().unwrap_or(RESOLUTION_PRESETS[0])
+    safe_fallback_windowed_size(Some((mw, mh)))
 }
 
-/// 计算点击 `Resolution` 按钮后的下一档可用物理分辨率（支持从自定义缩放尺寸平滑衔接至更大预设）。
+/// 计算实际 3D 内部渲染像素尺寸（缩放挡位 `< 100%` 时对齐偶数像素并保底 `>= 320x240`）。
 #[must_use]
-pub fn next_resolution_preset(current: (u32, u32), monitor_size: Option<(u32, u32)>) -> (u32, u32) {
-    let presets = valid_presets_for_monitor(monitor_size);
-    if let Some(idx) = presets.iter().position(|&p| p == current) {
-        return presets[(idx + 1) % presets.len()];
+pub fn scaled_3d_size(window_physical: (u32, u32), scale: RenderScale) -> (u32, u32) {
+    let base_w = window_physical.0.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH);
+    let base_h = window_physical
+        .1
+        .clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
+    if scale == RenderScale::Scale100 {
+        return (base_w, base_h);
     }
-    let current_area = u64::from(current.0) * u64::from(current.1);
-    presets
-        .iter()
-        .copied()
-        .find(|&(pw, ph)| u64::from(pw) * u64::from(ph) > current_area)
-        .unwrap_or(presets[0])
+    let pct = u32::from(scale.percent());
+    let round_even = |raw: u32, base: u32, min_val: u32| -> u32 {
+        let even = ((raw + 1) & !1).clamp(min_val, base.max(min_val));
+        if even & 1 == 1 && even > min_val {
+            even - 1
+        } else {
+            even
+        }
+    };
+    let raw_w = (base_w * pct + 50) / 100;
+    let raw_h = (base_h * pct + 50) / 100;
+    (
+        round_even(raw_w, base_w, MIN_WINDOW_WIDTH),
+        round_even(raw_h, base_h, MIN_WINDOW_HEIGHT),
+    )
 }
 
-/// 格式化 Settings 页面中的 `Resolution` 按钮文本（100% 纯 ASCII）。
+/// 格式化 Settings 页面中的 `Render Scale` 按钮文本（100% 纯 ASCII）。
 #[must_use]
-pub fn format_resolution_label(
-    mode: DisplayMode,
-    window_physical: (u32, u32),
-    monitor_size: Option<(u32, u32)>,
-) -> String {
-    match mode {
-        DisplayMode::Borderless => {
-            let (w, h) = monitor_size.unwrap_or(window_physical);
-            format!("Native {w}x{h}")
-        }
-        DisplayMode::Windowed => {
-            let (w, h) = window_physical;
-            if RESOLUTION_PRESETS.contains(&(w, h)) {
-                format!("{w}x{h}")
-            } else {
-                format!("Custom {w}x{h}")
-            }
-        }
+pub fn format_render_scale_label(scale: RenderScale, window_physical: (u32, u32)) -> String {
+    let (w, h) = scaled_3d_size(window_physical, scale);
+    format!("{}% ({w}x{h})", scale.percent())
+}
+
+/// 按主窗口逻辑高度计算自适应 `UiScale`（防止小窗或高 DPI 缩放下菜单/HUD 裁切）。
+#[must_use]
+pub fn adaptive_ui_scale(logical_height: f32) -> f32 {
+    if !logical_height.is_finite()
+        || logical_height <= 0.0
+        || logical_height >= UI_SCALE_REF_LOGICAL_HEIGHT
+    {
+        1.0
+    } else {
+        (logical_height / UI_SCALE_REF_LOGICAL_HEIGHT).clamp(MIN_ADAPTIVE_UI_SCALE, 1.0)
     }
 }
 
@@ -307,6 +437,8 @@ pub(crate) struct SettingsState {
     pub(crate) saves_root: PathBuf,
     pub(crate) startup_applied: bool,
     pending_windowed_restore: Option<((u32, u32), u8)>,
+    last_observed_windowed_phys: Option<(u32, u32)>,
+    pending_resize_save_deadline: Option<Instant>,
 }
 
 impl SettingsState {
@@ -316,6 +448,8 @@ impl SettingsState {
             saves_root,
             startup_applied: false,
             pending_windowed_restore: None,
+            last_observed_windowed_phys: None,
+            pending_resize_save_deadline: None,
         }
     }
 
@@ -339,8 +473,10 @@ impl SettingsState {
             if mode == DisplayMode::Windowed && self.startup_applied {
                 let phys = win.physical_size();
                 if phys.x >= MIN_WINDOW_WIDTH && phys.y >= MIN_WINDOW_HEIGHT {
-                    self.settings.window_width = phys.x.min(MAX_WINDOW_WIDTH);
-                    self.settings.window_height = phys.y.min(MAX_WINDOW_HEIGHT);
+                    let clamped = (phys.x.min(MAX_WINDOW_WIDTH), phys.y.min(MAX_WINDOW_HEIGHT));
+                    self.settings.window_width = clamped.0;
+                    self.settings.window_height = clamped.1;
+                    self.last_observed_windowed_phys = Some(clamped);
                 }
             }
         }
@@ -350,6 +486,7 @@ impl SettingsState {
             self.settings.lod_max = view_config.lod_max.min(MAX_LOD_LEVEL);
         }
         self.settings.lod_quality = view_config.lod_quality;
+        self.pending_resize_save_deadline = None;
         self.save_quietly();
     }
 }
@@ -374,11 +511,15 @@ pub(crate) fn apply_display_mode_toggle(
             };
             *fallback_windowed_size = remembered;
             window.mode = WindowMode::BorderlessFullscreen(MonitorSelection::Current);
+            // 清除旧居中标记，确保下次切回 Windowed 时设置 Centered 一定会触发位置重算。
+            window.position = WindowPosition::Automatic;
             if let Some(state) = settings {
                 state.settings.window_width = remembered.0;
                 state.settings.window_height = remembered.1;
                 state.settings.display_mode = DisplayMode::Borderless;
                 state.pending_windowed_restore = None;
+                state.last_observed_windowed_phys = Some(remembered);
+                state.pending_resize_save_deadline = None;
                 state.save_quietly();
             }
         }
@@ -397,37 +538,15 @@ pub(crate) fn apply_display_mode_toggle(
                 state.settings.window_width = w;
                 state.settings.window_height = h;
                 state.pending_windowed_restore = Some(((w, h), 3));
+                state.last_observed_windowed_phys = Some((w, h));
+                state.pending_resize_save_deadline = None;
                 state.save_quietly();
             }
         }
     }
 }
 
-/// 在 `Windowed` 模式下切换至下一个适配当前显示器的物理分辨率预设；`Borderless` 下安全空操作。
-pub(crate) fn apply_cycle_resolution(
-    window: &mut Window,
-    monitor_size: Option<(u32, u32)>,
-    settings: Option<&mut SettingsState>,
-    fallback_windowed_size: &mut (u32, u32),
-) -> bool {
-    if display_mode_from_window(window) != DisplayMode::Windowed {
-        return false;
-    }
-    let current = (window.physical_width(), window.physical_height());
-    let (next_w, next_h) = next_resolution_preset(current, monitor_size);
-    *fallback_windowed_size = (next_w, next_h);
-    window.resolution.set_physical_resolution(next_w, next_h);
-    if let Some(state) = settings {
-        state.settings.display_mode = DisplayMode::Windowed;
-        state.settings.window_width = next_w;
-        state.settings.window_height = next_h;
-        state.pending_windowed_restore = None;
-        state.save_quietly();
-    }
-    true
-}
-
-/// 交互模式全局设置插件：首帧按显示器物理边界应用分辨率、响应全局 `F11` 并自动落盘。
+/// 交互模式全局设置插件：首帧无闪烁应用窗口配置、自适应 `UiScale`、响应 `F11` 并防抖落盘。
 pub struct SettingsPlugin {
     pub initial: UserSettings,
     pub saves_root: PathBuf,
@@ -439,7 +558,14 @@ impl Plugin for SettingsPlugin {
             self.initial.clone(),
             self.saves_root.clone(),
         ))
-        .add_systems(PostStartup, apply_initial_window_settings)
+        .add_systems(
+            PostStartup,
+            (
+                apply_initial_window_settings,
+                sync_adaptive_ui_scale.after(apply_initial_window_settings),
+            )
+                .before(CameraPostStartupSync),
+        )
         .add_systems(
             Update,
             (
@@ -447,8 +573,31 @@ impl Plugin for SettingsPlugin {
                 reconcile_window_state
                     .in_set(MenuStep::HandleMenu)
                     .after(handle_f11_shortcut),
+                track_windowed_resize
+                    .in_set(MenuStep::HandleMenu)
+                    .after(reconcile_window_state),
+                sync_adaptive_ui_scale
+                    .in_set(MenuStep::HandleMenu)
+                    .after(track_windowed_resize),
+                sync_render_scale_presenter_on_settings,
             ),
-        );
+        )
+        .add_systems(Last, save_pending_settings_on_exit.in_set(OnAppExitSystems));
+    }
+}
+
+fn sync_render_scale_presenter_on_settings(
+    settings: Res<SettingsState>,
+    mut presenter: Option<ResMut<RenderScalePresenter>>,
+) {
+    if !settings.is_changed() {
+        return;
+    }
+    if let Some(presenter) = presenter.as_deref_mut()
+        && presenter.scale != settings.settings.render_scale
+        && settings.is_added()
+    {
+        presenter.scale = settings.settings.render_scale;
     }
 }
 
@@ -465,6 +614,10 @@ fn apply_initial_window_settings(
         return;
     };
     if settings.settings.display_mode != DisplayMode::Windowed {
+        settings.last_observed_windowed_phys = None;
+        if !window.visible {
+            window.visible = true;
+        }
         return;
     }
     let monitor_size = current_monitor_physical_size(on_monitor, &monitors);
@@ -473,10 +626,13 @@ fn apply_initial_window_settings(
         settings.settings.window_height,
         monitor_size,
     );
-    if window.physical_width() != w || window.physical_height() != h {
-        window.resolution.set_physical_resolution(w, h);
-        window.position = WindowPosition::Centered(MonitorSelection::Primary);
-    }
+    window.resolution.set_physical_resolution(w, h);
+    window.position = WindowPosition::Centered(MonitorSelection::Primary);
+    window.visible = true;
+    settings.settings.window_width = w;
+    settings.settings.window_height = h;
+    settings.last_observed_windowed_phys = Some((w, h));
+    settings.pending_resize_save_deadline = None;
 }
 
 fn handle_f11_shortcut(
@@ -522,10 +678,94 @@ fn reconcile_window_state(
             .set_physical_resolution(target_w, target_h);
         window.position = WindowPosition::Centered(MonitorSelection::Current);
     }
+    settings.last_observed_windowed_phys = Some((target_w, target_h));
     if frames_left <= 1 {
         settings.pending_windowed_restore = None;
     } else {
         settings.pending_windowed_restore = Some(((target_w, target_h), frames_left - 1));
+    }
+}
+
+fn track_windowed_resize(
+    mut settings: ResMut<SettingsState>,
+    primary: Query<&Window, With<PrimaryWindow>>,
+) {
+    if !settings.startup_applied || settings.pending_windowed_restore.is_some() {
+        return;
+    }
+    if let Ok(window) = primary.single()
+        && display_mode_from_window(window) == DisplayMode::Windowed
+    {
+        let phys = window.physical_size();
+        if phys.x >= MIN_WINDOW_WIDTH && phys.y >= MIN_WINDOW_HEIGHT {
+            let current = (
+                phys.x.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH),
+                phys.y.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT),
+            );
+            if Some(current) != settings.last_observed_windowed_phys {
+                settings.last_observed_windowed_phys = Some(current);
+                settings.settings.display_mode = DisplayMode::Windowed;
+                settings.settings.window_width = current.0;
+                settings.settings.window_height = current.1;
+                settings.pending_resize_save_deadline = Some(Instant::now() + RESIZE_SAVE_DEBOUNCE);
+            }
+        }
+    }
+    if let Some(deadline) = settings.pending_resize_save_deadline
+        && Instant::now() >= deadline
+    {
+        settings.pending_resize_save_deadline = None;
+        settings.save_quietly();
+    }
+}
+
+fn sync_adaptive_ui_scale(
+    primary: Query<&Window, With<PrimaryWindow>>,
+    ui_scale: Option<ResMut<UiScale>>,
+) {
+    let Some(mut ui_scale) = ui_scale else {
+        return;
+    };
+    let Ok(window) = primary.single() else {
+        return;
+    };
+    let target = adaptive_ui_scale(window.height());
+    if (ui_scale.0 - target).abs() > 1e-4 {
+        ui_scale.0 = target;
+    }
+}
+
+fn save_pending_settings_on_exit(
+    mut exits: MessageReader<AppExit>,
+    mut settings: ResMut<SettingsState>,
+    primary: Query<&Window, With<PrimaryWindow>>,
+) {
+    if exits.read().next().is_none() {
+        return;
+    }
+    let mut dirty = settings.pending_resize_save_deadline.take().is_some();
+    if settings.startup_applied
+        && settings.pending_windowed_restore.is_none()
+        && let Ok(window) = primary.single()
+        && display_mode_from_window(window) == DisplayMode::Windowed
+    {
+        let phys = window.physical_size();
+        if phys.x >= MIN_WINDOW_WIDTH && phys.y >= MIN_WINDOW_HEIGHT {
+            let current = (
+                phys.x.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH),
+                phys.y.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT),
+            );
+            if Some(current) != settings.last_observed_windowed_phys {
+                settings.last_observed_windowed_phys = Some(current);
+                settings.settings.display_mode = DisplayMode::Windowed;
+                settings.settings.window_width = current.0;
+                settings.settings.window_height = current.1;
+                dirty = true;
+            }
+        }
+    }
+    if dirty {
+        settings.save_quietly();
     }
 }
 
@@ -602,15 +842,20 @@ mod tests {
     fn settings_toml_round_trip_partial_defaults_corrupt_fallback_and_clamping() {
         let dir = TempSettingsDir::new("roundtrip");
         let missing_dir = dir.0.join("nested").join("saves");
+        let defaults = UserSettings::load_or_default(&missing_dir);
+        assert_eq!(defaults, UserSettings::default());
+        assert_eq!(defaults.display_mode, DisplayMode::Borderless);
+        assert_eq!(defaults.render_scale, RenderScale::Scale100);
         assert_eq!(
-            UserSettings::load_or_default(&missing_dir),
-            UserSettings::default()
+            (defaults.window_width, defaults.window_height),
+            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
         );
 
         let custom = UserSettings {
-            display_mode: DisplayMode::Borderless,
+            display_mode: DisplayMode::Windowed,
             window_width: 2560,
             window_height: 1440,
+            render_scale: RenderScale::Scale75,
             vsync: false,
             menu_bg_mode: MenuBgMode::EcoOff,
             sensitivity_scale: 1.75,
@@ -619,21 +864,41 @@ mod tests {
         };
         custom.save_to_dir(&missing_dir).expect("save settings");
         let raw_toml = fs::read_to_string(missing_dir.join(SETTINGS_FILE_NAME)).unwrap();
-        assert!(raw_toml.contains("display_mode = \"borderless\""));
+        assert!(raw_toml.contains("display_mode = \"windowed\""));
+        assert!(raw_toml.contains("render_scale = 75"));
         assert_eq!(UserSettings::load_or_default(&missing_dir), custom);
 
-        // 局部字段配置应按 #[serde(default)] 回填其余默认值，并做边界夹紧。
-        let partial = UserSettings::from_toml_str_or_default(
+        // 向后兼容旧版无 render_scale 字段的 settings.toml，同时支持局部字段默认值回填与夹紧。
+        let legacy_partial = UserSettings::from_toml_str_or_default(
             "display_mode = \"windowed\"\nvsync = false\nsensitivity_scale = 9.5\nlod_max = 0\nwindow_width = 100\nwindow_height = 99999\n",
         );
-        assert_eq!(partial.display_mode, DisplayMode::Windowed);
-        assert!(!partial.vsync);
-        assert_eq!(partial.sensitivity_scale, 3.0);
-        assert_eq!(partial.lod_max, 1);
-        assert_eq!(partial.window_width, MIN_WINDOW_WIDTH);
-        assert_eq!(partial.window_height, MAX_WINDOW_HEIGHT);
-        assert_eq!(partial.menu_bg_mode, MenuBgMode::Live30Fps);
-        assert_eq!(partial.lod_quality, LodQuality::Medium);
+        assert_eq!(legacy_partial.display_mode, DisplayMode::Windowed);
+        assert_eq!(legacy_partial.render_scale, RenderScale::Scale100);
+        assert!(!legacy_partial.vsync);
+        assert_eq!(legacy_partial.sensitivity_scale, 3.0);
+        assert_eq!(legacy_partial.lod_max, 1);
+        assert_eq!(legacy_partial.window_width, MIN_WINDOW_WIDTH);
+        assert_eq!(legacy_partial.window_height, MAX_WINDOW_HEIGHT);
+        assert_eq!(legacy_partial.menu_bg_mode, MenuBgMode::Live30Fps);
+        assert_eq!(legacy_partial.lod_quality, LodQuality::Medium);
+
+        // render_scale 字符串、整数与越界回退（不得影响其余合法字段）。
+        let pct_str =
+            UserSettings::from_toml_str_or_default("render_scale = \"85%\"\nvsync = false\n");
+        assert_eq!(pct_str.render_scale, RenderScale::Scale85);
+        assert!(!pct_str.vsync);
+
+        let out_of_range = UserSettings::from_toml_str_or_default(
+            "render_scale = 90\ndisplay_mode = \"windowed\"\nwindow_width = 1400\n",
+        );
+        assert_eq!(out_of_range.render_scale, RenderScale::Scale100);
+        assert_eq!(out_of_range.display_mode, DisplayMode::Windowed);
+        assert_eq!(out_of_range.window_width, 1400);
+
+        let bad_scale_str =
+            UserSettings::from_toml_str_or_default("render_scale = \"invalid\"\nvsync = false\n");
+        assert_eq!(bad_scale_str.render_scale, RenderScale::Scale100);
+        assert!(!bad_scale_str.vsync);
 
         // 非有限浮点数必须安全重置为 1.0。
         let nan_sens = UserSettings::from_toml_str_or_default("sensitivity_scale = nan\n");
@@ -652,82 +917,100 @@ mod tests {
     }
 
     #[test]
-    fn monitor_preset_filtering_clamping_and_cycling() {
-        assert_eq!(
-            valid_presets_for_monitor(Some((1366, 768))),
-            vec![(1280, 720)]
-        );
-        assert_eq!(
-            valid_presets_for_monitor(Some((1920, 1080))),
-            vec![(1280, 720), (1600, 900), (1920, 1080)]
-        );
-        assert_eq!(
-            valid_presets_for_monitor(Some((2560, 1440))),
-            vec![(1280, 720), (1600, 900), (1920, 1080), (2560, 1440)]
-        );
-        assert_eq!(
-            valid_presets_for_monitor(Some((3840, 2160))),
-            RESOLUTION_PRESETS.to_vec()
-        );
-        assert_eq!(
-            valid_presets_for_monitor(Some((1024, 768))),
-            vec![(1024, 768)]
-        );
+    fn render_scale_cycling_math_labels_and_windowed_safe_clamping() {
+        assert_eq!(RenderScale::Scale100.next(), RenderScale::Scale85);
+        assert_eq!(RenderScale::Scale85.next(), RenderScale::Scale75);
+        assert_eq!(RenderScale::Scale75.next(), RenderScale::Scale50);
+        assert_eq!(RenderScale::Scale50.next(), RenderScale::Scale100);
 
-        // 小屏夹紧：1920x1080 默认值在 1366x768 屏上应回退 1280x720；4K 设置在 1080p 屏上回退 1080p。
         assert_eq!(
-            clamp_windowed_resolution(1920, 1080, Some((1366, 768))),
-            (1280, 720)
-        );
-        assert_eq!(
-            clamp_windowed_resolution(3840, 2160, Some((1920, 1080))),
-            (1920, 1080)
-        );
-        assert_eq!(
-            clamp_windowed_resolution(1500, 900, Some((2560, 1440))),
-            (1500, 900)
-        );
-
-        // 预设与自定义窗口尺寸循环切换。
-        assert_eq!(
-            next_resolution_preset((1280, 720), Some((1920, 1080))),
-            (1600, 900)
-        );
-        assert_eq!(
-            next_resolution_preset((1920, 1080), Some((1920, 1080))),
-            (1280, 720)
-        );
-        assert_eq!(
-            next_resolution_preset((1500, 900), Some((2560, 1440))),
-            (1600, 900)
-        );
-        assert_eq!(
-            next_resolution_preset((2500, 1420), Some((2560, 1440))),
+            scaled_3d_size((2560, 1440), RenderScale::Scale100),
             (2560, 1440)
         );
         assert_eq!(
-            next_resolution_preset((2560, 1420), Some((1920, 1080))),
+            scaled_3d_size((2560, 1440), RenderScale::Scale85),
+            (2176, 1224)
+        );
+        assert_eq!(
+            scaled_3d_size((2560, 1440), RenderScale::Scale75),
+            (1920, 1080)
+        );
+        assert_eq!(
+            scaled_3d_size((2560, 1440), RenderScale::Scale50),
             (1280, 720)
         );
+        assert_eq!(
+            scaled_3d_size((1600, 900), RenderScale::Scale75),
+            (1200, 676)
+        );
+        assert_eq!(scaled_3d_size((400, 300), RenderScale::Scale50), (320, 240));
+        for &scale in &[
+            RenderScale::Scale50,
+            RenderScale::Scale75,
+            RenderScale::Scale85,
+            RenderScale::Scale100,
+        ] {
+            if scale != RenderScale::Scale100 {
+                let (w, h) = scaled_3d_size((1920, 1080), scale);
+                assert_eq!(w % 2, 0);
+                assert_eq!(h % 2, 0);
+                assert!(w >= MIN_WINDOW_WIDTH && h >= MIN_WINDOW_HEIGHT);
+            }
+        }
 
         assert_eq!(
-            format_resolution_label(DisplayMode::Windowed, (1920, 1080), Some((2560, 1440))),
-            "1920x1080"
+            format_render_scale_label(RenderScale::Scale100, (2560, 1440)),
+            "100% (2560x1440)"
         );
         assert_eq!(
-            format_resolution_label(DisplayMode::Windowed, (1500, 900), Some((2560, 1440))),
-            "Custom 1500x900"
+            format_render_scale_label(RenderScale::Scale75, (2560, 1440)),
+            "75% (1920x1080)"
         );
         assert_eq!(
-            format_resolution_label(DisplayMode::Borderless, (1500, 900), Some((2560, 1440))),
-            "Native 2560x1440"
+            format_render_scale_label(RenderScale::Scale50, (2560, 1440)),
+            "50% (1280x720)"
         );
+
+        // 安全默认窗口尺寸严格 < 88% 显示器宽高，且自定义拖拽尺寸在安全范围内保留。
+        for &(mw, mh) in &[(1366, 768), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            let (fw, fh) = safe_fallback_windowed_size(Some((mw, mh)));
+            assert!(fw * 100 < mw * 88, "{fw} should be < 88% of {mw}");
+            assert!(fh * 100 < mh * 88, "{fh} should be < 88% of {mh}");
+            assert!(fw >= MIN_WINDOW_WIDTH && fh >= MIN_WINDOW_HEIGHT);
+        }
+        assert_eq!(safe_fallback_windowed_size(Some((1920, 1080))), (1600, 900));
+        assert_eq!(
+            clamp_windowed_resolution(3840, 2160, Some((1920, 1080))),
+            (1600, 900)
+        );
+        assert_eq!(
+            clamp_windowed_resolution(1920, 1080, Some((1920, 1080))),
+            (1600, 900)
+        );
+        assert_eq!(
+            clamp_windowed_resolution(1680, 960, Some((2560, 1440))),
+            (1680, 960)
+        );
+        assert_eq!(
+            clamp_windowed_resolution(1920, 1080, Some((1366, 768))),
+            safe_fallback_windowed_size(Some((1366, 768)))
+        );
+
+        // 自适应 UiScale：小逻辑高度按 680.0 等比缩小且保底 0.55；>=680 固定 1.0。
+        assert!((adaptive_ui_scale(480.0) - (480.0 / 680.0)).abs() < 1e-6);
+        assert!((adaptive_ui_scale(600.0) - (600.0 / 680.0)).abs() < 1e-6);
+        assert_eq!(adaptive_ui_scale(680.0), 1.0);
+        assert_eq!(adaptive_ui_scale(720.0), 1.0);
+        assert_eq!(adaptive_ui_scale(1080.0), 1.0);
+        assert_eq!(adaptive_ui_scale(200.0), MIN_ADAPTIVE_UI_SCALE);
+        assert_eq!(adaptive_ui_scale(f32::NAN), 1.0);
     }
 
     #[test]
     fn hidpi_150_percent_and_f11_toggle_preserve_exact_physical_pixels_and_save() {
         let dir = TempSettingsDir::new("hidpi_f11");
         let initial = UserSettings {
+            display_mode: DisplayMode::Windowed,
             window_width: 1920,
             window_height: 1080,
             ..UserSettings::default()
@@ -735,6 +1018,7 @@ mod tests {
 
         let mut app = App::new();
         app.init_resource::<ButtonInput<KeyCode>>();
+        app.init_resource::<UiScale>();
         app.add_plugins(SettingsPlugin {
             initial,
             saves_root: dir.0.clone(),
@@ -765,6 +1049,7 @@ mod tests {
                 PrimaryWindow,
                 OnMonitor(monitor_entity),
                 Window {
+                    visible: false,
                     focused: true,
                     resolution: win_res,
                     ..default()
@@ -773,8 +1058,17 @@ mod tests {
             .id();
 
         app.update();
-        // 启动应用不覆盖磁盘 settings.toml。
+        // 启动完成后无闪烁显示窗口且不覆盖磁盘 settings.toml。
+        {
+            let win = app.world().entity(window_entity).get::<Window>().unwrap();
+            assert!(win.visible);
+            assert_eq!(
+                win.position,
+                WindowPosition::Centered(MonitorSelection::Primary)
+            );
+        }
         assert!(!dir.0.join(SETTINGS_FILE_NAME).exists());
+        assert_eq!(app.world().resource::<UiScale>().0, 1.0);
 
         // 模拟 150% DPI 下显式设置 1920x1080 物理像素（逻辑尺寸应为 1280x720，而非 2880x1620）。
         {
@@ -784,11 +1078,26 @@ mod tests {
             assert_eq!(win.physical_size(), UVec2::new(1920, 1080));
             assert!((win.width() - 1280.0).abs() < 1e-3);
             assert!((win.height() - 720.0).abs() < 1e-3);
-            // 模拟用户手动拖拽窗口至自定义物理尺寸。
-            win.resolution.set_physical_resolution(1680, 960);
+            // 模拟用户手动拖拽窗口至较小物理尺寸（1080x675 @ 150% = 720x450 逻辑 px -> 触发自适应 UiScale）。
+            win.resolution.set_physical_resolution(1080, 675);
         }
+        app.update();
+        assert!(
+            (app.world().resource::<UiScale>().0 - adaptive_ui_scale(450.0)).abs() < 1e-4,
+            "expected adaptive UiScale for 450 logical px height"
+        );
+        // 防抖窗口未到期前不应立即写盘。
+        assert!(!dir.0.join(SETTINGS_FILE_NAME).exists());
+        // 触发 AppExit 立即刷新尚未到期防抖的窗口拖拽尺寸。
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        let saved_drag = UserSettings::load_or_default(&dir.0);
+        assert_eq!(
+            (saved_drag.window_width, saved_drag.window_height),
+            (1080, 675)
+        );
 
-        // 首次按 F11：切为 BorderlessFullscreen(Current)，记住 1680x960 并写入 settings.toml。
+        // 首次按 F11：切为 BorderlessFullscreen(Current)，记住 1080x675 并写入 settings.toml。
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::F11);
@@ -804,6 +1113,7 @@ mod tests {
                 win.mode,
                 WindowMode::BorderlessFullscreen(MonitorSelection::Current)
             );
+            assert_eq!(win.position, WindowPosition::Automatic);
             // 模拟 OS 调整无边框窗口至显示器原生 2560x1440。
             win.resolution.set_physical_resolution(2560, 1440);
         }
@@ -814,10 +1124,10 @@ mod tests {
                 saved_borderless.window_width,
                 saved_borderless.window_height
             ),
-            (1680, 960)
+            (1080, 675)
         );
 
-        // 再次按 F11：恢复 Windowed 与精确 1680x960 物理像素并落盘。
+        // 再次按 F11：恢复 Windowed 与精确 1080x675 物理像素居中并落盘。
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::F11);
@@ -829,14 +1139,77 @@ mod tests {
         {
             let win = app.world().entity(window_entity).get::<Window>().unwrap();
             assert_eq!(win.mode, WindowMode::Windowed);
-            assert_eq!(win.physical_size(), UVec2::new(1680, 960));
+            assert_eq!(win.physical_size(), UVec2::new(1080, 675));
             assert!((win.scale_factor() - 1.5).abs() < 1e-6);
+            assert_eq!(
+                win.position,
+                WindowPosition::Centered(MonitorSelection::Current)
+            );
         }
         let saved_windowed = UserSettings::load_or_default(&dir.0);
         assert_eq!(saved_windowed.display_mode, DisplayMode::Windowed);
         assert_eq!(
             (saved_windowed.window_width, saved_windowed.window_height),
-            (1680, 960)
+            (1080, 675)
+        );
+    }
+
+    #[test]
+    fn cold_start_borderless_f11_to_windowed_uses_safe_centered_fallback_size() {
+        let dir = TempSettingsDir::new("cold_borderless");
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>();
+        app.add_plugins(SettingsPlugin {
+            initial: UserSettings::default(),
+            saves_root: dir.0.clone(),
+        });
+
+        let monitor_entity = app
+            .world_mut()
+            .spawn((
+                PrimaryMonitor,
+                Monitor {
+                    name: Some("Test 1080p".to_owned()),
+                    physical_width: 1920,
+                    physical_height: 1080,
+                    physical_position: IVec2::ZERO,
+                    refresh_rate_millihertz: Some(144_000),
+                    scale_factor: 1.0,
+                    video_modes: Vec::new(),
+                },
+            ))
+            .id();
+        let window_entity = app
+            .world_mut()
+            .spawn((
+                PrimaryWindow,
+                OnMonitor(monitor_entity),
+                Window {
+                    mode: WindowMode::BorderlessFullscreen(MonitorSelection::Primary),
+                    focused: true,
+                    resolution: WindowResolution::new(1920, 1080),
+                    ..default()
+                },
+            ))
+            .id();
+
+        app.update();
+        assert!(!dir.0.join(SETTINGS_FILE_NAME).exists());
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F11);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+
+        let win = app.world().entity(window_entity).get::<Window>().unwrap();
+        assert_eq!(win.mode, WindowMode::Windowed);
+        assert_eq!(win.physical_size(), UVec2::new(1600, 900));
+        assert_eq!(
+            win.position,
+            WindowPosition::Centered(MonitorSelection::Current)
         );
     }
 }

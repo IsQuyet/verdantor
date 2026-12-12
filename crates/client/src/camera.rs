@@ -1,17 +1,26 @@
+use bevy::asset::RenderAssetUsages;
+use bevy::camera::visibility::RenderLayers;
+use bevy::camera::{CameraUpdateSystems, ClearColorConfig, RenderTarget, ShadowLodOrigin};
 use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::image::ImageSampler;
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
-use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
+use bevy::render::view::Msaa;
+use bevy::ui::widget::NodeImageMode;
+use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowRef};
 use voxel::ChunkCoord;
 
 use world::LodQuality;
 
-use crate::menu::PauseMenuState;
+use crate::menu::{GameMode, MenuBgMode, PauseMenuState};
 use crate::mesh_pack::CHUNK_SIZE_METERS;
+use crate::settings::{DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, RenderScale, scaled_3d_size};
 
 pub const DEFAULT_LOOK_SENSITIVITY: f32 = 0.0025;
 const REBASE_LIMIT_METERS: f32 = 1024.0;
+pub(crate) const BACKDROP_BG: Color = Color::srgb(0.06, 0.09, 0.14);
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ClientStep {
@@ -24,8 +33,36 @@ pub enum ClientStep {
     Hud,
 }
 
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CameraPostStartupSync;
+
 #[derive(Component)]
 pub struct FlyCamera;
+
+#[derive(Component)]
+pub struct PauseBackdropCamera;
+
+#[derive(Component)]
+pub struct RenderScaleViewportNode;
+
+/// 3D 渲染缩放离屏呈现状态：100% 时零分配直连主窗口；<100% 时将 `FlyCamera` 输出到 `Rgba8UnormSrgb` 离屏纹理。
+#[derive(Resource, Debug, Clone, Default)]
+pub struct RenderScalePresenter {
+    pub scale: RenderScale,
+    pub offscreen: Option<Handle<Image>>,
+    pub allocated_size: (u32, u32),
+}
+
+impl RenderScalePresenter {
+    #[must_use]
+    pub fn new(scale: RenderScale) -> Self {
+        Self {
+            scale,
+            offscreen: None,
+            allocated_size: (0, 0),
+        }
+    }
+}
 
 /// 相机导航与世界锚点状态。
 #[derive(Resource)]
@@ -166,30 +203,246 @@ pub struct CameraPlugin;
 
 impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
-        app.configure_sets(
-            Update,
-            (
-                ClientStep::Menu,
-                ClientStep::Look,
-                ClientStep::Move,
-                ClientStep::Rebase,
-                ClientStep::Stream,
-                ClientStep::Edit,
-                ClientStep::Hud,
+        app.init_resource::<RenderScalePresenter>()
+            .configure_sets(
+                Update,
+                (
+                    ClientStep::Menu,
+                    ClientStep::Look,
+                    ClientStep::Move,
+                    ClientStep::Rebase,
+                    ClientStep::Stream,
+                    ClientStep::Edit,
+                    ClientStep::Hud,
+                )
+                    .chain(),
             )
-                .chain(),
-        )
-        .add_systems(Startup, setup_camera)
-        .add_systems(
-            Update,
-            (
-                control_look.in_set(ClientStep::Look),
-                sync_view_config_changes
-                    .run_if(resource_changed::<ViewConfig>)
-                    .after(ClientStep::Menu)
-                    .before(ClientStep::Stream),
-            ),
-        );
+            .add_systems(Startup, setup_camera)
+            .add_systems(
+                PostStartup,
+                sync_camera_render_pipeline
+                    .in_set(CameraPostStartupSync)
+                    .before(CameraUpdateSystems),
+            )
+            .add_systems(
+                Update,
+                (
+                    sync_camera_render_pipeline
+                        .after(ClientStep::Menu)
+                        .before(ClientStep::Look),
+                    control_look.in_set(ClientStep::Look),
+                    sync_view_config_changes
+                        .run_if(resource_changed::<ViewConfig>)
+                        .after(ClientStep::Menu)
+                        .before(ClientStep::Stream),
+                ),
+            );
+    }
+}
+
+/// 创建与非 HDR `Camera3d + Tonemapping::AcesFitted` 及 `ImageNode`（linear UI 合成）色域完全一致的 sRGB 离屏目标纹理。
+#[must_use]
+pub fn create_offscreen_render_image(width: u32, height: u32) -> Image {
+    let mut image = Image::new_uninit(
+        Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+    );
+    image.texture_descriptor.usage |= TextureUsages::RENDER_ATTACHMENT;
+    image.sampler = ImageSampler::linear();
+    image
+}
+
+fn ensure_offscreen_image(
+    presenter: &mut RenderScalePresenter,
+    images: &mut Assets<Image>,
+    target_w: u32,
+    target_h: u32,
+) -> (Handle<Image>, bool) {
+    let target_size = (target_w, target_h);
+    if let Some(handle) = presenter.offscreen.clone() {
+        if presenter.allocated_size == target_size && images.get(&handle).is_some() {
+            return (handle, false);
+        }
+        if let Some(mut existing) = images.get_mut(&handle) {
+            existing.resize(Extent3d {
+                width: target_w,
+                height: target_h,
+                depth_or_array_layers: 1,
+            });
+            presenter.allocated_size = target_size;
+            return (handle, true);
+        }
+    }
+    let handle = images.add(create_offscreen_render_image(target_w, target_h));
+    presenter.offscreen = Some(handle.clone());
+    presenter.allocated_size = target_size;
+    (handle, true)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Single-owner camera/UI/render-scale reconciler coordinates FlyCamera, PauseBackdropCamera, and offscreen ImageNode atomically"
+)]
+#[allow(
+    clippy::type_complexity,
+    reason = "Disjoint ECS queries keep FlyCamera, PauseBackdropCamera, and RenderScaleViewportNode conflict-free"
+)]
+pub(crate) fn sync_camera_render_pipeline(
+    mut commands: Commands,
+    state: Res<CameraState>,
+    menu: Option<Res<PauseMenuState>>,
+    mut presenter: ResMut<RenderScalePresenter>,
+    mut images: Option<ResMut<Assets<Image>>>,
+    primary: Query<&Window, With<PrimaryWindow>>,
+    mut fly_cam: Query<
+        (
+            Entity,
+            &mut Camera,
+            &mut RenderTarget,
+            &mut Projection,
+            Has<IsDefaultUiCamera>,
+        ),
+        (With<FlyCamera>, Without<PauseBackdropCamera>),
+    >,
+    mut backdrop_cam: Query<
+        (Entity, &mut Camera, Has<IsDefaultUiCamera>),
+        (With<PauseBackdropCamera>, Without<FlyCamera>),
+    >,
+    mut viewport_node: Query<
+        (&mut ImageNode, &mut Node, &mut Visibility),
+        With<RenderScaleViewportNode>,
+    >,
+) {
+    let eco_backdrop = state.interactive
+        && menu.as_deref().is_some_and(|m| {
+            m.mode == GameMode::Title
+                || (m.mode == GameMode::Paused && m.bg_mode == MenuBgMode::EcoOff)
+        });
+    let window_phys = primary
+        .single()
+        .map_or((DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT), |w| {
+            (w.physical_width(), w.physical_height())
+        });
+
+    if eco_backdrop {
+        if let Ok((entity, mut cam, _, _, is_default_ui)) = fly_cam.single_mut() {
+            if cam.is_active {
+                cam.is_active = false;
+            }
+            if is_default_ui {
+                commands.entity(entity).remove::<IsDefaultUiCamera>();
+            }
+        }
+        if let Ok((entity, mut cam, is_default_ui)) = backdrop_cam.single_mut() {
+            if !cam.is_active {
+                cam.is_active = true;
+            }
+            if !is_default_ui {
+                commands.entity(entity).insert(IsDefaultUiCamera);
+            }
+        }
+        if let Ok((_, mut node, mut vis)) = viewport_node.single_mut() {
+            if node.display != Display::None {
+                node.display = Display::None;
+            }
+            if *vis != Visibility::Hidden {
+                *vis = Visibility::Hidden;
+            }
+        }
+        return;
+    }
+
+    let use_scaled = presenter.scale != RenderScale::Scale100 && images.is_some();
+    if use_scaled {
+        let Some(images) = images.as_deref_mut() else {
+            return;
+        };
+        let (target_w, target_h) = scaled_3d_size(window_phys, presenter.scale);
+        let (handle, resized) = ensure_offscreen_image(&mut presenter, images, target_w, target_h);
+
+        if let Ok((entity, mut cam, mut target, mut proj, is_default_ui)) = fly_cam.single_mut() {
+            let was_inactive = !cam.is_active;
+            if was_inactive {
+                cam.is_active = true;
+            }
+            let rebound = target.as_image().is_none_or(|cur| *cur != handle);
+            if rebound {
+                *target = RenderTarget::Image(handle.clone().into());
+            }
+            // Bevy 0.20 camera_system 不监听 RenderTarget::is_changed()，切换目标或尺寸时必须标记 Projection 变更。
+            if was_inactive || rebound || resized {
+                proj.set_changed();
+            }
+            if is_default_ui {
+                commands.entity(entity).remove::<IsDefaultUiCamera>();
+            }
+        }
+        if let Ok((entity, mut cam, is_default_ui)) = backdrop_cam.single_mut() {
+            if !cam.is_active {
+                cam.is_active = true;
+            }
+            if !is_default_ui {
+                commands.entity(entity).insert(IsDefaultUiCamera);
+            }
+        }
+        if let Ok((mut img_node, mut node, mut vis)) = viewport_node.single_mut() {
+            if img_node.image != handle {
+                img_node.image = handle;
+            }
+            if node.display != Display::Flex {
+                node.display = Display::Flex;
+            }
+            if *vis != Visibility::Visible {
+                *vis = Visibility::Visible;
+            }
+        }
+        return;
+    }
+
+    if let Ok((entity, mut cam, mut target, mut proj, is_default_ui)) = fly_cam.single_mut() {
+        let was_inactive = !cam.is_active;
+        if was_inactive {
+            cam.is_active = true;
+        }
+        let rebound = !matches!(&*target, RenderTarget::Window(WindowRef::Primary));
+        if rebound {
+            *target = RenderTarget::Window(WindowRef::Primary);
+        }
+        if was_inactive || rebound {
+            proj.set_changed();
+        }
+        if !is_default_ui {
+            commands.entity(entity).insert(IsDefaultUiCamera);
+        }
+    }
+    if let Ok((entity, mut cam, is_default_ui)) = backdrop_cam.single_mut() {
+        if cam.is_active {
+            cam.is_active = false;
+        }
+        if is_default_ui {
+            commands.entity(entity).remove::<IsDefaultUiCamera>();
+        }
+    }
+    if let Ok((mut img_node, mut node, mut vis)) = viewport_node.single_mut() {
+        if img_node.image != Handle::default() {
+            img_node.image = Handle::default();
+        }
+        if node.display != Display::None {
+            node.display = Display::None;
+        }
+        if *vis != Visibility::Hidden {
+            *vis = Visibility::Hidden;
+        }
+    }
+    if presenter.offscreen.is_some() {
+        presenter.offscreen = None;
+        presenter.allocated_size = (0, 0);
     }
 }
 
@@ -205,6 +458,7 @@ fn setup_camera(
     let local_pos = state.local_from_world(state.initial_pos);
     commands.spawn((
         FlyCamera,
+        ShadowLodOrigin,
         Camera3d::default(),
         Projection::Perspective(PerspectiveProjection {
             fov: std::f32::consts::FRAC_PI_4,
@@ -222,6 +476,41 @@ fn setup_camera(
             ..default()
         },
         Transform::from_translation(local_pos).with_rotation(rotation),
+        IsDefaultUiCamera,
+    ));
+
+    // RenderLayers::none() 避免 3D Gizmos（选区线框）绘制到 2D 呈现/背景相机，同时保留全屏幕 UI 合成能力。
+    commands.spawn((
+        PauseBackdropCamera,
+        Camera2d,
+        Msaa::Off,
+        RenderLayers::none(),
+        Camera {
+            order: 1,
+            is_active: false,
+            clear_color: ClearColorConfig::Custom(BACKDROP_BG),
+            ..default()
+        },
+    ));
+
+    commands.spawn((
+        RenderScaleViewportNode,
+        ImageNode {
+            image: Handle::default(),
+            image_mode: NodeImageMode::Stretch,
+            ..default()
+        },
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            top: Val::Px(0.0),
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            display: Display::None,
+            ..default()
+        },
+        GlobalZIndex(-100),
+        Visibility::Hidden,
     ));
 
     if let Ok(mut options) = cursor.single_mut() {

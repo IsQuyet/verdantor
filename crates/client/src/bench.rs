@@ -9,9 +9,10 @@ use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use voxel::{BlockId, NaturalId};
 use world::{BLOCK_AIR, ContentRegistry, LOD_LEVEL_COUNT, TerrainPalette};
 
-use crate::camera::{CameraState, ClientStep, FlyCamera, ViewConfig};
+use crate::camera::{CameraState, ClientStep, FlyCamera, RenderScalePresenter, ViewConfig};
 use crate::material::SharedTerrainMaterial;
 use crate::pbr_atlas::PbrAtlasStats;
+use crate::settings::{RenderScale, scaled_3d_size};
 use crate::world_sync::{RenderSnapshot, SharedRenderTelemetry, StreamerHost, WorldSyncState};
 
 const WARMUP_FRAMES: usize = 20;
@@ -123,7 +124,7 @@ impl Plugin for BenchPlugin {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "基准步进系统需在单帧读取世界同步、GPU 遥测、PBR 图集与相机状态"
+    reason = "基准步进系统需在单帧读取世界同步、GPU 遥测、PBR 图集、渲染缩放与相机状态"
 )]
 fn step_benchmark(
     mut runner: ResMut<BenchRunner>,
@@ -131,6 +132,7 @@ fn step_benchmark(
     telemetry: Res<SharedRenderTelemetry>,
     pbr_stats: Option<Res<PbrAtlasStats>>,
     view_config: Res<ViewConfig>,
+    render_scale: Option<Res<RenderScalePresenter>>,
     mut camera: Single<&mut Transform, With<FlyCamera>>,
     windows: Query<&Window>,
     mut exit: MessageWriter<AppExit>,
@@ -249,11 +251,15 @@ fn step_benchmark(
                 let (width, height) = windows
                     .single()
                     .map_or((1280, 720), |w| (w.physical_width(), w.physical_height()));
+                let scale = render_scale
+                    .as_deref()
+                    .map_or(RenderScale::Scale100, |p| p.scale);
                 print_report(
                     &runner,
                     &sync,
                     *view_config,
                     (width, height),
+                    scale,
                     pbr_stats.as_deref().copied(),
                 );
                 runner.phase = BenchPhase::Done;
@@ -613,6 +619,7 @@ fn step_edit_bench_collect(
     mut runner: ResMut<EditBenchRunner>,
     telemetry: Res<SharedRenderTelemetry>,
     view_config: Res<ViewConfig>,
+    render_scale: Option<Res<RenderScalePresenter>>,
     windows: Query<&Window>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -653,7 +660,10 @@ fn step_edit_bench_collect(
         let (width, height) = windows
             .single()
             .map_or((1280, 720), |w| (w.physical_width(), w.physical_height()));
-        print_edit_report(&runner, &render, *view_config, (width, height));
+        let scale = render_scale
+            .as_deref()
+            .map_or(RenderScale::Scale100, |p| p.scale);
+        print_edit_report(&runner, &render, *view_config, (width, height), scale);
         runner.phase = EditBenchPhase::Done;
         exit.write(AppExit::Success);
     }
@@ -664,11 +674,13 @@ fn print_edit_report(
     render: &RenderSnapshot,
     view_config: ViewConfig,
     resolution: (u32, u32),
+    render_scale: RenderScale,
 ) {
     let (gpu_name, backend) = render
         .adapter
         .as_ref()
         .map_or(("unknown", "unknown"), |(n, b)| (n.as_str(), b.as_str()));
+    let (render_w, render_h) = scaled_3d_size(resolution, render_scale);
     println!("=== Verdantor Client Edit Latency Benchmark ===");
     println!(
         "lod_max             : {} ({:.0} m effective, radius={})",
@@ -677,6 +689,10 @@ fn print_edit_report(
         view_config.radius_chunks
     );
     println!("window_resolution   : {}x{}", resolution.0, resolution.1);
+    println!(
+        "render_scale        : {}% ({render_w}x{render_h})",
+        render_scale.percent()
+    );
     println!("gpu_adapter         : {gpu_name} ({backend})");
     println!("pipelined_rendering : {}", runner.pipelined_rendering);
     println!();
@@ -765,6 +781,7 @@ fn print_report(
     sync: &WorldSyncState,
     view_config: ViewConfig,
     resolution: (u32, u32),
+    render_scale: RenderScale,
     pbr_stats: Option<PbrAtlasStats>,
 ) {
     let stable = summarize(&runner.stable_ms);
@@ -810,6 +827,11 @@ fn print_report(
         view_config.l0_radius_meters()
     );
     println!("window_resolution   : {}x{}", resolution.0, resolution.1);
+    let (render_w, render_h) = scaled_3d_size(resolution, render_scale);
+    println!(
+        "render_scale        : {}% ({render_w}x{render_h})",
+        render_scale.percent()
+    );
     println!("gpu_adapter         : {gpu_name} ({backend})");
     println!("pipelined_rendering : {}", runner.pipelined_rendering);
     println!(

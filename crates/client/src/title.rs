@@ -1357,12 +1357,10 @@ mod tests {
     use voxel::{BlockId, ChunkCoord, LocalPos};
 
     use super::*;
-    use crate::camera::CameraPlugin;
+    use crate::camera::{CameraPlugin, PauseBackdropCamera};
     use crate::editing::{CrosshairRoot, EditingPlugin};
     use crate::hud::{HudPanel, HudPlugin};
-    use crate::menu::{
-        BTN_PRESS_BG, GameMode, MenuAction, MenuButton, MenuPlugin, PauseBackdropCamera,
-    };
+    use crate::menu::{BTN_PRESS_BG, GameMode, MenuAction, MenuButton, MenuPlugin};
     use crate::persist::PersistExitPlugin;
     use crate::player::PlayerPlugin;
     use crate::world_sync::WorldSyncPlugin;

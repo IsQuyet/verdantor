@@ -1813,12 +1813,18 @@ mod tests {
     #[test]
     fn window_resize_and_borderless_keep_sse_view_and_lod_tree_invariant() {
         use bevy::app::TaskPoolPlugin;
+        use bevy::camera::{Camera3d, RenderTarget};
         use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode, WindowResolution};
         use world::LodTree;
+
+        use crate::camera::{RenderScalePresenter, sync_camera_render_pipeline};
+        use crate::settings::{RenderScale, scaled_3d_size};
 
         let mut app = App::new();
         app.add_plugins(TaskPoolPlugin::default())
             .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<RenderScalePresenter>()
             .insert_resource(SharedTerrainMaterial(Handle::default()))
             .insert_resource(CameraState::new(false))
             .insert_resource(ViewConfig {
@@ -1827,6 +1833,10 @@ mod tests {
                 lod_quality: LodQuality::Medium,
             })
             .insert_resource(WorldSyncState::new(false))
+            .add_systems(
+                Update,
+                sync_camera_render_pipeline.before(drive_world_streaming),
+            )
             .add_systems(Update, drive_world_streaming);
 
         let streamer = WorldStreamer::new(
@@ -1848,11 +1858,15 @@ mod tests {
                 },
             ))
             .id();
-        app.world_mut().spawn((
-            FlyCamera,
-            Transform::from_xyz(8.0, 15.5, 8.0),
-            Projection::Perspective(PerspectiveProjection::default()),
-        ));
+        let cam_entity = app
+            .world_mut()
+            .spawn((
+                FlyCamera,
+                Camera3d::default(),
+                Transform::from_xyz(8.0, 15.5, 8.0),
+                Projection::Perspective(PerspectiveProjection::default()),
+            ))
+            .id();
 
         app.update();
         let baseline_view = app
@@ -1866,15 +1880,23 @@ mod tests {
         let initial_diff = tree.update(baseline_view, |_| false, false);
         assert!(!initial_diff.is_empty());
 
-        for (w, h, mode) in [
-            (2560, 1334, WindowMode::Windowed),
-            (3840, 2160, WindowMode::Windowed),
+        for (w, h, mode, scale) in [
+            (2560, 1334, WindowMode::Windowed, RenderScale::Scale85),
+            (3840, 2160, WindowMode::Windowed, RenderScale::Scale50),
             (
                 2560,
                 1440,
                 WindowMode::BorderlessFullscreen(MonitorSelection::Current),
+                RenderScale::Scale75,
+            ),
+            (
+                2560,
+                1440,
+                WindowMode::BorderlessFullscreen(MonitorSelection::Current),
+                RenderScale::Scale100,
             ),
         ] {
+            app.world_mut().resource_mut::<RenderScalePresenter>().scale = scale;
             {
                 let mut win = app.world_mut().entity_mut(window_entity);
                 let mut win = win.get_mut::<Window>().unwrap();
@@ -1882,6 +1904,32 @@ mod tests {
                 win.resolution.set_physical_resolution(w, h);
             }
             app.update();
+
+            if scale == RenderScale::Scale100 {
+                assert!(
+                    app.world()
+                        .entity(cam_entity)
+                        .get::<RenderTarget>()
+                        .unwrap()
+                        .as_image()
+                        .is_none()
+                );
+            } else {
+                let target_handle = app
+                    .world()
+                    .entity(cam_entity)
+                    .get::<RenderTarget>()
+                    .unwrap()
+                    .as_image()
+                    .cloned()
+                    .expect("scaled 3D must target offscreen image");
+                let img = app
+                    .world()
+                    .resource::<Assets<Image>>()
+                    .get(&target_handle)
+                    .unwrap();
+                assert_eq!((img.width(), img.height()), scaled_3d_size((w, h), scale));
+            }
 
             let current_view = app
                 .world()
@@ -1894,7 +1942,8 @@ mod tests {
             let diff = tree.update(current_view, |_| false, false);
             assert!(
                 diff.is_empty(),
-                "窗口缩放到 {w}x{h} 不得触发 LodTree 变更: {diff:?}"
+                "窗口/渲染缩放切换到 {w}x{h} ({}%) 不得触发 LodTree 变更: {diff:?}",
+                scale.percent()
             );
         }
     }
