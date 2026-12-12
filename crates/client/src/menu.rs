@@ -1,6 +1,6 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use bevy::app::{AppExit, OnAppExitSystems};
+use bevy::app::AppExit;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::text::FontSize;
@@ -282,32 +282,6 @@ impl PauseMenuState {
     }
 }
 
-#[derive(Resource, Default, Debug, Clone, Copy)]
-struct PauseFramePacer {
-    last_frame_end: Option<Instant>,
-}
-
-impl PauseFramePacer {
-    fn next_sleep(&mut self, should_cap: bool, now: Instant) -> Option<Duration> {
-        if !should_cap {
-            self.last_frame_end = None;
-            return None;
-        }
-        if let Some(prev_end) = self.last_frame_end {
-            let elapsed = now.saturating_duration_since(prev_end);
-            if elapsed < LIVE_PAUSE_FRAME_INTERVAL {
-                return Some(LIVE_PAUSE_FRAME_INTERVAL - elapsed);
-            }
-        }
-        self.last_frame_end = Some(now);
-        None
-    }
-
-    fn mark_frame_end(&mut self, now: Instant) {
-        self.last_frame_end = Some(now);
-    }
-}
-
 #[inline]
 pub(crate) const fn interactive_focused_update_mode(
     mode: GameMode,
@@ -321,9 +295,12 @@ pub(crate) const fn interactive_focused_update_mode(
             react_to_user_events: true,
             react_to_window_events: true,
         },
-        (GameMode::Paused, MenuBgMode::Live30Fps) => {
-            interactive_unfocused_update_mode(MenuBgMode::Live30Fps)
-        }
+        (GameMode::Paused, MenuBgMode::Live30Fps) => UpdateMode::Reactive {
+            wait: LIVE_PAUSE_FRAME_INTERVAL,
+            react_to_device_events: false,
+            react_to_user_events: true,
+            react_to_window_events: true,
+        },
     }
 }
 
@@ -425,7 +402,6 @@ pub struct MenuPlugin;
 impl Plugin for MenuPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PauseMenuState>()
-            .init_resource::<PauseFramePacer>()
             .init_resource::<WinitSettings>()
             .add_message::<UnloadToTitle>()
             .configure_sets(
@@ -448,8 +424,7 @@ impl Plugin for MenuPlugin {
                     drive_pause_menu.in_set(MenuStep::HandleMenu),
                     sync_menu_runtime.in_set(MenuStep::Sync),
                 ),
-            )
-            .add_systems(Last, pace_live_pause_frames.after(OnAppExitSystems));
+            );
     }
 }
 
@@ -1245,27 +1220,6 @@ fn sync_winit_update_mode(menu: &PauseMenuState, winit_settings: &mut WinitSetti
     }
 }
 
-fn pace_live_pause_frames(
-    cam_state: Res<CameraState>,
-    menu: Res<PauseMenuState>,
-    primary: Query<&Window, With<PrimaryWindow>>,
-    mut exits: MessageReader<AppExit>,
-    mut pacer: ResMut<PauseFramePacer>,
-) {
-    let exiting = !exits.is_empty();
-    exits.clear();
-    let focused = primary.single().is_ok_and(|w| w.focused);
-    let should_cap = !exiting
-        && cam_state.interactive
-        && menu.mode == GameMode::Paused
-        && menu.bg_mode == MenuBgMode::Live30Fps
-        && focused;
-    if let Some(delay) = pacer.next_sleep(should_cap, Instant::now()) {
-        std::thread::sleep(delay);
-        pacer.mark_frame_end(Instant::now());
-    }
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "菜单动作统一分发至状态路由、窗口参数、游玩模式与世界生命周期消息"
@@ -1635,7 +1589,7 @@ fn format_view_distance(view_config: ViewConfig, lod: u8) -> String {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use bevy::app::{HierarchyPropagatePlugin, PropagateSet};
     use bevy::gizmos::config::{DefaultGizmoConfigGroup, GizmoConfig, GizmoConfigStore};
@@ -2186,7 +2140,11 @@ mod tests {
             );
     }
 
-    fn assert_single_active_ui_camera(app: &mut App, expect_backdrop_active: bool) -> Entity {
+    fn assert_single_active_ui_camera(
+        app: &mut App,
+        expect_fly_active: bool,
+        expect_backdrop_active: bool,
+    ) -> Entity {
         let world = app.world_mut();
         let mut fly_q = world.query_filtered::<(Entity, &Camera, Has<IsDefaultUiCamera>), (
             With<FlyCamera>,
@@ -2206,7 +2164,7 @@ mod tests {
             (e, cam.is_active, d)
         };
 
-        assert_eq!(fly_active, !expect_backdrop_active);
+        assert_eq!(fly_active, expect_fly_active);
         assert_eq!(fly_default, !expect_backdrop_active);
         assert_eq!(backdrop_active, expect_backdrop_active);
         assert_eq!(backdrop_default, expect_backdrop_active);
@@ -2265,10 +2223,10 @@ mod tests {
         app.insert_resource(SharedRenderTelemetry(Arc::new(RenderTelemetry::default())));
         app.add_plugins(HudPlugin { enabled: true });
         attach_ui_target_propagation(&mut app);
-        // 触发 HudPlugin Startup 与 PostUpdate UI 目标相机传播。
+        // 触发 HudPlugin Startup 与 PostUpdate UI 目标相机传播（第 2 帧仍在 33ms 窗口内，3D 相机静默）。
         app.update();
 
-        // 1. 冷启动默认：Paused + Live30Fps -> FlyCamera 激活且为唯一 UI 默认相机，focused/unfocused 统一 33ms (w=F)。
+        // 1. 冷启动默认：Paused + Live30Fps -> PauseBackdropCamera 为唯一默认 UI 相机，focused 33ms (w=T)，unfocused 33ms (w=F)。
         {
             let menu = app.world().resource::<PauseMenuState>();
             assert_eq!(menu.mode, GameMode::Paused);
@@ -2280,12 +2238,20 @@ mod tests {
                     wait: Duration::from_millis(33),
                     react_to_device_events: false,
                     react_to_user_events: true,
+                    react_to_window_events: true,
+                }
+            );
+            assert_eq!(
+                winit.unfocused_mode,
+                UpdateMode::Reactive {
+                    wait: Duration::from_millis(33),
+                    react_to_device_events: false,
+                    react_to_user_events: true,
                     react_to_window_events: false,
                 }
             );
-            assert_eq!(winit.unfocused_mode, winit.focused_mode);
         }
-        assert_single_active_ui_camera(&mut app, false);
+        assert_single_active_ui_camera(&mut app, false, true);
         assert_eq!(menu_bg_text(&mut app), "Live 30 FPS");
 
         // 2. Settings 中切换到 Eco (Off)：FlyCamera 停用，PauseBackdropCamera 激活并接管 UI，100ms 周期仅失焦关闭 w。
@@ -2316,10 +2282,10 @@ mod tests {
                 }
             );
         }
-        assert_single_active_ui_camera(&mut app, true);
+        assert_single_active_ui_camera(&mut app, false, true);
         assert_eq!(menu_bg_text(&mut app), "Eco (Off)");
 
-        // 3. Back -> Resume 进入 Playing：当帧立即恢复 FlyCamera + Continuous，失焦复用 EcoOff 的 100ms (w=F)。
+        // 3. Back -> Resume 进入 Playing：当帧立即恢复 FlyCamera 直连 + Continuous，失焦复用 EcoOff 的 100ms (w=F)。
         click_menu_button(&mut app, MenuAction::Back);
         click_menu_button(&mut app, MenuAction::Resume);
         {
@@ -2334,12 +2300,12 @@ mod tests {
             );
             assert!(
                 app.world()
-                    .resource::<PauseFramePacer>()
-                    .last_frame_end
+                    .resource::<RenderScalePresenter>()
+                    .offscreen
                     .is_none()
             );
         }
-        assert_single_active_ui_camera(&mut app, false);
+        assert_single_active_ui_camera(&mut app, true, false);
 
         // 4. Playing 按 Esc 暂停：保留 EcoOff 偏好，立即切到 PauseBackdropCamera + 100ms 响应式。
         press_key_once(&mut app, KeyCode::Escape);
@@ -2355,9 +2321,9 @@ mod tests {
             app.world().resource::<WinitSettings>().unfocused_mode,
             interactive_unfocused_update_mode(MenuBgMode::EcoOff)
         );
-        assert_single_active_ui_camera(&mut app, true);
+        assert_single_active_ui_camera(&mut app, false, true);
 
-        // 5. Settings 中切回 Live 30 FPS：立即恢复 FlyCamera + 33ms 限帧，且失焦同步收口至 33ms (w=F)。
+        // 5. Settings 中切回 Live 30 FPS：首帧立即激活 FlyCamera 刷新离屏背景，PauseBackdropCamera 保持唯一默认 UI 相机。
         click_menu_button(&mut app, MenuAction::OpenSettings);
         click_menu_button(&mut app, MenuAction::ToggleMenuBg);
         assert_eq!(
@@ -2373,9 +2339,17 @@ mod tests {
             app.world().resource::<WinitSettings>().unfocused_mode,
             interactive_unfocused_update_mode(MenuBgMode::Live30Fps)
         );
-        assert_single_active_ui_camera(&mut app, false);
+        assert_single_active_ui_camera(&mut app, true, true);
 
-        // 6. 失焦时清空帧率兜底计时器并保持当前背景模式对应的 unfocused 33ms，重聚焦恢复暂停菜单。
+        // 33ms 窗口内的下一帧：FlyCamera 静默，UI 相机继续全速呈现；点击 ViewDistance 立即唤醒 1 帧刷新。
+        app.update();
+        assert_single_active_ui_camera(&mut app, false, true);
+        click_menu_button(&mut app, MenuAction::ViewDistance(1));
+        assert_single_active_ui_camera(&mut app, true, true);
+        app.update();
+        assert_single_active_ui_camera(&mut app, false, true);
+
+        // 6. 失焦时保持当前背景模式对应的 unfocused 33ms (w=F)。
         app.world_mut()
             .entity_mut(window_entity)
             .get_mut::<Window>()
@@ -2386,12 +2360,6 @@ mod tests {
             focused: false,
         });
         app.update();
-        assert!(
-            app.world()
-                .resource::<PauseFramePacer>()
-                .last_frame_end
-                .is_none()
-        );
         assert_eq!(
             app.world().resource::<WinitSettings>().unfocused_mode,
             interactive_unfocused_update_mode(MenuBgMode::Live30Fps)
@@ -2420,27 +2388,30 @@ mod tests {
         attach_ui_target_propagation(&mut app);
         app.update();
 
-        let assert_scaled_state = |app: &mut App, expect_live_3d: bool, expected_3d: (u32, u32)| {
+        let assert_scaled_state = |app: &mut App,
+                                   expect_fly_active: bool,
+                                   expect_viewport_visible: bool,
+                                   expected_3d: (u32, u32)| {
             let world = app.world_mut();
             let mut fly_q = world.query_filtered::<(Entity, &Camera, &RenderTarget, Has<IsDefaultUiCamera>), (
-                With<FlyCamera>,
-                Without<PauseBackdropCamera>,
-            )>();
+                    With<FlyCamera>,
+                    Without<PauseBackdropCamera>,
+                )>();
             let (fly_active, fly_is_img, fly_default) = {
                 let (_, cam, target, d) = fly_q.single(world).unwrap();
                 (cam.is_active, target.as_image().cloned(), d)
             };
 
             let mut backdrop_q = world.query_filtered::<(Entity, &Camera, Has<IsDefaultUiCamera>), (
-                With<PauseBackdropCamera>,
-                Without<FlyCamera>,
-            )>();
+                    With<PauseBackdropCamera>,
+                    Without<FlyCamera>,
+                )>();
             let (backdrop_entity, backdrop_active, backdrop_default) = {
                 let (e, cam, d) = backdrop_q.single(world).unwrap();
                 (e, cam.is_active, d)
             };
 
-            assert_eq!(fly_active, expect_live_3d);
+            assert_eq!(fly_active, expect_fly_active);
             assert!(!fly_default);
             assert!(backdrop_active);
             assert!(backdrop_default);
@@ -2458,8 +2429,8 @@ mod tests {
                 (img.image.clone(), node.display, *vis)
             };
 
-            if expect_live_3d {
-                let handle = fly_is_img.expect("live scaled 3D must target offscreen image");
+            if expect_viewport_visible {
+                let handle = fly_is_img.expect("live offscreen 3D must target offscreen image");
                 assert_eq!(vp_img, handle);
                 assert_eq!(vp_display, Display::Flex);
                 assert_eq!(vp_vis, Visibility::Visible);
@@ -2478,8 +2449,10 @@ mod tests {
             assert_eq!(overlay_cam, Some(backdrop_entity));
         };
 
-        // 1. Paused(Live30Fps) @ 75% (1280x720 -> 960x540)
-        assert_scaled_state(&mut app, true, (960, 540));
+        // 1. Paused(Live30Fps) @ 75% (1280x720 -> 960x540)：首帧激活 3D，随后 33ms 窗口内 3D 休眠而离屏视口保持可见
+        assert_scaled_state(&mut app, true, true, (960, 540));
+        app.update();
+        assert_scaled_state(&mut app, false, true, (960, 540));
 
         // 2. Playing @ 75%
         click_menu_button(&mut app, MenuAction::Resume);
@@ -2487,7 +2460,7 @@ mod tests {
             app.world().resource::<PauseMenuState>().mode,
             GameMode::Playing
         );
-        assert_scaled_state(&mut app, true, (960, 540));
+        assert_scaled_state(&mut app, true, true, (960, 540));
 
         // 3. Paused(EcoOff) @ 75% -> 隐藏离屏 ImageNode，仅保留 PauseBackdropCamera
         app.world_mut()
@@ -2499,18 +2472,18 @@ mod tests {
             .reset_all();
         click_menu_button(&mut app, MenuAction::OpenSettings);
         click_menu_button(&mut app, MenuAction::ToggleMenuBg);
-        assert_scaled_state(&mut app, false, (960, 540));
+        assert_scaled_state(&mut app, false, false, (960, 540));
 
         // 4. Title @ 75% -> 同样隐藏离屏 ImageNode，保持唯一 PauseBackdropCamera
         app.world_mut().resource_mut::<PauseMenuState>().mode = GameMode::Title;
         app.update();
-        assert_scaled_state(&mut app, false, (960, 540));
+        assert_scaled_state(&mut app, false, false, (960, 540));
 
         // 5. 切回 100% Playing -> 恢复 RenderTarget::Window(Primary) 并释放离屏纹理
         app.world_mut().resource_mut::<PauseMenuState>().mode = GameMode::Playing;
         app.world_mut().resource_mut::<RenderScalePresenter>().scale = RenderScale::Scale100;
         app.update();
-        assert_single_active_ui_camera(&mut app, false);
+        assert_single_active_ui_camera(&mut app, true, false);
         let world = app.world_mut();
         let target = world
             .query_filtered::<&RenderTarget, With<FlyCamera>>()
@@ -2518,40 +2491,6 @@ mod tests {
             .unwrap();
         assert!(matches!(target, RenderTarget::Window(WindowRef::Primary)));
         assert!(world.resource::<RenderScalePresenter>().offscreen.is_none());
-    }
-
-    #[test]
-    fn pause_frame_pacer_caps_modal_redraws_and_resets_immediately_on_resume() {
-        let mut pacer = PauseFramePacer::default();
-        let t0 = Instant::now();
-
-        // 首帧进入 Paused(Live30Fps)：0ms 休眠。
-        assert_eq!(pacer.next_sleep(true, t0), None);
-        assert_eq!(pacer.last_frame_end, Some(t0));
-
-        // 正常 WaitUntil(33ms) 已等满：0ms 休眠。
-        let t1 = t0 + Duration::from_millis(33);
-        assert_eq!(pacer.next_sleep(true, t1), None);
-        assert_eq!(pacer.last_frame_end, Some(t1));
-
-        // Win32 模态拖拽 WM_PAINT 提前 2ms 重绘：精确补齐剩余 31ms。
-        let t_drag = t1 + Duration::from_millis(2);
-        assert_eq!(
-            pacer.next_sleep(true, t_drag),
-            Some(Duration::from_millis(31))
-        );
-        let t2 = t1 + Duration::from_millis(33);
-        pacer.mark_frame_end(t2);
-        assert_eq!(pacer.last_frame_end, Some(t2));
-
-        // 切回 Playing / EcoOff / 失焦：当帧立即清空计时器且 0ms 休眠。
-        assert_eq!(pacer.next_sleep(false, t2 + Duration::from_millis(1)), None);
-        assert_eq!(pacer.last_frame_end, None);
-
-        // 再次暂停首帧不触发休眠。
-        let t3 = t2 + Duration::from_millis(5);
-        assert_eq!(pacer.next_sleep(true, t3), None);
-        assert_eq!(pacer.last_frame_end, Some(t3));
     }
 
     #[test]
