@@ -19,7 +19,7 @@ Verdantor 是一款用 **Rust + Bevy 0.20** 构建的高性能体素沙盒引擎
 
 ```sh
 git clone https://github.com/IsQuyet/verdantor.git
-cd Verdantor
+cd verdantor
 cargo run --release -p client
 ```
 

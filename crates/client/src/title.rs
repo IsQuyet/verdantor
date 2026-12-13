@@ -1784,8 +1784,9 @@ mod tests {
         let guard = TempSavesGuard::new("switch");
         let (mut app, window) = setup_title_test_app(guard.0.clone());
 
-        // 1. 创建世界 A (默认 world-1) 并放砖 + 旋转视角。
+        // 1. 创建世界 A (默认 world-1，固定种子 "a" 避免随机构造地形偶发悬崖/洞顶影响射线落点) 并放砖 + 旋转视角。
         click_title(&mut app, TitleAction::OpenNewWorld);
+        app.world_mut().resource_mut::<TitleState>().seed_input = "a".to_owned();
         click_title(&mut app, TitleAction::CreateAndPlay);
         assert_eq!(
             app.world().resource::<PauseMenuState>().mode,
