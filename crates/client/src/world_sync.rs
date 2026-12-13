@@ -205,6 +205,7 @@ fn build_world_streamer(
         Some(storage) => WorldStreamer::with_storage(generator, config, storage),
         None => WorldStreamer::new(generator, config),
     }
+    .with_content(Arc::new(content.clone()))
 }
 
 impl StreamerHost {
@@ -1488,6 +1489,7 @@ mod tests {
             normal: [0.0, 1.0, 0.0],
             materials: [NaturalId(1), NaturalId(0), NaturalId(0), NaturalId(0)],
             weights: [1.0, 0.0, 0.0, 0.0],
+            light: mesher::DEFAULT_VERTEX_LIGHT,
         };
         Arc::new(SurfaceGeometry {
             vertices: vec![v([0.0, 0.0, 0.0]), v([1.0, 0.0, 0.0]), v([0.0, 0.0, 1.0])],
@@ -1687,6 +1689,7 @@ mod tests {
             normal: [0.0, 1.0, 0.0],
             materials: [NaturalId(1), NaturalId(0), NaturalId(0), NaturalId(0)],
             weights: [1.0, 0.0, 0.0, 0.0],
+            light: mesher::DEFAULT_VERTEX_LIGHT,
         };
         let edited_geom = Arc::new(SurfaceGeometry {
             vertices: vec![

@@ -731,12 +731,14 @@ fn emit_clipped_triangle(
                 v0.normal
             };
             let (materials, weights) = interpolate_materials(v0, v1, v2, [b0, b1, b2]);
+            let light = interpolate_light(v0.light, v1.light, v2.light, [b0, b1, b2]);
             let id = u32::try_from(out.vertices.len()).expect("单 Chunk 顶点数不超过 u32 上限");
             out.vertices.push(SurfaceVertex {
                 position: pos[corner],
                 normal,
                 materials,
                 weights,
+                light,
             });
             id
         };
@@ -813,6 +815,20 @@ fn interpolate_materials(
         weights[slot] = w * inv;
     }
     (ids, weights)
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "重心插值并 clamp 到 0..=15"
+)]
+fn interpolate_light(l0: [u8; 4], l1: [u8; 4], l2: [u8; 4], b: [f32; 3]) -> [u8; 4] {
+    std::array::from_fn(|ch| {
+        (b[0] * f32::from(l0[ch]) + b[1] * f32::from(l1[ch]) + b[2] * f32::from(l2[ch]))
+            .round()
+            .clamp(0.0, 15.0) as u8
+    })
 }
 
 #[cfg(test)]
@@ -930,6 +946,7 @@ mod tests {
             normal: [0.0, 1.0, 0.0],
             materials: [NaturalId(m0), NaturalId(m1), NaturalId(0), NaturalId(0)],
             weights: [0.6, 0.4, 0.0, 0.0],
+            light: crate::light::DEFAULT_VERTEX_LIGHT,
         };
         let mut geom = SurfaceGeometry {
             vertices: vec![

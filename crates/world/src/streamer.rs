@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use mesher::{ChunkNeighborhood, SurfaceGeometry, SurfaceScratch};
+use mesher::{ChunkNeighborhood, LightSampleGrid, SurfaceGeometry, SurfaceScratch};
 use rayon::prelude::*;
 use voxel::{BlockId, CHUNK_VOLUME, ChunkCoord, ChunkData, LocalPos, NaturalId};
 
@@ -15,6 +15,7 @@ use crate::{
     collision::{ColliderSlot, WorldCollider},
     content::ContentRegistry,
     edit::{self, EditOutcome, MinedVoxel, PickedVoxel},
+    lighting::{ChunkLightSummary, LightWorld},
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
     lod_overlay::{LodOverlay, LodOverlayJob},
     lod_tree::{LodQuality, LodTree, LodViewParams},
@@ -79,6 +80,7 @@ enum WorkerDone {
         coord: ChunkCoord,
         ticket: u64,
         data: Arc<ChunkData>,
+        summary: ChunkLightSummary,
     },
     Mesh {
         coord: ChunkCoord,
@@ -95,9 +97,12 @@ enum WorkerDone {
 /// 单一权威内存驻留与 Rayon 异步流式加载/构网调度器（L0–L4 八叉树 SSE LOD）。
 pub struct WorldStreamer {
     generator: TerrainGenerator,
+    content: Arc<ContentRegistry>,
     config: StreamerConfig,
     storage: Option<Arc<WorldStorage>>,
     chunks: HashMap<ChunkCoord, Arc<ChunkData>>,
+    light: LightWorld,
+    pending_light_dirty: Vec<ChunkCoord>,
     uniform_chunks: usize,
     mixed_chunks: usize,
     total_chunk_bytes: usize,
@@ -133,6 +138,7 @@ impl WorldStreamer {
         let (done_tx, done_rx) = mpsc::channel();
         Self {
             generator,
+            content: ContentRegistry::builtin_core_arc(),
             config: StreamerConfig {
                 max_in_flight_gen: config.max_in_flight_gen.max(1),
                 max_in_flight_mesh: config.max_in_flight_mesh.max(1),
@@ -141,6 +147,8 @@ impl WorldStreamer {
             },
             storage: None,
             chunks: HashMap::new(),
+            light: LightWorld::new(),
+            pending_light_dirty: Vec::new(),
             uniform_chunks: 0,
             mixed_chunks: 0,
             total_chunk_bytes: 0,
@@ -185,6 +193,33 @@ impl WorldStreamer {
         streamer
     }
 
+    /// 绑定当前世界的内容注册表（用于自定义/重绑调色板的自发光光照查表）。
+    #[must_use]
+    pub fn with_content(mut self, content: Arc<ContentRegistry>) -> Self {
+        self.content = content;
+        if !self.chunks.is_empty() {
+            let mut dirty = Vec::with_capacity(self.chunks.len());
+            for (&coord, data) in &self.chunks {
+                let summary = ChunkLightSummary::extract(data, &self.content);
+                if self.light.upsert_summary(coord, summary) {
+                    dirty.push(coord);
+                }
+            }
+            let _ = self.light.relight_dirty(&dirty);
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn light_sample_at(&self, coord: ChunkCoord, cell: [usize; 3]) -> Option<[u8; 4]> {
+        self.light.sample_cell(coord, cell)
+    }
+
+    #[must_use]
+    pub fn light_heap_bytes(&self) -> usize {
+        self.light.heap_bytes()
+    }
+
     #[must_use]
     pub const fn generator(&self) -> &TerrainGenerator {
         &self.generator
@@ -221,6 +256,7 @@ impl WorldStreamer {
         self.pending_lod.clear();
         self.staged_meshes.clear();
         self.stale_delivered.clear();
+        self.pending_light_dirty.clear();
         self.priority_events.clear();
         self.pending_events.clear();
 
@@ -251,7 +287,11 @@ impl WorldStreamer {
         if !self.chunks.contains_key(&center) && self.lod_tree.contains_l0(center) {
             self.in_flight_gen.remove(&center);
             let loaded = load_or_generate_chunk(self.storage.as_deref(), &self.generator, center);
+            let summary = ChunkLightSummary::extract(&loaded, &self.content);
             self.insert_chunk(center, loaded);
+            if self.light.upsert_summary(center, summary) {
+                self.pending_light_dirty.push(center);
+            }
         }
         self.chunks.get(&center)
     }
@@ -262,15 +302,28 @@ impl WorldStreamer {
         updated: Arc<ChunkData>,
         dirty_candidates: Vec<ChunkCoord>,
     ) -> EditOutcome {
+        let summary = ChunkLightSummary::extract(&updated, &self.content);
         self.insert_chunk(center, Arc::clone(&updated));
         self.record_dirty_l0_chunks(&[(center, Arc::clone(&updated))]);
         if let Some(storage) = &self.storage {
             storage.mark_dirty(center, updated);
         }
-        let dirty_chunks: Vec<ChunkCoord> = dirty_candidates
+        let mut light_seeds = std::mem::take(&mut self.pending_light_dirty);
+        if self.light.upsert_summary(center, summary) {
+            light_seeds.push(center);
+        }
+        let light_changed = self.light.relight_dirty(&light_seeds);
+
+        let mut dirty_set: HashSet<ChunkCoord> = dirty_candidates
             .into_iter()
             .filter(|c| self.chunks.contains_key(c))
             .collect();
+        for c in light_changed {
+            if self.chunks.contains_key(&c) {
+                dirty_set.insert(c);
+            }
+        }
+        let dirty_chunks: Vec<ChunkCoord> = dirty_set.into_iter().collect();
         let updated_meshes = self.rebuild_dirty_l0_chunks(&dirty_chunks);
         EditOutcome {
             modified_voxels: 1,
@@ -416,18 +469,41 @@ impl WorldStreamer {
     pub(crate) fn commit_chunk_batch(
         &mut self,
         modified_chunks: Vec<(ChunkCoord, Arc<ChunkData>)>,
-        dirty_set: HashSet<ChunkCoord>,
+        mut dirty_set: HashSet<ChunkCoord>,
         modified_voxels: usize,
     ) -> EditOutcome {
         if modified_voxels == 0 || modified_chunks.is_empty() {
             return EditOutcome::default();
         }
         self.record_dirty_l0_chunks(&modified_chunks);
+        let summaries: Vec<(ChunkCoord, ChunkLightSummary)> = if modified_chunks.len() == 1 {
+            let (coord, chunk) = &modified_chunks[0];
+            vec![(*coord, ChunkLightSummary::extract(chunk, &self.content))]
+        } else {
+            let content = &self.content;
+            streamer_pool().install(|| {
+                modified_chunks
+                    .par_iter()
+                    .map(|(coord, chunk)| (*coord, ChunkLightSummary::extract(chunk, content)))
+                    .collect()
+            })
+        };
+
+        let mut light_seeds = std::mem::take(&mut self.pending_light_dirty);
+        for (coord, summary) in summaries {
+            if self.light.upsert_summary(coord, summary) {
+                light_seeds.push(coord);
+            }
+        }
         for (coord, chunk) in modified_chunks {
             self.insert_chunk(coord, Arc::clone(&chunk));
             if let Some(storage) = &self.storage {
                 storage.mark_dirty(coord, chunk);
             }
+        }
+        let light_changed = self.light.relight_dirty(&light_seeds);
+        for c in light_changed {
+            dirty_set.insert(c);
         }
 
         let dirty_chunks: Vec<ChunkCoord> = dirty_set
@@ -468,16 +544,34 @@ impl WorldStreamer {
         let built: Vec<(ChunkCoord, Arc<SurfaceGeometry>)> = if targets.len() == 1 {
             let coord = targets[0];
             let slots = self.collect_neighborhood_arcs(coord);
-            vec![build_l0_mesh(coord, &slots, &self.empty_geometry)]
+            let light = (!can_skip_light_grid(&slots)).then(|| self.light.build_sample_grid(coord));
+            vec![build_l0_mesh(
+                coord,
+                &slots,
+                light.as_ref(),
+                &self.empty_geometry,
+            )]
         } else {
-            let jobs: Vec<(ChunkCoord, [Option<Arc<ChunkData>>; 27])> = targets
+            type DirtyMeshJob = (
+                ChunkCoord,
+                [Option<Arc<ChunkData>>; 27],
+                Option<LightSampleGrid>,
+            );
+            let jobs: Vec<DirtyMeshJob> = targets
                 .iter()
-                .map(|&coord| (coord, self.collect_neighborhood_arcs(coord)))
+                .map(|&coord| {
+                    let slots = self.collect_neighborhood_arcs(coord);
+                    let light =
+                        (!can_skip_light_grid(&slots)).then(|| self.light.build_sample_grid(coord));
+                    (coord, slots, light)
+                })
                 .collect();
             let empty = &self.empty_geometry;
             streamer_pool().install(|| {
                 jobs.into_par_iter()
-                    .map(|(coord, slots)| build_l0_mesh(coord, &slots, empty))
+                    .map(|(coord, slots, light)| {
+                        build_l0_mesh(coord, &slots, light.as_ref(), empty)
+                    })
                     .collect()
             })
         };
@@ -934,6 +1028,7 @@ impl WorldStreamer {
         while let Ok(done) = self.done_rx.try_recv() {
             need_transition_flush |= self.handle_done(done, events);
         }
+        self.flush_pending_light();
         if need_transition_flush {
             self.flush_ready_transitions(events);
         }
@@ -958,11 +1053,32 @@ impl WorldStreamer {
             while let Ok(more) = self.done_rx.try_recv() {
                 need_transition_flush |= self.handle_done(more, events);
             }
+            self.flush_pending_light();
             if need_transition_flush {
                 self.flush_ready_transitions(events);
             }
             self.flush_dropped_colliders();
             self.dispatch_pending();
+        }
+    }
+
+    fn flush_pending_light(&mut self) {
+        if self.pending_light_dirty.is_empty() {
+            return;
+        }
+        let seeds = std::mem::take(&mut self.pending_light_dirty);
+        let changed = self.light.relight_dirty(&seeds);
+        for coord in changed {
+            if !self.chunks.contains_key(&coord) || !self.lod_tree.contains_l0(coord) {
+                continue;
+            }
+            let lod = LodCoord::l0(coord);
+            let invalidated = self.in_flight_mesh.remove(&coord).is_some()
+                || self.is_delivered(lod)
+                || self.staged_meshes.contains_key(&lod);
+            if invalidated {
+                self.enqueue_mesh(coord);
+            }
         }
     }
 
@@ -972,6 +1088,7 @@ impl WorldStreamer {
                 coord,
                 ticket,
                 data,
+                summary,
             } => {
                 if self.in_flight_gen.get(&coord) != Some(&ticket) {
                     return false;
@@ -993,6 +1110,9 @@ impl WorldStreamer {
                 }
 
                 self.insert_chunk(coord, data);
+                if self.light.upsert_summary(coord, summary) {
+                    self.pending_light_dirty.push(coord);
+                }
                 if self.lod_tree.contains_l0(coord) {
                     self.enqueue_mesh(coord);
                 }
@@ -1275,16 +1395,21 @@ impl WorldStreamer {
             self.in_flight_gen.insert(coord, ticket);
             let generator = self.generator;
             let storage = self.storage.clone();
+            let content = Arc::clone(&self.content);
             let tx = self.done_tx.clone();
             streamer_pool().spawn(move || {
                 let data = load_or_generate_chunk(storage.as_deref(), &generator, coord);
+                let summary = ChunkLightSummary::extract(&data, &content);
                 let _ = tx.send(WorkerDone::Gen {
                     coord,
                     ticket,
                     data,
+                    summary,
                 });
             });
         }
+
+        self.flush_pending_light();
 
         let total_mesh_in_flight = self.in_flight_mesh.len() + self.in_flight_lod.len();
         let mesh_slots = self
@@ -1325,10 +1450,12 @@ impl WorldStreamer {
                 let ticket = self.next_ticket;
                 self.in_flight_mesh.insert(coord, ticket);
                 let slots = self.collect_neighborhood_arcs(coord);
+                let light =
+                    (!can_skip_light_grid(&slots)).then(|| self.light.build_sample_grid(coord));
                 let tx = self.done_tx.clone();
                 let empty = Arc::clone(&self.empty_geometry);
                 streamer_pool().spawn(move || {
-                    let (_, geom) = build_l0_mesh(coord, &slots, &empty);
+                    let (_, geom) = build_l0_mesh(coord, &slots, light.as_ref(), &empty);
                     let geometry = if geom.is_empty() { None } else { Some(geom) };
                     let _ = tx.send(WorkerDone::Mesh {
                         coord,
@@ -1472,6 +1599,8 @@ impl WorldStreamer {
     fn remove_chunk(&mut self, coord: ChunkCoord) -> Option<Arc<ChunkData>> {
         let prev = self.chunks.remove(&coord)?;
         self.sub_chunk_stats(&prev);
+        let light_dirty = self.light.remove_chunk(coord);
+        self.pending_light_dirty.extend(light_dirty);
         Some(prev)
     }
 
@@ -1578,8 +1707,20 @@ fn within_radius(center: ChunkCoord, radius: i64, coord: ChunkCoord) -> bool {
     dx.max(dy).max(dz) <= r
 }
 
+#[inline]
+fn can_skip_light_grid(slots: &[Option<Arc<ChunkData>>; 27]) -> bool {
+    let Some(center) = slots[13].as_deref().and_then(|c| c.uniform_value()) else {
+        return false;
+    };
+    slots
+        .iter()
+        .flatten()
+        .all(|c| c.uniform_value() == Some(center))
+}
+
 fn extract_chunk_mesh(
     slots: &[Option<Arc<ChunkData>>; 27],
+    light: Option<&LightSampleGrid>,
     scratch: &mut SurfaceScratch,
     out: &mut SurfaceGeometry,
 ) {
@@ -1588,21 +1729,22 @@ fn extract_chunk_mesh(
     if let Some(uniform) = nb.center().uniform_value() {
         nb = nb.with_missing_default(uniform.natural);
     }
-    mesher::extract_surface_into(&nb, scratch, out);
+    mesher::extract_surface_with_light_into(&nb, scratch, 0.0, light, out);
 }
 
 fn build_l0_mesh(
     coord: ChunkCoord,
     slots: &[Option<Arc<ChunkData>>; 27],
+    light: Option<&LightSampleGrid>,
     empty: &Arc<SurfaceGeometry>,
 ) -> (ChunkCoord, Arc<SurfaceGeometry>) {
     let geometry = MESH_SCRATCH.with(|cell| {
         let mut out = SurfaceGeometry::default();
         if let Ok(mut scratch) = cell.try_borrow_mut() {
-            extract_chunk_mesh(slots, &mut scratch, &mut out);
+            extract_chunk_mesh(slots, light, &mut scratch, &mut out);
         } else {
             let mut fallback = SurfaceScratch::default();
-            extract_chunk_mesh(slots, &mut fallback, &mut out);
+            extract_chunk_mesh(slots, light, &mut fallback, &mut out);
         }
         out
     });
@@ -2203,5 +2345,43 @@ mod tests {
             assert!(streamer.staged_meshes.is_empty());
             assert!(streamer.stale_delivered.is_empty());
         }
+    }
+
+    #[test]
+    fn placing_and_breaking_lantern_stone_updates_neighbor_chunk_vertex_lighting_in_one_step() {
+        let content = ContentRegistry::builtin_core_arc();
+        let lantern = content.block_id_by_name("core:lantern_stone").unwrap();
+        let stone = content.block_id_by_name("core:stone").unwrap();
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut streamer =
+            WorldStreamer::new(generator, m1_config(0, 0)).with_content(Arc::clone(&content));
+        streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+
+        // 在 chunk (0, 1, 0) 靠近 +X 边界放置灯笼石，跨块点亮邻块 (1, 1, 0) 的石墙顶点（y=40 位于 cy=1 开阔高空）。
+        let wall_pos = [32, 40, 16];
+        let _ = streamer.edit_block(wall_pos, stone);
+        let lantern_pos = [30, 40, 16];
+        let place_out = streamer.edit_block(lantern_pos, lantern);
+
+        assert!(
+            place_out
+                .updated_meshes
+                .iter()
+                .any(|(lod, geom)| *lod == LodCoord::l0(ChunkCoord::new(1, 1, 0))
+                    && geom.vertices.iter().any(|v| v.light[0] > 0)),
+            "放置灯笼石应在同一帧同步点亮邻块 (1, 1, 0) 的石墙顶点 RGB 光照"
+        );
+
+        let (_, mined) = streamer.break_voxel(lantern_pos, &content);
+        assert!(mined.is_some());
+        let neighbor_cell = streamer
+            .light_sample_at(ChunkCoord::new(1, 1, 0), [0, 4, 8])
+            .unwrap();
+        assert_eq!(
+            [neighbor_cell[0], neighbor_cell[1], neighbor_cell[2]],
+            [0, 0, 0]
+        );
     }
 }

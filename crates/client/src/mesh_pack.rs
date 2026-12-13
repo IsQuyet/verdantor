@@ -56,17 +56,35 @@ pub struct MeshPackScratch {
     indices: Vec<u32>,
 }
 
-/// 将局部米制坐标线性量化到 `[0..=65535]`（L0 量化误差 <= 0.16 mm）。
+/// 将局部米制坐标与 4×4-bit 顶点光照 `[r, g, b, sky]` 共同打包进 `Unorm16x4`。
 #[inline]
 #[must_use]
-pub fn encode_packed_pos(pos_m: [f32; 3]) -> [u16; 4] {
+pub fn encode_packed_pos_with_light(pos_m: [f32; 3], light: [u8; 4]) -> [u16; 4] {
     const SCALE: f32 = 65535.0 / PACKED_POS_SPAN;
+    let [r, g, b, sky] = light;
+    let packed_light = mesher::pack_light_u16(r, g, b, sky);
     [
         ((pos_m[0] - PACKED_POS_MIN) * SCALE + 0.5).clamp(0.0, 65535.0) as u16,
         ((pos_m[1] - PACKED_POS_MIN) * SCALE + 0.5).clamp(0.0, 65535.0) as u16,
         ((pos_m[2] - PACKED_POS_MIN) * SCALE + 0.5).clamp(0.0, 65535.0) as u16,
-        0,
+        packed_light,
     ]
+}
+
+/// 将局部米制坐标线性量化到 `[0..=65535]`（L0 量化误差 <= 0.16 mm，`light = [0, 0, 0, 15]`）。
+#[cfg(test)]
+#[inline]
+#[must_use]
+pub fn encode_packed_pos(pos_m: [f32; 3]) -> [u16; 4] {
+    encode_packed_pos_with_light(pos_m, mesher::DEFAULT_VERTEX_LIGHT)
+}
+
+/// 从 `packed_pos[3]` 解包 `[r, g, b, sky]`（每通道 `0..=15`）。
+#[cfg(test)]
+#[inline]
+#[must_use]
+pub fn decode_packed_light(packed: [u16; 4]) -> [u8; 4] {
+    mesher::unpack_light_u16(packed[3])
 }
 
 /// 将 `Unorm16x4` 打包位置解码回局部米制坐标（与 GPU 解包公式一致）。
@@ -199,7 +217,7 @@ pub fn pack_terrain_mesh(
             }
 
             let out_idx = u32::try_from(positions.len()).expect("单 Chunk 顶点数不超过 u32 上限");
-            positions.push(encode_packed_pos(pos_m));
+            positions.push(encode_packed_pos_with_light(pos_m, vertex.light));
             normals.push(encode_octahedral_normal(vertex.normal));
             mat_ids.push(slot_ids);
             mat_weights.push(encode_mat_weights(remap_weights(vertex, slot_ids)));
@@ -365,6 +383,7 @@ mod tests {
             normal: [0.0, 1.0, 0.0],
             materials,
             weights,
+            light: mesher::DEFAULT_VERTEX_LIGHT,
         }
     }
 
@@ -599,5 +618,21 @@ mod tests {
         assert!(matches!(u32_packed.mesh.indices(), Some(Indices::U32(_))));
         assert_eq!(u32_packed.stats.gpu_bytes, 65_536 * 24 + 65_538 * 4);
         assert_eq!(u32_packed.stats.gpu_bytes, mesh_gpu_bytes(&u32_packed.mesh));
+    }
+
+    #[test]
+    fn packed_pos_w_roundtrips_all_16_light_levels_with_zero_vram_overhead() {
+        for sky in 0_u8..=15 {
+            for r in 0_u8..=15 {
+                let g = 15 - r;
+                let b = (sky ^ r) & 15;
+                let packed = encode_packed_pos_with_light([4.25, 8.5, 12.75], [r, g, b, sky]);
+                assert_eq!(decode_packed_light(packed), [r, g, b, sky]);
+                // 验证 Unorm16x4 GPU 路径 f32 转换回 u32 round() 无精度丢失
+                let unorm = f32::from(packed[3]) / 65535.0;
+                let gpu_u32 = (unorm * 65535.0).round() as u16;
+                assert_eq!(gpu_u32, packed[3]);
+            }
+        }
     }
 }

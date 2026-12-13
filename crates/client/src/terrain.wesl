@@ -13,6 +13,8 @@ import bevy_pbr::render::pbr_functions::visibility_range_dither;
 
 struct TerrainUniform {
     world_offset: vec4<f32>,
+    sky_ambient_color: vec4<f32>,
+    cave_ambient_color: vec4<f32>,
 }
 
 struct MaterialGpuParams {
@@ -20,7 +22,7 @@ struct MaterialGpuParams {
     uv_scale: f32,
     texture_layer: u32,
     map_flags: u32,
-    _pad: u32,
+    emissive_packed: u32,
 }
 
 struct MaterialTable {
@@ -57,6 +59,7 @@ struct TerrainVertexOutput {
     @location(7) @interpolate(flat) visibility_range_dither: i32,
     @location(8) @interpolate(flat) mat_ids: vec4<u32>,
     @location(9) mat_weights: vec4<f32>,
+    @location(10) light: vec4<f32>,
 }
 
 const PACKED_POS_MIN: f32 = -1.5;
@@ -89,6 +92,12 @@ fn vertex(in: TerrainVertex) -> TerrainVertexOutput {
     );
     out.mat_ids = in.mat_ids;
     out.mat_weights = in.mat_weights;
+    let packed_light = u32(round(in.packed_pos.w * 65535.0));
+    let sky = f32((packed_light >> 12u) & 0xFu) / 15.0;
+    let br = f32((packed_light >> 8u) & 0xFu) / 15.0;
+    let bg = f32((packed_light >> 4u) & 0xFu) / 15.0;
+    let bb = f32(packed_light & 0xFu) / 15.0;
+    out.light = vec4<f32>(br, bg, bb, sky);
     return out;
 }
 
@@ -104,6 +113,15 @@ struct PbrEval {
     world_normal: vec3<f32>,
     roughness: f32,
     ao: f32,
+    emissive: vec3<f32>,
+}
+
+fn unpack_emissive_rgb(packed: u32) -> vec3<f32> {
+    return vec3<f32>(
+        f32((packed >> 16u) & 0xFFu),
+        f32((packed >> 8u) & 0xFFu),
+        f32(packed & 0xFFu),
+    ) / 255.0;
 }
 
 struct PlaneSample {
@@ -194,7 +212,13 @@ fn sample_x_plane(
     let ddy_uv = vec2<f32>(dpdy_w.z * (-sx), -dpdy_w.y) * scale;
     let s = sample_plane_pbr(params, uv, ddx_uv, ddy_uv, sample_normal);
     let wn = vec3<f32>(n.x * s.normal_t.z, n.y + s.normal_t.y, n.z - sx * s.normal_t.x);
-    return PbrEval(s.albedo, wn, s.roughness, s.ao);
+    return PbrEval(
+        s.albedo,
+        wn,
+        s.roughness,
+        s.ao,
+        unpack_emissive_rgb(params.emissive_packed),
+    );
 }
 
 fn sample_y_plane(
@@ -212,7 +236,13 @@ fn sample_y_plane(
     let ddy_uv = vec2<f32>(dpdy_w.x, dpdy_w.z * sy) * scale;
     let s = sample_plane_pbr(params, uv, ddx_uv, ddy_uv, sample_normal);
     let wn = vec3<f32>(n.x + s.normal_t.x, n.y * s.normal_t.z, n.z - sy * s.normal_t.y);
-    return PbrEval(s.albedo, wn, s.roughness, s.ao);
+    return PbrEval(
+        s.albedo,
+        wn,
+        s.roughness,
+        s.ao,
+        unpack_emissive_rgb(params.emissive_packed),
+    );
 }
 
 fn sample_z_plane(
@@ -230,7 +260,13 @@ fn sample_z_plane(
     let ddy_uv = vec2<f32>(dpdy_w.x * sz, -dpdy_w.y) * scale;
     let s = sample_plane_pbr(params, uv, ddx_uv, ddy_uv, sample_normal);
     let wn = vec3<f32>(n.x + sz * s.normal_t.x, n.y + s.normal_t.y, n.z * s.normal_t.z);
-    return PbrEval(s.albedo, wn, s.roughness, s.ao);
+    return PbrEval(
+        s.albedo,
+        wn,
+        s.roughness,
+        s.ao,
+        unpack_emissive_rgb(params.emissive_packed),
+    );
 }
 
 fn eval_material_box(
@@ -274,6 +310,7 @@ fn eval_material_triplanar(
             n,
             params.base_color_roughness.a,
             1.0,
+            unpack_emissive_rgb(params.emissive_packed),
         );
     }
 
@@ -310,7 +347,13 @@ fn eval_material_triplanar(
         ao += sz.ao * tw.z;
     }
 
-    return PbrEval(albedo, normalize(wn), roughness, ao);
+    return PbrEval(
+        albedo,
+        normalize(wn),
+        roughness,
+        ao,
+        unpack_emissive_rgb(params.emissive_packed),
+    );
 }
 
 @fragment
@@ -323,6 +366,11 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
     let world_pos = in.world_position.xyz + terrain_uniform.world_offset.xyz;
     let dpdx_w = dpdx(world_pos);
     let dpdy_w = dpdy(world_pos);
+    let b_raw = clamp(in.light.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+    let b_rgb = pow(b_raw, vec3<f32>(1.8));
+    let b_lum = dot(b_rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let dl_dx = dpdx(b_lum);
+    let dl_dy = dpdy(b_lum);
     let cam_dist = length(view.world_position.xyz - in.world_position.xyz);
     let sample_normal = cam_dist < 192.0;
     let normal_strength = 1.0 - smoothstep(128.0, 192.0, cam_dist);
@@ -388,6 +436,7 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
                 normalize(e0.world_normal * w0 + e1.world_normal * w1),
                 e0.roughness * w0 + e1.roughness * w1,
                 e0.ao * w0 + e1.ao * w1,
+                e0.emissive * w0 + e1.emissive * w1,
             );
         } else {
             eval = e0;
@@ -411,6 +460,41 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
     if sample_normal {
         pbr.N = normalize(mix(geom_n, normalize(eval.world_normal), normal_strength));
     }
+
+    // 1. 洞穴天光裁剪：仅缩放定向日光阴影，不误伤洞穴内的手持点光源。
+    let sun_gate = smoothstep(0.02, 0.22, in.light.w);
+    pbr.directional_shadow_factor = sun_gate;
+
+    // 2. 天空环境光 + 洞穴极暗轮廓保底。
+    let sky_factor = pow(clamp(in.light.w, 0.0, 1.0), 1.6);
+    let sky_ambient = eval.albedo * eval.ao * terrain_uniform.sky_ambient_color.rgb * sky_factor;
+    let cave_floor = eval.albedo * eval.ao * terrain_uniform.cave_ambient_color.rgb;
+
+    // 3. 法线浮雕增强的静态 RGB 方块光。
+    var b_relief = 1.0;
+    if b_lum > 1e-4 {
+        let len_dx = max(dot(dpdx_w, dpdx_w), 1e-8);
+        let len_dy = max(dot(dpdy_w, dpdy_w), 1e-8);
+        let grad_w = dpdx_w * (dl_dx / len_dx) + dpdy_w * (dl_dy / len_dy);
+        let grad_len = length(grad_w);
+        if grad_len > 1e-5 {
+            let light_dir_approx = grad_w / grad_len;
+            let ndotl = clamp(dot(pbr.N, light_dir_approx), -1.0, 1.0);
+            b_relief = mix(0.78, 1.22, 0.5 + 0.5 * ndotl);
+        }
+    }
+    let blocklight = eval.albedo
+        * b_rgb
+        * terrain_uniform.cave_ambient_color.w
+        * b_relief
+        * mix(0.55, 1.0, eval.ao);
+
+    // 4. 物质自发光（L0-L4 远近统一可见，emissive.a = 0 绕过 BLENDER 曝光压暗直接进入线性 HDR）。
+    let self_emissive = eval.emissive * 1.45;
+    pbr.material.emissive = vec4<f32>(
+        sky_ambient + cave_floor + blocklight + self_emissive,
+        0.0,
+    );
 
     pbr.material.base_color = alpha_discard(
         pbr.material.flags,

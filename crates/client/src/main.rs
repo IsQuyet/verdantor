@@ -29,13 +29,17 @@ use world::{ContentRegistry, LodQuality, MAX_LOD_LEVEL};
 
 use crate::bench::{BenchPlugin, EditBenchPlugin};
 use crate::camera::{
-    CameraPlugin, CameraState, DEFAULT_LOOK_SENSITIVITY, RenderScalePresenter, ViewConfig,
+    CameraPlugin, CameraState, DEFAULT_LOOK_SENSITIVITY, FlyCamera, RenderScalePresenter,
+    ViewConfig,
 };
 use crate::dock_ui::DockUiPlugin;
 use crate::editing::{EditState, EditingPlugin};
 use crate::hud::HudPlugin;
 use crate::inventory_ui::{InventoryUiPlugin, PlayerInventory};
-use crate::material::TerrainPlugin;
+use crate::material::{
+    DAY_CAVE_AMBIENT, DAY_SKY_AMBIENT, NIGHT_CAVE_AMBIENT, NIGHT_SKY_AMBIENT,
+    SharedTerrainMaterial, TerrainMaterial, TerrainPlugin,
+};
 use crate::menu::{GameMode, MenuBgMode, MenuPlugin, PauseMenuState, interactive_winit_settings};
 use crate::pbr_atlas::DEFAULT_MAX_TEXTURE_SIZE;
 use crate::persist::{
@@ -45,8 +49,8 @@ use crate::player::PlayerPlugin;
 use crate::player::PlayerState;
 use crate::radial_ui::RadialUiPlugin;
 use crate::settings::{
-    DisplayMode, RenderScale, SettingsPlugin, UserSettings, parse_render_scale_arg,
-    parse_resolution_arg,
+    DisplayMode, RenderScale, SettingsPlugin, TimeOfDay, TimePreset, UserSettings,
+    parse_render_scale_arg, parse_resolution_arg,
 };
 use crate::title::{BaseContentRegistry, SavesRoot, TitlePlugin};
 use crate::world_sync::WorldSyncPlugin;
@@ -298,19 +302,59 @@ fn winit_settings_for_start(is_bench: bool) -> WinitSettings {
     }
 }
 
-fn setup_lighting(mut commands: Commands, view_config: Res<ViewConfig>) {
+#[derive(Component)]
+struct SunLight;
+
+#[derive(Component)]
+struct HandheldLight;
+
+const DAY_SKY_COLOR: Color = Color::srgb(0.54, 0.73, 0.90);
+const NIGHT_SKY_COLOR: Color = Color::srgb(0.03, 0.04, 0.09);
+const HANDHELD_MAX_INTENSITY_LUMENS: f32 = 320_000.0;
+
+fn time_preset_params(preset: TimePreset) -> (f32, Color, Quat, Color, Vec4, Vec4) {
+    match preset {
+        TimePreset::Day => (
+            16_000.0,
+            Color::srgb(1.0, 0.97, 0.92),
+            Quat::from_euler(EulerRot::XYZ, -0.78, -0.52, 0.0),
+            DAY_SKY_COLOR,
+            DAY_SKY_AMBIENT,
+            DAY_CAVE_AMBIENT,
+        ),
+        TimePreset::Night => (
+            1_100.0,
+            Color::srgb(0.55, 0.68, 1.0),
+            Quat::from_euler(EulerRot::XYZ, -0.62, 2.35, 0.0),
+            NIGHT_SKY_COLOR,
+            NIGHT_SKY_AMBIENT,
+            NIGHT_CAVE_AMBIENT,
+        ),
+    }
+}
+
+fn setup_lighting(
+    mut commands: Commands,
+    view_config: Res<ViewConfig>,
+    time_of_day: Option<Res<TimeOfDay>>,
+) {
     let shadow_dist = if view_config.lod_max == 0 {
         (view_config.effective_radius_meters() * 0.85).clamp(96.0, 224.0)
     } else {
         (view_config.effective_radius_meters() * 0.22).clamp(180.0, 240.0)
     };
+    let preset = time_of_day.as_deref().map_or(TimePreset::Day, |t| t.0);
+    let (illuminance, sun_color, sun_rot, _, _, _) = time_preset_params(preset);
+
     commands.spawn((
+        SunLight,
         DirectionalLight {
-            illuminance: 16_000.0,
+            illuminance,
+            color: sun_color,
             shadow_maps_enabled: true,
             ..default()
         },
-        Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.78, -0.52, 0.0)),
+        Transform::from_rotation(sun_rot),
         CascadeShadowConfigBuilder {
             first_cascade_far_bound: 14.0,
             maximum_distance: shadow_dist,
@@ -318,6 +362,110 @@ fn setup_lighting(mut commands: Commands, view_config: Res<ViewConfig>) {
         }
         .build(),
     ));
+
+    commands.spawn((
+        HandheldLight,
+        PointLight {
+            color: Color::WHITE,
+            intensity: 0.0,
+            range: 18.0,
+            radius: 0.25,
+            shadow_maps_enabled: false,
+            ..default()
+        },
+        Transform::default(),
+    ));
+}
+
+fn sync_time_of_day_lighting(
+    time_of_day: Res<TimeOfDay>,
+    mut last_applied: Local<Option<TimePreset>>,
+    mut clear_color: ResMut<ClearColor>,
+    mut sun: Query<(&mut DirectionalLight, &mut Transform), With<SunLight>>,
+    mut fog: Query<&mut DistanceFog, With<FlyCamera>>,
+    shared_mat: Option<Res<SharedTerrainMaterial>>,
+    mut materials: Option<ResMut<Assets<TerrainMaterial>>>,
+) {
+    if *last_applied == Some(time_of_day.0) {
+        return;
+    }
+    *last_applied = Some(time_of_day.0);
+
+    let (illuminance, sun_color, sun_rot, sky_color, sky_amb, cave_amb) =
+        time_preset_params(time_of_day.0);
+    clear_color.0 = sky_color;
+    for (mut dir_light, mut tf) in &mut sun {
+        dir_light.illuminance = illuminance;
+        dir_light.color = sun_color;
+        tf.rotation = sun_rot;
+    }
+    for mut dist_fog in &mut fog {
+        dist_fog.color = sky_color;
+    }
+    if let (Some(shared), Some(mats)) = (shared_mat.as_deref(), materials.as_deref_mut())
+        && let Some(mut mat) = mats.get_mut(&shared.0)
+    {
+        mat.extension.uniform.sky_ambient_color = sky_amb;
+        mat.extension.uniform.cave_ambient_color = cave_amb;
+    }
+}
+
+fn active_held_emissive_light(
+    inventory: Option<&PlayerInventory>,
+    edit_state: Option<&EditState>,
+) -> [u8; 3] {
+    let (Some(inv), Some(edit)) = (inventory, edit_state) else {
+        return [0, 0, 0];
+    };
+    let resolved = inv
+        .profile
+        .dock
+        .resolve_active(&inv.profile.inventory, edit.registry());
+    let Some(def) = resolved.item_def else {
+        return [0, 0, 0];
+    };
+    let held_available = resolved.status == world::DockSlotStatus::Ready
+        || (inv.is_creative() && resolved.status == world::DockSlotStatus::Depleted);
+    if !held_available {
+        return [0, 0, 0];
+    }
+    let Some(place) = def.place.as_ref() else {
+        return [0, 0, 0];
+    };
+    edit.registry()
+        .material(place.material_index)
+        .map_or([0, 0, 0], |m| m.emissive_light)
+}
+
+fn sync_handheld_light(
+    inventory: Option<Res<PlayerInventory>>,
+    edit_state: Option<Res<EditState>>,
+    camera: Query<&Transform, (With<FlyCamera>, Without<HandheldLight>)>,
+    mut handheld: Query<(&mut PointLight, &mut Transform), With<HandheldLight>>,
+) {
+    let Ok((mut light, mut tf)) = handheld.single_mut() else {
+        return;
+    };
+    if let Ok(cam_tf) = camera.single() {
+        tf.translation = cam_tf.translation + cam_tf.right() * 0.32 - cam_tf.up() * 0.25
+            + cam_tf.forward() * 0.18;
+    }
+
+    let emissive = active_held_emissive_light(inventory.as_deref(), edit_state.as_deref());
+    let max_c = emissive[0].max(emissive[1]).max(emissive[2]);
+    if max_c == 0 {
+        if light.intensity != 0.0 {
+            light.intensity = 0.0;
+        }
+        return;
+    }
+    let denom = f32::from(max_c);
+    light.color = Color::srgb(
+        f32::from(emissive[0]) / denom,
+        f32::from(emissive[1]) / denom,
+        f32::from(emissive[2]) / denom,
+    );
+    light.intensity = (denom / 15.0) * HANDHELD_MAX_INTENSITY_LUMENS;
 }
 
 struct ResolvedInteractiveStartup {
@@ -354,6 +502,7 @@ fn resolve_interactive_startup(
             .lod_max
             .map_or(disk.lod_max, |l| l.clamp(1, MAX_LOD_LEVEL)),
         lod_quality,
+        time_preset: disk.time_preset,
     }
     .clamped();
     let (window_mode, window_position, window_visible) = match display_mode {
@@ -432,6 +581,7 @@ fn main() -> ExitCode {
         lod_max,
         lod_quality,
         render_scale,
+        time_preset,
         present_mode,
         window_mode,
         resolution,
@@ -451,6 +601,7 @@ fn main() -> ExitCode {
             lod_max,
             lod_quality,
             render_scale,
+            TimePreset::Day,
             present_mode,
             WindowMode::Windowed,
             resolution,
@@ -470,11 +621,13 @@ fn main() -> ExitCode {
             interactive_winit_settings(GameMode::Title, resolved.effective.menu_bg_mode);
         let lod_quality = resolved.effective.lod_quality;
         let render_scale = resolved.effective.render_scale;
+        let time_preset = resolved.effective.time_preset;
         (
             Some(resolved.effective),
             resolved.view_lod_max,
             lod_quality,
             render_scale,
+            time_preset,
             resolved.present_mode,
             resolved.window_mode,
             resolved.window_resolution,
@@ -507,9 +660,10 @@ fn main() -> ExitCode {
     }))
     .insert_resource(winit_settings)
     .insert_resource(RenderScalePresenter::new(render_scale))
-    .insert_resource(ClearColor(Color::srgb(0.54, 0.73, 0.90)))
+    .insert_resource(TimeOfDay(time_preset))
+    .insert_resource(ClearColor(DAY_SKY_COLOR))
     .insert_resource(GlobalAmbientLight {
-        brightness: 260.0,
+        brightness: 0.0,
         ..default()
     })
     .insert_resource(BaseContentRegistry(Arc::new(base_registry.clone())))
@@ -539,7 +693,14 @@ fn main() -> ExitCode {
             enabled: !opts.no_hud,
         },
     ))
-    .add_systems(Startup, setup_lighting);
+    .add_systems(Startup, setup_lighting)
+    .add_systems(
+        Update,
+        (
+            sync_time_of_day_lighting.after(crate::camera::ClientStep::Menu),
+            sync_handheld_light.after(crate::camera::ClientStep::Edit),
+        ),
+    );
 
     if let Some(effective_settings) = interactive_settings {
         let mut menu_state = PauseMenuState::for_mode(GameMode::Title);
@@ -752,6 +913,7 @@ mod tests {
             sensitivity_scale: 1.5,
             lod_max: 2,
             lod_quality: LodQuality::Low,
+            time_preset: TimePreset::Day,
         };
 
         // 无 CLI 覆盖时沿用 settings.toml；Borderless 默认直接 visible=true。
@@ -827,5 +989,70 @@ mod tests {
         let bench = winit_settings_for_start(true);
         assert_eq!(bench.focused_mode, UpdateMode::Continuous);
         assert_eq!(bench.unfocused_mode, UpdateMode::Continuous);
+    }
+
+    #[test]
+    fn handheld_light_activates_only_on_emissive_held_material() {
+        let content = Arc::new(ContentRegistry::builtin_core().clone());
+        let mut app = App::new();
+        app.init_resource::<ViewConfig>()
+            .init_resource::<TimeOfDay>()
+            .insert_resource(ClearColor(DAY_SKY_COLOR))
+            .insert_resource(PlayerInventory::default())
+            .insert_resource(EditState::from_registry(Arc::clone(&content)))
+            .add_systems(Startup, setup_lighting)
+            .add_systems(Update, (sync_time_of_day_lighting, sync_handheld_light));
+
+        app.world_mut().spawn((
+            FlyCamera,
+            DistanceFog::default(),
+            Transform::from_xyz(10.0, 20.0, 30.0),
+        ));
+
+        // 1. 创造模式下 Dock 槽绑定并选中 Lantern Stone -> PointLight 点亮且为暖色调。
+        {
+            let mut inv = app.world_mut().resource_mut::<PlayerInventory>();
+            inv.profile.play_mode = world::PlayMode::Creative;
+            assert!(inv.profile.dock.bind_type(
+                0,
+                "core:lantern_stone",
+                world::PlacementContext::default_for_item("core:lantern_stone", &content),
+            ));
+            assert!(inv.profile.dock.select(0));
+        }
+        app.update();
+
+        let (intensity, color) = {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<&PointLight, With<HandheldLight>>();
+            let p = q.single(world).unwrap();
+            (p.intensity, p.color.to_srgba())
+        };
+        assert!(intensity > 100_000.0);
+        assert!(color.red > color.blue);
+
+        // 2. 切换至生存模式（背包无 Lantern Stone 存量）-> 手持光源关闭。
+        app.world_mut()
+            .resource_mut::<PlayerInventory>()
+            .profile
+            .play_mode = world::PlayMode::Survival;
+        app.update();
+        let survival_intensity = {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<&PointLight, With<HandheldLight>>();
+            q.single(world).unwrap().intensity
+        };
+        assert_eq!(survival_intensity, 0.0);
+
+        // 3. 切换昼夜预设至 Night -> 日光、雾色与背景色联动切换。
+        app.world_mut().resource_mut::<TimeOfDay>().0 = TimePreset::Night;
+        app.update();
+        let night_sun = {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<&DirectionalLight, With<SunLight>>();
+            q.single(world).unwrap().illuminance
+        };
+        assert!(night_sun < 5_000.0);
+        assert_eq!(app.world().resource::<ClearColor>().0, NIGHT_SKY_COLOR);
     }
 }

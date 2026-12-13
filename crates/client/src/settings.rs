@@ -33,6 +33,39 @@ const RESIZE_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 pub const UI_SCALE_REF_LOGICAL_HEIGHT: f32 = 680.0;
 pub const MIN_ADAPTIVE_UI_SCALE: f32 = 0.55;
 
+/// 昼夜光照预设（`Day` / `Night`，默认为 `Day`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(crate = "world::serde", rename_all = "snake_case")]
+pub enum TimePreset {
+    #[default]
+    Day,
+    Night,
+}
+
+impl TimePreset {
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Day => "Day",
+            Self::Night => "Night",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Day => Self::Night,
+            Self::Night => Self::Day,
+        }
+    }
+}
+
+/// 客户端当前生效的昼夜预设资源（由 `Settings -> Time` 与启动期设置驱动）。
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TimeOfDay(pub TimePreset);
+
 /// 客户端显示模式（持久化至 `<saves_root>/settings.toml`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(crate = "world::serde", rename_all = "lowercase")]
@@ -179,6 +212,7 @@ pub struct UserSettings {
     pub sensitivity_scale: f32,
     pub lod_max: u8,
     pub lod_quality: LodQuality,
+    pub time_preset: TimePreset,
 }
 
 impl Default for UserSettings {
@@ -193,6 +227,7 @@ impl Default for UserSettings {
             sensitivity_scale: 1.0,
             lod_max: MAX_LOD_LEVEL,
             lod_quality: LodQuality::Medium,
+            time_preset: TimePreset::Day,
         }
     }
 }
@@ -465,6 +500,7 @@ impl SettingsState {
         window: Option<&Window>,
         menu: &PauseMenuState,
         view_config: &ViewConfig,
+        time_preset: Option<TimePreset>,
     ) {
         if let Some(win) = window {
             self.settings.vsync = win.present_mode == PresentMode::AutoVsync;
@@ -486,6 +522,9 @@ impl SettingsState {
             self.settings.lod_max = view_config.lod_max.min(MAX_LOD_LEVEL);
         }
         self.settings.lod_quality = view_config.lod_quality;
+        if let Some(tp) = time_preset {
+            self.settings.time_preset = tp;
+        }
         self.pending_resize_save_deadline = None;
         self.save_quietly();
     }
@@ -861,11 +900,13 @@ mod tests {
             sensitivity_scale: 1.75,
             lod_max: 3,
             lod_quality: LodQuality::High,
+            time_preset: TimePreset::Night,
         };
         custom.save_to_dir(&missing_dir).expect("save settings");
         let raw_toml = fs::read_to_string(missing_dir.join(SETTINGS_FILE_NAME)).unwrap();
         assert!(raw_toml.contains("display_mode = \"windowed\""));
         assert!(raw_toml.contains("render_scale = 75"));
+        assert!(raw_toml.contains("time_preset = \"night\""));
         assert_eq!(UserSettings::load_or_default(&missing_dir), custom);
 
         // 向后兼容旧版无 render_scale 字段的 settings.toml，同时支持局部字段默认值回填与夹紧。
@@ -881,6 +922,7 @@ mod tests {
         assert_eq!(legacy_partial.window_height, MAX_WINDOW_HEIGHT);
         assert_eq!(legacy_partial.menu_bg_mode, MenuBgMode::Live30Fps);
         assert_eq!(legacy_partial.lod_quality, LodQuality::Medium);
+        assert_eq!(legacy_partial.time_preset, TimePreset::Day);
 
         // render_scale 字符串、整数与越界回退（不得影响其余合法字段）。
         let pct_str =

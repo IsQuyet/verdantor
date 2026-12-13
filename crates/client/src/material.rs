@@ -63,12 +63,42 @@ pub(crate) fn refresh_terrain_material(
     let mut ext =
         TerrainExtension::from_registry_with_atlas(registry, atlas_slots, albedo, normal, orm);
     ext.uniform.world_offset = world_offset_vec4(anchor);
+    ext.uniform.sky_ambient_color = mat.extension.uniform.sky_ambient_color;
+    ext.uniform.cave_ambient_color = mat.extension.uniform.cave_ambient_color;
     mat.extension = ext;
 }
 
-#[derive(Clone, Copy, Default, Debug, Reflect, ShaderType)]
+pub(crate) const DAY_SKY_AMBIENT: Vec4 = Vec4::new(0.24, 0.27, 0.32, 1.0);
+pub(crate) const DAY_CAVE_AMBIENT: Vec4 = Vec4::new(0.015, 0.018, 0.025, 2.2);
+pub(crate) const NIGHT_SKY_AMBIENT: Vec4 = Vec4::new(0.030, 0.042, 0.075, 0.08);
+pub(crate) const NIGHT_CAVE_AMBIENT: Vec4 = Vec4::new(0.012, 0.015, 0.024, 2.4);
+
+#[inline]
+#[must_use]
+pub const fn pack_emissive_rgb(emissive: [u8; 3]) -> u32 {
+    let r = ((emissive[0] & 15) as u32) * 17;
+    let g = ((emissive[1] & 15) as u32) * 17;
+    let b = ((emissive[2] & 15) as u32) * 17;
+    (r << 16) | (g << 8) | b
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Reflect, ShaderType)]
 pub struct TerrainUniform {
     pub world_offset: Vec4,
+    /// `rgb = 天空环境光色`（随 Day/Night 缩放），`w = 日照可见缩放`。
+    pub sky_ambient_color: Vec4,
+    /// `rgb = 深洞穴极暗底轮廓光`，`w = 静态方块光增强系数`。
+    pub cave_ambient_color: Vec4,
+}
+
+impl Default for TerrainUniform {
+    fn default() -> Self {
+        Self {
+            world_offset: Vec4::ZERO,
+            sky_ambient_color: DAY_SKY_AMBIENT,
+            cave_ambient_color: DAY_CAVE_AMBIENT,
+        }
+    }
 }
 
 /// 严格 16-byte 对齐（32 B）的统一物质 GPU 参数条目。
@@ -82,8 +112,8 @@ pub struct MaterialGpuParams {
     pub texture_layer: u32,
     /// 贴图通道掩码（bit0=albedo, bit1=normal, bit2=roughness, bit3=ao）
     pub map_flags: u32,
-    /// 对齐填充字段（保持结构体步长为 32 B）
-    pub _pad: u32,
+    /// 自发光 RGB（低 24 位按 `(r8 << 16) | (g8 << 8) | b8` 存储，保持 32 B 步长零膨胀）
+    pub emissive_packed: u32,
 }
 
 /// 256 槽统一物质参数查找表（8,192 B，一次性上传 GPU）。
@@ -100,7 +130,7 @@ impl Default for MaterialTable {
             uv_scale: 0.5,
             texture_layer: 0,
             map_flags: 0,
-            _pad: 0,
+            emissive_packed: 0,
         };
         Self {
             entries: [fallback; GPU_MATERIAL_SLOTS],
@@ -222,7 +252,7 @@ impl TerrainExtension {
                 uv_scale: def.uv_scale,
                 texture_layer: assign.texture_layer,
                 map_flags: assign.map_flags,
-                _pad: 0,
+                emissive_packed: pack_emissive_rgb(def.emissive_light),
             };
 
             if let Some(nat_id) = def.natural_id {
@@ -374,6 +404,10 @@ mod tests {
 
     #[test]
     fn gpu_material_tables_match_wgsl_16_byte_alignment_and_sizes() {
+        assert_eq!(std::mem::size_of::<TerrainUniform>(), 48);
+        assert_eq!(TerrainUniform::SHADER_SIZE.get(), 48);
+        assert_eq!(TerrainUniform::METADATA.alignment().get(), 16);
+
         assert_eq!(std::mem::size_of::<MaterialGpuParams>(), 32);
         assert_eq!(std::mem::align_of::<MaterialGpuParams>(), 16);
         assert_eq!(MaterialGpuParams::SHADER_SIZE.get(), 32);
@@ -434,6 +468,18 @@ mod tests {
         assert_eq!(
             rock_nat_slot as usize,
             usize::from(reg.material_by_name("core:rock").unwrap().slot)
+        );
+        assert_eq!(gpu_wood.emissive_packed, 0);
+
+        let lantern_blk = reg.block_id_by_name("core:lantern_stone").unwrap();
+        let lantern_slot = ext.slot_map.block_slot(lantern_blk) as usize;
+        assert_eq!(
+            ext.materials.entries[lantern_slot].emissive_packed,
+            pack_emissive_rgb([15, 11, 6])
+        );
+        assert_eq!(
+            ext.materials.entries[lantern_slot].emissive_packed,
+            (255 << 16) | (187 << 8) | 102
         );
     }
 

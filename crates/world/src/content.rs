@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs, io,
     path::{Component, Path, PathBuf},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ const BUILTIN_PACK_TOML: &str = include_str!("../../../packs/core/pack.toml");
 const BUILTIN_MATERIALS_TOML: &str = include_str!("../../../packs/core/materials.toml");
 const BUILTIN_RECIPES_TOML: &str = include_str!("../../../packs/core/recipes.toml");
 
-static BUILTIN_CORE: OnceLock<ContentRegistry> = OnceLock::new();
+static BUILTIN_CORE: OnceLock<Arc<ContentRegistry>> = OnceLock::new();
 
 /// 官方/扩展内容包元信息（对应 `pack.toml`）。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -56,6 +56,8 @@ pub struct MaterialDef {
     pub base_color: [f32; 3],
     pub roughness: f32,
     pub uv_scale: f32,
+    /// 自发光体素光照强度 `(r, g, b)`，每通道 `0..=15`（`[0, 0, 0]` 为非自发光体）。
+    pub emissive_light: [u8; 3],
     pub albedo: String,
     pub normal: String,
     pub roughness_map: String,
@@ -77,6 +79,7 @@ impl MaterialDef {
             base_color: [0.0; 3],
             roughness: 1.0,
             uv_scale: 1.0,
+            emissive_light: [0; 3],
             albedo: String::new(),
             normal: String::new(),
             roughness_map: String::new(),
@@ -203,6 +206,8 @@ struct RawMaterial {
     roughness: f32,
     uv_scale: f32,
     #[serde(default)]
+    emissive_light: [u8; 3],
+    #[serde(default)]
     albedo: String,
     #[serde(default)]
     normal: String,
@@ -263,6 +268,8 @@ pub struct ContentRegistry {
     material_by_name: HashMap<String, u16>,
     natural_to_slot: Vec<u16>,
     block_to_slot: Vec<u16>,
+    natural_emissives: Vec<[u8; 3]>,
+    block_emissives: Vec<[u8; 3]>,
     placeable_blocks: Vec<MaterialDef>,
     natural_by_name: HashMap<String, NaturalId>,
     block_by_name: HashMap<String, BlockId>,
@@ -278,14 +285,25 @@ impl ContentRegistry {
     /// 返回编译期内嵌的官方 `core` 内容包（直接复用 `packs/core/*.toml` 单一真相源）。
     #[must_use]
     pub fn builtin_core() -> &'static Self {
-        BUILTIN_CORE.get_or_init(|| {
-            Self::from_pack_toml_strs(
-                BUILTIN_PACK_TOML,
-                BUILTIN_MATERIALS_TOML,
-                BUILTIN_RECIPES_TOML,
-            )
-            .expect("内置官方 packs/core 内容包必须合法")
-        })
+        BUILTIN_CORE
+            .get_or_init(|| {
+                Arc::new(
+                    Self::from_pack_toml_strs(
+                        BUILTIN_PACK_TOML,
+                        BUILTIN_MATERIALS_TOML,
+                        BUILTIN_RECIPES_TOML,
+                    )
+                    .expect("内置官方 packs/core 内容包必须合法"),
+                )
+            })
+            .as_ref()
+    }
+
+    /// 返回编译期内嵌官方 `core` 内容包的共享 `Arc` 句柄（O(1) 零拷贝共享）。
+    #[must_use]
+    pub fn builtin_core_arc() -> Arc<Self> {
+        let _ = Self::builtin_core();
+        Arc::clone(BUILTIN_CORE.get().expect("builtin_core 已初始化"))
     }
 
     /// 从磁盘内容包目录加载并校验 `pack.toml`、`materials.toml` 与可选 `recipes.toml`（缺失时回退空配方）。
@@ -355,9 +373,11 @@ impl ContentRegistry {
         let mut material_by_name = HashMap::with_capacity(raw_mats.materials.len());
 
         let mut natural_to_slot = vec![0_u16];
+        let mut natural_emissives = vec![[0_u8; 3]];
         let mut natural_by_name = HashMap::new();
         let mut natural_palette = Vec::new();
         let mut block_to_slot = vec![0_u16];
+        let mut block_emissives = vec![[0_u8; 3]];
         let mut block_by_name = HashMap::new();
         let mut block_palette = Vec::new();
         let mut placeable_blocks = Vec::new();
@@ -379,6 +399,7 @@ impl ContentRegistry {
             validate_rgb("base_color", &raw.id, raw.base_color)?;
             validate_roughness(&raw.id, raw.roughness)?;
             validate_uv_scale(&raw.id, raw.uv_scale)?;
+            validate_emissive_light(&raw.id, raw.emissive_light)?;
             validate_rel_texture_path(&raw.id, "albedo", &raw.albedo)?;
             validate_rel_texture_path(&raw.id, "normal", &raw.normal)?;
             validate_rel_texture_path(&raw.id, "roughness_map", &raw.roughness_map)?;
@@ -405,6 +426,7 @@ impl ContentRegistry {
                 natural_by_name.insert(raw.id.clone(), nat_id);
                 natural_palette.push((nat_u16, raw.id.clone()));
                 natural_to_slot.push(slot);
+                natural_emissives.push(raw.emissive_light);
                 Some(nat_id)
             } else {
                 None
@@ -423,6 +445,7 @@ impl ContentRegistry {
                 block_by_name.insert(raw.id.clone(), blk_id);
                 block_palette.push((blk_u16, raw.id.clone()));
                 block_to_slot.push(slot);
+                block_emissives.push(raw.emissive_light);
                 Some(blk_id)
             } else {
                 None
@@ -457,6 +480,7 @@ impl ContentRegistry {
                 base_color: raw.base_color,
                 roughness: raw.roughness,
                 uv_scale: raw.uv_scale,
+                emissive_light: raw.emissive_light,
                 albedo: raw.albedo,
                 normal: raw.normal,
                 roughness_map: raw.roughness_map,
@@ -570,6 +594,8 @@ impl ContentRegistry {
             material_by_name,
             natural_to_slot,
             block_to_slot,
+            natural_emissives,
+            block_emissives,
             placeable_blocks,
             natural_by_name,
             block_by_name,
@@ -622,6 +648,26 @@ impl ContentRegistry {
     pub fn block(&self, id: BlockId) -> Option<&MaterialDef> {
         let &slot = self.block_to_slot.get(usize::from(id.0))?;
         self.material(slot)
+    }
+
+    /// O(1) 按运行时 `NaturalId` 查询自发光 RGB（每通道 `0..=15`，`0` 或越界返回 `[0, 0, 0]`）。
+    #[inline]
+    #[must_use]
+    pub fn natural_emissive(&self, id: NaturalId) -> [u8; 3] {
+        self.natural_emissives
+            .get(usize::from(id.0))
+            .copied()
+            .unwrap_or([0, 0, 0])
+    }
+
+    /// O(1) 按运行时 `BlockId` 查询自发光 RGB（每通道 `0..=15`，`0` 或越界返回 `[0, 0, 0]`）。
+    #[inline]
+    #[must_use]
+    pub fn block_emissive(&self, id: BlockId) -> [u8; 3] {
+        self.block_emissives
+            .get(usize::from(id.0))
+            .copied()
+            .unwrap_or([0, 0, 0])
     }
 
     /// 返回按 `BlockId` 顺序排列的可放置硬方块物质列表（供建造选块与 HUD 数据驱动使用）。
@@ -724,6 +770,8 @@ impl ContentRegistry {
         let mut materials = self.materials.clone();
         let mut natural_to_slot = vec![0_u16; usize::from(max_nat_id) + 1];
         let mut block_to_slot = vec![0_u16; usize::from(max_blk_id) + 1];
+        let mut natural_emissives = vec![[0_u8; 3]; usize::from(max_nat_id) + 1];
+        let mut block_emissives = vec![[0_u8; 3]; usize::from(max_blk_id) + 1];
 
         for mat in &mut materials {
             if !mat.is_active() {
@@ -731,10 +779,12 @@ impl ContentRegistry {
             }
             mat.natural_id = nat_map.get(&mat.id).copied().map(|id| {
                 natural_to_slot[usize::from(id)] = mat.slot;
+                natural_emissives[usize::from(id)] = mat.emissive_light;
                 NaturalId(id)
             });
             mat.block_id = blk_map.get(&mat.id).copied().map(|id| {
                 block_to_slot[usize::from(id)] = mat.slot;
+                block_emissives[usize::from(id)] = mat.emissive_light;
                 BlockId(id)
             });
         }
@@ -751,6 +801,8 @@ impl ContentRegistry {
             material_by_name: self.material_by_name.clone(),
             natural_to_slot,
             block_to_slot,
+            natural_emissives,
+            block_emissives,
             placeable_blocks,
             natural_by_name,
             block_by_name,
@@ -944,6 +996,15 @@ fn validate_uv_scale(id: &str, uv_scale: f32) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_emissive_light(id: &str, emissive: [u8; 3]) -> Result<(), String> {
+    if emissive.iter().any(|&c| c > 15) {
+        return Err(format!(
+            "'{id}' emissive_light ({emissive:?}) channels must be within 0..=15"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_rgb(field: &str, id: &str, rgb: [f32; 3]) -> Result<(), String> {
     if rgb
         .iter()
@@ -1014,17 +1075,25 @@ mod tests {
         assert_eq!(disk.pack_dir(), Some(disk_dir.as_path()));
         assert_eq!(builtin.pack_dir(), None);
 
-        // 0 = Air + 7 unified materials
-        assert_eq!(disk.materials().len(), 8);
+        // 0 = Air + 9 unified materials (including Lantern Stone & Glow Crystal)
+        assert_eq!(disk.materials().len(), 10);
         assert!(disk.material(0).is_none());
-        assert_eq!(disk.placeable_blocks().len(), 7);
-        assert_eq!(disk.items().len(), 9);
-        assert_eq!(disk.recipes().len(), 6);
+        assert_eq!(disk.placeable_blocks().len(), 9);
+        assert_eq!(disk.items().len(), 11);
+        assert_eq!(disk.recipes().len(), 8);
 
         assert_eq!(disk.natural_id_by_name("core:grass"), Some(NaturalId(1)));
         assert_eq!(disk.natural_id_by_name("core:soil"), Some(NaturalId(2)));
         assert_eq!(disk.natural_id_by_name("core:rock"), Some(NaturalId(3)));
         assert_eq!(disk.natural_id_by_name("core:sand"), Some(NaturalId(4)));
+        assert_eq!(
+            disk.natural_id_by_name("core:lantern_stone"),
+            Some(NaturalId(5))
+        );
+        assert_eq!(
+            disk.natural_id_by_name("core:glow_crystal"),
+            Some(NaturalId(6))
+        );
 
         assert_eq!(disk.block_id_by_name("core:grass"), Some(BlockId(1)));
         assert_eq!(disk.block_id_by_name("core:soil"), Some(BlockId(2)));
@@ -1033,6 +1102,21 @@ mod tests {
         assert_eq!(disk.block_id_by_name("core:brick"), Some(BlockId(5)));
         assert_eq!(disk.block_id_by_name("core:stone"), Some(BlockId(6)));
         assert_eq!(disk.block_id_by_name("core:wood"), Some(BlockId(7)));
+        assert_eq!(
+            disk.block_id_by_name("core:lantern_stone"),
+            Some(BlockId(8))
+        );
+        assert_eq!(disk.block_id_by_name("core:glow_crystal"), Some(BlockId(9)));
+
+        assert_eq!(disk.natural_emissive(NaturalId(0)), [0, 0, 0]);
+        assert_eq!(disk.block_emissive(BlockId(0)), [0, 0, 0]);
+        assert_eq!(disk.natural_emissive(NaturalId(3)), [0, 0, 0]);
+        assert_eq!(disk.natural_emissive(NaturalId(5)), [15, 11, 6]);
+        assert_eq!(disk.block_emissive(BlockId(8)), [15, 11, 6]);
+        assert_eq!(disk.natural_emissive(NaturalId(6)), [4, 12, 15]);
+        assert_eq!(disk.block_emissive(BlockId(9)), [4, 12, 15]);
+        assert_eq!(disk.natural_emissive(NaturalId(255)), [0, 0, 0]);
+        assert_eq!(disk.block_emissive(BlockId(255)), [0, 0, 0]);
 
         let pick = disk.item_by_id("core:stone_pick").expect("stone_pick");
         assert_eq!(pick.grid_size, [1, 2]);
@@ -1316,5 +1400,49 @@ uv_scale = 1.0
                 (5, "core:copper".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn emissive_light_parses_defaults_rejects_out_of_range_and_survives_palette_rebind() {
+        let pack_toml = include_str!("../../../packs/core/pack.toml");
+        let valid_mats = r#"
+[[materials]]
+id = "test:lamp"
+display_name = "Lamp"
+forms = ["natural", "block"]
+hardness = 1.0
+base_color = [1.0, 0.8, 0.4]
+roughness = 0.5
+uv_scale = 1.0
+emissive_light = [15, 7, 1]
+
+[[materials]]
+id = "test:dull"
+display_name = "Dull"
+forms = ["block"]
+hardness = 1.0
+base_color = [0.5, 0.5, 0.5]
+roughness = 0.8
+uv_scale = 1.0
+"#;
+        let reg = ContentRegistry::from_pack_toml_strs(pack_toml, valid_mats, "")
+            .expect("含 emissive_light 内容包应解析成功");
+        assert_eq!(reg.natural_emissive(NaturalId(1)), [15, 7, 1]);
+        assert_eq!(reg.block_emissive(BlockId(1)), [15, 7, 1]);
+        assert_eq!(reg.block_emissive(BlockId(2)), [0, 0, 0]);
+
+        let rebound = reg
+            .bind_world_palette(
+                &[],
+                &[(1, "test:dull".to_owned()), (2, "test:lamp".to_owned())],
+            )
+            .expect("调色板重绑应保留 emissive 查找表");
+        assert_eq!(rebound.block_emissive(BlockId(1)), [0, 0, 0]);
+        assert_eq!(rebound.block_emissive(BlockId(2)), [15, 7, 1]);
+
+        let bad_mats = valid_mats.replace("[15, 7, 1]", "[16, 0, 0]");
+        let err = ContentRegistry::from_pack_toml_strs(pack_toml, &bad_mats, "")
+            .expect_err("超过 15 的 emissive_light 必须被拒绝");
+        assert!(err.contains("emissive_light"));
     }
 }

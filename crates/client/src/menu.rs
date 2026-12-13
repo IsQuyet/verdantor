@@ -20,8 +20,8 @@ use crate::inventory_ui::{PlayerInventory, set_play_mode};
 use crate::player::PlayerState;
 use crate::settings::{
     DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, DisplayMode, RenderScale, SettingsState,
-    apply_display_mode_toggle, current_monitor_physical_size, display_mode_from_window,
-    format_render_scale_label,
+    TimeOfDay, TimePreset, apply_display_mode_toggle, current_monitor_physical_size,
+    display_mode_from_window, format_render_scale_label,
 };
 use crate::world_sync::StreamerHost;
 
@@ -352,6 +352,7 @@ pub(crate) enum MenuAction {
     SensitivityUp,
     ViewDistance(u8),
     CycleLodQuality,
+    ToggleTimePreset,
     Back,
 }
 
@@ -383,6 +384,7 @@ enum MenuTextSlot {
     ViewDist,
     ViewOption(u8),
     LodQuality,
+    TimePreset,
 }
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
@@ -402,6 +404,7 @@ pub struct MenuPlugin;
 impl Plugin for MenuPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PauseMenuState>()
+            .init_resource::<TimeOfDay>()
             .init_resource::<WinitSettings>()
             .add_message::<UnloadToTitle>()
             .configure_sets(
@@ -433,8 +436,10 @@ fn spawn_pause_menu(
     view_config: Res<ViewConfig>,
     menu: Res<PauseMenuState>,
     render_scale: Option<Res<RenderScalePresenter>>,
+    time_of_day: Option<Res<TimeOfDay>>,
     primary: Query<&Window, With<PrimaryWindow>>,
 ) {
+    let init_time = time_of_day.as_deref().map_or(TimePreset::Day, |t| t.0);
     let cur_scale = render_scale
         .as_deref()
         .map_or(RenderScale::Scale100, |p| p.scale);
@@ -786,6 +791,17 @@ fn spawn_pause_menu(
                         );
                     });
 
+                    // Time (Day / Night) row
+                    spawn_setting_row(settings, "Time", |row| {
+                        spawn_compact_button(
+                            row,
+                            init_time.label(),
+                            MenuAction::ToggleTimePreset,
+                            Val::Px(110.0),
+                            MenuTextSlot::TimePreset,
+                        );
+                    });
+
                     spawn_action_button(settings, "Back", MenuAction::Back, BTN_BG, BTN_BORDER, ());
                 });
             });
@@ -971,6 +987,7 @@ const fn menu_action_visible(
             | MenuAction::SensitivityUp
             | MenuAction::ViewDistance(_)
             | MenuAction::CycleLodQuality
+            | MenuAction::ToggleTimePreset
             | MenuAction::Back => false,
         },
         UiPage::Settings => match action {
@@ -983,6 +1000,7 @@ const fn menu_action_visible(
             | MenuAction::SensitivityUp
             | MenuAction::ViewDistance(_)
             | MenuAction::CycleLodQuality
+            | MenuAction::ToggleTimePreset
             | MenuAction::Back => true,
             MenuAction::Resume
             | MenuAction::OpenSettings
@@ -1025,6 +1043,7 @@ struct MenuActionTargets<'w, 's> {
     >,
     monitors: Query<'w, 's, (Entity, &'static Monitor, Has<PrimaryMonitor>)>,
     settings: Option<ResMut<'w, SettingsState>>,
+    time_of_day: Option<ResMut<'w, TimeOfDay>>,
     render_scale: Option<ResMut<'w, RenderScalePresenter>>,
     fallback_windowed_size: Local<'s, Option<(u32, u32)>>,
 }
@@ -1155,6 +1174,7 @@ fn sync_menu_runtime(
     mut cam_state: ResMut<CameraState>,
     view_config: Res<ViewConfig>,
     render_scale: Option<Res<RenderScalePresenter>>,
+    time_of_day: Option<Res<TimeOfDay>>,
     inventory: Option<Res<PlayerInventory>>,
     mut primary: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
     mut winit_settings: ResMut<WinitSettings>,
@@ -1184,6 +1204,7 @@ fn sync_menu_runtime(
     let cur_scale = render_scale
         .as_deref()
         .map_or(RenderScale::Scale100, |p| p.scale);
+    let time_preset = time_of_day.as_deref().map_or(TimePreset::Day, |t| t.0);
     if let Ok((window, mut cursor_options)) = primary.single_mut() {
         apply_cursor_lock(&mut cursor_options, should_lock);
         let display_mode = display_mode_from_window(&window);
@@ -1199,6 +1220,7 @@ fn sync_menu_runtime(
             cur_scale,
             &scale_label,
             window.present_mode == PresentMode::AutoVsync,
+            time_preset,
             visual_left_held,
             can_return_title,
             has_active_world,
@@ -1331,6 +1353,15 @@ fn apply_menu_action(
             view_config.lod_quality = view_config.lod_quality.next();
             persist_non_display_setting = true;
         }
+        (Some(UiPage::Settings), MenuAction::ToggleTimePreset) => {
+            if let Some(tod) = targets.time_of_day.as_deref_mut() {
+                tod.0 = tod.0.toggle();
+                persist_non_display_setting = true;
+            } else if let Some(state) = targets.settings.as_deref_mut() {
+                state.settings.time_preset = state.settings.time_preset.toggle();
+                persist_non_display_setting = true;
+            }
+        }
         (Some(UiPage::Settings), MenuAction::Back) => {
             let _ = menu.navigate_back(cam_state, None, left_held);
         }
@@ -1339,7 +1370,8 @@ fn apply_menu_action(
 
     if persist_non_display_setting && let Some(state) = targets.settings.as_deref_mut() {
         let win_ref = targets.primary.single().ok().map(|(w, _, _)| w);
-        state.record_ui_change_and_save(win_ref, menu, view_config);
+        let time_preset = targets.time_of_day.as_deref().map(|t| t.0);
+        state.record_ui_change_and_save(win_ref, menu, view_config, time_preset);
     }
 }
 
@@ -1364,6 +1396,7 @@ fn sync_menu_ui(
     render_scale: RenderScale,
     render_scale_label: &str,
     vsync_on: bool,
+    time_preset: TimePreset,
     left_held: bool,
     can_return_title: bool,
     has_active_world: bool,
@@ -1422,6 +1455,7 @@ fn sync_menu_ui(
             MenuAction::CycleLodQuality if view_config.lod_quality == LodQuality::High => {
                 ButtonTone::Accent
             }
+            MenuAction::ToggleTimePreset if time_preset == TimePreset::Night => ButtonTone::Accent,
             _ => ButtonTone::Normal,
         };
         apply_button_style(tone, hovered, pressed, &mut bg, &mut border);
@@ -1498,6 +1532,9 @@ fn sync_menu_ui(
             }
             MenuTextSlot::LodQuality if active_page == Some(UiPage::Settings) => {
                 set_text(&mut text, view_config.lod_quality.label());
+            }
+            MenuTextSlot::TimePreset if active_page == Some(UiPage::Settings) => {
+                set_text(&mut text, time_preset.label());
             }
             _ => {}
         }
@@ -2626,11 +2663,14 @@ mod tests {
             "100% (1600x900)"
         );
 
+        assert_eq!(slot_text(&mut app, MenuTextSlot::TimePreset).0, "Day");
         click_menu_button(&mut app, MenuAction::ToggleVsync);
         click_menu_button(&mut app, MenuAction::ToggleMenuBg);
         click_menu_button(&mut app, MenuAction::SensitivityUp);
         click_menu_button(&mut app, MenuAction::ViewDistance(2));
         click_menu_button(&mut app, MenuAction::CycleLodQuality);
+        click_menu_button(&mut app, MenuAction::ToggleTimePreset);
+        assert_eq!(slot_text(&mut app, MenuTextSlot::TimePreset).0, "Night");
 
         let final_saved = UserSettings::load_or_default(saves_dir.path());
         assert_eq!(final_saved.display_mode, DisplayMode::Windowed);
@@ -2644,5 +2684,6 @@ mod tests {
         assert!((final_saved.sensitivity_scale - 1.25).abs() < 1e-6);
         assert_eq!(final_saved.lod_max, 2);
         assert_eq!(final_saved.lod_quality, LodQuality::High);
+        assert_eq!(final_saved.time_preset, TimePreset::Night);
     }
 }

@@ -109,3 +109,30 @@ albedo = "textures/wood_albedo.jpg"
 normal = "textures/wood_normal.jpg"
 roughness_map = "textures/wood_roughness.jpg"
 ao_map = "textures/wood_ao.jpg"
+
+[[materials]]
+id = "core:lantern_stone"
+display_name = "Lantern Stone"
+forms = ["natural", "block"]
+grid_size = [1, 1]
+stack_limit = 100
+hardness = 1.5
+diggable = true
+base_color = [1.0, 0.78, 0.42]
+roughness = 0.45
+uv_scale = 1.0
+emissive_light = [15, 11, 6]
+
+[[materials]]
+id = "core:glow_crystal"
+display_name = "Glow Crystal"
+forms = ["natural", "block"]
+grid_size = [1, 1]
+stack_limit = 100
+hardness = 1.8
+diggable = true
+base_color = [0.32, 0.85, 1.0]
+roughness = 0.25
+uv_scale = 1.0
+emissive_light = [4, 12, 15]
+
