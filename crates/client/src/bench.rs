@@ -261,9 +261,14 @@ fn step_benchmark(
             let done_frames =
                 runner.moving_ms.len() >= min_frames && runner.moving_distance_m >= min_dist;
             if done_frames || runner.moving_ms.len() >= MOVING_MAX_FRAMES {
-                let (width, height) = windows
-                    .single()
-                    .map_or((1280, 720), |w| (w.physical_width(), w.physical_height()));
+                let (width, height, window_mode) =
+                    windows.single().map_or((1280, 720, "Windowed"), |w| {
+                        (
+                            w.physical_width(),
+                            w.physical_height(),
+                            window_mode_label(w.mode),
+                        )
+                    });
                 let (scale, anti_aliasing) = render_scale
                     .as_deref()
                     .map_or((RenderScale::Scale100, AntiAliasing::default()), |p| {
@@ -274,6 +279,7 @@ fn step_benchmark(
                     &sync,
                     *view_config,
                     (width, height),
+                    window_mode,
                     scale,
                     anti_aliasing,
                     camera.1,
@@ -676,9 +682,13 @@ fn step_edit_bench_collect(
         && runner.cooldown_left == 0
         && runner.pending.is_none()
     {
-        let (width, height) = windows
-            .single()
-            .map_or((1280, 720), |w| (w.physical_width(), w.physical_height()));
+        let (width, height, window_mode) = windows.single().map_or((1280, 720, "Windowed"), |w| {
+            (
+                w.physical_width(),
+                w.physical_height(),
+                window_mode_label(w.mode),
+            )
+        });
         let (scale, anti_aliasing) = render_scale
             .as_deref()
             .map_or((RenderScale::Scale100, AntiAliasing::default()), |p| {
@@ -690,6 +700,7 @@ fn step_edit_bench_collect(
             &render,
             *view_config,
             (width, height),
+            window_mode,
             scale,
             anti_aliasing,
             depth_prepass,
@@ -697,6 +708,14 @@ fn step_edit_bench_collect(
         );
         runner.phase = EditBenchPhase::Done;
         exit.write(AppExit::Success);
+    }
+}
+
+fn window_mode_label(mode: bevy::window::WindowMode) -> &'static str {
+    match mode {
+        bevy::window::WindowMode::BorderlessFullscreen(_) => "Borderless",
+        bevy::window::WindowMode::Fullscreen(_, _) => "Fullscreen",
+        bevy::window::WindowMode::Windowed => "Windowed",
     }
 }
 
@@ -709,6 +728,7 @@ fn print_edit_report(
     render: &RenderSnapshot,
     view_config: ViewConfig,
     resolution: (u32, u32),
+    window_mode: &str,
     render_scale: RenderScale,
     anti_aliasing: AntiAliasing,
     depth_prepass: bool,
@@ -726,7 +746,10 @@ fn print_edit_report(
         view_config.effective_radius_meters(),
         view_config.radius_chunks
     );
-    println!("window_resolution   : {}x{}", resolution.0, resolution.1);
+    println!(
+        "window_resolution   : {}x{} ({window_mode})",
+        resolution.0, resolution.1
+    );
     println!(
         "render_scale        : {}% ({render_w}x{render_h})",
         render_scale.percent()
@@ -828,6 +851,7 @@ fn print_report(
     sync: &WorldSyncState,
     view_config: ViewConfig,
     resolution: (u32, u32),
+    window_mode: &str,
     render_scale: RenderScale,
     anti_aliasing: AntiAliasing,
     depth_prepass: bool,
@@ -876,7 +900,10 @@ fn print_report(
         view_config.radius_chunks,
         view_config.l0_radius_meters()
     );
-    println!("window_resolution   : {}x{}", resolution.0, resolution.1);
+    println!(
+        "window_resolution   : {}x{} ({window_mode})",
+        resolution.0, resolution.1
+    );
     let (render_w, render_h) = scaled_3d_size(resolution, render_scale);
     println!(
         "render_scale        : {}% ({render_w}x{render_h})",
