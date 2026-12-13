@@ -1075,12 +1075,12 @@ mod tests {
         assert_eq!(disk.pack_dir(), Some(disk_dir.as_path()));
         assert_eq!(builtin.pack_dir(), None);
 
-        // 0 = Air + 9 unified materials (including Lantern Stone & Glow Crystal)
-        assert_eq!(disk.materials().len(), 10);
+        // 0 = Air + 15 unified materials (terrain + building + emissive sets)
+        assert_eq!(disk.materials().len(), 16);
         assert!(disk.material(0).is_none());
-        assert_eq!(disk.placeable_blocks().len(), 9);
-        assert_eq!(disk.items().len(), 11);
-        assert_eq!(disk.recipes().len(), 8);
+        assert_eq!(disk.placeable_blocks().len(), 15);
+        assert_eq!(disk.items().len(), 17);
+        assert_eq!(disk.recipes().len(), 14);
 
         assert_eq!(disk.natural_id_by_name("core:grass"), Some(NaturalId(1)));
         assert_eq!(disk.natural_id_by_name("core:soil"), Some(NaturalId(2)));
@@ -1094,6 +1094,8 @@ mod tests {
             disk.natural_id_by_name("core:glow_crystal"),
             Some(NaturalId(6))
         );
+        assert_eq!(disk.natural_id_by_name("core:magma"), Some(NaturalId(7)));
+        assert_eq!(disk.natural_id_by_name("core:snow"), Some(NaturalId(8)));
 
         assert_eq!(disk.block_id_by_name("core:grass"), Some(BlockId(1)));
         assert_eq!(disk.block_id_by_name("core:soil"), Some(BlockId(2)));
@@ -1107,6 +1109,12 @@ mod tests {
             Some(BlockId(8))
         );
         assert_eq!(disk.block_id_by_name("core:glow_crystal"), Some(BlockId(9)));
+        assert_eq!(disk.block_id_by_name("core:magma"), Some(BlockId(10)));
+        assert_eq!(disk.block_id_by_name("core:cobblestone"), Some(BlockId(11)));
+        assert_eq!(disk.block_id_by_name("core:plaster"), Some(BlockId(12)));
+        assert_eq!(disk.block_id_by_name("core:slate"), Some(BlockId(13)));
+        assert_eq!(disk.block_id_by_name("core:snow"), Some(BlockId(14)));
+        assert_eq!(disk.block_id_by_name("core:iron"), Some(BlockId(15)));
 
         assert_eq!(disk.natural_emissive(NaturalId(0)), [0, 0, 0]);
         assert_eq!(disk.block_emissive(BlockId(0)), [0, 0, 0]);
@@ -1115,6 +1123,8 @@ mod tests {
         assert_eq!(disk.block_emissive(BlockId(8)), [15, 11, 6]);
         assert_eq!(disk.natural_emissive(NaturalId(6)), [4, 12, 15]);
         assert_eq!(disk.block_emissive(BlockId(9)), [4, 12, 15]);
+        assert_eq!(disk.natural_emissive(NaturalId(7)), [15, 5, 1]);
+        assert_eq!(disk.block_emissive(BlockId(10)), [15, 5, 1]);
         assert_eq!(disk.natural_emissive(NaturalId(255)), [0, 0, 0]);
         assert_eq!(disk.block_emissive(BlockId(255)), [0, 0, 0]);
 

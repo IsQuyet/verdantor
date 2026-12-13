@@ -940,13 +940,15 @@ mod tests {
         );
         fs::write(pack_dir.0.join("materials.toml"), materials_with_copper).unwrap();
 
+        let base_blocks = ContentRegistry::builtin_core().placeable_blocks().len();
+        let expected_copper_id = BlockId((base_blocks + 1) as u16);
         let registry =
             Arc::new(ContentRegistry::load_from_dir(&pack_dir.0).expect("加载含 copper 内容包"));
         let copper_id = registry
             .block_id_by_name("core:copper")
             .expect("core:copper");
-        assert_eq!(copper_id, BlockId(10));
-        assert_eq!(registry.placeable_blocks().len(), 10);
+        assert_eq!(copper_id, expected_copper_id);
+        assert_eq!(registry.placeable_blocks().len(), base_blocks + 1);
 
         // 1. 验证统一 GPU 材质表已按数据填充 core:copper 参数并正确映射 BlockId。
         let gpu_ext = TerrainExtension::from_registry(&registry);
