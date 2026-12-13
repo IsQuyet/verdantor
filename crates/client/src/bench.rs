@@ -3,7 +3,9 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use bevy::app::{AppExit, OnAppExitSystems};
+use bevy::core_pipeline::prepass::DepthPrepass;
 use bevy::prelude::*;
+use bevy::render::occlusion_culling::OcclusionCulling;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 
 use voxel::{BlockId, NaturalId};
@@ -12,7 +14,7 @@ use world::{BLOCK_AIR, ContentRegistry, LOD_LEVEL_COUNT, TerrainPalette};
 use crate::camera::{CameraState, ClientStep, FlyCamera, RenderScalePresenter, ViewConfig};
 use crate::material::SharedTerrainMaterial;
 use crate::pbr_atlas::PbrAtlasStats;
-use crate::settings::{RenderScale, scaled_3d_size};
+use crate::settings::{AntiAliasing, RenderScale, scaled_3d_size};
 use crate::world_sync::{RenderSnapshot, SharedRenderTelemetry, StreamerHost, WorldSyncState};
 
 const WARMUP_FRAMES: usize = 20;
@@ -122,6 +124,17 @@ impl Plugin for BenchPlugin {
     }
 }
 
+type BenchCamera<'w, 's> = Single<
+    'w,
+    's,
+    (
+        &'static mut Transform,
+        Has<DepthPrepass>,
+        Has<OcclusionCulling>,
+    ),
+    With<FlyCamera>,
+>;
+
 #[expect(
     clippy::too_many_arguments,
     reason = "基准步进系统需在单帧读取世界同步、GPU 遥测、PBR 图集、渲染缩放与相机状态"
@@ -133,7 +146,7 @@ fn step_benchmark(
     pbr_stats: Option<Res<PbrAtlasStats>>,
     view_config: Res<ViewConfig>,
     render_scale: Option<Res<RenderScalePresenter>>,
-    mut camera: Single<&mut Transform, With<FlyCamera>>,
+    mut camera: BenchCamera,
     windows: Query<&Window>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -211,7 +224,7 @@ fn step_benchmark(
             }
         }
         BenchPhase::MovingWarmup => {
-            advance_bench_flight(&mut camera, runner.speed_mps, frame_ms);
+            advance_bench_flight(&mut camera.0, runner.speed_mps, frame_ms);
             if runner.warmup_left == 0 {
                 runner.phase = BenchPhase::MovingMeasure;
             } else {
@@ -219,7 +232,7 @@ fn step_benchmark(
             }
         }
         BenchPhase::MovingMeasure => {
-            let step = advance_bench_flight(&mut camera, runner.speed_mps, frame_ms);
+            let step = advance_bench_flight(&mut camera.0, runner.speed_mps, frame_ms);
             runner.moving_distance_m += step;
             if let Some(ms) = frame_ms {
                 runner.moving_ms.push(ms);
@@ -251,15 +264,20 @@ fn step_benchmark(
                 let (width, height) = windows
                     .single()
                     .map_or((1280, 720), |w| (w.physical_width(), w.physical_height()));
-                let scale = render_scale
+                let (scale, anti_aliasing) = render_scale
                     .as_deref()
-                    .map_or(RenderScale::Scale100, |p| p.scale);
+                    .map_or((RenderScale::Scale100, AntiAliasing::default()), |p| {
+                        (p.scale, p.anti_aliasing)
+                    });
                 print_report(
                     &runner,
                     &sync,
                     *view_config,
                     (width, height),
                     scale,
+                    anti_aliasing,
+                    camera.1,
+                    camera.2,
                     pbr_stats.as_deref().copied(),
                 );
                 runner.phase = BenchPhase::Done;
@@ -620,6 +638,7 @@ fn step_edit_bench_collect(
     telemetry: Res<SharedRenderTelemetry>,
     view_config: Res<ViewConfig>,
     render_scale: Option<Res<RenderScalePresenter>>,
+    camera: Query<(Has<DepthPrepass>, Has<OcclusionCulling>), With<FlyCamera>>,
     windows: Query<&Window>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -660,21 +679,40 @@ fn step_edit_bench_collect(
         let (width, height) = windows
             .single()
             .map_or((1280, 720), |w| (w.physical_width(), w.physical_height()));
-        let scale = render_scale
+        let (scale, anti_aliasing) = render_scale
             .as_deref()
-            .map_or(RenderScale::Scale100, |p| p.scale);
-        print_edit_report(&runner, &render, *view_config, (width, height), scale);
+            .map_or((RenderScale::Scale100, AntiAliasing::default()), |p| {
+                (p.scale, p.anti_aliasing)
+            });
+        let (depth_prepass, occlusion_culling) = camera.single().unwrap_or((false, false));
+        print_edit_report(
+            &runner,
+            &render,
+            *view_config,
+            (width, height),
+            scale,
+            anti_aliasing,
+            depth_prepass,
+            occlusion_culling,
+        );
         runner.phase = EditBenchPhase::Done;
         exit.write(AppExit::Success);
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "编辑基准报告汇总场景、硬件、抗锯齿与采样分组统计"
+)]
 fn print_edit_report(
     runner: &EditBenchRunner,
     render: &RenderSnapshot,
     view_config: ViewConfig,
     resolution: (u32, u32),
     render_scale: RenderScale,
+    anti_aliasing: AntiAliasing,
+    depth_prepass: bool,
+    occlusion_culling: bool,
 ) {
     let (gpu_name, backend) = render
         .adapter
@@ -692,6 +730,11 @@ fn print_edit_report(
     println!(
         "render_scale        : {}% ({render_w}x{render_h})",
         render_scale.percent()
+    );
+    println!("anti_aliasing       : {}", anti_aliasing.label());
+    println!(
+        "depth_prepass       : {} | occlusion_culling={}",
+        depth_prepass, occlusion_culling
     );
     println!("gpu_adapter         : {gpu_name} ({backend})");
     println!("pipelined_rendering : {}", runner.pipelined_rendering);
@@ -776,12 +819,19 @@ pub(crate) fn summarize(samples: &[f64]) -> FrameSummary {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "场景基准报告需打印视距、显示配置、硬件特性与三阶段指标"
+)]
 fn print_report(
     runner: &BenchRunner,
     sync: &WorldSyncState,
     view_config: ViewConfig,
     resolution: (u32, u32),
     render_scale: RenderScale,
+    anti_aliasing: AntiAliasing,
+    depth_prepass: bool,
+    occlusion_culling: bool,
     pbr_stats: Option<PbrAtlasStats>,
 ) {
     let stable = summarize(&runner.stable_ms);
@@ -831,6 +881,11 @@ fn print_report(
     println!(
         "render_scale        : {}% ({render_w}x{render_h})",
         render_scale.percent()
+    );
+    println!("anti_aliasing       : {}", anti_aliasing.label());
+    println!(
+        "depth_prepass       : {} | occlusion_culling={}",
+        depth_prepass, occlusion_culling
     );
     println!("gpu_adapter         : {gpu_name} ({backend})");
     println!("pipelined_rendering : {}", runner.pipelined_rendering);

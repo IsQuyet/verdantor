@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use bevy::app::{AppExit, OnAppExitSystems};
 use bevy::prelude::*;
+use bevy::render::view::Msaa;
 use bevy::ui::UiScale;
 use bevy::window::{
     Monitor, MonitorSelection, OnMonitor, PresentMode, PrimaryMonitor, PrimaryWindow, WindowMode,
@@ -199,6 +200,61 @@ pub fn parse_render_scale_arg(raw: &str) -> Result<RenderScale, String> {
         .ok_or_else(|| format!("--render-scale 参数 '{raw}' 无效（仅支持 50、75、85、100）"))
 }
 
+/// 3D 抗锯齿模式（`Off` / `MSAA 2x` / `MSAA 4x`，默认 `MSAA 2x`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(crate = "world::serde")]
+pub enum AntiAliasing {
+    #[serde(rename = "off")]
+    Off,
+    #[default]
+    #[serde(rename = "msaa_2x", alias = "msaa2x", alias = "2x")]
+    Msaa2x,
+    #[serde(rename = "msaa_4x", alias = "msaa4x", alias = "4x")]
+    Msaa4x,
+}
+
+impl AntiAliasing {
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Msaa2x => "MSAA 2x",
+            Self::Msaa4x => "MSAA 4x",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Msaa2x,
+            Self::Msaa2x => Self::Msaa4x,
+            Self::Msaa4x => Self::Off,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn to_bevy_msaa(self) -> Msaa {
+        match self {
+            Self::Off => Msaa::Off,
+            Self::Msaa2x => Msaa::Sample2,
+            Self::Msaa4x => Msaa::Sample4,
+        }
+    }
+}
+
+/// 解析 CLI `--aa <off|2x|4x>` 参数（大小写不敏感，兼容 `msaa2x`/`msaa_2x`/`msaa4x`/`msaa_4x`）。
+pub fn parse_anti_aliasing_arg(raw: &str) -> Result<AntiAliasing, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(AntiAliasing::Off),
+        "2x" | "msaa2x" | "msaa_2x" => Ok(AntiAliasing::Msaa2x),
+        "4x" | "msaa4x" | "msaa_4x" => Ok(AntiAliasing::Msaa4x),
+        _ => Err(format!("--aa 参数 '{raw}' 无效（仅支持 off、2x 或 4x）")),
+    }
+}
+
 /// 跨世界全局用户设置（持久化至 `<saves_root>/settings.toml`，加载时自动限幅）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(crate = "world::serde", default)]
@@ -207,6 +263,7 @@ pub struct UserSettings {
     pub window_width: u32,
     pub window_height: u32,
     pub render_scale: RenderScale,
+    pub anti_aliasing: AntiAliasing,
     pub vsync: bool,
     pub menu_bg_mode: MenuBgMode,
     pub sensitivity_scale: f32,
@@ -222,6 +279,7 @@ impl Default for UserSettings {
             window_width: DEFAULT_WINDOW_WIDTH,
             window_height: DEFAULT_WINDOW_HEIGHT,
             render_scale: RenderScale::Scale100,
+            anti_aliasing: AntiAliasing::Msaa2x,
             vsync: true,
             menu_bg_mode: MenuBgMode::Live30Fps,
             sensitivity_scale: 1.0,
@@ -633,10 +691,14 @@ fn sync_render_scale_presenter_on_settings(
         return;
     }
     if let Some(presenter) = presenter.as_deref_mut()
-        && presenter.scale != settings.settings.render_scale
         && settings.is_added()
     {
-        presenter.scale = settings.settings.render_scale;
+        if presenter.scale != settings.settings.render_scale {
+            presenter.scale = settings.settings.render_scale;
+        }
+        if presenter.anti_aliasing != settings.settings.anti_aliasing {
+            presenter.anti_aliasing = settings.settings.anti_aliasing;
+        }
     }
 }
 
@@ -885,6 +947,7 @@ mod tests {
         assert_eq!(defaults, UserSettings::default());
         assert_eq!(defaults.display_mode, DisplayMode::Borderless);
         assert_eq!(defaults.render_scale, RenderScale::Scale100);
+        assert_eq!(defaults.anti_aliasing, AntiAliasing::Msaa2x);
         assert_eq!(
             (defaults.window_width, defaults.window_height),
             (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
@@ -895,6 +958,7 @@ mod tests {
             window_width: 2560,
             window_height: 1440,
             render_scale: RenderScale::Scale75,
+            anti_aliasing: AntiAliasing::Msaa4x,
             vsync: false,
             menu_bg_mode: MenuBgMode::EcoOff,
             sensitivity_scale: 1.75,
@@ -906,15 +970,17 @@ mod tests {
         let raw_toml = fs::read_to_string(missing_dir.join(SETTINGS_FILE_NAME)).unwrap();
         assert!(raw_toml.contains("display_mode = \"windowed\""));
         assert!(raw_toml.contains("render_scale = 75"));
+        assert!(raw_toml.contains("anti_aliasing = \"msaa_4x\""));
         assert!(raw_toml.contains("time_preset = \"night\""));
         assert_eq!(UserSettings::load_or_default(&missing_dir), custom);
 
-        // 向后兼容旧版无 render_scale 字段的 settings.toml，同时支持局部字段默认值回填与夹紧。
+        // 向后兼容旧版无 render_scale / anti_aliasing 字段的 settings.toml，同时支持局部字段默认值回填与夹紧。
         let legacy_partial = UserSettings::from_toml_str_or_default(
             "display_mode = \"windowed\"\nvsync = false\nsensitivity_scale = 9.5\nlod_max = 0\nwindow_width = 100\nwindow_height = 99999\n",
         );
         assert_eq!(legacy_partial.display_mode, DisplayMode::Windowed);
         assert_eq!(legacy_partial.render_scale, RenderScale::Scale100);
+        assert_eq!(legacy_partial.anti_aliasing, AntiAliasing::Msaa2x);
         assert!(!legacy_partial.vsync);
         assert_eq!(legacy_partial.sensitivity_scale, 3.0);
         assert_eq!(legacy_partial.lod_max, 1);
@@ -923,6 +989,43 @@ mod tests {
         assert_eq!(legacy_partial.menu_bg_mode, MenuBgMode::Live30Fps);
         assert_eq!(legacy_partial.lod_quality, LodQuality::Medium);
         assert_eq!(legacy_partial.time_preset, TimePreset::Day);
+
+        // anti_aliasing 解析与兼容别名。
+        assert_eq!(
+            UserSettings::from_toml_str_or_default("anti_aliasing = \"off\"\n").anti_aliasing,
+            AntiAliasing::Off
+        );
+        assert_eq!(
+            UserSettings::from_toml_str_or_default("anti_aliasing = \"2x\"\n").anti_aliasing,
+            AntiAliasing::Msaa2x
+        );
+        assert_eq!(
+            UserSettings::from_toml_str_or_default("anti_aliasing = \"4x\"\n").anti_aliasing,
+            AntiAliasing::Msaa4x
+        );
+        assert_eq!(AntiAliasing::Off.next(), AntiAliasing::Msaa2x);
+        assert_eq!(AntiAliasing::Msaa2x.next(), AntiAliasing::Msaa4x);
+        assert_eq!(AntiAliasing::Msaa4x.next(), AntiAliasing::Off);
+        assert_eq!(AntiAliasing::Off.to_bevy_msaa(), Msaa::Off);
+        assert_eq!(AntiAliasing::Msaa2x.to_bevy_msaa(), Msaa::Sample2);
+        assert_eq!(AntiAliasing::Msaa4x.to_bevy_msaa(), Msaa::Sample4);
+        assert_eq!(AntiAliasing::Off.label(), "Off");
+        assert_eq!(AntiAliasing::Msaa2x.label(), "MSAA 2x");
+        assert_eq!(AntiAliasing::Msaa4x.label(), "MSAA 4x");
+        for (raw, expected) in [
+            ("off", AntiAliasing::Off),
+            ("OFF", AntiAliasing::Off),
+            ("2x", AntiAliasing::Msaa2x),
+            ("msaa2x", AntiAliasing::Msaa2x),
+            ("MSAA_2X", AntiAliasing::Msaa2x),
+            ("4x", AntiAliasing::Msaa4x),
+            ("msaa4x", AntiAliasing::Msaa4x),
+            ("msaa_4x", AntiAliasing::Msaa4x),
+        ] {
+            assert_eq!(parse_anti_aliasing_arg(raw).unwrap(), expected);
+        }
+        assert!(parse_anti_aliasing_arg("8x").is_err());
+        assert!(parse_anti_aliasing_arg("").is_err());
 
         // render_scale 字符串、整数与越界回退（不得影响其余合法字段）。
         let pct_str =
