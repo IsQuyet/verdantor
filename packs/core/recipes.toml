@@ -59,3 +59,22 @@ inputs = [
     { item = "core:rock", count = 2 },
     { item = "core:sand", count = 2 },
 ]
+
+[[recipes]]
+id = "core:lantern_stone_from_rock_sand"
+output = "core:lantern_stone"
+output_count = 2
+inputs = [
+    { item = "core:rock", count = 2 },
+    { item = "core:sand", count = 1 },
+]
+
+[[recipes]]
+id = "core:glow_crystal_from_stone_sand"
+output = "core:glow_crystal"
+output_count = 2
+inputs = [
+    { item = "core:stone", count = 2 },
+    { item = "core:sand", count = 1 },
+]
+

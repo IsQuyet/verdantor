@@ -945,8 +945,8 @@ mod tests {
         let copper_id = registry
             .block_id_by_name("core:copper")
             .expect("core:copper");
-        assert_eq!(copper_id, BlockId(8));
-        assert_eq!(registry.placeable_blocks().len(), 8);
+        assert_eq!(copper_id, BlockId(10));
+        assert_eq!(registry.placeable_blocks().len(), 10);
 
         // 1. 验证统一 GPU 材质表已按数据填充 core:copper 参数并正确映射 BlockId。
         let gpu_ext = TerrainExtension::from_registry(&registry);

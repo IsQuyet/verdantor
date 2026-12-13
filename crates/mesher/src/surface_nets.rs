@@ -4,6 +4,7 @@ use voxel::{BlockId, CHUNK_EDGE_USIZE, NaturalId, NaturalSample};
 
 use crate::block_mesh::append_block_mesh;
 use crate::contact_surface::{ClipTriangle, SolidBox, clip_contact_surface};
+use crate::light::{DEFAULT_VERTEX_LIGHT, LightSampleGrid};
 use crate::neighborhood::{
     BLOCK_VOLUME, ChunkNeighborhood, FIELD_EDGE, FIELD_EDGE2, FIELD_VOLUME, HALO,
 };
@@ -14,7 +15,7 @@ const CELL_VOLUME: usize = CELL_EDGE * CELL_EDGE * CELL_EDGE;
 pub(crate) const INVALID_VERTEX: u32 = u32::MAX;
 const SURFACE_F32: f32 = NaturalSample::SURFACE as f32;
 
-/// 零拆点紧凑地形顶点（48 字节，与 WGSL `StorageBuffer` 1:1 字节对齐，渲染与碰撞共享）。
+/// 零拆点紧凑地形顶点（52 字节，渲染与碰撞共享）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SurfaceVertex {
@@ -22,9 +23,11 @@ pub struct SurfaceVertex {
     pub normal: [f32; 3],
     pub materials: [NaturalId; 4],
     pub weights: [f32; 4],
+    /// `[r, g, b, sky]` 体素光照采样值，每通道 `0..=15`。
+    pub light: [u8; 4],
 }
 
-const _: () = assert!(size_of::<SurfaceVertex>() == 48);
+const _: () = assert!(size_of::<SurfaceVertex>() == 52);
 
 /// 单个 Chunk 的自然曲面几何输出（局部坐标，渲染与 M3 物理碰撞共享同一 `Arc<SurfaceGeometry>`）。
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -392,6 +395,7 @@ impl ExtractCtx<'_> {
             normal,
             materials,
             weights,
+            light: DEFAULT_VERTEX_LIGHT,
         });
         self.cell_vertices[slot] = id;
         id
@@ -597,6 +601,17 @@ pub fn extract_surface_with_skirt_into(
     skirt_depth: f32,
     out: &mut SurfaceGeometry,
 ) {
+    extract_surface_with_light_into(neighborhood, scratch, skirt_depth, None, out);
+}
+
+/// 复用目标 `SurfaceGeometry` 容量提取自然曲面与硬方块统一几何，并在提供 `LightSampleGrid` 时采样顶点平滑光照。
+pub fn extract_surface_with_light_into(
+    neighborhood: &ChunkNeighborhood<'_>,
+    scratch: &mut SurfaceScratch,
+    skirt_depth: f32,
+    light: Option<&LightSampleGrid>,
+    out: &mut SurfaceGeometry,
+) {
     out.vertices.clear();
     out.indices.clear();
 
@@ -608,6 +623,11 @@ pub fn extract_surface_with_skirt_into(
     }
 
     if !any_potential_blocks || (out.indices.is_empty() && !center_has_blocks) {
+        if let Some(grid) = light {
+            for v in &mut out.vertices {
+                v.light = grid.sample_smooth(v.position, v.normal);
+            }
+        }
         return;
     }
 
@@ -617,6 +637,12 @@ pub fn extract_surface_with_skirt_into(
         }
         if scratch.center_has_blocks {
             scratch.append_block_mesh_decoded(out);
+        }
+    }
+
+    if let Some(grid) = light {
+        for v in &mut out.vertices {
+            v.light = grid.sample_smooth(v.position, v.normal);
         }
     }
 }

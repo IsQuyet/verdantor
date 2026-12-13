@@ -1,5 +1,6 @@
 use voxel::{BlockId, CHUNK_EDGE_USIZE, NaturalId};
 
+use crate::light::DEFAULT_VERTEX_LIGHT;
 use crate::neighborhood::{BLOCK_EDGE, BLOCK_EDGE2, BLOCK_HALO, BLOCK_VOLUME};
 use crate::surface_nets::{SurfaceGeometry, SurfaceVertex};
 
@@ -388,24 +389,28 @@ fn emit_quad<const FACE: u8>(
             normal: spec.normal,
             materials,
             weights,
+            light: DEFAULT_VERTEX_LIGHT,
         },
         SurfaceVertex {
             position: p1,
             normal: spec.normal,
             materials,
             weights,
+            light: DEFAULT_VERTEX_LIGHT,
         },
         SurfaceVertex {
             position: p2,
             normal: spec.normal,
             materials,
             weights,
+            light: DEFAULT_VERTEX_LIGHT,
         },
         SurfaceVertex {
             position: p3,
             normal: spec.normal,
             materials,
             weights,
+            light: DEFAULT_VERTEX_LIGHT,
         },
     ]);
     let inds = if spec.flip_winding {
