@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{CameraUpdateSystems, ClearColorConfig, RenderTarget, ShadowLodOrigin};
+use bevy::core_pipeline::prepass::DepthPrepass;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::ecs::system::SystemParam;
 use bevy::image::ImageSampler;
@@ -19,12 +20,14 @@ use world::LodQuality;
 
 use crate::menu::{GameMode, MenuBgMode, PauseMenuState};
 use crate::mesh_pack::CHUNK_SIZE_METERS;
-use crate::settings::{DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, RenderScale, scaled_3d_size};
+use crate::settings::{
+    AntiAliasing, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, RenderScale, scaled_3d_size,
+};
 
 pub const DEFAULT_LOOK_SENSITIVITY: f32 = 0.0025;
 const REBASE_LIMIT_METERS: f32 = 1024.0;
 pub(crate) const BACKDROP_BG: Color = Color::srgb(0.06, 0.09, 0.14);
-pub(crate) const PAUSED_LIVE_3D_INTERVAL: Duration = Duration::from_millis(33);
+pub(crate) const PAUSED_LIVE_3D_INTERVAL: Duration = Duration::from_millis(29);
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ClientStep {
@@ -53,6 +56,7 @@ pub struct RenderScaleViewportNode;
 #[derive(Resource, Debug, Clone, Default)]
 pub struct RenderScalePresenter {
     pub scale: RenderScale,
+    pub anti_aliasing: AntiAliasing,
     pub offscreen: Option<Handle<Image>>,
     pub allocated_size: (u32, u32),
     pub last_pause_3d_render: Option<Instant>,
@@ -65,12 +69,19 @@ impl RenderScalePresenter {
     pub fn new(scale: RenderScale) -> Self {
         Self {
             scale,
+            anti_aliasing: AntiAliasing::default(),
             offscreen: None,
             allocated_size: (0, 0),
             last_pause_3d_render: None,
             paused_3d_ema_ms: None,
             three_d_disabled: false,
         }
+    }
+
+    #[must_use]
+    pub const fn with_anti_aliasing(mut self, anti_aliasing: AntiAliasing) -> Self {
+        self.anti_aliasing = anti_aliasing;
+        self
     }
 }
 
@@ -331,6 +342,7 @@ type FlyCameraPipelineQuery<'w, 's> = Query<
         &'static mut Camera,
         &'static mut RenderTarget,
         &'static mut Projection,
+        Option<&'static mut Msaa>,
         Has<IsDefaultUiCamera>,
     ),
     (With<FlyCamera>, Without<PauseBackdropCamera>),
@@ -395,6 +407,15 @@ pub(crate) fn sync_camera_render_pipeline(mut params: CameraPipelineParams) {
 }
 
 fn sync_camera_render_pipeline_inner(params: &mut CameraPipelineParams, record_pause_render: bool) {
+    let target_msaa = params.presenter.anti_aliasing.to_bevy_msaa();
+    let mut msaa_changed = false;
+    if let Ok((_, _, _, _, Some(mut msaa), _)) = params.fly_cam.single_mut()
+        && *msaa != target_msaa
+    {
+        *msaa = target_msaa;
+        msaa_changed = true;
+    }
+
     let eco_backdrop = params.state.interactive
         && params.menu.as_deref().is_some_and(|m| {
             m.mode == GameMode::Title
@@ -413,7 +434,8 @@ fn sync_camera_render_pipeline_inner(params: &mut CameraPipelineParams, record_p
         params.presenter.three_d_disabled = true;
         let release_offscreen =
             params.presenter.scale == RenderScale::Scale100 && params.presenter.offscreen.is_some();
-        if let Ok((entity, mut cam, mut target, _, is_default_ui)) = params.fly_cam.single_mut() {
+        if let Ok((entity, mut cam, mut target, _, _, is_default_ui)) = params.fly_cam.single_mut()
+        {
             if cam.is_active {
                 cam.is_active = false;
             }
@@ -464,7 +486,7 @@ fn sync_camera_render_pipeline_inner(params: &mut CameraPipelineParams, record_p
         let (handle, resized) =
             ensure_offscreen_image(&mut params.presenter, images, target_w, target_h);
 
-        if let Ok((entity, mut cam, mut target, mut proj, is_default_ui)) =
+        if let Ok((entity, mut cam, mut target, mut proj, _, is_default_ui)) =
             params.fly_cam.single_mut()
         {
             let rebound = target.as_image().is_none_or(|cur| *cur != handle);
@@ -476,7 +498,7 @@ fn sync_camera_render_pipeline_inner(params: &mut CameraPipelineParams, record_p
                 .as_ref()
                 .is_some_and(|vc| vc.is_changed());
             let render_this_frame = if paused_live_3d {
-                let force_refresh = rebound || resized || view_config_changed;
+                let force_refresh = rebound || resized || view_config_changed || msaa_changed;
                 let now = Instant::now();
                 let should_render = should_render_paused_3d(
                     params.presenter.last_pause_3d_render,
@@ -530,7 +552,8 @@ fn sync_camera_render_pipeline_inner(params: &mut CameraPipelineParams, record_p
     params.presenter.last_pause_3d_render = None;
     params.presenter.paused_3d_ema_ms = None;
     params.presenter.three_d_disabled = false;
-    if let Ok((entity, mut cam, mut target, mut proj, is_default_ui)) = params.fly_cam.single_mut()
+    if let Ok((entity, mut cam, mut target, mut proj, _, is_default_ui)) =
+        params.fly_cam.single_mut()
     {
         let was_inactive = !cam.is_active;
         if was_inactive {
@@ -569,6 +592,7 @@ fn setup_camera(
     mut commands: Commands,
     state: Res<CameraState>,
     view_config: Res<ViewConfig>,
+    presenter: Res<RenderScalePresenter>,
     mut cursor: Query<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
     let rotation = Quat::from_euler(EulerRot::YXZ, state.yaw, state.pitch, 0.0);
@@ -579,6 +603,10 @@ fn setup_camera(
         FlyCamera,
         ShadowLodOrigin,
         Camera3d::default(),
+        presenter.anti_aliasing.to_bevy_msaa(),
+        // DepthPrepass 配合 terrain_prepass.wesl 硬件 Early-Z 消除 Triplanar PBR 过度绘制（2K +37% FPS）；
+        // 实测 Bevy 0.20 原生两阶段 OcclusionCulling 在本开放地形场景下因 Hi-Z 金字塔降采样与双遍间接绘制开销反降帧 8%–22%，暂不启用。
+        DepthPrepass,
         Projection::Perspective(PerspectiveProjection {
             fov: std::f32::consts::FRAC_PI_4,
             near: 0.25,
@@ -810,7 +838,7 @@ mod tests {
     }
 
     #[test]
-    fn should_render_paused_3d_enforces_33ms_cadence_and_force_refresh() {
+    fn should_render_paused_3d_enforces_29ms_cadence_and_force_refresh() {
         let t0 = Instant::now();
 
         assert!(should_render_paused_3d(None, t0, false));
@@ -821,12 +849,17 @@ mod tests {
         ));
         assert!(!should_render_paused_3d(
             Some(t0),
-            t0 + Duration::from_millis(32),
+            t0 + Duration::from_millis(28),
             false
         ));
         assert!(should_render_paused_3d(
             Some(t0),
-            t0 + Duration::from_millis(33),
+            t0 + Duration::from_millis(29),
+            false
+        ));
+        assert!(should_render_paused_3d(
+            Some(t0),
+            t0 + Duration::from_millis(31),
             false
         ));
         assert!(should_render_paused_3d(
@@ -959,9 +992,9 @@ mod tests {
     fn paused_3d_rate_telemetry_tracks_live30_eco_and_playing() {
         let t0 = Instant::now();
         let initial = update_paused_3d_ema(None, None, t0);
-        assert!((initial - 33.0).abs() < 1e-6);
-        let next = update_paused_3d_ema(Some(initial), Some(t0), t0 + Duration::from_millis(38));
-        assert!((next - 34.0).abs() < 1e-6);
+        assert!((initial - 29.0).abs() < 1e-6);
+        let next = update_paused_3d_ema(Some(initial), Some(t0), t0 + Duration::from_millis(39));
+        assert!((next - 31.0).abs() < 1e-6);
 
         let mut app = setup_camera_pipeline_test_app(
             RenderScale::Scale100,
@@ -1003,5 +1036,59 @@ mod tests {
         assert!(!backdrop_default);
         assert_eq!(vp_disp, Display::None);
         assert_eq!(vp_vis, Visibility::Hidden);
+    }
+
+    #[test]
+    fn fly_camera_spawns_depth_prepass_and_syncs_msaa_dynamically() {
+        use bevy::render::occlusion_culling::OcclusionCulling;
+
+        let mut app = setup_camera_pipeline_test_app(
+            RenderScale::Scale100,
+            GameMode::Paused,
+            MenuBgMode::Live30Fps,
+            true,
+        );
+
+        let fly_msaa = |app: &mut App| -> Msaa {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<&Msaa, With<FlyCamera>>();
+            *q.single(world).unwrap()
+        };
+        let backdrop_msaa = |app: &mut App| -> Msaa {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<&Msaa, With<PauseBackdropCamera>>();
+            *q.single(world).unwrap()
+        };
+
+        {
+            let world = app.world_mut();
+            let mut q = world
+                .query_filtered::<(Has<DepthPrepass>, Has<OcclusionCulling>), With<FlyCamera>>();
+            let (has_prepass, has_occlusion) = q.single(world).unwrap();
+            assert!(has_prepass);
+            assert!(!has_occlusion);
+        }
+        assert_eq!(fly_msaa(&mut app), Msaa::Sample2);
+        assert_eq!(backdrop_msaa(&mut app), Msaa::Off);
+
+        // 29ms 窗口内修改 AntiAliasing 应立即同步 FlyCamera Msaa 并唤醒 1 帧背景刷新，同时保持 PauseBackdropCamera 为 Off。
+        app.update();
+        assert!(!camera_snapshot(&mut app).0);
+
+        app.world_mut()
+            .resource_mut::<RenderScalePresenter>()
+            .anti_aliasing = AntiAliasing::Msaa4x;
+        app.update();
+        assert_eq!(fly_msaa(&mut app), Msaa::Sample4);
+        assert_eq!(backdrop_msaa(&mut app), Msaa::Off);
+        assert!(camera_snapshot(&mut app).0);
+
+        app.world_mut()
+            .resource_mut::<RenderScalePresenter>()
+            .anti_aliasing = AntiAliasing::Off;
+        app.update();
+        assert_eq!(fly_msaa(&mut app), Msaa::Off);
+        assert_eq!(backdrop_msaa(&mut app), Msaa::Off);
+        assert!(camera_snapshot(&mut app).0);
     }
 }

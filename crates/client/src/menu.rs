@@ -19,8 +19,8 @@ use crate::camera::{
 use crate::inventory_ui::{PlayerInventory, set_play_mode};
 use crate::player::PlayerState;
 use crate::settings::{
-    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, DisplayMode, RenderScale, SettingsState,
-    TimeOfDay, TimePreset, apply_display_mode_toggle, current_monitor_physical_size,
+    AntiAliasing, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, DisplayMode, RenderScale,
+    SettingsState, TimeOfDay, TimePreset, apply_display_mode_toggle, current_monitor_physical_size,
     display_mode_from_window, format_render_scale_label,
 };
 use crate::world_sync::StreamerHost;
@@ -346,6 +346,7 @@ pub(crate) enum MenuAction {
     TogglePlayMode,
     ToggleDisplayMode,
     CycleRenderScale,
+    CycleAntiAliasing,
     ToggleVsync,
     ToggleMenuBg,
     SensitivityDown,
@@ -378,6 +379,7 @@ enum MenuTextSlot {
     PlayMode,
     DisplayMode,
     RenderScale,
+    AntiAliasing,
     Vsync,
     MenuBg,
     Sensitivity,
@@ -443,6 +445,9 @@ fn spawn_pause_menu(
     let cur_scale = render_scale
         .as_deref()
         .map_or(RenderScale::Scale100, |p| p.scale);
+    let cur_aa = render_scale
+        .as_deref()
+        .map_or(AntiAliasing::default(), |p| p.anti_aliasing);
     let (vsync_on, initially_unfocused, init_display, init_scale_label) = match primary.single() {
         Ok(w) => {
             let mode = display_mode_from_window(w);
@@ -613,7 +618,7 @@ fn spawn_pause_menu(
                         },
                         flex_direction: FlexDirection::Column,
                         align_items: AlignItems::Stretch,
-                        row_gap: Val::Px(7.0),
+                        row_gap: Val::Px(6.0),
                         ..default()
                     },
                 ))
@@ -626,7 +631,7 @@ fn spawn_pause_menu(
                                 flex_direction: FlexDirection::Row,
                                 justify_content: JustifyContent::SpaceBetween,
                                 align_items: AlignItems::Center,
-                                padding: UiRect::axes(Val::Px(12.0), Val::Px(7.0)),
+                                padding: UiRect::axes(Val::Px(12.0), Val::Px(6.0)),
                                 border_radius: BorderRadius::all(Val::Px(6.0)),
                                 ..default()
                             },
@@ -666,6 +671,17 @@ fn spawn_pause_menu(
                             MenuAction::CycleRenderScale,
                             Val::Px(176.0),
                             MenuTextSlot::RenderScale,
+                        );
+                    });
+
+                    // Anti-Aliasing row
+                    spawn_setting_row(settings, "Anti-Aliasing", |row| {
+                        spawn_compact_button(
+                            row,
+                            cur_aa.label(),
+                            MenuAction::CycleAntiAliasing,
+                            Val::Px(120.0),
+                            MenuTextSlot::AntiAliasing,
                         );
                     });
 
@@ -885,7 +901,7 @@ fn spawn_setting_row(
                 flex_direction: FlexDirection::Row,
                 justify_content: JustifyContent::SpaceBetween,
                 align_items: AlignItems::Center,
-                padding: UiRect::axes(Val::Px(12.0), Val::Px(7.0)),
+                padding: UiRect::axes(Val::Px(12.0), Val::Px(6.0)),
                 border_radius: BorderRadius::all(Val::Px(6.0)),
                 ..default()
             },
@@ -981,6 +997,7 @@ const fn menu_action_visible(
             MenuAction::TogglePlayMode
             | MenuAction::ToggleDisplayMode
             | MenuAction::CycleRenderScale
+            | MenuAction::CycleAntiAliasing
             | MenuAction::ToggleVsync
             | MenuAction::ToggleMenuBg
             | MenuAction::SensitivityDown
@@ -994,6 +1011,7 @@ const fn menu_action_visible(
             MenuAction::TogglePlayMode => has_active_world,
             MenuAction::ToggleDisplayMode
             | MenuAction::CycleRenderScale
+            | MenuAction::CycleAntiAliasing
             | MenuAction::ToggleVsync
             | MenuAction::ToggleMenuBg
             | MenuAction::SensitivityDown
@@ -1204,6 +1222,9 @@ fn sync_menu_runtime(
     let cur_scale = render_scale
         .as_deref()
         .map_or(RenderScale::Scale100, |p| p.scale);
+    let cur_aa = render_scale
+        .as_deref()
+        .map_or(AntiAliasing::default(), |p| p.anti_aliasing);
     let time_preset = time_of_day.as_deref().map_or(TimePreset::Day, |t| t.0);
     if let Ok((window, mut cursor_options)) = primary.single_mut() {
         apply_cursor_lock(&mut cursor_options, should_lock);
@@ -1219,6 +1240,7 @@ fn sync_menu_runtime(
             display_mode,
             cur_scale,
             &scale_label,
+            cur_aa,
             window.present_mode == PresentMode::AutoVsync,
             time_preset,
             visual_left_held,
@@ -1320,6 +1342,27 @@ fn apply_menu_action(
             }
             persist_non_display_setting = true;
         }
+        (Some(UiPage::Settings), MenuAction::CycleAntiAliasing) => {
+            let cur_aa = targets
+                .render_scale
+                .as_deref()
+                .map(|p| p.anti_aliasing)
+                .or_else(|| {
+                    targets
+                        .settings
+                        .as_deref()
+                        .map(|s| s.settings.anti_aliasing)
+                })
+                .unwrap_or_default();
+            let next_aa = cur_aa.next();
+            if let Some(presenter) = targets.render_scale.as_deref_mut() {
+                presenter.anti_aliasing = next_aa;
+            }
+            if let Some(state) = targets.settings.as_deref_mut() {
+                state.settings.anti_aliasing = next_aa;
+            }
+            persist_non_display_setting = true;
+        }
         (Some(UiPage::Settings), MenuAction::ToggleVsync) => {
             if let Ok((mut window, _, _)) = targets.primary.single_mut() {
                 window.present_mode = if window.present_mode == PresentMode::AutoVsync {
@@ -1395,6 +1438,7 @@ fn sync_menu_ui(
     display_mode: DisplayMode,
     render_scale: RenderScale,
     render_scale_label: &str,
+    anti_aliasing: AntiAliasing,
     vsync_on: bool,
     time_preset: TimePreset,
     left_held: bool,
@@ -1447,6 +1491,9 @@ fn sync_menu_ui(
             MenuAction::TogglePlayMode if play_mode == PlayMode::Creative => ButtonTone::Accent,
             MenuAction::ToggleDisplayMode if is_borderless => ButtonTone::Accent,
             MenuAction::CycleRenderScale if render_scale != RenderScale::Scale100 => {
+                ButtonTone::Accent
+            }
+            MenuAction::CycleAntiAliasing if anti_aliasing != AntiAliasing::Off => {
                 ButtonTone::Accent
             }
             MenuAction::ToggleVsync if vsync_on => ButtonTone::Accent,
@@ -1511,6 +1558,9 @@ fn sync_menu_ui(
                 if color.0 != TEXT_PRIMARY {
                     color.0 = TEXT_PRIMARY;
                 }
+            }
+            MenuTextSlot::AntiAliasing if active_page == Some(UiPage::Settings) => {
+                set_text(&mut text, anti_aliasing.label());
             }
             MenuTextSlot::Vsync if active_page == Some(UiPage::Settings) => {
                 set_text(&mut text, if vsync_on { "ON" } else { "OFF" });
@@ -2177,6 +2227,14 @@ mod tests {
             );
     }
 
+    fn advance_within_pause_3d_window(app: &mut App) {
+        // 刷新时间戳消除 debug UI 布局与并行测试线程调度的墙钟抖动，确保次帧落在 29ms 节流窗口内。
+        let mut presenter = app.world_mut().resource_mut::<RenderScalePresenter>();
+        assert!(presenter.last_pause_3d_render.is_some());
+        presenter.last_pause_3d_render = Some(std::time::Instant::now());
+        app.update();
+    }
+
     fn assert_single_active_ui_camera(
         app: &mut App,
         expect_fly_active: bool,
@@ -2260,8 +2318,8 @@ mod tests {
         app.insert_resource(SharedRenderTelemetry(Arc::new(RenderTelemetry::default())));
         app.add_plugins(HudPlugin { enabled: true });
         attach_ui_target_propagation(&mut app);
-        // 触发 HudPlugin Startup 与 PostUpdate UI 目标相机传播（第 2 帧仍在 33ms 窗口内，3D 相机静默）。
-        app.update();
+        // 触发 HudPlugin Startup 与 PostUpdate UI 目标相机传播（第 2 帧仍在 29ms 窗口内，3D 相机静默）。
+        advance_within_pause_3d_window(&mut app);
 
         // 1. 冷启动默认：Paused + Live30Fps -> PauseBackdropCamera 为唯一默认 UI 相机，focused 33ms (w=T)，unfocused 33ms (w=F)。
         {
@@ -2378,12 +2436,12 @@ mod tests {
         );
         assert_single_active_ui_camera(&mut app, true, true);
 
-        // 33ms 窗口内的下一帧：FlyCamera 静默，UI 相机继续全速呈现；点击 ViewDistance 立即唤醒 1 帧刷新。
-        app.update();
+        // 29ms 窗口内的下一帧：FlyCamera 静默，UI 相机继续全速呈现；点击 ViewDistance 立即唤醒 1 帧刷新。
+        advance_within_pause_3d_window(&mut app);
         assert_single_active_ui_camera(&mut app, false, true);
         click_menu_button(&mut app, MenuAction::ViewDistance(1));
         assert_single_active_ui_camera(&mut app, true, true);
-        app.update();
+        advance_within_pause_3d_window(&mut app);
         assert_single_active_ui_camera(&mut app, false, true);
 
         // 6. 失焦时保持当前背景模式对应的 unfocused 33ms (w=F)。
@@ -2486,9 +2544,9 @@ mod tests {
             assert_eq!(overlay_cam, Some(backdrop_entity));
         };
 
-        // 1. Paused(Live30Fps) @ 75% (1280x720 -> 960x540)：首帧激活 3D，随后 33ms 窗口内 3D 休眠而离屏视口保持可见
+        // 1. Paused(Live30Fps) @ 75% (1280x720 -> 960x540)：首帧激活 3D，随后 29ms 窗口内 3D 休眠而离屏视口保持可见
         assert_scaled_state(&mut app, true, true, (960, 540));
-        app.update();
+        advance_within_pause_3d_window(&mut app);
         assert_scaled_state(&mut app, false, true, (960, 540));
 
         // 2. Playing @ 75%
@@ -2607,6 +2665,42 @@ mod tests {
             slot_text(&mut app, MenuTextSlot::RenderScale),
             ("100% (2560x1440)".to_owned(), TEXT_PRIMARY)
         );
+        assert_eq!(slot_text(&mut app, MenuTextSlot::AntiAliasing).0, "MSAA 2x");
+
+        // 点击 Anti-Aliasing（MSAA 2x -> MSAA 4x -> Off -> MSAA 2x），同步 FlyCamera Msaa 并落盘 settings.toml。
+        click_menu_button(&mut app, MenuAction::CycleAntiAliasing);
+        assert_eq!(slot_text(&mut app, MenuTextSlot::AntiAliasing).0, "MSAA 4x");
+        assert_eq!(
+            app.world().resource::<RenderScalePresenter>().anti_aliasing,
+            AntiAliasing::Msaa4x
+        );
+        assert_eq!(
+            UserSettings::load_or_default(saves_dir.path()).anti_aliasing,
+            AntiAliasing::Msaa4x
+        );
+        assert_eq!(
+            *app.world_mut()
+                .query_filtered::<&bevy::render::view::Msaa, With<FlyCamera>>()
+                .single(app.world())
+                .unwrap(),
+            bevy::render::view::Msaa::Sample4
+        );
+        click_menu_button(&mut app, MenuAction::CycleAntiAliasing);
+        assert_eq!(slot_text(&mut app, MenuTextSlot::AntiAliasing).0, "Off");
+        assert_eq!(
+            *app.world_mut()
+                .query_filtered::<&bevy::render::view::Msaa, With<FlyCamera>>()
+                .single(app.world())
+                .unwrap(),
+            bevy::render::view::Msaa::Off
+        );
+        assert_eq!(
+            *app.world_mut()
+                .query_filtered::<&bevy::render::view::Msaa, With<PauseBackdropCamera>>()
+                .single(app.world())
+                .unwrap(),
+            bevy::render::view::Msaa::Off
+        );
 
         // Borderless 下点击 Render Scale（100% -> 85% -> 75% -> 50%），实时更新并落盘 settings.toml。
         click_menu_button(&mut app, MenuAction::CycleRenderScale);
@@ -2664,6 +2758,7 @@ mod tests {
         );
 
         assert_eq!(slot_text(&mut app, MenuTextSlot::TimePreset).0, "Day");
+        click_menu_button(&mut app, MenuAction::CycleAntiAliasing);
         click_menu_button(&mut app, MenuAction::ToggleVsync);
         click_menu_button(&mut app, MenuAction::ToggleMenuBg);
         click_menu_button(&mut app, MenuAction::SensitivityUp);
@@ -2675,6 +2770,7 @@ mod tests {
         let final_saved = UserSettings::load_or_default(saves_dir.path());
         assert_eq!(final_saved.display_mode, DisplayMode::Windowed);
         assert_eq!(final_saved.render_scale, RenderScale::Scale100);
+        assert_eq!(final_saved.anti_aliasing, AntiAliasing::Msaa2x);
         assert_eq!(
             (final_saved.window_width, final_saved.window_height),
             (1600, 900)

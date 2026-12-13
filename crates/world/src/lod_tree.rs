@@ -8,7 +8,6 @@ use crate::{
     lod::{LodCoord, MAX_LOD_LEVEL},
 };
 
-const DIRTY_NODE_WEIGHT: f32 = 1.75;
 const TERRAIN_BAND_MIN_Y_M: f32 = -128.0;
 const TERRAIN_BAND_MAX_Y_M: f32 = 255.0;
 
@@ -561,8 +560,7 @@ fn node_should_split<F: Fn(LodCoord) -> bool>(
     }
     let d_min = d_min_raw.max(0.5);
     let step_m = VOXEL_SIZE_METERS * (1_u32 << node.level) as f32;
-    let dirty_weight = if is_dirty { DIRTY_NODE_WEIGHT } else { 1.0 };
-    let sse_px = (step_m * dirty_weight * ctx.focal_px) / d_min;
+    let sse_px = (step_m * ctx.focal_px) / d_min;
     if ctx.use_hysteresis && was_split {
         sse_px >= ctx.tau_merge
     } else {
@@ -931,10 +929,10 @@ mod tests {
     }
 
     #[test]
-    fn dirty_chunks_receive_175x_sse_weight_for_higher_detail_at_distance() {
-        // 节点 L1(0, 0, -7) 在 z ∈ [-224, -192]。距相机 z=8 为 d = 200m -> 对干净节点 sse ≈ 4.35 < 5.75（保持 L1）；
-        // 若该节点含脏块则加权 1.75x => sse ≈ 7.60 > 5.75（细分为 L0）！
-        let target_l1 = LodCoord::new(1, ChunkCoord::new(0, 0, -7));
+    fn dirty_chunks_use_uniform_1x_sse_and_bypass_terrain_band_pruning() {
+        // (a) 地形带 [-128m, +255m] 内：节点 L1(0, 0, -7) 在 z ∈ [-224, -192]，距相机 z=8 为 d=200m；
+        // 无论干净还是含脏块均按统一 1.0x SSE (≈ 4.35 < 7.0) 保持 L1；近距节点也遵循同一 1.0x 阈值。
+        let far_l1 = LodCoord::new(1, ChunkCoord::new(0, 0, -7));
         let view = LodViewParams {
             camera_pos: [8.0, 16.0, 8.0],
             camera_forward: [0.0, 0.0, -1.0],
@@ -948,23 +946,70 @@ mod tests {
 
         let mut clean_tree = LodTree::default();
         clean_tree.update(view, |_| false, false);
-        assert!(
-            clean_tree.is_desired(target_l1),
-            "168m 处干净节点应停留在 L1"
-        );
+        assert!(clean_tree.is_desired(far_l1), "200m 处干净节点应停留在 L1");
 
         let mut dirty_tree = LodTree::default();
         dirty_tree.update(
             view,
-            |coord| target_l1.has_ancestor(coord) || coord == target_l1,
+            |coord| far_l1.has_ancestor(coord) || coord == far_l1,
             false,
         );
+        assert_strict_partition(&dirty_tree);
         assert!(
-            !dirty_tree.is_desired(target_l1),
-            "168m 处含脏块节点经 1.75x 加权后必须继续细分"
+            dirty_tree.is_desired(far_l1),
+            "200m 处含脏块节点应与干净节点使用相同 1.0x SSE 阈值停留在 L1"
         );
-        for child in target_l1.children() {
-            assert!(dirty_tree.is_desired(child));
-        }
+        assert_eq!(clean_tree.desired(), dirty_tree.desired());
+
+        // (b) 地形带外（y > +255m 高空塔楼 & y < -128m 深岩矿井）含脏块时必须绕过带外裁剪并继续细分。
+        let sky_view = LodViewParams {
+            camera_pos: [8.0, 220.0, 8.0],
+            camera_forward: [0.0, 1.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: 4,
+            min_l0_radius_m: 32.0,
+            quality: LodQuality::Medium,
+            root_radius: 8,
+        };
+        let sky_l4 = LodCoord::new(4, ChunkCoord::new(0, 1, 0)); // y ∈ [256, 512)
+        let sky_l3 = LodCoord::new(3, ChunkCoord::new(0, 2, 0)); // y ∈ [256, 384)
+        let mut clean_sky = LodTree::default();
+        clean_sky.update(sky_view, |_| false, false);
+        assert_strict_partition(&clean_sky);
+        assert!(
+            clean_sky.is_desired(sky_l4),
+            "高空带外无脏块 L4(0,1,0) 应被地形带裁剪停留在 L4"
+        );
+
+        let mut dirty_sky = LodTree::default();
+        dirty_sky.update(
+            sky_view,
+            |c| c == sky_l4 || c == sky_l3 || sky_l3.has_ancestor(c),
+            false,
+        );
+        assert_strict_partition(&dirty_sky);
+        assert!(
+            !dirty_sky.is_desired(sky_l4) && !dirty_sky.is_desired(sky_l3),
+            "高空带外含脏块节点必须绕过地形带裁剪并继续细分"
+        );
+
+        let deep_l3 = LodCoord::new(3, ChunkCoord::new(0, -2, 0)); // y ∈ [-256, -128)
+        let deep_l2 = LodCoord::new(2, ChunkCoord::new(0, -3, 0));
+        let mut clean_deep = LodTree::default();
+        clean_deep.update(view, |_| false, false);
+        assert!(clean_deep.is_desired(deep_l3));
+
+        let mut dirty_deep = LodTree::default();
+        dirty_deep.update(
+            view,
+            |c| c == deep_l3 || c == deep_l2 || deep_l2.has_ancestor(c),
+            false,
+        );
+        assert_strict_partition(&dirty_deep);
+        assert!(
+            !dirty_deep.is_desired(deep_l3),
+            "深岩带外含脏块节点必须绕过地形带裁剪并继续细分"
+        );
     }
 }

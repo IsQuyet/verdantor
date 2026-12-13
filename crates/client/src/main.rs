@@ -49,8 +49,8 @@ use crate::player::PlayerPlugin;
 use crate::player::PlayerState;
 use crate::radial_ui::RadialUiPlugin;
 use crate::settings::{
-    DisplayMode, RenderScale, SettingsPlugin, TimeOfDay, TimePreset, UserSettings,
-    parse_render_scale_arg, parse_resolution_arg,
+    AntiAliasing, DisplayMode, RenderScale, SettingsPlugin, TimeOfDay, TimePreset, UserSettings,
+    parse_anti_aliasing_arg, parse_render_scale_arg, parse_resolution_arg,
 };
 use crate::title::{BaseContentRegistry, SavesRoot, TitlePlugin};
 use crate::world_sync::WorldSyncPlugin;
@@ -70,6 +70,7 @@ struct CliOptions {
     vsync: Option<bool>,
     resolution: Option<(u32, u32)>,
     render_scale: Option<RenderScale>,
+    anti_aliasing: Option<AntiAliasing>,
 }
 
 fn parse_args() -> Result<Option<CliOptions>, String> {
@@ -95,6 +96,7 @@ where
     let mut vsync = None;
     let mut resolution = None;
     let mut render_scale = None;
+    let mut anti_aliasing = None;
 
     let mut args = args.into_iter();
     while let Some(raw) = args.next() {
@@ -103,7 +105,7 @@ where
             "--help" | "-h" => {
                 println!(
                     "Verdantor 体素地形客户端\n\
-                     用法: verdantor [--saves-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--no-hud] [--bench-scene | --bench-edit | --bench-persist] [--speed <mps>]\n\
+                     用法: verdantor [--saves-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--aa <off|2x|4x>] [--no-hud] [--bench-scene | --bench-edit | --bench-persist] [--speed <mps>]\n\
                      --saves-dir <dir>    覆盖多世界存档根目录（默认 ./saves）\n\
                      --pack <dir>         覆盖官方内容包目录（默认查找 ./packs/core，不存在则回退内嵌核心包）\n\
                      --texture-size <px>  覆盖 PBR Texture2DArray 贴图边长（像素，默认自适应贴图尺寸，上限 1024）\n\
@@ -113,6 +115,7 @@ where
                      --vsync <on|off>     垂直同步开关（交互默认 on，--bench-* 默认 off）\n\
                      --resolution <WxH>   覆盖窗口物理分辨率（例如 1280x720、1920x1080、2560x1440；交互与基准均生效）\n\
                      --render-scale <pct> 覆盖 3D 渲染缩放比例（50 | 75 | 85 | 100，支持 % 后缀；交互与基准均生效）\n\
+                     --aa <off|2x|4x>     覆盖 3D 抗锯齿模式（off | 2x | 4x，默认 2x；交互与基准均生效）\n\
                      --no-hud             启动时默认隐藏调试 HUD（仍可按 F3 切换显隐）\n\
                      --bench-scene        运行固定路线真实 GPU 基准并输出结构化报告\n\
                      --bench-edit         运行真机 GPU 编辑端到端延迟与砖墙合批基准\n\
@@ -174,6 +177,12 @@ where
                     return Err("--render-scale 缺少缩放参数（应为 50、75、85 或 100）".to_owned());
                 };
                 render_scale = Some(parse_render_scale_arg(val.as_ref())?);
+            }
+            "--aa" => {
+                let Some(val) = args.next() else {
+                    return Err("--aa 缺少抗锯齿参数（应为 off、2x 或 4x）".to_owned());
+                };
+                anti_aliasing = Some(parse_anti_aliasing_arg(val.as_ref())?);
             }
             "--bench-scene" => {
                 bench_scene = true;
@@ -264,6 +273,7 @@ where
         vsync,
         resolution,
         render_scale,
+        anti_aliasing,
     }))
 }
 
@@ -502,6 +512,7 @@ fn resolve_interactive_startup(
         window_width: target_w,
         window_height: target_h,
         render_scale: opts.render_scale.unwrap_or(disk.render_scale),
+        anti_aliasing: opts.anti_aliasing.unwrap_or(disk.anti_aliasing),
         vsync: effective_vsync,
         menu_bg_mode: disk.menu_bg_mode,
         sensitivity_scale: disk.sensitivity_scale,
@@ -588,6 +599,7 @@ fn main() -> ExitCode {
         lod_max,
         lod_quality,
         render_scale,
+        anti_aliasing,
         time_preset,
         present_mode,
         window_mode,
@@ -600,6 +612,7 @@ fn main() -> ExitCode {
         let lod_max = opts.lod_max.unwrap_or(MAX_LOD_LEVEL);
         let lod_quality = opts.lod_quality.unwrap_or(LodQuality::Medium);
         let render_scale = opts.render_scale.unwrap_or_default();
+        let anti_aliasing = opts.anti_aliasing.unwrap_or_default();
         let present_mode = resolve_present_mode(opts.vsync, true);
         let (bench_w, bench_h) = opts.resolution.unwrap_or((1280, 720));
         let resolution = WindowResolution::new(bench_w, bench_h).with_scale_factor_override(1.0);
@@ -608,6 +621,7 @@ fn main() -> ExitCode {
             lod_max,
             lod_quality,
             render_scale,
+            anti_aliasing,
             TimePreset::Day,
             present_mode,
             WindowMode::Windowed,
@@ -628,12 +642,14 @@ fn main() -> ExitCode {
             interactive_winit_settings(GameMode::Title, resolved.effective.menu_bg_mode);
         let lod_quality = resolved.effective.lod_quality;
         let render_scale = resolved.effective.render_scale;
+        let anti_aliasing = resolved.effective.anti_aliasing;
         let time_preset = resolved.effective.time_preset;
         (
             Some(resolved.effective),
             resolved.view_lod_max,
             lod_quality,
             render_scale,
+            anti_aliasing,
             time_preset,
             resolved.present_mode,
             resolved.window_mode,
@@ -666,7 +682,7 @@ fn main() -> ExitCode {
         ..default()
     }))
     .insert_resource(winit_settings)
-    .insert_resource(RenderScalePresenter::new(render_scale))
+    .insert_resource(RenderScalePresenter::new(render_scale).with_anti_aliasing(anti_aliasing))
     .insert_resource(TimeOfDay(time_preset))
     .insert_resource(ClearColor(DAY_SKY_COLOR))
     .insert_resource(GlobalAmbientLight {
@@ -906,6 +922,23 @@ mod tests {
             );
         }
         assert!(parse_args_from(["--render-scale"]).is_err());
+
+        // --aa 解析合法与非法用例。
+        for (arg, expected) in [
+            ("off", AntiAliasing::Off),
+            ("OFF", AntiAliasing::Off),
+            ("2x", AntiAliasing::Msaa2x),
+            ("msaa2x", AntiAliasing::Msaa2x),
+            ("msaa_2x", AntiAliasing::Msaa2x),
+            ("4x", AntiAliasing::Msaa4x),
+            ("msaa4x", AntiAliasing::Msaa4x),
+            ("MSAA_4X", AntiAliasing::Msaa4x),
+        ] {
+            let parsed = parse_args_from(["--aa", arg]).unwrap().unwrap();
+            assert_eq!(parsed.anti_aliasing, Some(expected));
+        }
+        assert!(parse_args_from(["--aa"]).is_err());
+        assert!(parse_args_from(["--aa", "8x"]).is_err());
     }
 
     #[test]
@@ -915,6 +948,7 @@ mod tests {
             window_width: 1600,
             window_height: 900,
             render_scale: RenderScale::Scale85,
+            anti_aliasing: AntiAliasing::Msaa4x,
             vsync: false,
             menu_bg_mode: MenuBgMode::EcoOff,
             sensitivity_scale: 1.5,
@@ -941,6 +975,8 @@ mod tests {
             "2560X1334",
             "--render-scale",
             "75%",
+            "--aa",
+            "off",
             "--vsync",
             "on",
             "--lod-max",
@@ -953,6 +989,7 @@ mod tests {
         let overridden = resolve_interactive_startup(&with_cli, &disk);
         assert_eq!(overridden.effective.display_mode, DisplayMode::Windowed);
         assert_eq!(overridden.effective.render_scale, RenderScale::Scale75);
+        assert_eq!(overridden.effective.anti_aliasing, AntiAliasing::Off);
         assert_eq!(
             (
                 overridden.effective.window_width,
