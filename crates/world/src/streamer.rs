@@ -138,10 +138,9 @@ impl WorldStreamer {
     #[must_use]
     pub fn new(generator: TerrainGenerator, config: StreamerConfig) -> Self {
         let (done_tx, done_rx) = mpsc::channel();
-        let content = ContentRegistry::builtin_core_arc();
         Self {
             generator,
-            content: Arc::clone(&content),
+            content: ContentRegistry::builtin_core_arc(),
             config: StreamerConfig {
                 max_in_flight_gen: config.max_in_flight_gen.max(1),
                 max_in_flight_mesh: config.max_in_flight_mesh.max(1),
@@ -176,7 +175,7 @@ impl WorldStreamer {
             collider: WorldCollider::new(),
             dropped_colliders: Vec::new(),
             empty_geometry: Arc::new(SurfaceGeometry::default()),
-            lod_overlay: LodOverlay::new(content),
+            lod_overlay: LodOverlay::default(),
             done_tx,
             done_rx,
         }
@@ -199,7 +198,6 @@ impl WorldStreamer {
     /// 绑定当前世界的内容注册表（用于自定义/重绑调色板的自发光光照查表）。
     #[must_use]
     pub fn with_content(mut self, content: Arc<ContentRegistry>) -> Self {
-        self.lod_overlay.set_content(Arc::clone(&content));
         self.content = content;
         if !self.chunks.is_empty() {
             let mut dirty = Vec::with_capacity(self.chunks.len());

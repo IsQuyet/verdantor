@@ -24,7 +24,7 @@ pub(crate) const NIGHT_PHASE: f32 = 0.00;
 pub(crate) const DAY_CYCLE_SECONDS: f32 = 720.0;
 
 pub(crate) const DAY_SKY_COLOR: Color = Color::srgb(0.54, 0.73, 0.90);
-pub(crate) const NIGHT_SKY_COLOR: Color = Color::srgb(0.042, 0.060, 0.130);
+pub(crate) const NIGHT_SKY_COLOR: Color = Color::srgb(0.03, 0.04, 0.09);
 const HANDHELD_MAX_INTENSITY_LUMENS: f32 = 320_000.0;
 const PHASE_SYNC_EPSILON: f32 = 1e-4;
 
@@ -32,7 +32,7 @@ const PHASE_SYNC_EPSILON: f32 = 1e-4;
 ///
 /// # Why / Purpose
 /// 将太阳/月亮连续天文轨迹、天空/远雾/地表天光环境插值与手持自发光光源从 `main.rs` 抽离到独立模块，
-/// 消除 `Day <-> Night` 瞬切闪烁，并修复夜间“远山有月光、近景却死黑”的天光断层。
+/// 消除 `Day <-> Night` 瞬切闪烁并支持可暂停的连续日夜推进。
 ///
 /// # Requires / Pitfalls
 /// - 依赖 `PauseMenuState` 判断是否处于 `Playing`；在 `Paused` / `Title` 界面自动冻结昼夜流逝。
@@ -144,7 +144,7 @@ struct LightingKeyframe {
     cave_ambient: Vec4,
 }
 
-const NIGHT_LIGHT_COLOR: Color = Color::srgb(0.60, 0.74, 1.0);
+const NIGHT_LIGHT_COLOR: Color = Color::srgb(0.55, 0.68, 1.0);
 const NOON_LIGHT_COLOR: Color = Color::srgb(1.0, 0.97, 0.92);
 
 const KEYFRAMES: &[LightingKeyframe] = &[
@@ -157,9 +157,9 @@ const KEYFRAMES: &[LightingKeyframe] = &[
     },
     LightingKeyframe {
         phase: 0.17,
-        sky_color: Color::srgb(0.055, 0.078, 0.165),
-        light_color: Color::srgb(0.64, 0.74, 1.0),
-        sky_ambient: Vec4::new(0.078, 0.102, 0.172, 0.20),
+        sky_color: Color::srgb(0.04, 0.055, 0.12),
+        light_color: Color::srgb(0.58, 0.70, 1.0),
+        sky_ambient: Vec4::new(0.042, 0.056, 0.100, 0.12),
         cave_ambient: NIGHT_CAVE_AMBIENT,
     },
     LightingKeyframe {
@@ -213,9 +213,9 @@ const KEYFRAMES: &[LightingKeyframe] = &[
     },
     LightingKeyframe {
         phase: 0.83,
-        sky_color: Color::srgb(0.055, 0.075, 0.160),
-        light_color: Color::srgb(0.64, 0.74, 1.0),
-        sky_ambient: Vec4::new(0.076, 0.098, 0.168, 0.19),
+        sky_color: Color::srgb(0.04, 0.055, 0.12),
+        light_color: Color::srgb(0.58, 0.70, 1.0),
+        sky_ambient: Vec4::new(0.042, 0.056, 0.100, 0.12),
         cave_ambient: NIGHT_CAVE_AMBIENT,
     },
     LightingKeyframe {
@@ -293,7 +293,7 @@ pub(crate) fn sample_lighting(phase: f32) -> LightingSample {
         let moon_fade = smoothstep(-0.14, -0.32, sun_sin);
         let moon_arc = ((-sun_sin - 0.14) / 0.86).clamp(0.0, 1.0);
         let moon_curve = moon_arc * (1.4 - 0.4 * moon_arc);
-        let moon_lux = (600.0 + 950.0 * moon_curve) * moon_fade;
+        let moon_lux = (400.0 + 700.0 * moon_curve) * moon_fade;
         let night_frac = ((p - SUNSET_PHASE).rem_euclid(1.0) / 0.50).clamp(0.0, 1.0);
         let pitch = -0.26 - 0.36 * moon_curve;
         let yaw = 0.85 + 3.00 * night_frac;
@@ -523,7 +523,7 @@ mod tests {
         assert!(wrap.sky_ambient.distance(midnight.sky_ambient) < 0.005);
 
         // 2. 日照峰值递进关系：Midnight < Dawn/Sunset < Morning < Noon。
-        assert!(midnight.illuminance >= 1_350.0 && midnight.illuminance <= 1_700.0);
+        assert!((midnight.illuminance - 1_100.0).abs() < 1.0);
         assert!(dawn.illuminance > midnight.illuminance && dawn.illuminance < noon.illuminance);
         assert!(morning.illuminance >= 9_000.0 && morning.illuminance < noon.illuminance);
         assert!(sunset.illuminance > midnight.illuminance && sunset.illuminance < noon.illuminance);
@@ -531,11 +531,13 @@ mod tests {
         assert_color_near(noon.sky_color, DAY_SKY_COLOR);
         assert_color_near(midnight.sky_color, NIGHT_SKY_COLOR);
 
-        // 3. 平衡夜空天光 vs 深洞穴底光（地表见月光轮廓，洞穴维持漆黑）。
+        // 3. 夜空天光略高于深洞穴底光，且保持各自配置基线。
         assert!(
-            midnight.sky_ambient.x > midnight.cave_ambient.x * 4.0
-                && midnight.sky_ambient.z > midnight.cave_ambient.z * 5.0
+            midnight.sky_ambient.x > midnight.cave_ambient.x
+                && midnight.sky_ambient.z > midnight.cave_ambient.z
         );
+        assert!(midnight.sky_ambient.distance(NIGHT_SKY_AMBIENT) < 1e-5);
+        assert!(midnight.cave_ambient.distance(NIGHT_CAVE_AMBIENT) < 1e-5);
         assert!(noon.sky_ambient.distance(DAY_SKY_AMBIENT) < 1e-5);
         assert!(noon.cave_ambient.distance(DAY_CAVE_AMBIENT) < 1e-5);
 
@@ -675,7 +677,7 @@ mod tests {
             let mut q = world.query_filtered::<&DirectionalLight, With<SunLight>>();
             q.single(world).unwrap().illuminance
         };
-        assert!((1_350.0..2_000.0).contains(&night_sun));
+        assert!((900.0..1_300.0).contains(&night_sun));
         assert_color_near(app.world().resource::<ClearColor>().0, NIGHT_SKY_COLOR);
     }
 }
