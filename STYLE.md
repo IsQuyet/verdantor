@@ -64,3 +64,15 @@ self_named_module_files = "warn"
 2. **Requires / Pitfalls**：前置依赖组件、顺序约束与误用陷阱（如缺少某组件会导致静默降级或帧画面异常）。
 3. **Performance Overhead / Tradeoffs**：显存、带宽、DrawCall 或 Pass 开销及其画质/帧率权衡。
 4. **High-level Mechanism**：核心机制与数据流向的几句话概括。
+
+## 7. 基准门禁与分层验证
+
+涉及渲染、流式、光照、构网或编辑热路径的改动，按两级基准执行；**常规门禁一律使用默认画质配置（`100%` 渲染比例、`MSAA 4x`、`2048m L0-L4 Medium`），严禁通过降档画质替代常规门禁**：
+
+1. **常规必跑门禁（固定 3 项）**：
+   - `verdantor --bench-scene`（默认无边框全屏 `BorderlessFullscreen`，校验真实开箱体验）
+   - `verdantor --bench-scene --resolution 1920x1080`（`1080p` 通用甜品标尺，与显示器无关）
+   - `verdantor --bench-edit`（校验硬砖/雕刻端到端 `< 16 ms`）
+2. **里程碑封版补跑**：`--bench-persist` 与 `--bench-scene --resolution 1280x720`（仅用于对齐 `AGENTS.md` 旧版 `v0` 720p 历史账本与更新 `LEDGER.md`）。
+3. **按需专项排查（非门禁）**：`--aa`、`--render-scale` 或 `cargo run --release -p world --example bench_world`，仅在触及对应模块或定向分析瓶颈时作为控制变量使用。
+4. **防抖动纪律**：`--release` 编译完成后先冷却 `5s` 再启动首项，相邻 GPU 基准间固定冷却 `5s`；若命中 Windows 后台失焦小核调度指纹（移动态 `installed` 异常暴跌），直接判无效并冷却重跑。

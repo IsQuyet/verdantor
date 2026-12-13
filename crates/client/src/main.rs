@@ -111,7 +111,7 @@ where
                      --lod-max <0..=4>    最大 LOD 层级（默认 4 = L0-L4 2048m，0 = M1 纯 L0）\n\
                      --lod-quality <tier> LOD 像素细分质量档位（low | med | high，默认 med）\n\
                      --vsync <on|off>     垂直同步开关（交互默认 on，--bench-* 默认 off）\n\
-                     --resolution <WxH>   覆盖窗口物理分辨率（例如 1280x720、1920x1080、2560x1440；交互与基准均生效）\n\
+                     --resolution <WxH>   指定窗口物理分辨率并切为 Windowed（例如 1920x1080、1280x720；省略时默认无边框全屏）\n\
                      --render-scale <pct> 覆盖 3D 渲染缩放比例（50 | 75 | 85 | 100，支持 % 后缀；交互与基准均生效）\n\
                      --aa <off|2x|4x>     覆盖 3D 抗锯齿模式（off | 2x | 4x，默认 4x；交互与基准均生效）\n\
                      --no-hud             启动时默认隐藏调试 HUD（仍可按 F3 切换显隐）\n\
@@ -320,6 +320,19 @@ struct ResolvedInteractiveStartup {
     window_visible: bool,
 }
 
+fn resolve_bench_window(resolution: Option<(u32, u32)>) -> (WindowMode, WindowResolution) {
+    match resolution {
+        Some((w, h)) => (
+            WindowMode::Windowed,
+            WindowResolution::new(w, h).with_scale_factor_override(1.0),
+        ),
+        None => (
+            WindowMode::BorderlessFullscreen(MonitorSelection::Primary),
+            WindowResolution::new(1280, 720),
+        ),
+    }
+}
+
 fn resolve_interactive_startup(
     opts: &CliOptions,
     disk: &UserSettings,
@@ -439,8 +452,7 @@ fn main() -> ExitCode {
         let render_scale = opts.render_scale.unwrap_or_default();
         let anti_aliasing = opts.anti_aliasing.unwrap_or_default();
         let present_mode = resolve_present_mode(opts.vsync, true);
-        let (bench_w, bench_h) = opts.resolution.unwrap_or((1280, 720));
-        let resolution = WindowResolution::new(bench_w, bench_h).with_scale_factor_override(1.0);
+        let (window_mode, resolution) = resolve_bench_window(opts.resolution);
         (
             None,
             lod_max,
@@ -449,7 +461,7 @@ fn main() -> ExitCode {
             anti_aliasing,
             TimeMode::Day,
             present_mode,
-            WindowMode::Windowed,
+            window_mode,
             resolution,
             WindowPosition::Automatic,
             true,
@@ -852,5 +864,19 @@ mod tests {
         let bench = winit_settings_for_start(true);
         assert_eq!(bench.focused_mode, UpdateMode::Continuous);
         assert_eq!(bench.unfocused_mode, UpdateMode::Continuous);
+
+        // --bench-* 省略 --resolution 时对齐默认无边框全屏；指定时按精确物理像素窗口运行。
+        let (default_mode, _) = resolve_bench_window(None);
+        assert_eq!(
+            default_mode,
+            WindowMode::BorderlessFullscreen(MonitorSelection::Primary)
+        );
+        let (custom_mode, custom_res) = resolve_bench_window(Some((1920, 1080)));
+        assert_eq!(custom_mode, WindowMode::Windowed);
+        assert_eq!(
+            (custom_res.physical_width(), custom_res.physical_height()),
+            (1920, 1080)
+        );
+        assert_eq!(custom_res.scale_factor_override(), Some(1.0));
     }
 }
