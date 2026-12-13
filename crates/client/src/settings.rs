@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bevy::app::{AppExit, OnAppExitSystems};
 use bevy::prelude::*;
@@ -541,7 +541,7 @@ pub(crate) struct SettingsState {
     pub(crate) startup_applied: bool,
     pending_windowed_restore: Option<((u32, u32), u8)>,
     last_observed_windowed_phys: Option<(u32, u32)>,
-    pending_resize_save_deadline: Option<Instant>,
+    pending_resize_save_deadline: Option<Duration>,
 }
 
 impl SettingsState {
@@ -799,11 +799,13 @@ fn reconcile_window_state(
 
 fn track_windowed_resize(
     mut settings: ResMut<SettingsState>,
+    real_time: Option<Res<Time<Real>>>,
     primary: Query<&Window, With<PrimaryWindow>>,
 ) {
     if !settings.startup_applied || settings.pending_windowed_restore.is_some() {
         return;
     }
+    let now = real_time.as_deref().map_or(Duration::ZERO, Time::elapsed);
     if let Ok(window) = primary.single()
         && display_mode_from_window(window) == DisplayMode::Windowed
     {
@@ -818,12 +820,12 @@ fn track_windowed_resize(
                 settings.settings.display_mode = DisplayMode::Windowed;
                 settings.settings.window_width = current.0;
                 settings.settings.window_height = current.1;
-                settings.pending_resize_save_deadline = Some(Instant::now() + RESIZE_SAVE_DEBOUNCE);
+                settings.pending_resize_save_deadline = Some(now + RESIZE_SAVE_DEBOUNCE);
             }
         }
     }
     if let Some(deadline) = settings.pending_resize_save_deadline
-        && Instant::now() >= deadline
+        && now >= deadline
     {
         settings.pending_resize_save_deadline = None;
         settings.save_quietly();

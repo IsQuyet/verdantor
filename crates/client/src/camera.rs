@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
@@ -93,7 +93,7 @@ pub struct RenderScalePresenter {
     pub anti_aliasing: AntiAliasing,
     pub offscreen: Option<Handle<Image>>,
     pub allocated_size: (u32, u32),
-    pub last_pause_3d_render: Option<Instant>,
+    pub last_pause_3d_render: Option<Duration>,
     pub paused_3d_ema_ms: Option<f64>,
     pub three_d_disabled: bool,
 }
@@ -123,11 +123,11 @@ impl RenderScalePresenter {
 #[inline]
 pub(crate) fn update_paused_3d_ema(
     prev_ema: Option<f64>,
-    prev_render: Option<Instant>,
-    now: Instant,
+    prev_render: Option<Duration>,
+    now: Duration,
 ) -> f64 {
     if let Some(prev) = prev_render {
-        let dt_ms = now.saturating_duration_since(prev).as_secs_f64() * 1000.0;
+        let dt_ms = now.saturating_sub(prev).as_secs_f64() * 1000.0;
         if dt_ms > 0.0 {
             return prev_ema.map_or(dt_ms, |ema| ema * 0.8 + dt_ms * 0.2);
         }
@@ -138,13 +138,12 @@ pub(crate) fn update_paused_3d_ema(
 /// 判断 `Paused + Live30Fps` 离屏 3D 背景是否需要在本帧触发一次渲染刷新。
 #[inline]
 pub(crate) fn should_render_paused_3d(
-    last_render: Option<Instant>,
-    now: Instant,
+    last_render: Option<Duration>,
+    now: Duration,
     force_refresh: bool,
 ) -> bool {
     force_refresh
-        || last_render
-            .is_none_or(|prev| now.saturating_duration_since(prev) >= PAUSED_LIVE_3D_INTERVAL)
+        || last_render.is_none_or(|prev| now.saturating_sub(prev) >= PAUSED_LIVE_3D_INTERVAL)
 }
 
 /// 相机导航与世界锚点状态。
@@ -407,6 +406,7 @@ pub(crate) struct CameraPipelineParams<'w, 's> {
     menu: Option<Res<'w, PauseMenuState>>,
     view_config: Option<Res<'w, ViewConfig>>,
     presenter: ResMut<'w, RenderScalePresenter>,
+    real_time: Option<Res<'w, Time<Real>>>,
     images: Option<ResMut<'w, Assets<Image>>>,
     primary: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     fly_cam: FlyCameraPipelineQuery<'w, 's>,
@@ -533,7 +533,10 @@ fn sync_camera_render_pipeline_inner(params: &mut CameraPipelineParams, record_p
                 .is_some_and(|vc| vc.is_changed());
             let render_this_frame = if paused_live_3d {
                 let force_refresh = rebound || resized || view_config_changed || msaa_changed;
-                let now = Instant::now();
+                let now = params
+                    .real_time
+                    .as_deref()
+                    .map_or(Duration::ZERO, Time::elapsed);
                 let should_render = should_render_paused_3d(
                     params.presenter.last_pause_3d_render,
                     now,
@@ -795,7 +798,7 @@ pub(crate) fn apply_cursor_lock(options: &mut CursorOptions, locked: bool) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use bevy::window::WindowResolution;
 
@@ -832,6 +835,7 @@ mod tests {
             },
             CursorOptions::default(),
         ));
+        app.init_resource::<Time<Real>>();
         app.add_plugins(CameraPlugin);
         app.update();
         app
@@ -884,7 +888,7 @@ mod tests {
 
     #[test]
     fn should_render_paused_3d_enforces_29ms_cadence_and_force_refresh() {
-        let t0 = Instant::now();
+        let t0 = Duration::from_secs(1);
 
         assert!(should_render_paused_3d(None, t0, false));
         assert!(!should_render_paused_3d(
@@ -964,8 +968,8 @@ mod tests {
 
             // 2. 29ms 窗口内的下一帧（如 UI 悬停/窗口拖拽唤醒）：FlyCamera 休眠 0 3D 渲染开销，UI 相机与离屏画布持续呈现。
             app.world_mut()
-                .resource_mut::<RenderScalePresenter>()
-                .last_pause_3d_render = Some(Instant::now() + Duration::from_secs(60));
+                .resource_mut::<Time<Real>>()
+                .advance_by(Duration::from_millis(10));
             app.update();
             let (fly_active_2, fly_img_2, fly_def_2, bd_active_2, bd_def_2, vp_disp_2, vp_vis_2) =
                 camera_snapshot(&mut app);
@@ -982,15 +986,15 @@ mod tests {
             app.update();
             assert!(camera_snapshot(&mut app).0);
             app.world_mut()
-                .resource_mut::<RenderScalePresenter>()
-                .last_pause_3d_render = Some(Instant::now() + Duration::from_secs(60));
+                .resource_mut::<Time<Real>>()
+                .advance_by(Duration::from_millis(10));
             app.update();
             assert!(!camera_snapshot(&mut app).0);
 
             // 4. 经过 >=29ms 间隔后再次唤醒 FlyCamera 刷新 1 帧。
             app.world_mut()
-                .resource_mut::<RenderScalePresenter>()
-                .last_pause_3d_render = Some(Instant::now() - PAUSED_LIVE_3D_INTERVAL);
+                .resource_mut::<Time<Real>>()
+                .advance_by(PAUSED_LIVE_3D_INTERVAL);
             app.update();
             assert!(camera_snapshot(&mut app).0);
         }
@@ -1004,7 +1008,10 @@ mod tests {
             MenuBgMode::Live30Fps,
             true,
         );
-        // 第 2 帧确认已进入 3D 休眠态且持有离屏纹理。
+        // 第 2 帧（10ms < 29ms 窗口内）确认已进入 3D 休眠态且持有离屏纹理。
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(10));
         app.update();
         assert!(!camera_snapshot(&mut app).0);
         assert!(
@@ -1036,7 +1043,7 @@ mod tests {
 
     #[test]
     fn paused_3d_rate_telemetry_tracks_live30_eco_and_playing() {
-        let t0 = Instant::now();
+        let t0 = Duration::from_secs(1);
         let initial = update_paused_3d_ema(None, None, t0);
         assert!((initial - 29.0).abs() < 1e-6);
         let next = update_paused_3d_ema(Some(initial), Some(t0), t0 + Duration::from_millis(39));

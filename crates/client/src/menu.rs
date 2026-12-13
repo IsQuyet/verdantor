@@ -2206,7 +2206,8 @@ mod tests {
     }
 
     fn attach_ui_target_propagation(app: &mut App) {
-        app.init_resource::<UiScale>()
+        app.init_resource::<Time<Real>>()
+            .init_resource::<UiScale>()
             .configure_sets(
                 PostUpdate,
                 (UiSystems::Prepare, UiSystems::Propagate).chain(),
@@ -2230,10 +2231,16 @@ mod tests {
     }
 
     fn advance_within_pause_3d_window(app: &mut App) {
-        // 将时间戳锚定到未来窗口内，彻底消除慢速 CI/并行测试下 app.update() 超 29ms 导致的墙钟抖动。
-        let mut presenter = app.world_mut().resource_mut::<RenderScalePresenter>();
-        assert!(presenter.last_pause_3d_render.is_some());
-        presenter.last_pause_3d_render = Some(std::time::Instant::now() + Duration::from_secs(60));
+        // 通过 Bevy 虚拟时钟 Time<Real> 精确推进 10ms（< 29ms），彻底脱离 OS 墙钟抖动。
+        assert!(
+            app.world()
+                .resource::<RenderScalePresenter>()
+                .last_pause_3d_render
+                .is_some()
+        );
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(10));
         app.update();
     }
 
