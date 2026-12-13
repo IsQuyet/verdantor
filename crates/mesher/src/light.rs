@@ -40,6 +40,7 @@ pub const fn unpack_light_u16(packed: u16) -> [u8; 4] {
 pub struct LightSampleGrid {
     pub cells: Box<[u16; LIGHT_HALO_VOLUME]>,
     pub opaque: Box<[u64; LIGHT_HALO_OPAQUE_WORDS]>,
+    pub has_rgb: bool,
 }
 
 impl LightSampleGrid {
@@ -54,6 +55,7 @@ impl LightSampleGrid {
                 .into_boxed_slice()
                 .try_into()
                 .expect("长度与 LIGHT_HALO_OPAQUE_WORDS 严格相等"),
+            has_rgb: (packed & 0x0FFF) != 0,
         }
     }
 
@@ -67,6 +69,9 @@ impl LightSampleGrid {
     pub fn set_cell(&mut self, gx: usize, gy: usize, gz: usize, packed: u16, is_opaque: bool) {
         let idx = Self::index(gx, gy, gz);
         self.cells[idx] = packed;
+        if (packed & 0x0FFF) != 0 {
+            self.has_rgb = true;
+        }
         let word = &mut self.opaque[idx >> 6];
         let bit = 1_u64 << (idx & 63);
         if is_opaque {
@@ -118,6 +123,81 @@ impl LightSampleGrid {
         let wx = [1.0 - fx, fx];
         let wy = [1.0 - fy, fy];
         let wz = [1.0 - fz, fz];
+
+        let base = x0 + LIGHT_HALO_EDGE * y0 + LIGHT_HALO_EDGE2 * z0;
+        let i000 = base;
+        let i100 = base + 1;
+        let i010 = base + LIGHT_HALO_EDGE;
+        let i110 = i010 + 1;
+        let i001 = base + LIGHT_HALO_EDGE2;
+        let i101 = i001 + 1;
+        let i011 = i001 + LIGHT_HALO_EDGE;
+        let i111 = i011 + 1;
+
+        let c000 = self.cells[i000];
+        let c100 = self.cells[i100];
+        let c010 = self.cells[i010];
+        let c110 = self.cells[i110];
+        let c001 = self.cells[i001];
+        let c101 = self.cells[i101];
+        let c011 = self.cells[i011];
+        let c111 = self.cells[i111];
+        if ((c000 ^ c100)
+            | (c010 ^ c110)
+            | (c001 ^ c101)
+            | (c011 ^ c111)
+            | (c000 ^ c010)
+            | (c000 ^ c001)
+            | (c000 ^ c011))
+            == 0
+        {
+            return unpack_light_u16(c000);
+        }
+
+        if !self.has_rgb {
+            let corner_idx = [i000, i100, i010, i110, i001, i101, i011, i111];
+            let corner_val = [c000, c100, c010, c110, c001, c101, c011, c111];
+            let mut sum_s = 0.0_f32;
+            let mut w_sum = 0.0_f32;
+            let mut fb_s = 0.0_f32;
+            let mut fb_w = 0.0_f32;
+            let mut k = 0_usize;
+            for &wz_v in &wz {
+                for &wy_v in &wy {
+                    let wyz_v = wy_v * wz_v;
+                    for &wx_v in &wx {
+                        let w = wx_v * wyz_v;
+                        let idx = corner_idx[k];
+                        let packed = corner_val[k];
+                        k += 1;
+                        let sky = f32::from(((packed >> 12) & 15) as u8);
+                        fb_s += w * sky;
+                        fb_w += w;
+                        let is_opaque = ((self.opaque[idx >> 6] >> (idx & 63)) & 1) != 0;
+                        if is_opaque && packed == 0 {
+                            continue;
+                        }
+                        sum_s += w * sky;
+                        w_sum += w;
+                    }
+                }
+            }
+            let (acc_s, total_w) = if w_sum > 1e-6 {
+                (sum_s, w_sum)
+            } else {
+                (fb_s, fb_w)
+            };
+            if total_w <= 1e-6 {
+                return [0, 0, 0, 0];
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "结果已 round 并 clamp 到 0.0..=15.0"
+            )]
+            let sky_out = (acc_s / total_w).round().clamp(0.0, 15.0) as u8;
+            return [0, 0, 0, sky_out];
+        }
 
         let mut sum = [0.0_f32; 4];
         let mut w_sum = 0.0_f32;

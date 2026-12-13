@@ -20,10 +20,9 @@ pub const LIGHT_EDGE: usize = LIGHT_CELL_EDGE;
 pub const LIGHT_EDGE2: usize = LIGHT_CELL_EDGE2;
 pub const LIGHT_VOLUME: usize = LIGHT_CELL_VOLUME;
 
-const MAX_LIGHT_LEVEL: u16 = 15;
 const PACKED_SKY_MAX: u16 = pack_light_u16(0, 0, 0, 15);
 const FULL_SKY_BEAM: [u64; 4] = [u64::MAX; 4];
-const SLAB_CACHE_CAP: usize = 64;
+const SLAB_CACHE_CAP: usize = 512;
 
 const DIRS: [(i64, i64, i64); 6] = [
     (1, 0, 0),
@@ -258,6 +257,41 @@ impl ChunkLight {
         }
     }
 
+    /// 就地从 `cells` 更新光照（自动折叠 `Uniform` 并在 `Dense` 保持时零堆分配复用缓冲区），返回是否发生实际变化。
+    pub fn update_from_cells(&mut self, cells: &[u16; LIGHT_VOLUME]) -> bool {
+        let first = cells[0];
+        if cells.iter().all(|&v| v == first) {
+            let next = Self::Uniform(first);
+            if *self == next {
+                return false;
+            }
+            *self = next;
+            return true;
+        }
+        match self {
+            Self::Dense(buf) => {
+                if buf.as_ref() == cells {
+                    return false;
+                }
+                buf.copy_from_slice(cells);
+                true
+            }
+            Self::Uniform(_) => {
+                *self = Self::from_cells(cells);
+                true
+            }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_any_rgb(&self) -> bool {
+        match self {
+            Self::Uniform(v) => (v & 0x0FFF) != 0,
+            Self::Dense(arr) => arr.iter().any(|&v| (v & 0x0FFF) != 0),
+        }
+    }
+
     #[inline]
     #[must_use]
     pub fn get(&self, idx: usize) -> u16 {
@@ -350,24 +384,55 @@ impl LightWorld {
 
     /// 卸载某 Chunk 并返回因邻接/天光丢失需要重新求解的已加载相关 Chunk 种子。
     pub fn remove_chunk(&mut self, coord: ChunkCoord) -> Vec<ChunkCoord> {
-        if self.entries.remove(&coord).is_none() {
+        let Some(removed) = self.entries.remove(&coord) else {
             return Vec::new();
-        }
+        };
         let mut dirty = Vec::new();
         if let Some(ys) = self.columns.get_mut(&(coord.x, coord.z)) {
             ys.retain(|&y| y != coord.y);
-            for &y in ys.iter().filter(|&&y| y < coord.y) {
-                dirty.push(ChunkCoord::new(coord.x, y, coord.z));
+            let blocked_any_sky = removed
+                .sky_in
+                .iter()
+                .zip(removed.summary.col_blocked.iter())
+                .any(|(&s, &b)| (s & b) != 0);
+            if blocked_any_sky {
+                for &y in ys.iter().filter(|&&y| y < coord.y) {
+                    let below = ChunkCoord::new(coord.x, y, coord.z);
+                    if let Some(e) = self.entries.get(&below) {
+                        dirty.push(below);
+                        if matches!(e.summary.opaque, OpaqueMask::AllOpaque)
+                            && e.summary.emitters.is_empty()
+                        {
+                            break;
+                        }
+                    }
+                }
             }
             if ys.is_empty() {
                 self.columns.remove(&(coord.x, coord.z));
             }
         }
-        for (dx, dy, dz) in DIRS {
-            if let Some(nb) = coord.offset(dx, dy, dz)
-                && self.entries.contains_key(&nb)
-            {
-                dirty.push(nb);
+
+        // 无发光体且处于满天光纯空气或深地底全实心块：卸载不影响任何邻域或下层，O(1) 返回空集合。
+        if removed.summary.emitters.is_empty()
+            && ((matches!(removed.summary.opaque, OpaqueMask::AllAir)
+                && removed.light == ChunkLight::Uniform(PACKED_SKY_MAX))
+                || (matches!(removed.summary.opaque, OpaqueMask::AllOpaque)
+                    && removed.sky_in == [0; 4]))
+        {
+            return Vec::new();
+        }
+
+        if !removed.summary.emitters.is_empty() || removed.light.has_any_rgb() {
+            for (dir, (dx, dy, dz)) in DIRS.into_iter().enumerate() {
+                if (!removed.summary.emitters.is_empty() || face_has_rgb(&removed.light, dir))
+                    && let Some(nb) = coord.offset(dx, dy, dz)
+                    && let Some(nb_entry) = self.entries.get(&nb)
+                    && !(matches!(nb_entry.summary.opaque, OpaqueMask::AllOpaque)
+                        && nb_entry.summary.emitters.is_empty())
+                {
+                    dirty.push(nb);
+                }
             }
         }
         dirty
@@ -379,11 +444,13 @@ impl LightWorld {
             return Vec::new();
         }
 
-        let mut epicenters = HashSet::new();
-        let mut touched_cols = HashSet::new();
+        let mut epicenters = HashSet::with_capacity(dirty_coords.len());
+        let mut touched_cols = HashSet::with_capacity(dirty_coords.len());
         for &coord in dirty_coords {
             touched_cols.insert((coord.x, coord.z));
-            if self.entries.contains_key(&coord) {
+            if let Some(entry) = self.entries.get(&coord)
+                && !is_settled_dark_opaque(entry)
+            {
                 epicenters.insert(coord);
             }
         }
@@ -400,8 +467,18 @@ impl LightWorld {
                     continue;
                 };
                 if entry.sky_in != beam {
+                    let delta = [
+                        entry.sky_in[0] ^ beam[0],
+                        entry.sky_in[1] ^ beam[1],
+                        entry.sky_in[2] ^ beam[2],
+                        entry.sky_in[3] ^ beam[3],
+                    ];
                     entry.sky_in = beam;
-                    epicenters.insert(c);
+                    if !is_settled_dark_opaque(entry)
+                        && sky_change_affects_chunk(&entry.summary.opaque, delta)
+                    {
+                        epicenters.insert(c);
+                    }
                 }
                 match entry.summary.opaque {
                     OpaqueMask::AllAir => {}
@@ -419,25 +496,77 @@ impl LightWorld {
             return Vec::new();
         }
 
-        // 2. 构建局部重算域 D = 震中及 ±1 已加载 L0 邻域（受 15m < 16m 保护，D 外不可能受震中残留影响）。
-        let mut domain_set = HashSet::with_capacity(epicenters.len() * 8);
+        // 2. 构建局部重算域 D，跳过无发光体 AllOpaque 与无 RGB 威胁的满天光 AllAir 块；
+        //    纯天光震中（震中及邻域均无发光体或现存 RGB 光）仅扩展 6-面直接邻域而非 27 块全展开。
+        let mut changed = Vec::new();
+        let mut domain_set = HashSet::with_capacity(epicenters.len() * 6);
+        let any_ep_has_emitters = epicenters.iter().any(|ep| {
+            self.entries
+                .get(ep)
+                .is_some_and(|e| !e.summary.emitters.is_empty())
+        });
         for &ep in &epicenters {
-            for dz in -1_i64..=1 {
-                for dy in -1_i64..=1 {
-                    for dx in -1_i64..=1 {
-                        if let Some(nb) = ep.offset(dx, dy, dz)
-                            && self.entries.contains_key(&nb)
-                        {
-                            domain_set.insert(nb);
+            if has_rgb_in_cube(&self.entries, ep) {
+                for dz in -1_i64..=1 {
+                    for dy in -1_i64..=1 {
+                        for dx in -1_i64..=1 {
+                            if let Some(nb) = ep.offset(dx, dy, dz)
+                                && self.entries.contains_key(&nb)
+                            {
+                                domain_set.insert(nb);
+                            }
                         }
+                    }
+                }
+            } else {
+                domain_set.insert(ep);
+                for (dx, dy, dz) in DIRS {
+                    if let Some(nb) = ep.offset(dx, dy, dz)
+                        && self.entries.contains_key(&nb)
+                    {
+                        domain_set.insert(nb);
                     }
                 }
             }
         }
-        let domain_coords: Vec<ChunkCoord> = domain_set.into_iter().collect();
+
+        let mut domain_coords = Vec::with_capacity(domain_set.len());
+        for coord in domain_set {
+            let Some(entry) = self.entries.get(&coord) else {
+                continue;
+            };
+            if matches!(entry.summary.opaque, OpaqueMask::AllOpaque)
+                && entry.summary.emitters.is_empty()
+            {
+                if entry.light != ChunkLight::Uniform(0)
+                    && let Some(e) = self.entries.get_mut(&coord)
+                {
+                    e.light = ChunkLight::Uniform(0);
+                    changed.push(coord);
+                }
+                continue;
+            }
+            if matches!(entry.summary.opaque, OpaqueMask::AllAir)
+                && entry.sky_in == FULL_SKY_BEAM
+                && entry.summary.emitters.is_empty()
+                && !any_ep_has_emitters
+                && !entry.light.has_any_rgb()
+                && !self.any_face_neighbor_has_rgb(coord)
+            {
+                if entry.light != ChunkLight::Uniform(PACKED_SKY_MAX)
+                    && let Some(e) = self.entries.get_mut(&coord)
+                {
+                    e.light = ChunkLight::Uniform(PACKED_SKY_MAX);
+                    changed.push(coord);
+                }
+                continue;
+            }
+            domain_coords.push(coord);
+        }
+
         let n = domain_coords.len();
         if n == 0 {
-            return Vec::new();
+            return changed;
         }
         let mut domain_map = HashMap::with_capacity(n);
         for (slot, &coord) in domain_coords.iter().enumerate() {
@@ -469,215 +598,22 @@ impl LightWorld {
             })
             .collect();
 
-        // 3. 写入直接垂直天光 + 稀疏自发光种子 + 域外冻结区 B 的边界回流。
-        self.queue.clear();
-        let mut uniform_sky15 = vec![false; n];
-        for slot in 0..n {
-            let coord = domain_coords[slot];
-            let entry = &self.entries[&coord];
-            let slab = &mut self.scratch_slabs[slot];
+        // 3–4. 分离不可变 entries 借用与可变 scratch_slabs/queue 借用，BFS 内层零 HashMap 查找。
+        solve_light_domain(
+            &self.entries,
+            &domain_coords,
+            &neighbor_slots,
+            &mut self.scratch_slabs,
+            &mut self.queue,
+        );
 
-            match &entry.summary.opaque {
-                OpaqueMask::AllAir => {
-                    if entry.sky_in == FULL_SKY_BEAM {
-                        slab.fill(PACKED_SKY_MAX);
-                        uniform_sky15[slot] = true;
-                    } else {
-                        for lz in 0..LIGHT_EDGE {
-                            for lx in 0..LIGHT_EDGE {
-                                if beam_has(entry.sky_in, lx, lz) {
-                                    for ly in 0..LIGHT_EDGE {
-                                        slab[cell_index(lx, ly, lz)] = PACKED_SKY_MAX;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                OpaqueMask::AllOpaque => {}
-                OpaqueMask::Mixed(opaque_bits) => {
-                    for lz in 0..LIGHT_EDGE {
-                        for lx in 0..LIGHT_EDGE {
-                            if !beam_has(entry.sky_in, lx, lz) {
-                                continue;
-                            }
-                            for ly in (0..LIGHT_EDGE).rev() {
-                                let idx = cell_index(lx, ly, lz);
-                                if bit_is_set(opaque_bits, idx) {
-                                    break;
-                                }
-                                slab[idx] = PACKED_SKY_MAX;
-                            }
-                        }
-                    }
-                }
-            }
-
-            for &(cell_idx, [r, g, b]) in &entry.summary.emitters {
-                let cur = slab[usize::from(cell_idx)];
-                let merged = merge_rgb(cur, r, g, b);
-                slab[usize::from(cell_idx)] = merged;
-                if r > 1 || g > 1 || b > 1 {
-                    self.queue.push((slot, cell_idx));
-                }
-            }
-        }
-
-        // 3b. 对非全实心块执行外部已收敛邻域回流与天光水平/边缘扩散起爆点采集。
-        for slot in 0..n {
-            let coord = domain_coords[slot];
-            let entry = &self.entries[&coord];
-            if matches!(entry.summary.opaque, OpaqueMask::AllOpaque) {
-                continue;
-            }
-
-            // 来自 D 外部冻结邻域 B 的跨边界光照回流（防止局部重算抹掉外部灯笼/天光）。
-            for (dir, &nb_slot) in neighbor_slots[slot].iter().enumerate() {
-                if nb_slot != usize::MAX {
-                    continue;
-                }
-                let (dx, dy, dz) = DIRS[dir];
-                let Some(nb_coord) = coord.offset(dx, dy, dz) else {
-                    continue;
-                };
-                let Some(nb_entry) = self.entries.get(&nb_coord) else {
-                    continue;
-                };
-                seed_boundary_inflow(
-                    slot,
-                    dir,
-                    &entry.summary.opaque,
-                    &nb_entry.light,
-                    &mut self.scratch_slabs[slot],
-                    &mut self.queue,
-                );
-            }
-
-            // 采集天光 `sky == 15` 需要向相邻暗区非透明格扩散的起爆格。
-            if uniform_sky15[slot] {
-                let has_dark_neighbor = neighbor_slots[slot]
-                    .iter()
-                    .enumerate()
-                    .any(|(dir, &ns)| dir != 2 && ns != usize::MAX && !uniform_sky15[ns]);
-                if !has_dark_neighbor {
-                    continue;
-                }
-                for dir in [0_usize, 1, 3, 4, 5] {
-                    let ns = neighbor_slots[slot][dir];
-                    if ns == usize::MAX || uniform_sky15[ns] {
-                        continue;
-                    }
-                    let nb_entry = &self.entries[&domain_coords[ns]];
-                    if matches!(nb_entry.summary.opaque, OpaqueMask::AllOpaque) {
-                        continue;
-                    }
-                    seed_face_skylight(
-                        dir,
-                        ns,
-                        &nb_entry.summary.opaque,
-                        &mut self.scratch_slabs[ns],
-                        &mut self.queue,
-                    );
-                }
-                continue;
-            }
-
-            for lz in 0..LIGHT_EDGE {
-                for lx in 0..LIGHT_EDGE {
-                    if !beam_has(entry.sky_in, lx, lz) {
-                        continue;
-                    }
-                    for ly in (0..LIGHT_EDGE).rev() {
-                        let idx = cell_index(lx, ly, lz);
-                        if entry.summary.opaque.is_opaque(idx) {
-                            break;
-                        }
-                        if (self.scratch_slabs[slot][idx] >> 12) < MAX_LIGHT_LEVEL {
-                            break;
-                        }
-                        for dir in 0..6 {
-                            let (ns, nidx) =
-                                step_neighbor(slot, idx, lx, ly, lz, dir, &neighbor_slots[slot]);
-                            if ns == usize::MAX {
-                                continue;
-                            }
-                            let nb_opaque = &self.entries[&domain_coords[ns]].summary.opaque;
-                            if nb_opaque.is_opaque(nidx) {
-                                continue;
-                            }
-                            let cur = self.scratch_slabs[ns][nidx];
-                            if (cur >> 12) < 14 {
-                                self.scratch_slabs[ns][nidx] = (cur & 0x0FFF) | (14_u16 << 12);
-                                #[expect(clippy::cast_possible_truncation, reason = "nidx < 4096")]
-                                self.queue.push((ns, nidx as u16));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 4. 有界 15 步 6-邻接 4 通道统一 BFS。
-        let mut head = 0_usize;
-        while head < self.queue.len() {
-            let (slot, idx_u16) = self.queue[head];
-            head += 1;
-            let idx = usize::from(idx_u16);
-            let val = self.scratch_slabs[slot][idx];
-            let s = (val >> 12) & 0xF;
-            let r = (val >> 8) & 0xF;
-            let g = (val >> 4) & 0xF;
-            let b = val & 0xF;
-            if s <= 1 && r <= 1 && g <= 1 && b <= 1 {
-                continue;
-            }
-            let ps = s.saturating_sub(1);
-            let pr = r.saturating_sub(1);
-            let pg = g.saturating_sub(1);
-            let pb = b.saturating_sub(1);
-
-            let lx = idx & 15;
-            let ly = (idx >> 4) & 15;
-            let lz = idx >> 8;
-
-            for dir in 0..6 {
-                let (ns, nidx) = step_neighbor(slot, idx, lx, ly, lz, dir, &neighbor_slots[slot]);
-                if ns == usize::MAX {
-                    continue;
-                }
-                if self.entries[&domain_coords[ns]]
-                    .summary
-                    .opaque
-                    .is_opaque(nidx)
-                {
-                    continue;
-                }
-                let nval = self.scratch_slabs[ns][nidx];
-                let ns_s = ((nval >> 12) & 0xF).max(ps);
-                let ns_r = ((nval >> 8) & 0xF).max(pr);
-                let ns_g = ((nval >> 4) & 0xF).max(pg);
-                let ns_b = (nval & 0xF).max(pb);
-                let next_val = (ns_s << 12) | (ns_r << 8) | (ns_g << 4) | ns_b;
-                if next_val != nval {
-                    self.scratch_slabs[ns][nidx] = next_val;
-                    if ns_s > 1 || ns_r > 1 || ns_g > 1 || ns_b > 1 {
-                        #[expect(clippy::cast_possible_truncation, reason = "nidx < 4096")]
-                        self.queue.push((ns, nidx as u16));
-                    }
-                }
-            }
-        }
-
-        // 5. 写回并自动折叠为 Uniform，仅收集真实发生光照变化的 ChunkCoord。
-        let mut changed = Vec::new();
+        // 5. 就地写回并自动折叠为 Uniform，仅收集真实发生光照变化的 ChunkCoord。
         for (slot, &coord) in domain_coords.iter().enumerate() {
-            let new_light = ChunkLight::from_cells(&self.scratch_slabs[slot]);
             let entry = self
                 .entries
                 .get_mut(&coord)
                 .expect("domain_coords 均在 entries 内");
-            if entry.light != new_light {
-                entry.light = new_light;
+            if entry.light.update_from_cells(&self.scratch_slabs[slot]) {
                 changed.push(coord);
             }
         }
@@ -689,10 +625,26 @@ impl LightWorld {
         changed
     }
 
+    fn any_face_neighbor_has_rgb(&self, coord: ChunkCoord) -> bool {
+        DIRS.into_iter().any(|(dx, dy, dz)| {
+            coord.offset(dx, dy, dz).is_some_and(|nb| {
+                self.entries
+                    .get(&nb)
+                    .is_some_and(|e| !e.summary.emitters.is_empty() || e.light.has_any_rgb())
+            })
+        })
+    }
+
     /// 构建供 `mesher` 使用的 `18×18×18` 局部光照与不透明采样网格（未加载外部默认满天光 `sky=15`）。
     #[must_use]
     pub fn build_sample_grid(&self, coord: ChunkCoord) -> LightSampleGrid {
-        let mut grid = LightSampleGrid::uniform(PACKED_FULL_SKY);
+        self.build_sample_grid_if_needed(coord)
+            .unwrap_or_else(|| LightSampleGrid::uniform(PACKED_FULL_SKY))
+    }
+
+    /// 若 27 邻域全部处于满天光 `Uniform(PACKED_SKY_MAX)` 则 O(1) 返回 `None`，跳过网格分配与顶点平滑插值。
+    #[must_use]
+    pub fn build_sample_grid_if_needed(&self, coord: ChunkCoord) -> Option<LightSampleGrid> {
         let slots: [Option<&ChunkLightEntry>; 27] = std::array::from_fn(|i| {
             let dx = (i % 3) as i64 - 1;
             let dy = ((i / 3) % 3) as i64 - 1;
@@ -700,36 +652,424 @@ impl LightWorld {
             coord.offset(dx, dy, dz).and_then(|c| self.entries.get(&c))
         });
 
-        for gz in 0..LIGHT_HALO_EDGE {
-            let (dz, src_z) = map_halo_axis(gz);
-            let dz_slot = ((dz + 1) * 9) as usize;
-            for gy in 0..LIGHT_HALO_EDGE {
-                let (dy, src_y) = map_halo_axis(gy);
-                let dyz_slot = dz_slot + ((dy + 1) * 3) as usize;
-                for gx in 0..LIGHT_HALO_EDGE {
-                    let (dx, src_x) = map_halo_axis(gx);
-                    let slot = dyz_slot + (dx + 1) as usize;
-                    if let Some(entry) = slots[slot] {
-                        let sidx = cell_index(src_x, src_y, src_z);
-                        let packed = entry.light.get(sidx);
-                        let opaque = entry.summary.opaque.is_opaque(sidx);
-                        grid.set_cell(gx, gy, gz, packed, opaque);
+        let all_full_sky = slots
+            .iter()
+            .flatten()
+            .all(|e| e.light == ChunkLight::Uniform(PACKED_SKY_MAX));
+        if all_full_sky {
+            return None;
+        }
+
+        let mut grid = LightSampleGrid::uniform(PACKED_FULL_SKY);
+        grid.has_rgb = slots
+            .iter()
+            .flatten()
+            .any(|e| !e.summary.emitters.is_empty() || e.light.has_any_rgb());
+
+        // 中心 16×16×16 区域行拷贝，其余 26 个边带槽位跳过满天光纯空气后按边界范围写入。
+        if let Some(center) = slots[13] {
+            let skip = center.light == ChunkLight::Uniform(PACKED_SKY_MAX)
+                && matches!(center.summary.opaque, OpaqueMask::AllAir);
+            if !skip {
+                fill_center_slot(&mut grid, center);
+            }
+        }
+
+        for (slot_idx, slot_opt) in slots.iter().enumerate() {
+            if slot_idx == 13 {
+                continue;
+            }
+            let Some(entry) = slot_opt else {
+                continue;
+            };
+            if entry.light == ChunkLight::Uniform(PACKED_SKY_MAX)
+                && matches!(entry.summary.opaque, OpaqueMask::AllAir)
+            {
+                continue;
+            }
+            let dx = slot_idx % 3;
+            let dy = (slot_idx / 3) % 3;
+            let dz = slot_idx / 9;
+            let (gx_lo, gx_hi, src_x0) = halo_slot_range(dx);
+            let (gy_lo, gy_hi, src_y0) = halo_slot_range(dy);
+            let (gz_lo, gz_hi, src_z0) = halo_slot_range(dz);
+            for gz in gz_lo..gz_hi {
+                let sz = src_z0 + (gz - gz_lo);
+                for gy in gy_lo..gy_hi {
+                    let sy = src_y0 + (gy - gy_lo);
+                    for gx in gx_lo..gx_hi {
+                        let sx = src_x0 + (gx - gx_lo);
+                        let sidx = cell_index(sx, sy, sz);
+                        grid.set_cell(
+                            gx,
+                            gy,
+                            gz,
+                            entry.light.get(sidx),
+                            entry.summary.opaque.is_opaque(sidx),
+                        );
                     }
                 }
             }
         }
-        grid
+        Some(grid)
     }
 }
 
 #[inline]
-const fn map_halo_axis(g: usize) -> (i64, usize) {
-    if g == 0 {
-        (-1, LIGHT_EDGE - 1)
-    } else if g == LIGHT_HALO_EDGE - 1 {
-        (1, 0)
-    } else {
-        (0, g - 1)
+fn has_rgb_in_cube(entries: &HashMap<ChunkCoord, ChunkLightEntry>, center: ChunkCoord) -> bool {
+    for dz in -1_i64..=1 {
+        for dy in -1_i64..=1 {
+            for dx in -1_i64..=1 {
+                if let Some(nb) = center.offset(dx, dy, dz)
+                    && let Some(e) = entries.get(&nb)
+                    && (!e.summary.emitters.is_empty() || e.light.has_any_rgb())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn is_settled_dark_opaque(entry: &ChunkLightEntry) -> bool {
+    matches!(entry.summary.opaque, OpaqueMask::AllOpaque)
+        && entry.summary.emitters.is_empty()
+        && entry.light == ChunkLight::Uniform(0)
+}
+
+#[inline]
+fn sky_change_affects_chunk(opaque: &OpaqueMask, delta: [u64; 4]) -> bool {
+    match opaque {
+        OpaqueMask::AllAir => true,
+        OpaqueMask::AllOpaque => false,
+        OpaqueMask::Mixed(bits) => {
+            for (w, mut mask) in delta.into_iter().enumerate() {
+                while mask != 0 {
+                    let b = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let col = (w << 6) | b;
+                    let lx = col & 15;
+                    let lz = col >> 4;
+                    if !bit_is_set(bits, cell_index(lx, LIGHT_EDGE - 1, lz)) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+fn face_has_rgb(light: &ChunkLight, dir: usize) -> bool {
+    match light {
+        ChunkLight::Uniform(v) => (v & 0x0FFF) != 0,
+        ChunkLight::Dense(arr) => {
+            for v in 0..LIGHT_EDGE {
+                for u in 0..LIGHT_EDGE {
+                    let idx = match dir {
+                        0 => cell_index(LIGHT_EDGE - 1, u, v),
+                        1 => cell_index(0, u, v),
+                        2 => cell_index(u, LIGHT_EDGE - 1, v),
+                        3 => cell_index(u, 0, v),
+                        4 => cell_index(u, v, LIGHT_EDGE - 1),
+                        _ => cell_index(u, v, 0),
+                    };
+                    if (arr[idx] & 0x0FFF) != 0 {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+#[inline]
+const fn halo_slot_range(axis_slot: usize) -> (usize, usize, usize) {
+    match axis_slot {
+        0 => (0, 1, LIGHT_EDGE - 1),
+        1 => (1, LIGHT_HALO_EDGE - 1, 0),
+        _ => (LIGHT_HALO_EDGE - 1, LIGHT_HALO_EDGE, 0),
+    }
+}
+
+fn fill_center_slot(grid: &mut LightSampleGrid, center: &ChunkLightEntry) {
+    for gz in 1..=LIGHT_EDGE {
+        let sz = gz - 1;
+        for gy in 1..=LIGHT_EDGE {
+            let sy = gy - 1;
+            let dst_base = LightSampleGrid::index(1, gy, gz);
+            let src_base = cell_index(0, sy, sz);
+            match &center.light {
+                ChunkLight::Uniform(v) => grid.cells[dst_base..dst_base + LIGHT_EDGE].fill(*v),
+                ChunkLight::Dense(arr) => grid.cells[dst_base..dst_base + LIGHT_EDGE]
+                    .copy_from_slice(&arr[src_base..src_base + LIGHT_EDGE]),
+            }
+            match &center.summary.opaque {
+                OpaqueMask::AllAir => {}
+                OpaqueMask::AllOpaque => {
+                    for gx in 1..=LIGHT_EDGE {
+                        let idx = dst_base + (gx - 1);
+                        grid.opaque[idx >> 6] |= 1_u64 << (idx & 63);
+                    }
+                }
+                OpaqueMask::Mixed(bits) => {
+                    let row_bits = (bits[src_base >> 6] >> (src_base & 63)) & 0xFFFF;
+                    if row_bits != 0 {
+                        for gx in 1..=LIGHT_EDGE {
+                            if ((row_bits >> (gx - 1)) & 1) != 0 {
+                                let idx = dst_base + (gx - 1);
+                                grid.opaque[idx >> 6] |= 1_u64 << (idx & 63);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn solve_light_domain(
+    entries: &HashMap<ChunkCoord, ChunkLightEntry>,
+    domain_coords: &[ChunkCoord],
+    neighbor_slots: &[[usize; 6]],
+    scratch_slabs: &mut [Box<[u16; LIGHT_VOLUME]>],
+    queue: &mut Vec<(usize, u16)>,
+) {
+    let n = domain_coords.len();
+    let domain_entries: Vec<&ChunkLightEntry> = domain_coords.iter().map(|c| &entries[c]).collect();
+
+    // 3. 写入直接垂直天光 + 稀疏自发光种子，并记录每列天光15底界 `stop_ly` 以裁剪水平起爆扫描。
+    queue.clear();
+    let mut uniform_sky15 = vec![false; n];
+    let mut stop_lys = vec![[LIGHT_EDGE as u8; LIGHT_EDGE2]; n];
+    for slot in 0..n {
+        let entry = domain_entries[slot];
+        let slab = &mut scratch_slabs[slot];
+        let stop_col = &mut stop_lys[slot];
+
+        match &entry.summary.opaque {
+            OpaqueMask::AllAir => {
+                if entry.sky_in == FULL_SKY_BEAM {
+                    slab.fill(PACKED_SKY_MAX);
+                    uniform_sky15[slot] = true;
+                    stop_col.fill(0);
+                } else {
+                    for lz in 0..LIGHT_EDGE {
+                        for lx in 0..LIGHT_EDGE {
+                            if beam_has(entry.sky_in, lx, lz) {
+                                stop_col[lx + LIGHT_EDGE * lz] = 0;
+                                for ly in 0..LIGHT_EDGE {
+                                    slab[cell_index(lx, ly, lz)] = PACKED_SKY_MAX;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            OpaqueMask::AllOpaque => {}
+            OpaqueMask::Mixed(opaque_bits) => {
+                for lz in 0..LIGHT_EDGE {
+                    for lx in 0..LIGHT_EDGE {
+                        if !beam_has(entry.sky_in, lx, lz) {
+                            continue;
+                        }
+                        let mut lowest = LIGHT_EDGE as u8;
+                        for ly in (0..LIGHT_EDGE).rev() {
+                            let idx = cell_index(lx, ly, lz);
+                            if bit_is_set(opaque_bits, idx) {
+                                break;
+                            }
+                            slab[idx] = PACKED_SKY_MAX;
+                            #[expect(clippy::cast_possible_truncation, reason = "ly < 16")]
+                            {
+                                lowest = ly as u8;
+                            }
+                        }
+                        stop_col[lx + LIGHT_EDGE * lz] = lowest;
+                    }
+                }
+            }
+        }
+
+        for &(cell_idx, [r, g, b]) in &entry.summary.emitters {
+            let cur = slab[usize::from(cell_idx)];
+            let merged = merge_rgb(cur, r, g, b);
+            slab[usize::from(cell_idx)] = merged;
+            if r > 1 || g > 1 || b > 1 {
+                queue.push((slot, cell_idx));
+            }
+        }
+    }
+
+    // 3b. 对非全实心块执行外部已收敛邻域回流与天光水平/边缘扩散起爆点采集。
+    for slot in 0..n {
+        let coord = domain_coords[slot];
+        let entry = domain_entries[slot];
+        if matches!(entry.summary.opaque, OpaqueMask::AllOpaque) {
+            continue;
+        }
+
+        // 来自 D 外部冻结邻域 B 的跨边界光照回流（防止局部重算抹掉外部灯笼/天光）。
+        for (dir, &nb_slot) in neighbor_slots[slot].iter().enumerate() {
+            if nb_slot != usize::MAX {
+                continue;
+            }
+            let (dx, dy, dz) = DIRS[dir];
+            let Some(nb_coord) = coord.offset(dx, dy, dz) else {
+                continue;
+            };
+            let Some(nb_entry) = entries.get(&nb_coord) else {
+                continue;
+            };
+            seed_boundary_inflow(
+                slot,
+                dir,
+                &entry.summary.opaque,
+                &nb_entry.light,
+                &mut scratch_slabs[slot],
+                queue,
+            );
+        }
+
+        // 采集天光 `sky == 15` 需要向相邻暗区非透明格扩散的起爆格。
+        if uniform_sky15[slot] {
+            let has_dark_neighbor = neighbor_slots[slot]
+                .iter()
+                .enumerate()
+                .any(|(dir, &ns)| dir != 2 && ns != usize::MAX && !uniform_sky15[ns]);
+            if !has_dark_neighbor {
+                continue;
+            }
+            for dir in [0_usize, 1, 3, 4, 5] {
+                let ns = neighbor_slots[slot][dir];
+                if ns == usize::MAX || uniform_sky15[ns] {
+                    continue;
+                }
+                let nb_entry = domain_entries[ns];
+                if matches!(nb_entry.summary.opaque, OpaqueMask::AllOpaque) {
+                    continue;
+                }
+                seed_face_skylight(
+                    dir,
+                    ns,
+                    &nb_entry.summary.opaque,
+                    &mut scratch_slabs[ns],
+                    queue,
+                );
+            }
+            continue;
+        }
+
+        let nb_slots = neighbor_slots[slot];
+        for lz in 0..LIGHT_EDGE {
+            for lx in 0..LIGHT_EDGE {
+                let my_stop = usize::from(stop_lys[slot][lx + LIGHT_EDGE * lz]);
+                if my_stop >= LIGHT_EDGE {
+                    continue;
+                }
+                for dir in [0_usize, 1, 4, 5] {
+                    let (ns, nlx, nlz) = match dir {
+                        0 if lx + 1 < LIGHT_EDGE => (slot, lx + 1, lz),
+                        0 => (nb_slots[0], 0, lz),
+                        1 if lx > 0 => (slot, lx - 1, lz),
+                        1 => (nb_slots[1], LIGHT_EDGE - 1, lz),
+                        4 if lz + 1 < LIGHT_EDGE => (slot, lx, lz + 1),
+                        4 => (nb_slots[4], lx, 0),
+                        _ if lz > 0 => (slot, lx, lz - 1),
+                        _ => (nb_slots[5], lx, LIGHT_EDGE - 1),
+                    };
+                    if ns == usize::MAX {
+                        continue;
+                    }
+                    let nb_stop = usize::from(stop_lys[ns][nlx + LIGHT_EDGE * nlz]);
+                    if nb_stop <= my_stop {
+                        continue;
+                    }
+                    let nb_opaque = &domain_entries[ns].summary.opaque;
+                    let top_check = nb_stop.min(LIGHT_EDGE);
+                    for ly in my_stop..top_check {
+                        let nidx = cell_index(nlx, ly, nlz);
+                        if nb_opaque.is_opaque(nidx) {
+                            continue;
+                        }
+                        let cur = scratch_slabs[ns][nidx];
+                        if (cur >> 12) < 14 {
+                            scratch_slabs[ns][nidx] = (cur & 0x0FFF) | (14_u16 << 12);
+                            #[expect(clippy::cast_possible_truncation, reason = "nidx < 4096")]
+                            queue.push((ns, nidx as u16));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. 有界 15 步 6-邻接 4 通道统一 BFS（零 HashMap 查找）。
+    let mut head = 0_usize;
+    while head < queue.len() {
+        let (slot, idx_u16) = queue[head];
+        head += 1;
+        let idx = usize::from(idx_u16);
+        let val = scratch_slabs[slot][idx];
+        let s = (val >> 12) & 0xF;
+        let r = (val >> 8) & 0xF;
+        let g = (val >> 4) & 0xF;
+        let b = val & 0xF;
+        if s <= 1 && r <= 1 && g <= 1 && b <= 1 {
+            continue;
+        }
+        let ps = s.saturating_sub(1);
+        let pr = r.saturating_sub(1);
+        let pg = g.saturating_sub(1);
+        let pb = b.saturating_sub(1);
+
+        let lx = idx & 15;
+        let ly = (idx >> 4) & 15;
+        let lz = idx >> 8;
+
+        for dir in 0..6 {
+            let (ns, nidx) = step_neighbor(slot, idx, lx, ly, lz, dir, &neighbor_slots[slot]);
+            if ns == usize::MAX {
+                continue;
+            }
+            if domain_entries[ns].summary.opaque.is_opaque(nidx) {
+                continue;
+            }
+            merge_light_cell(&mut scratch_slabs[ns], ns, nidx, ps, pr, pg, pb, queue);
+        }
+    }
+}
+
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "热点内层传播助手直接传入 4 个衰减通道与输出队列以避免结构体装箱开销"
+)]
+fn merge_light_cell(
+    slab: &mut [u16; LIGHT_VOLUME],
+    slot: usize,
+    idx: usize,
+    ps: u16,
+    pr: u16,
+    pg: u16,
+    pb: u16,
+    queue: &mut Vec<(usize, u16)>,
+) {
+    let cur = slab[idx];
+    let ns_s = ((cur >> 12) & 0xF).max(ps);
+    let ns_r = ((cur >> 8) & 0xF).max(pr);
+    let ns_g = ((cur >> 4) & 0xF).max(pg);
+    let ns_b = (cur & 0xF).max(pb);
+    let next_val = (ns_s << 12) | (ns_r << 8) | (ns_g << 4) | ns_b;
+    if next_val != cur {
+        slab[idx] = next_val;
+        if ns_s > 1 || ns_r > 1 || ns_g > 1 || ns_b > 1 {
+            #[expect(clippy::cast_possible_truncation, reason = "idx < 4096")]
+            queue.push((slot, idx as u16));
+        }
     }
 }
 
@@ -821,38 +1161,59 @@ fn seed_boundary_inflow(
     slab: &mut [u16; LIGHT_VOLUME],
     queue: &mut Vec<(usize, u16)>,
 ) {
-    for v in 0..LIGHT_EDGE {
-        for u in 0..LIGHT_EDGE {
-            let (my_idx, nb_idx) = match dir {
-                0 => (cell_index(LIGHT_EDGE - 1, u, v), cell_index(0, u, v)),
-                1 => (cell_index(0, u, v), cell_index(LIGHT_EDGE - 1, u, v)),
-                2 => (cell_index(u, LIGHT_EDGE - 1, v), cell_index(u, 0, v)),
-                3 => (cell_index(u, 0, v), cell_index(u, LIGHT_EDGE - 1, v)),
-                4 => (cell_index(u, v, LIGHT_EDGE - 1), cell_index(u, v, 0)),
-                _ => (cell_index(u, v, 0), cell_index(u, v, LIGHT_EDGE - 1)),
-            };
-            if my_opaque.is_opaque(my_idx) {
-                continue;
+    match nb_light {
+        ChunkLight::Uniform(0) => {}
+        ChunkLight::Uniform(nb_val) => {
+            if *nb_val == PACKED_SKY_MAX && dir == 2 {
+                return;
             }
-            let nb_val = nb_light.get(nb_idx);
-            let ps = ((nb_val >> 12) & 0xF).saturating_sub(1);
-            let pr = ((nb_val >> 8) & 0xF).saturating_sub(1);
-            let pg = ((nb_val >> 4) & 0xF).saturating_sub(1);
-            let pb = (nb_val & 0xF).saturating_sub(1);
+            let ps = ((*nb_val >> 12) & 0xF).saturating_sub(1);
+            let pr = ((*nb_val >> 8) & 0xF).saturating_sub(1);
+            let pg = ((*nb_val >> 4) & 0xF).saturating_sub(1);
+            let pb = (*nb_val & 0xF).saturating_sub(1);
             if ps == 0 && pr == 0 && pg == 0 && pb == 0 {
-                continue;
+                return;
             }
-            let cur = slab[my_idx];
-            let ns = ((cur >> 12) & 0xF).max(ps);
-            let nr = ((cur >> 8) & 0xF).max(pr);
-            let ng = ((cur >> 4) & 0xF).max(pg);
-            let nb = (cur & 0xF).max(pb);
-            let next_val = (ns << 12) | (nr << 8) | (ng << 4) | nb;
-            if next_val != cur {
-                slab[my_idx] = next_val;
-                if ns > 1 || nr > 1 || ng > 1 || nb > 1 {
-                    #[expect(clippy::cast_possible_truncation, reason = "my_idx < 4096")]
-                    queue.push((slot, my_idx as u16));
+            for v in 0..LIGHT_EDGE {
+                for u in 0..LIGHT_EDGE {
+                    let my_idx = match dir {
+                        0 => cell_index(LIGHT_EDGE - 1, u, v),
+                        1 => cell_index(0, u, v),
+                        2 => cell_index(u, LIGHT_EDGE - 1, v),
+                        3 => cell_index(u, 0, v),
+                        4 => cell_index(u, v, LIGHT_EDGE - 1),
+                        _ => cell_index(u, v, 0),
+                    };
+                    if my_opaque.is_opaque(my_idx) {
+                        continue;
+                    }
+                    merge_light_cell(slab, slot, my_idx, ps, pr, pg, pb, queue);
+                }
+            }
+        }
+        ChunkLight::Dense(arr) => {
+            for v in 0..LIGHT_EDGE {
+                for u in 0..LIGHT_EDGE {
+                    let (my_idx, nb_idx) = match dir {
+                        0 => (cell_index(LIGHT_EDGE - 1, u, v), cell_index(0, u, v)),
+                        1 => (cell_index(0, u, v), cell_index(LIGHT_EDGE - 1, u, v)),
+                        2 => (cell_index(u, LIGHT_EDGE - 1, v), cell_index(u, 0, v)),
+                        3 => (cell_index(u, 0, v), cell_index(u, LIGHT_EDGE - 1, v)),
+                        4 => (cell_index(u, v, LIGHT_EDGE - 1), cell_index(u, v, 0)),
+                        _ => (cell_index(u, v, 0), cell_index(u, v, LIGHT_EDGE - 1)),
+                    };
+                    if my_opaque.is_opaque(my_idx) {
+                        continue;
+                    }
+                    let nb_val = arr[nb_idx];
+                    let ps = ((nb_val >> 12) & 0xF).saturating_sub(1);
+                    let pr = ((nb_val >> 8) & 0xF).saturating_sub(1);
+                    let pg = ((nb_val >> 4) & 0xF).saturating_sub(1);
+                    let pb = (nb_val & 0xF).saturating_sub(1);
+                    if ps == 0 && pr == 0 && pg == 0 && pb == 0 {
+                        continue;
+                    }
+                    merge_light_cell(slab, slot, my_idx, ps, pr, pg, pb, queue);
                 }
             }
         }
@@ -1092,5 +1453,83 @@ mod tests {
 
         let thick_sum = ChunkLightSummary::extract(&thick_roof, content);
         assert_eq!(thick_sum.col_blocked, [u64::MAX; 4]);
+    }
+
+    #[test]
+    fn remove_chunk_fast_paths_skip_open_sky_and_deep_rock_but_relight_unblocked_cave_and_rgb() {
+        let content = ContentRegistry::builtin_core();
+        let stone = content.block_id_by_name("core:stone").unwrap();
+        let lantern = content.block_id_by_name("core:lantern_stone").unwrap();
+
+        let air = ChunkData::uniform(VoxelSample::AIR);
+        let rock = ChunkData::uniform(VoxelSample {
+            block: stone,
+            ..VoxelSample::AIR
+        });
+        let lantern_chunk = ChunkData::from_fn(|idx| {
+            let [x, y, z] = idx.coords();
+            if x == 30 && y == 16 && z == 16 {
+                VoxelSample {
+                    block: lantern,
+                    ..VoxelSample::AIR
+                }
+            } else {
+                VoxelSample::AIR
+            }
+        });
+
+        let mut world = LightWorld::new();
+        let c_top_air = ChunkCoord::new(0, 2, 0);
+        let c_mid_roof = ChunkCoord::new(0, 1, 0);
+        let c_bot_cave = ChunkCoord::new(0, 0, 0);
+        let c_deep_rock = ChunkCoord::new(0, -1, 0);
+        let c_side_air = ChunkCoord::new(1, 0, 0);
+        let c_side_roof = ChunkCoord::new(1, 1, 0);
+
+        for (coord, data) in [
+            (c_top_air, &air),
+            (c_mid_roof, &rock),
+            (c_bot_cave, &lantern_chunk),
+            (c_deep_rock, &rock),
+            (c_side_roof, &rock),
+            (c_side_air, &air),
+        ] {
+            world.upsert_summary(coord, ChunkLightSummary::extract(data, content));
+        }
+        world.relight_dirty(&[
+            c_top_air,
+            c_mid_roof,
+            c_bot_cave,
+            c_deep_rock,
+            c_side_roof,
+            c_side_air,
+        ]);
+
+        // 1. 卸载满天光纯空气与深地底全实心块均 O(1) 返回空集合。
+        assert!(world.remove_chunk(c_top_air).is_empty());
+        assert!(world.remove_chunk(c_deep_rock).is_empty());
+
+        // 2. 卸载遮挡下方洞穴的顶盖块时，必须通知下方洞穴重算并恢复满天光。
+        let unblocked_dirty = world.remove_chunk(c_mid_roof);
+        assert!(unblocked_dirty.contains(&c_bot_cave));
+        world.relight_dirty(&unblocked_dirty);
+        assert_eq!(world.sample_cell(c_bot_cave, [8, 8, 8]).unwrap()[3], 15);
+
+        // 3. 卸载含 RGB 发光体的块时，必须通知邻接非实心块并清零残留 RGB 光照。
+        assert!(world.sample_cell(c_side_air, [0, 8, 8]).unwrap()[0] > 0);
+        let rgb_dirty = world.remove_chunk(c_bot_cave);
+        assert!(rgb_dirty.contains(&c_side_air));
+        world.relight_dirty(&rgb_dirty);
+        assert_eq!(world.sample_cell(c_side_air, [0, 8, 8]).unwrap(), [0; 4]);
+
+        // 4. 全满天光邻域时 `build_sample_grid_if_needed` 跳过网格构建，暗穴邻域时正常构建。
+        let mut sky_world = LightWorld::new();
+        let s0 = ChunkCoord::new(0, 0, 0);
+        let s1 = ChunkCoord::new(1, 0, 0);
+        sky_world.upsert_summary(s0, ChunkLightSummary::extract(&air, content));
+        sky_world.upsert_summary(s1, ChunkLightSummary::extract(&air, content));
+        sky_world.relight_dirty(&[s0, s1]);
+        assert!(sky_world.build_sample_grid_if_needed(s0).is_none());
+        assert!(world.build_sample_grid_if_needed(c_side_air).is_some());
     }
 }

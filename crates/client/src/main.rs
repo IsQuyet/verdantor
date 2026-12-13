@@ -373,6 +373,7 @@ fn setup_lighting(
             shadow_maps_enabled: false,
             ..default()
         },
+        Visibility::Hidden,
         Transform::default(),
     ));
 }
@@ -441,15 +442,11 @@ fn sync_handheld_light(
     inventory: Option<Res<PlayerInventory>>,
     edit_state: Option<Res<EditState>>,
     camera: Query<&Transform, (With<FlyCamera>, Without<HandheldLight>)>,
-    mut handheld: Query<(&mut PointLight, &mut Transform), With<HandheldLight>>,
+    mut handheld: Query<(&mut PointLight, &mut Visibility, &mut Transform), With<HandheldLight>>,
 ) {
-    let Ok((mut light, mut tf)) = handheld.single_mut() else {
+    let Ok((mut light, mut vis, mut tf)) = handheld.single_mut() else {
         return;
     };
-    if let Ok(cam_tf) = camera.single() {
-        tf.translation = cam_tf.translation + cam_tf.right() * 0.32 - cam_tf.up() * 0.25
-            + cam_tf.forward() * 0.18;
-    }
 
     let emissive = active_held_emissive_light(inventory.as_deref(), edit_state.as_deref());
     let max_c = emissive[0].max(emissive[1]).max(emissive[2]);
@@ -457,7 +454,14 @@ fn sync_handheld_light(
         if light.intensity != 0.0 {
             light.intensity = 0.0;
         }
+        if *vis != Visibility::Hidden {
+            *vis = Visibility::Hidden;
+        }
         return;
+    }
+    if let Ok(cam_tf) = camera.single() {
+        tf.translation = cam_tf.translation + cam_tf.right() * 0.32 - cam_tf.up() * 0.25
+            + cam_tf.forward() * 0.18;
     }
     let denom = f32::from(max_c);
     light.color = Color::srgb(
@@ -466,6 +470,9 @@ fn sync_handheld_light(
         f32::from(emissive[2]) / denom,
     );
     light.intensity = (denom / 15.0) * HANDHELD_MAX_INTENSITY_LUMENS;
+    if *vis != Visibility::Visible {
+        *vis = Visibility::Visible;
+    }
 }
 
 struct ResolvedInteractiveStartup {
@@ -1022,27 +1029,30 @@ mod tests {
         }
         app.update();
 
-        let (intensity, color) = {
+        let (intensity, vis, color) = {
             let world = app.world_mut();
-            let mut q = world.query_filtered::<&PointLight, With<HandheldLight>>();
-            let p = q.single(world).unwrap();
-            (p.intensity, p.color.to_srgba())
+            let mut q = world.query_filtered::<(&PointLight, &Visibility), With<HandheldLight>>();
+            let (p, v) = q.single(world).unwrap();
+            (p.intensity, *v, p.color.to_srgba())
         };
         assert!(intensity > 100_000.0);
+        assert_eq!(vis, Visibility::Visible);
         assert!(color.red > color.blue);
 
-        // 2. 切换至生存模式（背包无 Lantern Stone 存量）-> 手持光源关闭。
+        // 2. 切换至生存模式（背包无 Lantern Stone 存量）-> 手持光源关闭并隐藏。
         app.world_mut()
             .resource_mut::<PlayerInventory>()
             .profile
             .play_mode = world::PlayMode::Survival;
         app.update();
-        let survival_intensity = {
+        let (survival_intensity, survival_vis) = {
             let world = app.world_mut();
-            let mut q = world.query_filtered::<&PointLight, With<HandheldLight>>();
-            q.single(world).unwrap().intensity
+            let mut q = world.query_filtered::<(&PointLight, &Visibility), With<HandheldLight>>();
+            let (p, v) = q.single(world).unwrap();
+            (p.intensity, *v)
         };
         assert_eq!(survival_intensity, 0.0);
+        assert_eq!(survival_vis, Visibility::Hidden);
 
         // 3. 切换昼夜预设至 Night -> 日光、雾色与背景色联动切换。
         app.world_mut().resource_mut::<TimeOfDay>().0 = TimePreset::Night;

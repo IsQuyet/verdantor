@@ -367,7 +367,7 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
     let dpdx_w = dpdx(world_pos);
     let dpdy_w = dpdy(world_pos);
     let b_raw = clamp(in.light.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
-    let b_rgb = pow(b_raw, vec3<f32>(1.8));
+    let b_rgb = b_raw * b_raw;
     let b_lum = dot(b_rgb, vec3<f32>(0.299, 0.587, 0.114));
     let dl_dx = dpdx(b_lum);
     let dl_dy = dpdy(b_lum);
@@ -466,13 +466,17 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
     pbr.directional_shadow_factor = sun_gate;
 
     // 2. 天空环境光 + 洞穴极暗轮廓保底。
-    let sky_factor = pow(clamp(in.light.w, 0.0, 1.0), 1.6);
-    let sky_ambient = eval.albedo * eval.ao * terrain_uniform.sky_ambient_color.rgb * sky_factor;
-    let cave_floor = eval.albedo * eval.ao * terrain_uniform.cave_ambient_color.rgb;
+    let s = clamp(in.light.w, 0.0, 1.0);
+    let sky_factor = s * sqrt(s);
+    let ambient_lit = eval.albedo
+        * eval.ao
+        * (terrain_uniform.sky_ambient_color.rgb * sky_factor
+            + terrain_uniform.cave_ambient_color.rgb);
 
-    // 3. 法线浮雕增强的静态 RGB 方块光。
-    var b_relief = 1.0;
+    // 3. 法线浮雕增强的静态 RGB 方块光（仅在存在非零方块光时计算）。
+    var blocklight = vec3<f32>(0.0);
     if b_lum > 1e-4 {
+        var b_relief = 1.0;
         let len_dx = max(dot(dpdx_w, dpdx_w), 1e-8);
         let len_dy = max(dot(dpdy_w, dpdy_w), 1e-8);
         let grad_w = dpdx_w * (dl_dx / len_dx) + dpdy_w * (dl_dy / len_dy);
@@ -482,17 +486,17 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
             let ndotl = clamp(dot(pbr.N, light_dir_approx), -1.0, 1.0);
             b_relief = mix(0.78, 1.22, 0.5 + 0.5 * ndotl);
         }
+        blocklight = eval.albedo
+            * b_rgb
+            * terrain_uniform.cave_ambient_color.w
+            * b_relief
+            * mix(0.55, 1.0, eval.ao);
     }
-    let blocklight = eval.albedo
-        * b_rgb
-        * terrain_uniform.cave_ambient_color.w
-        * b_relief
-        * mix(0.55, 1.0, eval.ao);
 
     // 4. 物质自发光（L0-L4 远近统一可见，emissive.a = 0 绕过 BLENDER 曝光压暗直接进入线性 HDR）。
     let self_emissive = eval.emissive * 1.45;
     pbr.material.emissive = vec4<f32>(
-        sky_ambient + cave_floor + blocklight + self_emissive,
+        ambient_lit + blocklight + self_emissive,
         0.0,
     );
 
