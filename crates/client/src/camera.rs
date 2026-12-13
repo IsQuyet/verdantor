@@ -962,7 +962,10 @@ mod tests {
                     .is_some()
             );
 
-            // 2. 33ms 窗口内的下一帧（如 UI 悬停/窗口拖拽唤醒）：FlyCamera 休眠 0 3D 渲染开销，UI 相机与离屏画布持续呈现。
+            // 2. 29ms 窗口内的下一帧（如 UI 悬停/窗口拖拽唤醒）：FlyCamera 休眠 0 3D 渲染开销，UI 相机与离屏画布持续呈现。
+            app.world_mut()
+                .resource_mut::<RenderScalePresenter>()
+                .last_pause_3d_render = Some(Instant::now() + Duration::from_secs(60));
             app.update();
             let (fly_active_2, fly_img_2, fly_def_2, bd_active_2, bd_def_2, vp_disp_2, vp_vis_2) =
                 camera_snapshot(&mut app);
@@ -978,18 +981,16 @@ mod tests {
             app.world_mut().resource_mut::<ViewConfig>().lod_max = 2;
             app.update();
             assert!(camera_snapshot(&mut app).0);
+            app.world_mut()
+                .resource_mut::<RenderScalePresenter>()
+                .last_pause_3d_render = Some(Instant::now() + Duration::from_secs(60));
             app.update();
             assert!(!camera_snapshot(&mut app).0);
 
-            // 4. 经过 >=33ms 间隔后再次唤醒 FlyCamera 刷新 1 帧。
-            let prev = app
-                .world()
-                .resource::<RenderScalePresenter>()
-                .last_pause_3d_render
-                .unwrap();
+            // 4. 经过 >=29ms 间隔后再次唤醒 FlyCamera 刷新 1 帧。
             app.world_mut()
                 .resource_mut::<RenderScalePresenter>()
-                .last_pause_3d_render = Some(prev - PAUSED_LIVE_3D_INTERVAL);
+                .last_pause_3d_render = Some(Instant::now() - PAUSED_LIVE_3D_INTERVAL);
             app.update();
             assert!(camera_snapshot(&mut app).0);
         }

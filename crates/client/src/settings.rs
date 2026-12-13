@@ -1,6 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::thread;
 use std::time::{Duration, Instant};
 

@@ -18,8 +18,8 @@ Verdantor 是一款用 **Rust + Bevy 0.20** 构建的高性能体素沙盒引擎
 安装 [Rustup](https://rustup.rs/) 后，仓库通过 `rust-toolchain.toml` 自动选用指定工具链，无需任何额外脚本或系统依赖：
 
 ```sh
-git clone https://github.com/Qu1et-x/Verdantor.git
-cd Verdantor
+git clone https://github.com/IsQuyet/verdantor.git
+cd verdantor
 cargo run --release -p client
 ```
 

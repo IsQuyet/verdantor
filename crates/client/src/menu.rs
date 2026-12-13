@@ -2230,10 +2230,10 @@ mod tests {
     }
 
     fn advance_within_pause_3d_window(app: &mut App) {
-        // 刷新时间戳消除 debug UI 布局与并行测试线程调度的墙钟抖动，确保次帧落在 29ms 节流窗口内。
+        // 将时间戳锚定到未来窗口内，彻底消除慢速 CI/并行测试下 app.update() 超 29ms 导致的墙钟抖动。
         let mut presenter = app.world_mut().resource_mut::<RenderScalePresenter>();
         assert!(presenter.last_pause_3d_render.is_some());
-        presenter.last_pause_3d_render = Some(std::time::Instant::now());
+        presenter.last_pause_3d_render = Some(std::time::Instant::now() + Duration::from_secs(60));
         app.update();
     }
 
