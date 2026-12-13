@@ -25,3 +25,12 @@ allow_attributes_without_reason = "warn"
 dbg_macro = "warn"
 items_after_test_module = "warn"
 self_named_module_files = "warn"
+
+# Bevy 与 32³ 体素构网/光照循环在 opt-level=0 下比优化构建慢 20–40 倍；
+# 对本仓启用轻度优化（保留 debug_assertions 与溢出检查）并对第三方依赖开启 opt-level=2（编译一次即长期缓存），
+# 从根源消灭慢速 CI 上的 debug 测试超时并显著加速本地开发运行。
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
