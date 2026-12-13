@@ -78,3 +78,54 @@ inputs = [
     { item = "core:sand", count = 1 },
 ]
 
+[[recipes]]
+id = "core:magma_from_rock_lantern"
+output = "core:magma"
+output_count = 2
+inputs = [
+    { item = "core:rock", count = 2 },
+    { item = "core:lantern_stone", count = 1 },
+]
+
+[[recipes]]
+id = "core:cobblestone_from_rock_stone"
+output = "core:cobblestone"
+output_count = 2
+inputs = [
+    { item = "core:rock", count = 1 },
+    { item = "core:stone", count = 1 },
+]
+
+[[recipes]]
+id = "core:plaster_from_sand_soil"
+output = "core:plaster"
+output_count = 4
+inputs = [
+    { item = "core:sand", count = 2 },
+    { item = "core:soil", count = 1 },
+]
+
+[[recipes]]
+id = "core:slate_from_stone"
+output = "core:slate"
+output_count = 4
+inputs = [{ item = "core:stone", count = 2 }]
+
+[[recipes]]
+id = "core:snow_from_sand_crystal"
+output = "core:snow"
+output_count = 4
+inputs = [
+    { item = "core:sand", count = 2 },
+    { item = "core:glow_crystal", count = 1 },
+]
+
+[[recipes]]
+id = "core:iron_from_rock_stone"
+output = "core:iron"
+output_count = 2
+inputs = [
+    { item = "core:rock", count = 2 },
+    { item = "core:stone", count = 2 },
+]
+

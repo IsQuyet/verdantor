@@ -1131,18 +1131,20 @@ uv_scale = 1.0
         assert_eq!(reg_v2.block_id_by_name("core:brick"), Some(BlockId(4)));
         assert_eq!(reg_v2.block_id_by_name("core:copper"), Some(BlockId(5)));
 
+        let base_blocks = ContentRegistry::builtin_core().placeable_blocks().len();
+        let copper_id = BlockId((base_blocks + 1) as u16);
         let (storage2, meta2, bound_v2) =
             open_world_storage(world_dir.path(), &reg_v2).expect("reopen v2 world");
-        // 绑定世界调色板后：1..=9 保持原槽位，新增 copper 占空闲槽位 10。
+        // 绑定世界调色板后：1..=base_blocks 保持原槽位，新增 copper 占空闲槽位 base_blocks + 1。
         assert_eq!(bound_v2.block_id_by_name("core:rock"), Some(BlockId(3)));
         assert_eq!(bound_v2.block_id_by_name("core:brick"), Some(BlockId(5)));
         assert_eq!(bound_v2.block_id_by_name("core:stone"), Some(BlockId(6)));
         assert_eq!(bound_v2.block_id_by_name("core:wood"), Some(BlockId(7)));
-        assert_eq!(bound_v2.block_id_by_name("core:copper"), Some(BlockId(10)));
+        assert_eq!(bound_v2.block_id_by_name("core:copper"), Some(copper_id));
         assert_eq!(bound_v2.block(BlockId(3)).unwrap().id, "core:rock");
         assert_eq!(bound_v2.block(BlockId(5)).unwrap().id, "core:brick");
         assert_eq!(bound_v2.block(BlockId(7)).unwrap().id, "core:wood");
-        assert_eq!(bound_v2.block(BlockId(10)).unwrap().id, "core:copper");
+        assert_eq!(bound_v2.block(copper_id).unwrap().id, "core:copper");
 
         let gen2 = TerrainGenerator::from_registry(
             TerrainConfig {
@@ -1177,37 +1179,30 @@ uv_scale = 1.0
 
         // 再建新增的 copper 并校验重启后依旧精确恢复。
         let copper_vox = [brick_vox[0], brick_vox[1] + 1, brick_vox[2]];
-        let copper_out = streamer2.edit_block(copper_vox, BlockId(10));
+        let copper_out = streamer2.edit_block(copper_vox, copper_id);
         assert_eq!(copper_out.modified_voxels, 1);
         assert!(copper_out.updated_meshes.iter().any(|(_, g)| {
             g.vertices
                 .iter()
-                .any(|v| mesher::decode_block_material(v.materials[0]) == Some(BlockId(10)))
+                .any(|v| mesher::decode_block_material(v.materials[0]) == Some(copper_id))
         }));
         streamer2.shutdown_storage().expect("flush v2");
 
         let (storage3, meta3, bound_v3) =
             open_world_storage(world_dir.path(), &reg_v2).expect("reopen v3");
+        assert_eq!(meta3.block_palette.len(), base_blocks + 1);
+        assert_eq!(meta3.block_palette[2], (3, "core:rock".to_owned()));
+        assert_eq!(meta3.block_palette[4], (5, "core:brick".to_owned()));
+        assert_eq!(meta3.block_palette[6], (7, "core:wood".to_owned()));
         assert_eq!(
-            meta3.block_palette,
-            vec![
-                (1, "core:grass".to_owned()),
-                (2, "core:soil".to_owned()),
-                (3, "core:rock".to_owned()),
-                (4, "core:sand".to_owned()),
-                (5, "core:brick".to_owned()),
-                (6, "core:stone".to_owned()),
-                (7, "core:wood".to_owned()),
-                (8, "core:lantern_stone".to_owned()),
-                (9, "core:glow_crystal".to_owned()),
-                (10, "core:copper".to_owned()),
-            ]
+            meta3.block_palette.last(),
+            Some(&(copper_id.0, "core:copper".to_owned()))
         );
         let c_cc = ChunkCoord::from_world_voxel(copper_vox[0], copper_vox[1], copper_vox[2]);
         let c_lp = LocalPos::from_world_voxel(copper_vox[0], copper_vox[1], copper_vox[2]);
         let reloaded_copper = storage3.load_chunk(c_cc).unwrap().unwrap();
-        assert_eq!(reloaded_copper.get(c_lp.index()).block, BlockId(10));
-        assert_eq!(bound_v3.block(BlockId(10)).unwrap().id, "core:copper");
+        assert_eq!(reloaded_copper.get(c_lp.index()).block, copper_id);
+        assert_eq!(bound_v3.block(copper_id).unwrap().id, "core:copper");
         storage3.flush_and_shutdown().unwrap();
     }
 }

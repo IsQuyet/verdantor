@@ -23,8 +23,8 @@ use crate::player::{MoveMode, PlayerState};
 const GRID_COLS: u8 = DEFAULT_INVENTORY_WIDTH;
 const GRID_ROWS: u8 = DEFAULT_INVENTORY_HEIGHT;
 const GRID_SLOTS: usize = (GRID_COLS as usize) * (GRID_ROWS as usize);
-const MAX_RECIPE_SLOTS: usize = 12;
-const MAX_CREATIVE_SLOTS: usize = 16;
+const MAX_RECIPE_SLOTS: usize = 20;
+const MAX_CREATIVE_SLOTS: usize = 24;
 
 const CELL_PX: f32 = 44.0;
 const CELL_GAP: f32 = 2.0;
@@ -326,10 +326,10 @@ fn spawn_inventory_ui(mut commands: Commands, menu: Res<PauseMenuState>) {
                         }
                     });
 
-                    // Crafting / Creative Catalog panel
+                    // Crafting / Creative Catalog panel (2-column wrap grid so expanded packs fit within 720p)
                     body.spawn((
                         Node {
-                            width: Val::Px(300.0),
+                            width: Val::Px(380.0),
                             min_height: Val::Px(GRID_H_PX),
                             padding: UiRect::all(Val::Px(10.0)),
                             flex_direction: FlexDirection::Column,
@@ -349,68 +349,80 @@ fn spawn_inventory_ui(mut commands: Commands, menu: Res<PauseMenuState>) {
                             TextFont::from_font_size(FontSize::Px(15.0)),
                             TextColor(TEXT_PRIMARY),
                         ));
-                        for idx in 0..MAX_RECIPE_SLOTS {
-                            craft
-                                .spawn((
-                                    InventoryRecipeRow(idx),
-                                    InventoryButton(InventoryAction::CraftRecipe(idx)),
-                                    RelativeCursorPosition::default(),
-                                    Visibility::Hidden,
-                                    Node {
-                                        display: Display::None,
-                                        flex_direction: FlexDirection::Column,
-                                        align_items: AlignItems::FlexStart,
-                                        row_gap: Val::Px(2.0),
-                                        padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
-                                        border: UiRect::all(Val::Px(1.0)),
-                                        border_radius: BorderRadius::all(Val::Px(5.0)),
-                                        ..default()
-                                    },
-                                    BackgroundColor(BTN_BG),
-                                    BorderColor::all(BTN_BORDER),
-                                ))
-                                .with_children(|row| {
-                                    row.spawn((
-                                        InventoryTextSlot::RecipeTitle(idx),
+                        craft
+                            .spawn(Node {
+                                width: Val::Percent(100.0),
+                                flex_direction: FlexDirection::Row,
+                                flex_wrap: FlexWrap::Wrap,
+                                align_items: AlignItems::FlexStart,
+                                row_gap: Val::Px(6.0),
+                                column_gap: Val::Px(6.0),
+                                ..default()
+                            })
+                            .with_children(|list| {
+                                for idx in 0..MAX_RECIPE_SLOTS {
+                                    list.spawn((
+                                        InventoryRecipeRow(idx),
+                                        InventoryButton(InventoryAction::CraftRecipe(idx)),
+                                        RelativeCursorPosition::default(),
+                                        Visibility::Hidden,
+                                        Node {
+                                            display: Display::None,
+                                            width: Val::Percent(48.5),
+                                            flex_direction: FlexDirection::Column,
+                                            align_items: AlignItems::FlexStart,
+                                            row_gap: Val::Px(2.0),
+                                            padding: UiRect::axes(Val::Px(8.0), Val::Px(5.0)),
+                                            border: UiRect::all(Val::Px(1.0)),
+                                            border_radius: BorderRadius::all(Val::Px(5.0)),
+                                            ..default()
+                                        },
+                                        BackgroundColor(BTN_BG),
+                                        BorderColor::all(BTN_BORDER),
+                                    ))
+                                    .with_children(|row| {
+                                        row.spawn((
+                                            InventoryTextSlot::RecipeTitle(idx),
+                                            Text::new(""),
+                                            TextFont::from_font_size(FontSize::Px(12.0)),
+                                            TextColor(TEXT_PRIMARY),
+                                        ));
+                                        row.spawn((
+                                            InventoryTextSlot::RecipeInputs(idx),
+                                            Text::new(""),
+                                            TextFont::from_font_size(FontSize::Px(10.0)),
+                                            TextColor(TEXT_MUTED),
+                                        ));
+                                    });
+                                }
+                                for idx in 0..MAX_CREATIVE_SLOTS {
+                                    list.spawn((
+                                        InventoryCreativeRow(idx),
+                                        InventoryButton(InventoryAction::BindCreativeItem(idx)),
+                                        RelativeCursorPosition::default(),
+                                        Visibility::Hidden,
+                                        Node {
+                                            display: Display::None,
+                                            width: Val::Percent(48.5),
+                                            flex_direction: FlexDirection::Row,
+                                            justify_content: JustifyContent::SpaceBetween,
+                                            align_items: AlignItems::Center,
+                                            padding: UiRect::axes(Val::Px(8.0), Val::Px(5.0)),
+                                            border: UiRect::all(Val::Px(1.0)),
+                                            border_radius: BorderRadius::all(Val::Px(5.0)),
+                                            ..default()
+                                        },
+                                        BackgroundColor(BTN_BG),
+                                        BorderColor::all(BTN_BORDER),
+                                    ))
+                                    .with_child((
+                                        InventoryTextSlot::CreativeLabel(idx),
                                         Text::new(""),
-                                        TextFont::from_font_size(FontSize::Px(13.0)),
+                                        TextFont::from_font_size(FontSize::Px(11.5)),
                                         TextColor(TEXT_PRIMARY),
                                     ));
-                                    row.spawn((
-                                        InventoryTextSlot::RecipeInputs(idx),
-                                        Text::new(""),
-                                        TextFont::from_font_size(FontSize::Px(11.0)),
-                                        TextColor(TEXT_MUTED),
-                                    ));
-                                });
-                        }
-                        for idx in 0..MAX_CREATIVE_SLOTS {
-                            craft
-                                .spawn((
-                                    InventoryCreativeRow(idx),
-                                    InventoryButton(InventoryAction::BindCreativeItem(idx)),
-                                    RelativeCursorPosition::default(),
-                                    Visibility::Hidden,
-                                    Node {
-                                        display: Display::None,
-                                        flex_direction: FlexDirection::Row,
-                                        justify_content: JustifyContent::SpaceBetween,
-                                        align_items: AlignItems::Center,
-                                        padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
-                                        border: UiRect::all(Val::Px(1.0)),
-                                        border_radius: BorderRadius::all(Val::Px(5.0)),
-                                        ..default()
-                                    },
-                                    BackgroundColor(BTN_BG),
-                                    BorderColor::all(BTN_BORDER),
-                                ))
-                                .with_child((
-                                    InventoryTextSlot::CreativeLabel(idx),
-                                    Text::new(""),
-                                    TextFont::from_font_size(FontSize::Px(12.0)),
-                                    TextColor(TEXT_PRIMARY),
-                                ));
-                        }
+                                }
+                            });
                     });
                 });
             });

@@ -121,6 +121,9 @@ diggable = true
 base_color = [1.0, 0.78, 0.42]
 roughness = 0.45
 uv_scale = 1.0
+albedo = "textures/lantern_stone_albedo.jpg"
+normal = "textures/lantern_stone_normal.jpg"
+roughness_map = "textures/lantern_stone_roughness.jpg"
 emissive_light = [15, 11, 6]
 
 [[materials]]
@@ -134,5 +137,101 @@ diggable = true
 base_color = [0.32, 0.85, 1.0]
 roughness = 0.25
 uv_scale = 1.0
+albedo = "textures/glow_crystal_albedo.jpg"
+normal = "textures/glow_crystal_normal.jpg"
+roughness_map = "textures/glow_crystal_roughness.jpg"
 emissive_light = [4, 12, 15]
+
+[[materials]]
+id = "core:magma"
+display_name = "Magma"
+forms = ["natural", "block"]
+grid_size = [1, 1]
+stack_limit = 100
+hardness = 2.2
+diggable = true
+base_color = [0.85, 0.28, 0.06]
+roughness = 0.65
+uv_scale = 0.75
+albedo = "textures/magma_albedo.jpg"
+normal = "textures/magma_normal.jpg"
+roughness_map = "textures/magma_roughness.jpg"
+emissive_light = [15, 5, 1]
+
+[[materials]]
+id = "core:cobblestone"
+display_name = "Cobblestone"
+forms = ["block"]
+grid_size = [2, 1]
+stack_limit = 200
+hardness = 2.6
+diggable = true
+base_color = [0.36, 0.37, 0.36]
+roughness = 0.86
+uv_scale = 0.75
+albedo = "textures/cobblestone_albedo.jpg"
+normal = "textures/cobblestone_normal.jpg"
+roughness_map = "textures/cobblestone_roughness.jpg"
+ao_map = "textures/cobblestone_ao.jpg"
+
+[[materials]]
+id = "core:plaster"
+display_name = "Plaster"
+forms = ["block"]
+grid_size = [2, 1]
+stack_limit = 200
+hardness = 1.6
+diggable = true
+base_color = [0.82, 0.80, 0.76]
+roughness = 0.88
+uv_scale = 0.75
+albedo = "textures/plaster_albedo.jpg"
+normal = "textures/plaster_normal.jpg"
+roughness_map = "textures/plaster_roughness.jpg"
+
+[[materials]]
+id = "core:slate"
+display_name = "Slate"
+forms = ["block"]
+grid_size = [2, 1]
+stack_limit = 200
+hardness = 2.4
+diggable = true
+base_color = [0.20, 0.22, 0.26]
+roughness = 0.72
+uv_scale = 1.0
+albedo = "textures/slate_albedo.jpg"
+normal = "textures/slate_normal.jpg"
+roughness_map = "textures/slate_roughness.jpg"
+ao_map = "textures/slate_ao.jpg"
+
+[[materials]]
+id = "core:snow"
+display_name = "Snow"
+forms = ["natural", "block"]
+grid_size = [1, 1]
+stack_limit = 100
+hardness = 0.4
+diggable = true
+base_color = [0.86, 0.89, 0.94]
+roughness = 0.82
+uv_scale = 0.5
+albedo = "textures/snow_albedo.jpg"
+normal = "textures/snow_normal.jpg"
+roughness_map = "textures/snow_roughness.jpg"
+
+[[materials]]
+id = "core:iron"
+display_name = "Iron"
+forms = ["block"]
+grid_size = [2, 1]
+stack_limit = 100
+hardness = 4.0
+diggable = true
+base_color = [0.54, 0.56, 0.60]
+roughness = 0.42
+uv_scale = 1.0
+albedo = "textures/iron_albedo.jpg"
+normal = "textures/iron_normal.jpg"
+roughness_map = "textures/iron_roughness.jpg"
 
