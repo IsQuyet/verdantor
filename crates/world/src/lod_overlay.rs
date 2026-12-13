@@ -12,7 +12,6 @@ use voxel::{
 };
 
 use crate::{
-    content::ContentRegistry,
     lod::{LodCoord, MAX_LOD_LEVEL},
     storage::WorldStorage,
     worldgen::{TerrainGenerator, WorldgenScratch, encode_distance_f32},
@@ -24,24 +23,9 @@ static EMPTY_BLOCK_CHUNK: ChunkData = ChunkData::uniform(VoxelSample::AIR);
 
 /// 稀疏 L0 脏块到 L1–L4 远景粗块的按需叠加索引与共享数据缓存。
 ///
-/// # Why / Purpose
-/// 未被玩家修改过的远景块保持纯程序化直通（`O(1)` 零额外开销），一旦某些 L0 块被编辑过，
-/// 远景 L1–L4 粗块必须实时叠加这些编辑并保留关键自发光体素（如 `core:lantern_stone` /
-/// `core:glow_crystal`），避免飞远后建筑或夜间灯标闪烁消失。
-///
-/// # Requires / Pitfalls
-/// - 创建或调用 `WorldStreamer::with_content` 替换注册表时，必须同步更新 `content`，否则自发光查表会沿用旧数据。
-/// - L1–L4 对常规硬方块采用占比阈值过滤零碎噪点；自发光体素只要粗格内存在 `>= 1` 个实例即绕过阈值并优先中选。
-///
-/// # Performance Overhead / Tradeoffs
-/// - 未触及脏 L0 块的远景节点在 `prepare_lod_job` 直接返回 `None`（零堆分配与零体素扫描）；
-///   仅脏块下采样阶段对实体非零体素做 `O(1)` 切片查表判定自发光。
-///
-/// # High-level Mechanism
-/// 维护 `dirty_l0` 与 `lod_to_dirty` 双向索引及 `chunk_cache` 只读快照，后台 Rayon 任务命中时将 L0 脏块
-/// 按 L1–L4 粗网格下采样叠加后再交由 `SurfaceScratch` 构网。
+/// 未被任何脏 L0 块（含 1 格粗 halo 边界）触及的远景块保持 `O(1)` 零额外开销快路径。
+#[derive(Default)]
 pub(crate) struct LodOverlay {
-    content: Arc<ContentRegistry>,
     dirty_l0: HashSet<ChunkCoord>,
     lod_to_dirty: HashMap<LodCoord, Vec<ChunkCoord>>,
     chunk_cache: Arc<RwLock<HashMap<ChunkCoord, Arc<ChunkData>>>>,
@@ -49,15 +33,8 @@ pub(crate) struct LodOverlay {
     max_registered_lod: u8,
 }
 
-impl Default for LodOverlay {
-    fn default() -> Self {
-        Self::new(ContentRegistry::builtin_core_arc())
-    }
-}
-
 /// 传给后台 Rayon 构网线程的只读叠加任务快照。
 pub(crate) struct LodOverlayJob {
-    content: Arc<ContentRegistry>,
     coord: LodCoord,
     dirty_coords: Vec<ChunkCoord>,
     cached: Vec<Option<Arc<ChunkData>>>,
@@ -66,22 +43,6 @@ pub(crate) struct LodOverlayJob {
 }
 
 impl LodOverlay {
-    #[must_use]
-    pub(crate) fn new(content: Arc<ContentRegistry>) -> Self {
-        Self {
-            content,
-            dirty_l0: HashSet::new(),
-            lod_to_dirty: HashMap::new(),
-            chunk_cache: Arc::new(RwLock::new(HashMap::new())),
-            refresh_pending: HashSet::new(),
-            max_registered_lod: 0,
-        }
-    }
-
-    pub(crate) fn set_content(&mut self, content: Arc<ContentRegistry>) {
-        self.content = content;
-    }
-
     /// 启动时从 `WorldStorage` 注册已有脏 L0 坐标集合（不立即读盘体素载荷）。
     pub(crate) fn register_stored_coords(&mut self, coords: &[ChunkCoord], max_lod: u8) {
         let target_lod = max_lod.min(MAX_LOD_LEVEL).max(self.max_registered_lod);
@@ -182,7 +143,6 @@ impl LodOverlay {
             .map(|c| cache_guard.as_ref().and_then(|m| m.get(c).cloned()))
             .collect();
         Some(LodOverlayJob {
-            content: Arc::clone(&self.content),
             coord: lod,
             dirty_coords: dirty.clone(),
             cached,
@@ -270,7 +230,6 @@ impl LodOverlayJob {
             for &(c_coord, ref chunk) in &resolved {
                 if !chunk.shares_column(&EMPTY_BLOCK_CHUNK, ColumnKind::Block) {
                     apply_block_chunk(
-                        &self.content,
                         self.coord,
                         lod_origin,
                         c_coord,
@@ -286,15 +245,7 @@ impl LodOverlayJob {
         {
             let (densities, materials) = surf_scratch.halo_buffers_mut();
             for &(c_coord, ref chunk) in &resolved {
-                apply_natural_chunk(
-                    &self.content,
-                    self.coord,
-                    lod_origin,
-                    c_coord,
-                    chunk,
-                    densities,
-                    materials,
-                );
+                apply_natural_chunk(self.coord, lod_origin, c_coord, chunk, densities, materials);
             }
         }
 
@@ -433,105 +384,6 @@ fn thin_natural_preservation(
     }
 }
 
-struct NaturalCellAccum {
-    sum_d: u32,
-    min_d: u8,
-    solid_count: u32,
-    counts: [(u16, u16); 16],
-    count_len: usize,
-    emissive_solid_count: u32,
-    emissive_min_d: u8,
-    emissive_counts: [(u16, u16); 16],
-    emissive_len: usize,
-}
-
-impl NaturalCellAccum {
-    #[inline]
-    fn new() -> Self {
-        Self {
-            sum_d: 0,
-            min_d: u8::MAX,
-            solid_count: 0,
-            counts: [(0, 0); 16],
-            count_len: 0,
-            emissive_solid_count: 0,
-            emissive_min_d: u8::MAX,
-            emissive_counts: [(0, 0); 16],
-            emissive_len: 0,
-        }
-    }
-
-    #[inline]
-    fn push_uniform(&mut self, s: NaturalSample, weight: usize, content: &ContentRegistry) {
-        let d = s.density();
-        self.sum_d += (weight as u32) * u32::from(d);
-        self.min_d = self.min_d.min(d);
-        if s.is_inside() {
-            self.solid_count += weight as u32;
-        }
-        let mat = s.material();
-        if mat.0 != 0 {
-            let w16 = weight as u16;
-            accum_id_weighted(&mut self.counts, &mut self.count_len, mat.0, w16);
-            if s.is_inside() && content.natural_emissive(mat) != [0, 0, 0] {
-                self.emissive_solid_count += weight as u32;
-                self.emissive_min_d = self.emissive_min_d.min(d);
-                accum_id_weighted(
-                    &mut self.emissive_counts,
-                    &mut self.emissive_len,
-                    mat.0,
-                    w16,
-                );
-            }
-        }
-    }
-
-    #[inline]
-    fn push_sample(&mut self, s: NaturalSample, content: &ContentRegistry) {
-        let d = s.density();
-        self.sum_d += u32::from(d);
-        self.min_d = self.min_d.min(d);
-        if s.is_inside() {
-            self.solid_count += 1;
-        }
-        let mat = s.material();
-        if mat.0 != 0 {
-            accum_id(&mut self.counts, &mut self.count_len, mat.0);
-            if s.is_inside() && content.natural_emissive(mat) != [0, 0, 0] {
-                self.emissive_solid_count += 1;
-                self.emissive_min_d = self.emissive_min_d.min(d);
-                accum_id(&mut self.emissive_counts, &mut self.emissive_len, mat.0);
-            }
-        }
-    }
-
-    #[inline]
-    fn pick_material(&self) -> NaturalId {
-        if self.emissive_solid_count > 0 {
-            NaturalId(majority_id(&self.emissive_counts[..self.emissive_len]))
-        } else {
-            NaturalId(majority_id(&self.counts[..self.count_len]))
-        }
-    }
-}
-
-#[inline]
-fn pick_block_lod_cell(
-    threshold: u16,
-    total: u16,
-    counts: &[(u16, u16)],
-    emissive_total: u16,
-    emissive_counts: &[(u16, u16)],
-) -> Option<BlockId> {
-    if emissive_total >= 1 {
-        Some(BlockId(majority_id(emissive_counts)))
-    } else if total >= threshold {
-        Some(BlockId(majority_id(counts)))
-    } else {
-        None
-    }
-}
-
 #[inline]
 #[expect(
     clippy::too_many_arguments,
@@ -543,40 +395,35 @@ fn write_natural_lod_cell(
     n_voxels: u32,
     max_sat_solid: u8,
     min_sat_air: u8,
-    acc: &NaturalCellAccum,
+    sum_d: u32,
+    min_d: u8,
+    solid_count: u32,
+    counts: &[(u16, u16)],
     dst: usize,
     densities: &mut [u8],
     materials: &mut [NaturalId],
 ) {
-    if acc.sum_d == 0 {
+    if sum_d == 0 {
         if densities[dst] > max_sat_solid {
             densities[dst] = max_sat_solid;
-            materials[dst] = acc.pick_material();
-        } else if acc.emissive_solid_count > 0 {
-            materials[dst] = acc.pick_material();
+            materials[dst] = NaturalId(majority_id(counts));
         }
-    } else if acc.sum_d == 255 * n_voxels {
+    } else if sum_d == 255 * n_voxels {
         if densities[dst] < min_sat_air {
             densities[dst] = min_sat_air;
             materials[dst] = NaturalId(0);
         }
-    } else if acc.emissive_solid_count > 0 && level <= 2 {
-        // L1/L2 自发光灯标穿透阈值保形：即使粗格内仅含 1 格发光体素也强制维持实体与自发光材质。
-        let min_d_l0 = (f32::from(acc.emissive_min_d) - 128.0) / 64.0;
+    } else if thin_natural_preservation(level, step_f, densities[dst], min_d, solid_count) {
+        let min_d_l0 = (f32::from(min_d) - 128.0) / 64.0;
         let cd = encode_distance_f32(min_d_l0 / step_f).min(NaturalSample::SURFACE - 1);
         densities[dst] = cd;
-        materials[dst] = acc.pick_material();
-    } else if thin_natural_preservation(level, step_f, densities[dst], acc.min_d, acc.solid_count) {
-        let min_d_l0 = (f32::from(acc.min_d) - 128.0) / 64.0;
-        let cd = encode_distance_f32(min_d_l0 / step_f).min(NaturalSample::SURFACE - 1);
-        densities[dst] = cd;
-        materials[dst] = acc.pick_material();
+        materials[dst] = NaturalId(majority_id(counts));
     } else {
-        let avg_d_l0 = (acc.sum_d as f32 / n_voxels as f32 - 128.0) / 64.0;
+        let avg_d_l0 = (sum_d as f32 / n_voxels as f32 - 128.0) / 64.0;
         let cd = encode_distance_f32(avg_d_l0 / step_f);
         densities[dst] = cd;
         materials[dst] = if cd < NaturalSample::SURFACE {
-            acc.pick_material()
+            NaturalId(majority_id(counts))
         } else {
             NaturalId(0)
         };
@@ -610,7 +457,6 @@ fn brick_cell_overlap(
 }
 
 fn apply_natural_chunk(
-    content: &ContentRegistry,
     lod: LodCoord,
     lod_origin: [i64; 3],
     chunk_coord: ChunkCoord,
@@ -654,7 +500,11 @@ fn apply_natural_chunk(
                         continue;
                     }
                     let dst = row + fx_i as usize;
-                    let mut acc = NaturalCellAccum::new();
+                    let mut sum_d = 0_u32;
+                    let mut min_d = u8::MAX;
+                    let mut solid_count = 0_u32;
+                    let mut counts = [(0_u16, 0_u16); 16];
+                    let mut count_len = 0_usize;
                     for bz_off in 0..bricks_per_cell {
                         let bz = (cz as u8) * bricks_per_cell + bz_off;
                         for by_off in 0..bricks_per_cell {
@@ -665,12 +515,35 @@ fn apply_natural_chunk(
                                     .expect("Brick 坐标位于 0..4 合法范围内");
                                 match chunk.natural_brick(brick) {
                                     BrickView::Uniform(s) => {
-                                        acc.push_uniform(s, BRICK_VOLUME, content);
+                                        let d = s.density();
+                                        sum_d += (BRICK_VOLUME as u32) * u32::from(d);
+                                        min_d = min_d.min(d);
+                                        if s.is_inside() {
+                                            solid_count += BRICK_VOLUME as u32;
+                                        }
+                                        let m = s.material().0;
+                                        if m != 0 {
+                                            accum_id_weighted(
+                                                &mut counts,
+                                                &mut count_len,
+                                                m,
+                                                BRICK_VOLUME as u16,
+                                            );
+                                        }
                                     }
                                     BrickView::Mixed(mixed) => {
                                         mixed.decode_into(&mut nat_buf);
                                         for &s in &nat_buf {
-                                            acc.push_sample(s, content);
+                                            let d = s.density();
+                                            sum_d += u32::from(d);
+                                            min_d = min_d.min(d);
+                                            if s.is_inside() {
+                                                solid_count += 1;
+                                            }
+                                            let m = s.material().0;
+                                            if m != 0 {
+                                                accum_id(&mut counts, &mut count_len, m);
+                                            }
                                         }
                                     }
                                 }
@@ -683,7 +556,10 @@ fn apply_natural_chunk(
                         n_voxels,
                         max_sat_solid,
                         min_sat_air,
-                        &acc,
+                        sum_d,
+                        min_d,
+                        solid_count,
+                        &counts[..count_len],
                         dst,
                         densities,
                         materials,
@@ -731,10 +607,6 @@ fn apply_natural_chunk(
                                         if densities[dst] > max_sat_solid {
                                             densities[dst] = max_sat_solid;
                                             materials[dst] = mat;
-                                        } else if mat.0 != 0
-                                            && content.natural_emissive(mat) != [0, 0, 0]
-                                        {
-                                            materials[dst] = mat;
                                         }
                                     } else if d == u8::MAX {
                                         if densities[dst] < min_sat_air {
@@ -770,13 +642,27 @@ fn apply_natural_chunk(
                                     let lx0 = cx * step;
                                     let dst = row + fx;
 
-                                    let mut acc = NaturalCellAccum::new();
+                                    let mut sum_d = 0_u32;
+                                    let mut min_d = u8::MAX;
+                                    let mut solid_count = 0_u32;
+                                    let mut counts = [(0_u16, 0_u16); 16];
+                                    let mut count_len = 0_usize;
                                     for sz in lz0..lz0 + step {
                                         let z_off = sz * BRICK_EDGE2_USIZE;
                                         for sy in ly0..ly0 + step {
                                             let s_row = z_off + sy * BRICK_EDGE_USIZE;
                                             for sx in lx0..lx0 + step {
-                                                acc.push_sample(nat_buf[s_row + sx], content);
+                                                let s = nat_buf[s_row + sx];
+                                                let d = s.density();
+                                                sum_d += u32::from(d);
+                                                min_d = min_d.min(d);
+                                                if s.is_inside() {
+                                                    solid_count += 1;
+                                                }
+                                                let m = s.material().0;
+                                                if m != 0 {
+                                                    accum_id(&mut counts, &mut count_len, m);
+                                                }
                                             }
                                         }
                                     }
@@ -787,7 +673,10 @@ fn apply_natural_chunk(
                                         n_voxels,
                                         max_sat_solid,
                                         min_sat_air,
-                                        &acc,
+                                        sum_d,
+                                        min_d,
+                                        solid_count,
+                                        &counts[..count_len],
                                         dst,
                                         densities,
                                         materials,
@@ -802,12 +691,7 @@ fn apply_natural_chunk(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "L1-L4 硬方块下采样聚合需要同时写入 halo 与中心区状态标记"
-)]
 fn apply_block_chunk(
-    content: &ContentRegistry,
     lod: LodCoord,
     lod_origin: [i64; 3],
     chunk_coord: ChunkCoord,
@@ -856,9 +740,6 @@ fn apply_block_chunk(
                     let mut total = 0_u16;
                     let mut counts = [(0_u16, 0_u16); 16];
                     let mut count_len = 0_usize;
-                    let mut emissive_total = 0_u16;
-                    let mut emissive_counts = [(0_u16, 0_u16); 16];
-                    let mut emissive_len = 0_usize;
                     for bz_off in 0..bricks_per_cell {
                         let bz = (cz as u8) * bricks_per_cell + bz_off;
                         for by_off in 0..bricks_per_cell {
@@ -870,18 +751,13 @@ fn apply_block_chunk(
                                 match chunk.block_brick(brick) {
                                     BrickView::Uniform(BlockId(0)) => {}
                                     BrickView::Uniform(block) => {
-                                        let w = BRICK_VOLUME as u16;
-                                        total = total.saturating_add(w);
-                                        accum_id_weighted(&mut counts, &mut count_len, block.0, w);
-                                        if content.block_emissive(block) != [0, 0, 0] {
-                                            emissive_total = emissive_total.saturating_add(w);
-                                            accum_id_weighted(
-                                                &mut emissive_counts,
-                                                &mut emissive_len,
-                                                block.0,
-                                                w,
-                                            );
-                                        }
+                                        total = total.saturating_add(BRICK_VOLUME as u16);
+                                        accum_id_weighted(
+                                            &mut counts,
+                                            &mut count_len,
+                                            block.0,
+                                            BRICK_VOLUME as u16,
+                                        );
                                     }
                                     BrickView::Mixed(mixed) => {
                                         if mixed.mask().is_empty() {
@@ -892,15 +768,6 @@ fn apply_block_chunk(
                                             if b.0 != 0 {
                                                 total = total.saturating_add(1);
                                                 accum_id(&mut counts, &mut count_len, b.0);
-                                                if content.block_emissive(b) != [0, 0, 0] {
-                                                    emissive_total =
-                                                        emissive_total.saturating_add(1);
-                                                    accum_id(
-                                                        &mut emissive_counts,
-                                                        &mut emissive_len,
-                                                        b.0,
-                                                    );
-                                                }
                                             }
                                         }
                                     }
@@ -908,14 +775,8 @@ fn apply_block_chunk(
                             }
                         }
                     }
-                    if let Some(block) = pick_block_lod_cell(
-                        threshold,
-                        total,
-                        &counts[..count_len],
-                        emissive_total,
-                        &emissive_counts[..emissive_len],
-                    ) {
-                        blocks[row + mx] = block;
+                    if total >= threshold {
+                        blocks[row + mx] = BlockId(majority_id(&counts[..count_len]));
                         *halo_has_blocks = true;
                         if yz_in && (1..BLOCK_EDGE - 1).contains(&mx) {
                             *center_has_blocks = true;
@@ -990,39 +851,23 @@ fn apply_block_chunk(
                                     let mut total = 0_u16;
                                     let mut counts = [(0_u16, 0_u16); 16];
                                     let mut count_len = 0_usize;
-                                    let mut emissive_total = 0_u16;
-                                    let mut emissive_counts = [(0_u16, 0_u16); 16];
-                                    let mut emissive_len = 0_usize;
                                     for sz in lz0..lz0 + step {
                                         let z_off = sz * BRICK_EDGE2_USIZE;
                                         for sy in ly0..ly0 + step {
                                             let s_row = z_off + sy * BRICK_EDGE_USIZE;
                                             for sx in lx0..lx0 + step {
-                                                let block = blk_buf[s_row + sx];
-                                                if block.0 != 0 {
+                                                let id = blk_buf[s_row + sx].0;
+                                                if id != 0 {
                                                     total += 1;
-                                                    accum_id(&mut counts, &mut count_len, block.0);
-                                                    if content.block_emissive(block) != [0, 0, 0] {
-                                                        emissive_total += 1;
-                                                        accum_id(
-                                                            &mut emissive_counts,
-                                                            &mut emissive_len,
-                                                            block.0,
-                                                        );
-                                                    }
+                                                    accum_id(&mut counts, &mut count_len, id);
                                                 }
                                             }
                                         }
                                     }
 
-                                    if let Some(block) = pick_block_lod_cell(
-                                        threshold,
-                                        total,
-                                        &counts[..count_len],
-                                        emissive_total,
-                                        &emissive_counts[..emissive_len],
-                                    ) {
-                                        blocks[row + mx] = block;
+                                    if total >= threshold {
+                                        blocks[row + mx] =
+                                            BlockId(majority_id(&counts[..count_len]));
                                         *halo_has_blocks = true;
                                         if yz_in && (1..BLOCK_EDGE - 1).contains(&mx) {
                                             *center_has_blocks = true;
@@ -1718,128 +1563,5 @@ mod tests {
                 .any(|v| decode_block_material(v.materials[0]) == Some(core_brick())),
             "L4 远景粗块必须保留跨 Brick 聚合后的大型硬方块结构"
         );
-    }
-
-    #[test]
-    fn single_emissive_block_survives_l1_and_l2() {
-        let content = ContentRegistry::builtin_core_arc();
-        let lantern = content
-            .block_id_by_name("core:lantern_stone")
-            .expect("core:lantern_stone block");
-        let stone = content.block_id_by_name("core:stone").expect("core:stone");
-
-        let generator = TerrainGenerator::new(TerrainConfig::default());
-        let mut gs = WorldgenScratch::default();
-        let mut ss = SurfaceScratch::default();
-        let mut overlay = LodOverlay::new(Arc::clone(&content));
-
-        // 1. 空中孤立放置单个 1x1x1 lantern_stone，同时在相邻粗胞内与 7 个普通石块混居，
-        //    验证无论孤立(total=1 < threshold(2)=8)还是被普通方块包围，L1 与 L2 都稳定保留发光方块材质。
-        let chunk_coord = ChunkCoord::new(0, 1, 0);
-        let mut editor = ChunkData::uniform(VoxelSample::AIR).edit();
-        let isolated_idx = voxel::LocalPos::new(10, 10, 10)
-            .expect("LocalPos 合法")
-            .index();
-        editor.set_block(isolated_idx, lantern);
-
-        for dz in 0..2_u8 {
-            for dy in 0..2_u8 {
-                for dx in 0..2_u8 {
-                    let b = if (dx, dy, dz) == (0, 0, 0) {
-                        lantern
-                    } else {
-                        stone
-                    };
-                    let idx = voxel::LocalPos::new(16 + dx, 16 + dy, 16 + dz)
-                        .expect("LocalPos 合法")
-                        .index();
-                    editor.set_block(idx, b);
-                }
-            }
-        }
-        let dirty = Arc::new(editor.finish());
-        overlay.upsert_dirty_batch(&[(chunk_coord, dirty)], 4);
-
-        for level in [1_u8, 2_u8] {
-            let mut lod_coord = LodCoord::l0(chunk_coord);
-            for _ in 0..level {
-                lod_coord = lod_coord.parent();
-            }
-            let mut geom = SurfaceGeometry::default();
-            LodOverlayJob::run_or_procedural(
-                overlay.prepare_lod_job(lod_coord, None),
-                &generator,
-                lod_coord,
-                &mut gs,
-                &mut ss,
-                1.5,
-                &mut geom,
-            );
-            assert_valid_geom(&geom);
-            let lantern_verts = geom
-                .vertices
-                .iter()
-                .filter(|v| decode_block_material(v.materials[0]) == Some(lantern))
-                .count();
-            assert!(
-                lantern_verts >= 8,
-                "单个 1x1x1 lantern_stone 与被普通石块包围的灯石在 L{level} 都必须保留网格顶点 (found {lantern_verts})"
-            );
-        }
-    }
-
-    #[test]
-    fn single_emissive_natural_voxel_survives_l1_and_l2() {
-        let content = ContentRegistry::builtin_core_arc();
-        let lantern_nat = content
-            .natural_id_by_name("core:lantern_stone")
-            .expect("core:lantern_stone natural");
-
-        let generator = TerrainGenerator::new(TerrainConfig::default());
-        let mut gs = WorldgenScratch::default();
-        let mut ss = SurfaceScratch::default();
-        let mut overlay = LodOverlay::new(Arc::clone(&content));
-
-        // 在空中 chunk (0, 2, 0) 放置单个 1x1x1 实体自发光自然体素（远小于 L2 solid_count>=4 阈值）。
-        let chunk_coord = ChunkCoord::new(0, 2, 0);
-        let mut editor = ChunkData::uniform(VoxelSample::AIR).edit();
-        let idx = voxel::LocalPos::new(12, 12, 12)
-            .expect("LocalPos 合法")
-            .index();
-        editor.set_natural(
-            idx,
-            NaturalSample::new(lantern_nat, 0).expect("非零材质 + density 0 为合法实体体素"),
-        );
-        let dirty = Arc::new(editor.finish());
-        overlay.upsert_dirty_batch(&[(chunk_coord, dirty)], 4);
-
-        for level in [1_u8, 2_u8] {
-            let mut lod_coord = LodCoord::l0(chunk_coord);
-            for _ in 0..level {
-                lod_coord = lod_coord.parent();
-            }
-            let mut geom = SurfaceGeometry::default();
-            LodOverlayJob::run_or_procedural(
-                overlay.prepare_lod_job(lod_coord, None),
-                &generator,
-                lod_coord,
-                &mut gs,
-                &mut ss,
-                1.5,
-                &mut geom,
-            );
-            assert_valid_geom(&geom);
-            let emissive_verts = geom
-                .vertices
-                .iter()
-                .filter(|v| {
-                    !is_block_material(v.materials[0]) && v.materials.contains(&lantern_nat)
-                })
-                .count();
-            assert!(
-                emissive_verts >= 4,
-                "单个 1x1x1 自发光自然体素在 L{level} 不得被薄体素阈值或平均密度消隐 (found {emissive_verts})"
-            );
-        }
     }
 }
