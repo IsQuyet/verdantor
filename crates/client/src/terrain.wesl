@@ -124,6 +124,19 @@ fn unpack_emissive_rgb(packed: u32) -> vec3<f32> {
     ) / 255.0;
 }
 
+fn modulate_emissive(params: MaterialGpuParams, albedo: vec3<f32>, ao: f32) -> vec3<f32> {
+    if params.emissive_packed == 0u {
+        return vec3<f32>(0.0);
+    }
+    let raw = unpack_emissive_rgb(params.emissive_packed);
+    if (params.map_flags & MAT_FLAG_HAS_ALBEDO) != 0u {
+        let luma = dot(albedo, vec3<f32>(0.299, 0.587, 0.114));
+        let mask = smoothstep(0.08, 0.55, luma);
+        return raw * mask;
+    }
+    return raw * mix(0.85, 1.12, ao);
+}
+
 struct PlaneSample {
     albedo: vec3<f32>,
     normal_t: vec3<f32>,
@@ -279,13 +292,16 @@ fn eval_material_box(
     sample_normal: bool,
 ) -> PbrEval {
     let params = material_table.entries[slot];
+    var eval: PbrEval;
     if an.y >= an.x && an.y >= an.z {
-        return sample_y_plane(params, world_pos, dpdx_w, dpdy_w, n, sample_normal);
+        eval = sample_y_plane(params, world_pos, dpdx_w, dpdy_w, n, sample_normal);
     } else if an.x >= an.z {
-        return sample_x_plane(params, world_pos, dpdx_w, dpdy_w, n, sample_normal);
+        eval = sample_x_plane(params, world_pos, dpdx_w, dpdy_w, n, sample_normal);
     } else {
-        return sample_z_plane(params, world_pos, dpdx_w, dpdy_w, n, sample_normal);
+        eval = sample_z_plane(params, world_pos, dpdx_w, dpdy_w, n, sample_normal);
     }
+    eval.emissive = modulate_emissive(params, eval.albedo, eval.ao);
+    return eval;
 }
 
 fn eval_material_triplanar(
@@ -310,7 +326,7 @@ fn eval_material_triplanar(
             n,
             params.base_color_roughness.a,
             1.0,
-            unpack_emissive_rgb(params.emissive_packed),
+            modulate_emissive(params, params.base_color_roughness.rgb, 1.0),
         );
     }
 
@@ -352,7 +368,7 @@ fn eval_material_triplanar(
         normalize(wn),
         roughness,
         ao,
-        unpack_emissive_rgb(params.emissive_packed),
+        modulate_emissive(params, albedo, ao),
     );
 }
 
@@ -493,8 +509,8 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
             * mix(0.55, 1.0, eval.ao);
     }
 
-    // 4. 物质自发光（L0-L4 远近统一可见，emissive.a = 0 绕过 BLENDER 曝光压暗直接进入线性 HDR）。
-    let self_emissive = eval.emissive * 1.45;
+    // 4. 物质自发光（纹理亮度调制后的受控 HDR 倍率稳定触发柔光 Bloom，emissive.a = 0 绕过 BLENDER 曝光压暗）。
+    let self_emissive = eval.emissive * 3.8;
     pbr.material.emissive = vec4<f32>(
         ambient_lit + blocklight + self_emissive,
         0.0,

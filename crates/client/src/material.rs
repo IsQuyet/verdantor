@@ -70,8 +70,8 @@ pub(crate) fn refresh_terrain_material(
 
 pub(crate) const DAY_SKY_AMBIENT: Vec4 = Vec4::new(0.24, 0.27, 0.32, 1.0);
 pub(crate) const DAY_CAVE_AMBIENT: Vec4 = Vec4::new(0.015, 0.018, 0.025, 2.2);
-pub(crate) const NIGHT_SKY_AMBIENT: Vec4 = Vec4::new(0.030, 0.042, 0.075, 0.08);
-pub(crate) const NIGHT_CAVE_AMBIENT: Vec4 = Vec4::new(0.012, 0.015, 0.024, 2.4);
+pub(crate) const NIGHT_SKY_AMBIENT: Vec4 = Vec4::new(0.068, 0.092, 0.155, 0.16);
+pub(crate) const NIGHT_CAVE_AMBIENT: Vec4 = Vec4::new(0.012, 0.015, 0.022, 2.4);
 
 #[inline]
 #[must_use]

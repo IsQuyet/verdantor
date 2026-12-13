@@ -34,38 +34,46 @@ const RESIZE_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 pub const UI_SCALE_REF_LOGICAL_HEIGHT: f32 = 680.0;
 pub const MIN_ADAPTIVE_UI_SCALE: f32 = 0.55;
 
-/// 昼夜光照预设（`Day` / `Night`，默认为 `Day`）。
+/// 昼夜时间模式（`Auto` / `Dawn` / `Day` / `Sunset` / `Night`）。
+///
+/// 交互模式默认 `Auto`（自明亮上午 `phase = 0.34` 平滑推进 12 分钟完整昼夜循环）；
+/// `--bench-*` 基准测试固定锁定 `Day`（正午 `phase = 0.50`）以保证帧率与画质 100% 可复现。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(crate = "world::serde", rename_all = "snake_case")]
-pub enum TimePreset {
+pub enum TimeMode {
     #[default]
+    Auto,
+    Dawn,
     Day,
+    Sunset,
     Night,
 }
 
-impl TimePreset {
+impl TimeMode {
     #[inline]
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Auto => "Auto",
+            Self::Dawn => "Dawn",
             Self::Day => "Day",
+            Self::Sunset => "Sunset",
             Self::Night => "Night",
         }
     }
 
     #[inline]
     #[must_use]
-    pub const fn toggle(self) -> Self {
+    pub const fn next(self) -> Self {
         match self {
-            Self::Day => Self::Night,
-            Self::Night => Self::Day,
+            Self::Auto => Self::Dawn,
+            Self::Dawn => Self::Day,
+            Self::Day => Self::Sunset,
+            Self::Sunset => Self::Night,
+            Self::Night => Self::Auto,
         }
     }
 }
-
-/// 客户端当前生效的昼夜预设资源（由 `Settings -> Time` 与启动期设置驱动）。
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct TimeOfDay(pub TimePreset);
 
 /// 客户端显示模式（持久化至 `<saves_root>/settings.toml`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -200,15 +208,15 @@ pub fn parse_render_scale_arg(raw: &str) -> Result<RenderScale, String> {
         .ok_or_else(|| format!("--render-scale 参数 '{raw}' 无效（仅支持 50、75、85、100）"))
 }
 
-/// 3D 抗锯齿模式（`Off` / `MSAA 2x` / `MSAA 4x`，默认 `MSAA 2x`）。
+/// 3D 抗锯齿模式（`Off` / `MSAA 2x` / `MSAA 4x`，默认 `MSAA 4x`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(crate = "world::serde")]
 pub enum AntiAliasing {
     #[serde(rename = "off")]
     Off,
-    #[default]
     #[serde(rename = "msaa_2x", alias = "msaa2x", alias = "2x")]
     Msaa2x,
+    #[default]
     #[serde(rename = "msaa_4x", alias = "msaa4x", alias = "4x")]
     Msaa4x,
 }
@@ -269,7 +277,8 @@ pub struct UserSettings {
     pub sensitivity_scale: f32,
     pub lod_max: u8,
     pub lod_quality: LodQuality,
-    pub time_preset: TimePreset,
+    #[serde(alias = "time_preset")]
+    pub time_mode: TimeMode,
 }
 
 impl Default for UserSettings {
@@ -279,13 +288,13 @@ impl Default for UserSettings {
             window_width: DEFAULT_WINDOW_WIDTH,
             window_height: DEFAULT_WINDOW_HEIGHT,
             render_scale: RenderScale::Scale100,
-            anti_aliasing: AntiAliasing::Msaa2x,
+            anti_aliasing: AntiAliasing::Msaa4x,
             vsync: true,
             menu_bg_mode: MenuBgMode::Live30Fps,
             sensitivity_scale: 1.0,
             lod_max: MAX_LOD_LEVEL,
             lod_quality: LodQuality::Medium,
-            time_preset: TimePreset::Day,
+            time_mode: TimeMode::Auto,
         }
     }
 }
@@ -558,7 +567,7 @@ impl SettingsState {
         window: Option<&Window>,
         menu: &PauseMenuState,
         view_config: &ViewConfig,
-        time_preset: Option<TimePreset>,
+        time_mode: Option<TimeMode>,
     ) {
         if let Some(win) = window {
             self.settings.vsync = win.present_mode == PresentMode::AutoVsync;
@@ -580,8 +589,8 @@ impl SettingsState {
             self.settings.lod_max = view_config.lod_max.min(MAX_LOD_LEVEL);
         }
         self.settings.lod_quality = view_config.lod_quality;
-        if let Some(tp) = time_preset {
-            self.settings.time_preset = tp;
+        if let Some(tm) = time_mode {
+            self.settings.time_mode = tm;
         }
         self.pending_resize_save_deadline = None;
         self.save_quietly();
@@ -947,7 +956,8 @@ mod tests {
         assert_eq!(defaults, UserSettings::default());
         assert_eq!(defaults.display_mode, DisplayMode::Borderless);
         assert_eq!(defaults.render_scale, RenderScale::Scale100);
-        assert_eq!(defaults.anti_aliasing, AntiAliasing::Msaa2x);
+        assert_eq!(defaults.anti_aliasing, AntiAliasing::Msaa4x);
+        assert_eq!(defaults.time_mode, TimeMode::Auto);
         assert_eq!(
             (defaults.window_width, defaults.window_height),
             (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
@@ -964,23 +974,23 @@ mod tests {
             sensitivity_scale: 1.75,
             lod_max: 3,
             lod_quality: LodQuality::High,
-            time_preset: TimePreset::Night,
+            time_mode: TimeMode::Night,
         };
         custom.save_to_dir(&missing_dir).expect("save settings");
         let raw_toml = fs::read_to_string(missing_dir.join(SETTINGS_FILE_NAME)).unwrap();
         assert!(raw_toml.contains("display_mode = \"windowed\""));
         assert!(raw_toml.contains("render_scale = 75"));
         assert!(raw_toml.contains("anti_aliasing = \"msaa_4x\""));
-        assert!(raw_toml.contains("time_preset = \"night\""));
+        assert!(raw_toml.contains("time_mode = \"night\""));
         assert_eq!(UserSettings::load_or_default(&missing_dir), custom);
 
-        // 向后兼容旧版无 render_scale / anti_aliasing 字段的 settings.toml，同时支持局部字段默认值回填与夹紧。
+        // 向后兼容旧版无 render_scale / anti_aliasing / time_mode 字段的 settings.toml，同时支持局部字段回填、旧键名与夹紧。
         let legacy_partial = UserSettings::from_toml_str_or_default(
             "display_mode = \"windowed\"\nvsync = false\nsensitivity_scale = 9.5\nlod_max = 0\nwindow_width = 100\nwindow_height = 99999\n",
         );
         assert_eq!(legacy_partial.display_mode, DisplayMode::Windowed);
         assert_eq!(legacy_partial.render_scale, RenderScale::Scale100);
-        assert_eq!(legacy_partial.anti_aliasing, AntiAliasing::Msaa2x);
+        assert_eq!(legacy_partial.anti_aliasing, AntiAliasing::Msaa4x);
         assert!(!legacy_partial.vsync);
         assert_eq!(legacy_partial.sensitivity_scale, 3.0);
         assert_eq!(legacy_partial.lod_max, 1);
@@ -988,7 +998,31 @@ mod tests {
         assert_eq!(legacy_partial.window_height, MAX_WINDOW_HEIGHT);
         assert_eq!(legacy_partial.menu_bg_mode, MenuBgMode::Live30Fps);
         assert_eq!(legacy_partial.lod_quality, LodQuality::Medium);
-        assert_eq!(legacy_partial.time_preset, TimePreset::Day);
+        assert_eq!(legacy_partial.time_mode, TimeMode::Auto);
+
+        // 向后兼容旧 settings.toml 中的 `time_preset = "day"` / `"night"`。
+        assert_eq!(
+            UserSettings::from_toml_str_or_default("time_preset = \"day\"\n").time_mode,
+            TimeMode::Day
+        );
+        assert_eq!(
+            UserSettings::from_toml_str_or_default("time_preset = \"night\"\n").time_mode,
+            TimeMode::Night
+        );
+        assert_eq!(TimeMode::Auto.next(), TimeMode::Dawn);
+        assert_eq!(TimeMode::Dawn.next(), TimeMode::Day);
+        assert_eq!(TimeMode::Day.next(), TimeMode::Sunset);
+        assert_eq!(TimeMode::Sunset.next(), TimeMode::Night);
+        assert_eq!(TimeMode::Night.next(), TimeMode::Auto);
+        for mode in [
+            TimeMode::Auto,
+            TimeMode::Dawn,
+            TimeMode::Day,
+            TimeMode::Sunset,
+            TimeMode::Night,
+        ] {
+            assert!(mode.label().is_ascii());
+        }
 
         // anti_aliasing 解析与兼容别名。
         assert_eq!(

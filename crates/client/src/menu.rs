@@ -16,11 +16,12 @@ use crate::camera::{
     CameraState, ClientStep, DEFAULT_LOOK_SENSITIVITY, FlyCamera, RenderScalePresenter, ViewConfig,
     apply_cursor_lock,
 };
+use crate::day_night::TimeOfDay;
 use crate::inventory_ui::{PlayerInventory, set_play_mode};
 use crate::player::PlayerState;
 use crate::settings::{
     AntiAliasing, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, DisplayMode, RenderScale,
-    SettingsState, TimeOfDay, TimePreset, apply_display_mode_toggle, current_monitor_physical_size,
+    SettingsState, TimeMode, apply_display_mode_toggle, current_monitor_physical_size,
     display_mode_from_window, format_render_scale_label,
 };
 use crate::world_sync::StreamerHost;
@@ -353,7 +354,7 @@ pub(crate) enum MenuAction {
     SensitivityUp,
     ViewDistance(u8),
     CycleLodQuality,
-    ToggleTimePreset,
+    CycleTimeMode,
     Back,
 }
 
@@ -386,7 +387,7 @@ enum MenuTextSlot {
     ViewDist,
     ViewOption(u8),
     LodQuality,
-    TimePreset,
+    TimeMode,
 }
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
@@ -441,7 +442,7 @@ fn spawn_pause_menu(
     time_of_day: Option<Res<TimeOfDay>>,
     primary: Query<&Window, With<PrimaryWindow>>,
 ) {
-    let init_time = time_of_day.as_deref().map_or(TimePreset::Day, |t| t.0);
+    let init_time = time_of_day.as_deref().map_or(TimeMode::Auto, |t| t.mode);
     let cur_scale = render_scale
         .as_deref()
         .map_or(RenderScale::Scale100, |p| p.scale);
@@ -807,14 +808,14 @@ fn spawn_pause_menu(
                         );
                     });
 
-                    // Time (Day / Night) row
+                    // Time (Auto / Dawn / Day / Sunset / Night) row
                     spawn_setting_row(settings, "Time", |row| {
                         spawn_compact_button(
                             row,
                             init_time.label(),
-                            MenuAction::ToggleTimePreset,
+                            MenuAction::CycleTimeMode,
                             Val::Px(110.0),
-                            MenuTextSlot::TimePreset,
+                            MenuTextSlot::TimeMode,
                         );
                     });
 
@@ -1004,7 +1005,7 @@ const fn menu_action_visible(
             | MenuAction::SensitivityUp
             | MenuAction::ViewDistance(_)
             | MenuAction::CycleLodQuality
-            | MenuAction::ToggleTimePreset
+            | MenuAction::CycleTimeMode
             | MenuAction::Back => false,
         },
         UiPage::Settings => match action {
@@ -1018,7 +1019,7 @@ const fn menu_action_visible(
             | MenuAction::SensitivityUp
             | MenuAction::ViewDistance(_)
             | MenuAction::CycleLodQuality
-            | MenuAction::ToggleTimePreset
+            | MenuAction::CycleTimeMode
             | MenuAction::Back => true,
             MenuAction::Resume
             | MenuAction::OpenSettings
@@ -1225,7 +1226,7 @@ fn sync_menu_runtime(
     let cur_aa = render_scale
         .as_deref()
         .map_or(AntiAliasing::default(), |p| p.anti_aliasing);
-    let time_preset = time_of_day.as_deref().map_or(TimePreset::Day, |t| t.0);
+    let time_mode = time_of_day.as_deref().map_or(TimeMode::Auto, |t| t.mode);
     if let Ok((window, mut cursor_options)) = primary.single_mut() {
         apply_cursor_lock(&mut cursor_options, should_lock);
         let display_mode = display_mode_from_window(&window);
@@ -1242,7 +1243,7 @@ fn sync_menu_runtime(
             &scale_label,
             cur_aa,
             window.present_mode == PresentMode::AutoVsync,
-            time_preset,
+            time_mode,
             visual_left_held,
             can_return_title,
             has_active_world,
@@ -1396,12 +1397,13 @@ fn apply_menu_action(
             view_config.lod_quality = view_config.lod_quality.next();
             persist_non_display_setting = true;
         }
-        (Some(UiPage::Settings), MenuAction::ToggleTimePreset) => {
+        (Some(UiPage::Settings), MenuAction::CycleTimeMode) => {
             if let Some(tod) = targets.time_of_day.as_deref_mut() {
-                tod.0 = tod.0.toggle();
+                let next = tod.mode.next();
+                tod.set_mode(next);
                 persist_non_display_setting = true;
             } else if let Some(state) = targets.settings.as_deref_mut() {
-                state.settings.time_preset = state.settings.time_preset.toggle();
+                state.settings.time_mode = state.settings.time_mode.next();
                 persist_non_display_setting = true;
             }
         }
@@ -1413,8 +1415,8 @@ fn apply_menu_action(
 
     if persist_non_display_setting && let Some(state) = targets.settings.as_deref_mut() {
         let win_ref = targets.primary.single().ok().map(|(w, _, _)| w);
-        let time_preset = targets.time_of_day.as_deref().map(|t| t.0);
-        state.record_ui_change_and_save(win_ref, menu, view_config, time_preset);
+        let time_mode = targets.time_of_day.as_deref().map(|t| t.mode);
+        state.record_ui_change_and_save(win_ref, menu, view_config, time_mode);
     }
 }
 
@@ -1440,7 +1442,7 @@ fn sync_menu_ui(
     render_scale_label: &str,
     anti_aliasing: AntiAliasing,
     vsync_on: bool,
-    time_preset: TimePreset,
+    time_mode: TimeMode,
     left_held: bool,
     can_return_title: bool,
     has_active_world: bool,
@@ -1502,7 +1504,7 @@ fn sync_menu_ui(
             MenuAction::CycleLodQuality if view_config.lod_quality == LodQuality::High => {
                 ButtonTone::Accent
             }
-            MenuAction::ToggleTimePreset if time_preset == TimePreset::Night => ButtonTone::Accent,
+            MenuAction::CycleTimeMode if time_mode != TimeMode::Auto => ButtonTone::Accent,
             _ => ButtonTone::Normal,
         };
         apply_button_style(tone, hovered, pressed, &mut bg, &mut border);
@@ -1583,8 +1585,8 @@ fn sync_menu_ui(
             MenuTextSlot::LodQuality if active_page == Some(UiPage::Settings) => {
                 set_text(&mut text, view_config.lod_quality.label());
             }
-            MenuTextSlot::TimePreset if active_page == Some(UiPage::Settings) => {
-                set_text(&mut text, time_preset.label());
+            MenuTextSlot::TimeMode if active_page == Some(UiPage::Settings) => {
+                set_text(&mut text, time_mode.label());
             }
             _ => {}
         }
@@ -2665,34 +2667,34 @@ mod tests {
             slot_text(&mut app, MenuTextSlot::RenderScale),
             ("100% (2560x1440)".to_owned(), TEXT_PRIMARY)
         );
-        assert_eq!(slot_text(&mut app, MenuTextSlot::AntiAliasing).0, "MSAA 2x");
-
-        // 点击 Anti-Aliasing（MSAA 2x -> MSAA 4x -> Off -> MSAA 2x），同步 FlyCamera Msaa 并落盘 settings.toml。
-        click_menu_button(&mut app, MenuAction::CycleAntiAliasing);
         assert_eq!(slot_text(&mut app, MenuTextSlot::AntiAliasing).0, "MSAA 4x");
+
+        // 点击 Anti-Aliasing（MSAA 4x -> Off -> MSAA 2x），同步 FlyCamera Msaa 并落盘 settings.toml。
+        click_menu_button(&mut app, MenuAction::CycleAntiAliasing);
+        assert_eq!(slot_text(&mut app, MenuTextSlot::AntiAliasing).0, "Off");
         assert_eq!(
             app.world().resource::<RenderScalePresenter>().anti_aliasing,
-            AntiAliasing::Msaa4x
+            AntiAliasing::Off
         );
         assert_eq!(
             UserSettings::load_or_default(saves_dir.path()).anti_aliasing,
-            AntiAliasing::Msaa4x
+            AntiAliasing::Off
         );
-        assert_eq!(
-            *app.world_mut()
-                .query_filtered::<&bevy::render::view::Msaa, With<FlyCamera>>()
-                .single(app.world())
-                .unwrap(),
-            bevy::render::view::Msaa::Sample4
-        );
-        click_menu_button(&mut app, MenuAction::CycleAntiAliasing);
-        assert_eq!(slot_text(&mut app, MenuTextSlot::AntiAliasing).0, "Off");
         assert_eq!(
             *app.world_mut()
                 .query_filtered::<&bevy::render::view::Msaa, With<FlyCamera>>()
                 .single(app.world())
                 .unwrap(),
             bevy::render::view::Msaa::Off
+        );
+        click_menu_button(&mut app, MenuAction::CycleAntiAliasing);
+        assert_eq!(slot_text(&mut app, MenuTextSlot::AntiAliasing).0, "MSAA 2x");
+        assert_eq!(
+            *app.world_mut()
+                .query_filtered::<&bevy::render::view::Msaa, With<FlyCamera>>()
+                .single(app.world())
+                .unwrap(),
+            bevy::render::view::Msaa::Sample2
         );
         assert_eq!(
             *app.world_mut()
@@ -2757,20 +2759,34 @@ mod tests {
             "100% (1600x900)"
         );
 
-        assert_eq!(slot_text(&mut app, MenuTextSlot::TimePreset).0, "Day");
+        assert_eq!(slot_text(&mut app, MenuTextSlot::TimeMode).0, "Auto");
         click_menu_button(&mut app, MenuAction::CycleAntiAliasing);
         click_menu_button(&mut app, MenuAction::ToggleVsync);
         click_menu_button(&mut app, MenuAction::ToggleMenuBg);
         click_menu_button(&mut app, MenuAction::SensitivityUp);
         click_menu_button(&mut app, MenuAction::ViewDistance(2));
         click_menu_button(&mut app, MenuAction::CycleLodQuality);
-        click_menu_button(&mut app, MenuAction::ToggleTimePreset);
-        assert_eq!(slot_text(&mut app, MenuTextSlot::TimePreset).0, "Night");
+
+        // 验证 Time 五挡完整纯 ASCII 循环：Auto -> Dawn -> Day -> Sunset -> Night -> Auto -> ... -> Night。
+        click_menu_button(&mut app, MenuAction::CycleTimeMode);
+        assert_eq!(slot_text(&mut app, MenuTextSlot::TimeMode).0, "Dawn");
+        click_menu_button(&mut app, MenuAction::CycleTimeMode);
+        assert_eq!(slot_text(&mut app, MenuTextSlot::TimeMode).0, "Day");
+        click_menu_button(&mut app, MenuAction::CycleTimeMode);
+        assert_eq!(slot_text(&mut app, MenuTextSlot::TimeMode).0, "Sunset");
+        click_menu_button(&mut app, MenuAction::CycleTimeMode);
+        assert_eq!(slot_text(&mut app, MenuTextSlot::TimeMode).0, "Night");
+        click_menu_button(&mut app, MenuAction::CycleTimeMode);
+        assert_eq!(slot_text(&mut app, MenuTextSlot::TimeMode).0, "Auto");
+        for _ in 0..4 {
+            click_menu_button(&mut app, MenuAction::CycleTimeMode);
+        }
+        assert_eq!(slot_text(&mut app, MenuTextSlot::TimeMode).0, "Night");
 
         let final_saved = UserSettings::load_or_default(saves_dir.path());
         assert_eq!(final_saved.display_mode, DisplayMode::Windowed);
         assert_eq!(final_saved.render_scale, RenderScale::Scale100);
-        assert_eq!(final_saved.anti_aliasing, AntiAliasing::Msaa2x);
+        assert_eq!(final_saved.anti_aliasing, AntiAliasing::Msaa4x);
         assert_eq!(
             (final_saved.window_width, final_saved.window_height),
             (1600, 900)
@@ -2780,6 +2796,6 @@ mod tests {
         assert!((final_saved.sensitivity_scale - 1.25).abs() < 1e-6);
         assert_eq!(final_saved.lod_max, 2);
         assert_eq!(final_saved.lod_quality, LodQuality::High);
-        assert_eq!(final_saved.time_preset, TimePreset::Night);
+        assert_eq!(final_saved.time_mode, TimeMode::Night);
     }
 }

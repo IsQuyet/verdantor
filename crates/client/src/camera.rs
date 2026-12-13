@@ -2,13 +2,14 @@ use std::time::{Duration, Instant};
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
-use bevy::camera::{CameraUpdateSystems, ClearColorConfig, RenderTarget, ShadowLodOrigin};
+use bevy::camera::{CameraUpdateSystems, ClearColorConfig, Hdr, RenderTarget, ShadowLodOrigin};
 use bevy::core_pipeline::prepass::DepthPrepass;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::ecs::system::SystemParam;
 use bevy::image::ImageSampler;
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::pbr::{DistanceFog, FogFalloff};
+use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use bevy::render::view::Msaa;
@@ -43,16 +44,49 @@ pub enum ClientStep {
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CameraPostStartupSync;
 
+/// 第一人称 3D 主视角相机标记组件。
+///
+/// # Why / Purpose
+/// 唯一承载场景 PBR 渲染、硬件 `DepthPrepass`（Early-Z 剪除 Triplanar 过度绘制）、`Hdr` 线性宽色域、`Bloom` 辉光
+/// 与 `AcesFitted` 色调映射的主相机；通过渲染管线分离防止 UI 与 3D 线框受到后处理影响。
+///
+/// # Requires / Pitfalls
+/// - 必须与 [`DepthPrepass`]、[`Hdr`]、[`Tonemapping::AcesFitted`] 成套挂载；若在无 `Hdr` 时挂载 `Bloom` 会静默跳过泛光。
+/// - 带非零 [`BloomPrefilter`] 时必须使用 [`BloomCompositeMode::Additive`]，否则 `EnergyConserving` 会把未达阈值的日光场景整体压暗。
+/// - 辅助相机 [`PauseBackdropCamera`] 严禁挂载 `Hdr` / `Bloom` 或非 `Off` MSAA，避免 HUD 与设置面板文字发糊泛光。
+///
+/// # Performance Overhead / Tradeoffs
+/// - 开启 `Hdr`（`Rgba16Float`）+ 半分辨率 Mip 链 `Bloom` 相比 LDR 直出略有带宽开销，但在 720p/1440p 下换取高光辉光且保持 `main=1 / shadow=4` 批次不变。
+/// - `DepthPrepass` 在 2K 开放体素地形实测提升约 +37% 帧率；保留不使用会引发 `Hi-Z` 双遍负优化的 `OcclusionCulling`。
+///
+/// # High-level Mechanism
+/// 默认 100% 游玩态直接输出到主窗口，`<100%` 渲染缩放或 `Paused + Live30Fps` 下通过 [`RenderScalePresenter`] 切到 `Rgba8UnormSrgb` 离屏纹理再全屏合成。
 #[derive(Component)]
 pub struct FlyCamera;
 
+/// 暂停/标题与离屏呈现专用 2D 合成相机（固定 `Msaa::Off`、无 `Hdr`、无 `Bloom`）。
 #[derive(Component)]
 pub struct PauseBackdropCamera;
 
 #[derive(Component)]
 pub struct RenderScaleViewportNode;
 
-/// 3D 渲染缩放与暂停态离屏呈现状态：`Playing` 且 `100%` 时零分配直连主窗口；`<100%` 或 `Paused + Live30Fps` 时将 `FlyCamera` 输出到 `Rgba8UnormSrgb` 离屏纹理。
+/// 3D 渲染缩放与暂停态离屏呈现控制器。
+///
+/// # Why / Purpose
+/// 在降低 3D 像素填充压力（`50% / 75% / 85%` Render Scale）或冻结暂停态重绘预算（`Live30Fps / EcoOff`）的同时，
+/// 让所有 HUD 与菜单 UI 始终保持 100% 原生窗口清晰度。
+///
+/// # Requires / Pitfalls
+/// - 离屏纹理必须使用 `Rgba8UnormSrgb` + `ImageSampler::linear()`；Bevy `Core3d` 的 `Hdr + Bloom + Tonemapping::AcesFitted`
+///   会在 `Rgba16Float` 上完成后再经 `upscaling` 正确做线性->sRGB 写入，确保 100% 与 75% 亮度、伽马完全一致。
+/// - 切回 `Playing @ 100%` 时会立即释放离屏纹理句柄并将 `IsDefaultUiCamera` 归还给 `FlyCamera`。
+///
+/// # Performance Overhead / Tradeoffs
+/// - `Playing @ 100%` 零额外离屏内存与二次全屏采样开销；`75%` 下像素着色素数降至 56.25%。
+///
+/// # High-level Mechanism
+/// 每帧由 `sync_camera_render_pipeline` 按 `GameMode`、`RenderScale` 与 `MenuBgMode` 原子切换 `FlyCamera.target`、`PauseBackdropCamera.is_active` 及 `RenderScaleViewportNode` 可见性。
 #[derive(Resource, Debug, Clone, Default)]
 pub struct RenderScalePresenter {
     pub scale: RenderScale,
@@ -607,6 +641,17 @@ fn setup_camera(
         // DepthPrepass 配合 terrain_prepass.wesl 硬件 Early-Z 消除 Triplanar PBR 过度绘制（2K +37% FPS）；
         // 实测 Bevy 0.20 原生两阶段 OcclusionCulling 在本开放地形场景下因 Hi-Z 金字塔降采样与双遍间接绘制开销反降帧 8%–22%，暂不启用。
         DepthPrepass,
+        Hdr,
+        Bloom {
+            intensity: 0.14,
+            low_frequency_boost: 0.45,
+            composite_mode: BloomCompositeMode::Additive,
+            prefilter: BloomPrefilter {
+                threshold: 2.25,
+                threshold_softness: 0.18,
+            },
+            ..Bloom::NATURAL
+        },
         Projection::Perspective(PerspectiveProjection {
             fov: std::f32::consts::FRAC_PI_4,
             near: 0.25,
@@ -1062,13 +1107,25 @@ mod tests {
 
         {
             let world = app.world_mut();
-            let mut q = world
-                .query_filtered::<(Has<DepthPrepass>, Has<OcclusionCulling>), With<FlyCamera>>();
-            let (has_prepass, has_occlusion) = q.single(world).unwrap();
+            let mut q = world.query_filtered::<(
+                Has<DepthPrepass>,
+                Has<OcclusionCulling>,
+                Has<Hdr>,
+                Has<Bloom>,
+            ), With<FlyCamera>>();
+            let (has_prepass, has_occlusion, has_hdr, has_bloom) = q.single(world).unwrap();
             assert!(has_prepass);
             assert!(!has_occlusion);
+            assert!(has_hdr);
+            assert!(has_bloom);
+
+            let mut bq =
+                world.query_filtered::<(Has<Hdr>, Has<Bloom>), With<PauseBackdropCamera>>();
+            let (bg_hdr, bg_bloom) = bq.single(world).unwrap();
+            assert!(!bg_hdr);
+            assert!(!bg_bloom);
         }
-        assert_eq!(fly_msaa(&mut app), Msaa::Sample2);
+        assert_eq!(fly_msaa(&mut app), Msaa::Sample4);
         assert_eq!(backdrop_msaa(&mut app), Msaa::Off);
 
         // 29ms 窗口内修改 AntiAliasing 应立即同步 FlyCamera Msaa 并唤醒 1 帧背景刷新，同时保持 PauseBackdropCamera 为 Off。
@@ -1077,9 +1134,9 @@ mod tests {
 
         app.world_mut()
             .resource_mut::<RenderScalePresenter>()
-            .anti_aliasing = AntiAliasing::Msaa4x;
+            .anti_aliasing = AntiAliasing::Msaa2x;
         app.update();
-        assert_eq!(fly_msaa(&mut app), Msaa::Sample4);
+        assert_eq!(fly_msaa(&mut app), Msaa::Sample2);
         assert_eq!(backdrop_msaa(&mut app), Msaa::Off);
         assert!(camera_snapshot(&mut app).0);
 
