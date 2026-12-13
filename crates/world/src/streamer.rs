@@ -24,6 +24,8 @@ use crate::{
 };
 
 const LOD_SKIRT_DEPTH: f32 = 1.5;
+const INTERACTIVE_LIGHT_SEED_BUDGET: usize = 24;
+const INTERACTIVE_GEN_LIMIT_THRESHOLD: usize = 32;
 
 thread_local! {
     static GEN_SCRATCH: RefCell<WorldgenScratch> = RefCell::new(WorldgenScratch::default());
@@ -544,7 +546,11 @@ impl WorldStreamer {
         let built: Vec<(ChunkCoord, Arc<SurfaceGeometry>)> = if targets.len() == 1 {
             let coord = targets[0];
             let slots = self.collect_neighborhood_arcs(coord);
-            let light = (!can_skip_light_grid(&slots)).then(|| self.light.build_sample_grid(coord));
+            let light = if can_skip_light_grid(&slots) {
+                None
+            } else {
+                self.light.build_sample_grid_if_needed(coord)
+            };
             vec![build_l0_mesh(
                 coord,
                 &slots,
@@ -561,8 +567,11 @@ impl WorldStreamer {
                 .iter()
                 .map(|&coord| {
                     let slots = self.collect_neighborhood_arcs(coord);
-                    let light =
-                        (!can_skip_light_grid(&slots)).then(|| self.light.build_sample_grid(coord));
+                    let light = if can_skip_light_grid(&slots) {
+                        None
+                    } else {
+                        self.light.build_sample_grid_if_needed(coord)
+                    };
                     (coord, slots, light)
                 })
                 .collect();
@@ -712,6 +721,7 @@ impl WorldStreamer {
             && self.in_flight_mesh.is_empty()
             && self.pending_lod.is_empty()
             && self.in_flight_lod.is_empty()
+            && self.pending_light_dirty.is_empty()
             && self.priority_events.is_empty()
             && self.pending_events.is_empty()
     }
@@ -1028,7 +1038,12 @@ impl WorldStreamer {
         while let Ok(done) = self.done_rx.try_recv() {
             need_transition_flush |= self.handle_done(done, events);
         }
-        self.flush_pending_light();
+        let light_budget = if self.config.max_in_flight_gen <= INTERACTIVE_GEN_LIMIT_THRESHOLD {
+            INTERACTIVE_LIGHT_SEED_BUDGET
+        } else {
+            usize::MAX
+        };
+        self.flush_pending_light(light_budget);
         if need_transition_flush {
             self.flush_ready_transitions(events);
         }
@@ -1039,7 +1054,16 @@ impl WorldStreamer {
     /// 阻塞等待所有待生成与待构网任务收敛到稳态（供基准与测试使用）。
     pub fn wait_until_idle(&mut self, events: &mut Vec<WorldEvent>) {
         self.poll(events);
+        if !self.pending_light_dirty.is_empty() {
+            self.flush_pending_light(usize::MAX);
+            self.dispatch_pending();
+        }
         while !self.is_idle() {
+            if !self.pending_light_dirty.is_empty() {
+                self.flush_pending_light(usize::MAX);
+                self.dispatch_pending();
+                continue;
+            }
             debug_assert!(
                 !self.in_flight_gen.is_empty()
                     || !self.in_flight_mesh.is_empty()
@@ -1053,7 +1077,7 @@ impl WorldStreamer {
             while let Ok(more) = self.done_rx.try_recv() {
                 need_transition_flush |= self.handle_done(more, events);
             }
-            self.flush_pending_light();
+            self.flush_pending_light(usize::MAX);
             if need_transition_flush {
                 self.flush_ready_transitions(events);
             }
@@ -1062,11 +1086,30 @@ impl WorldStreamer {
         }
     }
 
-    fn flush_pending_light(&mut self) {
-        if self.pending_light_dirty.is_empty() {
+    fn flush_pending_light(&mut self, max_seeds: usize) {
+        if self.pending_light_dirty.is_empty() || max_seeds == 0 {
             return;
         }
-        let seeds = std::mem::take(&mut self.pending_light_dirty);
+        let seeds = if self.pending_light_dirty.len() <= max_seeds {
+            let mut raw = std::mem::take(&mut self.pending_light_dirty);
+            raw.retain(|c| self.chunks.contains_key(c));
+            raw
+        } else {
+            let mut seen = HashSet::with_capacity(max_seeds * 2);
+            let mut unique_rev = Vec::with_capacity(max_seeds);
+            while let Some(coord) = self.pending_light_dirty.pop() {
+                if self.chunks.contains_key(&coord) && seen.insert(coord) {
+                    unique_rev.push(coord);
+                    if unique_rev.len() == max_seeds {
+                        break;
+                    }
+                }
+            }
+            unique_rev
+        };
+        if seeds.is_empty() {
+            return;
+        }
         let changed = self.light.relight_dirty(&seeds);
         for coord in changed {
             if !self.chunks.contains_key(&coord) || !self.lod_tree.contains_l0(coord) {
@@ -1409,8 +1452,6 @@ impl WorldStreamer {
             });
         }
 
-        self.flush_pending_light();
-
         let total_mesh_in_flight = self.in_flight_mesh.len() + self.in_flight_lod.len();
         let mesh_slots = self
             .config
@@ -1450,8 +1491,11 @@ impl WorldStreamer {
                 let ticket = self.next_ticket;
                 self.in_flight_mesh.insert(coord, ticket);
                 let slots = self.collect_neighborhood_arcs(coord);
-                let light =
-                    (!can_skip_light_grid(&slots)).then(|| self.light.build_sample_grid(coord));
+                let light = if can_skip_light_grid(&slots) {
+                    None
+                } else {
+                    self.light.build_sample_grid_if_needed(coord)
+                };
                 let tx = self.done_tx.clone();
                 let empty = Arc::clone(&self.empty_geometry);
                 streamer_pool().spawn(move || {
@@ -2383,5 +2427,35 @@ mod tests {
             [neighbor_cell[0], neighbor_cell[1], neighbor_cell[2]],
             [0, 0, 0]
         );
+    }
+
+    #[test]
+    fn interactive_poll_caps_light_flush_budget_while_wait_until_idle_drains_all() {
+        let content = ContentRegistry::builtin_core_arc();
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut streamer =
+            WorldStreamer::new(generator, m1_config(14, 0)).with_content(Arc::clone(&content));
+        for i in 0..40_i64 {
+            let coord = ChunkCoord::new(i, 4, 0);
+            let air = Arc::new(ChunkData::uniform(voxel::VoxelSample::AIR));
+            let summary = ChunkLightSummary::extract(&air, &content);
+            streamer.insert_chunk(coord, air);
+            if streamer.light.upsert_summary(coord, summary) {
+                streamer.pending_light_dirty.push(coord);
+            }
+        }
+        assert_eq!(streamer.pending_light_dirty.len(), 40);
+
+        let mut ev = Vec::new();
+        streamer.poll(&mut ev);
+        assert_eq!(
+            streamer.pending_light_dirty.len(),
+            40 - INTERACTIVE_LIGHT_SEED_BUDGET
+        );
+        assert!(!streamer.is_idle());
+
+        streamer.wait_until_idle(&mut ev);
+        assert!(streamer.pending_light_dirty.is_empty());
+        assert!(streamer.is_idle());
     }
 }

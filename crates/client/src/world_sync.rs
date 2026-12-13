@@ -989,25 +989,43 @@ impl WorldSyncState {
         }
         self.events = events;
 
+        let mut pack_targets = Vec::with_capacity(updated_meshes.len());
         for (coord, geometry) in updated_meshes {
             self.cancel_pending_pack(*coord);
             if self.has_installed_ancestor(*coord) {
                 continue;
             }
-            let packed = (!geometry.is_empty())
-                .then(|| pack_with_tls(geometry))
-                .flatten();
+            if geometry.is_empty() {
+                self.despawn_live_immediately(commands, meshes, *coord);
+            } else {
+                pack_targets.push((*coord, geometry));
+            }
+        }
+        let packed_results: Vec<(LodCoord, Option<PackedTerrainMesh>)> = if pack_targets.len() <= 1
+        {
+            pack_targets
+                .into_iter()
+                .map(|(coord, geom)| (coord, pack_with_tls(geom)))
+                .collect()
+        } else {
+            AsyncComputeTaskPool::get().scope(|s| {
+                for (coord, geom) in pack_targets {
+                    s.spawn(async move { (coord, pack_with_tls(geom)) });
+                }
+            })
+        };
+        for (coord, packed) in packed_results {
             if let Some(packed_mesh) = packed {
                 self.replace_or_install_immediate(
                     commands,
                     meshes,
                     shared_mat,
                     anchor,
-                    *coord,
+                    coord,
                     packed_mesh,
                 );
             } else {
-                self.despawn_live_immediately(commands, meshes, *coord);
+                self.despawn_live_immediately(commands, meshes, coord);
             }
         }
         self.retire_resolved_superseded(commands, meshes, usize::MAX);
