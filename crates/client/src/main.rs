@@ -1,6 +1,7 @@
 mod bench;
 mod camera;
 mod day_night;
+mod diagnostics;
 mod dock_ui;
 mod editing;
 mod hud;
@@ -26,13 +27,17 @@ use bevy::light::GlobalAmbientLight;
 use bevy::prelude::*;
 use bevy::window::{MonitorSelection, PresentMode, WindowMode, WindowPosition, WindowResolution};
 use bevy::winit::WinitSettings;
-use world::{ContentRegistry, LodQuality, MAX_LOD_LEVEL};
+use world::{ContentRegistry, LodQuality, MAX_LOD_LEVEL, parse_seed_input};
 
 use crate::bench::{BenchPlugin, EditBenchPlugin};
 use crate::camera::{
     CameraPlugin, CameraState, DEFAULT_LOOK_SENSITIVITY, RenderScalePresenter, ViewConfig,
 };
 use crate::day_night::{DayNightPlugin, TimeOfDay, sample_lighting};
+use crate::diagnostics::{
+    DiagnosticsPlugin, ReproPose, default_world_seed, install_panic_diagnostic_hook,
+    parse_repro_pose_arg,
+};
 use crate::dock_ui::DockUiPlugin;
 use crate::editing::{EditState, EditingPlugin};
 use crate::hud::HudPlugin;
@@ -51,7 +56,7 @@ use crate::settings::{
     parse_anti_aliasing_arg, parse_render_scale_arg, parse_resolution_arg,
 };
 use crate::title::{BaseContentRegistry, SavesRoot, TitlePlugin};
-use crate::world_sync::WorldSyncPlugin;
+use crate::world_sync::{InitialWorldSeed, WorldSyncPlugin};
 
 struct CliOptions {
     radius_chunks: i64,
@@ -69,6 +74,8 @@ struct CliOptions {
     resolution: Option<(u32, u32)>,
     render_scale: Option<RenderScale>,
     anti_aliasing: Option<AntiAliasing>,
+    seed: Option<u64>,
+    repro_pose: Option<ReproPose>,
 }
 
 fn parse_args() -> Result<Option<CliOptions>, String> {
@@ -95,6 +102,8 @@ where
     let mut resolution = None;
     let mut render_scale = None;
     let mut anti_aliasing = None;
+    let mut seed = None;
+    let mut repro_pose = None;
 
     let mut args = args.into_iter();
     while let Some(raw) = args.next() {
@@ -103,7 +112,7 @@ where
             "--help" | "-h" => {
                 println!(
                     "Verdantor 体素地形客户端\n\
-                     用法: verdantor [--saves-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--aa <off|2x|4x>] [--no-hud] [--bench-scene | --bench-edit | --bench-persist] [--speed <mps>]\n\
+                     用法: verdantor [--saves-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--aa <off|2x|4x>] [--seed <seed>] [--repro-pose <x,y,z,yaw,pitch>] [--no-hud] [--bench-scene | --bench-edit | --bench-persist] [--speed <mps>]\n\
                      --saves-dir <dir>    覆盖多世界存档根目录（默认 ./saves）\n\
                      --pack <dir>         覆盖官方内容包目录（默认查找 ./packs/core，不存在则回退内嵌核心包）\n\
                      --texture-size <px>  覆盖 PBR Texture2DArray 贴图边长（像素，默认自适应贴图尺寸，上限 1024）\n\
@@ -114,6 +123,8 @@ where
                      --resolution <WxH>   指定窗口物理分辨率并切为 Windowed（例如 1920x1080、1280x720；省略时默认无边框全屏）\n\
                      --render-scale <pct> 覆盖 3D 渲染缩放比例（50 | 75 | 85 | 100，支持 % 后缀；交互与基准均生效）\n\
                      --aa <off|2x|4x>     覆盖 3D 抗锯齿模式（off | 2x | 4x，默认 4x；交互与基准均生效）\n\
+                     --seed <seed>        指定可复现内存世界种子（支持 0x 十六进制、十进制或文本）\n\
+                     --repro-pose <...>   直接空投至诊断快照坐标与视角（x,y,z,yaw,pitch；不修改本地存档）\n\
                      --no-hud             启动时默认隐藏调试 HUD（仍可按 F3 切换显隐）\n\
                      --bench-scene        运行固定路线真实 GPU 基准并输出结构化报告\n\
                      --bench-edit         运行真机 GPU 编辑端到端延迟与砖墙合批基准\n\
@@ -181,6 +192,18 @@ where
                     return Err("--aa 缺少抗锯齿参数（应为 off、2x 或 4x）".to_owned());
                 };
                 anti_aliasing = Some(parse_anti_aliasing_arg(val.as_ref())?);
+            }
+            "--seed" => {
+                let Some(val) = args.next() else {
+                    return Err("--seed 缺少世界种子参数".to_owned());
+                };
+                seed = Some(parse_cli_seed_arg(val.as_ref())?);
+            }
+            "--repro-pose" => {
+                let Some(val) = args.next() else {
+                    return Err("--repro-pose 缺少位姿参数（应为 x,y,z,yaw,pitch）".to_owned());
+                };
+                repro_pose = Some(parse_repro_pose_arg(val.as_ref())?);
             }
             "--bench-scene" => {
                 bench_scene = true;
@@ -272,7 +295,24 @@ where
         resolution,
         render_scale,
         anti_aliasing,
+        seed,
+        repro_pose,
     }))
+}
+
+fn parse_cli_seed_arg(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--seed 不能为空".to_owned());
+    }
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        return u64::from_str_radix(hex, 16)
+            .map_err(|e| format!("--seed 十六进制参数 '{raw}' 无效: {e}"));
+    }
+    Ok(parse_seed_input(trimmed))
 }
 
 fn load_base_content(pack_dir: Option<&Path>) -> Result<ContentRegistry, String> {
@@ -427,10 +467,12 @@ fn main() -> ExitCode {
     };
 
     let is_bench = opts.bench_scene || opts.bench_edit || opts.bench_persist;
+    let is_repro = !is_bench && (opts.repro_pose.is_some() || opts.seed.is_some());
     let saves_root = opts
         .saves_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from("saves"));
+    install_panic_diagnostic_hook(&saves_root);
 
     let (
         interactive_settings,
@@ -472,11 +514,20 @@ fn main() -> ExitCode {
         // --bench-* 分支绝不触碰 settings.toml；仅交互模式按 CLI > settings.toml > 默认 优先级加载。
         let disk = UserSettings::load_or_default(&saves_root);
         let resolved = resolve_interactive_startup(&opts, &disk);
-        let mut cam_state = CameraState::new(true);
+        let mut cam_state = if let Some(pose) = opts.repro_pose {
+            CameraState::from_pose(true, pose.pos, pose.yaw, pose.pitch)
+        } else {
+            CameraState::new(true)
+        };
         cam_state.look_sensitivity =
             DEFAULT_LOOK_SENSITIVITY * resolved.effective.sensitivity_scale;
+        let initial_game_mode = if is_repro {
+            GameMode::Paused
+        } else {
+            GameMode::Title
+        };
         let winit_settings =
-            interactive_winit_settings(GameMode::Title, resolved.effective.menu_bg_mode);
+            interactive_winit_settings(initial_game_mode, resolved.effective.menu_bg_mode);
         let lod_quality = resolved.effective.lod_quality;
         let render_scale = resolved.effective.render_scale;
         let anti_aliasing = resolved.effective.anti_aliasing;
@@ -521,43 +572,59 @@ fn main() -> ExitCode {
     }))
     .insert_resource(winit_settings)
     .insert_resource(RenderScalePresenter::new(render_scale).with_anti_aliasing(anti_aliasing))
-    .insert_resource(initial_time)
-    .insert_resource(ClearColor(sample_lighting(initial_time.phase).sky_color))
-    .insert_resource(GlobalAmbientLight {
-        brightness: 0.0,
-        ..default()
-    })
-    .insert_resource(BaseContentRegistry(Arc::new(base_registry.clone())))
-    .insert_resource(SavesRoot(saves_root.clone()))
-    .insert_resource(view_config)
-    .insert_resource(cam_state)
-    .insert_resource(PlayerState::default())
-    .insert_resource(PlayerInventory::default())
-    .insert_resource(EditState::from_registry(Arc::clone(&content)))
-    .add_plugins((
-        TerrainPlugin {
-            content: Arc::clone(&content),
-            max_texture_size: DEFAULT_MAX_TEXTURE_SIZE,
-            force_texture_size: opts.texture_size,
-        },
-        WorldSyncPlugin {
-            burst_load_budget: is_bench,
-            lod_max,
-            load_initial_world: is_bench,
-            storage: storage.clone(),
-            content: Arc::clone(&content),
-        },
-        CameraPlugin,
-        PlayerPlugin,
-        EditingPlugin,
-        HudPlugin {
-            enabled: !opts.no_hud,
-        },
-        DayNightPlugin,
-    ));
+    .insert_resource(initial_time);
+    let initial_player = if let Some(pose) = opts.repro_pose {
+        PlayerState::from_meta(pose.pos, false)
+    } else {
+        PlayerState::default()
+    };
+    if let Some(seed) = opts.seed {
+        app.insert_resource(InitialWorldSeed(seed));
+    } else if is_repro {
+        app.insert_resource(InitialWorldSeed(default_world_seed()));
+    }
+    app.insert_resource(ClearColor(sample_lighting(initial_time.phase).sky_color))
+        .insert_resource(GlobalAmbientLight {
+            brightness: 0.0,
+            ..default()
+        })
+        .insert_resource(BaseContentRegistry(Arc::new(base_registry.clone())))
+        .insert_resource(SavesRoot(saves_root.clone()))
+        .insert_resource(view_config)
+        .insert_resource(cam_state)
+        .insert_resource(initial_player)
+        .insert_resource(PlayerInventory::default())
+        .insert_resource(EditState::from_registry(Arc::clone(&content)))
+        .add_plugins((
+            TerrainPlugin {
+                content: Arc::clone(&content),
+                max_texture_size: DEFAULT_MAX_TEXTURE_SIZE,
+                force_texture_size: opts.texture_size,
+            },
+            WorldSyncPlugin {
+                burst_load_budget: is_bench,
+                lod_max,
+                load_initial_world: is_bench || is_repro,
+                storage: storage.clone(),
+                content: Arc::clone(&content),
+            },
+            CameraPlugin,
+            PlayerPlugin,
+            EditingPlugin,
+            DiagnosticsPlugin,
+            HudPlugin {
+                enabled: !opts.no_hud,
+            },
+            DayNightPlugin,
+        ));
 
     if let Some(effective_settings) = interactive_settings {
-        let mut menu_state = PauseMenuState::for_mode(GameMode::Title);
+        let initial_mode = if is_repro {
+            GameMode::Paused
+        } else {
+            GameMode::Title
+        };
+        let mut menu_state = PauseMenuState::for_mode(initial_mode);
         menu_state.bg_mode = effective_settings.menu_bg_mode;
         menu_state.sensitivity_scale = effective_settings.sensitivity_scale;
         app.insert_resource(menu_state).add_plugins((
@@ -770,6 +837,27 @@ mod tests {
         }
         assert!(parse_args_from(["--aa"]).is_err());
         assert!(parse_args_from(["--aa", "8x"]).is_err());
+
+        // --seed 与 --repro-pose 解析。
+        let repro = parse_args_from([
+            "--seed",
+            "0x0123456789abcdef",
+            "--repro-pose",
+            "12.5,34.0,-56.25,0.5,-0.25",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(repro.seed, Some(0x0123_4567_89ab_cdef));
+        assert_eq!(
+            repro.repro_pose,
+            Some(ReproPose {
+                pos: [12.5, 34.0, -56.25],
+                yaw: 0.5,
+                pitch: -0.25,
+            })
+        );
+        assert!(parse_args_from(["--seed", "0xZZ"]).is_err());
+        assert!(parse_args_from(["--repro-pose", "1,2,3"]).is_err());
     }
 
     #[test]

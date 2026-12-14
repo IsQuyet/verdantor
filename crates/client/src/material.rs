@@ -63,6 +63,7 @@ pub(crate) fn refresh_terrain_material(
     let mut ext =
         TerrainExtension::from_registry_with_atlas(registry, atlas_slots, albedo, normal, orm);
     ext.uniform.world_offset = world_offset_vec4(anchor);
+    ext.uniform.world_offset.w = mat.extension.uniform.world_offset.w;
     ext.uniform.sky_ambient_color = mat.extension.uniform.sky_ambient_color;
     ext.uniform.cave_ambient_color = mat.extension.uniform.cave_ambient_color;
     mat.extension = ext;

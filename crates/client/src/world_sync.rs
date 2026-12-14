@@ -140,6 +140,23 @@ struct PackDone {
     packed: Option<PackedTerrainMesh>,
 }
 
+/// 单帧主线程流式子系统耗时与打包/安装队列只读快照（供 HUD 与诊断包读取）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SyncQueueSnapshot {
+    pub pending_pack: usize,
+    pub in_flight_pack: usize,
+    pub pending_install: usize,
+    pub superseded: usize,
+    pub total_triangles: usize,
+    pub stream_view_ms: f32,
+    pub stream_poll_ms: f32,
+    pub pack_install_ms: f32,
+}
+
+/// 可选的初始内存世界种子覆写（供 `--seed` / `--repro-pose` 直达复现使用）。
+#[derive(Resource, Debug, Clone, Copy)]
+pub(crate) struct InitialWorldSeed(pub(crate) u64);
+
 #[derive(Resource)]
 pub struct WorldSyncState {
     events: Vec<WorldEvent>,
@@ -173,6 +190,11 @@ pub struct WorldSyncState {
     pub chunks_installed_total: u64,
     pub chunks_unloaded_total: u64,
     pub burst_load_budget: bool,
+    last_stream_view_ms: f32,
+    last_stream_poll_ms: f32,
+    last_pack_install_ms: f32,
+    active_seed: u64,
+    active_world_name: Option<String>,
 }
 
 pub(crate) struct StreamerHost {
@@ -184,11 +206,13 @@ pub(crate) struct StreamerHost {
 fn build_world_streamer(
     lod_max: u8,
     storage: Option<Arc<WorldStorage>>,
+    seed_override: Option<u64>,
     content: &ContentRegistry,
 ) -> WorldStreamer {
-    let seed = storage
-        .as_ref()
-        .map_or_else(|| TerrainConfig::default().seed, |s| s.meta().seed);
+    let seed = storage.as_ref().map_or_else(
+        || seed_override.unwrap_or_else(|| TerrainConfig::default().seed),
+        |s| s.meta().seed,
+    );
     let generator = TerrainGenerator::from_registry(
         TerrainConfig {
             seed,
@@ -238,7 +262,7 @@ impl StreamerHost {
         let old_rx = std::mem::replace(&mut self.pack_rx, pack_rx);
         self.pack_tx = pack_tx;
         while old_rx.try_recv().is_ok() {}
-        self.streamer = Some(build_world_streamer(lod_max, storage, content));
+        self.streamer = Some(build_world_streamer(lod_max, storage, None, content));
     }
 
     pub(crate) fn take_and_reset_channel(&mut self) -> Option<WorldStreamer> {
@@ -249,10 +273,20 @@ impl StreamerHost {
         self.streamer.take()
     }
 
-    fn new(lod_max: u8, storage: Option<Arc<WorldStorage>>, content: &ContentRegistry) -> Self {
+    fn new(
+        lod_max: u8,
+        storage: Option<Arc<WorldStorage>>,
+        seed_override: Option<u64>,
+        content: &ContentRegistry,
+    ) -> Self {
         let (pack_tx, pack_rx) = mpsc::channel();
         Self {
-            streamer: Some(build_world_streamer(lod_max, storage, content)),
+            streamer: Some(build_world_streamer(
+                lod_max,
+                storage,
+                seed_override,
+                content,
+            )),
             pack_tx,
             pack_rx,
         }
@@ -293,7 +327,42 @@ impl WorldSyncState {
             chunks_installed_total: 0,
             chunks_unloaded_total: 0,
             burst_load_budget,
+            last_stream_view_ms: 0.0,
+            last_stream_poll_ms: 0.0,
+            last_pack_install_ms: 0.0,
+            active_seed: TerrainConfig::default().seed,
+            active_world_name: None,
         }
+    }
+
+    pub fn queue_snapshot(&self) -> SyncQueueSnapshot {
+        SyncQueueSnapshot {
+            pending_pack: self.pending_pack.len(),
+            in_flight_pack: self.in_flight_pack.len(),
+            pending_install: self.pending_install.len(),
+            superseded: self.superseded.len(),
+            total_triangles: self.total_triangles,
+            stream_view_ms: self.last_stream_view_ms,
+            stream_poll_ms: self.last_stream_poll_ms,
+            pack_install_ms: self.last_pack_install_ms,
+        }
+    }
+
+    pub fn active_seed(&self) -> u64 {
+        self.active_seed
+    }
+
+    pub fn active_world_name(&self) -> Option<&str> {
+        self.active_world_name.as_deref()
+    }
+
+    pub(crate) fn set_active_world(&mut self, world_name: Option<String>, seed: u64) {
+        self.active_world_name = world_name;
+        self.active_seed = seed;
+    }
+
+    pub(crate) fn installed_coords(&self) -> impl Iterator<Item = LodCoord> + '_ {
+        self.installed.keys().copied()
     }
 
     pub fn stats(&self) -> WorldStats {
@@ -390,6 +459,10 @@ impl WorldSyncState {
         self.total_installed_geom_bytes = 0;
         self.chunks_installed_total = 0;
         self.chunks_unloaded_total = 0;
+        self.last_stream_view_ms = 0.0;
+        self.last_stream_poll_ms = 0.0;
+        self.last_pack_install_ms = 0.0;
+        self.active_world_name = None;
     }
 }
 
@@ -405,13 +478,25 @@ impl Plugin for WorldSyncPlugin {
     fn build(&self, app: &mut App) {
         let telemetry = Arc::new(RenderTelemetry::default());
         telemetry.clock_epoch.get_or_init(Instant::now);
+        let seed_override = app.world().get_resource::<InitialWorldSeed>().map(|s| s.0);
+        let initial_seed = self.storage.as_ref().map_or_else(
+            || seed_override.unwrap_or_else(|| TerrainConfig::default().seed),
+            |s| s.meta().seed,
+        );
         let host = if self.load_initial_world {
-            StreamerHost::new(self.lod_max, self.storage.clone(), &self.content)
+            StreamerHost::new(
+                self.lod_max,
+                self.storage.clone(),
+                seed_override,
+                &self.content,
+            )
         } else {
             StreamerHost::empty()
         };
+        let mut sync_state = WorldSyncState::new(self.burst_load_budget);
+        sync_state.set_active_world(None, initial_seed);
         app.insert_resource(SharedRenderTelemetry(Arc::clone(&telemetry)))
-            .insert_resource(WorldSyncState::new(self.burst_load_budget))
+            .insert_resource(sync_state)
             .insert_non_send(host)
             .add_systems(
                 Update,
@@ -465,11 +550,12 @@ fn rebase_world_origin(
         transform.translation -= shift;
     }
     if let Some(mut mat) = materials.get_mut(&shared_mat.0) {
+        let debug_w = mat.extension.uniform.world_offset.w;
         mat.extension.uniform.world_offset = Vec4::new(
             next_anchor.x as f32 * CHUNK_SIZE_METERS,
             next_anchor.y as f32 * CHUNK_SIZE_METERS,
             next_anchor.z as f32 * CHUNK_SIZE_METERS,
-            0.0,
+            debug_w,
         );
     }
 }
@@ -531,6 +617,8 @@ fn drive_world_streaming(
         fov_y_rad,
         SSE_REFERENCE_HEIGHT_PX,
     );
+    let after_view = Instant::now();
+    sync.last_stream_view_ms = after_view.duration_since(frame_start).as_secs_f32() * 1000.0;
 
     let mut events = std::mem::take(&mut sync.events);
     events.clear();
@@ -543,6 +631,8 @@ fn drive_world_streaming(
         sync.apply_world_event(ev);
     }
     sync.events = events;
+    let after_poll = Instant::now();
+    sync.last_stream_poll_ms = after_poll.duration_since(after_view).as_secs_f32() * 1000.0;
 
     while let Ok(done) = pack_rx.try_recv() {
         sync.apply_pack_done(done);
@@ -627,6 +717,7 @@ fn drive_world_streaming(
         immediate_drop_budget,
         despawned,
     );
+    sync.last_pack_install_ms = after_poll.elapsed().as_secs_f32() * 1000.0;
 }
 
 impl WorldSyncState {

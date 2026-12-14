@@ -107,7 +107,9 @@ fn sync_initial_world_offset(
         return;
     }
     if let Some(mut mat) = materials.get_mut(&shared_mat.0) {
+        let debug_w = mat.extension.uniform.world_offset.w;
         mat.extension.uniform.world_offset = world_offset_vec4(cam_state.anchor);
+        mat.extension.uniform.world_offset.w = debug_w;
     }
 }
 
