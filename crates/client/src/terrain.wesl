@@ -524,6 +524,19 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
     apply_decals(&pbr);
 
     var out: forward_io::FragmentOutput;
+    const DEBUG_VIEW_LIGHT: u32 = 1u;
+    const DEBUG_VIEW_NORMAL: u32 = 2u;
+    let debug_view = u32(round(terrain_uniform.world_offset.w));
+    if debug_view == DEBUG_VIEW_LIGHT {
+        // LightView: 直接可视化天光与 RGB 静态方块光覆盖，便于排查洞穴漏光与光源传播。
+        let lit_vis = b_rgb * 1.5 + vec3<f32>(0.16, 0.28, 0.48) * sky_factor;
+        out.color = vec4<f32>(lit_vis, 1.0);
+        return out;
+    } else if debug_view == DEBUG_VIEW_NORMAL {
+        // NormalView: 可视化世界空间着色法线，便于排查 SurfaceNets 折角与接缝。
+        out.color = vec4<f32>(pbr.N * 0.5 + 0.5, 1.0);
+        return out;
+    }
     if (pbr.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
         out.color = apply_pbr_lighting(pbr);
     } else {

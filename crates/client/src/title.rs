@@ -1077,6 +1077,11 @@ fn load_world(
 
     lifecycle.sync.last_focus = None;
     lifecycle.sync.last_lod_max = None;
+    let world_name = world_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(ToOwned::to_owned);
+    lifecycle.sync.set_active_world(world_name, meta.seed);
     lifecycle
         .streamer_host
         .install_new(lifecycle.view_config.lod_max, Some(storage), &bound_arc);
