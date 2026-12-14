@@ -8,7 +8,7 @@ use bevy::prelude::*;
 use voxel::ChunkCoord;
 use world::serde::Serialize;
 use world::toml;
-use world::{LOD_LEVEL_COUNT, LodCoord, TerrainConfig};
+use world::{LOD_LEVEL_COUNT, TerrainConfig};
 
 use crate::camera::{CameraState, ClientStep, FlyCamera, RenderScalePresenter, ViewConfig};
 use crate::day_night::TimeOfDay;
@@ -30,8 +30,6 @@ const SPIKE_THRESHOLD_MS: f32 = 20.0;
 const SPIKE_WARMUP_FRAMES: u64 = 60;
 const TOAST_DURATION: Duration = Duration::from_millis(3500);
 const CRASH_CTX_SYNC_INTERVAL: Duration = Duration::from_secs(1);
-const CHUNK_BOUNDS_DRAW_RADIUS_M: f32 = 96.0;
-const CHUNK_BOUNDS_MAX_BOXES: usize = 96;
 
 static CRASH_CONTEXT: OnceLock<Arc<Mutex<CrashContext>>> = OnceLock::new();
 
@@ -73,12 +71,12 @@ pub(crate) fn parse_repro_pose_arg(raw: &str) -> Result<ReproPose, String> {
 /// # Why / Purpose
 /// 在 Release 构建下提供零外部依赖的运行时可观测性：
 /// 1. 维护固定长度零堆分配的 240 帧耗时环形缓冲与 16 条卡顿尖刺黑匣子，用于精准定位偶发低帧；
-/// 2. 提供 `F4` 3D 调试视图（区块/LOD 边界线框、光照热力、世界法线）辅助排查构网与光照；
+/// 2. 提供 `F4` 3D 调试覆盖层（地表 LOD 染色+区块网格、光照分布视图）并配套顶部图例；
 /// 3. 提供 `F10` 一键导出纯文本 `.toml` 诊断包与 Panic Hook 崩溃留档，配合 `--repro-pose` 直达复现现场。
 ///
 /// # Requires / Pitfalls
 /// - 依赖 `WorldSyncState`、`SharedRenderTelemetry`、`CameraState` 与 `ViewConfig`；未挂 `SavesRoot` 时退回 `./saves`。
-/// - `LightView` / `NormalView` 复用 `TerrainUniform.world_offset.w` 空闲通道，仅在模式切换瞬间写入材质，正常游玩零脏标。
+/// - `LodMap` / `Lighting` 复用 `TerrainUniform.world_offset.w` 空闲通道，仅在模式切换瞬间写入材质，正常游玩零脏标。
 /// - 尖刺录制仅在 `Playing` 态且通过 60 帧冷启动预热后生效，避免标题页/暂停态 33ms 响应式休眠污染卡顿日志。
 ///
 /// # Performance Overhead / Tradeoffs
@@ -110,22 +108,22 @@ impl Plugin for DiagnosticsPlugin {
     }
 }
 
-/// Release 可用的 3D 运行时调试视图模式（按 `F4` 循环切换）。
+/// Release 可用的 3D 运行时调试覆盖层（按 `F4` 在 `Off -> LodMap -> Lighting` 之间循环）。
 ///
 /// # Why / Purpose
-/// 在不开启硬件多边形线框管线（规避跨显卡兼容与额外管线编译）的前提下，提供跨平台零开销的
-/// 区块/LOD 边界线框、顶点光照覆盖检查与着色法线检查视图。
+/// 避免在空中绘制大量杂乱悬空线框，直接通过着色器零开销输出两种最核心的体素引擎排障视图：
+/// - `LodMap`：按实例缩放对地表着 L0-L4 五色并叠加贴地区块网格线，外加当前所在 L0 区块白色参考线框；
+/// - `Lighting`：剥离贴图保留柔和地形起伏，白->灰表示天光衰减，彩色表示 RGB 方块光，纯黑表示无光洞穴。
 ///
 /// # Requires / Pitfalls
-/// - `LightView` 与 `NormalView` 通过 `TerrainUniform.world_offset.w` 传递整数模式（`1.0` / `2.0`），
+/// - `LodMap` (`1.0`) 与 `Lighting` (`2.0`) 通过 `TerrainUniform.world_offset.w` 传递，
 ///   世界锚点 rebase 与材质刷新必须保留 `.w` 分量。
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DebugViewMode {
     #[default]
     Off,
-    ChunkBounds,
-    LightView,
-    NormalView,
+    LodMap,
+    Lighting,
 }
 
 impl DebugViewMode {
@@ -133,10 +131,9 @@ impl DebugViewMode {
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
-            Self::Off => Self::ChunkBounds,
-            Self::ChunkBounds => Self::LightView,
-            Self::LightView => Self::NormalView,
-            Self::NormalView => Self::Off,
+            Self::Off => Self::LodMap,
+            Self::LodMap => Self::Lighting,
+            Self::Lighting => Self::Off,
         }
     }
 
@@ -145,9 +142,8 @@ impl DebugViewMode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
-            Self::ChunkBounds => "ChunkBounds",
-            Self::LightView => "LightView",
-            Self::NormalView => "NormalView",
+            Self::LodMap => "LOD Map",
+            Self::Lighting => "Lighting",
         }
     }
 
@@ -155,9 +151,9 @@ impl DebugViewMode {
     #[must_use]
     pub const fn shader_mode_f32(self) -> f32 {
         match self {
-            Self::Off | Self::ChunkBounds => 0.0,
-            Self::LightView => 1.0,
-            Self::NormalView => 2.0,
+            Self::Off => 0.0,
+            Self::LodMap => 1.0,
+            Self::Lighting => 2.0,
         }
     }
 }
@@ -956,25 +952,14 @@ fn sync_debug_view_shader(
     }
 }
 
-fn lod_debug_color(level: u8) -> Color {
-    match level {
-        0 => Color::srgba(0.25, 0.95, 0.45, 0.72),
-        1 => Color::srgba(0.20, 0.85, 0.95, 0.72),
-        2 => Color::srgba(0.98, 0.88, 0.25, 0.72),
-        3 => Color::srgba(1.00, 0.55, 0.18, 0.72),
-        _ => Color::srgba(0.86, 0.35, 1.00, 0.72),
-    }
-}
-
 fn draw_chunk_bounds_gizmos(
     debug_view: Res<DebugViewMode>,
     menu: Option<Res<PauseMenuState>>,
     cam_state: Res<CameraState>,
     camera: Query<&Transform, With<FlyCamera>>,
-    sync: Res<WorldSyncState>,
     mut gizmos: Gizmos,
 ) {
-    if *debug_view != DebugViewMode::ChunkBounds {
+    if *debug_view != DebugViewMode::LodMap {
         return;
     }
     if menu.as_deref().is_some_and(|m| m.mode == GameMode::Title) {
@@ -984,7 +969,7 @@ fn draw_chunk_bounds_gizmos(
         return;
     };
 
-    // 1. 当前相机所在 L0 区块高亮线框。
+    // 仅绘制玩家当前所在的 1 个 L0 区块白色参考线框，避免满屏杂乱悬空框。
     let cur_chunk = cam_state.chunk_coord(cam_tf.translation);
     let cur_origin_m = [
         cur_chunk.x as f32 * CHUNK_SIZE_METERS,
@@ -995,35 +980,8 @@ fn draw_chunk_bounds_gizmos(
         cam_state.local_from_world(cur_origin_m) + Vec3::splat(CHUNK_SIZE_METERS * 0.5);
     gizmos.cube(
         Transform::from_translation(cur_center).with_scale(Vec3::splat(CHUNK_SIZE_METERS)),
-        Color::srgba(0.95, 1.0, 0.95, 0.95),
+        Color::srgba(0.96, 0.96, 0.98, 0.88),
     );
-
-    // 2. 绘制相机周边活跃已安装区块边框（按 LOD 层级着色，数量封顶保证帧率零抖动）。
-    let radius_sq = CHUNK_BOUNDS_DRAW_RADIUS_M * CHUNK_BOUNDS_DRAW_RADIUS_M;
-    let mut drawn = 0_usize;
-    for coord in sync.installed_coords() {
-        if drawn >= CHUNK_BOUNDS_MAX_BOXES {
-            break;
-        }
-        let scale = coord.size_meters();
-        let origin_m = [
-            coord.coord.x as f32 * scale,
-            coord.coord.y as f32 * scale,
-            coord.coord.z as f32 * scale,
-        ];
-        let center = cam_state.local_from_world(origin_m) + Vec3::splat(scale * 0.5);
-        if center.distance_squared(cam_tf.translation) > radius_sq + scale * scale {
-            continue;
-        }
-        if coord == LodCoord::l0(cur_chunk) {
-            continue;
-        }
-        gizmos.cube(
-            Transform::from_translation(center).with_scale(Vec3::splat(scale)),
-            lod_debug_color(coord.level),
-        );
-        drawn += 1;
-    }
 }
 
 #[inline]
@@ -1154,9 +1112,8 @@ mod tests {
 
         for (expected_mode, expected_w) in [
             (DebugViewMode::Off, 0.0_f32),
-            (DebugViewMode::ChunkBounds, 0.0_f32),
-            (DebugViewMode::LightView, 1.0_f32),
-            (DebugViewMode::NormalView, 2.0_f32),
+            (DebugViewMode::LodMap, 1.0_f32),
+            (DebugViewMode::Lighting, 2.0_f32),
             (DebugViewMode::Off, 0.0_f32),
         ] {
             assert_eq!(*app.world().resource::<DebugViewMode>(), expected_mode);

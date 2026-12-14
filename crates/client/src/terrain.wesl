@@ -524,17 +524,45 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
     apply_decals(&pbr);
 
     var out: forward_io::FragmentOutput;
-    const DEBUG_VIEW_LIGHT: u32 = 1u;
-    const DEBUG_VIEW_NORMAL: u32 = 2u;
+    const DEBUG_VIEW_LOD: u32 = 1u;
+    const DEBUG_VIEW_LIGHTING: u32 = 2u;
     let debug_view = u32(round(terrain_uniform.world_offset.w));
-    if debug_view == DEBUG_VIEW_LIGHT {
-        // LightView: 直接可视化天光与 RGB 静态方块光覆盖，便于排查洞穴漏光与光源传播。
-        let lit_vis = b_rgb * 1.5 + vec3<f32>(0.16, 0.28, 0.48) * sky_factor;
-        out.color = vec4<f32>(lit_vis, 1.0);
+    if debug_view == DEBUG_VIEW_LOD {
+        // LOD & Chunk Map: 按实例缩放读取真实 LOD 层级（0 额外顶点开销），并沿地表绘制抗锯齿区块网格线。
+        let m = mesh_functions::get_world_from_local(in.instance_index);
+        let lod_scale = max(length(m[0].xyz), 1.0);
+        let lod_level = u32(clamp(round(log2(lod_scale)), 0.0, 4.0));
+        const LOD_COLORS = array<vec3<f32>, 5>(
+            vec3<f32>(0.07, 0.68, 0.21), // L0: Green  (16m)
+            vec3<f32>(0.04, 0.48, 0.86), // L1: Cyan   (32m)
+            vec3<f32>(0.86, 0.60, 0.02), // L2: Yellow (64m)
+            vec3<f32>(0.88, 0.28, 0.04), // L3: Orange (128m)
+            vec3<f32>(0.48, 0.20, 0.88), // L4: Purple (256m)
+        );
+        let lod_rgb = LOD_COLORS[lod_level];
+        let sun_hint = clamp(dot(geom_n, normalize(vec3<f32>(0.45, 0.82, 0.35))) * 0.5 + 0.5, 0.0, 1.0);
+        let relief = mix(0.36, 1.0, sun_hint) * mix(0.62, 1.0, eval.ao);
+        let chunk_span = 16.0 * lod_scale;
+        let g = world_pos / chunk_span;
+        let fw = max(abs(dpdx_w) + abs(dpdy_w), vec3<f32>(1e-4)) / chunk_span;
+        let dist_edge = min(fract(g), 1.0 - fract(g)) / fw;
+        let wx = select(1.0, 0.0, an.x > 0.85);
+        let wy = select(1.0, 0.0, an.y > 0.85);
+        let wz = select(1.0, 0.0, an.z > 0.85);
+        let lx = (1.0 - smoothstep(0.6, 1.8, dist_edge.x)) * wx;
+        let ly = (1.0 - smoothstep(0.6, 1.8, dist_edge.y)) * wy;
+        let lz = (1.0 - smoothstep(0.6, 1.8, dist_edge.z)) * wz;
+        let grid_line = max(lx, max(ly, lz));
+        let tinted = mix(lod_rgb * relief, vec3<f32>(0.02, 0.025, 0.03), grid_line * 0.72);
+        out.color = vec4<f32>(tinted, 1.0);
         return out;
-    } else if debug_view == DEBUG_VIEW_NORMAL {
-        // NormalView: 可视化世界空间着色法线，便于排查 SurfaceNets 折角与接缝。
-        out.color = vec4<f32>(pbr.N * 0.5 + 0.5, 1.0);
+    } else if debug_view == DEBUG_VIEW_LIGHTING {
+        // Lighting: 剥离贴图但保留柔和地形起伏，白->灰表示天光衰减，彩色表示 RGB 方块光，纯黑表示无光洞穴。
+        let sun_hint = clamp(dot(geom_n, normalize(vec3<f32>(0.45, 0.82, 0.35))) * 0.5 + 0.5, 0.0, 1.0);
+        let relief = mix(0.45, 1.0, sun_hint) * mix(0.65, 1.0, eval.ao);
+        let sky_vis = vec3<f32>(sky_factor * 0.72) * relief;
+        let blk_vis = b_rgb * 2.2 * relief + eval.emissive * 2.0;
+        out.color = vec4<f32>(sky_vis + blk_vis, 1.0);
         return out;
     }
     if (pbr.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
