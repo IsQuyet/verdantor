@@ -361,10 +361,6 @@ impl WorldSyncState {
         self.active_seed = seed;
     }
 
-    pub(crate) fn installed_coords(&self) -> impl Iterator<Item = LodCoord> + '_ {
-        self.installed.keys().copied()
-    }
-
     pub fn stats(&self) -> WorldStats {
         self.last_stats
     }
