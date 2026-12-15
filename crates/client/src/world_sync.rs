@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
 
 use bevy::core_pipeline::core_3d::Opaque3d;
@@ -44,6 +44,8 @@ const INTERACTIVE_MAX_PENDING_INSTALL: usize = 24;
 const COLD_LOAD_INSTALL_BATCH: usize = 128;
 const COLD_LOAD_MAX_IN_FLIGHT_PACK: usize = 64;
 const COLD_LOAD_IN_FLIGHT_GEN_MESH: usize = 224;
+const GPU_LRU_MAX_ENTRIES: usize = 256;
+const GPU_LRU_MAX_BYTES: usize = 24 * 1024 * 1024;
 
 /// 归一化 SSE 参考视口高度（像素）。
 /// 客户端固定使用 `720.0` 作为 LOD SSE 参考高度（仅 `fov_y_rad` 从相机透视投影实时读取），
@@ -122,11 +124,167 @@ struct ExtractedTerrainMeshes {
 struct InstalledChunk {
     entity: Entity,
     mesh: Handle<Mesh>,
+    source_geom: Weak<SurfaceGeometry>,
     input_vertices: usize,
     output_vertices: usize,
     triangles: usize,
     gpu_bytes: usize,
     casts_shadow: bool,
+}
+
+enum PendingInstallItem {
+    Fresh {
+        packed: Box<PackedTerrainMesh>,
+        source_geom: Weak<SurfaceGeometry>,
+    },
+    Restored(InstalledChunk),
+}
+
+impl PendingInstallItem {
+    #[inline]
+    fn gpu_bytes(&self) -> usize {
+        match self {
+            Self::Fresh { packed, .. } => packed.stats.gpu_bytes,
+            Self::Restored(chunk) => chunk.gpu_bytes,
+        }
+    }
+
+    #[inline]
+    fn upload_bytes(&self) -> usize {
+        match self {
+            Self::Fresh { packed, .. } => packed.stats.gpu_bytes,
+            Self::Restored(_) => 0,
+        }
+    }
+}
+
+struct GpuLruEntry {
+    chunk: InstalledChunk,
+    stamp: u64,
+}
+
+/// 固定条目与显存预算的 GPU 实体/网格 LRU 驻留缓存（通过 `Weak<SurfaceGeometry>` 零 ABA 校验）。
+///
+/// # Why / Purpose
+/// 与 `world::MeshLruCache` 配套承接 LOD 边界踱步防抖：离开规范 Render Cut 的网格隐藏（`Visibility::Hidden`）
+/// 泊入本缓存；若折返时上游返回同一 `Arc<SurfaceGeometry>`，直接 `O(1)` 切回 `Visibility::Inherited` 并刷新
+/// `Transform`，零重新打包、零 GPU 上传。若上游已淘汰或编辑失效（`strong_count() == 0`），自动回落正常销毁路径。
+#[derive(Default)]
+struct GpuMeshLru {
+    entries: HashMap<LodCoord, GpuLruEntry>,
+    order: VecDeque<(LodCoord, u64)>,
+    total_bytes: usize,
+    clock: u64,
+}
+
+impl GpuMeshLru {
+    #[inline]
+    fn can_park(chunk: &InstalledChunk) -> bool {
+        chunk.source_geom.strong_count() > 0 && chunk.gpu_bytes <= GPU_LRU_MAX_BYTES / 4
+    }
+
+    #[inline]
+    fn contains_entity(&self, coord: LodCoord, entity: Entity) -> bool {
+        self.entries
+            .get(&coord)
+            .is_some_and(|e| e.chunk.entity == entity)
+    }
+
+    fn park(&mut self, coord: LodCoord, chunk: InstalledChunk, evicted: &mut Vec<InstalledChunk>) {
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        let bytes = chunk.gpu_bytes;
+        if let Some(prev) = self.entries.insert(coord, GpuLruEntry { chunk, stamp }) {
+            self.total_bytes -= prev.chunk.gpu_bytes;
+            evicted.push(prev.chunk);
+        }
+        self.total_bytes += bytes;
+        self.order.push_back((coord, stamp));
+        self.evict_over_budget(evicted);
+    }
+
+    fn try_take_matching(
+        &mut self,
+        coord: LodCoord,
+        incoming: &Arc<SurfaceGeometry>,
+        evicted: &mut Vec<InstalledChunk>,
+    ) -> Option<InstalledChunk> {
+        let entry = self.entries.remove(&coord)?;
+        self.total_bytes -= entry.chunk.gpu_bytes;
+        if entry
+            .chunk
+            .source_geom
+            .upgrade()
+            .is_some_and(|cached| Arc::ptr_eq(&cached, incoming))
+        {
+            Some(entry.chunk)
+        } else {
+            evicted.push(entry.chunk);
+            None
+        }
+    }
+
+    fn remove(&mut self, coord: LodCoord) -> Option<InstalledChunk> {
+        let entry = self.entries.remove(&coord)?;
+        self.total_bytes -= entry.chunk.gpu_bytes;
+        Some(entry.chunk)
+    }
+
+    fn sweep_dead_front(&mut self, max_steps: usize, evicted: &mut Vec<InstalledChunk>) {
+        let mut steps = 0_usize;
+        while steps < max_steps {
+            let Some(&(coord, stamp)) = self.order.front() else {
+                break;
+            };
+            let Some(live) = self.entries.get(&coord) else {
+                self.order.pop_front();
+                steps += 1;
+                continue;
+            };
+            if live.stamp != stamp {
+                self.order.pop_front();
+                steps += 1;
+                continue;
+            }
+            if live.chunk.source_geom.strong_count() == 0 {
+                self.order.pop_front();
+                if let Some(removed) = self.entries.remove(&coord) {
+                    self.total_bytes -= removed.chunk.gpu_bytes;
+                    evicted.push(removed.chunk);
+                }
+                steps += 1;
+                continue;
+            }
+            break;
+        }
+        if self.order.len() > self.entries.len().saturating_mul(4).max(64) {
+            let entries = &self.entries;
+            self.order
+                .retain(|&(coord, stamp)| entries.get(&coord).is_some_and(|e| e.stamp == stamp));
+        }
+    }
+
+    fn evict_over_budget(&mut self, evicted: &mut Vec<InstalledChunk>) {
+        while self.entries.len() > GPU_LRU_MAX_ENTRIES || self.total_bytes > GPU_LRU_MAX_BYTES {
+            let Some((coord, stamp)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&coord).is_some_and(|e| e.stamp == stamp)
+                && let Some(removed) = self.entries.remove(&coord)
+            {
+                self.total_bytes -= removed.chunk.gpu_bytes;
+                evicted.push(removed.chunk);
+            }
+        }
+    }
+
+    fn clear_with_meshes(&mut self, meshes: &mut Assets<Mesh>) {
+        for (_, entry) in self.entries.drain() {
+            meshes.remove(&entry.chunk.mesh);
+        }
+        self.order.clear();
+        self.total_bytes = 0;
+    }
 }
 
 /// 区块是否应参与定向太阳阴影投射。
@@ -152,6 +310,7 @@ struct PackDone {
     coord: LodCoord,
     ticket: u64,
     packed: Option<PackedTerrainMesh>,
+    source_geom: Weak<SurfaceGeometry>,
 }
 
 /// 单帧主线程流式子系统耗时与打包/安装队列只读快照（供 HUD 与诊断包读取）。
@@ -178,11 +337,13 @@ pub struct WorldSyncState {
     pending_pack_bytes: usize,
     in_flight_pack: HashMap<LodCoord, u64>,
     next_pack_ticket: u64,
-    pending_install: HashMap<LodCoord, PackedTerrainMesh>,
+    pending_install: HashMap<LodCoord, PendingInstallItem>,
     pending_install_bytes: usize,
     pending_subtree_counts: HashMap<LodCoord, [u32; 2]>,
     superseded: HashMap<LodCoord, InstalledChunk>,
     superseded_subtree_counts: HashMap<LodCoord, u32>,
+    gpu_lru: GpuMeshLru,
+    pending_hide: Vec<(LodCoord, Entity)>,
     pending_despawn: VecDeque<PendingDespawn>,
     pending_despawn_bytes: usize,
     pending_mesh_drops: VecDeque<(Handle<Mesh>, usize)>,
@@ -203,6 +364,7 @@ pub struct WorldSyncState {
     pub total_installed_geom_bytes: usize,
     pub chunks_installed_total: u64,
     pub chunks_unloaded_total: u64,
+    pub gpu_lru_restores_total: u64,
     pub burst_load_budget: bool,
     last_stream_view_ms: f32,
     last_stream_poll_ms: f32,
@@ -320,6 +482,8 @@ impl WorldSyncState {
             pending_subtree_counts: HashMap::new(),
             superseded: HashMap::new(),
             superseded_subtree_counts: HashMap::new(),
+            gpu_lru: GpuMeshLru::default(),
+            pending_hide: Vec::new(),
             pending_despawn: VecDeque::new(),
             pending_despawn_bytes: 0,
             pending_mesh_drops: VecDeque::new(),
@@ -340,6 +504,7 @@ impl WorldSyncState {
             total_installed_geom_bytes: 0,
             chunks_installed_total: 0,
             chunks_unloaded_total: 0,
+            gpu_lru_restores_total: 0,
             burst_load_budget,
             last_stream_view_ms: 0.0,
             last_stream_poll_ms: 0.0,
@@ -400,7 +565,8 @@ impl WorldSyncState {
     }
 
     pub fn cpu_mesh_cache_bytes(&self, gpu_geom_bytes: usize) -> usize {
-        let active_resident = self.total_installed_geom_bytes + self.pending_despawn_bytes;
+        let active_resident =
+            self.total_installed_geom_bytes + self.pending_despawn_bytes + self.gpu_lru.total_bytes;
         self.pending_pack_bytes
             + self.pending_install_bytes
             + active_resident.saturating_sub(gpu_geom_bytes)
@@ -412,6 +578,7 @@ impl WorldSyncState {
             && self.in_flight_pack.is_empty()
             && self.pending_install.is_empty()
             && self.superseded.is_empty()
+            && self.pending_hide.is_empty()
             && self.pending_despawn.is_empty()
             && self.pending_mesh_drops.is_empty()
     }
@@ -427,10 +594,16 @@ impl WorldSyncState {
         self.pending_pack.clear();
         self.pending_pack_bytes = 0;
         self.in_flight_pack.clear();
-        self.pending_install.clear();
+        for (_, item) in self.pending_install.drain() {
+            if let PendingInstallItem::Restored(chunk) = item {
+                meshes.remove(&chunk.mesh);
+            }
+        }
         self.pending_install_bytes = 0;
         self.pending_subtree_counts.clear();
         self.superseded_subtree_counts.clear();
+        self.pending_hide.clear();
+        self.gpu_lru.clear_with_meshes(meshes);
 
         for (_, chunk) in self.installed.drain() {
             meshes.remove(&chunk.mesh);
@@ -469,6 +642,7 @@ impl WorldSyncState {
         self.total_installed_geom_bytes = 0;
         self.chunks_installed_total = 0;
         self.chunks_unloaded_total = 0;
+        self.gpu_lru_restores_total = 0;
         self.last_stream_view_ms = 0.0;
         self.last_stream_poll_ms = 0.0;
         self.last_pack_install_ms = 0.0;
@@ -696,6 +870,7 @@ fn drive_world_streaming(
             sync.insert_in_flight_pack(coord, ticket);
             dispatched += 1;
             let tx = pack_tx.clone();
+            let source_geom = Arc::downgrade(&geometry);
             AsyncComputeTaskPool::get()
                 .spawn(async move {
                     let packed = pack_with_tls(&geometry);
@@ -703,6 +878,7 @@ fn drive_world_streaming(
                         coord,
                         ticket,
                         packed,
+                        source_geom,
                     });
                 })
                 .detach();
@@ -795,9 +971,21 @@ impl WorldSyncState {
             WorldEvent::MeshReady { coord, geometry } => {
                 self.cancel_pending_pack(coord);
                 if geometry.is_empty() {
+                    self.evict_gpu_lru_to_despawn(coord);
                     self.retire_live_chunk(coord);
                 } else {
-                    self.insert_pending_pack(coord, geometry);
+                    let mut evicted = Vec::new();
+                    let hit = self
+                        .gpu_lru
+                        .try_take_matching(coord, &geometry, &mut evicted);
+                    for old in evicted {
+                        self.push_raw_pending_despawn(old);
+                    }
+                    if let Some(chunk) = hit {
+                        self.insert_pending_install(coord, PendingInstallItem::Restored(chunk));
+                    } else {
+                        self.insert_pending_pack(coord, geometry);
+                    }
                 }
             }
             WorldEvent::MeshUnloaded(coord) => {
@@ -807,7 +995,7 @@ impl WorldSyncState {
                     if self.has_pending_overlap(coord) {
                         self.insert_superseded(coord, chunk);
                     } else {
-                        self.push_pending_despawn(coord, chunk);
+                        self.retire_to_cache_or_despawn(coord, chunk);
                     }
                 }
             }
@@ -820,7 +1008,13 @@ impl WorldSyncState {
         }
         self.remove_in_flight_pack(done.coord);
         if let Some(packed) = done.packed {
-            self.insert_pending_install(done.coord, packed);
+            self.insert_pending_install(
+                done.coord,
+                PendingInstallItem::Fresh {
+                    packed: Box::new(packed),
+                    source_geom: done.source_geom,
+                },
+            );
         } else {
             self.retire_live_chunk(done.coord);
         }
@@ -829,7 +1023,9 @@ impl WorldSyncState {
     fn cancel_pending_pack(&mut self, coord: LodCoord) {
         self.remove_pending_pack(coord);
         self.remove_in_flight_pack(coord);
-        self.remove_pending_install(coord);
+        if let Some(PendingInstallItem::Restored(chunk)) = self.remove_pending_install(coord) {
+            self.push_raw_pending_despawn(chunk);
+        }
     }
 
     fn retire_live_chunk(&mut self, coord: LodCoord) {
@@ -852,8 +1048,41 @@ impl WorldSyncState {
             .collect();
         for coord in orphaned {
             if let Some(chunk) = self.remove_superseded(coord) {
-                self.push_pending_despawn(coord, chunk);
+                self.retire_to_cache_or_despawn(coord, chunk);
             }
+        }
+    }
+
+    fn retire_to_cache_or_despawn(&mut self, coord: LodCoord, chunk: InstalledChunk) {
+        self.subtract_installed_stats(coord, &chunk);
+        if GpuMeshLru::can_park(&chunk) {
+            let entity = chunk.entity;
+            let mut evicted = Vec::new();
+            self.gpu_lru.park(coord, chunk, &mut evicted);
+            self.pending_hide.push((coord, entity));
+            for old in evicted {
+                self.push_raw_pending_despawn(old);
+            }
+        } else {
+            self.push_raw_pending_despawn(chunk);
+        }
+    }
+
+    fn evict_gpu_lru_to_despawn(&mut self, coord: LodCoord) {
+        if let Some(old) = self.gpu_lru.remove(coord) {
+            self.push_raw_pending_despawn(old);
+        }
+    }
+
+    fn despawn_gpu_lru_immediately(
+        &mut self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        coord: LodCoord,
+    ) {
+        if let Some(old) = self.gpu_lru.remove(coord) {
+            commands.entity(old.entity).despawn();
+            meshes.remove(&old.mesh);
         }
     }
 
@@ -863,6 +1092,17 @@ impl WorldSyncState {
         meshes: &mut Assets<Mesh>,
         frame_start: Instant,
     ) -> usize {
+        for (coord, entity) in self.pending_hide.drain(..) {
+            if self.gpu_lru.contains_entity(coord, entity) {
+                commands.entity(entity).insert(Visibility::Hidden);
+            }
+        }
+        let mut dead = Vec::new();
+        self.gpu_lru.sweep_dead_front(4, &mut dead);
+        for old in dead {
+            self.push_raw_pending_despawn(old);
+        }
+
         // 先分帧释放离开视距的旧网格，让 GPU SlabAllocator 优先复用空闲槽位，同时严控主线程帧时间。
         let total_pending = self.pending_despawn.len() + self.pending_mesh_drops.len();
         let despawn_cap = if self.burst_load_budget {
@@ -983,12 +1223,13 @@ impl WorldSyncState {
             let group_len = group.len();
             let mut group_bytes = 0_usize;
             for &item in &group {
-                let Some(packed) = self.remove_pending_install(item) else {
+                let Some(pending) = self.remove_pending_install(item) else {
                     continue;
                 };
-                installed_bytes += packed.stats.gpu_bytes;
-                group_bytes += packed.stats.gpu_bytes;
-                self.install_single_mesh(commands, meshes, shared_mat, anchor, item, packed);
+                let upload_bytes = pending.upload_bytes();
+                installed_bytes += upload_bytes;
+                group_bytes += upload_bytes;
+                self.install_pending_item(commands, meshes, shared_mat, anchor, item, pending);
                 installed_this_frame += 1;
             }
             if !self.burst_load_budget && (group_len >= 5 || group_bytes >= 768 * 1024) {
@@ -1004,6 +1245,60 @@ impl WorldSyncState {
         self.candidates = candidates;
     }
 
+    fn install_pending_item(
+        &mut self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        shared_mat: &SharedTerrainMaterial,
+        anchor: ChunkCoord,
+        coord: LodCoord,
+        pending: PendingInstallItem,
+    ) {
+        match pending {
+            PendingInstallItem::Fresh {
+                packed,
+                source_geom,
+            } => {
+                self.install_single_mesh(
+                    commands,
+                    meshes,
+                    shared_mat,
+                    anchor,
+                    coord,
+                    *packed,
+                    source_geom,
+                );
+            }
+            PendingInstallItem::Restored(chunk) => {
+                if let Some(prev) = self.installed.remove(&coord) {
+                    self.despawn_chunk_immediately(commands, meshes, coord, prev);
+                }
+                if let Some(prev) = self.remove_superseded(coord) {
+                    self.despawn_chunk_immediately(commands, meshes, coord, prev);
+                }
+                let level = coord.level;
+                let translation = Vec3::new(
+                    ((coord.coord.x << level) - anchor.x) as f32 * CHUNK_SIZE_METERS,
+                    ((coord.coord.y << level) - anchor.y) as f32 * CHUNK_SIZE_METERS,
+                    ((coord.coord.z << level) - anchor.z) as f32 * CHUNK_SIZE_METERS,
+                );
+                let scale = (1_u32 << level) as f32;
+                commands.entity(chunk.entity).insert((
+                    Visibility::Inherited,
+                    Transform::from_translation(translation).with_scale(Vec3::splat(scale)),
+                ));
+                self.add_installed_chunk_stats(level, &chunk);
+                self.chunks_installed_total += 1;
+                self.gpu_lru_restores_total += 1;
+                self.installed.insert(coord, chunk);
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "单块网格安装需要对齐 ECS 命令、共享材质、锚点与零 ABA 源几何弱引用"
+    )]
     fn install_single_mesh(
         &mut self,
         commands: &mut Commands,
@@ -1012,6 +1307,7 @@ impl WorldSyncState {
         anchor: ChunkCoord,
         coord: LodCoord,
         packed: PackedTerrainMesh,
+        source_geom: Weak<SurfaceGeometry>,
     ) {
         if let Some(prev) = self.installed.remove(&coord) {
             self.despawn_chunk_immediately(commands, meshes, coord, prev);
@@ -1049,6 +1345,7 @@ impl WorldSyncState {
             InstalledChunk {
                 entity,
                 mesh: handle,
+                source_geom,
                 input_vertices: packed.stats.input_vertices,
                 output_vertices: packed.stats.output_vertices,
                 triangles: packed.stats.triangle_count,
@@ -1063,6 +1360,14 @@ impl WorldSyncState {
         self.total_output_vertices += stats.output_vertices;
         self.total_triangles += stats.triangle_count;
         self.total_installed_geom_bytes += stats.gpu_bytes;
+        self.installed_by_level[level as usize] += 1;
+    }
+
+    fn add_installed_chunk_stats(&mut self, level: u8, chunk: &InstalledChunk) {
+        self.total_input_vertices += chunk.input_vertices;
+        self.total_output_vertices += chunk.output_vertices;
+        self.total_triangles += chunk.triangles;
+        self.total_installed_geom_bytes += chunk.gpu_bytes;
         self.installed_by_level[level as usize] += 1;
     }
 
@@ -1095,6 +1400,7 @@ impl WorldSyncState {
         let mut pack_targets = Vec::with_capacity(updated_meshes.len());
         for (coord, geometry) in updated_meshes {
             self.cancel_pending_pack(*coord);
+            self.despawn_gpu_lru_immediately(commands, meshes, *coord);
             if self.has_installed_ancestor(*coord) {
                 continue;
             }
@@ -1104,20 +1410,21 @@ impl WorldSyncState {
                 pack_targets.push((*coord, geometry));
             }
         }
-        let packed_results: Vec<(LodCoord, Option<PackedTerrainMesh>)> = if pack_targets.len() <= 1
-        {
-            pack_targets
-                .into_iter()
-                .map(|(coord, geom)| (coord, pack_with_tls(geom)))
-                .collect()
-        } else {
-            AsyncComputeTaskPool::get().scope(|s| {
-                for (coord, geom) in pack_targets {
-                    s.spawn(async move { (coord, pack_with_tls(geom)) });
-                }
-            })
-        };
-        for (coord, packed) in packed_results {
+        let packed_results: Vec<(LodCoord, Option<PackedTerrainMesh>, Weak<SurfaceGeometry>)> =
+            if pack_targets.len() <= 1 {
+                pack_targets
+                    .into_iter()
+                    .map(|(coord, geom)| (coord, pack_with_tls(geom), Arc::downgrade(geom)))
+                    .collect()
+            } else {
+                AsyncComputeTaskPool::get().scope(|s| {
+                    for (coord, geom) in pack_targets {
+                        let weak = Arc::downgrade(geom);
+                        s.spawn(async move { (coord, pack_with_tls(geom), weak) });
+                    }
+                })
+            };
+        for (coord, packed, source_geom) in packed_results {
             if let Some(packed_mesh) = packed {
                 self.replace_or_install_immediate(
                     commands,
@@ -1126,6 +1433,7 @@ impl WorldSyncState {
                     anchor,
                     coord,
                     packed_mesh,
+                    source_geom,
                 );
             } else {
                 self.despawn_live_immediately(commands, meshes, coord);
@@ -1164,7 +1472,15 @@ impl WorldSyncState {
             .collect();
         for (idx, s) in resolved.into_iter().enumerate() {
             if let Some(old) = self.remove_superseded(s) {
-                if idx < immediate_drop_budget || self.burst_load_budget {
+                if GpuMeshLru::can_park(&old) {
+                    self.subtract_installed_stats(s, &old);
+                    commands.entity(old.entity).insert(Visibility::Hidden);
+                    let mut evicted = Vec::new();
+                    self.gpu_lru.park(s, old, &mut evicted);
+                    for ev in evicted {
+                        self.push_raw_pending_despawn(ev);
+                    }
+                } else if idx < immediate_drop_budget || self.burst_load_budget {
                     self.despawn_chunk_immediately(commands, meshes, s, old);
                 } else {
                     self.subtract_installed_stats(s, &old);
@@ -1176,6 +1492,10 @@ impl WorldSyncState {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "编辑原位热替需要对齐 ECS 命令、共享材质、锚点与源几何弱引用"
+    )]
     fn replace_or_install_immediate(
         &mut self,
         commands: &mut Commands,
@@ -1184,6 +1504,7 @@ impl WorldSyncState {
         anchor: ChunkCoord,
         coord: LodCoord,
         packed: PackedTerrainMesh,
+        source_geom: Weak<SurfaceGeometry>,
     ) {
         if let Some(mut prev) = self.installed.remove(&coord) {
             self.subtract_installed_stats(coord, &prev);
@@ -1202,6 +1523,7 @@ impl WorldSyncState {
             }
             self.add_installed_stats(coord.level, &packed.stats);
             prev.mesh = handle;
+            prev.source_geom = source_geom;
             prev.input_vertices = packed.stats.input_vertices;
             prev.output_vertices = packed.stats.output_vertices;
             prev.triangles = packed.stats.triangle_count;
@@ -1209,7 +1531,15 @@ impl WorldSyncState {
             self.installed.insert(coord, prev);
             return;
         }
-        self.install_single_mesh(commands, meshes, shared_mat, anchor, coord, packed);
+        self.install_single_mesh(
+            commands,
+            meshes,
+            shared_mat,
+            anchor,
+            coord,
+            packed,
+            source_geom,
+        );
     }
 
     fn has_installed_ancestor(&self, lod: LodCoord) -> bool {
@@ -1233,6 +1563,10 @@ impl WorldSyncState {
 
     fn push_pending_despawn(&mut self, coord: LodCoord, prev: InstalledChunk) {
         self.subtract_installed_stats(coord, &prev);
+        self.push_raw_pending_despawn(prev);
+    }
+
+    fn push_raw_pending_despawn(&mut self, prev: InstalledChunk) {
         self.pending_despawn_bytes += prev.gpu_bytes;
         self.pending_despawn.push_back(PendingDespawn {
             entity: prev.entity,
@@ -1281,18 +1615,21 @@ impl WorldSyncState {
         Some(prev)
     }
 
-    fn insert_pending_install(&mut self, coord: LodCoord, packed: PackedTerrainMesh) {
-        self.pending_install_bytes += packed.stats.gpu_bytes;
-        if let Some(prev) = self.pending_install.insert(coord, packed) {
-            self.pending_install_bytes -= prev.stats.gpu_bytes;
+    fn insert_pending_install(&mut self, coord: LodCoord, item: PendingInstallItem) {
+        self.pending_install_bytes += item.gpu_bytes();
+        if let Some(prev) = self.pending_install.insert(coord, item) {
+            self.pending_install_bytes -= prev.gpu_bytes();
+            if let PendingInstallItem::Restored(chunk) = prev {
+                self.push_raw_pending_despawn(chunk);
+            }
         } else {
             self.adjust_pending_subtree(coord, 1, true);
         }
     }
 
-    fn remove_pending_install(&mut self, coord: LodCoord) -> Option<PackedTerrainMesh> {
+    fn remove_pending_install(&mut self, coord: LodCoord) -> Option<PendingInstallItem> {
         let prev = self.pending_install.remove(&coord)?;
-        self.pending_install_bytes -= prev.stats.gpu_bytes;
+        self.pending_install_bytes -= prev.gpu_bytes();
         self.adjust_pending_subtree(coord, 1, false);
         Some(prev)
     }
@@ -1674,6 +2011,7 @@ mod tests {
             coord: anc,
             ticket: 1,
             packed: Some(sample_packed()),
+            source_geom: Weak::new(),
         });
         step_ecs(&mut world, &mut sync, &mat);
 
@@ -1710,6 +2048,7 @@ mod tests {
                 coord: c,
                 ticket,
                 packed: Some(sample_packed()),
+                source_geom: Weak::new(),
             });
         }
         // children[2] 仍在 pending_pack 中。
@@ -1725,6 +2064,7 @@ mod tests {
             coord: children[2],
             ticket: 4,
             packed: Some(sample_packed()),
+            source_geom: Weak::new(),
         });
         step_ecs(&mut world, &mut sync, &mat);
 
@@ -1751,6 +2091,7 @@ mod tests {
                 coord,
                 ticket,
                 packed: Some(sample_packed()),
+                source_geom: Weak::new(),
             });
         }
         step_ecs(&mut world, &mut sync, &mat);
@@ -1778,6 +2119,7 @@ mod tests {
             coord: anc,
             ticket: 10,
             packed: Some(sample_packed()),
+            source_geom: Weak::new(),
         });
         step_ecs(&mut world, &mut sync, &mat);
 
@@ -1807,6 +2149,7 @@ mod tests {
             coord,
             ticket: 1,
             packed: Some(sample_packed()),
+            source_geom: Weak::new(),
         });
         step_ecs(&mut world, &mut sync, &mat);
         assert_eq!(sync.total_triangles, 1);
@@ -1850,6 +2193,7 @@ mod tests {
             coord,
             ticket: 99,
             packed: Some(sample_packed()),
+            source_geom: Weak::new(),
         });
         assert_eq!(sync.total_triangles, 2);
         assert!(sync.pending_install.is_empty());
@@ -2009,7 +2353,7 @@ mod tests {
         assert_eq!(baseline_view.viewport_height_px, SSE_REFERENCE_HEIGHT_PX);
 
         let mut tree = LodTree::default();
-        let initial_diff = tree.update(baseline_view, |_| false, false);
+        let initial_diff = tree.update(baseline_view, |_| false);
         assert!(!initial_diff.is_empty());
 
         for (w, h, mode, scale) in [
@@ -2071,7 +2415,7 @@ mod tests {
             assert_eq!(current_view, baseline_view);
             assert_eq!(current_view.viewport_height_px, 720.0);
 
-            let diff = tree.update(current_view, |_| false, false);
+            let diff = tree.update(current_view, |_| false);
             assert!(
                 diff.is_empty(),
                 "窗口/渲染缩放切换到 {w}x{h} ({}%) 不得触发 LodTree 变更: {diff:?}",
@@ -2108,7 +2452,13 @@ mod tests {
         assert!(lit_packed.has_skylight);
 
         let coord = LodCoord::l0(ChunkCoord::new(0, -3, 0));
-        sync.insert_pending_install(coord, dark_packed);
+        sync.insert_pending_install(
+            coord,
+            PendingInstallItem::Fresh {
+                packed: Box::new(dark_packed),
+                source_geom: Weak::new(),
+            },
+        );
         step_ecs(&mut world, &mut sync, &mat);
         let entity = sync.installed[&coord].entity;
         assert!(
@@ -2128,6 +2478,7 @@ mod tests {
                 ChunkCoord::default(),
                 coord,
                 lit_packed,
+                Weak::new(),
             );
             state.apply(&mut world);
         }
@@ -2149,6 +2500,7 @@ mod tests {
                 ChunkCoord::default(),
                 coord,
                 dark_again,
+                Weak::new(),
             );
             state.apply(&mut world);
         }
@@ -2156,5 +2508,99 @@ mod tests {
             world.entity(entity).contains::<NotShadowCaster>(),
             "重新封闭为零天光后必须恢复 NotShadowCaster"
         );
+    }
+
+    #[test]
+    fn gpu_lru_parks_hidden_restores_same_arc_invalidates_new_arc_and_clears() {
+        let mut world = World::new();
+        world.insert_resource(Assets::<Mesh>::default());
+        let mat = SharedTerrainMaterial(Handle::default());
+        let mut sync = WorldSyncState::new(false);
+
+        let coord = LodCoord::new(1, ChunkCoord::new(2, 0, -1));
+        let cached_arc = sample_geometry();
+        let mut scratch = MeshPackScratch::default();
+        let packed = pack_terrain_mesh(&cached_arc, &mut scratch).unwrap();
+
+        sync.insert_in_flight_pack(coord, 1);
+        sync.apply_pack_done(PackDone {
+            coord,
+            ticket: 1,
+            packed: Some(packed),
+            source_geom: Arc::downgrade(&cached_arc),
+        });
+        step_ecs(&mut world, &mut sync, &mat);
+        let orig_entity = sync.installed[&coord].entity;
+        assert_eq!(sync.visible_mesh_count(), 1);
+
+        // 卸载时上游仍持有强引用 -> 隐藏泊入 GPU LRU，不销毁实体与网格。
+        sync.apply_world_event(WorldEvent::MeshUnloaded(coord));
+        step_ecs(&mut world, &mut sync, &mat);
+        assert_eq!(sync.visible_mesh_count(), 0);
+        assert_eq!(sync.gpu_lru.entries.len(), 1);
+        assert_eq!(
+            *world.entity(orig_entity).get::<Visibility>().unwrap(),
+            Visibility::Hidden
+        );
+
+        // 上游折返返回同一 Arc -> 直接 O(1) 恢复原实体并切回 Visibility::Inherited（零打包）。
+        sync.apply_world_event(WorldEvent::MeshReady {
+            coord,
+            geometry: Arc::clone(&cached_arc),
+        });
+        assert!(sync.pending_pack.is_empty(), "GPU LRU 命中不得重新入队打包");
+        step_ecs(&mut world, &mut sync, &mat);
+        assert_eq!(sync.installed[&coord].entity, orig_entity);
+        assert_eq!(sync.gpu_lru_restores_total, 1);
+        assert_eq!(
+            *world.entity(orig_entity).get::<Visibility>().unwrap(),
+            Visibility::Inherited
+        );
+
+        // 再次泊入后，上游发来新编辑后的不同 Arc -> 淘汰旧缓存实体并走新打包路径。
+        sync.apply_world_event(WorldEvent::MeshUnloaded(coord));
+        step_ecs(&mut world, &mut sync, &mat);
+        let edited_arc = sample_geometry();
+        sync.apply_world_event(WorldEvent::MeshReady {
+            coord,
+            geometry: Arc::clone(&edited_arc),
+        });
+        assert!(sync.pending_pack.contains_key(&coord));
+        step_ecs(&mut world, &mut sync, &mat);
+        assert!(
+            world.get_entity(orig_entity).is_err(),
+            "新 Arc 到达后旧缓存实体必须销毁"
+        );
+
+        // 再次安装并泊入后执行 clear_all -> 零 TerrainChunk 实体与 Mesh 资产残留。
+        let packed2 = pack_terrain_mesh(&edited_arc, &mut scratch).unwrap();
+        sync.remove_pending_pack(coord);
+        sync.insert_in_flight_pack(coord, 2);
+        sync.apply_pack_done(PackDone {
+            coord,
+            ticket: 2,
+            packed: Some(packed2),
+            source_geom: Arc::downgrade(&edited_arc),
+        });
+        step_ecs(&mut world, &mut sync, &mat);
+        sync.apply_world_event(WorldEvent::MeshUnloaded(coord));
+        step_ecs(&mut world, &mut sync, &mat);
+        assert_eq!(sync.gpu_lru.entries.len(), 1);
+
+        {
+            type ClearParams<'w, 's> = (
+                Commands<'w, 's>,
+                ResMut<'w, Assets<Mesh>>,
+                Query<'w, 's, Entity, With<TerrainChunk>>,
+            );
+            let mut state: SystemState<ClearParams> = SystemState::new(&mut world);
+            let (mut commands, mut meshes, terrain_q) = state.get_mut(&mut world).unwrap();
+            sync.clear_all(&mut commands, &mut meshes, &terrain_q);
+            state.apply(&mut world);
+        }
+        assert!(sync.gpu_lru.entries.is_empty());
+        assert_eq!(world.resource::<Assets<Mesh>>().len(), 0);
+        let mut q = world.query_filtered::<Entity, With<TerrainChunk>>();
+        assert_eq!(q.iter(&world).count(), 0);
     }
 }

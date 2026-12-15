@@ -1177,9 +1177,9 @@ mod tests {
                 assert_valid_geom(nb_geom);
             }
 
-            // 2. 再飞远至 L2 视野，验证 L2 同样清晰呈现砖塔与大矿坑。
+            // 2. 再飞远至 L2 视野（canonical L2 带 [111m, 221m] 中段 168m），验证 L2 同样清晰呈现砖塔与大矿坑。
             let mut l2_events = Vec::new();
-            let l2_focus = tower_chunk.offset(14, 0, 0).unwrap();
+            let l2_focus = tower_chunk.offset(10, 0, 0).unwrap();
             streamer.update_focus(l2_focus, 3);
             streamer.wait_until_idle(&mut l2_events);
             collect_meshes(l2_events, &mut meshes);
@@ -1232,7 +1232,7 @@ mod tests {
         );
 
         let mut cold_l2_events = Vec::new();
-        streamer2.update_focus(tower_chunk.offset(14, 0, 0).unwrap(), 3);
+        streamer2.update_focus(tower_chunk.offset(10, 0, 0).unwrap(), 3);
         streamer2.wait_until_idle(&mut cold_l2_events);
         collect_meshes(cold_l2_events, &mut cold_meshes);
         let l2_coord = l1_coord.parent();
