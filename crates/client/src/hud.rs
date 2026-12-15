@@ -942,7 +942,7 @@ fn update_hud(
     let (three_d_disabled, paused_3d_ema_ms, scale_pct, aa_label) = sources
         .render_scale
         .as_deref()
-        .map_or((false, None, 100, "MSAA 4x"), |p| {
+        .map_or((false, None, 100, "SMAA High"), |p| {
             (
                 p.three_d_disabled,
                 p.paused_3d_ema_ms,

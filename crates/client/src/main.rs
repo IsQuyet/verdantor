@@ -122,7 +122,7 @@ where
                      --vsync <on|off>     垂直同步开关（交互默认 on，--bench-* 默认 off）\n\
                      --resolution <WxH>   指定窗口物理分辨率并切为 Windowed（例如 1920x1080、1280x720；省略时默认无边框全屏）\n\
                      --render-scale <pct> 覆盖 3D 渲染缩放比例（50 | 75 | 85 | 100，支持 % 后缀；交互与基准均生效）\n\
-                     --aa <mode>          覆盖 3D 抗锯齿模式（off | smaa | taa | 2x | 4x，默认 4x；交互与基准均生效）\n\
+                     --aa <mode>          覆盖 3D 抗锯齿模式（off | smaa | taa | 2x | 4x，默认 smaa；交互与基准均生效）\n\
                      --seed <seed>        指定可复现内存世界种子（支持 0x 十六进制、十进制或文本）\n\
                      --repro-pose <...>   直接空投至诊断快照坐标与视角（x,y,z,yaw,pitch；不修改本地存档）\n\
                      --no-hud             启动时默认隐藏调试 HUD（仍可按 F3 切换显隐）\n\

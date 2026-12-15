@@ -666,7 +666,7 @@ fn sample_frame_diagnostics(sources: DiagnosticSources, mut diag: ResMut<FrameDi
             let aa_cli = sources
                 .render_scale
                 .as_deref()
-                .map_or("4x", |p| p.anti_aliasing.cli_tag());
+                .map_or("smaa", |p| p.anti_aliasing.cli_tag());
             ctx.gpu_adapter = gpu;
             ctx.gpu_backend = backend;
             ctx.world_name = sources
@@ -769,7 +769,7 @@ fn build_diagnostic_snapshot(
     let (render_scale_percent, anti_aliasing_label, aa_cli) = sources
         .render_scale
         .as_deref()
-        .map_or((100, "MSAA 4x", "4x"), |p| {
+        .map_or((100, "SMAA High", "smaa"), |p| {
             (
                 p.scale.percent(),
                 p.anti_aliasing.label(),
