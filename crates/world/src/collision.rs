@@ -418,10 +418,15 @@ impl WorldCollider {
             .and_then(|slot| slot.bvh.into_inner())
     }
 
-    pub(crate) fn remove_deferred(&mut self, coord: ChunkCoord, dropped: &mut Vec<ColliderSlot>) {
-        if let Some(prev) = self.chunks.remove(&coord) {
-            dropped.push(prev);
-        }
+    pub(crate) fn remove_deferred(
+        &mut self,
+        coord: ChunkCoord,
+        dropped: &mut Vec<ColliderSlot>,
+    ) -> Option<Arc<SurfaceGeometry>> {
+        let prev = self.chunks.remove(&coord)?;
+        let geom = Arc::clone(&prev.geometry);
+        dropped.push(prev);
+        Some(geom)
     }
 
     pub fn clear(&mut self) {

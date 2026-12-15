@@ -19,6 +19,7 @@ use crate::{
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
     lod_overlay::{LodOverlay, LodOverlayJob},
     lod_tree::{LodQuality, LodTree, LodViewParams},
+    mesh_cache::{DEFAULT_MESH_LRU_MAX_BYTES, DEFAULT_MESH_LRU_MAX_ENTRIES, MeshLruCache},
     storage::{StorageStats, WorldStorage},
     worldgen::{TerrainGenerator, WorldgenScratch},
 };
@@ -129,6 +130,9 @@ pub struct WorldStreamer {
     collider: WorldCollider,
     dropped_colliders: Vec<ColliderSlot>,
     empty_geometry: Arc<SurfaceGeometry>,
+    mesh_cache: MeshLruCache,
+    cache_restored_l0: HashSet<ChunkCoord>,
+    stale_edited_l0: HashSet<ChunkCoord>,
     lod_overlay: LodOverlay,
     done_tx: Sender<WorkerDone>,
     done_rx: Receiver<WorkerDone>,
@@ -175,6 +179,9 @@ impl WorldStreamer {
             collider: WorldCollider::new(),
             dropped_colliders: Vec::new(),
             empty_geometry: Arc::new(SurfaceGeometry::default()),
+            mesh_cache: MeshLruCache::new(DEFAULT_MESH_LRU_MAX_ENTRIES, DEFAULT_MESH_LRU_MAX_BYTES),
+            cache_restored_l0: HashSet::new(),
+            stale_edited_l0: HashSet::new(),
             lod_overlay: LodOverlay::default(),
             done_tx,
             done_rx,
@@ -261,6 +268,9 @@ impl WorldStreamer {
         self.pending_light_dirty.clear();
         self.priority_events.clear();
         self.pending_events.clear();
+        self.mesh_cache.clear();
+        self.cache_restored_l0.clear();
+        self.stale_edited_l0.clear();
 
         let (dummy_tx, dummy_rx) = mpsc::channel();
         let done_tx = std::mem::replace(&mut self.done_tx, dummy_tx);
@@ -326,6 +336,10 @@ impl WorldStreamer {
             }
         }
         let dirty_chunks: Vec<ChunkCoord> = dirty_set.into_iter().collect();
+        for &c in &dirty_chunks {
+            self.mesh_cache.invalidate(LodCoord::l0(c));
+            self.cache_restored_l0.remove(&c);
+        }
         let updated_meshes = self.rebuild_dirty_l0_chunks(&dirty_chunks);
         EditOutcome {
             modified_voxels: 1,
@@ -512,6 +526,10 @@ impl WorldStreamer {
             .into_iter()
             .filter(|c| self.chunks.contains_key(c))
             .collect();
+        for &c in &dirty_chunks {
+            self.mesh_cache.invalidate(LodCoord::l0(c));
+            self.cache_restored_l0.remove(&c);
+        }
         let updated_meshes = self.rebuild_dirty_l0_chunks(&dirty_chunks);
         EditOutcome {
             modified_voxels,
@@ -631,9 +649,26 @@ impl WorldStreamer {
     }
 
     fn record_dirty_l0_chunks(&mut self, dirty: &[(ChunkCoord, Arc<ChunkData>)]) {
+        for &(coord, _) in dirty {
+            self.mesh_cache.invalidate_l0_edit(coord);
+            if !self.cache_restored_l0.is_empty() {
+                self.cache_restored_l0
+                    .retain(|&c| !is_in_l0_edit_footprint(coord, c));
+            }
+            if !self.stale_delivered.is_empty() {
+                for &stale in &self.stale_delivered {
+                    if stale.level == 0 && is_in_l0_edit_footprint(coord, stale.coord) {
+                        self.stale_edited_l0.insert(stale.coord);
+                    }
+                }
+            }
+        }
         let affected = self
             .lod_overlay
             .upsert_dirty_batch(dirty, self.config.max_lod);
+        for &lod in &affected {
+            self.mesh_cache.invalidate(lod);
+        }
         if self.view.is_none() {
             return;
         }
@@ -790,7 +825,7 @@ impl WorldStreamer {
         let overlay = &self.lod_overlay;
         let diff = self
             .lod_tree
-            .update(view, |coord| overlay.has_dirty_in_node(coord), force);
+            .update(view, |coord| overlay.has_dirty_in_node(coord));
         let cut_changed = !diff.is_empty();
         if !cut_changed && !force && prev_view.is_some() && prev_focus_chunk == focus_chunk {
             return;
@@ -807,6 +842,7 @@ impl WorldStreamer {
         for &lod in &diff.removed {
             if lod.level == 0 {
                 let coord = lod.coord;
+                self.cache_restored_l0.remove(&coord);
                 self.in_flight_mesh.remove(&coord);
                 self.needs_mesh.remove(&coord);
                 self.ready_mesh.remove(&coord);
@@ -950,21 +986,36 @@ impl WorldStreamer {
 
         let mut added_missing_l0 = Vec::new();
         let mut added_present_l0 = Vec::new();
+        let mut flushed = std::mem::take(&mut self.pending_events);
         for &lod in &diff.added {
             self.stale_delivered.remove(&lod);
             if lod.level == 0 {
                 let coord = lod.coord;
                 self.hysteresis_l0.remove(&coord);
-                if self.chunks.contains_key(&coord) {
-                    if !self.delivered[0].contains(&coord)
-                        && !self.staged_meshes.contains_key(&lod)
-                        && !self.in_flight_mesh.contains_key(&coord)
-                        && !self.ready_mesh.contains(&coord)
-                        && !self.needs_mesh.contains(&coord)
-                    {
+                let has_chunk = self.chunks.contains_key(&coord);
+                let already_active = self.delivered[0].contains(&coord)
+                    || self.staged_meshes.contains_key(&lod)
+                    || self.in_flight_mesh.contains_key(&coord)
+                    || self.ready_mesh.contains(&coord)
+                    || self.needs_mesh.contains(&coord);
+                let cache_hit = if !already_active {
+                    if let Some(geom) = self.mesh_cache.get(lod) {
+                        let _ = self.deliver_mesh(lod, geom, &mut flushed);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if has_chunk {
+                    if !already_active && !cache_hit {
                         added_present_l0.push(coord);
                     }
                 } else {
+                    if cache_hit {
+                        self.cache_restored_l0.insert(coord);
+                    }
                     added_missing_l0.push(coord);
                     if !self.in_flight_gen.contains_key(&coord) {
                         self.pending_gen
@@ -975,8 +1026,14 @@ impl WorldStreamer {
                 && !self.staged_meshes.contains_key(&lod)
                 && !self.in_flight_lod.contains_key(&lod)
             {
-                self.pending_lod
-                    .push((world_distance_sq(focus_chunk, lod), lod));
+                if !self.lod_overlay.has_refresh(lod)
+                    && let Some(geom) = self.mesh_cache.get(lod)
+                {
+                    let _ = self.deliver_mesh(lod, geom, &mut flushed);
+                } else {
+                    self.pending_lod
+                        .push((world_distance_sq(focus_chunk, lod), lod));
+                }
             }
         }
 
@@ -992,7 +1049,6 @@ impl WorldStreamer {
                 .sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
         }
 
-        let mut flushed = std::mem::take(&mut self.pending_events);
         self.flush_ready_transitions(&mut flushed);
         self.pending_events = flushed;
 
@@ -1112,15 +1168,24 @@ impl WorldStreamer {
         }
         let changed = self.light.relight_dirty(&seeds);
         for coord in changed {
-            if !self.chunks.contains_key(&coord) || !self.lod_tree.contains_l0(coord) {
+            if self.cache_restored_l0.remove(&coord) {
                 continue;
             }
             let lod = LodCoord::l0(coord);
+            self.mesh_cache.invalidate(lod);
+            if !self.chunks.contains_key(&coord) || !self.lod_tree.contains_l0(coord) {
+                continue;
+            }
             let invalidated = self.in_flight_mesh.remove(&coord).is_some()
                 || self.is_delivered(lod)
                 || self.staged_meshes.contains_key(&lod);
             if invalidated {
                 self.enqueue_mesh(coord);
+            }
+        }
+        if !self.cache_restored_l0.is_empty() {
+            for &seed in &seeds {
+                self.cache_restored_l0.remove(&seed);
             }
         }
     }
@@ -1156,7 +1221,8 @@ impl WorldStreamer {
                 if self.light.upsert_summary(coord, summary) {
                     self.pending_light_dirty.push(coord);
                 }
-                if self.lod_tree.contains_l0(coord) {
+                let was_cache_restored = self.cache_restored_l0.contains(&coord);
+                if self.lod_tree.contains_l0(coord) && !was_cache_restored {
                     self.enqueue_mesh(coord);
                 }
                 for dz in -1_i64..=1 {
@@ -1168,7 +1234,13 @@ impl WorldStreamer {
                             let Some(nb) = coord.offset(dx, dy, dz) else {
                                 continue;
                             };
-                            if self.chunks.contains_key(&nb)
+                            let nb_lod = LodCoord::l0(nb);
+                            let skip_cached_nb = was_cache_restored
+                                && !self.needs_mesh.contains(&nb)
+                                && (self.is_delivered(nb_lod)
+                                    || self.staged_meshes.contains_key(&nb_lod));
+                            if !skip_cached_nb
+                                && self.chunks.contains_key(&nb)
                                 && self.lod_tree.contains_l0(nb)
                                 && !self.ready_mesh.contains(&nb)
                             {
@@ -1208,6 +1280,7 @@ impl WorldStreamer {
                     return false;
                 }
                 let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
+                self.mesh_cache.insert(coord, Arc::clone(&geom));
                 self.deliver_mesh(coord, geom, events)
             }
         }
@@ -1374,16 +1447,26 @@ impl WorldStreamer {
 
     fn push_mesh_unloaded_event(&mut self, lod: LodCoord, events: &mut Vec<WorldEvent>) {
         if lod.level == 0 {
-            self.collider
-                .remove_deferred(lod.coord, &mut self.dropped_colliders);
+            let geom = self
+                .collider
+                .remove_deferred(lod.coord, &mut self.dropped_colliders)
+                .unwrap_or_else(|| Arc::clone(&self.empty_geometry));
+            if !self.stale_edited_l0.remove(&lod.coord) {
+                self.mesh_cache.insert(lod, geom);
+            }
         }
         events.push(WorldEvent::MeshUnloaded(lod));
     }
 
     fn emit_mesh_unloaded_pending(&mut self, lod: LodCoord) {
         if lod.level == 0 {
-            self.collider
-                .remove_deferred(lod.coord, &mut self.dropped_colliders);
+            let geom = self
+                .collider
+                .remove_deferred(lod.coord, &mut self.dropped_colliders)
+                .unwrap_or_else(|| Arc::clone(&self.empty_geometry));
+            if !self.stale_edited_l0.remove(&lod.coord) {
+                self.mesh_cache.insert(lod, geom);
+            }
         }
         self.pending_events.push(WorldEvent::MeshUnloaded(lod));
     }
@@ -1740,6 +1823,16 @@ fn is_ready_to_mesh_in(
         }
     }
     true
+}
+
+#[inline]
+fn is_in_l0_edit_footprint(edit: ChunkCoord, target: ChunkCoord) -> bool {
+    let dx = (target.x - edit.x).abs();
+    let dz = (target.z - edit.z).abs();
+    if dx <= 1 && dz <= 1 && (target.y - edit.y).abs() <= 1 {
+        return true;
+    }
+    target.x == edit.x && target.z == edit.z && target.y < edit.y - 1
 }
 
 #[inline]
@@ -2457,5 +2550,90 @@ mod tests {
         streamer.wait_until_idle(&mut ev);
         assert!(streamer.pending_light_dirty.is_empty());
         assert!(streamer.is_idle());
+    }
+
+    #[test]
+    fn boundary_pacing_reuses_mesh_lru_with_zero_inflation_and_invalidates_on_edit() {
+        let content = ContentRegistry::builtin_core_arc();
+        let stone = content.block_id_by_name("core:stone").unwrap();
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut streamer =
+            WorldStreamer::new(generator, m1_config(1, 0)).with_content(Arc::clone(&content));
+        let make_view = |x: f32| LodViewParams {
+            camera_pos: [x, 12.0, 8.0],
+            camera_forward: [0.0, 0.0, -1.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: 1,
+            min_l0_radius_m: 16.0,
+            quality: LodQuality::Medium,
+            root_radius: 2,
+        };
+
+        let mut ev = Vec::new();
+        streamer.update_view(make_view(8.0));
+        streamer.wait_until_idle(&mut ev);
+        let baseline_l0 = streamer.delivered[0].clone();
+        let baseline_l1 = streamer.delivered[1].clone();
+        let mut live_arcs: HashMap<LodCoord, Arc<SurfaceGeometry>> = HashMap::new();
+        for e in ev.drain(..) {
+            match e {
+                WorldEvent::MeshReady { coord, geometry } => {
+                    live_arcs.insert(coord, geometry);
+                }
+                WorldEvent::MeshUnloaded(coord) => {
+                    live_arcs.remove(&coord);
+                }
+            }
+        }
+        let baseline_arcs = live_arcs.clone();
+
+        // 向 +X 走出 24m 使边缘 L0 合并为 L1，再退回原点：应直接命中 MeshLruCache 并复现原 Arc（0 膨胀）。
+        streamer.update_view(make_view(32.0));
+        streamer.wait_until_idle(&mut ev);
+        ev.clear();
+        let hits_before_return = streamer.mesh_cache.hits();
+        streamer.update_view(make_view(8.0));
+        streamer.wait_until_idle(&mut ev);
+
+        assert_eq!(streamer.delivered[0], baseline_l0, "返回原点后 L0 不得膨胀");
+        assert_eq!(streamer.delivered[1], baseline_l1, "返回原点后 L1 不得膨胀");
+        assert!(
+            streamer.mesh_cache.hits() > hits_before_return,
+            "边界折返必须命中 CPU MeshLruCache"
+        );
+        let mut ptr_reused = 0_usize;
+        for e in ev.drain(..) {
+            if let WorldEvent::MeshReady { coord, geometry } = e
+                && let Some(orig) = baseline_arcs.get(&coord)
+                && !orig.is_empty()
+                && Arc::ptr_eq(orig, &geometry)
+            {
+                ptr_reused += 1;
+            }
+        }
+        assert!(
+            ptr_reused > 0,
+            "折返恢复的网格必须复用原 Arc<SurfaceGeometry> 以触发客户端 GPU 零上传恢复"
+        );
+
+        // 编辑原点区块后，缓存必须精确失效；走远再返回不得复现旧网格。
+        let edit_coord = ChunkCoord::new(0, 0, 0);
+        let pre_edit_arc = baseline_arcs
+            .get(&LodCoord::l0(edit_coord))
+            .cloned()
+            .expect("原点 L0 应已交付");
+        let edit_out = streamer.edit_block([4, 16, 4], stone);
+        assert!(
+            streamer.mesh_cache.get(LodCoord::l0(edit_coord)).is_none(),
+            "编辑后受影响 L0 的缓存条目必须立刻失效"
+        );
+        let post_edit_arc = edit_out
+            .updated_meshes
+            .iter()
+            .find(|(lod, _)| *lod == LodCoord::l0(edit_coord))
+            .map(|(_, geom)| Arc::clone(geom))
+            .expect("编辑后原点 L0 应有新几何");
+        assert!(!Arc::ptr_eq(&pre_edit_arc, &post_edit_arc));
     }
 }

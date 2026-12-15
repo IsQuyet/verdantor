@@ -9,6 +9,7 @@ mod lighting;
 mod lod;
 mod lod_overlay;
 mod lod_tree;
+mod mesh_cache;
 mod placement;
 mod saves;
 mod sculpt;

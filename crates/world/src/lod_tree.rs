@@ -33,12 +33,6 @@ impl LodQuality {
         }
     }
 
-    /// 像素合并滞回阈值（`0.75 * tau_split`，低于该值才合回父节点）。
-    #[must_use]
-    pub const fn tau_merge_px(self) -> f32 {
-        self.tau_split_px() * 0.75
-    }
-
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -210,8 +204,6 @@ struct EvalContext<F> {
     focal_px: f32,
     min_l0_radius_m: f32,
     tau_split: f32,
-    tau_merge: f32,
-    use_hysteresis: bool,
     has_dirty: F,
 }
 
@@ -230,31 +222,27 @@ impl LodCutDiff {
     }
 }
 
-/// 自顶向下八叉树屏幕空间误差（SSE）LOD Cut 选择器。
+/// 自顶向下八叉树屏幕空间误差（SSE）规范 Render Cut 选择器。
 ///
-/// 维护严格完备空间划分的叶子集合 `desired`（零重叠、零空洞）与双阈值滞回内部裂开节点集合。
+/// 维护严格完备空间划分的叶子集合 `desired`（零重叠、零空洞）。
+/// 采用无滞回规范切分（同一视角永远对应唯一最小网格集合，消除逛图 `+40%` 膨胀），
+/// 边界踱步防抖交由下游固定预算 LRU 驻留缓存（CPU `MeshLruCache` + 客户端 GPU 缓存）承接。
 #[derive(Default)]
 pub struct LodTree {
     desired: HashSet<LodCoord>,
     desired_l0: HashSet<ChunkCoord>,
     split_nodes: FastHashSet<LodCoord>,
     roots: Option<RootGridBounds>,
-    last_mode: Option<(u8, LodQuality)>,
 }
 
 impl LodTree {
-    /// 根据最新相机视图与脏块查询增量更新 360° 旋转不变八叉树 Cut，并返回精确增量变化集。
+    /// 根据最新相机视图与脏块查询增量更新 360° 旋转不变规范 Render Cut，并返回精确增量变化集。
     pub fn update(
         &mut self,
         view: LodViewParams,
         has_dirty: impl Fn(LodCoord) -> bool,
-        force_reset_hysteresis: bool,
     ) -> LodCutDiff {
         let max_lod = view.max_lod.min(MAX_LOD_LEVEL);
-        let mode_key = (max_lod, view.quality);
-        let mode_changed = self.last_mode != Some(mode_key);
-        let use_hysteresis = !force_reset_hysteresis && !mode_changed;
-        self.last_mode = Some(mode_key);
 
         let bounds = compute_root_bounds(view, max_lod);
         let prev_roots = self.roots;
@@ -272,8 +260,6 @@ impl LodTree {
             focal_px,
             min_l0_radius_m: view.min_l0_radius_m.max(0.0),
             tau_split: view.quality.tau_split_px(),
-            tau_merge: view.quality.tau_merge_px(),
-            use_hysteresis,
             has_dirty,
         };
 
@@ -408,7 +394,7 @@ impl LodTree {
             return;
         }
         let was_split = self.split_nodes.contains(&node);
-        let should_split = node_should_split(node, was_split, ctx);
+        let should_split = node_should_split(node, ctx);
         match (was_split, should_split) {
             (false, false) => {}
             (true, true) => {
@@ -451,7 +437,7 @@ impl LodTree {
             }
             return;
         }
-        if node_should_split(node, false, ctx) {
+        if node_should_split(node, ctx) {
             self.split_nodes.insert(node);
             for child in node.children() {
                 self.insert_fresh_node(child, ctx, added.as_deref_mut());
@@ -482,7 +468,6 @@ impl LodTree {
         self.desired_l0.clear();
         self.split_nodes.clear();
         self.roots = None;
-        self.last_mode = None;
     }
 
     #[inline]
@@ -538,11 +523,7 @@ impl LodTree {
 }
 
 #[inline]
-fn node_should_split<F: Fn(LodCoord) -> bool>(
-    node: LodCoord,
-    was_split: bool,
-    ctx: &EvalContext<F>,
-) -> bool {
+fn node_should_split<F: Fn(LodCoord) -> bool>(node: LodCoord, ctx: &EvalContext<F>) -> bool {
     let size = node.size_meters();
     let min = [
         node.coord.x as f32 * size,
@@ -561,11 +542,7 @@ fn node_should_split<F: Fn(LodCoord) -> bool>(
     let d_min = d_min_raw.max(0.5);
     let step_m = VOXEL_SIZE_METERS * (1_u32 << node.level) as f32;
     let sse_px = (step_m * ctx.focal_px) / d_min;
-    if ctx.use_hysteresis && was_split {
-        sse_px >= ctx.tau_merge
-    } else {
-        sse_px > ctx.tau_split
-    }
+    sse_px > ctx.tau_split
 }
 
 fn compute_root_bounds(view: LodViewParams, max_lod: u8) -> RootGridBounds {
@@ -699,7 +676,7 @@ mod tests {
                         quality,
                         root_radius: r,
                     };
-                    tree.update(view, |_| false, false);
+                    tree.update(view, |_| false);
                     assert_strict_partition(&tree);
                 }
             }
@@ -717,7 +694,7 @@ mod tests {
             quality: LodQuality::Medium,
             root_radius: 8,
         };
-        full_tree.update(full_view, |_| false, false);
+        full_tree.update(full_view, |_| false);
         assert_strict_partition(&full_tree);
         for lvl in 0..=4 {
             assert!(
@@ -728,41 +705,44 @@ mod tests {
     }
 
     #[test]
-    fn hysteresis_deadband_prevents_split_merge_oscillation() {
-        // 目标节点 L1(1, 0, 0) 的 AABB 在 x ∈ [32, 64], y ∈ [0, 32], z ∈ [0, 32]。
-        // 720p, 45° FOV 下 f_px ≈ 869.12。Medium: tau_split = 7.0, tau_merge = 5.25。
-        // L1 step_m = 1.0 => split 边界 d ≈ 124.2m, merge 边界 d ≈ 165.5m。
-        let node = LodCoord::new(1, ChunkCoord::new(1, 0, 0));
-        let mut tree = LodTree::default();
-        let make_view = |cam_x: f32| LodViewParams {
-            camera_pos: [cam_x, 16.0, 16.0],
-            camera_forward: [-1.0, 0.0, 0.0],
+    fn canonical_render_cut_has_zero_roaming_inflation() {
+        // 复现用户 F10 场景坐标周边 48m 闭环漫游：移除 0.75x 滞回后，回到原坐标时
+        // desired 与 desired_l0 必须与冷启动初始 Cut 100% 逐项一致（0% 膨胀）。
+        let make_view = |pos: [f32; 3]| LodViewParams {
+            camera_pos: pos,
+            camera_forward: [0.0, 0.0, -1.0],
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px: 720.0,
-            max_lod: 2,
-            min_l0_radius_m: 32.0,
+            max_lod: 4,
+            min_l0_radius_m: 72.0,
             quality: LodQuality::Medium,
-            root_radius: 6,
+            root_radius: 8,
         };
+        let origin = [-9.10, 6.64, -71.00];
+        let mut tree = LodTree::default();
+        tree.update(make_view(origin), |_| false);
+        assert_strict_partition(&tree);
+        let baseline_desired = tree.desired().clone();
+        let baseline_l0 = tree.desired_l0().clone();
 
-        // d = 140m (64 + 140 = 204m): sse ≈ 6.21 ∈ [5.25, 7.0]，初次未裂开 -> 保持 L1。
-        tree.update(make_view(204.0), |_| false, false);
-        assert!(tree.is_desired(node), "滞回带内初次应保持未裂开 L1");
+        let loop_path = [
+            [-9.10 + 48.0, 6.64, -71.00],
+            [-9.10 + 48.0, 6.64, -71.00 + 48.0],
+            [-9.10 - 48.0, 6.64, -71.00 + 48.0],
+            [-9.10 - 48.0, 6.64, -71.00 - 48.0],
+            origin,
+        ];
+        for pos in loop_path {
+            tree.update(make_view(pos), |_| false);
+            assert_strict_partition(&tree);
+        }
 
-        // 向前跨入 d = 110m (174m): sse ≈ 7.90 > 7.0 -> 裂开为 L0。
-        tree.update(make_view(174.0), |_| false, false);
-        assert!(!tree.is_desired(node), "越过 tau_split 后必须裂开");
-        assert!(tree.split_nodes.contains(&node));
-
-        // 退回滞回带内部 d = 140m (204m) 并小幅抖动到 155m (219m, sse ≈ 5.61 >= 5.25): 保持细分！
-        tree.update(make_view(204.0), |_| false, false);
-        assert!(!tree.is_desired(node), "退回滞回带内不得立刻合并");
-        tree.update(make_view(219.0), |_| false, false);
-        assert!(!tree.is_desired(node), "仍在 tau_merge 上方应维持细分");
-
-        // 继续远离至 d = 180m (244m, sse ≈ 4.83 < 5.25): 跌破 tau_merge 才合并回 L1！
-        tree.update(make_view(244.0), |_| false, false);
-        assert!(tree.is_desired(node), "跌破 tau_merge 后应合并回 L1");
+        assert_eq!(
+            *tree.desired(),
+            baseline_desired,
+            "漫游回到原位后 Render Cut 不得残留任何滞回膨胀节点"
+        );
+        assert_eq!(*tree.desired_l0(), baseline_l0);
     }
 
     #[test]
@@ -788,14 +768,14 @@ mod tests {
             quality: LodQuality::Medium,
             root_radius: 8,
         };
-        let initial = tree.update(view, |_| false, false);
+        let initial = tree.update(view, |_| false);
         assert!(!initial.is_empty());
         assert_strict_partition(&tree);
 
         // 原地任意 90°/180°/360° 转动朝向，Cut 必须完全零变更。
         for fwd in dirs {
             view.camera_forward = fwd;
-            let diff = tree.update(view, |_| false, false);
+            let diff = tree.update(view, |_| false);
             assert!(
                 diff.is_empty(),
                 "原地转向 {fwd:?} 不得产生 added/removed: {diff:?}"
@@ -852,7 +832,7 @@ mod tests {
                 quality,
                 root_radius: 4,
             };
-            let diff = tree.update(view, |_| false, false);
+            let diff = tree.update(view, |_| false);
             assert_strict_partition(&tree);
 
             let added_set: HashSet<LodCoord> = diff.added.iter().copied().collect();
@@ -902,7 +882,7 @@ mod tests {
             root_radius: 8,
         };
         let mut clean_tree = LodTree::default();
-        clean_tree.update(view, |_| false, false);
+        clean_tree.update(view, |_| false);
         assert_strict_partition(&clean_tree);
 
         // y ∈ [-256, -128] 处于有效地形带之下且无脏块时，绝不能继续拆出 L0/L1/L2 深岩空块。
@@ -920,11 +900,9 @@ mod tests {
         let dirty_l3 = LodCoord::new(3, ChunkCoord::new(0, -2, 0));
         let dirty_l2 = LodCoord::new(2, ChunkCoord::new(0, -3, 0));
         let mut dirty_tree = LodTree::default();
-        dirty_tree.update(
-            view,
-            |c| c == dirty_l3 || c == dirty_l2 || dirty_l2.has_ancestor(c),
-            false,
-        );
+        dirty_tree.update(view, |c| {
+            c == dirty_l3 || c == dirty_l2 || dirty_l2.has_ancestor(c)
+        });
         assert!(!dirty_tree.is_desired(dirty_l3));
     }
 
@@ -945,15 +923,11 @@ mod tests {
         };
 
         let mut clean_tree = LodTree::default();
-        clean_tree.update(view, |_| false, false);
+        clean_tree.update(view, |_| false);
         assert!(clean_tree.is_desired(far_l1), "200m 处干净节点应停留在 L1");
 
         let mut dirty_tree = LodTree::default();
-        dirty_tree.update(
-            view,
-            |coord| far_l1.has_ancestor(coord) || coord == far_l1,
-            false,
-        );
+        dirty_tree.update(view, |coord| far_l1.has_ancestor(coord) || coord == far_l1);
         assert_strict_partition(&dirty_tree);
         assert!(
             dirty_tree.is_desired(far_l1),
@@ -975,7 +949,7 @@ mod tests {
         let sky_l4 = LodCoord::new(4, ChunkCoord::new(0, 1, 0)); // y ∈ [256, 512)
         let sky_l3 = LodCoord::new(3, ChunkCoord::new(0, 2, 0)); // y ∈ [256, 384)
         let mut clean_sky = LodTree::default();
-        clean_sky.update(sky_view, |_| false, false);
+        clean_sky.update(sky_view, |_| false);
         assert_strict_partition(&clean_sky);
         assert!(
             clean_sky.is_desired(sky_l4),
@@ -983,11 +957,9 @@ mod tests {
         );
 
         let mut dirty_sky = LodTree::default();
-        dirty_sky.update(
-            sky_view,
-            |c| c == sky_l4 || c == sky_l3 || sky_l3.has_ancestor(c),
-            false,
-        );
+        dirty_sky.update(sky_view, |c| {
+            c == sky_l4 || c == sky_l3 || sky_l3.has_ancestor(c)
+        });
         assert_strict_partition(&dirty_sky);
         assert!(
             !dirty_sky.is_desired(sky_l4) && !dirty_sky.is_desired(sky_l3),
@@ -997,15 +969,13 @@ mod tests {
         let deep_l3 = LodCoord::new(3, ChunkCoord::new(0, -2, 0)); // y ∈ [-256, -128)
         let deep_l2 = LodCoord::new(2, ChunkCoord::new(0, -3, 0));
         let mut clean_deep = LodTree::default();
-        clean_deep.update(view, |_| false, false);
+        clean_deep.update(view, |_| false);
         assert!(clean_deep.is_desired(deep_l3));
 
         let mut dirty_deep = LodTree::default();
-        dirty_deep.update(
-            view,
-            |c| c == deep_l3 || c == deep_l2 || deep_l2.has_ancestor(c),
-            false,
-        );
+        dirty_deep.update(view, |c| {
+            c == deep_l3 || c == deep_l2 || deep_l2.has_ancestor(c)
+        });
         assert_strict_partition(&dirty_deep);
         assert!(
             !dirty_deep.is_desired(deep_l3),
