@@ -126,6 +126,20 @@ struct InstalledChunk {
     output_vertices: usize,
     triangles: usize,
     gpu_bytes: usize,
+    casts_shadow: bool,
+}
+
+/// 区块是否应参与定向太阳阴影投射。
+///
+/// # Why / Purpose
+/// - `level >= 2` 粗块位于 240m 级联阴影覆盖外，不参与阴影投射；
+/// - `has_skylight == false` 表示整块所有顶点的物理天光均为 0（被岩层完全封死的地下洞穴），
+///   受 `terrain.wesl` 的天光门控与物理遮挡双重保证，不可能对任何受日照表面投射太阳阴影；
+///   挖穿洞顶后 `lighting.rs` 当帧刷新 `has_skylight = true` 自动恢复阴影，零高度硬编码。
+#[inline]
+#[must_use]
+const fn chunk_casts_shadow(level: u8, has_skylight: bool) -> bool {
+    level < 2 && has_skylight
 }
 
 struct PendingDespawn {
@@ -1021,7 +1035,8 @@ impl WorldSyncState {
             packed.aabb,
             Transform::from_translation(translation).with_scale(Vec3::splat(scale)),
         ));
-        if level >= 2 {
+        let casts_shadow = chunk_casts_shadow(level, packed.has_skylight);
+        if !casts_shadow {
             entity_cmds.insert(NotShadowCaster);
         }
         let entity = entity_cmds.id();
@@ -1038,6 +1053,7 @@ impl WorldSyncState {
                 output_vertices: packed.stats.output_vertices,
                 triangles: packed.stats.triangle_count,
                 gpu_bytes: packed.stats.gpu_bytes,
+                casts_shadow,
             },
         );
     }
@@ -1173,9 +1189,17 @@ impl WorldSyncState {
             self.subtract_installed_stats(coord, &prev);
             meshes.remove(&prev.mesh);
             let handle = meshes.add(packed.mesh);
-            commands
-                .entity(prev.entity)
-                .insert((Mesh3d(handle.clone()), packed.aabb));
+            let casts_shadow = chunk_casts_shadow(coord.level, packed.has_skylight);
+            let mut ent = commands.entity(prev.entity);
+            ent.insert((Mesh3d(handle.clone()), packed.aabb));
+            if casts_shadow != prev.casts_shadow {
+                if casts_shadow {
+                    ent.remove::<NotShadowCaster>();
+                } else {
+                    ent.insert(NotShadowCaster);
+                }
+                prev.casts_shadow = casts_shadow;
+            }
             self.add_installed_stats(coord.level, &packed.stats);
             prev.mesh = handle;
             prev.input_vertices = packed.stats.input_vertices;
@@ -2054,5 +2078,83 @@ mod tests {
                 scale.percent()
             );
         }
+    }
+
+    #[test]
+    fn zero_skylight_chunks_skip_shadow_casting_and_restore_on_in_place_edit() {
+        let mut world = World::new();
+        world.insert_resource(Assets::<Mesh>::default());
+        let mat = SharedTerrainMaterial(Handle::default());
+        let mut sync = WorldSyncState::new(true);
+
+        let make_geom = |sky: u8| -> Arc<SurfaceGeometry> {
+            let v = |pos: [f32; 3]| SurfaceVertex {
+                position: pos,
+                normal: [0.0, 1.0, 0.0],
+                materials: [NaturalId(1), NaturalId(0), NaturalId(0), NaturalId(0)],
+                weights: [1.0, 0.0, 0.0, 0.0],
+                light: [0, 0, 0, sky],
+            };
+            Arc::new(SurfaceGeometry {
+                vertices: vec![v([0.0, 0.0, 0.0]), v([1.0, 0.0, 0.0]), v([0.0, 0.0, 1.0])],
+                indices: vec![0, 1, 2],
+            })
+        };
+
+        let mut scratch = MeshPackScratch::default();
+        let dark_packed = pack_terrain_mesh(&make_geom(0), &mut scratch).unwrap();
+        assert!(!dark_packed.has_skylight);
+        let lit_packed = pack_terrain_mesh(&make_geom(9), &mut scratch).unwrap();
+        assert!(lit_packed.has_skylight);
+
+        let coord = LodCoord::l0(ChunkCoord::new(0, -3, 0));
+        sync.insert_pending_install(coord, dark_packed);
+        step_ecs(&mut world, &mut sync, &mat);
+        let entity = sync.installed[&coord].entity;
+        assert!(
+            world.entity(entity).contains::<NotShadowCaster>(),
+            "零天光地下 L0 块必须挂 NotShadowCaster"
+        );
+
+        // 模拟玩家挖穿洞顶后天光进入（原位替换网格应立刻移除 NotShadowCaster）。
+        {
+            let mut state: SystemState<(Commands, ResMut<Assets<Mesh>>)> =
+                SystemState::new(&mut world);
+            let (mut commands, mut meshes) = state.get_mut(&mut world).unwrap();
+            sync.replace_or_install_immediate(
+                &mut commands,
+                &mut meshes,
+                &mat,
+                ChunkCoord::default(),
+                coord,
+                lit_packed,
+            );
+            state.apply(&mut world);
+        }
+        assert!(
+            !world.entity(entity).contains::<NotShadowCaster>(),
+            "受天光照射后原位更新必须立即移除 NotShadowCaster"
+        );
+
+        // 再次封顶至零天光后，原位替换应重新挂回 NotShadowCaster。
+        let dark_again = pack_terrain_mesh(&make_geom(0), &mut scratch).unwrap();
+        {
+            let mut state: SystemState<(Commands, ResMut<Assets<Mesh>>)> =
+                SystemState::new(&mut world);
+            let (mut commands, mut meshes) = state.get_mut(&mut world).unwrap();
+            sync.replace_or_install_immediate(
+                &mut commands,
+                &mut meshes,
+                &mat,
+                ChunkCoord::default(),
+                coord,
+                dark_again,
+            );
+            state.apply(&mut world);
+        }
+        assert!(
+            world.entity(entity).contains::<NotShadowCaster>(),
+            "重新封闭为零天光后必须恢复 NotShadowCaster"
+        );
     }
 }

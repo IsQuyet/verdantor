@@ -149,6 +149,13 @@ pub struct TerrainGenerator {
     max_normalizer: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LodHaloFill {
+    Empty,
+    SunlitSurface,
+    EnclosedUnderground,
+}
+
 impl TerrainGenerator {
     #[must_use]
     pub fn new(config: TerrainConfig) -> Self {
@@ -345,7 +352,10 @@ impl TerrainGenerator {
         scratch: &mut WorldgenScratch,
         surf_scratch: &mut SurfaceScratch,
     ) -> bool {
-        self.fill_lod_halo_impl(lod, scratch, surf_scratch, false)
+        !matches!(
+            self.fill_lod_halo_impl(lod, scratch, surf_scratch, false),
+            LodHaloFill::Empty
+        )
     }
 
     /// 始终将 36³ 密度与材料边带填充为确定性程序化基线（即使处于纯天空/深岩早退区也会写入均匀值，供稀疏脏块覆写）。
@@ -364,14 +374,14 @@ impl TerrainGenerator {
         scratch: &mut WorldgenScratch,
         surf_scratch: &mut SurfaceScratch,
         fill_uniform: bool,
-    ) -> bool {
+    ) -> LodHaloFill {
         let fill_uniform_state = |surf: &mut SurfaceScratch, density: u8, mat: NaturalId| {
             if fill_uniform {
                 let (densities, materials) = surf.halo_buffers_mut();
                 densities.fill(density);
                 materials.fill(mat);
             }
-            false
+            LodHaloFill::Empty
         };
 
         let Some([ox, oy, oz]) = lod.origin_voxel() else {
@@ -537,10 +547,20 @@ impl TerrainGenerator {
 
         let has_inside = (and_acc & 0x80) == 0;
         let has_outside = (or_acc & 0x80) != 0;
-        has_inside && has_outside
+        if !(has_inside && has_outside) {
+            return LodHaloFill::Empty;
+        }
+        if deep_below_surface || max_y_f <= min_h - rock_margin {
+            LodHaloFill::EnclosedUnderground
+        } else {
+            LodHaloFill::SunlitSurface
+        }
     }
 
     /// 生成指定 LOD 区块的自然曲面网格（仅在等值面穿越边带时写入 `out`）。
+    ///
+    /// 对完整埋藏于程序化地表高程带以下的未编辑地下粗块（`EnclosedUnderground`），将顶点天光置 0，
+    /// 使其与 L0 零天光块统一走物理完备的零天光免阴影投射路径。
     pub fn generate_lod_mesh_into(
         &self,
         lod: LodCoord,
@@ -551,8 +571,17 @@ impl TerrainGenerator {
     ) {
         out.vertices.clear();
         out.indices.clear();
-        if self.fill_lod_halo(lod, gen_scratch, surf_scratch) {
-            surf_scratch.extract_decoded_with_skirt(out, skirt_depth);
+        match self.fill_lod_halo_impl(lod, gen_scratch, surf_scratch, false) {
+            LodHaloFill::Empty => {}
+            LodHaloFill::SunlitSurface => {
+                surf_scratch.extract_decoded_with_skirt(out, skirt_depth);
+            }
+            LodHaloFill::EnclosedUnderground => {
+                surf_scratch.extract_decoded_with_skirt(out, skirt_depth);
+                for v in &mut out.vertices {
+                    v.light[3] = 0;
+                }
+            }
         }
     }
 
@@ -1071,7 +1100,7 @@ mod tests {
         );
         assert_eq!(geom_caves, geom_no_caves);
 
-        // L1..L3 地表块均能直接生成有效网格。
+        // L1..L3 地表块均能直接生成有效网格，且地表块顶点保留天光。
         let mut geom = SurfaceGeometry::default();
         for level in 0..=3 {
             generator.generate_lod_mesh_into(
@@ -1082,6 +1111,38 @@ mod tests {
                 &mut geom,
             );
             assert!(!geom.is_empty(), "L{level} 地表块应产出非空自然曲面");
+            assert!(
+                geom.vertices.iter().any(|v| v.light[3] > 0),
+                "L{level} 地表块应保留非零天光"
+            );
         }
+
+        // 完整埋藏于地表以下的未编辑 L1 洞穴块应将顶点天光清零（用于物理免阴影投射）。
+        let mut found_dark_l1 = false;
+        'search: for cy in -4..=-2 {
+            for cz in -3..=3 {
+                for cx in -3..=3 {
+                    generator.generate_lod_mesh_into(
+                        LodCoord::new(1, ChunkCoord::new(cx, cy, cz)),
+                        &mut gen_scratch,
+                        &mut surf_scratch,
+                        1.5,
+                        &mut geom,
+                    );
+                    if !geom.is_empty() {
+                        assert!(
+                            geom.vertices.iter().all(|v| v.light[3] == 0),
+                            "深层地下封闭 L1 洞穴块 ({cx},{cy},{cz}) 所有顶点天光必须为 0"
+                        );
+                        found_dark_l1 = true;
+                        break 'search;
+                    }
+                }
+            }
+        }
+        assert!(
+            found_dark_l1,
+            "应能定位至少一个非空深层地下 L1 洞穴块用于回归验证"
+        );
     }
 }

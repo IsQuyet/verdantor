@@ -154,6 +154,8 @@ pub struct PackedTerrainMesh {
     pub mesh: Mesh,
     pub aabb: Aabb,
     pub stats: VertexPackStats,
+    /// 网格是否存在任意受天光照射（`light[3] > 0`）的顶点；为 `false` 时物理上不可能投射太阳阴影。
+    pub has_skylight: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -190,6 +192,7 @@ pub fn pack_terrain_mesh(
 
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
+    let mut has_skylight = false;
 
     for tri in geometry.indices.chunks_exact(3) {
         let corners = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
@@ -217,6 +220,7 @@ pub fn pack_terrain_mesh(
             }
 
             let out_idx = u32::try_from(positions.len()).expect("单 Chunk 顶点数不超过 u32 上限");
+            has_skylight |= vertex.light[3] > 0;
             positions.push(encode_packed_pos_with_light(pos_m, vertex.light));
             normals.push(encode_octahedral_normal(vertex.normal));
             mat_ids.push(slot_ids);
@@ -278,7 +282,12 @@ pub fn pack_terrain_mesh(
         Vec3::from_array(min) - Vec3::splat(QUANT_MARGIN),
         Vec3::from_array(max) + Vec3::splat(QUANT_MARGIN),
     );
-    Some(PackedTerrainMesh { mesh, aabb, stats })
+    Some(PackedTerrainMesh {
+        mesh,
+        aabb,
+        stats,
+        has_skylight,
+    })
 }
 
 #[inline]
