@@ -2676,7 +2676,7 @@ mod tests {
         );
         assert_eq!(slot_text(&mut app, MenuTextSlot::AntiAliasing).0, "MSAA 4x");
 
-        // 点击 Anti-Aliasing（MSAA 4x -> Off -> MSAA 2x），同步 FlyCamera Msaa 并落盘 settings.toml。
+        // 点击 Anti-Aliasing（MSAA 4x -> Off -> SMAA -> TAA -> MSAA 2x），同步 FlyCamera AA 并落盘 settings.toml。
         click_menu_button(&mut app, MenuAction::CycleAntiAliasing);
         assert_eq!(slot_text(&mut app, MenuTextSlot::AntiAliasing).0, "Off");
         assert_eq!(
@@ -2694,6 +2694,10 @@ mod tests {
                 .unwrap(),
             bevy::render::view::Msaa::Off
         );
+        click_menu_button(&mut app, MenuAction::CycleAntiAliasing);
+        assert_eq!(slot_text(&mut app, MenuTextSlot::AntiAliasing).0, "SMAA");
+        click_menu_button(&mut app, MenuAction::CycleAntiAliasing);
+        assert_eq!(slot_text(&mut app, MenuTextSlot::AntiAliasing).0, "TAA");
         click_menu_button(&mut app, MenuAction::CycleAntiAliasing);
         assert_eq!(slot_text(&mut app, MenuTextSlot::AntiAliasing).0, "MSAA 2x");
         assert_eq!(
