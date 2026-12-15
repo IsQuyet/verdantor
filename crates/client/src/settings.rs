@@ -209,19 +209,19 @@ pub fn parse_render_scale_arg(raw: &str) -> Result<RenderScale, String> {
         .ok_or_else(|| format!("--render-scale 参数 '{raw}' 无效（仅支持 50、75、85、100）"))
 }
 
-/// 3D 抗锯齿模式（`Off` / `SMAA` / `TAA` / `MSAA 2x` / `MSAA 4x`，默认 `MSAA 4x`）。
+/// 3D 抗锯齿模式（`Off` / `SMAA High` / `TAA + RCAS (0.6)` / `MSAA 2x` / `MSAA 4x`，默认 `SMAA High`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(crate = "world::serde")]
 pub enum AntiAliasing {
     #[serde(rename = "off")]
     Off,
+    #[default]
     #[serde(rename = "smaa")]
     Smaa,
     #[serde(rename = "taa")]
     Taa,
     #[serde(rename = "msaa_2x", alias = "msaa2x", alias = "2x")]
     Msaa2x,
-    #[default]
     #[serde(rename = "msaa_4x", alias = "msaa4x", alias = "4x")]
     Msaa4x,
 }
@@ -232,8 +232,8 @@ impl AntiAliasing {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
-            Self::Smaa => "SMAA",
-            Self::Taa => "TAA",
+            Self::Smaa => "SMAA High",
+            Self::Taa => "TAA + RCAS (0.6)",
             Self::Msaa2x => "MSAA 2x",
             Self::Msaa4x => "MSAA 4x",
         }
@@ -313,7 +313,7 @@ impl Default for UserSettings {
             window_width: DEFAULT_WINDOW_WIDTH,
             window_height: DEFAULT_WINDOW_HEIGHT,
             render_scale: RenderScale::Scale100,
-            anti_aliasing: AntiAliasing::Msaa4x,
+            anti_aliasing: AntiAliasing::default(),
             vsync: true,
             menu_bg_mode: MenuBgMode::Live30Fps,
             sensitivity_scale: 1.0,
@@ -983,7 +983,7 @@ mod tests {
         assert_eq!(defaults, UserSettings::default());
         assert_eq!(defaults.display_mode, DisplayMode::Borderless);
         assert_eq!(defaults.render_scale, RenderScale::Scale100);
-        assert_eq!(defaults.anti_aliasing, AntiAliasing::Msaa4x);
+        assert_eq!(defaults.anti_aliasing, AntiAliasing::Smaa);
         assert_eq!(defaults.time_mode, TimeMode::Auto);
         assert_eq!(
             (defaults.window_width, defaults.window_height),
@@ -1017,7 +1017,7 @@ mod tests {
         );
         assert_eq!(legacy_partial.display_mode, DisplayMode::Windowed);
         assert_eq!(legacy_partial.render_scale, RenderScale::Scale100);
-        assert_eq!(legacy_partial.anti_aliasing, AntiAliasing::Msaa4x);
+        assert_eq!(legacy_partial.anti_aliasing, AntiAliasing::Smaa);
         assert!(!legacy_partial.vsync);
         assert_eq!(legacy_partial.sensitivity_scale, 3.0);
         assert_eq!(legacy_partial.lod_max, 1);
@@ -1083,8 +1083,8 @@ mod tests {
         assert_eq!(AntiAliasing::Msaa2x.to_bevy_msaa(), Msaa::Sample2);
         assert_eq!(AntiAliasing::Msaa4x.to_bevy_msaa(), Msaa::Sample4);
         assert_eq!(AntiAliasing::Off.label(), "Off");
-        assert_eq!(AntiAliasing::Smaa.label(), "SMAA");
-        assert_eq!(AntiAliasing::Taa.label(), "TAA");
+        assert_eq!(AntiAliasing::Smaa.label(), "SMAA High");
+        assert_eq!(AntiAliasing::Taa.label(), "TAA + RCAS (0.6)");
         assert_eq!(AntiAliasing::Msaa2x.label(), "MSAA 2x");
         assert_eq!(AntiAliasing::Msaa4x.label(), "MSAA 4x");
         for (raw, expected) in [

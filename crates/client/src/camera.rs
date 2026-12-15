@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use bevy::anti_alias::contrast_adaptive_sharpening::ContrastAdaptiveSharpening;
-use bevy::anti_alias::smaa::{Smaa, SmaaPreset};
+use bevy::anti_alias::smaa::Smaa;
 use bevy::anti_alias::taa::TemporalAntiAliasing;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
@@ -458,18 +458,12 @@ fn apply_fly_camera_aa(commands: &mut Commands, entity: Entity, aa: AntiAliasing
                 MotionVectorPrepass,
                 ContrastAdaptiveSharpening,
             )>()
-            .insert(Smaa {
-                preset: SmaaPreset::High,
-            });
+            .insert(Smaa::default());
         }
         AntiAliasing::Taa => {
             ent.remove::<Smaa>().insert((
                 TemporalAntiAliasing::default(),
-                ContrastAdaptiveSharpening {
-                    enabled: true,
-                    sharpening_strength: 0.45,
-                    denoise: false,
-                },
+                ContrastAdaptiveSharpening::default(),
             ));
         }
         AntiAliasing::Off | AntiAliasing::Msaa2x | AntiAliasing::Msaa4x => {
@@ -1189,20 +1183,8 @@ mod tests {
             assert!(!bg_hdr);
             assert!(!bg_bloom);
         }
-        assert_eq!(fly_msaa(&mut app), Msaa::Sample4);
-        assert_eq!(backdrop_msaa(&mut app), Msaa::Off);
-
-        // 29ms 窗口内修改 AntiAliasing 应立即同步 FlyCamera Msaa 并唤醒 1 帧背景刷新，同时保持 PauseBackdropCamera 为 Off。
-        app.update();
-        assert!(!camera_snapshot(&mut app).0);
-
-        app.world_mut()
-            .resource_mut::<RenderScalePresenter>()
-            .anti_aliasing = AntiAliasing::Smaa;
-        app.update();
         assert_eq!(fly_msaa(&mut app), Msaa::Off);
         assert_eq!(backdrop_msaa(&mut app), Msaa::Off);
-        assert!(camera_snapshot(&mut app).0);
         {
             let world = app.world_mut();
             let mut q = world.query_filtered::<(
@@ -1217,6 +1199,10 @@ mod tests {
             assert!(!has_cas);
             assert!(has_depth);
         }
+
+        // 29ms 窗口内修改 AntiAliasing 应立即同步 FlyCamera AA 组件并唤醒 1 帧背景刷新，同时保持 PauseBackdropCamera 为 Off。
+        app.update();
+        assert!(!camera_snapshot(&mut app).0);
 
         app.world_mut()
             .resource_mut::<RenderScalePresenter>()
@@ -1243,9 +1229,9 @@ mod tests {
 
         app.world_mut()
             .resource_mut::<RenderScalePresenter>()
-            .anti_aliasing = AntiAliasing::Msaa2x;
+            .anti_aliasing = AntiAliasing::Msaa4x;
         app.update();
-        assert_eq!(fly_msaa(&mut app), Msaa::Sample2);
+        assert_eq!(fly_msaa(&mut app), Msaa::Sample4);
         assert_eq!(backdrop_msaa(&mut app), Msaa::Off);
         assert!(camera_snapshot(&mut app).0);
         {
@@ -1267,6 +1253,14 @@ mod tests {
             assert!(!has_cas);
             assert!(has_depth);
         }
+
+        app.world_mut()
+            .resource_mut::<RenderScalePresenter>()
+            .anti_aliasing = AntiAliasing::Msaa2x;
+        app.update();
+        assert_eq!(fly_msaa(&mut app), Msaa::Sample2);
+        assert_eq!(backdrop_msaa(&mut app), Msaa::Off);
+        assert!(camera_snapshot(&mut app).0);
 
         app.world_mut()
             .resource_mut::<RenderScalePresenter>()
