@@ -666,7 +666,7 @@ fn sample_frame_diagnostics(sources: DiagnosticSources, mut diag: ResMut<FrameDi
             let aa_cli = sources
                 .render_scale
                 .as_deref()
-                .map_or("4x", |p| aa_cli_tag(p.anti_aliasing));
+                .map_or("4x", |p| p.anti_aliasing.cli_tag());
             ctx.gpu_adapter = gpu;
             ctx.gpu_backend = backend;
             ctx.world_name = sources
@@ -738,14 +738,6 @@ fn handle_debug_hotkeys(
     }
 }
 
-fn aa_cli_tag(aa: crate::settings::AntiAliasing) -> &'static str {
-    match aa {
-        crate::settings::AntiAliasing::Off => "off",
-        crate::settings::AntiAliasing::Msaa2x => "2x",
-        crate::settings::AntiAliasing::Msaa4x => "4x",
-    }
-}
-
 fn build_diagnostic_snapshot(
     sources: &DiagnosticSources,
     diag: &FrameDiagnostics,
@@ -781,7 +773,7 @@ fn build_diagnostic_snapshot(
             (
                 p.scale.percent(),
                 p.anti_aliasing.label(),
-                aa_cli_tag(p.anti_aliasing),
+                p.anti_aliasing.cli_tag(),
             )
         });
     let (time_mode, day_phase) = sources

@@ -1,9 +1,12 @@
 use std::time::Duration;
 
+use bevy::anti_alias::contrast_adaptive_sharpening::ContrastAdaptiveSharpening;
+use bevy::anti_alias::smaa::{Smaa, SmaaPreset};
+use bevy::anti_alias::taa::TemporalAntiAliasing;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{CameraUpdateSystems, ClearColorConfig, Hdr, RenderTarget, ShadowLodOrigin};
-use bevy::core_pipeline::prepass::DepthPrepass;
+use bevy::core_pipeline::prepass::{DepthPrepass, MotionVectorPrepass};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::ecs::system::SystemParam;
 use bevy::image::ImageSampler;
@@ -11,6 +14,7 @@ use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
 use bevy::prelude::*;
+use bevy::render::camera::{MipBias, TemporalJitter};
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use bevy::render::view::Msaa;
 use bevy::ui::widget::NodeImageMode;
@@ -91,6 +95,7 @@ pub struct RenderScaleViewportNode;
 pub struct RenderScalePresenter {
     pub scale: RenderScale,
     pub anti_aliasing: AntiAliasing,
+    last_applied_aa: Option<AntiAliasing>,
     pub offscreen: Option<Handle<Image>>,
     pub allocated_size: (u32, u32),
     pub last_pause_3d_render: Option<Duration>,
@@ -104,6 +109,7 @@ impl RenderScalePresenter {
         Self {
             scale,
             anti_aliasing: AntiAliasing::default(),
+            last_applied_aa: None,
             offscreen: None,
             allocated_size: (0, 0),
             last_pause_3d_render: None,
@@ -440,14 +446,61 @@ pub(crate) fn sync_camera_render_pipeline(mut params: CameraPipelineParams) {
     sync_camera_render_pipeline_inner(&mut params, true);
 }
 
+fn apply_fly_camera_aa(commands: &mut Commands, entity: Entity, aa: AntiAliasing) {
+    let mut ent = commands.entity(entity);
+    ent.insert(aa.to_bevy_msaa());
+    match aa {
+        AntiAliasing::Smaa => {
+            ent.remove::<(
+                TemporalAntiAliasing,
+                TemporalJitter,
+                MipBias,
+                MotionVectorPrepass,
+                ContrastAdaptiveSharpening,
+            )>()
+            .insert(Smaa {
+                preset: SmaaPreset::High,
+            });
+        }
+        AntiAliasing::Taa => {
+            ent.remove::<Smaa>().insert((
+                TemporalAntiAliasing::default(),
+                ContrastAdaptiveSharpening {
+                    enabled: true,
+                    sharpening_strength: 0.45,
+                    denoise: false,
+                },
+            ));
+        }
+        AntiAliasing::Off | AntiAliasing::Msaa2x | AntiAliasing::Msaa4x => {
+            ent.remove::<(
+                Smaa,
+                TemporalAntiAliasing,
+                TemporalJitter,
+                MipBias,
+                MotionVectorPrepass,
+                ContrastAdaptiveSharpening,
+            )>();
+        }
+    }
+}
+
 fn sync_camera_render_pipeline_inner(params: &mut CameraPipelineParams, record_pause_render: bool) {
-    let target_msaa = params.presenter.anti_aliasing.to_bevy_msaa();
-    let mut msaa_changed = false;
-    if let Ok((_, _, _, _, Some(mut msaa), _)) = params.fly_cam.single_mut()
-        && *msaa != target_msaa
-    {
-        *msaa = target_msaa;
-        msaa_changed = true;
+    let target_aa = params.presenter.anti_aliasing;
+    let mut aa_changed = false;
+    if let Ok((entity, _, _, _, mut msaa, _)) = params.fly_cam.single_mut() {
+        let target_msaa = target_aa.to_bevy_msaa();
+        if let Some(ref mut cur_msaa) = msaa
+            && **cur_msaa != target_msaa
+        {
+            **cur_msaa = target_msaa;
+            aa_changed = true;
+        }
+        if params.presenter.last_applied_aa != Some(target_aa) {
+            apply_fly_camera_aa(&mut params.commands, entity, target_aa);
+            params.presenter.last_applied_aa = Some(target_aa);
+            aa_changed = true;
+        }
     }
 
     let eco_backdrop = params.state.interactive
@@ -532,7 +585,7 @@ fn sync_camera_render_pipeline_inner(params: &mut CameraPipelineParams, record_p
                 .as_ref()
                 .is_some_and(|vc| vc.is_changed());
             let render_this_frame = if paused_live_3d {
-                let force_refresh = rebound || resized || view_config_changed || msaa_changed;
+                let force_refresh = rebound || resized || view_config_changed || aa_changed;
                 let now = params
                     .real_time
                     .as_deref()
@@ -636,43 +689,46 @@ fn setup_camera(
     let (fog_start, fog_end) = view_config.fog_bounds();
 
     let local_pos = state.local_from_world(state.initial_pos);
-    commands.spawn((
-        FlyCamera,
-        ShadowLodOrigin,
-        Camera3d::default(),
-        presenter.anti_aliasing.to_bevy_msaa(),
-        // DepthPrepass 配合 terrain_prepass.wesl 硬件 Early-Z 消除 Triplanar PBR 过度绘制（2K +37% FPS）；
-        // 实测 Bevy 0.20 原生两阶段 OcclusionCulling 在本开放地形场景下因 Hi-Z 金字塔降采样与双遍间接绘制开销反降帧 8%–22%，暂不启用。
-        DepthPrepass,
-        Hdr,
-        Bloom {
-            intensity: 0.14,
-            low_frequency_boost: 0.45,
-            composite_mode: BloomCompositeMode::Additive,
-            prefilter: BloomPrefilter {
-                threshold: 2.25,
-                threshold_softness: 0.18,
+    let fly_entity = commands
+        .spawn((
+            FlyCamera,
+            ShadowLodOrigin,
+            Camera3d::default(),
+            presenter.anti_aliasing.to_bevy_msaa(),
+            // DepthPrepass 配合 terrain_prepass.wesl 硬件 Early-Z 消除 Triplanar PBR 过度绘制（2K +37% FPS）；
+            // 实测 Bevy 0.20 原生两阶段 OcclusionCulling 在本开放地形场景下因 Hi-Z 金字塔降采样与双遍间接绘制开销反降帧 8%–22%，暂不启用。
+            DepthPrepass,
+            Hdr,
+            Bloom {
+                intensity: 0.14,
+                low_frequency_boost: 0.45,
+                composite_mode: BloomCompositeMode::Additive,
+                prefilter: BloomPrefilter {
+                    threshold: 2.25,
+                    threshold_softness: 0.18,
+                },
+                ..Bloom::NATURAL
             },
-            ..Bloom::NATURAL
-        },
-        Projection::Perspective(PerspectiveProjection {
-            fov: std::f32::consts::FRAC_PI_4,
-            near: 0.25,
-            far: view_config.far_clip(),
-            ..default()
-        }),
-        Tonemapping::AcesFitted,
-        DistanceFog {
-            color: Color::srgb(0.54, 0.73, 0.90),
-            falloff: FogFalloff::Linear {
-                start: fog_start,
-                end: fog_end,
+            Projection::Perspective(PerspectiveProjection {
+                fov: std::f32::consts::FRAC_PI_4,
+                near: 0.25,
+                far: view_config.far_clip(),
+                ..default()
+            }),
+            Tonemapping::AcesFitted,
+            DistanceFog {
+                color: Color::srgb(0.54, 0.73, 0.90),
+                falloff: FogFalloff::Linear {
+                    start: fog_start,
+                    end: fog_end,
+                },
+                ..default()
             },
-            ..default()
-        },
-        Transform::from_translation(local_pos).with_rotation(rotation),
-        IsDefaultUiCamera,
-    ));
+            Transform::from_translation(local_pos).with_rotation(rotation),
+            IsDefaultUiCamera,
+        ))
+        .id();
+    apply_fly_camera_aa(&mut commands, fly_entity, presenter.anti_aliasing);
 
     // RenderLayers::none() 避免 3D Gizmos（选区线框）绘制到 2D 呈现/背景相机，同时保留全屏幕 UI 合成能力。
     commands.spawn((
@@ -1142,11 +1198,75 @@ mod tests {
 
         app.world_mut()
             .resource_mut::<RenderScalePresenter>()
+            .anti_aliasing = AntiAliasing::Smaa;
+        app.update();
+        assert_eq!(fly_msaa(&mut app), Msaa::Off);
+        assert_eq!(backdrop_msaa(&mut app), Msaa::Off);
+        assert!(camera_snapshot(&mut app).0);
+        {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<(
+                Has<Smaa>,
+                Has<TemporalAntiAliasing>,
+                Has<ContrastAdaptiveSharpening>,
+                Has<DepthPrepass>,
+            ), With<FlyCamera>>();
+            let (has_smaa, has_taa, has_cas, has_depth) = q.single(world).unwrap();
+            assert!(has_smaa);
+            assert!(!has_taa);
+            assert!(!has_cas);
+            assert!(has_depth);
+        }
+
+        app.world_mut()
+            .resource_mut::<RenderScalePresenter>()
+            .anti_aliasing = AntiAliasing::Taa;
+        app.update();
+        assert_eq!(fly_msaa(&mut app), Msaa::Off);
+        assert!(camera_snapshot(&mut app).0);
+        {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<(
+                Has<Smaa>,
+                Has<TemporalAntiAliasing>,
+                Has<ContrastAdaptiveSharpening>,
+                Has<MotionVectorPrepass>,
+                Has<DepthPrepass>,
+            ), With<FlyCamera>>();
+            let (has_smaa, has_taa, has_cas, has_mv, has_depth) = q.single(world).unwrap();
+            assert!(!has_smaa);
+            assert!(has_taa);
+            assert!(has_cas);
+            assert!(has_mv);
+            assert!(has_depth);
+        }
+
+        app.world_mut()
+            .resource_mut::<RenderScalePresenter>()
             .anti_aliasing = AntiAliasing::Msaa2x;
         app.update();
         assert_eq!(fly_msaa(&mut app), Msaa::Sample2);
         assert_eq!(backdrop_msaa(&mut app), Msaa::Off);
         assert!(camera_snapshot(&mut app).0);
+        {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<(
+                Has<Smaa>,
+                Has<TemporalAntiAliasing>,
+                Has<TemporalJitter>,
+                Has<MotionVectorPrepass>,
+                Has<ContrastAdaptiveSharpening>,
+                Has<DepthPrepass>,
+            ), With<FlyCamera>>();
+            let (has_smaa, has_taa, has_jitter, has_mv, has_cas, has_depth) =
+                q.single(world).unwrap();
+            assert!(!has_smaa);
+            assert!(!has_taa);
+            assert!(!has_jitter);
+            assert!(!has_mv);
+            assert!(!has_cas);
+            assert!(has_depth);
+        }
 
         app.world_mut()
             .resource_mut::<RenderScalePresenter>()

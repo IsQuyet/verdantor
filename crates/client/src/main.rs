@@ -112,7 +112,7 @@ where
             "--help" | "-h" => {
                 println!(
                     "Verdantor 体素地形客户端\n\
-                     用法: verdantor [--saves-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--aa <off|2x|4x>] [--seed <seed>] [--repro-pose <x,y,z,yaw,pitch>] [--no-hud] [--bench-scene | --bench-edit | --bench-persist] [--speed <mps>]\n\
+                     用法: verdantor [--saves-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--aa <off|smaa|taa|2x|4x>] [--seed <seed>] [--repro-pose <x,y,z,yaw,pitch>] [--no-hud] [--bench-scene | --bench-edit | --bench-persist] [--speed <mps>]\n\
                      --saves-dir <dir>    覆盖多世界存档根目录（默认 ./saves）\n\
                      --pack <dir>         覆盖官方内容包目录（默认查找 ./packs/core，不存在则回退内嵌核心包）\n\
                      --texture-size <px>  覆盖 PBR Texture2DArray 贴图边长（像素，默认自适应贴图尺寸，上限 1024）\n\
@@ -122,7 +122,7 @@ where
                      --vsync <on|off>     垂直同步开关（交互默认 on，--bench-* 默认 off）\n\
                      --resolution <WxH>   指定窗口物理分辨率并切为 Windowed（例如 1920x1080、1280x720；省略时默认无边框全屏）\n\
                      --render-scale <pct> 覆盖 3D 渲染缩放比例（50 | 75 | 85 | 100，支持 % 后缀；交互与基准均生效）\n\
-                     --aa <off|2x|4x>     覆盖 3D 抗锯齿模式（off | 2x | 4x，默认 4x；交互与基准均生效）\n\
+                     --aa <mode>          覆盖 3D 抗锯齿模式（off | smaa | taa | 2x | 4x，默认 4x；交互与基准均生效）\n\
                      --seed <seed>        指定可复现内存世界种子（支持 0x 十六进制、十进制或文本）\n\
                      --repro-pose <...>   直接空投至诊断快照坐标与视角（x,y,z,yaw,pitch；不修改本地存档）\n\
                      --no-hud             启动时默认隐藏调试 HUD（仍可按 F3 切换显隐）\n\
@@ -495,6 +495,11 @@ fn main() -> ExitCode {
         let anti_aliasing = opts.anti_aliasing.unwrap_or_default();
         let present_mode = resolve_present_mode(opts.vsync, true);
         let (window_mode, resolution) = resolve_bench_window(opts.resolution);
+        let cam_state = if let Some(pose) = opts.repro_pose {
+            CameraState::from_pose(false, pose.pos, pose.yaw, pose.pitch)
+        } else {
+            CameraState::new(false)
+        };
         (
             None,
             lod_max,
@@ -508,7 +513,7 @@ fn main() -> ExitCode {
             WindowPosition::Automatic,
             true,
             winit_settings_for_start(true),
-            CameraState::new(false),
+            cam_state,
         )
     } else {
         // --bench-* 分支绝不触碰 settings.toml；仅交互模式按 CLI > settings.toml > 默认 优先级加载。
@@ -825,6 +830,10 @@ mod tests {
         for (arg, expected) in [
             ("off", AntiAliasing::Off),
             ("OFF", AntiAliasing::Off),
+            ("smaa", AntiAliasing::Smaa),
+            ("SMAA", AntiAliasing::Smaa),
+            ("taa", AntiAliasing::Taa),
+            ("TAA", AntiAliasing::Taa),
             ("2x", AntiAliasing::Msaa2x),
             ("msaa2x", AntiAliasing::Msaa2x),
             ("msaa_2x", AntiAliasing::Msaa2x),

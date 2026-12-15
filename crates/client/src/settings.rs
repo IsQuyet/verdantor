@@ -209,12 +209,16 @@ pub fn parse_render_scale_arg(raw: &str) -> Result<RenderScale, String> {
         .ok_or_else(|| format!("--render-scale 参数 '{raw}' 无效（仅支持 50、75、85、100）"))
 }
 
-/// 3D 抗锯齿模式（`Off` / `MSAA 2x` / `MSAA 4x`，默认 `MSAA 4x`）。
+/// 3D 抗锯齿模式（`Off` / `SMAA` / `TAA` / `MSAA 2x` / `MSAA 4x`，默认 `MSAA 4x`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(crate = "world::serde")]
 pub enum AntiAliasing {
     #[serde(rename = "off")]
     Off,
+    #[serde(rename = "smaa")]
+    Smaa,
+    #[serde(rename = "taa")]
+    Taa,
     #[serde(rename = "msaa_2x", alias = "msaa2x", alias = "2x")]
     Msaa2x,
     #[default]
@@ -228,6 +232,8 @@ impl AntiAliasing {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
+            Self::Smaa => "SMAA",
+            Self::Taa => "TAA",
             Self::Msaa2x => "MSAA 2x",
             Self::Msaa4x => "MSAA 4x",
         }
@@ -235,9 +241,23 @@ impl AntiAliasing {
 
     #[inline]
     #[must_use]
+    pub const fn cli_tag(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Smaa => "smaa",
+            Self::Taa => "taa",
+            Self::Msaa2x => "2x",
+            Self::Msaa4x => "4x",
+        }
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn next(self) -> Self {
         match self {
-            Self::Off => Self::Msaa2x,
+            Self::Off => Self::Smaa,
+            Self::Smaa => Self::Taa,
+            Self::Taa => Self::Msaa2x,
             Self::Msaa2x => Self::Msaa4x,
             Self::Msaa4x => Self::Off,
         }
@@ -247,20 +267,24 @@ impl AntiAliasing {
     #[must_use]
     pub const fn to_bevy_msaa(self) -> Msaa {
         match self {
-            Self::Off => Msaa::Off,
+            Self::Off | Self::Smaa | Self::Taa => Msaa::Off,
             Self::Msaa2x => Msaa::Sample2,
             Self::Msaa4x => Msaa::Sample4,
         }
     }
 }
 
-/// 解析 CLI `--aa <off|2x|4x>` 参数（大小写不敏感，兼容 `msaa2x`/`msaa_2x`/`msaa4x`/`msaa_4x`）。
+/// 解析 CLI `--aa <off|smaa|taa|2x|4x>` 参数（大小写不敏感，兼容 `msaa2x`/`msaa_2x`/`msaa4x`/`msaa_4x`）。
 pub fn parse_anti_aliasing_arg(raw: &str) -> Result<AntiAliasing, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "off" => Ok(AntiAliasing::Off),
+        "smaa" => Ok(AntiAliasing::Smaa),
+        "taa" => Ok(AntiAliasing::Taa),
         "2x" | "msaa2x" | "msaa_2x" => Ok(AntiAliasing::Msaa2x),
         "4x" | "msaa4x" | "msaa_4x" => Ok(AntiAliasing::Msaa4x),
-        _ => Err(format!("--aa 参数 '{raw}' 无效（仅支持 off、2x 或 4x）")),
+        _ => Err(format!(
+            "--aa 参数 '{raw}' 无效（仅支持 off、smaa、taa、2x 或 4x）"
+        )),
     }
 }
 
@@ -1033,6 +1057,14 @@ mod tests {
             AntiAliasing::Off
         );
         assert_eq!(
+            UserSettings::from_toml_str_or_default("anti_aliasing = \"smaa\"\n").anti_aliasing,
+            AntiAliasing::Smaa
+        );
+        assert_eq!(
+            UserSettings::from_toml_str_or_default("anti_aliasing = \"taa\"\n").anti_aliasing,
+            AntiAliasing::Taa
+        );
+        assert_eq!(
             UserSettings::from_toml_str_or_default("anti_aliasing = \"2x\"\n").anti_aliasing,
             AntiAliasing::Msaa2x
         );
@@ -1040,18 +1072,28 @@ mod tests {
             UserSettings::from_toml_str_or_default("anti_aliasing = \"4x\"\n").anti_aliasing,
             AntiAliasing::Msaa4x
         );
-        assert_eq!(AntiAliasing::Off.next(), AntiAliasing::Msaa2x);
+        assert_eq!(AntiAliasing::Off.next(), AntiAliasing::Smaa);
+        assert_eq!(AntiAliasing::Smaa.next(), AntiAliasing::Taa);
+        assert_eq!(AntiAliasing::Taa.next(), AntiAliasing::Msaa2x);
         assert_eq!(AntiAliasing::Msaa2x.next(), AntiAliasing::Msaa4x);
         assert_eq!(AntiAliasing::Msaa4x.next(), AntiAliasing::Off);
         assert_eq!(AntiAliasing::Off.to_bevy_msaa(), Msaa::Off);
+        assert_eq!(AntiAliasing::Smaa.to_bevy_msaa(), Msaa::Off);
+        assert_eq!(AntiAliasing::Taa.to_bevy_msaa(), Msaa::Off);
         assert_eq!(AntiAliasing::Msaa2x.to_bevy_msaa(), Msaa::Sample2);
         assert_eq!(AntiAliasing::Msaa4x.to_bevy_msaa(), Msaa::Sample4);
         assert_eq!(AntiAliasing::Off.label(), "Off");
+        assert_eq!(AntiAliasing::Smaa.label(), "SMAA");
+        assert_eq!(AntiAliasing::Taa.label(), "TAA");
         assert_eq!(AntiAliasing::Msaa2x.label(), "MSAA 2x");
         assert_eq!(AntiAliasing::Msaa4x.label(), "MSAA 4x");
         for (raw, expected) in [
             ("off", AntiAliasing::Off),
             ("OFF", AntiAliasing::Off),
+            ("smaa", AntiAliasing::Smaa),
+            ("SMAA", AntiAliasing::Smaa),
+            ("taa", AntiAliasing::Taa),
+            ("TAA", AntiAliasing::Taa),
             ("2x", AntiAliasing::Msaa2x),
             ("msaa2x", AntiAliasing::Msaa2x),
             ("MSAA_2X", AntiAliasing::Msaa2x),
