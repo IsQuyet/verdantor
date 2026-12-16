@@ -53,7 +53,10 @@ pub use sculpt::{
     SculptMode, SculptOutcome, execute_sdf_sculpt,
 };
 pub use storage::{StorageStats, WorldMeta, WorldStorage};
-pub use streamer::{StreamerConfig, WorldEvent, WorldStats, WorldStreamer};
+pub use streamer::{
+    StreamerConfig, ThreadBudget, WorldEvent, WorldStats, WorldStreamer, active_thread_budget,
+    compute_thread_budget, world_worker_threads,
+};
 pub use worldgen::{TerrainConfig, TerrainGenerator, TerrainPalette, WorldgenScratch};
 
 #[doc(hidden)]

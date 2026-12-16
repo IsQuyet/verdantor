@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bevy::core_pipeline::core_3d::Opaque3d;
 use bevy::ecs::system::SystemParam;
@@ -26,7 +26,7 @@ use voxel::ChunkCoord;
 use world::{
     ContentRegistry, LOD_LEVEL_COUNT, LodCoord, LodQuality, LodViewParams, MAX_LOD_LEVEL,
     StorageStats, StreamerConfig, TerrainConfig, TerrainGenerator, WorldEvent, WorldStats,
-    WorldStorage, WorldStreamer,
+    WorldStorage, WorldStreamer, world_worker_threads,
 };
 
 use crate::camera::{CameraState, ClientStep, FlyCamera, ViewConfig, should_rebase};
@@ -39,13 +39,33 @@ const INTERACTIVE_DESPAWN_CAP: usize = 12;
 const INTERACTIVE_DESPAWN_PRESSURE_CAP: usize = 24;
 const INTERACTIVE_FRAME_BUDGET_MS: f64 = 1.2;
 const INTERACTIVE_HARD_BUDGET_MS: f64 = 1.5;
+const INTERACTIVE_LIGHT_BUDGET: Duration = Duration::from_micros(1_500);
+const INTERACTIVE_LIGHT_MIN_BUDGET: Duration = Duration::from_micros(400);
 const INTERACTIVE_MAX_IN_FLIGHT_PACK: usize = 6;
 const INTERACTIVE_MAX_PENDING_INSTALL: usize = 24;
 const COLD_LOAD_INSTALL_BATCH: usize = 128;
 const COLD_LOAD_MAX_IN_FLIGHT_PACK: usize = 64;
-const COLD_LOAD_IN_FLIGHT_GEN_MESH: usize = 224;
 const GPU_LRU_MAX_ENTRIES: usize = 256;
 const GPU_LRU_MAX_BYTES: usize = 24 * 1024 * 1024;
+
+#[inline]
+fn streaming_in_flight_limits(
+    worker_threads: usize,
+    burst: bool,
+    pack_backlog: usize,
+) -> (usize, usize) {
+    if burst {
+        let limit = worker_threads.saturating_mul(16).clamp(64, 256);
+        (limit, limit)
+    } else {
+        let interactive = worker_threads.max(2);
+        if pack_backlog >= INTERACTIVE_MAX_PENDING_INSTALL {
+            (interactive, 0)
+        } else {
+            (interactive, interactive)
+        }
+    }
+}
 
 /// 归一化 SSE 参考视口高度（像素）。
 /// 客户端固定使用 `720.0` 作为 LOD SSE 参考高度（仅 `fov_y_rad` 从相机透视投影实时读取），
@@ -770,18 +790,10 @@ fn drive_world_streaming(
     };
 
     let frame_start = Instant::now();
-    let radius_u = env.view_config.radius_chunks.max(1) as usize;
-    let interactive_gen = (radius_u + 4).clamp(10, 14);
-    let interactive_mesh = (radius_u + 2).clamp(10, 14);
     let pack_backlog =
         sync.pending_pack.len() + sync.in_flight_pack.len() + sync.pending_install.len();
-    let (gen_limit, mesh_limit) = if sync.burst_load_budget {
-        (COLD_LOAD_IN_FLIGHT_GEN_MESH, COLD_LOAD_IN_FLIGHT_GEN_MESH)
-    } else if pack_backlog >= INTERACTIVE_MAX_PENDING_INSTALL {
-        (interactive_gen, 0)
-    } else {
-        (interactive_gen, interactive_mesh)
-    };
+    let (gen_limit, mesh_limit) =
+        streaming_in_flight_limits(world_worker_threads(), sync.burst_load_budget, pack_backlog);
     streamer.set_in_flight_limits(gen_limit, mesh_limit);
 
     let (cam_tf, cam_proj) = *env.camera;
@@ -806,7 +818,17 @@ fn drive_world_streaming(
 
     let mut events = std::mem::take(&mut sync.events);
     events.clear();
-    streamer.poll(&mut events);
+    let light_budget = if sync.burst_load_budget {
+        None
+    } else {
+        let spent = after_view.duration_since(frame_start);
+        Some(
+            INTERACTIVE_LIGHT_BUDGET
+                .saturating_sub(spent)
+                .max(INTERACTIVE_LIGHT_MIN_BUDGET),
+        )
+    };
+    streamer.poll_with_budget(&mut events, light_budget);
     sync.last_stats = streamer.stats();
     sync.last_storage_stats = streamer.storage_stats();
     sync.streamer_idle = streamer.is_idle();
@@ -2751,5 +2773,19 @@ mod tests {
             sync.installed[&c0].triangles, 2,
             "原子替换后必须使用编辑后的新几何"
         );
+    }
+
+    #[test]
+    fn streaming_in_flight_limits_scale_with_worker_count_and_respect_backpressure() {
+        assert_eq!(streaming_in_flight_limits(1, false, 0), (2, 2));
+        assert_eq!(streaming_in_flight_limits(6, false, 0), (6, 6));
+        assert_eq!(streaming_in_flight_limits(16, false, 0), (16, 16));
+        assert_eq!(
+            streaming_in_flight_limits(6, false, INTERACTIVE_MAX_PENDING_INSTALL),
+            (6, 0)
+        );
+        assert_eq!(streaming_in_flight_limits(1, true, 0), (64, 64));
+        assert_eq!(streaming_in_flight_limits(6, true, 0), (96, 96));
+        assert_eq!(streaming_in_flight_limits(20, true, 0), (256, 256));
     }
 }
