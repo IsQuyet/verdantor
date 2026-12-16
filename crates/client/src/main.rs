@@ -23,11 +23,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
+use bevy::app::{TaskPoolOptions, TaskPoolPlugin, TaskPoolThreadAssignmentPolicy};
 use bevy::light::GlobalAmbientLight;
 use bevy::prelude::*;
 use bevy::window::{MonitorSelection, PresentMode, WindowMode, WindowPosition, WindowResolution};
 use bevy::winit::WinitSettings;
-use world::{ContentRegistry, LodQuality, MAX_LOD_LEVEL, parse_seed_input};
+use world::{
+    ContentRegistry, LodQuality, MAX_LOD_LEVEL, ThreadBudget, active_thread_budget,
+    parse_seed_input,
+};
 
 use crate::bench::{BenchPlugin, EditBenchPlugin};
 use crate::camera::{
@@ -425,6 +429,24 @@ fn resolve_interactive_startup(
     }
 }
 
+fn build_task_pool_options(budget: ThreadBudget) -> TaskPoolOptions {
+    let fixed = |n: usize| TaskPoolThreadAssignmentPolicy {
+        min_threads: n,
+        max_threads: n,
+        percent: 1.0,
+        on_thread_spawn: None,
+        on_thread_destroy: None,
+    };
+    let total = budget.bevy_io + budget.bevy_async_compute + budget.bevy_compute;
+    TaskPoolOptions {
+        min_total_threads: total,
+        max_total_threads: total,
+        io: fixed(budget.bevy_io),
+        async_compute: fixed(budget.bevy_async_compute),
+        compute: fixed(budget.bevy_compute),
+    }
+}
+
 fn main() -> ExitCode {
     let opts = match parse_args() {
         Ok(Some(opts)) => opts,
@@ -562,19 +584,26 @@ fn main() -> ExitCode {
 
     let mut app = App::new();
     let initial_time = TimeOfDay::new(time_mode);
-    app.add_plugins(DefaultPlugins.set(WindowPlugin {
-        primary_window: Some(Window {
-            title: view_config.window_title(),
-            mode: window_mode,
-            position: window_position,
-            resolution,
-            present_mode,
-            visible: window_visible,
-            desired_maximum_frame_latency: desired_frame_latency_for_mode(is_bench),
-            ..default()
-        }),
-        ..default()
-    }))
+    let thread_budget = active_thread_budget();
+    app.add_plugins(
+        DefaultPlugins
+            .set(TaskPoolPlugin {
+                task_pool_options: build_task_pool_options(thread_budget),
+            })
+            .set(WindowPlugin {
+                primary_window: Some(Window {
+                    title: view_config.window_title(),
+                    mode: window_mode,
+                    position: window_position,
+                    resolution,
+                    present_mode,
+                    visible: window_visible,
+                    desired_maximum_frame_latency: desired_frame_latency_for_mode(is_bench),
+                    ..default()
+                }),
+                ..default()
+            }),
+    )
     .insert_resource(winit_settings)
     .insert_resource(RenderScalePresenter::new(render_scale).with_anti_aliasing(anti_aliasing))
     .insert_resource(initial_time);

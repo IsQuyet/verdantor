@@ -5,6 +5,7 @@ use std::{
         Arc, OnceLock,
         mpsc::{self, Receiver, Sender},
     },
+    time::{Duration, Instant},
 };
 
 use mesher::{ChunkNeighborhood, LightSampleGrid, SurfaceGeometry, SurfaceScratch};
@@ -25,8 +26,102 @@ use crate::{
 };
 
 const LOD_SKIRT_DEPTH: f32 = 1.5;
-const INTERACTIVE_LIGHT_SEED_BUDGET: usize = 24;
+/// 交互游玩期主线程光照消费默认毫秒预算（跨硬件按时间限流，不写死机型块数）。
+pub const DEFAULT_INTERACTIVE_LIGHT_BUDGET: Duration = Duration::from_micros(1_500);
+/// 光照时间预算内的微批种子数：每微批完成后检查剩余时间，慢 CPU 至少保证 1 批前向推进。
+const LIGHT_MICRO_BATCH_SEEDS: usize = 2;
 const INTERACTIVE_GEN_LIMIT_THRESHOLD: usize = 32;
+/// 单次 `dispatch_pending` 中主线程 O(1) 短路交付全均匀空块的数量上限，避免冷加载首帧单次过大突发。
+const MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH: usize = 256;
+const MAX_WORLD_WORKER_THREADS: usize = 32;
+
+/// 跨硬件统一 CPU 线程池核心预算（消除 Bevy TaskPool 与世界流式 Rayon 池的超额订阅）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadBudget {
+    pub total_logical_cpus: usize,
+    pub bevy_io: usize,
+    pub bevy_async_compute: usize,
+    pub bevy_compute: usize,
+    pub world_workers: usize,
+}
+
+/// 根据本机逻辑处理器数量计算无超额订阅的统一线程池分配（预留主线程 + 渲染线程余量）。
+#[must_use]
+pub const fn compute_thread_budget(total_logical_cpus: usize) -> ThreadBudget {
+    let total = if total_logical_cpus == 0 {
+        1
+    } else {
+        total_logical_cpus
+    };
+    let reserved_main_render = if total >= 4 { 2 } else { 1 };
+    let usable = if total > reserved_main_render {
+        total - reserved_main_render
+    } else {
+        1
+    };
+    let io_raw = total / 8;
+    let bevy_io = if io_raw < 1 {
+        1
+    } else if io_raw > 2 {
+        2
+    } else {
+        io_raw
+    };
+    let async_raw = usable / 5;
+    let bevy_async_compute = if async_raw < 1 {
+        1
+    } else if async_raw > 3 {
+        3
+    } else {
+        async_raw
+    };
+    let cpu_budget = if usable > bevy_async_compute {
+        usable - bevy_async_compute
+    } else {
+        1
+    };
+    let compute_raw = cpu_budget / 2;
+    let bevy_compute = if compute_raw < 1 {
+        1
+    } else if compute_raw > 8 {
+        8
+    } else {
+        compute_raw
+    };
+    let world_raw = if cpu_budget > bevy_compute {
+        cpu_budget - bevy_compute
+    } else {
+        1
+    };
+    let world_workers = if world_raw > MAX_WORLD_WORKER_THREADS {
+        MAX_WORLD_WORKER_THREADS
+    } else {
+        world_raw
+    };
+    ThreadBudget {
+        total_logical_cpus: total,
+        bevy_io,
+        bevy_async_compute,
+        bevy_compute,
+        world_workers,
+    }
+}
+
+/// 读取当前宿主机的有效线程池预算（支持 `RAYON_NUM_THREADS` 覆盖世界流式工作线程数）。
+#[must_use]
+pub fn active_thread_budget() -> ThreadBudget {
+    let avail = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    let env = std::env::var("RAYON_NUM_THREADS").ok();
+    let mut budget = compute_thread_budget(avail);
+    budget.world_workers = resolve_worker_threads(env.as_deref(), avail);
+    budget
+}
+
+/// 返回世界流式工作线程池的有效工作线程数。
+#[must_use]
+pub fn world_worker_threads() -> usize {
+    active_thread_budget().world_workers
+}
 
 thread_local! {
     static GEN_SCRATCH: RefCell<WorldgenScratch> = RefCell::new(WorldgenScratch::default());
@@ -106,6 +201,7 @@ pub struct WorldStreamer {
     chunks: HashMap<ChunkCoord, Arc<ChunkData>>,
     light: LightWorld,
     pending_light_dirty: Vec<ChunkCoord>,
+    unlit_l0: HashSet<ChunkCoord>,
     uniform_chunks: usize,
     mixed_chunks: usize,
     total_chunk_bytes: usize,
@@ -119,6 +215,7 @@ pub struct WorldStreamer {
     needs_mesh: HashSet<ChunkCoord>,
     ready_mesh: HashSet<ChunkCoord>,
     in_flight_mesh: HashMap<ChunkCoord, u64>,
+    dirty_in_flight_mesh: HashSet<ChunkCoord>,
     pending_lod: Vec<(i128, LodCoord)>,
     in_flight_lod: HashMap<LodCoord, u64>,
     delivered: [HashSet<ChunkCoord>; LOD_LEVEL_COUNT],
@@ -155,6 +252,7 @@ impl WorldStreamer {
             chunks: HashMap::new(),
             light: LightWorld::new(),
             pending_light_dirty: Vec::new(),
+            unlit_l0: HashSet::new(),
             uniform_chunks: 0,
             mixed_chunks: 0,
             total_chunk_bytes: 0,
@@ -168,6 +266,7 @@ impl WorldStreamer {
             needs_mesh: HashSet::new(),
             ready_mesh: HashSet::new(),
             in_flight_mesh: HashMap::new(),
+            dirty_in_flight_mesh: HashSet::new(),
             pending_lod: Vec::new(),
             in_flight_lod: HashMap::new(),
             delivered: std::array::from_fn(|_| HashSet::new()),
@@ -303,6 +402,7 @@ impl WorldStreamer {
             self.insert_chunk(center, loaded);
             if self.light.upsert_summary(center, summary) {
                 self.pending_light_dirty.push(center);
+                self.unlit_l0.insert(center);
             }
         }
         self.chunks.get(&center)
@@ -325,6 +425,7 @@ impl WorldStreamer {
             light_seeds.push(center);
         }
         let light_changed = self.light.relight_dirty(&light_seeds);
+        self.mark_lit_and_promote(&light_seeds);
 
         let mut dirty_set: HashSet<ChunkCoord> = dirty_candidates
             .into_iter()
@@ -518,6 +619,7 @@ impl WorldStreamer {
             }
         }
         let light_changed = self.light.relight_dirty(&light_seeds);
+        self.mark_lit_and_promote(&light_seeds);
         for c in light_changed {
             dirty_set.insert(c);
         }
@@ -564,7 +666,7 @@ impl WorldStreamer {
         let built: Vec<(ChunkCoord, Arc<SurfaceGeometry>)> = if targets.len() == 1 {
             let coord = targets[0];
             let slots = self.collect_neighborhood_arcs(coord);
-            let light = if can_skip_light_grid(&slots) {
+            let light = if is_guaranteed_empty_l0(&slots) {
                 None
             } else {
                 self.light.build_sample_grid_if_needed(coord)
@@ -585,7 +687,7 @@ impl WorldStreamer {
                 .iter()
                 .map(|&coord| {
                     let slots = self.collect_neighborhood_arcs(coord);
-                    let light = if can_skip_light_grid(&slots) {
+                    let light = if is_guaranteed_empty_l0(&slots) {
                         None
                     } else {
                         self.light.build_sample_grid_if_needed(coord)
@@ -757,6 +859,7 @@ impl WorldStreamer {
             && self.pending_lod.is_empty()
             && self.in_flight_lod.is_empty()
             && self.pending_light_dirty.is_empty()
+            && self.unlit_l0.is_empty()
             && self.priority_events.is_empty()
             && self.pending_events.is_empty()
     }
@@ -844,6 +947,7 @@ impl WorldStreamer {
                 let coord = lod.coord;
                 self.cache_restored_l0.remove(&coord);
                 self.in_flight_mesh.remove(&coord);
+                self.dirty_in_flight_mesh.remove(&coord);
                 self.needs_mesh.remove(&coord);
                 self.ready_mesh.remove(&coord);
                 self.staged_meshes.remove(&lod);
@@ -1050,10 +1154,11 @@ impl WorldStreamer {
         }
 
         self.flush_ready_transitions(&mut flushed);
-        self.pending_events = flushed;
-
         self.flush_dropped_colliders();
-        self.dispatch_pending();
+        if self.dispatch_pending(&mut flushed) {
+            self.flush_ready_transitions(&mut flushed);
+        }
+        self.pending_events = flushed;
     }
 
     fn refresh_affected_l0_readiness(
@@ -1082,8 +1187,22 @@ impl WorldStreamer {
         }
     }
 
-    /// 非阻塞收集已完成区块与网格事件，并继续补齐后台在途任务。
+    /// 非阻塞收集已完成区块与网格事件，并按默认时间预算消化光照与补齐后台在途任务。
     pub fn poll(&mut self, events: &mut Vec<WorldEvent>) {
+        let light_budget = if self.config.max_in_flight_gen <= INTERACTIVE_GEN_LIMIT_THRESHOLD {
+            Some(DEFAULT_INTERACTIVE_LIGHT_BUDGET)
+        } else {
+            None
+        };
+        self.poll_with_budget(events, light_budget);
+    }
+
+    /// 按显式墙钟毫秒预算非阻塞推进流式收集、光照求解与后台派发（`None` 表示不限时全量消化）。
+    pub fn poll_with_budget(
+        &mut self,
+        events: &mut Vec<WorldEvent>,
+        light_budget: Option<Duration>,
+    ) {
         if !self.priority_events.is_empty() {
             events.append(&mut self.priority_events);
         }
@@ -1094,31 +1213,33 @@ impl WorldStreamer {
         while let Ok(done) = self.done_rx.try_recv() {
             need_transition_flush |= self.handle_done(done, events);
         }
-        let light_budget = if self.config.max_in_flight_gen <= INTERACTIVE_GEN_LIMIT_THRESHOLD {
-            INTERACTIVE_LIGHT_SEED_BUDGET
-        } else {
-            usize::MAX
-        };
         self.flush_pending_light(light_budget);
+        need_transition_flush |= self.dispatch_pending(events);
         if need_transition_flush {
             self.flush_ready_transitions(events);
         }
         self.flush_dropped_colliders();
-        self.dispatch_pending();
     }
 
     /// 阻塞等待所有待生成与待构网任务收敛到稳态（供基准与测试使用）。
     pub fn wait_until_idle(&mut self, events: &mut Vec<WorldEvent>) {
-        self.poll(events);
-        if !self.pending_light_dirty.is_empty() {
-            self.flush_pending_light(usize::MAX);
-            self.dispatch_pending();
-        }
+        self.poll_with_budget(events, None);
         while !self.is_idle() {
-            if !self.pending_light_dirty.is_empty() {
-                self.flush_pending_light(usize::MAX);
-                self.dispatch_pending();
-                continue;
+            if !self.pending_light_dirty.is_empty()
+                || !self.ready_mesh.is_empty()
+                || !self.pending_gen.is_empty()
+                || !self.pending_lod.is_empty()
+            {
+                self.flush_pending_light(None);
+                if self.dispatch_pending(events) {
+                    self.flush_ready_transitions(events);
+                }
+                if !self.pending_events.is_empty() {
+                    events.append(&mut self.pending_events);
+                }
+                if self.is_idle() {
+                    break;
+                }
             }
             debug_assert!(
                 !self.in_flight_gen.is_empty()
@@ -1133,40 +1254,67 @@ impl WorldStreamer {
             while let Ok(more) = self.done_rx.try_recv() {
                 need_transition_flush |= self.handle_done(more, events);
             }
-            self.flush_pending_light(usize::MAX);
+            self.flush_pending_light(None);
+            need_transition_flush |= self.dispatch_pending(events);
             if need_transition_flush {
                 self.flush_ready_transitions(events);
             }
             self.flush_dropped_colliders();
-            self.dispatch_pending();
         }
     }
 
-    fn flush_pending_light(&mut self, max_seeds: usize) {
-        if self.pending_light_dirty.is_empty() || max_seeds == 0 {
+    fn flush_pending_light(&mut self, budget: Option<Duration>) {
+        if self.pending_light_dirty.is_empty() {
             return;
         }
-        let seeds = if self.pending_light_dirty.len() <= max_seeds {
-            let mut raw = std::mem::take(&mut self.pending_light_dirty);
-            raw.retain(|c| self.chunks.contains_key(c));
-            raw
-        } else {
-            let mut seen = HashSet::with_capacity(max_seeds * 2);
-            let mut unique_rev = Vec::with_capacity(max_seeds);
-            while let Some(coord) = self.pending_light_dirty.pop() {
-                if self.chunks.contains_key(&coord) && seen.insert(coord) {
-                    unique_rev.push(coord);
-                    if unique_rev.len() == max_seeds {
-                        break;
-                    }
+        if budget.is_none() {
+            let mut seeds = std::mem::take(&mut self.pending_light_dirty);
+            seeds.retain(|c| self.chunks.contains_key(c));
+            if seeds.is_empty() {
+                return;
+            }
+            let changed = self.light.relight_dirty(&seeds);
+            self.apply_light_changes(&seeds, changed);
+            return;
+        }
+
+        // 交互期按距焦点从近到远消费，并以墙钟微批时间预算限流（每帧至少消化 1 批保证前向推进）。
+        let center = self.focus_chunk;
+        let mut seen = HashSet::with_capacity(self.pending_light_dirty.len());
+        self.pending_light_dirty
+            .retain(|c| self.chunks.contains_key(c) && seen.insert(*c));
+        if self.pending_light_dirty.is_empty() {
+            return;
+        }
+        self.pending_light_dirty
+            .sort_unstable_by_key(|&c| std::cmp::Reverse(distance_sq(center, c)));
+
+        let max_dur = budget.unwrap_or(DEFAULT_INTERACTIVE_LIGHT_BUDGET);
+        let start = Instant::now();
+        let mut batch = Vec::with_capacity(LIGHT_MICRO_BATCH_SEEDS);
+        loop {
+            batch.clear();
+            while batch.len() < LIGHT_MICRO_BATCH_SEEDS {
+                let Some(coord) = self.pending_light_dirty.pop() else {
+                    break;
+                };
+                if self.chunks.contains_key(&coord) {
+                    batch.push(coord);
                 }
             }
-            unique_rev
-        };
-        if seeds.is_empty() {
-            return;
+            if batch.is_empty() {
+                break;
+            }
+            let changed = self.light.relight_dirty(&batch);
+            self.apply_light_changes(&batch, changed);
+            if self.pending_light_dirty.is_empty() || start.elapsed() >= max_dur {
+                break;
+            }
         }
-        let changed = self.light.relight_dirty(&seeds);
+    }
+
+    fn apply_light_changes(&mut self, seeds: &[ChunkCoord], changed: Vec<ChunkCoord>) {
+        self.mark_lit_and_promote(seeds);
         for coord in changed {
             if self.cache_restored_l0.remove(&coord) {
                 continue;
@@ -1176,16 +1324,32 @@ impl WorldStreamer {
             if !self.chunks.contains_key(&coord) || !self.lod_tree.contains_l0(coord) {
                 continue;
             }
-            let invalidated = self.in_flight_mesh.remove(&coord).is_some()
-                || self.is_delivered(lod)
-                || self.staged_meshes.contains_key(&lod);
-            if invalidated {
+            if self.in_flight_mesh.contains_key(&coord) {
+                self.dirty_in_flight_mesh.insert(coord);
+            } else if self.is_delivered(lod) || self.staged_meshes.contains_key(&lod) {
                 self.enqueue_mesh(coord);
             }
         }
         if !self.cache_restored_l0.is_empty() {
-            for &seed in &seeds {
+            for &seed in seeds {
                 self.cache_restored_l0.remove(&seed);
+            }
+        }
+    }
+
+    fn mark_lit_and_promote(&mut self, seeds: &[ChunkCoord]) {
+        for &seed in seeds {
+            if self.unlit_l0.remove(&seed) {
+                if self.needs_mesh.contains(&seed) && self.is_ready_to_mesh(seed) {
+                    self.needs_mesh.remove(&seed);
+                    self.ready_mesh.insert(seed);
+                }
+                for_each_neighbor(seed, |nb| {
+                    if self.needs_mesh.contains(&nb) && self.is_ready_to_mesh(nb) {
+                        self.needs_mesh.remove(&nb);
+                        self.ready_mesh.insert(nb);
+                    }
+                });
             }
         }
     }
@@ -1217,9 +1381,16 @@ impl WorldStreamer {
                     return false;
                 }
 
+                let coord_uniform = data.uniform_value();
                 self.insert_chunk(coord, data);
                 if self.light.upsert_summary(coord, summary) {
                     self.pending_light_dirty.push(coord);
+                    self.unlit_l0.insert(coord);
+                    for_each_neighbor(coord, |nb| {
+                        if self.ready_mesh.remove(&nb) {
+                            self.needs_mesh.insert(nb);
+                        }
+                    });
                 }
                 let was_cache_restored = self.cache_restored_l0.contains(&coord);
                 if self.lod_tree.contains_l0(coord) && !was_cache_restored {
@@ -1234,17 +1405,29 @@ impl WorldStreamer {
                             let Some(nb) = coord.offset(dx, dy, dz) else {
                                 continue;
                             };
+                            let Some(nb_chunk) = self.chunks.get(&nb) else {
+                                continue;
+                            };
+                            if !self.lod_tree.contains_l0(nb) {
+                                continue;
+                            }
+                            if self.needs_mesh.contains(&nb) {
+                                self.enqueue_mesh(nb);
+                                continue;
+                            }
+                            if self.ready_mesh.contains(&nb) {
+                                continue;
+                            }
                             let nb_lod = LodCoord::l0(nb);
                             let skip_cached_nb = was_cache_restored
-                                && !self.needs_mesh.contains(&nb)
                                 && (self.is_delivered(nb_lod)
                                     || self.staged_meshes.contains_key(&nb_lod));
-                            if !skip_cached_nb
-                                && self.chunks.contains_key(&nb)
-                                && self.lod_tree.contains_l0(nb)
-                                && !self.ready_mesh.contains(&nb)
-                            {
-                                self.enqueue_mesh(nb);
+                            // 若邻居为纯自然均匀块且新块与其均匀值完全一致，则新块与原先的 missing_default 等价，几何零变化。
+                            let same_natural_uniform = coord_uniform.is_some_and(|u| {
+                                u.block == BlockId(0) && nb_chunk.uniform_value() == Some(u)
+                            });
+                            if !skip_cached_nb && !same_natural_uniform {
+                                self.mark_mesh_dirty(nb);
                             }
                         }
                     }
@@ -1260,6 +1443,12 @@ impl WorldStreamer {
                     return false;
                 }
                 self.in_flight_mesh.remove(&coord);
+                if self.dirty_in_flight_mesh.remove(&coord) {
+                    if self.chunks.contains_key(&coord) && self.lod_tree.contains_l0(coord) {
+                        self.enqueue_mesh(coord);
+                    }
+                    return false;
+                }
                 let lod = LodCoord::l0(coord);
                 if !self.chunks.contains_key(&coord) || !self.is_desired(lod) {
                     return false;
@@ -1503,11 +1692,12 @@ impl WorldStreamer {
         self.lod_tree.overlaps_desired_space(lod)
     }
 
-    fn dispatch_pending(&mut self) {
+    fn dispatch_pending(&mut self, events: &mut Vec<WorldEvent>) -> bool {
         if self.view.is_none() {
-            return;
+            return false;
         }
         let center = self.focus_chunk;
+        let mut need_transition_flush = false;
 
         while self.in_flight_gen.len() < self.config.max_in_flight_gen {
             let Some((_, coord)) = self.pending_gen.pop() else {
@@ -1541,7 +1731,7 @@ impl WorldStreamer {
             .max_in_flight_mesh
             .saturating_sub(total_mesh_in_flight);
         if mesh_slots == 0 || (self.ready_mesh.is_empty() && self.pending_lod.is_empty()) {
-            return;
+            return need_transition_flush;
         }
 
         // L0 优先占槽；若存在待粗化/远景 LOD 队列则为其保底 2 槽，避免大视距移动时远景粗化被 L0 饿死。
@@ -1550,35 +1740,42 @@ impl WorldStreamer {
         } else {
             0
         };
-        let l0_budget = mesh_slots
-            .saturating_sub(lod_reserve)
-            .min(self.ready_mesh.len());
-        if l0_budget > 0 {
+        let l0_budget = mesh_slots.saturating_sub(lod_reserve);
+        let mut spawned_l0 = 0_usize;
+        if l0_budget > 0 && !self.ready_mesh.is_empty() {
             let mut ready: Vec<(i128, ChunkCoord)> = self
                 .ready_mesh
                 .iter()
                 .copied()
                 .map(|coord| (distance_sq(center, coord), coord))
                 .collect();
-            if ready.len() > l0_budget {
-                let nth = l0_budget - 1;
-                ready.select_nth_unstable_by_key(nth, |entry| entry.0);
-                ready.truncate(l0_budget);
-            }
             ready.sort_unstable_by_key(|entry| entry.0);
 
+            let mut short_circuited = 0_usize;
             for (_, coord) in ready {
+                let slots = self.collect_neighborhood_arcs(coord);
+                if is_guaranteed_empty_l0(&slots) {
+                    if short_circuited < MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH {
+                        self.ready_mesh.remove(&coord);
+                        self.needs_mesh.remove(&coord);
+                        self.dirty_in_flight_mesh.remove(&coord);
+                        let empty = Arc::clone(&self.empty_geometry);
+                        need_transition_flush |=
+                            self.deliver_mesh(LodCoord::l0(coord), empty, events);
+                        short_circuited += 1;
+                    }
+                    continue;
+                }
+                if spawned_l0 >= l0_budget {
+                    break;
+                }
                 self.ready_mesh.remove(&coord);
                 self.needs_mesh.remove(&coord);
+                self.dirty_in_flight_mesh.remove(&coord);
                 self.next_ticket += 1;
                 let ticket = self.next_ticket;
                 self.in_flight_mesh.insert(coord, ticket);
-                let slots = self.collect_neighborhood_arcs(coord);
-                let light = if can_skip_light_grid(&slots) {
-                    None
-                } else {
-                    self.light.build_sample_grid_if_needed(coord)
-                };
+                let light = self.light.build_sample_grid_if_needed(coord);
                 let tx = self.done_tx.clone();
                 let empty = Arc::clone(&self.empty_geometry);
                 streamer_pool().spawn(move || {
@@ -1590,10 +1787,11 @@ impl WorldStreamer {
                         geometry,
                     });
                 });
+                spawned_l0 += 1;
             }
         }
 
-        let lod_slots = mesh_slots.saturating_sub(l0_budget);
+        let lod_slots = mesh_slots.saturating_sub(spawned_l0);
         let mut dispatched_lod = 0_usize;
         while dispatched_lod < lod_slots {
             let Some((_, coord)) = self.pending_lod.pop() else {
@@ -1653,6 +1851,7 @@ impl WorldStreamer {
                 });
             });
         }
+        need_transition_flush
     }
 
     #[inline]
@@ -1701,8 +1900,22 @@ impl WorldStreamer {
         }
     }
 
+    fn mark_mesh_dirty(&mut self, coord: ChunkCoord) {
+        if self.in_flight_mesh.contains_key(&coord) {
+            self.dirty_in_flight_mesh.insert(coord);
+            return;
+        }
+        self.enqueue_mesh(coord);
+    }
+
     fn is_ready_to_mesh(&self, coord: ChunkCoord) -> bool {
-        is_ready_to_mesh_in(&self.lod_tree, &self.chunks, &self.in_flight_mesh, coord)
+        is_ready_to_mesh_in(
+            &self.lod_tree,
+            &self.chunks,
+            &self.in_flight_mesh,
+            &self.unlit_l0,
+            coord,
+        )
     }
 
     fn collect_neighborhood_arcs(&self, coord: ChunkCoord) -> [Option<Arc<ChunkData>>; 27] {
@@ -1724,6 +1937,8 @@ impl WorldStreamer {
     }
 
     fn remove_chunk(&mut self, coord: ChunkCoord) -> Option<Arc<ChunkData>> {
+        self.unlit_l0.remove(&coord);
+        self.dirty_in_flight_mesh.remove(&coord);
         let prev = self.chunks.remove(&coord)?;
         self.sub_chunk_stats(&prev);
         let light_dirty = self.light.remove_chunk(coord);
@@ -1753,15 +1968,23 @@ impl WorldStreamer {
 fn streamer_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let avail = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
-        let env = std::env::var("RAYON_NUM_THREADS").ok();
-        let threads = resolve_worker_threads(env.as_deref(), avail);
+        let threads = world_worker_threads();
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("verdantor-world-{i}"))
+            .start_handler(|_| lower_worker_thread_priority())
             .build()
             .expect("初始化世界流式工作线程池")
     })
+}
+
+fn lower_worker_thread_priority() {
+    let preferred = thread_priority::ThreadPriorityValue::try_from(25_u8)
+        .map(thread_priority::ThreadPriority::Crossplatform)
+        .unwrap_or(thread_priority::ThreadPriority::Min);
+    if thread_priority::set_current_thread_priority(preferred).is_err() {
+        let _ = thread_priority::set_current_thread_priority(thread_priority::ThreadPriority::Min);
+    }
 }
 
 #[inline]
@@ -1769,7 +1992,7 @@ fn resolve_worker_threads(env_val: Option<&str>, available_cpus: usize) -> usize
     env_val
         .and_then(|s| s.trim().parse::<usize>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or_else(|| available_cpus.saturating_sub(2).max(2))
+        .unwrap_or_else(|| compute_thread_budget(available_cpus).world_workers)
 }
 
 fn load_or_generate_chunk(
@@ -1799,9 +2022,11 @@ fn is_ready_to_mesh_in(
     lod_tree: &LodTree,
     chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
     in_flight_mesh: &HashMap<ChunkCoord, u64>,
+    unlit_l0: &HashSet<ChunkCoord>,
     coord: ChunkCoord,
 ) -> bool {
     if in_flight_mesh.contains_key(&coord)
+        || unlit_l0.contains(&coord)
         || !chunks.contains_key(&coord)
         || !lod_tree.contains_l0(coord)
     {
@@ -1816,7 +2041,8 @@ fn is_ready_to_mesh_in(
                 let Some(nb) = coord.offset(dx, dy, dz) else {
                     continue;
                 };
-                if lod_tree.contains_l0(nb) && !chunks.contains_key(&nb) {
+                if lod_tree.contains_l0(nb) && (!chunks.contains_key(&nb) || unlit_l0.contains(&nb))
+                {
                     return false;
                 }
             }
@@ -1844,15 +2070,22 @@ fn within_radius(center: ChunkCoord, radius: i64, coord: ChunkCoord) -> bool {
     dx.max(dy).max(dz) <= r
 }
 
+/// 若中心块与全部已加载邻块均为相同纯自然均匀体素（无硬方块），或 27 邻域全部满载且均匀值完全一致，则严格零几何。
 #[inline]
-fn can_skip_light_grid(slots: &[Option<Arc<ChunkData>>; 27]) -> bool {
+fn is_guaranteed_empty_l0(slots: &[Option<Arc<ChunkData>>; 27]) -> bool {
     let Some(center) = slots[13].as_deref().and_then(|c| c.uniform_value()) else {
         return false;
     };
-    slots
-        .iter()
-        .flatten()
-        .all(|c| c.uniform_value() == Some(center))
+    if center.block == BlockId(0) {
+        slots
+            .iter()
+            .flatten()
+            .all(|c| c.uniform_value() == Some(center))
+    } else {
+        slots
+            .iter()
+            .all(|slot| slot.as_deref().and_then(ChunkData::uniform_value) == Some(center))
+    }
 }
 
 fn extract_chunk_mesh(
@@ -2313,12 +2546,31 @@ mod tests {
     }
 
     #[test]
-    fn worker_thread_count_reserves_two_cores_unless_env_overrides() {
-        assert_eq!(resolve_worker_threads(None, 16), 14);
-        assert_eq!(resolve_worker_threads(None, 4), 2);
-        assert_eq!(resolve_worker_threads(None, 2), 2);
+    fn thread_budget_scales_without_oversubscription_across_topologies() {
+        for &cpus in &[1_usize, 2, 4, 6, 8, 12, 16, 24, 32, 64] {
+            let b = compute_thread_budget(cpus);
+            assert!(b.bevy_io >= 1 && b.bevy_io <= 2);
+            assert!(b.bevy_async_compute >= 1 && b.bevy_async_compute <= 3);
+            assert!(b.bevy_compute >= 1 && b.bevy_compute <= 8);
+            assert!(b.world_workers >= 1 && b.world_workers <= MAX_WORLD_WORKER_THREADS);
+            if cpus >= 6 {
+                let active_cpu_threads =
+                    2 + b.bevy_async_compute + b.bevy_compute + b.world_workers;
+                assert!(
+                    active_cpu_threads <= cpus,
+                    "cpus={cpus} 时活跃计算线程({active_cpu_threads})不得超额订阅"
+                );
+            }
+        }
+        assert_eq!(
+            resolve_worker_threads(None, 16),
+            compute_thread_budget(16).world_workers
+        );
         assert_eq!(resolve_worker_threads(Some("6"), 16), 6);
-        assert_eq!(resolve_worker_threads(Some("0"), 16), 14);
+        assert_eq!(
+            resolve_worker_threads(Some("0"), 16),
+            compute_thread_budget(16).world_workers
+        );
     }
 
     #[test]
@@ -2523,33 +2775,117 @@ mod tests {
     }
 
     #[test]
-    fn interactive_poll_caps_light_flush_budget_while_wait_until_idle_drains_all() {
+    fn interactive_poll_respects_time_budget_and_gates_unlit_chunks() {
         let content = ContentRegistry::builtin_core_arc();
         let generator = TerrainGenerator::new(TerrainConfig::default());
         let mut streamer =
-            WorldStreamer::new(generator, m1_config(14, 0)).with_content(Arc::clone(&content));
-        for i in 0..40_i64 {
+            WorldStreamer::new(generator, m1_config(8, 0)).with_content(Arc::clone(&content));
+        for i in 0..20_i64 {
             let coord = ChunkCoord::new(i, 4, 0);
             let air = Arc::new(ChunkData::uniform(voxel::VoxelSample::AIR));
             let summary = ChunkLightSummary::extract(&air, &content);
             streamer.insert_chunk(coord, air);
             if streamer.light.upsert_summary(coord, summary) {
                 streamer.pending_light_dirty.push(coord);
+                streamer.unlit_l0.insert(coord);
             }
         }
-        assert_eq!(streamer.pending_light_dirty.len(), 40);
+        assert_eq!(streamer.pending_light_dirty.len(), 20);
+        assert_eq!(streamer.unlit_l0.len(), 20);
 
+        // 传入 0ns 墙钟预算：严格保证至少推进 1 微批（2 颗种子），且停止后剩余种子留待下帧。
         let mut ev = Vec::new();
-        streamer.poll(&mut ev);
+        streamer.poll_with_budget(&mut ev, Some(Duration::ZERO));
         assert_eq!(
             streamer.pending_light_dirty.len(),
-            40 - INTERACTIVE_LIGHT_SEED_BUDGET
+            20 - LIGHT_MICRO_BATCH_SEEDS
         );
+        assert_eq!(streamer.unlit_l0.len(), 20 - LIGHT_MICRO_BATCH_SEEDS);
         assert!(!streamer.is_idle());
 
+        // wait_until_idle 必须全量排空并清零 unlit_l0。
         streamer.wait_until_idle(&mut ev);
         assert!(streamer.pending_light_dirty.is_empty());
+        assert!(streamer.unlit_l0.is_empty());
         assert!(streamer.is_idle());
+    }
+
+    #[test]
+    fn unlit_chunk_waits_for_light_and_uniform_empty_short_circuits_without_worker() {
+        let content = ContentRegistry::builtin_core_arc();
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut streamer =
+            WorldStreamer::new(generator, m1_config(8, 0)).with_content(Arc::clone(&content));
+        let origin = ChunkCoord::new(0, 8, 0);
+        streamer.update_focus(origin, 0);
+        streamer.pending_gen.clear();
+        streamer.in_flight_gen.clear();
+
+        let air = Arc::new(ChunkData::uniform(voxel::VoxelSample::AIR));
+        let summary = ChunkLightSummary::extract(&air, &content);
+        streamer.insert_chunk(origin, air);
+        assert!(streamer.light.upsert_summary(origin, summary));
+        streamer.pending_light_dirty.push(origin);
+        streamer.unlit_l0.insert(origin);
+        streamer.enqueue_mesh(origin);
+
+        // 未完成初始光照前必须停留在 needs_mesh，绝不抢跑进 ready_mesh 或 in_flight_mesh。
+        assert!(streamer.needs_mesh.contains(&origin));
+        assert!(!streamer.ready_mesh.contains(&origin));
+        assert!(streamer.in_flight_mesh.is_empty());
+
+        // 光照求解完成后，全均匀空气块应直接主线程 O(1) 短路交付，不占用 Rayon in_flight_mesh 槽位。
+        let mut ev = Vec::new();
+        streamer.flush_pending_light(None);
+        assert!(streamer.unlit_l0.is_empty());
+        assert!(streamer.ready_mesh.contains(&origin));
+        let _ = streamer.dispatch_pending(&mut ev);
+        assert!(
+            streamer.in_flight_mesh.is_empty(),
+            "全均匀空块不得派发到 Rayon 线程池"
+        );
+        assert!(streamer.is_delivered(LodCoord::l0(origin)));
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, WorldEvent::MeshReady { coord, geometry } if *coord == LodCoord::l0(origin) && geometry.is_empty()))
+        );
+    }
+
+    #[test]
+    fn dirty_neighbor_during_in_flight_mesh_requeues_instead_of_dropping() {
+        let content = ContentRegistry::builtin_core_arc();
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut streamer =
+            WorldStreamer::new(generator, m1_config(8, 0)).with_content(Arc::clone(&content));
+        let origin = ChunkCoord::new(0, 0, 0);
+        streamer.update_focus(origin, 0);
+        streamer.pending_gen.clear();
+        streamer.in_flight_gen.clear();
+
+        let chunk = Arc::new(generator.generate_chunk(origin));
+        let summary = ChunkLightSummary::extract(&chunk, &content);
+        streamer.insert_chunk(origin, chunk);
+        let _ = streamer.light.upsert_summary(origin, summary);
+        let _ = streamer.light.relight_dirty(&[origin]);
+
+        // 模拟 origin 正在后台构网时收到脏标。
+        streamer.in_flight_mesh.insert(origin, 42);
+        streamer.mark_mesh_dirty(origin);
+        assert!(streamer.dirty_in_flight_mesh.contains(&origin));
+
+        // 过期构建完成包到达时必须丢弃旧几何并重新排入 ready_mesh。
+        let mut ev = Vec::new();
+        let _ = streamer.handle_done(
+            WorkerDone::Mesh {
+                coord: origin,
+                ticket: 42,
+                geometry: None,
+            },
+            &mut ev,
+        );
+        assert!(ev.is_empty(), "脏掉的在途构网结果不得交付给渲染层");
+        assert!(!streamer.dirty_in_flight_mesh.contains(&origin));
+        assert!(streamer.ready_mesh.contains(&origin));
     }
 
     #[test]
