@@ -870,6 +870,70 @@ mod tests {
     }
 
     #[test]
+    fn repro_command_roundtrips_through_real_cli_parser_and_preserves_chunk_coord() {
+        use crate::diagnostics::format_repro_command;
+
+        let cases = [
+            // 原点负侧 4mm 临界位置必须保持落在 L0 区块 x = -1，不得被舍入为 0.00 跳到 x = 0。
+            (
+                0xbb1c_8d64_c617_31ce_u64,
+                [-0.004_f64, 6.64, -0.004],
+                [-2.15_f32, -0.37],
+                ViewConfig {
+                    radius_chunks: 8,
+                    lod_max: 4,
+                    lod_quality: LodQuality::Medium,
+                },
+                100_u32,
+                AntiAliasing::Smaa,
+                voxel::ChunkCoord::new(-1, 0, -1),
+            ),
+            // 远距坐标与非默认画质档位。
+            (
+                0x0123_4567_89ab_cdef_u64,
+                [-168.9647_f64, 5.1249, 6.8169],
+                [-214.481_f32, -0.135],
+                ViewConfig {
+                    radius_chunks: 6,
+                    lod_max: 3,
+                    lod_quality: LodQuality::High,
+                },
+                75_u32,
+                AntiAliasing::Taa,
+                voxel::ChunkCoord::new(-11, 0, 0),
+            ),
+        ];
+
+        for (seed, pos, yaw_pitch, view_cfg, scale_pct, aa, expected_chunk) in cases {
+            let cmd = format_repro_command(seed, pos, yaw_pitch, view_cfg, scale_pct, aa.cli_tag());
+            let tokens: Vec<&str> = cmd.split_whitespace().skip(1).collect();
+            let parsed = parse_args_from(tokens)
+                .expect("导出命令必须能被真实 CLI 解析器接收")
+                .expect("导出命令不应触发 --help");
+            assert_eq!(parsed.seed, Some(seed));
+            assert_eq!(parsed.lod_max, Some(view_cfg.lod_max));
+            assert_eq!(parsed.lod_quality, Some(view_cfg.lod_quality));
+            assert_eq!(parsed.radius_chunks, view_cfg.radius_chunks);
+            assert_eq!(parsed.anti_aliasing, Some(aa));
+
+            let pose = parsed.repro_pose.expect("repro_pose 必须解析成功");
+            let cam_state = CameraState::from_pose(true, pose.pos, pose.yaw, pose.pitch);
+            let local_pos = Vec3::new(
+                pose.pos[0] - cam_state.anchor.x as f32 * crate::mesh_pack::CHUNK_SIZE_METERS,
+                pose.pos[1] - cam_state.anchor.y as f32 * crate::mesh_pack::CHUNK_SIZE_METERS,
+                pose.pos[2] - cam_state.anchor.z as f32 * crate::mesh_pack::CHUNK_SIZE_METERS,
+            );
+            assert_eq!(
+                cam_state.chunk_coord(local_pos),
+                expected_chunk,
+                "复现命令落点必须保持原 L0 区块: cmd={cmd}"
+            );
+            assert!((pose.yaw - yaw_pitch[0]).abs() < 1e-3);
+            assert!((pose.pitch - yaw_pitch[1]).abs() < 1e-3);
+        }
+    }
+
+    #[test]
     fn cli_overrides_settings_toml_over_defaults() {
         let disk = UserSettings {
             display_mode: DisplayMode::Borderless,

@@ -136,7 +136,6 @@ struct HudSources<'w, 's> {
 #[derive(Resource)]
 struct HudState {
     timer: Timer,
-    ema_ms: f64,
     visible: bool,
     force_refresh: bool,
 }
@@ -145,7 +144,6 @@ impl HudState {
     fn new(enabled: bool) -> Self {
         Self {
             timer: Timer::from_seconds(HUD_REFRESH_INTERVAL_SECS, TimerMode::Repeating),
-            ema_ms: 8.0,
             visible: enabled,
             force_refresh: enabled,
         }
@@ -902,12 +900,7 @@ fn update_hud(
         toast_text.0.push_str(msg);
     }
 
-    // 2. 更新 EMA 帧耗与 F3 纯两态切换。
-    let dt_ms = f64::from(time.delta_secs()) * 1000.0;
-    if dt_ms > 0.0 {
-        hud.ema_ms = hud.ema_ms * 0.9 + dt_ms * 0.1;
-    }
-
+    // 2. F3 纯两态切换（帧耗 EMA 统一由 FrameDiagnostics 基于 Time<Real> 维护）。
     if sources.keys.just_pressed(KeyCode::F3) {
         hud.visible = !hud.visible;
         **panel_vis = if hud.visible {
@@ -932,7 +925,11 @@ fn update_hud(
         return;
     }
 
-    hud.timer.tick(time.delta());
+    let real_delta = sources
+        .real_time
+        .as_deref()
+        .map_or_else(|| time.delta(), Time::delta);
+    hud.timer.tick(real_delta);
     if !hud.force_refresh && !hud.timer.just_finished() {
         return;
     }
@@ -985,8 +982,12 @@ fn update_hud(
         .as_deref()
         .map_or(("Day", 0.50), |t| (t.mode.label(), t.phase));
 
+    let ema_ms = sources
+        .diagnostics
+        .as_deref()
+        .map_or(8.0, FrameDiagnostics::ema_ms);
     let (fps_num, fps_meta, fps_color) =
-        format_fps_hero(hud.ema_ms, perf.p99_ms, three_d_disabled, paused_3d_ema_ms);
+        format_fps_hero(ema_ms, perf.p99_ms, three_d_disabled, paused_3d_ema_ms);
     let cpu_stream_total = queues.stream_view_ms + queues.stream_poll_ms + queues.pack_install_ms;
     let cpu_stream_color = if cpu_stream_total >= 4.0 {
         COLOR_BAD
