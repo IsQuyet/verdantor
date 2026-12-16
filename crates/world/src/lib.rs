@@ -35,7 +35,10 @@ pub use inventory::{
     DEFAULT_INVENTORY_HEIGHT, DEFAULT_INVENTORY_WIDTH, ItemInstance, MoveOutcome, PlayMode,
     PlayerProfile, SpatialInventory, load_player_profile, rotated_dims, save_player_profile,
 };
-pub use lighting::{ChunkLight, ChunkLightSummary, LIGHT_EDGE, LightWorld, OpaqueMask};
+pub use lighting::{
+    ChunkLight, ChunkLightSummary, LIGHT_EDGE, LightChunkUpdate, LightTileData, LightWorld,
+    OpaqueMask,
+};
 pub use lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL};
 pub use lod_tree::{LodCutDiff, LodQuality, LodTree, LodViewParams};
 pub use placement::{

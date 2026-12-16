@@ -15,6 +15,7 @@ use world::{
 
 use crate::camera::{CameraState, ClientStep, FlyCamera};
 use crate::inventory_ui::PlayerInventory;
+use crate::light_volume::LightVolumeState;
 use crate::material::SharedTerrainMaterial;
 use crate::menu::PauseMenuState;
 use crate::player::{MoveMode, PlayerState};
@@ -388,6 +389,7 @@ fn handle_editing(
     mut meshes: ResMut<Assets<Mesh>>,
     mut streamer_host: NonSendMut<StreamerHost>,
     mut sync: ResMut<WorldSyncState>,
+    mut light_volume: Option<ResMut<LightVolumeState>>,
     mut edit_state: ResMut<EditState>,
     mut ui: EditUi,
     mut gizmos: Gizmos,
@@ -601,6 +603,11 @@ fn handle_editing(
                     .dock
                     .auto_bind_default(&mat.id, None, &reg);
             }
+            sync.apply_edit_lights_immediately(
+                &outcome.updated_lights,
+                &mut commands,
+                light_volume.as_deref_mut(),
+            );
             sync.apply_edit_meshes_immediately(
                 streamer,
                 &outcome.updated_meshes,
@@ -629,6 +636,11 @@ fn handle_editing(
         );
         edit_state.sculpt_cooldown_secs = SCULPT_COOLDOWN_SECS;
         if outcome.modified_voxels > 0 {
+            sync.apply_edit_lights_immediately(
+                &outcome.edit_outcome.updated_lights,
+                &mut commands,
+                light_volume.as_deref_mut(),
+            );
             sync.apply_edit_meshes_immediately(
                 streamer,
                 &outcome.edit_outcome.updated_meshes,
@@ -666,6 +678,11 @@ fn handle_editing(
                 edit_outcome,
                 ..
             } => {
+                sync.apply_edit_lights_immediately(
+                    &edit_outcome.updated_lights,
+                    &mut commands,
+                    light_volume.as_deref_mut(),
+                );
                 sync.apply_edit_meshes_immediately(
                     streamer,
                     &edit_outcome.updated_meshes,

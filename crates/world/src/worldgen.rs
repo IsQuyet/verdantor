@@ -571,6 +571,7 @@ impl TerrainGenerator {
     ) {
         out.vertices.clear();
         out.indices.clear();
+        out.enclosed_underground = false;
         match self.fill_lod_halo_impl(lod, gen_scratch, surf_scratch, false) {
             LodHaloFill::Empty => {}
             LodHaloFill::SunlitSurface => {
@@ -578,9 +579,7 @@ impl TerrainGenerator {
             }
             LodHaloFill::EnclosedUnderground => {
                 surf_scratch.extract_decoded_with_skirt(out, skirt_depth);
-                for v in &mut out.vertices {
-                    v.light[3] = 0;
-                }
+                out.enclosed_underground = true;
             }
         }
     }
@@ -1112,12 +1111,12 @@ mod tests {
             );
             assert!(!geom.is_empty(), "L{level} 地表块应产出非空自然曲面");
             assert!(
-                geom.vertices.iter().any(|v| v.light[3] > 0),
-                "L{level} 地表块应保留非零天光"
+                !geom.enclosed_underground,
+                "L{level} 地表块不应标记为地下封闭零天光块"
             );
         }
 
-        // 完整埋藏于地表以下的未编辑 L1 洞穴块应将顶点天光清零（用于物理免阴影投射）。
+        // 完整埋藏于地表以下的未编辑 L1 洞穴块应标记 enclosed_underground=true（用于物理免阴影投射）。
         let mut found_dark_l1 = false;
         'search: for cy in -4..=-2 {
             for cz in -3..=3 {
@@ -1131,8 +1130,8 @@ mod tests {
                     );
                     if !geom.is_empty() {
                         assert!(
-                            geom.vertices.iter().all(|v| v.light[3] == 0),
-                            "深层地下封闭 L1 洞穴块 ({cx},{cy},{cz}) 所有顶点天光必须为 0"
+                            geom.enclosed_underground,
+                            "深层地下封闭 L1 洞穴块 ({cx},{cy},{cz}) 必须标记 enclosed_underground"
                         );
                         found_dark_l1 = true;
                         break 'search;

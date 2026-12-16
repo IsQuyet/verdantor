@@ -1,8 +1,6 @@
-use voxel::{BlockId, CHUNK_EDGE_USIZE, NaturalId};
-
-use crate::light::DEFAULT_VERTEX_LIGHT;
 use crate::neighborhood::{BLOCK_EDGE, BLOCK_EDGE2, BLOCK_HALO, BLOCK_VOLUME};
 use crate::surface_nets::{SurfaceGeometry, SurfaceVertex};
+use voxel::{BlockId, CHUNK_EDGE_USIZE, NaturalId};
 
 /// 硬方块材质高位标志位，编入 [`SurfaceVertex::materials`] 首槽位以与自然材质共享同一缓冲与单一 `TerrainMaterial`。
 pub const BLOCK_MATERIAL_FLAG: u16 = 0x8000;
@@ -389,28 +387,24 @@ fn emit_quad<const FACE: u8>(
             normal: spec.normal,
             materials,
             weights,
-            light: DEFAULT_VERTEX_LIGHT,
         },
         SurfaceVertex {
             position: p1,
             normal: spec.normal,
             materials,
             weights,
-            light: DEFAULT_VERTEX_LIGHT,
         },
         SurfaceVertex {
             position: p2,
             normal: spec.normal,
             materials,
             weights,
-            light: DEFAULT_VERTEX_LIGHT,
         },
         SurfaceVertex {
             position: p3,
             normal: spec.normal,
             materials,
             weights,
-            light: DEFAULT_VERTEX_LIGHT,
         },
     ]);
     let inds = if spec.flip_winding {

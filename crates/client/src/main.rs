@@ -6,6 +6,7 @@ mod dock_ui;
 mod editing;
 mod hud;
 mod inventory_ui;
+mod light_volume;
 mod material;
 mod menu;
 mod mesh_pack;

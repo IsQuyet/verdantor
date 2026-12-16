@@ -24,12 +24,13 @@ use bevy::tasks::AsyncComputeTaskPool;
 use mesher::SurfaceGeometry;
 use voxel::ChunkCoord;
 use world::{
-    ContentRegistry, LOD_LEVEL_COUNT, LodCoord, LodQuality, LodViewParams, MAX_LOD_LEVEL,
-    StorageStats, StreamerConfig, TerrainConfig, TerrainGenerator, WorldEvent, WorldStats,
-    WorldStorage, WorldStreamer, world_worker_threads,
+    ContentRegistry, LOD_LEVEL_COUNT, LightChunkUpdate, LodCoord, LodQuality, LodViewParams,
+    MAX_LOD_LEVEL, StorageStats, StreamerConfig, TerrainConfig, TerrainGenerator, WorldEvent,
+    WorldStats, WorldStorage, WorldStreamer, world_worker_threads,
 };
 
 use crate::camera::{CameraState, ClientStep, FlyCamera, ViewConfig, should_rebase};
+use crate::light_volume::{LightVolumeState, LightVolumeUniformParams};
 use crate::material::{SharedTerrainMaterial, TerrainMaterial};
 use crate::mesh_pack::{CHUNK_SIZE_METERS, MeshPackScratch, PackedTerrainMesh, pack_terrain_mesh};
 
@@ -311,9 +312,8 @@ impl GpuMeshLru {
 ///
 /// # Why / Purpose
 /// - `level >= 2` 粗块位于 240m 级联阴影覆盖外，不参与阴影投射；
-/// - `has_skylight == false` 表示整块所有顶点的物理天光均为 0（被岩层完全封死的地下洞穴），
-///   受 `terrain.wesl` 的天光门控与物理遮挡双重保证，不可能对任何受日照表面投射太阳阴影；
-///   挖穿洞顶后 `lighting.rs` 当帧刷新 `has_skylight = true` 自动恢复阴影，零高度硬编码。
+/// - `level == 1` 由程序化 `enclosed_underground` 判定，深层封闭地下洞穴免投射；
+/// - `level == 0` 由解耦光照元数据 `l0_skylight` 动态判定，挖穿/封顶当帧原位热切组件而无需重构网。
 #[inline]
 #[must_use]
 const fn chunk_casts_shadow(level: u8, has_skylight: bool) -> bool {
@@ -370,6 +370,8 @@ pub struct WorldSyncState {
     prev_heavy_refinement: bool,
     installed: HashMap<LodCoord, InstalledChunk>,
     installed_by_level: [usize; LOD_LEVEL_COUNT],
+    l0_skylight: HashMap<ChunkCoord, bool>,
+    last_light_vol_params: Option<LightVolumeUniformParams>,
     candidates: Vec<(i128, LodCoord)>,
     pub last_focus: Option<ChunkCoord>,
     pub last_lod_max: Option<u8>,
@@ -510,6 +512,8 @@ impl WorldSyncState {
             prev_heavy_refinement: false,
             installed: HashMap::new(),
             installed_by_level: [0; LOD_LEVEL_COUNT],
+            l0_skylight: HashMap::new(),
+            last_light_vol_params: None,
             candidates: Vec::with_capacity(512),
             last_focus: None,
             last_lod_max: None,
@@ -648,6 +652,8 @@ impl WorldSyncState {
         self.pending_despawn_bytes = 0;
         self.prev_heavy_refinement = false;
         self.installed_by_level = [0; LOD_LEVEL_COUNT];
+        self.l0_skylight.clear();
+        self.last_light_vol_params = None;
         self.candidates.clear();
         self.last_focus = None;
         self.last_lod_max = None;
@@ -726,6 +732,10 @@ impl Plugin for WorldSyncPlugin {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "浮动原点重基需要同步相机、区块变换、共享材质与 3D 环形光照体相位参数"
+)]
 fn rebase_world_origin(
     streamer_host: NonSend<StreamerHost>,
     mut state: ResMut<CameraState>,
@@ -733,6 +743,8 @@ fn rebase_world_origin(
     mut chunks: Query<&mut Transform, (With<TerrainChunk>, Without<FlyCamera>)>,
     shared_mat: Res<SharedTerrainMaterial>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
+    light_volume: Option<Res<LightVolumeState>>,
+    mut sync: ResMut<WorldSyncState>,
 ) {
     if streamer_host.streamer.is_none() {
         return;
@@ -761,6 +773,13 @@ fn rebase_world_origin(
             next_anchor.z as f32 * CHUNK_SIZE_METERS,
             debug_w,
         );
+        if let Some(lv) = light_volume.as_deref() {
+            let params = lv.uniform_params(next_anchor);
+            mat.extension.uniform.light_vol_center_local = params.center_local;
+            mat.extension.uniform.light_vol_half_extents = params.half_extents;
+            mat.extension.uniform.light_vol_anchor_wrap = params.anchor_wrap;
+            sync.last_light_vol_params = Some(params);
+        }
     }
 }
 
@@ -770,11 +789,13 @@ struct StreamingEnv<'w, 's> {
     view_config: Res<'w, ViewConfig>,
     camera: Single<'w, 's, (&'static Transform, &'static Projection), With<FlyCamera>>,
     shared_mat: Res<'w, SharedTerrainMaterial>,
+    materials: Option<ResMut<'w, Assets<TerrainMaterial>>>,
+    light_volume: Option<ResMut<'w, LightVolumeState>>,
 }
 
 fn drive_world_streaming(
     mut commands: Commands,
-    env: StreamingEnv,
+    mut env: StreamingEnv,
     mut meshes: ResMut<Assets<Mesh>>,
     mut streamer_host: NonSendMut<StreamerHost>,
     mut sync: ResMut<WorldSyncState>,
@@ -833,8 +854,37 @@ fn drive_world_streaming(
     sync.last_storage_stats = streamer.storage_stats();
     sync.streamer_idle = streamer.is_idle();
 
+    if let Some(lv) = env.light_volume.as_deref_mut() {
+        lv.sync_window(focus, streamer);
+        let params = lv.uniform_params(env.camera_state.anchor);
+        if sync.last_light_vol_params != Some(params) {
+            if let Some(materials) = env.materials.as_deref_mut()
+                && let Some(mut mat) = materials.get_mut(&env.shared_mat.0)
+            {
+                mat.extension.uniform.light_vol_center_local = params.center_local;
+                mat.extension.uniform.light_vol_half_extents = params.half_extents;
+                mat.extension.uniform.light_vol_anchor_wrap = params.anchor_wrap;
+            }
+            sync.last_light_vol_params = Some(params);
+        }
+    }
+
     for ev in events.drain(..) {
-        sync.apply_world_event(ev);
+        match ev {
+            WorldEvent::LightUpdated(tile) => {
+                sync.apply_light_tile_state(&tile, &mut commands, env.light_volume.as_deref_mut());
+            }
+            WorldEvent::LightUnloaded(coord) => {
+                sync.l0_skylight.remove(&coord);
+                if let Some(lv) = env.light_volume.as_deref_mut() {
+                    lv.apply_light_unload(coord);
+                }
+            }
+            other => sync.apply_world_event(other),
+        }
+    }
+    if let Some(lv) = env.light_volume.as_deref_mut() {
+        lv.flush_to_render_queue();
     }
     sync.events = events;
     let after_poll = Instant::now();
@@ -1021,7 +1071,75 @@ impl WorldSyncState {
                     }
                 }
             }
+            WorldEvent::LightUpdated(tile) => {
+                self.l0_skylight.insert(tile.coord, tile.has_skylight);
+            }
+            WorldEvent::LightUnloaded(coord) => {
+                self.l0_skylight.remove(&coord);
+            }
         }
+    }
+
+    /// 接收单块光照更新：同步至 GPU 3D 环形光照体，并按物理天光有无原位切换已安装 L0 实体的 `NotShadowCaster`。
+    pub(crate) fn apply_light_tile_state(
+        &mut self,
+        tile: &LightChunkUpdate,
+        commands: &mut Commands,
+        light_volume: Option<&mut LightVolumeState>,
+    ) {
+        self.l0_skylight.insert(tile.coord, tile.has_skylight);
+        if let Some(lv) = light_volume {
+            lv.apply_light_update(tile);
+        }
+        let lod = LodCoord::l0(tile.coord);
+        let casts_shadow = chunk_casts_shadow(0, tile.has_skylight);
+        if let Some(chunk) = self.installed.get_mut(&lod)
+            && chunk.casts_shadow != casts_shadow
+        {
+            let mut ent = commands.entity(chunk.entity);
+            if casts_shadow {
+                ent.remove::<NotShadowCaster>();
+            } else {
+                ent.insert(NotShadowCaster);
+            }
+            chunk.casts_shadow = casts_shadow;
+        }
+        if let Some(chunk) = self.superseded.get_mut(&lod)
+            && chunk.casts_shadow != casts_shadow
+        {
+            let mut ent = commands.entity(chunk.entity);
+            if casts_shadow {
+                ent.remove::<NotShadowCaster>();
+            } else {
+                ent.insert(NotShadowCaster);
+            }
+            chunk.casts_shadow = casts_shadow;
+        }
+    }
+
+    /// 当帧同步提交本地编辑产生的全部光照切片更新并立刻推入渲染线程队列（1 帧内生效）。
+    pub(crate) fn apply_edit_lights_immediately(
+        &mut self,
+        lights: &[LightChunkUpdate],
+        commands: &mut Commands,
+        mut light_volume: Option<&mut LightVolumeState>,
+    ) {
+        for tile in lights {
+            self.apply_light_tile_state(tile, commands, light_volume.as_deref_mut());
+        }
+        if let Some(lv) = light_volume {
+            lv.flush_to_render_queue();
+        }
+    }
+
+    #[inline]
+    fn resolve_chunk_casts_shadow(&self, coord: LodCoord, enclosed_underground: bool) -> bool {
+        let has_skylight = if coord.level == 0 {
+            self.l0_skylight.get(&coord.coord).copied().unwrap_or(true)
+        } else {
+            !enclosed_underground
+        };
+        chunk_casts_shadow(coord.level, has_skylight)
     }
 
     fn apply_pack_done(&mut self, done: PackDone) {
@@ -1353,7 +1471,7 @@ impl WorldSyncState {
             packed.aabb,
             Transform::from_translation(translation).with_scale(Vec3::splat(scale)),
         ));
-        let casts_shadow = chunk_casts_shadow(level, packed.has_skylight);
+        let casts_shadow = self.resolve_chunk_casts_shadow(coord, packed.enclosed_underground);
         if !casts_shadow {
             entity_cmds.insert(NotShadowCaster);
         }
@@ -1580,7 +1698,7 @@ impl WorldSyncState {
             self.subtract_installed_stats(coord, &prev);
             meshes.remove(&prev.mesh);
             let handle = meshes.add(packed.mesh);
-            let casts_shadow = chunk_casts_shadow(coord.level, packed.has_skylight);
+            let casts_shadow = self.resolve_chunk_casts_shadow(coord, packed.enclosed_underground);
             let mut ent = commands.entity(prev.entity);
             ent.insert((Mesh3d(handle.clone()), packed.aabb));
             if casts_shadow != prev.casts_shadow {
@@ -2025,11 +2143,11 @@ mod tests {
             normal: [0.0, 1.0, 0.0],
             materials: [NaturalId(1), NaturalId(0), NaturalId(0), NaturalId(0)],
             weights: [1.0, 0.0, 0.0, 0.0],
-            light: mesher::DEFAULT_VERTEX_LIGHT,
         };
         Arc::new(SurfaceGeometry {
             vertices: vec![v([0.0, 0.0, 0.0]), v([1.0, 0.0, 0.0]), v([0.0, 0.0, 1.0])],
             indices: vec![0, 1, 2],
+            enclosed_underground: false,
         })
     }
 
@@ -2231,7 +2349,6 @@ mod tests {
             normal: [0.0, 1.0, 0.0],
             materials: [NaturalId(1), NaturalId(0), NaturalId(0), NaturalId(0)],
             weights: [1.0, 0.0, 0.0, 0.0],
-            light: mesher::DEFAULT_VERTEX_LIGHT,
         };
         let edited_geom = Arc::new(SurfaceGeometry {
             vertices: vec![
@@ -2241,6 +2358,7 @@ mod tests {
                 v([0.0, 0.0, 1.0]),
             ],
             indices: vec![0, 1, 2, 0, 2, 3],
+            enclosed_underground: false,
         });
 
         let mut state: SystemState<(Commands, ResMut<Assets<Mesh>>)> = SystemState::new(&mut world);
@@ -2501,31 +2619,13 @@ mod tests {
         let mat = SharedTerrainMaterial(Handle::default());
         let mut sync = WorldSyncState::new(true);
 
-        let make_geom = |sky: u8| -> Arc<SurfaceGeometry> {
-            let v = |pos: [f32; 3]| SurfaceVertex {
-                position: pos,
-                normal: [0.0, 1.0, 0.0],
-                materials: [NaturalId(1), NaturalId(0), NaturalId(0), NaturalId(0)],
-                weights: [1.0, 0.0, 0.0, 0.0],
-                light: [0, 0, 0, sky],
-            };
-            Arc::new(SurfaceGeometry {
-                vertices: vec![v([0.0, 0.0, 0.0]), v([1.0, 0.0, 0.0]), v([0.0, 0.0, 1.0])],
-                indices: vec![0, 1, 2],
-            })
-        };
-
-        let mut scratch = MeshPackScratch::default();
-        let dark_packed = pack_terrain_mesh(&make_geom(0), &mut scratch).unwrap();
-        assert!(!dark_packed.has_skylight);
-        let lit_packed = pack_terrain_mesh(&make_geom(9), &mut scratch).unwrap();
-        assert!(lit_packed.has_skylight);
-
-        let coord = LodCoord::l0(ChunkCoord::new(0, -3, 0));
+        let dark_coord = ChunkCoord::new(0, -3, 0);
+        let coord = LodCoord::l0(dark_coord);
+        sync.l0_skylight.insert(dark_coord, false);
         sync.insert_pending_install(
             coord,
             PendingInstallItem::Fresh {
-                packed: Box::new(dark_packed),
+                packed: Box::new(sample_packed()),
                 source_geom: Weak::new(),
             },
         );
@@ -2536,47 +2636,66 @@ mod tests {
             "零天光地下 L0 块必须挂 NotShadowCaster"
         );
 
-        // 模拟玩家挖穿洞顶后天光进入（原位替换网格应立刻移除 NotShadowCaster）。
+        // 模拟玩家挖穿洞顶后天光进入：仅通过解耦光照切片更新即可原位移除 NotShadowCaster，无需重建网格。
+        let lit_tile = LightChunkUpdate {
+            coord: dark_coord,
+            has_skylight: true,
+            data: world::LightTileData::Uniform {
+                rgba: [0, 0, 0, 153],
+                valid: 255,
+            },
+        };
         {
-            let mut state: SystemState<(Commands, ResMut<Assets<Mesh>>)> =
-                SystemState::new(&mut world);
-            let (mut commands, mut meshes) = state.get_mut(&mut world).unwrap();
-            sync.replace_or_install_immediate(
-                &mut commands,
-                &mut meshes,
-                &mat,
-                ChunkCoord::default(),
-                coord,
-                lit_packed,
-                Weak::new(),
-            );
+            let mut state: SystemState<Commands> = SystemState::new(&mut world);
+            let mut commands = state.get_mut(&mut world).unwrap();
+            sync.apply_light_tile_state(&lit_tile, &mut commands, None);
             state.apply(&mut world);
         }
         assert!(
             !world.entity(entity).contains::<NotShadowCaster>(),
-            "受天光照射后原位更新必须立即移除 NotShadowCaster"
+            "受天光照射后光照元数据更新必须立即原位移除 NotShadowCaster"
         );
 
-        // 再次封顶至零天光后，原位替换应重新挂回 NotShadowCaster。
-        let dark_again = pack_terrain_mesh(&make_geom(0), &mut scratch).unwrap();
+        // 再次封顶至零天光后，仅通过光照切片即可恢复 NotShadowCaster。
+        let dark_tile = LightChunkUpdate {
+            coord: dark_coord,
+            has_skylight: false,
+            data: world::LightTileData::Uniform {
+                rgba: [0, 0, 0, 0],
+                valid: 0,
+            },
+        };
         {
-            let mut state: SystemState<(Commands, ResMut<Assets<Mesh>>)> =
-                SystemState::new(&mut world);
-            let (mut commands, mut meshes) = state.get_mut(&mut world).unwrap();
-            sync.replace_or_install_immediate(
-                &mut commands,
-                &mut meshes,
-                &mat,
-                ChunkCoord::default(),
-                coord,
-                dark_again,
-                Weak::new(),
-            );
+            let mut state: SystemState<Commands> = SystemState::new(&mut world);
+            let mut commands = state.get_mut(&mut world).unwrap();
+            sync.apply_light_tile_state(&dark_tile, &mut commands, None);
             state.apply(&mut world);
         }
         assert!(
             world.entity(entity).contains::<NotShadowCaster>(),
             "重新封闭为零天光后必须恢复 NotShadowCaster"
+        );
+
+        // L1 地下封闭洞穴块同样直接凭 enclosed_underground 免投射太阳阴影。
+        let l1_coord = LodCoord::new(1, ChunkCoord::new(0, -2, 0));
+        let mut l1_geom = (*sample_geometry()).clone();
+        l1_geom.enclosed_underground = true;
+        let mut scratch = MeshPackScratch::default();
+        let l1_packed = pack_terrain_mesh(&l1_geom, &mut scratch).unwrap();
+        assert!(l1_packed.enclosed_underground);
+        sync.insert_pending_install(
+            l1_coord,
+            PendingInstallItem::Fresh {
+                packed: Box::new(l1_packed),
+                source_geom: Weak::new(),
+            },
+        );
+        step_ecs(&mut world, &mut sync, &mat);
+        assert!(
+            world
+                .entity(sync.installed[&l1_coord].entity)
+                .contains::<NotShadowCaster>(),
+            "L1 地下封闭洞穴块必须挂 NotShadowCaster"
         );
     }
 
@@ -2722,7 +2841,6 @@ mod tests {
             normal: [0.0, 1.0, 0.0],
             materials: [NaturalId(1), NaturalId(0), NaturalId(0), NaturalId(0)],
             weights: [1.0, 0.0, 0.0, 0.0],
-            light: mesher::DEFAULT_VERTEX_LIGHT,
         };
         let edited_c0 = Arc::new(SurfaceGeometry {
             vertices: vec![
@@ -2732,6 +2850,7 @@ mod tests {
                 v([1.0, 0.0, 1.0]),
             ],
             indices: vec![0, 1, 2, 1, 3, 2],
+            enclosed_underground: false,
         });
         {
             let mut state: SystemState<(Commands, ResMut<Assets<Mesh>>)> =

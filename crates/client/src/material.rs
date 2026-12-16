@@ -17,6 +17,9 @@ use voxel::ChunkCoord;
 use voxel::{BlockId, NaturalId};
 use world::ContentRegistry;
 
+use crate::light_volume::{
+    LightVolumeUniformParams, build_light_volume_images, init_light_volume_resources,
+};
 use crate::mesh_pack::{
     ATTRIBUTE_MAT_IDS, ATTRIBUTE_MAT_WEIGHTS, ATTRIBUTE_PACKED_NORMAL, ATTRIBUTE_PACKED_POS,
 };
@@ -60,12 +63,24 @@ pub(crate) fn refresh_terrain_material(
     let albedo = mat.extension.albedo_array.clone();
     let normal = mat.extension.normal_array.clone();
     let orm = mat.extension.orm_array.clone();
-    let mut ext =
-        TerrainExtension::from_registry_with_atlas(registry, atlas_slots, albedo, normal, orm);
+    let light_volume = mat.extension.light_volume.clone();
+    let light_valid_volume = mat.extension.light_valid_volume.clone();
+    let mut ext = TerrainExtension::from_registry_with_atlas(
+        registry,
+        atlas_slots,
+        albedo,
+        normal,
+        orm,
+        light_volume,
+        light_valid_volume,
+    );
     ext.uniform.world_offset = world_offset_vec4(anchor);
     ext.uniform.world_offset.w = mat.extension.uniform.world_offset.w;
     ext.uniform.sky_ambient_color = mat.extension.uniform.sky_ambient_color;
     ext.uniform.cave_ambient_color = mat.extension.uniform.cave_ambient_color;
+    ext.uniform.light_vol_center_local = mat.extension.uniform.light_vol_center_local;
+    ext.uniform.light_vol_half_extents = mat.extension.uniform.light_vol_half_extents;
+    ext.uniform.light_vol_anchor_wrap = mat.extension.uniform.light_vol_anchor_wrap;
     mat.extension = ext;
 }
 
@@ -90,14 +105,24 @@ pub struct TerrainUniform {
     pub sky_ambient_color: Vec4,
     /// `rgb = 深洞穴极暗底轮廓光`，`w = 静态方块光增强系数`。
     pub cave_ambient_color: Vec4,
+    /// `xyz = GPU 3D 环形光照体中心相对当前浮动原点的局部米制坐标`。
+    pub light_vol_center_local: Vec4,
+    /// `xyz = GPU 3D 环形光照体半尺寸（米）`。
+    pub light_vol_half_extents: Vec4,
+    /// `xyz = 浮动原点相对环形光照体周期的相位偏移（米）`。
+    pub light_vol_anchor_wrap: Vec4,
 }
 
 impl Default for TerrainUniform {
     fn default() -> Self {
+        let lv = LightVolumeUniformParams::default();
         Self {
             world_offset: Vec4::ZERO,
             sky_ambient_color: DAY_SKY_AMBIENT,
             cave_ambient_color: DAY_CAVE_AMBIENT,
+            light_vol_center_local: lv.center_local,
+            light_vol_half_extents: lv.half_extents,
+            light_vol_anchor_wrap: lv.anchor_wrap,
         }
     }
 }
@@ -193,7 +218,7 @@ impl MaterialSlotMap {
     }
 }
 
-/// 统一物质 PBR 地形材质扩展：世界锚点偏移 + 统一参数查找表 + ID 槽位映射 + 三套 `Texture2DArray`。
+/// 统一物质 PBR 地形材质扩展：世界锚点偏移 + 统一参数查找表 + ID 槽位映射 + 三套 `Texture2DArray` + 3D 环形光照体。
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
 pub struct TerrainExtension {
     #[uniform(100)]
@@ -209,6 +234,11 @@ pub struct TerrainExtension {
     pub normal_array: Handle<Image>,
     #[texture(107, dimension = "2d_array")]
     pub orm_array: Handle<Image>,
+    #[texture(108, dimension = "3d")]
+    #[sampler(109)]
+    pub light_volume: Handle<Image>,
+    #[texture(110, dimension = "3d")]
+    pub light_valid_volume: Handle<Image>,
 }
 
 impl TerrainExtension {
@@ -222,10 +252,12 @@ impl TerrainExtension {
             Handle::default(),
             Handle::default(),
             Handle::default(),
+            Handle::default(),
+            Handle::default(),
         )
     }
 
-    /// 从已绑定世界调色板的 [`ContentRegistry`] 与 `pbr_atlas` 层分配结果一次性烘焙 GPU 材质查找表。
+    /// 从已绑定世界调色板的 [`ContentRegistry`]、`pbr_atlas` 层分配结果与 3D 环形光照体句柄烘焙 GPU 材质扩展。
     #[must_use]
     pub fn from_registry_with_atlas(
         registry: &ContentRegistry,
@@ -233,6 +265,8 @@ impl TerrainExtension {
         albedo_array: Handle<Image>,
         normal_array: Handle<Image>,
         orm_array: Handle<Image>,
+        light_volume: Handle<Image>,
+        light_valid_volume: Handle<Image>,
     ) -> Self {
         let mut materials = MaterialTable::default();
         let mut slot_map = MaterialSlotMap::default();
@@ -271,6 +305,8 @@ impl TerrainExtension {
             albedo_array,
             normal_array,
             orm_array,
+            light_volume,
+            light_valid_volume,
         }
     }
 }
@@ -364,14 +400,18 @@ impl Plugin for TerrainPlugin {
         );
         let atlas_stats = atlas.stats;
         let atlas_slots = atlas.slots;
-        let (albedo_handle, normal_handle, orm_handle) = {
+        let (light_img, valid_img) = build_light_volume_images();
+        let (albedo_handle, normal_handle, orm_handle, light_handle, valid_handle) = {
             let mut images = app.world_mut().resource_mut::<Assets<Image>>();
             (
                 images.add(atlas.albedo_array),
                 images.add(atlas.normal_array),
                 images.add(atlas.orm_array),
+                images.add(light_img),
+                images.add(valid_img),
             )
         };
+        init_light_volume_resources(app, light_handle.clone(), valid_handle.clone());
 
         let extension = TerrainExtension::from_registry_with_atlas(
             &self.content,
@@ -379,6 +419,8 @@ impl Plugin for TerrainPlugin {
             albedo_handle,
             normal_handle,
             orm_handle,
+            light_handle,
+            valid_handle,
         );
         let material = app
             .world_mut()
@@ -405,8 +447,8 @@ mod tests {
 
     #[test]
     fn gpu_material_tables_match_wgsl_16_byte_alignment_and_sizes() {
-        assert_eq!(std::mem::size_of::<TerrainUniform>(), 48);
-        assert_eq!(TerrainUniform::SHADER_SIZE.get(), 48);
+        assert_eq!(std::mem::size_of::<TerrainUniform>(), 96);
+        assert_eq!(TerrainUniform::SHADER_SIZE.get(), 96);
         assert_eq!(TerrainUniform::METADATA.alignment().get(), 16);
 
         assert_eq!(std::mem::size_of::<MaterialGpuParams>(), 32);
