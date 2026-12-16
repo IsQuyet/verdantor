@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
-use bevy::asset::{AssetPath, embedded_path};
+use bevy::asset::{AssetPath, RenderAssetUsages, embedded_path};
 use bevy::material::OpaqueRendererMethod;
 use bevy::mesh::{MeshVertexBufferLayoutRef, VertexAttributeDescriptor};
 use bevy::pbr::{
@@ -8,9 +9,11 @@ use bevy::pbr::{
     MaterialPlugin,
 };
 use bevy::prelude::*;
+use bevy::render::render_resource::encase::StorageBuffer;
 use bevy::render::render_resource::{
     AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
 };
+use bevy::render::storage::ShaderBuffer;
 use bevy::shader::{ShaderDefVal, ShaderRef, load_shader_library};
 use voxel::ChunkCoord;
 #[cfg(test)]
@@ -35,6 +38,92 @@ pub type TerrainMaterial = ExtendedMaterial<StandardMaterial, TerrainExtension>;
 #[derive(Resource, Clone)]
 pub struct SharedTerrainMaterial(pub Handle<TerrainMaterial>);
 
+/// 供 `TerrainExtension` 绑定的持久 GPU 全局参数缓冲句柄（仅原地 `write_buffer`，永不标脏共享材质）。
+#[derive(Resource, Clone)]
+pub struct SharedTerrainUniformBuffer(pub Handle<ShaderBuffer>);
+
+/// 主世界单一权威动态地形渲染全局参数（昼夜环境光、浮动原点、3D 光照体窗口与 F4 调试通道）。
+///
+/// 各子系统仅修改本资源，由 `PostUpdate` 中的 [`flush_terrain_globals_system`] 合并去重并原地写入
+/// [`SharedTerrainUniformBuffer`]，避免调用 `Assets<TerrainMaterial>::get_mut` 触发全地形数千实体重特化。
+#[derive(Resource, Debug, Clone, PartialEq, Default)]
+pub struct TerrainGlobals {
+    pub uniform: TerrainUniform,
+}
+
+impl TerrainGlobals {
+    /// 更新浮动原点世界偏移（保留 `w` 通道的 F4 调试视图模式）。
+    #[inline]
+    pub fn set_world_offset(&mut self, anchor: ChunkCoord) {
+        let debug_w = self.uniform.world_offset.w;
+        self.uniform.world_offset = world_offset_vec4(anchor);
+        self.uniform.world_offset.w = debug_w;
+    }
+
+    /// 更新昼夜天空与洞穴环境光参数。
+    #[inline]
+    pub fn set_ambient(&mut self, sky: Vec4, cave: Vec4) {
+        self.uniform.sky_ambient_color = sky;
+        self.uniform.cave_ambient_color = cave;
+    }
+
+    /// 更新 3D 环形光照体窗口相对当前浮动原点的相位参数。
+    #[inline]
+    pub fn set_light_volume(&mut self, params: LightVolumeUniformParams) {
+        self.uniform.light_vol_center_local = params.center_local;
+        self.uniform.light_vol_half_extents = params.half_extents;
+        self.uniform.light_vol_anchor_wrap = params.anchor_wrap;
+    }
+
+    /// 更新 `world_offset.w` 通道的 F4 调试覆盖层模式。
+    #[inline]
+    pub fn set_debug_mode(&mut self, mode: f32) {
+        self.uniform.world_offset.w = mode;
+    }
+}
+
+/// 将 [`TerrainUniform`] 按 WGSL `storage` 布局编码为定长 96 字节缓冲。
+#[must_use]
+pub fn encode_terrain_uniform(uniform: &TerrainUniform) -> Vec<u8> {
+    let mut encoded = StorageBuffer::new(Vec::with_capacity(96));
+    encoded
+        .write(uniform)
+        .expect("TerrainUniform ShaderType encoding should never fail");
+    encoded.into_inner()
+}
+
+/// 构造定长 96 字节、可原地 `write_buffer` 复用的 [`ShaderBuffer`]。
+#[must_use]
+pub fn new_terrain_uniform_buffer(uniform: &TerrainUniform) -> ShaderBuffer {
+    let mut buf = ShaderBuffer::new(
+        encode_terrain_uniform(uniform),
+        RenderAssetUsages::default(),
+    );
+    buf.label = Cow::Borrowed("terrain_globals");
+    buf
+}
+
+/// 在 `PostUpdate` 将变更后的 [`TerrainGlobals`] 原地同步至 [`ShaderBuffer`]（定长 96 B，零 BindGroup 重建）。
+pub(crate) fn flush_terrain_globals_system(
+    globals: Res<TerrainGlobals>,
+    shared_buf: Option<Res<SharedTerrainUniformBuffer>>,
+    mut buffers: Option<ResMut<Assets<ShaderBuffer>>>,
+    mut last_uploaded: Local<Option<TerrainUniform>>,
+) {
+    if *last_uploaded == Some(globals.uniform) {
+        return;
+    }
+    let (Some(shared_buf), Some(buffers)) = (shared_buf.as_deref(), buffers.as_deref_mut()) else {
+        return;
+    };
+    if let Some(mut buf) = buffers.get_mut(&shared_buf.0) {
+        let bytes = encode_terrain_uniform(&globals.uniform);
+        buf.clear();
+        buf.extend_from_slice(&bytes);
+        *last_uploaded = Some(globals.uniform);
+    }
+}
+
 /// 启动期烘焙的基础 PBR 贴图数组槽位分配（按基准 `ContentRegistry` 槽位索引，跨世界只读复用）。
 #[derive(Resource, Clone, Default)]
 pub struct BasePbrAtlasSlots(pub Vec<PbrLayerAssignment>);
@@ -49,39 +138,37 @@ pub(crate) fn world_offset_vec4(anchor: ChunkCoord) -> Vec4 {
     )
 }
 
-/// 按当前世界绑定调色板与世界锚点刷新全局共享 `TerrainMaterial` 查找表（复用启动期贴图数组句柄）。
+/// 按当前世界绑定调色板刷新全局共享 `TerrainMaterial` 查找表，并同步世界锚点偏移。
 pub(crate) fn refresh_terrain_material(
     shared_mat: &SharedTerrainMaterial,
     materials: &mut Assets<TerrainMaterial>,
+    globals: Option<&mut TerrainGlobals>,
     registry: &ContentRegistry,
     atlas_slots: &[PbrLayerAssignment],
     anchor: ChunkCoord,
 ) {
+    if let Some(globals) = globals {
+        globals.set_world_offset(anchor);
+    }
     let Some(mut mat) = materials.get_mut(&shared_mat.0) else {
         return;
     };
+    let uniform = mat.extension.uniform.clone();
     let albedo = mat.extension.albedo_array.clone();
     let normal = mat.extension.normal_array.clone();
     let orm = mat.extension.orm_array.clone();
     let light_volume = mat.extension.light_volume.clone();
     let light_valid_volume = mat.extension.light_valid_volume.clone();
-    let mut ext = TerrainExtension::from_registry_with_atlas(
+    mat.extension = TerrainExtension::from_registry_with_atlas(
         registry,
         atlas_slots,
+        uniform,
         albedo,
         normal,
         orm,
         light_volume,
         light_valid_volume,
     );
-    ext.uniform.world_offset = world_offset_vec4(anchor);
-    ext.uniform.world_offset.w = mat.extension.uniform.world_offset.w;
-    ext.uniform.sky_ambient_color = mat.extension.uniform.sky_ambient_color;
-    ext.uniform.cave_ambient_color = mat.extension.uniform.cave_ambient_color;
-    ext.uniform.light_vol_center_local = mat.extension.uniform.light_vol_center_local;
-    ext.uniform.light_vol_half_extents = mat.extension.uniform.light_vol_half_extents;
-    ext.uniform.light_vol_anchor_wrap = mat.extension.uniform.light_vol_anchor_wrap;
-    mat.extension = ext;
 }
 
 pub(crate) const DAY_SKY_AMBIENT: Vec4 = Vec4::new(0.24, 0.27, 0.32, 1.0);
@@ -218,11 +305,11 @@ impl MaterialSlotMap {
     }
 }
 
-/// 统一物质 PBR 地形材质扩展：世界锚点偏移 + 统一参数查找表 + ID 槽位映射 + 三套 `Texture2DArray` + 3D 环形光照体。
+/// 统一物质 PBR 地形材质扩展：持久动态全局参数缓冲 + 统一参数查找表 + ID 槽位映射 + 三套 `Texture2DArray` + 3D 环形光照体。
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
 pub struct TerrainExtension {
-    #[uniform(100)]
-    pub uniform: TerrainUniform,
+    #[storage(100, read_only)]
+    pub uniform: Handle<ShaderBuffer>,
     #[uniform(101)]
     pub materials: MaterialTable,
     #[uniform(102)]
@@ -254,14 +341,20 @@ impl TerrainExtension {
             Handle::default(),
             Handle::default(),
             Handle::default(),
+            Handle::default(),
         )
     }
 
     /// 从已绑定世界调色板的 [`ContentRegistry`]、`pbr_atlas` 层分配结果与 3D 环形光照体句柄烘焙 GPU 材质扩展。
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "统一地形材质扩展需要传入持久全局参数缓冲、三套 PBR 贴图数组与 3D 光照体双纹理句柄"
+    )]
     #[must_use]
     pub fn from_registry_with_atlas(
         registry: &ContentRegistry,
         atlas_slots: &[PbrLayerAssignment],
+        uniform: Handle<ShaderBuffer>,
         albedo_array: Handle<Image>,
         normal_array: Handle<Image>,
         orm_array: Handle<Image>,
@@ -299,7 +392,7 @@ impl TerrainExtension {
         }
 
         Self {
-            uniform: TerrainUniform::default(),
+            uniform,
             materials,
             slot_map,
             albedo_array,
@@ -413,9 +506,15 @@ impl Plugin for TerrainPlugin {
         };
         init_light_volume_resources(app, light_handle.clone(), valid_handle.clone());
 
+        let terrain_globals = TerrainGlobals::default();
+        let uniform_handle = app
+            .world_mut()
+            .resource_mut::<Assets<ShaderBuffer>>()
+            .add(new_terrain_uniform_buffer(&terrain_globals.uniform));
         let extension = TerrainExtension::from_registry_with_atlas(
             &self.content,
             &atlas_slots,
+            uniform_handle.clone(),
             albedo_handle,
             normal_handle,
             orm_handle,
@@ -433,9 +532,12 @@ impl Plugin for TerrainPlugin {
                 },
                 extension,
             });
+        app.insert_resource(terrain_globals);
+        app.insert_resource(SharedTerrainUniformBuffer(uniform_handle));
         app.insert_resource(SharedTerrainMaterial(material));
         app.insert_resource(BasePbrAtlasSlots(atlas_slots));
         app.insert_resource(atlas_stats);
+        app.add_systems(PostUpdate, flush_terrain_globals_system);
     }
 }
 
@@ -524,6 +626,59 @@ mod tests {
             ext.materials.entries[lantern_slot].emissive_packed,
             (255 << 16) | (187 << 8) | 102
         );
+    }
+
+    #[test]
+    fn terrain_globals_flush_preserves_in_place_shader_buffer_identity() {
+        use bevy::render::render_resource::BufferUsages;
+
+        let mut app = App::new();
+        app.init_resource::<TerrainGlobals>()
+            .init_resource::<Assets<ShaderBuffer>>()
+            .add_systems(PostUpdate, flush_terrain_globals_system);
+
+        let initial_buf = new_terrain_uniform_buffer(&TerrainUniform::default());
+        assert_eq!(initial_buf.buffer_size(), 96);
+        assert_eq!(&*initial_buf.label, "terrain_globals");
+        assert!(initial_buf.buffer_usage.contains(BufferUsages::COPY_DST));
+        let expected_usage = initial_buf.buffer_usage;
+
+        let handle = app
+            .world_mut()
+            .resource_mut::<Assets<ShaderBuffer>>()
+            .add(initial_buf);
+        app.insert_resource(SharedTerrainUniformBuffer(handle.clone()));
+
+        {
+            let mut globals = app.world_mut().resource_mut::<TerrainGlobals>();
+            globals.set_debug_mode(2.0);
+            globals.set_world_offset(ChunkCoord::new(3, -1, 5));
+            globals.set_ambient(NIGHT_SKY_AMBIENT, NIGHT_CAVE_AMBIENT);
+        }
+        app.update();
+
+        let buf = app
+            .world()
+            .resource::<Assets<ShaderBuffer>>()
+            .get(&handle)
+            .unwrap();
+        assert_eq!(buf.buffer_size(), 96);
+        assert_eq!(&*buf.label, "terrain_globals");
+        assert_eq!(buf.buffer_usage, expected_usage);
+
+        let bytes = buf.cast_slice::<u8>().unwrap();
+        assert_eq!(bytes.len(), 96);
+        let read_f32 = |idx: usize| -> f32 {
+            let off = idx * 4;
+            f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+        };
+        assert!((read_f32(0) - 48.0).abs() < 1e-6);
+        assert!((read_f32(1) + 16.0).abs() < 1e-6);
+        assert!((read_f32(2) - 80.0).abs() < 1e-6);
+        // set_world_offset 必须保留 w 通道的调试视图模式。
+        assert!((read_f32(3) - 2.0).abs() < 1e-6);
+        assert!((read_f32(4) - NIGHT_SKY_AMBIENT.x).abs() < 1e-6);
+        assert!((read_f32(8) - NIGHT_CAVE_AMBIENT.x).abs() < 1e-6);
     }
 
     #[test]

@@ -20,7 +20,8 @@ use crate::editing::EditState;
 use crate::inventory_ui::PlayerInventory;
 use crate::light_volume::LightVolumeState;
 use crate::material::{
-    BasePbrAtlasSlots, SharedTerrainMaterial, TerrainMaterial, refresh_terrain_material,
+    BasePbrAtlasSlots, SharedTerrainMaterial, TerrainGlobals, TerrainMaterial,
+    refresh_terrain_material,
 };
 use crate::menu::{
     ACCENT_BG, ACCENT_BORDER, BTN_BG, BTN_BORDER, BTN_HOVER_BORDER, ButtonTone, CARD_BG,
@@ -670,6 +671,7 @@ struct WorldLifecycleParams<'w, 's> {
     telemetry: Res<'w, SharedRenderTelemetry>,
     shared_mat: Res<'w, SharedTerrainMaterial>,
     materials: ResMut<'w, Assets<TerrainMaterial>>,
+    terrain_globals: Option<ResMut<'w, TerrainGlobals>>,
     meshes: ResMut<'w, Assets<Mesh>>,
     streamer_host: NonSendMut<'w, StreamerHost>,
     fly_cam: Query<'w, 's, &'static mut Transform, With<FlyCamera>>,
@@ -1072,6 +1074,7 @@ fn load_world(
     refresh_terrain_material(
         &lifecycle.shared_mat,
         &mut lifecycle.materials,
+        lifecycle.terrain_globals.as_deref_mut(),
         &bound_arc,
         atlas_slots,
         lifecycle.cam_state.anchor,
@@ -1171,6 +1174,7 @@ fn release_active_world(lifecycle: &mut WorldLifecycleParams) -> Option<String> 
     refresh_terrain_material(
         &lifecycle.shared_mat,
         &mut lifecycle.materials,
+        lifecycle.terrain_globals.as_deref_mut(),
         &lifecycle.base_registry.0,
         atlas_slots,
         ChunkCoord::default(),

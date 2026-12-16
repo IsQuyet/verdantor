@@ -7,8 +7,7 @@ use crate::camera::{FlyCamera, ViewConfig};
 use crate::editing::EditState;
 use crate::inventory_ui::PlayerInventory;
 use crate::material::{
-    DAY_CAVE_AMBIENT, DAY_SKY_AMBIENT, NIGHT_CAVE_AMBIENT, NIGHT_SKY_AMBIENT,
-    SharedTerrainMaterial, TerrainMaterial,
+    DAY_CAVE_AMBIENT, DAY_SKY_AMBIENT, NIGHT_CAVE_AMBIENT, NIGHT_SKY_AMBIENT, TerrainGlobals,
 };
 use crate::menu::PauseMenuState;
 use crate::settings::TimeMode;
@@ -380,8 +379,7 @@ pub(crate) fn sync_time_of_day_lighting(
     mut clear_color: Option<ResMut<ClearColor>>,
     mut sun: Query<(&mut DirectionalLight, &mut Transform), With<SunLight>>,
     mut fog: Query<&mut DistanceFog, With<FlyCamera>>,
-    shared_mat: Option<Res<SharedTerrainMaterial>>,
-    mut materials: Option<ResMut<Assets<TerrainMaterial>>>,
+    mut terrain_globals: Option<ResMut<TerrainGlobals>>,
 ) {
     if time_of_day.mode != TimeMode::Auto {
         let canonical = TimeOfDay::canonical_phase(time_of_day.mode);
@@ -414,17 +412,12 @@ pub(crate) fn sync_time_of_day_lighting(
     for mut dist_fog in &mut fog {
         dist_fog.color = sample.sky_color;
     }
-    if let (Some(shared), Some(mats)) = (shared_mat.as_deref(), materials.as_deref_mut())
-        && let Some(cur) = mats.get(&shared.0)
-    {
-        let u = &cur.extension.uniform;
+    if let Some(globals) = terrain_globals.as_deref_mut() {
+        let u = &globals.uniform;
         let sky_changed = u.sky_ambient_color.distance_squared(sample.sky_ambient) > 1e-8;
         let cave_changed = u.cave_ambient_color.distance_squared(sample.cave_ambient) > 1e-8;
-        if (sky_changed || cave_changed)
-            && let Some(mut mat) = mats.get_mut(&shared.0)
-        {
-            mat.extension.uniform.sky_ambient_color = sample.sky_ambient;
-            mat.extension.uniform.cave_ambient_color = sample.cave_ambient;
+        if sky_changed || cave_changed {
+            globals.set_ambient(sample.sky_ambient, sample.cave_ambient);
         }
     }
 }
@@ -686,5 +679,92 @@ mod tests {
         };
         assert!((900.0..1_300.0).contains(&night_sun));
         assert_color_near(app.world().resource::<ClearColor>().0, NIGHT_SKY_COLOR);
+    }
+
+    #[test]
+    fn auto_time_of_day_updates_shader_buffer_without_mutating_terrain_material() {
+        use bevy::asset::AssetEvent;
+        use bevy::render::storage::ShaderBuffer;
+
+        use crate::material::{
+            SharedTerrainMaterial, SharedTerrainUniformBuffer, TerrainExtension, TerrainGlobals,
+            TerrainMaterial, TerrainUniform, flush_terrain_globals_system,
+            new_terrain_uniform_buffer,
+        };
+
+        let mut app = App::new();
+        app.init_resource::<ClearColor>()
+            .init_resource::<TerrainGlobals>()
+            .init_resource::<Assets<ShaderBuffer>>()
+            .init_resource::<Assets<TerrainMaterial>>()
+            .init_resource::<Messages<AssetEvent<TerrainMaterial>>>()
+            .insert_resource(TimeOfDay {
+                mode: TimeMode::Auto,
+                phase: 0.690,
+            })
+            .add_systems(Update, sync_time_of_day_lighting)
+            .add_systems(PostUpdate, flush_terrain_globals_system);
+
+        let buf_handle = app
+            .world_mut()
+            .resource_mut::<Assets<ShaderBuffer>>()
+            .add(new_terrain_uniform_buffer(&TerrainUniform::default()));
+        let mat_handle = app
+            .world_mut()
+            .resource_mut::<Assets<TerrainMaterial>>()
+            .add(TerrainMaterial {
+                base: StandardMaterial::default(),
+                extension: TerrainExtension {
+                    uniform: buf_handle.clone(),
+                    ..default()
+                },
+            });
+        app.insert_resource(SharedTerrainUniformBuffer(buf_handle.clone()));
+        app.insert_resource(SharedTerrainMaterial(mat_handle));
+        app.world_mut()
+            .spawn((SunLight, DirectionalLight::default(), Transform::default()));
+
+        // 连续推进 20 次黄昏斜坡相位：仅原地覆写 96 B ShaderBuffer，绝对不能标脏 TerrainMaterial。
+        let mut last_sky = app
+            .world()
+            .resource::<TerrainGlobals>()
+            .uniform
+            .sky_ambient_color;
+        let mut sky_updates = 0usize;
+        for step in 0..20 {
+            app.world_mut().resource_mut::<TimeOfDay>().phase = 0.690 + step as f32 * 0.002;
+            app.update();
+            let cur_sky = app
+                .world()
+                .resource::<TerrainGlobals>()
+                .uniform
+                .sky_ambient_color;
+            if cur_sky.distance_squared(last_sky) > 1e-8 {
+                sky_updates += 1;
+                last_sky = cur_sky;
+            }
+            let buf = app
+                .world()
+                .resource::<Assets<ShaderBuffer>>()
+                .get(&buf_handle)
+                .unwrap();
+            assert_eq!(buf.buffer_size(), 96);
+            assert_eq!(&*buf.label, "terrain_globals");
+        }
+        assert!(
+            sky_updates >= 10,
+            "Auto 黄昏斜坡应连续更新环境光，实得 {sky_updates}"
+        );
+
+        let modified_mats = app
+            .world()
+            .resource::<Messages<AssetEvent<TerrainMaterial>>>()
+            .iter_current_update_messages()
+            .filter(|ev| matches!(ev, AssetEvent::Modified { .. }))
+            .count();
+        assert_eq!(
+            modified_mats, 0,
+            "Auto 昼夜同步不得修改 Assets<TerrainMaterial>"
+        );
     }
 }

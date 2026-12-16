@@ -37,7 +37,7 @@ struct MaterialSlotMap {
     block_to_slot: array<vec4<u32>, 64>,
 }
 
-@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> terrain_uniform: TerrainUniform;
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<storage, read> terrain_uniform: TerrainUniform;
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var<uniform> material_table: MaterialTable;
 @group(constants::MATERIAL_BIND_GROUP) @binding(102) var<uniform> slot_map: MaterialSlotMap;
 @group(constants::MATERIAL_BIND_GROUP) @binding(103) var albedo_array: texture_2d_array<f32>;

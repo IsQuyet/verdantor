@@ -16,7 +16,7 @@ use crate::camera::{CameraState, ClientStep, FlyCamera, RenderScalePresenter, Vi
 use crate::day_night::TimeOfDay;
 use crate::editing::EditState;
 use crate::inventory_ui::PlayerInventory;
-use crate::material::{SharedTerrainMaterial, TerrainMaterial};
+use crate::material::TerrainGlobals;
 use crate::menu::{GameMode, PauseMenuState};
 use crate::mesh_pack::CHUNK_SIZE_METERS;
 use crate::pbr_atlas::PbrAtlasStats;
@@ -1173,20 +1173,17 @@ fn write_diagnostic_snapshot(
 fn sync_debug_view_shader(
     debug_view: Res<DebugViewMode>,
     mut last_applied: Local<Option<f32>>,
-    shared_mat: Option<Res<SharedTerrainMaterial>>,
-    mut materials: Option<ResMut<Assets<TerrainMaterial>>>,
+    mut terrain_globals: Option<ResMut<TerrainGlobals>>,
 ) {
     let mode_f32 = debug_view.shader_mode_f32();
     if *last_applied == Some(mode_f32) {
         return;
     }
-    let (Some(shared), Some(mats)) = (shared_mat.as_deref(), materials.as_deref_mut()) else {
+    let Some(globals) = terrain_globals.as_deref_mut() else {
         return;
     };
-    if let Some(mut mat) = mats.get_mut(&shared.0) {
-        mat.extension.uniform.world_offset.w = mode_f32;
-        *last_applied = Some(mode_f32);
-    }
+    globals.set_debug_mode(mode_f32);
+    *last_applied = Some(mode_f32);
 }
 
 fn draw_chunk_bounds_gizmos(
@@ -1230,7 +1227,6 @@ pub(crate) fn default_world_seed() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::material::{TerrainExtension, TerrainMaterial};
 
     fn dummy_spike(frame_index: u64, frame_ms: f32) -> SpikeEvent {
         SpikeEvent {
@@ -1450,19 +1446,25 @@ mod tests {
 
     #[test]
     fn debug_view_cycles_and_syncs_terrain_uniform_w_channel() {
+        use bevy::render::storage::ShaderBuffer;
+
+        use crate::material::{
+            SharedTerrainUniformBuffer, TerrainGlobals, TerrainUniform,
+            flush_terrain_globals_system, new_terrain_uniform_buffer,
+        };
+
         let mut app = App::new();
         app.init_resource::<DebugViewMode>()
-            .init_resource::<Assets<TerrainMaterial>>()
-            .add_systems(Update, sync_debug_view_shader);
+            .init_resource::<TerrainGlobals>()
+            .init_resource::<Assets<ShaderBuffer>>()
+            .add_systems(Update, sync_debug_view_shader)
+            .add_systems(PostUpdate, flush_terrain_globals_system);
 
-        let mat_handle = app
+        let buf_handle = app
             .world_mut()
-            .resource_mut::<Assets<TerrainMaterial>>()
-            .add(TerrainMaterial {
-                base: StandardMaterial::default(),
-                extension: TerrainExtension::default(),
-            });
-        app.insert_resource(SharedTerrainMaterial(mat_handle.clone()));
+            .resource_mut::<Assets<ShaderBuffer>>()
+            .add(new_terrain_uniform_buffer(&TerrainUniform::default()));
+        app.insert_resource(SharedTerrainUniformBuffer(buf_handle.clone()));
 
         for (expected_mode, expected_w) in [
             (DebugViewMode::Off, 0.0_f32),
@@ -1474,14 +1476,20 @@ mod tests {
             app.update();
             let w = app
                 .world()
-                .resource::<Assets<TerrainMaterial>>()
-                .get(&mat_handle)
-                .unwrap()
-                .extension
+                .resource::<TerrainGlobals>()
                 .uniform
                 .world_offset
                 .w;
             assert!((w - expected_w).abs() < 1e-6);
+            let buf = app
+                .world()
+                .resource::<Assets<ShaderBuffer>>()
+                .get(&buf_handle)
+                .unwrap();
+            assert_eq!(buf.buffer_size(), 96);
+            let bytes = buf.cast_slice::<u8>().unwrap();
+            let buf_w = f32::from_le_bytes(bytes[12..16].try_into().unwrap());
+            assert!((buf_w - expected_w).abs() < 1e-6);
             let next = app.world().resource::<DebugViewMode>().next();
             *app.world_mut().resource_mut::<DebugViewMode>() = next;
         }
