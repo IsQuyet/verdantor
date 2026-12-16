@@ -9,8 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use mesher::{
-    LIGHT_CELL_EDGE, LIGHT_CELL_EDGE2, LIGHT_CELL_VOLUME, LIGHT_HALO_EDGE, LightSampleGrid,
-    PACKED_FULL_SKY, pack_light_u16, unpack_light_u16,
+    LIGHT_CELL_EDGE, LIGHT_CELL_EDGE2, LIGHT_CELL_VOLUME, pack_light_u16, unpack_light_u16,
 };
 use voxel::{BRICK_VOLUME, BlockId, BrickIndex, BrickView, ChunkCoord, ChunkData, NaturalSample};
 
@@ -32,6 +31,36 @@ const DIRS: [(i64, i64, i64); 6] = [
     (0, 0, 1),
     (0, 0, -1),
 ];
+
+/// 单个 L0 Chunk（16³ = 4,096 个 1.0m 光照格）面向 GPU 3D 环形光照体的紧凑切片载荷。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LightTileData {
+    /// 整块均匀（零堆分配）：`rgba = [r, g, b, sky]`（0..=255），`valid = 0` 表示全暗不透明实心，`255` 表示有效格。
+    Uniform { rgba: [u8; 4], valid: u8 },
+    /// 混合块（布局为 `x + 16 * (y + 16 * z)`，与 `wgpu` 3D 纹理严格对齐）：`rgba` 16 KiB，`valid` 4 KiB。
+    Dense {
+        rgba: Box<[u8; LIGHT_VOLUME * 4]>,
+        valid: Box<[u8; LIGHT_VOLUME]>,
+    },
+}
+
+/// 单个 L0 Chunk 的增量光照更新（供客户端上传 3D 纹理子块并原位切换地下洞穴阴影投射）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LightChunkUpdate {
+    pub coord: ChunkCoord,
+    pub has_skylight: bool,
+    pub data: LightTileData,
+}
+
+#[inline]
+const fn packed_light_to_rgba8(packed: u16) -> [u8; 4] {
+    [
+        (((packed >> 8) & 15) as u8) * 17,
+        (((packed >> 4) & 15) as u8) * 17,
+        ((packed & 15) as u8) * 17,
+        (((packed >> 12) & 15) as u8) * 17,
+    ]
+}
 
 /// 单 Chunk 16³ 粗粒度不透明摘要（`Opaque::AllAir` / `AllOpaque` 零堆分配，`Mixed` 仅 512 B）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -635,83 +664,58 @@ impl LightWorld {
         })
     }
 
-    /// 构建供 `mesher` 使用的 `18×18×18` 局部光照与不透明采样网格（未加载外部默认满天光 `sky=15`）。
+    /// 提取单 Chunk 面向 GPU 3D 环形光照体的紧凑切片与天光存在判定（纯均匀块零堆分配）。
     #[must_use]
-    pub fn build_sample_grid(&self, coord: ChunkCoord) -> LightSampleGrid {
-        self.build_sample_grid_if_needed(coord)
-            .unwrap_or_else(|| LightSampleGrid::uniform(PACKED_FULL_SKY))
-    }
-
-    /// 若 27 邻域全部处于满天光 `Uniform(PACKED_SKY_MAX)` 则 O(1) 返回 `None`，跳过网格分配与顶点平滑插值。
-    #[must_use]
-    pub fn build_sample_grid_if_needed(&self, coord: ChunkCoord) -> Option<LightSampleGrid> {
-        let slots: [Option<&ChunkLightEntry>; 27] = std::array::from_fn(|i| {
-            let dx = (i % 3) as i64 - 1;
-            let dy = ((i / 3) % 3) as i64 - 1;
-            let dz = (i / 9) as i64 - 1;
-            coord.offset(dx, dy, dz).and_then(|c| self.entries.get(&c))
-        });
-
-        let all_full_sky = slots
-            .iter()
-            .flatten()
-            .all(|e| e.light == ChunkLight::Uniform(PACKED_SKY_MAX));
-        if all_full_sky {
-            return None;
-        }
-
-        let mut grid = LightSampleGrid::uniform(PACKED_FULL_SKY);
-        grid.has_rgb = slots
-            .iter()
-            .flatten()
-            .any(|e| !e.summary.emitters.is_empty() || e.light.has_any_rgb());
-
-        // 中心 16×16×16 区域行拷贝，其余 26 个边带槽位跳过满天光纯空气后按边界范围写入。
-        if let Some(center) = slots[13] {
-            let skip = center.light == ChunkLight::Uniform(PACKED_SKY_MAX)
-                && matches!(center.summary.opaque, OpaqueMask::AllAir);
-            if !skip {
-                fill_center_slot(&mut grid, center);
-            }
-        }
-
-        for (slot_idx, slot_opt) in slots.iter().enumerate() {
-            if slot_idx == 13 {
-                continue;
-            }
-            let Some(entry) = slot_opt else {
-                continue;
-            };
-            if entry.light == ChunkLight::Uniform(PACKED_SKY_MAX)
-                && matches!(entry.summary.opaque, OpaqueMask::AllAir)
-            {
-                continue;
-            }
-            let dx = slot_idx % 3;
-            let dy = (slot_idx / 3) % 3;
-            let dz = slot_idx / 9;
-            let (gx_lo, gx_hi, src_x0) = halo_slot_range(dx);
-            let (gy_lo, gy_hi, src_y0) = halo_slot_range(dy);
-            let (gz_lo, gz_hi, src_z0) = halo_slot_range(dz);
-            for gz in gz_lo..gz_hi {
-                let sz = src_z0 + (gz - gz_lo);
-                for gy in gy_lo..gy_hi {
-                    let sy = src_y0 + (gy - gy_lo);
-                    for gx in gx_lo..gx_hi {
-                        let sx = src_x0 + (gx - gx_lo);
-                        let sidx = cell_index(sx, sy, sz);
-                        grid.set_cell(
-                            gx,
-                            gy,
-                            gz,
-                            entry.light.get(sidx),
-                            entry.summary.opaque.is_opaque(sidx),
-                        );
+    pub fn build_tile_update(&self, coord: ChunkCoord) -> Option<LightChunkUpdate> {
+        let entry = self.entries.get(&coord)?;
+        match (&entry.light, &entry.summary.opaque) {
+            (ChunkLight::Uniform(packed), OpaqueMask::AllAir) => Some(LightChunkUpdate {
+                coord,
+                has_skylight: (*packed >> 12) > 0,
+                data: LightTileData::Uniform {
+                    rgba: packed_light_to_rgba8(*packed),
+                    valid: 255,
+                },
+            }),
+            (ChunkLight::Uniform(packed), OpaqueMask::AllOpaque) => Some(LightChunkUpdate {
+                coord,
+                has_skylight: (*packed >> 12) > 0,
+                data: LightTileData::Uniform {
+                    rgba: packed_light_to_rgba8(*packed),
+                    valid: if *packed == 0 { 0 } else { 255 },
+                },
+            }),
+            _ => {
+                let mut rgba: Box<[u8; LIGHT_VOLUME * 4]> = vec![0_u8; LIGHT_VOLUME * 4]
+                    .into_boxed_slice()
+                    .try_into()
+                    .expect("长度与 LIGHT_VOLUME * 4 严格相等");
+                let mut valid: Box<[u8; LIGHT_VOLUME]> = vec![0_u8; LIGHT_VOLUME]
+                    .into_boxed_slice()
+                    .try_into()
+                    .expect("长度与 LIGHT_VOLUME 严格相等");
+                let mut has_skylight = false;
+                for idx in 0..LIGHT_VOLUME {
+                    let packed = entry.light.get(idx);
+                    if (packed >> 12) > 0 {
+                        has_skylight = true;
                     }
+                    let c = packed_light_to_rgba8(packed);
+                    let base = idx * 4;
+                    rgba[base] = c[0];
+                    rgba[base + 1] = c[1];
+                    rgba[base + 2] = c[2];
+                    rgba[base + 3] = c[3];
+                    let is_opaque = entry.summary.opaque.is_opaque(idx);
+                    valid[idx] = if is_opaque && packed == 0 { 0 } else { 255 };
                 }
+                Some(LightChunkUpdate {
+                    coord,
+                    has_skylight,
+                    data: LightTileData::Dense { rgba, valid },
+                })
             }
         }
-        Some(grid)
     }
 }
 
@@ -782,51 +786,6 @@ fn face_has_rgb(light: &ChunkLight, dir: usize) -> bool {
                 }
             }
             false
-        }
-    }
-}
-
-#[inline]
-const fn halo_slot_range(axis_slot: usize) -> (usize, usize, usize) {
-    match axis_slot {
-        0 => (0, 1, LIGHT_EDGE - 1),
-        1 => (1, LIGHT_HALO_EDGE - 1, 0),
-        _ => (LIGHT_HALO_EDGE - 1, LIGHT_HALO_EDGE, 0),
-    }
-}
-
-fn fill_center_slot(grid: &mut LightSampleGrid, center: &ChunkLightEntry) {
-    for gz in 1..=LIGHT_EDGE {
-        let sz = gz - 1;
-        for gy in 1..=LIGHT_EDGE {
-            let sy = gy - 1;
-            let dst_base = LightSampleGrid::index(1, gy, gz);
-            let src_base = cell_index(0, sy, sz);
-            match &center.light {
-                ChunkLight::Uniform(v) => grid.cells[dst_base..dst_base + LIGHT_EDGE].fill(*v),
-                ChunkLight::Dense(arr) => grid.cells[dst_base..dst_base + LIGHT_EDGE]
-                    .copy_from_slice(&arr[src_base..src_base + LIGHT_EDGE]),
-            }
-            match &center.summary.opaque {
-                OpaqueMask::AllAir => {}
-                OpaqueMask::AllOpaque => {
-                    for gx in 1..=LIGHT_EDGE {
-                        let idx = dst_base + (gx - 1);
-                        grid.opaque[idx >> 6] |= 1_u64 << (idx & 63);
-                    }
-                }
-                OpaqueMask::Mixed(bits) => {
-                    let row_bits = (bits[src_base >> 6] >> (src_base & 63)) & 0xFFFF;
-                    if row_bits != 0 {
-                        for gx in 1..=LIGHT_EDGE {
-                            if ((row_bits >> (gx - 1)) & 1) != 0 {
-                                let idx = dst_base + (gx - 1);
-                                grid.opaque[idx >> 6] |= 1_u64 << (idx & 63);
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 }
@@ -1522,14 +1481,30 @@ mod tests {
         world.relight_dirty(&rgb_dirty);
         assert_eq!(world.sample_cell(c_side_air, [0, 8, 8]).unwrap(), [0; 4]);
 
-        // 4. 全满天光邻域时 `build_sample_grid_if_needed` 跳过网格构建，暗穴邻域时正常构建。
+        // 4. `build_tile_update`：纯满天光空气折叠为 Uniform(valid=255, has_skylight=true)，纯暗实心为 Uniform(valid=0, has_skylight=false)。
         let mut sky_world = LightWorld::new();
         let s0 = ChunkCoord::new(0, 0, 0);
-        let s1 = ChunkCoord::new(1, 0, 0);
+        let s_rock = ChunkCoord::new(1, 0, 0);
         sky_world.upsert_summary(s0, ChunkLightSummary::extract(&air, content));
-        sky_world.upsert_summary(s1, ChunkLightSummary::extract(&air, content));
-        sky_world.relight_dirty(&[s0, s1]);
-        assert!(sky_world.build_sample_grid_if_needed(s0).is_none());
-        assert!(world.build_sample_grid_if_needed(c_side_air).is_some());
+        sky_world.upsert_summary(s_rock, ChunkLightSummary::extract(&rock, content));
+        sky_world.relight_dirty(&[s0, s_rock]);
+        let sky_tile = sky_world.build_tile_update(s0).unwrap();
+        assert!(sky_tile.has_skylight);
+        assert_eq!(
+            sky_tile.data,
+            LightTileData::Uniform {
+                rgba: [0, 0, 0, 255],
+                valid: 255
+            }
+        );
+        let rock_tile = sky_world.build_tile_update(s_rock).unwrap();
+        assert!(!rock_tile.has_skylight);
+        assert_eq!(
+            rock_tile.data,
+            LightTileData::Uniform {
+                rgba: [0, 0, 0, 0],
+                valid: 0
+            }
+        );
     }
 }

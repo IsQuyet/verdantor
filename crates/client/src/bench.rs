@@ -12,6 +12,7 @@ use voxel::{BlockId, NaturalId};
 use world::{BLOCK_AIR, ContentRegistry, LOD_LEVEL_COUNT, TerrainPalette};
 
 use crate::camera::{CameraState, ClientStep, FlyCamera, RenderScalePresenter, ViewConfig};
+use crate::light_volume::LightVolumeState;
 use crate::material::SharedTerrainMaterial;
 use crate::pbr_atlas::PbrAtlasStats;
 use crate::settings::{AntiAliasing, RenderScale, scaled_3d_size};
@@ -407,6 +408,7 @@ fn step_edit_bench_update(
     mut meshes: ResMut<Assets<Mesh>>,
     mut streamer_host: NonSendMut<StreamerHost>,
     mut sync: ResMut<WorldSyncState>,
+    mut light_volume: Option<ResMut<LightVolumeState>>,
     mut camera: Single<&mut Transform, With<FlyCamera>>,
 ) {
     let render = telemetry.0.snapshot();
@@ -535,6 +537,7 @@ fn step_edit_bench_update(
                     &mut meshes,
                     &mut streamer_host,
                     &mut sync,
+                    light_volume.as_deref_mut(),
                     true,
                     |s| s.edit_block(voxel, block),
                 );
@@ -573,6 +576,7 @@ fn step_edit_bench_update(
                     &mut meshes,
                     &mut streamer_host,
                     &mut sync,
+                    light_volume.as_deref_mut(),
                     false,
                     |s| s.edit_natural_sphere(center, EDIT_BENCH_SCULPT_RADIUS_M, delta, mat),
                 );
@@ -603,6 +607,7 @@ fn submit_bench_edit(
     meshes: &mut Assets<Mesh>,
     streamer_host: &mut StreamerHost,
     sync: &mut WorldSyncState,
+    light_volume: Option<&mut LightVolumeState>,
     is_block: bool,
     op: impl FnOnce(&mut world::WorldStreamer) -> world::EditOutcome,
 ) {
@@ -615,6 +620,7 @@ fn submit_bench_edit(
     let cpu_edit_ms = t0.elapsed().as_secs_f64() * 1000.0;
     assert!(outcome.modified_voxels > 0, "编辑基准操作必须真实修改体素");
     let t1 = Instant::now();
+    sync.apply_edit_lights_immediately(&outcome.updated_lights, commands, light_volume);
     sync.apply_edit_meshes_immediately(
         streamer,
         &outcome.updated_meshes,

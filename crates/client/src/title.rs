@@ -18,6 +18,7 @@ use world::{
 use crate::camera::{CameraState, FlyCamera, ViewConfig};
 use crate::editing::EditState;
 use crate::inventory_ui::PlayerInventory;
+use crate::light_volume::LightVolumeState;
 use crate::material::{
     BasePbrAtlasSlots, SharedTerrainMaterial, TerrainMaterial, refresh_terrain_material,
 };
@@ -665,6 +666,7 @@ struct WorldLifecycleParams<'w, 's> {
     inventory: ResMut<'w, PlayerInventory>,
     edit_state: ResMut<'w, EditState>,
     sync: ResMut<'w, WorldSyncState>,
+    light_volume: Option<ResMut<'w, LightVolumeState>>,
     telemetry: Res<'w, SharedRenderTelemetry>,
     shared_mat: Res<'w, SharedTerrainMaterial>,
     materials: ResMut<'w, Assets<TerrainMaterial>>,
@@ -1127,6 +1129,9 @@ fn release_active_world(lifecycle: &mut WorldLifecycleParams) -> Option<String> 
         &mut lifecycle.meshes,
         &lifecycle.terrain_entities,
     );
+    if let Some(lv) = lifecycle.light_volume.as_deref_mut() {
+        lv.reset_for_world_change();
+    }
     lifecycle
         .telemetry
         .0

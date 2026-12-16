@@ -188,11 +188,14 @@ mod tests {
                 normal: [0.0, 1.0, 0.0],
                 materials: [NaturalId(1), NaturalId(0), NaturalId(0), NaturalId(0)],
                 weights: [1.0, 0.0, 0.0, 0.0],
-                light: mesher::DEFAULT_VERTEX_LIGHT,
             });
             indices.push(i as u32);
         }
-        Arc::new(SurfaceGeometry { vertices, indices })
+        Arc::new(SurfaceGeometry {
+            vertices,
+            indices,
+            enclosed_underground: false,
+        })
     }
 
     #[test]

@@ -18,6 +18,7 @@ use world::{
 use crate::bench::{EditBenchSample, print_edit_group};
 use crate::camera::{CameraState, ClientStep, FlyCamera};
 use crate::inventory_ui::PlayerInventory;
+use crate::light_volume::LightVolumeState;
 use crate::material::{SharedTerrainMaterial, TerrainMaterial, world_offset_vec4};
 use crate::player::{MoveMode, PlayerState};
 use crate::world_sync::{SharedRenderTelemetry, StreamerHost, WorldSyncState};
@@ -295,6 +296,7 @@ fn step_persist_bench_update(
     mut meshes: ResMut<Assets<Mesh>>,
     mut streamer_host: NonSendMut<StreamerHost>,
     mut sync: ResMut<WorldSyncState>,
+    mut light_volume: Option<ResMut<LightVolumeState>>,
     mut camera: Single<&mut Transform, With<FlyCamera>>,
 ) {
     let render = telemetry.0.snapshot();
@@ -447,6 +449,7 @@ fn step_persist_bench_update(
                     &mut meshes,
                     &mut streamer_host,
                     &mut sync,
+                    light_volume.as_deref_mut(),
                     true,
                     PERSIST_EDIT_INTERVAL_FRAMES,
                     |s| s.edit_block(voxel, block),
@@ -474,6 +477,7 @@ fn step_persist_bench_update(
                 &mut meshes,
                 &mut streamer_host,
                 &mut sync,
+                light_volume.as_deref_mut(),
                 false,
                 4,
                 |s| s.edit_natural_sphere(center, PERSIST_SCULPT_RADIUS_M, 255, NaturalId(0)),
@@ -502,6 +506,7 @@ fn submit_persist_edit(
     meshes: &mut Assets<Mesh>,
     streamer_host: &mut StreamerHost,
     sync: &mut WorldSyncState,
+    light_volume: Option<&mut LightVolumeState>,
     is_block: bool,
     cooldown: usize,
     op: impl FnOnce(&mut WorldStreamer) -> world::EditOutcome,
@@ -523,6 +528,7 @@ fn submit_persist_edit(
             .insert(lod.coord, (geom.vertices.len(), geom.indices.len()));
     }
     let t1 = Instant::now();
+    sync.apply_edit_lights_immediately(&outcome.updated_lights, commands, light_volume);
     sync.apply_edit_meshes_immediately(
         streamer,
         &outcome.updated_meshes,

@@ -15,6 +15,9 @@ struct TerrainUniform {
     world_offset: vec4<f32>,
     sky_ambient_color: vec4<f32>,
     cave_ambient_color: vec4<f32>,
+    light_vol_center_local: vec4<f32>,
+    light_vol_half_extents: vec4<f32>,
+    light_vol_anchor_wrap: vec4<f32>,
 }
 
 struct MaterialGpuParams {
@@ -41,6 +44,9 @@ struct MaterialSlotMap {
 @group(constants::MATERIAL_BIND_GROUP) @binding(104) var terrain_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(105) var normal_array: texture_2d_array<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(107) var orm_array: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(108) var light_volume: texture_3d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(109) var light_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(110) var light_valid_volume: texture_3d<f32>;
 
 struct TerrainVertex {
     @builtin(instance_index) instance_index: u32,
@@ -59,7 +65,6 @@ struct TerrainVertexOutput {
     @location(7) @interpolate(flat) visibility_range_dither: i32,
     @location(8) @interpolate(flat) mat_ids: vec4<u32>,
     @location(9) mat_weights: vec4<f32>,
-    @location(10) light: vec4<f32>,
 }
 
 const PACKED_POS_MIN: f32 = -1.5;
@@ -92,13 +97,25 @@ fn vertex(in: TerrainVertex) -> TerrainVertexOutput {
     );
     out.mat_ids = in.mat_ids;
     out.mat_weights = in.mat_weights;
-    let packed_light = u32(round(in.packed_pos.w * 65535.0));
-    let sky = f32((packed_light >> 12u) & 0xFu) / 15.0;
-    let br = f32((packed_light >> 8u) & 0xFu) / 15.0;
-    let bg = f32((packed_light >> 4u) & 0xFu) / 15.0;
-    let bb = f32(packed_light & 0xFu) / 15.0;
-    out.light = vec4<f32>(br, bg, bb, sky);
     return out;
+}
+
+/// 沿几何法线外推 0.5m 后执行 2-tap 硬件三线性遮挡感知采样（与 8 角点防穿墙插值数学等价）。
+fn sample_voxel_light(local_pos: vec3<f32>, geom_n: vec3<f32>) -> vec4<f32> {
+    let p_local = local_pos + geom_n * 0.5;
+    let half_ext = terrain_uniform.light_vol_half_extents.xyz;
+    let norm_d = abs(p_local - terrain_uniform.light_vol_center_local.xyz) / half_ext;
+    let edge = max(norm_d.x, max(norm_d.y, norm_d.z));
+    if edge >= 0.99 {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let vol_size = half_ext * 2.0;
+    let uvw = (p_local + terrain_uniform.light_vol_anchor_wrap.xyz) / vol_size;
+    let raw_light = textureSampleLevel(light_volume, light_sampler, uvw, 0.0);
+    let valid_w = textureSampleLevel(light_valid_volume, light_sampler, uvw, 0.0).r;
+    let sampled = select(vec4<f32>(0.0, 0.0, 0.0, 0.0), raw_light / valid_w, valid_w > 1e-4);
+    let fade = smoothstep(0.88, 0.99, edge);
+    return mix(sampled, vec4<f32>(0.0, 0.0, 0.0, 1.0), fade);
 }
 
 const BLOCK_MATERIAL_FLAG: u32 = 0x8000u;
@@ -382,7 +399,8 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
     let world_pos = in.world_position.xyz + terrain_uniform.world_offset.xyz;
     let dpdx_w = dpdx(world_pos);
     let dpdy_w = dpdy(world_pos);
-    let b_raw = clamp(in.light.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+    let vox_light = sample_voxel_light(in.world_position.xyz, geom_n);
+    let b_raw = clamp(vox_light.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
     let b_rgb = b_raw * b_raw;
     let b_lum = dot(b_rgb, vec3<f32>(0.299, 0.587, 0.114));
     let dl_dx = dpdx(b_lum);
@@ -478,11 +496,11 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
     }
 
     // 1. 洞穴天光裁剪：仅缩放定向日光阴影，不误伤洞穴内的手持点光源。
-    let sun_gate = smoothstep(0.02, 0.22, in.light.w);
+    let sun_gate = smoothstep(0.02, 0.22, vox_light.w);
     pbr.directional_shadow_factor = sun_gate;
 
     // 2. 天空环境光 + 洞穴极暗轮廓保底。
-    let s = clamp(in.light.w, 0.0, 1.0);
+    let s = clamp(vox_light.w, 0.0, 1.0);
     let sky_factor = s * sqrt(s);
     let ambient_lit = eval.albedo
         * eval.ao

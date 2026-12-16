@@ -143,6 +143,7 @@ fn main() {
             WorldEvent::MeshUnloaded(coord) => {
                 meshes_m1.remove(&coord);
             }
+            WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
         }
     }
 
@@ -190,6 +191,7 @@ fn main() {
             WorldEvent::MeshUnloaded(coord) => {
                 meshes_lod.remove(&coord);
             }
+            WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
         }
     }
 

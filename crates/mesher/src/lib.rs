@@ -10,9 +10,8 @@ pub use block_mesh::{
     BLOCK_MATERIAL_FLAG, decode_block_material, encode_block_material, is_block_material,
 };
 pub use light::{
-    DEFAULT_VERTEX_LIGHT, LIGHT_CELL_EDGE, LIGHT_CELL_EDGE2, LIGHT_CELL_VOLUME, LIGHT_HALO_EDGE,
-    LIGHT_HALO_EDGE2, LIGHT_HALO_OPAQUE_WORDS, LIGHT_HALO_VOLUME, LightSampleGrid, PACKED_FULL_SKY,
-    pack_light_u16, unpack_light_u16,
+    LIGHT_CELL_EDGE, LIGHT_CELL_EDGE2, LIGHT_CELL_VOLUME, PACKED_FULL_SKY, pack_light_u16,
+    unpack_light_u16,
 };
 pub use neighborhood::{
     BLOCK_EDGE, BLOCK_EDGE2, BLOCK_HALO, BLOCK_VOLUME, ChunkNeighborhood, FIELD_EDGE, FIELD_EDGE2,
@@ -20,5 +19,5 @@ pub use neighborhood::{
 };
 pub use surface_nets::{
     SurfaceGeometry, SurfaceScratch, SurfaceVertex, extract_surface, extract_surface_into,
-    extract_surface_with_light_into, extract_surface_with_skirt_into,
+    extract_surface_with_skirt_into,
 };

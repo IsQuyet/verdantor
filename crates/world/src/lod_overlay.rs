@@ -942,6 +942,7 @@ mod tests {
                 WorldEvent::MeshUnloaded(coord) => {
                     out.remove(&coord);
                 }
+                WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
             }
         }
     }

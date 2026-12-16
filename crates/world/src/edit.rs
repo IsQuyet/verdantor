@@ -9,6 +9,7 @@ use voxel::{
 use crate::{
     collision::VOXEL_SIZE_METERS,
     content::{ContentRegistry, MaterialForm},
+    lighting::LightChunkUpdate,
     lod::LodCoord,
 };
 
@@ -29,12 +30,13 @@ pub(crate) const CARDINAL_OFFSETS: [[i64; 3]; 6] = [
     [0, 0, -1],
 ];
 
-/// 单次体素编辑结果（供权威端立即同步网格、碰撞体与客户端优先更新）。
+/// 单次体素编辑结果（供权威端立即同步网格、碰撞体与客户端优先光照/网格更新）。
 #[derive(Debug, Clone, Default)]
 pub struct EditOutcome {
     pub modified_voxels: usize,
     pub dirty_chunks: Vec<ChunkCoord>,
     pub updated_meshes: Vec<(LodCoord, Arc<SurfaceGeometry>)>,
+    pub updated_lights: Vec<LightChunkUpdate>,
 }
 
 /// 单格原子破坏产出的体素物质凭证（零堆分配，供采集与 1:1 掉落复用）。
