@@ -1,5 +1,7 @@
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -28,6 +30,7 @@ pub(crate) const SPARKLINE_BARS: usize = 24;
 const SPIKE_HISTORY_LEN: usize = 16;
 const SPIKE_THRESHOLD_MS: f32 = 20.0;
 const SPIKE_WARMUP_FRAMES: u64 = 60;
+const TRACE_MAX_SAMPLES: usize = 3_600;
 const TOAST_DURATION: Duration = Duration::from_millis(3500);
 const CRASH_CTX_SYNC_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -84,8 +87,10 @@ pub(crate) fn parse_repro_pose_arg(raw: &str) -> Result<ReproPose, String> {
 /// - `DebugViewMode::Off` 时 0 Gizmo 调用、0 材质写入；崩溃上下文快照按 `1 Hz` 低频更新，无锁竞争。
 ///
 /// # High-level Mechanism
-/// `sample_frame_diagnostics` 在 `ClientStep::Hud` 前采集真实帧耗并捕获 `>= 20ms` 尖刺快照；
-/// `handle_debug_hotkeys` 处理 `F4` 视图切换与 `F10` 异步无关的瞬时 `.toml` 落盘；
+/// `sample_frame_diagnostics` 在 `ClientStep::Edit` 后、`ClientStep::Hud` 前以真实墙钟 `Time<Real>`
+/// 采集未截断帧间隔，并将 `frame_ms` 与上一帧结束时捕获的 `PrevFrameTelemetry` 严格同帧对齐，
+/// 统一驱动 F3 HUD、16 条 `>= 20ms` 尖刺黑匣子及 `F9` 连续帧时序 `.csv` 录制；
+/// `handle_debug_hotkeys` 处理 `F4` 视图切换、`F9` 录制开关与 `F10` 瞬时 `.toml` 落盘；
 /// `draw_chunk_bounds_gizmos` 与 `sync_debug_view_shader` 按需驱动 3D 调试表现。
 pub struct DiagnosticsPlugin;
 
@@ -102,8 +107,8 @@ impl Plugin for DiagnosticsPlugin {
                     draw_chunk_bounds_gizmos,
                 )
                     .chain()
-                    .before(ClientStep::Hud)
-                    .after(ClientStep::Stream),
+                    .after(ClientStep::Edit)
+                    .before(ClientStep::Hud),
             );
     }
 }
@@ -196,23 +201,125 @@ pub struct FramePerfSummary {
     pub sparkline: [f32; SPARKLINE_BARS],
 }
 
-/// 零堆分配热路径的帧耗环形缓冲、尖刺黑匣子与 `F10` 保存提示状态。
+#[derive(Debug, Clone, Copy, Default)]
+struct PrevFrameTelemetry {
+    stream_view_ms: f32,
+    stream_poll_ms: f32,
+    pack_install_ms: f32,
+    last_edit_ms: f32,
+    pos: [f64; 3],
+    yaw_pitch: [f32; 2],
+    main_batches: usize,
+    main_bins: usize,
+    shadow_batches: usize,
+    loaded_chunks: usize,
+    visible_meshes: usize,
+    lod_meshes: [usize; LOD_LEVEL_COUNT],
+    gpu_geom_mib: f32,
+    pending_gen: usize,
+    in_flight_gen: usize,
+    pending_mesh: usize,
+    in_flight_mesh: usize,
+    pending_pack: usize,
+    pending_install: usize,
+    superseded: usize,
+}
+
+impl PrevFrameTelemetry {
+    fn to_spike_event(self, frame_index: u64, frame_ms: f32) -> SpikeEvent {
+        SpikeEvent {
+            frame_index,
+            frame_ms,
+            stream_view_ms: self.stream_view_ms,
+            stream_poll_ms: self.stream_poll_ms,
+            pack_install_ms: self.pack_install_ms,
+            last_edit_ms: self.last_edit_ms,
+            pos: self.pos,
+            yaw_pitch: self.yaw_pitch,
+            main_batches: self.main_batches,
+            main_bins: self.main_bins,
+            shadow_batches: self.shadow_batches,
+            loaded_chunks: self.loaded_chunks,
+            visible_meshes: self.visible_meshes,
+            pending_gen: self.pending_gen,
+            in_flight_gen: self.in_flight_gen,
+            pending_mesh: self.pending_mesh,
+            in_flight_mesh: self.in_flight_mesh,
+            pending_pack: self.pending_pack,
+            pending_install: self.pending_install,
+            superseded: self.superseded,
+        }
+    }
+
+    fn to_trace_row(self, frame: u64, frame_ms: f32) -> TraceRow {
+        TraceRow {
+            frame,
+            frame_ms,
+            view_ms: self.stream_view_ms,
+            poll_ms: self.stream_poll_ms,
+            pack_ms: self.pack_install_ms,
+            edit_ms: self.last_edit_ms,
+            bins: self.main_bins,
+            lod_meshes: self.lod_meshes,
+            loaded_l0: self.loaded_chunks,
+            pending_gen: self.pending_gen,
+            in_flight_gen: self.in_flight_gen,
+            pending_mesh: self.pending_mesh,
+            in_flight_mesh: self.in_flight_mesh,
+            pending_pack: self.pending_pack,
+            pending_install: self.pending_install,
+            superseded: self.superseded,
+            gpu_geom_mib: self.gpu_geom_mib,
+            pos: self.pos,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TraceRow {
+    frame: u64,
+    frame_ms: f32,
+    view_ms: f32,
+    poll_ms: f32,
+    pack_ms: f32,
+    edit_ms: f32,
+    bins: usize,
+    lod_meshes: [usize; LOD_LEVEL_COUNT],
+    loaded_l0: usize,
+    pending_gen: usize,
+    in_flight_gen: usize,
+    pending_mesh: usize,
+    in_flight_mesh: usize,
+    pending_pack: usize,
+    pending_install: usize,
+    superseded: usize,
+    gpu_geom_mib: f32,
+    pos: [f64; 3],
+}
+
+/// 零堆分配热路径的帧耗环形缓冲、平滑 EMA、尖刺黑匣子、`F9` 连续录制与 `F10` 保存提示状态。
 ///
 /// # Why / Purpose
-/// 统一承接结构化 HUD 的分位数/波形展示与 `F10` 诊断包导出，避免 HUD 与诊断器重复采样。
+/// 作为全客户端唯一的真实帧间隔（`Time<Real>`）口径，统一承接结构化 HUD 的平滑帧率/分位数/波形展示、
+/// `F10` 诊断包导出与 `F9` 连续时序录制，避免各模块重复读表或被 `Time<Virtual>` 250 ms 封顶截断。
 ///
 /// # Performance Overhead / Tradeoffs
 /// - 固定 `[f32; 240]`（960 B）与 `[Option<SpikeEvent>; 16]`，常态零分配；排序分位数仅在 HUD 刷新周期内触发。
+/// - `F9` 录制仅在手动开启时预分配定容内存缓冲（`3,600` 帧），录制期间零磁盘 I/O，停止时一次性写入 `.csv`。
 #[derive(Resource)]
 pub struct FrameDiagnostics {
     frame_ms: [f32; FRAME_HISTORY_LEN],
     cursor: usize,
     len: usize,
+    ema_ms: f64,
     total_frames: u64,
     playing_frames: u64,
+    prev_frame: Option<PrevFrameTelemetry>,
     spikes: [Option<SpikeEvent>; SPIKE_HISTORY_LEN],
     spike_cursor: usize,
     total_spikes: u64,
+    trace_recording: bool,
+    trace_rows: Vec<TraceRow>,
     toast_message: Option<String>,
     toast_expires_at: Option<Duration>,
     last_crash_sync: Option<Duration>,
@@ -224,11 +331,15 @@ impl Default for FrameDiagnostics {
             frame_ms: [0.0; FRAME_HISTORY_LEN],
             cursor: 0,
             len: 0,
+            ema_ms: 8.0,
             total_frames: 0,
             playing_frames: 0,
+            prev_frame: None,
             spikes: std::array::from_fn(|_| None),
             spike_cursor: 0,
             total_spikes: 0,
+            trace_recording: false,
+            trace_rows: Vec::new(),
             toast_message: None,
             toast_expires_at: None,
             last_crash_sync: None,
@@ -246,6 +357,7 @@ impl FrameDiagnostics {
         if !dt_ms.is_finite() || dt_ms <= 0.0 {
             return;
         }
+        self.ema_ms = self.ema_ms * 0.9 + f64::from(dt_ms) * 0.1;
         self.total_frames += 1;
         if is_playing {
             self.playing_frames += 1;
@@ -263,6 +375,27 @@ impl FrameDiagnostics {
             self.spike_cursor = (self.spike_cursor + 1) % SPIKE_HISTORY_LEN;
             self.total_spikes += 1;
         }
+    }
+
+    #[must_use]
+    pub fn ema_ms(&self) -> f64 {
+        self.ema_ms
+    }
+
+    pub fn start_trace(&mut self, now: Duration) {
+        self.trace_rows.clear();
+        if self.trace_rows.capacity() < TRACE_MAX_SAMPLES {
+            self.trace_rows
+                .reserve_exact(TRACE_MAX_SAMPLES - self.trace_rows.capacity());
+        }
+        self.trace_recording = true;
+        self.set_toast("Recording trace... (F9 to stop)".to_owned(), now);
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_recording_trace(&self) -> bool {
+        self.trace_recording
     }
 
     #[must_use]
@@ -491,7 +624,7 @@ pub(crate) fn format_repro_command(
         world::LodQuality::High => "high",
     };
     format!(
-        "verdantor --seed 0x{seed:016x} --repro-pose {:.2},{:.2},{:.2},{:.3},{:.3} --lod-max {} --lod-quality {quality} --radius {} --render-scale {render_scale_pct} --aa {aa_cli}",
+        "verdantor --seed 0x{seed:016x} --repro-pose {:.4},{:.4},{:.4},{:.3},{:.3} --lod-max {} --lod-quality {quality} --radius {} --render-scale {render_scale_pct} --aa {aa_cli}",
         pos[0],
         pos[1],
         pos[2],
@@ -595,12 +728,7 @@ struct DiagnosticSources<'w, 's> {
     saves_root: Option<Res<'w, SavesRoot>>,
 }
 
-fn sample_frame_diagnostics(sources: DiagnosticSources, mut diag: ResMut<FrameDiagnostics>) {
-    let dt_ms = sources.time.delta_secs() * 1000.0;
-    let is_playing = sources
-        .menu
-        .as_deref()
-        .is_none_or(PauseMenuState::is_playing);
+fn capture_frame_telemetry(sources: &DiagnosticSources) -> PrevFrameTelemetry {
     let cam_tf = sources.camera.single().ok();
     let pos = cam_tf.map_or([0.0; 3], |tf| {
         sources.cam_state.world_meters(tf.translation)
@@ -613,38 +741,68 @@ fn sample_frame_diagnostics(sources: DiagnosticSources, mut diag: ResMut<FrameDi
         .as_deref()
         .and_then(|e| e.last_edit_ms)
         .unwrap_or(0.0) as f32;
+    let raw = &sources.telemetry.0;
+    PrevFrameTelemetry {
+        stream_view_ms: queues.stream_view_ms,
+        stream_poll_ms: queues.stream_poll_ms,
+        pack_install_ms: queues.pack_install_ms,
+        last_edit_ms,
+        pos,
+        yaw_pitch,
+        main_batches: raw.main_opaque_batches.load(Ordering::Relaxed),
+        main_bins: raw.main_opaque_bins.load(Ordering::Relaxed),
+        shadow_batches: raw.shadow_batches.load(Ordering::Relaxed),
+        loaded_chunks: stats.loaded_chunks,
+        visible_meshes: sources.sync.visible_mesh_count(),
+        lod_meshes: sources.sync.lod_mesh_counts(),
+        gpu_geom_mib: (raw.gpu_geom_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0))
+            as f32,
+        pending_gen: stats.pending_gen,
+        in_flight_gen: stats.in_flight_gen,
+        pending_mesh: stats.pending_mesh,
+        in_flight_mesh: stats.in_flight_mesh,
+        pending_pack: queues.pending_pack,
+        pending_install: queues.pending_install,
+        superseded: queues.superseded,
+    }
+}
+
+fn sample_frame_diagnostics(sources: DiagnosticSources, mut diag: ResMut<FrameDiagnostics>) {
+    // 优先使用真实墙钟 Time<Real>（绝不被 Time<Virtual> 250ms 封顶截断），仅在未挂 TimePlugin 的极简测试回退 Time。
+    let dt_ms = (sources
+        .real_time
+        .as_deref()
+        .map_or_else(|| sources.time.delta_secs_f64(), Time::delta_secs_f64)
+        * 1000.0) as f32;
+    let is_playing = sources
+        .menu
+        .as_deref()
+        .is_none_or(PauseMenuState::is_playing);
+    let cur = capture_frame_telemetry(&sources);
+    // Time<Real>::delta() 量度的是上一帧的完整耗时，将其与上一帧结束时捕获的 CPU 阶段/队列快照严格对齐。
+    let aligned = diag.prev_frame.replace(cur).unwrap_or(cur);
 
     diag.record_sample(dt_ms, is_playing, |frame_index| {
-        let render = sources.telemetry.0.snapshot();
-        SpikeEvent {
-            frame_index,
-            frame_ms: dt_ms,
-            stream_view_ms: queues.stream_view_ms,
-            stream_poll_ms: queues.stream_poll_ms,
-            pack_install_ms: queues.pack_install_ms,
-            last_edit_ms,
-            pos,
-            yaw_pitch,
-            main_batches: render.main_opaque_batches,
-            main_bins: render.main_opaque_bins,
-            shadow_batches: render.shadow_batches,
-            loaded_chunks: stats.loaded_chunks,
-            visible_meshes: sources.sync.visible_mesh_count(),
-            pending_gen: stats.pending_gen,
-            in_flight_gen: stats.in_flight_gen,
-            pending_mesh: stats.pending_mesh,
-            in_flight_mesh: stats.in_flight_mesh,
-            pending_pack: queues.pending_pack,
-            pending_install: queues.pending_install,
-            superseded: queues.superseded,
-        }
+        aligned.to_spike_event(frame_index, dt_ms)
     });
 
-    // 以 1 Hz 低频刷新进程级崩溃上下文，热路径零锁竞争。
     let now = sources
         .real_time
         .as_deref()
         .map_or(Duration::ZERO, Time::elapsed);
+    if diag.trace_recording && dt_ms.is_finite() && dt_ms > 0.0 {
+        let row = aligned.to_trace_row(diag.total_frames, dt_ms);
+        diag.trace_rows.push(row);
+        if diag.trace_rows.len() >= TRACE_MAX_SAMPLES {
+            let saves_root = sources
+                .saves_root
+                .as_deref()
+                .map_or_else(|| PathBuf::from("saves"), |r| r.0.clone());
+            flush_trace_to_disk(&mut diag, &saves_root, now);
+        }
+    }
+
+    // 以 1 Hz 低频刷新进程级崩溃上下文，热路径零锁竞争。
     let should_sync_crash = diag
         .last_crash_sync
         .is_none_or(|prev| now.saturating_sub(prev) >= CRASH_CTX_SYNC_INTERVAL);
@@ -675,18 +833,18 @@ fn sample_frame_diagnostics(sources: DiagnosticSources, mut diag: ResMut<FrameDi
                 .unwrap_or("memory")
                 .to_owned();
             ctx.seed_hex = format!("0x{seed:016x}");
-            ctx.pos = pos;
-            ctx.yaw_pitch = yaw_pitch;
+            ctx.pos = cur.pos;
+            ctx.yaw_pitch = cur.yaw_pitch;
             ctx.lod_max = sources.view_config.lod_max;
             ctx.lod_quality = sources.view_config.lod_quality.label().to_owned();
-            ctx.loaded_chunks = stats.loaded_chunks;
-            ctx.visible_meshes = sources.sync.visible_mesh_count();
+            ctx.loaded_chunks = cur.loaded_chunks;
+            ctx.visible_meshes = cur.visible_meshes;
             ctx.p50_ms = perf.p50_ms;
             ctx.p99_ms = perf.p99_ms;
             ctx.repro_command = format_repro_command(
                 seed,
-                pos,
-                yaw_pitch,
+                cur.pos,
+                cur.yaw_pitch,
                 *sources.view_config,
                 u32::from(scale_pct),
                 aa_cli,
@@ -706,6 +864,22 @@ fn handle_debug_hotkeys(
         .is_some_and(|m| m.mode == GameMode::Title);
     if !in_title && sources.keys.just_pressed(KeyCode::F4) {
         *debug_view = debug_view.next();
+    }
+
+    if !in_title && sources.keys.just_pressed(KeyCode::F9) {
+        let now = sources
+            .real_time
+            .as_deref()
+            .map_or(Duration::ZERO, Time::elapsed);
+        if diag.trace_recording {
+            let saves_root = sources
+                .saves_root
+                .as_deref()
+                .map_or_else(|| PathBuf::from("saves"), |r| r.0.clone());
+            flush_trace_to_disk(&mut diag, &saves_root, now);
+        } else {
+            diag.start_trace(now);
+        }
     }
 
     if sources.keys.just_pressed(KeyCode::F10) {
@@ -912,6 +1086,77 @@ fn build_diagnostic_snapshot(
     }
 }
 
+fn flush_trace_to_disk(diag: &mut FrameDiagnostics, saves_root: &Path, now: Duration) {
+    diag.trace_recording = false;
+    let count = diag.trace_rows.len();
+    if count == 0 {
+        diag.set_toast("Trace stopped (0 frames)".to_owned(), now);
+        return;
+    }
+    match write_frame_trace_csv(saves_root, &diag.trace_rows) {
+        Ok(path) => {
+            eprintln!(
+                "[Verdantor] Frame trace saved ({count} frames): {}",
+                path.display()
+            );
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("trace.csv");
+            diag.set_toast(
+                format!("Saved trace ({count}f): diagnostics/{file_name}"),
+                now,
+            );
+        }
+        Err(err) => {
+            eprintln!("[Verdantor] Failed to save frame trace: {err}");
+            diag.set_toast(format!("Trace save failed: {err}"), now);
+        }
+    }
+    diag.trace_rows.clear();
+}
+
+fn write_frame_trace_csv(saves_root: &Path, rows: &[TraceRow]) -> Result<PathBuf, String> {
+    let dir = saves_root.join("diagnostics");
+    fs::create_dir_all(&dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    let ts = unix_secs_now();
+    let path = dir.join(format!("trace-{ts}.csv"));
+    let mut csv = String::with_capacity(rows.len() * 128 + 256);
+    csv.push_str("frame,frame_ms,view_ms,poll_ms,pack_ms,edit_ms,bins,l0,l1,l2,l3,l4,loaded_l0,pending_gen,in_flight_gen,pending_mesh,in_flight_mesh,pending_pack,pending_install,superseded,gpu_geom_mib,pos_x,pos_y,pos_z\n");
+    for r in rows {
+        let _ = writeln!(
+            csv,
+            "{},{:.3},{:.4},{:.4},{:.4},{:.4},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.2},{:.3},{:.3},{:.3}",
+            r.frame,
+            r.frame_ms,
+            r.view_ms,
+            r.poll_ms,
+            r.pack_ms,
+            r.edit_ms,
+            r.bins,
+            r.lod_meshes[0],
+            r.lod_meshes[1],
+            r.lod_meshes[2],
+            r.lod_meshes[3],
+            r.lod_meshes[4],
+            r.loaded_l0,
+            r.pending_gen,
+            r.in_flight_gen,
+            r.pending_mesh,
+            r.in_flight_mesh,
+            r.pending_pack,
+            r.pending_install,
+            r.superseded,
+            r.gpu_geom_mib,
+            r.pos[0],
+            r.pos[1],
+            r.pos[2],
+        );
+    }
+    fs::write(&path, csv).map_err(|e| format!("write trace failed: {e}"))?;
+    Ok(path)
+}
+
 fn write_diagnostic_snapshot(
     saves_root: &Path,
     snapshot: &DiagnosticSnapshot,
@@ -1082,8 +1327,125 @@ mod tests {
             "4x",
         );
         assert!(cmd.contains("--seed 0x0123456789abcdef"));
-        assert!(cmd.contains("--repro-pose -155.25,7.50,34.00,0.420,-0.180"));
+        assert!(cmd.contains("--repro-pose -155.2500,7.5000,34.0000,0.420,-0.180"));
         assert!(cmd.contains("--aa 4x"));
+    }
+
+    #[test]
+    fn sample_frame_diagnostics_uses_unclamped_real_time_aligns_prev_frame_and_writes_f9_csv() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "verdantor_trace_test_{}_{nanos}",
+            std::process::id()
+        ));
+
+        let mut app = App::new();
+        app.insert_resource(Time::<Real>::default())
+            .insert_resource(Time::<Virtual>::default())
+            .insert_resource(Time::<()>::default())
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ViewConfig>()
+            .insert_resource(CameraState::new(false))
+            .insert_resource(WorldSyncState::new(false))
+            .insert_resource(SharedRenderTelemetry(Arc::new(
+                crate::world_sync::RenderTelemetry::default(),
+            )))
+            .insert_resource(SavesRoot(dir.clone()))
+            .init_resource::<FrameDiagnostics>()
+            .init_resource::<DebugViewMode>()
+            .add_systems(
+                Update,
+                (sample_frame_diagnostics, handle_debug_hotkeys).chain(),
+            );
+
+        // 模拟 61 帧正常 5ms 预热。
+        for _ in 0..=SPIKE_WARMUP_FRAMES {
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .advance_by(Duration::from_millis(5));
+            app.world_mut()
+                .resource_mut::<Time<()>>()
+                .advance_by(Duration::from_millis(5));
+            app.update();
+        }
+
+        // 启动 F9 录制，并故意把 Time<Real> 推进 400ms、而虚拟时钟 Time 截断在 250ms。
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F9);
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(5));
+        app.world_mut()
+            .resource_mut::<Time<()>>()
+            .advance_by(Duration::from_millis(5));
+        app.update();
+        assert!(
+            app.world()
+                .resource::<FrameDiagnostics>()
+                .is_recording_trace()
+        );
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(400));
+        // 模拟 Time<Virtual> 默认 250ms 封顶截断：诊断必须按 Time<Real> 完整记录 400ms！
+        app.world_mut()
+            .resource_mut::<Time<()>>()
+            .advance_by(Duration::from_millis(250));
+        app.update();
+
+        let diag = app.world().resource::<FrameDiagnostics>();
+        assert_eq!(diag.total_spikes(), 1);
+        let spike = &diag.recent_spikes()[0];
+        assert!(
+            (spike.frame_ms - 400.0).abs() < 1e-2,
+            "真实 400ms 卡顿绝不能被 Time<Virtual> 截断为 250ms: got {}",
+            spike.frame_ms
+        );
+        assert!(diag.ema_ms() > 40.0);
+
+        // 再次按 F9 停止录制并落盘 CSV。
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F9);
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(6));
+        app.world_mut()
+            .resource_mut::<Time<()>>()
+            .advance_by(Duration::from_millis(6));
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<FrameDiagnostics>()
+                .is_recording_trace()
+        );
+
+        let diag_dir = dir.join("diagnostics");
+        let csv_file = fs::read_dir(&diag_dir)
+            .expect("diagnostics dir created")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "csv"))
+            .expect("trace csv written");
+        let csv_text = fs::read_to_string(&csv_file).expect("read csv");
+        let lines: Vec<&str> = csv_text.lines().collect();
+        assert!(
+            lines.len() >= 3,
+            "header + >=2 samples expected: {csv_text}"
+        );
+        assert!(lines[0].starts_with("frame,frame_ms,view_ms,poll_ms,pack_ms"));
+        assert!(
+            csv_text.contains(",400.000,"),
+            "CSV 必须包含未截断的 400.000ms 行: {csv_text}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
