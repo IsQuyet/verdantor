@@ -31,7 +31,7 @@ use world::{
 
 use crate::camera::{CameraState, ClientStep, FlyCamera, ViewConfig, should_rebase};
 use crate::light_volume::{LightVolumeState, LightVolumeUniformParams};
-use crate::material::{SharedTerrainMaterial, TerrainMaterial};
+use crate::material::{SharedTerrainMaterial, TerrainGlobals};
 use crate::mesh_pack::{CHUNK_SIZE_METERS, MeshPackScratch, PackedTerrainMesh, pack_terrain_mesh};
 
 const INTERACTIVE_INSTALL_COUNT_BUDGET: usize = 3;
@@ -732,17 +732,12 @@ impl Plugin for WorldSyncPlugin {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "浮动原点重基需要同步相机、区块变换、共享材质与 3D 环形光照体相位参数"
-)]
 fn rebase_world_origin(
     streamer_host: NonSend<StreamerHost>,
     mut state: ResMut<CameraState>,
     mut camera: Single<&mut Transform, With<FlyCamera>>,
     mut chunks: Query<&mut Transform, (With<TerrainChunk>, Without<FlyCamera>)>,
-    shared_mat: Res<SharedTerrainMaterial>,
-    mut materials: ResMut<Assets<TerrainMaterial>>,
+    mut terrain_globals: Option<ResMut<TerrainGlobals>>,
     light_volume: Option<Res<LightVolumeState>>,
     mut sync: ResMut<WorldSyncState>,
 ) {
@@ -765,19 +760,11 @@ fn rebase_world_origin(
     for mut transform in &mut chunks {
         transform.translation -= shift;
     }
-    if let Some(mut mat) = materials.get_mut(&shared_mat.0) {
-        let debug_w = mat.extension.uniform.world_offset.w;
-        mat.extension.uniform.world_offset = Vec4::new(
-            next_anchor.x as f32 * CHUNK_SIZE_METERS,
-            next_anchor.y as f32 * CHUNK_SIZE_METERS,
-            next_anchor.z as f32 * CHUNK_SIZE_METERS,
-            debug_w,
-        );
+    if let Some(globals) = terrain_globals.as_deref_mut() {
+        globals.set_world_offset(next_anchor);
         if let Some(lv) = light_volume.as_deref() {
             let params = lv.uniform_params(next_anchor);
-            mat.extension.uniform.light_vol_center_local = params.center_local;
-            mat.extension.uniform.light_vol_half_extents = params.half_extents;
-            mat.extension.uniform.light_vol_anchor_wrap = params.anchor_wrap;
+            globals.set_light_volume(params);
             sync.last_light_vol_params = Some(params);
         }
     }
@@ -789,7 +776,7 @@ struct StreamingEnv<'w, 's> {
     view_config: Res<'w, ViewConfig>,
     camera: Single<'w, 's, (&'static Transform, &'static Projection), With<FlyCamera>>,
     shared_mat: Res<'w, SharedTerrainMaterial>,
-    materials: Option<ResMut<'w, Assets<TerrainMaterial>>>,
+    terrain_globals: Option<ResMut<'w, TerrainGlobals>>,
     light_volume: Option<ResMut<'w, LightVolumeState>>,
 }
 
@@ -858,12 +845,8 @@ fn drive_world_streaming(
         lv.sync_window(focus, streamer);
         let params = lv.uniform_params(env.camera_state.anchor);
         if sync.last_light_vol_params != Some(params) {
-            if let Some(materials) = env.materials.as_deref_mut()
-                && let Some(mut mat) = materials.get_mut(&env.shared_mat.0)
-            {
-                mat.extension.uniform.light_vol_center_local = params.center_local;
-                mat.extension.uniform.light_vol_half_extents = params.half_extents;
-                mat.extension.uniform.light_vol_anchor_wrap = params.anchor_wrap;
+            if let Some(globals) = env.terrain_globals.as_deref_mut() {
+                globals.set_light_volume(params);
             }
             sync.last_light_vol_params = Some(params);
         }

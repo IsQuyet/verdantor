@@ -19,7 +19,7 @@ use crate::bench::{EditBenchSample, print_edit_group};
 use crate::camera::{CameraState, ClientStep, FlyCamera};
 use crate::inventory_ui::PlayerInventory;
 use crate::light_volume::LightVolumeState;
-use crate::material::{SharedTerrainMaterial, TerrainMaterial, world_offset_vec4};
+use crate::material::{SharedTerrainMaterial, TerrainGlobals};
 use crate::player::{MoveMode, PlayerState};
 use crate::world_sync::{SharedRenderTelemetry, StreamerHost, WorldSyncState};
 
@@ -101,16 +101,13 @@ impl Plugin for PersistExitPlugin {
 
 fn sync_initial_world_offset(
     cam_state: Res<CameraState>,
-    shared_mat: Res<SharedTerrainMaterial>,
-    mut materials: ResMut<Assets<TerrainMaterial>>,
+    mut terrain_globals: Option<ResMut<TerrainGlobals>>,
 ) {
     if cam_state.anchor == ChunkCoord::default() {
         return;
     }
-    if let Some(mut mat) = materials.get_mut(&shared_mat.0) {
-        let debug_w = mat.extension.uniform.world_offset.w;
-        mat.extension.uniform.world_offset = world_offset_vec4(cam_state.anchor);
-        mat.extension.uniform.world_offset.w = debug_w;
+    if let Some(globals) = terrain_globals.as_deref_mut() {
+        globals.set_world_offset(cam_state.anchor);
     }
 }
 
