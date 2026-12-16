@@ -1426,20 +1426,68 @@ impl WorldSyncState {
             };
         for (coord, packed, source_geom) in packed_results {
             if let Some(packed_mesh) = packed {
-                self.replace_or_install_immediate(
-                    commands,
-                    meshes,
-                    shared_mat,
-                    anchor,
-                    coord,
-                    packed_mesh,
-                    source_geom,
-                );
+                if let Some(root_anc) = self.root_superseded_ancestor(coord) {
+                    // 与流式安装共用换挡规则：兄弟块仍在打包时先入 pending_install 等齐，避免父子同帧重叠；
+                    // 若兄弟块均已就绪，同帧整组原子替换并退役粗祖先。
+                    self.insert_pending_install(
+                        coord,
+                        PendingInstallItem::Fresh {
+                            packed: Box::new(packed_mesh),
+                            source_geom,
+                        },
+                    );
+                    if !self.has_packing_overlap(root_anc) {
+                        self.install_superseded_descendants_immediately(
+                            commands, meshes, shared_mat, anchor, root_anc,
+                        );
+                    }
+                } else {
+                    self.replace_or_install_immediate(
+                        commands,
+                        meshes,
+                        shared_mat,
+                        anchor,
+                        coord,
+                        packed_mesh,
+                        source_geom,
+                    );
+                }
             } else {
                 self.despawn_live_immediately(commands, meshes, coord);
             }
         }
+        // 若被编辑为空几何的子块恰好是某个暂留粗祖先的最后一个在途打包项，同样在此整组原子收口。
+        for (coord, _) in updated_meshes {
+            if let Some(root_anc) = self.root_superseded_ancestor(*coord)
+                && !self.has_packing_overlap(root_anc)
+            {
+                self.install_superseded_descendants_immediately(
+                    commands, meshes, shared_mat, anchor, root_anc,
+                );
+            }
+        }
         self.retire_resolved_superseded(commands, meshes, usize::MAX);
+    }
+
+    fn install_superseded_descendants_immediately(
+        &mut self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        shared_mat: &SharedTerrainMaterial,
+        anchor: ChunkCoord,
+        root_anc: LodCoord,
+    ) {
+        let ready: Vec<LodCoord> = self
+            .pending_install
+            .keys()
+            .copied()
+            .filter(|&q| q.has_ancestor(root_anc))
+            .collect();
+        for item in ready {
+            if let Some(pending) = self.remove_pending_install(item) {
+                self.install_pending_item(commands, meshes, shared_mat, anchor, item, pending);
+            }
+        }
     }
 
     fn despawn_live_immediately(
@@ -2602,5 +2650,106 @@ mod tests {
         assert_eq!(world.resource::<Assets<Mesh>>().len(), 0);
         let mut q = world.query_filtered::<Entity, With<TerrainChunk>>();
         assert_eq!(q.iter(&world).count(), 0);
+    }
+
+    #[test]
+    fn edit_during_refinement_shares_superseded_swap_rule_without_parent_child_overlap() {
+        let mut world = World::new();
+        world.insert_resource(Assets::<Mesh>::default());
+        let mat = SharedTerrainMaterial(Handle::default());
+        let mut sync = WorldSyncState::new(false);
+        let mut streamer = WorldStreamer::new(
+            TerrainGenerator::new(TerrainConfig::default()),
+            StreamerConfig {
+                max_lod: 1,
+                ..StreamerConfig::default()
+            },
+        );
+
+        // 1. 安装 L1 粗父块。
+        let anc = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
+        sync.insert_in_flight_pack(anc, 1);
+        sync.apply_pack_done(PackDone {
+            coord: anc,
+            ticket: 1,
+            packed: Some(sample_packed()),
+            source_geom: Weak::new(),
+        });
+        step_ecs(&mut world, &mut sync, &mat);
+        let anc_entity = sync.installed[&anc].entity;
+
+        // 2. 开始细化为 2 个 L0 子块：c0 与 c1 入队打包，粗父块移入 superseded。
+        let c0 = LodCoord::l0(ChunkCoord::new(0, 0, 0));
+        let c1 = LodCoord::l0(ChunkCoord::new(1, 0, 0));
+        sync.apply_world_event(WorldEvent::MeshReady {
+            coord: c0,
+            geometry: sample_geometry(),
+        });
+        sync.apply_world_event(WorldEvent::MeshReady {
+            coord: c1,
+            geometry: sample_geometry(),
+        });
+        sync.apply_world_event(WorldEvent::MeshUnloaded(anc));
+        assert_eq!(sync.superseded_count(), 1);
+        assert!(sync.installed.is_empty());
+
+        // 3. 在兄弟块 c1 仍在 pending_pack 时，即时编辑 c0：
+        //    必须与流式安装共用换挡规则——不得提前安装 c0 导致父子同屏重叠！
+        let v = |pos: [f32; 3]| SurfaceVertex {
+            position: pos,
+            normal: [0.0, 1.0, 0.0],
+            materials: [NaturalId(1), NaturalId(0), NaturalId(0), NaturalId(0)],
+            weights: [1.0, 0.0, 0.0, 0.0],
+            light: mesher::DEFAULT_VERTEX_LIGHT,
+        };
+        let edited_c0 = Arc::new(SurfaceGeometry {
+            vertices: vec![
+                v([0.0, 0.0, 0.0]),
+                v([1.0, 0.0, 0.0]),
+                v([0.0, 0.0, 1.0]),
+                v([1.0, 0.0, 1.0]),
+            ],
+            indices: vec![0, 1, 2, 1, 3, 2],
+        });
+        {
+            let mut state: SystemState<(Commands, ResMut<Assets<Mesh>>)> =
+                SystemState::new(&mut world);
+            let (mut commands, mut meshes) = state.get_mut(&mut world).unwrap();
+            sync.apply_edit_meshes_immediately(
+                &mut streamer,
+                &[(c0, edited_c0)],
+                &mut commands,
+                &mut meshes,
+                &mat,
+                ChunkCoord::default(),
+            );
+            state.apply(&mut world);
+        }
+        assert!(
+            !sync.installed.contains_key(&c0),
+            "兄弟块未打包完成前，编辑子块不得提前安装造成父子 Z-fighting"
+        );
+        assert!(sync.pending_install.contains_key(&c0));
+        assert!(world.get_entity(anc_entity).is_ok());
+
+        // 4. 兄弟块 c1 完成打包：整组（含编辑后的 2-tri c0）原子替换并退役粗父块。
+        sync.remove_pending_pack(c1);
+        sync.insert_in_flight_pack(c1, 2);
+        sync.apply_pack_done(PackDone {
+            coord: c1,
+            ticket: 2,
+            packed: Some(sample_packed()),
+            source_geom: Weak::new(),
+        });
+        step_ecs(&mut world, &mut sync, &mat);
+
+        assert!(world.get_entity(anc_entity).is_err());
+        assert_eq!(sync.superseded_count(), 0);
+        assert!(sync.installed.contains_key(&c0));
+        assert!(sync.installed.contains_key(&c1));
+        assert_eq!(
+            sync.installed[&c0].triangles, 2,
+            "原子替换后必须使用编辑后的新几何"
+        );
     }
 }
