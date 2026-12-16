@@ -288,7 +288,7 @@ pub(crate) fn sample_lighting(phase: f32) -> LightingSample {
         let t_day = ((p - DAWN_PHASE) / 0.50).clamp(-0.08, 1.08);
         let pitch = -0.20 - 0.58 * pitch_curve;
         let yaw = 1.15 - 3.34 * t_day;
-        (sun_lux, Quat::from_euler(EulerRot::XYZ, pitch, yaw, 0.0))
+        (sun_lux, Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0))
     } else {
         let moon_fade = smoothstep(-0.14, -0.32, sun_sin);
         let moon_arc = ((-sun_sin - 0.14) / 0.86).clamp(0.0, 1.0);
@@ -297,7 +297,7 @@ pub(crate) fn sample_lighting(phase: f32) -> LightingSample {
         let night_frac = ((p - SUNSET_PHASE).rem_euclid(1.0) / 0.50).clamp(0.0, 1.0);
         let pitch = -0.26 - 0.36 * moon_curve;
         let yaw = 0.85 + 3.00 * night_frac;
-        (moon_lux, Quat::from_euler(EulerRot::XYZ, pitch, yaw, 0.0))
+        (moon_lux, Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0))
     };
 
     LightingSample {
@@ -549,17 +549,24 @@ mod tests {
         assert!(sunset_sun.red > sunset_sun.blue);
         assert!(night_moon.blue > night_moon.red);
 
-        // 5. 全周期任意相邻千分之一相位间隔无突变跳峰。
+        // 5. 全周期任意相邻千分之一相位间隔无突变跳峰，且太阳/月光束始终从天空向下照射（严禁翻入地下）。
         let mut prev = sample_lighting(0.0);
-        for i in 1..=1000 {
+        for i in 0..=1000 {
             let cur = sample_lighting(i as f32 / 1000.0);
+            let light_dir = cur.sun_rotation * Vec3::NEG_Z;
             assert!(
-                (cur.illuminance - prev.illuminance).abs() < 250.0,
-                "照度在相位 step {i} 发生突变: {} -> {}",
-                prev.illuminance,
-                cur.illuminance
+                light_dir.y < -0.15,
+                "主平行光在相位 step {i} 翻入地下向上照射: dir={light_dir:?}"
             );
-            assert!(cur.sky_ambient.distance(prev.sky_ambient) < 0.02);
+            if i > 0 {
+                assert!(
+                    (cur.illuminance - prev.illuminance).abs() < 250.0,
+                    "照度在相位 step {i} 发生突变: {} -> {}",
+                    prev.illuminance,
+                    cur.illuminance
+                );
+                assert!(cur.sky_ambient.distance(prev.sky_ambient) < 0.02);
+            }
             prev = cur;
         }
     }
