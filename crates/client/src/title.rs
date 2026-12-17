@@ -26,11 +26,11 @@ use crate::material::{
 };
 use crate::menu::{
     ACCENT_BG, ACCENT_BORDER, BTN_BG, BTN_BORDER, BTN_HOVER_BORDER, ButtonTone, CARD_BG,
-    CARD_BORDER, MenuStep, OVERLAY_BG, PauseMenuState, QUIT_BG, QUIT_BORDER, ROW_BG, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_WARN, TitleAvailable, UiPage, UnloadToTitle, apply_button_style,
-    set_flex_vis, set_text,
+    CARD_BORDER, MenuStep, OVERLAY_BG, PauseMenuState, PauseSaveError, QUIT_BG, QUIT_BORDER,
+    ROW_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_WARN, TitleAvailable, UiPage, UnloadToTitle,
+    apply_button_style, set_flex_vis, set_text,
 };
-use crate::persist::{open_world_storage, save_and_shutdown_streamer};
+use crate::persist::{open_world_storage, save_active_world, save_and_shutdown_streamer};
 use crate::player::PlayerState;
 use crate::world_sync::{SharedRenderTelemetry, StreamerHost, TerrainChunk, WorldSyncState};
 
@@ -172,6 +172,7 @@ pub struct TitlePlugin;
 impl Plugin for TitlePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<TitleAvailable>()
+            .init_resource::<PauseSaveError>()
             .init_resource::<BaseContentRegistry>()
             .init_resource::<SavesRoot>();
         let saves_root = app.world().resource::<SavesRoot>().0.clone();
@@ -744,6 +745,7 @@ fn drive_title_screen(
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut unload_events: MessageReader<UnloadToTitle>,
     mut menu: ResMut<PauseMenuState>,
+    mut save_error: ResMut<PauseSaveError>,
     mut title: ResMut<TitleState>,
     mut prev_page: Local<Option<UiPage>>,
     mut last_route_key: Local<Option<(Option<UiPage>, u64)>>,
@@ -758,9 +760,28 @@ fn drive_title_screen(
     }
 
     let left_held = mouse_buttons.pressed(MouseButton::Left);
-    if unload_events.read().next().is_some() {
+    if let Some(unload_action) = unload_events.read().next().copied() {
         unload_events.clear();
-        unload_world(&mut menu, &mut title, &mut lifecycle, left_held);
+        match unload_action {
+            UnloadToTitle::SaveAndReturn => {
+                unload_world_with_save(
+                    &mut menu,
+                    &mut title,
+                    &mut save_error,
+                    &mut lifecycle,
+                    left_held,
+                );
+            }
+            UnloadToTitle::DiscardAndReturn => {
+                discard_world_to_title(
+                    &mut menu,
+                    &mut title,
+                    &mut save_error,
+                    &mut lifecycle,
+                    left_held,
+                );
+            }
+        }
     }
 
     let current_page = menu.active_page();
@@ -1116,35 +1137,86 @@ fn load_world(
     Ok(())
 }
 
-fn unload_world(
+fn unload_world_with_save(
     menu: &mut PauseMenuState,
     title: &mut TitleState,
+    save_error: &mut PauseSaveError,
     lifecycle: &mut WorldLifecycleParams,
     left_held: bool,
 ) {
-    let err = release_active_world(lifecycle);
-    menu.goto_page(UiPage::TitleMain, left_held);
-    lifecycle.cam_state.cursor_locked = false;
-    lifecycle.cam_state.just_locked_this_frame = false;
-
-    title.pending_delete = None;
-    title.error = err;
-    title.refresh_worlds(&lifecycle.saves_root.0);
-}
-
-fn release_active_world(lifecycle: &mut WorldLifecycleParams) -> Option<String> {
-    let save_err = if let Some(streamer) = lifecycle.streamer_host.take_and_reset_channel() {
-        save_and_shutdown_streamer(
+    // Phase 1 (Non-destructive Save): keep streamer and all active world state intact.
+    if let Some(streamer) = lifecycle.streamer_host.streamer.as_ref()
+        && let Err(err) = save_active_world(
             streamer,
             &lifecycle.cam_state,
             &lifecycle.player,
             lifecycle.fly_cam.single().ok(),
             Some(&lifecycle.inventory.profile),
         )
-        .err()
+    {
+        save_error.0 = Some(err);
+        menu.nav.mark_transition(left_held);
+        return;
+    }
+
+    // Phase 2 (Teardown & Return to Title): only runs after Phase 1 fully succeeds.
+    save_error.0 = None;
+    let shutdown_err = if let Some(streamer) = lifecycle.streamer_host.take_and_reset_channel() {
+        streamer
+            .shutdown()
+            .err()
+            .map(|e| format!("Failed to flush and close world storage: {e}"))
     } else {
         None
     };
+    finish_teardown_to_title(menu, title, lifecycle, left_held, shutdown_err);
+}
+
+fn discard_world_to_title(
+    menu: &mut PauseMenuState,
+    title: &mut TitleState,
+    save_error: &mut PauseSaveError,
+    lifecycle: &mut WorldLifecycleParams,
+    left_held: bool,
+) {
+    save_error.0 = None;
+    if let Some(streamer) = lifecycle.streamer_host.take_and_reset_channel() {
+        let _ = streamer.shutdown();
+    }
+    finish_teardown_to_title(menu, title, lifecycle, left_held, None);
+}
+
+fn finish_teardown_to_title(
+    menu: &mut PauseMenuState,
+    title: &mut TitleState,
+    lifecycle: &mut WorldLifecycleParams,
+    left_held: bool,
+    title_error: Option<String>,
+) {
+    teardown_session_state(lifecycle);
+    menu.goto_page(UiPage::TitleMain, left_held);
+    lifecycle.cam_state.cursor_locked = false;
+    lifecycle.cam_state.just_locked_this_frame = false;
+
+    title.pending_delete = None;
+    title.error = title_error;
+    title.refresh_worlds(&lifecycle.saves_root.0);
+}
+
+fn release_active_world(lifecycle: &mut WorldLifecycleParams) {
+    if let Some(streamer) = lifecycle.streamer_host.take_and_reset_channel() {
+        let _ = save_and_shutdown_streamer(
+            streamer,
+            &lifecycle.cam_state,
+            &lifecycle.player,
+            lifecycle.fly_cam.single().ok(),
+            Some(&lifecycle.inventory.profile),
+        );
+    }
+    teardown_session_state(lifecycle);
+}
+
+fn teardown_session_state(lifecycle: &mut WorldLifecycleParams) {
     lifecycle.inventory.reset();
 
     lifecycle.sync.clear_all(
@@ -1199,8 +1271,6 @@ fn release_active_world(lifecycle: &mut WorldLifecycleParams) -> Option<String> 
         atlas_slots,
         ChunkCoord::default(),
     );
-
-    save_err
 }
 
 #[inline]
@@ -2230,5 +2300,260 @@ mod tests {
             GameMode::Playing
         );
         assert!(app.world().non_send::<StreamerHost>().streamer.is_some());
+    }
+
+    #[test]
+    fn save_and_title_failure_preserves_session_and_retry_save_persists_losslessly() {
+        let guard = TempSavesGuard::new("two_phase_retry");
+        let (mut app, _) = setup_title_test_app(guard.0.clone());
+
+        click_title(&mut app, TitleAction::OpenNewWorld);
+        app.world_mut().resource_mut::<TitleState>().seed_input = "a".to_owned();
+        click_title(&mut app, TitleAction::CreateAndPlay);
+        step_until_world_settled(&mut app);
+
+        let world_dir = guard.0.join("world-1");
+        let brick_voxel = {
+            let world = app.world_mut();
+            let reg = Arc::clone(&world.resource::<BaseContentRegistry>().0);
+            let mut inv = world.resource_mut::<PlayerInventory>();
+            inv.profile.play_mode = PlayMode::Creative;
+            assert_eq!(inv.profile.inventory.add_item("core:brick", 5, &reg), 0);
+            world.resource_mut::<PlayerState>().mode = crate::player::MoveMode::Walk;
+            world.resource_mut::<CameraState>().yaw = 0.63;
+
+            let hit = world
+                .non_send::<StreamerHost>()
+                .streamer
+                .as_ref()
+                .unwrap()
+                .collider()
+                .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
+                .unwrap();
+            let place = hit.place_voxel;
+            let brick_id = reg.block_id_by_name("core:brick").unwrap();
+            let out = world
+                .non_send_mut::<StreamerHost>()
+                .streamer
+                .as_mut()
+                .unwrap()
+                .edit_block(place, brick_id);
+            assert_eq!(out.modified_voxels, 1);
+            (place, brick_id)
+        };
+        let (edited_vox, brick_id) = brick_voxel;
+        let b_cc = ChunkCoord::from_world_voxel(edited_vox[0], edited_vox[1], edited_vox[2]);
+        let b_lp = LocalPos::from_world_voxel(edited_vox[0], edited_vox[1], edited_vox[2]);
+
+        let terrain_count_before = app
+            .world_mut()
+            .query_filtered::<Entity, With<TerrainChunk>>()
+            .iter(app.world())
+            .count();
+        assert!(terrain_count_before > 0);
+
+        press_key(&mut app, KeyCode::Escape);
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Paused
+        );
+
+        // Inject real write failure on `player.toml.tmp` so Phase 1 fails.
+        let barrier = world_dir.join("player.toml.tmp");
+        fs::create_dir_all(&barrier).expect("create player.toml.tmp barrier");
+
+        click_menu(&mut app, MenuAction::SaveAndTitle);
+
+        // Active world session must remain 100% intact in Paused state.
+        {
+            let world = app.world_mut();
+            let menu = world.resource::<PauseMenuState>();
+            assert_eq!(menu.mode, GameMode::Paused);
+            assert_eq!(menu.page, UiPage::PauseMain);
+            assert!(world.non_send::<StreamerHost>().streamer.is_some());
+            assert_eq!(
+                world
+                    .query_filtered::<Entity, With<TerrainChunk>>()
+                    .iter(world)
+                    .count(),
+                terrain_count_before
+            );
+            assert_eq!(
+                world
+                    .non_send::<StreamerHost>()
+                    .streamer
+                    .as_ref()
+                    .unwrap()
+                    .chunk(b_cc)
+                    .unwrap()
+                    .get(b_lp.index())
+                    .block,
+                brick_id
+            );
+            let inv = world.resource::<PlayerInventory>();
+            assert_eq!(inv.profile.play_mode, PlayMode::Creative);
+            assert_eq!(inv.profile.inventory.instances().len(), 1);
+            assert_eq!(inv.profile.inventory.instances()[0].count, 5);
+            assert_eq!(
+                world.resource::<crate::player::PlayerState>().mode,
+                crate::player::MoveMode::Walk
+            );
+            assert!((world.resource::<CameraState>().yaw - 0.63).abs() < 1e-6);
+            assert!(world.resource::<PauseSaveError>().0.is_some());
+
+            let retry_vis = world
+                .query::<(&MenuButton, &Node)>()
+                .iter(world)
+                .find(|(b, _)| b.0 == MenuAction::RetrySave)
+                .unwrap()
+                .1
+                .display;
+            let discard_vis = world
+                .query::<(&MenuButton, &Node)>()
+                .iter(world)
+                .find(|(b, _)| b.0 == MenuAction::DiscardAndTitle)
+                .unwrap()
+                .1
+                .display;
+            let save_title_vis = world
+                .query::<(&MenuButton, &Node)>()
+                .iter(world)
+                .find(|(b, _)| b.0 == MenuAction::SaveAndTitle)
+                .unwrap()
+                .1
+                .display;
+            assert_eq!(retry_vis, Display::Flex);
+            assert_eq!(discard_vis, Display::Flex);
+            assert_eq!(save_title_vis, Display::None);
+        }
+
+        // Remove barrier and click Retry Save -> Phase 1 + Phase 2 succeed cleanly.
+        fs::remove_dir(&barrier).expect("remove barrier");
+        click_menu(&mut app, MenuAction::RetrySave);
+
+        {
+            let world = app.world_mut();
+            assert_eq!(world.resource::<PauseMenuState>().mode, GameMode::Title);
+            assert_eq!(
+                world.resource::<PauseMenuState>().active_page(),
+                Some(UiPage::TitleMain)
+            );
+            assert!(world.resource::<PauseSaveError>().0.is_none());
+            assert!(world.non_send::<StreamerHost>().streamer.is_none());
+            assert_eq!(
+                world
+                    .query_filtered::<Entity, With<TerrainChunk>>()
+                    .iter(world)
+                    .count(),
+                0
+            );
+            assert_eq!(world.resource::<Assets<Mesh>>().len(), 0);
+            assert_eq!(world.resource::<WorldSyncState>().visible_mesh_count(), 0);
+        }
+
+        // Reopen world and verify chunk edit, inventory, and pose persisted losslessly.
+        click_title(&mut app, TitleAction::PlayRow(0));
+        step_until_world_settled(&mut app);
+        {
+            let world = app.world();
+            assert_eq!(
+                world
+                    .non_send::<StreamerHost>()
+                    .streamer
+                    .as_ref()
+                    .unwrap()
+                    .chunk(b_cc)
+                    .unwrap()
+                    .get(b_lp.index())
+                    .block,
+                brick_id
+            );
+            let inv = world.resource::<PlayerInventory>();
+            assert_eq!(inv.profile.play_mode, PlayMode::Creative);
+            assert_eq!(inv.profile.inventory.instances().len(), 1);
+            assert_eq!(inv.profile.inventory.instances()[0].count, 5);
+            assert!((world.resource::<CameraState>().yaw - 0.63).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn save_and_title_failure_then_discard_tears_down_with_zero_residue() {
+        let guard = TempSavesGuard::new("two_phase_discard");
+        let (mut app, _) = setup_title_test_app(guard.0.clone());
+
+        click_title(&mut app, TitleAction::OpenNewWorld);
+        app.world_mut().resource_mut::<TitleState>().seed_input = "a".to_owned();
+        click_title(&mut app, TitleAction::CreateAndPlay);
+        step_until_world_settled(&mut app);
+
+        let world_dir = guard.0.join("world-1");
+        let initial_yaw = app.world().resource::<CameraState>().yaw;
+        {
+            let world = app.world_mut();
+            let reg = Arc::clone(&world.resource::<BaseContentRegistry>().0);
+            let mut inv = world.resource_mut::<PlayerInventory>();
+            assert_eq!(inv.profile.inventory.add_item("core:brick", 4, &reg), 0);
+            world.resource_mut::<CameraState>().yaw = initial_yaw + 1.25;
+        }
+
+        press_key(&mut app, KeyCode::Escape);
+
+        // Inject real write failure on `world.meta.tmp` before Save & Title.
+        let barrier = world_dir.join("world.meta.tmp");
+        fs::create_dir_all(&barrier).expect("create world.meta.tmp barrier");
+
+        click_menu(&mut app, MenuAction::SaveAndTitle);
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Paused
+        );
+        assert!(app.world().non_send::<StreamerHost>().streamer.is_some());
+        assert!(app.world().resource::<PauseSaveError>().0.is_some());
+
+        // Player explicitly clicks Discard & Title -> clean teardown without saving metadata/profile.
+        click_menu(&mut app, MenuAction::DiscardAndTitle);
+
+        {
+            let world = app.world_mut();
+            assert_eq!(world.resource::<PauseMenuState>().mode, GameMode::Title);
+            assert_eq!(
+                world.resource::<PauseMenuState>().active_page(),
+                Some(UiPage::TitleMain)
+            );
+            assert!(world.resource::<PauseSaveError>().0.is_none());
+            assert!(world.resource::<TitleState>().error.is_none());
+            assert!(world.non_send::<StreamerHost>().streamer.is_none());
+            assert_eq!(
+                world
+                    .query_filtered::<Entity, With<TerrainChunk>>()
+                    .iter(world)
+                    .count(),
+                0
+            );
+            assert_eq!(world.resource::<Assets<Mesh>>().len(), 0);
+            assert_eq!(world.resource::<WorldSyncState>().visible_mesh_count(), 0);
+            assert!(
+                world
+                    .resource::<PlayerInventory>()
+                    .profile
+                    .inventory
+                    .instances()
+                    .is_empty()
+            );
+        }
+
+        // Remove barrier and reopen world -> discarded yaw and inventory were not saved.
+        fs::remove_dir(&barrier).expect("remove barrier");
+        click_title(&mut app, TitleAction::PlayRow(0));
+        step_until_world_settled(&mut app);
+        assert!((app.world().resource::<CameraState>().yaw - initial_yaw).abs() < 1e-5);
+        assert!(
+            app.world()
+                .resource::<PlayerInventory>()
+                .profile
+                .inventory
+                .instances()
+                .is_empty()
+        );
     }
 }
