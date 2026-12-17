@@ -93,6 +93,8 @@ pub struct RenderTelemetry {
     pub multi_draw_indirect_count: AtomicBool,
     pub adapter_info: OnceLock<(String, String)>,
     pub clock_epoch: OnceLock<Instant>,
+    pub render_cpu_ns: AtomicU64,
+    pub timestamp_query_supported: AtomicBool,
     /// 最近一次提交给渲染提取的全局编辑序号（与具体区块网格版本解耦）。
     pub submitted_edit_seq: AtomicU64,
     /// 渲染线程 `RenderSystems::PostCleanup` 最近回签的全局编辑序号（非目标网格上传或像素上屏证明）。
@@ -108,6 +110,11 @@ impl RenderTelemetry {
             .map_or(0, |t| t.elapsed().as_nanos() as u64)
     }
 
+    #[inline]
+    pub fn render_cpu_ms(&self) -> f32 {
+        self.render_cpu_ns.load(Ordering::Relaxed) as f32 / 1_000_000.0
+    }
+
     pub fn snapshot(&self) -> RenderSnapshot {
         RenderSnapshot {
             gpu_ready_meshes: self.gpu_ready_meshes.load(Ordering::Relaxed),
@@ -118,6 +125,7 @@ impl RenderTelemetry {
             shadow_views: self.shadow_views.load(Ordering::Relaxed),
             preprocessing_mode: self.preprocessing_mode.load(Ordering::Relaxed),
             multi_draw_indirect_count: self.multi_draw_indirect_count.load(Ordering::Relaxed),
+            timestamp_query_supported: self.timestamp_query_supported.load(Ordering::Relaxed),
             adapter: self.adapter_info.get().cloned(),
         }
     }
@@ -133,6 +141,7 @@ pub struct RenderSnapshot {
     pub shadow_views: usize,
     pub preprocessing_mode: u8,
     pub multi_draw_indirect_count: bool,
+    pub timestamp_query_supported: bool,
     pub adapter: Option<(String, String)>,
 }
 
@@ -144,6 +153,9 @@ struct ExtractedTerrainMeshes {
     meshes: Vec<AssetId<Mesh>>,
     edit_seq: u64,
 }
+
+#[derive(Resource, Default)]
+struct RenderCpuFrameTimer(Option<Instant>);
 
 struct InstalledChunk {
     entity: Entity,
@@ -699,12 +711,15 @@ impl Plugin for WorldSyncPlugin {
             render_app
                 .insert_resource(SharedRenderTelemetry(telemetry))
                 .init_resource::<ExtractedTerrainMeshes>()
+                .init_resource::<RenderCpuFrameTimer>()
+                .add_systems(First, mark_render_cpu_start)
                 .add_systems(ExtractSchedule, extract_terrain_meshes)
                 .add_systems(
                     Render,
                     (
                         collect_render_metrics.in_set(RenderSystems::PrepareBindGroups),
-                        record_render_done.in_set(RenderSystems::PostCleanup),
+                        (record_render_done, record_render_cpu_end)
+                            .in_set(RenderSystems::PostCleanup),
                     ),
                 );
         }
@@ -1936,6 +1951,22 @@ fn lod_dist_sq(focus_l0: ChunkCoord, lod: LodCoord) -> i128 {
     dx * dx + dy * dy + dz * dz
 }
 
+fn mark_render_cpu_start(mut timer: ResMut<RenderCpuFrameTimer>) {
+    timer.0 = Some(Instant::now());
+}
+
+fn record_render_cpu_end(
+    mut timer: ResMut<RenderCpuFrameTimer>,
+    telemetry: Res<SharedRenderTelemetry>,
+) {
+    if let Some(start) = timer.0.take() {
+        telemetry
+            .0
+            .render_cpu_ns
+            .store(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
 fn extract_terrain_meshes(
     query: Extract<Query<&Mesh3d, With<TerrainChunk>>>,
     telemetry: Res<SharedRenderTelemetry>,
@@ -1998,10 +2029,13 @@ fn collect_render_metrics(
             .store(code, Ordering::Relaxed);
     }
     if let Some(device) = phases.render_device {
+        let features = device.features();
         telemetry.0.multi_draw_indirect_count.store(
-            device
-                .features()
-                .contains(WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT),
+            features.contains(WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT),
+            Ordering::Relaxed,
+        );
+        telemetry.0.timestamp_query_supported.store(
+            features.contains(WgpuFeatures::TIMESTAMP_QUERY),
             Ordering::Relaxed,
         );
     }
