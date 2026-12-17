@@ -429,6 +429,7 @@ impl MaterialExtension for TerrainExtension {
             )
         };
         if has_def("MESH_PIPELINE") {
+            descriptor.label = Some(Cow::Borrowed("verdantor_terrain_mesh_pipeline"));
             descriptor.vertex.buffers = vec![layout.0.get_layout(&[
                 ATTRIBUTE_PACKED_POS.at_shader_location(0),
                 ATTRIBUTE_PACKED_NORMAL.at_shader_location(1),
@@ -436,6 +437,7 @@ impl MaterialExtension for TerrainExtension {
                 ATTRIBUTE_MAT_WEIGHTS.at_shader_location(9),
             ])?];
         } else if has_def("PREPASS_PIPELINE") {
+            descriptor.label = Some(Cow::Borrowed("verdantor_terrain_prepass_pipeline"));
             let attrs: &[VertexAttributeDescriptor] =
                 if has_def("NORMAL_PREPASS_OR_DEFERRED_PREPASS") {
                     &[
