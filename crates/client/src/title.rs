@@ -11,8 +11,9 @@ use bevy::ui::RelativeCursorPosition;
 use bevy::window::PrimaryWindow;
 use voxel::ChunkCoord;
 use world::{
-    ContentRegistry, PlayMode, WorldSummary, create_world_dir, delete_world_dir, list_worlds,
-    load_player_profile, next_default_world_name, parse_seed_input, sanitize_world_name,
+    ContentRegistry, PlayMode, WorldHealth, WorldSummary, create_world_dir, delete_world_dir,
+    list_worlds, load_player_profile, next_default_world_name, parse_seed_input,
+    sanitize_world_name,
 };
 
 use crate::camera::{CameraState, FlyCamera, ViewConfig};
@@ -338,7 +339,11 @@ fn spawn_list_page(card: &mut ChildSpawnerCommands, show_list: bool) {
                     .with_children(|row| {
                         row.spawn(Node {
                             flex_direction: FlexDirection::Column,
+                            flex_grow: 1.0,
+                            flex_shrink: 1.0,
+                            min_width: Val::Px(0.0),
                             row_gap: Val::Px(2.0),
+                            margin: UiRect::right(Val::Px(8.0)),
                             ..default()
                         })
                         .with_children(|info| {
@@ -357,6 +362,7 @@ fn spawn_list_page(card: &mut ChildSpawnerCommands, show_list: bool) {
                         });
                         row.spawn(Node {
                             flex_direction: FlexDirection::Row,
+                            flex_shrink: 0.0,
                             column_gap: Val::Px(8.0),
                             ..default()
                         })
@@ -697,8 +703,11 @@ type TitleButtonQuery<'w, 's> = Query<
         &'static mut RelativeCursorPosition,
         &'static mut BackgroundColor,
         &'static mut BorderColor,
+        &'static mut Node,
+        &'static mut Visibility,
         Option<&'static TitleFieldBox>,
     ),
+    (Without<TitleOverlay>, Without<TitleRegion>),
 >;
 type TitleTextQuery<'w, 's> = Query<
     'w,
@@ -802,10 +811,10 @@ fn drive_title_screen(
             let triggered = ui
                 .buttons
                 .iter()
-                .find(|(btn, rel_cursor, _, _, _)| {
+                .find(|(btn, rel_cursor, _, _, _, _, _)| {
                     title_action_visible(active_page, &title, btn.0) && rel_cursor.cursor_over
                 })
-                .map(|(btn, _, _, _, _)| btn.0);
+                .map(|(btn, _, _, _, _, _, _)| btn.0);
             if let Some(action) = triggered {
                 menu.nav.consume_click();
                 apply_title_action(
@@ -930,9 +939,20 @@ fn apply_title_action(
         TitleAction::PlayRow(row) => {
             if let Some(summary) = title.row_world(row).cloned() {
                 title.pending_delete = None;
-                title.error = None;
-                if let Err(err) = load_world(&summary.path, menu, lifecycle, left_held) {
-                    title.error = Some(err);
+                match &summary.health {
+                    WorldHealth::Healthy { .. } => {
+                        title.error = None;
+                        if let Err(err) = load_world(&summary.path, menu, lifecycle, left_held) {
+                            title.error = Some(err);
+                        }
+                    }
+                    WorldHealth::Faulted { reason } => {
+                        title.error = Some(format!(
+                            "Cannot open faulted world '{}': {}",
+                            sanitize_ascii_display(&summary.dir_name),
+                            sanitize_ascii_display(reason),
+                        ));
+                    }
                 }
             }
         }
@@ -1187,7 +1207,8 @@ fn release_active_world(lifecycle: &mut WorldLifecycleParams) -> Option<String> 
 fn title_action_visible(page: UiPage, title: &TitleState, action: TitleAction) -> bool {
     match page {
         UiPage::TitleMain => match action {
-            TitleAction::PlayRow(i) | TitleAction::DeleteRow(i) => title.row_world(i).is_some(),
+            TitleAction::PlayRow(i) => title.row_world(i).is_some_and(WorldSummary::is_healthy),
+            TitleAction::DeleteRow(i) => title.row_world(i).is_some(),
             TitleAction::PrevPage | TitleAction::NextPage => title.worlds.len() > WORLDS_PER_PAGE,
             TitleAction::ConfirmDelete | TitleAction::CancelDelete => {
                 title.pending_delete.is_some()
@@ -1261,17 +1282,38 @@ fn sync_title_ui(
                 }
                 TitleTextSlot::RowName(idx) => {
                     if let Some(w) = title.row_world(idx) {
-                        set_text(&mut text, &w.dir_name);
+                        let clean_name = sanitize_ascii_display(&w.dir_name);
+                        if w.is_healthy() {
+                            set_text(&mut text, &clean_name);
+                            color.0 = TEXT_PRIMARY;
+                        } else {
+                            set_text(&mut text, &format!("[FAULT] {clean_name}"));
+                            color.0 = TEXT_ERROR;
+                        }
                     }
                 }
                 TitleTextSlot::RowInfo(idx) => {
                     if let Some(w) = title.row_world(idx) {
-                        let info = format!(
-                            "Seed #{:08x} | {} saved chunks",
-                            (w.seed ^ (w.seed >> 32)) as u32,
-                            w.saved_chunks
-                        );
-                        set_text(&mut text, &info);
+                        let time_str = format_modified_utc(w.modified_secs);
+                        match &w.health {
+                            WorldHealth::Healthy { seed, .. } => {
+                                let info = format!(
+                                    "Healthy | Seed #{:08x} | {time_str}",
+                                    (seed ^ (seed >> 32)) as u32
+                                );
+                                set_text(&mut text, &info);
+                                color.0 = TEXT_MUTED;
+                            }
+                            WorldHealth::Faulted { reason } => {
+                                let clean_reason = truncate_ascii_with_ellipsis(
+                                    &sanitize_ascii_display(reason),
+                                    44,
+                                );
+                                let info = format!("Fault: {clean_reason} | {time_str}");
+                                set_text(&mut text, &info);
+                                color.0 = TEXT_WARN;
+                            }
+                        }
                     }
                 }
                 TitleTextSlot::PageInfo => {
@@ -1280,7 +1322,8 @@ fn sync_title_ui(
                 }
                 TitleTextSlot::DeletePrompt => {
                     if let Some(ref name) = title.pending_delete {
-                        set_text(&mut text, &format!("Delete \"{name}\"?"));
+                        let clean_name = sanitize_ascii_display(name);
+                        set_text(&mut text, &format!("Delete \"{clean_name}\"?"));
                     }
                 }
                 TitleTextSlot::NameField => {
@@ -1311,14 +1354,19 @@ fn sync_title_ui(
                 }
                 TitleTextSlot::ErrorText => {
                     if let Some(ref err) = title.error {
-                        set_text(&mut text, err);
+                        set_text(&mut text, &sanitize_ascii_display(err));
                     }
                 }
             }
         }
     }
 
-    for (btn, mut rel_cursor, mut bg, mut border, field_box) in &mut ui.buttons {
+    for (btn, mut rel_cursor, mut bg, mut border, mut node, mut vis, field_box) in &mut ui.buttons {
+        if let TitleAction::PlayRow(idx) = btn.0 {
+            let show_play = active_page == Some(UiPage::TitleMain)
+                && title.row_world(idx).is_some_and(WorldSummary::is_healthy);
+            set_flex_vis(&mut node, &mut vis, show_play);
+        }
         let visible = active_page.is_some_and(|p| title_action_visible(p, title, btn.0));
         if route_changed || !visible {
             *rel_cursor = RelativeCursorPosition::default();
@@ -1354,6 +1402,55 @@ fn sync_title_ui(
         };
         apply_button_style(tone, hovered, pressed, &mut bg, &mut border);
     }
+}
+
+fn sanitize_ascii_display(raw: &str) -> String {
+    if raw.bytes().all(|b| b.is_ascii() && !b.is_ascii_control()) {
+        return raw.to_owned();
+    }
+    raw.chars()
+        .map(|ch| {
+            if ch.is_ascii() && !ch.is_ascii_control() {
+                ch
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
+fn truncate_ascii_with_ellipsis(text: &str, max_len: usize) -> String {
+    if text.len() <= max_len {
+        return text.to_owned();
+    }
+    if max_len <= 3 {
+        return ".".repeat(max_len);
+    }
+    format!("{}...", &text[..max_len - 3])
+}
+
+fn format_modified_utc(secs: u64) -> String {
+    if secs == 0 {
+        return "Unknown".to_owned();
+    }
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+
+    // Howard Hinnant civil-from-days conversion (proleptic Gregorian calendar, UTC).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
 }
 
 #[cfg(test)]
@@ -1886,7 +1983,7 @@ mod tests {
             assert_eq!(world.resource::<Assets<Mesh>>().len(), 0);
             assert_eq!(world.resource::<WorldSyncState>().visible_mesh_count(), 0);
             assert_eq!(world.resource::<TitleState>().worlds[0].dir_name, "world-1");
-            assert!(world.resource::<TitleState>().worlds[0].saved_chunks >= 1);
+            assert!(world.resource::<TitleState>().worlds[0].is_healthy());
         }
 
         // 3. 创建并进入世界 B (seed="b")，断言不含世界 A 的砖块。
@@ -1976,5 +2073,162 @@ mod tests {
             BlockId(1)
         );
         assert!((app.world().resource::<CameraState>().yaw - 0.42).abs() < 1e-5);
+    }
+
+    #[test]
+    fn title_ui_shows_faulted_worlds_blocks_play_allows_delete_and_uses_pure_ascii() {
+        assert_eq!(format_modified_utc(0), "Unknown");
+        assert_eq!(format_modified_utc(1_700_000_000), "2023-11-14 22:13 UTC");
+
+        let guard = TempSavesGuard::new("fault_ui");
+        let base_reg = Arc::clone(&BaseContentRegistry::default().0);
+        let healthy_dir = world::create_world_dir(&guard.0, "good-world", 123, &base_reg).unwrap();
+        let corrupt_dir = guard.0.join("bad-meta");
+        fs::create_dir_all(&corrupt_dir).unwrap();
+        fs::write(corrupt_dir.join("world.meta"), b"CORRUPT").unwrap();
+        let missing_meta_dir = guard.0.join("orphan-log");
+        fs::create_dir_all(&missing_meta_dir).unwrap();
+        fs::write(missing_meta_dir.join("chunks.log"), b"VDRC").unwrap();
+        let diag_dir = guard.0.join("diagnostics");
+        fs::create_dir_all(&diag_dir).unwrap();
+        fs::write(diag_dir.join("diag-1.toml"), "fps = 60\n").unwrap();
+
+        let t_good = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_500);
+        let t_bad = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_300);
+        let t_orphan = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(healthy_dir.join("world.meta"))
+            .unwrap()
+            .set_modified(t_good)
+            .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(corrupt_dir.join("world.meta"))
+            .unwrap()
+            .set_modified(t_bad)
+            .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(missing_meta_dir.join("chunks.log"))
+            .unwrap()
+            .set_modified(t_orphan)
+            .unwrap();
+
+        let (mut app, _) = setup_title_test_app(guard.0.clone());
+
+        {
+            let world = app.world_mut();
+            let worlds = &world.resource::<TitleState>().worlds;
+            assert_eq!(worlds.len(), 3);
+            assert_eq!(worlds[0].dir_name, "good-world");
+            assert!(worlds[0].is_healthy());
+            assert_eq!(worlds[1].dir_name, "bad-meta");
+            assert!(!worlds[1].is_healthy());
+            assert_eq!(worlds[2].dir_name, "orphan-log");
+            assert!(!worlds[2].is_healthy());
+
+            // 全部 Title UI 文本必须保持纯 ASCII，且不出现旧的 saved chunks 字段。
+            let mut text_q = world.query::<(&TitleTextSlot, &Text)>();
+            for (slot, text) in text_q.iter(world) {
+                assert!(text.0.is_ascii(), "Non-ASCII UI text: {:?}", text.0);
+                assert!(!text.0.contains("saved chunks"));
+                match *slot {
+                    TitleTextSlot::RowName(0) => assert_eq!(text.0, "good-world"),
+                    TitleTextSlot::RowInfo(0) => {
+                        assert!(text.0.contains("Healthy"));
+                        assert!(text.0.contains("Seed #"));
+                        assert!(text.0.contains("UTC"));
+                    }
+                    TitleTextSlot::RowName(1) => assert_eq!(text.0, "[FAULT] bad-meta"),
+                    TitleTextSlot::RowInfo(1) => {
+                        assert!(text.0.starts_with("Fault: "));
+                        assert!(text.0.contains("UTC"));
+                    }
+                    TitleTextSlot::RowName(2) => assert_eq!(text.0, "[FAULT] orphan-log"),
+                    TitleTextSlot::RowInfo(2) => {
+                        assert!(text.0.contains("Missing world.meta"));
+                    }
+                    _ => {}
+                }
+            }
+
+            // 健康档显示 Play/Delete；坏档隐藏 Play 但保留 Delete。
+            let mut btn_q = world.query::<(&TitleButton, &Node, &Visibility)>();
+            for (btn, node, vis) in btn_q.iter(world) {
+                match btn.0 {
+                    TitleAction::PlayRow(0) => {
+                        assert_eq!(node.display, Display::Flex);
+                        assert_eq!(*vis, Visibility::Inherited);
+                    }
+                    TitleAction::PlayRow(1) | TitleAction::PlayRow(2) => {
+                        assert_eq!(node.display, Display::None);
+                        assert_eq!(*vis, Visibility::Hidden);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 点击坏档 PlayRow(1) 绝不会启动世界或崩溃。
+        click_title(&mut app, TitleAction::PlayRow(1));
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Title
+        );
+        assert!(app.world().non_send::<StreamerHost>().streamer.is_none());
+
+        // 即使直接触发动作也必须显式拒绝并记录错误。
+        {
+            let mut sys = bevy::ecs::system::SystemState::<(
+                ResMut<TitleState>,
+                ResMut<PauseMenuState>,
+                WorldLifecycleParams,
+                MessageWriter<AppExit>,
+            )>::new(app.world_mut());
+            let (mut title, mut menu, mut lifecycle, mut exit) =
+                sys.get_mut(app.world_mut()).unwrap();
+            apply_title_action(
+                TitleAction::PlayRow(1),
+                &mut title,
+                &mut menu,
+                &mut lifecycle,
+                &mut exit,
+                false,
+            );
+            assert!(
+                title
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("faulted"))
+            );
+        }
+
+        // 允许对缺失 world.meta 的坏档执行二次确认删除。
+        click_title(&mut app, TitleAction::DeleteRow(2));
+        assert_eq!(
+            app.world()
+                .resource::<TitleState>()
+                .pending_delete
+                .as_deref(),
+            Some("orphan-log")
+        );
+        click_title(&mut app, TitleAction::ConfirmDelete);
+        assert!(!missing_meta_dir.exists());
+        assert_eq!(app.world().resource::<TitleState>().worlds.len(), 2);
+
+        // 也允许删除损坏 world.meta 的坏档。
+        click_title(&mut app, TitleAction::DeleteRow(1));
+        click_title(&mut app, TitleAction::ConfirmDelete);
+        assert!(!corrupt_dir.exists());
+        assert_eq!(app.world().resource::<TitleState>().worlds.len(), 1);
+
+        // 健康存档仍可正常游玩。
+        click_title(&mut app, TitleAction::PlayRow(0));
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Playing
+        );
+        assert!(app.world().non_send::<StreamerHost>().streamer.is_some());
     }
 }
