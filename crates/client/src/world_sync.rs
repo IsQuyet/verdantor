@@ -163,14 +163,6 @@ enum PendingInstallItem {
 
 impl PendingInstallItem {
     #[inline]
-    fn gpu_bytes(&self) -> usize {
-        match self {
-            Self::Fresh { packed, .. } => packed.stats.gpu_bytes,
-            Self::Restored(chunk) => chunk.gpu_bytes,
-        }
-    }
-
-    #[inline]
     fn upload_bytes(&self) -> usize {
         match self {
             Self::Fresh { packed, .. } => packed.stats.gpu_bytes,
@@ -323,7 +315,6 @@ const fn chunk_casts_shadow(level: u8, has_skylight: bool) -> bool {
 struct PendingDespawn {
     entity: Entity,
     mesh: Handle<Mesh>,
-    gpu_bytes: usize,
 }
 
 struct PackDone {
@@ -354,19 +345,16 @@ pub(crate) struct InitialWorldSeed(pub(crate) u64);
 pub struct WorldSyncState {
     events: Vec<WorldEvent>,
     pending_pack: HashMap<LodCoord, Arc<SurfaceGeometry>>,
-    pending_pack_bytes: usize,
     in_flight_pack: HashMap<LodCoord, u64>,
     next_pack_ticket: u64,
     pending_install: HashMap<LodCoord, PendingInstallItem>,
-    pending_install_bytes: usize,
     pending_subtree_counts: HashMap<LodCoord, [u32; 2]>,
     superseded: HashMap<LodCoord, InstalledChunk>,
     superseded_subtree_counts: HashMap<LodCoord, u32>,
     gpu_lru: GpuMeshLru,
     pending_hide: Vec<(LodCoord, Entity)>,
     pending_despawn: VecDeque<PendingDespawn>,
-    pending_despawn_bytes: usize,
-    pending_mesh_drops: VecDeque<(Handle<Mesh>, usize)>,
+    pending_mesh_drops: VecDeque<Handle<Mesh>>,
     prev_heavy_refinement: bool,
     installed: HashMap<LodCoord, InstalledChunk>,
     installed_by_level: [usize; LOD_LEVEL_COUNT],
@@ -383,7 +371,6 @@ pub struct WorldSyncState {
     pub total_input_vertices: usize,
     pub total_output_vertices: usize,
     pub total_triangles: usize,
-    pub total_installed_geom_bytes: usize,
     pub chunks_installed_total: u64,
     pub chunks_unloaded_total: u64,
     pub gpu_lru_restores_total: u64,
@@ -496,18 +483,15 @@ impl WorldSyncState {
         Self {
             events: Vec::with_capacity(512),
             pending_pack: HashMap::new(),
-            pending_pack_bytes: 0,
             in_flight_pack: HashMap::new(),
             next_pack_ticket: 0,
             pending_install: HashMap::new(),
-            pending_install_bytes: 0,
             pending_subtree_counts: HashMap::new(),
             superseded: HashMap::new(),
             superseded_subtree_counts: HashMap::new(),
             gpu_lru: GpuMeshLru::default(),
             pending_hide: Vec::new(),
             pending_despawn: VecDeque::new(),
-            pending_despawn_bytes: 0,
             pending_mesh_drops: VecDeque::new(),
             prev_heavy_refinement: false,
             installed: HashMap::new(),
@@ -525,7 +509,6 @@ impl WorldSyncState {
             total_input_vertices: 0,
             total_output_vertices: 0,
             total_triangles: 0,
-            total_installed_geom_bytes: 0,
             chunks_installed_total: 0,
             chunks_unloaded_total: 0,
             gpu_lru_restores_total: 0,
@@ -588,12 +571,9 @@ impl WorldSyncState {
         self.superseded.len()
     }
 
-    pub fn cpu_mesh_cache_bytes(&self, gpu_geom_bytes: usize) -> usize {
-        let active_resident =
-            self.total_installed_geom_bytes + self.pending_despawn_bytes + self.gpu_lru.total_bytes;
-        self.pending_pack_bytes
-            + self.pending_install_bytes
-            + active_resident.saturating_sub(gpu_geom_bytes)
+    /// 返回权威流式器真实的 CPU 网格缓存（`MeshLruCache`）驻留字节数。
+    pub fn cpu_mesh_cache_bytes(&self) -> usize {
+        self.last_stats.mesh_cache_bytes
     }
 
     pub fn is_settled(&self) -> bool {
@@ -616,14 +596,12 @@ impl WorldSyncState {
     ) {
         self.events.clear();
         self.pending_pack.clear();
-        self.pending_pack_bytes = 0;
         self.in_flight_pack.clear();
         for (_, item) in self.pending_install.drain() {
             if let PendingInstallItem::Restored(chunk) = item {
                 meshes.remove(&chunk.mesh);
             }
         }
-        self.pending_install_bytes = 0;
         self.pending_subtree_counts.clear();
         self.superseded_subtree_counts.clear();
         self.pending_hide.clear();
@@ -638,7 +616,7 @@ impl WorldSyncState {
         for old in self.pending_despawn.drain(..) {
             meshes.remove(&old.mesh);
         }
-        for (mesh, _) in self.pending_mesh_drops.drain(..) {
+        for mesh in self.pending_mesh_drops.drain(..) {
             meshes.remove(&mesh);
         }
         for entity in terrain_entities {
@@ -649,7 +627,6 @@ impl WorldSyncState {
             meshes.remove(id);
         }
 
-        self.pending_despawn_bytes = 0;
         self.prev_heavy_refinement = false;
         self.installed_by_level = [0; LOD_LEVEL_COUNT];
         self.l0_skylight.clear();
@@ -665,7 +642,6 @@ impl WorldSyncState {
         self.total_input_vertices = 0;
         self.total_output_vertices = 0;
         self.total_triangles = 0;
-        self.total_installed_geom_bytes = 0;
         self.chunks_installed_total = 0;
         self.chunks_unloaded_total = 0;
         self.gpu_lru_restores_total = 0;
@@ -1243,8 +1219,7 @@ impl WorldSyncState {
             {
                 break;
             }
-            if let Some((mesh, gpu_bytes)) = self.pending_mesh_drops.pop_front() {
-                self.pending_despawn_bytes -= gpu_bytes;
+            if let Some(mesh) = self.pending_mesh_drops.pop_front() {
                 meshes.remove(&mesh);
                 despawned += 1;
                 continue;
@@ -1252,7 +1227,6 @@ impl WorldSyncState {
             let Some(old) = self.pending_despawn.pop_front() else {
                 break;
             };
-            self.pending_despawn_bytes -= old.gpu_bytes;
             commands.entity(old.entity).despawn();
             meshes.remove(&old.mesh);
             despawned += 1;
@@ -1482,7 +1456,6 @@ impl WorldSyncState {
         self.total_input_vertices += stats.input_vertices;
         self.total_output_vertices += stats.output_vertices;
         self.total_triangles += stats.triangle_count;
-        self.total_installed_geom_bytes += stats.gpu_bytes;
         self.installed_by_level[level as usize] += 1;
     }
 
@@ -1490,7 +1463,6 @@ impl WorldSyncState {
         self.total_input_vertices += chunk.input_vertices;
         self.total_output_vertices += chunk.output_vertices;
         self.total_triangles += chunk.triangles;
-        self.total_installed_geom_bytes += chunk.gpu_bytes;
         self.installed_by_level[level as usize] += 1;
     }
 
@@ -1656,8 +1628,7 @@ impl WorldSyncState {
                 } else {
                     self.subtract_installed_stats(s, &old);
                     commands.entity(old.entity).despawn();
-                    self.pending_despawn_bytes += old.gpu_bytes;
-                    self.pending_mesh_drops.push_back((old.mesh, old.gpu_bytes));
+                    self.pending_mesh_drops.push_back(old.mesh);
                 }
             }
         }
@@ -1728,7 +1699,6 @@ impl WorldSyncState {
         self.total_input_vertices -= prev.input_vertices;
         self.total_output_vertices -= prev.output_vertices;
         self.total_triangles -= prev.triangles;
-        self.total_installed_geom_bytes -= prev.gpu_bytes;
         self.installed_by_level[coord.level as usize] -= 1;
     }
 
@@ -1738,11 +1708,9 @@ impl WorldSyncState {
     }
 
     fn push_raw_pending_despawn(&mut self, prev: InstalledChunk) {
-        self.pending_despawn_bytes += prev.gpu_bytes;
         self.pending_despawn.push_back(PendingDespawn {
             entity: prev.entity,
             mesh: prev.mesh,
-            gpu_bytes: prev.gpu_bytes,
         });
     }
 
@@ -1759,17 +1727,13 @@ impl WorldSyncState {
     }
 
     fn insert_pending_pack(&mut self, coord: LodCoord, geometry: Arc<SurfaceGeometry>) {
-        self.pending_pack_bytes += geometry.memory_bytes();
-        if let Some(prev) = self.pending_pack.insert(coord, geometry) {
-            self.pending_pack_bytes -= prev.memory_bytes();
-        } else {
+        if self.pending_pack.insert(coord, geometry).is_none() {
             self.adjust_pending_subtree(coord, 0, true);
         }
     }
 
     fn remove_pending_pack(&mut self, coord: LodCoord) -> Option<Arc<SurfaceGeometry>> {
         let prev = self.pending_pack.remove(&coord)?;
-        self.pending_pack_bytes -= prev.memory_bytes();
         self.adjust_pending_subtree(coord, 0, false);
         Some(prev)
     }
@@ -1787,9 +1751,7 @@ impl WorldSyncState {
     }
 
     fn insert_pending_install(&mut self, coord: LodCoord, item: PendingInstallItem) {
-        self.pending_install_bytes += item.gpu_bytes();
         if let Some(prev) = self.pending_install.insert(coord, item) {
-            self.pending_install_bytes -= prev.gpu_bytes();
             if let PendingInstallItem::Restored(chunk) = prev {
                 self.push_raw_pending_despawn(chunk);
             }
@@ -1800,7 +1762,6 @@ impl WorldSyncState {
 
     fn remove_pending_install(&mut self, coord: LodCoord) -> Option<PendingInstallItem> {
         let prev = self.pending_install.remove(&coord)?;
-        self.pending_install_bytes -= prev.gpu_bytes();
         self.adjust_pending_subtree(coord, 1, false);
         Some(prev)
     }
@@ -2889,5 +2850,38 @@ mod tests {
         assert_eq!(streaming_in_flight_limits(1, true, 0), (64, 64));
         assert_eq!(streaming_in_flight_limits(6, true, 0), (96, 96));
         assert_eq!(streaming_in_flight_limits(20, true, 0), (256, 256));
+    }
+
+    #[test]
+    fn cpu_mesh_cache_bytes_reports_real_streamer_mesh_lru_bytes() {
+        let mut streamer = WorldStreamer::new(
+            TerrainGenerator::new(TerrainConfig::default()),
+            StreamerConfig {
+                max_lod: 1,
+                ..StreamerConfig::default()
+            },
+        );
+        let mut events = Vec::new();
+        let origin = ChunkCoord::new(0, 0, 0);
+        streamer.update_focus(origin, 2);
+        streamer.wait_until_idle(&mut events);
+
+        let mut sync = WorldSyncState::new(false);
+        sync.last_stats = streamer.stats();
+        assert_eq!(
+            sync.cpu_mesh_cache_bytes(),
+            sync.last_stats.mesh_cache_bytes
+        );
+
+        // 向 +X 移动使部分边缘网格离开当前 Render Cut 并落入 CPU MeshLruCache，验证直接上报真实字节数。
+        events.clear();
+        streamer.update_focus(ChunkCoord::new(4, 0, 0), 2);
+        streamer.wait_until_idle(&mut events);
+        sync.last_stats = streamer.stats();
+        assert!(sync.last_stats.mesh_cache_bytes > 0);
+        assert_eq!(
+            sync.cpu_mesh_cache_bytes(),
+            sync.last_stats.mesh_cache_bytes
+        );
     }
 }
