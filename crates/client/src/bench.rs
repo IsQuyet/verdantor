@@ -66,6 +66,7 @@ struct BenchRunner {
     phase: BenchPhase,
     started_at: Instant,
     last_frame_at: Option<Instant>,
+    current_frame_ms: Option<f64>,
     warmup_left: usize,
     speed_mps: f32,
     cold: ColdLoadReport,
@@ -97,6 +98,7 @@ impl BenchRunner {
             phase: BenchPhase::ColdLoad,
             started_at: Instant::now(),
             last_frame_at: None,
+            current_frame_ms: None,
             warmup_left: WARMUP_FRAMES,
             speed_mps,
             cold: ColdLoadReport::default(),
@@ -139,20 +141,36 @@ impl Plugin for BenchPlugin {
             self.speed_mps,
             self.max_throughput,
         ))
+        .add_systems(Update, step_benchmark_move.in_set(ClientStep::Move))
         .add_systems(Last, step_benchmark.before(OnAppExitSystems));
     }
 }
 
-type BenchCamera<'w, 's> = Single<
-    'w,
-    's,
-    (
-        &'static mut Transform,
-        Has<DepthPrepass>,
-        Has<OcclusionCulling>,
-    ),
-    With<FlyCamera>,
->;
+type BenchCameraFlags<'w, 's> =
+    Single<'w, 's, (Has<DepthPrepass>, Has<OcclusionCulling>), With<FlyCamera>>;
+
+/// 在 `ClientStep::Move` 采样本帧真实墙钟步长并推进基准相机位移，确保后续 `Rebase`/`Stream` 在同帧可见最新位置。
+fn step_benchmark_move(
+    mut runner: ResMut<BenchRunner>,
+    mut camera: Single<&mut Transform, With<FlyCamera>>,
+) {
+    let now = Instant::now();
+    let frame_ms = runner
+        .last_frame_at
+        .map(|prev| now.duration_since(prev).as_secs_f64() * 1000.0);
+    runner.last_frame_at = Some(now);
+    runner.current_frame_ms = frame_ms;
+
+    if matches!(
+        runner.phase,
+        BenchPhase::MovingWarmup | BenchPhase::MovingMeasure
+    ) {
+        let step = advance_bench_flight(&mut camera, runner.speed_mps, frame_ms);
+        if runner.phase == BenchPhase::MovingMeasure {
+            runner.moving_distance_m += step;
+        }
+    }
+}
 
 #[expect(
     clippy::too_many_arguments,
@@ -160,20 +178,17 @@ type BenchCamera<'w, 's> = Single<
 )]
 fn step_benchmark(
     mut runner: ResMut<BenchRunner>,
-    mut sync: ResMut<WorldSyncState>,
+    sync: Res<WorldSyncState>,
     telemetry: Res<SharedRenderTelemetry>,
     pbr_stats: Option<Res<PbrAtlasStats>>,
     view_config: Res<ViewConfig>,
     render_scale: Option<Res<RenderScalePresenter>>,
-    mut camera: BenchCamera,
+    camera: BenchCameraFlags,
     windows: Query<&Window>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let now = Instant::now();
-    let frame_ms = runner
-        .last_frame_at
-        .map(|prev| now.duration_since(prev).as_secs_f64() * 1000.0);
-    runner.last_frame_at = Some(now);
+    let frame_ms = runner.current_frame_ms;
 
     let render = telemetry.0.snapshot();
     runner.last_render = Some(render.clone());
@@ -209,10 +224,6 @@ fn step_benchmark(
                     gpu_geom_mib: render.gpu_geom_bytes as f64 / (1024.0 * 1024.0),
                     cpu_cache_mib: sync.cpu_mesh_cache_bytes() as f64 / (1024.0 * 1024.0),
                 };
-                // 默认诚实基准全程沿用交互游玩配额；仅显式开启 --bench-max-throughput 时保留满吞吐特权。
-                if !runner.max_throughput {
-                    sync.burst_load_budget = false;
-                }
                 runner.phase = BenchPhase::StableWarmup;
                 runner.warmup_left = WARMUP_FRAMES;
             }
@@ -244,7 +255,6 @@ fn step_benchmark(
             }
         }
         BenchPhase::MovingWarmup => {
-            advance_bench_flight(&mut camera.0, runner.speed_mps, frame_ms);
             if runner.warmup_left == 0 {
                 runner.phase = BenchPhase::MovingMeasure;
             } else {
@@ -252,8 +262,6 @@ fn step_benchmark(
             }
         }
         BenchPhase::MovingMeasure => {
-            let step = advance_bench_flight(&mut camera.0, runner.speed_mps, frame_ms);
-            runner.moving_distance_m += step;
             if let Some(ms) = frame_ms {
                 runner.moving_ms.push(ms);
             }
@@ -302,8 +310,8 @@ fn step_benchmark(
                     window_mode,
                     scale,
                     anti_aliasing,
+                    camera.0,
                     camera.1,
-                    camera.2,
                     pbr_stats.as_deref().copied(),
                 );
                 runner.phase = BenchPhase::Done;
@@ -875,6 +883,18 @@ pub(crate) struct FrameSummary {
 }
 
 pub(crate) fn summarize(samples: &[f64]) -> FrameSummary {
+    if samples.is_empty() {
+        return FrameSummary {
+            samples: 0,
+            mean_ms: 0.0,
+            p50_ms: 0.0,
+            p95_ms: 0.0,
+            p99_ms: 0.0,
+            max_ms: 0.0,
+            fps_p50: 0.0,
+            fps_mean: 0.0,
+        };
+    }
     let mut sorted = samples.to_vec();
     sorted.sort_unstable_by(f64::total_cmp);
     let len = sorted.len();
@@ -1128,5 +1148,101 @@ mod tests {
             evaluate_moving_progress(MOVING_MIN_FRAMES_L0, MOVING_MIN_DISTANCE_L0_M, 0),
             MovingFinishState::Complete
         );
+    }
+
+    #[test]
+    fn stream_step_observes_final_long_dt_camera_position_before_last_settles_complete() {
+        use std::time::Duration;
+
+        use world::LodQuality;
+
+        use crate::world_sync::RenderTelemetry;
+
+        #[derive(Resource, Default)]
+        struct StreamObserved {
+            samples: Vec<(bool, Vec3, f32, usize)>,
+        }
+
+        fn observe_in_stream(
+            runner: Res<BenchRunner>,
+            camera: Single<&Transform, With<FlyCamera>>,
+            exits: Res<Messages<AppExit>>,
+            mut observed: ResMut<StreamObserved>,
+        ) {
+            observed.samples.push((
+                runner.phase == BenchPhase::MovingMeasure,
+                camera.translation,
+                runner.moving_distance_m,
+                exits.len(),
+            ));
+        }
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .configure_sets(
+                Update,
+                (
+                    ClientStep::Menu,
+                    ClientStep::Look,
+                    ClientStep::Move,
+                    ClientStep::Rebase,
+                    ClientStep::Stream,
+                    ClientStep::Edit,
+                    ClientStep::Hud,
+                )
+                    .chain(),
+            )
+            .insert_resource(WorldSyncState::new(false))
+            .insert_resource(SharedRenderTelemetry(Arc::new(RenderTelemetry::default())))
+            .insert_resource(ViewConfig {
+                radius_chunks: 8,
+                lod_max: 4,
+                lod_quality: LodQuality::Medium,
+            })
+            .insert_resource(StreamObserved::default())
+            .add_plugins(BenchPlugin {
+                pipelined_rendering: false,
+                speed_mps: 48.0,
+                max_throughput: false,
+            })
+            .add_systems(Update, observe_in_stream.in_set(ClientStep::Stream));
+
+        let forward = Vec3::new(0.25, 0.0, -0.968_245_8).normalize();
+        app.world_mut()
+            .spawn((FlyCamera, Transform::from_translation(forward * 100.0)));
+
+        {
+            let mut runner = app.world_mut().resource_mut::<BenchRunner>();
+            runner.phase = BenchPhase::MovingMeasure;
+            runner.stable_ms = vec![8.0; STABLE_FRAMES];
+            runner.moving_ms = vec![8.0; MOVING_MIN_FRAMES_LOD - 1];
+            runner.moving_distance_m = 100.0;
+            // 模拟最后一帧发生 1.0 s 卡顿：48 m/s * 1.0 s = +48 m -> 148 m >= 128 m。
+            runner.last_frame_at = Some(Instant::now() - Duration::from_millis(1000));
+        }
+
+        app.update();
+
+        let observed = app.world().resource::<StreamObserved>();
+        assert_eq!(observed.samples.len(), 1);
+        let (was_measuring, stream_pos, stream_dist, stream_exit_count) = observed.samples[0];
+        assert!(was_measuring, "Stream 阶段必须在 Last 结算退出前执行");
+        assert_eq!(
+            stream_exit_count, 0,
+            "Stream 阶段尚未进入 Last，不得提前发出 AppExit"
+        );
+        assert!(
+            stream_pos.length() >= 148.0 - 0.1 && stream_dist >= 148.0 - 0.1,
+            "Stream 必须观测到包含最终长帧步长后的相机位移: pos_len={}, dist={}",
+            stream_pos.length(),
+            stream_dist
+        );
+
+        let runner = app.world().resource::<BenchRunner>();
+        assert!(runner.phase == BenchPhase::Done);
+        assert!(!runner.moving_incomplete);
+        assert_eq!(runner.moving_ms.len(), MOVING_MIN_FRAMES_LOD);
+        assert!(runner.moving_distance_m >= 148.0 - 0.1);
+        assert_eq!(app.world().resource::<Messages<AppExit>>().len(), 1);
     }
 }
