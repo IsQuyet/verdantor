@@ -88,8 +88,8 @@ flowchart LR
 | --- | --- | --- | --- | --- |
 | 01 | [01-honest-benchmark-calibration.md](./01-honest-benchmark-calibration.md) | Track 1 · 基准 | None | `done` |
 | 02 | [02-three-tier-observability-base.md](./02-three-tier-observability-base.md) | Track 1 · 观测 | None | `done` |
-| 03 | [03-lockfree-save-listing-and-fault-visibility.md](./03-lockfree-save-listing-and-fault-visibility.md) | Track 1 · 持久化 | None | `ready-for-agent` |
-| 04 | [04-two-phase-save-and-title-exit.md](./04-two-phase-save-and-title-exit.md) | Track 1 · 会话 | None | `ready-for-agent` |
+| 03 | [03-lockfree-save-listing-and-fault-visibility.md](./03-lockfree-save-listing-and-fault-visibility.md) | Track 1 · 持久化 | None | `done` |
+| 04 | [04-two-phase-save-and-title-exit.md](./04-two-phase-save-and-title-exit.md) | Track 1 · 会话 | None | `done` |
 | 05 | [05-scoped-mesh-cleanup-and-streaming-debloat.md](./05-scoped-mesh-cleanup-and-streaming-debloat.md) | Track 1 · 流式 | None | `ready-for-agent` |
 | 06 | [06-settings-single-authority-and-render-decoupling.md](./06-settings-single-authority-and-render-decoupling.md) | Track 1 · 设置/渲染 | None | `ready-for-agent` |
 | 07 | [07-collision-hit-forwarding-and-material-fixes.md](./07-collision-hit-forwarding-and-material-fixes.md) | Track 1 · 交互/材质 | None | `ready-for-agent` |
