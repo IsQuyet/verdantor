@@ -111,7 +111,7 @@ pub fn list_worlds(saves_root: &Path) -> Vec<WorldSummary> {
     items.into_iter().map(|(_, summary)| summary).collect()
 }
 
-/// 清洗并校验世界目录名：仅保留安全 ASCII 字母/数字/`-`/`_`，空格转为 `-`，拒绝路径穿越与 Windows 保留名。
+/// 清洗并校验世界目录名：仅保留安全 ASCII 字母/数字/`-`/`_`，空格转为 `-`，拒绝路径穿越、系统保留名与内部工具目录名。
 pub fn sanitize_world_name(raw: &str) -> Result<String, String> {
     if raw.contains('/') || raw.contains('\\') || raw.contains('\0') || raw.contains(':') {
         return Err("World name cannot contain path separators".to_owned());
@@ -146,6 +146,9 @@ pub fn sanitize_world_name(raw: &str) -> Result<String, String> {
     }
     if is_windows_reserved_name(&out) {
         return Err(format!("'{out}' is a reserved system name"));
+    }
+    if is_reserved_utility_dir(&out) {
+        return Err(format!("World name '{out}' is reserved"));
     }
     Ok(out)
 }
@@ -254,6 +257,15 @@ pub fn delete_world_dir(saves_root: &Path, dir_name: &str) -> Result<(), String>
     if canonical_target.parent() != Some(canonical_root.as_path()) {
         return Err(format!(
             "Refusing to delete '{dir_name}' outside saves directory"
+        ));
+    }
+    if canonical_target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_reserved_utility_dir)
+    {
+        return Err(format!(
+            "Refusing to delete reserved utility directory '{dir_name}'"
         ));
     }
     if !is_world_dir(&canonical_target) {
@@ -681,5 +693,33 @@ mod tests {
         let remaining = list_worlds(&root.0);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].dir_name, "healthy-locked");
+    }
+
+    #[test]
+    fn reserved_utility_names_cannot_be_created_or_deleted_via_aliases() {
+        let root = TempSavesDir::new("reserved_diag");
+        let reg = ContentRegistry::builtin_core();
+
+        for name in ["diagnostics", "Diagnostics", "diagnostics!"] {
+            assert!(sanitize_world_name(name).is_err(), "must reject '{name}'");
+            assert!(
+                create_world_dir(&root.0, name, 42, reg).is_err(),
+                "create_world_dir must reject '{name}'"
+            );
+        }
+        assert!(fs::read_dir(&root.0).unwrap().next().is_none());
+
+        let diag_dir = root.0.join("diagnostics");
+        fs::create_dir_all(&diag_dir).unwrap();
+        fs::write(diag_dir.join("world.meta"), b"KEEP").unwrap();
+
+        for alias in ["diagnostics", "Diagnostics", "diagnostics.", "diagnostics "] {
+            assert!(
+                delete_world_dir(&root.0, alias).is_err(),
+                "delete_world_dir must refuse '{alias}'"
+            );
+        }
+        assert!(diag_dir.exists());
+        assert!(diag_dir.join("world.meta").is_file());
     }
 }
