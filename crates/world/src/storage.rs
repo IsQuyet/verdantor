@@ -341,6 +341,7 @@ struct SharedState {
     compact_requested: bool,
     compact_gen: u64,
     shutdown: bool,
+    discard_pending: bool,
     writer_exited: bool,
     last_error: Option<(io::ErrorKind, String)>,
 }
@@ -626,16 +627,7 @@ impl WorldStorage {
         Ok(())
     }
 
-    /// 优雅关闭：唤醒后台线程排空全部脏块、执行 `sync_data`（必要时 compact）并安全 `join` 退出（幂等）。
-    pub fn flush_and_shutdown(&self) -> io::Result<()> {
-        {
-            let mut state = self.shared.lock().map_err(|_| lock_poisoned())?;
-            state.shutdown = true;
-            let target_seq = state.next_seq;
-            state.flush_requested_seq = state.flush_requested_seq.max(target_seq);
-            self.cvar.notify_all();
-        }
-
+    fn join_writer(&self) -> io::Result<()> {
         let handle = self.join_handle.lock().map_err(|_| lock_poisoned())?.take();
         if let Some(handle) = handle
             && handle.join().is_err()
@@ -651,6 +643,30 @@ impl WorldStorage {
             return Err(io::Error::new(kind, msg));
         }
         Ok(())
+    }
+
+    /// 优雅关闭：唤醒后台线程排空全部脏块、执行 `sync_data`（必要时 compact）并安全 `join` 退出（幂等）。
+    pub fn flush_and_shutdown(&self) -> io::Result<()> {
+        {
+            let mut state = self.shared.lock().map_err(|_| lock_poisoned())?;
+            state.shutdown = true;
+            let target_seq = state.next_seq;
+            state.flush_requested_seq = state.flush_requested_seq.max(target_seq);
+            self.cvar.notify_all();
+        }
+        self.join_writer()
+    }
+
+    /// 立即丢弃未刷盘脏块队列并退出后台写者线程（不刷盘、不紧凑重整），供显式“放弃并返回标题”使用。
+    pub fn shutdown_without_flush(&self) {
+        if let Ok(mut state) = self.shared.lock() {
+            state.discard_pending = true;
+            state.pending.clear();
+            state.compact_requested = false;
+            state.shutdown = true;
+            self.cvar.notify_all();
+        }
+        let _ = self.join_writer();
     }
 }
 
@@ -778,22 +794,34 @@ fn writer_loop(
                 return;
             };
 
-            while state.pending.is_empty() && !state.shutdown && !state.compact_requested {
+            while state.pending.is_empty()
+                && !state.shutdown
+                && !state.compact_requested
+                && !state.discard_pending
+            {
                 let Ok(next) = cvar.wait(state) else {
                     return;
                 };
                 state = next;
             }
 
+            if state.discard_pending {
+                state.writer_exited = true;
+                cvar.notify_all();
+                return;
+            }
+
             if !state.pending.is_empty()
                 && !state.shutdown
                 && !state.compact_requested
+                && !state.discard_pending
                 && state.flush_requested_seq <= state.flushed_seq
                 && state.pending.len() < BATCH_FLUSH_CHUNKS
             {
                 let deadline = Instant::now() + COALESCE_WINDOW;
                 while !state.shutdown
                     && !state.compact_requested
+                    && !state.discard_pending
                     && state.flush_requested_seq <= state.flushed_seq
                     && state.pending.len() < BATCH_FLUSH_CHUNKS
                 {
@@ -808,6 +836,12 @@ fn writer_loop(
                         break;
                     }
                 }
+            }
+
+            if state.discard_pending {
+                state.writer_exited = true;
+                cvar.notify_all();
+                return;
             }
 
             let mut max_seq = state.flushed_seq;
@@ -834,6 +868,11 @@ fn writer_loop(
             match write_res {
                 Ok(()) => {
                     if let Ok(mut state) = shared.lock() {
+                        if state.discard_pending {
+                            state.writer_exited = true;
+                            cvar.notify_all();
+                            return;
+                        }
                         for &(coord, _, _, seq) in &batch_meta {
                             if state
                                 .pending
@@ -849,6 +888,11 @@ fn writer_loop(
                 }
                 Err(err) => {
                     if let Ok(mut state) = shared.lock() {
+                        if state.discard_pending {
+                            state.writer_exited = true;
+                            cvar.notify_all();
+                            return;
+                        }
                         state.last_error = Some((err.kind(), err.to_string()));
                         if state.shutdown {
                             state.writer_exited = true;
@@ -861,6 +905,18 @@ fn writer_loop(
                     continue;
                 }
             }
+        }
+
+        if shared.lock().is_ok_and(|mut s| {
+            if s.discard_pending {
+                s.writer_exited = true;
+                cvar.notify_all();
+                true
+            } else {
+                false
+            }
+        }) {
+            return;
         }
 
         if do_compact {
@@ -1519,5 +1575,45 @@ mod tests {
         assert!(!should_auto_compact(100, 10, 1024));
         assert!(!should_auto_compact(100, 50, 4 * 1024 * 1024));
         assert!(should_auto_compact(101, 50, 4 * 1024 * 1024));
+    }
+
+    #[test]
+    fn shutdown_without_flush_discards_pending_chunks_without_writing() {
+        let dir = TempWorldDir::new("discard_pending");
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let coord = ChunkCoord::new(0, 0, 0);
+        let mut edited = generator.generate_chunk(coord);
+        {
+            let mut edit = edited.edit();
+            edit.set_block(ChunkIndex::from_coords(4, 10, 4).unwrap(), brick_id());
+            edited = edit.finish();
+        }
+
+        {
+            let storage = WorldStorage::open(&dir.path, generator.config().seed).unwrap();
+            {
+                // Queue a pending chunk without notifying the writer so it stays pending
+                // deterministically until `shutdown_without_flush()` runs.
+                let mut state = storage.shared.lock().unwrap();
+                state.next_seq += 1;
+                let seq = state.next_seq;
+                state.pending.insert(
+                    coord,
+                    PendingEntry {
+                        chunk: Arc::new(edited),
+                        seq,
+                    },
+                );
+            }
+            assert_eq!(storage.pending_dirty_count(), 1);
+            storage.shutdown_without_flush();
+            assert_eq!(storage.pending_dirty_count(), 0);
+            // Subsequent Drop (`flush_and_shutdown`) must be a clean no-op.
+        }
+
+        let reopened = WorldStorage::open(&dir.path, 0).unwrap();
+        assert_eq!(reopened.saved_chunk_count(), 0);
+        assert!(reopened.load_chunk(coord).unwrap().is_none());
+        reopened.flush_and_shutdown().unwrap();
     }
 }
