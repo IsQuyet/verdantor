@@ -135,16 +135,15 @@ impl MeshLruCache {
         self.total_bytes = 0;
     }
 
-    #[cfg(test)]
     #[must_use]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
 
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn total_bytes(&self) -> usize {
-        self.total_bytes
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
     }
 
     #[cfg(test)]

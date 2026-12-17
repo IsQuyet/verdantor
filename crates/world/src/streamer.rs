@@ -172,6 +172,7 @@ pub struct WorldStats {
     pub in_flight_mesh: usize,
     pub total_chunk_bytes: usize,
     pub bytes_per_voxel: f64,
+    pub mesh_cache_bytes: usize,
     pub lod_chunks: [usize; LOD_LEVEL_COUNT],
 }
 
@@ -864,6 +865,7 @@ impl WorldStreamer {
             in_flight_mesh: self.in_flight_mesh.len() + self.in_flight_lod.len(),
             total_chunk_bytes: self.total_chunk_bytes,
             bytes_per_voxel,
+            mesh_cache_bytes: self.mesh_cache.total_bytes(),
             lod_chunks: std::array::from_fn(|i| self.delivered[i].len()),
         }
     }

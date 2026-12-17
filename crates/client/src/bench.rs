@@ -189,8 +189,7 @@ fn step_benchmark(
                     chunk_mib: stats.total_chunk_bytes as f64 / (1024.0 * 1024.0),
                     bytes_per_voxel: stats.bytes_per_voxel,
                     gpu_geom_mib: render.gpu_geom_bytes as f64 / (1024.0 * 1024.0),
-                    cpu_cache_mib: sync.cpu_mesh_cache_bytes(render.gpu_geom_bytes) as f64
-                        / (1024.0 * 1024.0),
+                    cpu_cache_mib: sync.cpu_mesh_cache_bytes() as f64 / (1024.0 * 1024.0),
                 };
                 // 稳态与移动阶段恢复常规安装预算，真实反映运行时每帧流式预算。
                 sync.burst_load_budget = false;
@@ -247,7 +246,7 @@ fn step_benchmark(
                 runner.moving_gpu_geom_max_bytes.max(render.gpu_geom_bytes);
             runner.moving_cpu_cache_max_bytes = runner
                 .moving_cpu_cache_max_bytes
-                .max(sync.cpu_mesh_cache_bytes(render.gpu_geom_bytes));
+                .max(sync.cpu_mesh_cache_bytes());
             runner.moving_superseded_max =
                 runner.moving_superseded_max.max(sync.superseded_count());
             runner.moving_pending_despawn_max = runner
