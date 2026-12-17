@@ -11,6 +11,10 @@ publish.workspace = true
 name = "verdantor"
 path = "src/main.rs"
 
+[features]
+default = []
+profile-tracy = ["bevy/trace", "bevy/trace_tracy"]
+
 [dependencies]
 bevy.workspace = true
 image.workspace = true

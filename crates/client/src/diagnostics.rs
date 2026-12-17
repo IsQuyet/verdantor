@@ -99,6 +99,14 @@ pub struct DiagnosticsPlugin;
 
 impl Plugin for DiagnosticsPlugin {
     fn build(&self, app: &mut App) {
+        // `bevy/trace_tracy` 会通过 `RenderPlugin` 自动挂载 `RenderDiagnosticsPlugin`；此处仅作防重补齐，默认构建零开销。
+        #[cfg(feature = "profile-tracy")]
+        if app.get_sub_app(bevy::render::RenderApp).is_some()
+            && !app.is_plugin_added::<bevy::render::diagnostic::RenderDiagnosticsPlugin>()
+        {
+            app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+        }
+
         app.init_resource::<FrameDiagnostics>()
             .init_resource::<MainCpuFrameTimer>()
             .init_resource::<DebugViewMode>()

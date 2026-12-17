@@ -174,6 +174,8 @@ pub fn build_pbr_atlas(
     }
 
     let albedo_array = make_array_image(
+        "verdantor_pbr_albedo_array",
+        "verdantor_pbr_albedo_array_view",
         target_w,
         target_h,
         layer_count,
@@ -182,6 +184,8 @@ pub fn build_pbr_atlas(
         albedo_data,
     );
     let normal_array = make_array_image(
+        "verdantor_pbr_normal_array",
+        "verdantor_pbr_normal_array_view",
         target_w,
         target_h,
         layer_count,
@@ -190,6 +194,8 @@ pub fn build_pbr_atlas(
         normal_data,
     );
     let orm_array = make_array_image(
+        "verdantor_pbr_orm_array",
+        "verdantor_pbr_orm_array_view",
         target_w,
         target_h,
         layer_count,
@@ -220,6 +226,8 @@ pub fn build_pbr_atlas(
 
 fn build_fallback_atlas(slots: Vec<PbrLayerAssignment>, build_ms: f64) -> BuiltPbrAtlas {
     let albedo_array = make_array_image(
+        "verdantor_pbr_albedo_array",
+        "verdantor_pbr_albedo_array_view",
         1,
         1,
         1,
@@ -228,6 +236,8 @@ fn build_fallback_atlas(slots: Vec<PbrLayerAssignment>, build_ms: f64) -> BuiltP
         vec![255, 255, 255, 255],
     );
     let normal_array = make_array_image(
+        "verdantor_pbr_normal_array",
+        "verdantor_pbr_normal_array_view",
         1,
         1,
         1,
@@ -236,6 +246,8 @@ fn build_fallback_atlas(slots: Vec<PbrLayerAssignment>, build_ms: f64) -> BuiltP
         vec![128, 128, 255, 255],
     );
     let orm_array = make_array_image(
+        "verdantor_pbr_orm_array",
+        "verdantor_pbr_orm_array_view",
         1,
         1,
         1,
@@ -684,7 +696,13 @@ fn renormalize_rgba_normals(raw: &mut [u8]) {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "构建 Texture2DArray 需要同步传入调试标签、维度、Mipmap 层数、像素格式与字节数据"
+)]
 fn make_array_image(
+    label: &'static str,
+    view_label: &'static str,
     width: u32,
     height: u32,
     layer_count: u32,
@@ -693,6 +711,7 @@ fn make_array_image(
     data: Vec<u8>,
 ) -> Image {
     let mut sampler = ImageSamplerDescriptor::linear();
+    sampler.label = Some("verdantor_pbr_atlas_sampler".to_owned());
     sampler.set_address_mode(ImageAddressMode::Repeat);
     sampler.set_anisotropic_filter(8);
 
@@ -700,7 +719,7 @@ fn make_array_image(
         data: Some(data),
         data_order: TextureDataOrder::LayerMajor,
         texture_descriptor: TextureDescriptor {
-            label: None,
+            label: Some(label),
             size: Extent3d {
                 width,
                 height,
@@ -715,6 +734,7 @@ fn make_array_image(
         },
         sampler: ImageSampler::Descriptor(sampler),
         texture_view_descriptor: Some(TextureViewDescriptor {
+            label: Some(view_label),
             dimension: Some(TextureViewDimension::D2Array),
             ..Default::default()
         }),
@@ -770,6 +790,26 @@ mod tests {
         assert_eq!(
             atlas.albedo_array.texture_descriptor.format,
             TextureFormat::Rgba8UnormSrgb
+        );
+        assert_eq!(
+            atlas.albedo_array.texture_descriptor.label,
+            Some("verdantor_pbr_albedo_array")
+        );
+        assert_eq!(
+            atlas.normal_array.texture_descriptor.label,
+            Some("verdantor_pbr_normal_array")
+        );
+        assert_eq!(
+            atlas.orm_array.texture_descriptor.label,
+            Some("verdantor_pbr_orm_array")
+        );
+        assert_eq!(
+            atlas
+                .albedo_array
+                .texture_view_descriptor
+                .as_ref()
+                .and_then(|v| v.label),
+            Some("verdantor_pbr_albedo_array_view")
         );
         assert_eq!(
             atlas

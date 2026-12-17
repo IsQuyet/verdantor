@@ -17,7 +17,7 @@ use bevy::prelude::*;
 use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::{
     Extent3d, Origin3d, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect,
-    TextureDimension, TextureFormat, TextureUsages,
+    TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
 };
 use bevy::render::renderer::RenderQueue;
 use bevy::render::texture::GpuImage;
@@ -322,6 +322,7 @@ pub fn build_light_volume_images() -> (Image, Image) {
     let valid_bytes = vec![255_u8; texel_count];
 
     let sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        label: Some("verdantor_light_volume_sampler".to_owned()),
         address_mode_u: ImageAddressMode::Repeat,
         address_mode_v: ImageAddressMode::Repeat,
         address_mode_w: ImageAddressMode::Repeat,
@@ -338,7 +339,12 @@ pub fn build_light_volume_images() -> (Image, Image) {
         TextureFormat::Rgba8Unorm,
         RenderAssetUsages::RENDER_WORLD,
     );
+    light_img.texture_descriptor.label = Some("verdantor_light_volume");
     light_img.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
+    light_img.texture_view_descriptor = Some(TextureViewDescriptor {
+        label: Some("verdantor_light_volume_view"),
+        ..Default::default()
+    });
     light_img.sampler = sampler.clone();
 
     let mut valid_img = Image::new(
@@ -348,7 +354,12 @@ pub fn build_light_volume_images() -> (Image, Image) {
         TextureFormat::R8Unorm,
         RenderAssetUsages::RENDER_WORLD,
     );
+    valid_img.texture_descriptor.label = Some("verdantor_light_valid_volume");
     valid_img.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
+    valid_img.texture_view_descriptor = Some(TextureViewDescriptor {
+        label: Some("verdantor_light_valid_volume_view"),
+        ..Default::default()
+    });
     valid_img.sampler = sampler;
 
     (light_img, valid_img)
@@ -597,6 +608,33 @@ mod tests {
         assert_eq!(
             state.pending_uploads.get(&ChunkCoord::new(16, 0, 0)),
             Some(&DEFAULT_SKY_TILE)
+        );
+    }
+
+    #[test]
+    fn light_volume_images_have_descriptive_gpu_debug_labels() {
+        let (light_img, valid_img) = build_light_volume_images();
+        assert_eq!(
+            light_img.texture_descriptor.label,
+            Some("verdantor_light_volume")
+        );
+        assert_eq!(
+            valid_img.texture_descriptor.label,
+            Some("verdantor_light_valid_volume")
+        );
+        assert_eq!(
+            light_img
+                .texture_view_descriptor
+                .as_ref()
+                .and_then(|v| v.label),
+            Some("verdantor_light_volume_view")
+        );
+        assert_eq!(
+            valid_img
+                .texture_view_descriptor
+                .as_ref()
+                .and_then(|v| v.label),
+            Some("verdantor_light_valid_volume_view")
         );
     }
 }
