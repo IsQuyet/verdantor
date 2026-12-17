@@ -13,13 +13,12 @@ const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
 
 const WORLD_META_FILE: &str = "world.meta";
-const WORLD_ARTIFACT_FILES: [&str; 7] = [
+const WORLD_ARTIFACT_FILES: [&str; 6] = [
     "world.meta.tmp",
     "chunks.log",
     "chunks.log.tmp",
     "player.toml",
     "player.toml.tmp",
-    "world.db",
     "world.redb",
 ];
 
@@ -87,7 +86,7 @@ pub fn list_worlds(saves_root: &Path) -> Vec<WorldSummary> {
         let Some(dir_name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if !is_single_child_dir_name(&dir_name) {
+        if !is_single_child_dir_name(&dir_name) || is_reserved_utility_dir(&dir_name) {
             continue;
         }
         let path = entry.path();
@@ -232,6 +231,11 @@ pub fn delete_world_dir(saves_root: &Path, dir_name: &str) -> Result<(), String>
     if !is_single_child_dir_name(dir_name) {
         return Err(format!("Invalid world directory name '{dir_name}'"));
     }
+    if is_reserved_utility_dir(dir_name) {
+        return Err(format!(
+            "Refusing to delete reserved utility directory '{dir_name}'"
+        ));
+    }
     let canonical_root = fs::canonicalize(saves_root).map_err(|e| {
         format!(
             "Saves directory '{}' unavailable: {e}",
@@ -275,6 +279,10 @@ fn is_single_child_dir_name(name: &str) -> bool {
     }
     let mut components = Path::new(name).components();
     matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+fn is_reserved_utility_dir(dir_name: &str) -> bool {
+    dir_name.eq_ignore_ascii_case("diagnostics")
 }
 
 fn is_windows_reserved_name(name: &str) -> bool {
@@ -350,7 +358,7 @@ fn inspect_world_dir(dir: &Path) -> Option<(SystemTime, WorldHealth)> {
 fn has_world_artifacts(dir: &Path) -> bool {
     WORLD_ARTIFACT_FILES
         .iter()
-        .any(|name| fs::symlink_metadata(dir.join(name)).is_ok())
+        .any(|name| fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.is_file()))
 }
 
 fn is_world_dir(dir: &Path) -> bool {
@@ -360,7 +368,10 @@ fn is_world_dir(dir: &Path) -> bool {
 fn fallback_dir_mtime(dir: &Path) -> SystemTime {
     let mut latest = UNIX_EPOCH;
     for name in WORLD_ARTIFACT_FILES {
-        if let Ok(t) = fs::metadata(dir.join(name)).and_then(|m| m.modified()) {
+        if let Ok(meta) = fs::metadata(dir.join(name))
+            && meta.is_file()
+            && let Ok(t) = meta.modified()
+        {
             latest = latest.max(t);
         }
     }
@@ -570,19 +581,30 @@ mod tests {
         fs::create_dir_all(&missing_meta_log_dir).unwrap();
         fs::write(missing_meta_log_dir.join("chunks.log"), b"VDRC").unwrap();
 
-        // 4. 缺失 world.meta 但残留 player.toml / world.db / world.meta.tmp 的世界目录。
-        let missing_meta_db_dir = root.0.join("missing-meta-db");
-        fs::create_dir_all(&missing_meta_db_dir).unwrap();
-        fs::write(missing_meta_db_dir.join("world.db"), b"db").unwrap();
+        // 4. 缺失 world.meta 但残留 player.toml / world.redb / world.meta.tmp 的世界目录。
+        let missing_meta_redb_dir = root.0.join("missing-meta-redb");
+        fs::create_dir_all(&missing_meta_redb_dir).unwrap();
+        fs::write(missing_meta_redb_dir.join("world.redb"), b"redb").unwrap();
 
         let meta_is_dir = root.0.join("meta-is-dir");
         fs::create_dir_all(meta_is_dir.join("world.meta")).unwrap();
 
-        // 5. 必须被忽略的工具目录与全局文件（绝不可误报为坏档）。
+        // 5. 必须被忽略的工具目录、误命名子目录与全局文件（绝不可误报为坏档或允许删除）。
         let diag_dir = root.0.join("diagnostics");
         fs::create_dir_all(&diag_dir).unwrap();
         fs::write(diag_dir.join("diag-123.toml"), "fps = 120\n").unwrap();
         fs::write(diag_dir.join("trace-123.csv"), "frame,frame_ms\n").unwrap();
+        // 即使 diagnostics/ 内误放了 world.meta 或 chunks.log，也必须无条件忽略且禁止删除。
+        fs::write(diag_dir.join("world.meta"), b"BAD").unwrap();
+        fs::write(diag_dir.join("chunks.log"), b"VDRC").unwrap();
+
+        let unrelated_db_dir = root.0.join("unrelated-db");
+        fs::create_dir_all(&unrelated_db_dir).unwrap();
+        fs::write(unrelated_db_dir.join("world.db"), b"sqlite").unwrap();
+
+        let subdir_named_log = root.0.join("subdir-named-log");
+        fs::create_dir_all(subdir_named_log.join("chunks.log")).unwrap();
+
         fs::create_dir_all(root.0.join("empty-utility-dir")).unwrap();
         fs::write(root.0.join("settings.toml"), "vsync = true\n").unwrap();
 
@@ -592,7 +614,7 @@ mod tests {
             &healthy_dir,
             &corrupt_meta_dir,
             &missing_meta_log_dir,
-            &missing_meta_db_dir,
+            &missing_meta_redb_dir,
             &meta_is_dir,
         ] {
             let meta = dir.join("world.meta");
@@ -612,9 +634,11 @@ mod tests {
         assert!(names.contains(&"healthy-locked"));
         assert!(names.contains(&"corrupt-meta"));
         assert!(names.contains(&"missing-meta-log"));
-        assert!(names.contains(&"missing-meta-db"));
+        assert!(names.contains(&"missing-meta-redb"));
         assert!(names.contains(&"meta-is-dir"));
         assert!(!names.contains(&"diagnostics"));
+        assert!(!names.contains(&"unrelated-db"));
+        assert!(!names.contains(&"subdir-named-log"));
         assert!(!names.contains(&"empty-utility-dir"));
 
         let healthy = listed
@@ -628,7 +652,7 @@ mod tests {
         for fault_name in [
             "corrupt-meta",
             "missing-meta-log",
-            "missing-meta-db",
+            "missing-meta-redb",
             "meta-is-dir",
         ] {
             let entry = listed.iter().find(|w| w.dir_name == fault_name).unwrap();
@@ -638,14 +662,19 @@ mod tests {
             assert!(!reason.is_empty() && reason.is_ascii(), "reason={reason}");
         }
 
-        // 坏档目录允许删除，但非世界工具目录仍禁止删除。
+        // 坏档目录允许删除，但保留工具目录及非世界目录仍禁止删除。
         delete_world_dir(&root.0, "corrupt-meta").unwrap();
         delete_world_dir(&root.0, "missing-meta-log").unwrap();
-        delete_world_dir(&root.0, "missing-meta-db").unwrap();
+        delete_world_dir(&root.0, "missing-meta-redb").unwrap();
         delete_world_dir(&root.0, "meta-is-dir").unwrap();
         assert!(delete_world_dir(&root.0, "diagnostics").is_err());
+        assert!(delete_world_dir(&root.0, "Diagnostics").is_err());
+        assert!(delete_world_dir(&root.0, "unrelated-db").is_err());
+        assert!(delete_world_dir(&root.0, "subdir-named-log").is_err());
         assert!(delete_world_dir(&root.0, "empty-utility-dir").is_err());
         assert!(diag_dir.exists());
+        assert!(unrelated_db_dir.exists());
+        assert!(subdir_named_log.exists());
 
         #[cfg(windows)]
         drop(_exclusive_lock);
