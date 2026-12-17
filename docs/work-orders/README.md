@@ -86,8 +86,8 @@ flowchart LR
 
 | 编号 | 工单文件 | 阶段 / 归属 | Blocked by | 状态 |
 | --- | --- | --- | --- | --- |
-| 01 | [01-honest-benchmark-calibration.md](./01-honest-benchmark-calibration.md) | Track 1 · 基准 | None | `ready-for-agent` |
-| 02 | [02-three-tier-observability-base.md](./02-three-tier-observability-base.md) | Track 1 · 观测 | None | `ready-for-agent` |
+| 01 | [01-honest-benchmark-calibration.md](./01-honest-benchmark-calibration.md) | Track 1 · 基准 | None | `done` |
+| 02 | [02-three-tier-observability-base.md](./02-three-tier-observability-base.md) | Track 1 · 观测 | None | `done` |
 | 03 | [03-lockfree-save-listing-and-fault-visibility.md](./03-lockfree-save-listing-and-fault-visibility.md) | Track 1 · 持久化 | None | `ready-for-agent` |
 | 04 | [04-two-phase-save-and-title-exit.md](./04-two-phase-save-and-title-exit.md) | Track 1 · 会话 | None | `ready-for-agent` |
 | 05 | [05-scoped-mesh-cleanup-and-streaming-debloat.md](./05-scoped-mesh-cleanup-and-streaming-debloat.md) | Track 1 · 流式 | None | `ready-for-agent` |
