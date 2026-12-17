@@ -86,15 +86,15 @@ pub(crate) fn parse_repro_pose_arg(raw: &str) -> Result<ReproPose, String> {
 /// - 尖刺录制仅在 `Playing` 态且通过 60 帧冷启动预热后生效，避免标题页/暂停态 33ms 响应式休眠污染卡顿日志。
 ///
 /// # Performance Overhead / Tradeoffs
-/// - 热路径每帧仅向预分配定容环形数组写入 1 条 `TraceRow` 并排空定容 `RenderTelemetry` 环形槽位（`< 1 µs`，零运行期堆分配、零磁盘 I/O）；
+/// - 热路径每帧仅向预分配定容环形数组写入 1 条 `TraceRow` 并通过一次短暂 `Mutex` 排空定容 16 槽位 `RenderCpuRing`（零运行期堆分配、零磁盘 I/O）；
 ///   分位数与 24 柱波形仅在 HUD 刷新或导出时按需计算（进程级崩溃上下文快照以 1 Hz 低频更新字符串）。
-/// - `DebugViewMode::Off` 时 0 Gizmo 调用、0 材质写入；无锁竞争。
+/// - `DebugViewMode::Off` 时 0 Gizmo 调用、0 材质写入。
 ///
 /// # High-level Mechanism
-/// - `mark_main_cpu_start`（`First`）递增单调 `frame_seq` 并计时，`record_main_cpu_end`（`Last`）收口主世界单帧 CPU 耗时；
+/// - `mark_main_cpu_start`（`First`）递增单调 `frame_seq` 并以 `First[N] -> First[N+1]` 墙钟量度主循环真实帧间隔，`record_main_cpu_end`（`Last`）收口主世界单帧 CPU 耗时；
 /// - `RenderApp` 在 `First -> RenderSystems::PostCleanup` 量度渲染线程调度墙钟耗时（含交换链/呈现等待），并按 `frame_seq` 写入定容环形槽位；
-/// - `sample_frame_diagnostics` 在 `ClientStep::Edit` 后、`ClientStep::Hud` 前以真实墙钟 `Time<Real>` 采集未截断帧间隔，
-///   将 `frame_ms` 与上一帧结束时捕获的 `PrevFrameTelemetry`、`main_cpu_ms` 严格按 `frame_seq` 对齐，并按到达批次异步回填对应 `frame_seq` 的 `render_cpu_ms`；
+/// - `sample_frame_diagnostics` 在 `ClientStep::Edit` 后、`ClientStep::Hud` 前读取 `last_completed_seq` 对应的 `First->First` 间隔与 `main_cpu_ms`（规避 `TimeSender` 2 槽 FIFO 滞后错位与 `Time<Virtual>` 250ms 截断），
+///   并排空 `RenderCpuRing` 按 `frame_seq` 异步回填 `TraceRow` / `SpikeEvent` / `F9` 缓冲（先回填再检查 `F9` 满容自动落盘）；
 /// - `gpu_pass_ms` 仅在开启 `profile-tracy` 时采集自异步独立到达的硬件 GPU Pass 时间戳批次（不强绑定 1:1 帧序号），默认构建完全跳过扫描。
 pub struct DiagnosticsPlugin;
 
@@ -132,6 +132,8 @@ impl Plugin for DiagnosticsPlugin {
 #[derive(Resource, Default)]
 pub(crate) struct MainCpuFrameTimer {
     frame_start: Option<Instant>,
+    prev_first_at: Option<Instant>,
+    last_interval_ms: Option<f32>,
     current_seq: u64,
     last_completed_seq: Option<u64>,
     last_completed_ms: f32,
@@ -142,11 +144,23 @@ impl MainCpuFrameTimer {
     pub(crate) fn current_seq(&self) -> u64 {
         self.current_seq
     }
+
+    #[cfg(test)]
+    pub(crate) fn rewind_prev_first(&mut self, delta: Duration) {
+        if let Some(prev) = self.prev_first_at {
+            self.prev_first_at = prev.checked_sub(delta).or(Some(prev));
+        }
+    }
 }
 
 fn mark_main_cpu_start(mut timer: ResMut<MainCpuFrameTimer>) {
+    let now = Instant::now();
+    timer.last_interval_ms = timer
+        .prev_first_at
+        .map(|prev| (now.duration_since(prev).as_secs_f64() * 1000.0) as f32);
+    timer.prev_first_at = Some(now);
+    timer.frame_start = Some(now);
     timer.current_seq = timer.current_seq.wrapping_add(1).max(1);
-    timer.frame_start = Some(Instant::now());
 }
 
 fn record_main_cpu_end(mut timer: ResMut<MainCpuFrameTimer>) {
@@ -384,9 +398,6 @@ pub struct FrameDiagnostics {
     ring: Box<[TraceRow]>,
     ring_cursor: usize,
     ring_len: usize,
-    latest_main_cpu_ms: f32,
-    latest_render_cpu_ms: Option<f32>,
-    latest_gpu_pass_ms: Option<f32>,
     #[cfg(feature = "profile-tracy")]
     last_gpu_batch_time: Option<Instant>,
     ema_ms: f64,
@@ -409,9 +420,6 @@ impl Default for FrameDiagnostics {
             ring: vec![TraceRow::default(); RING_HISTORY_LEN].into_boxed_slice(),
             ring_cursor: 0,
             ring_len: 0,
-            latest_main_cpu_ms: 0.0,
-            latest_render_cpu_ms: None,
-            latest_gpu_pass_ms: None,
             #[cfg(feature = "profile-tracy")]
             last_gpu_batch_time: None,
             ema_ms: 8.0,
@@ -468,13 +476,6 @@ impl FrameDiagnostics {
         } else {
             self.playing_frames = 0;
         }
-        self.latest_main_cpu_ms = row.main_cpu_ms;
-        if let Some(render_ms) = row.render_cpu_ms {
-            self.latest_render_cpu_ms = Some(render_ms);
-        }
-        if let Some(gpu_ms) = row.gpu_pass_ms {
-            self.latest_gpu_pass_ms = Some(gpu_ms);
-        }
         self.ring[self.ring_cursor] = row;
         self.ring_cursor = (self.ring_cursor + 1) % RING_HISTORY_LEN;
         if self.ring_len < RING_HISTORY_LEN {
@@ -489,12 +490,19 @@ impl FrameDiagnostics {
         Some(row)
     }
 
+    fn latest_ring_row(&self) -> Option<&TraceRow> {
+        if self.ring_len == 0 {
+            return None;
+        }
+        let idx = (self.ring_cursor + RING_HISTORY_LEN - 1) % RING_HISTORY_LEN;
+        Some(&self.ring[idx])
+    }
+
     /// 按提取帧序号 `frame_seq` 异步回填已完成的 `RenderApp` 耗时，避免流水线并发帧错位覆盖。
     fn backfill_render_cpu_ms(&mut self, frame_seq: u64, render_cpu_ms: f32) {
         if frame_seq == 0 || !render_cpu_ms.is_finite() || render_cpu_ms < 0.0 {
             return;
         }
-        self.latest_render_cpu_ms = Some(render_cpu_ms);
 
         for offset in 0..self.ring_len {
             let idx = (self.ring_cursor + RING_HISTORY_LEN - 1 - offset) % RING_HISTORY_LEN;
@@ -984,19 +992,32 @@ fn capture_frame_telemetry(sources: &DiagnosticSources) -> PrevFrameTelemetry {
 }
 
 fn sample_frame_diagnostics(sources: DiagnosticSources, mut diag: ResMut<FrameDiagnostics>) {
-    // 优先使用真实墙钟 Time<Real>（绝不被 Time<Virtual> 250ms 封顶截断），仅在未挂 TimePlugin 的极简测试回退 Time。
-    let dt_ms = (sources
-        .real_time
-        .as_deref()
-        .map_or_else(|| sources.time.delta_secs_f64(), Time::delta_secs_f64)
-        * 1000.0) as f32;
+    let cur = capture_frame_telemetry(&sources);
+    let (completed_seq, dt_ms, main_cpu_ms) = if let Some(timer) = sources.main_cpu_timer.as_deref()
+    {
+        let Some(seq) = timer.last_completed_seq else {
+            // 首帧尚未完成 Last，先对齐捕获首帧遥测基线后退出，避免写入重复的 frame=1 行。
+            diag.prev_frame = Some(cur);
+            return;
+        };
+        (
+            seq,
+            timer.last_interval_ms.unwrap_or(0.0),
+            timer.last_completed_ms,
+        )
+    } else {
+        // 未挂载 MainCpuFrameTimer 的独立单元测试回退 Time<Real>（绝不被 Time<Virtual> 250ms 封顶截断）。
+        let dt_ms = (sources
+            .real_time
+            .as_deref()
+            .map_or_else(|| sources.time.delta_secs_f64(), Time::delta_secs_f64)
+            * 1000.0) as f32;
+        (0, dt_ms, 0.0)
+    };
     let is_playing = sources
         .menu
         .as_deref()
         .is_none_or(PauseMenuState::is_playing);
-    let (completed_seq, main_cpu_ms) = sources.main_cpu_timer.as_deref().map_or((0, 0.0), |t| {
-        (t.last_completed_seq.unwrap_or(0), t.last_completed_ms)
-    });
     #[cfg(feature = "profile-tracy")]
     let gpu_pass_ms = sources
         .diagnostics_store
@@ -1005,8 +1026,7 @@ fn sample_frame_diagnostics(sources: DiagnosticSources, mut diag: ResMut<FrameDi
     #[cfg(not(feature = "profile-tracy"))]
     let gpu_pass_ms: Option<f32> = None;
 
-    let cur = capture_frame_telemetry(&sources);
-    // Time<Real>::delta() 与 First->Last 量度的都是上一帧，将其与上一帧捕获的 CPU 阶段/队列快照同帧对齐；
+    // First[N] -> First[N+1] 间隔与 First->Last 耗时量度的都是已完成帧 N，将其与上一帧捕获的 CPU 阶段/队列快照同帧对齐；
     // render_cpu_ms 初值为 None，待 RenderApp 完成后按 frame_seq 异步精确回填。
     let aligned = diag.prev_frame.replace(cur).unwrap_or(cur);
     let row = aligned.to_trace_row(completed_seq, dt_ms, main_cpu_ms, None, gpu_pass_ms);
@@ -1023,13 +1043,6 @@ fn sample_frame_diagnostics(sources: DiagnosticSources, mut diag: ResMut<FrameDi
         && let Some(recorded_row) = recorded
     {
         diag.trace_rows.push(recorded_row);
-        if diag.trace_rows.len() >= TRACE_MAX_SAMPLES {
-            let saves_root = sources
-                .saves_root
-                .as_deref()
-                .map_or_else(|| PathBuf::from("saves"), |r| r.0.clone());
-            flush_trace_to_disk(&mut diag, &saves_root, now);
-        }
     }
 
     let mut drained_render = [(0_u64, 0_u64); RENDER_CPU_RING_CAP];
@@ -1041,7 +1054,15 @@ fn sample_frame_diagnostics(sources: DiagnosticSources, mut diag: ResMut<FrameDi
         diag.backfill_render_cpu_ms(seq, ns as f32 / 1_000_000.0);
     }
 
-    // 以 1 Hz 低频刷新进程级崩溃上下文，热路径零锁竞争。
+    if diag.trace_recording && diag.trace_rows.len() >= TRACE_MAX_SAMPLES {
+        let saves_root = sources
+            .saves_root
+            .as_deref()
+            .map_or_else(|| PathBuf::from("saves"), |r| r.0.clone());
+        flush_trace_to_disk(&mut diag, &saves_root, now);
+    }
+
+    // 以 1 Hz 低频刷新进程级崩溃上下文。
     let should_sync_crash = diag
         .last_crash_sync
         .is_none_or(|prev| now.saturating_sub(prev) >= CRASH_CTX_SYNC_INTERVAL);
@@ -1179,6 +1200,7 @@ fn build_diagnostic_snapshot(
     let stats = sources.sync.stats();
     let queues = sources.sync.queue_snapshot();
     let perf = diag.summary();
+    let latest_row = diag.latest_ring_row().copied().unwrap_or_default();
     let (gpu_adapter, backend) = render
         .adapter
         .unwrap_or_else(|| ("unknown".to_owned(), "unknown".to_owned()));
@@ -1308,9 +1330,9 @@ fn build_diagnostic_snapshot(
             max_ms: perf.max_ms,
             spikes_over_16ms_window: perf.spikes_over_16ms,
             total_spikes_over_20ms: diag.total_spikes(),
-            main_cpu_ms: diag.latest_main_cpu_ms,
-            render_cpu_ms: diag.latest_render_cpu_ms,
-            gpu_pass_ms: diag.latest_gpu_pass_ms,
+            main_cpu_ms: latest_row.main_cpu_ms,
+            render_cpu_ms: latest_row.render_cpu_ms,
+            gpu_pass_ms: latest_row.gpu_pass_ms,
             cpu_stream_view_ms: queues.stream_view_ms,
             cpu_stream_poll_ms: queues.stream_poll_ms,
             cpu_pack_install_ms: queues.pack_install_ms,
@@ -1909,6 +1931,7 @@ mod tests {
 
     #[test]
     fn f10_exports_toml_and_ring_csv_with_three_tier_timings_and_400ms_spike() {
+        use std::collections::HashSet;
         use std::sync::atomic::AtomicBool;
 
         use bevy::diagnostic::{Diagnostic, DiagnosticMeasurement, DiagnosticPath};
@@ -1955,16 +1978,23 @@ mod tests {
             app.update();
         };
 
-        // 1. 预热阶段：未收到 RenderApp 与 GPU 批次时，render_cpu_ms 与 gpu_pass_ms 均应保留 None（CSV 为空单元格）。
-        for _ in 0..=SPIKE_WARMUP_FRAMES {
+        // 1. 预热阶段（Frame 1 先建立基线跳过，随后 61 帧入环）：未收到 RenderApp 与 GPU 批次时，
+        //    render_cpu_ms 与 gpu_pass_ms 均应保留 None（CSV 为空单元格）。
+        for _ in 0..=(SPIKE_WARMUP_FRAMES + 1) {
             advance_and_update(&mut app, 6, 6);
         }
 
         // 在尖刺帧打开真实工作负载以验证 First -> Last 实际测得正值 main_cpu_ms。
         busy_work.store(true, Ordering::Relaxed);
-        advance_and_update(&mut app, 8, 8);
+        advance_and_update(&mut app, 6, 6);
         let seq_spike = app.world().resource::<MainCpuFrameTimer>().current_seq();
         busy_work.store(false, Ordering::Relaxed);
+
+        // 模拟主线程 400ms 真实主循环间隔卡顿（同时故意让 Time<Real> 仅推进 6ms 以模拟 Bevy TimeSender 2-slot FIFO 滞后），
+        // 验证 400ms 尖刺仍严格绑定在 seq_spike 上而不是错位到 seq_spike + 1！
+        app.world_mut()
+            .resource_mut::<MainCpuFrameTimer>()
+            .rewind_prev_first(Duration::from_millis(400));
 
         // 在尖刺汇报帧到达一批硬件 GPU Pass 时间戳（profile-tracy 下会被采集，默认构建保持零开销跳过）。
         let mut store = DiagnosticsStore::default();
@@ -1984,8 +2014,7 @@ mod tests {
         }
         app.insert_resource(store);
 
-        // 模拟主线程 400ms 尖刺（同时 Time<Virtual> 被截断为 250ms），对应的 completed_seq 为 seq_spike。
-        advance_and_update(&mut app, 400, 250);
+        advance_and_update(&mut app, 6, 6);
         let seq_post = app
             .world()
             .resource::<MainCpuFrameTimer>()
@@ -2008,7 +2037,11 @@ mod tests {
         assert_eq!(diag.total_spikes(), 1);
         let spike = &diag.recent_spikes()[0];
         assert_eq!(spike.frame_index, seq_spike);
-        assert!((spike.frame_ms - 400.0).abs() < 1e-2);
+        assert!(
+            spike.frame_ms >= 400.0 && spike.frame_ms < 450.0,
+            "400ms 主循环间隔必须严格落在 seq_spike 上，不受 TimeSender FIFO 滞后错位: got {}",
+            spike.frame_ms
+        );
         assert!(
             spike.main_cpu_ms > 0.5,
             "First -> Last 必须实测出正值主线程耗时: got {}",
@@ -2036,14 +2069,25 @@ mod tests {
         let toml_text = fs::read_to_string(toml_file.expect("diag-<ts>.toml written")).unwrap();
         let ring_text = fs::read_to_string(ring_file.expect("ring-<ts>.csv written")).unwrap();
 
-        assert!(toml_text.contains("main_cpu_ms ="));
-        assert!(toml_text.contains("render_cpu_ms = 3.0"));
+        // TOML [perf] 必须与最新环形尾帧 seq_post 一致：render_cpu_ms = 3.0，且因 seq_post 无新 GPU 批次而省略 gpu_pass_ms
+        // （同时 [[perf.recent_spikes]] 仍完整保留 seq_spike 上的 gpu_pass_ms = 3.75）。
+        let perf_header = toml_text
+            .split("[perf]")
+            .nth(1)
+            .and_then(|s| s.split("[[perf.recent_spikes]]").next())
+            .expect("[perf] section before recent_spikes");
+        assert!(perf_header.contains("main_cpu_ms ="));
+        assert!(perf_header.contains("render_cpu_ms = 3.0"));
+        assert!(
+            !perf_header.contains("gpu_pass_ms ="),
+            "[perf] 不得把上一帧陈旧 gpu_pass_ms 顺延到无新 GPU 批次的尾帧: {perf_header}"
+        );
+        assert!(toml_text.contains("ring_buffer_frames ="));
         if cfg!(feature = "profile-tracy") {
             assert!(toml_text.contains("gpu_pass_ms = 3.75"));
         } else {
             assert!(!toml_text.contains("gpu_pass_ms ="));
         }
-        assert!(toml_text.contains("ring_buffer_frames ="));
 
         let ring_lines: Vec<&str> = ring_text.lines().collect();
         assert_eq!(
@@ -2052,10 +2096,31 @@ mod tests {
             "ring-<ts>.csv 必须包含全部前后帧与尖刺波形"
         );
         assert!(ring_lines[0].contains("main_cpu_ms,render_cpu_ms,gpu_pass_ms"));
+
+        // 验证环形帧号严格递增且无重复 `1`。
+        let mut seen_frames = HashSet::new();
+        let mut prev_frame = 0_u64;
+        for line in &ring_lines[1..] {
+            let f: u64 = line.split(',').next().unwrap().parse().unwrap();
+            assert!(
+                f > prev_frame,
+                "ring frame must strictly increase: {f} after {prev_frame}"
+            );
+            assert!(seen_frames.insert(f), "duplicate frame id {f}");
+            prev_frame = f;
+        }
+
         let spike_line_idx = ring_lines
             .iter()
-            .position(|l| l.contains(",400.000,"))
-            .expect("ring csv must contain 400.000ms spike");
+            .enumerate()
+            .skip(1)
+            .find_map(|(idx, l)| {
+                let mut cols = l.split(',');
+                let frame_id: u64 = cols.next()?.parse().ok()?;
+                let frame_ms: f32 = cols.next()?.parse().ok()?;
+                (frame_id == seq_spike && frame_ms >= 400.0).then_some(idx)
+            })
+            .expect("ring csv must record >=400ms spike on exact seq_spike row");
         assert!(spike_line_idx > 1, "must contain pre-spike frames");
         assert!(
             spike_line_idx + 1 < ring_lines.len(),
@@ -2077,7 +2142,87 @@ mod tests {
         let cols_warmup: Vec<&str> = ring_lines[1].split(',').collect();
         assert_eq!(cols_warmup[7], "");
         assert_eq!(cols_warmup[8], "");
-        assert!(ring_lines[1].contains(",0.000,,,"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f9_auto_flush_at_capacity_includes_backfilled_render_cpu_ms_on_final_row() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "verdantor_f9_autoflush_test_{}_{nanos}",
+            std::process::id()
+        ));
+        let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+
+        let mut app = App::new();
+        app.insert_resource(Time::<Real>::default())
+            .insert_resource(Time::<Virtual>::default())
+            .insert_resource(Time::<()>::default())
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ViewConfig>()
+            .insert_resource(CameraState::new(false))
+            .insert_resource(WorldSyncState::new(false))
+            .insert_resource(SharedRenderTelemetry(Arc::clone(&telemetry)))
+            .insert_resource(SavesRoot(dir.clone()))
+            .add_plugins(DiagnosticsPlugin);
+
+        // 先走过 Frame 1 建立基线，再按 F9 启动录制。
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F9);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        assert!(
+            app.world()
+                .resource::<FrameDiagnostics>()
+                .is_recording_trace()
+        );
+
+        // 推进至还差 1 帧达到 TRACE_MAX_SAMPLES（F9 开启当帧在 sample_frame_diagnostics 之后生效，尚无样本入队）。
+        for _ in 0..(TRACE_MAX_SAMPLES - 1) {
+            app.update();
+        }
+        assert!(
+            app.world()
+                .resource::<FrameDiagnostics>()
+                .is_recording_trace()
+        );
+
+        // 在第 3,600 帧即将录制的 completed_seq 上预置异步到达的 render_cpu_ms (12.345ms)。
+        let final_seq = app.world().resource::<MainCpuFrameTimer>().current_seq();
+        telemetry.push_render_cpu_sample(final_seq, 12_345_000);
+
+        // 第 3,600 帧触发自动落盘：必须先回填 final_seq 的 12.345ms 再写盘清空！
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<FrameDiagnostics>()
+                .is_recording_trace()
+        );
+
+        let diag_dir = dir.join("diagnostics");
+        let trace_file = fs::read_dir(&diag_dir)
+            .expect("diagnostics dir created")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("trace-") && n.ends_with(".csv"))
+            })
+            .expect("auto-flushed trace csv written");
+        let csv_text = fs::read_to_string(&trace_file).expect("read trace csv");
+        let lines: Vec<&str> = csv_text.lines().collect();
+        assert_eq!(lines.len(), 1 + TRACE_MAX_SAMPLES);
+        let last_cols: Vec<&str> = lines.last().unwrap().split(',').collect();
+        assert_eq!(last_cols[0], final_seq.to_string());
+        assert_eq!(last_cols[7], "12.345");
 
         let _ = fs::remove_dir_all(&dir);
     }
