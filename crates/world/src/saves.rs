@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,22 +12,64 @@ const MAX_WORLD_NAME_LEN: usize = 64;
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
 
+const WORLD_META_FILE: &str = "world.meta";
+const WORLD_ARTIFACT_FILES: [&str; 7] = [
+    "world.meta.tmp",
+    "chunks.log",
+    "chunks.log.tmp",
+    "player.toml",
+    "player.toml.tmp",
+    "world.db",
+    "world.redb",
+];
+
 const WINDOWS_RESERVED_NAMES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-/// `./saves/<world_dir>/` 下的世界目录只读摘要（供标题界面列表展示）。
+/// 世界存档目录健康状态（仅基于轻量元数据检查，绝不扫描区块正文）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorldHealth {
+    Healthy { seed: u64, format_version: u32 },
+    Faulted { reason: String },
+}
+
+/// `./saves/<world_dir>/` 下的世界目录只读摘要（供标题界面无锁展示与坏档隔离）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorldSummary {
     pub dir_name: String,
     pub path: PathBuf,
-    pub seed: u64,
-    pub saved_chunks: usize,
     pub modified_secs: u64,
+    pub health: WorldHealth,
 }
 
-/// 扫描 `saves_root` 直接子目录中包含 `world.meta` 的世界，按修改时间降序排序；目录不存在时返回空列表。
+impl WorldSummary {
+    #[must_use]
+    pub const fn is_healthy(&self) -> bool {
+        matches!(self.health, WorldHealth::Healthy { .. })
+    }
+
+    #[must_use]
+    pub const fn seed(&self) -> Option<u64> {
+        match self.health {
+            WorldHealth::Healthy { seed, .. } => Some(seed),
+            WorldHealth::Faulted { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn fault_reason(&self) -> Option<&str> {
+        match &self.health {
+            WorldHealth::Healthy { .. } => None,
+            WorldHealth::Faulted { reason } => Some(reason.as_str()),
+        }
+    }
+}
+
+/// 无锁快速列举 `saves_root` 下的世界目录（仅读取 `world.meta` 与文件时间戳，绝不扫描区块日志）。
+///
+/// 缺失或损坏的坏档目录会以 [`WorldHealth::Faulted`] 保留在结果中；全局文件与非世界子目录（如 `diagnostics/`）会被忽略。
 #[must_use]
 pub fn list_worlds(saves_root: &Path) -> Vec<WorldSummary> {
     let Ok(entries) = fs::read_dir(saves_root) else {
@@ -48,15 +91,9 @@ pub fn list_worlds(saves_root: &Path) -> Vec<WorldSummary> {
             continue;
         }
         let path = entry.path();
-        let meta_path = path.join("world.meta");
-        if !meta_path.is_file() {
-            continue;
-        }
-        let Ok(meta) = WorldStorage::read_meta(&path) else {
+        let Some((modified, health)) = inspect_world_dir(&path) else {
             continue;
         };
-        let saved_chunks = WorldStorage::saved_chunk_count_in_dir(&path);
-        let modified = latest_world_mtime(&path, &meta_path);
         let modified_secs = modified
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -65,9 +102,8 @@ pub fn list_worlds(saves_root: &Path) -> Vec<WorldSummary> {
             WorldSummary {
                 dir_name,
                 path,
-                seed: meta.seed,
-                saved_chunks,
                 modified_secs,
+                health,
             },
         ));
     }
@@ -191,7 +227,7 @@ pub fn create_world_dir(
     Ok(target)
 }
 
-/// 安全删除位于 `saves_root` 直接子目录且包含 `world.meta` 的世界目录（严防路径穿越）。
+/// 安全删除位于 `saves_root` 直接子目录的世界目录（含损坏世界目录，严防路径穿越与误删非世界目录）。
 pub fn delete_world_dir(saves_root: &Path, dir_name: &str) -> Result<(), String> {
     if !is_single_child_dir_name(dir_name) {
         return Err(format!("Invalid world directory name '{dir_name}'"));
@@ -216,9 +252,9 @@ pub fn delete_world_dir(saves_root: &Path, dir_name: &str) -> Result<(), String>
             "Refusing to delete '{dir_name}' outside saves directory"
         ));
     }
-    if !canonical_target.join("world.meta").is_file() {
+    if !is_world_dir(&canonical_target) {
         return Err(format!(
-            "Refusing to delete '{dir_name}': missing world.meta"
+            "Refusing to delete '{dir_name}': not a world directory"
         ));
     }
 
@@ -259,14 +295,90 @@ fn has_case_insensitive_entry(root: &Path, dir_name: &str) -> bool {
     })
 }
 
-fn latest_world_mtime(dir: &Path, meta_path: &Path) -> SystemTime {
-    let meta_time = fs::metadata(meta_path)
-        .and_then(|m| m.modified())
-        .unwrap_or(UNIX_EPOCH);
-    let log_time = fs::metadata(dir.join("chunks.log"))
-        .and_then(|m| m.modified())
-        .unwrap_or(UNIX_EPOCH);
-    meta_time.max(log_time)
+fn inspect_world_dir(dir: &Path) -> Option<(SystemTime, WorldHealth)> {
+    let meta_path = dir.join(WORLD_META_FILE);
+    match fs::symlink_metadata(&meta_path) {
+        Ok(meta_fs) => {
+            let mtime = meta_fs
+                .modified()
+                .unwrap_or_else(|_| fallback_dir_mtime(dir));
+            if !meta_fs.is_file() {
+                return Some((
+                    mtime,
+                    WorldHealth::Faulted {
+                        reason: "world.meta is not a regular file".to_owned(),
+                    },
+                ));
+            }
+            match WorldStorage::read_meta(dir) {
+                Ok(meta) => Some((
+                    mtime,
+                    WorldHealth::Healthy {
+                        seed: meta.seed,
+                        format_version: meta.format_version,
+                    },
+                )),
+                Err(err) => Some((
+                    mtime,
+                    WorldHealth::Faulted {
+                        reason: format_meta_error("Invalid or unreadable world.meta", &err),
+                    },
+                )),
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if has_world_artifacts(dir) {
+                Some((
+                    fallback_dir_mtime(dir),
+                    WorldHealth::Faulted {
+                        reason: "Missing world.meta".to_owned(),
+                    },
+                ))
+            } else {
+                None
+            }
+        }
+        Err(err) => Some((
+            fallback_dir_mtime(dir),
+            WorldHealth::Faulted {
+                reason: format_meta_error("Cannot access world.meta", &err),
+            },
+        )),
+    }
+}
+
+fn has_world_artifacts(dir: &Path) -> bool {
+    WORLD_ARTIFACT_FILES
+        .iter()
+        .any(|name| fs::symlink_metadata(dir.join(name)).is_ok())
+}
+
+fn is_world_dir(dir: &Path) -> bool {
+    fs::symlink_metadata(dir.join(WORLD_META_FILE)).is_ok() || has_world_artifacts(dir)
+}
+
+fn fallback_dir_mtime(dir: &Path) -> SystemTime {
+    let mut latest = UNIX_EPOCH;
+    for name in WORLD_ARTIFACT_FILES {
+        if let Ok(t) = fs::metadata(dir.join(name)).and_then(|m| m.modified()) {
+            latest = latest.max(t);
+        }
+    }
+    if latest == UNIX_EPOCH {
+        latest = fs::metadata(dir)
+            .and_then(|m| m.modified())
+            .unwrap_or(UNIX_EPOCH);
+    }
+    latest
+}
+
+fn format_meta_error(prefix: &str, err: &io::Error) -> String {
+    let msg = err.to_string();
+    if msg.is_ascii() && !msg.is_empty() {
+        format!("{prefix}: {msg}")
+    } else {
+        format!("{prefix} ({:?})", err.kind())
+    }
 }
 
 fn random_nonzero_seed() -> u64 {
@@ -395,10 +507,13 @@ mod tests {
         let listed = list_worlds(&root.0);
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].dir_name, "world-1");
-        assert_eq!(listed[0].seed, 101);
+        assert_eq!(listed[0].seed(), Some(101));
+        assert!(listed[0].is_healthy());
+        assert_eq!(listed[0].fault_reason(), None);
         assert_eq!(listed[0].modified_secs, 1_700_000_500);
         assert_eq!(listed[1].dir_name, "world-2");
-        assert_eq!(listed[1].seed, 202);
+        assert_eq!(listed[1].seed(), Some(202));
+        assert!(listed[1].is_healthy());
         assert_eq!(listed[1].modified_secs, 1_700_000_000);
 
         // 外部目录与非世界子目录绝不允许删除。
@@ -416,5 +531,126 @@ mod tests {
         delete_world_dir(&root.0, "world-1").unwrap();
         assert!(!dir1.exists());
         assert_eq!(list_worlds(&root.0).len(), 1);
+    }
+
+    #[test]
+    fn list_worlds_exposes_faulted_worlds_ignores_utility_dirs_and_never_scans_chunks_log() {
+        let root = TempSavesDir::new("faults");
+        assert!(list_worlds(&root.0).is_empty());
+
+        let file_as_root = root.0.join("not_a_dir");
+        fs::write(&file_as_root, b"x").unwrap();
+        assert!(list_worlds(&file_as_root).is_empty());
+        fs::remove_file(&file_as_root).unwrap();
+
+        let reg = ContentRegistry::builtin_core();
+
+        // 1. 健康世界：写入损坏的 chunks.log 并在 Windows 下独占锁住，证明 list_worlds 绝不打开/扫描 chunks.log。
+        let healthy_dir = create_world_dir(&root.0, "healthy-locked", 777, reg).unwrap();
+        let log_path = healthy_dir.join("chunks.log");
+        fs::write(&log_path, b"GARBAGE_NOT_VDRC_MUST_NOT_BE_SCANNED").unwrap();
+        #[cfg(windows)]
+        let _exclusive_lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&log_path)
+                .unwrap()
+        };
+
+        // 2. 元数据损坏的世界目录。
+        let corrupt_meta_dir = root.0.join("corrupt-meta");
+        fs::create_dir_all(&corrupt_meta_dir).unwrap();
+        fs::write(corrupt_meta_dir.join("world.meta"), b"BAD_MAGIC_BYTES").unwrap();
+
+        // 3. 缺失 world.meta 但残留 chunks.log 的世界目录。
+        let missing_meta_log_dir = root.0.join("missing-meta-log");
+        fs::create_dir_all(&missing_meta_log_dir).unwrap();
+        fs::write(missing_meta_log_dir.join("chunks.log"), b"VDRC").unwrap();
+
+        // 4. 缺失 world.meta 但残留 player.toml / world.db / world.meta.tmp 的世界目录。
+        let missing_meta_db_dir = root.0.join("missing-meta-db");
+        fs::create_dir_all(&missing_meta_db_dir).unwrap();
+        fs::write(missing_meta_db_dir.join("world.db"), b"db").unwrap();
+
+        let meta_is_dir = root.0.join("meta-is-dir");
+        fs::create_dir_all(meta_is_dir.join("world.meta")).unwrap();
+
+        // 5. 必须被忽略的工具目录与全局文件（绝不可误报为坏档）。
+        let diag_dir = root.0.join("diagnostics");
+        fs::create_dir_all(&diag_dir).unwrap();
+        fs::write(diag_dir.join("diag-123.toml"), "fps = 120\n").unwrap();
+        fs::write(diag_dir.join("trace-123.csv"), "frame,frame_ms\n").unwrap();
+        fs::create_dir_all(root.0.join("empty-utility-dir")).unwrap();
+        fs::write(root.0.join("settings.toml"), "vsync = true\n").unwrap();
+
+        // 固定相同 mtime 测试按 dir_name 升序的确定性决胜。
+        let same_time = UNIX_EPOCH + Duration::from_secs(1_750_000_000);
+        for dir in [
+            &healthy_dir,
+            &corrupt_meta_dir,
+            &missing_meta_log_dir,
+            &missing_meta_db_dir,
+            &meta_is_dir,
+        ] {
+            let meta = dir.join("world.meta");
+            if meta.is_file() {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&meta)
+                    .unwrap()
+                    .set_modified(same_time)
+                    .unwrap();
+            }
+        }
+
+        let listed = list_worlds(&root.0);
+        let names: Vec<&str> = listed.iter().map(|w| w.dir_name.as_str()).collect();
+        assert_eq!(names.len(), 5, "listed={names:?}");
+        assert!(names.contains(&"healthy-locked"));
+        assert!(names.contains(&"corrupt-meta"));
+        assert!(names.contains(&"missing-meta-log"));
+        assert!(names.contains(&"missing-meta-db"));
+        assert!(names.contains(&"meta-is-dir"));
+        assert!(!names.contains(&"diagnostics"));
+        assert!(!names.contains(&"empty-utility-dir"));
+
+        let healthy = listed
+            .iter()
+            .find(|w| w.dir_name == "healthy-locked")
+            .unwrap();
+        assert!(healthy.is_healthy());
+        assert_eq!(healthy.seed(), Some(777));
+        assert_eq!(healthy.modified_secs, 1_750_000_000);
+
+        for fault_name in [
+            "corrupt-meta",
+            "missing-meta-log",
+            "missing-meta-db",
+            "meta-is-dir",
+        ] {
+            let entry = listed.iter().find(|w| w.dir_name == fault_name).unwrap();
+            assert!(!entry.is_healthy(), "{fault_name} must be Faulted");
+            assert_eq!(entry.seed(), None);
+            let reason = entry.fault_reason().expect("fault reason present");
+            assert!(!reason.is_empty() && reason.is_ascii(), "reason={reason}");
+        }
+
+        // 坏档目录允许删除，但非世界工具目录仍禁止删除。
+        delete_world_dir(&root.0, "corrupt-meta").unwrap();
+        delete_world_dir(&root.0, "missing-meta-log").unwrap();
+        delete_world_dir(&root.0, "missing-meta-db").unwrap();
+        delete_world_dir(&root.0, "meta-is-dir").unwrap();
+        assert!(delete_world_dir(&root.0, "diagnostics").is_err());
+        assert!(delete_world_dir(&root.0, "empty-utility-dir").is_err());
+        assert!(diag_dir.exists());
+
+        #[cfg(windows)]
+        drop(_exclusive_lock);
+        let remaining = list_worlds(&root.0);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].dir_name, "healthy-locked");
     }
 }
