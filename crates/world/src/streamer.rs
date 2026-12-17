@@ -363,8 +363,7 @@ impl WorldStreamer {
             .map_or(Ok(()), WorldStorage::flush_and_shutdown)
     }
 
-    /// 清空调度队列、等待全部在途异步任务结束并刷盘关闭持久化存储，确保切世界零句柄/线程残留。
-    pub fn shutdown(mut self) -> std::io::Result<()> {
+    fn teardown_channels_and_take_storage(&mut self) -> Option<Arc<WorldStorage>> {
         self.view = None;
         self.lod_tree.clear();
         self.hysteresis_l0.clear();
@@ -387,11 +386,25 @@ impl WorldStreamer {
         drop(done_tx);
         while done_rx.recv().is_ok() {}
 
-        let storage = self.storage.take();
+        self.storage.take()
+    }
+
+    /// 清空调度队列、等待全部在途异步任务结束并刷盘关闭持久化存储，确保切世界零句柄/线程残留。
+    pub fn shutdown(mut self) -> std::io::Result<()> {
+        let storage = self.teardown_channels_and_take_storage();
         drop(self);
         match storage {
             Some(s) => s.flush_and_shutdown(),
             None => Ok(()),
+        }
+    }
+
+    /// 清空调度队列、等待全部在途异步任务结束并丢弃未刷盘脏块关闭持久化存储，用于显式“放弃并返回标题”。
+    pub fn shutdown_discard(mut self) {
+        let storage = self.teardown_channels_and_take_storage();
+        drop(self);
+        if let Some(s) = storage {
+            s.shutdown_without_flush();
         }
     }
 
