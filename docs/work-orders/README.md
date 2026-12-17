@@ -1,7 +1,7 @@
 # Verdantor 垂直切片工单总表（Tickets Index）
 
 > 本目录依据 [m9-architecture-reorg-spec.md](../specs/m9-architecture-reorg-spec.md) 按 `/to-tickets` 垂直切片（Tracer Bullet）规范拆分，共 **23 张一票一文件工单**，每张均控制在单个全新 Agent 会话上下文内可端到端交付。  
-> **开工必读**：[AGENTS.md](../../AGENTS.md)、[GLOSSARY.md](../../GLOSSARY.md)、[m9-architecture-reorg-spec.md](../specs/m9-architecture-reorg-spec.md) 与 [docs/adr/](../adr/)。
+> **开工必读**：[AGENTS.md](../../AGENTS.md)、[GLOSSARY.md](../../GLOSSARY.md)、[m9-architecture-reorg-spec.md](../specs/m9-architecture-reorg-spec.md)、[docs/adr/](../adr/) 与 [AUDIT_BACKLOG.md](./AUDIT_BACKLOG.md)（历次双审沉淀的非阻塞观察项，关联工单可按需顺手收口）。
 
 ---
 
