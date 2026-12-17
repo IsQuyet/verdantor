@@ -3,8 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bevy::diagnostic::DiagnosticsStore;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use voxel::ChunkCoord;
@@ -26,6 +27,7 @@ use crate::title::SavesRoot;
 use crate::world_sync::{SharedRenderTelemetry, WorldSyncState};
 
 pub(crate) const FRAME_HISTORY_LEN: usize = 240;
+pub(crate) const RING_HISTORY_LEN: usize = 600;
 pub(crate) const SPARKLINE_BARS: usize = 24;
 const SPIKE_HISTORY_LEN: usize = 16;
 const SPIKE_THRESHOLD_MS: f32 = 20.0;
@@ -72,10 +74,10 @@ pub(crate) fn parse_repro_pose_arg(raw: &str) -> Result<ReproPose, String> {
 /// 进程级运行诊断、3D 调试视图与一键快照导出插件。
 ///
 /// # Why / Purpose
-/// 在 Release 构建下提供零外部依赖的运行时可观测性：
-/// 1. 维护固定长度零堆分配的 240 帧耗时环形缓冲与 16 条卡顿尖刺黑匣子，用于精准定位偶发低帧；
+/// 在 Release 构建下提供零外部依赖的运行时可观测性（三层观测体系 Tier 1 + Tier 2 桥接）：
+/// 1. 维护预分配定容零堆分配的 600 帧三段耗时环形缓冲（`main_cpu_ms` / `render_cpu_ms` / `gpu_pass_ms`）与 16 条卡顿尖刺黑匣子；
 /// 2. 提供 `F4` 3D 调试覆盖层（地表 LOD 染色+区块网格、光照分布视图）并配套顶部图例；
-/// 3. 提供 `F10` 一键导出纯文本 `.toml` 诊断包与 Panic Hook 崩溃留档，配合 `--repro-pose` 直达复现现场。
+/// 3. 提供 `F10` 一键导出纯文本 `diag-<ts>.toml` 诊断包与 `ring-<ts>.csv` 事后回溯波形，以及 Panic Hook 崩溃留档。
 ///
 /// # Requires / Pitfalls
 /// - 依赖 `WorldSyncState`、`SharedRenderTelemetry`、`CameraState` 与 `ViewConfig`；未挂 `SavesRoot` 时退回 `./saves`。
@@ -83,33 +85,54 @@ pub(crate) fn parse_repro_pose_arg(raw: &str) -> Result<ReproPose, String> {
 /// - 尖刺录制仅在 `Playing` 态且通过 60 帧冷启动预热后生效，避免标题页/暂停态 33ms 响应式休眠污染卡顿日志。
 ///
 /// # Performance Overhead / Tradeoffs
-/// - 每帧仅向栈数组 `[f32; 240]` 写入 1 个 `f32`（`< 1 µs`，零堆分配）；分位数与 24 柱波形仅在 HUD 刷新或导出时按需计算。
+/// - 每帧仅向预分配定容环形数组写入 1 条 `TraceRow`（`< 1 µs`，零运行期堆分配、零磁盘 I/O）；分位数与 24 柱波形仅在 HUD 刷新或导出时按需计算。
 /// - `DebugViewMode::Off` 时 0 Gizmo 调用、0 材质写入；崩溃上下文快照按 `1 Hz` 低频更新，无锁竞争。
 ///
 /// # High-level Mechanism
+/// `mark_main_cpu_start`（`First`）与 `record_main_cpu_end`（`Last`）量度主世界单帧 CPU 耗时；
 /// `sample_frame_diagnostics` 在 `ClientStep::Edit` 后、`ClientStep::Hud` 前以真实墙钟 `Time<Real>`
-/// 采集未截断帧间隔，并将 `frame_ms` 与上一帧结束时捕获的 `PrevFrameTelemetry` 严格同帧对齐，
-/// 统一驱动 F3 HUD、16 条 `>= 20ms` 尖刺黑匣子及 `F9` 连续帧时序 `.csv` 录制；
-/// `handle_debug_hotkeys` 处理 `F4` 视图切换、`F9` 录制开关与 `F10` 瞬时 `.toml` 落盘；
+/// 采集未截断帧间隔，并将 `frame_ms` 与上一帧结束时捕获的 `PrevFrameTelemetry` 及三段耗时严格同帧对齐，
+/// 统一驱动 F3 HUD、600 帧事后回溯环形缓冲、16 条 `>= 20ms` 尖刺黑匣子及 `F9` 连续帧时序 `.csv` 录制；
+/// `handle_debug_hotkeys` 处理 `F4` 视图切换、`F9` 录制开关与 `F10` 瞬时 `.toml` + `ring-<ts>.csv` 落盘；
 /// `draw_chunk_bounds_gizmos` 与 `sync_debug_view_shader` 按需驱动 3D 调试表现。
 pub struct DiagnosticsPlugin;
 
 impl Plugin for DiagnosticsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<FrameDiagnostics>()
+            .init_resource::<MainCpuFrameTimer>()
             .init_resource::<DebugViewMode>()
+            .add_systems(First, mark_main_cpu_start)
+            .add_systems(Last, record_main_cpu_end)
             .add_systems(
                 Update,
                 (
                     sample_frame_diagnostics,
                     handle_debug_hotkeys,
                     sync_debug_view_shader,
-                    draw_chunk_bounds_gizmos,
+                    draw_chunk_bounds_gizmos
+                        .run_if(resource_exists::<bevy::gizmos::config::GizmoConfigStore>),
                 )
                     .chain()
                     .after(ClientStep::Edit)
                     .before(ClientStep::Hud),
             );
+    }
+}
+
+#[derive(Resource, Default)]
+struct MainCpuFrameTimer {
+    frame_start: Option<Instant>,
+    last_completed_ms: f32,
+}
+
+fn mark_main_cpu_start(mut timer: ResMut<MainCpuFrameTimer>) {
+    timer.frame_start = Some(Instant::now());
+}
+
+fn record_main_cpu_end(mut timer: ResMut<MainCpuFrameTimer>) {
+    if let Some(start) = timer.frame_start.take() {
+        timer.last_completed_ms = (start.elapsed().as_secs_f64() * 1000.0) as f32;
     }
 }
 
@@ -169,6 +192,9 @@ impl DebugViewMode {
 pub struct SpikeEvent {
     pub frame_index: u64,
     pub frame_ms: f32,
+    pub main_cpu_ms: f32,
+    pub render_cpu_ms: f32,
+    pub gpu_pass_ms: Option<f32>,
     pub stream_view_ms: f32,
     pub stream_poll_ms: f32,
     pub pack_install_ms: f32,
@@ -226,10 +252,20 @@ struct PrevFrameTelemetry {
 }
 
 impl PrevFrameTelemetry {
-    fn to_spike_event(self, frame_index: u64, frame_ms: f32) -> SpikeEvent {
+    fn to_spike_event(
+        self,
+        frame_index: u64,
+        frame_ms: f32,
+        main_cpu_ms: f32,
+        render_cpu_ms: f32,
+        gpu_pass_ms: Option<f32>,
+    ) -> SpikeEvent {
         SpikeEvent {
             frame_index,
             frame_ms,
+            main_cpu_ms,
+            render_cpu_ms,
+            gpu_pass_ms,
             stream_view_ms: self.stream_view_ms,
             stream_poll_ms: self.stream_poll_ms,
             pack_install_ms: self.pack_install_ms,
@@ -251,10 +287,20 @@ impl PrevFrameTelemetry {
         }
     }
 
-    fn to_trace_row(self, frame: u64, frame_ms: f32) -> TraceRow {
+    fn to_trace_row(
+        self,
+        frame: u64,
+        frame_ms: f32,
+        main_cpu_ms: f32,
+        render_cpu_ms: f32,
+        gpu_pass_ms: Option<f32>,
+    ) -> TraceRow {
         TraceRow {
             frame,
             frame_ms,
+            main_cpu_ms,
+            render_cpu_ms,
+            gpu_pass_ms,
             view_ms: self.stream_view_ms,
             poll_ms: self.stream_poll_ms,
             pack_ms: self.pack_install_ms,
@@ -275,10 +321,13 @@ impl PrevFrameTelemetry {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct TraceRow {
     frame: u64,
     frame_ms: f32,
+    main_cpu_ms: f32,
+    render_cpu_ms: f32,
+    gpu_pass_ms: Option<f32>,
     view_ms: f32,
     poll_ms: f32,
     pack_ms: f32,
@@ -300,17 +349,22 @@ struct TraceRow {
 /// 零堆分配热路径的帧耗环形缓冲、平滑 EMA、尖刺黑匣子、`F9` 连续录制与 `F10` 保存提示状态。
 ///
 /// # Why / Purpose
-/// 作为全客户端唯一的真实帧间隔（`Time<Real>`）口径，统一承接结构化 HUD 的平滑帧率/分位数/波形展示、
-/// `F10` 诊断包导出与 `F9` 连续时序录制，避免各模块重复读表或被 `Time<Virtual>` 250 ms 封顶截断。
+/// 作为全客户端唯一的真实帧间隔（`Time<Real>`）与三段耗时（`main_cpu_ms` / `render_cpu_ms` / `gpu_pass_ms`）口径，
+/// 统一承接结构化 HUD 的平滑帧率/分位数/波形展示、`F10` 诊断包 + 600 帧环形回溯导出与 `F9` 连续时序录制，
+/// 避免各模块重复读表或被 `Time<Virtual>` 250 ms 封顶截断。
 ///
 /// # Performance Overhead / Tradeoffs
-/// - 固定 `[f32; 240]`（960 B）与 `[Option<SpikeEvent>; 16]`，常态零分配；排序分位数仅在 HUD 刷新周期内触发。
+/// - 启动期一次性预分配定容 `600` 帧 `Box<[TraceRow]>` 与 `[Option<SpikeEvent>; 16]`，常态零运行期堆分配、零磁盘 I/O；
+///   分位数与 24 柱波形仅在 HUD 刷新周期内按最近 `240` 帧切片计算。
 /// - `F9` 录制仅在手动开启时预分配定容内存缓冲（`3,600` 帧），录制期间零磁盘 I/O，停止时一次性写入 `.csv`。
 #[derive(Resource)]
 pub struct FrameDiagnostics {
-    frame_ms: [f32; FRAME_HISTORY_LEN],
-    cursor: usize,
-    len: usize,
+    ring: Box<[TraceRow]>,
+    ring_cursor: usize,
+    ring_len: usize,
+    latest_main_cpu_ms: f32,
+    latest_render_cpu_ms: f32,
+    latest_gpu_pass_ms: Option<f32>,
     ema_ms: f64,
     total_frames: u64,
     playing_frames: u64,
@@ -328,9 +382,12 @@ pub struct FrameDiagnostics {
 impl Default for FrameDiagnostics {
     fn default() -> Self {
         Self {
-            frame_ms: [0.0; FRAME_HISTORY_LEN],
-            cursor: 0,
-            len: 0,
+            ring: vec![TraceRow::default(); RING_HISTORY_LEN].into_boxed_slice(),
+            ring_cursor: 0,
+            ring_len: 0,
+            latest_main_cpu_ms: 0.0,
+            latest_render_cpu_ms: 0.0,
+            latest_gpu_pass_ms: None,
             ema_ms: 8.0,
             total_frames: 0,
             playing_frames: 0,
@@ -348,26 +405,48 @@ impl Default for FrameDiagnostics {
 }
 
 impl FrameDiagnostics {
+    #[cfg(test)]
     pub fn record_sample(
         &mut self,
         dt_ms: f32,
         is_playing: bool,
         spike_builder: impl FnOnce(u64) -> SpikeEvent,
     ) {
+        self.record_frame(
+            TraceRow {
+                frame_ms: dt_ms,
+                ..Default::default()
+            },
+            is_playing,
+            spike_builder,
+        );
+    }
+
+    fn record_frame(
+        &mut self,
+        mut row: TraceRow,
+        is_playing: bool,
+        spike_builder: impl FnOnce(u64) -> SpikeEvent,
+    ) -> Option<TraceRow> {
+        let dt_ms = row.frame_ms;
         if !dt_ms.is_finite() || dt_ms <= 0.0 {
-            return;
+            return None;
         }
         self.ema_ms = self.ema_ms * 0.9 + f64::from(dt_ms) * 0.1;
         self.total_frames += 1;
+        row.frame = self.total_frames;
         if is_playing {
             self.playing_frames += 1;
         } else {
             self.playing_frames = 0;
         }
-        self.frame_ms[self.cursor] = dt_ms;
-        self.cursor = (self.cursor + 1) % FRAME_HISTORY_LEN;
-        if self.len < FRAME_HISTORY_LEN {
-            self.len += 1;
+        self.latest_main_cpu_ms = row.main_cpu_ms;
+        self.latest_render_cpu_ms = row.render_cpu_ms;
+        self.latest_gpu_pass_ms = row.gpu_pass_ms;
+        self.ring[self.ring_cursor] = row;
+        self.ring_cursor = (self.ring_cursor + 1) % RING_HISTORY_LEN;
+        if self.ring_len < RING_HISTORY_LEN {
+            self.ring_len += 1;
         }
         if is_playing && self.playing_frames > SPIKE_WARMUP_FRAMES && dt_ms >= SPIKE_THRESHOLD_MS {
             let ev = spike_builder(self.total_frames);
@@ -375,6 +454,7 @@ impl FrameDiagnostics {
             self.spike_cursor = (self.spike_cursor + 1) % SPIKE_HISTORY_LEN;
             self.total_spikes += 1;
         }
+        Some(row)
     }
 
     #[must_use]
@@ -400,22 +480,19 @@ impl FrameDiagnostics {
 
     #[must_use]
     pub fn summary(&self) -> FramePerfSummary {
-        if self.len == 0 {
+        let count = self.ring_len.min(FRAME_HISTORY_LEN);
+        if count == 0 {
             return FramePerfSummary::default();
         }
         let mut sorted = [0.0_f32; FRAME_HISTORY_LEN];
         let mut spikes_over_16ms = 0_usize;
         let mut max_ms = 0.0_f32;
 
-        // 按时间顺序（旧 -> 新）展开窗口，同步聚合 24 根波形柱（每柱取桶内最大帧耗以凸显尖刺）。
-        let start = if self.len == FRAME_HISTORY_LEN {
-            self.cursor
-        } else {
-            0
-        };
+        // 按时间顺序（旧 -> 新）取最近至多 240 帧窗口，同步聚合 24 根波形柱（每柱取桶内最大帧耗以凸显尖刺）。
+        let start = (self.ring_cursor + RING_HISTORY_LEN - count) % RING_HISTORY_LEN;
         let mut sparkline = [0.0_f32; SPARKLINE_BARS];
-        for (i, slot) in sorted.iter_mut().enumerate().take(self.len) {
-            let v = self.frame_ms[(start + i) % FRAME_HISTORY_LEN];
+        for (i, slot) in sorted.iter_mut().enumerate().take(count) {
+            let v = self.ring[(start + i) % RING_HISTORY_LEN].frame_ms;
             *slot = v;
             if v > max_ms {
                 max_ms = v;
@@ -423,16 +500,16 @@ impl FrameDiagnostics {
             if v >= 16.7 {
                 spikes_over_16ms += 1;
             }
-            let bucket = (i * SPARKLINE_BARS) / self.len;
+            let bucket = (i * SPARKLINE_BARS) / count;
             if v > sparkline[bucket] {
                 sparkline[bucket] = v;
             }
         }
-        let slice = &mut sorted[..self.len];
+        let slice = &mut sorted[..count];
         slice.sort_unstable_by(f32::total_cmp);
 
         FramePerfSummary {
-            sample_count: self.len,
+            sample_count: count,
             p50_ms: percentile(slice, 0.50),
             p95_ms: percentile(slice, 0.95),
             p99_ms: percentile(slice, 0.99),
@@ -440,6 +517,15 @@ impl FrameDiagnostics {
             spikes_over_16ms,
             sparkline,
         }
+    }
+
+    fn iter_ring_chronological(&self) -> impl Iterator<Item = &TraceRow> {
+        let start = if self.ring_len == RING_HISTORY_LEN {
+            self.ring_cursor
+        } else {
+            0
+        };
+        (0..self.ring_len).map(move |offset| &self.ring[(start + offset) % RING_HISTORY_LEN])
     }
 
     #[must_use]
@@ -532,6 +618,7 @@ struct HardwareSection {
     backend: String,
     gpu_preprocessing: String,
     multi_draw_indirect_count: bool,
+    timestamp_query_supported: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -567,12 +654,16 @@ struct WorldSection {
 #[serde(crate = "world::serde")]
 struct PerfSection {
     sample_frames: usize,
+    ring_buffer_frames: usize,
     p50_ms: f32,
     p95_ms: f32,
     p99_ms: f32,
     max_ms: f32,
     spikes_over_16ms_window: usize,
     total_spikes_over_20ms: u64,
+    main_cpu_ms: f32,
+    render_cpu_ms: f32,
+    gpu_pass_ms: Option<f32>,
     cpu_stream_view_ms: f32,
     cpu_stream_poll_ms: f32,
     cpu_pack_install_ms: f32,
@@ -710,6 +801,8 @@ fn unix_secs_now() -> u64 {
 struct DiagnosticSources<'w, 's> {
     real_time: Option<Res<'w, Time<Real>>>,
     time: Res<'w, Time>,
+    main_cpu_timer: Option<Res<'w, MainCpuFrameTimer>>,
+    diagnostics_store: Option<Res<'w, DiagnosticsStore>>,
     keys: Res<'w, ButtonInput<KeyCode>>,
     view_config: Res<'w, ViewConfig>,
     cam_state: Res<'w, CameraState>,
@@ -726,6 +819,31 @@ struct DiagnosticSources<'w, 's> {
     edit: Option<Res<'w, EditState>>,
     time_of_day: Option<Res<'w, TimeOfDay>>,
     saves_root: Option<Res<'w, SavesRoot>>,
+}
+
+/// 汇总 Bevy `RenderDiagnosticsPlugin` 写入 `DiagnosticsStore` 的顶层 `render/<pass>/elapsed_gpu` 耗时（毫秒）。
+/// 仅统计 3 段路径（`render/<pass>/elapsed_gpu`），避免嵌套 span 重复计入；不可用或硬件不支持时返回 `None`。
+fn sum_gpu_pass_ms(store: Option<&DiagnosticsStore>) -> Option<f32> {
+    let store = store?;
+    let mut sum = 0.0_f64;
+    let mut any = false;
+    for diag in store.iter() {
+        if !diag.is_enabled {
+            continue;
+        }
+        let path = diag.path().as_str();
+        if path.starts_with("render/")
+            && path.ends_with("/elapsed_gpu")
+            && diag.path().components().count() == 3
+            && let Some(val) = diag.value()
+            && val.is_finite()
+            && val >= 0.0
+        {
+            sum += val;
+            any = true;
+        }
+    }
+    any.then_some(sum as f32)
 }
 
 fn capture_frame_telemetry(sources: &DiagnosticSources) -> PrevFrameTelemetry {
@@ -778,21 +896,29 @@ fn sample_frame_diagnostics(sources: DiagnosticSources, mut diag: ResMut<FrameDi
         .menu
         .as_deref()
         .is_none_or(PauseMenuState::is_playing);
+    let main_cpu_ms = sources
+        .main_cpu_timer
+        .as_deref()
+        .map_or(0.0, |t| t.last_completed_ms);
+    let render_cpu_ms = sources.telemetry.0.render_cpu_ms();
+    let gpu_pass_ms = sum_gpu_pass_ms(sources.diagnostics_store.as_deref());
     let cur = capture_frame_telemetry(&sources);
-    // Time<Real>::delta() 量度的是上一帧的完整耗时，将其与上一帧结束时捕获的 CPU 阶段/队列快照严格对齐。
+    // Time<Real>::delta() 与 First->Last / Render 线程耗时量度的都是上一帧，将其与上一帧捕获的 CPU 阶段/队列快照严格同帧对齐。
     let aligned = diag.prev_frame.replace(cur).unwrap_or(cur);
+    let row = aligned.to_trace_row(0, dt_ms, main_cpu_ms, render_cpu_ms, gpu_pass_ms);
 
-    diag.record_sample(dt_ms, is_playing, |frame_index| {
-        aligned.to_spike_event(frame_index, dt_ms)
+    let recorded = diag.record_frame(row, is_playing, |frame_index| {
+        aligned.to_spike_event(frame_index, dt_ms, main_cpu_ms, render_cpu_ms, gpu_pass_ms)
     });
 
     let now = sources
         .real_time
         .as_deref()
         .map_or(Duration::ZERO, Time::elapsed);
-    if diag.trace_recording && dt_ms.is_finite() && dt_ms > 0.0 {
-        let row = aligned.to_trace_row(diag.total_frames, dt_ms);
-        diag.trace_rows.push(row);
+    if diag.trace_recording
+        && let Some(recorded_row) = recorded
+    {
+        diag.trace_rows.push(recorded_row);
         if diag.trace_rows.len() >= TRACE_MAX_SAMPLES {
             let saves_root = sources
                 .saves_root
@@ -887,22 +1013,40 @@ fn handle_debug_hotkeys(
             .saves_root
             .as_deref()
             .map_or_else(|| PathBuf::from("saves"), |r| r.0.clone());
-        let snapshot = build_diagnostic_snapshot(&sources, &diag, *debug_view);
+        let ts = unix_secs_now();
+        let snapshot = build_diagnostic_snapshot(&sources, &diag, *debug_view, ts);
         let now = sources
             .real_time
             .as_deref()
             .map_or(Duration::ZERO, Time::elapsed);
         match write_diagnostic_snapshot(&saves_root, &snapshot) {
-            Ok(rel_or_path) => {
+            Ok(toml_path) => {
                 eprintln!(
                     "[Verdantor] Diagnostic snapshot saved: {}",
-                    rel_or_path.display()
+                    toml_path.display()
                 );
-                let file_name = rel_or_path
+                let ring_status = match write_ring_trace_csv(&saves_root, ts, &diag) {
+                    Ok(ring_path) => {
+                        eprintln!(
+                            "[Verdantor] Ring buffer trace saved ({} frames): {}",
+                            diag.ring_len,
+                            ring_path.display()
+                        );
+                        " (+ring)"
+                    }
+                    Err(err) => {
+                        eprintln!("[Verdantor] Failed to save ring buffer trace: {err}");
+                        ""
+                    }
+                };
+                let file_name = toml_path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("diag.toml");
-                diag.set_toast(format!("Saved diagnostic: diagnostics/{file_name}"), now);
+                diag.set_toast(
+                    format!("Saved diagnostic: diagnostics/{file_name}{ring_status}"),
+                    now,
+                );
             }
             Err(err) => {
                 eprintln!("[Verdantor] Failed to save diagnostic snapshot: {err}");
@@ -916,6 +1060,7 @@ fn build_diagnostic_snapshot(
     sources: &DiagnosticSources,
     diag: &FrameDiagnostics,
     debug_view: DebugViewMode,
+    timestamp_unix_secs: u64,
 ) -> DiagnosticSnapshot {
     let render = sources.telemetry.0.snapshot();
     let stats = sources.sync.stats();
@@ -989,7 +1134,7 @@ fn build_diagnostic_snapshot(
 
     DiagnosticSnapshot {
         schema_version: 1,
-        timestamp_unix_secs: unix_secs_now(),
+        timestamp_unix_secs,
         build: BuildSection {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             os: std::env::consts::OS.to_owned(),
@@ -1005,6 +1150,7 @@ fn build_diagnostic_snapshot(
             backend,
             gpu_preprocessing: preprocessing.to_owned(),
             multi_draw_indirect_count: render.multi_draw_indirect_count,
+            timestamp_query_supported: render.timestamp_query_supported,
         },
         settings: SettingsSection {
             display_mode,
@@ -1042,12 +1188,16 @@ fn build_diagnostic_snapshot(
         },
         perf: PerfSection {
             sample_frames: perf.sample_count,
+            ring_buffer_frames: diag.ring_len,
             p50_ms: perf.p50_ms,
             p95_ms: perf.p95_ms,
             p99_ms: perf.p99_ms,
             max_ms: perf.max_ms,
             spikes_over_16ms_window: perf.spikes_over_16ms,
             total_spikes_over_20ms: diag.total_spikes(),
+            main_cpu_ms: diag.latest_main_cpu_ms,
+            render_cpu_ms: diag.latest_render_cpu_ms,
+            gpu_pass_ms: diag.latest_gpu_pass_ms,
             cpu_stream_view_ms: queues.stream_view_ms,
             cpu_stream_poll_ms: queues.stream_poll_ms,
             cpu_pack_install_ms: queues.pack_install_ms,
@@ -1117,22 +1267,52 @@ fn flush_trace_to_disk(diag: &mut FrameDiagnostics, saves_root: &Path, now: Dura
 }
 
 fn write_frame_trace_csv(saves_root: &Path, rows: &[TraceRow]) -> Result<PathBuf, String> {
+    let ts = unix_secs_now();
+    write_csv_rows(
+        saves_root,
+        &format!("trace-{ts}.csv"),
+        rows.len(),
+        rows.iter(),
+    )
+}
+
+fn write_ring_trace_csv(
+    saves_root: &Path,
+    ts: u64,
+    diag: &FrameDiagnostics,
+) -> Result<PathBuf, String> {
+    write_csv_rows(
+        saves_root,
+        &format!("ring-{ts}.csv"),
+        diag.ring_len,
+        diag.iter_ring_chronological(),
+    )
+}
+
+fn write_csv_rows<'a>(
+    saves_root: &Path,
+    file_name: &str,
+    row_count_hint: usize,
+    rows: impl Iterator<Item = &'a TraceRow>,
+) -> Result<PathBuf, String> {
     let dir = saves_root.join("diagnostics");
     fs::create_dir_all(&dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
-    let ts = unix_secs_now();
-    let path = dir.join(format!("trace-{ts}.csv"));
-    let mut csv = String::with_capacity(rows.len() * 128 + 256);
-    csv.push_str("frame,frame_ms,view_ms,poll_ms,pack_ms,edit_ms,bins,l0,l1,l2,l3,l4,loaded_l0,pending_gen,in_flight_gen,pending_mesh,in_flight_mesh,pending_pack,pending_install,superseded,gpu_geom_mib,pos_x,pos_y,pos_z\n");
+    let path = dir.join(file_name);
+    let mut csv = String::with_capacity(row_count_hint * 144 + 256);
+    csv.push_str("frame,frame_ms,view_ms,poll_ms,pack_ms,edit_ms,main_cpu_ms,render_cpu_ms,gpu_pass_ms,bins,l0,l1,l2,l3,l4,loaded_l0,pending_gen,in_flight_gen,pending_mesh,in_flight_mesh,pending_pack,pending_install,superseded,gpu_geom_mib,pos_x,pos_y,pos_z\n");
     for r in rows {
         let _ = writeln!(
             csv,
-            "{},{:.3},{:.4},{:.4},{:.4},{:.4},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.2},{:.3},{:.3},{:.3}",
+            "{},{:.3},{:.4},{:.4},{:.4},{:.4},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.2},{:.3},{:.3},{:.3}",
             r.frame,
             r.frame_ms,
             r.view_ms,
             r.poll_ms,
             r.pack_ms,
             r.edit_ms,
+            r.main_cpu_ms,
+            r.render_cpu_ms,
+            r.gpu_pass_ms.unwrap_or(0.0),
             r.bins,
             r.lod_meshes[0],
             r.lod_meshes[1],
@@ -1232,6 +1412,9 @@ mod tests {
         SpikeEvent {
             frame_index,
             frame_ms,
+            main_cpu_ms: 2.1,
+            render_cpu_ms: 1.4,
+            gpu_pass_ms: Some(3.8),
             stream_view_ms: 0.2,
             stream_poll_ms: 0.4,
             pack_install_ms: 0.9,
@@ -1518,6 +1701,7 @@ mod tests {
                 backend: "Vulkan".to_owned(),
                 gpu_preprocessing: "Culling".to_owned(),
                 multi_draw_indirect_count: true,
+                timestamp_query_supported: true,
             },
             settings: SettingsSection {
                 display_mode: "Borderless".to_owned(),
@@ -1544,12 +1728,16 @@ mod tests {
             },
             perf: PerfSection {
                 sample_frames: 120,
+                ring_buffer_frames: 240,
                 p50_ms: 5.5,
                 p95_ms: 7.8,
                 p99_ms: 9.2,
                 max_ms: 24.5,
                 spikes_over_16ms_window: 1,
                 total_spikes_over_20ms: 1,
+                main_cpu_ms: 2.1,
+                render_cpu_ms: 1.4,
+                gpu_pass_ms: Some(3.8),
                 cpu_stream_view_ms: 0.12,
                 cpu_stream_poll_ms: 0.34,
                 cpu_pack_install_ms: 0.56,
@@ -1587,8 +1775,162 @@ mod tests {
         assert!(text.contains("[hardware]"));
         assert!(text.contains("[world]"));
         assert!(text.contains("[perf]"));
+        assert!(text.contains("main_cpu_ms"));
+        assert!(text.contains("render_cpu_ms"));
+        assert!(text.contains("gpu_pass_ms"));
         assert!(text.contains("[[perf.recent_spikes]]"));
         assert!(text.contains("repro_command"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f10_exports_toml_and_ring_csv_with_three_tier_timings_and_400ms_spike() {
+        use bevy::diagnostic::{Diagnostic, DiagnosticMeasurement, DiagnosticPath};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "verdantor_ring_f10_test_{}_{nanos}",
+            std::process::id()
+        ));
+        let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+
+        let mut app = App::new();
+        app.insert_resource(Time::<Real>::default())
+            .insert_resource(Time::<Virtual>::default())
+            .insert_resource(Time::<()>::default())
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ViewConfig>()
+            .insert_resource(CameraState::new(false))
+            .insert_resource(WorldSyncState::new(false))
+            .insert_resource(SharedRenderTelemetry(Arc::clone(&telemetry)))
+            .insert_resource(SavesRoot(dir.clone()))
+            .add_plugins(DiagnosticsPlugin);
+
+        let advance_and_update = |app: &mut App, real_ms: u64, virtual_ms: u64| {
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .advance_by(Duration::from_millis(real_ms));
+            app.world_mut()
+                .resource_mut::<Time<()>>()
+                .advance_by(Duration::from_millis(virtual_ms));
+            app.update();
+        };
+
+        // 1. 预热阶段（含未启用 DiagnosticsStore 时 gpu_pass_ms 应为 None / 0.000）。
+        for _ in 0..=SPIKE_WARMUP_FRAMES {
+            advance_and_update(&mut app, 6, 6);
+        }
+        assert_eq!(sum_gpu_pass_ms(None), None);
+
+        // 2. 注入模拟 Render 线程 CPU 耗时与硬件 GPU Pass 时间戳（含嵌套 span 验证不重复累加）。
+        telemetry.render_cpu_ns.store(2_750_000, Ordering::Relaxed);
+        let mut store = DiagnosticsStore::default();
+        let now = Instant::now();
+        for (path, val) in [
+            ("render/prepass/elapsed_gpu", 1.25_f64),
+            ("render/main_opaque_pass_3d/elapsed_gpu", 2.50_f64),
+            // 4 段嵌套路径不得重复累加到顶层汇总中。
+            ("render/cas/cas_pass/elapsed_gpu", 9.99_f64),
+        ] {
+            let mut d = Diagnostic::new(DiagnosticPath::new(path));
+            d.add_measurement(DiagnosticMeasurement {
+                time: now,
+                value: val,
+            });
+            store.add(d);
+        }
+        app.insert_resource(store);
+
+        // 尖刺前正常帧。
+        advance_and_update(&mut app, 8, 8);
+
+        // 模拟主线程 400ms 尖刺（同时 Time<Virtual> 被截断为 250ms）。
+        advance_and_update(&mut app, 400, 250);
+
+        // 尖刺后恢复帧 + 按下 F10 触发事后回溯导出（无需事先按 F9）。
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F10);
+        advance_and_update(&mut app, 7, 7);
+
+        let diag = app.world().resource::<FrameDiagnostics>();
+        assert_eq!(diag.total_spikes(), 1);
+        let spike = &diag.recent_spikes()[0];
+        assert!((spike.frame_ms - 400.0).abs() < 1e-2);
+        assert!(spike.main_cpu_ms.is_finite() && spike.main_cpu_ms >= 0.0);
+        assert!((spike.render_cpu_ms - 2.75).abs() < 1e-3);
+        assert!((spike.gpu_pass_ms.expect("gpu_pass_ms available") - 3.75).abs() < 1e-3);
+
+        let diag_dir = dir.join("diagnostics");
+        let mut toml_file = None;
+        let mut ring_file = None;
+        for entry in fs::read_dir(&diag_dir).expect("diagnostics dir exists") {
+            let p = entry.unwrap().path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("diag-") && name.ends_with(".toml") {
+                toml_file = Some(p);
+            } else if name.starts_with("ring-") && name.ends_with(".csv") {
+                ring_file = Some(p);
+            }
+        }
+        let toml_text = fs::read_to_string(toml_file.expect("diag-<ts>.toml written")).unwrap();
+        let ring_text = fs::read_to_string(ring_file.expect("ring-<ts>.csv written")).unwrap();
+
+        assert!(toml_text.contains("main_cpu_ms ="));
+        assert!(toml_text.contains("render_cpu_ms = 2.75"));
+        assert!(toml_text.contains("gpu_pass_ms = 3.75"));
+        assert!(toml_text.contains("ring_buffer_frames ="));
+
+        let ring_lines: Vec<&str> = ring_text.lines().collect();
+        assert_eq!(
+            ring_lines.len(),
+            1 + (SPIKE_WARMUP_FRAMES as usize + 4),
+            "ring-<ts>.csv 必须包含全部前后帧与尖刺波形"
+        );
+        assert!(ring_lines[0].contains("main_cpu_ms,render_cpu_ms,gpu_pass_ms"));
+        let spike_line_idx = ring_lines
+            .iter()
+            .position(|l| l.contains(",400.000,"))
+            .expect("ring csv must contain 400.000ms spike");
+        assert!(spike_line_idx > 1, "must contain pre-spike frames");
+        assert!(
+            spike_line_idx + 1 < ring_lines.len(),
+            "must contain post-spike frame"
+        );
+        assert!(ring_lines[spike_line_idx].contains(",2.750,3.750,"));
+        // 预热早期未插入 DiagnosticsStore 的帧应记为 0.000。
+        assert!(ring_lines[1].contains(",0.000,0.000,"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ring_buffer_wraps_cleanly_at_capacity_and_retains_latest_frames() {
+        let mut diag = FrameDiagnostics::default();
+        let total = RING_HISTORY_LEN + 50;
+        for i in 1..=total {
+            let ms = 4.0 + (i % 5) as f32;
+            diag.record_frame(
+                TraceRow {
+                    frame_ms: ms,
+                    main_cpu_ms: 1.0,
+                    render_cpu_ms: 0.5,
+                    gpu_pass_ms: None,
+                    ..Default::default()
+                },
+                true,
+                |idx| dummy_spike(idx, ms),
+            );
+        }
+        assert_eq!(diag.ring_len, RING_HISTORY_LEN);
+        let summary = diag.summary();
+        assert_eq!(summary.sample_count, FRAME_HISTORY_LEN);
+
+        let frames: Vec<u64> = diag.iter_ring_chronological().map(|r| r.frame).collect();
+        assert_eq!(frames.len(), RING_HISTORY_LEN);
+        assert_eq!(frames.first().copied(), Some(51));
+        assert_eq!(frames.last().copied(), Some(total as u64));
     }
 }
