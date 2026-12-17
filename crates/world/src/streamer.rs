@@ -399,13 +399,14 @@ impl WorldStreamer {
         }
     }
 
-    /// 清空调度队列、等待全部在途异步任务结束并丢弃未刷盘脏块关闭持久化存储，用于显式“放弃并返回标题”。
+    /// 立即关闭持久化写者线程并丢弃未刷盘脏块，再等待在途异步任务结束并清理通道。
     pub fn shutdown_discard(mut self) {
-        let storage = self.teardown_channels_and_take_storage();
-        drop(self);
-        if let Some(s) = storage {
+        if let Some(s) = self.storage.as_ref() {
             s.shutdown_without_flush();
         }
+        let storage = self.teardown_channels_and_take_storage();
+        drop(self);
+        drop(storage);
     }
 
     #[must_use]
@@ -2957,5 +2958,82 @@ mod tests {
             .map(|(_, geom)| Arc::clone(geom))
             .expect("编辑后原点 L0 应有新几何");
         assert!(!Arc::ptr_eq(&pre_edit_arc, &post_edit_arc));
+    }
+
+    #[test]
+    fn shutdown_discard_stops_storage_writer_before_waiting_for_in_flight_tasks() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "verdantor_streamer_discard_{}_{nanos}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let storage = Arc::new(WorldStorage::open(&dir.0, generator.config().seed).unwrap());
+        let mut streamer = WorldStreamer::with_storage(
+            generator,
+            StreamerConfig {
+                max_in_flight_gen: 8,
+                max_in_flight_mesh: 8,
+                unload_hysteresis: 0,
+                max_lod: 0,
+            },
+            Arc::clone(&storage),
+        );
+        streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+
+        let stone = ContentRegistry::builtin_core()
+            .block_id_by_name("core:stone")
+            .unwrap();
+        let held_done_tx = streamer.done_tx.clone();
+        let out = streamer.edit_block([4, 16, 4], stone);
+        assert_eq!(out.modified_voxels, 1);
+
+        let handle = std::thread::spawn(move || streamer.shutdown_discard());
+
+        // While `held_done_tx` keeps `teardown_channels_and_take_storage()` waiting on
+        // in-flight Rayon tasks, `shutdown_discard` must have already stopped the storage
+        // writer and discarded pending dirty chunks.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut writer_stopped = false;
+        while std::time::Instant::now() < deadline {
+            if storage.pending_dirty_count() == 0
+                && storage
+                    .flush()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
+            {
+                writer_stopped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            writer_stopped,
+            "storage writer must stop before in-flight tasks drain"
+        );
+        assert!(
+            !handle.is_finished(),
+            "shutdown_discard should still be waiting on held_done_tx"
+        );
+
+        drop(held_done_tx);
+        handle.join().unwrap();
+        drop(storage);
+
+        let reopened = WorldStorage::open(&dir.0, 0).unwrap();
+        assert_eq!(reopened.saved_chunk_count(), 0);
+        reopened.flush_and_shutdown().unwrap();
     }
 }
