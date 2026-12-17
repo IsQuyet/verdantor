@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use bevy::core_pipeline::core_3d::Opaque3d;
@@ -30,6 +30,7 @@ use world::{
 };
 
 use crate::camera::{CameraState, ClientStep, FlyCamera, ViewConfig, should_rebase};
+use crate::diagnostics::MainCpuFrameTimer;
 use crate::light_volume::{LightVolumeState, LightVolumeUniformParams};
 use crate::material::{SharedTerrainMaterial, TerrainGlobals};
 use crate::mesh_pack::{CHUNK_SIZE_METERS, MeshPackScratch, PackedTerrainMesh, pack_terrain_mesh};
@@ -80,7 +81,50 @@ thread_local! {
 #[derive(Component)]
 pub struct TerrainChunk;
 
-/// 渲染线程与主线程零锁共享的真实 GPU 批次、几何缓冲字节与就绪统计。
+pub(crate) const RENDER_CPU_RING_CAP: usize = 16;
+
+/// 预分配定容的渲染线程帧耗环形槽位，按 `(frame_seq, render_cpu_ns)` 跨线程回填主世界 `TraceRow`。
+/// 全程零堆分配，容量满时覆盖最旧条目。
+pub(crate) struct RenderCpuRing {
+    entries: [(u64, u64); RENDER_CPU_RING_CAP],
+    head: usize,
+    len: usize,
+}
+
+impl Default for RenderCpuRing {
+    fn default() -> Self {
+        Self {
+            entries: [(0, 0); RENDER_CPU_RING_CAP],
+            head: 0,
+            len: 0,
+        }
+    }
+}
+
+impl RenderCpuRing {
+    pub(crate) fn push(&mut self, frame_seq: u64, render_cpu_ns: u64) {
+        if self.len == RENDER_CPU_RING_CAP {
+            self.entries[self.head] = (frame_seq, render_cpu_ns);
+            self.head = (self.head + 1) % RENDER_CPU_RING_CAP;
+        } else {
+            let tail = (self.head + self.len) % RENDER_CPU_RING_CAP;
+            self.entries[tail] = (frame_seq, render_cpu_ns);
+            self.len += 1;
+        }
+    }
+
+    pub(crate) fn drain_into(&mut self, out: &mut [(u64, u64); RENDER_CPU_RING_CAP]) -> usize {
+        let count = self.len;
+        for (i, slot) in out.iter_mut().enumerate().take(count) {
+            *slot = self.entries[(self.head + i) % RENDER_CPU_RING_CAP];
+        }
+        self.head = 0;
+        self.len = 0;
+        count
+    }
+}
+
+/// 渲染线程与主线程共享的真实 GPU 批次、几何缓冲字节、`RenderApp` 耗时与就绪统计。
 #[derive(Default)]
 pub struct RenderTelemetry {
     pub gpu_ready_meshes: AtomicUsize,
@@ -93,7 +137,7 @@ pub struct RenderTelemetry {
     pub multi_draw_indirect_count: AtomicBool,
     pub adapter_info: OnceLock<(String, String)>,
     pub clock_epoch: OnceLock<Instant>,
-    pub render_cpu_ns: AtomicU64,
+    pub(crate) render_cpu_ring: Mutex<RenderCpuRing>,
     pub timestamp_query_supported: AtomicBool,
     /// 最近一次提交给渲染提取的全局编辑序号（与具体区块网格版本解耦）。
     pub submitted_edit_seq: AtomicU64,
@@ -111,8 +155,23 @@ impl RenderTelemetry {
     }
 
     #[inline]
-    pub fn render_cpu_ms(&self) -> f32 {
-        self.render_cpu_ns.load(Ordering::Relaxed) as f32 / 1_000_000.0
+    pub(crate) fn push_render_cpu_sample(&self, frame_seq: u64, render_cpu_ns: u64) {
+        if frame_seq == 0 {
+            return;
+        }
+        if let Ok(mut ring) = self.render_cpu_ring.lock() {
+            ring.push(frame_seq, render_cpu_ns);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn drain_render_cpu_samples(
+        &self,
+        out: &mut [(u64, u64); RENDER_CPU_RING_CAP],
+    ) -> usize {
+        self.render_cpu_ring
+            .lock()
+            .map_or(0, |mut ring| ring.drain_into(out))
     }
 
     pub fn snapshot(&self) -> RenderSnapshot {
@@ -149,13 +208,14 @@ pub struct RenderSnapshot {
 pub struct SharedRenderTelemetry(pub Arc<RenderTelemetry>);
 
 #[derive(Resource, Default)]
-struct ExtractedTerrainMeshes {
+pub(crate) struct ExtractedTerrainMeshes {
     meshes: Vec<AssetId<Mesh>>,
     edit_seq: u64,
+    pub(crate) frame_seq: u64,
 }
 
 #[derive(Resource, Default)]
-struct RenderCpuFrameTimer(Option<Instant>);
+pub(crate) struct RenderCpuFrameTimer(Option<Instant>);
 
 struct InstalledChunk {
     entity: Entity,
@@ -1951,30 +2011,36 @@ fn lod_dist_sq(focus_l0: ChunkCoord, lod: LodCoord) -> i128 {
     dx * dx + dy * dy + dz * dz
 }
 
-fn mark_render_cpu_start(mut timer: ResMut<RenderCpuFrameTimer>) {
+pub(crate) fn mark_render_cpu_start(mut timer: ResMut<RenderCpuFrameTimer>) {
     timer.0 = Some(Instant::now());
 }
 
-fn record_render_cpu_end(
+/// 量度 `RenderApp` 从 `First` 到 `RenderSystems::PostCleanup` 的调度墙钟耗时（含交换链/呈现等待），
+/// 并按提取帧序号 `frame_seq` 写入定容环形槽位等待主世界按序号回填。
+pub(crate) fn record_render_cpu_end(
     mut timer: ResMut<RenderCpuFrameTimer>,
+    extracted: Res<ExtractedTerrainMeshes>,
     telemetry: Res<SharedRenderTelemetry>,
 ) {
     if let Some(start) = timer.0.take() {
         telemetry
             .0
-            .render_cpu_ns
-            .store(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            .push_render_cpu_sample(extracted.frame_seq, start.elapsed().as_nanos() as u64);
     }
 }
 
 fn extract_terrain_meshes(
     query: Extract<Query<&Mesh3d, With<TerrainChunk>>>,
+    main_timer: Extract<Option<Res<MainCpuFrameTimer>>>,
     telemetry: Res<SharedRenderTelemetry>,
     mut extracted: ResMut<ExtractedTerrainMeshes>,
 ) {
     extracted.meshes.clear();
     extracted.meshes.extend(query.iter().map(|m| m.0.id()));
     extracted.edit_seq = telemetry.0.submitted_edit_seq.load(Ordering::Acquire);
+    extracted.frame_seq = main_timer
+        .as_deref()
+        .map_or(0, MainCpuFrameTimer::current_seq);
 }
 
 fn record_render_done(
