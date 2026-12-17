@@ -20,6 +20,7 @@ use crate::camera::{CameraState, ClientStep, FlyCamera};
 use crate::inventory_ui::PlayerInventory;
 use crate::light_volume::LightVolumeState;
 use crate::material::{SharedTerrainMaterial, TerrainGlobals};
+use crate::menu::sanitize_ascii_ui;
 use crate::player::{MoveMode, PlayerState};
 use crate::world_sync::{SharedRenderTelemetry, StreamerHost, WorldSyncState};
 
@@ -111,33 +112,31 @@ fn sync_initial_world_offset(
     }
 }
 
-fn save_world_metadata_and_profile(
-    streamer: &WorldStreamer,
+pub(crate) fn format_io_save_error(context: &str, err: &std::io::Error) -> String {
+    let msg = err.to_string();
+    if msg.is_ascii() && !msg.chars().any(|c| c.is_ascii_control()) {
+        format!("{context}: {msg}")
+    } else {
+        format!("{context}: {:?}", err.kind())
+    }
+}
+
+fn build_updated_meta(
+    storage: &WorldStorage,
     cam_state: &CameraState,
     player: &PlayerState,
     camera_tf: Option<&Transform>,
-    profile: Option<&PlayerProfile>,
-) -> Result<(), String> {
-    let Some(storage) = streamer.storage() else {
-        return Ok(());
-    };
+) -> WorldMeta {
     let prev_meta = storage.meta();
     let player_pos = camera_tf.map_or(prev_meta.player_pos, |tf| {
         cam_state.world_meters_f32(tf.translation)
     });
-    let updated_meta = WorldMeta {
+    WorldMeta {
         player_pos,
         player_yaw_pitch: [cam_state.yaw, cam_state.pitch],
         walk_mode: player.mode == MoveMode::Walk,
         ..prev_meta
-    };
-    storage
-        .save_meta(updated_meta)
-        .map_err(|err| format!("Failed to save world.meta: {err}"))?;
-    if let Some(profile) = profile {
-        save_player_profile(storage.dir(), profile)?;
     }
-    Ok(())
 }
 
 /// Phase 1 of two-phase Save & Return to Title: non-destructively flush dirty chunks,
@@ -151,8 +150,18 @@ pub(crate) fn save_active_world(
 ) -> Result<(), String> {
     streamer
         .flush_storage()
-        .map_err(|err| format!("Failed to flush dirty chunks: {err}"))?;
-    save_world_metadata_and_profile(streamer, cam_state, player, camera_tf, profile)
+        .map_err(|err| format_io_save_error("Failed to flush dirty chunks", &err))?;
+    let Some(storage) = streamer.storage() else {
+        return Ok(());
+    };
+    let updated_meta = build_updated_meta(storage, cam_state, player, camera_tf);
+    storage
+        .save_meta(updated_meta)
+        .map_err(|err| format_io_save_error("Failed to save world.meta", &err))?;
+    if let Some(profile) = profile {
+        save_player_profile(storage.dir(), profile).map_err(|err| sanitize_ascii_ui(&err))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn save_and_shutdown_streamer(
@@ -162,11 +171,22 @@ pub(crate) fn save_and_shutdown_streamer(
     camera_tf: Option<&Transform>,
     profile: Option<&PlayerProfile>,
 ) -> Result<(), String> {
-    let meta_err =
-        save_world_metadata_and_profile(&streamer, cam_state, player, camera_tf, profile).err();
+    let mut meta_err = None;
+    if let Some(storage) = streamer.storage() {
+        let updated_meta = build_updated_meta(storage, cam_state, player, camera_tf);
+        if let Err(err) = storage.save_meta(updated_meta) {
+            meta_err = Some(format_io_save_error("Failed to save world.meta", &err));
+        }
+        if let Some(profile) = profile
+            && let Err(err) = save_player_profile(storage.dir(), profile)
+            && meta_err.is_none()
+        {
+            meta_err = Some(sanitize_ascii_ui(&err));
+        }
+    }
     let shutdown_res = streamer
         .shutdown()
-        .map_err(|err| format!("Failed to flush and close world storage: {err}"));
+        .map_err(|err| format_io_save_error("Failed to flush and close world storage", &err));
     match (meta_err, shutdown_res) {
         (Some(e), _) | (None, Err(e)) => Err(e),
         (None, Ok(())) => Ok(()),
@@ -1332,5 +1352,54 @@ uv_scale = 1.0
         assert_eq!(saved_profile.play_mode, PlayMode::Creative);
         assert_eq!(saved_profile.inventory.instances().len(), 1);
         assert_eq!(saved_profile.inventory.instances()[0].count, 3);
+    }
+
+    #[test]
+    fn save_and_shutdown_streamer_still_saves_profile_when_world_meta_fails() {
+        use world::{PlayMode, load_player_profile};
+
+        let world_dir = TempWorldDir::prepare().expect("temp world dir");
+        let base_reg = ContentRegistry::builtin_core();
+        let (storage, meta, bound) = open_world_storage(world_dir.path(), base_reg).expect("open");
+        let generator = TerrainGenerator::from_registry(
+            TerrainConfig {
+                seed: meta.seed,
+                ..TerrainConfig::default()
+            },
+            &bound,
+        )
+        .unwrap();
+        let streamer = WorldStreamer::with_storage(
+            generator,
+            StreamerConfig {
+                max_lod: 0,
+                ..StreamerConfig::default()
+            },
+            storage,
+        );
+
+        let barrier = world_dir.path().join("world.meta.tmp");
+        fs::create_dir_all(&barrier).expect("create world.meta.tmp barrier");
+
+        let mut profile = PlayerProfile {
+            play_mode: PlayMode::Creative,
+            ..PlayerProfile::default()
+        };
+        assert_eq!(profile.inventory.add_item("core:brick", 2, &bound), 0);
+
+        let err = save_and_shutdown_streamer(
+            streamer,
+            &CameraState::new(true),
+            &PlayerState::default(),
+            None,
+            Some(&profile),
+        )
+        .expect_err("world.meta barrier must report error");
+        assert!(err.contains("world.meta"));
+
+        let saved_profile = load_player_profile(world_dir.path(), base_reg).expect("load profile");
+        assert_eq!(saved_profile.play_mode, PlayMode::Creative);
+        assert_eq!(saved_profile.inventory.instances().len(), 1);
+        assert_eq!(saved_profile.inventory.instances()[0].count, 2);
     }
 }

@@ -30,7 +30,9 @@ use crate::menu::{
     ROW_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_WARN, TitleAvailable, UiPage, UnloadToTitle,
     apply_button_style, set_flex_vis, set_text,
 };
-use crate::persist::{open_world_storage, save_active_world, save_and_shutdown_streamer};
+use crate::persist::{
+    format_io_save_error, open_world_storage, save_active_world, save_and_shutdown_streamer,
+};
 use crate::player::PlayerState;
 use crate::world_sync::{SharedRenderTelemetry, StreamerHost, TerrainChunk, WorldSyncState};
 
@@ -1165,7 +1167,7 @@ fn unload_world_with_save(
         streamer
             .shutdown()
             .err()
-            .map(|e| format!("Failed to flush and close world storage: {e}"))
+            .map(|e| format_io_save_error("Failed to flush and close world storage", &e))
     } else {
         None
     };
@@ -1181,7 +1183,7 @@ fn discard_world_to_title(
 ) {
     save_error.0 = None;
     if let Some(streamer) = lifecycle.streamer_host.take_and_reset_channel() {
-        let _ = streamer.shutdown();
+        streamer.shutdown_discard();
     }
     finish_teardown_to_title(menu, title, lifecycle, left_held, None);
 }
