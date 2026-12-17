@@ -1673,7 +1673,12 @@ fn sync_menu_ui(
             }
             MenuTextSlot::SaveError if is_pause_main => {
                 if let Some(err) = save_error {
-                    set_text(&mut text, &format!("Save failed: {err}"));
+                    let clean = sanitize_ascii_ui(err);
+                    if clean.is_empty() {
+                        set_text(&mut text, "Save failed: unknown error");
+                    } else {
+                        set_text(&mut text, &format!("Save failed: {clean}"));
+                    }
                 } else {
                     set_text(&mut text, "");
                 }
@@ -1796,6 +1801,21 @@ pub(crate) fn set_text(text: &mut Text, value: &str) {
         text.0.clear();
         text.0.push_str(value);
     }
+}
+
+#[inline]
+pub(crate) fn sanitize_ascii_ui(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii() && !ch.is_ascii_control() {
+                ch
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    sanitized.trim().to_owned()
 }
 
 #[inline]
@@ -3034,6 +3054,38 @@ mod tests {
         assert_eq!(
             slot_display(&mut app, PauseMainSlot::ErrorBanner),
             Display::None
+        );
+    }
+
+    #[test]
+    fn save_error_banner_sanitizes_non_ascii_and_control_characters() {
+        let (mut app, _) = setup_interactive_test_app(PresentMode::AutoVsync, None);
+        app.init_resource::<TitleAvailable>();
+        app.update();
+
+        app.world_mut().resource_mut::<PauseSaveError>().0 =
+            Some("保存失败: 拒绝访问\n".to_owned());
+        app.update();
+
+        let err_text = {
+            let world = app.world_mut();
+            let mut q = world.query::<(&MenuTextSlot, &Text)>();
+            q.iter(world)
+                .find(|(slot, _)| **slot == MenuTextSlot::SaveError)
+                .map(|(_, t)| t.0.clone())
+                .unwrap()
+        };
+        assert!(
+            err_text.is_ascii(),
+            "rendered SaveError text must be pure ASCII: {err_text:?}"
+        );
+        assert!(
+            !err_text.chars().any(|c| c.is_ascii_control()),
+            "rendered SaveError text must not contain control chars: {err_text:?}"
+        );
+        assert!(
+            err_text.starts_with("Save failed:"),
+            "rendered SaveError text must include 'Save failed:': {err_text:?}"
         );
     }
 }
