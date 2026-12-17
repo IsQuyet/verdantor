@@ -460,13 +460,6 @@ impl WorldStorage {
         write_meta_atomic(dir, meta)
     }
 
-    pub(crate) fn saved_chunk_count_in_dir(dir: &Path) -> usize {
-        let Ok(mut file) = File::open(dir.join(LOG_FILE)) else {
-            return 0;
-        };
-        scan_log_readonly(&mut file).map_or(0, |(disk, _)| disk.index.len())
-    }
-
     /// 原子覆盖写入 `world.meta`（`world.meta.tmp` -> `sync_all` -> 替换）。
     pub fn save_meta(&self, meta: WorldMeta) -> io::Result<()> {
         let _guard = self.meta_write_lock.lock().map_err(|_| lock_poisoned())?;
