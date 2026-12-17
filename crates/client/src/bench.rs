@@ -26,6 +26,13 @@ const MOVING_MAX_FRAMES: usize = 600;
 const MOVING_MIN_DISTANCE_L0_M: f32 = 64.0;
 const MOVING_MIN_DISTANCE_LOD_M: f32 = 128.0;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MovingFinishState {
+    Continue,
+    Complete,
+    Incomplete,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BenchPhase {
     ColdLoad,
@@ -65,6 +72,8 @@ struct BenchRunner {
     stable_ms: Vec<f64>,
     moving_ms: Vec<f64>,
     moving_distance_m: f32,
+    moving_target_distance_m: f32,
+    moving_incomplete: bool,
     stable_main_batches_max: usize,
     stable_shadow_batches_max: usize,
     moving_main_batches_max: usize,
@@ -78,11 +87,12 @@ struct BenchRunner {
     stable_render: Option<RenderSnapshot>,
     last_render: Option<RenderSnapshot>,
     pipelined_rendering: bool,
+    max_throughput: bool,
     settled_ticks: usize,
 }
 
 impl BenchRunner {
-    fn new(pipelined_rendering: bool, speed_mps: f32) -> Self {
+    fn new(pipelined_rendering: bool, speed_mps: f32, max_throughput: bool) -> Self {
         Self {
             phase: BenchPhase::ColdLoad,
             started_at: Instant::now(),
@@ -93,6 +103,8 @@ impl BenchRunner {
             stable_ms: Vec::with_capacity(STABLE_FRAMES),
             moving_ms: Vec::with_capacity(MOVING_MAX_FRAMES),
             moving_distance_m: 0.0,
+            moving_target_distance_m: 0.0,
+            moving_incomplete: false,
             stable_main_batches_max: 0,
             stable_shadow_batches_max: 0,
             moving_main_batches_max: 0,
@@ -106,6 +118,7 @@ impl BenchRunner {
             stable_render: None,
             last_render: None,
             pipelined_rendering,
+            max_throughput,
             settled_ticks: 0,
         }
     }
@@ -114,14 +127,19 @@ impl BenchRunner {
 pub struct BenchPlugin {
     pub pipelined_rendering: bool,
     pub speed_mps: f32,
+    pub max_throughput: bool,
 }
 
 impl Plugin for BenchPlugin {
     fn build(&self, app: &mut App) {
         let pipelined =
             self.pipelined_rendering && app.is_plugin_added::<PipelinedRenderingPlugin>();
-        app.insert_resource(BenchRunner::new(pipelined, self.speed_mps))
-            .add_systems(Last, step_benchmark.before(OnAppExitSystems));
+        app.insert_resource(BenchRunner::new(
+            pipelined,
+            self.speed_mps,
+            self.max_throughput,
+        ))
+        .add_systems(Last, step_benchmark.before(OnAppExitSystems));
     }
 }
 
@@ -191,8 +209,10 @@ fn step_benchmark(
                     gpu_geom_mib: render.gpu_geom_bytes as f64 / (1024.0 * 1024.0),
                     cpu_cache_mib: sync.cpu_mesh_cache_bytes() as f64 / (1024.0 * 1024.0),
                 };
-                // 稳态与移动阶段恢复常规安装预算，真实反映运行时每帧流式预算。
-                sync.burst_load_budget = false;
+                // 默认诚实基准全程沿用交互游玩配额；仅显式开启 --bench-max-throughput 时保留满吞吐特权。
+                if !runner.max_throughput {
+                    sync.burst_load_budget = false;
+                }
                 runner.phase = BenchPhase::StableWarmup;
                 runner.warmup_left = WARMUP_FRAMES;
             }
@@ -253,14 +273,14 @@ fn step_benchmark(
                 .moving_pending_despawn_max
                 .max(sync.pending_despawn_count());
 
-            let (min_frames, min_dist) = if view_config.lod_max > 0 {
-                (MOVING_MIN_FRAMES_LOD, MOVING_MIN_DISTANCE_LOD_M)
-            } else {
-                (MOVING_MIN_FRAMES_L0, MOVING_MIN_DISTANCE_L0_M)
-            };
-            let done_frames =
-                runner.moving_ms.len() >= min_frames && runner.moving_distance_m >= min_dist;
-            if done_frames || runner.moving_ms.len() >= MOVING_MAX_FRAMES {
+            let finish_state = evaluate_moving_progress(
+                runner.moving_ms.len(),
+                runner.moving_distance_m,
+                view_config.lod_max,
+            );
+            if finish_state != MovingFinishState::Continue {
+                runner.moving_target_distance_m = moving_targets(view_config.lod_max).1;
+                runner.moving_incomplete = finish_state == MovingFinishState::Incomplete;
                 let (width, height, window_mode) =
                     windows.single().map_or((1280, 720, "Windowed"), |w| {
                         (
@@ -313,15 +333,15 @@ struct PendingEditSample {
     seq: u64,
     frame_begin_ns: u64,
     cpu_edit_ms: f64,
-    gpu_pack_swap_ms: f64,
+    gpu_pack_swap_cpu_ms: f64,
     is_block: bool,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct EditBenchSample {
     pub(crate) cpu_edit_ms: f64,
-    pub(crate) gpu_pack_swap_ms: f64,
-    pub(crate) e2e_frame_ms: f64,
+    pub(crate) gpu_pack_swap_cpu_ms: f64,
+    pub(crate) render_schedule_ack_ms: f64,
 }
 
 #[derive(Resource)]
@@ -628,7 +648,7 @@ fn submit_bench_edit(
         shared_mat,
         cam_state.anchor,
     );
-    let gpu_pack_swap_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let gpu_pack_swap_cpu_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let seq = telemetry
         .0
         .submitted_edit_seq
@@ -638,7 +658,7 @@ fn submit_bench_edit(
         seq,
         frame_begin_ns: runner.frame_begin_ns,
         cpu_edit_ms,
-        gpu_pack_swap_ms,
+        gpu_pack_swap_cpu_ms,
         is_block,
     });
     runner.cooldown_left = EDIT_BENCH_INTERVAL_FRAMES;
@@ -666,14 +686,15 @@ fn step_edit_bench_collect(
     }
 
     if let Some(pending) = &runner.pending
-        && telemetry.0.rendered_edit_seq.load(Ordering::Acquire) >= pending.seq
+        && telemetry.0.render_ack_edit_seq.load(Ordering::Acquire) >= pending.seq
     {
-        let done_ns = telemetry.0.rendered_edit_ns.load(Ordering::Acquire);
-        let e2e_frame_ms = done_ns.saturating_sub(pending.frame_begin_ns) as f64 / 1_000_000.0;
+        let done_ns = telemetry.0.render_ack_edit_ns.load(Ordering::Acquire);
+        let render_schedule_ack_ms =
+            done_ns.saturating_sub(pending.frame_begin_ns) as f64 / 1_000_000.0;
         let sample = EditBenchSample {
             cpu_edit_ms: pending.cpu_edit_ms,
-            gpu_pack_swap_ms: pending.gpu_pack_swap_ms,
-            e2e_frame_ms,
+            gpu_pack_swap_cpu_ms: pending.gpu_pack_swap_cpu_ms,
+            render_schedule_ack_ms,
         };
         if pending.is_block {
             runner.block_samples.push(sample);
@@ -766,6 +787,9 @@ fn print_edit_report(
     );
     println!("gpu_adapter         : {gpu_name} ({backend})");
     println!("pipelined_rendering : {}", runner.pipelined_rendering);
+    println!(
+        "ack_endpoint        : RenderSystems::PostCleanup (global extract seq; uncoupled from mesh version / swapchain present)"
+    );
     println!();
 
     print_edit_group("block_edits", &runner.block_samples);
@@ -789,28 +813,50 @@ fn print_edit_report(
 
 pub(crate) fn print_edit_group(name: &str, samples: &[EditBenchSample]) {
     let cpu: Vec<f64> = samples.iter().map(|s| s.cpu_edit_ms).collect();
-    let swap: Vec<f64> = samples.iter().map(|s| s.gpu_pack_swap_ms).collect();
-    let e2e: Vec<f64> = samples.iter().map(|s| s.e2e_frame_ms).collect();
+    let swap: Vec<f64> = samples.iter().map(|s| s.gpu_pack_swap_cpu_ms).collect();
+    let ack: Vec<f64> = samples.iter().map(|s| s.render_schedule_ack_ms).collect();
     let cpu_s = summarize(&cpu);
     let swap_s = summarize(&swap);
-    let e2e_s = summarize(&e2e);
+    let ack_s = summarize(&ack);
     println!("[{name}] (ops={})", samples.len());
     println!(
-        "cpu_edit_ms         : median={:.3} | p95={:.3} | max={:.3}",
+        "cpu_edit_ms            : median={:.3} | p95={:.3} | max={:.3}",
         cpu_s.p50_ms, cpu_s.p95_ms, cpu_s.max_ms
     );
     println!(
-        "gpu_pack_swap_ms    : median={:.3} | p95={:.3} | max={:.3}",
+        "gpu_pack_swap_cpu_ms   : median={:.3} | p95={:.3} | max={:.3}",
         swap_s.p50_ms, swap_s.p95_ms, swap_s.max_ms
     );
     println!(
-        "e2e_frame_ms        : median={:.3} | p95={:.3} | max={:.3}",
-        e2e_s.p50_ms, e2e_s.p95_ms, e2e_s.max_ms
+        "render_schedule_ack_ms : median={:.3} | p95={:.3} | max={:.3}",
+        ack_s.p50_ms, ack_s.p95_ms, ack_s.max_ms
     );
 }
 
+#[inline]
+const fn moving_targets(lod_max: u8) -> (usize, f32) {
+    if lod_max > 0 {
+        (MOVING_MIN_FRAMES_LOD, MOVING_MIN_DISTANCE_LOD_M)
+    } else {
+        (MOVING_MIN_FRAMES_L0, MOVING_MIN_DISTANCE_L0_M)
+    }
+}
+
+#[inline]
+fn evaluate_moving_progress(frames: usize, distance_m: f32, lod_max: u8) -> MovingFinishState {
+    let (min_frames, min_dist) = moving_targets(lod_max);
+    if frames >= min_frames && distance_m >= min_dist {
+        MovingFinishState::Complete
+    } else if frames >= MOVING_MAX_FRAMES {
+        MovingFinishState::Incomplete
+    } else {
+        MovingFinishState::Continue
+    }
+}
+
 fn advance_bench_flight(camera: &mut Transform, speed_mps: f32, frame_ms: Option<f64>) -> f32 {
-    let dt = frame_ms.map_or(1.0 / 120.0, |ms| (ms as f32 / 1000.0).min(0.05));
+    // 严格按真实墙钟帧耗时推进位移，禁止单帧步长截断为慢帧提供“位移减免”。
+    let dt = frame_ms.map_or(0.0, |ms| (ms.max(0.0) / 1000.0) as f32);
     let forward = Vec3::new(0.25, 0.0, -0.968_245_8).normalize();
     let dist = speed_mps * dt;
     camera.translation += forward * dist;
@@ -893,7 +939,13 @@ fn print_report(
         .chunks_unloaded_total
         .saturating_sub(runner.moving_unload_start);
 
-    println!("=== Verdantor Client GPU Benchmark ===");
+    if runner.max_throughput {
+        println!("=== Verdantor Client GPU Benchmark [MAX-THROUGHPUT / BURST BUDGET] ===");
+        println!("budget_mode         : max-throughput (burst_load_budget=true)");
+    } else {
+        println!("=== Verdantor Client GPU Benchmark ===");
+        println!("budget_mode         : honest (interactive)");
+    }
     println!(
         "lod_max             : {} ({:.0} m effective)",
         view_config.lod_max,
@@ -981,9 +1033,14 @@ fn print_report(
         stable_render.shadow_batches, stable_render.shadow_views, runner.stable_shadow_batches_max
     );
     println!();
+    let moving_status = if runner.moving_incomplete {
+        "INCOMPLETE"
+    } else {
+        "COMPLETE"
+    };
     println!(
-        "[moving] (frames={}, speed={:.1} m/s, distance={:.1} m)",
-        moving.samples, runner.speed_mps, runner.moving_distance_m
+        "[moving] (status={moving_status}, frames={}, speed={:.1} m/s, distance={:.1}/{:.1} m)",
+        moving.samples, runner.speed_mps, runner.moving_distance_m, runner.moving_target_distance_m,
     );
     println!(
         "frame_time_ms       : mean={:.3} | p50={:.3} | p95={:.3} | p99={:.3} | max={:.3}",
@@ -1013,4 +1070,63 @@ fn print_report(
     println!(
         "gpu_geom_memory     : {moving_gpu_mib:.2} MiB (peak={moving_gpu_peak_mib:.2} MiB) | cpu_mesh_cache peak={moving_cpu_peak_mib:.2} MiB"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advance_bench_flight_uses_unclamped_wall_clock_dt() {
+        let mut tf = Transform::default();
+        assert_eq!(advance_bench_flight(&mut tf, 48.0, None), 0.0);
+        assert_eq!(tf.translation, Vec3::ZERO);
+
+        // 250ms 卡顿帧不得再被 50ms 截断减免，应真实推进 48.0 * 0.25 = 12.0 m。
+        let stutter_dist = advance_bench_flight(&mut tf, 48.0, Some(250.0));
+        assert!((stutter_dist - 12.0).abs() < 1e-4);
+        assert!((tf.translation.length() - 12.0).abs() < 1e-4);
+
+        let normal_dist = advance_bench_flight(&mut tf, 48.0, Some(8.0));
+        assert!((normal_dist - 0.384).abs() < 1e-4);
+    }
+
+    #[test]
+    fn moving_progress_requires_full_target_distance_and_marks_incomplete_at_frame_cap() {
+        // LOD 模式：达到最小帧数但路程不足 128m 时必须继续，直到触及 600 帧上限标记 INCOMPLETE。
+        assert_eq!(
+            evaluate_moving_progress(MOVING_MIN_FRAMES_LOD, 110.0, 4),
+            MovingFinishState::Continue
+        );
+        assert_eq!(
+            evaluate_moving_progress(100, 140.0, 4),
+            MovingFinishState::Continue
+        );
+        assert_eq!(
+            evaluate_moving_progress(MOVING_MIN_FRAMES_LOD, MOVING_MIN_DISTANCE_LOD_M, 4),
+            MovingFinishState::Complete
+        );
+        assert_eq!(
+            evaluate_moving_progress(MOVING_MAX_FRAMES, 127.5, 4),
+            MovingFinishState::Incomplete
+        );
+        assert_eq!(
+            evaluate_moving_progress(MOVING_MAX_FRAMES, MOVING_MIN_DISTANCE_LOD_M, 4),
+            MovingFinishState::Complete
+        );
+
+        // 纯 L0 模式：目标路程 64m、最小帧数 180。
+        assert_eq!(
+            evaluate_moving_progress(MOVING_MIN_FRAMES_L0, 63.9, 0),
+            MovingFinishState::Continue
+        );
+        assert_eq!(
+            evaluate_moving_progress(MOVING_MAX_FRAMES, 63.9, 0),
+            MovingFinishState::Incomplete
+        );
+        assert_eq!(
+            evaluate_moving_progress(MOVING_MIN_FRAMES_L0, MOVING_MIN_DISTANCE_L0_M, 0),
+            MovingFinishState::Complete
+        );
+    }
 }

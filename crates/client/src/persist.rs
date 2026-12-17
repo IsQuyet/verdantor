@@ -202,7 +202,7 @@ struct PendingSample {
     seq: u64,
     frame_begin_ns: u64,
     cpu_edit_ms: f64,
-    gpu_pack_swap_ms: f64,
+    gpu_pack_swap_cpu_ms: f64,
     is_block: bool,
 }
 
@@ -534,7 +534,7 @@ fn submit_persist_edit(
         shared_mat,
         cam_state.anchor,
     );
-    let gpu_pack_swap_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let gpu_pack_swap_cpu_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let seq = telemetry
         .0
         .submitted_edit_seq
@@ -544,7 +544,7 @@ fn submit_persist_edit(
         seq,
         frame_begin_ns: runner.frame_begin_ns,
         cpu_edit_ms,
-        gpu_pack_swap_ms,
+        gpu_pack_swap_cpu_ms,
         is_block,
     });
     runner.cooldown_left = cooldown;
@@ -569,14 +569,15 @@ fn step_persist_bench_collect(
     }
 
     if let Some(pending) = &runner.pending
-        && telemetry.0.rendered_edit_seq.load(Ordering::Acquire) >= pending.seq
+        && telemetry.0.render_ack_edit_seq.load(Ordering::Acquire) >= pending.seq
     {
-        let done_ns = telemetry.0.rendered_edit_ns.load(Ordering::Acquire);
-        let e2e_frame_ms = done_ns.saturating_sub(pending.frame_begin_ns) as f64 / 1_000_000.0;
+        let done_ns = telemetry.0.render_ack_edit_ns.load(Ordering::Acquire);
+        let render_schedule_ack_ms =
+            done_ns.saturating_sub(pending.frame_begin_ns) as f64 / 1_000_000.0;
         let sample = EditBenchSample {
             cpu_edit_ms: pending.cpu_edit_ms,
-            gpu_pack_swap_ms: pending.gpu_pack_swap_ms,
-            e2e_frame_ms,
+            gpu_pack_swap_cpu_ms: pending.gpu_pack_swap_cpu_ms,
+            render_schedule_ack_ms,
         };
         if pending.is_block {
             runner.block_samples.push(sample);
@@ -681,6 +682,9 @@ fn step_persist_bench_collect(
         println!(
             "=== Verdantor M4 Persistence E2E Stage A (GPU / pipelined={}) ===",
             runner.pipelined_rendering
+        );
+        println!(
+            "ack_endpoint        : RenderSystems::PostCleanup (global extract seq; uncoupled from mesh version / swapchain present)"
         );
         print_edit_group("persist_block_edits", &runner.block_samples);
         print_edit_group("persist_sculpt_edit", &runner.sculpt_samples);

@@ -68,6 +68,7 @@ struct CliOptions {
     lod_max: Option<u8>,
     lod_quality: Option<LodQuality>,
     bench_scene: bool,
+    bench_max_throughput: bool,
     bench_edit: bool,
     bench_persist: bool,
     bench_speed_mps: Option<f32>,
@@ -96,6 +97,7 @@ where
     let mut lod_max = None;
     let mut lod_quality = None;
     let mut bench_scene = false;
+    let mut bench_max_throughput = false;
     let mut bench_edit = false;
     let mut bench_persist = false;
     let mut bench_speed_mps = None;
@@ -117,7 +119,7 @@ where
             "--help" | "-h" => {
                 println!(
                     "Verdantor 体素地形客户端\n\
-                     用法: verdantor [--saves-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--aa <off|smaa|taa|2x|4x>] [--seed <seed>] [--repro-pose <x,y,z,yaw,pitch>] [--no-hud] [--bench-scene | --bench-edit | --bench-persist] [--speed <mps>]\n\
+                     用法: verdantor [--saves-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--aa <off|smaa|taa|2x|4x>] [--seed <seed>] [--repro-pose <x,y,z,yaw,pitch>] [--no-hud] [--bench-scene [--bench-max-throughput] | --bench-edit | --bench-persist] [--speed <mps>]\n\
                      --saves-dir <dir>    覆盖多世界存档根目录（默认 ./saves）\n\
                      --pack <dir>         覆盖官方内容包目录（默认查找 ./packs/core，不存在则回退内嵌核心包）\n\
                      --texture-size <px>  覆盖 PBR Texture2DArray 贴图边长（像素，默认自适应贴图尺寸，上限 1024）\n\
@@ -131,8 +133,9 @@ where
                      --seed <seed>        指定可复现内存世界种子（支持 0x 十六进制、十进制或文本）\n\
                      --repro-pose <...>   直接空投至诊断快照坐标与视角（x,y,z,yaw,pitch；不修改本地存档）\n\
                      --no-hud             启动时默认隐藏调试 HUD（仍可按 F3 切换显隐）\n\
-                     --bench-scene        运行固定路线真实 GPU 基准并输出结构化报告\n\
-                     --bench-edit         运行真机 GPU 编辑端到端延迟与砖墙合批基准\n\
+                     --bench-scene        运行固定路线真实 GPU 诚实基准（与交互游玩共用资源配额）并输出结构化报告\n\
+                     --bench-max-throughput 仅可搭配 --bench-scene：开启极限满吞吐配额（非默认，结果独立标明）\n\
+                     --bench-edit         运行真机 GPU 编辑延迟（CPU 编辑 / 打包替换 / 渲染调度回签）与砖墙合批基准\n\
                      --bench-persist      运行 M4 持久化端到端闭环（GPU 编辑落盘 -> 重启恢复 -> 384m 卸载重载）\n\
                      --speed <mps>        基准移动阶段飞行速度（m/s，L0-L3 默认 48.0，纯 L0 默认 24.0）"
                 );
@@ -213,6 +216,9 @@ where
             "--bench-scene" => {
                 bench_scene = true;
             }
+            "--bench-max-throughput" => {
+                bench_max_throughput = true;
+            }
             "--bench-edit" => {
                 bench_edit = true;
             }
@@ -283,12 +289,16 @@ where
     if bench_count > 1 {
         return Err("--bench-scene、--bench-edit 与 --bench-persist 不能同时指定".to_owned());
     }
+    if bench_max_throughput && !bench_scene {
+        return Err("--bench-max-throughput 仅可与 --bench-scene 搭配使用".to_owned());
+    }
 
     Ok(Some(CliOptions {
         radius_chunks,
         lod_max,
         lod_quality,
         bench_scene,
+        bench_max_throughput,
         bench_edit,
         bench_persist,
         bench_speed_mps,
@@ -326,6 +336,11 @@ fn load_base_content(pack_dir: Option<&Path>) -> Result<ContentRegistry, String>
         None if Path::new("packs/core").is_dir() => ContentRegistry::load_from_dir("packs/core"),
         None => Ok(ContentRegistry::builtin_core().clone()),
     }
+}
+
+#[inline]
+const fn resolve_bench_burst_budget(opts: &CliOptions) -> bool {
+    opts.bench_scene && opts.bench_max_throughput
 }
 
 #[inline]
@@ -637,7 +652,7 @@ fn main() -> ExitCode {
                 force_texture_size: opts.texture_size,
             },
             WorldSyncPlugin {
-                burst_load_budget: is_bench,
+                burst_load_budget: resolve_bench_burst_budget(&opts),
                 lod_max,
                 load_initial_world: is_bench || is_repro,
                 storage: storage.clone(),
@@ -687,6 +702,7 @@ fn main() -> ExitCode {
         app.add_plugins(BenchPlugin {
             pipelined_rendering: true,
             speed_mps,
+            max_throughput: opts.bench_max_throughput,
         });
     } else if opts.bench_edit {
         app.add_plugins(EditBenchPlugin {
@@ -1069,5 +1085,31 @@ mod tests {
             (1920, 1080)
         );
         assert_eq!(custom_res.scale_factor_override(), Some(1.0));
+    }
+
+    #[test]
+    fn honest_bench_defaults_disable_burst_budget_and_require_explicit_opt_in() {
+        let interactive = parse_args_from([] as [&str; 0]).unwrap().unwrap();
+        assert!(!resolve_bench_burst_budget(&interactive));
+
+        let scene_default = parse_args_from(["--bench-scene"]).unwrap().unwrap();
+        assert!(!scene_default.bench_max_throughput);
+        assert!(!resolve_bench_burst_budget(&scene_default));
+
+        let edit_default = parse_args_from(["--bench-edit"]).unwrap().unwrap();
+        assert!(!resolve_bench_burst_budget(&edit_default));
+
+        let persist_default = parse_args_from(["--bench-persist"]).unwrap().unwrap();
+        assert!(!resolve_bench_burst_budget(&persist_default));
+
+        let max_throughput = parse_args_from(["--bench-scene", "--bench-max-throughput"])
+            .unwrap()
+            .unwrap();
+        assert!(max_throughput.bench_max_throughput);
+        assert!(resolve_bench_burst_budget(&max_throughput));
+
+        assert!(parse_args_from(["--bench-max-throughput"]).is_err());
+        assert!(parse_args_from(["--bench-edit", "--bench-max-throughput"]).is_err());
+        assert!(parse_args_from(["--bench-persist", "--bench-max-throughput"]).is_err());
     }
 }
