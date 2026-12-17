@@ -93,9 +93,12 @@ pub struct RenderTelemetry {
     pub multi_draw_indirect_count: AtomicBool,
     pub adapter_info: OnceLock<(String, String)>,
     pub clock_epoch: OnceLock<Instant>,
+    /// 最近一次提交给渲染提取的全局编辑序号（与具体区块网格版本解耦）。
     pub submitted_edit_seq: AtomicU64,
-    pub rendered_edit_seq: AtomicU64,
-    pub rendered_edit_ns: AtomicU64,
+    /// 渲染线程 `RenderSystems::PostCleanup` 最近回签的全局编辑序号（非目标网格上传或像素上屏证明）。
+    pub render_ack_edit_seq: AtomicU64,
+    /// 对应 `render_ack_edit_seq` 在 `PostCleanup` 阶段记录的时钟纳秒戳。
+    pub render_ack_edit_ns: AtomicU64,
 }
 
 impl RenderTelemetry {
@@ -1948,12 +1951,16 @@ fn record_render_done(
     extracted: Res<ExtractedTerrainMeshes>,
 ) {
     let seq = extracted.edit_seq;
-    if seq > telemetry.0.rendered_edit_seq.load(Ordering::Relaxed) {
+    // 仅在渲染调度完成 PostCleanup 时回签全局帧序号，不代表目标网格已完成 GPU 呈现或像素上屏。
+    if seq > telemetry.0.render_ack_edit_seq.load(Ordering::Relaxed) {
         telemetry
             .0
-            .rendered_edit_ns
+            .render_ack_edit_ns
             .store(telemetry.0.elapsed_ns(), Ordering::Relaxed);
-        telemetry.0.rendered_edit_seq.store(seq, Ordering::Release);
+        telemetry
+            .0
+            .render_ack_edit_seq
+            .store(seq, Ordering::Release);
     }
 }
 
