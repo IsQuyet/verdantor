@@ -48,6 +48,7 @@ pub(crate) const QUIT_BORDER: Color = Color::srgba(0.76, 0.38, 0.40, 0.78);
 pub(crate) const TEXT_PRIMARY: Color = Color::srgb(0.95, 0.97, 1.0);
 pub(crate) const TEXT_MUTED: Color = Color::srgb(0.72, 0.79, 0.88);
 pub(crate) const TEXT_WARN: Color = Color::srgb(0.96, 0.76, 0.38);
+const TEXT_ERROR: Color = Color::srgb(0.96, 0.48, 0.38);
 
 const VIEW_DISTANCE_LODS: [u8; 4] = [1, 2, 3, 4];
 const LIVE_PAUSE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
@@ -90,8 +91,14 @@ pub(crate) enum ButtonTone {
 #[derive(Resource, Default)]
 pub(crate) struct TitleAvailable;
 
+#[derive(Resource, Default, Debug, Clone)]
+pub(crate) struct PauseSaveError(pub(crate) Option<String>);
+
 #[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct UnloadToTitle;
+pub(crate) enum UnloadToTitle {
+    SaveAndReturn,
+    DiscardAndReturn,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct UiNavGate {
@@ -343,6 +350,8 @@ pub(crate) enum MenuAction {
     Resume,
     OpenSettings,
     SaveAndTitle,
+    RetrySave,
+    DiscardAndTitle,
     SaveAndQuit,
     TogglePlayMode,
     ToggleDisplayMode,
@@ -361,8 +370,13 @@ pub(crate) enum MenuAction {
 #[derive(Component)]
 struct PauseMenuOverlay;
 
-#[derive(Component)]
-struct SaveAndTitleButton;
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum PauseMainSlot {
+    SaveAndTitle,
+    RetrySave,
+    DiscardAndTitle,
+    ErrorBanner,
+}
 
 #[derive(Component)]
 struct PlayModeSettingRow;
@@ -377,6 +391,7 @@ enum MenuPageNode {
 enum MenuTextSlot {
     Title,
     Subtitle,
+    SaveError,
     PlayMode,
     DisplayMode,
     RenderScale,
@@ -407,6 +422,7 @@ pub struct MenuPlugin;
 impl Plugin for MenuPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PauseMenuState>()
+            .init_resource::<PauseSaveError>()
             .init_resource::<TimeOfDay>()
             .init_resource::<WinitSettings>()
             .add_message::<UnloadToTitle>()
@@ -584,6 +600,26 @@ fn spawn_pause_menu(
                         BTN_BORDER,
                         (),
                     );
+                    main_page
+                        .spawn((
+                            PauseMainSlot::ErrorBanner,
+                            Visibility::Hidden,
+                            Node {
+                                display: Display::None,
+                                padding: UiRect::axes(Val::Px(10.0), Val::Px(8.0)),
+                                border: UiRect::all(Val::Px(1.0)),
+                                border_radius: BorderRadius::all(Val::Px(6.0)),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgba(0.28, 0.11, 0.11, 0.88)),
+                            BorderColor::all(QUIT_BORDER),
+                        ))
+                        .with_child((
+                            MenuTextSlot::SaveError,
+                            Text::new(""),
+                            TextFont::from_font_size(FontSize::Px(13.0)),
+                            TextColor(TEXT_ERROR),
+                        ));
                     spawn_action_button(
                         main_page,
                         "Save & Title",
@@ -592,7 +628,23 @@ fn spawn_pause_menu(
                         BTN_BORDER,
                         (),
                     )
-                    .insert(SaveAndTitleButton);
+                    .insert(PauseMainSlot::SaveAndTitle);
+                    spawn_hidden_action_button(
+                        main_page,
+                        "Retry Save",
+                        MenuAction::RetrySave,
+                        ACCENT_BG,
+                        ACCENT_BORDER,
+                        PauseMainSlot::RetrySave,
+                    );
+                    spawn_hidden_action_button(
+                        main_page,
+                        "Discard & Title",
+                        MenuAction::DiscardAndTitle,
+                        QUIT_BG,
+                        QUIT_BORDER,
+                        PauseMainSlot::DiscardAndTitle,
+                    );
                     spawn_action_button(
                         main_page,
                         "Save & Quit",
@@ -858,6 +910,41 @@ fn spawn_action_button<'a>(
     cmds
 }
 
+fn spawn_hidden_action_button(
+    parent: &mut ChildSpawnerCommands,
+    label: &str,
+    action: MenuAction,
+    bg: Color,
+    border: Color,
+    slot: PauseMainSlot,
+) {
+    parent
+        .spawn((
+            MenuButton(action),
+            slot,
+            Visibility::Hidden,
+            RelativeCursorPosition::default(),
+            Node {
+                display: Display::None,
+                height: Val::Px(38.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(6.0)),
+                ..default()
+            },
+            BackgroundColor(bg),
+            BorderColor::all(border),
+        ))
+        .with_children(|btn| {
+            btn.spawn((
+                Text::new(label),
+                TextFont::from_font_size(FontSize::Px(16.0)),
+                TextColor(TEXT_PRIMARY),
+            ));
+        });
+}
+
 fn spawn_compact_button(
     parent: &mut ChildSpawnerCommands,
     label: &str,
@@ -926,7 +1013,11 @@ type MenuPageQuery<'w, 's> = Query<
         &'static mut Node,
         &'static mut Visibility,
     ),
-    Without<PauseMenuOverlay>,
+    (
+        Without<PauseMenuOverlay>,
+        Without<PauseMainSlot>,
+        Without<PlayModeSettingRow>,
+    ),
 >;
 type MenuButtonQuery<'w, 's> = Query<
     'w,
@@ -939,12 +1030,15 @@ type MenuButtonQuery<'w, 's> = Query<
     ),
 >;
 
-type SaveTitleBtnQuery<'w, 's> = Query<
+type PauseMainSlotQuery<'w, 's> = Query<
     'w,
     's,
-    (&'static mut Node, &'static mut Visibility),
     (
-        With<SaveAndTitleButton>,
+        &'static PauseMainSlot,
+        &'static mut Node,
+        &'static mut Visibility,
+    ),
+    (
         Without<PauseMenuOverlay>,
         Without<MenuPageNode>,
         Without<PlayModeSettingRow>,
@@ -959,7 +1053,7 @@ type PlayModeRowQuery<'w, 's> = Query<
         With<PlayModeSettingRow>,
         Without<PauseMenuOverlay>,
         Without<MenuPageNode>,
-        Without<SaveAndTitleButton>,
+        Without<PauseMainSlot>,
     ),
 >;
 
@@ -970,7 +1064,7 @@ type MenuOverlayQuery<'w, 's> = Query<
     (
         With<PauseMenuOverlay>,
         Without<MenuPageNode>,
-        Without<SaveAndTitleButton>,
+        Without<PauseMainSlot>,
         Without<PlayModeSettingRow>,
     ),
 >;
@@ -980,7 +1074,7 @@ struct MenuNodes<'w, 's> {
     overlay: MenuOverlayQuery<'w, 's>,
     pages: MenuPageQuery<'w, 's>,
     buttons: MenuButtonQuery<'w, 's>,
-    save_title_btn: SaveTitleBtnQuery<'w, 's>,
+    main_slots: PauseMainSlotQuery<'w, 's>,
     play_mode_row: PlayModeRowQuery<'w, 's>,
 }
 
@@ -989,11 +1083,15 @@ const fn menu_action_visible(
     page: UiPage,
     can_return_title: bool,
     has_active_world: bool,
+    has_save_error: bool,
     action: MenuAction,
 ) -> bool {
     match page {
         UiPage::PauseMain => match action {
-            MenuAction::SaveAndTitle => can_return_title,
+            MenuAction::SaveAndTitle => can_return_title && !has_save_error,
+            MenuAction::RetrySave | MenuAction::DiscardAndTitle => {
+                can_return_title && has_save_error
+            }
             MenuAction::Resume | MenuAction::OpenSettings | MenuAction::SaveAndQuit => true,
             MenuAction::TogglePlayMode
             | MenuAction::ToggleDisplayMode
@@ -1024,6 +1122,8 @@ const fn menu_action_visible(
             MenuAction::Resume
             | MenuAction::OpenSettings
             | MenuAction::SaveAndTitle
+            | MenuAction::RetrySave
+            | MenuAction::DiscardAndTitle
             | MenuAction::SaveAndQuit => false,
         },
         UiPage::TitleMain
@@ -1076,6 +1176,7 @@ fn drive_pause_menu(
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut focus_events: MessageReader<WindowFocused>,
     mut menu: ResMut<PauseMenuState>,
+    mut save_error: ResMut<PauseSaveError>,
     mut cam_state: ResMut<CameraState>,
     mut view_config: ResMut<ViewConfig>,
     mut targets: MenuActionTargets,
@@ -1121,6 +1222,7 @@ fn drive_pause_menu(
     let can_interact = !lost_focus_now && !menu.window_unfocused;
     let has_active_world = streamer_host.streamer.is_some();
     let can_return_title = title_available.is_some() && has_active_world;
+    let has_save_error = save_error.0.is_some();
 
     if can_interact {
         if keys.just_pressed(KeyCode::Escape) {
@@ -1161,8 +1263,13 @@ fn drive_pause_menu(
             let triggered = nodes
                 .iter()
                 .find(|(btn, rel_cursor)| {
-                    menu_action_visible(active_page, can_return_title, has_active_world, btn.0)
-                        && rel_cursor.cursor_over
+                    menu_action_visible(
+                        active_page,
+                        can_return_title,
+                        has_active_world,
+                        has_save_error,
+                        btn.0,
+                    ) && rel_cursor.cursor_over
                 })
                 .map(|(btn, _)| btn.0);
             if let Some(action) = triggered {
@@ -1180,6 +1287,10 @@ fn drive_pause_menu(
             }
         }
     }
+
+    if menu.is_playing() && save_error.0.is_some() {
+        save_error.0 = None;
+    }
 }
 
 #[expect(
@@ -1189,6 +1300,7 @@ fn drive_pause_menu(
 fn sync_menu_runtime(
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     menu: Res<PauseMenuState>,
+    save_error: Option<Res<PauseSaveError>>,
     mut last_route_key: Local<Option<(Option<UiPage>, u64)>>,
     mut cam_state: ResMut<CameraState>,
     view_config: Res<ViewConfig>,
@@ -1216,6 +1328,7 @@ fn sync_menu_runtime(
     cam_state.cursor_locked = should_lock;
     let has_active_world = streamer_host.streamer.is_some();
     let can_return_title = title_available.is_some() && has_active_world;
+    let save_err_str = save_error.as_deref().and_then(|e| e.0.as_deref());
     let visual_left_held = mouse_buttons.pressed(MouseButton::Left) && !menu.nav.await_left_release;
     let play_mode = inventory
         .as_deref()
@@ -1247,6 +1360,7 @@ fn sync_menu_runtime(
             visual_left_held,
             can_return_title,
             has_active_world,
+            save_err_str,
             route_changed,
             &mut nodes,
             &mut texts,
@@ -1295,8 +1409,11 @@ fn apply_menu_action(
         (Some(UiPage::PauseMain), MenuAction::OpenSettings) => {
             menu.goto_page(UiPage::Settings, left_held);
         }
-        (Some(UiPage::PauseMain), MenuAction::SaveAndTitle) => {
-            unload_to_title.write(UnloadToTitle);
+        (Some(UiPage::PauseMain), MenuAction::SaveAndTitle | MenuAction::RetrySave) => {
+            unload_to_title.write(UnloadToTitle::SaveAndReturn);
+        }
+        (Some(UiPage::PauseMain), MenuAction::DiscardAndTitle) => {
+            unload_to_title.write(UnloadToTitle::DiscardAndReturn);
         }
         (Some(UiPage::PauseMain), MenuAction::SaveAndQuit) => {
             exit.write(AppExit::Success);
@@ -1446,18 +1563,28 @@ fn sync_menu_ui(
     left_held: bool,
     can_return_title: bool,
     has_active_world: bool,
+    save_error: Option<&str>,
     route_changed: bool,
     nodes: &mut MenuNodes,
     texts: &mut Query<(&MenuTextSlot, &mut Text, &mut TextColor)>,
 ) {
     let active_page = menu.active_page();
     let show_overlay = matches!(active_page, Some(UiPage::PauseMain | UiPage::Settings));
+    let is_pause_main = active_page == Some(UiPage::PauseMain);
+    let has_save_error = save_error.is_some();
     if let Ok((mut node, mut vis)) = nodes.overlay.single_mut() {
         set_flex_vis(&mut node, &mut vis, show_overlay);
     }
 
-    if let Ok((mut node, mut vis)) = nodes.save_title_btn.single_mut() {
-        set_flex_vis(&mut node, &mut vis, show_overlay && can_return_title);
+    for (slot, mut node, mut vis) in &mut nodes.main_slots {
+        let active = match *slot {
+            PauseMainSlot::SaveAndTitle => is_pause_main && can_return_title && !has_save_error,
+            PauseMainSlot::RetrySave | PauseMainSlot::DiscardAndTitle => {
+                is_pause_main && can_return_title && has_save_error
+            }
+            PauseMainSlot::ErrorBanner => is_pause_main && has_save_error,
+        };
+        set_flex_vis(&mut node, &mut vis, active);
     }
     if let Ok((mut node, mut vis)) = nodes.play_mode_row.single_mut() {
         set_flex_vis(
@@ -1469,7 +1596,7 @@ fn sync_menu_ui(
 
     for (kind, mut node, mut vis) in &mut nodes.pages {
         let active = match kind {
-            MenuPageNode::Main => active_page == Some(UiPage::PauseMain),
+            MenuPageNode::Main => is_pause_main,
             MenuPageNode::Settings => active_page == Some(UiPage::Settings),
         };
         set_flex_vis(&mut node, &mut vis, active);
@@ -1477,8 +1604,9 @@ fn sync_menu_ui(
 
     let is_borderless = display_mode == DisplayMode::Borderless;
     for (btn, mut rel_cursor, mut bg, mut border) in &mut nodes.buttons {
-        let visible = active_page
-            .is_some_and(|p| menu_action_visible(p, can_return_title, has_active_world, btn.0));
+        let visible = active_page.is_some_and(|p| {
+            menu_action_visible(p, can_return_title, has_active_world, has_save_error, btn.0)
+        });
         if route_changed || !visible {
             *rel_cursor = RelativeCursorPosition::default();
         }
@@ -1488,8 +1616,8 @@ fn sync_menu_ui(
         let hovered = visible && rel_cursor.cursor_over;
         let pressed = hovered && left_held;
         let tone = match btn.0 {
-            MenuAction::SaveAndQuit => ButtonTone::Danger,
-            MenuAction::Resume => ButtonTone::Accent,
+            MenuAction::SaveAndQuit | MenuAction::DiscardAndTitle => ButtonTone::Danger,
+            MenuAction::Resume | MenuAction::RetrySave => ButtonTone::Accent,
             MenuAction::TogglePlayMode if play_mode == PlayMode::Creative => ButtonTone::Accent,
             MenuAction::ToggleDisplayMode if is_borderless => ButtonTone::Accent,
             MenuAction::CycleRenderScale if render_scale != RenderScale::Scale100 => {
@@ -1541,6 +1669,13 @@ fn sync_menu_ui(
                 set_text(&mut text, subtitle);
                 if color.0 != subtitle_color {
                     color.0 = subtitle_color;
+                }
+            }
+            MenuTextSlot::SaveError if is_pause_main => {
+                if let Some(err) = save_error {
+                    set_text(&mut text, &format!("Save failed: {err}"));
+                } else {
+                    set_text(&mut text, "");
                 }
             }
             MenuTextSlot::PlayMode if active_page == Some(UiPage::Settings) => {
@@ -2810,5 +2945,95 @@ mod tests {
         assert_eq!(final_saved.lod_max, 2);
         assert_eq!(final_saved.lod_quality, LodQuality::High);
         assert_eq!(final_saved.time_mode, TimeMode::Night);
+    }
+
+    #[test]
+    fn save_error_ui_shows_recovery_actions_and_clears_on_resume() {
+        let (mut app, _) = setup_interactive_test_app(PresentMode::AutoVsync, None);
+        app.init_resource::<TitleAvailable>();
+        app.update();
+
+        let slot_display = |app: &mut App, target: PauseMainSlot| -> Display {
+            let world = app.world_mut();
+            let mut q = world.query::<(&PauseMainSlot, &Node)>();
+            q.iter(world)
+                .find(|(slot, _)| **slot == target)
+                .unwrap()
+                .1
+                .display
+        };
+
+        assert_eq!(
+            slot_display(&mut app, PauseMainSlot::SaveAndTitle),
+            Display::Flex
+        );
+        assert_eq!(
+            slot_display(&mut app, PauseMainSlot::RetrySave),
+            Display::None
+        );
+        assert_eq!(
+            slot_display(&mut app, PauseMainSlot::DiscardAndTitle),
+            Display::None
+        );
+        assert_eq!(
+            slot_display(&mut app, PauseMainSlot::ErrorBanner),
+            Display::None
+        );
+
+        app.world_mut().resource_mut::<PauseSaveError>().0 = Some("disk full".to_owned());
+        app.update();
+
+        assert_eq!(
+            slot_display(&mut app, PauseMainSlot::SaveAndTitle),
+            Display::None
+        );
+        assert_eq!(
+            slot_display(&mut app, PauseMainSlot::RetrySave),
+            Display::Flex
+        );
+        assert_eq!(
+            slot_display(&mut app, PauseMainSlot::DiscardAndTitle),
+            Display::Flex
+        );
+        assert_eq!(
+            slot_display(&mut app, PauseMainSlot::ErrorBanner),
+            Display::Flex
+        );
+
+        let err_text = {
+            let world = app.world_mut();
+            let mut q = world.query::<(&MenuTextSlot, &Text)>();
+            q.iter(world)
+                .find(|(slot, _)| **slot == MenuTextSlot::SaveError)
+                .map(|(_, t)| t.0.clone())
+                .unwrap()
+        };
+        assert_eq!(err_text, "Save failed: disk full");
+        assert!(err_text.is_ascii());
+
+        click_menu_button(&mut app, MenuAction::Resume);
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Playing
+        );
+        assert!(app.world().resource::<PauseSaveError>().0.is_none());
+
+        press_key_once(&mut app, KeyCode::Escape);
+        assert_eq!(
+            slot_display(&mut app, PauseMainSlot::SaveAndTitle),
+            Display::Flex
+        );
+        assert_eq!(
+            slot_display(&mut app, PauseMainSlot::RetrySave),
+            Display::None
+        );
+        assert_eq!(
+            slot_display(&mut app, PauseMainSlot::DiscardAndTitle),
+            Display::None
+        );
+        assert_eq!(
+            slot_display(&mut app, PauseMainSlot::ErrorBanner),
+            Display::None
+        );
     }
 }
