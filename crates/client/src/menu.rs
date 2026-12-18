@@ -20,8 +20,8 @@ use crate::day_night::TimeOfDay;
 use crate::inventory_ui::{PlayerInventory, set_play_mode};
 use crate::player::PlayerState;
 use crate::settings::{
-    AntiAliasing, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, DisplayMode, RenderScale,
-    SettingsState, TimeMode, apply_display_mode_toggle, current_monitor_physical_size,
+    AntiAliasing, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, DisplayMode, GraphicsSettingIntent,
+    RenderScale, SettingsState, TimeMode, apply_display_mode_toggle, current_monitor_physical_size,
     display_mode_from_window, format_render_scale_label,
 };
 use crate::world_sync::StreamerHost;
@@ -1163,7 +1163,6 @@ struct MenuActionTargets<'w, 's> {
     monitors: Query<'w, 's, (Entity, &'static Monitor, Has<PrimaryMonitor>)>,
     settings: Option<ResMut<'w, SettingsState>>,
     time_of_day: Option<ResMut<'w, TimeOfDay>>,
-    render_scale: Option<ResMut<'w, RenderScalePresenter>>,
     fallback_windowed_size: Local<'s, Option<(u32, u32)>>,
 }
 
@@ -1445,41 +1444,14 @@ fn apply_menu_action(
             }
         }
         (Some(UiPage::Settings), MenuAction::CycleRenderScale) => {
-            let cur_scale = targets
-                .render_scale
-                .as_deref()
-                .map(|p| p.scale)
-                .or_else(|| targets.settings.as_deref().map(|s| s.settings.render_scale))
-                .unwrap_or_default();
-            let next_scale = cur_scale.next();
-            if let Some(presenter) = targets.render_scale.as_deref_mut() {
-                presenter.scale = next_scale;
-            }
             if let Some(state) = targets.settings.as_deref_mut() {
-                state.settings.render_scale = next_scale;
+                state.submit_graphics_intent(GraphicsSettingIntent::CycleRenderScale);
             }
-            persist_non_display_setting = true;
         }
         (Some(UiPage::Settings), MenuAction::CycleAntiAliasing) => {
-            let cur_aa = targets
-                .render_scale
-                .as_deref()
-                .map(|p| p.anti_aliasing)
-                .or_else(|| {
-                    targets
-                        .settings
-                        .as_deref()
-                        .map(|s| s.settings.anti_aliasing)
-                })
-                .unwrap_or_default();
-            let next_aa = cur_aa.next();
-            if let Some(presenter) = targets.render_scale.as_deref_mut() {
-                presenter.anti_aliasing = next_aa;
-            }
             if let Some(state) = targets.settings.as_deref_mut() {
-                state.settings.anti_aliasing = next_aa;
+                state.submit_graphics_intent(GraphicsSettingIntent::CycleAntiAliasing);
             }
-            persist_non_display_setting = true;
         }
         (Some(UiPage::Settings), MenuAction::ToggleVsync) => {
             if let Ok((mut window, _, _)) = targets.primary.single_mut() {
@@ -1488,6 +1460,9 @@ fn apply_menu_action(
                 } else {
                     PresentMode::AutoVsync
                 };
+                if let Some(state) = targets.settings.as_deref_mut() {
+                    state.clear_vsync_cli_override();
+                }
                 persist_non_display_setting = true;
             }
         }
@@ -1508,10 +1483,16 @@ fn apply_menu_action(
         }
         (Some(UiPage::Settings), MenuAction::ViewDistance(lod)) => {
             view_config.lod_max = lod.min(world::MAX_LOD_LEVEL);
+            if let Some(state) = targets.settings.as_deref_mut() {
+                state.clear_lod_max_cli_override();
+            }
             persist_non_display_setting = true;
         }
         (Some(UiPage::Settings), MenuAction::CycleLodQuality) => {
             view_config.lod_quality = view_config.lod_quality.next();
+            if let Some(state) = targets.settings.as_deref_mut() {
+                state.clear_lod_quality_cli_override();
+            }
             persist_non_display_setting = true;
         }
         (Some(UiPage::Settings), MenuAction::CycleTimeMode) => {
@@ -2768,6 +2749,8 @@ mod tests {
                 render_scale: RenderScale::Scale100,
                 ..UserSettings::default()
             },
+            persisted: None,
+            cli_overrides: crate::settings::CliOverrideFlags::default(),
             saves_root: saves_dir.path().to_path_buf(),
         });
 
@@ -3087,5 +3070,74 @@ mod tests {
             err_text.starts_with("Save failed:"),
             "rendered SaveError text must include 'Save failed:': {err_text:?}"
         );
+    }
+
+    #[test]
+    fn cli_override_isolation_survives_other_ui_changes_and_persists_only_explicit_ui_edits() {
+        use crate::settings::{CliOverrideFlags, SettingsPlugin, UserSettings};
+
+        let saves_dir = TempWorldDir::prepare().expect("temp saves dir");
+        let disk = UserSettings {
+            display_mode: DisplayMode::Borderless,
+            render_scale: RenderScale::Scale85,
+            anti_aliasing: AntiAliasing::Msaa4x,
+            vsync: true,
+            ..UserSettings::default()
+        };
+        disk.save_to_dir(saves_dir.path())
+            .expect("seed settings.toml");
+
+        let effective = UserSettings {
+            render_scale: RenderScale::Scale75,
+            anti_aliasing: AntiAliasing::Off,
+            ..disk.clone()
+        };
+        let cli_overrides = CliOverrideFlags {
+            render_scale: true,
+            anti_aliasing: true,
+            ..CliOverrideFlags::default()
+        };
+
+        let (mut app, _) = setup_interactive_test_app(PresentMode::AutoVsync, None);
+        app.add_plugins(SettingsPlugin {
+            initial: effective,
+            persisted: Some(disk),
+            cli_overrides,
+            saves_root: saves_dir.path().to_path_buf(),
+        });
+        app.update();
+
+        // 1. 仅打开 Settings 不改选项：运行态使用 CLI 覆盖值（75% / Off），磁盘配置保持原值（85% / MSAA 4x）。
+        click_menu_button(&mut app, MenuAction::OpenSettings);
+        assert_eq!(
+            app.world().resource::<RenderScalePresenter>().scale,
+            RenderScale::Scale75
+        );
+        assert_eq!(
+            app.world().resource::<RenderScalePresenter>().anti_aliasing,
+            AntiAliasing::Off
+        );
+        let disk_after_open = UserSettings::load_or_default(saves_dir.path());
+        assert_eq!(disk_after_open.render_scale, RenderScale::Scale85);
+        assert_eq!(disk_after_open.anti_aliasing, AntiAliasing::Msaa4x);
+        assert!(disk_after_open.vsync);
+
+        // 2. 切换无关设置（VSync）落盘时，CLI 覆盖的 RenderScale/AA 仍保持隔离、不得覆写磁盘原值。
+        click_menu_button(&mut app, MenuAction::ToggleVsync);
+        let disk_after_vsync = UserSettings::load_or_default(saves_dir.path());
+        assert!(!disk_after_vsync.vsync);
+        assert_eq!(disk_after_vsync.render_scale, RenderScale::Scale85);
+        assert_eq!(disk_after_vsync.anti_aliasing, AntiAliasing::Msaa4x);
+
+        // 3. 在 UI 中显式点击 Render Scale（75% -> 50%）：同帧生效并落盘 50%，未碰的 AA 仍保持 MSAA 4x。
+        click_menu_button(&mut app, MenuAction::CycleRenderScale);
+        assert_eq!(
+            app.world().resource::<RenderScalePresenter>().scale,
+            RenderScale::Scale50
+        );
+        let reopened = UserSettings::load_or_default(saves_dir.path());
+        assert_eq!(reopened.render_scale, RenderScale::Scale50);
+        assert_eq!(reopened.anti_aliasing, AntiAliasing::Msaa4x);
+        assert!(!reopened.vsync);
     }
 }

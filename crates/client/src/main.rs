@@ -57,11 +57,11 @@ use crate::player::PlayerPlugin;
 use crate::player::PlayerState;
 use crate::radial_ui::RadialUiPlugin;
 use crate::settings::{
-    AntiAliasing, DisplayMode, RenderScale, SettingsPlugin, TimeMode, UserSettings,
-    parse_anti_aliasing_arg, parse_render_scale_arg, parse_resolution_arg,
+    AntiAliasing, CliOverrideFlags, DisplayMode, RenderScale, SettingsPlugin, TimeMode,
+    UserSettings, parse_anti_aliasing_arg, parse_render_scale_arg, parse_resolution_arg,
 };
 use crate::title::{BaseContentRegistry, SavesRoot, TitlePlugin};
-use crate::world_sync::{InitialWorldSeed, WorldSyncPlugin};
+use crate::world_sync::{InitialWorldSeed, SharedRenderTelemetry, WorldSyncPlugin};
 
 struct CliOptions {
     radius_chunks: i64,
@@ -372,6 +372,8 @@ fn winit_settings_for_start(is_bench: bool) -> WinitSettings {
 
 struct ResolvedInteractiveStartup {
     effective: UserSettings,
+    persisted: UserSettings,
+    cli_overrides: CliOverrideFlags,
     view_lod_max: u8,
     present_mode: PresentMode,
     window_mode: WindowMode,
@@ -434,8 +436,18 @@ fn resolve_interactive_startup(
         effective.window_width.min(1280),
         effective.window_height.min(720),
     );
+    let cli_overrides = CliOverrideFlags {
+        display_or_resolution: opts.resolution.is_some(),
+        render_scale: opts.render_scale.is_some(),
+        anti_aliasing: opts.anti_aliasing.is_some(),
+        vsync: opts.vsync.is_some(),
+        lod_max: opts.lod_max.is_some(),
+        lod_quality: opts.lod_quality.is_some(),
+    };
     ResolvedInteractiveStartup {
         effective,
+        persisted: disk.clone(),
+        cli_overrides,
         view_lod_max,
         present_mode,
         window_mode,
@@ -576,7 +588,11 @@ fn main() -> ExitCode {
         let anti_aliasing = resolved.effective.anti_aliasing;
         let time_mode = resolved.effective.time_mode;
         (
-            Some(resolved.effective),
+            Some((
+                resolved.effective,
+                resolved.persisted,
+                resolved.cli_overrides,
+            )),
             resolved.view_lod_max,
             lod_quality,
             render_scale,
@@ -668,7 +684,14 @@ fn main() -> ExitCode {
             DayNightPlugin,
         ));
 
-    if let Some(effective_settings) = interactive_settings {
+    if is_bench {
+        app.world()
+            .resource::<SharedRenderTelemetry>()
+            .0
+            .set_bench_inventory_active(true);
+    }
+
+    if let Some((effective_settings, persisted_settings, cli_overrides)) = interactive_settings {
         let initial_mode = if is_repro {
             GameMode::Paused
         } else {
@@ -680,6 +703,8 @@ fn main() -> ExitCode {
         app.insert_resource(menu_state).add_plugins((
             SettingsPlugin {
                 initial: effective_settings,
+                persisted: Some(persisted_settings),
+                cli_overrides,
                 saves_root,
             },
             MenuPlugin,

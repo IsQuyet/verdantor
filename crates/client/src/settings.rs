@@ -17,7 +17,7 @@ use world::serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use world::toml;
 use world::{LodQuality, MAX_LOD_LEVEL};
 
-use crate::camera::{CameraPostStartupSync, RenderScalePresenter, ViewConfig};
+use crate::camera::{CameraPostStartupSync, ClientStep, RenderScalePresenter, ViewConfig};
 use crate::menu::{MenuBgMode, MenuStep, PauseMenuState};
 
 pub const SETTINGS_FILE_NAME: &str = "settings.toml";
@@ -558,9 +558,29 @@ pub fn adaptive_ui_scale(logical_height: f32) -> f32 {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CliOverrideFlags {
+    pub(crate) display_or_resolution: bool,
+    pub(crate) render_scale: bool,
+    pub(crate) anti_aliasing: bool,
+    pub(crate) vsync: bool,
+    pub(crate) lod_max: bool,
+    pub(crate) lod_quality: bool,
+}
+
+/// 菜单层向设置权威提交的图形设置变更意图（运行态应用、校验与落盘均收口于 `settings.rs`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GraphicsSettingIntent {
+    CycleRenderScale,
+    CycleAntiAliasing,
+}
+
 #[derive(Resource, Debug, Clone)]
 pub(crate) struct SettingsState {
     pub(crate) settings: UserSettings,
+    persisted: UserSettings,
+    cli_overrides: CliOverrideFlags,
+    pending_graphics_intents: Vec<GraphicsSettingIntent>,
     pub(crate) saves_root: PathBuf,
     pub(crate) startup_applied: bool,
     pending_windowed_restore: Option<((u32, u32), u8)>,
@@ -570,8 +590,12 @@ pub(crate) struct SettingsState {
 
 impl SettingsState {
     pub(crate) fn new(initial: UserSettings, saves_root: PathBuf) -> Self {
+        let clamped = initial.clamped();
         Self {
-            settings: initial.clamped(),
+            settings: clamped.clone(),
+            persisted: clamped,
+            cli_overrides: CliOverrideFlags::default(),
+            pending_graphics_intents: Vec::new(),
             saves_root,
             startup_applied: false,
             pending_windowed_restore: None,
@@ -580,9 +604,72 @@ impl SettingsState {
         }
     }
 
+    pub(crate) fn with_cli_isolation(
+        effective: UserSettings,
+        persisted: UserSettings,
+        cli_overrides: CliOverrideFlags,
+        saves_root: PathBuf,
+    ) -> Self {
+        Self {
+            settings: effective.clamped(),
+            persisted: persisted.clamped(),
+            cli_overrides,
+            pending_graphics_intents: Vec::new(),
+            saves_root,
+            startup_applied: false,
+            pending_windowed_restore: None,
+            last_observed_windowed_phys: None,
+            pending_resize_save_deadline: None,
+        }
+    }
+
+    pub(crate) fn submit_graphics_intent(&mut self, intent: GraphicsSettingIntent) {
+        self.pending_graphics_intents.push(intent);
+    }
+
+    pub(crate) fn clear_vsync_cli_override(&mut self) {
+        self.cli_overrides.vsync = false;
+    }
+
+    pub(crate) fn clear_lod_max_cli_override(&mut self) {
+        self.cli_overrides.lod_max = false;
+    }
+
+    pub(crate) fn clear_lod_quality_cli_override(&mut self) {
+        self.cli_overrides.lod_quality = false;
+    }
+
     pub(crate) fn save_quietly(&self) {
-        if let Err(err) = self.settings.save_to_dir(&self.saves_root) {
+        if let Err(err) = self.persisted.save_to_dir(&self.saves_root) {
             eprintln!("verdantor: {err}");
+        }
+    }
+
+    fn sync_window_snapshot(&mut self, window: Option<&Window>) {
+        if let Some(win) = window {
+            let vsync = win.present_mode == PresentMode::AutoVsync;
+            self.settings.vsync = vsync;
+            if !self.cli_overrides.vsync {
+                self.persisted.vsync = vsync;
+            }
+            let mode = display_mode_from_window(win);
+            self.settings.display_mode = mode;
+            if !self.cli_overrides.display_or_resolution {
+                self.persisted.display_mode = mode;
+            }
+            if mode == DisplayMode::Windowed && self.startup_applied {
+                let phys = win.physical_size();
+                if phys.x >= MIN_WINDOW_WIDTH && phys.y >= MIN_WINDOW_HEIGHT {
+                    let clamped = (phys.x.min(MAX_WINDOW_WIDTH), phys.y.min(MAX_WINDOW_HEIGHT));
+                    self.settings.window_width = clamped.0;
+                    self.settings.window_height = clamped.1;
+                    self.last_observed_windowed_phys = Some(clamped);
+                    if !self.cli_overrides.display_or_resolution {
+                        self.persisted.window_width = clamped.0;
+                        self.persisted.window_height = clamped.1;
+                    }
+                }
+            }
         }
     }
 
@@ -594,28 +681,25 @@ impl SettingsState {
         view_config: &ViewConfig,
         time_mode: Option<TimeMode>,
     ) {
-        if let Some(win) = window {
-            self.settings.vsync = win.present_mode == PresentMode::AutoVsync;
-            let mode = display_mode_from_window(win);
-            self.settings.display_mode = mode;
-            if mode == DisplayMode::Windowed && self.startup_applied {
-                let phys = win.physical_size();
-                if phys.x >= MIN_WINDOW_WIDTH && phys.y >= MIN_WINDOW_HEIGHT {
-                    let clamped = (phys.x.min(MAX_WINDOW_WIDTH), phys.y.min(MAX_WINDOW_HEIGHT));
-                    self.settings.window_width = clamped.0;
-                    self.settings.window_height = clamped.1;
-                    self.last_observed_windowed_phys = Some(clamped);
-                }
+        self.sync_window_snapshot(window);
+        self.settings.menu_bg_mode = menu.bg_mode;
+        self.persisted.menu_bg_mode = menu.bg_mode;
+        self.settings.sensitivity_scale = menu.sensitivity_scale;
+        self.persisted.sensitivity_scale = menu.sensitivity_scale;
+        if view_config.lod_max >= 1 {
+            let clamped_lod = view_config.lod_max.min(MAX_LOD_LEVEL);
+            self.settings.lod_max = clamped_lod;
+            if !self.cli_overrides.lod_max {
+                self.persisted.lod_max = clamped_lod;
             }
         }
-        self.settings.menu_bg_mode = menu.bg_mode;
-        self.settings.sensitivity_scale = menu.sensitivity_scale;
-        if view_config.lod_max >= 1 {
-            self.settings.lod_max = view_config.lod_max.min(MAX_LOD_LEVEL);
-        }
         self.settings.lod_quality = view_config.lod_quality;
+        if !self.cli_overrides.lod_quality {
+            self.persisted.lod_quality = view_config.lod_quality;
+        }
         if let Some(tm) = time_mode {
             self.settings.time_mode = tm;
+            self.persisted.time_mode = tm;
         }
         self.pending_resize_save_deadline = None;
         self.save_quietly();
@@ -648,6 +732,10 @@ pub(crate) fn apply_display_mode_toggle(
                 state.settings.window_width = remembered.0;
                 state.settings.window_height = remembered.1;
                 state.settings.display_mode = DisplayMode::Borderless;
+                state.persisted.window_width = remembered.0;
+                state.persisted.window_height = remembered.1;
+                state.persisted.display_mode = DisplayMode::Borderless;
+                state.cli_overrides.display_or_resolution = false;
                 state.pending_windowed_restore = None;
                 state.last_observed_windowed_phys = Some(remembered);
                 state.pending_resize_save_deadline = None;
@@ -668,6 +756,10 @@ pub(crate) fn apply_display_mode_toggle(
                 state.settings.display_mode = DisplayMode::Windowed;
                 state.settings.window_width = w;
                 state.settings.window_height = h;
+                state.persisted.display_mode = DisplayMode::Windowed;
+                state.persisted.window_width = w;
+                state.persisted.window_height = h;
+                state.cli_overrides.display_or_resolution = false;
                 state.pending_windowed_restore = Some(((w, h), 3));
                 state.last_observed_windowed_phys = Some((w, h));
                 state.pending_resize_save_deadline = None;
@@ -680,52 +772,84 @@ pub(crate) fn apply_display_mode_toggle(
 /// 交互模式全局设置插件：首帧无闪烁应用窗口配置、自适应 `UiScale`、响应 `F11` 并防抖落盘。
 pub struct SettingsPlugin {
     pub initial: UserSettings,
+    pub persisted: Option<UserSettings>,
+    pub cli_overrides: CliOverrideFlags,
     pub saves_root: PathBuf,
 }
 
 impl Plugin for SettingsPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(SettingsState::new(
-            self.initial.clone(),
-            self.saves_root.clone(),
-        ))
-        .add_systems(
-            PostStartup,
-            (
-                apply_initial_window_settings,
-                sync_adaptive_ui_scale.after(apply_initial_window_settings),
-            )
-                .before(CameraPostStartupSync),
-        )
-        .add_systems(
-            Update,
-            (
-                handle_f11_shortcut.in_set(MenuStep::HandleMenu),
-                reconcile_window_state
-                    .in_set(MenuStep::HandleMenu)
-                    .after(handle_f11_shortcut),
-                track_windowed_resize
-                    .in_set(MenuStep::HandleMenu)
-                    .after(reconcile_window_state),
-                sync_adaptive_ui_scale
-                    .in_set(MenuStep::HandleMenu)
-                    .after(track_windowed_resize),
-                sync_render_scale_presenter_on_settings,
+        let state = match &self.persisted {
+            Some(persisted) => SettingsState::with_cli_isolation(
+                self.initial.clone(),
+                persisted.clone(),
+                self.cli_overrides,
+                self.saves_root.clone(),
             ),
-        )
-        .add_systems(Last, save_pending_settings_on_exit.in_set(OnAppExitSystems));
+            None => SettingsState::new(self.initial.clone(), self.saves_root.clone()),
+        };
+        app.insert_resource(state)
+            .add_systems(
+                PostStartup,
+                (
+                    apply_initial_window_settings,
+                    sync_adaptive_ui_scale.after(apply_initial_window_settings),
+                )
+                    .before(CameraPostStartupSync),
+            )
+            .add_systems(
+                Update,
+                (
+                    handle_f11_shortcut.in_set(MenuStep::HandleMenu),
+                    reconcile_window_state
+                        .in_set(MenuStep::HandleMenu)
+                        .after(handle_f11_shortcut),
+                    track_windowed_resize
+                        .in_set(MenuStep::HandleMenu)
+                        .after(reconcile_window_state),
+                    sync_adaptive_ui_scale
+                        .in_set(MenuStep::HandleMenu)
+                        .after(track_windowed_resize),
+                    apply_graphics_setting_intents
+                        .in_set(ClientStep::Menu)
+                        .after(MenuStep::HandleMenu)
+                        .before(MenuStep::Sync),
+                ),
+            )
+            .add_systems(Last, save_pending_settings_on_exit.in_set(OnAppExitSystems));
     }
 }
 
-fn sync_render_scale_presenter_on_settings(
-    settings: Res<SettingsState>,
+fn apply_graphics_setting_intents(
+    mut settings: ResMut<SettingsState>,
     mut presenter: Option<ResMut<RenderScalePresenter>>,
+    primary: Query<&Window, With<PrimaryWindow>>,
 ) {
-    if !settings.is_changed() {
-        return;
+    let has_intents = !settings.pending_graphics_intents.is_empty();
+    if has_intents {
+        let intents = std::mem::take(&mut settings.pending_graphics_intents);
+        for intent in intents {
+            match intent {
+                GraphicsSettingIntent::CycleRenderScale => {
+                    let next_scale = settings.settings.render_scale.next();
+                    settings.settings.render_scale = next_scale;
+                    settings.persisted.render_scale = next_scale;
+                    settings.cli_overrides.render_scale = false;
+                }
+                GraphicsSettingIntent::CycleAntiAliasing => {
+                    let next_aa = settings.settings.anti_aliasing.next();
+                    settings.settings.anti_aliasing = next_aa;
+                    settings.persisted.anti_aliasing = next_aa;
+                    settings.cli_overrides.anti_aliasing = false;
+                }
+            }
+        }
+        settings.settings = settings.settings.clone().clamped();
+        settings.persisted = settings.persisted.clone().clamped();
     }
-    if let Some(presenter) = presenter.as_deref_mut()
-        && settings.is_added()
+
+    if (has_intents || settings.is_changed())
+        && let Some(presenter) = presenter.as_deref_mut()
     {
         if presenter.scale != settings.settings.render_scale {
             presenter.scale = settings.settings.render_scale;
@@ -733,6 +857,12 @@ fn sync_render_scale_presenter_on_settings(
         if presenter.anti_aliasing != settings.settings.anti_aliasing {
             presenter.anti_aliasing = settings.settings.anti_aliasing;
         }
+    }
+
+    if has_intents {
+        settings.sync_window_snapshot(primary.single().ok());
+        settings.pending_resize_save_deadline = None;
+        settings.save_quietly();
     }
 }
 
@@ -844,6 +974,10 @@ fn track_windowed_resize(
                 settings.settings.display_mode = DisplayMode::Windowed;
                 settings.settings.window_width = current.0;
                 settings.settings.window_height = current.1;
+                settings.persisted.display_mode = DisplayMode::Windowed;
+                settings.persisted.window_width = current.0;
+                settings.persisted.window_height = current.1;
+                settings.cli_overrides.display_or_resolution = false;
                 settings.pending_resize_save_deadline = Some(now + RESIZE_SAVE_DEBOUNCE);
             }
         }
@@ -897,6 +1031,10 @@ fn save_pending_settings_on_exit(
                 settings.settings.display_mode = DisplayMode::Windowed;
                 settings.settings.window_width = current.0;
                 settings.settings.window_height = current.1;
+                settings.persisted.display_mode = DisplayMode::Windowed;
+                settings.persisted.window_width = current.0;
+                settings.persisted.window_height = current.1;
+                settings.cli_overrides.display_or_resolution = false;
                 dirty = true;
             }
         }
@@ -1245,6 +1383,8 @@ mod tests {
         app.init_resource::<UiScale>();
         app.add_plugins(SettingsPlugin {
             initial,
+            persisted: None,
+            cli_overrides: CliOverrideFlags::default(),
             saves_root: dir.0.clone(),
         });
 
@@ -1385,6 +1525,8 @@ mod tests {
         app.init_resource::<ButtonInput<KeyCode>>();
         app.add_plugins(SettingsPlugin {
             initial: UserSettings::default(),
+            persisted: None,
+            cli_overrides: CliOverrideFlags::default(),
             saves_root: dir.0.clone(),
         });
 
