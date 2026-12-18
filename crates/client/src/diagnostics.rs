@@ -1,10 +1,13 @@
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bevy::app::{AppExit, OnAppExitSystems};
 #[cfg(any(feature = "profile-tracy", test))]
 use bevy::diagnostic::{Diagnostic, DiagnosticsStore};
 use bevy::ecs::system::SystemParam;
@@ -33,6 +36,20 @@ pub(crate) const RING_HISTORY_LEN: usize = 3_600;
 pub(crate) const SPARKLINE_BARS: usize = 24;
 pub(crate) const DIAGNOSTIC_SCHEMA_VERSION: u32 = 2;
 pub(crate) const AUTO_PRESERVE_THRESHOLD_MS: f32 = 100.0;
+pub(crate) const PRIORITY_FREEZE_THRESHOLD_MS: f32 = 250.0;
+const AUTO_PRE_TARGET_SECS: f64 = 10.0;
+const AUTO_POST_TARGET_SECS: f64 = 3.0;
+const AUTO_POST_MAX_ROWS: usize = 1_500;
+const AUTO_RENDER_ACK_WAIT_FRAMES: u32 = 12;
+const AUTO_RENDER_ACK_WAIT_MS: f64 = 250.0;
+const AUTO_COALESCED_MAX_EVENTS: usize = 16;
+const AUTO_WRITE_QUEUE_CAP: usize = 2;
+const AUTO_DISK_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+const AUTO_DISK_MAX_FILES: usize = 32;
+const AUTO_BURST_WINDOW_MS: f64 = 60_000.0;
+const AUTO_BURST_MAX_AUTO_PRESERVE: usize = 4;
+const AUTO_BURST_MAX_PRIORITY: usize = 8;
+const AUTO_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(2_000);
 const BENCH_FREEZE_WARMUP_FRAMES: u64 = 2;
 const SPIKE_HISTORY_LEN: usize = 16;
 const SPIKE_THRESHOLD_MS: f32 = 20.0;
@@ -119,13 +136,19 @@ impl Plugin for DiagnosticsPlugin {
             app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
         }
 
+        if !app.world().contains_resource::<Messages<AppExit>>() {
+            app.add_message::<AppExit>();
+        }
         app.init_resource::<FrameDiagnostics>()
             .init_resource::<MainCpuFrameTimer>()
             .init_resource::<DebugViewMode>()
             .add_systems(First, mark_main_cpu_start)
             .add_systems(
                 Last,
-                record_main_cpu_end.in_set(DiagnosticStep::RecordFrameEnd),
+                (
+                    record_main_cpu_end.in_set(DiagnosticStep::RecordFrameEnd),
+                    finalize_auto_freeze_on_exit.in_set(OnAppExitSystems),
+                ),
             )
             .add_systems(
                 Update,
@@ -506,6 +529,7 @@ impl PrevFrameTelemetry {
             superseded: self.superseded,
             gpu_geom_mib: self.gpu_geom_mib,
             pos: self.pos,
+            world_epoch: self.runtime.world_epoch,
             context: timing.context,
         }
     }
@@ -538,7 +562,393 @@ struct TraceRow {
     superseded: usize,
     gpu_geom_mib: f32,
     pos: [f64; 3],
+    world_epoch: u64,
     context: FrameContextTag,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FreezeSeverity {
+    AutoPreserve,
+    PriorityFreeze,
+}
+
+impl FreezeSeverity {
+    #[inline]
+    const fn from_frame_ms(frame_ms: f32) -> Option<Self> {
+        if frame_ms >= PRIORITY_FREEZE_THRESHOLD_MS {
+            Some(Self::PriorityFreeze)
+        } else if frame_ms >= AUTO_PRESERVE_THRESHOLD_MS {
+            Some(Self::AutoPreserve)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoPreserve => "auto_preserve",
+            Self::PriorityFreeze => "priority_freeze",
+        }
+    }
+
+    #[inline]
+    const fn file_code(self) -> &'static str {
+        match self {
+            Self::AutoPreserve => "a",
+            Self::PriorityFreeze => "p",
+        }
+    }
+}
+
+/// 无人值守自动冻结捕获的安全硬上限配置（受保护内存、待写队列深度、爆发窗口与本地磁盘占用）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AutoFreezeLimits {
+    pub(crate) pre_target_secs: f64,
+    pub(crate) post_target_secs: f64,
+    pub(crate) post_max_rows: usize,
+    pub(crate) write_queue_cap: usize,
+    pub(crate) disk_budget_bytes: u64,
+    pub(crate) disk_max_files: usize,
+    pub(crate) burst_window_ms: f64,
+    pub(crate) burst_max_auto_preserve: usize,
+    pub(crate) burst_max_priority: usize,
+}
+
+impl Default for AutoFreezeLimits {
+    fn default() -> Self {
+        Self {
+            pre_target_secs: AUTO_PRE_TARGET_SECS,
+            post_target_secs: AUTO_POST_TARGET_SECS,
+            post_max_rows: AUTO_POST_MAX_ROWS,
+            write_queue_cap: AUTO_WRITE_QUEUE_CAP,
+            disk_budget_bytes: AUTO_DISK_BUDGET_BYTES,
+            disk_max_files: AUTO_DISK_MAX_FILES,
+            burst_window_ms: AUTO_BURST_WINDOW_MS,
+            burst_max_auto_preserve: AUTO_BURST_MAX_AUTO_PRESERVE,
+            burst_max_priority: AUTO_BURST_MAX_PRIORITY,
+        }
+    }
+}
+
+struct ActiveFreezeCapture {
+    stamp: ExportStamp,
+    severity: FreezeSeverity,
+    world_epoch: u64,
+    saves_root: PathBuf,
+    pre_rows: Vec<TraceRow>,
+    event_row: TraceRow,
+    post_rows: Vec<TraceRow>,
+    snapshot: DiagnosticSnapshot,
+    coalesced_stalls: usize,
+    max_stall_ms: f32,
+    coalesced_events: Vec<CoalescedStallSummary>,
+    ack_wait_frames: u32,
+    ack_wait_started_mono_ms: Option<f64>,
+}
+
+struct FreezeWriteJob {
+    saves_root: PathBuf,
+    toml_name: String,
+    csv_name: String,
+    severity: FreezeSeverity,
+    snapshot: DiagnosticSnapshot,
+    pre_rows: Vec<TraceRow>,
+    event_row: TraceRow,
+    post_rows: Vec<TraceRow>,
+    limits: AutoFreezeLimits,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AsyncWriterStats {
+    completed_writes: u64,
+    failed_writes: u64,
+    dropped_queue_full: u64,
+    dropped_disk_cap: u64,
+}
+
+#[derive(Default)]
+struct WriteQueueState {
+    queue: VecDeque<FreezeWriteJob>,
+    closed: bool,
+    in_flight: bool,
+    stats: AsyncWriterStats,
+}
+
+/// 懒启动的有界异步后台诊断落盘器：常态零线程零开销，首次冻结落盘才拉起唯一后台线程。
+struct AsyncFreezeWriter {
+    shared: Arc<(Mutex<WriteQueueState>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Default for AsyncFreezeWriter {
+    fn default() -> Self {
+        Self {
+            shared: Arc::new((Mutex::new(WriteQueueState::default()), Condvar::new())),
+            worker: None,
+        }
+    }
+}
+
+impl AsyncFreezeWriter {
+    fn ensure_worker_started(&mut self) {
+        if self.worker.is_some() {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        if let Ok(handle) = thread::Builder::new()
+            .name("verdantor-diag-writer".to_owned())
+            .spawn(move || run_freeze_writer_loop(shared))
+        {
+            self.worker = Some(handle);
+        }
+    }
+
+    fn try_submit(&mut self, job: FreezeWriteJob) {
+        let cap = job.limits.write_queue_cap.max(1);
+        let enqueued = {
+            let (lock, _) = &*self.shared;
+            let Ok(mut state) = lock.lock() else {
+                return;
+            };
+            if state.closed {
+                return;
+            }
+            if state.queue.len() >= cap {
+                if job.severity == FreezeSeverity::PriorityFreeze
+                    && let Some(pos) = state
+                        .queue
+                        .iter()
+                        .position(|q| q.severity == FreezeSeverity::AutoPreserve)
+                {
+                    state.queue.remove(pos);
+                    state.stats.dropped_queue_full += 1;
+                    state.queue.push_back(job);
+                    true
+                } else {
+                    state.stats.dropped_queue_full += 1;
+                    false
+                }
+            } else {
+                state.queue.push_back(job);
+                true
+            }
+        };
+        if enqueued {
+            self.ensure_worker_started();
+            self.shared.1.notify_one();
+        }
+    }
+
+    fn stats(&self) -> AsyncWriterStats {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .map_or_else(|_| AsyncWriterStats::default(), |s| s.stats.clone())
+    }
+
+    fn drain_and_shutdown(&mut self, timeout: Duration) {
+        let (lock, cv) = &*self.shared;
+        let deadline = Instant::now() + timeout;
+        if let Ok(mut state) = lock.lock() {
+            state.closed = true;
+            cv.notify_all();
+            while !state.queue.is_empty() || state.in_flight {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                let Ok((guard, _)) = cv.wait_timeout(state, rem) else {
+                    break;
+                };
+                state = guard;
+            }
+        }
+        if let Some(handle) = self.worker.take() {
+            let idle = lock
+                .lock()
+                .is_ok_and(|s| s.queue.is_empty() && !s.in_flight);
+            if idle {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl Drop for AsyncFreezeWriter {
+    fn drop(&mut self) {
+        if self.worker.is_some() {
+            self.drain_and_shutdown(Duration::from_millis(500));
+        }
+    }
+}
+
+fn run_freeze_writer_loop(shared: Arc<(Mutex<WriteQueueState>, Condvar)>) {
+    let (lock, cv) = &*shared;
+    loop {
+        let job = {
+            let Ok(mut state) = lock.lock() else {
+                return;
+            };
+            loop {
+                if let Some(job) = state.queue.pop_front() {
+                    state.in_flight = true;
+                    break Some(job);
+                }
+                if state.closed {
+                    break None;
+                }
+                let Ok(guard) = cv.wait(state) else {
+                    return;
+                };
+                state = guard;
+            }
+        };
+
+        let Some(job) = job else {
+            return;
+        };
+
+        let outcome = execute_freeze_write_job(job);
+        if let Ok(mut state) = lock.lock() {
+            state.in_flight = false;
+            match outcome {
+                FreezeWriteOutcome::Written => {
+                    state.stats.completed_writes += 1;
+                }
+                FreezeWriteOutcome::DroppedDiskCap => {
+                    state.stats.dropped_disk_cap += 1;
+                }
+                FreezeWriteOutcome::Failed(err) => {
+                    state.stats.failed_writes += 1;
+                    eprintln!(
+                        "[Verdantor] Auto-freeze diagnostic write failed (world saves unaffected): {err}"
+                    );
+                }
+            }
+            cv.notify_all();
+        }
+    }
+}
+
+enum FreezeWriteOutcome {
+    Written,
+    DroppedDiskCap,
+    Failed(String),
+}
+
+fn execute_freeze_write_job(job: FreezeWriteJob) -> FreezeWriteOutcome {
+    let dir = job.saves_root.join("diagnostics");
+    if let Err(err) = fs::create_dir_all(&dir) {
+        return FreezeWriteOutcome::Failed(format!("create_dir_all failed: {err}"));
+    }
+    let toml_body = match toml::to_string_pretty(&job.snapshot) {
+        Ok(body) => body,
+        Err(err) => return FreezeWriteOutcome::Failed(format!("toml serialize failed: {err}")),
+    };
+    let total_rows = job.pre_rows.len() + 1 + job.post_rows.len();
+    let csv_body = format_csv_rows(
+        total_rows,
+        job.pre_rows
+            .iter()
+            .map(|r| (r, "pre"))
+            .chain(std::iter::once((&job.event_row, "event")))
+            .chain(job.post_rows.iter().map(|r| (r, "post"))),
+    );
+    let needed_bytes = (toml_body.len() + csv_body.len()) as u64;
+    if !enforce_freeze_disk_budget(&dir, job.severity, needed_bytes, job.limits) {
+        return FreezeWriteOutcome::DroppedDiskCap;
+    }
+
+    let csv_path = dir.join(&job.csv_name);
+    if let Err(err) = fs::write(&csv_path, csv_body) {
+        return FreezeWriteOutcome::Failed(format!("write freeze csv failed: {err}"));
+    }
+    let toml_path = dir.join(&job.toml_name);
+    if let Err(err) = fs::write(&toml_path, toml_body) {
+        let _ = fs::remove_file(&csv_path);
+        return FreezeWriteOutcome::Failed(format!("write freeze toml failed: {err}"));
+    }
+    eprintln!(
+        "[Verdantor] Auto-freeze capture saved ({}, {} pre + {} post): {}",
+        job.severity.as_str(),
+        job.pre_rows.len(),
+        job.post_rows.len(),
+        toml_path.display()
+    );
+    FreezeWriteOutcome::Written
+}
+
+/// 仅管理 `diagnostics/` 中 `freeze-*` 自动留证文件的磁盘与数量硬上限，绝不触碰 `diag-*`/`ring-*`/`trace-*`/`crash-*` 或世界存档。
+fn enforce_freeze_disk_budget(
+    dir: &Path,
+    incoming_severity: FreezeSeverity,
+    needed_bytes: u64,
+    limits: AutoFreezeLimits,
+) -> bool {
+    if needed_bytes > limits.disk_budget_bytes || limits.disk_max_files < 2 {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return true;
+    };
+
+    // stem -> (bytes, file_count, is_priority, paths)
+    let mut bundles: BTreeMap<String, (u64, usize, bool, Vec<PathBuf>)> = BTreeMap::new();
+    let mut total_bytes = 0_u64;
+    let mut total_files = 0_usize;
+
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = name
+            .strip_suffix(".toml")
+            .or_else(|| name.strip_suffix(".csv"))
+        else {
+            continue;
+        };
+        if !stem.starts_with("freeze-") {
+            continue;
+        }
+        let size = entry.metadata().map_or(0, |m| m.len());
+        let is_priority = stem.ends_with("-p");
+        let slot = bundles
+            .entry(stem.to_owned())
+            .or_insert_with(|| (0, 0, is_priority, Vec::new()));
+        slot.0 = slot.0.saturating_add(size);
+        slot.1 += 1;
+        slot.3.push(path);
+        total_bytes = total_bytes.saturating_add(size);
+        total_files += 1;
+    }
+
+    while total_bytes.saturating_add(needed_bytes) > limits.disk_budget_bytes
+        || total_files + 2 > limits.disk_max_files
+    {
+        let victim_key = bundles
+            .iter()
+            .find(|(_, (_, _, is_priority, _))| !*is_priority)
+            .map(|(k, _)| k.clone())
+            .or_else(|| {
+                (incoming_severity == FreezeSeverity::PriorityFreeze)
+                    .then(|| bundles.keys().next().cloned())
+                    .flatten()
+            });
+        let Some(key) = victim_key else {
+            return false;
+        };
+        if let Some((bytes, count, _, paths)) = bundles.remove(&key) {
+            for p in paths {
+                let _ = fs::remove_file(p);
+            }
+            total_bytes = total_bytes.saturating_sub(bytes);
+            total_files = total_files.saturating_sub(count);
+        }
+    }
+    true
 }
 
 /// 零堆分配热路径的帧耗环形缓冲、平滑 EMA、尖刺黑匣子、`F9` 连续录制与 `F10` 保存提示状态。
@@ -565,6 +975,12 @@ pub struct FrameDiagnostics {
     bench_activity: BenchActivity,
     expected_pauses: ExpectedPauseCounts,
     suppress_export_frame_seq: Option<u64>,
+    auto_limits: AutoFreezeLimits,
+    active_capture: Option<ActiveFreezeCapture>,
+    burst_history: VecDeque<(f64, FreezeSeverity)>,
+    burst_window_dropped: u64,
+    auto_writer: AsyncFreezeWriter,
+    exit_finalized: bool,
     prev_frame: Option<PrevFrameTelemetry>,
     spikes: [Option<SpikeEvent>; SPIKE_HISTORY_LEN],
     spike_cursor: usize,
@@ -591,6 +1007,12 @@ impl Default for FrameDiagnostics {
             bench_activity: BenchActivity::None,
             expected_pauses: ExpectedPauseCounts::default(),
             suppress_export_frame_seq: None,
+            auto_limits: AutoFreezeLimits::default(),
+            active_capture: None,
+            burst_history: VecDeque::new(),
+            burst_window_dropped: 0,
+            auto_writer: AsyncFreezeWriter::default(),
+            exit_finalized: false,
             prev_frame: None,
             spikes: std::array::from_fn(|_| None),
             spike_cursor: 0,
@@ -703,6 +1125,165 @@ impl FrameDiagnostics {
                 }
             }
         }
+        if let Some(cap) = self.active_capture.as_mut() {
+            if cap.event_row.frame == frame_seq {
+                cap.event_row.render_cpu_ms = Some(render_cpu_ms);
+            } else if frame_seq < cap.event_row.frame {
+                for row in cap.pre_rows.iter_mut().rev().take(RENDER_CPU_RING_CAP * 2) {
+                    if row.frame == frame_seq {
+                        row.render_cpu_ms = Some(render_cpu_ms);
+                        break;
+                    }
+                }
+            } else {
+                for row in cap.post_rows.iter_mut().rev().take(RENDER_CPU_RING_CAP * 2) {
+                    if row.frame == frame_seq {
+                        row.render_cpu_ms = Some(render_cpu_ms);
+                        break;
+                    }
+                }
+            }
+            for ev in &mut cap.snapshot.perf.recent_spikes {
+                if ev.frame_index == frame_seq {
+                    ev.render_cpu_ms = Some(render_cpu_ms);
+                }
+            }
+        }
+    }
+
+    fn total_dropped_captures(&self) -> u64 {
+        let stats = self.auto_writer.stats();
+        self.burst_window_dropped + stats.dropped_queue_full + stats.dropped_disk_cap
+    }
+
+    /// 在冻结恢复当下立刻冻结/复制事前环窗口（按 `pre_target_secs` 与同 `world_epoch` 边界截断）。
+    fn snapshot_pre_history_for_event(
+        &self,
+        event_row: TraceRow,
+    ) -> (Vec<TraceRow>, f64, Option<String>) {
+        if self.ring_len <= 1 {
+            return (
+                Vec::new(),
+                0.0,
+                Some("session_shorter_than_window".to_owned()),
+            );
+        }
+        let target_ms = self.auto_limits.pre_target_secs * 1000.0;
+        let event_start_mono_ms = event_row.mono_ms - f64::from(event_row.frame_ms);
+        let mut selected_count = 0_usize;
+        let mut covered_ms = 0.0_f64;
+        let mut hit_world_boundary = false;
+
+        // 环形缓冲最新槽位（offset = 0）即为刚写入的 event_row，向前追溯 offset = 1..ring_len。
+        for offset in 1..self.ring_len {
+            let idx = (self.ring_cursor + RING_HISTORY_LEN - 1 - offset) % RING_HISTORY_LEN;
+            let r = &self.ring[idx];
+            if r.world_epoch != event_row.world_epoch {
+                hit_world_boundary = true;
+                break;
+            }
+            selected_count = offset;
+            let row_start_mono_ms = r.mono_ms - f64::from(r.frame_ms);
+            let mono_span = event_start_mono_ms - row_start_mono_ms;
+            covered_ms = if mono_span.is_finite() && mono_span > 0.0 {
+                mono_span
+            } else {
+                covered_ms + f64::from(r.frame_ms)
+            };
+            if covered_ms >= target_ms {
+                break;
+            }
+        }
+
+        let mut pre_rows = Vec::with_capacity(selected_count);
+        for offset in (1..=selected_count).rev() {
+            let idx = (self.ring_cursor + RING_HISTORY_LEN - 1 - offset) % RING_HISTORY_LEN;
+            pre_rows.push(self.ring[idx]);
+        }
+
+        let pre_gap_reason = if covered_ms + 1e-3 >= target_ms {
+            None
+        } else if hit_world_boundary {
+            Some("world_switch_boundary".to_owned())
+        } else if self.ring_len >= RING_HISTORY_LEN {
+            Some("ring_capacity_capped".to_owned())
+        } else {
+            Some("session_shorter_than_window".to_owned())
+        };
+        (pre_rows, covered_ms, pre_gap_reason)
+    }
+
+    fn admit_burst_window(&mut self, mono_ms: f64, severity: FreezeSeverity) -> bool {
+        let window_ms = self.auto_limits.burst_window_ms;
+        while let Some(&(ts, _)) = self.burst_history.front() {
+            if mono_ms - ts > window_ms {
+                self.burst_history.pop_front();
+            } else {
+                break;
+            }
+        }
+        let limit = match severity {
+            FreezeSeverity::AutoPreserve => self.auto_limits.burst_max_auto_preserve,
+            FreezeSeverity::PriorityFreeze => self.auto_limits.burst_max_priority,
+        };
+        if self.burst_history.len() >= limit {
+            self.burst_window_dropped += 1;
+            return false;
+        }
+        self.burst_history.push_back((mono_ms, severity));
+        true
+    }
+
+    fn finalize_active_capture(&mut self, post_gap_reason: Option<String>) {
+        let Some(mut cap) = self.active_capture.take() else {
+            return;
+        };
+        let post_covered_ms = compute_post_covered_ms(&cap.event_row, &cap.post_rows);
+        let render_ack_status = if cap.event_row.render_cpu_ms.is_some() {
+            "acked"
+        } else if self.max_render_acked_seq > 0 {
+            "missing_timeout"
+        } else {
+            "unavailable"
+        };
+        let stem = format!("freeze-{}-{}", cap.stamp.tag(), cap.severity.file_code());
+        let toml_name = format!("{stem}.toml");
+        let csv_name = format!("{stem}.csv");
+
+        cap.snapshot.capture.trigger = cap.severity.as_str().to_owned();
+        cap.snapshot.capture.severity = cap.severity.as_str().to_owned();
+        cap.snapshot.capture.post_frames = cap.post_rows.len();
+        cap.snapshot.capture.post_covered_ms = post_covered_ms;
+        cap.snapshot.capture.post_gap_reason = post_gap_reason;
+        cap.snapshot.capture.render_ack_status = render_ack_status.to_owned();
+        cap.snapshot.capture.timeline_csv = csv_name.clone();
+        cap.snapshot.capture.coalesced_stalls = cap.coalesced_stalls;
+        cap.snapshot.capture.max_stall_ms = cap.max_stall_ms;
+        cap.snapshot.capture.dropped_burst_captures = self.total_dropped_captures();
+        cap.snapshot.capture.expected_pauses = self.expected_pauses;
+        cap.snapshot.capture.coalesced_events = cap.coalesced_events;
+        cap.snapshot.perf.render_cpu_ms = cap.event_row.render_cpu_ms;
+        cap.snapshot.perf.gpu_pass_ms = cap.event_row.gpu_pass_ms;
+
+        let job = FreezeWriteJob {
+            saves_root: cap.saves_root,
+            toml_name,
+            csv_name,
+            severity: cap.severity,
+            snapshot: cap.snapshot,
+            pre_rows: cap.pre_rows,
+            event_row: cap.event_row,
+            post_rows: cap.post_rows,
+            limits: self.auto_limits,
+        };
+        self.auto_writer.try_submit(job);
+    }
+
+    fn finalize_and_shutdown(&mut self, timeout: Duration) {
+        if self.active_capture.is_some() {
+            self.finalize_active_capture(Some("app_exit".to_owned()));
+        }
+        self.auto_writer.drain_and_shutdown(timeout);
     }
 
     #[must_use]
@@ -1596,7 +2177,11 @@ fn resolve_interval_context(
     }
 }
 
-fn sample_frame_diagnostics(sources: DiagnosticSources, mut diag: ResMut<FrameDiagnostics>) {
+fn sample_frame_diagnostics(
+    sources: DiagnosticSources,
+    debug_view: Option<Res<DebugViewMode>>,
+    mut diag: ResMut<FrameDiagnostics>,
+) {
     let cur = capture_frame_telemetry(&sources, diag.bench_activity);
     let now = sources
         .real_time
@@ -1697,6 +2282,15 @@ fn sample_frame_diagnostics(sources: DiagnosticSources, mut diag: ResMut<FrameDi
         diag.backfill_render_cpu_ms(seq, ns as f32 / 1_000_000.0);
     }
 
+    let latest_backfilled = recorded.and_then(|_| diag.latest_ring_row().copied());
+    step_auto_freeze_capture(
+        &sources,
+        debug_view.as_deref().copied().unwrap_or_default(),
+        &mut diag,
+        cur.runtime.world_epoch,
+        latest_backfilled,
+    );
+
     if diag.trace_recording && diag.trace_rows.len() >= TRACE_MAX_SAMPLES {
         let saves_root = sources
             .saves_root
@@ -1763,6 +2357,172 @@ fn sample_frame_diagnostics(sources: DiagnosticSources, mut diag: ResMut<FrameDi
             );
         }
     }
+}
+
+fn compute_post_covered_ms(event_row: &TraceRow, post_rows: &[TraceRow]) -> f64 {
+    let Some(last) = post_rows.last() else {
+        return 0.0;
+    };
+    let span = last.mono_ms - event_row.mono_ms;
+    if span.is_finite() && span > 0.0 {
+        span
+    } else {
+        post_rows.iter().map(|r| f64::from(r.frame_ms)).sum()
+    }
+}
+
+fn step_auto_freeze_capture(
+    sources: &DiagnosticSources,
+    debug_view: DebugViewMode,
+    diag: &mut FrameDiagnostics,
+    cur_world_epoch: u64,
+    latest_row: Option<TraceRow>,
+) {
+    // 1. 若已有在途冻结尾段收集：优先检查切世界边界，随后追加尾段帧并在达标/触顶时交后台线程落盘。
+    if let Some(cap) = diag.active_capture.as_mut() {
+        if cur_world_epoch != cap.world_epoch {
+            diag.finalize_active_capture(Some("world_switch".to_owned()));
+            return;
+        }
+        let Some(row) = latest_row else {
+            return;
+        };
+        if row.world_epoch != cap.world_epoch {
+            diag.finalize_active_capture(Some("world_switch".to_owned()));
+            return;
+        }
+        if cap.post_rows.len() < diag.auto_limits.post_max_rows {
+            cap.post_rows.push(row);
+        }
+        if row.context.is_active_play_or_bench()
+            && let Some(sev) = FreezeSeverity::from_frame_ms(row.frame_ms)
+        {
+            cap.coalesced_stalls += 1;
+            cap.max_stall_ms = cap.max_stall_ms.max(row.frame_ms);
+            if sev > cap.severity {
+                cap.severity = sev;
+            }
+            if cap.coalesced_events.len() < AUTO_COALESCED_MAX_EVENTS {
+                cap.coalesced_events.push(CoalescedStallSummary {
+                    frame_seq: row.frame,
+                    mono_ms: row.mono_ms,
+                    frame_ms: row.frame_ms,
+                    severity: sev.as_str().to_owned(),
+                });
+            }
+        }
+        let post_covered_ms = compute_post_covered_ms(&cap.event_row, &cap.post_rows);
+        let target_ms = diag.auto_limits.post_target_secs * 1000.0;
+        let tail_time_met = post_covered_ms + 1e-3 >= target_ms;
+        let tail_cap_hit = cap.post_rows.len() >= diag.auto_limits.post_max_rows;
+        if tail_time_met || tail_cap_hit {
+            if cap.event_row.render_cpu_ms.is_none() && diag.max_render_acked_seq > 0 {
+                let wait_start = *cap.ack_wait_started_mono_ms.get_or_insert(row.mono_ms);
+                let extra_wait_ms = (row.mono_ms - wait_start).max(0.0);
+                cap.ack_wait_frames += 1;
+                if cap.ack_wait_frames <= AUTO_RENDER_ACK_WAIT_FRAMES
+                    && extra_wait_ms < AUTO_RENDER_ACK_WAIT_MS
+                {
+                    return;
+                }
+            }
+            let gap = if tail_time_met {
+                None
+            } else {
+                Some("post_buffer_capacity_capped".to_owned())
+            };
+            diag.finalize_active_capture(gap);
+        }
+        return;
+    }
+
+    // 2. 常态快速路径（零堆分配、零锁、零 I/O）：仅活跃游玩/基准且帧间隔 >= 100 ms 时触发。
+    let Some(event_row) = latest_row else {
+        return;
+    };
+    if !event_row.context.is_active_play_or_bench() {
+        return;
+    }
+    let Some(severity) = FreezeSeverity::from_frame_ms(event_row.frame_ms) else {
+        return;
+    };
+    if !diag.admit_burst_window(event_row.mono_ms, severity) {
+        return;
+    }
+
+    let saves_root = sources
+        .saves_root
+        .as_deref()
+        .map_or_else(|| PathBuf::from("saves"), |r| r.0.clone());
+    let (pre_rows, pre_covered_ms, pre_gap_reason) = diag.snapshot_pre_history_for_event(event_row);
+    let suffix = format!("-{}.toml", severity.file_code());
+    let stamp = allocate_unique_export_stamp(&saves_root, "freeze", &suffix);
+    let stem = format!("freeze-{}-{}", stamp.tag(), severity.file_code());
+    let event_id = format!("freeze-{}", stamp.tag());
+    let capture = CaptureSection {
+        event_id,
+        trigger: severity.as_str().to_owned(),
+        severity: severity.as_str().to_owned(),
+        event_frame_seq: event_row.frame,
+        event_mono_ms: event_row.mono_ms,
+        event_frame_ms: event_row.frame_ms,
+        event_context: event_row.context.as_str().to_owned(),
+        pre_target_secs: diag.auto_limits.pre_target_secs,
+        post_target_secs: diag.auto_limits.post_target_secs,
+        pre_frames: pre_rows.len(),
+        post_frames: 0,
+        pre_covered_ms,
+        post_covered_ms: 0.0,
+        pre_gap_reason,
+        post_gap_reason: None,
+        render_ack_status: if event_row.render_cpu_ms.is_some() {
+            "acked".to_owned()
+        } else {
+            "pending".to_owned()
+        },
+        timeline_csv: format!("{stem}.csv"),
+        coalesced_stalls: 0,
+        max_stall_ms: event_row.frame_ms,
+        dropped_burst_captures: diag.total_dropped_captures(),
+        expected_pauses: diag.expected_pauses(),
+        coalesced_events: Vec::new(),
+    };
+    let snapshot = build_diagnostic_snapshot(
+        sources,
+        diag,
+        debug_view,
+        stamp,
+        event_row,
+        capture,
+        "freeze_recovery_snapshot",
+    );
+
+    diag.active_capture = Some(ActiveFreezeCapture {
+        stamp,
+        severity,
+        world_epoch: event_row.world_epoch,
+        saves_root,
+        pre_rows,
+        event_row,
+        post_rows: Vec::with_capacity(diag.auto_limits.post_max_rows.min(256)),
+        snapshot,
+        coalesced_stalls: 0,
+        max_stall_ms: event_row.frame_ms,
+        coalesced_events: Vec::new(),
+        ack_wait_frames: 0,
+        ack_wait_started_mono_ms: None,
+    });
+}
+
+fn finalize_auto_freeze_on_exit(
+    mut exits: MessageReader<AppExit>,
+    mut diag: ResMut<FrameDiagnostics>,
+) {
+    if diag.exit_finalized || exits.read().next().is_none() {
+        return;
+    }
+    diag.exit_finalized = true;
+    diag.finalize_and_shutdown(AUTO_SHUTDOWN_DRAIN_TIMEOUT);
 }
 
 fn handle_debug_hotkeys(
@@ -1846,7 +2606,7 @@ fn handle_debug_hotkeys(
             timeline_csv: ring_name.clone(),
             coalesced_stalls: 0,
             max_stall_ms: latest_row.frame_ms,
-            dropped_burst_captures: 0,
+            dropped_burst_captures: diag.total_dropped_captures(),
             expected_pauses: diag.expected_pauses(),
             coalesced_events: Vec::new(),
         };
