@@ -9,12 +9,13 @@ use std::time::Duration;
 use bevy::app::{AppExit, OnAppExitSystems};
 use bevy::prelude::*;
 use bevy::render::view::Msaa;
+use bevy::render::{Extract, ExtractSchedule, RenderApp};
 use bevy::ui::UiScale;
 use bevy::window::{
     Monitor, MonitorSelection, OnMonitor, PresentMode, PrimaryMonitor, PrimaryWindow, WindowMode,
     WindowPosition,
 };
-use bevy_framepace::{FramepaceSettings, Limiter};
+use bevy_framepace::{FramepaceSettings, FrametimeLimit, Limiter};
 use world::serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use world::toml;
 use world::{LodQuality, MAX_LOD_LEVEL};
@@ -1068,16 +1069,50 @@ impl Plugin for SettingsPlugin {
                 ),
             )
             .add_systems(Last, save_pending_settings_on_exit.in_set(OnAppExitSystems));
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app.add_systems(ExtractSchedule, sync_framepace_limit_on_extract);
+        }
     }
 }
 
-fn sync_framepace_limiter(settings: &UserSettings, framepace: Option<ResMut<FramepaceSettings>>) {
+/// 在主世界与渲染世界的同步屏障（`ExtractSchedule`，此时上一帧 `Render` 已结束且无锁竞争）
+/// 将最新 `FramepaceSettings` 无损同步到 `FrametimeLimit`：
+/// - 防止流水渲染期间 `Update` 与 `Render::framerate_limiter` 的 `try_lock()` 冲突导致切档（如 60->90 或 165->Off）漏更新；
+/// - `Limiter::Off` 时显式清零 `FrametimeLimit`，即便代理锁在当帧瞬态未刷新也不会发生多余睡眠。
+fn sync_framepace_limit_on_extract(
+    settings: Extract<Option<Res<FramepaceSettings>>>,
+    limit: Option<Res<FrametimeLimit>>,
+) {
+    let (Some(settings), Some(limit)) = (settings.as_deref(), limit) else {
+        return;
+    };
+    let desired = match settings.limiter {
+        Limiter::Manual(duration) => Some(duration),
+        Limiter::Off => Some(Duration::ZERO),
+        Limiter::Auto => None,
+    };
+    if let Some(desired) = desired
+        && let Ok(mut guard) = limit.0.lock()
+    {
+        *guard = desired;
+    }
+}
+
+fn sync_framepace_limiter(
+    settings: &UserSettings,
+    framepace: Option<ResMut<FramepaceSettings>>,
+    force_notify_proxy: bool,
+) {
     let Some(mut framepace) = framepace else {
         return;
     };
     let target = settings.max_fps.to_framepace_limiter();
     if !limiter_eq(&framepace.limiter, &target) {
         framepace.limiter = target;
+    } else if force_notify_proxy {
+        // 持续保持变更标记，确保 `bevy_framepace::update_proxy_resources` 即便在前一帧
+        // 与流水渲染的 `is_enabled()` 发生极短 `try_lock` 瞬态竞争，也会在下一帧自愈收敛。
+        framepace.set_changed();
     }
 }
 
@@ -1085,7 +1120,7 @@ fn sync_initial_framepace_settings(
     settings: Res<SettingsState>,
     framepace: Option<ResMut<FramepaceSettings>>,
 ) {
-    sync_framepace_limiter(&settings.settings, framepace);
+    sync_framepace_limiter(&settings.settings, framepace, false);
 }
 
 fn apply_graphics_setting_intents(
@@ -1132,7 +1167,10 @@ fn apply_graphics_setting_intents(
                 presenter.anti_aliasing = settings.settings.anti_aliasing;
             }
         }
-        sync_framepace_limiter(&settings.settings, framepace);
+        sync_framepace_limiter(&settings.settings, framepace, true);
+    } else {
+        // 即使本帧无新意图，也保持 `FramepaceSettings` 的变更通知供 `bevy_framepace` 私有代理锁自愈。
+        sync_framepace_limiter(&settings.settings, framepace, true);
     }
 
     if has_intents {
@@ -1983,28 +2021,54 @@ mod tests {
         use bevy::app::SubApp;
         use bevy::ecs::schedule::NodeId;
         use bevy::ecs::system::SystemAccess;
-        use bevy::render::RenderApp;
+        use bevy::render::{MainWorld, RenderApp};
         use bevy_framepace::{FramepacePlugin, FrametimeLimit};
 
         #[derive(Resource, Default)]
-        struct TriggerCycleMaxFps(bool);
+        struct TriggerCycleMaxFps(u8);
+
+        #[derive(Resource, Default)]
+        struct ObservedFramepaceChanged(bool);
 
         fn submit_cycle_in_menu_handle(
             mut trigger: ResMut<TriggerCycleMaxFps>,
             mut settings: ResMut<SettingsState>,
         ) {
-            if std::mem::take(&mut trigger.0) {
+            let count = std::mem::take(&mut trigger.0);
+            for _ in 0..count {
                 settings.submit_graphics_intent(GraphicsSettingIntent::CycleMaxFps);
             }
+        }
+
+        fn observe_framepace_changed(
+            fp: Res<FramepaceSettings>,
+            mut observed: ResMut<ObservedFramepaceChanged>,
+        ) {
+            observed.0 = fp.is_changed();
+        }
+
+        fn run_render_extract(app: &mut App) {
+            let mut mw = MainWorld::default();
+            std::mem::swap(&mut *mw, app.world_mut());
+            let mut render_app = app.remove_sub_app(RenderApp).expect("RenderApp");
+            render_app.world_mut().insert_resource(mw);
+            render_app.world_mut().run_schedule(ExtractSchedule);
+            let mut mw = render_app
+                .world_mut()
+                .remove_resource::<MainWorld>()
+                .expect("MainWorld");
+            app.insert_sub_app(RenderApp, render_app);
+            std::mem::swap(&mut *mw, app.world_mut());
         }
 
         let dir = TempSettingsDir::new("framepace_order");
         let mut app = App::new();
         app.init_resource::<ButtonInput<KeyCode>>();
         app.init_resource::<TriggerCycleMaxFps>();
+        app.init_resource::<ObservedFramepaceChanged>();
         app.insert_sub_app(RenderApp, SubApp::new());
 
-        // 故意先挂 SettingsPlugin 再挂 FramepacePlugin，验证任意插件顺序下仍建立严格 Update 依赖边。
+        // 故意先挂 SettingsPlugin 再挂 FramepacePlugin，验证任意插件顺序下仍建立严格 Update 依赖边与 Extract 同步。
         app.add_plugins(SettingsPlugin {
             initial: UserSettings::default(),
             persisted: None,
@@ -2014,10 +2078,14 @@ mod tests {
         app.add_plugins(FramepacePlugin);
         app.add_systems(
             Update,
-            submit_cycle_in_menu_handle.in_set(MenuStep::HandleMenu),
+            (
+                submit_cycle_in_menu_handle.in_set(MenuStep::HandleMenu),
+                observe_framepace_changed.after(GraphicsSettingIntentStep),
+            ),
         );
 
         app.update();
+        run_render_extract(&mut app);
 
         // 1. 显式核验 Update 调度图存在 GraphicsSettingIntentStep -> 全部 FramepaceSettings 只读消费系统
         // （update_proxy_resources 与 get_display_refresh_rate）的严格依赖边。
@@ -2048,8 +2116,8 @@ mod tests {
                 .collect();
             assert_eq!(
                 fp_reader_sets.len(),
-                2,
-                "FramepacePlugin should register 2 read-only Update consumers (update_proxy_resources + get_display_refresh_rate)"
+                3,
+                "Expected 2 FramepacePlugin Update consumers + 1 test probe reading FramepaceSettings"
             );
             for fp_set in fp_reader_sets {
                 let fp_set_key = update
@@ -2068,7 +2136,7 @@ mod tests {
             }
         }
 
-        // 初始 Unlimited -> Limiter::Off，FrametimeLimit 尚未写入。
+        // 初始 Unlimited -> Limiter::Off，FrametimeLimit 为 0。
         assert!(matches!(
             app.world().resource::<FramepaceSettings>().limiter,
             Limiter::Off
@@ -2080,7 +2148,7 @@ mod tests {
 
         // 2. 在 MenuStep::HandleMenu 当帧提交 CycleMaxFps（Unlimited -> 60 FPS）：
         // 同一 app.update() 内 bevy_framepace::get_display_refresh_rate 必须同帧读到新 Limiter 并更新 FrametimeLimit。
-        app.world_mut().resource_mut::<TriggerCycleMaxFps>().0 = true;
+        app.world_mut().resource_mut::<TriggerCycleMaxFps>().0 = 1;
         app.update();
         assert!(limiter_eq(
             &app.world().resource::<FramepaceSettings>().limiter,
@@ -2091,16 +2159,51 @@ mod tests {
             Duration::from_secs_f64(1.0 / 60.0)
         );
 
-        // 3. 再次当帧切档（60 -> 90 FPS）：同一 app.update() 内 FrametimeLimit 立即同步到 1/90s。
-        app.world_mut().resource_mut::<TriggerCycleMaxFps>().0 = true;
-        app.update();
-        assert!(limiter_eq(
-            &app.world().resource::<FramepaceSettings>().limiter,
-            &Limiter::from_framerate(90.0)
-        ));
+        // 3. 模拟流水渲染锁竞争：在 Update 期间按住 FrametimeLimit 锁（等价 Render 正在 spin_sleep），
+        // 切档 60 -> 90 FPS 时 get_display_refresh_rate 的 try_lock 必然跳过；
+        // 释放锁进入主渲染同步屏障 ExtractSchedule 后，FrametimeLimit 必须仍在当帧精准更新到 1/90s。
+        let shared_limit = app.world().resource::<FrametimeLimit>().0.clone();
+        {
+            let _held_during_update = shared_limit.lock().unwrap();
+            app.world_mut().resource_mut::<TriggerCycleMaxFps>().0 = 1;
+            app.update();
+        }
         assert_eq!(
-            *app.world().resource::<FrametimeLimit>().0.lock().unwrap(),
-            Duration::from_secs_f64(1.0 / 90.0)
+            *shared_limit.lock().unwrap(),
+            Duration::from_secs_f64(1.0 / 60.0),
+            "Update 期间锁被渲染线程持有时 try_lock 应保持旧值"
+        );
+        run_render_extract(&mut app);
+        assert_eq!(
+            *shared_limit.lock().unwrap(),
+            Duration::from_secs_f64(1.0 / 90.0),
+            "ExtractSchedule 主渲染同步点必须在当帧可靠交付 60->90 切档"
+        );
+
+        // 4. 模拟 90 -> 120 -> 165 -> Off 同样遭遇锁竞争：
+        // ExtractSchedule 必须将 FrametimeLimit 显式清零，避免旧 165 FPS 时长残留；
+        // 且下一帧无新意图时 FramepaceSettings 仍持续标记变更供代理锁自愈。
+        {
+            let _held_during_update = shared_limit.lock().unwrap();
+            app.world_mut().resource_mut::<TriggerCycleMaxFps>().0 = 3;
+            app.update();
+        }
+        assert!(matches!(
+            app.world().resource::<FramepaceSettings>().limiter,
+            Limiter::Off
+        ));
+        run_render_extract(&mut app);
+        assert_eq!(
+            *shared_limit.lock().unwrap(),
+            Duration::ZERO,
+            "切回 Unlimited (Off) 在 ExtractSchedule 必须显式清零 FrametimeLimit"
+        );
+        // 下一无意图帧仍应保持 FramepaceSettings changed，确保代理锁自愈。
+        app.world_mut().resource_mut::<ObservedFramepaceChanged>().0 = false;
+        app.update();
+        assert!(
+            app.world().resource::<ObservedFramepaceChanged>().0,
+            "FramepaceSettings 应保持变更通知以便 update_proxy_resources 在瞬态竞争后自愈"
         );
     }
 }
