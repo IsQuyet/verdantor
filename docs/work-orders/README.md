@@ -1,6 +1,6 @@
 # Verdantor 垂直切片工单总表（Tickets Index）
 
-> 本目录依据 [m9-architecture-reorg-spec.md](../specs/m9-architecture-reorg-spec.md) 按 `/to-tickets` 垂直切片（Tracer Bullet）规范拆分，共 **28 张一票一文件工单**（`01`–`23` 原主线 + `24`–`28` 基准/冻结取证正式并线：`BM-01`、`FR-01`、`BM-02`、`BM-03`、`BM-04`），每张均控制在单个全新 Agent 会话上下文内可端到端交付。  
+> 本目录依据 [m9-architecture-reorg-spec.md](../specs/m9-architecture-reorg-spec.md) 按 `/to-tickets` 垂直切片（Tracer Bullet）规范拆分，共 **34 张一票一文件工单**（`01`–`23` 原主线 + `24`–`28` 基准/冻结取证正式并线：`BM-01`、`FR-01`、`BM-02`、`BM-03`、`BM-04` + `29`–`34` 已登记待排期专项：`FR-02`、`FR-03`、`BM-05`–`BM-08`），每张均控制在单个全新 Agent 会话上下文内可端到端交付。
 > **开工必读**：[AGENTS.md](../../AGENTS.md)、[GLOSSARY.md](../../GLOSSARY.md)、[m9-architecture-reorg-spec.md](../specs/m9-architecture-reorg-spec.md)、[docs/adr/](../adr/) 与 [AUDIT_BACKLOG.md](./AUDIT_BACKLOG.md)（历次双审沉淀的非阻塞观察项，关联工单可按需顺手收口）。
 
 ---
@@ -11,7 +11,7 @@
    - **硬依赖（Blocked by）**：所有硬依赖已完成的工单在逻辑上均已解锁；新增的 `24 (BM-01)` 仅硬依赖 `01`/`02`，`25 (FR-01)` 仅硬依赖 `02`，`26 (BM-02)`/`27 (BM-03)`/`28 (BM-04)` 仅硬依赖 `24 (BM-01)`（不人为追加串行硬阻塞）。
    - **波次错峰与文件避让（非硬依赖）**：`06` 合入后 `24 (BM-01)` 随 `05`/`08` 推进；`07` 与 `24/26/27` 错开修改 `bench.rs`；`25 (FR-01)` 与 `28 (BM-04)` 涉 `world_sync.rs` 埋点错开 `05`。
    - **裁决前置**：工单 `10`（着色器硬切 A/B 裁决）实测前保证 `24 (BM-01)`、`26 (BM-02)`、`27 (BM-03)` 就绪；`11`–`13` 按相应证据需要消费 `24/26/27/28`。
-   - **暂不入主线草案**：`FR-02`/`FR-03`、`BM-05`–`BM-08` 仍仅作本地草案，不阻塞现有主线；`FRZ-001` 自动留证与根因调查保持独立。
+   - **已登记待排期专项（`deferred`，不自动派发）**：`29 (FR-02)`、`30 (FR-03)`、`31 (BM-05)`、`32 (BM-06)`、`33 (BM-07)`、`34 (BM-08)` 已正式入表并标为 `deferred`（已登记待排期），**即使前置硬依赖完成也不自动派发**，不改变现有 Wave 3–6，也不对任何既有工单新增硬阻塞；后续按决策或专项调查需要另行排期。其中 `29 (FR-02)` 的 Perfetto 导出与 `23` 复用同一入口不重复建设，`FRZ-001` 根因调查保持独立。
 2. **提交约定**：**每个工单至少产生 1 个原子 Git 提交**；涉及多模块或独立关注点时，可按逻辑拆分为多个小步原子提交（每步提交前均须通过全仓门禁）。
 3. **统一硬门禁**：
    - 严守 4 Crate 上限、0 `unsafe`、测试代码比 `<= 0.7:1`、唯一生产主构网路线、渲染与碰撞共享几何；
@@ -55,6 +55,12 @@ flowchart LR
     T26["26 BM-02 冷热配对裁决"]
     T27["27 BM-03 GPU分Pass耗时"]
     T28["28 BM-04 高速折返流式交付"]
+    T29["29 FR-02 引擎停顿时间轴 (deferred)"]
+    T30["30 FR-03 Windows专项 (deferred)"]
+    T31["31 BM-05 编辑画面端点 (deferred)"]
+    T32["32 BM-06 资源核算 (deferred)"]
+    T33["33 BM-07 笔记本能效 (deferred)"]
+    T34["34 BM-08 长跑耐力 (deferred)"]
 
     T03 --> T09
     T04 --> T09
@@ -63,8 +69,14 @@ flowchart LR
     T02 --> T25
     T24 --> T26
     T24 --> T27
-    T02 --> T27
     T24 --> T28
+    T25 --> T29
+    T25 --> T30
+    T24 --> T31
+    T24 --> T32
+    T26 --> T33
+    T28 --> T34
+    T32 --> T34
     T01 --> T10
     T02 --> T10
     T06 --> T10
@@ -101,7 +113,7 @@ flowchart LR
 
 ---
 
-## 三、28 张工单清单
+## 三、34 张工单清单
 
 | 编号 | 工单文件 | 阶段 / 归属 | Blocked by（硬依赖） | 状态 |
 | --- | --- | --- | --- | --- |
@@ -131,5 +143,11 @@ flowchart LR
 | 24 | [24-bm01-valid-benchmark-run-and-fixed-route.md](./24-bm01-valid-benchmark-run-and-fixed-route.md) | Track 1 · 基准 (`BM-01`) | `01`, `02` | `ready-for-agent` |
 | 25 | [25-fr01-auto-freeze-capture.md](./25-fr01-auto-freeze-capture.md) | Track 1 · 观测 (`FR-01`) | `02` | `ready-for-agent` |
 | 26 | [26-bm02-paired-ab-verdict-and-thermal-calibration.md](./26-bm02-paired-ab-verdict-and-thermal-calibration.md) | Track 1 · 基准 (`BM-02`) | `24` | `ready-for-agent` |
-| 27 | [27-bm03-gpu-pass-timing-attribution.md](./27-bm03-gpu-pass-timing-attribution.md) | Track 1 · 基准 (`BM-03`) | `24`, `02` | `ready-for-agent` |
+| 27 | [27-bm03-gpu-pass-timing-attribution.md](./27-bm03-gpu-pass-timing-attribution.md) | Track 1 · 基准 (`BM-03`) | `24` | `ready-for-agent` |
 | 28 | [28-bm04-streaming-delivery-turnaround-benchmark.md](./28-bm04-streaming-delivery-turnaround-benchmark.md) | Track 1 · 基准 (`BM-04`) | `24` | `ready-for-agent` |
+| 29 | [29-fr02-engine-freeze-timeline.md](./29-fr02-engine-freeze-timeline.md) | 专项 · 观测 (`FR-02`) | `25` | `deferred`（已登记待排期） |
+| 30 | [30-fr03-windows-wait-evidence.md](./30-fr03-windows-wait-evidence.md) | 专项 · 观测 (`FR-03`) | `25` | `deferred`（已登记待排期） |
+| 31 | [31-bm05-edit-to-frame-latency.md](./31-bm05-edit-to-frame-latency.md) | 专项 · 基准 (`BM-05`) | `24` | `deferred`（已登记待排期） |
+| 32 | [32-bm06-resource-accounting.md](./32-bm06-resource-accounting.md) | 专项 · 基准 (`BM-06`) | `24` | `deferred`（已登记待排期） |
+| 33 | [33-bm07-power-efficiency-curve.md](./33-bm07-power-efficiency-curve.md) | 专项 · 基准 (`BM-07`) | `26` | `deferred`（已登记待排期） |
+| 34 | [34-bm08-soak-and-endurance.md](./34-bm08-soak-and-endurance.md) | 专项 · 基准 (`BM-08`) | `28`, `32` | `deferred`（已登记待排期） |
