@@ -68,6 +68,87 @@ pub struct CharacterInput {
     pub jump: bool,
 }
 
+/// 计算角色胶囊当前姿态与下一帧期望运动扫掠的轴对齐包围盒 `[min, max]`（世界米坐标），
+/// 覆盖胶囊半径、贴地/上台阶探测余量与下一帧位移。
+#[must_use]
+pub fn character_sweep_aabb(
+    state: &CharacterState,
+    input: CharacterInput,
+    dt: f32,
+) -> ([f32; 3], [f32; 3]) {
+    let dt = if dt.is_finite() && dt > 0.0 {
+        dt.min(0.05)
+    } else {
+        0.0
+    };
+    let (vel, jumped) = next_step_velocity(state, input, dt);
+    let dx = vel[0] * dt;
+    let dy = vel[1] * dt;
+    let dz = vel[2] * dt;
+    let horiz_len = (dx * dx + dz * dz).sqrt();
+    let up_margin = if state.grounded && !jumped {
+        MAX_STEP_UP + 0.08
+    } else {
+        0.08
+    };
+    let down_margin = if state.grounded && !jumped {
+        (horiz_len * 1.25 + 0.08).max(0.15)
+    } else {
+        0.15
+    };
+    let horiz_margin = CHARACTER_RADIUS + 0.08;
+    let feet = state.feet_pos;
+    let min = [
+        feet[0] + dx.min(0.0) - horiz_margin,
+        feet[1] + dy.min(0.0) - down_margin,
+        feet[2] + dz.min(0.0) - horiz_margin,
+    ];
+    let max = [
+        feet[0] + dx.max(0.0) + horiz_margin,
+        feet[1] + dy.max(0.0) + CHARACTER_HEIGHT + up_margin,
+        feet[2] + dz.max(0.0) + horiz_margin,
+    ];
+    (min, max)
+}
+
+fn next_step_velocity(state: &CharacterState, input: CharacterInput, dt: f32) -> ([f32; 3], bool) {
+    let mut vel = state.velocity;
+    let mut wish_x = input.move_xz[0];
+    let mut wish_z = input.move_xz[1];
+    let wish_len_sq = wish_x * wish_x + wish_z * wish_z;
+    if wish_len_sq > 1.0 {
+        let inv = 1.0 / wish_len_sq.sqrt();
+        wish_x *= inv;
+        wish_z *= inv;
+    }
+    let speed = if input.sprint {
+        SPRINT_SPEED_MPS
+    } else {
+        WALK_SPEED_MPS
+    };
+    let target_vx = wish_x * speed;
+    let target_vz = wish_z * speed;
+    let accel = if state.grounded {
+        GROUND_ACCEL
+    } else {
+        AIR_ACCEL
+    };
+    let blend = (accel * dt).min(1.0);
+    vel[0] += (target_vx - vel[0]) * blend;
+    vel[2] += (target_vz - vel[2]) * blend;
+
+    let mut jumped = false;
+    if state.grounded && input.jump {
+        vel[1] = JUMP_SPEED_MPS;
+        jumped = true;
+    } else if state.grounded {
+        vel[1] = 0.0;
+    } else {
+        vel[1] = (vel[1] - GRAVITY_MPS2 * dt).max(-45.0);
+    }
+    (vel, jumped)
+}
+
 /// 推进运动学胶囊角色单步：重力、跳跃、斜坡行走、自动上台阶、5 次 collide-and-slide 滑移与零穿透解析。
 pub fn step_character(
     state: &mut CharacterState,
@@ -94,40 +175,11 @@ pub fn step_character(
     }
 
     // 2. 更新水平期望速度、起跳与重力。
-    let mut wish_x = input.move_xz[0];
-    let mut wish_z = input.move_xz[1];
-    let wish_len_sq = wish_x * wish_x + wish_z * wish_z;
-    if wish_len_sq > 1.0 {
-        let inv = 1.0 / wish_len_sq.sqrt();
-        wish_x *= inv;
-        wish_z *= inv;
-    }
-    let speed = if input.sprint {
-        SPRINT_SPEED_MPS
-    } else {
-        WALK_SPEED_MPS
-    };
-    let target_vx = wish_x * speed;
-    let target_vz = wish_z * speed;
-    let accel = if state.grounded {
-        GROUND_ACCEL
-    } else {
-        AIR_ACCEL
-    };
-    let blend = (accel * dt).min(1.0);
-    state.velocity[0] += (target_vx - state.velocity[0]) * blend;
-    state.velocity[2] += (target_vz - state.velocity[2]) * blend;
-
+    let (next_vel, jumped) = next_step_velocity(state, input, dt);
+    state.velocity = next_vel;
     let was_grounded = state.grounded;
-    let mut jumped = false;
-    if state.grounded && input.jump {
-        state.velocity[1] = JUMP_SPEED_MPS;
+    if jumped {
         state.grounded = false;
-        jumped = true;
-    } else if state.grounded {
-        state.velocity[1] = 0.0;
-    } else {
-        state.velocity[1] = (state.velocity[1] - GRAVITY_MPS2 * dt).max(-45.0);
     }
 
     // 3. 水平 collide-and-slide 与自动上台阶。
@@ -583,5 +635,42 @@ mod tests {
             );
         }
         assert!(wall_char.feet_pos[0] > 12.5, "撞墙时应沿墙面平滑滑动");
+    }
+
+    #[test]
+    fn sweep_aabb_covers_capsule_motion_and_step_margins() {
+        let grounded = CharacterState {
+            feet_pos: [15.9, 2.0, 8.0],
+            velocity: [5.5, 0.0, 0.0],
+            grounded: true,
+            ground_normal: [0.0, 1.0, 0.0],
+        };
+        let (min_g, max_g) = character_sweep_aabb(
+            &grounded,
+            CharacterInput {
+                move_xz: [1.0, 0.0],
+                ..Default::default()
+            },
+            1.0 / 60.0,
+        );
+        assert!(min_g[0] <= grounded.feet_pos[0] - CHARACTER_RADIUS);
+        assert!(max_g[0] > 16.0 + CHARACTER_RADIUS, "向前跨越 16m 块边界");
+        assert!(max_g[1] >= grounded.feet_pos[1] + CHARACTER_HEIGHT + MAX_STEP_UP);
+        assert!(min_g[1] <= grounded.feet_pos[1] - 0.15);
+
+        let falling = CharacterState {
+            feet_pos: [8.0, 100.0, 8.0],
+            velocity: [0.0, -20.0, 0.0],
+            grounded: false,
+            ground_normal: [0.0, 1.0, 0.0],
+        };
+        let (min_f, max_f) = character_sweep_aabb(&falling, CharacterInput::default(), 0.05);
+        assert!(min_f[1] < 99.0 && min_f[1] > 97.0);
+        assert!(max_f[1] < 102.5);
+
+        let (min_zero, max_zero) =
+            character_sweep_aabb(&falling, CharacterInput::default(), f32::NAN);
+        assert!(min_zero[1] <= falling.feet_pos[1] - 0.15);
+        assert!(max_zero[1] >= falling.feet_pos[1] + CHARACTER_HEIGHT);
     }
 }

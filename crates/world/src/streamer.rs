@@ -13,13 +13,13 @@ use rayon::prelude::*;
 use voxel::{BlockId, CHUNK_VOLUME, ChunkCoord, ChunkData, LocalPos, NaturalId};
 
 use crate::{
-    collision::{ColliderSlot, WorldCollider},
+    collision::{CHUNK_SIZE_METERS, ColliderSlot, WorldCollider, aabb_overhang_chunk_bounds},
     content::ContentRegistry,
     edit::{self, EditOutcome, MinedVoxel, PickedVoxel},
     lighting::{ChunkLightSummary, LightChunkUpdate, LightWorld},
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
     lod_overlay::{LodOverlay, LodOverlayJob},
-    lod_tree::{LodQuality, LodTree, LodViewParams},
+    lod_tree::{LodQuality, LodTree, LodViewParams, TERRAIN_BAND_MAX_Y_M},
     mesh_cache::{DEFAULT_MESH_LRU_MAX_BYTES, DEFAULT_MESH_LRU_MAX_ENTRIES, MeshLruCache},
     storage::{StorageStats, WorldStorage},
     worldgen::{TerrainGenerator, WorldgenScratch},
@@ -901,6 +901,63 @@ impl WorldStreamer {
             view.max_lod = clamped;
             self.reconcile_view(view, true);
         }
+    }
+
+    /// 判断单个 `L0` 区块（或高空地形带外纯空气覆盖区域）的局部碰撞几何是否已就绪。
+    ///
+    /// - 仅检查该局部坐标自身，不依赖全局 `is_idle()` 或远处流式任务；
+    /// - 不可读故障块恒定返回 `false`，防止把故障块误判为可安全穿越的空气。
+    #[must_use]
+    pub fn is_chunk_collision_ready(&self, coord: ChunkCoord) -> bool {
+        if self.view.is_none() || self.is_chunk_faulted(coord) {
+            return false;
+        }
+        let l0 = LodCoord::l0(coord);
+        if self.delivered[0].contains(&coord)
+            && !self.needs_mesh.contains(&coord)
+            && !self.ready_mesh.contains(&coord)
+            && !self.in_flight_mesh.contains_key(&coord)
+            && !self.dirty_in_flight_mesh.contains(&coord)
+            && !self.staged_meshes.contains_key(&l0)
+        {
+            return true;
+        }
+        let min_y_m = coord.y as f32 * CHUNK_SIZE_METERS;
+        if min_y_m >= TERRAIN_BAND_MAX_Y_M
+            && let Some(anc) = self.find_desired_ancestor(l0)
+        {
+            return self.is_delivered(anc) && !self.lod_overlay.has_dirty_in_node(anc);
+        }
+        false
+    }
+
+    /// 仅针对给定世界坐标轴对齐包围盒（含跨块悬挑余量）覆盖的空间区块集合判定局部碰撞是否全部就绪。
+    #[must_use]
+    pub fn is_aabb_collision_ready(&self, min_m: [f32; 3], max_m: [f32; 3]) -> bool {
+        if self.view.is_none() || !min_m.iter().chain(max_m.iter()).all(|v| v.is_finite()) {
+            return false;
+        }
+        let lo_m = [
+            min_m[0].min(max_m[0]),
+            min_m[1].min(max_m[1]),
+            min_m[2].min(max_m[2]),
+        ];
+        let hi_m = [
+            min_m[0].max(max_m[0]),
+            min_m[1].max(max_m[1]),
+            min_m[2].max(max_m[2]),
+        ];
+        let (min_c, max_c) = aabb_overhang_chunk_bounds(lo_m, hi_m);
+        for cz in min_c[2]..=max_c[2] {
+            for cy in min_c[1]..=max_c[1] {
+                for cx in min_c[0]..=max_c[0] {
+                    if !self.is_chunk_collision_ready(ChunkCoord::new(cx, cy, cz)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     #[must_use]
@@ -2278,7 +2335,6 @@ fn same_view_geometry(a: LodViewParams, b: LodViewParams) -> bool {
         && a.fov_y_rad == b.fov_y_rad
         && a.viewport_height_px == b.viewport_height_px
         && a.max_lod == b.max_lod
-        && a.min_l0_radius_m == b.min_l0_radius_m
         && a.quality == b.quality
         && a.root_radius == b.root_radius
 }
@@ -2820,7 +2876,6 @@ mod tests {
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px: 720.0,
             max_lod: MAX_LOD_LEVEL,
-            min_l0_radius_m: 48.0,
             quality: LodQuality::Medium,
             root_radius: 2,
         };
@@ -3066,7 +3121,6 @@ mod tests {
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px: 720.0,
             max_lod: 1,
-            min_l0_radius_m: 16.0,
             quality: LodQuality::Medium,
             root_radius: 2,
         };
@@ -3531,5 +3585,92 @@ mod tests {
         assert!(streamer.needs_mesh.is_empty());
         assert!(streamer.is_delivered(LodCoord::l0(good_coord)));
         streamer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn local_collision_readiness_ignores_distant_backlog_and_blocks_on_local_remesh_or_fault() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut streamer = WorldStreamer::new(
+            generator,
+            StreamerConfig {
+                max_in_flight_gen: 8,
+                max_in_flight_mesh: 8,
+                unload_hysteresis: 0,
+                max_lod: MAX_LOD_LEVEL,
+            },
+        );
+        let view = LodViewParams {
+            camera_pos: [8.0, 12.0, 8.0],
+            camera_forward: [0.0, 1.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: MAX_LOD_LEVEL,
+            quality: LodQuality::Medium,
+            root_radius: 8,
+        };
+        streamer.update_view(view);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+
+        let local_min = [7.0, 1.0, 7.0];
+        let local_max = [9.0, 4.0, 9.0];
+        assert!(streamer.is_aabb_collision_ready(local_min, local_max));
+
+        // 1. 远处积压大量在途与待流式任务时，局部碰撞就绪判定必须立即放行（零全局阻塞）。
+        for i in 10..260_i64 {
+            let far = ChunkCoord::new(i, 0, i);
+            streamer.pending_gen.push((1_000_000 + i128::from(i), far));
+            streamer.in_flight_gen.insert(far, 10_000 + i as u64);
+            streamer
+                .pending_lod
+                .push((1_000_000, LodCoord::new(2, ChunkCoord::new(i, 0, 0))));
+        }
+        assert!(!streamer.is_idle());
+        assert!(
+            streamer.is_aabb_collision_ready(local_min, local_max),
+            "远处存在大量流式积压时，局部碰撞就绪不得被阻塞"
+        );
+
+        // 2. 局部块进入构网/重算中时必须暂缓，完成后立即恢复就绪。
+        let local_coord = ChunkCoord::new(0, 0, 0);
+        streamer.in_flight_mesh.insert(local_coord, 99_999);
+        assert!(
+            !streamer.is_aabb_collision_ready(local_min, local_max),
+            "局部块在途重构网期间必须暂缓"
+        );
+        streamer.in_flight_mesh.remove(&local_coord);
+        assert!(streamer.is_aabb_collision_ready(local_min, local_max));
+
+        // 3. 局部块发生故障时，绝不能当作安全空空气通行。
+        streamer
+            .faulted_chunks
+            .insert(local_coord, "injected read fault".to_owned());
+        assert!(
+            !streamer.is_aabb_collision_ready(local_min, local_max),
+            "局部故障块不得被误判为可安全通行的碰撞空气"
+        );
+    }
+
+    #[test]
+    fn open_air_above_terrain_band_is_ready_once_covering_sky_node_is_delivered() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut streamer = WorldStreamer::new(generator, StreamerConfig::default());
+        let view = LodViewParams {
+            camera_pos: [8.0, 300.0, 8.0],
+            camera_forward: [0.0, -1.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: MAX_LOD_LEVEL,
+            quality: LodQuality::Medium,
+            root_radius: 4,
+        };
+        streamer.update_view(view);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+
+        assert!(
+            streamer.is_aabb_collision_ready([7.4, 297.0, 7.4], [8.6, 301.8, 8.6]),
+            "高空纯空气区域在对应粗节点交付且无脏块/故障后应判定就绪，允许正常下落"
+        );
     }
 }
