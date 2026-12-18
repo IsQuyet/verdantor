@@ -673,6 +673,8 @@ struct WriteQueueState {
     closed: bool,
     in_flight: bool,
     stats: AsyncWriterStats,
+    #[cfg(test)]
+    pause_worker: bool,
 }
 
 /// 懒启动的有界异步后台诊断落盘器：常态零线程零开销，首次冻结落盘才拉起唯一后台线程。
@@ -746,10 +748,45 @@ impl AsyncFreezeWriter {
             .map_or_else(|_| AsyncWriterStats::default(), |s| s.stats.clone())
     }
 
+    #[cfg(test)]
+    fn set_worker_paused(&self, paused: bool) {
+        let (lock, cv) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            state.pause_worker = paused;
+            cv.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_until_idle(&self, timeout: Duration) -> bool {
+        let (lock, cv) = &*self.shared;
+        let deadline = Instant::now() + timeout;
+        let Ok(mut state) = lock.lock() else {
+            return false;
+        };
+        while !state.queue.is_empty() || state.in_flight {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if rem.is_zero() {
+                return false;
+            }
+            let Ok((guard, _)) = cv.wait_timeout(state, rem) else {
+                return false;
+            };
+            state = guard;
+        }
+        true
+    }
+
     fn drain_and_shutdown(&mut self, timeout: Duration) {
         let (lock, cv) = &*self.shared;
         let deadline = Instant::now() + timeout;
         if let Ok(mut state) = lock.lock() {
+            #[cfg(test)]
+            {
+                state.pause_worker = false;
+            }
             state.closed = true;
             cv.notify_all();
             while !state.queue.is_empty() || state.in_flight {
@@ -792,6 +829,14 @@ fn run_freeze_writer_loop(shared: Arc<(Mutex<WriteQueueState>, Condvar)>) {
                 return;
             };
             loop {
+                #[cfg(test)]
+                if state.pause_worker && !state.closed {
+                    let Ok(guard) = cv.wait(state) else {
+                        return;
+                    };
+                    state = guard;
+                    continue;
+                }
                 if let Some(job) = state.queue.pop_front() {
                     state.in_flight = true;
                     break Some(job);
@@ -1070,7 +1115,11 @@ impl FrameDiagnostics {
         if self.ring_len < RING_HISTORY_LEN {
             self.ring_len += 1;
         }
-        if is_playing && self.playing_frames > SPIKE_WARMUP_FRAMES && dt_ms >= SPIKE_THRESHOLD_MS {
+        if is_playing
+            && row.context != FrameContextTag::DiagnosticExport
+            && self.playing_frames > SPIKE_WARMUP_FRAMES
+            && dt_ms >= SPIKE_THRESHOLD_MS
+        {
             let ev = spike_builder(row.frame);
             self.spikes[self.spike_cursor] = Some(ev);
             self.spike_cursor = (self.spike_cursor + 1) % SPIKE_HISTORY_LEN;
@@ -1284,6 +1333,26 @@ impl FrameDiagnostics {
             self.finalize_active_capture(Some("app_exit".to_owned()));
         }
         self.auto_writer.drain_and_shutdown(timeout);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_auto_freeze_limits(&mut self, limits: AutoFreezeLimits) {
+        self.auto_limits = limits;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_active_freeze_capture(&self) -> bool {
+        self.active_capture.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_auto_freeze_writes(&self, timeout: Duration) -> bool {
+        self.auto_writer.wait_until_idle(timeout)
+    }
+
+    #[cfg(test)]
+    fn auto_writer_stats(&self) -> AsyncWriterStats {
+        self.auto_writer.stats()
     }
 
     #[must_use]
@@ -2224,8 +2293,7 @@ fn sample_frame_diagnostics(
         .suppress_export_frame_seq
         .take()
         .is_some_and(|seq| seq == 0 || completed_seq == 0 || seq == completed_seq);
-    let is_raw_active = !is_export_frame
-        && !aligned.runtime.window_unfocused
+    let is_raw_active = !aligned.runtime.window_unfocused
         && !cur.runtime.window_unfocused
         && aligned.runtime.world_epoch == cur.runtime.world_epoch
         && aligned
@@ -4126,5 +4194,777 @@ mod tests {
             "F9+F10 同帧快照必须回退至真实 10 MiB 驻留值:\n{raw_toml}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_auto_freeze_test_app(
+        dir: &Path,
+        telemetry: Arc<crate::world_sync::RenderTelemetry>,
+        with_menu: bool,
+    ) -> App {
+        let mut sync = WorldSyncState::new(false);
+        sync.set_active_world(Some("world-a".to_owned()), 0x1234);
+        let mut app = App::new();
+        app.insert_resource(Time::<Real>::default())
+            .insert_resource(Time::<Virtual>::default())
+            .insert_resource(Time::<()>::default())
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ViewConfig>()
+            .insert_resource(CameraState::new(with_menu))
+            .insert_resource(sync)
+            .insert_resource(SharedRenderTelemetry(telemetry))
+            .insert_resource(SavesRoot(dir.to_path_buf()))
+            .add_plugins(DiagnosticsPlugin);
+        if with_menu {
+            app.insert_resource(PauseMenuState::for_mode(GameMode::Playing));
+        }
+        app
+    }
+
+    fn step_synthetic_frame(app: &mut App, dt_us: u64) {
+        let delta = Duration::from_micros(dt_us);
+        app.world_mut()
+            .resource_mut::<MainCpuFrameTimer>()
+            .rewind_prev_first(delta);
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(delta);
+        app.world_mut().resource_mut::<Time<()>>().advance_by(delta);
+        app.update();
+    }
+
+    fn list_diag_files(dir: &Path, prefix: &str, ext: &str) -> Vec<PathBuf> {
+        let diag_dir = dir.join("diagnostics");
+        let Ok(rd) = fs::read_dir(&diag_dir) else {
+            return Vec::new();
+        };
+        let mut out: Vec<PathBuf> = rd
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(prefix) && n.ends_with(ext))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let seq = NEXT_EXPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "verdantor_{tag}_{}_{nanos}_{seq}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn auto_freeze_thresholds_instant_10s_pre_snapshot_3s_post_tail_and_late_render_ack() {
+        let dir = unique_test_dir("auto_freeze_core");
+        let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+        let mut app = make_auto_freeze_test_app(&dir, Arc::clone(&telemetry), true);
+
+        // 先跑 10.2s 正常 300 FPS 帧（3,060 帧 @ 3.34ms）填满 10s 事前窗。
+        for _ in 0..3_060 {
+            step_synthetic_frame(&mut app, 3_340);
+        }
+
+        // 1. 阈值下侧（85ms < 100ms）：不得触发自动留证。
+        step_synthetic_frame(&mut app, 85_000);
+        assert!(
+            !app.world()
+                .resource::<FrameDiagnostics>()
+                .has_active_freeze_capture()
+        );
+
+        // 2. 120ms 自动保全档（100ms..250ms）：触发 auto_preserve 并在 3s 尾段后异步落盘。
+        let seq_120 = app.world().resource::<MainCpuFrameTimer>().current_seq();
+        step_synthetic_frame(&mut app, 120_000);
+        assert!(
+            app.world()
+                .resource::<FrameDiagnostics>()
+                .has_active_freeze_capture()
+        );
+        for _ in 0..910 {
+            step_synthetic_frame(&mut app, 3_340);
+        }
+        assert!(
+            !app.world()
+                .resource::<FrameDiagnostics>()
+                .has_active_freeze_capture()
+        );
+        assert!(
+            app.world()
+                .resource::<FrameDiagnostics>()
+                .wait_auto_freeze_writes(Duration::from_secs(5))
+        );
+
+        // 3. 已知 FRZ-001 级别 ~594ms 严重冻结（>= 250ms）：
+        //    先再跑足 10.2s 前史，在 seq_frz 注入 594ms 停顿，并在恢复后晚 3 帧回签 render_cpu_ms = 588.5ms，
+        //    随后模拟高帧率跑 4,500 帧（远超 3,600 帧常驻环容量），证明事前环已于恢复当下冻结而未被覆盖。
+        for _ in 0..3_060 {
+            step_synthetic_frame(&mut app, 3_340);
+        }
+        let seq_frz = app.world().resource::<MainCpuFrameTimer>().current_seq();
+        step_synthetic_frame(&mut app, 594_000);
+        assert!(
+            app.world()
+                .resource::<FrameDiagnostics>()
+                .has_active_freeze_capture()
+        );
+
+        // 模拟渲染线程晚 3 帧回签慢帧 seq_frz 的 588.5ms 渲染调度耗时。
+        for _ in 0..3 {
+            step_synthetic_frame(&mut app, 3_340);
+        }
+        telemetry.push_render_cpu_sample(seq_frz, 588_500_000);
+
+        // 跑完 3s 尾段后再额外跑 3,600 帧彻底冲刷常驻环，确认冻结的 10s 事前快照丝毫无损。
+        for _ in 0..4_510 {
+            step_synthetic_frame(&mut app, 3_340);
+        }
+        assert!(
+            app.world()
+                .resource::<FrameDiagnostics>()
+                .wait_auto_freeze_writes(Duration::from_secs(5))
+        );
+
+        let tomls = list_diag_files(&dir, "freeze-", ".toml");
+        assert_eq!(
+            tomls.len(),
+            2,
+            "expected 1 auto_preserve + 1 priority_freeze"
+        );
+
+        let auto_toml = fs::read_to_string(
+            tomls
+                .iter()
+                .find(|p| p.to_string_lossy().ends_with("-a.toml"))
+                .expect("auto_preserve toml"),
+        )
+        .unwrap();
+        let prio_toml_path = tomls
+            .iter()
+            .find(|p| p.to_string_lossy().ends_with("-p.toml"))
+            .expect("priority_freeze toml");
+        let prio_toml = fs::read_to_string(prio_toml_path).unwrap();
+
+        let auto_val: toml::Value = toml::from_str(&auto_toml).expect("parse auto toml");
+        let prio_val: toml::Value = toml::from_str(&prio_toml).expect("parse priority toml");
+        assert_eq!(auto_val["schema_version"].as_integer(), Some(2));
+        assert_eq!(
+            auto_val["capture"]["trigger"].as_str(),
+            Some("auto_preserve")
+        );
+        assert_eq!(
+            auto_val["capture"]["event_frame_seq"].as_integer(),
+            Some(seq_120 as i64)
+        );
+        assert_eq!(
+            prio_val["capture"]["trigger"].as_str(),
+            Some("priority_freeze")
+        );
+        assert_eq!(
+            prio_val["capture"]["severity"].as_str(),
+            Some("priority_freeze")
+        );
+        assert_eq!(
+            prio_val["capture"]["event_frame_seq"].as_integer(),
+            Some(seq_frz as i64)
+        );
+        assert_ne!(
+            auto_val["capture"]["event_id"].as_str(),
+            prio_val["capture"]["event_id"].as_str()
+        );
+        assert!(
+            prio_val["capture"]["pre_covered_ms"].as_float().unwrap() >= 9_950.0,
+            "priority freeze must cover >=10s pre history: {prio_toml}"
+        );
+        assert!(
+            prio_val["capture"]["post_covered_ms"].as_float().unwrap() >= 3_000.0,
+            "priority freeze must cover >=3s post tail: {prio_toml}"
+        );
+        assert!(prio_val["capture"].get("pre_gap_reason").is_none());
+        assert!(prio_val["capture"].get("post_gap_reason").is_none());
+        assert_eq!(
+            prio_val["capture"]["render_ack_status"].as_str(),
+            Some("acked")
+        );
+        assert!(
+            (prio_val["perf"]["render_cpu_ms"].as_float().unwrap() - 588.5).abs() < 1e-2,
+            "late render_cpu_ms must backfill priority freeze TOML: {prio_toml}"
+        );
+
+        let csv_name = prio_val["capture"]["timeline_csv"].as_str().unwrap();
+        let csv_text = fs::read_to_string(dir.join("diagnostics").join(csv_name)).unwrap();
+        let lines: Vec<&str> = csv_text.lines().collect();
+        assert!(lines[0].ends_with(",mono_ms,context,segment"));
+        let mut pre_count = 0_usize;
+        let mut event_count = 0_usize;
+        let mut post_count = 0_usize;
+        let mut prev_frame = 0_u64;
+        let mut first_pre_mono = None;
+        let mut event_mono = 0.0_f64;
+        for line in &lines[1..] {
+            let cols: Vec<&str> = line.split(',').collect();
+            let f: u64 = cols[0].parse().unwrap();
+            assert!(f > prev_frame, "CSV frames must strictly increase");
+            prev_frame = f;
+            let mono: f64 = cols[27].parse().unwrap();
+            match cols[29] {
+                "pre" => {
+                    pre_count += 1;
+                    if first_pre_mono.is_none() {
+                        first_pre_mono = Some(mono);
+                    }
+                }
+                "event" => {
+                    event_count += 1;
+                    event_mono = mono;
+                    assert_eq!(f, seq_frz);
+                    let fms: f32 = cols[1].parse().unwrap();
+                    assert!(fms >= 594.0);
+                    assert_eq!(cols[7], "588.500");
+                }
+                "post" => post_count += 1,
+                other => panic!("unexpected CSV segment: {other}"),
+            }
+        }
+        assert_eq!(event_count, 1);
+        assert!(pre_count >= 1_500, "pre_count={pre_count}");
+        assert!(post_count >= 500, "post_count={post_count}");
+        assert!(
+            event_mono - first_pre_mono.unwrap() >= 9_950.0,
+            "CSV pre segment must retain full ~10s before seq_frz despite post ring rollover"
+        );
+
+        // 4. 短会话前史缺口 + 尾段容量触顶缺口语义验证。
+        let dir_short = unique_test_dir("auto_freeze_gaps");
+        let mut app_short = make_auto_freeze_test_app(
+            &dir_short,
+            Arc::new(crate::world_sync::RenderTelemetry::default()),
+            true,
+        );
+        app_short
+            .world_mut()
+            .resource_mut::<FrameDiagnostics>()
+            .set_auto_freeze_limits(AutoFreezeLimits {
+                post_max_rows: 10,
+                ..AutoFreezeLimits::default()
+            });
+        for _ in 0..70 {
+            step_synthetic_frame(&mut app_short, 5_000);
+        }
+        step_synthetic_frame(&mut app_short, 320_000);
+        for _ in 0..12 {
+            step_synthetic_frame(&mut app_short, 5_000);
+        }
+        assert!(
+            app_short
+                .world()
+                .resource::<FrameDiagnostics>()
+                .wait_auto_freeze_writes(Duration::from_secs(5))
+        );
+        let gap_tomls = list_diag_files(&dir_short, "freeze-", ".toml");
+        assert_eq!(gap_tomls.len(), 1);
+        let gap_val: toml::Value =
+            toml::from_str(&fs::read_to_string(&gap_tomls[0]).unwrap()).unwrap();
+        assert_eq!(
+            gap_val["capture"]["pre_gap_reason"].as_str(),
+            Some("session_shorter_than_window")
+        );
+        assert_eq!(
+            gap_val["capture"]["post_gap_reason"].as_str(),
+            Some("post_buffer_capacity_capped")
+        );
+        assert_eq!(gap_val["capture"]["post_frames"].as_integer(), Some(10));
+
+        drop(app);
+        drop(app_short);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_short);
+    }
+
+    #[test]
+    fn expected_pauses_are_tagged_and_excluded_from_auto_freeze_and_bench_cold_load_is_excluded() {
+        let dir = unique_test_dir("auto_freeze_pauses");
+        let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+        let mut app = make_auto_freeze_test_app(&dir, Arc::clone(&telemetry), true);
+
+        for _ in 0..70 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+
+        // 1. Paused 菜单暂停 400ms：记入 expected_pauses.paused，不触发冻结留证。
+        app.world_mut().resource_mut::<PauseMenuState>().mode = GameMode::Paused;
+        step_synthetic_frame(&mut app, 400_000);
+        app.world_mut().resource_mut::<PauseMenuState>().mode = GameMode::Playing;
+        for _ in 0..70 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+
+        // 2. 失焦 450ms：记入 expected_pauses.unfocused，不触发冻结留证。
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .window_unfocused = true;
+        step_synthetic_frame(&mut app, 450_000);
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .window_unfocused = false;
+        for _ in 0..70 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+
+        // 3. Title 页 350ms：记入 expected_pauses.title。
+        app.world_mut().resource_mut::<PauseMenuState>().mode = GameMode::Title;
+        step_synthetic_frame(&mut app, 350_000);
+        app.world_mut().resource_mut::<PauseMenuState>().mode = GameMode::Playing;
+        for _ in 0..70 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+
+        // 4. 切世界 500ms：记入 expected_pauses.world_switch。
+        app.world_mut()
+            .resource_mut::<WorldSyncState>()
+            .set_active_world(Some("world-b".to_owned()), 0x5678);
+        step_synthetic_frame(&mut app, 500_000);
+
+        let pauses = app.world().resource::<FrameDiagnostics>().expected_pauses();
+        assert_eq!(pauses.paused, 1);
+        assert_eq!(pauses.unfocused, 1);
+        assert_eq!(pauses.title, 1);
+        assert_eq!(pauses.world_switch, 1);
+        assert!(
+            !app.world()
+                .resource::<FrameDiagnostics>()
+                .has_active_freeze_capture()
+        );
+        assert!(list_diag_files(&dir, "freeze-", ".toml").is_empty());
+
+        // 5. 基准 ColdLoad 阶段 400ms 必须排除，进入 BenchActive 后 300ms 必须捕获并标记 context = "bench"。
+        let dir_bench = unique_test_dir("auto_freeze_bench");
+        let mut bench_app = make_auto_freeze_test_app(
+            &dir_bench,
+            Arc::new(crate::world_sync::RenderTelemetry::default()),
+            false,
+        );
+        bench_app
+            .world_mut()
+            .resource_mut::<FrameDiagnostics>()
+            .set_bench_activity(BenchActivity::ColdLoad);
+        for _ in 0..5 {
+            step_synthetic_frame(&mut bench_app, 5_000);
+        }
+        step_synthetic_frame(&mut bench_app, 400_000);
+        assert_eq!(
+            bench_app
+                .world()
+                .resource::<FrameDiagnostics>()
+                .expected_pauses()
+                .cold_load,
+            1
+        );
+        assert!(
+            !bench_app
+                .world()
+                .resource::<FrameDiagnostics>()
+                .has_active_freeze_capture()
+        );
+
+        bench_app
+            .world_mut()
+            .resource_mut::<FrameDiagnostics>()
+            .set_bench_activity(BenchActivity::Active);
+        for _ in 0..6 {
+            step_synthetic_frame(&mut bench_app, 5_000);
+        }
+        step_synthetic_frame(&mut bench_app, 300_000);
+        assert!(
+            bench_app
+                .world()
+                .resource::<FrameDiagnostics>()
+                .has_active_freeze_capture()
+        );
+        for _ in 0..620 {
+            step_synthetic_frame(&mut bench_app, 5_000);
+        }
+        assert!(
+            bench_app
+                .world()
+                .resource::<FrameDiagnostics>()
+                .wait_auto_freeze_writes(Duration::from_secs(5))
+        );
+        let bench_tomls = list_diag_files(&dir_bench, "freeze-", ".toml");
+        assert_eq!(bench_tomls.len(), 1);
+        let bench_val: toml::Value =
+            toml::from_str(&fs::read_to_string(&bench_tomls[0]).unwrap()).unwrap();
+        assert_eq!(
+            bench_val["capture"]["event_context"].as_str(),
+            Some("bench")
+        );
+        assert_eq!(
+            bench_val["capture"]["expected_pauses"]["cold_load"].as_integer(),
+            Some(1)
+        );
+
+        drop(app);
+        drop(bench_app);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_bench);
+    }
+
+    #[test]
+    fn world_switch_mid_tail_and_app_exit_finalize_without_losing_pre_history() {
+        let dir = unique_test_dir("auto_freeze_lifecycle");
+        let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+        let mut app = make_auto_freeze_test_app(&dir, Arc::clone(&telemetry), true);
+
+        // 1. 世界 A 中触发 350ms 冻结，仅收集 200ms 尾段即切换至世界 B：必须立刻收口并标注 world_switch。
+        for _ in 0..100 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+        step_synthetic_frame(&mut app, 350_000);
+        for _ in 0..40 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+        assert!(
+            app.world()
+                .resource::<FrameDiagnostics>()
+                .has_active_freeze_capture()
+        );
+
+        app.world_mut()
+            .resource_mut::<WorldSyncState>()
+            .set_active_world(Some("world-b".to_owned()), 0x9999);
+        step_synthetic_frame(&mut app, 5_000);
+        assert!(
+            !app.world()
+                .resource::<FrameDiagnostics>()
+                .has_active_freeze_capture()
+        );
+        assert!(
+            app.world()
+                .resource::<FrameDiagnostics>()
+                .wait_auto_freeze_writes(Duration::from_secs(5))
+        );
+
+        // 2. 世界 B 预热后触发 420ms 冻结，仅收 150ms 尾段即触发 AppExit：必须通过 OnAppExitSystems 干净落盘不丢前史。
+        for _ in 0..80 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+        step_synthetic_frame(&mut app, 420_000);
+        for _ in 0..30 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+        assert!(
+            app.world()
+                .resource::<FrameDiagnostics>()
+                .has_active_freeze_capture()
+        );
+
+        app.world_mut().write_message(AppExit::Success);
+        step_synthetic_frame(&mut app, 5_000);
+        assert!(
+            !app.world()
+                .resource::<FrameDiagnostics>()
+                .has_active_freeze_capture()
+        );
+
+        let tomls = list_diag_files(&dir, "freeze-", ".toml");
+        assert_eq!(tomls.len(), 2);
+        let v0: toml::Value = toml::from_str(&fs::read_to_string(&tomls[0]).unwrap()).unwrap();
+        let v1: toml::Value = toml::from_str(&fs::read_to_string(&tomls[1]).unwrap()).unwrap();
+        assert_eq!(v0["world"]["world_name"].as_str(), Some("world-a"));
+        assert_eq!(
+            v0["capture"]["post_gap_reason"].as_str(),
+            Some("world_switch")
+        );
+        assert!(v0["capture"]["pre_frames"].as_integer().unwrap() >= 90);
+        assert!(v0["capture"]["post_covered_ms"].as_float().unwrap() < 1_000.0);
+
+        assert_eq!(v1["world"]["world_name"].as_str(), Some("world-b"));
+        assert_eq!(v1["capture"]["post_gap_reason"].as_str(), Some("app_exit"));
+        assert!(v1["capture"]["pre_frames"].as_integer().unwrap() >= 70);
+        assert_eq!(
+            v1["capture"]["pre_gap_reason"].as_str(),
+            Some("world_switch_boundary")
+        );
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ab003_ab004_concurrent_f10_same_second_non_collision_alignment_and_anti_recursion() {
+        let dir = unique_test_dir("auto_freeze_ab003_004");
+        let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+        let mut app = make_auto_freeze_test_app(&dir, Arc::clone(&telemetry), true);
+
+        for _ in 0..70 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+
+        // 触发自动冻结捕获（在途收集 3s 尾段）。
+        step_synthetic_frame(&mut app, 280_000);
+        assert!(
+            app.world()
+                .resource::<FrameDiagnostics>()
+                .has_active_freeze_capture()
+        );
+
+        // 在同一秒内连续两次按 F10，并与自动冻结落盘并发：文件名必须全部唯一无覆盖（AB-003）。
+        for _ in 0..2 {
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(KeyCode::F10);
+            step_synthetic_frame(&mut app, 5_000);
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .reset_all();
+        }
+        for _ in 0..620 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+        assert!(
+            app.world()
+                .resource::<FrameDiagnostics>()
+                .wait_auto_freeze_writes(Duration::from_secs(5))
+        );
+
+        let diag_tomls = list_diag_files(&dir, "diag-", ".toml");
+        let ring_csvs = list_diag_files(&dir, "ring-", ".csv");
+        let freeze_tomls = list_diag_files(&dir, "freeze-", ".toml");
+        assert_eq!(diag_tomls.len(), 2, "rapid F10 presses must not overwrite");
+        assert_eq!(ring_csvs.len(), 2, "rapid F10 ring CSVs must not overwrite");
+        assert_eq!(freeze_tomls.len(), 1);
+
+        // AB-004 校验：[perf] 与 [perf.event_queues] 严格对齐已完成帧 N，[memory] 明确标注为导出时实时快照帧 N+1。
+        let f10_val: toml::Value =
+            toml::from_str(&fs::read_to_string(&diag_tomls[0]).unwrap()).unwrap();
+        let perf_seq = f10_val["perf"]["frame_seq"].as_integer().unwrap();
+        let queue_seq = f10_val["perf"]["event_queues"]["frame_seq"]
+            .as_integer()
+            .unwrap();
+        let mem_seq = f10_val["memory"]["snapshot_frame_seq"]
+            .as_integer()
+            .unwrap();
+        assert_eq!(perf_seq, queue_seq);
+        assert_eq!(mem_seq, perf_seq + 1);
+        assert_eq!(
+            f10_val["memory"]["snapshot_scope"].as_str(),
+            Some("export_time_live")
+        );
+
+        // 防递归校验：手动 F10 当帧若因同步写盘造成 300ms 停顿，必须被标记为 diagnostic_export 且不得递归触发自动冻结！
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F10);
+        step_synthetic_frame(&mut app, 5_000);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        step_synthetic_frame(&mut app, 300_000);
+        assert!(
+            !app.world()
+                .resource::<FrameDiagnostics>()
+                .has_active_freeze_capture(),
+            "F10 export stall must not recursively trigger auto-freeze"
+        );
+        assert_eq!(
+            app.world()
+                .resource::<FrameDiagnostics>()
+                .expected_pauses()
+                .diagnostic_export,
+            1
+        );
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_freeze_burst_coalescing_queue_disk_caps_and_write_failure_isolation() {
+        // 1. 尾段内连发停顿合并与优先级升级（150ms -> 410ms 合并为单个 priority_freeze）。
+        let dir_burst = unique_test_dir("auto_freeze_burst");
+        let mut app = make_auto_freeze_test_app(
+            &dir_burst,
+            Arc::new(crate::world_sync::RenderTelemetry::default()),
+            true,
+        );
+        for _ in 0..70 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+        step_synthetic_frame(&mut app, 150_000);
+        for _ in 0..20 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+        step_synthetic_frame(&mut app, 410_000);
+        for _ in 0..600 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+        assert!(
+            app.world()
+                .resource::<FrameDiagnostics>()
+                .wait_auto_freeze_writes(Duration::from_secs(5))
+        );
+        let burst_tomls = list_diag_files(&dir_burst, "freeze-", ".toml");
+        assert_eq!(burst_tomls.len(), 1);
+        assert!(burst_tomls[0].to_string_lossy().ends_with("-p.toml"));
+        let burst_val: toml::Value =
+            toml::from_str(&fs::read_to_string(&burst_tomls[0]).unwrap()).unwrap();
+        assert_eq!(
+            burst_val["capture"]["severity"].as_str(),
+            Some("priority_freeze")
+        );
+        assert_eq!(
+            burst_val["capture"]["coalesced_stalls"].as_integer(),
+            Some(1)
+        );
+        assert!(burst_val["capture"]["max_stall_ms"].as_float().unwrap() >= 410.0);
+        assert_eq!(
+            burst_val["capture"]["coalesced_events"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        drop(app);
+
+        // 2. 待写队列深度硬上限 + 高优先级置换低优先级 + 磁盘文件数/字节硬上限（不误删手动 diag-*）。
+        let dir_cap = unique_test_dir("auto_freeze_caps");
+        let mut app_cap = make_auto_freeze_test_app(
+            &dir_cap,
+            Arc::new(crate::world_sync::RenderTelemetry::default()),
+            true,
+        );
+        let tight_limits = AutoFreezeLimits {
+            pre_target_secs: 0.2,
+            post_target_secs: 0.05,
+            post_max_rows: 16,
+            write_queue_cap: 2,
+            disk_budget_bytes: 512 * 1024,
+            disk_max_files: 4, // 至多保留 2 组 freeze-*（4 个文件）
+            burst_window_ms: 60_000.0,
+            burst_max_auto_preserve: 10,
+            burst_max_priority: 10,
+        };
+        {
+            let mut diag = app_cap.world_mut().resource_mut::<FrameDiagnostics>();
+            diag.set_auto_freeze_limits(tight_limits);
+            diag.auto_writer.set_worker_paused(true);
+        }
+        // 先写一份手动 F10，验证磁盘清理绝不会触碰 diag-* / ring-*。
+        for _ in 0..70 {
+            step_synthetic_frame(&mut app_cap, 5_000);
+        }
+        app_cap
+            .world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F10);
+        step_synthetic_frame(&mut app_cap, 5_000);
+        app_cap
+            .world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        step_synthetic_frame(&mut app_cap, 5_000);
+
+        // 后台线程暂停期间连续完成 4 组捕获（2 个 AutoPreserve + 1 个 PriorityFreeze + 1 个 AutoPreserve）：
+        // 队列上限为 2 -> 应丢弃 2 组，且 PriorityFreeze 挤掉 1 个 AutoPreserve。
+        for stall_us in [120_000_u64, 130_000, 320_000, 140_000] {
+            step_synthetic_frame(&mut app_cap, stall_us);
+            for _ in 0..12 {
+                step_synthetic_frame(&mut app_cap, 5_000);
+            }
+        }
+        {
+            let diag = app_cap.world().resource::<FrameDiagnostics>();
+            assert_eq!(diag.auto_writer_stats().dropped_queue_full, 2);
+            diag.auto_writer.set_worker_paused(false);
+            assert!(diag.wait_auto_freeze_writes(Duration::from_secs(5)));
+        }
+        let after_queue = list_diag_files(&dir_cap, "freeze-", ".toml");
+        assert_eq!(after_queue.len(), 2);
+        assert!(
+            after_queue
+                .iter()
+                .any(|p| p.to_string_lossy().ends_with("-p.toml")),
+            "priority freeze must survive queue cap eviction"
+        );
+
+        // 再触发 2 组 PriorityFreeze，验证磁盘硬上限 disk_max_files=4 自动淘汰旧 freeze-*，且手动 diag-* 完好。
+        for _ in 0..2 {
+            step_synthetic_frame(&mut app_cap, 350_000);
+            for _ in 0..12 {
+                step_synthetic_frame(&mut app_cap, 5_000);
+            }
+        }
+        assert!(
+            app_cap
+                .world()
+                .resource::<FrameDiagnostics>()
+                .wait_auto_freeze_writes(Duration::from_secs(5))
+        );
+        let final_freeze_tomls = list_diag_files(&dir_cap, "freeze-", ".toml");
+        let final_freeze_csvs = list_diag_files(&dir_cap, "freeze-", ".csv");
+        assert!(final_freeze_tomls.len() + final_freeze_csvs.len() <= 4);
+        assert_eq!(
+            list_diag_files(&dir_cap, "diag-", ".toml").len(),
+            1,
+            "manual F10 diag must never be deleted by auto-freeze disk cap"
+        );
+        drop(app_cap);
+
+        // 3. 写盘失败隔离：在 saves_root/diagnostics 放置同名普通文件阻断创建目录，
+        //    客户端不得 panic 且同 saves_root 下世界存档 WorldStorage 读写完全不受影响！
+        let dir_fail = unique_test_dir("auto_freeze_fail_iso");
+        fs::create_dir_all(&dir_fail).unwrap();
+        fs::write(dir_fail.join("diagnostics"), b"not-a-directory").unwrap();
+
+        let mut app_fail = make_auto_freeze_test_app(
+            &dir_fail,
+            Arc::new(crate::world_sync::RenderTelemetry::default()),
+            true,
+        );
+        app_fail
+            .world_mut()
+            .resource_mut::<FrameDiagnostics>()
+            .set_auto_freeze_limits(AutoFreezeLimits {
+                post_target_secs: 0.05,
+                ..AutoFreezeLimits::default()
+            });
+        for _ in 0..70 {
+            step_synthetic_frame(&mut app_fail, 5_000);
+        }
+        step_synthetic_frame(&mut app_fail, 310_000);
+        for _ in 0..15 {
+            step_synthetic_frame(&mut app_fail, 5_000);
+        }
+        assert!(
+            app_fail
+                .world()
+                .resource::<FrameDiagnostics>()
+                .wait_auto_freeze_writes(Duration::from_secs(5))
+        );
+        let fail_stats = app_fail
+            .world()
+            .resource::<FrameDiagnostics>()
+            .auto_writer_stats();
+        assert_eq!(fail_stats.failed_writes, 1);
+        assert_eq!(fail_stats.completed_writes, 0);
+
+        // 同目录下真实 WorldStorage 存档保存与刷新必须 100% 正常。
+        let world_dir = dir_fail.join("world-save-check");
+        let storage = world::WorldStorage::open(&world_dir, 42).expect("open world storage");
+        let meta = storage.meta();
+        storage.save_meta(meta).expect("save world.meta unaffected");
+        storage.flush().expect("flush world storage unaffected");
+        drop(storage);
+        drop(app_fail);
+
+        let _ = fs::remove_dir_all(&dir_burst);
+        let _ = fs::remove_dir_all(&dir_cap);
+        let _ = fs::remove_dir_all(&dir_fail);
     }
 }
