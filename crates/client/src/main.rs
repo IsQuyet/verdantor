@@ -1493,11 +1493,24 @@ mod tests {
             );
         }
 
-        // 2. 即使本地磁盘持久化了 max_fps = 90，所有基准模式默认强制 Limiter::Off。
-        let _disk_capped = UserSettings {
+        // 2. 即使本地磁盘持久化了 max_fps = 90，交互启动会继承 90，而所有基准模式默认强制 Limiter::Off。
+        let disk_capped = UserSettings {
             max_fps: MaxFps::from_option(Some(90)),
             ..UserSettings::default()
         };
+        let interactive_no_cli = parse_args_from([] as [&str; 0]).unwrap().unwrap();
+        let resolved_interactive = resolve_interactive_startup(&interactive_no_cli, &disk_capped);
+        assert_eq!(
+            resolved_interactive.effective.max_fps,
+            MaxFps::from_option(Some(90))
+        );
+        assert!(limiter_eq(
+            &resolved_interactive
+                .effective
+                .max_fps
+                .to_framepace_limiter(),
+            &Limiter::from_framerate(90.0)
+        ));
         for bench_flag in ["--bench-scene", "--bench-edit", "--bench-persist"] {
             let opts = parse_args_from([bench_flag]).unwrap().unwrap();
             assert_eq!(opts.max_fps, None);

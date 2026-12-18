@@ -965,6 +965,65 @@ pub struct SettingsPlugin {
     pub saves_root: PathBuf,
 }
 
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GraphicsSettingIntentStep;
+
+/// 在首个 `Update` 运行前，按 ECS 资源访问元数据把所有只读消费 `FramepaceSettings` 的
+/// `Update` 系统（即 `bevy_framepace` 内部私有同步系统）严格排在 `GraphicsSettingIntentStep` 之后，
+/// 确保切档当帧即可同步到渲染线程的代理配置与帧时间上限，不依赖 `debug` 特性下的系统名。
+fn order_framepace_readers_after_settings_intents(world: &mut World) {
+    use bevy::ecs::schedule::{InternedSystemSet, NodeId};
+    use bevy::ecs::system::SystemAccess;
+
+    let Some(framepace_id) = world.component_id::<FramepaceSettings>() else {
+        return;
+    };
+
+    let _ = world.try_schedule_scope(Update, |world, update| {
+        if update.initialize(world).is_err() {
+            return;
+        }
+        let intent_set = GraphicsSettingIntentStep.intern();
+        let intent_node = update
+            .graph()
+            .system_sets
+            .get_key(intent_set)
+            .map(NodeId::Set);
+
+        let reader_sets: Vec<InternedSystemSet> = update
+            .systems_with_access()
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter(|(_, swa)| match swa.access() {
+                SystemAccess::Shared(access) => {
+                    let combined = access.combined_access();
+                    combined.has_read(framepace_id) && !combined.has_write(framepace_id)
+                }
+                _ => false,
+            })
+            .flat_map(|(_, swa)| swa.system().default_system_sets())
+            .filter(|fp_set| {
+                let Some(src) = intent_node else {
+                    return true;
+                };
+                let Some(dst_key) = update.graph().system_sets.get_key(*fp_set) else {
+                    return true;
+                };
+                !update
+                    .graph()
+                    .dependency()
+                    .graph()
+                    .contains_edge(src, NodeId::Set(dst_key))
+            })
+            .collect();
+
+        for fp_set in reader_sets {
+            update.configure_sets(GraphicsSettingIntentStep.before(fp_set));
+        }
+    });
+}
+
 impl Plugin for SettingsPlugin {
     fn build(&self, app: &mut App) {
         let state = match &self.persisted {
@@ -982,6 +1041,8 @@ impl Plugin for SettingsPlugin {
                 (
                     apply_initial_window_settings,
                     sync_initial_framepace_settings,
+                    order_framepace_readers_after_settings_intents
+                        .after(sync_initial_framepace_settings),
                     sync_adaptive_ui_scale.after(apply_initial_window_settings),
                 )
                     .before(CameraPostStartupSync),
@@ -1001,6 +1062,7 @@ impl Plugin for SettingsPlugin {
                         .after(track_windowed_resize),
                     apply_graphics_setting_intents
                         .in_set(ClientStep::Menu)
+                        .in_set(GraphicsSettingIntentStep)
                         .after(MenuStep::HandleMenu)
                         .before(MenuStep::Sync),
                 ),
@@ -1913,6 +1975,132 @@ mod tests {
         assert_eq!(
             UserSettings::load_or_default(&dir.0).max_fps,
             MaxFps::UNLIMITED
+        );
+    }
+
+    #[test]
+    fn framepace_update_systems_strictly_follow_graphics_setting_intents_same_frame() {
+        use bevy::app::SubApp;
+        use bevy::ecs::schedule::NodeId;
+        use bevy::ecs::system::SystemAccess;
+        use bevy::render::RenderApp;
+        use bevy_framepace::{FramepacePlugin, FrametimeLimit};
+
+        #[derive(Resource, Default)]
+        struct TriggerCycleMaxFps(bool);
+
+        fn submit_cycle_in_menu_handle(
+            mut trigger: ResMut<TriggerCycleMaxFps>,
+            mut settings: ResMut<SettingsState>,
+        ) {
+            if std::mem::take(&mut trigger.0) {
+                settings.submit_graphics_intent(GraphicsSettingIntent::CycleMaxFps);
+            }
+        }
+
+        let dir = TempSettingsDir::new("framepace_order");
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>();
+        app.init_resource::<TriggerCycleMaxFps>();
+        app.insert_sub_app(RenderApp, SubApp::new());
+
+        // 故意先挂 SettingsPlugin 再挂 FramepacePlugin，验证任意插件顺序下仍建立严格 Update 依赖边。
+        app.add_plugins(SettingsPlugin {
+            initial: UserSettings::default(),
+            persisted: None,
+            cli_overrides: CliOverrideFlags::default(),
+            saves_root: dir.0.clone(),
+        });
+        app.add_plugins(FramepacePlugin);
+        app.add_systems(
+            Update,
+            submit_cycle_in_menu_handle.in_set(MenuStep::HandleMenu),
+        );
+
+        app.update();
+
+        // 1. 显式核验 Update 调度图存在 GraphicsSettingIntentStep -> 全部 FramepaceSettings 只读消费系统
+        // （update_proxy_resources 与 get_display_refresh_rate）的严格依赖边。
+        {
+            let framepace_id = app
+                .world()
+                .component_id::<FramepaceSettings>()
+                .expect("FramepaceSettings registered");
+            let update = app.get_schedule(Update).expect("Update schedule");
+            let intent_node = NodeId::Set(
+                update
+                    .graph()
+                    .system_sets
+                    .get_key(GraphicsSettingIntentStep.intern())
+                    .expect("GraphicsSettingIntentStep in Update"),
+            );
+            let fp_reader_sets: Vec<_> = update
+                .systems_with_access()
+                .expect("Update schedule should be initialized after app.update()")
+                .filter(|(_, swa)| match swa.access() {
+                    SystemAccess::Shared(access) => {
+                        let combined = access.combined_access();
+                        combined.has_read(framepace_id) && !combined.has_write(framepace_id)
+                    }
+                    _ => false,
+                })
+                .flat_map(|(_, swa)| swa.system().default_system_sets())
+                .collect();
+            assert_eq!(
+                fp_reader_sets.len(),
+                2,
+                "FramepacePlugin should register 2 read-only Update consumers (update_proxy_resources + get_display_refresh_rate)"
+            );
+            for fp_set in fp_reader_sets {
+                let fp_set_key = update
+                    .graph()
+                    .system_sets
+                    .get_key(fp_set)
+                    .expect("SystemTypeSet for bevy_framepace consumer");
+                assert!(
+                    update
+                        .graph()
+                        .dependency()
+                        .graph()
+                        .contains_edge(intent_node, NodeId::Set(fp_set_key)),
+                    "missing Update dependency GraphicsSettingIntentStep -> FramepaceSettings reader"
+                );
+            }
+        }
+
+        // 初始 Unlimited -> Limiter::Off，FrametimeLimit 尚未写入。
+        assert!(matches!(
+            app.world().resource::<FramepaceSettings>().limiter,
+            Limiter::Off
+        ));
+        assert_eq!(
+            *app.world().resource::<FrametimeLimit>().0.lock().unwrap(),
+            Duration::ZERO
+        );
+
+        // 2. 在 MenuStep::HandleMenu 当帧提交 CycleMaxFps（Unlimited -> 60 FPS）：
+        // 同一 app.update() 内 bevy_framepace::get_display_refresh_rate 必须同帧读到新 Limiter 并更新 FrametimeLimit。
+        app.world_mut().resource_mut::<TriggerCycleMaxFps>().0 = true;
+        app.update();
+        assert!(limiter_eq(
+            &app.world().resource::<FramepaceSettings>().limiter,
+            &Limiter::from_framerate(60.0)
+        ));
+        assert_eq!(
+            *app.world().resource::<FrametimeLimit>().0.lock().unwrap(),
+            Duration::from_secs_f64(1.0 / 60.0)
+        );
+
+        // 3. 再次当帧切档（60 -> 90 FPS）：同一 app.update() 内 FrametimeLimit 立即同步到 1/90s。
+        app.world_mut().resource_mut::<TriggerCycleMaxFps>().0 = true;
+        app.update();
+        assert!(limiter_eq(
+            &app.world().resource::<FramepaceSettings>().limiter,
+            &Limiter::from_framerate(90.0)
+        ));
+        assert_eq!(
+            *app.world().resource::<FrametimeLimit>().0.lock().unwrap(),
+            Duration::from_secs_f64(1.0 / 90.0)
         );
     }
 }
