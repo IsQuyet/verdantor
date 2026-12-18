@@ -339,13 +339,18 @@ impl GpuMeshLru {
             .is_some_and(|e| e.chunk.entity == entity)
     }
 
-    fn park(&mut self, coord: LodCoord, chunk: InstalledChunk, evicted: &mut Vec<InstalledChunk>) {
+    fn park(
+        &mut self,
+        coord: LodCoord,
+        chunk: InstalledChunk,
+        evicted: &mut Vec<(LodCoord, InstalledChunk)>,
+    ) {
         self.clock = self.clock.wrapping_add(1);
         let stamp = self.clock;
         let bytes = chunk.gpu_bytes;
         if let Some(prev) = self.entries.insert(coord, GpuLruEntry { chunk, stamp }) {
             self.total_bytes -= prev.chunk.gpu_bytes;
-            evicted.push(prev.chunk);
+            evicted.push((coord, prev.chunk));
         }
         self.total_bytes += bytes;
         self.order.push_back((coord, stamp));
@@ -356,7 +361,7 @@ impl GpuMeshLru {
         &mut self,
         coord: LodCoord,
         incoming: &Arc<SurfaceGeometry>,
-        evicted: &mut Vec<InstalledChunk>,
+        evicted: &mut Vec<(LodCoord, InstalledChunk)>,
     ) -> Option<InstalledChunk> {
         let entry = self.entries.remove(&coord)?;
         self.total_bytes -= entry.chunk.gpu_bytes;
@@ -368,7 +373,7 @@ impl GpuMeshLru {
         {
             Some(entry.chunk)
         } else {
-            evicted.push(entry.chunk);
+            evicted.push((coord, entry.chunk));
             None
         }
     }
@@ -379,7 +384,11 @@ impl GpuMeshLru {
         Some(entry.chunk)
     }
 
-    fn sweep_dead_front(&mut self, max_steps: usize, evicted: &mut Vec<InstalledChunk>) {
+    fn sweep_dead_front(
+        &mut self,
+        max_steps: usize,
+        evicted: &mut Vec<(LodCoord, InstalledChunk)>,
+    ) {
         let mut steps = 0_usize;
         while steps < max_steps {
             let Some(&(coord, stamp)) = self.order.front() else {
@@ -399,7 +408,7 @@ impl GpuMeshLru {
                 self.order.pop_front();
                 if let Some(removed) = self.entries.remove(&coord) {
                     self.total_bytes -= removed.chunk.gpu_bytes;
-                    evicted.push(removed.chunk);
+                    evicted.push((coord, removed.chunk));
                 }
                 steps += 1;
                 continue;
@@ -413,7 +422,7 @@ impl GpuMeshLru {
         }
     }
 
-    fn evict_over_budget(&mut self, evicted: &mut Vec<InstalledChunk>) {
+    fn evict_over_budget(&mut self, evicted: &mut Vec<(LodCoord, InstalledChunk)>) {
         while self.entries.len() > GPU_LRU_MAX_ENTRIES || self.total_bytes > GPU_LRU_MAX_BYTES {
             let Some((coord, stamp)) = self.order.pop_front() else {
                 break;
@@ -422,7 +431,7 @@ impl GpuMeshLru {
                 && let Some(removed) = self.entries.remove(&coord)
             {
                 self.total_bytes -= removed.chunk.gpu_bytes;
-                evicted.push(removed.chunk);
+                evicted.push((coord, removed.chunk));
             }
         }
     }
@@ -444,9 +453,15 @@ const fn chunk_casts_shadow(has_skylight: bool) -> bool {
 }
 
 struct PendingDespawn {
+    coord: LodCoord,
     entity: Entity,
     mesh: Handle<Mesh>,
     gpu_bytes: usize,
+}
+
+#[inline]
+fn lod_overlaps(a: LodCoord, b: LodCoord) -> bool {
+    a == b || (a.level < b.level && a.has_ancestor(b)) || (b.level < a.level && b.has_ancestor(a))
 }
 
 struct PackDone {
@@ -1145,8 +1160,8 @@ impl WorldSyncState {
                     let hit = self
                         .gpu_lru
                         .try_take_matching(coord, &geometry, &mut evicted);
-                    for old in evicted {
-                        self.push_raw_pending_despawn(old);
+                    for (ev_coord, old) in evicted {
+                        self.push_raw_pending_despawn(ev_coord, old);
                     }
                     if let Some(chunk) = hit {
                         self.insert_pending_install(coord, PendingInstallItem::Restored(chunk));
@@ -1259,7 +1274,7 @@ impl WorldSyncState {
         self.remove_pending_pack(coord);
         self.remove_in_flight_pack(coord);
         if let Some(PendingInstallItem::Restored(chunk)) = self.remove_pending_install(coord) {
-            self.push_raw_pending_despawn(chunk);
+            self.push_raw_pending_despawn(coord, chunk);
         }
     }
 
@@ -1295,17 +1310,17 @@ impl WorldSyncState {
             let mut evicted = Vec::new();
             self.gpu_lru.park(coord, chunk, &mut evicted);
             self.pending_hide.push((coord, entity));
-            for old in evicted {
-                self.push_raw_pending_despawn(old);
+            for (ev_coord, old) in evicted {
+                self.push_raw_pending_despawn(ev_coord, old);
             }
         } else {
-            self.push_raw_pending_despawn(chunk);
+            self.push_raw_pending_despawn(coord, chunk);
         }
     }
 
     fn evict_gpu_lru_to_despawn(&mut self, coord: LodCoord) {
         if let Some(old) = self.gpu_lru.remove(coord) {
-            self.push_raw_pending_despawn(old);
+            self.push_raw_pending_despawn(coord, old);
         }
     }
 
@@ -1315,10 +1330,47 @@ impl WorldSyncState {
         meshes: &mut Assets<Mesh>,
         coord: LodCoord,
     ) {
+        self.pending_hide.retain(|&(c, _)| c != coord);
         if let Some(old) = self.gpu_lru.remove(coord) {
             commands.entity(old.entity).despawn();
             self.resident_gpu_bytes -= old.gpu_bytes;
             meshes.remove(&old.mesh);
+        }
+    }
+
+    fn flush_overlapping_pending_retirements(
+        &mut self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        coord: LodCoord,
+    ) {
+        if !self.pending_hide.is_empty() {
+            let mut idx = 0;
+            while idx < self.pending_hide.len() {
+                if lod_overlaps(self.pending_hide[idx].0, coord) {
+                    let (hidden_coord, entity) = self.pending_hide.swap_remove(idx);
+                    if self.gpu_lru.contains_entity(hidden_coord, entity) {
+                        commands.entity(entity).insert(Visibility::Hidden);
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        if !self.pending_despawn.is_empty() {
+            let len = self.pending_despawn.len();
+            for _ in 0..len {
+                let Some(old) = self.pending_despawn.pop_front() else {
+                    break;
+                };
+                if lod_overlaps(old.coord, coord) {
+                    commands.entity(old.entity).despawn();
+                    self.resident_gpu_bytes -= old.gpu_bytes;
+                    meshes.remove(&old.mesh);
+                } else {
+                    self.pending_despawn.push_back(old);
+                }
+            }
         }
     }
 
@@ -1335,8 +1387,8 @@ impl WorldSyncState {
         }
         let mut dead = Vec::new();
         self.gpu_lru.sweep_dead_front(4, &mut dead);
-        for old in dead {
-            self.push_raw_pending_despawn(old);
+        for (dead_coord, old) in dead {
+            self.push_raw_pending_despawn(dead_coord, old);
         }
 
         // 先分帧释放离开视距的旧网格，让 GPU SlabAllocator 优先复用空闲槽位，同时严控主线程帧时间。
@@ -1486,6 +1538,7 @@ impl WorldSyncState {
                 if let Some(prev) = self.remove_superseded(coord) {
                     self.despawn_chunk_immediately(commands, meshes, coord, prev);
                 }
+                self.flush_overlapping_pending_retirements(commands, meshes, coord);
                 let level = coord.level;
                 let translation = Vec3::new(
                     ((coord.coord.x << level) - anchor.x) as f32 * CHUNK_SIZE_METERS,
@@ -1525,6 +1578,7 @@ impl WorldSyncState {
         if let Some(prev) = self.remove_superseded(coord) {
             self.despawn_chunk_immediately(commands, meshes, coord, prev);
         }
+        self.flush_overlapping_pending_retirements(commands, meshes, coord);
 
         let level = coord.level;
         let translation = Vec3::new(
@@ -1724,8 +1778,8 @@ impl WorldSyncState {
                     commands.entity(old.entity).insert(Visibility::Hidden);
                     let mut evicted = Vec::new();
                     self.gpu_lru.park(s, old, &mut evicted);
-                    for ev in evicted {
-                        self.push_raw_pending_despawn(ev);
+                    for (ev_coord, ev) in evicted {
+                        self.push_raw_pending_despawn(ev_coord, ev);
                     }
                 } else {
                     self.despawn_chunk_immediately(commands, meshes, s, old);
@@ -1749,6 +1803,7 @@ impl WorldSyncState {
         source_geom: Weak<SurfaceGeometry>,
     ) {
         if let Some(mut prev) = self.installed.remove(&coord) {
+            self.flush_overlapping_pending_retirements(commands, meshes, coord);
             self.subtract_installed_stats(coord, &prev);
             meshes.remove(&prev.mesh);
             let handle = meshes.add(packed.mesh);
@@ -1806,11 +1861,12 @@ impl WorldSyncState {
 
     fn push_pending_despawn(&mut self, coord: LodCoord, prev: InstalledChunk) {
         self.subtract_installed_stats(coord, &prev);
-        self.push_raw_pending_despawn(prev);
+        self.push_raw_pending_despawn(coord, prev);
     }
 
-    fn push_raw_pending_despawn(&mut self, prev: InstalledChunk) {
+    fn push_raw_pending_despawn(&mut self, coord: LodCoord, prev: InstalledChunk) {
         self.pending_despawn.push_back(PendingDespawn {
+            coord,
             entity: prev.entity,
             mesh: prev.mesh,
             gpu_bytes: prev.gpu_bytes,
@@ -1857,7 +1913,7 @@ impl WorldSyncState {
     fn insert_pending_install(&mut self, coord: LodCoord, item: PendingInstallItem) {
         if let Some(prev) = self.pending_install.insert(coord, item) {
             if let PendingInstallItem::Restored(chunk) = prev {
-                self.push_raw_pending_despawn(chunk);
+                self.push_raw_pending_despawn(coord, chunk);
             }
         } else {
             self.adjust_pending_subtree(coord, 1, true);
@@ -3526,14 +3582,14 @@ mod tests {
         );
         let coarse_l0_count = sync.installed_by_level[0];
 
-        // 2. 切入近距触发连续 L1 -> L0 细化，并在打包交错途中对细化子块执行即时本地编辑。
+        // 2. 切入近距触发连续 L1 -> L0 细化，并在打包交错途中对已交付 L0 块执行即时本地编辑。
         let fine_view = LodViewParams {
             camera_pos: [40.0, 16.0, 8.0],
             min_l0_radius_m: 48.0,
             ..coarse_view
         };
         streamer.update_view(fine_view);
-        let edited_lod = LodCoord::l0(ChunkCoord::new(2, 0, 0));
+        let edited_lod = LodCoord::l0(ChunkCoord::new(0, 0, 0));
         let mut edited_arc: Option<Arc<SurfaceGeometry>> = None;
         for _ in 0..200 {
             events.clear();
@@ -3558,8 +3614,11 @@ mod tests {
                 }
             }
 
-            if edited_arc.is_none() && streamer.chunk(edited_lod.coord).is_some() {
-                let outcome = streamer.edit_block([2 * 32 + 4, 16, 4], brick);
+            if edited_arc.is_none()
+                && sync.installed.contains_key(&edited_lod)
+                && streamer.chunk(edited_lod.coord).is_some()
+            {
+                let outcome = streamer.edit_block([4, 16, 4], brick);
                 assert_eq!(outcome.modified_voxels, 1);
                 edited_arc = outcome
                     .updated_meshes
@@ -3641,7 +3700,7 @@ mod tests {
             Arc::ptr_eq(&installed_edited, collider_edited),
             "收敛后客户端与服务端共享几何必须严格一致（无陈旧网格覆写）"
         );
-        let edited_lp = voxel::LocalPos::from_world_voxel(2 * 32 + 4, 16, 4);
+        let edited_lp = voxel::LocalPos::from_world_voxel(4, 16, 4);
         assert_eq!(
             streamer
                 .chunk(edited_lod.coord)
@@ -3650,5 +3709,378 @@ mod tests {
                 .block,
             brick
         );
+    }
+
+    fn assert_ecs_visible_no_overlap_and_bytes_conserved(world: &mut World, sync: &WorldSyncState) {
+        use crate::mesh_pack::mesh_gpu_bytes;
+
+        let mut entity_coords: HashMap<Entity, LodCoord> = HashMap::new();
+        for (&coord, chunk) in &sync.installed {
+            entity_coords.insert(chunk.entity, coord);
+        }
+        for (&coord, chunk) in &sync.superseded {
+            entity_coords.insert(chunk.entity, coord);
+        }
+        for (&coord, entry) in &sync.gpu_lru.entries {
+            entity_coords.insert(entry.chunk.entity, coord);
+        }
+        for old in &sync.pending_despawn {
+            entity_coords.insert(old.entity, old.coord);
+        }
+
+        let mut q =
+            world.query_filtered::<(Entity, Option<&Visibility>, &Mesh3d), With<TerrainChunk>>();
+        let mut visible_coords = Vec::new();
+        let mut live_mesh_ids = Vec::new();
+        for (entity, vis, mesh3d) in q.iter(world) {
+            live_mesh_ids.push(mesh3d.0.id());
+            if !matches!(vis, Some(Visibility::Hidden)) {
+                let coord = *entity_coords
+                    .get(&entity)
+                    .expect("可见 TerrainChunk 必须可追溯到 WorldSyncState 协调节点");
+                visible_coords.push(coord);
+            }
+        }
+        for (i, &a) in visible_coords.iter().enumerate() {
+            for &b in &visible_coords[i + 1..] {
+                assert!(
+                    !lod_overlaps(a, b),
+                    "ECS 同帧可见实体出现重叠: a={a:?}, b={b:?}"
+                );
+            }
+        }
+
+        let meshes = world.resource::<Assets<Mesh>>();
+        let live_bytes: usize = live_mesh_ids
+            .into_iter()
+            .map(|id| mesh_gpu_bytes(meshes.get(id).expect("live mesh asset")))
+            .sum();
+        assert_eq!(sync.resident_gpu_bytes(), live_bytes);
+    }
+
+    #[test]
+    fn staged_edit_before_siblings_ready_defers_delivery_without_overlap_while_parent_pending_install()
+     {
+        let content = ContentRegistry::builtin_core_arc();
+        let brick = content.block_id_by_name("core:brick").unwrap();
+        let mut world = World::new();
+        world.insert_resource(Assets::<Mesh>::default());
+        let mat = SharedTerrainMaterial(Handle::default());
+        let mut sync = WorldSyncState::new(false);
+        let mut streamer = WorldStreamer::new(
+            TerrainGenerator::new(TerrainConfig::default()),
+            StreamerConfig {
+                max_in_flight_gen: 16,
+                max_in_flight_mesh: 16,
+                unload_hysteresis: 0,
+                max_lod: 1,
+            },
+        )
+        .with_content(Arc::clone(&content));
+
+        let anc = LodCoord::new(1, ChunkCoord::new(1, 0, 0));
+        let coarse_view = LodViewParams {
+            camera_pos: [8.0, 16.0, 8.0],
+            camera_forward: [0.0, 0.0, -1.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 45.0,
+            max_lod: 1,
+            min_l0_radius_m: 16.0,
+            quality: LodQuality::Low,
+            root_radius: 2,
+        };
+        streamer.update_view(coarse_view);
+        let mut events = Vec::new();
+        streamer.wait_until_idle(&mut events);
+        for ev in events.drain(..) {
+            sync.apply_world_event(ev);
+        }
+        let mut ticket = 1_u64;
+        while let Some((&coord, _)) = sync.pending_pack.iter().next() {
+            let geom = sync.remove_pending_pack(coord).unwrap();
+            let packed = pack_with_tls(&geom);
+            sync.insert_in_flight_pack(coord, ticket);
+            sync.apply_pack_done(PackDone {
+                coord,
+                ticket,
+                packed,
+                source_geom: Arc::downgrade(&geom),
+            });
+            ticket += 1;
+        }
+        // 故意先让父块 anc 滞留在客户端 pending_install（尚未安装到 ECS）。
+        assert!(sync.pending_install.contains_key(&anc));
+
+        let fine_view = LodViewParams {
+            camera_pos: [40.0, 16.0, 8.0],
+            min_l0_radius_m: 48.0,
+            ..coarse_view
+        };
+        streamer.set_in_flight_limits(1, 0);
+        streamer.update_view(fine_view);
+
+        // 在兄弟尚未齐备时编辑子块：updated_meshes 不得提前返回暂存子块，也不得抢装造成重叠。
+        let target_lod = LodCoord::l0(ChunkCoord::new(2, 0, 0));
+        let outcome = streamer.edit_block([2 * 32 + 4, 16, 4], brick);
+        assert_eq!(outcome.modified_voxels, 1);
+        assert!(
+            outcome.updated_meshes.is_empty(),
+            "兄弟未齐时暂存子块绝不能通过 updated_meshes 提前交付"
+        );
+        {
+            let mut state: SystemState<(Commands, ResMut<Assets<Mesh>>)> =
+                SystemState::new(&mut world);
+            let (mut commands, mut meshes) = state.get_mut(&mut world).unwrap();
+            sync.apply_edit_meshes_immediately(
+                &mut streamer,
+                &outcome.updated_meshes,
+                &mut commands,
+                &mut meshes,
+                &mat,
+                ChunkCoord::default(),
+            );
+            state.apply(&mut world);
+        }
+        assert!(!sync.installed.contains_key(&target_lod));
+        step_ecs(&mut world, &mut sync, &mat);
+        assert_ecs_visible_no_overlap_and_bytes_conserved(&mut world, &sync);
+
+        // 放开流式上限补齐剩余兄弟：target_lod 只通过 poll() 唯一交付一次且全程逐帧零重叠。
+        streamer.set_in_flight_limits(16, 16);
+        let mut target_mesh_ready_count = 0_usize;
+        for _ in 0..200 {
+            events.clear();
+            streamer.poll_with_budget(&mut events, None);
+            for ev in events.drain(..) {
+                if matches!(ev, WorldEvent::MeshReady { coord, .. } if coord == target_lod) {
+                    target_mesh_ready_count += 1;
+                }
+                sync.apply_world_event(ev);
+            }
+            while let Some((&coord, _)) = sync.pending_pack.iter().next() {
+                let geom = sync.remove_pending_pack(coord).unwrap();
+                let packed = pack_with_tls(&geom);
+                sync.insert_in_flight_pack(coord, ticket);
+                sync.apply_pack_done(PackDone {
+                    coord,
+                    ticket,
+                    packed,
+                    source_geom: Arc::downgrade(&geom),
+                });
+                ticket += 1;
+            }
+            step_ecs(&mut world, &mut sync, &mat);
+            assert_ecs_visible_no_overlap_and_bytes_conserved(&mut world, &sync);
+            sync.streamer_idle = streamer.is_idle();
+            if sync.is_settled() {
+                break;
+            }
+            if !streamer.is_idle() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(sync.is_settled());
+        assert_eq!(
+            target_mesh_ready_count, 1,
+            "暂存子块释放后必须仅交付唯一一次 MeshReady"
+        );
+        assert!(!sync.installed.contains_key(&anc));
+        assert!(sync.installed.contains_key(&target_lod));
+    }
+
+    #[test]
+    fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent_same_frame() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let content = ContentRegistry::builtin_core_arc();
+        let brick = content.block_id_by_name("core:brick").unwrap();
+        let target_c0 = ChunkCoord::new(2, 2, 0);
+        let target_lod = LodCoord::l0(target_c0);
+        let anc = LodCoord::new(1, ChunkCoord::new(1, 1, 0));
+
+        for (round, keep_parent_arc) in [true, false].into_iter().enumerate() {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = TempDirGuard(std::env::temp_dir().join(format!(
+                "verdantor_seven_empty_siblings_{}_{}_{nanos}",
+                std::process::id(),
+                round
+            )));
+            std::fs::create_dir_all(&dir.0).unwrap();
+
+            let generator = TerrainGenerator::new(TerrainConfig::default());
+            let storage = Arc::new(WorldStorage::open(&dir.0, generator.config().seed).unwrap());
+            let mut seed_chunk = generator.generate_chunk(target_c0);
+            let lp = voxel::LocalPos::from_world_voxel(2 * 32 + 4, 2 * 32 + 4, 4);
+            let mut editor = seed_chunk.edit();
+            editor.set_block(lp.index(), brick);
+            seed_chunk = editor.finish();
+            storage.mark_dirty(target_c0, Arc::new(seed_chunk));
+            storage.flush().unwrap();
+
+            let mut world = World::new();
+            world.insert_resource(Assets::<Mesh>::default());
+            let mat = SharedTerrainMaterial(Handle::default());
+            let mut sync = WorldSyncState::new(false);
+            let mut streamer = WorldStreamer::with_storage(
+                generator,
+                StreamerConfig {
+                    max_in_flight_gen: 16,
+                    max_in_flight_mesh: 16,
+                    unload_hysteresis: 0,
+                    max_lod: 1,
+                },
+                Arc::clone(&storage),
+            )
+            .with_content(Arc::clone(&content));
+
+            // 1. 直接在粗视距加载：anc 作为非空 L1 交付并安装到客户端，且不提前生成任何 L0 块。
+            let coarse_view = LodViewParams {
+                camera_pos: [8.0, 40.0, 8.0],
+                camera_forward: [0.0, 0.0, -1.0],
+                fov_y_rad: std::f32::consts::FRAC_PI_4,
+                viewport_height_px: 1.0,
+                max_lod: 1,
+                min_l0_radius_m: 0.0,
+                quality: LodQuality::Low,
+                root_radius: 2,
+            };
+            streamer.update_view(coarse_view);
+            let mut ev = Vec::new();
+            streamer.wait_until_idle(&mut ev);
+            let mut anc_arc = None;
+            for e in ev.drain(..) {
+                if let WorldEvent::MeshReady {
+                    coord,
+                    ref geometry,
+                } = e
+                    && coord == anc
+                {
+                    anc_arc = Some(Arc::clone(geometry));
+                }
+                sync.apply_world_event(e);
+            }
+            let anc_arc = anc_arc.expect("粗视距下应交付非空 L1 父块");
+            assert!(!anc_arc.is_empty());
+            let mut ticket = 1_u64;
+            while let Some((&coord, _)) = sync.pending_pack.iter().next() {
+                let geom = sync.remove_pending_pack(coord).unwrap();
+                let packed = pack_with_tls(&geom);
+                sync.insert_in_flight_pack(coord, ticket);
+                sync.apply_pack_done(PackDone {
+                    coord,
+                    ticket,
+                    packed,
+                    source_geom: if coord == anc && !keep_parent_arc {
+                        Weak::new()
+                    } else {
+                        Arc::downgrade(&geom)
+                    },
+                });
+                ticket += 1;
+            }
+            while !sync.pending_install.is_empty() {
+                step_ecs(&mut world, &mut sync, &mat);
+            }
+            if !keep_parent_arc {
+                drop(anc_arc);
+            }
+            assert!(sync.installed.contains_key(&anc));
+
+            // 2. 切入细化视图并让 7 个空兄弟及其 26 邻域（dist_sq <= 9）先就绪短路进 staged_meshes，
+            //    而 target_c0=(2,2,0) 因邻块 (1,1,-1) (dist_sq = 12) 尚未生成而停留在 needs_mesh。
+            let fine_view = LodViewParams {
+                camera_pos: [56.0, 56.0, 24.0],
+                viewport_height_px: 45.0,
+                min_l0_radius_m: 64.0,
+                root_radius: 3,
+                ..coarse_view
+            };
+            streamer.set_in_flight_limits(1, 64);
+            streamer.update_view(fine_view);
+            let seven_siblings_meshed_ready = |s: &WorldStreamer| {
+                anc.children()
+                    .into_iter()
+                    .filter(|&c| c != target_lod)
+                    .all(|c| {
+                        for dz in -1_i64..=1 {
+                            for dy in -1_i64..=1 {
+                                for dx in -1_i64..=1 {
+                                    let nb = ChunkCoord::new(
+                                        c.coord.x + dx,
+                                        c.coord.y + dy,
+                                        c.coord.z + dz,
+                                    );
+                                    if s.chunk(nb).is_none() {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                        true
+                    })
+            };
+            while !seven_siblings_meshed_ready(&streamer) {
+                ev.clear();
+                streamer.poll_with_budget(&mut ev, None);
+                for e in ev.drain(..) {
+                    sync.apply_world_event(e);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // 等待已派发的 7 个空兄弟在 Rayon 构网完成并进入 staged_meshes，同时 (1,1,-1) (dist_sq=12) 仍未生成。
+            std::thread::sleep(Duration::from_millis(20));
+            ev.clear();
+            streamer.poll_with_budget(&mut ev, None);
+            for e in ev.drain(..) {
+                sync.apply_world_event(e);
+            }
+            assert!(streamer.chunk(ChunkCoord::new(1, 1, -1)).is_none());
+            assert!(streamer.chunk(target_c0).is_some());
+            // 模拟本帧 ClientStep::Stream 刚执行完毕（下一帧 Stream 尚未到来）。
+            step_ecs(&mut world, &mut sync, &mat);
+            assert!(
+                sync.installed.contains_key(&anc),
+                "编辑前父块 anc 仍应处于已安装可见态"
+            );
+
+            // 3. 同帧编辑唯一非空子块触发 release_refinement(anc)，并立即调用 apply_edit_meshes_immediately。
+            let outcome = streamer.edit_block([2 * 32 + 4, 2 * 32 + 8, 4], brick);
+            assert_eq!(outcome.modified_voxels, 1);
+            assert!(
+                outcome
+                    .updated_meshes
+                    .iter()
+                    .any(|(c, g)| *c == target_lod && !g.is_empty())
+            );
+            {
+                let mut state: SystemState<(Commands, ResMut<Assets<Mesh>>)> =
+                    SystemState::new(&mut world);
+                let (mut commands, mut meshes) = state.get_mut(&mut world).unwrap();
+                sync.apply_edit_meshes_immediately(
+                    &mut streamer,
+                    &outcome.updated_meshes,
+                    &mut commands,
+                    &mut meshes,
+                    &mat,
+                    ChunkCoord::default(),
+                );
+                state.apply(&mut world);
+            }
+
+            // 4. 严苛断言当帧（下帧 Stream 运行前）ECS 可见性绝无父子重叠，且字节守恒。
+            assert!(sync.installed.contains_key(&target_lod));
+            assert!(!sync.installed.contains_key(&anc));
+            assert_ecs_visible_no_overlap_and_bytes_conserved(&mut world, &sync);
+
+            streamer.shutdown_discard();
+            drop(storage);
+        }
     }
 }
