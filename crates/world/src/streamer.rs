@@ -2744,7 +2744,6 @@ mod tests {
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px: 45.0,
             max_lod: 1,
-            min_l0_radius_m: 16.0,
             quality: LodQuality::Low,
             root_radius: 2,
         };
@@ -2757,7 +2756,7 @@ mod tests {
 
         let fine_view = LodViewParams {
             camera_pos: [40.0, 16.0, 8.0],
-            min_l0_radius_m: 48.0,
+            viewport_height_px: 1440.0,
             ..coarse_view
         };
         streamer.update_view(fine_view);
