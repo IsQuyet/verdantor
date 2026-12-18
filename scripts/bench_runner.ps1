@@ -131,22 +131,26 @@ $psi.Arguments = ($escapedArgs -join " ")
 
 $proc = New-Object System.Diagnostics.Process
 $proc.StartInfo = $psi
-if (-not $proc.Start()) {
-    Write-ErrLine "Failed to start benchmark process: $resolvedBin"
-    exit 3
-}
+try {
+    if (-not $proc.Start()) {
+        Write-ErrLine "Failed to start benchmark process: $resolvedBin"
+        exit 3
+    }
 
-$timeoutMs = [int][Math]::Ceiling($TimeoutSecs * 1000.0)
-$finished = $proc.WaitForExit($timeoutMs)
-if (-not $finished) {
-    Write-ErrLine "Benchmark process hung past outer wall-clock timeout (${TimeoutSecs}s); killing PID $($proc.Id)"
-    try {
-        & taskkill /PID $proc.Id /T /F 2>$null | Out-Null
-    } catch {}
-    exit 124
-}
+    $timeoutMs = [int][Math]::Ceiling($TimeoutSecs * 1000.0)
+    $finished = $proc.WaitForExit($timeoutMs)
+    if (-not $finished) {
+        Write-ErrLine "Benchmark process hung past outer wall-clock timeout (${TimeoutSecs}s); killing PID $($proc.Id)"
+        try {
+            & taskkill /PID $proc.Id /T /F 2>$null | Out-Null
+        } catch {}
+        exit 124
+    }
 
-$childExit = $proc.ExitCode
+    $childExit = $proc.ExitCode
+} finally {
+    $proc.Dispose()
+}
 
 if (-not (Test-Path $reportPath) -or (Get-Item $reportPath).Length -eq 0) {
     Write-ErrLine "Missing or empty benchmark report artifact: $reportPath (child_exit=$childExit)"
