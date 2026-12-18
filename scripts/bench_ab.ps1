@@ -1,0 +1,730 @@
+<#
+.SYNOPSIS
+    Verdantor outer A/A noise calibration & interleaved AB/BA cold/hot pairing orchestrator (Windows PowerShell 5.1).
+#>
+param(
+    [ValidateSet("aa", "ab")]
+    [string]$Mode = "ab",
+
+    [ValidateSet("quick", "formal")]
+    [string]$Profile = "formal",
+
+    [string]$BinaryA = "",
+
+    [string]$BinaryB = "",
+
+    [int]$Rounds = 3,
+
+    [int]$Pairs = 2,
+
+    [ValidateSet("cold", "hot")]
+    [string]$ThermalMode = "cold",
+
+    [double]$CooldownSecs = 30.0,
+
+    [switch]$WarmupRound,
+
+    [double]$NoiseFloorMs = 0.0,
+
+    [string]$AaBaselineToml = "",
+
+    [double]$TargetDeltaMs = 0.3,
+
+    [string]$OutDir = "saves/benchmarks/ab",
+
+    [double]$TimeoutSecs = 0,
+
+    [string]$Resolution = "",
+
+    [string]$ExpectedRes = "",
+
+    [int]$LodMax = -1,
+
+    [string]$ProfileFeatures = "",
+
+    [string[]]$ExtraArgs = @(),
+
+    [string[]]$ReplayTomls = @(),
+
+    [string[]]$ReplayLabels = @()
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$Inv = [System.Globalization.CultureInfo]::InvariantCulture
+
+function Write-ErrLine([string]$Msg) {
+    [Console]::Error.WriteLine("[bench_ab] ERROR: $Msg")
+}
+
+function Parse-InvDouble([string]$Text) {
+    $v = 0.0
+    if ([double]::TryParse($Text.Trim(), [System.Globalization.NumberStyles]::Float, $Inv, [ref]$v)) {
+        if (-not [double]::IsNaN($v) -and -not [double]::IsInfinity($v)) {
+            return $v
+        }
+    }
+    return $null
+}
+
+function Fmt-Num($Val, [int]$Digits = 4) {
+    if ($null -eq $Val) { return "MISSING" }
+    $d = [double]$Val
+    if ([double]::IsNaN($d) -or [double]::IsInfinity($d)) { return "MISSING" }
+    return $d.ToString("F$Digits", $Inv)
+}
+
+function Fmt-CsvNum($Val, [int]$Digits = 4) {
+    if ($null -eq $Val) { return "" }
+    $d = [double]$Val
+    if ([double]::IsNaN($d) -or [double]::IsInfinity($d)) { return "" }
+    return $d.ToString("F$Digits", $Inv)
+}
+
+function Fmt-TomlStr([string]$Text) {
+    if ($null -eq $Text) { return '""' }
+    $esc = $Text.Replace('\', '\\').Replace('"', '\"')
+    return '"' + $esc + '"'
+}
+
+function Parse-FlatToml([string]$Path) {
+    $map = @{}
+    $section = ""
+    $lines = Get-Content -Path $Path -Encoding UTF8
+    foreach ($rawLine in $lines) {
+        $line = $rawLine.Trim()
+        if ([string]::IsNullOrWhiteSpace($line) -or $line.StartsWith("#")) {
+            continue
+        }
+        if ($line.StartsWith("[[") -and $line.EndsWith("]]")) {
+            $section = $line.Substring(2, $line.Length - 4).Trim()
+            continue
+        }
+        if ($line.StartsWith("[") -and $line.EndsWith("]")) {
+            $section = $line.Substring(1, $line.Length - 2).Trim()
+            continue
+        }
+        $eqIdx = $line.IndexOf("=")
+        if ($eqIdx -lt 1) {
+            continue
+        }
+        $key = $line.Substring(0, $eqIdx).Trim()
+        $valRaw = $line.Substring($eqIdx + 1).Trim()
+        $fullKey = if ($section) { "$section.$key" } else { $key }
+
+        if ($valRaw.StartsWith('"') -and $valRaw.EndsWith('"') -and $valRaw.Length -ge 2) {
+            $unq = $valRaw.Substring(1, $valRaw.Length - 2).Replace('\"', '"').Replace('\\', '\')
+            $map[$fullKey] = $unq
+        } elseif ($valRaw -eq "true") {
+            $map[$fullKey] = $true
+        } elseif ($valRaw -eq "false") {
+            $map[$fullKey] = $false
+        } else {
+            $num = Parse-InvDouble $valRaw
+            if ($null -ne $num) {
+                $map[$fullKey] = $num
+            } else {
+                $map[$fullKey] = $valRaw
+            }
+        }
+    }
+    return $map
+}
+
+function Get-TomlVal($Map, [string]$Key, $Default = $null) {
+    if ($Map.ContainsKey($Key)) { return $Map[$Key] }
+    return $Default
+}
+
+function Compute-SummaryFromSamples([double[]]$Samples) {
+    if ($null -eq $Samples -or $Samples.Count -eq 0) {
+        return $null
+    }
+    $sorted = @($Samples | Sort-Object)
+    $n = $sorted.Count
+    $p50Idx = [Math]::Max(0, [int][Math]::Ceiling($n * 50 / 100.0) - 1)
+    $p95Idx = [Math]::Max(0, [int][Math]::Ceiling($n * 95 / 100.0) - 1)
+    $p99Idx = [Math]::Max(0, [int][Math]::Ceiling($n * 99 / 100.0) - 1)
+    $sum = 0.0
+    foreach ($x in $sorted) { $sum += $x }
+    return [pscustomobject]@{
+        samples = $n
+        mean_ms = ($sum / $n)
+        p50_ms  = $sorted[$p50Idx]
+        p95_ms  = $sorted[$p95Idx]
+        p99_ms  = $sorted[$p99Idx]
+        max_ms  = $sorted[$n - 1]
+    }
+}
+
+function Resolve-CsvPathForToml([string]$TomlPath, $TomlMap) {
+    $rawSpec = Get-TomlVal $TomlMap "raw_samples_path" ""
+    if (-not [string]::IsNullOrWhiteSpace("$rawSpec")) {
+        if (Test-Path "$rawSpec") {
+            return (Resolve-Path "$rawSpec").Path
+        }
+        $relCandidate = Join-Path (Split-Path -Parent $TomlPath) (Split-Path -Leaf "$rawSpec")
+        if (Test-Path $relCandidate) {
+            return (Resolve-Path $relCandidate).Path
+        }
+    }
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($TomlPath)
+    $sibling = Join-Path (Split-Path -Parent $TomlPath) "$stem.frames.csv"
+    if (Test-Path $sibling) {
+        return (Resolve-Path $sibling).Path
+    }
+    return $null
+}
+
+function Recompute-RoundMetrics([int]$RoundIdx, [int]$PairIdx, [string]$Label, [string]$TomlPath, [int]$RunnerExit) {
+    $record = [ordered]@{
+        round                       = $RoundIdx
+        pair                        = $PairIdx
+        label                       = $Label
+        thermal_mode                = $ThermalMode
+        runner_exit                 = $RunnerExit
+        report_path                 = $TomlPath
+        csv_path                    = ""
+        is_valid                    = $false
+        formal_acceptance_eligible  = $false
+        termination                 = "missing_artifact"
+        failure_codes               = ""
+        artifact_id                 = ""
+        steady_samples              = 0
+        steady_p50_ms               = $null
+        steady_p99_ms               = $null
+        moving_samples              = 0
+        moving_p50_ms               = $null
+        moving_p99_ms               = $null
+        steady_gpu_available        = $false
+        steady_gpu_missing_reason   = "missing_artifact"
+        steady_main_opaque_samples  = 0
+        steady_main_opaque_ms       = $null
+        steady_main_opaque_p95_ms   = $null
+        steady_main_opaque_mean_ms  = $null
+        steady_depth_prepass_ms     = $null
+        steady_shadow_pass_ms       = $null
+        steady_gpu_total_ms         = $null
+        moving_gpu_available        = $false
+        moving_gpu_missing_reason   = "missing_artifact"
+        moving_main_opaque_samples  = 0
+        moving_main_opaque_ms       = $null
+        moving_gpu_total_ms         = $null
+    }
+
+    if ([string]::IsNullOrWhiteSpace($TomlPath) -or -not (Test-Path $TomlPath)) {
+        return [pscustomobject]$record
+    }
+
+    $map = Parse-FlatToml $TomlPath
+    $record.is_valid = [bool](Get-TomlVal $map "validity.is_valid" $false)
+    $record.formal_acceptance_eligible = [bool](Get-TomlVal $map "validity.formal_acceptance_eligible" $false)
+    $record.termination = [string](Get-TomlVal $map "validity.termination" "unknown")
+    $record.failure_codes = [string](Get-TomlVal $map "validity.failure_codes" "[]")
+    $record.artifact_id = [string](Get-TomlVal $map "meta.runner.artifact_id" "")
+    if ($RunnerExit -ne 0) {
+        $record.is_valid = $false
+    }
+
+    $csvPath = Resolve-CsvPathForToml $TomlPath $map
+    if ($null -ne $csvPath -and (Test-Path $csvPath)) {
+        $record.csv_path = $csvPath
+        $steadyList = New-Object System.Collections.Generic.List[double]
+        $movingList = New-Object System.Collections.Generic.List[double]
+        $rows = Import-Csv -Path $csvPath
+        foreach ($row in $rows) {
+            $dt = Parse-InvDouble "$($row.dt_ms)"
+            if ($null -eq $dt) { continue }
+            if ($row.phase -eq "steady") {
+                $steadyList.Add($dt)
+            } elseif ($row.phase -eq "moving") {
+                $movingList.Add($dt)
+            }
+        }
+        $steadySum = Compute-SummaryFromSamples $steadyList.ToArray()
+        if ($null -ne $steadySum) {
+            $record.steady_samples = $steadySum.samples
+            $record.steady_p50_ms = $steadySum.p50_ms
+            $record.steady_p99_ms = $steadySum.p99_ms
+        } else {
+            $record.is_valid = $false
+        }
+        $movingSum = Compute-SummaryFromSamples $movingList.ToArray()
+        if ($null -ne $movingSum) {
+            $record.moving_samples = $movingSum.samples
+            $record.moving_p50_ms = $movingSum.p50_ms
+            $record.moving_p99_ms = $movingSum.p99_ms
+        } else {
+            $record.is_valid = $false
+        }
+    } else {
+        # Fallback only if raw CSV is absent; still marks invalid so raw CSV tampering/loss is never masked.
+        $record.is_valid = $false
+        $record.steady_p50_ms = Get-TomlVal $map "steady.frame_time_ms.p50_ms" $null
+        $record.steady_p99_ms = Get-TomlVal $map "steady.frame_time_ms.p99_ms" $null
+        $record.moving_p50_ms = Get-TomlVal $map "moving.frame_time_ms.p50_ms" $null
+        $record.moving_p99_ms = Get-TomlVal $map "moving.frame_time_ms.p99_ms" $null
+    }
+
+    $record.steady_gpu_available = [bool](Get-TomlVal $map "steady.gpu_pass_ms.available" $false)
+    $record.steady_gpu_missing_reason = [string](Get-TomlVal $map "steady.gpu_pass_ms.missing_reason" "")
+    $record.steady_main_opaque_samples = [int](Get-TomlVal $map "steady.gpu_pass_ms.main_opaque_pass.samples" 0)
+    $record.steady_main_opaque_ms = Get-TomlVal $map "steady.gpu_pass_ms.main_opaque_pass.p50_ms" $null
+    $record.steady_main_opaque_p95_ms = Get-TomlVal $map "steady.gpu_pass_ms.main_opaque_pass.p95_ms" $null
+    $record.steady_main_opaque_mean_ms = Get-TomlVal $map "steady.gpu_pass_ms.main_opaque_pass.mean_ms" $null
+    $record.steady_depth_prepass_ms = Get-TomlVal $map "steady.gpu_pass_ms.depth_prepass.p50_ms" $null
+    $record.steady_shadow_pass_ms = Get-TomlVal $map "steady.gpu_pass_ms.shadow_pass.p50_ms" $null
+    $record.steady_gpu_total_ms = Get-TomlVal $map "steady.gpu_pass_ms.gpu_total.p50_ms" $null
+
+    $record.moving_gpu_available = [bool](Get-TomlVal $map "moving.gpu_pass_ms.available" $false)
+    $record.moving_gpu_missing_reason = [string](Get-TomlVal $map "moving.gpu_pass_ms.missing_reason" "")
+    $record.moving_main_opaque_samples = [int](Get-TomlVal $map "moving.gpu_pass_ms.main_opaque_pass.samples" 0)
+    $record.moving_main_opaque_ms = Get-TomlVal $map "moving.gpu_pass_ms.main_opaque_pass.p50_ms" $null
+    $record.moving_gpu_total_ms = Get-TomlVal $map "moving.gpu_pass_ms.gpu_total.p50_ms" $null
+
+    return [pscustomobject]$record
+}
+
+function Invoke-SingleRunner([string]$BinaryPath, [string]$RoundOutDir) {
+    $runnerScript = Join-Path $PSScriptRoot "bench_runner.ps1"
+    New-Item -ItemType Directory -Path $RoundOutDir -Force | Out-Null
+    $invokeParams = @{
+        Profile = $Profile
+        Binary  = $BinaryPath
+        OutDir  = $RoundOutDir
+    }
+    if ($TimeoutSecs -gt 0) { $invokeParams["TimeoutSecs"] = $TimeoutSecs }
+    if (-not [string]::IsNullOrWhiteSpace($Resolution)) { $invokeParams["Resolution"] = $Resolution }
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedRes)) { $invokeParams["ExpectedRes"] = $ExpectedRes }
+    if ($LodMax -ge 0) { $invokeParams["LodMax"] = $LodMax }
+    if (-not [string]::IsNullOrWhiteSpace($ProfileFeatures)) { $invokeParams["ProfileFeatures"] = $ProfileFeatures }
+    if ($ExtraArgs.Count -gt 0) { $invokeParams["ExtraArgs"] = $ExtraArgs }
+
+    $prevErrPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $exitCode = 0
+    try {
+        $outputLines = @(& $runnerScript @invokeParams 2>&1)
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevErrPref
+    }
+
+    $reportPath = ""
+    foreach ($line in $outputLines) {
+        $txt = "$line"
+        Write-Host "  $txt"
+        if ($txt -match 'report=([^\s]+)') {
+            $reportPath = $Matches[1]
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($reportPath)) {
+        $found = @(Get-ChildItem -Path $RoundOutDir -Filter "bench-*.toml" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+        if ($found.Count -gt 0) {
+            $reportPath = $found[0].FullName
+        }
+    }
+    return [pscustomobject]@{
+        exit_code   = $exitCode
+        report_path = $reportPath
+    }
+}
+
+function Compute-SpreadStats([double[]]$Values) {
+    if ($null -eq $Values -or $Values.Count -eq 0) {
+        return $null
+    }
+    $n = $Values.Count
+    $minV = $Values[0]
+    $maxV = $Values[0]
+    $sum = 0.0
+    foreach ($v in $Values) {
+        if ($v -lt $minV) { $minV = $v }
+        if ($v -gt $maxV) { $maxV = $v }
+        $sum += $v
+    }
+    $mean = $sum / $n
+    $sq = 0.0
+    foreach ($v in $Values) {
+        $d = $v - $mean
+        $sq += $d * $d
+    }
+    $stddev = if ($n -gt 1) { [Math]::Sqrt($sq / ($n - 1)) } else { 0.0 }
+    return [pscustomobject]@{
+        count     = $n
+        min_ms    = $minV
+        max_ms    = $maxV
+        mean_ms   = $mean
+        stddev_ms = $stddev
+        spread_ms = ($maxV - $minV)
+    }
+}
+
+function Get-TCrit95([int]$Df) {
+    $table = @{
+        1 = 12.706; 2 = 4.303; 3 = 3.182; 4 = 2.776; 5 = 2.571
+        6 = 2.447; 7 = 2.365; 8 = 2.306; 9 = 2.262; 10 = 2.228
+        11 = 2.201; 12 = 2.179; 13 = 2.160; 14 = 2.145; 15 = 2.131
+        16 = 2.120; 17 = 2.110; 18 = 2.101; 19 = 2.093; 20 = 2.086
+    }
+    if ($Df -lt 1) { return [double]::PositiveInfinity }
+    if ($table.ContainsKey($Df)) { return $table[$Df] }
+    if ($Df -le 30) { return 2.042 }
+    return 1.960
+}
+
+function Evaluate-AbMetric(
+    [string]$MetricName,
+    [bool]$IsGpuMetric,
+    $RoundRecords,
+    [double[]]$PairDeltas,
+    [double]$MetricNoiseFloorMs,
+    [double]$TargetMs,
+    [bool]$AnyRoundInvalid,
+    [bool]$AnyGpuMissing
+) {
+    $stats = Compute-SpreadStats $PairDeltas
+    $ciLow = $null
+    $ciHigh = $null
+    $ciHalf = $null
+    if ($null -ne $stats -and $stats.count -ge 2) {
+        $tCrit = Get-TCrit95 ($stats.count - 1)
+        $ciHalf = $tCrit * ($stats.stddev_ms / [Math]::Sqrt($stats.count))
+        $ciLow = $stats.mean_ms - $ciHalf
+        $ciHigh = $stats.mean_ms + $ciHalf
+    }
+
+    $verdict = "undecided_within_noise"
+    $reason = ""
+    if ($AnyRoundInvalid) {
+        $verdict = "invalid"
+        $reason = "one or more rounds failed validity checks"
+    } elseif ($IsGpuMetric -and $AnyGpuMissing) {
+        $verdict = "undecided_missing_gpu_pass"
+        $reason = "gpu pass samples missing or unavailable in one or more rounds"
+    } elseif ($null -eq $stats -or $PairDeltas.Count -ne ($RoundRecords.Count / 2)) {
+        $verdict = "invalid"
+        $reason = "incomplete pair metric values"
+    } elseif ($stats.count -lt 2) {
+        $verdict = "undecided_within_noise"
+        $reason = "fewer than 2 pairs; confidence interval undefined"
+    } else {
+        $ciCrossesZero = ($ciLow -le 0.0 -and $ciHigh -ge 0.0)
+        $hasPos = $false
+        $hasNeg = $false
+        foreach ($d in $PairDeltas) {
+            if ($d -gt 0.0) { $hasPos = $true }
+            if ($d -lt 0.0) { $hasNeg = $true }
+        }
+        $mixedSigns = ($hasPos -and $hasNeg)
+        $absMean = [Math]::Abs($stats.mean_ms)
+
+        if ($ciCrossesZero) {
+            $verdict = "undecided_within_noise"
+            $reason = "95% CI crosses zero"
+        } elseif ($mixedSigns) {
+            $verdict = "undecided_within_noise"
+            $reason = "pair deltas disagree in sign"
+        } elseif ($MetricNoiseFloorMs -gt 0.0 -and $absMean -le $MetricNoiseFloorMs) {
+            $verdict = "undecided_within_noise"
+            $reason = "delta magnitude <= A/A noise floor ($(Fmt-Num $MetricNoiseFloorMs 3) ms)"
+        } elseif ($MetricNoiseFloorMs -ge $TargetMs -and $absMean -lt $TargetMs) {
+            $verdict = "undecided_within_noise"
+            $reason = "noise floor masks $(Fmt-Num $TargetMs 3) ms target"
+        } elseif ($MetricNoiseFloorMs -le 0.0 -and $absMean -lt $TargetMs) {
+            $verdict = "undecided_within_noise"
+            $reason = "delta magnitude < uncalibrated target $(Fmt-Num $TargetMs 3) ms"
+        } elseif ($stats.mean_ms -lt 0.0) {
+            $verdict = "improved"
+            $reason = "B faster than A beyond noise and CI"
+        } elseif ($stats.mean_ms -gt 0.0) {
+            $verdict = "regressed"
+            $reason = "B slower than A beyond noise and CI"
+        }
+    }
+
+    return [pscustomobject]@{
+        metric         = $MetricName
+        verdict        = $verdict
+        reason         = $reason
+        pairs          = $(if ($null -ne $stats) { $stats.count } else { 0 })
+        mean_delta_ms  = $(if ($null -ne $stats) { $stats.mean_ms } else { $null })
+        stddev_ms      = $(if ($null -ne $stats) { $stats.stddev_ms } else { $null })
+        min_delta_ms   = $(if ($null -ne $stats) { $stats.min_ms } else { $null })
+        max_delta_ms   = $(if ($null -ne $stats) { $stats.max_ms } else { $null })
+        ci95_low_ms    = $ciLow
+        ci95_high_ms   = $ciHigh
+        noise_floor_ms = $MetricNoiseFloorMs
+    }
+}
+
+# --- Load optional A/A baseline noise floors ---
+$metricNoiseMap = @{
+    "steady_p50_ms"             = $NoiseFloorMs
+    "steady_p99_ms"             = $NoiseFloorMs
+    "moving_p50_ms"             = $NoiseFloorMs
+    "moving_p99_ms"             = $NoiseFloorMs
+    "main_opaque_pass_ms"       = $NoiseFloorMs
+    "moving_main_opaque_pass_ms"= $NoiseFloorMs
+}
+if (-not [string]::IsNullOrWhiteSpace($AaBaselineToml)) {
+    if (-not (Test-Path $AaBaselineToml)) {
+        Write-ErrLine "AaBaselineToml not found: $AaBaselineToml"
+        exit 2
+    }
+    $aaMap = Parse-FlatToml $AaBaselineToml
+    foreach ($k in @($metricNoiseMap.Keys)) {
+        $sp = Get-TomlVal $aaMap "aa.$k.spread_ms" $null
+        if ($null -ne $sp -and [double]$sp -gt $metricNoiseMap[$k]) {
+            $metricNoiseMap[$k] = [double]$sp
+        }
+    }
+}
+
+New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+$stamp = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+$roundRecords = New-Object System.Collections.Generic.List[object]
+
+$ReplayTomls = @($ReplayTomls | ForEach-Object { $_ -split "," } | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+$ReplayLabels = @($ReplayLabels | ForEach-Object { $_ -split "," } | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+
+if ($ReplayTomls.Count -gt 0) {
+    # Replay/analyze existing TOML+CSV fixtures (deterministic test or post-hoc recomputation)
+    $schedule = @()
+    for ($i = 0; $i -lt $ReplayTomls.Count; $i++) {
+        $lbl = if ($ReplayLabels.Count -gt $i) { $ReplayLabels[$i] } elseif ($Mode -eq "aa") { "A" } else {
+            switch ($i % 4) { 0 { "A" } 1 { "B" } 2 { "B" } 3 { "A" } }
+        }
+        $pairId = if ($Mode -eq "aa") { 0 } else { [int][Math]::Floor($i / 2) + 1 }
+        $schedule += [pscustomobject]@{
+            round  = ($i + 1)
+            pair   = $pairId
+            label  = $lbl
+            toml   = $ReplayTomls[$i]
+        }
+    }
+    foreach ($item in $schedule) {
+        $rec = Recompute-RoundMetrics $item.round $item.pair $item.label $item.toml 0
+        $roundRecords.Add($rec)
+    }
+} else {
+    # Live execution mode via scripts/bench_runner.ps1
+    if ([string]::IsNullOrWhiteSpace($BinaryA)) {
+        $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
+        $BinaryA = Join-Path $targetDir "release/verdantor.exe"
+    }
+    if (-not (Test-Path $BinaryA)) {
+        Write-ErrLine "BinaryA not found: $BinaryA"
+        exit 2
+    }
+    $BinaryA = (Resolve-Path $BinaryA).Path
+
+    if ($Mode -eq "ab") {
+        if ([string]::IsNullOrWhiteSpace($BinaryB) -or -not (Test-Path $BinaryB)) {
+            Write-ErrLine "BinaryB is required in -Mode ab and must exist: $BinaryB"
+            exit 2
+        }
+        $BinaryB = (Resolve-Path $BinaryB).Path
+    }
+
+    if ($ThermalMode -eq "hot" -and $WarmupRound.IsPresent) {
+        Write-Host "[bench_ab] Running unmeasured hot warmup round (excluded from results)..."
+        $warmDir = Join-Path $OutDir "runs-$stamp\warmup"
+        $null = Invoke-SingleRunner $BinaryA $warmDir
+    }
+
+    $plan = @()
+    if ($Mode -eq "aa") {
+        if ($Rounds -lt 2) {
+            Write-ErrLine "-Rounds must be >= 2 for -Mode aa"
+            exit 2
+        }
+        for ($r = 1; $r -le $Rounds; $r++) {
+            $plan += [pscustomobject]@{ round = $r; pair = 0; label = "A"; binary = $BinaryA }
+        }
+    } else {
+        if ($Pairs -lt 1) {
+            Write-ErrLine "-Pairs must be >= 1 for -Mode ab"
+            exit 2
+        }
+        $rNum = 0
+        for ($p = 1; $p -le $Pairs; $p++) {
+            $order = if (($p % 2) -eq 1) { @("A", "B") } else { @("B", "A") }
+            foreach ($lbl in $order) {
+                $rNum += 1
+                $bin = if ($lbl -eq "A") { $BinaryA } else { $BinaryB }
+                $plan += [pscustomobject]@{ round = $rNum; pair = $p; label = $lbl; binary = $bin }
+            }
+        }
+    }
+
+    foreach ($step in $plan) {
+        if ($ThermalMode -eq "cold" -and $step.round -gt 1 -and $CooldownSecs -gt 0) {
+            Write-Host "[bench_ab] Cold thermal cooldown: sleeping $(Fmt-Num $CooldownSecs 1)s before round $($step.round)..."
+            Start-Sleep -Milliseconds ([int][Math]::Ceiling($CooldownSecs * 1000.0))
+        }
+        Write-Host "[bench_ab] Round $($step.round)/$($plan.Count) (pair=$($step.pair), label=$($step.label), thermal=$ThermalMode)..."
+        $roundDir = Join-Path $OutDir ("runs-$stamp\round-" + $step.round.ToString("D2") + "-" + $step.label)
+        $res = Invoke-SingleRunner $step.binary $roundDir
+        $rec = Recompute-RoundMetrics $step.round $step.pair $step.label $res.report_path $res.exit_code
+        $roundRecords.Add($rec)
+    }
+}
+
+$allRounds = @($roundRecords.ToArray())
+$invalidRounds = @($allRounds | Where-Object { -not $_.is_valid })
+$anyInvalid = ($invalidRounds.Count -gt 0)
+$anySteadyGpuMissing = (@($allRounds | Where-Object { (-not $_.steady_gpu_available) -or ($_.steady_main_opaque_samples -le 0) -or ($null -eq $_.steady_main_opaque_ms) }).Count -gt 0)
+$anyMovingGpuMissing = (@($allRounds | Where-Object { (-not $_.moving_gpu_available) -or ($_.moving_main_opaque_samples -le 0) -or ($null -eq $_.moving_main_opaque_ms) }).Count -gt 0)
+
+# Write raw rounds CSV (preserving ALL rounds including invalid/slow)
+$roundsCsvPath = Join-Path $OutDir "ab-rounds-$Mode-$stamp.csv"
+$roundCsvLines = New-Object System.Collections.Generic.List[string]
+$roundCsvLines.Add("round,pair,label,thermal_mode,is_valid,runner_exit,termination,steady_samples,steady_p50_ms,steady_p99_ms,moving_samples,moving_p50_ms,moving_p99_ms,steady_gpu_available,steady_gpu_missing_reason,steady_main_opaque_samples,steady_main_opaque_ms,steady_depth_prepass_ms,steady_shadow_pass_ms,steady_gpu_total_ms,moving_gpu_available,moving_main_opaque_samples,moving_main_opaque_ms,report_path,csv_path")
+foreach ($r in $allRounds) {
+    $roundCsvLines.Add((@(
+        $r.round, $r.pair, $r.label, $r.thermal_mode, $r.is_valid.ToString().ToLowerInvariant(), $r.runner_exit, $r.termination,
+        $r.steady_samples, (Fmt-CsvNum $r.steady_p50_ms 4), (Fmt-CsvNum $r.steady_p99_ms 4),
+        $r.moving_samples, (Fmt-CsvNum $r.moving_p50_ms 4), (Fmt-CsvNum $r.moving_p99_ms 4),
+        $r.steady_gpu_available.ToString().ToLowerInvariant(), $r.steady_gpu_missing_reason,
+        $r.steady_main_opaque_samples, (Fmt-CsvNum $r.steady_main_opaque_ms 4), (Fmt-CsvNum $r.steady_depth_prepass_ms 4),
+        (Fmt-CsvNum $r.steady_shadow_pass_ms 4), (Fmt-CsvNum $r.steady_gpu_total_ms 4),
+        $r.moving_gpu_available.ToString().ToLowerInvariant(), $r.moving_main_opaque_samples, (Fmt-CsvNum $r.moving_main_opaque_ms 4),
+        (Fmt-TomlStr $r.report_path), (Fmt-TomlStr $r.csv_path)
+    ) -join ","))
+}
+[System.IO.File]::WriteAllLines($roundsCsvPath, $roundCsvLines, [System.Text.Encoding]::UTF8)
+
+$summaryTomlPath = Join-Path $OutDir "ab-summary-$Mode-$stamp.toml"
+$tomlLines = New-Object System.Collections.Generic.List[string]
+$tomlLines.Add("schema_version = 1")
+$tomlLines.Add("mode = $(Fmt-TomlStr $Mode)")
+$tomlLines.Add("profile = $(Fmt-TomlStr $Profile)")
+$tomlLines.Add("thermal_mode = $(Fmt-TomlStr $ThermalMode)")
+$tomlLines.Add("cooldown_secs = $(Fmt-Num $CooldownSecs 2)")
+$tomlLines.Add("target_delta_ms = $(Fmt-Num $TargetDeltaMs 4)")
+$tomlLines.Add("total_rounds = $($allRounds.Count)")
+$tomlLines.Add("invalid_rounds = $($invalidRounds.Count)")
+$tomlLines.Add("all_rounds_valid = $( (-not $anyInvalid).ToString().ToLowerInvariant() )")
+$tomlLines.Add("rounds_csv_path = $(Fmt-TomlStr $roundsCsvPath)")
+
+Write-Host ""
+Write-Host "=== Verdantor AB/AA Summary [mode=$Mode | profile=$Profile | thermal=$ThermalMode | rounds=$($allRounds.Count) | valid=$(-not $anyInvalid)] ==="
+
+$pairsCsvPath = ""
+if ($Mode -eq "aa") {
+    $metricGetters = @(
+        @{ name = "steady_p50_ms"; prop = "steady_p50_ms" },
+        @{ name = "steady_p99_ms"; prop = "steady_p99_ms" },
+        @{ name = "moving_p50_ms"; prop = "moving_p50_ms" },
+        @{ name = "moving_p99_ms"; prop = "moving_p99_ms" },
+        @{ name = "main_opaque_pass_ms"; prop = "steady_main_opaque_ms" },
+        @{ name = "moving_main_opaque_pass_ms"; prop = "moving_main_opaque_ms" }
+    )
+    foreach ($mg in $metricGetters) {
+        $vals = @()
+        foreach ($r in $allRounds) {
+            $v = $r.$($mg.prop)
+            if ($null -ne $v) { $vals += [double]$v }
+        }
+        $st = Compute-SpreadStats $vals
+        $tomlLines.Add("")
+        $tomlLines.Add("[aa.$($mg.name)]")
+        if ($null -ne $st -and $vals.Count -eq $allRounds.Count) {
+            $tomlLines.Add("count = $($st.count)")
+            $tomlLines.Add("min_ms = $(Fmt-Num $st.min_ms 4)")
+            $tomlLines.Add("max_ms = $(Fmt-Num $st.max_ms 4)")
+            $tomlLines.Add("mean_ms = $(Fmt-Num $st.mean_ms 4)")
+            $tomlLines.Add("stddev_ms = $(Fmt-Num $st.stddev_ms 4)")
+            $tomlLines.Add("spread_ms = $(Fmt-Num $st.spread_ms 4)")
+            Write-Host ("  AA {0,-26} : n={1} min={2} max={3} mean={4} stddev={5} spread={6} ms" -f $mg.name, $st.count, (Fmt-Num $st.min_ms 3), (Fmt-Num $st.max_ms 3), (Fmt-Num $st.mean_ms 3), (Fmt-Num $st.stddev_ms 3), (Fmt-Num $st.spread_ms 3))
+        } else {
+            $tomlLines.Add("count = $($vals.Count)")
+            $tomlLines.Add('status = "missing_samples"')
+            Write-Host ("  AA {0,-26} : MISSING ({1}/{2} rounds)" -f $mg.name, $vals.Count, $allRounds.Count)
+        }
+    }
+} else {
+    $pairIds = @($allRounds | ForEach-Object { $_.pair } | Select-Object -Unique | Sort-Object)
+    $pairRows = New-Object System.Collections.Generic.List[object]
+    foreach ($pairId in $pairIds) {
+        $aRun = @($allRounds | Where-Object { $_.pair -eq $pairId -and $_.label -eq "A" }) | Select-Object -First 1
+        $bRun = @($allRounds | Where-Object { $_.pair -eq $pairId -and $_.label -eq "B" }) | Select-Object -First 1
+        if ($null -eq $aRun -or $null -eq $bRun) {
+            $anyInvalid = $true
+            continue
+        }
+        $deltaFn = {
+            param($aVal, $bVal)
+            if ($null -eq $aVal -or $null -eq $bVal) { return $null }
+            return ([double]$bVal - [double]$aVal)
+        }
+        $pairRows.Add([pscustomobject]@{
+            pair                        = $pairId
+            order                       = $(if ($aRun.round -lt $bRun.round) { "AB" } else { "BA" })
+            pair_valid                  = ($aRun.is_valid -and $bRun.is_valid)
+            delta_steady_p50_ms         = (& $deltaFn $aRun.steady_p50_ms $bRun.steady_p50_ms)
+            delta_steady_p99_ms         = (& $deltaFn $aRun.steady_p99_ms $bRun.steady_p99_ms)
+            delta_moving_p50_ms         = (& $deltaFn $aRun.moving_p50_ms $bRun.moving_p50_ms)
+            delta_moving_p99_ms         = (& $deltaFn $aRun.moving_p99_ms $bRun.moving_p99_ms)
+            delta_main_opaque_pass_ms   = (& $deltaFn $aRun.steady_main_opaque_ms $bRun.steady_main_opaque_ms)
+            delta_moving_main_opaque_ms = (& $deltaFn $aRun.moving_main_opaque_ms $bRun.moving_main_opaque_ms)
+        })
+    }
+
+    $pairsCsvPath = Join-Path $OutDir "ab-pairs-$Mode-$stamp.csv"
+    $pairCsvLines = New-Object System.Collections.Generic.List[string]
+    $pairCsvLines.Add("pair,order,pair_valid,delta_steady_p50_ms,delta_steady_p99_ms,delta_moving_p50_ms,delta_moving_p99_ms,delta_main_opaque_pass_ms,delta_moving_main_opaque_ms")
+    foreach ($pr in $pairRows) {
+        $pairCsvLines.Add((@(
+            $pr.pair, $pr.order, $pr.pair_valid.ToString().ToLowerInvariant(),
+            (Fmt-CsvNum $pr.delta_steady_p50_ms 4), (Fmt-CsvNum $pr.delta_steady_p99_ms 4),
+            (Fmt-CsvNum $pr.delta_moving_p50_ms 4), (Fmt-CsvNum $pr.delta_moving_p99_ms 4),
+            (Fmt-CsvNum $pr.delta_main_opaque_pass_ms 4), (Fmt-CsvNum $pr.delta_moving_main_opaque_ms 4)
+        ) -join ","))
+    }
+    [System.IO.File]::WriteAllLines($pairsCsvPath, $pairCsvLines, [System.Text.Encoding]::UTF8)
+    $tomlLines.Add("pairs_csv_path = $(Fmt-TomlStr $pairsCsvPath)")
+
+    $abSpecs = @(
+        @{ name = "steady_p50_ms"; prop = "delta_steady_p50_ms"; gpu = $false; gpu_missing = $false },
+        @{ name = "steady_p99_ms"; prop = "delta_steady_p99_ms"; gpu = $false; gpu_missing = $false },
+        @{ name = "moving_p50_ms"; prop = "delta_moving_p50_ms"; gpu = $false; gpu_missing = $false },
+        @{ name = "moving_p99_ms"; prop = "delta_moving_p99_ms"; gpu = $false; gpu_missing = $false },
+        @{ name = "main_opaque_pass_ms"; prop = "delta_main_opaque_pass_ms"; gpu = $true; gpu_missing = $anySteadyGpuMissing },
+        @{ name = "moving_main_opaque_pass_ms"; prop = "delta_moving_main_opaque_ms"; gpu = $true; gpu_missing = $anyMovingGpuMissing }
+    )
+    foreach ($sp in $abSpecs) {
+        $deltas = @()
+        foreach ($pr in $pairRows) {
+            $v = $pr.$($sp.prop)
+            if ($null -ne $v) { $deltas += [double]$v }
+        }
+        $eval = Evaluate-AbMetric $sp.name $sp.gpu $allRounds $deltas $metricNoiseMap[$sp.name] $TargetDeltaMs $anyInvalid $sp.gpu_missing
+        $tomlLines.Add("")
+        $tomlLines.Add("[verdict.$($sp.name)]")
+        $tomlLines.Add("verdict = $(Fmt-TomlStr $eval.verdict)")
+        $tomlLines.Add("reason = $(Fmt-TomlStr $eval.reason)")
+        $tomlLines.Add("pairs = $($eval.pairs)")
+        $tomlLines.Add("noise_floor_ms = $(Fmt-Num $eval.noise_floor_ms 4)")
+        if ($null -ne $eval.mean_delta_ms) {
+            $tomlLines.Add("mean_delta_ms = $(Fmt-Num $eval.mean_delta_ms 4)")
+            $tomlLines.Add("stddev_ms = $(Fmt-Num $eval.stddev_ms 4)")
+            $tomlLines.Add("min_delta_ms = $(Fmt-Num $eval.min_delta_ms 4)")
+            $tomlLines.Add("max_delta_ms = $(Fmt-Num $eval.max_delta_ms 4)")
+        }
+        if ($null -ne $eval.ci95_low_ms) {
+            $tomlLines.Add("ci95_low_ms = $(Fmt-Num $eval.ci95_low_ms 4)")
+            $tomlLines.Add("ci95_high_ms = $(Fmt-Num $eval.ci95_high_ms 4)")
+        }
+        Write-Host ("  AB {0,-26} : verdict={1,-26} delta={2} ms CI=[{3}, {4}] ({5})" -f $eval.metric, $eval.verdict, (Fmt-Num $eval.mean_delta_ms 3), (Fmt-Num $eval.ci95_low_ms 3), (Fmt-Num $eval.ci95_high_ms 3), $eval.reason)
+    }
+}
+
+[System.IO.File]::WriteAllLines($summaryTomlPath, $tomlLines, [System.Text.Encoding]::UTF8)
+Write-Host "artifacts : summary=$summaryTomlPath rounds_csv=$roundsCsvPath"
+if ($anyInvalid) {
+    exit 1
+}
+exit 0

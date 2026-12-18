@@ -18,6 +18,8 @@ param(
 
     [int]$LodMax = -1,
 
+    [string]$ProfileFeatures = "",
+
     [string[]]$ExtraArgs = @()
 )
 
@@ -166,6 +168,24 @@ if ($tomlContent -notmatch "(?m)^profile\s*=\s*""$Profile""\s*$") {
     Write-ErrLine "Artifact profile mismatch in $reportPath (expected profile=""$Profile"")"
     exit $(if ($childExit -ne 0) { $childExit } else { 6 })
 }
+$expectedFeatures = @()
+if (-not [string]::IsNullOrWhiteSpace($ProfileFeatures)) {
+    foreach ($part in ($ProfileFeatures -split ",")) {
+        $f = $part.Trim()
+        if ($f -and $f -ne "default" -and $f -ne "none") {
+            $expectedFeatures += $f
+        }
+    }
+}
+if ($expectedFeatures.Count -gt 0 -and $childExit -eq 0) {
+    foreach ($feat in $expectedFeatures) {
+        $escapedFeat = [regex]::Escape($feat)
+        if ($tomlContent -notmatch "(?m)^build_features\s*=\s*\[.*""$escapedFeat""") {
+            Write-ErrLine "Expected profile feature '$feat' missing in $reportPath build_features"
+            exit 8
+        }
+    }
+}
 if ($Profile -eq "formal" -and $childExit -eq 0) {
     if ($tomlContent -notmatch "(?m)^is_valid\s*=\s*true\s*$" -or
         $tomlContent -notmatch "(?m)^formal_acceptance_eligible\s*=\s*true\s*$") {
@@ -174,5 +194,6 @@ if ($Profile -eq "formal" -and $childExit -eq 0) {
     }
 }
 
-Write-Host "[bench_runner] exit=$childExit report=$reportPath raw_csv=$csvPath"
+$featTag = if ($expectedFeatures.Count -gt 0) { " features=" + ($expectedFeatures -join ",") } else { "" }
+Write-Host "[bench_runner] exit=$childExit report=$reportPath raw_csv=$csvPath$featTag"
 exit $childExit
