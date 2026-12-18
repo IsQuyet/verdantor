@@ -1394,8 +1394,10 @@ mod tests {
         assert!(hit.is_block);
         assert_eq!(world.built_bvh_count(), 1);
 
-        // 替换 c0 几何体后立即重置其懒建槽位，不再沿用旧 BVH。
+        // 同 Arc 重复 upsert 跳过以保留已懒建的 BVH；替换为新几何体 Arc 后立即重置其懒建槽位。
         world.upsert(c0, Arc::clone(&geom));
+        assert_eq!(world.built_bvh_count(), 1);
+        world.upsert(c0, Arc::new((*geom).clone()));
         assert_eq!(world.built_bvh_count(), 0);
 
         // 胶囊重叠仅触及 c1：只懒建 c1 的 BVH。

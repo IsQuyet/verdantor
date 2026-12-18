@@ -3550,7 +3550,6 @@ mod tests {
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px: 45.0,
             max_lod: 1,
-            min_l0_radius_m: 16.0,
             quality: LodQuality::Low,
             root_radius: 2,
         };
@@ -3586,13 +3585,14 @@ mod tests {
         // 2. 切入近距触发连续 L1 -> L0 细化，并在打包交错途中对已交付 L0 块执行即时本地编辑。
         let fine_view = LodViewParams {
             camera_pos: [40.0, 16.0, 8.0],
-            min_l0_radius_m: 48.0,
+            viewport_height_px: 180.0,
             ..coarse_view
         };
         streamer.update_view(fine_view);
         let edited_lod = LodCoord::l0(ChunkCoord::new(0, 0, 0));
         let mut edited_arc: Option<Arc<SurfaceGeometry>> = None;
-        for _ in 0..200 {
+        let settle_deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < settle_deadline {
             events.clear();
             streamer.poll_with_budget(&mut events, None);
             for ev in events.drain(..) {
@@ -3786,7 +3786,6 @@ mod tests {
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px: 45.0,
             max_lod: 1,
-            min_l0_radius_m: 16.0,
             quality: LodQuality::Low,
             root_radius: 2,
         };
@@ -3814,7 +3813,7 @@ mod tests {
 
         let fine_view = LodViewParams {
             camera_pos: [40.0, 16.0, 8.0],
-            min_l0_radius_m: 48.0,
+            viewport_height_px: 180.0,
             ..coarse_view
         };
         streamer.set_in_flight_limits(1, 0);
@@ -3849,7 +3848,8 @@ mod tests {
         // 放开流式上限补齐剩余兄弟：target_lod 只通过 poll() 唯一交付一次且全程逐帧零重叠。
         streamer.set_in_flight_limits(16, 16);
         let mut target_mesh_ready_count = 0_usize;
-        for _ in 0..200 {
+        let settle_deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < settle_deadline {
             events.clear();
             streamer.poll_with_budget(&mut events, None);
             for ev in events.drain(..) {
@@ -3949,7 +3949,6 @@ mod tests {
                 fov_y_rad: std::f32::consts::FRAC_PI_4,
                 viewport_height_px: 1.0,
                 max_lod: 1,
-                min_l0_radius_m: 0.0,
                 quality: LodQuality::Low,
                 root_radius: 2,
             };
@@ -4000,8 +3999,7 @@ mod tests {
             //    而 target_c0=(2,2,0) 因邻块 (1,1,-1) (dist_sq = 12) 尚未生成而停留在 needs_mesh。
             let fine_view = LodViewParams {
                 camera_pos: [56.0, 56.0, 24.0],
-                viewport_height_px: 45.0,
-                min_l0_radius_m: 64.0,
+                viewport_height_px: 1440.0,
                 root_radius: 3,
                 ..coarse_view
             };
