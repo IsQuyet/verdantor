@@ -8,6 +8,9 @@ use crate::{
     lod::{LodCoord, MAX_LOD_LEVEL},
 };
 
+pub const DEFAULT_FOV_Y_RAD: f32 = std::f32::consts::FRAC_PI_4;
+pub const DEFAULT_SSE_VIEWPORT_HEIGHT_PX: f32 = 720.0;
+
 const TERRAIN_BAND_MIN_Y_M: f32 = -128.0;
 const TERRAIN_BAND_MAX_Y_M: f32 = 255.0;
 const CAMERA_ROOT_VERT_MARGIN_M: f32 = 64.0;
@@ -73,8 +76,8 @@ impl Default for LodViewParams {
         Self {
             camera_pos: [8.0, 15.5, 8.0],
             camera_forward: [0.0, 0.0, 0.0],
-            fov_y_rad: std::f32::consts::FRAC_PI_4,
-            viewport_height_px: 720.0,
+            fov_y_rad: DEFAULT_FOV_Y_RAD,
+            viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
             max_lod: MAX_LOD_LEVEL,
             quality: LodQuality::Medium,
             root_radius: 8,
@@ -83,23 +86,16 @@ impl Default for LodViewParams {
 }
 
 impl LodViewParams {
-    /// 无显式相机朝向/视口时的兼容焦点构造（全向视锥权重 1.0，供 CPU 基准与单测使用）。
+    /// 基于焦点块坐标与显式观察投影参数构造全向（`camera_forward = 0`）视图参数。
     #[must_use]
     pub fn from_focus(
         center: ChunkCoord,
-        load_radius: i64,
+        root_radius: i64,
+        fov_y_rad: f32,
+        viewport_height_px: f32,
         max_lod: u8,
         quality: LodQuality,
     ) -> Self {
-        let r = load_radius.max(0);
-        let r_eff = r.max(1) as f32;
-        let viewport_height_px = if r == 0 {
-            45.0
-        } else if r >= 6 {
-            r_eff * 90.0
-        } else {
-            (r_eff * 45.0).max(90.0)
-        };
         Self {
             camera_pos: [
                 (center.x as f32 + 0.5) * CHUNK_SIZE_METERS,
@@ -107,11 +103,11 @@ impl LodViewParams {
                 (center.z as f32 + 0.5) * CHUNK_SIZE_METERS,
             ],
             camera_forward: [0.0, 0.0, 0.0],
-            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            fov_y_rad,
             viewport_height_px,
             max_lod: max_lod.min(MAX_LOD_LEVEL),
             quality,
-            root_radius: r,
+            root_radius: root_radius.max(0),
         }
     }
 
@@ -1008,5 +1004,30 @@ mod tests {
             !dirty_deep.is_desired(deep_l3),
             "深岩带外含脏块节点必须绕过地形带裁剪并继续细分"
         );
+    }
+
+    #[test]
+    fn from_focus_preserves_explicit_projection_without_fabricating_from_radius() {
+        let small = LodViewParams::from_focus(
+            ChunkCoord::new(1, 2, -3),
+            0,
+            DEFAULT_FOV_Y_RAD,
+            DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+            4,
+            LodQuality::Medium,
+        );
+        let large = LodViewParams::from_focus(
+            ChunkCoord::new(1, 2, -3),
+            12,
+            DEFAULT_FOV_Y_RAD,
+            DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+            4,
+            LodQuality::Medium,
+        );
+        assert_eq!(small.viewport_height_px, DEFAULT_SSE_VIEWPORT_HEIGHT_PX);
+        assert_eq!(large.viewport_height_px, DEFAULT_SSE_VIEWPORT_HEIGHT_PX);
+        assert_eq!(small.fov_y_rad, DEFAULT_FOV_Y_RAD);
+        assert_eq!(small.root_radius, 0);
+        assert_eq!(large.root_radius, 12);
     }
 }

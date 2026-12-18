@@ -374,23 +374,65 @@ const fn block_threshold_for_level(level: u8) -> u16 {
     }
 }
 
-#[inline]
-fn accum_id_weighted(counts: &mut [(u16, u16); 16], len: &mut usize, id: u16, weight: u16) {
-    for entry in &mut counts[..*len] {
-        if entry.0 == id {
-            entry.1 = entry.1.saturating_add(weight);
-            return;
-        }
-    }
-    if *len < counts.len() {
-        counts[*len] = (id, weight);
-        *len += 1;
-    }
+#[derive(Default)]
+struct MaterialVoteCounter {
+    inline: [(u16, u32); 16],
+    inline_len: usize,
+    overflow: Vec<(u16, u32)>,
 }
 
-#[inline]
-fn accum_id(counts: &mut [(u16, u16); 16], len: &mut usize, id: u16) {
-    accum_id_weighted(counts, len, id, 1);
+impl MaterialVoteCounter {
+    #[inline]
+    fn clear(&mut self) {
+        self.inline_len = 0;
+        self.overflow.clear();
+    }
+
+    #[inline]
+    fn add_weighted(&mut self, id: u16, weight: u32) {
+        if id == 0 || weight == 0 {
+            return;
+        }
+        for entry in &mut self.inline[..self.inline_len] {
+            if entry.0 == id {
+                entry.1 = entry.1.saturating_add(weight);
+                return;
+            }
+        }
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = (id, weight);
+            self.inline_len += 1;
+            return;
+        }
+        for entry in &mut self.overflow {
+            if entry.0 == id {
+                entry.1 = entry.1.saturating_add(weight);
+                return;
+            }
+        }
+        self.overflow.push((id, weight));
+    }
+
+    #[inline]
+    fn add(&mut self, id: u16) {
+        self.add_weighted(id, 1);
+    }
+
+    #[inline]
+    fn majority_id(&self) -> u16 {
+        let mut best_id = 0_u16;
+        let mut best_cnt = 0_u32;
+        for &(id, cnt) in self.inline[..self.inline_len]
+            .iter()
+            .chain(self.overflow.iter())
+        {
+            if cnt > best_cnt || (cnt == best_cnt && id < best_id) {
+                best_id = id;
+                best_cnt = cnt;
+            }
+        }
+        best_id
+    }
 }
 
 #[inline]
@@ -431,7 +473,7 @@ fn write_natural_lod_cell(
     sum_d: u32,
     min_d: u8,
     solid_count: u32,
-    counts: &[(u16, u16)],
+    counts: &MaterialVoteCounter,
     dst: usize,
     densities: &mut [u8],
     materials: &mut [NaturalId],
@@ -439,7 +481,7 @@ fn write_natural_lod_cell(
     if sum_d == 0 {
         if densities[dst] > max_sat_solid {
             densities[dst] = max_sat_solid;
-            materials[dst] = NaturalId(majority_id(counts));
+            materials[dst] = NaturalId(counts.majority_id());
         }
     } else if sum_d == 255 * n_voxels {
         if densities[dst] < min_sat_air {
@@ -450,30 +492,17 @@ fn write_natural_lod_cell(
         let min_d_l0 = (f32::from(min_d) - 128.0) / 64.0;
         let cd = encode_distance_f32(min_d_l0 / step_f).min(NaturalSample::SURFACE - 1);
         densities[dst] = cd;
-        materials[dst] = NaturalId(majority_id(counts));
+        materials[dst] = NaturalId(counts.majority_id());
     } else {
         let avg_d_l0 = (sum_d as f32 / n_voxels as f32 - 128.0) / 64.0;
         let cd = encode_distance_f32(avg_d_l0 / step_f);
         densities[dst] = cd;
         materials[dst] = if cd < NaturalSample::SURFACE {
-            NaturalId(majority_id(counts))
+            NaturalId(counts.majority_id())
         } else {
             NaturalId(0)
         };
     }
-}
-
-#[inline]
-fn majority_id(counts: &[(u16, u16)]) -> u16 {
-    let mut best_id = 0_u16;
-    let mut best_cnt = 0_u16;
-    for &(id, cnt) in counts {
-        if cnt > best_cnt || (cnt == best_cnt && id < best_id) {
-            best_id = id;
-            best_cnt = cnt;
-        }
-    }
-    best_id
 }
 
 #[inline]
@@ -512,6 +541,7 @@ fn apply_natural_chunk(
     let base_fz = (c_origin[2] - lod_origin[2]).div_euclid(step_i) + HALO as i64;
 
     let mut nat_buf = [NaturalSample::AIR; BRICK_VOLUME];
+    let mut counts = MaterialVoteCounter::default();
 
     if step > BRICK_EDGE_USIZE {
         let cells_per_chunk = (voxel::CHUNK_EDGE_USIZE / step).max(1);
@@ -536,8 +566,7 @@ fn apply_natural_chunk(
                     let mut sum_d = 0_u32;
                     let mut min_d = u8::MAX;
                     let mut solid_count = 0_u32;
-                    let mut counts = [(0_u16, 0_u16); 16];
-                    let mut count_len = 0_usize;
+                    counts.clear();
                     for bz_off in 0..bricks_per_cell {
                         let bz = (cz as u8) * bricks_per_cell + bz_off;
                         for by_off in 0..bricks_per_cell {
@@ -556,12 +585,7 @@ fn apply_natural_chunk(
                                         }
                                         let m = s.material().0;
                                         if m != 0 {
-                                            accum_id_weighted(
-                                                &mut counts,
-                                                &mut count_len,
-                                                m,
-                                                BRICK_VOLUME as u16,
-                                            );
+                                            counts.add_weighted(m, BRICK_VOLUME as u32);
                                         }
                                     }
                                     BrickView::Mixed(mixed) => {
@@ -575,7 +599,7 @@ fn apply_natural_chunk(
                                             }
                                             let m = s.material().0;
                                             if m != 0 {
-                                                accum_id(&mut counts, &mut count_len, m);
+                                                counts.add(m);
                                             }
                                         }
                                     }
@@ -592,7 +616,7 @@ fn apply_natural_chunk(
                         sum_d,
                         min_d,
                         solid_count,
-                        &counts[..count_len],
+                        &counts,
                         dst,
                         densities,
                         materials,
@@ -678,8 +702,7 @@ fn apply_natural_chunk(
                                     let mut sum_d = 0_u32;
                                     let mut min_d = u8::MAX;
                                     let mut solid_count = 0_u32;
-                                    let mut counts = [(0_u16, 0_u16); 16];
-                                    let mut count_len = 0_usize;
+                                    counts.clear();
                                     for sz in lz0..lz0 + step {
                                         let z_off = sz * BRICK_EDGE2_USIZE;
                                         for sy in ly0..ly0 + step {
@@ -694,7 +717,7 @@ fn apply_natural_chunk(
                                                 }
                                                 let m = s.material().0;
                                                 if m != 0 {
-                                                    accum_id(&mut counts, &mut count_len, m);
+                                                    counts.add(m);
                                                 }
                                             }
                                         }
@@ -709,7 +732,7 @@ fn apply_natural_chunk(
                                         sum_d,
                                         min_d,
                                         solid_count,
-                                        &counts[..count_len],
+                                        &counts,
                                         dst,
                                         densities,
                                         materials,
@@ -745,6 +768,7 @@ fn apply_block_chunk(
     let base_mz = (c_origin[2] - lod_origin[2]).div_euclid(step_i) + BLOCK_HALO as i64;
 
     let mut blk_buf = [BlockId(0); BRICK_VOLUME];
+    let mut counts = MaterialVoteCounter::default();
 
     if step > BRICK_EDGE_USIZE {
         let cells_per_chunk = (voxel::CHUNK_EDGE_USIZE / step).max(1);
@@ -771,8 +795,7 @@ fn apply_block_chunk(
                     }
                     let mx = mx_i as usize;
                     let mut total = 0_u16;
-                    let mut counts = [(0_u16, 0_u16); 16];
-                    let mut count_len = 0_usize;
+                    counts.clear();
                     for bz_off in 0..bricks_per_cell {
                         let bz = (cz as u8) * bricks_per_cell + bz_off;
                         for by_off in 0..bricks_per_cell {
@@ -785,12 +808,7 @@ fn apply_block_chunk(
                                     BrickView::Uniform(BlockId(0)) => {}
                                     BrickView::Uniform(block) => {
                                         total = total.saturating_add(BRICK_VOLUME as u16);
-                                        accum_id_weighted(
-                                            &mut counts,
-                                            &mut count_len,
-                                            block.0,
-                                            BRICK_VOLUME as u16,
-                                        );
+                                        counts.add_weighted(block.0, BRICK_VOLUME as u32);
                                     }
                                     BrickView::Mixed(mixed) => {
                                         if mixed.mask().is_empty() {
@@ -800,7 +818,7 @@ fn apply_block_chunk(
                                         for &b in &blk_buf {
                                             if b.0 != 0 {
                                                 total = total.saturating_add(1);
-                                                accum_id(&mut counts, &mut count_len, b.0);
+                                                counts.add(b.0);
                                             }
                                         }
                                     }
@@ -809,7 +827,7 @@ fn apply_block_chunk(
                         }
                     }
                     if total >= threshold {
-                        blocks[row + mx] = BlockId(majority_id(&counts[..count_len]));
+                        blocks[row + mx] = BlockId(counts.majority_id());
                         *halo_has_blocks = true;
                         if yz_in && (1..BLOCK_EDGE - 1).contains(&mx) {
                             *center_has_blocks = true;
@@ -882,8 +900,7 @@ fn apply_block_chunk(
                                     let lx0 = cx * step;
 
                                     let mut total = 0_u16;
-                                    let mut counts = [(0_u16, 0_u16); 16];
-                                    let mut count_len = 0_usize;
+                                    counts.clear();
                                     for sz in lz0..lz0 + step {
                                         let z_off = sz * BRICK_EDGE2_USIZE;
                                         for sy in ly0..ly0 + step {
@@ -892,15 +909,14 @@ fn apply_block_chunk(
                                                 let id = blk_buf[s_row + sx].0;
                                                 if id != 0 {
                                                     total += 1;
-                                                    accum_id(&mut counts, &mut count_len, id);
+                                                    counts.add(id);
                                                 }
                                             }
                                         }
                                     }
 
                                     if total >= threshold {
-                                        blocks[row + mx] =
-                                            BlockId(majority_id(&counts[..count_len]));
+                                        blocks[row + mx] = BlockId(counts.majority_id());
                                         *halo_has_blocks = true;
                                         if yz_in && (1..BLOCK_EDGE - 1).contains(&mx) {
                                             *center_has_blocks = true;
@@ -1180,7 +1196,7 @@ mod tests {
 
             // 1. 飞远至 L1 视野（L0 完全卸载），验证内存中已卸载 L0 的改造仍在 L1 精确保留。
             events.clear();
-            let l1_focus = tower_chunk.offset(6, 0, 0).unwrap();
+            let l1_focus = tower_chunk.offset(10, 0, 0).unwrap();
             streamer.update_focus(l1_focus, 3);
             streamer.wait_until_idle(&mut events);
             assert!(
@@ -1211,9 +1227,9 @@ mod tests {
                 assert_valid_geom(nb_geom);
             }
 
-            // 2. 再飞远至 L2 视野（canonical L2 带 [111m, 221m] 中段 168m），验证 L2 同样清晰呈现砖塔与大矿坑。
+            // 2. 再飞远至 L2 视野（720p 下 L2 带 [248m, 496m] 内），验证 L2 同样清晰呈现砖塔与大矿坑。
             let mut l2_events = Vec::new();
-            let l2_focus = tower_chunk.offset(10, 0, 0).unwrap();
+            let l2_focus = tower_chunk.offset(20, 0, 0).unwrap();
             streamer.update_focus(l2_focus, 3);
             streamer.wait_until_idle(&mut l2_events);
             collect_meshes(l2_events, &mut meshes);
@@ -1242,7 +1258,7 @@ mod tests {
         let mut streamer2 = WorldStreamer::with_storage(generator, cfg, storage2);
 
         let mut cold_l1_events = Vec::new();
-        streamer2.update_focus(tower_chunk.offset(6, 0, 0).unwrap(), 3);
+        streamer2.update_focus(tower_chunk.offset(10, 0, 0).unwrap(), 3);
         streamer2.wait_until_idle(&mut cold_l1_events);
         assert!(
             streamer2.chunk(tower_chunk).is_none(),
@@ -1266,7 +1282,7 @@ mod tests {
         );
 
         let mut cold_l2_events = Vec::new();
-        streamer2.update_focus(tower_chunk.offset(10, 0, 0).unwrap(), 3);
+        streamer2.update_focus(tower_chunk.offset(20, 0, 0).unwrap(), 3);
         streamer2.wait_until_idle(&mut cold_l2_events);
         collect_meshes(cold_l2_events, &mut cold_meshes);
         let l2_coord = l1_coord.parent();
@@ -1291,7 +1307,7 @@ mod tests {
         mem_only.wait_until_idle(&mut mem_events);
         let (mem_tc, mem_bv, mem_pit) = build_tower_and_pit(&mut mem_only);
         mem_events.clear();
-        mem_only.update_focus(mem_tc.offset(6, 0, 0).unwrap(), 3);
+        mem_only.update_focus(mem_tc.offset(10, 0, 0).unwrap(), 3);
         mem_only.wait_until_idle(&mut mem_events);
         assert!(mem_only.chunk(mem_tc).is_none());
         let mut mem_meshes = HashMap::new();
@@ -1323,7 +1339,12 @@ mod tests {
         };
         let mut streamer = WorldStreamer::new(generator, cfg);
         let mut events = Vec::new();
-        streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+        streamer.update_focus_with_projection(
+            ChunkCoord::new(0, 0, 0),
+            1,
+            crate::lod_tree::DEFAULT_FOV_Y_RAD,
+            90.0,
+        );
         streamer.wait_until_idle(&mut events);
         let mut meshes = HashMap::new();
         collect_meshes(events, &mut meshes);
@@ -1397,7 +1418,7 @@ mod tests {
             }
         }
         events.clear();
-        streamer.update_focus(sky_chunk.offset(6, 0, 0).unwrap(), 3);
+        streamer.update_focus(sky_chunk.offset(10, 0, 0).unwrap(), 3);
         streamer.wait_until_idle(&mut events);
         let mut meshes = HashMap::new();
         collect_meshes(events, &mut meshes);
@@ -1530,7 +1551,7 @@ mod tests {
 
         // 飞远到 L1 距离，确保 L0 已卸载并检查 L1 粗网格保留了细树干顶点。
         ev.clear();
-        streamer.update_focus(base_chunk.offset(6, 0, 0).unwrap(), 3);
+        streamer.update_focus(base_chunk.offset(10, 0, 0).unwrap(), 3);
         streamer.wait_until_idle(&mut ev);
         assert!(streamer.chunk(base_chunk).is_none());
 
@@ -1597,5 +1618,111 @@ mod tests {
                 .any(|v| decode_block_material(v.materials[0]) == Some(core_brick())),
             "L4 远景粗块必须保留跨 Brick 聚合后的大型硬方块结构"
         );
+    }
+
+    #[test]
+    fn coarse_majority_election_supports_over_16_materials_and_is_order_independent() {
+        // 1. 超过 16 种（28 种）不同材质时，第 25 种到达的多数材质不得被截断丢弃，且逆序遍历结果一致。
+        let mut seq: Vec<u16> = (1..=27).collect();
+        seq.extend(std::iter::repeat_n(28, 8));
+        let mut fwd = MaterialVoteCounter::default();
+        for &id in &seq {
+            fwd.add(id);
+        }
+        let mut rev = MaterialVoteCounter::default();
+        for &id in seq.iter().rev() {
+            rev.add(id);
+        }
+        assert_eq!(fwd.majority_id(), 28);
+        assert_eq!(rev.majority_id(), 28);
+
+        // 平票时始终按最小材质 ID 确定性决胜，与到达顺序无关。
+        let mut tie_a = MaterialVoteCounter::default();
+        let mut tie_b = MaterialVoteCounter::default();
+        for id in 10..=30_u16 {
+            tie_a.add(id);
+        }
+        tie_a.add(25);
+        tie_a.add(18);
+        for id in (10..=30_u16).rev() {
+            tie_b.add(id);
+        }
+        tie_b.add(18);
+        tie_b.add(25);
+        assert_eq!(tie_a.majority_id(), 18);
+        assert_eq!(tie_b.majority_id(), 18);
+
+        // 2. 通过真实 apply_natural_chunk / apply_block_chunk 验证 L2 (step=4, 64 体素) 超过 16 种材质时，
+        //    第 20+ 种多数材质在正序与倒序空间布局下都能胜出。
+        let build_and_eval = |reverse_layout: bool| -> (NaturalId, BlockId) {
+            let mut editor = ChunkData::uniform(VoxelSample::AIR).edit();
+            let mut nat_ids = Vec::with_capacity(64);
+            let mut blk_ids = Vec::with_capacity(64);
+            for i in 0..64_u16 {
+                let nat_mat = if i >= 56 { 24_u16 } else { (i % 23) + 1 };
+                let blk_mat = if i >= 56 { 30_u16 } else { (i % 23) + 1 };
+                nat_ids.push(nat_mat);
+                blk_ids.push(blk_mat);
+            }
+            if reverse_layout {
+                nat_ids.reverse();
+                blk_ids.reverse();
+            }
+            let mut cursor = 0_usize;
+            for lz in 0..4_u8 {
+                for ly in 0..4_u8 {
+                    for lx in 0..4_u8 {
+                        let idx = voxel::LocalPos::new(lx, ly, lz).unwrap().index();
+                        let mat = std::num::NonZeroU16::new(nat_ids[cursor]).unwrap();
+                        editor.set_natural(idx, NaturalSample::saturated(NaturalId(mat.get())));
+                        editor.set_block(idx, BlockId(blk_ids[cursor]));
+                        cursor += 1;
+                    }
+                }
+            }
+            let chunk = editor.finish();
+            let lod = LodCoord::new(2, ChunkCoord::new(0, 0, 0));
+            let lod_origin = lod.origin_voxel().unwrap();
+            let mut ss = SurfaceScratch::default();
+            {
+                let (densities, materials) = ss.halo_buffers_mut();
+                densities.fill(u8::MAX);
+                materials.fill(NaturalId(0));
+                apply_natural_chunk(
+                    lod,
+                    lod_origin,
+                    ChunkCoord::new(0, 0, 0),
+                    &chunk,
+                    densities,
+                    materials,
+                );
+            }
+            let nat_winner = {
+                let (_, materials) = ss.halo_buffers_mut();
+                materials[HALO * (1 + FIELD_EDGE + FIELD_EDGE * FIELD_EDGE)]
+            };
+            let blocks = ss.block_halo_buffer_mut();
+            blocks.fill(BlockId(0));
+            let mut c_blk = false;
+            let mut h_blk = false;
+            apply_block_chunk(
+                lod,
+                lod_origin,
+                ChunkCoord::new(0, 0, 0),
+                &chunk,
+                blocks,
+                &mut c_blk,
+                &mut h_blk,
+            );
+            let blk_winner = blocks[BLOCK_HALO * (1 + BLOCK_EDGE + BLOCK_EDGE2)];
+            (nat_winner, blk_winner)
+        };
+
+        let (nat_fwd, blk_fwd) = build_and_eval(false);
+        let (nat_rev, blk_rev) = build_and_eval(true);
+        assert_eq!(nat_fwd, NaturalId(24));
+        assert_eq!(nat_rev, NaturalId(24));
+        assert_eq!(blk_fwd, BlockId(30));
+        assert_eq!(blk_rev, BlockId(30));
     }
 }
