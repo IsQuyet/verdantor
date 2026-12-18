@@ -125,7 +125,7 @@ flowchart LR
 | 06 | [06-settings-single-authority-and-render-decoupling.md](./06-settings-single-authority-and-render-decoupling.md) | Track 1 · 设置/渲染 | None | `done` |
 | 07 | [07-collision-hit-forwarding-and-material-fixes.md](./07-collision-hit-forwarding-and-material-fixes.md) | Track 1 · 交互/材质 | None | `ready-for-agent` |
 | 08 | [08-local-collision-readiness-and-remove-near-l0-ring.md](./08-local-collision-readiness-and-remove-near-l0-ring.md) | Track 1 · 碰撞/LOD | None | `ready-for-agent` |
-| 09 | [09-redb-acid-persistence-and-fault-chunk-isolation.md](./09-redb-acid-persistence-and-fault-chunk-isolation.md) | Track 1 · 持久化 | `03`, `04` | `ready-for-agent` |
+| 09 | [09-redb-acid-persistence-and-fault-chunk-isolation.md](./09-redb-acid-persistence-and-fault-chunk-isolation.md) | Track 1 · 持久化 | `03`, `04` | `done` |
 | 10 | [10-shader-blend-and-triplanar-ab-verdict.md](./10-shader-blend-and-triplanar-ab-verdict.md) | Track 1 · 渲染实测 | `01`, `02`, `06` | `ready-for-agent` |
 | 11 | [11-exp-watertight-primary-mesher.md](./11-exp-watertight-primary-mesher.md) | Track 2 · EXP-A | `01`, `02` | `ready-for-agent` |
 | 12 | [12-exp-sparse-spatial-hierarchy-and-page-size.md](./12-exp-sparse-spatial-hierarchy-and-page-size.md) | Track 2 · EXP-B | `01`, `02`, `08` | `ready-for-agent` |

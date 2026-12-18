@@ -29,6 +29,8 @@
 | AB-008 | Wave 1 合流 | `crates/client/src/radial_ui.rs:1020`（`radial_wheel_shared_dock_context_sculpt_and_zero_arbitrage_loop`） | 82 路测试并发跑满共享 Rayon 池时偶发一次超时失败（碰撞网格尚未就绪即执行 `raycast().unwrap()`），重跑稳定通过。 | 既有测试并发时序脆弱性，与工单 01/02 改动无关。 | `planned` → 工单 `08`（局部碰撞就绪改造时顺手收紧测试等待条件） |
 | AB-009 | Wave 2 · `03` | `crates/client/src/title.rs`（`sanitize_ascii_display`） | 外部手动放入 `saves/` 的非 ASCII 世界目录名（例如两个不同中文名目录 `甲`、`乙`）按单字符替换为 `?` 后，列表显示与删除确认弹窗文案相同，不利于肉眼区分。 | 正常建档入口已强制纯 ASCII；外部目录区分属边缘体验优化。 | `open`（后续改用可区分 ASCII 十六进制转义或保留短哈希后缀） |
 | AB-010 | Wave 2 · `04` | `crates/client/src/menu.rs`、`crates/client/src/main.rs` | 通过 `--repro-pose` 启动的无盘内存世界（`streamer.storage().is_none()`）仍复用 `Save & Title` 按钮文案，实际执行无盘退回。 | 仅限开发者复现命令模式，不涉及玩家数据安全。 | `planned` → 工单 `23`（统一 Dev/复现态文案区分） |
+| AB-011 | Wave 3 · `09` | `crates/world/src/storage.rs`（`inspect_world_storage`） | 只读检查接口当前尚未同步检查并报告 `META_TABLE` 中 `world_instance_id` 长度异常（`open()` 会拒开该异常）。 | 不影响运行期数据安全与正常检查，留作后续顺手补齐。 | `open`（后续触碰 `storage.rs` 时顺手补充异常摘要项） |
+| AB-012 | Wave 3 · `09` | `crates/world/src/storage.rs`（`SharedState::pending`） | 持续磁盘写故障期间，FIFO `VecDeque<PendingBatch>` 持续积压载荷与 `pending_dirty_count` 逐次遍历统计尚无专项高压上限测量。 | 正常磁盘与常规故障恢复下队列极短，持续断盘场景归后续专项长跑/压力评估。 | `open`（后续可在 `34 (BM-08)` 或持久化压力复核时评估） |
 
 ---
 
