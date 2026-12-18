@@ -542,12 +542,17 @@ if (-not [string]::IsNullOrWhiteSpace($AaBaselineToml)) {
     }
     $aaMap = Parse-FlatToml $AaBaselineToml
     $aaMode = [string](Get-TomlVal $aaMap "mode" "")
+    $aaTotalRounds = [int](Get-TomlVal $aaMap "total_rounds" 0)
     $aaValid = [bool](Get-TomlVal $aaMap "all_rounds_valid" $false)
     $aaInvalidRounds = [int](Get-TomlVal $aaMap "invalid_rounds" 1)
     $aaThermal = [string](Get-TomlVal $aaMap "thermal_mode" "")
     $aaProfile = [string](Get-TomlVal $aaMap "profile" "")
     if ($aaMode -ne "aa") {
         Write-ErrLine "AaBaselineToml must have mode=""aa"" (got ""$aaMode""): $AaBaselineToml"
+        exit 2
+    }
+    if ($aaTotalRounds -lt 2) {
+        Write-ErrLine "AaBaselineToml must have total_rounds >= 2 (got $aaTotalRounds): $AaBaselineToml"
         exit 2
     }
     if (-not $aaValid -or $aaInvalidRounds -gt 0) {
@@ -579,9 +584,20 @@ $ReplayLabels = @($ReplayLabels | ForEach-Object { $_ -split "," } | ForEach-Obj
 
 if ($ReplayTomls.Count -gt 0) {
     # Replay/analyze existing TOML+CSV fixtures (deterministic test or post-hoc recomputation)
+    if ($Mode -eq "aa") {
+        if ($ReplayTomls.Count -lt 2) {
+            Write-ErrLine "-ReplayTomls requires >= 2 rounds for -Mode aa (got $($ReplayTomls.Count))"
+            exit 2
+        }
+        $badAaLabels = @($ReplayLabels | Where-Object { $_ -ne "A" })
+        if ($badAaLabels.Count -gt 0) {
+            Write-ErrLine "-Mode aa requires homogeneous single-artifact rounds with label 'A' (rejected labels: $($badAaLabels -join ', '))"
+            exit 2
+        }
+    }
     $schedule = @()
     for ($i = 0; $i -lt $ReplayTomls.Count; $i++) {
-        $lbl = if ($ReplayLabels.Count -gt $i) { $ReplayLabels[$i] } elseif ($Mode -eq "aa") { "A" } else {
+        $lbl = if ($Mode -eq "aa") { "A" } elseif ($ReplayLabels.Count -gt $i) { $ReplayLabels[$i] } else {
             switch ($i % 4) { 0 { "A" } 1 { "B" } 2 { "B" } 3 { "A" } }
         }
         $pairId = if ($Mode -eq "aa") { 0 } else { [int][Math]::Floor($i / 2) + 1 }
@@ -662,15 +678,15 @@ if ($ReplayTomls.Count -gt 0) {
 
 $allRounds = @($roundRecords.ToArray())
 
-# Enforce homogeneous build identity (artifact_id + git_commit) within each label group ("A", "B")
-$labelGroups = @($allRounds | ForEach-Object { $_.label } | Select-Object -Unique)
-foreach ($lbl in $labelGroups) {
-    $grp = @($allRounds | Where-Object { $_.label -eq $lbl })
-    if ($grp.Count -eq 0) { continue }
-    $firstAid = $grp[0].artifact_id
-    $firstCommit = $grp[0].git_commit
+# Enforce homogeneous build identity (artifact_id + git_commit):
+# - In -Mode aa, ALL rounds must be >= 2 copies of the exact same frozen artifact.
+# - In -Mode ab, each label group ("A", "B") must have internally homogeneous build identity.
+function Assert-HomogeneousGroup([object[]]$Group) {
+    if ($null -eq $Group -or $Group.Count -eq 0) { return }
+    $firstAid = $Group[0].artifact_id
+    $firstCommit = $Group[0].git_commit
     $mismatch = $false
-    foreach ($g in $grp) {
+    foreach ($g in $Group) {
         if ([string]::IsNullOrWhiteSpace($g.artifact_id) -and [string]::IsNullOrWhiteSpace($g.git_commit)) {
             $mismatch = $true
         }
@@ -679,13 +695,33 @@ foreach ($lbl in $labelGroups) {
         }
     }
     if ($mismatch) {
-        foreach ($g in $grp) {
+        foreach ($g in $Group) {
             $g.is_valid = $false
             if ([string]::IsNullOrWhiteSpace($g.invalid_reason)) {
                 $g.invalid_reason = "build_identity_mismatch"
             } elseif ($g.invalid_reason -notmatch "build_identity_mismatch") {
                 $g.invalid_reason = $g.invalid_reason + ";build_identity_mismatch"
             }
+        }
+    }
+}
+
+if ($Mode -eq "aa") {
+    Assert-HomogeneousGroup $allRounds
+} else {
+    $labelGroups = @($allRounds | ForEach-Object { $_.label } | Select-Object -Unique)
+    foreach ($lbl in $labelGroups) {
+        $grp = @($allRounds | Where-Object { $_.label -eq $lbl })
+        Assert-HomogeneousGroup $grp
+    }
+}
+if ($Mode -eq "aa" -and $allRounds.Count -lt 2) {
+    foreach ($g in $allRounds) {
+        $g.is_valid = $false
+        if ([string]::IsNullOrWhiteSpace($g.invalid_reason)) {
+            $g.invalid_reason = "aa_insufficient_rounds"
+        } elseif ($g.invalid_reason -notmatch "aa_insufficient_rounds") {
+            $g.invalid_reason = $g.invalid_reason + ";aa_insufficient_rounds"
         }
     }
 }
@@ -751,7 +787,7 @@ if ($Mode -eq "aa") {
         $st = Compute-SpreadStats $vals
         $tomlLines.Add("")
         $tomlLines.Add("[aa.$($mg.name)]")
-        if ($null -ne $st -and $vals.Count -eq $allRounds.Count) {
+        if ($null -ne $st -and $allRounds.Count -ge 2 -and $vals.Count -eq $allRounds.Count -and (-not $anyInvalid)) {
             $tomlLines.Add("count = $($st.count)")
             $tomlLines.Add("min_ms = $(Fmt-Num $st.min_ms 4)")
             $tomlLines.Add("max_ms = $(Fmt-Num $st.max_ms 4)")

@@ -617,14 +617,24 @@ pub(crate) struct RawFrameSample {
 
 #[cfg(any(feature = "profile-tracy", test))]
 const MAX_GPU_PASS_SAMPLES_PER_PHASE: usize = 4096;
-/// 进入正式测量窗后丢弃前 3 批在途 GPU 异步回读批次，阻断预热/上一阶段迟到时间戳跨阶段串入。
+
+/// 编码基准源阶段与圈次标签，通过 `DiagnosticsRecorder::record_u32` 随同批 GPU 时间戳一起回读；
+/// 0 保留给非测量态（冷载/预热/终点回签等待/换圈复位/结束），任何迟到跨阶段或跨圈批次均按源标签精确隔离。
 #[cfg(any(feature = "profile-tracy", test))]
-const GPU_READBACK_SETTLE_BATCHES: usize = 3;
+#[inline]
+const fn encode_bench_gpu_phase_tag(phase: SamplePhase, lap: usize) -> u32 {
+    match phase {
+        SamplePhase::Steady => 1,
+        SamplePhase::Moving => {
+            let lap_u32 = if lap == 0 { 1 } else { lap as u32 };
+            (lap_u32 << 2) | 2
+        }
+    }
+}
 
 #[cfg(any(feature = "profile-tracy", test))]
 #[derive(Default)]
 struct GpuPhaseAccum {
-    settle_batches_left: usize,
     discarded_transition_batches: usize,
     batch_count: usize,
     multi_view_batches_seen: usize,
@@ -652,14 +662,8 @@ impl GpuPhaseAccum {
         }
     }
 
-    #[inline]
-    fn begin_phase_settle(&mut self, settle_batches: usize) {
-        self.settle_batches_left = settle_batches;
-    }
-
-    fn record_batch(&mut self, batch: GpuPassBatch) {
-        if self.settle_batches_left > 0 {
-            self.settle_batches_left -= 1;
+    fn record_batch(&mut self, batch: GpuPassBatch, expected_source_tag: u32) {
+        if batch.source_phase_tag != Some(expected_source_tag) {
             self.discarded_transition_batches += 1;
             return;
         }
@@ -1072,7 +1076,19 @@ impl BenchRunner {
     }
 
     #[cfg(any(feature = "profile-tracy", test))]
-    fn flush_gpu_pass_baseline(&mut self, phase: SamplePhase, store: Option<&DiagnosticsStore>) {
+    #[inline]
+    fn active_gpu_phase_tag(&self) -> u32 {
+        match self.phase {
+            BenchPhase::StableMeasure => encode_bench_gpu_phase_tag(SamplePhase::Steady, 0),
+            BenchPhase::MovingMeasure => {
+                encode_bench_gpu_phase_tag(SamplePhase::Moving, self.mv.current_lap)
+            }
+            _ => 0,
+        }
+    }
+
+    #[cfg(any(feature = "profile-tracy", test))]
+    fn flush_gpu_pass_baseline(&mut self, store: Option<&DiagnosticsStore>) {
         if !self.is_gpu_profiling_enabled() {
             return;
         }
@@ -1081,16 +1097,6 @@ impl BenchRunner {
                 Some(prev) => prev.max(latest),
                 None => latest,
             });
-        }
-        match phase {
-            SamplePhase::Steady => self
-                .steady
-                .gpu_batches
-                .begin_phase_settle(GPU_READBACK_SETTLE_BATCHES),
-            SamplePhase::Moving => self
-                .moving
-                .gpu_batches
-                .begin_phase_settle(GPU_READBACK_SETTLE_BATCHES),
         }
     }
 
@@ -1102,10 +1108,16 @@ impl BenchRunner {
         let Some(store) = store else {
             return;
         };
+        let expected_tag = match phase {
+            SamplePhase::Steady => encode_bench_gpu_phase_tag(SamplePhase::Steady, 0),
+            SamplePhase::Moving => {
+                encode_bench_gpu_phase_tag(SamplePhase::Moving, self.mv.current_lap)
+            }
+        };
         if let Some(batch) = collect_fresh_gpu_pass_batch(store, &mut self.last_gpu_batch_time) {
             match phase {
-                SamplePhase::Steady => self.steady.gpu_batches.record_batch(batch),
-                SamplePhase::Moving => self.moving.gpu_batches.record_batch(batch),
+                SamplePhase::Steady => self.steady.gpu_batches.record_batch(batch, expected_tag),
+                SamplePhase::Moving => self.moving.gpu_batches.record_batch(batch, expected_tag),
             }
         }
     }
@@ -1229,6 +1241,55 @@ pub struct BenchPlugin {
     pub outcome: Arc<Mutex<Option<BenchOutcome>>>,
 }
 
+#[cfg(feature = "profile-tracy")]
+#[derive(Resource, Default)]
+struct ExtractedBenchGpuPhaseTag(u32);
+
+#[cfg(feature = "profile-tracy")]
+fn extract_bench_gpu_phase_tag(
+    runner: bevy::render::Extract<Option<Res<BenchRunner>>>,
+    mut extracted: ResMut<ExtractedBenchGpuPhaseTag>,
+) {
+    extracted.0 = runner
+        .as_deref()
+        .map_or(0, BenchRunner::active_gpu_phase_tag);
+}
+
+#[cfg(feature = "profile-tracy")]
+fn record_bench_gpu_phase_tag(
+    extracted: Res<ExtractedBenchGpuPhaseTag>,
+    recorder: Option<Res<bevy::render::diagnostic::DiagnosticsRecorder>>,
+    render_device: Res<bevy::render::renderer::RenderDevice>,
+    render_queue: Res<bevy::render::renderer::RenderQueue>,
+    mut pending_buffers: ResMut<bevy::render::renderer::PendingCommandBuffers>,
+    mut tag_buffer: Local<Option<bevy::render::render_resource::Buffer>>,
+) {
+    use bevy::render::diagnostic::RecordDiagnostics;
+    use bevy::render::render_resource::{BufferDescriptor, BufferUsages, CommandEncoderDescriptor};
+
+    let Some(recorder) = recorder else {
+        return;
+    };
+    let buf = tag_buffer.get_or_insert_with(|| {
+        render_device.create_buffer(&BufferDescriptor {
+            label: Some("verdantor_bench_gpu_phase_tag_src"),
+            size: 4,
+            usage: BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    });
+    render_queue.write_buffer(buf, 0, &extracted.0.to_le_bytes());
+    let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
+        label: Some("verdantor_bench_gpu_phase_tag_encoder"),
+    });
+    recorder.record_u32(
+        &mut encoder,
+        &buf.slice(..),
+        crate::diagnostics::BENCH_GPU_PHASE_TAG_NAME,
+    );
+    pending_buffers.push_encoder(encoder, "verdantor_bench_gpu_phase_tag");
+}
+
 impl Plugin for BenchPlugin {
     fn build(&self, app: &mut App) {
         let mut cfg = self.config.clone();
@@ -1247,6 +1308,16 @@ impl Plugin for BenchPlugin {
             render_app
                 .insert_resource(adapter_shared.clone())
                 .add_systems(ExtractSchedule, collect_bench_adapter_details);
+            #[cfg(feature = "profile-tracy")]
+            render_app
+                .init_resource::<ExtractedBenchGpuPhaseTag>()
+                .add_systems(ExtractSchedule, extract_bench_gpu_phase_tag)
+                .add_systems(
+                    bevy::render::renderer::RenderGraph,
+                    record_bench_gpu_phase_tag
+                        .after(bevy::render::renderer::RenderGraphSystems::Render)
+                        .before(bevy::render::diagnostic::resolve_encoder),
+                );
         }
         if !app
             .world()
@@ -1340,7 +1411,7 @@ fn step_benchmark_move(
     match runner.phase {
         BenchPhase::StableAnchor => {
             #[cfg(any(feature = "profile-tracy", test))]
-            runner.flush_gpu_pass_baseline(SamplePhase::Steady, diag_store.as_deref());
+            runner.flush_gpu_pass_baseline(diag_store.as_deref());
             runner.steady.begin_window(now_ns, &sync);
             runner.phase_last_sample_ns = Some(now_ns);
             runner.phase = BenchPhase::StableMeasure;
@@ -1377,7 +1448,7 @@ fn step_benchmark_move(
         }
         BenchPhase::MovingAnchor => {
             #[cfg(any(feature = "profile-tracy", test))]
-            runner.flush_gpu_pass_baseline(SamplePhase::Moving, diag_store.as_deref());
+            runner.flush_gpu_pass_baseline(diag_store.as_deref());
             runner.mv.start_pose = Some(cam_state.world_meters(camera.translation));
             runner.moving.begin_window(now_ns, &sync);
             runner.phase_last_sample_ns = Some(now_ns);
@@ -4142,7 +4213,14 @@ mod tests {
         let no_samples = accum_empty.finalize(true, Some(true));
         assert!(!no_samples.available);
         assert_eq!(no_samples.missing_reason, Some("no_fresh_samples"));
-        accum_empty.record_batch(GpuPassBatch::default());
+        let steady_tag_check = encode_bench_gpu_phase_tag(SamplePhase::Steady, 0);
+        accum_empty.record_batch(
+            GpuPassBatch {
+                source_phase_tag: Some(steady_tag_check),
+                ..Default::default()
+            },
+            steady_tag_check,
+        );
         assert_eq!(accum_empty.batch_count, 1);
 
         // 3. 端到端阶段隔离：预热帧 GPU 批次绝不串入 steady；steady 批次绝不串入 moving；
@@ -4166,30 +4244,53 @@ mod tests {
             .timestamp_query_supported
             .store(true, Ordering::Relaxed);
 
-        let push_batch =
-            |app: &mut App, t: Instant, opaque: &[f64], depth: &[f64], shadow: &[f64], ui: f64| {
-                let mut store = app.world_mut().resource_mut::<DiagnosticsStore>();
-                let upsert = |store: &mut DiagnosticsStore, path: &'static str, vals: &[f64]| {
-                    let dp = DiagnosticPath::new(path);
-                    if store.get(&dp).is_none() {
-                        store.add(Diagnostic::new(dp.clone()));
-                    }
-                    let d = store.get_mut(&dp).unwrap();
-                    for &v in vals {
-                        d.add_measurement(DiagnosticMeasurement { time: t, value: v });
-                    }
-                };
-                upsert(&mut store, "render/main_opaque_pass_3d/elapsed_gpu", opaque);
-                upsert(&mut store, "render/early prepass/elapsed_gpu", depth);
+        let push_batch = |app: &mut App,
+                          t: Instant,
+                          source_tag: Option<u32>,
+                          opaque: &[f64],
+                          depth: &[f64],
+                          shadow: &[f64],
+                          ui: f64| {
+            let mut store = app.world_mut().resource_mut::<DiagnosticsStore>();
+            let upsert = |store: &mut DiagnosticsStore, path: &'static str, vals: &[f64]| {
+                let dp = DiagnosticPath::new(path);
+                if store.get(&dp).is_none() {
+                    store.add(Diagnostic::new(dp.clone()));
+                }
+                let d = store.get_mut(&dp).unwrap();
+                for &v in vals {
+                    d.add_measurement(DiagnosticMeasurement { time: t, value: v });
+                }
+            };
+            if let Some(tag) = source_tag {
                 upsert(
                     &mut store,
-                    "render/per_view_shadow_pass/elapsed_gpu",
-                    shadow,
+                    crate::diagnostics::BENCH_GPU_PHASE_TAG_PATH,
+                    &[tag as f64],
                 );
-                upsert(&mut store, "render/ui/elapsed_gpu", &[ui]);
-                upsert(&mut store, "render/auxiliary_views/elapsed_gpu", &[0.12]);
-                upsert(&mut store, "render/cas/cas_pass/elapsed_gpu", &[50.0]);
-            };
+            }
+            upsert(&mut store, "render/main_opaque_pass_3d/elapsed_gpu", opaque);
+            upsert(&mut store, "render/early prepass/elapsed_gpu", depth);
+            upsert(
+                &mut store,
+                "render/per_view_shadow_pass/elapsed_gpu",
+                shadow,
+            );
+            upsert(&mut store, "render/ui/elapsed_gpu", &[ui]);
+            upsert(&mut store, "render/auxiliary_views/elapsed_gpu", &[0.12]);
+            upsert(&mut store, "render/cas/cas_pass/elapsed_gpu", &[50.0]);
+        };
+
+        let steady_tag = encode_bench_gpu_phase_tag(SamplePhase::Steady, 0);
+        let moving_lap1_tag = encode_bench_gpu_phase_tag(SamplePhase::Moving, 1);
+        let moving_lap2_tag = encode_bench_gpu_phase_tag(SamplePhase::Moving, 2);
+        assert_eq!(
+            app_on
+                .world()
+                .resource::<BenchRunner>()
+                .active_gpu_phase_tag(),
+            0
+        );
 
         let t_base = Instant::now();
         let mut warmup_injected = false;
@@ -4204,40 +4305,64 @@ mod tests {
             match phase {
                 BenchPhase::StableWarmup if !warmup_injected => {
                     warmup_injected = true;
-                    // 故意注入极端预热脏值 99.0ms，验证进入 steady 时必须被清洗丢弃。
-                    push_batch(&mut app_on, t, &[99.0], &[20.0], &[10.0], 5.0);
+                    // 故意注入极端预热脏值 99.0ms（源标签 0），验证进入 steady 时必须被清洗丢弃。
+                    push_batch(&mut app_on, t, Some(0), &[99.0], &[20.0], &[10.0], 5.0);
                 }
-                BenchPhase::StableMeasure if steady_count < 6 => {
+                BenchPhase::StableMeasure if steady_count < 8 => {
                     steady_count += 1;
-                    // 前 3 批模拟来自预热期 GPU 管线在途的迟到回读脏值（88.0ms），必须被 settle 隔离丢弃；
-                    // 后 3 批为真实 steady 样本，且第 4-6 批（真实第 1-3 批）分别覆盖多视图拒收与单视图精准样本。
-                    if steady_count <= GPU_READBACK_SETTLE_BATCHES {
-                        push_batch(&mut app_on, t, &[88.0], &[18.0], &[9.0], 4.0);
+                    // 前 4 批模拟来自预热期的 4 批迟到在途回读（超过旧 3 批上界！），第 5 批缺失源标签：
+                    // 全部 5 批必须按源标签精确隔离丢弃，绝不串入 steady！
+                    // 第 6–8 批为真实 steady 样本（含单相机 EARLY+LATE 两条 per_view_shadow_pass）。
+                    if steady_count <= 4 {
+                        push_batch(&mut app_on, t, Some(0), &[88.0], &[18.0], &[9.0], 4.0);
+                    } else if steady_count == 5 {
+                        push_batch(&mut app_on, t, None, &[88.0], &[18.0], &[9.0], 4.0);
                     } else {
-                        let idx = steady_count - GPU_READBACK_SETTLE_BATCHES;
+                        let idx = steady_count - 5;
                         push_batch(
                             &mut app_on,
                             t,
+                            Some(steady_tag),
                             &[2.0 + idx as f64 * 0.1],
                             &[0.5],
-                            &[0.6],
+                            &[0.45, 0.15],
                             0.2,
                         );
                     }
                 }
-                BenchPhase::MovingMeasure if moving_count < 6 => {
+                BenchPhase::MovingMeasure if moving_count < 8 => {
                     moving_count += 1;
-                    // 前 3 批模拟从 steady 过渡到 moving 的迟到回读脏值（77.0ms），必须被 settle 隔离丢弃。
-                    if moving_count <= GPU_READBACK_SETTLE_BATCHES {
-                        push_batch(&mut app_on, t, &[77.0], &[15.0], &[8.0], 3.0);
-                    } else {
-                        let idx = moving_count - GPU_READBACK_SETTLE_BATCHES;
+                    // 前 4 批模拟来自 steady 的 4 批迟到回读（源标签 steady_tag），第 5 批模拟异圈标签：
+                    // 全部 5 批必须按源标签隔离丢弃，第 6–8 批为真实 moving(lap 1) 样本。
+                    if moving_count <= 4 {
                         push_batch(
                             &mut app_on,
                             t,
+                            Some(steady_tag),
+                            &[77.0],
+                            &[15.0],
+                            &[8.0],
+                            3.0,
+                        );
+                    } else if moving_count == 5 {
+                        push_batch(
+                            &mut app_on,
+                            t,
+                            Some(moving_lap2_tag),
+                            &[77.0],
+                            &[15.0],
+                            &[8.0],
+                            3.0,
+                        );
+                    } else {
+                        let idx = moving_count - 5;
+                        push_batch(
+                            &mut app_on,
+                            t,
+                            Some(moving_lap1_tag),
                             &[3.0 + idx as f64 * 0.2],
                             &[0.8],
-                            &[0.7],
+                            &[0.50, 0.20],
                             0.25,
                         );
                     }
@@ -4257,12 +4382,9 @@ mod tests {
         let sg = &parsed_on["steady"]["gpu_pass_ms"];
         assert_eq!(sg["available"].as_bool(), Some(true));
         assert!(sg.get("missing_reason").is_none());
-        assert_eq!(
-            sg["discarded_transition_batches"].as_integer(),
-            Some(GPU_READBACK_SETTLE_BATCHES as i64)
-        );
+        assert_eq!(sg["discarded_transition_batches"].as_integer(), Some(5));
         assert_eq!(sg["main_opaque_pass"]["samples"].as_integer(), Some(3));
-        // steady 中位值应为 2.20ms（绝不包含预热 99.0ms 或迟到过渡 88.0ms）。
+        // steady 中位值应为 2.20ms（绝不包含预热 99.0ms、第 4 批迟到 88.0ms 或无标签批次），早晚阴影合计 0.60ms。
         assert!((sg["main_opaque_pass"]["p50_ms"].as_float().unwrap() - 2.2).abs() < 1e-6);
         assert!((sg["depth_prepass"]["p50_ms"].as_float().unwrap() - 0.5).abs() < 1e-6);
         assert!((sg["shadow_pass"]["p50_ms"].as_float().unwrap() - 0.6).abs() < 1e-6);
@@ -4271,21 +4393,22 @@ mod tests {
         assert!((sg["gpu_total"]["p50_ms"].as_float().unwrap() - 3.62).abs() < 1e-6);
 
         let mg = &parsed_on["moving"]["gpu_pass_ms"];
-        assert_eq!(
-            mg["discarded_transition_batches"].as_integer(),
-            Some(GPU_READBACK_SETTLE_BATCHES as i64)
-        );
+        assert_eq!(mg["discarded_transition_batches"].as_integer(), Some(5));
         assert_eq!(mg["main_opaque_pass"]["samples"].as_integer(), Some(3));
         assert!((mg["main_opaque_pass"]["p50_ms"].as_float().unwrap() - 3.4).abs() < 1e-6);
 
         // 4. 全部有效批次均为歧义双 3D 相机时，必须明确标为 ambiguous_multi_view 而拒绝错归属。
         let mut amb_accum = GpuPhaseAccum::default();
-        amb_accum.record_batch(GpuPassBatch {
-            multi_view_main_opaque_count: 2,
-            ambiguous_multi_view: true,
-            raw_paths: vec!["render/main_opaque_pass_3d/elapsed_gpu".to_owned()],
-            ..Default::default()
-        });
+        amb_accum.record_batch(
+            GpuPassBatch {
+                multi_view_main_opaque_count: 2,
+                ambiguous_multi_view: true,
+                source_phase_tag: Some(steady_tag),
+                raw_paths: vec!["render/main_opaque_pass_3d/elapsed_gpu".to_owned()],
+                ..Default::default()
+            },
+            steady_tag,
+        );
         let amb_metrics = amb_accum.finalize(true, Some(true));
         assert!(!amb_metrics.available);
         assert_eq!(amb_metrics.missing_reason, Some("ambiguous_multi_view"));

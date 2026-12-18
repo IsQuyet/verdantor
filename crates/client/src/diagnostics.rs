@@ -976,6 +976,12 @@ pub(crate) fn latest_gpu_batch_time(store: &DiagnosticsStore) -> Option<Instant>
     latest_time
 }
 
+/// 与单帧 GPU 时间戳同批回读的基准源阶段/圈次标签名（由 `DiagnosticsRecorder::record_u32` 随同帧写入）。
+#[cfg(feature = "profile-tracy")]
+pub(crate) const BENCH_GPU_PHASE_TAG_NAME: &str = "verdantor_bench_phase_tag";
+#[cfg(any(feature = "profile-tracy", test))]
+pub(crate) const BENCH_GPU_PHASE_TAG_PATH: &str = "render/verdantor_bench_phase_tag";
+
 /// 单批异步硬件 GPU Pass 耗时拆解（严格分离主 3D 视图、深度预通道、阴影、显式后处理/UI 与未分类通道，不累加嵌套子区间）。
 #[cfg(any(feature = "profile-tracy", test))]
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -994,6 +1000,8 @@ pub(crate) struct GpuPassBatch {
     pub(crate) raw_paths: Vec<String>,
     pub(crate) multi_view_main_opaque_count: usize,
     pub(crate) ambiguous_multi_view: bool,
+    /// 同批随帧回读的基准源阶段/圈次标签（`None` 表示缺失或存在多条冲突标签）。
+    pub(crate) source_phase_tag: Option<u32>,
 }
 
 #[cfg(any(feature = "profile-tracy", test))]
@@ -1066,7 +1074,8 @@ pub(crate) fn collect_fresh_gpu_pass_batch(
         .find(|d| d.is_enabled && d.path().as_str() == "render/main_opaque_pass_3d/elapsed_gpu")
         .map_or(0, count_for_time);
 
-    // 同批次出现多个 main_opaque_pass_3d 或多个 3D prepass/shadow 读数时无法区分主/副相机，禁止盲取第 0 条。
+    // 同批次出现多个 main_opaque_pass_3d 或同名 3D 深度预通道时无法区分主/副相机，禁止盲取第 0 条；
+    // Bevy 0.20.1 单 3D 相机在 EARLY/LATE 阴影阶段均会输出同名 per_view_shadow_pass，属单视图合法早晚两段，须求和而非误判多相机。
     let multi_3d_pass = store.iter().any(|d| {
         if !is_top_level_gpu_pass_diag(d) {
             return false;
@@ -1075,13 +1084,31 @@ pub(crate) fn collect_fresh_gpu_pass_batch(
         let pass = &path["render/".len()..path.len() - "/elapsed_gpu".len()];
         matches!(
             classify_top_level_gpu_pass(pass),
-            GpuPassBucket::MainOpaque3d | GpuPassBucket::DepthPrepass | GpuPassBucket::Shadow
+            GpuPassBucket::MainOpaque3d | GpuPassBucket::DepthPrepass
         ) && count_for_time(d) > 1
     });
+
+    let source_phase_tag = store
+        .iter()
+        .find(|d| d.is_enabled && d.path().as_str() == BENCH_GPU_PHASE_TAG_PATH)
+        .and_then(|d| {
+            let tags: Vec<u32> = d
+                .measurements()
+                .filter(|m| {
+                    m.time == batch_time
+                        && m.value.is_finite()
+                        && m.value >= 0.0
+                        && m.value <= u32::MAX as f64
+                })
+                .map(|m| m.value.round() as u32)
+                .collect();
+            (tags.len() == 1).then(|| tags[0])
+        });
 
     let mut batch = GpuPassBatch {
         multi_view_main_opaque_count: main_opaque_count,
         ambiguous_multi_view: multi_3d_pass,
+        source_phase_tag,
         ..Default::default()
     };
 
@@ -2559,7 +2586,7 @@ mod tests {
                 }
             };
 
-        // 1. 单主 3D 视图 + 2D/UI + 未分类通道（auxiliary_views / main_transparent_pass_3d）必须精确分桶。
+        // 1. 单主 3D 视图（含 Bevy 0.20.1 EARLY+LATE 两条同名 per_view_shadow_pass）+ 2D/UI + 未分类通道必须精确分桶。
         let mut store = DiagnosticsStore::default();
         let mut last_batch_time = None;
         let t1 = Instant::now();
@@ -2574,8 +2601,9 @@ mod tests {
             &mut store,
             t1,
             "render/per_view_shadow_pass/elapsed_gpu",
-            &[0.75],
+            &[0.55, 0.20],
         );
+        add_diag(&mut store, t1, BENCH_GPU_PHASE_TAG_PATH, &[5.0]);
         add_diag(&mut store, t1, "render/ui/elapsed_gpu", &[0.20]);
         add_diag(
             &mut store,
@@ -2608,9 +2636,10 @@ mod tests {
             .expect("fresh GPU batch must be collected");
         assert!(!batch.ambiguous_multi_view);
         assert_eq!(batch.multi_view_main_opaque_count, 1);
+        assert_eq!(batch.source_phase_tag, Some(5));
         assert!((batch.main_opaque_pass_ms.unwrap() - 2.40).abs() < 1e-6);
         assert!((batch.depth_prepass_ms.unwrap() - 0.55).abs() < 1e-6);
-        // auxiliary_views 绝不能混入 shadow_pass。
+        // 早晚两条同名 per_view_shadow_pass 须合计为 0.75ms，且 auxiliary_views 绝不能混入 shadow_pass。
         assert!((batch.shadow_pass_ms.unwrap() - 0.75).abs() < 1e-6);
         assert_eq!(
             batch.shadow_pass_paths,
