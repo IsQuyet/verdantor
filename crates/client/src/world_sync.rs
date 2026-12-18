@@ -1759,6 +1759,7 @@ impl WorldSyncState {
         } else if let Some(prev) = self.remove_superseded(coord) {
             self.despawn_chunk_immediately(commands, meshes, coord, prev);
         }
+        self.flush_overlapping_pending_retirements(commands, meshes, coord);
     }
 
     fn retire_resolved_superseded(&mut self, commands: &mut Commands, meshes: &mut Assets<Mesh>) {
@@ -3903,7 +3904,8 @@ mod tests {
         let target_lod = LodCoord::l0(target_c0);
         let anc = LodCoord::new(1, ChunkCoord::new(1, 1, 0));
 
-        for (round, keep_parent_arc) in [true, false].into_iter().enumerate() {
+        let cases = [(true, false), (false, false), (true, true), (false, true)];
+        for (round, (keep_parent_arc, carve_to_empty)) in cases.into_iter().enumerate() {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
@@ -3992,6 +3994,7 @@ mod tests {
                 drop(anc_arc);
             }
             assert!(sync.installed.contains_key(&anc));
+            let anc_entity = sync.installed[&anc].entity;
 
             // 2. 切入细化视图并让 7 个空兄弟及其 26 邻域（dist_sq <= 9）先就绪短路进 staged_meshes，
             //    而 target_c0=(2,2,0) 因邻块 (1,1,-1) (dist_sq = 12) 尚未生成而停留在 needs_mesh。
@@ -4026,20 +4029,15 @@ mod tests {
                         true
                     })
             };
-            while !seven_siblings_meshed_ready(&streamer) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !seven_siblings_meshed_ready(&streamer) || streamer.stats().in_flight_mesh > 0 {
+                assert!(Instant::now() < deadline, "7 个空兄弟构网就绪轮询超时");
                 ev.clear();
                 streamer.poll_with_budget(&mut ev, None);
                 for e in ev.drain(..) {
                     sync.apply_world_event(e);
                 }
                 std::thread::sleep(Duration::from_millis(1));
-            }
-            // 等待已派发的 7 个空兄弟在 Rayon 构网完成并进入 staged_meshes，同时 (1,1,-1) (dist_sq=12) 仍未生成。
-            std::thread::sleep(Duration::from_millis(20));
-            ev.clear();
-            streamer.poll_with_budget(&mut ev, None);
-            for e in ev.drain(..) {
-                sync.apply_world_event(e);
             }
             assert!(streamer.chunk(ChunkCoord::new(1, 1, -1)).is_none());
             assert!(streamer.chunk(target_c0).is_some());
@@ -4050,14 +4048,19 @@ mod tests {
                 "编辑前父块 anc 仍应处于已安装可见态"
             );
 
-            // 3. 同帧编辑唯一非空子块触发 release_refinement(anc)，并立即调用 apply_edit_meshes_immediately。
-            let outcome = streamer.edit_block([2 * 32 + 4, 2 * 32 + 8, 4], brick);
+            // 3. 同帧编辑唯一非空子块（加砖或挖空至空几何）触发 release_refinement(anc)，
+            //    并立即调用 apply_edit_meshes_immediately。
+            let outcome = if carve_to_empty {
+                streamer.edit_block([2 * 32 + 4, 2 * 32 + 4, 4], world::BLOCK_AIR)
+            } else {
+                streamer.edit_block([2 * 32 + 4, 2 * 32 + 8, 4], brick)
+            };
             assert_eq!(outcome.modified_voxels, 1);
             assert!(
                 outcome
                     .updated_meshes
                     .iter()
-                    .any(|(c, g)| *c == target_lod && !g.is_empty())
+                    .any(|(c, g)| *c == target_lod && g.is_empty() == carve_to_empty)
             );
             {
                 let mut state: SystemState<(Commands, ResMut<Assets<Mesh>>)> =
@@ -4074,9 +4077,18 @@ mod tests {
                 state.apply(&mut world);
             }
 
-            // 4. 严苛断言当帧（下帧 Stream 运行前）ECS 可见性绝无父子重叠，且字节守恒。
-            assert!(sync.installed.contains_key(&target_lod));
+            // 4. 严苛断言当帧（下帧 Stream 运行前）ECS 可见性绝无父子重叠、粗父块已隐藏/销毁且字节守恒。
+            assert_eq!(sync.installed.contains_key(&target_lod), !carve_to_empty);
             assert!(!sync.installed.contains_key(&anc));
+            if keep_parent_arc {
+                assert!(sync.gpu_lru.contains_entity(anc, anc_entity));
+                assert_eq!(
+                    *world.entity(anc_entity).get::<Visibility>().unwrap(),
+                    Visibility::Hidden
+                );
+            } else {
+                assert!(world.get_entity(anc_entity).is_err());
+            }
             assert_ecs_visible_no_overlap_and_bytes_conserved(&mut world, &sync);
 
             streamer.shutdown_discard();
