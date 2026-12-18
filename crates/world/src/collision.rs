@@ -336,7 +336,7 @@ struct TriSample {
 }
 
 #[derive(Debug)]
-pub(crate) struct ColliderSlot {
+struct ColliderSlot {
     geometry: Arc<SurfaceGeometry>,
     bvh: OnceLock<ChunkCollider>,
 }
@@ -379,32 +379,17 @@ impl WorldCollider {
         }
     }
 
-    /// 插入或更新 L0 区块共享碰撞体（仅记录共享几何并重置懒建槽位）；空网格自动移除旧碰撞体。
+    /// 插入或更新 L0 区块共享碰撞体（仅记录共享几何并重置懒建槽位；同 `Arc` 跳过以保留懒建 BVH）；空网格自动移除旧碰撞体。
     pub fn upsert(&mut self, coord: ChunkCoord, geometry: Arc<SurfaceGeometry>) {
         if geometry.is_empty() {
             self.chunks.remove(&coord);
-        } else {
-            self.chunks.insert(coord, ColliderSlot::new(geometry));
-        }
-    }
-
-    pub(crate) fn upsert_deferred(
-        &mut self,
-        coord: ChunkCoord,
-        geometry: Arc<SurfaceGeometry>,
-        dropped: &mut Vec<ColliderSlot>,
-    ) {
-        if geometry.is_empty() {
-            if let Some(prev) = self.chunks.remove(&coord) {
-                dropped.push(prev);
-            }
         } else if self
             .chunks
             .get(&coord)
             .is_some_and(|slot| Arc::ptr_eq(&slot.geometry, &geometry))
         {
-        } else if let Some(prev) = self.chunks.insert(coord, ColliderSlot::new(geometry)) {
-            dropped.push(prev);
+        } else {
+            self.chunks.insert(coord, ColliderSlot::new(geometry));
         }
     }
 
@@ -423,15 +408,8 @@ impl WorldCollider {
             .and_then(|slot| slot.bvh.into_inner())
     }
 
-    pub(crate) fn remove_deferred(
-        &mut self,
-        coord: ChunkCoord,
-        dropped: &mut Vec<ColliderSlot>,
-    ) -> Option<Arc<SurfaceGeometry>> {
-        let prev = self.chunks.remove(&coord)?;
-        let geom = Arc::clone(&prev.geometry);
-        dropped.push(prev);
-        Some(geom)
+    pub(crate) fn remove_geometry(&mut self, coord: ChunkCoord) -> Option<Arc<SurfaceGeometry>> {
+        self.chunks.remove(&coord).map(|slot| slot.geometry)
     }
 
     pub fn clear(&mut self) {

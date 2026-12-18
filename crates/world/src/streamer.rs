@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use voxel::{BlockId, CHUNK_VOLUME, ChunkCoord, ChunkData, LocalPos, NaturalId};
 
 use crate::{
-    collision::{ColliderSlot, WorldCollider, aabb_overhang_chunk_bounds},
+    collision::{WorldCollider, aabb_overhang_chunk_bounds},
     content::ContentRegistry,
     edit::{self, EditOutcome, MinedVoxel, PickedVoxel},
     lighting::{ChunkLightSummary, LightChunkUpdate, LightWorld},
@@ -234,10 +234,8 @@ pub struct WorldStreamer {
     hysteresis_l0: HashSet<ChunkCoord>,
     staged_meshes: HashMap<LodCoord, Arc<SurfaceGeometry>>,
     stale_delivered: HashSet<LodCoord>,
-    priority_events: Vec<WorldEvent>,
     pending_events: Vec<WorldEvent>,
     collider: WorldCollider,
-    dropped_colliders: Vec<ColliderSlot>,
     empty_geometry: Arc<SurfaceGeometry>,
     mesh_cache: MeshLruCache,
     cache_restored_l0: HashSet<ChunkCoord>,
@@ -287,10 +285,8 @@ impl WorldStreamer {
             hysteresis_l0: HashSet::new(),
             staged_meshes: HashMap::new(),
             stale_delivered: HashSet::new(),
-            priority_events: Vec::new(),
             pending_events: Vec::new(),
             collider: WorldCollider::new(),
-            dropped_colliders: Vec::new(),
             empty_geometry: Arc::new(SurfaceGeometry::default()),
             mesh_cache: MeshLruCache::new(DEFAULT_MESH_LRU_MAX_ENTRIES, DEFAULT_MESH_LRU_MAX_BYTES),
             cache_restored_l0: HashSet::new(),
@@ -415,7 +411,6 @@ impl WorldStreamer {
         self.staged_meshes.clear();
         self.stale_delivered.clear();
         self.pending_light_dirty.clear();
-        self.priority_events.clear();
         self.pending_events.clear();
         self.mesh_cache.clear();
         self.cache_restored_l0.clear();
@@ -767,33 +762,29 @@ impl WorldStreamer {
                 self.sync_l0_collider(coord, &geom);
                 self.staged_meshes.insert(lod, Arc::clone(&geom));
                 if self.are_desired_descendants_ready(anc) {
-                    let mut priority = std::mem::take(&mut self.priority_events);
-                    self.release_refinement(anc, &mut priority);
-                    self.flush_ready_transitions(&mut priority);
-                    self.priority_events = priority;
+                    let mut pending = std::mem::take(&mut self.pending_events);
+                    self.release_refinement(anc, &mut pending);
+                    self.flush_ready_transitions(&mut pending);
+                    self.pending_events = pending;
                 }
             } else {
                 self.stale_delivered.remove(&lod);
                 self.insert_delivered(lod);
                 self.sync_l0_collider(coord, &geom);
-                self.priority_events.retain(
-                    |ev| !matches!(ev, WorldEvent::MeshReady { coord: c, .. } if *c == lod),
-                );
-                self.pending_events.retain(
-                    |ev| !matches!(ev, WorldEvent::MeshReady { coord: c, .. } if *c == lod),
-                );
-                self.priority_events.push(WorldEvent::MeshReady {
-                    coord: lod,
-                    geometry: Arc::clone(&geom),
-                });
-                let mut priority = std::mem::take(&mut self.priority_events);
-                self.unload_stale_descendants(lod, &mut priority);
-                self.priority_events = priority;
+                let mut pending = std::mem::take(&mut self.pending_events);
+                self.unload_stale_descendants(lod, &mut pending);
+                self.pending_events = pending;
             }
             updated_meshes.push((lod, geom));
         }
 
-        self.flush_dropped_colliders();
+        self.pending_events.retain(|ev| {
+            !matches!(
+                ev,
+                WorldEvent::MeshReady { coord, .. }
+                    if updated_meshes.iter().any(|(u, _)| u == coord)
+            )
+        });
         updated_meshes
     }
 
@@ -962,7 +953,6 @@ impl WorldStreamer {
             && self.in_flight_lod.is_empty()
             && self.pending_light_dirty.is_empty()
             && self.unpushed_light_l0.is_empty()
-            && self.priority_events.is_empty()
             && self.pending_events.is_empty()
     }
 
@@ -1054,8 +1044,7 @@ impl WorldStreamer {
                 self.needs_mesh.remove(&coord);
                 self.ready_mesh.remove(&coord);
                 if self.staged_meshes.remove(&lod).is_some() {
-                    self.collider
-                        .remove_deferred(coord, &mut self.dropped_colliders);
+                    let _ = self.collider.remove_geometry(coord);
                 }
                 removed_l0.push(coord);
 
@@ -1274,7 +1263,6 @@ impl WorldStreamer {
         }
 
         self.flush_ready_transitions(&mut flushed);
-        self.flush_dropped_colliders();
         if self.dispatch_pending(&mut flushed) {
             self.flush_ready_transitions(&mut flushed);
         }
@@ -1323,9 +1311,6 @@ impl WorldStreamer {
         events: &mut Vec<WorldEvent>,
         light_budget: Option<Duration>,
     ) {
-        if !self.priority_events.is_empty() {
-            events.append(&mut self.priority_events);
-        }
         if !self.pending_events.is_empty() {
             events.append(&mut self.pending_events);
         }
@@ -1338,7 +1323,6 @@ impl WorldStreamer {
         if need_transition_flush {
             self.flush_ready_transitions(events);
         }
-        self.flush_dropped_colliders();
         if let Some(storage) = self.storage.as_deref() {
             let flushed_seq = storage.flushed_seq();
             if flushed_seq != self.last_evict_flushed_seq {
@@ -1386,7 +1370,6 @@ impl WorldStreamer {
             if need_transition_flush {
                 self.flush_ready_transitions(events);
             }
-            self.flush_dropped_colliders();
         }
     }
 
@@ -1752,13 +1735,7 @@ impl WorldStreamer {
 
     #[inline]
     fn sync_l0_collider(&mut self, coord: ChunkCoord, geom: &Arc<SurfaceGeometry>) {
-        if geom.is_empty() {
-            self.collider
-                .remove_deferred(coord, &mut self.dropped_colliders);
-        } else {
-            self.collider
-                .upsert_deferred(coord, Arc::clone(geom), &mut self.dropped_colliders);
-        }
+        self.collider.upsert(coord, Arc::clone(geom));
     }
 
     fn push_mesh_ready_event(
@@ -1776,42 +1753,26 @@ impl WorldStreamer {
         });
     }
 
-    fn push_mesh_unloaded_event(&mut self, lod: LodCoord, events: &mut Vec<WorldEvent>) {
+    fn cache_unloaded_l0(&mut self, lod: LodCoord) {
         if lod.level == 0 {
             let geom = self
                 .collider
-                .remove_deferred(lod.coord, &mut self.dropped_colliders)
+                .remove_geometry(lod.coord)
                 .unwrap_or_else(|| Arc::clone(&self.empty_geometry));
             if !self.stale_edited_l0.remove(&lod.coord) {
                 self.mesh_cache.insert(lod, geom);
             }
         }
+    }
+
+    fn push_mesh_unloaded_event(&mut self, lod: LodCoord, events: &mut Vec<WorldEvent>) {
+        self.cache_unloaded_l0(lod);
         events.push(WorldEvent::MeshUnloaded(lod));
     }
 
     fn emit_mesh_unloaded_pending(&mut self, lod: LodCoord) {
-        if lod.level == 0 {
-            let geom = self
-                .collider
-                .remove_deferred(lod.coord, &mut self.dropped_colliders)
-                .unwrap_or_else(|| Arc::clone(&self.empty_geometry));
-            if !self.stale_edited_l0.remove(&lod.coord) {
-                self.mesh_cache.insert(lod, geom);
-            }
-        }
+        self.cache_unloaded_l0(lod);
         self.pending_events.push(WorldEvent::MeshUnloaded(lod));
-    }
-
-    fn flush_dropped_colliders(&mut self) {
-        if self.dropped_colliders.is_empty() {
-            return;
-        }
-        if self.dropped_colliders.len() >= 4 {
-            let batch = std::mem::take(&mut self.dropped_colliders);
-            streamer_pool().spawn(move || drop(batch));
-        } else {
-            self.dropped_colliders.clear();
-        }
     }
 
     fn are_desired_descendants_ready(&self, lod: LodCoord) -> bool {
@@ -2729,7 +2690,10 @@ mod tests {
         assert!(!after_remove.is_block);
         assert!((after_remove.distance - before_place.distance).abs() < 1e-4);
 
-        // 2. 平滑球形挖坑后射线命中深度明显加深，且优先事件通道可直接拉取更新。
+        // 2. 平滑球形挖坑后射线命中深度明显加深，且编辑更新仅通过 outcome.updated_meshes 单通道交付（poll 不重复发射 MeshReady）。
+        let mut pre_drain = Vec::new();
+        streamer.poll(&mut pre_drain);
+
         let carve_center = [
             first_hit.point_m[0],
             first_hit.point_m[1] - 0.5,
@@ -2748,7 +2712,90 @@ mod tests {
 
         let mut drained = Vec::new();
         streamer.poll(&mut drained);
-        assert!(!drained.is_empty(), "高优先级通道应即时产出编辑网格事件");
+        assert!(
+            !drained.iter().any(|ev| matches!(
+                ev,
+                WorldEvent::MeshReady { coord, .. }
+                    if carve_out.updated_meshes.iter().any(|(c, _)| c == coord)
+            )),
+            "即时本地编辑网格只能通过 outcome.updated_meshes 单通道交付，poll() 不得重复发射 MeshReady"
+        );
+    }
+
+    #[test]
+    fn immediate_edit_completing_refinement_delivers_single_channel_without_duplicate_mesh_ready() {
+        let content = ContentRegistry::builtin_core_arc();
+        let brick = content.block_id_by_name("core:brick").unwrap();
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut streamer =
+            WorldStreamer::new(generator, m1_config(16, 1)).with_content(Arc::clone(&content));
+
+        let coarse_view = LodViewParams {
+            camera_pos: [8.0, 16.0, 8.0],
+            camera_forward: [0.0, 0.0, -1.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 45.0,
+            max_lod: 1,
+            min_l0_radius_m: 16.0,
+            quality: LodQuality::Low,
+            root_radius: 2,
+        };
+        streamer.update_view(coarse_view);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+
+        let anc = LodCoord::new(1, ChunkCoord::new(1, 0, 0));
+        assert!(streamer.is_delivered(anc));
+
+        let fine_view = LodViewParams {
+            camera_pos: [40.0, 16.0, 8.0],
+            min_l0_radius_m: 48.0,
+            ..coarse_view
+        };
+        streamer.update_view(fine_view);
+        // 预先准备子块数据并暂存 7 个子块，留出 (2,0,0) 由即时编辑完成最后一块细化。
+        let target_c0 = ChunkCoord::new(2, 0, 0);
+        let target_lod = LodCoord::l0(target_c0);
+        streamer.pending_gen.clear();
+        streamer.in_flight_gen.clear();
+        streamer.needs_mesh.clear();
+        streamer.ready_mesh.clear();
+        streamer.in_flight_mesh.clear();
+        for child in anc.children() {
+            let chunk = Arc::new(streamer.generator().generate_chunk(child.coord));
+            streamer.insert_chunk(child.coord, chunk);
+            if child != target_lod {
+                streamer
+                    .staged_meshes
+                    .insert(child, Arc::clone(&streamer.empty_geometry));
+            }
+        }
+        ev.clear();
+        streamer.poll(&mut ev);
+        assert!(streamer.find_delivered_ancestor(target_lod) == Some(anc));
+
+        let outcome = streamer.edit_block([2 * 32 + 4, 16, 4], brick);
+        assert_eq!(outcome.modified_voxels, 1);
+        assert!(
+            outcome
+                .updated_meshes
+                .iter()
+                .any(|(coord, _)| *coord == target_lod),
+            "编辑完成细化时仍应通过 outcome.updated_meshes 返回目标网格"
+        );
+
+        ev.clear();
+        streamer.poll(&mut ev);
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, WorldEvent::MeshUnloaded(c) if *c == anc)),
+            "细化释放应正常通知卸载粗祖先"
+        );
+        assert!(
+            !ev.iter()
+                .any(|e| matches!(e, WorldEvent::MeshReady { coord, .. } if *coord == target_lod)),
+            "已完成即时交付的目标网格不得再通过 poll() 重复发射 MeshReady"
+        );
     }
 
     #[test]
