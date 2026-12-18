@@ -1,13 +1,17 @@
 # Verdantor 垂直切片工单总表（Tickets Index）
 
-> 本目录依据 [m9-architecture-reorg-spec.md](../specs/m9-architecture-reorg-spec.md) 按 `/to-tickets` 垂直切片（Tracer Bullet）规范拆分，共 **23 张一票一文件工单**，每张均控制在单个全新 Agent 会话上下文内可端到端交付。  
+> 本目录依据 [m9-architecture-reorg-spec.md](../specs/m9-architecture-reorg-spec.md) 按 `/to-tickets` 垂直切片（Tracer Bullet）规范拆分，共 **28 张一票一文件工单**（`01`–`23` 原主线 + `24`–`28` 基准/冻结取证正式并线：`BM-01`、`FR-01`、`BM-02`、`BM-03`、`BM-04`），每张均控制在单个全新 Agent 会话上下文内可端到端交付。  
 > **开工必读**：[AGENTS.md](../../AGENTS.md)、[GLOSSARY.md](../../GLOSSARY.md)、[m9-architecture-reorg-spec.md](../specs/m9-architecture-reorg-spec.md)、[docs/adr/](../adr/) 与 [AUDIT_BACKLOG.md](./AUDIT_BACKLOG.md)（历次双审沉淀的非阻塞观察项，关联工单可按需顺手收口）。
 
 ---
 
 ## 一、执行规则与提交约定
 
-1. **按前沿并行推进（Frontier Dispatch）**：所有 `Blocked by` 已完成（或为 `None`）的工单均可派发给独立 Agent / git worktree 并行实施；当前 **01–08 共 8 张工单可立即同时启动**。
+1. **按前沿并行推进（Frontier Dispatch）与波次错峰（Wave Staging）**：
+   - **硬依赖（Blocked by）**：所有硬依赖已完成的工单在逻辑上均已解锁；新增的 `24 (BM-01)` 仅硬依赖 `01`/`02`，`25 (FR-01)` 仅硬依赖 `02`，`26 (BM-02)`/`27 (BM-03)`/`28 (BM-04)` 仅硬依赖 `24 (BM-01)`（不人为追加串行硬阻塞）。
+   - **波次错峰与文件避让（非硬依赖）**：`06` 合入后 `24 (BM-01)` 随 `05`/`08` 推进；`07` 与 `24/26/27` 错开修改 `bench.rs`；`25 (FR-01)` 与 `28 (BM-04)` 涉 `world_sync.rs` 埋点错开 `05`。
+   - **裁决前置**：工单 `10`（着色器硬切 A/B 裁决）实测前保证 `24 (BM-01)`、`26 (BM-02)`、`27 (BM-03)` 就绪；`11`–`13` 按相应证据需要消费 `24/26/27/28`。
+   - **暂不入主线草案**：`FR-02`/`FR-03`、`BM-05`–`BM-08` 仍仅作本地草案，不阻塞现有主线；`FRZ-001` 自动留证与根因调查保持独立。
 2. **提交约定**：**每个工单至少产生 1 个原子 Git 提交**；涉及多模块或独立关注点时，可按逻辑拆分为多个小步原子提交（每步提交前均须通过全仓门禁）。
 3. **统一硬门禁**：
    - 严守 4 Crate 上限、0 `unsafe`、测试代码比 `<= 0.7:1`、唯一生产主构网路线、渲染与碰撞共享几何；
@@ -46,12 +50,27 @@ flowchart LR
     T21["21 M9.3b 物理天空与阴影过渡"]
     T22["22 M9.3c 体素AO与构网精修"]
     T23["23 M10 统一Dev面板与模块化"]
+    T24["24 BM-01 同路线与有效性"]
+    T25["25 FR-01 自动冻结留证"]
+    T26["26 BM-02 冷热配对裁决"]
+    T27["27 BM-03 GPU分Pass耗时"]
+    T28["28 BM-04 高速折返流式交付"]
 
     T03 --> T09
     T04 --> T09
+    T01 --> T24
+    T02 --> T24
+    T02 --> T25
+    T24 --> T26
+    T24 --> T27
+    T02 --> T27
+    T24 --> T28
     T01 --> T10
     T02 --> T10
     T06 --> T10
+    T24 -. 裁决前就绪 .-> T10
+    T26 -. 裁决前就绪 .-> T10
+    T27 -. 裁决前就绪 .-> T10
     T01 --> T11
     T02 --> T11
     T01 --> T12
@@ -82,9 +101,9 @@ flowchart LR
 
 ---
 
-## 三、23 张工单清单
+## 三、28 张工单清单
 
-| 编号 | 工单文件 | 阶段 / 归属 | Blocked by | 状态 |
+| 编号 | 工单文件 | 阶段 / 归属 | Blocked by（硬依赖） | 状态 |
 | --- | --- | --- | --- | --- |
 | 01 | [01-honest-benchmark-calibration.md](./01-honest-benchmark-calibration.md) | Track 1 · 基准 | None | `done` |
 | 02 | [02-three-tier-observability-base.md](./02-three-tier-observability-base.md) | Track 1 · 观测 | None | `done` |
@@ -109,3 +128,8 @@ flowchart LR
 | 21 | [21-m93b-physical-sky-shadow-fade-and-handheld-shadow.md](./21-m93b-physical-sky-shadow-fade-and-handheld-shadow.md) | Track 3 · M9.3b | `16` | `ready-for-agent` |
 | 22 | [22-m93c-voxel-ao-and-smooth-meshing-polish.md](./22-m93c-voxel-ao-and-smooth-meshing-polish.md) | Track 3 · M9.3c | `11`, `16` | `ready-for-agent` |
 | 23 | [23-m10-dev-overlay-perfetto-load-preset-and-modules.md](./23-m10-dev-overlay-perfetto-load-preset-and-modules.md) | Track 4 · M10 | `02`, `06` | `ready-for-agent` |
+| 24 | [24-bm01-valid-benchmark-run-and-fixed-route.md](./24-bm01-valid-benchmark-run-and-fixed-route.md) | Track 1 · 基准 (`BM-01`) | `01`, `02` | `ready-for-agent` |
+| 25 | [25-fr01-auto-freeze-capture.md](./25-fr01-auto-freeze-capture.md) | Track 1 · 观测 (`FR-01`) | `02` | `ready-for-agent` |
+| 26 | [26-bm02-paired-ab-verdict-and-thermal-calibration.md](./26-bm02-paired-ab-verdict-and-thermal-calibration.md) | Track 1 · 基准 (`BM-02`) | `24` | `ready-for-agent` |
+| 27 | [27-bm03-gpu-pass-timing-attribution.md](./27-bm03-gpu-pass-timing-attribution.md) | Track 1 · 基准 (`BM-03`) | `24`, `02` | `ready-for-agent` |
+| 28 | [28-bm04-streaming-delivery-turnaround-benchmark.md](./28-bm04-streaming-delivery-turnaround-benchmark.md) | Track 1 · 基准 (`BM-04`) | `24` | `ready-for-agent` |
