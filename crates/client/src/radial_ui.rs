@@ -812,15 +812,35 @@ mod tests {
 
         click_title(&mut app, TitleAction::OpenNewWorld);
         click_title(&mut app, TitleAction::CreateAndPlay);
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let mut ready = false;
         while std::time::Instant::now() < deadline {
             app.update();
-            let sync = app.world().resource::<WorldSyncState>();
-            if sync.is_settled() && sync.visible_mesh_count() > 0 {
+            let sync_ready = {
+                let sync = app.world().resource::<WorldSyncState>();
+                sync.is_settled() && sync.visible_mesh_count() > 0
+            };
+            let local_ready = app
+                .world()
+                .non_send::<StreamerHost>()
+                .streamer
+                .as_ref()
+                .is_some_and(|s| {
+                    s.is_aabb_collision_ready([7.8, -4.0, 5.8], [8.7, 24.0, 8.7])
+                        && s.collider()
+                            .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
+                            .is_some()
+                        && s.collider()
+                            .raycast([8.25, 24.0, 6.25], [0.0, -1.0, 0.0], 32.0)
+                            .is_some()
+                });
+            if sync_ready && local_ready {
+                ready = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+        assert!(ready, "新世界进入后局部碰撞网格与射线拾取必须在超时前就绪");
 
         // 1. 准备材料并合成 core:terrain_shaper，绑定共享 Dock（槽0=Rock，槽2=Terrain Shaper）。
         let shaper_id = {
