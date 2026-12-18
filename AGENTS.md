@@ -16,8 +16,8 @@
    - 单机引擎阶段只保留**唯一权威内存世界**，线程间直接共享不可变 `Arc<ChunkData>` 与 `Arc<SurfaceGeometry>`。
    - 严禁在无真实跨机网络之前编写 `Replica`、`Replication`、`CacheExchange`、`AuditRound`、`ChunkPatch` 进程内深拷贝、内存内 BLAKE3 或内部可信路径上的重复全量校验。
 3. **唯一构网路线 + 渲染与碰撞共享几何**
-   - 表面重建只收敛到单一主线：**SurfaceNets（自然曲面）+ BlockMesh（人工硬边）+ ContactSurface（交界裁剪）**。
-   - 严禁并行维护 MC33、RawCubes 等多余构网器；渲染与物理碰撞必须复用同一份 `SurfaceGeometry` 提取结果，禁止各算一遍。
+   - 表面重建只收敛到单一主线：**Marching Cubes + Transvoxel（自然曲面与 1:2 水密过渡，ADR-0004）+ BlockMesh（人工硬边）+ ContactSurface（交界裁剪）**。
+   - 严禁并行维护 SurfaceNets、MC33、RawCubes 等多余构网器；渲染与物理碰撞必须复用同一份 `SurfaceGeometry` 提取结果，禁止各算一遍。
 4. **测试重质量不重行数**
    - 测试聚焦体素存储、几何/边界不变量、核心算法与真实回归，禁止把内部防御分支和未落地协议焊死在契约测试里。
    - **红牌阈值**：当全仓测试代码行数超过非测试代码的 `0.7:1` 时，自动触发架构审查与清理。
