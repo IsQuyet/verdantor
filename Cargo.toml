@@ -11,6 +11,7 @@ publish = false
 
 [workspace.dependencies]
 bevy = { version = "=0.20.0", default-features = false, features = ["async_executor", "bevy_anti_alias", "bevy_gizmos", "bevy_gizmos_render", "bevy_pbr", "bevy_post_process", "bevy_winit", "bevy_log", "bevy_text", "bevy_ui", "bevy_ui_render", "default_font", "multi_threaded", "keyboard", "mouse", "smaa_luts", "x11", "zstd_rust"] }
+bevy_framepace = "0.23"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 rayon = "1.12"
 redb = "5.0"

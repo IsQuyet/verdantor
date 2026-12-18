@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use bevy::window::{
     Monitor, MonitorSelection, OnMonitor, PresentMode, PrimaryMonitor, PrimaryWindow, WindowMode,
     WindowPosition,
 };
+use bevy_framepace::{FramepaceSettings, Limiter};
 use world::serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use world::toml;
 use world::{LodQuality, MAX_LOD_LEVEL};
@@ -30,6 +32,9 @@ pub const MAX_WINDOW_HEIGHT: u32 = 4320;
 
 pub const DEFAULT_WINDOW_WIDTH: u32 = 1600;
 pub const DEFAULT_WINDOW_HEIGHT: u32 = 900;
+
+pub const MIN_MAX_FPS: u32 = 15;
+pub const MAX_MAX_FPS: u32 = 1000;
 
 const RESIZE_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 pub const UI_SCALE_REF_LOGICAL_HEIGHT: f32 = 680.0;
@@ -288,6 +293,180 @@ pub fn parse_anti_aliasing_arg(raw: &str) -> Result<AntiAliasing, String> {
     }
 }
 
+#[inline]
+const fn clamp_max_fps(fps: u32) -> u32 {
+    if fps < MIN_MAX_FPS {
+        MIN_MAX_FPS
+    } else if fps > MAX_MAX_FPS {
+        MAX_MAX_FPS
+    } else {
+        fps
+    }
+}
+
+/// 独立于垂直同步的最大帧率上限（`None` 表示不限帧 `Unlimited`）。
+///
+/// 菜单预设循环为 `Unlimited -> 60 -> 90 -> 120 -> 165 -> Unlimited`，
+/// CLI `--max-fps <off|60|90|120|165|N>` 支持 `15..=1000` 任意整数或 `off` / `unlimited`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MaxFps(Option<u32>);
+
+impl MaxFps {
+    pub const UNLIMITED: Self = Self(None);
+
+    #[inline]
+    #[must_use]
+    pub const fn from_option(fps: Option<u32>) -> Self {
+        match fps {
+            None => Self(None),
+            Some(v) => Self(Some(clamp_max_fps(v))),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn clamped(self) -> Self {
+        Self::from_option(self.0)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self.0 {
+            None => Self(Some(60)),
+            Some(fps) if fps < 60 => Self(Some(60)),
+            Some(60) => Self(Some(90)),
+            Some(fps) if fps < 90 => Self(Some(90)),
+            Some(90) => Self(Some(120)),
+            Some(fps) if fps < 120 => Self(Some(120)),
+            Some(120) => Self(Some(165)),
+            Some(fps) if fps < 165 => Self(Some(165)),
+            Some(_) => Self(None),
+        }
+    }
+
+    #[must_use]
+    pub fn label(self) -> Cow<'static, str> {
+        match self.0 {
+            None => Cow::Borrowed("Unlimited"),
+            Some(60) => Cow::Borrowed("60 FPS"),
+            Some(90) => Cow::Borrowed("90 FPS"),
+            Some(120) => Cow::Borrowed("120 FPS"),
+            Some(165) => Cow::Borrowed("165 FPS"),
+            Some(fps) => Cow::Owned(format!("{fps} FPS")),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn to_framepace_limiter(self) -> Limiter {
+        match self.0 {
+            None => Limiter::Off,
+            Some(fps) => Limiter::from_framerate(f64::from(clamp_max_fps(fps))),
+        }
+    }
+}
+
+impl Serialize for MaxFps {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            None => serializer.serialize_str("unlimited"),
+            Some(fps) => serializer.serialize_u32(clamp_max_fps(fps)),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MaxFps {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MaxFpsVisitor;
+
+        impl de::Visitor<'_> for MaxFpsVisitor {
+            type Value = MaxFps;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a max FPS limit ('unlimited', 'off', or an integer frame rate)")
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                if v == 0 {
+                    return Ok(MaxFps::UNLIMITED);
+                }
+                let capped = u32::try_from(v).unwrap_or(MAX_MAX_FPS);
+                Ok(MaxFps::from_option(Some(capped)))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                if v <= 0 {
+                    return Ok(MaxFps::UNLIMITED);
+                }
+                let capped = u32::try_from(v).unwrap_or(MAX_MAX_FPS);
+                Ok(MaxFps::from_option(Some(capped)))
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                if !v.is_finite() {
+                    return Ok(MaxFps::UNLIMITED);
+                }
+                if v <= 0.0 {
+                    return Ok(MaxFps::UNLIMITED);
+                }
+                let rounded = v.round();
+                if (v - rounded).abs() > 1e-4 {
+                    return Ok(MaxFps::UNLIMITED);
+                }
+                let capped = if rounded >= f64::from(MAX_MAX_FPS) {
+                    MAX_MAX_FPS
+                } else {
+                    rounded as u32
+                };
+                Ok(MaxFps::from_option(Some(capped)))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(parse_max_fps_arg(v).unwrap_or_default())
+            }
+        }
+
+        deserializer.deserialize_any(MaxFpsVisitor)
+    }
+}
+
+/// 解析 CLI `--max-fps <off|60|90|120|165|N>` 参数（支持 `off` / `unlimited` 与 `15..=1000`）。
+pub fn parse_max_fps_arg(raw: &str) -> Result<MaxFps, String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("unlimited")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return Ok(MaxFps::UNLIMITED);
+    }
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "--max-fps 参数 '{raw}' 无效（仅支持 off/unlimited 或 {MIN_MAX_FPS}..={MAX_MAX_FPS}）"
+        ));
+    }
+    let fps: u32 = trimmed.parse().map_err(|_| {
+        format!(
+            "--max-fps 参数 '{raw}' 超出范围（仅支持 off/unlimited 或 {MIN_MAX_FPS}..={MAX_MAX_FPS}）"
+        )
+    })?;
+    if !(MIN_MAX_FPS..=MAX_MAX_FPS).contains(&fps) {
+        return Err(format!(
+            "--max-fps 参数 '{raw}' 超出范围（仅支持 off/unlimited 或 {MIN_MAX_FPS}..={MAX_MAX_FPS}）"
+        ));
+    }
+    Ok(MaxFps::from_option(Some(fps)))
+}
+
+#[inline]
+pub(crate) fn limiter_eq(a: &Limiter, b: &Limiter) -> bool {
+    match (a, b) {
+        (Limiter::Auto, Limiter::Auto) | (Limiter::Off, Limiter::Off) => true,
+        (Limiter::Manual(da), Limiter::Manual(db)) => da == db,
+        _ => false,
+    }
+}
+
 /// 跨世界全局用户设置（持久化至 `<saves_root>/settings.toml`，加载时自动限幅）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(crate = "world::serde", default)]
@@ -298,6 +477,7 @@ pub struct UserSettings {
     pub render_scale: RenderScale,
     pub anti_aliasing: AntiAliasing,
     pub vsync: bool,
+    pub max_fps: MaxFps,
     pub menu_bg_mode: MenuBgMode,
     pub sensitivity_scale: f32,
     pub lod_max: u8,
@@ -315,6 +495,7 @@ impl Default for UserSettings {
             render_scale: RenderScale::Scale100,
             anti_aliasing: AntiAliasing::default(),
             vsync: true,
+            max_fps: MaxFps::UNLIMITED,
             menu_bg_mode: MenuBgMode::Live30Fps,
             sensitivity_scale: 1.0,
             lod_max: MAX_LOD_LEVEL,
@@ -341,6 +522,7 @@ impl UserSettings {
             1.0
         };
         self.lod_max = self.lod_max.clamp(1, MAX_LOD_LEVEL);
+        self.max_fps = self.max_fps.clamped();
         self
     }
 
@@ -564,15 +746,21 @@ pub(crate) struct CliOverrideFlags {
     pub(crate) render_scale: bool,
     pub(crate) anti_aliasing: bool,
     pub(crate) vsync: bool,
+    pub(crate) max_fps: bool,
     pub(crate) lod_max: bool,
     pub(crate) lod_quality: bool,
 }
 
 /// 菜单层向设置权威提交的图形设置变更意图（运行态应用、校验与落盘均收口于 `settings.rs`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "当前图形设置意图均为循环切换档位，保留 Cycle 前缀以维持调用点语义清晰"
+)]
 pub(crate) enum GraphicsSettingIntent {
     CycleRenderScale,
     CycleAntiAliasing,
+    CycleMaxFps,
 }
 
 #[derive(Resource, Debug, Clone)]
@@ -793,6 +981,7 @@ impl Plugin for SettingsPlugin {
                 PostStartup,
                 (
                     apply_initial_window_settings,
+                    sync_initial_framepace_settings,
                     sync_adaptive_ui_scale.after(apply_initial_window_settings),
                 )
                     .before(CameraPostStartupSync),
@@ -820,9 +1009,27 @@ impl Plugin for SettingsPlugin {
     }
 }
 
+fn sync_framepace_limiter(settings: &UserSettings, framepace: Option<ResMut<FramepaceSettings>>) {
+    let Some(mut framepace) = framepace else {
+        return;
+    };
+    let target = settings.max_fps.to_framepace_limiter();
+    if !limiter_eq(&framepace.limiter, &target) {
+        framepace.limiter = target;
+    }
+}
+
+fn sync_initial_framepace_settings(
+    settings: Res<SettingsState>,
+    framepace: Option<ResMut<FramepaceSettings>>,
+) {
+    sync_framepace_limiter(&settings.settings, framepace);
+}
+
 fn apply_graphics_setting_intents(
     mut settings: ResMut<SettingsState>,
     mut presenter: Option<ResMut<RenderScalePresenter>>,
+    framepace: Option<ResMut<FramepaceSettings>>,
     primary: Query<&Window, With<PrimaryWindow>>,
 ) {
     let has_intents = !settings.pending_graphics_intents.is_empty();
@@ -842,21 +1049,28 @@ fn apply_graphics_setting_intents(
                     settings.persisted.anti_aliasing = next_aa;
                     settings.cli_overrides.anti_aliasing = false;
                 }
+                GraphicsSettingIntent::CycleMaxFps => {
+                    let next_fps = settings.settings.max_fps.next();
+                    settings.settings.max_fps = next_fps;
+                    settings.persisted.max_fps = next_fps;
+                    settings.cli_overrides.max_fps = false;
+                }
             }
         }
         settings.settings = settings.settings.clone().clamped();
         settings.persisted = settings.persisted.clone().clamped();
     }
 
-    if (has_intents || settings.is_changed())
-        && let Some(presenter) = presenter.as_deref_mut()
-    {
-        if presenter.scale != settings.settings.render_scale {
-            presenter.scale = settings.settings.render_scale;
+    if has_intents || settings.is_changed() {
+        if let Some(presenter) = presenter.as_deref_mut() {
+            if presenter.scale != settings.settings.render_scale {
+                presenter.scale = settings.settings.render_scale;
+            }
+            if presenter.anti_aliasing != settings.settings.anti_aliasing {
+                presenter.anti_aliasing = settings.settings.anti_aliasing;
+            }
         }
-        if presenter.anti_aliasing != settings.settings.anti_aliasing {
-            presenter.anti_aliasing = settings.settings.anti_aliasing;
-        }
+        sync_framepace_limiter(&settings.settings, framepace);
     }
 
     if has_intents {
@@ -1122,6 +1336,7 @@ mod tests {
         assert_eq!(defaults.display_mode, DisplayMode::Borderless);
         assert_eq!(defaults.render_scale, RenderScale::Scale100);
         assert_eq!(defaults.anti_aliasing, AntiAliasing::Smaa);
+        assert_eq!(defaults.max_fps, MaxFps::UNLIMITED);
         assert_eq!(defaults.time_mode, TimeMode::Auto);
         assert_eq!(
             (defaults.window_width, defaults.window_height),
@@ -1135,6 +1350,7 @@ mod tests {
             render_scale: RenderScale::Scale75,
             anti_aliasing: AntiAliasing::Msaa4x,
             vsync: false,
+            max_fps: MaxFps::from_option(Some(90)),
             menu_bg_mode: MenuBgMode::EcoOff,
             sensitivity_scale: 1.75,
             lod_max: 3,
@@ -1146,10 +1362,11 @@ mod tests {
         assert!(raw_toml.contains("display_mode = \"windowed\""));
         assert!(raw_toml.contains("render_scale = 75"));
         assert!(raw_toml.contains("anti_aliasing = \"msaa_4x\""));
+        assert!(raw_toml.contains("max_fps = 90"));
         assert!(raw_toml.contains("time_mode = \"night\""));
         assert_eq!(UserSettings::load_or_default(&missing_dir), custom);
 
-        // 向后兼容旧版无 render_scale / anti_aliasing / time_mode 字段的 settings.toml，同时支持局部字段回填、旧键名与夹紧。
+        // 向后兼容旧版无 render_scale / anti_aliasing / max_fps / time_mode 字段的 settings.toml，同时支持局部字段回填、旧键名与夹紧。
         let legacy_partial = UserSettings::from_toml_str_or_default(
             "display_mode = \"windowed\"\nvsync = false\nsensitivity_scale = 9.5\nlod_max = 0\nwindow_width = 100\nwindow_height = 99999\n",
         );
@@ -1157,6 +1374,7 @@ mod tests {
         assert_eq!(legacy_partial.render_scale, RenderScale::Scale100);
         assert_eq!(legacy_partial.anti_aliasing, AntiAliasing::Smaa);
         assert!(!legacy_partial.vsync);
+        assert_eq!(legacy_partial.max_fps, MaxFps::UNLIMITED);
         assert_eq!(legacy_partial.sensitivity_scale, 3.0);
         assert_eq!(legacy_partial.lod_max, 1);
         assert_eq!(legacy_partial.window_width, MIN_WINDOW_WIDTH);
@@ -1576,6 +1794,125 @@ mod tests {
         assert_eq!(
             win.position,
             WindowPosition::Centered(MonitorSelection::Current)
+        );
+    }
+
+    #[test]
+    fn max_fps_roundtrip_clamping_cli_isolation_and_framepace_sync() {
+        let dir = TempSettingsDir::new("max_fps");
+
+        // 1. TOML 往返（Unlimited 与数值）及边界夹紧 / 无效回退。
+        let unlimited = UserSettings::default();
+        unlimited.save_to_dir(&dir.0).expect("save unlimited");
+        let raw_unlimited = fs::read_to_string(dir.0.join(SETTINGS_FILE_NAME)).unwrap();
+        assert!(raw_unlimited.contains("max_fps = \"unlimited\""));
+        assert_eq!(
+            UserSettings::load_or_default(&dir.0).max_fps,
+            MaxFps::UNLIMITED
+        );
+
+        assert_eq!(
+            UserSettings::from_toml_str_or_default("max_fps = \"off\"\n").max_fps,
+            MaxFps::UNLIMITED
+        );
+        assert_eq!(
+            UserSettings::from_toml_str_or_default("max_fps = 0\n").max_fps,
+            MaxFps::UNLIMITED
+        );
+        assert_eq!(
+            UserSettings::from_toml_str_or_default("max_fps = 5\n").max_fps,
+            MaxFps::from_option(Some(MIN_MAX_FPS))
+        );
+        assert_eq!(
+            UserSettings::from_toml_str_or_default("max_fps = 9999\n").max_fps,
+            MaxFps::from_option(Some(MAX_MAX_FPS))
+        );
+        assert_eq!(
+            UserSettings::from_toml_str_or_default("max_fps = \"bad\"\n").max_fps,
+            MaxFps::UNLIMITED
+        );
+
+        // 2. 预设循环与 Framepace Limiter 映射。
+        let mut step = MaxFps::UNLIMITED;
+        for expected in [Some(60), Some(90), Some(120), Some(165), None] {
+            step = step.next();
+            assert_eq!(step, MaxFps::from_option(expected));
+            assert!(step.label().is_ascii());
+        }
+        assert!(matches!(
+            MaxFps::UNLIMITED.to_framepace_limiter(),
+            Limiter::Off
+        ));
+        assert!(limiter_eq(
+            &MaxFps::from_option(Some(90)).to_framepace_limiter(),
+            &Limiter::from_framerate(90.0)
+        ));
+
+        // 3. CLI 覆盖隔离 + SettingsPlugin 同帧同步 ResMut<FramepaceSettings>。
+        let disk = UserSettings {
+            max_fps: MaxFps::from_option(Some(90)),
+            ..UserSettings::default()
+        };
+        disk.save_to_dir(&dir.0).expect("seed disk settings");
+        let effective = UserSettings {
+            max_fps: MaxFps::from_option(Some(120)),
+            ..disk.clone()
+        };
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>();
+        app.insert_resource(FramepaceSettings {
+            limiter: Limiter::Auto,
+        });
+        app.add_plugins(SettingsPlugin {
+            initial: effective,
+            persisted: Some(disk),
+            cli_overrides: CliOverrideFlags {
+                max_fps: true,
+                ..CliOverrideFlags::default()
+            },
+            saves_root: dir.0.clone(),
+        });
+        app.update();
+
+        assert!(limiter_eq(
+            &app.world().resource::<FramepaceSettings>().limiter,
+            &Limiter::from_framerate(120.0)
+        ));
+        // 触发无关落盘后，磁盘上的 max_fps 仍保留 90。
+        app.world_mut()
+            .resource_mut::<SettingsState>()
+            .save_quietly();
+        assert_eq!(
+            UserSettings::load_or_default(&dir.0).max_fps,
+            MaxFps::from_option(Some(90))
+        );
+
+        // 提交 CycleMaxFps 意图（120 -> 165）：同帧同步 FramepaceSettings 并落盘 165。
+        app.world_mut()
+            .resource_mut::<SettingsState>()
+            .submit_graphics_intent(GraphicsSettingIntent::CycleMaxFps);
+        app.update();
+        assert!(limiter_eq(
+            &app.world().resource::<FramepaceSettings>().limiter,
+            &Limiter::from_framerate(165.0)
+        ));
+        assert_eq!(
+            UserSettings::load_or_default(&dir.0).max_fps,
+            MaxFps::from_option(Some(165))
+        );
+
+        // 再次 CycleMaxFps（165 -> Unlimited）：同帧映射 Limiter::Off 并落盘。
+        app.world_mut()
+            .resource_mut::<SettingsState>()
+            .submit_graphics_intent(GraphicsSettingIntent::CycleMaxFps);
+        app.update();
+        assert!(matches!(
+            app.world().resource::<FramepaceSettings>().limiter,
+            Limiter::Off
+        ));
+        assert_eq!(
+            UserSettings::load_or_default(&dir.0).max_fps,
+            MaxFps::UNLIMITED
         );
     }
 }

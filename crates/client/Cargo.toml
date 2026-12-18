@@ -17,6 +17,7 @@ profile-tracy = ["bevy/trace", "bevy/trace_tracy"]
 
 [dependencies]
 bevy.workspace = true
+bevy_framepace.workspace = true
 image.workspace = true
 mesher = { path = "../mesher" }
 voxel = { path = "../voxel" }

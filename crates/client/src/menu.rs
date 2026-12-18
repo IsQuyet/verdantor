@@ -21,8 +21,8 @@ use crate::inventory_ui::{PlayerInventory, set_play_mode};
 use crate::player::PlayerState;
 use crate::settings::{
     AntiAliasing, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, DisplayMode, GraphicsSettingIntent,
-    RenderScale, SettingsState, TimeMode, apply_display_mode_toggle, current_monitor_physical_size,
-    display_mode_from_window, format_render_scale_label,
+    MaxFps, RenderScale, SettingsState, TimeMode, apply_display_mode_toggle,
+    current_monitor_physical_size, display_mode_from_window, format_render_scale_label,
 };
 use crate::world_sync::StreamerHost;
 
@@ -358,6 +358,7 @@ pub(crate) enum MenuAction {
     CycleRenderScale,
     CycleAntiAliasing,
     ToggleVsync,
+    CycleMaxFps,
     ToggleMenuBg,
     SensitivityDown,
     SensitivityUp,
@@ -397,6 +398,7 @@ enum MenuTextSlot {
     RenderScale,
     AntiAliasing,
     Vsync,
+    MaxFps,
     MenuBg,
     Sensitivity,
     ViewDist,
@@ -454,11 +456,15 @@ fn spawn_pause_menu(
     mut commands: Commands,
     view_config: Res<ViewConfig>,
     menu: Res<PauseMenuState>,
+    settings: Option<Res<SettingsState>>,
     render_scale: Option<Res<RenderScalePresenter>>,
     time_of_day: Option<Res<TimeOfDay>>,
     primary: Query<&Window, With<PrimaryWindow>>,
 ) {
     let init_time = time_of_day.as_deref().map_or(TimeMode::Auto, |t| t.mode);
+    let cur_max_fps = settings
+        .as_deref()
+        .map_or(MaxFps::UNLIMITED, |s| s.settings.max_fps);
     let cur_scale = render_scale
         .as_deref()
         .map_or(RenderScale::Scale100, |p| p.scale);
@@ -746,6 +752,18 @@ fn spawn_pause_menu(
                             MenuAction::ToggleVsync,
                             Val::Px(88.0),
                             MenuTextSlot::Vsync,
+                        );
+                    });
+
+                    // Max FPS row (independent of VSync)
+                    spawn_setting_row(settings, "Max FPS", |row| {
+                        let init_max_fps_label = cur_max_fps.label();
+                        spawn_compact_button(
+                            row,
+                            &init_max_fps_label,
+                            MenuAction::CycleMaxFps,
+                            Val::Px(120.0),
+                            MenuTextSlot::MaxFps,
                         );
                     });
 
@@ -1098,6 +1116,7 @@ const fn menu_action_visible(
             | MenuAction::CycleRenderScale
             | MenuAction::CycleAntiAliasing
             | MenuAction::ToggleVsync
+            | MenuAction::CycleMaxFps
             | MenuAction::ToggleMenuBg
             | MenuAction::SensitivityDown
             | MenuAction::SensitivityUp
@@ -1112,6 +1131,7 @@ const fn menu_action_visible(
             | MenuAction::CycleRenderScale
             | MenuAction::CycleAntiAliasing
             | MenuAction::ToggleVsync
+            | MenuAction::CycleMaxFps
             | MenuAction::ToggleMenuBg
             | MenuAction::SensitivityDown
             | MenuAction::SensitivityUp
@@ -1303,6 +1323,7 @@ fn sync_menu_runtime(
     mut last_route_key: Local<Option<(Option<UiPage>, u64)>>,
     mut cam_state: ResMut<CameraState>,
     view_config: Res<ViewConfig>,
+    settings: Option<Res<SettingsState>>,
     render_scale: Option<Res<RenderScalePresenter>>,
     time_of_day: Option<Res<TimeOfDay>>,
     inventory: Option<Res<PlayerInventory>>,
@@ -1338,6 +1359,9 @@ fn sync_menu_runtime(
     let cur_aa = render_scale
         .as_deref()
         .map_or(AntiAliasing::default(), |p| p.anti_aliasing);
+    let cur_max_fps = settings
+        .as_deref()
+        .map_or(MaxFps::UNLIMITED, |s| s.settings.max_fps);
     let time_mode = time_of_day.as_deref().map_or(TimeMode::Auto, |t| t.mode);
     if let Ok((window, mut cursor_options)) = primary.single_mut() {
         apply_cursor_lock(&mut cursor_options, should_lock);
@@ -1355,6 +1379,7 @@ fn sync_menu_runtime(
             &scale_label,
             cur_aa,
             window.present_mode == PresentMode::AutoVsync,
+            cur_max_fps,
             time_mode,
             visual_left_held,
             can_return_title,
@@ -1453,6 +1478,11 @@ fn apply_menu_action(
                 state.submit_graphics_intent(GraphicsSettingIntent::CycleAntiAliasing);
             }
         }
+        (Some(UiPage::Settings), MenuAction::CycleMaxFps) => {
+            if let Some(state) = targets.settings.as_deref_mut() {
+                state.submit_graphics_intent(GraphicsSettingIntent::CycleMaxFps);
+            }
+        }
         (Some(UiPage::Settings), MenuAction::ToggleVsync) => {
             if let Ok((mut window, _, _)) = targets.primary.single_mut() {
                 window.present_mode = if window.present_mode == PresentMode::AutoVsync {
@@ -1540,6 +1570,7 @@ fn sync_menu_ui(
     render_scale_label: &str,
     anti_aliasing: AntiAliasing,
     vsync_on: bool,
+    max_fps: MaxFps,
     time_mode: TimeMode,
     left_held: bool,
     can_return_title: bool,
@@ -1608,6 +1639,7 @@ fn sync_menu_ui(
                 ButtonTone::Accent
             }
             MenuAction::ToggleVsync if vsync_on => ButtonTone::Accent,
+            MenuAction::CycleMaxFps if max_fps != MaxFps::UNLIMITED => ButtonTone::Accent,
             MenuAction::ToggleMenuBg if menu.bg_mode == MenuBgMode::EcoOff => ButtonTone::Accent,
             MenuAction::ViewDistance(lod) if view_config.lod_max == lod => ButtonTone::Accent,
             MenuAction::CycleLodQuality if view_config.lod_quality == LodQuality::High => {
@@ -1687,6 +1719,10 @@ fn sync_menu_ui(
             }
             MenuTextSlot::Vsync if active_page == Some(UiPage::Settings) => {
                 set_text(&mut text, if vsync_on { "ON" } else { "OFF" });
+            }
+            MenuTextSlot::MaxFps if active_page == Some(UiPage::Settings) => {
+                let label = max_fps.label();
+                set_text(&mut text, &label);
             }
             MenuTextSlot::MenuBg if active_page == Some(UiPage::Settings) => {
                 set_text(&mut text, menu_bg_label(menu.bg_mode));
@@ -3139,5 +3175,88 @@ mod tests {
         assert_eq!(reopened.render_scale, RenderScale::Scale50);
         assert_eq!(reopened.anti_aliasing, AntiAliasing::Msaa4x);
         assert!(!reopened.vsync);
+    }
+
+    #[test]
+    fn max_fps_menu_cycles_updates_framepace_same_frame_and_isolates_cli_override() {
+        use bevy_framepace::{FramepaceSettings, Limiter};
+
+        use crate::settings::{CliOverrideFlags, SettingsPlugin, UserSettings, limiter_eq};
+
+        let saves_dir = TempWorldDir::prepare().expect("temp saves dir");
+        let disk = UserSettings {
+            max_fps: MaxFps::from_option(Some(90)),
+            vsync: true,
+            ..UserSettings::default()
+        };
+        disk.save_to_dir(saves_dir.path())
+            .expect("seed settings.toml");
+
+        let effective = UserSettings {
+            max_fps: MaxFps::from_option(Some(120)),
+            ..disk.clone()
+        };
+        let (mut app, _) = setup_interactive_test_app(PresentMode::AutoVsync, None);
+        app.insert_resource(FramepaceSettings {
+            limiter: Limiter::Auto,
+        });
+        app.add_plugins(SettingsPlugin {
+            initial: effective,
+            persisted: Some(disk),
+            cli_overrides: CliOverrideFlags {
+                max_fps: true,
+                ..CliOverrideFlags::default()
+            },
+            saves_root: saves_dir.path().to_path_buf(),
+        });
+        app.update();
+
+        click_menu_button(&mut app, MenuAction::OpenSettings);
+        let max_fps_text = |app: &mut App| -> String {
+            let world = app.world_mut();
+            let mut q = world.query::<(&MenuTextSlot, &Text)>();
+            q.iter(world)
+                .find(|(slot, _)| **slot == MenuTextSlot::MaxFps)
+                .map(|(_, t)| t.0.clone())
+                .unwrap()
+        };
+
+        // 1. 仅打开 Settings：运行态显示 CLI 覆盖的 120 FPS 且 FramepaceSettings 同步为 120，磁盘仍保持 90。
+        assert_eq!(max_fps_text(&mut app), "120 FPS");
+        assert!(limiter_eq(
+            &app.world().resource::<FramepaceSettings>().limiter,
+            &Limiter::from_framerate(120.0)
+        ));
+        assert_eq!(
+            UserSettings::load_or_default(saves_dir.path()).max_fps,
+            MaxFps::from_option(Some(90))
+        );
+
+        // 2. 切换 VSync 不得污染磁盘 max_fps=90；随后点击 Max FPS：120 -> 165 -> Unlimited -> 60。
+        click_menu_button(&mut app, MenuAction::ToggleVsync);
+        assert_eq!(
+            UserSettings::load_or_default(saves_dir.path()).max_fps,
+            MaxFps::from_option(Some(90))
+        );
+
+        for (expected_label, expected_opt) in [
+            ("165 FPS", Some(165)),
+            ("Unlimited", None),
+            ("60 FPS", Some(60)),
+            ("90 FPS", Some(90)),
+        ] {
+            click_menu_button(&mut app, MenuAction::CycleMaxFps);
+            let label = max_fps_text(&mut app);
+            assert_eq!(label, expected_label);
+            assert!(label.is_ascii());
+            assert!(limiter_eq(
+                &app.world().resource::<FramepaceSettings>().limiter,
+                &MaxFps::from_option(expected_opt).to_framepace_limiter()
+            ));
+            assert_eq!(
+                UserSettings::load_or_default(saves_dir.path()).max_fps,
+                MaxFps::from_option(expected_opt)
+            );
+        }
     }
 }

@@ -29,6 +29,7 @@ use bevy::light::GlobalAmbientLight;
 use bevy::prelude::*;
 use bevy::window::{MonitorSelection, PresentMode, WindowMode, WindowPosition, WindowResolution};
 use bevy::winit::WinitSettings;
+use bevy_framepace::{FramepacePlugin, FramepaceSettings, Limiter};
 use world::{
     ContentRegistry, LodQuality, MAX_LOD_LEVEL, ThreadBudget, active_thread_budget,
     parse_seed_input,
@@ -59,8 +60,9 @@ use crate::player::PlayerPlugin;
 use crate::player::PlayerState;
 use crate::radial_ui::RadialUiPlugin;
 use crate::settings::{
-    AntiAliasing, CliOverrideFlags, DisplayMode, RenderScale, SettingsPlugin, TimeMode,
-    UserSettings, parse_anti_aliasing_arg, parse_render_scale_arg, parse_resolution_arg,
+    AntiAliasing, CliOverrideFlags, DisplayMode, MaxFps, RenderScale, SettingsPlugin, TimeMode,
+    UserSettings, parse_anti_aliasing_arg, parse_max_fps_arg, parse_render_scale_arg,
+    parse_resolution_arg,
 };
 use crate::title::{BaseContentRegistry, SavesRoot, TitlePlugin};
 use crate::world_sync::{InitialWorldSeed, SharedRenderTelemetry, WorldSyncPlugin, WorldSyncState};
@@ -88,6 +90,7 @@ struct CliOptions {
     texture_size: Option<u32>,
     no_hud: bool,
     vsync: Option<bool>,
+    max_fps: Option<MaxFps>,
     resolution: Option<(u32, u32)>,
     render_scale: Option<RenderScale>,
     anti_aliasing: Option<AntiAliasing>,
@@ -126,6 +129,7 @@ where
     let mut texture_size = None;
     let mut no_hud = false;
     let mut vsync = None;
+    let mut max_fps = None;
     let mut resolution = None;
     let mut render_scale = None;
     let mut anti_aliasing = None;
@@ -139,7 +143,7 @@ where
             "--help" | "-h" => {
                 println!(
                     "Verdantor 体素地形客户端\n\
-                     用法: verdantor [--saves-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--aa <off|smaa|taa|2x|4x>] [--seed <seed>] [--repro-pose <x,y,z,yaw,pitch>] [--no-hud] [--bench-scene [--bench-profile <quick|formal>] [--bench-out <path>] [--bench-steady-secs <sec>] [--bench-timeout-secs <sec>] [--bench-expected-res <WxH>] [--bench-max-throughput] | --bench-edit | --bench-persist] [--speed <mps>]\n\
+                     用法: verdantor [--saves-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--max-fps <off|60|90|120|165|N>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--aa <off|smaa|taa|2x|4x>] [--seed <seed>] [--repro-pose <x,y,z,yaw,pitch>] [--no-hud] [--bench-scene [--bench-profile <quick|formal>] [--bench-out <path>] [--bench-steady-secs <sec>] [--bench-timeout-secs <sec>] [--bench-expected-res <WxH>] [--bench-max-throughput] | --bench-edit | --bench-persist] [--speed <mps>]\n\
                      --saves-dir <dir>         覆盖多世界存档根目录（默认 ./saves）\n\
                      --pack <dir>              覆盖官方内容包目录（默认查找 ./packs/core，不存在则回退内嵌核心包）\n\
                      --texture-size <px>       覆盖 PBR Texture2DArray 贴图边长（像素，默认自适应贴图尺寸，上限 1024）\n\
@@ -147,6 +151,7 @@ where
                      --lod-max <0..=4>         最大 LOD 层级（默认 4 = L0-L4 2048m，0 = M1 纯 L0）\n\
                      --lod-quality <tier>      LOD 像素细分质量档位（low | med | high，默认 med）\n\
                      --vsync <on|off>          垂直同步开关（交互默认 on，--bench-* 默认 off）\n\
+                     --max-fps <limit>         独立最大帧率上限（off/unlimited 或 15..=1000，交互默认 off；--bench-* 默认关闭，除非显式传入）\n\
                      --resolution <WxH>        指定窗口物理分辨率并切为 Windowed（例如 1920x1080、1280x720；省略时默认无边框全屏）\n\
                      --render-scale <pct>      覆盖 3D 渲染缩放比例（50 | 75 | 85 | 100，支持 % 后缀；交互与基准均生效）\n\
                      --aa <mode>               覆盖 3D 抗锯齿模式（off | smaa | taa | 2x | 4x，默认 smaa；交互与基准均生效）\n\
@@ -205,6 +210,14 @@ where
                         return Err(format!("--vsync 参数 '{other}' 无效（应为 on 或 off）"));
                     }
                 });
+            }
+            "--max-fps" => {
+                let Some(val) = args.next() else {
+                    return Err(
+                        "--max-fps 缺少帧率上限参数（应为 off/unlimited 或 15..=1000）".to_owned(),
+                    );
+                };
+                max_fps = Some(parse_max_fps_arg(val.as_ref())?);
             }
             "--resolution" => {
                 let Some(val) = args.next() else {
@@ -437,6 +450,7 @@ where
         texture_size,
         no_hud,
         vsync,
+        max_fps,
         resolution,
         render_scale,
         anti_aliasing,
@@ -471,6 +485,19 @@ fn load_base_content(pack_dir: Option<&Path>) -> Result<ContentRegistry, String>
 #[inline]
 const fn resolve_bench_burst_budget(opts: &CliOptions) -> bool {
     opts.bench_scene && opts.bench_max_throughput
+}
+
+#[inline]
+const fn resolve_bench_max_fps(cli_max_fps: Option<MaxFps>) -> MaxFps {
+    match cli_max_fps {
+        Some(explicit) => explicit,
+        None => MaxFps::UNLIMITED,
+    }
+}
+
+#[inline]
+fn resolve_bench_framepace_limiter(cli_max_fps: Option<MaxFps>) -> Limiter {
+    resolve_bench_max_fps(cli_max_fps).to_framepace_limiter()
 }
 
 #[inline]
@@ -544,6 +571,7 @@ fn resolve_interactive_startup(
         render_scale: opts.render_scale.unwrap_or(disk.render_scale),
         anti_aliasing: opts.anti_aliasing.unwrap_or(disk.anti_aliasing),
         vsync: effective_vsync,
+        max_fps: opts.max_fps.unwrap_or(disk.max_fps),
         menu_bg_mode: disk.menu_bg_mode,
         sensitivity_scale: disk.sensitivity_scale,
         lod_max: opts
@@ -571,6 +599,7 @@ fn resolve_interactive_startup(
         render_scale: opts.render_scale.is_some(),
         anti_aliasing: opts.anti_aliasing.is_some(),
         vsync: opts.vsync.is_some(),
+        max_fps: opts.max_fps.is_some(),
         lod_max: opts.lod_max.is_some(),
         lod_quality: opts.lod_quality.is_some(),
     };
@@ -660,6 +689,7 @@ fn main() -> ExitCode {
         lod_quality,
         render_scale,
         anti_aliasing,
+        framepace_limiter,
         time_mode,
         present_mode,
         window_mode,
@@ -673,6 +703,7 @@ fn main() -> ExitCode {
         let lod_quality = opts.lod_quality.unwrap_or(LodQuality::Medium);
         let render_scale = opts.render_scale.unwrap_or_default();
         let anti_aliasing = opts.anti_aliasing.unwrap_or_default();
+        let framepace_limiter = resolve_bench_framepace_limiter(opts.max_fps);
         let present_mode = resolve_present_mode(opts.vsync, true);
         let (window_mode, resolution) = resolve_bench_window(opts.resolution);
         let cam_state = if let Some(pose) = opts.repro_pose {
@@ -686,6 +717,7 @@ fn main() -> ExitCode {
             lod_quality,
             render_scale,
             anti_aliasing,
+            framepace_limiter,
             TimeMode::Day,
             present_mode,
             window_mode,
@@ -716,6 +748,7 @@ fn main() -> ExitCode {
         let lod_quality = resolved.effective.lod_quality;
         let render_scale = resolved.effective.render_scale;
         let anti_aliasing = resolved.effective.anti_aliasing;
+        let framepace_limiter = resolved.effective.max_fps.to_framepace_limiter();
         let time_mode = resolved.effective.time_mode;
         (
             Some((
@@ -727,6 +760,7 @@ fn main() -> ExitCode {
             lod_quality,
             render_scale,
             anti_aliasing,
+            framepace_limiter,
             time_mode,
             resolved.present_mode,
             resolved.window_mode,
@@ -766,6 +800,10 @@ fn main() -> ExitCode {
                 ..default()
             }),
     )
+    .add_plugins(FramepacePlugin)
+    .insert_resource(FramepaceSettings {
+        limiter: framepace_limiter,
+    })
     .insert_resource(winit_settings)
     .insert_resource(RenderScalePresenter::new(render_scale).with_anti_aliasing(anti_aliasing))
     .insert_resource(initial_time);
@@ -1224,6 +1262,7 @@ mod tests {
             render_scale: RenderScale::Scale85,
             anti_aliasing: AntiAliasing::Msaa4x,
             vsync: false,
+            max_fps: MaxFps::from_option(Some(90)),
             menu_bg_mode: MenuBgMode::EcoOff,
             sensitivity_scale: 1.5,
             lod_max: 2,
@@ -1253,6 +1292,8 @@ mod tests {
             "off",
             "--vsync",
             "on",
+            "--max-fps",
+            "120",
             "--lod-max",
             "0",
             "--lod-quality",
@@ -1272,6 +1313,8 @@ mod tests {
             (2560, 1334)
         );
         assert!(overridden.effective.vsync);
+        assert_eq!(overridden.effective.max_fps, MaxFps::from_option(Some(120)));
+        assert!(overridden.cli_overrides.max_fps);
         assert_eq!(overridden.present_mode, PresentMode::AutoVsync);
         assert_eq!(overridden.view_lod_max, 0);
         assert_eq!(overridden.effective.lod_quality, LodQuality::High);
@@ -1422,5 +1465,55 @@ mod tests {
             resolve_scene_bench_exit_code(ExitCode::SUCCESS, Some(&valid_out)),
             ExitCode::SUCCESS
         );
+    }
+
+    #[test]
+    fn max_fps_cli_parsing_and_bench_uncapping_work() {
+        use crate::settings::limiter_eq;
+
+        // 1. 合法 CLI 参数：off / unlimited / 预设 / 自定义整数。
+        for (raw, expected) in [
+            ("off", None),
+            ("OFF", None),
+            ("unlimited", None),
+            ("60", Some(60)),
+            ("90", Some(90)),
+            ("120", Some(120)),
+            ("165", Some(165)),
+            ("144", Some(144)),
+        ] {
+            let parsed = parse_args_from(["--max-fps", raw]).unwrap().unwrap();
+            assert_eq!(parsed.max_fps, Some(MaxFps::from_option(expected)));
+        }
+        assert!(parse_args_from(["--max-fps"]).is_err());
+        for bad in ["", "0", "10", "1001", "-60", "abc", "60hz"] {
+            assert!(
+                parse_args_from(["--max-fps", bad]).is_err(),
+                "must reject --max-fps '{bad}'"
+            );
+        }
+
+        // 2. 即使本地磁盘持久化了 max_fps = 90，所有基准模式默认强制 Limiter::Off。
+        let _disk_capped = UserSettings {
+            max_fps: MaxFps::from_option(Some(90)),
+            ..UserSettings::default()
+        };
+        for bench_flag in ["--bench-scene", "--bench-edit", "--bench-persist"] {
+            let opts = parse_args_from([bench_flag]).unwrap().unwrap();
+            assert_eq!(opts.max_fps, None);
+            assert!(matches!(
+                resolve_bench_framepace_limiter(opts.max_fps),
+                Limiter::Off
+            ));
+        }
+
+        // 3. 显式传入 --max-fps 时才允许基准模式 opt-in 限帧。
+        let opted_in = parse_args_from(["--bench-scene", "--max-fps", "90"])
+            .unwrap()
+            .unwrap();
+        assert!(limiter_eq(
+            &resolve_bench_framepace_limiter(opted_in.max_fps),
+            &Limiter::from_framerate(90.0)
+        ));
     }
 }
