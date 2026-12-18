@@ -123,7 +123,7 @@ flowchart LR
 | 04 | [04-two-phase-save-and-title-exit.md](./04-two-phase-save-and-title-exit.md) | Track 1 · 会话 | None | `done` |
 | 05 | [05-scoped-mesh-cleanup-and-streaming-debloat.md](./05-scoped-mesh-cleanup-and-streaming-debloat.md) | Track 1 · 流式 | None | `done` |
 | 06 | [06-settings-single-authority-and-render-decoupling.md](./06-settings-single-authority-and-render-decoupling.md) | Track 1 · 设置/渲染 | None | `done` |
-| 07 | [07-collision-hit-forwarding-and-material-fixes.md](./07-collision-hit-forwarding-and-material-fixes.md) | Track 1 · 交互/材质 | None | `ready-for-agent` |
+| 07 | [07-collision-hit-forwarding-and-material-fixes.md](./07-collision-hit-forwarding-and-material-fixes.md) | Track 1 · 交互/材质 | None | `done` |
 | 08 | [08-local-collision-readiness-and-remove-near-l0-ring.md](./08-local-collision-readiness-and-remove-near-l0-ring.md) | Track 1 · 碰撞/LOD | None | `done` |
 | 09 | [09-redb-acid-persistence-and-fault-chunk-isolation.md](./09-redb-acid-persistence-and-fault-chunk-isolation.md) | Track 1 · 持久化 | `03`, `04` | `done` |
 | 10 | [10-shader-blend-and-triplanar-ab-verdict.md](./10-shader-blend-and-triplanar-ab-verdict.md) | Track 1 · 渲染实测 | `01`, `02`, `06` | `ready-for-agent` |

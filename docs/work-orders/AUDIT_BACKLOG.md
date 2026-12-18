@@ -33,6 +33,8 @@
 | AB-012 | Wave 3 · `09` | `crates/world/src/storage.rs`（`SharedState::pending`） | 持续磁盘写故障期间，FIFO `VecDeque<PendingBatch>` 持续积压载荷与 `pending_dirty_count` 逐次遍历统计尚无专项高压上限测量。 | 正常磁盘与常规故障恢复下队列极短，持续断盘场景归后续专项长跑/压力评估。 | `open`（后续可在 `34 (BM-08)` 或持久化压力复核时评估） |
 | AB-013 | Wave 4 · `08` | `crates/world/src/streamer.rs`（`cache_restored_l0`） | 若某 L0 块通过 `mesh_cache` 恢复且 `ChunkData` 尚未异步生成期间，已加载邻块在边界体素同步编辑，该块 `Gen` 回包重构前的极短窗口内 `is_chunk_collision_ready` 仍依据旧缓存返回 `true`。 | 既有边界微窗口，不阻塞主链路；后续触碰 `streamer.rs` 时顺手为该邻块补记 `needs_mesh`。 | `open` |
 | AB-014 | Wave 4 · `08` | `crates/world/src/streamer.rs`（`record_faulted_chunk_and_refresh_neighbors`） | 若此前通过 `mesh_cache` 写入 `staged_meshes`/`collider` 的块随后被标为故障，`is_chunk_collision_ready` 已立即返回 `false`，顺手同步清理残留 `staged_meshes` 与 `collider` 槽位可使射线拾取态更彻底干净。 | 低风险防卫性润色，不阻塞当前验收。 | `open` |
+| AB-015 | Wave 5 · `07` | `crates/client/src/mesh_pack.rs`（`align_triangle_materials`） | `if id == 0 || weight <= 0.0` 对异常合成输入中的 `NaN` 权重会跳过过滤分支，改为 `!weight.is_finite() || weight <= 0.0` 更稳健。 | 正常网格权重均为有限非负数，低风险防御润色。 | `open` |
+| AB-016 | Wave 5 · `07` | `crates/world/src/streamer.rs`（`update_focus`） | `update_focus` 形参仍命名 `load_radius: i64`，而 `update_focus_with_projection` 与 `LodViewParams` 已统一为 `root_radius`。 | 纯参数命名统一，不影响公开调用语义。 | `open` |
 
 ---
 
