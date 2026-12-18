@@ -17,6 +17,7 @@ use world::{
 
 use crate::bench::{EditBenchSample, print_edit_group};
 use crate::camera::{CameraState, ClientStep, FlyCamera};
+use crate::diagnostics::{BenchActivity, FrameDiagnostics};
 use crate::inventory_ui::PlayerInventory;
 use crate::light_volume::LightVolumeState;
 use crate::material::{SharedTerrainMaterial, TerrainGlobals};
@@ -286,6 +287,9 @@ impl Plugin for PersistBenchPlugin {
     fn build(&self, app: &mut App) {
         let pipelined =
             self.pipelined_rendering && app.is_plugin_added::<PipelinedRenderingPlugin>();
+        if let Some(mut diag) = app.world_mut().get_resource_mut::<FrameDiagnostics>() {
+            diag.set_bench_activity(BenchActivity::ColdLoad);
+        }
         app.insert_resource(PersistBenchRunner {
             phase: PersistPhase::ColdLoad,
             pipelined_rendering: pipelined,
@@ -319,8 +323,16 @@ impl Plugin for PersistBenchPlugin {
 fn mark_persist_frame_begin(
     mut runner: ResMut<PersistBenchRunner>,
     telemetry: Res<SharedRenderTelemetry>,
+    mut diag: Option<ResMut<FrameDiagnostics>>,
 ) {
     runner.frame_begin_ns = telemetry.0.elapsed_ns();
+    if let Some(diag) = diag.as_deref_mut() {
+        let activity = match runner.phase {
+            PersistPhase::ColdLoad | PersistPhase::Done => BenchActivity::ColdLoad,
+            _ => BenchActivity::Active,
+        };
+        diag.set_bench_activity(activity);
+    }
 }
 
 #[expect(

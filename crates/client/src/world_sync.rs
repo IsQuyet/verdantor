@@ -526,6 +526,7 @@ pub struct WorldSyncState {
     last_pack_install_ms: f32,
     active_seed: u64,
     active_world_name: Option<String>,
+    world_epoch: u64,
 }
 
 pub(crate) struct StreamerHost {
@@ -663,6 +664,7 @@ impl WorldSyncState {
             last_pack_install_ms: 0.0,
             active_seed: TerrainConfig::default().seed,
             active_world_name: None,
+            world_epoch: 0,
         }
     }
 
@@ -687,9 +689,16 @@ impl WorldSyncState {
         self.active_world_name.as_deref()
     }
 
+    #[inline]
+    #[must_use]
+    pub const fn world_epoch(&self) -> u64 {
+        self.world_epoch
+    }
+
     pub(crate) fn set_active_world(&mut self, world_name: Option<String>, seed: u64) {
         self.active_world_name = world_name;
         self.active_seed = seed;
+        self.world_epoch = self.world_epoch.wrapping_add(1);
     }
 
     pub fn stats(&self) -> WorldStats {
@@ -812,6 +821,7 @@ impl WorldSyncState {
         self.last_stream_poll_ms = 0.0;
         self.last_pack_install_ms = 0.0;
         self.active_world_name = None;
+        self.world_epoch = self.world_epoch.wrapping_add(1);
     }
 }
 

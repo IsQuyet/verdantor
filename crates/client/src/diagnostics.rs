@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,8 +28,12 @@ use crate::title::SavesRoot;
 use crate::world_sync::{RENDER_CPU_RING_CAP, SharedRenderTelemetry, WorldSyncState};
 
 pub(crate) const FRAME_HISTORY_LEN: usize = 240;
-pub(crate) const RING_HISTORY_LEN: usize = 600;
+/// 常驻定容事前历史环容量（3,600 帧：300 FPS 下覆盖 12 s，360 FPS 下覆盖 10 s，固定 ~0.8 MiB 零热路径堆分配）。
+pub(crate) const RING_HISTORY_LEN: usize = 3_600;
 pub(crate) const SPARKLINE_BARS: usize = 24;
+pub(crate) const DIAGNOSTIC_SCHEMA_VERSION: u32 = 2;
+pub(crate) const AUTO_PRESERVE_THRESHOLD_MS: f32 = 100.0;
+const BENCH_FREEZE_WARMUP_FRAMES: u64 = 2;
 const SPIKE_HISTORY_LEN: usize = 16;
 const SPIKE_THRESHOLD_MS: f32 = 20.0;
 const SPIKE_WARMUP_FRAMES: u64 = 60;
@@ -38,6 +42,7 @@ const TOAST_DURATION: Duration = Duration::from_millis(3500);
 const CRASH_CTX_SYNC_INTERVAL: Duration = Duration::from_secs(1);
 
 static CRASH_CONTEXT: OnceLock<Arc<Mutex<CrashContext>>> = OnceLock::new();
+static NEXT_EXPORT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// CLI `--repro-pose <x,y,z,yaw,pitch>` 解析后的可复现相机位姿。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -138,17 +143,51 @@ impl Plugin for DiagnosticsPlugin {
     }
 }
 
-#[derive(Resource, Default)]
+#[derive(Resource)]
 pub(crate) struct MainCpuFrameTimer {
+    clock_epoch: Instant,
     frame_start: Option<Instant>,
-    prev_first_at: Option<Instant>,
+    prev_first_ns: Option<u64>,
     last_interval_ms: Option<f32>,
+    last_completed_mono_ms: f64,
     current_seq: u64,
     last_completed_seq: Option<u64>,
     last_completed_ms: f32,
+    #[cfg(test)]
+    test_clock_offset_ns: u64,
+}
+
+impl Default for MainCpuFrameTimer {
+    fn default() -> Self {
+        Self {
+            clock_epoch: Instant::now(),
+            frame_start: None,
+            prev_first_ns: None,
+            last_interval_ms: None,
+            last_completed_mono_ms: 0.0,
+            current_seq: 0,
+            last_completed_seq: None,
+            last_completed_ms: 0.0,
+            #[cfg(test)]
+            test_clock_offset_ns: 0,
+        }
+    }
 }
 
 impl MainCpuFrameTimer {
+    #[inline]
+    fn monotonic_ns_from(&self, now: Instant) -> u64 {
+        let base = now.duration_since(self.clock_epoch).as_nanos() as u64;
+        #[cfg(test)]
+        {
+            base.saturating_add(self.test_clock_offset_ns)
+        }
+        #[cfg(not(test))]
+        {
+            base
+        }
+    }
+
     #[inline]
     pub(crate) fn current_seq(&self) -> u64 {
         self.current_seq
@@ -169,20 +208,29 @@ impl MainCpuFrameTimer {
         self.last_completed_ms
     }
 
+    #[inline]
+    pub(crate) const fn last_completed_mono_ms(&self) -> f64 {
+        self.last_completed_mono_ms
+    }
+
     #[cfg(test)]
     pub(crate) fn rewind_prev_first(&mut self, delta: Duration) {
-        if let Some(prev) = self.prev_first_at {
-            self.prev_first_at = prev.checked_sub(delta).or(Some(prev));
+        if self.prev_first_ns.is_some() {
+            self.test_clock_offset_ns = self
+                .test_clock_offset_ns
+                .saturating_add(delta.as_nanos() as u64);
         }
     }
 }
 
 fn mark_main_cpu_start(mut timer: ResMut<MainCpuFrameTimer>) {
     let now = Instant::now();
+    let now_ns = timer.monotonic_ns_from(now);
     timer.last_interval_ms = timer
-        .prev_first_at
-        .map(|prev| (now.duration_since(prev).as_secs_f64() * 1000.0) as f32);
-    timer.prev_first_at = Some(now);
+        .prev_first_ns
+        .map(|prev| (now_ns.saturating_sub(prev) as f64 / 1_000_000.0) as f32);
+    timer.prev_first_ns = Some(now_ns);
+    timer.last_completed_mono_ms = now_ns as f64 / 1_000_000.0;
     timer.frame_start = Some(now);
     timer.current_seq = timer.current_seq.wrapping_add(1).max(1);
 }
@@ -285,8 +333,93 @@ pub struct FramePerfSummary {
     pub sparkline: [f32; SPARKLINE_BARS],
 }
 
+/// 基准插件同步给诊断层的运行阶段标记（区分冷载与活跃基准阶段）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum BenchActivity {
+    #[default]
+    None,
+    ColdLoad,
+    Active,
+}
+
+/// 单帧真实间隔所属的运行上下文标签（显式区分活跃游玩/基准与预期暂停/失焦/切世界/冷载）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum FrameContextTag {
+    #[default]
+    Active,
+    Bench,
+    Paused,
+    Title,
+    Unfocused,
+    WorldSwitch,
+    ColdLoad,
+    Warmup,
+    DiagnosticExport,
+}
+
+impl FrameContextTag {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Bench => "bench",
+            Self::Paused => "paused",
+            Self::Title => "title",
+            Self::Unfocused => "unfocused",
+            Self::WorldSwitch => "world_switch",
+            Self::ColdLoad => "cold_load",
+            Self::Warmup => "warmup",
+            Self::DiagnosticExport => "diagnostic_export",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_active_play_or_bench(self) -> bool {
+        matches!(self, Self::Active | Self::Bench)
+    }
+}
+
+/// 已被识别并排除在自动冻结告警之外的预期长间隔计数（按来源分类留痕）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(crate = "world::serde")]
+pub(crate) struct ExpectedPauseCounts {
+    pub(crate) paused: u64,
+    pub(crate) title: u64,
+    pub(crate) unfocused: u64,
+    pub(crate) world_switch: u64,
+    pub(crate) cold_load: u64,
+    pub(crate) warmup: u64,
+    pub(crate) diagnostic_export: u64,
+}
+
+impl ExpectedPauseCounts {
+    fn record(&mut self, tag: FrameContextTag) {
+        match tag {
+            FrameContextTag::Paused => self.paused += 1,
+            FrameContextTag::Title => self.title += 1,
+            FrameContextTag::Unfocused => self.unfocused += 1,
+            FrameContextTag::WorldSwitch => self.world_switch += 1,
+            FrameContextTag::ColdLoad => self.cold_load += 1,
+            FrameContextTag::Warmup => self.warmup += 1,
+            FrameContextTag::DiagnosticExport => self.diagnostic_export += 1,
+            FrameContextTag::Active | FrameContextTag::Bench => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FrameRuntimeState {
+    world_epoch: u64,
+    bench_activity: BenchActivity,
+    game_mode: Option<GameMode>,
+    window_unfocused: bool,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct PrevFrameTelemetry {
+    runtime: FrameRuntimeState,
     stream_view_ms: f32,
     stream_poll_ms: f32,
     pack_install_ms: f32,
@@ -309,21 +442,25 @@ struct PrevFrameTelemetry {
     superseded: usize,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct FrameTimingSample {
+    frame: u64,
+    mono_ms: f64,
+    frame_ms: f32,
+    main_cpu_ms: f32,
+    render_cpu_ms: Option<f32>,
+    gpu_pass_ms: Option<f32>,
+    context: FrameContextTag,
+}
+
 impl PrevFrameTelemetry {
-    fn to_spike_event(
-        self,
-        frame_index: u64,
-        frame_ms: f32,
-        main_cpu_ms: f32,
-        render_cpu_ms: Option<f32>,
-        gpu_pass_ms: Option<f32>,
-    ) -> SpikeEvent {
+    fn to_spike_event(self, frame_index: u64, timing: FrameTimingSample) -> SpikeEvent {
         SpikeEvent {
             frame_index,
-            frame_ms,
-            main_cpu_ms,
-            render_cpu_ms,
-            gpu_pass_ms,
+            frame_ms: timing.frame_ms,
+            main_cpu_ms: timing.main_cpu_ms,
+            render_cpu_ms: timing.render_cpu_ms,
+            gpu_pass_ms: timing.gpu_pass_ms,
             stream_view_ms: self.stream_view_ms,
             stream_poll_ms: self.stream_poll_ms,
             pack_install_ms: self.pack_install_ms,
@@ -345,20 +482,14 @@ impl PrevFrameTelemetry {
         }
     }
 
-    fn to_trace_row(
-        self,
-        frame: u64,
-        frame_ms: f32,
-        main_cpu_ms: f32,
-        render_cpu_ms: Option<f32>,
-        gpu_pass_ms: Option<f32>,
-    ) -> TraceRow {
+    fn to_trace_row(self, timing: FrameTimingSample) -> TraceRow {
         TraceRow {
-            frame,
-            frame_ms,
-            main_cpu_ms,
-            render_cpu_ms,
-            gpu_pass_ms,
+            frame: timing.frame,
+            mono_ms: timing.mono_ms,
+            frame_ms: timing.frame_ms,
+            main_cpu_ms: timing.main_cpu_ms,
+            render_cpu_ms: timing.render_cpu_ms,
+            gpu_pass_ms: timing.gpu_pass_ms,
             view_ms: self.stream_view_ms,
             poll_ms: self.stream_poll_ms,
             pack_ms: self.pack_install_ms,
@@ -375,6 +506,7 @@ impl PrevFrameTelemetry {
             superseded: self.superseded,
             gpu_geom_mib: self.gpu_geom_mib,
             pos: self.pos,
+            context: timing.context,
         }
     }
 }
@@ -382,6 +514,8 @@ impl PrevFrameTelemetry {
 #[derive(Debug, Clone, Copy, Default)]
 struct TraceRow {
     frame: u64,
+    /// 单调时钟锚点（毫秒，与 `frame_ms` 同源）。
+    mono_ms: f64,
     frame_ms: f32,
     main_cpu_ms: f32,
     /// `RenderApp` `First -> PostCleanup` 调度墙钟耗时（按 `frame_seq` 异步回填，`None` 表示尚未完成）。
@@ -404,6 +538,7 @@ struct TraceRow {
     superseded: usize,
     gpu_geom_mib: f32,
     pos: [f64; 3],
+    context: FrameContextTag,
 }
 
 /// 零堆分配热路径的帧耗环形缓冲、平滑 EMA、尖刺黑匣子、`F9` 连续录制与 `F10` 保存提示状态。
@@ -427,6 +562,9 @@ pub struct FrameDiagnostics {
     ema_ms: f64,
     total_frames: u64,
     playing_frames: u64,
+    bench_activity: BenchActivity,
+    expected_pauses: ExpectedPauseCounts,
+    suppress_export_frame_seq: Option<u64>,
     prev_frame: Option<PrevFrameTelemetry>,
     spikes: [Option<SpikeEvent>; SPIKE_HISTORY_LEN],
     spike_cursor: usize,
@@ -450,6 +588,9 @@ impl Default for FrameDiagnostics {
             ema_ms: 8.0,
             total_frames: 0,
             playing_frames: 0,
+            bench_activity: BenchActivity::None,
+            expected_pauses: ExpectedPauseCounts::default(),
+            suppress_export_frame_seq: None,
             prev_frame: None,
             spikes: std::array::from_fn(|_| None),
             spike_cursor: 0,
@@ -533,8 +674,12 @@ impl FrameDiagnostics {
 
         for offset in 0..self.ring_len {
             let idx = (self.ring_cursor + RING_HISTORY_LEN - 1 - offset) % RING_HISTORY_LEN;
-            if self.ring[idx].frame == frame_seq {
+            let row_frame = self.ring[idx].frame;
+            if row_frame == frame_seq {
                 self.ring[idx].render_cpu_ms = Some(render_cpu_ms);
+                break;
+            }
+            if row_frame != 0 && row_frame < frame_seq {
                 break;
             }
         }
@@ -563,6 +708,17 @@ impl FrameDiagnostics {
     #[must_use]
     pub fn ema_ms(&self) -> f64 {
         self.ema_ms
+    }
+
+    #[inline]
+    pub(crate) fn set_bench_activity(&mut self, activity: BenchActivity) {
+        self.bench_activity = activity;
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn expected_pauses(&self) -> ExpectedPauseCounts {
+        self.expected_pauses
     }
 
     /// 返回通过 `RenderTelemetry` 回签环形队列已确认完成的最大提取帧序号（`RenderSystems::PostCleanup`）。
@@ -635,6 +791,28 @@ impl FrameDiagnostics {
             0
         };
         (0..self.ring_len).map(move |offset| &self.ring[(start + offset) % RING_HISTORY_LEN])
+    }
+
+    fn ring_covered_ms(&self) -> f64 {
+        if self.ring_len == 0 {
+            return 0.0;
+        }
+        let oldest_idx = if self.ring_len == RING_HISTORY_LEN {
+            self.ring_cursor
+        } else {
+            0
+        };
+        let newest_idx = (self.ring_cursor + RING_HISTORY_LEN - 1) % RING_HISTORY_LEN;
+        let oldest = &self.ring[oldest_idx];
+        let newest = &self.ring[newest_idx];
+        let span = newest.mono_ms - (oldest.mono_ms - f64::from(oldest.frame_ms));
+        if span.is_finite() && span > 0.0 {
+            span
+        } else {
+            self.iter_ring_chronological()
+                .map(|r| f64::from(r.frame_ms))
+                .sum()
+        }
     }
 
     #[must_use]
@@ -714,11 +892,116 @@ struct CrashContext {
     repro_command: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Copy)]
+struct ExportStamp {
+    unix_secs: u64,
+    unix_millis: u64,
+    seq: u64,
+}
+
+impl ExportStamp {
+    fn next() -> Self {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO);
+        let seq = NEXT_EXPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+        Self {
+            unix_secs: now.as_secs(),
+            unix_millis: now.as_millis().min(u128::from(u64::MAX)) as u64,
+            seq,
+        }
+    }
+
+    fn tag(self) -> String {
+        format!("{}-s{:04}", self.unix_millis, self.seq)
+    }
+
+    fn manual_event_id(self) -> String {
+        format!("manual-{}", self.tag())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(crate = "world::serde")]
+struct CoalescedStallSummary {
+    frame_seq: u64,
+    mono_ms: f64,
+    frame_ms: f32,
+    severity: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(crate = "world::serde")]
+struct CaptureSection {
+    event_id: String,
+    trigger: String,
+    severity: String,
+    event_frame_seq: u64,
+    event_mono_ms: f64,
+    event_frame_ms: f32,
+    event_context: String,
+    pre_target_secs: f64,
+    post_target_secs: f64,
+    pre_frames: usize,
+    post_frames: usize,
+    pre_covered_ms: f64,
+    post_covered_ms: f64,
+    pre_gap_reason: Option<String>,
+    post_gap_reason: Option<String>,
+    render_ack_status: String,
+    timeline_csv: String,
+    coalesced_stalls: usize,
+    max_stall_ms: f32,
+    dropped_burst_captures: u64,
+    expected_pauses: ExpectedPauseCounts,
+    coalesced_events: Vec<CoalescedStallSummary>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[serde(crate = "world::serde")]
+struct FrameQueueSnapshot {
+    frame_seq: u64,
+    mono_ms: f64,
+    loaded_chunks: usize,
+    lod_meshes: [usize; LOD_LEVEL_COUNT],
+    main_opaque_bins: usize,
+    gpu_geom_mib: f32,
+    pending_gen: usize,
+    in_flight_gen: usize,
+    pending_mesh: usize,
+    in_flight_mesh: usize,
+    pending_pack: usize,
+    pending_install: usize,
+    superseded: usize,
+}
+
+impl FrameQueueSnapshot {
+    fn from_row(row: &TraceRow) -> Self {
+        Self {
+            frame_seq: row.frame,
+            mono_ms: row.mono_ms,
+            loaded_chunks: row.loaded_l0,
+            lod_meshes: row.lod_meshes,
+            main_opaque_bins: row.bins,
+            gpu_geom_mib: row.gpu_geom_mib,
+            pending_gen: row.pending_gen,
+            in_flight_gen: row.in_flight_gen,
+            pending_mesh: row.pending_mesh,
+            in_flight_mesh: row.in_flight_mesh,
+            pending_pack: row.pending_pack,
+            pending_install: row.pending_install,
+            superseded: row.superseded,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(crate = "world::serde")]
 struct DiagnosticSnapshot {
     schema_version: u32,
     timestamp_unix_secs: u64,
+    timestamp_unix_millis: u64,
+    capture: CaptureSection,
     build: BuildSection,
     hardware: HardwareSection,
     settings: SettingsSection,
@@ -727,7 +1010,7 @@ struct DiagnosticSnapshot {
     memory: MemorySection,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(crate = "world::serde")]
 struct BuildSection {
     version: String,
@@ -736,7 +1019,7 @@ struct BuildSection {
     profile: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(crate = "world::serde")]
 struct HardwareSection {
     gpu_adapter: String,
@@ -746,7 +1029,7 @@ struct HardwareSection {
     timestamp_query_supported: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(crate = "world::serde")]
 struct SettingsSection {
     display_mode: String,
@@ -761,7 +1044,7 @@ struct SettingsSection {
     debug_view: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(crate = "world::serde")]
 struct WorldSection {
     world_name: String,
@@ -775,9 +1058,13 @@ struct WorldSection {
     repro_command: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(crate = "world::serde")]
 struct PerfSection {
+    frame_seq: u64,
+    mono_ms: f64,
+    frame_ms: f32,
+    context: String,
     sample_frames: usize,
     ring_buffer_frames: usize,
     p50_ms: f32,
@@ -793,12 +1080,15 @@ struct PerfSection {
     cpu_stream_poll_ms: f32,
     cpu_pack_install_ms: f32,
     last_edit_ms: f32,
+    event_queues: FrameQueueSnapshot,
     recent_spikes: Vec<SpikeEvent>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(crate = "world::serde")]
 struct MemorySection {
+    snapshot_frame_seq: u64,
+    snapshot_scope: String,
     loaded_chunks: usize,
     uniform_chunks: usize,
     mixed_chunks: usize,
@@ -868,8 +1158,8 @@ pub(crate) fn install_panic_diagnostic_hook(saves_root: &Path) {
             {
                 let dir = PathBuf::from(&ctx.diagnostics_dir);
                 if fs::create_dir_all(&dir).is_ok() {
-                    let ts = unix_secs_now();
-                    let path = dir.join(format!("crash-{ts}.toml"));
+                    let stamp = ExportStamp::next();
+                    let path = dir.join(format!("crash-{}.toml", stamp.tag()));
                     let location = info.location().map_or_else(
                         || "unknown".to_owned(),
                         |l| format!("{}:{}:{}", l.file(), l.line(), l.column()),
@@ -895,7 +1185,7 @@ pub(crate) fn install_panic_diagnostic_hook(saves_root: &Path) {
                     }
                     let report = CrashReport {
                         schema_version: 1,
-                        timestamp_unix_secs: ts,
+                        timestamp_unix_secs: stamp.unix_secs,
                         version: env!("CARGO_PKG_VERSION"),
                         os: std::env::consts::OS,
                         arch: std::env::consts::ARCH,
@@ -913,13 +1203,6 @@ pub(crate) fn install_panic_diagnostic_hook(saves_root: &Path) {
         }));
         prev_hook(info);
     }));
-}
-
-#[inline]
-fn unix_secs_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 #[derive(SystemParam)]
@@ -1221,7 +1504,10 @@ fn collect_fresh_gpu_pass_ms(
     any.then_some(sum as f32)
 }
 
-fn capture_frame_telemetry(sources: &DiagnosticSources) -> PrevFrameTelemetry {
+fn capture_frame_telemetry(
+    sources: &DiagnosticSources,
+    bench_activity: BenchActivity,
+) -> PrevFrameTelemetry {
     let cam_tf = sources.camera.single().ok();
     let pos = cam_tf.map_or([0.0; 3], |tf| {
         sources.cam_state.world_meters(tf.translation)
@@ -1236,7 +1522,17 @@ fn capture_frame_telemetry(sources: &DiagnosticSources) -> PrevFrameTelemetry {
         .unwrap_or(0.0) as f32;
     let raw = &sources.telemetry.0;
     let gpu_geom_bytes = raw.effective_gpu_geom_bytes(&sources.sync);
+    let menu = sources.menu.as_deref();
+    let window_unfocused = menu.is_some_and(|m| m.window_unfocused)
+        || sources.window.single().is_ok_and(|w| !w.focused);
+    let runtime = FrameRuntimeState {
+        world_epoch: sources.sync.world_epoch(),
+        bench_activity,
+        game_mode: menu.map(|m| m.mode),
+        window_unfocused,
+    };
     PrevFrameTelemetry {
+        runtime,
         stream_view_ms: queues.stream_view_ms,
         stream_poll_ms: queues.stream_poll_ms,
         pack_install_ms: queues.pack_install_ms,
@@ -1260,33 +1556,74 @@ fn capture_frame_telemetry(sources: &DiagnosticSources) -> PrevFrameTelemetry {
     }
 }
 
-fn sample_frame_diagnostics(sources: DiagnosticSources, mut diag: ResMut<FrameDiagnostics>) {
-    let cur = capture_frame_telemetry(&sources);
-    let (completed_seq, dt_ms, main_cpu_ms) = if let Some(timer) = sources.main_cpu_timer.as_deref()
+fn resolve_interval_context(
+    prev: FrameRuntimeState,
+    cur: FrameRuntimeState,
+    is_export_frame: bool,
+    playing_frames_after_step: u64,
+) -> FrameContextTag {
+    if is_export_frame {
+        return FrameContextTag::DiagnosticExport;
+    }
+    if prev.window_unfocused || cur.window_unfocused {
+        return FrameContextTag::Unfocused;
+    }
+    if prev.world_epoch != cur.world_epoch {
+        return FrameContextTag::WorldSwitch;
+    }
+    if prev.game_mode == Some(GameMode::Title) || cur.game_mode == Some(GameMode::Title) {
+        return FrameContextTag::Title;
+    }
+    if prev.game_mode == Some(GameMode::Paused) || cur.game_mode == Some(GameMode::Paused) {
+        return FrameContextTag::Paused;
+    }
+    if prev.bench_activity == BenchActivity::ColdLoad
+        || cur.bench_activity == BenchActivity::ColdLoad
     {
-        let Some(seq) = timer.last_completed_seq else {
-            // 首帧尚未完成 Last，先对齐捕获首帧遥测基线后退出，避免写入重复的 frame=1 行。
-            diag.prev_frame = Some(cur);
-            return;
+        return FrameContextTag::ColdLoad;
+    }
+    if cur.bench_activity == BenchActivity::Active && prev.bench_activity == BenchActivity::Active {
+        return if playing_frames_after_step > BENCH_FREEZE_WARMUP_FRAMES {
+            FrameContextTag::Bench
+        } else {
+            FrameContextTag::Warmup
         };
-        (
-            seq,
-            timer.last_interval_ms.unwrap_or(0.0),
-            timer.last_completed_ms,
-        )
+    }
+    if playing_frames_after_step > SPIKE_WARMUP_FRAMES {
+        FrameContextTag::Active
     } else {
-        // 未挂载 MainCpuFrameTimer 的独立单元测试回退 Time<Real>（绝不被 Time<Virtual> 250ms 封顶截断）。
-        let dt_ms = (sources
-            .real_time
-            .as_deref()
-            .map_or_else(|| sources.time.delta_secs_f64(), Time::delta_secs_f64)
-            * 1000.0) as f32;
-        (0, dt_ms, 0.0)
-    };
-    let is_playing = sources
-        .menu
+        FrameContextTag::Warmup
+    }
+}
+
+fn sample_frame_diagnostics(sources: DiagnosticSources, mut diag: ResMut<FrameDiagnostics>) {
+    let cur = capture_frame_telemetry(&sources, diag.bench_activity);
+    let now = sources
+        .real_time
         .as_deref()
-        .is_none_or(PauseMenuState::is_playing);
+        .map_or(Duration::ZERO, Time::elapsed);
+    let (completed_seq, dt_ms, main_cpu_ms, mono_ms) =
+        if let Some(timer) = sources.main_cpu_timer.as_deref() {
+            let Some(seq) = timer.last_completed_seq else {
+                // 首帧尚未完成 Last，先对齐捕获首帧遥测基线后退出，避免写入重复的 frame=1 行。
+                diag.prev_frame = Some(cur);
+                return;
+            };
+            (
+                seq,
+                timer.last_interval_ms.unwrap_or(0.0),
+                timer.last_completed_ms,
+                timer.last_completed_mono_ms(),
+            )
+        } else {
+            // 未挂载 MainCpuFrameTimer 的独立单元测试回退 Time<Real>（绝不被 Time<Virtual> 250ms 封顶截断）。
+            let dt_ms = (sources
+                .real_time
+                .as_deref()
+                .map_or_else(|| sources.time.delta_secs_f64(), Time::delta_secs_f64)
+                * 1000.0) as f32;
+            (0, dt_ms, 0.0, now.as_secs_f64() * 1000.0)
+        };
     #[cfg(feature = "profile-tracy")]
     let gpu_pass_ms = sources
         .diagnostics_store
@@ -1298,16 +1635,53 @@ fn sample_frame_diagnostics(sources: DiagnosticSources, mut diag: ResMut<FrameDi
     // First[N] -> First[N+1] 间隔与 First->Last 耗时量度的都是已完成帧 N，将其与上一帧捕获的 CPU 阶段/队列快照同帧对齐；
     // render_cpu_ms 初值为 None，待 RenderApp 完成后按 frame_seq 异步精确回填。
     let aligned = diag.prev_frame.replace(cur).unwrap_or(cur);
-    let row = aligned.to_trace_row(completed_seq, dt_ms, main_cpu_ms, None, gpu_pass_ms);
+    let is_export_frame = diag
+        .suppress_export_frame_seq
+        .take()
+        .is_some_and(|seq| seq == 0 || completed_seq == 0 || seq == completed_seq);
+    let is_raw_active = !is_export_frame
+        && !aligned.runtime.window_unfocused
+        && !cur.runtime.window_unfocused
+        && aligned.runtime.world_epoch == cur.runtime.world_epoch
+        && aligned
+            .runtime
+            .game_mode
+            .is_none_or(|m| m == GameMode::Playing)
+        && cur.runtime.game_mode.is_none_or(|m| m == GameMode::Playing)
+        && aligned.runtime.bench_activity != BenchActivity::ColdLoad
+        && cur.runtime.bench_activity != BenchActivity::ColdLoad;
+    let next_playing_frames = if is_raw_active {
+        diag.playing_frames + 1
+    } else {
+        0
+    };
+    let context = resolve_interval_context(
+        aligned.runtime,
+        cur.runtime,
+        is_export_frame,
+        next_playing_frames,
+    );
+    let timing = FrameTimingSample {
+        frame: completed_seq,
+        mono_ms,
+        frame_ms: dt_ms,
+        main_cpu_ms,
+        render_cpu_ms: None,
+        gpu_pass_ms,
+        context,
+    };
+    let row = aligned.to_trace_row(timing);
 
-    let recorded = diag.record_frame(row, is_playing, |frame_index| {
-        aligned.to_spike_event(frame_index, dt_ms, main_cpu_ms, None, gpu_pass_ms)
+    let recorded = diag.record_frame(row, is_raw_active, |frame_index| {
+        aligned.to_spike_event(frame_index, timing)
     });
+    if let Some(recorded_row) = recorded
+        && recorded_row.frame_ms >= AUTO_PRESERVE_THRESHOLD_MS
+        && !recorded_row.context.is_active_play_or_bench()
+    {
+        diag.expected_pauses.record(recorded_row.context);
+    }
 
-    let now = sources
-        .real_time
-        .as_deref()
-        .map_or(Duration::ZERO, Time::elapsed);
     if diag.trace_recording
         && let Some(recorded_row) = recorded
     {
@@ -1328,6 +1702,11 @@ fn sample_frame_diagnostics(sources: DiagnosticSources, mut diag: ResMut<FrameDi
             .saves_root
             .as_deref()
             .map_or_else(|| PathBuf::from("saves"), |r| r.0.clone());
+        let cur_seq = sources
+            .main_cpu_timer
+            .as_deref()
+            .map_or(0, MainCpuFrameTimer::current_seq);
+        diag.suppress_export_frame_seq = Some(cur_seq);
         flush_trace_to_disk(&mut diag, &saves_root, now);
     }
     sources
@@ -1409,6 +1788,11 @@ fn handle_debug_hotkeys(
                 .saves_root
                 .as_deref()
                 .map_or_else(|| PathBuf::from("saves"), |r| r.0.clone());
+            let cur_seq = sources
+                .main_cpu_timer
+                .as_deref()
+                .map_or(0, MainCpuFrameTimer::current_seq);
+            diag.suppress_export_frame_seq = Some(cur_seq);
             flush_trace_to_disk(&mut diag, &saves_root, now);
         } else {
             diag.start_trace(now);
@@ -1424,19 +1808,68 @@ fn handle_debug_hotkeys(
             .saves_root
             .as_deref()
             .map_or_else(|| PathBuf::from("saves"), |r| r.0.clone());
-        let ts = unix_secs_now();
-        let snapshot = build_diagnostic_snapshot(&sources, &diag, *debug_view, ts);
+        let cur_seq = sources
+            .main_cpu_timer
+            .as_deref()
+            .map_or(0, MainCpuFrameTimer::current_seq);
+        diag.suppress_export_frame_seq = Some(cur_seq);
+        let stamp = allocate_unique_export_stamp(&saves_root, "diag", ".toml");
+        let stamp_tag = stamp.tag();
+        let toml_name = format!("diag-{stamp_tag}.toml");
+        let ring_name = format!("ring-{stamp_tag}.csv");
+        let latest_row = diag.latest_ring_row().copied().unwrap_or_default();
+        let pre_covered_ms = diag.ring_covered_ms();
+        let render_ack_status = if latest_row.render_cpu_ms.is_some() {
+            "acked"
+        } else if diag.max_render_acked_seq > 0 {
+            "pending"
+        } else {
+            "unavailable"
+        };
+        let capture = CaptureSection {
+            event_id: stamp.manual_event_id(),
+            trigger: "manual_f10".to_owned(),
+            severity: "manual".to_owned(),
+            event_frame_seq: latest_row.frame,
+            event_mono_ms: latest_row.mono_ms,
+            event_frame_ms: latest_row.frame_ms,
+            event_context: latest_row.context.as_str().to_owned(),
+            pre_target_secs: 0.0,
+            post_target_secs: 0.0,
+            pre_frames: diag.ring_len,
+            post_frames: 0,
+            pre_covered_ms,
+            post_covered_ms: 0.0,
+            pre_gap_reason: None,
+            post_gap_reason: Some("manual_snapshot_no_tail".to_owned()),
+            render_ack_status: render_ack_status.to_owned(),
+            timeline_csv: ring_name.clone(),
+            coalesced_stalls: 0,
+            max_stall_ms: latest_row.frame_ms,
+            dropped_burst_captures: 0,
+            expected_pauses: diag.expected_pauses(),
+            coalesced_events: Vec::new(),
+        };
+        let snapshot = build_diagnostic_snapshot(
+            &sources,
+            &diag,
+            *debug_view,
+            stamp,
+            latest_row,
+            capture,
+            "export_time_live",
+        );
         let now = sources
             .real_time
             .as_deref()
             .map_or(Duration::ZERO, Time::elapsed);
-        match write_diagnostic_snapshot(&saves_root, &snapshot) {
+        match write_diagnostic_snapshot(&saves_root, &toml_name, &snapshot) {
             Ok(toml_path) => {
                 eprintln!(
                     "[Verdantor] Diagnostic snapshot saved: {}",
                     toml_path.display()
                 );
-                let ring_status = match write_ring_trace_csv(&saves_root, ts, &diag) {
+                let ring_status = match write_ring_trace_csv(&saves_root, &ring_name, &diag) {
                     Ok(ring_path) => {
                         eprintln!(
                             "[Verdantor] Ring buffer trace saved ({} frames): {}",
@@ -1467,17 +1900,35 @@ fn handle_debug_hotkeys(
     }
 }
 
+fn allocate_unique_export_stamp(saves_root: &Path, prefix: &str, ext: &str) -> ExportStamp {
+    let dir = saves_root.join("diagnostics");
+    for _ in 0..64 {
+        let stamp = ExportStamp::next();
+        let candidate = dir.join(format!("{prefix}-{}{ext}", stamp.tag()));
+        if !candidate.exists() {
+            return stamp;
+        }
+    }
+    ExportStamp::next()
+}
+
 fn build_diagnostic_snapshot(
     sources: &DiagnosticSources,
     diag: &FrameDiagnostics,
     debug_view: DebugViewMode,
-    timestamp_unix_secs: u64,
+    stamp: ExportStamp,
+    anchor_row: TraceRow,
+    capture: CaptureSection,
+    snapshot_scope: &str,
 ) -> DiagnosticSnapshot {
     let render = sources.telemetry.0.snapshot();
     let stats = sources.sync.stats();
     let queues = sources.sync.queue_snapshot();
     let perf = diag.summary();
-    let latest_row = diag.latest_ring_row().copied().unwrap_or_default();
+    let snapshot_frame_seq = sources
+        .main_cpu_timer
+        .as_deref()
+        .map_or(diag.total_frames, MainCpuFrameTimer::current_seq);
     let (gpu_adapter, backend) = render
         .adapter
         .unwrap_or_else(|| ("unknown".to_owned(), "unknown".to_owned()));
@@ -1545,8 +1996,10 @@ fn build_diagnostic_snapshot(
         .map_or(0.0, |p| p.vram_bytes as f64 / (1024.0 * 1024.0));
 
     DiagnosticSnapshot {
-        schema_version: 1,
-        timestamp_unix_secs,
+        schema_version: DIAGNOSTIC_SCHEMA_VERSION,
+        timestamp_unix_secs: stamp.unix_secs,
+        timestamp_unix_millis: stamp.unix_millis,
+        capture,
         build: BuildSection {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             os: std::env::consts::OS.to_owned(),
@@ -1599,6 +2052,10 @@ fn build_diagnostic_snapshot(
             ),
         },
         perf: PerfSection {
+            frame_seq: anchor_row.frame,
+            mono_ms: anchor_row.mono_ms,
+            frame_ms: anchor_row.frame_ms,
+            context: anchor_row.context.as_str().to_owned(),
             sample_frames: perf.sample_count,
             ring_buffer_frames: diag.ring_len,
             p50_ms: perf.p50_ms,
@@ -1607,20 +2064,19 @@ fn build_diagnostic_snapshot(
             max_ms: perf.max_ms,
             spikes_over_16ms_window: perf.spikes_over_16ms,
             total_spikes_over_20ms: diag.total_spikes(),
-            main_cpu_ms: latest_row.main_cpu_ms,
-            render_cpu_ms: latest_row.render_cpu_ms,
-            gpu_pass_ms: latest_row.gpu_pass_ms,
-            cpu_stream_view_ms: queues.stream_view_ms,
-            cpu_stream_poll_ms: queues.stream_poll_ms,
-            cpu_pack_install_ms: queues.pack_install_ms,
-            last_edit_ms: sources
-                .edit
-                .as_deref()
-                .and_then(|e| e.last_edit_ms)
-                .unwrap_or(0.0) as f32,
+            main_cpu_ms: anchor_row.main_cpu_ms,
+            render_cpu_ms: anchor_row.render_cpu_ms,
+            gpu_pass_ms: anchor_row.gpu_pass_ms,
+            cpu_stream_view_ms: anchor_row.view_ms,
+            cpu_stream_poll_ms: anchor_row.poll_ms,
+            cpu_pack_install_ms: anchor_row.pack_ms,
+            last_edit_ms: anchor_row.edit_ms,
+            event_queues: FrameQueueSnapshot::from_row(&anchor_row),
             recent_spikes: diag.recent_spikes(),
         },
         memory: MemorySection {
+            snapshot_frame_seq,
+            snapshot_scope: snapshot_scope.to_owned(),
             loaded_chunks: stats.loaded_chunks,
             uniform_chunks: stats.uniform_chunks,
             mixed_chunks: stats.mixed_chunks,
@@ -1680,25 +2136,25 @@ fn flush_trace_to_disk(diag: &mut FrameDiagnostics, saves_root: &Path, now: Dura
 }
 
 fn write_frame_trace_csv(saves_root: &Path, rows: &[TraceRow]) -> Result<PathBuf, String> {
-    let ts = unix_secs_now();
+    let stamp = allocate_unique_export_stamp(saves_root, "trace", ".csv");
     write_csv_rows(
         saves_root,
-        &format!("trace-{ts}.csv"),
+        &format!("trace-{}.csv", stamp.tag()),
         rows.len(),
-        rows.iter(),
+        rows.iter().map(|r| (r, "trace")),
     )
 }
 
 fn write_ring_trace_csv(
     saves_root: &Path,
-    ts: u64,
+    file_name: &str,
     diag: &FrameDiagnostics,
 ) -> Result<PathBuf, String> {
     write_csv_rows(
         saves_root,
-        &format!("ring-{ts}.csv"),
+        file_name,
         diag.ring_len,
-        diag.iter_ring_chronological(),
+        diag.iter_ring_chronological().map(|r| (r, "ring")),
     )
 }
 
@@ -1713,21 +2169,16 @@ impl std::fmt::Display for OptMs {
     }
 }
 
-fn write_csv_rows<'a>(
-    saves_root: &Path,
-    file_name: &str,
+fn format_csv_rows<'a>(
     row_count_hint: usize,
-    rows: impl Iterator<Item = &'a TraceRow>,
-) -> Result<PathBuf, String> {
-    let dir = saves_root.join("diagnostics");
-    fs::create_dir_all(&dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
-    let path = dir.join(file_name);
-    let mut csv = String::with_capacity(row_count_hint * 144 + 256);
-    csv.push_str("frame,frame_ms,view_ms,poll_ms,pack_ms,edit_ms,main_cpu_ms,render_cpu_ms,gpu_pass_ms,bins,l0,l1,l2,l3,l4,loaded_l0,pending_gen,in_flight_gen,pending_mesh,in_flight_mesh,pending_pack,pending_install,superseded,gpu_geom_mib,pos_x,pos_y,pos_z\n");
-    for r in rows {
+    rows: impl Iterator<Item = (&'a TraceRow, &'static str)>,
+) -> String {
+    let mut csv = String::with_capacity(row_count_hint * 176 + 256);
+    csv.push_str("frame,frame_ms,view_ms,poll_ms,pack_ms,edit_ms,main_cpu_ms,render_cpu_ms,gpu_pass_ms,bins,l0,l1,l2,l3,l4,loaded_l0,pending_gen,in_flight_gen,pending_mesh,in_flight_mesh,pending_pack,pending_install,superseded,gpu_geom_mib,pos_x,pos_y,pos_z,mono_ms,context,segment\n");
+    for (r, segment) in rows {
         let _ = writeln!(
             csv,
-            "{},{:.3},{:.4},{:.4},{:.4},{:.4},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.2},{:.3},{:.3},{:.3}",
+            "{},{:.3},{:.4},{:.4},{:.4},{:.4},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.2},{:.3},{:.3},{:.3},{:.3},{},{}",
             r.frame,
             r.frame_ms,
             r.view_ms,
@@ -1755,21 +2206,38 @@ fn write_csv_rows<'a>(
             r.pos[0],
             r.pos[1],
             r.pos[2],
+            r.mono_ms,
+            r.context.as_str(),
+            segment,
         );
     }
+    csv
+}
+
+fn write_csv_rows<'a>(
+    saves_root: &Path,
+    file_name: &str,
+    row_count_hint: usize,
+    rows: impl Iterator<Item = (&'a TraceRow, &'static str)>,
+) -> Result<PathBuf, String> {
+    let dir = saves_root.join("diagnostics");
+    fs::create_dir_all(&dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    let path = dir.join(file_name);
+    let csv = format_csv_rows(row_count_hint, rows);
     fs::write(&path, csv).map_err(|e| format!("write trace failed: {e}"))?;
     Ok(path)
 }
 
 fn write_diagnostic_snapshot(
     saves_root: &Path,
+    file_name: &str,
     snapshot: &DiagnosticSnapshot,
 ) -> Result<PathBuf, String> {
     let dir = saves_root.join("diagnostics");
     fs::create_dir_all(&dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
     let body =
         toml::to_string_pretty(snapshot).map_err(|e| format!("toml serialize failed: {e}"))?;
-    let path = dir.join(format!("diag-{}.toml", snapshot.timestamp_unix_secs));
+    let path = dir.join(file_name);
     fs::write(&path, body).map_err(|e| format!("write failed: {e}"))?;
     Ok(path)
 }
@@ -2112,8 +2580,33 @@ mod tests {
             std::process::id()
         ));
         let snap = DiagnosticSnapshot {
-            schema_version: 1,
+            schema_version: DIAGNOSTIC_SCHEMA_VERSION,
             timestamp_unix_secs: 1_700_000_000,
+            timestamp_unix_millis: 1_700_000_000_000,
+            capture: CaptureSection {
+                event_id: "manual-1700000000000-s0001".to_owned(),
+                trigger: "manual_f10".to_owned(),
+                severity: "manual".to_owned(),
+                event_frame_seq: 88,
+                event_mono_ms: 1234.5,
+                event_frame_ms: 24.5,
+                event_context: "active".to_owned(),
+                pre_target_secs: 0.0,
+                post_target_secs: 0.0,
+                pre_frames: 240,
+                post_frames: 0,
+                pre_covered_ms: 1200.0,
+                post_covered_ms: 0.0,
+                pre_gap_reason: None,
+                post_gap_reason: Some("manual_snapshot_no_tail".to_owned()),
+                render_ack_status: "acked".to_owned(),
+                timeline_csv: "ring-1700000000000-s0001.csv".to_owned(),
+                coalesced_stalls: 0,
+                max_stall_ms: 24.5,
+                dropped_burst_captures: 0,
+                expected_pauses: ExpectedPauseCounts::default(),
+                coalesced_events: Vec::new(),
+            },
             build: BuildSection {
                 version: "0.1.0".to_owned(),
                 os: "windows".to_owned(),
@@ -2151,6 +2644,10 @@ mod tests {
                 repro_command: "verdantor --seed 0x2a".to_owned(),
             },
             perf: PerfSection {
+                frame_seq: 88,
+                mono_ms: 1234.5,
+                frame_ms: 24.5,
+                context: "active".to_owned(),
                 sample_frames: 120,
                 ring_buffer_frames: 240,
                 p50_ms: 5.5,
@@ -2166,9 +2663,26 @@ mod tests {
                 cpu_stream_poll_ms: 0.34,
                 cpu_pack_install_ms: 0.56,
                 last_edit_ms: 1.2,
+                event_queues: FrameQueueSnapshot {
+                    frame_seq: 88,
+                    mono_ms: 1234.5,
+                    loaded_chunks: 3328,
+                    lod_meshes: [1207, 552, 339, 360, 458],
+                    main_opaque_bins: 657,
+                    gpu_geom_mib: 216.01,
+                    pending_gen: 0,
+                    in_flight_gen: 0,
+                    pending_mesh: 0,
+                    in_flight_mesh: 0,
+                    pending_pack: 0,
+                    pending_install: 0,
+                    superseded: 0,
+                },
                 recent_spikes: vec![dummy_spike(88, 24.5)],
             },
             memory: MemorySection {
+                snapshot_frame_seq: 89,
+                snapshot_scope: "export_time_live".to_owned(),
                 loaded_chunks: 3328,
                 uniform_chunks: 2114,
                 mixed_chunks: 1214,
@@ -2194,7 +2708,8 @@ mod tests {
                 storage_pending_dirty: 0,
             },
         };
-        let path = write_diagnostic_snapshot(&dir, &snap).expect("write snapshot");
+        let path = write_diagnostic_snapshot(&dir, "diag-1700000000000-s0001.toml", &snap)
+            .expect("write snapshot");
         let text = fs::read_to_string(&path).expect("read snapshot");
         assert!(text.contains("[hardware]"));
         assert!(text.contains("[world]"));

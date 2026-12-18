@@ -23,7 +23,7 @@ use world::serde::Serialize;
 use world::{BLOCK_AIR, ContentRegistry, LOD_LEVEL_COUNT, TerrainPalette, toml};
 
 use crate::camera::{CameraState, ClientStep, FlyCamera, RenderScalePresenter, ViewConfig};
-use crate::diagnostics::{DiagnosticStep, FrameDiagnostics, MainCpuFrameTimer};
+use crate::diagnostics::{BenchActivity, DiagnosticStep, FrameDiagnostics, MainCpuFrameTimer};
 #[cfg(any(feature = "profile-tracy", test))]
 use crate::diagnostics::{GpuPassBatch, collect_fresh_gpu_pass_batch, latest_gpu_batch_time};
 use crate::light_volume::LightVolumeState;
@@ -1336,6 +1336,9 @@ impl Plugin for BenchPlugin {
         {
             app.add_message::<WindowCloseRequested>();
         }
+        if let Some(mut diag) = app.world_mut().get_resource_mut::<FrameDiagnostics>() {
+            diag.set_bench_activity(BenchActivity::ColdLoad);
+        }
         app.insert_resource(adapter_shared)
             .insert_resource(BenchRunner::new(cfg, Arc::clone(&self.outcome)))
             .add_systems(Update, step_benchmark_move.in_set(ClientStep::Move))
@@ -1371,7 +1374,7 @@ struct BenchEnv<'w, 's> {
     view_config: Res<'w, ViewConfig>,
     pbr_stats: Option<Res<'w, PbrAtlasStats>>,
     render_scale: Option<Res<'w, RenderScalePresenter>>,
-    diag: Option<Res<'w, FrameDiagnostics>>,
+    diag: Option<ResMut<'w, FrameDiagnostics>>,
     camera_meta: CameraMetaQuery<'w, 's>,
     windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
 }
@@ -1519,7 +1522,7 @@ fn step_benchmark_move(
 
 fn step_benchmark(
     mut runner: ResMut<BenchRunner>,
-    env: BenchEnv,
+    mut env: BenchEnv,
     mut camera: Single<&mut Transform, With<FlyCamera>>,
     close_requests: MessageReader<WindowCloseRequested>,
     mut exit: MessageWriter<AppExit>,
@@ -1731,6 +1734,21 @@ fn step_benchmark(
         | BenchPhase::MovingAnchor
         | BenchPhase::MovingMeasure
         | BenchPhase::Done => {}
+    }
+
+    if let Some(diag) = env.diag.as_deref_mut() {
+        let activity = match runner.phase {
+            BenchPhase::ColdLoad | BenchPhase::MovingLapReset | BenchPhase::Done => {
+                BenchActivity::ColdLoad
+            }
+            BenchPhase::StableWarmup
+            | BenchPhase::StableAnchor
+            | BenchPhase::StableMeasure
+            | BenchPhase::MovingAnchor
+            | BenchPhase::MovingMeasure
+            | BenchPhase::SettlingDestination => BenchActivity::Active,
+        };
+        diag.set_bench_activity(activity);
     }
 }
 
@@ -2631,6 +2649,9 @@ impl Plugin for EditBenchPlugin {
         if let Some(telemetry) = app.world().get_resource::<SharedRenderTelemetry>() {
             telemetry.0.set_bench_inventory_active(true);
         }
+        if let Some(mut diag) = app.world_mut().get_resource_mut::<FrameDiagnostics>() {
+            diag.set_bench_activity(BenchActivity::ColdLoad);
+        }
         app.insert_resource(EditBenchRunner::new(pipelined, Arc::clone(&self.content)))
             .add_systems(First, mark_edit_frame_begin)
             .add_systems(Update, step_edit_bench_update.in_set(ClientStep::Edit))
@@ -2641,8 +2662,16 @@ impl Plugin for EditBenchPlugin {
 fn mark_edit_frame_begin(
     mut runner: ResMut<EditBenchRunner>,
     telemetry: Res<SharedRenderTelemetry>,
+    mut diag: Option<ResMut<FrameDiagnostics>>,
 ) {
     runner.frame_begin_ns = telemetry.0.elapsed_ns();
+    if let Some(diag) = diag.as_deref_mut() {
+        let activity = match runner.phase {
+            EditBenchPhase::ColdLoad | EditBenchPhase::Done => BenchActivity::ColdLoad,
+            _ => BenchActivity::Active,
+        };
+        diag.set_bench_activity(activity);
+    }
 }
 
 #[expect(
