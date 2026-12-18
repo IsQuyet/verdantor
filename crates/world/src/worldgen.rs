@@ -584,6 +584,15 @@ impl TerrainGenerator {
         }
     }
 
+    /// 判断指定 L0 区块按当前地形生成器配置是否严格位于程序化纯空天区域（全空气、无液体、无自然/洞穴地形）。
+    #[must_use]
+    pub fn is_chunk_uniform_sky(&self, coord: ChunkCoord) -> bool {
+        let Some([_, oy, _]) = coord.origin_voxel() else {
+            return false;
+        };
+        self.coarse_uniform_chunk(oy) == Some(VoxelSample::AIR)
+    }
+
     fn coarse_uniform_chunk(&self, oy: i64) -> Option<VoxelSample> {
         let base = self.config.base_height as f32;
         let min_y = oy as f32 + 0.5;
