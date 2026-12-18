@@ -70,6 +70,7 @@ struct LayerMipChain {
 
 /// 从 `ContentRegistry` 统一物质定义加载贴图并构建带完整 Mipmap 链的三套 `Texture2DArray`。
 ///
+/// 当内容包包含真实贴图时仅分配实际有贴图的材质层（不为未贴图材质额外烘焙全分辨率占位空层）；
 /// 当内容包无磁盘目录、未配置贴图或磁盘贴图尚未下载时，自动退回 `1x1x1` 中性默认数组，绝不 panic。
 #[must_use]
 pub fn build_pbr_atlas(
@@ -119,7 +120,7 @@ pub fn build_pbr_atlas(
         if item.decoded_count == 0 {
             continue;
         }
-        let layer_idx = (textured_entries.len() + 1) as u32;
+        let layer_idx = textured_entries.len() as u32;
         let mut flags = 0_u32;
         if item.albedo.is_some() {
             flags |= MAT_FLAG_HAS_ALBEDO;
@@ -140,11 +141,10 @@ pub fn build_pbr_atlas(
         textured_entries.push(item);
     }
 
-    let layer_count = (textured_entries.len() + 1) as u32;
+    let layer_count = textured_entries.len() as u32;
     let layer_bytes = layer_mip_chain_bytes(target_w, target_h, mip_level_count);
 
-    let layer0 = build_neutral_layer(target_w, target_h, mip_level_count, layer_bytes);
-    let rest_layers: Vec<LayerMipChain> = std::thread::scope(|scope| {
+    let layers: Vec<LayerMipChain> = std::thread::scope(|scope| {
         let handles: Vec<_> = textured_entries
             .into_iter()
             .map(|entry| {
@@ -164,10 +164,7 @@ pub fn build_pbr_atlas(
     let mut normal_data = Vec::with_capacity(total_bytes_per_array);
     let mut orm_data = Vec::with_capacity(total_bytes_per_array);
 
-    albedo_data.extend_from_slice(&layer0.albedo);
-    normal_data.extend_from_slice(&layer0.normal);
-    orm_data.extend_from_slice(&layer0.orm);
-    for layer in rest_layers {
+    for layer in layers {
         albedo_data.extend_from_slice(&layer.albedo);
         normal_data.extend_from_slice(&layer.normal);
         orm_data.extend_from_slice(&layer.orm);
@@ -391,29 +388,6 @@ fn layer_mip_chain_bytes(width: u32, height: u32, mip_levels: u32) -> usize {
         total += w * h * 4;
     }
     total
-}
-
-fn build_neutral_layer(
-    width: u32,
-    height: u32,
-    mip_levels: u32,
-    layer_bytes: usize,
-) -> LayerMipChain {
-    let px_count = layer_bytes / 4;
-    let mut albedo = Vec::with_capacity(layer_bytes);
-    let mut normal = Vec::with_capacity(layer_bytes);
-    let mut orm = Vec::with_capacity(layer_bytes);
-    let _ = (width, height, mip_levels);
-    for _ in 0..px_count {
-        albedo.extend_from_slice(&[255, 255, 255, 255]);
-        normal.extend_from_slice(&[128, 128, 255, 255]);
-        orm.extend_from_slice(&[255, 255, 0, 255]);
-    }
-    LayerMipChain {
-        albedo,
-        normal,
-        orm,
-    }
 }
 
 fn build_material_layer(
@@ -903,12 +877,12 @@ uv_scale = 1.0
 
         assert_eq!(atlas.stats.width, 16);
         assert_eq!(atlas.stats.height, 16);
-        assert_eq!(atlas.stats.layer_count, 2); // 0=neutral, 1=test:rock (test:solid 无贴图共享层0)
+        assert_eq!(atlas.stats.layer_count, 1); // 仅 0=test:rock（test:solid 无贴图且 map_flags=0，不烘焙占位空层）
         assert_eq!(atlas.stats.mip_level_count, 5); // 16, 8, 4, 2, 1
         assert_eq!(atlas.stats.loaded_maps, 3);
 
         let expected_layer_bytes = (16 * 16 + 8 * 8 + 4 * 4 + 2 * 2 + 1) * 4;
-        let expected_array_bytes = expected_layer_bytes * 2;
+        let expected_array_bytes = expected_layer_bytes;
         assert_eq!(
             atlas.albedo_array.data.as_ref().unwrap().len(),
             expected_array_bytes
@@ -925,7 +899,7 @@ uv_scale = 1.0
 
         let rock_slot = reg.material_by_name("test:rock").unwrap().slot as usize;
         let solid_slot = reg.material_by_name("test:solid").unwrap().slot as usize;
-        assert_eq!(atlas.slots[rock_slot].texture_layer, 1);
+        assert_eq!(atlas.slots[rock_slot].texture_layer, 0);
         assert_eq!(
             atlas.slots[rock_slot].map_flags,
             MAT_FLAG_HAS_ALBEDO | MAT_FLAG_HAS_NORMAL | MAT_FLAG_HAS_ROUGHNESS_MAP
@@ -933,16 +907,13 @@ uv_scale = 1.0
         assert_eq!(atlas.slots[solid_slot].texture_layer, 0);
         assert_eq!(atlas.slots[solid_slot].map_flags, 0);
 
-        // 验证 layer 1 mip0 ORM R=255 (自动补全 AO), G=190 (粗糙度贴图), B=0。
+        // 验证 layer 0 mip0 ORM R=255 (自动补全 AO), G=190 (粗糙度贴图), B=0。
         let orm = atlas.orm_array.data.as_ref().unwrap();
-        assert_eq!(
-            &orm[expected_layer_bytes..expected_layer_bytes + 4],
-            &[255, 190, 0, 255]
-        );
+        assert_eq!(&orm[..4], &[255, 190, 0, 255]);
 
         // 验证 mip1 法线重新单位化：(+X 与 -X 平均后 X≈128, Y≈128, Z≈255)。
         let normal = atlas.normal_array.data.as_ref().unwrap();
-        let mip1_offset = expected_layer_bytes + 16 * 16 * 4;
+        let mip1_offset = 16 * 16 * 4;
         let n_mip1 = &normal[mip1_offset..mip1_offset + 4];
         assert!((i16::from(n_mip1[0]) - 128).abs() <= 1);
         assert!((i16::from(n_mip1[1]) - 128).abs() <= 1);
@@ -952,9 +923,18 @@ uv_scale = 1.0
         let resized = build_pbr_atlas(&reg, DEFAULT_MAX_TEXTURE_SIZE, Some(8));
         assert_eq!(resized.stats.width, 8);
         assert_eq!(resized.stats.height, 8);
+        assert_eq!(resized.stats.layer_count, 1);
         assert_eq!(resized.stats.mip_level_count, 4);
         let expected_8x8_layer = (8 * 8 + 4 * 4 + 2 * 2 + 1) * 4;
-        assert_eq!(resized.stats.vram_bytes, expected_8x8_layer * 2 * 3);
+        assert_eq!(resized.stats.vram_bytes, expected_8x8_layer * 3);
+
+        // 验证 1024x1024 标准分辨率下不再烘焙无用占位空层，精确省去 1 层三通道 Mip 链（16,777,212 B ≈ 16 MiB）。
+        let standard_1024 = build_pbr_atlas(&reg, DEFAULT_MAX_TEXTURE_SIZE, Some(1024));
+        assert_eq!(standard_1024.stats.layer_count, 1);
+        assert_eq!(standard_1024.stats.mip_level_count, 11);
+        let one_1024_layer_bytes = layer_mip_chain_bytes(1024, 1024, 11);
+        assert_eq!(one_1024_layer_bytes * 3, 16_777_212);
+        assert_eq!(standard_1024.stats.vram_bytes, one_1024_layer_bytes * 3);
     }
 
     #[test]
