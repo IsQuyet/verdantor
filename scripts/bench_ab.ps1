@@ -595,6 +595,15 @@ if ($ReplayTomls.Count -gt 0) {
             exit 2
         }
     }
+    $seenReplayPaths = @{}
+    foreach ($rp in $ReplayTomls) {
+        $normPath = if (Test-Path $rp) { (Resolve-Path $rp).Path.ToLowerInvariant() } else { $rp.Trim().ToLowerInvariant() }
+        if ($seenReplayPaths.ContainsKey($normPath)) {
+            Write-ErrLine "-ReplayTomls must reference distinct report files per round (duplicate: $rp)"
+            exit 2
+        }
+        $seenReplayPaths[$normPath] = $true
+    }
     $schedule = @()
     for ($i = 0; $i -lt $ReplayTomls.Count; $i++) {
         $lbl = if ($Mode -eq "aa") { "A" } elseif ($ReplayLabels.Count -gt $i) { $ReplayLabels[$i] } else {
@@ -687,7 +696,7 @@ function Assert-HomogeneousGroup([object[]]$Group) {
     $firstCommit = $Group[0].git_commit
     $mismatch = $false
     foreach ($g in $Group) {
-        if ([string]::IsNullOrWhiteSpace($g.artifact_id) -and [string]::IsNullOrWhiteSpace($g.git_commit)) {
+        if ([string]::IsNullOrWhiteSpace($g.artifact_id) -or [string]::IsNullOrWhiteSpace($g.git_commit)) {
             $mismatch = $true
         }
         if ($g.artifact_id -ne $firstAid -or $g.git_commit -ne $firstCommit) {
@@ -702,6 +711,30 @@ function Assert-HomogeneousGroup([object[]]$Group) {
             } elseif ($g.invalid_reason -notmatch "build_identity_mismatch") {
                 $g.invalid_reason = $g.invalid_reason + ";build_identity_mismatch"
             }
+        }
+    }
+}
+
+# Require distinct raw CSV files across all rounds (prevents duplicating one run via copied TOMLs)
+$seenCsvPaths = @{}
+$dupCsvDetected = $false
+foreach ($g in $allRounds) {
+    if (-not [string]::IsNullOrWhiteSpace($g.csv_path)) {
+        $normCsv = if (Test-Path $g.csv_path) { (Resolve-Path $g.csv_path).Path.ToLowerInvariant() } else { $g.csv_path.Trim().ToLowerInvariant() }
+        if ($seenCsvPaths.ContainsKey($normCsv)) {
+            $dupCsvDetected = $true
+        } else {
+            $seenCsvPaths[$normCsv] = $true
+        }
+    }
+}
+if ($dupCsvDetected) {
+    foreach ($g in $allRounds) {
+        $g.is_valid = $false
+        if ([string]::IsNullOrWhiteSpace($g.invalid_reason)) {
+            $g.invalid_reason = "duplicate_raw_csv"
+        } elseif ($g.invalid_reason -notmatch "duplicate_raw_csv") {
+            $g.invalid_reason = $g.invalid_reason + ";duplicate_raw_csv"
         }
     }
 }

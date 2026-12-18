@@ -1265,11 +1265,22 @@ fn record_bench_gpu_phase_tag(
     mut tag_buffer: Local<Option<bevy::render::render_resource::Buffer>>,
 ) {
     use bevy::render::diagnostic::RecordDiagnostics;
-    use bevy::render::render_resource::{BufferDescriptor, BufferUsages, CommandEncoderDescriptor};
+    use bevy::render::render_resource::{
+        BufferDescriptor, BufferUsages, CommandEncoderDescriptor, WgpuFeatures,
+    };
 
     let Some(recorder) = recorder else {
         return;
     };
+    // 无 TIMESTAMP_QUERY 硬件能力时 Bevy 0.20.1 DiagnosticsRecorder 无 read_buffer，
+    // 若仍调用 record_u32 会在当帧立即 get_mapped_range().unwrap() 触发 NotMapped panic；
+    // 跳过打标以保持无硬件支持时普通帧时零影响。
+    if !render_device
+        .features()
+        .contains(WgpuFeatures::TIMESTAMP_QUERY)
+    {
+        return;
+    }
     let buf = tag_buffer.get_or_insert_with(|| {
         render_device.create_buffer(&BufferDescriptor {
             label: Some("verdantor_bench_gpu_phase_tag_src"),
