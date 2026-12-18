@@ -117,7 +117,7 @@ pub(crate) fn parse_repro_pose_arg(raw: &str) -> Result<ReproPose, String> {
 /// - `RenderApp` 在 `First -> RenderSystems::PostCleanup` 量度渲染线程调度墙钟耗时（含交换链/呈现等待），并按 `frame_seq` 写入定容环形槽位；
 /// - `sample_frame_diagnostics` 在 `ClientStep::Edit` 后、`ClientStep::Hud` 前读取 `last_completed_seq` 对应的 `First->First` 间隔与 `main_cpu_ms`（规避 `TimeSender` 2 槽 FIFO 滞后错位与 `Time<Virtual>` 250ms 截断），
 ///   并排空 `RenderCpuRing` 按 `frame_seq` 异步回填 `TraceRow` / `SpikeEvent` / `F9` 缓冲（先回填再检查 `F9` 满容自动落盘）；
-/// - `gpu_pass_ms` 仅在开启 `profile-tracy` 时采集自异步独立到达的硬件 GPU Pass 时间戳批次（不强绑定 1:1 帧序号），默认构建完全跳过扫描。
+/// - `gpu_pass_ms` 仅在开启 `profile-tracy` 时通过 `RenderApp` 同批回读的 `frame_seq`（lo/hi `u32`，严格守卫于 `TIMESTAMP_QUERY` 能力）按帧号精确回填至 `TraceRow` / `SpikeEvent` / `F9` / 冻结事件行，绝不将无标签或错帧批次误归属至到达帧；默认构建完全跳过。
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiagnosticStep {
     Sample,
@@ -130,10 +130,21 @@ impl Plugin for DiagnosticsPlugin {
     fn build(&self, app: &mut App) {
         // `bevy/trace_tracy` 会通过 `RenderPlugin` 自动挂载 `RenderDiagnosticsPlugin`；此处仅作防重补齐，默认构建零开销。
         #[cfg(feature = "profile-tracy")]
-        if app.get_sub_app(bevy::render::RenderApp).is_some()
-            && !app.is_plugin_added::<bevy::render::diagnostic::RenderDiagnosticsPlugin>()
-        {
-            app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+        if app.get_sub_app(bevy::render::RenderApp).is_some() {
+            if !app.is_plugin_added::<bevy::render::diagnostic::RenderDiagnosticsPlugin>() {
+                app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+            }
+            if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
+                render_app
+                    .init_resource::<ExtractedDiagGpuFrameSeq>()
+                    .add_systems(bevy::render::ExtractSchedule, extract_diag_gpu_frame_seq)
+                    .add_systems(
+                        bevy::render::renderer::RenderGraph,
+                        record_diag_gpu_frame_seq
+                            .after(bevy::render::renderer::RenderGraphSystems::Render)
+                            .before(bevy::render::diagnostic::resolve_encoder),
+                    );
+            }
         }
 
         if !app.world().contains_resource::<Messages<AppExit>>() {
@@ -1012,7 +1023,7 @@ pub struct FrameDiagnostics {
     ring: Box<[TraceRow]>,
     ring_cursor: usize,
     ring_len: usize,
-    #[cfg(feature = "profile-tracy")]
+    #[cfg(any(feature = "profile-tracy", test))]
     last_gpu_batch_time: Option<Instant>,
     ema_ms: f64,
     total_frames: u64,
@@ -1044,7 +1055,7 @@ impl Default for FrameDiagnostics {
             ring: vec![TraceRow::default(); RING_HISTORY_LEN].into_boxed_slice(),
             ring_cursor: 0,
             ring_len: 0,
-            #[cfg(feature = "profile-tracy")]
+            #[cfg(any(feature = "profile-tracy", test))]
             last_gpu_batch_time: None,
             ema_ms: 8.0,
             total_frames: 0,
@@ -1196,6 +1207,86 @@ impl FrameDiagnostics {
                 if ev.frame_index == frame_seq {
                     ev.render_cpu_ms = Some(render_cpu_ms);
                 }
+            }
+        }
+    }
+
+    /// 按提取帧序号 `frame_seq` 异步回填已完成的硬件 GPU Pass 耗时，避免滞后批次错归属到到达帧。
+    #[cfg(any(feature = "profile-tracy", test))]
+    fn backfill_gpu_pass_ms(&mut self, frame_seq: u64, gpu_pass_ms: f32) {
+        if frame_seq == 0 || !gpu_pass_ms.is_finite() || gpu_pass_ms < 0.0 {
+            return;
+        }
+
+        for offset in 0..self.ring_len {
+            let idx = (self.ring_cursor + RING_HISTORY_LEN - 1 - offset) % RING_HISTORY_LEN;
+            let row_frame = self.ring[idx].frame;
+            if row_frame == frame_seq {
+                self.ring[idx].gpu_pass_ms = Some(gpu_pass_ms);
+                break;
+            }
+            if row_frame != 0 && row_frame < frame_seq {
+                break;
+            }
+        }
+        for slot in &mut self.spikes {
+            if let Some(ev) = slot
+                && ev.frame_index == frame_seq
+            {
+                ev.gpu_pass_ms = Some(gpu_pass_ms);
+            }
+        }
+        if self.trace_recording {
+            for row in self
+                .trace_rows
+                .iter_mut()
+                .rev()
+                .take(RENDER_CPU_RING_CAP * 2)
+            {
+                if row.frame == frame_seq {
+                    row.gpu_pass_ms = Some(gpu_pass_ms);
+                    break;
+                }
+            }
+        }
+        if let Some(cap) = self.active_capture.as_mut() {
+            if cap.event_row.frame == frame_seq {
+                cap.event_row.gpu_pass_ms = Some(gpu_pass_ms);
+            } else if frame_seq < cap.event_row.frame {
+                for row in cap.pre_rows.iter_mut().rev().take(RENDER_CPU_RING_CAP * 4) {
+                    if row.frame == frame_seq {
+                        row.gpu_pass_ms = Some(gpu_pass_ms);
+                        break;
+                    }
+                    if row.frame != 0 && row.frame < frame_seq {
+                        break;
+                    }
+                }
+            } else {
+                for row in cap.post_rows.iter_mut().rev().take(RENDER_CPU_RING_CAP * 4) {
+                    if row.frame == frame_seq {
+                        row.gpu_pass_ms = Some(gpu_pass_ms);
+                        break;
+                    }
+                    if row.frame != 0 && row.frame < frame_seq {
+                        break;
+                    }
+                }
+            }
+            for ev in &mut cap.snapshot.perf.recent_spikes {
+                if ev.frame_index == frame_seq {
+                    ev.gpu_pass_ms = Some(gpu_pass_ms);
+                }
+            }
+        }
+    }
+
+    #[cfg(any(feature = "profile-tracy", test))]
+    fn drain_and_backfill_gpu_pass_samples(&mut self, store: &DiagnosticsStore) {
+        let samples = collect_fresh_gpu_pass_samples(store, &mut self.last_gpu_batch_time);
+        for sample in samples {
+            if let Some(seq) = sample.frame_seq {
+                self.backfill_gpu_pass_ms(seq, sample.gpu_pass_ms);
             }
         }
     }
@@ -1915,6 +2006,85 @@ pub(crate) const BENCH_GPU_PHASE_TAG_NAME: &str = "verdantor_bench_phase_tag";
 #[cfg(any(feature = "profile-tracy", test))]
 pub(crate) const BENCH_GPU_PHASE_TAG_PATH: &str = "render/verdantor_bench_phase_tag";
 
+/// 与单帧 GPU 时间戳同批回读的诊断帧序号 `frame_seq` 低/高 32 位标签名（`profile-tracy` + `TIMESTAMP_QUERY` 下启用）。
+#[cfg(feature = "profile-tracy")]
+const DIAG_GPU_FRAME_SEQ_LO_NAME: &str = "verdantor_diag_frame_seq_lo";
+#[cfg(feature = "profile-tracy")]
+const DIAG_GPU_FRAME_SEQ_HI_NAME: &str = "verdantor_diag_frame_seq_hi";
+#[cfg(any(feature = "profile-tracy", test))]
+const DIAG_GPU_FRAME_SEQ_LO_PATH: &str = "render/verdantor_diag_frame_seq_lo";
+#[cfg(any(feature = "profile-tracy", test))]
+const DIAG_GPU_FRAME_SEQ_HI_PATH: &str = "render/verdantor_diag_frame_seq_hi";
+
+#[cfg(feature = "profile-tracy")]
+#[derive(Resource, Default)]
+struct ExtractedDiagGpuFrameSeq(u64);
+
+#[cfg(feature = "profile-tracy")]
+fn extract_diag_gpu_frame_seq(
+    main_timer: bevy::render::Extract<Option<Res<MainCpuFrameTimer>>>,
+    mut extracted: ResMut<ExtractedDiagGpuFrameSeq>,
+) {
+    extracted.0 = main_timer
+        .as_deref()
+        .map_or(0, MainCpuFrameTimer::current_seq);
+}
+
+#[cfg(feature = "profile-tracy")]
+fn record_diag_gpu_frame_seq(
+    extracted: Res<ExtractedDiagGpuFrameSeq>,
+    recorder: Option<Res<bevy::render::diagnostic::DiagnosticsRecorder>>,
+    render_device: Res<bevy::render::renderer::RenderDevice>,
+    render_queue: Res<bevy::render::renderer::RenderQueue>,
+    mut pending_buffers: ResMut<bevy::render::renderer::PendingCommandBuffers>,
+    mut tag_buffers: Local<Option<[bevy::render::render_resource::Buffer; 2]>>,
+) {
+    use bevy::render::diagnostic::RecordDiagnostics;
+    use bevy::render::render_resource::{
+        BufferDescriptor, BufferUsages, CommandEncoderDescriptor, WgpuFeatures,
+    };
+
+    let Some(recorder) = recorder else {
+        return;
+    };
+    if extracted.0 == 0 {
+        return;
+    }
+    // 严格守卫于 TIMESTAMP_QUERY 能力，无硬件支持时绝不调用 record_u32，避免 Bevy 0.20.1 NotMapped panic。
+    if !render_device
+        .features()
+        .contains(WgpuFeatures::TIMESTAMP_QUERY)
+    {
+        return;
+    }
+    let bufs = tag_buffers.get_or_insert_with(|| {
+        [
+            render_device.create_buffer(&BufferDescriptor {
+                label: Some("verdantor_diag_gpu_frame_seq_lo_src"),
+                size: 4,
+                usage: BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            render_device.create_buffer(&BufferDescriptor {
+                label: Some("verdantor_diag_gpu_frame_seq_hi_src"),
+                size: 4,
+                usage: BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+        ]
+    });
+    let lo = (extracted.0 & 0xffff_ffff) as u32;
+    let hi = (extracted.0 >> 32) as u32;
+    render_queue.write_buffer(&bufs[0], 0, &lo.to_le_bytes());
+    render_queue.write_buffer(&bufs[1], 0, &hi.to_le_bytes());
+    let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
+        label: Some("verdantor_diag_gpu_frame_seq_encoder"),
+    });
+    recorder.record_u32(&mut encoder, &bufs[0].slice(..), DIAG_GPU_FRAME_SEQ_LO_NAME);
+    recorder.record_u32(&mut encoder, &bufs[1].slice(..), DIAG_GPU_FRAME_SEQ_HI_NAME);
+    pending_buffers.push_encoder(encoder, "verdantor_diag_gpu_frame_seq");
+}
+
 /// 单批异步硬件 GPU Pass 耗时拆解（严格分离主 3D 视图、深度预通道、阴影、显式后处理/UI 与未分类通道，不累加嵌套子区间）。
 #[cfg(any(feature = "profile-tracy", test))]
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -2124,34 +2294,104 @@ pub(crate) fn collect_fresh_gpu_pass_batch(
     any_observed.then_some(batch)
 }
 
-/// 仅在新一批硬件 GPU Pass 时间戳到达时汇总顶层 `render/<pass>/elapsed_gpu`（毫秒）：
-/// - 同一批时间戳若包含双相机同名 Pass 的多条记录，均会完整累加而不被 `back()` 丢弃；
-/// - 停用 3D（如 `EcoOff`）或尚无新批次到达时自动排除陈旧时间片并返回 `None`。
 #[cfg(any(feature = "profile-tracy", test))]
-fn collect_fresh_gpu_pass_ms(
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GpuPassSample {
+    frame_seq: Option<u64>,
+    gpu_pass_ms: f32,
+}
+
+#[cfg(any(feature = "profile-tracy", test))]
+fn read_single_u32_tag_at(
+    store: &DiagnosticsStore,
+    path: &str,
+    batch_time: Instant,
+) -> Option<u32> {
+    let diag = store
+        .iter()
+        .find(|d| d.is_enabled && d.path().as_str() == path)?;
+    let mut found: Option<u32> = None;
+    for m in diag.measurements() {
+        if m.time != batch_time {
+            continue;
+        }
+        if !m.value.is_finite() || m.value < 0.0 || m.value > f64::from(u32::MAX) {
+            return None;
+        }
+        let val = m.value.round() as u32;
+        if found.is_some_and(|prev| prev != val) {
+            return None;
+        }
+        found = Some(val);
+    }
+    found
+}
+
+#[cfg(any(feature = "profile-tracy", test))]
+fn read_gpu_frame_seq_at(store: &DiagnosticsStore, batch_time: Instant) -> Option<u64> {
+    let lo = read_single_u32_tag_at(store, DIAG_GPU_FRAME_SEQ_LO_PATH, batch_time)?;
+    let hi = read_single_u32_tag_at(store, DIAG_GPU_FRAME_SEQ_HI_PATH, batch_time)?;
+    let seq = u64::from(lo) | (u64::from(hi) << 32);
+    (seq > 0).then_some(seq)
+}
+
+/// 采集所有新到达的硬件 GPU Pass 时间戳批次（按时间升序）及同批 `frame_seq` 标签：
+/// - 同一批时间戳若包含双相机同名 Pass 的多条记录，均会完整累加而不被 `back()` 丢弃；
+/// - 停用 3D（如 `EcoOff`）或尚无新批次到达时自动排除陈旧时间片且零堆分配返回空；
+/// - 缺失或冲突的 `frame_seq` 标签返回 `frame_seq: None`，上层绝不误归属到到达帧。
+#[cfg(any(feature = "profile-tracy", test))]
+fn collect_fresh_gpu_pass_samples(
     store: &DiagnosticsStore,
     last_batch_time: &mut Option<Instant>,
-) -> Option<f32> {
-    let batch_time = latest_gpu_batch_time(store)?;
-    if last_batch_time.is_some_and(|prev| batch_time <= prev) {
-        return None;
+) -> Vec<GpuPassSample> {
+    let Some(latest) = latest_gpu_batch_time(store) else {
+        return Vec::new();
+    };
+    if last_batch_time.is_some_and(|prev| latest <= prev) {
+        return Vec::new();
     }
-    *last_batch_time = Some(batch_time);
 
-    let mut sum = 0.0_f64;
-    let mut any = false;
+    let mut fresh_times: Vec<Instant> = Vec::new();
     for diag in store.iter() {
         if !is_top_level_gpu_pass_diag(diag) {
             continue;
         }
         for m in diag.measurements() {
-            if m.time == batch_time && m.value.is_finite() && m.value >= 0.0 {
-                sum += m.value;
-                any = true;
+            if m.value.is_finite()
+                && m.value >= 0.0
+                && last_batch_time.is_none_or(|prev| m.time > prev)
+            {
+                fresh_times.push(m.time);
             }
         }
     }
-    any.then_some(sum as f32)
+    fresh_times.sort_unstable();
+    fresh_times.dedup();
+
+    let mut out = Vec::with_capacity(fresh_times.len());
+    for batch_time in fresh_times {
+        *last_batch_time = Some(batch_time);
+        let mut sum = 0.0_f64;
+        let mut any = false;
+        for diag in store.iter() {
+            if !is_top_level_gpu_pass_diag(diag) {
+                continue;
+            }
+            for m in diag.measurements() {
+                if m.time == batch_time && m.value.is_finite() && m.value >= 0.0 {
+                    sum += m.value;
+                    any = true;
+                }
+            }
+        }
+        if any {
+            out.push(GpuPassSample {
+                frame_seq: read_gpu_frame_seq_at(store, batch_time),
+                gpu_pass_ms: sum as f32,
+            });
+        }
+    }
+    out
 }
 
 fn capture_frame_telemetry(
@@ -2278,16 +2518,8 @@ fn sample_frame_diagnostics(
                 * 1000.0) as f32;
             (0, dt_ms, 0.0, now.as_secs_f64() * 1000.0)
         };
-    #[cfg(feature = "profile-tracy")]
-    let gpu_pass_ms = sources
-        .diagnostics_store
-        .as_deref()
-        .and_then(|store| collect_fresh_gpu_pass_ms(store, &mut diag.last_gpu_batch_time));
-    #[cfg(not(feature = "profile-tracy"))]
-    let gpu_pass_ms: Option<f32> = None;
-
     // First[N] -> First[N+1] 间隔与 First->Last 耗时量度的都是已完成帧 N，将其与上一帧捕获的 CPU 阶段/队列快照同帧对齐；
-    // render_cpu_ms 初值为 None，待 RenderApp 完成后按 frame_seq 异步精确回填。
+    // render_cpu_ms 与 gpu_pass_ms 初值均为 None，待异步到达后按 frame_seq 精确回填，绝不误归属到到达帧。
     let aligned = diag.prev_frame.replace(cur).unwrap_or(cur);
     let is_export_frame = diag
         .suppress_export_frame_seq
@@ -2320,7 +2552,7 @@ fn sample_frame_diagnostics(
         frame_ms: dt_ms,
         main_cpu_ms,
         render_cpu_ms: None,
-        gpu_pass_ms,
+        gpu_pass_ms: None,
         context,
     };
     let row = aligned.to_trace_row(timing);
@@ -2348,6 +2580,11 @@ fn sample_frame_diagnostics(
         .drain_render_cpu_samples(&mut drained_render);
     for &(seq, ns) in &drained_render[..drained_count] {
         diag.backfill_render_cpu_ms(seq, ns as f32 / 1_000_000.0);
+    }
+
+    #[cfg(feature = "profile-tracy")]
+    if let Some(store) = sources.diagnostics_store.as_deref() {
+        diag.drain_and_backfill_gpu_pass_samples(store);
     }
 
     let latest_backfilled = recorded.and_then(|_| diag.latest_ring_row().copied());
@@ -3617,7 +3854,7 @@ mod tests {
             .resource_mut::<MainCpuFrameTimer>()
             .rewind_prev_first(Duration::from_millis(400));
 
-        // 在尖刺汇报帧到达一批硬件 GPU Pass 时间戳（profile-tracy 下会被采集，默认构建保持零开销跳过）。
+        // 在尖刺汇报帧到达一批硬件 GPU Pass 时间戳（携带 seq_spike 的 lo/hi 帧序号标签；profile-tracy 下按帧精确回填，默认构建保持零开销跳过）。
         let mut store = DiagnosticsStore::default();
         let now = Instant::now();
         for (path, val) in [
@@ -3625,6 +3862,14 @@ mod tests {
             ("render/main_opaque_pass_3d/elapsed_gpu", 2.50_f64),
             // 4 段嵌套路径不得重复累加到顶层汇总中。
             ("render/cas/cas_pass/elapsed_gpu", 9.99_f64),
+            (
+                DIAG_GPU_FRAME_SEQ_LO_PATH,
+                f64::from((seq_spike & 0xffff_ffff) as u32),
+            ),
+            (
+                DIAG_GPU_FRAME_SEQ_HI_PATH,
+                f64::from((seq_spike >> 32) as u32),
+            ),
         ] {
             let mut d = Diagnostic::new(DiagnosticPath::new(path));
             d.add_measurement(DiagnosticMeasurement {
@@ -3849,68 +4094,74 @@ mod tests {
     }
 
     #[test]
-    fn collect_fresh_gpu_pass_ms_handles_dual_cameras_excludes_stale_and_dedups_repeats() {
+    fn collect_fresh_gpu_pass_samples_handles_dual_cameras_excludes_stale_and_decodes_frame_seq() {
         use bevy::diagnostic::{Diagnostic, DiagnosticMeasurement, DiagnosticPath};
 
         let mut store = DiagnosticsStore::default();
         let mut last_batch_time = None;
-        assert_eq!(
-            collect_fresh_gpu_pass_ms(&store, &mut last_batch_time),
-            None
-        );
+        assert!(collect_fresh_gpu_pass_samples(&store, &mut last_batch_time).is_empty());
 
         let t1 = Instant::now();
-        let mut pass_3d = Diagnostic::new(DiagnosticPath::new(
+        let seq1: u64 = (3_u64 << 32) | 42_u64;
+        let add = |store: &mut DiagnosticsStore, path: &'static str, time: Instant, value: f64| {
+            let dp = DiagnosticPath::new(path);
+            if store.get(&dp).is_none() {
+                store.add(Diagnostic::new(dp.clone()));
+            }
+            store
+                .get_mut(&dp)
+                .unwrap()
+                .add_measurement(DiagnosticMeasurement { time, value });
+        };
+
+        add(
+            &mut store,
             "render/main_opaque_pass_3d/elapsed_gpu",
-        ));
-        pass_3d.add_measurement(DiagnosticMeasurement {
-            time: t1,
-            value: 2.50,
-        });
-        store.add(pass_3d);
-
+            t1,
+            2.50,
+        );
         // 模拟双相机同帧写出两条同名 Pass 记录（均带批次时间 t1）：两条必须都被累加，不能被 back() 丢弃。
-        let mut upscaling = Diagnostic::new(DiagnosticPath::new("render/upscaling/elapsed_gpu"));
-        upscaling.add_measurement(DiagnosticMeasurement {
-            time: t1,
-            value: 0.40,
-        });
-        upscaling.add_measurement(DiagnosticMeasurement {
-            time: t1,
-            value: 0.60,
-        });
-        store.add(upscaling);
-
+        add(&mut store, "render/upscaling/elapsed_gpu", t1, 0.40);
+        add(&mut store, "render/upscaling/elapsed_gpu", t1, 0.60);
         // 4 段嵌套路径不得重复累加。
-        let mut nested = Diagnostic::new(DiagnosticPath::new("render/cas/cas_pass/elapsed_gpu"));
-        nested.add_measurement(DiagnosticMeasurement {
-            time: t1,
-            value: 9.99,
-        });
-        store.add(nested);
-
-        let batch1 = collect_fresh_gpu_pass_ms(&store, &mut last_batch_time)
-            .expect("first GPU batch must be collected");
-        assert!((batch1 - 3.50).abs() < 1e-4, "got {batch1}");
-
-        // 同一批次无新数据到达时不得重复回报旧值。
-        assert_eq!(
-            collect_fresh_gpu_pass_ms(&store, &mut last_batch_time),
-            None
+        add(&mut store, "render/cas/cas_pass/elapsed_gpu", t1, 9.99);
+        add(
+            &mut store,
+            DIAG_GPU_FRAME_SEQ_LO_PATH,
+            t1,
+            f64::from((seq1 & 0xffff_ffff) as u32),
+        );
+        add(
+            &mut store,
+            DIAG_GPU_FRAME_SEQ_HI_PATH,
+            t1,
+            f64::from((seq1 >> 32) as u32),
         );
 
-        // 模拟 EcoOff 关闭 3D 后仅 2D Pass 产生新批次 t2：陈旧停留在 t1 的 3D Pass 必须被排除。
+        let batch1 = collect_fresh_gpu_pass_samples(&store, &mut last_batch_time);
+        assert_eq!(batch1.len(), 1);
+        assert_eq!(batch1[0].frame_seq, Some(seq1));
+        assert!(
+            (batch1[0].gpu_pass_ms - 3.50).abs() < 1e-4,
+            "got {:?}",
+            batch1[0]
+        );
+
+        // 同一批次无新数据到达时不得重复回报旧值。
+        assert!(collect_fresh_gpu_pass_samples(&store, &mut last_batch_time).is_empty());
+
+        // 模拟 EcoOff 关闭 3D 后仅 2D Pass 产生新批次 t2（且未带 frame_seq 标签）：
+        // 陈旧停留在 t1 的 3D Pass 必须被排除，且无标签批次 frame_seq 必须为 None。
         let t2 = t1 + Duration::from_millis(16);
-        store
-            .get_mut(&DiagnosticPath::new("render/upscaling/elapsed_gpu"))
-            .unwrap()
-            .add_measurement(DiagnosticMeasurement {
-                time: t2,
-                value: 0.25,
-            });
-        let batch2 = collect_fresh_gpu_pass_ms(&store, &mut last_batch_time)
-            .expect("second GPU batch must exclude stale 3D pass");
-        assert!((batch2 - 0.25).abs() < 1e-4, "got {batch2}");
+        add(&mut store, "render/upscaling/elapsed_gpu", t2, 0.25);
+        let batch2 = collect_fresh_gpu_pass_samples(&store, &mut last_batch_time);
+        assert_eq!(batch2.len(), 1);
+        assert_eq!(batch2[0].frame_seq, None);
+        assert!(
+            (batch2[0].gpu_pass_ms - 0.25).abs() < 1e-4,
+            "got {:?}",
+            batch2[0]
+        );
     }
 
     #[test]
@@ -4966,5 +5217,193 @@ mod tests {
         let _ = fs::remove_dir_all(&dir_burst);
         let _ = fs::remove_dir_all(&dir_cap);
         let _ = fs::remove_dir_all(&dir_fail);
+    }
+
+    #[test]
+    fn auto_freeze_gpu_pass_backfills_exact_frame_seq_during_tail_without_misattribution() {
+        use bevy::diagnostic::{Diagnostic, DiagnosticMeasurement, DiagnosticPath};
+
+        let dir = unique_test_dir("auto_freeze_gpu_backfill");
+        let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+        let mut app = make_auto_freeze_test_app(&dir, Arc::clone(&telemetry), true);
+        app.insert_resource(DiagnosticsStore::default());
+        app.world_mut()
+            .resource_mut::<FrameDiagnostics>()
+            .set_auto_freeze_limits(AutoFreezeLimits {
+                pre_target_secs: 0.2,
+                post_target_secs: 0.1,
+                ..AutoFreezeLimits::default()
+            });
+
+        for _ in 0..70 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+
+        // 1. 触发 360ms 冻结帧 seq_stall：恢复当下尚未收到该帧的 GPU 时间戳批次，event_row.gpu_pass_ms 必须初值为 None。
+        let seq_stall = app.world().resource::<MainCpuFrameTimer>().current_seq();
+        step_synthetic_frame(&mut app, 360_000);
+        {
+            let diag = app.world().resource::<FrameDiagnostics>();
+            let cap = diag
+                .active_capture
+                .as_ref()
+                .expect("freeze capture must be active");
+            assert_eq!(cap.event_row.frame, seq_stall);
+            assert_eq!(cap.event_row.gpu_pass_ms, None);
+            assert_eq!(cap.snapshot.perf.gpu_pass_ms, None);
+        }
+
+        // 推进 2 帧尾段，获取后续帧 seq_post。
+        let seq_post = app.world().resource::<MainCpuFrameTimer>().current_seq();
+        step_synthetic_frame(&mut app, 5_000);
+        step_synthetic_frame(&mut app, 5_000);
+
+        let push_gpu_batch =
+            |app: &mut App, time: Instant, seq: Option<u64>, prepass_ms: f64, opaque_ms: f64| {
+                let mut store = app.world_mut().resource_mut::<DiagnosticsStore>();
+                let mut add = |path: &'static str, value: f64| {
+                    let dp = DiagnosticPath::new(path);
+                    if store.get(&dp).is_none() {
+                        store.add(Diagnostic::new(dp.clone()));
+                    }
+                    store
+                        .get_mut(&dp)
+                        .unwrap()
+                        .add_measurement(DiagnosticMeasurement { time, value });
+                };
+                add("render/prepass/elapsed_gpu", prepass_ms);
+                add("render/main_opaque_pass_3d/elapsed_gpu", opaque_ms);
+                if let Some(s) = seq {
+                    add(
+                        DIAG_GPU_FRAME_SEQ_LO_PATH,
+                        f64::from((s & 0xffff_ffff) as u32),
+                    );
+                    add(DIAG_GPU_FRAME_SEQ_HI_PATH, f64::from((s >> 32) as u32));
+                }
+            };
+
+        // 2. 先后到达一个无标签批次 + 一个无关后续帧 seq_post 的带标签批次（2.10ms）：
+        //    两者都绝不能误写到冻结帧 seq_stall 上！
+        let t_untagged = Instant::now();
+        push_gpu_batch(&mut app, t_untagged, None, 1.00, 8.88);
+        let t_post = t_untagged + Duration::from_millis(1);
+        push_gpu_batch(&mut app, t_post, Some(seq_post), 0.60, 1.50);
+
+        step_synthetic_frame(&mut app, 5_000);
+        if !cfg!(feature = "profile-tracy") {
+            // 默认构建下 sample_frame_diagnostics 必须零开销跳过 GPU 扫描（gpu_pass_ms 保持 None）。
+            let diag = app.world().resource::<FrameDiagnostics>();
+            assert_eq!(
+                diag.active_capture.as_ref().unwrap().event_row.gpu_pass_ms,
+                None
+            );
+            assert!(
+                diag.active_capture
+                    .as_ref()
+                    .unwrap()
+                    .post_rows
+                    .iter()
+                    .all(|r| r.gpu_pass_ms.is_none())
+            );
+            // 显式调用与 profile-tracy 同一入口的排空回填路径，在默认 cargo test 下完整验证回填逻辑。
+            let store = app
+                .world_mut()
+                .remove_resource::<DiagnosticsStore>()
+                .unwrap();
+            app.world_mut()
+                .resource_mut::<FrameDiagnostics>()
+                .drain_and_backfill_gpu_pass_samples(&store);
+            app.insert_resource(store);
+        }
+        {
+            let diag = app.world().resource::<FrameDiagnostics>();
+            let cap = diag.active_capture.as_ref().unwrap();
+            assert_eq!(
+                cap.event_row.gpu_pass_ms, None,
+                "untagged or unrelated post-frame GPU batch must not overwrite stall event_row"
+            );
+            let post_row = cap
+                .post_rows
+                .iter()
+                .find(|r| r.frame == seq_post)
+                .expect("seq_post row present in post_rows");
+            assert!((post_row.gpu_pass_ms.expect("seq_post gpu backfilled") - 2.10).abs() < 1e-3);
+        }
+
+        // 3. 在尾段收尾前，滞后的冻结帧 seq_stall 自身 GPU 批次到达（3.25 + 11.50 = 14.75ms）：
+        //    必须精确回填到 cap.event_row，并最终体现在落盘 TOML [perf].gpu_pass_ms 与 CSV event 行中！
+        let t_stall = t_post + Duration::from_millis(1);
+        push_gpu_batch(&mut app, t_stall, Some(seq_stall), 3.25, 11.50);
+        step_synthetic_frame(&mut app, 5_000);
+        if !cfg!(feature = "profile-tracy") {
+            let store = app
+                .world_mut()
+                .remove_resource::<DiagnosticsStore>()
+                .unwrap();
+            app.world_mut()
+                .resource_mut::<FrameDiagnostics>()
+                .drain_and_backfill_gpu_pass_samples(&store);
+            app.insert_resource(store);
+        }
+
+        // 跑完剩余 100ms 尾段触发异步落盘。
+        for _ in 0..25 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+        assert!(
+            !app.world()
+                .resource::<FrameDiagnostics>()
+                .has_active_freeze_capture()
+        );
+        assert!(
+            app.world()
+                .resource::<FrameDiagnostics>()
+                .wait_auto_freeze_writes(Duration::from_secs(5))
+        );
+
+        let tomls = list_diag_files(&dir, "freeze-", ".toml");
+        assert_eq!(tomls.len(), 1);
+        let toml_text = fs::read_to_string(&tomls[0]).unwrap();
+        let val: toml::Value = toml::from_str(&toml_text).unwrap();
+        assert!(
+            (val["perf"]["gpu_pass_ms"]
+                .as_float()
+                .expect("TOML [perf].gpu_pass_ms populated")
+                - 14.75)
+                .abs()
+                < 1e-2,
+            "finalized TOML [perf].gpu_pass_ms must carry exact backfilled stall GPU value:\n{toml_text}"
+        );
+        let spike_gpu = val["perf"]["recent_spikes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["frame_index"].as_integer() == Some(seq_stall as i64))
+            .and_then(|s| s["gpu_pass_ms"].as_float())
+            .expect("spike gpu_pass_ms backfilled");
+        assert!((spike_gpu - 14.75).abs() < 1e-2);
+
+        let csv_name = val["capture"]["timeline_csv"].as_str().unwrap();
+        let csv_text = fs::read_to_string(dir.join("diagnostics").join(csv_name)).unwrap();
+        let mut saw_event = false;
+        let mut saw_post = false;
+        for line in csv_text.lines().skip(1) {
+            let cols: Vec<&str> = line.split(',').collect();
+            let f: u64 = cols[0].parse().unwrap();
+            if cols[29] == "event" {
+                saw_event = true;
+                assert_eq!(f, seq_stall);
+                assert_eq!(cols[8], "14.750");
+            } else if f == seq_post {
+                saw_post = true;
+                assert_eq!(cols[29], "post");
+                assert_eq!(cols[8], "2.100");
+            }
+        }
+        assert!(saw_event, "CSV must contain event row for seq_stall");
+        assert!(saw_post, "CSV must contain post row for seq_post");
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
