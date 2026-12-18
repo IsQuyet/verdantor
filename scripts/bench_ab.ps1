@@ -188,9 +188,12 @@ function Recompute-RoundMetrics([int]$RoundIdx, [int]$PairIdx, [string]$Label, [
         csv_path                    = ""
         is_valid                    = $false
         formal_acceptance_eligible  = $false
+        profile                     = ""
         termination                 = "missing_artifact"
         failure_codes               = ""
+        invalid_reason              = ""
         artifact_id                 = ""
+        git_commit                  = ""
         steady_samples              = 0
         steady_p50_ms               = $null
         steady_p99_ms               = $null
@@ -214,17 +217,33 @@ function Recompute-RoundMetrics([int]$RoundIdx, [int]$PairIdx, [string]$Label, [
     }
 
     if ([string]::IsNullOrWhiteSpace($TomlPath) -or -not (Test-Path $TomlPath)) {
+        $record.invalid_reason = "missing_artifact"
         return [pscustomobject]$record
     }
 
+    $reasons = New-Object System.Collections.Generic.List[string]
     $map = Parse-FlatToml $TomlPath
     $record.is_valid = [bool](Get-TomlVal $map "validity.is_valid" $false)
     $record.formal_acceptance_eligible = [bool](Get-TomlVal $map "validity.formal_acceptance_eligible" $false)
+    $record.profile = [string](Get-TomlVal $map "profile" "")
     $record.termination = [string](Get-TomlVal $map "validity.termination" "unknown")
     $record.failure_codes = [string](Get-TomlVal $map "validity.failure_codes" "[]")
     $record.artifact_id = [string](Get-TomlVal $map "meta.runner.artifact_id" "")
+    $record.git_commit = [string](Get-TomlVal $map "meta.runner.git_commit" "")
     if ($RunnerExit -ne 0) {
         $record.is_valid = $false
+        $reasons.Add("runner_exit_$RunnerExit")
+    }
+    if (-not $record.is_valid) {
+        $reasons.Add("toml_invalid")
+    }
+    if ($record.profile -ne $Profile) {
+        $record.is_valid = $false
+        $reasons.Add("profile_mismatch")
+    }
+    if ($Profile -eq "formal" -and -not $record.formal_acceptance_eligible) {
+        $record.is_valid = $false
+        $reasons.Add("not_formal_eligible")
     }
 
     $csvPath = Resolve-CsvPathForToml $TomlPath $map
@@ -232,16 +251,51 @@ function Recompute-RoundMetrics([int]$RoundIdx, [int]$PairIdx, [string]$Label, [
         $record.csv_path = $csvPath
         $steadyList = New-Object System.Collections.Generic.List[double]
         $movingList = New-Object System.Collections.Generic.List[double]
-        $rows = Import-Csv -Path $csvPath
-        foreach ($row in $rows) {
-            $dt = Parse-InvDouble "$($row.dt_ms)"
-            if ($null -eq $dt) { continue }
-            if ($row.phase -eq "steady") {
-                $steadyList.Add($dt)
-            } elseif ($row.phase -eq "moving") {
-                $movingList.Add($dt)
+        $rawLines = [System.IO.File]::ReadAllLines($csvPath, [System.Text.Encoding]::UTF8)
+        $corruptCsv = $false
+        if ($rawLines.Count -lt 2) {
+            $corruptCsv = $true
+        } else {
+            $hdrCols = $rawLines[0].Split(",")
+            $phaseIdx = [Array]::IndexOf($hdrCols, "phase")
+            $dtIdx = [Array]::IndexOf($hdrCols, "dt_ms")
+            if ($phaseIdx -lt 0 -or $dtIdx -lt 0) {
+                $corruptCsv = $true
+            } else {
+                for ($li = 1; $li -lt $rawLines.Count; $li++) {
+                    $line = $rawLines[$li]
+                    if ([string]::IsNullOrWhiteSpace($line)) {
+                        $corruptCsv = $true
+                        break
+                    }
+                    $cols = $line.Split(",")
+                    if ($cols.Count -ne $hdrCols.Count) {
+                        $corruptCsv = $true
+                        break
+                    }
+                    $ph = $cols[$phaseIdx].Trim()
+                    $dt = Parse-InvDouble $cols[$dtIdx]
+                    if ($null -eq $dt -or $dt -lt 0.0) {
+                        $corruptCsv = $true
+                        break
+                    }
+                    if ($ph -eq "steady") {
+                        $steadyList.Add($dt)
+                    } elseif ($ph -eq "moving") {
+                        $movingList.Add($dt)
+                    } else {
+                        $corruptCsv = $true
+                        break
+                    }
+                }
             }
         }
+
+        if ($corruptCsv) {
+            $record.is_valid = $false
+            $reasons.Add("corrupt_raw_csv")
+        }
+
         $steadySum = Compute-SummaryFromSamples $steadyList.ToArray()
         if ($null -ne $steadySum) {
             $record.steady_samples = $steadySum.samples
@@ -249,6 +303,7 @@ function Recompute-RoundMetrics([int]$RoundIdx, [int]$PairIdx, [string]$Label, [
             $record.steady_p99_ms = $steadySum.p99_ms
         } else {
             $record.is_valid = $false
+            $reasons.Add("empty_steady_csv")
         }
         $movingSum = Compute-SummaryFromSamples $movingList.ToArray()
         if ($null -ne $movingSum) {
@@ -257,15 +312,27 @@ function Recompute-RoundMetrics([int]$RoundIdx, [int]$PairIdx, [string]$Label, [
             $record.moving_p99_ms = $movingSum.p99_ms
         } else {
             $record.is_valid = $false
+            $reasons.Add("empty_moving_csv")
+        }
+
+        $tomlSteadyFrames = Get-TomlVal $map "steady.frames" $null
+        $tomlMovingFrames = Get-TomlVal $map "moving.frames" $null
+        if ($null -eq $tomlSteadyFrames -or $null -eq $tomlMovingFrames -or
+            [int]$tomlSteadyFrames -ne $steadyList.Count -or [int]$tomlMovingFrames -ne $movingList.Count) {
+            $record.is_valid = $false
+            $reasons.Add("csv_frame_count_mismatch")
         }
     } else {
         # Fallback only if raw CSV is absent; still marks invalid so raw CSV tampering/loss is never masked.
         $record.is_valid = $false
+        $reasons.Add("missing_raw_csv")
         $record.steady_p50_ms = Get-TomlVal $map "steady.frame_time_ms.p50_ms" $null
         $record.steady_p99_ms = Get-TomlVal $map "steady.frame_time_ms.p99_ms" $null
         $record.moving_p50_ms = Get-TomlVal $map "moving.frame_time_ms.p50_ms" $null
         $record.moving_p99_ms = Get-TomlVal $map "moving.frame_time_ms.p99_ms" $null
     }
+
+    $record.invalid_reason = ($reasons -join ";")
 
     $record.steady_gpu_available = [bool](Get-TomlVal $map "steady.gpu_pass_ms.available" $false)
     $record.steady_gpu_missing_reason = [string](Get-TomlVal $map "steady.gpu_pass_ms.missing_reason" "")
@@ -426,12 +493,12 @@ function Evaluate-AbMetric(
         } elseif ($mixedSigns) {
             $verdict = "undecided_within_noise"
             $reason = "pair deltas disagree in sign"
+        } elseif ($TargetMs -gt 0.0 -and $MetricNoiseFloorMs -ge $TargetMs) {
+            $verdict = "undecided_within_noise"
+            $reason = "A/A noise spread ($(Fmt-Num $MetricNoiseFloorMs 3) ms) >= target ($(Fmt-Num $TargetMs 3) ms)"
         } elseif ($MetricNoiseFloorMs -gt 0.0 -and $absMean -le $MetricNoiseFloorMs) {
             $verdict = "undecided_within_noise"
             $reason = "delta magnitude <= A/A noise floor ($(Fmt-Num $MetricNoiseFloorMs 3) ms)"
-        } elseif ($MetricNoiseFloorMs -ge $TargetMs -and $absMean -lt $TargetMs) {
-            $verdict = "undecided_within_noise"
-            $reason = "noise floor masks $(Fmt-Num $TargetMs 3) ms target"
         } elseif ($MetricNoiseFloorMs -le 0.0 -and $absMean -lt $TargetMs) {
             $verdict = "undecided_within_noise"
             $reason = "delta magnitude < uncalibrated target $(Fmt-Num $TargetMs 3) ms"
@@ -474,6 +541,27 @@ if (-not [string]::IsNullOrWhiteSpace($AaBaselineToml)) {
         exit 2
     }
     $aaMap = Parse-FlatToml $AaBaselineToml
+    $aaMode = [string](Get-TomlVal $aaMap "mode" "")
+    $aaValid = [bool](Get-TomlVal $aaMap "all_rounds_valid" $false)
+    $aaInvalidRounds = [int](Get-TomlVal $aaMap "invalid_rounds" 1)
+    $aaThermal = [string](Get-TomlVal $aaMap "thermal_mode" "")
+    $aaProfile = [string](Get-TomlVal $aaMap "profile" "")
+    if ($aaMode -ne "aa") {
+        Write-ErrLine "AaBaselineToml must have mode=""aa"" (got ""$aaMode""): $AaBaselineToml"
+        exit 2
+    }
+    if (-not $aaValid -or $aaInvalidRounds -gt 0) {
+        Write-ErrLine "AaBaselineToml is invalid (all_rounds_valid=$aaValid, invalid_rounds=$aaInvalidRounds): $AaBaselineToml"
+        exit 2
+    }
+    if ($aaThermal -ne $ThermalMode) {
+        Write-ErrLine "AaBaselineToml thermal_mode=""$aaThermal"" does not match -ThermalMode ""$ThermalMode"": $AaBaselineToml"
+        exit 2
+    }
+    if ($aaProfile -ne $Profile) {
+        Write-ErrLine "AaBaselineToml profile=""$aaProfile"" does not match -Profile ""$Profile"": $AaBaselineToml"
+        exit 2
+    }
     foreach ($k in @($metricNoiseMap.Keys)) {
         $sp = Get-TomlVal $aaMap "aa.$k.spread_ms" $null
         if ($null -ne $sp -and [double]$sp -gt $metricNoiseMap[$k]) {
@@ -573,6 +661,35 @@ if ($ReplayTomls.Count -gt 0) {
 }
 
 $allRounds = @($roundRecords.ToArray())
+
+# Enforce homogeneous build identity (artifact_id + git_commit) within each label group ("A", "B")
+$labelGroups = @($allRounds | ForEach-Object { $_.label } | Select-Object -Unique)
+foreach ($lbl in $labelGroups) {
+    $grp = @($allRounds | Where-Object { $_.label -eq $lbl })
+    if ($grp.Count -eq 0) { continue }
+    $firstAid = $grp[0].artifact_id
+    $firstCommit = $grp[0].git_commit
+    $mismatch = $false
+    foreach ($g in $grp) {
+        if ([string]::IsNullOrWhiteSpace($g.artifact_id) -and [string]::IsNullOrWhiteSpace($g.git_commit)) {
+            $mismatch = $true
+        }
+        if ($g.artifact_id -ne $firstAid -or $g.git_commit -ne $firstCommit) {
+            $mismatch = $true
+        }
+    }
+    if ($mismatch) {
+        foreach ($g in $grp) {
+            $g.is_valid = $false
+            if ([string]::IsNullOrWhiteSpace($g.invalid_reason)) {
+                $g.invalid_reason = "build_identity_mismatch"
+            } elseif ($g.invalid_reason -notmatch "build_identity_mismatch") {
+                $g.invalid_reason = $g.invalid_reason + ";build_identity_mismatch"
+            }
+        }
+    }
+}
+
 $invalidRounds = @($allRounds | Where-Object { -not $_.is_valid })
 $anyInvalid = ($invalidRounds.Count -gt 0)
 $anySteadyGpuMissing = (@($allRounds | Where-Object { (-not $_.steady_gpu_available) -or ($_.steady_main_opaque_samples -le 0) -or ($null -eq $_.steady_main_opaque_ms) }).Count -gt 0)
@@ -581,10 +698,13 @@ $anyMovingGpuMissing = (@($allRounds | Where-Object { (-not $_.moving_gpu_availa
 # Write raw rounds CSV (preserving ALL rounds including invalid/slow)
 $roundsCsvPath = Join-Path $OutDir "ab-rounds-$Mode-$stamp.csv"
 $roundCsvLines = New-Object System.Collections.Generic.List[string]
-$roundCsvLines.Add("round,pair,label,thermal_mode,is_valid,runner_exit,termination,steady_samples,steady_p50_ms,steady_p99_ms,moving_samples,moving_p50_ms,moving_p99_ms,steady_gpu_available,steady_gpu_missing_reason,steady_main_opaque_samples,steady_main_opaque_ms,steady_depth_prepass_ms,steady_shadow_pass_ms,steady_gpu_total_ms,moving_gpu_available,moving_main_opaque_samples,moving_main_opaque_ms,report_path,csv_path")
+$roundCsvLines.Add("round,pair,label,thermal_mode,profile,is_valid,formal_eligible,invalid_reason,artifact_id,git_commit,runner_exit,termination,steady_samples,steady_p50_ms,steady_p99_ms,moving_samples,moving_p50_ms,moving_p99_ms,steady_gpu_available,steady_gpu_missing_reason,steady_main_opaque_samples,steady_main_opaque_ms,steady_depth_prepass_ms,steady_shadow_pass_ms,steady_gpu_total_ms,moving_gpu_available,moving_main_opaque_samples,moving_main_opaque_ms,report_path,csv_path")
 foreach ($r in $allRounds) {
     $roundCsvLines.Add((@(
-        $r.round, $r.pair, $r.label, $r.thermal_mode, $r.is_valid.ToString().ToLowerInvariant(), $r.runner_exit, $r.termination,
+        $r.round, $r.pair, $r.label, $r.thermal_mode, $r.profile,
+        $r.is_valid.ToString().ToLowerInvariant(), $r.formal_acceptance_eligible.ToString().ToLowerInvariant(),
+        (Fmt-TomlStr $r.invalid_reason), (Fmt-TomlStr $r.artifact_id), (Fmt-TomlStr $r.git_commit),
+        $r.runner_exit, $r.termination,
         $r.steady_samples, (Fmt-CsvNum $r.steady_p50_ms 4), (Fmt-CsvNum $r.steady_p99_ms 4),
         $r.moving_samples, (Fmt-CsvNum $r.moving_p50_ms 4), (Fmt-CsvNum $r.moving_p99_ms 4),
         $r.steady_gpu_available.ToString().ToLowerInvariant(), $r.steady_gpu_missing_reason,

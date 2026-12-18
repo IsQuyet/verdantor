@@ -441,13 +441,16 @@ pub(crate) struct PhaseGpuPassMetrics {
     pub(crate) available: bool,
     pub(crate) missing_reason: Option<&'static str>,
     pub(crate) batch_count: usize,
+    pub(crate) discarded_transition_batches: usize,
     pub(crate) multi_view_batches_seen: usize,
+    pub(crate) ambiguous_multi_view_batches: usize,
     pub(crate) raw_paths_observed: Vec<String>,
     // TOML requires nested tables after primitive/array fields.
     pub(crate) main_opaque_pass: Option<GpuPassSummary>,
     pub(crate) depth_prepass: Option<GpuPassSummary>,
     pub(crate) shadow_pass: Option<GpuPassSummary>,
-    pub(crate) post_and_ui_pass: Option<GpuPassSummary>,
+    pub(crate) post_process_ui: Option<GpuPassSummary>,
+    pub(crate) other_passes: Option<GpuPassSummary>,
     pub(crate) gpu_total: Option<GpuPassSummary>,
 }
 
@@ -457,12 +460,15 @@ impl PhaseGpuPassMetrics {
             available: false,
             missing_reason: Some(reason),
             batch_count: 0,
+            discarded_transition_batches: 0,
             multi_view_batches_seen: 0,
+            ambiguous_multi_view_batches: 0,
             raw_paths_observed: Vec::new(),
             main_opaque_pass: None,
             depth_prepass: None,
             shadow_pass: None,
-            post_and_ui_pass: None,
+            post_process_ui: None,
+            other_passes: None,
             gpu_total: None,
         }
     }
@@ -611,19 +617,28 @@ pub(crate) struct RawFrameSample {
 
 #[cfg(any(feature = "profile-tracy", test))]
 const MAX_GPU_PASS_SAMPLES_PER_PHASE: usize = 4096;
+/// 进入正式测量窗后丢弃前 3 批在途 GPU 异步回读批次，阻断预热/上一阶段迟到时间戳跨阶段串入。
+#[cfg(any(feature = "profile-tracy", test))]
+const GPU_READBACK_SETTLE_BATCHES: usize = 3;
 
 #[cfg(any(feature = "profile-tracy", test))]
 #[derive(Default)]
 struct GpuPhaseAccum {
+    settle_batches_left: usize,
+    discarded_transition_batches: usize,
     batch_count: usize,
     multi_view_batches_seen: usize,
+    ambiguous_multi_view_batches: usize,
     main_opaque: Vec<f64>,
     main_opaque_paths: Vec<String>,
     depth_prepass: Vec<f64>,
     depth_prepass_paths: Vec<String>,
     shadow: Vec<f64>,
     shadow_paths: Vec<String>,
-    post_and_ui: Vec<f64>,
+    post_process_ui: Vec<f64>,
+    post_process_ui_paths: Vec<String>,
+    other_passes: Vec<f64>,
+    other_passes_paths: Vec<String>,
     gpu_total: Vec<f64>,
     raw_paths_observed: Vec<String>,
 }
@@ -637,13 +652,26 @@ impl GpuPhaseAccum {
         }
     }
 
+    #[inline]
+    fn begin_phase_settle(&mut self, settle_batches: usize) {
+        self.settle_batches_left = settle_batches;
+    }
+
     fn record_batch(&mut self, batch: GpuPassBatch) {
+        if self.settle_batches_left > 0 {
+            self.settle_batches_left -= 1;
+            self.discarded_transition_batches += 1;
+            return;
+        }
         if self.batch_count >= MAX_GPU_PASS_SAMPLES_PER_PHASE {
             return;
         }
         self.batch_count += 1;
         if batch.multi_view_main_opaque_count > 1 {
             self.multi_view_batches_seen += 1;
+        }
+        if batch.ambiguous_multi_view {
+            self.ambiguous_multi_view_batches += 1;
         }
         if let Some(v) = batch.main_opaque_pass_ms {
             self.main_opaque.push(v);
@@ -663,8 +691,17 @@ impl GpuPhaseAccum {
         for p in batch.shadow_pass_paths {
             Self::push_unique(&mut self.shadow_paths, p);
         }
-        if let Some(v) = batch.post_and_ui_pass_ms {
-            self.post_and_ui.push(v);
+        if let Some(v) = batch.post_process_ui_ms {
+            self.post_process_ui.push(v);
+        }
+        for p in batch.post_process_ui_paths {
+            Self::push_unique(&mut self.post_process_ui_paths, p);
+        }
+        if let Some(v) = batch.other_passes_ms {
+            self.other_passes.push(v);
+        }
+        for p in batch.other_passes_paths {
+            Self::push_unique(&mut self.other_passes_paths, p);
         }
         if let Some(v) = batch.gpu_total_ms {
             self.gpu_total.push(v);
@@ -700,11 +737,15 @@ impl GpuPhaseAccum {
         let main_opaque_pass = Self::summarize_pass(&self.main_opaque, &self.main_opaque_paths);
         let depth_prepass = Self::summarize_pass(&self.depth_prepass, &self.depth_prepass_paths);
         let shadow_pass = Self::summarize_pass(&self.shadow, &self.shadow_paths);
-        let post_and_ui_pass = Self::summarize_pass(&self.post_and_ui, &[]);
+        let post_process_ui =
+            Self::summarize_pass(&self.post_process_ui, &self.post_process_ui_paths);
+        let other_passes = Self::summarize_pass(&self.other_passes, &self.other_passes_paths);
         let gpu_total = Self::summarize_pass(&self.gpu_total, &[]);
         let available = main_opaque_pass.is_some();
         let missing_reason = if available {
             None
+        } else if self.ambiguous_multi_view_batches > 0 {
+            Some("ambiguous_multi_view")
         } else if timestamp_query_supported == Some(false) {
             Some("timestamp_query_unsupported")
         } else {
@@ -716,12 +757,15 @@ impl GpuPhaseAccum {
             available,
             missing_reason,
             batch_count: self.batch_count,
+            discarded_transition_batches: self.discarded_transition_batches,
             multi_view_batches_seen: self.multi_view_batches_seen,
+            ambiguous_multi_view_batches: self.ambiguous_multi_view_batches,
             raw_paths_observed,
             main_opaque_pass,
             depth_prepass,
             shadow_pass,
-            post_and_ui_pass,
+            post_process_ui,
+            other_passes,
             gpu_total,
         }
     }
@@ -1028,7 +1072,7 @@ impl BenchRunner {
     }
 
     #[cfg(any(feature = "profile-tracy", test))]
-    fn flush_gpu_pass_baseline(&mut self, store: Option<&DiagnosticsStore>) {
+    fn flush_gpu_pass_baseline(&mut self, phase: SamplePhase, store: Option<&DiagnosticsStore>) {
         if !self.is_gpu_profiling_enabled() {
             return;
         }
@@ -1037,6 +1081,16 @@ impl BenchRunner {
                 Some(prev) => prev.max(latest),
                 None => latest,
             });
+        }
+        match phase {
+            SamplePhase::Steady => self
+                .steady
+                .gpu_batches
+                .begin_phase_settle(GPU_READBACK_SETTLE_BATCHES),
+            SamplePhase::Moving => self
+                .moving
+                .gpu_batches
+                .begin_phase_settle(GPU_READBACK_SETTLE_BATCHES),
         }
     }
 
@@ -1286,7 +1340,7 @@ fn step_benchmark_move(
     match runner.phase {
         BenchPhase::StableAnchor => {
             #[cfg(any(feature = "profile-tracy", test))]
-            runner.flush_gpu_pass_baseline(diag_store.as_deref());
+            runner.flush_gpu_pass_baseline(SamplePhase::Steady, diag_store.as_deref());
             runner.steady.begin_window(now_ns, &sync);
             runner.phase_last_sample_ns = Some(now_ns);
             runner.phase = BenchPhase::StableMeasure;
@@ -1323,7 +1377,7 @@ fn step_benchmark_move(
         }
         BenchPhase::MovingAnchor => {
             #[cfg(any(feature = "profile-tracy", test))]
-            runner.flush_gpu_pass_baseline(diag_store.as_deref());
+            runner.flush_gpu_pass_baseline(SamplePhase::Moving, diag_store.as_deref());
             runner.mv.start_pose = Some(cam_state.world_meters(camera.translation));
             runner.moving.begin_window(now_ns, &sync);
             runner.phase_last_sample_ns = Some(now_ns);
@@ -4113,7 +4167,7 @@ mod tests {
             .store(true, Ordering::Relaxed);
 
         let push_batch =
-            |app: &mut App, t: Instant, opaque: f64, depth: f64, shadow: f64, ui: f64| {
+            |app: &mut App, t: Instant, opaque: &[f64], depth: &[f64], shadow: &[f64], ui: f64| {
                 let mut store = app.world_mut().resource_mut::<DiagnosticsStore>();
                 let upsert = |store: &mut DiagnosticsStore, path: &'static str, vals: &[f64]| {
                     let dp = DiagnosticPath::new(path);
@@ -4125,22 +4179,15 @@ mod tests {
                         d.add_measurement(DiagnosticMeasurement { time: t, value: v });
                     }
                 };
-                upsert(
-                    &mut store,
-                    "render/main_opaque_pass_3d/elapsed_gpu",
-                    &[opaque, 9.5],
-                );
-                upsert(
-                    &mut store,
-                    "render/early prepass/elapsed_gpu",
-                    &[depth, 4.0],
-                );
+                upsert(&mut store, "render/main_opaque_pass_3d/elapsed_gpu", opaque);
+                upsert(&mut store, "render/early prepass/elapsed_gpu", depth);
                 upsert(
                     &mut store,
                     "render/per_view_shadow_pass/elapsed_gpu",
-                    &[shadow, 3.0],
+                    shadow,
                 );
                 upsert(&mut store, "render/ui/elapsed_gpu", &[ui]);
+                upsert(&mut store, "render/auxiliary_views/elapsed_gpu", &[0.12]);
                 upsert(&mut store, "render/cas/cas_pass/elapsed_gpu", &[50.0]);
             };
 
@@ -4158,29 +4205,42 @@ mod tests {
                 BenchPhase::StableWarmup if !warmup_injected => {
                     warmup_injected = true;
                     // 故意注入极端预热脏值 99.0ms，验证进入 steady 时必须被清洗丢弃。
-                    push_batch(&mut app_on, t, 99.0, 20.0, 10.0, 5.0);
+                    push_batch(&mut app_on, t, &[99.0], &[20.0], &[10.0], 5.0);
                 }
-                BenchPhase::StableMeasure if steady_count < 3 => {
+                BenchPhase::StableMeasure if steady_count < 6 => {
                     steady_count += 1;
-                    push_batch(
-                        &mut app_on,
-                        t,
-                        2.0 + steady_count as f64 * 0.1,
-                        0.5,
-                        0.6,
-                        0.2,
-                    );
+                    // 前 3 批模拟来自预热期 GPU 管线在途的迟到回读脏值（88.0ms），必须被 settle 隔离丢弃；
+                    // 后 3 批为真实 steady 样本，且第 4-6 批（真实第 1-3 批）分别覆盖多视图拒收与单视图精准样本。
+                    if steady_count <= GPU_READBACK_SETTLE_BATCHES {
+                        push_batch(&mut app_on, t, &[88.0], &[18.0], &[9.0], 4.0);
+                    } else {
+                        let idx = steady_count - GPU_READBACK_SETTLE_BATCHES;
+                        push_batch(
+                            &mut app_on,
+                            t,
+                            &[2.0 + idx as f64 * 0.1],
+                            &[0.5],
+                            &[0.6],
+                            0.2,
+                        );
+                    }
                 }
-                BenchPhase::MovingMeasure if moving_count < 3 => {
+                BenchPhase::MovingMeasure if moving_count < 6 => {
                     moving_count += 1;
-                    push_batch(
-                        &mut app_on,
-                        t,
-                        3.0 + moving_count as f64 * 0.2,
-                        0.8,
-                        0.7,
-                        0.25,
-                    );
+                    // 前 3 批模拟从 steady 过渡到 moving 的迟到回读脏值（77.0ms），必须被 settle 隔离丢弃。
+                    if moving_count <= GPU_READBACK_SETTLE_BATCHES {
+                        push_batch(&mut app_on, t, &[77.0], &[15.0], &[8.0], 3.0);
+                    } else {
+                        let idx = moving_count - GPU_READBACK_SETTLE_BATCHES;
+                        push_batch(
+                            &mut app_on,
+                            t,
+                            &[3.0 + idx as f64 * 0.2],
+                            &[0.8],
+                            &[0.7],
+                            0.25,
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -4197,16 +4257,38 @@ mod tests {
         let sg = &parsed_on["steady"]["gpu_pass_ms"];
         assert_eq!(sg["available"].as_bool(), Some(true));
         assert!(sg.get("missing_reason").is_none());
-        assert_eq!(sg["multi_view_batches_seen"].as_integer(), Some(3));
+        assert_eq!(
+            sg["discarded_transition_batches"].as_integer(),
+            Some(GPU_READBACK_SETTLE_BATCHES as i64)
+        );
         assert_eq!(sg["main_opaque_pass"]["samples"].as_integer(), Some(3));
-        // steady 中位值应为 2.20ms（绝不包含预热的 99.0ms 或副相机的 9.5ms）。
+        // steady 中位值应为 2.20ms（绝不包含预热 99.0ms 或迟到过渡 88.0ms）。
         assert!((sg["main_opaque_pass"]["p50_ms"].as_float().unwrap() - 2.2).abs() < 1e-6);
         assert!((sg["depth_prepass"]["p50_ms"].as_float().unwrap() - 0.5).abs() < 1e-6);
         assert!((sg["shadow_pass"]["p50_ms"].as_float().unwrap() - 0.6).abs() < 1e-6);
-        assert!((sg["gpu_total"]["p50_ms"].as_float().unwrap() - 3.5).abs() < 1e-6);
+        assert!((sg["post_process_ui"]["p50_ms"].as_float().unwrap() - 0.2).abs() < 1e-6);
+        assert!((sg["other_passes"]["p50_ms"].as_float().unwrap() - 0.12).abs() < 1e-6);
+        assert!((sg["gpu_total"]["p50_ms"].as_float().unwrap() - 3.62).abs() < 1e-6);
 
         let mg = &parsed_on["moving"]["gpu_pass_ms"];
+        assert_eq!(
+            mg["discarded_transition_batches"].as_integer(),
+            Some(GPU_READBACK_SETTLE_BATCHES as i64)
+        );
         assert_eq!(mg["main_opaque_pass"]["samples"].as_integer(), Some(3));
         assert!((mg["main_opaque_pass"]["p50_ms"].as_float().unwrap() - 3.4).abs() < 1e-6);
+
+        // 4. 全部有效批次均为歧义双 3D 相机时，必须明确标为 ambiguous_multi_view 而拒绝错归属。
+        let mut amb_accum = GpuPhaseAccum::default();
+        amb_accum.record_batch(GpuPassBatch {
+            multi_view_main_opaque_count: 2,
+            ambiguous_multi_view: true,
+            raw_paths: vec!["render/main_opaque_pass_3d/elapsed_gpu".to_owned()],
+            ..Default::default()
+        });
+        let amb_metrics = amb_accum.finalize(true, Some(true));
+        assert!(!amb_metrics.available);
+        assert_eq!(amb_metrics.missing_reason, Some("ambiguous_multi_view"));
+        assert_eq!(amb_metrics.ambiguous_multi_view_batches, 1);
     }
 }
