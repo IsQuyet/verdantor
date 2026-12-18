@@ -113,6 +113,26 @@ impl LodOverlay {
         self.refresh_pending.remove(&lod);
     }
 
+    /// 释放已确认持久化且已离开热区块驻留集的冷区块载荷，仅保留轻量坐标索引。
+    pub(crate) fn evict_persisted_cold(
+        &self,
+        hot_chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
+        storage: &WorldStorage,
+    ) {
+        if let Ok(mut guard) = self.chunk_cache.write()
+            && !guard.is_empty()
+        {
+            guard.retain(|coord, _| {
+                hot_chunks.contains_key(coord) || !storage.is_chunk_persisted_clean(*coord)
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_chunk_count(&self) -> usize {
+        self.chunk_cache.read().map_or(0, |g| g.len())
+    }
+
     /// O(1) 查询指定 LOD 节点（或其 1 格构网边带）是否包含玩家脏 L0 块。
     #[inline]
     #[must_use]
@@ -271,18 +291,14 @@ impl LodOverlayJob {
             return Some(Arc::clone(chunk));
         }
         let storage = self.storage.as_deref()?;
-        let loaded = match storage.load_chunk(coord) {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => return None,
+        match storage.load_chunk(coord) {
+            Ok(Some(chunk)) => Some(chunk),
+            Ok(None) => None,
             Err(err) => {
                 eprintln!("verdantor lod_overlay load failed for {coord:?}: {err}");
-                return None;
+                None
             }
-        };
-        if let Ok(mut guard) = self.cache.write() {
-            return Some(Arc::clone(guard.entry(coord).or_insert(loaded)));
         }
-        Some(loaded)
     }
 }
 

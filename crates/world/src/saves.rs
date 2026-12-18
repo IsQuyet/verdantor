@@ -13,13 +13,16 @@ const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
 
 const WORLD_META_FILE: &str = "world.meta";
-const WORLD_ARTIFACT_FILES: [&str; 6] = [
+const REDB_FILE: &str = "world.redb";
+const LEGACY_LOG_FILE: &str = "chunks.log";
+const WORLD_ARTIFACT_FILES: [&str; 7] = [
     "world.meta.tmp",
     "chunks.log",
     "chunks.log.tmp",
     "player.toml",
     "player.toml.tmp",
     "world.redb",
+    "world.redb.tmp",
 ];
 
 const WINDOWS_RESERVED_NAMES: [&str; 22] = [
@@ -331,13 +334,47 @@ fn inspect_world_dir(dir: &Path) -> Option<(SystemTime, WorldHealth)> {
                 ));
             }
             match WorldStorage::read_meta(dir) {
-                Ok(meta) => Some((
-                    mtime,
-                    WorldHealth::Healthy {
-                        seed: meta.seed,
-                        format_version: meta.format_version,
-                    },
-                )),
+                Ok(meta) => {
+                    let redb_path = dir.join(REDB_FILE);
+                    let legacy_log_path = dir.join(LEGACY_LOG_FILE);
+                    match fs::symlink_metadata(&redb_path) {
+                        Ok(redb_fs) => {
+                            if !redb_fs.is_file() || redb_fs.len() == 0 {
+                                return Some((
+                                    mtime,
+                                    WorldHealth::Faulted {
+                                        reason: "Empty or invalid world.redb".to_owned(),
+                                    },
+                                ));
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            if fs::symlink_metadata(&legacy_log_path).is_ok_and(|m| m.is_file()) {
+                                return Some((
+                                    mtime.max(fallback_dir_mtime(dir)),
+                                    WorldHealth::Faulted {
+                                        reason: "Unsupported legacy chunks.log format".to_owned(),
+                                    },
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            return Some((
+                                mtime,
+                                WorldHealth::Faulted {
+                                    reason: format_meta_error("Cannot access world.redb", &err),
+                                },
+                            ));
+                        }
+                    }
+                    Some((
+                        mtime,
+                        WorldHealth::Healthy {
+                            seed: meta.seed,
+                            format_version: meta.format_version,
+                        },
+                    ))
+                }
                 Err(err) => Some((
                     mtime,
                     WorldHealth::Faulted {
@@ -557,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn list_worlds_exposes_faulted_worlds_ignores_utility_dirs_and_never_scans_chunks_log() {
+    fn list_worlds_exposes_faulted_and_legacy_worlds_ignores_utility_dirs_and_never_opens_redb() {
         let root = TempSavesDir::new("faults");
         assert!(list_worlds(&root.0).is_empty());
 
@@ -568,10 +605,10 @@ mod tests {
 
         let reg = ContentRegistry::builtin_core();
 
-        // 1. 健康世界：写入损坏的 chunks.log 并在 Windows 下独占锁住，证明 list_worlds 绝不打开/扫描 chunks.log。
+        // 1. 健康世界：写入非空 world.redb 并在 Windows 下独占锁住，证明 list_worlds 绝不打开/扫描 world.redb。
         let healthy_dir = create_world_dir(&root.0, "healthy-locked", 777, reg).unwrap();
-        let log_path = healthy_dir.join("chunks.log");
-        fs::write(&log_path, b"GARBAGE_NOT_VDRC_MUST_NOT_BE_SCANNED").unwrap();
+        let redb_path = healthy_dir.join("world.redb");
+        fs::write(&redb_path, b"LOCKED_REDB_MUST_NOT_BE_OPENED_BY_LIST").unwrap();
         #[cfg(windows)]
         let _exclusive_lock = {
             use std::os::windows::fs::OpenOptionsExt;
@@ -579,7 +616,7 @@ mod tests {
                 .read(true)
                 .write(true)
                 .share_mode(0)
-                .open(&log_path)
+                .open(&redb_path)
                 .unwrap()
         };
 
@@ -600,6 +637,10 @@ mod tests {
 
         let meta_is_dir = root.0.join("meta-is-dir");
         fs::create_dir_all(meta_is_dir.join("world.meta")).unwrap();
+
+        // 4b. 合法 world.meta + 旧版 chunks.log 但无 world.redb -> 必须标记为不支持旧版格式。
+        let legacy_log_dir = create_world_dir(&root.0, "legacy-chunks-log", 888, reg).unwrap();
+        fs::write(legacy_log_dir.join("chunks.log"), b"VDRC_LEGACY").unwrap();
 
         // 5. 必须被忽略的工具目录、误命名子目录与全局文件（绝不可误报为坏档或允许删除）。
         let diag_dir = root.0.join("diagnostics");
@@ -628,6 +669,7 @@ mod tests {
             &missing_meta_log_dir,
             &missing_meta_redb_dir,
             &meta_is_dir,
+            &legacy_log_dir,
         ] {
             let meta = dir.join("world.meta");
             if meta.is_file() {
@@ -638,16 +680,26 @@ mod tests {
                     .set_modified(same_time)
                     .unwrap();
             }
+            let legacy = dir.join("chunks.log");
+            if legacy.is_file() {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&legacy)
+                    .unwrap()
+                    .set_modified(same_time)
+                    .unwrap();
+            }
         }
 
         let listed = list_worlds(&root.0);
         let names: Vec<&str> = listed.iter().map(|w| w.dir_name.as_str()).collect();
-        assert_eq!(names.len(), 5, "listed={names:?}");
+        assert_eq!(names.len(), 6, "listed={names:?}");
         assert!(names.contains(&"healthy-locked"));
         assert!(names.contains(&"corrupt-meta"));
         assert!(names.contains(&"missing-meta-log"));
         assert!(names.contains(&"missing-meta-redb"));
         assert!(names.contains(&"meta-is-dir"));
+        assert!(names.contains(&"legacy-chunks-log"));
         assert!(!names.contains(&"diagnostics"));
         assert!(!names.contains(&"unrelated-db"));
         assert!(!names.contains(&"subdir-named-log"));
@@ -666,19 +718,24 @@ mod tests {
             "missing-meta-log",
             "missing-meta-redb",
             "meta-is-dir",
+            "legacy-chunks-log",
         ] {
             let entry = listed.iter().find(|w| w.dir_name == fault_name).unwrap();
             assert!(!entry.is_healthy(), "{fault_name} must be Faulted");
             assert_eq!(entry.seed(), None);
             let reason = entry.fault_reason().expect("fault reason present");
             assert!(!reason.is_empty() && reason.is_ascii(), "reason={reason}");
+            if fault_name == "legacy-chunks-log" {
+                assert!(reason.contains("Unsupported legacy"), "reason={reason}");
+            }
         }
 
-        // 坏档目录允许删除，但保留工具目录及非世界目录仍禁止删除。
+        // 坏档及旧版不兼容目录允许删除，但保留工具目录及非世界目录仍禁止删除。
         delete_world_dir(&root.0, "corrupt-meta").unwrap();
         delete_world_dir(&root.0, "missing-meta-log").unwrap();
         delete_world_dir(&root.0, "missing-meta-redb").unwrap();
         delete_world_dir(&root.0, "meta-is-dir").unwrap();
+        delete_world_dir(&root.0, "legacy-chunks-log").unwrap();
         assert!(delete_world_dir(&root.0, "diagnostics").is_err());
         assert!(delete_world_dir(&root.0, "Diagnostics").is_err());
         assert!(delete_world_dir(&root.0, "unrelated-db").is_err());
