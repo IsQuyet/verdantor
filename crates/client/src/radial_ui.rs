@@ -1046,9 +1046,7 @@ mod tests {
                     .collider()
                     .raycast([8.25, 24.0, 6.25], [0.0, -1.0, 0.0], 32.0)
                     .unwrap();
-                let picked = s
-                    .pick_natural_break_and_place(aim.point_m, aim.normal)
-                    .unwrap();
+                let picked = s.pick_voxel_from_hit(aim).unwrap();
                 assert!(!picked.is_block);
                 (stand, aim, picked)
             };

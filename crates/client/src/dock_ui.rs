@@ -2131,9 +2131,7 @@ mod tests {
                 .collider()
                 .raycast(origin, [fwd.x, fwd.y, fwd.z], 12.0)
                 .unwrap();
-            s.pick_natural_break_and_place(h.point_m, h.normal)
-                .unwrap()
-                .place_coord
+            s.pick_voxel_from_hit(h).unwrap().place_coord
         };
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()

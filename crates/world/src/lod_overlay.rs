@@ -1518,7 +1518,7 @@ mod tests {
             .raycast([4.25, 28.0, 4.25], [0.0, -1.0, 0.0], 40.0)
             .expect("地表必命中");
         let picked = streamer
-            .pick_natural_break_and_place(hit.point_m, hit.normal)
+            .pick_voxel_from_hit(hit)
             .expect("拾取空位用于放置树干");
         let vx = picked.place_coord[0];
         let vy0 = picked.place_coord[1];

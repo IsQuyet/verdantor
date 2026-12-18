@@ -30,7 +30,7 @@ pub use content::{
     MaterialForm, MineCapability, PackMeta, PlaceCapability, RecipeDef, RecipeIngredient,
     ShapeCapability,
 };
-pub use edit::{BLOCK_AIR, EditOutcome, MinedVoxel, PickedVoxel, pick_natural_break_and_place};
+pub use edit::{BLOCK_AIR, EditOutcome, MinedVoxel, PickedVoxel, pick_voxel, pick_voxel_from_hit};
 pub use inventory::{
     DEFAULT_INVENTORY_HEIGHT, DEFAULT_INVENTORY_WIDTH, ItemInstance, MoveOutcome, PlayMode,
     PlayerProfile, SpatialInventory, load_player_profile, rotated_dims, save_player_profile,

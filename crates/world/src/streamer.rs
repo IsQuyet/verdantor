@@ -517,14 +517,21 @@ impl WorldStreamer {
         }
     }
 
-    /// 精准定位射线命中点的破坏目标格与外侧空气放置格（委托给 `edit::pick_natural_break_and_place`）。
+    /// 直接依据碰撞层命中形态（`hit.is_block`）定位破坏目标格与外侧放置格。
     #[must_use]
-    pub fn pick_natural_break_and_place(
+    pub fn pick_voxel_from_hit(&self, hit: crate::collision::RaycastHit) -> Option<PickedVoxel> {
+        edit::pick_voxel_from_hit(&self.chunks, hit)
+    }
+
+    /// 按已确认的命中形态（`is_block`）定位射线命中点的破坏目标格与外侧空气放置格。
+    #[must_use]
+    pub fn pick_voxel(
         &self,
         hit_point: [f32; 3],
         hit_normal: [f32; 3],
+        is_block: bool,
     ) -> Option<PickedVoxel> {
-        edit::pick_natural_break_and_place(&self.chunks, hit_point, hit_normal)
+        edit::pick_voxel(&self.chunks, hit_point, hit_normal, is_block)
     }
 
     /// 直接权威 COW 编辑单格硬方块，并立即同步重建受影响 L0 网格与共享碰撞 BVH。
