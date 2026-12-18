@@ -13,13 +13,13 @@ use rayon::prelude::*;
 use voxel::{BlockId, CHUNK_VOLUME, ChunkCoord, ChunkData, LocalPos, NaturalId};
 
 use crate::{
-    collision::{CHUNK_SIZE_METERS, ColliderSlot, WorldCollider, aabb_overhang_chunk_bounds},
+    collision::{ColliderSlot, WorldCollider, aabb_overhang_chunk_bounds},
     content::ContentRegistry,
     edit::{self, EditOutcome, MinedVoxel, PickedVoxel},
     lighting::{ChunkLightSummary, LightChunkUpdate, LightWorld},
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
     lod_overlay::{LodOverlay, LodOverlayJob},
-    lod_tree::{LodQuality, LodTree, LodViewParams, TERRAIN_BAND_MAX_Y_M},
+    lod_tree::{LodQuality, LodTree, LodViewParams},
     mesh_cache::{DEFAULT_MESH_LRU_MAX_BYTES, DEFAULT_MESH_LRU_MAX_ENTRIES, MeshLruCache},
     storage::{StorageStats, WorldStorage},
     worldgen::{TerrainGenerator, WorldgenScratch},
@@ -733,6 +733,7 @@ impl WorldStreamer {
                 continue;
             }
             self.in_flight_mesh.remove(&coord);
+            self.dirty_in_flight_mesh.remove(&coord);
             self.needs_mesh.remove(&coord);
             self.ready_mesh.remove(&coord);
             self.staged_meshes.remove(&lod);
@@ -763,6 +764,7 @@ impl WorldStreamer {
         for (coord, geom) in built {
             let lod = LodCoord::l0(coord);
             if let Some(anc) = self.find_delivered_ancestor(lod) {
+                self.sync_l0_collider(coord, &geom);
                 self.staged_meshes.insert(lod, Arc::clone(&geom));
                 if self.are_desired_descendants_ready(anc) {
                     let mut priority = std::mem::take(&mut self.priority_events);
@@ -773,16 +775,7 @@ impl WorldStreamer {
             } else {
                 self.stale_delivered.remove(&lod);
                 self.insert_delivered(lod);
-                if geom.is_empty() {
-                    self.collider
-                        .remove_deferred(coord, &mut self.dropped_colliders);
-                } else {
-                    self.collider.upsert_deferred(
-                        coord,
-                        Arc::clone(&geom),
-                        &mut self.dropped_colliders,
-                    );
-                }
+                self.sync_l0_collider(coord, &geom);
                 self.priority_events.retain(
                     |ev| !matches!(ev, WorldEvent::MeshReady { coord: c, .. } if *c == lod),
                 );
@@ -903,9 +896,9 @@ impl WorldStreamer {
         }
     }
 
-    /// 判断单个 `L0` 区块（或高空地形带外纯空气覆盖区域）的局部碰撞几何是否已就绪。
+    /// 判断单个 `L0` 区块（或由生成器确证的纯空天覆盖区域）的局部碰撞几何是否已就绪。
     ///
-    /// - 仅检查该局部坐标自身，不依赖全局 `is_idle()` 或远处流式任务；
+    /// - 仅检查该局部坐标自身（含已完成构网暂存等待远处兄弟节点的 L0 共享碰撞体），不依赖全局 `is_idle()`；
     /// - 不可读故障块恒定返回 `false`，防止把故障块误判为可安全穿越的空气。
     #[must_use]
     pub fn is_chunk_collision_ready(&self, coord: ChunkCoord) -> bool {
@@ -913,17 +906,15 @@ impl WorldStreamer {
             return false;
         }
         let l0 = LodCoord::l0(coord);
-        if self.delivered[0].contains(&coord)
+        if (self.delivered[0].contains(&coord) || self.staged_meshes.contains_key(&l0))
             && !self.needs_mesh.contains(&coord)
             && !self.ready_mesh.contains(&coord)
             && !self.in_flight_mesh.contains_key(&coord)
             && !self.dirty_in_flight_mesh.contains(&coord)
-            && !self.staged_meshes.contains_key(&l0)
         {
             return true;
         }
-        let min_y_m = coord.y as f32 * CHUNK_SIZE_METERS;
-        if min_y_m >= TERRAIN_BAND_MAX_Y_M
+        if self.generator.is_chunk_uniform_sky(coord)
             && let Some(anc) = self.find_desired_ancestor(l0)
         {
             return self.is_delivered(anc) && !self.lod_overlay.has_dirty_in_node(anc);
@@ -1062,7 +1053,10 @@ impl WorldStreamer {
                 self.dirty_in_flight_mesh.remove(&coord);
                 self.needs_mesh.remove(&coord);
                 self.ready_mesh.remove(&coord);
-                self.staged_meshes.remove(&lod);
+                if self.staged_meshes.remove(&lod).is_some() {
+                    self.collider
+                        .remove_deferred(coord, &mut self.dropped_colliders);
+                }
                 removed_l0.push(coord);
 
                 if max_lod == 0
@@ -1625,6 +1619,9 @@ impl WorldStreamer {
         events: &mut Vec<WorldEvent>,
     ) -> bool {
         if let Some(anc) = self.find_delivered_ancestor(lod) {
+            if lod.level == 0 {
+                self.sync_l0_collider(lod.coord, &geom);
+            }
             self.staged_meshes.insert(lod, geom);
             if self.are_desired_descendants_ready(anc) {
                 self.release_refinement(anc, events);
@@ -1753,6 +1750,17 @@ impl WorldStreamer {
         }
     }
 
+    #[inline]
+    fn sync_l0_collider(&mut self, coord: ChunkCoord, geom: &Arc<SurfaceGeometry>) {
+        if geom.is_empty() {
+            self.collider
+                .remove_deferred(coord, &mut self.dropped_colliders);
+        } else {
+            self.collider
+                .upsert_deferred(coord, Arc::clone(geom), &mut self.dropped_colliders);
+        }
+    }
+
     fn push_mesh_ready_event(
         &mut self,
         lod: LodCoord,
@@ -1760,16 +1768,7 @@ impl WorldStreamer {
         events: &mut Vec<WorldEvent>,
     ) {
         if lod.level == 0 {
-            if geom.is_empty() {
-                self.collider
-                    .remove_deferred(lod.coord, &mut self.dropped_colliders);
-            } else {
-                self.collider.upsert_deferred(
-                    lod.coord,
-                    Arc::clone(&geom),
-                    &mut self.dropped_colliders,
-                );
-            }
+            self.sync_l0_collider(lod.coord, &geom);
         }
         events.push(WorldEvent::MeshReady {
             coord: lod,
@@ -3671,6 +3670,208 @@ mod tests {
         assert!(
             streamer.is_aabb_collision_ready([7.4, 297.0, 7.4], [8.6, 301.8, 8.6]),
             "高空纯空气区域在对应粗节点交付且无脏块/故障后应判定就绪，允许正常下落"
+        );
+    }
+
+    #[test]
+    fn high_plateau_above_default_terrain_band_never_false_positives_as_open_sky() {
+        let generator = TerrainGenerator::new(TerrainConfig {
+            base_height: 600,
+            relief: 0.0,
+            caves: false,
+            ..TerrainConfig::default()
+        });
+        let mut streamer = WorldStreamer::new(generator, StreamerConfig::default());
+        streamer.update_view(LodViewParams {
+            camera_pos: [8.0, 300.0, 8.0],
+            camera_forward: [0.0, -1.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: MAX_LOD_LEVEL,
+            quality: LodQuality::Medium,
+            root_radius: 4,
+        });
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+
+        assert!(
+            !streamer.is_aabb_collision_ready([7.4, 298.0, 7.4], [8.6, 301.8, 8.6]),
+            "base_height=600 (300m) 实心高地处于粗节点时绝不得误判为空域放行穿地"
+        );
+    }
+
+    #[test]
+    fn sync_edit_clears_dirty_in_flight_mesh_without_permanent_stall() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut streamer = WorldStreamer::new(generator, StreamerConfig::default());
+        streamer.update_view(LodViewParams {
+            camera_pos: [8.0, 16.0, 8.0],
+            camera_forward: [0.0, 0.0, -1.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: MAX_LOD_LEVEL,
+            quality: LodQuality::Medium,
+            root_radius: 2,
+        });
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+
+        let coord = ChunkCoord::new(0, 0, 0);
+        streamer.in_flight_mesh.insert(coord, 77_777);
+        streamer.dirty_in_flight_mesh.insert(coord);
+        assert!(!streamer.is_aabb_collision_ready([7.5, 1.0, 7.5], [8.5, 12.0, 8.5]));
+
+        let origin = coord.origin_voxel().unwrap();
+        let out = streamer.edit_block([origin[0] + 8, origin[1] + 8, origin[2] + 8], BlockId(1));
+        assert!(out.modified_voxels > 0);
+        assert!(
+            !streamer.dirty_in_flight_mesh.contains(&coord),
+            "同步编辑取消在途构网时必须清除 dirty_in_flight_mesh"
+        );
+        assert!(
+            streamer.is_aabb_collision_ready([7.5, 1.0, 7.5], [8.5, 12.0, 8.5]),
+            "同步编辑完成后局部碰撞必须立刻恢复就绪"
+        );
+
+        // 模拟失效票据的旧后台构网包延迟返回：不得重新阻塞就绪状态。
+        let _ = streamer.handle_done(
+            WorkerDone::Mesh {
+                coord,
+                ticket: 77_777,
+                geometry: None,
+            },
+            &mut ev,
+        );
+        assert!(streamer.is_aabb_collision_ready([7.5, 1.0, 7.5], [8.5, 12.0, 8.5]));
+    }
+
+    #[test]
+    fn staged_l0_refinement_shares_collider_immediately_without_premature_render_swap() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut streamer = WorldStreamer::new(
+            generator,
+            StreamerConfig {
+                max_in_flight_gen: 64,
+                max_in_flight_mesh: 64,
+                unload_hysteresis: 0,
+                max_lod: MAX_LOD_LEVEL,
+            },
+        );
+        // 1. 先停在远景让粗祖先 L4(0, 0, 0) [0..256m] 交付（d=1144m => SSE≈6.07 < 7.0 保持 L4）。
+        streamer.update_view(LodViewParams {
+            camera_pos: [1400.0, 16.0, 8.0],
+            camera_forward: [-1.0, 0.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: MAX_LOD_LEVEL,
+            quality: LodQuality::Medium,
+            root_radius: 8,
+        });
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+        let l4_anc = LodCoord::new(4, ChunkCoord::new(0, 0, 0));
+        assert!(streamer.is_delivered(l4_anc));
+
+        // 2. 切回 [8, 16, 8] 触发 L4 -> L0 细化，但限制只推进近处少数块且让远处兄弟块仍未生成。
+        streamer.set_in_flight_limits(16, 16);
+        streamer.update_view(LodViewParams {
+            camera_pos: [8.0, 16.0, 8.0],
+            camera_forward: [0.0, 0.0, -1.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: MAX_LOD_LEVEL,
+            quality: LodQuality::Medium,
+            root_radius: 6,
+        });
+
+        let local_coord = ChunkCoord::new(0, 0, 0);
+        let local_l0 = LodCoord::l0(local_coord);
+        let mut staged_events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !streamer.staged_meshes.contains_key(&local_l0) && !streamer.is_delivered(local_l0) {
+            assert!(Instant::now() < deadline, "近处 L0 未能完成构网");
+            streamer.poll(&mut staged_events);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // 若祖先仍在等待远处子孙未释放，局部 L0 应停留在 staged_meshes 而非 delivered[0]，
+        // 但碰撞器与局部碰撞就绪判定必须已经生效。
+        assert!(
+            !streamer.pending_gen.is_empty() || !streamer.in_flight_gen.is_empty(),
+            "测试场景需保持远处子孙未全部就绪以观察暂存态"
+        );
+        assert!(streamer.staged_meshes.contains_key(&local_l0));
+        assert!(streamer.is_delivered(l4_anc));
+        assert!(!streamer.is_delivered(local_l0));
+        assert!(
+            !staged_events
+                .iter()
+                .any(|e| matches!(e, WorldEvent::MeshReady { coord, .. } if *coord == local_l0)),
+            "渲染层不得在祖先释放前提前派发 L0 MeshReady 造成父子重叠"
+        );
+        assert!(
+            streamer.collider().contains(local_coord),
+            "暂存态 L0 必须立即共享 Arc<SurfaceGeometry> 给碰撞器"
+        );
+        assert!(
+            streamer.is_aabb_collision_ready([7.5, 1.0, 7.5], [8.5, 12.0, 8.5]),
+            "脚下 L0 已构网暂存时局部碰撞必须立即就绪"
+        );
+
+        // 3. 若暂存态 L0 在祖先释放前被移出期望集卸载，必须同步清理对应碰撞体。
+        streamer.update_view(LodViewParams {
+            camera_pos: [1400.0, 16.0, 8.0],
+            camera_forward: [-1.0, 0.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: MAX_LOD_LEVEL,
+            quality: LodQuality::Medium,
+            root_radius: 8,
+        });
+        assert!(!streamer.staged_meshes.contains_key(&local_l0));
+        assert!(!streamer.collider().contains(local_coord));
+    }
+
+    #[test]
+    fn high_speed_fall_slope_slide_intercepts_faulted_neighbor_via_sweep_aabb() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut streamer = WorldStreamer::new(generator, StreamerConfig::default());
+        streamer.update_view(LodViewParams {
+            camera_pos: [15.2, 6.0, 8.0],
+            camera_forward: [0.0, 0.0, -1.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: MAX_LOD_LEVEL,
+            quality: LodQuality::Medium,
+            root_radius: 2,
+        });
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+
+        // 将邻块 (1, 0, 0) 标记为故障块；(0, 0, 0) 保持健康就绪。
+        let fault_nb = ChunkCoord::new(1, 0, 0);
+        streamer
+            .faulted_chunks
+            .insert(fault_nb, "fault neighbor".to_owned());
+        assert!(streamer.is_chunk_collision_ready(ChunkCoord::new(0, 0, 0)));
+
+        // 角色位于 x=15.2m，以 45 m/s 纯垂直下落（dt=0.05），若命中法线 (0.8, 0.6, 0) 陡坡可切向滑入邻块 x>16.0m；
+        // character_sweep_aabb 必须严格包络故障邻块并由 is_aabb_collision_ready 拦截移动。
+        let state = crate::character::CharacterState {
+            feet_pos: [15.2, 6.0, 8.0],
+            velocity: [0.0, -45.0, 0.0],
+            grounded: false,
+            ground_normal: [0.0, 1.0, 0.0],
+        };
+        let (smin, smax) = crate::character::character_sweep_aabb(
+            &state,
+            crate::character::CharacterInput::default(),
+            0.05,
+        );
+        assert!(smax[0] > 16.0);
+        assert!(
+            !streamer.is_aabb_collision_ready(smin, smax),
+            "高速下落可能切向侧滑进入故障邻块时，局部碰撞就绪必须拦截移动"
         );
     }
 }

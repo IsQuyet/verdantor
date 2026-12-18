@@ -8,8 +8,8 @@ use crate::{
     lod::{LodCoord, MAX_LOD_LEVEL},
 };
 
-pub(crate) const TERRAIN_BAND_MIN_Y_M: f32 = -128.0;
-pub(crate) const TERRAIN_BAND_MAX_Y_M: f32 = 255.0;
+const TERRAIN_BAND_MIN_Y_M: f32 = -128.0;
+const TERRAIN_BAND_MAX_Y_M: f32 = 255.0;
 const CAMERA_ROOT_VERT_MARGIN_M: f32 = 64.0;
 
 /// LOD 屏幕空间细分质量档位。

@@ -69,7 +69,7 @@ pub struct CharacterInput {
 }
 
 /// 计算角色胶囊当前姿态与下一帧期望运动扫掠的轴对齐包围盒 `[min, max]`（世界米坐标），
-/// 覆盖胶囊半径、贴地/上台阶探测余量与下一帧位移。
+/// 严格包络初始/终态重叠推离、上台阶探测与高速碰撞/陡坡切向侧滑的整步最大可达范围。
 #[must_use]
 pub fn character_sweep_aabb(
     state: &CharacterState,
@@ -86,27 +86,32 @@ pub fn character_sweep_aabb(
     let dy = vel[1] * dt;
     let dz = vel[2] * dt;
     let horiz_len = (dx * dx + dz * dz).sqrt();
-    let up_margin = if state.grounded && !jumped {
-        MAX_STEP_UP + 0.08
+    let speed_travel = (dx * dx + dy * dy + dz * dz).sqrt();
+    let jump_travel = if input.jump { JUMP_SPEED_MPS * dt } else { 0.0 };
+    // 覆盖“水平滑移 + 陡坡垂直切向重投影”与单步速度标量模长可达包络，
+    // 再叠加上下界初始/终态重叠推离与接触查询余量（`2 * CHARACTER_RADIUS + 0.08`）。
+    let reach = (horiz_len + 0.5 * dy.abs())
+        .max(speed_travel)
+        .max(jump_travel);
+    let overlap_pad = CHARACTER_RADIUS * 2.0 + 0.08;
+    let horiz_reach = reach + overlap_pad;
+    let step_up_pad = if !jumped && vel[1] <= 0.0 {
+        MAX_STEP_UP
     } else {
-        0.08
+        0.0
     };
-    let down_margin = if state.grounded && !jumped {
-        (horiz_len * 1.25 + 0.08).max(0.15)
-    } else {
-        0.15
-    };
-    let horiz_margin = CHARACTER_RADIUS + 0.08;
+    let down_reach = reach.max(horiz_len * 1.25 + 0.08) + overlap_pad;
+    let up_reach = reach + step_up_pad + overlap_pad;
     let feet = state.feet_pos;
     let min = [
-        feet[0] + dx.min(0.0) - horiz_margin,
-        feet[1] + dy.min(0.0) - down_margin,
-        feet[2] + dz.min(0.0) - horiz_margin,
+        feet[0] - horiz_reach,
+        feet[1] - down_reach,
+        feet[2] - horiz_reach,
     ];
     let max = [
-        feet[0] + dx.max(0.0) + horiz_margin,
-        feet[1] + dy.max(0.0) + CHARACTER_HEIGHT + up_margin,
-        feet[2] + dz.max(0.0) + horiz_margin,
+        feet[0] + horiz_reach,
+        feet[1] + CHARACTER_HEIGHT + up_reach,
+        feet[2] + horiz_reach,
     ];
     (min, max)
 }
@@ -665,8 +670,25 @@ mod tests {
             ground_normal: [0.0, 1.0, 0.0],
         };
         let (min_f, max_f) = character_sweep_aabb(&falling, CharacterInput::default(), 0.05);
-        assert!(min_f[1] < 99.0 && min_f[1] > 97.0);
-        assert!(max_f[1] < 102.5);
+        assert!(min_f[1] < 98.5 && min_f[1] > 96.0);
+        assert!(max_f[1] >= falling.feet_pos[1] + CHARACTER_HEIGHT + 1.0);
+
+        // 高速纯下落 (45 m/s, dt=0.05) 逼近 x=16.0 块边界时，陡坡法线 (0.8, 0.6, 0) 切向侧滑可达邻块 x>=16.0；
+        // 扫掠 AABB 必须严格覆盖该跨界侧滑范围。
+        let high_speed_edge = CharacterState {
+            feet_pos: [15.2, 6.0, 8.0],
+            velocity: [0.0, -45.0, 0.0],
+            grounded: false,
+            ground_normal: [0.0, 1.0, 0.0],
+        };
+        let (min_e, max_e) =
+            character_sweep_aabb(&high_speed_edge, CharacterInput::default(), 0.05);
+        assert!(
+            max_e[0] > 16.0 + 0.972 + CHARACTER_RADIUS,
+            "高速纯下落切向侧滑包络必须覆盖邻块，max_x={}",
+            max_e[0]
+        );
+        assert!(min_e[1] <= high_speed_edge.feet_pos[1] - 45.0 * 0.05 - CHARACTER_RADIUS);
 
         let (min_zero, max_zero) =
             character_sweep_aabb(&falling, CharacterInput::default(), f32::NAN);

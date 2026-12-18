@@ -398,6 +398,11 @@ impl WorldCollider {
             if let Some(prev) = self.chunks.remove(&coord) {
                 dropped.push(prev);
             }
+        } else if self
+            .chunks
+            .get(&coord)
+            .is_some_and(|slot| Arc::ptr_eq(&slot.geometry, &geometry))
+        {
         } else if let Some(prev) = self.chunks.insert(coord, ColliderSlot::new(geometry)) {
             dropped.push(prev);
         }
