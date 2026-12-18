@@ -55,7 +55,10 @@ pub use sculpt::{
     MAX_SCULPT_RADIUS, MAX_SCULPT_STRENGTH_LEVEL, SCULPT_STRENGTH_VALUES, SculptContext,
     SculptMode, SculptOutcome, execute_sdf_sculpt,
 };
-pub use storage::{StorageStats, WorldMeta, WorldStorage};
+pub use storage::{
+    ChunkRecordAnomaly, StorageStats, WorldMeta, WorldStorage, WorldStorageInspection,
+    inspect_world_storage,
+};
 pub use streamer::{
     StreamerConfig, ThreadBudget, WorldEvent, WorldStats, WorldStreamer, active_thread_budget,
     compute_thread_budget, world_worker_threads,
