@@ -816,9 +816,13 @@ mod tests {
         let mut ready = false;
         while std::time::Instant::now() < deadline {
             app.update();
-            let sync_ready = {
+            let mesh_synced = {
                 let sync = app.world().resource::<WorldSyncState>();
-                sync.is_settled() && sync.visible_mesh_count() > 0
+                let snap = sync.queue_snapshot();
+                sync.visible_mesh_count() > 0
+                    && snap.pending_pack == 0
+                    && snap.in_flight_pack == 0
+                    && snap.pending_install == 0
             };
             let local_ready = app
                 .world()
@@ -834,7 +838,7 @@ mod tests {
                             .raycast([8.25, 24.0, 6.25], [0.0, -1.0, 0.0], 32.0)
                             .is_some()
                 });
-            if sync_ready && local_ready {
+            if mesh_synced && local_ready {
                 ready = true;
                 break;
             }

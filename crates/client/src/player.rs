@@ -249,12 +249,13 @@ mod tests {
     }
 
     fn ready_streamer(
+        config: TerrainConfig,
         camera_pos: [f32; 3],
         camera_forward: [f32; 3],
         root_radius: i64,
     ) -> WorldStreamer {
         let mut streamer = WorldStreamer::new(
-            TerrainGenerator::new(TerrainConfig::default()),
+            TerrainGenerator::new(config),
             StreamerConfig {
                 max_in_flight_gen: 64,
                 max_in_flight_mesh: 64,
@@ -297,7 +298,12 @@ mod tests {
     #[test]
     fn walk_open_air_fall_proceeds_when_local_air_is_ready() {
         // 高空 95m 处（下方超过 80m 才到地面）：局部空气已就绪时应立即自由下落，不得因向下 80m 无命中而冻结。
-        let streamer = ready_streamer([8.0, 96.5, 8.0], [0.0, 1.0, 0.0], 2);
+        let streamer = ready_streamer(
+            TerrainConfig::default(),
+            [8.0, 96.5, 8.0],
+            [0.0, 1.0, 0.0],
+            2,
+        );
         let mut app = setup_walk_test_app(streamer, [8.0, 95.0, 8.0]);
         step_walk_app(&mut app, 10);
 
@@ -312,7 +318,12 @@ mod tests {
 
     #[test]
     fn walk_grounded_while_looking_up_and_across_chunk_boundary() {
-        let streamer = ready_streamer([8.0, 16.0, 8.0], [0.0, 1.0, 0.0], 2);
+        let streamer = ready_streamer(
+            TerrainConfig::default(),
+            [8.0, 16.0, 8.0],
+            [0.0, 1.0, 0.0],
+            2,
+        );
         let hit = streamer
             .collider()
             .raycast([15.2, 28.0, 8.0], [0.0, -1.0, 0.0], 40.0)
@@ -346,23 +357,34 @@ mod tests {
 
     #[test]
     fn walk_pauses_on_unready_or_edited_local_chunk_and_resumes_immediately_with_distant_backlog() {
-        let mut streamer = ready_streamer([8.0, 16.0, 8.0], [0.0, 0.0, -1.0], 2);
+        let flat_cfg = TerrainConfig {
+            base_height: 8,
+            relief: 0.0,
+            caves: false,
+            ..TerrainConfig::default()
+        };
+        let mut streamer = ready_streamer(flat_cfg, [8.0, 16.0, 8.0], [0.0, 0.0, -1.0], 2);
         let hit = streamer
             .collider()
             .raycast([8.0, 28.0, 8.0], [0.0, -1.0, 0.0], 40.0)
             .expect("地面必命中");
         let start_feet = [8.0, hit.point_m[1] + 0.02, 8.0];
 
-        // 触发大视距视图更新并暂停派发（max_mesh = 0），制造数百个未完成的远处流式/LOD 任务；
-        // 同时让脚下当前块刚经历雕刻后在远处积压下保持就绪验证。
+        // 在前方铺设一段 0.5m 高硬砖通道（x ∈ [8.0, 9.5), z ∈ [3.5, 7.5)），
+        // 并制造远处数百个未完成的流式/LOD 任务积压：验证刚编辑脚下地形且远处存在大量后台任务时，
+        // 局部步行立刻放行、迈上台阶并持续获得真实地面支撑。
         let ground_coord = ChunkCoord::from_world_voxel(
             (hit.point_m[0] / 0.5).floor() as i64,
             (hit.point_m[1] / 0.5).floor() as i64,
             (hit.point_m[2] / 0.5).floor() as i64,
         );
-        let edit_out =
-            streamer.edit_natural_sphere(hit.point_m, 1.5, 32, streamer.generator().palette().rock);
-        assert!(edit_out.modified_voxels > 0);
+        let brick_y = (hit.point_m[1] / 0.5).round() as i64;
+        for lz in 7..=14_i64 {
+            for lx in 16..=18_i64 {
+                let edit_out = streamer.edit_block([lx, brick_y, lz], voxel::BlockId(1));
+                assert!(edit_out.modified_voxels > 0);
+            }
+        }
 
         streamer.set_in_flight_limits(1, 0);
         streamer.update_view(LodViewParams {
@@ -380,29 +402,42 @@ mod tests {
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::KeyW);
-        // 即使远处数百个流式/LOD 任务在排队，只要脚下局部碰撞已就绪，步行必须立刻推进。
-        step_walk_app(&mut app, 12);
-        let walked_z = app.world().resource::<PlayerState>().character.feet_pos[2];
+        // 即使远处数百个流式/LOD 任务在排队，只要脚下局部碰撞已就绪，步行必须立刻推进且保持真实地面支撑。
+        step_walk_app(&mut app, 20);
+        let walked = app.world().resource::<PlayerState>();
+        let walked_pos = walked.character.feet_pos;
+        let walked_support = app
+            .world()
+            .non_send::<StreamerHost>()
+            .streamer
+            .as_ref()
+            .unwrap()
+            .collider()
+            .raycast(
+                [walked_pos[0], walked_pos[1] + 2.0, walked_pos[2]],
+                [0.0, -1.0, 0.0],
+                6.0,
+            )
+            .expect("编辑后步行脚下必须存在真实支撑面");
         assert!(
-            !app.world().resource::<PlayerState>().waiting_collider && walked_z < 7.5,
-            "远处队列积压时局部步行不得阻塞，z={walked_z}"
+            !walked.waiting_collider && walked.character.grounded && walked_pos[2] < 7.5,
+            "远处队列积压时局部步行不得阻塞且须保持接地，pos={walked_pos:?}, grounded={}",
+            walked.character.grounded
+        );
+        assert!(
+            (walked_pos[1] - walked_support.point_m[1]).abs() < 0.08,
+            "编辑后步行不得穿地或悬空，feet_y={}, surface_y={}",
+            walked_pos[1],
+            walked_support.point_m[1]
         );
 
-        // 模拟脚下块正处于编辑重算/未就绪：角色安全暂缓，位置不动且不坠落；就绪后立刻恢复。
-        let before_pause = app.world().resource::<PlayerState>().character.feet_pos;
-        app.world_mut()
-            .non_send_mut::<StreamerHost>()
-            .streamer
-            .as_mut()
-            .unwrap()
-            .collider_mut()
-            .remove(ground_coord);
-        // 通过更新远距视角触发该块在重加载或故障态的未就绪窗口：使用重算未完成测试接缝。
+        // 模拟脚下块正处于重算/未就绪：角色安全暂缓，位置不动且不坠落；局部就绪后（远处仍未空闲）立刻恢复。
+        let before_pause = walked_pos;
         {
             let mut host = app.world_mut().non_send_mut::<StreamerHost>();
             let s = host.streamer.as_mut().unwrap();
+            s.collider_mut().remove(ground_coord);
             let mut ev = Vec::new();
-            // 切换到更大焦点外拉并移除目标块后再恢复视图，使其位于待加载队列中。
             s.set_in_flight_limits(64, 64);
             s.update_view(LodViewParams {
                 camera_pos: [2000.0, 16.0, 2000.0],
@@ -437,7 +472,7 @@ mod tests {
             "暂缓期间不得穿模或坠落"
         );
 
-        // 恢复派发并等待局部几何就绪（仍无需等待全局 is_idle），立即恢复行走。
+        // 恢复派发并仅等待局部扫掠包围盒就绪（保持远处积压 !is_idle()），立即恢复行走并验证真实站立支撑。
         {
             let mut host = app.world_mut().non_send_mut::<StreamerHost>();
             let s = host.streamer.as_mut().unwrap();
@@ -458,11 +493,35 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        step_walk_app(&mut app, 10);
+        step_walk_app(&mut app, 15);
         let resumed = app.world().resource::<PlayerState>();
+        let resumed_pos = resumed.character.feet_pos;
+        let support_hit = app
+            .world()
+            .non_send::<StreamerHost>()
+            .streamer
+            .as_ref()
+            .unwrap()
+            .collider()
+            .raycast(
+                [resumed_pos[0], resumed_pos[1] + 2.0, resumed_pos[2]],
+                [0.0, -1.0, 0.0],
+                6.0,
+            )
+            .expect("恢复步行后角色脚下必须存在真实碰撞支撑面");
         assert!(!resumed.waiting_collider);
         assert!(
-            resumed.character.feet_pos[2] < before_pause[2] - 0.1,
+            resumed.character.grounded,
+            "恢复步行后必须保持有效接地支撑，pos={resumed_pos:?}"
+        );
+        assert!(
+            (resumed_pos[1] - support_hit.point_m[1]).abs() < 0.08,
+            "恢复步行后不得穿地或悬空，feet_y={}, surface_y={}",
+            resumed_pos[1],
+            support_hit.point_m[1]
+        );
+        assert!(
+            resumed_pos[2] < before_pause[2] - 0.1,
             "局部几何就绪后必须立即恢复平滑步行"
         );
         let _ = WorldEvent::MeshUnloaded(world::LodCoord::default());
