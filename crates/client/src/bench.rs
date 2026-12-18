@@ -136,6 +136,9 @@ impl Plugin for BenchPlugin {
     fn build(&self, app: &mut App) {
         let pipelined =
             self.pipelined_rendering && app.is_plugin_added::<PipelinedRenderingPlugin>();
+        if let Some(telemetry) = app.world().get_resource::<SharedRenderTelemetry>() {
+            telemetry.0.set_bench_inventory_active(true);
+        }
         app.insert_resource(BenchRunner::new(
             pipelined,
             self.speed_mps,
@@ -315,6 +318,7 @@ fn step_benchmark(
                     pbr_stats.as_deref().copied(),
                 );
                 runner.phase = BenchPhase::Done;
+                telemetry.0.set_bench_inventory_active(false);
                 exit.write(AppExit::Success);
             }
         }
@@ -408,6 +412,9 @@ impl Plugin for EditBenchPlugin {
     fn build(&self, app: &mut App) {
         let pipelined =
             self.pipelined_rendering && app.is_plugin_added::<PipelinedRenderingPlugin>();
+        if let Some(telemetry) = app.world().get_resource::<SharedRenderTelemetry>() {
+            telemetry.0.set_bench_inventory_active(true);
+        }
         app.insert_resource(EditBenchRunner::new(pipelined, Arc::clone(&self.content)))
             .add_systems(First, mark_edit_frame_begin)
             .add_systems(Update, step_edit_bench_update.in_set(ClientStep::Edit))
@@ -741,6 +748,7 @@ fn step_edit_bench_collect(
             occlusion_culling,
         );
         runner.phase = EditBenchPhase::Done;
+        telemetry.0.set_bench_inventory_active(false);
         exit.write(AppExit::Success);
     }
 }
