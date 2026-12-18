@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -44,6 +44,7 @@ const MOVING_TARGET_DISTANCE_L0_M: f32 = 64.0;
 const MOVING_TARGET_DISTANCE_LOD_M: f32 = 128.0;
 const OVER_BUDGET_THRESHOLD_MS: f64 = 16.666_7;
 const SEVERE_FRAME_THRESHOLD_MS: f64 = 50.0;
+const DEST_RENDER_ACK_TIMEOUT_SECS: f64 = 5.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(crate = "world::serde", rename_all = "snake_case")]
@@ -260,7 +261,6 @@ struct GpuAdapterDetails {
 #[derive(Debug, Default)]
 struct BenchRenderBridgeInner {
     adapter: OnceLock<GpuAdapterDetails>,
-    extract_count: AtomicU64,
     has_render_app: AtomicBool,
 }
 
@@ -268,11 +268,6 @@ struct BenchRenderBridgeInner {
 struct SharedGpuAdapterDetails(Arc<BenchRenderBridgeInner>);
 
 impl SharedGpuAdapterDetails {
-    #[inline]
-    fn extract_count(&self) -> u64 {
-        self.0.extract_count.load(Ordering::Acquire)
-    }
-
     #[inline]
     fn has_render_app(&self) -> bool {
         self.0.has_render_app.load(Ordering::Acquire)
@@ -283,7 +278,6 @@ fn collect_bench_adapter_details(
     info: Option<Res<RenderAdapterInfo>>,
     shared: Res<SharedGpuAdapterDetails>,
 ) {
-    shared.0.extract_count.fetch_add(1, Ordering::Release);
     if let Some(info) = info {
         shared.0.adapter.get_or_init(|| GpuAdapterDetails {
             name: info.name.clone(),
@@ -422,6 +416,7 @@ pub(crate) struct FrameSummary {
 pub(crate) struct PhaseMetrics {
     pub(crate) frames: usize,
     pub(crate) wall_ms: f64,
+    pub(crate) tail_partial_ms: Option<f64>,
     pub(crate) start_seq: Option<u64>,
     pub(crate) end_seq: Option<u64>,
     pub(crate) start_clock_ns: Option<u64>,
@@ -643,6 +638,7 @@ struct PhaseSampleAccum {
     install_start: u64,
     unload_start: u64,
     accum_wall_ms: f64,
+    tail_partial_ms: Option<f64>,
     accum_installed: u64,
     accum_unloaded: u64,
     main_batches_max: usize,
@@ -664,6 +660,7 @@ impl Default for PhaseSampleAccum {
             install_start: 0,
             unload_start: 0,
             accum_wall_ms: 0.0,
+            tail_partial_ms: None,
             accum_installed: 0,
             accum_unloaded: 0,
             main_batches_max: 0,
@@ -705,6 +702,12 @@ impl PhaseSampleAccum {
         self.start_seq.get_or_insert(frame_seq);
         self.ms.push(ms);
         self.seqs.push((frame_seq, now_ns, ms));
+    }
+
+    fn record_tail_partial(&mut self, tail_ms: f64) {
+        if tail_ms.is_finite() && tail_ms > 0.0 {
+            self.tail_partial_ms = Some(self.tail_partial_ms.unwrap_or(0.0) + tail_ms);
+        }
     }
 
     fn record_render_stats(&mut self, render: &RenderSnapshot) {
@@ -751,6 +754,7 @@ impl PhaseSampleAccum {
         PhaseMetrics {
             frames,
             wall_ms,
+            tail_partial_ms: self.tail_partial_ms,
             start_seq: self.start_seq,
             end_seq: self.end_seq,
             start_clock_ns: self.start_ns,
@@ -787,7 +791,10 @@ struct BenchRunner {
     warmup_left: usize,
     settled_ticks: usize,
     steady_closed_this_frame: bool,
-    dest_reached_extract_count: u64,
+    moving_closed_this_frame: bool,
+    dest_target_render_seq: u64,
+    dest_wait_started_ns: Option<u64>,
+    render_ack_timeout_detail: Option<String>,
     dest_settled_moves: usize,
     cold: ColdLoadReport,
     cold_complete: bool,
@@ -817,6 +824,8 @@ struct BenchRunner {
     test_clock_ns: Option<u64>,
     #[cfg(test)]
     test_assume_settled: bool,
+    #[cfg(test)]
+    test_require_render_ack: bool,
 }
 
 impl BenchRunner {
@@ -835,7 +844,10 @@ impl BenchRunner {
             warmup_left,
             settled_ticks: 0,
             steady_closed_this_frame: false,
-            dest_reached_extract_count: 0,
+            moving_closed_this_frame: false,
+            dest_target_render_seq: 0,
+            dest_wait_started_ns: None,
+            render_ack_timeout_detail: None,
             dest_settled_moves: 0,
             cold: ColdLoadReport::default(),
             cold_complete: false,
@@ -865,6 +877,8 @@ impl BenchRunner {
             test_clock_ns: None,
             #[cfg(test)]
             test_assume_settled: false,
+            #[cfg(test)]
+            test_require_render_ack: false,
         }
     }
 
@@ -1003,7 +1017,6 @@ fn step_benchmark_move(
     mut runner: ResMut<BenchRunner>,
     sync: Res<WorldSyncState>,
     telemetry: Res<SharedRenderTelemetry>,
-    adapter_details: Res<SharedGpuAdapterDetails>,
     cam_state: Res<CameraState>,
     view_config: Res<ViewConfig>,
     main_timer: Option<Res<MainCpuFrameTimer>>,
@@ -1091,6 +1104,7 @@ fn step_benchmark_move(
             runner.phase_last_sample_ns = Some(now_ns);
             runner.current_lap = runner.laps_completed + 1;
             runner.lap_distance_m = 0.0;
+            runner.dest_wait_started_ns = None;
             runner.phase = BenchPhase::MovingMeasure;
         }
         BenchPhase::MovingMeasure => {
@@ -1127,36 +1141,17 @@ fn step_benchmark_move(
                 runner.laps_completed += 1;
                 runner.last_lap_overshoot_m = overshoot;
                 runner.total_overshoot_m += overshoot;
-                runner.dest_reached_extract_count = adapter_details.extract_count();
+                runner.moving.close_window(now_ns, diag_seq, &sync);
+                runner.moving_closed_this_frame = true;
+                runner.dest_target_render_seq = main_timer
+                    .as_deref()
+                    .map_or_else(|| runner.tick_seq.max(1), MainCpuFrameTimer::current_seq);
+                runner.dest_wait_started_ns = Some(now_ns);
                 runner.dest_settled_moves = 0;
                 runner.phase = BenchPhase::SettlingDestination;
             }
         }
         BenchPhase::SettlingDestination => {
-            let dt_ms = runner
-                .phase_last_sample_ns
-                .map_or(0.0, |prev| now_ns.saturating_sub(prev) as f64 / 1_000_000.0);
-            runner.phase_last_sample_ns = Some(now_ns);
-            let target_dist = moving_target_distance(view_config.lod_max);
-            let overshoot = (runner.lap_distance_m - target_dist).max(0.0);
-            runner.moving.record_sample(diag_seq, now_ns, dt_ms);
-            let pos_m = cam_state.world_meters(camera.translation);
-            let sample = build_raw_sample(
-                "moving",
-                runner.current_lap,
-                diag_seq,
-                main_timer.as_deref(),
-                now_ns,
-                dt_ms,
-                pos_m,
-                runner.lap_distance_m,
-                runner.total_distance_m,
-                overshoot,
-                focused,
-                &sync,
-                &render,
-            );
-            runner.raw_samples.push(sample);
             runner.dest_settled_moves += 1;
         }
         BenchPhase::ColdLoad
@@ -1180,7 +1175,6 @@ fn step_benchmark(
     view_config: Res<ViewConfig>,
     render_scale: Option<Res<RenderScalePresenter>>,
     diag: Option<Res<FrameDiagnostics>>,
-    main_timer: Option<Res<MainCpuFrameTimer>>,
     mut camera: BenchCameraQuery,
     windows: Query<&Window, With<PrimaryWindow>>,
     close_requests: MessageReader<WindowCloseRequested>,
@@ -1199,7 +1193,8 @@ fn step_benchmark(
     let in_measured_frame = matches!(
         runner.phase,
         BenchPhase::StableMeasure | BenchPhase::MovingMeasure | BenchPhase::SettlingDestination
-    ) || runner.steady_closed_this_frame;
+    ) || runner.steady_closed_this_frame
+        || runner.moving_closed_this_frame;
     if in_measured_frame {
         if let Some(f) = focused {
             runner.focus_observed_frames += 1;
@@ -1214,10 +1209,7 @@ fn step_benchmark(
         runner.steady.record_render_stats(&render);
         runner.steady_closed_this_frame = false;
     }
-    if matches!(
-        runner.phase,
-        BenchPhase::MovingMeasure | BenchPhase::SettlingDestination
-    ) {
+    if runner.phase == BenchPhase::MovingMeasure || runner.moving_closed_this_frame {
         runner.moving.record_render_stats(&render);
         runner.moving_gpu_geom_max_bytes =
             runner.moving_gpu_geom_max_bytes.max(render.gpu_geom_bytes);
@@ -1228,21 +1220,12 @@ fn step_benchmark(
         runner.moving_pending_despawn_max = runner
             .moving_pending_despawn_max
             .max(sync.pending_despawn_count());
+        runner.moving_closed_this_frame = false;
     }
 
     let total_elapsed_secs = now_ns.saturating_sub(runner.started_ns) as f64 / 1_000_000_000.0;
     if total_elapsed_secs >= runner.config.timeout_secs {
-        settle_active_phase_tail(
-            &mut runner,
-            &sync,
-            &render,
-            &cam_state,
-            *view_config,
-            main_timer.as_deref(),
-            &mut camera.0,
-            focused,
-            now_ns,
-        );
+        settle_active_phase_tail(&mut runner, &sync, &render, now_ns);
         finalize_and_emit(
             &mut runner,
             &sync,
@@ -1263,17 +1246,7 @@ fn step_benchmark(
     }
 
     if !close_requests.is_empty() {
-        settle_active_phase_tail(
-            &mut runner,
-            &sync,
-            &render,
-            &cam_state,
-            *view_config,
-            main_timer.as_deref(),
-            &mut camera.0,
-            focused,
-            now_ns,
-        );
+        settle_active_phase_tail(&mut runner, &sync, &render, now_ns);
         finalize_and_emit(
             &mut runner,
             &sync,
@@ -1359,19 +1332,28 @@ fn step_benchmark(
             }
         }
         BenchPhase::SettlingDestination => {
-            let render_extracted = !adapter_details.has_render_app()
-                || adapter_details.extract_count() > runner.dest_reached_extract_count;
-            if runner.dest_settled_moves >= 1 && render_extracted {
-                let close_ns = runner.phase_last_sample_ns.unwrap_or(now_ns);
-                let diag_seq = runner.current_diag_seq;
-                runner.moving.close_window(close_ns, diag_seq, &sync);
+            #[cfg(test)]
+            let require_ack = adapter_details.has_render_app() || runner.test_require_render_ack;
+            #[cfg(not(test))]
+            let require_ack = adapter_details.has_render_app();
 
+            let ack_seq = diag
+                .as_deref()
+                .map_or(0, FrameDiagnostics::max_render_acked_seq);
+            let render_acked = !require_ack || ack_seq >= runner.dest_target_render_seq;
+            let wait_secs = runner
+                .dest_wait_started_ns
+                .map_or(0.0, |s| now_ns.saturating_sub(s) as f64 / 1_000_000_000.0);
+
+            if runner.dest_settled_moves >= 1 && render_acked {
+                let close_ns = runner.moving.end_ns.unwrap_or(now_ns);
                 let need_more_laps = runner.config.profile == BenchProfile::Formal
                     && runner.moving.ms.len() < runner.config.min_formal_samples
                     && runner.laps_completed < FORMAL_MAX_LAPS;
                 if need_more_laps {
                     runner.reset_camera_to_start(&cam_state, &mut camera.0);
                     runner.settled_ticks = 0;
+                    runner.dest_wait_started_ns = None;
                     runner.phase = BenchPhase::MovingLapReset;
                 } else {
                     finalize_and_emit(
@@ -1391,6 +1373,27 @@ fn step_benchmark(
                         Some(&mut exit),
                     );
                 }
+            } else if require_ack && wait_secs >= DEST_RENDER_ACK_TIMEOUT_SECS {
+                runner.render_ack_timeout_detail = Some(format!(
+                    "timed out waiting {:.2}s for RenderSystems::PostCleanup ack >= {} (latest ack={})",
+                    wait_secs, runner.dest_target_render_seq, ack_seq
+                ));
+                finalize_and_emit(
+                    &mut runner,
+                    &sync,
+                    &telemetry,
+                    &adapter_details,
+                    &cam_state,
+                    *view_config,
+                    pbr_stats.as_deref().copied(),
+                    render_scale.as_deref(),
+                    diag.as_deref(),
+                    &camera,
+                    win_ref,
+                    TerminationStatus::ControlledTimeout,
+                    now_ns,
+                    Some(&mut exit),
+                );
             }
         }
         BenchPhase::MovingLapReset => {
@@ -1425,8 +1428,7 @@ fn handle_bench_early_exit(
     view_config: Res<ViewConfig>,
     render_scale: Option<Res<RenderScalePresenter>>,
     diag: Option<Res<FrameDiagnostics>>,
-    main_timer: Option<Res<MainCpuFrameTimer>>,
-    mut camera: BenchCameraQuery,
+    camera: BenchCameraQuery,
     windows: Query<&Window, With<PrimaryWindow>>,
     app_exits: MessageReader<AppExit>,
 ) {
@@ -1436,18 +1438,7 @@ fn handle_bench_early_exit(
     let now_ns = runner.current_monotonic_ns(&telemetry);
     let render = telemetry.0.snapshot();
     let win_ref = windows.single().ok();
-    let focused = win_ref.map(|w| w.focused);
-    settle_active_phase_tail(
-        &mut runner,
-        &sync,
-        &render,
-        &cam_state,
-        *view_config,
-        main_timer.as_deref(),
-        &mut camera.0,
-        focused,
-        now_ns,
-    );
+    settle_active_phase_tail(&mut runner, &sync, &render, now_ns);
     finalize_and_emit(
         &mut runner,
         &sync,
@@ -1466,82 +1457,31 @@ fn handle_bench_early_exit(
     );
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "超时或提前退出时在统一边界完整结算当前末帧残余时间、位移与计数"
-)]
+/// 超时或提前退出时，严格保持已完成帧序号单调不重复、不推进未呈现位移，并将帧内残余时长单独记入 `tail_partial_ms`。
 fn settle_active_phase_tail(
     runner: &mut BenchRunner,
     sync: &WorldSyncState,
     render: &RenderSnapshot,
-    cam_state: &CameraState,
-    view_config: ViewConfig,
-    main_timer: Option<&MainCpuFrameTimer>,
-    camera: &mut Transform,
-    focused: Option<bool>,
     now_ns: u64,
 ) {
     let diag_seq = runner.current_diag_seq;
     match runner.phase {
         BenchPhase::StableMeasure => {
-            if let Some(prev) = runner.phase_last_sample_ns
-                && now_ns > prev
-            {
-                let tail_ms = (now_ns - prev) as f64 / 1_000_000.0;
-                runner.phase_last_sample_ns = Some(now_ns);
-                runner.steady.record_sample(diag_seq, now_ns, tail_ms);
-                let pos_m = cam_state.world_meters(camera.translation);
-                let sample = build_raw_sample(
-                    "steady", 0, diag_seq, main_timer, now_ns, tail_ms, pos_m, 0.0, 0.0, 0.0,
-                    focused, sync, render,
-                );
-                runner.raw_samples.push(sample);
-            }
+            let close_ns = runner.phase_last_sample_ns.unwrap_or(now_ns);
+            let tail_ms = now_ns.saturating_sub(close_ns) as f64 / 1_000_000.0;
+            runner.steady.record_tail_partial(tail_ms);
             runner.steady.record_render_stats(render);
-            runner.steady.close_window(now_ns, diag_seq, sync);
+            runner.steady.close_window(close_ns, diag_seq, sync);
         }
-        BenchPhase::MovingMeasure | BenchPhase::SettlingDestination => {
-            if let Some(prev) = runner.phase_last_sample_ns
-                && now_ns > prev
-            {
-                let tail_ms = (now_ns - prev) as f64 / 1_000_000.0;
-                runner.phase_last_sample_ns = Some(now_ns);
-                if runner.phase == BenchPhase::MovingMeasure {
-                    let step = advance_bench_flight(camera, runner.config.speed_mps, Some(tail_ms));
-                    runner.lap_distance_m += step;
-                    runner.total_distance_m += step;
-                }
-                let target_dist = moving_target_distance(view_config.lod_max);
-                let overshoot = (runner.lap_distance_m - target_dist).max(0.0);
-                if runner.phase == BenchPhase::MovingMeasure && runner.lap_distance_m >= target_dist
-                {
-                    runner.laps_completed += 1;
-                    runner.last_lap_overshoot_m = overshoot;
-                    runner.total_overshoot_m += overshoot;
-                }
-                runner.moving.record_sample(diag_seq, now_ns, tail_ms);
-                let pos_m = cam_state.world_meters(camera.translation);
-                let sample = build_raw_sample(
-                    "moving",
-                    runner.current_lap,
-                    diag_seq,
-                    main_timer,
-                    now_ns,
-                    tail_ms,
-                    pos_m,
-                    runner.lap_distance_m,
-                    runner.total_distance_m,
-                    overshoot,
-                    focused,
-                    sync,
-                    render,
-                );
-                runner.raw_samples.push(sample);
-            }
+        BenchPhase::MovingMeasure => {
+            let close_ns = runner.phase_last_sample_ns.unwrap_or(now_ns);
+            let tail_ms = now_ns.saturating_sub(close_ns) as f64 / 1_000_000.0;
+            runner.moving.record_tail_partial(tail_ms);
             runner.moving.record_render_stats(render);
-            runner.moving.close_window(now_ns, diag_seq, sync);
+            runner.moving.close_window(close_ns, diag_seq, sync);
         }
-        BenchPhase::ColdLoad
+        BenchPhase::SettlingDestination
+        | BenchPhase::ColdLoad
         | BenchPhase::StableWarmup
         | BenchPhase::StableAnchor
         | BenchPhase::MovingAnchor
@@ -1614,19 +1554,21 @@ fn finalize_and_emit(
     if runner.finalized {
         return;
     }
+    let close_ns = runner.phase_last_sample_ns.unwrap_or(now_ns);
     if runner.phase == BenchPhase::StableMeasure {
-        runner.steady.end_render = runner.last_render.clone();
+        if let Some(last) = runner.last_render.clone() {
+            runner.steady.record_render_stats(&last);
+        }
         runner
             .steady
-            .close_window(now_ns, runner.current_diag_seq, sync);
-    } else if matches!(
-        runner.phase,
-        BenchPhase::MovingMeasure | BenchPhase::SettlingDestination
-    ) {
-        runner.moving.end_render = runner.last_render.clone();
+            .close_window(close_ns, runner.current_diag_seq, sync);
+    } else if runner.phase == BenchPhase::MovingMeasure {
+        if let Some(last) = runner.last_render.clone() {
+            runner.moving.record_render_stats(&last);
+        }
         runner
             .moving
-            .close_window(now_ns, runner.current_diag_seq, sync);
+            .close_window(close_ns, runner.current_diag_seq, sync);
     }
 
     let mut report = build_report(
@@ -1895,7 +1837,7 @@ fn build_manifest(
         timing_contract: TimingContract {
             clock_source: "RenderTelemetry::clock_epoch (std::time::Instant monotonic)".to_owned(),
             frame_seq_source: runner.diag_seq_source.to_owned(),
-            move_vs_frame_boundary: "ClientStep::Move unifies wall_clock_dt sampling, camera stepping, phase boundary anchoring, and installed/unloaded snapshots; SettlingDestination waits for ExtractSchedule + next Move tick before lap reset/exit; MainCpuFrameTimer completed seq N-1 aligns 1:1 with Move[N-1]->Move[N]".to_owned(),
+            move_vs_frame_boundary: "ClientStep::Move unifies wall_clock_dt sampling, camera stepping, phase boundary anchoring, and installed/unloaded snapshots; SettlingDestination waits in an isolated post-window phase until RenderSystems::PostCleanup acknowledges dest_target_render_seq (via RenderTelemetry); MainCpuFrameTimer completed seq N-1 aligns 1:1 with Move[N-1]->Move[N], while timeout/early-exit intra-frame residuals go to tail_partial_ms".to_owned(),
             steady_target_secs: cfg.steady_secs,
             moving_target_lap_distance_m: target_lap_distance_m,
             moving_speed_mps: cfg.speed_mps,
@@ -2030,8 +1972,13 @@ fn evaluate_correctness(
         ));
     }
 
+    let monotonic_raw_seq = runner
+        .raw_samples
+        .windows(2)
+        .all(|w| w[1].frame_seq > w[0].frame_seq);
     let cross_phase_counters_consistent = steady.end_clock_ns >= steady.start_clock_ns
         && moving.base.end_clock_ns >= moving.base.start_clock_ns
+        && monotonic_raw_seq
         && runner
             .raw_samples
             .iter()
@@ -2065,6 +2012,10 @@ fn evaluate_validity(
             detail,
         });
     };
+
+    if let Some(detail) = &runner.render_ack_timeout_detail {
+        push(&mut reasons, "render_ack_timeout", detail.clone());
+    }
 
     match termination {
         TerminationStatus::ControlledTimeout => push(
@@ -2473,9 +2424,10 @@ fn write_phase_summary(out: &mut String, name: &str, phase: &PhaseMetrics) {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "[{name}] (frames={}, wall_ms={:.2}, avg_fps={})",
+        "[{name}] (frames={}, wall_ms={:.2}, tail_partial_ms={}, avg_fps={})",
         phase.frames,
         phase.wall_ms,
+        format_opt_f64(phase.tail_partial_ms, 2),
         format_opt_f64(phase.avg_fps, 1)
     );
     match &phase.frame_time_ms {
@@ -3531,125 +3483,271 @@ mod tests {
     #[test]
     fn cross_boundary_intra_frame_stalls_and_timeout_settle_cleanly_without_leakage() {
         #[derive(Resource, Default)]
-        struct IntraFrameStall {
-            inject_ns: u64,
+        struct BoundaryInjectState {
+            inject_warmup_end: bool,
+            inject_steady_end: bool,
+            inject_dest_stall: bool,
+            stream_install_on_dest: bool,
+            inject_moving_timeout: bool,
         }
 
-        fn apply_intra_frame_stall(
-            mut stall: ResMut<IntraFrameStall>,
+        fn inject_post_move_boundaries(
+            mut state: ResMut<BoundaryInjectState>,
             mut runner: ResMut<BenchRunner>,
         ) {
-            if stall.inject_ns > 0 {
+            // 1. 预热末帧 Move 之后、Last 切 StableAnchor 前注入 1s 停顿。
+            if !state.inject_warmup_end
+                && runner.phase == BenchPhase::StableWarmup
+                && runner.warmup_left == 0
+            {
                 let cur = runner.test_clock_ns.unwrap_or(0);
-                runner.test_clock_ns = Some(cur + stall.inject_ns);
-                stall.inject_ns = 0;
+                runner.test_clock_ns = Some(cur + 1_000_000_000);
+                state.inject_warmup_end = true;
+            }
+            // 2. 稳态末帧 Move 刚闭窗切到 MovingAnchor 的当帧注入 1s 帧内停顿。
+            if !state.inject_steady_end && runner.phase == BenchPhase::MovingAnchor {
+                let cur = runner.test_clock_ns.unwrap_or(0);
+                runner.test_clock_ns = Some(cur + 1_000_000_000);
+                state.inject_steady_end = true;
+            }
+            // 3. 到达终点 Move 当帧且在 ClientStep::Stream 已过之后标记已完成流式模拟。
+            if state.inject_dest_stall && runner.phase == BenchPhase::SettlingDestination {
+                state.stream_install_on_dest = true;
+            }
+            // 4. 飞行中段 Move 之后、Last 之前注入 2s 帧内停顿触发受控超时。
+            if state.inject_moving_timeout
+                && runner.phase == BenchPhase::MovingMeasure
+                && runner.lap_distance_m >= 80.0
+            {
+                let cur = runner.test_clock_ns.unwrap_or(0);
+                runner.test_clock_ns = Some(cur + 2_000_000_000);
+                state.inject_moving_timeout = false;
             }
         }
 
+        fn simulate_stream_after_move(
+            state: Res<BoundaryInjectState>,
+            runner: Res<BenchRunner>,
+            mut sync: ResMut<WorldSyncState>,
+        ) {
+            if state.inject_dest_stall
+                && runner.phase == BenchPhase::SettlingDestination
+                && !state.stream_install_on_dest
+            {
+                // 模拟终点当帧 Move 之后 ClientStep::Stream 新安装 2 个区块与卸载 1 个区块：
+                // 绝不得混入已于 Move 边界结算的 moving 阶段统计中。
+                sync.chunks_installed_total += 2;
+                sync.chunks_unloaded_total += 1;
+            }
+        }
+
+        let dir = TempBenchDir::new("boundary_clean");
+        let report_path = dir.0.join("boundary.toml");
         let outcome = Arc::new(Mutex::new(None));
         let mut opts = BenchHarnessOpts::default();
         opts.config.warmup_frames = 3;
         opts.config.steady_secs = 0.1;
         opts.config.min_formal_samples = 10;
+        opts.config.write_artifacts = true;
+        opts.config.output_path = Some(report_path.clone());
         let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
-        app.init_resource::<IntraFrameStall>()
-            .add_systems(Update, apply_intra_frame_stall.in_set(ClientStep::Edit));
+        app.init_resource::<BoundaryInjectState>().add_systems(
+            Update,
+            (
+                simulate_stream_after_move.in_set(ClientStep::Stream),
+                inject_post_move_boundaries.in_set(ClientStep::Edit),
+            ),
+        );
 
         let dt_60 = 16_666_667_u64;
-        let mut injected_warmup_end = false;
-        let mut injected_steady_end = false;
-        let mut injected_dest_end = false;
-
         for _ in 0..1_000 {
-            let phase = app.world().resource::<BenchRunner>().phase;
+            let (phase, dist) = {
+                let r = app.world().resource::<BenchRunner>();
+                (r.phase, r.lap_distance_m)
+            };
             if phase == BenchPhase::Done {
                 break;
             }
-            // 1. 预热末帧 Move 之后注入 1s 停顿（此时 warmup_left == 0，Last 将切到 StableAnchor）。
-            if phase == BenchPhase::StableWarmup
-                && app.world().resource::<BenchRunner>().warmup_left == 0
-                && !injected_warmup_end
+            if phase == BenchPhase::MovingMeasure
+                && dist >= 100.0
+                && !app
+                    .world()
+                    .resource::<BoundaryInjectState>()
+                    .inject_dest_stall
             {
-                app.world_mut().resource_mut::<IntraFrameStall>().inject_ns = 1_000_000_000;
-                injected_warmup_end = true;
-            }
-            // 2. 稳态末帧 Move 刚切到 MovingAnchor 时，注入帧内 1s 停顿（不得给飞行首帧多算 48m）。
-            if phase == BenchPhase::MovingAnchor && !injected_steady_end {
-                app.world_mut().resource_mut::<IntraFrameStall>().inject_ns = 1_000_000_000;
-                injected_steady_end = true;
-            }
-            // 3. 到达终点 Move 刚切到 SettlingDestination 时，注入帧内 1s 停顿（不得漏采）。
-            if phase == BenchPhase::SettlingDestination && !injected_dest_end {
-                app.world_mut().resource_mut::<IntraFrameStall>().inject_ns = 1_000_000_000;
-                injected_dest_end = true;
+                // 在冲线帧 Move 之前注入 1s 停顿：该帧 dt_ms >= 1000ms 并以终点样本闭窗。
+                app.world_mut()
+                    .resource_mut::<BoundaryInjectState>()
+                    .inject_dest_stall = true;
+                step_app_with_dt(&mut app, 1_000_000_000);
+                continue;
             }
             step_app_with_dt(&mut app, dt_60);
         }
 
-        assert!(injected_warmup_end && injected_steady_end && injected_dest_end);
+        let state = app.world().resource::<BoundaryInjectState>();
+        assert!(
+            state.inject_warmup_end
+                && state.inject_steady_end
+                && state.inject_dest_stall
+                && state.stream_install_on_dest
+        );
         let out = outcome.lock().unwrap().take().expect("boundary outcome");
         assert!(out.is_valid);
         let r = app.world().resource::<BenchRunner>();
-        // 稳态样本不得包含预热末帧 1s 停顿。
+        // 1. 预热末帧 1s 停顿绝不渗入稳态。
         assert!(
             r.steady.ms.iter().all(|&ms| ms < 50.0),
             "warmup stall leaked into steady: {:?}",
             r.steady.ms
         );
-        // 稳态末帧后停顿不得给飞行首帧凭空多算 48m（总路程仍在 128..130m 附近）。
+        // 2. 稳态末帧 Move 后的 1s 停顿绝不污染飞行首步位移与首样本时长。
         assert!(
-            r.lap_distance_m < 130.0,
-            "steady-end stall leaked into flight displacement: {}",
-            r.lap_distance_m
+            r.moving.ms[0] < 50.0,
+            "steady-end stall leaked into first moving dt_ms: {}",
+            r.moving.ms[0]
         );
-        // 终点帧 Move 之后的 1s 停顿必须完整采入 moving。
+        let first_moving_row = r
+            .raw_samples
+            .iter()
+            .find(|s| s.phase == "moving")
+            .expect("first moving row");
         assert!(
-            r.moving.ms.iter().any(|&ms| ms >= 1000.0),
-            "post-destination stall missing from moving samples: {:?}",
-            r.moving.ms
+            first_moving_row.lap_distance_m < 2.0,
+            "steady-end stall leaked into flight step 1: {}",
+            first_moving_row.lap_distance_m
         );
+        // 3. 终点停顿进入 moving 末行样本，且 TOML chunks_installed/unloaded 与末行 CSV 严格同边界一致（不含 Stream 后增）。
+        let last_moving_row = r
+            .raw_samples
+            .iter()
+            .rfind(|s| s.phase == "moving")
+            .expect("last moving row");
+        assert!(last_moving_row.dt_ms >= 1000.0);
+        assert_eq!(last_moving_row.frame_seq, r.moving.end_seq.unwrap());
+        assert_eq!(
+            r.moving.accum_installed,
+            last_moving_row
+                .installed_total
+                .saturating_sub(r.moving.install_start)
+        );
+        assert_eq!(
+            r.moving.accum_unloaded,
+            last_moving_row
+                .unloaded_total
+                .saturating_sub(r.moving.unload_start)
+        );
+        let toml_text = fs::read_to_string(&report_path).unwrap();
+        let parsed: toml::Value = toml::from_str(&toml_text).unwrap();
+        assert_eq!(
+            parsed["moving"]["base"]["chunks_installed"]
+                .as_integer()
+                .unwrap() as u64,
+            r.moving.accum_installed
+        );
+        assert!(parsed["moving"]["base"].get("tail_partial_ms").is_none());
         let steady_sum: f64 = r.steady.ms.iter().sum();
         let moving_sum: f64 = r.moving.ms.iter().sum();
         assert!((r.steady.accum_wall_ms - steady_sum).abs() < 1e-3);
         assert!((r.moving.accum_wall_ms - moving_sum).abs() < 1e-3);
 
-        // 4. 帧内触发受控超时：Move 与 Last 之间推进 2s 触发超时，不得丢末帧样本/位移/计数。
+        // 4. 帧内触发受控超时：残余时长进 tail_partial_ms，绝不生成重复 frame_seq 或提前进位移完赛。
         let outcome_to = Arc::new(Mutex::new(None));
+        let to_path = dir.0.join("boundary_timeout.toml");
         let mut opts_to = BenchHarnessOpts::default();
+        opts_to.config.warmup_frames = 3;
         opts_to.config.steady_secs = 0.05;
-        opts_to.config.timeout_secs = 1.5;
+        opts_to.config.timeout_secs = 2.5;
+        opts_to.config.write_artifacts = true;
+        opts_to.config.output_path = Some(to_path.clone());
         let mut app_to = build_headless_bench_app(opts_to, Arc::clone(&outcome_to));
         app_to
-            .init_resource::<IntraFrameStall>()
-            .add_systems(Update, apply_intra_frame_stall.in_set(ClientStep::Edit));
-
-        let mut injected_timeout = false;
-        for _ in 0..300 {
-            let phase = app_to.world().resource::<BenchRunner>().phase;
-            if phase == BenchPhase::Done {
-                break;
-            }
-            if phase == BenchPhase::MovingMeasure && !injected_timeout {
-                app_to
-                    .world_mut()
-                    .resource_mut::<IntraFrameStall>()
-                    .inject_ns = 2_000_000_000;
-                injected_timeout = true;
-            }
-            step_app_with_dt(&mut app_to, dt_60);
-        }
-        assert!(injected_timeout);
+            .insert_resource(BoundaryInjectState {
+                inject_warmup_end: true,
+                inject_steady_end: true,
+                inject_moving_timeout: true,
+                ..Default::default()
+            })
+            .add_systems(Update, inject_post_move_boundaries.in_set(ClientStep::Edit));
+        run_until_done(&mut app_to, dt_60, 400);
+        assert!(
+            !app_to
+                .world()
+                .resource::<BoundaryInjectState>()
+                .inject_moving_timeout
+        );
         let out_to = outcome_to.lock().unwrap().take().expect("timeout outcome");
         assert_eq!(out_to.termination, TerminationStatus::ControlledTimeout);
         let r_to = app_to.world().resource::<BenchRunner>();
-        assert!(r_to.moving.ms.iter().any(|&ms| ms >= 1999.0));
-        assert!(r_to.lap_distance_m >= 95.0);
+        assert!(
+            r_to.moving.ms.iter().all(|&ms| ms < 50.0),
+            "timeout tail must not enter completed samples: {:?}",
+            r_to.moving.ms
+        );
+        assert!(
+            r_to.moving.tail_partial_ms.is_some_and(|t| t >= 1999.0),
+            "tail_partial_ms={:?}",
+            r_to.moving.tail_partial_ms
+        );
+        assert!(
+            r_to.raw_samples
+                .windows(2)
+                .all(|w| w[1].frame_seq > w[0].frame_seq)
+        );
+        assert!(r_to.lap_distance_m < 128.0);
+        let parsed_to: toml::Value =
+            toml::from_str(&fs::read_to_string(&to_path).unwrap()).unwrap();
+        assert!(!parsed_to["moving"]["completed_route"].as_bool().unwrap());
+        assert!(
+            parsed_to["moving"]["base"]["tail_partial_ms"]
+                .as_float()
+                .unwrap()
+                >= 1999.0
+        );
         let moving_to_sum: f64 = r_to.moving.ms.iter().sum();
         assert!((r_to.moving.accum_wall_ms - moving_to_sum).abs() < 1e-3);
+
+        // 5. 早退同样保留 tail_partial_ms、严格单调无重复帧号且不篡改完赛判定。
+        let outcome_ee = Arc::new(Mutex::new(None));
+        let mut opts_ee = BenchHarnessOpts::default();
+        opts_ee.config.steady_secs = 0.05;
+        let mut app_ee = build_headless_bench_app(opts_ee, Arc::clone(&outcome_ee));
+        app_ee.init_resource::<BoundaryInjectState>().add_systems(
+            Update,
+            (|mut runner: ResMut<BenchRunner>| {
+                if runner.phase == BenchPhase::MovingMeasure && runner.lap_distance_m >= 60.0 {
+                    let cur = runner.test_clock_ns.unwrap_or(0);
+                    runner.test_clock_ns = Some(cur + 40_000_000);
+                }
+            })
+            .in_set(ClientStep::Edit),
+        );
+        for _ in 0..300 {
+            let (phase, dist) = {
+                let r = app_ee.world().resource::<BenchRunner>();
+                (r.phase, r.lap_distance_m)
+            };
+            if phase == BenchPhase::MovingMeasure && dist >= 60.0 {
+                app_ee.world_mut().write_message(AppExit::Success);
+                step_app_with_dt(&mut app_ee, dt_60);
+                break;
+            }
+            step_app_with_dt(&mut app_ee, dt_60);
+        }
+        let out_ee = outcome_ee.lock().unwrap().take().expect("early outcome");
+        assert_eq!(out_ee.termination, TerminationStatus::EarlyExit);
+        let r_ee = app_ee.world().resource::<BenchRunner>();
+        assert!(r_ee.moving.tail_partial_ms.is_some_and(|t| t >= 39.0));
+        assert!(
+            r_ee.raw_samples
+                .windows(2)
+                .all(|w| w[1].frame_seq > w[0].frame_seq)
+        );
+        assert!(r_ee.lap_distance_m < 128.0);
     }
 
     #[test]
-    fn diag_spike_seq_aligns_with_frame_diagnostics_and_destination_waits_for_extract() {
+    fn diag_spike_seq_aligns_with_frame_diagnostics_and_destination_waits_for_render_ack() {
         use std::time::Duration;
 
         let dir = TempBenchDir::new("diag_align");
@@ -3662,16 +3760,14 @@ mod tests {
         opts.config.write_artifacts = true;
         opts.config.output_path = Some(report_path.clone());
         let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
-        // 模拟 RenderApp 存在以验证 SettlingDestination 必须等 ExtractSchedule 推进后才完成。
-        app.world()
-            .resource::<SharedGpuAdapterDetails>()
-            .0
-            .has_render_app
-            .store(true, Ordering::Release);
+        app.world_mut()
+            .resource_mut::<BenchRunner>()
+            .test_require_render_ack = true;
 
         let dt_60 = 16_666_667_u64;
         let mut injected_spike = false;
-        let mut observed_waiting_extract = false;
+        let mut observed_waiting_ack = false;
+        let mut frozen_len_on_dest = None;
         for _ in 0..1_000 {
             let phase = app.world().resource::<BenchRunner>().phase;
             if phase == BenchPhase::Done {
@@ -3686,23 +3782,40 @@ mod tests {
                 injected_spike = true;
                 continue;
             }
-            if phase == BenchPhase::SettlingDestination && !observed_waiting_extract {
-                observed_waiting_extract = true;
+            if phase == BenchPhase::SettlingDestination && !observed_waiting_ack {
+                observed_waiting_ack = true;
+                let snap = {
+                    let r = app.world().resource::<BenchRunner>();
+                    (
+                        r.moving.ms.len(),
+                        r.raw_samples.len(),
+                        r.moving.accum_installed,
+                        r.dest_target_render_seq,
+                    )
+                };
+                frozen_len_on_dest = Some(snap);
+
+                // 延迟回签期间走过两帧等待：测量窗口长度与安装数严禁增长，且不得提前完成。
+                app.world_mut()
+                    .resource_mut::<WorldSyncState>()
+                    .chunks_installed_total += 3;
                 step_app_with_dt(&mut app, dt_60);
-                // 尚未推进 ExtractSchedule 时，不得提前结束 SettlingDestination。
-                assert_eq!(
-                    app.world().resource::<BenchRunner>().phase,
-                    BenchPhase::SettlingDestination
-                );
+                step_app_with_dt(&mut app, dt_60);
+                let r_wait = app.world().resource::<BenchRunner>();
+                assert_eq!(r_wait.phase, BenchPhase::SettlingDestination);
+                assert_eq!(r_wait.moving.ms.len(), snap.0);
+                assert_eq!(r_wait.raw_samples.len(), snap.1);
+                assert_eq!(r_wait.moving.accum_installed, snap.2);
+
+                // 推送 RenderSystems::PostCleanup 回签：下帧 DiagnosticStep::Sample 回填后应立即完成。
                 app.world()
-                    .resource::<SharedGpuAdapterDetails>()
+                    .resource::<SharedRenderTelemetry>()
                     .0
-                    .extract_count
-                    .fetch_add(1, Ordering::Release);
+                    .push_render_cpu_sample(snap.3, 4_200_000);
             }
             step_app_with_dt(&mut app, dt_60);
         }
-        assert!(injected_spike && observed_waiting_extract);
+        assert!(injected_spike && observed_waiting_ack && frozen_len_on_dest.is_some());
         let out = outcome.lock().unwrap().take().unwrap();
         assert!(out.is_valid);
 
@@ -3715,6 +3828,35 @@ mod tests {
         assert!(
             severe[0].get("diag_spike_ref").is_some(),
             "N-1 帧序号对齐后 severe_long_frames 必须精确关联到 FrameDiagnostics SpikeEvent"
+        );
+
+        // 渲染回签超等待上限时必须触发受控超时而非无限挂死。
+        let outcome_ack_to = Arc::new(Mutex::new(None));
+        let mut opts_ack_to = BenchHarnessOpts::default();
+        opts_ack_to.config.steady_secs = 0.05;
+        opts_ack_to.config.timeout_secs = 30.0;
+        let mut app_ack_to = build_headless_bench_app(opts_ack_to, Arc::clone(&outcome_ack_to));
+        app_ack_to
+            .world_mut()
+            .resource_mut::<BenchRunner>()
+            .test_require_render_ack = true;
+        for _ in 0..800 {
+            let phase = app_ack_to.world().resource::<BenchRunner>().phase;
+            if phase == BenchPhase::Done {
+                break;
+            }
+            if phase == BenchPhase::SettlingDestination {
+                step_app_with_dt(&mut app_ack_to, 5_100_000_000);
+            } else {
+                step_app_with_dt(&mut app_ack_to, dt_60);
+            }
+        }
+        let out_ack_to = outcome_ack_to.lock().unwrap().take().unwrap();
+        assert_eq!(out_ack_to.termination, TerminationStatus::ControlledTimeout);
+        assert!(
+            out_ack_to
+                .failure_codes
+                .contains(&"render_ack_timeout".to_owned())
         );
     }
 

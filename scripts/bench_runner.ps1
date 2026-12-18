@@ -34,10 +34,17 @@ $forbiddenExtra = @(
     "--bench-persist",
     "--bench-profile",
     "--bench-out",
+    "--bench-output",
+    "--bench-expected-res",
+    "--bench-steady-secs",
+    "--bench-timeout-secs",
     "--bench-git-commit",
     "--bench-git-dirty",
     "--bench-artifact-id",
-    "--bench-runner-id"
+    "--bench-runner-id",
+    "--resolution",
+    "--lod-max",
+    "--seed"
 )
 foreach ($arg in $ExtraArgs) {
     $trimmed = "$arg".Trim()

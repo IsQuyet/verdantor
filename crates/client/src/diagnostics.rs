@@ -431,6 +431,7 @@ pub struct FrameDiagnostics {
     spikes: [Option<SpikeEvent>; SPIKE_HISTORY_LEN],
     spike_cursor: usize,
     total_spikes: u64,
+    max_render_acked_seq: u64,
     trace_recording: bool,
     trace_rows: Vec<TraceRow>,
     toast_message: Option<String>,
@@ -453,6 +454,7 @@ impl Default for FrameDiagnostics {
             spikes: std::array::from_fn(|_| None),
             spike_cursor: 0,
             total_spikes: 0,
+            max_render_acked_seq: 0,
             trace_recording: false,
             trace_rows: Vec::new(),
             toast_message: None,
@@ -527,6 +529,7 @@ impl FrameDiagnostics {
         if frame_seq == 0 || !render_cpu_ms.is_finite() || render_cpu_ms < 0.0 {
             return;
         }
+        self.max_render_acked_seq = self.max_render_acked_seq.max(frame_seq);
 
         for offset in 0..self.ring_len {
             let idx = (self.ring_cursor + RING_HISTORY_LEN - 1 - offset) % RING_HISTORY_LEN;
@@ -560,6 +563,12 @@ impl FrameDiagnostics {
     #[must_use]
     pub fn ema_ms(&self) -> f64 {
         self.ema_ms
+    }
+
+    /// 返回通过 `RenderTelemetry` 回签环形队列已确认完成的最大提取帧序号（`RenderSystems::PostCleanup`）。
+    #[must_use]
+    pub(crate) const fn max_render_acked_seq(&self) -> u64 {
+        self.max_render_acked_seq
     }
 
     pub fn start_trace(&mut self, now: Duration) {
