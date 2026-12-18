@@ -355,7 +355,6 @@ fn step_persist_bench_update(
             }
 
             if runner.settled_ticks >= 3 {
-                sync.burst_load_budget = false;
                 let collider = streamer_host
                     .streamer
                     .as_ref()
