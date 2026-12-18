@@ -773,7 +773,7 @@ pub(crate) fn verify_persist_stage_b(
     let stats_after_open = storage.stats();
     assert!(
         stats_after_open.saved_chunks > 0,
-        "阶段 A 退出后 chunks.log 必须至少持久化 1 个脏区块"
+        "阶段 A 退出后 world.redb 必须至少持久化 1 个脏区块"
     );
     assert_eq!(
         stats_after_open.pending_dirty, 0,
@@ -858,7 +858,7 @@ pub(crate) fn verify_persist_stage_b(
         );
     }
 
-    // 3. 移回原焦点重新从 chunks.log 重载并再次全量验证。
+    // 3. 移回原焦点重新从 world.redb 重载并再次全量验证。
     events.clear();
     let t_reenter = Instant::now();
     streamer.update_focus(expectation.focus_chunk, 3);
@@ -874,7 +874,7 @@ pub(crate) fn verify_persist_stage_b(
     println!();
     println!("=== Verdantor M4 Persistence E2E Stage B (Cold Reopen + 384m Evict/Reload) ===");
     println!(
-        "storage_reopen      : {:.2} ms | saved_chunks={} | log_bytes={}",
+        "storage_reopen      : {:.2} ms | saved_chunks={} | db_bytes={}",
         open_ms, stats_after_open.saved_chunks, stats_after_open.log_bytes
     );
     println!(
@@ -1401,5 +1401,37 @@ uv_scale = 1.0
         assert_eq!(saved_profile.play_mode, PlayMode::Creative);
         assert_eq!(saved_profile.inventory.instances().len(), 1);
         assert_eq!(saved_profile.inventory.instances()[0].count, 2);
+    }
+
+    #[test]
+    fn open_world_storage_rejects_corrupted_redb_and_legacy_log_without_truncating() {
+        let base_reg = ContentRegistry::builtin_core();
+
+        // 1. 损坏的 world.redb 必须报错且原文件字节保持不变。
+        let corrupt_dir = TempWorldDir::prepare().expect("temp corrupt dir");
+        {
+            let (storage, _, _) = open_world_storage(corrupt_dir.path(), base_reg).expect("open");
+            storage.flush_and_shutdown().expect("shutdown");
+        }
+        let redb_path = corrupt_dir.path().join("world.redb");
+        let mut bytes = fs::read(&redb_path).unwrap();
+        bytes[0] ^= 0xFF;
+        bytes[16] ^= 0xFF;
+        fs::write(&redb_path, &bytes).unwrap();
+        assert!(open_world_storage(corrupt_dir.path(), base_reg).is_err());
+        assert_eq!(fs::read(&redb_path).unwrap(), bytes);
+
+        // 2. 旧版 chunks.log 目录必须拒绝打开，且绝不生成 world.redb 或破坏 chunks.log。
+        let legacy_dir = TempWorldDir::prepare().expect("temp legacy dir");
+        world::create_world_dir(legacy_dir.path(), "legacy-save", 77, base_reg).unwrap();
+        let world_sub = legacy_dir.path().join("legacy-save");
+        let legacy_bytes = b"VDRC_OLD_FORMAT".to_vec();
+        fs::write(world_sub.join("chunks.log"), &legacy_bytes).unwrap();
+        assert!(open_world_storage(&world_sub, base_reg).is_err());
+        assert!(!world_sub.join("world.redb").exists());
+        assert_eq!(
+            fs::read(world_sub.join("chunks.log")).unwrap(),
+            legacy_bytes
+        );
     }
 }

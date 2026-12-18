@@ -2558,4 +2558,56 @@ mod tests {
                 .is_empty()
         );
     }
+
+    #[test]
+    fn title_ui_marks_legacy_chunks_log_save_as_unsupported_unplayable_and_deletable() {
+        let guard = TempSavesGuard::new("legacy_ui");
+        let base_reg = Arc::clone(&BaseContentRegistry::default().0);
+        let legacy_dir = world::create_world_dir(&guard.0, "legacy-v0", 99, &base_reg).unwrap();
+        fs::write(legacy_dir.join("chunks.log"), b"VDRC_LEGACY").unwrap();
+
+        let (mut app, _) = setup_title_test_app(guard.0.clone());
+
+        {
+            let world = app.world_mut();
+            let worlds = &world.resource::<TitleState>().worlds;
+            assert_eq!(worlds.len(), 1);
+            assert!(!worlds[0].is_healthy());
+            let reason = worlds[0].fault_reason().expect("legacy fault reason");
+            assert!(reason.is_ascii() && reason.contains("Unsupported legacy"));
+
+            let mut text_q = world.query::<(&TitleTextSlot, &Text)>();
+            for (slot, text) in text_q.iter(world) {
+                assert!(text.0.is_ascii(), "Non-ASCII UI text: {:?}", text.0);
+                match *slot {
+                    TitleTextSlot::RowName(0) => assert_eq!(text.0, "[FAULT] legacy-v0"),
+                    TitleTextSlot::RowInfo(0) => {
+                        assert!(text.0.contains("Unsupported legacy"));
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut btn_q = world.query::<(&TitleButton, &Node, &Visibility)>();
+            for (btn, node, vis) in btn_q.iter(world) {
+                if btn.0 == TitleAction::PlayRow(0) {
+                    assert_eq!(node.display, Display::None);
+                    assert_eq!(*vis, Visibility::Hidden);
+                }
+            }
+        }
+
+        // Cannot play legacy save, and can cleanly delete it.
+        click_title(&mut app, TitleAction::PlayRow(0));
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Title
+        );
+        assert!(app.world().non_send::<StreamerHost>().streamer.is_none());
+
+        click_title(&mut app, TitleAction::DeleteRow(0));
+        click_title(&mut app, TitleAction::ConfirmDelete);
+        assert!(!legacy_dir.exists());
+        assert!(app.world().resource::<TitleState>().worlds.is_empty());
+    }
 }
