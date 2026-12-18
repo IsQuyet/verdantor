@@ -142,6 +142,7 @@ pub struct RenderTelemetry {
     pub inventory_hud_visible: AtomicBool,
     pub inventory_bench_active: AtomicBool,
     pub inventory_diag_active: AtomicBool,
+    pub gpu_geom_bytes_fresh: AtomicBool,
     pub mesh_inventory_passes: AtomicUsize,
     /// 最近一次提交给渲染提取的全局编辑序号（与具体区块网格版本解耦）。
     pub submitted_edit_seq: AtomicU64,
@@ -167,17 +168,44 @@ impl RenderTelemetry {
 
     #[inline]
     pub fn set_hud_inventory_active(&self, active: bool) {
-        self.inventory_hud_visible.store(active, Ordering::Relaxed);
+        let prev = self.inventory_hud_visible.swap(active, Ordering::Relaxed);
+        if prev && !active && !self.needs_mesh_inventory() {
+            self.gpu_geom_bytes_fresh.store(false, Ordering::Release);
+        }
     }
 
     #[inline]
     pub fn set_bench_inventory_active(&self, active: bool) {
-        self.inventory_bench_active.store(active, Ordering::Relaxed);
+        let prev = self.inventory_bench_active.swap(active, Ordering::Relaxed);
+        if prev && !active && !self.needs_mesh_inventory() {
+            self.gpu_geom_bytes_fresh.store(false, Ordering::Release);
+        }
     }
 
     #[inline]
     pub fn set_diag_inventory_active(&self, active: bool) {
-        self.inventory_diag_active.store(active, Ordering::Relaxed);
+        let prev = self.inventory_diag_active.swap(active, Ordering::Relaxed);
+        if prev && !active && !self.needs_mesh_inventory() {
+            self.gpu_geom_bytes_fresh.store(false, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn gpu_geom_bytes_is_fresh(&self) -> bool {
+        self.gpu_geom_bytes_fresh.load(Ordering::Acquire)
+    }
+
+    /// 统一读取当前地形 GPU 几何字节数：仅当渲染线程已完成有效盘点时使用 `gpu_geom_bytes`，
+    /// 否则回退至 O(1) 的 `WorldSyncState::resident_gpu_bytes()`（含 `installed + superseded + gpu_lru`）。
+    #[inline]
+    #[must_use]
+    pub fn effective_gpu_geom_bytes(&self, sync: &WorldSyncState) -> usize {
+        if self.gpu_geom_bytes_is_fresh() {
+            self.gpu_geom_bytes.load(Ordering::Relaxed)
+        } else {
+            sync.resident_gpu_bytes()
+        }
     }
 
     #[cfg(test)]
@@ -474,6 +502,7 @@ pub struct WorldSyncState {
     pub total_input_vertices: usize,
     pub total_output_vertices: usize,
     pub total_triangles: usize,
+    total_gpu_bytes: usize,
     pub chunks_installed_total: u64,
     pub chunks_unloaded_total: u64,
     pub gpu_lru_restores_total: u64,
@@ -612,6 +641,7 @@ impl WorldSyncState {
             total_input_vertices: 0,
             total_output_vertices: 0,
             total_triangles: 0,
+            total_gpu_bytes: 0,
             chunks_installed_total: 0,
             chunks_unloaded_total: 0,
             gpu_lru_restores_total: 0,
@@ -679,14 +709,30 @@ impl WorldSyncState {
         self.last_stats.mesh_cache_bytes
     }
 
-    /// 按需从已安装与待淘汰地形块汇总 GPU 几何字节数（仅在诊断快照或按需消费者请求时调用）。
+    /// O(1) 返回全部驻留地形网格的 GPU 几何字节数（`installed` + `superseded` + `gpu_lru`）。
+    #[inline]
     #[must_use]
-    pub fn installed_gpu_bytes(&self) -> usize {
-        self.installed
-            .values()
-            .chain(self.superseded.values())
-            .map(|chunk| chunk.gpu_bytes)
-            .sum()
+    pub fn resident_gpu_bytes(&self) -> usize {
+        self.total_gpu_bytes + self.gpu_lru.total_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_test_installed_bytes(&mut self, coord: LodCoord, gpu_bytes: usize) {
+        self.installed.insert(
+            coord,
+            InstalledChunk {
+                entity: Entity::PLACEHOLDER,
+                mesh: Handle::default(),
+                source_geom: Weak::new(),
+                input_vertices: 0,
+                output_vertices: 0,
+                triangles: 0,
+                gpu_bytes,
+                casts_shadow: true,
+            },
+        );
+        self.total_gpu_bytes += gpu_bytes;
+        self.installed_by_level[coord.level as usize] += 1;
     }
 
     pub fn is_settled(&self) -> bool {
@@ -755,6 +801,7 @@ impl WorldSyncState {
         self.total_input_vertices = 0;
         self.total_output_vertices = 0;
         self.total_triangles = 0;
+        self.total_gpu_bytes = 0;
         self.chunks_installed_total = 0;
         self.chunks_unloaded_total = 0;
         self.gpu_lru_restores_total = 0;
@@ -1572,6 +1619,7 @@ impl WorldSyncState {
         self.total_input_vertices += stats.input_vertices;
         self.total_output_vertices += stats.output_vertices;
         self.total_triangles += stats.triangle_count;
+        self.total_gpu_bytes += stats.gpu_bytes;
         self.installed_by_level[level as usize] += 1;
     }
 
@@ -1579,6 +1627,7 @@ impl WorldSyncState {
         self.total_input_vertices += chunk.input_vertices;
         self.total_output_vertices += chunk.output_vertices;
         self.total_triangles += chunk.triangles;
+        self.total_gpu_bytes += chunk.gpu_bytes;
         self.installed_by_level[level as usize] += 1;
     }
 
@@ -1815,6 +1864,7 @@ impl WorldSyncState {
         self.total_input_vertices -= prev.input_vertices;
         self.total_output_vertices -= prev.output_vertices;
         self.total_triangles -= prev.triangles;
+        self.total_gpu_bytes -= prev.gpu_bytes;
         self.installed_by_level[coord.level as usize] -= 1;
     }
 
@@ -2078,6 +2128,11 @@ fn extract_terrain_meshes(
     extracted.meshes.clear();
     if collect_inventory {
         extracted.meshes.extend(query.iter().map(|m| m.0.id()));
+    } else {
+        telemetry
+            .0
+            .gpu_geom_bytes_fresh
+            .store(false, Ordering::Release);
     }
     extracted.edit_seq = telemetry.0.submitted_edit_seq.load(Ordering::Acquire);
     extracted.frame_seq = main_timer
@@ -2179,8 +2234,17 @@ fn collect_render_metrics(
             .store(geom_bytes, Ordering::Relaxed);
         telemetry
             .0
+            .gpu_geom_bytes_fresh
+            .store(true, Ordering::Release);
+        telemetry
+            .0
             .mesh_inventory_passes
             .fetch_add(1, Ordering::Relaxed);
+    } else {
+        telemetry
+            .0
+            .gpu_geom_bytes_fresh
+            .store(false, Ordering::Release);
     }
 
     if let Some(opaque_phases) = phases.opaque_phases {
@@ -2854,12 +2918,15 @@ mod tests {
         step_ecs(&mut world, &mut sync, &mat);
         let orig_entity = sync.installed[&coord].entity;
         assert_eq!(sync.visible_mesh_count(), 1);
+        let packed_bytes = sync.installed[&coord].gpu_bytes;
+        assert_eq!(sync.resident_gpu_bytes(), packed_bytes);
 
-        // 卸载时上游仍持有强引用 -> 隐藏泊入 GPU LRU，不销毁实体与网格。
+        // 卸载时上游仍持有强引用 -> 隐藏泊入 GPU LRU，不销毁实体与网格；resident_gpu_bytes 必须仍计入。
         sync.apply_world_event(WorldEvent::MeshUnloaded(coord));
         step_ecs(&mut world, &mut sync, &mat);
         assert_eq!(sync.visible_mesh_count(), 0);
         assert_eq!(sync.gpu_lru.entries.len(), 1);
+        assert_eq!(sync.resident_gpu_bytes(), packed_bytes);
         assert_eq!(
             *world.entity(orig_entity).get::<Visibility>().unwrap(),
             Visibility::Hidden
@@ -3094,7 +3161,47 @@ mod tests {
             },
         );
         step_ecs(&mut main_world, &mut sync, &mat);
-        assert_eq!(sync.installed_gpu_bytes(), expected_gpu_bytes);
+        assert_eq!(sync.resident_gpu_bytes(), expected_gpu_bytes);
+
+        // 再安装一块进入 superseded 与一块泊入 gpu_lru：resident_gpu_bytes 必须严格覆盖三类驻留网格。
+        let sup_coord = LodCoord::new(1, ChunkCoord::new(1, 0, 0));
+        let sup_packed = sample_packed();
+        let sup_bytes = sup_packed.stats.gpu_bytes;
+        sync.insert_pending_install(
+            sup_coord,
+            PendingInstallItem::Fresh {
+                packed: Box::new(sup_packed),
+                source_geom: Weak::new(),
+            },
+        );
+        step_ecs(&mut main_world, &mut sync, &mat);
+        sync.apply_world_event(WorldEvent::MeshReady {
+            coord: LodCoord::l0(ChunkCoord::new(2, 0, 0)),
+            geometry: sample_geometry(),
+        });
+        sync.apply_world_event(WorldEvent::MeshUnloaded(sup_coord));
+        assert_eq!(sync.superseded_count(), 1);
+
+        let lru_coord = LodCoord::new(1, ChunkCoord::new(-1, 0, 0));
+        let lru_arc = sample_geometry();
+        let mut scratch = MeshPackScratch::default();
+        let lru_packed = pack_terrain_mesh(&lru_arc, &mut scratch).unwrap();
+        let lru_bytes = lru_packed.stats.gpu_bytes;
+        sync.insert_in_flight_pack(lru_coord, 99);
+        sync.apply_pack_done(PackDone {
+            coord: lru_coord,
+            ticket: 99,
+            packed: Some(lru_packed),
+            source_geom: Arc::downgrade(&lru_arc),
+        });
+        step_ecs(&mut main_world, &mut sync, &mat);
+        sync.apply_world_event(WorldEvent::MeshUnloaded(lru_coord));
+        step_ecs(&mut main_world, &mut sync, &mat);
+        assert_eq!(sync.gpu_lru.entries.len(), 1);
+        assert_eq!(
+            sync.resident_gpu_bytes(),
+            expected_gpu_bytes + sup_bytes + lru_bytes
+        );
 
         let telemetry = Arc::new(RenderTelemetry::default());
         let mut mw = MainWorld::default();
@@ -3110,38 +3217,44 @@ mod tests {
         let mut render_sched = Render::base_schedule();
         render_sched.add_systems(collect_render_metrics);
 
-        // 1. 无活跃消费者（HUD 隐藏 + 非基准 + 非录制）：连续多帧执行零次全量地形网格盘点遍历。
+        // 1. 无活跃消费者（HUD 隐藏 + 非基准 + 非录制）：连续多帧执行零次全量地形网格盘点遍历，且 fresh 为 false。
         for _ in 0..5 {
             extract_sched.run(&mut render_world);
             render_sched.run(&mut render_world);
             let extracted = render_world.resource::<ExtractedTerrainMeshes>();
             assert!(!extracted.collect_inventory);
             assert!(extracted.meshes.is_empty());
+            assert!(!telemetry.gpu_geom_bytes_is_fresh());
         }
         assert_eq!(telemetry.mesh_inventory_passes(), 0);
 
-        // 2. HUD 打开或基准激活时：按需执行地形网格提取并记录盘点次数。
+        // 2. HUD 打开时：按需执行地形网格提取并置位 gpu_geom_bytes_fresh=true。
         telemetry.set_hud_inventory_active(true);
         extract_sched.run(&mut render_world);
         render_sched.run(&mut render_world);
         {
             let extracted = render_world.resource::<ExtractedTerrainMeshes>();
             assert!(extracted.collect_inventory);
-            assert_eq!(extracted.meshes.len(), 1);
+            assert_eq!(extracted.meshes.len(), 3);
         }
         assert_eq!(telemetry.mesh_inventory_passes(), 1);
+        assert!(telemetry.gpu_geom_bytes_is_fresh());
 
-        // 3. HUD 再次隐藏、且开启基准消费者时继续按需盘点；基准结束后停止盘点。
+        // 3. HUD 再次隐藏：立即使 gpu_geom_bytes_fresh=false，开启基准继续盘点，基准结束后停止盘点并清 fresh。
         telemetry.set_hud_inventory_active(false);
+        assert!(!telemetry.gpu_geom_bytes_is_fresh());
         telemetry.set_bench_inventory_active(true);
         extract_sched.run(&mut render_world);
         render_sched.run(&mut render_world);
         assert_eq!(telemetry.mesh_inventory_passes(), 2);
+        assert!(telemetry.gpu_geom_bytes_is_fresh());
 
         telemetry.set_bench_inventory_active(false);
+        assert!(!telemetry.gpu_geom_bytes_is_fresh());
         extract_sched.run(&mut render_world);
         render_sched.run(&mut render_world);
         assert_eq!(telemetry.mesh_inventory_passes(), 2);
+        assert!(!telemetry.gpu_geom_bytes_is_fresh());
         assert!(
             render_world
                 .resource::<ExtractedTerrainMeshes>()

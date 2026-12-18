@@ -973,11 +973,7 @@ fn update_hud(
         .as_deref()
         .map_or((win_w, win_h), |p| scaled_3d_size((win_w, win_h), p.scale));
     let mib = stats.total_chunk_bytes as f64 / (1024.0 * 1024.0);
-    let gpu_geom_bytes = if render.gpu_geom_bytes > 0 || sources.sync.visible_mesh_count() == 0 {
-        render.gpu_geom_bytes
-    } else {
-        sources.sync.installed_gpu_bytes()
-    };
+    let gpu_geom_bytes = sources.telemetry.0.effective_gpu_geom_bytes(&sources.sync);
     let gpu_geom_mib = gpu_geom_bytes as f64 / (1024.0 * 1024.0);
     let pbr_vram_mib = sources
         .pbr_stats
@@ -1332,5 +1328,84 @@ mod tests {
         for text in [&n_play, &m_play, &n_live, &m_live, &n_eco, &m_eco] {
             assert!(text.is_ascii());
         }
+    }
+
+    #[test]
+    fn hud_reopen_first_frame_reads_resident_bytes_until_render_refreshes() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use voxel::ChunkCoord;
+        use world::ContentRegistry;
+
+        let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+        // 模拟隐藏前遗留的旧正值（1 MiB），但当前已过时（fresh=false）。
+        telemetry
+            .gpu_geom_bytes
+            .store(1024 * 1024, Ordering::Relaxed);
+
+        let mut sync = WorldSyncState::new(false);
+        sync.seed_test_installed_bytes(
+            world::LodCoord::l0(ChunkCoord::new(0, 0, 0)),
+            4 * 1024 * 1024,
+        );
+
+        let mut app = App::new();
+        app.insert_resource(Time::<Real>::default())
+            .insert_resource(Time::<()>::default())
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ViewConfig>()
+            .insert_resource(CameraState::new(false))
+            .insert_resource(PlayerState::default())
+            .insert_resource(EditState::from_registry(Arc::new(
+                ContentRegistry::builtin_core().clone(),
+            )))
+            .insert_resource(sync)
+            .insert_resource(SharedRenderTelemetry(Arc::clone(&telemetry)))
+            .add_plugins(HudPlugin { enabled: false });
+        app.world_mut().spawn((FlyCamera, Transform::default()));
+        app.update();
+        assert!(!telemetry.needs_mesh_inventory());
+
+        // 按 F3 重开 HUD 首帧（渲染线程尚未完成新盘点）：必须立即显示 4 MiB 驻留值而非旧正值 1 MiB。
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F3);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        assert!(telemetry.needs_mesh_inventory());
+        assert!(!telemetry.gpu_geom_bytes_is_fresh());
+
+        let vram_text = |app: &mut App| -> String {
+            let world = app.world_mut();
+            let mut q = world.query::<(&HudField, &Text)>();
+            q.iter(world)
+                .find(|(f, _)| **f == HudField::MemVram)
+                .map(|(_, t)| t.0.clone())
+                .unwrap()
+        };
+        assert_eq!(vram_text(&mut app), "4 + 0 MiB");
+
+        // 渲染线程完成新盘点并置位 gpu_geom_bytes_fresh=true 后，后续刷新切回渲染实测值 6 MiB。
+        telemetry
+            .gpu_geom_bytes
+            .store(6 * 1024 * 1024, Ordering::Relaxed);
+        telemetry
+            .gpu_geom_bytes_fresh
+            .store(true, Ordering::Release);
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(200));
+        app.update();
+        assert_eq!(vram_text(&mut app), "6 + 0 MiB");
+
+        // 再次按 F3 隐藏 HUD：fresh 标记立即失效，避免未来误读旧值。
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F3);
+        app.update();
+        assert!(!telemetry.needs_mesh_inventory());
+        assert!(!telemetry.gpu_geom_bytes_is_fresh());
     }
 }
