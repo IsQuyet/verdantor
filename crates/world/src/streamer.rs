@@ -3492,7 +3492,7 @@ mod tests {
         );
 
         let storage = Arc::new(WorldStorage::open(&dir.0, 0).unwrap());
-        let mut streamer = WorldStreamer::with_storage(generator, m1_config(16, 0), storage);
+        let mut streamer = WorldStreamer::with_storage(generator, m1_config(1, 0), storage);
         streamer.update_focus(good_coord, 1);
         streamer.pending_gen.clear();
         streamer.in_flight_gen.clear();
