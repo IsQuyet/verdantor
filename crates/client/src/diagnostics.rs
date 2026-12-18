@@ -145,6 +145,21 @@ impl MainCpuFrameTimer {
         self.current_seq
     }
 
+    #[inline]
+    pub(crate) const fn last_interval_ms(&self) -> Option<f32> {
+        self.last_interval_ms
+    }
+
+    #[inline]
+    pub(crate) const fn last_completed_seq(&self) -> Option<u64> {
+        self.last_completed_seq
+    }
+
+    #[inline]
+    pub(crate) const fn last_completed_ms(&self) -> f32 {
+        self.last_completed_ms
+    }
+
     #[cfg(test)]
     pub(crate) fn rewind_prev_first(&mut self, delta: Duration) {
         if let Some(prev) = self.prev_first_at {
@@ -619,6 +634,22 @@ impl FrameDiagnostics {
             }
         }
         out
+    }
+
+    /// 返回 `[start_seq..=end_seq]` 区间内已记录的高耗时尖刺事件只读切片。
+    #[must_use]
+    pub(crate) fn spikes_in_seq_range(
+        &self,
+        start_seq: Option<u64>,
+        end_seq: Option<u64>,
+    ) -> Vec<SpikeEvent> {
+        self.recent_spikes()
+            .into_iter()
+            .filter(|ev| {
+                start_seq.is_none_or(|s| ev.frame_index >= s)
+                    && end_seq.is_none_or(|e| ev.frame_index <= e)
+            })
+            .collect()
     }
 
     pub fn set_toast(&mut self, msg: String, now: Duration) {
