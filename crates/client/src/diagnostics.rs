@@ -96,6 +96,12 @@ pub(crate) fn parse_repro_pose_arg(raw: &str) -> Result<ReproPose, String> {
 /// - `sample_frame_diagnostics` 在 `ClientStep::Edit` 后、`ClientStep::Hud` 前读取 `last_completed_seq` 对应的 `First->First` 间隔与 `main_cpu_ms`（规避 `TimeSender` 2 槽 FIFO 滞后错位与 `Time<Virtual>` 250ms 截断），
 ///   并排空 `RenderCpuRing` 按 `frame_seq` 异步回填 `TraceRow` / `SpikeEvent` / `F9` 缓冲（先回填再检查 `F9` 满容自动落盘）；
 /// - `gpu_pass_ms` 仅在开启 `profile-tracy` 时采集自异步独立到达的硬件 GPU Pass 时间戳批次（不强绑定 1:1 帧序号），默认构建完全跳过扫描。
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DiagnosticStep {
+    Sample,
+    RecordFrameEnd,
+}
+
 pub struct DiagnosticsPlugin;
 
 impl Plugin for DiagnosticsPlugin {
@@ -112,11 +118,14 @@ impl Plugin for DiagnosticsPlugin {
             .init_resource::<MainCpuFrameTimer>()
             .init_resource::<DebugViewMode>()
             .add_systems(First, mark_main_cpu_start)
-            .add_systems(Last, record_main_cpu_end)
+            .add_systems(
+                Last,
+                record_main_cpu_end.in_set(DiagnosticStep::RecordFrameEnd),
+            )
             .add_systems(
                 Update,
                 (
-                    sample_frame_diagnostics,
+                    sample_frame_diagnostics.in_set(DiagnosticStep::Sample),
                     handle_debug_hotkeys,
                     sync_debug_view_shader,
                     draw_chunk_bounds_gizmos
