@@ -637,6 +637,9 @@ struct PhaseSampleAccum {
     end_seq: Option<u64>,
     install_start: u64,
     unload_start: u64,
+    last_move_installed_total: u64,
+    last_move_unloaded_total: u64,
+    last_move_pipeline: Option<PipelineEndSnapshot>,
     accum_wall_ms: f64,
     tail_partial_ms: Option<f64>,
     accum_installed: u64,
@@ -659,6 +662,9 @@ impl Default for PhaseSampleAccum {
             end_seq: None,
             install_start: 0,
             unload_start: 0,
+            last_move_installed_total: 0,
+            last_move_unloaded_total: 0,
+            last_move_pipeline: None,
             accum_wall_ms: 0.0,
             tail_partial_ms: None,
             accum_installed: 0,
@@ -678,10 +684,37 @@ impl PhaseSampleAccum {
         self.end_ns = Some(now_ns);
         self.install_start = sync.chunks_installed_total;
         self.unload_start = sync.chunks_unloaded_total;
+        self.last_move_installed_total = sync.chunks_installed_total;
+        self.last_move_unloaded_total = sync.chunks_unloaded_total;
+        self.last_move_pipeline = Some(PipelineEndSnapshot::capture(sync));
         self.window_open = true;
     }
 
     fn close_window(&mut self, now_ns: u64, frame_seq: u64, sync: &WorldSyncState) {
+        self.close_window_with_snapshot(
+            now_ns,
+            frame_seq,
+            sync.chunks_installed_total,
+            sync.chunks_unloaded_total,
+            PipelineEndSnapshot::capture(sync),
+        );
+    }
+
+    fn close_window_at_last_move(&mut self, now_ns: u64, frame_seq: u64) {
+        let installed = self.last_move_installed_total;
+        let unloaded = self.last_move_unloaded_total;
+        let pipeline = self.last_move_pipeline.clone().unwrap_or_default();
+        self.close_window_with_snapshot(now_ns, frame_seq, installed, unloaded, pipeline);
+    }
+
+    fn close_window_with_snapshot(
+        &mut self,
+        now_ns: u64,
+        frame_seq: u64,
+        installed_total: u64,
+        unloaded_total: u64,
+        pipeline: PipelineEndSnapshot,
+    ) {
         if !self.window_open {
             return;
         }
@@ -691,15 +724,16 @@ impl PhaseSampleAccum {
         }
         self.end_ns = Some(now_ns);
         self.end_seq = Some(frame_seq);
-        self.accum_installed += sync
-            .chunks_installed_total
-            .saturating_sub(self.install_start);
-        self.accum_unloaded += sync.chunks_unloaded_total.saturating_sub(self.unload_start);
-        self.end_pipeline = PipelineEndSnapshot::capture(sync);
+        self.accum_installed += installed_total.saturating_sub(self.install_start);
+        self.accum_unloaded += unloaded_total.saturating_sub(self.unload_start);
+        self.end_pipeline = pipeline;
     }
 
-    fn record_sample(&mut self, frame_seq: u64, now_ns: u64, ms: f64) {
+    fn record_sample(&mut self, frame_seq: u64, now_ns: u64, ms: f64, sync: &WorldSyncState) {
         self.start_seq.get_or_insert(frame_seq);
+        self.last_move_installed_total = sync.chunks_installed_total;
+        self.last_move_unloaded_total = sync.chunks_unloaded_total;
+        self.last_move_pipeline = Some(PipelineEndSnapshot::capture(sync));
         self.ms.push(ms);
         self.seqs.push((frame_seq, now_ns, ms));
     }
@@ -794,6 +828,7 @@ struct BenchRunner {
     moving_closed_this_frame: bool,
     dest_target_render_seq: u64,
     dest_wait_started_ns: Option<u64>,
+    destination_acked_opaque_batches: Option<usize>,
     render_ack_timeout_detail: Option<String>,
     dest_settled_moves: usize,
     cold: ColdLoadReport,
@@ -847,6 +882,7 @@ impl BenchRunner {
             moving_closed_this_frame: false,
             dest_target_render_seq: 0,
             dest_wait_started_ns: None,
+            destination_acked_opaque_batches: None,
             render_ack_timeout_detail: None,
             dest_settled_moves: 0,
             cold: ColdLoadReport::default(),
@@ -1067,7 +1103,7 @@ fn step_benchmark_move(
                 .phase_last_sample_ns
                 .map_or(0.0, |prev| now_ns.saturating_sub(prev) as f64 / 1_000_000.0);
             runner.phase_last_sample_ns = Some(now_ns);
-            runner.steady.record_sample(diag_seq, now_ns, dt_ms);
+            runner.steady.record_sample(diag_seq, now_ns, dt_ms, &sync);
             let pos_m = cam_state.world_meters(camera.translation);
             let sample = build_raw_sample(
                 "steady",
@@ -1118,7 +1154,7 @@ fn step_benchmark_move(
 
             let target_dist = moving_target_distance(view_config.lod_max);
             let overshoot = (runner.lap_distance_m - target_dist).max(0.0);
-            runner.moving.record_sample(diag_seq, now_ns, dt_ms);
+            runner.moving.record_sample(diag_seq, now_ns, dt_ms, &sync);
             let pos_m = cam_state.world_meters(camera.translation);
             let sample = build_raw_sample(
                 "moving",
@@ -1346,6 +1382,11 @@ fn step_benchmark(
                 .map_or(0.0, |s| now_ns.saturating_sub(s) as f64 / 1_000_000_000.0);
 
             if runner.dest_settled_moves >= 1 && render_acked {
+                runner.destination_acked_opaque_batches =
+                    Some(match runner.destination_acked_opaque_batches {
+                        Some(0) => 0,
+                        _ => render.main_opaque_batches,
+                    });
                 let close_ns = runner.moving.end_ns.unwrap_or(now_ns);
                 let need_more_laps = runner.config.profile == BenchProfile::Formal
                     && runner.moving.ms.len() < runner.config.min_formal_samples
@@ -1460,7 +1501,7 @@ fn handle_bench_early_exit(
 /// 超时或提前退出时，严格保持已完成帧序号单调不重复、不推进未呈现位移，并将帧内残余时长单独记入 `tail_partial_ms`。
 fn settle_active_phase_tail(
     runner: &mut BenchRunner,
-    sync: &WorldSyncState,
+    _sync: &WorldSyncState,
     render: &RenderSnapshot,
     now_ns: u64,
 ) {
@@ -1471,14 +1512,14 @@ fn settle_active_phase_tail(
             let tail_ms = now_ns.saturating_sub(close_ns) as f64 / 1_000_000.0;
             runner.steady.record_tail_partial(tail_ms);
             runner.steady.record_render_stats(render);
-            runner.steady.close_window(close_ns, diag_seq, sync);
+            runner.steady.close_window_at_last_move(close_ns, diag_seq);
         }
         BenchPhase::MovingMeasure => {
             let close_ns = runner.phase_last_sample_ns.unwrap_or(now_ns);
             let tail_ms = now_ns.saturating_sub(close_ns) as f64 / 1_000_000.0;
             runner.moving.record_tail_partial(tail_ms);
             runner.moving.record_render_stats(render);
-            runner.moving.close_window(close_ns, diag_seq, sync);
+            runner.moving.close_window_at_last_move(close_ns, diag_seq);
         }
         BenchPhase::SettlingDestination
         | BenchPhase::ColdLoad
@@ -1561,14 +1602,14 @@ fn finalize_and_emit(
         }
         runner
             .steady
-            .close_window(close_ns, runner.current_diag_seq, sync);
+            .close_window_at_last_move(close_ns, runner.current_diag_seq);
     } else if runner.phase == BenchPhase::MovingMeasure {
         if let Some(last) = runner.last_render.clone() {
             runner.moving.record_render_stats(&last);
         }
         runner
             .moving
-            .close_window(close_ns, runner.current_diag_seq, sync);
+            .close_window_at_last_move(close_ns, runner.current_diag_seq);
     }
 
     let mut report = build_report(
@@ -1945,15 +1986,19 @@ fn evaluate_correctness(
         && steady.main_opaque_batches_max > 0
         && steady.main_opaque_batches_latest.unwrap_or(0) > 0
         && moving.base.main_opaque_batches_max > 0
-        && moving.base.main_opaque_batches_latest.unwrap_or(0) > 0;
+        && moving.base.main_opaque_batches_latest.unwrap_or(0) > 0
+        && runner
+            .destination_acked_opaque_batches
+            .is_none_or(|b| b > 0);
     if !render_batches_observed {
         issues.push(format!(
-            "missing opaque render batches across phases (cold={}, steady_max={}, steady_latest={:?}, moving_max={}, moving_latest={:?})",
+            "missing opaque render batches across phases (cold={}, steady_max={}, steady_latest={:?}, moving_max={}, moving_latest={:?}, dest_acked={:?})",
             runner.cold.main_opaque_batches,
             steady.main_opaque_batches_max,
             steady.main_opaque_batches_latest,
             moving.base.main_opaque_batches_max,
-            moving.base.main_opaque_batches_latest
+            moving.base.main_opaque_batches_latest,
+            runner.destination_acked_opaque_batches
         ));
     }
 
@@ -2018,14 +2063,17 @@ fn evaluate_validity(
     }
 
     match termination {
-        TerminationStatus::ControlledTimeout => push(
-            &mut reasons,
-            "controlled_timeout",
-            format!(
-                "exceeded wall-clock timeout {:.1}s",
-                runner.config.timeout_secs
-            ),
-        ),
+        TerminationStatus::ControlledTimeout if runner.render_ack_timeout_detail.is_none() => {
+            push(
+                &mut reasons,
+                "controlled_timeout",
+                format!(
+                    "exceeded wall-clock timeout {:.1}s",
+                    runner.config.timeout_secs
+                ),
+            );
+        }
+        TerminationStatus::ControlledTimeout => {}
         TerminationStatus::EarlyExit => push(
             &mut reasons,
             "early_exit",
@@ -3489,6 +3537,7 @@ mod tests {
             inject_dest_stall: bool,
             stream_install_on_dest: bool,
             inject_moving_timeout: bool,
+            stream_before_timeout_done: bool,
         }
 
         fn inject_post_move_boundaries(
@@ -3526,7 +3575,7 @@ mod tests {
         }
 
         fn simulate_stream_after_move(
-            state: Res<BoundaryInjectState>,
+            mut state: ResMut<BoundaryInjectState>,
             runner: Res<BenchRunner>,
             mut sync: ResMut<WorldSyncState>,
         ) {
@@ -3538,6 +3587,17 @@ mod tests {
                 // 绝不得混入已于 Move 边界结算的 moving 阶段统计中。
                 sync.chunks_installed_total += 2;
                 sync.chunks_unloaded_total += 1;
+            }
+            if state.inject_moving_timeout
+                && runner.phase == BenchPhase::MovingMeasure
+                && runner.lap_distance_m >= 80.0
+                && !state.stream_before_timeout_done
+            {
+                // 模拟超时当帧 Move 之后、Last 之前 ClientStep::Stream 新增安装/卸载：
+                // 超时结算必须沿用末次 Move 边界快照，严禁被后续 Stream 污染。
+                sync.chunks_installed_total += 4;
+                sync.chunks_unloaded_total += 2;
+                state.stream_before_timeout_done = true;
             }
         }
 
@@ -3668,14 +3728,16 @@ mod tests {
                 inject_moving_timeout: true,
                 ..Default::default()
             })
-            .add_systems(Update, inject_post_move_boundaries.in_set(ClientStep::Edit));
+            .add_systems(
+                Update,
+                (
+                    simulate_stream_after_move.in_set(ClientStep::Stream),
+                    inject_post_move_boundaries.in_set(ClientStep::Edit),
+                ),
+            );
         run_until_done(&mut app_to, dt_60, 400);
-        assert!(
-            !app_to
-                .world()
-                .resource::<BoundaryInjectState>()
-                .inject_moving_timeout
-        );
+        let to_state = app_to.world().resource::<BoundaryInjectState>();
+        assert!(!to_state.inject_moving_timeout && to_state.stream_before_timeout_done);
         let out_to = outcome_to.lock().unwrap().take().expect("timeout outcome");
         assert_eq!(out_to.termination, TerminationStatus::ControlledTimeout);
         let r_to = app_to.world().resource::<BenchRunner>();
@@ -3695,9 +3757,37 @@ mod tests {
                 .all(|w| w[1].frame_seq > w[0].frame_seq)
         );
         assert!(r_to.lap_distance_m < 128.0);
+        let last_moving_to = r_to
+            .raw_samples
+            .iter()
+            .rfind(|s| s.phase == "moving")
+            .expect("last moving row on timeout");
         let parsed_to: toml::Value =
             toml::from_str(&fs::read_to_string(&to_path).unwrap()).unwrap();
         assert!(!parsed_to["moving"]["completed_route"].as_bool().unwrap());
+        assert_eq!(
+            parsed_to["moving"]["base"]["chunks_installed"]
+                .as_integer()
+                .unwrap() as u64,
+            last_moving_to
+                .installed_total
+                .saturating_sub(r_to.moving.install_start)
+        );
+        assert_eq!(
+            parsed_to["moving"]["base"]["chunks_unloaded"]
+                .as_integer()
+                .unwrap() as u64,
+            last_moving_to
+                .unloaded_total
+                .saturating_sub(r_to.moving.unload_start)
+        );
+        assert!(
+            app_to
+                .world()
+                .resource::<WorldSyncState>()
+                .chunks_installed_total
+                > last_moving_to.installed_total
+        );
         assert!(
             parsed_to["moving"]["base"]["tail_partial_ms"]
                 .as_float()
@@ -3857,6 +3947,63 @@ mod tests {
             out_ack_to
                 .failure_codes
                 .contains(&"render_ack_timeout".to_owned())
+        );
+        assert!(
+            !out_ack_to
+                .failure_codes
+                .contains(&"controlled_timeout".to_owned())
+        );
+
+        // 冲线前保持正批次，但在推送终点渲染回签时 main_opaque_batches 跌为 0 -> 必须判 correctness_failure。
+        let zero_ack_path = dir.0.join("zero_ack_batches.toml");
+        let outcome_zero_ack = Arc::new(Mutex::new(None));
+        let mut opts_zero_ack = BenchHarnessOpts::default();
+        opts_zero_ack.config.warmup_frames = 3;
+        opts_zero_ack.config.steady_secs = 0.05;
+        opts_zero_ack.config.min_formal_samples = 10;
+        opts_zero_ack.config.write_artifacts = true;
+        opts_zero_ack.config.output_path = Some(zero_ack_path.clone());
+        let mut app_zero_ack =
+            build_headless_bench_app(opts_zero_ack, Arc::clone(&outcome_zero_ack));
+        app_zero_ack
+            .world_mut()
+            .resource_mut::<BenchRunner>()
+            .test_require_render_ack = true;
+        let mut pushed_zero_ack = false;
+        for _ in 0..800 {
+            let phase = app_zero_ack.world().resource::<BenchRunner>().phase;
+            if phase == BenchPhase::Done {
+                break;
+            }
+            if phase == BenchPhase::SettlingDestination && !pushed_zero_ack {
+                pushed_zero_ack = true;
+                step_app_with_dt(&mut app_zero_ack, dt_60);
+                let target_seq = app_zero_ack
+                    .world()
+                    .resource::<BenchRunner>()
+                    .dest_target_render_seq;
+                let telemetry = &app_zero_ack.world().resource::<SharedRenderTelemetry>().0;
+                telemetry.main_opaque_batches.store(0, Ordering::Release);
+                telemetry.push_render_cpu_sample(target_seq, 3_500_000);
+            }
+            step_app_with_dt(&mut app_zero_ack, dt_60);
+        }
+        assert!(pushed_zero_ack);
+        let out_zero_ack = outcome_zero_ack.lock().unwrap().take().unwrap();
+        assert!(!out_zero_ack.is_valid);
+        assert!(!out_zero_ack.exit_success);
+        assert!(
+            out_zero_ack
+                .failure_codes
+                .contains(&"correctness_failure".to_owned())
+        );
+        let parsed_zero: toml::Value =
+            toml::from_str(&fs::read_to_string(&zero_ack_path).unwrap()).unwrap();
+        assert!(!parsed_zero["correctness"]["passed"].as_bool().unwrap());
+        assert!(
+            !parsed_zero["correctness"]["render_batches_observed"]
+                .as_bool()
+                .unwrap()
         );
     }
 
