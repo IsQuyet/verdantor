@@ -13,6 +13,7 @@ publish = false
 bevy = { version = "=0.20.0", default-features = false, features = ["async_executor", "bevy_anti_alias", "bevy_gizmos", "bevy_gizmos_render", "bevy_pbr", "bevy_post_process", "bevy_winit", "bevy_log", "bevy_text", "bevy_ui", "bevy_ui_render", "default_font", "multi_threaded", "keyboard", "mouse", "smaa_luts", "x11", "zstd_rust"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 rayon = "1.12"
+redb = "5.0"
 serde = { version = "1.0", features = ["derive"] }
 thread-priority = "3.1"
 toml = "1.2"
