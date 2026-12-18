@@ -642,7 +642,7 @@ impl LodTree {
     }
 }
 
-const TRANSITION_FACE_DIRS: [(TransitionFace, [i64; 3]); 6] = [
+pub(crate) const TRANSITION_FACE_DIRS: [(TransitionFace, [i64; 3]); 6] = [
     (TransitionFace::NegX, [-1, 0, 0]),
     (TransitionFace::PosX, [1, 0, 0]),
     (TransitionFace::NegY, [0, -1, 0]),

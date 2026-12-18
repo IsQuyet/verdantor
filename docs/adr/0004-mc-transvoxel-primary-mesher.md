@@ -21,4 +21,4 @@
 
 - **`contact_solid` 极端交界顶点膨胀**：在高频棋盘格硬块斜切自然坡的 `contact_solid` 极端场景下，MC 三角化使顶点增至 `6,101`（`+85.2%` vs C0 `3,294`）、三角形增至 `3,262`（`+45.0%` vs `2,250`）、`gpu_est` 增至 `162.1 KiB`（`+79.3%` vs `90.4 KiB`）、耗时 `1,026.00 us` vs `842.20 us`；真实混合建筑 `mixed_house` 仅增加 `+5.6%` 顶点数（`3,140` vs `2,974`），后续需结合 2K 世界实机显存与主通道顶点数持续观测。
 - **动态 `TransitionFaceMask` 重构网与缓存隔离**：粗块（`level > 0`）必须维护严格 2:1 平衡八叉树并依据 6 邻域细块状态计算 `TransitionSpec { faces, neighbor_faces }`；当视野移动导致 `TransitionSpec` 变化时，受影响的粗边界块需触发异步重构网，且 `MeshLruCache` 必须将规范化后的 `TransitionSpec` 纳入缓存键，防止错掩码旧网格回放产生接缝。
-- **角点相位对齐与跨尺度打包精度**：`worldgen.rs` 与 `lod_overlay.rs` 的粗采样点必须统一至与 L0 共享角点（`sample_offset = 0`, `half_voxel = 0.5`）以消除半格偏差；此外 `crates/client/src/mesh_pack.rs` 的 16-bit 局部坐标量化在 `2x` 粗细尺度跳变处存在约 `~0.267 mm` 舍入微差，目前远低于像素级可见阈值，暂维持现有打包格式并在 2K 实测中观察。
+- **角点相位对齐与跨尺度打包精度**：本晋升分支已将 `worldgen.rs` 与 `lod_overlay.rs` 的粗采样点统一对齐至与 L0 共享角点（`sample_offset = 0`, `half_voxel = 0.5`）以消除半格偏差；此外 `crates/client/src/mesh_pack.rs` 的 16-bit 局部坐标量化在 `2x` 粗细尺度跳变处存在约 `~0.267 mm` 舍入微差，目前远低于像素级可见阈值，暂维持现有打包格式并在 2K 实测中观察。

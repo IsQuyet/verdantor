@@ -1560,12 +1560,21 @@ fn mc_transvoxel_round4_audit_counterexamples_annulus_covered_diff_and_into_pari
         [0.5, 0.5, 0.5],
         &mask10_union_sdf,
     );
-    // 确认 3 个垂直面均实际命中纯细盖帽抬升（存在轴向严格落在 (0.25, 0.25 + 0.08 * 0.5] 内的抬升重心/中点）。
+    // 确认 3 个垂直激活面均实际发射了至少一片受垂直面距离钳制的纯细盖帽抬升三角形（三角形全顶点位于
+    // 对应面 w ∈ [0, 0.08 * 0.5] 内、含 w=0 外轮廓点与严格抬升点）。
     let mut lifted_hits = [false; 3];
-    for v in &mask10_g.vertices {
+    for tri in mask10_g.indices.chunks_exact(3) {
+        let p = [
+            mask10_g.vertices[tri[0] as usize].position,
+            mask10_g.vertices[tri[1] as usize].position,
+            mask10_g.vertices[tri[2] as usize].position,
+        ];
         for (axis, hit) in lifted_hits.iter_mut().enumerate() {
-            let w = v.position[axis] - 0.25;
-            if w > 1e-4 && w <= 0.08 * 0.5 + 1e-4 {
+            let ws = [p[0][axis] - 0.25, p[1][axis] - 0.25, p[2][axis] - 0.25];
+            let all_in_cap_slab = ws.iter().all(|&w| (-1e-4..=0.08 * 0.5 + 1e-4).contains(&w));
+            let has_boundary_vert = ws.iter().any(|&w| w.abs() <= 1e-4);
+            let has_lifted_vert = ws.iter().any(|&w| w > 1e-4 && w <= 0.08 * 0.5 + 1e-4);
+            if all_in_cap_slab && has_boundary_vert && has_lifted_vert {
                 *hit = true;
             }
         }

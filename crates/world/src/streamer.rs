@@ -19,7 +19,7 @@ use crate::{
     lighting::{ChunkLightSummary, LightChunkUpdate, LightWorld},
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
     lod_overlay::{LodOverlay, LodOverlayJob},
-    lod_tree::{LodQuality, LodTree, LodViewParams},
+    lod_tree::{LodQuality, LodTree, LodViewParams, TRANSITION_FACE_DIRS},
     mesh_cache::{DEFAULT_MESH_LRU_MAX_BYTES, DEFAULT_MESH_LRU_MAX_ENTRIES, MeshLruCache},
     storage::{StorageStats, WorldStorage},
     worldgen::{TerrainGenerator, WorldgenScratch},
@@ -33,6 +33,32 @@ const INTERACTIVE_GEN_LIMIT_THRESHOLD: usize = 32;
 /// 单次 `dispatch_pending` 中主线程 O(1) 短路交付全均匀空块的数量上限，避免冷加载首帧单次过大突发。
 const MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH: usize = 256;
 const MAX_WORLD_WORKER_THREADS: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum TransitionAction {
+    Refine(LodCoord),
+    Deliver(LodCoord),
+    UpdateSpec(LodCoord),
+}
+
+#[derive(Default)]
+struct ClusterScratch {
+    cluster: Vec<TransitionAction>,
+    visited: HashSet<TransitionAction>,
+    queue: Vec<TransitionAction>,
+}
+
+#[inline]
+const fn opposite_face(face: mesher::TransitionFace) -> mesher::TransitionFace {
+    match face {
+        mesher::TransitionFace::NegX => mesher::TransitionFace::PosX,
+        mesher::TransitionFace::PosX => mesher::TransitionFace::NegX,
+        mesher::TransitionFace::NegY => mesher::TransitionFace::PosY,
+        mesher::TransitionFace::PosY => mesher::TransitionFace::NegY,
+        mesher::TransitionFace::NegZ => mesher::TransitionFace::PosZ,
+        mesher::TransitionFace::PosZ => mesher::TransitionFace::NegZ,
+    }
+}
 
 /// 跨硬件统一 CPU 线程池核心预算（消除 Bevy TaskPool 与世界流式 Rayon 池的超额订阅）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -772,23 +798,11 @@ impl WorldStreamer {
         let mut candidates = Vec::with_capacity(built.len());
         for (coord, geom) in built {
             let lod = LodCoord::l0(coord);
-            if let Some(anc) = self.find_delivered_ancestor(lod) {
-                self.sync_l0_collider(coord, &geom);
-                self.staged_meshes.insert(lod, Arc::clone(&geom));
-                if self.are_desired_descendants_ready(anc) {
-                    let mut pending = std::mem::take(&mut self.pending_events);
-                    self.release_refinement(anc, &mut pending);
-                    self.flush_ready_transitions(&mut pending);
-                    self.pending_events = pending;
-                }
-            } else {
-                self.stale_delivered.remove(&lod);
-                self.insert_delivered(lod);
-                self.sync_l0_collider(coord, &geom);
-                let mut pending = std::mem::take(&mut self.pending_events);
-                self.unload_stale_descendants(lod, &mut pending);
-                self.pending_events = pending;
+            let mut pending = std::mem::take(&mut self.pending_events);
+            if self.deliver_mesh(lod, Arc::clone(&geom), &mut pending) {
+                self.flush_ready_transitions(&mut pending);
             }
+            self.pending_events = pending;
             candidates.push((lod, geom));
         }
 
@@ -1295,44 +1309,13 @@ impl WorldStreamer {
                     && !self.staged_meshes.contains_key(&lod)
                     && !self.in_flight_lod.contains_key(&lod)
                 {
-                    if !self.lod_overlay.has_refresh(lod)
-                        && let Some(geom) = self.mesh_cache.get(lod, spec)
-                    {
-                        let _ = self.deliver_lod_mesh(lod, spec, geom, &mut flushed);
-                    } else {
-                        self.pending_lod
-                            .push((world_distance_sq(focus_chunk, lod), lod));
-                    }
+                    self.enqueue_or_deliver_cached_lod(lod, spec, focus_chunk, &mut flushed);
                 }
             }
         }
 
         // 当邻近细化/粗化改变了留在 Cut 中粗块的 TransitionSpec 时，失效在途/暂存旧版并触发重构或缓存热替换。
         if cut_changed || force {
-            let stale_in_flight: Vec<LodCoord> = self
-                .in_flight_lod
-                .iter()
-                .filter_map(|(&lod, &(_, old_spec))| {
-                    if self.is_desired(lod) && self.lod_tree.transition_spec(lod) != old_spec {
-                        Some(lod)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            for lod in stale_in_flight {
-                self.in_flight_lod.remove(&lod);
-                let spec = self.lod_tree.transition_spec(lod);
-                if !self.lod_overlay.has_refresh(lod)
-                    && let Some(geom) = self.mesh_cache.get(lod, spec)
-                {
-                    let _ = self.deliver_lod_mesh(lod, spec, geom, &mut flushed);
-                } else if !self.pending_lod.iter().any(|&(_, c)| c == lod) {
-                    self.pending_lod
-                        .push((world_distance_sq(focus_chunk, lod), lod));
-                }
-            }
-
             let stale_staged: Vec<LodCoord> = self
                 .staged_lod_specs
                 .iter()
@@ -1348,14 +1331,27 @@ impl WorldStreamer {
                 self.staged_meshes.remove(&lod);
                 self.staged_lod_specs.remove(&lod);
                 let spec = self.lod_tree.transition_spec(lod);
-                if !self.lod_overlay.has_refresh(lod)
-                    && let Some(geom) = self.mesh_cache.get(lod, spec)
-                {
-                    let _ = self.deliver_lod_mesh(lod, spec, geom, &mut flushed);
-                } else if !self.pending_lod.iter().any(|&(_, c)| c == lod) {
-                    self.pending_lod
-                        .push((world_distance_sq(focus_chunk, lod), lod));
+                self.enqueue_or_deliver_cached_lod(lod, spec, focus_chunk, &mut flushed);
+            }
+
+            let stale_in_flight: Vec<LodCoord> = self
+                .in_flight_lod
+                .iter()
+                .filter_map(|(&lod, &(_, old_spec))| {
+                    if self.is_desired(lod) && self.lod_tree.transition_spec(lod) != old_spec {
+                        Some(lod)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for lod in stale_in_flight {
+                self.in_flight_lod.remove(&lod);
+                if self.staged_meshes.contains_key(&lod) {
+                    continue;
                 }
+                let spec = self.lod_tree.transition_spec(lod);
+                self.enqueue_or_deliver_cached_lod(lod, spec, focus_chunk, &mut flushed);
             }
 
             let stale_delivered: Vec<LodCoord> = self
@@ -1377,14 +1373,7 @@ impl WorldStreamer {
                     continue;
                 }
                 let spec = self.lod_tree.transition_spec(lod);
-                if !self.lod_overlay.has_refresh(lod)
-                    && let Some(geom) = self.mesh_cache.get(lod, spec)
-                {
-                    let _ = self.deliver_lod_mesh(lod, spec, geom, &mut flushed);
-                } else if !self.pending_lod.iter().any(|&(_, c)| c == lod) {
-                    self.pending_lod
-                        .push((world_distance_sq(focus_chunk, lod), lod));
-                }
+                self.enqueue_or_deliver_cached_lod(lod, spec, focus_chunk, &mut flushed);
             }
         }
 
@@ -1474,6 +1463,12 @@ impl WorldStreamer {
     pub fn wait_until_idle(&mut self, events: &mut Vec<WorldEvent>) {
         self.poll_with_budget(events, None);
         while !self.is_idle() {
+            if !self.pending_events.is_empty() {
+                events.append(&mut self.pending_events);
+                if self.is_idle() {
+                    break;
+                }
+            }
             if !self.pending_light_dirty.is_empty()
                 || !self.ready_mesh.is_empty()
                 || !self.pending_gen.is_empty()
@@ -1734,6 +1729,31 @@ impl WorldStreamer {
         }
     }
 
+    fn enqueue_or_deliver_cached_lod(
+        &mut self,
+        lod: LodCoord,
+        spec: TransitionSpec,
+        focus_chunk: ChunkCoord,
+        events: &mut Vec<WorldEvent>,
+    ) {
+        if self.is_delivered(lod)
+            && self.delivered_lod_specs.get(&lod) == Some(&spec)
+            && !self.lod_overlay.has_refresh(lod)
+        {
+            return;
+        }
+        if !self.lod_overlay.has_refresh(lod)
+            && let Some(geom) = self.mesh_cache.get(lod, spec)
+        {
+            let _ = self.deliver_lod_mesh(lod, spec, geom, events);
+        } else if !self.in_flight_lod.contains_key(&lod)
+            && !self.pending_lod.iter().any(|&(_, c)| c == lod)
+        {
+            self.pending_lod
+                .push((world_distance_sq(focus_chunk, lod), lod));
+        }
+    }
+
     fn deliver_lod_mesh(
         &mut self,
         lod: LodCoord,
@@ -1741,24 +1761,18 @@ impl WorldStreamer {
         geom: Arc<SurfaceGeometry>,
         events: &mut Vec<WorldEvent>,
     ) -> bool {
-        if let Some(anc) = self.find_delivered_ancestor(lod) {
-            self.staged_meshes.insert(lod, geom);
-            self.staged_lod_specs.insert(lod, spec);
-            if self.are_desired_descendants_ready(anc) {
-                self.release_refinement(anc, events);
-                return true;
-            }
-            false
-        } else {
-            self.staged_meshes.remove(&lod);
-            self.staged_lod_specs.remove(&lod);
+        if self.is_delivered(lod)
+            && self.delivered_lod_specs.get(&lod) == Some(&spec)
+            && !self.staged_meshes.contains_key(&lod)
+        {
             self.stale_delivered.remove(&lod);
-            self.insert_delivered(lod);
-            self.delivered_lod_specs.insert(lod, spec);
             self.push_mesh_ready_event(lod, geom, events);
             self.unload_stale_descendants(lod, events);
-            false
+            return false;
         }
+        self.staged_meshes.insert(lod, geom);
+        self.staged_lod_specs.insert(lod, spec);
+        true
     }
 
     fn deliver_mesh(
@@ -1767,54 +1781,41 @@ impl WorldStreamer {
         geom: Arc<SurfaceGeometry>,
         events: &mut Vec<WorldEvent>,
     ) -> bool {
-        if let Some(anc) = self.find_delivered_ancestor(lod) {
-            if lod.level == 0 {
-                self.sync_l0_collider(lod.coord, &geom);
-            }
-            self.staged_meshes.insert(lod, geom);
-            if self.are_desired_descendants_ready(anc) {
-                self.release_refinement(anc, events);
-                return true;
-            }
-            false
-        } else {
-            self.staged_meshes.remove(&lod);
+        if self.is_delivered(lod) && !self.staged_meshes.contains_key(&lod) {
             self.stale_delivered.remove(&lod);
-            self.insert_delivered(lod);
             self.push_mesh_ready_event(lod, geom, events);
             self.unload_stale_descendants(lod, events);
-            false
+            return false;
         }
+        if self.find_delivered_ancestor(lod).is_none() {
+            let mut blocked = false;
+            self.push_leaf_boundary_deps(lod, &mut |_| blocked = true);
+            if !blocked {
+                self.staged_meshes.remove(&lod);
+                self.staged_lod_specs.remove(&lod);
+                self.stale_delivered.remove(&lod);
+                self.insert_delivered(lod);
+                self.push_mesh_ready_event(lod, geom, events);
+                self.unload_stale_descendants(lod, events);
+                return false;
+            }
+        }
+        if lod.level == 0 {
+            self.sync_l0_collider(lod.coord, &geom);
+        }
+        self.staged_meshes.insert(lod, geom);
+        self.staged_lod_specs.remove(&lod);
+        true
     }
 
     fn flush_ready_transitions(&mut self, events: &mut Vec<WorldEvent>) {
         if self.staged_meshes.is_empty() && self.stale_delivered.is_empty() {
             return;
         }
+        let mut stale_ancestors = self.collect_stale_ancestors();
+        let mut scratch = ClusterScratch::default();
         loop {
             let mut progressed = false;
-
-            if !self.staged_meshes.is_empty() {
-                let ready_staged: Vec<LodCoord> = self
-                    .staged_meshes
-                    .keys()
-                    .copied()
-                    .filter(|&lod| self.find_delivered_ancestor(lod).is_none())
-                    .collect();
-                for lod in ready_staged {
-                    if let Some(geom) = self.staged_meshes.remove(&lod) {
-                        let staged_spec = self.staged_lod_specs.remove(&lod);
-                        self.stale_delivered.remove(&lod);
-                        self.insert_delivered(lod);
-                        if let Some(spec) = staged_spec {
-                            self.delivered_lod_specs.insert(lod, spec);
-                        }
-                        self.push_mesh_ready_event(lod, geom, events);
-                        self.unload_stale_descendants(lod, events);
-                        progressed = true;
-                    }
-                }
-            }
 
             if !self.stale_delivered.is_empty() {
                 let stale_snapshot: Vec<LodCoord> = self.stale_delivered.iter().copied().collect();
@@ -1830,9 +1831,14 @@ impl WorldStreamer {
                                 progressed = true;
                             }
                         }
-                    } else if stale.level > 0 && self.overlaps_desired_space(stale) {
-                        if self.are_desired_descendants_ready(stale) {
-                            self.release_refinement(stale, events);
+                    } else if self.is_eligible_refine(stale) {
+                        if self.try_release_cluster(
+                            TransitionAction::Refine(stale),
+                            &stale_ancestors,
+                            &mut scratch,
+                            events,
+                        ) {
+                            stale_ancestors = self.collect_stale_ancestors();
                             progressed = true;
                         }
                     } else {
@@ -1843,10 +1849,323 @@ impl WorldStreamer {
                         }
                     }
                 }
+                if progressed {
+                    stale_ancestors = self.collect_stale_ancestors();
+                }
+            }
+
+            if !self.staged_meshes.is_empty() {
+                let staged_snapshot: Vec<LodCoord> = self.staged_meshes.keys().copied().collect();
+                for lod in staged_snapshot {
+                    if !self.staged_meshes.contains_key(&lod) {
+                        continue;
+                    }
+                    if !self.is_desired(lod) {
+                        self.staged_meshes.remove(&lod);
+                        self.staged_lod_specs.remove(&lod);
+                        if lod.level == 0 {
+                            let _ = self.collider.remove_geometry(lod.coord);
+                        }
+                        continue;
+                    }
+                    let act = if !self.is_delivered(lod) {
+                        if self.find_delivered_ancestor(lod).is_some() {
+                            continue;
+                        }
+                        TransitionAction::Deliver(lod)
+                    } else if self.needs_delivered_spec_update(lod) {
+                        TransitionAction::UpdateSpec(lod)
+                    } else {
+                        self.staged_meshes.remove(&lod);
+                        self.staged_lod_specs.remove(&lod);
+                        continue;
+                    };
+                    if self.try_release_cluster(act, &stale_ancestors, &mut scratch, events) {
+                        stale_ancestors = self.collect_stale_ancestors();
+                        progressed = true;
+                    }
+                }
             }
 
             if !progressed {
                 break;
+            }
+        }
+    }
+
+    fn collect_stale_ancestors(&self) -> HashSet<LodCoord> {
+        let mut out = HashSet::new();
+        for &d in &self.stale_delivered {
+            let mut cur = d;
+            while cur.level < self.config.max_lod {
+                cur = cur.parent();
+                if !out.insert(cur) {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn try_release_cluster(
+        &mut self,
+        root: TransitionAction,
+        stale_ancestors: &HashSet<LodCoord>,
+        scratch: &mut ClusterScratch,
+        events: &mut Vec<WorldEvent>,
+    ) -> bool {
+        if !self.try_collect_ready_cluster(root, stale_ancestors, scratch) {
+            return false;
+        }
+        for act in scratch.cluster.drain(..) {
+            match act {
+                TransitionAction::Refine(anc) => self.release_refinement(anc, events),
+                TransitionAction::Deliver(lod) | TransitionAction::UpdateSpec(lod) => {
+                    if let Some(geom) = self.staged_meshes.remove(&lod) {
+                        let staged_spec = self.staged_lod_specs.remove(&lod);
+                        self.stale_delivered.remove(&lod);
+                        self.insert_delivered(lod);
+                        if let Some(spec) = staged_spec {
+                            self.delivered_lod_specs.insert(lod, spec);
+                        }
+                        self.push_mesh_ready_event(lod, geom, events);
+                        if matches!(act, TransitionAction::Deliver(_)) {
+                            self.unload_stale_descendants(lod, events);
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn try_collect_ready_cluster(
+        &self,
+        root: TransitionAction,
+        stale_ancestors: &HashSet<LodCoord>,
+        scratch: &mut ClusterScratch,
+    ) -> bool {
+        if !self.is_action_locally_ready(root) {
+            return false;
+        }
+        scratch.cluster.clear();
+        scratch.visited.clear();
+        scratch.queue.clear();
+        scratch.visited.insert(root);
+        scratch.queue.push(root);
+
+        while let Some(act) = scratch.queue.pop() {
+            if !self.is_action_locally_ready(act) {
+                scratch.cluster.clear();
+                return false;
+            }
+            scratch.cluster.push(act);
+            self.push_action_dependencies(act, stale_ancestors, &mut |dep| {
+                if scratch.visited.insert(dep) {
+                    scratch.queue.push(dep);
+                }
+            });
+        }
+        true
+    }
+
+    #[inline]
+    fn delivered_covering_node(&self, lod: LodCoord) -> Option<LodCoord> {
+        if self.is_delivered(lod) {
+            Some(lod)
+        } else {
+            self.find_delivered_ancestor(lod)
+        }
+    }
+
+    #[inline]
+    fn desired_covering_node(&self, lod: LodCoord) -> Option<LodCoord> {
+        if self.is_desired(lod) {
+            Some(lod)
+        } else {
+            self.find_desired_ancestor(lod)
+        }
+    }
+
+    #[inline]
+    fn is_eligible_refine(&self, anc: LodCoord) -> bool {
+        anc.level > 0
+            && self.stale_delivered.contains(&anc)
+            && self.overlaps_desired_space(anc)
+            && self.find_desired_ancestor(anc).is_none()
+    }
+
+    #[inline]
+    fn needs_delivered_spec_update(&self, lod: LodCoord) -> bool {
+        lod.level > 0
+            && self.is_desired(lod)
+            && self.is_delivered(lod)
+            && self.delivered_lod_specs.get(&lod) != Some(&self.lod_tree.transition_spec(lod))
+    }
+
+    fn for_each_desired_leaf(&self, node: LodCoord, f: &mut impl FnMut(LodCoord)) {
+        if self.is_desired(node) {
+            f(node);
+            return;
+        }
+        if node.level == 0 || !self.overlaps_desired_space(node) {
+            return;
+        }
+        for child in node.children() {
+            self.for_each_desired_leaf(child, f);
+        }
+    }
+
+    fn is_action_locally_ready(&self, act: TransitionAction) -> bool {
+        match act {
+            TransitionAction::Refine(anc) => {
+                self.is_eligible_refine(anc) && self.are_desired_descendants_ready(anc)
+            }
+            TransitionAction::Deliver(lod) => {
+                self.is_desired(lod)
+                    && !self.is_delivered(lod)
+                    && self.find_delivered_ancestor(lod).is_none()
+                    && self.staged_meshes.contains_key(&lod)
+                    && (lod.level == 0
+                        || self.staged_lod_specs.get(&lod).copied()
+                            == Some(self.lod_tree.transition_spec(lod)))
+            }
+            TransitionAction::UpdateSpec(lod) => {
+                self.needs_delivered_spec_update(lod)
+                    && self.staged_meshes.contains_key(&lod)
+                    && self.staged_lod_specs.get(&lod).copied()
+                        == Some(self.lod_tree.transition_spec(lod))
+            }
+        }
+    }
+
+    fn push_action_dependencies(
+        &self,
+        act: TransitionAction,
+        stale_ancestors: &HashSet<LodCoord>,
+        push_dep: &mut impl FnMut(TransitionAction),
+    ) {
+        match act {
+            TransitionAction::Refine(anc) => {
+                self.for_each_desired_leaf(anc, &mut |leaf| {
+                    self.push_leaf_boundary_deps(leaf, push_dep);
+                });
+            }
+            TransitionAction::Deliver(lod) => {
+                self.push_leaf_boundary_deps(lod, push_dep);
+                if lod.level > 0 && stale_ancestors.contains(&lod) {
+                    self.push_coarsen_neighbor_spec_deps(lod, push_dep);
+                }
+            }
+            TransitionAction::UpdateSpec(lod) => {
+                let old_spec = self
+                    .delivered_lod_specs
+                    .get(&lod)
+                    .copied()
+                    .unwrap_or(TransitionSpec::NONE);
+                let new_spec = self.lod_tree.transition_spec(lod);
+                for (face, dir) in TRANSITION_FACE_DIRS {
+                    let Some(nb_c) = lod.coord.offset(dir[0], dir[1], dir[2]) else {
+                        continue;
+                    };
+                    let nb_same = LodCoord::new(lod.level, nb_c);
+                    if (new_spec.faces & face.bit()) != 0 {
+                        if let Some(nb_anc) = self.delivered_covering_node(nb_same)
+                            && self.is_eligible_refine(nb_anc)
+                        {
+                            push_dep(TransitionAction::Refine(nb_anc));
+                        }
+                    } else if (old_spec.faces & face.bit()) != 0
+                        && stale_ancestors.contains(&nb_same)
+                        && let Some(target) = self.desired_covering_node(nb_same)
+                        && !self.is_delivered(target)
+                        && self.find_delivered_ancestor(target).is_none()
+                    {
+                        push_dep(TransitionAction::Deliver(target));
+                    }
+                    if new_spec.neighbor_faces[face.index()]
+                        != old_spec.neighbor_faces[face.index()]
+                        && self.needs_delivered_spec_update(nb_same)
+                    {
+                        push_dep(TransitionAction::UpdateSpec(nb_same));
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_leaf_boundary_deps(&self, leaf: LodCoord, push_dep: &mut impl FnMut(TransitionAction)) {
+        let leaf_spec = if leaf.level > 0 {
+            self.lod_tree.transition_spec(leaf)
+        } else {
+            TransitionSpec::NONE
+        };
+        for (face, dir) in TRANSITION_FACE_DIRS {
+            let Some(nb_c) = leaf.coord.offset(dir[0], dir[1], dir[2]) else {
+                continue;
+            };
+            let nb_same = LodCoord::new(leaf.level, nb_c);
+            if (leaf_spec.faces & face.bit()) != 0 {
+                if let Some(nb_anc) = self.delivered_covering_node(nb_same)
+                    && self.is_eligible_refine(nb_anc)
+                {
+                    push_dep(TransitionAction::Refine(nb_anc));
+                }
+            } else if let Some(nb_anc) = self.delivered_covering_node(nb_same)
+                && nb_anc.level > leaf.level
+                && self.is_desired(nb_anc)
+                && self.needs_delivered_spec_update(nb_anc)
+            {
+                push_dep(TransitionAction::UpdateSpec(nb_anc));
+            }
+            if leaf_spec.neighbor_faces[face.index()] != 0
+                && self.needs_delivered_spec_update(nb_same)
+            {
+                push_dep(TransitionAction::UpdateSpec(nb_same));
+            }
+        }
+    }
+
+    fn push_coarsen_neighbor_spec_deps(
+        &self,
+        parent: LodCoord,
+        push_dep: &mut impl FnMut(TransitionAction),
+    ) {
+        let mut check_neighbor = |opp_face: mesher::TransitionFace, nb: LodCoord| {
+            if !self.needs_delivered_spec_update(nb) {
+                return;
+            }
+            let delivered_spec = self
+                .delivered_lod_specs
+                .get(&nb)
+                .copied()
+                .unwrap_or(TransitionSpec::NONE);
+            let desired_spec = self.lod_tree.transition_spec(nb);
+            if (delivered_spec.faces & opp_face.bit()) != (desired_spec.faces & opp_face.bit())
+                || delivered_spec.neighbor_faces[opp_face.index()]
+                    != desired_spec.neighbor_faces[opp_face.index()]
+            {
+                push_dep(TransitionAction::UpdateSpec(nb));
+            }
+        };
+
+        for (face, dir) in TRANSITION_FACE_DIRS {
+            let opp = opposite_face(face);
+            if let Some(nb_c) = parent.coord.offset(dir[0], dir[1], dir[2]) {
+                check_neighbor(opp, LodCoord::new(parent.level, nb_c));
+            }
+            if parent.level >= 2 {
+                for child in parent.children() {
+                    let touches_face = (dir[0] == 0
+                        || (child.coord.x & 1) == i64::from(dir[0] > 0))
+                        && (dir[1] == 0 || (child.coord.y & 1) == i64::from(dir[1] > 0))
+                        && (dir[2] == 0 || (child.coord.z & 1) == i64::from(dir[2] > 0));
+                    if touches_face
+                        && let Some(nb_sub_c) = child.coord.offset(dir[0], dir[1], dir[2])
+                    {
+                        check_neighbor(opp, LodCoord::new(child.level, nb_sub_c));
+                    }
+                }
             }
         }
     }
@@ -2966,6 +3285,10 @@ mod tests {
             }
         }
         ev.clear();
+        while !streamer.pending_lod.is_empty() || !streamer.in_flight_lod.is_empty() {
+            streamer.poll(&mut ev);
+            std::thread::sleep(Duration::from_millis(1));
+        }
         streamer.poll(&mut ev);
         assert!(streamer.find_delivered_ancestor(target_lod) == Some(anc));
 
@@ -4447,5 +4770,325 @@ mod tests {
             streamer.mesh_cache.get(lod, diff_spec).is_none(),
             "不同 TransitionSpec 不得命中错误掩码的缓存粗网格"
         );
+    }
+
+    #[test]
+    fn atomic_swap_fence_prevents_refinement_and_coarsening_seams_in_both_arrival_orders() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let make_view = |cam_x: f32| LodViewParams {
+            camera_pos: [cam_x, 8.0, 8.0],
+            camera_forward: [1.0, 0.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 180.0,
+            max_lod: 2,
+            quality: LodQuality::Medium,
+            root_radius: 2,
+        };
+
+        // 先探测一对相变步（step_a -> step_b）中存在：
+        // - `anc` (`L1`, step_a 整块 -> step_b 细化为 L0 子块)
+        // - 邻接粗块 `nb` (`L1`, 全程留在 Cut 内，faces 从 `old_nb_spec` 变为 `new_nb_spec`)
+        let mut probe = WorldStreamer::new(generator, StreamerConfig::default());
+        probe.update_view(make_view(8.0));
+        let mut ev = Vec::new();
+        probe.wait_until_idle(&mut ev);
+
+        let mut scenario = None;
+        let mut prev_pos = 8.0_f32;
+        for next_pos in [24.0_f32, 40.0, 56.0, 72.0] {
+            let prev_cut = probe.lod_tree.desired().clone();
+            let prev_specs = probe.delivered_lod_specs.clone();
+            probe.update_view(make_view(next_pos));
+            ev.clear();
+            probe.wait_until_idle(&mut ev);
+            'find_pair: for &anc in &prev_cut {
+                if anc.level != 1 || prev_cut.contains(&anc) && probe.is_desired(anc) {
+                    continue;
+                }
+                for (face, dir) in TRANSITION_FACE_DIRS {
+                    let Some(nb_c) = anc.coord.offset(dir[0], dir[1], dir[2]) else {
+                        continue;
+                    };
+                    let nb = LodCoord::new(1, nb_c);
+                    let opp = opposite_face(face);
+                    if prev_cut.contains(&nb)
+                        && probe.is_desired(nb)
+                        && let Some(&old_s) = prev_specs.get(&nb)
+                        && let Some(&new_s) = probe.delivered_lod_specs.get(&nb)
+                        && (old_s.faces & opp.bit()) == 0
+                        && (new_s.faces & opp.bit()) != 0
+                        && anc.children().into_iter().all(|c| probe.is_desired(c))
+                    {
+                        scenario = Some((prev_pos, next_pos, anc, nb, old_s, new_s));
+                        break 'find_pair;
+                    }
+                }
+            }
+            if scenario.is_some() {
+                break;
+            }
+            prev_pos = next_pos;
+        }
+        let (pose_coarse, pose_fine, anc, nb, old_nb_spec, new_nb_spec) =
+            scenario.expect("必须能找到 L1->L0 细化且邻接 L1 粗块掩码 0->face 的确定性场景");
+        assert_ne!(old_nb_spec, new_nb_spec);
+
+        // 切回 pose_coarse 让 L0 子块卸载以写入 probe.mesh_cache（同时获取 anc 在 pose_coarse 的精确 TransitionSpec 与网格）
+        probe.update_view(make_view(pose_coarse));
+        ev.clear();
+        probe.wait_until_idle(&mut ev);
+        let anc_spec = probe.lod_tree.transition_spec(anc);
+
+        let anc_l0_geoms: Vec<(LodCoord, Arc<SurfaceGeometry>)> = anc
+            .children()
+            .into_iter()
+            .map(|c| {
+                (
+                    c,
+                    probe
+                        .mesh_cache
+                        .get(c, TransitionSpec::NONE)
+                        .expect("probe L0 子块必在缓存"),
+                )
+            })
+            .collect();
+        let nb_new_geom = probe
+            .mesh_cache
+            .get(nb, new_nb_spec)
+            .expect("probe nb new_spec 必在缓存");
+        let nb_old_geom = probe
+            .mesh_cache
+            .get(nb, old_nb_spec)
+            .expect("probe nb old_spec 必在缓存");
+        let anc_geom = probe
+            .mesh_cache
+            .get(anc, anc_spec)
+            .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
+
+        let verify_step_atomic = |mut streamer: WorldStreamer,
+                                  next_pose: f32,
+                                  is_refine: bool,
+                                  cache_nb_new: bool,
+                                  cache_side_other: bool| {
+            let mut live: HashSet<LodCoord> = streamer
+                .delivered
+                .iter()
+                .enumerate()
+                .flat_map(|(lvl, set)| set.iter().map(move |&c| LodCoord::new(lvl as u8, c)))
+                .collect();
+            streamer.mesh_cache.clear();
+            if cache_nb_new {
+                let target_spec = if is_refine { new_nb_spec } else { old_nb_spec };
+                let target_geom = if is_refine {
+                    Arc::clone(&nb_new_geom)
+                } else {
+                    Arc::clone(&nb_old_geom)
+                };
+                streamer.mesh_cache.insert(nb, target_spec, target_geom);
+            }
+            if cache_side_other {
+                if is_refine {
+                    for (c, g) in &anc_l0_geoms {
+                        streamer
+                            .mesh_cache
+                            .insert(*c, TransitionSpec::NONE, Arc::clone(g));
+                    }
+                } else {
+                    streamer
+                        .mesh_cache
+                        .insert(anc, anc_spec, Arc::clone(&anc_geom));
+                }
+            }
+
+            streamer.update_view(make_view(next_pose));
+            // 刚执行 update_view（且已缓存一侧）时，若另一侧尚未完成，pending_events 不得提前泄漏单边切换。
+            if !(cache_nb_new && cache_side_other) {
+                assert!(
+                    streamer.staged_meshes.contains_key(&nb)
+                        || anc
+                            .children()
+                            .into_iter()
+                            .any(|c| streamer.staged_meshes.contains_key(&c))
+                        || streamer.staged_meshes.contains_key(&anc),
+                    "先到达的一侧必须留在 staged_meshes 等待栅栏"
+                );
+                let expected_nb_spec = if is_refine { old_nb_spec } else { new_nb_spec };
+                assert_eq!(
+                    streamer.delivered_lod_specs.get(&nb),
+                    Some(&expected_nb_spec),
+                    "另一侧未就绪前 nb 不得提前切至新 TransitionSpec"
+                );
+            }
+
+            let mut poll_ev = Vec::new();
+            let mut saw_transition_frame = false;
+            loop {
+                poll_ev.clear();
+                streamer.poll(&mut poll_ev);
+                let mut emitted_nb = false;
+                let mut emitted_anc_swap = false;
+                for event in &poll_ev {
+                    match event {
+                        WorldEvent::MeshReady { coord, .. } => {
+                            live.insert(*coord);
+                            if *coord == nb {
+                                emitted_nb = true;
+                            } else if !is_refine && *coord == anc {
+                                emitted_anc_swap = true;
+                            }
+                        }
+                        WorldEvent::MeshUnloaded(coord) => {
+                            live.remove(coord);
+                            if is_refine && *coord == anc {
+                                emitted_anc_swap = true;
+                            }
+                        }
+                        WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
+                    }
+                }
+                assert_eq!(
+                    emitted_nb, emitted_anc_swap,
+                    "anc 与邻接粗块 nb 必须在同一 poll 批次中原子同步发布 (is_refine={is_refine})"
+                );
+                if emitted_nb {
+                    saw_transition_frame = true;
+                }
+                let anc_live = live.contains(&anc);
+                let l0s_live = anc
+                    .children()
+                    .into_iter()
+                    .filter(|c| live.contains(c))
+                    .count();
+                assert!(
+                    (anc_live && l0s_live == 0) || (!anc_live && l0s_live == 8),
+                    "任意 poll 帧内不得出现父子双层重叠或部分细化/粗化: anc_live={anc_live}, l0s_live={l0s_live}"
+                );
+                let expected_nb_spec = match (is_refine, anc_live) {
+                    (true, true) | (false, true) => old_nb_spec,
+                    (true, false) | (false, false) => new_nb_spec,
+                };
+                assert_eq!(
+                    streamer.delivered_lod_specs.get(&nb),
+                    Some(&expected_nb_spec),
+                    "每帧 poll 后 nb 的已交付 TransitionSpec 必须与 anc 实时拓扑严格一致"
+                );
+                if streamer.is_idle() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(saw_transition_frame, "必须观测到一次原子协同切换帧");
+            assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+        };
+
+        // 情形 1 & 2（细化 L1 -> L0）：nb 先就绪 vs L0 子块先就绪
+        for (cache_nb, cache_l0) in [(true, false), (false, true)] {
+            let mut s = WorldStreamer::new(generator, StreamerConfig::default());
+            s.update_view(make_view(pose_coarse));
+            let mut ev = Vec::new();
+            s.wait_until_idle(&mut ev);
+            verify_step_atomic(s, pose_fine, true, cache_nb, cache_l0);
+        }
+
+        // 情形 3 & 4（粗化 L0 -> L1）：nb 先就绪 vs parent(anc) 先就绪
+        for (cache_nb, cache_parent) in [(true, false), (false, true)] {
+            let mut s = WorldStreamer::new(generator, StreamerConfig::default());
+            s.update_view(make_view(pose_fine));
+            let mut ev = Vec::new();
+            s.wait_until_idle(&mut ev);
+            verify_step_atomic(s, pose_coarse, false, cache_nb, cache_parent);
+        }
+    }
+
+    #[test]
+    fn simultaneous_refinement_and_coarsening_wave_converges_without_deadlock_or_seam() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut streamer = WorldStreamer::new(
+            generator,
+            StreamerConfig {
+                max_in_flight_gen: 12,
+                max_in_flight_mesh: 12,
+                unload_hysteresis: 0,
+                max_lod: 2,
+            },
+        );
+        let make_view = |cam_x: f32, cam_z: f32| LodViewParams {
+            camera_pos: [cam_x, 8.0, cam_z],
+            camera_forward: [1.0, 0.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 220.0,
+            max_lod: 2,
+            quality: LodQuality::Medium,
+            root_radius: 3,
+        };
+
+        let mut live: HashSet<LodCoord> = HashSet::new();
+        let mut frame_ev = Vec::new();
+        let check_wave = |s: &mut WorldStreamer,
+                          live: &mut HashSet<LodCoord>,
+                          frame_ev: &mut Vec<WorldEvent>| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                assert!(Instant::now() < deadline, "并发细化/粗化波不得死锁或超时");
+                frame_ev.clear();
+                s.poll(frame_ev);
+                for event in frame_ev.iter() {
+                    match event {
+                        WorldEvent::MeshReady { coord, .. } => {
+                            live.insert(*coord);
+                        }
+                        WorldEvent::MeshUnloaded(coord) => {
+                            live.remove(coord);
+                        }
+                        WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
+                    }
+                }
+                // 每个 poll 帧：已交付集合无父子重叠，且任意已交付粗块与其当前期望边界一致时不出现过时单边掩码。
+                for &node in live.iter() {
+                    if node.level == 0 {
+                        continue;
+                    }
+                    let mut anc = node;
+                    while anc.level < 2 {
+                        anc = anc.parent();
+                        assert!(
+                            !live.contains(&anc),
+                            "帧内出现父子重叠: {node:?} vs {anc:?}"
+                        );
+                    }
+                    if s.is_desired(node)
+                        && let Some(&spec) = s.delivered_lod_specs.get(&node)
+                    {
+                        for (face, dir) in TRANSITION_FACE_DIRS {
+                            let Some(nb_c) = node.coord.offset(dir[0], dir[1], dir[2]) else {
+                                continue;
+                            };
+                            let nb_same = LodCoord::new(node.level, nb_c);
+                            if (spec.faces & face.bit()) != 0 {
+                                assert!(
+                                    !live.contains(&nb_same),
+                                    "帧内出现单边过渡接缝：{node:?} 已激活面 {face:?}，但同级粗邻块 {nb_same:?} 尚未细化卸载"
+                                );
+                            }
+                        }
+                    }
+                }
+                if s.is_idle() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(s.staged_meshes.is_empty());
+            assert!(s.stale_delivered.is_empty());
+        };
+
+        streamer.update_view(make_view(8.0, 8.0));
+        check_wave(&mut streamer, &mut live, &mut frame_ev);
+
+        // 大步平移 + 折返，同时在前缘触发细化、中带触发 TransitionSpec 翻转、后缘触发粗化。
+        for &(cx, cz) in &[(40.0_f32, 24.0), (88.0, 8.0), (24.0, -8.0), (8.0, 8.0)] {
+            streamer.update_view(make_view(cx, cz));
+            check_wave(&mut streamer, &mut live, &mut frame_ev);
+        }
     }
 }
