@@ -72,7 +72,7 @@ fn streaming_in_flight_limits(
 /// 归一化 SSE 参考视口高度（像素）。
 /// 客户端固定使用 `720.0` 作为 LOD SSE 参考高度（仅 `fov_y_rad` 从相机透视投影实时读取），
 /// 使世界空间 LOD 切分半径、活跃区块数与 GPU 几何显存在 720p / 1080p / 2K / 4K 及窗口缩放、无边框全屏切换下完全不变。
-pub(crate) const SSE_REFERENCE_HEIGHT_PX: f32 = 720.0;
+pub(crate) const SSE_REFERENCE_HEIGHT_PX: f32 = world::DEFAULT_SSE_VIEWPORT_HEIGHT_PX;
 
 thread_local! {
     static PACK_SCRATCH: RefCell<MeshPackScratch> = RefCell::new(MeshPackScratch::default());

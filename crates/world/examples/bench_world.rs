@@ -176,7 +176,15 @@ fn main() {
     let single_medians = bench_single_lod_gen_mesh(&generator);
     let start_lod = Instant::now();
     let mut streamer_lod = WorldStreamer::new(generator, StreamerConfig::default());
-    streamer_lod.update_focus(ChunkCoord::new(0, 0, 0), 8);
+    streamer_lod.update_view(world::LodViewParams {
+        camera_pos: [8.0, 8.0, 8.0],
+        camera_forward: [0.0, 0.0, 0.0],
+        fov_y_rad: world::DEFAULT_FOV_Y_RAD,
+        viewport_height_px: world::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+        max_lod: world::MAX_LOD_LEVEL,
+        quality: world::LodQuality::Medium,
+        root_radius: 8,
+    });
 
     let mut events_lod = Vec::with_capacity(24_000);
     streamer_lod.wait_until_idle(&mut events_lod);

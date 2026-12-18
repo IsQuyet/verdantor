@@ -805,7 +805,7 @@ pub(crate) fn verify_persist_stage_b(
         let probe_v = expectation.brick_ray_checks[0].2;
         let brick_chunk = ChunkCoord::from_world_voxel(probe_v[0], probe_v[1], probe_v[2]);
         let l1_coord = LodCoord::l0(brick_chunk).parent();
-        let l1_focus = brick_chunk.offset(6, 0, 0).expect("L1 远景焦点不得溢出");
+        let l1_focus = brick_chunk.offset(10, 0, 0).expect("L1 远景焦点不得溢出");
         streamer.update_focus(l1_focus, 3);
         streamer.wait_until_idle(&mut events);
         assert!(

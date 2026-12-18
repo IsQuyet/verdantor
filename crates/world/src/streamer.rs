@@ -999,10 +999,32 @@ impl WorldStreamer {
         }
     }
 
-    /// 更新关注中心与基础半径（兼容无相机朝向调用），委托给 `update_view` 驱动八叉树 Cut。
+    /// 使用默认投影参数（45° FOV / 720p SSE 参考高度）更新关注中心与根网格半径。
     pub fn update_focus(&mut self, center: ChunkCoord, load_radius: i64) {
-        let view =
-            LodViewParams::from_focus(center, load_radius, self.config.max_lod, self.lod_quality);
+        self.update_focus_with_projection(
+            center,
+            load_radius,
+            crate::lod_tree::DEFAULT_FOV_Y_RAD,
+            crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+        );
+    }
+
+    /// 使用显式透视投影参数更新关注中心与根网格半径，并委托给 `reconcile_view` 驱动八叉树 Cut。
+    pub fn update_focus_with_projection(
+        &mut self,
+        center: ChunkCoord,
+        root_radius: i64,
+        fov_y_rad: f32,
+        viewport_height_px: f32,
+    ) {
+        let view = LodViewParams::from_focus(
+            center,
+            root_radius,
+            fov_y_rad,
+            viewport_height_px,
+            self.config.max_lod,
+            self.lod_quality,
+        );
         self.reconcile_view(view, false);
     }
 
@@ -2517,7 +2539,12 @@ mod tests {
                 max_lod: MAX_LOD_LEVEL,
             },
         );
-        streamer.update_focus(ChunkCoord::new(0, 0, 0), 2);
+        streamer.update_focus_with_projection(
+            ChunkCoord::new(0, 0, 0),
+            2,
+            crate::lod_tree::DEFAULT_FOV_Y_RAD,
+            90.0,
+        );
         let mut live: HashSet<LodCoord> = HashSet::new();
         let mut live_non_empty_l0: HashSet<ChunkCoord> = HashSet::new();
 
@@ -2614,7 +2641,12 @@ mod tests {
 
         let common_min = [-8, -8, -8];
         let common_max = [15, 15, 15];
-        streamer.update_focus(ChunkCoord::new(2, 0, 0), 2);
+        streamer.update_focus_with_projection(
+            ChunkCoord::new(2, 0, 0),
+            2,
+            crate::lod_tree::DEFAULT_FOV_Y_RAD,
+            90.0,
+        );
         while !streamer.is_idle() {
             ev.clear();
             streamer.poll(&mut ev);
@@ -2626,7 +2658,12 @@ mod tests {
         }
 
         for next_focus in [ChunkCoord::new(4, 0, -2), ChunkCoord::new(40, 0, 0)] {
-            streamer.update_focus(next_focus, 2);
+            streamer.update_focus_with_projection(
+                next_focus,
+                2,
+                crate::lod_tree::DEFAULT_FOV_Y_RAD,
+                90.0,
+            );
             while !streamer.is_idle() {
                 ev.clear();
                 streamer.poll(&mut ev);
@@ -2852,7 +2889,12 @@ mod tests {
                 max_lod: MAX_LOD_LEVEL,
             },
         );
-        streamer.update_focus(ChunkCoord::new(0, 0, 0), 2);
+        streamer.update_focus_with_projection(
+            ChunkCoord::new(0, 0, 0),
+            2,
+            crate::lod_tree::DEFAULT_FOV_Y_RAD,
+            90.0,
+        );
         let mut live: HashSet<LodCoord> = HashSet::new();
         let mut ev = Vec::new();
 
@@ -3467,7 +3509,7 @@ mod tests {
         // 刷盘确认落盘，随后移出 L0 范围并触发远景 L1/L2 构网，验证冷块载荷从热内存彻底释放。
         streamer.flush_storage().unwrap();
         assert_eq!(storage.pending_dirty_count(), 0);
-        streamer.update_focus(ChunkCoord::new(8, 0, 0), 1);
+        streamer.update_focus(ChunkCoord::new(10, 0, 0), 1);
         streamer.wait_until_idle(&mut ev);
 
         assert!(streamer.chunk(target_cc).is_none());
@@ -3538,7 +3580,7 @@ mod tests {
 
         // 1. 先停留在远景（bad_coord 在 L1/L2 覆盖内、不在 L0 内）：LodOverlay 访问坏块，绝不伪造程序化远景进 mesh_cache。
         let mut ev = Vec::new();
-        streamer.update_focus(ChunkCoord::new(5, 0, 0), 2);
+        streamer.update_focus(ChunkCoord::new(11, 0, 0), 2);
         streamer.wait_until_idle(&mut ev);
         assert!(!streamer.lod_tree.contains_l0(bad_coord));
         assert!(streamer.is_chunk_faulted(bad_coord));
