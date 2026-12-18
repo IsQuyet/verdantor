@@ -143,6 +143,7 @@ pub struct PackedTerrainMesh {
 #[derive(Clone, Copy)]
 struct RemapEntry {
     mat_ids: [u16; 4],
+    mat_weights: [u8; 4],
     out_idx: u32,
     next: u32,
 }
@@ -177,19 +178,20 @@ pub fn pack_terrain_mesh(
 
     for tri in geometry.indices.chunks_exact(3) {
         let corners = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-        let slot_ids = align_triangle_materials([
+        let (slot_ids, fallback_weights) = align_triangle_materials([
             &geometry.vertices[corners[0]],
             &geometry.vertices[corners[1]],
             &geometry.vertices[corners[2]],
         ]);
 
         for orig_idx in corners {
-            if let Some(reused) = find_remapped(scratch, orig_idx, slot_ids) {
+            let vertex = &geometry.vertices[orig_idx];
+            let weights = encode_mat_weights(remap_weights(vertex, slot_ids, fallback_weights));
+            if let Some(reused) = find_remapped(scratch, orig_idx, slot_ids, weights) {
                 scratch.indices.push(reused);
                 continue;
             }
 
-            let vertex = &geometry.vertices[orig_idx];
             let pos_m = [
                 vertex.position[0] * VOXEL_METERS,
                 vertex.position[1] * VOXEL_METERS,
@@ -204,13 +206,14 @@ pub fn pack_terrain_mesh(
             positions.push(encode_packed_pos(pos_m));
             normals.push(encode_octahedral_normal(vertex.normal));
             mat_ids.push(slot_ids);
-            mat_weights.push(encode_mat_weights(remap_weights(vertex, slot_ids)));
+            mat_weights.push(weights);
             scratch.indices.push(out_idx);
 
             let prev = scratch.head[orig_idx];
             let entry_idx = u32::try_from(scratch.entries.len()).expect("重映射表项数不超过 u32");
             scratch.entries.push(RemapEntry {
                 mat_ids: slot_ids,
+                mat_weights: weights,
                 out_idx,
                 next: prev,
             });
@@ -271,11 +274,16 @@ pub fn pack_terrain_mesh(
 }
 
 #[inline]
-fn find_remapped(scratch: &MeshPackScratch, orig_idx: usize, slot_ids: [u16; 4]) -> Option<u32> {
+fn find_remapped(
+    scratch: &MeshPackScratch,
+    orig_idx: usize,
+    slot_ids: [u16; 4],
+    mat_weights: [u8; 4],
+) -> Option<u32> {
     let mut cursor = scratch.head[orig_idx];
     while cursor != u32::MAX {
         let entry = scratch.entries[cursor as usize];
-        if entry.mat_ids == slot_ids {
+        if entry.mat_ids == slot_ids && entry.mat_weights == mat_weights {
             return Some(entry.out_idx);
         }
         cursor = entry.next;
@@ -288,7 +296,7 @@ fn encode_mat_weights(weights: [f32; 4]) -> [u8; 4] {
     weights.map(|w| (w * 255.0 + 0.5).clamp(0.0, 255.0) as u8)
 }
 
-fn align_triangle_materials(corners: [&SurfaceVertex; 3]) -> [u16; 4] {
+fn align_triangle_materials(corners: [&SurfaceVertex; 3]) -> ([u16; 4], [f32; 4]) {
     let mut accum = [(0_u16, 0.0_f32); 12];
     let mut len = 0_usize;
 
@@ -309,7 +317,7 @@ fn align_triangle_materials(corners: [&SurfaceVertex; 3]) -> [u16; 4] {
     }
 
     if len == 0 {
-        return [0; 4];
+        return ([0; 4], [1.0, 0.0, 0.0, 0.0]);
     }
 
     if len > 4 {
@@ -317,15 +325,31 @@ fn align_triangle_materials(corners: [&SurfaceVertex; 3]) -> [u16; 4] {
         len = 4;
     }
 
-    let mut out = [0_u16; 4];
-    for (dst, &(id, _)) in out[..len].iter_mut().zip(&accum[..len]) {
-        *dst = id;
+    accum[..len].sort_unstable_by_key(|&(id, _)| id);
+
+    let mut slot_ids = [0_u16; 4];
+    let mut fallback_weights = [0.0_f32; 4];
+    let sum_w: f32 = accum[..len].iter().map(|&(_, w)| w).sum();
+    if sum_w > 0.0 {
+        let inv = 1.0 / sum_w;
+        for (i, &(id, w)) in accum[..len].iter().enumerate() {
+            slot_ids[i] = id;
+            fallback_weights[i] = w * inv;
+        }
+    } else {
+        for (i, &(id, _)) in accum[..len].iter().enumerate() {
+            slot_ids[i] = id;
+        }
+        fallback_weights[0] = 1.0;
     }
-    out[..len].sort_unstable();
-    out
+    (slot_ids, fallback_weights)
 }
 
-fn remap_weights(vertex: &SurfaceVertex, slot_ids: [u16; 4]) -> [f32; 4] {
+fn remap_weights(
+    vertex: &SurfaceVertex,
+    slot_ids: [u16; 4],
+    fallback_weights: [f32; 4],
+) -> [f32; 4] {
     let mut out = [0.0_f32; 4];
     let mut sum = 0.0_f32;
     for (slot, &id) in slot_ids.iter().enumerate() {
@@ -349,7 +373,7 @@ fn remap_weights(vertex: &SurfaceVertex, slot_ids: [u16; 4]) -> [f32; 4] {
         }
         out
     } else {
-        [1.0, 0.0, 0.0, 0.0]
+        fallback_weights
     }
 }
 
@@ -609,5 +633,66 @@ mod tests {
         assert!(matches!(u32_packed.mesh.indices(), Some(Indices::U32(_))));
         assert_eq!(u32_packed.stats.gpu_bytes, 65_536 * 24 + 65_538 * 4);
         assert_eq!(u32_packed.stats.gpu_bytes, mesh_gpu_bytes(&u32_packed.mesh));
+    }
+
+    #[test]
+    fn corner_losing_election_uses_triangle_weight_fallback_invariant_to_id_order() {
+        // 构造 8 材质交界三角形：角点 2 的 4 个材质 [E,F,G,H] 全部落选 Top-4 [A,B,C,D]。
+        // 无论材质数字 ID 如何重排，角点 2 必须按三角形累计权重比例分配代表材质，绝不涂成最小编号材质 100%。
+        let permutations: [[u16; 8]; 3] = [
+            [1, 2, 3, 4, 5, 6, 7, 8],
+            [80, 70, 60, 50, 40, 30, 20, 10],
+            [73, 19, 104, 5, 41, 88, 12, 60],
+        ];
+        let expected_logical = [0.275_f32, 0.275, 0.225, 0.225];
+        let mut scratch = MeshPackScratch::default();
+
+        for perm in permutations {
+            let [a, b, c, d, e, f, g, h] = perm;
+            let geometry = SurfaceGeometry {
+                vertices: vec![
+                    make_vertex(
+                        [0.0, 0.0, 0.0],
+                        &[(a, 0.30), (b, 0.30), (c, 0.20), (d, 0.20)],
+                    ),
+                    make_vertex(
+                        [1.0, 0.0, 0.0],
+                        &[(a, 0.25), (b, 0.25), (c, 0.25), (d, 0.25)],
+                    ),
+                    make_vertex(
+                        [0.0, 0.0, 1.0],
+                        &[(e, 0.25), (f, 0.25), (g, 0.25), (h, 0.25)],
+                    ),
+                ],
+                indices: vec![0, 1, 2],
+                enclosed_underground: false,
+            };
+            let packed = pack_terrain_mesh(&geometry, &mut scratch).expect("应成功打包");
+            let Some(VertexAttributeValues::Uint16x4(ids)) =
+                packed.mesh.attribute(ATTRIBUTE_MAT_IDS)
+            else {
+                panic!("缺少 ATTRIBUTE_MAT_IDS");
+            };
+            let Some(VertexAttributeValues::Unorm8x4(weights)) =
+                packed.mesh.attribute(ATTRIBUTE_MAT_WEIGHTS)
+            else {
+                panic!("缺少 ATTRIBUTE_MAT_WEIGHTS");
+            };
+
+            let corner_ids = ids[2];
+            let corner_w = weights[2];
+            for (logical_idx, &logical_id) in [a, b, c, d].iter().enumerate() {
+                let slot = corner_ids
+                    .iter()
+                    .position(|&id| id == logical_id)
+                    .expect("幸存材质必须出现在槽位中");
+                let actual_w = f32::from(corner_w[slot]) / 255.0;
+                assert!(
+                    (actual_w - expected_logical[logical_idx]).abs() < 0.01,
+                    "ID 排列 {perm:?} 下逻辑材质 {logical_idx} (id={logical_id}) 权重漂移: 期望 {}, 实际 {actual_w}",
+                    expected_logical[logical_idx]
+                );
+            }
+        }
     }
 }
