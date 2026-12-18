@@ -1,6 +1,8 @@
 use std::num::NonZeroU16;
 
-use mesher::{FIELD_EDGE, FIELD_EDGE2, SurfaceGeometry, SurfaceScratch};
+use mesher::{
+    FIELD_EDGE, FIELD_EDGE2, SurfaceGeometry, SurfaceScratch, TransitionFace, TransitionSpec,
+};
 use voxel::{
     CHUNK_EDGE, CHUNK_EDGE_USIZE, ChunkCoord, ChunkData, LiquidId, NaturalId, NaturalSample,
     VoxelSample,
@@ -151,7 +153,8 @@ pub struct TerrainGenerator {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LodHaloFill {
-    Empty,
+    EmptyNoBuffers,
+    EmptyWithBuffers(bool),
     SunlitSurface,
     EnclosedUnderground,
 }
@@ -354,7 +357,7 @@ impl TerrainGenerator {
     ) -> bool {
         !matches!(
             self.fill_lod_halo_impl(lod, scratch, surf_scratch, false),
-            LodHaloFill::Empty
+            LodHaloFill::EmptyNoBuffers | LodHaloFill::EmptyWithBuffers(_)
         )
     }
 
@@ -381,7 +384,7 @@ impl TerrainGenerator {
                 densities.fill(density);
                 materials.fill(mat);
             }
-            LodHaloFill::Empty
+            LodHaloFill::EmptyNoBuffers
         };
 
         let Some([ox, oy, oz]) = lod.origin_voxel() else {
@@ -390,12 +393,11 @@ impl TerrainGenerator {
         let step = lod.step();
         let step_f = step as f32;
         let inv_step = 1.0_f32 / step_f;
-        let sample_offset = if step == 1 { 0 } else { step / 2 };
-        let half_voxel = if step == 1 { 0.5_f32 } else { 0.0_f32 };
+        let half_voxel = 0.5_f32;
 
-        let halo_ox = ox - 2 * step + sample_offset;
-        let halo_oy = oy - 2 * step + sample_offset;
-        let halo_oz = oz - 2 * step + sample_offset;
+        let halo_ox = ox - 2 * step;
+        let halo_oy = oy - 2 * step;
+        let halo_oz = oz - 2 * step;
 
         let base_f = self.config.base_height as f32;
         let min_y_f = halo_oy as f32 + half_voxel;
@@ -548,7 +550,7 @@ impl TerrainGenerator {
         let has_inside = (and_acc & 0x80) == 0;
         let has_outside = (or_acc & 0x80) != 0;
         if !(has_inside && has_outside) {
-            return LodHaloFill::Empty;
+            return LodHaloFill::EmptyWithBuffers(!has_inside);
         }
         if deep_below_surface || max_y_f <= min_h - rock_margin {
             LodHaloFill::EnclosedUnderground
@@ -557,28 +559,114 @@ impl TerrainGenerator {
         }
     }
 
-    /// 生成指定 LOD 区块的自然曲面网格（仅在等值面穿越边带时写入 `out`）。
+    /// 采样指定 `fine_level`（`0..=3`）在世界 L0 体素点 `(wx, wy, wz)` 处的程序化自然体素（精确对齐 `(wx + 0.5, wy + 0.5, wz + 0.5)`）。
+    #[must_use]
+    pub(crate) fn sample_lod_natural_point(
+        &self,
+        fine_level: u8,
+        wx: i64,
+        wy: i64,
+        wz: i64,
+    ) -> NaturalSample {
+        let fine_step = 1_i64 << fine_level;
+        let fine_step_f = fine_step as f32;
+        let inv_step = 1.0_f32 / fine_step_f;
+        let wy_f = wy as f32 + 0.5;
+        let base_f = self.config.base_height as f32;
+        let (h, inv_norm) = self.eval_height_at(wx, wz);
+        let terrain_dist = (wy_f - h) * inv_norm;
+        let mut dist = terrain_dist;
+
+        let allow_caves = self.config.caves && fine_level <= 1;
+        let rel_y = wy_f - base_f;
+        let in_cave_y = allow_caves && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y);
+        if in_cave_y {
+            let cave_dist = self.eval_cave_at(wx, wy, wz, fine_level);
+            let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
+            dist = dist.max(cave_dist.min(roof_cap));
+        }
+
+        let density = encode_distance_f32(dist * inv_step);
+        let mat = if density < NaturalSample::SURFACE {
+            classify_material(
+                &self.nz,
+                terrain_dist * inv_step,
+                wy_f,
+                self.config.sea_level as f32,
+                inv_norm,
+                in_cave_y && dist > terrain_dist + 0.01,
+            )
+        } else {
+            return NaturalSample::from_density(density, self.nz.rock);
+        };
+        NaturalSample::from_density(density, mat)
+    }
+
+    /// 为指定粗 LOD 区块的激活 1:2 过渡面稀疏填充细分辨率板条。
+    pub(crate) fn fill_transition_slab_for_face(
+        &self,
+        lod: LodCoord,
+        face: TransitionFace,
+        surf_scratch: &mut SurfaceScratch,
+    ) {
+        if lod.level == 0 {
+            return;
+        }
+        let Some([ox, oy, oz]) = lod.origin_voxel() else {
+            return;
+        };
+        let fine_level = lod.level - 1;
+        let fine_step = 1_i64 << fine_level;
+        surf_scratch.fill_transition_slab_sparse(face, |dx, dy, dz| {
+            let wx = ox + i64::from(dx) * fine_step;
+            let wy = oy + i64::from(dy) * fine_step;
+            let wz = oz + i64::from(dz) * fine_step;
+            self.sample_lod_natural_point(fine_level, wx, wy, wz)
+        });
+    }
+
+    /// 生成指定 LOD 区块的自然曲面网格（仅在等值面穿越边带或细过渡面存在穿越时写入 `out`）。
     ///
-    /// 对完整埋藏于程序化地表高程带以下的未编辑地下粗块（`EnclosedUnderground`），将顶点天光置 0，
+    /// 对完整埋藏于程序化地表高程带以下的未编辑地下粗块（`EnclosedUnderground`），将 `enclosed_underground` 置 `true`，
     /// 使其与 L0 零天光块统一走物理完备的零天光免阴影投射路径。
     pub fn generate_lod_mesh_into(
         &self,
         lod: LodCoord,
         gen_scratch: &mut WorldgenScratch,
         surf_scratch: &mut SurfaceScratch,
-        skirt_depth: f32,
+        spec: TransitionSpec,
         out: &mut SurfaceGeometry,
     ) {
         out.vertices.clear();
         out.indices.clear();
         out.enclosed_underground = false;
+        let fill_slabs = |surf: &mut SurfaceScratch| {
+            if lod.level > 0 && spec.faces != 0 {
+                for face in TransitionFace::ALL {
+                    if (spec.faces & face.bit()) != 0 {
+                        self.fill_transition_slab_for_face(lod, face, surf);
+                    }
+                }
+            }
+        };
         match self.fill_lod_halo_impl(lod, gen_scratch, surf_scratch, false) {
-            LodHaloFill::Empty => {}
+            LodHaloFill::EmptyNoBuffers => {}
+            LodHaloFill::EmptyWithBuffers(coarse_side_is_air) => {
+                if lod.level > 0 && spec.faces != 0 {
+                    fill_slabs(surf_scratch);
+                    if surf_scratch.any_transition_slab_has_surface(spec.faces, coarse_side_is_air)
+                    {
+                        surf_scratch.extract_mc_transvoxel_decoded(lod.level, spec, out);
+                    }
+                }
+            }
             LodHaloFill::SunlitSurface => {
-                surf_scratch.extract_decoded_with_skirt(out, skirt_depth);
+                fill_slabs(surf_scratch);
+                surf_scratch.extract_mc_transvoxel_decoded(lod.level, spec, out);
             }
             LodHaloFill::EnclosedUnderground => {
-                surf_scratch.extract_decoded_with_skirt(out, skirt_depth);
+                fill_slabs(surf_scratch);
+                surf_scratch.extract_mc_transvoxel_decoded(lod.level, spec, out);
                 out.enclosed_underground = true;
             }
         }
@@ -752,18 +840,7 @@ impl TerrainGenerator {
                 let base_idx = coarse_edge * (gy + coarse_edge * gz);
                 for gx in 0..coarse_edge {
                     let wx = ox + gx as i64 * coarse_step;
-                    let (n1, n2) = noise3_pair(
-                        self.config.seed,
-                        CAVE_DOMAIN_A,
-                        CAVE_DOMAIN_B,
-                        5,
-                        wx,
-                        wy,
-                        wz,
-                    );
-                    let n3 = noise3(self.config.seed, CAVE_DOMAIN_C, 4, wx, wy, wz);
-                    let r2 = n1 * n1 + n2 * n2 + 0.04 * n3;
-                    let dist = (CAVE_THRESHOLD - r2) * CAVE_DIST_SCALE;
+                    let dist = eval_cave_raw(self.config.seed, wx, wy, wz);
                     c_min = c_min.min(dist);
                     c_max = c_max.max(dist);
                     scratch.cave_coarse[base_idx + gx] = dist;
@@ -772,6 +849,130 @@ impl TerrainGenerator {
         }
         (c_min, c_max)
     }
+
+    fn eval_height_at(&self, wx: i64, wz: i64) -> (f32, f32) {
+        let mut h = self.config.base_height as f32;
+        let mut grad_x = 0.0_f32;
+        let mut grad_z = 0.0_f32;
+        let relief = self.config.relief;
+        for (octave_idx, spec) in HEIGHT_OCTAVES.iter().enumerate() {
+            let amp = relief * spec.weight * 1.4;
+            let domain = HEIGHT_DOMAIN + octave_idx as u64;
+            let shift = spec.shift;
+            let cell = 1_i64 << shift;
+            let inv_cell = 1.0_f32 / cell as f32;
+            let mask = cell - 1;
+            let cell_x = wx >> shift;
+            let cell_z = wz >> shift;
+            let tx = ((wx & mask) as f32 + 0.5) * inv_cell;
+            let tz = ((wz & mask) as f32 + 0.5) * inv_cell;
+            let g00 = grad2(self.config.seed, domain, cell_x, cell_z);
+            let g10 = grad2(self.config.seed, domain, cell_x + 1, cell_z);
+            let g01 = grad2(self.config.seed, domain, cell_x, cell_z + 1);
+            let g11 = grad2(self.config.seed, domain, cell_x + 1, cell_z + 1);
+            let fx = fade(tx);
+            let fz = fade(tz);
+            let dfx = fade_deriv(tx);
+            let dfz = fade_deriv(tz);
+            let d00 = g00[0] * tx + g00[1] * tz;
+            let d10 = g10[0] * (tx - 1.0) + g10[1] * tz;
+            let d01 = g01[0] * tx + g01[1] * (tz - 1.0);
+            let d11 = g11[0] * (tx - 1.0) + g11[1] * (tz - 1.0);
+            let nx0 = d00 + fx * (d10 - d00);
+            let nx1 = d01 + fx * (d11 - d01);
+            h += (nx0 + fz * (nx1 - nx0)) * amp;
+            let dnx0_dx = dfx * (d10 - d00) + g00[0] + fx * (g10[0] - g00[0]);
+            let dnx1_dx = dfx * (d11 - d01) + g01[0] + fx * (g11[0] - g01[0]);
+            grad_x += (dnx0_dx + fz * (dnx1_dx - dnx0_dx)) * inv_cell * amp;
+            let dnx0_dz = g00[1] + fx * (g10[1] - g00[1]);
+            let dnx1_dz = g01[1] + fx * (g11[1] - g01[1]);
+            grad_z += (dfz * (nx1 - nx0) + dnx0_dz + fz * (dnx1_dz - dnx0_dz)) * inv_cell * amp;
+        }
+        (h, 1.0 / (1.0 + grad_x * grad_x + grad_z * grad_z).sqrt())
+    }
+
+    fn eval_cave_at(&self, wx: i64, wy: i64, wz: i64, fine_level: u8) -> f32 {
+        let fine_step = 1_i64 << fine_level;
+        let gs = COARSE_STEP as i64 * fine_step;
+        let offset = if fine_level == 0 { 0 } else { 2 * fine_step };
+        let gx0 = (wx - offset).div_euclid(gs) * gs + offset;
+        let gy0 = (wy - offset).div_euclid(gs) * gs + offset;
+        let gz0 = (wz - offset).div_euclid(gs) * gs + offset;
+        let inv_gs = 1.0_f32 / gs as f32;
+        let fx = (wx - gx0) as f32 * inv_gs;
+        let fy = (wy - gy0) as f32 * inv_gs;
+        let fz = (wz - gz0) as f32 * inv_gs;
+
+        let sample = |ox: i64, oy: i64, oz: i64| eval_cave_raw(self.config.seed, ox, oy, oz);
+        let c000 = sample(gx0, gy0, gz0);
+        let c100 = if fx > 0.0 {
+            sample(gx0 + gs, gy0, gz0)
+        } else {
+            c000
+        };
+        let c010 = if fy > 0.0 {
+            sample(gx0, gy0 + gs, gz0)
+        } else {
+            c000
+        };
+        let c110 = if fx > 0.0 && fy > 0.0 {
+            sample(gx0 + gs, gy0 + gs, gz0)
+        } else if fx > 0.0 {
+            c100
+        } else {
+            c010
+        };
+        let c001 = if fz > 0.0 {
+            sample(gx0, gy0, gz0 + gs)
+        } else {
+            c000
+        };
+        let c101 = if fz > 0.0 {
+            if fx > 0.0 {
+                sample(gx0 + gs, gy0, gz0 + gs)
+            } else {
+                c001
+            }
+        } else {
+            c100
+        };
+        let c011 = if fz > 0.0 {
+            if fy > 0.0 {
+                sample(gx0, gy0 + gs, gz0 + gs)
+            } else {
+                c001
+            }
+        } else {
+            c010
+        };
+        let c111 = if fz > 0.0 {
+            if fx > 0.0 && fy > 0.0 {
+                sample(gx0 + gs, gy0 + gs, gz0 + gs)
+            } else if fx > 0.0 {
+                c101
+            } else {
+                c011
+            }
+        } else {
+            c110
+        };
+
+        let x00 = c000 + fx * (c100 - c000);
+        let x10 = c010 + fx * (c110 - c010);
+        let x01 = c001 + fx * (c101 - c001);
+        let x11 = c011 + fx * (c111 - c011);
+        let y0 = x00 + fy * (x10 - x00);
+        let y1 = x01 + fy * (x11 - x01);
+        y0 + fz * (y1 - y0)
+    }
+}
+
+#[inline]
+fn eval_cave_raw(seed: u64, wx: i64, wy: i64, wz: i64) -> f32 {
+    let (n1, n2) = noise3_pair(seed, CAVE_DOMAIN_A, CAVE_DOMAIN_B, 5, wx, wy, wz);
+    let n3 = noise3(seed, CAVE_DOMAIN_C, 4, wx, wy, wz);
+    let r2 = n1 * n1 + n2 * n2 + 0.04 * n3;
+    (CAVE_THRESHOLD - r2) * CAVE_DIST_SCALE
 }
 
 #[inline]
@@ -1096,14 +1297,14 @@ mod tests {
             LodCoord::new(2, ChunkCoord::new(0, -1, 0)),
             &mut gen_scratch,
             &mut surf_scratch,
-            0.75,
+            TransitionSpec::NONE,
             &mut geom_caves,
         );
         no_caves.generate_lod_mesh_into(
             LodCoord::new(2, ChunkCoord::new(0, -1, 0)),
             &mut gen_scratch,
             &mut surf_scratch,
-            0.75,
+            TransitionSpec::NONE,
             &mut geom_no_caves,
         );
         assert_eq!(geom_caves, geom_no_caves);
@@ -1115,7 +1316,7 @@ mod tests {
                 LodCoord::new(level, ChunkCoord::new(0, 0, 0)),
                 &mut gen_scratch,
                 &mut surf_scratch,
-                if level > 0 { 0.75 } else { 0.0 },
+                TransitionSpec::NONE,
                 &mut geom,
             );
             assert!(!geom.is_empty(), "L{level} 地表块应产出非空自然曲面");
@@ -1134,7 +1335,7 @@ mod tests {
                         LodCoord::new(1, ChunkCoord::new(cx, cy, cz)),
                         &mut gen_scratch,
                         &mut surf_scratch,
-                        1.5,
+                        TransitionSpec::NONE,
                         &mut geom,
                     );
                     if !geom.is_empty() {
@@ -1152,5 +1353,43 @@ mod tests {
             found_dark_l1,
             "应能定位至少一个非空深层地下 L1 洞穴块用于回归验证"
         );
+    }
+
+    #[test]
+    fn procedural_l1_transition_slab_aligns_bit_exact_with_l0_boundary() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut gs = WorldgenScratch::default();
+        let mut ss = SurfaceScratch::default();
+        let l1 = LodCoord::new(1, ChunkCoord::new(-1, 0, 0));
+        let mut l1_geom = SurfaceGeometry::default();
+        generator.generate_lod_mesh_into(
+            l1,
+            &mut gs,
+            &mut ss,
+            TransitionSpec::uniform(TransitionFace::PosX.bit()),
+            &mut l1_geom,
+        );
+        assert!(!l1_geom.is_empty());
+
+        // 验证 sample_lod_natural_point(0, ...) 与 generate_chunk_with(...) 在 L0 边界 x=0 面逐体素位级一致
+        let l0_chunk = generator.generate_chunk_with(ChunkCoord::new(0, 0, 0), &mut gs);
+        for z in 0..32_u8 {
+            for y in 0..32_u8 {
+                let expected = l0_chunk
+                    .get(voxel::LocalPos::new(0, y, z).unwrap().index())
+                    .natural;
+                let sampled = generator.sample_lod_natural_point(0, 0, i64::from(y), i64::from(z));
+                assert_eq!(
+                    sampled.density(),
+                    expected.density(),
+                    "L1 TransitionSlab (0,{y},{z}) 密度必须与 L0 块逐位一致"
+                );
+                assert_eq!(
+                    sampled.material(),
+                    expected.material(),
+                    "L1 TransitionSlab (0,{y},{z}) 材质必须与 L0 块逐位一致"
+                );
+            }
+        }
     }
 }

@@ -1,6 +1,8 @@
 use std::{collections::HashMap, fs, hint::black_box, path::PathBuf, sync::Arc, time::Instant};
 
-use mesher::{ChunkNeighborhood, SurfaceGeometry, SurfaceScratch, extract_surface_into};
+use mesher::{
+    ChunkNeighborhood, SurfaceGeometry, SurfaceScratch, TransitionSpec, extract_surface_into,
+};
 use voxel::{BlockId, CHUNK_VOLUME, ChunkCoord, ChunkData, ChunkIndex, NaturalId};
 use world::{
     BLOCK_AIR, CharacterInput, CharacterState, ChunkCollider, ContentRegistry, LOD_LEVEL_COUNT,
@@ -10,7 +12,6 @@ use world::{
 
 const WARMUP: usize = 10;
 const SAMPLES: usize = 101;
-const LOD_SKIRT_DEPTH: f32 = 1.5;
 
 fn median_us(mut samples: Vec<f64>) -> f64 {
     samples.sort_by(f64::total_cmp);
@@ -48,7 +49,7 @@ fn bench_single_lod_gen_mesh(generator: &TerrainGenerator) -> [f64; LOD_LEVEL_CO
     let mut surf_scratch = SurfaceScratch::default();
     let mut geom = SurfaceGeometry::default();
 
-    // L0：用真实 26 个已存在邻块 + 单块生成与 SurfaceNets 构网耗时。
+    // L0：用真实 26 个已存在邻块 + 单块生成与 MC 构网耗时。
     let l0_center = ChunkCoord::new(1, 0, -1);
     let neighbor_chunks: Vec<ChunkData> = (0..27)
         .map(|slot| {
@@ -79,7 +80,7 @@ fn bench_single_lod_gen_mesh(generator: &TerrainGenerator) -> [f64; LOD_LEVEL_CO
     }
     medians[0] = median_us(l0_times);
 
-    // L1–L4：按步长直接填充 36³ 边带 + SurfaceNets（含边界裙边）。
+    // L1–L4：按步长直接填充 36³ 边带 + MC+Transvoxel。
     for (level, slot) in medians.iter_mut().enumerate().skip(1) {
         let coord = LodCoord::new(level as u8, ChunkCoord::new(0, 0, 0));
         for _ in 0..WARMUP {
@@ -87,7 +88,7 @@ fn bench_single_lod_gen_mesh(generator: &TerrainGenerator) -> [f64; LOD_LEVEL_CO
                 black_box(coord),
                 &mut gen_scratch,
                 &mut surf_scratch,
-                LOD_SKIRT_DEPTH,
+                TransitionSpec::NONE,
                 &mut geom,
             );
             black_box(&geom);
@@ -99,7 +100,7 @@ fn bench_single_lod_gen_mesh(generator: &TerrainGenerator) -> [f64; LOD_LEVEL_CO
                 black_box(coord),
                 &mut gen_scratch,
                 &mut surf_scratch,
-                LOD_SKIRT_DEPTH,
+                TransitionSpec::NONE,
                 &mut geom,
             );
             times.push(start.elapsed().as_secs_f64() * 1_000_000.0);

@@ -448,7 +448,7 @@ impl WorldCollider {
         self.chunks.is_empty()
     }
 
-    /// 区块级 3D DDA + 共享 BVH 射线拾取（考虑 SurfaceNets 跨越块边界 0.5 格的悬挑）。
+    /// 区块级 3D DDA + 共享 BVH 射线拾取（考虑跨越块边界 0.5 格的悬挑）。
     #[must_use]
     pub fn raycast(
         &self,

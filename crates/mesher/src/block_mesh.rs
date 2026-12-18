@@ -1,5 +1,5 @@
 use crate::neighborhood::{BLOCK_EDGE, BLOCK_EDGE2, BLOCK_HALO, BLOCK_VOLUME};
-use crate::surface_nets::{SurfaceGeometry, SurfaceVertex};
+use crate::surface::{SurfaceGeometry, SurfaceVertex};
 use voxel::{BlockId, CHUNK_EDGE_USIZE, NaturalId};
 
 /// 硬方块材质高位标志位，编入 [`SurfaceVertex::materials`] 首槽位以与自然材质共享同一缓冲与单一 `TerrainMaterial`。

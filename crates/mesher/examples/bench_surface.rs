@@ -1,8 +1,8 @@
 use std::{hint::black_box, num::NonZeroU16, time::Instant};
 
 use mesher::{
-    ChunkNeighborhood, SurfaceGeometry, SurfaceScratch, extract_surface,
-    extract_surface_with_skirt_into,
+    ChunkNeighborhood, SurfaceGeometry, SurfaceScratch, TransitionFace, TransitionSpec,
+    extract_mc_transvoxel_into, extract_surface, extract_surface_into,
 };
 use voxel::{BlockId, ChunkData, NaturalId, NaturalSample, VoxelSample};
 
@@ -204,12 +204,7 @@ fn median_us(mut samples: Vec<f64>) -> f64 {
     samples[samples.len() / 2]
 }
 
-fn bench_fixture(
-    name: &str,
-    grid: &[ChunkData; 27],
-    missing_default: NaturalSample,
-    skirt_depth: f32,
-) {
+fn bench_fixture(name: &str, grid: &[ChunkData; 27], missing_default: NaturalSample) {
     let refs: [Option<&ChunkData>; 27] = std::array::from_fn(|i| Some(&grid[i]));
     let nb = ChunkNeighborhood::from_grid(refs)
         .unwrap()
@@ -218,12 +213,7 @@ fn bench_fixture(
 
     for _ in 0..WARMUP {
         let mut g = SurfaceGeometry::default();
-        extract_surface_with_skirt_into(
-            black_box(&nb),
-            black_box(&mut scratch),
-            skirt_depth,
-            &mut g,
-        );
+        extract_surface_into(black_box(&nb), black_box(&mut scratch), &mut g);
         black_box(g);
     }
 
@@ -231,12 +221,7 @@ fn bench_fixture(
     for _ in 0..SAMPLES {
         let start = Instant::now();
         let mut geom = SurfaceGeometry::default();
-        extract_surface_with_skirt_into(
-            black_box(&nb),
-            black_box(&mut scratch),
-            skirt_depth,
-            &mut geom,
-        );
+        extract_surface_into(black_box(&nb), black_box(&mut scratch), &mut geom);
         e2e_times.push(start.elapsed().as_secs_f64() * 1_000_000.0);
         black_box(geom);
     }
@@ -255,19 +240,14 @@ fn bench_fixture(
     if may_cross {
         for _ in 0..SAMPLES {
             let start = Instant::now();
-            scratch.extract_decoded_with_skirt(black_box(&mut geom), skirt_depth);
+            scratch.extract_decoded(black_box(&mut geom));
             extract_times.push(start.elapsed().as_secs_f64() * 1_000_000.0);
         }
     } else {
         extract_times.resize(SAMPLES, 0.0);
     }
 
-    let mut final_geom = SurfaceGeometry::default();
-    if skirt_depth <= 0.0 {
-        final_geom = extract_surface(&nb, &mut scratch);
-    } else {
-        extract_surface_with_skirt_into(&nb, &mut scratch, skirt_depth, &mut final_geom);
-    }
+    let final_geom = extract_surface(&nb, &mut scratch);
     let active_influences: usize = final_geom
         .vertices
         .iter()
@@ -276,7 +256,8 @@ fn bench_fixture(
     let fixed_slots = final_geom.vertices.len() * 4;
 
     println!(
-        "{name:<16} | e2e={e2e:8.2} us | decode={dec:7.2} us | extract={ext:7.2} us | verts={verts:5} | tris={tris:5} | active_inf={act:5} (slots={slots})",
+        "{name:<16} | e2e={e2e:8.2} us | decode={dec:7.2} us | extract={ext:7.2} us | verts={verts:5} | tris={tris:5} | active_inf={act:5} (slots={slots}) | scratch={} B",
+        scratch.memory_bytes(),
         e2e = median_us(e2e_times),
         dec = median_us(decode_times),
         ext = median_us(extract_times),
@@ -294,7 +275,7 @@ fn bench_block_fixture(name: &str, grid: &[ChunkData; 27]) {
 
     for _ in 0..WARMUP {
         let mut g = SurfaceGeometry::default();
-        extract_surface_with_skirt_into(black_box(&nb), black_box(&mut scratch), 0.0, &mut g);
+        extract_surface_into(black_box(&nb), black_box(&mut scratch), &mut g);
         black_box(g);
     }
 
@@ -302,7 +283,7 @@ fn bench_block_fixture(name: &str, grid: &[ChunkData; 27]) {
     for _ in 0..SAMPLES {
         let start = Instant::now();
         let mut geom = SurfaceGeometry::default();
-        extract_surface_with_skirt_into(black_box(&nb), black_box(&mut scratch), 0.0, &mut geom);
+        extract_surface_into(black_box(&nb), black_box(&mut scratch), &mut geom);
         e2e_times.push(start.elapsed().as_secs_f64() * 1_000_000.0);
         black_box(geom);
     }
@@ -366,28 +347,72 @@ fn main() {
     let house_grid = build_mixed_house_grid();
 
     println!(
-        "SurfaceNets benchmark (warmup={WARMUP}, samples={SAMPLES}, median us, sizeof(SurfaceVertex)={}):",
+        "MC + Transvoxel benchmark (warmup={WARMUP}, samples={SAMPLES}, median us, sizeof(SurfaceVertex)={}):",
         std::mem::size_of::<mesher::SurfaceVertex>()
     );
-    bench_fixture("air", &air_grid, NaturalSample::AIR, 0.0);
+    bench_fixture("air", &air_grid, NaturalSample::AIR);
     bench_fixture(
         "uniform_rock",
         &rock_grid,
         NaturalSample::saturated(NaturalId(1)),
-        0.0,
     );
-    bench_fixture("plane", &plane_grid, NaturalSample::AIR, 0.0);
+    bench_fixture("plane", &plane_grid, NaturalSample::AIR);
     bench_fixture(
         "cavity",
         &cavity_grid,
         NaturalSample::saturated(NaturalId(1)),
-        0.0,
     );
-    bench_fixture("hills_multi_mat", &hills_grid, NaturalSample::AIR, 0.0);
-    bench_fixture("hills_skirt", &hills_grid, NaturalSample::AIR, 0.75);
+    bench_fixture("hills_multi_mat", &hills_grid, NaturalSample::AIR);
     println!("--- BlockMesh + ContactSurface fixtures ---");
     bench_block_fixture("block_wall", &wall_grid);
     bench_block_fixture("block_checker", &checker_grid);
     bench_block_fixture("contact_solid", &contact_grid);
     bench_block_fixture("mixed_house", &house_grid);
+
+    // 1:2 Transvoxel sparse transition benchmark (PosX active)
+    let mut trans_scratch = SurfaceScratch::default();
+    let refs: [Option<&ChunkData>; 27] = std::array::from_fn(|i| Some(&hills_grid[i]));
+    let nb = ChunkNeighborhood::from_grid(refs).unwrap();
+    let _ = trans_scratch.decode_halo(&nb);
+    let mut trans_geom = SurfaceGeometry::default();
+    for _ in 0..WARMUP {
+        trans_scratch
+            .fill_transition_slab_sparse(TransitionFace::PosX, |_, _, _| NaturalSample::AIR);
+        extract_mc_transvoxel_into(
+            black_box(&nb),
+            black_box(&mut trans_scratch),
+            1,
+            TransitionSpec::uniform(TransitionFace::PosX.bit()),
+            &mut trans_geom,
+        );
+    }
+    let mut trans_times = Vec::with_capacity(SAMPLES);
+    let mut sampled_pts = 0;
+    for _ in 0..SAMPLES {
+        let start = Instant::now();
+        sampled_pts =
+            trans_scratch.fill_transition_slab_sparse(TransitionFace::PosX, |dx, dy, dz| {
+                let x = dx as f32 + 0.5;
+                let y = dy as f32 + 0.5;
+                let z = dz as f32 + 0.5;
+                let h = 16.0 + 7.5 * (x * 0.11).sin() + 6.5 * (z * 0.13).cos();
+                NaturalSample::from_density(
+                    NaturalSample::encode_distance(f64::from(y - h)),
+                    NonZeroU16::new(1).unwrap(),
+                )
+            });
+        trans_scratch.extract_mc_transvoxel_decoded(
+            1,
+            TransitionSpec::uniform(TransitionFace::PosX.bit()),
+            &mut trans_geom,
+        );
+        trans_times.push(start.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    println!(
+        "lod1_2_trans_posx| sparse_pts={sampled_pts:5} | slab+extract={:7.2} us | verts={:5} | tris={:5} | scratch={} B",
+        median_us(trans_times),
+        trans_geom.vertex_count(),
+        trans_geom.triangle_count(),
+        trans_scratch.memory_bytes(),
+    );
 }

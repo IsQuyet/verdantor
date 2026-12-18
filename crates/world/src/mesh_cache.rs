@@ -13,13 +13,34 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use mesher::SurfaceGeometry;
+use mesher::{SurfaceGeometry, TransitionSpec};
 use voxel::ChunkCoord;
 
 use crate::lod::LodCoord;
 
 pub(crate) const DEFAULT_MESH_LRU_MAX_ENTRIES: usize = 512;
 pub(crate) const DEFAULT_MESH_LRU_MAX_BYTES: usize = 24 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct MeshCacheKey {
+    coord: LodCoord,
+    transition: TransitionSpec,
+}
+
+impl MeshCacheKey {
+    #[inline]
+    const fn new(coord: LodCoord, transition: TransitionSpec) -> Self {
+        let canonical = if coord.level == 0 || transition.faces == 0 {
+            TransitionSpec::NONE
+        } else {
+            transition
+        };
+        Self {
+            coord,
+            transition: canonical,
+        }
+    }
+}
 
 struct CacheEntry {
     geometry: Arc<SurfaceGeometry>,
@@ -28,9 +49,10 @@ struct CacheEntry {
 }
 
 /// 固定条目与字节预算的几何 LRU 缓存（供 `WorldStreamer` 边界复现与客户端 `Weak` GPU 缓存联动）。
+/// 缓存键同时包含 [`LodCoord`] 与规范化 [`TransitionSpec`]，确保不会把旧过渡面掩码的粗网格误发给新切面。
 pub(crate) struct MeshLruCache {
-    entries: HashMap<LodCoord, CacheEntry>,
-    order: VecDeque<(LodCoord, u64)>,
+    entries: HashMap<MeshCacheKey, CacheEntry>,
+    order: VecDeque<(MeshCacheKey, u64)>,
     total_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
@@ -53,19 +75,27 @@ impl MeshLruCache {
     }
 
     /// 将最新构建的网格写入或刷新到 LRU 头部；超大单块不挤爆预算。
-    pub(crate) fn insert(&mut self, coord: LodCoord, geometry: Arc<SurfaceGeometry>) {
+    pub(crate) fn insert(
+        &mut self,
+        coord: LodCoord,
+        transition: TransitionSpec,
+        geometry: Arc<SurfaceGeometry>,
+    ) {
         if self.max_entries == 0 || self.max_bytes == 0 {
             return;
         }
+        let key = MeshCacheKey::new(coord, transition);
         let bytes = geometry.memory_bytes();
         if bytes > self.max_bytes / 4 {
-            self.invalidate(coord);
+            if let Some(prev) = self.entries.remove(&key) {
+                self.total_bytes -= prev.bytes;
+            }
             return;
         }
         self.clock = self.clock.wrapping_add(1);
         let stamp = self.clock;
         if let Some(prev) = self.entries.insert(
-            coord,
+            key,
             CacheEntry {
                 geometry,
                 bytes,
@@ -75,19 +105,24 @@ impl MeshLruCache {
             self.total_bytes -= prev.bytes;
         }
         self.total_bytes += bytes;
-        self.order.push_back((coord, stamp));
+        self.order.push_back((key, stamp));
         self.evict_if_needed();
     }
 
-    /// 按坐标命中缓存并刷新其最近使用时间戳。
+    /// 按坐标与过渡掩码命中缓存并刷新其最近使用时间戳。
     #[must_use]
-    pub(crate) fn get(&mut self, coord: LodCoord) -> Option<Arc<SurfaceGeometry>> {
-        let entry = self.entries.get_mut(&coord)?;
+    pub(crate) fn get(
+        &mut self,
+        coord: LodCoord,
+        transition: TransitionSpec,
+    ) -> Option<Arc<SurfaceGeometry>> {
+        let key = MeshCacheKey::new(coord, transition);
+        let entry = self.entries.get_mut(&key)?;
         self.clock = self.clock.wrapping_add(1);
         let stamp = self.clock;
         entry.stamp = stamp;
         let geom = Arc::clone(&entry.geometry);
-        self.order.push_back((coord, stamp));
+        self.order.push_back((key, stamp));
         self.hits += 1;
         if self.order.len() > self.entries.len().saturating_mul(4).max(64) {
             self.compact_order();
@@ -95,14 +130,28 @@ impl MeshLruCache {
         Some(geom)
     }
 
-    /// 精确失效单个节点（编辑、光场变化或脏 LOD 刷新时调用）。
+    /// 精确失效单个节点（L0 编辑、光场变化或脏 LOD 刷新时失效该坐标全部过渡变体）。
     pub(crate) fn invalidate(&mut self, coord: LodCoord) {
-        if let Some(prev) = self.entries.remove(&coord) {
-            self.total_bytes -= prev.bytes;
+        if coord.level == 0 {
+            let key = MeshCacheKey::new(coord, TransitionSpec::NONE);
+            if let Some(prev) = self.entries.remove(&key) {
+                self.total_bytes -= prev.bytes;
+            }
+            return;
         }
+        let mut removed_bytes = 0_usize;
+        self.entries.retain(|k, entry| {
+            if k.coord == coord {
+                removed_bytes += entry.bytes;
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes -= removed_bytes;
     }
 
-    /// 失效 L0 区块的 `3×3×3` 邻域（SurfaceNets 边带与块光）及正下方整列（垂直天光遮挡）。
+    /// 失效 L0 区块的 `3×3×3` 邻域（36³ 自然边带与 34³ 方块边带）及正下方整列（垂直天光遮挡）。
     pub(crate) fn invalidate_l0_edit(&mut self, center: ChunkCoord) {
         for dz in -1_i64..=1 {
             for dy in -1_i64..=1 {
@@ -116,12 +165,17 @@ impl MeshLruCache {
         let below_col: Vec<LodCoord> = self
             .entries
             .keys()
-            .copied()
-            .filter(|lod| {
-                lod.level == 0
+            .filter_map(|k| {
+                let lod = k.coord;
+                if lod.level == 0
                     && lod.coord.x == center.x
                     && lod.coord.z == center.z
                     && lod.coord.y < center.y - 1
+                {
+                    Some(lod)
+                } else {
+                    None
+                }
             })
             .collect();
         for lod in below_col {
@@ -154,11 +208,11 @@ impl MeshLruCache {
 
     fn evict_if_needed(&mut self) {
         while self.entries.len() > self.max_entries || self.total_bytes > self.max_bytes {
-            let Some((coord, stamp)) = self.order.pop_front() else {
+            let Some((key, stamp)) = self.order.pop_front() else {
                 break;
             };
-            if self.entries.get(&coord).is_some_and(|e| e.stamp == stamp)
-                && let Some(evicted) = self.entries.remove(&coord)
+            if self.entries.get(&key).is_some_and(|e| e.stamp == stamp)
+                && let Some(evicted) = self.entries.remove(&key)
             {
                 self.total_bytes -= evicted.bytes;
             }
@@ -168,7 +222,7 @@ impl MeshLruCache {
     fn compact_order(&mut self) {
         let entries = &self.entries;
         self.order
-            .retain(|&(coord, stamp)| entries.get(&coord).is_some_and(|e| e.stamp == stamp));
+            .retain(|&(key, stamp)| entries.get(&key).is_some_and(|e| e.stamp == stamp));
     }
 }
 
@@ -207,23 +261,44 @@ mod tests {
         let g1 = dummy_geom(2);
         let g2 = dummy_geom(2);
 
-        cache.insert(c0, Arc::clone(&g0));
-        cache.insert(c1, Arc::clone(&g1));
+        cache.insert(c0, TransitionSpec::NONE, Arc::clone(&g0));
+        cache.insert(c1, TransitionSpec::NONE, Arc::clone(&g1));
         // 访问 c0 将其刷新为最新，插入 c2 应淘汰最旧的 c1。
-        let hit0 = cache.get(c0).expect("c0 hit");
+        let hit0 = cache.get(c0, TransitionSpec::NONE).expect("c0 hit");
         assert!(Arc::ptr_eq(&hit0, &g0));
         assert_eq!(cache.hits(), 1);
 
-        cache.insert(c2, Arc::clone(&g2));
+        cache.insert(c2, TransitionSpec::NONE, Arc::clone(&g2));
         assert_eq!(cache.len(), 2);
-        assert!(cache.get(c1).is_none());
-        assert!(cache.get(c0).is_some());
-        assert!(cache.get(c2).is_some());
+        assert!(cache.get(c1, TransitionSpec::NONE).is_none());
+        assert!(cache.get(c0, TransitionSpec::NONE).is_some());
+        assert!(cache.get(c2, TransitionSpec::NONE).is_some());
 
         // 编辑 (1, 0, 0) 应连带失效 3x3x3 邻域内的 c0 与 c2，以及正下方更深列。
         let below = LodCoord::l0(ChunkCoord::new(1, -4, 0));
-        cache.insert(below, dummy_geom(1));
+        cache.insert(below, TransitionSpec::NONE, dummy_geom(1));
         cache.invalidate_l0_edit(ChunkCoord::new(1, 0, 0));
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn coarse_cache_keys_isolate_transition_specs_and_invalidate_clears_all_variants() {
+        let mut cache = MeshLruCache::new(8, 1024 * 1024);
+        let l1 = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
+        let spec_a = TransitionSpec::uniform(0b0000_0010);
+        let spec_b = TransitionSpec::uniform(0b0000_1010);
+        let ga = dummy_geom(1);
+        let gb = dummy_geom(2);
+
+        cache.insert(l1, spec_a, Arc::clone(&ga));
+        cache.insert(l1, spec_b, Arc::clone(&gb));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(l1, TransitionSpec::NONE).is_none());
+        assert!(Arc::ptr_eq(&cache.get(l1, spec_a).unwrap(), &ga));
+        assert!(Arc::ptr_eq(&cache.get(l1, spec_b).unwrap(), &gb));
+
+        cache.invalidate(l1);
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.total_bytes(), 0);
     }

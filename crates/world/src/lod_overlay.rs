@@ -5,10 +5,12 @@ use std::{
 
 use mesher::{
     BLOCK_EDGE, BLOCK_EDGE2, BLOCK_HALO, FIELD_EDGE, HALO, SurfaceGeometry, SurfaceScratch,
+    TRANSITION_SLAB_UV_EDGE, TRANSITION_SLAB_W_LAYERS, TransitionFace, TransitionSpec,
+    transition_slab_index,
 };
 use voxel::{
     BRICK_EDGE, BRICK_VOLUME, BRICKS_PER_AXIS, BlockId, BrickIndex, BrickView, ChunkCoord,
-    ChunkData, ColumnKind, NaturalId, NaturalSample, VoxelSample,
+    ChunkData, ColumnKind, LocalPos, NaturalId, NaturalSample, VoxelSample,
 };
 
 use crate::{
@@ -190,35 +192,30 @@ impl LodOverlayJob {
         coord: LodCoord,
         gen_scratch: &mut WorldgenScratch,
         surf_scratch: &mut SurfaceScratch,
-        skirt_depth: f32,
+        spec: TransitionSpec,
         out: &mut SurfaceGeometry,
     ) -> Vec<(ChunkCoord, String)> {
         match job {
-            Some(job) => job.generate_into(generator, gen_scratch, surf_scratch, skirt_depth, out),
+            Some(job) => job.generate_into(generator, gen_scratch, surf_scratch, spec, out),
             None => {
-                generator.generate_lod_mesh_into(
-                    coord,
-                    gen_scratch,
-                    surf_scratch,
-                    skirt_depth,
-                    out,
-                );
+                generator.generate_lod_mesh_into(coord, gen_scratch, surf_scratch, spec, out);
                 Vec::new()
             }
         }
     }
 
-    /// 生成带稀疏脏块降采样覆写的 L1–L4 统一网格（含自然地形 + 硬方块 + 接触裁剪 + 防缝裙边）。
+    /// 生成带稀疏脏块降采样覆写的 L1–L4 统一网格（含自然地形 + 硬方块 + 接触裁剪 + 1:2 Transvoxel 过渡）。
     pub(crate) fn generate_into(
         self,
         generator: &TerrainGenerator,
         gen_scratch: &mut WorldgenScratch,
         surf_scratch: &mut SurfaceScratch,
-        skirt_depth: f32,
+        spec: TransitionSpec,
         out: &mut SurfaceGeometry,
     ) -> Vec<(ChunkCoord, String)> {
         out.vertices.clear();
         out.indices.clear();
+        out.enclosed_underground = false;
         let Some(lod_origin) = self.coord.origin_voxel() else {
             return Vec::new();
         };
@@ -241,13 +238,7 @@ impl LodOverlayJob {
             return faulted;
         }
         if resolved.is_empty() {
-            generator.generate_lod_mesh_into(
-                self.coord,
-                gen_scratch,
-                surf_scratch,
-                skirt_depth,
-                out,
-            );
+            generator.generate_lod_mesh_into(self.coord, gen_scratch, surf_scratch, spec, out);
             return Vec::new();
         }
 
@@ -283,8 +274,35 @@ impl LodOverlayJob {
             }
         }
 
-        if halo_has_surface(surf_scratch.halo_buffers_mut().0) {
-            surf_scratch.extract_decoded_with_skirt(out, skirt_depth);
+        if self.coord.level > 0 && spec.faces != 0 {
+            for face in TransitionFace::ALL {
+                if (spec.faces & face.bit()) == 0 {
+                    continue;
+                }
+                generator.fill_transition_slab_for_face(self.coord, face, surf_scratch);
+                let (slab_d, slab_m) = surf_scratch.transition_slab_mut(face);
+                for &(c_coord, ref chunk) in &resolved {
+                    apply_natural_chunk_to_slab(
+                        self.coord, lod_origin, face, c_coord, chunk, slab_d, slab_m,
+                    );
+                }
+            }
+        }
+
+        let (coarse_has_surface, coarse_side_is_air) = {
+            let densities = surf_scratch.halo_buffers_mut().0;
+            let origin_d = densities[HALO + FIELD_EDGE * (HALO + FIELD_EDGE * HALO)];
+            (
+                halo_has_surface(densities),
+                origin_d >= NaturalSample::SURFACE,
+            )
+        };
+        if coarse_has_surface
+            || (self.coord.level > 0
+                && spec.faces != 0
+                && surf_scratch.any_transition_slab_has_surface(spec.faces, coarse_side_is_air))
+        {
+            surf_scratch.extract_mc_transvoxel_decoded(self.coord.level, spec, out);
         }
         if halo_has_blocks {
             surf_scratch.apply_block_halo_to_surface(center_has_blocks, halo_has_blocks, out);
@@ -462,7 +480,7 @@ fn thin_natural_preservation(
 #[inline]
 #[expect(
     clippy::too_many_arguments,
-    reason = "共享 L1-L4 自然体素下采样密度与材质写入助手"
+    reason = "共享 L1-L4 自然体素角点对齐下采样密度与材质写入助手"
 )]
 fn write_natural_lod_cell(
     level: u8,
@@ -470,6 +488,7 @@ fn write_natural_lod_cell(
     n_voxels: u32,
     max_sat_solid: u8,
     min_sat_air: u8,
+    corner_s: NaturalSample,
     sum_d: u32,
     min_d: u8,
     solid_count: u32,
@@ -494,14 +513,29 @@ fn write_natural_lod_cell(
         densities[dst] = cd;
         materials[dst] = NaturalId(counts.majority_id());
     } else {
-        let avg_d_l0 = (sum_d as f32 / n_voxels as f32 - 128.0) / 64.0;
-        let cd = encode_distance_f32(avg_d_l0 / step_f);
-        densities[dst] = cd;
-        materials[dst] = if cd < NaturalSample::SURFACE {
-            NaturalId(counts.majority_id())
-        } else {
-            NaturalId(0)
-        };
+        let cd_raw = corner_s.density();
+        if cd_raw > 0 && cd_raw < u8::MAX {
+            let cd = encode_distance_f32(((f32::from(cd_raw) - 128.0) / 64.0) / step_f);
+            densities[dst] = cd;
+            materials[dst] = if cd < NaturalSample::SURFACE {
+                let m = corner_s.material();
+                if m.0 != 0 {
+                    m
+                } else {
+                    NaturalId(counts.majority_id())
+                }
+            } else {
+                NaturalId(0)
+            };
+        } else if cd_raw == 0 {
+            if densities[dst] > max_sat_solid {
+                densities[dst] = max_sat_solid;
+                materials[dst] = NaturalId(counts.majority_id());
+            }
+        } else if densities[dst] < min_sat_air {
+            densities[dst] = min_sat_air;
+            materials[dst] = NaturalId(0);
+        }
     }
 }
 
@@ -563,6 +597,7 @@ fn apply_natural_chunk(
                         continue;
                     }
                     let dst = row + fx_i as usize;
+                    let mut corner_s = NaturalSample::AIR;
                     let mut sum_d = 0_u32;
                     let mut min_d = u8::MAX;
                     let mut solid_count = 0_u32;
@@ -573,10 +608,14 @@ fn apply_natural_chunk(
                             let by = (cy as u8) * bricks_per_cell + by_off;
                             for bx_off in 0..bricks_per_cell {
                                 let bx = (cx as u8) * bricks_per_cell + bx_off;
+                                let is_corner_brick = bx_off == 0 && by_off == 0 && bz_off == 0;
                                 let brick = BrickIndex::from_coords(bx, by, bz)
                                     .expect("Brick 坐标位于 0..4 合法范围内");
                                 match chunk.natural_brick(brick) {
                                     BrickView::Uniform(s) => {
+                                        if is_corner_brick {
+                                            corner_s = s;
+                                        }
                                         let d = s.density();
                                         sum_d += (BRICK_VOLUME as u32) * u32::from(d);
                                         min_d = min_d.min(d);
@@ -590,6 +629,9 @@ fn apply_natural_chunk(
                                     }
                                     BrickView::Mixed(mixed) => {
                                         mixed.decode_into(&mut nat_buf);
+                                        if is_corner_brick {
+                                            corner_s = nat_buf[0];
+                                        }
                                         for &s in &nat_buf {
                                             let d = s.density();
                                             sum_d += u32::from(d);
@@ -613,6 +655,7 @@ fn apply_natural_chunk(
                         n_voxels,
                         max_sat_solid,
                         min_sat_air,
+                        corner_s,
                         sum_d,
                         min_d,
                         solid_count,
@@ -699,6 +742,8 @@ fn apply_natural_chunk(
                                     let lx0 = cx * step;
                                     let dst = row + fx;
 
+                                    let corner_s = nat_buf
+                                        [lx0 + BRICK_EDGE_USIZE * (ly0 + BRICK_EDGE_USIZE * lz0)];
                                     let mut sum_d = 0_u32;
                                     let mut min_d = u8::MAX;
                                     let mut solid_count = 0_u32;
@@ -729,6 +774,7 @@ fn apply_natural_chunk(
                                         n_voxels,
                                         max_sat_solid,
                                         min_sat_air,
+                                        corner_s,
                                         sum_d,
                                         min_d,
                                         solid_count,
@@ -741,6 +787,197 @@ fn apply_natural_chunk(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+fn slab_axis_overlap(
+    slab_origin_axis: i64,
+    dir_axis: i64,
+    c_min: i64,
+    c_max: i64,
+    fine_step: i64,
+    bias: i64,
+    limit: usize,
+) -> (usize, usize) {
+    if dir_axis == 0 {
+        if (c_min..=c_max).contains(&slab_origin_axis) {
+            return (0, limit - 1);
+        }
+        return (1, 0);
+    }
+    let rel_lo = c_min - slab_origin_axis;
+    let rel_hi = c_max - slab_origin_axis;
+    let (num_lo, num_hi) = if dir_axis > 0 {
+        (rel_lo, rel_hi)
+    } else {
+        (-rel_hi, -rel_lo)
+    };
+    let k_min = -num_lo.div_euclid(-fine_step);
+    let k_max = num_hi.div_euclid(fine_step);
+    let lo = (k_min + bias).max(0);
+    let hi = (k_max + bias).min(limit as i64 - 1);
+    if lo > hi {
+        (1, 0)
+    } else {
+        (lo as usize, hi as usize)
+    }
+}
+
+fn apply_natural_chunk_to_slab(
+    lod: LodCoord,
+    lod_origin: [i64; 3],
+    face: TransitionFace,
+    chunk_coord: ChunkCoord,
+    chunk: &ChunkData,
+    slab_d: &mut [u8],
+    slab_m: &mut [NaturalId],
+) {
+    if lod.level == 0 {
+        return;
+    }
+    let Some(c_origin) = chunk_coord.origin_voxel() else {
+        return;
+    };
+    let fine_level = lod.level - 1;
+    let fine_step = 1_i64 << fine_level;
+    let fine_step_u = fine_step as usize;
+    let fine_step_f = fine_step as f32;
+    let n_voxels = (fine_step_u * fine_step_u * fine_step_u) as u32;
+    let max_sat_solid = encode_distance_f32(-2.0 / fine_step_f);
+    let min_sat_air = encode_distance_f32((127.0 / 64.0) / fine_step_f);
+
+    let (origin_c, u_dir, v_dir, w_dir) = match face {
+        TransitionFace::NegX => ([0_i64, 0, 0], [0_i64, 1, 0], [0_i64, 0, 1], [1_i64, 0, 0]),
+        TransitionFace::PosX => ([64, 0, 0], [0, 0, 1], [0, 1, 0], [-1, 0, 0]),
+        TransitionFace::NegY => ([0, 0, 0], [0, 0, 1], [1, 0, 0], [0, 1, 0]),
+        TransitionFace::PosY => ([0, 64, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0]),
+        TransitionFace::NegZ => ([0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]),
+        TransitionFace::PosZ => ([0, 0, 64], [0, 1, 0], [1, 0, 0], [0, 0, -1]),
+    };
+    let slab_o = [
+        lod_origin[0] + origin_c[0] * fine_step,
+        lod_origin[1] + origin_c[1] * fine_step,
+        lod_origin[2] + origin_c[2] * fine_step,
+    ];
+    let c_max = [c_origin[0] + 31, c_origin[1] + 31, c_origin[2] + 31];
+
+    let mut u_range = (0_usize, TRANSITION_SLAB_UV_EDGE - 1);
+    let mut v_range = (0_usize, TRANSITION_SLAB_UV_EDGE - 1);
+    let mut w_range = (0_usize, TRANSITION_SLAB_W_LAYERS - 1);
+    for axis in 0..3 {
+        let ur = slab_axis_overlap(
+            slab_o[axis],
+            u_dir[axis],
+            c_origin[axis],
+            c_max[axis],
+            fine_step,
+            2,
+            TRANSITION_SLAB_UV_EDGE,
+        );
+        u_range = (u_range.0.max(ur.0), u_range.1.min(ur.1));
+        let vr = slab_axis_overlap(
+            slab_o[axis],
+            v_dir[axis],
+            c_origin[axis],
+            c_max[axis],
+            fine_step,
+            2,
+            TRANSITION_SLAB_UV_EDGE,
+        );
+        v_range = (v_range.0.max(vr.0), v_range.1.min(vr.1));
+        let wr = slab_axis_overlap(
+            slab_o[axis],
+            w_dir[axis],
+            c_origin[axis],
+            c_max[axis],
+            fine_step,
+            1,
+            TRANSITION_SLAB_W_LAYERS,
+        );
+        w_range = (w_range.0.max(wr.0), w_range.1.min(wr.1));
+    }
+    if u_range.0 > u_range.1 || v_range.0 > v_range.1 || w_range.0 > w_range.1 {
+        return;
+    }
+
+    let mut counts = MaterialVoteCounter::default();
+    for w in w_range.0..=w_range.1 {
+        let dw = w as i64 - 1;
+        for v in v_range.0..=v_range.1 {
+            let dv = v as i64 - 2;
+            for u in u_range.0..=u_range.1 {
+                let du = u as i64 - 2;
+                let wx = slab_o[0] + (du * u_dir[0] + dv * v_dir[0] + dw * w_dir[0]) * fine_step;
+                let wy = slab_o[1] + (du * u_dir[1] + dv * v_dir[1] + dw * w_dir[1]) * fine_step;
+                let wz = slab_o[2] + (du * u_dir[2] + dv * v_dir[2] + dw * w_dir[2]) * fine_step;
+                let lx0 = (wx - c_origin[0]) as usize;
+                let ly0 = (wy - c_origin[1]) as usize;
+                let lz0 = (wz - c_origin[2]) as usize;
+                let idx = transition_slab_index(u, v, w);
+
+                if fine_step_u == 1 {
+                    let s = chunk
+                        .get(
+                            LocalPos::new(lx0 as u8, ly0 as u8, lz0 as u8)
+                                .expect("LocalPos 合法")
+                                .index(),
+                        )
+                        .natural;
+                    slab_d[idx] = s.density();
+                    slab_m[idx] = s.material();
+                } else {
+                    let corner_s = chunk
+                        .get(
+                            LocalPos::new(lx0 as u8, ly0 as u8, lz0 as u8)
+                                .expect("LocalPos 合法")
+                                .index(),
+                        )
+                        .natural;
+                    let mut sum_d = 0_u32;
+                    let mut min_d = u8::MAX;
+                    let mut solid_count = 0_u32;
+                    counts.clear();
+                    for sz in lz0..lz0 + fine_step_u {
+                        for sy in ly0..ly0 + fine_step_u {
+                            for sx in lx0..lx0 + fine_step_u {
+                                let s = chunk
+                                    .get(
+                                        LocalPos::new(sx as u8, sy as u8, sz as u8)
+                                            .expect("LocalPos 合法")
+                                            .index(),
+                                    )
+                                    .natural;
+                                let d = s.density();
+                                sum_d += u32::from(d);
+                                min_d = min_d.min(d);
+                                if s.is_inside() {
+                                    solid_count += 1;
+                                }
+                                let m = s.material().0;
+                                if m != 0 {
+                                    counts.add(m);
+                                }
+                            }
+                        }
+                    }
+                    write_natural_lod_cell(
+                        fine_level,
+                        fine_step_f,
+                        n_voxels,
+                        max_sat_solid,
+                        min_sat_air,
+                        corner_s,
+                        sum_d,
+                        min_d,
+                        solid_count,
+                        &counts,
+                        idx,
+                        slab_d,
+                        slab_m,
+                    );
                 }
             }
         }
@@ -1053,7 +1290,13 @@ mod tests {
             .unwrap_or_else(|| panic!("L{level} 砖塔粗块 {tower_lod:?} 必须存在"));
         assert_valid_geom(edited_tower);
         let mut base_tower = SurfaceGeometry::default();
-        generator.generate_lod_mesh_into(tower_lod, &mut gs, &mut ss, 0.75, &mut base_tower);
+        generator.generate_lod_mesh_into(
+            tower_lod,
+            &mut gs,
+            &mut ss,
+            TransitionSpec::NONE,
+            &mut base_tower,
+        );
         assert_ne!(
             (edited_tower.vertices.len(), edited_tower.indices.len()),
             (base_tower.vertices.len(), base_tower.indices.len()),
@@ -1092,8 +1335,8 @@ mod tests {
             "未修改基线不应包含硬方块材质"
         );
 
-        // 2. 验证 r=4m 大坑范围内（限定地表高度带，避开 -30m 深层地下洞穴）最低表面顶点明显下陷。
-        let y_lo = pit_center_m[1] - 6.0;
+        // 2. 验证 r=4m 大坑范围内（限定地表坑底附近高度带，避开地下洞穴层）最低表面顶点明显下陷。
+        let y_lo = pit_center_m[1] - 4.5;
         let y_hi = pit_center_m[1] + 4.0;
         let mut edited_pit_min = f32::INFINITY;
         let mut base_pit_min = f32::INFINITY;
@@ -1114,7 +1357,7 @@ mod tests {
                 }
             }
             let mut bg = SurfaceGeometry::default();
-            generator.generate_lod_mesh_into(lod, &mut gs, &mut ss, 0.75, &mut bg);
+            generator.generate_lod_mesh_into(lod, &mut gs, &mut ss, TransitionSpec::NONE, &mut bg);
             for v in &bg.vertices {
                 let p = world_pos(lod, v.position);
                 let dx = p[0] - pit_center_m[0];
@@ -1155,14 +1398,20 @@ mod tests {
 
         let mut base = SurfaceGeometry::default();
         let mut fast = SurfaceGeometry::default();
-        generator.generate_lod_mesh_into(untouched_l1, &mut gs, &mut ss, 0.75, &mut base);
+        generator.generate_lod_mesh_into(
+            untouched_l1,
+            &mut gs,
+            &mut ss,
+            TransitionSpec::NONE,
+            &mut base,
+        );
         LodOverlayJob::run_or_procedural(
             overlay.prepare_lod_job(untouched_l1, None),
             &generator,
             untouched_l1,
             &mut gs,
             &mut ss,
-            0.75,
+            TransitionSpec::NONE,
             &mut fast,
         );
         assert_eq!(base, fast);
@@ -1493,7 +1742,13 @@ mod tests {
         let l1_coord = LodCoord::l0(hill_coord).parent();
 
         let mut base_l1 = SurfaceGeometry::default();
-        generator.generate_lod_mesh_into(l1_coord, &mut gs, &mut ss, 1.5, &mut base_l1);
+        generator.generate_lod_mesh_into(
+            l1_coord,
+            &mut gs,
+            &mut ss,
+            TransitionSpec::NONE,
+            &mut base_l1,
+        );
         let mut dirty_clean_l1 = SurfaceGeometry::default();
         LodOverlayJob::run_or_procedural(
             overlay_clean.prepare_lod_job(l1_coord, None),
@@ -1501,7 +1756,7 @@ mod tests {
             l1_coord,
             &mut gs,
             &mut ss,
-            1.5,
+            TransitionSpec::NONE,
             &mut dirty_clean_l1,
         );
 
@@ -1607,7 +1862,7 @@ mod tests {
             l4_coord,
             &mut gs,
             &mut ss,
-            1.5,
+            TransitionSpec::NONE,
             &mut l4_geom,
         );
         assert_valid_geom(&l4_geom);

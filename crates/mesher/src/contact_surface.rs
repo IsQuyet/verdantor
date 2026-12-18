@@ -3,7 +3,7 @@ use std::mem;
 use voxel::{BlockId, NaturalId};
 
 use crate::neighborhood::{BLOCK_EDGE, BLOCK_EDGE2, BLOCK_VOLUME};
-use crate::surface_nets::{INVALID_VERTEX, SurfaceGeometry, SurfaceVertex, has_triangle_area};
+use crate::surface::{INVALID_VERTEX, SurfaceGeometry, SurfaceVertex, has_triangle_area};
 
 const MAX_POLYGON_VERTICES: usize = 10;
 
@@ -425,7 +425,7 @@ pub(crate) fn clip_contact_surface(
 
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "SurfaceNets 三角坐标位于有限邻域内，ceil/floor 转 i32 后立即裁剪到 [0, 33]"
+            reason = "自然三角坐标位于有限邻域内，ceil/floor 转 i32 后立即裁剪到 [0, 33]"
         )]
         let (lo_x, hi_x, lo_y, hi_y, lo_z, hi_z) = (
             min_p[0].ceil() as i32,

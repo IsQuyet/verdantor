@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use mesher::{TransitionFace, TransitionFaceMask, TransitionSpec};
 use serde::{Deserialize, Serialize};
 use voxel::ChunkCoord;
 
@@ -226,6 +227,7 @@ pub struct LodTree {
     desired: HashSet<LodCoord>,
     desired_l0: HashSet<ChunkCoord>,
     split_nodes: FastHashSet<LodCoord>,
+    balance_forced: FastHashSet<LodCoord>,
     roots: Option<RootGridBounds>,
 }
 
@@ -257,8 +259,11 @@ impl LodTree {
         };
 
         let mut diff = LodCutDiff::default();
+        let mut prev_balance = std::mem::take(&mut self.balance_forced);
+        let emit_diff;
         match prev_roots {
             Some(prev) if prev.level == max_lod => {
+                emit_diff = true;
                 if prev != bounds {
                     for rz in prev.min[2]..=prev.max[2] {
                         for ry in prev.min[1]..=prev.max[1] {
@@ -280,15 +285,18 @@ impl LodTree {
                             let c = ChunkCoord::new(rx, ry, rz);
                             let root = LodCoord::new(max_lod, c);
                             if prev.contains_coord(c) {
-                                self.update_existing_node(root, &ctx, &mut diff);
+                                self.update_existing_node(root, &ctx, &prev_balance, &mut diff);
                             } else {
                                 self.insert_fresh_node(root, &ctx, Some(&mut diff.added));
                             }
                         }
                     }
                 }
+                self.reconcile_2_to_1_balance(max_lod, &ctx, &mut prev_balance, &mut diff, true);
             }
             _ => {
+                emit_diff = false;
+                prev_balance.clear();
                 let mut prev_desired = std::mem::take(&mut self.desired);
                 self.desired_l0.clear();
                 self.split_nodes.clear();
@@ -303,6 +311,7 @@ impl LodTree {
                         }
                     }
                 }
+                self.reconcile_2_to_1_balance(max_lod, &ctx, &mut prev_balance, &mut diff, false);
                 for &lod in &self.desired {
                     if !prev_desired.remove(&lod) {
                         diff.added.push(lod);
@@ -311,6 +320,7 @@ impl LodTree {
                 diff.removed.extend(prev_desired.drain());
             }
         }
+        let _ = emit_diff;
         diff
     }
 
@@ -320,6 +330,7 @@ impl LodTree {
         bounds: RootGridBounds,
     ) -> LodCutDiff {
         self.split_nodes.clear();
+        self.balance_forced.clear();
         let mut diff = LodCutDiff::default();
         if let Some(prev) = prev_roots
             && prev.level == 0
@@ -381,6 +392,7 @@ impl LodTree {
         &mut self,
         node: LodCoord,
         ctx: &EvalContext<F>,
+        prev_balance: &FastHashSet<LodCoord>,
         diff: &mut LodCutDiff,
     ) {
         if node.level == 0 {
@@ -392,7 +404,7 @@ impl LodTree {
             (false, false) => {}
             (true, true) => {
                 for child in node.children() {
-                    self.update_existing_node(child, ctx, diff);
+                    self.update_existing_node(child, ctx, prev_balance, diff);
                 }
             }
             (false, true) => {
@@ -405,12 +417,90 @@ impl LodTree {
                 }
             }
             (true, false) => {
-                self.split_nodes.remove(&node);
-                for child in node.children() {
-                    self.remove_existing_subtree(child, &mut diff.removed);
+                if prev_balance.contains(&node) {
+                    for child in node.children() {
+                        self.update_existing_node(child, ctx, prev_balance, diff);
+                    }
+                } else {
+                    self.split_nodes.remove(&node);
+                    for child in node.children() {
+                        self.remove_existing_subtree(child, &mut diff.removed);
+                    }
+                    if self.desired.insert(node) {
+                        diff.added.push(node);
+                    }
                 }
-                if self.desired.insert(node) {
-                    diff.added.push(node);
+            }
+        }
+    }
+
+    fn reconcile_2_to_1_balance<F: Fn(LodCoord) -> bool>(
+        &mut self,
+        max_lod: u8,
+        ctx: &EvalContext<F>,
+        prev_balance: &mut FastHashSet<LodCoord>,
+        diff: &mut LodCutDiff,
+        emit_diff: bool,
+    ) {
+        for level in 2..=max_lod {
+            let split_children: Vec<LodCoord> = self
+                .split_nodes
+                .iter()
+                .copied()
+                .filter(|n| n.level == level - 1)
+                .collect();
+            for m in split_children {
+                let p = m.parent();
+                let dx = if (m.coord.x & 1) == 0 { -1 } else { 1 };
+                let dy = if (m.coord.y & 1) == 0 { -1 } else { 1 };
+                let dz = if (m.coord.z & 1) == 0 { -1 } else { 1 };
+                let neighbors = [
+                    p.coord.offset(dx, 0, 0),
+                    p.coord.offset(0, dy, 0),
+                    p.coord.offset(0, 0, dz),
+                ];
+                for nb_c in neighbors.into_iter().flatten() {
+                    let nb = LodCoord::new(level, nb_c);
+                    if self.desired.contains(&nb) {
+                        if !is_clean_out_of_band(nb, ctx) {
+                            self.desired.remove(&nb);
+                            self.split_nodes.insert(nb);
+                            self.balance_forced.insert(nb);
+                            prev_balance.remove(&nb);
+                            if emit_diff {
+                                diff_record_removed(diff, nb);
+                            }
+                            for child in nb.children() {
+                                self.desired.insert(child);
+                                if emit_diff {
+                                    diff_record_added(diff, child);
+                                }
+                            }
+                        }
+                    } else if prev_balance.remove(&nb) {
+                        self.balance_forced.insert(nb);
+                    }
+                }
+            }
+        }
+
+        if !prev_balance.is_empty() {
+            let mut to_collapse: Vec<LodCoord> = prev_balance.drain().collect();
+            to_collapse.sort_unstable_by_key(|n| std::cmp::Reverse(n.level));
+            for node in to_collapse {
+                if node.children().iter().any(|c| self.split_nodes.contains(c)) {
+                    self.balance_forced.insert(node);
+                    continue;
+                }
+                if self.split_nodes.remove(&node) {
+                    for child in node.children() {
+                        if self.desired.remove(&child) && emit_diff {
+                            diff_record_removed(diff, child);
+                        }
+                    }
+                    if self.desired.insert(node) && emit_diff {
+                        diff_record_added(diff, node);
+                    }
                 }
             }
         }
@@ -444,6 +534,7 @@ impl LodTree {
     }
 
     fn remove_existing_subtree(&mut self, node: LodCoord, removed: &mut Vec<LodCoord>) {
+        self.balance_forced.remove(&node);
         if node.level > 0 && self.split_nodes.remove(&node) {
             for child in node.children() {
                 self.remove_existing_subtree(child, removed);
@@ -460,7 +551,43 @@ impl LodTree {
         self.desired.clear();
         self.desired_l0.clear();
         self.split_nodes.clear();
+        self.balance_forced.clear();
         self.roots = None;
+    }
+
+    /// 计算粗块（`level > 0`）在当前 2:1 平衡切面下邻接更细（`level - 1`）子块的标准 [`TransitionSpec`]。
+    #[must_use]
+    pub fn transition_spec(&self, lod: LodCoord) -> TransitionSpec {
+        if lod.level == 0 || !self.desired.contains(&lod) {
+            return TransitionSpec::NONE;
+        }
+        let faces = self.transition_faces_for(lod);
+        if faces == 0 {
+            return TransitionSpec::NONE;
+        }
+        let mut neighbor_faces = [0_u8; 6];
+        for (face, dir) in TRANSITION_FACE_DIRS {
+            if let Some(nb_c) = lod.coord.offset(dir[0], dir[1], dir[2]) {
+                let nb_lod = LodCoord::new(lod.level, nb_c);
+                if self.desired.contains(&nb_lod) {
+                    neighbor_faces[face.index()] = self.transition_faces_for(nb_lod) & faces;
+                }
+            }
+        }
+        TransitionSpec::with_neighbors(faces, neighbor_faces)
+    }
+
+    #[inline]
+    fn transition_faces_for(&self, lod: LodCoord) -> TransitionFaceMask {
+        let mut faces = 0_u8;
+        for (face, dir) in TRANSITION_FACE_DIRS {
+            if let Some(nb_c) = lod.coord.offset(dir[0], dir[1], dir[2])
+                && self.split_nodes.contains(&LodCoord::new(lod.level, nb_c))
+            {
+                faces |= face.bit();
+            }
+        }
+        faces
     }
 
     #[inline]
@@ -513,6 +640,41 @@ impl LodTree {
             roots.overlaps_from_above(lod)
         }
     }
+}
+
+const TRANSITION_FACE_DIRS: [(TransitionFace, [i64; 3]); 6] = [
+    (TransitionFace::NegX, [-1, 0, 0]),
+    (TransitionFace::PosX, [1, 0, 0]),
+    (TransitionFace::NegY, [0, -1, 0]),
+    (TransitionFace::PosY, [0, 1, 0]),
+    (TransitionFace::NegZ, [0, 0, -1]),
+    (TransitionFace::PosZ, [0, 0, 1]),
+];
+
+#[inline]
+fn diff_record_added(diff: &mut LodCutDiff, node: LodCoord) {
+    if let Some(pos) = diff.removed.iter().position(|&n| n == node) {
+        diff.removed.swap_remove(pos);
+    } else {
+        diff.added.push(node);
+    }
+}
+
+#[inline]
+fn diff_record_removed(diff: &mut LodCutDiff, node: LodCoord) {
+    if let Some(pos) = diff.added.iter().position(|&n| n == node) {
+        diff.added.swap_remove(pos);
+    } else {
+        diff.removed.push(node);
+    }
+}
+
+#[inline]
+fn is_clean_out_of_band<F: Fn(LodCoord) -> bool>(node: LodCoord, ctx: &EvalContext<F>) -> bool {
+    let size = node.size_meters();
+    let min_y = node.coord.y as f32 * size;
+    let max_y = min_y + size;
+    !(ctx.has_dirty)(node) && (max_y <= TERRAIN_BAND_MIN_Y_M || min_y >= TERRAIN_BAND_MAX_Y_M)
 }
 
 #[inline]
@@ -1029,5 +1191,61 @@ mod tests {
         assert_eq!(small.fov_y_rad, DEFAULT_FOV_Y_RAD);
         assert_eq!(small.root_radius, 0);
         assert_eq!(large.root_radius, 12);
+    }
+
+    #[test]
+    fn wide_fov_maintains_2_to_1_balance_and_transition_spec_matches_finer_neighbors() {
+        let mut tree = LodTree::default();
+        let view = LodViewParams {
+            camera_pos: [8.0, 15.5, 8.0],
+            camera_forward: [1.0, 0.0, 0.0],
+            fov_y_rad: 110.0_f32.to_radians(),
+            viewport_height_px: 720.0,
+            max_lod: 4,
+            quality: LodQuality::Low,
+            root_radius: 4,
+        };
+        tree.update(view, |_| false);
+        assert_strict_partition(&tree);
+
+        // 在地形带 (-128m, +255m) 内所有叶子与同级/父级邻接面均满足 2:1 平衡且 transition_spec 一致。
+        for &leaf in tree.desired() {
+            if leaf.level == 0 {
+                continue;
+            }
+            let min_y = leaf.coord.y as f32 * leaf.size_meters();
+            let max_y = min_y + leaf.size_meters();
+            if max_y <= TERRAIN_BAND_MIN_Y_M || min_y >= TERRAIN_BAND_MAX_Y_M {
+                continue;
+            }
+            let spec = tree.transition_spec(leaf);
+            for (face, dir) in TRANSITION_FACE_DIRS {
+                let Some(nb_c) = leaf.coord.offset(dir[0], dir[1], dir[2]) else {
+                    continue;
+                };
+                let nb_same = LodCoord::new(leaf.level, nb_c);
+                let has_finer = (spec.faces & face.bit()) != 0;
+                assert_eq!(
+                    has_finer,
+                    tree.split_nodes.contains(&nb_same),
+                    "leaf {leaf:?} face {face:?} transition bit mismatch"
+                );
+                if has_finer {
+                    // 邻接细面上的 4 个子块必须停在 level - 1，绝不允许跳到 level - 2
+                    for child in nb_same.children() {
+                        let touches_leaf = (dir[0] == 0
+                            || (child.coord.x & 1) == i64::from(dir[0] < 0))
+                            && (dir[1] == 0 || (child.coord.y & 1) == i64::from(dir[1] < 0))
+                            && (dir[2] == 0 || (child.coord.z & 1) == i64::from(dir[2] < 0));
+                        if touches_leaf {
+                            assert!(
+                                !tree.split_nodes.contains(&child),
+                                "2:1 balance violated: {leaf:?} borders split child {child:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
