@@ -475,7 +475,7 @@ impl WorldStreamer {
                     }
                 }
                 Err(reason) => {
-                    self.faulted_chunks.insert(center, reason);
+                    self.record_faulted_chunk_and_refresh_neighbors(center, reason);
                     return None;
                 }
             }
@@ -3453,6 +3453,83 @@ mod tests {
                 .modified_voxels,
             0
         );
+        streamer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn sync_edit_preempting_in_flight_fault_chunk_wakes_waiting_neighbors_and_converges() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "verdantor_sync_preempt_fault_{}_{nanos}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let good_coord = ChunkCoord::new(0, 0, 0);
+        let bad_coord = ChunkCoord::new(1, 0, 0);
+        let brick = ContentRegistry::builtin_core()
+            .block_id_by_name("core:brick")
+            .unwrap();
+        {
+            let storage = WorldStorage::open(&dir.0, generator.config().seed).unwrap();
+            storage.mark_dirty(bad_coord, Arc::new(generator.generate_chunk(bad_coord)));
+            storage.flush_and_shutdown().unwrap();
+        }
+        crate::storage::inject_corrupt_chunk_record_for_test(
+            &dir.0,
+            bad_coord,
+            b"VDCK_SYNC_PREEMPT_FAULT",
+        );
+
+        let storage = Arc::new(WorldStorage::open(&dir.0, 0).unwrap());
+        let mut streamer = WorldStreamer::with_storage(generator, m1_config(16, 0), storage);
+        streamer.update_focus(good_coord, 1);
+        streamer.pending_gen.clear();
+        streamer.in_flight_gen.clear();
+
+        for dz in -1_i64..=1 {
+            for dy in -1_i64..=1 {
+                for dx in -1_i64..=1 {
+                    let nb = ChunkCoord::new(dx, dy, dz);
+                    if nb == bad_coord {
+                        continue;
+                    }
+                    streamer.insert_chunk(nb, Arc::new(generator.generate_chunk(nb)));
+                }
+            }
+        }
+        // 模拟 bad_coord 正在后台加载、邻块 good_coord 因等待它而停留在 needs_mesh。
+        streamer.in_flight_gen.insert(bad_coord, 999);
+        streamer.enqueue_mesh(good_coord);
+        assert!(streamer.needs_mesh.contains(&good_coord));
+        assert!(!streamer.ready_mesh.contains(&good_coord));
+
+        // 同步编辑抢占坏块：ensure_l0_chunk 必须通知等待邻块立刻重算就绪并进入 ready_mesh。
+        let bad_origin = bad_coord.origin_voxel().unwrap();
+        let outcome = streamer.edit_block(
+            [bad_origin[0] + 2, bad_origin[1] + 8, bad_origin[2] + 2],
+            brick,
+        );
+        assert_eq!(outcome.modified_voxels, 0);
+        assert!(streamer.is_chunk_faulted(bad_coord));
+        assert!(!streamer.in_flight_gen.contains_key(&bad_coord));
+        assert!(!streamer.needs_mesh.contains(&good_coord));
+        assert!(streamer.ready_mesh.contains(&good_coord));
+
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+        assert!(streamer.needs_mesh.is_empty());
+        assert!(streamer.is_delivered(LodCoord::l0(good_coord)));
         streamer.shutdown().unwrap();
     }
 }

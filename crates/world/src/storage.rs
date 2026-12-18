@@ -363,12 +363,14 @@ struct DiskState {
 struct PendingEntry {
     chunk: Arc<ChunkData>,
     seq: u64,
+    batch_id: u64,
 }
 
 #[derive(Default)]
 struct SharedState {
     pending: HashMap<ChunkCoord, PendingEntry>,
     next_seq: u64,
+    next_batch_id: u64,
     flushed_seq: u64,
     flush_requested_seq: u64,
     compact_requested: bool,
@@ -383,6 +385,7 @@ struct SharedState {
 pub struct WorldStorage {
     dir: PathBuf,
     db_path: PathBuf,
+    authoritative_seed: u64,
     meta: Mutex<WorldMeta>,
     meta_write_lock: Mutex<()>,
     db: Arc<RwLock<Option<Database>>>,
@@ -455,11 +458,7 @@ impl WorldStorage {
             let (meta, known_coords) = init_new_db_state(&dir, &db, sidecar_meta, default_seed)?;
             (db, meta, known_coords)
         } else if db_exists {
-            let db = redb::Builder::new()
-                .set_cache_size(REDB_CACHE_BYTES)
-                .set_check_integrity_on_open(true)
-                .open(&db_path)
-                .map_err(|e| redb_err_to_io(e.into()))?;
+            let db = open_validated_existing_db(&db_path, None)?;
             let (meta, known_coords) = load_existing_db_state(&dir, &db)?;
             (db, meta, known_coords)
         } else {
@@ -495,6 +494,7 @@ impl WorldStorage {
         let closed = Arc::new(AtomicBool::new(false));
         let flushed_seq_atomic = Arc::new(AtomicU64::new(0));
 
+        let authoritative_seed = meta.seed;
         let writer_db_path = db_path.clone();
         let writer_db = Arc::clone(&db_lock);
         let writer_reopen = Arc::clone(&needs_reopen);
@@ -508,6 +508,7 @@ impl WorldStorage {
             .spawn(move || {
                 writer_loop(
                     writer_db_path,
+                    authoritative_seed,
                     writer_db,
                     writer_reopen,
                     writer_closed,
@@ -521,6 +522,7 @@ impl WorldStorage {
         Ok(Self {
             dir,
             db_path,
+            authoritative_seed,
             meta: Mutex::new(meta),
             meta_write_lock: Mutex::new(()),
             db: db_lock,
@@ -563,7 +565,14 @@ impl WorldStorage {
     pub fn save_meta(&self, meta: WorldMeta) -> io::Result<()> {
         let _guard = self.meta_write_lock.lock().map_err(|_| lock_poisoned())?;
         let encoded = meta.encode()?;
-        ensure_db_ready(&self.db_path, &self.db, &self.needs_reopen, &self.closed)?;
+        ensure_db_ready(
+            &self.db_path,
+            &self.db,
+            &self.needs_reopen,
+            &self.closed,
+            &self.disk,
+            self.authoritative_seed,
+        )?;
 
         let tmp_path = write_synced_temp_file(&self.dir, META_TMP_FILE, &encoded)?;
         let dst_path = self.dir.join(META_FILE);
@@ -593,27 +602,27 @@ impl WorldStorage {
         self.mark_dirty_batch(&[(coord, chunk)]);
     }
 
-    /// 单次加锁将同一编辑事务涉及的脏区块整批入队，保证在单笔 `redb` `WriteTransaction` 内原子提交。
+    /// 单次加锁将同一编辑事务涉及的脏区块整批入队，保证在单笔 `redb` `WriteTransaction` 内原子提交（任一已知坏块均整批拒绝）。
     pub fn mark_dirty_batch(&self, chunks: &[(ChunkCoord, Arc<ChunkData>)]) {
         if chunks.is_empty() {
             return;
         }
-        let faulted: Vec<bool> = match self.disk.read() {
+        let faulted_reason = match self.disk.read() {
             Ok(disk) => chunks
                 .iter()
-                .map(|(coord, _)| disk.faulted_chunks.contains_key(coord))
-                .collect(),
+                .find_map(|(coord, _)| disk.faulted_chunks.get(coord).cloned()),
             Err(_) => return,
         };
-        if faulted.iter().all(|&f| f) {
+        if let Some(reason) = faulted_reason {
+            if let Ok(mut state) = self.shared.lock() {
+                state.last_error = Some((io::ErrorKind::InvalidData, reason));
+            }
             return;
         }
         if let Ok(mut state) = self.shared.lock() {
-            let mut inserted = false;
-            for ((coord, chunk), is_faulted) in chunks.iter().zip(faulted) {
-                if is_faulted {
-                    continue;
-                }
+            state.next_batch_id += 1;
+            let batch_id = state.next_batch_id;
+            for (coord, chunk) in chunks {
                 state.next_seq += 1;
                 let seq = state.next_seq;
                 state.pending.insert(
@@ -621,12 +630,9 @@ impl WorldStorage {
                     PendingEntry {
                         chunk: Arc::clone(chunk),
                         seq,
+                        batch_id,
                     },
                 );
-                inserted = true;
-            }
-            if !inserted {
-                return;
             }
             let urgent = state.pending.len() >= BATCH_FLUSH_CHUNKS || state.shutdown;
             drop(state);
@@ -665,7 +671,19 @@ impl WorldStorage {
             }
         }
 
-        ensure_db_ready(&self.db_path, &self.db, &self.needs_reopen, &self.closed)?;
+        if let Err(err) = ensure_db_ready(
+            &self.db_path,
+            &self.db,
+            &self.needs_reopen,
+            &self.closed,
+            &self.disk,
+            self.authoritative_seed,
+        ) {
+            if let Ok(mut disk) = self.disk.write() {
+                disk.faulted_chunks.insert(coord, err.to_string());
+            }
+            return Err(err);
+        }
 
         let key = encode_chunk_key(coord);
         let decoded: Result<ChunkData, Result<redb::Error, io::Error>> = (|| {
@@ -1058,30 +1076,84 @@ fn optional_table_len<K: redb::Key + 'static, V: redb::Value + 'static>(
     }
 }
 
+fn read_existing_meta(read_txn: &redb::ReadTransaction) -> io::Result<WorldMeta> {
+    let meta_table = read_txn.open_table(META_TABLE).map_err(|e| match e {
+        redb::TableError::TableDoesNotExist(_) => io::Error::new(
+            io::ErrorKind::InvalidData,
+            "existing world.redb is missing world_meta table",
+        ),
+        other => redb_err_to_io(other.into()),
+    })?;
+    let meta_val = meta_table
+        .get(META_RECORD_KEY)
+        .map_err(|e| redb_err_to_io(e.into()))?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "existing world.redb is missing world_meta record",
+            )
+        })?;
+    WorldMeta::decode(meta_val.value())
+}
+
+fn validate_readable_schema(
+    db: &impl ReadableDatabase,
+    expected_seed: Option<u64>,
+) -> io::Result<()> {
+    let read_txn = db.begin_read().map_err(|e| redb_err_to_io(e.into()))?;
+    let db_meta = read_existing_meta(&read_txn)?;
+    if let Some(seed) = expected_seed
+        && db_meta.seed != seed
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "world.redb seed mismatch on reopen (expected {seed}, found {})",
+                db_meta.seed
+            ),
+        ));
+    }
+    read_txn
+        .open_table(CHUNK_DIFFS_TABLE)
+        .map_err(|e| match e {
+            redb::TableError::TableDoesNotExist(_) => io::Error::new(
+                io::ErrorKind::InvalidData,
+                "existing world.redb is missing chunk_diffs table",
+            ),
+            other => redb_err_to_io(other.into()),
+        })?;
+    Ok(())
+}
+
+fn open_validated_existing_db(db_path: &Path, expected_seed: Option<u64>) -> io::Result<Database> {
+    match ReadOnlyDatabase::open(db_path) {
+        Ok(ro_db) => {
+            let schema_res = validate_readable_schema(&ro_db, expected_seed);
+            let close_res = ro_db.close().map_err(|e| redb_err_to_io(e.into()));
+            schema_res?;
+            close_res?;
+        }
+        Err(redb::DatabaseError::RepairAborted) => {
+            // PreviousIo 或异常退出使 redb 处于待恢复态，ReadOnlyDatabase 会返回 RepairAborted；
+            // 放行给读写打开完成崩溃恢复，并在任何写事务前立即严格验表。
+        }
+        Err(err) => return Err(redb_err_to_io(err.into())),
+    }
+    let db = redb::Builder::new()
+        .set_cache_size(REDB_CACHE_BYTES)
+        .set_check_integrity_on_open(true)
+        .open(db_path)
+        .map_err(|e| redb_err_to_io(e.into()))?;
+    validate_readable_schema(&db, expected_seed)?;
+    Ok(db)
+}
+
 fn load_existing_db_state(
     dir: &Path,
     db: &Database,
 ) -> io::Result<(WorldMeta, HashSet<ChunkCoord>)> {
     let read_txn = db.begin_read().map_err(|e| redb_err_to_io(e.into()))?;
-    let db_meta = {
-        let meta_table = read_txn.open_table(META_TABLE).map_err(|e| match e {
-            redb::TableError::TableDoesNotExist(_) => io::Error::new(
-                io::ErrorKind::InvalidData,
-                "existing world.redb is missing world_meta table",
-            ),
-            other => redb_err_to_io(other.into()),
-        })?;
-        let meta_val = meta_table
-            .get(META_RECORD_KEY)
-            .map_err(|e| redb_err_to_io(e.into()))?
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "existing world.redb is missing world_meta record",
-                )
-            })?;
-        WorldMeta::decode(meta_val.value())?
-    };
+    let db_meta = read_existing_meta(&read_txn)?;
 
     let chunks_table = read_txn
         .open_table(CHUNK_DIFFS_TABLE)
@@ -1221,6 +1293,8 @@ fn ensure_db_ready(
     db: &Arc<RwLock<Option<Database>>>,
     needs_reopen: &AtomicBool,
     closed: &AtomicBool,
+    disk: &Arc<RwLock<DiskState>>,
+    expected_seed: u64,
 ) -> io::Result<()> {
     if closed.load(Ordering::Acquire) {
         return Err(io::Error::other("world.redb closed"));
@@ -1228,6 +1302,17 @@ fn ensure_db_ready(
     if !needs_reopen.load(Ordering::Acquire) {
         return Ok(());
     }
+    reopen_db_after_io_error(db_path, db, needs_reopen, closed, disk, expected_seed)
+}
+
+fn reopen_db_after_io_error(
+    db_path: &Path,
+    db: &Arc<RwLock<Option<Database>>>,
+    needs_reopen: &AtomicBool,
+    closed: &AtomicBool,
+    disk: &Arc<RwLock<DiskState>>,
+    expected_seed: u64,
+) -> io::Result<()> {
     let mut db_guard = db.write().map_err(|_| lock_poisoned())?;
     if closed.load(Ordering::Acquire) {
         return Err(io::Error::other("world.redb closed"));
@@ -1235,7 +1320,7 @@ fn ensure_db_ready(
     if !needs_reopen.load(Ordering::Acquire) && db_guard.is_some() {
         return Ok(());
     }
-    // 释放陷入 PreviousIo 锁存的旧 Database 句柄以解除文件锁，再从原文件安全重开。
+    // 释放陷入 PreviousIo 锁存的旧 Database 句柄以解除文件锁，再先只读验表后从原文件安全重开。
     *db_guard = None;
     let fs_meta = fs::symlink_metadata(db_path)?;
     if !fs_meta.is_file() || fs_meta.len() == 0 {
@@ -1244,12 +1329,11 @@ fn ensure_db_ready(
             "corrupted or empty world.redb",
         ));
     }
-    let reopened = redb::Builder::new()
-        .set_cache_size(REDB_CACHE_BYTES)
-        .set_check_integrity_on_open(true)
-        .open(db_path)
-        .map_err(|e| redb_err_to_io(e.into()))?;
+    let reopened = open_validated_existing_db(db_path, Some(expected_seed))?;
     *db_guard = Some(reopened);
+    if let Ok(mut disk_guard) = disk.write() {
+        disk_guard.verified_coords.clear();
+    }
     needs_reopen.store(false, Ordering::Release);
     Ok(())
 }
@@ -1260,6 +1344,7 @@ fn ensure_db_ready(
 )]
 fn writer_loop(
     db_path: PathBuf,
+    expected_seed: u64,
     db: Arc<RwLock<Option<Database>>>,
     needs_reopen: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
@@ -1268,7 +1353,7 @@ fn writer_loop(
     disk: Arc<RwLock<DiskState>>,
     flushed_seq_atomic: Arc<AtomicU64>,
 ) {
-    let mut encoded_batch: Vec<(ChunkCoord, [u8; 24], Vec<u8>, u64)> = Vec::new();
+    let mut encoded_batch: Vec<EncodedBatchEntry> = Vec::new();
 
     loop {
         let (batch, batch_max_seq, do_compact, do_shutdown) = {
@@ -1341,12 +1426,12 @@ fn writer_loop(
             }
 
             let mut max_seq = state.flushed_seq;
-            let batch: Vec<(ChunkCoord, Arc<ChunkData>, u64)> = state
+            let batch: Vec<(ChunkCoord, Arc<ChunkData>, u64, u64)> = state
                 .pending
                 .iter()
                 .map(|(&coord, entry)| {
                     max_seq = max_seq.max(entry.seq);
-                    (coord, Arc::clone(&entry.chunk), entry.seq)
+                    (coord, Arc::clone(&entry.chunk), entry.seq, entry.batch_id)
                 })
                 .collect();
 
@@ -1356,6 +1441,7 @@ fn writer_loop(
         if !batch.is_empty() {
             let write_res = flush_batch(
                 &db_path,
+                expected_seed,
                 &db,
                 &needs_reopen,
                 &closed,
@@ -1450,7 +1536,8 @@ fn writer_loop(
         }
 
         if do_compact {
-            let compact_res = compact_db(&db_path, &db, &needs_reopen, &closed, &disk);
+            let compact_res =
+                compact_db(&db_path, expected_seed, &db, &needs_reopen, &closed, &disk);
             if let Ok(mut state) = shared.lock() {
                 state.compact_requested = false;
                 state.compact_gen += 1;
@@ -1469,7 +1556,8 @@ fn writer_loop(
                     .map(|d| d.db_bytes > AUTO_COMPACT_MIN_BYTES)
                     .unwrap_or(false);
                 if need_auto_compact
-                    && let Err(err) = compact_db(&db_path, &db, &needs_reopen, &closed, &disk)
+                    && let Err(err) =
+                        compact_db(&db_path, expected_seed, &db, &needs_reopen, &closed, &disk)
                     && let Ok(mut state) = shared.lock()
                 {
                     state.last_error = Some((err.kind(), err.to_string()));
@@ -1490,41 +1578,71 @@ fn writer_loop(
     }
 }
 
+struct EncodedBatchEntry {
+    coord: ChunkCoord,
+    key: [u8; 24],
+    payload: Vec<u8>,
+    seq: u64,
+    batch_id: u64,
+}
+
 struct FlushOutcome {
     written: Vec<(ChunkCoord, u64)>,
     rejected: Vec<(ChunkCoord, u64, String)>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "批处理提交需协调事务重开、已验证索引检查、整批原子拒绝与指标更新"
+)]
 fn flush_batch(
     db_path: &Path,
+    expected_seed: u64,
     db: &Arc<RwLock<Option<Database>>>,
     needs_reopen: &AtomicBool,
     closed: &AtomicBool,
     disk: &Arc<RwLock<DiskState>>,
-    batch: &[(ChunkCoord, Arc<ChunkData>, u64)],
-    encoded_batch: &mut Vec<(ChunkCoord, [u8; 24], Vec<u8>, u64)>,
+    batch: &[(ChunkCoord, Arc<ChunkData>, u64, u64)],
+    encoded_batch: &mut Vec<EncodedBatchEntry>,
 ) -> io::Result<FlushOutcome> {
     encoded_batch.clear();
     encoded_batch.reserve(batch.len());
 
+    // 先确保句柄可用并清理重开后的旧验证态，再读取 verified_coords。
+    ensure_db_ready(db_path, db, needs_reopen, closed, disk, expected_seed)?;
+
     let mut rejected = Vec::new();
-    let mut needs_verify = Vec::new();
+    let mut failed_batches: HashMap<u64, String> = HashMap::new();
+    let mut needs_verify: Vec<(ChunkCoord, u64)> = Vec::new();
     {
         let disk_guard = disk.read().map_err(|_| lock_poisoned())?;
-        for &(coord, ref chunk, seq) in batch {
+        for &(coord, _, _, batch_id) in batch {
             if let Some(reason) = disk_guard.faulted_chunks.get(&coord) {
+                failed_batches
+                    .entry(batch_id)
+                    .or_insert_with(|| reason.clone());
+            }
+        }
+        for &(coord, ref chunk, seq, batch_id) in batch {
+            if let Some(reason) = failed_batches.get(&batch_id) {
                 rejected.push((coord, seq, reason.clone()));
                 continue;
             }
             if disk_guard.known_coords.contains(&coord)
                 && !disk_guard.verified_coords.contains(&coord)
             {
-                needs_verify.push(coord);
+                needs_verify.push((coord, batch_id));
             }
             let key = encode_chunk_key(coord);
             let mut payload = Vec::new();
             encode_chunk_record(&key, chunk, &mut payload);
-            encoded_batch.push((coord, key, payload, seq));
+            encoded_batch.push(EncodedBatchEntry {
+                coord,
+                key,
+                payload,
+                seq,
+                batch_id,
+            });
         }
     }
 
@@ -1534,8 +1652,6 @@ fn flush_batch(
             rejected,
         });
     }
-
-    ensure_db_ready(db_path, db, needs_reopen, closed)?;
 
     let mut newly_verified = Vec::new();
     let mut newly_faulted: Vec<(ChunkCoord, String)> = Vec::new();
@@ -1547,25 +1663,36 @@ fn flush_batch(
         let write_txn = db_ref.begin_write()?;
         {
             let mut table = write_txn.open_table(CHUNK_DIFFS_TABLE)?;
-            for &coord in &needs_verify {
+            for &(coord, batch_id) in &needs_verify {
                 let key = encode_chunk_key(coord);
                 match table.get(&key)? {
                     Some(existing) => match decode_chunk_record(coord, existing.value()) {
                         Ok(_) => newly_verified.push(coord),
-                        Err(err) => newly_faulted.push((coord, err.to_string())),
+                        Err(err) => {
+                            let reason = err.to_string();
+                            failed_batches
+                                .entry(batch_id)
+                                .or_insert_with(|| reason.clone());
+                            newly_faulted.push((coord, reason));
+                        }
                     },
-                    None => newly_faulted
-                        .push((coord, "missing expected chunk_diffs record".to_owned())),
+                    None => {
+                        let reason = "missing expected chunk_diffs record".to_owned();
+                        failed_batches
+                            .entry(batch_id)
+                            .or_insert_with(|| reason.clone());
+                        newly_faulted.push((coord, reason));
+                    }
                 }
             }
 
-            for &(coord, key, ref payload, seq) in encoded_batch.iter() {
-                if let Some((_, reason)) = newly_faulted.iter().find(|(c, _)| *c == coord) {
-                    rejected.push((coord, seq, reason.clone()));
+            for entry in encoded_batch.iter() {
+                if let Some(reason) = failed_batches.get(&entry.batch_id) {
+                    rejected.push((entry.coord, entry.seq, reason.clone()));
                     continue;
                 }
-                table.insert(&key, payload.as_slice())?;
-                written.push((coord, seq));
+                table.insert(&entry.key, entry.payload.as_slice())?;
+                written.push((entry.coord, entry.seq));
             }
         }
         if written.is_empty() {
@@ -1605,12 +1732,13 @@ fn flush_batch(
 
 fn compact_db(
     db_path: &Path,
+    expected_seed: u64,
     db: &Arc<RwLock<Option<Database>>>,
     needs_reopen: &AtomicBool,
     closed: &AtomicBool,
     disk: &Arc<RwLock<DiskState>>,
 ) -> io::Result<()> {
-    ensure_db_ready(db_path, db, needs_reopen, closed)?;
+    ensure_db_ready(db_path, db, needs_reopen, closed, disk, expected_seed)?;
     {
         let mut db_guard = db.write().map_err(|_| lock_poisoned())?;
         if let Some(db_mut) = db_guard.as_mut()
@@ -2136,9 +2264,12 @@ mod tests {
             assert_eq!(storage.stats().faulted_chunks, 1);
             assert_eq!(storage.faulted_chunks().len(), 1);
 
-            // 尝试覆写故障块必须被静默拦截/拒绝，绝不覆盖原记录。
+            // 尝试覆写已知故障块必须被整批拒绝并返回错误，绝不覆盖原记录。
             storage.mark_dirty(bad_coord, Arc::clone(&good_chunk));
-            storage.flush().unwrap();
+            assert_eq!(
+                storage.flush().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
             assert_eq!(storage.pending_dirty_count(), 0);
             assert!(storage.load_chunk(bad_coord).is_err());
             storage.flush_and_shutdown().unwrap();
@@ -2233,6 +2364,7 @@ mod tests {
                     PendingEntry {
                         chunk: Arc::new(edited),
                         seq,
+                        batch_id: 1,
                     },
                 );
             }
@@ -2304,11 +2436,17 @@ mod tests {
         write_meta_atomic(&dir_foreign.path, &WorldMeta::with_seed(77)).unwrap();
         let tmp_sentinel = dir_foreign.path.join(META_TMP_FILE);
         fs::write(&tmp_sentinel, b"KEEP_TMP_ON_REJECT").unwrap();
+        let foreign_bytes_before = fs::read(dir_foreign.path.join(REDB_FILE)).unwrap();
         let foreign_err = WorldStorage::open(&dir_foreign.path, 0)
             .err()
             .expect("missing tables in world.redb must be rejected");
         assert_eq!(foreign_err.kind(), io::ErrorKind::InvalidData);
         assert!(tmp_sentinel.exists(), "拒开异构库前不得清理 world.meta.tmp");
+        assert_eq!(
+            fs::read(dir_foreign.path.join(REDB_FILE)).unwrap(),
+            foreign_bytes_before,
+            "只读预校验拒开异构库后原文件字节必须 100% 不变"
+        );
         let ro = ReadOnlyDatabase::open(dir_foreign.path.join(REDB_FILE)).unwrap();
         let rtxn = ro.begin_read().unwrap();
         assert!(matches!(
@@ -2548,5 +2686,164 @@ mod tests {
             median_us < 20_000.0,
             "cold first read too slow: {median_us} us"
         );
+    }
+
+    #[test]
+    fn mark_dirty_batch_rejects_mixed_good_known_faulted_and_unread_corrupt_atomically() {
+        let dir = TempWorldDir::new("batch_atomicity_mixed");
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let known_bad = ChunkCoord::new(1, 0, 0);
+        let unread_bad = ChunkCoord::new(2, 0, 0);
+        let good_a = ChunkCoord::new(3, 0, 0);
+        let good_b = ChunkCoord::new(4, 0, 0);
+
+        let template = Arc::new(generator.generate_chunk(ChunkCoord::new(0, 0, 0)));
+        {
+            let storage = WorldStorage::open(&dir.path, generator.config().seed).unwrap();
+            storage.mark_dirty_batch(&[
+                (known_bad, Arc::clone(&template)),
+                (unread_bad, Arc::clone(&template)),
+            ]);
+            storage.flush_and_shutdown().unwrap();
+        }
+        let corrupt_known = b"VDCK_BATCH_KNOWN_BAD".to_vec();
+        let corrupt_unread = b"VDCK_BATCH_UNREAD_BAD".to_vec();
+        inject_corrupt_chunk_record_for_test(&dir.path, known_bad, &corrupt_known);
+        inject_corrupt_chunk_record_for_test(&dir.path, unread_bad, &corrupt_unread);
+
+        let storage = WorldStorage::open(&dir.path, 0).unwrap();
+        assert!(storage.load_chunk(known_bad).is_err());
+
+        // 1. 混合 [好块 + 已知坏块]：mark_dirty_batch 整批拒绝，不拆单写入好块。
+        let seq_before = storage.flushed_seq();
+        storage.mark_dirty_batch(&[
+            (good_a, Arc::clone(&template)),
+            (known_bad, Arc::clone(&template)),
+        ]);
+        assert_eq!(storage.pending_dirty_count(), 0);
+        assert_eq!(storage.flushed_seq(), seq_before);
+        assert_eq!(
+            storage.flush().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(storage.load_chunk(good_a).unwrap().is_none());
+
+        // 2. 混合 [好块 + 未读坏块]：flush_batch 同批原子拒绝，好块不得半截落盘。
+        storage.mark_dirty_batch(&[
+            (good_b, Arc::clone(&template)),
+            (unread_bad, Arc::clone(&template)),
+        ]);
+        assert_eq!(
+            storage.flush().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(storage.is_chunk_faulted(unread_bad));
+        assert_eq!(storage.pending_dirty_count(), 0);
+        assert!(storage.load_chunk(good_b).unwrap().is_none());
+        storage.flush_and_shutdown().unwrap();
+    }
+
+    #[test]
+    fn reopen_db_rejects_swapped_foreign_db_without_pollution_and_marks_known_chunk_faulted() {
+        #[derive(Debug)]
+        struct ToggleableInMemoryBackend {
+            inner: redb::backends::InMemoryBackend,
+            fail_writes: Arc<AtomicBool>,
+        }
+        impl StorageBackend for ToggleableInMemoryBackend {
+            fn len(&self) -> Result<u64, redb::BackendError> {
+                self.inner.len()
+            }
+            fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
+                self.inner.read(offset, out)
+            }
+            fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
+                if self.fail_writes.load(Ordering::Acquire) {
+                    return Err(redb::BackendError::Io(io::Error::other("injected fault")));
+                }
+                self.inner.set_len(len)
+            }
+            fn sync_data(&self) -> Result<(), redb::BackendError> {
+                if self.fail_writes.load(Ordering::Acquire) {
+                    return Err(redb::BackendError::Io(io::Error::other("injected fault")));
+                }
+                self.inner.sync_data()
+            }
+            fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
+                if self.fail_writes.load(Ordering::Acquire) {
+                    return Err(redb::BackendError::Io(io::Error::other("injected fault")));
+                }
+                self.inner.write(offset, data)
+            }
+        }
+
+        const FOREIGN_TABLE: TableDefinition<'_, &str, &str> =
+            TableDefinition::new("foreign_sentinel");
+        let dir = TempWorldDir::new("reopen_foreign_guard");
+        let fail_writes = Arc::new(AtomicBool::new(false));
+        let backend = ToggleableInMemoryBackend {
+            inner: redb::backends::InMemoryBackend::new(),
+            fail_writes: Arc::clone(&fail_writes),
+        };
+        let storage = WorldStorage::open_with_backend(&dir.path, 42, Some(backend)).unwrap();
+        let known_coord = ChunkCoord::new(0, 0, 0);
+        let chunk =
+            Arc::new(TerrainGenerator::new(TerrainConfig::default()).generate_chunk(known_coord));
+        storage.mark_dirty(known_coord, chunk);
+        storage.flush().unwrap();
+
+        // 在目标路径放置异构 redb 数据库，并触发底层写错使 storage 进入 needs_reopen。
+        {
+            let fdb = Database::create(dir.path.join(REDB_FILE)).unwrap();
+            let txn = fdb.begin_write().unwrap();
+            txn.open_table(FOREIGN_TABLE)
+                .unwrap()
+                .insert("sentinel", "clean")
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        let foreign_bytes = fs::read(dir.path.join(REDB_FILE)).unwrap();
+
+        fail_writes.store(true, Ordering::Release);
+        assert!(
+            storage
+                .save_meta(WorldMeta {
+                    walk_mode: true,
+                    ..storage.meta()
+                })
+                .is_err()
+        );
+
+        // 重试时必须因严格验表而拒绝异构库，既不污染异构库也不对 known_coord 静默返回 Ok(None)。
+        assert_eq!(
+            storage.load_chunk(known_coord).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(storage.is_chunk_faulted(known_coord));
+        let dirty_other = ChunkCoord::new(1, 0, 0);
+        storage.mark_dirty(
+            dirty_other,
+            Arc::new(TerrainGenerator::new(TerrainConfig::default()).generate_chunk(dirty_other)),
+        );
+        assert_eq!(
+            storage.flush().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            storage
+                .save_meta(WorldMeta {
+                    walk_mode: true,
+                    ..storage.meta()
+                })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            fs::read(dir.path.join(REDB_FILE)).unwrap(),
+            foreign_bytes,
+            "重开校验失败后绝不得向异构库建表或修改任何字节"
+        );
+        storage.shutdown_without_flush();
     }
 }
