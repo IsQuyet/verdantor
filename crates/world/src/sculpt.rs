@@ -401,7 +401,7 @@ mod tests {
                 let hit = streamer
                     .collider()
                     .raycast([rx, 24.0, 12.25], [0.0, -1.0, 0.0], 32.0)?;
-                let p = streamer.pick_natural_break_and_place(hit.point_m, hit.normal)?;
+                let p = streamer.pick_voxel_from_hit(hit)?;
                 let s = sample_at(streamer.chunks(), p.break_coord)?;
                 (s.natural.material() == grass_id).then_some((p, hit.normal))
             })

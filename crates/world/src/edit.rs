@@ -7,7 +7,7 @@ use voxel::{
 };
 
 use crate::{
-    collision::VOXEL_SIZE_METERS,
+    collision::{RaycastHit, VOXEL_SIZE_METERS},
     content::{ContentRegistry, MaterialForm},
     lighting::LightChunkUpdate,
     lod::LodCoord,
@@ -139,36 +139,102 @@ fn has_solid_6neighbor(chunks: &HashMap<ChunkCoord, Arc<ChunkData>>, v: [i64; 3]
     })
 }
 
-/// 精准定位射线命中点的破坏目标格与外侧放置格（硬方块优先，自然曲面锁定暴露实体格与外侧空气格）。
+/// 直接依据碰撞层已确认的命中形态（`hit.is_block`）定位破坏目标格与外侧放置格。
 #[must_use]
-pub fn pick_natural_break_and_place(
+pub fn pick_voxel_from_hit(
+    chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
+    hit: RaycastHit,
+) -> Option<PickedVoxel> {
+    pick_voxel_inner(
+        chunks,
+        hit.point_m,
+        hit.normal,
+        hit.is_block,
+        Some(hit.hit_voxel),
+    )
+}
+
+/// 按已确认的命中形态（`is_block`）定位射线命中点的破坏目标格与外侧放置格，不再二次反猜邻近硬方块。
+#[must_use]
+pub fn pick_voxel(
     chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
     hit_point: [f32; 3],
     hit_normal: [f32; 3],
+    is_block: bool,
+) -> Option<PickedVoxel> {
+    pick_voxel_inner(chunks, hit_point, hit_normal, is_block, None)
+}
+
+fn pick_voxel_inner(
+    chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
+    hit_point: [f32; 3],
+    hit_normal: [f32; 3],
+    is_block: bool,
+    hint_hit_voxel: Option<[i64; 3]>,
 ) -> Option<PickedVoxel> {
     if !hit_point.iter().all(|v| v.is_finite()) {
         return None;
     }
     let n = normalize_or_up(hit_normal);
+    let step = dominant_face_step(n);
     let hit_m = [
         f64::from(hit_point[0]),
         f64::from(hit_point[1]),
         f64::from(hit_point[2]),
     ];
-    let probe_m = [
-        hit_m[0] - n[0] * BLOCK_PROBE_INWARD_M,
-        hit_m[1] - n[1] * BLOCK_PROBE_INWARD_M,
-        hit_m[2] - n[2] * BLOCK_PROBE_INWARD_M,
-    ];
-    let probe_vox = world_m_to_voxel(probe_m);
-    if sample_at(chunks, probe_vox).is_some_and(|s| s.block != BLOCK_AIR) {
-        let step = dominant_face_step(n);
-        return Some(PickedVoxel {
-            break_coord: probe_vox,
+
+    if is_block {
+        if let Some(hit_vox) = hint_hit_voxel
+            && sample_at(chunks, hit_vox).is_some_and(|s| s.block != BLOCK_AIR)
+        {
+            return Some(PickedVoxel {
+                break_coord: hit_vox,
+                place_coord: [
+                    hit_vox[0] + step[0],
+                    hit_vox[1] + step[1],
+                    hit_vox[2] + step[2],
+                ],
+                is_block: true,
+            });
+        }
+        let probe_m = [
+            hit_m[0] - n[0] * BLOCK_PROBE_INWARD_M,
+            hit_m[1] - n[1] * BLOCK_PROBE_INWARD_M,
+            hit_m[2] - n[2] * BLOCK_PROBE_INWARD_M,
+        ];
+        let probe_vox = world_m_to_voxel(probe_m);
+        if sample_at(chunks, probe_vox).is_some_and(|s| s.block != BLOCK_AIR) {
+            return Some(PickedVoxel {
+                break_coord: probe_vox,
+                place_coord: [
+                    probe_vox[0] + step[0],
+                    probe_vox[1] + step[1],
+                    probe_vox[2] + step[2],
+                ],
+                is_block: true,
+            });
+        }
+        let mut best_block: Option<(f64, [i64; 3])> = None;
+        for dz in -1_i64..=1 {
+            for dy in -1_i64..=1 {
+                for dx in -1_i64..=1 {
+                    let v = [probe_vox[0] + dx, probe_vox[1] + dy, probe_vox[2] + dz];
+                    if !sample_at(chunks, v).is_some_and(|s| s.block != BLOCK_AIR) {
+                        continue;
+                    }
+                    let d2 = dist_sq_m(voxel_center_m(v), probe_m);
+                    if d2 <= 0.55 * 0.55 && best_block.is_none_or(|(best_d2, _)| d2 < best_d2) {
+                        best_block = Some((d2, v));
+                    }
+                }
+            }
+        }
+        return best_block.map(|(_, block_coord)| PickedVoxel {
+            break_coord: block_coord,
             place_coord: [
-                probe_vox[0] + step[0],
-                probe_vox[1] + step[1],
-                probe_vox[2] + step[2],
+                block_coord[0] + step[0],
+                block_coord[1] + step[1],
+                block_coord[2] + step[2],
             ],
             is_block: true,
         });
@@ -186,9 +252,8 @@ pub fn pick_natural_break_and_place(
         hit_m[2] + n[2] * NATURAL_PLACE_BIAS_M,
     ];
 
-    let mut best_break: Option<(bool, bool, f64, [i64; 3])> = None;
+    let mut best_break: Option<(bool, f64, [i64; 3])> = None;
     let mut best_place: Option<(bool, f64, [i64; 3])> = None;
-    let mut fallback_block: Option<(f64, [i64; 3])> = None;
 
     for dz in -1_i64..=1 {
         for dy in -1_i64..=1 {
@@ -199,21 +264,19 @@ pub fn pick_natural_break_and_place(
                 };
                 let center = voxel_center_m(v);
 
-                if sample.natural.is_inside() {
-                    let no_block = sample.block == BLOCK_AIR;
+                if sample.natural.is_inside() && sample.block == BLOCK_AIR {
                     let exposed = has_air_6neighbor(chunks, v);
                     let d2 = dist_sq_m(center, break_ref);
                     let better = match best_break {
                         None => true,
-                        Some((best_nb, best_exp, best_d2, _)) => {
-                            (no_block, exposed) > (best_nb, best_exp)
-                                || ((no_block, exposed) == (best_nb, best_exp) && d2 < best_d2)
+                        Some((best_exp, best_d2, _)) => {
+                            (exposed && !best_exp) || (exposed == best_exp && d2 < best_d2)
                         }
                     };
                     if better {
-                        best_break = Some((no_block, exposed, d2, v));
+                        best_break = Some((exposed, d2, v));
                     }
-                } else if sample.block == BLOCK_AIR {
+                } else if !sample.natural.is_inside() && sample.block == BLOCK_AIR {
                     let adj_solid = has_solid_6neighbor(chunks, v);
                     let d2 = dist_sq_m(center, place_ref);
                     let better = match best_place {
@@ -225,49 +288,26 @@ pub fn pick_natural_break_and_place(
                     if better {
                         best_place = Some((adj_solid, d2, v));
                     }
-                } else {
-                    let d2 = dist_sq_m(center, probe_m);
-                    if d2 <= 0.35 * 0.35 && fallback_block.is_none_or(|(best_d2, _)| d2 < best_d2) {
-                        fallback_block = Some((d2, v));
-                    }
                 }
             }
         }
     }
 
-    if let Some((_, _, _, break_coord)) = best_break {
-        let place_coord = best_place.map_or_else(
-            || {
-                let step = dominant_face_step(n);
-                [
-                    break_coord[0] + step[0],
-                    break_coord[1] + step[1],
-                    break_coord[2] + step[2],
-                ]
-            },
+    best_break.map(|(_, _, break_coord)| {
+        let place_coord = best_place.map_or(
+            [
+                break_coord[0] + step[0],
+                break_coord[1] + step[1],
+                break_coord[2] + step[2],
+            ],
             |(_, _, p)| p,
         );
-        return Some(PickedVoxel {
+        PickedVoxel {
             break_coord,
             place_coord,
             is_block: false,
-        });
-    }
-
-    if let Some((_, block_coord)) = fallback_block {
-        let step = dominant_face_step(n);
-        return Some(PickedVoxel {
-            break_coord: block_coord,
-            place_coord: [
-                block_coord[0] + step[0],
-                block_coord[1] + step[1],
-                block_coord[2] + step[2],
-            ],
-            is_block: true,
-        });
-    }
-
-    None
+        }
+    })
 }
 
 /// 单格自然增量放置（仅在目标格为空气且无硬方块时写入实体密度与材质，绝不覆写已有实体）。
@@ -659,7 +699,7 @@ mod tests {
                 let hit = streamer
                     .collider()
                     .raycast([rx, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)?;
-                let p = streamer.pick_natural_break_and_place(hit.point_m, hit.normal)?;
+                let p = streamer.pick_voxel_from_hit(hit)?;
                 let s = sample_at(streamer.chunks(), p.break_coord)?;
                 (s.natural.material() == grass_id).then_some((p, hit))
             })
@@ -783,7 +823,7 @@ mod tests {
     }
 
     #[test]
-    fn pick_natural_break_and_place_locks_solid_slope_and_block_faces() {
+    fn pick_voxel_forwards_hit_form_on_natural_slope_and_block_boundary() {
         let reg = ContentRegistry::builtin_core();
         let grass_id = reg.natural_id_by_name("core:grass").unwrap();
         let brick_id = reg.block_id_by_name("core:brick").unwrap();
@@ -804,7 +844,7 @@ mod tests {
         chunks.insert(cc, slope_chunk);
 
         let slope_hit_m = [10.45 * VOXEL_SIZE_METERS, 10.65 * VOXEL_SIZE_METERS, 8.25];
-        let slope_picked = pick_natural_break_and_place(&chunks, slope_hit_m, [-0.707, 0.707, 0.0])
+        let slope_picked = pick_voxel(&chunks, slope_hit_m, [-0.707, 0.707, 0.0], false)
             .expect("斜坡必须锁定破坏与放置格");
         assert!(!slope_picked.is_block);
         assert!(
@@ -816,15 +856,14 @@ mod tests {
         let place_s = sample_at(&chunks, slope_picked.place_coord).unwrap();
         assert!(!place_s.natural.is_inside() && place_s.block == BLOCK_AIR);
 
-        // 2. 在表面放置硬方块后，射线命中方块外侧面必须锁定硬方块格并沿法线放置。
+        // 2. 在表面放置硬方块后，射线命中方块外侧面必须锁定硬方块格并沿法线放置；
+        //    紧邻硬方块命中的自然曲面即使反推落入硬方块 0.05m 范围内也必须严格保持自然形态。
         let mut streamer = setup_l0_streamer();
         let base_hit = streamer
             .collider()
             .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
             .unwrap();
-        let base_pick = streamer
-            .pick_natural_break_and_place(base_hit.point_m, base_hit.normal)
-            .unwrap();
+        let base_pick = streamer.pick_voxel_from_hit(base_hit).unwrap();
         let block_coord = base_pick.place_coord;
         assert_eq!(
             streamer.edit_block(block_coord, brick_id).modified_voxels,
@@ -837,7 +876,7 @@ mod tests {
             (block_coord[2] as f32 + 0.5) * VOXEL_SIZE_METERS,
         ];
         let block_pick = streamer
-            .pick_natural_break_and_place(side_hit_m, [1.0, 0.0, 0.0])
+            .pick_voxel(side_hit_m, [1.0, 0.0, 0.0], true)
             .expect("硬方块侧面必须命中");
         assert!(block_pick.is_block);
         assert_eq!(block_pick.break_coord, block_coord);
@@ -845,6 +884,41 @@ mod tests {
             block_pick.place_coord,
             [block_coord[0] + 1, block_coord[1], block_coord[2]]
         );
+
+        // 3. 真实碰撞射线从自然地表邻近格击中自然斜坡 vs 击中紧邻硬方块：
+        //    pick_voxel_from_hit 必须严格沿用 RaycastHit::is_block，绝不将自然命中反猜为硬方块。
+        let adj_natural_x = (block_coord[0] as f32 + 1.15) * VOXEL_SIZE_METERS;
+        let adj_natural_z = (block_coord[2] as f32 + 0.5) * VOXEL_SIZE_METERS;
+        let nat_hit = streamer
+            .collider()
+            .raycast([adj_natural_x, 24.0, adj_natural_z], [0.0, -1.0, 0.0], 32.0)
+            .expect("紧邻硬方块侧的自然地表必须命中");
+        assert!(!nat_hit.is_block);
+        let nat_pick = streamer.pick_voxel_from_hit(nat_hit).unwrap();
+        assert!(!nat_pick.is_block);
+        assert_ne!(nat_pick.break_coord, block_coord);
+
+        // 即使给定贴近方块外缘 0.01m 处的自然法线点，只要 is_block == false 就绝不反猜为硬方块。
+        let boundary_point_m = [
+            (block_coord[0] as f32 + 1.02) * VOXEL_SIZE_METERS,
+            (block_coord[1] as f32 + 0.2) * VOXEL_SIZE_METERS,
+            (block_coord[2] as f32 + 0.5) * VOXEL_SIZE_METERS,
+        ];
+        let boundary_nat = streamer
+            .pick_voxel(boundary_point_m, [1.0, 0.0, 0.0], false)
+            .expect("边界处自然形态仍应锁定邻近自然体素");
+        assert!(!boundary_nat.is_block);
+        assert_ne!(boundary_nat.break_coord, block_coord);
+
+        let blk_ray_x = (block_coord[0] as f32 + 0.5) * VOXEL_SIZE_METERS;
+        let blk_hit = streamer
+            .collider()
+            .raycast([blk_ray_x, 24.0, adj_natural_z], [0.0, -1.0, 0.0], 32.0)
+            .expect("硬方块顶面必须命中");
+        assert!(blk_hit.is_block);
+        let blk_pick = streamer.pick_voxel_from_hit(blk_hit).unwrap();
+        assert!(blk_pick.is_block);
+        assert_eq!(blk_pick.break_coord, block_coord);
     }
 
     fn solid_natural_snapshot(chunk: &ChunkData) -> Vec<(ChunkIndex, NaturalSample)> {

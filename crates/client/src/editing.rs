@@ -7,10 +7,10 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use voxel::{CHUNK_EDGE, ChunkCoord, LocalPos};
 use world::{
-    BLOCK_AIR, ContentRegistry, DockSlotStatus, MaterialForm, MinedVoxel, PickedVoxel,
-    PlacementContext, PlacementOutcome, PlacementPreview, PlacementRequest, PlayerAabb,
-    SculptContext, SculptMode, VOXEL_SIZE_METERS, WorldStreamer, execute_placement_transaction,
-    execute_sdf_sculpt, preview_placement,
+    ContentRegistry, DockSlotStatus, MaterialForm, MinedVoxel, PickedVoxel, PlacementContext,
+    PlacementOutcome, PlacementPreview, PlacementRequest, PlayerAabb, SculptContext, SculptMode,
+    VOXEL_SIZE_METERS, WorldStreamer, execute_placement_transaction, execute_sdf_sculpt,
+    preview_placement,
 };
 
 use crate::camera::{CameraState, ClientStep, FlyCamera};
@@ -240,7 +240,7 @@ impl EditState {
             picked.break_coord[2],
         );
         let sample = streamer.chunk(cc)?.get(lp.index());
-        let def = if sample.block != BLOCK_AIR {
+        let def = if picked.is_block {
             self.registry.block(sample.block)?
         } else {
             self.registry.natural(sample.natural.material())?
@@ -459,11 +459,7 @@ fn handle_editing(
         [forward.x, forward.y, forward.z],
         MAX_REACH_METERS,
     );
-    let picked = hit.and_then(|h| {
-        streamer
-            .pick_natural_break_and_place(h.point_m, h.normal)
-            .map(|p| (h.normal, p))
-    });
+    let picked = hit.and_then(|h| streamer.pick_voxel_from_hit(h).map(|p| (h.normal, p)));
 
     let Some((hit_normal, target)) = picked else {
         edit_state.mining.reset();
@@ -590,7 +586,11 @@ fn handle_editing(
 
     if should_break {
         let reg = Arc::clone(&edit_state.registry);
-        let (outcome, mined) = streamer.break_voxel(target.break_coord, &reg);
+        let (outcome, mined) = if target.is_block {
+            streamer.break_voxel(target.break_coord, &reg)
+        } else {
+            streamer.break_natural_voxel(target.break_coord, &reg)
+        };
         if outcome.modified_voxels > 0 {
             if !is_creative
                 && let Some(m) = mined
@@ -1078,7 +1078,7 @@ mod tests {
                 .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
                 .expect("初始地表必须存在");
             let place_coord = streamer
-                .pick_natural_break_and_place(ground_hit.point_m, ground_hit.normal)
+                .pick_voxel_from_hit(ground_hit)
                 .unwrap()
                 .place_coord;
             (ground_hit.point_m, place_coord)
