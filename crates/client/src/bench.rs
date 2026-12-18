@@ -30,7 +30,7 @@ use crate::world_sync::{
     RenderSnapshot, SharedRenderTelemetry, StreamerHost, SyncQueueSnapshot, WorldSyncState,
 };
 
-pub(crate) const BENCH_SCHEMA_VERSION: u32 = 1;
+pub(crate) const BENCH_SCHEMA_VERSION: u32 = 2;
 pub(crate) const SCENARIO_ID: &str = "ground_steady_straight_flight";
 
 const WARMUP_FRAMES: usize = 20;
@@ -498,6 +498,8 @@ pub(crate) struct BenchMeta {
     pub(crate) min_formal_samples: usize,
     pub(crate) speed_mps: f32,
     pub(crate) start_pos: [f32; 3],
+    pub(crate) start_yaw: f32,
+    pub(crate) start_pitch: f32,
     pub(crate) moving_start_pose: Option<[f64; 3]>,
     pub(crate) frame_seq_source: &'static str,
     pub(crate) runner: RunnerIdentity,
@@ -1655,6 +1657,8 @@ fn build_meta(runner: &BenchRunner, env: &BenchEnv) -> BenchMeta {
         min_formal_samples: cfg.min_formal_samples,
         speed_mps: cfg.speed_mps,
         start_pos: cfg.start_pos,
+        start_yaw: cfg.start_yaw,
+        start_pitch: cfg.start_pitch,
         moving_start_pose: runner.mv.start_pose,
         frame_seq_source: runner.diag_seq_source,
         runner: cfg.runner_identity.clone(),
@@ -3181,12 +3185,32 @@ mod tests {
                 .installed_total
                 .saturating_sub(r.moving.install_start)
         );
+        assert_eq!(
+            r.moving.accum_unloaded,
+            last_moving
+                .unloaded_total
+                .saturating_sub(r.moving.unload_start)
+        );
         let parsed = parse_toml(&report_path);
         assert_eq!(
             parsed["moving"]["chunks_installed"].as_integer().unwrap() as u64,
             r.moving.accum_installed
         );
         assert!(parsed["moving"].get("tail_partial_ms").is_none());
+        let steady_sum: f64 = r
+            .raw_samples
+            .iter()
+            .filter(|s| s.phase == SamplePhase::Steady)
+            .map(|s| s.dt_ms)
+            .sum();
+        let moving_sum: f64 = r
+            .raw_samples
+            .iter()
+            .filter(|s| s.phase == SamplePhase::Moving)
+            .map(|s| s.dt_ms)
+            .sum();
+        assert!((r.steady.accum_wall_ms - steady_sum).abs() < 1e-3);
+        assert!((r.moving.accum_wall_ms - moving_sum).abs() < 1e-3);
 
         // 帧内触发受控超时：残余时长进 tail_partial_ms，绝不生成重复 frame_seq 或被 Stream 后增污染。
         let outcome_to = Arc::new(Mutex::new(None));
@@ -3249,6 +3273,12 @@ mod tests {
                 .installed_total
                 .saturating_sub(r_to.moving.install_start)
         );
+        assert_eq!(
+            parsed_to["moving"]["chunks_unloaded"].as_integer().unwrap() as u64,
+            last_to
+                .unloaded_total
+                .saturating_sub(r_to.moving.unload_start)
+        );
         assert!(
             app_to
                 .world()
@@ -3257,6 +3287,14 @@ mod tests {
                 > last_to.installed_total
         );
         assert!(parsed_to["moving"]["tail_partial_ms"].as_float().unwrap() >= 1999.0);
+        let moving_to_sum: f64 = r_to
+            .raw_samples
+            .iter()
+            .filter(|s| s.phase == SamplePhase::Moving)
+            .map(|s| s.dt_ms)
+            .sum();
+        assert!((r_to.moving.accum_wall_ms - moving_to_sum).abs() < 1e-3);
+        assert!((parsed_to["moving"]["wall_ms"].as_float().unwrap() - moving_to_sum).abs() < 1e-3);
 
         // 早退同样保留 tail_partial_ms、严格单调无重复帧号。
         let outcome_ee = Arc::new(Mutex::new(None));
@@ -3480,6 +3518,7 @@ mod tests {
         let out = outcome.lock().unwrap().take().unwrap();
         assert!(
             !out.is_valid
+                && !out.exit_success
                 && out
                     .failure_codes
                     .contains(&"resolution_mismatch".to_owned())
@@ -3507,20 +3546,24 @@ mod tests {
         let out2 = outcome2.lock().unwrap().take().unwrap();
         assert!(
             !out2.is_valid
+                && !out2.exit_success
                 && out2
                     .failure_codes
                     .contains(&"correctness_failure".to_owned())
         );
 
-        // 3. u64::MAX 种子 TOML 往返解析且 AutoNoVsync 不伪装为 proven。
+        // 3. u64::MAX 种子与非默认起始朝向（yaw/pitch）TOML 往返解析且 AutoNoVsync 不伪装为 proven。
         let report_path = dir.0.join("u64_max_seed.toml");
         let mut opts3 = BenchHarnessOpts::default();
         opts3.config.world_seed_requested = u64::MAX;
+        opts3.config.start_yaw = -2.15;
+        opts3.config.start_pitch = -0.37;
         opts3.config.write_artifacts = true;
         opts3.config.output_path = Some(report_path.clone());
         let (_, out3) = run_opts(opts3, DT_60, 500);
         assert!(out3.is_valid);
         let parsed = parse_toml(&report_path);
+        assert_eq!(parsed["schema_version"].as_integer(), Some(2));
         assert_eq!(
             parsed["meta"]["seed_effective"].as_str(),
             Some("18446744073709551615")
@@ -3529,6 +3572,8 @@ mod tests {
             parsed["meta"]["seed_hex"].as_str(),
             Some("0xffffffffffffffff")
         );
+        assert!((parsed["meta"]["start_yaw"].as_float().unwrap() - (-2.15)).abs() < 1e-4);
+        assert!((parsed["meta"]["start_pitch"].as_float().unwrap() - (-0.37)).abs() < 1e-4);
         assert!(parsed["meta"].get("vsync_proven").is_none());
     }
 
@@ -3601,11 +3646,11 @@ mod tests {
             focused: false,
             ..Default::default()
         };
+        let (_, out_focus) = run_opts(case_opts, DT_60, 1_000);
         assert!(
-            run_opts(case_opts, DT_60, 1_000)
-                .1
-                .failure_codes
-                .contains(&"lost_focus".to_owned())
+            !out_focus.is_valid
+                && !out_focus.exit_success
+                && out_focus.failure_codes.contains(&"lost_focus".to_owned())
         );
 
         let asset_opts = BenchHarnessOpts {
@@ -3622,20 +3667,24 @@ mod tests {
             }),
             ..Default::default()
         };
+        let (_, out_asset) = run_opts(asset_opts, DT_60, 1_000);
         assert!(
-            run_opts(asset_opts, DT_60, 1_000)
-                .1
-                .failure_codes
-                .contains(&"asset_fallback".to_owned())
+            !out_asset.is_valid
+                && !out_asset.exit_success
+                && out_asset
+                    .failure_codes
+                    .contains(&"asset_fallback".to_owned())
         );
 
         let mut res_opts = BenchHarnessOpts::default();
         res_opts.config.expected_resolution = Some((2560, 1440));
+        let (_, out_res) = run_opts(res_opts, DT_60, 1_000);
         assert!(
-            run_opts(res_opts, DT_60, 1_000)
-                .1
-                .failure_codes
-                .contains(&"resolution_mismatch".to_owned())
+            !out_res.is_valid
+                && !out_res.exit_success
+                && out_res
+                    .failure_codes
+                    .contains(&"resolution_mismatch".to_owned())
         );
 
         let to_path = dir.0.join("timeout.toml");
@@ -3645,7 +3694,11 @@ mod tests {
         to_opts.config.write_artifacts = true;
         to_opts.config.output_path = Some(to_path.clone());
         let (_, out_to) = run_opts(to_opts, DT_60, 500);
-        assert!(!out_to.is_valid && out_to.termination == TerminationStatus::ControlledTimeout);
+        assert!(
+            !out_to.is_valid
+                && !out_to.exit_success
+                && out_to.termination == TerminationStatus::ControlledTimeout
+        );
         assert!(
             out_to
                 .failure_codes
@@ -3671,6 +3724,7 @@ mod tests {
         let out_ee = outcome_ee.lock().unwrap().take().unwrap();
         assert!(
             !out_ee.is_valid
+                && !out_ee.exit_success
                 && out_ee.termination == TerminationStatus::EarlyExit
                 && ee_path.is_file()
         );
@@ -3685,6 +3739,7 @@ mod tests {
         let (_, out_corr) = run_opts(corr_opts, DT_60, 100);
         assert!(
             !out_corr.is_valid
+                && !out_corr.exit_success
                 && out_corr
                     .failure_codes
                     .contains(&"correctness_failure".to_owned())
