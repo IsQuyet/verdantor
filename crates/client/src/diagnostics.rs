@@ -1172,36 +1172,20 @@ impl FrameDiagnostics {
                 ev.render_cpu_ms = Some(render_cpu_ms);
             }
         }
-        if self.trace_recording {
-            for row in self
-                .trace_rows
-                .iter_mut()
-                .rev()
-                .take(RENDER_CPU_RING_CAP * 2)
-            {
-                if row.frame == frame_seq {
-                    row.render_cpu_ms = Some(render_cpu_ms);
-                    break;
-                }
-            }
+        if self.trace_recording
+            && let Some(row) = find_row_by_frame_mut(&mut self.trace_rows, frame_seq)
+        {
+            row.render_cpu_ms = Some(render_cpu_ms);
         }
         if let Some(cap) = self.active_capture.as_mut() {
             if cap.event_row.frame == frame_seq {
                 cap.event_row.render_cpu_ms = Some(render_cpu_ms);
             } else if frame_seq < cap.event_row.frame {
-                for row in cap.pre_rows.iter_mut().rev().take(RENDER_CPU_RING_CAP * 2) {
-                    if row.frame == frame_seq {
-                        row.render_cpu_ms = Some(render_cpu_ms);
-                        break;
-                    }
+                if let Some(row) = find_row_by_frame_mut(&mut cap.pre_rows, frame_seq) {
+                    row.render_cpu_ms = Some(render_cpu_ms);
                 }
-            } else {
-                for row in cap.post_rows.iter_mut().rev().take(RENDER_CPU_RING_CAP * 2) {
-                    if row.frame == frame_seq {
-                        row.render_cpu_ms = Some(render_cpu_ms);
-                        break;
-                    }
-                }
+            } else if let Some(row) = find_row_by_frame_mut(&mut cap.post_rows, frame_seq) {
+                row.render_cpu_ms = Some(render_cpu_ms);
             }
             for ev in &mut cap.snapshot.perf.recent_spikes {
                 if ev.frame_index == frame_seq {
@@ -1236,42 +1220,20 @@ impl FrameDiagnostics {
                 ev.gpu_pass_ms = Some(gpu_pass_ms);
             }
         }
-        if self.trace_recording {
-            for row in self
-                .trace_rows
-                .iter_mut()
-                .rev()
-                .take(RENDER_CPU_RING_CAP * 2)
-            {
-                if row.frame == frame_seq {
-                    row.gpu_pass_ms = Some(gpu_pass_ms);
-                    break;
-                }
-            }
+        if self.trace_recording
+            && let Some(row) = find_row_by_frame_mut(&mut self.trace_rows, frame_seq)
+        {
+            row.gpu_pass_ms = Some(gpu_pass_ms);
         }
         if let Some(cap) = self.active_capture.as_mut() {
             if cap.event_row.frame == frame_seq {
                 cap.event_row.gpu_pass_ms = Some(gpu_pass_ms);
             } else if frame_seq < cap.event_row.frame {
-                for row in cap.pre_rows.iter_mut().rev().take(RENDER_CPU_RING_CAP * 4) {
-                    if row.frame == frame_seq {
-                        row.gpu_pass_ms = Some(gpu_pass_ms);
-                        break;
-                    }
-                    if row.frame != 0 && row.frame < frame_seq {
-                        break;
-                    }
+                if let Some(row) = find_row_by_frame_mut(&mut cap.pre_rows, frame_seq) {
+                    row.gpu_pass_ms = Some(gpu_pass_ms);
                 }
-            } else {
-                for row in cap.post_rows.iter_mut().rev().take(RENDER_CPU_RING_CAP * 4) {
-                    if row.frame == frame_seq {
-                        row.gpu_pass_ms = Some(gpu_pass_ms);
-                        break;
-                    }
-                    if row.frame != 0 && row.frame < frame_seq {
-                        break;
-                    }
-                }
+            } else if let Some(row) = find_row_by_frame_mut(&mut cap.post_rows, frame_seq) {
+                row.gpu_pass_ms = Some(gpu_pass_ms);
             }
             for ev in &mut cap.snapshot.perf.recent_spikes {
                 if ev.frame_index == frame_seq {
@@ -1603,6 +1565,19 @@ impl FrameDiagnostics {
             None
         }
     }
+}
+
+#[inline]
+fn find_row_by_frame_mut(rows: &mut [TraceRow], frame_seq: u64) -> Option<&mut TraceRow> {
+    for row in rows.iter_mut().rev() {
+        if row.frame == frame_seq {
+            return Some(row);
+        }
+        if row.frame != 0 && row.frame < frame_seq {
+            break;
+        }
+    }
+    None
 }
 
 #[inline]
@@ -5230,12 +5205,22 @@ mod tests {
         app.world_mut()
             .resource_mut::<FrameDiagnostics>()
             .set_auto_freeze_limits(AutoFreezeLimits {
-                pre_target_secs: 0.2,
-                post_target_secs: 0.1,
+                pre_target_secs: 0.6,
+                post_target_secs: 0.5,
                 ..AutoFreezeLimits::default()
             });
+        // 同时开启 F9 连续录制以覆盖 trace_rows 的 >64 帧滞后回填路径。
+        step_synthetic_frame(&mut app, 5_000);
+        app.world_mut()
+            .resource_mut::<FrameDiagnostics>()
+            .start_trace(Duration::ZERO);
 
-        for _ in 0..70 {
+        for _ in 0..5 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+        // seq_pre_old 位于冻结前 >70 帧处，用于验证 pre_rows 与 trace_rows 在 >64 帧深度下仍能精确回填。
+        let seq_pre_old = app.world().resource::<MainCpuFrameTimer>().current_seq();
+        for _ in 0..75 {
             step_synthetic_frame(&mut app, 5_000);
         }
 
@@ -5251,12 +5236,14 @@ mod tests {
             assert_eq!(cap.event_row.frame, seq_stall);
             assert_eq!(cap.event_row.gpu_pass_ms, None);
             assert_eq!(cap.snapshot.perf.gpu_pass_ms, None);
+            assert!(cap.pre_rows.len() > 70);
         }
 
-        // 推进 2 帧尾段，获取后续帧 seq_post。
+        // 记录尾段首帧 seq_post 后再推进 70 帧（350ms < 500ms 尾段窗），使 seq_post 同样落后尾端 >64 帧。
         let seq_post = app.world().resource::<MainCpuFrameTimer>().current_seq();
-        step_synthetic_frame(&mut app, 5_000);
-        step_synthetic_frame(&mut app, 5_000);
+        for _ in 0..70 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
 
         let push_gpu_batch =
             |app: &mut App, time: Instant, seq: Option<u64>, prepass_ms: f64, opaque_ms: f64| {
@@ -5282,11 +5269,13 @@ mod tests {
                 }
             };
 
-        // 2. 先后到达一个无标签批次 + 一个无关后续帧 seq_post 的带标签批次（2.10ms）：
-        //    两者都绝不能误写到冻结帧 seq_stall 上！
+        // 2. 先后到达一个无标签批次 + 滞后 >64 帧的 seq_pre_old（4.25ms）与 seq_post（2.10ms）带标签批次：
+        //    无标签或非冻结帧批次都绝不能误写到冻结帧 seq_stall 上，同时 pre_rows / post_rows / trace_rows 均须回填成功！
         let t_untagged = Instant::now();
         push_gpu_batch(&mut app, t_untagged, None, 1.00, 8.88);
-        let t_post = t_untagged + Duration::from_millis(1);
+        let t_pre_old = t_untagged + Duration::from_millis(1);
+        push_gpu_batch(&mut app, t_pre_old, Some(seq_pre_old), 1.25, 3.00);
+        let t_post = t_pre_old + Duration::from_millis(1);
         push_gpu_batch(&mut app, t_post, Some(seq_post), 0.60, 1.50);
 
         step_synthetic_frame(&mut app, 5_000);
@@ -5320,18 +5309,53 @@ mod tests {
             let cap = diag.active_capture.as_ref().unwrap();
             assert_eq!(
                 cap.event_row.gpu_pass_ms, None,
-                "untagged or unrelated post-frame GPU batch must not overwrite stall event_row"
+                "untagged or unrelated GPU batches must not overwrite stall event_row"
+            );
+            let pre_old_row = cap
+                .pre_rows
+                .iter()
+                .find(|r| r.frame == seq_pre_old)
+                .expect("seq_pre_old row present in pre_rows");
+            assert!(
+                (pre_old_row
+                    .gpu_pass_ms
+                    .expect("seq_pre_old >64f delayed gpu backfilled")
+                    - 4.25)
+                    .abs()
+                    < 1e-3
             );
             let post_row = cap
                 .post_rows
                 .iter()
                 .find(|r| r.frame == seq_post)
                 .expect("seq_post row present in post_rows");
-            assert!((post_row.gpu_pass_ms.expect("seq_post gpu backfilled") - 2.10).abs() < 1e-3);
+            assert!(
+                (post_row
+                    .gpu_pass_ms
+                    .expect("seq_post >64f delayed gpu backfilled")
+                    - 2.10)
+                    .abs()
+                    < 1e-3
+            );
+            for (seq, expected) in [(seq_pre_old, 4.25_f32), (seq_post, 2.10_f32)] {
+                let trace_row = diag
+                    .trace_rows
+                    .iter()
+                    .find(|r| r.frame == seq)
+                    .expect("delayed seq present in trace_rows");
+                assert!(
+                    (trace_row
+                        .gpu_pass_ms
+                        .expect("trace_rows >64f delayed gpu backfilled")
+                        - expected)
+                        .abs()
+                        < 1e-3
+                );
+            }
         }
 
         // 3. 在尾段收尾前，滞后的冻结帧 seq_stall 自身 GPU 批次到达（3.25 + 11.50 = 14.75ms）：
-        //    必须精确回填到 cap.event_row，并最终体现在落盘 TOML [perf].gpu_pass_ms 与 CSV event 行中！
+        //    必须精确回填到 cap.event_row 与 trace_rows，并最终体现在落盘 TOML [perf].gpu_pass_ms 与 CSV event 行中！
         let t_stall = t_post + Duration::from_millis(1);
         push_gpu_batch(&mut app, t_stall, Some(seq_stall), 3.25, 11.50);
         step_synthetic_frame(&mut app, 5_000);
@@ -5345,9 +5369,18 @@ mod tests {
                 .drain_and_backfill_gpu_pass_samples(&store);
             app.insert_resource(store);
         }
+        {
+            let diag = app.world().resource::<FrameDiagnostics>();
+            let trace_stall = diag
+                .trace_rows
+                .iter()
+                .find(|r| r.frame == seq_stall)
+                .expect("seq_stall present in trace_rows");
+            assert!((trace_stall.gpu_pass_ms.expect("trace_rows stall gpu") - 14.75).abs() < 1e-3);
+        }
 
-        // 跑完剩余 100ms 尾段触发异步落盘。
-        for _ in 0..25 {
+        // 跑完剩余尾段触发异步落盘。
+        for _ in 0..40 {
             step_synthetic_frame(&mut app, 5_000);
         }
         assert!(
@@ -5385,6 +5418,7 @@ mod tests {
 
         let csv_name = val["capture"]["timeline_csv"].as_str().unwrap();
         let csv_text = fs::read_to_string(dir.join("diagnostics").join(csv_name)).unwrap();
+        let mut saw_pre_old = false;
         let mut saw_event = false;
         let mut saw_post = false;
         for line in csv_text.lines().skip(1) {
@@ -5394,12 +5428,17 @@ mod tests {
                 saw_event = true;
                 assert_eq!(f, seq_stall);
                 assert_eq!(cols[8], "14.750");
+            } else if f == seq_pre_old {
+                saw_pre_old = true;
+                assert_eq!(cols[29], "pre");
+                assert_eq!(cols[8], "4.250");
             } else if f == seq_post {
                 saw_post = true;
                 assert_eq!(cols[29], "post");
                 assert_eq!(cols[8], "2.100");
             }
         }
+        assert!(saw_pre_old, "CSV must contain pre row for seq_pre_old");
         assert!(saw_event, "CSV must contain event row for seq_stall");
         assert!(saw_post, "CSV must contain post row for seq_post");
 
