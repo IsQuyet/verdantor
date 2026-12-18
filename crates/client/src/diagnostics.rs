@@ -957,14 +957,9 @@ fn is_top_level_gpu_pass_diag(diag: &Diagnostic) -> bool {
         && diag.path().components().count() == 3
 }
 
-/// 仅在新一批硬件 GPU Pass 时间戳到达时汇总顶层 `render/<pass>/elapsed_gpu`（毫秒）：
-/// - 同一批时间戳若包含双相机同名 Pass 的多条记录，均会完整累加而不被 `back()` 丢弃；
-/// - 停用 3D（如 `EcoOff`）或尚无新批次到达时自动排除陈旧时间片并返回 `None`。
 #[cfg(any(feature = "profile-tracy", test))]
-fn collect_fresh_gpu_pass_ms(
-    store: &DiagnosticsStore,
-    last_batch_time: &mut Option<Instant>,
-) -> Option<f32> {
+#[inline]
+pub(crate) fn latest_gpu_batch_time(store: &DiagnosticsStore) -> Option<Instant> {
     let mut latest_time: Option<Instant> = None;
     for diag in store.iter() {
         if is_top_level_gpu_pass_diag(diag)
@@ -978,8 +973,134 @@ fn collect_fresh_gpu_pass_ms(
             });
         }
     }
+    latest_time
+}
 
-    let batch_time = latest_time?;
+/// 单批异步硬件 GPU Pass 耗时拆解（严格分离主 3D 视图、深度预通道、阴影、后处理/UI，不累加嵌套子区间）。
+#[cfg(any(feature = "profile-tracy", test))]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct GpuPassBatch {
+    pub(crate) main_opaque_pass_ms: Option<f64>,
+    pub(crate) main_opaque_pass_path: Option<String>,
+    pub(crate) depth_prepass_ms: Option<f64>,
+    pub(crate) depth_prepass_paths: Vec<String>,
+    pub(crate) shadow_pass_ms: Option<f64>,
+    pub(crate) shadow_pass_paths: Vec<String>,
+    pub(crate) post_and_ui_pass_ms: Option<f64>,
+    pub(crate) gpu_total_ms: Option<f64>,
+    pub(crate) raw_paths: Vec<String>,
+    pub(crate) multi_view_main_opaque_count: usize,
+}
+
+#[cfg(any(feature = "profile-tracy", test))]
+#[inline]
+fn add_opt_ms(acc: &mut Option<f64>, val: f64) {
+    *acc = Some(acc.unwrap_or(0.0) + val);
+}
+
+#[cfg(any(feature = "profile-tracy", test))]
+pub(crate) fn collect_fresh_gpu_pass_batch(
+    store: &DiagnosticsStore,
+    last_batch_time: &mut Option<Instant>,
+) -> Option<GpuPassBatch> {
+    let batch_time = latest_gpu_batch_time(store)?;
+    if last_batch_time.is_some_and(|prev| batch_time <= prev) {
+        return None;
+    }
+    *last_batch_time = Some(batch_time);
+
+    let main_opaque_count = store
+        .iter()
+        .find(|d| d.is_enabled && d.path().as_str() == "render/main_opaque_pass_3d/elapsed_gpu")
+        .map_or(0, |d| {
+            d.measurements()
+                .filter(|m| m.time == batch_time && m.value.is_finite() && m.value >= 0.0)
+                .count()
+        });
+
+    let mut batch = GpuPassBatch {
+        multi_view_main_opaque_count: main_opaque_count,
+        ..Default::default()
+    };
+    let single_3d_view = main_opaque_count <= 1;
+
+    for diag in store.iter() {
+        if !is_top_level_gpu_pass_diag(diag) {
+            continue;
+        }
+        let path = diag.path().as_str();
+        let pass = &path["render/".len()..path.len() - "/elapsed_gpu".len()];
+        let mut iter = diag
+            .measurements()
+            .filter(|m| m.time == batch_time && m.value.is_finite() && m.value >= 0.0);
+        let Some(first) = iter.next() else {
+            continue;
+        };
+
+        batch.raw_paths.push(path.to_owned());
+        match pass {
+            "main_opaque_pass_3d" => {
+                // 仅取主 3D 视图的首条读数，禁止把副/离屏相机同名 Pass 盲目相加。
+                batch.main_opaque_pass_ms = Some(first.value);
+                batch.main_opaque_pass_path = Some(path.to_owned());
+            }
+            "early prepass"
+            | "late prepass"
+            | "early deferred prepass"
+            | "late deferred prepass" => {
+                add_opt_ms(&mut batch.depth_prepass_ms, first.value);
+                batch.depth_prepass_paths.push(path.to_owned());
+            }
+            "per_view_shadow_pass" | "auxiliary_views" => {
+                let mut v = first.value;
+                if single_3d_view {
+                    for extra in iter {
+                        v += extra.value;
+                    }
+                }
+                add_opt_ms(&mut batch.shadow_pass_ms, v);
+                batch.shadow_pass_paths.push(path.to_owned());
+            }
+            _ => {
+                let mut v = first.value;
+                if single_3d_view {
+                    for extra in iter {
+                        v += extra.value;
+                    }
+                }
+                add_opt_ms(&mut batch.post_and_ui_pass_ms, v);
+            }
+        }
+    }
+
+    let mut total = 0.0_f64;
+    let mut any_total = false;
+    for v in [
+        batch.main_opaque_pass_ms,
+        batch.depth_prepass_ms,
+        batch.shadow_pass_ms,
+        batch.post_and_ui_pass_ms,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        total += v;
+        any_total = true;
+    }
+    batch.gpu_total_ms = any_total.then_some(total);
+    batch.raw_paths.sort();
+    any_total.then_some(batch)
+}
+
+/// 仅在新一批硬件 GPU Pass 时间戳到达时汇总顶层 `render/<pass>/elapsed_gpu`（毫秒）：
+/// - 同一批时间戳若包含双相机同名 Pass 的多条记录，均会完整累加而不被 `back()` 丢弃；
+/// - 停用 3D（如 `EcoOff`）或尚无新批次到达时自动排除陈旧时间片并返回 `None`。
+#[cfg(any(feature = "profile-tracy", test))]
+fn collect_fresh_gpu_pass_ms(
+    store: &DiagnosticsStore,
+    last_batch_time: &mut Option<Instant>,
+) -> Option<f32> {
+    let batch_time = latest_gpu_batch_time(store)?;
     if last_batch_time.is_some_and(|prev| batch_time <= prev) {
         return None;
     }
@@ -2348,6 +2469,68 @@ mod tests {
         let batch2 = collect_fresh_gpu_pass_ms(&store, &mut last_batch_time)
             .expect("second GPU batch must exclude stale 3D pass");
         assert!((batch2 - 0.25).abs() < 1e-4, "got {batch2}");
+    }
+
+    #[test]
+    fn collect_fresh_gpu_pass_batch_separates_primary_view_passes_and_excludes_nested_spans() {
+        use bevy::diagnostic::{Diagnostic, DiagnosticMeasurement, DiagnosticPath};
+
+        let mut store = DiagnosticsStore::default();
+        let mut last_batch_time = None;
+        let t1 = Instant::now();
+
+        let add_diag = |store: &mut DiagnosticsStore, path: &'static str, vals: &[f64]| {
+            let mut d = Diagnostic::new(DiagnosticPath::new(path));
+            for &v in vals {
+                d.add_measurement(DiagnosticMeasurement { time: t1, value: v });
+            }
+            store.add(d);
+        };
+
+        // 模拟主 3D 视图 (2.40ms) 与副 3D 相机 (1.10ms) 同批写入：主通道不得把副相机盲目相加。
+        add_diag(
+            &mut store,
+            "render/main_opaque_pass_3d/elapsed_gpu",
+            &[2.40, 1.10],
+        );
+        add_diag(
+            &mut store,
+            "render/early prepass/elapsed_gpu",
+            &[0.55, 0.30],
+        );
+        add_diag(
+            &mut store,
+            "render/per_view_shadow_pass/elapsed_gpu",
+            &[0.75, 0.45],
+        );
+        add_diag(&mut store, "render/ui/elapsed_gpu", &[0.20]);
+        add_diag(
+            &mut store,
+            "render/main_opaque_pass_2d/elapsed_gpu",
+            &[0.15],
+        );
+        // 4 段嵌套子区间（如 cas_pass 与 shadow indirect）严禁与父区间重复累加。
+        add_diag(&mut store, "render/cas/cas_pass/elapsed_gpu", &[9.99]);
+        add_diag(
+            &mut store,
+            "render/per_view_shadow_pass/early_view_shadow_indirect_parameters_building/elapsed_gpu",
+            &[8.88],
+        );
+
+        let batch = collect_fresh_gpu_pass_batch(&store, &mut last_batch_time)
+            .expect("fresh GPU batch must be collected");
+        assert_eq!(batch.multi_view_main_opaque_count, 2);
+        assert!((batch.main_opaque_pass_ms.unwrap() - 2.40).abs() < 1e-6);
+        assert_eq!(
+            batch.main_opaque_pass_path.as_deref(),
+            Some("render/main_opaque_pass_3d/elapsed_gpu")
+        );
+        assert!((batch.depth_prepass_ms.unwrap() - 0.55).abs() < 1e-6);
+        assert!((batch.shadow_pass_ms.unwrap() - 0.75).abs() < 1e-6);
+        assert!((batch.post_and_ui_pass_ms.unwrap() - 0.35).abs() < 1e-6);
+        assert!((batch.gpu_total_ms.unwrap() - (2.40 + 0.55 + 0.75 + 0.35)).abs() < 1e-6);
+        // 同一批时间戳禁止重复采样。
+        assert!(collect_fresh_gpu_pass_batch(&store, &mut last_batch_time).is_none());
     }
 
     #[test]

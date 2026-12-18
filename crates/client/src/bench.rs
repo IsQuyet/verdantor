@@ -8,6 +8,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bevy::app::{AppExit, OnAppExitSystems};
 use bevy::core_pipeline::prepass::DepthPrepass;
+#[cfg(any(feature = "profile-tracy", test))]
+use bevy::diagnostic::DiagnosticsStore;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::render::occlusion_culling::OcclusionCulling;
@@ -22,6 +24,8 @@ use world::{BLOCK_AIR, ContentRegistry, LOD_LEVEL_COUNT, TerrainPalette, toml};
 
 use crate::camera::{CameraState, ClientStep, FlyCamera, RenderScalePresenter, ViewConfig};
 use crate::diagnostics::{DiagnosticStep, FrameDiagnostics, MainCpuFrameTimer};
+#[cfg(any(feature = "profile-tracy", test))]
+use crate::diagnostics::{GpuPassBatch, collect_fresh_gpu_pass_batch, latest_gpu_batch_time};
 use crate::light_volume::LightVolumeState;
 use crate::material::SharedTerrainMaterial;
 use crate::pbr_atlas::PbrAtlasStats;
@@ -421,6 +425,51 @@ pub(crate) struct MovingRouteMetrics {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(crate = "world::serde")]
+pub(crate) struct GpuPassSummary {
+    pub(crate) samples: usize,
+    pub(crate) mean_ms: f64,
+    pub(crate) p50_ms: f64,
+    pub(crate) p95_ms: f64,
+    pub(crate) p99_ms: f64,
+    pub(crate) max_ms: f64,
+    pub(crate) diagnostic_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(crate = "world::serde")]
+pub(crate) struct PhaseGpuPassMetrics {
+    pub(crate) available: bool,
+    pub(crate) missing_reason: Option<&'static str>,
+    pub(crate) batch_count: usize,
+    pub(crate) multi_view_batches_seen: usize,
+    pub(crate) raw_paths_observed: Vec<String>,
+    // TOML requires nested tables after primitive/array fields.
+    pub(crate) main_opaque_pass: Option<GpuPassSummary>,
+    pub(crate) depth_prepass: Option<GpuPassSummary>,
+    pub(crate) shadow_pass: Option<GpuPassSummary>,
+    pub(crate) post_and_ui_pass: Option<GpuPassSummary>,
+    pub(crate) gpu_total: Option<GpuPassSummary>,
+}
+
+impl PhaseGpuPassMetrics {
+    const fn unavailable(reason: &'static str) -> Self {
+        Self {
+            available: false,
+            missing_reason: Some(reason),
+            batch_count: 0,
+            multi_view_batches_seen: 0,
+            raw_paths_observed: Vec::new(),
+            main_opaque_pass: None,
+            depth_prepass: None,
+            shadow_pass: None,
+            post_and_ui_pass: None,
+            gpu_total: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(crate = "world::serde")]
 pub(crate) struct PhaseMetrics {
     pub(crate) frames: usize,
     pub(crate) wall_ms: f64,
@@ -440,6 +489,7 @@ pub(crate) struct PhaseMetrics {
     pub(crate) shadow_batches_max: usize,
     // TOML requires tables and arrays-of-tables after primitive fields.
     pub(crate) frame_time_ms: Option<FrameSummary>,
+    pub(crate) gpu_pass_ms: PhaseGpuPassMetrics,
     pub(crate) route: Option<MovingRouteMetrics>,
     pub(crate) severe_long_frames: Vec<SevereFrame>,
     pub(crate) end_pipeline: PipelineEndSnapshot,
@@ -484,6 +534,7 @@ pub(crate) struct BenchMeta {
     pub(crate) gpu_driver: Option<String>,
     pub(crate) gpu_preprocessing: Option<&'static str>,
     pub(crate) multi_draw_indirect_count: Option<bool>,
+    pub(crate) timestamp_query_supported: Option<bool>,
     pub(crate) pbr_stats_present: bool,
     pub(crate) pbr_fallback_1x1: bool,
     pub(crate) pbr_loaded_maps: usize,
@@ -558,6 +609,124 @@ pub(crate) struct RawFrameSample {
     pub(crate) shadow_batches: usize,
 }
 
+#[cfg(any(feature = "profile-tracy", test))]
+const MAX_GPU_PASS_SAMPLES_PER_PHASE: usize = 4096;
+
+#[cfg(any(feature = "profile-tracy", test))]
+#[derive(Default)]
+struct GpuPhaseAccum {
+    batch_count: usize,
+    multi_view_batches_seen: usize,
+    main_opaque: Vec<f64>,
+    main_opaque_paths: Vec<String>,
+    depth_prepass: Vec<f64>,
+    depth_prepass_paths: Vec<String>,
+    shadow: Vec<f64>,
+    shadow_paths: Vec<String>,
+    post_and_ui: Vec<f64>,
+    gpu_total: Vec<f64>,
+    raw_paths_observed: Vec<String>,
+}
+
+#[cfg(any(feature = "profile-tracy", test))]
+impl GpuPhaseAccum {
+    #[inline]
+    fn push_unique(dst: &mut Vec<String>, val: String) {
+        if !dst.contains(&val) {
+            dst.push(val);
+        }
+    }
+
+    fn record_batch(&mut self, batch: GpuPassBatch) {
+        if self.batch_count >= MAX_GPU_PASS_SAMPLES_PER_PHASE {
+            return;
+        }
+        self.batch_count += 1;
+        if batch.multi_view_main_opaque_count > 1 {
+            self.multi_view_batches_seen += 1;
+        }
+        if let Some(v) = batch.main_opaque_pass_ms {
+            self.main_opaque.push(v);
+        }
+        if let Some(p) = batch.main_opaque_pass_path {
+            Self::push_unique(&mut self.main_opaque_paths, p);
+        }
+        if let Some(v) = batch.depth_prepass_ms {
+            self.depth_prepass.push(v);
+        }
+        for p in batch.depth_prepass_paths {
+            Self::push_unique(&mut self.depth_prepass_paths, p);
+        }
+        if let Some(v) = batch.shadow_pass_ms {
+            self.shadow.push(v);
+        }
+        for p in batch.shadow_pass_paths {
+            Self::push_unique(&mut self.shadow_paths, p);
+        }
+        if let Some(v) = batch.post_and_ui_pass_ms {
+            self.post_and_ui.push(v);
+        }
+        if let Some(v) = batch.gpu_total_ms {
+            self.gpu_total.push(v);
+        }
+        for p in batch.raw_paths {
+            Self::push_unique(&mut self.raw_paths_observed, p);
+        }
+    }
+
+    fn summarize_pass(samples: &[f64], paths: &[String]) -> Option<GpuPassSummary> {
+        let s = summarize(samples)?;
+        let mut diagnostic_paths = paths.to_vec();
+        diagnostic_paths.sort();
+        Some(GpuPassSummary {
+            samples: s.samples,
+            mean_ms: s.mean_ms,
+            p50_ms: s.p50_ms,
+            p95_ms: s.p95_ms,
+            p99_ms: s.p99_ms,
+            max_ms: s.max_ms,
+            diagnostic_paths,
+        })
+    }
+
+    fn finalize(
+        &self,
+        profile_enabled: bool,
+        timestamp_query_supported: Option<bool>,
+    ) -> PhaseGpuPassMetrics {
+        if !profile_enabled {
+            return PhaseGpuPassMetrics::unavailable("profile_feature_disabled");
+        }
+        let main_opaque_pass = Self::summarize_pass(&self.main_opaque, &self.main_opaque_paths);
+        let depth_prepass = Self::summarize_pass(&self.depth_prepass, &self.depth_prepass_paths);
+        let shadow_pass = Self::summarize_pass(&self.shadow, &self.shadow_paths);
+        let post_and_ui_pass = Self::summarize_pass(&self.post_and_ui, &[]);
+        let gpu_total = Self::summarize_pass(&self.gpu_total, &[]);
+        let available = main_opaque_pass.is_some();
+        let missing_reason = if available {
+            None
+        } else if timestamp_query_supported == Some(false) {
+            Some("timestamp_query_unsupported")
+        } else {
+            Some("no_fresh_samples")
+        };
+        let mut raw_paths_observed = self.raw_paths_observed.clone();
+        raw_paths_observed.sort();
+        PhaseGpuPassMetrics {
+            available,
+            missing_reason,
+            batch_count: self.batch_count,
+            multi_view_batches_seen: self.multi_view_batches_seen,
+            raw_paths_observed,
+            main_opaque_pass,
+            depth_prepass,
+            shadow_pass,
+            post_and_ui_pass,
+            gpu_total,
+        }
+    }
+}
+
 #[derive(Default)]
 struct PhaseAccum {
     sample_count: usize,
@@ -579,6 +748,8 @@ struct PhaseAccum {
     window_open: bool,
     end_render: Option<RenderSnapshot>,
     end_pipeline: PipelineEndSnapshot,
+    #[cfg(any(feature = "profile-tracy", test))]
+    gpu_batches: GpuPhaseAccum,
 }
 
 impl PhaseAccum {
@@ -661,6 +832,8 @@ impl PhaseAccum {
         raw_samples: &[RawFrameSample],
         diag: Option<&FrameDiagnostics>,
         route: Option<MovingRouteMetrics>,
+        gpu_profile_enabled: bool,
+        timestamp_query_supported: Option<bool>,
     ) -> PhaseMetrics {
         let dts: Vec<f64> = raw_samples
             .iter()
@@ -702,6 +875,16 @@ impl PhaseAccum {
             })
             .collect();
 
+        #[cfg(any(feature = "profile-tracy", test))]
+        let gpu_pass_ms = self
+            .gpu_batches
+            .finalize(gpu_profile_enabled, timestamp_query_supported);
+        #[cfg(not(any(feature = "profile-tracy", test)))]
+        let gpu_pass_ms = {
+            let _ = (gpu_profile_enabled, timestamp_query_supported);
+            PhaseGpuPassMetrics::unavailable("profile_feature_disabled")
+        };
+
         PhaseMetrics {
             frames,
             wall_ms,
@@ -720,6 +903,7 @@ impl PhaseAccum {
             shadow_batches_latest: self.end_render.as_ref().map(|r| r.shadow_batches),
             shadow_batches_max: self.shadow_batches_max,
             frame_time_ms,
+            gpu_pass_ms,
             route,
             severe_long_frames,
             end_pipeline: self.end_pipeline.clone(),
@@ -779,12 +963,16 @@ struct BenchRunner {
     raw_samples: Vec<RawFrameSample>,
     finalized: bool,
     outcome_sink: Arc<Mutex<Option<BenchOutcome>>>,
+    #[cfg(any(feature = "profile-tracy", test))]
+    last_gpu_batch_time: Option<Instant>,
     #[cfg(test)]
     test_clock_ns: Option<u64>,
     #[cfg(test)]
     test_assume_settled: bool,
     #[cfg(test)]
     test_require_render_ack: bool,
+    #[cfg(test)]
+    test_profile_enabled: Option<bool>,
 }
 
 impl BenchRunner {
@@ -817,12 +1005,54 @@ impl BenchRunner {
             raw_samples: Vec::with_capacity(1024),
             finalized: false,
             outcome_sink,
+            #[cfg(any(feature = "profile-tracy", test))]
+            last_gpu_batch_time: None,
             #[cfg(test)]
             test_clock_ns: None,
             #[cfg(test)]
             test_assume_settled: false,
             #[cfg(test)]
             test_require_render_ack: false,
+            #[cfg(test)]
+            test_profile_enabled: None,
+        }
+    }
+
+    #[inline]
+    fn is_gpu_profiling_enabled(&self) -> bool {
+        #[cfg(test)]
+        if let Some(enabled) = self.test_profile_enabled {
+            return enabled;
+        }
+        cfg!(feature = "profile-tracy")
+    }
+
+    #[cfg(any(feature = "profile-tracy", test))]
+    fn flush_gpu_pass_baseline(&mut self, store: Option<&DiagnosticsStore>) {
+        if !self.is_gpu_profiling_enabled() {
+            return;
+        }
+        if let Some(latest) = store.and_then(latest_gpu_batch_time) {
+            self.last_gpu_batch_time = Some(match self.last_gpu_batch_time {
+                Some(prev) => prev.max(latest),
+                None => latest,
+            });
+        }
+    }
+
+    #[cfg(any(feature = "profile-tracy", test))]
+    fn collect_gpu_pass_for_phase(&mut self, phase: SamplePhase, store: Option<&DiagnosticsStore>) {
+        if !self.is_gpu_profiling_enabled() {
+            return;
+        }
+        let Some(store) = store else {
+            return;
+        };
+        if let Some(batch) = collect_fresh_gpu_pass_batch(store, &mut self.last_gpu_batch_time) {
+            match phase {
+                SamplePhase::Steady => self.steady.gpu_batches.record_batch(batch),
+                SamplePhase::Moving => self.moving.gpu_batches.record_batch(batch),
+            }
         }
     }
 
@@ -1022,6 +1252,7 @@ fn step_benchmark_move(
     cam_state: Res<CameraState>,
     view_config: Res<ViewConfig>,
     main_timer: Option<Res<MainCpuFrameTimer>>,
+    #[cfg(any(feature = "profile-tracy", test))] diag_store: Option<Res<DiagnosticsStore>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut camera: Single<&mut Transform, With<FlyCamera>>,
 ) {
@@ -1054,11 +1285,15 @@ fn step_benchmark_move(
 
     match runner.phase {
         BenchPhase::StableAnchor => {
+            #[cfg(any(feature = "profile-tracy", test))]
+            runner.flush_gpu_pass_baseline(diag_store.as_deref());
             runner.steady.begin_window(now_ns, &sync);
             runner.phase_last_sample_ns = Some(now_ns);
             runner.phase = BenchPhase::StableMeasure;
         }
         BenchPhase::StableMeasure => {
+            #[cfg(any(feature = "profile-tracy", test))]
+            runner.collect_gpu_pass_for_phase(SamplePhase::Steady, diag_store.as_deref());
             let dt_ms = runner
                 .phase_last_sample_ns
                 .map_or(0.0, |prev| now_ns.saturating_sub(prev) as f64 / 1_000_000.0);
@@ -1087,6 +1322,8 @@ fn step_benchmark_move(
             }
         }
         BenchPhase::MovingAnchor => {
+            #[cfg(any(feature = "profile-tracy", test))]
+            runner.flush_gpu_pass_baseline(diag_store.as_deref());
             runner.mv.start_pose = Some(cam_state.world_meters(camera.translation));
             runner.moving.begin_window(now_ns, &sync);
             runner.phase_last_sample_ns = Some(now_ns);
@@ -1096,6 +1333,8 @@ fn step_benchmark_move(
             runner.phase = BenchPhase::MovingMeasure;
         }
         BenchPhase::MovingMeasure => {
+            #[cfg(any(feature = "profile-tracy", test))]
+            runner.collect_gpu_pass_for_phase(SamplePhase::Moving, diag_store.as_deref());
             let dt_ms = runner
                 .phase_last_sample_ns
                 .map_or(0.0, |prev| now_ns.saturating_sub(prev) as f64 / 1_000_000.0);
@@ -1498,10 +1737,20 @@ fn build_report(
     termination: TerminationStatus,
 ) -> BenchReport {
     let diag = env.diag.as_deref();
+    let gpu_profile_enabled = runner.is_gpu_profiling_enabled();
+    let timestamp_query_supported = runner
+        .last_render
+        .as_ref()
+        .map(|r| r.timestamp_query_supported);
     let target_lap_distance_m = moving_target_distance(env.view_config.lod_max);
-    let steady = runner
-        .steady
-        .finalize(SamplePhase::Steady, &runner.raw_samples, diag, None);
+    let steady = runner.steady.finalize(
+        SamplePhase::Steady,
+        &runner.raw_samples,
+        diag,
+        None,
+        gpu_profile_enabled,
+        timestamp_query_supported,
+    );
 
     let route_completed =
         runner.mv.laps_completed >= 1 && runner.mv.lap_distance_m >= target_lap_distance_m;
@@ -1524,10 +1773,14 @@ fn build_report(
         gpu_geom_peak_mib: runner.mv.gpu_geom_max_bytes as f64 / (1024.0 * 1024.0),
         cpu_mesh_cache_peak_mib: runner.mv.cpu_cache_max_bytes as f64 / (1024.0 * 1024.0),
     };
-    let moving =
-        runner
-            .moving
-            .finalize(SamplePhase::Moving, &runner.raw_samples, diag, Some(route));
+    let moving = runner.moving.finalize(
+        SamplePhase::Moving,
+        &runner.raw_samples,
+        diag,
+        Some(route),
+        gpu_profile_enabled,
+        timestamp_query_supported,
+    );
 
     let meta = build_meta(runner, env);
     let validity = evaluate_validity(
@@ -1642,6 +1895,7 @@ fn build_meta(runner: &BenchRunner, env: &BenchEnv) -> BenchMeta {
             _ => "Unknown",
         }),
         multi_draw_indirect_count: render.map(|r| r.multi_draw_indirect_count),
+        timestamp_query_supported: render.map(|r| r.timestamp_query_supported),
         pbr_stats_present: pbr.is_some(),
         pbr_fallback_1x1: pbr.is_none_or(|p| p.is_fallback_1x1()),
         pbr_loaded_maps: pbr.map_or(0, |p| p.loaded_maps),
@@ -2035,13 +2289,43 @@ fn write_phase_line(out: &mut String, name: &str, phase: &PhaseMetrics) {
             )
         },
     );
+    let gpu = phase.gpu_pass_ms.main_opaque_pass.as_ref().map_or_else(
+        || {
+            format!(
+                "MISSING({})",
+                phase.gpu_pass_ms.missing_reason.unwrap_or("unknown")
+            )
+        },
+        |s| {
+            let depth = phase
+                .gpu_pass_ms
+                .depth_prepass
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), |d| format!("{:.3}", d.p50_ms));
+            let shadow = phase
+                .gpu_pass_ms
+                .shadow_pass
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), |d| format!("{:.3}", d.p50_ms));
+            let total = phase
+                .gpu_pass_ms
+                .gpu_total
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), |d| format!("{:.3}", d.p50_ms));
+            format!(
+                "opaque={:.3}/{:.3}ms(n={}) depth={} shadow={} total={}",
+                s.p50_ms, s.p95_ms, s.samples, depth, shadow, total
+            )
+        },
+    );
     let _ = writeln!(
         out,
-        "{name:<12}: n={} wall={:.1}ms tail={:.1}ms {} over={} severe={} inst/un={}/{} batches={}/{}",
+        "{name:<12}: n={} wall={:.1}ms tail={:.1}ms {} gpu=[{}] over={} severe={} inst/un={}/{} batches={}/{}",
         phase.frames,
         phase.wall_ms,
         phase.tail_partial_ms.unwrap_or(0.0),
         ft,
+        gpu,
         phase.over_budget_frames,
         phase.severe_long_frames.len(),
         phase.chunks_installed,
@@ -3756,5 +4040,173 @@ mod tests {
                 .scope_note()
                 .contains("NOT valid for formal acceptance")
         );
+    }
+
+    #[test]
+    fn gpu_pass_metrics_isolate_phases_separate_views_and_report_honest_missing_reasons() {
+        use bevy::diagnostic::{Diagnostic, DiagnosticMeasurement, DiagnosticPath};
+
+        let dir = TempBenchDir::new("gpu_pass_phases");
+
+        // 1. 默认关闭 profile-tracy 时必须明确标为 profile_feature_disabled，绝不伪造 0.0。
+        let disabled_path = dir.0.join("disabled.toml");
+        let mut opts_off = BenchHarnessOpts::default();
+        opts_off.config.steady_secs = 0.1;
+        opts_off.config.write_artifacts = true;
+        opts_off.config.output_path = Some(disabled_path.clone());
+        let outcome_off = Arc::new(Mutex::new(None));
+        let mut app_off = build_headless_bench_app(opts_off, Arc::clone(&outcome_off));
+        app_off
+            .world_mut()
+            .resource_mut::<BenchRunner>()
+            .test_profile_enabled = Some(false);
+        run_until_done(&mut app_off, DT_60, 400);
+        let parsed_off = parse_toml(&disabled_path);
+        assert_eq!(
+            parsed_off["steady"]["gpu_pass_ms"]["available"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            parsed_off["steady"]["gpu_pass_ms"]["missing_reason"].as_str(),
+            Some("profile_feature_disabled")
+        );
+        assert!(
+            parsed_off["steady"]["gpu_pass_ms"]
+                .get("main_opaque_pass")
+                .is_none()
+        );
+
+        // 2. 开启剖析但硬件不支持 TIMESTAMP_QUERY 且无样本时标为 timestamp_query_unsupported；
+        //    支持但无新样本时标为 no_fresh_samples。
+        let mut accum_empty = GpuPhaseAccum::default();
+        let unsupported = accum_empty.finalize(true, Some(false));
+        assert!(!unsupported.available);
+        assert_eq!(
+            unsupported.missing_reason,
+            Some("timestamp_query_unsupported")
+        );
+        let no_samples = accum_empty.finalize(true, Some(true));
+        assert!(!no_samples.available);
+        assert_eq!(no_samples.missing_reason, Some("no_fresh_samples"));
+        accum_empty.record_batch(GpuPassBatch::default());
+        assert_eq!(accum_empty.batch_count, 1);
+
+        // 3. 端到端阶段隔离：预热帧 GPU 批次绝不串入 steady；steady 批次绝不串入 moving；
+        //    多相机/嵌套子 Pass 不盲目累加。
+        let prof_path = dir.0.join("profiled.toml");
+        let outcome_on = Arc::new(Mutex::new(None));
+        let mut opts_on = BenchHarnessOpts::default();
+        opts_on.config.steady_secs = 0.15;
+        opts_on.config.write_artifacts = true;
+        opts_on.config.output_path = Some(prof_path.clone());
+        let mut app_on = build_headless_bench_app(opts_on, Arc::clone(&outcome_on));
+        app_on
+            .world_mut()
+            .resource_mut::<BenchRunner>()
+            .test_profile_enabled = Some(true);
+        app_on.init_resource::<DiagnosticsStore>();
+        app_on
+            .world()
+            .resource::<SharedRenderTelemetry>()
+            .0
+            .timestamp_query_supported
+            .store(true, Ordering::Relaxed);
+
+        let push_batch =
+            |app: &mut App, t: Instant, opaque: f64, depth: f64, shadow: f64, ui: f64| {
+                let mut store = app.world_mut().resource_mut::<DiagnosticsStore>();
+                let upsert = |store: &mut DiagnosticsStore, path: &'static str, vals: &[f64]| {
+                    let dp = DiagnosticPath::new(path);
+                    if store.get(&dp).is_none() {
+                        store.add(Diagnostic::new(dp.clone()));
+                    }
+                    let d = store.get_mut(&dp).unwrap();
+                    for &v in vals {
+                        d.add_measurement(DiagnosticMeasurement { time: t, value: v });
+                    }
+                };
+                upsert(
+                    &mut store,
+                    "render/main_opaque_pass_3d/elapsed_gpu",
+                    &[opaque, 9.5],
+                );
+                upsert(
+                    &mut store,
+                    "render/early prepass/elapsed_gpu",
+                    &[depth, 4.0],
+                );
+                upsert(
+                    &mut store,
+                    "render/per_view_shadow_pass/elapsed_gpu",
+                    &[shadow, 3.0],
+                );
+                upsert(&mut store, "render/ui/elapsed_gpu", &[ui]);
+                upsert(&mut store, "render/cas/cas_pass/elapsed_gpu", &[50.0]);
+            };
+
+        let t_base = Instant::now();
+        let mut warmup_injected = false;
+        let mut steady_count = 0_usize;
+        let mut moving_count = 0_usize;
+        for step_idx in 0..800 {
+            let phase = app_on.world().resource::<BenchRunner>().phase;
+            if phase == BenchPhase::Done {
+                break;
+            }
+            let t = t_base + Duration::from_millis((step_idx as u64 + 1) * 16);
+            match phase {
+                BenchPhase::StableWarmup if !warmup_injected => {
+                    warmup_injected = true;
+                    // 故意注入极端预热脏值 99.0ms，验证进入 steady 时必须被清洗丢弃。
+                    push_batch(&mut app_on, t, 99.0, 20.0, 10.0, 5.0);
+                }
+                BenchPhase::StableMeasure if steady_count < 3 => {
+                    steady_count += 1;
+                    push_batch(
+                        &mut app_on,
+                        t,
+                        2.0 + steady_count as f64 * 0.1,
+                        0.5,
+                        0.6,
+                        0.2,
+                    );
+                }
+                BenchPhase::MovingMeasure if moving_count < 3 => {
+                    moving_count += 1;
+                    push_batch(
+                        &mut app_on,
+                        t,
+                        3.0 + moving_count as f64 * 0.2,
+                        0.8,
+                        0.7,
+                        0.25,
+                    );
+                }
+                _ => {}
+            }
+            step_dt(&mut app_on, DT_60);
+        }
+
+        let out_on = outcome_on.lock().unwrap().take().unwrap();
+        assert!(out_on.is_valid && out_on.exit_success);
+        let parsed_on = parse_toml(&prof_path);
+        assert_eq!(
+            parsed_on["meta"]["timestamp_query_supported"].as_bool(),
+            Some(true)
+        );
+        let sg = &parsed_on["steady"]["gpu_pass_ms"];
+        assert_eq!(sg["available"].as_bool(), Some(true));
+        assert!(sg.get("missing_reason").is_none());
+        assert_eq!(sg["multi_view_batches_seen"].as_integer(), Some(3));
+        assert_eq!(sg["main_opaque_pass"]["samples"].as_integer(), Some(3));
+        // steady 中位值应为 2.20ms（绝不包含预热的 99.0ms 或副相机的 9.5ms）。
+        assert!((sg["main_opaque_pass"]["p50_ms"].as_float().unwrap() - 2.2).abs() < 1e-6);
+        assert!((sg["depth_prepass"]["p50_ms"].as_float().unwrap() - 0.5).abs() < 1e-6);
+        assert!((sg["shadow_pass"]["p50_ms"].as_float().unwrap() - 0.6).abs() < 1e-6);
+        assert!((sg["gpu_total"]["p50_ms"].as_float().unwrap() - 3.5).abs() < 1e-6);
+
+        let mg = &parsed_on["moving"]["gpu_pass_ms"];
+        assert_eq!(mg["main_opaque_pass"]["samples"].as_integer(), Some(3));
+        assert!((mg["main_opaque_pass"]["p50_ms"].as_float().unwrap() - 3.4).abs() < 1e-6);
     }
 }
