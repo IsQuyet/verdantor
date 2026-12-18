@@ -125,6 +125,22 @@ impl RenderScalePresenter {
         self.anti_aliasing = anti_aliasing;
         self
     }
+
+    /// 返回当前生效的 3D 内部渲染像素尺寸（离屏模式取已分配 RT 尺寸，直出模式取窗口物理像素）。
+    #[must_use]
+    pub fn effective_internal_3d_size(&self, window_phys: (u32, u32)) -> (u32, u32) {
+        if self.offscreen.is_some() && self.allocated_size != (0, 0) {
+            self.allocated_size
+        } else {
+            scaled_3d_size(window_phys, self.scale)
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn last_applied_anti_aliasing(&self) -> Option<AntiAliasing> {
+        self.last_applied_aa
+    }
 }
 
 /// 更新 `Paused + Live30Fps` 离屏 3D 刷新间隔的指数滑动平均（毫秒）。
@@ -233,7 +249,7 @@ impl CameraState {
     }
 }
 
-#[derive(Resource, Clone, Copy)]
+#[derive(Resource, Debug, Clone, Copy)]
 pub struct ViewConfig {
     pub radius_chunks: i64,
     pub lod_max: u8,

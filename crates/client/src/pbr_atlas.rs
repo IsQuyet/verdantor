@@ -40,7 +40,17 @@ pub struct PbrAtlasStats {
     pub mip_level_count: u32,
     pub vram_bytes: usize,
     pub loaded_maps: usize,
+    pub expected_maps: usize,
+    pub from_pack_dir: bool,
     pub build_ms: f64,
+}
+
+impl PbrAtlasStats {
+    #[inline]
+    #[must_use]
+    pub const fn is_fallback_1x1(&self) -> bool {
+        self.loaded_maps == 0
+    }
 }
 
 /// CPU 端构建完成、待注册至 `Assets<Image>` 的三套 `Texture2DArray` 资产与槽位映射。
@@ -82,8 +92,20 @@ pub fn build_pbr_atlas(
     let total_slots = registry.materials().len();
     let mut assignments = vec![PbrLayerAssignment::default(); total_slots];
 
+    let expected_maps: usize = registry
+        .materials()
+        .iter()
+        .map(count_material_texture_refs)
+        .sum();
+    let from_pack_dir = registry.pack_dir().is_some();
+
     let Some(pack_dir) = registry.pack_dir() else {
-        return build_fallback_atlas(assignments, started.elapsed().as_secs_f64() * 1000.0);
+        return build_fallback_atlas(
+            assignments,
+            expected_maps,
+            from_pack_dir,
+            started.elapsed().as_secs_f64() * 1000.0,
+        );
     };
 
     let active_mats: Vec<&MaterialDef> = registry
@@ -93,7 +115,12 @@ pub fn build_pbr_atlas(
         .collect();
 
     if active_mats.is_empty() {
-        return build_fallback_atlas(assignments, started.elapsed().as_secs_f64() * 1000.0);
+        return build_fallback_atlas(
+            assignments,
+            expected_maps,
+            from_pack_dir,
+            started.elapsed().as_secs_f64() * 1000.0,
+        );
     }
 
     let decoded: Vec<DecodedMaterialMaps> = std::thread::scope(|scope| {
@@ -109,7 +136,12 @@ pub fn build_pbr_atlas(
 
     let total_loaded: usize = decoded.iter().map(|d| d.decoded_count).sum();
     if total_loaded == 0 {
-        return build_fallback_atlas(assignments, started.elapsed().as_secs_f64() * 1000.0);
+        return build_fallback_atlas(
+            assignments,
+            expected_maps,
+            from_pack_dir,
+            started.elapsed().as_secs_f64() * 1000.0,
+        );
     }
 
     let (target_w, target_h) = resolve_target_dimensions(&decoded, max_texture_size, force_size);
@@ -209,6 +241,8 @@ pub fn build_pbr_atlas(
         mip_level_count,
         vram_bytes: total_bytes_per_array * 3,
         loaded_maps: total_loaded,
+        expected_maps,
+        from_pack_dir,
         build_ms,
     };
 
@@ -221,7 +255,12 @@ pub fn build_pbr_atlas(
     }
 }
 
-fn build_fallback_atlas(slots: Vec<PbrLayerAssignment>, build_ms: f64) -> BuiltPbrAtlas {
+fn build_fallback_atlas(
+    slots: Vec<PbrLayerAssignment>,
+    expected_maps: usize,
+    from_pack_dir: bool,
+    build_ms: f64,
+) -> BuiltPbrAtlas {
     let albedo_array = make_array_image(
         "verdantor_pbr_albedo_array",
         "verdantor_pbr_albedo_array_view",
@@ -265,16 +304,25 @@ fn build_fallback_atlas(slots: Vec<PbrLayerAssignment>, build_ms: f64) -> BuiltP
             mip_level_count: 1,
             vram_bytes: 12,
             loaded_maps: 0,
+            expected_maps,
+            from_pack_dir,
             build_ms,
         },
     }
 }
 
+fn count_material_texture_refs(mat: &MaterialDef) -> usize {
+    if mat.id.is_empty() {
+        return 0;
+    }
+    usize::from(!mat.albedo.is_empty())
+        + usize::from(!mat.normal.is_empty())
+        + usize::from(!mat.roughness_map.is_empty())
+        + usize::from(!mat.ao_map.is_empty())
+}
+
 fn has_any_texture_ref(mat: &MaterialDef) -> bool {
-    !mat.albedo.is_empty()
-        || !mat.normal.is_empty()
-        || !mat.roughness_map.is_empty()
-        || !mat.ao_map.is_empty()
+    count_material_texture_refs(mat) > 0
 }
 
 fn decode_material_maps(pack_dir: &Path, mat: &MaterialDef) -> DecodedMaterialMaps {
