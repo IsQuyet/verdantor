@@ -755,7 +755,7 @@ impl WorldStreamer {
             })
         };
 
-        let mut updated_meshes = Vec::with_capacity(built.len());
+        let mut candidates = Vec::with_capacity(built.len());
         for (coord, geom) in built {
             let lod = LodCoord::l0(coord);
             if let Some(anc) = self.find_delivered_ancestor(lod) {
@@ -775,16 +775,24 @@ impl WorldStreamer {
                 self.unload_stale_descendants(lod, &mut pending);
                 self.pending_events = pending;
             }
-            updated_meshes.push((lod, geom));
+            candidates.push((lod, geom));
         }
 
-        self.pending_events.retain(|ev| {
-            !matches!(
-                ev,
-                WorldEvent::MeshReady { coord, .. }
-                    if updated_meshes.iter().any(|(u, _)| u == coord)
-            )
-        });
+        // 仅返回本轮实际交付（未继续滞留 staged_meshes 等待未齐兄弟）的更新，避免延迟双交付与客户端抢装重叠。
+        let updated_meshes: Vec<(LodCoord, Arc<SurfaceGeometry>)> = candidates
+            .into_iter()
+            .filter(|(lod, _)| self.is_delivered(*lod) && !self.staged_meshes.contains_key(lod))
+            .collect();
+
+        if !updated_meshes.is_empty() {
+            self.pending_events.retain(|ev| {
+                !matches!(
+                    ev,
+                    WorldEvent::MeshReady { coord, .. }
+                        if updated_meshes.iter().any(|(u, _)| u == coord)
+                )
+            });
+        }
         updated_meshes
     }
 
