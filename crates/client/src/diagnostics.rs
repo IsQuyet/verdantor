@@ -966,6 +966,7 @@ fn capture_frame_telemetry(sources: &DiagnosticSources) -> PrevFrameTelemetry {
         .and_then(|e| e.last_edit_ms)
         .unwrap_or(0.0) as f32;
     let raw = &sources.telemetry.0;
+    let gpu_geom_bytes = raw.effective_gpu_geom_bytes(&sources.sync);
     PrevFrameTelemetry {
         stream_view_ms: queues.stream_view_ms,
         stream_poll_ms: queues.stream_poll_ms,
@@ -979,8 +980,7 @@ fn capture_frame_telemetry(sources: &DiagnosticSources) -> PrevFrameTelemetry {
         loaded_chunks: stats.loaded_chunks,
         visible_meshes: sources.sync.visible_mesh_count(),
         lod_meshes: sources.sync.lod_mesh_counts(),
-        gpu_geom_mib: (raw.gpu_geom_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0))
-            as f32,
+        gpu_geom_mib: (gpu_geom_bytes as f64 / (1024.0 * 1024.0)) as f32,
         pending_gen: stats.pending_gen,
         in_flight_gen: stats.in_flight_gen,
         pending_mesh: stats.pending_mesh,
@@ -1363,11 +1363,7 @@ fn build_diagnostic_snapshot(
             shadow_batches: render.shadow_batches,
             voxel_mib: stats.total_chunk_bytes as f64 / (1024.0 * 1024.0),
             bytes_per_voxel: stats.bytes_per_voxel,
-            gpu_geom_mib: (if sources.telemetry.0.needs_mesh_inventory() {
-                render.gpu_geom_bytes
-            } else {
-                sources.sync.installed_gpu_bytes()
-            }) as f64
+            gpu_geom_mib: sources.telemetry.0.effective_gpu_geom_bytes(&sources.sync) as f64
                 / (1024.0 * 1024.0),
             pbr_vram_mib,
             pending_gen: stats.pending_gen,
@@ -2366,5 +2362,104 @@ mod tests {
         assert_eq!(frames.len(), RING_HISTORY_LEN);
         assert_eq!(frames.first().copied(), Some(51));
         assert_eq!(frames.last().copied(), Some(total as u64));
+    }
+
+    #[test]
+    fn no_hud_ring_buffer_and_f10_track_live_resident_bytes_and_ignore_f9_same_frame_freshness() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "verdantor_nohud_diag_{}_{nanos}",
+            std::process::id()
+        ));
+        let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+        // 预设过期旧值（未置位 gpu_geom_bytes_fresh），验证不会泄漏进环形缓冲或 F10 快照。
+        telemetry.gpu_geom_bytes.store(123_456, Ordering::Relaxed);
+
+        let mut sync = WorldSyncState::new(false);
+        let bytes_4mib = 4 * 1024 * 1024;
+        sync.seed_test_installed_bytes(world::LodCoord::l0(ChunkCoord::new(0, 0, 0)), bytes_4mib);
+
+        let mut app = App::new();
+        app.insert_resource(Time::<Real>::default())
+            .insert_resource(Time::<Virtual>::default())
+            .insert_resource(Time::<()>::default())
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ViewConfig>()
+            .insert_resource(CameraState::new(false))
+            .insert_resource(sync)
+            .insert_resource(SharedRenderTelemetry(Arc::clone(&telemetry)))
+            .insert_resource(SavesRoot(dir.clone()))
+            .init_resource::<FrameDiagnostics>()
+            .init_resource::<DebugViewMode>()
+            .add_systems(
+                Update,
+                (sample_frame_diagnostics, handle_debug_hotkeys).chain(),
+            );
+
+        // 第 1 帧基线，第 2 帧写入 4 MiB 驻留值至环形缓冲。
+        for _ in 0..2 {
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .advance_by(Duration::from_millis(8));
+            app.update();
+        }
+        assert_eq!(telemetry.mesh_inventory_passes(), 0);
+        assert!(!telemetry.gpu_geom_bytes_is_fresh());
+
+        // --no-hud 期间场景网格增长至 10 MiB，下一帧环形缓冲必须实时反映 10 MiB（而非 0 或旧值）。
+        let bytes_6mib = 6 * 1024 * 1024;
+        app.world_mut()
+            .resource_mut::<WorldSyncState>()
+            .seed_test_installed_bytes(world::LodCoord::l0(ChunkCoord::new(1, 0, 0)), bytes_6mib);
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(8));
+        app.update();
+        // 再推进 1 帧让 prev_frame 对齐写入 ring。
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(8));
+        app.update();
+
+        let latest_mib = app
+            .world()
+            .resource::<FrameDiagnostics>()
+            .latest_ring_row()
+            .expect("ring row present")
+            .gpu_geom_mib;
+        assert!((latest_mib - 10.0).abs() < 1e-3, "got {latest_mib}");
+
+        // F9 与 F10 同帧按下：F9 置位需求但渲染线程尚未重采（fresh=false），F10 必须仍取 10 MiB 驻留值。
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::F9);
+            keys.press(KeyCode::F10);
+        }
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(8));
+        app.update();
+        assert!(telemetry.needs_mesh_inventory());
+        assert!(!telemetry.gpu_geom_bytes_is_fresh());
+
+        let diag_dir = dir.join("diagnostics");
+        let toml_path = fs::read_dir(&diag_dir)
+            .expect("diagnostics dir exists")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("diag-") && n.ends_with(".toml"))
+            })
+            .expect("diag toml written");
+        let raw_toml = fs::read_to_string(&toml_path).unwrap();
+        assert!(
+            raw_toml.contains("gpu_geom_mib = 10.0"),
+            "F9+F10 同帧快照必须回退至真实 10 MiB 驻留值:\n{raw_toml}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
