@@ -743,22 +743,7 @@ impl WorldCollider {
     }
 
     fn collect_triangles_in_aabb(&self, qmin: [f32; 3], qmax: [f32; 3], out: &mut Vec<TriSample>) {
-        let min_c = [
-            ((f64::from(qmin[0]) - f64::from(OVERHANG_METERS)) / f64::from(CHUNK_SIZE_METERS))
-                .floor() as i64,
-            ((f64::from(qmin[1]) - f64::from(OVERHANG_METERS)) / f64::from(CHUNK_SIZE_METERS))
-                .floor() as i64,
-            ((f64::from(qmin[2]) - f64::from(OVERHANG_METERS)) / f64::from(CHUNK_SIZE_METERS))
-                .floor() as i64,
-        ];
-        let max_c = [
-            ((f64::from(qmax[0]) + f64::from(OVERHANG_METERS)) / f64::from(CHUNK_SIZE_METERS))
-                .floor() as i64,
-            ((f64::from(qmax[1]) + f64::from(OVERHANG_METERS)) / f64::from(CHUNK_SIZE_METERS))
-                .floor() as i64,
-            ((f64::from(qmax[2]) + f64::from(OVERHANG_METERS)) / f64::from(CHUNK_SIZE_METERS))
-                .floor() as i64,
-        ];
+        let (min_c, max_c) = aabb_overhang_chunk_bounds(qmin, qmax);
 
         for cz in min_c[2]..=max_c[2] {
             for cy in min_c[1]..=max_c[1] {
@@ -952,6 +937,27 @@ fn build_bvh_node(
         count: 0,
     };
     (min, max)
+}
+
+#[inline]
+pub(crate) fn aabb_overhang_chunk_bounds(qmin: [f32; 3], qmax: [f32; 3]) -> ([i64; 3], [i64; 3]) {
+    let min_c = [
+        ((f64::from(qmin[0]) - f64::from(OVERHANG_METERS)) / f64::from(CHUNK_SIZE_METERS)).floor()
+            as i64,
+        ((f64::from(qmin[1]) - f64::from(OVERHANG_METERS)) / f64::from(CHUNK_SIZE_METERS)).floor()
+            as i64,
+        ((f64::from(qmin[2]) - f64::from(OVERHANG_METERS)) / f64::from(CHUNK_SIZE_METERS)).floor()
+            as i64,
+    ];
+    let max_c = [
+        ((f64::from(qmax[0]) + f64::from(OVERHANG_METERS)) / f64::from(CHUNK_SIZE_METERS)).floor()
+            as i64,
+        ((f64::from(qmax[1]) + f64::from(OVERHANG_METERS)) / f64::from(CHUNK_SIZE_METERS)).floor()
+            as i64,
+        ((f64::from(qmax[2]) + f64::from(OVERHANG_METERS)) / f64::from(CHUNK_SIZE_METERS)).floor()
+            as i64,
+    ];
+    (min_c, max_c)
 }
 
 #[inline]

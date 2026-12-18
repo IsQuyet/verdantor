@@ -8,8 +8,9 @@ use crate::{
     lod::{LodCoord, MAX_LOD_LEVEL},
 };
 
-const TERRAIN_BAND_MIN_Y_M: f32 = -128.0;
-const TERRAIN_BAND_MAX_Y_M: f32 = 255.0;
+pub(crate) const TERRAIN_BAND_MIN_Y_M: f32 = -128.0;
+pub(crate) const TERRAIN_BAND_MAX_Y_M: f32 = 255.0;
+const CAMERA_ROOT_VERT_MARGIN_M: f32 = 64.0;
 
 /// LOD 屏幕空间细分质量档位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
@@ -63,7 +64,6 @@ pub struct LodViewParams {
     /// 活跃区块数量与 GPU 几何显存在 720p / 1080p / 2K / 4K 及窗口缩放、无边框全屏切换间保持不变。
     pub viewport_height_px: f32,
     pub max_lod: u8,
-    pub min_l0_radius_m: f32,
     pub quality: LodQuality,
     pub root_radius: i64,
 }
@@ -76,7 +76,6 @@ impl Default for LodViewParams {
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px: 720.0,
             max_lod: MAX_LOD_LEVEL,
-            min_l0_radius_m: 64.0,
             quality: LodQuality::Medium,
             root_radius: 8,
         }
@@ -94,11 +93,12 @@ impl LodViewParams {
     ) -> Self {
         let r = load_radius.max(0);
         let r_eff = r.max(1) as f32;
-        let viewport_height_px = if r >= 6 { r_eff * 90.0 } else { r_eff * 45.0 };
-        let min_l0_radius_m = if r == 0 {
-            0.0
+        let viewport_height_px = if r == 0 {
+            45.0
+        } else if r >= 6 {
+            r_eff * 90.0
         } else {
-            (r_eff * 16.0).min(80.0)
+            (r_eff * 45.0).max(90.0)
         };
         Self {
             camera_pos: [
@@ -110,7 +110,6 @@ impl LodViewParams {
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px,
             max_lod: max_lod.min(MAX_LOD_LEVEL),
-            min_l0_radius_m,
             quality,
             root_radius: r,
         }
@@ -202,7 +201,6 @@ type FastHashSet<T> = HashSet<T, std::hash::BuildHasherDefault<FastHasher>>;
 struct EvalContext<F> {
     camera_pos: [f32; 3],
     focal_px: f32,
-    min_l0_radius_m: f32,
     tau_split: f32,
     has_dirty: F,
 }
@@ -258,7 +256,6 @@ impl LodTree {
         let ctx = EvalContext {
             camera_pos: view.camera_pos,
             focal_px,
-            min_l0_radius_m: view.min_l0_radius_m.max(0.0),
             tau_split: view.quality.tau_split_px(),
             has_dirty,
         };
@@ -531,15 +528,11 @@ fn node_should_split<F: Fn(LodCoord) -> bool>(node: LodCoord, ctx: &EvalContext<
         node.coord.z as f32 * size,
     ];
     let max = [min[0] + size, min[1] + size, min[2] + size];
-    let d_min_raw = distance_point_to_aabb(ctx.camera_pos, min, max);
-    if d_min_raw <= ctx.min_l0_radius_m {
-        return true;
-    }
     let is_dirty = (ctx.has_dirty)(node);
     if !is_dirty && (max[1] <= TERRAIN_BAND_MIN_Y_M || min[1] >= TERRAIN_BAND_MAX_Y_M) {
         return false;
     }
-    let d_min = d_min_raw.max(0.5);
+    let d_min = distance_point_to_aabb(ctx.camera_pos, min, max).max(0.5);
     let step_m = VOXEL_SIZE_METERS * (1_u32 << node.level) as f32;
     let sse_px = (step_m * ctx.focal_px) / d_min;
     sse_px > ctx.tau_split
@@ -554,9 +547,8 @@ fn compute_root_bounds(view: LodViewParams, max_lod: u8) -> RootGridBounds {
         let rcy = (view.camera_pos[1] / root_size_m).floor() as i64;
         (rcy.saturating_sub(r), rcy.saturating_add(r))
     } else {
-        let vert_pad = view.min_l0_radius_m.max(64.0);
-        let min_y_m = TERRAIN_BAND_MIN_Y_M.min(view.camera_pos[1] - vert_pad);
-        let max_y_m = TERRAIN_BAND_MAX_Y_M.max(view.camera_pos[1] + vert_pad);
+        let min_y_m = TERRAIN_BAND_MIN_Y_M.min(view.camera_pos[1] - CAMERA_ROOT_VERT_MARGIN_M);
+        let max_y_m = TERRAIN_BAND_MAX_Y_M.max(view.camera_pos[1] + CAMERA_ROOT_VERT_MARGIN_M);
         (
             (min_y_m / root_size_m).floor() as i64,
             (max_y_m / root_size_m).floor() as i64,
@@ -672,7 +664,6 @@ mod tests {
                         fov_y_rad: 70.0_f32.to_radians(),
                         viewport_height_px: 720.0,
                         max_lod,
-                        min_l0_radius_m: 48.0,
                         quality,
                         root_radius: r,
                     };
@@ -690,7 +681,6 @@ mod tests {
             fov_y_rad: 70.0_f32.to_radians(),
             viewport_height_px: 720.0,
             max_lod: 4,
-            min_l0_radius_m: 64.0,
             quality: LodQuality::Medium,
             root_radius: 8,
         };
@@ -714,7 +704,6 @@ mod tests {
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px: 720.0,
             max_lod: 4,
-            min_l0_radius_m: 72.0,
             quality: LodQuality::Medium,
             root_radius: 8,
         };
@@ -764,7 +753,6 @@ mod tests {
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px: 720.0,
             max_lod: 4,
-            min_l0_radius_m: 72.0,
             quality: LodQuality::Medium,
             root_radius: 8,
         };
@@ -782,18 +770,61 @@ mod tests {
             );
         }
 
-        // 脚下 72m 内保底 L0，前后同距处细节完全对称（各向同性）。
+        // 纯 SSE 360° 各向同性下，默认 720p 视角在脚下周边自然满足细分判据，前后同距处细节完全对称。
         for cz in -2..=2 {
             for cx in -2..=2 {
                 assert!(
                     tree.contains_l0(ChunkCoord::new(cx, 0, cz)),
-                    "脚下周边 ({cx}, 0, {cz}) 必须保持 L0"
+                    "脚下周边 ({cx}, 0, {cz}) 在正常 SSE 下自然保持 L0"
                 );
             }
         }
         assert_eq!(
             tree.contains_l0(ChunkCoord::new(0, 0, -7)),
             tree.contains_l0(ChunkCoord::new(0, 0, 7))
+        );
+    }
+
+    #[test]
+    fn subdivision_strictly_obeys_unified_sse_without_forced_near_l0_ring() {
+        // 验证拆除强制近身 L0 圈特权后，近距节点仅在满足 SSE 判据时细分（Low 档 + 较宽 FOV 同样满足站立脚下 L0，
+        // 而小参考视口下 SSE 不足的邻近节点不再被强制拉入 L0）。
+        let mut wide_low_tree = LodTree::default();
+        let wide_low_view = LodViewParams {
+            camera_pos: [8.0, 15.5, 8.0],
+            camera_forward: [0.0, 1.0, 0.0],
+            fov_y_rad: 110.0_f32.to_radians(),
+            viewport_height_px: 720.0,
+            max_lod: 4,
+            quality: LodQuality::Low,
+            root_radius: 8,
+        };
+        wide_low_tree.update(wide_low_view, |_| false);
+        assert_strict_partition(&wide_low_tree);
+        assert!(wide_low_tree.contains_l0(ChunkCoord::new(0, 0, 0)));
+        assert!(wide_low_tree.contains_l0(ChunkCoord::new(0, 0, 1)));
+
+        // 小参考视口（viewport_height_px = 45.0, Low => focal ≈ 54.3px, split 距离 ~5.4m）：
+        // 距相机 8m 的 L1(-1, 0, 0) 不满足 SSE > 10.0，不再受强制 L0 圈特权影响。
+        let mut strict_sse_tree = LodTree::default();
+        let strict_view = LodViewParams {
+            camera_pos: [8.0, 15.5, 8.0],
+            camera_forward: [0.0, 0.0, -1.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 45.0,
+            max_lod: 4,
+            quality: LodQuality::Low,
+            root_radius: 4,
+        };
+        strict_sse_tree.update(strict_view, |_| false);
+        assert_strict_partition(&strict_sse_tree);
+        assert!(
+            strict_sse_tree.contains_l0(ChunkCoord::new(0, 0, 0)),
+            "相机所在块仍因极近距离自然细分为 L0"
+        );
+        assert!(
+            !strict_sse_tree.contains_l0(ChunkCoord::new(-1, 0, 0)),
+            "SSE 未达阈值时不得存在强制近身 L0 圈特权"
         );
     }
 
@@ -828,7 +859,6 @@ mod tests {
                 fov_y_rad: std::f32::consts::FRAC_PI_4,
                 viewport_height_px: 720.0,
                 max_lod,
-                min_l0_radius_m: 64.0,
                 quality,
                 root_radius: 4,
             };
@@ -877,7 +907,6 @@ mod tests {
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px: 720.0,
             max_lod: 4,
-            min_l0_radius_m: 72.0,
             quality: LodQuality::Medium,
             root_radius: 8,
         };
@@ -917,7 +946,6 @@ mod tests {
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px: 720.0,
             max_lod: 4,
-            min_l0_radius_m: 72.0,
             quality: LodQuality::Medium,
             root_radius: 8,
         };
@@ -942,7 +970,6 @@ mod tests {
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px: 720.0,
             max_lod: 4,
-            min_l0_radius_m: 32.0,
             quality: LodQuality::Medium,
             root_radius: 8,
         };

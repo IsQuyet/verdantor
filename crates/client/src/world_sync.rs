@@ -1142,18 +1142,12 @@ impl WorldSyncState {
         self.last_lod_quality = Some(quality);
         self.last_focus = Some(focus);
 
-        let min_l0_radius_m = if radius_chunks == 0 {
-            0.0
-        } else {
-            (view_config.l0_radius_meters() * 0.5625).clamp(16.0, 88.0)
-        };
         let view = LodViewParams {
             camera_pos,
             camera_forward,
             fov_y_rad,
             viewport_height_px,
             max_lod: lod_max,
-            min_l0_radius_m,
             quality,
             root_radius: radius_chunks,
         };

@@ -19,7 +19,7 @@ mod worldgen;
 
 pub use character::{
     CHARACTER_EYE_HEIGHT, CHARACTER_HEIGHT, CHARACTER_RADIUS, CharacterInput, CharacterState,
-    MAX_SLOPE_ANGLE_DEG, MAX_STEP_UP, step_character,
+    MAX_SLOPE_ANGLE_DEG, MAX_STEP_UP, character_sweep_aabb, step_character,
 };
 pub use collision::{
     BvhNode, CHUNK_SIZE_METERS, CapsuleHit, ChunkCollider, RaycastHit, VOXEL_SIZE_METERS,
