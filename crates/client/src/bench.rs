@@ -1,205 +1,1024 @@
-use std::sync::Arc;
+use std::fmt::Write as _;
+use std::fs;
+use std::num::NonZeroU8;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bevy::app::{AppExit, OnAppExitSystems};
 use bevy::core_pipeline::prepass::DepthPrepass;
 use bevy::prelude::*;
 use bevy::render::occlusion_culling::OcclusionCulling;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
+use bevy::render::renderer::RenderAdapterInfo;
+use bevy::render::{ExtractSchedule, RenderApp};
+use bevy::window::{PrimaryWindow, WindowCloseRequested, WindowMode};
 
 use voxel::{BlockId, NaturalId};
-use world::{BLOCK_AIR, ContentRegistry, LOD_LEVEL_COUNT, TerrainPalette};
+use world::serde::Serialize;
+use world::{BLOCK_AIR, ContentRegistry, LOD_LEVEL_COUNT, TerrainPalette, toml};
 
 use crate::camera::{CameraState, ClientStep, FlyCamera, RenderScalePresenter, ViewConfig};
+use crate::diagnostics::{FrameDiagnostics, MainCpuFrameTimer, SpikeEvent};
 use crate::light_volume::LightVolumeState;
 use crate::material::SharedTerrainMaterial;
 use crate::pbr_atlas::PbrAtlasStats;
 use crate::settings::{AntiAliasing, RenderScale, scaled_3d_size};
-use crate::world_sync::{RenderSnapshot, SharedRenderTelemetry, StreamerHost, WorldSyncState};
+use crate::world_sync::{
+    RenderSnapshot, SharedRenderTelemetry, StreamerHost, SyncQueueSnapshot, WorldSyncState,
+};
+
+pub(crate) const BENCH_SCHEMA_VERSION: u32 = 1;
+pub(crate) const SCENARIO_ID: &str = "ground_steady_straight_flight";
+pub(crate) const SCENARIO_VERSION: u32 = 1;
 
 const WARMUP_FRAMES: usize = 20;
-const STABLE_FRAMES: usize = 180;
-const MOVING_MIN_FRAMES_L0: usize = 180;
-const MOVING_MIN_FRAMES_LOD: usize = 240;
-const MOVING_MAX_FRAMES: usize = 600;
-const MOVING_MIN_DISTANCE_L0_M: f32 = 64.0;
-const MOVING_MIN_DISTANCE_LOD_M: f32 = 128.0;
+const QUICK_STEADY_SECS: f64 = 2.0;
+const FORMAL_STEADY_SECS: f64 = 10.0;
+const QUICK_TIMEOUT_SECS: f64 = 45.0;
+const FORMAL_TIMEOUT_SECS: f64 = 120.0;
+const FORMAL_MIN_SAMPLES: usize = 100;
+const FORMAL_MAX_LAPS: usize = 4;
+const MOVING_TARGET_DISTANCE_L0_M: f32 = 64.0;
+const MOVING_TARGET_DISTANCE_LOD_M: f32 = 128.0;
+const OVER_BUDGET_THRESHOLD_MS: f64 = 16.666_7;
+const SEVERE_FRAME_THRESHOLD_MS: f64 = 50.0;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum MovingFinishState {
-    Continue,
-    Complete,
-    Incomplete,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(crate = "world::serde", rename_all = "snake_case")]
+pub enum BenchProfile {
+    #[default]
+    Quick,
+    Formal,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+impl BenchProfile {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Quick => "quick",
+            Self::Formal => "formal",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn default_steady_secs(self) -> f64 {
+        match self {
+            Self::Quick => QUICK_STEADY_SECS,
+            Self::Formal => FORMAL_STEADY_SECS,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn default_timeout_secs(self) -> f64 {
+        match self {
+            Self::Quick => QUICK_TIMEOUT_SECS,
+            Self::Formal => FORMAL_TIMEOUT_SECS,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn default_min_samples(self) -> usize {
+        match self {
+            Self::Quick => 0,
+            Self::Formal => FORMAL_MIN_SAMPLES,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn scope_note(self) -> &'static str {
+        match self {
+            Self::Quick => "quick — daily dev feedback only; NOT valid for formal acceptance",
+            Self::Formal => "formal — acceptance-grade fixed-route run",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(crate = "world::serde")]
+pub struct RunnerIdentity {
+    pub git_commit: Option<String>,
+    pub git_dirty: Option<bool>,
+    pub artifact_id: Option<String>,
+    pub runner_id: Option<String>,
+    pub binary_path: String,
+    pub build_profile: String,
+    pub build_features: Vec<String>,
+    pub os: String,
+    pub arch: String,
+}
+
+impl RunnerIdentity {
+    #[must_use]
+    pub fn from_process_env() -> Self {
+        let env_opt = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        let git_dirty = env_opt("VERDANTOR_GIT_DIRTY").and_then(|v| match v.as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        });
+        let binary_path = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "verdantor".to_owned());
+        let mut build_features = Vec::new();
+        if cfg!(feature = "profile-tracy") {
+            build_features.push("profile-tracy".to_owned());
+        }
+        Self {
+            git_commit: env_opt("VERDANTOR_GIT_COMMIT"),
+            git_dirty,
+            artifact_id: env_opt("VERDANTOR_ARTIFACT_ID"),
+            runner_id: env_opt("VERDANTOR_RUNNER_ID"),
+            binary_path,
+            build_profile: if cfg!(debug_assertions) {
+                "debug".to_owned()
+            } else {
+                "release".to_owned()
+            },
+            build_features,
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BenchConfig {
+    pub profile: BenchProfile,
+    pub pipelined_rendering: bool,
+    pub speed_mps: f32,
+    pub max_throughput: bool,
+    pub view_config: ViewConfig,
+    pub window_mode_requested: String,
+    pub resolution_requested: Option<(u32, u32)>,
+    pub expected_resolution: Option<(u32, u32)>,
+    pub render_scale: RenderScale,
+    pub anti_aliasing: AntiAliasing,
+    pub vsync_requested: bool,
+    pub pack_dir_requested: Option<String>,
+    pub world_seed_requested: u64,
+    pub start_pos: [f32; 3],
+    pub start_yaw: f32,
+    pub start_pitch: f32,
+    pub steady_secs: f64,
+    pub timeout_secs: f64,
+    pub min_formal_samples: usize,
+    pub warmup_frames: usize,
+    pub output_path: Option<PathBuf>,
+    pub write_artifacts: bool,
+    pub runner_identity: RunnerIdentity,
+}
+
+impl BenchConfig {
+    #[must_use]
+    pub fn for_profile(profile: BenchProfile, lod_max: u8, speed_mps: f32) -> Self {
+        Self {
+            profile,
+            pipelined_rendering: true,
+            speed_mps,
+            max_throughput: false,
+            view_config: ViewConfig {
+                lod_max,
+                ..ViewConfig::default()
+            },
+            window_mode_requested: "Borderless".to_owned(),
+            resolution_requested: None,
+            expected_resolution: None,
+            render_scale: RenderScale::default(),
+            anti_aliasing: AntiAliasing::default(),
+            vsync_requested: false,
+            pack_dir_requested: None,
+            world_seed_requested: world::TerrainConfig::default().seed,
+            start_pos: CameraState::DEFAULT_SPAWN_POS,
+            start_yaw: CameraState::DEFAULT_YAW,
+            start_pitch: CameraState::DEFAULT_PITCH,
+            steady_secs: profile.default_steady_secs(),
+            timeout_secs: profile.default_timeout_secs(),
+            min_formal_samples: profile.default_min_samples(),
+            warmup_frames: WARMUP_FRAMES,
+            output_path: None,
+            write_artifacts: true,
+            runner_identity: RunnerIdentity::from_process_env(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(crate = "world::serde", rename_all = "snake_case")]
+pub enum TerminationStatus {
+    Completed,
+    ControlledTimeout,
+    EarlyExit,
+    CorrectnessFailed,
+}
+
+impl TerminationStatus {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::ControlledTimeout => "controlled_timeout",
+            Self::EarlyExit => "early_exit",
+            Self::CorrectnessFailed => "correctness_failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BenchOutcome {
+    pub report_path: Option<PathBuf>,
+    pub raw_samples_path: Option<PathBuf>,
+    pub is_valid: bool,
+    pub exit_success: bool,
+    pub termination: TerminationStatus,
+    pub failure_codes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct GpuAdapterDetails {
+    name: String,
+    backend: String,
+    driver: String,
+    driver_info: String,
+    device_type: String,
+    vendor: u32,
+    device: u32,
+}
+
+#[derive(Resource, Clone, Default)]
+struct SharedGpuAdapterDetails(Arc<OnceLock<GpuAdapterDetails>>);
+
+fn collect_bench_adapter_details(
+    info: Option<Res<RenderAdapterInfo>>,
+    shared: Res<SharedGpuAdapterDetails>,
+) {
+    if let Some(info) = info {
+        shared.0.get_or_init(|| GpuAdapterDetails {
+            name: info.name.clone(),
+            backend: format!("{:?}", info.backend),
+            driver: info.driver.clone(),
+            driver_info: info.driver_info.clone(),
+            device_type: format!("{:?}", info.device_type),
+            vendor: info.vendor,
+            device: info.device,
+        });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BenchPhase {
     ColdLoad,
     StableWarmup,
     StableMeasure,
-    MovingWarmup,
     MovingMeasure,
+    MovingLapReset,
     Done,
 }
 
-#[derive(Default)]
-struct ColdLoadReport {
-    wall_ms: f64,
-    loaded_chunks: usize,
-    uniform_chunks: usize,
-    mixed_chunks: usize,
-    non_empty_meshes: usize,
-    lod_chunks: [usize; LOD_LEVEL_COUNT],
-    lod_meshes: [usize; LOD_LEVEL_COUNT],
-    input_vertices: usize,
-    gpu_vertices: usize,
-    triangles: usize,
-    chunk_mib: f64,
-    bytes_per_voxel: f64,
-    gpu_geom_mib: f64,
-    cpu_cache_mib: f64,
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(crate = "world::serde")]
+pub(crate) struct PipelineEndSnapshot {
+    pub(crate) pending_gen: usize,
+    pub(crate) in_flight_gen: usize,
+    pub(crate) pending_mesh: usize,
+    pub(crate) in_flight_mesh: usize,
+    pub(crate) pending_pack: usize,
+    pub(crate) in_flight_pack: usize,
+    pub(crate) pending_install: usize,
+    pub(crate) superseded: usize,
+    pub(crate) pending_despawn: usize,
+    pub(crate) is_settled: bool,
+    pub(crate) visible_meshes: usize,
+    pub(crate) lod_meshes: [usize; LOD_LEVEL_COUNT],
+}
+
+impl PipelineEndSnapshot {
+    fn capture(sync: &WorldSyncState) -> Self {
+        let stats = sync.stats();
+        let q: SyncQueueSnapshot = sync.queue_snapshot();
+        Self {
+            pending_gen: stats.pending_gen,
+            in_flight_gen: stats.in_flight_gen,
+            pending_mesh: stats.pending_mesh,
+            in_flight_mesh: stats.in_flight_mesh,
+            pending_pack: q.pending_pack,
+            in_flight_pack: q.in_flight_pack,
+            pending_install: q.pending_install,
+            superseded: q.superseded,
+            pending_despawn: sync.pending_despawn_count(),
+            is_settled: sync.is_settled(),
+            visible_meshes: sync.visible_mesh_count(),
+            lod_meshes: sync.lod_mesh_counts(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(crate = "world::serde")]
+pub(crate) struct ColdLoadReport {
+    pub(crate) wall_ms: f64,
+    pub(crate) chunks_installed: u64,
+    pub(crate) chunks_unloaded: u64,
+    pub(crate) loaded_chunks: usize,
+    pub(crate) uniform_chunks: usize,
+    pub(crate) mixed_chunks: usize,
+    pub(crate) non_empty_meshes: usize,
+    pub(crate) lod_chunks: [usize; LOD_LEVEL_COUNT],
+    pub(crate) lod_meshes: [usize; LOD_LEVEL_COUNT],
+    pub(crate) input_vertices: usize,
+    pub(crate) gpu_vertices: usize,
+    pub(crate) vertex_inflation: f64,
+    pub(crate) triangles: usize,
+    pub(crate) chunk_mib: f64,
+    pub(crate) bytes_per_voxel: f64,
+    pub(crate) gpu_geom_mib: f64,
+    pub(crate) cpu_cache_mib: f64,
+    pub(crate) main_opaque_batches: usize,
+    pub(crate) shadow_batches: usize,
+    pub(crate) end_pipeline: PipelineEndSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(crate = "world::serde")]
+pub(crate) struct SpikeAnomalyRef {
+    pub(crate) frame_index: u64,
+    pub(crate) frame_ms: f32,
+    pub(crate) main_cpu_ms: f32,
+    pub(crate) render_cpu_ms: Option<f32>,
+    pub(crate) gpu_pass_ms: Option<f32>,
+}
+
+impl From<SpikeEvent> for SpikeAnomalyRef {
+    fn from(ev: SpikeEvent) -> Self {
+        Self {
+            frame_index: ev.frame_index,
+            frame_ms: ev.frame_ms,
+            main_cpu_ms: ev.main_cpu_ms,
+            render_cpu_ms: ev.render_cpu_ms,
+            gpu_pass_ms: ev.gpu_pass_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(crate = "world::serde")]
+pub(crate) struct LongFrameAnomaly {
+    pub(crate) frame_seq: u64,
+    pub(crate) timestamp_ns: u64,
+    pub(crate) frame_ms: f64,
+    pub(crate) diag_spike_ref: Option<SpikeAnomalyRef>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(crate = "world::serde")]
+pub(crate) struct FrameSummary {
+    pub(crate) samples: usize,
+    pub(crate) mean_ms: f64,
+    pub(crate) p50_ms: f64,
+    pub(crate) p95_ms: f64,
+    pub(crate) p99_ms: f64,
+    pub(crate) max_ms: f64,
+    pub(crate) fps_p50: f64,
+    pub(crate) fps_mean: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(crate = "world::serde")]
+pub(crate) struct PhaseMetrics {
+    pub(crate) frames: usize,
+    pub(crate) wall_ms: f64,
+    pub(crate) start_seq: Option<u64>,
+    pub(crate) end_seq: Option<u64>,
+    pub(crate) start_clock_ns: Option<u64>,
+    pub(crate) end_clock_ns: Option<u64>,
+    pub(crate) chunks_installed: u64,
+    pub(crate) chunks_unloaded: u64,
+    pub(crate) avg_fps: Option<f64>,
+    pub(crate) frame_time_ms: Option<FrameSummary>,
+    pub(crate) over_budget_frames: usize,
+    pub(crate) longest_over_budget_streak: usize,
+    pub(crate) main_opaque_batches_latest: Option<usize>,
+    pub(crate) main_opaque_bins_latest: Option<usize>,
+    pub(crate) main_opaque_batches_max: usize,
+    pub(crate) shadow_batches_latest: Option<usize>,
+    pub(crate) shadow_views_latest: Option<usize>,
+    pub(crate) shadow_batches_max: usize,
+    pub(crate) severe_long_frames: Vec<LongFrameAnomaly>,
+    pub(crate) end_pipeline: PipelineEndSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(crate = "world::serde")]
+pub(crate) struct MovingPhaseMetrics {
+    pub(crate) base: PhaseMetrics,
+    pub(crate) target_lap_distance_m: f32,
+    pub(crate) laps_completed: usize,
+    pub(crate) actual_lap_distance_m: f32,
+    pub(crate) total_distance_m: f32,
+    pub(crate) last_lap_overshoot_m: f32,
+    pub(crate) total_overshoot_m: f32,
+    pub(crate) speed_mps: f32,
+    pub(crate) completed_route: bool,
+    pub(crate) sufficient_samples: bool,
+    pub(crate) superseded_max: usize,
+    pub(crate) pending_despawn_max: usize,
+    pub(crate) gpu_geom_end_mib: f64,
+    pub(crate) gpu_geom_peak_mib: f64,
+    pub(crate) cpu_mesh_cache_peak_mib: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(crate = "world::serde")]
+pub(crate) struct TimingContract {
+    pub(crate) clock_source: String,
+    pub(crate) frame_seq_source: String,
+    pub(crate) move_vs_frame_boundary: String,
+    pub(crate) steady_target_secs: f64,
+    pub(crate) moving_target_lap_distance_m: f32,
+    pub(crate) moving_speed_mps: f32,
+    pub(crate) over_budget_threshold_ms: f64,
+    pub(crate) severe_frame_threshold_ms: f64,
+    pub(crate) timeout_secs: f64,
+    pub(crate) min_formal_samples: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(crate = "world::serde")]
+pub(crate) struct RequestedConfig {
+    pub(crate) world_seed: u64,
+    pub(crate) pack_dir: Option<String>,
+    pub(crate) lod_max: u8,
+    pub(crate) lod_quality: String,
+    pub(crate) radius_chunks: i64,
+    pub(crate) budget_mode: String,
+    pub(crate) window_mode: String,
+    pub(crate) resolution: Option<[u32; 2]>,
+    pub(crate) expected_resolution: Option<[u32; 2]>,
+    pub(crate) render_scale_percent: u8,
+    pub(crate) anti_aliasing: String,
+    pub(crate) vsync: bool,
+    pub(crate) frame_cap_mode: String,
+    pub(crate) start_pos: [f32; 3],
+    pub(crate) start_yaw: f32,
+    pub(crate) start_pitch: f32,
+    pub(crate) speed_mps: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(crate = "world::serde")]
+pub(crate) struct EffectiveConfig {
+    pub(crate) world_seed: u64,
+    pub(crate) world_seed_hex: String,
+    pub(crate) pbr_stats_present: bool,
+    pub(crate) pbr_textures_loaded: bool,
+    pub(crate) pbr_fallback_1x1: bool,
+    pub(crate) pbr_from_pack_dir: bool,
+    pub(crate) pbr_expected_maps: usize,
+    pub(crate) pbr_loaded_maps: usize,
+    pub(crate) pbr_dims: Option<[u32; 2]>,
+    pub(crate) pbr_layers: Option<u32>,
+    pub(crate) pbr_mips: Option<u32>,
+    pub(crate) pbr_vram_mib: Option<f64>,
+    pub(crate) pbr_build_ms: Option<f64>,
+    pub(crate) projection_kind: String,
+    pub(crate) fov_y_deg: Option<f32>,
+    pub(crate) near_clip: Option<f32>,
+    pub(crate) far_clip: Option<f32>,
+    pub(crate) radius_chunks: i64,
+    pub(crate) l0_radius_m: f32,
+    pub(crate) effective_radius_m: f32,
+    pub(crate) lod_max: u8,
+    pub(crate) lod_quality: String,
+    pub(crate) window_mode: Option<String>,
+    pub(crate) window_physical: Option<[u32; 2]>,
+    pub(crate) internal_3d_resolution: Option<[u32; 2]>,
+    pub(crate) render_scale_percent: u8,
+    pub(crate) anti_aliasing: String,
+    pub(crate) applied_anti_aliasing: Option<String>,
+    pub(crate) depth_prepass: Option<bool>,
+    pub(crate) occlusion_culling: Option<bool>,
+    pub(crate) budget_mode: String,
+    pub(crate) burst_load_budget: bool,
+    pub(crate) present_mode: Option<String>,
+    pub(crate) vsync_effective: Option<bool>,
+    pub(crate) frame_cap_mode: String,
+    pub(crate) pipelined_rendering: bool,
+    pub(crate) gpu_preprocessing: Option<String>,
+    pub(crate) multi_draw_indirect_count: Option<bool>,
+    pub(crate) gpu_adapter: Option<String>,
+    pub(crate) gpu_backend: Option<String>,
+    pub(crate) gpu_driver: Option<String>,
+    pub(crate) gpu_driver_info: Option<String>,
+    pub(crate) gpu_device_type: Option<String>,
+    pub(crate) gpu_vendor: Option<u32>,
+    pub(crate) gpu_device: Option<u32>,
+    pub(crate) focus_observed_frames: usize,
+    pub(crate) focus_lost_frames: usize,
+    pub(crate) focus_maintained: Option<bool>,
+    pub(crate) moving_start_pose: Option<[f64; 3]>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(crate = "world::serde")]
+pub(crate) struct RunManifest {
+    pub(crate) schema_version: u32,
+    pub(crate) scenario_id: String,
+    pub(crate) scenario_version: u32,
+    pub(crate) profile: BenchProfile,
+    pub(crate) scope_note: String,
+    pub(crate) timestamp_unix_secs: u64,
+    pub(crate) runner_identity: RunnerIdentity,
+    pub(crate) timing_contract: TimingContract,
+    pub(crate) requested: RequestedConfig,
+    pub(crate) effective: EffectiveConfig,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(crate = "world::serde")]
+pub(crate) struct ValidityFailure {
+    pub(crate) code: String,
+    pub(crate) detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(crate = "world::serde")]
+pub(crate) struct RunValidity {
+    pub(crate) is_valid: bool,
+    pub(crate) formal_acceptance_eligible: bool,
+    pub(crate) termination: TerminationStatus,
+    pub(crate) failure_reasons: Vec<ValidityFailure>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(crate = "world::serde")]
+pub(crate) struct CorrectnessReport {
+    pub(crate) passed: bool,
+    pub(crate) terrain_loaded: bool,
+    pub(crate) render_batches_observed: bool,
+    pub(crate) route_completed: bool,
+    pub(crate) cross_phase_counters_consistent: bool,
+    pub(crate) issues: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(crate = "world::serde")]
+pub(crate) struct BenchReport {
+    pub(crate) raw_samples_path: Option<String>,
+    pub(crate) manifest: RunManifest,
+    pub(crate) validity: RunValidity,
+    pub(crate) correctness: CorrectnessReport,
+    pub(crate) cold_load: ColdLoadReport,
+    pub(crate) steady: PhaseMetrics,
+    pub(crate) moving: MovingPhaseMetrics,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RawFrameSample {
+    pub(crate) phase: &'static str,
+    pub(crate) lap: usize,
+    pub(crate) frame_seq: u64,
+    pub(crate) diag_completed_seq: Option<u64>,
+    pub(crate) timestamp_ns: u64,
+    pub(crate) dt_ms: f64,
+    pub(crate) diag_first_interval_ms: Option<f32>,
+    pub(crate) diag_main_cpu_ms: Option<f32>,
+    pub(crate) pos_m: [f64; 3],
+    pub(crate) lap_distance_m: f32,
+    pub(crate) total_distance_m: f32,
+    pub(crate) overshoot_m: f32,
+    pub(crate) focused: Option<bool>,
+    pub(crate) installed_total: u64,
+    pub(crate) unloaded_total: u64,
+    pub(crate) visible_meshes: usize,
+    pub(crate) main_batches: usize,
+    pub(crate) shadow_batches: usize,
+}
+
+struct PhaseSampleAccum {
+    ms: Vec<f64>,
+    seqs: Vec<(u64, u64, f64)>,
+    start_ns: Option<u64>,
+    end_ns: Option<u64>,
+    start_seq: Option<u64>,
+    end_seq: Option<u64>,
+    install_start: u64,
+    unload_start: u64,
+    accum_wall_ms: f64,
+    accum_installed: u64,
+    accum_unloaded: u64,
+    main_batches_max: usize,
+    shadow_batches_max: usize,
+    window_open: bool,
+    end_render: Option<RenderSnapshot>,
+    end_pipeline: PipelineEndSnapshot,
+}
+
+impl Default for PhaseSampleAccum {
+    fn default() -> Self {
+        Self {
+            ms: Vec::new(),
+            seqs: Vec::new(),
+            start_ns: None,
+            end_ns: None,
+            start_seq: None,
+            end_seq: None,
+            install_start: 0,
+            unload_start: 0,
+            accum_wall_ms: 0.0,
+            accum_installed: 0,
+            accum_unloaded: 0,
+            main_batches_max: 0,
+            shadow_batches_max: 0,
+            window_open: false,
+            end_render: None,
+            end_pipeline: PipelineEndSnapshot::default(),
+        }
+    }
+}
+
+impl PhaseSampleAccum {
+    fn begin_window(&mut self, now_ns: u64, sync: &WorldSyncState) {
+        self.start_ns.get_or_insert(now_ns);
+        self.end_ns = Some(now_ns);
+        self.install_start = sync.chunks_installed_total;
+        self.unload_start = sync.chunks_unloaded_total;
+        self.window_open = true;
+    }
+
+    fn close_window(&mut self, now_ns: u64, frame_seq: u64, sync: &WorldSyncState) {
+        if !self.window_open {
+            return;
+        }
+        self.window_open = false;
+        if let Some(lap_start) = self.end_ns.or(self.start_ns) {
+            self.accum_wall_ms += now_ns.saturating_sub(lap_start) as f64 / 1_000_000.0;
+        }
+        self.end_ns = Some(now_ns);
+        self.end_seq = Some(frame_seq);
+        self.accum_installed += sync
+            .chunks_installed_total
+            .saturating_sub(self.install_start);
+        self.accum_unloaded += sync.chunks_unloaded_total.saturating_sub(self.unload_start);
+        self.end_pipeline = PipelineEndSnapshot::capture(sync);
+    }
+
+    fn record_frame(&mut self, frame_seq: u64, now_ns: u64, ms: f64, render: &RenderSnapshot) {
+        self.start_seq.get_or_insert(frame_seq);
+        self.ms.push(ms);
+        self.seqs.push((frame_seq, now_ns, ms));
+        self.main_batches_max = self.main_batches_max.max(render.main_opaque_batches);
+        self.shadow_batches_max = self.shadow_batches_max.max(render.shadow_batches);
+    }
+
+    fn finalize_metrics(&self, diag: Option<&FrameDiagnostics>) -> PhaseMetrics {
+        let summary = summarize(&self.ms);
+        let wall_ms = if self.accum_wall_ms > 0.0 {
+            self.accum_wall_ms
+        } else {
+            self.ms.iter().sum()
+        };
+        let frames = self.ms.len();
+        let avg_fps = if frames > 0 && wall_ms > 0.0 {
+            Some(frames as f64 / (wall_ms / 1000.0))
+        } else {
+            None
+        };
+        let (over_budget_frames, longest_over_budget_streak) =
+            count_over_budget(&self.ms, OVER_BUDGET_THRESHOLD_MS);
+
+        let spikes = diag.map(|d| d.spikes_in_seq_range(self.start_seq, self.end_seq));
+        let severe_long_frames = self
+            .seqs
+            .iter()
+            .filter(|&&(_, _, ms)| ms >= SEVERE_FRAME_THRESHOLD_MS)
+            .map(|&(seq, ts_ns, ms)| {
+                let matched_spike = spikes
+                    .as_ref()
+                    .and_then(|list| list.iter().find(|s| s.frame_index == seq).cloned())
+                    .map(SpikeAnomalyRef::from);
+                LongFrameAnomaly {
+                    frame_seq: seq,
+                    timestamp_ns: ts_ns,
+                    frame_ms: ms,
+                    diag_spike_ref: matched_spike,
+                }
+            })
+            .collect();
+
+        PhaseMetrics {
+            frames,
+            wall_ms,
+            start_seq: self.start_seq,
+            end_seq: self.end_seq,
+            start_clock_ns: self.start_ns,
+            end_clock_ns: self.end_ns,
+            chunks_installed: self.accum_installed,
+            chunks_unloaded: self.accum_unloaded,
+            avg_fps,
+            frame_time_ms: summary,
+            over_budget_frames,
+            longest_over_budget_streak,
+            main_opaque_batches_latest: self.end_render.as_ref().map(|r| r.main_opaque_batches),
+            main_opaque_bins_latest: self.end_render.as_ref().map(|r| r.main_opaque_bins),
+            main_opaque_batches_max: self.main_batches_max,
+            shadow_batches_latest: self.end_render.as_ref().map(|r| r.shadow_batches),
+            shadow_views_latest: self.end_render.as_ref().map(|r| r.shadow_views),
+            shadow_batches_max: self.shadow_batches_max,
+            severe_long_frames,
+            end_pipeline: self.end_pipeline.clone(),
+        }
+    }
 }
 
 #[derive(Resource)]
 struct BenchRunner {
+    config: BenchConfig,
     phase: BenchPhase,
-    started_at: Instant,
-    last_frame_at: Option<Instant>,
+    started_ns: u64,
+    last_step_ns: Option<u64>,
+    current_step_ns: u64,
     current_frame_ms: Option<f64>,
+    tick_seq: u64,
+    current_frame_seq: u64,
+    diag_seq_source: &'static str,
     warmup_left: usize,
-    speed_mps: f32,
+    settled_ticks: usize,
     cold: ColdLoadReport,
-    stable_ms: Vec<f64>,
-    moving_ms: Vec<f64>,
-    moving_distance_m: f32,
-    moving_target_distance_m: f32,
-    moving_incomplete: bool,
-    stable_main_batches_max: usize,
-    stable_shadow_batches_max: usize,
-    moving_main_batches_max: usize,
-    moving_shadow_batches_max: usize,
+    cold_complete: bool,
+    steady: PhaseSampleAccum,
+    moving: PhaseSampleAccum,
+    lap_start_ns: Option<u64>,
+    current_lap: usize,
+    laps_completed: usize,
+    lap_distance_m: f32,
+    total_distance_m: f32,
+    last_lap_overshoot_m: f32,
+    total_overshoot_m: f32,
+    moving_start_pose: Option<[f64; 3]>,
     moving_gpu_geom_max_bytes: usize,
     moving_cpu_cache_max_bytes: usize,
     moving_superseded_max: usize,
     moving_pending_despawn_max: usize,
-    moving_install_start: u64,
-    moving_unload_start: u64,
-    stable_render: Option<RenderSnapshot>,
+    focus_observed_frames: usize,
+    focus_lost_frames: usize,
     last_render: Option<RenderSnapshot>,
-    pipelined_rendering: bool,
-    max_throughput: bool,
-    settled_ticks: usize,
+    raw_samples: Vec<RawFrameSample>,
+    finalized: bool,
+    outcome_sink: Arc<Mutex<Option<BenchOutcome>>>,
+    #[cfg(test)]
+    test_clock_ns: Option<u64>,
+    #[cfg(test)]
+    test_assume_settled: bool,
 }
 
 impl BenchRunner {
-    fn new(pipelined_rendering: bool, speed_mps: f32, max_throughput: bool) -> Self {
+    fn new(config: BenchConfig, outcome_sink: Arc<Mutex<Option<BenchOutcome>>>) -> Self {
+        let warmup_left = config.warmup_frames;
         Self {
+            config,
             phase: BenchPhase::ColdLoad,
-            started_at: Instant::now(),
-            last_frame_at: None,
+            started_ns: 0,
+            last_step_ns: None,
+            current_step_ns: 0,
             current_frame_ms: None,
-            warmup_left: WARMUP_FRAMES,
-            speed_mps,
+            tick_seq: 0,
+            current_frame_seq: 0,
+            diag_seq_source: "bench_tick_fallback",
+            warmup_left,
+            settled_ticks: 0,
             cold: ColdLoadReport::default(),
-            stable_ms: Vec::with_capacity(STABLE_FRAMES),
-            moving_ms: Vec::with_capacity(MOVING_MAX_FRAMES),
-            moving_distance_m: 0.0,
-            moving_target_distance_m: 0.0,
-            moving_incomplete: false,
-            stable_main_batches_max: 0,
-            stable_shadow_batches_max: 0,
-            moving_main_batches_max: 0,
-            moving_shadow_batches_max: 0,
+            cold_complete: false,
+            steady: PhaseSampleAccum::default(),
+            moving: PhaseSampleAccum::default(),
+            lap_start_ns: None,
+            current_lap: 0,
+            laps_completed: 0,
+            lap_distance_m: 0.0,
+            total_distance_m: 0.0,
+            last_lap_overshoot_m: 0.0,
+            total_overshoot_m: 0.0,
+            moving_start_pose: None,
             moving_gpu_geom_max_bytes: 0,
             moving_cpu_cache_max_bytes: 0,
             moving_superseded_max: 0,
             moving_pending_despawn_max: 0,
-            moving_install_start: 0,
-            moving_unload_start: 0,
-            stable_render: None,
+            focus_observed_frames: 0,
+            focus_lost_frames: 0,
             last_render: None,
-            pipelined_rendering,
-            max_throughput,
-            settled_ticks: 0,
+            raw_samples: Vec::with_capacity(1024),
+            finalized: false,
+            outcome_sink,
+            #[cfg(test)]
+            test_clock_ns: None,
+            #[cfg(test)]
+            test_assume_settled: false,
         }
+    }
+
+    #[inline]
+    fn is_world_settled(&self, sync: &WorldSyncState) -> bool {
+        #[cfg(test)]
+        if self.test_assume_settled {
+            return true;
+        }
+        sync.is_settled()
+    }
+
+    fn current_monotonic_ns(&self, telemetry: &SharedRenderTelemetry) -> u64 {
+        #[cfg(test)]
+        if let Some(ns) = self.test_clock_ns {
+            return ns;
+        }
+        let epoch = telemetry.0.clock_epoch.get_or_init(Instant::now);
+        Instant::now().saturating_duration_since(*epoch).as_nanos() as u64
+    }
+
+    fn reset_camera_to_start(&self, cam_state: &CameraState, camera: &mut Transform) {
+        let local_pos = cam_state.local_from_world(self.config.start_pos);
+        let rot = Quat::from_euler(
+            EulerRot::YXZ,
+            self.config.start_yaw,
+            self.config.start_pitch,
+            0.0,
+        );
+        *camera = Transform::from_translation(local_pos).with_rotation(rot);
     }
 }
 
 pub struct BenchPlugin {
-    pub pipelined_rendering: bool,
-    pub speed_mps: f32,
-    pub max_throughput: bool,
+    pub config: BenchConfig,
+    pub outcome: Arc<Mutex<Option<BenchOutcome>>>,
 }
 
 impl Plugin for BenchPlugin {
     fn build(&self, app: &mut App) {
-        let pipelined =
-            self.pipelined_rendering && app.is_plugin_added::<PipelinedRenderingPlugin>();
+        let mut cfg = self.config.clone();
+        cfg.pipelined_rendering =
+            cfg.pipelined_rendering && app.is_plugin_added::<PipelinedRenderingPlugin>();
         if let Some(telemetry) = app.world().get_resource::<SharedRenderTelemetry>() {
+            telemetry.0.clock_epoch.get_or_init(Instant::now);
             telemetry.0.set_bench_inventory_active(true);
         }
-        app.insert_resource(BenchRunner::new(
-            pipelined,
-            self.speed_mps,
-            self.max_throughput,
-        ))
-        .add_systems(Update, step_benchmark_move.in_set(ClientStep::Move))
-        .add_systems(Last, step_benchmark.before(OnAppExitSystems));
+        let adapter_shared = SharedGpuAdapterDetails::default();
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app
+                .insert_resource(adapter_shared.clone())
+                .add_systems(ExtractSchedule, collect_bench_adapter_details);
+        }
+        if !app
+            .world()
+            .contains_resource::<Messages<WindowCloseRequested>>()
+        {
+            app.add_message::<WindowCloseRequested>();
+        }
+        app.insert_resource(adapter_shared)
+            .insert_resource(BenchRunner::new(cfg, Arc::clone(&self.outcome)))
+            .add_systems(Update, step_benchmark_move.in_set(ClientStep::Move))
+            .add_systems(
+                Last,
+                (
+                    step_benchmark,
+                    handle_bench_early_exit.after(step_benchmark),
+                )
+                    .before(OnAppExitSystems),
+            );
     }
 }
 
-type BenchCameraFlags<'w, 's> =
-    Single<'w, 's, (Has<DepthPrepass>, Has<OcclusionCulling>), With<FlyCamera>>;
+type BenchCameraQuery<'w, 's> = Single<
+    'w,
+    's,
+    (
+        &'static mut Transform,
+        Option<&'static Projection>,
+        Has<DepthPrepass>,
+        Has<OcclusionCulling>,
+    ),
+    With<FlyCamera>,
+>;
 
-/// 在 `ClientStep::Move` 采样本帧真实墙钟步长并推进基准相机位移，确保后续 `Rebase`/`Stream` 在同帧可见最新位置。
+/// 在 `ClientStep::Move` 读取统一单调时钟步长并推进正式直线轨迹，确保同帧 `Rebase`/`Stream` 立即消费最新位姿。
 fn step_benchmark_move(
     mut runner: ResMut<BenchRunner>,
+    telemetry: Res<SharedRenderTelemetry>,
+    main_timer: Option<Res<MainCpuFrameTimer>>,
     mut camera: Single<&mut Transform, With<FlyCamera>>,
 ) {
-    let now = Instant::now();
+    let now_ns = runner.current_monotonic_ns(&telemetry);
+    if runner.tick_seq == 0 {
+        runner.started_ns = now_ns;
+    }
+    runner.tick_seq += 1;
+    let (frame_seq, seq_src) = match main_timer.as_deref() {
+        Some(t) if t.current_seq() > 0 => (t.current_seq(), "main_cpu_frame_timer"),
+        _ => (runner.tick_seq, "bench_tick_fallback"),
+    };
+    runner.current_frame_seq = frame_seq;
+    runner.diag_seq_source = seq_src;
+
     let frame_ms = runner
-        .last_frame_at
-        .map(|prev| now.duration_since(prev).as_secs_f64() * 1000.0);
-    runner.last_frame_at = Some(now);
+        .last_step_ns
+        .map(|prev| now_ns.saturating_sub(prev) as f64 / 1_000_000.0);
+    runner.last_step_ns = Some(now_ns);
+    runner.current_step_ns = now_ns;
     runner.current_frame_ms = frame_ms;
 
-    if matches!(
-        runner.phase,
-        BenchPhase::MovingWarmup | BenchPhase::MovingMeasure
-    ) {
-        let step = advance_bench_flight(&mut camera, runner.speed_mps, frame_ms);
-        if runner.phase == BenchPhase::MovingMeasure {
-            runner.moving_distance_m += step;
-        }
+    if runner.phase == BenchPhase::MovingMeasure {
+        let step = advance_bench_flight(&mut camera, runner.config.speed_mps, frame_ms);
+        runner.lap_distance_m += step;
+        runner.total_distance_m += step;
     }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "基准步进系统需在单帧读取世界同步、GPU 遥测、PBR 图集、渲染缩放与相机状态"
+    reason = "基准步进系统需在单帧汇总世界流、GPU 遥测、PBR 图集、诊断、相机与窗口焦点"
 )]
 fn step_benchmark(
     mut runner: ResMut<BenchRunner>,
     sync: Res<WorldSyncState>,
     telemetry: Res<SharedRenderTelemetry>,
+    adapter_details: Res<SharedGpuAdapterDetails>,
+    cam_state: Res<CameraState>,
     pbr_stats: Option<Res<PbrAtlasStats>>,
     view_config: Res<ViewConfig>,
     render_scale: Option<Res<RenderScalePresenter>>,
-    camera: BenchCameraFlags,
-    windows: Query<&Window>,
+    diag: Option<Res<FrameDiagnostics>>,
+    main_timer: Option<Res<MainCpuFrameTimer>>,
+    mut camera: BenchCameraQuery,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    close_requests: MessageReader<WindowCloseRequested>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    let now = Instant::now();
-    let frame_ms = runner.current_frame_ms;
+    if runner.phase == BenchPhase::Done || runner.finalized {
+        return;
+    }
 
+    let now_ns = runner.current_monotonic_ns(&telemetry);
+    let frame_ms = runner.current_frame_ms;
+    let frame_seq = runner.current_frame_seq;
     let render = telemetry.0.snapshot();
     runner.last_render = Some(render.clone());
+    let win_ref = windows.single().ok();
+    let focused = win_ref.map(|w| w.focused);
+
+    let total_elapsed_secs = now_ns.saturating_sub(runner.started_ns) as f64 / 1_000_000_000.0;
+    if total_elapsed_secs >= runner.config.timeout_secs {
+        finalize_and_emit(
+            &mut runner,
+            &sync,
+            &telemetry,
+            &adapter_details,
+            &cam_state,
+            *view_config,
+            pbr_stats.as_deref().copied(),
+            render_scale.as_deref(),
+            diag.as_deref(),
+            &camera,
+            win_ref,
+            TerminationStatus::ControlledTimeout,
+            now_ns,
+            Some(&mut exit),
+        );
+        return;
+    }
+
+    if !close_requests.is_empty() {
+        finalize_and_emit(
+            &mut runner,
+            &sync,
+            &telemetry,
+            &adapter_details,
+            &cam_state,
+            *view_config,
+            pbr_stats.as_deref().copied(),
+            render_scale.as_deref(),
+            diag.as_deref(),
+            &camera,
+            win_ref,
+            TerminationStatus::EarlyExit,
+            now_ns,
+            Some(&mut exit),
+        );
+        return;
+    }
 
     match runner.phase {
         BenchPhase::ColdLoad => {
             let visible = sync.visible_mesh_count();
-            if sync.is_settled()
+            if runner.is_world_settled(&sync)
                 && visible > 0
                 && render.gpu_ready_meshes >= visible
                 && render.main_opaque_batches > 0
@@ -211,9 +1030,24 @@ fn step_benchmark(
 
             if runner.settled_ticks >= 3 {
                 let stats = sync.stats();
+                #[cfg(test)]
+                let loaded_chunks = if runner.test_assume_settled {
+                    stats.loaded_chunks.max(visible)
+                } else {
+                    stats.loaded_chunks
+                };
+                #[cfg(not(test))]
+                let loaded_chunks = stats.loaded_chunks;
+                let inflation = if sync.total_input_vertices > 0 {
+                    sync.total_output_vertices as f64 / sync.total_input_vertices as f64
+                } else {
+                    1.0
+                };
                 runner.cold = ColdLoadReport {
-                    wall_ms: now.duration_since(runner.started_at).as_secs_f64() * 1000.0,
-                    loaded_chunks: stats.loaded_chunks,
+                    wall_ms: now_ns.saturating_sub(runner.started_ns) as f64 / 1_000_000.0,
+                    chunks_installed: sync.chunks_installed_total,
+                    chunks_unloaded: sync.chunks_unloaded_total,
+                    loaded_chunks,
                     uniform_chunks: stats.uniform_chunks,
                     mixed_chunks: stats.mixed_chunks,
                     non_empty_meshes: visible,
@@ -221,58 +1055,107 @@ fn step_benchmark(
                     lod_meshes: sync.lod_mesh_counts(),
                     input_vertices: sync.total_input_vertices,
                     gpu_vertices: sync.total_output_vertices,
+                    vertex_inflation: inflation,
                     triangles: sync.total_triangles,
                     chunk_mib: stats.total_chunk_bytes as f64 / (1024.0 * 1024.0),
                     bytes_per_voxel: stats.bytes_per_voxel,
                     gpu_geom_mib: render.gpu_geom_bytes as f64 / (1024.0 * 1024.0),
                     cpu_cache_mib: sync.cpu_mesh_cache_bytes() as f64 / (1024.0 * 1024.0),
+                    main_opaque_batches: render.main_opaque_batches,
+                    shadow_batches: render.shadow_batches,
+                    end_pipeline: PipelineEndSnapshot::capture(&sync),
                 };
-                runner.phase = BenchPhase::StableWarmup;
-                runner.warmup_left = WARMUP_FRAMES;
+                runner.cold_complete = true;
+                if runner.warmup_left > 0 {
+                    runner.phase = BenchPhase::StableWarmup;
+                } else {
+                    runner.phase = BenchPhase::StableMeasure;
+                    runner.steady.begin_window(now_ns, &sync);
+                }
             }
         }
         BenchPhase::StableWarmup => {
             if runner.warmup_left == 0 {
                 runner.phase = BenchPhase::StableMeasure;
+                runner.steady.begin_window(now_ns, &sync);
             } else {
                 runner.warmup_left -= 1;
             }
         }
         BenchPhase::StableMeasure => {
+            if let Some(f) = focused {
+                runner.focus_observed_frames += 1;
+                if !f {
+                    runner.focus_lost_frames += 1;
+                }
+            }
             if let Some(ms) = frame_ms {
-                runner.stable_ms.push(ms);
+                runner.steady.record_frame(frame_seq, now_ns, ms, &render);
+                let pos_m = cam_state.world_meters(camera.0.translation);
+                runner.raw_samples.push(build_raw_sample(
+                    "steady",
+                    0,
+                    frame_seq,
+                    main_timer.as_deref(),
+                    now_ns,
+                    ms,
+                    pos_m,
+                    0.0,
+                    0.0,
+                    0.0,
+                    focused,
+                    &sync,
+                    &render,
+                ));
             }
-            runner.stable_main_batches_max = runner
-                .stable_main_batches_max
-                .max(render.main_opaque_batches);
-            runner.stable_shadow_batches_max =
-                runner.stable_shadow_batches_max.max(render.shadow_batches);
+            let steady_elapsed_ms = runner
+                .steady
+                .start_ns
+                .map_or(0.0, |s| now_ns.saturating_sub(s) as f64 / 1_000_000.0);
+            if steady_elapsed_ms >= runner.config.steady_secs * 1000.0
+                && !runner.steady.ms.is_empty()
+            {
+                runner.steady.end_render = Some(render.clone());
+                runner.steady.close_window(now_ns, frame_seq, &sync);
 
-            if runner.stable_ms.len() >= STABLE_FRAMES {
-                runner.stable_render = Some(render);
-                runner.phase = BenchPhase::MovingWarmup;
-                runner.warmup_left = WARMUP_FRAMES;
-                runner.moving_distance_m = 0.0;
-                runner.moving_install_start = sync.chunks_installed_total;
-                runner.moving_unload_start = sync.chunks_unloaded_total;
-            }
-        }
-        BenchPhase::MovingWarmup => {
-            if runner.warmup_left == 0 {
                 runner.phase = BenchPhase::MovingMeasure;
-            } else {
-                runner.warmup_left -= 1;
+                runner.current_lap = 1;
+                runner.lap_distance_m = 0.0;
+                runner.moving_start_pose = Some(cam_state.world_meters(camera.0.translation));
+                runner.lap_start_ns = Some(now_ns);
+                runner.moving.begin_window(now_ns, &sync);
+                runner.moving.end_ns = Some(now_ns);
             }
         }
         BenchPhase::MovingMeasure => {
-            if let Some(ms) = frame_ms {
-                runner.moving_ms.push(ms);
+            if let Some(f) = focused {
+                runner.focus_observed_frames += 1;
+                if !f {
+                    runner.focus_lost_frames += 1;
+                }
             }
-            runner.moving_main_batches_max = runner
-                .moving_main_batches_max
-                .max(render.main_opaque_batches);
-            runner.moving_shadow_batches_max =
-                runner.moving_shadow_batches_max.max(render.shadow_batches);
+            let target_dist = moving_target_distance(view_config.lod_max);
+            let overshoot = (runner.lap_distance_m - target_dist).max(0.0);
+            if let Some(ms) = frame_ms {
+                runner.moving.record_frame(frame_seq, now_ns, ms, &render);
+                let pos_m = cam_state.world_meters(camera.0.translation);
+                let sample = build_raw_sample(
+                    "moving",
+                    runner.current_lap,
+                    frame_seq,
+                    main_timer.as_deref(),
+                    now_ns,
+                    ms,
+                    pos_m,
+                    runner.lap_distance_m,
+                    runner.total_distance_m,
+                    overshoot,
+                    focused,
+                    &sync,
+                    &render,
+                );
+                runner.raw_samples.push(sample);
+            }
             runner.moving_gpu_geom_max_bytes =
                 runner.moving_gpu_geom_max_bytes.max(render.gpu_geom_bytes);
             runner.moving_cpu_cache_max_bytes = runner
@@ -284,46 +1167,1106 @@ fn step_benchmark(
                 .moving_pending_despawn_max
                 .max(sync.pending_despawn_count());
 
-            let finish_state = evaluate_moving_progress(
-                runner.moving_ms.len(),
-                runner.moving_distance_m,
-                view_config.lod_max,
-            );
-            if finish_state != MovingFinishState::Continue {
-                runner.moving_target_distance_m = moving_targets(view_config.lod_max).1;
-                runner.moving_incomplete = finish_state == MovingFinishState::Incomplete;
-                let (width, height, window_mode) =
-                    windows.single().map_or((1280, 720, "Windowed"), |w| {
-                        (
-                            w.physical_width(),
-                            w.physical_height(),
-                            window_mode_label(w.mode),
-                        )
-                    });
-                let (scale, anti_aliasing) = render_scale
-                    .as_deref()
-                    .map_or((RenderScale::Scale100, AntiAliasing::default()), |p| {
-                        (p.scale, p.anti_aliasing)
-                    });
-                print_report(
-                    &runner,
-                    &sync,
-                    *view_config,
-                    (width, height),
-                    window_mode,
-                    scale,
-                    anti_aliasing,
-                    camera.0,
-                    camera.1,
-                    pbr_stats.as_deref().copied(),
-                );
-                runner.phase = BenchPhase::Done;
-                telemetry.0.set_bench_inventory_active(false);
-                exit.write(AppExit::Success);
+            if runner.lap_distance_m >= target_dist {
+                runner.laps_completed += 1;
+                runner.last_lap_overshoot_m = overshoot;
+                runner.total_overshoot_m += overshoot;
+                runner.moving.end_render = Some(render);
+                runner.moving.close_window(now_ns, frame_seq, &sync);
+
+                let need_more_laps = runner.config.profile == BenchProfile::Formal
+                    && runner.moving.ms.len() < runner.config.min_formal_samples
+                    && runner.laps_completed < FORMAL_MAX_LAPS;
+                if need_more_laps {
+                    runner.reset_camera_to_start(&cam_state, &mut camera.0);
+                    runner.settled_ticks = 0;
+                    runner.phase = BenchPhase::MovingLapReset;
+                } else {
+                    finalize_and_emit(
+                        &mut runner,
+                        &sync,
+                        &telemetry,
+                        &adapter_details,
+                        &cam_state,
+                        *view_config,
+                        pbr_stats.as_deref().copied(),
+                        render_scale.as_deref(),
+                        diag.as_deref(),
+                        &camera,
+                        win_ref,
+                        TerminationStatus::Completed,
+                        now_ns,
+                        Some(&mut exit),
+                    );
+                }
+            }
+        }
+        BenchPhase::MovingLapReset => {
+            if runner.is_world_settled(&sync) && sync.visible_mesh_count() > 0 {
+                runner.settled_ticks += 1;
+            } else {
+                runner.settled_ticks = 0;
+            }
+            if runner.settled_ticks >= 2 {
+                runner.phase = BenchPhase::MovingMeasure;
+                runner.current_lap += 1;
+                runner.lap_distance_m = 0.0;
+                runner.lap_start_ns = Some(now_ns);
+                runner.moving.begin_window(now_ns, &sync);
             }
         }
         BenchPhase::Done => {}
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "提前退出保护系统需在 AppExit 触发时补全并落盘部分基准结果"
+)]
+fn handle_bench_early_exit(
+    mut runner: ResMut<BenchRunner>,
+    sync: Res<WorldSyncState>,
+    telemetry: Res<SharedRenderTelemetry>,
+    adapter_details: Res<SharedGpuAdapterDetails>,
+    cam_state: Res<CameraState>,
+    pbr_stats: Option<Res<PbrAtlasStats>>,
+    view_config: Res<ViewConfig>,
+    render_scale: Option<Res<RenderScalePresenter>>,
+    diag: Option<Res<FrameDiagnostics>>,
+    camera: BenchCameraQuery,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    app_exits: MessageReader<AppExit>,
+) {
+    if runner.finalized || runner.phase == BenchPhase::Done || app_exits.is_empty() {
+        return;
+    }
+    let now_ns = runner.current_monotonic_ns(&telemetry);
+    finalize_and_emit(
+        &mut runner,
+        &sync,
+        &telemetry,
+        &adapter_details,
+        &cam_state,
+        *view_config,
+        pbr_stats.as_deref().copied(),
+        render_scale.as_deref(),
+        diag.as_deref(),
+        &camera,
+        windows.single().ok(),
+        TerminationStatus::EarlyExit,
+        now_ns,
+        None,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "构造逐帧原始采样记录需同步对齐诊断序列与渲染遥测"
+)]
+fn build_raw_sample(
+    phase: &'static str,
+    lap: usize,
+    frame_seq: u64,
+    main_timer: Option<&MainCpuFrameTimer>,
+    timestamp_ns: u64,
+    dt_ms: f64,
+    pos_m: [f64; 3],
+    lap_distance_m: f32,
+    total_distance_m: f32,
+    overshoot_m: f32,
+    focused: Option<bool>,
+    sync: &WorldSyncState,
+    render: &RenderSnapshot,
+) -> RawFrameSample {
+    RawFrameSample {
+        phase,
+        lap,
+        frame_seq,
+        diag_completed_seq: main_timer.and_then(MainCpuFrameTimer::last_completed_seq),
+        timestamp_ns,
+        dt_ms,
+        diag_first_interval_ms: main_timer.and_then(MainCpuFrameTimer::last_interval_ms),
+        diag_main_cpu_ms: main_timer.map(MainCpuFrameTimer::last_completed_ms),
+        pos_m,
+        lap_distance_m,
+        total_distance_m,
+        overshoot_m,
+        focused,
+        installed_total: sync.chunks_installed_total,
+        unloaded_total: sync.chunks_unloaded_total,
+        visible_meshes: sync.visible_mesh_count(),
+        main_batches: render.main_opaque_batches,
+        shadow_batches: render.shadow_batches,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "结算与输出基准产物需汇聚配置、实效清单、三段耗时与退出码"
+)]
+fn finalize_and_emit(
+    runner: &mut BenchRunner,
+    sync: &WorldSyncState,
+    telemetry: &SharedRenderTelemetry,
+    adapter_details: &SharedGpuAdapterDetails,
+    cam_state: &CameraState,
+    view_config: ViewConfig,
+    pbr_stats: Option<PbrAtlasStats>,
+    render_scale: Option<&RenderScalePresenter>,
+    diag: Option<&FrameDiagnostics>,
+    camera: &BenchCameraQuery,
+    window: Option<&Window>,
+    termination: TerminationStatus,
+    now_ns: u64,
+    exit: Option<&mut MessageWriter<AppExit>>,
+) {
+    if runner.finalized {
+        return;
+    }
+    if runner.phase == BenchPhase::StableMeasure {
+        runner.steady.end_render = runner.last_render.clone();
+        runner
+            .steady
+            .close_window(now_ns, runner.current_frame_seq, sync);
+    } else if runner.phase == BenchPhase::MovingMeasure {
+        runner.moving.end_render = runner.last_render.clone();
+        runner
+            .moving
+            .close_window(now_ns, runner.current_frame_seq, sync);
+    }
+
+    let mut report = build_report(
+        runner,
+        sync,
+        adapter_details,
+        cam_state,
+        view_config,
+        pbr_stats,
+        render_scale,
+        diag,
+        camera,
+        window,
+        termination,
+    );
+
+    let (report_path, raw_path) = if runner.config.write_artifacts {
+        let target_path = runner
+            .config
+            .output_path
+            .clone()
+            .unwrap_or_else(|| default_bench_report_path(runner.config.profile));
+        let csv_path = derive_raw_csv_path(&target_path);
+        report.raw_samples_path = Some(csv_path.display().to_string());
+        if let Err(err) =
+            write_bench_artifacts(&report, &runner.raw_samples, &target_path, &csv_path)
+        {
+            eprintln!("[Verdantor] Failed to write benchmark artifacts: {err}");
+            report.validity.is_valid = false;
+            report.validity.formal_acceptance_eligible = false;
+            report.validity.failure_reasons.push(ValidityFailure {
+                code: "artifact_write_failed".to_owned(),
+                detail: err,
+            });
+            (None, None)
+        } else {
+            (Some(target_path), Some(csv_path))
+        }
+    } else {
+        (None, None)
+    };
+
+    print!("{}", format_human_summary(&report, report_path.as_deref()));
+
+    let exit_success = match runner.config.profile {
+        BenchProfile::Formal => report.validity.is_valid && report.correctness.passed,
+        BenchProfile::Quick => {
+            report.correctness.passed
+                && matches!(termination, TerminationStatus::Completed)
+                && !runner.steady.ms.is_empty()
+                && !runner.moving.ms.is_empty()
+        }
+    };
+    let failure_codes = report
+        .validity
+        .failure_reasons
+        .iter()
+        .map(|r| r.code.clone())
+        .collect();
+
+    if let Ok(mut guard) = runner.outcome_sink.lock() {
+        *guard = Some(BenchOutcome {
+            report_path,
+            raw_samples_path: raw_path,
+            is_valid: report.validity.is_valid,
+            exit_success,
+            termination: report.validity.termination,
+            failure_codes,
+        });
+    }
+
+    runner.finalized = true;
+    runner.phase = BenchPhase::Done;
+    telemetry.0.set_bench_inventory_active(false);
+    if let Some(exit) = exit {
+        if exit_success {
+            exit.write(AppExit::Success);
+        } else {
+            exit.write(AppExit::Error(NonZeroU8::MIN));
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "同源 BenchReport 聚合运行清单、有效性、正确性与冷载/稳态/移动指标"
+)]
+fn build_report(
+    runner: &BenchRunner,
+    sync: &WorldSyncState,
+    adapter_details: &SharedGpuAdapterDetails,
+    _cam_state: &CameraState,
+    view_config: ViewConfig,
+    pbr_stats: Option<PbrAtlasStats>,
+    render_scale: Option<&RenderScalePresenter>,
+    diag: Option<&FrameDiagnostics>,
+    camera: &BenchCameraQuery,
+    window: Option<&Window>,
+    termination: TerminationStatus,
+) -> BenchReport {
+    let target_lap_distance_m = moving_target_distance(view_config.lod_max);
+    let steady = runner.steady.finalize_metrics(diag);
+    let moving_base = runner.moving.finalize_metrics(diag);
+    let route_completed =
+        runner.laps_completed >= 1 && runner.lap_distance_m >= target_lap_distance_m;
+    let sufficient_samples = moving_base.frames >= runner.config.min_formal_samples;
+
+    let render = runner.last_render.as_ref();
+    let gpu_geom_end_mib = render.map_or(0.0, |r| r.gpu_geom_bytes as f64 / (1024.0 * 1024.0));
+    let moving = MovingPhaseMetrics {
+        base: moving_base,
+        target_lap_distance_m,
+        laps_completed: runner.laps_completed,
+        actual_lap_distance_m: runner.lap_distance_m,
+        total_distance_m: runner.total_distance_m,
+        last_lap_overshoot_m: runner.last_lap_overshoot_m,
+        total_overshoot_m: runner.total_overshoot_m,
+        speed_mps: runner.config.speed_mps,
+        completed_route: route_completed,
+        sufficient_samples,
+        superseded_max: runner.moving_superseded_max,
+        pending_despawn_max: runner.moving_pending_despawn_max,
+        gpu_geom_end_mib,
+        gpu_geom_peak_mib: runner.moving_gpu_geom_max_bytes as f64 / (1024.0 * 1024.0),
+        cpu_mesh_cache_peak_mib: runner.moving_cpu_cache_max_bytes as f64 / (1024.0 * 1024.0),
+    };
+
+    let manifest = build_manifest(
+        runner,
+        sync,
+        adapter_details,
+        view_config,
+        pbr_stats,
+        render_scale,
+        camera,
+        window,
+        target_lap_distance_m,
+    );
+
+    let correctness = evaluate_correctness(runner, &steady, &moving, camera.0.translation);
+    let validity = evaluate_validity(
+        runner,
+        &manifest,
+        &correctness,
+        &steady,
+        &moving,
+        termination,
+    );
+    let final_validity =
+        if !correctness.passed && validity.termination == TerminationStatus::Completed {
+            RunValidity {
+                termination: TerminationStatus::CorrectnessFailed,
+                ..validity
+            }
+        } else {
+            validity
+        };
+
+    BenchReport {
+        raw_samples_path: None,
+        manifest,
+        validity: final_validity,
+        correctness,
+        cold_load: runner.cold.clone(),
+        steady,
+        moving,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "运行清单需将请求参数与引擎实效状态逐项对照"
+)]
+fn build_manifest(
+    runner: &BenchRunner,
+    sync: &WorldSyncState,
+    adapter_details: &SharedGpuAdapterDetails,
+    view_config: ViewConfig,
+    pbr_stats: Option<PbrAtlasStats>,
+    render_scale: Option<&RenderScalePresenter>,
+    camera: &BenchCameraQuery,
+    window: Option<&Window>,
+    target_lap_distance_m: f32,
+) -> RunManifest {
+    let cfg = &runner.config;
+    let render = runner.last_render.as_ref();
+    let adapter_full = adapter_details.0.get().cloned();
+    let (gpu_adapter, gpu_backend) = match (&adapter_full, render.and_then(|r| r.adapter.as_ref()))
+    {
+        (Some(full), _) => (Some(full.name.clone()), Some(full.backend.clone())),
+        (None, Some((name, backend))) => (Some(name.clone()), Some(backend.clone())),
+        (None, None) => (None, None),
+    };
+
+    let (projection_kind, fov_y_deg, near_clip, far_clip) = match camera.1 {
+        Some(Projection::Perspective(p)) => (
+            "perspective".to_owned(),
+            Some(p.fov.to_degrees()),
+            Some(p.near),
+            Some(p.far),
+        ),
+        Some(Projection::Orthographic(_)) => ("orthographic".to_owned(), None, None, None),
+        Some(Projection::Custom(_)) => ("custom".to_owned(), None, None, None),
+        None => ("missing".to_owned(), None, None, None),
+    };
+
+    let window_mode = window.map(|w| window_mode_label(w.mode).to_owned());
+    let window_physical = window.map(|w| [w.physical_width(), w.physical_height()]);
+    let (scale, aa, applied_aa, internal_3d_resolution) = match render_scale {
+        Some(p) => {
+            let internal = window_physical.map(|[w, h]| {
+                let (iw, ih) = p.effective_internal_3d_size((w, h));
+                [iw, ih]
+            });
+            (
+                p.scale,
+                p.anti_aliasing,
+                p.last_applied_anti_aliasing().map(|a| a.label().to_owned()),
+                internal,
+            )
+        }
+        None => (
+            cfg.render_scale,
+            cfg.anti_aliasing,
+            None,
+            window_physical.map(|[w, h]| {
+                let (iw, ih) = scaled_3d_size((w, h), cfg.render_scale);
+                [iw, ih]
+            }),
+        ),
+    };
+
+    let present_mode = window.map(|w| format!("{:?}", w.present_mode));
+    let vsync_effective = window.map(|w| {
+        !matches!(
+            w.present_mode,
+            bevy::window::PresentMode::AutoNoVsync | bevy::window::PresentMode::Immediate
+        )
+    });
+    let focus_maintained = if runner.focus_observed_frames > 0 {
+        Some(runner.focus_lost_frames == 0)
+    } else {
+        None
+    };
+
+    let preprocess = render.map(|r| match r.preprocessing_mode {
+        0 => "None".to_owned(),
+        1 => "PreprocessingOnly".to_owned(),
+        2 => "Culling".to_owned(),
+        _ => "Unknown".to_owned(),
+    });
+    let active_seed = sync.active_seed();
+    let requested_budget_mode = if cfg.max_throughput {
+        "max-throughput"
+    } else {
+        "honest"
+    };
+    let effective_budget_mode = if sync.burst_load_budget {
+        "max-throughput"
+    } else {
+        "honest"
+    };
+
+    RunManifest {
+        schema_version: BENCH_SCHEMA_VERSION,
+        scenario_id: SCENARIO_ID.to_owned(),
+        scenario_version: SCENARIO_VERSION,
+        profile: cfg.profile,
+        scope_note: cfg.profile.scope_note().to_owned(),
+        timestamp_unix_secs: unix_secs_now(),
+        runner_identity: cfg.runner_identity.clone(),
+        timing_contract: TimingContract {
+            clock_source: "RenderTelemetry::clock_epoch (std::time::Instant monotonic)".to_owned(),
+            frame_seq_source: runner.diag_seq_source.to_owned(),
+            move_vs_frame_boundary: "ClientStep::Move measures Move[N-1]->Move[N] wall_clock_dt, advances camera before Rebase/Stream in frame N, and Last settles destination completion after Update/PostUpdate; MainCpuFrameTimer records First[N-1]->First[N] for completed frame N-1".to_owned(),
+            steady_target_secs: cfg.steady_secs,
+            moving_target_lap_distance_m: target_lap_distance_m,
+            moving_speed_mps: cfg.speed_mps,
+            over_budget_threshold_ms: OVER_BUDGET_THRESHOLD_MS,
+            severe_frame_threshold_ms: SEVERE_FRAME_THRESHOLD_MS,
+            timeout_secs: cfg.timeout_secs,
+            min_formal_samples: cfg.min_formal_samples,
+        },
+        requested: RequestedConfig {
+            world_seed: cfg.world_seed_requested,
+            pack_dir: cfg.pack_dir_requested.clone(),
+            lod_max: cfg.view_config.lod_max,
+            lod_quality: cfg.view_config.lod_quality.label().to_owned(),
+            radius_chunks: cfg.view_config.radius_chunks,
+            budget_mode: requested_budget_mode.to_owned(),
+            window_mode: cfg.window_mode_requested.clone(),
+            resolution: cfg.resolution_requested.map(|(w, h)| [w, h]),
+            expected_resolution: cfg.expected_resolution.map(|(w, h)| [w, h]),
+            render_scale_percent: cfg.render_scale.percent(),
+            anti_aliasing: cfg.anti_aliasing.label().to_owned(),
+            vsync: cfg.vsync_requested,
+            frame_cap_mode: if cfg.vsync_requested {
+                "vsync".to_owned()
+            } else {
+                "uncapped".to_owned()
+            },
+            start_pos: cfg.start_pos,
+            start_yaw: cfg.start_yaw,
+            start_pitch: cfg.start_pitch,
+            speed_mps: cfg.speed_mps,
+        },
+        effective: EffectiveConfig {
+            world_seed: active_seed,
+            world_seed_hex: format!("0x{active_seed:016x}"),
+            pbr_stats_present: pbr_stats.is_some(),
+            pbr_textures_loaded: pbr_stats.is_some_and(|p| p.loaded_maps > 0),
+            pbr_fallback_1x1: pbr_stats.is_none_or(|p| p.is_fallback_1x1()),
+            pbr_from_pack_dir: pbr_stats.is_some_and(|p| p.from_pack_dir),
+            pbr_expected_maps: pbr_stats.map_or(0, |p| p.expected_maps),
+            pbr_loaded_maps: pbr_stats.map_or(0, |p| p.loaded_maps),
+            pbr_dims: pbr_stats.map(|p| [p.width, p.height]),
+            pbr_layers: pbr_stats.map(|p| p.layer_count),
+            pbr_mips: pbr_stats.map(|p| p.mip_level_count),
+            pbr_vram_mib: pbr_stats.map(|p| p.vram_bytes as f64 / (1024.0 * 1024.0)),
+            pbr_build_ms: pbr_stats.map(|p| p.build_ms),
+            projection_kind,
+            fov_y_deg,
+            near_clip,
+            far_clip,
+            radius_chunks: view_config.radius_chunks,
+            l0_radius_m: view_config.l0_radius_meters(),
+            effective_radius_m: view_config.effective_radius_meters(),
+            lod_max: view_config.lod_max,
+            lod_quality: view_config.lod_quality.label().to_owned(),
+            window_mode,
+            window_physical,
+            internal_3d_resolution,
+            render_scale_percent: scale.percent(),
+            anti_aliasing: aa.label().to_owned(),
+            applied_anti_aliasing: applied_aa,
+            depth_prepass: Some(camera.2),
+            occlusion_culling: Some(camera.3),
+            budget_mode: effective_budget_mode.to_owned(),
+            burst_load_budget: sync.burst_load_budget,
+            present_mode,
+            vsync_effective,
+            frame_cap_mode: match vsync_effective {
+                Some(true) => "vsync".to_owned(),
+                Some(false) => "uncapped".to_owned(),
+                None => "unknown".to_owned(),
+            },
+            pipelined_rendering: cfg.pipelined_rendering,
+            gpu_preprocessing: preprocess,
+            multi_draw_indirect_count: render.map(|r| r.multi_draw_indirect_count),
+            gpu_adapter,
+            gpu_backend,
+            gpu_driver: adapter_full.as_ref().map(|a| a.driver.clone()),
+            gpu_driver_info: adapter_full.as_ref().map(|a| a.driver_info.clone()),
+            gpu_device_type: adapter_full.as_ref().map(|a| a.device_type.clone()),
+            gpu_vendor: adapter_full.as_ref().map(|a| a.vendor),
+            gpu_device: adapter_full.as_ref().map(|a| a.device),
+            focus_observed_frames: runner.focus_observed_frames,
+            focus_lost_frames: runner.focus_lost_frames,
+            focus_maintained,
+            moving_start_pose: runner.moving_start_pose,
+        },
+    }
+}
+
+fn evaluate_correctness(
+    runner: &BenchRunner,
+    steady: &PhaseMetrics,
+    moving: &MovingPhaseMetrics,
+    camera_translation: Vec3,
+) -> CorrectnessReport {
+    let mut issues = Vec::new();
+    let terrain_loaded =
+        runner.cold_complete && runner.cold.loaded_chunks > 0 && runner.cold.non_empty_meshes > 0;
+    if !terrain_loaded {
+        issues.push("terrain failed to finish cold load with visible meshes".to_owned());
+    }
+
+    let render_batches_observed = runner.cold.main_opaque_batches > 0
+        || steady.main_opaque_batches_max > 0
+        || moving.base.main_opaque_batches_max > 0;
+    if !render_batches_observed {
+        issues.push("no opaque render batches observed during benchmark".to_owned());
+    }
+
+    let finite_pose = camera_translation.is_finite()
+        && moving.total_distance_m.is_finite()
+        && moving.actual_lap_distance_m.is_finite();
+    if !finite_pose {
+        issues.push("non-finite camera translation or route distance observed".to_owned());
+    }
+
+    let route_completed = moving.completed_route && finite_pose;
+    if !route_completed {
+        issues.push(format!(
+            "spatial route incomplete ({:.2}/{:.2} m, laps={})",
+            moving.actual_lap_distance_m, moving.target_lap_distance_m, moving.laps_completed
+        ));
+    }
+
+    let cross_phase_counters_consistent = steady.end_clock_ns >= steady.start_clock_ns
+        && moving.base.end_clock_ns >= moving.base.start_clock_ns
+        && runner
+            .raw_samples
+            .iter()
+            .all(|s| s.dt_ms.is_finite() && s.dt_ms >= 0.0);
+    if !cross_phase_counters_consistent {
+        issues.push("cross-phase monotonic clock or sample consistency check failed".to_owned());
+    }
+
+    CorrectnessReport {
+        passed: issues.is_empty(),
+        terrain_loaded,
+        render_batches_observed,
+        route_completed,
+        cross_phase_counters_consistent,
+        issues,
+    }
+}
+
+fn evaluate_validity(
+    runner: &BenchRunner,
+    manifest: &RunManifest,
+    correctness: &CorrectnessReport,
+    steady: &PhaseMetrics,
+    moving: &MovingPhaseMetrics,
+    termination: TerminationStatus,
+) -> RunValidity {
+    let mut reasons = Vec::new();
+    let push = |reasons: &mut Vec<ValidityFailure>, code: &str, detail: String| {
+        reasons.push(ValidityFailure {
+            code: code.to_owned(),
+            detail,
+        });
+    };
+
+    match termination {
+        TerminationStatus::ControlledTimeout => push(
+            &mut reasons,
+            "controlled_timeout",
+            format!(
+                "exceeded wall-clock timeout {:.1}s",
+                runner.config.timeout_secs
+            ),
+        ),
+        TerminationStatus::EarlyExit => push(
+            &mut reasons,
+            "early_exit",
+            "benchmark received window close or early AppExit before completion".to_owned(),
+        ),
+        TerminationStatus::Completed | TerminationStatus::CorrectnessFailed => {}
+    }
+
+    if steady.frames == 0 || moving.base.frames == 0 {
+        push(
+            &mut reasons,
+            "empty_samples",
+            format!(
+                "missing phase samples (steady={}, moving={})",
+                steady.frames, moving.base.frames
+            ),
+        );
+    }
+
+    if manifest.effective.focus_maintained == Some(false) {
+        push(
+            &mut reasons,
+            "lost_focus",
+            format!(
+                "window lost focus during {} of {} measured frames",
+                manifest.effective.focus_lost_frames, manifest.effective.focus_observed_frames
+            ),
+        );
+    } else if runner.config.profile == BenchProfile::Formal
+        && manifest.effective.focus_maintained.is_none()
+    {
+        push(
+            &mut reasons,
+            "lost_focus",
+            "window focus could not be proven (no PrimaryWindow focus samples)".to_owned(),
+        );
+    }
+
+    if manifest.effective.pbr_fallback_1x1
+        || (manifest.effective.pbr_expected_maps > 0
+            && manifest.effective.pbr_loaded_maps < manifest.effective.pbr_expected_maps)
+    {
+        push(
+            &mut reasons,
+            "asset_fallback",
+            format!(
+                "PBR texture atlas fallback or incomplete load (present={}, fallback_1x1={}, loaded={}/{})",
+                manifest.effective.pbr_stats_present,
+                manifest.effective.pbr_fallback_1x1,
+                manifest.effective.pbr_loaded_maps,
+                manifest.effective.pbr_expected_maps
+            ),
+        );
+    }
+
+    if let Some(expected_res) = manifest.requested.expected_resolution {
+        match manifest.effective.window_physical {
+            Some(actual) if actual == expected_res => {}
+            Some(actual) => push(
+                &mut reasons,
+                "resolution_mismatch",
+                format!(
+                    "expected {}x{}, effective window {}x{}",
+                    expected_res[0], expected_res[1], actual[0], actual[1]
+                ),
+            ),
+            None => push(
+                &mut reasons,
+                "resolution_mismatch",
+                format!(
+                    "expected {}x{}, window physical resolution unavailable",
+                    expected_res[0], expected_res[1]
+                ),
+            ),
+        }
+    } else if manifest.effective.window_physical == Some([0, 0])
+        || (runner.config.profile == BenchProfile::Formal
+            && manifest.effective.window_physical.is_none())
+    {
+        push(
+            &mut reasons,
+            "resolution_mismatch",
+            "effective physical window resolution missing or zero".to_owned(),
+        );
+    }
+
+    if runner.config.profile == BenchProfile::Formal && !moving.sufficient_samples {
+        push(
+            &mut reasons,
+            "insufficient_samples",
+            format!(
+                "moving samples {} < formal minimum {} after {} lap(s)",
+                moving.base.frames, runner.config.min_formal_samples, moving.laps_completed
+            ),
+        );
+    }
+
+    if !correctness.passed {
+        push(
+            &mut reasons,
+            "correctness_failure",
+            correctness.issues.join("; "),
+        );
+    }
+
+    let is_valid = match runner.config.profile {
+        BenchProfile::Formal => reasons.is_empty(),
+        BenchProfile::Quick => {
+            termination == TerminationStatus::Completed
+                && correctness.passed
+                && steady.frames > 0
+                && moving.base.frames > 0
+        }
+    };
+    let formal_acceptance_eligible = runner.config.profile == BenchProfile::Formal
+        && reasons.is_empty()
+        && !manifest.effective.burst_load_budget;
+
+    RunValidity {
+        is_valid,
+        formal_acceptance_eligible,
+        termination,
+        failure_reasons: reasons,
+    }
+}
+
+fn default_bench_report_path(profile: BenchProfile) -> PathBuf {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    PathBuf::from("saves")
+        .join("benchmarks")
+        .join(format!("bench-{}-{ms}.toml", profile.as_str()))
+}
+
+fn derive_raw_csv_path(report_path: &Path) -> PathBuf {
+    let stem = report_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("bench");
+    let file_name = format!("{stem}.frames.csv");
+    match report_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+        _ => PathBuf::from(file_name),
+    }
+}
+
+fn write_bench_artifacts(
+    report: &BenchReport,
+    samples: &[RawFrameSample],
+    report_path: &Path,
+    csv_path: &Path,
+) -> Result<(), String> {
+    if let Some(parent) = report_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create dir '{}' failed: {e}", parent.display()))?;
+    }
+    if let Some(parent) = csv_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create dir '{}' failed: {e}", parent.display()))?;
+    }
+
+    let mut csv = String::with_capacity(samples.len() * 144 + 256);
+    csv.push_str("phase,lap,frame_seq,diag_completed_seq,timestamp_ns,dt_ms,diag_first_interval_ms,diag_main_cpu_ms,pos_x,pos_y,pos_z,lap_distance_m,total_distance_m,overshoot_m,focused,installed_total,unloaded_total,visible_meshes,main_batches,shadow_batches\n");
+    for s in samples {
+        let diag_seq = s
+            .diag_completed_seq
+            .map_or_else(String::new, |v| v.to_string());
+        let diag_dt = s
+            .diag_first_interval_ms
+            .map_or_else(String::new, |v| format!("{v:.4}"));
+        let diag_cpu = s
+            .diag_main_cpu_ms
+            .map_or_else(String::new, |v| format!("{v:.4}"));
+        let focused_s = s.focused.map_or("", |b| if b { "true" } else { "false" });
+        let _ = writeln!(
+            csv,
+            "{},{},{},{},{},{:.6},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{},{},{},{},{},{}",
+            s.phase,
+            s.lap,
+            s.frame_seq,
+            diag_seq,
+            s.timestamp_ns,
+            s.dt_ms,
+            diag_dt,
+            diag_cpu,
+            s.pos_m[0],
+            s.pos_m[1],
+            s.pos_m[2],
+            s.lap_distance_m,
+            s.total_distance_m,
+            s.overshoot_m,
+            focused_s,
+            s.installed_total,
+            s.unloaded_total,
+            s.visible_meshes,
+            s.main_batches,
+            s.shadow_batches,
+        );
+    }
+    fs::write(csv_path, csv)
+        .map_err(|e| format!("write raw samples '{}' failed: {e}", csv_path.display()))?;
+
+    let toml_text =
+        toml::to_string_pretty(report).map_err(|e| format!("serialize BenchReport failed: {e}"))?;
+    fs::write(report_path, toml_text)
+        .map_err(|e| format!("write report '{}' failed: {e}", report_path.display()))?;
+    Ok(())
+}
+
+fn format_opt_f64(val: Option<f64>, decimals: usize) -> String {
+    match val {
+        Some(v) => format!("{v:.decimals$}"),
+        None => "MISSING".to_owned(),
+    }
+}
+
+fn format_human_summary(report: &BenchReport, report_path: Option<&Path>) -> String {
+    let m = &report.manifest;
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(
+        out,
+        "=== Verdantor Client Benchmark [{} | {}] ===",
+        m.scenario_id,
+        m.profile.as_str().to_uppercase()
+    );
+    let _ = writeln!(out, "scope_note          : {}", m.scope_note);
+    let _ = writeln!(
+        out,
+        "validity            : valid={} | formal_eligible={} | termination={}",
+        report.validity.is_valid,
+        report.validity.formal_acceptance_eligible,
+        report.validity.termination.as_str()
+    );
+    if !report.validity.failure_reasons.is_empty() {
+        let joined: Vec<String> = report
+            .validity
+            .failure_reasons
+            .iter()
+            .map(|r| format!("{}: {}", r.code, r.detail))
+            .collect();
+        let _ = writeln!(out, "validity_failures   : {}", joined.join(" | "));
+    }
+    let _ = writeln!(
+        out,
+        "correctness         : passed={} | terrain={} | batches={} | route={} | counters={}",
+        report.correctness.passed,
+        report.correctness.terrain_loaded,
+        report.correctness.render_batches_observed,
+        report.correctness.route_completed,
+        report.correctness.cross_phase_counters_consistent
+    );
+    if !report.correctness.issues.is_empty() {
+        let _ = writeln!(
+            out,
+            "correctness_issues  : {}",
+            report.correctness.issues.join(" | ")
+        );
+    }
+    let _ = writeln!(
+        out,
+        "budget_mode         : requested={} | effective={} (burst_load_budget={})",
+        m.requested.budget_mode, m.effective.budget_mode, m.effective.burst_load_budget
+    );
+    let _ = writeln!(
+        out,
+        "scenario_seed       : v{} | seed={}",
+        m.scenario_version, m.effective.world_seed_hex
+    );
+    let _ = writeln!(
+        out,
+        "runner_identity     : commit={} | dirty={:?} | profile={} | features={:?}",
+        m.runner_identity.git_commit.as_deref().unwrap_or("MISSING"),
+        m.runner_identity.git_dirty,
+        m.runner_identity.build_profile,
+        m.runner_identity.build_features
+    );
+    let _ = writeln!(
+        out,
+        "lod_and_projection  : lod_max={} ({:.0}m) | quality={} | radius={} | proj={} fov={:?}",
+        m.effective.lod_max,
+        m.effective.effective_radius_m,
+        m.effective.lod_quality,
+        m.effective.radius_chunks,
+        m.effective.projection_kind,
+        m.effective.fov_y_deg
+    );
+    let _ = writeln!(
+        out,
+        "display_and_aa      : window={:?} ({:?}) | internal_3d={:?} ({}% ) | aa={} | present={:?} | focus={:?}",
+        m.effective.window_physical,
+        m.effective.window_mode,
+        m.effective.internal_3d_resolution,
+        m.effective.render_scale_percent,
+        m.effective.anti_aliasing,
+        m.effective.present_mode,
+        m.effective.focus_maintained
+    );
+    let _ = writeln!(
+        out,
+        "gpu_and_pipeline    : adapter={:?} ({:?}) | driver={:?} | pipelined={} | preprocess={:?}",
+        m.effective.gpu_adapter,
+        m.effective.gpu_backend,
+        m.effective.gpu_driver,
+        m.effective.pipelined_rendering,
+        m.effective.gpu_preprocessing
+    );
+    let _ = writeln!(
+        out,
+        "pbr_assets          : loaded={} | fallback_1x1={} | maps={}/{} | dims={:?}",
+        m.effective.pbr_textures_loaded,
+        m.effective.pbr_fallback_1x1,
+        m.effective.pbr_loaded_maps,
+        m.effective.pbr_expected_maps,
+        m.effective.pbr_dims
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[cold_load]");
+    let _ = writeln!(
+        out,
+        "wall_ms             : {:.2} | installed={} | unloaded={}",
+        report.cold_load.wall_ms,
+        report.cold_load.chunks_installed,
+        report.cold_load.chunks_unloaded
+    );
+    let _ = writeln!(
+        out,
+        "chunks_and_meshes   : loaded={} ({} uniform / {} mixed) | meshes={} {:?}",
+        report.cold_load.loaded_chunks,
+        report.cold_load.uniform_chunks,
+        report.cold_load.mixed_chunks,
+        report.cold_load.non_empty_meshes,
+        report.cold_load.lod_meshes
+    );
+    let _ = writeln!(
+        out,
+        "memory              : voxel={:.2} MiB ({:.4} B/voxel) | gpu_geom={:.2} MiB | cpu_cache={:.2} MiB",
+        report.cold_load.chunk_mib,
+        report.cold_load.bytes_per_voxel,
+        report.cold_load.gpu_geom_mib,
+        report.cold_load.cpu_cache_mib
+    );
+
+    write_phase_summary(&mut out, "steady", &report.steady);
+    write_phase_summary(&mut out, "moving", &report.moving.base);
+    let _ = writeln!(
+        out,
+        "moving_route        : completed={} | laps={} | lap_dist={:.2}/{:.2} m | overshoot={:.2} m (total={:.2} m) | speed={:.1} m/s",
+        report.moving.completed_route,
+        report.moving.laps_completed,
+        report.moving.actual_lap_distance_m,
+        report.moving.target_lap_distance_m,
+        report.moving.last_lap_overshoot_m,
+        report.moving.total_overshoot_m,
+        report.moving.speed_mps
+    );
+    let _ = writeln!(
+        out,
+        "moving_memory_peak  : gpu_geom_end={:.2} MiB | gpu_geom_peak={:.2} MiB | cpu_cache_peak={:.2} MiB",
+        report.moving.gpu_geom_end_mib,
+        report.moving.gpu_geom_peak_mib,
+        report.moving.cpu_mesh_cache_peak_mib
+    );
+
+    if let Some(p) = report_path {
+        let _ = writeln!(out, "artifact_report     : {}", p.display());
+    }
+    if let Some(raw) = report.raw_samples_path.as_deref() {
+        let _ = writeln!(out, "artifact_raw_csv    : {raw}");
+    }
+    out
+}
+
+fn write_phase_summary(out: &mut String, name: &str, phase: &PhaseMetrics) {
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "[{name}] (frames={}, wall_ms={:.2}, avg_fps={})",
+        phase.frames,
+        phase.wall_ms,
+        format_opt_f64(phase.avg_fps, 1)
+    );
+    match &phase.frame_time_ms {
+        Some(ft) => {
+            let _ = writeln!(
+                out,
+                "frame_time_ms       : mean={:.3} | p50={:.3} | p95={:.3} | p99={:.3} | max={:.3}",
+                ft.mean_ms, ft.p50_ms, ft.p95_ms, ft.p99_ms, ft.max_ms
+            );
+        }
+        None => {
+            let _ = writeln!(out, "frame_time_ms       : MISSING (0 samples)");
+        }
+    }
+    let _ = writeln!(
+        out,
+        "over_budget         : count={} | longest_streak={} | severe_long_frames={}",
+        phase.over_budget_frames,
+        phase.longest_over_budget_streak,
+        phase.severe_long_frames.len()
+    );
+    let _ = writeln!(
+        out,
+        "streamed_chunks     : installed={} | unloaded={} | settled={}",
+        phase.chunks_installed, phase.chunks_unloaded, phase.end_pipeline.is_settled
+    );
+    let _ = writeln!(
+        out,
+        "batches_and_end_q   : main_max={} | shadow_max={} | pending_pack={} | pending_install={} | superseded={}",
+        phase.main_opaque_batches_max,
+        phase.shadow_batches_max,
+        phase.end_pipeline.pending_pack,
+        phase.end_pipeline.pending_install,
+        phase.end_pipeline.superseded
+    );
+}
+
+#[inline]
+const fn moving_target_distance(lod_max: u8) -> f32 {
+    if lod_max > 0 {
+        MOVING_TARGET_DISTANCE_LOD_M
+    } else {
+        MOVING_TARGET_DISTANCE_L0_M
+    }
+}
+
+fn advance_bench_flight(camera: &mut Transform, speed_mps: f32, frame_ms: Option<f64>) -> f32 {
+    // 严格按真实墙钟帧耗时推进位移，禁止单帧步长截断为慢帧提供“位移减免”。
+    let dt = frame_ms.map_or(0.0, |ms| (ms.max(0.0) / 1000.0) as f32);
+    let forward = Vec3::new(0.25, 0.0, -0.968_245_8).normalize();
+    let dist = speed_mps * dt;
+    camera.translation += forward * dist;
+    dist
+}
+
+fn count_over_budget(samples: &[f64], threshold_ms: f64) -> (usize, usize) {
+    let mut count = 0_usize;
+    let mut streak = 0_usize;
+    let mut longest = 0_usize;
+    for &ms in samples {
+        if ms > threshold_ms {
+            count += 1;
+            streak += 1;
+            longest = longest.max(streak);
+        } else {
+            streak = 0;
+        }
+    }
+    (count, longest)
+}
+
+pub(crate) fn summarize(samples: &[f64]) -> Option<FrameSummary> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable_by(f64::total_cmp);
+    let len = sorted.len();
+    let pct = |p: usize| sorted[(len * p).div_ceil(100).saturating_sub(1)];
+    let mean_ms = sorted.iter().sum::<f64>() / len as f64;
+    let p50_ms = pct(50);
+    Some(FrameSummary {
+        samples: len,
+        mean_ms,
+        p50_ms,
+        p95_ms: pct(95),
+        p99_ms: pct(99),
+        max_ms: sorted[len - 1],
+        fps_p50: if p50_ms > 0.0 { 1000.0 / p50_ms } else { 0.0 },
+        fps_mean: if mean_ms > 0.0 { 1000.0 / mean_ms } else { 0.0 },
+    })
+}
+
+fn window_mode_label(mode: WindowMode) -> &'static str {
+    match mode {
+        WindowMode::BorderlessFullscreen(_) => "Borderless",
+        WindowMode::Fullscreen(_, _) => "Fullscreen",
+        WindowMode::Windowed => "Windowed",
+    }
+}
+
+#[inline]
+fn unix_secs_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 const EDIT_BENCH_WARMUP_FRAMES: usize = 60;
@@ -460,7 +2403,6 @@ fn step_edit_bench_update(
             }
 
             if runner.settled_ticks >= 3 {
-                sync.burst_load_budget = false;
                 let collider = streamer_host
                     .streamer
                     .as_ref()
@@ -753,14 +2695,6 @@ fn step_edit_bench_collect(
     }
 }
 
-fn window_mode_label(mode: bevy::window::WindowMode) -> &'static str {
-    match mode {
-        bevy::window::WindowMode::BorderlessFullscreen(_) => "Borderless",
-        bevy::window::WindowMode::Fullscreen(_, _) => "Fullscreen",
-        bevy::window::WindowMode::Windowed => "Windowed",
-    }
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "编辑基准报告汇总场景、硬件、抗锯齿与采样分组统计"
@@ -831,361 +2765,144 @@ pub(crate) fn print_edit_group(name: &str, samples: &[EditBenchSample]) {
     let cpu: Vec<f64> = samples.iter().map(|s| s.cpu_edit_ms).collect();
     let swap: Vec<f64> = samples.iter().map(|s| s.gpu_pack_swap_cpu_ms).collect();
     let ack: Vec<f64> = samples.iter().map(|s| s.render_schedule_ack_ms).collect();
-    let cpu_s = summarize(&cpu);
-    let swap_s = summarize(&swap);
-    let ack_s = summarize(&ack);
     println!("[{name}] (ops={})", samples.len());
-    println!(
-        "cpu_edit_ms            : median={:.3} | p95={:.3} | max={:.3}",
-        cpu_s.p50_ms, cpu_s.p95_ms, cpu_s.max_ms
-    );
-    println!(
-        "gpu_pack_swap_cpu_ms   : median={:.3} | p95={:.3} | max={:.3}",
-        swap_s.p50_ms, swap_s.p95_ms, swap_s.max_ms
-    );
-    println!(
-        "render_schedule_ack_ms : median={:.3} | p95={:.3} | max={:.3}",
-        ack_s.p50_ms, ack_s.p95_ms, ack_s.max_ms
-    );
-}
-
-#[inline]
-const fn moving_targets(lod_max: u8) -> (usize, f32) {
-    if lod_max > 0 {
-        (MOVING_MIN_FRAMES_LOD, MOVING_MIN_DISTANCE_LOD_M)
-    } else {
-        (MOVING_MIN_FRAMES_L0, MOVING_MIN_DISTANCE_L0_M)
+    match (summarize(&cpu), summarize(&swap), summarize(&ack)) {
+        (Some(cpu_s), Some(swap_s), Some(ack_s)) => {
+            println!(
+                "cpu_edit_ms            : median={:.3} | p95={:.3} | max={:.3}",
+                cpu_s.p50_ms, cpu_s.p95_ms, cpu_s.max_ms
+            );
+            println!(
+                "gpu_pack_swap_cpu_ms   : median={:.3} | p95={:.3} | max={:.3}",
+                swap_s.p50_ms, swap_s.p95_ms, swap_s.max_ms
+            );
+            println!(
+                "render_schedule_ack_ms : median={:.3} | p95={:.3} | max={:.3}",
+                ack_s.p50_ms, ack_s.p95_ms, ack_s.max_ms
+            );
+        }
+        _ => {
+            println!("cpu_edit_ms            : MISSING (0 samples)");
+            println!("gpu_pack_swap_cpu_ms   : MISSING (0 samples)");
+            println!("render_schedule_ack_ms : MISSING (0 samples)");
+        }
     }
-}
-
-#[inline]
-fn evaluate_moving_progress(frames: usize, distance_m: f32, lod_max: u8) -> MovingFinishState {
-    let (min_frames, min_dist) = moving_targets(lod_max);
-    if frames >= min_frames && distance_m >= min_dist {
-        MovingFinishState::Complete
-    } else if frames >= MOVING_MAX_FRAMES {
-        MovingFinishState::Incomplete
-    } else {
-        MovingFinishState::Continue
-    }
-}
-
-fn advance_bench_flight(camera: &mut Transform, speed_mps: f32, frame_ms: Option<f64>) -> f32 {
-    // 严格按真实墙钟帧耗时推进位移，禁止单帧步长截断为慢帧提供“位移减免”。
-    let dt = frame_ms.map_or(0.0, |ms| (ms.max(0.0) / 1000.0) as f32);
-    let forward = Vec3::new(0.25, 0.0, -0.968_245_8).normalize();
-    let dist = speed_mps * dt;
-    camera.translation += forward * dist;
-    dist
-}
-
-pub(crate) struct FrameSummary {
-    pub(crate) samples: usize,
-    pub(crate) mean_ms: f64,
-    pub(crate) p50_ms: f64,
-    pub(crate) p95_ms: f64,
-    pub(crate) p99_ms: f64,
-    pub(crate) max_ms: f64,
-    pub(crate) fps_p50: f64,
-    pub(crate) fps_mean: f64,
-}
-
-pub(crate) fn summarize(samples: &[f64]) -> FrameSummary {
-    if samples.is_empty() {
-        return FrameSummary {
-            samples: 0,
-            mean_ms: 0.0,
-            p50_ms: 0.0,
-            p95_ms: 0.0,
-            p99_ms: 0.0,
-            max_ms: 0.0,
-            fps_p50: 0.0,
-            fps_mean: 0.0,
-        };
-    }
-    let mut sorted = samples.to_vec();
-    sorted.sort_unstable_by(f64::total_cmp);
-    let len = sorted.len();
-    let pct = |p: usize| sorted[(len * p).div_ceil(100).saturating_sub(1)];
-    let mean_ms = sorted.iter().sum::<f64>() / len as f64;
-    let p50_ms = pct(50);
-    FrameSummary {
-        samples: len,
-        mean_ms,
-        p50_ms,
-        p95_ms: pct(95),
-        p99_ms: pct(99),
-        max_ms: sorted[len - 1],
-        fps_p50: if p50_ms > 0.0 { 1000.0 / p50_ms } else { 0.0 },
-        fps_mean: if mean_ms > 0.0 { 1000.0 / mean_ms } else { 0.0 },
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "场景基准报告需打印视距、显示配置、硬件特性与三阶段指标"
-)]
-fn print_report(
-    runner: &BenchRunner,
-    sync: &WorldSyncState,
-    view_config: ViewConfig,
-    resolution: (u32, u32),
-    window_mode: &str,
-    render_scale: RenderScale,
-    anti_aliasing: AntiAliasing,
-    depth_prepass: bool,
-    occlusion_culling: bool,
-    pbr_stats: Option<PbrAtlasStats>,
-) {
-    let stable = summarize(&runner.stable_ms);
-    let moving = summarize(&runner.moving_ms);
-    let stable_render = runner
-        .stable_render
-        .as_ref()
-        .or(runner.last_render.as_ref())
-        .expect("基准结束前必有渲染快照");
-    let render = runner.last_render.as_ref().expect("基准结束前必有渲染快照");
-    let (gpu_name, backend) = render
-        .adapter
-        .as_ref()
-        .map_or(("unknown", "unknown"), |(n, b)| (n.as_str(), b.as_str()));
-    let preprocess = match render.preprocessing_mode {
-        0 => "None",
-        1 => "PreprocessingOnly",
-        2 => "Culling",
-        _ => "Unknown",
-    };
-    let inflation = if runner.cold.input_vertices > 0 {
-        runner.cold.gpu_vertices as f64 / runner.cold.input_vertices as f64
-    } else {
-        1.0
-    };
-    let installed_during_move = sync
-        .chunks_installed_total
-        .saturating_sub(runner.moving_install_start);
-    let unloaded_during_move = sync
-        .chunks_unloaded_total
-        .saturating_sub(runner.moving_unload_start);
-
-    if runner.max_throughput {
-        println!("=== Verdantor Client GPU Benchmark [MAX-THROUGHPUT / BURST BUDGET] ===");
-        println!("budget_mode         : max-throughput (burst_load_budget=true)");
-    } else {
-        println!("=== Verdantor Client GPU Benchmark ===");
-        println!("budget_mode         : honest (interactive)");
-    }
-    println!(
-        "lod_max             : {} ({:.0} m effective)",
-        view_config.lod_max,
-        view_config.effective_radius_meters()
-    );
-    println!("lod_quality         : {}", view_config.lod_quality.label());
-    println!(
-        "radius              : {} chunks (L0 {:.0} m)",
-        view_config.radius_chunks,
-        view_config.l0_radius_meters()
-    );
-    println!(
-        "window_resolution   : {}x{} ({window_mode})",
-        resolution.0, resolution.1
-    );
-    let (render_w, render_h) = scaled_3d_size(resolution, render_scale);
-    println!(
-        "render_scale        : {}% ({render_w}x{render_h})",
-        render_scale.percent()
-    );
-    println!("anti_aliasing       : {}", anti_aliasing.label());
-    println!(
-        "depth_prepass       : {} | occlusion_culling={}",
-        depth_prepass, occlusion_culling
-    );
-    println!("gpu_adapter         : {gpu_name} ({backend})");
-    println!("pipelined_rendering : {}", runner.pipelined_rendering);
-    println!(
-        "gpu_preprocessing   : {preprocess} | multi_draw_indirect_count={}",
-        render.multi_draw_indirect_count
-    );
-    println!();
-    println!("[cold_load]");
-    println!("wall_ms             : {:.2}", runner.cold.wall_ms);
-    println!(
-        "chunks_loaded       : {} ({} uniform / {} mixed)",
-        runner.cold.loaded_chunks, runner.cold.uniform_chunks, runner.cold.mixed_chunks
-    );
-    println!("lod_active_chunks   : {:?}", runner.cold.lod_chunks);
-    println!(
-        "non_empty_meshes    : {} {:?}",
-        runner.cold.non_empty_meshes, runner.cold.lod_meshes
-    );
-    println!(
-        "vertices            : {} input -> {} gpu (inflation={inflation:.4}x)",
-        runner.cold.input_vertices, runner.cold.gpu_vertices
-    );
-    println!("triangles           : {}", runner.cold.triangles);
-    println!(
-        "voxel_memory        : {:.2} MiB ({:.4} B/voxel)",
-        runner.cold.chunk_mib, runner.cold.bytes_per_voxel
-    );
-    println!("gpu_geom_memory     : {:.2} MiB", runner.cold.gpu_geom_mib);
-    println!("cpu_mesh_cache      : {:.2} MiB", runner.cold.cpu_cache_mib);
-    if let Some(pbr) = pbr_stats {
-        println!(
-            "pbr_texture_array   : {}x{} x{} layers ({} mips, maps={}) | vram={:.2} MiB | cpu_build={:.2} ms",
-            pbr.width,
-            pbr.height,
-            pbr.layer_count,
-            pbr.mip_level_count,
-            pbr.loaded_maps,
-            pbr.vram_bytes as f64 / (1024.0 * 1024.0),
-            pbr.build_ms,
-        );
-    }
-    println!();
-    println!("[stable] (frames={})", stable.samples);
-    println!(
-        "frame_time_ms       : mean={:.3} | p50={:.3} | p95={:.3} | p99={:.3} | max={:.3}",
-        stable.mean_ms, stable.p50_ms, stable.p95_ms, stable.p99_ms, stable.max_ms
-    );
-    println!(
-        "fps                 : mean={:.1} | p50={:.1}",
-        stable.fps_mean, stable.fps_p50
-    );
-    println!(
-        "main_opaque_batches : {} (bins={}, max={})",
-        stable_render.main_opaque_batches,
-        stable_render.main_opaque_bins,
-        runner.stable_main_batches_max
-    );
-    println!(
-        "shadow_batches      : {} ({} views, max={})",
-        stable_render.shadow_batches, stable_render.shadow_views, runner.stable_shadow_batches_max
-    );
-    println!();
-    let moving_status = if runner.moving_incomplete {
-        "INCOMPLETE"
-    } else {
-        "COMPLETE"
-    };
-    println!(
-        "[moving] (status={moving_status}, frames={}, speed={:.1} m/s, distance={:.1}/{:.1} m)",
-        moving.samples, runner.speed_mps, runner.moving_distance_m, runner.moving_target_distance_m,
-    );
-    println!(
-        "frame_time_ms       : mean={:.3} | p50={:.3} | p95={:.3} | p99={:.3} | max={:.3}",
-        moving.mean_ms, moving.p50_ms, moving.p95_ms, moving.p99_ms, moving.max_ms
-    );
-    println!(
-        "fps                 : mean={:.1} | p50={:.1}",
-        moving.fps_mean, moving.fps_p50
-    );
-    println!(
-        "streamed_chunks     : installed={} | unloaded={}",
-        installed_during_move, unloaded_during_move
-    );
-    println!(
-        "moving_meshes_end   : {:?} (superseded_max={}, pending_despawn_max={})",
-        sync.lod_mesh_counts(),
-        runner.moving_superseded_max,
-        runner.moving_pending_despawn_max
-    );
-    println!(
-        "main_opaque_batches : max={} | shadow_batches max={}",
-        runner.moving_main_batches_max, runner.moving_shadow_batches_max
-    );
-    let moving_gpu_mib = render.gpu_geom_bytes as f64 / (1024.0 * 1024.0);
-    let moving_gpu_peak_mib = runner.moving_gpu_geom_max_bytes as f64 / (1024.0 * 1024.0);
-    let moving_cpu_peak_mib = runner.moving_cpu_cache_max_bytes as f64 / (1024.0 * 1024.0);
-    println!(
-        "gpu_geom_memory     : {moving_gpu_mib:.2} MiB (peak={moving_gpu_peak_mib:.2} MiB) | cpu_mesh_cache peak={moving_cpu_peak_mib:.2} MiB"
-    );
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU64;
+
+    use bevy::window::{PresentMode, WindowResolution};
+    use world::LodCoord;
+
     use super::*;
+    use crate::world_sync::RenderTelemetry;
 
-    #[test]
-    fn advance_bench_flight_uses_unclamped_wall_clock_dt() {
-        let mut tf = Transform::default();
-        assert_eq!(advance_bench_flight(&mut tf, 48.0, None), 0.0);
-        assert_eq!(tf.translation, Vec3::ZERO);
+    struct TempBenchDir(PathBuf);
 
-        // 250ms 卡顿帧不得再被 50ms 截断减免，应真实推进 48.0 * 0.25 = 12.0 m。
-        let stutter_dist = advance_bench_flight(&mut tf, 48.0, Some(250.0));
-        assert!((stutter_dist - 12.0).abs() < 1e-4);
-        assert!((tf.translation.length() - 12.0).abs() < 1e-4);
-
-        let normal_dist = advance_bench_flight(&mut tf, 48.0, Some(8.0));
-        assert!((normal_dist - 0.384).abs() < 1e-4);
-    }
-
-    #[test]
-    fn moving_progress_requires_full_target_distance_and_marks_incomplete_at_frame_cap() {
-        // LOD 模式：达到最小帧数但路程不足 128m 时必须继续，直到触及 600 帧上限标记 INCOMPLETE。
-        assert_eq!(
-            evaluate_moving_progress(MOVING_MIN_FRAMES_LOD, 110.0, 4),
-            MovingFinishState::Continue
-        );
-        assert_eq!(
-            evaluate_moving_progress(100, 140.0, 4),
-            MovingFinishState::Continue
-        );
-        assert_eq!(
-            evaluate_moving_progress(MOVING_MIN_FRAMES_LOD, MOVING_MIN_DISTANCE_LOD_M, 4),
-            MovingFinishState::Complete
-        );
-        assert_eq!(
-            evaluate_moving_progress(MOVING_MAX_FRAMES, 127.5, 4),
-            MovingFinishState::Incomplete
-        );
-        assert_eq!(
-            evaluate_moving_progress(MOVING_MAX_FRAMES, MOVING_MIN_DISTANCE_LOD_M, 4),
-            MovingFinishState::Complete
-        );
-
-        // 纯 L0 模式：目标路程 64m、最小帧数 180。
-        assert_eq!(
-            evaluate_moving_progress(MOVING_MIN_FRAMES_L0, 63.9, 0),
-            MovingFinishState::Continue
-        );
-        assert_eq!(
-            evaluate_moving_progress(MOVING_MAX_FRAMES, 63.9, 0),
-            MovingFinishState::Incomplete
-        );
-        assert_eq!(
-            evaluate_moving_progress(MOVING_MIN_FRAMES_L0, MOVING_MIN_DISTANCE_L0_M, 0),
-            MovingFinishState::Complete
-        );
-    }
-
-    #[test]
-    fn stream_step_observes_final_long_dt_camera_position_before_last_settles_complete() {
-        use std::time::Duration;
-
-        use world::LodQuality;
-
-        use crate::world_sync::RenderTelemetry;
-
-        #[derive(Resource, Default)]
-        struct StreamObserved {
-            samples: Vec<(bool, Vec3, f32, usize)>,
-        }
-
-        fn observe_in_stream(
-            runner: Res<BenchRunner>,
-            camera: Single<&Transform, With<FlyCamera>>,
-            exits: Res<Messages<AppExit>>,
-            mut observed: ResMut<StreamObserved>,
-        ) {
-            observed.samples.push((
-                runner.phase == BenchPhase::MovingMeasure,
-                camera.translation,
-                runner.moving_distance_m,
-                exits.len(),
+    impl TempBenchDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "verdantor_bench_test_{tag}_{}_{id}",
+                std::process::id()
             ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
         }
+    }
 
+    impl Drop for TempBenchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct BenchHarnessOpts {
+        config: BenchConfig,
+        focused: bool,
+        window_res: Option<(u32, u32)>,
+        pbr_stats: Option<PbrAtlasStats>,
+        visible_mesh: bool,
+        main_batches: usize,
+        with_diag: bool,
+    }
+
+    impl Default for BenchHarnessOpts {
+        fn default() -> Self {
+            let mut cfg = BenchConfig::for_profile(BenchProfile::Formal, 4, 48.0);
+            cfg.steady_secs = 2.0;
+            cfg.warmup_frames = 3;
+            cfg.expected_resolution = Some((1280, 720));
+            cfg.write_artifacts = false;
+            Self {
+                config: cfg,
+                focused: true,
+                window_res: Some((1280, 720)),
+                pbr_stats: Some(PbrAtlasStats {
+                    width: 1024,
+                    height: 1024,
+                    layer_count: 15,
+                    mip_level_count: 11,
+                    vram_bytes: 251_658_180,
+                    loaded_maps: 60,
+                    expected_maps: 60,
+                    from_pack_dir: true,
+                    build_ms: 12.0,
+                }),
+                visible_mesh: true,
+                main_batches: 1,
+                with_diag: true,
+            }
+        }
+    }
+
+    #[derive(Resource, Default)]
+    struct StreamObserved {
+        samples: Vec<(BenchPhase, Vec3, f32, usize)>,
+    }
+
+    fn observe_stream_step(
+        runner: Res<BenchRunner>,
+        camera: Single<&Transform, With<FlyCamera>>,
+        exits: Res<Messages<AppExit>>,
+        mut obs: ResMut<StreamObserved>,
+    ) {
+        obs.samples.push((
+            runner.phase,
+            camera.translation,
+            runner.lap_distance_m,
+            exits.len(),
+        ));
+    }
+
+    fn build_headless_bench_app(
+        opts: BenchHarnessOpts,
+        outcome: Arc<Mutex<Option<BenchOutcome>>>,
+    ) -> App {
         let mut app = App::new();
+        let telemetry = Arc::new(RenderTelemetry::default());
+        telemetry.clock_epoch.get_or_init(Instant::now);
+        telemetry
+            .main_opaque_batches
+            .store(opts.main_batches, Ordering::Relaxed);
+        telemetry.shadow_batches.store(4, Ordering::Relaxed);
+        telemetry
+            .gpu_ready_meshes
+            .store(usize::from(opts.visible_mesh), Ordering::Relaxed);
+        telemetry
+            .gpu_geom_bytes
+            .store(if opts.visible_mesh { 4096 } else { 0 }, Ordering::Relaxed);
+
+        let mut sync = WorldSyncState::new(opts.config.max_throughput);
+        if opts.visible_mesh {
+            sync.seed_test_installed_bytes(LodCoord::new(0, voxel::ChunkCoord::new(0, 0, 0)), 4096);
+        }
+        sync.set_active_world(None, opts.config.world_seed_requested);
+
         app.add_plugins(MinimalPlugins)
             .configure_sets(
                 Update,
@@ -1200,57 +2917,505 @@ mod tests {
                 )
                     .chain(),
             )
-            .insert_resource(WorldSyncState::new(false))
-            .insert_resource(SharedRenderTelemetry(Arc::new(RenderTelemetry::default())))
-            .insert_resource(ViewConfig {
-                radius_chunks: 8,
-                lod_max: 4,
-                lod_quality: LodQuality::Medium,
-            })
-            .insert_resource(StreamObserved::default())
-            .add_plugins(BenchPlugin {
-                pipelined_rendering: false,
-                speed_mps: 48.0,
-                max_throughput: false,
-            })
-            .add_systems(Update, observe_in_stream.in_set(ClientStep::Stream));
+            .init_resource::<ButtonInput<KeyCode>>()
+            .insert_resource(sync)
+            .insert_resource(SharedRenderTelemetry(telemetry))
+            .insert_resource(opts.config.view_config)
+            .insert_resource(CameraState::from_pose(
+                false,
+                opts.config.start_pos,
+                opts.config.start_yaw,
+                opts.config.start_pitch,
+            ))
+            .insert_resource(
+                RenderScalePresenter::new(opts.config.render_scale)
+                    .with_anti_aliasing(opts.config.anti_aliasing),
+            )
+            .insert_resource(StreamObserved::default());
 
-        let forward = Vec3::new(0.25, 0.0, -0.968_245_8).normalize();
-        app.world_mut()
-            .spawn((FlyCamera, Transform::from_translation(forward * 100.0)));
+        if let Some(pbr) = opts.pbr_stats {
+            app.insert_resource(pbr);
+        }
+        if opts.with_diag {
+            app.add_plugins(crate::diagnostics::DiagnosticsPlugin);
+        }
+
+        let cam_state = app.world().resource::<CameraState>();
+        let local_pos = cam_state.local_from_world(opts.config.start_pos);
+        app.world_mut().spawn((
+            FlyCamera,
+            DepthPrepass,
+            Projection::Perspective(PerspectiveProjection {
+                fov: std::f32::consts::FRAC_PI_4,
+                near: 0.25,
+                far: opts.config.view_config.far_clip(),
+                ..default()
+            }),
+            Transform::from_translation(local_pos),
+        ));
+
+        if let Some((w, h)) = opts.window_res {
+            app.world_mut().spawn((
+                PrimaryWindow,
+                Window {
+                    focused: opts.focused,
+                    mode: WindowMode::Windowed,
+                    present_mode: if opts.config.vsync_requested {
+                        PresentMode::AutoVsync
+                    } else {
+                        PresentMode::AutoNoVsync
+                    },
+                    resolution: WindowResolution::new(w, h).with_scale_factor_override(1.0),
+                    ..default()
+                },
+            ));
+        }
+
+        app.add_plugins(BenchPlugin {
+            config: opts.config,
+            outcome,
+        })
+        .add_systems(Update, observe_stream_step.in_set(ClientStep::Stream));
 
         {
             let mut runner = app.world_mut().resource_mut::<BenchRunner>();
-            runner.phase = BenchPhase::MovingMeasure;
-            runner.stable_ms = vec![8.0; STABLE_FRAMES];
-            runner.moving_ms = vec![8.0; MOVING_MIN_FRAMES_LOD - 1];
-            runner.moving_distance_m = 100.0;
-            // 模拟最后一帧发生 1.0 s 卡顿：48 m/s * 1.0 s = +48 m -> 148 m >= 128 m。
-            runner.last_frame_at = Some(Instant::now() - Duration::from_millis(1000));
+            runner.test_clock_ns = Some(0);
+            runner.test_assume_settled = opts.visible_mesh;
+        }
+        app
+    }
+
+    fn step_app_with_dt(app: &mut App, dt_ns: u64) {
+        {
+            let mut runner = app.world_mut().resource_mut::<BenchRunner>();
+            let cur = runner.test_clock_ns.unwrap_or(0);
+            runner.test_clock_ns = Some(cur + dt_ns);
+        }
+        app.update();
+    }
+
+    fn run_until_done(app: &mut App, dt_ns: u64, max_steps: usize) -> usize {
+        let mut steps = 0;
+        let mut prev_phase = app.world().resource::<BenchRunner>().phase;
+        while app.world().resource::<BenchRunner>().phase != BenchPhase::Done && steps < max_steps {
+            step_app_with_dt(app, dt_ns);
+            steps += 1;
+            let phase = app.world().resource::<BenchRunner>().phase;
+            if phase != prev_phase {
+                prev_phase = phase;
+            }
+        }
+        steps
+    }
+
+    #[test]
+    fn summarize_returns_none_on_empty_and_exact_percentiles_on_non_empty() {
+        assert!(summarize(&[]).is_none());
+        let data: Vec<f64> = (1..=100).map(|i| i as f64).collect();
+        let s = summarize(&data).expect("non-empty summary");
+        assert_eq!(s.samples, 100);
+        assert!((s.p50_ms - 50.0).abs() < 1e-9);
+        assert!((s.p95_ms - 95.0).abs() < 1e-9);
+        assert!((s.p99_ms - 99.0).abs() < 1e-9);
+        assert!((s.max_ms - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn advance_bench_flight_uses_unclamped_wall_clock_dt() {
+        let mut tf = Transform::default();
+        assert_eq!(advance_bench_flight(&mut tf, 48.0, None), 0.0);
+        assert_eq!(tf.translation, Vec3::ZERO);
+
+        let stutter_dist = advance_bench_flight(&mut tf, 48.0, Some(250.0));
+        assert!((stutter_dist - 12.0).abs() < 1e-4);
+        assert!((tf.translation.length() - 12.0).abs() < 1e-4);
+
+        let normal_dist = advance_bench_flight(&mut tf, 48.0, Some(8.0));
+        assert!((normal_dist - 0.384).abs() < 1e-4);
+    }
+
+    #[test]
+    fn equivalent_stepping_across_60_225_240_300_fps_and_1s_stall_isolates_phases_and_matches_csv()
+    {
+        let dir = TempBenchDir::new("fps_equiv");
+
+        for fps in [60_u64, 225, 240, 300] {
+            let dt_ns = 1_000_000_000 / fps;
+            let report_path = dir.0.join(format!("bench_{fps}fps.toml"));
+            let outcome = Arc::new(Mutex::new(None));
+            let mut opts = BenchHarnessOpts::default();
+            opts.config.steady_secs = 2.0;
+            opts.config.min_formal_samples = 100;
+            opts.config.write_artifacts = true;
+            opts.config.output_path = Some(report_path.clone());
+
+            let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+
+            // 模拟预热期发生 5 次安装、2 次卸载，必须严格隔离不得渗入稳态或移动段。
+            let mut injected_warmup = false;
+            let mut injected_steady = false;
+            let mut injected_moving = false;
+            for _ in 0..3_000 {
+                let phase = app.world().resource::<BenchRunner>().phase;
+                if phase == BenchPhase::Done {
+                    break;
+                }
+                if phase == BenchPhase::StableWarmup && !injected_warmup {
+                    let mut sync = app.world_mut().resource_mut::<WorldSyncState>();
+                    sync.chunks_installed_total += 5;
+                    sync.chunks_unloaded_total += 2;
+                    injected_warmup = true;
+                } else if phase == BenchPhase::StableMeasure && !injected_steady {
+                    let mut sync = app.world_mut().resource_mut::<WorldSyncState>();
+                    sync.chunks_installed_total += 3;
+                    sync.chunks_unloaded_total += 1;
+                    injected_steady = true;
+                } else if phase == BenchPhase::MovingMeasure && !injected_moving {
+                    let mut sync = app.world_mut().resource_mut::<WorldSyncState>();
+                    sync.chunks_installed_total += 17;
+                    sync.chunks_unloaded_total += 9;
+                    injected_moving = true;
+                }
+                step_app_with_dt(&mut app, dt_ns);
+            }
+
+            let out = outcome.lock().unwrap().take().expect("bench outcome");
+            assert!(out.is_valid, "{fps} FPS formal run must be valid");
+            assert!(out.exit_success);
+            let csv_path = out.raw_samples_path.expect("csv path");
+
+            let toml_text = fs::read_to_string(&report_path).unwrap();
+            let parsed: toml::Value = toml::from_str(&toml_text).unwrap();
+            assert_eq!(parsed["validity"]["is_valid"].as_bool(), Some(true));
+            assert_eq!(parsed["steady"]["chunks_installed"].as_integer(), Some(3));
+            assert_eq!(parsed["steady"]["chunks_unloaded"].as_integer(), Some(1));
+            assert_eq!(
+                parsed["moving"]["base"]["chunks_installed"].as_integer(),
+                Some(17)
+            );
+            assert_eq!(
+                parsed["moving"]["base"]["chunks_unloaded"].as_integer(),
+                Some(9)
+            );
+            assert_eq!(parsed["moving"]["laps_completed"].as_integer(), Some(1));
+            let lap_dist = parsed["moving"]["actual_lap_distance_m"]
+                .as_float()
+                .unwrap();
+            assert!(
+                (128.0..129.0).contains(&lap_dist),
+                "{fps} FPS must finish exact 128m route, got {lap_dist}"
+            );
+
+            // 验证官方起点未被预热改变。
+            let mpose = parsed["manifest"]["effective"]["moving_start_pose"]
+                .as_array()
+                .unwrap();
+            assert!(
+                (mpose[0].as_float().unwrap() - f64::from(CameraState::DEFAULT_SPAWN_POS[0])).abs()
+                    < 1e-4
+            );
+
+            // 从原始 CSV 复算稳态和移动分位数与 TOML 严格一致。
+            let csv_text = fs::read_to_string(&csv_path).unwrap();
+            let mut steady_csv = Vec::new();
+            let mut moving_csv = Vec::new();
+            for line in csv_text.lines().skip(1) {
+                let cols: Vec<&str> = line.split(',').collect();
+                let dt: f64 = cols[5].parse().unwrap();
+                match cols[0] {
+                    "steady" => steady_csv.push(dt),
+                    "moving" => moving_csv.push(dt),
+                    other => panic!("unexpected phase in csv: {other}"),
+                }
+            }
+            let s_sum = summarize(&steady_csv).unwrap();
+            let m_sum = summarize(&moving_csv).unwrap();
+            assert!(
+                (parsed["steady"]["frame_time_ms"]["p99_ms"]
+                    .as_float()
+                    .unwrap()
+                    - s_sum.p99_ms)
+                    .abs()
+                    < 1e-4
+            );
+            assert!(
+                (parsed["moving"]["base"]["frame_time_ms"]["p99_ms"]
+                    .as_float()
+                    .unwrap()
+                    - m_sum.p99_ms)
+                    .abs()
+                    < 1e-4
+            );
         }
 
-        app.update();
-
-        let observed = app.world().resource::<StreamObserved>();
-        assert_eq!(observed.samples.len(), 1);
-        let (was_measuring, stream_pos, stream_dist, stream_exit_count) = observed.samples[0];
-        assert!(was_measuring, "Stream 阶段必须在 Last 结算退出前执行");
+        // 终点前（100m 处）注入 1.0 秒停顿：48 m/s * 1.0s = +48m -> 148m (overshoot ~20m)。
+        let stall_report = dir.0.join("bench_1s_stall.toml");
+        let outcome = Arc::new(Mutex::new(None));
+        let mut opts = BenchHarnessOpts::default();
+        opts.config.steady_secs = 1.0;
+        opts.config.min_formal_samples = 10;
+        opts.config.write_artifacts = true;
+        opts.config.output_path = Some(stall_report.clone());
+        let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+        let dt_60 = 16_666_667_u64;
+        let mut stalled = false;
+        for _ in 0..1_000 {
+            let (phase, dist) = {
+                let r = app.world().resource::<BenchRunner>();
+                (r.phase, r.lap_distance_m)
+            };
+            if phase == BenchPhase::Done {
+                break;
+            }
+            if phase == BenchPhase::MovingMeasure && !stalled && dist >= 100.0 {
+                stalled = true;
+                step_app_with_dt(&mut app, 1_000_000_000);
+            } else {
+                step_app_with_dt(&mut app, dt_60);
+            }
+        }
+        assert!(stalled);
+        let out = outcome.lock().unwrap().take().expect("stall outcome");
+        assert!(out.is_valid);
+        let toml_text = fs::read_to_string(&stall_report).unwrap();
+        let parsed: toml::Value = toml::from_str(&toml_text).unwrap();
+        let actual_dist = parsed["moving"]["actual_lap_distance_m"]
+            .as_float()
+            .unwrap();
+        let overshoot = parsed["moving"]["last_lap_overshoot_m"].as_float().unwrap();
+        assert!(actual_dist >= 147.9 && overshoot >= 19.9);
         assert_eq!(
-            stream_exit_count, 0,
-            "Stream 阶段尚未进入 Last，不得提前发出 AppExit"
+            parsed["moving"]["base"]["severe_long_frames"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
         );
-        assert!(
-            stream_pos.length() >= 148.0 - 0.1 && stream_dist >= 148.0 - 0.1,
-            "Stream 必须观测到包含最终长帧步长后的相机位移: pos_len={}, dist={}",
-            stream_pos.length(),
-            stream_dist
-        );
+        // ClientStep::Stream 必须在 Last 结算 Done 之前观测到包含 1s 长帧后的位置。
+        let obs = &app.world().resource::<StreamObserved>().samples;
+        let last_moving_stream = obs
+            .iter()
+            .rev()
+            .find(|(p, _, _, _)| *p == BenchPhase::MovingMeasure)
+            .expect("moving stream sample");
+        assert!(last_moving_stream.2 >= 147.9);
+        assert_eq!(last_moving_stream.3, 0);
+    }
 
-        let runner = app.world().resource::<BenchRunner>();
-        assert!(runner.phase == BenchPhase::Done);
-        assert!(!runner.moving_incomplete);
-        assert_eq!(runner.moving_ms.len(), MOVING_MIN_FRAMES_LOD);
-        assert!(runner.moving_distance_m >= 148.0 - 0.1);
-        assert_eq!(app.world().resource::<Messages<AppExit>>().len(), 1);
+    #[test]
+    fn formal_repeats_complete_identical_lap_when_samples_insufficient_and_marks_insufficient_if_exhausted()
+     {
+        // 高速 128 m/s @ 60 FPS -> 每圈 ~60 样本 < 100，应自动重复完整路线第 2 圈达到 >= 100 样本。
+        let outcome = Arc::new(Mutex::new(None));
+        let mut opts = BenchHarnessOpts::default();
+        opts.config.speed_mps = 128.0;
+        opts.config.steady_secs = 0.5;
+        opts.config.min_formal_samples = 100;
+        let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+        run_until_done(&mut app, 16_666_667, 1_500);
+        let out = outcome.lock().unwrap().take().unwrap();
+        assert!(out.is_valid);
+        let r = app.world().resource::<BenchRunner>();
+        assert_eq!(r.laps_completed, 2);
+        assert!(r.moving.ms.len() >= 100);
+
+        // 极端高速 400 m/s @ 30 FPS -> 每圈 ~10 样本，跑满 4 圈仍 < 100，应显式标为 insufficient_samples 失败。
+        let outcome2 = Arc::new(Mutex::new(None));
+        let mut opts2 = BenchHarnessOpts::default();
+        opts2.config.speed_mps = 400.0;
+        opts2.config.steady_secs = 0.5;
+        opts2.config.min_formal_samples = 100;
+        let mut app2 = build_headless_bench_app(opts2, Arc::clone(&outcome2));
+        run_until_done(&mut app2, 33_333_333, 1_500);
+        let out2 = outcome2.lock().unwrap().take().unwrap();
+        assert!(!out2.is_valid);
+        assert!(!out2.exit_success);
+        assert!(
+            out2.failure_codes
+                .contains(&"insufficient_samples".to_owned())
+        );
+        assert_eq!(
+            app2.world().resource::<BenchRunner>().laps_completed,
+            FORMAL_MAX_LAPS
+        );
+    }
+
+    #[test]
+    fn formal_rejects_all_seven_failure_modes_while_preserving_partial_artifacts() {
+        let dir = TempBenchDir::new("failures");
+
+        // 1. empty_samples + early_exit (在 StableWarmup 期间触发 WindowCloseRequested)
+        {
+            let report_path = dir.0.join("empty_early.toml");
+            let outcome = Arc::new(Mutex::new(None));
+            let mut opts = BenchHarnessOpts::default();
+            opts.config.warmup_frames = 10;
+            opts.config.write_artifacts = true;
+            opts.config.output_path = Some(report_path.clone());
+            let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+            for _ in 0..5 {
+                step_app_with_dt(&mut app, 16_666_667);
+            }
+            let win_entity = app
+                .world_mut()
+                .query_filtered::<Entity, With<PrimaryWindow>>()
+                .single(app.world())
+                .unwrap();
+            app.world_mut()
+                .write_message(WindowCloseRequested { window: win_entity });
+            step_app_with_dt(&mut app, 16_666_667);
+            let out = outcome.lock().unwrap().take().unwrap();
+            assert!(!out.is_valid);
+            assert!(!out.exit_success);
+            assert_eq!(out.termination, TerminationStatus::EarlyExit);
+            assert!(out.failure_codes.contains(&"early_exit".to_owned()));
+            assert!(out.failure_codes.contains(&"empty_samples".to_owned()));
+            let toml_text = fs::read_to_string(&report_path).unwrap();
+            let parsed: toml::Value = toml::from_str(&toml_text).unwrap();
+            assert!(parsed["steady"].get("frame_time_ms").is_none());
+            assert!(parsed["steady"].get("avg_fps").is_none());
+        }
+
+        // 2. lost_focus
+        {
+            let outcome = Arc::new(Mutex::new(None));
+            let mut opts = BenchHarnessOpts {
+                focused: false,
+                ..Default::default()
+            };
+            opts.config.steady_secs = 0.5;
+            opts.config.min_formal_samples = 10;
+            let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+            run_until_done(&mut app, 16_666_667, 1_000);
+            let out = outcome.lock().unwrap().take().unwrap();
+            assert!(!out.is_valid);
+            assert!(!out.exit_success);
+            assert!(out.failure_codes.contains(&"lost_focus".to_owned()));
+        }
+
+        // 3. asset_fallback
+        {
+            let outcome = Arc::new(Mutex::new(None));
+            let mut opts = BenchHarnessOpts::default();
+            opts.config.steady_secs = 0.5;
+            opts.config.min_formal_samples = 10;
+            opts.pbr_stats = Some(PbrAtlasStats {
+                width: 1,
+                height: 1,
+                layer_count: 1,
+                mip_level_count: 1,
+                vram_bytes: 12,
+                loaded_maps: 0,
+                expected_maps: 60,
+                from_pack_dir: true,
+                build_ms: 0.1,
+            });
+            let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+            run_until_done(&mut app, 16_666_667, 1_000);
+            let out = outcome.lock().unwrap().take().unwrap();
+            assert!(!out.is_valid);
+            assert!(!out.exit_success);
+            assert!(out.failure_codes.contains(&"asset_fallback".to_owned()));
+        }
+
+        // 4. resolution_mismatch
+        {
+            let outcome = Arc::new(Mutex::new(None));
+            let mut opts = BenchHarnessOpts::default();
+            opts.config.steady_secs = 0.5;
+            opts.config.min_formal_samples = 10;
+            opts.config.expected_resolution = Some((2560, 1440));
+            opts.window_res = Some((1280, 720));
+            let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+            run_until_done(&mut app, 16_666_667, 1_000);
+            let out = outcome.lock().unwrap().take().unwrap();
+            assert!(!out.is_valid);
+            assert!(!out.exit_success);
+            assert!(
+                out.failure_codes
+                    .contains(&"resolution_mismatch".to_owned())
+            );
+        }
+
+        // 5. controlled_timeout
+        {
+            let report_path = dir.0.join("timeout.toml");
+            let outcome = Arc::new(Mutex::new(None));
+            let mut opts = BenchHarnessOpts::default();
+            opts.config.steady_secs = 0.5;
+            opts.config.timeout_secs = 1.5;
+            opts.config.write_artifacts = true;
+            opts.config.output_path = Some(report_path.clone());
+            let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+            run_until_done(&mut app, 16_666_667, 500);
+            let out = outcome.lock().unwrap().take().unwrap();
+            assert!(!out.is_valid);
+            assert!(!out.exit_success);
+            assert_eq!(out.termination, TerminationStatus::ControlledTimeout);
+            assert!(out.failure_codes.contains(&"controlled_timeout".to_owned()));
+            assert!(report_path.is_file());
+        }
+
+        // 6. early_exit via AppExit message during MovingMeasure
+        {
+            let report_path = dir.0.join("app_exit_early.toml");
+            let outcome = Arc::new(Mutex::new(None));
+            let mut opts = BenchHarnessOpts::default();
+            opts.config.steady_secs = 0.2;
+            opts.config.write_artifacts = true;
+            opts.config.output_path = Some(report_path.clone());
+            let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+            for _ in 0..200 {
+                if app.world().resource::<BenchRunner>().phase == BenchPhase::MovingMeasure {
+                    break;
+                }
+                step_app_with_dt(&mut app, 16_666_667);
+            }
+            app.world_mut().write_message(AppExit::Success);
+            step_app_with_dt(&mut app, 16_666_667);
+            let out = outcome.lock().unwrap().take().unwrap();
+            assert!(!out.is_valid);
+            assert!(!out.exit_success);
+            assert_eq!(out.termination, TerminationStatus::EarlyExit);
+            assert!(report_path.is_file());
+        }
+
+        // 7. correctness_failure (无任何可见网格 / 渲染批次=0，触发超时或提前结束)
+        {
+            let outcome = Arc::new(Mutex::new(None));
+            let mut opts = BenchHarnessOpts {
+                visible_mesh: false,
+                main_batches: 0,
+                ..Default::default()
+            };
+            opts.config.timeout_secs = 0.3;
+            let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+            run_until_done(&mut app, 16_666_667, 100);
+            let out = outcome.lock().unwrap().take().unwrap();
+            assert!(!out.is_valid);
+            assert!(!out.exit_success);
+            assert!(
+                out.failure_codes
+                    .contains(&"correctness_failure".to_owned())
+            );
+        }
+
+        // Quick 档清楚标明非正式验收适用范围。
+        {
+            let outcome = Arc::new(Mutex::new(None));
+            let mut opts = BenchHarnessOpts::default();
+            opts.config.profile = BenchProfile::Quick;
+            opts.config.steady_secs = 0.2;
+            opts.config.min_formal_samples = 0;
+            let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+            run_until_done(&mut app, 16_666_667, 500);
+            let out = outcome.lock().unwrap().take().unwrap();
+            assert!(out.exit_success);
+            assert!(
+                BenchProfile::Quick
+                    .scope_note()
+                    .contains("NOT valid for formal acceptance")
+            );
+        }
     }
 }
