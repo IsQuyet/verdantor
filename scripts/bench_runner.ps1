@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Verdantor 固定路线基准外层运行器：注入 Git/产物身份、强制墙钟超时检测并校验产物落盘。
+    Verdantor 固定路线基准外层运行器：注入 Git/产物身份、强制墙钟超时检测并回读校验产物。
 #>
 param(
     [ValidateSet("quick", "formal")]
@@ -24,6 +24,31 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+function Write-ErrLine([string]$Msg) {
+    [Console]::Error.WriteLine("[bench_runner] ERROR: $Msg")
+}
+
+$forbiddenExtra = @(
+    "--bench-scene",
+    "--bench-edit",
+    "--bench-persist",
+    "--bench-profile",
+    "--bench-out",
+    "--bench-git-commit",
+    "--bench-git-dirty",
+    "--bench-artifact-id",
+    "--bench-runner-id"
+)
+foreach ($arg in $ExtraArgs) {
+    $trimmed = "$arg".Trim()
+    foreach ($forbid in $forbiddenExtra) {
+        if ($trimmed -eq $forbid -or $trimmed.StartsWith("$forbid=")) {
+            Write-ErrLine "Conflicting flag '$trimmed' is not allowed in -ExtraArgs; use runner parameters instead."
+            exit 2
+        }
+    }
+}
+
 if ($TimeoutSecs -le 0) {
     $TimeoutSecs = if ($Profile -eq "formal") { 150.0 } else { 75.0 }
 }
@@ -34,28 +59,22 @@ if ([string]::IsNullOrWhiteSpace($Binary)) {
 }
 
 if (-not (Test-Path $Binary)) {
-    Write-Error "Benchmark binary not found: $Binary (build release first or pass -Binary)"
+    Write-ErrLine "Benchmark binary not found: $Binary (build release first or pass -Binary)"
     exit 2
 }
 
 $resolvedBin = (Resolve-Path $Binary).Path
-$artifactHash = (Get-FileHash -Path $resolvedBin -Algorithm SHA256).Hash.ToLowerInvariant()
+$sha = [System.Security.Cryptography.SHA256]::Create()
+$fs = [System.IO.File]::OpenRead($resolvedBin)
+try {
+    $hashBytes = $sha.ComputeHash($fs)
+} finally {
+    $fs.Dispose()
+    $sha.Dispose()
+}
+$artifactHash = ([System.BitConverter]::ToString($hashBytes) -replace "-", "").ToLowerInvariant()
 $binInfo = Get-Item $resolvedBin
 $artifactId = "sha256:${artifactHash}:bytes=$($binInfo.Length)"
-
-$gitCommit = (& git rev-parse HEAD 2>$null)
-if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($gitCommit)) {
-    $gitCommit = "unknown"
-} else {
-    $gitCommit = $gitCommit.Trim()
-}
-
-$gitStatus = (& git status --porcelain 2>$null)
-$gitDirty = if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($gitStatus -join ""))) {
-    "true"
-} else {
-    "false"
-}
 
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 $stamp = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
@@ -66,11 +85,22 @@ $argList = @(
     "--bench-scene",
     "--bench-profile", $Profile,
     "--bench-out", $reportPath,
-    "--bench-git-commit", $gitCommit,
-    "--bench-git-dirty", $gitDirty,
     "--bench-artifact-id", $artifactId,
     "--bench-runner-id", "$env:COMPUTERNAME"
 )
+
+$gitCommitRaw = (& git rev-parse HEAD 2>$null)
+$gitCommitCode = $LASTEXITCODE
+if ($gitCommitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($gitCommitRaw)) {
+    $argList += @("--bench-git-commit", $gitCommitRaw.Trim())
+}
+
+$gitStatusRaw = (& git status --porcelain 2>$null)
+$gitStatusCode = $LASTEXITCODE
+if ($gitStatusCode -eq 0) {
+    $isDirty = if ([string]::IsNullOrWhiteSpace(($gitStatusRaw -join ""))) { "false" } else { "true" }
+    $argList += @("--bench-git-dirty", $isDirty)
+}
 
 if (-not [string]::IsNullOrWhiteSpace($Resolution)) {
     $argList += @("--resolution", $Resolution)
@@ -90,26 +120,22 @@ $psi.FileName = $resolvedBin
 $psi.UseShellExecute = $false
 $psi.RedirectStandardOutput = $false
 $psi.RedirectStandardError = $false
-foreach ($a in $argList) {
-    $escaped = if ($a -match '[\s"]') { '"' + ($a -replace '"', '\"') + '"' } else { $a }
-    if ($psi.Arguments) {
-        $psi.Arguments += " $escaped"
-    } else {
-        $psi.Arguments = $escaped
-    }
+$escapedArgs = foreach ($a in $argList) {
+    if ($a -match '[\s"]') { '"' + ($a -replace '"', '\"') + '"' } else { $a }
 }
+$psi.Arguments = ($escapedArgs -join " ")
 
 $proc = New-Object System.Diagnostics.Process
 $proc.StartInfo = $psi
 if (-not $proc.Start()) {
-    Write-Error "Failed to start benchmark process: $resolvedBin"
+    Write-ErrLine "Failed to start benchmark process: $resolvedBin"
     exit 3
 }
 
 $timeoutMs = [int][Math]::Ceiling($TimeoutSecs * 1000.0)
 $finished = $proc.WaitForExit($timeoutMs)
 if (-not $finished) {
-    Write-Error "Benchmark process hung past outer wall-clock timeout (${TimeoutSecs}s); killing PID $($proc.Id)"
+    Write-ErrLine "Benchmark process hung past outer wall-clock timeout (${TimeoutSecs}s); killing PID $($proc.Id)"
     try {
         & taskkill /PID $proc.Id /T /F 2>$null | Out-Null
     } catch {}
@@ -119,12 +145,25 @@ if (-not $finished) {
 $childExit = $proc.ExitCode
 
 if (-not (Test-Path $reportPath) -or (Get-Item $reportPath).Length -eq 0) {
-    Write-Error "Missing or empty benchmark report artifact: $reportPath (child_exit=$childExit)"
+    Write-ErrLine "Missing or empty benchmark report artifact: $reportPath (child_exit=$childExit)"
     exit $(if ($childExit -ne 0) { $childExit } else { 4 })
 }
 if (-not (Test-Path $csvPath) -or (Get-Item $csvPath).Length -eq 0) {
-    Write-Error "Missing or empty raw samples artifact: $csvPath (child_exit=$childExit)"
+    Write-ErrLine "Missing or empty raw samples artifact: $csvPath (child_exit=$childExit)"
     exit $(if ($childExit -ne 0) { $childExit } else { 5 })
+}
+
+$tomlContent = Get-Content -Path $reportPath -Raw
+if ($tomlContent -notmatch "(?m)^profile\s*=\s*""$Profile""\s*$") {
+    Write-ErrLine "Artifact profile mismatch in $reportPath (expected profile=""$Profile"")"
+    exit $(if ($childExit -ne 0) { $childExit } else { 6 })
+}
+if ($Profile -eq "formal" -and $childExit -eq 0) {
+    if ($tomlContent -notmatch "(?m)^is_valid\s*=\s*true\s*$" -or
+        $tomlContent -notmatch "(?m)^formal_acceptance_eligible\s*=\s*true\s*$") {
+        Write-ErrLine "Formal artifact $reportPath failed validity/acceptance check despite child_exit=0"
+        exit 7
+    }
 }
 
 Write-Host "[bench_runner] exit=$childExit report=$reportPath raw_csv=$csvPath"
