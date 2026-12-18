@@ -221,7 +221,7 @@ pub struct MaterialGpuParams {
     pub base_color_roughness: Vec4,
     /// 世界空间贴图平铺密度（repeats / meter）
     pub uv_scale: f32,
-    /// 对应 `Texture2DArray` 层索引（0 = 中性回退层）
+    /// 对应 `Texture2DArray` 层索引（仅 `map_flags != 0` 时由着色器采样）
     pub texture_layer: u32,
     /// 贴图通道掩码（bit0=albedo, bit1=normal, bit2=roughness, bit3=ao）
     pub map_flags: u32,
