@@ -446,6 +446,7 @@ const fn chunk_casts_shadow(has_skylight: bool) -> bool {
 struct PendingDespawn {
     entity: Entity,
     mesh: Handle<Mesh>,
+    gpu_bytes: usize,
 }
 
 struct PackDone {
@@ -502,7 +503,7 @@ pub struct WorldSyncState {
     pub total_input_vertices: usize,
     pub total_output_vertices: usize,
     pub total_triangles: usize,
-    total_gpu_bytes: usize,
+    resident_gpu_bytes: usize,
     pub chunks_installed_total: u64,
     pub chunks_unloaded_total: u64,
     pub gpu_lru_restores_total: u64,
@@ -641,7 +642,7 @@ impl WorldSyncState {
             total_input_vertices: 0,
             total_output_vertices: 0,
             total_triangles: 0,
-            total_gpu_bytes: 0,
+            resident_gpu_bytes: 0,
             chunks_installed_total: 0,
             chunks_unloaded_total: 0,
             gpu_lru_restores_total: 0,
@@ -709,11 +710,11 @@ impl WorldSyncState {
         self.last_stats.mesh_cache_bytes
     }
 
-    /// O(1) 返回全部驻留地形网格的 GPU 几何字节数（`installed` + `superseded` + `gpu_lru`）。
+    /// O(1) 返回全部存活 `TerrainChunk` 实体的 GPU 几何字节数（随 ECS spawn / 热替换 / despawn 严格守恒）。
     #[inline]
     #[must_use]
     pub fn resident_gpu_bytes(&self) -> usize {
-        self.total_gpu_bytes + self.gpu_lru.total_bytes
+        self.resident_gpu_bytes
     }
 
     #[cfg(test)]
@@ -731,7 +732,7 @@ impl WorldSyncState {
                 casts_shadow: true,
             },
         );
-        self.total_gpu_bytes += gpu_bytes;
+        self.resident_gpu_bytes += gpu_bytes;
         self.installed_by_level[coord.level as usize] += 1;
     }
 
@@ -801,7 +802,7 @@ impl WorldSyncState {
         self.total_input_vertices = 0;
         self.total_output_vertices = 0;
         self.total_triangles = 0;
-        self.total_gpu_bytes = 0;
+        self.resident_gpu_bytes = 0;
         self.chunks_installed_total = 0;
         self.chunks_unloaded_total = 0;
         self.gpu_lru_restores_total = 0;
@@ -1344,6 +1345,7 @@ impl WorldSyncState {
     ) {
         if let Some(old) = self.gpu_lru.remove(coord) {
             commands.entity(old.entity).despawn();
+            self.resident_gpu_bytes -= old.gpu_bytes;
             meshes.remove(&old.mesh);
         }
     }
@@ -1391,6 +1393,7 @@ impl WorldSyncState {
                 break;
             };
             commands.entity(old.entity).despawn();
+            self.resident_gpu_bytes -= old.gpu_bytes;
             meshes.remove(&old.mesh);
             despawned += 1;
         }
@@ -1598,6 +1601,7 @@ impl WorldSyncState {
         let entity = entity_cmds.id();
 
         self.add_installed_stats(level, &packed.stats);
+        self.resident_gpu_bytes += packed.stats.gpu_bytes;
         self.chunks_installed_total += 1;
 
         self.installed.insert(
@@ -1619,7 +1623,6 @@ impl WorldSyncState {
         self.total_input_vertices += stats.input_vertices;
         self.total_output_vertices += stats.output_vertices;
         self.total_triangles += stats.triangle_count;
-        self.total_gpu_bytes += stats.gpu_bytes;
         self.installed_by_level[level as usize] += 1;
     }
 
@@ -1627,7 +1630,6 @@ impl WorldSyncState {
         self.total_input_vertices += chunk.input_vertices;
         self.total_output_vertices += chunk.output_vertices;
         self.total_triangles += chunk.triangles;
-        self.total_gpu_bytes += chunk.gpu_bytes;
         self.installed_by_level[level as usize] += 1;
     }
 
@@ -1793,6 +1795,7 @@ impl WorldSyncState {
                 } else {
                     self.subtract_installed_stats(s, &old);
                     commands.entity(old.entity).despawn();
+                    self.resident_gpu_bytes -= old.gpu_bytes;
                     self.pending_mesh_drops.push_back(old.mesh);
                 }
             }
@@ -1829,6 +1832,8 @@ impl WorldSyncState {
                 prev.casts_shadow = casts_shadow;
             }
             self.add_installed_stats(coord.level, &packed.stats);
+            self.resident_gpu_bytes =
+                self.resident_gpu_bytes - prev.gpu_bytes + packed.stats.gpu_bytes;
             prev.mesh = handle;
             prev.source_geom = source_geom;
             prev.input_vertices = packed.stats.input_vertices;
@@ -1864,7 +1869,6 @@ impl WorldSyncState {
         self.total_input_vertices -= prev.input_vertices;
         self.total_output_vertices -= prev.output_vertices;
         self.total_triangles -= prev.triangles;
-        self.total_gpu_bytes -= prev.gpu_bytes;
         self.installed_by_level[coord.level as usize] -= 1;
     }
 
@@ -1877,6 +1881,7 @@ impl WorldSyncState {
         self.pending_despawn.push_back(PendingDespawn {
             entity: prev.entity,
             mesh: prev.mesh,
+            gpu_bytes: prev.gpu_bytes,
         });
     }
 
@@ -1889,6 +1894,7 @@ impl WorldSyncState {
     ) {
         self.subtract_installed_stats(coord, &prev);
         commands.entity(prev.entity).despawn();
+        self.resident_gpu_bytes -= prev.gpu_bytes;
         meshes.remove(&prev.mesh);
     }
 
@@ -3261,5 +3267,104 @@ mod tests {
                 .meshes
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn resident_gpu_bytes_conserves_across_restored_and_pending_despawn_backlog() {
+        use crate::mesh_pack::mesh_gpu_bytes;
+
+        let live_ecs_bytes = |world: &mut World| -> usize {
+            let mut q = world.query_filtered::<&Mesh3d, With<TerrainChunk>>();
+            let mesh_ids: Vec<_> = q.iter(world).map(|m| m.0.id()).collect();
+            let meshes = world.resource::<Assets<Mesh>>();
+            mesh_ids
+                .into_iter()
+                .map(|id| mesh_gpu_bytes(meshes.get(id).expect("live mesh asset")))
+                .sum()
+        };
+
+        let mut world = World::new();
+        world.insert_resource(Assets::<Mesh>::default());
+        let mat = SharedTerrainMaterial(Handle::default());
+        let mut sync = WorldSyncState::new(false);
+        let mut scratch = MeshPackScratch::default();
+
+        // 1. 安装 4 个带 Arc 的区块并卸载入 gpu_lru，再同时命中返回使其跨帧滞留于 pending_install(Restored)。
+        let arcs: Vec<_> = (0..4).map(|_| sample_geometry()).collect();
+        for (i, arc) in arcs.iter().enumerate() {
+            let coord = LodCoord::new(1, ChunkCoord::new(i as i64, 0, 0));
+            let packed = pack_terrain_mesh(arc, &mut scratch).unwrap();
+            sync.insert_in_flight_pack(coord, (i + 1) as u64);
+            sync.apply_pack_done(PackDone {
+                coord,
+                ticket: (i + 1) as u64,
+                packed: Some(packed),
+                source_geom: Arc::downgrade(arc),
+            });
+        }
+        // 单帧预算 3 个：先分 2 帧安装全部 4 个。
+        step_ecs(&mut world, &mut sync, &mat);
+        assert_eq!(sync.resident_gpu_bytes(), live_ecs_bytes(&mut world));
+        step_ecs(&mut world, &mut sync, &mat);
+        assert_eq!(sync.resident_gpu_bytes(), live_ecs_bytes(&mut world));
+        assert_eq!(sync.installed.len(), 4);
+
+        for i in 0..4 {
+            sync.apply_world_event(WorldEvent::MeshUnloaded(LodCoord::new(
+                1,
+                ChunkCoord::new(i, 0, 0),
+            )));
+        }
+        step_ecs(&mut world, &mut sync, &mat);
+        assert_eq!(sync.gpu_lru.entries.len(), 4);
+        assert_eq!(sync.resident_gpu_bytes(), live_ecs_bytes(&mut world));
+
+        for (i, arc) in arcs.iter().enumerate() {
+            sync.apply_world_event(WorldEvent::MeshReady {
+                coord: LodCoord::new(1, ChunkCoord::new(i as i64, 0, 0)),
+                geometry: Arc::clone(arc),
+            });
+        }
+        assert_eq!(sync.pending_install.len(), 4);
+        // 预算 3 个 -> 第 1 帧恢复 3 个，剩 1 个 Restored 跨帧滞留于 pending_install。
+        step_ecs(&mut world, &mut sync, &mat);
+        assert_eq!(sync.pending_install.len(), 1);
+        assert_eq!(sync.resident_gpu_bytes(), live_ecs_bytes(&mut world));
+        step_ecs(&mut world, &mut sync, &mat);
+        assert!(sync.pending_install.is_empty());
+        assert_eq!(sync.resident_gpu_bytes(), live_ecs_bytes(&mut world));
+
+        // 2. 安装 15 个无弱引用快并全部卸载，制造 >12 个 pending_despawn 跨帧积压。
+        for i in 0..15 {
+            let coord = LodCoord::l0(ChunkCoord::new(i, 0, 1));
+            sync.insert_pending_install(
+                coord,
+                PendingInstallItem::Fresh {
+                    packed: Box::new(sample_packed()),
+                    source_geom: Weak::new(),
+                },
+            );
+        }
+        for _ in 0..5 {
+            step_ecs(&mut world, &mut sync, &mat);
+            assert_eq!(sync.resident_gpu_bytes(), live_ecs_bytes(&mut world));
+        }
+        assert!(sync.pending_install.is_empty());
+
+        for i in 0..15 {
+            sync.apply_world_event(WorldEvent::MeshUnloaded(LodCoord::l0(ChunkCoord::new(
+                i, 0, 1,
+            ))));
+        }
+        assert_eq!(sync.pending_despawn_count(), 15);
+        // 第 1 帧受 INTERACTIVE_DESPAWN_CAP=12 限制保留 >=3 个跨帧积压实体，守恒值必须仍与存活实体精确相等。
+        step_ecs(&mut world, &mut sync, &mat);
+        assert!(sync.pending_despawn_count() >= 3);
+        assert_eq!(sync.resident_gpu_bytes(), live_ecs_bytes(&mut world));
+
+        // 排空剩余 pending_despawn 后继续精确相等。
+        step_ecs(&mut world, &mut sync, &mat);
+        assert_eq!(sync.pending_despawn_count(), 0);
+        assert_eq!(sync.resident_gpu_bytes(), live_ecs_bytes(&mut world));
     }
 }
