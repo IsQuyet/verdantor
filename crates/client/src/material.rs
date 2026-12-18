@@ -684,27 +684,170 @@ mod tests {
     }
 
     #[test]
-    fn terrain_wesl_contains_no_hardcoded_material_id_branches() {
-        let shader = include_str!("terrain.wesl");
-        for forbidden in [
-            "core:",
-            "secondary_color",
-            "edge_color",
-            "detail_scale",
-            "== 1u",
-            "== 2u",
-            "== 3u",
-            "== 4u",
-            "== 5u",
-            "== 6u",
-            "== 7u",
-            "natural_materials",
-            "block_materials",
-        ] {
-            assert!(
-                !shader.contains(forbidden),
-                "terrain.wesl 不得包含硬编码业务标识或废弃调试字段 '{forbidden}'"
-            );
+    fn reordered_and_added_pack_materials_flow_through_registry_gpu_slots_and_mesh_pack() {
+        use bevy::mesh::VertexAttributeValues;
+        use mesher::{
+            ChunkNeighborhood, SurfaceScratch, decode_block_material, extract_surface,
+            is_block_material,
+        };
+        use voxel::{ChunkData, LocalPos, NaturalSample, VoxelSample};
+
+        use crate::mesh_pack::{MeshPackScratch, pack_terrain_mesh};
+
+        let pack_toml = include_str!("../../../packs/core/pack.toml");
+        let core_materials_toml = include_str!("../../../packs/core/materials.toml");
+
+        // 1. 反转核心内容包全部 [[materials]] 声明顺序，并动态追加全新双形态发光物质 mod:crystal_quartz。
+        let mut sections: Vec<String> = core_materials_toml
+            .split("[[materials]]")
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!("[[materials]]{s}"))
+            .collect();
+        sections.reverse();
+        sections.push(
+            r#"
+[[materials]]
+id = "mod:crystal_quartz"
+display_name = "Crystal Quartz"
+forms = ["natural", "block"]
+grid_size = [1, 1]
+stack_limit = 100
+hardness = 1.8
+diggable = true
+base_color = [0.12, 0.78, 0.92]
+roughness = 0.22
+uv_scale = 2.5
+emissive_light = [3, 9, 14]
+"#
+            .to_owned(),
+        );
+        let reordered_toml = sections.join("\n");
+        let reordered_reg = ContentRegistry::from_toml_strs(pack_toml, &reordered_toml)
+            .expect("重排并追加新材质后的内容包必须解析成功");
+
+        let core_reg = ContentRegistry::builtin_core();
+        let core_grass_nat = core_reg.natural_id_by_name("core:grass").unwrap();
+        let reordered_grass_nat = reordered_reg.natural_id_by_name("core:grass").unwrap();
+        assert_ne!(
+            core_grass_nat, reordered_grass_nat,
+            "反转顺序后 core:grass 的运行时 NaturalId 必须实际发生重排"
+        );
+
+        let crystal_nat = reordered_reg
+            .natural_id_by_name("mod:crystal_quartz")
+            .unwrap();
+        let crystal_blk = reordered_reg
+            .block_id_by_name("mod:crystal_quartz")
+            .unwrap();
+        let brick_blk = reordered_reg.block_id_by_name("core:brick").unwrap();
+
+        // 2. 验证 TerrainExtension GPU 查找表与槽位映射完全跟随重排与新增物质，不依赖硬编码编号。
+        let core_ext = TerrainExtension::from_registry(core_reg);
+        let ext = TerrainExtension::from_registry(&reordered_reg);
+
+        let core_grass_gpu =
+            core_ext.materials.entries[core_ext.slot_map.natural_slot(core_grass_nat) as usize];
+        let reordered_grass_gpu =
+            ext.materials.entries[ext.slot_map.natural_slot(reordered_grass_nat) as usize];
+        assert_eq!(core_grass_gpu, reordered_grass_gpu);
+
+        let crystal_nat_slot = ext.slot_map.natural_slot(crystal_nat) as usize;
+        let crystal_blk_slot = ext.slot_map.block_slot(crystal_blk) as usize;
+        assert_ne!(crystal_nat_slot, 0);
+        assert_eq!(crystal_nat_slot, crystal_blk_slot);
+        let crystal_gpu = ext.materials.entries[crystal_nat_slot];
+        assert_eq!(
+            crystal_gpu.base_color_roughness,
+            Vec4::new(0.12, 0.78, 0.92, 0.22)
+        );
+        assert_eq!(crystal_gpu.uv_scale, 2.5);
+        assert_eq!(crystal_gpu.emissive_packed, pack_emissive_rgb([3, 9, 14]));
+
+        // 3. 构造包含重排草地、动态新增自然水晶与硬方块砖的体素块，完整流过 extract_surface -> pack_terrain_mesh -> GPU 槽位解析。
+        let mut editor = ChunkData::uniform(VoxelSample::AIR).edit();
+        for z in 4..10_u8 {
+            for x in 4..10_u8 {
+                let nat_id = if x < 7 {
+                    reordered_grass_nat
+                } else {
+                    crystal_nat
+                };
+                for y in 4..7_u8 {
+                    let idx = LocalPos::new(x, y, z).unwrap().index();
+                    editor.set_natural(idx, NaturalSample::saturated(nat_id));
+                }
+            }
         }
+        editor.set_block(LocalPos::new(14, 8, 8).unwrap().index(), brick_blk);
+        editor.set_block(LocalPos::new(16, 8, 8).unwrap().index(), crystal_blk);
+        let chunk = editor.finish();
+
+        let mut surf_scratch = SurfaceScratch::default();
+        let geom = extract_surface(&ChunkNeighborhood::new(&chunk), &mut surf_scratch);
+        let mut pack_scratch = MeshPackScratch::default();
+        let packed = pack_terrain_mesh(&geom, &mut pack_scratch).expect("应成功打包网格");
+
+        let Some(VertexAttributeValues::Uint16x4(mat_ids)) =
+            packed.mesh.attribute(ATTRIBUTE_MAT_IDS)
+        else {
+            panic!("缺少 ATTRIBUTE_MAT_IDS");
+        };
+        let Some(VertexAttributeValues::Unorm8x4(mat_weights)) =
+            packed.mesh.attribute(ATTRIBUTE_MAT_WEIGHTS)
+        else {
+            panic!("缺少 ATTRIBUTE_MAT_WEIGHTS");
+        };
+
+        let mut saw_grass_gpu = false;
+        let mut saw_crystal_nat_gpu = false;
+        let mut saw_crystal_blk_gpu = false;
+        let mut saw_brick_gpu = false;
+
+        for (ids, weights) in mat_ids.iter().zip(mat_weights.iter()) {
+            for (&raw_id, &w) in ids.iter().zip(weights.iter()) {
+                if raw_id == 0 || w == 0 {
+                    continue;
+                }
+                let nid = NaturalId(raw_id);
+                if is_block_material(nid) {
+                    let blk = decode_block_material(nid).unwrap();
+                    let slot = ext.slot_map.block_slot(blk) as usize;
+                    assert_ne!(slot, 0);
+                    let params = ext.materials.entries[slot];
+                    if blk == crystal_blk {
+                        assert_eq!(params, crystal_gpu);
+                        saw_crystal_blk_gpu = true;
+                    } else if blk == brick_blk {
+                        let core_brick = core_reg.block_id_by_name("core:brick").unwrap();
+                        let core_brick_gpu = core_ext.materials.entries
+                            [core_ext.slot_map.block_slot(core_brick) as usize];
+                        assert_eq!(params, core_brick_gpu);
+                        saw_brick_gpu = true;
+                    }
+                } else {
+                    let slot = ext.slot_map.natural_slot(nid) as usize;
+                    assert_ne!(slot, 0);
+                    let params = ext.materials.entries[slot];
+                    if nid == reordered_grass_nat {
+                        assert_eq!(params, core_grass_gpu);
+                        saw_grass_gpu = true;
+                    } else if nid == crystal_nat {
+                        assert_eq!(params, crystal_gpu);
+                        saw_crystal_nat_gpu = true;
+                    }
+                }
+            }
+        }
+
+        assert!(saw_grass_gpu, "打包网格必须能通过重排槽位表还原 core:grass");
+        assert!(
+            saw_crystal_nat_gpu,
+            "打包网格必须还原动态新增自然材质 mod:crystal_quartz"
+        );
+        assert!(
+            saw_crystal_blk_gpu,
+            "打包网格必须还原动态新增硬方块 mod:crystal_quartz"
+        );
+        assert!(saw_brick_gpu, "打包网格必须还原重排后硬方块 core:brick");
     }
 }
