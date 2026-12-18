@@ -55,3 +55,10 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+## 6. 多 Agent 调度、共享构建缓存与工单约定
+
+1. **共享构建缓存**：所有子 worktree 统一设置 `CARGO_TARGET_DIR` 指向主仓 `target/`，复用唯一一份依赖编译缓存；每个大里程碑封版后在主仓执行一次 `cargo clean` 回收旧产物。
+2. **并行实现与编译槽错峰**：文件边界不交的实现任务与 0 编译只读审计并行推进；重构建（`cargo clippy` / `cargo test`）统一限 `-j 6 -- --test-threads=2`，多路实现并行时由主控逐个放行编译槽；执行前台 2K 基准期间冻结全部后台编译任务。
+3. **分支基线与即时回收**：新子 worktree 开工第一步核对 `git rev-parse HEAD` 对齐本地最新 `main`；合入主干后立即清理该子 worktree。
+4. **工单唯一事实源**：活跃工单与 `blocked-by` 依赖统一维护在 Linear（Project `Verdantor` / `ISQ`），Milestone 按大版本划分（`M8`/`M9`/`M10`/`M11`），工单标题前缀用细分号（如 `M8.6a`）；`docs/work-orders/` 仅作历史归档，不再双写状态表。
