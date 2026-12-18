@@ -183,6 +183,7 @@ impl LodOverlay {
 
 impl LodOverlayJob {
     /// 按可选叠加任务生成 LOD 网格；无叠加任务时直走纯程序化零开销快路径。
+    /// 返回加载过程中遇到的故障区块坐标及原因（不返回错误静默伪造为程序化地形）。
     pub(crate) fn run_or_procedural(
         job: Option<Self>,
         generator: &TerrainGenerator,
@@ -191,11 +192,18 @@ impl LodOverlayJob {
         surf_scratch: &mut SurfaceScratch,
         skirt_depth: f32,
         out: &mut SurfaceGeometry,
-    ) {
+    ) -> Vec<(ChunkCoord, String)> {
         match job {
             Some(job) => job.generate_into(generator, gen_scratch, surf_scratch, skirt_depth, out),
             None => {
-                generator.generate_lod_mesh_into(coord, gen_scratch, surf_scratch, skirt_depth, out)
+                generator.generate_lod_mesh_into(
+                    coord,
+                    gen_scratch,
+                    surf_scratch,
+                    skirt_depth,
+                    out,
+                );
+                Vec::new()
             }
         }
     }
@@ -208,23 +216,29 @@ impl LodOverlayJob {
         surf_scratch: &mut SurfaceScratch,
         skirt_depth: f32,
         out: &mut SurfaceGeometry,
-    ) {
+    ) -> Vec<(ChunkCoord, String)> {
         out.vertices.clear();
         out.indices.clear();
         let Some(lod_origin) = self.coord.origin_voxel() else {
-            return;
+            return Vec::new();
         };
 
         let mut resolved = Vec::with_capacity(self.dirty_coords.len());
+        let mut faulted = Vec::new();
         for (coord, cached_opt) in self
             .dirty_coords
             .iter()
             .copied()
             .zip(self.cached.iter().cloned())
         {
-            if let Some(chunk) = self.resolve_dirty_chunk(coord, cached_opt) {
-                resolved.push((coord, chunk));
+            match self.resolve_dirty_chunk(coord, cached_opt) {
+                Ok(Some(chunk)) => resolved.push((coord, chunk)),
+                Ok(None) => {}
+                Err(reason) => faulted.push((coord, reason)),
             }
+        }
+        if !faulted.is_empty() {
+            return faulted;
         }
         if resolved.is_empty() {
             generator.generate_lod_mesh_into(
@@ -234,7 +248,7 @@ impl LodOverlayJob {
                 skirt_depth,
                 out,
             );
-            return;
+            return Vec::new();
         }
 
         generator.fill_lod_halo_full(self.coord, gen_scratch, surf_scratch);
@@ -275,28 +289,31 @@ impl LodOverlayJob {
         if halo_has_blocks {
             surf_scratch.apply_block_halo_to_surface(center_has_blocks, halo_has_blocks, out);
         }
+        Vec::new()
     }
 
     fn resolve_dirty_chunk(
         &self,
         coord: ChunkCoord,
         cached_opt: Option<Arc<ChunkData>>,
-    ) -> Option<Arc<ChunkData>> {
+    ) -> Result<Option<Arc<ChunkData>>, String> {
         if let Some(chunk) = cached_opt {
-            return Some(chunk);
+            return Ok(Some(chunk));
         }
         if let Ok(guard) = self.cache.read()
             && let Some(chunk) = guard.get(&coord)
         {
-            return Some(Arc::clone(chunk));
+            return Ok(Some(Arc::clone(chunk)));
         }
-        let storage = self.storage.as_deref()?;
+        let Some(storage) = self.storage.as_deref() else {
+            return Ok(None);
+        };
         match storage.load_chunk(coord) {
-            Ok(Some(chunk)) => Some(chunk),
-            Ok(None) => None,
+            Ok(Some(chunk)) => Ok(Some(chunk)),
+            Ok(None) => Ok(None),
             Err(err) => {
                 eprintln!("verdantor lod_overlay load failed for {coord:?}: {err}");
-                None
+                Err(err.to_string())
             }
         }
     }

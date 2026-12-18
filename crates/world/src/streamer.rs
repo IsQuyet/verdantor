@@ -197,6 +197,7 @@ enum WorkerDone {
         coord: LodCoord,
         ticket: u64,
         geometry: Option<Arc<SurfaceGeometry>>,
+        faulted: Vec<(ChunkCoord, String)>,
     },
 }
 
@@ -692,11 +693,11 @@ impl WorldStreamer {
                 light_seeds.push(coord);
             }
         }
+        if let Some(storage) = &self.storage {
+            storage.mark_dirty_batch(&modified_chunks);
+        }
         for (coord, chunk) in modified_chunks {
-            self.insert_chunk(coord, Arc::clone(&chunk));
-            if let Some(storage) = &self.storage {
-                storage.mark_dirty(coord, chunk);
-            }
+            self.insert_chunk(coord, chunk);
         }
         let light_changed = self.light.relight_dirty(&light_seeds);
         let updated_lights = self.collect_light_tile_updates(&light_seeds, &light_changed);
@@ -1115,11 +1116,13 @@ impl WorldStreamer {
         let lod_tree = &self.lod_tree;
         let chunks = &self.chunks;
         let faulted_chunks = &self.faulted_chunks;
+        let storage = self.storage.as_deref();
         let in_flight_gen = &self.in_flight_gen;
         self.pending_gen.retain_mut(|(dist2, coord)| {
             if lod_tree.contains_l0(*coord)
                 && !chunks.contains_key(coord)
                 && !faulted_chunks.contains_key(coord)
+                && !storage.is_some_and(|s| s.is_chunk_faulted(*coord))
                 && !in_flight_gen.contains_key(coord)
             {
                 *dist2 = distance_sq(focus_chunk, *coord);
@@ -1177,6 +1180,7 @@ impl WorldStreamer {
                         added_present_l0.push(coord);
                     }
                 } else if self.is_chunk_faulted(coord) {
+                    self.record_faulted_from_storage(coord);
                     if !already_active {
                         let _ =
                             self.deliver_mesh(lod, Arc::clone(&self.empty_geometry), &mut flushed);
@@ -1501,25 +1505,7 @@ impl WorldStreamer {
                     return false;
                 }
                 self.in_flight_gen.remove(&coord);
-                self.faulted_chunks.insert(coord, reason);
-                if let Some(prev) = self.remove_chunk(coord) {
-                    drop(prev);
-                }
-                for dz in -1_i64..=1 {
-                    for dy in -1_i64..=1 {
-                        for dx in -1_i64..=1 {
-                            if dx == 0 && dy == 0 && dz == 0 {
-                                continue;
-                            }
-                            if let Some(nb) = coord.offset(dx, dy, dz)
-                                && self.needs_mesh.contains(&nb)
-                                && self.is_ready_to_mesh(nb)
-                            {
-                                self.enqueue_mesh(nb);
-                            }
-                        }
-                    }
-                }
+                self.record_faulted_chunk_and_refresh_neighbors(coord, reason);
                 let lod = LodCoord::l0(coord);
                 if self.is_desired(lod) {
                     self.deliver_mesh(lod, Arc::clone(&self.empty_geometry), events)
@@ -1553,16 +1539,23 @@ impl WorldStreamer {
                 coord,
                 ticket,
                 geometry,
+                faulted,
             } => {
                 if self.in_flight_lod.get(&coord) != Some(&ticket) {
                     return false;
                 }
                 self.in_flight_lod.remove(&coord);
+                let has_faulted = !faulted.is_empty();
+                for (fc, reason) in faulted {
+                    self.record_faulted_chunk_and_refresh_neighbors(fc, reason);
+                }
                 if !self.is_desired(coord) {
                     return false;
                 }
                 let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
-                self.mesh_cache.insert(coord, Arc::clone(&geom));
+                if !has_faulted {
+                    self.mesh_cache.insert(coord, Arc::clone(&geom));
+                }
                 self.deliver_mesh(coord, geom, events)
             }
         }
@@ -1769,7 +1762,7 @@ impl WorldStreamer {
         if self.is_desired(lod) {
             return self.is_delivered(lod)
                 || self.staged_meshes.contains_key(&lod)
-                || (lod.level == 0 && self.faulted_chunks.contains_key(&lod.coord));
+                || (lod.level == 0 && self.is_chunk_faulted(lod.coord));
         }
         if lod.level == 0 || !self.overlaps_desired_space(lod) {
             return true;
@@ -1922,7 +1915,7 @@ impl WorldStreamer {
                 .prepare_lod_job(coord, self.storage.as_ref());
             let tx = self.done_tx.clone();
             streamer_pool().spawn(move || {
-                let geometry = GEN_SCRATCH.with(|gen_cell| {
+                let (geometry, faulted) = GEN_SCRATCH.with(|gen_cell| {
                     MESH_SCRATCH.with(|mesh_cell| {
                         let mut out = SurfaceGeometry::default();
                         let build = |gs: &mut WorldgenScratch, ms: &mut SurfaceScratch| {
@@ -1934,16 +1927,17 @@ impl WorldStreamer {
                                 ms,
                                 LOD_SKIRT_DEPTH,
                                 &mut out,
-                            );
+                            )
                         };
-                        match (gen_cell.try_borrow_mut(), mesh_cell.try_borrow_mut()) {
+                        let faulted = match (gen_cell.try_borrow_mut(), mesh_cell.try_borrow_mut())
+                        {
                             (Ok(mut gs), Ok(mut ms)) => build(&mut gs, &mut ms),
                             _ => build(
                                 &mut WorldgenScratch::default(),
                                 &mut SurfaceScratch::default(),
                             ),
-                        }
-                        out
+                        };
+                        (out, faulted)
                     })
                 });
                 let payload = if geometry.is_empty() {
@@ -1955,6 +1949,7 @@ impl WorldStreamer {
                     coord,
                     ticket,
                     geometry: payload,
+                    faulted,
                 });
             });
         }
@@ -2020,9 +2015,49 @@ impl WorldStreamer {
             &self.lod_tree,
             &self.chunks,
             &self.faulted_chunks,
+            self.storage.as_deref(),
             &self.in_flight_mesh,
             coord,
         )
+    }
+
+    fn record_faulted_from_storage(&mut self, coord: ChunkCoord) {
+        if self.faulted_chunks.contains_key(&coord) {
+            return;
+        }
+        let reason = self
+            .storage
+            .as_deref()
+            .and_then(|s| {
+                s.faulted_chunks()
+                    .into_iter()
+                    .find(|(c, _)| *c == coord)
+                    .map(|(_, r)| r)
+            })
+            .unwrap_or_else(|| "storage chunk fault".to_owned());
+        self.record_faulted_chunk_and_refresh_neighbors(coord, reason);
+    }
+
+    fn record_faulted_chunk_and_refresh_neighbors(&mut self, coord: ChunkCoord, reason: String) {
+        self.faulted_chunks.insert(coord, reason);
+        if let Some(prev) = self.remove_chunk(coord) {
+            drop(prev);
+        }
+        for dz in -1_i64..=1 {
+            for dy in -1_i64..=1 {
+                for dx in -1_i64..=1 {
+                    if dx == 0 && dy == 0 && dz == 0 {
+                        continue;
+                    }
+                    if let Some(nb) = coord.offset(dx, dy, dz)
+                        && self.needs_mesh.contains(&nb)
+                        && self.is_ready_to_mesh(nb)
+                    {
+                        self.enqueue_mesh(nb);
+                    }
+                }
+            }
+        }
     }
 
     fn collect_neighborhood_arcs(&self, coord: ChunkCoord) -> [Option<Arc<ChunkData>>; 27] {
@@ -2133,6 +2168,7 @@ fn is_ready_to_mesh_in(
     lod_tree: &LodTree,
     chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
     faulted_chunks: &HashMap<ChunkCoord, String>,
+    storage: Option<&WorldStorage>,
     in_flight_mesh: &HashMap<ChunkCoord, u64>,
     coord: ChunkCoord,
 ) -> bool {
@@ -2154,6 +2190,7 @@ fn is_ready_to_mesh_in(
                 if lod_tree.contains_l0(nb)
                     && !chunks.contains_key(&nb)
                     && !faulted_chunks.contains_key(&nb)
+                    && !storage.is_some_and(|s| s.is_chunk_faulted(nb))
                 {
                     return false;
                 }
@@ -3337,5 +3374,85 @@ mod tests {
         streamer.wait_until_idle(&mut ev);
         let reloaded = streamer.chunk(target_cc).expect("返回原区域应从 redb 重载");
         assert_eq!(reloaded.get(target_lp.index()).block, brick);
+    }
+
+    #[test]
+    fn distant_lod_fault_propagates_to_l0_approach_without_stalling_neighbors() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "verdantor_lod_fault_l0_{}_{nanos}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let bad_coord = ChunkCoord::new(1, 0, 0);
+        let brick = ContentRegistry::builtin_core()
+            .block_id_by_name("core:brick")
+            .unwrap();
+        {
+            let storage = WorldStorage::open(&dir.0, generator.config().seed).unwrap();
+            storage.mark_dirty(bad_coord, Arc::new(generator.generate_chunk(bad_coord)));
+            storage.flush_and_shutdown().unwrap();
+        }
+        crate::storage::inject_corrupt_chunk_record_for_test(
+            &dir.0,
+            bad_coord,
+            b"VDCK_DISTANT_LOD_FAULT",
+        );
+
+        let storage = Arc::new(WorldStorage::open(&dir.0, 0).unwrap());
+        let mut streamer = WorldStreamer::with_storage(
+            generator,
+            StreamerConfig {
+                max_in_flight_gen: 16,
+                max_in_flight_mesh: 16,
+                unload_hysteresis: 0,
+                max_lod: 2,
+            },
+            storage,
+        );
+
+        // 1. 先停留在远景（bad_coord 在 L1/L2 覆盖内、不在 L0 内）：LodOverlay 访问坏块，绝不伪造程序化远景进 mesh_cache。
+        let mut ev = Vec::new();
+        streamer.update_focus(ChunkCoord::new(5, 0, 0), 2);
+        streamer.wait_until_idle(&mut ev);
+        assert!(!streamer.lod_tree.contains_l0(bad_coord));
+        assert!(streamer.is_chunk_faulted(bad_coord));
+        let affected_l1 = LodCoord::l0(bad_coord).parent();
+        assert!(
+            streamer.mesh_cache.get(affected_l1).is_none(),
+            "含故障块的 LOD 节点不得把程序化假网格写入 mesh_cache"
+        );
+
+        // 2. 走近进入 L0 范围：邻块必须正常构网收敛（不卡在 needs_mesh），坏块不回退也不允许编辑覆写。
+        ev.clear();
+        streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+        streamer.wait_until_idle(&mut ev);
+        assert!(streamer.chunk(bad_coord).is_none());
+        assert!(streamer.chunk(ChunkCoord::new(0, 0, 0)).is_some());
+        assert!(streamer.is_delivered(LodCoord::l0(ChunkCoord::new(0, 0, 0))));
+        assert!(streamer.needs_mesh.is_empty());
+
+        let bad_origin = bad_coord.origin_voxel().unwrap();
+        assert_eq!(
+            streamer
+                .edit_block(
+                    [bad_origin[0] + 2, bad_origin[1] + 8, bad_origin[2] + 2],
+                    brick
+                )
+                .modified_voxels,
+            0
+        );
+        streamer.shutdown().unwrap();
     }
 }
