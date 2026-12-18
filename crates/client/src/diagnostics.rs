@@ -1061,6 +1061,10 @@ fn sample_frame_diagnostics(sources: DiagnosticSources, mut diag: ResMut<FrameDi
             .map_or_else(|| PathBuf::from("saves"), |r| r.0.clone());
         flush_trace_to_disk(&mut diag, &saves_root, now);
     }
+    sources
+        .telemetry
+        .0
+        .set_diag_inventory_active(diag.trace_recording);
 
     // 以 1 Hz 低频刷新进程级崩溃上下文。
     let should_sync_crash = diag
@@ -1140,6 +1144,10 @@ fn handle_debug_hotkeys(
         } else {
             diag.start_trace(now);
         }
+        sources
+            .telemetry
+            .0
+            .set_diag_inventory_active(diag.trace_recording);
     }
 
     if sources.keys.just_pressed(KeyCode::F10) {
@@ -1355,7 +1363,12 @@ fn build_diagnostic_snapshot(
             shadow_batches: render.shadow_batches,
             voxel_mib: stats.total_chunk_bytes as f64 / (1024.0 * 1024.0),
             bytes_per_voxel: stats.bytes_per_voxel,
-            gpu_geom_mib: render.gpu_geom_bytes as f64 / (1024.0 * 1024.0),
+            gpu_geom_mib: (if sources.telemetry.0.needs_mesh_inventory() {
+                render.gpu_geom_bytes
+            } else {
+                sources.sync.installed_gpu_bytes()
+            }) as f64
+                / (1024.0 * 1024.0),
             pbr_vram_mib,
             pending_gen: stats.pending_gen,
             in_flight_gen: stats.in_flight_gen,

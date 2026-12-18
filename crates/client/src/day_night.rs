@@ -1,6 +1,6 @@
 use std::f32::consts::TAU;
 
-use bevy::light::CascadeShadowConfigBuilder;
+use bevy::light::{CascadeShadowConfig, CascadeShadowConfigBuilder};
 use bevy::prelude::*;
 
 use crate::camera::{FlyCamera, ViewConfig};
@@ -52,7 +52,11 @@ impl Plugin for DayNightPlugin {
             .add_systems(Startup, setup_lighting)
             .add_systems(
                 Update,
-                (advance_time_of_day, sync_time_of_day_lighting)
+                (
+                    sync_shadow_distance_on_view_config.run_if(resource_changed::<ViewConfig>),
+                    advance_time_of_day,
+                    sync_time_of_day_lighting,
+                )
                     .chain()
                     .after(crate::camera::ClientStep::Menu),
             )
@@ -314,11 +318,7 @@ pub(crate) fn setup_lighting(
     view_config: Res<ViewConfig>,
     time_of_day: Option<Res<TimeOfDay>>,
 ) {
-    let shadow_dist = if view_config.lod_max == 0 {
-        (view_config.effective_radius_meters() * 0.85).clamp(96.0, 224.0)
-    } else {
-        (view_config.effective_radius_meters() * 0.22).clamp(180.0, 240.0)
-    };
+    let shadow_dist = view_config.shadow_max_distance();
     let tod = time_of_day.as_deref().copied().unwrap_or_default();
     let sample = sample_lighting(tod.phase);
 
@@ -352,6 +352,29 @@ pub(crate) fn setup_lighting(
         Visibility::Hidden,
         Transform::default(),
     ));
+}
+
+fn sync_shadow_distance_on_view_config(
+    view_config: Res<ViewConfig>,
+    mut last_dist: Local<Option<f32>>,
+    mut sun: Query<&mut CascadeShadowConfig, With<SunLight>>,
+) {
+    let shadow_dist = view_config.shadow_max_distance();
+    if *last_dist == Some(shadow_dist) {
+        return;
+    }
+    *last_dist = Some(shadow_dist);
+    let next_cfg = CascadeShadowConfigBuilder {
+        first_cascade_far_bound: 14.0,
+        maximum_distance: shadow_dist,
+        ..default()
+    }
+    .build();
+    for mut cfg in &mut sun {
+        if cfg.bounds != next_cfg.bounds {
+            *cfg = next_cfg.clone();
+        }
+    }
 }
 
 pub(crate) fn advance_time_of_day(
@@ -766,5 +789,56 @@ mod tests {
             modified_mats, 0,
             "Auto 昼夜同步不得修改 Assets<TerrainMaterial>"
         );
+    }
+
+    #[test]
+    fn cascade_shadow_distance_is_consistent_across_lod_toggles_at_same_view_distance() {
+        let spawn_and_read_max_bound = |view_config: ViewConfig| -> f32 {
+            let mut app = App::new();
+            app.insert_resource(view_config)
+                .insert_resource(TimeOfDay::new(TimeMode::Day))
+                .add_systems(Startup, setup_lighting)
+                .add_systems(
+                    Update,
+                    sync_shadow_distance_on_view_config.run_if(resource_changed::<ViewConfig>),
+                );
+            app.update();
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<&CascadeShadowConfig, With<SunLight>>();
+            *q.single(world).unwrap().bounds.last().unwrap()
+        };
+
+        let l0_256m = spawn_and_read_max_bound(ViewConfig {
+            radius_chunks: 16,
+            lod_max: 0,
+            lod_quality: world::LodQuality::Medium,
+        });
+        let l1_256m = spawn_and_read_max_bound(ViewConfig {
+            radius_chunks: 8,
+            lod_max: 1,
+            lod_quality: world::LodQuality::Medium,
+        });
+        assert_eq!(l0_256m, l1_256m);
+
+        // 运行期切换 ViewConfig 也应同步更新 CascadeShadowConfig 上界。
+        let mut app = App::new();
+        app.insert_resource(ViewConfig {
+            radius_chunks: 8,
+            lod_max: 0,
+            lod_quality: world::LodQuality::Medium,
+        })
+        .insert_resource(TimeOfDay::new(TimeMode::Day))
+        .add_systems(Startup, setup_lighting)
+        .add_systems(
+            Update,
+            sync_shadow_distance_on_view_config.run_if(resource_changed::<ViewConfig>),
+        );
+        app.update();
+        app.world_mut().resource_mut::<ViewConfig>().lod_max = 3;
+        app.update();
+        let world = app.world_mut();
+        let mut q = world.query_filtered::<&CascadeShadowConfig, With<SunLight>>();
+        let max_bound = *q.single(world).unwrap().bounds.last().unwrap();
+        assert!((max_bound - 240.0).abs() < 1e-3, "got {max_bound}");
     }
 }

@@ -139,6 +139,10 @@ pub struct RenderTelemetry {
     pub clock_epoch: OnceLock<Instant>,
     pub(crate) render_cpu_ring: Mutex<RenderCpuRing>,
     pub timestamp_query_supported: AtomicBool,
+    pub inventory_hud_visible: AtomicBool,
+    pub inventory_bench_active: AtomicBool,
+    pub inventory_diag_active: AtomicBool,
+    pub mesh_inventory_passes: AtomicUsize,
     /// 最近一次提交给渲染提取的全局编辑序号（与具体区块网格版本解耦）。
     pub submitted_edit_seq: AtomicU64,
     /// 渲染线程 `RenderSystems::PostCleanup` 最近回签的全局编辑序号（非目标网格上传或像素上屏证明）。
@@ -152,6 +156,34 @@ impl RenderTelemetry {
         self.clock_epoch
             .get()
             .map_or(0, |t| t.elapsed().as_nanos() as u64)
+    }
+
+    #[inline]
+    pub fn needs_mesh_inventory(&self) -> bool {
+        self.inventory_hud_visible.load(Ordering::Relaxed)
+            || self.inventory_bench_active.load(Ordering::Relaxed)
+            || self.inventory_diag_active.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn set_hud_inventory_active(&self, active: bool) {
+        self.inventory_hud_visible.store(active, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_bench_inventory_active(&self, active: bool) {
+        self.inventory_bench_active.store(active, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_diag_inventory_active(&self, active: bool) {
+        self.inventory_diag_active.store(active, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub fn mesh_inventory_passes(&self) -> usize {
+        self.mesh_inventory_passes.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -210,6 +242,7 @@ pub struct SharedRenderTelemetry(pub Arc<RenderTelemetry>);
 #[derive(Resource, Default)]
 pub(crate) struct ExtractedTerrainMeshes {
     meshes: Vec<AssetId<Mesh>>,
+    collect_inventory: bool,
     edit_seq: u64,
     pub(crate) frame_seq: u64,
 }
@@ -375,16 +408,11 @@ impl GpuMeshLru {
     }
 }
 
-/// 区块是否应参与定向太阳阴影投射。
-///
-/// # Why / Purpose
-/// - `level >= 2` 粗块位于 240m 级联阴影覆盖外，不参与阴影投射；
-/// - `level == 1` 由程序化 `enclosed_underground` 判定，深层封闭地下洞穴免投射；
-/// - `level == 0` 由解耦光照元数据 `l0_skylight` 动态判定，挖穿/封顶当帧原位热切组件而无需重构网。
+/// 区块是否应参与定向太阳阴影投射（仅依据物理天光与封闭地下状态，与几何 LOD 层级无关）。
 #[inline]
 #[must_use]
-const fn chunk_casts_shadow(level: u8, has_skylight: bool) -> bool {
-    level < 2 && has_skylight
+const fn chunk_casts_shadow(has_skylight: bool) -> bool {
+    has_skylight
 }
 
 struct PendingDespawn {
@@ -649,6 +677,16 @@ impl WorldSyncState {
     /// 返回权威流式器真实的 CPU 网格缓存（`MeshLruCache`）驻留字节数。
     pub fn cpu_mesh_cache_bytes(&self) -> usize {
         self.last_stats.mesh_cache_bytes
+    }
+
+    /// 按需从已安装与待淘汰地形块汇总 GPU 几何字节数（仅在诊断快照或按需消费者请求时调用）。
+    #[must_use]
+    pub fn installed_gpu_bytes(&self) -> usize {
+        self.installed
+            .values()
+            .chain(self.superseded.values())
+            .map(|chunk| chunk.gpu_bytes)
+            .sum()
     }
 
     pub fn is_settled(&self) -> bool {
@@ -1129,7 +1167,7 @@ impl WorldSyncState {
             lv.apply_light_update(tile);
         }
         let lod = LodCoord::l0(tile.coord);
-        let casts_shadow = chunk_casts_shadow(0, tile.has_skylight);
+        let casts_shadow = chunk_casts_shadow(tile.has_skylight);
         if let Some(chunk) = self.installed.get_mut(&lod)
             && chunk.casts_shadow != casts_shadow
         {
@@ -1176,7 +1214,7 @@ impl WorldSyncState {
         } else {
             !enclosed_underground
         };
-        chunk_casts_shadow(coord.level, has_skylight)
+        chunk_casts_shadow(has_skylight)
     }
 
     fn apply_pack_done(&mut self, done: PackDone) {
@@ -2035,8 +2073,12 @@ fn extract_terrain_meshes(
     telemetry: Res<SharedRenderTelemetry>,
     mut extracted: ResMut<ExtractedTerrainMeshes>,
 ) {
+    let collect_inventory = telemetry.0.needs_mesh_inventory();
+    extracted.collect_inventory = collect_inventory;
     extracted.meshes.clear();
-    extracted.meshes.extend(query.iter().map(|m| m.0.id()));
+    if collect_inventory {
+        extracted.meshes.extend(query.iter().map(|m| m.0.id()));
+    }
     extracted.edit_seq = telemetry.0.submitted_edit_seq.load(Ordering::Acquire);
     extracted.frame_seq = main_timer
         .as_deref()
@@ -2106,34 +2148,40 @@ fn collect_render_metrics(
         );
     }
 
-    let mut ready = 0_usize;
-    let mut geom_bytes = 0_usize;
-    for id in &extracted.meshes {
-        if let Some(mesh) = render_meshes.get(*id) {
-            ready += 1;
-            let vertex_bytes =
-                mesh.vertex_count as usize * mesh.layout.0.layout().array_stride as usize;
-            let index_bytes = match mesh.buffer_info {
-                RenderMeshBufferInfo::Indexed {
-                    count,
-                    index_format,
-                } => {
-                    count as usize
-                        * match index_format {
-                            IndexFormat::Uint16 => 2,
-                            IndexFormat::Uint32 => 4,
-                        }
-                }
-                RenderMeshBufferInfo::NonIndexed => 0,
-            };
-            geom_bytes += vertex_bytes + index_bytes;
+    if extracted.collect_inventory {
+        let mut ready = 0_usize;
+        let mut geom_bytes = 0_usize;
+        for id in &extracted.meshes {
+            if let Some(mesh) = render_meshes.get(*id) {
+                ready += 1;
+                let vertex_bytes =
+                    mesh.vertex_count as usize * mesh.layout.0.layout().array_stride as usize;
+                let index_bytes = match mesh.buffer_info {
+                    RenderMeshBufferInfo::Indexed {
+                        count,
+                        index_format,
+                    } => {
+                        count as usize
+                            * match index_format {
+                                IndexFormat::Uint16 => 2,
+                                IndexFormat::Uint32 => 4,
+                            }
+                    }
+                    RenderMeshBufferInfo::NonIndexed => 0,
+                };
+                geom_bytes += vertex_bytes + index_bytes;
+            }
         }
+        telemetry.0.gpu_ready_meshes.store(ready, Ordering::Relaxed);
+        telemetry
+            .0
+            .gpu_geom_bytes
+            .store(geom_bytes, Ordering::Relaxed);
+        telemetry
+            .0
+            .mesh_inventory_passes
+            .fetch_add(1, Ordering::Relaxed);
     }
-    telemetry.0.gpu_ready_meshes.store(ready, Ordering::Relaxed);
-    telemetry
-        .0
-        .gpu_geom_bytes
-        .store(geom_bytes, Ordering::Relaxed);
 
     if let Some(opaque_phases) = phases.opaque_phases {
         let mut batches = 0_usize;
@@ -2261,7 +2309,7 @@ mod tests {
             world.entity(anc_entity).get::<Transform>().unwrap().scale,
             Vec3::splat(4.0)
         );
-        assert!(world.entity(anc_entity).contains::<NotShadowCaster>());
+        assert!(!world.entity(anc_entity).contains::<NotShadowCaster>());
 
         // 细化为 3 个 L1 子块：在最后一个子块完成打包前，粗祖先保持可见且先打包好的子块不提前安装。
         let children = [
@@ -2748,6 +2796,40 @@ mod tests {
                 .contains::<NotShadowCaster>(),
             "L1 地下封闭洞穴块必须挂 NotShadowCaster"
         );
+
+        // 暴露在地表的 L2 粗块与 L0/L1 一样参与阴影投射，封闭地下 L2 则跳过阴影投射（阴影与 LOD 层级解耦）。
+        let l2_exposed = LodCoord::new(2, ChunkCoord::new(1, 0, 0));
+        sync.insert_pending_install(
+            l2_exposed,
+            PendingInstallItem::Fresh {
+                packed: Box::new(sample_packed()),
+                source_geom: Weak::new(),
+            },
+        );
+        let l2_enclosed = LodCoord::new(2, ChunkCoord::new(1, -2, 0));
+        let mut l2_enc_geom = (*sample_geometry()).clone();
+        l2_enc_geom.enclosed_underground = true;
+        let l2_enc_packed = pack_terrain_mesh(&l2_enc_geom, &mut scratch).unwrap();
+        sync.insert_pending_install(
+            l2_enclosed,
+            PendingInstallItem::Fresh {
+                packed: Box::new(l2_enc_packed),
+                source_geom: Weak::new(),
+            },
+        );
+        step_ecs(&mut world, &mut sync, &mat);
+        assert!(
+            !world
+                .entity(sync.installed[&l2_exposed].entity)
+                .contains::<NotShadowCaster>(),
+            "地表暴露 L2 块必须参与阴影投射"
+        );
+        assert!(
+            world
+                .entity(sync.installed[&l2_enclosed].entity)
+                .contains::<NotShadowCaster>(),
+            "封闭地下 L2 块必须挂 NotShadowCaster"
+        );
     }
 
     #[test]
@@ -2989,6 +3071,82 @@ mod tests {
         assert_eq!(
             sync.cpu_mesh_cache_bytes(),
             sync.last_stats.mesh_cache_bytes
+        );
+    }
+
+    #[test]
+    fn mesh_inventory_skips_traversal_when_no_consumer_and_collects_on_demand() {
+        use bevy::render::MainWorld;
+
+        let mut main_world = World::new();
+        main_world.insert_resource(Assets::<Mesh>::default());
+        let mat = SharedTerrainMaterial(Handle::default());
+        let mut sync = WorldSyncState::new(false);
+
+        let coord = LodCoord::l0(ChunkCoord::new(0, 0, 0));
+        let packed = sample_packed();
+        let expected_gpu_bytes = packed.stats.gpu_bytes;
+        sync.insert_pending_install(
+            coord,
+            PendingInstallItem::Fresh {
+                packed: Box::new(packed),
+                source_geom: Weak::new(),
+            },
+        );
+        step_ecs(&mut main_world, &mut sync, &mat);
+        assert_eq!(sync.installed_gpu_bytes(), expected_gpu_bytes);
+
+        let telemetry = Arc::new(RenderTelemetry::default());
+        let mut mw = MainWorld::default();
+        *mw = main_world;
+        let mut render_world = World::new();
+        render_world.insert_resource(mw);
+        render_world.insert_resource(SharedRenderTelemetry(Arc::clone(&telemetry)));
+        render_world.init_resource::<ExtractedTerrainMeshes>();
+        render_world.insert_resource(RenderAssets::<RenderMesh>::default());
+
+        let mut extract_sched = Schedule::new(ExtractSchedule);
+        extract_sched.add_systems(extract_terrain_meshes);
+        let mut render_sched = Render::base_schedule();
+        render_sched.add_systems(collect_render_metrics);
+
+        // 1. 无活跃消费者（HUD 隐藏 + 非基准 + 非录制）：连续多帧执行零次全量地形网格盘点遍历。
+        for _ in 0..5 {
+            extract_sched.run(&mut render_world);
+            render_sched.run(&mut render_world);
+            let extracted = render_world.resource::<ExtractedTerrainMeshes>();
+            assert!(!extracted.collect_inventory);
+            assert!(extracted.meshes.is_empty());
+        }
+        assert_eq!(telemetry.mesh_inventory_passes(), 0);
+
+        // 2. HUD 打开或基准激活时：按需执行地形网格提取并记录盘点次数。
+        telemetry.set_hud_inventory_active(true);
+        extract_sched.run(&mut render_world);
+        render_sched.run(&mut render_world);
+        {
+            let extracted = render_world.resource::<ExtractedTerrainMeshes>();
+            assert!(extracted.collect_inventory);
+            assert_eq!(extracted.meshes.len(), 1);
+        }
+        assert_eq!(telemetry.mesh_inventory_passes(), 1);
+
+        // 3. HUD 再次隐藏、且开启基准消费者时继续按需盘点；基准结束后停止盘点。
+        telemetry.set_hud_inventory_active(false);
+        telemetry.set_bench_inventory_active(true);
+        extract_sched.run(&mut render_world);
+        render_sched.run(&mut render_world);
+        assert_eq!(telemetry.mesh_inventory_passes(), 2);
+
+        telemetry.set_bench_inventory_active(false);
+        extract_sched.run(&mut render_world);
+        render_sched.run(&mut render_world);
+        assert_eq!(telemetry.mesh_inventory_passes(), 2);
+        assert!(
+            render_world
+                .resource::<ExtractedTerrainMeshes>()
+                .meshes
+                .is_empty()
         );
     }
 }

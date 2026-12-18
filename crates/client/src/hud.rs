@@ -166,6 +166,9 @@ pub struct HudPlugin {
 
 impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
+        if let Some(telemetry) = app.world().get_resource::<SharedRenderTelemetry>() {
+            telemetry.0.set_hud_inventory_active(self.enabled);
+        }
         app.insert_resource(HudState::new(self.enabled))
             .add_systems(Startup, spawn_hud)
             .add_systems(Update, update_hud.in_set(ClientStep::Hud));
@@ -840,6 +843,7 @@ fn update_hud(
         .is_some_and(|m| m.mode == GameMode::Title);
     if in_title {
         *was_in_title = true;
+        sources.telemetry.0.set_hud_inventory_active(false);
         if **panel_vis != Visibility::Hidden {
             **panel_vis = Visibility::Hidden;
         }
@@ -913,6 +917,7 @@ fn update_hud(
             hud.timer.reset();
         }
     }
+    sources.telemetry.0.set_hud_inventory_active(hud.visible);
 
     if *prev_shortage != sources.edit.preview_shortage {
         *prev_shortage = sources.edit.preview_shortage;
@@ -968,7 +973,12 @@ fn update_hud(
         .as_deref()
         .map_or((win_w, win_h), |p| scaled_3d_size((win_w, win_h), p.scale));
     let mib = stats.total_chunk_bytes as f64 / (1024.0 * 1024.0);
-    let gpu_geom_mib = render.gpu_geom_bytes as f64 / (1024.0 * 1024.0);
+    let gpu_geom_bytes = if render.gpu_geom_bytes > 0 || sources.sync.visible_mesh_count() == 0 {
+        render.gpu_geom_bytes
+    } else {
+        sources.sync.installed_gpu_bytes()
+    };
+    let gpu_geom_mib = gpu_geom_bytes as f64 / (1024.0 * 1024.0);
     let pbr_vram_mib = sources
         .pbr_stats
         .as_deref()

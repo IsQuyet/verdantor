@@ -9,13 +9,15 @@ use bevy::camera::{CameraUpdateSystems, ClearColorConfig, Hdr, RenderTarget, Sha
 use bevy::core_pipeline::prepass::{DepthPrepass, MotionVectorPrepass};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::ecs::system::SystemParam;
-use bevy::image::ImageSampler;
+use bevy::image::{ImageSampler, ImageSamplerDescriptor};
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
 use bevy::prelude::*;
 use bevy::render::camera::{MipBias, TemporalJitter};
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
+use bevy::render::render_resource::{
+    Extent3d, TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
+};
 use bevy::render::view::Msaa;
 use bevy::ui::widget::NodeImageMode;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowRef};
@@ -261,13 +263,15 @@ impl ViewConfig {
         self.l0_radius_meters() * (1_u32 << lod_max) as f32
     }
 
+    #[must_use]
     pub fn fog_bounds(self) -> (f32, f32) {
         let radius_m = self.effective_radius_meters();
-        if self.lod_max == 0 {
-            (radius_m * 0.68, radius_m * 1.02)
-        } else {
-            (radius_m * 0.58, radius_m * 0.98)
-        }
+        (radius_m * 0.58, radius_m * 0.98)
+    }
+
+    #[must_use]
+    pub fn shadow_max_distance(self) -> f32 {
+        (self.effective_radius_meters() * 0.85).clamp(96.0, 240.0)
     }
 
     pub fn far_clip(self) -> f32 {
@@ -331,6 +335,9 @@ impl Plugin for CameraPlugin {
 /// 创建与非 HDR `Camera3d + Tonemapping::AcesFitted` 及 `ImageNode`（linear UI 合成）色域完全一致的 sRGB 离屏目标纹理。
 #[must_use]
 pub fn create_offscreen_render_image(width: u32, height: u32) -> Image {
+    let mut sampler = ImageSamplerDescriptor::linear();
+    sampler.label = Some("verdantor_render_scale_offscreen_sampler".to_owned());
+
     let mut image = Image::new_uninit(
         Extent3d {
             width: width.max(1),
@@ -341,8 +348,13 @@ pub fn create_offscreen_render_image(width: u32, height: u32) -> Image {
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
     );
+    image.texture_descriptor.label = Some("verdantor_render_scale_offscreen");
     image.texture_descriptor.usage |= TextureUsages::RENDER_ATTACHMENT;
-    image.sampler = ImageSampler::linear();
+    image.texture_view_descriptor = Some(TextureViewDescriptor {
+        label: Some("verdantor_render_scale_offscreen_view"),
+        ..Default::default()
+    });
+    image.sampler = ImageSampler::Descriptor(sampler);
     image
 }
 
@@ -1269,5 +1281,40 @@ mod tests {
         assert_eq!(fly_msaa(&mut app), Msaa::Off);
         assert_eq!(backdrop_msaa(&mut app), Msaa::Off);
         assert!(camera_snapshot(&mut app).0);
+    }
+
+    #[test]
+    fn offscreen_render_image_has_gpu_debug_labels_and_fog_shadow_decoupled_from_lod() {
+        let img = create_offscreen_render_image(1280, 720);
+        assert_eq!(
+            img.texture_descriptor.label,
+            Some("verdantor_render_scale_offscreen")
+        );
+        assert_eq!(
+            img.texture_view_descriptor.as_ref().and_then(|v| v.label),
+            Some("verdantor_render_scale_offscreen_view")
+        );
+        assert!(matches!(
+            &img.sampler,
+            ImageSampler::Descriptor(desc)
+                if desc.label.as_deref() == Some("verdantor_render_scale_offscreen_sampler")
+        ));
+
+        let l0_256m = ViewConfig {
+            radius_chunks: 16,
+            lod_max: 0,
+            lod_quality: LodQuality::Medium,
+        };
+        let l1_256m = ViewConfig {
+            radius_chunks: 8,
+            lod_max: 1,
+            lod_quality: LodQuality::Medium,
+        };
+        assert_eq!(
+            l0_256m.effective_radius_meters(),
+            l1_256m.effective_radius_meters()
+        );
+        assert_eq!(l0_256m.fog_bounds(), l1_256m.fog_bounds());
+        assert_eq!(l0_256m.shadow_max_distance(), l1_256m.shadow_max_distance());
     }
 }
