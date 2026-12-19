@@ -1267,7 +1267,7 @@ impl WorldStreamer {
         let overlay = &self.lod_overlay;
         let generator = &self.generator;
         let cam = view.camera_pos;
-        let diff = self.lod_tree.update_with_summary(view, content, |coord| {
+        let diff = self.lod_tree.update(view, content, |coord| {
             overlay.has_dirty_in_node(coord)
                 || generator.lod_may_be_non_uniform(coord)
                 || node_within_camera_local_radius(coord, cam, CAMERA_LOCAL_EDIT_RADIUS_M)

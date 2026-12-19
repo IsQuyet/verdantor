@@ -2982,7 +2982,7 @@ mod tests {
         assert_eq!(baseline_view.viewport_height_px, SSE_REFERENCE_HEIGHT_PX);
 
         let mut tree = LodTree::default();
-        let initial_diff = tree.update(baseline_view, |_| false);
+        let initial_diff = tree.update(baseline_view, world::LodContentBounds::default(), |_| true);
         assert!(!initial_diff.is_empty());
 
         for (w, h, mode, scale) in [
@@ -3044,7 +3044,7 @@ mod tests {
             assert_eq!(current_view, baseline_view);
             assert_eq!(current_view.viewport_height_px, 720.0);
 
-            let diff = tree.update(current_view, |_| false);
+            let diff = tree.update(current_view, world::LodContentBounds::default(), |_| true);
             assert!(
                 diff.is_empty(),
                 "窗口/渲染缩放切换到 {w}x{h} ({}%) 不得触发 LodTree 变更: {diff:?}",

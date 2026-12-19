@@ -239,18 +239,9 @@ pub struct LodTree {
 }
 
 impl LodTree {
-    /// 根据最新相机视图更新相机局部 360° 旋转不变规范 Render Cut（无硬编码海拔带裁剪）。
-    pub fn update(
-        &mut self,
-        view: LodViewParams,
-        _has_dirty: impl Fn(LodCoord) -> bool,
-    ) -> LodCutDiff {
-        self.update_with_summary(view, LodContentBounds::default(), |_| true)
-    }
-
     /// 基于生成器解析汇总与稀疏编辑内容汇总增量更新 360° 旋转不变规范 Render Cut，
     /// 消除硬编码海拔带限制与高空/深地垂直根栈膨胀，并返回精确增量变化集。
-    pub fn update_with_summary(
+    pub fn update(
         &mut self,
         view: LodViewParams,
         content: LodContentBounds,
@@ -882,7 +873,7 @@ mod tests {
                         quality,
                         root_radius: r,
                     };
-                    tree.update(view, |_| false);
+                    tree.update(view, LodContentBounds::default(), |_| true);
                     assert_strict_partition(&tree);
                 }
             }
@@ -899,7 +890,7 @@ mod tests {
             quality: LodQuality::Medium,
             root_radius: 8,
         };
-        full_tree.update(full_view, |_| false);
+        full_tree.update(full_view, LodContentBounds::default(), |_| true);
         assert_strict_partition(&full_tree);
         for lvl in 0..=4 {
             assert!(
@@ -924,7 +915,7 @@ mod tests {
         };
         let origin = [-9.10, 6.64, -71.00];
         let mut tree = LodTree::default();
-        tree.update(make_view(origin), |_| false);
+        tree.update(make_view(origin), LodContentBounds::default(), |_| true);
         assert_strict_partition(&tree);
         let baseline_desired = tree.desired().clone();
         let baseline_l0 = tree.desired_l0().clone();
@@ -937,7 +928,7 @@ mod tests {
             origin,
         ];
         for pos in loop_path {
-            tree.update(make_view(pos), |_| false);
+            tree.update(make_view(pos), LodContentBounds::default(), |_| true);
             assert_strict_partition(&tree);
         }
 
@@ -971,14 +962,14 @@ mod tests {
             quality: LodQuality::Medium,
             root_radius: 8,
         };
-        let initial = tree.update(view, |_| false);
+        let initial = tree.update(view, LodContentBounds::default(), |_| true);
         assert!(!initial.is_empty());
         assert_strict_partition(&tree);
 
         // 原地任意 90°/180°/360° 转动朝向，Cut 必须完全零变更。
         for fwd in dirs {
             view.camera_forward = fwd;
-            let diff = tree.update(view, |_| false);
+            let diff = tree.update(view, LodContentBounds::default(), |_| true);
             assert!(
                 diff.is_empty(),
                 "原地转向 {fwd:?} 不得产生 added/removed: {diff:?}"
@@ -1014,7 +1005,7 @@ mod tests {
             quality: LodQuality::Low,
             root_radius: 8,
         };
-        wide_low_tree.update(wide_low_view, |_| false);
+        wide_low_tree.update(wide_low_view, LodContentBounds::default(), |_| true);
         assert_strict_partition(&wide_low_tree);
         assert!(wide_low_tree.contains_l0(ChunkCoord::new(0, 0, 0)));
         assert!(wide_low_tree.contains_l0(ChunkCoord::new(0, 0, 1)));
@@ -1031,7 +1022,7 @@ mod tests {
             quality: LodQuality::Low,
             root_radius: 4,
         };
-        strict_sse_tree.update(strict_view, |_| false);
+        strict_sse_tree.update(strict_view, LodContentBounds::default(), |_| true);
         assert_strict_partition(&strict_sse_tree);
         assert!(
             strict_sse_tree.contains_l0(ChunkCoord::new(0, 0, 0)),
@@ -1077,7 +1068,7 @@ mod tests {
                 quality,
                 root_radius: 4,
             };
-            let diff = tree.update(view, |_| false);
+            let diff = tree.update(view, LodContentBounds::default(), |_| true);
             assert_strict_partition(&tree);
 
             let added_set: HashSet<LodCoord> = diff.added.iter().copied().collect();
@@ -1133,7 +1124,7 @@ mod tests {
             root_radius: 8,
         };
         let mut clean_tree = LodTree::default();
-        clean_tree.update_with_summary(view, content, |c| generator.lod_may_be_non_uniform(c));
+        clean_tree.update(view, content, |c| generator.lod_may_be_non_uniform(c));
         assert_strict_partition(&clean_tree);
 
         // 严格位于生成器非均匀带之下且无脏块时，绝不能继续拆出 L0/L1/L2 深岩空块。
@@ -1151,7 +1142,7 @@ mod tests {
         let dirty_l3 = LodCoord::new(3, ChunkCoord::new(0, -2, 0));
         let dirty_l2 = LodCoord::new(2, ChunkCoord::new(0, -3, 0));
         let mut dirty_tree = LodTree::default();
-        dirty_tree.update_with_summary(view, content, |c| {
+        dirty_tree.update(view, content, |c| {
             generator.lod_may_be_non_uniform(c)
                 || c == dirty_l3
                 || c == dirty_l2
@@ -1182,11 +1173,11 @@ mod tests {
         };
 
         let mut clean_tree = LodTree::default();
-        clean_tree.update_with_summary(view, content, |c| generator.lod_may_be_non_uniform(c));
+        clean_tree.update(view, content, |c| generator.lod_may_be_non_uniform(c));
         assert!(clean_tree.is_desired(far_l1), "200m 处干净节点应停留在 L1");
 
         let mut dirty_tree = LodTree::default();
-        dirty_tree.update_with_summary(view, content, |coord| {
+        dirty_tree.update(view, content, |coord| {
             generator.lod_may_be_non_uniform(coord) || far_l1.has_ancestor(coord) || coord == far_l1
         });
         assert_strict_partition(&dirty_tree);
@@ -1209,7 +1200,7 @@ mod tests {
         let sky_l4 = LodCoord::new(4, ChunkCoord::new(0, 1, 0)); // y ∈ [256, 512)
         let sky_l3 = LodCoord::new(3, ChunkCoord::new(0, 2, 0)); // y ∈ [256, 384)
         let mut clean_sky = LodTree::default();
-        clean_sky.update_with_summary(sky_view, content, |c| generator.lod_may_be_non_uniform(c));
+        clean_sky.update(sky_view, content, |c| generator.lod_may_be_non_uniform(c));
         assert_strict_partition(&clean_sky);
         assert!(
             clean_sky.is_desired(sky_l4),
@@ -1217,7 +1208,7 @@ mod tests {
         );
 
         let mut dirty_sky = LodTree::default();
-        dirty_sky.update_with_summary(
+        dirty_sky.update(
             sky_view,
             LodContentBounds {
                 generator_y_m: content.generator_y_m,
@@ -1239,11 +1230,11 @@ mod tests {
         let deep_l3 = LodCoord::new(3, ChunkCoord::new(0, -2, 0)); // y ∈ [-256, -128)
         let deep_l2 = LodCoord::new(2, ChunkCoord::new(0, -3, 0));
         let mut clean_deep = LodTree::default();
-        clean_deep.update_with_summary(view, content, |c| generator.lod_may_be_non_uniform(c));
+        clean_deep.update(view, content, |c| generator.lod_may_be_non_uniform(c));
         assert!(clean_deep.is_desired(deep_l3));
 
         let mut dirty_deep = LodTree::default();
-        dirty_deep.update_with_summary(
+        dirty_deep.update(
             view,
             LodContentBounds {
                 generator_y_m: content.generator_y_m,
@@ -1306,7 +1297,7 @@ mod tests {
             quality: LodQuality::Low,
             root_radius: 4,
         };
-        tree.update_with_summary(view, content, |c| generator.lod_may_be_non_uniform(c));
+        tree.update(view, content, |c| generator.lod_may_be_non_uniform(c));
         assert_strict_partition(&tree);
 
         // 所有非均匀节点与同级/父级邻接面均满足 2:1 平衡且 transition_spec 一致。
@@ -1399,7 +1390,7 @@ mod tests {
                 edited_y_m: Some((0.0 + y_shift_m, 32.0 + y_shift_m)),
             };
             let mut tree = LodTree::default();
-            tree.update_with_summary(view, content, |node| {
+            tree.update(view, content, |node| {
                 edited_chunks.iter().any(|l0| l0.has_ancestor(node))
             });
             assert_strict_partition(&tree);
@@ -1435,7 +1426,7 @@ mod tests {
                 ..base_view
             };
             let mut tree = LodTree::default();
-            tree.update_with_summary(
+            tree.update(
                 view,
                 LodContentBounds {
                     generator_y_m: (exact_y > 0.0).then(|| default_gen.non_uniform_y_bounds_m()),

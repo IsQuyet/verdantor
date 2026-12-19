@@ -1,6 +1,6 @@
 # ADR-0005：采用 `VDB-32³ + SimpleRegionSummary` 宽分支稀疏空间目录并移除固定海拔带（`O1`）
 
-- **状态**：已通过实验与双视角只读审计，合入主线（`ISQ-10` / `M8.9`）
+- **状态**：已采纳（Accepted，`ISQ-10` / `M8.9`）
 - **日期**：2026-12-19
 - **实验依据**：[exp-b-vdb-page-size-report.md](../experiments/exp-b-vdb-page-size-report.md)（实测快照 `4be4525`）
 
@@ -19,5 +19,5 @@
 3. **撤销安全合同**：`EditUndo` 同时记录 `(world, before, after)` 与 `volume_id`，`apply_undo` 执行全量前置校验，发现目标体素已被后续编辑修改或卷不匹配时整批原子返回 `Err(UndoConflict)`，杜绝过期撤销静默覆写。
 4. **彻底移除固定海拔带（`O1`）并引入 3D 局部保守 Lipschitz 裁剪**：
    - 删除 `TERRAIN_BAND_MIN_Y_M / MAX_Y_M`，改为 `LodContentBounds`（生成器解析非均匀区间 + 视窗内稀疏脏块区间）驱动根栈，并在 `TerrainGenerator::lod_may_be_non_uniform` 中叠加宏观倍频 5×5 局部采样 ± 解析 Lipschitz 界、高频倍频幅值包络与洞穴/海面带，使高起伏山脉旁的低洼平原上空也能 3D 剪枝。
-   - `CAMERA_LOCAL_EDIT_RADIUS_M` 收紧为 `CHUNK_SIZE_METERS`（`16.0m`，仅保活玩家近身 1 格邻域用于纯空/深岩首格建造），避免强拆大范围冗余空域 L0 块；后续按独立工单（`M8.11`）彻底解除 `edit_block` 对 L0 渲染切分的耦合后移除该近身球。
-   - 后续按独立工单（`M8.12`）将 `LodContentBounds` 泛化为 3D 每轴可选边界并统一生成器 3D 盒子分类接口，原生支持垂直/单轴无限与任意方向夹层空气裁剪；按 `M8.13` 在 `VdbVolume` 接入 `WorldStreamer` 时将 `EmissiveRules` 升级为面向动态 `ContentRegistry` 的查找表。
+   - `CAMERA_LOCAL_EDIT_RADIUS_M` 经产品确认收紧为 `CHUNK_SIZE_METERS`（`16.0m`，仅保活玩家近身 1 格邻域用于纯空/深岩首格建造）作为过渡态，避免强拆大范围冗余空域 L0 块；已立正式工单 **`ISQ-49`（`M8.11`）** 后续彻底解除 `edit_block` 对 L0 渲染切分的耦合后移除该近身球。
+   - 已立正式工单 **`ISQ-50`（`M8.12`）** 将 `LodContentBounds` 泛化为 3D 每轴可选边界并统一生成器 3D 盒子分类接口，原生支持垂直/单轴无限与任意方向夹层空气裁剪；已立正式工单 **`ISQ-51`（`M8.13`）** 在 `VdbVolume` 接入 `WorldStreamer` 时将 `EmissiveRules` 升级为面向动态 `ContentRegistry` 的查找表。
