@@ -68,6 +68,29 @@ struct ClusterScratch {
     cluster: Vec<TransitionAction>,
     visited: HashSet<TransitionAction>,
     queue: Vec<TransitionAction>,
+    /// 单轮（两次状态变更之间）已确证因依赖未就绪而不可释放的动作集合，消除失败巨团的 O(N²) 重复 BFS。
+    known_blocked: HashSet<TransitionAction>,
+    /// 本次簇搜索记录的反向依赖边 `dep -> [act, ...]`，命中未就绪点时仅精确回溯标黑可达祖先（不误伤无关就绪分支）。
+    rev_edges: HashMap<TransitionAction, Vec<TransitionAction>>,
+    back_queue: Vec<TransitionAction>,
+}
+
+impl ClusterScratch {
+    fn mark_blocked_ancestors(&mut self, start: TransitionAction) {
+        self.back_queue.clear();
+        if self.known_blocked.insert(start) {
+            self.back_queue.push(start);
+        }
+        while let Some(node) = self.back_queue.pop() {
+            if let Some(parents) = self.rev_edges.get(&node) {
+                for &parent in parents {
+                    if self.known_blocked.insert(parent) {
+                        self.back_queue.push(parent);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -2020,6 +2043,7 @@ impl WorldStreamer {
                             self.stale_delivered.remove(&stale);
                             if self.remove_delivered(stale) {
                                 self.push_mesh_unloaded_event(stale, events);
+                                scratch.known_blocked.clear();
                                 progressed = true;
                             }
                         }
@@ -2031,12 +2055,14 @@ impl WorldStreamer {
                             events,
                         ) {
                             stale_ancestors = self.collect_stale_ancestors();
+                            scratch.known_blocked.clear();
                             progressed = true;
                         }
                     } else {
                         self.stale_delivered.remove(&stale);
                         if self.remove_delivered(stale) {
                             self.push_mesh_unloaded_event(stale, events);
+                            scratch.known_blocked.clear();
                             progressed = true;
                         }
                     }
@@ -2074,6 +2100,7 @@ impl WorldStreamer {
                     };
                     if self.try_release_cluster(act, &stale_ancestors, &mut scratch, events) {
                         stale_ancestors = self.collect_stale_ancestors();
+                        scratch.known_blocked.clear();
                         progressed = true;
                     }
                 }
@@ -2137,26 +2164,46 @@ impl WorldStreamer {
         stale_ancestors: &HashSet<LodCoord>,
         scratch: &mut ClusterScratch,
     ) -> bool {
+        if scratch.known_blocked.contains(&root) {
+            return false;
+        }
         if !self.is_action_locally_ready(root) {
+            scratch.known_blocked.insert(root);
             return false;
         }
         scratch.cluster.clear();
         scratch.visited.clear();
         scratch.queue.clear();
+        scratch.rev_edges.clear();
         scratch.visited.insert(root);
         scratch.queue.push(root);
 
         while let Some(act) = scratch.queue.pop() {
-            if !self.is_action_locally_ready(act) {
+            if scratch.known_blocked.contains(&act) || !self.is_action_locally_ready(act) {
+                scratch.mark_blocked_ancestors(act);
                 scratch.cluster.clear();
                 return false;
             }
             scratch.cluster.push(act);
+            let mut hit_blocked = false;
             self.push_action_dependencies(act, stale_ancestors, &mut |dep| {
+                if hit_blocked {
+                    return;
+                }
+                if scratch.known_blocked.contains(&dep) {
+                    hit_blocked = true;
+                    return;
+                }
+                scratch.rev_edges.entry(dep).or_default().push(act);
                 if scratch.visited.insert(dep) {
                     scratch.queue.push(dep);
                 }
             });
+            if hit_blocked {
+                scratch.mark_blocked_ancestors(act);
+                scratch.cluster.clear();
+                return false;
+            }
         }
         true
     }
@@ -5383,5 +5430,134 @@ mod tests {
             streamer.update_view(make_view(cx, cz));
             check_wave(&mut streamer, &mut live, &mut frame_ev);
         }
+    }
+
+    #[test]
+    fn blocked_cluster_memoization_prevents_quadratic_flush_and_preserves_independent_releases() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut streamer = WorldStreamer::new(
+            generator,
+            StreamerConfig {
+                max_in_flight_gen: 1,
+                max_in_flight_mesh: 1,
+                unload_hysteresis: 0,
+                max_lod: 3,
+            },
+        );
+
+        let coarse_view = LodViewParams {
+            camera_pos: [8.0, 8.0, 8.0],
+            camera_forward: [0.0, 0.0, -1.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 1.0,
+            max_lod: 3,
+            quality: LodQuality::Low,
+            root_radius: 4,
+        };
+        // 直接把粗视距 Cut 标为已交付，省去测试内昂贵的后台生成。
+        let _ = streamer.lod_tree.update(
+            coarse_view,
+            LodContentBounds {
+                generator_y_m: Some(streamer.generator.non_uniform_y_bounds_m()),
+                edited_y_m: None,
+            },
+            |c| streamer.generator.lod_may_be_non_uniform(c),
+        );
+        streamer.view = Some(coarse_view);
+        let coarse_desired: Vec<LodCoord> = streamer.lod_tree.desired().iter().copied().collect();
+        for lod in coarse_desired {
+            streamer.insert_delivered(lod);
+            if lod.level > 0 {
+                let spec = streamer.lod_tree.transition_spec(lod);
+                streamer.delivered_lod_specs.insert(lod, spec);
+            }
+        }
+
+        // 切入细化视图，产生数百个新期望后代与待更新 TransitionSpec 邻块。
+        let fine_view = LodViewParams {
+            viewport_height_px: 720.0,
+            quality: LodQuality::Medium,
+            ..coarse_view
+        };
+        let diff = streamer.lod_tree.update(
+            fine_view,
+            LodContentBounds {
+                generator_y_m: Some(streamer.generator.non_uniform_y_bounds_m()),
+                edited_y_m: None,
+            },
+            |c| streamer.generator.lod_may_be_non_uniform(c),
+        );
+        streamer.view = Some(fine_view);
+        for lod in diff.removed {
+            if streamer.is_delivered(lod) {
+                streamer.stale_delivered.insert(lod);
+            }
+        }
+
+        // 选一个 L0 新叶作为故意未就绪的末端阻塞块，其余所有新期望节点与待改面粗块全部就绪进入 staged_meshes。
+        let all_desired: Vec<LodCoord> = streamer.lod_tree.desired().iter().copied().collect();
+        let held_back = all_desired
+            .iter()
+            .copied()
+            .find(|&lod| lod.level == 0 && !streamer.is_delivered(lod))
+            .expect("细化视图必须包含待交付 L0 叶节点");
+
+        for &lod in &all_desired {
+            if lod == held_back {
+                continue;
+            }
+            if !streamer.is_delivered(lod) || streamer.needs_delivered_spec_update(lod) {
+                streamer
+                    .staged_meshes
+                    .insert(lod, Arc::clone(&streamer.empty_geometry));
+                if lod.level > 0 {
+                    streamer
+                        .staged_lod_specs
+                        .insert(lod, streamer.lod_tree.transition_spec(lod));
+                }
+            }
+        }
+        let initial_staged = streamer.staged_meshes.len();
+        assert!(
+            initial_staged > 100,
+            "回归场景应具备足够规模的待释放网格，实得 {initial_staged}"
+        );
+
+        let mut events = Vec::new();
+        // 首次 flush：不依赖 held_back 的独立节点必须照常释放，依赖 held_back 的巨团必须保持原子拦截。
+        streamer.flush_ready_transitions(&mut events);
+        assert!(
+            !streamer.staged_meshes.is_empty(),
+            "held_back 未就绪时，依赖它的换挡簇不得提前释放"
+        );
+        assert!(
+            streamer.staged_meshes.len() < initial_staged,
+            "与 held_back 无关的独立就绪节点不得被失败记忆化误杀"
+        );
+        let blocked_remaining = streamer.staged_meshes.len();
+
+        // 连续 20 帧未就绪轮询：单帧线性记忆化应无 O(N²) 退化，且未释放节点数保持不变。
+        let t0 = Instant::now();
+        for _ in 0..20 {
+            events.clear();
+            streamer.flush_ready_transitions(&mut events);
+            assert!(events.is_empty());
+            assert_eq!(streamer.staged_meshes.len(), blocked_remaining);
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "20 次阻塞 flush 耗时过长 ({elapsed:?})，疑似退化回 O(N²)"
+        );
+
+        // 最后 1 块 held_back 就绪后，整个阻塞簇必须一次性原子清空。
+        streamer
+            .staged_meshes
+            .insert(held_back, Arc::clone(&streamer.empty_geometry));
+        events.clear();
+        streamer.flush_ready_transitions(&mut events);
+        assert!(streamer.staged_meshes.is_empty());
+        assert!(streamer.stale_delivered.is_empty());
+        assert!(streamer.is_delivered(held_back));
     }
 }
