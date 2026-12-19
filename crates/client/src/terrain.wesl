@@ -318,6 +318,14 @@ fn eval_material_box(
         eval = sample_z_plane(params, world_pos, dpdx_w, dpdy_w, n, sample_normal);
     }
     eval.emissive = modulate_emissive(params, eval.albedo, eval.ao);
+    if sample_normal {
+        let wn_len_sq = dot(eval.world_normal, eval.world_normal);
+        eval.world_normal = select(
+            n,
+            eval.world_normal * inverseSqrt(max(wn_len_sq, 1e-10)),
+            wn_len_sq > 1e-10,
+        );
+    }
     return eval;
 }
 
@@ -331,8 +339,8 @@ fn eval_material_triplanar(
     cam_dist: f32,
     sample_normal: bool,
 ) -> PbrEval {
-    // 远景（>= 112m）退化为单主轴采样 + 硬件 Mipmap，压低 1,024m 纹理带宽。
-    if cam_dist >= 112.0 {
+    // 远景（>= 144m）直接单主轴采样，避免 2km 远山三轴重复取样导致主通道带宽翻倍。
+    if cam_dist >= 144.0 {
         return eval_material_box(slot, world_pos, dpdx_w, dpdy_w, n, an, sample_normal);
     }
 
@@ -347,10 +355,19 @@ fn eval_material_triplanar(
         );
     }
 
-    let sharpness = mix(4.0, 24.0, smoothstep(76.0, 112.0, cam_dist));
-    var tw = pow(an, vec3<f32>(sharpness));
-    tw = tw / max(tw.x + tw.y + tw.z, 1e-5);
-    tw = select(vec3<f32>(0.0), tw, tw >= vec3<f32>(0.08));
+    // 96–144m 平滑收敛至与 eval_material_box 同序的主轴，并以 C0 连续 0.06 死区替代阶跃硬切。
+    let an2 = an * an;
+    var tw_raw = an2 * an2;
+    tw_raw = tw_raw / max(tw_raw.x + tw_raw.y + tw_raw.z, 1e-5);
+    var dom = vec3<f32>(0.0, 0.0, 1.0);
+    if an.y >= an.x && an.y >= an.z {
+        dom = vec3<f32>(0.0, 1.0, 0.0);
+    } else if an.x >= an.z {
+        dom = vec3<f32>(1.0, 0.0, 0.0);
+    }
+    let far_t = smoothstep(96.0, 144.0, cam_dist);
+    var tw = mix(tw_raw, dom, far_t);
+    tw = max(tw - vec3<f32>(0.06), vec3<f32>(0.0));
     tw = tw / max(tw.x + tw.y + tw.z, 1e-5);
 
     var albedo = vec3<f32>(0.0);
@@ -380,9 +397,16 @@ fn eval_material_triplanar(
         ao += sz.ao * tw.z;
     }
 
+    let wn_len_sq = dot(wn, wn);
+    let out_n = select(
+        n,
+        wn * inverseSqrt(max(wn_len_sq, 1e-10)),
+        wn_len_sq > 1e-10,
+    );
+
     return PbrEval(
         albedo,
-        normalize(wn),
+        out_n,
         roughness,
         ao,
         modulate_emissive(params, albedo, ao),

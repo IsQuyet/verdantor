@@ -850,4 +850,25 @@ emissive_light = [3, 9, 14]
         );
         assert!(saw_brick_gpu, "打包网格必须还原重排后硬方块 core:brick");
     }
+
+    #[test]
+    fn terrain_wesl_shaders_parse_with_bevy_wesl_frontend() {
+        let terrain = bevy::shader::Shader::from_wesl(
+            include_str!("terrain.wesl"),
+            "embedded://client/terrain.wesl",
+        );
+        assert!(
+            !terrain.imports.is_empty(),
+            "terrain.wesl 必须通过 Bevy WESL 语法前端解析并提取 bevy_pbr 导入"
+        );
+
+        let prepass = bevy::shader::Shader::from_wesl(
+            include_str!("terrain_prepass.wesl"),
+            "embedded://client/terrain_prepass.wesl",
+        );
+        assert!(
+            !prepass.imports.is_empty(),
+            "terrain_prepass.wesl 必须通过 Bevy WESL 语法前端解析并提取 bevy_pbr 导入"
+        );
+    }
 }
