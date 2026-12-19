@@ -774,12 +774,6 @@ impl VdbVolume {
         }
     }
 
-    /// 显式构造不追踪 `SummaryFlags::EMISSIVE` 的稀疏目录（适用于纯几何/无自发光场景）。
-    #[must_use]
-    pub fn new_without_emissive() -> Self {
-        Self::new(EmissiveRules::NONE)
-    }
-
     #[inline]
     #[must_use]
     pub const fn volume_id(&self) -> u64 {
@@ -1859,7 +1853,7 @@ mod tests {
             liquid: LiquidId(0),
         };
 
-        let mut vol = VdbVolume::new_without_emissive();
+        let mut vol = VdbVolume::new(EmissiveRules::NONE);
         let pt_shared = WorldVoxel::new(4, 5, 6);
         let pt_other = WorldVoxel::new(7, 8, 9);
         let pt_disjoint = WorldVoxel::new(-20, 1, 2);
@@ -1921,7 +1915,7 @@ mod tests {
             liquid: LiquidId(0),
         };
 
-        let mut base = VdbVolume::new_without_emissive();
+        let mut base = VdbVolume::new(EmissiveRules::NONE);
         base.commit_edits(&[(WorldVoxel::new(-5, 3, 12), block_a)]);
 
         let mut forked = base.clone();
@@ -1958,7 +1952,7 @@ mod tests {
             block: BlockId(42),
             liquid: LiquidId(1),
         };
-        let mut vol = VdbVolume::new_without_emissive();
+        let mut vol = VdbVolume::new(EmissiveRules::NONE);
         let edge_pt = WorldVoxel::new(i64::MAX, i64::MAX, i64::MAX);
         vol.commit_edits(&[(edge_pt, marker)]);
 
