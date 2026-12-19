@@ -1020,6 +1020,91 @@ impl WorldStreamer {
         }
     }
 
+    #[inline]
+    fn has_pending_mesh_ready(&self, lod: LodCoord) -> bool {
+        !self.pending_events.is_empty()
+            && self
+                .pending_events
+                .iter()
+                .any(|ev| matches!(ev, WorldEvent::MeshReady { coord, .. } if *coord == lod))
+    }
+
+    #[inline]
+    fn is_target_delivered(&self, lod: LodCoord) -> bool {
+        if !self.is_delivered(lod)
+            || self.staged_meshes.contains_key(&lod)
+            || self.lod_overlay.has_refresh(lod)
+        {
+            return false;
+        }
+        if lod.level == 0 {
+            let c = lod.coord;
+            !self.needs_mesh.contains(&c)
+                && !self.ready_mesh.contains(&c)
+                && !self.in_flight_mesh.contains_key(&c)
+                && !self.dirty_in_flight_mesh.contains(&c)
+        } else {
+            self.delivered_lod_specs.get(&lod) == Some(&self.lod_tree.transition_spec(lod))
+                && !self.in_flight_lod.contains_key(&lod)
+        }
+    }
+
+    /// 只读判断指定节点是否同时属于当前规范 Render Cut 且已在权威流式器完成最新目标交付（仅供基准探针边界采样）。
+    #[must_use]
+    pub fn is_target_delivered_desired(&self, lod: LodCoord) -> bool {
+        self.is_desired(lod) && self.is_target_delivered(lod) && !self.has_pending_mesh_ready(lod)
+    }
+
+    /// 只读返回当前规范 Render Cut 的唯一空间需求总数及权威流式器已完成目标交付的块数（仅基准阶段边界调用）。
+    #[must_use]
+    pub fn spatial_demand_counts(&self) -> (usize, usize) {
+        let desired = self.lod_tree.desired();
+        let delivered_target = desired
+            .iter()
+            .filter(|&&lod| self.is_target_delivered(lod) && !self.has_pending_mesh_ready(lod))
+            .count();
+        (desired.len(), delivered_target)
+    }
+
+    /// 只读查询单个 L0 空间参考点在权威流式器中的目标覆盖与已交付状态（仅供基准阶段边界抽查，零堆分配）。
+    ///
+    /// 返回 `(desired_target, target_delivered_ready, delivered_cover_count, highest_delivered_cover, is_uniform_sky)`。
+    #[must_use]
+    pub fn probe_point_coverage(
+        &self,
+        l0_coord: ChunkCoord,
+    ) -> (Option<LodCoord>, bool, usize, Option<LodCoord>, bool) {
+        let l0 = LodCoord::l0(l0_coord);
+        let desired = self.desired_covering_node(l0);
+        let target_ready =
+            desired.is_some_and(|d| self.is_target_delivered(d) && !self.has_pending_mesh_ready(d));
+
+        let mut cover_count = 0_usize;
+        let mut highest_cover = None;
+        let mut cur = l0;
+        loop {
+            if self.is_delivered(cur) {
+                cover_count += 1;
+                highest_cover = Some(cur);
+            }
+            if cur.level >= MAX_LOD_LEVEL {
+                break;
+            }
+            cur = cur.parent();
+        }
+
+        let is_uniform_sky = self.generator.is_chunk_uniform_sky(l0_coord)
+            && desired.is_none_or(|d| !self.lod_overlay.has_dirty_in_node(d));
+
+        (
+            desired,
+            target_ready,
+            cover_count,
+            highest_cover,
+            is_uniform_sky,
+        )
+    }
+
     /// 使用默认投影参数（45° FOV / 720p SSE 参考高度）更新关注中心与根网格半径。
     pub fn update_focus(&mut self, center: ChunkCoord, load_radius: i64) {
         self.update_focus_with_projection(
