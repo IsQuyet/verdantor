@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, RwLock},
 };
 
@@ -29,6 +29,7 @@ static EMPTY_BLOCK_CHUNK: ChunkData = ChunkData::uniform(VoxelSample::AIR);
 #[derive(Default)]
 pub(crate) struct LodOverlay {
     dirty_l0: HashSet<ChunkCoord>,
+    dirty_y_coords: BTreeSet<i64>,
     lod_to_dirty: HashMap<LodCoord, Vec<ChunkCoord>>,
     chunk_cache: Arc<RwLock<HashMap<ChunkCoord, Arc<ChunkData>>>>,
     refresh_pending: HashSet<LodCoord>,
@@ -173,10 +174,34 @@ impl LodOverlay {
         })
     }
 
+    /// 查询落在世界垂直窗口 `[min_y_m, max_y_m]` 内的稀疏脏 L0 块垂直包围区间（米），
+    /// 避免地面旧编辑与高空浮岛编辑跨数千米空域相互拉长垂直根栈。
+    #[must_use]
+    pub(crate) fn dirty_y_bounds_in_range_m(
+        &self,
+        min_y_m: f32,
+        max_y_m: f32,
+    ) -> Option<(f32, f32)> {
+        if self.dirty_y_coords.is_empty() {
+            return None;
+        }
+        let chunk_m = crate::collision::CHUNK_SIZE_METERS;
+        let min_cy = (min_y_m / chunk_m).floor() as i64;
+        let max_cy = (max_y_m / chunk_m).ceil() as i64;
+        if min_cy > max_cy {
+            return None;
+        }
+        let mut range = self.dirty_y_coords.range(min_cy..=max_cy);
+        let first = *range.next()?;
+        let last = range.next_back().copied().unwrap_or(first);
+        Some((first as f32 * chunk_m, (last + 1) as f32 * chunk_m))
+    }
+
     fn register_coord(&mut self, coord: ChunkCoord, max_lod: u8) {
         if !self.dirty_l0.insert(coord) {
             return;
         }
+        self.dirty_y_coords.insert(coord.y);
         for_each_affected_lod(coord, max_lod, |lod| {
             self.lod_to_dirty.entry(lod).or_default().push(coord);
         });

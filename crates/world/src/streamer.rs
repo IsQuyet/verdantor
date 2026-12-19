@@ -19,7 +19,7 @@ use crate::{
     lighting::{ChunkLightSummary, LightChunkUpdate, LightWorld},
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
     lod_overlay::{LodOverlay, LodOverlayJob},
-    lod_tree::{LodQuality, LodTree, LodViewParams, TRANSITION_FACE_DIRS},
+    lod_tree::{LodContentBounds, LodQuality, LodTree, LodViewParams, TRANSITION_FACE_DIRS},
     mesh_cache::{DEFAULT_MESH_LRU_MAX_BYTES, DEFAULT_MESH_LRU_MAX_ENTRIES, MeshLruCache},
     storage::{StorageStats, WorldStorage},
     worldgen::{TerrainGenerator, WorldgenScratch},
@@ -32,7 +32,27 @@ const LIGHT_MICRO_BATCH_SEEDS: usize = 2;
 const INTERACTIVE_GEN_LIMIT_THRESHOLD: usize = 32;
 /// 单次 `dispatch_pending` 中主线程 O(1) 短路交付全均匀空块的数量上限，避免冷加载首帧单次过大突发。
 const MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH: usize = 256;
+/// 相机近身可编辑邻域半径（米）：确保玩家在纯空天（如 +4000m 浮空岛）或深岩（如 -1000m 矿洞）随时可就地放置/挖掘首格并覆盖 L0 邻域构网边带。
+const CAMERA_LOCAL_EDIT_RADIUS_M: f32 = 48.0;
 const MAX_WORLD_WORKER_THREADS: usize = 32;
+
+#[inline]
+fn node_within_camera_local_radius(node: LodCoord, camera_pos: [f32; 3], radius_m: f32) -> bool {
+    let size = node.size_meters();
+    let min_x = node.coord.x as f32 * size;
+    let min_y = node.coord.y as f32 * size;
+    let min_z = node.coord.z as f32 * size;
+    let dx = (min_x - camera_pos[0])
+        .max(0.0)
+        .max(camera_pos[0] - (min_x + size));
+    let dy = (min_y - camera_pos[1])
+        .max(0.0)
+        .max(camera_pos[1] - (min_y + size));
+    let dz = (min_z - camera_pos[2])
+        .max(0.0)
+        .max(camera_pos[2] - (min_z + size));
+    dx * dx + dy * dy + dz * dz <= radius_m * radius_m
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum TransitionAction {
@@ -258,6 +278,7 @@ pub struct WorldStreamer {
     in_flight_lod: HashMap<LodCoord, (u64, TransitionSpec)>,
     delivered: [HashSet<ChunkCoord>; LOD_LEVEL_COUNT],
     delivered_lod_specs: HashMap<LodCoord, TransitionSpec>,
+    delivered_non_empty_l0: HashSet<ChunkCoord>,
     delivered_non_empty_lod: HashSet<LodCoord>,
     hysteresis_l0: HashSet<ChunkCoord>,
     staged_meshes: HashMap<LodCoord, Arc<SurfaceGeometry>>,
@@ -312,6 +333,7 @@ impl WorldStreamer {
             in_flight_lod: HashMap::new(),
             delivered: std::array::from_fn(|_| HashSet::new()),
             delivered_lod_specs: HashMap::new(),
+            delivered_non_empty_l0: HashSet::new(),
             delivered_non_empty_lod: HashSet::new(),
             hysteresis_l0: HashSet::new(),
             staged_meshes: HashMap::new(),
@@ -442,6 +464,7 @@ impl WorldStreamer {
         self.pending_lod.clear();
         self.in_flight_lod.clear();
         self.delivered_lod_specs.clear();
+        self.delivered_non_empty_l0.clear();
         self.delivered_non_empty_lod.clear();
         self.staged_meshes.clear();
         self.staged_lod_specs.clear();
@@ -1223,10 +1246,25 @@ impl WorldStreamer {
         self.view = Some(view);
         self.focus_chunk = focus_chunk;
 
+        let root_size_m = crate::collision::CHUNK_SIZE_METERS * (1_u32 << view.max_lod) as f32;
+        let rcy = (view.camera_pos[1] / root_size_m).floor() as i64;
+        let view_min_y_m = rcy.saturating_sub(view.root_radius) as f32 * root_size_m;
+        let view_max_y_m =
+            (rcy.saturating_add(view.root_radius).saturating_add(1)) as f32 * root_size_m;
+        let content = LodContentBounds {
+            generator_y_m: Some(self.generator.non_uniform_y_bounds_m()),
+            edited_y_m: self
+                .lod_overlay
+                .dirty_y_bounds_in_range_m(view_min_y_m, view_max_y_m),
+        };
         let overlay = &self.lod_overlay;
-        let diff = self
-            .lod_tree
-            .update(view, |coord| overlay.has_dirty_in_node(coord));
+        let generator = &self.generator;
+        let cam = view.camera_pos;
+        let diff = self.lod_tree.update_with_summary(view, content, |coord| {
+            overlay.has_dirty_in_node(coord)
+                || generator.lod_may_be_non_uniform(coord)
+                || node_within_camera_local_radius(coord, cam, CAMERA_LOCAL_EDIT_RADIUS_M)
+        });
         let cut_changed = !diff.is_empty();
         if !cut_changed && !force && prev_view.is_some() && prev_focus_chunk == focus_chunk {
             return;
@@ -2386,6 +2424,11 @@ impl WorldStreamer {
     ) {
         if lod.level == 0 {
             self.sync_l0_collider(lod.coord, &geom);
+            if geom.is_empty() {
+                self.delivered_non_empty_l0.remove(&lod.coord);
+            } else {
+                self.delivered_non_empty_l0.insert(lod.coord);
+            }
         } else if geom.is_empty() {
             self.delivered_non_empty_lod.remove(&lod);
         } else {
@@ -2399,12 +2442,18 @@ impl WorldStreamer {
 
     fn cache_unloaded_l0(&mut self, lod: LodCoord) {
         if lod.level == 0 {
-            let geom = self
-                .collider
-                .remove_geometry(lod.coord)
-                .unwrap_or_else(|| Arc::clone(&self.empty_geometry));
+            let was_non_empty = self.delivered_non_empty_l0.remove(&lod.coord);
+            let removed = self.collider.remove_geometry(lod.coord);
             if !self.stale_edited_l0.remove(&lod.coord) {
-                self.mesh_cache.insert(lod, TransitionSpec::NONE, geom);
+                if let Some(geom) = removed {
+                    self.mesh_cache.insert(lod, TransitionSpec::NONE, geom);
+                } else if !was_non_empty {
+                    self.mesh_cache.insert(
+                        lod,
+                        TransitionSpec::NONE,
+                        Arc::clone(&self.empty_geometry),
+                    );
+                }
             }
         }
     }
@@ -4409,9 +4458,14 @@ mod tests {
             caves: false,
             ..TerrainConfig::default()
         });
+        assert!(
+            !generator.is_chunk_uniform_sky(ChunkCoord::new(0, 18, 0)),
+            "base_height=600 (300m) 实心高地不得被生成器误判为纯空天"
+        );
         let mut streamer = WorldStreamer::new(generator, StreamerConfig::default());
+        // 1. 相机位于高空 y=600m 俯瞰 300m 高地：高地仍处于粗节点覆盖下，绝不得误判为空域放行穿地。
         streamer.update_view(LodViewParams {
-            camera_pos: [8.0, 300.0, 8.0],
+            camera_pos: [8.0, 600.0, 8.0],
             camera_forward: [0.0, -1.0, 0.0],
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px: 720.0,
@@ -4421,11 +4475,91 @@ mod tests {
         });
         let mut ev = Vec::new();
         streamer.wait_until_idle(&mut ev);
-
         assert!(
             !streamer.is_aabb_collision_ready([7.4, 298.0, 7.4], [8.6, 301.8, 8.6]),
             "base_height=600 (300m) 实心高地处于粗节点时绝不得误判为空域放行穿地"
         );
+
+        // 2. 移除 O1 硬编码海拔带后，相机落到 300m 高地表面时必须正常细化为 L0 并构建真实碰撞几何，
+        //    而远处仍由粗节点覆盖的高地区域依旧严格返回未就绪（不误判为空域）。
+        ev.clear();
+        streamer.update_view(LodViewParams {
+            camera_pos: [8.0, 300.0, 8.0],
+            camera_forward: [0.0, -1.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: MAX_LOD_LEVEL,
+            quality: LodQuality::Medium,
+            root_radius: 4,
+        });
+        streamer.wait_until_idle(&mut ev);
+        assert!(
+            streamer.collider().contains(ChunkCoord::new(0, 18, 0)),
+            "300m 高地表面应正常细化为 L0 并生成真实碰撞体"
+        );
+        assert!(
+            !streamer.is_aabb_collision_ready([399.4, 298.0, 7.4], [400.6, 301.8, 8.6]),
+            "远处粗节点覆盖的 300m 高地仍绝不得误判为空域放行穿地"
+        );
+    }
+
+    #[test]
+    fn streamer_o1_sky_island_at_4000m_and_deep_mine_at_minus_1000m() {
+        let brick = ContentRegistry::builtin_core()
+            .block_id_by_name("core:brick")
+            .unwrap();
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut streamer = WorldStreamer::new(generator, StreamerConfig::default());
+
+        // 1. 浮空岛 y = +4,000m (cy = 250): 垂直根栈不得向 0m 地表膨胀，且可直接就地建造并生成碰撞体。
+        let sky_view = LodViewParams {
+            camera_pos: [8.0, 4_000.0, 8.0],
+            camera_forward: [0.0, -1.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: MAX_LOD_LEVEL,
+            quality: LodQuality::Medium,
+            root_radius: 4,
+        };
+        streamer.update_view(sky_view);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+        let (sky_ry_min, sky_ry_max) = streamer.lod_tree.root_y_span().unwrap();
+        assert!(
+            sky_ry_max - sky_ry_min < 2,
+            "+4000m 浮空岛垂直根栈应仅 1-2 层，实得 {sky_ry_min}..={sky_ry_max}"
+        );
+        let sky_chunk = ChunkCoord::new(0, 250, 0);
+        let sky_origin = sky_chunk.origin_voxel().unwrap();
+        let sky_edit = streamer.edit_block(
+            [sky_origin[0] + 4, sky_origin[1] + 4, sky_origin[2] + 4],
+            brick,
+        );
+        assert_eq!(sky_edit.modified_voxels, 1);
+        assert!(streamer.collider().contains(sky_chunk));
+
+        // 2. 深地矿洞 y = -1,000m (cy = -63): 同样可直接就地建造/挖掘并保持紧凑垂直根栈。
+        let deep_view = LodViewParams {
+            camera_pos: [8.0, -1_000.0, 8.0],
+            root_radius: 2,
+            ..sky_view
+        };
+        ev.clear();
+        streamer.update_view(deep_view);
+        streamer.wait_until_idle(&mut ev);
+        let (deep_ry_min, deep_ry_max) = streamer.lod_tree.root_y_span().unwrap();
+        assert!(
+            deep_ry_max - deep_ry_min < 2,
+            "-1000m 深地垂直根栈应仅 1-2 层，实得 {deep_ry_min}..={deep_ry_max}"
+        );
+        let deep_chunk = ChunkCoord::new(0, -63, 0);
+        let deep_origin = deep_chunk.origin_voxel().unwrap();
+        let deep_edit = streamer.edit_block(
+            [deep_origin[0] + 4, deep_origin[1] + 4, deep_origin[2] + 4],
+            brick,
+        );
+        assert_eq!(deep_edit.modified_voxels, 1);
+        assert!(streamer.collider().contains(deep_chunk));
     }
 
     #[test]

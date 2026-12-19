@@ -237,6 +237,40 @@ impl<Id: Copy + Eq + Default> PaletteBrick<Id> {
         Self::encode(&values, threshold)
     }
 
+    /// 检查砖内是否实际存在满足谓词的 ID：
+    /// 调色板未命中时以 `O(P)` 零解包直接返回 `false`；仅当调色板命中候选条目时才扫描
+    /// 压缩位码（最坏 `O(512)`）以兼容含死条目的未压缩砖，避免误报。
+    #[must_use]
+    pub fn any_active_entry(&self, pred: impl Fn(Id) -> bool) -> bool {
+        match &self.storage {
+            Storage::Uniform(value) => pred(*value),
+            Storage::Palette {
+                entries,
+                bits,
+                indices,
+                ..
+            } => {
+                if !entries.iter().any(|&id| pred(id)) {
+                    return false;
+                }
+                let bits = usize::from(*bits);
+                let codes_per_word = 64 / bits;
+                let code_mask = (1_u64 << bits) - 1;
+                for &word in indices.iter() {
+                    let mut w = word;
+                    for _ in 0..codes_per_word {
+                        if pred(entries[(w & code_mask) as usize]) {
+                            return true;
+                        }
+                        w >>= bits;
+                    }
+                }
+                false
+            }
+            Storage::Direct { ids, .. } => ids.iter().any(|&id| pred(id)),
+        }
+    }
+
     #[must_use]
     pub const fn uniform_value(&self) -> Option<Id> {
         match self.storage {

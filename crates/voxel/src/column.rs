@@ -156,11 +156,19 @@ impl Brick for NaturalBrick {
 }
 
 /// 不可变 Brick 槽位的借用视图（均匀槽位不分配 Brick）。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub enum BrickView<'a, Value, B> {
     Uniform(Value),
     Mixed(&'a B),
 }
+
+impl<Value: Copy, B> Clone for BrickView<'_, Value, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Value: Copy, B> Copy for BrickView<'_, Value, B> {}
 
 impl<Id: Copy + Eq + Default> BrickView<'_, Id, PaletteBrick<Id>> {
     #[must_use]
@@ -357,11 +365,16 @@ impl<B: Brick> Column<B> {
     }
 
     pub(crate) fn compact(&mut self) {
-        for brick in BrickIndex::all() {
-            let bit = 1_u64 << brick.linear();
-            if self.present & bit == 0 {
-                continue;
-            }
+        self.compact_touched(u64::MAX);
+    }
+
+    pub(crate) fn compact_touched(&mut self, touched_mask: u64) {
+        let mut mask = self.present & touched_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as u8;
+            mask &= mask - 1;
+            let brick = BrickIndex::new(idx).expect("idx < 64");
+            let bit = 1_u64 << idx;
             let rank = self.rank(brick);
             let slots = self
                 .slots
@@ -383,8 +396,13 @@ impl<B: Brick> Column<B> {
                 }
             }
         }
-        if let Some(slots) = self.slots.as_mut() {
+        if let Some(slots) = self.slots.as_mut()
+            && slots.capacity() > slots.len()
+        {
             Arc::make_mut(slots).shrink_to_fit();
+        }
+        if self.present != u64::MAX {
+            return;
         }
         let Some(first) = (match self.view(BrickIndex::new(0).expect("0 < 64")) {
             BrickView::Uniform(value) => Some(value),
@@ -434,15 +452,29 @@ impl<B: Brick> Column<B> {
         (bricks, count)
     }
 
-    pub(crate) fn heap_bytes(&self) -> usize {
+    pub(crate) fn memory_breakdown(&self) -> (usize, usize, usize) {
         match &self.slots {
-            None => 0,
+            None => (0, 0, 0),
             Some(slots) => {
-                Self::DIRECTORY_OWNER_BYTES
-                    + slots.capacity() * size_of::<Slot<B>>()
-                    + slots.iter().map(Slot::heap_bytes).sum::<usize>()
+                let dir_bytes =
+                    Self::DIRECTORY_OWNER_BYTES + slots.capacity() * size_of::<Slot<B>>();
+                let mut brick_bytes = 0;
+                let mut shared_bricks = 0;
+                for slot in slots.iter() {
+                    let b = slot.heap_bytes();
+                    if b > 0 {
+                        brick_bytes += b;
+                        shared_bricks += 1;
+                    }
+                }
+                (dir_bytes, brick_bytes, shared_bricks)
             }
         }
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let (dir_bytes, brick_bytes, _) = self.memory_breakdown();
+        dir_bytes + brick_bytes
     }
 
     pub(crate) fn encode_bytes(&self, out: &mut Vec<u8>) {

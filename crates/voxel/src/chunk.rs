@@ -24,6 +24,21 @@ impl MemoryUsage {
     }
 }
 
+/// 单个混合写页的堆内存细项（页头/列目录 vs `8³` 压缩 Brick 载荷）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PageMemoryBreakdown {
+    pub header_bytes: usize,
+    pub brick_payload_bytes: usize,
+    pub shared_bricks: usize,
+}
+
+impl PageMemoryBreakdown {
+    #[must_use]
+    pub const fn total_heap_bytes(self) -> usize {
+        self.header_bytes + self.brick_payload_bytes
+    }
+}
+
 /// 三列标识：自然、方块、液体。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnKind {
@@ -272,6 +287,231 @@ impl ChunkData {
             inline_bytes: size_of::<Self>(),
             heap_bytes,
         }
+    }
+
+    #[must_use]
+    pub fn memory_breakdown(&self) -> PageMemoryBreakdown {
+        match &self.payload {
+            Payload::Uniform(_) => PageMemoryBreakdown::default(),
+            Payload::Mixed(chunk) => {
+                let (nd, nb, ns) = chunk.columns.natural.memory_breakdown();
+                let (bd, bb, bs) = chunk.columns.block.memory_breakdown();
+                let (ld, lb, ls) = chunk.columns.liquid.memory_breakdown();
+                PageMemoryBreakdown {
+                    header_bytes: Self::MIXED_OWNER_BYTES + nd + bd + ld,
+                    brick_payload_bytes: nb + bb + lb,
+                    shared_bricks: ns + bs + ls,
+                }
+            }
+        }
+    }
+
+    pub(crate) fn mixed_columns(&self) -> Option<&Chunk> {
+        match &self.payload {
+            Payload::Uniform(_) => None,
+            Payload::Mixed(chunk) => Some(&chunk.columns),
+        }
+    }
+
+    /// 将当前 32³ 块中 `[src_min[0]..src_min[0]+span[0]]` 等子盒高速解包写入 `out` 的对应区域。
+    /// `out` 按 `x + out_dims[0] * (y + out_dims[1] * z)` 线性排布。
+    pub(crate) fn read_box_overlap(
+        &self,
+        src_min: [u8; 3],
+        span: [u8; 3],
+        dst_min: [usize; 3],
+        out_dims: [usize; 3],
+        out: &mut [VoxelSample],
+    ) {
+        let stride_y = out_dims[0];
+        let stride_z = out_dims[0] * out_dims[1];
+        if let Payload::Uniform(value) = &self.payload {
+            let sx = usize::from(span[0]);
+            for dz in 0..usize::from(span[2]) {
+                let z_off = (dst_min[2] + dz) * stride_z;
+                for dy in 0..usize::from(span[1]) {
+                    let row = z_off + (dst_min[1] + dy) * stride_y + dst_min[0];
+                    out[row..row + sx].fill(*value);
+                }
+            }
+            return;
+        }
+
+        let b_edge = usize::from(BRICK_EDGE);
+        let x0 = usize::from(src_min[0]);
+        let y0 = usize::from(src_min[1]);
+        let z0 = usize::from(src_min[2]);
+        let x1 = x0 + usize::from(span[0]);
+        let y1 = y0 + usize::from(span[1]);
+        let z1 = z0 + usize::from(span[2]);
+
+        let bx0 = x0 / b_edge;
+        let by0 = y0 / b_edge;
+        let bz0 = z0 / b_edge;
+        let bx1 = (x1 - 1) / b_edge;
+        let by1 = (y1 - 1) / b_edge;
+        let bz1 = (z1 - 1) / b_edge;
+
+        let mut nat_buf = [NaturalSample::AIR; BRICK_VOLUME];
+        let mut blk_buf = [BlockId(0); BRICK_VOLUME];
+        let mut liq_buf = [LiquidId(0); BRICK_VOLUME];
+
+        for bz in bz0..=bz1 {
+            let brick_z0 = bz * b_edge;
+            let lz0 = z0.saturating_sub(brick_z0);
+            let lz1 = (z1 - brick_z0).min(b_edge);
+            for by in by0..=by1 {
+                let brick_y0 = by * b_edge;
+                let ly0 = y0.saturating_sub(brick_y0);
+                let ly1 = (y1 - brick_y0).min(b_edge);
+                for bx in bx0..=bx1 {
+                    let brick_x0 = bx * b_edge;
+                    let lx0 = x0.saturating_sub(brick_x0);
+                    let lx1 = (x1 - brick_x0).min(b_edge);
+                    let brick = BrickIndex::from_coords(bx as u8, by as u8, bz as u8)
+                        .expect("32³ 内砖坐标合法");
+
+                    let nat_view = self.natural_brick(brick);
+                    let blk_view = self.block_brick(brick);
+                    let liq_view = self.liquid_brick(brick);
+
+                    if let (
+                        BrickView::Uniform(nat),
+                        BrickView::Uniform(blk),
+                        BrickView::Uniform(liq),
+                    ) = (nat_view, blk_view, liq_view)
+                    {
+                        let sample = VoxelSample {
+                            natural: nat,
+                            block: blk,
+                            liquid: liq,
+                        };
+                        let run = lx1 - lx0;
+                        for lz in lz0..lz1 {
+                            let oz = dst_min[2] + (brick_z0 + lz - z0);
+                            let z_off = oz * stride_z;
+                            for ly in ly0..ly1 {
+                                let oy = dst_min[1] + (brick_y0 + ly - y0);
+                                let ox = dst_min[0] + (brick_x0 + lx0 - x0);
+                                let row = z_off + oy * stride_y + ox;
+                                out[row..row + run].fill(sample);
+                            }
+                        }
+                        continue;
+                    }
+
+                    let nat_uni = match nat_view {
+                        BrickView::Uniform(v) => Some(v),
+                        BrickView::Mixed(m) => {
+                            m.decode_into(&mut nat_buf);
+                            None
+                        }
+                    };
+                    let blk_uni = match blk_view {
+                        BrickView::Uniform(v) => Some(v),
+                        BrickView::Mixed(m) => {
+                            m.decode_into(&mut blk_buf);
+                            None
+                        }
+                    };
+                    let liq_uni = match liq_view {
+                        BrickView::Uniform(v) => Some(v),
+                        BrickView::Mixed(m) => {
+                            m.decode_into(&mut liq_buf);
+                            None
+                        }
+                    };
+
+                    for lz in lz0..lz1 {
+                        let oz = dst_min[2] + (brick_z0 + lz - z0);
+                        let z_off = oz * stride_z;
+                        for ly in ly0..ly1 {
+                            let oy = dst_min[1] + (brick_y0 + ly - y0);
+                            let ox = dst_min[0] + (brick_x0 + lx0 - x0);
+                            let row = z_off + oy * stride_y + ox;
+                            let src_row = b_edge * (ly + b_edge * lz);
+                            for (i, lx) in (lx0..lx1).enumerate() {
+                                let bi = src_row + lx;
+                                out[row + i] = VoxelSample {
+                                    natural: nat_uni.unwrap_or_else(|| nat_buf[bi]),
+                                    block: blk_uni.unwrap_or_else(|| blk_buf[bi]),
+                                    liquid: liq_uni.unwrap_or_else(|| liq_buf[bi]),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 批量按 `8³` 砖分组编辑（已按 `brick` 排序且去重）并自动折叠/压缩。
+    pub(crate) fn apply_grouped_edits(&self, sorted_edits: &[(ChunkIndex, VoxelSample)]) -> Self {
+        if sorted_edits.is_empty() {
+            return self.clone();
+        }
+        let mut working = match &self.payload {
+            Payload::Uniform(value) => Chunk::uniform(*value),
+            Payload::Mixed(chunk) => chunk.columns.clone(),
+        };
+        let mut nat_buf: Vec<(BrickVoxel, NaturalSample)> = Vec::new();
+        let mut blk_buf: Vec<(BrickVoxel, BlockId)> = Vec::new();
+        let mut liq_buf: Vec<(BrickVoxel, LiquidId)> = Vec::new();
+        let mut nat_touched = 0_u64;
+        let mut blk_touched = 0_u64;
+        let mut liq_touched = 0_u64;
+
+        let mut i = 0;
+        while i < sorted_edits.len() {
+            let (brick, _) = sorted_edits[i].0.split();
+            let bit = 1_u64 << brick.linear();
+            nat_buf.clear();
+            blk_buf.clear();
+            liq_buf.clear();
+            while i < sorted_edits.len() {
+                let (b, voxel) = sorted_edits[i].0.split();
+                if b != brick {
+                    break;
+                }
+                let sample = sorted_edits[i].1;
+                if working.natural.get(brick, voxel) != sample.natural {
+                    nat_buf.push((voxel, sample.natural));
+                }
+                if working.block.get(brick, voxel) != sample.block {
+                    blk_buf.push((voxel, sample.block));
+                }
+                if working.liquid.get(brick, voxel) != sample.liquid {
+                    liq_buf.push((voxel, sample.liquid));
+                }
+                i += 1;
+            }
+            if !nat_buf.is_empty() {
+                working.natural.edit(brick, &nat_buf);
+                nat_touched |= bit;
+            }
+            if !blk_buf.is_empty() {
+                working.block.edit(brick, &blk_buf);
+                blk_touched |= bit;
+            }
+            if !liq_buf.is_empty() {
+                working.liquid.edit(brick, &liq_buf);
+                liq_touched |= bit;
+            }
+        }
+
+        if (nat_touched | blk_touched | liq_touched) == 0 {
+            return self.clone();
+        }
+        if nat_touched != 0 {
+            working.natural.compact_touched(nat_touched);
+        }
+        if blk_touched != 0 {
+            working.block.compact_touched(blk_touched);
+        }
+        if liq_touched != 0 {
+            working.liquid.compact_touched(liq_touched);
+        }
+        Self::from_chunk(working)
     }
 
     #[must_use]
@@ -528,6 +768,26 @@ impl ChunkEditor {
     pub fn finish(self) -> ChunkData {
         match self.working {
             Some(chunk) => ChunkData::from_chunk(chunk),
+            None => self.data,
+        }
+    }
+
+    /// 冻结为新的不可变 [`ChunkData`]，并仅对本次改动过的 `8³` 砖位图执行增量压缩与均匀折叠。
+    #[must_use]
+    pub fn finish_compacted(self) -> ChunkData {
+        match self.working {
+            Some(mut chunk) => {
+                if self.changed[0] != 0 {
+                    chunk.natural.compact_touched(self.changed[0]);
+                }
+                if self.changed[1] != 0 {
+                    chunk.block.compact_touched(self.changed[1]);
+                }
+                if self.changed[2] != 0 {
+                    chunk.liquid.compact_touched(self.changed[2]);
+                }
+                ChunkData::from_chunk(chunk)
+            }
             None => self.data,
         }
     }

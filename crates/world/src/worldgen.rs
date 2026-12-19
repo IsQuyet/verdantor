@@ -681,6 +681,37 @@ impl TerrainGenerator {
         self.coarse_uniform_chunk(oy) == Some(VoxelSample::AIR)
     }
 
+    /// 返回程序化地形可能包含非均匀体素（地表、海面或洞穴）的解析世界垂直包围区间（米）。
+    /// 严格处于该区间之外的未编辑区域保证为均匀纯空天或均匀深岩。
+    #[must_use]
+    pub fn non_uniform_y_bounds_m(&self) -> (f32, f32) {
+        let base = self.config.base_height as f32;
+        let sea = self.config.sea_level as f32;
+        let surface_min_v = base - self.max_relief - 4.0 * self.max_normalizer;
+        let min_v = if self.config.caves {
+            surface_min_v.min(base + CAVE_MIN_REL_Y - 4.0)
+        } else {
+            surface_min_v
+        };
+        let surface_max_v = base + self.max_relief + 2.5 * self.max_normalizer;
+        let max_v = surface_max_v.max(sea + 1.0);
+        (
+            min_v * crate::collision::VOXEL_SIZE_METERS,
+            max_v * crate::collision::VOXEL_SIZE_METERS,
+        )
+    }
+
+    /// 基于解析垂直汇总判断指定 LOD 节点是否可能包含程序化非均匀地形（地表、海面或洞穴）。
+    #[inline]
+    #[must_use]
+    pub fn lod_may_be_non_uniform(&self, lod: LodCoord) -> bool {
+        let (min_band, max_band) = self.non_uniform_y_bounds_m();
+        let size = lod.size_meters();
+        let min_y = lod.coord.y as f32 * size;
+        let max_y = min_y + size;
+        max_y > min_band && min_y < max_band
+    }
+
     fn coarse_uniform_chunk(&self, oy: i64) -> Option<VoxelSample> {
         let base = self.config.base_height as f32;
         let min_y = oy as f32 + 0.5;

@@ -31,6 +31,12 @@ impl NaturalBrick {
         }
     }
 
+    /// 检查自然砖内是否实际存在满足谓词的材质编号（调色板未命中 `O(P)` 零解包，命中时最坏 `O(512)` 校验位码，全程免密度解包）。
+    #[must_use]
+    pub fn any_active_material(&self, pred: impl Fn(NaturalId) -> bool) -> bool {
+        self.ids.any_active_entry(pred)
+    }
+
     #[must_use]
     pub fn get(&self, voxel: BrickVoxel) -> NaturalSample {
         let material = self.ids.get(voxel);
