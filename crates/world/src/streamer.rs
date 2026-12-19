@@ -32,8 +32,10 @@ const LIGHT_MICRO_BATCH_SEEDS: usize = 2;
 const INTERACTIVE_GEN_LIMIT_THRESHOLD: usize = 32;
 /// 单次 `dispatch_pending` 中主线程 O(1) 短路交付全均匀空块的数量上限，避免冷加载首帧单次过大突发。
 const MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH: usize = 256;
-/// 相机近身可编辑邻域半径（米）：确保玩家在纯空天（如 +4000m 浮空岛）或深岩（如 -1000m 矿洞）随时可就地放置/挖掘首格并覆盖 L0 邻域构网边带。
-const CAMERA_LOCAL_EDIT_RADIUS_M: f32 = 48.0;
+/// 相机近身可编辑邻域半径（米，1 个 L0 区块边长）：
+/// 仅保活玩家脚下/手边紧邻 L0 块，确保在纯空天（如 +4000m 浮空岛）或深岩（如 -1000m 矿洞）随时可就地放置/挖掘首格，
+/// 避免扩大至 48m 造成纯空域强制细分 200+ 冗余 L0 块。
+const CAMERA_LOCAL_EDIT_RADIUS_M: f32 = crate::collision::CHUNK_SIZE_METERS;
 const MAX_WORLD_WORKER_THREADS: usize = 32;
 
 #[inline]
@@ -894,6 +896,11 @@ impl WorldStreamer {
                 .sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
         }
     }
+    #[must_use]
+    pub fn is_desired_l0(&self, coord: ChunkCoord) -> bool {
+        self.lod_tree.contains_l0(coord)
+    }
+
     pub fn chunk(&self, coord: ChunkCoord) -> Option<&Arc<ChunkData>> {
         self.chunks.get(&coord)
     }

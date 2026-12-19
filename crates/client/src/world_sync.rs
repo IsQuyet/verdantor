@@ -4206,7 +4206,14 @@ mod tests {
             )));
             std::fs::create_dir_all(&dir.0).unwrap();
 
-            let generator = TerrainGenerator::new(TerrainConfig::default());
+            // 设定 y=18m 平坦地表（base_height=36 体素），使 (1,1,-1) (y=16..32m) 属于真实地表 L0 需求块，
+            // 而 anc=L1(1,1,0) (y=32..64m) 处于纯空域（7 个空兄弟 + 1 个 target_c0 脏砖块），无需人为拉大引擎流式半径。
+            let generator = TerrainGenerator::new(TerrainConfig {
+                base_height: 36,
+                relief: 0.0,
+                caves: false,
+                ..TerrainConfig::default()
+            });
             let storage = Arc::new(WorldStorage::open(&dir.0, generator.config().seed).unwrap());
             let mut seed_chunk = generator.generate_chunk(target_c0);
             let lp = voxel::LocalPos::from_world_voxel(2 * 32 + 4, 2 * 32 + 4, 4);
@@ -4308,7 +4315,7 @@ mod tests {
                                         c.coord.y + dy,
                                         c.coord.z + dz,
                                     );
-                                    if s.chunk(nb).is_none() {
+                                    if s.is_desired_l0(nb) && s.chunk(nb).is_none() {
                                         return false;
                                     }
                                 }

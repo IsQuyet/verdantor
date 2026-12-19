@@ -701,15 +701,120 @@ impl TerrainGenerator {
         )
     }
 
-    /// 基于解析垂直汇总判断指定 LOD 节点是否可能包含程序化非均匀地形（地表、海面或洞穴）。
-    #[inline]
+    /// 基于 3D 局部保守单态汇总（全局 Y 早退 + 宏观倍频 5×5 局部采样 ± 解析 Lipschitz 界 + 高频倍频幅值包络 + 洞穴/海面带）
+    /// 判断指定 LOD 节点是否可能包含程序化非均匀地形（地表、海面或洞穴）。
+    ///
+    /// 即使世界存在高海拔山峰，低洼平原/谷地上方的纯空天节点与山峰深处的纯岩节点也能基于局部高度界提前返回 `false` 避免无意义细分。
     #[must_use]
     pub fn lod_may_be_non_uniform(&self, lod: LodCoord) -> bool {
         let (min_band, max_band) = self.non_uniform_y_bounds_m();
         let size = lod.size_meters();
         let min_y = lod.coord.y as f32 * size;
         let max_y = min_y + size;
-        max_y > min_band && min_y < max_band
+        if !(max_y > min_band && min_y < max_band) {
+            return false;
+        }
+
+        let step = 1_i64 << lod.level;
+        let span = i64::from(CHUNK_EDGE) * step;
+        let (Some(ox), Some(oy), Some(oz)) = (
+            lod.coord.x.checked_mul(span),
+            lod.coord.y.checked_mul(span),
+            lod.coord.z.checked_mul(span),
+        ) else {
+            return true;
+        };
+
+        // 节点体素垂直包围盒（含 ±step 构网 Halo 边带）
+        let halo_min_y = oy.saturating_sub(step);
+        let halo_max_y = oy.saturating_add(span).saturating_add(step);
+        let node_min_y_v = halo_min_y as f32;
+        let node_max_y_v = halo_max_y as f32;
+
+        // 宏观倍频（Octave 0，占总起伏 16/21）在 5×5 均匀格点上采样，高频倍频（Octave 1..）直接用解析幅值包络（<= 0.75 * amp）界定，
+        // 避免高频倍频双向加倍；单层 2D 五次平滑梯度噪声在全部 8×8 单位梯度对上满足 |noise| < 0.75 且 |d(noise)/du| < 3.8（单测穷举验证）。
+        let relief_abs = self.config.relief.abs();
+        let macro_spec = HEIGHT_OCTAVES[0];
+        let macro_amp = relief_abs * macro_spec.weight * 1.4;
+        let macro_cell = f32::from(1_u16 << macro_spec.shift);
+        let detail_amp_bound: f32 = HEIGHT_OCTAVES[1..]
+            .iter()
+            .map(|o| relief_abs * o.weight * 1.4 * 0.75)
+            .sum();
+
+        const GRID_STEPS: i64 = 4; // 5x5 采样点，覆盖 [ox - step, ox + span + step]
+        let total_span_x = span.saturating_add(2 * step);
+        let hw = total_span_x as f32 / (2.0 * GRID_STEPS as f32) + 1.0;
+        let macro_lip = macro_amp * (3.8 * 2.0 * hw / macro_cell).min(1.5);
+        let local_half_band = macro_lip + detail_amp_bound;
+
+        let base_f = self.config.base_height as f32;
+        let (local_min_h, local_max_h) = if local_half_band < self.max_relief {
+            let x0 = ox.saturating_sub(step);
+            let z0 = oz.saturating_sub(step);
+            let mut s_min = f32::INFINITY;
+            let mut s_max = f32::NEG_INFINITY;
+            for iz in 0..=GRID_STEPS {
+                let wz = z0.saturating_add((total_span_x * iz) / GRID_STEPS);
+                for ix in 0..=GRID_STEPS {
+                    let wx = x0.saturating_add((total_span_x * ix) / GRID_STEPS);
+                    let h0 = base_f + self.eval_height_octave_at(0, wx, wz);
+                    s_min = s_min.min(h0);
+                    s_max = s_max.max(h0);
+                }
+            }
+            (
+                (s_min - local_half_band).max(base_f - self.max_relief),
+                (s_max + local_half_band).min(base_f + self.max_relief),
+            )
+        } else {
+            (base_f - self.max_relief, base_f + self.max_relief)
+        };
+
+        // 1. 严格高于局部地表：全在海平面以上为纯空天，全在海平面以下为均匀纯水体（均无表面）。
+        if node_min_y_v >= local_max_h + 2.5 * self.max_normalizer
+            && (halo_min_y >= self.config.sea_level || halo_max_y <= self.config.sea_level)
+        {
+            return false;
+        }
+
+        // 2. 严格低于局部地表且不触及洞穴带：保证为均匀纯实心岩石。
+        let in_cave_band = self.config.caves
+            && (node_max_y_v - base_f) >= CAVE_MIN_REL_Y - 4.0
+            && (node_min_y_v - base_f) <= CAVE_MAX_REL_Y + 4.0;
+        if !in_cave_band && node_max_y_v <= local_min_h - 4.0 * self.max_normalizer {
+            return false;
+        }
+
+        true
+    }
+
+    #[inline]
+    fn eval_height_octave_at(&self, octave_idx: usize, wx: i64, wz: i64) -> f32 {
+        let spec = HEIGHT_OCTAVES[octave_idx];
+        let amp = self.config.relief * spec.weight * 1.4;
+        let domain = HEIGHT_DOMAIN + octave_idx as u64;
+        let shift = spec.shift;
+        let cell = 1_i64 << shift;
+        let inv_cell = 1.0_f32 / cell as f32;
+        let mask = cell - 1;
+        let cell_x = wx >> shift;
+        let cell_z = wz >> shift;
+        let tx = ((wx & mask) as f32 + 0.5) * inv_cell;
+        let tz = ((wz & mask) as f32 + 0.5) * inv_cell;
+        let g00 = grad2(self.config.seed, domain, cell_x, cell_z);
+        let g10 = grad2(self.config.seed, domain, cell_x + 1, cell_z);
+        let g01 = grad2(self.config.seed, domain, cell_x, cell_z + 1);
+        let g11 = grad2(self.config.seed, domain, cell_x + 1, cell_z + 1);
+        let fx = fade(tx);
+        let fz = fade(tz);
+        let d00 = g00[0] * tx + g00[1] * tz;
+        let d10 = g10[0] * (tx - 1.0) + g10[1] * tz;
+        let d01 = g01[0] * tx + g01[1] * (tz - 1.0);
+        let d11 = g11[0] * (tx - 1.0) + g11[1] * (tz - 1.0);
+        let nx0 = d00 + fx * (d10 - d00);
+        let nx1 = d01 + fx * (d11 - d01);
+        (nx0 + fz * (nx1 - nx0)) * amp
     }
 
     fn coarse_uniform_chunk(&self, oy: i64) -> Option<VoxelSample> {
@@ -1422,5 +1527,106 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn height_octave_lipschitz_constant_is_strictly_bounded_below_3_8() {
+        const S: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        const GRADS: [[f32; 2]; 8] = [
+            [1.0, 0.0],
+            [-1.0, 0.0],
+            [0.0, 1.0],
+            [0.0, -1.0],
+            [S, S],
+            [-S, S],
+            [S, -S],
+            [-S, -S],
+        ];
+        let mut max_abs_val = 0.0_f32;
+        let mut max_abs_deriv = 0.0_f32;
+        for &g00 in &GRADS {
+            for &g10 in &GRADS {
+                for &g01 in &GRADS {
+                    for &g11 in &GRADS {
+                        for iu in 0..=20 {
+                            let tx = iu as f32 / 20.0;
+                            let fx = fade(tx);
+                            let dfx = fade_deriv(tx);
+                            for iv in 0..=20 {
+                                let tz = iv as f32 / 20.0;
+                                let fz = fade(tz);
+                                let d00 = g00[0] * tx + g00[1] * tz;
+                                let d10 = g10[0] * (tx - 1.0) + g10[1] * tz;
+                                let d01 = g01[0] * tx + g01[1] * (tz - 1.0);
+                                let d11 = g11[0] * (tx - 1.0) + g11[1] * (tz - 1.0);
+                                let nx0 = d00 + fx * (d10 - d00);
+                                let nx1 = d01 + fx * (d11 - d01);
+                                let val = nx0 + fz * (nx1 - nx0);
+                                let dnx0_dx = dfx * (d10 - d00) + g00[0] + fx * (g10[0] - g00[0]);
+                                let dnx1_dx = dfx * (d11 - d01) + g01[0] + fx * (g11[0] - g01[0]);
+                                let d_dx = dnx0_dx + fz * (dnx1_dx - dnx0_dx);
+                                max_abs_val = max_abs_val.max(val.abs());
+                                max_abs_deriv = max_abs_deriv.max(d_dx.abs());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            max_abs_val < 0.75,
+            "单倍频噪声幅值上界应严格小于 0.75，实得 {max_abs_val}"
+        );
+        assert!(
+            max_abs_deriv < 3.8,
+            "单倍频轴向导数上界应严格小于 3.8，实得 {max_abs_deriv}"
+        );
+    }
+
+    #[test]
+    fn high_relief_3d_lipschitz_pruning_has_zero_false_negatives_and_prunes_valley_sky() {
+        let generator = TerrainGenerator::new(TerrainConfig {
+            seed: 0x5645_5244_414E_5431,
+            base_height: 0,
+            sea_level: -400,
+            relief: 400.0,
+            caves: false,
+        });
+        let mut scratch = WorldgenScratch::default();
+        let (min_band_m, max_band_m) = generator.non_uniform_y_bounds_m();
+        assert!(
+            max_band_m > 180.0 && min_band_m < -180.0,
+            "高起伏山脉全局垂直带应超过 ±180m，实得 [{min_band_m}, {max_band_m}]"
+        );
+
+        let mut pruned_inside_global_band = 0_usize;
+        let mut non_uniform_checked = 0_usize;
+        for cz in -3..=3_i64 {
+            for cx in -3..=3_i64 {
+                for cy in -10..=10_i64 {
+                    let coord = ChunkCoord::new(cx, cy, cz);
+                    let lod = LodCoord::l0(coord);
+                    let min_y_m = cy as f32 * 16.0;
+                    let max_y_m = min_y_m + 16.0;
+                    let in_global = max_y_m > min_band_m && min_y_m < max_band_m;
+                    let predicted = generator.lod_may_be_non_uniform(lod);
+                    let chunk = generator.generate_chunk_with(coord, &mut scratch);
+                    if chunk.uniform_value().is_none() {
+                        non_uniform_checked += 1;
+                        assert!(
+                            predicted,
+                            "零漏剪不变量违反：非均匀高起伏块 {coord:?} 被 lod_may_be_non_uniform 误判为均匀"
+                        );
+                    } else if in_global && !predicted {
+                        pruned_inside_global_band += 1;
+                    }
+                }
+            }
+        }
+        assert!(non_uniform_checked > 0);
+        assert!(
+            pruned_inside_global_band > 0,
+            "高起伏山脉场景中，谷地上空与山峰深底位于全局垂直带内的纯空/纯岩块应被 3D 局部 Lipschitz 界成功剪除"
+        );
     }
 }
