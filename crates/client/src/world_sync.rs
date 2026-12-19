@@ -484,6 +484,25 @@ pub struct SyncQueueSnapshot {
     pub pack_install_ms: f32,
 }
 
+/// 基准阶段边界对固定空间参考点的覆盖分类结果（绝不进入生产热路径）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpatialProbeStatus {
+    TargetPrecisionReady,
+    ValidParentFallback,
+    ValidEmptyAir,
+    MissingOrOverlapping,
+}
+
+/// 基准阶段边界的唯一空间需求与目标交付对账快照（绝不进入生产热路径）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, world::serde::Serialize)]
+#[serde(crate = "world::serde")]
+pub(crate) struct SpatialDemandSnapshot {
+    pub(crate) desired_chunks: usize,
+    pub(crate) streamer_delivered_target_chunks: usize,
+    pub(crate) delivered_target_chunks: usize,
+    pub(crate) undelivered_target_chunks: usize,
+}
+
 /// 可选的初始内存世界种子覆写（供 `--seed` / `--repro-pose` 直达复现使用）。
 #[derive(Resource, Debug, Clone, Copy)]
 pub(crate) struct InitialWorldSeed(pub(crate) u64);
@@ -739,6 +758,10 @@ impl WorldSyncState {
 
     #[cfg(test)]
     pub(crate) fn seed_test_installed_bytes(&mut self, coord: LodCoord, gpu_bytes: usize) {
+        if let Some(prev) = self.installed.remove(&coord) {
+            self.subtract_installed_stats(coord, &prev);
+            self.resident_gpu_bytes -= prev.gpu_bytes;
+        }
         self.installed.insert(
             coord,
             InstalledChunk {
@@ -754,6 +777,242 @@ impl WorldSyncState {
         );
         self.resident_gpu_bytes += gpu_bytes;
         self.installed_by_level[coord.level as usize] += 1;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_sync_from_streamer(&mut self, streamer: &WorldStreamer) {
+        self.last_stats = streamer.stats();
+        self.streamer_idle = streamer.is_idle();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_apply_mesh_event(&mut self, ev: WorldEvent, defer_install: bool) {
+        match ev {
+            WorldEvent::MeshReady { coord, geometry } => {
+                self.cancel_pending_pack(coord);
+                if geometry.is_empty() {
+                    if let Some(prev) = self.installed.remove(&coord) {
+                        self.subtract_installed_stats(coord, &prev);
+                        self.resident_gpu_bytes -= prev.gpu_bytes;
+                    }
+                    if let Some(prev) = self.remove_superseded(coord) {
+                        self.subtract_installed_stats(coord, &prev);
+                        self.resident_gpu_bytes -= prev.gpu_bytes;
+                    }
+                } else if defer_install {
+                    let dummy = InstalledChunk {
+                        entity: Entity::PLACEHOLDER,
+                        mesh: Handle::default(),
+                        source_geom: Arc::downgrade(&geometry),
+                        input_vertices: geometry.vertices.len(),
+                        output_vertices: geometry.vertices.len(),
+                        triangles: geometry.indices.len() / 3,
+                        gpu_bytes: 4096,
+                        casts_shadow: true,
+                    };
+                    self.insert_pending_install(coord, PendingInstallItem::Restored(dummy));
+                } else {
+                    self.seed_test_installed_bytes(coord, 4096);
+                    self.chunks_installed_total += 1;
+                }
+            }
+            WorldEvent::MeshUnloaded(coord) => {
+                self.cancel_pending_pack(coord);
+                self.chunks_unloaded_total += 1;
+                if let Some(prev) = self.installed.remove(&coord) {
+                    if defer_install && self.has_pending_overlap(coord) {
+                        self.insert_superseded(coord, prev);
+                    } else {
+                        self.subtract_installed_stats(coord, &prev);
+                        self.resident_gpu_bytes -= prev.gpu_bytes;
+                    }
+                }
+            }
+            WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_drain_pending_installs(&mut self, max_count: usize) -> usize {
+        let mut keys: Vec<LodCoord> = self.pending_install.keys().copied().collect();
+        keys.sort_unstable();
+        let mut drained = 0_usize;
+        for coord in keys.into_iter().take(max_count) {
+            if let Some(PendingInstallItem::Restored(chunk)) = self.remove_pending_install(coord) {
+                let bytes = chunk.gpu_bytes;
+                self.seed_test_installed_bytes(coord, bytes);
+                self.chunks_installed_total += 1;
+                drained += 1;
+            }
+        }
+        let resolved: Vec<LodCoord> = self
+            .superseded
+            .keys()
+            .copied()
+            .filter(|&s| !self.has_pending_overlap(s))
+            .collect();
+        for s in resolved {
+            if let Some(old) = self.remove_superseded(s) {
+                self.subtract_installed_stats(s, &old);
+                self.resident_gpu_bytes -= old.gpu_bytes;
+            }
+        }
+        drained
+    }
+
+    /// 只读汇总当前唯一空间需求数与客户端已完成目标交付的块数（仅基准阶段边界调用）。
+    #[must_use]
+    pub(crate) fn spatial_demand_snapshot(
+        &self,
+        streamer: Option<&WorldStreamer>,
+    ) -> SpatialDemandSnapshot {
+        let Some(streamer) = streamer else {
+            let queued =
+                self.pending_pack.len() + self.in_flight_pack.len() + self.pending_install.len();
+            let installed = self.installed.len();
+            let desired = installed + queued;
+            return SpatialDemandSnapshot {
+                desired_chunks: desired,
+                streamer_delivered_target_chunks: desired,
+                delivered_target_chunks: installed,
+                undelivered_target_chunks: queued,
+            };
+        };
+
+        let (desired_chunks, streamer_delivered_target_chunks) = streamer.spatial_demand_counts();
+        let client_queued_target = self
+            .pending_pack
+            .keys()
+            .chain(self.in_flight_pack.keys())
+            .chain(self.pending_install.keys())
+            .filter(|&&coord| streamer.is_target_delivered_desired(coord))
+            .count();
+        let delivered_target_chunks =
+            streamer_delivered_target_chunks.saturating_sub(client_queued_target);
+        let undelivered_target_chunks = desired_chunks.saturating_sub(delivered_target_chunks);
+        SpatialDemandSnapshot {
+            desired_chunks,
+            streamer_delivered_target_chunks,
+            delivered_target_chunks,
+            undelivered_target_chunks,
+        }
+    }
+
+    /// 只读抽查单个世界坐标参考点的流式交付覆盖状态（仅基准阶段边界调用，零堆分配）。
+    #[must_use]
+    pub(crate) fn probe_spatial_point(
+        &self,
+        world_pos_m: [f32; 3],
+        streamer: Option<&WorldStreamer>,
+    ) -> SpatialProbeStatus {
+        let l0_coord = ChunkCoord::new(
+            (world_pos_m[0] / CHUNK_SIZE_METERS).floor() as i64,
+            (world_pos_m[1] / CHUNK_SIZE_METERS).floor() as i64,
+            (world_pos_m[2] / CHUNK_SIZE_METERS).floor() as i64,
+        );
+        let l0 = LodCoord::l0(l0_coord);
+
+        let mut visible_count = 0_usize;
+        let mut visible_node = None;
+        let mut cur = l0;
+        loop {
+            if self.installed.contains_key(&cur) {
+                visible_count += 1;
+                visible_node = Some(cur);
+            }
+            if self.superseded.contains_key(&cur) {
+                visible_count += 1;
+                visible_node = Some(cur);
+            }
+            if cur.level >= MAX_LOD_LEVEL {
+                break;
+            }
+            cur = cur.parent();
+        }
+        if visible_count > 1 {
+            return SpatialProbeStatus::MissingOrOverlapping;
+        }
+
+        let is_client_queued = |node: LodCoord| -> bool {
+            self.pending_pack.contains_key(&node)
+                || self.in_flight_pack.contains_key(&node)
+                || self.pending_install.contains_key(&node)
+        };
+
+        let Some(streamer) = streamer else {
+            let mut any_queued = false;
+            let mut q = l0;
+            loop {
+                if is_client_queued(q) {
+                    any_queued = true;
+                    break;
+                }
+                if q.level >= MAX_LOD_LEVEL {
+                    break;
+                }
+                q = q.parent();
+            }
+            if any_queued {
+                return if visible_count == 1 {
+                    SpatialProbeStatus::ValidParentFallback
+                } else {
+                    SpatialProbeStatus::MissingOrOverlapping
+                };
+            }
+            if let Some(vis) = visible_node {
+                return if self.installed.contains_key(&vis) {
+                    SpatialProbeStatus::TargetPrecisionReady
+                } else {
+                    SpatialProbeStatus::ValidParentFallback
+                };
+            }
+            return if world_pos_m[1] >= 48.0 {
+                SpatialProbeStatus::ValidEmptyAir
+            } else {
+                SpatialProbeStatus::MissingOrOverlapping
+            };
+        };
+
+        let (desired, target_streamer_ready, streamer_cover_count, _highest_cover, is_uniform_sky) =
+            streamer.probe_point_coverage(l0_coord);
+        if streamer_cover_count > 1 {
+            return SpatialProbeStatus::MissingOrOverlapping;
+        }
+        let Some(target) = desired else {
+            return if is_uniform_sky && visible_count == 0 {
+                SpatialProbeStatus::ValidEmptyAir
+            } else {
+                SpatialProbeStatus::MissingOrOverlapping
+            };
+        };
+
+        let target_queued = is_client_queued(target);
+        if target_streamer_ready && !target_queued {
+            match visible_node {
+                Some(vis) if vis == target && self.installed.contains_key(&target) => {
+                    SpatialProbeStatus::TargetPrecisionReady
+                }
+                None => SpatialProbeStatus::ValidEmptyAir,
+                Some(vis) if vis.level > target.level => SpatialProbeStatus::ValidParentFallback,
+                Some(_) => SpatialProbeStatus::MissingOrOverlapping,
+            }
+        } else {
+            match visible_node {
+                Some(vis) if vis.level > target.level => SpatialProbeStatus::ValidParentFallback,
+                Some(vis) if vis == target && self.installed.contains_key(&target) => {
+                    SpatialProbeStatus::ValidParentFallback
+                }
+                Some(vis) if vis.level < target.level => SpatialProbeStatus::ValidParentFallback,
+                Some(_) => SpatialProbeStatus::MissingOrOverlapping,
+                None => {
+                    if is_uniform_sky && streamer_cover_count == 1 {
+                        SpatialProbeStatus::ValidEmptyAir
+                    } else {
+                        SpatialProbeStatus::MissingOrOverlapping
+                    }
+                }
+            }
+        }
     }
 
     pub fn is_settled(&self) -> bool {

@@ -6,6 +6,9 @@ param(
     [ValidateSet("quick", "formal")]
     [string]$Profile = "quick",
 
+    [ValidateSet("straight", "turnaround", "root_jitter")]
+    [string]$Route = "straight",
+
     [string]$Binary = "",
 
     [string]$OutDir = "saves/benchmarks",
@@ -35,6 +38,7 @@ $forbiddenExtra = @(
     "--bench-edit",
     "--bench-persist",
     "--bench-profile",
+    "--bench-route",
     "--bench-out",
     "--bench-output",
     "--bench-expected-res",
@@ -94,6 +98,9 @@ $argList = @(
     "--bench-artifact-id", $artifactId,
     "--bench-runner-id", "$env:COMPUTERNAME"
 )
+if ($Route -ne "straight") {
+    $argList += @("--bench-route", $Route)
+}
 
 $gitCommitRaw = (& git rev-parse HEAD 2>$null)
 $gitCommitCode = $LASTEXITCODE
