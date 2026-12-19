@@ -415,45 +415,99 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
         eval = eval_material_box(slot, world_pos, dpdx_w, dpdy_w, geom_n, an, sample_normal);
     } else {
         let ids = in.mat_ids;
-        let w_sum = max(dot(in.mat_weights, vec4<f32>(1.0)), 1e-5);
-        let w = in.mat_weights / w_sum;
+        let valid_mask = ids != vec4<u32>(0u);
+        var w = select(vec4<f32>(0.0), max(in.mat_weights, vec4<f32>(0.0)), valid_mask);
 
-        // 仅取权重前 2 大的自然材质并跳过微小权重，控制三平面采样带宽。
-        var best0_id = 0u;
-        var best0_w = 0.0;
-        var best1_id = 0u;
-        var best1_w = 0.0;
-        for (var i = 0u; i < 4u; i += 1u) {
-            let id = ids[i];
-            let wi = w[i];
-            if id != 0u && wi > 0.0 {
-                if wi > best0_w {
-                    best1_id = best0_id;
-                    best1_w = best0_w;
-                    best0_id = id;
-                    best0_w = wi;
-                } else if wi > best1_w {
-                    best1_id = id;
-                    best1_w = wi;
+        // 合并重复材质槽位权重，避免对同一材质重复采样。
+        if ids.y != 0u && ids.y == ids.x {
+            w.x += w.y;
+            w.y = 0.0;
+        }
+        if ids.z != 0u {
+            if ids.z == ids.x {
+                w.x += w.z;
+                w.z = 0.0;
+            } else if ids.z == ids.y {
+                w.y += w.z;
+                w.z = 0.0;
+            }
+        }
+        if ids.w != 0u {
+            if ids.w == ids.x {
+                w.x += w.w;
+                w.w = 0.0;
+            } else if ids.w == ids.y {
+                w.y += w.w;
+                w.w = 0.0;
+            } else if ids.w == ids.z {
+                w.z += w.w;
+                w.w = 0.0;
+            }
+        }
+
+        // 沿 1–4 路有效自然材质权重平滑混合，跳过零权重与空槽位以保持 1–2 材质零额外采样。
+        var active_w = 0.0;
+        var albedo = vec3<f32>(0.0);
+        var wn = vec3<f32>(0.0);
+        var roughness = 0.0;
+        var ao = 0.0;
+        var emissive = vec3<f32>(0.0);
+
+        let w_sum = dot(w, vec4<f32>(1.0));
+        if w_sum > 1e-5 {
+            w = w / w_sum;
+            for (var i = 0u; i < 4u; i += 1u) {
+                let wi = w[i];
+                if wi > 1e-4 {
+                    let slot = lookup_natural_slot(ids[i]);
+                    let ei = eval_material_triplanar(
+                        slot,
+                        world_pos,
+                        dpdx_w,
+                        dpdy_w,
+                        geom_n,
+                        an,
+                        cam_dist,
+                        sample_normal,
+                    );
+                    albedo += ei.albedo * wi;
+                    wn += ei.world_normal * wi;
+                    roughness += ei.roughness * wi;
+                    ao += ei.ao * wi;
+                    emissive += ei.emissive * wi;
+                    active_w += wi;
                 }
             }
         }
 
-        let slot0 = lookup_natural_slot(best0_id);
-        let e0 = eval_material_triplanar(
-            slot0,
-            world_pos,
-            dpdx_w,
-            dpdy_w,
-            geom_n,
-            an,
-            cam_dist,
-            sample_normal,
-        );
-        if best1_id != 0u && best1_w >= 0.04 {
-            let slot1 = lookup_natural_slot(best1_id);
-            let e1 = eval_material_triplanar(
-                slot1,
+        if active_w > 1e-5 {
+            let inv_w = 1.0 / active_w;
+            let n_len_sq = dot(wn, wn);
+            let blended_n = select(
+                geom_n,
+                wn * inverseSqrt(max(n_len_sq, 1e-10)),
+                n_len_sq > 1e-10,
+            );
+            eval = PbrEval(
+                albedo * inv_w,
+                blended_n,
+                roughness * inv_w,
+                ao * inv_w,
+                emissive * inv_w,
+            );
+        } else {
+            var fallback_id = 0u;
+            if ids.x != 0u {
+                fallback_id = ids.x;
+            } else if ids.y != 0u {
+                fallback_id = ids.y;
+            } else if ids.z != 0u {
+                fallback_id = ids.z;
+            } else if ids.w != 0u {
+                fallback_id = ids.w;
+            }
+            eval = eval_material_triplanar(
+                lookup_natural_slot(fallback_id),
                 world_pos,
                 dpdx_w,
                 dpdy_w,
@@ -462,18 +516,6 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
                 cam_dist,
                 sample_normal,
             );
-            let inv_w = 1.0 / (best0_w + best1_w);
-            let w0 = best0_w * inv_w;
-            let w1 = best1_w * inv_w;
-            eval = PbrEval(
-                e0.albedo * w0 + e1.albedo * w1,
-                normalize(e0.world_normal * w0 + e1.world_normal * w1),
-                e0.roughness * w0 + e1.roughness * w1,
-                e0.ao * w0 + e1.ao * w1,
-                e0.emissive * w0 + e1.emissive * w1,
-            );
-        } else {
-            eval = e0;
         }
     }
 
