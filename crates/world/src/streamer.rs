@@ -258,6 +258,7 @@ pub struct WorldStreamer {
     in_flight_lod: HashMap<LodCoord, (u64, TransitionSpec)>,
     delivered: [HashSet<ChunkCoord>; LOD_LEVEL_COUNT],
     delivered_lod_specs: HashMap<LodCoord, TransitionSpec>,
+    delivered_non_empty_lod: HashSet<LodCoord>,
     hysteresis_l0: HashSet<ChunkCoord>,
     staged_meshes: HashMap<LodCoord, Arc<SurfaceGeometry>>,
     staged_lod_specs: HashMap<LodCoord, TransitionSpec>,
@@ -311,6 +312,7 @@ impl WorldStreamer {
             in_flight_lod: HashMap::new(),
             delivered: std::array::from_fn(|_| HashSet::new()),
             delivered_lod_specs: HashMap::new(),
+            delivered_non_empty_lod: HashSet::new(),
             hysteresis_l0: HashSet::new(),
             staged_meshes: HashMap::new(),
             staged_lod_specs: HashMap::new(),
@@ -440,6 +442,7 @@ impl WorldStreamer {
         self.pending_lod.clear();
         self.in_flight_lod.clear();
         self.delivered_lod_specs.clear();
+        self.delivered_non_empty_lod.clear();
         self.staged_meshes.clear();
         self.staged_lod_specs.clear();
         self.stale_delivered.clear();
@@ -1066,26 +1069,40 @@ impl WorldStreamer {
         (desired.len(), delivered_target)
     }
 
-    /// 只读查询单个 L0 空间参考点在权威流式器中的目标覆盖与已交付状态（仅供基准阶段边界抽查，零堆分配）。
+    /// 只读查询单个世界坐标参考点在权威流式器中的目标覆盖与真实几何/介质状态（仅供基准阶段边界抽查）。
     ///
-    /// 返回 `(desired_target, target_delivered_ready, delivered_cover_count, highest_delivered_cover, is_uniform_sky)`。
+    /// 返回 `(desired_target, target_delivered_ready, target_has_geometry, delivered_cover_count, is_point_air)`：
+    /// - `target_has_geometry`: 目标节点在权威流式器中是否实际交付了非空表面三角形（L0 查 `collider`，L1+ 查 `delivered_non_empty_lod`）；
+    /// - `is_point_air`: 仅在目标非故障且该点由纯空天或真实解码/生成体素确证为空气时为 `true`（绝不把缺失网格或地下纯实体误判为空域）。
     #[must_use]
     pub fn probe_point_coverage(
         &self,
-        l0_coord: ChunkCoord,
-    ) -> (Option<LodCoord>, bool, usize, Option<LodCoord>, bool) {
+        world_pos_m: [f32; 3],
+    ) -> (Option<LodCoord>, bool, bool, usize, bool) {
+        let vx = (world_pos_m[0] / crate::collision::VOXEL_SIZE_METERS).floor() as i64;
+        let vy = (world_pos_m[1] / crate::collision::VOXEL_SIZE_METERS).floor() as i64;
+        let vz = (world_pos_m[2] / crate::collision::VOXEL_SIZE_METERS).floor() as i64;
+        let l0_coord = ChunkCoord::from_world_voxel(vx, vy, vz);
+        let local = LocalPos::from_world_voxel(vx, vy, vz);
         let l0 = LodCoord::l0(l0_coord);
         let desired = self.desired_covering_node(l0);
-        let target_ready =
-            desired.is_some_and(|d| self.is_target_delivered(d) && !self.has_pending_mesh_ready(d));
+        let is_faulted = self.is_chunk_faulted(l0_coord);
+        let target_ready = !is_faulted
+            && desired
+                .is_some_and(|d| self.is_target_delivered(d) && !self.has_pending_mesh_ready(d));
+        let target_has_geometry = desired.is_some_and(|d| {
+            if d.level == 0 {
+                self.collider.contains(d.coord)
+            } else {
+                self.delivered_non_empty_lod.contains(&d)
+            }
+        });
 
         let mut cover_count = 0_usize;
-        let mut highest_cover = None;
         let mut cur = l0;
         loop {
             if self.is_delivered(cur) {
                 cover_count += 1;
-                highest_cover = Some(cur);
             }
             if cur.level >= MAX_LOD_LEVEL {
                 break;
@@ -1093,15 +1110,35 @@ impl WorldStreamer {
             cur = cur.parent();
         }
 
-        let is_uniform_sky = self.generator.is_chunk_uniform_sky(l0_coord)
+        let is_uniform_sky = !is_faulted
+            && self.generator.is_chunk_uniform_sky(l0_coord)
             && desired.is_none_or(|d| !self.lod_overlay.has_dirty_in_node(d));
+        let is_voxel_air = |sample: voxel::VoxelSample| -> bool {
+            !sample.natural.is_inside()
+                && sample.block == BlockId(0)
+                && sample.liquid == voxel::LiquidId(0)
+        };
+        let is_point_air = if is_faulted {
+            false
+        } else if is_uniform_sky {
+            true
+        } else if target_ready && !target_has_geometry {
+            if let Some(chunk) = self.chunks.get(&l0_coord) {
+                is_voxel_air(chunk.get(local.index()))
+            } else {
+                load_or_generate_chunk(self.storage.as_deref(), &self.generator, l0_coord)
+                    .is_ok_and(|chunk| is_voxel_air(chunk.get(local.index())))
+            }
+        } else {
+            false
+        };
 
         (
             desired,
             target_ready,
+            target_has_geometry,
             cover_count,
-            highest_cover,
-            is_uniform_sky,
+            is_point_air,
         )
     }
 
@@ -2324,6 +2361,10 @@ impl WorldStreamer {
     ) {
         if lod.level == 0 {
             self.sync_l0_collider(lod.coord, &geom);
+        } else if geom.is_empty() {
+            self.delivered_non_empty_lod.remove(&lod);
+        } else {
+            self.delivered_non_empty_lod.insert(lod);
         }
         events.push(WorldEvent::MeshReady {
             coord: lod,
@@ -2588,6 +2629,7 @@ impl WorldStreamer {
     fn remove_delivered(&mut self, lod: LodCoord) -> bool {
         if lod.level > 0 {
             self.delivered_lod_specs.remove(&lod);
+            self.delivered_non_empty_lod.remove(&lod);
         }
         self.delivered[lod.level as usize].remove(&lod.coord)
     }

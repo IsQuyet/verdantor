@@ -973,13 +973,18 @@ impl WorldSyncState {
             };
         };
 
-        let (desired, target_streamer_ready, streamer_cover_count, _highest_cover, is_uniform_sky) =
-            streamer.probe_point_coverage(l0_coord);
+        let (
+            desired,
+            target_streamer_ready,
+            target_has_geometry,
+            streamer_cover_count,
+            is_point_air,
+        ) = streamer.probe_point_coverage(world_pos_m);
         if streamer_cover_count > 1 {
             return SpatialProbeStatus::MissingOrOverlapping;
         }
         let Some(target) = desired else {
-            return if is_uniform_sky && visible_count == 0 {
+            return if is_point_air && visible_count == 0 {
                 SpatialProbeStatus::ValidEmptyAir
             } else {
                 SpatialProbeStatus::MissingOrOverlapping
@@ -988,13 +993,32 @@ impl WorldSyncState {
 
         let target_queued = is_client_queued(target);
         if target_streamer_ready && !target_queued {
-            match visible_node {
-                Some(vis) if vis == target && self.installed.contains_key(&target) => {
-                    SpatialProbeStatus::TargetPrecisionReady
+            if target_has_geometry {
+                // 权威流式器确认该块含非空表面几何：客户端缺失可见网格绝不得盲标为 ValidEmptyAir。
+                match visible_node {
+                    Some(vis) if vis == target && self.installed.contains_key(&target) => {
+                        SpatialProbeStatus::TargetPrecisionReady
+                    }
+                    Some(vis) if vis.level > target.level => {
+                        SpatialProbeStatus::ValidParentFallback
+                    }
+                    None | Some(_) => SpatialProbeStatus::MissingOrOverlapping,
                 }
-                None => SpatialProbeStatus::ValidEmptyAir,
-                Some(vis) if vis.level > target.level => SpatialProbeStatus::ValidParentFallback,
-                Some(_) => SpatialProbeStatus::MissingOrOverlapping,
+            } else {
+                // 权威流式器确证该块为空几何（0 三角形）：按真实体素区分合法空域与内部纯实体。
+                match visible_node {
+                    None => {
+                        if is_point_air {
+                            SpatialProbeStatus::ValidEmptyAir
+                        } else {
+                            SpatialProbeStatus::TargetPrecisionReady
+                        }
+                    }
+                    Some(vis) if vis.level > target.level => {
+                        SpatialProbeStatus::ValidParentFallback
+                    }
+                    Some(_) => SpatialProbeStatus::MissingOrOverlapping,
+                }
             }
         } else {
             match visible_node {
@@ -1005,7 +1029,7 @@ impl WorldSyncState {
                 Some(vis) if vis.level < target.level => SpatialProbeStatus::ValidParentFallback,
                 Some(_) => SpatialProbeStatus::MissingOrOverlapping,
                 None => {
-                    if is_uniform_sky && streamer_cover_count == 1 {
+                    if is_point_air && streamer_cover_count == 1 {
                         SpatialProbeStatus::ValidEmptyAir
                     } else {
                         SpatialProbeStatus::MissingOrOverlapping

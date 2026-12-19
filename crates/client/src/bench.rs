@@ -1159,7 +1159,7 @@ struct DeliveryProbeTracker {
     global_settle_ms: Option<f64>,
     catch_up_settled_ticks: usize,
     root_boundary_z_m: f32,
-    jitter_phase_m: f32,
+    jitter_phase_m: f64,
     jitter_last_side: i8,
     jitter_crossings: usize,
     jitter_max_excursion_m: f32,
@@ -2679,6 +2679,7 @@ fn build_report(
         outbound.as_ref(),
         return_leg.as_ref(),
         catch_up.as_ref(),
+        delivery_probe.as_ref(),
         camera_translation,
         termination,
     );
@@ -2827,6 +2828,7 @@ fn evaluate_validity(
     outbound: Option<&PhaseMetrics>,
     return_leg: Option<&PhaseMetrics>,
     catch_up: Option<&PhaseMetrics>,
+    delivery_probe: Option<&StreamingDeliveryProbeReport>,
     camera_translation: Vec3,
     mut termination: TerminationStatus,
 ) -> ValidityReport {
@@ -2898,6 +2900,29 @@ fn evaluate_validity(
     }
     if !counters_consistent {
         issues.push("cross-phase monotonic clock or sample consistency check failed".to_owned());
+    }
+    if let Some(dp) = delivery_probe
+        && (dp.global_settled || termination == TerminationStatus::Completed)
+        && !dp.coverage_recovered
+    {
+        let bad = dp
+            .catch_up_end
+            .as_ref()
+            .map_or(0, |s| s.spatial_probes.missing_or_overlapping);
+        let parent = dp
+            .catch_up_end
+            .as_ref()
+            .map_or(0, |s| s.spatial_probes.valid_parent_fallback);
+        push(
+            "unrecovered_coverage",
+            format!(
+                "catch-up settled without recovering spatial probes (global_settled={}, missing_or_overlapping={bad}, valid_parent_fallback={parent})",
+                dp.global_settled
+            ),
+        );
+        issues.push(format!(
+            "spatial probe coverage never recovered after catch-up settle (missing_or_overlapping={bad}, valid_parent_fallback={parent})"
+        ));
     }
     let correctness_passed = issues.is_empty();
 
@@ -3359,17 +3384,24 @@ fn advance_root_jitter(
     frame_ms: Option<f64>,
     probe: &mut DeliveryProbeTracker,
 ) -> f32 {
-    let dt = frame_ms.map_or(0.0, |ms| (ms.max(0.0) / 1000.0) as f32);
-    let step = speed_mps * dt;
-    probe.jitter_phase_m += step;
-    let period = 2.0 * ROOT_JITTER_SPAN_M;
-    let u = probe.jitter_phase_m.rem_euclid(period);
-    let offset_z = if u <= ROOT_JITTER_SPAN_M {
-        ROOT_JITTER_HALF_SPAN_M - u
+    let dt = frame_ms.map_or(0.0, |ms| ms.max(0.0) / 1000.0);
+    let step_f64 = f64::from(speed_mps) * dt;
+    let prev_phase = probe.jitter_phase_m;
+    let new_phase = prev_phase + step_f64;
+    probe.jitter_phase_m = new_phase;
+
+    let span = 0.20_f64;
+    let half_span = 0.10_f64;
+    debug_assert!((span as f32 - ROOT_JITTER_SPAN_M).abs() < 1e-6);
+    debug_assert!((half_span as f32 - ROOT_JITTER_HALF_SPAN_M).abs() < 1e-6);
+    let period = 2.0 * span;
+    let u = new_phase.rem_euclid(period);
+    let offset_z = if u <= span {
+        half_span - u
     } else {
-        -ROOT_JITTER_HALF_SPAN_M + (u - ROOT_JITTER_SPAN_M)
+        -half_span + (u - span)
     };
-    let target_world_z = probe.root_boundary_z_m + offset_z;
+    let target_world_z = probe.root_boundary_z_m + offset_z as f32;
     let cur_world = cam_state.world_meters_f32(camera.translation);
     camera.translation.z = cam_state
         .local_from_world([cur_world[0], cur_world[1], target_world_z])
@@ -3379,16 +3411,22 @@ fn advance_root_jitter(
     probe.jitter_max_excursion_m = probe
         .jitter_max_excursion_m
         .max((target_world_z - z_start).abs());
-    let side = if target_world_z >= probe.root_boundary_z_m {
+    let prev_turns = (prev_phase / span).floor() as u64;
+    let new_turns = (new_phase / span).floor() as u64;
+    if new_turns > prev_turns {
+        probe.jitter_max_excursion_m = probe.jitter_max_excursion_m.max(ROOT_JITTER_SPAN_M);
+    }
+
+    // 精确解析三角波在 [prev_phase, new_phase] 内跨过根格边界的次数，避免长帧双次跨界被漏计为 0。
+    let prev_crossings = ((prev_phase + half_span) / span).floor() as u64;
+    let new_crossings = ((new_phase + half_span) / span).floor() as u64;
+    probe.jitter_crossings += new_crossings.saturating_sub(prev_crossings) as usize;
+    probe.jitter_last_side = if target_world_z >= probe.root_boundary_z_m {
         1_i8
     } else {
         -1_i8
     };
-    if side != probe.jitter_last_side {
-        probe.jitter_crossings += 1;
-        probe.jitter_last_side = side;
-    }
-    step
+    step_f64 as f32
 }
 
 fn build_spatial_probe_points(anchor_pos_m: [f32; 3], view_config: ViewConfig) -> Vec<[f32; 3]> {
@@ -5427,6 +5465,27 @@ mod tests {
         assert_eq!(amb_metrics.ambiguous_multi_view_batches, 1);
     }
 
+    fn seed_mock_probe_coverage(app: &mut App, anchor_pos_m: [f32; 3], view_config: ViewConfig) {
+        let mut sync = app.world_mut().resource_mut::<WorldSyncState>();
+        for pt in build_spatial_probe_points(anchor_pos_m, view_config) {
+            if pt[1] >= 48.0 {
+                continue;
+            }
+            let coord = voxel::ChunkCoord::new(
+                (pt[0] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
+                (pt[1] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
+                (pt[2] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
+            );
+            sync.seed_test_installed_bytes(LodCoord::l0(coord), 4096);
+        }
+        let visible = sync.visible_mesh_count();
+        app.world()
+            .resource::<SharedRenderTelemetry>()
+            .0
+            .gpu_ready_meshes
+            .store(visible, Ordering::Relaxed);
+    }
+
     #[test]
     fn turnaround_route_advances_outbound_return_and_catch_up_with_toml_csv_roundtrip() {
         let dir = TempBenchDir::new("turnaround_roundtrip");
@@ -5447,11 +5506,15 @@ mod tests {
         opts.config.expected_resolution = Some((1280, 720));
         opts.config.write_artifacts = true;
         opts.config.output_path = Some(report_path.clone());
+        let view_cfg = opts.config.view_config;
 
         let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
         let (mut inj_s, mut inj_o, mut inj_r, mut inj_c) = (false, false, false, false);
         for _ in 0..2_000 {
-            let phase = app.world().resource::<BenchRunner>().phase;
+            let (phase, catch_anchor) = {
+                let r = app.world().resource::<BenchRunner>();
+                (r.phase, r.probe.catch_up_anchor_pos_m)
+            };
             if phase == BenchPhase::Done {
                 break;
             }
@@ -5471,6 +5534,9 @@ mod tests {
                 sync.chunks_unloaded_total += 3;
                 inj_r = true;
             } else if phase == BenchPhase::CatchUpMeasure && !inj_c {
+                if let Some(anchor) = catch_anchor {
+                    seed_mock_probe_coverage(&mut app, anchor, view_cfg);
+                }
                 let mut sync = app.world_mut().resource_mut::<WorldSyncState>();
                 sync.chunks_installed_total += 5;
                 sync.chunks_unloaded_total += 2;
@@ -5480,7 +5546,11 @@ mod tests {
         }
         assert!(inj_s && inj_o && inj_r && inj_c);
         let out = outcome.lock().unwrap().take().unwrap();
-        assert!(out.is_valid && out.exit_success);
+        assert!(
+            out.is_valid && out.exit_success,
+            "turnaround failed: {:?}",
+            out.failure_codes
+        );
 
         let parsed = parse_toml(&report_path);
         assert_eq!(parsed["scenario"].as_str(), Some(SCENARIO_TURNAROUND_ID));
@@ -5992,11 +6062,15 @@ mod tests {
         opts.config.expected_resolution = Some((1280, 720));
         opts.config.write_artifacts = true;
         opts.config.output_path = Some(report_path.clone());
+        let view_cfg = opts.config.view_config;
 
         let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
-        let mut inj_lru = false;
+        let (mut inj_lru, mut seeded_probes) = (false, false);
         for _ in 0..1_000 {
-            let phase = app.world().resource::<BenchRunner>().phase;
+            let (phase, catch_anchor) = {
+                let r = app.world().resource::<BenchRunner>();
+                (r.phase, r.probe.catch_up_anchor_pos_m)
+            };
             if phase == BenchPhase::Done {
                 break;
             }
@@ -6005,12 +6079,21 @@ mod tests {
                     .resource_mut::<WorldSyncState>()
                     .gpu_lru_restores_total += 7;
                 inj_lru = true;
+            } else if phase == BenchPhase::CatchUpMeasure && !seeded_probes {
+                if let Some(anchor) = catch_anchor {
+                    seed_mock_probe_coverage(&mut app, anchor, view_cfg);
+                }
+                seeded_probes = true;
             }
             step_dt(&mut app, DT_60);
         }
-        assert!(inj_lru);
+        assert!(inj_lru && seeded_probes);
         let out = outcome.lock().unwrap().take().unwrap();
-        assert!(out.is_valid && out.exit_success);
+        assert!(
+            out.is_valid && out.exit_success,
+            "root_jitter failed: {:?}",
+            out.failure_codes
+        );
 
         let parsed = parse_toml(&report_path);
         assert_eq!(parsed["scenario"].as_str(), Some(SCENARIO_ROOT_JITTER_ID));
@@ -6033,10 +6116,291 @@ mod tests {
         assert_eq!(dp["gpu_lru_restores_during_move"].as_integer(), Some(7));
         assert!(dp.get("move_end").is_some());
         assert!(dp.get("catch_up_end").is_some());
+        assert_eq!(dp["coverage_recovered"].as_bool(), Some(true));
         assert!(parsed["catch_up"]["frames"].as_integer().unwrap() >= 1);
 
         let csv_text = fs::read_to_string(out.raw_samples_path.unwrap()).unwrap();
         assert!(csv_text.lines().skip(1).any(|l| l.starts_with("moving,")));
         assert!(csv_text.lines().skip(1).any(|l| l.starts_with("catch_up,")));
+    }
+
+    #[test]
+    fn spatial_probe_rejects_dropped_non_empty_chunk_and_distinguishes_air_from_solid() {
+        use world::{LodQuality, LodViewParams, StreamerConfig, TerrainConfig, TerrainGenerator};
+
+        let generator = TerrainGenerator::new(TerrainConfig {
+            caves: false,
+            ..TerrainConfig::default()
+        });
+        let mut streamer = WorldStreamer::new(
+            generator,
+            StreamerConfig {
+                max_lod: 1,
+                ..StreamerConfig::default()
+            },
+        );
+        let mut sync = WorldSyncState::new(false);
+        let view = LodViewParams {
+            camera_pos: [8.0, 15.5, 8.0],
+            camera_forward: [0.0, 0.0, -1.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: 1,
+            quality: LodQuality::Low,
+            root_radius: 3,
+        };
+        streamer.update_view(view);
+        let mut events = Vec::new();
+        streamer.wait_until_idle(&mut events);
+        let mut surface_l0 = None;
+        for ev in events.drain(..) {
+            if let world::WorldEvent::MeshReady { coord, geometry } = &ev
+                && coord.level == 0
+                && !geometry.is_empty()
+                && surface_l0.is_none()
+            {
+                surface_l0 = Some(coord.coord);
+            }
+            sync.test_apply_mesh_event(ev, false);
+        }
+        sync.test_sync_from_streamer(&streamer);
+        let l0_c = surface_l0.expect("real streamer must yield a non-empty L0 surface chunk");
+        let surface_pt = [
+            (l0_c.x as f32 + 0.5) * crate::mesh_pack::CHUNK_SIZE_METERS,
+            (l0_c.y as f32 + 0.5) * crate::mesh_pack::CHUNK_SIZE_METERS,
+            (l0_c.z as f32 + 0.5) * crate::mesh_pack::CHUNK_SIZE_METERS,
+        ];
+
+        // 1. 正常安装时为 TargetPrecisionReady；若客户端缺失/丢弃该非空地表块且无排队，
+        //    绝不可盲目归为 ValidEmptyAir，必须明确判为 MissingOrOverlapping。
+        assert_eq!(
+            sync.probe_spatial_point(surface_pt, Some(&streamer)),
+            SpatialProbeStatus::TargetPrecisionReady
+        );
+        sync.test_apply_mesh_event(world::WorldEvent::MeshUnloaded(LodCoord::l0(l0_c)), false);
+        assert!(sync.is_settled());
+        assert_eq!(
+            sync.probe_spatial_point(surface_pt, Some(&streamer)),
+            SpatialProbeStatus::MissingOrOverlapping
+        );
+
+        // 2. 纯空天参考点为 ValidEmptyAir；地下纯实心（无表面三角形但体素为实心岩石）判为 TargetPrecisionReady 而非 ValidEmptyAir。
+        assert_eq!(
+            sync.probe_spatial_point([8.0, 84.0, 8.0], Some(&streamer)),
+            SpatialProbeStatus::ValidEmptyAir
+        );
+        assert_eq!(
+            sync.probe_spatial_point([8.0, -40.0, 8.0], Some(&streamer)),
+            SpatialProbeStatus::TargetPrecisionReady
+        );
+    }
+
+    #[test]
+    fn advance_root_jitter_counts_exact_multi_crossings_during_long_frames() {
+        let cam_state = CameraState::from_pose(
+            false,
+            BenchRoute::RootJitter.default_start_pos(),
+            CameraState::DEFAULT_YAW,
+            CameraState::DEFAULT_PITCH,
+        );
+        let start_tf = || {
+            Transform::from_translation(
+                cam_state.local_from_world(BenchRoute::RootJitter.default_start_pos()),
+            )
+        };
+        let fresh_probe = || DeliveryProbeTracker {
+            root_boundary_z_m: 0.0,
+            jitter_phase_m: 0.0,
+            jitter_last_side: 1,
+            jitter_crossings: 0,
+            jitter_max_excursion_m: 0.0,
+            ..DeliveryProbeTracker::default()
+        };
+
+        // 1. 步长为 0 不产生跨界；分步 0.1m -> 1、0.3m -> 2、0.4m -> 2。
+        let mut tf = start_tf();
+        let mut p = fresh_probe();
+        assert_eq!(
+            advance_root_jitter(&mut tf, &cam_state, 1.0, None, &mut p),
+            0.0
+        );
+        assert_eq!(
+            advance_root_jitter(&mut tf, &cam_state, 1.0, Some(0.0), &mut p),
+            0.0
+        );
+        assert_eq!(p.jitter_crossings, 0);
+        advance_root_jitter(&mut tf, &cam_state, 1.0, Some(100.0), &mut p);
+        assert_eq!(p.jitter_crossings, 1);
+        advance_root_jitter(&mut tf, &cam_state, 1.0, Some(200.0), &mut p);
+        assert_eq!(p.jitter_crossings, 2);
+        advance_root_jitter(&mut tf, &cam_state, 1.0, Some(100.0), &mut p);
+        assert_eq!(p.jitter_crossings, 2);
+
+        // 2. 单帧 400ms 卡顿 @ 1 m/s（往返 0.4m 回到起始同侧）必须精确计为 2 次跨界而非 0。
+        let mut tf_stall = start_tf();
+        let mut p_stall = fresh_probe();
+        let dist = advance_root_jitter(&mut tf_stall, &cam_state, 1.0, Some(400.0), &mut p_stall);
+        assert!((dist - 0.4).abs() < 1e-6);
+        assert_eq!(p_stall.jitter_crossings, 2);
+        assert_eq!(p_stall.jitter_last_side, 1);
+        assert!(p_stall.jitter_max_excursion_m >= ROOT_JITTER_SPAN_M - 1e-6);
+
+        // 3. 单帧 1000ms @ 1 m/s（1.0m）精确跨界 5 次。
+        let mut tf_long = start_tf();
+        let mut p_long = fresh_probe();
+        advance_root_jitter(&mut tf_long, &cam_state, 1.0, Some(1000.0), &mut p_long);
+        assert_eq!(p_long.jitter_crossings, 5);
+    }
+
+    #[test]
+    fn settled_but_never_recovered_catch_up_keeps_recovery_none_and_fails_validity() {
+        use world::{LodQuality, LodViewParams, StreamerConfig, TerrainConfig, TerrainGenerator};
+
+        #[derive(Resource, Default)]
+        struct DropSurfaceDriver {
+            stage: u8,
+        }
+
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "测试驱动系统需同步访问相机、视距、流式宿主与同步队列"
+        )]
+        fn drive_dropped_surface(
+            runner: Res<BenchRunner>,
+            cam_state: Res<CameraState>,
+            view_config: Res<ViewConfig>,
+            camera: Single<&Transform, With<FlyCamera>>,
+            telemetry: Res<SharedRenderTelemetry>,
+            mut driver: ResMut<DropSurfaceDriver>,
+            mut host: NonSendMut<StreamerHost>,
+            mut sync: ResMut<WorldSyncState>,
+        ) {
+            let Some(streamer) = host.streamer.as_mut() else {
+                return;
+            };
+            let cam_pos = cam_state.world_meters_f32(camera.translation);
+            let update_all = |streamer: &mut WorldStreamer, sync: &mut WorldSyncState| {
+                let view = LodViewParams {
+                    camera_pos: cam_pos,
+                    camera_forward: [0.0, 0.0, -1.0],
+                    fov_y_rad: std::f32::consts::FRAC_PI_4,
+                    viewport_height_px: 720.0,
+                    max_lod: view_config.lod_max,
+                    quality: view_config.lod_quality,
+                    root_radius: view_config.radius_chunks,
+                };
+                streamer.update_view(view);
+                let mut events = Vec::new();
+                streamer.wait_until_idle(&mut events);
+                for ev in events {
+                    sync.test_apply_mesh_event(ev, false);
+                }
+                sync.test_sync_from_streamer(streamer);
+            };
+            if runner.phase == BenchPhase::ColdLoad && driver.stage == 0 {
+                update_all(streamer, &mut sync);
+                driver.stage = 1;
+            } else if runner.phase == BenchPhase::ReturnMeasure
+                && driver.stage == 1
+                && runner.return_mv.lap_distance_m >= 360.0
+            {
+                update_all(streamer, &mut sync);
+                // 刻意移除落点探针处已由流式器交付的非空地表 L0 网格，模拟“管线已静止但覆盖从未恢复”。
+                for pt in build_spatial_probe_points(cam_pos, *view_config) {
+                    if pt[1] >= 48.0 {
+                        continue;
+                    }
+                    let c = voxel::ChunkCoord::new(
+                        (pt[0] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
+                        (pt[1] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
+                        (pt[2] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
+                    );
+                    sync.test_apply_mesh_event(
+                        world::WorldEvent::MeshUnloaded(LodCoord::l0(c)),
+                        false,
+                    );
+                }
+                driver.stage = 2;
+            }
+            telemetry
+                .0
+                .gpu_ready_meshes
+                .store(sync.visible_mesh_count(), Ordering::Relaxed);
+        }
+
+        let dir = TempBenchDir::new("settled_unrecovered");
+        let report_path = dir.0.join("unrecovered.toml");
+        let outcome = Arc::new(Mutex::new(None));
+        let mut opts = BenchHarnessOpts {
+            config: BenchConfig::for_profile_and_route(
+                BenchProfile::Formal,
+                BenchRoute::Turnaround,
+                1,
+                48.0,
+            ),
+            ..Default::default()
+        };
+        opts.config.view_config = ViewConfig {
+            radius_chunks: 4,
+            lod_max: 1,
+            lod_quality: LodQuality::Low,
+        };
+        opts.config.steady_secs = 0.1;
+        opts.config.warmup_frames = 2;
+        opts.config.min_formal_samples = 100;
+        opts.config.expected_resolution = Some((1280, 720));
+        opts.config.write_artifacts = true;
+        opts.config.output_path = Some(report_path.clone());
+
+        let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+        let generator = TerrainGenerator::new(TerrainConfig {
+            caves: false,
+            ..TerrainConfig::default()
+        });
+        let streamer = WorldStreamer::new(
+            generator,
+            StreamerConfig {
+                max_lod: 1,
+                ..StreamerConfig::default()
+            },
+        );
+        app.insert_non_send(StreamerHost::from_streamer(streamer))
+            .init_resource::<DropSurfaceDriver>()
+            .add_systems(Update, drive_dropped_surface.in_set(ClientStep::Stream));
+        app.world_mut()
+            .resource_mut::<WorldSyncState>()
+            .test_apply_mesh_event(
+                world::WorldEvent::MeshUnloaded(LodCoord::new(0, voxel::ChunkCoord::new(0, 0, 0))),
+                false,
+            );
+        app.world_mut()
+            .resource_mut::<BenchRunner>()
+            .test_assume_settled = false;
+
+        run_until_done(&mut app, DT_60, 3_000);
+        let out = outcome.lock().unwrap().take().unwrap();
+        assert!(!out.is_valid && !out.exit_success);
+        assert_eq!(out.termination, TerminationStatus::CorrectnessFailed);
+        assert!(
+            out.failure_codes
+                .contains(&"unrecovered_coverage".to_owned()),
+            "expected unrecovered_coverage in {:?}",
+            out.failure_codes
+        );
+
+        let parsed = parse_toml(&report_path);
+        let dp = &parsed["delivery_probe"];
+        assert!(
+            dp.get("coverage_recovery_ms").is_none(),
+            "coverage_recovery_ms must stay None when probes never recover"
+        );
+        assert_eq!(dp["coverage_recovered"].as_bool(), Some(false));
+        assert_eq!(dp["global_settled"].as_bool(), Some(true));
+        assert!(
+            dp["catch_up_end"]["spatial_probes"]["missing_or_overlapping"]
+                .as_integer()
+                .unwrap()
+                >= 1
+        );
     }
 }
