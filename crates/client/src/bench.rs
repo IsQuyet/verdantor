@@ -5468,9 +5468,6 @@ mod tests {
     fn seed_mock_probe_coverage(app: &mut App, anchor_pos_m: [f32; 3], view_config: ViewConfig) {
         let mut sync = app.world_mut().resource_mut::<WorldSyncState>();
         for pt in build_spatial_probe_points(anchor_pos_m, view_config) {
-            if pt[1] >= 48.0 {
-                continue;
-            }
             let coord = voxel::ChunkCoord::new(
                 (pt[0] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
                 (pt[1] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
@@ -6193,6 +6190,85 @@ mod tests {
             sync.probe_spatial_point([8.0, -40.0, 8.0], Some(&streamer)),
             SpatialProbeStatus::TargetPrecisionReady
         );
+
+        // 3. 无权威流式器（streamer: None）且无可见网格时，即便 y >= 48m 也绝不得凭高度启发式伪造 ValidEmptyAir。
+        let empty_sync = WorldSyncState::new(false);
+        assert_eq!(
+            empty_sync.probe_spatial_point([8.0, 80.0, 8.0], None),
+            SpatialProbeStatus::MissingOrOverlapping
+        );
+        assert_eq!(
+            empty_sync.probe_spatial_point([8.0, 4.0, 8.0], None),
+            SpatialProbeStatus::MissingOrOverlapping
+        );
+    }
+
+    #[test]
+    fn spatial_probe_respects_persisted_edit_in_uniform_sky_chunk_outside_desired() {
+        use voxel::{ChunkCoord, LocalPos};
+        use world::{
+            LodQuality, LodViewParams, StreamerConfig, TerrainConfig, TerrainGenerator,
+            WorldStorage,
+        };
+
+        let dir = TempBenchDir::new("persisted_sky_probe");
+        let generator = TerrainGenerator::new(TerrainConfig {
+            caves: false,
+            ..TerrainConfig::default()
+        });
+        let sky_coord = ChunkCoord::new(0, 20, 0); // y ∈ [320m, 336m)，严格位于程序化纯空天且超出 active desired 根界
+        assert!(generator.is_chunk_uniform_sky(sky_coord));
+
+        let storage = Arc::new(WorldStorage::open(&dir.0, TerrainConfig::default().seed).unwrap());
+        let mut editor = generator.generate_chunk(sky_coord).edit();
+        let local = LocalPos::new(4, 4, 4).unwrap();
+        editor.set_block(local.index(), BlockId(1));
+        storage.mark_dirty(sky_coord, Arc::new(editor.finish()));
+        storage.flush().unwrap();
+
+        let mut streamer = WorldStreamer::with_storage(
+            generator,
+            StreamerConfig {
+                max_lod: 1,
+                ..StreamerConfig::default()
+            },
+            Arc::clone(&storage),
+        );
+        streamer.update_view(LodViewParams {
+            camera_pos: [8.0, 15.5, 8.0],
+            camera_forward: [0.0, 0.0, -1.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: 1,
+            quality: LodQuality::Low,
+            root_radius: 3,
+        });
+        let mut events = Vec::new();
+        streamer.wait_until_idle(&mut events);
+        let sync = WorldSyncState::new(false);
+
+        // 该高空块未载入内存 chunks 且 desired == None，但持久化盘面存在实心方块编辑，绝不得判为 ValidEmptyAir。
+        assert!(streamer.chunk(sky_coord).is_none());
+        let edited_pt = [2.25_f32, 322.25_f32, 2.25_f32];
+        let (desired, _, _, _, is_point_air) = streamer.probe_point_coverage(edited_pt);
+        assert!(desired.is_none());
+        assert!(!is_point_air);
+        assert_eq!(
+            sync.probe_spatial_point(edited_pt, Some(&streamer)),
+            SpatialProbeStatus::MissingOrOverlapping
+        );
+
+        // 相邻未编辑纯空天块（无持久化记录且无脏叠加）仍正确识别为 ValidEmptyAir。
+        let clean_sky_pt = [2.25_f32, 338.25_f32, 2.25_f32];
+        let (clean_desired, _, _, _, clean_air) = streamer.probe_point_coverage(clean_sky_pt);
+        assert!(clean_desired.is_none());
+        assert!(clean_air);
+        assert_eq!(
+            sync.probe_spatial_point(clean_sky_pt, Some(&streamer)),
+            SpatialProbeStatus::ValidEmptyAir
+        );
+
+        streamer.shutdown().unwrap();
     }
 
     #[test]
@@ -6250,6 +6326,31 @@ mod tests {
         let mut p_long = fresh_probe();
         advance_root_jitter(&mut tf_long, &cam_state, 1.0, Some(1000.0), &mut p_long);
         assert_eq!(p_long.jitter_crossings, 5);
+
+        // 4. 精确边界落点（0.10）、折返拐点（0.20）与拐点邻域步进（0.19 -> 0.21 零误计；0.29 -> 0.31 精确 +1）。
+        let mut tf_rev = start_tf();
+        let mut p_rev = fresh_probe();
+        advance_root_jitter(&mut tf_rev, &cam_state, 1.0, Some(100.0), &mut p_rev);
+        assert_eq!(p_rev.jitter_crossings, 1);
+        advance_root_jitter(&mut tf_rev, &cam_state, 1.0, Some(100.0), &mut p_rev);
+        assert_eq!(p_rev.jitter_crossings, 1);
+        assert!((cam_state.world_meters_f32(tf_rev.translation)[2] - (-0.10)).abs() < 1e-5);
+
+        let mut tf_adj = start_tf();
+        let mut p_adj = fresh_probe();
+        advance_root_jitter(&mut tf_adj, &cam_state, 1.0, Some(190.0), &mut p_adj);
+        assert_eq!(p_adj.jitter_crossings, 1);
+        // 跨越 0.20 折返拐点（0.19 -> 0.21）：仍在负侧，不得产生虚假跨界。
+        advance_root_jitter(&mut tf_adj, &cam_state, 1.0, Some(20.0), &mut p_adj);
+        assert_eq!(p_adj.jitter_crossings, 1);
+        assert_eq!(p_adj.jitter_last_side, -1);
+        // 逼近第二次边界（0.21 -> 0.29）：仍未跨界。
+        advance_root_jitter(&mut tf_adj, &cam_state, 1.0, Some(80.0), &mut p_adj);
+        assert_eq!(p_adj.jitter_crossings, 1);
+        // 跨过 0.30 边界（0.29 -> 0.31）：精确 +1 次跨界。
+        advance_root_jitter(&mut tf_adj, &cam_state, 1.0, Some(20.0), &mut p_adj);
+        assert_eq!(p_adj.jitter_crossings, 2);
+        assert_eq!(p_adj.jitter_last_side, 1);
     }
 
     #[test]

@@ -966,11 +966,8 @@ impl WorldSyncState {
                     SpatialProbeStatus::ValidParentFallback
                 };
             }
-            return if world_pos_m[1] >= 48.0 {
-                SpatialProbeStatus::ValidEmptyAir
-            } else {
-                SpatialProbeStatus::MissingOrOverlapping
-            };
+            // 无权威流式器时无法证明空白点为合法空气，一律保守归类为 MissingOrOverlapping。
+            return SpatialProbeStatus::MissingOrOverlapping;
         };
 
         let (
@@ -1029,7 +1026,7 @@ impl WorldSyncState {
                 Some(vis) if vis.level < target.level => SpatialProbeStatus::ValidParentFallback,
                 Some(_) => SpatialProbeStatus::MissingOrOverlapping,
                 None => {
-                    if is_point_air && streamer_cover_count == 1 {
+                    if !target_has_geometry && is_point_air && streamer_cover_count == 1 {
                         SpatialProbeStatus::ValidEmptyAir
                     } else {
                         SpatialProbeStatus::MissingOrOverlapping

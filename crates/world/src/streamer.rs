@@ -1110,27 +1110,52 @@ impl WorldStreamer {
             cur = cur.parent();
         }
 
-        let is_uniform_sky = !is_faulted
-            && self.generator.is_chunk_uniform_sky(l0_coord)
-            && desired.is_none_or(|d| !self.lod_overlay.has_dirty_in_node(d));
         let is_voxel_air = |sample: voxel::VoxelSample| -> bool {
             !sample.natural.is_inside()
                 && sample.block == BlockId(0)
                 && sample.liquid == voxel::LiquidId(0)
         };
-        let is_point_air = if is_faulted {
+        let is_point_air = if is_faulted || target_has_geometry {
             false
-        } else if is_uniform_sky {
-            true
-        } else if target_ready && !target_has_geometry {
-            if let Some(chunk) = self.chunks.get(&l0_coord) {
+        } else if let Some(chunk) = self.chunks.get(&l0_coord) {
+            if target_ready {
                 is_voxel_air(chunk.get(local.index()))
             } else {
-                load_or_generate_chunk(self.storage.as_deref(), &self.generator, l0_coord)
-                    .is_ok_and(|chunk| is_voxel_air(chunk.get(local.index())))
+                chunk.uniform_value().is_some_and(is_voxel_air)
             }
         } else {
-            false
+            let persisted = self
+                .storage
+                .as_deref()
+                .map(|storage| storage.load_chunk(l0_coord));
+            match persisted {
+                Some(Ok(Some(chunk))) => {
+                    if target_ready {
+                        is_voxel_air(chunk.get(local.index()))
+                    } else {
+                        chunk.uniform_value().is_some_and(is_voxel_air)
+                    }
+                }
+                Some(Err(_)) => false,
+                None | Some(Ok(None)) => {
+                    let clean_sky = !self.lod_overlay.has_dirty_in_node(l0)
+                        && desired.is_none_or(|d| !self.lod_overlay.has_dirty_in_node(d))
+                        && self.generator.is_chunk_uniform_sky(l0_coord);
+                    if clean_sky {
+                        true
+                    } else if target_ready {
+                        let generated = GEN_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+                            Ok(mut scratch) => {
+                                self.generator.generate_chunk_with(l0_coord, &mut scratch)
+                            }
+                            Err(_) => self.generator.generate_chunk(l0_coord),
+                        });
+                        is_voxel_air(generated.get(local.index()))
+                    } else {
+                        false
+                    }
+                }
+            }
         };
 
         (
