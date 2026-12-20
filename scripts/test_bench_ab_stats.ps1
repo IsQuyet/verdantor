@@ -548,6 +548,26 @@ p99_ms = 7.0
     Assert-True (-not $dupTblRes.ok -and $dupTblRes.error -match "duplicate_toml_table") "duplicate TOML [table] header rejected"
     $dupKeyRes = Parse-StrictTomlContent "[validity]`nis_valid = true`nis_valid = false"
     Assert-True (-not $dupKeyRes.ok -and $dupKeyRes.error -match "duplicate_toml_key") "duplicate TOML key rejected"
+    $nanArrRes = Parse-StrictTomlContent "vals = [1.0, nan]"
+    Assert-True (-not $nanArrRes.ok) "nonfinite value inside TOML array rejected"
+    $badArrTblRes = Parse-StrictTomlContent "[[validity.details]]`nbad = nan"
+    Assert-True (-not $badArrTblRes.ok) "nonfinite value inside [[...]] array-of-tables rejected"
+
+    $nanFramesPath = Write-MultiStageFixture -Dir $tmpDir -Stem "nanframes" -ArtifactId "a1" -GitCommit "111" -Stages @("steady") -Metrics @{}
+    $nanFramesTxt = (Get-Content -Path $nanFramesPath -Raw -Encoding UTF8) -replace 'frames = 100', 'frames = nan'
+    [System.IO.File]::WriteAllText($nanFramesPath, $nanFramesTxt, [System.Text.Encoding]::UTF8)
+    $recNanFrames = Load-RoundReport 1 1 "A" $nanFramesPath 0 $false
+    Assert-True (-not $recNanFrames.is_valid -and $recNanFrames.invalid_reason -match "nonfinite_toml_value") "frames = nan rejected"
+
+    $missingReqPath = Write-MultiStageFixture -Dir $tmpDir -Stem "missingreq" -ArtifactId "a1" -GitCommit "111" -Stages @("steady") -Metrics @{}
+    $missingReqTxt = (Get-Content -Path $missingReqPath -Raw -Encoding UTF8) -replace 'stages_requested = \["steady"\]', ''
+    [System.IO.File]::WriteAllText($missingReqPath, $missingReqTxt, [System.Text.Encoding]::UTF8)
+    $recMissReq = Load-RoundReport 1 1 "A" $missingReqPath 0 $false
+    Assert-True (-not $recMissReq.is_valid -and $recMissReq.invalid_reason -match "missing_or_invalid_stages_requested") "missing stages_requested rejected"
+
+    $orphanCatchUpPath = Write-MultiStageFixture -Dir $tmpDir -Stem "orphancu" -ArtifactId "a1" -GitCommit "111" -Stages @("explore") -Metrics @{} -ExtraTomlTail "[stages.explore.catch_up.frame_time_ms]`np99_ms = 1.0"
+    $recOrphanCu = Load-RoundReport 1 1 "A" $orphanCatchUpPath 0 $false
+    Assert-True (-not $recOrphanCu.is_valid -and $recOrphanCu.invalid_reason -match "missing_or_invalid_frames_count:explore\.catch_up") "orphan [stages.explore.catch_up.frame_time_ms] without parent/CSV rejected"
 
     $unkStagePath = Write-MultiStageFixture -Dir $tmpDir -Stem "unkstage" -ArtifactId "a1" -GitCommit "111" -Stages @("steady") -Metrics @{}
     $unkText = (Get-Content -Path $unkStagePath -Raw -Encoding UTF8).Replace('"steady"', '"Steady"').Replace('[stages.steady', '[stages.Steady')
@@ -731,6 +751,8 @@ p99_ms = 7.0
     $optDoc = Parse-StrictToml (Get-ChildItem -Path $optOut -Filter "ab-summary-ab-*.toml" | Select-Object -First 1).FullName
     Assert-Equal (Get-TomlBool $optDoc "" "all_rounds_valid") $false "one-sided missing optional non-GPU metric marks all_rounds_valid=false"
     Assert-Equal (Get-TomlString $optDoc "overall" "verdict") "invalid" "one-sided missing optional non-GPU metric marks overall=invalid"
+    $optPairsCsv = Get-Content -Path (Get-ChildItem -Path $optOut -Filter "ab-pairs-ab-*.csv" | Select-Object -First 1).FullName -Raw
+    Assert-True ($optPairsCsv -match ",false,straight,") "ab-pairs CSV records pair_valid=false after optional metric invalidation"
 
     # 8g. Duplicate raw CSV path & build identity mismatch rejected
     $dupCsvOut = Join-Path $tmpDir "dupcsv-out"
@@ -756,14 +778,32 @@ p99_ms = 7.0
     $badAaRun = Invoke-BenchAbSubprocess @("-Mode", "ab", "-OutDir", (Join-Path $tmpDir "badaa-out"), "-AaBaselineToml", $badAaPath, "-ReplayTomls", ($abFiles -join ","), "-ReplayLabels", ($abLabels -join ","))
     Assert-Equal $badAaRun.exit_code 2 "AaBaselineToml with missing/invalid aa_sd fails closed (exit 2)"
 
+    $emptyAaPath = Join-Path $tmpDir "empty-aa.toml"
+    $emptyAaContent = @'
+schema_version = 3
+ab_schema_version = 3
+mode = "aa"
+suite = "render"
+quality_standard = "single_strict"
+thermal_mode = "cold"
+total_rounds = 3
+invalid_rounds = 0
+all_rounds_valid = true
+'@
+    [System.IO.File]::WriteAllText($emptyAaPath, $emptyAaContent, [System.Text.Encoding]::UTF8)
+    $emptyAaRun = Invoke-BenchAbSubprocess @("-Mode", "ab", "-ThermalMode", "cold", "-OutDir", (Join-Path $tmpDir "emptyaa-out"), "-AaBaselineToml", $emptyAaPath, "-ReplayTomls", ($abFiles -join ","), "-ReplayLabels", ($abLabels -join ","))
+    Assert-Equal $emptyAaRun.exit_code 2 "AaBaselineToml with zero [aa.*] tables fails closed (exit 2)"
+
     # 8i. Uppercase -Mode AB / -ThermalMode Cold normalization + unit safety (-NoiseFloorMs applies ONLY to ms, NOT mib!)
     $unitDir = Join-Path $tmpDir "unit"
     $unitOut = Join-Path $tmpDir "unit-out"
     New-Item -ItemType Directory -Path $unitDir -Force | Out-Null
-    $u1 = Write-MultiStageFixture -Dir $unitDir -Stem "u1" -ArtifactId "a1" -GitCommit "111" -Stages @("straight") -Metrics @{ "straight.frame_p50_ms" = 6.0; "straight.frame_p99_ms" = 9.0; "straight.gpu_geom_peak_mib" = 128.0 }
-    $u2 = Write-MultiStageFixture -Dir $unitDir -Stem "u2" -ArtifactId "b1" -GitCommit "222" -Stages @("straight") -Metrics @{ "straight.frame_p50_ms" = 6.05; "straight.frame_p99_ms" = 9.05; "straight.gpu_geom_peak_mib" = 128.1 }
-    $u3 = Write-MultiStageFixture -Dir $unitDir -Stem "u3" -ArtifactId "b1" -GitCommit "222" -Stages @("straight") -Metrics @{ "straight.frame_p50_ms" = 6.06; "straight.frame_p99_ms" = 9.04; "straight.gpu_geom_peak_mib" = 128.1 }
-    $u4 = Write-MultiStageFixture -Dir $unitDir -Stem "u4" -ArtifactId "a1" -GitCommit "111" -Stages @("straight") -Metrics @{ "straight.frame_p50_ms" = 6.01; "straight.frame_p99_ms" = 9.01; "straight.gpu_geom_peak_mib" = 128.0 }
+    $u1 = Write-MultiStageFixture -Dir $unitDir -Stem "u1" -ArtifactId "a1" -GitCommit "111" -Stages @("straight", "persist") -Metrics @{ "straight.frame_p50_ms" = 6.0; "straight.frame_p99_ms" = 9.0; "straight.gpu_geom_peak_mib" = 128.0 } -ExtraTomlTail ""
+    $u2 = Write-MultiStageFixture -Dir $unitDir -Stem "u2" -ArtifactId "b1" -GitCommit "222" -Stages @("straight", "persist") -Metrics @{ "straight.frame_p50_ms" = 6.05; "straight.frame_p99_ms" = 9.05; "straight.gpu_geom_peak_mib" = 128.1 } -ExtraTomlTail ""
+    $u3 = Write-MultiStageFixture -Dir $unitDir -Stem "u3" -ArtifactId "b1" -GitCommit "222" -Stages @("straight", "persist") -Metrics @{ "straight.frame_p50_ms" = 6.06; "straight.frame_p99_ms" = 9.04; "straight.gpu_geom_peak_mib" = 128.1 } -ExtraTomlTail ""
+    $u4 = Write-MultiStageFixture -Dir $unitDir -Stem "u4" -ArtifactId "a1" -GitCommit "111" -Stages @("straight", "persist") -Metrics @{ "straight.frame_p50_ms" = 6.01; "straight.frame_p99_ms" = 9.01; "straight.gpu_geom_peak_mib" = 128.0 } -ExtraTomlTail ""
+    foreach ($up in @($u1, $u4)) { [System.IO.File]::AppendAllText($up, "`ndb_bytes = 1048576`n", [System.Text.Encoding]::UTF8) }
+    foreach ($up in @($u2, $u3)) { [System.IO.File]::AppendAllText($up, "`ndb_bytes = 1048700`n", [System.Text.Encoding]::UTF8) }
     $unitRun = Invoke-BenchAbSubprocess @("-Mode", "AB", "-ThermalMode", "Cold", "-NoiseFloorMs", "0.30", "-OutDir", $unitOut, "-ReplayTomls", "$u1,$u2,$u3,$u4", "-ReplayLabels", "A,B,B,A")
     Assert-Equal $unitRun.exit_code 0 "uppercase -Mode AB -ThermalMode Cold normalizes and runs cleanly"
     $unitDoc = Parse-StrictToml (Get-ChildItem -Path $unitOut -Filter "ab-summary-ab-*.toml" | Select-Object -First 1).FullName
@@ -772,6 +812,23 @@ p99_ms = 7.0
     Assert-Equal (Get-TomlString $unitDoc "verdict.straight.frame_p50_ms" "rope_source") "manual_override" "-NoiseFloorMs applies to ms metric"
     Assert-Equal (Get-TomlString $unitDoc "verdict.straight.frame_p50_ms" "verdict") "equivalent" "ms metric within +/-0.30ms -> equivalent"
     Assert-Equal (Get-TomlString $unitDoc "verdict.straight.gpu_geom_peak_mib" "rope_source") "none" "-NoiseFloorMs does NOT apply to mib metric (unit safety)"
+    Assert-Equal (Get-TomlString $unitDoc "verdict.persist.db_bytes" "rope_source") "none" "-NoiseFloorMs does NOT apply to bytes metric (unit safety)"
+
+    # 8j. Explicit per-metric -MetricRopeDeltas works for non-ms units (mib/bytes) and updates top-level rope_formula
+    $metricOvOut = Join-Path $tmpDir "metricov-out"
+    $prevPrefOv = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $null = & $benchAbPath -Mode ab -ThermalMode cold -MetricRopeDeltas @{ "straight.gpu_geom_peak_mib" = 1.0; "persist.db_bytes" = 1024.0 } -OutDir $metricOvOut -ReplayTomls @($u1, $u2, $u3, $u4) -ReplayLabels @("A", "B", "B", "A") 2>&1
+        $ovExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevPrefOv
+    }
+    Assert-Equal $ovExit 0 "-MetricRopeDeltas explicit per-metric override exits 0"
+    $ovDoc = Parse-StrictToml (Get-ChildItem -Path $metricOvOut -Filter "ab-summary-ab-*.toml" | Select-Object -First 1).FullName
+    Assert-Equal (Get-TomlString $ovDoc "verdict.straight.gpu_geom_peak_mib" "verdict") "equivalent" "-MetricRopeDeltas +/-1.0 mib marks +0.1 mib equivalent"
+    Assert-Equal (Get-TomlString $ovDoc "verdict.persist.db_bytes" "verdict") "equivalent" "-MetricRopeDeltas +/-1024 bytes marks +124 bytes equivalent"
+    Assert-True ((Get-TomlString $ovDoc "" "rope_formula") -match "per_metric_overrides=2") "top-level rope_formula reflects per-metric overrides"
 
     Write-Host "=== 9. Live AB/BA Alternation via Real scripts/bench_runner.ps1 ==="
     $liveDir = Join-Path $tmpDir "live"

@@ -363,7 +363,7 @@ function Parse-TomlValue([string]$RawVal) {
         $parsedItems = New-Object System.Collections.Generic.List[object]
         foreach ($tok in $elemTokens) {
             $p = Parse-TomlValue $tok
-            if ($p.kind -ceq "invalid") {
+            if ($p.kind -ceq "invalid" -or $p.kind -ceq "nonfinite") {
                 return @{ kind = "invalid"; raw = $RawVal }
             }
             $parsedItems.Add($p)
@@ -447,7 +447,6 @@ function Parse-StrictTomlContent([string]$Content) {
 
         $eqIdx = $stripped.IndexOf("=")
         if ($eqIdx -lt 1) {
-            if ($inArrayTable) { continue }
             return [pscustomobject]@{ ok = $false; error = "malformed_toml_line"; sections = $null; array_tables = $null }
         }
 
@@ -472,17 +471,17 @@ function Parse-StrictTomlContent([string]$Content) {
             }
         }
 
-        if ($inArrayTable) {
-            # Keys inside [[...]] array-of-tables are completely isolated from regular tables.
-            continue
-        }
-
         $parsed = Parse-TomlValue $valBuf
         if ($parsed.kind -ceq "invalid") {
             return [pscustomobject]@{ ok = $false; error = "invalid_toml_value:$currentSection.$key"; sections = $null; array_tables = $null }
         }
         if ($parsed.kind -ceq "nonfinite") {
             return [pscustomobject]@{ ok = $false; error = "nonfinite_toml_value:$currentSection.$key"; sections = $null; array_tables = $null }
+        }
+
+        if ($inArrayTable) {
+            # Keys inside [[...]] array-of-tables are validated above and isolated from regular tables.
+            continue
         }
 
         $secDict = $sections[$currentSection]
@@ -862,7 +861,7 @@ function Validate-RawFramesCsv([string]$CsvPath, $Doc, [string[]]$MeasuredStages
             "turnaround" {
                 $mv = & $getList "turnaround" @("outbound", "return")
                 $err = & $verifyGroup "turnaround.moving" "stages.turnaround.moving" "stages.turnaround.moving.frame_time_ms" $mv $true $true
-                if ($err -eq "" -and (Test-TomlSection $Doc "stages.turnaround.catch_up")) {
+                if ($err -eq "" -and ((Test-TomlSection $Doc "stages.turnaround.catch_up") -or (Test-TomlSection $Doc "stages.turnaround.catch_up.frame_time_ms"))) {
                     $cu = & $getList "turnaround" @("catch_up")
                     $err = & $verifyGroup "turnaround.catch_up" "stages.turnaround.catch_up" "stages.turnaround.catch_up.frame_time_ms" $cu $false $true
                 }
@@ -870,7 +869,7 @@ function Validate-RawFramesCsv([string]$CsvPath, $Doc, [string[]]$MeasuredStages
             "root_jitter" {
                 $mv = & $getList "root_jitter" @("moving")
                 $err = & $verifyGroup "root_jitter.moving" "stages.root_jitter.moving" "stages.root_jitter.moving.frame_time_ms" $mv $true $true
-                if ($err -eq "" -and (Test-TomlSection $Doc "stages.root_jitter.catch_up")) {
+                if ($err -eq "" -and ((Test-TomlSection $Doc "stages.root_jitter.catch_up") -or (Test-TomlSection $Doc "stages.root_jitter.catch_up.frame_time_ms"))) {
                     $cu = & $getList "root_jitter" @("catch_up")
                     $err = & $verifyGroup "root_jitter.catch_up" "stages.root_jitter.catch_up" "stages.root_jitter.catch_up.frame_time_ms" $cu $false $true
                 }
@@ -878,7 +877,7 @@ function Validate-RawFramesCsv([string]$CsvPath, $Doc, [string[]]$MeasuredStages
             "explore" {
                 $mv = & $getList "explore" @("moving")
                 $err = & $verifyGroup "explore.moving" "stages.explore.moving" "stages.explore.moving.frame_time_ms" $mv $true $true
-                if ($err -eq "" -and (Test-TomlSection $Doc "stages.explore.catch_up")) {
+                if ($err -eq "" -and ((Test-TomlSection $Doc "stages.explore.catch_up") -or (Test-TomlSection $Doc "stages.explore.catch_up.frame_time_ms"))) {
                     $cu = & $getList "explore" @("catch_up")
                     $err = & $verifyGroup "explore.catch_up" "stages.explore.catch_up" "stages.explore.catch_up.frame_time_ms" $cu $false $true
                 }
@@ -990,6 +989,10 @@ function Load-RoundReport(
     if ($tomlAccept -ne $true) {
         $valid = $false
         $reasons.Add("acceptance_eligible_not_true")
+    }
+    if ($null -eq $reqStages -or $reqStages.Length -eq 0) {
+        $valid = $false
+        $reasons.Add("missing_or_invalid_stages_requested")
     }
     if ($null -eq $compStages -or $compStages.Length -eq 0) {
         $valid = $false
@@ -1770,6 +1773,10 @@ if (-not [string]::IsNullOrWhiteSpace($AaBaselineToml)) {
             }
         }
     }
+    if ($aaCalibratedMap.Count -eq 0) {
+        Write-ErrLine "AaBaselineToml contains no [aa.<stage>.<metric>] calibration tables: $AaBaselineToml"
+        exit 2
+    }
 }
 
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
@@ -2132,7 +2139,7 @@ if ($Mode -ceq "aa") {
                     $candVals.Add([double]$bVal)
                 }
                 $pairCsvLines.Add((@(
-                    $pr.pair, $pr.order, $pr.pair_valid.ToString().ToLowerInvariant(),
+                    $pr.pair, $pr.order, ($pr.a_run.is_valid -and $pr.b_run.is_valid).ToString().ToLowerInvariant(),
                     $stName, $sp.metric, $sp.unit,
                     (Fmt-CsvNum $aVal 6), (Fmt-CsvNum $bVal 6), (Fmt-CsvNum $dVal 6)
                 ) -join ","))
@@ -2190,8 +2197,12 @@ if ($Mode -ceq "aa") {
         $tomlLines.Add("aa_baseline_toml = $(Fmt-TomlStr $AaBaselineToml)")
         Add-TomlNumIfFinite $tomlLines "aa_rope_multiplier" $AaRopeMultiplier 4
     }
-    $topRopeFormula = if ($manualOverrideBound) {
-        "manual_override (delta=$($manualRopeDelta.ToString('F6', $Inv)))"
+    $topRopeFormula = if ($validatedMetricRopeDeltas.Count -gt 0 -and $manualOverrideBound) {
+        "manual_override (ms_delta=$($manualRopeDelta.ToString('F6', $Inv)), per_metric_overrides=$($validatedMetricRopeDeltas.Count))"
+    } elseif ($validatedMetricRopeDeltas.Count -gt 0) {
+        "manual_override (per_metric_overrides=$($validatedMetricRopeDeltas.Count))"
+    } elseif ($manualOverrideBound) {
+        "manual_override (delta=$($manualRopeDelta.ToString('F6', $Inv)) ms)"
     } elseif (-not [string]::IsNullOrWhiteSpace($AaBaselineToml)) {
         "rope_delta = k * aa_sd, aa_sd = sqrt(2) * sd(aa_rounds), k = $($AaRopeMultiplier.ToString('F4', $Inv))"
     } else {
