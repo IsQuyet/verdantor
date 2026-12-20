@@ -81,7 +81,7 @@ pub fn list_worlds(saves_root: &Path) -> Vec<WorldSummary> {
             continue;
         };
         if !is_single_child_dir_name(&dir_name)
-            || is_hidden_dir(&dir_name)
+            || is_staging_entry(&dir_name)
             || is_reserved_utility_dir(&dir_name)
         {
             continue;
@@ -186,8 +186,9 @@ pub fn parse_seed_input(raw: &str) -> u64 {
     fnv1a_64(trimmed.as_bytes())
 }
 
-/// 安全创建世界目录：先在同卷隐藏暂存目录（`.creating-...`）内初始化并刷盘关闭 `world.redb` 与 `world.meta`，
-/// 再以不覆盖目标的方式原子重命名发布到最终目录；任一步失败均清理暂存目录并将清理错误一并上报。
+/// 安全创建世界目录：先获取按小写折叠名独占的 `.creating-<name_lower>.lock` 互斥锁，再在同卷
+/// 暂存目录（`.creating-...`）内初始化并刷盘关闭 `world.redb` 与 `world.meta`，最后以不覆盖目标的
+/// 方式原子重命名发布到最终目录；任一步失败均清理暂存目录并将清理错误一并上报。
 pub fn create_world_dir(
     saves_root: &Path,
     name: &str,
@@ -218,6 +219,11 @@ where
     })?;
 
     let target = saves_root.join(&dir_name);
+    ensure_target_absent(saves_root, &dir_name, &target)?;
+
+    // 按小写折叠名独占创建 `.creating-<lower>.lock`（RAII 守卫在退出时自动删除），
+    // 保证跨平台（含大小写敏感文件系统）同名及大小写折叠（如 `Foo` 与 `foo`）并发创建严格互斥。
+    let _creation_lock = CreationLockGuard::acquire(saves_root, &dir_name)?;
     ensure_target_absent(saves_root, &dir_name, &target)?;
 
     let staging = create_staging_dir(saves_root, &dir_name)
@@ -251,6 +257,45 @@ where
     }
 
     Ok(target)
+}
+
+struct CreationLockGuard {
+    path: PathBuf,
+}
+
+impl CreationLockGuard {
+    fn acquire(saves_root: &Path, dir_name: &str) -> Result<Self, String> {
+        let path = creation_lock_path(saves_root, dir_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                drop(file);
+                Ok(Self { path })
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                Err(format!("World '{dir_name}' already exists"))
+            }
+            Err(err) => Err(format!(
+                "Failed to acquire creation lock for '{dir_name}': {err}"
+            )),
+        }
+    }
+}
+
+impl Drop for CreationLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn creation_lock_path(saves_root: &Path, dir_name: &str) -> PathBuf {
+    saves_root.join(format!(
+        "{STAGING_DIR_PREFIX}{}.lock",
+        dir_name.to_ascii_lowercase()
+    ))
 }
 
 fn ensure_target_absent(saves_root: &Path, dir_name: &str, target: &Path) -> Result<(), String> {
@@ -301,7 +346,7 @@ fn format_with_staging_cleanup(primary: String, staging: &Path) -> String {
 
 /// 安全删除位于 `saves_root` 直接子目录的世界目录（含损坏世界目录，严防路径穿越与误删非世界目录）。
 pub fn delete_world_dir(saves_root: &Path, dir_name: &str) -> Result<(), String> {
-    if !is_single_child_dir_name(dir_name) || is_hidden_dir(dir_name) {
+    if !is_single_child_dir_name(dir_name) || is_staging_entry(dir_name) {
         return Err(format!("Invalid world directory name '{dir_name}'"));
     }
     if is_reserved_utility_dir(dir_name) {
@@ -328,6 +373,13 @@ pub fn delete_world_dir(saves_root: &Path, dir_name: &str) -> Result<(), String>
         return Err(format!(
             "Refusing to delete '{dir_name}' outside saves directory"
         ));
+    }
+    if canonical_target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_staging_entry)
+    {
+        return Err(format!("Invalid world directory name '{dir_name}'"));
     }
     if canonical_target
         .file_name()
@@ -363,8 +415,10 @@ fn is_single_child_dir_name(name: &str) -> bool {
     matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
-fn is_hidden_dir(dir_name: &str) -> bool {
-    dir_name.starts_with('.')
+fn is_staging_entry(name: &str) -> bool {
+    name.as_bytes()
+        .get(..STAGING_DIR_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(STAGING_DIR_PREFIX.as_bytes()))
 }
 
 fn is_reserved_utility_dir(dir_name: &str) -> bool {
@@ -1003,13 +1057,60 @@ mod tests {
             "failed staging dir must be removed cleanly"
         );
 
-        // 2. 模拟进程崩溃遗留的 .creating-* 目录：list_worlds 忽略，delete_world_dir 拒绝。
+        // 2. 模拟进程崩溃遗留的 .creating-* 目录与锁文件：list_worlds 忽略，delete_world_dir 拒绝；
+        //    而非暂存前缀的点开头用户目录（如 `.alpha`）仍必须正常可见且允许删除。
         let crash_leftover = root.0.join(".creating-crashed-999-1");
         fs::create_dir_all(&crash_leftover).unwrap();
         fs::write(crash_leftover.join(WORLD_META_FILE), b"PARTIAL").unwrap();
-        assert!(list_worlds(&root.0).is_empty());
+        let stale_lock = root.0.join(".creating-crashed.lock");
+        fs::write(&stale_lock, b"").unwrap();
+
+        let dot_world_dir = root.0.join(".alpha");
+        {
+            let mut dot_meta = WorldMeta::with_seed(5555);
+            dot_meta.natural_palette = reg.natural_palette().to_vec();
+            dot_meta.block_palette = reg.block_palette().to_vec();
+            WorldStorage::create_new(&dot_world_dir, dot_meta)
+                .unwrap()
+                .flush_and_shutdown()
+                .unwrap();
+        }
+        let dot_faulted_dir = root.0.join(".beta");
+        fs::create_dir_all(&dot_faulted_dir).unwrap();
+        fs::write(dot_faulted_dir.join(WORLD_META_FILE), b"CORRUPT").unwrap();
+
+        let listed = list_worlds(&root.0);
+        let listed_names: Vec<&str> = listed.iter().map(|w| w.dir_name.as_str()).collect();
+        assert_eq!(listed_names.len(), 2, "listed={listed_names:?}");
+        assert!(listed_names.contains(&".alpha"));
+        assert!(listed_names.contains(&".beta"));
+        assert!(!listed_names.contains(&".creating-crashed-999-1"));
+        assert!(
+            listed
+                .iter()
+                .find(|w| w.dir_name == ".alpha")
+                .unwrap()
+                .is_healthy()
+        );
+        assert!(
+            !listed
+                .iter()
+                .find(|w| w.dir_name == ".beta")
+                .unwrap()
+                .is_healthy()
+        );
+
         assert!(delete_world_dir(&root.0, ".creating-crashed-999-1").is_err());
+        assert!(delete_world_dir(&root.0, ".CREATING-crashed-999-1").is_err());
+        assert!(delete_world_dir(&root.0, ".creating-crashed.lock").is_err());
         assert!(crash_leftover.exists());
+        assert!(stale_lock.exists());
+
+        delete_world_dir(&root.0, ".alpha").unwrap();
+        delete_world_dir(&root.0, ".beta").unwrap();
+        assert!(!dot_world_dir.exists());
+        assert!(!dot_faulted_dir.exists());
+        assert!(list_worlds(&root.0).is_empty());
 
         // 3. 暂存目录清理自身失败时，必须把清理错误串联进返回错误而非静默吞错。
         #[cfg(windows)]
@@ -1135,5 +1236,96 @@ mod tests {
         let storage = WorldStorage::open_existing(winner_path).expect("open published world");
         assert_eq!(storage.meta().seed, *winner_seed);
         storage.flush_and_shutdown().unwrap();
+
+        // 4. 确定性验证大小写折叠锁：当 "Foo" 正处于初始化窗口（尚未发布目录）时，
+        //    另一路并发创建 "foo" 必须被 `.creating-foo.lock` 立即互斥拒绝，完成后锁文件自动清理。
+        let inflight_root = TempSavesDir::new("staging_case_folded_inflight");
+        let published = create_world_dir_with_initializer(
+            &inflight_root.0,
+            "Foo",
+            7777,
+            reg,
+            |staging, meta| {
+                let lock_file = inflight_root.0.join(".creating-foo.lock");
+                assert!(
+                    lock_file.is_file(),
+                    "folded creation lock must be held during staging init"
+                );
+                assert!(
+                    list_worlds(&inflight_root.0).is_empty(),
+                    "list_worlds must ignore staging dir and lock file"
+                );
+                let conflict = create_world_dir(&inflight_root.0, "foo", 8888, reg)
+                    .expect_err("case-folded concurrent creation must be mutually excluded");
+                assert!(conflict.contains("already exists"), "conflict={conflict}");
+                WorldStorage::create_new(staging, meta)
+                    .and_then(|storage| storage.flush_and_shutdown())
+            },
+        )
+        .expect("holder of folded creation lock must publish cleanly");
+        assert_eq!(published, inflight_root.0.join("Foo"));
+        assert!(!inflight_root.0.join(".creating-foo.lock").exists());
+
+        // 5. 6 线程并发创建大小写折叠冲突世界（CaseWorld / caseworld / CASEWORLD 等）：
+        //    跨平台严格仅 1 路发布成功，其余全报 already exists，且无暂存目录或锁文件残留。
+        let case_root = TempSavesDir::new("staging_case_folded_concurrent");
+        let variants = [
+            "CaseWorld",
+            "caseworld",
+            "CASEWORLD",
+            "cAsEwOrLd",
+            "CaseWorld",
+            "caseworld",
+        ];
+        let case_barrier = Arc::new(Barrier::new(variants.len()));
+        let case_handles: Vec<_> = variants
+            .into_iter()
+            .enumerate()
+            .map(|(i, variant)| {
+                let saves_root = case_root.0.clone();
+                let b = Arc::clone(&case_barrier);
+                let seed = 60_000_u64 + i as u64;
+                thread::spawn(move || {
+                    b.wait();
+                    create_world_dir(&saves_root, variant, seed, ContentRegistry::builtin_core())
+                        .map(|path| (path, seed))
+                })
+            })
+            .collect();
+
+        let mut case_winners = Vec::new();
+        let mut case_errors = Vec::new();
+        for h in case_handles {
+            match h.join().expect("thread must not panic") {
+                Ok(w) => case_winners.push(w),
+                Err(e) => case_errors.push(e),
+            }
+        }
+        assert_eq!(
+            case_winners.len(),
+            1,
+            "exactly one case-folded concurrent creator must publish"
+        );
+        assert_eq!(case_errors.len(), 5);
+        for err in &case_errors {
+            assert!(err.contains("already exists"), "err={err}");
+        }
+
+        let case_entries: Vec<String> = fs::read_dir(&case_root.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            case_entries.len(),
+            1,
+            "zero staging dirs or lock files may remain: {case_entries:?}"
+        );
+        assert!(case_entries[0].eq_ignore_ascii_case("caseworld"));
+
+        let (case_winner_path, case_winner_seed) = &case_winners[0];
+        let case_storage =
+            WorldStorage::open_existing(case_winner_path).expect("open case-folded winner");
+        assert_eq!(case_storage.meta().seed, *case_winner_seed);
+        case_storage.flush_and_shutdown().unwrap();
     }
 }

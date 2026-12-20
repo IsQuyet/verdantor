@@ -412,10 +412,11 @@ pub struct WorldStorage {
 impl WorldStorage {
     /// 在全新世界目录中初始化 `world.redb` 与旁侧 `world.meta`。
     ///
-    /// - 通过 OS 原子独占标志（`OpenOptions::create_new(true)`）创建 `world.redb`，避免并发创建竞争覆盖已有库；
+    /// - 通过 OS 原子独占标志（`OpenOptions::create_new(true)`）分别创建 `world.redb` 与初始 `world.meta`，
+    ///   绝不覆盖、截断或替换既有 `world.redb`、`world.meta` 或 `world.meta.tmp`；
     /// - 若目录内已存在 `world.redb`、`world.meta`、`player.toml` 或旧版 `chunks.log` 等世界文件，
     ///   直接返回错误，绝不覆盖或误删他人文件；
-    /// - 初始化任一步失败时先释放数据库句柄，仅回滚本次调用实际创建的文件，并在清理失败时将清理错误串联回报。
+    /// - 初始化任一步失败时先释放数据库与文件句柄，仅回滚本次调用实际创建的文件，并在清理失败时将清理错误串联回报。
     pub fn create_new(dir: impl AsRef<Path>, meta: WorldMeta) -> io::Result<Self> {
         Self::create_new_with(
             dir.as_ref(),
@@ -427,7 +428,7 @@ impl WorldStorage {
                     .map_err(|e| redb_err_to_io(e.into()))
             },
             init_new_db_tables,
-            |dir, encoded| write_atomic_bytes(dir, META_TMP_FILE, META_FILE, encoded),
+            write_initial_meta_exclusive,
         )
     }
 
@@ -441,10 +442,11 @@ impl WorldStorage {
     where
         FOpen: FnOnce(fs::File) -> io::Result<Database>,
         FInit: FnOnce(&Database, &[u8]) -> io::Result<[u8; 16]>,
-        FMeta: FnOnce(&Path, &[u8]) -> io::Result<()>,
+        FMeta: FnOnce(&Path, &[u8]) -> Result<(), (io::Error, bool)>,
     {
         let dir = dir.to_path_buf();
         let db_path = dir.join(REDB_FILE);
+        let meta_path = dir.join(META_FILE);
         let legacy_log_path = dir.join(LEGACY_LOG_FILE);
 
         let encoded = meta.encode()?;
@@ -496,12 +498,15 @@ impl WorldStorage {
             }
         };
 
-        if let Err(err) = write_meta(&dir, &encoded) {
+        if let Err((err, created_meta)) = write_meta(&meta_path, &encoded) {
             drop(db);
-            return Err(rollback_created_files(err, &db_path, None));
+            return Err(rollback_created_files(
+                err,
+                &db_path,
+                created_meta.then_some(meta_path.as_path()),
+            ));
         }
 
-        let meta_path = dir.join(META_FILE);
         match Self::spawn_with_db(dir, db_path.clone(), db, meta, instance_id, HashSet::new()) {
             Ok(storage) => Ok(storage),
             Err(err) => Err(rollback_created_files(err, &db_path, Some(&meta_path))),
@@ -1392,6 +1397,33 @@ fn has_existing_world_files(dir: &Path) -> io::Result<bool> {
         }
     }
     Ok(false)
+}
+
+fn write_initial_meta_exclusive(meta_path: &Path, encoded: &[u8]) -> Result<(), (io::Error, bool)> {
+    write_initial_meta_exclusive_with(meta_path, encoded, |file, bytes| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    })
+}
+
+fn write_initial_meta_exclusive_with<F>(
+    meta_path: &Path,
+    encoded: &[u8],
+    write_and_sync: F,
+) -> Result<(), (io::Error, bool)>
+where
+    F: FnOnce(&mut fs::File, &[u8]) -> io::Result<()>,
+{
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(meta_path)
+        .map_err(|err| (err, false))?;
+    if let Err(err) = write_and_sync(&mut file, encoded) {
+        drop(file);
+        return Err((err, true));
+    }
+    Ok(())
 }
 
 fn rollback_created_files(
@@ -3379,7 +3411,7 @@ mod tests {
                 Err(io::Error::other("injected create_with_backend failure"))
             },
             init_new_db_tables,
-            |dir, encoded| write_atomic_bytes(dir, META_TMP_FILE, META_FILE, encoded),
+            write_initial_meta_exclusive,
         )
         .err()
         .expect("injected open_db failure must return Err");
@@ -3393,11 +3425,12 @@ mod tests {
         );
         assert!(!dir_open_fail.path.join(META_FILE).exists());
 
-        // 2. redb 已初始化 world.redb 并提交建表后，写 world.meta 失败：必须先释放句柄再删除 world.redb，零残留。
-        let dir_meta_fail = TempWorldDir::new("rollback_after_meta_fail");
-        let db_meta_fail = dir_meta_fail.path.join(REDB_FILE);
+        // 2. 独占创建初始 world.meta 后在写盘/刷盘阶段失败：必须释放句柄并回滚本次创建的 world.redb 与 world.meta，零残留。
+        let dir_meta_write_fail = TempWorldDir::new("rollback_after_meta_write_fail");
+        let db_meta_write_fail = dir_meta_write_fail.path.join(REDB_FILE);
+        let meta_write_fail = dir_meta_write_fail.path.join(META_FILE);
         let err2 = WorldStorage::create_new_with(
-            &dir_meta_fail.path,
+            &dir_meta_write_fail.path,
             WorldMeta::with_seed(202),
             |file| {
                 redb::Builder::new()
@@ -3406,38 +3439,99 @@ mod tests {
                     .map_err(|e| redb_err_to_io(e.into()))
             },
             init_new_db_tables,
-            |dir, encoded| {
+            |meta_path, encoded| {
                 assert!(
-                    fs::metadata(dir.join(REDB_FILE)).unwrap().len() > 0,
+                    fs::metadata(&db_meta_write_fail).unwrap().len() > 0,
                     "world.redb must already be initialized on disk before sidecar write"
                 );
-                // 构造真实写盘屏障（world.meta.tmp 同名目录）触发 write_atomic_bytes 失败。
-                fs::create_dir_all(dir.join(META_TMP_FILE))?;
-                write_atomic_bytes(dir, META_TMP_FILE, META_FILE, encoded)
+                write_initial_meta_exclusive_with(meta_path, encoded, |file, bytes| {
+                    // 模拟部分写入后落盘/刷盘失败。
+                    file.write_all(&bytes[..4])?;
+                    Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "injected world.meta write/sync failure",
+                    ))
+                })
             },
         )
         .err()
-        .expect("sidecar write failure must fail create_new");
-        assert_ne!(err2.kind(), io::ErrorKind::AlreadyExists);
+        .expect("post-create world.meta write failure must fail create_new");
+        assert_eq!(err2.kind(), io::ErrorKind::WriteZero);
         assert!(
-            !db_meta_fail.exists(),
+            err2.to_string()
+                .contains("injected world.meta write/sync failure"),
+            "err2={err2}"
+        );
+        assert!(
+            !db_meta_write_fail.exists(),
             "写 world.meta 失败回滚后磁盘不得残留 world.redb"
         );
-        assert!(!dir_meta_fail.path.join(META_FILE).exists());
+        assert!(
+            !meta_write_fail.exists(),
+            "写 world.meta 失败回滚后磁盘不得残留半截 world.meta"
+        );
+        assert!(
+            !dir_meta_write_fail.path.join(META_TMP_FILE).exists(),
+            "create_new 初始写 world.meta 绝不得创建或触碰 world.meta.tmp"
+        );
 
-        // 3. 回滚清理自身失败时，必须保留主错误类型并串联报告清理错误而非静默吞错。
+        // 3. 并发窗口中预存 world.meta（与 world.meta.tmp）在建表完成后出现：
+        //    OpenOptions::create_new(true) 必须报 AlreadyExists，仅回滚本次创建的 world.redb，绝不覆盖/截断/删除已有 world.meta 或 world.meta.tmp。
+        let dir_preexisting_meta = TempWorldDir::new("rollback_preexisting_meta");
+        let db_preexisting = dir_preexisting_meta.path.join(REDB_FILE);
+        let meta_preexisting = dir_preexisting_meta.path.join(META_FILE);
+        let tmp_preexisting = dir_preexisting_meta.path.join(META_TMP_FILE);
+        let err3 = WorldStorage::create_new_with(
+            &dir_preexisting_meta.path,
+            WorldMeta::with_seed(303),
+            |file| {
+                redb::Builder::new()
+                    .set_cache_size(REDB_CACHE_BYTES)
+                    .create_with_backend(redb::backends::FileBackend::new(file))
+                    .map_err(|e| redb_err_to_io(e.into()))
+            },
+            init_new_db_tables,
+            |meta_path, encoded| {
+                fs::write(meta_path, b"PREEXISTING_META_SENTINEL").map_err(|e| (e, false))?;
+                fs::write(&tmp_preexisting, b"PREEXISTING_TMP_SENTINEL").map_err(|e| (e, false))?;
+                write_initial_meta_exclusive(meta_path, encoded)
+            },
+        )
+        .err()
+        .expect("pre-existing world.meta must fail exclusive initial meta write");
+        assert_eq!(err3.kind(), io::ErrorKind::AlreadyExists);
+        assert!(
+            !db_preexisting.exists(),
+            "回滚必须删除本次调用创建的 world.redb"
+        );
+        assert_eq!(
+            fs::read(&meta_preexisting).unwrap(),
+            b"PREEXISTING_META_SENTINEL",
+            "预存 world.meta 绝不可被覆盖、截断或回滚误删"
+        );
+        assert_eq!(
+            fs::read(&tmp_preexisting).unwrap(),
+            b"PREEXISTING_TMP_SENTINEL",
+            "预存 world.meta.tmp 绝不可被触碰或覆盖"
+        );
+
+        // 4. 回滚清理自身失败时（含 db 与 meta 清理均失败），必须保留主错误类型并串联报告全部清理错误而非静默吞错。
         let dir_cleanup_err = TempWorldDir::new("rollback_cleanup_error_chain");
-        let non_removable_as_file = dir_cleanup_err.path.join("dir_not_file");
-        fs::create_dir_all(&non_removable_as_file).unwrap();
+        let non_removable_db = dir_cleanup_err.path.join("db_dir_not_file");
+        let non_removable_meta = dir_cleanup_err.path.join("meta_dir_not_file");
+        fs::create_dir_all(&non_removable_db).unwrap();
+        fs::create_dir_all(&non_removable_meta).unwrap();
         let chained = rollback_created_files(
             io::Error::new(io::ErrorKind::WriteZero, "primary init fault"),
-            &non_removable_as_file,
-            None,
+            &non_removable_db,
+            Some(&non_removable_meta),
         );
         assert_eq!(chained.kind(), io::ErrorKind::WriteZero);
         let msg = chained.to_string();
         assert!(msg.contains("primary init fault"), "msg={msg}");
         assert!(msg.contains("rollback cleanup failed"), "msg={msg}");
+        assert!(msg.contains("db_dir_not_file"), "msg={msg}");
+        assert!(msg.contains("meta_dir_not_file"), "msg={msg}");
     }
 
     #[test]
