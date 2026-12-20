@@ -49,6 +49,16 @@ function Assert-Approx([double]$Actual, [double]$Expected, [double]$Tol, [string
     }
 }
 
+function Assert-TomlNoNonFiniteTokens([string]$TomlPath, [string]$Label) {
+    $raw = Get-Content -Path $TomlPath -Raw -Encoding UTF8
+    $hasBareMissing = ($raw -match '(?m)=\s*MISSING\b')
+    $hasBareNaN = ($raw -match '(?m)=\s*NaN\b')
+    $hasBareInf = ($raw -match '(?m)=\s*[+-]?Infinity\b')
+    Assert-True (-not $hasBareMissing) "$Label TOML contains no bare MISSING token"
+    Assert-True (-not $hasBareNaN) "$Label TOML contains no bare NaN token"
+    Assert-True (-not $hasBareInf) "$Label TOML contains no bare Infinity token"
+}
+
 function Make-DummyRounds([int]$PairCount) {
     $list = @()
     for ($i = 0; $i -lt ($PairCount * 2); $i++) {
@@ -171,7 +181,7 @@ function Invoke-BenchAbCli([string[]]$CliArgs) {
     }
 }
 
-Write-Host "=== 1. Unit Tests: Dispersion & Metric Noise Profiles ==="
+Write-Host "=== 1. Unit Tests: Dispersion, n=1 Undefined Scale, Large-df t-Tables, Non-Finite Guards ==="
 $stOdd = Compute-SpreadStats ([double[]]@(3.0, 1.0, 2.0))
 Assert-Approx $stOdd.mean_ms 2.0 0.0001 "odd sample mean"
 Assert-Approx $stOdd.median_ms 2.0 0.0001 "odd sample median"
@@ -183,76 +193,139 @@ Assert-Approx $stEven.mean_ms 4.0 0.0001 "even sample mean"
 Assert-Approx $stEven.median_ms 2.5 0.0001 "even sample median"
 Assert-Approx $stEven.mad_ms 1.0 0.0001 "even sample MAD"
 
-$profGpu = Get-MetricNoiseProfile "moving_main_opaque_pass_ms" 1.33
-$profP50 = Get-MetricNoiseProfile "steady_p50_ms" 6.0
-$profP99 = Get-MetricNoiseProfile "moving_p99_ms" 12.0
-Assert-True ($profGpu.practical_floor_ms -lt $profP50.practical_floor_ms) "GPU pass practical floor < frame P50 practical floor"
-Assert-True ($profP50.practical_floor_ms -lt $profP99.practical_floor_ms) "frame P50 practical floor < moving P99 practical floor"
-Assert-Approx $profGpu.practical_floor_ms 0.05 0.0001 "GPU pass practical floor at 1.33 ms"
-Assert-Approx $profP50.practical_floor_ms 0.10 0.0001 "steady_p50 practical floor at 6.0 ms"
-Assert-Approx $profP99.practical_floor_ms 0.36 0.0001 "moving_p99 practical floor at 12.0 ms"
+# (d) n = 1 undefined dispersion (never 0)
+$stOne = Compute-SpreadStats ([double[]]@(2.5))
+Assert-Equal $stOne.count 1 "n=1 count"
+Assert-True ($null -eq $stOne.stddev_ms) "n=1 stddev_ms is null"
+Assert-True ($null -eq $stOne.spread_ms) "n=1 spread_ms is null"
+Assert-True ($null -eq $stOne.mad_ms) "n=1 mad_ms is null"
+Assert-True ($null -eq $stOne.robust_sigma_ms) "n=1 robust_sigma_ms is null"
+
+$r1 = Make-DummyRounds 1
+$eval1P = Evaluate-AbMetric "steady_p50_ms" $false $r1 ([double[]]@(2.0)) 0.0 $false $false ([double[]]@(6.0)) ([double[]]@(8.0)) "none"
+Assert-Equal $eval1P.verdict "undecided_within_noise" "n=1 yields undecided_within_noise"
+Assert-True ($null -eq $eval1P.sample_noise_scale_ms) "n=1 sample_noise_scale_ms is null (never 0)"
+Assert-True ($null -eq $eval1P.ci95_low_ms) "n=1 ci95_low_ms is null"
+Assert-True ($null -eq $eval1P.t_stat) "n=1 t_stat is null"
+Assert-Equal (Fmt-Num $eval1P.sample_noise_scale_ms 3) "N/A" "n=1 sample_noise_scale_ms renders N/A"
+
+# (e) Large-df t-critical checks for 95% and 90%
+Assert-Approx (Get-TCrit95 25) 2.060 0.0005 "t95(df=25) == 2.060"
+Assert-Approx (Get-TCrit95 30) 2.042 0.0005 "t95(df=30) == 2.042"
+Assert-Approx (Get-TCrit95 40) 2.021 0.0005 "t95(df=40) == 2.021"
+Assert-Approx (Get-TCrit95 60) 2.000 0.0005 "t95(df=60) == 2.000"
+Assert-Approx (Get-TCrit95 120) 1.980 0.0005 "t95(df=120) == 1.980"
+Assert-True ((Get-TCrit95 50) -gt 2.000 -and (Get-TCrit95 50) -lt 2.021) "t95(df=50) interpolates between df=40 and df=60"
+Assert-True ((Get-TCrit95 25) -gt (Get-TCrit95 30) -and (Get-TCrit95 30) -gt (Get-TCrit95 40) -and (Get-TCrit95 40) -gt (Get-TCrit95 60) -and (Get-TCrit95 60) -gt (Get-TCrit95 120) -and (Get-TCrit95 120) -gt 1.960) "t95 strictly monotonic across df=25..inf"
+
+Assert-Approx (Get-TCrit90 25) 1.708 0.0005 "t90(df=25) == 1.708"
+Assert-Approx (Get-TCrit90 30) 1.697 0.0005 "t90(df=30) == 1.697"
+Assert-Approx (Get-TCrit90 40) 1.684 0.0005 "t90(df=40) == 1.684"
+Assert-Approx (Get-TCrit90 60) 1.671 0.0005 "t90(df=60) == 1.671"
+Assert-Approx (Get-TCrit90 120) 1.658 0.0005 "t90(df=120) == 1.658"
+Assert-True ((Get-TCrit90 50) -gt 1.671 -and (Get-TCrit90 50) -lt 1.684) "t90(df=50) interpolates between df=40 and df=60"
+Assert-True ((Get-TCrit90 25) -gt (Get-TCrit90 30) -and (Get-TCrit90 30) -gt (Get-TCrit90 40) -and (Get-TCrit90 40) -gt (Get-TCrit90 60) -and (Get-TCrit90 60) -gt (Get-TCrit90 120) -and (Get-TCrit90 120) -gt 1.645) "t90 strictly monotonic across df=25..inf"
+
+# (g) Non-finite guards in Fmt-Num and Add-TomlNumIfFinite
+Assert-Equal (Fmt-Num $null 4) "N/A" "Fmt-Num null returns N/A"
+Assert-Equal (Fmt-Num ([double]::NaN) 4) "N/A" "Fmt-Num NaN returns N/A"
+Assert-Equal (Fmt-Num ([double]::PositiveInfinity) 4) "N/A" "Fmt-Num +Inf returns N/A"
+Assert-Equal (Fmt-Num ([double]::NegativeInfinity) 4) "N/A" "Fmt-Num -Inf returns N/A"
+$probeLines = New-Object System.Collections.Generic.List[string]
+Add-TomlNumIfFinite $probeLines "nan_k" ([double]::NaN) 4
+Add-TomlNumIfFinite $probeLines "inf_k" ([double]::PositiveInfinity) 4
+Add-TomlNumIfFinite $probeLines "null_k" $null 4
+Add-TomlNumIfFinite $probeLines "ok_k" 1.25 4
+Assert-Equal $probeLines.Count 1 "Add-TomlNumIfFinite omits null/NaN/Inf entries"
+Assert-Equal $probeLines[0] "ok_k = 1.2500" "Add-TomlNumIfFinite emits finite number cleanly"
+
+# Verify dead -TargetDeltaMs parameter was removed from bench_ab.ps1
+$cmdInfo = Get-Command $benchAbPath
+Assert-True (-not $cmdInfo.Parameters.ContainsKey("TargetDeltaMs")) "dead -TargetDeltaMs parameter removed from bench_ab.ps1"
 
 Write-Host ""
-Write-Host "=== 2. Unit Tests: Small-Noise Metric with Small Real Shift ==="
+Write-Host "=== 2. Unit Tests: Low-Noise Metric Small Shift & Noise Floor Source Isolation ==="
 $r3 = Make-DummyRounds 3
-# Small-noise GPU pass metric (+0.12 ms regression, below old hardcoded 0.30 ms target)
-$evalGpuReg = Evaluate-AbMetric "moving_main_opaque_pass_ms" $true $r3 ([double[]]@(0.115, 0.120, 0.125)) 0.0 $false $false ([double[]]@(1.33, 1.33, 1.33)) ([double[]]@(1.445, 1.450, 1.455))
-Assert-Equal $evalGpuReg.verdict "regressed" "low-noise GPU metric +0.12 ms regression is detected (not swallowed by 0.3 ms)"
-Assert-Approx $evalGpuReg.mean_delta_ms 0.12 0.0001 "low-noise GPU metric mean_delta_ms"
-Assert-Approx $evalGpuReg.median_delta_ms 0.12 0.0001 "low-noise GPU metric median_delta_ms"
-Assert-True ($evalGpuReg.sample_noise_scale_ms -lt 0.02) "low-noise GPU metric reports small sample_noise_scale_ms"
+# (a) Low-noise GPU pass A/A = 0.006 ms with [+0.039, +0.040, +0.041] MUST report regressed (no hardcoded 0.05 ms practical floor!)
+$evalGpuSmallReg = Evaluate-AbMetric "moving_main_opaque_pass_ms" $true $r3 ([double[]]@(0.039, 0.040, 0.041)) 0.006 $false $false ([double[]]@(1.330, 1.330, 1.330)) ([double[]]@(1.369, 1.370, 1.371)) "aa_calibrated"
+Assert-Equal $evalGpuSmallReg.verdict "regressed" "low-noise GPU pass +0.040 ms vs 0.006 ms A/A floor is regressed (not swallowed)"
+Assert-Equal $evalGpuSmallReg.noise_floor_source "aa_calibrated" "GPU pass records noise_floor_source=aa_calibrated"
+Assert-Approx $evalGpuSmallReg.effective_noise_floor_ms 0.006 0.0001 "GPU pass effective_noise_floor_ms == 0.006"
+Assert-Approx $evalGpuSmallReg.mean_delta_ms 0.040 0.0001 "GPU pass mean_delta_ms == 0.040"
+Assert-Approx $evalGpuSmallReg.median_delta_ms 0.040 0.0001 "GPU pass median_delta_ms == 0.040"
 
-# Small-noise GPU pass metric (-0.12 ms improvement)
-$evalGpuImp = Evaluate-AbMetric "moving_main_opaque_pass_ms" $true $r3 ([double[]]@(-0.115, -0.120, -0.125)) 0.01 $false $false ([double[]]@(1.33, 1.33, 1.33)) ([double[]]@(1.215, 1.210, 1.205))
-Assert-Equal $evalGpuImp.verdict "improved" "low-noise GPU metric -0.12 ms improvement is detected"
+# Symmetric low-noise GPU pass improvement [-0.039, -0.040, -0.041] vs 0.006 ms A/A floor
+$evalGpuSmallImp = Evaluate-AbMetric "moving_main_opaque_pass_ms" $true $r3 ([double[]]@(-0.039, -0.040, -0.041)) 0.006 $false $false ([double[]]@(1.330, 1.330, 1.330)) ([double[]]@(1.291, 1.290, 1.289)) "aa_calibrated"
+Assert-Equal $evalGpuSmallImp.verdict "improved" "low-noise GPU pass -0.040 ms vs 0.006 ms A/A floor is improved"
 
-# Small-noise steady_p50_ms (+0.15 ms real shift, uncalibrated)
-$evalP50Shift = Evaluate-AbMetric "steady_p50_ms" $false $r3 ([double[]]@(0.145, 0.150, 0.155)) 0.0 $false $false ([double[]]@(6.0, 6.0, 6.0)) ([double[]]@(6.145, 6.150, 6.155))
-Assert-Equal $evalP50Shift.verdict "regressed" "low-noise steady_p50_ms +0.15 ms shift is detected"
+# Uncalibrated low-noise steady_p50_ms (+0.15 ms real shift)
+$evalP50Shift = Evaluate-AbMetric "steady_p50_ms" $false $r3 ([double[]]@(0.145, 0.150, 0.155)) 0.0 $false $false ([double[]]@(6.0, 6.0, 6.0)) ([double[]]@(6.145, 6.150, 6.155)) "none"
+Assert-Equal $evalP50Shift.verdict "regressed" "uncalibrated low-noise steady_p50_ms +0.15 ms shift is regressed"
+Assert-Equal $evalP50Shift.noise_floor_source "none" "uncalibrated metric reports noise_floor_source=none"
 
-# Tiny sub-practical jitter (+0.02 ms on 6.0 ms steady_p50_ms with zero variance) must NOT false-positive
-$evalTinyJitter = Evaluate-AbMetric "steady_p50_ms" $false $r3 ([double[]]@(0.02, 0.02, 0.02)) 0.0 $false $false ([double[]]@(6.0, 6.0, 6.0)) ([double[]]@(6.02, 6.02, 6.02))
-Assert-Equal $evalTinyJitter.verdict "undecided_within_noise" "tiny +0.02 ms jitter within practical floor does not false-positive"
+# Manual override without explicit source never impersonates aa_calibrated
+$evalManualDefault = Evaluate-AbMetric "steady_p50_ms" $false $r3 ([double[]]@(0.145, 0.150, 0.155)) 0.05 $false $false
+Assert-Equal $evalManualDefault.noise_floor_source "manual_override" "unspecified positive floor defaults to manual_override (never aa_calibrated)"
 
 Write-Host ""
-Write-Host "=== 3. Unit Tests: High-Noise Metric (moving_p99_ms) ==="
-# Flagship ISQ-40 regression: moving_p99_ms has A/A baseline noise = 0.80 ms (>= 0.30 ms) and regresses +2.4 ms
-$evalHighNoiseReg = Evaluate-AbMetric "moving_p99_ms" $false $r3 ([double[]]@(2.1, 2.4, 2.7)) 0.80 $false $false ([double[]]@(11.8, 12.0, 12.2)) ([double[]]@(13.9, 14.4, 14.9))
-Assert-Equal $evalHighNoiseReg.verdict "regressed" "moving_p99_ms with A/A noise 0.80 ms and +2.4 ms shift is regressed (not swallowed)"
-Assert-Approx $evalHighNoiseReg.effective_noise_floor_ms 0.80 0.0001 "moving_p99_ms uses its own 0.80 ms A/A floor"
-Assert-True ($evalHighNoiseReg.signal_to_noise -gt 2.5) "moving_p99_ms signal_to_noise reflects strong regression"
+Write-Host "=== 3. Unit Tests: High-Noise Metric, Mixed-Sign Strong Regression & IEEE-754 Boundary ==="
+# Flagship moving_p99_ms with A/A = 0.80 ms and +2.4 ms regression
+$evalHighNoiseReg = Evaluate-AbMetric "moving_p99_ms" $false $r3 ([double[]]@(2.1, 2.4, 2.7)) 0.80 $false $false ([double[]]@(11.8, 12.0, 12.2)) ([double[]]@(13.9, 14.4, 14.9)) "aa_calibrated"
+Assert-Equal $evalHighNoiseReg.verdict "regressed" "moving_p99_ms with A/A noise 0.80 ms and +2.4 ms shift is regressed"
+Assert-Equal $evalHighNoiseReg.direction_mixed $false "unanimous regression reports direction_mixed=false"
 
-# High-noise moving_p99_ms with 2 pairs (default Pairs=2) and unanimous large regression [2.2, 2.8]
+# (b) n = 5 mixed-sign strong regression [-0.1, 4, 4, 4, 4] with floor 0.8 -> regressed with direction_mixed = true
+$r5 = Make-DummyRounds 5
+$evalMixedStrongReg = Evaluate-AbMetric "moving_p99_ms" $false $r5 ([double[]]@(-0.1, 4.0, 4.0, 4.0, 4.0)) 0.80 $false $false ([double[]]@(12.0, 12.0, 12.0, 12.0, 12.0)) ([double[]]@(11.9, 16.0, 16.0, 16.0, 16.0)) "aa_calibrated"
+Assert-Equal $evalMixedStrongReg.verdict "regressed" "n=5 mixed-sign [-0.1,4,4,4,4] with floor 0.8 reports regressed"
+Assert-Equal $evalMixedStrongReg.direction_mixed $true "n=5 mixed-sign regression sets direction_mixed=true"
+Assert-Approx $evalMixedStrongReg.mean_delta_ms 3.18 0.0001 "n=5 mixed-sign mean_delta_ms == 3.18"
+Assert-Approx $evalMixedStrongReg.median_delta_ms 4.00 0.0001 "n=5 mixed-sign median_delta_ms == 4.00"
+Assert-True ($evalMixedStrongReg.ci95_low_ms -gt 0.80) "n=5 mixed-sign 95% CI low > 0.80"
+
+# Symmetric n = 5 mixed-sign strong improvement [+0.1, -4, -4, -4, -4] with floor 0.8 -> improved
+$evalMixedStrongImp = Evaluate-AbMetric "moving_p99_ms" $false $r5 ([double[]]@(0.1, -4.0, -4.0, -4.0, -4.0)) 0.80 $false $false ([double[]]@(12.0, 12.0, 12.0, 12.0, 12.0)) ([double[]]@(12.1, 8.0, 8.0, 8.0, 8.0)) "aa_calibrated"
+Assert-Equal $evalMixedStrongImp.verdict "improved" "n=5 mixed-sign [+0.1,-4,-4,-4,-4] with floor 0.8 reports improved"
+Assert-Equal $evalMixedStrongImp.direction_mixed $true "n=5 mixed-sign improvement sets direction_mixed=true"
+
+# Weak mixed-sign where CI does not clear floor [-0.1, 1.5, 1.5, 1.5, 1.5] vs floor 0.8 -> undecided_within_noise
+$evalMixedWeak = Evaluate-AbMetric "moving_p99_ms" $false $r5 ([double[]]@(-0.1, 1.5, 1.5, 1.5, 1.5)) 0.80 $false $false ([double[]]@(12.0, 12.0, 12.0, 12.0, 12.0)) ([double[]]@(11.9, 13.5, 13.5, 13.5, 13.5)) "aa_calibrated"
+Assert-Equal $evalMixedWeak.verdict "undecided_within_noise" "n=5 mixed-sign whose 95% CI does not clear floor 0.8 stays undecided_within_noise"
+Assert-Equal $evalMixedWeak.direction_mixed $true "weak mixed-sign still records direction_mixed=true"
+
+# (c) IEEE-754 floating-point boundary: 12.8 - 12.0 = 0.8000000000000007 against floor 0.8000 -> undecided_within_noise
+$ieeeDelta = [double](12.8 - 12.0)
+Assert-True ($ieeeDelta -gt 0.8) "sanity: IEEE-754 12.8 - 12.0 exceeds 0.8 in raw double"
+$evalIeeeBoundary = Evaluate-AbMetric "moving_p99_ms" $false $r3 ([double[]]@($ieeeDelta, $ieeeDelta, $ieeeDelta)) 0.80 $false $false ([double[]]@(12.0, 12.0, 12.0)) ([double[]]@(12.8, 12.8, 12.8)) "aa_calibrated"
+Assert-Equal $evalIeeeBoundary.verdict "undecided_within_noise" "IEEE-754 boundary 12.0->12.8 against floor 0.80 stays undecided_within_noise"
+
+# Small-sample warning_regressed tier (n=2, unanimous min > floor + eps AND tStat > tCrit90), independent of floor source
 $r2 = Make-DummyRounds 2
-$evalHighNoise2P = Evaluate-AbMetric "moving_p99_ms" $false $r2 ([double[]]@(2.2, 2.8)) 0.80 $false $false ([double[]]@(11.8, 12.2)) ([double[]]@(14.0, 15.0))
-Assert-Equal $evalHighNoise2P.verdict "warning_regressed" "moving_p99_ms 2-pair large unanimous regression raises warning_regressed (not swallowed)"
+$evalWarnAa = Evaluate-AbMetric "moving_p99_ms" $false $r2 ([double[]]@(2.2, 2.8)) 0.80 $false $false ([double[]]@(11.8, 12.2)) ([double[]]@(14.0, 15.0)) "aa_calibrated"
+Assert-Equal $evalWarnAa.verdict "warning_regressed" "n=2 unanimous large regression with aa_calibrated floor raises warning_regressed"
+$evalWarnManual = Evaluate-AbMetric "moving_p99_ms" $false $r2 ([double[]]@(2.2, 2.8)) 0.80 $false $false ([double[]]@(11.8, 12.2)) ([double[]]@(14.0, 15.0)) "manual_override"
+Assert-Equal $evalWarnManual.verdict "warning_regressed" "n=2 unanimous large regression with manual_override floor raises identical warning_regressed"
+Assert-Equal $evalWarnManual.noise_floor_source "manual_override" "manual_override source preserved on warning_regressed"
 
-# High-noise moving_p99_ms change within its 0.80 ms A/A noise band (+0.50 ms) must stay undecided_within_noise
-$evalHighNoiseWithin = Evaluate-AbMetric "moving_p99_ms" $false $r3 ([double[]]@(0.40, 0.50, 0.60)) 0.80 $false $false ([double[]]@(11.8, 12.0, 12.2)) ([double[]]@(12.2, 12.5, 12.8))
-Assert-Equal $evalHighNoiseWithin.verdict "undecided_within_noise" "moving_p99_ms +0.50 ms change within 0.80 ms A/A noise band stays undecided_within_noise"
+# Change within A/A noise band (+0.50 ms vs 0.80 ms) stays undecided_within_noise
+$evalWithin = Evaluate-AbMetric "moving_p99_ms" $false $r3 ([double[]]@(0.40, 0.50, 0.60)) 0.80 $false $false ([double[]]@(11.8, 12.0, 12.2)) ([double[]]@(12.2, 12.5, 12.8)) "aa_calibrated"
+Assert-Equal $evalWithin.verdict "undecided_within_noise" "moving_p99_ms +0.50 ms change within 0.80 ms A/A floor stays undecided_within_noise"
 
-# High-noise moving_p99_ms uncalibrated mixed-sign noise must stay undecided_within_noise
-$evalMixed = Evaluate-AbMetric "moving_p99_ms" $false $r3 ([double[]]@(-0.4, 0.8, 0.5)) 0.0 $false $false ([double[]]@(12.0, 12.0, 12.0)) ([double[]]@(11.6, 12.8, 12.5))
-Assert-Equal $evalMixed.verdict "undecided_within_noise" "moving_p99_ms mixed-sign noise stays undecided_within_noise"
-
-# Single-pair outlier spike [0.2, 0.3, 4.0] with 0.80 ms A/A noise must stay undecided_within_noise
-$evalSpike = Evaluate-AbMetric "moving_p99_ms" $false $r3 ([double[]]@(0.2, 0.3, 4.0)) 0.80 $false $false ([double[]]@(12.0, 12.0, 12.0)) ([double[]]@(12.2, 12.3, 16.0))
+# Single-pair outlier spike [0.2, 0.3, 4.0] with 0.80 ms floor -> undecided_within_noise
+$evalSpike = Evaluate-AbMetric "moving_p99_ms" $false $r3 ([double[]]@(0.2, 0.3, 4.0)) 0.80 $false $false ([double[]]@(12.0, 12.0, 12.0)) ([double[]]@(12.2, 12.3, 16.0)) "aa_calibrated"
 Assert-Equal $evalSpike.verdict "undecided_within_noise" "single-pair outlier spike protected by median and CI"
 
-# Uncalibrated 2-pair noisy jitter [0.5, 1.5] must stay undecided_within_noise
-$evalNoisy2P = Evaluate-AbMetric "moving_p99_ms" $false $r2 ([double[]]@(0.5, 1.5)) 0.0 $false $false ([double[]]@(12.0, 12.0)) ([double[]]@(12.5, 13.5))
+# Uncalibrated 2-pair noisy jitter [0.5, 1.5] (t=2.0 < t90=6.314) -> undecided_within_noise
+$evalNoisy2P = Evaluate-AbMetric "moving_p99_ms" $false $r2 ([double[]]@(0.5, 1.5)) 0.0 $false $false ([double[]]@(12.0, 12.0)) ([double[]]@(12.5, 13.5)) "none"
 Assert-Equal $evalNoisy2P.verdict "undecided_within_noise" "uncalibrated noisy 2-pair jitter stays undecided_within_noise"
 
 Write-Host ""
-Write-Host "=== 4. Unit Tests: Identical / Zero-Diff & Fail-Closed Invariants ==="
-$evalZero3 = Evaluate-AbMetric "moving_p99_ms" $false $r3 ([double[]]@(0.0, 0.0, 0.0)) 0.80 $false $false ([double[]]@(12.0, 12.0, 12.0)) ([double[]]@(12.0, 12.0, 12.0))
+Write-Host "=== 4. Unit Tests: Zero-Diff & Fail-Closed Invariants ==="
+$evalZero3 = Evaluate-AbMetric "moving_p99_ms" $false $r3 ([double[]]@(0.0, 0.0, 0.0)) 0.80 $false $false ([double[]]@(12.0, 12.0, 12.0)) ([double[]]@(12.0, 12.0, 12.0)) "aa_calibrated"
 Assert-Equal $evalZero3.verdict "undecided_within_noise" "zero-diff 3-pair moving_p99_ms reports undecided_within_noise"
 Assert-Approx $evalZero3.mean_delta_ms 0.0 0.0001 "zero-diff mean_delta_ms == 0"
 Assert-Approx $evalZero3.median_delta_ms 0.0 0.0001 "zero-diff median_delta_ms == 0"
 Assert-Approx $evalZero3.sample_noise_scale_ms 0.0 0.0001 "zero-diff sample_noise_scale_ms == 0"
-
-$evalZero2 = Evaluate-AbMetric "main_opaque_pass_ms" $true $r2 ([double[]]@(0.0, 0.0)) 0.0 $false $false ([double[]]@(1.70, 1.70)) ([double[]]@(1.70, 1.70))
-Assert-Equal $evalZero2.verdict "undecided_within_noise" "zero-diff 2-pair GPU pass reports undecided_within_noise"
 
 $evalInvalid = Evaluate-AbMetric "steady_p50_ms" $false $r3 ([double[]]@(2.0, 2.0, 2.0)) 0.0 $true $false
 Assert-Equal $evalInvalid.verdict "invalid" "invalid round still yields invalid verdict"
@@ -260,78 +333,76 @@ Assert-Equal $evalInvalid.verdict "invalid" "invalid round still yields invalid 
 $evalMissingGpu = Evaluate-AbMetric "main_opaque_pass_ms" $true $r3 ([double[]]@(2.0, 2.0, 2.0)) 0.0 $false $true
 Assert-Equal $evalMissingGpu.verdict "undecided_missing_gpu_pass" "missing GPU pass still yields undecided_missing_gpu_pass"
 
-$r1 = Make-DummyRounds 1
-$eval1P = Evaluate-AbMetric "steady_p50_ms" $false $r1 ([double[]]@(2.0)) 0.0 $false $false
-Assert-Equal $eval1P.verdict "undecided_within_noise" "single pair still yields undecided_within_noise"
-
 Write-Host ""
 Write-Host "=== 5. End-to-End CLI Replay Tests ==="
 $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("verdantor-bench-ab-test-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
 try {
-    # 5a. Generate 3 A/A calibration rounds (moving_p99_ms spread = 0.80 ms, main_opaque_pass_ms spread = 0.04 ms)
+    # 5a. A/A calibration (moving_p99_ms spread = 0.80 ms, moving_main_opaque_pass_ms spread = 0.006 ms)
     $aaDir = Join-Path $tmpRoot "aa"
     $aaOut = Join-Path $tmpRoot "out-aa"
     New-Item -ItemType Directory -Path $aaDir -Force | Out-Null
-    $aa1 = Write-BenchFixture $aaDir "aa-1" "sha256:aaa:bytes=100" "1111111" 6.00 8.00 7.00 11.60 1.68 1.32
-    $aa2 = Write-BenchFixture $aaDir "aa-2" "sha256:aaa:bytes=100" "1111111" 6.04 8.20 7.05 12.00 1.70 1.33
-    $aa3 = Write-BenchFixture $aaDir "aa-3" "sha256:aaa:bytes=100" "1111111" 6.08 8.40 7.10 12.40 1.72 1.34
+    $aa1 = Write-BenchFixture $aaDir "aa-1" "sha256:aaa:bytes=100" "1111111" 6.00 8.00 7.00 11.60 1.680 1.327
+    $aa2 = Write-BenchFixture $aaDir "aa-2" "sha256:aaa:bytes=100" "1111111" 6.04 8.20 7.05 12.00 1.700 1.330
+    $aa3 = Write-BenchFixture $aaDir "aa-3" "sha256:aaa:bytes=100" "1111111" 6.08 8.40 7.10 12.40 1.720 1.333
 
     $aaRes = Invoke-BenchAbCli @("-Mode", "aa", "-Profile", "formal", "-ThermalMode", "cold", "-OutDir", $aaOut, "-ReplayTomls", "$aa1,$aa2,$aa3")
     Assert-Equal $aaRes.exit_code 0 "E2E AA replay exits 0"
     Assert-True (-not [string]::IsNullOrWhiteSpace($aaRes.summary_path) -and (Test-Path $aaRes.summary_path)) "E2E AA summary TOML created"
+    Assert-TomlNoNonFiniteTokens $aaRes.summary_path "E2E AA"
     $aaMap = Parse-FlatToml $aaRes.summary_path
+    Assert-Equal ([int]$aaMap["schema_version"]) 2 "E2E AA schema_version == 2"
+    Assert-Equal ([int]$aaMap["ab_schema_version"]) 2 "E2E AA ab_schema_version == 2"
+    Assert-True (-not $aaMap.ContainsKey("target_delta_ms")) "E2E AA omits removed target_delta_ms"
     Assert-Equal $aaMap["all_rounds_valid"] $true "E2E AA all_rounds_valid = true"
     Assert-Approx ([double]$aaMap["aa.moving_p99_ms.spread_ms"]) 0.80 0.001 "E2E AA moving_p99_ms spread_ms == 0.80"
-    Assert-Approx ([double]$aaMap["aa.moving_p99_ms.median_ms"]) 12.00 0.001 "E2E AA moving_p99_ms median_ms == 12.00"
-    Assert-Approx ([double]$aaMap["aa.main_opaque_pass_ms.spread_ms"]) 0.04 0.001 "E2E AA main_opaque_pass_ms spread_ms == 0.04"
+    Assert-Approx ([double]$aaMap["aa.moving_main_opaque_pass_ms.spread_ms"]) 0.006 0.0005 "E2E AA moving_main_opaque_pass_ms spread_ms == 0.006"
 
-    # 5b. E2E AB (3 pairs, AB/BA/AB) with A/A calibration AND explicit -TargetDeltaMs 0.3:
-    #   - moving_p99_ms: +2.4 ms regression (deltas +2.1, +2.4, +2.7) -> regressed (NOT swallowed despite aa_spread=0.80 >= 0.30!)
-    #   - main_opaque_pass_ms: +0.15 ms regression (deltas +0.14, +0.15, +0.16) -> regressed (NOT swallowed by 0.30!)
-    #   - moving_main_opaque_pass_ms: -0.10 ms improvement (deltas -0.095, -0.100, -0.105) -> improved
-    #   - steady_p99_ms: +0.20 ms change within its 0.40 ms A/A floor -> undecided_within_noise
+    # 5b. E2E AB (3 pairs, AB/BA/AB) with A/A calibration:
+    #   - moving_p99_ms: +2.4 ms regression vs 0.80 ms A/A floor -> regressed
+    #   - moving_main_opaque_pass_ms: +0.040 ms ([0.039, 0.040, 0.041]) vs 0.006 ms A/A floor -> regressed
+    #   - steady_p99_ms: +0.20 ms within 0.40 ms A/A floor -> undecided_within_noise
     #   - steady_p50_ms: 0.00 ms identical -> undecided_within_noise
     $abDir = Join-Path $tmpRoot "ab-mixed"
     $abOut = Join-Path $tmpRoot "out-ab-mixed"
     New-Item -ItemType Directory -Path $abDir -Force | Out-Null
     $p1a = Write-BenchFixture $abDir "p1-a" "sha256:aaa:bytes=100" "1111111" 6.00 8.10 7.00 11.80 1.70 1.330
-    $p1b = Write-BenchFixture $abDir "p1-b" "sha256:bbb:bytes=100" "2222222" 6.00 8.30 7.05 13.90 1.84 1.235
-    $p2b = Write-BenchFixture $abDir "p2-b" "sha256:bbb:bytes=100" "2222222" 6.00 8.35 7.02 14.40 1.85 1.230
+    $p1b = Write-BenchFixture $abDir "p1-b" "sha256:bbb:bytes=100" "2222222" 6.00 8.30 7.05 13.90 1.84 1.369
+    $p2b = Write-BenchFixture $abDir "p2-b" "sha256:bbb:bytes=100" "2222222" 6.00 8.35 7.02 14.40 1.85 1.370
     $p2a = Write-BenchFixture $abDir "p2-a" "sha256:aaa:bytes=100" "1111111" 6.00 8.15 7.00 12.00 1.70 1.330
     $p3a = Write-BenchFixture $abDir "p3-a" "sha256:aaa:bytes=100" "1111111" 6.00 8.20 7.00 12.20 1.70 1.330
-    $p3b = Write-BenchFixture $abDir "p3-b" "sha256:bbb:bytes=100" "2222222" 6.00 8.40 7.04 14.90 1.86 1.225
+    $p3b = Write-BenchFixture $abDir "p3-b" "sha256:bbb:bytes=100" "2222222" 6.00 8.40 7.04 14.90 1.86 1.371
 
     $abRes = Invoke-BenchAbCli @(
         "-Mode", "ab", "-Profile", "formal", "-ThermalMode", "cold",
-        "-AaBaselineToml", $aaRes.summary_path, "-TargetDeltaMs", "0.3",
+        "-AaBaselineToml", $aaRes.summary_path,
         "-OutDir", $abOut,
         "-ReplayTomls", "$p1a,$p1b,$p2b,$p2a,$p3a,$p3b",
         "-ReplayLabels", "A,B,B,A,A,B"
     )
-    Assert-Equal $abRes.exit_code 0 "E2E AB mixed-metrics replay exits 0"
+    Assert-Equal $abRes.exit_code 0 "E2E AB calibrated replay exits 0"
+    Assert-TomlNoNonFiniteTokens $abRes.summary_path "E2E AB calibrated"
     $abMap = Parse-FlatToml $abRes.summary_path
-    Assert-Equal $abMap["verdict.moving_p99_ms.verdict"] "regressed" "E2E AB moving_p99_ms (+2.4 ms vs 0.80 ms A/A floor) is regressed"
-    Assert-Approx ([double]$abMap["verdict.moving_p99_ms.mean_delta_ms"]) 2.40 0.001 "E2E AB moving_p99_ms mean_delta_ms"
-    Assert-Approx ([double]$abMap["verdict.moving_p99_ms.median_delta_ms"]) 2.40 0.001 "E2E AB moving_p99_ms median_delta_ms"
-    Assert-True ($abMap.ContainsKey("verdict.moving_p99_ms.sample_noise_scale_ms")) "E2E AB moving_p99_ms reports sample_noise_scale_ms"
-    Assert-Approx ([double]$abMap["verdict.moving_p99_ms.effective_noise_floor_ms"]) 0.80 0.001 "E2E AB moving_p99_ms effective_noise_floor_ms"
-    Assert-Equal $abMap["verdict.main_opaque_pass_ms.verdict"] "regressed" "E2E AB main_opaque_pass_ms (+0.15 ms low-noise) is regressed"
-    Assert-Equal $abMap["verdict.moving_main_opaque_pass_ms.verdict"] "improved" "E2E AB moving_main_opaque_pass_ms (-0.10 ms low-noise) is improved"
-    Assert-Equal $abMap["verdict.steady_p99_ms.verdict"] "undecided_within_noise" "E2E AB steady_p99_ms (+0.20 ms within 0.40 ms A/A floor) is undecided_within_noise"
+    Assert-Equal ([int]$abMap["ab_schema_version"]) 2 "E2E AB ab_schema_version == 2"
+    Assert-True (-not $abMap.ContainsKey("target_delta_ms")) "E2E AB omits removed target_delta_ms"
+    Assert-True (-not $abMap.ContainsKey("verdict.moving_p99_ms.practical_floor_ms")) "E2E AB omits removed practical_floor_ms"
+    Assert-Equal $abMap["verdict.moving_p99_ms.verdict"] "regressed" "E2E AB moving_p99_ms (+2.4 ms vs 0.80 ms A/A) is regressed"
+    Assert-Equal $abMap["verdict.moving_p99_ms.noise_floor_source"] "aa_calibrated" "E2E AB moving_p99_ms noise_floor_source == aa_calibrated"
+    Assert-Equal $abMap["verdict.moving_main_opaque_pass_ms.verdict"] "regressed" "E2E AB moving_main_opaque_pass_ms (+0.040 ms vs 0.006 ms A/A) is regressed"
+    Assert-Equal $abMap["verdict.moving_main_opaque_pass_ms.noise_floor_source"] "aa_calibrated" "E2E AB moving_main_opaque_pass_ms noise_floor_source == aa_calibrated"
+    Assert-Equal $abMap["verdict.steady_p99_ms.verdict"] "undecided_within_noise" "E2E AB steady_p99_ms (+0.20 ms within 0.40 ms A/A) is undecided_within_noise"
     Assert-Equal $abMap["verdict.steady_p50_ms.verdict"] "undecided_within_noise" "E2E AB steady_p50_ms (0.00 ms) is undecided_within_noise"
-    Assert-Equal $abMap["verdict.moving_p50_ms.verdict"] "undecided_within_noise" "E2E AB moving_p50_ms (+0.037 ms within floor) is undecided_within_noise"
 
-    # 5c. E2E AB (3 pairs) identical / zero-diff baseline vs candidate
-    $zeroDir = Join-Path $tmpRoot "ab-zero"
-    $zeroOut = Join-Path $tmpRoot "out-ab-zero"
+    # 5c. (f) E2E AB zero-diff using IDENTICAL artifact identity across A and B and real parsed non-zero metrics
+    $zeroDir = Join-Path $tmpRoot "ab-zero-same-artifact"
+    $zeroOut = Join-Path $tmpRoot "out-ab-zero-same-artifact"
     New-Item -ItemType Directory -Path $zeroDir -Force | Out-Null
-    $z1a = Write-BenchFixture $zeroDir "z1-a" "sha256:aaa:bytes=100" "1111111" 6.00 8.20 7.00 12.00 1.70 1.33
-    $z1b = Write-BenchFixture $zeroDir "z1-b" "sha256:bbb:bytes=100" "2222222" 6.00 8.20 7.00 12.00 1.70 1.33
-    $z2b = Write-BenchFixture $zeroDir "z2-b" "sha256:bbb:bytes=100" "2222222" 6.00 8.20 7.00 12.00 1.70 1.33
-    $z2a = Write-BenchFixture $zeroDir "z2-a" "sha256:aaa:bytes=100" "1111111" 6.00 8.20 7.00 12.00 1.70 1.33
-    $z3a = Write-BenchFixture $zeroDir "z3-a" "sha256:aaa:bytes=100" "1111111" 6.00 8.20 7.00 12.00 1.70 1.33
-    $z3b = Write-BenchFixture $zeroDir "z3-b" "sha256:bbb:bytes=100" "2222222" 6.00 8.20 7.00 12.00 1.70 1.33
+    $z1a = Write-BenchFixture $zeroDir "z1-a" "sha256:samebin:bytes=2048" "97b8a6b" 6.12 8.45 7.23 12.34 1.71 1.34
+    $z1b = Write-BenchFixture $zeroDir "z1-b" "sha256:samebin:bytes=2048" "97b8a6b" 6.12 8.45 7.23 12.34 1.71 1.34
+    $z2b = Write-BenchFixture $zeroDir "z2-b" "sha256:samebin:bytes=2048" "97b8a6b" 6.12 8.45 7.23 12.34 1.71 1.34
+    $z2a = Write-BenchFixture $zeroDir "z2-a" "sha256:samebin:bytes=2048" "97b8a6b" 6.12 8.45 7.23 12.34 1.71 1.34
+    $z3a = Write-BenchFixture $zeroDir "z3-a" "sha256:samebin:bytes=2048" "97b8a6b" 6.12 8.45 7.23 12.34 1.71 1.34
+    $z3b = Write-BenchFixture $zeroDir "z3-b" "sha256:samebin:bytes=2048" "97b8a6b" 6.12 8.45 7.23 12.34 1.71 1.34
 
     $zeroRes = Invoke-BenchAbCli @(
         "-Mode", "ab", "-Profile", "formal", "-ThermalMode", "cold",
@@ -339,35 +410,101 @@ try {
         "-ReplayTomls", "$z1a,$z1b,$z2b,$z2a,$z3a,$z3b",
         "-ReplayLabels", "A,B,B,A,A,B"
     )
-    Assert-Equal $zeroRes.exit_code 0 "E2E AB zero-diff replay exits 0"
+    Assert-Equal $zeroRes.exit_code 0 "E2E zero-diff identical-artifact replay exits 0"
+    Assert-TomlNoNonFiniteTokens $zeroRes.summary_path "E2E zero-diff"
     $zeroMap = Parse-FlatToml $zeroRes.summary_path
+    $expectedBaselines = @{
+        "steady_p50_ms"              = 6.12
+        "steady_p99_ms"              = 8.45
+        "moving_p50_ms"              = 7.23
+        "moving_p99_ms"              = 12.34
+        "main_opaque_pass_ms"        = 1.71
+        "moving_main_opaque_pass_ms" = 1.34
+    }
     foreach ($m in @("steady_p50_ms", "steady_p99_ms", "moving_p50_ms", "moving_p99_ms", "main_opaque_pass_ms", "moving_main_opaque_pass_ms")) {
         Assert-Equal $zeroMap["verdict.$m.verdict"] "undecided_within_noise" "E2E zero-diff $m reports undecided_within_noise"
+        Assert-Approx ([double]$zeroMap["verdict.$m.baseline_median_ms"]) $expectedBaselines[$m] 0.001 "E2E zero-diff $m parsed real non-zero baseline_median_ms"
+        Assert-Approx ([double]$zeroMap["verdict.$m.candidate_median_ms"]) $expectedBaselines[$m] 0.001 "E2E zero-diff $m parsed real non-zero candidate_median_ms"
         Assert-Approx ([double]$zeroMap["verdict.$m.mean_delta_ms"]) 0.0 0.0001 "E2E zero-diff $m mean_delta_ms == 0"
-        Assert-Approx ([double]$zeroMap["verdict.$m.median_delta_ms"]) 0.0 0.0001 "E2E zero-diff $m median_delta_ms == 0"
         Assert-Approx ([double]$zeroMap["verdict.$m.sample_noise_scale_ms"]) 0.0 0.0001 "E2E zero-diff $m sample_noise_scale_ms == 0"
     }
 
-    # 5d. E2E AB (2 pairs, AB/BA) high-noise moving_p99_ms large regression [2.2, 2.8] with A/A calibration
-    $ab2Dir = Join-Path $tmpRoot "ab-2pair"
-    $ab2Out = Join-Path $tmpRoot "out-ab-2pair"
-    New-Item -ItemType Directory -Path $ab2Dir -Force | Out-Null
-    $q1a = Write-BenchFixture $ab2Dir "q1-a" "sha256:aaa:bytes=100" "1111111" 6.00 8.10 7.00 11.80 1.70 1.33
-    $q1b = Write-BenchFixture $ab2Dir "q1-b" "sha256:bbb:bytes=100" "2222222" 6.02 8.20 7.05 14.00 1.71 1.33
-    $q2b = Write-BenchFixture $ab2Dir "q2-b" "sha256:bbb:bytes=100" "2222222" 6.01 8.15 7.04 15.00 1.70 1.33
-    $q2a = Write-BenchFixture $ab2Dir "q2-a" "sha256:aaa:bytes=100" "1111111" 6.00 8.10 7.00 12.20 1.70 1.33
+    # 5d. (c)+(g) E2E IEEE-754 boundary (12.0 -> 12.8 vs manual -NoiseFloorMs 0.8) + zero-variance non-zero shift (t_stat=+Inf omitted from TOML)
+    $edgeDir = Join-Path $tmpRoot "ab-ieee-inf"
+    $edgeOut = Join-Path $tmpRoot "out-ab-ieee-inf"
+    New-Item -ItemType Directory -Path $edgeDir -Force | Out-Null
+    $e1a = Write-BenchFixture $edgeDir "e1-a" "sha256:aaa:bytes=100" "1111111" 6.00 8.00 7.00 12.00 1.70 1.33
+    $e1b = Write-BenchFixture $edgeDir "e1-b" "sha256:bbb:bytes=100" "2222222" 7.50 8.00 7.00 12.80 1.70 1.33
+    $e2b = Write-BenchFixture $edgeDir "e2-b" "sha256:bbb:bytes=100" "2222222" 7.50 8.00 7.00 12.80 1.70 1.33
+    $e2a = Write-BenchFixture $edgeDir "e2-a" "sha256:aaa:bytes=100" "1111111" 6.00 8.00 7.00 12.00 1.70 1.33
+    $e3a = Write-BenchFixture $edgeDir "e3-a" "sha256:aaa:bytes=100" "1111111" 6.00 8.00 7.00 12.00 1.70 1.33
+    $e3b = Write-BenchFixture $edgeDir "e3-b" "sha256:bbb:bytes=100" "2222222" 7.50 8.00 7.00 12.80 1.70 1.33
 
-    $ab2Res = Invoke-BenchAbCli @(
+    $edgeRes = Invoke-BenchAbCli @(
+        "-Mode", "ab", "-Profile", "formal", "-ThermalMode", "cold",
+        "-NoiseFloorMs", "0.8",
+        "-OutDir", $edgeOut,
+        "-ReplayTomls", "$e1a,$e1b,$e2b,$e2a,$e3a,$e3b",
+        "-ReplayLabels", "A,B,B,A,A,B"
+    )
+    Assert-Equal $edgeRes.exit_code 0 "E2E IEEE-754 + zero-variance replay exits 0"
+    Assert-TomlNoNonFiniteTokens $edgeRes.summary_path "E2E IEEE-754 + zero-variance"
+    $edgeMap = Parse-FlatToml $edgeRes.summary_path
+    Assert-Equal $edgeMap["verdict.moving_p99_ms.verdict"] "undecided_within_noise" "E2E IEEE-754 12.0->12.8 vs 0.8 floor stays undecided_within_noise"
+    Assert-Equal $edgeMap["verdict.moving_p99_ms.noise_floor_source"] "manual_override" "E2E manual -NoiseFloorMs sets noise_floor_source=manual_override"
+    Assert-Equal $edgeMap["verdict.steady_p50_ms.verdict"] "regressed" "E2E zero-variance +1.5 ms shift vs 0.8 floor reports regressed"
+    Assert-True (-not $edgeMap.ContainsKey("verdict.steady_p50_ms.t_stat")) "E2E zero-variance infinite t_stat omitted cleanly from TOML"
+
+    # 5e. (d)+(g) E2E n=1 pair: sample_noise_scale_ms omitted in TOML (never 0 or MISSING) and rendered N/A in stdout
+    $oneDir = Join-Path $tmpRoot "ab-1pair"
+    $oneOut = Join-Path $tmpRoot "out-ab-1pair"
+    New-Item -ItemType Directory -Path $oneDir -Force | Out-Null
+    $o1a = Write-BenchFixture $oneDir "o1-a" "sha256:aaa:bytes=100" "1111111" 6.00 8.00 7.00 12.00 1.70 1.33
+    $o1b = Write-BenchFixture $oneDir "o1-b" "sha256:bbb:bytes=100" "2222222" 7.00 9.00 8.00 14.00 1.90 1.50
+
+    $oneRes = Invoke-BenchAbCli @(
+        "-Mode", "ab", "-Profile", "formal", "-ThermalMode", "cold",
+        "-OutDir", $oneOut,
+        "-ReplayTomls", "$o1a,$o1b",
+        "-ReplayLabels", "A,B"
+    )
+    Assert-Equal $oneRes.exit_code 0 "E2E n=1 replay exits 0"
+    Assert-TomlNoNonFiniteTokens $oneRes.summary_path "E2E n=1"
+    $oneMap = Parse-FlatToml $oneRes.summary_path
+    Assert-Equal $oneMap["verdict.moving_p99_ms.verdict"] "undecided_within_noise" "E2E n=1 moving_p99_ms is undecided_within_noise"
+    Assert-True (-not $oneMap.ContainsKey("verdict.moving_p99_ms.sample_noise_scale_ms")) "E2E n=1 omits undefined sample_noise_scale_ms from TOML"
+    Assert-True (($oneRes.output -join "`n") -match 'noise=N/A') "E2E n=1 renders noise=N/A on stdout"
+
+    # 5f. (b) E2E n=5 mixed-sign strong regression [-0.1, 4, 4, 4, 4] with A/A floor 0.80 ms
+    $m5Dir = Join-Path $tmpRoot "ab-5pair-mixed"
+    $m5Out = Join-Path $tmpRoot "out-ab-5pair-mixed"
+    New-Item -ItemType Directory -Path $m5Dir -Force | Out-Null
+    $m5Deltas = @(-0.1, 4.0, 4.0, 4.0, 4.0)
+    $m5Tomls = @()
+    $m5Labels = @()
+    for ($p = 0; $p -lt 5; $p++) {
+        $fa = Write-BenchFixture $m5Dir "m$p-a" "sha256:aaa:bytes=100" "1111111" 6.00 8.00 7.00 12.00 1.70 1.33
+        $fb = Write-BenchFixture $m5Dir "m$p-b" "sha256:bbb:bytes=100" "2222222" 6.00 8.00 7.00 (12.00 + $m5Deltas[$p]) 1.70 1.33
+        if (($p % 2) -eq 0) {
+            $m5Tomls += $fa; $m5Tomls += $fb
+            $m5Labels += "A"; $m5Labels += "B"
+        } else {
+            $m5Tomls += $fb; $m5Tomls += $fa
+            $m5Labels += "B"; $m5Labels += "A"
+        }
+    }
+    $m5Res = Invoke-BenchAbCli @(
         "-Mode", "ab", "-Profile", "formal", "-ThermalMode", "cold",
         "-AaBaselineToml", $aaRes.summary_path,
-        "-OutDir", $ab2Out,
-        "-ReplayTomls", "$q1a,$q1b,$q2b,$q2a",
-        "-ReplayLabels", "A,B,B,A"
+        "-OutDir", $m5Out,
+        "-ReplayTomls", ($m5Tomls -join ","),
+        "-ReplayLabels", ($m5Labels -join ",")
     )
-    Assert-Equal $ab2Res.exit_code 0 "E2E AB 2-pair replay exits 0"
-    $ab2Map = Parse-FlatToml $ab2Res.summary_path
-    Assert-Equal $ab2Map["verdict.moving_p99_ms.verdict"] "warning_regressed" "E2E AB 2-pair moving_p99_ms large regression flags warning_regressed"
-    Assert-Equal $ab2Map["verdict.moving_p50_ms.verdict"] "undecided_within_noise" "E2E AB 2-pair moving_p50_ms minor noise stays undecided_within_noise"
+    Assert-Equal $m5Res.exit_code 0 "E2E n=5 mixed-sign replay exits 0"
+    Assert-TomlNoNonFiniteTokens $m5Res.summary_path "E2E n=5 mixed-sign"
+    $m5Map = Parse-FlatToml $m5Res.summary_path
+    Assert-Equal $m5Map["verdict.moving_p99_ms.verdict"] "regressed" "E2E n=5 mixed-sign [-0.1,4,4,4,4] reports regressed"
+    Assert-Equal $m5Map["verdict.moving_p99_ms.direction_mixed"] $true "E2E n=5 mixed-sign sets direction_mixed=true in TOML"
 } finally {
     if (Test-Path $tmpRoot) {
         Remove-Item -Path $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
