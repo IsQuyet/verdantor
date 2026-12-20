@@ -62,3 +62,4 @@ cargo test --workspace
 2. **并行实现与编译槽错峰**：文件边界不交的实现任务与 0 编译只读审计并行推进；重构建（`cargo clippy` / `cargo test`）统一限 `-j 6 -- --test-threads=2`，多路实现并行时由主控逐个放行编译槽；执行前台 2K 基准期间冻结全部后台编译任务。
 3. **分支基线与即时回收**：新子 worktree 开工第一步核对 `git rev-parse HEAD` 对齐本地最新 `main`；合入主干后立即清理该子 worktree。
 4. **工单唯一事实源**：活跃工单与 `blocked-by` 依赖统一维护在 Linear（Project `Verdantor` / `ISQ`），Milestone 按大版本划分（`M8`/`M9`/`M10`/`M11`）；`Triage` 保持单一问题原子化且无编号前缀直述问题，正式排期入 Milestone 后再加扁平二级编号（如 `M8.7`、`M9.1`）；`docs/work-orders/` 仅作历史归档，不再双写状态表。
+5. **垂直切片工单写法（`to-tickets` 风格）**：新建或从 `Triage` 转正正式工单时，优先拆为单上下文窗口可独立验收的端到端垂直切片（大范围重构拆为 `expand -> migrate -> contract` 链）；正文只写用户/系统视角的目标行为、约束与可验证验收标准，不写死易过时的内部文件路径或函数签名（已落定的状态机/类型契约除外），依赖统一挂 Linear 原生 `blocked-by` 关系，批量发单前先向维护者列出切片清单核对粒度与阻塞边，便于后续与 `decision-audit` 对照审出越界与隐性决策。
