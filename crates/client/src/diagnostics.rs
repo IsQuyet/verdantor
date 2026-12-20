@@ -1092,6 +1092,44 @@ fn enforce_freeze_disk_budget_with(
     limits: AutoFreezeLimits,
     remove_file: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> FreezeBudgetReport {
+    enforce_freeze_disk_budget_with_reader(
+        dir,
+        incoming_severity,
+        needed_bytes,
+        limits,
+        |p| {
+            fs::read_dir(p).map(|entries| {
+                entries.map(|entry_res| {
+                    let entry = entry_res?;
+                    let path = entry.path();
+                    let file_name = entry.file_name().to_str().unwrap_or_default().to_owned();
+                    let metadata = fs::symlink_metadata(&path).map(|meta| ScannedEntryMeta {
+                        is_file: meta.is_file() && !is_symlink_or_reparse(&meta),
+                        len: meta.len(),
+                    });
+                    Ok(ScannedFreezeEntry {
+                        path,
+                        file_name,
+                        metadata,
+                    })
+                })
+            })
+        },
+        remove_file,
+    )
+}
+
+fn enforce_freeze_disk_budget_with_reader<I>(
+    dir: &Path,
+    incoming_severity: FreezeSeverity,
+    needed_bytes: u64,
+    limits: AutoFreezeLimits,
+    open_dir: impl FnOnce(&Path) -> std::io::Result<I>,
+    remove_file: impl FnMut(&Path) -> std::io::Result<()>,
+) -> FreezeBudgetReport
+where
+    I: IntoIterator<Item = std::io::Result<ScannedFreezeEntry>>,
+{
     if needed_bytes > limits.disk_budget_bytes || limits.disk_max_files < 2 {
         return FreezeBudgetReport::new(
             FreezeBudgetOutcome::QuotaExceeded,
@@ -1118,8 +1156,8 @@ fn enforce_freeze_disk_budget_with(
             0,
         );
     }
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
+    let scanned = match open_dir(dir) {
+        Ok(scanned) => scanned,
         Err(err) => {
             return FreezeBudgetReport::new(
                 FreezeBudgetOutcome::RejectedUnsafeOrIncomplete(format!(
@@ -1137,21 +1175,6 @@ fn enforce_freeze_disk_budget_with(
             );
         }
     };
-
-    let scanned = entries.map(|entry_res| {
-        let entry = entry_res?;
-        let path = entry.path();
-        let file_name = entry.file_name().to_str().unwrap_or_default().to_owned();
-        let metadata = fs::symlink_metadata(&path).map(|meta| ScannedEntryMeta {
-            is_file: meta.is_file() && !is_symlink_or_reparse(&meta),
-            len: meta.len(),
-        });
-        Ok(ScannedFreezeEntry {
-            path,
-            file_name,
-            metadata,
-        })
-    });
 
     enforce_freeze_disk_budget_from_entries(
         scanned,
@@ -6609,5 +6632,63 @@ mod tests {
         assert_eq!(attempts, 1);
         assert_eq!(report_undeletable.remaining_files, 3);
         assert_eq!(report_undeletable.failed_removals, 1);
+    }
+
+    #[test]
+    fn auto_freeze_quota_fails_closed_when_read_dir_fails_after_valid_dir_precheck() {
+        let dir = unique_test_dir("auto_freeze_readdir_open_err");
+        let freeze_dir = auto_freeze_dir(&dir);
+        fs::create_dir_all(&freeze_dir).unwrap();
+        let existing_toml = freeze_dir.join("freeze-1000-s0001-a.toml");
+        let existing_csv = freeze_dir.join("freeze-1000-s0001-a.csv");
+        fs::write(&existing_toml, vec![b't'; 300]).unwrap();
+        fs::write(&existing_csv, vec![b'c'; 700]).unwrap();
+
+        // 确认目录预检真实通过（合法非符号链接目录），进而命中 read_dir 打开失败分支。
+        assert!(validate_existing_auto_freeze_dir(&freeze_dir).is_ok());
+
+        let tight = AutoFreezeLimits {
+            disk_budget_bytes: 1_200,
+            disk_max_files: 2,
+            ..AutoFreezeLimits::default()
+        };
+        let mut opened_path = None;
+        let mut evicted = Vec::new();
+        let report = enforce_freeze_disk_budget_with_reader(
+            &freeze_dir,
+            FreezeSeverity::PriorityFreeze,
+            500,
+            tight,
+            |path| {
+                opened_path = Some(path.to_path_buf());
+                Err::<std::iter::Empty<std::io::Result<ScannedFreezeEntry>>, _>(
+                    std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated read_dir open failure",
+                    ),
+                )
+            },
+            |path| {
+                evicted.push(path.to_path_buf());
+                Ok(())
+            },
+        );
+
+        assert_eq!(opened_path.as_deref(), Some(freeze_dir.as_path()));
+        assert!(
+            matches!(
+                &report.outcome,
+                FreezeBudgetOutcome::RejectedUnsafeOrIncomplete(msg)
+                    if msg.contains("read_dir failed")
+            ),
+            "expected read_dir open-failure rejection, got {:?}",
+            report.outcome
+        );
+        assert!(evicted.is_empty());
+        assert_eq!(report.evicted_files, 0);
+        assert!(existing_toml.exists());
+        assert!(existing_csv.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
