@@ -406,33 +406,58 @@ function Invoke-SingleRunner([string]$BinaryPath, [string]$RoundOutDir) {
     }
 }
 
+function Compute-MedianSorted([double[]]$SortedValues) {
+    if ($null -eq $SortedValues -or $SortedValues.Count -eq 0) {
+        return $null
+    }
+    $n = $SortedValues.Count
+    if (($n % 2) -eq 1) {
+        return $SortedValues[[int][Math]::Floor($n / 2)]
+    }
+    $hi = [int]($n / 2)
+    return 0.5 * ($SortedValues[$hi - 1] + $SortedValues[$hi])
+}
+
 function Compute-SpreadStats([double[]]$Values) {
     if ($null -eq $Values -or $Values.Count -eq 0) {
         return $null
     }
     $n = $Values.Count
-    $minV = $Values[0]
-    $maxV = $Values[0]
+    $sorted = New-Object double[] $n
+    [Array]::Copy($Values, $sorted, $n)
+    [Array]::Sort($sorted)
+
+    $minV = $sorted[0]
+    $maxV = $sorted[$n - 1]
     $sum = 0.0
-    foreach ($v in $Values) {
-        if ($v -lt $minV) { $minV = $v }
-        if ($v -gt $maxV) { $maxV = $v }
+    foreach ($v in $sorted) {
         $sum += $v
     }
     $mean = $sum / $n
+    $median = Compute-MedianSorted $sorted
+
     $sq = 0.0
-    foreach ($v in $Values) {
-        $d = $v - $mean
+    $absDevs = New-Object double[] $n
+    for ($i = 0; $i -lt $n; $i++) {
+        $d = $sorted[$i] - $mean
         $sq += $d * $d
+        $absDevs[$i] = [Math]::Abs($sorted[$i] - $median)
     }
+    [Array]::Sort($absDevs)
     $stddev = if ($n -gt 1) { [Math]::Sqrt($sq / ($n - 1)) } else { 0.0 }
+    $mad = Compute-MedianSorted $absDevs
+    $robustSigma = 1.4826 * $mad
+
     return [pscustomobject]@{
-        count     = $n
-        min_ms    = $minV
-        max_ms    = $maxV
-        mean_ms   = $mean
-        stddev_ms = $stddev
-        spread_ms = ($maxV - $minV)
+        count           = $n
+        min_ms          = $minV
+        max_ms          = $maxV
+        mean_ms         = $mean
+        median_ms       = $median
+        stddev_ms       = $stddev
+        mad_ms          = $mad
+        robust_sigma_ms = $robustSigma
+        spread_ms       = ($maxV - $minV)
     }
 }
 
@@ -449,25 +474,110 @@ function Get-TCrit95([int]$Df) {
     return 1.960
 }
 
+function Get-TCrit90([int]$Df) {
+    $table = @{
+        1 = 6.314; 2 = 2.920; 3 = 2.353; 4 = 2.132; 5 = 2.015
+        6 = 1.943; 7 = 1.895; 8 = 1.860; 9 = 1.833; 10 = 1.812
+        11 = 1.796; 12 = 1.782; 13 = 1.771; 14 = 1.761; 15 = 1.753
+        16 = 1.746; 17 = 1.740; 18 = 1.734; 19 = 1.729; 20 = 1.725
+    }
+    if ($Df -lt 1) { return [double]::PositiveInfinity }
+    if ($table.ContainsKey($Df)) { return $table[$Df] }
+    if ($Df -le 30) { return 1.697 }
+    return 1.645
+}
+
+function Get-MetricNoiseProfile([string]$MetricName, $BaselineMedianMs) {
+    # Per-metric practical significance floors tailored to each metric family
+    # instead of sharing a single fixed 0.3 ms threshold across heterogeneous metrics.
+    $profiles = @{
+        "main_opaque_pass_ms"        = @{ category = "gpu_pass";  min_abs_ms = 0.05; rel_pct = 0.020 }
+        "moving_main_opaque_pass_ms" = @{ category = "gpu_pass";  min_abs_ms = 0.05; rel_pct = 0.020 }
+        "steady_p50_ms"              = @{ category = "frame_p50"; min_abs_ms = 0.10; rel_pct = 0.015 }
+        "moving_p50_ms"              = @{ category = "frame_p50"; min_abs_ms = 0.10; rel_pct = 0.015 }
+        "steady_p99_ms"              = @{ category = "frame_p99"; min_abs_ms = 0.20; rel_pct = 0.025 }
+        "moving_p99_ms"              = @{ category = "frame_p99"; min_abs_ms = 0.30; rel_pct = 0.030 }
+    }
+    $spec = if ($profiles.ContainsKey($MetricName)) {
+        $profiles[$MetricName]
+    } else {
+        @{ category = "generic"; min_abs_ms = 0.10; rel_pct = 0.020 }
+    }
+    $practicalFloor = [double]$spec.min_abs_ms
+    if ($null -ne $BaselineMedianMs) {
+        $baseMed = [double]$BaselineMedianMs
+        if (-not [double]::IsNaN($baseMed) -and -not [double]::IsInfinity($baseMed) -and $baseMed -gt 0.0) {
+            $relFloor = $baseMed * [double]$spec.rel_pct
+            if ($relFloor -gt $practicalFloor) {
+                $practicalFloor = $relFloor
+            }
+        }
+    }
+    return [pscustomobject]@{
+        metric             = $MetricName
+        category           = $spec.category
+        min_abs_ms         = [double]$spec.min_abs_ms
+        rel_pct            = [double]$spec.rel_pct
+        practical_floor_ms = $practicalFloor
+    }
+}
+
 function Evaluate-AbMetric(
     [string]$MetricName,
     [bool]$IsGpuMetric,
     $RoundRecords,
     [double[]]$PairDeltas,
     [double]$MetricNoiseFloorMs,
-    [double]$TargetMs,
     [bool]$AnyRoundInvalid,
-    [bool]$AnyGpuMissing
+    [bool]$AnyGpuMissing,
+    [double[]]$BaselineValues = @(),
+    [double[]]$CandidateValues = @()
 ) {
     $stats = Compute-SpreadStats $PairDeltas
+    $baseStats = Compute-SpreadStats $BaselineValues
+    $candStats = Compute-SpreadStats $CandidateValues
+    $baselineMedian = if ($null -ne $baseStats) { $baseStats.median_ms } else { $null }
+    $candidateMedian = if ($null -ne $candStats) { $candStats.median_ms } else { $null }
+
+    $profile = Get-MetricNoiseProfile $MetricName $baselineMedian
+    $calibratedFloorMs = [Math]::Max(0.0, [double]$MetricNoiseFloorMs)
+    $practicalFloorMs = $profile.practical_floor_ms
+    $effectiveNoiseFloorMs = [Math]::Max($practicalFloorMs, $calibratedFloorMs)
+
+    $sampleNoiseScaleMs = $null
     $ciLow = $null
     $ciHigh = $null
     $ciHalf = $null
-    if ($null -ne $stats -and $stats.count -ge 2) {
-        $tCrit = Get-TCrit95 ($stats.count - 1)
-        $ciHalf = $tCrit * ($stats.stddev_ms / [Math]::Sqrt($stats.count))
-        $ciLow = $stats.mean_ms - $ciHalf
-        $ciHigh = $stats.mean_ms + $ciHalf
+    $tStat = $null
+    $relDeltaPct = $null
+    $signalToNoise = $null
+
+    if ($null -ne $stats) {
+        $sampleNoiseScaleMs = [Math]::Max($stats.stddev_ms, $stats.robust_sigma_ms)
+        if ($null -ne $baselineMedian -and $baselineMedian -gt 0.0) {
+            $relDeltaPct = 100.0 * ($stats.mean_ms / $baselineMedian)
+        }
+        $snrDenom = [Math]::Max($sampleNoiseScaleMs, $effectiveNoiseFloorMs)
+        if ($snrDenom -gt 0.0) {
+            $signalToNoise = [Math]::Abs($stats.mean_ms) / $snrDenom
+        }
+        if ($stats.count -ge 2) {
+            $df = $stats.count - 1
+            $se = $stats.stddev_ms / [Math]::Sqrt($stats.count)
+            $tCrit95 = Get-TCrit95 $df
+            $ciHalf = $tCrit95 * $se
+            $ciLow = $stats.mean_ms - $ciHalf
+            $ciHigh = $stats.mean_ms + $ciHalf
+            if ($se -gt 0.0) {
+                $tStat = $stats.mean_ms / $se
+            } elseif ($stats.mean_ms -gt 0.0) {
+                $tStat = [double]::PositiveInfinity
+            } elseif ($stats.mean_ms -lt 0.0) {
+                $tStat = [double]::NegativeInfinity
+            } else {
+                $tStat = 0.0
+            }
+        }
     }
 
     $verdict = "undecided_within_noise"
@@ -483,8 +593,10 @@ function Evaluate-AbMetric(
         $reason = "incomplete pair metric values"
     } elseif ($stats.count -lt 2) {
         $verdict = "undecided_within_noise"
-        $reason = "fewer than 2 pairs; confidence interval undefined"
+        $reason = "fewer than 2 pairs; dispersion and CI undefined"
     } else {
+        $absMean = [Math]::Abs($stats.mean_ms)
+        $absMedian = [Math]::Abs($stats.median_ms)
         $ciCrossesZero = ($ciLow -le 0.0 -and $ciHigh -ge 0.0)
         $hasPos = $false
         $hasNeg = $false
@@ -493,45 +605,97 @@ function Evaluate-AbMetric(
             if ($d -lt 0.0) { $hasNeg = $true }
         }
         $mixedSigns = ($hasPos -and $hasNeg)
-        $absMean = [Math]::Abs($stats.mean_ms)
+        $tCrit90 = Get-TCrit90 ($stats.count - 1)
 
-        if ($ciCrossesZero) {
+        if ($absMean -eq 0.0 -and $stats.spread_ms -eq 0.0) {
             $verdict = "undecided_within_noise"
-            $reason = "95% CI crosses zero"
+            $reason = "zero delta across all pairs (identical baseline and candidate)"
         } elseif ($mixedSigns) {
             $verdict = "undecided_within_noise"
             $reason = "pair deltas disagree in sign"
-        } elseif ($TargetMs -gt 0.0 -and $MetricNoiseFloorMs -ge $TargetMs) {
+        } elseif ($absMean -le $effectiveNoiseFloorMs -or $absMedian -le $effectiveNoiseFloorMs) {
             $verdict = "undecided_within_noise"
-            $reason = "A/A noise spread ($(Fmt-Num $MetricNoiseFloorMs 3) ms) >= target ($(Fmt-Num $TargetMs 3) ms)"
-        } elseif ($MetricNoiseFloorMs -gt 0.0 -and $absMean -le $MetricNoiseFloorMs) {
+            if ($calibratedFloorMs -gt $practicalFloorMs) {
+                $reason = "delta (mean=$(Fmt-Num $stats.mean_ms 3), med=$(Fmt-Num $stats.median_ms 3) ms) within A/A noise floor ($(Fmt-Num $calibratedFloorMs 3) ms)"
+            } else {
+                $reason = "delta (mean=$(Fmt-Num $stats.mean_ms 3), med=$(Fmt-Num $stats.median_ms 3) ms) within metric practical floor ($(Fmt-Num $practicalFloorMs 3) ms)"
+            }
+        } elseif (-not $ciCrossesZero) {
+            if ($stats.mean_ms -lt 0.0) {
+                $verdict = "improved"
+                $reason = "B faster than A beyond metric noise floor ($(Fmt-Num $effectiveNoiseFloorMs 3) ms) and 95% CI"
+            } elseif ($stats.mean_ms -gt 0.0) {
+                $verdict = "regressed"
+                $reason = "B slower than A beyond metric noise floor ($(Fmt-Num $effectiveNoiseFloorMs 3) ms) and 95% CI"
+            }
+        } elseif ($stats.mean_ms -gt 0.0 -and $stats.min_ms -gt $effectiveNoiseFloorMs -and (
+            ($tStat -gt $tCrit90) -or
+            ($calibratedFloorMs -gt 0.0 -and $stats.min_ms -gt (2.0 * $effectiveNoiseFloorMs) -and $stats.mean_ms -gt (2.0 * $sampleNoiseScaleMs))
+        )) {
+            $verdict = "warning_regressed"
+            $reason = "B slower than A in every pair (min=$(Fmt-Num $stats.min_ms 3) ms > floor $(Fmt-Num $effectiveNoiseFloorMs 3) ms), but 95% CI crosses zero (n=$($stats.count))"
+        } else {
             $verdict = "undecided_within_noise"
-            $reason = "delta magnitude <= A/A noise floor ($(Fmt-Num $MetricNoiseFloorMs 3) ms)"
-        } elseif ($MetricNoiseFloorMs -le 0.0 -and $absMean -lt $TargetMs) {
-            $verdict = "undecided_within_noise"
-            $reason = "delta magnitude < uncalibrated target $(Fmt-Num $TargetMs 3) ms"
-        } elseif ($stats.mean_ms -lt 0.0) {
-            $verdict = "improved"
-            $reason = "B faster than A beyond noise and CI"
-        } elseif ($stats.mean_ms -gt 0.0) {
-            $verdict = "regressed"
-            $reason = "B slower than A beyond noise and CI"
+            $reason = "95% CI crosses zero (sample noise scale $(Fmt-Num $sampleNoiseScaleMs 3) ms)"
         }
     }
 
     return [pscustomobject]@{
-        metric         = $MetricName
-        verdict        = $verdict
-        reason         = $reason
-        pairs          = $(if ($null -ne $stats) { $stats.count } else { 0 })
-        mean_delta_ms  = $(if ($null -ne $stats) { $stats.mean_ms } else { $null })
-        stddev_ms      = $(if ($null -ne $stats) { $stats.stddev_ms } else { $null })
-        min_delta_ms   = $(if ($null -ne $stats) { $stats.min_ms } else { $null })
-        max_delta_ms   = $(if ($null -ne $stats) { $stats.max_ms } else { $null })
-        ci95_low_ms    = $ciLow
-        ci95_high_ms   = $ciHigh
-        noise_floor_ms = $MetricNoiseFloorMs
+        metric                   = $MetricName
+        verdict                  = $verdict
+        reason                   = $reason
+        pairs                    = $(if ($null -ne $stats) { $stats.count } else { 0 })
+        mean_delta_ms            = $(if ($null -ne $stats) { $stats.mean_ms } else { $null })
+        median_delta_ms          = $(if ($null -ne $stats) { $stats.median_ms } else { $null })
+        stddev_ms                = $(if ($null -ne $stats) { $stats.stddev_ms } else { $null })
+        spread_ms                = $(if ($null -ne $stats) { $stats.spread_ms } else { $null })
+        mad_ms                   = $(if ($null -ne $stats) { $stats.mad_ms } else { $null })
+        sample_noise_scale_ms    = $sampleNoiseScaleMs
+        min_delta_ms             = $(if ($null -ne $stats) { $stats.min_ms } else { $null })
+        max_delta_ms             = $(if ($null -ne $stats) { $stats.max_ms } else { $null })
+        ci95_low_ms              = $ciLow
+        ci95_high_ms             = $ciHigh
+        ci95_half_ms             = $ciHalf
+        noise_floor_ms           = $calibratedFloorMs
+        practical_floor_ms       = $practicalFloorMs
+        effective_noise_floor_ms = $effectiveNoiseFloorMs
+        baseline_median_ms       = $baselineMedian
+        candidate_median_ms      = $candidateMedian
+        relative_delta_pct       = $relDeltaPct
+        signal_to_noise          = $signalToNoise
     }
+}
+
+# Enforce homogeneous build identity (artifact_id + git_commit):
+# - In -Mode aa, ALL rounds must be >= 2 copies of the exact same frozen artifact.
+# - In -Mode ab, each label group ("A", "B") must have internally homogeneous build identity.
+function Assert-HomogeneousGroup([object[]]$Group) {
+    if ($null -eq $Group -or $Group.Count -eq 0) { return }
+    $firstAid = $Group[0].artifact_id
+    $firstCommit = $Group[0].git_commit
+    $mismatch = $false
+    foreach ($g in $Group) {
+        if ([string]::IsNullOrWhiteSpace($g.artifact_id) -or [string]::IsNullOrWhiteSpace($g.git_commit)) {
+            $mismatch = $true
+        }
+        if ($g.artifact_id -ne $firstAid -or $g.git_commit -ne $firstCommit) {
+            $mismatch = $true
+        }
+    }
+    if ($mismatch) {
+        foreach ($g in $Group) {
+            $g.is_valid = $false
+            if ([string]::IsNullOrWhiteSpace($g.invalid_reason)) {
+                $g.invalid_reason = "build_identity_mismatch"
+            } elseif ($g.invalid_reason -notmatch "build_identity_mismatch") {
+                $g.invalid_reason = $g.invalid_reason + ";build_identity_mismatch"
+            }
+        }
+    }
+}
+
+if ($MyInvocation.InvocationName -eq '.') {
+    return
 }
 
 # --- Load optional A/A baseline noise floors ---
@@ -695,34 +859,6 @@ if ($ReplayTomls.Count -gt 0) {
 
 $allRounds = @($roundRecords.ToArray())
 
-# Enforce homogeneous build identity (artifact_id + git_commit):
-# - In -Mode aa, ALL rounds must be >= 2 copies of the exact same frozen artifact.
-# - In -Mode ab, each label group ("A", "B") must have internally homogeneous build identity.
-function Assert-HomogeneousGroup([object[]]$Group) {
-    if ($null -eq $Group -or $Group.Count -eq 0) { return }
-    $firstAid = $Group[0].artifact_id
-    $firstCommit = $Group[0].git_commit
-    $mismatch = $false
-    foreach ($g in $Group) {
-        if ([string]::IsNullOrWhiteSpace($g.artifact_id) -or [string]::IsNullOrWhiteSpace($g.git_commit)) {
-            $mismatch = $true
-        }
-        if ($g.artifact_id -ne $firstAid -or $g.git_commit -ne $firstCommit) {
-            $mismatch = $true
-        }
-    }
-    if ($mismatch) {
-        foreach ($g in $Group) {
-            $g.is_valid = $false
-            if ([string]::IsNullOrWhiteSpace($g.invalid_reason)) {
-                $g.invalid_reason = "build_identity_mismatch"
-            } elseif ($g.invalid_reason -notmatch "build_identity_mismatch") {
-                $g.invalid_reason = $g.invalid_reason + ";build_identity_mismatch"
-            }
-        }
-    }
-}
-
 # Require distinct raw CSV files across all rounds (prevents duplicating one run via copied TOMLs)
 $seenCsvPaths = @{}
 $dupCsvDetected = $false
@@ -833,9 +969,11 @@ if ($Mode -eq "aa") {
             $tomlLines.Add("min_ms = $(Fmt-Num $st.min_ms 4)")
             $tomlLines.Add("max_ms = $(Fmt-Num $st.max_ms 4)")
             $tomlLines.Add("mean_ms = $(Fmt-Num $st.mean_ms 4)")
+            $tomlLines.Add("median_ms = $(Fmt-Num $st.median_ms 4)")
             $tomlLines.Add("stddev_ms = $(Fmt-Num $st.stddev_ms 4)")
+            $tomlLines.Add("mad_ms = $(Fmt-Num $st.mad_ms 4)")
             $tomlLines.Add("spread_ms = $(Fmt-Num $st.spread_ms 4)")
-            Write-Host ("  AA {0,-26} : n={1} min={2} max={3} mean={4} stddev={5} spread={6} ms" -f $mg.name, $st.count, (Fmt-Num $st.min_ms 3), (Fmt-Num $st.max_ms 3), (Fmt-Num $st.mean_ms 3), (Fmt-Num $st.stddev_ms 3), (Fmt-Num $st.spread_ms 3))
+            Write-Host ("  AA {0,-26} : n={1} min={2} max={3} mean={4} med={5} stddev={6} spread={7} ms" -f $mg.name, $st.count, (Fmt-Num $st.min_ms 3), (Fmt-Num $st.max_ms 3), (Fmt-Num $st.mean_ms 3), (Fmt-Num $st.median_ms 3), (Fmt-Num $st.stddev_ms 3), (Fmt-Num $st.spread_ms 3))
         } else {
             $tomlLines.Add("count = $($vals.Count)")
             $tomlLines.Add('status = "missing_samples"')
@@ -861,6 +999,8 @@ if ($Mode -eq "aa") {
             pair                        = $pairId
             order                       = $(if ($aRun.round -lt $bRun.round) { "AB" } else { "BA" })
             pair_valid                  = ($aRun.is_valid -and $bRun.is_valid)
+            a_run                       = $aRun
+            b_run                       = $bRun
             delta_steady_p50_ms         = (& $deltaFn $aRun.steady_p50_ms $bRun.steady_p50_ms)
             delta_steady_p99_ms         = (& $deltaFn $aRun.steady_p99_ms $bRun.steady_p99_ms)
             delta_moving_p50_ms         = (& $deltaFn $aRun.moving_p50_ms $bRun.moving_p50_ms)
@@ -885,37 +1025,71 @@ if ($Mode -eq "aa") {
     $tomlLines.Add("pairs_csv_path = $(Fmt-TomlStr $pairsCsvPath)")
 
     $abSpecs = @(
-        @{ name = "steady_p50_ms"; prop = "delta_steady_p50_ms"; gpu = $false; gpu_missing = $false },
-        @{ name = "steady_p99_ms"; prop = "delta_steady_p99_ms"; gpu = $false; gpu_missing = $false },
-        @{ name = "moving_p50_ms"; prop = "delta_moving_p50_ms"; gpu = $false; gpu_missing = $false },
-        @{ name = "moving_p99_ms"; prop = "delta_moving_p99_ms"; gpu = $false; gpu_missing = $false },
-        @{ name = "main_opaque_pass_ms"; prop = "delta_main_opaque_pass_ms"; gpu = $true; gpu_missing = $anySteadyGpuMissing },
-        @{ name = "moving_main_opaque_pass_ms"; prop = "delta_moving_main_opaque_ms"; gpu = $true; gpu_missing = $anyMovingGpuMissing }
+        @{ name = "steady_p50_ms"; prop = "delta_steady_p50_ms"; round_prop = "steady_p50_ms"; gpu = $false; gpu_missing = $false },
+        @{ name = "steady_p99_ms"; prop = "delta_steady_p99_ms"; round_prop = "steady_p99_ms"; gpu = $false; gpu_missing = $false },
+        @{ name = "moving_p50_ms"; prop = "delta_moving_p50_ms"; round_prop = "moving_p50_ms"; gpu = $false; gpu_missing = $false },
+        @{ name = "moving_p99_ms"; prop = "delta_moving_p99_ms"; round_prop = "moving_p99_ms"; gpu = $false; gpu_missing = $false },
+        @{ name = "main_opaque_pass_ms"; prop = "delta_main_opaque_pass_ms"; round_prop = "steady_main_opaque_ms"; gpu = $true; gpu_missing = $anySteadyGpuMissing },
+        @{ name = "moving_main_opaque_pass_ms"; prop = "delta_moving_main_opaque_ms"; round_prop = "moving_main_opaque_ms"; gpu = $true; gpu_missing = $anyMovingGpuMissing }
     )
     foreach ($sp in $abSpecs) {
         $deltas = @()
+        $baseVals = @()
+        $candVals = @()
         foreach ($pr in $pairRows) {
             $v = $pr.$($sp.prop)
             if ($null -ne $v) { $deltas += [double]$v }
+            $av = $pr.a_run.$($sp.round_prop)
+            if ($null -ne $av) { $baseVals += [double]$av }
+            $bv = $pr.b_run.$($sp.round_prop)
+            if ($null -ne $bv) { $candVals += [double]$bv }
         }
-        $eval = Evaluate-AbMetric $sp.name $sp.gpu $allRounds $deltas $metricNoiseMap[$sp.name] $TargetDeltaMs $anyInvalid $sp.gpu_missing
+        $eval = Evaluate-AbMetric $sp.name $sp.gpu $allRounds $deltas $metricNoiseMap[$sp.name] $anyInvalid $sp.gpu_missing $baseVals $candVals
         $tomlLines.Add("")
         $tomlLines.Add("[verdict.$($sp.name)]")
         $tomlLines.Add("verdict = $(Fmt-TomlStr $eval.verdict)")
         $tomlLines.Add("reason = $(Fmt-TomlStr $eval.reason)")
         $tomlLines.Add("pairs = $($eval.pairs)")
         $tomlLines.Add("noise_floor_ms = $(Fmt-Num $eval.noise_floor_ms 4)")
+        $tomlLines.Add("practical_floor_ms = $(Fmt-Num $eval.practical_floor_ms 4)")
+        $tomlLines.Add("effective_noise_floor_ms = $(Fmt-Num $eval.effective_noise_floor_ms 4)")
+        if ($null -ne $eval.baseline_median_ms) {
+            $tomlLines.Add("baseline_median_ms = $(Fmt-Num $eval.baseline_median_ms 4)")
+        }
+        if ($null -ne $eval.candidate_median_ms) {
+            $tomlLines.Add("candidate_median_ms = $(Fmt-Num $eval.candidate_median_ms 4)")
+        }
         if ($null -ne $eval.mean_delta_ms) {
             $tomlLines.Add("mean_delta_ms = $(Fmt-Num $eval.mean_delta_ms 4)")
+            $tomlLines.Add("median_delta_ms = $(Fmt-Num $eval.median_delta_ms 4)")
             $tomlLines.Add("stddev_ms = $(Fmt-Num $eval.stddev_ms 4)")
+            $tomlLines.Add("spread_ms = $(Fmt-Num $eval.spread_ms 4)")
+            $tomlLines.Add("mad_ms = $(Fmt-Num $eval.mad_ms 4)")
+            $tomlLines.Add("sample_noise_scale_ms = $(Fmt-Num $eval.sample_noise_scale_ms 4)")
             $tomlLines.Add("min_delta_ms = $(Fmt-Num $eval.min_delta_ms 4)")
             $tomlLines.Add("max_delta_ms = $(Fmt-Num $eval.max_delta_ms 4)")
+        }
+        if ($null -ne $eval.relative_delta_pct) {
+            $tomlLines.Add("relative_delta_pct = $(Fmt-Num $eval.relative_delta_pct 4)")
+        }
+        if ($null -ne $eval.signal_to_noise) {
+            $tomlLines.Add("signal_to_noise = $(Fmt-Num $eval.signal_to_noise 4)")
         }
         if ($null -ne $eval.ci95_low_ms) {
             $tomlLines.Add("ci95_low_ms = $(Fmt-Num $eval.ci95_low_ms 4)")
             $tomlLines.Add("ci95_high_ms = $(Fmt-Num $eval.ci95_high_ms 4)")
+            $tomlLines.Add("ci95_half_ms = $(Fmt-Num $eval.ci95_half_ms 4)")
         }
-        Write-Host ("  AB {0,-26} : verdict={1,-26} delta={2} ms CI=[{3}, {4}] ({5})" -f $eval.metric, $eval.verdict, (Fmt-Num $eval.mean_delta_ms 3), (Fmt-Num $eval.ci95_low_ms 3), (Fmt-Num $eval.ci95_high_ms 3), $eval.reason)
+        Write-Host ("  AB {0,-26} : verdict={1,-26} mean={2} med={3} ms noise={4} floor={5} CI=[{6}, {7}] ({8})" -f `
+            $eval.metric, `
+            $eval.verdict, `
+            (Fmt-Num $eval.mean_delta_ms 3), `
+            (Fmt-Num $eval.median_delta_ms 3), `
+            (Fmt-Num $eval.sample_noise_scale_ms 3), `
+            (Fmt-Num $eval.effective_noise_floor_ms 3), `
+            (Fmt-Num $eval.ci95_low_ms 3), `
+            (Fmt-Num $eval.ci95_high_ms 3), `
+            $eval.reason)
     }
 }
 
