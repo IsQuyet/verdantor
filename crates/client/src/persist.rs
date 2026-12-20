@@ -698,9 +698,6 @@ uv_scale = 1.0
         let barrier = world_dir.path().join("world.meta.tmp");
         fs::create_dir_all(&barrier).expect("create world.meta.tmp barrier");
 
-        let edited_vox = [2, 20, 2];
-        assert_eq!(streamer.edit_block(edited_vox, brick).modified_voxels, 1);
-
         let mut cam_state = CameraState::new(true);
         cam_state.yaw = 1.45;
         cam_state.pitch = -0.35;
@@ -714,6 +711,20 @@ uv_scale = 1.0
             ..PlayerProfile::default()
         };
         assert_eq!(profile.inventory.add_item("core:brick", 2, &bound), 0);
+
+        let edited_vox = [2, 20, 2];
+        let edited_chunk = ChunkCoord::new(0, 0, 0);
+        let storage_ref = Arc::clone(streamer.storage().expect("storage attached"));
+        let updated_meta = build_updated_meta(&storage_ref, &cam_state, &player, Some(&cam_tf));
+        {
+            let edit_tx = storage_ref.begin_edit_tx();
+            assert_eq!(streamer.edit_block(edited_vox, brick).modified_voxels, 1);
+            assert_eq!(storage_ref.pending_dirty_count(), 1);
+            assert_eq!(storage_ref.saved_chunk_count(), 0);
+            edit_tx
+                .commit(Some(updated_meta.clone()), Some(&profile))
+                .expect("publish paired edit_tx before save_and_shutdown");
+        }
 
         let err = save_and_shutdown_streamer(
             streamer,
@@ -731,10 +742,17 @@ uv_scale = 1.0
         fs::remove_dir(&barrier).expect("remove barrier");
         assert!(!world_dir.path().join("player.toml").exists());
 
-        // Verify terrain chunks, player pose/meta, and player inventory ALL stayed at the prior consistent snapshot.
+        // Verify terrain chunks (chunk_diffs), player pose/meta (world_meta), and player inventory
+        // (player_state) ALL stayed at the prior consistent V0/P0 snapshot.
         let (reopened, restored_meta, bound_reopen) =
             open_world_storage(world_dir.path(), base_reg).expect("reopen after failed exit");
         assert_eq!(reopened.saved_chunk_count(), 0);
+        assert!(
+            reopened
+                .load_chunk(edited_chunk)
+                .expect("load_chunk after rollback")
+                .is_none()
+        );
         assert_eq!(restored_meta, initial_meta);
         assert_eq!(
             reopened
@@ -742,7 +760,65 @@ uv_scale = 1.0
                 .expect("profile stays default"),
             PlayerProfile::default()
         );
-        reopened.flush_and_shutdown().expect("shutdown reopened");
+
+        // Retry phase after barrier removal: edit + save_and_shutdown_streamer must persist all 3 tables cleanly.
+        let retry_gen = TerrainGenerator::from_registry(
+            TerrainConfig {
+                seed: restored_meta.seed,
+                ..TerrainConfig::default()
+            },
+            &bound_reopen,
+        )
+        .unwrap();
+        let mut retry_streamer = WorldStreamer::with_storage(
+            retry_gen,
+            StreamerConfig {
+                max_lod: 0,
+                ..StreamerConfig::default()
+            },
+            reopened,
+        );
+        retry_streamer.update_focus(edited_chunk, 1);
+        ev.clear();
+        retry_streamer.wait_until_idle(&mut ev);
+        {
+            let retry_storage = Arc::clone(retry_streamer.storage().expect("retry storage"));
+            let retry_tx = retry_storage.begin_edit_tx();
+            assert_eq!(
+                retry_streamer.edit_block(edited_vox, brick).modified_voxels,
+                1
+            );
+            let retry_meta = build_updated_meta(&retry_storage, &cam_state, &player, Some(&cam_tf));
+            retry_tx
+                .commit(Some(retry_meta), Some(&profile))
+                .expect("commit retry edit_tx");
+        }
+        save_and_shutdown_streamer(
+            retry_streamer,
+            &cam_state,
+            &player,
+            Some(&cam_tf),
+            Some(&profile),
+        )
+        .expect("retry save_and_shutdown after removing barrier must succeed");
+
+        let (verified, verified_meta, bound_verified) =
+            open_world_storage(world_dir.path(), base_reg).expect("reopen after retry save");
+        let verified_chunk = verified
+            .load_chunk(edited_chunk)
+            .expect("load chunk after retry")
+            .expect("edited chunk must persist after retry");
+        let lp = LocalPos::from_world_voxel(edited_vox[0], edited_vox[1], edited_vox[2]);
+        assert_eq!(verified_chunk.get(lp.index()).block, brick);
+        assert_eq!(verified_meta.player_pos, updated_meta.player_pos);
+        assert_eq!(verified_meta.walk_mode, updated_meta.walk_mode);
+        assert_eq!(
+            verified
+                .load_player_profile(&bound_verified)
+                .expect("profile after retry"),
+            profile
+        );
+        verified.flush_and_shutdown().expect("shutdown verified");
     }
 
     #[test]

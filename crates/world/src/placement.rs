@@ -14,7 +14,7 @@ use crate::{
     edit::{BLOCK_AIR, EditOutcome, block_dirty_chunks, natural_dirty_chunks, sample_at},
     inventory::{ItemInstance, PlayMode, SpatialInventory},
     sculpt::{SculptContext, SculptMode, default_sculpt_radius, default_sculpt_strength},
-    storage::WorldStorage,
+    storage::EditTxGuard,
     streamer::WorldStreamer,
 };
 
@@ -629,6 +629,9 @@ pub enum PlacementOutcome {
         needed: u32,
         available: u32,
     },
+    /// 生存模式下 `WorldStreamer` 绑定了持久化存储时，调用方必须提供归属同一 `WorldStorage` 的活跃 [`EditTxGuard`]，
+    /// 防止地形脏块在未配对玩家背包/位姿快照前被后台刷盘拆裂。
+    RequiresEditTx,
     NothingToPlace,
     InvalidItem,
     UnsupportedSurface,
@@ -1016,7 +1019,7 @@ fn build_batch_edits(
     }
 }
 
-/// 原子执行多形状离散体素建造事务：先全量校验能力、有效空气格与库存，再单批提交世界写入，最后扣减库存。
+/// 原子执行多形状离散体素建造事务：先全量校验编辑事务屏障（生存模式绑定持久化存储时必传归属同一 `WorldStorage` 的活跃 `EditTxGuard`）、能力、有效空气格与库存，再单批提交世界写入，最后扣减库存。
 pub fn execute_placement_transaction(
     inventory: &mut SpatialInventory,
     play_mode: PlayMode,
@@ -1024,7 +1027,15 @@ pub fn execute_placement_transaction(
     player_aabb_opt: Option<PlayerAabb>,
     content: &ContentRegistry,
     req: &PlacementRequest,
+    edit_tx: Option<&EditTxGuard<'_>>,
 ) -> PlacementOutcome {
+    if play_mode == PlayMode::Survival
+        && let Some(storage) = streamer.storage()
+        && !edit_tx.is_some_and(|tx| tx.is_active_for(storage))
+    {
+        return PlacementOutcome::RequiresEditTx;
+    }
+
     let Some(item) = content.item_by_id(&req.item_id) else {
         return PlacementOutcome::InvalidItem;
     };
@@ -1068,8 +1079,6 @@ pub fn execute_placement_transaction(
     }
 
     let batch = build_batch_edits(streamer.chunks(), &preview.effective_voxels, material);
-    let storage_arc = streamer.storage().cloned();
-    let edit_tx = storage_arc.as_deref().map(WorldStorage::begin_edit_tx);
     let edit_outcome = streamer.commit_chunk_batch(
         batch.modified_chunks,
         batch.dirty_set,
@@ -1087,10 +1096,6 @@ pub fn execute_placement_transaction(
     } else {
         0
     };
-
-    if let Some(tx) = edit_tx {
-        let _ = tx.commit(None, None);
-    }
 
     PlacementOutcome::Placed {
         voxels_placed: placed,
@@ -1361,6 +1366,7 @@ mod tests {
                 None,
                 reg,
                 &sphere_req,
+                None,
             );
             assert!(matches!(
                 denied,
@@ -1385,6 +1391,7 @@ mod tests {
             None,
             reg,
             &sphere_req,
+            None,
         );
         match placed {
             PlacementOutcome::Placed {
@@ -1448,6 +1455,7 @@ mod tests {
                 Some(aabb),
                 reg,
                 &block_wall_req,
+                None,
             ),
             PlacementOutcome::Placed {
                 voxels_placed: 2,
@@ -1473,7 +1481,8 @@ mod tests {
                 &mut streamer,
                 None,
                 reg,
-                &unsupported_req
+                &unsupported_req,
+                None,
             ),
             PlacementOutcome::UnsupportedSurface
         ));
@@ -1490,7 +1499,8 @@ mod tests {
                 &mut streamer,
                 None,
                 reg,
-                &tool_req
+                &tool_req,
+                None,
             ),
             PlacementOutcome::UnsupportedSurface
         ));
@@ -1510,7 +1520,8 @@ mod tests {
                 &mut streamer,
                 None,
                 reg,
-                &slab_req
+                &slab_req,
+                None,
             ),
             PlacementOutcome::Placed {
                 voxels_placed: 4,
@@ -1723,6 +1734,7 @@ active_slot = 8
             None,
             reg,
             &adp_req,
+            None,
         );
         match adp_out {
             PlacementOutcome::Placed {
@@ -1767,6 +1779,7 @@ active_slot = 8
             None,
             reg,
             &iso_req,
+            None,
         );
         assert!(matches!(
             iso_out,
@@ -1799,6 +1812,7 @@ active_slot = 8
                 None,
                 reg,
                 &flat_req,
+                None,
             ),
             PlacementOutcome::Placed {
                 voxels_placed: 7,
@@ -1840,22 +1854,44 @@ active_slot = 8
     }
 
     #[test]
-    fn execute_placement_transaction_protects_direct_and_nested_storage_commits() {
+    fn execute_placement_transaction_requires_matching_edit_tx_and_commits_all_three_tables() {
         let reg = ContentRegistry::builtin_core();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!(
             "verdantor_placement_edit_tx_{}_{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            stamp
+        ));
+        let other_dir = std::env::temp_dir().join(format!(
+            "verdantor_placement_other_tx_{}_{}",
+            std::process::id(),
+            stamp
         ));
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other_dir);
 
         let generator = TerrainGenerator::new(TerrainConfig::default());
         let storage = std::sync::Arc::new(
             WorldStorage::create_new(&dir, WorldMeta::with_seed(generator.config().seed)).unwrap(),
         );
+        let other_storage =
+            WorldStorage::create_new(&other_dir, WorldMeta::with_seed(generator.config().seed))
+                .unwrap();
+
+        let mut profile = PlayerProfile::default();
+        assert_eq!(profile.inventory.add_item("core:rock", 16, reg), 0);
+        let meta_v0 = WorldMeta {
+            player_pos: [1.0, 2.0, 3.0],
+            walk_mode: false,
+            ..storage.meta()
+        };
+        storage
+            .commit_snapshot(meta_v0.clone(), Some(&profile))
+            .unwrap();
+
         let mut streamer = WorldStreamer::with_storage(
             generator,
             StreamerConfig {
@@ -1868,17 +1904,15 @@ active_slot = 8
         let mut ev = Vec::new();
         streamer.wait_until_idle(&mut ev);
 
-        let mut profile = PlayerProfile::default();
-        assert_eq!(profile.inventory.add_item("core:rock", 16, reg), 0);
-
-        let direct_coord = [4_i64, 28, 4];
-        let direct_req = PlacementRequest {
+        let rejected_coord = [4_i64, 28, 4];
+        let rejected_req = PlacementRequest {
             item_id: "core:rock".to_owned(),
-            anchor: direct_coord,
+            anchor: rejected_coord,
             place_normal: [0.0, 1.0, 0.0],
             context: PlacementContext::new(MaterialForm::Block, PlacementShape::Single, 1, 0),
         };
-        // 1. 直接调用 execute_placement_transaction：内部 EditTxGuard 包裹 commit_chunk_batch + consume_item 并正常发布。
+        // (a) 生存模式绑定 WorldStorage 时未提供 EditTxGuard 或提供了异库 EditTxGuard：
+        //     必须在触碰任何地形块与库存之前直接返回 RequiresEditTx，落盘重开后三表零改动。
         assert!(matches!(
             execute_placement_transaction(
                 &mut profile.inventory,
@@ -1886,33 +1920,13 @@ active_slot = 8
                 &mut streamer,
                 None,
                 reg,
-                &direct_req,
+                &rejected_req,
+                None,
             ),
-            PlacementOutcome::Placed {
-                voxels_placed: 1,
-                consumed: 1,
-                ..
-            }
+            PlacementOutcome::RequiresEditTx
         ));
-        assert_eq!(profile.inventory.total_count("core:rock"), 15);
-        storage.flush().unwrap();
-
-        // 2. 嵌套外层 EditTxGuard（模拟 editing.rs 路径）：内层 execute_placement_transaction 提交归属外层，
-        //    外层 commit(meta, profile) 前绝不提前刷盘或释放待写脏块，提交后三表原子一致落盘。
-        let nested_coord = [6_i64, 28, 6];
-        let nested_req = PlacementRequest {
-            item_id: "core:rock".to_owned(),
-            anchor: nested_coord,
-            place_normal: [0.0, 1.0, 0.0],
-            context: PlacementContext::new(MaterialForm::Block, PlacementShape::Single, 1, 0),
-        };
-        let meta_after = WorldMeta {
-            player_pos: [12.0, 34.0, 56.0],
-            walk_mode: true,
-            ..storage.meta()
-        };
         {
-            let outer_tx = storage.begin_edit_tx();
+            let foreign_tx = other_storage.begin_edit_tx();
             assert!(matches!(
                 execute_placement_transaction(
                     &mut profile.inventory,
@@ -1920,7 +1934,81 @@ active_slot = 8
                     &mut streamer,
                     None,
                     reg,
-                    &nested_req,
+                    &rejected_req,
+                    Some(&foreign_tx),
+                ),
+                PlacementOutcome::RequiresEditTx
+            ));
+        }
+        assert_eq!(profile.inventory.total_count("core:rock"), 16);
+        assert_eq!(
+            sample_at(streamer.chunks(), rejected_coord).unwrap().block,
+            BLOCK_AIR
+        );
+        assert_eq!(storage.pending_dirty_count(), 0);
+        storage.flush_and_shutdown().unwrap();
+        other_storage.flush_and_shutdown().unwrap();
+
+        {
+            let reopened_rejected = WorldStorage::open_existing(&dir).unwrap();
+            assert_eq!(reopened_rejected.saved_chunk_count(), 0);
+            assert!(
+                reopened_rejected
+                    .load_chunk(ChunkCoord::new(0, 0, 0))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(reopened_rejected.meta(), meta_v0);
+            assert_eq!(
+                reopened_rejected
+                    .load_player_profile(reg)
+                    .unwrap()
+                    .inventory
+                    .total_count("core:rock"),
+                16
+            );
+            reopened_rejected.flush_and_shutdown().unwrap();
+        }
+
+        // (b) 重新打开后，生存模式传入归属同一 WorldStorage 的活跃外层 EditTxGuard，
+        //     扣减库存 16 -> 15 并调用 outer_tx.commit(meta_after, Some(&profile))，
+        //     刷盘重开后验证三表（chunk_diffs / world_meta / player_state）严格一致。
+        let storage2 = std::sync::Arc::new(WorldStorage::open_existing(&dir).unwrap());
+        let mut streamer2 = WorldStreamer::with_storage(
+            TerrainGenerator::new(TerrainConfig::default()),
+            StreamerConfig {
+                max_lod: 0,
+                ..StreamerConfig::default()
+            },
+            std::sync::Arc::clone(&storage2),
+        );
+        streamer2.update_focus(ChunkCoord::new(0, 0, 0), 1);
+        ev.clear();
+        streamer2.wait_until_idle(&mut ev);
+
+        let placed_coord = [6_i64, 28, 6];
+        let placed_req = PlacementRequest {
+            item_id: "core:rock".to_owned(),
+            anchor: placed_coord,
+            place_normal: [0.0, 1.0, 0.0],
+            context: PlacementContext::new(MaterialForm::Block, PlacementShape::Single, 1, 0),
+        };
+        let meta_after = WorldMeta {
+            player_pos: [12.0, 34.0, 56.0],
+            walk_mode: true,
+            ..storage2.meta()
+        };
+        {
+            let outer_tx = storage2.begin_edit_tx();
+            assert!(matches!(
+                execute_placement_transaction(
+                    &mut profile.inventory,
+                    PlayMode::Survival,
+                    &mut streamer2,
+                    None,
+                    reg,
+                    &placed_req,
+                    Some(&outer_tx),
                 ),
                 PlacementOutcome::Placed {
                     voxels_placed: 1,
@@ -1928,37 +2016,37 @@ active_slot = 8
                     ..
                 }
             ));
-            assert_eq!(profile.inventory.total_count("core:rock"), 14);
-            assert!(
-                storage.pending_dirty_count() >= 1,
-                "内层放置提交后、外层 EditTxGuard 提交前，脏块必须保持在未发布队列中"
-            );
+            assert_eq!(profile.inventory.total_count("core:rock"), 15);
+            assert_eq!(storage2.pending_dirty_count(), 1);
             outer_tx
                 .commit(Some(meta_after.clone()), Some(&profile))
                 .unwrap();
         }
-        storage.flush_and_shutdown().unwrap();
+        storage2.flush_and_shutdown().unwrap();
 
         let reopened = WorldStorage::open_existing(&dir).unwrap();
-        assert_eq!(reopened.meta(), meta_after);
-        assert_eq!(reopened.load_player_profile(reg).unwrap(), profile);
         let cc = ChunkCoord::new(0, 0, 0);
-        let idx_direct = ChunkIndex::from_coords(
-            direct_coord[0] as u8,
-            direct_coord[1] as u8,
-            direct_coord[2] as u8,
+        let idx_rejected = ChunkIndex::from_coords(
+            rejected_coord[0] as u8,
+            rejected_coord[1] as u8,
+            rejected_coord[2] as u8,
         )
         .unwrap();
-        let idx_nested = ChunkIndex::from_coords(
-            nested_coord[0] as u8,
-            nested_coord[1] as u8,
-            nested_coord[2] as u8,
+        let idx_placed = ChunkIndex::from_coords(
+            placed_coord[0] as u8,
+            placed_coord[1] as u8,
+            placed_coord[2] as u8,
         )
         .unwrap();
         let persisted_chunk = reopened.load_chunk(cc).unwrap().unwrap();
-        assert_ne!(persisted_chunk.get(idx_direct).block, BLOCK_AIR);
-        assert_ne!(persisted_chunk.get(idx_nested).block, BLOCK_AIR);
+        assert_eq!(persisted_chunk.get(idx_rejected).block, BLOCK_AIR);
+        assert_ne!(persisted_chunk.get(idx_placed).block, BLOCK_AIR);
+        assert_eq!(reopened.meta(), meta_after);
+        let persisted_profile = reopened.load_player_profile(reg).unwrap();
+        assert_eq!(persisted_profile, profile);
+        assert_eq!(persisted_profile.inventory.total_count("core:rock"), 15);
         reopened.flush_and_shutdown().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other_dir);
     }
 }

@@ -705,6 +705,7 @@ fn handle_editing(
             player_aabb_opt,
             &reg,
             &req,
+            edit_tx.as_ref(),
         ) {
             PlacementOutcome::Placed {
                 voxels_placed,
@@ -745,7 +746,8 @@ fn handle_editing(
             PlacementOutcome::InsufficientResources { needed, available } => {
                 edit_state.preview_shortage = Some((needed, available));
             }
-            PlacementOutcome::NothingToPlace
+            PlacementOutcome::RequiresEditTx
+            | PlacementOutcome::NothingToPlace
             | PlacementOutcome::InvalidItem
             | PlacementOutcome::UnsupportedSurface => {}
         }

@@ -424,6 +424,7 @@ mod tests {
             None,
             reg,
             &mound_req,
+            None,
         );
         let block_guard = [
             picked.place_coord[0] + 1,
