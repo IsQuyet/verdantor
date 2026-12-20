@@ -144,6 +144,14 @@ fn main() {
             WorldEvent::MeshUnloaded(coord) => {
                 meshes_m1.remove(&coord);
             }
+            WorldEvent::MeshSwap(batch) => {
+                for (coord, geometry) in batch.install {
+                    meshes_m1.insert(coord, geometry);
+                }
+                for coord in batch.unload {
+                    meshes_m1.remove(&coord);
+                }
+            }
             WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
         }
     }
@@ -199,6 +207,14 @@ fn main() {
             }
             WorldEvent::MeshUnloaded(coord) => {
                 meshes_lod.remove(&coord);
+            }
+            WorldEvent::MeshSwap(batch) => {
+                for (coord, geometry) in batch.install {
+                    meshes_lod.insert(coord, geometry);
+                }
+                for coord in batch.unload {
+                    meshes_lod.remove(&coord);
+                }
             }
             WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
         }

@@ -987,6 +987,14 @@ mod tests {
                 WorldEvent::MeshUnloaded(coord) => {
                     out.remove(&coord);
                 }
+                WorldEvent::MeshSwap(batch) => {
+                    for (coord, geometry) in batch.install {
+                        out.insert(coord, geometry);
+                    }
+                    for coord in batch.unload {
+                        out.remove(&coord);
+                    }
+                }
                 WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
             }
         }
@@ -1389,9 +1397,12 @@ mod tests {
         let mut refresh_events = Vec::new();
         streamer.wait_until_idle(&mut refresh_events);
         assert!(
-            refresh_events
-                .iter()
-                .any(|ev| matches!(ev, WorldEvent::MeshReady { coord, .. } if *coord == target_l1)),
+            refresh_events.iter().any(|ev| match ev {
+                WorldEvent::MeshReady { coord, .. } => *coord == target_l1,
+                WorldEvent::MeshSwap(batch) =>
+                    batch.install.iter().any(|(coord, _)| *coord == target_l1),
+                _ => false,
+            }),
             "L0 边界编辑必须触发受影响活跃 L1 粗块异步重生成"
         );
         collect_meshes(refresh_events, &mut meshes);

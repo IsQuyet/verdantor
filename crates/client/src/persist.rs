@@ -828,6 +828,10 @@ pub(crate) fn verify_persist_stage_b(
             .rev()
             .find_map(|ev| match ev {
                 WorldEvent::MeshReady { coord, geometry } if *coord == l1_coord => Some(geometry),
+                WorldEvent::MeshSwap(batch) => batch
+                    .install
+                    .iter()
+                    .find_map(|(coord, geometry)| (*coord == l1_coord).then_some(geometry)),
                 _ => None,
             })
             .expect("冷重启 L1 远景必须产出包含存档改造的粗网格");
@@ -911,20 +915,36 @@ pub(crate) fn verify_persist_stage_b(
 
 fn collect_l0_mesh_dims(events: &[WorldEvent]) -> HashMap<ChunkCoord, (usize, usize)> {
     let mut dims = HashMap::new();
+    let record = |dims: &mut HashMap<ChunkCoord, (usize, usize)>,
+                  coord: LodCoord,
+                  geometry: &Arc<mesher::SurfaceGeometry>| {
+        if coord.level != 0 {
+            return;
+        }
+        if geometry.is_empty() {
+            dims.remove(&coord.coord);
+        } else {
+            dims.insert(
+                coord.coord,
+                (geometry.vertices.len(), geometry.indices.len()),
+            );
+        }
+    };
     for ev in events {
         match ev {
-            WorldEvent::MeshReady { coord, geometry } if coord.level == 0 => {
-                if geometry.is_empty() {
-                    dims.remove(&coord.coord);
-                } else {
-                    dims.insert(
-                        coord.coord,
-                        (geometry.vertices.len(), geometry.indices.len()),
-                    );
-                }
-            }
+            WorldEvent::MeshReady { coord, geometry } => record(&mut dims, *coord, geometry),
             WorldEvent::MeshUnloaded(coord) if coord.level == 0 => {
                 dims.remove(&coord.coord);
+            }
+            WorldEvent::MeshSwap(batch) => {
+                for (coord, geometry) in &batch.install {
+                    record(&mut dims, *coord, geometry);
+                }
+                for coord in &batch.unload {
+                    if coord.level == 0 {
+                        dims.remove(&coord.coord);
+                    }
+                }
             }
             _ => {}
         }

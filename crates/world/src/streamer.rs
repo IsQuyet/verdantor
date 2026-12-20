@@ -198,6 +198,16 @@ thread_local! {
     static MESH_SCRATCH: RefCell<SurfaceScratch> = RefCell::new(SurfaceScratch::default());
 }
 
+/// 权威流式器计算完成的单次原子换挡批次（含父子细化/粗化与跨邻块过渡面同步更新）。
+///
+/// 客户端仅需等待 `install` 中非空网格打包就绪后，在同帧一次性安装 `install` 并退役 `unload`，
+/// 无需在渲染层重复维护父子空间包含树与推测式重叠栅栏（`N5` 单层权威交接契约）。
+#[derive(Debug, Clone)]
+pub struct MeshSwapBatch {
+    pub install: Vec<(LodCoord, Arc<SurfaceGeometry>)>,
+    pub unload: Vec<LodCoord>,
+}
+
 /// 面向客户端/渲染层的增量世界事件（几何与光照完全解耦）。
 #[derive(Debug, Clone)]
 pub enum WorldEvent {
@@ -206,6 +216,7 @@ pub enum WorldEvent {
         geometry: Arc<SurfaceGeometry>,
     },
     MeshUnloaded(LodCoord),
+    MeshSwap(MeshSwapBatch),
     LightUpdated(LightChunkUpdate),
     LightUnloaded(ChunkCoord),
 }
@@ -1079,10 +1090,11 @@ impl WorldStreamer {
     #[inline]
     fn has_pending_mesh_ready(&self, lod: LodCoord) -> bool {
         !self.pending_events.is_empty()
-            && self
-                .pending_events
-                .iter()
-                .any(|ev| matches!(ev, WorldEvent::MeshReady { coord, .. } if *coord == lod))
+            && self.pending_events.iter().any(|ev| match ev {
+                WorldEvent::MeshReady { coord, .. } => *coord == lod,
+                WorldEvent::MeshSwap(batch) => batch.install.iter().any(|(c, _)| *c == lod),
+                _ => false,
+            })
     }
 
     #[inline]
@@ -2136,9 +2148,10 @@ impl WorldStreamer {
         if !self.try_collect_ready_cluster(root, stale_ancestors, scratch) {
             return false;
         }
+        let mut batch_events = Vec::new();
         for act in scratch.cluster.drain(..) {
             match act {
-                TransitionAction::Refine(anc) => self.release_refinement(anc, events),
+                TransitionAction::Refine(anc) => self.release_refinement(anc, &mut batch_events),
                 TransitionAction::Deliver(lod) | TransitionAction::UpdateSpec(lod) => {
                     if let Some(geom) = self.staged_meshes.remove(&lod) {
                         let staged_spec = self.staged_lod_specs.remove(&lod);
@@ -2147,12 +2160,28 @@ impl WorldStreamer {
                         if let Some(spec) = staged_spec {
                             self.delivered_lod_specs.insert(lod, spec);
                         }
-                        self.push_mesh_ready_event(lod, geom, events);
+                        self.push_mesh_ready_event(lod, geom, &mut batch_events);
                         if matches!(act, TransitionAction::Deliver(_)) {
-                            self.unload_stale_descendants(lod, events);
+                            self.unload_stale_descendants(lod, &mut batch_events);
                         }
                     }
                 }
+            }
+        }
+        if batch_events.len() <= 1 {
+            events.extend(batch_events);
+        } else {
+            let mut install = Vec::new();
+            let mut unload = Vec::new();
+            for ev in batch_events {
+                match ev {
+                    WorldEvent::MeshReady { coord, geometry } => install.push((coord, geometry)),
+                    WorldEvent::MeshUnloaded(coord) => unload.push(coord),
+                    other => events.push(other),
+                }
+            }
+            if !install.is_empty() || !unload.is_empty() {
+                events.push(WorldEvent::MeshSwap(MeshSwapBatch { install, unload }));
             }
         }
         true
@@ -3146,6 +3175,13 @@ mod tests {
                     meshed.insert(coord.coord, geometry);
                 }
                 WorldEvent::MeshUnloaded(c) => panic!("未移动焦点不应卸载 {c:?}"),
+                WorldEvent::MeshSwap(batch) => {
+                    assert!(batch.unload.is_empty(), "未移动焦点不应卸载");
+                    for (coord, geometry) in batch.install {
+                        assert_eq!(coord.level, 0);
+                        meshed.insert(coord.coord, geometry);
+                    }
+                }
                 WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
             }
         }
@@ -3175,6 +3211,15 @@ mod tests {
                 WorldEvent::MeshReady { coord, .. } => {
                     assert!(!unloaded.contains(&coord), "不得投递已卸载区块 {coord:?}");
                     live_meshes.insert(coord.coord);
+                }
+                WorldEvent::MeshSwap(batch) => {
+                    for (coord, _) in batch.install {
+                        assert!(!unloaded.contains(&coord), "不得投递已卸载区块 {coord:?}");
+                        live_meshes.insert(coord.coord);
+                    }
+                    for c in batch.unload {
+                        unloaded.insert(c);
+                    }
                 }
                 WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
             }
@@ -3210,6 +3255,14 @@ mod tests {
                         }
                         WorldEvent::MeshUnloaded(coord) => {
                             active_meshes.remove(&coord.coord);
+                        }
+                        WorldEvent::MeshSwap(batch) => {
+                            for (coord, _) in batch.install {
+                                active_meshes.insert(coord.coord);
+                            }
+                            for coord in batch.unload {
+                                active_meshes.remove(&coord.coord);
+                            }
                         }
                         WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
                     }
@@ -3286,6 +3339,24 @@ mod tests {
                             assert!(live.remove(&coord), "不能重复卸载不存在的 {coord:?}");
                             if coord.level == 0 {
                                 live_non_empty_l0.remove(&coord.coord);
+                            }
+                        }
+                        WorldEvent::MeshSwap(batch) => {
+                            for (coord, geometry) in batch.install {
+                                live.insert(coord);
+                                if coord.level == 0 {
+                                    if geometry.is_empty() {
+                                        live_non_empty_l0.remove(&coord.coord);
+                                    } else {
+                                        live_non_empty_l0.insert(coord.coord);
+                                    }
+                                }
+                            }
+                            for coord in batch.unload {
+                                assert!(live.remove(&coord), "不能重复卸载不存在的 {coord:?}");
+                                if coord.level == 0 {
+                                    live_non_empty_l0.remove(&coord.coord);
+                                }
                             }
                         }
                         WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
@@ -3560,14 +3631,17 @@ mod tests {
         ev.clear();
         streamer.poll(&mut ev);
         assert!(
-            ev.iter()
-                .any(|e| matches!(e, WorldEvent::MeshUnloaded(c) if *c == anc)),
-            "细化释放应正常通知卸载粗祖先"
+            ev.iter().any(|e| match e {
+                WorldEvent::MeshSwap(batch) => batch.unload.contains(&anc),
+                WorldEvent::MeshUnloaded(c) => *c == anc,
+                _ => false,
+            }),
+            "细化释放应通过原子换挡批次通知卸载粗祖先"
         );
         assert!(
             !ev.iter()
                 .any(|e| matches!(e, WorldEvent::MeshReady { coord, .. } if *coord == target_lod)),
-            "已完成即时交付的目标网格不得再通过 poll() 重复发射 MeshReady"
+            "已完成即时交付的目标网格不得再通过 poll() 重复发射散装 MeshReady"
         );
     }
 
@@ -3635,6 +3709,14 @@ mod tests {
                         }
                         WorldEvent::MeshUnloaded(coord) => {
                             assert!(live.remove(&coord), "不得卸载未交付节点 {coord:?}");
+                        }
+                        WorldEvent::MeshSwap(batch) => {
+                            for (coord, _) in batch.install {
+                                live.insert(coord);
+                            }
+                            for coord in batch.unload {
+                                assert!(live.remove(&coord), "不得卸载未交付节点 {coord:?}");
+                            }
                         }
                         WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
                     }
@@ -3717,6 +3799,14 @@ mod tests {
                     WorldEvent::MeshUnloaded(coord) => {
                         assert!(live.remove(&coord));
                     }
+                    WorldEvent::MeshSwap(batch) => {
+                        for (coord, _) in batch.install {
+                            live.insert(coord);
+                        }
+                        for coord in batch.unload {
+                            assert!(live.remove(&coord));
+                        }
+                    }
                     WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
                 }
             }
@@ -3751,6 +3841,14 @@ mod tests {
                         }
                         WorldEvent::MeshUnloaded(coord) => {
                             assert!(live.remove(&coord));
+                        }
+                        WorldEvent::MeshSwap(batch) => {
+                            for (coord, _) in batch.install {
+                                live.insert(coord);
+                            }
+                            for coord in batch.unload {
+                                assert!(live.remove(&coord));
+                            }
                         }
                         WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
                     }
@@ -3963,6 +4061,14 @@ mod tests {
                 WorldEvent::MeshUnloaded(coord) => {
                     live_arcs.remove(&coord);
                 }
+                WorldEvent::MeshSwap(batch) => {
+                    for (coord, geometry) in batch.install {
+                        live_arcs.insert(coord, geometry);
+                    }
+                    for coord in batch.unload {
+                        live_arcs.remove(&coord);
+                    }
+                }
                 WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
             }
         }
@@ -3984,12 +4090,26 @@ mod tests {
         );
         let mut ptr_reused = 0_usize;
         for e in ev.drain(..) {
-            if let WorldEvent::MeshReady { coord, geometry } = e
-                && let Some(orig) = baseline_arcs.get(&coord)
-                && !orig.is_empty()
-                && Arc::ptr_eq(orig, &geometry)
-            {
-                ptr_reused += 1;
+            match e {
+                WorldEvent::MeshReady { coord, geometry } => {
+                    if let Some(orig) = baseline_arcs.get(&coord)
+                        && !orig.is_empty()
+                        && Arc::ptr_eq(orig, &geometry)
+                    {
+                        ptr_reused += 1;
+                    }
+                }
+                WorldEvent::MeshSwap(batch) => {
+                    for (coord, geometry) in batch.install {
+                        if let Some(orig) = baseline_arcs.get(&coord)
+                            && !orig.is_empty()
+                            && Arc::ptr_eq(orig, &geometry)
+                        {
+                            ptr_reused += 1;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         assert!(
@@ -5084,9 +5204,13 @@ mod tests {
                     && let Some(&new_spec) = streamer.delivered_lod_specs.get(&lod)
                     && new_spec != old_spec
                 {
-                    let updated = step_ev
-                        .iter()
-                        .any(|e| matches!(e, WorldEvent::MeshReady { coord, .. } if *coord == lod));
+                    let updated = step_ev.iter().any(|e| match e {
+                        WorldEvent::MeshReady { coord, .. } => *coord == lod,
+                        WorldEvent::MeshSwap(batch) => {
+                            batch.install.iter().any(|(coord, _)| *coord == lod)
+                        }
+                        _ => false,
+                    });
                     if updated {
                         target_lod = Some((lod, old_spec, new_spec));
                         break;
@@ -5283,6 +5407,30 @@ mod tests {
                                 emitted_anc_swap = true;
                             }
                         }
+                        WorldEvent::MeshSwap(batch) => {
+                            let mut batch_has_nb = false;
+                            let mut batch_has_anc = false;
+                            for (coord, _) in &batch.install {
+                                live.insert(*coord);
+                                if *coord == nb {
+                                    batch_has_nb = true;
+                                } else if !is_refine && *coord == anc {
+                                    batch_has_anc = true;
+                                }
+                            }
+                            for coord in &batch.unload {
+                                live.remove(coord);
+                                if is_refine && *coord == anc {
+                                    batch_has_anc = true;
+                                }
+                            }
+                            assert_eq!(
+                                batch_has_nb, batch_has_anc,
+                                "anc 与邻接粗块 nb 必须封装在同一 MeshSwapBatch 内原子交接 (is_refine={is_refine})"
+                            );
+                            emitted_nb |= batch_has_nb;
+                            emitted_anc_swap |= batch_has_anc;
+                        }
                         WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
                     }
                 }
@@ -5379,6 +5527,14 @@ mod tests {
                         }
                         WorldEvent::MeshUnloaded(coord) => {
                             live.remove(coord);
+                        }
+                        WorldEvent::MeshSwap(batch) => {
+                            for (coord, _) in &batch.install {
+                                live.insert(*coord);
+                            }
+                            for coord in &batch.unload {
+                                live.remove(coord);
+                            }
                         }
                         WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
                     }
