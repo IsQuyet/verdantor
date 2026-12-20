@@ -8,7 +8,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bevy::app::{AppExit, OnAppExitSystems};
 use bevy::core_pipeline::prepass::DepthPrepass;
-#[cfg(any(feature = "profile-tracy", test))]
+#[cfg(any(feature = "gpu-timing", test))]
 use bevy::diagnostic::DiagnosticsStore;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
@@ -24,7 +24,7 @@ use world::{BLOCK_AIR, ContentRegistry, LOD_LEVEL_COUNT, TerrainPalette, WorldSt
 
 use crate::camera::{CameraState, ClientStep, FlyCamera, RenderScalePresenter, ViewConfig};
 use crate::diagnostics::{BenchActivity, DiagnosticStep, FrameDiagnostics, MainCpuFrameTimer};
-#[cfg(any(feature = "profile-tracy", test))]
+#[cfg(any(feature = "gpu-timing", test))]
 use crate::diagnostics::{GpuPassBatch, collect_fresh_gpu_pass_batch, latest_gpu_batch_time};
 use crate::light_volume::LightVolumeState;
 use crate::material::SharedTerrainMaterial;
@@ -214,6 +214,9 @@ impl RunnerIdentity {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "verdantor".to_owned());
         let mut build_features = Vec::new();
+        if cfg!(feature = "gpu-timing") {
+            build_features.push("gpu-timing".to_owned());
+        }
         if cfg!(feature = "profile-tracy") {
             build_features.push("profile-tracy".to_owned());
         }
@@ -779,12 +782,12 @@ pub(crate) struct RawFrameSample {
     pub(crate) shadow_batches: usize,
 }
 
-#[cfg(any(feature = "profile-tracy", test))]
+#[cfg(any(feature = "gpu-timing", test))]
 const MAX_GPU_PASS_SAMPLES_PER_PHASE: usize = 4096;
 
 /// 编码基准源阶段与圈次标签，通过 `DiagnosticsRecorder::record_u32` 随同批 GPU 时间戳一起回读；
 /// 0 保留给非测量态（冷载/预热/终点回签等待/换圈复位/结束），任何迟到跨阶段或跨圈批次均按源标签精确隔离。
-#[cfg(any(feature = "profile-tracy", test))]
+#[cfg(any(feature = "gpu-timing", test))]
 #[inline]
 const fn encode_bench_gpu_phase_tag(phase: SamplePhase, lap: usize) -> u32 {
     match phase {
@@ -799,7 +802,7 @@ const fn encode_bench_gpu_phase_tag(phase: SamplePhase, lap: usize) -> u32 {
     }
 }
 
-#[cfg(any(feature = "profile-tracy", test))]
+#[cfg(any(feature = "gpu-timing", test))]
 #[derive(Default)]
 struct GpuPhaseAccum {
     discarded_transition_batches: usize,
@@ -820,7 +823,7 @@ struct GpuPhaseAccum {
     raw_paths_observed: Vec<String>,
 }
 
-#[cfg(any(feature = "profile-tracy", test))]
+#[cfg(any(feature = "gpu-timing", test))]
 impl GpuPhaseAccum {
     #[inline]
     fn push_unique(dst: &mut Vec<String>, val: String) {
@@ -899,11 +902,11 @@ impl GpuPhaseAccum {
 
     fn finalize(
         &self,
-        profile_enabled: bool,
+        gpu_timing_enabled: bool,
         timestamp_query_supported: Option<bool>,
     ) -> PhaseGpuPassMetrics {
-        if !profile_enabled {
-            return PhaseGpuPassMetrics::unavailable("profile_feature_disabled");
+        if !gpu_timing_enabled {
+            return PhaseGpuPassMetrics::unavailable("gpu_timing_feature_disabled");
         }
         let main_opaque_pass = Self::summarize_pass(&self.main_opaque, &self.main_opaque_paths);
         let depth_prepass = Self::summarize_pass(&self.depth_prepass, &self.depth_prepass_paths);
@@ -963,7 +966,7 @@ struct PhaseAccum {
     window_open: bool,
     end_render: Option<RenderSnapshot>,
     end_pipeline: PipelineEndSnapshot,
-    #[cfg(any(feature = "profile-tracy", test))]
+    #[cfg(any(feature = "gpu-timing", test))]
     gpu_batches: GpuPhaseAccum,
 }
 
@@ -1047,7 +1050,7 @@ impl PhaseAccum {
         raw_samples: &[RawFrameSample],
         diag: Option<&FrameDiagnostics>,
         route: Option<MovingRouteMetrics>,
-        gpu_profile_enabled: bool,
+        gpu_timing_enabled: bool,
         timestamp_query_supported: Option<bool>,
     ) -> PhaseMetrics {
         self.finalize_matching(
@@ -1055,7 +1058,7 @@ impl PhaseAccum {
             raw_samples,
             diag,
             route,
-            gpu_profile_enabled,
+            gpu_timing_enabled,
             timestamp_query_supported,
         )
     }
@@ -1066,7 +1069,7 @@ impl PhaseAccum {
         raw_samples: &[RawFrameSample],
         diag: Option<&FrameDiagnostics>,
         route: Option<MovingRouteMetrics>,
-        gpu_profile_enabled: bool,
+        gpu_timing_enabled: bool,
         timestamp_query_supported: Option<bool>,
     ) -> PhaseMetrics {
         let dts: Vec<f64> = raw_samples
@@ -1109,14 +1112,14 @@ impl PhaseAccum {
             })
             .collect();
 
-        #[cfg(any(feature = "profile-tracy", test))]
+        #[cfg(any(feature = "gpu-timing", test))]
         let gpu_pass_ms = self
             .gpu_batches
-            .finalize(gpu_profile_enabled, timestamp_query_supported);
-        #[cfg(not(any(feature = "profile-tracy", test)))]
+            .finalize(gpu_timing_enabled, timestamp_query_supported);
+        #[cfg(not(any(feature = "gpu-timing", test)))]
         let gpu_pass_ms = {
-            let _ = (gpu_profile_enabled, timestamp_query_supported);
-            PhaseGpuPassMetrics::unavailable("profile_feature_disabled")
+            let _ = (gpu_timing_enabled, timestamp_query_supported);
+            PhaseGpuPassMetrics::unavailable("gpu_timing_feature_disabled")
         };
 
         PhaseMetrics {
@@ -1226,7 +1229,7 @@ struct BenchRunner {
     raw_samples: Vec<RawFrameSample>,
     finalized: bool,
     outcome_sink: Arc<Mutex<Option<BenchOutcome>>>,
-    #[cfg(any(feature = "profile-tracy", test))]
+    #[cfg(any(feature = "gpu-timing", test))]
     last_gpu_batch_time: Option<Instant>,
     #[cfg(test)]
     test_clock_ns: Option<u64>,
@@ -1235,7 +1238,7 @@ struct BenchRunner {
     #[cfg(test)]
     test_require_render_ack: bool,
     #[cfg(test)]
-    test_profile_enabled: Option<bool>,
+    test_gpu_timing_enabled: Option<bool>,
 }
 
 impl BenchRunner {
@@ -1277,7 +1280,7 @@ impl BenchRunner {
             raw_samples: Vec::with_capacity(1024),
             finalized: false,
             outcome_sink,
-            #[cfg(any(feature = "profile-tracy", test))]
+            #[cfg(any(feature = "gpu-timing", test))]
             last_gpu_batch_time: None,
             #[cfg(test)]
             test_clock_ns: None,
@@ -1286,20 +1289,20 @@ impl BenchRunner {
             #[cfg(test)]
             test_require_render_ack: false,
             #[cfg(test)]
-            test_profile_enabled: None,
+            test_gpu_timing_enabled: None,
         }
     }
 
     #[inline]
-    fn is_gpu_profiling_enabled(&self) -> bool {
+    fn is_gpu_timing_enabled(&self) -> bool {
         #[cfg(test)]
-        if let Some(enabled) = self.test_profile_enabled {
+        if let Some(enabled) = self.test_gpu_timing_enabled {
             return enabled;
         }
-        cfg!(feature = "profile-tracy")
+        cfg!(feature = "gpu-timing")
     }
 
-    #[cfg(any(feature = "profile-tracy", test))]
+    #[cfg(any(feature = "gpu-timing", test))]
     #[inline]
     fn active_gpu_phase_tag(&self) -> u32 {
         match self.phase {
@@ -1314,9 +1317,9 @@ impl BenchRunner {
         }
     }
 
-    #[cfg(any(feature = "profile-tracy", test))]
+    #[cfg(any(feature = "gpu-timing", test))]
     fn flush_gpu_pass_baseline(&mut self, store: Option<&DiagnosticsStore>) {
-        if !self.is_gpu_profiling_enabled() {
+        if !self.is_gpu_timing_enabled() {
             return;
         }
         if let Some(latest) = store.and_then(latest_gpu_batch_time) {
@@ -1327,9 +1330,9 @@ impl BenchRunner {
         }
     }
 
-    #[cfg(any(feature = "profile-tracy", test))]
+    #[cfg(any(feature = "gpu-timing", test))]
     fn collect_gpu_pass_for_phase(&mut self, phase: SamplePhase, store: Option<&DiagnosticsStore>) {
-        if !self.is_gpu_profiling_enabled() {
+        if !self.is_gpu_timing_enabled() {
             return;
         }
         let Some(store) = store else {
@@ -1524,11 +1527,11 @@ pub struct BenchPlugin {
     pub outcome: Arc<Mutex<Option<BenchOutcome>>>,
 }
 
-#[cfg(feature = "profile-tracy")]
+#[cfg(feature = "gpu-timing")]
 #[derive(Resource, Default)]
 struct ExtractedBenchGpuPhaseTag(u32);
 
-#[cfg(feature = "profile-tracy")]
+#[cfg(feature = "gpu-timing")]
 fn extract_bench_gpu_phase_tag(
     runner: bevy::render::Extract<Option<Res<BenchRunner>>>,
     mut extracted: ResMut<ExtractedBenchGpuPhaseTag>,
@@ -1538,7 +1541,7 @@ fn extract_bench_gpu_phase_tag(
         .map_or(0, BenchRunner::active_gpu_phase_tag);
 }
 
-#[cfg(feature = "profile-tracy")]
+#[cfg(feature = "gpu-timing")]
 fn record_bench_gpu_phase_tag(
     extracted: Res<ExtractedBenchGpuPhaseTag>,
     recorder: Option<Res<bevy::render::diagnostic::DiagnosticsRecorder>>,
@@ -1602,7 +1605,7 @@ impl Plugin for BenchPlugin {
             render_app
                 .insert_resource(adapter_shared.clone())
                 .add_systems(ExtractSchedule, collect_bench_adapter_details);
-            #[cfg(feature = "profile-tracy")]
+            #[cfg(feature = "gpu-timing")]
             render_app
                 .init_resource::<ExtractedBenchGpuPhaseTag>()
                 .add_systems(ExtractSchedule, extract_bench_gpu_phase_tag)
@@ -1676,7 +1679,7 @@ fn step_benchmark_move(
     cam_state: Res<CameraState>,
     view_config: Res<ViewConfig>,
     main_timer: Option<Res<MainCpuFrameTimer>>,
-    #[cfg(any(feature = "profile-tracy", test))] diag_store: Option<Res<DiagnosticsStore>>,
+    #[cfg(any(feature = "gpu-timing", test))] diag_store: Option<Res<DiagnosticsStore>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut camera: Single<&mut Transform, With<FlyCamera>>,
 ) {
@@ -1710,14 +1713,14 @@ fn step_benchmark_move(
 
     match runner.phase {
         BenchPhase::StableAnchor => {
-            #[cfg(any(feature = "profile-tracy", test))]
+            #[cfg(any(feature = "gpu-timing", test))]
             runner.flush_gpu_pass_baseline(diag_store.as_deref());
             runner.steady.begin_window(now_ns, &sync);
             runner.phase_last_sample_ns = Some(now_ns);
             runner.phase = BenchPhase::StableMeasure;
         }
         BenchPhase::StableMeasure => {
-            #[cfg(any(feature = "profile-tracy", test))]
+            #[cfg(any(feature = "gpu-timing", test))]
             runner.collect_gpu_pass_for_phase(SamplePhase::Steady, diag_store.as_deref());
             let dt_ms = runner
                 .phase_last_sample_ns
@@ -1747,7 +1750,7 @@ fn step_benchmark_move(
             }
         }
         BenchPhase::MovingAnchor => {
-            #[cfg(any(feature = "profile-tracy", test))]
+            #[cfg(any(feature = "gpu-timing", test))]
             runner.flush_gpu_pass_baseline(diag_store.as_deref());
             runner.mv.start_pose = Some(cam_state.world_meters(camera.translation));
             runner.moving.begin_window(now_ns, &sync);
@@ -1789,7 +1792,7 @@ fn step_benchmark_move(
             }
         }
         BenchPhase::MovingMeasure => {
-            #[cfg(any(feature = "profile-tracy", test))]
+            #[cfg(any(feature = "gpu-timing", test))]
             runner.collect_gpu_pass_for_phase(SamplePhase::Moving, diag_store.as_deref());
             let dt_ms = runner
                 .phase_last_sample_ns
@@ -1852,7 +1855,7 @@ fn step_benchmark_move(
             }
         }
         BenchPhase::OutboundMeasure => {
-            #[cfg(any(feature = "profile-tracy", test))]
+            #[cfg(any(feature = "gpu-timing", test))]
             runner.collect_gpu_pass_for_phase(SamplePhase::Outbound, diag_store.as_deref());
             let dt_ms = runner
                 .phase_last_sample_ns
@@ -1906,7 +1909,7 @@ fn step_benchmark_move(
             }
         }
         BenchPhase::ReturnMeasure => {
-            #[cfg(any(feature = "profile-tracy", test))]
+            #[cfg(any(feature = "gpu-timing", test))]
             runner.collect_gpu_pass_for_phase(SamplePhase::Return, diag_store.as_deref());
             let dt_ms = runner
                 .phase_last_sample_ns
@@ -1963,7 +1966,7 @@ fn step_benchmark_move(
             }
         }
         BenchPhase::CatchUpMeasure => {
-            #[cfg(any(feature = "profile-tracy", test))]
+            #[cfg(any(feature = "gpu-timing", test))]
             runner.collect_gpu_pass_for_phase(SamplePhase::CatchUp, diag_store.as_deref());
             let dt_ms = runner
                 .phase_last_sample_ns
@@ -2498,7 +2501,7 @@ fn build_report(
     termination: TerminationStatus,
 ) -> BenchReport {
     let diag = env.diag.as_deref();
-    let gpu_profile_enabled = runner.is_gpu_profiling_enabled();
+    let gpu_timing_enabled = runner.is_gpu_timing_enabled();
     let timestamp_query_supported = runner
         .last_render
         .as_ref()
@@ -2508,7 +2511,7 @@ fn build_report(
         &runner.raw_samples,
         diag,
         None,
-        gpu_profile_enabled,
+        gpu_timing_enabled,
         timestamp_query_supported,
     );
 
@@ -2531,7 +2534,7 @@ fn build_report(
                 &runner.raw_samples,
                 diag,
                 Some(route),
-                gpu_profile_enabled,
+                gpu_timing_enabled,
                 timestamp_query_supported,
             );
             (moving, None, None, None, None)
@@ -2573,7 +2576,7 @@ fn build_report(
                 &runner.raw_samples,
                 diag,
                 Some(out_route),
-                gpu_profile_enabled,
+                gpu_timing_enabled,
                 timestamp_query_supported,
             );
             let return_leg = runner.return_leg.finalize(
@@ -2581,7 +2584,7 @@ fn build_report(
                 &runner.raw_samples,
                 diag,
                 Some(ret_route),
-                gpu_profile_enabled,
+                gpu_timing_enabled,
                 timestamp_query_supported,
             );
             let moving = runner.moving.finalize_matching(
@@ -2589,7 +2592,7 @@ fn build_report(
                 &runner.raw_samples,
                 diag,
                 Some(combined_route),
-                gpu_profile_enabled,
+                gpu_timing_enabled,
                 timestamp_query_supported,
             );
             let catch_up = runner.catch_up.finalize(
@@ -2597,7 +2600,7 @@ fn build_report(
                 &runner.raw_samples,
                 diag,
                 None,
-                gpu_profile_enabled,
+                gpu_timing_enabled,
                 timestamp_query_supported,
             );
             let probe = StreamingDeliveryProbeReport {
@@ -2640,7 +2643,7 @@ fn build_report(
                 &runner.raw_samples,
                 diag,
                 Some(route),
-                gpu_profile_enabled,
+                gpu_timing_enabled,
                 timestamp_query_supported,
             );
             let catch_up = runner.catch_up.finalize(
@@ -2648,7 +2651,7 @@ fn build_report(
                 &runner.raw_samples,
                 diag,
                 None,
-                gpu_profile_enabled,
+                gpu_timing_enabled,
                 timestamp_query_supported,
             );
             let probe = StreamingDeliveryProbeReport {
@@ -5223,7 +5226,7 @@ mod tests {
 
         let dir = TempBenchDir::new("gpu_pass_phases");
 
-        // 1. 默认关闭 profile-tracy 时必须明确标为 profile_feature_disabled，绝不伪造 0.0。
+        // 1. 默认关闭 gpu-timing 时必须明确标为 gpu_timing_feature_disabled，绝不伪造 0.0。
         let disabled_path = dir.0.join("disabled.toml");
         let mut opts_off = BenchHarnessOpts::default();
         opts_off.config.steady_secs = 0.1;
@@ -5234,7 +5237,7 @@ mod tests {
         app_off
             .world_mut()
             .resource_mut::<BenchRunner>()
-            .test_profile_enabled = Some(false);
+            .test_gpu_timing_enabled = Some(false);
         run_until_done(&mut app_off, DT_60, 400);
         let parsed_off = parse_toml(&disabled_path);
         assert_eq!(
@@ -5243,7 +5246,7 @@ mod tests {
         );
         assert_eq!(
             parsed_off["steady"]["gpu_pass_ms"]["missing_reason"].as_str(),
-            Some("profile_feature_disabled")
+            Some("gpu_timing_feature_disabled")
         );
         assert!(
             parsed_off["steady"]["gpu_pass_ms"]
@@ -5285,7 +5288,7 @@ mod tests {
         app_on
             .world_mut()
             .resource_mut::<BenchRunner>()
-            .test_profile_enabled = Some(true);
+            .test_gpu_timing_enabled = Some(true);
         app_on.init_resource::<DiagnosticsStore>();
         app_on
             .world()
@@ -6503,5 +6506,73 @@ mod tests {
                 .unwrap()
                 >= 1
         );
+    }
+
+    #[test]
+    fn gpu_timing_feature_decouples_build_features_and_default_runner_state_from_tracy() {
+        let identity = RunnerIdentity::from_process_env();
+        let has_gpu_timing = identity.build_features.iter().any(|f| f == "gpu-timing");
+        let has_profile_tracy = identity.build_features.iter().any(|f| f == "profile-tracy");
+        const {
+            assert!(
+                !cfg!(feature = "profile-tracy") || cfg!(feature = "gpu-timing"),
+                "profile-tracy must transitively enable gpu-timing"
+            );
+        }
+        assert_eq!(has_gpu_timing, cfg!(feature = "gpu-timing"));
+        assert_eq!(has_profile_tracy, cfg!(feature = "profile-tracy"));
+        if has_profile_tracy {
+            assert!(has_gpu_timing);
+        }
+
+        let dir = TempBenchDir::new("gpu_timing_default_cfg");
+        let report_path = dir.0.join("default_cfg.toml");
+        let mut opts = BenchHarnessOpts::default();
+        opts.config.steady_secs = 0.1;
+        opts.config.write_artifacts = true;
+        opts.config.output_path = Some(report_path.clone());
+        let outcome = Arc::new(Mutex::new(None));
+        let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+        assert_eq!(
+            app.world()
+                .resource::<BenchRunner>()
+                .is_gpu_timing_enabled(),
+            cfg!(feature = "gpu-timing")
+        );
+        run_until_done(&mut app, DT_60, 400);
+        let parsed = parse_toml(&report_path);
+        assert_eq!(
+            parsed["steady"]["gpu_pass_ms"]["available"].as_bool(),
+            Some(false)
+        );
+        let expected_reason = if cfg!(feature = "gpu-timing") {
+            "timestamp_query_unsupported"
+        } else {
+            "gpu_timing_feature_disabled"
+        };
+        assert_eq!(
+            parsed["steady"]["gpu_pass_ms"]["missing_reason"].as_str(),
+            Some(expected_reason)
+        );
+
+        #[cfg(feature = "gpu-timing")]
+        {
+            use bevy::app::SubApp;
+
+            let mut render_probe_app = App::new();
+            render_probe_app.insert_sub_app(RenderApp, SubApp::new());
+            render_probe_app.add_plugins(BenchPlugin {
+                config: BenchConfig::for_profile(BenchProfile::Quick, 0, 24.0),
+                outcome: Arc::new(Mutex::new(None)),
+            });
+            let render_app = render_probe_app
+                .get_sub_app(RenderApp)
+                .expect("RenderApp present");
+            assert!(
+                render_app
+                    .world()
+                    .contains_resource::<ExtractedBenchGpuPhaseTag>()
+            );
+        }
     }
 }

@@ -187,7 +187,7 @@ if (-not [string]::IsNullOrWhiteSpace($ProfileFeatures)) {
 if ($expectedFeatures.Count -gt 0 -and $childExit -eq 0) {
     foreach ($feat in $expectedFeatures) {
         $escapedFeat = [regex]::Escape($feat)
-        if ($tomlContent -notmatch "(?m)^build_features\s*=\s*\[.*""$escapedFeat""") {
+        if ($tomlContent -notmatch "(?m)^build_features\s*=\s*\[[^\]]*""$escapedFeat""") {
             Write-ErrLine "Expected profile feature '$feat' missing in $reportPath build_features"
             exit 8
         }
