@@ -43,6 +43,10 @@ const INTERACTIVE_FRAME_BUDGET_MS: f64 = 1.2;
 const INTERACTIVE_HARD_BUDGET_MS: f64 = 1.5;
 const INTERACTIVE_LIGHT_BUDGET: Duration = Duration::from_micros(1_500);
 const INTERACTIVE_LIGHT_MIN_BUDGET: Duration = Duration::from_micros(400);
+const VIEW_SYNC_MIN_MOVE_DIST_M: f32 = 1.5;
+const VIEW_SYNC_MIN_MOVE_DIST_SQ: f32 = VIEW_SYNC_MIN_MOVE_DIST_M * VIEW_SYNC_MIN_MOVE_DIST_M;
+const VIEW_SYNC_TELEPORT_DIST_SQ: f32 = CHUNK_SIZE_METERS * CHUNK_SIZE_METERS;
+const VIEW_SYNC_MIN_INTERVAL: Duration = Duration::from_millis(33);
 const INTERACTIVE_MAX_IN_FLIGHT_PACK: usize = 6;
 const INTERACTIVE_MAX_PENDING_INSTALL: usize = 24;
 const COLD_LOAD_INSTALL_BATCH: usize = 128;
@@ -547,6 +551,7 @@ pub struct WorldSyncState {
     pub last_lod_max: Option<u8>,
     pub last_lod_quality: Option<LodQuality>,
     last_view: Option<LodViewParams>,
+    last_view_sync_at: Option<Instant>,
     last_stats: WorldStats,
     last_storage_stats: Option<StorageStats>,
     streamer_idle: bool,
@@ -686,6 +691,7 @@ impl WorldSyncState {
             last_lod_max: None,
             last_lod_quality: None,
             last_view: None,
+            last_view_sync_at: None,
             last_stats: WorldStats::default(),
             last_storage_stats: None,
             streamer_idle: false,
@@ -1238,6 +1244,7 @@ impl WorldSyncState {
         self.last_lod_max = None;
         self.last_lod_quality = None;
         self.last_view = None;
+        self.last_view_sync_at = None;
         self.last_stats = WorldStats::default();
         self.last_storage_stats = None;
         self.streamer_idle = false;
@@ -1549,6 +1556,33 @@ impl WorldSyncState {
         fov_y_rad: f32,
         viewport_height_px: f32,
     ) {
+        self.sync_streamer_view_at(
+            streamer,
+            view_config,
+            focus,
+            camera_pos,
+            camera_forward,
+            fov_y_rad,
+            viewport_height_px,
+            Instant::now(),
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "单帧内统一对齐八叉树视图参数并驱动增量刷新，显式传入时间供确定性单测复用"
+    )]
+    pub(crate) fn sync_streamer_view_at(
+        &mut self,
+        streamer: &mut WorldStreamer,
+        view_config: ViewConfig,
+        focus: ChunkCoord,
+        camera_pos: [f32; 3],
+        camera_forward: [f32; 3],
+        fov_y_rad: f32,
+        viewport_height_px: f32,
+        now: Instant,
+    ) {
         let lod_max = view_config.lod_max.min(MAX_LOD_LEVEL);
         let quality = view_config.lod_quality;
         let radius_chunks = view_config.radius_chunks.max(0);
@@ -1556,15 +1590,23 @@ impl WorldSyncState {
             || self.last_lod_quality != Some(quality)
             || self.last_focus.is_none();
 
-        // 移除 N4（8m 全局视图防抖）：相机发生任何真实平移（> 1mm）即增量同步至 LodTree，
-        // 原地 360° 转向仍零开销跳过，由下游增量 diff 与 CPU/GPU LRU 缓存承接平滑换挡。
+        // 解耦 LOD 视图刷新门控（替代旧 N4 的 8m 滞回）：
+        // - 配置 / 投影 / 瞬移（>= 16m）立即生效；
+        // - 原地 360° 转向与微抖动（< 1.5m）零开销跳过；
+        // - 常规连续移动按位移 >= 1.5m 且最小间隔 >= 33ms（~30Hz）合并节流，
+        //   避免 170+ FPS 高速飞行时每帧重复重算八叉树。
         let should_update = if let Some(prev) = self.last_view {
-            config_changed
+            let move_dist_sq = pos_dist_sq(prev.camera_pos, camera_pos);
+            let immediate = config_changed
                 || (lod_max == 0 && self.last_focus != Some(focus))
                 || prev.root_radius != radius_chunks
                 || (prev.fov_y_rad - fov_y_rad).abs() > 1e-3
                 || (prev.viewport_height_px - viewport_height_px).abs() > 4.0
-                || pos_dist_sq(prev.camera_pos, camera_pos) > 1e-6
+                || move_dist_sq >= VIEW_SYNC_TELEPORT_DIST_SQ;
+            let interval_elapsed = self
+                .last_view_sync_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= VIEW_SYNC_MIN_INTERVAL);
+            immediate || (move_dist_sq >= VIEW_SYNC_MIN_MOVE_DIST_SQ && interval_elapsed)
         } else {
             true
         };
@@ -1587,6 +1629,7 @@ impl WorldSyncState {
             root_radius: radius_chunks,
         };
         self.last_view = Some(view);
+        self.last_view_sync_at = Some(now);
         streamer.update_view(view);
     }
 
@@ -3127,10 +3170,16 @@ mod tests {
         assert_eq!(streamer.lod_quality(), LodQuality::Low);
         assert_eq!(sync.last_lod_max, Some(2));
 
-        // 原地 360° 转向不得触发 update_view。
+        // 原地 360° 转向（即使已超过 33ms 节拍）不得触发 update_view。
+        let t0 = sync
+            .last_view_sync_at
+            .expect("view sync timestamp recorded");
         let before_rot = sync.last_view;
-        for fwd in [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]] {
-            sync.sync_streamer_view(
+        for (i, fwd) in [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]]
+            .into_iter()
+            .enumerate()
+        {
+            sync.sync_streamer_view_at(
                 &mut streamer,
                 ViewConfig {
                     radius_chunks: 2,
@@ -3142,13 +3191,32 @@ mod tests {
                 fwd,
                 fov,
                 720.0,
+                t0 + Duration::from_millis(50 * (i as u64 + 1)),
             );
             assert_eq!(sync.last_view, before_rot);
         }
 
-        // 移除 N4（8m 全局防抖）后，即便仅平移 1.5m 也必须即时触发增量视图同步。
+        // 小于 1.5m 的微抖动（例如 0.2m root_jitter）即使已超过 33ms 也不触发 update_view。
+        let jitter_pos = [cam_pos[0] + 1.0, cam_pos[1], cam_pos[2]];
+        sync.sync_streamer_view_at(
+            &mut streamer,
+            ViewConfig {
+                radius_chunks: 2,
+                lod_max: 2,
+                lod_quality: LodQuality::Low,
+            },
+            focus,
+            jitter_pos,
+            cam_fwd,
+            fov,
+            720.0,
+            t0 + Duration::from_millis(100),
+        );
+        assert_eq!(sync.last_view, before_rot);
+
+        // 位移达到 1.5m 但间隔不足 33ms 时受 30Hz 节拍限流，暂不触发。
         let shifted_pos = [cam_pos[0] + 1.5, cam_pos[1], cam_pos[2]];
-        sync.sync_streamer_view(
+        sync.sync_streamer_view_at(
             &mut streamer,
             ViewConfig {
                 radius_chunks: 2,
@@ -3160,8 +3228,45 @@ mod tests {
             cam_fwd,
             fov,
             720.0,
+            t0 + Duration::from_millis(16),
+        );
+        assert_eq!(sync.last_view, before_rot);
+
+        // 位移 >= 1.5m 且间隔 >= 33ms 时立即触发增量视图同步。
+        let t1 = t0 + Duration::from_millis(33);
+        sync.sync_streamer_view_at(
+            &mut streamer,
+            ViewConfig {
+                radius_chunks: 2,
+                lod_max: 2,
+                lod_quality: LodQuality::Low,
+            },
+            focus,
+            shifted_pos,
+            cam_fwd,
+            fov,
+            720.0,
+            t1,
         );
         assert_eq!(sync.last_view.map(|v| v.camera_pos), Some(shifted_pos));
+
+        // 瞬移 >= 16m 即使在 1ms 内也必须绕过 33ms 限频立即生效。
+        let teleport_pos = [shifted_pos[0] + 16.0, shifted_pos[1], shifted_pos[2]];
+        sync.sync_streamer_view_at(
+            &mut streamer,
+            ViewConfig {
+                radius_chunks: 2,
+                lod_max: 2,
+                lod_quality: LodQuality::Low,
+            },
+            focus,
+            teleport_pos,
+            cam_fwd,
+            fov,
+            720.0,
+            t1 + Duration::from_millis(1),
+        );
+        assert_eq!(sync.last_view.map(|v| v.camera_pos), Some(teleport_pos));
     }
 
     #[test]
