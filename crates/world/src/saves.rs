@@ -15,6 +15,7 @@ const MAX_WORLD_NAME_LEN: usize = 64;
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
 const STAGING_DIR_PREFIX: &str = ".creating-";
+const CREATION_LOCK_FILE: &str = ".creating.lock";
 
 const WINDOWS_RESERVED_NAMES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -186,9 +187,9 @@ pub fn parse_seed_input(raw: &str) -> u64 {
     fnv1a_64(trimmed.as_bytes())
 }
 
-/// 安全创建世界目录：先获取按小写折叠名独占的 `.creating-<name_lower>.lock` 互斥锁，再在同卷
-/// 暂存目录（`.creating-...`）内初始化并刷盘关闭 `world.redb` 与 `world.meta`，最后以不覆盖目标的
-/// 方式原子重命名发布到最终目录；任一步失败均清理暂存目录并将清理错误一并上报。
+/// 安全创建世界目录：先对 `saves_root` 下单一持久锁文件 `.creating.lock` 获取 OS 内核阻塞排他锁，
+/// 再在同卷暂存目录（`.creating-...`）内初始化并刷盘关闭 `world.redb` 与 `world.meta`，最后以不覆盖目标
+/// 的方式原子重命名发布到最终目录；任一步失败均清理暂存目录并将清理错误一并上报。
 pub fn create_world_dir(
     saves_root: &Path,
     name: &str,
@@ -221,10 +222,10 @@ where
     let target = saves_root.join(&dir_name);
     ensure_target_absent(saves_root, &dir_name, &target)?;
 
-    // 按小写折叠名对 `.creating-<lower>.lock` 获取 OS 内核排他文件锁（崩溃或退出时由内核自动释放，
-    // RAII 守卫在解锁后尽力清理锁文件），保证跨平台（含大小写敏感文件系统）同名及大小写折叠
-    // （如 `Foo` 与 `foo`）并发创建严格互斥且绝不被遗留空锁文件永久阻塞。
-    let _creation_lock = CreationLockGuard::acquire(saves_root, &dir_name, &target)?;
+    // 对永不 unlink 的单一 `.creating.lock` 获取阻塞 OS 内核排他锁（退出或崩溃时自动释放）：
+    // 消除 POSIX flock+unlink inode 分裂竞态；不同世界并发创建按序串行且均成功，
+    // 同名及大小写折叠（如 `Foo` 与 `foo`）并发创建串行后次者确定性命中已存在错误。
+    let _creation_lock = CreationLockGuard::acquire(saves_root, &dir_name)?;
     ensure_target_absent(saves_root, &dir_name, &target)?;
 
     let staging = create_staging_dir(saves_root, &dir_name)
@@ -267,70 +268,29 @@ where
 }
 
 struct CreationLockGuard {
-    path: PathBuf,
-    file: Option<fs::File>,
+    file: fs::File,
 }
 
 impl CreationLockGuard {
-    fn acquire(saves_root: &Path, dir_name: &str, target: &Path) -> Result<Self, String> {
-        let path = creation_lock_path(saves_root, dir_name);
-        let file = {
-            let mut attempt = 0_u8;
-            loop {
-                match fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&path)
-                {
-                    Ok(file) => break file,
-                    Err(err)
-                        if cfg!(windows)
-                            && err.kind() == io::ErrorKind::PermissionDenied
-                            && attempt < 8 =>
-                    {
-                        ensure_target_absent(saves_root, dir_name, target)?;
-                        attempt += 1;
-                        std::thread::yield_now();
-                    }
-                    Err(err) => {
-                        return Err(format!(
-                            "Failed to acquire creation lock for '{dir_name}': {err}"
-                        ));
-                    }
-                }
-            }
-        };
-
-        match file.try_lock() {
-            Ok(()) => Ok(Self {
-                path,
-                file: Some(file),
-            }),
-            Err(fs::TryLockError::WouldBlock) => Err(format!("World '{dir_name}' already exists")),
-            Err(fs::TryLockError::Error(err)) => Err(format!(
-                "Failed to acquire creation lock for '{dir_name}': {err}"
-            )),
-        }
+    fn acquire(saves_root: &Path, dir_name: &str) -> Result<Self, String> {
+        let path = saves_root.join(CREATION_LOCK_FILE);
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|err| format!("Failed to open creation lock for '{dir_name}': {err}"))?;
+        file.lock()
+            .map_err(|err| format!("Failed to acquire creation lock for '{dir_name}': {err}"))?;
+        Ok(Self { file })
     }
 }
 
 impl Drop for CreationLockGuard {
     fn drop(&mut self) {
-        if let Some(file) = self.file.take() {
-            let _ = file.unlock();
-            drop(file);
-        }
-        let _ = fs::remove_file(&self.path);
+        let _ = self.file.unlock();
     }
-}
-
-fn creation_lock_path(saves_root: &Path, dir_name: &str) -> PathBuf {
-    saves_root.join(format!(
-        "{STAGING_DIR_PREFIX}{}.lock",
-        dir_name.to_ascii_lowercase()
-    ))
 }
 
 fn ensure_target_absent(saves_root: &Path, dir_name: &str, target: &Path) -> Result<(), String> {
@@ -456,9 +416,11 @@ fn is_single_child_dir_name(name: &str) -> bool {
 }
 
 fn is_staging_entry(name: &str) -> bool {
-    name.as_bytes()
-        .get(..STAGING_DIR_PREFIX.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(STAGING_DIR_PREFIX.as_bytes()))
+    name.eq_ignore_ascii_case(CREATION_LOCK_FILE)
+        || name
+            .as_bytes()
+            .get(..STAGING_DIR_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(STAGING_DIR_PREFIX.as_bytes()))
 }
 
 fn is_reserved_utility_dir(dir_name: &str) -> bool {
@@ -1095,18 +1057,28 @@ mod tests {
         .expect_err("injected staging failure must return Err");
         assert!(err.contains("injected staging init failure"), "err={err}");
         assert!(!target_path.exists());
-        assert!(
-            fs::read_dir(&root.0).unwrap().next().is_none(),
-            "failed staging dir must be removed cleanly"
+        let after_fail_entries: Vec<String> = fs::read_dir(&root.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            after_fail_entries,
+            vec![CREATION_LOCK_FILE.to_owned()],
+            "failed staging dir must be removed cleanly while leaving only stable .creating.lock"
         );
+        // 失败后重试同名创建必须立即可用并正常发布。
+        let retried = create_world_dir(&root.0, "staged-fail", 1234, reg)
+            .expect("retry after staging failure must succeed");
+        assert_eq!(retried, target_path);
+        delete_world_dir(&root.0, "staged-fail").unwrap();
 
-        // 2. 模拟进程崩溃遗留的 .creating-* 目录与锁文件：list_worlds 忽略，delete_world_dir 拒绝；
+        // 2. 模拟进程崩溃遗留的 .creating-* 目录与持久 .creating.lock：list_worlds 忽略，delete_world_dir 拒绝；
         //    而非暂存前缀的点开头用户目录（如 `.alpha`）仍必须正常可见且允许删除。
         let crash_leftover = root.0.join(".creating-crashed-999-1");
         fs::create_dir_all(&crash_leftover).unwrap();
         fs::write(crash_leftover.join(WORLD_META_FILE), b"PARTIAL").unwrap();
-        let stale_lock = root.0.join(".creating-crashed.lock");
-        fs::write(&stale_lock, b"").unwrap();
+        let lock_file = root.0.join(CREATION_LOCK_FILE);
+        assert!(lock_file.is_file());
 
         let dot_world_dir = root.0.join(".alpha");
         {
@@ -1128,6 +1100,7 @@ mod tests {
         assert!(listed_names.contains(&".alpha"));
         assert!(listed_names.contains(&".beta"));
         assert!(!listed_names.contains(&".creating-crashed-999-1"));
+        assert!(!listed_names.contains(&CREATION_LOCK_FILE));
         assert!(
             listed
                 .iter()
@@ -1145,9 +1118,10 @@ mod tests {
 
         assert!(delete_world_dir(&root.0, ".creating-crashed-999-1").is_err());
         assert!(delete_world_dir(&root.0, ".CREATING-crashed-999-1").is_err());
-        assert!(delete_world_dir(&root.0, ".creating-crashed.lock").is_err());
+        assert!(delete_world_dir(&root.0, CREATION_LOCK_FILE).is_err());
+        assert!(delete_world_dir(&root.0, ".CREATING.LOCK").is_err());
         assert!(crash_leftover.exists());
-        assert!(stale_lock.exists());
+        assert!(lock_file.exists());
 
         delete_world_dir(&root.0, ".alpha").unwrap();
         delete_world_dir(&root.0, ".beta").unwrap();
@@ -1263,12 +1237,16 @@ mod tests {
             assert!(err.contains("already exists"), "err={err}");
         }
 
-        // 校验根目录内仅剩最终世界目录，零 .creating-* 暂存残留。
-        let entries: Vec<String> = fs::read_dir(&race_root.0)
+        // 校验根目录内仅剩最终世界目录与持久 .creating.lock，零 .creating-* 暂存目录残留。
+        let mut entries: Vec<String> = fs::read_dir(&race_root.0)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries, vec!["same-world".to_owned()]);
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![CREATION_LOCK_FILE.to_owned(), "same-world".to_owned()]
+        );
 
         let (winner_path, winner_seed) = &winners[0];
         let listed = list_worlds(&race_root.0);
@@ -1280,37 +1258,92 @@ mod tests {
         assert_eq!(storage.meta().seed, *winner_seed);
         storage.flush_and_shutdown().unwrap();
 
-        // 4. 确定性验证大小写折叠锁：当 "Foo" 正处于初始化窗口（尚未发布目录）时，
-        //    另一路并发创建 "foo" 必须被 `.creating-foo.lock` 立即互斥拒绝，完成后锁文件自动清理。
+        // 4. 确定性验证 `.creating.lock` 阻塞串行化：当 "Foo" 正持有锁并初始化时，
+        //    独立句柄试锁必须报 WouldBlock，另一线程并发创建 "foo" 阻塞等待直至 "Foo" 发布完成，
+        //    随后确定性观测到 "Foo" 已存在并报 already exists。
         let inflight_root = TempSavesDir::new("staging_case_folded_inflight");
+        let mut contender: Option<thread::JoinHandle<Result<PathBuf, String>>> = None;
         let published = create_world_dir_with_initializer(
             &inflight_root.0,
             "Foo",
             7777,
             reg,
             |staging, meta| {
-                let lock_file = inflight_root.0.join(".creating-foo.lock");
+                let lock_file = inflight_root.0.join(CREATION_LOCK_FILE);
                 assert!(
                     lock_file.is_file(),
-                    "folded creation lock must be held during staging init"
+                    "stable creation lock must exist during staging init"
+                );
+                let probe = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&lock_file)?;
+                assert!(
+                    matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)),
+                    ".creating.lock must be OS-locked while staging init is active"
                 );
                 assert!(
                     list_worlds(&inflight_root.0).is_empty(),
-                    "list_worlds must ignore staging dir and lock file"
+                    "list_worlds must ignore staging dir and .creating.lock"
                 );
-                let conflict = create_world_dir(&inflight_root.0, "foo", 8888, reg)
-                    .expect_err("case-folded concurrent creation must be mutually excluded");
-                assert!(conflict.contains("already exists"), "conflict={conflict}");
+                let contender_root = inflight_root.0.clone();
+                contender = Some(thread::spawn(move || {
+                    create_world_dir(
+                        &contender_root,
+                        "foo",
+                        8888,
+                        ContentRegistry::builtin_core(),
+                    )
+                }));
                 WorldStorage::create_new(staging, meta)
                     .and_then(|storage| storage.flush_and_shutdown())
             },
         )
-        .expect("holder of folded creation lock must publish cleanly");
+        .expect("holder of creation lock must publish cleanly");
         assert_eq!(published, inflight_root.0.join("Foo"));
-        assert!(!inflight_root.0.join(".creating-foo.lock").exists());
+        let conflict = contender
+            .expect("contender spawned")
+            .join()
+            .expect("contender must not panic")
+            .expect_err("serialized case-folded contender must fail after Foo publishes");
+        assert!(conflict.contains("already exists"), "conflict={conflict}");
+
+        // 4b. 不同世界并发创建在 `.creating.lock` 上平稳串行，全部成功且均可打开。
+        let distinct_root = TempSavesDir::new("staging_distinct_concurrent");
+        let distinct_names = ["WorldA", "WorldB", "WorldC"];
+        let distinct_barrier = Arc::new(Barrier::new(distinct_names.len()));
+        let distinct_handles: Vec<_> = distinct_names
+            .into_iter()
+            .enumerate()
+            .map(|(i, world_name)| {
+                let saves_root = distinct_root.0.clone();
+                let b = Arc::clone(&distinct_barrier);
+                let seed = 70_000_u64 + i as u64;
+                thread::spawn(move || {
+                    b.wait();
+                    create_world_dir(
+                        &saves_root,
+                        world_name,
+                        seed,
+                        ContentRegistry::builtin_core(),
+                    )
+                    .map(|path| (path, seed))
+                })
+            })
+            .collect();
+        for h in distinct_handles {
+            let (path, seed) = h
+                .join()
+                .expect("distinct worker must not panic")
+                .expect("distinct concurrent world creation must succeed");
+            let s = WorldStorage::open_existing(&path).expect("open distinct world");
+            assert_eq!(s.meta().seed, seed);
+            s.flush_and_shutdown().unwrap();
+        }
+        assert_eq!(list_worlds(&distinct_root.0).len(), 3);
 
         // 5. 6 线程并发创建大小写折叠冲突世界（CaseWorld / caseworld / CASEWORLD 等）：
-        //    跨平台严格仅 1 路发布成功，其余全报 already exists，且无暂存目录或锁文件残留。
+        //    跨平台严格仅 1 路发布成功，其余全报 already exists，且无 .creating-* 暂存目录残留。
         let case_root = TempSavesDir::new("staging_case_folded_concurrent");
         let variants = [
             "CaseWorld",
@@ -1354,16 +1387,17 @@ mod tests {
             assert!(err.contains("already exists"), "err={err}");
         }
 
-        let case_entries: Vec<String> = fs::read_dir(&case_root.0)
+        let case_non_lock_entries: Vec<String> = fs::read_dir(&case_root.0)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != CREATION_LOCK_FILE)
             .collect();
         assert_eq!(
-            case_entries.len(),
+            case_non_lock_entries.len(),
             1,
-            "zero staging dirs or lock files may remain: {case_entries:?}"
+            "zero staging dirs may remain: {case_non_lock_entries:?}"
         );
-        assert!(case_entries[0].eq_ignore_ascii_case("caseworld"));
+        assert!(case_non_lock_entries[0].eq_ignore_ascii_case("caseworld"));
 
         let (case_winner_path, case_winner_seed) = &case_winners[0];
         let case_storage =
@@ -1371,16 +1405,19 @@ mod tests {
         assert_eq!(case_storage.meta().seed, *case_winner_seed);
         case_storage.flush_and_shutdown().unwrap();
 
-        // 6. 模拟崩溃/异常退出的遗留空锁文件 `.creating-alpha.lock`：
-        //    OS 文件锁在进程退出时自动释放，遗留锁文件绝不可永久阻塞后续创建同名世界，且完成后自动清理。
+        // 6. 模拟崩溃/异常退出遗留的 `.creating.lock`：
+        //    OS 文件锁在进程退出时自动释放，已存在的未加锁 `.creating.lock` 绝不阻塞后续创建世界，
+        //    且始终被 list_worlds 忽略、被 delete_world_dir 拒绝。
         let stale_lock_root = TempSavesDir::new("stale_lock_recovery");
-        let stale_lock = stale_lock_root.0.join(".creating-alpha.lock");
+        let stale_lock = stale_lock_root.0.join(CREATION_LOCK_FILE);
         fs::write(&stale_lock, b"").unwrap();
         assert!(stale_lock.is_file());
         let alpha_dir = create_world_dir(&stale_lock_root.0, "Alpha", 4242, reg)
-            .expect("stale unlocked .creating-alpha.lock must never block creating Alpha");
+            .expect("pre-existing unlocked .creating.lock must never block creating Alpha");
         assert_eq!(alpha_dir, stale_lock_root.0.join("Alpha"));
-        assert!(!stale_lock.exists(), "lock file should be cleaned on drop");
+        assert!(stale_lock.is_file(), ".creating.lock stays never-unlinked");
+        assert_eq!(list_worlds(&stale_lock_root.0).len(), 1);
+        assert!(delete_world_dir(&stale_lock_root.0, CREATION_LOCK_FILE).is_err());
         let alpha_storage = WorldStorage::open_existing(&alpha_dir).expect("open Alpha");
         assert_eq!(alpha_storage.meta().seed, 4242);
         alpha_storage.flush_and_shutdown().unwrap();
