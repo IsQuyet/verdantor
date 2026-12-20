@@ -4839,7 +4839,13 @@ mod tests {
                 caves: false,
                 ..TerrainConfig::default()
             });
-            let storage = Arc::new(WorldStorage::open(&dir.0, generator.config().seed).unwrap());
+            let storage = Arc::new(
+                WorldStorage::create_new(
+                    &dir.0,
+                    world::WorldMeta::with_seed(generator.config().seed),
+                )
+                .unwrap(),
+            );
             let mut seed_chunk = generator.generate_chunk(target_c0);
             let lp = voxel::LocalPos::from_world_voxel(2 * 32 + 4, 2 * 32 + 4, 4);
             let mut editor = seed_chunk.edit();

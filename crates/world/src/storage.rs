@@ -554,35 +554,6 @@ impl WorldStorage {
         Self::spawn_with_db(dir, db_path, db, meta, instance_id, known_coords)
     }
 
-    /// 打开已有世界目录，或在完全空白的新目录中初始化世界存储（便捷测试入口）。
-    ///
-    /// - 若目录内已存在 `world.meta`、`player.toml` 或 `chunks.log` 等世界文件但缺失 `world.redb`，
-    ///   同样直接返回错误，绝不静默新建空库；
-    /// - 业务路径应显式调用 [`Self::create_new`] 或 [`Self::open_existing`]。
-    pub fn open(dir: impl AsRef<Path>, default_seed: u64) -> io::Result<Self> {
-        let dir = dir.as_ref();
-        let db_path = dir.join(REDB_FILE);
-        match fs::symlink_metadata(&db_path) {
-            Ok(_) => Self::open_existing(dir),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                if fs::symlink_metadata(dir.join(LEGACY_LOG_FILE)).is_ok() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "unsupported legacy chunks.log save format",
-                    ));
-                }
-                if has_existing_world_files(dir)? {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "missing world.redb in existing world directory",
-                    ));
-                }
-                Self::create_new(dir, WorldMeta::with_seed(default_seed))
-            }
-            Err(err) => Err(err),
-        }
-    }
-
     #[cfg(test)]
     fn create_with_backend<B: StorageBackend>(
         dir: &Path,
@@ -3315,13 +3286,6 @@ mod tests {
             player_bytes
         );
         assert!(tmp_sentinel.exists(), "拒开前不得清理 world.meta.tmp");
-
-        // 即使通过便捷入口 open()，已有世界目录缺失 world.redb 时同样不得静默建空库。
-        let open_err = WorldStorage::open(&dir.path, 999)
-            .err()
-            .expect("open must not recreate missing world.redb in existing world dir");
-        assert_eq!(open_err.kind(), io::ErrorKind::NotFound);
-        assert!(!dir.path.join(REDB_FILE).exists());
 
         // 空目录直接调用 open_existing 也必须报错且不创建任何文件。
         let empty = TempWorldDir::new("missing_redb_empty");

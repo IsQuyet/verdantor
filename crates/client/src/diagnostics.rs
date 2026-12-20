@@ -5183,7 +5183,8 @@ mod tests {
 
         // 同目录下真实 WorldStorage 存档保存与刷新必须 100% 正常。
         let world_dir = dir_fail.join("world-save-check");
-        let storage = world::WorldStorage::open(&world_dir, 42).expect("open world storage");
+        let storage = world::WorldStorage::create_new(&world_dir, world::WorldMeta::with_seed(42))
+            .expect("create world storage");
         let meta = storage.meta();
         storage.save_meta(meta).expect("save world.meta unaffected");
         storage.flush().expect("flush world storage unaffected");

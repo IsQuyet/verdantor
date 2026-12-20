@@ -6246,7 +6246,13 @@ mod tests {
         let sky_coord = ChunkCoord::new(0, 20, 0); // y ∈ [320m, 336m)，严格位于程序化纯空天且超出 active desired 根界
         assert!(generator.is_chunk_uniform_sky(sky_coord));
 
-        let storage = Arc::new(WorldStorage::open(&dir.0, TerrainConfig::default().seed).unwrap());
+        let storage = Arc::new(
+            WorldStorage::create_new(
+                &dir.0,
+                world::WorldMeta::with_seed(TerrainConfig::default().seed),
+            )
+            .unwrap(),
+        );
         let mut editor = generator.generate_chunk(sky_coord).edit();
         let local = LocalPos::new(4, 4, 4).unwrap();
         editor.set_block(local.index(), BlockId(1));

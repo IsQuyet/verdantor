@@ -4159,7 +4159,10 @@ mod tests {
         std::fs::create_dir_all(&dir.0).unwrap();
 
         let generator = TerrainGenerator::new(TerrainConfig::default());
-        let storage = Arc::new(WorldStorage::open(&dir.0, generator.config().seed).unwrap());
+        let storage = Arc::new(
+            WorldStorage::create_new(&dir.0, crate::WorldMeta::with_seed(generator.config().seed))
+                .unwrap(),
+        );
         let mut streamer = WorldStreamer::with_storage(
             generator,
             StreamerConfig {
@@ -4212,7 +4215,7 @@ mod tests {
         handle.join().unwrap();
         drop(storage);
 
-        let reopened = WorldStorage::open(&dir.0, 0).unwrap();
+        let reopened = WorldStorage::open_existing(&dir.0).unwrap();
         assert_eq!(reopened.saved_chunk_count(), 0);
         reopened.flush_and_shutdown().unwrap();
     }
@@ -4245,7 +4248,11 @@ mod tests {
             .unwrap();
 
         {
-            let storage = WorldStorage::open(&dir.0, generator.config().seed).unwrap();
+            let storage = WorldStorage::create_new(
+                &dir.0,
+                crate::WorldMeta::with_seed(generator.config().seed),
+            )
+            .unwrap();
             let c = Arc::new(generator.generate_chunk(bad_coord));
             storage.mark_dirty(bad_coord, c);
             storage.flush_and_shutdown().unwrap();
@@ -4256,7 +4263,7 @@ mod tests {
             b"VDCK_CORRUPT_IN_STREAMER",
         );
 
-        let storage = Arc::new(WorldStorage::open(&dir.0, 0).unwrap());
+        let storage = Arc::new(WorldStorage::open_existing(&dir.0).unwrap());
         let mut streamer = WorldStreamer::with_storage(generator, m1_config(16, 0), storage);
         streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
         let mut ev = Vec::new();
@@ -4322,7 +4329,10 @@ mod tests {
         std::fs::create_dir_all(&dir.0).unwrap();
 
         let generator = TerrainGenerator::new(TerrainConfig::default());
-        let storage = Arc::new(WorldStorage::open(&dir.0, generator.config().seed).unwrap());
+        let storage = Arc::new(
+            WorldStorage::create_new(&dir.0, crate::WorldMeta::with_seed(generator.config().seed))
+                .unwrap(),
+        );
         let mut streamer = WorldStreamer::with_storage(
             generator,
             StreamerConfig {
@@ -4401,7 +4411,11 @@ mod tests {
             .block_id_by_name("core:brick")
             .unwrap();
         {
-            let storage = WorldStorage::open(&dir.0, generator.config().seed).unwrap();
+            let storage = WorldStorage::create_new(
+                &dir.0,
+                crate::WorldMeta::with_seed(generator.config().seed),
+            )
+            .unwrap();
             storage.mark_dirty(bad_coord, Arc::new(generator.generate_chunk(bad_coord)));
             storage.flush_and_shutdown().unwrap();
         }
@@ -4411,7 +4425,7 @@ mod tests {
             b"VDCK_DISTANT_LOD_FAULT",
         );
 
-        let storage = Arc::new(WorldStorage::open(&dir.0, 0).unwrap());
+        let storage = Arc::new(WorldStorage::open_existing(&dir.0).unwrap());
         let mut streamer = WorldStreamer::with_storage(
             generator,
             StreamerConfig {
@@ -4485,7 +4499,11 @@ mod tests {
             .block_id_by_name("core:brick")
             .unwrap();
         {
-            let storage = WorldStorage::open(&dir.0, generator.config().seed).unwrap();
+            let storage = WorldStorage::create_new(
+                &dir.0,
+                crate::WorldMeta::with_seed(generator.config().seed),
+            )
+            .unwrap();
             storage.mark_dirty(bad_coord, Arc::new(generator.generate_chunk(bad_coord)));
             storage.flush_and_shutdown().unwrap();
         }
@@ -4495,7 +4513,7 @@ mod tests {
             b"VDCK_SYNC_PREEMPT_FAULT",
         );
 
-        let storage = Arc::new(WorldStorage::open(&dir.0, 0).unwrap());
+        let storage = Arc::new(WorldStorage::open_existing(&dir.0).unwrap());
         let mut streamer = WorldStreamer::with_storage(generator, m1_config(1, 0), storage);
         streamer.update_focus(good_coord, 1);
         streamer.pending_gen.clear();

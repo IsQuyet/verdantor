@@ -1196,7 +1196,10 @@ mod tests {
         };
 
         let (tower_chunk, tower_base_v, pit_center_m) = {
-            let storage = Arc::new(WorldStorage::open(&dir.path, seed).expect("open storage"));
+            let storage = Arc::new(
+                WorldStorage::create_new(&dir.path, crate::WorldMeta::with_seed(seed))
+                    .expect("create storage"),
+            );
             let mut streamer = WorldStreamer::with_storage(generator, cfg, Arc::clone(&storage));
             let mut events = Vec::new();
             streamer.update_focus(ChunkCoord::new(0, 0, 0), 2);
@@ -1268,7 +1271,7 @@ mod tests {
         };
 
         // 3. 冷重启新建 WorldStorage & WorldStreamer，从未踏入 L0 范围直接加载远景 L1/L2。
-        let storage2 = Arc::new(WorldStorage::open(&dir.path, seed).expect("reopen storage"));
+        let storage2 = Arc::new(WorldStorage::open_existing(&dir.path).expect("reopen storage"));
         assert!(!storage2.dirty_coords().is_empty());
         let mut streamer2 = WorldStreamer::with_storage(generator, cfg, storage2);
 
