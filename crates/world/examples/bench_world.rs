@@ -6,7 +6,7 @@ use mesher::{
 use voxel::{BlockId, CHUNK_VOLUME, ChunkCoord, ChunkData, ChunkIndex, NaturalId};
 use world::{
     BLOCK_AIR, CharacterInput, CharacterState, ChunkCollider, ContentRegistry, LOD_LEVEL_COUNT,
-    LodCoord, StreamerConfig, TerrainConfig, TerrainGenerator, WorldEvent, WorldStorage,
+    LodCoord, StreamerConfig, TerrainConfig, TerrainGenerator, WorldEvent, WorldMeta, WorldStorage,
     WorldStreamer, WorldgenScratch, step_character,
 };
 
@@ -575,7 +575,8 @@ fn bench_m4_1(generator: &TerrainGenerator) {
 
     for t in 0..trials {
         let sub = temp.0.join(format!("trial_{t}"));
-        let storage = WorldStorage::open(&sub, generator.config().seed).unwrap();
+        let storage =
+            WorldStorage::create_new(&sub, WorldMeta::with_seed(generator.config().seed)).unwrap();
         let t_mark = Instant::now();
         for (coord, chunk) in &dirty_chunks {
             storage.mark_dirty(*coord, Arc::clone(chunk));
@@ -588,7 +589,7 @@ fn bench_m4_1(generator: &TerrainGenerator) {
         drop(storage);
 
         let t_scan = Instant::now();
-        let reopened = WorldStorage::open(&sub, 0).unwrap();
+        let reopened = WorldStorage::open_existing(&sub).unwrap();
         scan_100_times.push(t_scan.elapsed().as_secs_f64() * 1_000_000.0);
         log_bytes = reopened.stats().log_bytes;
         reopened.flush_and_shutdown().unwrap();
@@ -613,7 +614,7 @@ fn bench_m4_1(generator: &TerrainGenerator) {
 
     // 3. 单块磁盘读取 + CRC32 + 解码恢复耗时（与未修改块 O(1) miss 对比）。
     let read_dir = temp.0.join("trial_0");
-    let read_storage = Arc::new(WorldStorage::open(&read_dir, 0).unwrap());
+    let read_storage = Arc::new(WorldStorage::open_existing(&read_dir).unwrap());
     for i in 0..WARMUP {
         let (c, _) = &dirty_chunks[i % dirty_chunks.len()];
         black_box(read_storage.load_chunk(*c).unwrap());
@@ -634,7 +635,9 @@ fn bench_m4_1(generator: &TerrainGenerator) {
 
     // 4. 开启持久化后单格方块编辑与球形雕刻 CPU 中位耗时。
     let edit_dir = temp.0.join("live_edit");
-    let live_storage = Arc::new(WorldStorage::open(&edit_dir, generator.config().seed).unwrap());
+    let live_storage = Arc::new(
+        WorldStorage::create_new(&edit_dir, WorldMeta::with_seed(generator.config().seed)).unwrap(),
+    );
     let mut streamer = WorldStreamer::with_storage(
         *generator,
         StreamerConfig {

@@ -967,6 +967,7 @@ fn apply_title_action(
                         title.error = None;
                         if let Err(err) = load_world(&summary.path, menu, lifecycle, left_held) {
                             title.error = Some(err);
+                            title.refresh_worlds(&lifecycle.saves_root.0);
                         }
                     }
                     WorldHealth::Faulted { reason } => {
@@ -2564,6 +2565,7 @@ mod tests {
         let guard = TempSavesGuard::new("legacy_ui");
         let base_reg = Arc::clone(&BaseContentRegistry::default().0);
         let legacy_dir = world::create_world_dir(&guard.0, "legacy-v0", 99, &base_reg).unwrap();
+        fs::remove_file(legacy_dir.join("world.redb")).unwrap();
         fs::write(legacy_dir.join("chunks.log"), b"VDRC_LEGACY").unwrap();
 
         let (mut app, _) = setup_title_test_app(guard.0.clone());
@@ -2609,5 +2611,74 @@ mod tests {
         click_title(&mut app, TitleAction::ConfirmDelete);
         assert!(!legacy_dir.exists());
         assert!(app.world().resource::<TitleState>().worlds.is_empty());
+    }
+
+    #[test]
+    fn title_ui_rejects_world_missing_redb_even_if_deleted_after_listing_without_recreating_db() {
+        let guard = TempSavesGuard::new("missing_redb_ui");
+        let base_reg = Arc::clone(&BaseContentRegistry::default().0);
+        let world_dir = world::create_world_dir(&guard.0, "vanished-db", 77, &base_reg).unwrap();
+        world::save_player_profile(&world_dir, &world::PlayerProfile::default()).unwrap();
+
+        // 1. 选档前已缺失 world.redb：标题列表必须直接标为 Faulted 且禁止游玩。
+        let pre_missing =
+            world::create_world_dir(&guard.0, "already-missing", 88, &base_reg).unwrap();
+        world::save_player_profile(&pre_missing, &world::PlayerProfile::default()).unwrap();
+        fs::remove_file(pre_missing.join("world.redb")).unwrap();
+
+        let (mut app, _) = setup_title_test_app(guard.0.clone());
+        {
+            let worlds = &app.world().resource::<TitleState>().worlds;
+            let pre = worlds
+                .iter()
+                .find(|w| w.dir_name == "already-missing")
+                .expect("already-missing present");
+            assert!(!pre.is_healthy());
+            assert_eq!(pre.fault_reason(), Some("Missing world.redb"));
+            let live = worlds
+                .iter()
+                .find(|w| w.dir_name == "vanished-db")
+                .expect("vanished-db present");
+            assert!(live.is_healthy());
+        }
+
+        // 2. 列出后外部删除 world.redb 再点击 Play：必须留在标题页报错、刷新标为 Faulted、且绝不新建空 world.redb。
+        fs::remove_file(world_dir.join("world.redb")).unwrap();
+        let row_live = app
+            .world()
+            .resource::<TitleState>()
+            .worlds
+            .iter()
+            .position(|w| w.dir_name == "vanished-db")
+            .unwrap();
+        click_title(&mut app, TitleAction::PlayRow(row_live));
+
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Title
+        );
+        assert!(app.world().non_send::<StreamerHost>().streamer.is_none());
+        assert!(
+            app.world()
+                .resource::<TitleState>()
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("world.redb")),
+            "error={:?}",
+            app.world().resource::<TitleState>().error
+        );
+        assert!(
+            !world_dir.join("world.redb").exists(),
+            "点击播放缺失 world.redb 的世界绝不可静默新建空白 world.redb"
+        );
+        let refreshed = app
+            .world()
+            .resource::<TitleState>()
+            .worlds
+            .iter()
+            .find(|w| w.dir_name == "vanished-db")
+            .unwrap();
+        assert!(!refreshed.is_healthy());
+        assert_eq!(refreshed.fault_reason(), Some("Missing world.redb"));
     }
 }

@@ -29,12 +29,33 @@ const PERSIST_WARMUP_FRAMES: usize = 30;
 const PERSIST_EDIT_INTERVAL_FRAMES: usize = 6;
 const PERSIST_SCULPT_RADIUS_M: f32 = 1.5;
 
+pub(crate) fn create_world_storage(
+    dir: &Path,
+    seed: u64,
+    base_registry: &ContentRegistry,
+) -> Result<(Arc<WorldStorage>, WorldMeta, ContentRegistry), String> {
+    let mut meta = WorldMeta::with_seed(seed);
+    meta.natural_palette = base_registry.natural_palette().to_vec();
+    meta.block_palette = base_registry.block_palette().to_vec();
+    let storage = WorldStorage::create_new(dir, meta)
+        .map_err(|e| format!("Failed to create world directory '{}': {e}", dir.display()))?;
+    bind_storage_palette(storage, dir, base_registry)
+}
+
 pub(crate) fn open_world_storage(
     dir: &Path,
     base_registry: &ContentRegistry,
 ) -> Result<(Arc<WorldStorage>, WorldMeta, ContentRegistry), String> {
-    let storage = WorldStorage::open(dir, TerrainConfig::default().seed)
+    let storage = WorldStorage::open_existing(dir)
         .map_err(|e| format!("Failed to open world directory '{}': {e}", dir.display()))?;
+    bind_storage_palette(storage, dir, base_registry)
+}
+
+fn bind_storage_palette(
+    storage: WorldStorage,
+    dir: &Path,
+    base_registry: &ContentRegistry,
+) -> Result<(Arc<WorldStorage>, WorldMeta, ContentRegistry), String> {
     let mut meta = storage.meta();
     let bound = base_registry.bind_world_palette(&meta.natural_palette, &meta.block_palette)?;
     if meta.natural_palette != bound.natural_palette()
@@ -764,9 +785,9 @@ pub(crate) fn verify_persist_stage_b(
     expectation: &PersistExpectation,
 ) -> Result<(), String> {
     let t_open = Instant::now();
-    // 故意传入不同的默认 seed，确保恢复逻辑严格读取 world.meta 中保存的 seed。
+    // 阶段 B 严格走打开已有世界路径，从 world.redb 恢复权威世界元数据（含 seed 与调色板）。
     let storage = Arc::new(
-        WorldStorage::open(dir, expectation.meta.seed ^ 0xA5A5_5A5A_1234_5678)
+        WorldStorage::open_existing(dir)
             .map_err(|e| format!("Failed to reopen WorldStorage in stage B: {e}"))?,
     );
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
@@ -1050,7 +1071,8 @@ mod tests {
         let base_reg = ContentRegistry::builtin_core();
         let custom_meta = {
             let (storage, initial_meta, _) =
-                open_world_storage(dir.path(), base_reg).expect("open");
+                create_world_storage(dir.path(), TerrainConfig::default().seed, base_reg)
+                    .expect("create");
             let updated = WorldMeta {
                 format_version: 1,
                 seed: 0xDEAD_BEEF_CAFE_0001,
@@ -1091,7 +1113,8 @@ mod tests {
         let (brick_vox, wood_vox) = {
             let reg_v1 = ContentRegistry::load_from_dir(pack_dir.path()).expect("load v1");
             let (storage, meta, bound_v1) =
-                open_world_storage(world_dir.path(), &reg_v1).expect("open v1 world");
+                create_world_storage(world_dir.path(), TerrainConfig::default().seed, &reg_v1)
+                    .expect("create v1 world");
             let brick_id = bound_v1.block_id_by_name("core:brick").unwrap();
             let wood_id = bound_v1.block_id_by_name("core:wood").unwrap();
             assert_eq!(brick_id, BlockId(5));
@@ -1297,7 +1320,9 @@ uv_scale = 1.0
         let world_dir = TempWorldDir::prepare().expect("temp world dir");
         let base_reg = ContentRegistry::builtin_core();
         let brick = base_reg.block_id_by_name("core:brick").unwrap();
-        let (storage, meta, bound) = open_world_storage(world_dir.path(), base_reg).expect("open");
+        let (storage, meta, bound) =
+            create_world_storage(world_dir.path(), TerrainConfig::default().seed, base_reg)
+                .expect("create");
         let generator = TerrainGenerator::from_registry(
             TerrainConfig {
                 seed: meta.seed,
@@ -1391,7 +1416,9 @@ uv_scale = 1.0
 
         let world_dir = TempWorldDir::prepare().expect("temp world dir");
         let base_reg = ContentRegistry::builtin_core();
-        let (storage, meta, bound) = open_world_storage(world_dir.path(), base_reg).expect("open");
+        let (storage, meta, bound) =
+            create_world_storage(world_dir.path(), TerrainConfig::default().seed, base_reg)
+                .expect("create");
         let generator = TerrainGenerator::from_registry(
             TerrainConfig {
                 seed: meta.seed,
@@ -1435,13 +1462,15 @@ uv_scale = 1.0
     }
 
     #[test]
-    fn open_world_storage_rejects_corrupted_redb_and_legacy_log_without_truncating() {
+    fn open_world_storage_rejects_corrupted_redb_legacy_log_and_missing_redb_without_truncating() {
         let base_reg = ContentRegistry::builtin_core();
 
         // 1. 损坏的 world.redb 必须报错且原文件字节保持不变。
         let corrupt_dir = TempWorldDir::prepare().expect("temp corrupt dir");
         {
-            let (storage, _, _) = open_world_storage(corrupt_dir.path(), base_reg).expect("open");
+            let (storage, _, _) =
+                create_world_storage(corrupt_dir.path(), TerrainConfig::default().seed, base_reg)
+                    .expect("create");
             storage.flush_and_shutdown().expect("shutdown");
         }
         let redb_path = corrupt_dir.path().join("world.redb");
@@ -1456,6 +1485,7 @@ uv_scale = 1.0
         let legacy_dir = TempWorldDir::prepare().expect("temp legacy dir");
         world::create_world_dir(legacy_dir.path(), "legacy-save", 77, base_reg).unwrap();
         let world_sub = legacy_dir.path().join("legacy-save");
+        fs::remove_file(world_sub.join("world.redb")).unwrap();
         let legacy_bytes = b"VDRC_OLD_FORMAT".to_vec();
         fs::write(world_sub.join("chunks.log"), &legacy_bytes).unwrap();
         assert!(open_world_storage(&world_sub, base_reg).is_err());
@@ -1463,6 +1493,40 @@ uv_scale = 1.0
         assert_eq!(
             fs::read(world_sub.join("chunks.log")).unwrap(),
             legacy_bytes
+        );
+
+        // 3. 完整 world.meta + player.toml 但缺失 world.redb：必须判为 Faulted、拒开报错、且绝不新建空 world.redb。
+        let missing_dir = TempWorldDir::prepare().expect("temp missing redb dir");
+        let missing_world =
+            world::create_world_dir(missing_dir.path(), "missing-redb", 88, base_reg).unwrap();
+        save_player_profile(&missing_world, &PlayerProfile::default()).unwrap();
+        let meta_before = fs::read(missing_world.join("world.meta")).unwrap();
+        let player_before = fs::read(missing_world.join("player.toml")).unwrap();
+        fs::remove_file(missing_world.join("world.redb")).unwrap();
+
+        let listed = world::list_worlds(missing_dir.path());
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].is_healthy());
+        assert_eq!(listed[0].fault_reason(), Some("Missing world.redb"));
+
+        let err = open_world_storage(&missing_world, base_reg)
+            .err()
+            .expect("open_world_storage must reject missing world.redb");
+        assert!(
+            err.contains("world.redb"),
+            "error must clearly mention missing world.redb: {err}"
+        );
+        assert!(
+            !missing_world.join("world.redb").exists(),
+            "open_world_storage 拒开后绝不可在磁盘创建新的 world.redb"
+        );
+        assert_eq!(
+            fs::read(missing_world.join("world.meta")).unwrap(),
+            meta_before
+        );
+        assert_eq!(
+            fs::read(missing_world.join("player.toml")).unwrap(),
+            player_before
         );
     }
 }

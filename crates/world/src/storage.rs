@@ -11,18 +11,29 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+use redb::StorageBackend;
 use redb::{
     CompactionMode, Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable,
-    ReadableTableMetadata, StorageBackend, TableDefinition,
+    ReadableTableMetadata, TableDefinition,
 };
 use voxel::{ChunkCoord, ChunkData};
 
 use crate::worldgen::TerrainConfig;
 
-const META_FILE: &str = "world.meta";
+pub(crate) const META_FILE: &str = "world.meta";
 const META_TMP_FILE: &str = "world.meta.tmp";
-const REDB_FILE: &str = "world.redb";
-const LEGACY_LOG_FILE: &str = "chunks.log";
+pub(crate) const REDB_FILE: &str = "world.redb";
+pub(crate) const LEGACY_LOG_FILE: &str = "chunks.log";
+pub(crate) const WORLD_ARTIFACT_FILES: [&str; 7] = [
+    META_TMP_FILE,
+    LEGACY_LOG_FILE,
+    "chunks.log.tmp",
+    "player.toml",
+    "player.toml.tmp",
+    REDB_FILE,
+    "world.redb.tmp",
+];
 
 const META_MAGIC: &[u8; 4] = b"VDMT";
 const PALETTE_MAGIC: &[u8; 4] = b"VDPL";
@@ -399,86 +410,174 @@ pub struct WorldStorage {
 }
 
 impl WorldStorage {
-    /// 打开或初始化世界存储目录（`world.redb` + 旁侧 `world.meta`）。
+    /// 在全新世界目录中初始化 `world.redb` 与旁侧 `world.meta`。
     ///
-    /// - 遇到无 `world.redb` 的旧版 `chunks.log` 目录直接返回错误，绝不静默覆盖或迁移；
-    /// - 遇到空/损坏/缺表的 `world.redb` 直接返回错误，绝不静默截断、补表或重建；
-    /// - 拒开检查完成前绝不修改或清理目录内任何文件。
-    pub fn open(dir: impl AsRef<Path>, default_seed: u64) -> io::Result<Self> {
-        Self::open_with_backend::<redb::backends::InMemoryBackend>(dir.as_ref(), default_seed, None)
-    }
-
-    fn open_with_backend<B: StorageBackend>(
-        dir: &Path,
-        default_seed: u64,
-        custom_backend: Option<B>,
-    ) -> io::Result<Self> {
-        let dir = dir.to_path_buf();
-        let meta_path = dir.join(META_FILE);
+    /// - 若目录内已存在 `world.redb`、`world.meta`、`player.toml` 或旧版 `chunks.log` 等世界文件，
+    ///   直接返回错误，绝不覆盖已有存档；
+    /// - 初始化任一步失败时先释放数据库句柄并清理本次创建的临时/库文件，避免残留半成品。
+    pub fn create_new(dir: impl AsRef<Path>, meta: WorldMeta) -> io::Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
         let db_path = dir.join(REDB_FILE);
         let legacy_log_path = dir.join(LEGACY_LOG_FILE);
 
-        let db_exists = if custom_backend.is_some() {
-            false
-        } else {
-            match fs::symlink_metadata(&db_path) {
-                Ok(fs_meta) => {
-                    if !fs_meta.is_file() || fs_meta.len() == 0 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "corrupted or empty world.redb",
-                        ));
-                    }
-                    true
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    if fs::symlink_metadata(&legacy_log_path).is_ok() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "unsupported legacy chunks.log save format",
-                        ));
-                    }
-                    false
-                }
-                Err(err) => return Err(err),
+        let encoded = meta.encode()?;
+
+        match fs::symlink_metadata(&db_path) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "world.redb already exists in world directory",
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        match fs::symlink_metadata(&legacy_log_path) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unsupported legacy chunks.log save format",
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        if has_existing_world_files(&dir)? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "existing world files present in target directory",
+            ));
+        }
+
+        fs::create_dir_all(&dir)?;
+        let db = redb::Builder::new()
+            .set_cache_size(REDB_CACHE_BYTES)
+            .create(&db_path)
+            .map_err(|e| redb_err_to_io(e.into()))?;
+
+        let instance_id = match init_new_db_state(&dir, &db, &encoded) {
+            Ok(id) => id,
+            Err(err) => {
+                drop(db);
+                cleanup_failed_create_files(&dir, &db_path);
+                return Err(err);
             }
         };
 
-        let (db, meta, world_instance_id, known_coords) = if let Some(backend) = custom_backend {
-            fs::create_dir_all(&dir)?;
-            let db = redb::Builder::new()
-                .set_cache_size(REDB_CACHE_BYTES)
-                .create_with_backend(backend)
-                .map_err(|e| redb_err_to_io(e.into()))?;
-            let sidecar_meta = match fs::symlink_metadata(&meta_path) {
-                Ok(_) => Some(Self::read_meta(&dir)?),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-                Err(err) => return Err(err),
-            };
-            let (meta, instance_id, known_coords) =
-                init_new_db_state(&dir, &db, sidecar_meta, default_seed)?;
-            (db, meta, instance_id, known_coords)
-        } else if db_exists {
-            let db = open_validated_existing_db(&db_path, None)?;
-            let (meta, instance_id, known_coords) = load_existing_db_state(&dir, &db)?;
-            (db, meta, instance_id, known_coords)
-        } else {
-            fs::create_dir_all(&dir)?;
-            let sidecar_meta = match fs::symlink_metadata(&meta_path) {
-                Ok(_) => Some(Self::read_meta(&dir)?),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-                Err(err) => return Err(err),
-            };
-            let db = redb::Builder::new()
-                .set_cache_size(REDB_CACHE_BYTES)
-                .create(&db_path)
-                .map_err(|e| redb_err_to_io(e.into()))?;
-            let (meta, instance_id, known_coords) =
-                init_new_db_state(&dir, &db, sidecar_meta, default_seed)?;
-            (db, meta, instance_id, known_coords)
-        };
-
         cleanup_stale_tmp(&dir);
+        match Self::spawn_with_db(
+            dir.clone(),
+            db_path.clone(),
+            db,
+            meta,
+            instance_id,
+            HashSet::new(),
+        ) {
+            Ok(storage) => Ok(storage),
+            Err(err) => {
+                cleanup_failed_create_files(&dir, &db_path);
+                Err(err)
+            }
+        }
+    }
+
+    /// 打开已有世界存储目录（要求存在有效 `world.redb`，绝不静默新建空库）。
+    ///
+    /// - 缺失 `world.redb` 时直接返回明确错误（若存在旧版 `chunks.log` 返回 `InvalidData`，否则返回 `NotFound`），
+    ///   绝不创建新的 `world.redb`；
+    /// - 遇到空/损坏/缺表的 `world.redb` 直接返回错误，绝不静默截断、补表或重建；
+    /// - 拒开检查完成前绝不修改或清理目录内任何文件。
+    pub fn open_existing(dir: impl AsRef<Path>) -> io::Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        let db_path = dir.join(REDB_FILE);
+        let legacy_log_path = dir.join(LEGACY_LOG_FILE);
+
+        match fs::symlink_metadata(&db_path) {
+            Ok(fs_meta) => {
+                if !fs_meta.is_file() || fs_meta.len() == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "corrupted or empty world.redb",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if fs::symlink_metadata(&legacy_log_path).is_ok() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unsupported legacy chunks.log save format",
+                    ));
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "missing world.redb in existing world directory",
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+
+        let db = open_validated_existing_db(&db_path, None)?;
+        let (meta, instance_id, known_coords) = load_existing_db_state(&dir, &db)?;
+        cleanup_stale_tmp(&dir);
+        Self::spawn_with_db(dir, db_path, db, meta, instance_id, known_coords)
+    }
+
+    /// 打开已有世界目录，或在完全空白的新目录中初始化世界存储（便捷测试入口）。
+    ///
+    /// - 若目录内已存在 `world.meta`、`player.toml` 或 `chunks.log` 等世界文件但缺失 `world.redb`，
+    ///   同样直接返回错误，绝不静默新建空库；
+    /// - 业务路径应显式调用 [`Self::create_new`] 或 [`Self::open_existing`]。
+    pub fn open(dir: impl AsRef<Path>, default_seed: u64) -> io::Result<Self> {
+        let dir = dir.as_ref();
+        let db_path = dir.join(REDB_FILE);
+        match fs::symlink_metadata(&db_path) {
+            Ok(_) => Self::open_existing(dir),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if fs::symlink_metadata(dir.join(LEGACY_LOG_FILE)).is_ok() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unsupported legacy chunks.log save format",
+                    ));
+                }
+                if has_existing_world_files(dir)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "missing world.redb in existing world directory",
+                    ));
+                }
+                Self::create_new(dir, WorldMeta::with_seed(default_seed))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[cfg(test)]
+    fn create_with_backend<B: StorageBackend>(
+        dir: &Path,
+        meta: WorldMeta,
+        backend: B,
+    ) -> io::Result<Self> {
+        let dir = dir.to_path_buf();
+        let db_path = dir.join(REDB_FILE);
+        let encoded = meta.encode()?;
+        fs::create_dir_all(&dir)?;
+        let db = redb::Builder::new()
+            .set_cache_size(REDB_CACHE_BYTES)
+            .create_with_backend(backend)
+            .map_err(|e| redb_err_to_io(e.into()))?;
+        let instance_id = init_new_db_state(&dir, &db, &encoded)?;
+        cleanup_stale_tmp(&dir);
+        Self::spawn_with_db(dir, db_path, db, meta, instance_id, HashSet::new())
+    }
+
+    fn spawn_with_db(
+        dir: PathBuf,
+        db_path: PathBuf,
+        db: Database,
+        meta: WorldMeta,
+        world_instance_id: [u8; 16],
+        known_coords: HashSet<ChunkCoord>,
+    ) -> io::Result<Self> {
         let db_bytes = fs::metadata(&db_path).map_or(0, |m| m.len());
 
         let disk_state = DiskState {
@@ -557,10 +656,6 @@ impl WorldStorage {
     pub fn read_meta(dir: impl AsRef<Path>) -> io::Result<WorldMeta> {
         let bytes = fs::read(dir.as_ref().join(META_FILE))?;
         WorldMeta::decode(&bytes)
-    }
-
-    pub(crate) fn write_initial_meta(dir: &Path, meta: &WorldMeta) -> io::Result<()> {
-        write_meta_atomic(dir, meta)
     }
 
     /// 先准备临时旁文件再提交 `world.redb` 权威元数据表，成功后再原子替换旁侧 `world.meta`。
@@ -1260,30 +1355,32 @@ fn load_existing_db_state(
     Ok((db_meta, instance_id, known_coords))
 }
 
-fn init_new_db_state(
-    dir: &Path,
-    db: &Database,
-    sidecar_meta: Option<WorldMeta>,
-    default_seed: u64,
-) -> io::Result<(WorldMeta, [u8; 16], HashSet<ChunkCoord>)> {
-    let meta = match sidecar_meta {
-        Some(sidecar) => sidecar,
-        None => {
-            let initial = WorldMeta::with_seed(default_seed);
-            write_meta_atomic(dir, &initial)?;
-            initial
+fn has_existing_world_files(dir: &Path) -> io::Result<bool> {
+    for name in std::iter::once(META_FILE).chain(WORLD_ARTIFACT_FILES) {
+        match fs::symlink_metadata(dir.join(name)) {
+            Ok(_) => return Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
-    };
+    }
+    Ok(false)
+}
 
+fn cleanup_failed_create_files(dir: &Path, db_path: &Path) {
+    let _ = fs::remove_file(db_path);
+    let _ = fs::remove_file(dir.join(META_FILE));
+    let _ = fs::remove_file(dir.join(META_TMP_FILE));
+}
+
+fn init_new_db_state(dir: &Path, db: &Database, encoded_meta: &[u8]) -> io::Result<[u8; 16]> {
     let instance_id = generate_world_instance_id();
-    let encoded = meta.encode()?;
     let write_txn = db.begin_write().map_err(|e| redb_err_to_io(e.into()))?;
     {
         let mut meta_table = write_txn
             .open_table(META_TABLE)
             .map_err(|e| redb_err_to_io(e.into()))?;
         meta_table
-            .insert(META_RECORD_KEY, encoded.as_slice())
+            .insert(META_RECORD_KEY, encoded_meta)
             .map_err(|e| redb_err_to_io(e.into()))?;
         meta_table
             .insert(WORLD_INSTANCE_ID_KEY, instance_id.as_slice())
@@ -1293,8 +1390,8 @@ fn init_new_db_state(
             .map_err(|e| redb_err_to_io(e.into()))?;
     }
     write_txn.commit().map_err(|e| redb_err_to_io(e.into()))?;
-
-    Ok((meta, instance_id, HashSet::new()))
+    write_atomic_bytes(dir, META_TMP_FILE, META_FILE, encoded_meta)?;
+    Ok(instance_id)
 }
 
 fn write_db_meta(db: &Database, encoded: &[u8]) -> Result<(), redb::Error> {
@@ -1958,7 +2055,8 @@ mod tests {
     fn world_meta_round_trip_and_defaults() {
         let dir = TempWorldDir::new("meta");
         let custom_seed = 0xDEAD_BEEF_CAFE_BABE;
-        let storage = WorldStorage::open(&dir.path, custom_seed).expect("open new world");
+        let storage = WorldStorage::create_new(&dir.path, WorldMeta::with_seed(custom_seed))
+            .expect("create new world");
         let initial = storage.meta();
         assert_eq!(initial.format_version, META_FORMAT_VERSION);
         assert_eq!(initial.seed, custom_seed);
@@ -1983,8 +2081,8 @@ mod tests {
             .expect("save updated meta");
         storage.flush_and_shutdown().expect("shutdown");
 
-        // 重开时即使传入不同默认 seed，也应优先沿用已持久化的 world.meta（含调色板）。
-        let reopened = WorldStorage::open(&dir.path, 0).expect("reopen world");
+        // 重开时直接从已有 world.redb 恢复完整 world.meta（含 seed 与调色板）。
+        let reopened = WorldStorage::open_existing(&dir.path).expect("reopen world");
         assert_eq!(reopened.meta(), updated);
         assert_eq!(WorldStorage::read_meta(&dir.path).unwrap(), updated);
 
@@ -2001,7 +2099,10 @@ mod tests {
         let generator = TerrainGenerator::new(TerrainConfig::default());
 
         let (edited_coords, snapshots, brick_voxel, carve_center, before_brick_dist, carved_dist) = {
-            let storage = Arc::new(WorldStorage::open(&dir.path, seed).expect("open storage"));
+            let storage = Arc::new(
+                WorldStorage::create_new(&dir.path, WorldMeta::with_seed(seed))
+                    .expect("create storage"),
+            );
             let mut streamer =
                 WorldStreamer::with_storage(generator, test_streamer_config(1), storage);
             streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
@@ -2084,7 +2185,7 @@ mod tests {
         };
 
         // 重新打开同一目录并流式重载。
-        let storage2 = Arc::new(WorldStorage::open(&dir.path, 0).expect("reopen storage"));
+        let storage2 = Arc::new(WorldStorage::open_existing(&dir.path).expect("reopen storage"));
         assert!(storage2.saved_chunk_count() >= 1);
         assert_eq!(storage2.pending_dirty_count(), 0);
 
@@ -2145,7 +2246,10 @@ mod tests {
     fn edits_survive_immediate_unload_and_reload_before_and_after_flush() {
         let dir = TempWorldDir::new("unload_reload");
         let generator = TerrainGenerator::new(TerrainConfig::default());
-        let storage = Arc::new(WorldStorage::open(&dir.path, generator.config().seed).unwrap());
+        let storage = Arc::new(
+            WorldStorage::create_new(&dir.path, WorldMeta::with_seed(generator.config().seed))
+                .unwrap(),
+        );
         let mut streamer =
             WorldStreamer::with_storage(generator, test_streamer_config(0), Arc::clone(&storage));
 
@@ -2210,7 +2314,11 @@ mod tests {
         // 1. 建立合法 world.redb 后注入 0 字节、截断与页内字节翻转损坏，必须明确报错且绝不截断/清空原文件。
         let dir_corrupt = TempWorldDir::new("corrupt_redb");
         {
-            let storage = WorldStorage::open(&dir_corrupt.path, generator.config().seed).unwrap();
+            let storage = WorldStorage::create_new(
+                &dir_corrupt.path,
+                WorldMeta::with_seed(generator.config().seed),
+            )
+            .unwrap();
             storage.mark_dirty(coord, Arc::clone(&chunk));
             storage.flush_and_shutdown().unwrap();
         }
@@ -2223,7 +2331,7 @@ mod tests {
         original_bytes[16] ^= 0xFF;
         fs::write(&db_path, &original_bytes).unwrap();
         let before_len = fs::metadata(&db_path).unwrap().len();
-        let err = WorldStorage::open(&dir_corrupt.path, 0)
+        let err = WorldStorage::open_existing(&dir_corrupt.path)
             .err()
             .expect("corrupted world.redb must fail open");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -2239,7 +2347,7 @@ mod tests {
             .expect("live chunk_diffs page present in world.redb");
         original_bytes[data_off + 1] ^= 0xFF;
         fs::write(&db_path, &original_bytes).unwrap();
-        let page_err = WorldStorage::open(&dir_corrupt.path, 0)
+        let page_err = WorldStorage::open_existing(&dir_corrupt.path)
             .err()
             .expect("corrupted B-Tree page in world.redb must fail open");
         assert_eq!(page_err.kind(), io::ErrorKind::InvalidData);
@@ -2248,12 +2356,12 @@ mod tests {
         // 1b. 截断为非空垃圾前缀，绝不静默截断或覆盖重建。
         let truncated = b"GARBAGE_CORRUPTED_REDB_PREFIX".to_vec();
         fs::write(&db_path, &truncated).unwrap();
-        assert!(WorldStorage::open(&dir_corrupt.path, 0).is_err());
+        assert!(WorldStorage::open_existing(&dir_corrupt.path).is_err());
         assert_eq!(fs::read(&db_path).unwrap(), truncated);
 
         // 1c. 0 字节损坏文件，绝不静默重建空库。
         fs::write(&db_path, b"").unwrap();
-        let empty_err = WorldStorage::open(&dir_corrupt.path, 0)
+        let empty_err = WorldStorage::open_existing(&dir_corrupt.path)
             .err()
             .expect("0-byte world.redb must fail open");
         assert_eq!(empty_err.kind(), io::ErrorKind::InvalidData);
@@ -2264,7 +2372,7 @@ mod tests {
         write_meta_atomic(&dir_legacy.path, &WorldMeta::with_seed(42)).unwrap();
         let legacy_bytes = b"VDRC_LEGACY_PAYLOAD".to_vec();
         fs::write(dir_legacy.path.join(LEGACY_LOG_FILE), &legacy_bytes).unwrap();
-        let legacy_err = WorldStorage::open(&dir_legacy.path, 0)
+        let legacy_err = WorldStorage::open_existing(&dir_legacy.path)
             .err()
             .expect("legacy chunks.log without world.redb must fail");
         assert_eq!(legacy_err.kind(), io::ErrorKind::InvalidData);
@@ -2286,7 +2394,9 @@ mod tests {
         let bad_chunk = Arc::new(generator.generate_chunk(bad_coord));
 
         {
-            let storage = WorldStorage::open(&dir.path, generator.config().seed).unwrap();
+            let storage =
+                WorldStorage::create_new(&dir.path, WorldMeta::with_seed(generator.config().seed))
+                    .unwrap();
             storage.mark_dirty(good_coord, Arc::clone(&good_chunk));
             storage.mark_dirty(bad_coord, Arc::clone(&bad_chunk));
             storage.flush_and_shutdown().unwrap();
@@ -2319,7 +2429,7 @@ mod tests {
 
         // 运行期读盘故障块必须报错、进入 Faulted 态、且后续编辑/mark_dirty 绝不覆写损坏记录。
         {
-            let storage = WorldStorage::open(&dir.path, 0).unwrap();
+            let storage = WorldStorage::open_existing(&dir.path).unwrap();
             assert!(storage.load_chunk(good_coord).unwrap().is_some());
             let err = storage
                 .load_chunk(bad_coord)
@@ -2357,7 +2467,9 @@ mod tests {
     fn multi_round_write_reopen_compact_and_inspect_roundtrip() {
         let dir = TempWorldDir::new("compact");
         let generator = TerrainGenerator::new(TerrainConfig::default());
-        let storage = WorldStorage::open(&dir.path, generator.config().seed).unwrap();
+        let storage =
+            WorldStorage::create_new(&dir.path, WorldMeta::with_seed(generator.config().seed))
+                .unwrap();
 
         let c1 = ChunkCoord::new(1, 0, -1);
         let c2 = ChunkCoord::new(0, 0, 0);
@@ -2394,7 +2506,7 @@ mod tests {
         assert_eq!(disk_inspect.valid_chunk_diffs, 2);
         assert!(disk_inspect.anomalies.is_empty());
 
-        let reopened = WorldStorage::open(&dir.path, 0).unwrap();
+        let reopened = WorldStorage::open_existing(&dir.path).unwrap();
         assert_eq!(reopened.saved_chunk_count(), 2);
         let loaded_c1 = reopened.load_chunk(c1).unwrap().unwrap();
         let loaded_c2 = reopened.load_chunk(c2).unwrap().unwrap();
@@ -2417,7 +2529,9 @@ mod tests {
         }
 
         {
-            let storage = WorldStorage::open(&dir.path, generator.config().seed).unwrap();
+            let storage =
+                WorldStorage::create_new(&dir.path, WorldMeta::with_seed(generator.config().seed))
+                    .unwrap();
             {
                 // Queue a pending chunk without notifying the writer so it stays pending
                 // deterministically until `shutdown_without_flush()` runs.
@@ -2435,7 +2549,7 @@ mod tests {
             // Subsequent Drop (`flush_and_shutdown`) must be a clean no-op.
         }
 
-        let reopened = WorldStorage::open(&dir.path, 0).unwrap();
+        let reopened = WorldStorage::open_existing(&dir.path).unwrap();
         assert_eq!(reopened.saved_chunk_count(), 0);
         assert!(reopened.load_chunk(coord).unwrap().is_none());
         reopened.flush_and_shutdown().unwrap();
@@ -2456,14 +2570,15 @@ mod tests {
             block_palette: vec![(1, "core:brick".to_owned())],
         };
         {
-            let storage = WorldStorage::open(&dir_auth.path, 1).unwrap();
+            let storage =
+                WorldStorage::create_new(&dir_auth.path, WorldMeta::with_seed(1)).unwrap();
             storage.save_meta(authoritative.clone()).unwrap();
             storage.flush_and_shutdown().unwrap();
         }
         // 写入过时旧副本覆盖旁侧 world.meta。
         write_meta_atomic(&dir_auth.path, &WorldMeta::with_seed(999)).unwrap();
         {
-            let reopened = WorldStorage::open(&dir_auth.path, 0).unwrap();
+            let reopened = WorldStorage::open_existing(&dir_auth.path).unwrap();
             assert_eq!(reopened.meta(), authoritative);
             assert_eq!(
                 WorldStorage::read_meta(&dir_auth.path).unwrap(),
@@ -2473,7 +2588,7 @@ mod tests {
         }
         // 损坏旁侧 world.meta 字节后重开，同样由权威 db_meta 自动修复旁侧文件。
         fs::write(dir_auth.path.join(META_FILE), b"TAMPERED_META").unwrap();
-        let reopened2 = WorldStorage::open(&dir_auth.path, 0).unwrap();
+        let reopened2 = WorldStorage::open_existing(&dir_auth.path).unwrap();
         assert_eq!(reopened2.meta(), authoritative);
         assert_eq!(
             WorldStorage::read_meta(&dir_auth.path).unwrap(),
@@ -2498,7 +2613,7 @@ mod tests {
         let tmp_sentinel = dir_foreign.path.join(META_TMP_FILE);
         fs::write(&tmp_sentinel, b"KEEP_TMP_ON_REJECT").unwrap();
         let foreign_bytes_before = fs::read(dir_foreign.path.join(REDB_FILE)).unwrap();
-        let foreign_err = WorldStorage::open(&dir_foreign.path, 0)
+        let foreign_err = WorldStorage::open_existing(&dir_foreign.path)
             .err()
             .expect("missing tables in world.redb must be rejected");
         assert_eq!(foreign_err.kind(), io::ErrorKind::InvalidData);
@@ -2521,7 +2636,7 @@ mod tests {
         fs::write(dir_legacy.path.join(LEGACY_LOG_FILE), b"VDRC").unwrap();
         let legacy_tmp = dir_legacy.path.join(META_TMP_FILE);
         fs::write(&legacy_tmp, b"KEEP_LEGACY_TMP").unwrap();
-        assert!(WorldStorage::open(&dir_legacy.path, 0).is_err());
+        assert!(WorldStorage::open_existing(&dir_legacy.path).is_err());
         assert!(
             legacy_tmp.exists(),
             "拒开旧版 chunks.log 前不得清理 world.meta.tmp"
@@ -2585,10 +2700,10 @@ mod tests {
             inner: redb::backends::FileBackend::new(meta_file),
             fail_writes: Arc::clone(&fail_meta),
         };
-        let storage_meta = WorldStorage::open_with_backend(
+        let storage_meta = WorldStorage::create_with_backend(
             &dir_meta.path,
-            generator.config().seed,
-            Some(meta_backend),
+            WorldMeta::with_seed(generator.config().seed),
+            meta_backend,
         )
         .unwrap();
 
@@ -2605,7 +2720,7 @@ mod tests {
         storage_meta.save_meta(new_meta.clone()).unwrap();
         storage_meta.flush_and_shutdown().unwrap();
 
-        let reopened_meta = WorldStorage::open(&dir_meta.path, 0).unwrap();
+        let reopened_meta = WorldStorage::open_existing(&dir_meta.path).unwrap();
         assert_eq!(reopened_meta.meta(), new_meta);
         assert_eq!(WorldStorage::read_meta(&dir_meta.path).unwrap(), new_meta);
         reopened_meta.flush_and_shutdown().unwrap();
@@ -2624,10 +2739,10 @@ mod tests {
             inner: redb::backends::FileBackend::new(flush_file),
             fail_writes: Arc::clone(&fail_flush),
         };
-        let storage_flush = WorldStorage::open_with_backend(
+        let storage_flush = WorldStorage::create_with_backend(
             &dir_flush.path,
-            generator.config().seed,
-            Some(flush_backend),
+            WorldMeta::with_seed(generator.config().seed),
+            flush_backend,
         )
         .unwrap();
 
@@ -2653,7 +2768,7 @@ mod tests {
         storage_flush.flush().unwrap();
         storage_flush.flush_and_shutdown().unwrap();
 
-        let reopened_flush = WorldStorage::open(&dir_flush.path, 0).unwrap();
+        let reopened_flush = WorldStorage::open_existing(&dir_flush.path).unwrap();
         assert!(reopened_flush.load_chunk(c_ok).unwrap().is_some());
         let loaded_retry = reopened_flush.load_chunk(c_retry).unwrap().unwrap();
         assert_eq!(
@@ -2673,7 +2788,9 @@ mod tests {
         let good_chunk = Arc::new(generator.generate_chunk(ChunkCoord::new(0, 0, 0)));
 
         {
-            let storage = WorldStorage::open(&dir.path, generator.config().seed).unwrap();
+            let storage =
+                WorldStorage::create_new(&dir.path, WorldMeta::with_seed(generator.config().seed))
+                    .unwrap();
             storage.mark_dirty(bad_coord, Arc::clone(&good_chunk));
             storage.flush_and_shutdown().unwrap();
         }
@@ -2682,7 +2799,7 @@ mod tests {
 
         // 重开后不先调用 load_chunk(bad_coord)，直接公开 mark_dirty 尝试覆写。
         {
-            let storage = WorldStorage::open(&dir.path, 0).unwrap();
+            let storage = WorldStorage::open_existing(&dir.path).unwrap();
             assert!(!storage.is_chunk_faulted(bad_coord));
             storage.mark_dirty(bad_coord, Arc::clone(&good_chunk));
             let flush_err = storage
@@ -2718,7 +2835,9 @@ mod tests {
         let generator = TerrainGenerator::new(TerrainConfig::default());
         let coords: Vec<ChunkCoord> = (0..32).map(|i| ChunkCoord::new(i % 8, 0, i / 8)).collect();
         {
-            let storage = WorldStorage::open(&dir.path, generator.config().seed).unwrap();
+            let storage =
+                WorldStorage::create_new(&dir.path, WorldMeta::with_seed(generator.config().seed))
+                    .unwrap();
             let batch: Vec<_> = coords
                 .iter()
                 .map(|&c| (c, Arc::new(generator.generate_chunk(c))))
@@ -2729,7 +2848,7 @@ mod tests {
 
         let mut samples_us = Vec::with_capacity(8);
         for (trial, &coord) in coords.iter().take(8).enumerate() {
-            let storage = WorldStorage::open(&dir.path, 0).unwrap();
+            let storage = WorldStorage::open_existing(&dir.path).unwrap();
             let t0 = Instant::now();
             let loaded = storage.load_chunk(coord).unwrap();
             let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
@@ -2760,7 +2879,9 @@ mod tests {
 
         let template = Arc::new(generator.generate_chunk(ChunkCoord::new(0, 0, 0)));
         {
-            let storage = WorldStorage::open(&dir.path, generator.config().seed).unwrap();
+            let storage =
+                WorldStorage::create_new(&dir.path, WorldMeta::with_seed(generator.config().seed))
+                    .unwrap();
             storage.mark_dirty_batch(&[
                 (known_bad, Arc::clone(&template)),
                 (unread_bad, Arc::clone(&template)),
@@ -2772,7 +2893,7 @@ mod tests {
         inject_corrupt_chunk_record_for_test(&dir.path, known_bad, &corrupt_known);
         inject_corrupt_chunk_record_for_test(&dir.path, unread_bad, &corrupt_unread);
 
-        let storage = WorldStorage::open(&dir.path, 0).unwrap();
+        let storage = WorldStorage::open_existing(&dir.path).unwrap();
         assert!(storage.load_chunk(known_bad).is_err());
 
         // 1. 混合 [好块 + 已知坏块]：mark_dirty_batch 整批拒绝，不拆单写入好块。
@@ -2846,7 +2967,9 @@ mod tests {
             inner: redb::backends::InMemoryBackend::new(),
             fail_writes: Arc::clone(&fail_writes),
         };
-        let storage = WorldStorage::open_with_backend(&dir.path, 42, Some(backend)).unwrap();
+        let storage =
+            WorldStorage::create_with_backend(&dir.path, WorldMeta::with_seed(42), backend)
+                .unwrap();
         let known_coord = ChunkCoord::new(0, 0, 0);
         let chunk =
             Arc::new(TerrainGenerator::new(TerrainConfig::default()).generate_chunk(known_coord));
@@ -2930,7 +3053,9 @@ mod tests {
         let chunk_d = make_edited(voxel::BlockId(41));
 
         {
-            let storage = WorldStorage::open(&dir.path, generator.config().seed).unwrap();
+            let storage =
+                WorldStorage::create_new(&dir.path, WorldMeta::with_seed(generator.config().seed))
+                    .unwrap();
             storage.mark_dirty_batch(&[
                 (coord_c_bad, Arc::new(template.clone())),
                 (coord_e_bad, Arc::new(template)),
@@ -2940,7 +3065,7 @@ mod tests {
         inject_corrupt_chunk_record_for_test(&dir.path, coord_c_bad, b"VDCK_FIFO_BAD_C");
         inject_corrupt_chunk_record_for_test(&dir.path, coord_e_bad, b"VDCK_FIFO_BAD_E");
 
-        let storage = WorldStorage::open(&dir.path, 0).unwrap();
+        let storage = WorldStorage::open_existing(&dir.path).unwrap();
         // 1. 先入正常批 [A, B1]，紧接着同一合并窗口入重叠坏批 [B2, 未读坏 C]：A 与 B1 完整落盘，B2 与 C 整批拒绝。
         storage.mark_dirty_batch(&[
             (coord_a, Arc::clone(&chunk_a)),
@@ -3018,7 +3143,8 @@ mod tests {
 
         // 创建同种子的另一份独立世界存档。
         {
-            let other = WorldStorage::open(&dir_other.path, SAME_SEED).unwrap();
+            let other =
+                WorldStorage::create_new(&dir_other.path, WorldMeta::with_seed(SAME_SEED)).unwrap();
             other.flush_and_shutdown().unwrap();
         }
 
@@ -3027,7 +3153,9 @@ mod tests {
             inner: redb::backends::InMemoryBackend::new(),
             fail_writes: Arc::clone(&fail_writes),
         };
-        let storage = WorldStorage::open_with_backend(&dir.path, SAME_SEED, Some(backend)).unwrap();
+        let storage =
+            WorldStorage::create_with_backend(&dir.path, WorldMeta::with_seed(SAME_SEED), backend)
+                .unwrap();
         let coord = ChunkCoord::new(0, 0, 0);
         let chunk = Arc::new(TerrainGenerator::new(TerrainConfig::default()).generate_chunk(coord));
         storage.mark_dirty(coord, chunk);
@@ -3063,5 +3191,108 @@ mod tests {
         );
         assert_eq!(fs::read(dir.path.join(REDB_FILE)).unwrap(), swapped_bytes);
         storage.shutdown_without_flush();
+    }
+
+    #[test]
+    fn open_existing_rejects_missing_redb_without_creating_blank_db() {
+        let dir = TempWorldDir::new("missing_redb_existing");
+        let meta = WorldMeta::with_seed(0x1234_5678_9ABC_DEF0);
+        {
+            let storage = WorldStorage::create_new(&dir.path, meta.clone()).unwrap();
+            storage.flush_and_shutdown().unwrap();
+        }
+        let player_bytes = b"play_mode = \"survival\"\n".to_vec();
+        fs::write(dir.path.join("player.toml"), &player_bytes).unwrap();
+        let meta_bytes_before = fs::read(dir.path.join(META_FILE)).unwrap();
+        let tmp_sentinel = dir.path.join(META_TMP_FILE);
+        fs::write(&tmp_sentinel, b"KEEP_TMP_ON_MISSING_REDB").unwrap();
+
+        // 模拟 world.redb 意外丢失，而 world.meta 与 player.toml 均完好。
+        fs::remove_file(dir.path.join(REDB_FILE)).unwrap();
+        assert!(!dir.path.join(REDB_FILE).exists());
+
+        let err = WorldStorage::open_existing(&dir.path)
+            .err()
+            .expect("open_existing must reject missing world.redb");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            err.to_string().contains("world.redb"),
+            "error should mention world.redb: {err}"
+        );
+        assert!(
+            !dir.path.join(REDB_FILE).exists(),
+            "open_existing 拒开后严禁在磁盘新建空白 world.redb"
+        );
+        assert_eq!(
+            fs::read(dir.path.join(META_FILE)).unwrap(),
+            meta_bytes_before
+        );
+        assert_eq!(
+            fs::read(dir.path.join("player.toml")).unwrap(),
+            player_bytes
+        );
+        assert!(tmp_sentinel.exists(), "拒开前不得清理 world.meta.tmp");
+
+        // 即使通过便捷入口 open()，已有世界目录缺失 world.redb 时同样不得静默建空库。
+        let open_err = WorldStorage::open(&dir.path, 999)
+            .err()
+            .expect("open must not recreate missing world.redb in existing world dir");
+        assert_eq!(open_err.kind(), io::ErrorKind::NotFound);
+        assert!(!dir.path.join(REDB_FILE).exists());
+
+        // 空目录直接调用 open_existing 也必须报错且不创建任何文件。
+        let empty = TempWorldDir::new("missing_redb_empty");
+        let empty_err = WorldStorage::open_existing(&empty.path)
+            .err()
+            .expect("open_existing must reject empty dir");
+        assert_eq!(empty_err.kind(), io::ErrorKind::NotFound);
+        assert!(!empty.path.join(REDB_FILE).exists());
+        assert!(!empty.path.join(META_FILE).exists());
+    }
+
+    #[test]
+    fn create_new_rejects_existing_world_and_cleans_up_on_init_failure() {
+        // 1. 已有完整世界目录禁止 create_new 覆盖。
+        let existing = TempWorldDir::new("create_new_existing");
+        {
+            let s = WorldStorage::create_new(&existing.path, WorldMeta::with_seed(11)).unwrap();
+            s.flush_and_shutdown().unwrap();
+        }
+        let redb_before = fs::read(existing.path.join(REDB_FILE)).unwrap();
+        let err = WorldStorage::create_new(&existing.path, WorldMeta::with_seed(22))
+            .err()
+            .expect("create_new must reject existing world.redb");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(existing.path.join(REDB_FILE)).unwrap(),
+            redb_before
+        );
+
+        // 2. 仅有 world.meta + player.toml（缺失 world.redb）的已有世界同样禁止 create_new 静默覆盖。
+        let broken_existing = TempWorldDir::new("create_new_broken_existing");
+        write_meta_atomic(&broken_existing.path, &WorldMeta::with_seed(33)).unwrap();
+        fs::write(
+            broken_existing.path.join("player.toml"),
+            b"play_mode = \"creative\"\n",
+        )
+        .unwrap();
+        let err2 = WorldStorage::create_new(&broken_existing.path, WorldMeta::with_seed(44))
+            .err()
+            .expect("create_new must reject directory with existing world.meta");
+        assert_eq!(err2.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!broken_existing.path.join(REDB_FILE).exists());
+
+        // 3. 无效 WorldMeta 必须在触盘前失败且不留 world.redb / world.meta。
+        let invalid_dir = TempWorldDir::new("create_new_invalid_meta");
+        let bad_meta = WorldMeta {
+            format_version: 99,
+            ..WorldMeta::default()
+        };
+        let err3 = WorldStorage::create_new(&invalid_dir.path, bad_meta)
+            .err()
+            .expect("create_new must reject invalid meta");
+        assert_eq!(err3.kind(), io::ErrorKind::InvalidInput);
+        assert!(!invalid_dir.path.join(REDB_FILE).exists());
+        assert!(!invalid_dir.path.join(META_FILE).exists());
     }
 }

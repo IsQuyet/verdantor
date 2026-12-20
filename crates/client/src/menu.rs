@@ -1867,7 +1867,9 @@ mod tests {
     use crate::editing::{CrosshairRoot, EditState, EditingPlugin};
     use crate::hud::HudPlugin;
     use crate::material::{SharedTerrainMaterial, TerrainMaterial};
-    use crate::persist::{PersistExitPlugin, TempWorldDir, open_world_storage};
+    use crate::persist::{
+        PersistExitPlugin, TempWorldDir, create_world_storage, open_world_storage,
+    };
     use crate::player::{MoveMode, PlayerPlugin, PlayerState};
     use crate::world_sync::{RenderTelemetry, SharedRenderTelemetry, StreamerHost, WorldSyncState};
 
@@ -2334,7 +2336,9 @@ mod tests {
         let base_reg = ContentRegistry::builtin_core();
         let brick = base_reg.block_id_by_name("core:brick").unwrap();
         {
-            let (storage, _, _) = open_world_storage(temp_dir.path(), base_reg).expect("open");
+            let (storage, _, _) =
+                create_world_storage(temp_dir.path(), TerrainConfig::default().seed, base_reg)
+                    .expect("create");
             let (mut app, _) = setup_interactive_test_app(PresentMode::AutoVsync, Some(storage));
 
             // 模拟修改位姿、行走模式与一块脏方块。

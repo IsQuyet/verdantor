@@ -55,7 +55,8 @@ use crate::material::TerrainPlugin;
 use crate::menu::{GameMode, MenuBgMode, MenuPlugin, PauseMenuState, interactive_winit_settings};
 use crate::pbr_atlas::DEFAULT_MAX_TEXTURE_SIZE;
 use crate::persist::{
-    PersistBenchPlugin, PersistExitPlugin, TempWorldDir, open_world_storage, verify_persist_stage_b,
+    PersistBenchPlugin, PersistExitPlugin, TempWorldDir, create_world_storage,
+    verify_persist_stage_b,
 };
 use crate::player::PlayerPlugin;
 use crate::player::PlayerState;
@@ -652,7 +653,11 @@ fn main() -> ExitCode {
     };
 
     let (storage, content) = match persist_temp_guard.as_ref() {
-        Some(guard) => match open_world_storage(guard.path(), &base_registry) {
+        Some(guard) => match create_world_storage(
+            guard.path(),
+            world::TerrainConfig::default().seed,
+            &base_registry,
+        ) {
             Ok((storage, _meta, bound)) => (Some(storage), Arc::new(bound)),
             Err(err) => {
                 eprintln!("{err}");

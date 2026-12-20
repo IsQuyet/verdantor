@@ -6,24 +6,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::content::ContentRegistry;
-use crate::storage::{WorldMeta, WorldStorage};
+use crate::storage::{
+    LEGACY_LOG_FILE, META_FILE as WORLD_META_FILE, REDB_FILE, WORLD_ARTIFACT_FILES, WorldMeta,
+    WorldStorage,
+};
 
 const MAX_WORLD_NAME_LEN: usize = 64;
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
-
-const WORLD_META_FILE: &str = "world.meta";
-const REDB_FILE: &str = "world.redb";
-const LEGACY_LOG_FILE: &str = "chunks.log";
-const WORLD_ARTIFACT_FILES: [&str; 7] = [
-    "world.meta.tmp",
-    "chunks.log",
-    "chunks.log.tmp",
-    "player.toml",
-    "player.toml.tmp",
-    "world.redb",
-    "world.redb.tmp",
-];
 
 const WINDOWS_RESERVED_NAMES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -192,7 +182,7 @@ pub fn parse_seed_input(raw: &str) -> u64 {
     fnv1a_64(trimmed.as_bytes())
 }
 
-/// 安全创建世界目录并写入含当前内容包调色板的初始 `world.meta`（禁止重名覆盖）。
+/// 安全创建世界目录并立即初始化落盘含当前内容包调色板的 `world.meta` 与空 `world.redb`（禁止重名覆盖；失败时原子删除整个目录）。
 pub fn create_world_dir(
     saves_root: &Path,
     name: &str,
@@ -223,10 +213,12 @@ pub fn create_world_dir(
     let mut meta = WorldMeta::with_seed(seed);
     meta.natural_palette = content.natural_palette().to_vec();
     meta.block_palette = content.block_palette().to_vec();
-    if let Err(err) = WorldStorage::write_initial_meta(&target, &meta) {
+    let init_res =
+        WorldStorage::create_new(&target, meta).and_then(|storage| storage.flush_and_shutdown());
+    if let Err(err) = init_res {
         let _ = fs::remove_dir_all(&target);
         return Err(format!(
-            "Failed to write world.meta for '{dir_name}': {err}"
+            "Failed to initialize world storage for '{dir_name}': {err}"
         ));
     }
     Ok(target)
@@ -349,14 +341,19 @@ fn inspect_world_dir(dir: &Path) -> Option<(SystemTime, WorldHealth)> {
                             }
                         }
                         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                            if fs::symlink_metadata(&legacy_log_path).is_ok_and(|m| m.is_file()) {
-                                return Some((
-                                    mtime.max(fallback_dir_mtime(dir)),
-                                    WorldHealth::Faulted {
-                                        reason: "Unsupported legacy chunks.log format".to_owned(),
-                                    },
-                                ));
-                            }
+                            let reason = if fs::symlink_metadata(&legacy_log_path)
+                                .is_ok_and(|m| m.is_file())
+                            {
+                                "Unsupported legacy chunks.log format"
+                            } else {
+                                "Missing world.redb"
+                            };
+                            return Some((
+                                mtime.max(fallback_dir_mtime(dir)),
+                                WorldHealth::Faulted {
+                                    reason: reason.to_owned(),
+                                },
+                            ));
                         }
                         Err(err) => {
                             return Some((
@@ -605,10 +602,10 @@ mod tests {
 
         let reg = ContentRegistry::builtin_core();
 
-        // 1. 健康世界：写入非空 world.redb 并在 Windows 下独占锁住，证明 list_worlds 绝不打开/扫描 world.redb。
+        // 1. 健康世界：create_world_dir 已初始化非空 world.redb，在 Windows 下独占锁住证明 list_worlds 绝不打开/扫描 world.redb。
         let healthy_dir = create_world_dir(&root.0, "healthy-locked", 777, reg).unwrap();
         let redb_path = healthy_dir.join("world.redb");
-        fs::write(&redb_path, b"LOCKED_REDB_MUST_NOT_BE_OPENED_BY_LIST").unwrap();
+        assert!(redb_path.is_file() && fs::metadata(&redb_path).unwrap().len() > 0);
         #[cfg(windows)]
         let _exclusive_lock = {
             use std::os::windows::fs::OpenOptionsExt;
@@ -640,6 +637,7 @@ mod tests {
 
         // 4b. 合法 world.meta + 旧版 chunks.log 但无 world.redb -> 必须标记为不支持旧版格式。
         let legacy_log_dir = create_world_dir(&root.0, "legacy-chunks-log", 888, reg).unwrap();
+        fs::remove_file(legacy_log_dir.join("world.redb")).unwrap();
         fs::write(legacy_log_dir.join("chunks.log"), b"VDRC_LEGACY").unwrap();
 
         // 5. 必须被忽略的工具目录、误命名子目录与全局文件（绝不可误报为坏档或允许删除）。
@@ -778,5 +776,113 @@ mod tests {
         }
         assert!(diag_dir.exists());
         assert!(diag_dir.join("world.meta").is_file());
+    }
+
+    #[test]
+    fn create_world_dir_initializes_meta_and_redb_healthy_and_openable() {
+        let root = TempSavesDir::new("create_complete");
+        let reg = ContentRegistry::builtin_core();
+
+        let world_dir = create_world_dir(&root.0, "fresh-world", 0xABCD_1234, reg).unwrap();
+        assert!(world_dir.join(WORLD_META_FILE).is_file());
+        assert!(world_dir.join(REDB_FILE).is_file());
+        assert!(fs::metadata(world_dir.join(REDB_FILE)).unwrap().len() > 0);
+
+        let (_, health) = inspect_world_dir(&world_dir).expect("fresh world must be inspected");
+        assert_eq!(
+            health,
+            WorldHealth::Healthy {
+                seed: 0xABCD_1234,
+                format_version: 1,
+            }
+        );
+
+        let listed = list_worlds(&root.0);
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].is_healthy());
+        assert_eq!(listed[0].seed(), Some(0xABCD_1234));
+
+        let inspection =
+            crate::storage::inspect_world_storage(&world_dir).expect("inspect fresh world.redb");
+        assert!(
+            inspection.anomalies.is_empty(),
+            "{:?}",
+            inspection.anomalies
+        );
+        assert_eq!(inspection.db_meta, inspection.sidecar_meta);
+
+        let storage = WorldStorage::open_existing(&world_dir).expect("open newly created world");
+        assert_eq!(storage.meta().seed, 0xABCD_1234);
+        assert_eq!(storage.meta().natural_palette, reg.natural_palette());
+        assert_eq!(storage.meta().block_palette, reg.block_palette());
+        storage.flush_and_shutdown().unwrap();
+    }
+
+    #[test]
+    fn missing_redb_with_intact_meta_and_player_is_faulted_and_never_auto_recreated() {
+        let root = TempSavesDir::new("missing_redb");
+        let reg = ContentRegistry::builtin_core();
+
+        let world_dir = create_world_dir(&root.0, "lost-redb-world", 4242, reg).unwrap();
+        crate::save_player_profile(&world_dir, &crate::PlayerProfile::default())
+            .expect("write player.toml");
+        let meta_before = fs::read(world_dir.join(WORLD_META_FILE)).unwrap();
+        let player_before = fs::read(world_dir.join("player.toml")).unwrap();
+
+        // 删除 world.redb，仅保留完好的 world.meta + player.toml（无 chunks.log）。
+        fs::remove_file(world_dir.join(REDB_FILE)).unwrap();
+        assert!(!world_dir.join(REDB_FILE).exists());
+
+        // 1. inspect_world_dir 与 list_worlds 必须直接标记为 Faulted。
+        let (_, health) = inspect_world_dir(&world_dir).expect("must classify world dir");
+        match health {
+            WorldHealth::Faulted { reason } => {
+                assert!(
+                    reason.contains("Missing world.redb"),
+                    "unexpected fault reason: {reason}"
+                );
+            }
+            WorldHealth::Healthy { .. } => {
+                panic!("world missing world.redb must never be classified as Healthy");
+            }
+        }
+        let listed = list_worlds(&root.0);
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].is_healthy());
+        assert_eq!(listed[0].seed(), None);
+        assert_eq!(listed[0].fault_reason(), Some("Missing world.redb"));
+
+        // 2. 尝试打开必须报错，且绝不在磁盘创建新的 world.redb，原文件完好。
+        let err = WorldStorage::open_existing(&world_dir)
+            .err()
+            .expect("open_existing must reject world missing world.redb");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            err.to_string().contains("world.redb"),
+            "error must clearly mention world.redb: {err}"
+        );
+        assert!(
+            !world_dir.join(REDB_FILE).exists(),
+            "failed open must never create a new world.redb on disk"
+        );
+        assert_eq!(
+            fs::read(world_dir.join(WORLD_META_FILE)).unwrap(),
+            meta_before
+        );
+        assert_eq!(
+            fs::read(world_dir.join("player.toml")).unwrap(),
+            player_before
+        );
+
+        // 3. 仅有 world.meta（连 player.toml 也没有）同样必须判为 Faulted。
+        let meta_only = create_world_dir(&root.0, "meta-only-world", 9001, reg).unwrap();
+        fs::remove_file(meta_only.join(REDB_FILE)).unwrap();
+        let (_, meta_only_health) = inspect_world_dir(&meta_only).unwrap();
+        assert_eq!(
+            meta_only_health,
+            WorldHealth::Faulted {
+                reason: "Missing world.redb".to_owned(),
+            }
+        );
     }
 }
