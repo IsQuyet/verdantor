@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,6 +16,7 @@ use bevy::render::occlusion_culling::OcclusionCulling;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::render::renderer::{RenderAdapter, RenderAdapterInfo, RenderInstance};
 use bevy::render::view::Msaa;
+use bevy::render::view::window::{ExtractedWindow, SurfaceData};
 use bevy::render::{Extract, ExtractSchedule, RenderApp};
 use bevy::window::{PresentMode, PrimaryWindow, WindowCloseRequested, WindowMode};
 use bevy_framepace::{FramepaceSettings, Limiter};
@@ -357,28 +358,16 @@ pub struct BenchOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[repr(u8)]
 enum ResolvedPresentMode {
     #[default]
-    Unknown = 0,
-    Immediate = 1,
-    Mailbox = 2,
-    Fifo = 3,
-    FifoRelaxed = 4,
+    Unknown,
+    Immediate,
+    Mailbox,
+    Fifo,
+    FifoRelaxed,
 }
 
 impl ResolvedPresentMode {
-    #[inline]
-    const fn from_u8(raw: u8) -> Self {
-        match raw {
-            1 => Self::Immediate,
-            2 => Self::Mailbox,
-            3 => Self::Fifo,
-            4 => Self::FifoRelaxed,
-            _ => Self::Unknown,
-        }
-    }
-
     #[inline]
     fn from_debug_name(name: &str) -> Option<Self> {
         match name {
@@ -416,29 +405,25 @@ impl ResolvedPresentMode {
     }
 }
 
-#[inline]
-const fn encode_requested_present_mode(mode: PresentMode) -> u8 {
-    match mode {
-        PresentMode::AutoVsync => 1,
-        PresentMode::AutoNoVsync => 2,
-        PresentMode::Fifo => 3,
-        PresentMode::FifoRelaxed => 4,
-        PresentMode::Immediate => 5,
-        PresentMode::Mailbox => 6,
-    }
+/// 窗口 swapchain 配置键：与 `bevy_render-0.20.1/src/view/window/mod.rs:352-358,453-468`
+/// 触发 `create_surfaces` 重选 `PresentMode` 的输入完全对齐（窗口实体 + 物理尺寸 + 请求模式）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SurfacePresentModeKey {
+    window_entity: Entity,
+    physical_width: u32,
+    physical_height: u32,
+    requested_mode: PresentMode,
 }
 
-#[inline]
-const fn pack_resolved_present_mode(requested: PresentMode, resolved: ResolvedPresentMode) -> u8 {
-    (encode_requested_present_mode(requested) << 4) | (resolved as u8)
-}
-
-#[inline]
-const fn unpack_resolved_present_mode(packed: u8, requested: PresentMode) -> ResolvedPresentMode {
-    if (packed >> 4) == encode_requested_present_mode(requested) {
-        ResolvedPresentMode::from_u8(packed & 0x0f)
-    } else {
-        ResolvedPresentMode::Unknown
+impl SurfacePresentModeKey {
+    #[inline]
+    fn from_window(window_entity: Entity, window: &Window) -> Self {
+        Self {
+            window_entity,
+            physical_width: window.physical_width().max(1),
+            physical_height: window.physical_height().max(1),
+            requested_mode: window.present_mode,
+        }
     }
 }
 
@@ -509,8 +494,9 @@ struct GpuAdapterDetails {
 struct BenchRenderBridgeInner {
     adapter: OnceLock<GpuAdapterDetails>,
     has_render_app: AtomicBool,
-    /// 高 4 位为请求的 `PresentMode` 标签，低 4 位为实测解析后的 `ResolvedPresentMode`（单原子无撕裂）。
-    resolved_present_mode: AtomicU8,
+    /// 按 `(window_entity, physical_width, physical_height, requested_mode)` 键缓存实测解析后的
+    /// `ResolvedPresentMode`；窗口重建、缩放或 surface 重配置时立即失效并重新探测。
+    resolved_present_mode: Mutex<Option<(SurfacePresentModeKey, ResolvedPresentMode)>>,
 }
 
 #[derive(Resource, Clone, Default)]
@@ -522,23 +508,52 @@ impl SharedGpuAdapterDetails {
         self.0.has_render_app.load(Ordering::Acquire)
     }
 
-    #[inline]
-    fn set_resolved_present_mode(&self, requested: PresentMode, resolved: ResolvedPresentMode) {
-        self.0.resolved_present_mode.store(
-            pack_resolved_present_mode(requested, resolved),
-            Ordering::Release,
-        );
+    fn set_resolved_present_mode(&self, key: SurfacePresentModeKey, resolved: ResolvedPresentMode) {
+        if let Ok(mut guard) = self.0.resolved_present_mode.lock() {
+            *guard = Some((key, resolved));
+        }
     }
 
-    #[inline]
-    fn resolved_present_mode_for(&self, requested: Option<PresentMode>) -> ResolvedPresentMode {
-        let Some(requested) = requested else {
+    fn clear_resolved_present_mode(&self) {
+        if let Ok(mut guard) = self.0.resolved_present_mode.lock() {
+            *guard = None;
+        }
+    }
+
+    fn resolved_present_mode_for(&self, key: Option<SurfacePresentModeKey>) -> ResolvedPresentMode {
+        let Some(key) = key else {
             return ResolvedPresentMode::Unknown;
         };
-        unpack_resolved_present_mode(
-            self.0.resolved_present_mode.load(Ordering::Acquire),
-            requested,
-        )
+        self.0
+            .resolved_present_mode
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .filter(|(cached_key, _)| *cached_key == key)
+                    .map(|(_, resolved)| *resolved)
+            })
+            .unwrap_or(ResolvedPresentMode::Unknown)
+    }
+
+    fn refresh_present_mode(
+        &self,
+        key: SurfacePresentModeKey,
+        surface_reconfiguring: bool,
+        probe: impl FnOnce() -> ResolvedPresentMode,
+    ) -> ResolvedPresentMode {
+        if !surface_reconfiguring {
+            let cached = self.resolved_present_mode_for(Some(key));
+            if cached.is_known() {
+                return cached;
+            }
+        }
+        // 重建或重配置前先将当前配置键置回 Unknown，避免旧的 Immediate 在重探测失败时残留。
+        self.set_resolved_present_mode(key, ResolvedPresentMode::Unknown);
+        let resolved = probe();
+        self.set_resolved_present_mode(key, resolved);
+        resolved
     }
 }
 
@@ -547,6 +562,7 @@ fn collect_bench_adapter_details(
     render_instance: Option<Res<RenderInstance>>,
     render_adapter: Option<Res<RenderAdapter>>,
     primary_windows: Extract<Query<(Entity, &Window), With<PrimaryWindow>>>,
+    extracted_surfaces: Query<(&ExtractedWindow, Has<SurfaceData>), With<PrimaryWindow>>,
     shared: Res<SharedGpuAdapterDetails>,
     _main_thread: NonSendMarker,
 ) {
@@ -558,19 +574,29 @@ fn collect_bench_adapter_details(
         });
     }
     let Ok((window_entity, window)) = primary_windows.single() else {
+        shared.clear_resolved_present_mode();
         return;
     };
-    let requested = window.present_mode;
-    if shared.resolved_present_mode_for(Some(requested)).is_known() {
-        return;
-    }
+    let key = SurfacePresentModeKey::from_window(window_entity, window);
+    let surface_reconfiguring = match extracted_surfaces.single() {
+        Ok((extracted, has_surface)) => {
+            !has_surface
+                || extracted.size_changed
+                || extracted.present_mode_changed
+                || extracted.physical_width != key.physical_width
+                || extracted.physical_height != key.physical_height
+                || extracted.present_mode != key.requested_mode
+        }
+        Err(_) => true,
+    };
     let (Some(instance), Some(adapter)) = (render_instance.as_deref(), render_adapter.as_deref())
     else {
-        shared.set_resolved_present_mode(requested, ResolvedPresentMode::Unknown);
+        shared.refresh_present_mode(key, surface_reconfiguring, || ResolvedPresentMode::Unknown);
         return;
     };
-    let resolved = probe_winit_surface_present_mode(window_entity, requested, instance, adapter);
-    shared.set_resolved_present_mode(requested, resolved);
+    shared.refresh_present_mode(key, surface_reconfiguring, || {
+        probe_winit_surface_present_mode(window_entity, key.requested_mode, instance, adapter)
+    });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1903,7 +1929,7 @@ struct BenchEnv<'w, 's> {
     framepace: Option<Res<'w, FramepaceSettings>>,
     diag: Option<ResMut<'w, FrameDiagnostics>>,
     camera_meta: CameraMetaQuery<'w, 's>,
-    windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+    windows: Query<'w, 's, (Entity, &'static Window), With<PrimaryWindow>>,
 }
 
 /// 在 `ClientStep::Move` 按统一单调时钟边界采集并结算稳态/飞行帧耗、位移、队列计数与相机步进。
@@ -2275,7 +2301,8 @@ fn step_benchmark(
     let now_ns = runner.current_monotonic_ns(&env.telemetry);
     let render = env.telemetry.0.snapshot();
     runner.last_render = Some(render.clone());
-    let win_ref = env.windows.single().ok();
+    let win_pair = env.windows.single().ok();
+    let win_ref = win_pair.map(|(_, w)| w);
     let focused = win_ref.map(|w| w.focused);
 
     let in_measured_frame = matches!(
@@ -2299,9 +2326,8 @@ fn step_benchmark(
             }
         }
         runner.record_resolution_check(win_ref, env.render_scale.as_deref());
-        let resolved_present_mode = env
-            .adapter_details
-            .resolved_present_mode_for(win_ref.map(|w| w.present_mode));
+        let surface_key = win_pair.map(|(entity, w)| SurfacePresentModeKey::from_window(entity, w));
+        let resolved_present_mode = env.adapter_details.resolved_present_mode_for(surface_key);
         runner.record_frame_cap_check(win_ref, env.framepace.as_deref(), resolved_present_mode);
     }
 
@@ -2950,7 +2976,8 @@ fn build_report(
 fn build_meta(runner: &BenchRunner, env: &BenchEnv) -> BenchMeta {
     let cfg = &runner.config;
     let render = runner.last_render.as_ref();
-    let window = env.windows.single().ok();
+    let window_pair = env.windows.single().ok();
+    let window = window_pair.map(|(_, w)| w);
     let pbr = env.pbr_stats.as_deref().copied();
     let adapter_full = env.adapter_details.0.adapter.get().cloned();
     let (gpu_adapter, gpu_backend) = match (&adapter_full, render.and_then(|r| r.adapter.as_ref()))
@@ -2990,9 +3017,8 @@ fn build_meta(runner: &BenchRunner, env: &BenchEnv) -> BenchMeta {
         .as_deref()
         .map(|fp| format_framepace_limiter_effective(&fp.limiter));
     let requested_present_mode = window.map(|w| w.present_mode);
-    let resolved_present_mode = env
-        .adapter_details
-        .resolved_present_mode_for(requested_present_mode);
+    let surface_key = window_pair.map(|(entity, w)| SurfacePresentModeKey::from_window(entity, w));
+    let resolved_present_mode = env.adapter_details.resolved_present_mode_for(surface_key);
     let vsync_effective = effective_vsync_state(requested_present_mode, resolved_present_mode);
     let fps_cap_active = cfg.max_fps_requested.is_capped()
         || env
@@ -4690,19 +4716,25 @@ mod tests {
         } else {
             PresentMode::AutoNoVsync
         };
-        if let Some((w, h)) = opts.window_res {
-            app.world_mut().spawn((
-                PrimaryWindow,
-                Window {
-                    focused: opts.focused,
-                    mode: WindowMode::Windowed,
-                    present_mode: requested_present_mode,
-                    resolution: WindowResolution::new(w, h).with_scale_factor_override(1.0),
-                    ..default()
-                },
-                bevy::window::CursorOptions::default(),
-            ));
-        }
+        let spawned_window_key = opts.window_res.map(|(w, h)| {
+            let win = Window {
+                focused: opts.focused,
+                mode: WindowMode::Windowed,
+                present_mode: requested_present_mode,
+                resolution: WindowResolution::new(w, h).with_scale_factor_override(1.0),
+                ..default()
+            };
+            let entity = app
+                .world_mut()
+                .spawn((PrimaryWindow, win, bevy::window::CursorOptions::default()))
+                .id();
+            SurfacePresentModeKey {
+                window_entity: entity,
+                physical_width: w.max(1),
+                physical_height: h.max(1),
+                requested_mode: requested_present_mode,
+            }
+        });
 
         app.add_plugins(BenchPlugin {
             config: opts.config,
@@ -4710,7 +4742,7 @@ mod tests {
         })
         .add_systems(Update, observe_stream_step.in_set(ClientStep::Stream));
 
-        if opts.window_res.is_some() {
+        if let Some(surface_key) = spawned_window_key {
             let resolved_pm = opts.resolved_present_mode.unwrap_or(
                 if requested_present_mode == PresentMode::AutoVsync {
                     ResolvedPresentMode::Fifo
@@ -4720,7 +4752,7 @@ mod tests {
             );
             app.world()
                 .resource::<SharedGpuAdapterDetails>()
-                .set_resolved_present_mode(requested_present_mode, resolved_pm);
+                .set_resolved_present_mode(surface_key, resolved_pm);
         }
 
         let mut runner = app.world_mut().resource_mut::<BenchRunner>();
@@ -7646,20 +7678,170 @@ mod tests {
             Some(true)
         );
 
-        // 8. 核对 RenderApp 桥接原子包/解包在请求模式切换时立即失效旧缓存，不残留过期状态。
+        // 8. 核对 RenderApp 桥接按 (window_entity, physical_size, requested_mode) 失效旧缓存，
+        //    并在 surface 重配置时强制重探测（不残留旧的 Immediate）。
+        let mut world = World::new();
+        let win_a = world.spawn_empty().id();
+        let win_b = world.spawn_empty().id();
+        let key_1280 = SurfacePresentModeKey {
+            window_entity: win_a,
+            physical_width: 1280,
+            physical_height: 720,
+            requested_mode: PresentMode::AutoNoVsync,
+        };
+        let key_1920 = SurfacePresentModeKey {
+            window_entity: win_a,
+            physical_width: 1920,
+            physical_height: 1080,
+            requested_mode: PresentMode::AutoNoVsync,
+        };
+        let key_other_entity = SurfacePresentModeKey {
+            window_entity: win_b,
+            physical_width: 1280,
+            physical_height: 720,
+            requested_mode: PresentMode::AutoNoVsync,
+        };
+        let key_fifo = SurfacePresentModeKey {
+            requested_mode: PresentMode::Fifo,
+            ..key_1280
+        };
         let bridge = SharedGpuAdapterDetails::default();
         assert_eq!(
-            bridge.resolved_present_mode_for(Some(PresentMode::AutoNoVsync)),
+            bridge.resolved_present_mode_for(Some(key_1280)),
             ResolvedPresentMode::Unknown
         );
-        bridge.set_resolved_present_mode(PresentMode::AutoNoVsync, ResolvedPresentMode::Immediate);
+        let mut probe_calls = 0_usize;
         assert_eq!(
-            bridge.resolved_present_mode_for(Some(PresentMode::AutoNoVsync)),
+            bridge.refresh_present_mode(key_1280, false, || {
+                probe_calls += 1;
+                ResolvedPresentMode::Immediate
+            }),
             ResolvedPresentMode::Immediate
         );
+        assert_eq!(probe_calls, 1);
+        // 相同配置键且无重配置时走缓存快路径，不重复探测。
         assert_eq!(
-            bridge.resolved_present_mode_for(Some(PresentMode::Fifo)),
+            bridge.refresh_present_mode(key_1280, false, || {
+                probe_calls += 1;
+                ResolvedPresentMode::Fifo
+            }),
+            ResolvedPresentMode::Immediate
+        );
+        assert_eq!(probe_calls, 1);
+        // 尺寸变化、窗口实体替换或请求模式变化时立即返回 Unknown，绝不复用旧 Immediate。
+        assert_eq!(
+            bridge.resolved_present_mode_for(Some(key_1920)),
             ResolvedPresentMode::Unknown
+        );
+        assert_eq!(
+            bridge.resolved_present_mode_for(Some(key_other_entity)),
+            ResolvedPresentMode::Unknown
+        );
+        assert_eq!(
+            bridge.resolved_present_mode_for(Some(key_fifo)),
+            ResolvedPresentMode::Unknown
+        );
+        // 同键同尺寸但 surface 触发重配置（例如 surface 重建）时必须绕过缓存重新探测。
+        assert_eq!(
+            bridge.refresh_present_mode(key_1280, true, || {
+                probe_calls += 1;
+                ResolvedPresentMode::Fifo
+            }),
+            ResolvedPresentMode::Fifo
+        );
+        assert_eq!(probe_calls, 2);
+        assert_eq!(
+            bridge.resolved_present_mode_for(Some(key_1280)),
+            ResolvedPresentMode::Fifo
+        );
+    }
+
+    #[test]
+    fn surface_reconfiguration_invalidates_cached_present_mode_and_catches_fifo_fallback() {
+        let dir = TempBenchDir::new("surface_reconfig_fifo");
+        let report_path = dir.0.join("reconfig_fifo.toml");
+
+        let outcome = Arc::new(Mutex::new(None));
+        let mut opts = BenchHarnessOpts {
+            window_res: Some((1280, 720)),
+            resolved_present_mode: Some(ResolvedPresentMode::Immediate),
+            ..Default::default()
+        };
+        // 预热阶段窗口将重配置至 1920x1080（期望分辨率亦为 1920x1080），排除分辨率偏差干扰，
+        // 专门验证同一 AutoNoVsync 在重配置后从 Immediate 回退至 Fifo 被 BenchValidity 捕获。
+        opts.config.expected_resolution = Some((1920, 1080));
+        opts.config.warmup_frames = 5;
+        opts.config.write_artifacts = true;
+        opts.config.output_path = Some(report_path.clone());
+
+        let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+        let mut reconfigured = false;
+        for _ in 0..800 {
+            let phase = app.world().resource::<BenchRunner>().phase;
+            if phase == BenchPhase::Done {
+                break;
+            }
+            if phase == BenchPhase::StableWarmup && !reconfigured {
+                let (win_entity, new_key) = {
+                    let mut q = app
+                        .world_mut()
+                        .query_filtered::<(Entity, &mut Window), With<PrimaryWindow>>();
+                    let (entity, mut win) = q.single_mut(app.world_mut()).unwrap();
+                    assert_eq!(win.present_mode, PresentMode::AutoNoVsync);
+                    win.resolution =
+                        WindowResolution::new(1920, 1080).with_scale_factor_override(1.0);
+                    (entity, SurfacePresentModeKey::from_window(entity, &win))
+                };
+                assert_eq!(new_key.window_entity, win_entity);
+                assert_eq!(
+                    (new_key.physical_width, new_key.physical_height),
+                    (1920, 1080)
+                );
+                assert_eq!(new_key.requested_mode, PresentMode::AutoNoVsync);
+
+                // 尺寸变化后、尚未重探测前，旧的 Immediate 缓存必须立刻失效为 Unknown。
+                let bridge = app.world().resource::<SharedGpuAdapterDetails>().clone();
+                assert_eq!(
+                    bridge.resolved_present_mode_for(Some(new_key)),
+                    ResolvedPresentMode::Unknown
+                );
+                // 模拟 RenderApp 重配置后同一 AutoNoVsync 请求回退至 Fifo。
+                let resolved =
+                    bridge.refresh_present_mode(new_key, true, || ResolvedPresentMode::Fifo);
+                assert_eq!(resolved, ResolvedPresentMode::Fifo);
+                reconfigured = true;
+            }
+            step_dt(&mut app, DT_60);
+        }
+        assert!(reconfigured);
+
+        let out = outcome.lock().unwrap().take().unwrap();
+        assert!(!out.is_valid && !out.exit_success);
+        assert!(
+            out.failure_codes.contains(&"frame_rate_capped".to_owned()),
+            "expected frame_rate_capped after AutoNoVsync->Fifo reconfig fallback, got {:?}",
+            out.failure_codes
+        );
+        assert!(
+            !out.failure_codes
+                .contains(&"resolution_mismatch".to_owned()),
+            "warmup resize to expected 1920x1080 should not trigger resolution_mismatch: {:?}",
+            out.failure_codes
+        );
+
+        let parsed = parse_toml(&report_path);
+        assert_eq!(parsed["meta"]["present_mode"].as_str(), Some("AutoNoVsync"));
+        assert_eq!(
+            parsed["meta"]["present_mode_effective"].as_str(),
+            Some("Fifo")
+        );
+        assert_eq!(parsed["meta"]["vsync_effective"].as_bool(), Some(true));
+        assert_eq!(parsed["meta"]["vsync_cap_active"].as_bool(), Some(true));
+        assert_eq!(parsed["meta"]["frame_rate_capped"].as_bool(), Some(true));
+        assert_eq!(parsed["validity"]["is_valid"].as_bool(), Some(false));
+        assert_eq!(
+            parsed["validity"]["formal_acceptance_eligible"].as_bool(),
+            Some(false)
         );
     }
 }

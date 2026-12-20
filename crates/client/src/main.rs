@@ -129,7 +129,9 @@ where
     let mut texture_size = None;
     let mut no_hud = false;
     let mut vsync = None;
+    let mut saw_vsync_on = false;
     let mut max_fps = None;
+    let mut saw_capped_max_fps = false;
     let mut resolution = None;
     let mut render_scale = None;
     let mut anti_aliasing = None;
@@ -204,13 +206,17 @@ where
                 let Some(val) = args.next() else {
                     return Err("--vsync 缺少开关参数（应为 on 或 off）".to_owned());
                 };
-                vsync = Some(match val.as_ref() {
+                let enabled = match val.as_ref() {
                     "on" => true,
                     "off" => false,
                     other => {
                         return Err(format!("--vsync 参数 '{other}' 无效（应为 on 或 off）"));
                     }
-                });
+                };
+                if enabled {
+                    saw_vsync_on = true;
+                }
+                vsync = Some(enabled);
             }
             "--max-fps" => {
                 let Some(val) = args.next() else {
@@ -218,7 +224,11 @@ where
                         "--max-fps 缺少帧率上限参数（应为 off/unlimited 或 15..=1000）".to_owned(),
                     );
                 };
-                max_fps = Some(parse_max_fps_arg(val.as_ref())?);
+                let parsed = parse_max_fps_arg(val.as_ref())?;
+                if parsed.is_capped() {
+                    saw_capped_max_fps = true;
+                }
+                max_fps = Some(parsed);
             }
             "--resolution" => {
                 let Some(val) = args.next() else {
@@ -400,13 +410,13 @@ where
         return Err("--bench-scene、--bench-edit 与 --bench-persist 不能同时指定".to_owned());
     }
     let is_bench = bench_count > 0;
-    if is_bench && vsync == Some(true) {
+    if is_bench && saw_vsync_on {
         return Err(
             "--vsync on 不能与 --bench-* 基准模式同时使用（基准模式统一要求关闭垂直同步以维持唯一不限帧基线）"
                 .to_owned(),
         );
     }
-    if is_bench && max_fps.is_some_and(MaxFps::is_capped) {
+    if is_bench && saw_capped_max_fps {
         return Err(
             "--max-fps 限帧参数不能与 --bench-* 基准模式同时使用（基准模式统一要求 off/unlimited 不限帧基线）"
                 .to_owned(),
@@ -1591,6 +1601,71 @@ mod tests {
             parse_args_from(["--bench-scene", "--bench-profile", "quick", "--vsync", "on",])
                 .is_err(),
             "quick bench profile must also reject --vsync on"
+        );
+
+        // 4. 重复参数校验：基准模式只要出现过任意冲突 --vsync on 或限帧 --max-fps，即使后续再传 off 也必须拒绝；
+        //    非基准交互模式维持常规 last-wins 覆盖语义。
+        for bench_flag in ["--bench-scene", "--bench-edit", "--bench-persist"] {
+            assert!(
+                parse_args_from([bench_flag, "--vsync", "on", "--vsync", "off"]).is_err(),
+                "must reject repeated conflicting --vsync on then off with {bench_flag}"
+            );
+            assert!(
+                parse_args_from([bench_flag, "--vsync", "off", "--vsync", "on"]).is_err(),
+                "must reject repeated conflicting --vsync off then on with {bench_flag}"
+            );
+            assert!(
+                parse_args_from([bench_flag, "--max-fps", "60", "--max-fps", "off"]).is_err(),
+                "must reject repeated conflicting --max-fps 60 then off with {bench_flag}"
+            );
+            assert!(
+                parse_args_from([bench_flag, "--max-fps", "90", "--max-fps", "unlimited"]).is_err(),
+                "must reject repeated conflicting --max-fps 90 then unlimited with {bench_flag}"
+            );
+            let repeated_uncapped = parse_args_from([
+                bench_flag,
+                "--vsync",
+                "off",
+                "--max-fps",
+                "off",
+                "--max-fps",
+                "unlimited",
+            ])
+            .unwrap()
+            .unwrap();
+            assert_eq!(repeated_uncapped.vsync, Some(false));
+            assert_eq!(
+                resolve_bench_max_fps(repeated_uncapped.max_fps),
+                MaxFps::UNLIMITED
+            );
+        }
+
+        let interactive_vsync_last_wins = parse_args_from(["--vsync", "on", "--vsync", "off"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(interactive_vsync_last_wins.vsync, Some(false));
+        assert_eq!(
+            resolve_present_mode(interactive_vsync_last_wins.vsync, false),
+            PresentMode::AutoNoVsync
+        );
+        let interactive_vsync_on_last = parse_args_from(["--vsync", "off", "--vsync", "on"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(interactive_vsync_on_last.vsync, Some(true));
+        assert_eq!(
+            resolve_present_mode(interactive_vsync_on_last.vsync, false),
+            PresentMode::AutoVsync
+        );
+        let interactive_fps_off_last = parse_args_from(["--max-fps", "60", "--max-fps", "off"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(interactive_fps_off_last.max_fps, Some(MaxFps::UNLIMITED));
+        let interactive_fps_cap_last = parse_args_from(["--max-fps", "off", "--max-fps", "120"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            interactive_fps_cap_last.max_fps,
+            Some(MaxFps::from_option(Some(120)))
         );
     }
 
