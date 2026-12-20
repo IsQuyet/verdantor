@@ -63,3 +63,4 @@ cargo test --workspace
 3. **分支基线与即时回收**：新子 worktree 开工第一步核对 `git rev-parse HEAD` 对齐本地最新 `main`；合入主干后立即清理该子 worktree。
 4. **工单唯一事实源**：活跃工单与 `blocked-by` 依赖统一维护在 Linear（Project `Verdantor` / `ISQ`），Milestone 按大版本划分（`M8`/`M9`/`M10`/`M11`）；`Triage` 保持单一问题原子化且无编号前缀直述问题，正式排期入 Milestone 后再加扁平二级编号（如 `M8.7`、`M9.1`）；`docs/work-orders/` 仅作历史归档，不再双写状态表。
 5. **垂直切片工单写法（`to-tickets` 风格）**：新建或从 `Triage` 转正正式工单时，优先拆为单上下文窗口可独立验收的端到端垂直切片（大范围重构拆为 `expand -> migrate -> contract` 链）；正文只写用户/系统视角的目标行为、约束与可验证验收标准，不写死易过时的内部文件路径或函数签名（已落定的状态机/类型契约除外），依赖统一挂 Linear 原生 `blocked-by` 关系，批量发单前先向维护者列出切片清单核对粒度与阻塞边，便于后续与 `decision-audit` 对照审出越界与隐性决策。
+6. **隐性决策拦截留档（`decision-audit -> Triage`）**：合入前经 `decision-audit` 拦下的越界实现、局部最优补丁或未经拍板的隐性决策，在当前工单中拦截清理的同时，**不得直接丢弃其背后的真问题**；主控应直接按单问题原子化写入 Linear `Triage`（直述背后暴露的问题与被拦下的局部假设，无里程碑编号前缀）并在对话中简报维护者，由分诊箱沉淀筛选与后续讨论。
