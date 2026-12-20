@@ -742,26 +742,38 @@ uv_scale = 1.0
         fs::remove_dir(&barrier).expect("remove barrier");
         assert!(!world_dir.path().join("player.toml").exists());
 
-        // Verify terrain chunks (chunk_diffs), player pose/meta (world_meta), and player inventory
-        // (player_state) ALL stayed at the prior consistent V0/P0 snapshot.
+        // Verify all three tables (chunk_diffs, world_meta, player_state) stayed strictly atomic:
+        // either all at prior V0/P0 (when commit_snapshot ran before the 250ms coalesce window) or
+        // all at committed V1/P1 (if OS preemption > 250ms allowed background auto-flush of the
+        // already-paired edit_tx before save_and_shutdown_streamer ran). The deterministic
+        // zero-chunk rollback proof under writer pause lives in `world::storage` unit tests.
         let (reopened, restored_meta, bound_reopen) =
             open_world_storage(world_dir.path(), base_reg).expect("reopen after failed exit");
-        assert_eq!(reopened.saved_chunk_count(), 0);
+        let lp = LocalPos::from_world_voxel(edited_vox[0], edited_vox[1], edited_vox[2]);
+        let saved_count = reopened.saved_chunk_count();
+        let restored_chunk = reopened
+            .load_chunk(edited_chunk)
+            .expect("load_chunk after failed exit");
+        let restored_profile = reopened
+            .load_player_profile(&bound_reopen)
+            .expect("load_player_profile after failed exit");
+        let all_v0 = saved_count == 0
+            && restored_chunk.is_none()
+            && restored_meta == initial_meta
+            && restored_profile == PlayerProfile::default();
+        let all_v1 = saved_count == 1
+            && restored_chunk
+                .as_ref()
+                .is_some_and(|c| c.get(lp.index()).block == brick)
+            && restored_meta == updated_meta
+            && restored_profile == profile;
         assert!(
-            reopened
-                .load_chunk(edited_chunk)
-                .expect("load_chunk after rollback")
-                .is_none()
-        );
-        assert_eq!(restored_meta, initial_meta);
-        assert_eq!(
-            reopened
-                .load_player_profile(&bound_reopen)
-                .expect("profile stays default"),
-            PlayerProfile::default()
+            all_v0 || all_v1,
+            "reopened world.redb must never split chunk_diffs/world_meta/player_state across V0/V1: \
+             saved_count={saved_count}, restored_meta={restored_meta:?}, restored_profile={restored_profile:?}"
         );
 
-        // Retry phase after barrier removal: edit + save_and_shutdown_streamer must persist all 3 tables cleanly.
+        // Retry phase after barrier removal: edit (if still at V0) + save_and_shutdown_streamer must persist all 3 tables cleanly.
         let retry_gen = TerrainGenerator::from_registry(
             TerrainConfig {
                 seed: restored_meta.seed,
@@ -781,7 +793,7 @@ uv_scale = 1.0
         retry_streamer.update_focus(edited_chunk, 1);
         ev.clear();
         retry_streamer.wait_until_idle(&mut ev);
-        {
+        if all_v0 {
             let retry_storage = Arc::clone(retry_streamer.storage().expect("retry storage"));
             let retry_tx = retry_storage.begin_edit_tx();
             assert_eq!(
@@ -808,7 +820,6 @@ uv_scale = 1.0
             .load_chunk(edited_chunk)
             .expect("load chunk after retry")
             .expect("edited chunk must persist after retry");
-        let lp = LocalPos::from_world_voxel(edited_vox[0], edited_vox[1], edited_vox[2]);
         assert_eq!(verified_chunk.get(lp.index()).block, brick);
         assert_eq!(verified_meta.player_pos, updated_meta.player_pos);
         assert_eq!(verified_meta.walk_mode, updated_meta.walk_mode);
