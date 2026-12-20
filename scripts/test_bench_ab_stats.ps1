@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-    Self-contained PowerShell 5.1 verification tests for scripts/bench_ab.ps1 per-metric noise scale and verdict logic (ISQ-40).
+    Self-contained Windows PowerShell 5.1 verification tests for scripts/bench_ab.ps1
+    CI-vs-ROPE four-state verdict model, A/A calibration, and TOML v3 multi-stage alignment (ISQ-71).
 #>
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
@@ -29,7 +30,12 @@ function Assert-True([bool]$Cond, [string]$Msg) {
 }
 
 function Assert-Equal($Actual, $Expected, [string]$Msg) {
-    if ($Actual -eq $Expected) {
+    $eq = if ($Actual -is [string] -and $Expected -is [string]) {
+        [string]::Equals($Actual, $Expected, [System.StringComparison]::Ordinal)
+    } else {
+        ($Actual -eq $Expected)
+    }
+    if ($eq) {
         $script:Passed += 1
         Write-Host "  [PASS] $Msg (got '$Actual')"
     } else {
@@ -38,507 +44,730 @@ function Assert-Equal($Actual, $Expected, [string]$Msg) {
     }
 }
 
-function Assert-Approx([double]$Actual, [double]$Expected, [double]$Tol, [string]$Msg) {
-    $diff = [Math]::Abs($Actual - $Expected)
+function Assert-Approx($Actual, [double]$Expected, [double]$Tol, [string]$Msg) {
+    if (-not (Test-FiniteDouble $Actual)) {
+        $script:Failed += 1
+        Write-Host "  [FAIL] $Msg (non-finite or null actual: '$Actual')"
+        return
+    }
+    $actD = [double]$Actual
+    $diff = [Math]::Abs($actD - $Expected)
     if ($diff -le $Tol) {
         $script:Passed += 1
-        Write-Host ("  [PASS] {0} (got {1}, expected {2} +/- {3})" -f $Msg, $Actual.ToString("F4", $Inv), $Expected.ToString("F4", $Inv), $Tol.ToString("F4", $Inv))
+        Write-Host ("  [PASS] {0} (got {1}, expected {2} +/- {3})" -f $Msg, $actD.ToString("F6", $Inv), $Expected.ToString("F6", $Inv), $Tol.ToString("F6", $Inv))
     } else {
         $script:Failed += 1
-        Write-Host ("  [FAIL] {0} (got {1}, expected {2} +/- {3})" -f $Msg, $Actual.ToString("F4", $Inv), $Expected.ToString("F4", $Inv), $Tol.ToString("F4", $Inv))
+        Write-Host ("  [FAIL] {0} (got {1}, expected {2} +/- {3})" -f $Msg, $actD.ToString("F6", $Inv), $Expected.ToString("F6", $Inv), $Tol.ToString("F6", $Inv))
+    }
+}
+
+function Assert-TomlKeyNumeric($Doc, [string]$Section, [string]$Key, [double]$Expected, [double]$Tol, [string]$Msg) {
+    $entry = Get-TomlEntry $Doc $Section $Key
+    Assert-True ($null -ne $entry) "$Msg [key exists: $Section.$Key]"
+    if ($null -eq $entry) { return }
+    Assert-True ($entry.kind -ceq "int" -or $entry.kind -ceq "float") "$Msg [numeric kind: $($entry.kind)]"
+    if ($entry.kind -ceq "int" -or $entry.kind -ceq "float") {
+        Assert-Approx $entry.value $Expected $Tol $Msg
     }
 }
 
 function Assert-TomlNoNonFiniteTokens([string]$TomlPath, [string]$Label) {
     $raw = Get-Content -Path $TomlPath -Raw -Encoding UTF8
-    $hasBareMissing = ($raw -match '(?m)=\s*MISSING\b')
-    $hasBareNaN = ($raw -match '(?m)=\s*NaN\b')
-    $hasBareInf = ($raw -match '(?m)=\s*[+-]?Infinity\b')
-    Assert-True (-not $hasBareMissing) "$Label TOML contains no bare MISSING token"
-    Assert-True (-not $hasBareNaN) "$Label TOML contains no bare NaN token"
-    Assert-True (-not $hasBareInf) "$Label TOML contains no bare Infinity token"
+    Assert-True ($raw -notmatch '(?m)=\s*MISSING\b') "$Label TOML contains no bare MISSING token"
+    Assert-True ($raw -notmatch '(?m)=\s*NaN\b') "$Label TOML contains no bare NaN token"
+    Assert-True ($raw -notmatch '(?m)=\s*[+-]?Infinity\b') "$Label TOML contains no bare Infinity token"
 }
 
-function Make-DummyRounds([int]$PairCount) {
-    $list = @()
-    for ($i = 0; $i -lt ($PairCount * 2); $i++) {
-        $list += [pscustomobject]@{ round = ($i + 1) }
+function Invoke-BenchAbSubprocess([string[]]$ScriptArgs) {
+    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $benchAbPath) + $ScriptArgs
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = @(& powershell.exe @argList 2>&1)
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevPref
     }
-    return ,$list
+    return [pscustomobject]@{
+        exit_code = $code
+        output    = ($out | ForEach-Object { "$_" }) -join "`n"
+    }
 }
 
-function Write-BenchFixture(
+function Write-MultiStageFixture(
     [string]$Dir,
     [string]$Stem,
     [string]$ArtifactId,
     [string]$GitCommit,
-    [double]$SteadyP50,
-    [double]$SteadyP99,
-    [double]$MovingP50,
-    [double]$MovingP99,
-    [double]$SteadyOpaque,
-    [double]$MovingOpaque
+    [string[]]$Stages,
+    [hashtable]$Metrics,
+    [bool]$IncludeCsv = $true,
+    [bool]$IncludeGpu = $true,
+    [string]$QualityStandard = "single_strict",
+    [int]$SchemaVersion = 3,
+    [bool]$IsValid = $true,
+    [bool]$AcceptanceEligible = $true,
+    [bool]$AllStagesCompleted = $true,
+    [string]$SuiteName = "full",
+    [string]$ExtraTomlTail = ""
 ) {
     $tomlPath = Join-Path $Dir "$Stem.toml"
     $csvPath = Join-Path $Dir "$Stem.frames.csv"
 
-    $csvLines = New-Object System.Collections.Generic.List[string]
-    $csvLines.Add("frame,phase,dt_ms")
-    for ($i = 1; $i -le 100; $i++) {
-        $val = if ($i -le 98) { $SteadyP50 } else { $SteadyP99 }
-        $csvLines.Add("$i,steady,$($val.ToString('F4', $Inv))")
+    $m = $Metrics
+    $getM = {
+        param([string]$k, [double]$def)
+        if ($null -ne $m -and $m.ContainsKey($k)) { return [double]$m[$k] }
+        return $def
     }
-    for ($i = 1; $i -le 100; $i++) {
-        $val = if ($i -le 98) { $MovingP50 } else { $MovingP99 }
-        $csvLines.Add("$(100 + $i),moving,$($val.ToString('F4', $Inv))")
-    }
-    [System.IO.File]::WriteAllLines($csvPath, $csvLines, [System.Text.Encoding]::UTF8)
 
-    $tomlLines = @(
-        'profile = "formal"'
-        ("raw_samples_path = " + (Fmt-TomlStr $csvPath))
-        ''
-        '[validity]'
-        'is_valid = true'
-        'formal_acceptance_eligible = true'
-        'termination = "completed"'
-        'failure_codes = "[]"'
-        ''
-        '[meta.runner]'
-        ("artifact_id = " + (Fmt-TomlStr $ArtifactId))
-        ("git_commit = " + (Fmt-TomlStr $GitCommit))
-        ''
-        '[steady]'
-        'frames = 100'
-        ''
-        '[steady.frame_time_ms]'
-        ("p50_ms = " + $SteadyP50.ToString('F4', $Inv))
-        ("p99_ms = " + $SteadyP99.ToString('F4', $Inv))
-        ''
-        '[steady.gpu_pass_ms]'
-        'available = true'
-        'missing_reason = ""'
-        ''
-        '[steady.gpu_pass_ms.main_opaque_pass]'
-        'samples = 100'
-        ("p50_ms = " + $SteadyOpaque.ToString('F4', $Inv))
-        ("p95_ms = " + ($SteadyOpaque + 0.05).ToString('F4', $Inv))
-        ("mean_ms = " + $SteadyOpaque.ToString('F4', $Inv))
-        ''
-        '[steady.gpu_pass_ms.depth_prepass]'
-        'p50_ms = 0.2500'
-        ''
-        '[steady.gpu_pass_ms.shadow_pass]'
-        'p50_ms = 0.3500'
-        ''
-        '[steady.gpu_pass_ms.gpu_total]'
-        ("p50_ms = " + ($SteadyOpaque + 0.60).ToString('F4', $Inv))
-        ''
-        '[moving]'
-        'frames = 100'
-        ''
-        '[moving.frame_time_ms]'
-        ("p50_ms = " + $MovingP50.ToString('F4', $Inv))
-        ("p99_ms = " + $MovingP99.ToString('F4', $Inv))
-        ''
-        '[moving.gpu_pass_ms]'
-        'available = true'
-        'missing_reason = ""'
-        ''
-        '[moving.gpu_pass_ms.main_opaque_pass]'
-        'samples = 100'
-        ("p50_ms = " + $MovingOpaque.ToString('F4', $Inv))
-        ''
-        '[moving.gpu_pass_ms.gpu_total]'
-        ("p50_ms = " + ($MovingOpaque + 0.50).ToString('F4', $Inv))
-    )
-    [System.IO.File]::WriteAllLines($tomlPath, $tomlLines, [System.Text.Encoding]::UTF8)
+    if ($IncludeCsv) {
+        $csvLines = New-Object System.Collections.Generic.List[string]
+        $csvLines.Add("frame,stage,phase,dt_ms")
+        $f = 0
+        foreach ($st in $Stages) {
+            switch -CaseSensitive ($st) {
+                "warmup" {
+                    for ($i = 1; $i -le 5; $i++) { $f++; $csvLines.Add("$f,warmup,warmup,6.0000") }
+                }
+                "steady" {
+                    $v = (& $getM "steady.frame_p50_ms" 5.0).ToString("F4", $Inv)
+                    for ($i = 1; $i -le 10; $i++) { $f++; $csvLines.Add("$f,steady,steady,$v") }
+                }
+                "straight" {
+                    $v = (& $getM "straight.frame_p50_ms" 6.0).ToString("F4", $Inv)
+                    for ($i = 1; $i -le 10; $i++) { $f++; $csvLines.Add("$f,straight,moving,$v") }
+                }
+                "turnaround" {
+                    $v = (& $getM "turnaround.frame_p50_ms" 7.0).ToString("F4", $Inv)
+                    for ($i = 1; $i -le 5; $i++) { $f++; $csvLines.Add("$f,turnaround,outbound,$v") }
+                    for ($i = 1; $i -le 5; $i++) { $f++; $csvLines.Add("$f,turnaround,return,$v") }
+                    for ($i = 1; $i -le 4; $i++) { $f++; $csvLines.Add("$f,turnaround,catch_up,$v") }
+                }
+                "root_jitter" {
+                    $v = (& $getM "root_jitter.frame_p50_ms" 6.5).ToString("F4", $Inv)
+                    for ($i = 1; $i -le 8; $i++) { $f++; $csvLines.Add("$f,root_jitter,moving,$v") }
+                    for ($i = 1; $i -le 4; $i++) { $f++; $csvLines.Add("$f,root_jitter,catch_up,$v") }
+                }
+                "explore" {
+                    $v = (& $getM "explore.frame_p50_ms" 7.5).ToString("F4", $Inv)
+                    for ($i = 1; $i -le 12; $i++) { $f++; $csvLines.Add("$f,explore,moving,$v") }
+                }
+            }
+        }
+        [System.IO.File]::WriteAllLines($csvPath, $csvLines, [System.Text.Encoding]::UTF8)
+    }
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add("schema_version = $SchemaVersion")
+    $lines.Add("suite = $(Fmt-TomlStr $SuiteName)")
+    $lines.Add("stages_requested = $(Fmt-TomlStringArray $Stages)")
+    $lines.Add("stages_completed = $(Fmt-TomlStringArray $Stages)")
+    $lines.Add("quality_standard = $(Fmt-TomlStr $QualityStandard)")
+    if ($IncludeCsv) {
+        $lines.Add("raw_samples_path = $(Fmt-TomlStr $csvPath)")
+    }
+    $lines.Add("")
+    $lines.Add("[validity]")
+    $lines.Add("is_valid = $($IsValid.ToString().ToLowerInvariant())")
+    $lines.Add("acceptance_eligible = $($AcceptanceEligible.ToString().ToLowerInvariant())")
+    $lines.Add("all_stages_completed = $($AllStagesCompleted.ToString().ToLowerInvariant())")
+    $lines.Add('termination = "completed"')
+    $lines.Add("")
+    $lines.Add("[meta.runner]")
+    $lines.Add("artifact_id = $(Fmt-TomlStr $ArtifactId)")
+    $lines.Add("git_commit = $(Fmt-TomlStr $GitCommit)")
+
+    foreach ($st in $Stages) {
+        $lines.Add("")
+        $lines.Add("[stages.$st]")
+        switch -CaseSensitive ($st) {
+            "warmup" {
+                $lines.Add("frames = 5")
+                $lines.Add("wall_ms = 3100.0")
+            }
+            "steady" {
+                $lines.Add("wall_ms = 10050.0")
+                $lines.Add("")
+                $lines.Add("[stages.steady.metrics]")
+                $lines.Add("frames = 10")
+                $lines.Add("")
+                $lines.Add("[stages.steady.metrics.frame_time_ms]")
+                $lines.Add("p50_ms = $((& $getM 'steady.frame_p50_ms' 5.0).ToString('F4', $Inv))")
+                $lines.Add("p99_ms = $((& $getM 'steady.frame_p99_ms' 7.2).ToString('F4', $Inv))")
+                if ($IncludeGpu) {
+                    $lines.Add("")
+                    $lines.Add("[stages.steady.metrics.gpu_pass_ms]")
+                    $lines.Add("available = true")
+                    $lines.Add('missing_reason = ""')
+                    $lines.Add("")
+                    $lines.Add("[stages.steady.metrics.gpu_pass_ms.main_opaque_pass]")
+                    $lines.Add("samples = 10")
+                    $lines.Add("p50_ms = $((& $getM 'steady.main_opaque_pass_ms' 2.1).ToString('F4', $Inv))")
+                }
+            }
+            "straight" {
+                $lines.Add("wall_ms = 3200.0")
+                $lines.Add("")
+                $lines.Add("[stages.straight.moving]")
+                $lines.Add("frames = 10")
+                $lines.Add("")
+                $lines.Add("[stages.straight.moving.frame_time_ms]")
+                $lines.Add("p50_ms = $((& $getM 'straight.frame_p50_ms' 6.0).ToString('F4', $Inv))")
+                $lines.Add("p99_ms = $((& $getM 'straight.frame_p99_ms' 9.5).ToString('F4', $Inv))")
+                $lines.Add("")
+                $lines.Add("[stages.straight.moving.route]")
+                $lines.Add("gpu_geom_peak_mib = $((& $getM 'straight.gpu_geom_peak_mib' 128.0).ToString('F4', $Inv))")
+            }
+            "turnaround" {
+                $lines.Add("wall_ms = 8500.0")
+                $lines.Add("")
+                $lines.Add("[stages.turnaround.moving]")
+                $lines.Add("frames = 10")
+                $lines.Add("")
+                $lines.Add("[stages.turnaround.moving.frame_time_ms]")
+                $lines.Add("p50_ms = $((& $getM 'turnaround.frame_p50_ms' 7.0).ToString('F4', $Inv))")
+                $lines.Add("p99_ms = $((& $getM 'turnaround.frame_p99_ms' 11.0).ToString('F4', $Inv))")
+                $lines.Add("")
+                $lines.Add("[stages.turnaround.catch_up]")
+                $lines.Add("frames = 4")
+                $lines.Add("")
+                $lines.Add("[stages.turnaround.catch_up.frame_time_ms]")
+                $lines.Add("p99_ms = $((& $getM 'turnaround.catch_up_p99_ms' 8.5).ToString('F4', $Inv))")
+                $lines.Add("")
+                $lines.Add("[stages.turnaround.delivery_probe]")
+                $lines.Add("coverage_recovery_ms = $((& $getM 'turnaround.coverage_recovery_ms' 45.0).ToString('F4', $Inv))")
+                $lines.Add("global_settle_ms = $((& $getM 'turnaround.global_settle_ms' 120.0).ToString('F4', $Inv))")
+            }
+            "root_jitter" {
+                $lines.Add("wall_ms = 5100.0")
+                $lines.Add("")
+                $lines.Add("[stages.root_jitter.moving]")
+                $lines.Add("frames = 8")
+                $lines.Add("")
+                $lines.Add("[stages.root_jitter.moving.frame_time_ms]")
+                $lines.Add("p50_ms = $((& $getM 'root_jitter.frame_p50_ms' 6.5).ToString('F4', $Inv))")
+                $lines.Add("p99_ms = $((& $getM 'root_jitter.frame_p99_ms' 10.2).ToString('F4', $Inv))")
+                $lines.Add("")
+                $lines.Add("[stages.root_jitter.catch_up]")
+                $lines.Add("frames = 4")
+                $lines.Add("")
+                $lines.Add("[stages.root_jitter.catch_up.frame_time_ms]")
+                $lines.Add("p99_ms = $((& $getM 'root_jitter.catch_up_p99_ms' 7.8).ToString('F4', $Inv))")
+            }
+            "edit" {
+                $lines.Add("wall_ms = $((& $getM 'edit.wall_ms' 420.0).ToString('F4', $Inv))")
+                $lines.Add("")
+                $lines.Add("[stages.edit.block_edits.cpu_edit_ms]")
+                $lines.Add("p50_ms = $((& $getM 'edit.block_cpu_edit_p50_ms' 1.1).ToString('F4', $Inv))")
+                $lines.Add("")
+                $lines.Add("[stages.edit.block_edits.render_schedule_ack_ms]")
+                $lines.Add("p50_ms = $((& $getM 'edit.block_render_ack_p50_ms' 4.5).ToString('F4', $Inv))")
+                $lines.Add("")
+                $lines.Add("[stages.edit.sculpt_edits.cpu_edit_ms]")
+                $lines.Add("p50_ms = $((& $getM 'edit.sculpt_cpu_edit_p50_ms' 1.4).ToString('F4', $Inv))")
+                $lines.Add("")
+                $lines.Add("[stages.edit.sculpt_edits.render_schedule_ack_ms]")
+                $lines.Add("p50_ms = $((& $getM 'edit.sculpt_render_ack_p50_ms' 5.2).ToString('F4', $Inv))")
+            }
+            "persist" {
+                $lines.Add("flush_close_ms = $((& $getM 'persist.flush_close_ms' 18.0).ToString('F4', $Inv))")
+                $lines.Add("reopen_ms = $((& $getM 'persist.reopen_ms' 9.5).ToString('F4', $Inv))")
+                $lines.Add("reboot_reload_ms = $((& $getM 'persist.reboot_reload_ms' 65.0).ToString('F4', $Inv))")
+                $lines.Add("evict_384m_reload_ms = $((& $getM 'persist.evict_384m_reload_ms' 52.0).ToString('F4', $Inv))")
+                $lines.Add("wall_ms = $((& $getM 'persist.wall_ms' 220.0).ToString('F4', $Inv))")
+            }
+            "explore" {
+                $lines.Add("wall_ms = 24000.0")
+                $lines.Add("")
+                $lines.Add("[stages.explore.moving]")
+                $lines.Add("frames = 12")
+                $lines.Add("")
+                $lines.Add("[stages.explore.moving.frame_time_ms]")
+                $lines.Add("p50_ms = $((& $getM 'explore.frame_p50_ms' 7.5).ToString('F4', $Inv))")
+                $lines.Add("p99_ms = $((& $getM 'explore.frame_p99_ms' 12.0).ToString('F4', $Inv))")
+                $lines.Add("")
+                $lines.Add("[stages.explore.delivery_probe]")
+                $lines.Add("coverage_recovery_ms = $((& $getM 'explore.coverage_recovery_ms' 60.0).ToString('F4', $Inv))")
+                $lines.Add("global_settle_ms = $((& $getM 'explore.global_settle_ms' 150.0).ToString('F4', $Inv))")
+            }
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($ExtraTomlTail)) {
+        $lines.Add("")
+        $lines.Add($ExtraTomlTail)
+    }
+
+    [System.IO.File]::WriteAllLines($tomlPath, $lines, [System.Text.Encoding]::UTF8)
     return $tomlPath
 }
 
-function Invoke-BenchAbCli([string[]]$CliArgs) {
-    $allArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $benchAbPath) + $CliArgs
-    $prevErrPref = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    $output = @()
-    $code = 0
-    try {
-        $output = @(& powershell.exe @allArgs 2>&1 | ForEach-Object { "$_" })
-        $code = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $prevErrPref
-    }
-    $summaryPath = ""
-    foreach ($line in $output) {
-        if ($line -match 'artifacts\s*:\s*summary=(.+?)\s+rounds_csv=') {
-            $summaryPath = $Matches[1].Trim()
-        }
-    }
-    return [pscustomobject]@{
-        exit_code    = $code
-        output       = $output
-        summary_path = $summaryPath
-    }
-}
+Write-Host "=== 1. Test-FiniteDouble & Formatting Guards ==="
+Assert-True (-not (Test-FiniteDouble $null)) "null is not a finite double"
+Assert-True (-not (Test-FiniteDouble $false)) "bool false is not silently coerced to 0"
+Assert-True (-not (Test-FiniteDouble $true)) "bool true is not silently coerced to 1"
+Assert-True (-not (Test-FiniteDouble "")) "empty string is not coerced to 0"
+Assert-True (-not (Test-FiniteDouble "0")) "string '0' is not coerced"
+Assert-True (-not (Test-FiniteDouble ([double]::NaN))) "NaN rejected"
+Assert-True (-not (Test-FiniteDouble ([double]::PositiveInfinity))) "+Infinity rejected"
+Assert-True (-not (Test-FiniteDouble ([double]::NegativeInfinity))) "-Infinity rejected"
+Assert-True (Test-FiniteDouble 0.0) "double 0.0 accepted"
+Assert-True (Test-FiniteDouble ([long]42)) "long 42 accepted"
+Assert-Equal (Fmt-Num $null 4) "N/A" "Fmt-Num null renders N/A"
+Assert-Equal (Fmt-Num ([double]::NaN) 4) "N/A" "Fmt-Num NaN renders N/A"
 
-Write-Host "=== 1. Unit Tests: Dispersion, n=1 Undefined Scale, Large-df t-Tables, Non-Finite Guards ==="
-$stOdd = Compute-SpreadStats ([double[]]@(3.0, 1.0, 2.0))
-Assert-Approx $stOdd.mean_ms 2.0 0.0001 "odd sample mean"
-Assert-Approx $stOdd.median_ms 2.0 0.0001 "odd sample median"
-Assert-Approx $stOdd.mad_ms 1.0 0.0001 "odd sample MAD"
-Assert-Approx $stOdd.spread_ms 2.0 0.0001 "odd sample spread"
+Write-Host "=== 2. Student-t 95% Critical Values & 1/df Interpolation ==="
+Assert-Approx (Get-TCrit95 1) 12.706 0.001 "df=1 t_crit95"
+Assert-Approx (Get-TCrit95 2) 4.303 0.001 "df=2 t_crit95"
+Assert-Approx (Get-TCrit95 10) 2.228 0.001 "df=10 t_crit95"
+Assert-Approx (Get-TCrit95 30) 2.042 0.001 "df=30 t_crit95"
+Assert-Approx (Get-TCrit95 40) 2.021 0.001 "df=40 t_crit95"
+Assert-Approx (Get-TCrit95 60) 2.000 0.001 "df=60 t_crit95"
+Assert-Approx (Get-TCrit95 120) 1.980 0.001 "df=120 t_crit95"
+$t35 = Get-TCrit95 35
+$t90 = Get-TCrit95 90
+$t240 = Get-TCrit95 240
+Assert-True ($t35 -lt 2.042 -and $t35 -gt 2.021) "df=35 interpolated strictly between t30 and t40"
+Assert-True ($t90 -lt 2.000 -and $t90 -gt 1.980) "df=90 interpolated strictly between t60 and t120"
+Assert-True ($t240 -lt 1.980 -and $t240 -gt 1.960) "df=240 interpolated strictly between t120 and tInf"
+Assert-True ([double]::IsPositiveInfinity((Get-TCrit95 0))) "df=0 returns +Infinity"
 
-$stEven = Compute-SpreadStats ([double[]]@(10.0, 1.0, 2.0, 3.0))
-Assert-Approx $stEven.mean_ms 4.0 0.0001 "even sample mean"
-Assert-Approx $stEven.median_ms 2.5 0.0001 "even sample median"
-Assert-Approx $stEven.mad_ms 1.0 0.0001 "even sample MAD"
+Write-Host "=== 3. A/A ROPE Calibration Formula (zero hardcoded floors) ==="
+Assert-True ($null -eq (Compute-AaCalibration @([double]5.0) 2.0)) "n=1 A/A returns null"
+$aaCal = Compute-AaCalibration @([double]5.0, 5.1, 5.2) 2.0
+Assert-True ($null -ne $aaCal) "n=3 A/A calibration succeeds"
+Assert-Approx $aaCal.sd 0.1 0.0001 "A/A sample SD = 0.1"
+Assert-Approx $aaCal.aa_sd ([Math]::Sqrt(2.0) * 0.1) 0.0001 "aa_sd = sqrt(2) * sd"
+Assert-Approx $aaCal.rope_delta (2.0 * [Math]::Sqrt(2.0) * 0.1) 0.0001 "rope_delta = 2.0 * aa_sd"
+Assert-Equal $aaCal.rope_source "aa_calibrated" "rope_source is aa_calibrated"
+$aaZero = Compute-AaCalibration @([double]5.0, 5.0, 5.0) 2.0
+Assert-Approx $aaZero.aa_sd 0.0 1e-9 "zero-variance A/A produces aa_sd = 0"
+Assert-Approx $aaZero.rope_delta 0.0 1e-9 "zero-variance A/A produces rope_delta = 0 (no hardcoded floor)"
 
-# (d) n = 1 undefined dispersion (never 0)
-$stOne = Compute-SpreadStats ([double[]]@(2.5))
-Assert-Equal $stOne.count 1 "n=1 count"
-Assert-True ($null -eq $stOne.stddev_ms) "n=1 stddev_ms is null"
-Assert-True ($null -eq $stOne.spread_ms) "n=1 spread_ms is null"
-Assert-True ($null -eq $stOne.mad_ms) "n=1 mad_ms is null"
-Assert-True ($null -eq $stOne.robust_sigma_ms) "n=1 robust_sigma_ms is null"
+Write-Host "=== 4. CI-vs-ROPE Four-State Verdicts ==="
+# 4a. Regressed: CI strictly above +ROPE
+$evReg = Evaluate-AbMetric -MetricName "frame_p50_ms" -IsGpuMetric $false -ExpectedPairs 4 `
+    -PairDeltas @([double]0.80, 0.85, 0.90, 0.82) -RopeDelta 0.30 -AnyRoundInvalid $false -AnyGpuMissing $false `
+    -RopeSource "aa_calibrated" -StageName "steady"
+Assert-Equal $evReg.verdict "regressed" "CI strictly above +ROPE -> regressed"
+Assert-True (-not $evReg.direction_mixed) "all-positive regressed has direction_mixed=false"
 
-$r1 = Make-DummyRounds 1
-$eval1P = Evaluate-AbMetric "steady_p50_ms" $false $r1 ([double[]]@(2.0)) 0.0 $false $false ([double[]]@(6.0)) ([double[]]@(8.0)) "none"
-Assert-Equal $eval1P.verdict "undecided_within_noise" "n=1 yields undecided_within_noise"
-Assert-True ($null -eq $eval1P.sample_noise_scale_ms) "n=1 sample_noise_scale_ms is null (never 0)"
-Assert-True ($null -eq $eval1P.ci95_low_ms) "n=1 ci95_low_ms is null"
-Assert-True ($null -eq $eval1P.t_stat) "n=1 t_stat is null"
-Assert-Equal (Fmt-Num $eval1P.sample_noise_scale_ms 3) "N/A" "n=1 sample_noise_scale_ms renders N/A"
+# 4b. Improved: CI strictly below -ROPE
+$evImp = Evaluate-AbMetric -MetricName "frame_p50_ms" -IsGpuMetric $false -ExpectedPairs 4 `
+    -PairDeltas @([double]-0.80, -0.85, -0.90, -0.82) -RopeDelta 0.30 -AnyRoundInvalid $false -AnyGpuMissing $false `
+    -RopeSource "aa_calibrated" -StageName "steady"
+Assert-Equal $evImp.verdict "improved" "CI strictly below -ROPE -> improved"
 
-# (e) Large-df t-critical checks for 95% and 90%
-Assert-Approx (Get-TCrit95 25) 2.060 0.0005 "t95(df=25) == 2.060"
-Assert-Approx (Get-TCrit95 30) 2.042 0.0005 "t95(df=30) == 2.042"
-Assert-Approx (Get-TCrit95 40) 2.021 0.0005 "t95(df=40) == 2.021"
-Assert-Approx (Get-TCrit95 60) 2.000 0.0005 "t95(df=60) == 2.000"
-Assert-Approx (Get-TCrit95 120) 1.980 0.0005 "t95(df=120) == 1.980"
-Assert-True ((Get-TCrit95 50) -gt 2.000 -and (Get-TCrit95 50) -lt 2.021) "t95(df=50) interpolates between df=40 and df=60"
-Assert-True ((Get-TCrit95 25) -gt (Get-TCrit95 30) -and (Get-TCrit95 30) -gt (Get-TCrit95 40) -and (Get-TCrit95 40) -gt (Get-TCrit95 60) -and (Get-TCrit95 60) -gt (Get-TCrit95 120) -and (Get-TCrit95 120) -gt 1.960) "t95 strictly monotonic across df=25..inf"
+# 4c. Bimodal mixed-sign (n=11) whose 95% CI still clears +/-ROPE
+$bimodalPos = @([double]-0.1, 0.7, 0.7, 0.7, 0.7, 0.7, 4.0, 4.0, 4.0, 4.0, 4.0)
+$evBiPos = Evaluate-AbMetric -MetricName "frame_p99_ms" -IsGpuMetric $false -ExpectedPairs 11 `
+    -PairDeltas $bimodalPos -RopeDelta 0.80 -AnyRoundInvalid $false -AnyGpuMissing $false `
+    -RopeSource "manual_override" -StageName "straight"
+Assert-Equal $evBiPos.verdict "regressed" "bimodal mixed-sign n=11 CI above +ROPE -> regressed"
+Assert-True $evBiPos.direction_mixed "bimodal mixed-sign records direction_mixed=true"
 
-Assert-Approx (Get-TCrit90 25) 1.708 0.0005 "t90(df=25) == 1.708"
-Assert-Approx (Get-TCrit90 30) 1.697 0.0005 "t90(df=30) == 1.697"
-Assert-Approx (Get-TCrit90 40) 1.684 0.0005 "t90(df=40) == 1.684"
-Assert-Approx (Get-TCrit90 60) 1.671 0.0005 "t90(df=60) == 1.671"
-Assert-Approx (Get-TCrit90 120) 1.658 0.0005 "t90(df=120) == 1.658"
-Assert-True ((Get-TCrit90 50) -gt 1.671 -and (Get-TCrit90 50) -lt 1.684) "t90(df=50) interpolates between df=40 and df=60"
-Assert-True ((Get-TCrit90 25) -gt (Get-TCrit90 30) -and (Get-TCrit90 30) -gt (Get-TCrit90 40) -and (Get-TCrit90 40) -gt (Get-TCrit90 60) -and (Get-TCrit90 60) -gt (Get-TCrit90 120) -and (Get-TCrit90 120) -gt 1.645) "t90 strictly monotonic across df=25..inf"
+$bimodalNeg = @($bimodalPos | ForEach-Object { -$_ })
+$evBiNeg = Evaluate-AbMetric -MetricName "frame_p99_ms" -IsGpuMetric $false -ExpectedPairs 11 `
+    -PairDeltas $bimodalNeg -RopeDelta 0.80 -AnyRoundInvalid $false -AnyGpuMissing $false `
+    -RopeSource "manual_override" -StageName "straight"
+Assert-Equal $evBiNeg.verdict "improved" "negated bimodal mixed-sign n=11 CI below -ROPE -> improved"
+Assert-True $evBiNeg.direction_mixed "negated bimodal mixed-sign records direction_mixed=true"
 
-# (g) Non-finite guards in Fmt-Num and Add-TomlNumIfFinite
-Assert-Equal (Fmt-Num $null 4) "N/A" "Fmt-Num null returns N/A"
-Assert-Equal (Fmt-Num ([double]::NaN) 4) "N/A" "Fmt-Num NaN returns N/A"
-Assert-Equal (Fmt-Num ([double]::PositiveInfinity) 4) "N/A" "Fmt-Num +Inf returns N/A"
-Assert-Equal (Fmt-Num ([double]::NegativeInfinity) 4) "N/A" "Fmt-Num -Inf returns N/A"
-$probeLines = New-Object System.Collections.Generic.List[string]
-Add-TomlNumIfFinite $probeLines "nan_k" ([double]::NaN) 4
-Add-TomlNumIfFinite $probeLines "inf_k" ([double]::PositiveInfinity) 4
-Add-TomlNumIfFinite $probeLines "null_k" $null 4
-Add-TomlNumIfFinite $probeLines "ok_k" 1.25 4
-Assert-Equal $probeLines.Count 1 "Add-TomlNumIfFinite omits null/NaN/Inf entries"
-Assert-Equal $probeLines[0] "ok_k = 1.2500" "Add-TomlNumIfFinite emits finite number cleanly"
+# 4d. Statistically significant non-zero YET practically equivalent (inside ROPE!)
+$evStatNonZeroPos = Evaluate-AbMetric -MetricName "frame_p50_ms" -IsGpuMetric $false -ExpectedPairs 5 `
+    -PairDeltas @([double]0.09, 0.10, 0.11, 0.10, 0.10) -RopeDelta 0.25 -AnyRoundInvalid $false -AnyGpuMissing $false `
+    -RopeSource "aa_calibrated" -StageName "steady"
+Assert-True ($evStatNonZeroPos.ci_low -gt 0.0 -and $evStatNonZeroPos.ci_high -lt 0.25) "statistically positive CI strictly inside ROPE"
+Assert-Equal $evStatNonZeroPos.verdict "equivalent" "statistically non-zero (+0.10ms) inside +/-0.25ms ROPE -> equivalent"
+Assert-True ($evStatNonZeroPos.reason -match "statistically non-zero yet fully inside ROPE") "reason explicitly distinguishes stat-nonzero practical equivalence"
 
-# Verify dead -TargetDeltaMs parameter was removed from bench_ab.ps1
-$cmdInfo = Get-Command $benchAbPath
-Assert-True (-not $cmdInfo.Parameters.ContainsKey("TargetDeltaMs")) "dead -TargetDeltaMs parameter removed from bench_ab.ps1"
+$evStatNonZeroNeg = Evaluate-AbMetric -MetricName "frame_p50_ms" -IsGpuMetric $false -ExpectedPairs 5 `
+    -PairDeltas @([double]-0.09, -0.10, -0.11, -0.10, -0.10) -RopeDelta 0.25 -AnyRoundInvalid $false -AnyGpuMissing $false `
+    -RopeSource "aa_calibrated" -StageName "steady"
+Assert-Equal $evStatNonZeroNeg.verdict "equivalent" "statistically non-zero (-0.10ms) inside +/-0.25ms ROPE -> equivalent"
 
-Write-Host ""
-Write-Host "=== 2. Unit Tests: Low-Noise Metric Small Shift & Noise Floor Source Isolation ==="
-$r3 = Make-DummyRounds 3
-# (a) Low-noise GPU pass A/A = 0.006 ms with [+0.039, +0.040, +0.041] MUST report regressed (no hardcoded 0.05 ms practical floor!)
-$evalGpuSmallReg = Evaluate-AbMetric "moving_main_opaque_pass_ms" $true $r3 ([double[]]@(0.039, 0.040, 0.041)) 0.006 $false $false ([double[]]@(1.330, 1.330, 1.330)) ([double[]]@(1.369, 1.370, 1.371)) "aa_calibrated"
-Assert-Equal $evalGpuSmallReg.verdict "regressed" "low-noise GPU pass +0.040 ms vs 0.006 ms A/A floor is regressed (not swallowed)"
-Assert-Equal $evalGpuSmallReg.noise_floor_source "aa_calibrated" "GPU pass records noise_floor_source=aa_calibrated"
-Assert-Approx $evalGpuSmallReg.effective_noise_floor_ms 0.006 0.0001 "GPU pass effective_noise_floor_ms == 0.006"
-Assert-Approx $evalGpuSmallReg.mean_delta_ms 0.040 0.0001 "GPU pass mean_delta_ms == 0.040"
-Assert-Approx $evalGpuSmallReg.median_delta_ms 0.040 0.0001 "GPU pass median_delta_ms == 0.040"
+# 4e. Exact zero diff with positive ROPE vs zero ROPE
+$evZeroPosRope = Evaluate-AbMetric -MetricName "frame_p50_ms" -IsGpuMetric $false -ExpectedPairs 3 `
+    -PairDeltas @([double]0.0, 0.0, 0.0) -RopeDelta 0.20 -AnyRoundInvalid $false -AnyGpuMissing $false `
+    -RopeSource "aa_calibrated" -StageName "steady"
+Assert-Equal $evZeroPosRope.verdict "equivalent" "exact zero diff with positive ROPE -> equivalent"
 
-# Symmetric low-noise GPU pass improvement [-0.039, -0.040, -0.041] vs 0.006 ms A/A floor
-$evalGpuSmallImp = Evaluate-AbMetric "moving_main_opaque_pass_ms" $true $r3 ([double[]]@(-0.039, -0.040, -0.041)) 0.006 $false $false ([double[]]@(1.330, 1.330, 1.330)) ([double[]]@(1.291, 1.290, 1.289)) "aa_calibrated"
-Assert-Equal $evalGpuSmallImp.verdict "improved" "low-noise GPU pass -0.040 ms vs 0.006 ms A/A floor is improved"
+$evZeroNoRope = Evaluate-AbMetric -MetricName "frame_p50_ms" -IsGpuMetric $false -ExpectedPairs 3 `
+    -PairDeltas @([double]0.0, 0.0, 0.0) -RopeDelta 0.0 -AnyRoundInvalid $false -AnyGpuMissing $false `
+    -RopeSource "none" -StageName "steady"
+Assert-Equal $evZeroNoRope.verdict "inconclusive" "exact zero diff with delta=0 cannot prove equivalence -> inconclusive"
 
-# Uncalibrated low-noise steady_p50_ms (+0.15 ms real shift)
-$evalP50Shift = Evaluate-AbMetric "steady_p50_ms" $false $r3 ([double[]]@(0.145, 0.150, 0.155)) 0.0 $false $false ([double[]]@(6.0, 6.0, 6.0)) ([double[]]@(6.145, 6.150, 6.155)) "none"
-Assert-Equal $evalP50Shift.verdict "regressed" "uncalibrated low-noise steady_p50_ms +0.15 ms shift is regressed"
-Assert-Equal $evalP50Shift.noise_floor_source "none" "uncalibrated metric reports noise_floor_source=none"
+# 4f. Delta=0 with CI strictly non-zero -> regressed / improved
+$evNoRopeReg = Evaluate-AbMetric -MetricName "frame_p50_ms" -IsGpuMetric $false -ExpectedPairs 4 `
+    -PairDeltas @([double]0.40, 0.45, 0.42, 0.43) -RopeDelta 0.0 -AnyRoundInvalid $false -AnyGpuMissing $false `
+    -RopeSource "none" -StageName "steady"
+Assert-Equal $evNoRopeReg.verdict "regressed" "delta=0 with CI strictly > 0 -> regressed"
 
-# Manual override without explicit source never impersonates aa_calibrated
-$evalManualDefault = Evaluate-AbMetric "steady_p50_ms" $false $r3 ([double[]]@(0.145, 0.150, 0.155)) 0.05 $false $false
-Assert-Equal $evalManualDefault.noise_floor_source "manual_override" "unspecified positive floor defaults to manual_override (never aa_calibrated)"
+# 4g. Inconclusive cases: n=1, straddling +ROPE, straddling -ROPE, excessive variance spanning whole ROPE
+$evN1 = Evaluate-AbMetric -MetricName "frame_p50_ms" -IsGpuMetric $false -ExpectedPairs 1 `
+    -PairDeltas @([double]2.5) -RopeDelta 0.30 -AnyRoundInvalid $false -AnyGpuMissing $false `
+    -RopeSource "aa_calibrated" -StageName "steady"
+Assert-Equal $evN1.verdict "inconclusive" "n=1 -> inconclusive"
+Assert-True ($null -eq $evN1.sd -and $null -eq $evN1.ci_low -and $null -eq $evN1.ci_high) "n=1 leaves sd and CI null"
 
-Write-Host ""
-Write-Host "=== 3. Unit Tests: High-Noise Metric, Mixed-Sign Strong Regression & IEEE-754 Boundary ==="
-# Flagship moving_p99_ms with A/A = 0.80 ms and +2.4 ms regression
-$evalHighNoiseReg = Evaluate-AbMetric "moving_p99_ms" $false $r3 ([double[]]@(2.1, 2.4, 2.7)) 0.80 $false $false ([double[]]@(11.8, 12.0, 12.2)) ([double[]]@(13.9, 14.4, 14.9)) "aa_calibrated"
-Assert-Equal $evalHighNoiseReg.verdict "regressed" "moving_p99_ms with A/A noise 0.80 ms and +2.4 ms shift is regressed"
-Assert-Equal $evalHighNoiseReg.direction_mixed $false "unanimous regression reports direction_mixed=false"
+$evStraddleHi = Evaluate-AbMetric -MetricName "frame_p50_ms" -IsGpuMetric $false -ExpectedPairs 4 `
+    -PairDeltas @([double]0.20, 0.35, 0.25, 0.40) -RopeDelta 0.30 -AnyRoundInvalid $false -AnyGpuMissing $false `
+    -RopeSource "aa_calibrated" -StageName "steady"
+Assert-True ($evStraddleHi.ci_low -lt 0.30 -and $evStraddleHi.ci_high -gt 0.30) "CI straddles +0.30 boundary"
+Assert-Equal $evStraddleHi.verdict "inconclusive" "CI straddling +ROPE -> inconclusive"
 
-# (b) n = 5 mixed-sign strong regression [-0.1, 4, 4, 4, 4] with floor 0.8 -> regressed with direction_mixed = true
-$r5 = Make-DummyRounds 5
-$evalMixedStrongReg = Evaluate-AbMetric "moving_p99_ms" $false $r5 ([double[]]@(-0.1, 4.0, 4.0, 4.0, 4.0)) 0.80 $false $false ([double[]]@(12.0, 12.0, 12.0, 12.0, 12.0)) ([double[]]@(11.9, 16.0, 16.0, 16.0, 16.0)) "aa_calibrated"
-Assert-Equal $evalMixedStrongReg.verdict "regressed" "n=5 mixed-sign [-0.1,4,4,4,4] with floor 0.8 reports regressed"
-Assert-Equal $evalMixedStrongReg.direction_mixed $true "n=5 mixed-sign regression sets direction_mixed=true"
-Assert-Approx $evalMixedStrongReg.mean_delta_ms 3.18 0.0001 "n=5 mixed-sign mean_delta_ms == 3.18"
-Assert-Approx $evalMixedStrongReg.median_delta_ms 4.00 0.0001 "n=5 mixed-sign median_delta_ms == 4.00"
-Assert-True ($evalMixedStrongReg.ci95_low_ms -gt 0.80) "n=5 mixed-sign 95% CI low > 0.80"
+$evStraddleLo = Evaluate-AbMetric -MetricName "frame_p50_ms" -IsGpuMetric $false -ExpectedPairs 4 `
+    -PairDeltas @([double]-0.20, -0.35, -0.25, -0.40) -RopeDelta 0.30 -AnyRoundInvalid $false -AnyGpuMissing $false `
+    -RopeSource "aa_calibrated" -StageName "steady"
+Assert-Equal $evStraddleLo.verdict "inconclusive" "CI straddling -ROPE -> inconclusive"
 
-# Symmetric n = 5 mixed-sign strong improvement [+0.1, -4, -4, -4, -4] with floor 0.8 -> improved
-$evalMixedStrongImp = Evaluate-AbMetric "moving_p99_ms" $false $r5 ([double[]]@(0.1, -4.0, -4.0, -4.0, -4.0)) 0.80 $false $false ([double[]]@(12.0, 12.0, 12.0, 12.0, 12.0)) ([double[]]@(12.1, 8.0, 8.0, 8.0, 8.0)) "aa_calibrated"
-Assert-Equal $evalMixedStrongImp.verdict "improved" "n=5 mixed-sign [+0.1,-4,-4,-4,-4] with floor 0.8 reports improved"
-Assert-Equal $evalMixedStrongImp.direction_mixed $true "n=5 mixed-sign improvement sets direction_mixed=true"
+$evNoisy = Evaluate-AbMetric -MetricName "frame_p99_ms" -IsGpuMetric $false -ExpectedPairs 4 `
+    -PairDeltas @([double]-1.5, 1.8, -1.2, 1.4) -RopeDelta 0.30 -AnyRoundInvalid $false -AnyGpuMissing $false `
+    -RopeSource "aa_calibrated" -StageName "steady"
+Assert-Equal $evNoisy.verdict "inconclusive" "excessive variance spanning entire ROPE -> inconclusive"
 
-# Weak mixed-sign where CI does not clear floor [-0.1, 1.5, 1.5, 1.5, 1.5] vs floor 0.8 -> undecided_within_noise
-$evalMixedWeak = Evaluate-AbMetric "moving_p99_ms" $false $r5 ([double[]]@(-0.1, 1.5, 1.5, 1.5, 1.5)) 0.80 $false $false ([double[]]@(12.0, 12.0, 12.0, 12.0, 12.0)) ([double[]]@(11.9, 13.5, 13.5, 13.5, 13.5)) "aa_calibrated"
-Assert-Equal $evalMixedWeak.verdict "undecided_within_noise" "n=5 mixed-sign whose 95% CI does not clear floor 0.8 stays undecided_within_noise"
-Assert-Equal $evalMixedWeak.direction_mixed $true "weak mixed-sign still records direction_mixed=true"
+# 4h. IEEE-754 1e-6 boundary tolerance
+$evEpsInside = Evaluate-AbMetric -MetricName "frame_p50_ms" -IsGpuMetric $false -ExpectedPairs 3 `
+    -PairDeltas @([double]0.3000004, 0.3000004, 0.3000004) -RopeDelta 0.30 -AnyRoundInvalid $false -AnyGpuMissing $false `
+    -RopeSource "manual_override" -StageName "steady"
+Assert-Equal $evEpsInside.verdict "equivalent" "ci_high = delta + 4e-7 stays inside ROPE via 1e-6 tolerance"
 
-# Bimodal n = 11 where entire 95% CI clears floor 0.8 despite |median| = 0.7 <= 0.8 (positive & negated mirror)
-$r11 = Make-DummyRounds 11
-$base11 = [double[]]@(12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0)
-$deltasBimodalPos = [double[]]@(-0.1, 0.7, 0.7, 0.7, 0.7, 0.7, 4.0, 4.0, 4.0, 4.0, 4.0)
-$candBimodalPos = [double[]]@($deltasBimodalPos | ForEach-Object { 12.0 + $_ })
-$evalBimodalPos = Evaluate-AbMetric "moving_p99_ms" $false $r11 $deltasBimodalPos 0.80 $false $false $base11 $candBimodalPos "aa_calibrated"
-Assert-Equal $evalBimodalPos.verdict "regressed" "n=11 bimodal [-0.1,0.7*5,4*5] with 95% CI > 0.8 reports regressed despite median=0.7"
-Assert-Equal $evalBimodalPos.direction_mixed $true "n=11 bimodal regression sets direction_mixed=true"
-Assert-Approx $evalBimodalPos.median_delta_ms 0.70 0.0001 "n=11 bimodal regression median_delta_ms == 0.70"
-Assert-True ($null -ne $evalBimodalPos.ci95_low_ms -and $evalBimodalPos.ci95_low_ms -gt 0.80) "n=11 bimodal regression 95% CI low > 0.80"
+$evEpsOutside = Evaluate-AbMetric -MetricName "frame_p50_ms" -IsGpuMetric $false -ExpectedPairs 3 `
+    -PairDeltas @([double]0.300005, 0.300005, 0.300005) -RopeDelta 0.30 -AnyRoundInvalid $false -AnyGpuMissing $false `
+    -RopeSource "manual_override" -StageName "steady"
+Assert-Equal $evEpsOutside.verdict "regressed" "ci_low = delta + 5e-6 clears +ROPE + 1e-6 -> regressed"
 
-$deltasBimodalNeg = [double[]]@(0.1, -0.7, -0.7, -0.7, -0.7, -0.7, -4.0, -4.0, -4.0, -4.0, -4.0)
-$candBimodalNeg = [double[]]@($deltasBimodalNeg | ForEach-Object { 12.0 + $_ })
-$evalBimodalNeg = Evaluate-AbMetric "moving_p99_ms" $false $r11 $deltasBimodalNeg 0.80 $false $false $base11 $candBimodalNeg "aa_calibrated"
-Assert-Equal $evalBimodalNeg.verdict "improved" "n=11 bimodal [0.1,-0.7*5,-4*5] with 95% CI < -0.8 reports improved despite median=-0.7"
-Assert-Equal $evalBimodalNeg.direction_mixed $true "n=11 bimodal improvement sets direction_mixed=true"
-Assert-Approx $evalBimodalNeg.median_delta_ms -0.70 0.0001 "n=11 bimodal improvement median_delta_ms == -0.70"
-Assert-True ($null -ne $evalBimodalNeg.ci95_high_ms -and $evalBimodalNeg.ci95_high_ms -lt -0.80) "n=11 bimodal improvement 95% CI high < -0.80"
+# 4i. GPU missing & invalid & non-finite delta
+$evGpuMiss = Evaluate-AbMetric -MetricName "main_opaque_pass_ms" -IsGpuMetric $true -ExpectedPairs 3 `
+    -PairDeltas @([double]0.1, 0.1, 0.1) -RopeDelta 0.2 -AnyRoundInvalid $false -AnyGpuMissing $true
+Assert-Equal $evGpuMiss.verdict "inconclusive" "missing GPU samples across rounds -> inconclusive"
 
-# (c) IEEE-754 floating-point boundary: 12.8 - 12.0 = 0.8000000000000007 against floor 0.8000 -> undecided_within_noise
-$ieeeDelta = [double](12.8 - 12.0)
-Assert-True ($ieeeDelta -gt 0.8) "sanity: IEEE-754 12.8 - 12.0 exceeds 0.8 in raw double"
-$evalIeeeBoundary = Evaluate-AbMetric "moving_p99_ms" $false $r3 ([double[]]@($ieeeDelta, $ieeeDelta, $ieeeDelta)) 0.80 $false $false ([double[]]@(12.0, 12.0, 12.0)) ([double[]]@(12.8, 12.8, 12.8)) "aa_calibrated"
-Assert-Equal $evalIeeeBoundary.verdict "undecided_within_noise" "IEEE-754 boundary 12.0->12.8 against floor 0.80 stays undecided_within_noise"
+$evNan = Evaluate-AbMetric -MetricName "frame_p50_ms" -IsGpuMetric $false -ExpectedPairs 3 `
+    -PairDeltas @([double]0.1, [double]::NaN, 0.1) -RopeDelta 0.2 -AnyRoundInvalid $false -AnyGpuMissing $false
+Assert-Equal $evNan.verdict "invalid" "NaN pair delta -> invalid"
 
-# Small-sample warning_regressed tier (n=2, unanimous min > floor + eps AND tStat > tCrit90), independent of floor source
-$r2 = Make-DummyRounds 2
-$evalWarnAa = Evaluate-AbMetric "moving_p99_ms" $false $r2 ([double[]]@(2.2, 2.8)) 0.80 $false $false ([double[]]@(11.8, 12.2)) ([double[]]@(14.0, 15.0)) "aa_calibrated"
-Assert-Equal $evalWarnAa.verdict "warning_regressed" "n=2 unanimous large regression with aa_calibrated floor raises warning_regressed"
-$evalWarnManual = Evaluate-AbMetric "moving_p99_ms" $false $r2 ([double[]]@(2.2, 2.8)) 0.80 $false $false ([double[]]@(11.8, 12.2)) ([double[]]@(14.0, 15.0)) "manual_override"
-Assert-Equal $evalWarnManual.verdict "warning_regressed" "n=2 unanimous large regression with manual_override floor raises identical warning_regressed"
-Assert-Equal $evalWarnManual.noise_floor_source "manual_override" "manual_override source preserved on warning_regressed"
+Write-Host "=== 5. Overall Deterministic Aggregation ==="
+Assert-Equal (Resolve-OverallAbVerdict @() $false).verdict "invalid" "0 metrics -> invalid"
+Assert-Equal (Resolve-OverallAbVerdict @($evImp, $evReg, $evStatNonZeroPos) $false).verdict "regressed" "any regressed -> regressed"
+Assert-Equal (Resolve-OverallAbVerdict @($evStatNonZeroPos, $evZeroPosRope) $false).verdict "equivalent" "all equivalent -> equivalent"
+Assert-Equal (Resolve-OverallAbVerdict @($evImp, $evStatNonZeroPos) $false).verdict "improved" "improved + equivalent (zero inconclusive) -> improved"
+Assert-Equal (Resolve-OverallAbVerdict @($evImp, $evStraddleHi) $false).verdict "inconclusive" "improved + inconclusive -> inconclusive"
+Assert-Equal (Resolve-OverallAbVerdict @($evStatNonZeroPos, $evStraddleHi) $false).verdict "inconclusive" "equivalent + inconclusive -> inconclusive"
+Assert-Equal (Resolve-OverallAbVerdict @($evImp) $true).verdict "invalid" "AnyInvalid flag forces invalid"
 
-# Change within A/A noise band (+0.50 ms vs 0.80 ms) stays undecided_within_noise
-$evalWithin = Evaluate-AbMetric "moving_p99_ms" $false $r3 ([double[]]@(0.40, 0.50, 0.60)) 0.80 $false $false ([double[]]@(11.8, 12.0, 12.2)) ([double[]]@(12.2, 12.5, 12.8)) "aa_calibrated"
-Assert-Equal $evalWithin.verdict "undecided_within_noise" "moving_p99_ms +0.50 ms change within 0.80 ms A/A floor stays undecided_within_noise"
+Write-Host "=== 6. Strict TOML v3 Parser Isolation & Validation ==="
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("verdantor-ab-test-" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
 
-# Single-pair outlier spike [0.2, 0.3, 4.0] with 0.80 ms floor -> undecided_within_noise
-$evalSpike = Evaluate-AbMetric "moving_p99_ms" $false $r3 ([double[]]@(0.2, 0.3, 4.0)) 0.80 $false $false ([double[]]@(12.0, 12.0, 12.0)) ([double[]]@(12.2, 12.3, 16.0)) "aa_calibrated"
-Assert-Equal $evalSpike.verdict "undecided_within_noise" "single-pair outlier spike protected by median and CI"
-
-# Uncalibrated 2-pair noisy jitter [0.5, 1.5] (t=2.0 < t90=6.314) -> undecided_within_noise
-$evalNoisy2P = Evaluate-AbMetric "moving_p99_ms" $false $r2 ([double[]]@(0.5, 1.5)) 0.0 $false $false ([double[]]@(12.0, 12.0)) ([double[]]@(12.5, 13.5)) "none"
-Assert-Equal $evalNoisy2P.verdict "undecided_within_noise" "uncalibrated noisy 2-pair jitter stays undecided_within_noise"
-
-Write-Host ""
-Write-Host "=== 4. Unit Tests: Zero-Diff & Fail-Closed Invariants ==="
-$evalZero3 = Evaluate-AbMetric "moving_p99_ms" $false $r3 ([double[]]@(0.0, 0.0, 0.0)) 0.80 $false $false ([double[]]@(12.0, 12.0, 12.0)) ([double[]]@(12.0, 12.0, 12.0)) "aa_calibrated"
-Assert-Equal $evalZero3.verdict "undecided_within_noise" "zero-diff 3-pair moving_p99_ms reports undecided_within_noise"
-Assert-True ($null -ne $evalZero3.mean_delta_ms) "zero-diff mean_delta_ms is non-null"
-Assert-True ($null -ne $evalZero3.median_delta_ms) "zero-diff median_delta_ms is non-null"
-Assert-True ($null -ne $evalZero3.sample_noise_scale_ms) "zero-diff sample_noise_scale_ms is non-null"
-Assert-Approx $evalZero3.mean_delta_ms 0.0 0.0001 "zero-diff mean_delta_ms == 0"
-Assert-Approx $evalZero3.median_delta_ms 0.0 0.0001 "zero-diff median_delta_ms == 0"
-Assert-Approx $evalZero3.sample_noise_scale_ms 0.0 0.0001 "zero-diff sample_noise_scale_ms == 0"
-
-$evalInvalid = Evaluate-AbMetric "steady_p50_ms" $false $r3 ([double[]]@(2.0, 2.0, 2.0)) 0.0 $true $false
-Assert-Equal $evalInvalid.verdict "invalid" "invalid round still yields invalid verdict"
-
-$evalMissingGpu = Evaluate-AbMetric "main_opaque_pass_ms" $true $r3 ([double[]]@(2.0, 2.0, 2.0)) 0.0 $false $true
-Assert-Equal $evalMissingGpu.verdict "undecided_missing_gpu_pass" "missing GPU pass still yields undecided_missing_gpu_pass"
-
-Write-Host ""
-Write-Host "=== 5. End-to-End CLI Replay Tests ==="
-$tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("verdantor-bench-ab-test-" + [Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
 try {
-    # 5a. A/A calibration (moving_p99_ms spread = 0.80 ms, moving_main_opaque_pass_ms spread = 0.006 ms)
-    $aaDir = Join-Path $tmpRoot "aa"
-    $aaOut = Join-Path $tmpRoot "out-aa"
+    # 6a. Array-of-tables smuggling [[validity.details]] must NOT leak into [validity]
+    $smuggledPath = Join-Path $tmpDir "smuggled.toml"
+    $smuggledContent = @'
+schema_version = 3
+suite = "render"
+stages_requested = ["steady"]
+stages_completed = ["steady"]
+quality_standard = "single_strict"
+
+[validity]
+is_valid = false
+acceptance_eligible = false
+all_stages_completed = true
+
+[[validity.details]]
+is_valid = true
+acceptance_eligible = true
+
+[meta.runner]
+artifact_id = "art-a"
+git_commit = "abc1234"
+
+[stages.steady]
+wall_ms = 10000.0
+
+[stages.steady.metrics]
+frames = 10
+
+[stages.steady.metrics.frame_time_ms]
+p50_ms = 5.0
+p99_ms = 7.0
+'@
+    [System.IO.File]::WriteAllText($smuggledPath, $smuggledContent, [System.Text.Encoding]::UTF8)
+    $recSmuggled = Load-RoundReport 1 1 "A" $smuggledPath 0 $false
+    Assert-True (-not $recSmuggled.is_valid) "[[validity.details]] cannot smuggle is_valid=true into [validity]"
+    Assert-True ($recSmuggled.invalid_reason -match "validity_is_valid_not_true") "smuggled validity reports validity_is_valid_not_true"
+
+    # 6b. Multi-line triple-quoted strings rejected
+    $mlRes1 = Parse-StrictTomlContent ('note = """' + "`n[validity]`nis_valid = true`n" + '"""')
+    Assert-True (-not $mlRes1.ok -and $mlRes1.error -ceq "unsupported_multiline_string") "triple double-quoted string rejected"
+    $mlRes2 = Parse-StrictTomlContent ("note = '''`n[validity]`n'''")
+    Assert-True (-not $mlRes2.ok -and $mlRes2.error -ceq "unsupported_multiline_string") "triple single-quoted string rejected"
+
+    # 6c. Wrong-case [stages.Steady] rejected
+    $wrongCasePath = Join-Path $tmpDir "wrongcase.toml"
+    $wrongCaseContent = $smuggledContent.Replace("is_valid = false", "is_valid = true").Replace("acceptance_eligible = false", "acceptance_eligible = true").Replace("[stages.steady]", "[stages.Steady]")
+    [System.IO.File]::WriteAllText($wrongCasePath, $wrongCaseContent, [System.Text.Encoding]::UTF8)
+    $recWrongCase = Load-RoundReport 1 1 "A" $wrongCasePath 0 $false
+    Assert-True (-not $recWrongCase.is_valid) "wrong-case [stages.Steady] rejected"
+    Assert-True ($recWrongCase.invalid_reason -match "missing_stage_table:stages\.steady") "wrong-case reports missing_stage_table:stages.steady"
+
+    # 6d. Non-single_strict, acceptance_eligible=false, warmup-only, non-finite metric
+    $nonStrictPath = Write-MultiStageFixture -Dir $tmpDir -Stem "nonstrict" -ArtifactId "a1" -GitCommit "111" -Stages @("steady") -Metrics @{} -QualityStandard "quick"
+    Assert-True (-not (Load-RoundReport 1 1 "A" $nonStrictPath 0 $false).is_valid) "quality_standard=quick rejected"
+
+    $nonAcceptPath = Write-MultiStageFixture -Dir $tmpDir -Stem "nonaccept" -ArtifactId "a1" -GitCommit "111" -Stages @("steady") -Metrics @{} -AcceptanceEligible $false
+    Assert-True (-not (Load-RoundReport 1 1 "A" $nonAcceptPath 0 $false).is_valid) "acceptance_eligible=false rejected"
+
+    $warmOnlyPath = Write-MultiStageFixture -Dir $tmpDir -Stem "warmonly" -ArtifactId "a1" -GitCommit "111" -Stages @("warmup") -Metrics @{}
+    $recWarmOnly = Load-RoundReport 1 1 "A" $warmOnlyPath 0 $false
+    Assert-True (-not $recWarmOnly.is_valid -and $recWarmOnly.invalid_reason -match "no_measured_stages") "warmup-only round rejected"
+
+    $nanMetricPath = Write-MultiStageFixture -Dir $tmpDir -Stem "nanmetric" -ArtifactId "a1" -GitCommit "111" -Stages @("steady") -Metrics @{}
+    $nanText = (Get-Content -Path $nanMetricPath -Raw -Encoding UTF8) -replace 'p50_ms = 5\.0000', 'p50_ms = nan'
+    [System.IO.File]::WriteAllText($nanMetricPath, $nanText, [System.Text.Encoding]::UTF8)
+    $recNanMetric = Load-RoundReport 1 1 "A" $nanMetricPath 0 $false
+    Assert-True (-not $recNanMetric.is_valid -and $recNanMetric.invalid_reason -match "nonfinite_or_invalid_metric") "non-finite metric value rejected"
+
+    Write-Host "=== 7. End-to-End Multi-Stage A/A Calibration -> A/B Four-State Alignment ==="
+    $allStages = @("warmup", "steady", "straight", "turnaround", "root_jitter", "edit", "persist", "explore")
+    $aaDir = Join-Path $tmpDir "aa-run"
+    $aaOut = Join-Path $tmpDir "aa-out"
     New-Item -ItemType Directory -Path $aaDir -Force | Out-Null
-    $aa1 = Write-BenchFixture $aaDir "aa-1" "sha256:aaa:bytes=100" "1111111" 6.00 8.00 7.00 11.60 1.680 1.327
-    $aa2 = Write-BenchFixture $aaDir "aa-2" "sha256:aaa:bytes=100" "1111111" 6.04 8.20 7.05 12.00 1.700 1.330
-    $aa3 = Write-BenchFixture $aaDir "aa-3" "sha256:aaa:bytes=100" "1111111" 6.08 8.40 7.10 12.40 1.720 1.333
 
-    $aaRes = Invoke-BenchAbCli @("-Mode", "aa", "-Profile", "formal", "-ThermalMode", "cold", "-OutDir", $aaOut, "-ReplayTomls", "$aa1,$aa2,$aa3")
-    Assert-Equal $aaRes.exit_code 0 "E2E AA replay exits 0"
-    Assert-True (-not [string]::IsNullOrWhiteSpace($aaRes.summary_path) -and (Test-Path $aaRes.summary_path)) "E2E AA summary TOML created"
-    Assert-TomlNoNonFiniteTokens $aaRes.summary_path "E2E AA"
-    $aaMap = Parse-FlatToml $aaRes.summary_path
-    Assert-Equal ([int]$aaMap["schema_version"]) 2 "E2E AA schema_version == 2"
-    Assert-Equal ([int]$aaMap["ab_schema_version"]) 2 "E2E AA ab_schema_version == 2"
-    Assert-True (-not $aaMap.ContainsKey("target_delta_ms")) "E2E AA omits removed target_delta_ms"
-    Assert-Equal $aaMap["all_rounds_valid"] $true "E2E AA all_rounds_valid = true"
-    Assert-Approx ([double]$aaMap["aa.moving_p99_ms.spread_ms"]) 0.80 0.001 "E2E AA moving_p99_ms spread_ms == 0.80"
-    Assert-Approx ([double]$aaMap["aa.moving_main_opaque_pass_ms.spread_ms"]) 0.006 0.0005 "E2E AA moving_main_opaque_pass_ms spread_ms == 0.006"
+    $aa1 = Write-MultiStageFixture -Dir $aaDir -Stem "aa1" -ArtifactId "art-base" -GitCommit "aaa1111" -Stages $allStages -Metrics @{
+        "steady.frame_p50_ms" = 5.00; "steady.frame_p99_ms" = 7.00; "steady.main_opaque_pass_ms" = 2.00
+        "straight.frame_p50_ms" = 6.00; "straight.frame_p99_ms" = 9.00
+        "explore.frame_p50_ms" = 7.50; "explore.frame_p99_ms" = 12.00
+        "edit.block_cpu_edit_p50_ms" = 1.00; "persist.flush_close_ms" = 18.00
+    }
+    $aa2 = Write-MultiStageFixture -Dir $aaDir -Stem "aa2" -ArtifactId "art-base" -GitCommit "aaa1111" -Stages $allStages -Metrics @{
+        "steady.frame_p50_ms" = 5.10; "steady.frame_p99_ms" = 7.20; "steady.main_opaque_pass_ms" = 2.05
+        "straight.frame_p50_ms" = 6.10; "straight.frame_p99_ms" = 9.20
+        "explore.frame_p50_ms" = 7.60; "explore.frame_p99_ms" = 12.20
+        "edit.block_cpu_edit_p50_ms" = 1.05; "persist.flush_close_ms" = 18.50
+    }
+    $aa3 = Write-MultiStageFixture -Dir $aaDir -Stem "aa3" -ArtifactId "art-base" -GitCommit "aaa1111" -Stages $allStages -Metrics @{
+        "steady.frame_p50_ms" = 5.20; "steady.frame_p99_ms" = 7.40; "steady.main_opaque_pass_ms" = 2.10
+        "straight.frame_p50_ms" = 6.20; "straight.frame_p99_ms" = 9.40
+        "explore.frame_p50_ms" = 7.70; "explore.frame_p99_ms" = 12.40
+        "edit.block_cpu_edit_p50_ms" = 1.10; "persist.flush_close_ms" = 19.00
+    }
 
-    # 5b. E2E AB (3 pairs, AB/BA/AB) with A/A calibration:
-    #   - moving_p99_ms: +2.4 ms regression vs 0.80 ms A/A floor -> regressed
-    #   - moving_main_opaque_pass_ms: +0.040 ms ([0.039, 0.040, 0.041]) vs 0.006 ms A/A floor -> regressed
-    #   - steady_p99_ms: +0.20 ms within 0.40 ms A/A floor -> undecided_within_noise
-    #   - steady_p50_ms: 0.00 ms identical -> undecided_within_noise
-    $abDir = Join-Path $tmpRoot "ab-mixed"
-    $abOut = Join-Path $tmpRoot "out-ab-mixed"
+    $aaRun = Invoke-BenchAbSubprocess @("-Mode", "aa", "-ThermalMode", "cold", "-OutDir", $aaOut, "-ReplayTomls", "$aa1,$aa2,$aa3")
+    Assert-Equal $aaRun.exit_code 0 "multi-stage A/A calibration exits 0"
+    $aaSummaryPath = (Get-ChildItem -Path $aaOut -Filter "ab-summary-aa-*.toml" | Select-Object -First 1).FullName
+    Assert-True (-not [string]::IsNullOrWhiteSpace($aaSummaryPath)) "A/A summary TOML generated"
+    Assert-TomlNoNonFiniteTokens $aaSummaryPath "A/A summary"
+
+    $aaDoc = Parse-StrictToml $aaSummaryPath
+    Assert-True $aaDoc.ok "A/A summary parses cleanly under strict TOML v3"
+    Assert-Equal (Get-TomlInt $aaDoc "" "ab_schema_version") 3 "A/A ab_schema_version = 3"
+    Assert-Equal (Get-TomlBool $aaDoc "" "all_rounds_valid") $true "A/A all_rounds_valid = true"
+    $aaAligned = Get-TomlStringArray $aaDoc "" "aligned_stages"
+    Assert-True (Test-StringArrayEqualOrdinal $aaAligned @("steady", "straight", "turnaround", "root_jitter", "edit", "persist", "explore")) "warmup skipped and all 7 measured stages aligned"
+    Assert-TomlKeyNumeric $aaDoc "aa.steady.frame_p50_ms" "aa_sd" ([Math]::Sqrt(2.0) * 0.1) 0.0005 "A/A steady.frame_p50_ms aa_sd matches sqrt(2)*sd"
+    Assert-TomlKeyNumeric $aaDoc "aa.steady.frame_p50_ms" "rope_delta" (2.0 * [Math]::Sqrt(2.0) * 0.1) 0.0005 "A/A steady.frame_p50_ms rope_delta = 2*aa_sd"
+    Assert-Equal (Get-TomlString $aaDoc "aa.steady.frame_p50_ms" "rope_source") "aa_calibrated" "A/A rope_source = aa_calibrated"
+
+    # Now run AB replay using that A/A baseline (3 pairs = 6 rounds, AB/BA/AB) where:
+    # - steady.frame_p50_ms shifts +0.08 ms (statistically non-zero yet inside ROPE +/-0.2828 ms -> equivalent!)
+    # - straight.frame_p50_ms improves -1.20 ms (strictly below -0.2828 ms -> improved!)
+    # - explore.frame_p99_ms regresses +2.00 ms (strictly above +0.5657 ms -> regressed!)
+    $abDir = Join-Path $tmpDir "ab-run"
+    $abOut = Join-Path $tmpDir "ab-out"
     New-Item -ItemType Directory -Path $abDir -Force | Out-Null
-    $p1a = Write-BenchFixture $abDir "p1-a" "sha256:aaa:bytes=100" "1111111" 6.00 8.10 7.00 11.80 1.70 1.330
-    $p1b = Write-BenchFixture $abDir "p1-b" "sha256:bbb:bytes=100" "2222222" 6.00 8.30 7.05 13.90 1.84 1.369
-    $p2b = Write-BenchFixture $abDir "p2-b" "sha256:bbb:bytes=100" "2222222" 6.00 8.35 7.02 14.40 1.85 1.370
-    $p2a = Write-BenchFixture $abDir "p2-a" "sha256:aaa:bytes=100" "1111111" 6.00 8.15 7.00 12.00 1.70 1.330
-    $p3a = Write-BenchFixture $abDir "p3-a" "sha256:aaa:bytes=100" "1111111" 6.00 8.20 7.00 12.20 1.70 1.330
-    $p3b = Write-BenchFixture $abDir "p3-b" "sha256:bbb:bytes=100" "2222222" 6.00 8.40 7.04 14.90 1.86 1.371
 
-    $abRes = Invoke-BenchAbCli @(
-        "-Mode", "ab", "-Profile", "formal", "-ThermalMode", "cold",
-        "-AaBaselineToml", $aaRes.summary_path,
-        "-OutDir", $abOut,
-        "-ReplayTomls", "$p1a,$p1b,$p2b,$p2a,$p3a,$p3b",
-        "-ReplayLabels", "A,B,B,A,A,B"
-    )
-    Assert-Equal $abRes.exit_code 0 "E2E AB calibrated replay exits 0"
-    Assert-TomlNoNonFiniteTokens $abRes.summary_path "E2E AB calibrated"
-    $abMap = Parse-FlatToml $abRes.summary_path
-    Assert-Equal ([int]$abMap["ab_schema_version"]) 2 "E2E AB ab_schema_version == 2"
-    Assert-True (-not $abMap.ContainsKey("target_delta_ms")) "E2E AB omits removed target_delta_ms"
-    Assert-True (-not $abMap.ContainsKey("verdict.moving_p99_ms.practical_floor_ms")) "E2E AB omits removed practical_floor_ms"
-    Assert-Equal $abMap["verdict.moving_p99_ms.verdict"] "regressed" "E2E AB moving_p99_ms (+2.4 ms vs 0.80 ms A/A) is regressed"
-    Assert-Equal $abMap["verdict.moving_p99_ms.noise_floor_source"] "aa_calibrated" "E2E AB moving_p99_ms noise_floor_source == aa_calibrated"
-    Assert-Equal $abMap["verdict.moving_main_opaque_pass_ms.verdict"] "regressed" "E2E AB moving_main_opaque_pass_ms (+0.040 ms vs 0.006 ms A/A) is regressed"
-    Assert-Equal $abMap["verdict.moving_main_opaque_pass_ms.noise_floor_source"] "aa_calibrated" "E2E AB moving_main_opaque_pass_ms noise_floor_source == aa_calibrated"
-    Assert-Equal $abMap["verdict.steady_p99_ms.verdict"] "undecided_within_noise" "E2E AB steady_p99_ms (+0.20 ms within 0.40 ms A/A) is undecided_within_noise"
-    Assert-Equal $abMap["verdict.steady_p50_ms.verdict"] "undecided_within_noise" "E2E AB steady_p50_ms (0.00 ms) is undecided_within_noise"
-
-    # 5c. (f) E2E AB zero-diff using IDENTICAL artifact identity across A and B and real parsed non-zero metrics
-    $zeroDir = Join-Path $tmpRoot "ab-zero-same-artifact"
-    $zeroOut = Join-Path $tmpRoot "out-ab-zero-same-artifact"
-    New-Item -ItemType Directory -Path $zeroDir -Force | Out-Null
-    $z1a = Write-BenchFixture $zeroDir "z1-a" "sha256:samebin:bytes=2048" "97b8a6b" 6.12 8.45 7.23 12.34 1.71 1.34
-    $z1b = Write-BenchFixture $zeroDir "z1-b" "sha256:samebin:bytes=2048" "97b8a6b" 6.12 8.45 7.23 12.34 1.71 1.34
-    $z2b = Write-BenchFixture $zeroDir "z2-b" "sha256:samebin:bytes=2048" "97b8a6b" 6.12 8.45 7.23 12.34 1.71 1.34
-    $z2a = Write-BenchFixture $zeroDir "z2-a" "sha256:samebin:bytes=2048" "97b8a6b" 6.12 8.45 7.23 12.34 1.71 1.34
-    $z3a = Write-BenchFixture $zeroDir "z3-a" "sha256:samebin:bytes=2048" "97b8a6b" 6.12 8.45 7.23 12.34 1.71 1.34
-    $z3b = Write-BenchFixture $zeroDir "z3-b" "sha256:samebin:bytes=2048" "97b8a6b" 6.12 8.45 7.23 12.34 1.71 1.34
-
-    $zeroRes = Invoke-BenchAbCli @(
-        "-Mode", "ab", "-Profile", "formal", "-ThermalMode", "cold",
-        "-OutDir", $zeroOut,
-        "-ReplayTomls", "$z1a,$z1b,$z2b,$z2a,$z3a,$z3b",
-        "-ReplayLabels", "A,B,B,A,A,B"
-    )
-    Assert-Equal $zeroRes.exit_code 0 "E2E zero-diff identical-artifact replay exits 0"
-    Assert-TomlNoNonFiniteTokens $zeroRes.summary_path "E2E zero-diff"
-    $zeroMap = Parse-FlatToml $zeroRes.summary_path
-    $expectedBaselines = @{
-        "steady_p50_ms"              = 6.12
-        "steady_p99_ms"              = 8.45
-        "moving_p50_ms"              = 7.23
-        "moving_p99_ms"              = 12.34
-        "main_opaque_pass_ms"        = 1.71
-        "moving_main_opaque_pass_ms" = 1.34
-    }
-    foreach ($m in @("steady_p50_ms", "steady_p99_ms", "moving_p50_ms", "moving_p99_ms", "main_opaque_pass_ms", "moving_main_opaque_pass_ms")) {
-        Assert-Equal $zeroMap["verdict.$m.verdict"] "undecided_within_noise" "E2E zero-diff $m reports undecided_within_noise"
-        Assert-True ($zeroMap.ContainsKey("verdict.$m.baseline_median_ms") -and $null -ne $zeroMap["verdict.$m.baseline_median_ms"]) "E2E zero-diff $m baseline_median_ms key present and non-null"
-        Assert-True ($zeroMap.ContainsKey("verdict.$m.candidate_median_ms") -and $null -ne $zeroMap["verdict.$m.candidate_median_ms"]) "E2E zero-diff $m candidate_median_ms key present and non-null"
-        Assert-True ($zeroMap.ContainsKey("verdict.$m.mean_delta_ms") -and $null -ne $zeroMap["verdict.$m.mean_delta_ms"]) "E2E zero-diff $m mean_delta_ms key present and non-null"
-        Assert-True ($zeroMap.ContainsKey("verdict.$m.sample_noise_scale_ms") -and $null -ne $zeroMap["verdict.$m.sample_noise_scale_ms"]) "E2E zero-diff $m sample_noise_scale_ms key present and non-null"
-        Assert-Approx ([double]$zeroMap["verdict.$m.baseline_median_ms"]) $expectedBaselines[$m] 0.001 "E2E zero-diff $m parsed real non-zero baseline_median_ms"
-        Assert-Approx ([double]$zeroMap["verdict.$m.candidate_median_ms"]) $expectedBaselines[$m] 0.001 "E2E zero-diff $m parsed real non-zero candidate_median_ms"
-        Assert-Approx ([double]$zeroMap["verdict.$m.mean_delta_ms"]) 0.0 0.0001 "E2E zero-diff $m mean_delta_ms == 0"
-        Assert-Approx ([double]$zeroMap["verdict.$m.sample_noise_scale_ms"]) 0.0 0.0001 "E2E zero-diff $m sample_noise_scale_ms == 0"
-    }
-
-    # 5d. (c)+(g) E2E IEEE-754 boundary (12.0 -> 12.8 vs manual -NoiseFloorMs 0.8) + zero-variance non-zero shift (t_stat=+Inf omitted from TOML)
-    $edgeDir = Join-Path $tmpRoot "ab-ieee-inf"
-    $edgeOut = Join-Path $tmpRoot "out-ab-ieee-inf"
-    New-Item -ItemType Directory -Path $edgeDir -Force | Out-Null
-    $e1a = Write-BenchFixture $edgeDir "e1-a" "sha256:aaa:bytes=100" "1111111" 6.00 8.00 7.00 12.00 1.70 1.33
-    $e1b = Write-BenchFixture $edgeDir "e1-b" "sha256:bbb:bytes=100" "2222222" 7.50 8.00 7.00 12.80 1.70 1.33
-    $e2b = Write-BenchFixture $edgeDir "e2-b" "sha256:bbb:bytes=100" "2222222" 7.50 8.00 7.00 12.80 1.70 1.33
-    $e2a = Write-BenchFixture $edgeDir "e2-a" "sha256:aaa:bytes=100" "1111111" 6.00 8.00 7.00 12.00 1.70 1.33
-    $e3a = Write-BenchFixture $edgeDir "e3-a" "sha256:aaa:bytes=100" "1111111" 6.00 8.00 7.00 12.00 1.70 1.33
-    $e3b = Write-BenchFixture $edgeDir "e3-b" "sha256:bbb:bytes=100" "2222222" 7.50 8.00 7.00 12.80 1.70 1.33
-
-    $edgeRes = Invoke-BenchAbCli @(
-        "-Mode", "ab", "-Profile", "formal", "-ThermalMode", "cold",
-        "-NoiseFloorMs", "0.8",
-        "-OutDir", $edgeOut,
-        "-ReplayTomls", "$e1a,$e1b,$e2b,$e2a,$e3a,$e3b",
-        "-ReplayLabels", "A,B,B,A,A,B"
-    )
-    Assert-Equal $edgeRes.exit_code 0 "E2E IEEE-754 + zero-variance replay exits 0"
-    Assert-TomlNoNonFiniteTokens $edgeRes.summary_path "E2E IEEE-754 + zero-variance"
-    $edgeMap = Parse-FlatToml $edgeRes.summary_path
-    Assert-Equal $edgeMap["verdict.moving_p99_ms.verdict"] "undecided_within_noise" "E2E IEEE-754 12.0->12.8 vs 0.8 floor stays undecided_within_noise"
-    Assert-Equal $edgeMap["verdict.moving_p99_ms.noise_floor_source"] "manual_override" "E2E manual -NoiseFloorMs sets noise_floor_source=manual_override"
-    Assert-Equal $edgeMap["verdict.steady_p50_ms.verdict"] "regressed" "E2E zero-variance +1.5 ms shift vs 0.8 floor reports regressed"
-    Assert-True (-not $edgeMap.ContainsKey("verdict.steady_p50_ms.t_stat")) "E2E zero-variance infinite t_stat omitted cleanly from TOML"
-
-    # 5e. (d)+(g) E2E n=1 pair: sample_noise_scale_ms omitted in TOML (never 0 or MISSING) and rendered N/A in stdout
-    $oneDir = Join-Path $tmpRoot "ab-1pair"
-    $oneOut = Join-Path $tmpRoot "out-ab-1pair"
-    New-Item -ItemType Directory -Path $oneDir -Force | Out-Null
-    $o1a = Write-BenchFixture $oneDir "o1-a" "sha256:aaa:bytes=100" "1111111" 6.00 8.00 7.00 12.00 1.70 1.33
-    $o1b = Write-BenchFixture $oneDir "o1-b" "sha256:bbb:bytes=100" "2222222" 7.00 9.00 8.00 14.00 1.90 1.50
-
-    $oneRes = Invoke-BenchAbCli @(
-        "-Mode", "ab", "-Profile", "formal", "-ThermalMode", "cold",
-        "-OutDir", $oneOut,
-        "-ReplayTomls", "$o1a,$o1b",
-        "-ReplayLabels", "A,B"
-    )
-    Assert-Equal $oneRes.exit_code 0 "E2E n=1 replay exits 0"
-    Assert-TomlNoNonFiniteTokens $oneRes.summary_path "E2E n=1"
-    $oneMap = Parse-FlatToml $oneRes.summary_path
-    Assert-Equal $oneMap["verdict.moving_p99_ms.verdict"] "undecided_within_noise" "E2E n=1 moving_p99_ms is undecided_within_noise"
-    Assert-True (-not $oneMap.ContainsKey("verdict.moving_p99_ms.sample_noise_scale_ms")) "E2E n=1 omits undefined sample_noise_scale_ms from TOML"
-    Assert-True (($oneRes.output -join "`n") -match 'noise=N/A') "E2E n=1 renders noise=N/A on stdout"
-
-    # 5f. (b) E2E n=5 mixed-sign strong regression [-0.1, 4, 4, 4, 4] with A/A floor 0.80 ms
-    $m5Dir = Join-Path $tmpRoot "ab-5pair-mixed"
-    $m5Out = Join-Path $tmpRoot "out-ab-5pair-mixed"
-    New-Item -ItemType Directory -Path $m5Dir -Force | Out-Null
-    $m5Deltas = @(-0.1, 4.0, 4.0, 4.0, 4.0)
-    $m5Tomls = @()
-    $m5Labels = @()
-    for ($p = 0; $p -lt 5; $p++) {
-        $fa = Write-BenchFixture $m5Dir "m$p-a" "sha256:aaa:bytes=100" "1111111" 6.00 8.00 7.00 12.00 1.70 1.33
-        $fb = Write-BenchFixture $m5Dir "m$p-b" "sha256:bbb:bytes=100" "2222222" 6.00 8.00 7.00 (12.00 + $m5Deltas[$p]) 1.70 1.33
-        if (($p % 2) -eq 0) {
-            $m5Tomls += $fa; $m5Tomls += $fb
-            $m5Labels += "A"; $m5Labels += "B"
-        } else {
-            $m5Tomls += $fb; $m5Tomls += $fa
-            $m5Labels += "B"; $m5Labels += "A"
+    $abFiles = New-Object System.Collections.Generic.List[string]
+    $abLabels = @("A", "B", "B", "A", "A", "B")
+    $pairOffsets = @(0.00, 0.01, -0.01)
+    for ($idx = 0; $idx -lt 6; $idx++) {
+        $lbl = $abLabels[$idx]
+        $pIdx = [int][Math]::Floor($idx / 2)
+        $jit = $pairOffsets[$pIdx]
+        $isB = ($lbl -ceq "B")
+        $metrics = @{
+            "steady.frame_p50_ms"        = $(if ($isB) { 5.08 + $jit } else { 5.00 + $jit })
+            "steady.frame_p99_ms"        = $(if ($isB) { 7.05 + $jit } else { 7.00 + $jit })
+            "steady.main_opaque_pass_ms" = $(if ($isB) { 2.01 + $jit } else { 2.00 + $jit })
+            "straight.frame_p50_ms"      = $(if ($isB) { 4.80 + $jit } else { 6.00 + $jit })
+            "straight.frame_p99_ms"      = $(if ($isB) { 8.00 + $jit } else { 9.00 + $jit })
+            "explore.frame_p50_ms"       = $(if ($isB) { 7.52 + $jit } else { 7.50 + $jit })
+            "explore.frame_p99_ms"       = $(if ($isB) { 14.00 + $jit } else { 12.00 + $jit })
+            "edit.block_cpu_edit_p50_ms" = $(if ($isB) { 1.01 } else { 1.00 })
+            "persist.flush_close_ms"     = $(if ($isB) { 18.10 } else { 18.00 })
         }
+        $art = if ($isB) { "art-cand" } else { "art-base" }
+        $sha = if ($isB) { "bbb2222" } else { "aaa1111" }
+        $p = Write-MultiStageFixture -Dir $abDir -Stem "r$idx-$lbl" -ArtifactId $art -GitCommit $sha -Stages $allStages -Metrics $metrics
+        $abFiles.Add($p)
     }
-    $m5Res = Invoke-BenchAbCli @(
-        "-Mode", "ab", "-Profile", "formal", "-ThermalMode", "cold",
-        "-AaBaselineToml", $aaRes.summary_path,
-        "-OutDir", $m5Out,
-        "-ReplayTomls", ($m5Tomls -join ","),
-        "-ReplayLabels", ($m5Labels -join ",")
+
+    $abRun = Invoke-BenchAbSubprocess @(
+        "-Mode", "ab", "-ThermalMode", "cold", "-OutDir", $abOut,
+        "-AaBaselineToml", $aaSummaryPath,
+        "-ReplayTomls", ($abFiles -join ","),
+        "-ReplayLabels", ($abLabels -join ",")
     )
-    Assert-Equal $m5Res.exit_code 0 "E2E n=5 mixed-sign replay exits 0"
-    Assert-TomlNoNonFiniteTokens $m5Res.summary_path "E2E n=5 mixed-sign"
-    $m5Map = Parse-FlatToml $m5Res.summary_path
-    Assert-Equal $m5Map["verdict.moving_p99_ms.verdict"] "regressed" "E2E n=5 mixed-sign [-0.1,4,4,4,4] reports regressed"
-    Assert-Equal $m5Map["verdict.moving_p99_ms.direction_mixed"] $true "E2E n=5 mixed-sign sets direction_mixed=true in TOML"
+    Assert-Equal $abRun.exit_code 0 "multi-stage A/B with A/A baseline exits 0"
+    $abSummaryPath = (Get-ChildItem -Path $abOut -Filter "ab-summary-ab-*.toml" | Select-Object -First 1).FullName
+    Assert-True (-not [string]::IsNullOrWhiteSpace($abSummaryPath)) "A/B summary TOML generated"
+    Assert-TomlNoNonFiniteTokens $abSummaryPath "A/B summary"
+
+    $abDoc = Parse-StrictToml $abSummaryPath
+    Assert-True $abDoc.ok "A/B summary parses cleanly under strict TOML v3"
+    Assert-Equal (Get-TomlInt $abDoc "" "ab_schema_version") 3 "A/B ab_schema_version = 3"
+    Assert-Equal (Get-TomlBool $abDoc "" "all_rounds_valid") $true "A/B all_rounds_valid = true"
+    Assert-Equal (Get-TomlString $abDoc "verdict.steady.frame_p50_ms" "verdict") "equivalent" "steady.frame_p50_ms (+0.08ms inside +/-0.28ms AA ROPE) -> equivalent"
+    Assert-Equal (Get-TomlString $abDoc "verdict.steady.frame_p50_ms" "rope_source") "aa_calibrated" "steady.frame_p50_ms uses aa_calibrated ROPE"
+    Assert-TomlKeyNumeric $abDoc "verdict.steady.frame_p50_ms" "mean" 0.08 0.001 "steady.frame_p50_ms mean = 0.08"
+    Assert-Equal (Get-TomlString $abDoc "verdict.straight.frame_p50_ms" "verdict") "improved" "straight.frame_p50_ms (-1.20ms) -> improved"
+    Assert-Equal (Get-TomlString $abDoc "verdict.explore.frame_p99_ms" "verdict") "regressed" "explore.frame_p99_ms (+2.00ms) -> regressed"
+    Assert-Equal (Get-TomlString $abDoc "stages.steady" "verdict") "equivalent" "stage steady summary verdict = equivalent"
+    Assert-Equal (Get-TomlString $abDoc "stages.explore" "verdict") "regressed" "stage explore summary verdict = regressed"
+    Assert-Equal (Get-TomlString $abDoc "overall" "verdict") "regressed" "overall verdict = regressed when explore regressed"
+
+    Write-Host "=== 8. Negative Integration Guards (Stage Mismatch, Incomplete Pair, Inconsistent GPU, CLI Errors) ==="
+    # 8a. Stage set mismatch rejected
+    $misDir = Join-Path $tmpDir "mis"
+    $misOut = Join-Path $tmpDir "mis-out"
+    New-Item -ItemType Directory -Path $misDir -Force | Out-Null
+    $mA = Write-MultiStageFixture -Dir $misDir -Stem "mA" -ArtifactId "a1" -GitCommit "111" -Stages @("warmup", "steady", "straight") -Metrics @{}
+    $mB = Write-MultiStageFixture -Dir $misDir -Stem "mB" -ArtifactId "b1" -GitCommit "222" -Stages @("warmup", "steady", "explore") -Metrics @{}
+    $misRun = Invoke-BenchAbSubprocess @("-Mode", "ab", "-OutDir", $misOut, "-ReplayTomls", "$mA,$mB", "-ReplayLabels", "A,B")
+    Assert-Equal $misRun.exit_code 1 "stage set mismatch fails with exit 1"
+    $misDoc = Parse-StrictToml (Get-ChildItem -Path $misOut -Filter "ab-summary-ab-*.toml" | Select-Object -First 1).FullName
+    Assert-Equal (Get-TomlBool $misDoc "" "all_rounds_valid") $false "stage mismatch marks all_rounds_valid=false"
+    Assert-Equal (Get-TomlString $misDoc "overall" "verdict") "invalid" "stage mismatch marks overall verdict=invalid"
+
+    # 8b. Incomplete AB pair (A, A) sets all_rounds_valid=false consistently BEFORE summary header
+    $incOut = Join-Path $tmpDir "inc-out"
+    $pA1 = Write-MultiStageFixture -Dir $misDir -Stem "pA1" -ArtifactId "a1" -GitCommit "111" -Stages @("steady") -Metrics @{}
+    $pA2 = Write-MultiStageFixture -Dir $misDir -Stem "pA2" -ArtifactId "a1" -GitCommit "111" -Stages @("steady") -Metrics @{}
+    $incRun = Invoke-BenchAbSubprocess @("-Mode", "ab", "-OutDir", $incOut, "-ReplayTomls", "$pA1,$pA2", "-ReplayLabels", "A,A")
+    Assert-Equal $incRun.exit_code 1 "incomplete AB pair (A,A) fails with exit 1"
+    $incDoc = Parse-StrictToml (Get-ChildItem -Path $incOut -Filter "ab-summary-ab-*.toml" | Select-Object -First 1).FullName
+    Assert-Equal (Get-TomlBool $incDoc "" "all_rounds_valid") $false "incomplete AB pair marks all_rounds_valid=false"
+    Assert-Equal (Get-TomlString $incDoc "overall" "verdict") "invalid" "incomplete AB pair marks overall=invalid"
+
+    # 8c. GPU timing missing on Round 1 (present on Round 2..4) must be flagged any_gpu_missing -> inconclusive
+    $gpuDir = Join-Path $tmpDir "gpu"
+    $gpuOut = Join-Path $tmpDir "gpu-out"
+    New-Item -ItemType Directory -Path $gpuDir -Force | Out-Null
+    $g1 = Write-MultiStageFixture -Dir $gpuDir -Stem "g1" -ArtifactId "a1" -GitCommit "111" -Stages @("steady") -Metrics @{} -IncludeGpu $false
+    $g2 = Write-MultiStageFixture -Dir $gpuDir -Stem "g2" -ArtifactId "b1" -GitCommit "222" -Stages @("steady") -Metrics @{} -IncludeGpu $true
+    $g3 = Write-MultiStageFixture -Dir $gpuDir -Stem "g3" -ArtifactId "b1" -GitCommit "222" -Stages @("steady") -Metrics @{} -IncludeGpu $true
+    $g4 = Write-MultiStageFixture -Dir $gpuDir -Stem "g4" -ArtifactId "a1" -GitCommit "111" -Stages @("steady") -Metrics @{} -IncludeGpu $true
+    $gpuRun = Invoke-BenchAbSubprocess @("-Mode", "ab", "-RopeDelta", "0.25", "-OutDir", $gpuOut, "-ReplayTomls", "$g1,$g2,$g3,$g4", "-ReplayLabels", "A,B,B,A")
+    Assert-Equal $gpuRun.exit_code 0 "inconsistent GPU timing still completes cleanly"
+    $gpuDoc = Parse-StrictToml (Get-ChildItem -Path $gpuOut -Filter "ab-summary-ab-*.toml" | Select-Object -First 1).FullName
+    Assert-Equal (Get-TomlString $gpuDoc "verdict.steady.main_opaque_pass_ms" "verdict") "inconclusive" "GPU missing on Round 1 is caught and marked inconclusive"
+
+    # 8d. CLI flag guards
+    $cli1 = Invoke-BenchAbSubprocess @("-Suite", "render", "-Stages", "steady")
+    Assert-Equal $cli1.exit_code 2 "-Suite and -Stages mutually exclusive (exit 2)"
+    $cli2 = Invoke-BenchAbSubprocess @("-RopeDelta", "0.2", "-NoiseFloor", "0.3")
+    Assert-Equal $cli2.exit_code 2 "-RopeDelta and -NoiseFloor mutually exclusive (exit 2)"
+    $cli3 = Invoke-BenchAbSubprocess @("-WarmupSecs", "1.0")
+    Assert-Equal $cli3.exit_code 2 "sub-floor -WarmupSecs rejected (exit 2)"
+    $cli4 = Invoke-BenchAbSubprocess @("-SteadySecs", "5.0")
+    Assert-Equal $cli4.exit_code 2 "sub-floor -SteadySecs rejected (exit 2)"
+    $cli5 = Invoke-BenchAbSubprocess @("-Suite", "Render")
+    Assert-Equal $cli5.exit_code 2 "wrong-case -Suite Render rejected (exit 2)"
+
+    Write-Host "=== 9. Live AB/BA Alternation via Real scripts/bench_runner.ps1 ==="
+    $liveDir = Join-Path $tmpDir "live"
+    $liveOut = Join-Path $tmpDir "live-out"
+    New-Item -ItemType Directory -Path $liveDir -Force | Out-Null
+    $orderLog = Join-Path $liveDir "exec-order.log"
+
+    $buildStub = {
+        param([string]$ExePath, [string]$Tag, [string]$Commit, [string]$P50, [string]$P99)
+        $src = @"
+using System;
+using System.IO;
+using System.Text;
+
+public static class StubBin$Tag {
+    public static int Main(string[] args) {
+        string outPath = null;
+        string artifactId = "stub-$Tag";
+        for (int i = 0; i < args.Length; i++) {
+            if (args[i] == "--bench-out" && i + 1 < args.Length) { outPath = args[++i]; }
+            else if (args[i] == "--bench-artifact-id" && i + 1 < args.Length) { artifactId = args[++i]; }
+        }
+        if (string.IsNullOrEmpty(outPath)) return 11;
+        string logPath = @"$orderLog";
+        File.AppendAllText(logPath, "$Tag" + Environment.NewLine, Encoding.UTF8);
+        string dir = Path.GetDirectoryName(outPath);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        string stem = Path.GetFileNameWithoutExtension(outPath);
+        string csvPath = Path.Combine(dir, stem + ".frames.csv");
+        var csv = new StringBuilder();
+        csv.AppendLine("frame,stage,phase,dt_ms");
+        for (int k = 1; k <= 5; k++) csv.AppendLine(k + ",warmup,warmup,6.0000");
+        for (int k = 6; k <= 15; k++) csv.AppendLine(k + ",steady,steady,$P50");
+        File.WriteAllText(csvPath, csv.ToString(), Encoding.UTF8);
+        string escCsv = csvPath.Replace("\\", "\\\\");
+        string toml =
+            "schema_version = 3\n" +
+            "suite = \"render\"\n" +
+            "stages_requested = [\"warmup\", \"steady\"]\n" +
+            "stages_completed = [\"warmup\", \"steady\"]\n" +
+            "quality_standard = \"single_strict\"\n" +
+            "raw_samples_path = \"" + escCsv + "\"\n\n" +
+            "[validity]\n" +
+            "is_valid = true\n" +
+            "acceptance_eligible = true\n" +
+            "all_stages_completed = true\n" +
+            "termination = \"completed\"\n\n" +
+            "[meta.runner]\n" +
+            "artifact_id = \"" + artifactId + "\"\n" +
+            "git_commit = \"$Commit\"\n\n" +
+            "[stages.warmup]\nframes = 5\nwall_ms = 3100.0\n\n" +
+            "[stages.steady]\nwall_ms = 10050.0\n\n" +
+            "[stages.steady.metrics]\nframes = 10\n\n" +
+            "[stages.steady.metrics.frame_time_ms]\n" +
+            "p50_ms = $P50\n" +
+            "p99_ms = $P99\n";
+        File.WriteAllText(outPath, toml, Encoding.UTF8);
+        return 0;
+    }
+}
+"@
+        Add-Type -TypeDefinition $src -OutputAssembly $ExePath -OutputType ConsoleApplication -Language CSharp
+    }
+
+    $binA = Join-Path $liveDir "stubA.exe"
+    $binB = Join-Path $liveDir "stubB.exe"
+    & $buildStub $binA "A" "aaaa111" "5.0000" "7.0000"
+    & $buildStub $binB "B" "bbbb222" "4.2000" "6.9500"
+
+    $liveRun = Invoke-BenchAbSubprocess @(
+        "-Mode", "ab", "-Suite", "render", "-Pairs", "2",
+        "-ThermalMode", "hot", "-CooldownSecs", "0", "-RopeDelta", "0.25",
+        "-BinaryA", $binA, "-BinaryB", $binB, "-OutDir", $liveOut
+    )
+    Assert-Equal $liveRun.exit_code 0 "live AB/BA via bench_runner.ps1 exits 0"
+    $execSeq = @(Get-Content -Path $orderLog) -join ","
+    Assert-Equal $execSeq "A,B,B,A" "live orchestrator executed alternating A,B,B,A schedule"
+    $liveSummaryPath = (Get-ChildItem -Path $liveOut -Filter "ab-summary-ab-*.toml" | Select-Object -First 1).FullName
+    Assert-True (-not [string]::IsNullOrWhiteSpace($liveSummaryPath)) "live A/B summary TOML created"
+    Assert-TomlNoNonFiniteTokens $liveSummaryPath "live A/B summary"
+    $liveDoc = Parse-StrictToml $liveSummaryPath
+    Assert-True $liveDoc.ok "live A/B summary parses cleanly"
+    Assert-Equal (Get-TomlBool $liveDoc "" "all_rounds_valid") $true "live A/B all_rounds_valid = true"
+    Assert-Equal (Get-TomlString $liveDoc "verdict.steady.frame_p50_ms" "verdict") "improved" "live steady.frame_p50_ms (-0.80ms) -> improved"
+    Assert-Equal (Get-TomlString $liveDoc "verdict.steady.frame_p99_ms" "verdict") "equivalent" "live steady.frame_p99_ms (-0.05ms inside +/-0.25ms) -> equivalent"
+    Assert-Equal (Get-TomlString $liveDoc "overall" "verdict") "improved" "live overall verdict = improved (improved + equivalent, zero inconclusive)"
 } finally {
-    if (Test-Path $tmpRoot) {
-        Remove-Item -Path $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path $tmpDir) {
+        Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
     }
 }
 
 Write-Host ""
-Write-Host "=== Summary: passed=$($script:Passed) failed=$($script:Failed) ==="
+Write-Host "Summary: $($script:Passed) passed, $($script:Failed) failed"
 if ($script:Failed -gt 0) {
     exit 1
 }
